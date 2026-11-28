@@ -75,6 +75,29 @@ test('server change during a request discards the old server result', async () =
   await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
 })
 
+test('downloadAssistantDraft downloads blob and decodes UTF-8 Content-Disposition filename', async () => {
+  const payload = new Blob(['%PDF-1.4 mock'], { type: 'application/pdf' })
+  axios.defaults.adapter = async config => {
+    requests.push({ ...config, headers: new AxiosHeaders(config.headers) })
+    return {
+      data: payload,
+      status: 200,
+      statusText: 'OK',
+      headers: { 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent('采购草稿_大一多_v1.pdf')}` },
+      config,
+    }
+  }
+  const { setApiClientBaseURL } = await import('./client')
+  const { downloadAssistantDraft } = await import('./assistant')
+  setApiClientBaseURL('/api')
+  const out = await downloadAssistantDraft('task-123', 'pdf')
+  expect(out.filename).toBe('采购草稿_大一多_v1.pdf')
+  expect(out.blob).toBeInstanceOf(Blob)
+  expect(requests[0].url).toBe('/assistant/tasks/task-123/export')
+  expect(requests[0].params).toEqual({ format: 'pdf' })
+  expect(requests[0].responseType).toBe('blob')
+})
+
 test('changed login generation cannot accept an old result', async () => {
   let finish!: () => void
   axios.defaults.adapter = async config => { await new Promise<void>(resolve => { finish = resolve }); return ok(config, { reply: 'old private result' }) }

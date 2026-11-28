@@ -1,0 +1,688 @@
+'use strict'
+
+/**
+ * 小满草稿导出器：严格绑定系统 `print_templates` 单据模板（type=1 销售订单 / type=2 采购订单），
+ * 不另起第二套单据格式。PDF 与 Excel 均直接解析同一份模板的 layout.elements、paperSize、
+ * tableColumns、showIndex、nameAttrs、tableColumnWidths 与 margins。
+ */
+
+const path = require('node:path')
+const ExcelJS = require('exceljs')
+const { createCanvas, GlobalFonts } = require('@napi-rs/canvas')
+
+const FONT_FAMILY = 'Flowcube Draft CJK'
+let fontLoaded = false
+
+function ensureCjkFont() {
+  if (fontLoaded) return
+  const fontPath = path.resolve(__dirname, '../../../assets/fonts/NotoSansCJKsc-Regular.otf')
+  const registered = GlobalFonts.registerFromPath(fontPath, FONT_FAMILY)
+  if (!registered) throw new Error('草稿 PDF 中文字体加载失败')
+  fontLoaded = true
+}
+
+const PAPER_MM = {
+  A4: { w: 210, h: 297 },
+  A5: { w: 148, h: 210 },
+  A6: { w: 105, h: 148 },
+  thermal80: { w: 80, h: 200 },
+  thermal75: { w: 75, h: 50 },
+  thermal58: { w: 58, h: 150 },
+}
+
+// 与前端 TemplateRenderer.tsx 的 COL_DEF 保持 1:1 一致
+const COL_DEF = {
+  articleNo: { label: '货号', align: 'left', width: 16 },
+  code: { label: '商品编码', align: 'left', width: 16 },
+  name: { label: '商品名称', align: 'left', width: 28 },
+  spec: { label: '型号', align: 'left', width: 16 },
+  color: { label: '颜色', align: 'center', width: 10 },
+  unit: { label: '单位', align: 'center', width: 9 },
+  qty: { label: '数量', align: 'right', width: 12 },
+  price: { label: '单价', align: 'right', width: 14 },
+  amount: { label: '金额', align: 'right', width: 15 },
+  remark: { label: '备注', align: 'left', width: 18 },
+}
+
+// 与数据库 079 种子一致的兜底布局（仅在数据库中该类型无任何模板时启用）
+function fallbackTemplateFor(orderType) {
+  const isPurchase = orderType === 'purchase'
+  return {
+    id: 0,
+    name: isPurchase ? '默认采购订单模板' : '默认销售订单模板',
+    type: isPurchase ? 2 : 1,
+    paperSize: 'A4',
+    layout: {
+      elements: [
+        { id: 'd_title', type: 'title', fieldKey: 'title', label: isPurchase ? '采购订单' : '销售订单', x: 25, y: 8, width: 160, height: 10, fontSize: 18, fontWeight: 'bold', textAlign: 'center', border: false },
+        { id: 'd_party', type: 'text', fieldKey: isPurchase ? 'supplierName' : 'customerName', label: isPurchase ? '供应商' : '客户名称', x: 5, y: 22, width: 100, height: 6, fontSize: 9, fontWeight: 'normal', textAlign: 'left', border: false },
+        { id: 'd_wh', type: 'text', fieldKey: 'warehouseName', label: '仓库', x: 5, y: 30, width: 100, height: 6, fontSize: 9, fontWeight: 'normal', textAlign: 'left', border: false },
+        { id: 'd_no', type: 'text', fieldKey: 'orderNo', label: '单据编号', x: 110, y: 22, width: 90, height: 6, fontSize: 9, fontWeight: 'normal', textAlign: 'right', border: false },
+        { id: 'd_date', type: 'text', fieldKey: 'orderDate', label: '单据日期', x: 110, y: 30, width: 90, height: 6, fontSize: 9, fontWeight: 'normal', textAlign: 'right', border: false },
+        { id: 'd_op', type: 'text', fieldKey: 'operator', label: '经办人', x: 110, y: 38, width: 90, height: 6, fontSize: 9, fontWeight: 'normal', textAlign: 'right', border: false },
+        { id: 'd_div', type: 'divider', fieldKey: 'divider', label: '分隔线', x: 5, y: 47, width: 198, height: 3, fontSize: 10, fontWeight: 'normal', textAlign: 'left', border: false },
+        { id: 'd_table', type: 'table', fieldKey: 'itemsTable', label: '商品明细', x: 5, y: 54, width: 198, height: 110, fontSize: 9, fontWeight: 'normal', textAlign: 'left', border: true, tableColumns: ['code', 'name', 'unit', 'qty', 'price', 'amount'], showIndex: true },
+        { id: 'd_total', type: 'text', fieldKey: 'totalAmount', label: '金额合计', x: 120, y: 170, width: 83, height: 8, fontSize: 12, fontWeight: 'bold', textAlign: 'right', border: false },
+        { id: 'd_remark', type: 'text', fieldKey: 'remark', label: '备注', x: 5, y: 184, width: 198, height: 14, fontSize: 9, fontWeight: 'normal', textAlign: 'left', border: true },
+      ],
+    },
+  }
+}
+
+/** 与前端 salePrintTemplate.ts withSalePrintTotals 保持一致：未修改的默认销售模板补齐折扣/订单金额字段 */
+function upgradeLegacySaleTemplate(template) {
+  if (!template || Number(template.type) !== 1 || template.paperSize !== 'A4'
+    || template.name !== '默认销售订单模板' || template.createdBy !== null
+    || !Array.isArray(template.layout?.elements)) return template
+  const els = template.layout.elements
+  const total = els.find(e => e.id === 's_total')
+  const remark = els.find(e => e.id === 's_remark')
+  if (!total || !remark || els.some(e => e.id === 's_discount' || e.id === 's_net')) return template
+  if (Number(total.y) !== 178 || Number(remark.y) !== 190) return template
+  return {
+    ...template,
+    layout: {
+      ...template.layout,
+      elements: [
+        ...els.map(e => (e.id === 's_total'
+          ? { ...e, label: '商品金额', fontSize: 10, fontWeight: 'normal' }
+          : e.id === 's_remark' ? { ...e, y: 210 } : { ...e })),
+        { ...total, id: 's_discount', fieldKey: 'discountAmount', label: '折扣金额', y: 188, fontSize: 10, fontWeight: 'normal' },
+        { ...total, id: 's_net', fieldKey: 'netAmount', label: '订单金额', y: 198 },
+      ],
+    },
+  }
+}
+
+function resolveTemplate(model, template) {
+  if (template && template.layout && Array.isArray(template.layout.elements) && template.layout.elements.length > 0) {
+    return upgradeLegacySaleTemplate(template)
+  }
+  return fallbackTemplateFor(model.orderType)
+}
+
+function formatBeijingDateTime(iso) {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return String(iso)
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hour12: false,
+  }).formatToParts(d)
+  const get = t => parts.find(p => p.type === t)?.value || ''
+  return `${get('year')}-${get('month')}-${get('day')} ${get('hour')}:${get('minute')}`
+}
+
+function formatMoneyFromCents(cents) {
+  return `¥${(Number(cents || 0) / 100).toFixed(2)}`
+}
+
+function formatUnitPrice(value) {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return '0.00'
+  const text = String(n)
+  return text.includes('.') ? text : n.toFixed(2)
+}
+
+function sanitizeSheetName(name, index) {
+  const cleaned = String(name || `草稿${index + 1}`)
+    .replace(/[\\/*?:[\]]/g, ' ')
+    .trim()
+    .slice(0, 28)
+  return cleaned || `草稿${index + 1}`
+}
+
+/**
+ * 将单段草稿映射为与前端 `orderPrintData.ts` / `TemplateRenderer.tsx` 完全一致的字段字典。
+ */
+function buildTemplateFieldData(model, section, template) {
+  const isPurchase = model.orderType === 'purchase'
+  const totalText = formatMoneyFromCents(section.totalCents)
+  const builtDateTime = formatBeijingDateTime(model.builtAt || new Date().toISOString())
+  const builtDate = builtDateTime.slice(0, 10)
+  const draftStateNote = model.state === 'DONE'
+    ? `正式草稿${model.orderNo ? `（${model.orderNo}）` : ''}`
+    : `小满草稿预览（第 ${model.revision || 1} 版，待确认保存）`
+  const titleEl = (template.layout?.elements || []).find(e => e.type === 'title')
+  const baseTitle = titleEl?.label || (isPurchase ? '采购订单' : '销售订单')
+
+  return {
+    title: model.state === 'DONE' ? baseTitle : `${baseTitle}（草稿）`,
+    orderNo: model.orderNo || `草稿-v${model.revision || 1}`,
+    customerName: isPurchase ? '' : (section.counterpartyName || ''),
+    supplierName: isPurchase ? (section.counterpartyName || '') : '',
+    orderDate: builtDate,
+    warehouseName: section.warehouseName || '',
+    salesperson: model.operatorName || '',
+    operator: model.operatorName || '',
+    receiverName: '',
+    receiverPhone: '',
+    receiverAddress: '',
+    totalAmount: totalText,
+    discountAmount: '¥0.00',
+    netAmount: totalText,
+    remark: draftStateNote,
+    printDate: formatBeijingDateTime(new Date().toISOString()),
+  }
+}
+
+function nameAttrValue(key, line) {
+  switch (key) {
+    case 'spec': return line.spec || ''
+    case 'color': return line.color || ''
+    case 'unit': return line.unit || ''
+    case 'articleNo':
+    case 'articleNumber': return line.articleNumber || ''
+    case 'code': return line.productCode || ''
+    case 'name': return line.productName || ''
+    default: return ''
+  }
+}
+
+function resolveLineCellText(colKey, line, tableEl) {
+  switch (colKey) {
+    case 'articleNo': return line.articleNumber || ''
+    case 'code': return line.productCode || ''
+    case 'name': {
+      const attrs = Array.isArray(tableEl?.nameAttrs) ? tableEl.nameAttrs : []
+      if (!attrs.length) return line.productName || ''
+      const parts = attrs.map(k => nameAttrValue(k, line)).filter(v => String(v).trim() !== '')
+      return parts.length ? `${line.productName || ''} [${parts.join('] [')}]` : (line.productName || '')
+    }
+    case 'spec': return line.spec || ''
+    case 'color': return line.color || ''
+    case 'unit': return line.unit || ''
+    case 'qty': return String(line.qty ?? 0)
+    case 'price': return formatUnitPrice(line.unitPrice)
+    case 'amount': return (Number(line.lineAmountCents || 0) / 100).toFixed(2)
+    case 'remark': return line.remark || line.priceSourceLabel || ''
+    default: return ''
+  }
+}
+
+function buildExportFilename(model, template) {
+  const tpl = resolveTemplate(model, template)
+  const typeLabel = tpl.name || (model.orderType === 'purchase' ? '采购草稿' : '销售草稿')
+  const firstParty = model.sections?.[0]?.counterpartyName || ''
+  const cleanType = typeLabel.replace(/[\\/:*?"<>|\r\n]+/g, '').slice(0, 20)
+  const cleanParty = firstParty.replace(/[\\/:*?"<>|\r\n]+/g, '').slice(0, 20)
+  const datePart = formatBeijingDateTime(model.builtAt || new Date().toISOString()).slice(0, 10).replace(/-/g, '')
+  return [cleanType, cleanParty, `v${model.revision || 1}`, datePart].filter(Boolean).join('_')
+}
+
+function sortVisualOrder(elements) {
+  return [...elements].sort((a, b) => (Math.round(a.y) - Math.round(b.y)) || (a.x - b.x))
+}
+
+/**
+ * 严格按打印模板的字段、列配置（tableColumns / showIndex / nameAttrs）生成 .xlsx Buffer。
+ */
+async function buildDraftXlsxBuffer(model, template) {
+  const tpl = resolveTemplate(model, template)
+  const elements = tpl.layout.elements
+  const tableEl = elements.find(e => e.type === 'table') || {
+    type: 'table',
+    y: 54,
+    tableColumns: ['code', 'name', 'unit', 'qty', 'price', 'amount'],
+    showIndex: true,
+  }
+  const titleEl = elements.find(e => e.type === 'title')
+  const textEls = sortVisualOrder(elements.filter(e => e.type === 'text'))
+  const headerTexts = textEls.filter(e => e.y < tableEl.y)
+  const footerTexts = textEls.filter(e => e.y >= tableEl.y)
+
+  const colKeys = Array.isArray(tableEl.tableColumns) && tableEl.tableColumns.length
+    ? tableEl.tableColumns
+    : ['code', 'name', 'unit', 'qty', 'price', 'amount']
+  const showIndex = tableEl.showIndex !== false
+
+  const excelColumns = [
+    ...(showIndex ? [{ key: '__index', header: '序号', align: 'center', width: 8 }] : []),
+    ...colKeys.map(k => ({
+      key: k,
+      header: COL_DEF[k]?.label || k,
+      align: COL_DEF[k]?.align || 'left',
+      width: tableEl.tableColumnWidths?.[k]
+        ? Math.max(8, Math.round(Number(tableEl.tableColumnWidths[k]) * 0.65))
+        : (COL_DEF[k]?.width || 16),
+    })),
+  ]
+
+  const wb = new ExcelJS.Workbook()
+  wb.creator = '极序 Flow · 小满'
+  wb.created = new Date()
+
+  const sections = Array.isArray(model.sections) && model.sections.length ? model.sections : []
+  sections.forEach((section, sIdx) => {
+    const data = buildTemplateFieldData(model, section, tpl)
+    const ws = wb.addWorksheet(sanitizeSheetName(section.title || section.counterpartyName, sIdx))
+    ws.columns = excelColumns.map(c => ({ key: c.key, width: c.width }))
+    const totalColCount = Math.max(excelColumns.length, 4)
+
+    // 1. 模板大标题
+    let rowCursor = 1
+    ws.mergeCells(rowCursor, 1, rowCursor, totalColCount)
+    const titleCell = ws.getCell(rowCursor, 1)
+    titleCell.value = titleEl ? (data[titleEl.fieldKey] || titleEl.label) : data.title
+    titleCell.font = { size: 14, bold: true, color: { argb: 'FF1E293B' } }
+    titleCell.alignment = { horizontal: titleEl?.textAlign || 'center', vertical: 'middle' }
+    ws.getRow(rowCursor).height = 28
+    rowCursor++
+
+    // 2. 模板表头字段（按模板 y/x 排布，两列配对渲染）
+    for (let i = 0; i < headerTexts.length; i += 2) {
+      const left = headerTexts[i]
+      const right = headerTexts[i + 1]
+      const row = ws.getRow(rowCursor)
+      row.height = 20
+      const mid = Math.ceil(totalColCount / 2)
+      ws.mergeCells(rowCursor, 1, rowCursor, mid)
+      row.getCell(1).value = `${left.label}：${data[left.fieldKey] ?? ''}`
+      row.getCell(1).font = { bold: left.fontWeight === 'bold', color: { argb: 'FF334155' } }
+      if (right) {
+        ws.mergeCells(rowCursor, mid + 1, rowCursor, totalColCount)
+        row.getCell(mid + 1).value = `${right.label}：${data[right.fieldKey] ?? ''}`
+        row.getCell(mid + 1).font = { bold: right.fontWeight === 'bold', color: { argb: 'FF334155' } }
+        row.getCell(mid + 1).alignment = { horizontal: right.textAlign || 'left', vertical: 'middle' }
+      }
+      rowCursor++
+    }
+    rowCursor++ // 空一行分隔表头与明细
+
+    // 3. 明细表头（完全按打印模板 tableColumns 与 showIndex）
+    const headerRow = ws.getRow(rowCursor)
+    headerRow.values = excelColumns.map(c => c.header)
+    headerRow.height = 24
+    headerRow.eachCell(cell => {
+      cell.font = { bold: true, color: { argb: 'FFFFFFFF' } }
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E40AF' } }
+      cell.alignment = { horizontal: 'center', vertical: 'middle' }
+      cell.border = { bottom: { style: 'thin', color: { argb: 'FF94A3B8' } } }
+    })
+    rowCursor++
+
+    // 4. 明细行
+    const lines = Array.isArray(section.lines) ? section.lines : []
+    lines.forEach((line, idx) => {
+      const record = {}
+      if (showIndex) record.__index = idx + 1
+      for (const colKey of colKeys) {
+        const text = resolveLineCellText(colKey, line, tableEl)
+        if (colKey === 'qty') record[colKey] = Number(line.qty || 0)
+        else if (colKey === 'price') record[colKey] = Number(line.unitPrice || 0)
+        else if (colKey === 'amount') record[colKey] = Number((Number(line.lineAmountCents || 0) / 100).toFixed(2))
+        else record[colKey] = text
+      }
+      const row = ws.addRow(record)
+      row.height = 21
+      row.eachCell((cell, colIdx) => {
+        const col = excelColumns[colIdx - 1]
+        cell.border = { bottom: { style: 'hair', color: { argb: 'FFE2E8F0' } } }
+        if (idx % 2 === 1) cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF8FAFC' } }
+        cell.alignment = { horizontal: col?.align || 'left', vertical: 'middle' }
+        if (col?.key === 'amount') cell.numFmt = '0.00'
+      })
+      rowCursor++
+    })
+
+    // 5. 模板表尾字段（金额合计/折扣/订单金额/备注等）
+    rowCursor++
+    for (const footerEl of footerTexts) {
+      ws.mergeCells(rowCursor, 1, rowCursor, totalColCount)
+      const row = ws.getRow(rowCursor)
+      row.height = footerEl.fieldKey === 'remark' ? 24 : 22
+      const cell = row.getCell(1)
+      cell.value = `${footerEl.label}：${data[footerEl.fieldKey] ?? ''}`
+      cell.font = { bold: footerEl.fontWeight === 'bold', size: footerEl.fontSize >= 11 ? 11 : 10, color: { argb: 'FF0F172A' } }
+      cell.alignment = { horizontal: footerEl.textAlign || 'left', vertical: 'middle' }
+      if (footerEl.border) {
+        cell.border = {
+          top: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+          bottom: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+          left: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+          right: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+        }
+      }
+      rowCursor++
+    }
+  })
+
+  const out = await wb.xlsx.writeBuffer()
+  return Buffer.isBuffer(out) ? out : Buffer.from(out)
+}
+
+function drawTextInBox(ctx, text, x, y, w, h, { fontSizePx, bold = false, align = 'left', color = '#0F172A', wrap = false } = {}) {
+  ctx.save()
+  ctx.beginPath()
+  ctx.rect(x, y, w, h)
+  ctx.clip()
+  ctx.fillStyle = color
+  ctx.font = `${bold ? 'bold ' : ''}${fontSizePx}px "${FONT_FAMILY}"`
+  ctx.textBaseline = 'top'
+  ctx.textAlign = align
+  const anchor = align === 'right' ? x + w - 4 : align === 'center' ? x + w / 2 : x + 4
+  const maxW = Math.max(8, w - 8)
+  const raw = String(text ?? '')
+
+  if (!wrap) {
+    let display = raw.replace(/\s+/g, ' ')
+    while (display.length > 1 && ctx.measureText(display).width > maxW) display = display.slice(0, -1)
+    if (display !== raw.replace(/\s+/g, ' ') && display.length > 1) display = `${display.slice(0, -1)}…`
+    const topY = y + Math.max(0, (h - fontSizePx) / 2)
+    ctx.fillText(display, anchor, topY)
+  } else {
+    const lineH = Math.ceil(fontSizePx * 1.32)
+    let cy = y + 3
+    let line = ''
+    for (const ch of raw.replace(/\r\n?/g, '\n')) {
+      if (cy + fontSizePx > y + h) break
+      if (ch === '\n') {
+        ctx.fillText(line, anchor, cy)
+        cy += lineH
+        line = ''
+        continue
+      }
+      if (line && ctx.measureText(line + ch).width > maxW) {
+        ctx.fillText(line, anchor, cy)
+        cy += lineH
+        line = ''
+      }
+      line += ch
+    }
+    if (line && cy + fontSizePx <= y + h + 4) ctx.fillText(line, anchor, cy)
+  }
+  ctx.restore()
+}
+
+function computeTableColWidthsPx(tableEl, tableWpx) {
+  const colKeys = Array.isArray(tableEl.tableColumns) && tableEl.tableColumns.length
+    ? tableEl.tableColumns
+    : ['code', 'name', 'unit', 'qty', 'price', 'amount']
+  const showIndex = tableEl.showIndex !== false
+  const explicit = tableEl.tableColumnWidths || {}
+  const mmToPx = tableEl.width > 0 ? tableWpx / tableEl.width : 1
+  const indexW = showIndex ? Math.min(46, Math.max(30, 9 * mmToPx)) : 0
+  const remainingW = Math.max(100, tableWpx - indexW)
+
+  const fixed = colKeys.map(k => (explicit[k] != null && Number(explicit[k]) > 0 ? Number(explicit[k]) * mmToPx : null))
+  const fixedSum = fixed.reduce((s, v) => s + (v || 0), 0)
+  const unspecifiedCount = fixed.filter(v => v == null).length
+
+  let widths
+  if (unspecifiedCount === 0 && fixedSum > 0) {
+    const ratio = remainingW / fixedSum
+    widths = fixed.map(v => v * ratio)
+  } else if (fixedSum >= remainingW * 0.85 && unspecifiedCount > 0) {
+    const totalWeight = colKeys.reduce((s, k) => s + (COL_DEF[k]?.width || 14), 0)
+    widths = colKeys.map(k => (remainingW * (COL_DEF[k]?.width || 14)) / totalWeight)
+  } else {
+    const unspecPool = remainingW - fixedSum
+    const unspecWeight = colKeys.reduce((s, k, idx) => s + (fixed[idx] == null ? (COL_DEF[k]?.width || 14) : 0), 0)
+    widths = colKeys.map((k, idx) => fixed[idx] != null ? fixed[idx] : (unspecPool * (COL_DEF[k]?.width || 14)) / Math.max(1, unspecWeight))
+  }
+
+  return [
+    ...(showIndex ? [{ key: '__index', label: '序号', align: 'center', width: indexW }] : []),
+    ...colKeys.map((k, i) => ({ key: k, label: COL_DEF[k]?.label || k, align: COL_DEF[k]?.align || 'left', width: widths[i] })),
+  ]
+}
+
+function packJpegPagesToPdf(pages) {
+  const chunks = []
+  let offset = 0
+  const offsets = [0]
+  const push = buf => {
+    const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf, 'latin1')
+    chunks.push(b)
+    offset += b.length
+  }
+
+  push('%PDF-1.4\n%\xE2\xE3\xCF\xD3\n')
+  const pageCount = pages.length
+  const totalObjects = 2 + pageCount * 3
+
+  const startObj = id => {
+    offsets[id] = offset
+    push(`${id} 0 obj\n`)
+  }
+
+  startObj(1)
+  push('<< /Type /Catalog /Pages 2 0 R >>\nendobj\n')
+
+  const kids = []
+  for (let i = 0; i < pageCount; i++) kids.push(`${3 + i * 3} 0 R`)
+  startObj(2)
+  push(`<< /Type /Pages /Kids [ ${kids.join(' ')} ] /Count ${pageCount} >>\nendobj\n`)
+
+  for (let i = 0; i < pageCount; i++) {
+    const pageObjId = 3 + i * 3
+    const contentObjId = pageObjId + 1
+    const imageObjId = pageObjId + 2
+    const { jpeg, width, height, ptW, ptH } = pages[i]
+    const contentStream = `q\n${ptW.toFixed(2)} 0 0 ${ptH.toFixed(2)} 0 0 cm\n/Im${i} Do\nQ\n`
+
+    startObj(pageObjId)
+    push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${ptW.toFixed(2)} ${ptH.toFixed(2)}] /Resources << /XObject << /Im${i} ${imageObjId} 0 R >> >> /Contents ${contentObjId} 0 R >>\nendobj\n`)
+
+    startObj(contentObjId)
+    push(`<< /Length ${Buffer.byteLength(contentStream, 'latin1')} >>\nstream\n${contentStream}endstream\nendobj\n`)
+
+    startObj(imageObjId)
+    push(`<< /Type /XObject /Subtype /Image /Width ${width} /Height ${height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpeg.length} >>\nstream\n`)
+    push(jpeg)
+    push('\nendstream\nendobj\n')
+  }
+
+  const xrefOffset = offset
+  push(`xref\n0 ${totalObjects + 1}\n`)
+  push('0000000000 65535 f \n')
+  for (let id = 1; id <= totalObjects; id++) {
+    push(`${String(offsets[id]).padStart(10, '0')} 00000 n \n`)
+  }
+  push(`trailer\n<< /Size ${totalObjects + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`)
+  return Buffer.concat(chunks)
+}
+
+/**
+ * 严格按打印模板 `layout.elements` 坐标（mm）、纸张尺寸与列配置渲染多页 PDF Buffer。
+ */
+async function buildDraftPdfBuffer(model, template) {
+  ensureCjkFont()
+  const tpl = resolveTemplate(model, template)
+  const paper = PAPER_MM[tpl.paperSize] || PAPER_MM.A4
+  const paperWmm = Number(tpl.layout.canvasWidthMm) || paper.w
+  const paperHmm = Number(tpl.layout.canvasHeightMm) || paper.h
+  const DPI = 150
+  const MM_PX = DPI / 25.4
+  const PT_PER_MM = 72 / 25.4
+  const PT_PX = DPI / 72
+
+  const W = Math.round(paperWmm * MM_PX)
+  const H = Math.round(paperHmm * MM_PX)
+  const ptW = paperWmm * PT_PER_MM
+  const ptH = paperHmm * PT_PER_MM
+
+  const margins = tpl.layout.margins || {}
+  const marginLeftPx = Number(margins.left || 0) * MM_PX
+  const marginTopPx = Number(margins.top ?? 8) * MM_PX
+  const marginBottomPx = Number(margins.bottom ?? 8) * MM_PX
+
+  const elements = tpl.layout.elements
+  const tableEl = elements.find(e => e.type === 'table') || null
+  const nonTableEls = elements.filter(e => e.type !== 'table')
+  const aboveTableEls = tableEl ? nonTableEls.filter(e => e.y < tableEl.y) : nonTableEls
+  const belowTableEls = tableEl ? nonTableEls.filter(e => e.y >= tableEl.y) : []
+
+  const drawElement = (ctx, el, data, yShiftPx = 0) => {
+    const x = marginLeftPx + el.x * MM_PX
+    const y = marginTopPx + el.y * MM_PX + yShiftPx
+    const w = el.width * MM_PX
+    const h = Math.max(16, el.height * MM_PX)
+    const fontSizePx = Math.max(11, Math.round((Number(el.fontSize) || 9) * PT_PX))
+
+    if (el.type === 'divider') {
+      ctx.strokeStyle = '#64748B'
+      ctx.lineWidth = 1.5
+      ctx.beginPath()
+      ctx.moveTo(x, y + h / 2)
+      ctx.lineTo(x + w, y + h / 2)
+      ctx.stroke()
+      return
+    }
+    if (el.type === 'title') {
+      drawTextInBox(ctx, data[el.fieldKey] || el.label, x, y, w, h, {
+        fontSizePx, bold: true, align: el.textAlign || 'center', color: '#0F172A',
+      })
+      return
+    }
+    if (el.type === 'text') {
+      if (el.border) {
+        ctx.strokeStyle = '#94A3B8'
+        ctx.lineWidth = 1
+        ctx.strokeRect(x, y, w, h)
+      }
+      const val = data[el.fieldKey] ?? ''
+      const content = el.label ? `${el.label}：${val}` : val
+      drawTextInBox(ctx, content, x, y, w, h, {
+        fontSizePx,
+        bold: el.fontWeight === 'bold',
+        align: el.textAlign || 'left',
+        color: '#0F172A',
+        wrap: h > fontSizePx * 1.8,
+      })
+    }
+  }
+
+  const sections = Array.isArray(model.sections) && model.sections.length ? model.sections : []
+  const renderedPages = []
+
+  for (const section of sections) {
+    const data = buildTemplateFieldData(model, section, tpl)
+    const lines = Array.isArray(section.lines) ? section.lines : []
+
+    if (!tableEl) {
+      const canvas = createCanvas(W, H)
+      const ctx = canvas.getContext('2d')
+      ctx.fillStyle = '#FFFFFF'
+      ctx.fillRect(0, 0, W, H)
+      for (const el of nonTableEls) drawElement(ctx, el, data)
+      renderedPages.push({ jpeg: await canvas.encode('jpeg', 90), width: W, height: H, ptW, ptH })
+      continue
+    }
+
+    const tableX = marginLeftPx + tableEl.x * MM_PX
+    const tableY = marginTopPx + tableEl.y * MM_PX
+    const tableW = tableEl.width * MM_PX
+    const tableFontPx = Math.max(11, Math.round((Number(tableEl.fontSize) || 9) * PT_PX))
+    const headerH = Math.max(28, Math.round(tableFontPx * 1.85))
+    const rowH = Math.max(
+      Math.round(tableFontPx * 1.95),
+      tableEl.tableMinRowHeightMm ? Math.round(tableEl.tableMinRowHeightMm * MM_PX) : 0,
+    )
+    const cols = computeTableColWidthsPx(tableEl, tableW)
+
+    // 计算表尾区域所需高度，以便末页放得下表尾元素
+    const footerMaxBottom = belowTableEls.length
+      ? Math.max(...belowTableEls.map(e => (e.y + e.height) - (tableEl.y + tableEl.height)))
+      : 0
+    const footerSpacePx = Math.max(0, footerMaxBottom * MM_PX) + 40
+    const availableFirstPageH = Math.max(headerH + rowH, H - marginBottomPx - tableY - footerSpacePx)
+    const availableMiddlePageH = Math.max(headerH + rowH, H - marginBottomPx - (marginTopPx + 24) - 48)
+    const rowsPerFirst = Math.max(1, Math.floor((availableFirstPageH - headerH) / rowH))
+    const rowsPerNext = Math.max(1, Math.floor((availableMiddlePageH - headerH) / rowH))
+
+    const pageChunks = []
+    if (lines.length === 0) {
+      pageChunks.push({ startIdx: 0, rows: [], isFirst: true, isLast: true })
+    } else {
+      let cursor = 0
+      let pageNo = 0
+      while (cursor < lines.length) {
+        const cap = pageNo === 0 ? rowsPerFirst : rowsPerNext
+        const slice = lines.slice(cursor, cursor + cap)
+        pageChunks.push({ startIdx: cursor, rows: slice, isFirst: pageNo === 0, isLast: cursor + cap >= lines.length })
+        cursor += cap
+        pageNo++
+      }
+    }
+
+    for (const chunk of pageChunks) {
+      const canvas = createCanvas(W, H)
+      const ctx = canvas.getContext('2d')
+      ctx.fillStyle = '#FFFFFF'
+      ctx.fillRect(0, 0, W, H)
+
+      if (chunk.isFirst) {
+        for (const el of aboveTableEls) drawElement(ctx, el, data)
+      }
+
+      let curY = chunk.isFirst ? tableY : marginTopPx + 20
+      // 表头
+      ctx.fillStyle = '#F1F5F9'
+      ctx.fillRect(tableX, curY, tableW, headerH)
+      ctx.strokeStyle = '#475569'
+      ctx.lineWidth = 1
+      ctx.strokeRect(tableX, curY, tableW, headerH)
+      let cx = tableX
+      for (const col of cols) {
+        drawTextInBox(ctx, col.label, cx, curY, col.width, headerH, {
+          fontSizePx: tableFontPx, bold: true, align: col.align, color: '#0F172A',
+        })
+        if (cx > tableX) {
+          ctx.beginPath()
+          ctx.moveTo(cx, curY)
+          ctx.lineTo(cx, curY + headerH)
+          ctx.stroke()
+        }
+        cx += col.width
+      }
+      curY += headerH
+
+      // 明细行
+      chunk.rows.forEach((line, idx) => {
+        ctx.strokeStyle = '#94A3B8'
+        ctx.lineWidth = 1
+        ctx.strokeRect(tableX, curY, tableW, rowH)
+        let rx = tableX
+        for (const col of cols) {
+          const cellText = col.key === '__index'
+            ? String(chunk.startIdx + idx + 1)
+            : resolveLineCellText(col.key, line, tableEl)
+          drawTextInBox(ctx, cellText, rx, curY, col.width, rowH, {
+            fontSizePx: tableFontPx,
+            bold: false,
+            align: col.align,
+            color: '#0F172A',
+            wrap: tableEl.tableRowWrap !== false,
+          })
+          if (rx > tableX) {
+            ctx.beginPath()
+            ctx.moveTo(rx, curY)
+            ctx.lineTo(rx, curY + rowH)
+            ctx.stroke()
+          }
+          rx += col.width
+        }
+        curY += rowH
+      })
+
+      if (chunk.isLast && belowTableEls.length) {
+        const origTableBottom = marginTopPx + (tableEl.y + tableEl.height) * MM_PX
+        const yShift = curY - origTableBottom + 10
+        for (const el of belowTableEls) drawElement(ctx, el, data, yShift)
+      }
+
+      renderedPages.push({ jpeg: await canvas.encode('jpeg', 90), width: W, height: H, ptW, ptH })
+    }
+  }
+
+  return packJpegPagesToPdf(renderedPages)
+}
+
+module.exports = {
+  resolveTemplate,
+  buildExportFilename,
+  buildDraftXlsxBuffer,
+  buildDraftPdfBuffer,
+}

@@ -49,15 +49,15 @@
   --destructive-ink: 3 68% 42%;
 }
 :root {
-  --blue-10: 213.3333 100.0000% 96.4706%;
-  --blue-20: 217.0213 100.0000% 90.7843%;
-  --blue-30: 217.0787 100.0000% 82.5490%;
-  --blue-60: 219.1632 99.1701% 52.7451%;
-  --blue-70: 220.4854 100.0000% 40.3922%;
-  --blue-80: 222.6923 100.0000% 30.5882%;
-  --blue-90: 223.8889 100.0000% 21.1765%;
-  --primary-action: var(--blue-80);
-  --primary-hover: var(--blue-90);
+  --blue-10: 216.1765 64.7619% 96%;
+  --blue-20: 216.1765 64.7619% 91%;
+  --blue-30: 216.1765 64.7619% 82%;
+  --blue-60: 216.1765 64.7619% 45.8%;
+  --blue-70: 216.1765 64.7619% 45.8%;
+  --blue-80: 216.1765 64.7619% 45.8%;
+  --blue-90: 216.1765 64.7619% 45.8%;
+  --primary-action: var(--blue-70);
+  --primary-hover: var(--blue-70);
   --radius-button: 10px;
   --radius-dialog: 20px;
   --shadow-card: 0 4px 24px rgb(20 24 31 / 5%);
@@ -67,13 +67,13 @@
   --selection: var(--blue-20);
 }
 :root:not(.dark):not(:has(:where(.pda-root,#pda-username))) {
-  --blue-10: 213.3333 100.0000% 96.4706%;
-  --blue-20: 217.0213 100.0000% 90.7843%;
-  --blue-30: 217.0787 100.0000% 82.5490%;
-  --blue-60: 219.1632 99.1701% 52.7451%;
-  --blue-70: 220.4854 100.0000% 40.3922%;
-  --blue-80: 222.6923 100.0000% 30.5882%;
-  --blue-90: 223.8889 100.0000% 21.1765%;
+  --blue-10: 216.1765 64.7619% 96%;
+  --blue-20: 216.1765 64.7619% 91%;
+  --blue-30: 216.1765 64.7619% 82%;
+  --blue-60: 216.1765 64.7619% 45.8%;
+  --blue-70: 216.1765 64.7619% 45.8%;
+  --blue-80: 216.1765 64.7619% 45.8%;
+  --blue-90: 216.1765 64.7619% 45.8%;
   --background: 240.0000 11.1111% 96.4706%;
   --foreground: 240.0000 3.3333% 11.7647%;
   --card: 0 0% 100%;
@@ -82,14 +82,14 @@
   --popover-foreground: var(--foreground);
   --primary: var(--blue-70);
   --primary-foreground: 0 0% 100%;
-  --primary-action: var(--blue-80);
-  --primary-hover: var(--blue-90);
+  --primary-action: var(--blue-70);
+  --primary-hover: var(--blue-70);
   --secondary: var(--background);
   --secondary-foreground: var(--foreground);
   --muted: var(--background);
   --muted-foreground: 240.0000 2.2222% 44.1176%;
   --accent: var(--blue-10);
-  --accent-foreground: var(--blue-80);
+  --accent-foreground: var(--blue-70);
   --destructive: 356.8085 75.8065% 48.6275%;
   --destructive-foreground: 0 0% 100%;
   --border: 240.0000 5.8824% 83.3333%;
@@ -118,7 +118,7 @@
   /* 状态浅底上的文字与实心动作底色分开，12–14px 文字也达到 AA。 */
   --success-ink: 138.2927 74.5455% 21.5686%;
   --warning-ink: 45.0000 100.0000% 20.3922%;
-  --info-ink: var(--blue-80);
+  --info-ink: var(--blue-70);
   --destructive-ink: 355.0943 76.0766% 40.9804%;
   --surface-subtle: var(--background);
   --selection: var(--blue-20);
@@ -173,7 +173,7 @@
  * Existing primary utility names and disabled/focus states remain unchanged. */
 :where(:root:not(.dark)) body:not(:has(:where(.pda-root,#pda-username))) .fc-button { border-radius:var(--radius-button); }
 :where(:root:not(.dark)) body:not(:has(:where(.pda-root,#pda-username))) .fc-button.bg-primary { background-color:hsl(var(--primary-action)); }
-:where(:root:not(.dark)) body:not(:has(:where(.pda-root,#pda-username))) .fc-button.bg-primary:is(:hover,:active):not(:disabled) { background-color:hsl(var(--primary-hover)); }
+:where(:root:not(.dark)) body:not(:has(:where(.pda-root,#pda-username))) .fc-button.bg-primary:is(:hover,:active):not(:disabled) { background-color:hsl(var(--primary-hover)); opacity:0.9; }
 :where(:root:not(.dark)) body:not(:has(:where(.pda-root,#pda-username))) .fc-button.bg-destructive:is(:hover,:active):not(:disabled) {
   background-color:color-mix(in srgb,hsl(var(--destructive)) 85%,hsl(var(--foreground)));
 }

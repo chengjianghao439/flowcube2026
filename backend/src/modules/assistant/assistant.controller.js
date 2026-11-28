@@ -1,7 +1,64 @@
 const service = require('./assistant.service')
 const { successResponse } = require('../../utils/response')
+const AppError = require('../../utils/AppError')
+const { PERMISSIONS } = require('../../constants/permissions')
+const { buildExportFilename, buildDraftXlsxBuffer, buildDraftPdfBuffer } = require('./draft-export')
 
-function createAssistantController(activeService = service) {
+function loadMemoryFeedbackService() {
+  return require('./memory-feedback.service')
+}
+function loadEntityNotesService() {
+  return require('./entity-notes.service')
+}
+function loadOrderCheckService() {
+  return require('./order-check.service')
+}
+
+function actorFromReq(req) {
+  const perms = Array.isArray(req.user.permissions) ? req.user.permissions : []
+  const isSuper = Number(req.user.roleId) === 1
+  return {
+    id: Number(req.user.userId),
+    name: req.user.realName || req.user.username || '',
+    warehouseIds: req.user.warehouseIds ?? null,
+    permissions: perms,
+    isSuper,
+    canManageGlobal: isSuper || perms.includes(PERMISSIONS.KNOWLEDGE_MANAGE),
+  }
+}
+
+async function loadDocumentPrintTemplate(orderType, templateIdRaw) {
+  const type = orderType === 'purchase' ? 2 : 1
+  let printTemplatesService
+  try {
+    // 懒加载打印模板服务，避免模块导入时提前初始化数据库连接池与环境变量。
+    printTemplatesService = require('../print-templates/print-templates.service')
+  } catch {
+    if (templateIdRaw != null && String(templateIdRaw).trim() !== '') {
+      throw new AppError('当前无法加载打印模板服务', 503, 'PRINT_TEMPLATE_UNAVAILABLE')
+    }
+    return null
+  }
+  if (templateIdRaw != null && String(templateIdRaw).trim() !== '') {
+    const id = Number(templateIdRaw)
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      throw new AppError('打印模板编号无效', 400, 'INVALID_TEMPLATE_ID')
+    }
+    const tpl = await printTemplatesService.findById(id)
+    if (Number(tpl.type) !== type) {
+      throw new AppError('所选打印模板类型与当前草稿单据类型不匹配', 400, 'PRINT_TEMPLATE_TYPE_MISMATCH')
+    }
+    return tpl
+  }
+  try {
+    const templates = await printTemplatesService.findAll({ type })
+    return templates.find(t => t.isDefault) || templates[0] || null
+  } catch {
+    return null
+  }
+}
+
+function createAssistantController(activeService = service, { loadTemplate = loadDocumentPrintTemplate } = {}) {
   const handle = (method, pathname) => async (req, res, next) => {
     try {
       const data = await activeService.dispatch(req, { method, pathname: typeof pathname === 'function' ? pathname(req) : pathname })
@@ -9,13 +66,190 @@ function createAssistantController(activeService = service) {
       return successResponse(res, data)
     } catch (error) { return next(error) }
   }
+  const exportDraft = async (req, res, next) => {
+    try {
+      const format = String(req.query.format || 'xlsx').trim().toLowerCase()
+      if (!['xlsx', 'pdf'].includes(format)) {
+        throw new AppError('导出格式仅支持 xlsx 或 pdf', 400, 'INVALID_EXPORT_FORMAT')
+      }
+      const model = await activeService.dispatch(req, {
+        method: 'GET',
+        pathname: `/tasks/${encodeURIComponent(req.params.id)}/export-data`,
+      })
+      const template = await loadTemplate(model.orderType, req.query.templateId)
+      const filename = buildExportFilename(model, template)
+      const encodedName = encodeURIComponent(filename)
+      const buffer = format === 'pdf'
+        ? await buildDraftPdfBuffer(model, template)
+        : await buildDraftXlsxBuffer(model, template)
+      res.setHeader('Cache-Control', 'no-store')
+      res.setHeader('Content-Type', format === 'pdf'
+        ? 'application/pdf'
+        : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+      res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodedName}.${format}`)
+      return res.send(buffer)
+    } catch (error) { return next(error) }
+  }
+  const listMemories = async (req, res, next) => {
+    try {
+      const a = actorFromReq(req)
+      return successResponse(res, await loadMemoryFeedbackService().listUserMemories(a.id, a.warehouseIds), '查询成功')
+    } catch (e) { return next(e) }
+  }
+  const saveMemory = async (req, res, next) => {
+    try {
+      const a = actorFromReq(req)
+      return successResponse(res, await loadMemoryFeedbackService().saveUserMemory(a.id, a.warehouseIds, req.body || {}), '已记住该习惯', 201)
+    } catch (e) { return next(e) }
+  }
+  const updateMemory = async (req, res, next) => {
+    try {
+      const a = actorFromReq(req)
+      return successResponse(res, await loadMemoryFeedbackService().updateUserMemory(a.id, a.warehouseIds, Number(req.params.id), req.body || {}), '已更新习惯')
+    } catch (e) { return next(e) }
+  }
+  const deleteMemory = async (req, res, next) => {
+    try {
+      const a = actorFromReq(req)
+      return successResponse(res, await loadMemoryFeedbackService().deleteUserMemory(a.id, Number(req.params.id)), '已删除习惯')
+    } catch (e) { return next(e) }
+  }
+  const submitFeedback = async (req, res, next) => {
+    try {
+      const a = actorFromReq(req)
+      return successResponse(res, await loadMemoryFeedbackService().submitFeedback(a, req.body || {}), '感谢反馈', 201)
+    } catch (e) { return next(e) }
+  }
+  const feedbackQueue = async (req, res, next) => {
+    try {
+      return successResponse(res, await loadMemoryFeedbackService().listFeedbackQueue({
+        status: req.query.status || 'pending',
+        rating: req.query.rating || 'down',
+        limit: req.query.limit,
+      }), '查询成功')
+    } catch (e) { return next(e) }
+  }
+  const reviewFeedback = async (req, res, next) => {
+    try {
+      const a = actorFromReq(req)
+      return successResponse(res, await loadMemoryFeedbackService().reviewFeedback(Number(req.params.id), req.body || {}, a), '审核完成')
+    } catch (e) { return next(e) }
+  }
+  const listExperiences = async (req, res, next) => {
+    try {
+      const a = actorFromReq(req)
+      return successResponse(res, await loadMemoryFeedbackService().listExperiences(a.id, { includeGlobal: a.canManageGlobal }), '查询成功')
+    } catch (e) { return next(e) }
+  }
+  const createGlobalExperience = async (req, res, next) => {
+    try {
+      const a = actorFromReq(req)
+      return successResponse(res, await loadMemoryFeedbackService().createGlobalExperience(req.body || {}, a), '已添加全局经验', 201)
+    } catch (e) { return next(e) }
+  }
+  const setExperienceStatus = async (req, res, next) => {
+    try {
+      const a = actorFromReq(req)
+      return successResponse(res, await loadMemoryFeedbackService().setExperienceStatus(Number(req.params.id), req.body?.status, a, a.canManageGlobal), '状态已更新')
+    } catch (e) { return next(e) }
+  }
+  const deleteExperience = async (req, res, next) => {
+    try {
+      const a = actorFromReq(req)
+      return successResponse(res, await loadMemoryFeedbackService().deleteExperience(Number(req.params.id), a, a.canManageGlobal), '已删除经验')
+    } catch (e) { return next(e) }
+  }
+  const promptContext = async (req, res, next) => {
+    try {
+      const a = actorFromReq(req)
+      res.setHeader('Cache-Control', 'no-store')
+      return successResponse(res, await loadMemoryFeedbackService().loadPromptContextForActor(a.id, a.warehouseIds, req.query.q || ''), '查询成功')
+    } catch (e) { return next(e) }
+  }
+  const listEntityNotes = async (req, res, next) => {
+    try {
+      const a = actorFromReq(req)
+      return successResponse(res, await loadEntityNotesService().listEntityNotes({
+        entityType: req.query.entityType || undefined,
+        entityId: req.query.entityId || undefined,
+        keyword: req.query.keyword || undefined,
+        includeDisabled: req.query.includeDisabled !== '0',
+      }, a), '查询成功')
+    } catch (e) { return next(e) }
+  }
+  const createEntityNote = async (req, res, next) => {
+    try {
+      const a = actorFromReq(req)
+      return successResponse(res, await loadEntityNotesService().createEntityNote(req.body || {}, a), '已保存往来习惯备注', 201)
+    } catch (e) { return next(e) }
+  }
+  const updateEntityNote = async (req, res, next) => {
+    try {
+      const a = actorFromReq(req)
+      return successResponse(res, await loadEntityNotesService().updateEntityNote(Number(req.params.id), req.body || {}, a), '已更新往来习惯备注')
+    } catch (e) { return next(e) }
+  }
+  const deleteEntityNote = async (req, res, next) => {
+    try {
+      const a = actorFromReq(req)
+      return successResponse(res, await loadEntityNotesService().deleteEntityNote(Number(req.params.id), a), '已删除往来习惯备注')
+    } catch (e) { return next(e) }
+  }
+  const orderCheck = async (req, res, next) => {
+    try {
+      const a = actorFromReq(req)
+      res.setHeader('Cache-Control', 'no-store')
+      return successResponse(res, await loadOrderCheckService().checkOrderAgainstHabits(req.body || {}, a), '巡检完成')
+    } catch (e) { return next(e) }
+  }
+
+  const chatStream = async (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
+    res.setHeader('Cache-Control', 'no-cache, no-store')
+    res.setHeader('Connection', 'keep-alive')
+    res.setHeader('X-Accel-Buffering', 'no')
+    if (typeof res.flushHeaders === 'function') res.flushHeaders()
+
+    const writeEvent = (event, payload) => {
+      if (res.writableEnded || res.destroyed) return
+      res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`)
+    }
+
+    try {
+      const data = await activeService.dispatch(req, {
+        method: 'POST',
+        pathname: '/chat',
+        onProgress: label => writeEvent('status', { label: String(label || '正在处理…') }),
+      })
+      writeEvent('done', { success: true, data })
+    } catch (error) {
+      writeEvent('error', {
+        message: error?.message || '小满暂时连不上，请稍后重试。',
+        status: Number(error?.statusCode || error?.status || 500),
+        code: error?.code || 'ASSISTANT_ERROR',
+      })
+    } finally {
+      if (!res.writableEnded) res.end()
+    }
+  }
+
   return {
     health: handle('GET', '/health'), me: handle('GET', '/me'), tools: handle('GET', '/tools'), list: handle('GET', '/tasks'),
+    clearCompleted: handle('DELETE', '/tasks/completed'),
     chat: handle('POST', '/chat'),
+    chatStream,
     detail: handle('GET', req => `/tasks/${encodeURIComponent(req.params.id)}`),
+    remove: handle('DELETE', req => `/tasks/${encodeURIComponent(req.params.id)}`),
+    exportDraft,
     confirm: handle('POST', req => `/tasks/${encodeURIComponent(req.params.id)}/confirm`),
+    cancelDraft: handle('POST', req => `/tasks/${encodeURIComponent(req.params.id)}/cancel`),
     resume: handle('POST', req => `/tasks/${encodeURIComponent(req.params.id)}/resume`),
     saleDraft: handle('POST', req => `/tasks/${encodeURIComponent(req.params.id)}/sale-draft`),
+    listMemories, saveMemory, updateMemory, deleteMemory,
+    submitFeedback, feedbackQueue, reviewFeedback,
+    listExperiences, createGlobalExperience, setExperienceStatus, deleteExperience,
+    promptContext,
+    listEntityNotes, createEntityNote, updateEntityNote, deleteEntityNote, orderCheck,
   }
 }
 

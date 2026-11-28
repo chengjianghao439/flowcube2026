@@ -23,6 +23,7 @@ import {
   type NavMenuSection,
   type TopNavSection,
 } from '@/router/routeRegistry'
+import xiaomanLogo from '@/assets/brand/xiaoman-logo.svg'
 
 const TOP_NAV_SECTIONS: TopNavSection[] = buildTopNavSections()
 
@@ -73,6 +74,14 @@ function NavItemLink(props: {
           : 'text-muted-foreground hover:bg-muted hover:text-foreground'
       )}
     >
+      {path === '/assistant' && (
+        <img
+          src={xiaomanLogo}
+          alt=""
+          aria-hidden="true"
+          className="mr-0.5 -ml-0.5 h-[18px] w-[18px] shrink-0 object-contain"
+        />
+      )}
       {label}
     </Link>
   )

@@ -200,7 +200,7 @@ export default function DashboardPage() {
             <>
               <Button variant="outline" onClick={() => setLibOpen(v => !v)}>
                 组件库
-                {addable.length > 0 && <span className="ml-1 rounded-full bg-primary/10 px-1.5 text-xs text-primary">{addable.length}</span>}
+                {addable.length > 0 && <span className="ml-1 rounded-[6px] bg-primary/10 px-1.5 text-xs text-primary">{addable.length}</span>}
               </Button>
               <Button variant="outline" onClick={resetDefault}>
                 载入推荐

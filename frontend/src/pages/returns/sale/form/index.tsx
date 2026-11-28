@@ -670,7 +670,7 @@ function TaskProgressCard({ task }: { task: SaleReturn['task'] }) {
             const isCurrent = idx === currentIdx
             return (
               <div key={step.status} className="flex items-center gap-1 flex-1 last:flex-none">
-                <div className={`flex items-center gap-1.5 px-2 py-1 rounded-full text-xs font-medium whitespace-nowrap ${
+                <div className={`flex items-center gap-1.5 px-2 py-1 rounded-[8px] text-xs font-medium whitespace-nowrap ${
                   isDone ? 'bg-primary/10 text-primary'
                     : isCurrent ? 'bg-warning/10 text-warning-ink border border-warning/30'
                     : 'bg-muted/30 text-muted-foreground'
@@ -733,7 +733,7 @@ function ReverseTaskCard({ reverse }: { reverse: SaleReturnReverseTask }) {
             const isCurrent = idx === currentIdx
             return (
               <div key={step.status} className="flex items-center gap-1 flex-1 last:flex-none">
-                <div className={`flex items-center gap-1.5 px-2 py-1 rounded-full text-xs font-medium whitespace-nowrap ${
+                <div className={`flex items-center gap-1.5 px-2 py-1 rounded-[8px] text-xs font-medium whitespace-nowrap ${
                   isDone ? 'bg-primary/10 text-primary'
                     : isCurrent ? 'bg-warning/10 text-warning-ink border border-warning/30'
                     : 'bg-muted/30 text-muted-foreground'

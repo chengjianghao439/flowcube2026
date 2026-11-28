@@ -49,6 +49,9 @@ beforeEach(async () => {
     if (url.endsWith('/confirm')) return response(confirmed)
     if (url.endsWith('/resume')) return response(resumed)
     if (url.endsWith('/sale-draft')) return response(saleDraftChange)
+    if (init?.method === 'DELETE' && url.endsWith('/tasks/completed')) return response({ deletedCount: 1 })
+    if (init?.method === 'DELETE' && /\/tasks\/[^/]+$/.test(url)) return response({ deleted: true, id: url.split('/').pop() })
+    if (init?.method === 'POST' && /\/tasks\/[^/]+\/cancel$/.test(url)) return response(saleDraftChange)
     if (init?.method === 'GET' || !init?.method) return response({ task: tasks[0] })
     throw new Error('Unexpected synthetic request')
   })
@@ -194,6 +197,7 @@ test('重新进入有两张待办时没有默认确认卡，补客户名接续�
   tasks = [task({ reviewRequired: true }), task({ id: 'task-2', userText: '给合成乙开单', reviewRequired: true })]
   await render()
   expect(queryByRole(host, 'button', { name: '确认建单' })).toBeNull()
+  expect(host.textContent).not.toContain('有多条待续办记录')
   expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/resume'))).toBe(false)
   chat = { task: null, detachTask: true, historyLookup: true, historyQuery: '继续上次的销售草稿', reply: '请给出客户全称' }
   await send('继续上次的销售草稿')
@@ -603,3 +607,79 @@ test.each([['B2-reserve', '原占库已释放，当前仍占 0 个'], ['D-settle
     expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/confirm'))).toBe(false)
   },
 )
+
+test('最近记录支持删除，删除当前选中记录后回到欢迎页且不影响其余记录', async () => {
+  tasks = [
+    task({ id: 'task-del-1', graph: 'A-inventory', state: 'DONE', userText: '查百隆铰链库存', preview: undefined, reply: '现存 120' }),
+    task({ id: 'task-keep-2', graph: 'A-inventory', state: 'DONE', userText: '查滑轨库存', preview: undefined, reply: '现存 80' }),
+  ]
+  await render()
+  expect(host.textContent).toContain('查百隆铰链库存')
+  expect(host.textContent).toContain('查滑轨库存')
+
+  await click('删除记录：查百隆铰链库存')
+  const dialog = getByRole(document.body, 'dialog', { name: '删除最近记录' })
+  await act(async () => getByRole(dialog, 'button', { name: '确认删除' }).click())
+
+  const delCall = fetchMock.mock.calls.find(([url, init]) => String(url).endsWith('/tasks/task-del-1') && init?.method === 'DELETE')
+  expect(delCall).toBeTruthy()
+  expect(queryByRole(host, 'button', { name: /打开记录：.*查百隆铰链库存/ })).toBeNull()
+  expect(getByRole(host, 'button', { name: /打开记录：.*查滑轨库存/ })).toBeTruthy()
+  expect(getByRole(host, 'heading', { name: '今天想先办哪件事？' })).toBeTruthy()
+})
+
+test('结构化查询结果自动渲染数据表格，支持搜索筛选、一键清空已完成与多轮回放', async () => {
+  tasks = [
+    task({
+      id: 'task-month-1',
+      graph: 'Q-trade-stats',
+      state: 'DONE',
+      userText: '查一下月销量',
+      preview: undefined,
+      turns: [
+        { role: 'user', text: '查一下月销量' },
+        { role: 'assistant', text: '共查到 2 张销售单' },
+        { role: 'user', text: '按天看看' },
+        { role: 'assistant', text: '按天销量汇总如下' },
+      ],
+      result: {
+        direction: 'sale',
+        granularity: 'month',
+        byMonth: [{ month: '2026-11', orderCount: 2, totalQty: 15, completedQty: 10, totalAmount: 330 }],
+        exports: [],
+      },
+    }),
+    task({ id: 'task-draft-2', graph: 'B-sale-draft', state: 'AWAITING_CONFIRM', userText: '给宏达开销售单' }),
+  ]
+  await render()
+  await click('打开记录：交易明细查询，查一下月销量')
+
+  // 多轮完整回放
+  expect(host.textContent).toContain('按天看看')
+  expect(host.textContent).toContain('按天销量汇总如下')
+  // 结构化表格渲染
+  const tableRegion = getByRole(host, 'region', { name: /按月销售汇总/ })
+  expect(tableRegion.textContent).toContain('2026-11')
+  expect(tableRegion.textContent).toContain('¥330.00')
+
+  // 搜索筛选最近记录
+  act(() => {
+    const search = getByRole(host, 'searchbox', { name: '筛选最近记录' }) as HTMLInputElement
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(search, '宏达')
+    search.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  expect(queryByRole(host, 'button', { name: /打开记录：.*查一下月销量/ })).toBeNull()
+  expect(getByRole(host, 'button', { name: /打开记录：.*给宏达开销售单/ })).toBeTruthy()
+
+  // 一键清空已完成记录（保留待确认草稿）
+  act(() => {
+    const search = getByRole(host, 'searchbox', { name: '筛选最近记录' }) as HTMLInputElement
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(search, '')
+    search.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await click('清空已完成记录')
+  const dialog = getByRole(document.body, 'dialog', { name: '清空已完成记录' })
+  await act(async () => getByRole(dialog, 'button', { name: '确认清空' }).click())
+  expect(queryByRole(host, 'button', { name: /打开记录：.*查一下月销量/ })).toBeNull()
+  expect(getByRole(host, 'button', { name: /打开记录：.*给宏达开销售单/ })).toBeTruthy()
+})

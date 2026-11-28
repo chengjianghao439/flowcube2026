@@ -126,6 +126,7 @@ app.use('/api/warehouse-tasks', require('./modules/warehouse-tasks/warehouse-tas
 app.use('/api/price-lists',    require('./modules/price-lists/price-lists.routes'))
 app.use('/api/price-change',   require('./modules/price-change/price-change.routes'))
 app.use('/api/categories',    require('./modules/categories/categories.routes'))
+app.use('/api/knowledge',     require('./modules/knowledge/knowledge.routes'))
 app.use('/api/print-templates', require('./modules/print-templates/print-templates.routes'))
 app.use('/api/printers',       require('./modules/printers/printers.routes'))
 app.use('/api/print-jobs',     require('./modules/print-jobs/print-jobs.routes'))

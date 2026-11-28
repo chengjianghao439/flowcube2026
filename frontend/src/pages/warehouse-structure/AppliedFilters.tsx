@@ -8,7 +8,7 @@ export function AppliedFilters({ chips, onClear }: {
 }) {
   return <FilterCard>
     {chips.map(({ key, label, onRemove }) => (
-      <span key={key} className="inline-flex items-center gap-1 rounded-full bg-muted px-3 py-1 text-xs text-muted-foreground">
+      <span key={key} className="inline-flex items-center gap-1 rounded-[8px] bg-muted px-3 py-1 text-xs text-muted-foreground">
         {label}
         <button type="button" onClick={onRemove} className="rounded text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           aria-label={`移除「${label}」`}>

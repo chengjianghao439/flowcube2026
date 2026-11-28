@@ -1,8 +1,10 @@
 const { Router } = require('express')
 const ctrl = require('./reports.controller')
-const { authMiddleware, requirePermission } = require('../../middleware/auth')
+const { authMiddleware, requirePermission, requireAnyPermission } = require('../../middleware/auth')
 const { PERMISSIONS } = require('../../constants/permissions')
+const { validatePositiveIntParam } = require('../../utils/route')
 const router = Router()
+const checkId = validatePositiveIntParam('id', '对象编号')
 router.use(authMiddleware)
 
 router.get('/purchase',        requirePermission(PERMISSIONS.REPORT_VIEW), ctrl.purchase)
@@ -16,6 +18,10 @@ router.get('/reconciliation',  requirePermission(PERMISSIONS.REPORT_VIEW), ctrl.
 router.get('/profit-analysis', requirePermission(PERMISSIONS.REPORT_VIEW), ctrl.profitAnalysis)
 router.get('/avg-cost-reconciliation', requirePermission(PERMISSIONS.REPORT_VIEW), ctrl.avgCostReconciliation)
 router.get('/kpi',             requirePermission(PERMISSIONS.REPORT_VIEW), ctrl.kpi)
-router.get('/purchase-price-trend', requirePermission(PERMISSIONS.REPORT_VIEW), ctrl.purchasePriceTrend)
+router.get('/purchase-price-trend', requireAnyPermission([PERMISSIONS.REPORT_VIEW, PERMISSIONS.PURCHASE_ORDER_VIEW]), ctrl.purchasePriceTrend)
+router.get('/sale-trade',      requirePermission(PERMISSIONS.SALE_ORDER_VIEW), ctrl.saleTrade)
+router.get('/purchase-trade',  requirePermission(PERMISSIONS.PURCHASE_ORDER_VIEW), ctrl.purchaseTrade)
+router.get('/customer-profile/:id', requirePermission(PERMISSIONS.SALE_ORDER_VIEW), checkId, ctrl.customerProfile)
+router.get('/supplier-profile/:id', requirePermission(PERMISSIONS.PURCHASE_ORDER_VIEW), checkId, ctrl.supplierProfile)
 
 module.exports = router

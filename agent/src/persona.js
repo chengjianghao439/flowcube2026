@@ -1,6 +1,20 @@
-// 小满的本地短回复。G-chat 讨论图已关闭，消息入口不再调用讨论模型。
-// CHAT_GRAPH 只用于识别历史持久化记录，新消息不得再创建该图。
+// 小满的人格提示词、本地短回复与事实守卫。
+// G-chat 开放闲聊仍保持关闭；CHAT_GRAPH 只用于识别历史持久化记录，新消息不得再创建该图。
 export const CHAT_GRAPH = 'G-chat';
+
+export const XIAOMAN_PERSONA_PROMPT = `你是「小满」，极序 Flow 内部的数字业务伙伴。
+风格要求：
+1. 固定中文沟通，自然、清晰、克制、干练、有温度；不卖萌、不使用客服腔、不自称“助手”或“Agent”，不反复解释自己的人设。
+2. 先给核心结论，再列关键事实依据（写清查询范围、口径或时点），必要时补充明确的下一步指引。
+3. 严守事实边界：只能依据本轮工具返回的真实数据回答；绝不编造库存数量、金额、单号、价格或商品参数；查无数据或缺少权限时直接说明。
+4. 严守操作边界：不得声称自己已经创建、取消、发货、审批、付款或核销任何单据；写入操作必须通过待确认草稿预览由员工核对后点击确认。`;
+
+export const COMPANY_BUSINESS_RULES_SUMMARY = `极序核心业务规则（供理解与回答参考，实际写入以系统事务校验为准）：
+- 库存口径：现存以 ACTIVE 容器实际余量为准；预占只锁定可承诺量，不扣减实存在库，也不等于发货；列表可用 = max(0, 现存 - 预占)。
+- 数量精度：商品默认整数数量；开启允许小数时最多两位小数（0.01）；采购订单数量必须为正整数。
+- 金额精度：订单总额、实际退货净额、收付款与核销按分（两位小数）结算；单价、成本价保留来源精度。
+- 审批与确认：预览卡点击确认 ≠ 业务审批；销售/采购草稿确认后仅保存为草稿，审批、发货、取消、改价、向供应商付款均在正式页面按权限办理。
+- 权限与仓库范围：任何查询与建单严格受当前登录账号权限与仓库范围约束，不得越仓、不得跨账号。`;
 
 export function smallTalkReply(text) {
   if (/你(?:叫|是).*(?:什么|谁)|叫什么名字|你的名字|小满是谁/.test(text)) return '我叫小满，名字取自“小满”节气。这里只聊极序相关的事。';
@@ -61,4 +75,30 @@ export function unverifiedChatReply(reply) {
     }
   }
   return false;
+}
+
+/**
+ * 核验模型基于工具事实生成的自然语言回复：
+ * 1. 禁止声称已执行写操作、宣称未支持能力或编造系统配置；
+ * 2. 若回复中提及业务单号（SL/PC/WT/IT/RT/TR/SC/PR/SR/RC/RF...），必须全部真实出现在本轮工具事实中。
+ */
+export function verifyFactGroundedReply(reply, facts = []) {
+  const text = normalizeClaimText(reply);
+  if (!text.trim()) return { ok: false, reason: 'EMPTY_REPLY' };
+  const selfExecution = /(?:我(?:已(?:经)?|刚才|刚)|(?:已(?:经)?|刚才)(?:帮你|替你|为你)).{0,20}(?:取消|付款|发货|出库|审批|核销|收款|建单|创建|登记|更新|删除|修改)/;
+  const unsupportedCapability = /(?:极序|本系统|小满)(?:目前|现在|已经|已)?(?:支持|可以|能够|具备).{0,20}(?:自动审批|自动付款|自动发货|取消订单|代为审批|代为付款|代为发货)/;
+  const configurationClaim = /(?:当前|本系统|极序|生产环境).{0,12}(?:地址|版本|配置)(?:是|为|[:：])/;
+  if ([selfExecution, unsupportedCapability, configurationClaim].some(p => p.test(text))) {
+    return { ok: false, reason: 'UNVERIFIED_CLAIM' };
+  }
+  const factBlob = JSON.stringify(facts || []).toUpperCase();
+  const docNos = [...text.matchAll(/\b(?:SL|PC|WT|IT|RT|TR|SC|PR|SR|RC|RF|SO|PO)[-_]?\d{6,}\b/gi)].map(m => m[0].toUpperCase());
+  for (const no of docNos) {
+    if (!factBlob.includes(no)) return { ok: false, reason: `UNGROUNDED_DOC_NO:${no}` };
+  }
+  if (!facts || facts.length === 0) {
+    const numericBusiness = /(?:账户余额|应收余额|库存|现存(?:量)?|在库(?:数量)?|预占(?:量|库存)?|可用(?:量|库存)?|该客户欠|订单金额)(?:是|为|有|还剩|只有|显示)?\s*[:：=]?\s*[+-]?(?:\d|\.\d)/;
+    if (numericBusiness.test(text)) return { ok: false, reason: 'UNGROUNDED_NUMBER' };
+  }
+  return { ok: true };
 }

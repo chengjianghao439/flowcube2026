@@ -94,7 +94,7 @@ export default function SettingsPage() {
       // 刷新 Logo（所有品牌位立即更新）与设置列表（含 logo 时间戳键）
       qc.invalidateQueries({ queryKey: BRAND_LOGO_QUERY_KEY })
       qc.invalidateQueries({ queryKey: ['settings'] })
-      toast.success('Logo 已更新，品牌位已同步生效')
+      toast.success('公司 Logo 已更新，打印单据模板已同步生效')
     },
   })
 
@@ -152,7 +152,7 @@ export default function SettingsPage() {
           <div className="min-w-0 flex-1 space-y-2.5">
             <div>
               <p className="max-w-2xl text-sm leading-6 text-muted-foreground">
-                公司 Logo 显示于 ERP 顶栏与打印单据模板（销售单/采购单/出库单/仓库任务单）。支持 {LOGO_FRIENDLY}，≤2MB，上传后立即生效。
+                公司 Logo 仅用于打印单据模板（销售单/采购单/出库单/仓库任务单），不替换系统左上角极序标识。支持 {LOGO_FRIENDLY}，≤2MB，上传后立即生效。
               </p>
             </div>
             {editing && canUpdate ? (

@@ -131,20 +131,19 @@ export default function PdaWorkbench() {
           <div className="flex items-center justify-between gap-3">
             <div className="flex min-w-0 items-center gap-2">
               {/* 系统品牌（极序，产品门面恒为系统 Logo，不受公司 Logo 影响） */}
-              <SystemBrand boxClassName="h-7 w-7 rounded-lg" />
-              <p className="min-w-0 whitespace-normal [overflow-wrap:anywhere] text-xs font-mono text-muted-foreground tracking-wider uppercase">极序 Flow</p>
+              <SystemBrand variant="lockup" boxClassName="h-7 w-7 rounded-lg" wordmarkClassName="h-4" />
             </div>
             <button
               type="button"
               onClick={() => window.dispatchEvent(new Event('pda:check-update'))}
-              className="min-h-11 rounded-full border border-border px-3 py-1 text-[11px] font-medium text-muted-foreground motion-safe:active:scale-95"
+              className="min-h-11 rounded-[8px] border border-border px-3 py-1 text-[11px] font-medium text-muted-foreground motion-safe:active:scale-95"
             >
               检查更新
             </button>
           </div>
           <div className="mt-1 flex items-center justify-between">
             <h1 className="text-xl font-semibold text-foreground">{greeting}，{visibleAccountIdentity(user ?? {}).name}</h1>
-            <span className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold ${roleColor}`}>{roleLabel}</span>
+            <span className={`rounded-[6px] border px-2.5 py-0.5 text-xs font-semibold ${roleColor}`}>{roleLabel}</span>
           </div>
           <p className="mt-0.5 text-sm text-muted-foreground">
             {formatDisplayDateTime(new Date())}
@@ -181,7 +180,7 @@ export default function PdaWorkbench() {
                   key={op.path}
                   type="button"
                   onClick={() => navigate(op.path)}
-                  className="flex min-h-11 shrink-0 items-center gap-1.5 rounded-full border border-border bg-muted/40 px-3 py-1.5 text-xs text-foreground motion-safe:active:scale-95 transition-all motion-reduce:transition-none"
+                  className="flex min-h-11 shrink-0 items-center gap-1.5 rounded-[8px] border border-border bg-muted/40 px-3 py-1.5 text-xs text-foreground motion-safe:active:scale-95 transition-all motion-reduce:transition-none"
                 >
                   <span className="font-medium">{op.label}</span>
                   <span className="font-bold text-destructive-ink tabular-nums">{count > 99 ? '99+' : count}</span>
@@ -235,7 +234,7 @@ export default function PdaWorkbench() {
                       <span className={`relative flex h-12 w-12 items-center justify-center rounded-xl ${tone.iconBg}`}>
                         <Icon className={`h-6 w-6 ${tone.iconColor}`} />
                         {count > 0 && (
-                          <span className="absolute -right-1.5 -top-1.5 flex h-5 min-w-5 items-center justify-center rounded-full bg-destructive px-1 text-[10px] font-bold text-white tabular-nums">
+                          <span className="absolute -right-1.5 -top-1.5 flex h-5 min-w-5 items-center justify-center rounded-[6px] bg-destructive px-1 text-[10px] font-bold text-white tabular-nums">
                             {count > 99 ? '99+' : count}
                           </span>
                         )}
@@ -270,7 +269,7 @@ export default function PdaWorkbench() {
                             <span className={`relative flex h-12 w-12 items-center justify-center rounded-xl ${tone.iconBg}`}>
                               <Icon className={`h-6 w-6 ${tone.iconColor}`} />
                               {count > 0 && (
-                                <span className="absolute -right-1.5 -top-1.5 flex h-5 min-w-5 items-center justify-center rounded-full bg-destructive px-1 text-[10px] font-bold text-white tabular-nums">
+                                <span className="absolute -right-1.5 -top-1.5 flex h-5 min-w-5 items-center justify-center rounded-[6px] bg-destructive px-1 text-[10px] font-bold text-white tabular-nums">
                                   {count > 99 ? '99+' : count}
                                 </span>
                               )}

@@ -67,8 +67,8 @@ function SuggestionRow({ c, onTap, disabled }: {
         <p className="font-medium text-foreground"><MapPin className="mr-1 inline h-3.5 w-3.5 text-muted-foreground" />{c.locationCode||'无库位'}</p>
         <div className="mt-0.5 flex items-center gap-2">
           <p className="font-mono text-xs text-muted-foreground">{c.barcode}</p>
-          <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${c.containerKind === 'plastic_box' ? 'bg-warning/10 text-warning-ink' : 'bg-muted text-muted-foreground'}`}>{kindLabel}</span>
-          {c.expDate && <span className="rounded-full bg-warning/10 px-1.5 py-0.5 text-[10px] font-medium text-warning-ink">效期 {String(c.expDate).slice(0, 10)}</span>}
+          <span className={`rounded-[6px] px-1.5 py-0.5 text-[10px] font-medium ${c.containerKind === 'plastic_box' ? 'bg-warning/10 text-warning-ink' : 'bg-muted text-muted-foreground'}`}>{kindLabel}</span>
+          {c.expDate && <span className="rounded-[6px] bg-warning/10 px-1.5 py-0.5 text-[10px] font-medium text-warning-ink">效期 {String(c.expDate).slice(0, 10)}</span>}
         </div>
       </div>
       <div className="text-right">

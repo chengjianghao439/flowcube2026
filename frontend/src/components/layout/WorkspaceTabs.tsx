@@ -248,7 +248,7 @@ export function WorkspaceTabs() {
               key={tab.key}
               role="presentation"
               className={cn(
-                'group relative flex h-8 shrink-0 select-none items-center rounded-md text-sm font-medium transition-colors',
+                'group relative flex h-8 shrink-0 select-none items-center rounded-[8px] text-sm font-medium transition-colors',
                 isActive
                   ? 'bg-muted text-foreground'
                   : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground'
@@ -256,7 +256,7 @@ export function WorkspaceTabs() {
             >
               {/* Active 底部指示线 */}
               {isActive && (
-                <span className="absolute bottom-0 left-2 right-2 h-0.5 rounded-full bg-primary" />
+                <span className="absolute bottom-0 left-1.5 right-1.5 h-0.5 rounded-full bg-primary" />
               )}
 
               <button
@@ -268,7 +268,10 @@ export function WorkspaceTabs() {
                 tabIndex={tab.key === focusKey ? 0 : -1}
                 onClick={() => handleTabClick(tab.key, tab.path)}
                 onKeyDown={e => handleTabKeyDown(e, tab.key)}
-                className="flex h-full items-center gap-1.5 rounded-md px-3 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                className={cn(
+                  'flex h-full items-center gap-1.5 rounded-[8px] outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring',
+                  tab.closable ? 'pl-2.5 pr-1' : 'px-2.5',
+                )}
               >
                 <span className="whitespace-nowrap leading-none" title={tab.title}>{tab.title}</span>
                 {/* 未保存变更指示点 */}
@@ -280,15 +283,15 @@ export function WorkspaceTabs() {
                   type="button"
                   onClick={e => handleClose(e, tab.key)}
                   className={cn(
-                    'mr-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                    'mr-1 flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] outline-none focus-visible:ring-2 focus-visible:ring-ring',
                     'transition-all duration-100',
                     'opacity-0 group-hover:opacity-50 focus-visible:!opacity-100',
-                    isActive && 'opacity-30',
+                    isActive && 'opacity-40',
                     'hover:!opacity-100 hover:bg-destructive/20 hover:text-destructive-ink'
                   )}
                   aria-label={`关闭 ${tab.title}`}
                 >
-                  <X className="h-2.5 w-2.5" />
+                  <X className="h-3 w-3" />
                 </button>
               )}
             </div>
@@ -308,7 +311,7 @@ export function WorkspaceTabs() {
               openMenu(e.key === 'ArrowDown' ? 0 : 1)
             }
           }}
-          className="flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground outline-none transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+          className="flex h-7 w-7 items-center justify-center rounded-[6px] text-muted-foreground outline-none transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
           aria-label="标签操作"
           aria-haspopup="menu"
           aria-expanded={menuOpen}

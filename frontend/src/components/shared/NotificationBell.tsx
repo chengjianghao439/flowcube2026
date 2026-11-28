@@ -85,9 +85,9 @@ export default function NotificationBell() {
       <IconButton
         icon={Bell}
         label={`通知中心${total > 0 ? `，${total} 条待处理` : ''}`}
-        className="relative h-9 w-9 rounded-lg text-muted-foreground hover:text-foreground"
+        className="relative h-9 w-9 rounded-[8px] text-muted-foreground hover:text-foreground"
         badge={total > 0 ? (
-          <span className="absolute -top-0.5 -right-0.5 min-w-4 h-4 bg-destructive text-destructive-foreground text-[10px] rounded-full flex items-center justify-center px-1 font-bold">
+          <span className="absolute -top-0.5 -right-0.5 min-w-4 h-4 bg-destructive text-destructive-foreground text-[10px] rounded-[6px] flex items-center justify-center px-1 font-bold">
             {total > 99 ? '99+' : total}
           </span>
         ) : undefined}

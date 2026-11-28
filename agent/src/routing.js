@@ -6,6 +6,13 @@ import { receiptAllocationRequest } from './receipt-allocation.js';
 import { MONTHLY_GRAPH, monthlyRequest } from './monthly-reconciliation.js';
 import { CROSS_PERIOD, BACKFILL_ACTION, crossPeriodRequest } from './cross-period.js';
 import { RETURN_FINANCE, REFUND_EXECUTE, returnFinanceRequest } from './return-finance.js';
+import { orderQueryRequest } from './order-query.js';
+import { tradeQueryRequest } from './trade-query.js';
+import { analyticsQueryRequest } from './analytics-query.js';
+import { profileQueryRequest, repeatOrderRequest } from './profile-query.js';
+import { parseManualPurchaseRequest } from './manual-purchase.js';
+import { knowledgeQueryRequest } from './knowledge-query.js';
+import { parseExplicitMemoryRequest } from './memory-intent.js';
 
 // 消息分流与确定性业务规则共用一份定义，避免“入口判闲聊、后续却有业务规则”的漂移。
 const RULE_ROUTES = [
@@ -78,9 +85,9 @@ export function missingInventoryProduct(text) {
 // 真实对象或当前事实优先；概念/产品讨论必须有明确极序主题，未知话题默认不进入模型。
 const FLOW_IDENTIFIER = /\b(?:(?:SL|PC|WT|IT|RT|TR|SC|PR|SR|RC|SO|PO|AR|AP)[-_]?\d{6,}|[PCSI]\d{6,})\b/i;
 const FLOW_MARKER = /极序|\bFlowCube\b|(?:这个|这套|本)(?:系统|软件)/i;
-const FLOW_CONCEPT = /预占|占库|ATP|库存|应收|应付|账款|台账|核销|收款|补货|授信|审批|审核|盘点|拣货|分拣|上架|销售订单|采购订单|销售单|采购单|仓库作业/;
+const FLOW_CONCEPT = /预占|占库|ATP|库存|应收|应付|账款|台账|核销|收款|补货|授信|审批|审核|盘点|拣货|分拣|上架|销售订单|采购订单|销售单|采购单|仓库作业|退货|售后|调拨|发票|对账|月结|报销|入库|退款|退换|知识库/;
 // 极序必须是所讨论产品/流程的所属对象；仅作地点前缀或顺带提及不构成主题。
-const FLOW_TOPIC = /(?:极序(?:\s*Flow)?|\bFlowCube\b|(?:这个|这套|本)(?:系统|软件))(?:里|中|上|的|里的|中的)?\s*(?:(?:的|怎么|如何|为什么|能否|可以|无法|不能|查询|查|使用|操作|打开|进入|设置|管理|优化|改进|设计|聊聊|讨论|让|把)\s*){0,4}(?:页面|界面|表格|表单|按钮|导航|菜单|交互|布局|产品设计|文案|筛选|搜索|信息层级|功能|登录|权限|流程|配置|排错|报错|错误|连接|仓库|库存|现存|在库|可用|订单|账款|欠款|销售|采购|应收|应付|预占|占库|核销|收款|补货|审批|审核|盘点|拣货|上架|发货|出库)/i;
+const FLOW_TOPIC = /(?:极序(?:\s*Flow)?|\bFlowCube\b|(?:这个|这套|本)(?:系统|软件))(?:里|中|上|的|里的|中的)?\s*(?:(?:的|怎么|如何|为什么|能否|可以|无法|不能|查询|查|使用|操作|打开|进入|设置|管理|优化|改进|设计|聊聊|讨论|让|把|部分|全部|正常|普通|销售|采购|客户|供应商|仓库|库存|退货|售后|财务|跨期)\s*){0,5}(?:页面|界面|表格|表单|按钮|导航|菜单|交互|布局|产品设计|文案|筛选|搜索|信息层级|功能|登录|权限|流程|规则|规范|配置|排错|报错|错误|连接|仓库|库存|现存|在库|可用|订单|账款|欠款|销售|采购|应收|应付|预占|占库|核销|收款|补货|审批|审核|盘点|拣货|上架|发货|出库|退货|售后|调拨|发票|对账|月结|报销|入库|退款|知识库)/i;
 const EXPLANATION = /是什么(?:意思|含义)?|什么是|什么意思|如何理解|怎么理解|概念|原理|区别|解释|介绍|状态机/;
 const DISCUSSION = /怎么|如何|建议|设计|解释|介绍|聊聊|讨论|谈谈|你怎么看|有什么看法|是什么意思|什么意思|原理|区别|更清楚|更好用|排错|报错|错误|连不上|进不去|无法/;
 const DIRECT_LOOKUP = /^(?:小满[，,:：\s]*)?(?:(?:请你|请|麻烦你|麻烦|帮我|替我|给我|帮忙|能否|可以)\s*)*(?:查(?:一下|询|看)?|看看|看一下|核对|统计|列出|显示)/;
@@ -157,11 +164,27 @@ export function classifyMessage(input, { single = false } = {}) {
   const genericConcept = !FLOW_MARKER.test(text) && FLOW_CONCEPT.exec(conceptText)?.index === 0 && EXPLANATION.test(text);
   const scopedDiscussion = !identified && !reference && !directLookup && !CURRENT_FACT.test(text)
     && ((FLOW_TOPIC.test(text) && DISCUSSION.test(text)) || genericConcept);
-  const readingProgress = /卡点|简报|进度|待审批|待发货|待出库|状态/.test(text)
+  const readingProgress = /卡点|简报|进度|待审批|待发货|待出库|未发货|未出库|没发货|没出库|已发货|已出库|状态/.test(text)
     && !/(?:帮我|替我|直接|立即|马上).{0,5}(?:取消|删除|作废|付款|退款|发货|出库|审批|审核)/.test(text);
   if (!scopedDiscussion && !readingProgress && UNSUPPORTED_ACTION.test(text)) {
     return { kind: 'blocked', reply: blockedGuide(text) };
   }
+  const profileQuery = profileQueryRequest(text);
+  if (profileQuery) return { kind: 'profile-query', graph: profileQuery.graph, profileQuery };
+  const repeatOrder = repeatOrderRequest(text);
+  if (repeatOrder) return { kind: 'repeat-order', graph: 'B-sale-draft', repeatOrder };
+  const analyticsQuery = analyticsQueryRequest(text);
+  if (analyticsQuery) return { kind: 'analytics-query', graph: analyticsQuery.graph, analyticsQuery };
+  const tradeQuery = tradeQueryRequest(text);
+  if (tradeQuery) return { kind: 'trade-query', graph: tradeQuery.graph, tradeQuery };
+  const manualPurchase = parseManualPurchaseRequest(text);
+  if (manualPurchase) return { kind: 'manual-purchase', graph: manualPurchase.graph, manualPurchase };
+  const orderQuery = orderQueryRequest(text);
+  if (orderQuery) return { kind: 'order-query', graph: orderQuery.graph, orderQuery };
+  const knowledgeQuery = knowledgeQueryRequest(text);
+  if (knowledgeQuery) return { kind: 'knowledge-query', graph: knowledgeQuery.graph, knowledgeQuery };
+  const memoryReq = parseExplicitMemoryRequest(text);
+  if (memoryReq) return { kind: 'memory-save', memoryReq };
   if (reference && !identified) return { kind: 'clarify', reply: CLARIFY_BUSINESS_REPLY };
   if (identified) return { kind: 'business', graph: ruleGraphFor(text) };
   if (scopedDiscussion) return { kind: 'discussion' };

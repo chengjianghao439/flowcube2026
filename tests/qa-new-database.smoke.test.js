@@ -76,7 +76,16 @@ test('真实新库CLI走001—295及新SQL后正常执行严格296，最终13角
   assert.match(zpl, /^\^XA[\s\S]*\^GFA[\s\S]*\^XZ$/)
   const state = await projection(conn)
   assert.deepEqual(state.roles.map(r => ({ ...r, id: Number(r.id), is_system: Number(r.is_system) })), approved.map(({ id, code, name, remark, is_system }) => ({ id, code, name, remark, is_system })))
-  assert.deepEqual(state.permissions.map(r => `${Number(r.role_id)}:${r.permission}`).sort(), approved.flatMap(r => r.after.map(p => `${r.id}:${p}`)).sort())
+  // 296 之后的 307_seed_assistant_use_permission.sql 按既有业务权限向非 smoke_limited 角色幂等追加 assistant.use / knowledge.view。
+  const expectedPerms = approved.flatMap(r => {
+    const perms = new Set(r.after)
+    if (r.code !== 'smoke_limited') {
+      if (perms.has('dashboard.view') || perms.has('report.view')) perms.add('assistant.use')
+      if (perms.has('product.view') || perms.has('sale.order.view') || perms.has('purchase.order.view') || perms.has('inventory.view')) perms.add('knowledge.view')
+    }
+    return [...perms].map(p => `${r.id}:${p}`)
+  }).sort()
+  assert.deepEqual(state.permissions.map(r => `${Number(r.role_id)}:${r.permission}`).sort(), expectedPerms)
   const [done] = await conn.query('SELECT filename FROM db_migrations ORDER BY filename')
   const expectedFiles = fs.readdirSync(path.join(root, 'backend/src/database')).filter(f => f.endsWith('.sql')).sort()
   assert.deepEqual(done.map(r => r.filename), expectedFiles)

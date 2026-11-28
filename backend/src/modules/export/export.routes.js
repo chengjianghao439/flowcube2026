@@ -1,5 +1,5 @@
 const { Router } = require('express')
-const { authMiddleware, requirePermission } = require('../../middleware/auth')
+const { authMiddleware, requirePermission, requireAnyPermission } = require('../../middleware/auth')
 const { PERMISSIONS } = require('../../constants/permissions')
 const controller = require('./export.controller')
 const { companyScope } = require('../../middleware/companyScope')
@@ -10,6 +10,8 @@ router.use(authMiddleware)
 
 router.get('/purchase', requirePermission(PERMISSIONS.PURCHASE_ORDER_VIEW), controller.exportPurchase)
 router.get('/sale', requirePermission(PERMISSIONS.SALE_ORDER_VIEW), controller.exportSale)
+router.get('/sale-trade', requirePermission(PERMISSIONS.SALE_ORDER_VIEW), controller.exportSaleTrade)
+router.get('/purchase-trade', requirePermission(PERMISSIONS.PURCHASE_ORDER_VIEW), controller.exportPurchaseTrade)
 router.get('/reconciliation', requirePermission(PERMISSIONS.REPORT_VIEW), controller.exportReconciliation)
 router.get('/inbound-tasks', requirePermission(PERMISSIONS.INBOUND_ORDER_VIEW), controller.exportInboundTasks)
 router.get('/stock', requirePermission(PERMISSIONS.INVENTORY_VIEW), controller.exportStock)
@@ -47,6 +49,7 @@ router.get('/accounting-periods', companyScope, requirePermission(PERMISSIONS.AC
 router.get('/tax-adjustments', companyScope, requirePermission(PERMISSIONS.ACCOUNTING_LEDGER_VIEW), controller.exportTaxAdjustments)
 router.get('/companies', requirePermission(PERMISSIONS.ACCOUNTING_LEDGER_VIEW), controller.exportCompanies)
 router.get('/profit-analysis', requirePermission(PERMISSIONS.REPORT_VIEW), controller.exportProfitAnalysis)
+router.get('/purchase-price-trend', requireAnyPermission([PERMISSIONS.REPORT_VIEW, PERMISSIONS.PURCHASE_ORDER_VIEW]), controller.exportPurchasePriceTrend)
 router.get('/aging', requirePermission(PERMISSIONS.PAYMENT_VIEW), controller.exportAging)
 
 module.exports = router

@@ -28,6 +28,9 @@ FLOW_BASE_URL=http://127.0.0.1:3893 AGENT_DATA_DIR=/absolute/private/agent-tasks
 - `GET /me`、`GET /tools`：正式入口由原后端认证核对当前身份，独立服务每次向 Flow 核对。
 - `POST /chat {message, taskId?, choiceId?}`：查询或生成待确认任务，不接受文字代替确认。招呼和少数已核对的业务概念只在本地短回，不建任务、不调模型。`taskId` 是当前选中记录；原候选选择和明确改数量沿该任务继续，完整的新问题另建业务任务。`choiceId` 必须属于原候选集合，并重查原搜索；不可用任意 ID 绕过搜索。
 - `GET /tasks`：最多 30 条当前用户仍可访问的任务，最近更新在前；`GET /tasks/:id` 返回单条同形状安全视图。字段为 `id/graph/state/userText/reply/preview/result/error/candidates/revision/createdAt/updatedAt`。不返回原请求键、内部载荷、私有库存字段、角色权限或凭据；撤查看权、撤仓后隐藏原快照，预览超过有效期显示 `EXPIRED`。
+- `GET /tasks/:id/export?format=xlsx|pdf&templateId?`：严格绑定系统「打印模板」中对应类型（销售订单 `type=1` / 采购订单 `type=2`）的默认模板或指定模板导出当前用户本人有权限且仍在有效期的草稿（支持 `xlsx` 和 `pdf`），不另起第二套单据格式；导出不写业务库，确认落库仍走 `POST /tasks/:id/confirm`。
+- `GET/POST/PUT/DELETE /memories`：当前用户本人的长期操作习惯（默认仓库、客户/商品简称、回复风格与工作习惯），严格按 `userId` 隔离，默认仓库持续校验当前仓库范围；对话里说「记住：…」可直接写入。
+- `POST /feedback`、`GET /feedback/queue`、`POST /feedback/:id/review`、`GET/POST/PATCH/DELETE /experiences`、`GET /context`：单轮赞/踩纠错（自动脱敏凭据/手机号/邮箱）、个人即时生效经验、管理员（`knowledge.manage`）审核沉淀全局经验及运行时上下文召回。
 - `POST /tasks/:id/resume`：续办原查询，或核对已尝试提交的原回执和详情。仍待确认的草稿只返回原预览，进入写入需要单独使用确认接口。
 - `POST /tasks/:id/confirm {revision?}`：仍兼容不传版本的原调用；提供旧版预览版本返回 `409 PREVIEW_REVISION_CONFLICT`。选择、改量、确认、恢复共用任务锁。执行中的任务按原键及领域 action 查回执恢复，不重发写请求；已完成任务返回原结果，原收款任务恢复原第二段核销卡。
 - `/chat` 与 `/confirm` 响应仍为 `{reply, task:{id,graph,state,revision,userText}, preview?, result?, candidates?, diffs?}`。待确认时优先返回持久化预览，首次即包含与原任务相同的 `builtAt/expiresAt`，版本与恢复结果一致。候选项至少 `id/title`，可含 `type/subtitle/details`；资金账户未选时 `preview.account=null`、`preview.accounts` 保留，账户序号回复继续可用。
@@ -36,7 +39,7 @@ FLOW_BASE_URL=http://127.0.0.1:3893 AGENT_DATA_DIR=/absolute/private/agent-tasks
 
 例如先发送 `{ "message": "合成铰链库存" }` 得到候选，再发送 `{ "message": "选这个", "taskId": "原任务ID", "choiceId": 2 }`；待确认销售预览可发送 `{ "message": "把刚才的数量改成五个", "taskId": "原任务ID" }`。单行或明确行号才可改量，重读商品策略、客户价和库存后增加 `revision`，不执行写入；多行未指明时停下，执行中或结果未知时禁止修改和换键续写。
 
-已支持：查库存、销售草稿、销售占库、补货建议、采购草稿、往来台账、分两步登记收款与核销、仓库作业卡点、经营简报。口语「做个订单」「开单」「下一单」进入销售草稿；缺客户或商品时追问，不回一整份能力清单。正式全局搜索另需仪表盘权限，建单后的核验另需单据查看权限，不代授权限。完整列表最多核对 2000 条，超限/重复/总数变化停步。
+已支持：查库存（支持按原有格式导出库存 Excel）、条件查销售/采购订单列表（支持直接导出原有销售/采购单 Excel）、商品与往来交易明细及天/月销量趋势查询（`Q-trade-stats`，查询某产品卖出多少、天销量/月销量、给哪些客户出过、向供应商采购过什么等，并复用 `/api/export/sale-trade`、`/api/export/purchase-trade`、`/api/export/sale`、`/api/export/purchase` 原生 Excel 格式导出）、经营分析与追溯导出（`R-analytics`，覆盖利润/毛利与滞销库存 `/export/profit-analysis`、应收应付账龄 `/export/aging`、销售/采购退货 `/export/{sale,purchase}-returns`、出入库流水 `/export/inventory-logs` 与采购进价趋势 `/export/purchase-price-trend`）、依托现有商品大/小分类树的专业知识库问答（`K2-knowledge` / `knowledge.search`）、销售草稿、自由指定供应商建采购草稿（优先历史采购价兜底成本价，正整数数量校验）、销售占库、补货建议、按补货建议建采购草稿、按系统打印模板导出草稿 Excel/PDF 核对、往来台账、分两步登记收款与核销、仓库作业卡点、经营简报，以及配置模型后的有界多步只读分析推理（受 `verifyFactGroundedReply` 事实守卫保护）。口语「做个订单」「开单」「下一单」进入销售草稿；缺客户或商品时追问，不回一整份能力清单。正式全局搜索另需仪表盘权限，建单后的核验另需单据查看权限，不代授权限。完整列表最多核对 2000 条，超限/重复/总数变化停步。
 
 已匹配库存查询规则的业务提问，在模型未识别意图时继续按现有规则查询。明确指定仓库时，只查询当前账号可见的指定仓库，仍按现行规则处理未知仓库和无权仓库。
 

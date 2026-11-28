@@ -16,7 +16,7 @@ export const STATES = [
 const TRANSITIONS = {
   CREATED: ['DISAMBIGUATING', 'PLANNED', 'DRY_RUNNING', 'CANCELLED'],
   DISAMBIGUATING: ['PAUSED', 'PLANNED', 'DRY_RUNNING', 'CANCELLED', 'FAILED_FINAL'],
-  PAUSED: ['DISAMBIGUATING', 'DRY_RUNNING'],
+  PAUSED: ['DISAMBIGUATING', 'DRY_RUNNING', 'CANCELLED'],
   PLANNED: ['DRY_RUNNING', 'AWAITING_CONFIRM', 'CANCELLED'],
   DRY_RUNNING: ['PAUSED', 'AWAITING_CONFIRM', 'VERIFYING', 'DONE', 'FAILED_FINAL', 'CANCELLED'],
   AWAITING_CONFIRM: ['DISAMBIGUATING', 'CONFIRMED', 'EXPIRED', 'CANCELLED'],
@@ -220,7 +220,7 @@ export class TaskStore {
     const ordered = [];
     for (const id of candidates) {
       const task = this.tasks.get(id);
-      if (ownsTask(task, actor)) ordered.push(task);
+      if (ownsTask(task, actor) && !task.deletedAt) ordered.push(task);
     }
     ordered.sort((left, right) => sortTimestamp(right, orderBy).localeCompare(sortTimestamp(left, orderBy))
       || left.id.localeCompare(right.id));

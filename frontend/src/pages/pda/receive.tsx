@@ -93,7 +93,7 @@ function ProductCard({
           <div className="min-w-0">
             <PdaProductIdentity code={product.productCode} name={product.productName} view="overview" />
           </div>
-          <span className={`rounded-full px-2 py-0.5 text-xs font-semibold ${product.remainingQty > 0 ? 'bg-primary/10 text-primary' : 'bg-success/10 text-success-ink'}`}>
+          <span className={`rounded-[6px] px-2 py-0.5 text-xs font-semibold ${product.remainingQty > 0 ? 'bg-primary/10 text-primary' : 'bg-success/10 text-success-ink'}`}>
             剩余 {product.remainingQty}
           </span>
         </div>

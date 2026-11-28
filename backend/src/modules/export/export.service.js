@@ -262,8 +262,16 @@ async function getInboundTasksExportPayload(query) {
   })
 }
 
-async function getStockExportPayload(scopeWarehouseIds = null) {
+async function getStockExportPayload(scopeOrQuery = null) {
+  const isQueryObj = scopeOrQuery && !Array.isArray(scopeOrQuery) && typeof scopeOrQuery === 'object'
+  const scopeWarehouseIds = isQueryObj ? (scopeOrQuery.scopeWarehouseIds ?? null) : scopeOrQuery
+  const productId = isQueryObj && Number(scopeOrQuery.productId) > 0 ? Number(scopeOrQuery.productId) : null
+  const warehouseId = isQueryObj && Number(scopeOrQuery.warehouseId) > 0 ? Number(scopeOrQuery.warehouseId) : null
   const sc = scopeFilter(scopeWarehouseIds, 's.warehouse_id')
+  let extraSql = ''
+  const params = [...sc.params]
+  if (productId) { extraSql += ' AND s.product_id = ?'; params.push(productId) }
+  if (warehouseId) { extraSql += ' AND s.warehouse_id = ?'; params.push(warehouseId) }
   const [rows] = await pool.query(
     `SELECT p.code,p.name,c.name AS category_name,p.unit,w.name AS warehouse_name,
       s.quantity,COALESCE(NULLIF(p.cost_price, 0), p.sale_price, 0) AS cost_price,ROUND(s.quantity * COALESCE(NULLIF(p.cost_price, 0), p.sale_price, 0),4) AS value
@@ -271,9 +279,9 @@ async function getStockExportPayload(scopeWarehouseIds = null) {
      JOIN product_items p ON s.product_id=p.id
      JOIN inventory_warehouses w ON s.warehouse_id=w.id
      LEFT JOIN product_categories c ON p.category_id=c.id
-     WHERE p.deleted_at IS NULL AND w.deleted_at IS NULL${sc.sql}
+     WHERE p.deleted_at IS NULL AND w.deleted_at IS NULL${sc.sql}${extraSql}
      ORDER BY w.name,p.code`,
-    sc.params,
+    params,
   )
   return buildExportPayload({
     filenamePrefix: '当前库存',
@@ -1649,9 +1657,300 @@ async function getCompaniesExportPayload() {
   })
 }
 
+/** 商品/客户销售明细导出：沿用系统原生多 sheet 导出格式（汇总块 + 明细 + 按客户汇总 + 按商品汇总） */
+async function getSaleTradeExportPayload(query = {}) {
+  const data = await reportsService.querySaleTrade(query, { forExport: true })
+  const dateScope = query.startDate || query.endDate ? `${query.startDate || '起始'} 至 ${query.endDate || '至今'}` : '全部期间'
+  const summaryRows = [
+    ['报表类型', '商品销售明细与客户分布（不含已取消）'],
+    ['统计期间', dateScope],
+    ['单据数 / 明细行', `${data.summary.orderCount} 单 / ${data.summary.lineCount} 行`],
+    ['销售总数量（已出库）', `${data.summary.totalQty}（已出库 ${data.summary.completedQty}）`],
+    ['销售总金额（已出库）', `${data.summary.totalAmount.toFixed(2)}（已出库 ${data.summary.completedAmount.toFixed(2)}）`],
+  ]
+  return {
+    filename: `商品销售明细_${buildDateStamp()}`,
+    sheets: [
+      {
+        sheetName: '销售明细',
+        summaryRows,
+        columns: [
+          { header: '单号', key: 'order_no', width: 22 },
+          { header: '客户', key: 'customer_name', width: 20, wrapText: true },
+          { header: '仓库', key: 'warehouse_name', width: 16 },
+          { header: '状态', key: 'status_name', width: 10 },
+          { header: '商品编码', key: 'product_code', width: 16 },
+          { header: '商品名称', key: 'product_name', width: 24, wrapText: true },
+          { header: '型号规格', key: 'spec', width: 18 },
+          { header: '单位', key: 'unit', width: 8 },
+          { header: '数量', key: 'quantity', width: 12 },
+          { header: '已出库数量', key: 'completed_qty', width: 12 },
+          { header: '单价', key: 'unit_price', width: 12 },
+          { header: '金额', key: 'amount', width: 14 },
+          { header: '销售日期', key: 'sale_date', width: 14 },
+          { header: '经办人', key: 'operator_name', width: 12 },
+          { header: '创建时间', key: 'created_at', width: 20 },
+          { header: '备注', key: 'remark', width: 24 },
+        ],
+        rows: data.details.map(r => ({
+          order_no: r.orderNo,
+          customer_name: r.partyName,
+          warehouse_name: r.warehouseName,
+          status_name: r.statusName,
+          product_code: r.productCode,
+          product_name: r.productName,
+          spec: r.spec,
+          unit: r.unit,
+          quantity: r.quantity,
+          completed_qty: r.completedQty,
+          unit_price: r.unitPrice,
+          amount: r.amount,
+          sale_date: r.bizDate,
+          operator_name: r.operatorName,
+          created_at: r.createdAt,
+          remark: r.remark,
+        })),
+      },
+      {
+        sheetName: '按客户汇总',
+        columns: [
+          { header: '客户', key: 'party_name', width: 24, wrapText: true },
+          { header: '订单数', key: 'order_count', width: 12 },
+          { header: '总数量', key: 'total_qty', width: 14 },
+          { header: '已出库数量', key: 'completed_qty', width: 14 },
+          { header: '金额合计', key: 'total_amount', width: 16 },
+          { header: '最近销售日期', key: 'last_date', width: 14 },
+        ],
+        rows: data.byParty.map(r => ({
+          party_name: r.partyName,
+          order_count: r.orderCount,
+          total_qty: r.totalQty,
+          completed_qty: r.completedQty,
+          total_amount: r.totalAmount,
+          last_date: r.lastDate,
+        })),
+      },
+      {
+        sheetName: '按商品汇总',
+        columns: [
+          { header: '商品编码', key: 'product_code', width: 16 },
+          { header: '商品名称', key: 'product_name', width: 24, wrapText: true },
+          { header: '型号规格', key: 'spec', width: 18 },
+          { header: '单位', key: 'unit', width: 8 },
+          { header: '订单数', key: 'order_count', width: 12 },
+          { header: '总数量', key: 'total_qty', width: 14 },
+          { header: '已出库数量', key: 'completed_qty', width: 14 },
+          { header: '金额合计', key: 'total_amount', width: 16 },
+        ],
+        rows: data.byProduct.map(r => ({
+          product_code: r.productCode,
+          product_name: r.productName,
+          spec: r.spec,
+          unit: r.unit,
+          order_count: r.orderCount,
+          total_qty: r.totalQty,
+          completed_qty: r.completedQty,
+          total_amount: r.totalAmount,
+        })),
+      },
+      {
+        sheetName: '按天汇总',
+        columns: [
+          { header: '日期', key: 'day', width: 14 },
+          { header: '订单数', key: 'order_count', width: 12 },
+          { header: '总数量', key: 'total_qty', width: 14 },
+          { header: '已出库数量', key: 'completed_qty', width: 14 },
+          { header: '金额合计', key: 'total_amount', width: 16 },
+        ],
+        rows: (data.byDay || []).map(r => ({
+          day: r.day,
+          order_count: r.orderCount,
+          total_qty: r.totalQty,
+          completed_qty: r.completedQty,
+          total_amount: r.totalAmount,
+        })),
+      },
+      {
+        sheetName: '按月汇总',
+        columns: [
+          { header: '月份', key: 'month', width: 12 },
+          { header: '订单数', key: 'order_count', width: 12 },
+          { header: '总数量', key: 'total_qty', width: 14 },
+          { header: '已出库数量', key: 'completed_qty', width: 14 },
+          { header: '金额合计', key: 'total_amount', width: 16 },
+        ],
+        rows: (data.byMonth || []).map(r => ({
+          month: r.month,
+          order_count: r.orderCount,
+          total_qty: r.totalQty,
+          completed_qty: r.completedQty,
+          total_amount: r.totalAmount,
+        })),
+      },
+    ],
+  }
+}
+
+/** 商品/供应商采购明细导出：沿用系统原生多 sheet 导出格式（汇总块 + 明细 + 按供应商汇总 + 按商品汇总） */
+async function getPurchaseTradeExportPayload(query = {}) {
+  const data = await reportsService.queryPurchaseTrade(query, { forExport: true })
+  const dateScope = query.startDate || query.endDate ? `${query.startDate || '起始'} 至 ${query.endDate || '至今'}` : '全部期间'
+  const summaryRows = [
+    ['报表类型', '商品采购明细与供应商分布（不含已取消）'],
+    ['统计期间', dateScope],
+    ['单据数 / 明细行', `${data.summary.orderCount} 单 / ${data.summary.lineCount} 行`],
+    ['采购总数量（已收货）', `${data.summary.totalQty}（已收货 ${data.summary.completedQty}）`],
+    ['采购总金额（已收货）', `${data.summary.totalAmount.toFixed(2)}（已收货 ${data.summary.completedAmount.toFixed(2)}）`],
+  ]
+  return {
+    filename: `商品采购明细_${buildDateStamp()}`,
+    sheets: [
+      {
+        sheetName: '采购明细',
+        summaryRows,
+        columns: [
+          { header: '单号', key: 'order_no', width: 22 },
+          { header: '供应商', key: 'supplier_name', width: 20, wrapText: true },
+          { header: '仓库', key: 'warehouse_name', width: 16 },
+          { header: '状态', key: 'status_name', width: 10 },
+          { header: '商品编码', key: 'product_code', width: 16 },
+          { header: '商品名称', key: 'product_name', width: 24, wrapText: true },
+          { header: '型号规格', key: 'spec', width: 18 },
+          { header: '单位', key: 'unit', width: 8 },
+          { header: '数量', key: 'quantity', width: 12 },
+          { header: '已收货数量', key: 'completed_qty', width: 12 },
+          { header: '单价', key: 'unit_price', width: 12 },
+          { header: '金额', key: 'amount', width: 14 },
+          { header: '预计到货', key: 'expected_date', width: 14 },
+          { header: '经办人', key: 'operator_name', width: 12 },
+          { header: '创建时间', key: 'created_at', width: 20 },
+          { header: '备注', key: 'remark', width: 24 },
+        ],
+        rows: data.details.map(r => ({
+          order_no: r.orderNo,
+          supplier_name: r.partyName,
+          warehouse_name: r.warehouseName,
+          status_name: r.statusName,
+          product_code: r.productCode,
+          product_name: r.productName,
+          spec: r.spec,
+          unit: r.unit,
+          quantity: r.quantity,
+          completed_qty: r.completedQty,
+          unit_price: r.unitPrice,
+          amount: r.amount,
+          expected_date: r.bizDate,
+          operator_name: r.operatorName,
+          created_at: r.createdAt,
+          remark: r.remark,
+        })),
+      },
+      {
+        sheetName: '按供应商汇总',
+        columns: [
+          { header: '供应商', key: 'party_name', width: 24, wrapText: true },
+          { header: '订单数', key: 'order_count', width: 12 },
+          { header: '总数量', key: 'total_qty', width: 14 },
+          { header: '已收货数量', key: 'completed_qty', width: 14 },
+          { header: '金额合计', key: 'total_amount', width: 16 },
+          { header: '最近采购日期', key: 'last_date', width: 14 },
+        ],
+        rows: data.byParty.map(r => ({
+          party_name: r.partyName,
+          order_count: r.orderCount,
+          total_qty: r.totalQty,
+          completed_qty: r.completedQty,
+          total_amount: r.totalAmount,
+          last_date: r.lastDate,
+        })),
+      },
+      {
+        sheetName: '按商品汇总',
+        columns: [
+          { header: '商品编码', key: 'product_code', width: 16 },
+          { header: '商品名称', key: 'product_name', width: 24, wrapText: true },
+          { header: '型号规格', key: 'spec', width: 18 },
+          { header: '单位', key: 'unit', width: 8 },
+          { header: '订单数', key: 'order_count', width: 12 },
+          { header: '总数量', key: 'total_qty', width: 14 },
+          { header: '已收货数量', key: 'completed_qty', width: 14 },
+          { header: '金额合计', key: 'total_amount', width: 16 },
+        ],
+        rows: data.byProduct.map(r => ({
+          product_code: r.productCode,
+          product_name: r.productName,
+          spec: r.spec,
+          unit: r.unit,
+          order_count: r.orderCount,
+          total_qty: r.totalQty,
+          completed_qty: r.completedQty,
+          total_amount: r.totalAmount,
+        })),
+      },
+      {
+        sheetName: '按天汇总',
+        columns: [
+          { header: '日期', key: 'day', width: 14 },
+          { header: '订单数', key: 'order_count', width: 12 },
+          { header: '总数量', key: 'total_qty', width: 14 },
+          { header: '已收货数量', key: 'completed_qty', width: 14 },
+          { header: '金额合计', key: 'total_amount', width: 16 },
+        ],
+        rows: (data.byDay || []).map(r => ({
+          day: r.day,
+          order_count: r.orderCount,
+          total_qty: r.totalQty,
+          completed_qty: r.completedQty,
+          total_amount: r.totalAmount,
+        })),
+      },
+      {
+        sheetName: '按月汇总',
+        columns: [
+          { header: '月份', key: 'month', width: 12 },
+          { header: '订单数', key: 'order_count', width: 12 },
+          { header: '总数量', key: 'total_qty', width: 14 },
+          { header: '已收货数量', key: 'completed_qty', width: 14 },
+          { header: '金额合计', key: 'total_amount', width: 16 },
+        ],
+        rows: (data.byMonth || []).map(r => ({
+          month: r.month,
+          order_count: r.orderCount,
+          total_qty: r.totalQty,
+          completed_qty: r.completedQty,
+          total_amount: r.totalAmount,
+        })),
+      },
+    ],
+  }
+}
+
+/** 采购进价月度趋势导出（复用 reportsService.purchasePriceTrend 口径与原生 exportXlsx 样式） */
+async function getPurchasePriceTrendExportPayload(query = {}) {
+  const rows = await reportsService.purchasePriceTrend({
+    productId: query.productId || null,
+    startDate: query.startDate || null,
+    endDate: query.endDate || null,
+    scopeWarehouseIds: query.scopeWarehouseIds ?? null,
+  })
+  return buildExportPayload({
+    filenamePrefix: '采购进价趋势',
+    sheetName: '采购进价趋势',
+    columns: [
+      { header: '月份', key: 'month', width: 14 },
+      { header: '月均采购价', key: 'avgPrice', width: 16 },
+      { header: '已收齐明细数', key: 'orderCount', width: 16 },
+    ],
+    rows,
+  })
+}
+
 module.exports = {
   getPurchaseExportPayload,
   getSaleExportPayload,
+  getSaleTradeExportPayload,
+  getPurchaseTradeExportPayload,
+  getPurchasePriceTrendExportPayload,
   getReconciliationExportPayload,
   getPaymentsExportPayload,
   getPaymentReceiptsExportPayload,

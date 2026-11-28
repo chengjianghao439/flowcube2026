@@ -18,9 +18,11 @@ function errorHandler(err, req, res, next) {
   const refNo  = req.body?.orderNo || req.body?.ref_no || req.params?.id || ''
   const requestId = req.requestId || null
 
-  // 单文件上传的字段/文件数量限制属于预期输入错误，不能记作服务器异常。
+  // 单文件上传的字段/文件数量/大小限制属于预期输入错误，不能记作服务器异常。
   if (err instanceof MulterError && ['LIMIT_FIELD_COUNT', 'LIMIT_FILE_COUNT'].includes(err.code)) {
     err = new AppError('仅支持上传一个文件，请移除额外文件或表单字段', 400, err.code)
+  } else if (err instanceof MulterError && err.code === 'LIMIT_FILE_SIZE') {
+    err = new AppError('上传文件超过大小限制，请压缩或拆分后再上传', 413, err.code)
   }
 
   // ── 请求体解析失败（body-parser）────────────────────────────────────────

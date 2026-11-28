@@ -104,7 +104,7 @@ export function WoodenFish() {
       <div className="flex h-full flex-col items-center justify-center gap-1.5">
         <button type="button" onClick={knock} aria-label="敲木鱼，功德加一" className="relative select-none rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
           {combo >= 3 && (
-            <span className={cn('absolute -right-2 -top-1 z-20 whitespace-nowrap rounded-full bg-orange-500/15 px-2 py-0.5 text-xs font-bold text-orange-500 transition-transform',
+            <span className={cn('absolute -right-2 -top-1 z-20 whitespace-nowrap rounded-[6px] bg-orange-500/15 px-2 py-0.5 text-xs font-bold text-orange-500 transition-transform',
               combo >= 8 && 'scale-110 text-red-500')}>
               🔥 {combo} 连击
             </span>

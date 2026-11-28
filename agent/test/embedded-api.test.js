@@ -17,7 +17,7 @@ const jwt = backendRequire('jsonwebtoken');
 const AppError = backendRequire('./src/utils/AppError');
 const { successResponse } = backendRequire('./src/utils/response');
 const { validateBodyBudget } = backendRequire('./src/middleware/apiIngress');
-const full = ['dashboard.view', 'report.view', 'inventory.view', 'warehouse.view', 'product.view', 'sale.order.view', 'sale.order.create', 'customer.view', 'price.list.view'];
+const full = ['assistant.use', 'dashboard.view', 'report.view', 'inventory.view', 'warehouse.view', 'product.view', 'sale.order.view', 'sale.order.create', 'customer.view', 'price.list.view'];
 const syntheticSecret = 'synthetic-assistant-jwt-only-for-test';
 
 function loadBackend(relative, overrides = {}) {
@@ -210,8 +210,13 @@ test('实时岗位缺少两个入口权限时，先拒绝再解析正文或加�
   }
   assert.equal(f.loads(), 0);
 }));
-test('入口支持报表权限，健康走正式成功信封且不泄漏密钥或原始配置', () => usingFixture(async f => {
+test('入口严格校验使用小满总开关（assistant.use），健康走正式成功信封且不泄漏密钥或原始配置', () => usingFixture(async f => {
   f.users.get(11).permissions = ['report.view'];
+  const blocked = await f.request('/health');
+  assert.equal(blocked.status, 403);
+  assert.equal(blocked.body.code, 'PERMISSION_DENIED');
+  assert.equal(f.loads(), 0);
+  f.users.get(11).permissions = ['assistant.use'];
   const out = await f.request('/health', { headers: { Host: 'untrusted.invalid:9999', 'X-Forwarded-Host': 'untrusted.invalid' } });
   assert.equal(out.status, 200);
   assert.equal(out.body.success, true);
@@ -414,4 +419,42 @@ test('正式挂载在大解析前并沿用全局入口守卫，镜像只复制�
   assert.match(compose, /AGENT_MODEL_API_KEY: \$\{AGENT_MODEL_API_KEY:-\}/);
   assert.doesNotMatch(compose, /^  (?:agent|assistant):/m);
   for (const path of ['.dockerignore', '.gitignore']) assert.match(read(path), /agent\/data\//);
+});
+
+test('最近记录支持本人删除，执行中拒绝，删除后重启不恢复且不可确认', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'xiaoman-embedded-delete-'));
+  const owner = { id: 11, username: 'owner', permissions: full, warehouseIds: null };
+  const seed = [
+    { id: 'done-1', graph: 'A-inventory', state: 'DONE', actor: owner, userText: '查库存一', reply: '现存 10' },
+    { id: 'draft-1', graph: 'B-sale-draft', state: 'AWAITING_CONFIRM', revision: 1, actor: owner, userText: '给测试客户开单',
+      preview: { totalCents: 100, customer: { id: 1, name: '测试客户' }, warehouseId: 1, lines: [{ productId: 7, qty: 1 }], expiresAt: '2099-10-26T12:00:00Z' } },
+    { id: 'busy-1', graph: 'B-sale-draft', state: 'EXECUTING', revision: 1, actor: owner, userText: '执行中的销售单' },
+  ];
+  try {
+    await usingFixture(async f => {
+      assert.equal((await f.request('/tasks/done-1', { method: 'DELETE', id: null })).status, 401);
+      assert.equal((await f.request('/tasks/done-1', { method: 'DELETE', id: 12 })).status, 403);
+      assert.equal((await f.request('/tasks/busy-1', { method: 'DELETE' })).status, 409);
+
+      const delDone = await f.request('/tasks/done-1', { method: 'DELETE' });
+      assert.equal(delDone.status, 200);
+      assert.equal(delDone.body.data.deleted, true);
+      assert.equal(delDone.body.data.id, 'done-1');
+      assert.equal((await f.request('/tasks/done-1', { method: 'DELETE' })).status, 200);
+
+      const delDraft = await f.request('/tasks/draft-1', { method: 'DELETE' });
+      assert.equal(delDraft.status, 200);
+      assert.equal((await f.request('/tasks/draft-1')).status, 404);
+      assert.equal((await f.request('/tasks/draft-1/confirm', { method: 'POST', body: { revision: 1 } })).status, 404);
+
+      const listed = await f.request('/tasks');
+      assert.deepEqual(listed.body.data.tasks.map(t => t.id), ['busy-1']);
+    }, { dataDir: directory, seed });
+
+    await usingFixture(async f => {
+      const listed = await f.request('/tasks');
+      assert.deepEqual(listed.body.data.tasks.map(t => t.id), ['busy-1']);
+      assert.equal((await f.request('/tasks/done-1')).status, 404);
+    }, { dataDir: directory });
+  } finally { await rm(directory, { recursive: true, force: true }); }
 });
