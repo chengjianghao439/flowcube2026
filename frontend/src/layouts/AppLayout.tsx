@@ -5,10 +5,11 @@ import TabErrorBoundary from '@/components/shared/TabErrorBoundary'
 import { DirtyGuardDialog } from '@/components/shared/DirtyGuardDialog'
 import { AppToast } from '@/components/shared/AppToast'
 import { GlobalConfirmDialog } from '@/components/shared/GlobalConfirmDialog'
+import { XiaomanDesktopPet } from '@/components/shared/XiaomanDesktopPet'
 import NotificationBell from '@/components/shared/NotificationBell'
 import GlobalSearch from '@/components/shared/GlobalSearch'
 import UserMenu from '@/components/shared/UserMenu'
-import BrandLogo from '@/components/shared/BrandLogo'
+import SystemBrand from '@/components/shared/SystemBrand'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import '@/styles/desktop-page-samples.css'
@@ -25,13 +26,8 @@ export default function AppLayout() {
       <header className="flex shrink-0 flex-col border-b border-border bg-background">
         <div className="desktop-topbar flex min-h-12 shrink-0 flex-wrap items-center gap-2 px-3 py-1">
           <div className="flex shrink-0 items-center gap-2 pr-1">
-            {/* 公司 Logo：有 Logo 只显示图片（右侧不再跟「极序 Flow」文字）；未上传时回退纯文字 */}
-            <BrandLogo
-              imgClassName="h-6 max-w-24"
-              text="极序 Flow"
-              textClassName="text-base font-bold tracking-tight text-foreground"
-              alt="公司 Logo"
-            />
+            {/* ERP 顶栏左上角固定显示极序双翼图标与字标，不受上传的公司 Logo 替换 */}
+            <SystemBrand variant="lockup" boxClassName="size-7 rounded-[7px]" wordmarkClassName="h-[18px]" />
           </div>
 
           <div className="desktop-nav order-last w-full min-w-0 lg:order-none lg:w-auto lg:flex-1">
@@ -62,6 +58,7 @@ export default function AppLayout() {
 
       <DirtyGuardDialog />
       <GlobalConfirmDialog />
+      <XiaomanDesktopPet />
     </div>
   )
 }

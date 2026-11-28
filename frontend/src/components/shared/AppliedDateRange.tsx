@@ -18,7 +18,7 @@ export function AppliedDateRange({ startDate, endDate, label = '日期', onClear
       <span>{label}</span>
       <span className={hasRange ? 'whitespace-nowrap font-medium tabular-nums' : 'whitespace-nowrap font-medium text-foreground/80 tabular-nums'}>{range}</span>
       {hasRange && onClear && (
-        <button type="button" className="inline-flex size-5 shrink-0 items-center justify-center rounded hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        <button type="button" className="inline-flex size-5 shrink-0 items-center justify-center rounded-[5px] hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           aria-label="清除日期限制" onClick={onClear}>
           <X aria-hidden className="size-3.5" />
         </button>

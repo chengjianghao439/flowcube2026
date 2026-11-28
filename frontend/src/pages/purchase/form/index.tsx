@@ -4,6 +4,7 @@ import { ReturnSourceButton } from '@/pages/returns/ReturnSourceButton'
 import { money, qty, unitPrice } from '@/lib/format'
 import { quantityInputError, roundQuantity } from '@/lib/qtyStep'
 import { OrderFieldError } from '@/components/shared/OrderFieldError'
+import { OrderXiaomanGuard } from '@/components/shared/OrderXiaomanGuard'
 import { collectOrderIssues } from '@/lib/orderEntry'
 import { focusOrderEntryField } from '@/lib/orderEntryNavigation'
 import { OrderDetailSections } from '@/components/shared/OrderDetailSections'
@@ -474,6 +475,19 @@ function FormView({ closeTab, tabPath, editOrder, onSaved, paused = false }: {
           </div>
         </div>
       </SectionCard>
+
+      <OrderXiaomanGuard
+        orderType="purchase"
+        enabled={!paused}
+        partyId={supplierId}
+        warehouseId={warehouseId}
+        items={parsedItems.map(it => ({
+          productId: it.productId,
+          productName: it.productName,
+          quantity: Number.isFinite(it.quantity) ? it.quantity : 0,
+          unitPrice: Number.isFinite(it.unitPrice) ? it.unitPrice : undefined,
+        }))}
+      />
 
       <SectionCard
         title="商品明细"

@@ -121,7 +121,7 @@ export function FulfillmentProgressCard({ order, targetTaskId }: { order: SaleOr
             const isCurrent = idx === currentIdx
             return (
               <div key={step.status} className="flex items-center gap-1 flex-1 last:flex-none">
-                <div className={`flex items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-1.5 text-xs font-medium ${
+                <div className={`flex items-center gap-1.5 whitespace-nowrap rounded-[8px] border px-2.5 py-1.5 text-xs font-medium ${
                   isDone ? 'border-primary/15 bg-primary/10 text-primary'
                     : isCurrent ? 'border-warning/35 bg-warning/[0.07] text-foreground'
                     : 'border-transparent bg-muted/30 text-muted-foreground'

@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useActiveWorkspaceTab } from '@/hooks/useActiveWorkspaceTab'
-import { AssistantRequestError, requestAssistant } from '@/api/assistant'
+import {
+  AssistantRequestError,
+  cancelAssistantDraft,
+  clearCompletedAssistantTasks,
+  deleteAssistantTask,
+  downloadAssistantDraft,
+  requestAssistant,
+  streamAssistantChat,
+} from '@/api/assistant'
 import type { AssistantMessage, AssistantResponse, AssistantTask } from './types'
 
 const pendingStates = ['PAUSED', 'DISAMBIGUATING', 'AWAITING_CONFIRM', 'CONFIRMED', 'EXECUTING', 'RESULT_UNKNOWN', 'VERIFYING', 'ESCALATED']
@@ -26,7 +34,6 @@ function mergeTask(task: AssistantTask, out: AssistantResponse, previous?: Assis
 export function useAssistantConversation() {
   const active = useActiveWorkspaceTab()
   const [tasks, setTasks] = useState<AssistantTask[]>([])
-  const [resumeAmbiguous, setResumeAmbiguous] = useState(false)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const selectedIdRef = useRef<string | null>(null)
   const referenceId = useRef<string | null>(null)
@@ -36,6 +43,8 @@ export function useAssistantConversation() {
   const [messages, setMessages] = useState<AssistantMessage[]>([])
   const [input, setInput] = useState('')
   const [busy, setBusy] = useState(false)
+  const [progressStatus, setProgressStatus] = useState('')
+  const [exportingFormat, setExportingFormat] = useState<'xlsx' | 'pdf' | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [historyError, setHistoryError] = useState('')
@@ -75,6 +84,10 @@ export function useAssistantConversation() {
     select(task.id); setRecoveryId(null); setError('')
     historyQuery.current = null
     conversationId.current = task.conversationId ?? null
+    if (Array.isArray(task.turns) && task.turns.length > 0) {
+      setMessages(task.turns.map(turn => ({ id: ++sequence.current, role: turn.role, text: turn.text })))
+      return
+    }
     setMessages([
       ...(task.userText ? [{ id: ++sequence.current, role: 'user' as const, text: task.userText }] : []),
       { id: ++sequence.current, role: 'assistant', text: task.reply || task.error || (task.state === 'AWAITING_CONFIRM' ? '已恢复原任务，请核对当前预览后确认。' : '已恢复原任务，可继续查看结果。') },
@@ -111,7 +124,6 @@ export function useAssistantConversation() {
       if (!mounted.current || loadId !== loadSequence.current) return
       if (target) rows = checked ? rows.map(task => task.id === target.id ? checked : task) : rows.filter(task => task.id !== target.id)
       setTasks(rows)
-      setResumeAmbiguous(Boolean(out.resumeAmbiguous))
       if (initial && checked) {
         restore(checked)
         selectionTouched.current = true
@@ -162,11 +174,13 @@ export function useAssistantConversation() {
   async function send(text: string, choiceId?: number | string) {
     const value = text.trim()
     if (!value || locked.current || loading) return
-    locked.current = true; selectionTouched.current = true; setBusy(true); setError(''); setInput('')
+    locked.current = true; selectionTouched.current = true; setBusy(true); setProgressStatus('正在理解你的需求…'); setError(''); setInput('')
     append('user', value)
+    const controller = new AbortController()
+    controllers.current.add(controller)
     try {
       conversationId.current ??= newConversationId()
-      apply(await request<AssistantResponse>('/chat', {
+      const payload = {
         message: value,
         conversationId: conversationId.current,
         ...(selected ? { taskId: selected.id } : referenceId.current ? { referenceTaskId: referenceId.current } : {}),
@@ -174,14 +188,26 @@ export function useAssistantConversation() {
         ...(selected?.candidateKey ? { candidateKey: selected.candidateKey } : {}),
         ...(choiceId == null ? {} : { choiceId }),
         ...(historyQuery.current ? { historyLookup: true, historyQuery: historyQuery.current } : {}),
-      }), value)
+      }
+      const out = import.meta.env.MODE === 'test'
+        ? await request<AssistantResponse>('/chat', payload)
+        : await streamAssistantChat<AssistantResponse>(
+            payload,
+            label => { if (mounted.current) setProgressStatus(label) },
+            controller.signal,
+          )
+      apply(out, value)
     }
     catch (cause) {
-      if (mounted.current) {
+      if (mounted.current && !(cause instanceof DOMException && cause.name === 'AbortError')) {
         setInput(value)
         setError(cause instanceof AssistantRequestError ? cause.message : '连接失败，刚才的话已保留，可以再试一次。')
       }
-    } finally { locked.current = false; if (mounted.current) setBusy(false) }
+    } finally {
+      controllers.current.delete(controller)
+      locked.current = false
+      if (mounted.current) { setBusy(false); setProgressStatus('') }
+    }
   }
   async function confirm() {
     if (!selected || selected.id !== selectedIdRef.current || selected.state !== 'AWAITING_CONFIRM'
@@ -258,11 +284,119 @@ export function useAssistantConversation() {
       }
     } finally { locked.current = false; if (mounted.current) setBusy(false) }
   }
+  async function exportDraft(format: 'xlsx' | 'pdf') {
+    if (!selected || exportingFormat || locked.current || loading) return
+    const controller = new AbortController()
+    controllers.current.add(controller)
+    setExportingFormat(format)
+    setError('')
+    try {
+      const { blob, filename } = await downloadAssistantDraft(selected.id, format, controller.signal)
+      if (!mounted.current) return
+      const url = URL.createObjectURL(blob)
+      try {
+        const anchor = document.createElement('a')
+        anchor.href = url
+        anchor.download = filename
+        anchor.style.display = 'none'
+        document.body.appendChild(anchor)
+        anchor.click()
+        anchor.remove()
+      } finally {
+        URL.revokeObjectURL(url)
+      }
+    } catch (cause) {
+      if (mounted.current && !(cause instanceof DOMException && cause.name === 'AbortError')) {
+        setError(cause instanceof AssistantRequestError ? cause.message : '导出草稿失败，请稍后重试。')
+      }
+    } finally {
+      controllers.current.delete(controller)
+      if (mounted.current) setExportingFormat(null)
+    }
+  }
+  async function deleteTask(id: string): Promise<boolean> {
+    if (locked.current || loading) return false
+    const controller = new AbortController()
+    controllers.current.add(controller)
+    locked.current = true; setBusy(true); setError('')
+    try {
+      await deleteAssistantTask(id, controller.signal)
+      if (!mounted.current) return false
+      setTasks(rows => rows.filter(t => t.id !== id))
+      if (selectedIdRef.current === id) {
+        selectionTouched.current = true
+        select(null)
+        historyQuery.current = null
+        conversationId.current = null
+        setMessages([])
+        setRecoveryId(null)
+      }
+      return true
+    } catch (cause) {
+      if (mounted.current && !(cause instanceof DOMException && cause.name === 'AbortError')) {
+        setError(cause instanceof AssistantRequestError ? cause.message : '删除记录失败，请稍后重试。')
+      }
+      return false
+    } finally {
+      controllers.current.delete(controller)
+      locked.current = false
+      if (mounted.current) setBusy(false)
+    }
+  }
+  async function cancelDraft(original = selected) {
+    if (!original || selected?.id !== original.id || selected.revision !== original.revision || selected.reviewRequired || locked.current || loading) return
+    if (original.graph === 'B-sale-draft') return changeSaleDraft('cancel', original)
+    const controller = new AbortController()
+    controllers.current.add(controller)
+    locked.current = true; selectionTouched.current = true; setBusy(true); setError('')
+    try {
+      const out = await cancelAssistantDraft<AssistantResponse>(original.id, original.revision ?? 0, controller.signal)
+      apply(out, original.userText || '')
+    } catch (cause) {
+      if (mounted.current && !(cause instanceof DOMException && cause.name === 'AbortError')) {
+        setError(cause instanceof AssistantRequestError ? cause.message : '取消草稿失败，请稍后重试。')
+      }
+    } finally {
+      controllers.current.delete(controller)
+      locked.current = false
+      if (mounted.current) setBusy(false)
+    }
+  }
+  async function clearCompletedTasks(): Promise<number | null> {
+    if (locked.current || loading) return null
+    const controller = new AbortController()
+    controllers.current.add(controller)
+    locked.current = true; setBusy(true); setError('')
+    try {
+      const res = await clearCompletedAssistantTasks(controller.signal)
+      if (!mounted.current) return null
+      const removable = new Set(['DONE', 'CANCELLED', 'EXPIRED', 'FAILED_FINAL'])
+      const removedSelected = Boolean(selected && removable.has(selected.state))
+      setTasks(rows => rows.filter(t => !removable.has(t.state)))
+      if (removedSelected) {
+        selectionTouched.current = true
+        select(null)
+        historyQuery.current = null
+        conversationId.current = null
+        setMessages([])
+        setRecoveryId(null)
+      }
+      return res.deletedCount
+    } catch (cause) {
+      if (mounted.current && !(cause instanceof DOMException && cause.name === 'AbortError')) {
+        setError(cause instanceof AssistantRequestError ? cause.message : '清空已完成记录失败，请稍后重试。')
+      }
+      return null
+    } finally {
+      controllers.current.delete(controller)
+      locked.current = false
+      if (mounted.current) setBusy(false)
+    }
+  }
   function newTask() {
     if (locked.current) return
     selectionTouched.current = true; select(null); historyQuery.current = null; conversationId.current = null
     setMessages([]); setInput(''); setError(''); setRecoveryId(null)
   }
-  const multipleUnfinished = !selected && (resumeAmbiguous || tasks.filter(unfinished).length > 1)
-  return { tasks, selected, messages, input, setInput, busy, loading, error, historyError, identity, connected, recoveryId, multipleUnfinished, send, confirm, resume, changeSaleDraft, selectTask, newTask, loadTasks }
+  return { tasks, selected, messages, input, setInput, busy, progressStatus, exportingFormat, loading, error, historyError, identity, connected, recoveryId, send, confirm, resume, changeSaleDraft, cancelDraft, exportDraft, selectTask, deleteTask, clearCompletedTasks, newTask, loadTasks }
 }

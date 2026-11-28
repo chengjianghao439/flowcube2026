@@ -1,7 +1,7 @@
 {
   "name": "flowcube-frontend",
   "private": true,
-  "version": "0.14.9",
+  "version": "0.15.0",
   "type": "module",
   "engines": {
     "node": "^22.13.0"

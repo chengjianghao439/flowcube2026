@@ -74,7 +74,7 @@ export default function ContainerDrawer({ open, onClose, item }: ContainerDrawer
               {individualCount > 0 && (
                 <button
                   onClick={() => setOnlyIndividual(v => !v)}
-                  className={`rounded-full px-2 py-0.5 text-xs font-medium transition-colors ${
+                  className={`rounded-[6px] px-2 py-0.5 text-xs font-medium transition-colors ${
                     onlyIndividual ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground hover:text-foreground'
                   }`}
                 >
@@ -104,7 +104,7 @@ export default function ContainerDrawer({ open, onClose, item }: ContainerDrawer
                     {/* 第一行：条码 + 序号徽标 + 剩余量 */}
                     <div className="mb-2 flex items-start justify-between gap-3">
                       <div className="flex items-center gap-2">
-                        <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-muted text-xs font-bold text-muted-foreground">
+                        <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[6px] bg-muted text-xs font-bold text-muted-foreground">
                           {idx + 1}
                         </span>
                         <button

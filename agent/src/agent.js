@@ -35,6 +35,15 @@ import { CROSS_PERIOD, BACKFILL_ACTION, crossPeriodRequest, runCrossPeriod, conf
   APPROVE_BACKFILL, APPLY_BACKFILL, refreshBackfill, closedRefundReply } from './cross-period.js';
 import { inventoryWords, warehouseOrdinal, inventoryProductCode, productSearchAlternative, branchSearchAlternative } from './inventory-terms.js';
 import { intakeSale, groundSaleLines, quantityNumber, forwardedSaleFields, saleCorrection, saleIntakeReply } from './sale-conversation.js';
+import { SALE_ORDERS_GRAPH, PURCHASE_ORDERS_GRAPH, runOrderQuery, extractDateRange } from './order-query.js';
+import { TRADE_QUERY_GRAPH, runTradeQuery } from './trade-query.js';
+import { ANALYTICS_GRAPH, runAnalyticsQuery } from './analytics-query.js';
+import { PROFILE_GRAPH, runProfileQuery } from './profile-query.js';
+import { MANUAL_PURCHASE_GRAPH, runManualPurchaseDraft, confirmManualPurchaseDraft, recoverManualPurchaseDraft, verifyManualPurchaseFreshness, mergeManualPurchaseFollowUp, reviseManualPurchasePreview } from './manual-purchase.js';
+import { KNOWLEDGE_GRAPH, runKnowledgeQuery } from './knowledge-query.js';
+import { saveExplicitMemory } from './memory-intent.js';
+import { loadActorHabits, resolveAliasKeyword, formatAppliedHabitsNote, attachOrderHabitAlerts, formatHabitAlertsSuffix } from './habits-apply.js';
+import { runAgentPlanner, prefersDirectPlanner } from './planner.js';
 
 // 工具调用统一入口：先验发起人权限（与后端 requirePermission 同码），无权零调用、明确拒绝。
 const run = (tool, client, args, actor) => {
@@ -241,6 +250,7 @@ async function graphInventory(store, client, actor, text, presetKeyword, options
       : '请给出要查的商品名称或编号。指定仓库的话也可以一起告诉我。' };
   }
   let warehouses, explicit, hit, keyword;
+  const appliedHabitNotes = [];
   try {
     if (options.stockTarget) {
       const { warehouseId, productId } = options.stockTarget;
@@ -251,9 +261,23 @@ async function graphInventory(store, client, actor, text, presetKeyword, options
       hit = { id: productId, title: product.name };
       explicit = true;
     } else {
+      options.onProgress?.('正在定位商品与仓库范围…');
+      const habits = await loadActorHabits(client, actor, options);
       let warehousePhrase;
       ({ warehouses, explicit, warehousePhrase } = await inventoryWarehouses(client, actor, text, options.warehouseKeyword, options.warehouseOverride));
-      keyword = options.warehouseOverride ? inventoryProductCode(presetKeyword) : inventoryItem(text, presetKeyword, warehousePhrase, warehouses);
+      if (!explicit && !/全部仓库|所有仓库|各仓|每个仓|全仓/.test(text) && habits.defaultWarehouse?.warehouseName && warehouses.length > 1) {
+        const matchedDefault = warehouses.find(w =>
+          (habits.defaultWarehouse.warehouseId && Number(w.id) === Number(habits.defaultWarehouse.warehouseId))
+          || w.name === habits.defaultWarehouse.warehouseName,
+        );
+        if (matchedDefault) {
+          warehouses = [matchedDefault];
+          explicit = true;
+          appliedHabitNotes.push(`默认仓库「${matchedDefault.name}」`);
+        }
+      }
+      const rawKeyword = options.warehouseOverride ? inventoryProductCode(presetKeyword) : inventoryItem(text, presetKeyword, warehousePhrase, warehouses);
+      keyword = resolveAliasKeyword(rawKeyword, habits.productAliases, appliedHabitNotes, '商品简称');
       task.intent = { graph: 'A-inventory', productKeyword: keyword, warehouseKeyword: explicit ? warehouses[0].name : undefined,
         ...(options.warehouseOverride ? { warehouseOverride: warehouses[0].name } : {}) };
     }
@@ -311,6 +335,15 @@ async function graphInventory(store, client, actor, text, presetKeyword, options
     reserved: perWarehouse.every(w => w.reserved === null) ? null : perWarehouse.reduce((s, w) => s + (w.reserved ?? 0), 0),
     available: perWarehouse.every(w => w.available === null) ? null : perWarehouse.reduce((s, w) => s + (w.available ?? 0), 0),
     containers: perWarehouse.flatMap(w => w.containers.map(c => ({ ...c, warehouseId: w.warehouseId }))),
+    exports: [{
+      label: '导出库存 Excel',
+      path: '/export/stock',
+      params: {
+        productId: String(hit.id),
+        ...(perWarehouse.length === 1 && explicit ? { warehouseId: String(perWarehouse[0].warehouseId) } : {}),
+      },
+      permission: 'inventory.view',
+    }],
     basis: perWarehouse[0]?.basis, asOf: perWarehouse[0]?.asOf,
   };
   task.recordStep('query', 'inventory.query_by_product', result);
@@ -324,7 +357,8 @@ async function graphInventory(store, client, actor, text, presetKeyword, options
   }
   task.transition('DONE'); store.save(task);
   const scopeNote = explicit ? `（仅 ${warehouses[0].name}）` : Array.isArray(actor?.warehouseIds) ? '（按你的仓库范围统计）' : '（全部可访问仓库）';
-  let reply = `${result.product}：现存 ${result.onHand}，预占 ${result.reserved ?? '—'}，可用 ${result.available ?? '—'}${scopeNote}（口径：现存以容器实存为准；统计时点 ${new Date(result.asOf).toLocaleString('zh-CN')}）。`;
+  const habitNote = formatAppliedHabitsNote(appliedHabitNotes);
+  let reply = `${result.product}：现存 ${result.onHand}，预占 ${result.reserved ?? '—'}，可用 ${result.available ?? '—'}${scopeNote}${habitNote}（口径：现存以容器实存为准；统计时点 ${new Date(result.asOf).toLocaleString('zh-CN')}）。`;
   if (perWarehouse.length > 1) {
     reply += '分仓：' + perWarehouse.map(w => `${w.warehouseName} 现存 ${w.onHand}/可用 ${w.available ?? '—'}`).join('；') + '。';
   }
@@ -364,7 +398,13 @@ export async function buildSalePreview(client, { customerHit, lines, warehouseId
     const stock = byProduct.get(Number(hit.id));
     const unitPriceCents = toCents(price.salePrice);
     outLines.push({
-      productId: hit.id, productName: product.name || hit.title, qty: line.qty, unit: product.unit, allowDecimalQty: product.allowDecimalQty,
+      productId: hit.id,
+      productCode: product.code || stock?.productCode || hit.subtitle || '',
+      productName: product.name || hit.title,
+      articleNumber: product.articleNumber || product.article_number || '',
+      spec: product.spec || '',
+      color: product.color || '',
+      qty: line.qty, unit: product.unit, allowDecimalQty: product.allowDecimalQty,
       unitPrice: Number(price.salePrice), unitPriceCents, priceSource: { level: price.priceLevel, source: price.source },
       available: stock ? Number(stock.available) : 0,
       shortage: Math.max(0, line.qty - (stock ? Number(stock.available) : 0)),
@@ -427,12 +467,19 @@ async function graphSaleDraft(store, client, actor, text, preset) {
     return { task, reply: saleIntakeReply(customerKeyword, lines, unclearLines) };
   }
   if (stockCondition) task.accessWarehouseIds = [stockCondition.warehouseId];
+  const habits = await loadActorHabits(client, actor, preset);
+  const appliedHabitNotes = [];
+  const effectiveCustomerKeyword = resolveAliasKeyword(customerKeyword, habits.customerAliases, appliedHabitNotes, '客户简称');
+  const effectiveLines = lines.map(line => ({
+    ...line,
+    productKeyword: resolveAliasKeyword(line.productKeyword, habits.productAliases, appliedHabitNotes, '商品简称'),
+  }));
   let warehouseId, customerHit, resolvedLines;
   try {
-    customerHit = await resolveEntity(client, task, actor, customerKeyword, 'customer', 'customer');
+    customerHit = await resolveEntity(client, task, actor, effectiveCustomerKeyword, 'customer', 'customer');
     resolvedLines = [];
-    for (let index = 0; index < lines.length; index++) {
-      const line = lines[index];
+    for (let index = 0; index < effectiveLines.length; index++) {
+      const line = effectiveLines[index];
       const productHit = await resolveEntity(client, task, actor, line.productKeyword, 'product', `line:${index}`);
       resolvedLines.push({ ...line, productHit });
     }
@@ -466,16 +513,74 @@ async function graphSaleDraft(store, client, actor, text, preset) {
   task.transition('DRY_RUNNING');
   preview.warehouseName = await warehouseName(client, warehouseId);
   preview.payload = salePayload(preview);
+  const habitAlerts = await attachOrderHabitAlerts(client, actor, {
+    orderType: 'sale',
+    partyId: preview.customer.id,
+    warehouseId,
+    items: preview.lines.map(l => ({
+      productId: l.productId,
+      productName: l.productName,
+      quantity: l.qty,
+      unitPrice: l.unitPrice,
+    })),
+  });
+  if (habitAlerts.length) preview.habitAlerts = habitAlerts;
   task.setPreview(preview);
   if (task.saleDraftReselected) task.accessWarehouseIds = [Number(warehouseId)];
   task.transition('AWAITING_CONFIRM');
   store.save(task);
   const shortageLines = preview.lines.filter(l => l.shortage > 0);
-  const reply = `销售单草稿已试算（待确认）：客户 ${preview.customer.name}，合计 ¥${(preview.totalCents / 100).toFixed(2)}。` +
+  const habitNote = formatAppliedHabitsNote(appliedHabitNotes);
+  const repeatNote = preset?.repeatFromOrderNo ? `（参考最近销售单 ${preset.repeatFromOrderNo} 带出商品）` : '';
+  const reply = `销售单草稿已试算（待确认）${repeatNote}${habitNote}：客户 ${preview.customer.name}，合计 ¥${(preview.totalCents / 100).toFixed(2)}。` +
     preview.lines.map(l => `${l.productName} ×${l.qty}，单价 ¥${l.unitPrice ?? (l.unitPriceCents / 100).toFixed(2)}（${l.priceSource.level} 档价）`).join('；') + '。' +
     (shortageLines.length ? `注意缺口：${shortageLines.map(l => `${l.productName} 需 ${l.qty}、可用 ${l.available}、缺 ${l.shortage}`).join('；')}。建草稿不受缺口影响，占库时会被拦。` : '库存可用量充足。') +
-    `确认请在界面点击确认，预览 10 分钟内有效。`;
+    `确认请在界面点击确认，预览 10 分钟内有效。${formatHabitAlertsSuffix(habitAlerts)}`;
   return { task, reply, preview };
+}
+
+async function graphRepeatSaleOrder(store, client, actor, text, { customerKeyword }, opts = {}) {
+  const probeTask = store.create({ graph: 'B-sale-draft', userText: text, actor });
+  probeTask.transition('DISAMBIGUATING');
+  const denied = denyIfMissing(probeTask, actor, SALE_DRAFT_PERMS);
+  if (denied) { store.save(probeTask); return denied; }
+  const habits = await loadActorHabits(client, actor, opts);
+  const appliedNotes = [];
+  const effectiveKeyword = resolveAliasKeyword(customerKeyword, habits.customerAliases, appliedNotes, '客户简称');
+  let customerHit;
+  try {
+    customerHit = await resolveEntity(client, probeTask, actor, effectiveKeyword, 'customer', 'customer');
+  } catch (e) {
+    return entityFailure(store, probeTask, e);
+  }
+  opts.onProgress?.(`正在读取「${customerHit.title}」最近历史销售单…`);
+  let profile;
+  try {
+    profile = await run('reports.customer_profile', client, { id: Number(customerHit.id) }, actor);
+  } catch (e) {
+    probeTask.error = e.message;
+    probeTask.transition('FAILED_FINAL');
+    store.save(probeTask);
+    return { task: probeTask, reply: `未能读取「${customerHit.title}」的历史订单：${e.message}` };
+  }
+  const lastItems = Array.isArray(profile?.lastOrder?.items) ? profile.lastOrder.items : [];
+  if (!lastItems.length) {
+    probeTask.error = '该客户暂无历史销售单可复用';
+    probeTask.transition('FAILED_FINAL');
+    store.save(probeTask);
+    return { task: probeTask, reply: `在当前仓库范围内未查到客户「${customerHit.title}」的历史有效销售单，无法按上次商品自动带出。请直接说明商品和数量。` };
+  }
+  const lines = lastItems.map(it => ({
+    productKeyword: it.productName,
+    qty: Number(it.quantity),
+  }));
+  return graphSaleDraft(store, client, actor, text, {
+    task: probeTask,
+    customerKeyword: customerHit.title,
+    lines,
+    repeatFromOrderNo: profile.lastOrder.orderNo,
+    habits,
+  });
 }
 
 // ---------- 确认执行：按任务图分发 ----------
@@ -558,6 +663,7 @@ async function confirmTaskUnlocked(store, client, taskId, actor, options) {
   switch (task.graph) {
     case 'B-sale-draft': return confirmSaleDraft(store, client, task, actor);
     case 'C-purchase-draft': return confirmPurchaseDraft(store, client, task, actor);
+    case MANUAL_PURCHASE_GRAPH: return confirmManualPurchaseDraft(store, client, task, actor);
     case 'B2-reserve': return confirmReserve(store, client, task, actor);
     case 'D-receipt': return confirmReceiptDraft(store, client, task, actor);
     case 'D-settle': return confirmSettle(store, client, task, actor);
@@ -589,6 +695,7 @@ async function recoverTask(store, client, task, actor) {
   const p = task.preview;
   if (task.graph === BACKFILL_ACTION) return recoverBackfill(client, task);
   if (task.graph === 'C-purchase-draft') return recoverPurchaseDraft(store, client, task);
+  if (task.graph === MANUAL_PURCHASE_GRAPH) return recoverManualPurchaseDraft(store, client, task);
   const reserve = task.graph === 'B2-reserve';
   const currentSale = reserve ? await currentReserveOrder(client, p, actor).catch(() => null) : null;
   if (reserve && !currentSale) return { task, reply: '原销售单的身份或当前仓库范围未能核对。请核对原单后查询结果，勿重复提交。' };
@@ -3016,6 +3123,7 @@ export function resumeTask(store, client, taskId, actor) {
 const PREVIEW_WRITE_PERMISSIONS = {
   'B-sale-draft': 'sale.order.create',
   'C-purchase-draft': 'purchase.order.create',
+  [MANUAL_PURCHASE_GRAPH]: 'purchase.order.create',
   'B2-reserve': 'sale.order.reserve',
   'D-receipt': 'payment.execute',
   'D-settle': 'payment.execute',
@@ -3072,6 +3180,13 @@ async function resumePreview(client, actor, task) {
           return stopPreviewReview(task, '原采购草稿的供应商、仓库、补货量或价格已变化。请核对后重新试算。', true);
         }
         break;
+      case MANUAL_PURCHASE_GRAPH: {
+        const { unchanged } = await verifyManualPurchaseFreshness(client, actor, task);
+        if (!unchanged) {
+          return stopPreviewReview(task, '原采购草稿的商品价格或信息已变化。请核对后重新试算。', true);
+        }
+        break;
+      }
       case 'D-receipt': {
         assertReceiptPreviewAmount(preview, task.userText);
         const { records, accounts } = await receiptPreviewFacts(client, preview);
@@ -3103,7 +3218,7 @@ async function resumePreview(client, actor, task) {
   }
   task.reviewRequired = false;
   task.requirePreviewRevision = true;
-  const label = task.preview?.customer?.name ?? task.preview?.orderNo ?? '原任务';
+  const label = task.preview?.customer?.name ?? task.preview?.supplier?.name ?? task.preview?.orderNo ?? '原任务';
   const next = task.preview !== preview ? '已用原客户、商品和仓库重新试算' : '已按当前资料复核';
   return { task, preview: task.preview, reply: `${label}。${next}，当前为第 ${task.revision} 版，仍待确认。`
     + (task.preview?.needsAccountChoice ? '请先选择入账账户。' : '请核对预览后，在卡片上点击确认。') };
@@ -3179,6 +3294,13 @@ async function executeIntent(store, client, actor, text, intent, task) {
     case 'D-receipt': return graphReceipt(store, client, actor, text, { customerKeyword: intent.customerKeyword, amountCents: intent.amountCents ?? null, task });
     case 'C-replenishment': return graphReplenishment(store, client, actor, text);
     case 'C-purchase-draft': return graphPurchaseDraft(store, client, actor, text);
+    case MANUAL_PURCHASE_GRAPH: return runManualPurchaseDraft(store, client, actor, text, { ...intent, task }, { resolveEntity });
+    case TRADE_QUERY_GRAPH: return runTradeQuery(store, client, actor, text, { ...intent, task });
+    case ANALYTICS_GRAPH: return runAnalyticsQuery(store, client, actor, text, { ...intent, task });
+    case PROFILE_GRAPH: return runProfileQuery(store, client, actor, text, { ...intent, task });
+    case SALE_ORDERS_GRAPH: return runOrderQuery(store, client, actor, text, { ...intent, kind: 'sale' });
+    case PURCHASE_ORDERS_GRAPH: return runOrderQuery(store, client, actor, text, { ...intent, kind: 'purchase' });
+    case KNOWLEDGE_GRAPH: return runKnowledgeQuery(store, client, actor, text, intent);
     case 'B2-reserve': return graphReserve(store, client, actor, text);
     case 'E-stuck': return stuckGraph(store, client, actor, text);
     case 'F-briefing': return briefingGraph(store, client, actor, text);
@@ -3465,11 +3587,11 @@ async function routeSelectedMessage(store, client, actor, opts, { input, t, rout
     return rememberOutput(store, await handleReference(store, client, actor, t, reference, context));
   }
   const operation = async () => {
-    const out = rememberOutput(store, await handleMessageUnlocked(store, client, actor, text, { ...opts, taskId: detached ? undefined : opts.taskId, preferInventoryRule: opts.preferInventoryRule || input.normalized }));
+    const out = rememberOutput(store, await handleMessageUnlocked(store, client, actor, text, { ...opts, taskId: detached ? undefined : opts.taskId, preferInventoryRule: opts.preferInventoryRule || input.normalized }), text);
     return startsNewTopic && !out.task ? { ...out, detachTask: true } : out;
   };
   if (opts.taskId) return store.exclusive(opts.taskId, operation);
-  if (resumesOriginal(t) || ['defer-write', 'stock-before-sale', 'ordered-read', 'operational-read', 'sale-handoff', 'clarify'].includes(routing.kind) || smallTalkReply(t)) return operation();
+  if (resumesOriginal(t) || ['defer-write', 'stock-before-sale', 'ordered-read', 'operational-read', 'sale-handoff', 'clarify', 'manual-purchase', 'analytics-query', 'trade-query', 'order-query', 'knowledge-query', 'memory-save'].includes(routing.kind) || smallTalkReply(t)) return operation();
   const accountTargets = t === String(text).trim() ? accountSelectionTargets(store, actor, t) : [];
   if (accountTargets.length > 1) return { task: null, reply: ACCOUNT_TASK_REQUIRED };
   const [accountTask] = accountTargets;
@@ -3479,15 +3601,34 @@ async function routeSelectedMessage(store, client, actor, opts, { input, t, rout
 
 async function continueTask(store, client, actor, text, opts) {
   const task = store.get(opts.taskId);
-  if (!task) throw Object.assign(new Error('任务不存在'), { status: 404 });
+  if (!task || task.deletedAt) throw Object.assign(new Error('任务不存在'), { status: 404 });
   if (!ownsTask(task, actor)) throw Object.assign(new Error('只能查看或处理本人发起的任务'), { status: 403 });
   const route = classifyMessage(text);
   if (opts.choiceId != null && opts.candidateKey && opts.candidateKey !== candidateKey(task, store)) {
     throw Object.assign(new Error('候选列表已变化，请重新打开这条记录查看最新候选。'), { status: 409 });
   }
   const fresh = () => handleMessageUnlocked(store, client, actor, text, { ...opts, taskId: undefined });
+  if (opts.choiceId == null && ['AWAITING_CONFIRM', 'DISAMBIGUATING'].includes(task.state)
+      && /^(?:算了|算了吧|不用了|不要了|先不办了|不办了|取消草稿|取消这次|取消当前|取消吧)[。！!~～]*$/.test(text)) {
+    assertTaskAccess(task, actor, store);
+    task.transition('CANCELLED');
+    task.preview = null;
+    task.candidates = null;
+    task.selection = null;
+    task.revision++;
+    store.save(task);
+    return { task, reply: '好的，这条未确认的记录已取消，不会执行任何操作。' };
+  }
+  if (opts.choiceId == null && task.graph === MANUAL_PURCHASE_GRAPH && task.state === 'AWAITING_CONFIRM') {
+    const revised = await reviseManualPurchasePreview(store, client, actor, task, text);
+    if (revised) return revised;
+  }
+  if (opts.choiceId == null && task.state === 'DONE' && [TRADE_QUERY_GRAPH, ANALYTICS_GRAPH, 'A-inventory'].includes(task.graph)) {
+    const followUp = await tryQueryFollowUp(store, client, actor, task, text, opts);
+    if (followUp) return followUp;
+  }
   if (opts.choiceId == null && (opts.startsNewTopic || route.explicitOutside
-      || ['defer-write', 'stock-before-sale', 'ordered-read', 'operational-read', 'sale-handoff', 'discussion'].includes(route.kind) || smallTalkReply(text))) return fresh();
+      || ['defer-write', 'stock-before-sale', 'ordered-read', 'operational-read', 'sale-handoff', 'discussion', 'manual-purchase', 'profile-query', 'repeat-order', 'analytics-query', 'trade-query', 'order-query', 'knowledge-query', 'memory-save'].includes(route.kind) || smallTalkReply(text))) return fresh();
 
   if (opts.choiceId == null && resumesOriginal(text)) return resumeFromContext(store, client, actor, task);
   if (opts.choiceId == null && task.graph === 'A-inventory' && task.state === 'DONE' && task.result?.warehouses?.length > 1) {
@@ -3541,6 +3682,10 @@ async function continueTask(store, client, actor, text, opts) {
       if (task.saleDraftReselected || task.salePreviewRevised) assertTaskAccess(task, actor, store);
       return graphSaleDraft(store, client, actor, text, { task });
     }
+    if (task.graph === MANUAL_PURCHASE_GRAPH && (!nextGraph || nextGraph === MANUAL_PURCHASE_GRAPH)) {
+      const merged = mergeManualPurchaseFollowUp(text, task.intent);
+      return runManualPurchaseDraft(store, client, actor, text, { ...merged, task }, { resolveEntity });
+    }
     if (task.graph === 'A-inventory' && !nextGraph) {
       if (task.intent.needsWarehouse) {
         const warehouse = /^(?:仓库(?:是|为|[：:])\s*(.{1,40})|([^\s，,。]{1,30}[仓倉](?:库|庫)?))$/.exec(text.replace(/[。！!]+$/, ''));
@@ -3561,9 +3706,14 @@ async function continueTask(store, client, actor, text, opts) {
     assertTaskAccess(task, actor, store);
     if (task.state !== 'DISAMBIGUATING' || !task.selection || !task.candidates?.some(c => String(c.id) === String(opts.choiceId))) throw Object.assign(new Error('请选择本任务原候选列表中的对象'), { status: 400 });
     const { keyword, type, slot } = task.selection;
-    const latest = await lookupEntity(client, keyword, type, actor);
-    const { hits: current } = await scopeHits(client, actor, latest.hits, type, latest.alternative);
-    if (!current.some(c => String(c.id) === String(opts.choiceId))) throw Object.assign(new Error('该候选当前已不可见，请重新发起查询'), { status: 409 });
+    if (type === 'warehouse') {
+      const visible = await inScopeWarehouses(client, actor);
+      if (!visible.some(w => String(w.id) === String(opts.choiceId))) throw Object.assign(new Error('该仓库候选当前已不在你的授权范围内，请重新发起'), { status: 409 });
+    } else {
+      const latest = await lookupEntity(client, keyword, type, actor);
+      const { hits: current } = await scopeHits(client, actor, latest.hits, type, latest.alternative);
+      if (!current.some(c => String(c.id) === String(opts.choiceId))) throw Object.assign(new Error('该候选当前已不可见，请重新发起查询'), { status: 409 });
+    }
     task.selections = { ...task.selections, [slot]: opts.choiceId };
     return executeIntent(store, client, actor, task.userText, task.intent, task);
   }
@@ -3681,13 +3831,25 @@ async function reviseSalePreview(store, client, actor, task, { target, amount })
   }
   fresh.warehouseName = await warehouseName(client, fresh.warehouseId);
   fresh.payload = salePayload(fresh);
+  const habitAlerts = await attachOrderHabitAlerts(client, actor, {
+    orderType: 'sale',
+    partyId: fresh.customer.id,
+    warehouseId: fresh.warehouseId,
+    items: fresh.lines.map(l => ({
+      productId: l.productId,
+      productName: l.productName,
+      quantity: l.qty,
+      unitPrice: l.unitPrice,
+    })),
+  });
+  if (habitAlerts.length) fresh.habitAlerts = habitAlerts;
   task.setPreview(fresh);
   task.salePreviewRevised = true;
   task.intent ??= { graph: 'B-sale-draft', customerKeyword: task.preview.customer.name };
   task.intent.lines = lines.map(({ productKeyword, qty, requestedUnit }) => ({ productKeyword, qty, requestedUnit }));
   task.error = null;
   store.save(task);
-  return { task, preview: task.preview, reply: `第 ${index + 1} 行「${fresh.lines[index].productName}」数量已改为 ${qty}，已重新读取商品规则、价格和库存试算，合计 ¥${(fresh.totalCents / 100).toFixed(2)}。这是第 ${task.revision} 版预览，请核对后点击确认，尚未建单。` };
+  return { task, preview: task.preview, reply: `第 ${index + 1} 行「${fresh.lines[index].productName}」数量已改为 ${qty}，已重新读取商品规则、价格和库存试算，合计 ¥${(fresh.totalCents / 100).toFixed(2)}。这是第 ${task.revision} 版预览，请核对后点击确认，尚未建单。${formatHabitAlertsSuffix(habitAlerts)}` };
 }
 
 async function handleMessageUnlocked(store, client, actor, text, opts = {}) {
@@ -3713,16 +3875,75 @@ async function handleMessageUnlocked(store, client, actor, text, opts = {}) {
     return { task: null, reply: '请先打开要修改的销售草稿，或说明哪张单、哪个商品需要调整。' };
   }
   if (['blocked', 'outside', 'clarify'].includes(routing.kind)) return { task: null, reply: routing.reply };
+  const canRunPlanner = Boolean(opts.modelCall || (config.model.apiKey && !opts.parseIntent));
   if (routing.kind === 'discussion') {
     const local = knownConceptReply(t);
     if (local) return { task: null, reply: local };
+    const uiDesignChatter = /(?:页面|界面|产品)(?:的)?(?:设计|布局|配色|信息层级|极简)|极简设计|信息层级/.test(t);
+    if (!uiDesignChatter && canRunPlanner) {
+      let kbHits = [];
+      if (hasPerm(actor, 'knowledge.view') && client?.get) {
+        try {
+          const kb = await getTool('knowledge.search').run(client, { query: t, limit: 5 }, actor);
+          if (Array.isArray(kb?.hits) && kb.hits.length) kbHits = kb.hits;
+        } catch { /* 知识库检索不可用时不阻断后续处理 */ }
+      }
+      try {
+        const planned = await runAgentPlanner({
+          client,
+          actor,
+          text: t,
+          knowledgeItems: kbHits,
+          history: opts.history,
+          onProgress: opts.onProgress,
+          ...(opts.modelCall ? { modelCall: opts.modelCall } : {}),
+        });
+        if (planned?.reply) {
+          return {
+            task: null,
+            reply: planned.reply,
+            result: {
+              planner: true,
+              factsCount: planned.facts?.length ?? 0,
+              ...(kbHits.length ? {
+                citations: kbHits.slice(0, 5).map(h => ({
+                  documentId: h.documentId,
+                  title: h.title,
+                  heading: h.heading || '',
+                  docType: h.docType,
+                  categories: (h.categories || []).map(c => c.fullPath || c.name).filter(Boolean),
+                  snippet: h.snippet,
+                })),
+              } : {}),
+            },
+          };
+        }
+      } catch { /* 模型推理异常 → 回退知识库直出或闭环回复 */ }
+      if (kbHits.length) {
+        return runKnowledgeQuery(store, client, actor, t, { query: t });
+      }
+    }
     return { task: null, reply: DISCUSSION_CLOSED_REPLY };
+  }
+  if (routing.kind === 'profile-query') return runProfileQuery(store, client, actor, t, { ...routing.profileQuery, onProgress: opts.onProgress });
+  if (routing.kind === 'repeat-order') return graphRepeatSaleOrder(store, client, actor, t, routing.repeatOrder, opts);
+  if (routing.kind === 'manual-purchase') return runManualPurchaseDraft(store, client, actor, t, routing.manualPurchase, { resolveEntity });
+  if (routing.kind === 'analytics-query') return runAnalyticsQuery(store, client, actor, t, { ...routing.analyticsQuery, onProgress: opts.onProgress });
+  if (routing.kind === 'trade-query') return runTradeQuery(store, client, actor, t, { ...routing.tradeQuery, onProgress: opts.onProgress });
+  if (routing.kind === 'order-query') return runOrderQuery(store, client, actor, t, routing.orderQuery);
+  if (routing.kind === 'knowledge-query') return runKnowledgeQuery(store, client, actor, t, routing.knowledgeQuery);
+  if (routing.kind === 'memory-save') return saveExplicitMemory(client, actor, routing.memoryReq);
+  if (canRunPlanner && !routing.graph && prefersDirectPlanner(t)) {
+    try {
+      const planned = await runAgentPlanner({ client, actor, text: t, history: opts.history, onProgress: opts.onProgress, ...(opts.modelCall ? { modelCall: opts.modelCall } : {}) });
+      if (planned?.reply) return { task: null, reply: planned.reply, result: { planner: true, factsCount: planned.facts?.length ?? 0 } };
+    } catch { /* 模型推理异常 → 回退确定性规则，不中断服务 */ }
   }
   if (routing.graph === 'A-inventory') {
     const { written } = inventoryWords(t);
     const ordinalVariant = Number.isFinite(warehouseOrdinal(written)) && /第|号|號|倉|[０-９]/.test(written);
     if (opts.preferInventoryRule || ordinalVariant || missingInventoryProduct(t) || /^只(?:查|看).+库存[？?。！!]*$/.test(t)) {
-      return graphInventory(store, client, actor, t);
+      return graphInventory(store, client, actor, t, undefined, { onProgress: opts.onProgress });
     }
   }
   if (routing.graph === 'B-sale-draft' && intakeSale(t).explicit) return graphSaleDraft(store, client, actor, t);
@@ -3738,7 +3959,13 @@ async function handleMessageUnlocked(store, client, actor, text, opts = {}) {
         return executeIntent(store, client, actor, t, grounded);
       }
       if (intent && intent.graph !== 'none') return executeIntent(store, client, actor, t, intent);
-      if (intent?.graph === 'none' && !routing.graph) return refusal(t);
+      if (intent?.graph === 'none' && !routing.graph) {
+        if (canRunPlanner) {
+          const planned = await runAgentPlanner({ client, actor, text: t, history: opts.history, onProgress: opts.onProgress, ...(opts.modelCall ? { modelCall: opts.modelCall } : {}) });
+          if (planned?.reply) return { task: null, reply: planned.reply, result: { planner: true, factsCount: planned.facts?.length ?? 0 } };
+        }
+        return refusal(t);
+      }
     } catch { /* 模型异常 → 回退规则，不中断服务 */ }
   }
   // 规则规划器（确定性回退）
@@ -3746,7 +3973,10 @@ async function handleMessageUnlocked(store, client, actor, text, opts = {}) {
     case 'F-briefing': return briefingGraph(store, client, actor, t);
     case 'E-stuck': return stuckGraph(store, client, actor, t);
     case 'C-purchase-draft': return graphPurchaseDraft(store, client, actor, t);
+    case MANUAL_PURCHASE_GRAPH: return runManualPurchaseDraft(store, client, actor, t, undefined, { resolveEntity });
     case 'C-replenishment': return graphReplenishment(store, client, actor, t);
+    case SALE_ORDERS_GRAPH: return runOrderQuery(store, client, actor, t, { kind: 'sale' });
+    case PURCHASE_ORDERS_GRAPH: return runOrderQuery(store, client, actor, t, { kind: 'purchase' });
     case 'B2-reserve': return graphReserve(store, client, actor, t);
     case 'D-receipt': return graphReceipt(store, client, actor, t);
     case 'B-sale-draft': return await graphSaleDraft(store, client, actor, t) || refusal(t);
@@ -3754,4 +3984,136 @@ async function handleMessageUnlocked(store, client, actor, text, opts = {}) {
     case 'A-inventory': return graphInventory(store, client, actor, t);
     default: return refusal(t);
   }
+}
+
+export async function deleteTask(store, taskId, actor) {
+  return store.exclusive(taskId, async () => {
+    const task = store.get(taskId);
+    if (!task) throw Object.assign(new Error('记录不存在'), { status: 404, code: 'TASK_NOT_FOUND' });
+    if (!ownsTask(task, actor)) throw Object.assign(new Error('只能删除本人发起的记录'), { status: 403, code: 'TASK_ACCESS_DENIED' });
+    if (task.deletedAt) return { deleted: true, id: task.id };
+    if (RECOVERY_STATES.has(task.state)) {
+      throw Object.assign(new Error('此任务正在执行或结果待核实，暂不能删除，请先核对原任务结果。'), { status: 409, code: 'TASK_IN_FLIGHT' });
+    }
+    if (['CREATED', 'PLANNED', 'DISAMBIGUATING', 'PAUSED', 'AWAITING_CONFIRM'].includes(task.state)) {
+      task.transition('CANCELLED');
+      task.preview = null;
+      task.candidates = null;
+      task.selection = null;
+    }
+    task.deletedAt = new Date().toISOString();
+    store.save(task);
+    return { deleted: true, id: task.id };
+  });
+}
+
+export async function deleteCompletedTasks(store, actor) {
+  const removable = new Set(['DONE', 'CANCELLED', 'EXPIRED', 'FAILED_FINAL']);
+  const ids = [];
+  for (const page of store.pagesForActor(actor)) {
+    for (const task of page) {
+      if (task.sequenceOwner || task.deletedAt) continue;
+      if (removable.has(task.state)) ids.push(task.id);
+    }
+  }
+  let deletedCount = 0;
+  for (const id of ids) {
+    try {
+      await store.exclusive(id, async () => {
+        const task = store.get(id);
+        if (!task || task.deletedAt || !ownsTask(task, actor) || !removable.has(task.state)) return;
+        task.deletedAt = new Date().toISOString();
+        store.save(task);
+        deletedCount++;
+      });
+    } catch { /* 跳过当前加锁中的任务 */ }
+  }
+  return { deletedCount };
+}
+
+export function cancelDraftTask(store, taskId, actor, { revision }) {
+  return store.exclusive(taskId, () => {
+    const task = assertTaskAccess(store.get(taskId), actor, store);
+    if (task.graph === 'B-sale-draft') {
+      return changeSaleDraft(store, taskId, actor, { action: 'cancel', revision });
+    }
+    if (!['C2-manual-purchase-draft', 'C-purchase-draft'].includes(task.graph)) {
+      throw Object.assign(new Error('该记录不支持草稿作废操作'), { status: 409 });
+    }
+    if (task.state === 'CANCELLED') return { task, reply: task.reply || '草稿已取消。' };
+    if (!['AWAITING_CONFIRM', 'DISAMBIGUATING'].includes(task.state)) {
+      throw Object.assign(new Error('当前状态不支持取消草稿，请核对原任务'), { status: 409 });
+    }
+    if (revision != null && Number(revision) !== Number(task.revision)) throw previewConflict();
+    clearChoice(task);
+    task.preview = null;
+    task.revision = Number(task.revision || 0) + 1;
+    task.transition('CANCELLED');
+    return rememberOutput(store, { task, reply: '采购草稿已取消，未写入系统。' });
+  });
+}
+
+async function tryQueryFollowUp(store, client, actor, task, text, opts = {}) {
+  const t = String(text || '').trim();
+  if (!t || t.length > 40) return null;
+  const res = task.result || {};
+  const prevProductName = res.productName || res.product || task.intent?.productKeyword;
+  const prevProductId = res.productId ? Number(res.productId) : undefined;
+
+  // 1. 跨图追问库存：「顺便查下它库存」「它还有多少库存」「现在还有多少库存」
+  if (prevProductName && /^(?:顺便|再|那)?(?:帮我)?(?:查一下|查下|看看|看下)?(?:它|这个|这款|该商品|现在|目前)?(?:还剩多少|还有多少|有多少|的)?库存[？?。！!]*$/.test(t)) {
+    return graphInventory(store, client, actor, `${prevProductName}库存`, prevProductName, { onProgress: opts.onProgress });
+  }
+
+  // 2. 追问时间段或按天/按月粒度切换：「那上个月呢」「本周呢」「按天看看」「按月汇总」「天销量呢」
+  const shortTimeOnly = /^(?:那|换成|改看|看看|再看看|查一下|查下)?\s*(?:今天|今日|昨天|昨日|本周|这周|本月|这个月|上个?月|今年|去年|近半年|近\s*\d{1,2}\s*[天个月]|最近\s*\d{1,2}\s*[天个月]|本季度|上季度|\d{1,2}月份?)\s*(?:呢|的|怎么样|如何|看看|查一下)?[？?。！!]*$/.test(t);
+  const shortGranularity = /^(?:那|换成|改看|看看|展开|再看看)?\s*(?:按天|按日|逐日|天销量|日销量|每天|按月|逐月|月销量|每月)(?:看看|展开|汇总|统计|趋势|呢)?[？?。！!]*$/.test(t);
+  const partyOnly = task.graph === TRADE_QUERY_GRAPH && /^(?:只看|换成|筛选|改看)(?:客户|供应商)?[:：\s]*([^，,。！？!?\s]{2,28})[的呢？?。！!]*$/.exec(t);
+
+  if (!shortTimeOnly && !shortGranularity && !partyOnly) return null;
+
+  const dateRange = extractDateRange(t);
+  const hasDate = Boolean(dateRange.startDate || dateRange.endDate);
+  const nextGranularity = /按天|按日|逐日|天销量|日销量|每天/.test(t)
+    ? 'day'
+    : (/按月|逐月|月销量|每月/.test(t) ? 'month' : res.granularity);
+
+  if (task.graph === TRADE_QUERY_GRAPH) {
+    return runTradeQuery(store, client, actor, text, {
+      direction: res.direction || task.intent?.direction || 'sale',
+      productId: prevProductId,
+      productName: prevProductName,
+      customerId: partyOnly ? undefined : (res.direction !== 'purchase' ? res.partyId : undefined),
+      supplierId: partyOnly ? undefined : (res.direction === 'purchase' ? res.partyId : undefined),
+      partyName: partyOnly ? undefined : res.partyName,
+      partyKeyword: partyOnly ? partyOnly[1].trim() : undefined,
+      warehouseId: res.warehouseId || undefined,
+      warehouseName: res.warehouseName || undefined,
+      granularity: nextGranularity,
+      startDate: hasDate ? dateRange.startDate : res.startDate,
+      endDate: hasDate ? dateRange.endDate : res.endDate,
+      label: hasDate ? dateRange.label : res.label,
+      onProgress: opts.onProgress,
+    });
+  }
+
+  if (task.graph === ANALYTICS_GRAPH && hasDate) {
+    return runAnalyticsQuery(store, client, actor, text, {
+      kind: res.kind || task.intent?.kind || 'profit',
+      focus: res.focus || task.intent?.focus,
+      side: res.side || task.intent?.side,
+      returnType: res.returnType || task.intent?.returnType,
+      logType: res.logType || task.intent?.logType,
+      productId: prevProductId,
+      productName: prevProductName,
+      warehouseId: res.warehouseId || undefined,
+      warehouseName: res.warehouseName || undefined,
+      startDate: dateRange.startDate,
+      endDate: dateRange.endDate,
+      label: dateRange.label,
+      onProgress: opts.onProgress,
+    });
+  }
+
+  return null;
 }

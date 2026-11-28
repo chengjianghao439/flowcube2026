@@ -252,7 +252,7 @@ export default function AddressBookDialog({ open, onOpenChange, customerId, cust
               </div>
             ) : (
               <div className="flex h-full flex-col items-center justify-center gap-3 py-8 text-center">
-                <div className="flex h-12 w-12 items-center justify-center rounded-full bg-muted">
+                <div className="flex h-12 w-12 items-center justify-center rounded-[10px] bg-muted">
                   <MapPin className="h-5 w-5 text-muted-foreground" />
                 </div>
                 <p className="text-sm text-muted-foreground">
@@ -276,7 +276,7 @@ export default function AddressBookDialog({ open, onOpenChange, customerId, cust
                   title="双击填入订单"
                 >
                   <div className={cn(
-                    'flex h-9 w-9 shrink-0 items-center justify-center rounded-full',
+                    'flex h-9 w-9 shrink-0 items-center justify-center rounded-[8px]',
                     a.isDefault ? 'bg-primary/10 text-primary' : 'bg-muted text-muted-foreground',
                   )}>
                     {a.isDefault ? <Star className="h-4 w-4 fill-current" /> : <MapPin className="h-4 w-4" />}

@@ -2,8 +2,8 @@
   display:inline-flex;
   align-items:center;
   gap:.25rem;
-  padding:.25rem .75rem;
-  border-radius:9999px;
+  padding:.25rem .625rem;
+  border-radius:8px;
   font-size:.75rem;
   line-height:1rem;
   background:hsl(var(--accent));
@@ -87,7 +87,7 @@ body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog,.fc-sheet,[data-ra
   body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog) :is(input,textarea:not(:where(.fc-composite-input)),[role="combobox"]):focus-visible { background-color:hsl(var(--card)); }
   body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog) { background-color:hsl(var(--background)); color:hsl(var(--foreground)); }
 }
-:is(.desktop-page-sample,.desktop-workspace) .fc-button,
+:is(.desktop-shell-sample,.desktop-page-sample,.desktop-workspace) .fc-button,
 body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog,.fc-sheet,[data-radix-popper-content-wrapper]) .fc-button {
   border-radius:10px; font-weight:500; box-shadow:none; transition-property:background-color,border-color,color,box-shadow;
 }
@@ -347,7 +347,7 @@ body:has(.desktop-shell-sample) .fc-date-menu .fc-calendar-table { margin-top:6p
 body:has(.desktop-shell-sample) .fc-date-menu .fc-calendar-row { margin-top:2px; }
 body:has(.desktop-shell-sample) .fc-date-menu :is(.fc-calendar-cell,.fc-calendar-day) { width:32px; height:32px; }
 body:has(.desktop-shell-sample) .fc-date-menu .fc-calendar-weekday { width:32px; }
-body:has(.desktop-shell-sample) .fc-date-menu .fc-calendar-day { border-radius:50%; font-size:13px; }
+body:has(.desktop-shell-sample) .fc-date-menu .fc-calendar-day { border-radius:8px; font-size:13px; }
 body:has(.desktop-shell-sample) .fc-date-menu .fc-calendar-cell:has([aria-selected="true"]) { background:transparent; }
 body:has(.desktop-shell-sample) .fc-date-footer { padding:8px 10px; background:hsl(var(--surface-subtle)); border-radius:0 0 11px 11px; }
 body:has(.desktop-shell-sample) .fc-date-footer > button { min-height:30px; padding:4px 10px; border-radius:7px; font-size:12.5px; text-decoration:none; }
@@ -366,7 +366,10 @@ body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog,.fc-sheet,[data-ra
 .desktop-workspace [data-widget-sizing="content"] > .dashboard-widget { height:auto; min-height:168px; max-height:340px; }
 .desktop-workspace .desktop-widget-editor:not([data-widget-sizing="content"]) > :is(.dashboard-widget,.dashboard-stat) { height:auto; min-height:0; flex:1; }
 .desktop-workspace .desktop-widget-controls { min-height:36px; }
-.desktop-workspace .fc-icon-button { min-width:28px; min-height:28px; }
+.desktop-workspace .fc-icon-button,
+.desktop-shell-sample .fc-icon-button { min-width:28px; min-height:28px; border-radius:8px; }
+body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-sheet) > button[type="button"],
+body:has(.desktop-shell-sample) .fc-app-dialog-header > button { border-radius:6px; }
 body:has(.desktop-shell-sample) .fc-icon-tooltip {
   max-width:min(240px,calc(100vw - 24px)); border-radius:8px; font-size:12px;
   box-shadow:0 4px 16px rgb(var(--shadow-ink) / 10%); pointer-events:none;

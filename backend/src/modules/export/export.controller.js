@@ -41,7 +41,10 @@ async function exportInboundTasks(req, res, next) {
 
 async function exportStock(req, res, next) {
   try {
-    await sendExport(res, await exportService.getStockExportPayload(req.user?.warehouseIds ?? null))
+    const query = req.query && (req.query.productId || req.query.warehouseId)
+      ? { ...req.query, scopeWarehouseIds: req.user?.warehouseIds ?? null }
+      : (req.user?.warehouseIds ?? null)
+    await sendExport(res, await exportService.getStockExportPayload(query))
   } catch (error) {
     next(error)
   }
@@ -202,9 +205,44 @@ async function exportAging(req, res, next) {
   } catch (e) { next(e) }
 }
 
+/** 商品/客户销售明细多 sheet 导出 */
+async function exportSaleTrade(req, res, next) {
+  try {
+    const payload = await exportService.getSaleTradeExportPayload({
+      ...req.query,
+      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+    })
+    await exportMultiSheetXlsx(res, payload.filename, payload.sheets)
+  } catch (e) { next(e) }
+}
+
+/** 商品/供应商采购明细多 sheet 导出 */
+async function exportPurchaseTrade(req, res, next) {
+  try {
+    const payload = await exportService.getPurchaseTradeExportPayload({
+      ...req.query,
+      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+    })
+    await exportMultiSheetXlsx(res, payload.filename, payload.sheets)
+  } catch (e) { next(e) }
+}
+
+/** 采购进价月度趋势导出 */
+async function exportPurchasePriceTrend(req, res, next) {
+  try {
+    await sendExport(res, await exportService.getPurchasePriceTrendExportPayload({
+      ...req.query,
+      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+    }))
+  } catch (e) { next(e) }
+}
+
 module.exports = {
   exportPurchase,
   exportSale,
+  exportSaleTrade,
+  exportPurchaseTrade,
+  exportPurchasePriceTrend,
   exportReconciliation,
   exportInboundTasks,
   exportStock,

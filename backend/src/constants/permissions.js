@@ -15,6 +15,11 @@ const PERMISSIONS = {
   CATEGORY_UPDATE: 'category.update',
   CATEGORY_DELETE: 'category.delete',
 
+  // 小满 AI 入口总开关及专业知识库（总开关控制是否可进入小满，具体能力自动联动对应业务权限）
+  ASSISTANT_USE: 'assistant.use',
+  KNOWLEDGE_VIEW: 'knowledge.view',
+  KNOWLEDGE_MANAGE: 'knowledge.manage',
+
   WAREHOUSE_VIEW: 'warehouse.view',
   WAREHOUSE_CREATE: 'warehouse.create',
   WAREHOUSE_UPDATE: 'warehouse.update',

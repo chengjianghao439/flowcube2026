@@ -15,6 +15,10 @@ export const PERMISSIONS = {
   CATEGORY_UPDATE: 'category.update',
   CATEGORY_DELETE: 'category.delete',
 
+  ASSISTANT_USE: 'assistant.use',
+  KNOWLEDGE_VIEW: 'knowledge.view',
+  KNOWLEDGE_MANAGE: 'knowledge.manage',
+
   WAREHOUSE_VIEW: 'warehouse.view',
   WAREHOUSE_CREATE: 'warehouse.create',
   WAREHOUSE_UPDATE: 'warehouse.update',
@@ -243,6 +247,14 @@ export const PERMISSION_GROUPS: Array<{ group: string; items: Array<{ code: Perm
     items: [
       { code: PERMISSIONS.IMPORT_PRODUCT_EXECUTE, label: '导入商品' },
       { code: PERMISSIONS.IMPORT_STOCK_EXECUTE, label: '导入库存初始化' },
+    ],
+  },
+  {
+    group: '小满与知识库',
+    items: [
+      { code: PERMISSIONS.ASSISTANT_USE, label: '使用小满（总开关）' },
+      { code: PERMISSIONS.KNOWLEDGE_VIEW, label: '查看知识库（含小满检索）' },
+      { code: PERMISSIONS.KNOWLEDGE_MANAGE, label: '管理知识库与审核全员经验' },
     ],
   },
   {

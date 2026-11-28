@@ -13,7 +13,7 @@ export default function ForbiddenPage() {
     <div className="flex min-h-screen flex-col items-center justify-center bg-background p-8">
       <div className="w-full max-w-lg rounded-lg border border-border bg-card p-8 text-center">
         <div className="mb-6 flex justify-center">
-          <div className="flex h-16 w-16 items-center justify-center rounded-full bg-warning/10">
+          <div className="flex h-16 w-16 items-center justify-center rounded-[12px] bg-warning/10">
             <ShieldOff className="h-8 w-8 text-warning-ink" />
           </div>
         </div>

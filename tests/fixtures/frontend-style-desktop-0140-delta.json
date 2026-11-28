@@ -4,7 +4,7 @@
     "id": "badge",
     "prop": "backgroundColor",
     "expected": "rgb(50, 94, 189)",
-    "actual": "rgb(0, 67, 206)"
+    "actual": "rgb(41, 101, 192)"
   },
   {
     "state": "1280-light",
@@ -130,7 +130,7 @@
     "id": "pda",
     "prop": "backgroundColor",
     "expected": "rgb(50, 94, 189)",
-    "actual": "rgb(0, 45, 156)"
+    "actual": "rgb(41, 101, 192)"
   },
   {
     "state": "1280-light",
@@ -151,7 +151,7 @@
     "id": "primary",
     "prop": "backgroundColor",
     "expected": "rgb(50, 94, 189)",
-    "actual": "rgb(0, 45, 156)"
+    "actual": "rgb(41, 101, 192)"
   },
   {
     "state": "1280-light",
@@ -291,7 +291,7 @@
     "id": "badge",
     "prop": "backgroundColor",
     "expected": "rgb(50, 94, 189)",
-    "actual": "rgb(0, 67, 206)"
+    "actual": "rgb(41, 101, 192)"
   },
   {
     "state": "375-light",
@@ -417,7 +417,7 @@
     "id": "pda",
     "prop": "backgroundColor",
     "expected": "rgb(50, 94, 189)",
-    "actual": "rgb(0, 45, 156)"
+    "actual": "rgb(41, 101, 192)"
   },
   {
     "state": "375-light",
@@ -438,7 +438,7 @@
     "id": "primary",
     "prop": "backgroundColor",
     "expected": "rgb(50, 94, 189)",
-    "actual": "rgb(0, 45, 156)"
+    "actual": "rgb(41, 101, 192)"
   },
   {
     "state": "375-light",
@@ -578,7 +578,7 @@
     "id": "primary",
     "prop": "backgroundColor",
     "expected": "rgba(50, 94, 189, 0.9)",
-    "actual": "rgb(0, 29, 108)"
+    "actual": "rgb(41, 101, 192)"
   },
   {
     "state": "1280-light-hover-primary",
@@ -613,7 +613,7 @@
     "id": "pda",
     "prop": "backgroundColor",
     "expected": "rgba(50, 94, 189, 0.9)",
-    "actual": "rgb(0, 29, 108)"
+    "actual": "rgb(41, 101, 192)"
   },
   {
     "state": "1280-light-hover-pda",
@@ -641,7 +641,7 @@
     "id": "input",
     "prop": "boxShadow",
     "expected": "rgb(246, 247, 248) 0px 0px 0px 2px, rgb(50, 94, 189) 0px 0px 0px 4px, rgba(0, 0, 0, 0) 0px 0px 0px 0px",
-    "actual": "rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgb(245, 245, 247) 0px 0px 0px 2px, rgb(0, 67, 206) 0px 0px 0px 4px, rgba(0, 0, 0, 0) 0px 0px 0px 0px"
+    "actual": "rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgb(245, 245, 247) 0px 0px 0px 2px, rgb(41, 101, 192) 0px 0px 0px 4px, rgba(0, 0, 0, 0) 0px 0px 0px 0px"
   },
   {
     "state": "1280-light-focus-input",
@@ -655,14 +655,14 @@
     "id": "primary",
     "prop": "backgroundColor",
     "expected": "rgb(50, 94, 189)",
-    "actual": "rgb(0, 45, 156)"
+    "actual": "rgb(41, 101, 192)"
   },
   {
     "state": "1280-light-focus-primary",
     "id": "primary",
     "prop": "boxShadow",
     "expected": "rgb(246, 247, 248) 0px 0px 0px 2px, rgb(50, 94, 189) 0px 0px 0px 4px, rgba(0, 0, 0, 0) 0px 0px 0px 0px",
-    "actual": "rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgb(245, 245, 247) 0px 0px 0px 2px, rgb(0, 67, 206) 0px 0px 0px 4px, rgba(0, 0, 0, 0) 0px 0px 0px 0px"
+    "actual": "rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgb(245, 245, 247) 0px 0px 0px 2px, rgb(41, 101, 192) 0px 0px 0px 4px, rgba(0, 0, 0, 0) 0px 0px 0px 0px"
   },
   {
     "state": "1280-light-focus-primary",

@@ -1,10 +1,9 @@
 /**
  * BrandLogo — 公司 Logo（客户内场品牌位）
  *
- * 与 SystemBrand（极序品牌）的分工（2026-08-26 起）：
- *  - SystemBrand：产品门面位（ERP/PDA 登录页、PDA 首页）恒为极序品牌；
- *  - BrandLogo：客户内场位（ERP 顶栏、打印单据模板），公司 Logo 优先，
- *    未上传回退极序文字/不渲染。
+ * 与 SystemBrand（极序品牌）的分工：
+ *  - SystemBrand / ERP 顶栏左上角：恒为极序品牌，不受公司 Logo 上传影响；
+ *  - BrandLogo：打印单据模板等客户内场位，公司 Logo 优先，未上传回退极序文字/不渲染。
  *
  * 读取公司 Logo（GET /api/settings/logo，公开接口——未登录也显示）。
  * 有 Logo：渲染 <img>（imgClassName 控制高度，宽自适应 object-contain）；

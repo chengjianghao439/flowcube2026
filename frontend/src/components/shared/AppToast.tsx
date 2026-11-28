@@ -123,7 +123,7 @@ const ToastInstance = memo(function ToastInstance({
             type="button"
             aria-label="关闭提示"
             className={cn(
-              '-mr-1 -mt-0.5 ml-auto flex h-5 w-5 shrink-0 items-center justify-center rounded transition-colors',
+              '-mr-1 -mt-0.5 ml-auto flex h-5 w-5 shrink-0 items-center justify-center rounded-[6px] transition-colors',
               s.close,
             )}
           >

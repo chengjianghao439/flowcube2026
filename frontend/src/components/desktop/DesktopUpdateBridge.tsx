@@ -93,7 +93,7 @@ export function DesktopUpdateBridge() {
           </div>
           <Button type="button" variant="outline" size="sm" onClick={() => setOpen(true)}>查看更新</Button>
           {stage === 'ready' && <Button type="button" size="sm" onClick={handleRestart}>重启升级</Button>}
-          <Button type="button" variant="ghost" size="icon" className="size-8" aria-label="收起更新提醒" onClick={() => setMinimizedStage(noticeStage)}>
+          <Button type="button" variant="ghost" size="icon" className="size-8 rounded-[6px]" aria-label="收起更新提醒" onClick={() => setMinimizedStage(noticeStage)}>
             <X aria-hidden="true" />
           </Button>
         </aside>

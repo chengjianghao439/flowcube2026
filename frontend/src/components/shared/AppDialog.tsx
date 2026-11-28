@@ -230,7 +230,7 @@ export function AppDialog({
             </DialogPrimitive.Title>}
             <DialogPrimitive.Close
               className={cn(
-                'shrink-0 rounded-md p-1.5 text-muted-foreground transition-colors',
+                'shrink-0 rounded-[6px] p-1.5 text-muted-foreground transition-colors',
                 'hover:bg-muted hover:text-foreground',
                 'focus:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2',
               )}

@@ -87,7 +87,7 @@ export class GlobalErrorBoundary extends Component<Props, State> {
         <div className="w-full max-w-lg rounded-lg border border-destructive/20 bg-card p-8 shadow-lg">
           {/* 图标 */}
           <div className="mb-6 flex justify-center">
-            <div className="flex h-16 w-16 items-center justify-center rounded-full bg-destructive/10">
+            <div className="flex h-16 w-16 items-center justify-center rounded-[12px] bg-destructive/10">
               <AlertTriangle className="h-8 w-8 text-destructive-ink" />
             </div>
           </div>

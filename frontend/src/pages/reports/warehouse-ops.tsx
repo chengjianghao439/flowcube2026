@@ -180,7 +180,7 @@ export default function WarehouseOpsPage() {
             {data.operators ? <div className="space-y-3">
               {data.operators.map((op: OpsOperator) => (
                 <div key={op.operatorId} className="flex items-center gap-3">
-                  <div className="h-8 w-8 rounded-full bg-primary/10 flex items-center justify-center text-sm font-bold text-primary shrink-0">
+                  <div className="h-8 w-8 rounded-[8px] bg-primary/10 flex items-center justify-center text-sm font-bold text-primary shrink-0">
                     {op.operatorName.slice(0, 1)}
                   </div>
                   <div className="flex-1 min-w-0">

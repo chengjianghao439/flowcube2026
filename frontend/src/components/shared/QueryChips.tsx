@@ -24,7 +24,7 @@ export function QueryChips({ chips, onClearAll }: { chips: QueryChip[]; onClearA
           className="fc-query-chip"
         >
           {c.text}
-          <button type="button" onClick={c.onClear} className="hover:opacity-70" aria-label={`移除「${c.text}」`}>
+          <button type="button" onClick={c.onClear} className="inline-flex size-4 items-center justify-center rounded-[4px] hover:bg-primary/10 hover:opacity-80" aria-label={`移除「${c.text}」`}>
             <X className="h-3 w-3" />
           </button>
         </span>

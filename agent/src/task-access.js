@@ -8,6 +8,8 @@ import { HANDOFF_PERMISSIONS, SALE_HANDOFF_GRAPH } from './sale-handoff.js';
 import { RETURN_FINANCE, REFUND_EXECUTE, RETURN_READ, REFUND_PERMISSIONS } from './return-finance.js';
 
 import { CROSS_PERIOD, BACKFILL_ACTION, CROSS_PERIOD_READ } from './cross-period.js';
+import { checkAnalyticsPermission } from './analytics-query.js';
+import { PROFILE_GRAPH, checkProfilePermission } from './profile-query.js';
 import { taskConversationId } from './conversation-journal.js';
 
 const READ_PERMISSIONS = {
@@ -16,6 +18,10 @@ const READ_PERMISSIONS = {
   'B2-reserve': ['sale.order.view'],
   'C-replenishment': ['report.view', 'warehouse.view'],
   'C-purchase-draft': ['purchase.order.view', 'report.view', 'product.view', 'warehouse.view'],
+  'C2-manual-purchase-draft': ['purchase.order.view', 'supplier.view', 'product.view', 'warehouse.view', 'dashboard.view'],
+  'S-sale-orders': ['sale.order.view'],
+  'P-purchase-orders': ['purchase.order.view'],
+  'K2-knowledge': ['knowledge.view'],
   'D-ledger': ['payment.view', 'dashboard.view', 'customer.view'],
   'D-receipt': ['payment.view', 'finance.account.view', 'customer.view', 'dashboard.view'],
   'D-settle': ['payment.view', 'finance.account.view', 'customer.view', 'dashboard.view'],
@@ -25,7 +31,7 @@ const READ_PERMISSIONS = {
   'J-receipt-status': ['payment.view'],
   'M-monthly-reconciliation': ['payment.view'],
 };
-const WAREHOUSE_GRAPHS = new Set(['A-inventory', 'B-sale-draft', 'B2-reserve', 'C-replenishment', 'C-purchase-draft', 'E-stuck', 'F-briefing', 'I-returns']);
+const WAREHOUSE_GRAPHS = new Set(['A-inventory', 'B-sale-draft', 'B2-reserve', 'C-replenishment', 'C-purchase-draft', 'C2-manual-purchase-draft', 'S-sale-orders', 'P-purchase-orders', 'Q-trade-stats', 'R-analytics', PROFILE_GRAPH, 'E-stuck', 'F-briefing', 'I-returns']);
 // 对应 /api/approvals/pending 的路由和各业务分支的当前可见权限。
 const PENDING_APPROVAL_PERMISSIONS = [
   'approval.task.view', 'finance.expense.view.all', 'finance.expense.view', 'finance.expense.approve',
@@ -54,7 +60,7 @@ function warehouseIdsIn(value, into = new Set()) {
 }
 
 export function assertTaskAccess(task, actor, store) {
-  if (!task) throw Object.assign(new Error('任务不存在'), { status: 404 });
+  if (!task || task.deletedAt) throw Object.assign(new Error('任务不存在'), { status: 404 });
   if (!ownsTask(task, actor)) throw fail('只能查看或处理本人发起的任务');
   if (task.graph === SEQUENCE_GRAPH) {
     const steps = task.sequence?.steps;
@@ -105,7 +111,21 @@ export function assertTaskAccess(task, actor, store) {
     }
     return task;
   }
-  const required = task.graph === 'D-settle' && task.preview?._explicit ? ['payment.view', 'payment.execute'] : READ_PERMISSIONS[task.graph];
+  const required = task.graph === 'D-settle' && task.preview?._explicit
+    ? ['payment.view', 'payment.execute']
+    : task.graph === 'Q-trade-stats'
+      ? [task.result?.direction === 'purchase' ? 'purchase.order.view' : 'sale.order.view']
+      : task.graph === 'R-analytics'
+        ? (() => {
+          const miss = checkAnalyticsPermission(actor, task.result?.kind || 'profit', task.result?.returnType);
+          return miss ? [miss] : [];
+        })()
+        : task.graph === PROFILE_GRAPH
+          ? (() => {
+            const miss = checkProfilePermission(actor, task.result?.entityType || 'customer');
+            return miss ? [miss] : [];
+          })()
+          : READ_PERMISSIONS[task.graph];
   if (!required && task.graph !== 'E-stuck') throw fail('小满无法核对该任务的当前授权，请到原页面核查');
   const workbench = task.graph === 'H-workbench' ? task.result?.sources : null;
   const sourcePermissions = workbench?.flatMap(source => [
@@ -123,9 +143,10 @@ export function assertTaskAccess(task, actor, store) {
     : task.graph === 'E-stuck' ? Object.values(TASK_PROGRESS_PERMISSIONS) : [];
   if (extra.some(code => hasPerm(task.actor, code) && !hasPerm(actor, code))) throw fail('小满无法显示该任务：当前明细查看权限已变化');
   const scopedWorkbench = workbench?.some(source => WORKBENCH_SOURCES[source.key]?.scoped);
-  if ((WAREHOUSE_GRAPHS.has(task.graph) || scopedWorkbench) && Array.isArray(actor?.warehouseIds)) {
+  const scopedAnalytics = task.graph === 'R-analytics' && task.result?.kind !== 'aging';
+  if ((WAREHOUSE_GRAPHS.has(task.graph) && (task.graph !== 'R-analytics' || scopedAnalytics) || scopedWorkbench) && Array.isArray(actor?.warehouseIds)) {
     const aggregate = scopedWorkbench || (task.graph === 'I-returns' && Boolean(task.result?.sources))
-      || ['E-stuck', 'F-briefing', 'C-replenishment'].includes(task.graph);
+      || ['E-stuck', 'F-briefing', 'C-replenishment', 'S-sale-orders', 'P-purchase-orders', 'Q-trade-stats', 'R-analytics', PROFILE_GRAPH].includes(task.graph);
     const snapshotIds = aggregate ? task.accessWarehouseIds ?? [] : task.accessWarehouseIds ?? [...warehouseIdsIn([task.preview, task.result])];
     const ids = snapshotIds.length ? snapshotIds : task.actor?.warehouseIds;
     if (!Array.isArray(ids) || ids.some(id => !actor.warehouseIds.map(Number).includes(Number(id)))) throw fail('小满无法显示该任务：当前仓库范围已变化');
@@ -160,6 +181,7 @@ export function safeTaskView(task, store, restoring = false) {
       : resultReview ? { receiptNo: task.result?.receiptNo } : task.result,
     error: task.error, candidates: task.candidates,
     candidateKey: candidateKey(task, store),
+    ...(!(handoffReview || resultReview) && Array.isArray(task.turns) && task.turns.length ? { turns: task.turns } : {}),
     ...((task.reviewRequired || verifyOnRestore) ? { reviewRequired: true } : {}),
     revision: task.revision, createdAt: task.createdAt, updatedAt: task.updatedAt || task.createdAt,
   }, task.requestKey);
@@ -169,7 +191,7 @@ export function listTaskViews(store, actor) {
   const tasks = [];
   for (const page of store.pagesForActor(actor)) {
     for (const task of page) {
-      if (task.sequenceOwner) continue;
+      if (task.sequenceOwner || task.deletedAt) continue;
       try { assertTaskAccess(task, actor, store); } catch (error) { if ([403, 404].includes(error.status)) continue; throw error; }
       tasks.push(safeTaskView(task, store, true));
       if (tasks.length === 30) return tasks;
@@ -178,11 +200,23 @@ export function listTaskViews(store, actor) {
   return tasks;
 }
 
-export function rememberOutput(store, out) {
+export function rememberOutput(store, out, userText) {
   if (out?.task && !out.preserveTask) {
-    out.task.reply = safeValue(out.reply, out.task.requestKey);
+    const safeReply = safeValue(out.reply, out.task.requestKey);
+    out.task.reply = safeReply;
     out.task.updatedAt = new Date().toISOString();
     if (out.candidates !== undefined) out.task.candidates = out.candidates;
+    if (typeof safeReply === 'string' && safeReply) {
+      const turns = Array.isArray(out.task.turns) ? [...out.task.turns] : [];
+      const u = typeof userText === 'string' ? userText.trim() : '';
+      if (u && turns.at(-1)?.text !== u) {
+        turns.push({ role: 'user', text: safeValue(u, out.task.requestKey) });
+      }
+      if (turns.at(-1)?.role !== 'assistant' || turns.at(-1)?.text !== safeReply) {
+        turns.push({ role: 'assistant', text: safeReply });
+      }
+      out.task.turns = turns.slice(-40);
+    }
     store.save(out.task);
   }
   return out;

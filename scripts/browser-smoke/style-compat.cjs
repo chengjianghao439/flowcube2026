@@ -253,7 +253,7 @@ async function main() {
       settle()
       scoped[mode] = capture({ primary: ['backgroundColor', 'borderRadius', 'height', 'fontSize'] }).primary
     }
-    assert.deepEqual(scoped['desktop-light'], { backgroundColor: 'rgb(237, 245, 255)', borderRadius: '10px', height: '30px', fontSize: '12px' })
+    assert.deepEqual(scoped['desktop-light'], { backgroundColor: 'rgb(238, 243, 251)', borderRadius: '10px', height: '30px', fontSize: '12px' })
     assert.deepEqual(scoped['desktop-dark'], { backgroundColor: 'rgb(75, 131, 221)', borderRadius: '6px', height: '40px', fontSize: '14px' })
     assert.deepEqual(scoped['pda-light'], { backgroundColor: 'rgb(50, 94, 189)', borderRadius: '6px', height: '40px', fontSize: '14px' })
     assert.deepEqual(scoped['pda-login'], scoped['pda-light'])

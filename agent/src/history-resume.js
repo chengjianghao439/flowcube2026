@@ -14,7 +14,7 @@ const ORDERS = [
   [/核销任务|核销分配|核销预览|那笔核销/, ['D-settle']],
   [/收款|到账/, RECEIPTS],
   [/占库|预占/, ['B2-reserve']],
-  [/采购草稿|采购单/, ['C-purchase-draft']],
+  [/采购草稿|采购单/, ['C-purchase-draft', 'C2-manual-purchase-draft']],
   [/库存|查库/, ['A-inventory']],
   [/多步查询|顺序查询|分步查询/, [SEQUENCE_GRAPH]],
 ];

@@ -33,6 +33,7 @@ import OrdinarySaleRecoveryNotice from '../components/OrdinarySaleRecoveryNotice
 import SaleCancelRecoveryNotice from '../components/SaleCancelRecoveryNotice'
 import { useDirtyGuard } from '@/hooks/useDirtyGuard'
 import { SaleOrderItemsSection } from './components/SaleOrderItemsSection'
+import { OrderXiaomanGuard } from '@/components/shared/OrderXiaomanGuard'
 /**
  * SaleFormPage — 销售单新建 / 查看页面（独立路由）
  *
@@ -282,6 +283,20 @@ function CreateView({ closeTab, tabPath, reorder, handling }: { closeTab: () => 
         receiverPhone={receiverPhone} setReceiverPhone={setReceiverPhone} phoneError={fieldError('phone')}
         receiverAddress={receiverAddress} setReceiverAddress={setReceiverAddress}
         remark={remark} setRemark={setRemark}
+      />
+
+      <OrderXiaomanGuard
+        orderType="sale"
+        enabled={!frozen}
+        partyId={customerId}
+        warehouseId={warehouseId}
+        carrier={carrierOptions.find(c => String(c.id) === String(carrierId))?.name}
+        items={items.map(it => ({
+          productId: it.productId,
+          productName: it.productName,
+          quantity: it.quantity,
+          unitPrice: it.unitPrice,
+        }))}
       />
 
       {/* 商品明细：跟采购单/调拨单/退货单一致，点击"添加商品"弹出选品对话框 */}

@@ -88,8 +88,8 @@ export default function UserMenu() {
   return (
     <div className="relative">
       <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen} modal={false}>
-        <DropdownMenuTrigger ref={menuTrigger} aria-label={`用户菜单，${identity.name}`} className="flex items-center gap-2 rounded-lg px-2 py-1 transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-          <span className="flex size-7 items-center justify-center rounded-full bg-primary text-xs font-bold text-primary-foreground">
+        <DropdownMenuTrigger ref={menuTrigger} aria-label={`用户菜单，${identity.name}`} className="flex items-center gap-2 rounded-[8px] px-2 py-1 transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+          <span className="flex size-7 items-center justify-center rounded-[8px] bg-primary text-xs font-bold text-primary-foreground">
             {initials}
           </span>
           <span className="hidden text-left sm:block">
@@ -101,7 +101,7 @@ export default function UserMenu() {
         <DropdownMenuContent align="end" className="w-72 max-w-[calc(100vw-2rem)] max-h-[var(--radix-dropdown-menu-content-available-height)] overflow-y-auto p-0"
           onCloseAutoFocus={event => { if (infoOpen || pwdOpen || logoutOpen) event.preventDefault() }}>
           <div className="flex items-center gap-3 border-b bg-muted/30 px-4 py-3">
-            <div className="flex size-9 shrink-0 items-center justify-center rounded-full bg-primary text-sm font-bold text-primary-foreground">
+            <div className="flex size-9 shrink-0 items-center justify-center rounded-[10px] bg-primary text-sm font-bold text-primary-foreground">
               {initials}
             </div>
             <div className="min-w-0 whitespace-normal [overflow-wrap:anywhere]">

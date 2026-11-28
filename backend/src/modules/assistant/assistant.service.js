@@ -37,7 +37,7 @@ function createAssistantService({ dataDir = process.env.AGENT_DATA_DIR || (exist
     return pending
   }
   return {
-    async dispatch(req, { method, pathname }) {
+    async dispatch(req, { method, pathname, onProgress }) {
       try {
         const actor = currentActor(req)
         const port = Number(req.socket?.localPort)
@@ -46,7 +46,7 @@ function createAssistantService({ dataDir = process.env.AGENT_DATA_DIR || (exist
         const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '')
         if (!token) throw new AppError('请先登录极序 Flow', 401, 'AUTH_TOKEN_MISSING')
         const client = new module.FlowClient(`http://127.0.0.1:${port}`, token, { clientId: req.headers['x-client-id'] })
-        return await active.dispatch({ method, pathname, body: req.body, actor, client })
+        return await active.dispatch({ method, pathname, body: req.body, actor, client, onProgress })
       } catch (error) {
         if (error instanceof AppError) throw error
         if (error.status >= 400 && error.status < 500) throw new AppError(error.message, error.status, error.code || 'ASSISTANT_REQUEST_REJECTED')

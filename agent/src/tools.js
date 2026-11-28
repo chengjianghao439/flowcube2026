@@ -96,6 +96,158 @@ export const TOOLS = {
     },
   },
 
+  'knowledge.search': {
+    level: 'L1', desc: '检索商品分类知识库（依托现有大/小分类树向下继承）与公司业务规则',
+    requires: 'knowledge.view',
+    async run(c, { query, categoryId, productId, docType, limit = 5 } = {}) {
+      const data = await c.get(`/api/knowledge/search?${q({
+        q: query, categoryId, productId, docType,
+        limit: Math.min(Math.max(Number(limit) || 5, 1), 10),
+      })}`);
+      return {
+        query: data?.query ?? query,
+        matchedCategories: Array.isArray(data?.matchedCategories) ? data.matchedCategories : [],
+        hits: Array.isArray(data?.hits) ? data.hits : [],
+        relatedProducts: Array.isArray(data?.relatedProducts) ? data.relatedProducts : [],
+        asOf: new Date().toISOString(),
+      };
+    },
+  },
+
+  'sale.list_orders': {
+    level: 'L1', desc: '按条件查询销售订单列表（客户、状态、日期、商品、仓库范围）',
+    requires: 'sale.order.view',
+    async run(c, { keyword, customerId, productId, warehouseId, status, startDate, endDate, focus, page = 1, pageSize = 20 } = {}) {
+      const data = await c.get(`/api/sale/?${q({
+        keyword, customerId, productId, warehouseId, status, startDate, endDate, focus,
+        page, pageSize: Math.min(Math.max(Number(pageSize) || 20, 1), 50),
+      })}`);
+      const list = Array.isArray(data) ? data : (data?.list ?? []);
+      return {
+        list,
+        total: Number(data?.total ?? list.length),
+        statusCounts: data?.statusCounts ?? null,
+        asOf: new Date().toISOString(),
+      };
+    },
+  },
+
+  'purchase.list_orders': {
+    level: 'L1', desc: '按条件查询采购订单列表（供应商、状态、日期、逾期、仓库范围）',
+    requires: 'purchase.order.view',
+    async run(c, { keyword, supplierId, productId, warehouseId, status, startDate, endDate, overdueOnly, page = 1, pageSize = 20 } = {}) {
+      const data = await c.get(`/api/purchase/?${q({
+        keyword, supplierId, productId, warehouseId, status, startDate, endDate,
+        overdueOnly: overdueOnly ? 'true' : undefined,
+        page, pageSize: Math.min(Math.max(Number(pageSize) || 20, 1), 50),
+      })}`);
+      const list = Array.isArray(data) ? data : (data?.list ?? []);
+      return {
+        list,
+        total: Number(data?.total ?? list.length),
+        asOf: new Date().toISOString(),
+      };
+    },
+  },
+
+  'purchase.supplier_price_history': {
+    level: 'L1', desc: '查询供应商对商品的历史采购成交价（排除草稿与已取消）',
+    requires: 'purchase.order.view',
+    async run(c, { supplierId, productId, limit = 3 }) {
+      const data = await c.get(`/api/purchase/supplier-price-history?${q({ supplierId, productId, limit })}`);
+      return { history: Array.isArray(data) ? data : (data?.list ?? []) };
+    },
+  },
+
+  'reports.sale_trade': {
+    level: 'L1', desc: '按商品/客户/日期查询销售明细、销量汇总与客户分布（不含已取消）',
+    requires: 'sale.order.view',
+    async run(c, { productId, customerId, warehouseId, status, startDate, endDate, keyword, limit = 50 } = {}) {
+      const data = await c.get(`/api/reports/sale-trade?${q({
+        productId, customerId, warehouseId, status, startDate, endDate, keyword, limit,
+      })}`);
+      return { ...data, asOf: new Date().toISOString() };
+    },
+  },
+
+  'reports.purchase_trade': {
+    level: 'L1', desc: '按商品/供应商/日期查询采购明细、采购量汇总与供应商分布（不含已取消）',
+    requires: 'purchase.order.view',
+    async run(c, { productId, supplierId, warehouseId, status, startDate, endDate, keyword, limit = 50 } = {}) {
+      const data = await c.get(`/api/reports/purchase-trade?${q({
+        productId, supplierId, warehouseId, status, startDate, endDate, keyword, limit,
+      })}`);
+      return { ...data, asOf: new Date().toISOString() };
+    },
+  },
+
+  'reports.profit_analysis': {
+    level: 'L1', desc: '查询利润/毛利分析、商品毛利榜、库存总价值与滞销库存（经营估算口径）',
+    requires: 'report.view',
+    async run(c, { startDate, endDate } = {}) {
+      const data = await c.get(`/api/reports/profit-analysis?${q({ startDate, endDate })}`);
+      return { ...data, asOf: new Date().toISOString() };
+    },
+  },
+
+  'reports.purchase_price_trend': {
+    level: 'L1', desc: '按商品查询已收齐采购单的月度均价波动趋势',
+    requires: 'report.view',
+    async run(c, { productId, startDate, endDate }) {
+      const data = await c.get(`/api/reports/purchase-price-trend?${q({ productId, startDate, endDate })}`);
+      return { rows: Array.isArray(data) ? data : (data?.list ?? []), asOf: new Date().toISOString() };
+    },
+  },
+
+  'reports.customer_profile': {
+    level: 'L1', desc: '查询客户历史业务画像与习惯（常购商品、常用仓库/承运商、复购节奏、搭配组合与公司共享备注）',
+    requires: 'sale.order.view',
+    async run(c, { id, customerId }) {
+      const targetId = Number(id ?? customerId);
+      const data = await c.get(`/api/reports/customer-profile/${targetId}`);
+      return { ...data, asOf: data?.asOf || new Date().toISOString() };
+    },
+  },
+
+  'reports.supplier_profile': {
+    level: 'L1', desc: '查询供应商历史采购画像与履约习惯（常采商品、常用入库仓、收齐率、交期与公司共享备注）',
+    requires: 'purchase.order.view',
+    async run(c, { id, supplierId }) {
+      const targetId = Number(id ?? supplierId);
+      const data = await c.get(`/api/reports/supplier-profile/${targetId}`);
+      return { ...data, asOf: data?.asOf || new Date().toISOString() };
+    },
+  },
+
+  'payments.aging': {
+    level: 'L1', desc: '查询应收/应付账龄分桶、逾期分布与重点往来方',
+    requires: 'payment.view',
+    async run(c, { topLimit = 8 } = {}) {
+      return c.get(`/api/payments/aging?${q({ topLimit })}`);
+    },
+  },
+
+  'returns.list': {
+    level: 'L1', desc: '按条件查询销售退货或采购退货列表',
+    requires: 'return.order.view',
+    async run(c, { returnType = 'sale', startDate, endDate, keyword, page = 1, pageSize = 20 } = {}) {
+      const base = returnType === 'purchase' ? '/api/returns/purchase' : '/api/returns/sale';
+      const data = await c.get(`${base}?${q({ startDate, endDate, keyword, page, pageSize })}`);
+      const list = Array.isArray(data) ? data : (data?.list ?? []);
+      return { list, total: Number(data?.total ?? list.length), asOf: new Date().toISOString() };
+    },
+  },
+
+  'inventory.logs': {
+    level: 'L1', desc: '按商品/仓库/类型/日期查询出入库库存流水',
+    requires: 'inventory.view',
+    async run(c, { productId, warehouseId, type, startDate, endDate, page = 1, pageSize = 20 } = {}) {
+      const data = await c.get(`/api/inventory/logs?${q({ productId, warehouseId, type, startDate, endDate, page, pageSize })}`);
+      const list = Array.isArray(data) ? data : (data?.list ?? []);
+      return { list, total: Number(data?.total ?? list.length), asOf: new Date().toISOString() };
+    },
+  },
+
   'sale.reserve_preview': {
     level: 'L1', desc: '已有销售单的试占库（零写入）',
     requires: 'sale.order.reserve',

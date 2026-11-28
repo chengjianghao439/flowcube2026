@@ -10,7 +10,7 @@ import { TaskStore } from '../src/tasks.js';
 import { handleMessage } from '../src/agent.js';
 import { GRAPHS, validateIntent } from '../src/llm.js';
 
-const FULL = { username: 't', realName: '测试员', roleId: 2, roleName: '全权', permissions: ['dashboard.view', 'inventory.view', 'report.view', 'product.view', 'customer.view', 'price.list.view', 'sale.order.view', 'sale.order.create', 'sale.order.reserve', 'purchase.order.create', 'purchase.order.view', 'payment.view', 'payment.execute', 'finance.account.view', 'warehouse.view', 'warehouse.task.view', 'print.job.view', 'approval.task.view'], warehouseIds: null, unrestrictedWarehouseScope: true, isSuper: false };
+const FULL = { username: 't', realName: '测试员', roleId: 2, roleName: '全权', permissions: ['dashboard.view', 'inventory.view', 'report.view', 'product.view', 'customer.view', 'supplier.view', 'price.list.view', 'sale.order.view', 'sale.order.create', 'sale.order.reserve', 'purchase.order.create', 'purchase.order.view', 'payment.view', 'payment.execute', 'finance.account.view', 'warehouse.view', 'warehouse.task.view', 'print.job.view', 'approval.task.view'], warehouseIds: null, unrestrictedWarehouseScope: true, isSuper: false };
 
 function makeMock() {
   const state = {
@@ -35,6 +35,7 @@ function makeMock() {
       if (kw.includes('铰链')) hits = [{ id: 1, type: 'product', title: '缓冲铰链·全盖' }];
       else if (kw.includes('上翻支撑')) hits = [{ id: 3, type: 'product', title: '上翻支撑·标准型' }];
       else if (kw.includes('演示客户')) hits = [{ id: 1, type: 'customer', title: '演示客户甲公司' }];
+      else if (kw.includes('演示五金')) hits = [{ id: 1, type: 'supplier', title: '演示五金供应公司' }];
       return ok(res, type ? hits.filter((h) => h.type === type) : hits);
     }
     if (p === '/api/customers/1') return ok(res, { id: 1, name: '演示客户甲公司', priceLevel: 'A', creditLimit: null });
@@ -57,6 +58,8 @@ function makeMock() {
       const order = { id: 50 + state.purchases.length, orderNo: `PC-MOCK-${state.purchases.length + 1}`, totalAmount: body.items.reduce((s, i) => s + i.unitPrice * i.quantity, 0) };
       state.purchases.push({ body, order }); return ok(res, order);
     }
+    if (p === '/api/purchase/' && req.method === 'GET') return ok(res, { total: 1, list: [{ id: 50, orderNo: 'PC-MOCK-1', supplierName: '演示五金供应公司', warehouseId: 1, warehouseName: '华东一仓', status: 2, totalAmount: 45 }] });
+    if (p === '/api/purchase/supplier-price-history') return ok(res, []);
     if (p.startsWith('/api/purchase/')) { const o = state.purchases.find((x) => x.order.id === Number(p.split('/')[3])); return ok(res, o?.order); }
     if (p === '/api/sale/' && req.method === 'POST') {
       const body = await readBody(req);
@@ -103,6 +106,9 @@ const CASES = [
   { graph: 'B2-reserve', ruleText: '给 SL20261026005 占库', llmText: '把销售单 SL20261026005 的货先占上', intent: { graph: 'B2-reserve', orderNo: 'SL20261026005' } },
   { graph: 'C-replenishment', ruleText: '补货建议', llmText: '哪些货该补了', intent: { graph: 'C-replenishment' } },
   { graph: 'C-purchase-draft', ruleText: '按补货建议建采购草稿', llmText: '照着补货建议把采购草稿建出来', intent: { graph: 'C-purchase-draft' } },
+  { graph: 'C2-manual-purchase-draft', ruleText: '给演示五金供应商采购 10 个缓冲铰链，入华东一仓', llmText: '找演示五金进十个缓冲铰链放华东一仓', intent: { graph: 'C2-manual-purchase-draft', supplierKeyword: '演示五金', warehouseKeyword: '华东一仓', lines: [{ productKeyword: '缓冲铰链', qty: 10 }] } },
+  { graph: 'S-sale-orders', ruleText: '查最近7天的销售订单', llmText: '帮我翻一下这周的销售单据', intent: { graph: 'S-sale-orders', status: 2 } },
+  { graph: 'P-purchase-orders', ruleText: '查逾期采购订单', llmText: '有哪些超期没到的供应商进货订单', intent: { graph: 'P-purchase-orders', overdueOnly: true } },
   { graph: 'D-ledger', ruleText: '查一下演示客户甲公司应收', llmText: '甲公司那边的账怎么样', intent: { graph: 'D-ledger', customerKeyword: '演示客户' } },
   { graph: 'D-receipt', ruleText: '演示客户甲公司到账 100 核销', llmText: '甲公司刚打了一百块过来入账核销', intent: { graph: 'D-receipt', customerKeyword: '演示客户', amount: 100 } },
   { graph: 'E-stuck', ruleText: '仓库有什么卡点', llmText: '仓里活儿都顺不顺', intent: { graph: 'E-stuck' } },

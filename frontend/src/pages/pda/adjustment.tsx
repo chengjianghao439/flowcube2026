@@ -56,7 +56,7 @@ function AdjustmentListPage() {
                 <PdaOverviewText>{t.customerName ?? '未知客户'}</PdaOverviewText>
                 <p className="text-sm text-muted-foreground mt-0.5">{t.warehouseName}</p>
               </div>
-              <span className="shrink-0 rounded-full bg-warning/10 text-warning-ink text-xs font-bold px-2.5 py-1">
+              <span className="shrink-0 rounded-[6px] bg-warning/10 text-warning-ink text-xs font-bold px-2.5 py-1">
                 待归还 {t.containerReturnsRemaining}{t.packageVoidsRemaining > 0 ? ` · 待拆箱 ${t.packageVoidsRemaining}` : ''}
               </span>
             </div>

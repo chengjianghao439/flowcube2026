@@ -1,5 +1,6 @@
 import { useState, useEffect, useMemo, useRef } from 'react'
-import { Copy, Plus, Trash2 } from 'lucide-react'
+import { Check, Copy, Lock, Plus, Trash2 } from 'lucide-react'
+import xiaomanLogo from '@/assets/brand/xiaoman-logo.svg'
 import { toast } from '@/lib/toast'
 import PageHeader from '@/components/shared/PageHeader'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
@@ -16,6 +17,7 @@ import {
   type Role,
 } from '@/hooks/usePermissions'
 import { PERMISSIONS, PERMISSION_GROUPS } from '@/lib/permission-codes'
+import { resolveXiaomanCapabilities } from '@/lib/xiaomanPermissions'
 import { visibleRoles } from '@/lib/visibleRoles'
 
 /** 复制角色弹窗：输入新角色编码/名称/备注，成功后角色列表自动刷新 */
@@ -205,6 +207,12 @@ export default function PermissionsPage() {
   }
 
   const roleList = visibleRoles(roles ?? [])
+  const currentRole = roleList.find(r => r.id === selectedRole)
+  const xiaomanPreview = useMemo(
+    () => resolveXiaomanCapabilities(perms, { isSuperAdmin: currentRole?.code === 'admin' }),
+    [perms, currentRole?.code],
+  )
+  const enabledXiaomanCount = xiaomanPreview.items.filter(item => item.enabled).length
 
   return (
     <div className="space-y-6">
@@ -291,6 +299,38 @@ export default function PermissionsPage() {
             </div>
           ) : (
             <div className="space-y-4">
+              {/* 小满能力实时联动预览：修改上方/下方任意权限时即时同步，无第二套权限表 */}
+              <div className="rounded-lg border border-primary/25 bg-primary/[0.03] p-4" data-testid="xiaoman-permission-preview">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <img src={xiaomanLogo} alt="" aria-hidden="true" className="h-5 w-5 shrink-0 object-contain" />
+                    <h3 className="text-sm font-semibold text-foreground">小满能力联动预览</h3>
+                    <span className={`inline-flex items-center rounded-[6px] px-2 py-0.5 text-xs font-medium ${xiaomanPreview.entryEnabled ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200' : 'bg-muted text-muted-foreground'}`}>
+                      {xiaomanPreview.entryEnabled ? `已开通 ${enabledXiaomanCount}/${xiaomanPreview.items.length} 项能力` : '未开通「使用小满」总开关'}
+                    </span>
+                  </div>
+                  <span className="text-xs text-muted-foreground">
+                    小满自动跟随本页业务权限与账号仓库范围生效，无需单独维护第二套权限
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {xiaomanPreview.items.map(item => (
+                    <span
+                      key={item.id}
+                      title={item.enabled ? item.description : `需勾选：${item.missingLabels.join('、')}`}
+                      className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs transition-colors ${
+                        item.enabled
+                          ? 'border-emerald-200 bg-emerald-50/80 font-medium text-emerald-800'
+                          : 'border-border/70 bg-background/60 text-muted-foreground'
+                      }`}
+                    >
+                      {item.enabled ? <Check className="h-3 w-3 shrink-0" aria-hidden="true" /> : <Lock className="h-3 w-3 shrink-0 opacity-60" aria-hidden="true" />}
+                      {item.label}
+                    </span>
+                  ))}
+                </div>
+              </div>
+
               {PERMISSION_GROUPS.map(group => (
                 <div key={group.group} className="rounded-lg border bg-card p-4">
                   <h3 className="mb-3 text-sm font-medium text-muted-foreground">{group.group}</h3>

@@ -33,8 +33,7 @@ export default function LoginPage() {
     <main className="erp-login">
       <aside className="erp-login-story" aria-labelledby="login-story-title">
         <div className="erp-login-brand">
-          <SystemBrand boxClassName="size-11 rounded-xl" />
-          <span>极序 <b>Flow</b></span>
+          <SystemBrand variant="lockup" boxClassName="size-10 rounded-xl shadow-sm" wordmarkClassName="h-6" className="gap-3" />
         </div>
 
         <div className="erp-login-story-content">
@@ -58,8 +57,7 @@ export default function LoginPage() {
 
       <section className="erp-login-workspace" aria-labelledby="login-title">
         <div className="erp-login-mobile-brand">
-          <SystemBrand boxClassName="size-10 rounded-xl" />
-          <span>极序 <b>Flow</b></span>
+          <SystemBrand variant="lockup" boxClassName="size-9 rounded-xl shadow-sm" wordmarkClassName="h-[22px]" className="gap-2.5" />
         </div>
         <div className="erp-login-panel">
           <header className="erp-login-heading">
