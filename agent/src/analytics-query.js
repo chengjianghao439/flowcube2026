@@ -129,10 +129,6 @@ async function resolveSingleWarehouse(client, actor, warehouseKeyword) {
 }
 
 export function checkAnalyticsPermission(actor, kind, returnType) {
-  if (kind === 'price-trend') {
-    if (hasPerm(actor, 'report.view') || hasPerm(actor, 'purchase.order.view')) return null;
-    return 'purchase.order.view';
-  }
   if (kind === 'returns') {
     if (!hasPerm(actor, 'return.order.view')) return 'return.order.view';
     const dirPerm = returnType === 'purchase' ? 'purchase.order.view' : 'sale.order.view';
@@ -460,7 +456,7 @@ export async function runAnalyticsQuery(store, client, actor, text, params = {})
         ]
         : [`商品「${product.name}」在所选期间内暂无已收齐的采购记录（草稿与未收货单据不计入进价趋势）。`];
 
-      const exportPerm = hasPerm(actor, 'report.view') ? 'report.view' : 'purchase.order.view';
+      const exportPerm = 'report.view';
       task.accessWarehouseIds = scopeIds;
       task.result = {
         kind: 'price-trend',

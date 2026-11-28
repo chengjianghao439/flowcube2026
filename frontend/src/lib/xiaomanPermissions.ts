@@ -59,7 +59,7 @@ export const XIAOMAN_CAPABILITIES: XiaomanCapabilityDef[] = [
     id: 'price_trend',
     label: '查采购进价趋势与导出',
     description: '查询商品历史采购均价波动趋势并导出 Excel',
-    anyOf: [PERMISSIONS.REPORT_VIEW, PERMISSIONS.PURCHASE_ORDER_VIEW],
+    allOf: [PERMISSIONS.REPORT_VIEW],
   },
   {
     id: 'aging_ledger',

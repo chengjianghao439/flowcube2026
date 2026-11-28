@@ -1,6 +1,7 @@
 const metrics = require('./reports.metrics')
 const trends = require('./reports.trends')
 const trade = require('./reports.trade')
+const profile = require('./reports.profile')
 
 module.exports = {
   purchaseStats: metrics.purchaseStats,
@@ -17,4 +18,6 @@ module.exports = {
   purchasePriceTrend: metrics.purchasePriceTrend,
   querySaleTrade: trade.querySaleTrade,
   queryPurchaseTrade: trade.queryPurchaseTrade,
+  getCustomerProfile: profile.getCustomerProfile,
+  getSupplierProfile: profile.getSupplierProfile,
 }

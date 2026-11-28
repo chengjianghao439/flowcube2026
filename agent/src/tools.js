@@ -192,7 +192,7 @@ export const TOOLS = {
 
   'reports.purchase_price_trend': {
     level: 'L1', desc: '按商品查询已收齐采购单的月度均价波动趋势',
-    requiresAny: ['report.view', 'purchase.order.view'],
+    requires: 'report.view',
     async run(c, { productId, startDate, endDate }) {
       const data = await c.get(`/api/reports/purchase-price-trend?${q({ productId, startDate, endDate })}`);
       return { rows: Array.isArray(data) ? data : (data?.list ?? []), asOf: new Date().toISOString() };

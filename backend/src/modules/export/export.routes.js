@@ -1,5 +1,5 @@
 const { Router } = require('express')
-const { authMiddleware, requirePermission, requireAnyPermission } = require('../../middleware/auth')
+const { authMiddleware, requirePermission } = require('../../middleware/auth')
 const { PERMISSIONS } = require('../../constants/permissions')
 const controller = require('./export.controller')
 const { companyScope } = require('../../middleware/companyScope')
@@ -49,7 +49,7 @@ router.get('/accounting-periods', companyScope, requirePermission(PERMISSIONS.AC
 router.get('/tax-adjustments', companyScope, requirePermission(PERMISSIONS.ACCOUNTING_LEDGER_VIEW), controller.exportTaxAdjustments)
 router.get('/companies', requirePermission(PERMISSIONS.ACCOUNTING_LEDGER_VIEW), controller.exportCompanies)
 router.get('/profit-analysis', requirePermission(PERMISSIONS.REPORT_VIEW), controller.exportProfitAnalysis)
-router.get('/purchase-price-trend', requireAnyPermission([PERMISSIONS.REPORT_VIEW, PERMISSIONS.PURCHASE_ORDER_VIEW]), controller.exportPurchasePriceTrend)
+router.get('/purchase-price-trend', requirePermission(PERMISSIONS.REPORT_VIEW), controller.exportPurchasePriceTrend)
 router.get('/aging', requirePermission(PERMISSIONS.PAYMENT_VIEW), controller.exportAging)
 
 module.exports = router

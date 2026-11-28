@@ -257,11 +257,11 @@ test('经营分析 4 大场景 + 天/月销量识别与原生导出动作', asyn
   // 权限撤回后不可重开旧分析记录
   assert.throws(() => assertTaskAccess(profitOut.task, { ...full, permissions: [] }, store), e => e.status === 403);
 
-  // 采购岗（无 report.view，有 purchase.order.view）可查进价趋势，但不可查利润
+  // 采购岗（无 report.view，仅有 purchase.order.view）不可查进价趋势与利润报表（遵循报表权限隔离）
   const buyer = { id: 202, username: 'buyer', roleName: '采购员', permissions: ['assistant.use', 'purchase.order.view', 'dashboard.view'], warehouseIds: [1] };
   const buyerPrice = await handleMessage(store, client, buyer, '查一下百隆铰链的进价趋势');
-  assert.equal(buyerPrice.task.state, 'DONE');
-  assert.equal(buyerPrice.result.exports[0].permission, 'purchase.order.view');
+  assert.equal(buyerPrice.task.state, 'FAILED_FINAL');
+  assert.match(buyerPrice.reply, /权限/);
   const buyerProfit = await handleMessage(store, client, buyer, '本月利润多少？');
   assert.equal(buyerProfit.task.state, 'FAILED_FINAL');
   assert.match(buyerProfit.reply, /报表查看/);

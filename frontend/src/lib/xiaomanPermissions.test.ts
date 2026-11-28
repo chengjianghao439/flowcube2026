@@ -19,11 +19,19 @@ describe('xiaomanPermissions linkage', () => {
     expect(buyer.entryEnabled).toBe(true)
     const byId = Object.fromEntries(buyer.items.map(i => [i.id, i.enabled]))
     expect(byId.purchase_query).toBe(true)
-    expect(byId.price_trend).toBe(true)
+    expect(byId.price_trend).toBe(false)
     expect(byId.returns_purchase).toBe(true)
     expect(byId.returns_sale).toBe(false)
     expect(byId.profit).toBe(false)
     expect(byId.sale_query).toBe(false)
+
+    const analyst = resolveXiaomanCapabilities([
+      PERMISSIONS.ASSISTANT_USE,
+      PERMISSIONS.REPORT_VIEW,
+    ])
+    const analystById = Object.fromEntries(analyst.items.map(i => [i.id, i.enabled]))
+    expect(analystById.price_trend).toBe(true)
+    expect(analystById.profit).toBe(true)
   })
 
   it('enables all capabilities for super admin role', () => {

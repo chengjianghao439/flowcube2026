@@ -45,6 +45,7 @@ async function main() {
       entryPoints: [path.join(__dirname, 'qa-followup-fixture.tsx')], bundle: true, write: false, format: 'iife', jsx: 'automatic',
       outfile: path.join(temporary, 'fixture.js'),
       tsconfig: path.join(frontend, 'tsconfig.app.json'), nodePaths: [path.join(frontend, 'node_modules')],
+      loader: { '.png': 'dataurl', '.svg': 'dataurl' },
       define: { 'process.env.NODE_ENV': '"test"', 'import.meta.env': '{}', 'import.meta.hot': 'undefined', '__APP_VERSION__': '"qa-local"', '__DEV_LOCAL_BACKEND__': 'true' },
     })
     const html = path.join(temporary, 'index.html')

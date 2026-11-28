@@ -1,5 +1,4 @@
 const svc = require('./reports.service')
-const profileSvc = require('./reports.profile')
 const AppError = require('../../utils/AppError')
 const { PERMISSIONS } = require('../../constants/permissions')
 const { successResponse } = require('../../utils/response')
@@ -52,7 +51,7 @@ const customerProfile = async (req, res, next) => {
     if (!isSuper && !perms.includes(PERMISSIONS.CUSTOMER_VIEW)) {
       throw new AppError('当前账号缺少客户查看权限', 403, 'FORBIDDEN')
     }
-    return successResponse(res, await profileSvc.getCustomerProfile(Number(req.params.id), {
+    return successResponse(res, await svc.getCustomerProfile(Number(req.params.id), {
       scopeWarehouseIds: req.user?.warehouseIds ?? null,
       permissions: perms,
       isSuper,
@@ -66,7 +65,7 @@ const supplierProfile = async (req, res, next) => {
     if (!isSuper && !perms.includes(PERMISSIONS.SUPPLIER_VIEW)) {
       throw new AppError('当前账号缺少供应商查看权限', 403, 'FORBIDDEN')
     }
-    return successResponse(res, await profileSvc.getSupplierProfile(Number(req.params.id), {
+    return successResponse(res, await svc.getSupplierProfile(Number(req.params.id), {
       scopeWarehouseIds: req.user?.warehouseIds ?? null,
       permissions: perms,
       isSuper,

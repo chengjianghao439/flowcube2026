@@ -1307,7 +1307,7 @@ export default function KnowledgePage() {
   return (
     <div className="desktop-management-page space-y-5">
       <PageHeader
-        title="商品与业务知识库"
+        title="知识库"
         description="依托现有商品分类树沉淀产品资料、行业简称与小满检索经验，大分类知识自动向下覆盖子分类与归属商品。"
         actions={
           canManage ? (
