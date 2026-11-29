@@ -404,10 +404,15 @@ jobs:
         with:
           node-version: "22"
           cache: npm
-          cache-dependency-path: frontend/package-lock.json
+          cache-dependency-path: |
+            backend/package-lock.json
+            frontend/package-lock.json
 
-      - name: 安装前端依赖
-        run: npm --prefix frontend ci
+      # 部分前端契约测试会读取后端路由/schema（引用 backend/node_modules 中的 express/zod）
+      - name: 安装后端与前端依赖
+        run: |
+          npm --prefix backend ci
+          npm --prefix frontend ci
 
       - name: 前端单元测试 — vitest 分片 ${{ matrix.shard }}/4
         env:
