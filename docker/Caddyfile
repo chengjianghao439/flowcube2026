@@ -45,6 +45,7 @@ YOUR_DOMAIN, www.YOUR_DOMAIN {
 # PUBLIC_IP 为弹性公网 IP；LAN_IP 为 ECS 内网 IP（ssh 里 hostname -I 查询）。
 PUBLIC_IP, LAN_IP {
     tls /etc/caddy/certs/selfsigned.crt /etc/caddy/certs/selfsigned.key
+    encode gzip
 
     header {
         Strict-Transport-Security "max-age=31536000; includeSubDomains"

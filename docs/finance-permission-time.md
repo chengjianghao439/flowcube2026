@@ -1,5 +1,9 @@
 # 财务 / 权限 / 时间口径
 
+## 2026-11-30 鉴权并发与超管权限直通
+
+`authMiddleware` 并行执行会话族有效校验（`assertActiveFamily`）与用户仓库范围读取（`loadUserWarehouseScope`），保持原有 401 失效拦截与 `req.user` 字段不变。`requirePermission` 与 `requireAnyPermission`（权限列表非空时）对超管角色（默认 `roleId === 1`）直接放行，不再重复查询 `sys_role_permissions`；普通角色仍每次从数据库读取权限，不引入跨请求进程缓存，确保权限回收立即可见。小满路由（`backend/src/modules/assistant/assistant.routes.js`）因运行时依赖 `req.user.permissions` 为数组（含超管），显式在 `authMiddleware` 后挂载 `loadRolePermissions`。单测见 `tests/auth-middleware-perf.test.js`。
+
 ## 2026-11-25 资金账户删除入口
 
 资金账户列表只向持有 `finance.account.delete` 的角色提供删除入口。确认期间权限撤回时收起确认，前端在发出请求前再次读取当前权限。后端继续校验删除权限和已有流水限制。仅查看账户的角色仍可查询其可见流水。

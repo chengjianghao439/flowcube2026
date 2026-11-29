@@ -3,6 +3,8 @@
 ## 2026-11-29 宣传首页重构与默认落地页
 
 - **默认登录落地**：无明确有权来源路径时，ERP 登录优先落地 `/assistant`（小满，校验 `assistant.use`），无权限回退 `/dashboard`（仪表盘），再沿既有注册顺位回落至首个有权页面或 `/no-access`。固定不可关闭首标签仍为 `/dashboard`，仪表盘保持原样。
+- **ERP 桌面壳层防外层滑动**：存在 `.desktop-shell-sample` 时，对 `html`/`body` 锁定 `overflow: hidden` 与 `overscroll-behavior: none`，外壳高度使用 `100vh` / `100dvh` 渐进回退，工作区滚动容器 `[data-workspace-scroll]` 补齐 `overscroll-contain`，小满桌宠浮层根容器补充 `overflow-hidden` 裁切贴边半隐溢出；官网、登录页与 PDA 不命中 `.desktop-shell-sample`，正常滚动不受影响。
+- **路由分包预加载与空闲预热**：`frontend/src/router/routeRegistry.ts` 拆分 `componentLoaders` 并导出幂等的 `preloadRouteComponent`（加载失败时清理缓存以便重试）；`TopNav` 在一级入口与下拉菜单项 `onMouseEnter`/`onFocus` 时提前拉取对应页面分包，`AppLayout` 在非省流量模式下通过 `requestIdleCallback`（回退 `setTimeout`）对当前账号有权的高频页面（`/dashboard`、`/sale`、`/purchase`、`/inventory`）预热 JS 分包，不触发额外业务接口请求。
 - **官网宣传首页重构**：`frontend/src/pages/landing/` 统一收敛至单一作用域样式表 `landing.css`（限定 `.official-site`，替换原三份层叠旧样式），以低饱和石墨深蓝首尾呼应 + 单一极序钢青蓝主强调 + 浅冷灰白中段为配色体系；首屏破界焦点呈现 6 大差异化岗位场景的「小满多场景展厅」（`XiaomanShowcase.tsx`，含模拟操作反馈、移动端滑动计数与三大护航机制），右侧附可交互贴边小满体验球（`LandingXiaomanPet.tsx`），下方衔接正式工作台实景舱（`ProductDemo.tsx`）与供货演进（`BusinessStory.tsx`）。公开版本与下载继续走 `/latest.json`、`/api/pda/version` 与 `/api/pda/download`，版本更新摘要继续由 `updates.ts` 驱动并受 `test:landing-updates` 守卫，`pages/landing-preview/` 保持同源同步。
 
 ## 桌面单据详情、表单与操作弹窗

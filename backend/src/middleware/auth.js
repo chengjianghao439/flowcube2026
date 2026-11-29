@@ -41,7 +41,11 @@ async function authMiddleware(req, res, next) {
     if (payload.tokenType === 'refresh') {
       return next(new AppError('请使用登录后获取的访问令牌', 401, 'AUTH_SESSION_INVALID'))
     }
-    await assertActiveFamily(user.id, payload.familyId)
+    const [, warehouseIds] = await Promise.all([
+      assertActiveFamily(user.id, payload.familyId),
+      // 仓库数据权限：null=不限仓，number[]=只能访问这些仓库（超管恒 null，请求级权限读取）
+      require('../utils/warehouseScope').loadUserWarehouseScope(user.id, user.role_id),
+    ])
     req.user = {
       ...payload,
       userId: user.id,
@@ -50,8 +54,7 @@ async function authMiddleware(req, res, next) {
       realName: user.real_name,
       roleName: user.role_name,
       tokenVersion: currentTokenVersion,
-      // 仓库数据权限：null=不限仓，number[]=只能访问这些仓库（超管恒 null，请求级权限读取）
-      warehouseIds: await require('../utils/warehouseScope').loadUserWarehouseScope(user.id, user.role_id),
+      warehouseIds,
     }
     updateRequestContext({ userId: user.id, username: user.username })
     opLogger(req, res, next)
@@ -69,6 +72,11 @@ async function authMiddleware(req, res, next) {
   }
 }
 
+function isSuperAdmin(req, options = {}) {
+  const superAdminRoleIds = options.superAdminRoleIds ?? [1]
+  return superAdminRoleIds.includes(req.user?.roleId)
+}
+
 /**
  * 判定请求是否具备某权限：超管角色（默认 role 1）恒真，其余看 req.user.permissions
  * （由 loadRolePermissions 填充）。
@@ -78,8 +86,7 @@ async function authMiddleware(req, res, next) {
  * 权限的出纳连正常付款都做不了），若那里自己再写一遍 `roleId === 1` 判定，两处规则会漂移。
  */
 function hasPermission(req, permissionCode, options = {}) {
-  const superAdminRoleIds = options.superAdminRoleIds ?? [1]
-  if (superAdminRoleIds.includes(req.user?.roleId)) return true
+  if (isSuperAdmin(req, options)) return true
   return (req.user?.permissions ?? []).includes(permissionCode)
 }
 
@@ -109,6 +116,7 @@ function permissionMiddleware(permissionCode, options = {}) {
 function requirePermission(permissionCode, options = {}) {
   const checker = permissionMiddleware(permissionCode, options)
   return (req, res, next) => {
+    if (isSuperAdmin(req, options)) return next()
     loadRolePermissions(req, res, (error) => {
       if (error) return next(error)
       return checker(req, res, next)
@@ -129,6 +137,7 @@ function requirePermission(permissionCode, options = {}) {
 function requireAnyPermission(permissionCodes = [], options = {}) {
   const codes = permissionCodes.filter(Boolean)
   return (req, res, next) => {
+    if (codes.length && isSuperAdmin(req, options)) return next()
     loadRolePermissions(req, res, (error) => {
       if (error) return next(error)
       if (codes.some((code) => hasPermission(req, code, options))) return next()

@@ -395,7 +395,7 @@ export function XiaomanDesktopPet() {
   return createPortal(
     <div
       ref={rootRef}
-      className="pointer-events-none fixed inset-0 z-40"
+      className="pointer-events-none fixed inset-0 z-40 overflow-hidden"
       data-testid="xiaoman-desktop-pet-root"
     >
       {/* 弹出浮窗：做单提醒 + 快捷对话 */}

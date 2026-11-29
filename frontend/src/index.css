@@ -373,6 +373,19 @@ html {
   touch-action: manipulation;
 }
 
+/* ERP 桌面壳层固定占满可视视口并由工作区内部滚动，禁止外层页面产生多余上下滑动与边缘回弹；
+   严格限定存在 .desktop-shell-sample 时生效，不影响官网宣传页、登录页与 PDA 的正常滚动。 */
+html:has(.desktop-shell-sample),
+body:has(.desktop-shell-sample) {
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+.desktop-shell-sample {
+  height: 100vh;
+  height: 100dvh;
+}
+
 /* AppToast 底部倒计时条（与关闭时长同步） */
 @keyframes fc-toast-countdown {
   from {
