@@ -210,8 +210,18 @@ function createAssistantController(activeService = service, { loadTemplate = loa
     res.setHeader('X-Accel-Buffering', 'no')
     if (typeof res.flushHeaders === 'function') res.flushHeaders()
 
+    let closed = false
+    const onClose = () => { closed = true }
+    req.on('close', onClose)
+
+    // 每 15s 发送 SSE 注释心跳，防止中间反代或弱网链路因空闲断开长连接
+    const heartbeatTimer = setInterval(() => {
+      if (closed || res.writableEnded || res.destroyed) return
+      res.write(': ping\n\n')
+    }, 15_000)
+
     const writeEvent = (event, payload) => {
-      if (res.writableEnded || res.destroyed) return
+      if (closed || res.writableEnded || res.destroyed) return
       res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`)
     }
 
@@ -229,7 +239,9 @@ function createAssistantController(activeService = service, { loadTemplate = loa
         code: error?.code || 'ASSISTANT_ERROR',
       })
     } finally {
-      if (!res.writableEnded) res.end()
+      clearInterval(heartbeatTimer)
+      req.off('close', onClose)
+      if (!closed && !res.writableEnded) res.end()
     }
   }
 

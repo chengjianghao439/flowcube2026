@@ -188,7 +188,10 @@ export default defineConfig(({ command }) => {
             if (
               id.includes('/axios/') ||
               id.includes('/zustand/') ||
-              id.includes('/lucide-react/')
+              id.includes('/lucide-react/') ||
+              id.includes('/clsx/') ||
+              id.includes('/tailwind-merge/') ||
+              id.includes('/class-variance-authority/')
             ) {
               return 'vendor-core'
             }

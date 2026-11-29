@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useActiveWorkspaceTab } from '@/hooks/useActiveWorkspaceTab'
+import { useXiaomanPetStore } from '@/store/xiaomanPetStore'
 import {
   AssistantRequestError,
   cancelAssistantDraft,
@@ -115,16 +116,18 @@ export function useAssistantConversation() {
       const out = await request<{ tasks: AssistantTask[]; resumeAmbiguous?: boolean }>('/tasks')
       if (!mounted.current || loadId !== loadSequence.current) return
       let rows = Array.isArray(out.tasks) ? out.tasks.slice(0, 30) : []
+      const requestedTaskId = useXiaomanPetStore.getState().consumePendingTaskId()
+      const requestedTarget = requestedTaskId ? rows.find(task => task.id === requestedTaskId) : undefined
       const initial = !selectionTouched.current
       const pending = initial ? rows.filter(unfinished) : []
       const initialTarget = out.resumeAmbiguous ? undefined : pending.length === 1 ? pending[0] : pending.length === 0 ? rows[0] : undefined
-      const target = initial ? initialTarget
-        : rows.find(task => task.id === selectedIdRef.current)
+      const target = requestedTarget ?? (initial ? initialTarget
+        : rows.find(task => task.id === selectedIdRef.current))
       const checked = target ? await reviewSnapshot(target) : undefined
       if (!mounted.current || loadId !== loadSequence.current) return
       if (target) rows = checked ? rows.map(task => task.id === target.id ? checked : task) : rows.filter(task => task.id !== target.id)
       setTasks(rows)
-      if (initial && checked) {
+      if ((requestedTarget || initial) && checked) {
         restore(checked)
         selectionTouched.current = true
       } else if (checked?.reply && completedReview(target) && target?.reviewRequired && checked.id === selectedIdRef.current) {

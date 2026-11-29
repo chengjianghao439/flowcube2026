@@ -1,5 +1,12 @@
 # 后端 / API / 数据库规范
 
+## 2026-11-30 小满习惯契约、SSE 心跳与 PDA 心跳节流
+
+- `loadPromptContextForActor` 保留 `memoryItems`（供 Prompt 使用的文本摘要）的同时返回 `structuredMemories`（启用且未越仓的原始对象数组），`agent/src/habits-apply.js` 优先消费 `structuredMemories`，确保默认仓与客户/商品简称自动生效。
+- `graphRepeatSaleOrder` 读取客户画像 `lastOrder.items` 时使用 `Number(it.qty ?? it.quantity)` 并按当前仓库范围校验复用 `lastOrder.warehouseId`。
+- `/api/assistant/chat-stream` 每 15s 发送 `: ping\n\n` SSE 心跳并监听 `req.on('close')` 清理定时器，避免弱网或中间反代空闲断流。
+- `pdaSession.js` 对 `last_seen_at` 展示字段按 `(sessionId, deviceId)` 做 30s 内存节流并并行更新两张表，不改变设备停用、会话吊销或换仓即时拒绝规则。
+
 ## 小满续办、库存和 Flow 回执
 
 从聊天引用以前的任务时，先以当前员工和仓库范围调用 `assertTaskAccess`，再读取单号、批次、行仓及历史结果。权限变化后可由员工给出完整单号，以当前来源另查。交接卡刷新保留曾展示的来源权限、办理权限和仓库范围。规则和模型开销售草稿都用原话逐行核对商品、数量与明示单位，无法配对时请员工补充。

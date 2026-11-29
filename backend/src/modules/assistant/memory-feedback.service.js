@@ -388,10 +388,11 @@ function scoreExperienceMatch(rule, queryText) {
 
 async function loadPromptContextForActor(userId, scopeWarehouseIds, queryText = '') {
   const memories = await listUserMemories(userId, scopeWarehouseIds)
-  // 仅返回启用且未越仓的个人记忆
-  const activeMemories = memories
+  // 仅返回启用且未越仓的个人记忆；同时提供结构化对象数组供 Agent 自动应用默认仓与简称
+  const structuredMemories = memories
     .filter(m => m.isActive && !m.outOfScope)
     .slice(0, 12)
+  const activeMemories = structuredMemories
     .map(m => `[${m.category}] ${m.content}`)
 
   const [expRows] = await getPool().query(
@@ -413,7 +414,7 @@ async function loadPromptContextForActor(userId, scopeWarehouseIds, queryText = 
     `[${rule.scope === 'global' ? '公司经验' : '个人经验'}] ${rule.lesson_content}`,
   )
 
-  return { memoryItems: activeMemories, experienceItems }
+  return { memoryItems: activeMemories, structuredMemories, experienceItems }
 }
 
 module.exports = {

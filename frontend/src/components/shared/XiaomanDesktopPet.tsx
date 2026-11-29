@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react'
 import { streamAssistantChat } from '@/api/assistant'
+import MessageText from '@/components/agent/MessageText'
 import type { AssistantResponse, AssistantTask } from '@/components/agent/types'
 import xiaomanLogo from '@/assets/brand/xiaoman-logo.svg'
 import { usePermission } from '@/hooks/usePermission'
@@ -24,6 +25,8 @@ interface PetChatMessage {
   role: 'user' | 'assistant'
   text: string
   task?: AssistantTask | null
+  preview?: AssistantTask['preview'] | null
+  candidateKey?: string
   candidates?: { id: number | string; title: string; subtitle?: string }[]
 }
 
@@ -91,17 +94,6 @@ function persistPosition(pos: PetPosition) {
   } catch {
     // 忽略本地存储受限场景
   }
-}
-
-function renderFormattedReply(text: string) {
-  const cleaned = text.replace(/\[\[([^|\]]+)\|([^\]]+)\]\]/g, '$1')
-  const parts = cleaned.split(/(\*\*[^*]+\*\*)/g)
-  return parts.map((seg, i) => {
-    if (seg.startsWith('**') && seg.endsWith('**') && seg.length > 4) {
-      return <strong key={i} className="font-semibold text-slate-900">{seg.slice(2, -2)}</strong>
-    }
-    return <span key={i}>{seg}</span>
-  })
 }
 
 /**
@@ -283,8 +275,10 @@ export function XiaomanDesktopPet() {
     return null
   }
 
-  function openFullAssistantPage() {
+  function openFullAssistantPage(targetTaskId?: string) {
     setPanelOpen(false)
+    const idToOpen = (typeof targetTaskId === 'string' && targetTaskId) ? targetTaskId : (activeTaskId ?? null)
+    if (idToOpen) useXiaomanPetStore.getState().setPendingTaskId(idToOpen)
     const reg = buildWorkspaceTabRegistrationFromPath('/assistant')
     useWorkspaceStore.getState().addTab({ ...reg, title: '小满' })
     navigate('/assistant')
@@ -299,7 +293,7 @@ export function XiaomanDesktopPet() {
     setBusy(false)
   }
 
-  async function sendText(rawText: string, choiceId?: number | string) {
+  async function sendText(rawText: string, choiceId?: number | string, candidateKey?: string) {
     const trimmed = rawText.trim()
     if ((!trimmed && choiceId == null) || busy) return
 
@@ -321,6 +315,7 @@ export function XiaomanDesktopPet() {
           ...(conversationId ? { conversationId } : {}),
           ...(activeTaskId ? { taskId: activeTaskId } : {}),
           ...(choiceId != null ? { choiceId } : {}),
+          ...(candidateKey ? { candidateKey } : {}),
           history: historyPayload,
         },
         label => setProgressLabel(label),
@@ -337,6 +332,8 @@ export function XiaomanDesktopPet() {
           role: 'assistant',
           text: replyText,
           task: data.task ?? null,
+          preview: data.preview ?? data.task?.preview ?? null,
+          candidateKey: data.task?.candidateKey,
           candidates: data.candidates ?? data.task?.candidates,
         },
       ])
@@ -448,7 +445,7 @@ export function XiaomanDesktopPet() {
                 type="button"
                 className="inline-flex items-center gap-1 rounded-[6px] px-1.5 py-1 text-[11px] font-medium text-slate-500 transition-colors hover:bg-slate-100 hover:text-blue-600"
                 title="进入小满完整工作台"
-                onClick={openFullAssistantPage}
+                onClick={() => openFullAssistantPage()}
               >
                 <span>完整页</span>
                 <ExternalLink className="h-3 w-3" />
@@ -543,7 +540,11 @@ export function XiaomanDesktopPet() {
                         : 'rounded-bl-[4px] border border-slate-200/80 bg-slate-50/90 text-slate-800'
                     }`}
                   >
-                    {msg.role === 'assistant' ? renderFormattedReply(msg.text) : msg.text}
+                    {msg.role === 'assistant' ? (
+                      <div className="[&_button.xiaoman-guide]:mx-0.5 [&_button.xiaoman-guide]:inline-flex [&_button.xiaoman-guide]:items-center [&_button.xiaoman-guide]:rounded [&_button.xiaoman-guide]:border [&_button.xiaoman-guide]:border-blue-200 [&_button.xiaoman-guide]:bg-blue-50/80 [&_button.xiaoman-guide]:px-1.5 [&_button.xiaoman-guide]:py-0.5 [&_button.xiaoman-guide]:text-[11px] [&_button.xiaoman-guide]:font-medium [&_button.xiaoman-guide]:text-blue-700 [&_button.xiaoman-guide]:hover:bg-blue-100 [&_p+p]:mt-1.5 [&_strong]:font-semibold [&_strong]:text-slate-900">
+                        <MessageText text={msg.text} />
+                      </div>
+                    ) : msg.text}
                   </div>
                   {msg.role === 'assistant' && msg.candidates && msg.candidates.length > 0 && (
                     <div className="mt-1.5 flex max-w-[92%] flex-wrap gap-1.5">
@@ -553,18 +554,18 @@ export function XiaomanDesktopPet() {
                           type="button"
                           disabled={busy}
                           className="rounded-[7px] border border-blue-200 bg-blue-50/70 px-2 py-1 text-[11px] font-medium text-blue-700 transition-colors hover:bg-blue-100"
-                          onClick={() => void sendText(c.title, c.id)}
+                          onClick={() => void sendText(c.title, c.id, msg.candidateKey)}
                         >
                           {c.title}
                         </button>
                       ))}
                     </div>
                   )}
-                  {msg.role === 'assistant' && msg.task?.preview && msg.task.state === 'AWAITING_CONFIRM' && (
+                  {msg.role === 'assistant' && Boolean(msg.preview || msg.task?.preview) && msg.task?.state === 'AWAITING_CONFIRM' && (
                     <button
                       type="button"
                       className="mt-1.5 inline-flex items-center gap-1 rounded-[7px] border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11.5px] font-medium text-blue-700 hover:bg-blue-100"
-                      onClick={openFullAssistantPage}
+                      onClick={() => openFullAssistantPage(msg.task?.id)}
                     >
                       <span>前往小满完整页核对并确认草稿</span>
                       <ExternalLink className="h-3 w-3" />

@@ -24,6 +24,27 @@ async function claimClientJobs({ identity, limit = 3, scopeWarehouseIds = null }
 
   const scope = scopeFilter(scopeWarehouseIds, 'j.warehouse_id')
   const printerScope = scopeFilter(scopeWarehouseIds, 'p.warehouse_id')
+
+  // 无锁轻查：先验凭证有效再确认存在待打任务；无任务直接快返 []，避免每轮空转开事务与写 print_clients。
+  const [[clientPrecheck]] = await pool.query(
+    'SELECT client_id FROM print_clients WHERE client_id=? AND credential_hash=? AND revoked_at IS NULL',
+    [cid, credentialHash],
+  )
+  if (!clientPrecheck) throw new AppError('打印工作站认证已失效', 401, 'PRINT_CLIENT_CREDENTIAL_INVALID')
+
+  const [[pendingHint]] = await pool.query(
+    `SELECT j.id
+     FROM print_jobs j
+     INNER JOIN printers p ON p.id = j.printer_id
+     WHERE j.status = ?
+       AND (j.expires_at IS NULL OR j.expires_at > NOW())
+       AND p.status = 1
+       AND p.client_id = ? ${scope.sql} ${printerScope.sql}
+     LIMIT 1`,
+    [STATUS.PENDING, cid, ...scope.params, ...printerScope.params],
+  )
+  if (!pendingHint) return []
+
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
@@ -253,7 +274,11 @@ function startPrintJobSweeper() {
   const raw = Number(process.env.PRINT_JOB_SWEEP_MS)
   const ms = raw === 0 ? 0 : Number.isFinite(raw) && raw > 0 ? raw : 60_000
   if (ms <= 0) return
+  let sweepTick = 0
+  const PURGE_EVERY_TICKS = 15
   const tick = () => {
+    const runPurge = sweepTick % PURGE_EVERY_TICKS === 0
+    sweepTick += 1
     const expiry = expireStaleJobs().catch((e) => {
       logger.error(
         '打印任务过期扫描失败，队列可能存在卡住的 pending/printing 任务',
@@ -280,38 +305,51 @@ function startPrintJobSweeper() {
           'PrintJobs',
         )
       })
-    const purge = purgeFinishedJobs()
-      .then((n) => {
-        if (n > 0) {
-          logger.info('已清理历史打印任务', { purged: n, degradation: 'print_job_retention_purge' }, 'PrintJobs')
-        }
-      })
-      .catch((e) => {
-        logger.error(
-          '历史打印任务清理失败（保留窗口内正常，不阻断调度）',
-          e instanceof Error ? e : new Error(String(e)),
-          { degradation: 'print_job_purge_failed' },
-          'PrintJobs',
-        )
-      })
+    const purge = runPurge
+      ? purgeFinishedJobs()
+          .then((n) => {
+            if (n > 0) {
+              logger.info('已清理历史打印任务', { purged: n, degradation: 'print_job_retention_purge' }, 'PrintJobs')
+            }
+          })
+          .catch((e) => {
+            logger.error(
+              '历史打印任务清理失败（保留窗口内正常，不阻断调度）',
+              e instanceof Error ? e : new Error(String(e)),
+              { degradation: 'print_job_purge_failed' },
+              'PrintJobs',
+            )
+          })
+      : Promise.resolve()
     // Each branch handles its usual error independently; drain waits for all three.
     return Promise.allSettled([expiry, reclaim, purge])
   }
   lifecycle.startTask('print-job-sweeper', tick, ms, { immediate: true })
 }
 
-// 已完成/失败的历史打印任务，超过保留窗口（默认 30 天）后物理删除，防 print_jobs 无界增长。
+// 已完成/失败的历史打印任务，超过保留窗口（默认 30 天）后分批限流物理删除，防 print_jobs 无界增长与单次大删除打满云盘 IO。
 // 幂等窗口（job_unique_key 活跃期唯一索引）只对未完成/近期任务有意义，过期任务删除不破坏幂等。
 async function purgeFinishedJobs() {
   const raw = Number(process.env.PRINT_JOB_RETENTION_DAYS)
   const days = Number.isFinite(raw) && raw > 0 ? raw : 30
-  const [r] = await pool.query(
-    `DELETE FROM print_jobs
-     WHERE status IN (?, ?)
-       AND updated_at < DATE_SUB(NOW(), INTERVAL ? DAY)`,
-    [STATUS.DONE, STATUS.FAILED, days],
-  )
-  return r.affectedRows ?? 0
+  const BATCH_SIZE = 500
+  const MAX_BATCHES = 4
+  const BUDGET_MS = 500
+  const started = Date.now()
+  let deleted = 0
+  for (let batch = 0; batch < MAX_BATCHES && Date.now() - started < BUDGET_MS; batch++) {
+    const [r] = await pool.query(
+      `DELETE FROM print_jobs
+       WHERE status IN (?, ?)
+         AND updated_at < DATE_SUB(NOW(), INTERVAL ? DAY)
+       LIMIT ?`,
+      [STATUS.DONE, STATUS.FAILED, days, BATCH_SIZE],
+    )
+    const affected = r.affectedRows ?? 0
+    deleted += affected
+    if (affected < BATCH_SIZE) break
+  }
+  return deleted
 }
 
 module.exports = {

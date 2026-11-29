@@ -100,9 +100,12 @@ function startScheduler() {
   // 只保留「已作废且 7 天前」或「已过期且 7 天前」的，避免表随登录次数无界增长。
   // 保留 7 天兜底期：重放攻击的审计与排查需要近期作废记录（refresh 有效期 30 天）。
   startWorker('refresh-session-cleanup', async () => {
-    await pool.query(
-      'DELETE FROM refresh_token_sessions WHERE (revoked_at IS NOT NULL OR expires_at < NOW()) AND created_at < DATE_SUB(NOW(), INTERVAL 7 DAY)',
-    )
+    for (let batch = 0; batch < 4; batch++) {
+      const [res] = await pool.query(
+        'DELETE FROM refresh_token_sessions WHERE (revoked_at IS NOT NULL OR expires_at < NOW()) AND created_at < DATE_SUB(NOW(), INTERVAL 7 DAY) LIMIT 500',
+      )
+      if ((res?.affectedRows ?? 0) < 500) break
+    }
     await cleanupSessionFamilies()
   }, num('REFRESH_SESSION_CLEAN_INTERVAL_MS', 24 * 60 * 60 * 1000))
 

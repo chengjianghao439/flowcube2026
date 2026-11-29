@@ -24,7 +24,7 @@
 
 ## 现行业务与发布约束
 
-- **Nginx 反代长连接与压缩（2026-11-30）**：`docker/nginx.conf` 启用 `upstream backend_api`（`keepalive 32`）并在 `location /api/` 使用 HTTP/1.1 与 `proxy_set_header Connection ""`，避免每次 API 请求新建到后端的 TCP 连接；同时在 `server` 块开启 `gzip`（覆盖 JSON/JS/CSS/SVG 等静态与接口文本，不包含 `text/event-stream` 以免影响 SSE 流式输出）。`docker/Caddyfile` 的 IP 直连站点同步补齐 `encode gzip`，与域名站点保持一致（生产宿主机 `/etc/caddy/Caddyfile` 需在下次运维/发布同步时生效）。
+- **Nginx 反代长连接与压缩、MySQL 缓冲池与打印空转止血（2026-11-30）**：`docker/nginx.conf` 启用 `upstream backend_api`（`keepalive 32`）并在 `location /api/` 使用 HTTP/1.1 与 `proxy_set_header Connection ""`，同时在 `server` 块开启 `gzip`；为 `/api/assistant/chat-stream` 配置独立 SSE `location`（关闭 `proxy_buffering`/`proxy_cache`/`gzip`，`proxy_read_timeout 180s`），`docker/Caddyfile` 域名与 IP 站点均对 SSE 绕过压缩并设 `flush_interval -1`。`docker/mysql/my.cnf` 基于 3.5 GiB 生产内存设置 `innodb_buffer_pool_size = 768M` 与 `innodb_redo_log_capacity = 256M`（保持 `innodb_flush_log_at_trx_commit=1` 不变）。桌面打印客户端心跳（20s）与自适应领单（4s→8s→15s）解耦，后端 `claimClientJobs` 无待打任务时无锁快返 `[]`；过期打印任务与 refresh 会话清理改为 `LIMIT 500` 有界分批删除，迁移 `309_add_perf_indexes.sql` 幂等补齐 `print_jobs(status, updated_at)` 与 `operation_logs(path(100), status_code)` 索引。
 
 - **打印模板编辑器（2026-11-13）**：坐标、尺寸、字号、列宽、最小行高和页边距的连续录入按一次字段编辑记录撤销，按 Enter 或离开字段结束。输入期间画布按合法范围即时更新，删除、拖动等动作单独保留历史。A4 编辑器屏幕预览的商品编码优先在常规断点换行，连续长码可在列内折行并悬停核对全文。模板坐标、列宽、纸张尺寸和实际打印渲染仍沿原布局。实体出纸需现场验收。
 

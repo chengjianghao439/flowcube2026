@@ -3,6 +3,9 @@ const AppError = require('../utils/AppError')
 const logger = require('../utils/logger')
 const { hashToken, normalizeScopes } = require('../modules/pda/pda.sessions.service')
 
+const LAST_SEEN_THROTTLE_MS = 30_000
+const lastSeenWriteAt = new Map()
+
 /**
  * PDA 设备会话校验（强制）。
  *
@@ -116,16 +119,25 @@ function pdaSessionRequired() {
     }
 
     req.pda = buildPdaContext(row)
-    try {
-      await pool.query('UPDATE pda_device_sessions SET last_seen_at = NOW() WHERE id = ?', [req.pda.sessionId])
-      await pool.query('UPDATE pda_devices SET last_seen_at = NOW() WHERE id = ?', [req.pda.deviceId])
-    } catch (seenError) {
-      // last_seen 只是「最后在线」展示用，写失败不影响这次作业的合法性，记日志即可
-      logger.warn(
-        'PDA device last_seen update failed',
-        { ...getRouteMeta(req), sessionId: req.pda.sessionId, error: seenError?.message || String(seenError) },
-        'PDASession',
-      )
+    const nowMs = Date.now()
+    const throttleKey = `${req.pda.sessionId}:${req.pda.deviceId}`
+    const prevSeenMs = lastSeenWriteAt.get(throttleKey) || 0
+    if (nowMs - prevSeenMs >= LAST_SEEN_THROTTLE_MS) {
+      if (lastSeenWriteAt.size > 1000) lastSeenWriteAt.clear()
+      lastSeenWriteAt.set(throttleKey, nowMs)
+      try {
+        await Promise.all([
+          pool.query('UPDATE pda_device_sessions SET last_seen_at = NOW() WHERE id = ?', [req.pda.sessionId]),
+          pool.query('UPDATE pda_devices SET last_seen_at = NOW() WHERE id = ?', [req.pda.deviceId]),
+        ])
+      } catch (seenError) {
+        // last_seen 只是「最后在线」展示用，写失败不影响这次作业的合法性，记日志即可
+        logger.warn(
+          'PDA device last_seen update failed',
+          { ...getRouteMeta(req), sessionId: req.pda.sessionId, error: seenError?.message || String(seenError) },
+          'PDASession',
+        )
+      }
     }
     logger.info(
       'PDA device session accepted',

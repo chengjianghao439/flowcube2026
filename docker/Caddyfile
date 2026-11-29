@@ -27,8 +27,6 @@
 
 # 域名站点：SNI 命中域名 → 自动申请 Let's Encrypt 正式证书
 YOUR_DOMAIN, www.YOUR_DOMAIN {
-    encode gzip
-
     header {
         Strict-Transport-Security "max-age=31536000; includeSubDomains"
         X-Content-Type-Options "nosniff"
@@ -36,8 +34,19 @@ YOUR_DOMAIN, www.YOUR_DOMAIN {
         Referrer-Policy "strict-origin-when-cross-origin"
     }
 
-    reverse_proxy 127.0.0.1:8080 {
-        header_up X-Forwarded-For {remote_host}
+    # 小满 SSE 流式响应：绕过压缩并立即刷出，避免反代缓冲或断流
+    handle /api/assistant/chat-stream {
+        reverse_proxy 127.0.0.1:8080 {
+            flush_interval -1
+            header_up X-Forwarded-For {remote_host}
+        }
+    }
+
+    handle {
+        encode gzip
+        reverse_proxy 127.0.0.1:8080 {
+            header_up X-Forwarded-For {remote_host}
+        }
     }
 }
 
@@ -45,7 +54,6 @@ YOUR_DOMAIN, www.YOUR_DOMAIN {
 # PUBLIC_IP 为弹性公网 IP；LAN_IP 为 ECS 内网 IP（ssh 里 hostname -I 查询）。
 PUBLIC_IP, LAN_IP {
     tls /etc/caddy/certs/selfsigned.crt /etc/caddy/certs/selfsigned.key
-    encode gzip
 
     header {
         Strict-Transport-Security "max-age=31536000; includeSubDomains"
@@ -54,7 +62,17 @@ PUBLIC_IP, LAN_IP {
         Referrer-Policy "strict-origin-when-cross-origin"
     }
 
-    reverse_proxy 127.0.0.1:8080 {
-        header_up X-Forwarded-For {remote_host}
+    handle /api/assistant/chat-stream {
+        reverse_proxy 127.0.0.1:8080 {
+            flush_interval -1
+            header_up X-Forwarded-For {remote_host}
+        }
+    }
+
+    handle {
+        encode gzip
+        reverse_proxy 127.0.0.1:8080 {
+            header_up X-Forwarded-For {remote_host}
+        }
     }
 }

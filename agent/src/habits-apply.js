@@ -86,7 +86,13 @@ export async function loadActorHabits(client, actor, opts = {}) {
   if (!hasExplicitAssistantPerm && !(actor.isSuper && typeof client.baseUrl === 'string')) return EMPTY_HABITS;
   try {
     const ctx = await client.get('/api/assistant/context?q=');
-    return compileActorHabits(ctx?.memoryItems, actor);
+    // 优先消费后端返回的结构化对象数组 structuredMemories；兼容旧单测直接传对象数组到 memoryItems。
+    const rawItems = Array.isArray(ctx?.structuredMemories)
+      ? ctx.structuredMemories
+      : Array.isArray(ctx?.memoryItems)
+        ? ctx.memoryItems.filter(item => item && typeof item === 'object')
+        : [];
+    return compileActorHabits(rawItems, actor);
   } catch {
     return EMPTY_HABITS;
   }

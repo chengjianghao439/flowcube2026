@@ -104,57 +104,115 @@ export default function DesktopPrintClientBridge() {
     if (typeof window.flowcubeDesktop?.printZpl !== 'function') return
 
     let cancelled = false
-    let busy = false
+    let claimBusy = false
+    let heartbeatBusy = false
     // 本轮执行期间又被唤醒（页面刚入队新任务）：结束后立刻补跑一轮，
     // 否则这次唤醒会因为 busy 被丢弃，用户要多等一个轮询周期才出纸。
-    let rerunRequested = false
+    let claimRerunRequested = false
+    let cachedInfo: Awaited<ReturnType<typeof getDesktopClientInfo>> = null
+    let claimBackoffIdx = 0
+    const CLAIM_DELAYS_MS = [4000, 8000, 15000]
+    let claimTimer: number | null = null
 
-    const run = async () => {
+    const resolveClientInfo = async (forceRefresh = false): Promise<Awaited<ReturnType<typeof getDesktopClientInfo>>> => {
+      if (!forceRefresh && cachedInfo) return cachedInfo
+      const info = await getDesktopClientInfo()
+      if (cancelled) return null
+      cachedInfo = info
+      setRegistrationRequired(!info)
+      // 让入队请求能带上本机标识，实现「在哪台电脑点的就从哪台电脑的打印机出纸」
+      setDesktopClientId(info?.clientId ?? null)
+      return info
+    }
+
+    const handleCredentialError = (e: unknown) => {
+      const failure = e as { status?: number; code?: string; response?: { status?: number } }
+      if (failure.code === 'PRINT_CLIENT_CREDENTIAL_INVALID' || (failure.status ?? failure.response?.status) === 401) {
+        cachedInfo = null
+        setRegistrationRequired(true)
+      }
+    }
+
+    const sendHeartbeat = async () => {
+      if (cancelled || heartbeatBusy) return
+      heartbeatBusy = true
+      try {
+        const info = await resolveClientInfo(true)
+        if (!info || cancelled) return
+        await heartbeatClient(info)
+      } catch (e) {
+        handleCredentialError(e)
+      } finally {
+        heartbeatBusy = false
+      }
+    }
+
+    const scheduleNextClaim = () => {
       if (cancelled) return
-      if (busy) {
-        rerunRequested = true
+      if (claimTimer != null) window.clearTimeout(claimTimer)
+      const delay = CLAIM_DELAYS_MS[Math.min(claimBackoffIdx, CLAIM_DELAYS_MS.length - 1)]
+      claimTimer = window.setTimeout(() => {
+        claimTimer = null
+        void runClaim(false)
+      }, delay)
+    }
+
+    const runClaim = async (withHeartbeat: boolean) => {
+      if (cancelled) return
+      if (claimBusy) {
+        claimRerunRequested = true
         return
       }
-      busy = true
+      claimBusy = true
       try {
-        const info = await getDesktopClientInfo()
-        if (cancelled) return
-        setRegistrationRequired(!info)
-        if (!info) return
-        // 让入队请求能带上本机标识，实现「在哪台电脑点的就从哪台电脑的打印机出纸」
-        setDesktopClientId(info.clientId)
-        await heartbeatClient(info)
+        const info = await resolveClientInfo(withHeartbeat)
+        if (!info || cancelled) return
+        if (withHeartbeat) await heartbeatClient(info)
         const jobs = await claimClientJobs(info)
+        if (jobs.length > 0) {
+          claimBackoffIdx = 0
+        } else {
+          claimBackoffIdx = Math.min(claimBackoffIdx + 1, CLAIM_DELAYS_MS.length - 1)
+        }
         for (const job of jobs) {
           if (cancelled) break
           await printClaimedJob(info, job)
         }
       } catch (e) {
-        const failure = e as { status?: number; code?: string; response?: { status?: number } }
-        if (failure.code === 'PRINT_CLIENT_CREDENTIAL_INVALID' || (failure.status ?? failure.response?.status) === 401) setRegistrationRequired(true)
+        handleCredentialError(e)
         // 静默重试，避免桌面端每次轮询都弹错误
       } finally {
-        busy = false
-        if (rerunRequested && !cancelled) {
-          rerunRequested = false
-          void run()
+        claimBusy = false
+        if (claimRerunRequested && !cancelled) {
+          claimRerunRequested = false
+          claimBackoffIdx = 0
+          void runClaim(false)
+        } else {
+          scheduleNextClaim()
         }
       }
     }
 
     // 业务页面入队后通过 triggerPrintPoll() 唤醒本客户端立即领取，无需自己执行打印
-    registerPrintPoller(() => { void run() })
+    registerPrintPoller(() => {
+      claimBackoffIdx = 0
+      if (claimTimer != null) {
+        window.clearTimeout(claimTimer)
+        claimTimer = null
+      }
+      void runClaim(false)
+    })
 
-    void run()
-    const heartbeatTimer = window.setInterval(() => { void run() }, 15000)
-    const claimTimer = window.setInterval(() => { void run() }, 4000)
+    // 启动首轮完成心跳与领取；后续心跳（20s，低于后端 30s 离线阈值）与自适应退避领取（4s→8s→15s）解耦。
+    void runClaim(true)
+    const heartbeatTimer = window.setInterval(() => { void sendHeartbeat() }, 20_000)
 
     return () => {
       cancelled = true
       registerPrintPoller(null)
       setDesktopClientId(null)
       window.clearInterval(heartbeatTimer)
-      window.clearInterval(claimTimer)
+      if (claimTimer != null) window.clearTimeout(claimTimer)
     }
   }, [isAuthenticated])
 

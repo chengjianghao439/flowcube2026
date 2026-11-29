@@ -484,7 +484,13 @@ async function graphSaleDraft(store, client, actor, text, preset) {
       resolvedLines.push({ ...line, productHit });
     }
     if (stockCondition && Number(resolvedLines[0].productHit.id) !== stockCondition.productId) throw new Error('商品与刚才查库的对象不一致，请重新查询。');
-    warehouseId = stockCondition?.warehouseId ?? task.saleEditWarehouseId ?? await pickSaleWarehouse(client, actor, resolvedLines.map(l => Number(l.productHit.id)));
+    const preferredWh = Number(preset?.preferredWarehouseId);
+    const preferredWhAllowed = Number.isSafeInteger(preferredWh) && preferredWh > 0
+      && (!Array.isArray(actor?.warehouseIds) || actor.warehouseIds.map(Number).includes(preferredWh));
+    warehouseId = stockCondition?.warehouseId
+      ?? task.saleEditWarehouseId
+      ?? (preferredWhAllowed ? preferredWh : null)
+      ?? await pickSaleWarehouse(client, actor, resolvedLines.map(l => Number(l.productHit.id)));
   }
   catch (e) {
     if (e.allowCustomerCorrection) {
@@ -572,13 +578,15 @@ async function graphRepeatSaleOrder(store, client, actor, text, { customerKeywor
   }
   const lines = lastItems.map(it => ({
     productKeyword: it.productName,
-    qty: Number(it.quantity),
+    qty: Number(it.qty ?? it.quantity),
   }));
+  const lastWarehouseId = Number(profile?.lastOrder?.warehouseId);
   return graphSaleDraft(store, client, actor, text, {
     task: probeTask,
     customerKeyword: customerHit.title,
     lines,
     repeatFromOrderNo: profile.lastOrder.orderNo,
+    ...(Number.isSafeInteger(lastWarehouseId) && lastWarehouseId > 0 ? { preferredWarehouseId: lastWarehouseId } : {}),
     habits,
   });
 }

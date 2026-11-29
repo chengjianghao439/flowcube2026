@@ -156,5 +156,5 @@ function requireAnyPermission(permissionCodes = [], options = {}) {
 }
 
 module.exports = {
-  authMiddleware, requirePermission, requireAnyPermission, hasPermission,
+  authMiddleware, requirePermission, requireAnyPermission, hasPermission, loadRolePermissions,
 }

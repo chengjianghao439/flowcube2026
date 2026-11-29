@@ -1,6 +1,5 @@
 const { Router, json } = require('express')
-const { authMiddleware, requirePermission } = require('../../middleware/auth')
-const { loadRolePermissions } = require('../../middleware/loadRolePermissions')
+const { authMiddleware, loadRolePermissions, requirePermission } = require('../../middleware/auth')
 const { PERMISSIONS } = require('../../constants/permissions')
 const { validateBodyBudget } = require('../../middleware/apiIngress')
 const { validatePositiveIntParam } = require('../../utils/route')
