@@ -374,12 +374,9 @@ jobs:
       - name: TypeScript — 前端类型检查
         run: ./frontend/node_modules/.bin/tsc -p frontend/tsconfig.app.json --noEmit
 
-      # 前端单元测试（vitest，审计 4.3 起步）：纯逻辑，无需 DB
+      # 前端专项组件门禁保留在静态检查内，全量 455 文件 Vitest 拆至下方 4 分片并行 job
       - name: 供应商退款页面、持久原回执与补录呈现（严格 Axios adapter，无真实网络）
         run: npm run test:supplier-refund-ui
-
-      - name: 前端单元测试 — vitest
-        run: npm --prefix frontend run test:unit
 
       - name: 处理来源员工入口与完整原请求恢复（真实组件、严格离线 API adapter）
         run: npm run test:disposal-handling-ui
@@ -389,6 +386,38 @@ jobs:
 
       - name: 履约与采购建议计算回归
         run: npm run test:fulfillment && npm run test:fulfillment-refresh && npm run test:procurement-planning
+
+  frontend-unit-tests:
+    name: 前端单元测试（分片 ${{ matrix.shard }}/4）
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+
+      - name: Setup Node 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            backend/package-lock.json
+            frontend/package-lock.json
+
+      # 部分前端契约测试会读取后端路由/schema（引用 backend/node_modules 中的 express/zod）
+      - name: 安装后端与前端依赖
+        run: |
+          npm --prefix backend ci
+          npm --prefix frontend ci
+
+      - name: 前端单元测试 — vitest 分片 ${{ matrix.shard }}/4
+        env:
+          VITEST_SHARD: ${{ matrix.shard }}/4
+        run: npm run test:frontend-unit
 
   regression-plastic-box:
     name: 批 A 塑料盒作业流（放货 / 混批 / 还原整件）
@@ -1028,6 +1057,7 @@ jobs:
       - browser-smoke-runtime
       - desktop-download-compat
       - static
+      - frontend-unit-tests
       - regression-plastic-box
       - qa-role-upgrade
       - regression
