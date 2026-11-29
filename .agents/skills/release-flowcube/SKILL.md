@@ -21,8 +21,8 @@ description: >-
 
 ```
 写 release-notes ──► bump 三端版本 ──► PR 合入 main ──► 获授权后 npm run release:prod
-  ├─ 本机代理与 SSH 预检，确认本地 HEAD 等于 GitHub main
-  ├─ 显式触发同 SHA 的 Browser / PDA，绑定本次运行编号并自动中转原 CI 产物
+  ├─ 离线 SSH 可信主机键预检，确认本地 HEAD 等于 GitHub main（默认无需本机代理与本机中转）
+  ├─ 显式触发同 SHA 的 Browser / PDA，三端产物全程由 GitHub Actions 直连/经 WireGuard 传至生产机
   ├─ 等同 SHA 的 Tests / Security / Browser / PDA / 桌面验证成功
   └─ 推送 v<version> tag → CI: Build Desktop Installer（仅 tag 触发发布）
        ├─ 构建 Windows exe（NSIS 3.0.4.1）并保存原始 Actions artifact
@@ -112,9 +112,9 @@ git commit -m "release: 发布 v<version> — <一句话主题>"
 ```bash
 npm run release:prod
 ```
-入口核实本地 HEAD 与 GitHub main 相等，预检 CI SSH 可信主机键、本机代理和 `flowcube-prod` SSH 别名。通过后显式触发网页和 PDA，由本次运行编号绑定等待及原包中转，期间保持 Mac 在线。它等待同 SHA 的 Tests、Security、Browser、PDA 和桌面验证构建，再打 tag、等待桌面正式发布并核对线上三端。触发结果不明时保留原运行，不自动重发。中转下载 GitHub 原 artifact ZIP；大分段连续失败后仅把该分段缩为 256 KiB 子区间，保留其他已成功分段，最后检查归档摘要与唯一文件。SSH 交付后由服务器再次核对 runner 的原包大小/SHA-256；CI 的 HTTPS/SCP 仅作有界故障回退。代码修复本身不构成推送/发版授权。
+入口核实本地 HEAD 与 GitHub main 相等并预检 CI SSH 可信主机键；**默认走纯云端直传模式**（不校验本机代理、不依赖 `flowcube-prod` SSH 别名、不启动 `local-release-relay.py`）。通过后显式触发网页和 PDA，由 GitHub Actions 通过服务器 HTTPS 直拉或 WireGuard 分片 SCP 完成全部产物交付（v0.15.1 已实测纯云端 22 分 51 秒一次全绿通过），再等待同 SHA 的 Tests、Security、Browser、PDA 和桌面验证构建，自动打 tag、等待桌面正式发布并核对线上三端 12/12。触发结果不明时保留原运行，不自动重发。代码修复本身不构成推送/发版授权。
 
-Mac 的现有 HTTP 代理应由 `HTTPS_PROXY` 提供；SSH 别名默认 `flowcube-prod`。只有本机配置变化时才更新本机环境或 `FLOWCUBE_RELAY_SSH_TARGET` / `FLOWCUBE_RELAY_PROXY`，先做预检再发布。入口负责中转进程、SSH 控制连接与临时文件的收尾。保留完整门禁和停写收尾窗口，不设固定 15 分钟目标。
+**应急本地中转（按需启用）**：仅当跨境直传及 WireGuard 分片 SCP 连续故障时，才显式以 `FLOWCUBE_USE_LOCAL_RELAY=1 npm run release:prod` 启用本机代理中转（需提供 `HTTPS_PROXY`/`FLOWCUBE_RELAY_PROXY` 与 `flowcube-prod` 别名，中转期间保持本机在线并由入口自动收尾）。中转下载 GitHub 原 artifact ZIP；大分段连续失败后仅把该分段缩为 256 KiB 子区间，保留其他已成功分段，最后检查归档摘要与唯一文件，SSH 交付后由服务器再次核对 runner 的原包大小/SHA-256。保留完整门禁和停写收尾窗口，不设固定 15 分钟目标。
 
 ### 6. 验证
 - CI：按完整发布 SHA 查询并按需翻页，确认 `Deploy Browser App`、`Tests`、`Security Scan`、`Build PDA APK` 都 success；另查 **对应版本 tag** 的 `Build Desktop Installer`，main 上的桌面验证构建不能代替 tag 发布。不要从最近几条运行的绿灯推断本次成功；补发布成功须关联原失败运行并单独报告。

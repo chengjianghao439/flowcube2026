@@ -53,7 +53,9 @@ fi
 export GITHUB_REPOSITORY GITHUB_SHA
 export RELEASE_TAG="$TAG" FLOWCUBE_ERP_ORIGIN="$ERP_ORIGIN"
 
-# 本机中转只在本次发版期间运行，不安装常驻 runner。
+# 默认走纯云端直传（GitHub Actions → 服务器 HTTPS 直拉 / WireGuard 分片 SCP），
+# 不依赖操作端代理或本机中转。仅在跨境直传连续故障时显式设 FLOWCUBE_USE_LOCAL_RELAY=1 启用本机应急中转。
+USE_LOCAL_RELAY="${FLOWCUBE_USE_LOCAL_RELAY:-0}"
 RELAY_PID=""
 CAFFEINATE_PID=""
 cleanup_release() {
@@ -65,15 +67,18 @@ cleanup_release() {
 }
 trap cleanup_release EXIT
 trap 'exit 130' INT TERM
-# 本机代理中转是正式发版的固定交付路径。预检失败应在触发前停下，
-# 不能静默退回已多次超时的服务器直连 / runner SCP。
-export FLOWCUBE_RELAY_SSH_TARGET="${FLOWCUBE_RELAY_SSH_TARGET:-flowcube-prod}"
-export FLOWCUBE_RELAY_PROXY="${FLOWCUBE_RELAY_PROXY:-${HTTPS_PROXY:-${https_proxy:-}}}"
-[ -n "$FLOWCUBE_RELAY_PROXY" ] || { echo '!! 缺少本机代理地址 FLOWCUBE_RELAY_PROXY / HTTPS_PROXY，拒绝发布'; exit 1; }
-# 本机别名可连通不代表 Actions 使用的域名也在仓库可信主机键中。
+
+# 核对 Actions 使用的域名与端口是否已在仓库可信主机键中（与操作端无关）。
 bash scripts/check-release-ssh-trust.sh
-command -v python3 >/dev/null 2>&1 || { echo '!! 本地中转需要 python3'; exit 1; }
-FLOWCUBE_RELAY_PREFLIGHT_ONLY=1 python3 scripts/local-release-relay.py
+if [ "$USE_LOCAL_RELAY" = "1" ]; then
+  export FLOWCUBE_RELAY_SSH_TARGET="${FLOWCUBE_RELAY_SSH_TARGET:-flowcube-prod}"
+  export FLOWCUBE_RELAY_PROXY="${FLOWCUBE_RELAY_PROXY:-${HTTPS_PROXY:-${https_proxy:-}}}"
+  [ -n "$FLOWCUBE_RELAY_PROXY" ] || { echo '!! 已启用本地中转（FLOWCUBE_USE_LOCAL_RELAY=1），但缺少本机代理地址 FLOWCUBE_RELAY_PROXY / HTTPS_PROXY，拒绝发布'; exit 1; }
+  command -v python3 >/dev/null 2>&1 || { echo '!! 本地中转需要 python3'; exit 1; }
+  FLOWCUBE_RELAY_PREFLIGHT_ONLY=1 python3 scripts/local-release-relay.py
+else
+  echo '==> 传输模式：纯云端直传（GitHub Actions → 服务器直拉 / WireGuard 分片 SCP，不启动本机中转）'
+fi
 
 dispatch_release_workflow() {
   local workflow="$1" run_id
@@ -98,8 +103,10 @@ PDA_RELEASE_RUN_ID="$(dispatch_release_workflow build-pda-apk.yml --raw-field "i
 echo "==> PDA 发布已触发：$GITHUB_SHA / $PDA_RELEASE_RUN_ID"
 export BROWSER_RELEASE_RUN_ID PDA_RELEASE_RUN_ID
 
-python3 scripts/local-release-relay.py &
-RELAY_PID=$!
+if [ "$USE_LOCAL_RELAY" = "1" ]; then
+  python3 scripts/local-release-relay.py &
+  RELAY_PID=$!
+fi
 if command -v caffeinate >/dev/null 2>&1; then
   caffeinate -i -w "$$" &
   CAFFEINATE_PID=$!
