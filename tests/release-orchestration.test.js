@@ -179,7 +179,7 @@ for (const [name, job] of [['deploy-browser.yml', 'deploy'], ['build-pda-apk.yml
   })
 }
 
-function releaseEntry(t, remoteSha = sha, { proxy = 'http://fixture.test', pdaRunId = '102' } = {}) {
+function releaseEntry(t, remoteSha = sha, { proxy = '', useLocalRelay = '0', pdaRunId = '102' } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flowcube-release-dispatch-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const bin = path.join(dir, 'bin'), log = path.join(dir, 'commands')
@@ -225,25 +225,39 @@ function releaseEntry(t, remoteSha = sha, { proxy = 'http://fixture.test', pdaRu
   stub('caffeinate', 'exit 0\n')
   const result = spawnSync('bash', ['scripts/release-prod.sh'], {
     cwd: dir, timeout: 5000, encoding: 'utf8',
-    env: { PATH: bin + ':' + process.env.PATH, GITHUB_TOKEN: 'fixture-token', FLOWCUBE_RELAY_PROXY: proxy,
+    env: { PATH: bin + ':' + process.env.PATH, GITHUB_TOKEN: 'fixture-token',
+      FLOWCUBE_USE_LOCAL_RELAY: useLocalRelay, FLOWCUBE_RELAY_PROXY: proxy,
       FIXTURE_SHA: sha, FIXTURE_REMOTE_SHA: remoteSha, FIXTURE_PDA_RUN_ID: pdaRunId, RELEASE_TEST_LOG: log },
   })
   assert.ifError(result.error)
   return { ...result, commands: fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : [] }
 }
 
-test('正式入口显式触发两个工作流，传递同 SHA 和本次运行编号', t => {
+test('正式入口默认走纯云端直传：无需本机代理也不启动本机中转，传递同 SHA 和本次运行编号', t => {
   const result = releaseEntry(t)
   assert.equal(result.status, 0, result.stdout + result.stderr)
-  assert.deepEqual(result.commands.slice(0, 2), ['ssh-preflight', 'relay-preflight'])
-  assert.match(result.commands[2], new RegExp('deploy-browser.yml/dispatches.*checkout_ref.*' + sha))
-  assert.match(result.commands[3], new RegExp('build-pda-apk.yml/dispatches.*checkout_ref.*' + sha + '.*browser_run_id.*101'))
-  for (const command of result.commands.slice(2, 4)) {
+  assert.equal(result.commands[0], 'ssh-preflight')
+  assert.match(result.commands[1], new RegExp('deploy-browser.yml/dispatches.*checkout_ref.*' + sha))
+  assert.match(result.commands[2], new RegExp('build-pda-apk.yml/dispatches.*checkout_ref.*' + sha + '.*browser_run_id.*101'))
+  for (const command of result.commands.slice(1, 3)) {
     assert.match(command, /--method POST .*--raw-field ref=main --field return_run_details=true/)
   }
-  assert.ok(result.commands.includes('relay 101 102'))
+  assert.ok(!result.commands.some(command => command.startsWith('relay')))
   assert.ok(result.commands.includes('complete 101 102'))
   assert.ok(!result.commands.some(command => command.startsWith('git ')))
+})
+
+test('显式启用应急本地中转时执行中转预检、后台中转并在缺代理时拒绝发布', t => {
+  const ok = releaseEntry(t, sha, { useLocalRelay: '1', proxy: 'http://fixture.test' })
+  assert.equal(ok.status, 0, ok.stdout + ok.stderr)
+  assert.deepEqual(ok.commands.slice(0, 2), ['ssh-preflight', 'relay-preflight'])
+  assert.ok(ok.commands.includes('relay 101 102'))
+  assert.ok(ok.commands.includes('complete 101 102'))
+
+  const missingProxy = releaseEntry(t, sha, { useLocalRelay: '1', proxy: '' })
+  assert.equal(missingProxy.status, 1, missingProxy.stdout + missingProxy.stderr)
+  assert.match(missingProxy.stdout + missingProxy.stderr, /缺少本机代理地址/)
+  assert.deepEqual(missingProxy.commands, ['ssh-preflight'])
 })
 
 test('本地与 GitHub 主线不一致时不触发任何正式工作流', t => {
@@ -258,13 +272,6 @@ test('任一触发未返回有效运行编号时停止中转与后续发布', t 
   assert.equal(result.status, 1, result.stdout + result.stderr)
   assert.match(result.stdout + result.stderr, /运行编号/)
   assert.ok(!result.commands.some(command => /^(relay |complete )/.test(command)))
-})
-
-test('正式入口缺少本机代理时在触发前拒绝发布', t => {
-  const result = releaseEntry(t, sha, { proxy: '' })
-  assert.equal(result.status, 1, result.stdout + result.stderr)
-  assert.match(result.stdout + result.stderr, /缺少本机代理地址/)
-  assert.deepEqual(result.commands, [])
 })
 
 test('发布前用 CI 实际域名校验可信主机键，只有 IP 时拒绝', () => {
