@@ -1364,9 +1364,15 @@
   }
 
   .xiaoman-history-meta time,
-  .xiaoman-history-foot,
-  .xiaoman-sidebar-footer {
+  .xiaoman-history-foot {
     display: none;
+  }
+
+  .xiaoman-sidebar-footer {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 6px 8px;
   }
 
   .xiaoman-thread-content {

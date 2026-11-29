@@ -7,13 +7,13 @@ import {
   ChevronRight,
   Clock,
   ListTodo,
-  MessageSquare,
   Plus,
   RefreshCw,
   Search,
   ShieldCheck,
   ShoppingBag,
   SlidersHorizontal,
+  Square,
   Trash2,
 } from 'lucide-react'
 import { useAuthStore } from '@/store/authStore'
@@ -346,6 +346,26 @@ function Conversation() {
                           {message.role === 'assistant' ? (
                             <>
                               <MessageText text={message.text} />
+                              {Array.isArray(message.citations) && message.citations.length > 0 && (
+                                <details className="mt-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-600">
+                                  <summary className="cursor-pointer font-medium text-slate-800">
+                                    参考知识库来源（{message.citations.length} 条）
+                                  </summary>
+                                  <div className="mt-2 space-y-2">
+                                    {message.citations.map((cite, cIdx) => (
+                                      <div key={`${cite.documentId ?? cIdx}-${cIdx}`} className="rounded border border-slate-100 bg-slate-50 p-2">
+                                        <div className="font-medium text-slate-800">
+                                          {cite.title}{cite.heading && cite.heading !== cite.title ? ` · ${cite.heading}` : ''}
+                                        </div>
+                                        {cite.categories?.length ? (
+                                          <div className="mt-0.5 text-[11px] text-blue-700">分类：{cite.categories.join(' / ')}</div>
+                                        ) : null}
+                                        {cite.snippet && <p className="mt-1 whitespace-pre-wrap text-[11px] text-slate-600">{cite.snippet}</p>}
+                                      </div>
+                                    ))}
+                                  </div>
+                                </details>
+                              )}
                               <MessageFeedbackBar
                                 conversationId={selected?.conversationId}
                                 taskId={selected?.id}
@@ -475,13 +495,6 @@ function Conversation() {
                   )}
                 </div>
               )}
-
-              {busy && (
-                <div role="status" className="xiaoman-working">
-                  <MessageSquare size={15} aria-hidden="true" />
-                  正在核对，请稍候…
-                </div>
-              )}
             </div>
           </div>
 
@@ -502,8 +515,20 @@ function Conversation() {
               )}
 
               {state.error && (
-                <div className="xiaoman-error" role="alert">
-                  {state.error}
+                <div className="xiaoman-error flex items-center justify-between gap-2" role="alert">
+                  <span>{state.error}</span>
+                  {state.input.trim() && (
+                    <button
+                      type="button"
+                      className="shrink-0 rounded border border-red-200 bg-white px-2 py-0.5 text-xs font-medium text-red-700 hover:bg-red-50"
+                      onClick={() => {
+                        followEnd.current = true
+                        void state.send(state.input)
+                      }}
+                    >
+                      重试
+                    </button>
+                  )}
                 </div>
               )}
               <div className="xiaoman-input-box">
@@ -525,14 +550,26 @@ function Conversation() {
                     }
                   }}
                 />
-                <button
-                  className="xiaoman-send"
-                  type="submit"
-                  aria-label="发送"
-                  disabled={busy || loading || !state.input.trim()}
-                >
-                  <ArrowUp size={18} aria-hidden="true" />
-                </button>
+                {busy ? (
+                  <button
+                    className="xiaoman-send"
+                    type="button"
+                    aria-label="停止生成"
+                    title="停止当前查询"
+                    onClick={() => state.stop()}
+                  >
+                    <Square size={14} aria-hidden="true" />
+                  </button>
+                ) : (
+                  <button
+                    className="xiaoman-send"
+                    type="submit"
+                    aria-label="发送"
+                    disabled={loading || !state.input.trim()}
+                  >
+                    <ArrowUp size={18} aria-hidden="true" />
+                  </button>
+                )}
               </div>
               <p className="xiaoman-input-hint">
                 对话保存在本系统，用于改进小满。Enter 发送，Shift + Enter 换行

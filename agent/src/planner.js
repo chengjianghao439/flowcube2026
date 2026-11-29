@@ -214,6 +214,102 @@ const PLANNER_TOOL_SCHEMAS = {
     description: '读取当日经营简报（汇总、低库存、授信预警、预计到货、待审批）',
     parameters: { type: 'object', properties: {} },
   },
+  'approvals.pending': {
+    description: '查询当前账号待处理的审批任务队列（只读不批）',
+    parameters: { type: 'object', properties: {} },
+  },
+  'tasks.progress': {
+    description: '查询仓库作业进度与卡点（出库任务统计、分拣暂存位积压、收货订单）',
+    parameters: {
+      type: 'object',
+      properties: {
+        warehouseId: { type: 'integer', description: '可选仓库 ID' },
+      },
+    },
+  },
+  'print.diagnose': {
+    description: '诊断条码与面单打印卡点（打印任务状态与工作站绑定状态）',
+    parameters: {
+      type: 'object',
+      properties: {
+        warehouseId: { type: 'integer', description: '可选仓库 ID' },
+      },
+    },
+  },
+  'operations.sale_handoff': {
+    description: '按完整销售单号核对销售单交接状态（占库、出库、退货、收款进度）',
+    parameters: {
+      type: 'object',
+      properties: {
+        no: { type: 'string', description: '完整销售单号' },
+        financeFocus: { type: 'boolean', description: '是否重点核对财务收款与差异' },
+      },
+      required: ['no'],
+    },
+  },
+  'operations.returns': {
+    description: '查询指定退货单进度与关联仓库任务',
+    parameters: {
+      type: 'object',
+      properties: {
+        no: { type: 'string', description: '退货单号或原单号' },
+        returnType: { type: 'string', enum: ['sale', 'purchase'], description: 'sale=销售退货 purchase=采购退货' },
+      },
+    },
+  },
+  'operations.receipt_status': {
+    description: '按完整收款单号核对收款登记、已核销额与余款状态',
+    parameters: {
+      type: 'object',
+      properties: {
+        no: { type: 'string', description: '完整收款单号' },
+      },
+      required: ['no'],
+    },
+  },
+  'inventory.containers': {
+    description: '查询指定商品或仓库的在库容器条码、库位与锁定明细',
+    parameters: {
+      type: 'object',
+      properties: {
+        productId: { type: 'integer', description: '可选商品 ID' },
+        warehouseId: { type: 'integer', description: '可选仓库 ID' },
+        barcode: { type: 'string', description: '可选容器条码' },
+      },
+    },
+  },
+  'logistics.track': {
+    description: '按销售单号、快递单号或客户关键词查询物流运单与签收状态',
+    parameters: {
+      type: 'object',
+      properties: {
+        keyword: { type: 'string', description: '单号/快递单号/收件关键词' },
+        status: { type: 'integer', description: '可选物流状态' },
+      },
+    },
+  },
+  'transfer.list': {
+    description: '查询仓库调拨单列表与在途调拨状态',
+    parameters: {
+      type: 'object',
+      properties: {
+        keyword: { type: 'string', description: '调拨单号关键词' },
+        status: { type: 'integer', description: '可选调拨状态' },
+        warehouseId: { type: 'integer', description: '可选仓库 ID' },
+      },
+    },
+  },
+  'stockcheck.list': {
+    description: '查询盘点单及盘点差异列表',
+    parameters: {
+      type: 'object',
+      properties: {
+        keyword: { type: 'string', description: '盘点单号关键词' },
+        status: { type: 'integer', description: '可选盘点状态' },
+        warehouseId: { type: 'integer', description: '可选仓库 ID' },
+      },
+    },
+  },
 };
 
 const safeToolName = name => name.replace(/\./g, '__');
@@ -364,12 +460,20 @@ export async function runAgentPlanner({
       tool_calls: toolCalls,
     });
 
-    for (const call of toolCalls.slice(0, 4)) {
+    const batchCalls = toolCalls.slice(0, 4);
+    if (batchCalls.length === 1) {
+      const onlyName = restoreToolName(batchCalls[0]?.function?.name || '');
+      onProgress?.(TOOL_PROGRESS_LABELS[onlyName] || '正在调用业务工具核对数据…');
+    } else if (batchCalls.length > 1) {
+      onProgress?.(`正在并行核对 ${batchCalls.length} 项业务数据…`);
+    }
+
+    const executed = await Promise.all(batchCalls.map(async (call) => {
       const rawName = call?.function?.name || '';
       const toolName = restoreToolName(rawName);
-      onProgress?.(TOOL_PROGRESS_LABELS[toolName] || '正在调用业务工具核对数据…');
       const tool = TOOLS[toolName];
       let output;
+      let fact = null;
 
       if (!tool || tool.level !== 'L1' || !Object.hasOwn(PLANNER_TOOL_SCHEMAS, toolName)) {
         output = { ok: false, error: `工具不可用或非只读：${toolName}` };
@@ -389,13 +493,18 @@ export async function runAgentPlanner({
         try {
           const data = await tool.run(client, args, actor);
           output = { ok: true, data };
-          facts.push({ tool: toolName, ok: true, data });
+          fact = { tool: toolName, ok: true, data };
         } catch (err) {
           output = { ok: false, error: err?.message || '查询失败' };
-          facts.push({ tool: toolName, ok: false, error: output.error });
+          fact = { tool: toolName, ok: false, error: output.error };
         }
       }
 
+      return { call, toolName, output, fact };
+    }));
+
+    for (const { call, toolName, output, fact } of executed) {
+      if (fact) facts.push(fact);
       messages.push({
         role: 'tool',
         tool_call_id: call.id || `${toolName}-${step}`,

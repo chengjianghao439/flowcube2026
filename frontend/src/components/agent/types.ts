@@ -90,7 +90,19 @@ export interface AssistantResponse {
   result?: Record<string, unknown>
   candidates?: AssistantCandidate[]
 }
-export interface AssistantMessage { id: number; role: 'user' | 'assistant'; text: string }
+export interface AssistantCitation {
+  documentId?: number
+  title?: string
+  heading?: string
+  categories?: string[]
+  snippet?: string
+}
+export interface AssistantMessage {
+  id: number
+  role: 'user' | 'assistant'
+  text: string
+  citations?: AssistantCitation[]
+}
 export const TASK_STATE_LABELS: Record<string, string> = {
   PAUSED: '待续办', CREATED: '准备中', PLANNED: '准备中', CONFIRMED: '待执行', DISAMBIGUATING: '待选择', DRY_RUNNING: '核对中', AWAITING_CONFIRM: '待确认',
   EXECUTING: '执行中', VERIFYING: '回查中', RESULT_UNKNOWN: '待核对', ESCALATED: '待人工核对',

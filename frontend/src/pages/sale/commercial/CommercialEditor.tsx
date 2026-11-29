@@ -602,17 +602,34 @@ export default function CommercialEditor({
           partyId={h.customerId}
           warehouseId={h.warehouseId}
           carrier={h.carrierOptions.find(c => String(c.id) === String(h.carrierId))?.name}
-          items={rows.flatMap(r => {
-            if (r.input.kind !== 'ordinary') return []
+          items={rows.flatMap((r): { productId: number; productName?: string; quantity?: number | string; unitPrice?: number | string; warehouseId?: number }[] => {
             const resolved = resolvedByKey.get(r.input.lineKey)
-            const priceVal = r.input.priceSource === 'manual' ? r.price : (resolved?.unitPrice ?? r.price)
-            return [{
-              productId: r.input.productId,
-              productName: r.name,
-              quantity: r.quantity,
-              unitPrice: priceVal,
-              warehouseId: r.input.warehouseId ?? (Number(h.warehouseId) || undefined),
-            }]
+            if (r.input.kind === 'ordinary') {
+              const priceVal = r.input.priceSource === 'manual' ? r.price : (resolved?.unitPrice ?? r.price)
+              return [{
+                productId: r.input.productId,
+                productName: r.name,
+                quantity: r.quantity,
+                unitPrice: priceVal,
+                warehouseId: r.input.warehouseId ?? (Number(h.warehouseId) || undefined),
+              }]
+            }
+            const kitComponents = resolved?.components ?? r.saved?.components ?? r.components ?? []
+            const kitQty = Number(r.quantity) || 1
+            return kitComponents
+              .filter(comp => Number(comp.productId) > 0)
+              .map(comp => {
+                const compQty = comp.quantity ?? (comp.baseQty * kitQty)
+                const compAmt = comp.allocatedAmount ?? comp.amount
+                const compUnitPrice = compQty > 0 && compAmt != null ? Math.round((compAmt / compQty) * 10000) / 10000 : undefined
+                return {
+                  productId: comp.productId,
+                  productName: comp.productName,
+                  quantity: compQty,
+                  unitPrice: compUnitPrice,
+                  warehouseId: r.input.warehouseId ?? (Number(h.warehouseId) || undefined),
+                }
+              })
           })}
         />
         <SectionCard title="商品明细" compact noPadding actions={
