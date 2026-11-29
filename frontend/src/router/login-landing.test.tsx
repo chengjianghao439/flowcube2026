@@ -40,6 +40,7 @@ vi.mock('@/layouts/AppLayout', () => ({ default: function Workspace() {
   const location = useLocation()
   return <><output data-route>{location.pathname}{location.search}</output><KeepAliveOutlet /></>
 } }))
+vi.mock('@/pages/assistant', () => ({ default: () => <h1>小满</h1> }))
 vi.mock('@/pages/dashboard', () => ({ default: () => { boundary.dashboard(); return <h1>仪表盘</h1> } }))
 vi.mock('@/pages/reports/role-workbench', () => ({ default: () => <h1>待办中心</h1> }))
 vi.mock('@/pages/sale', () => ({ default: () => <h1>销售订单</h1> }))
@@ -119,13 +120,20 @@ test.each(roles)('%s 从待办地址登录按真实权限落地，从未挂载40
   expect(calls).toEqual(['post /auth/login'])
 })
 
-test.each(roles)('%s 无来源登录安全落地，财务默认仍进入待办中心', async code => {
+test.each(roles)('%s 无来源登录优先落小满，无小满权限回退仪表盘', async code => {
   loginUser = userOf(code)
   await renderAt('/login'); await submit()
-  await at(workbenchRoles.includes(code) ? '/reports/role-workbench' : '/dashboard')
+  await at(code === 'admin' ? '/assistant' : '/dashboard')
 })
 
-test.each(['/login', '/dashboard', '/reports/role-workbench'])('零权限账号从%s登录显示提示，完全不挂载仪表盘', async path => {
+test('具备 assistant.use 权限的普通账号无来源登录优先进入小满，取消权限后回退仪表盘', async () => {
+  loginUser = limitedUser(['assistant.use', 'dashboard.view', 'report.view'])
+  await renderAt('/login'); await submit()
+  await at('/assistant')
+  await vi.waitFor(() => expect(host.textContent).toContain('小满'))
+})
+
+test.each(['/login', '/assistant', '/dashboard', '/reports/role-workbench'])('零权限账号从%s登录显示提示，完全不挂载仪表盘', async path => {
   loginUser = limitedUser()
   await renderAt(path); await submit(); await at('/no-access')
   await vi.waitFor(() => expect(host.textContent).toContain('当前账号没有可用页面，请联系管理员分配权限'))
@@ -133,7 +141,7 @@ test.each(['/login', '/dashboard', '/reports/role-workbench'])('零权限账号�
   expect(calls).toEqual(['post /auth/login'])
 })
 
-test.each(['/login', '/dashboard', '/reports/role-workbench'])('仅账款查看账号从%s登录进入供应商往来', async path => {
+test.each(['/login', '/assistant', '/dashboard', '/reports/role-workbench'])('仅账款查看账号从%s登录进入供应商往来', async path => {
   loginUser = limitedUser(['payment.view'])
   await renderAt(path); await submit(); await at('/payments/payable')
   await vi.waitFor(() => expect(host.textContent).toContain('供应商往来'))

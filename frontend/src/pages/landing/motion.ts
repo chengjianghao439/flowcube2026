@@ -23,7 +23,7 @@ export function installLandingMotion(root: HTMLElement): () => void {
         animation.onfinish = () => { animations.delete(animation) }
       })
     }, { threshold: .12 })
-    root.querySelectorAll('.fusion-story>*,.stat,.split>*,.flow,.mods,.ends,.release-list,.fq,.fin>*,.cmp,.starts,.device-showcase').forEach(el => observer?.observe(el))
+    root.querySelectorAll('[data-reveal],.stat').forEach(el => observer?.observe(el))
   }
   start(); preference.addEventListener('change', start)
   return () => { cancel(); preference.removeEventListener('change', start) }

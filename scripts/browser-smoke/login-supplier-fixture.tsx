@@ -50,6 +50,7 @@ api.defaults.adapter = async config => {
     data = { defaultBindings: {} }
   }
   else if (config.url === '/notifications') data = { items: [], total: 0 }
+  else if (config.url === '/assistant/tasks') data = { tasks: [] }
   else if (config.url === '/reports/role-workbench') data = { sections: [], summary: { totalAlerts: 0 }, topAlert: null }
   else if (config.url?.startsWith('/dashboard/') && !hasPermission(currentUser?.permissions, 'dashboard.view', currentUser?.roleId)) {
     throw new AxiosError('无操作权限', 'ERR_BAD_REQUEST', config, undefined, { config, status: 403, statusText: 'Forbidden', headers: {}, data: { success: false, message: '无操作权限' } })

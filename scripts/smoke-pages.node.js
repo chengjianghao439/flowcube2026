@@ -133,7 +133,7 @@ async function loginAs(username, password) {
   await runPw(['eval', '(localStorage.removeItem(\'flowcube-workspace\'), true)'])
   await runtime.reload()
   await waitFor(
-    "(location.hash === '#/dashboard' && (document.body.innerText || '').includes('仪表盘')) || (location.hash === '#/reports/role-workbench' && (document.body.innerText || '').includes('待办中心'))",
+    "(location.hash === '#/assistant' && (document.body.innerText || '').includes('小满')) || (location.hash === '#/dashboard' && (document.body.innerText || '').includes('仪表盘')) || (location.hash === '#/reports/role-workbench' && (document.body.innerText || '').includes('待办中心'))",
     { label: `${username} 登录后进入系统` },
   )
 }
