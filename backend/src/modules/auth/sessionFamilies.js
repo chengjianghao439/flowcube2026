@@ -33,9 +33,15 @@ async function cleanupSessionFamilies(db = pool) {
   for (let batch = 0; batch < MAX_BATCHES && Date.now() - started < 500; batch++) {
     const [res] = await db.query(
       `DELETE FROM auth_session_families
-        WHERE created_at < DATE_SUB(NOW(), INTERVAL 7 DAY)
-          AND NOT EXISTS (SELECT 1 FROM refresh_token_sessions s WHERE s.family_id = auth_session_families.family_id)
-        LIMIT ?`,
+        WHERE family_id IN (
+          SELECT family_id FROM (
+            SELECT f.family_id
+              FROM auth_session_families f
+             WHERE f.created_at < DATE_SUB(NOW(), INTERVAL 7 DAY)
+               AND NOT EXISTS (SELECT 1 FROM refresh_token_sessions s WHERE s.family_id = f.family_id)
+             LIMIT ?
+          ) AS batch
+        )`,
       [BATCH_SIZE],
     )
     if ((res?.affectedRows ?? 0) < BATCH_SIZE) break

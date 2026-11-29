@@ -51,7 +51,7 @@ async function queryStaleCount(cSc, staleDays, useCache) {
  * 账款等无仓库维度的全局项不受影响；已取消的系统巡检不再产生通知。
  */
 async function buildNotifications(scopeWarehouseIds = null, userId = null) {
-  const useCache = process.env.NODE_ENV !== 'test'
+  const useCache = process.env.NODE_ENV !== 'test' && !process.env.NODE_TEST_CONTEXT && !process.execArgv.includes('--test')
   const cacheKey = `${cacheScopeKey(scopeWarehouseIds)}:${userId ?? 'anon'}`
   if (useCache) {
     const hit = notifCache.get(cacheKey)

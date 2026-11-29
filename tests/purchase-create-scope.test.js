@@ -75,7 +75,9 @@ test('本仓与null不限仓沿原数量/价格创建，草稿和明细同事务
     assert.equal(result.id, 81)
     assert.deepEqual(f.events, ['begin', 'request', 'number', 'fold', 'head', 'item', 'receipt', 'commit', 'release'])
     assert.equal(f.queries.find(q => q.sql.includes('INSERT INTO purchase_orders')).params[6], 2.47)
-    assert.equal(f.queries.find(q => q.sql.includes('INSERT INTO purchase_order_items')).params[12], 1.2345)
+    const itemInsert = f.queries.find(q => q.sql.includes('INSERT INTO purchase_order_items'))
+    const itemRow = Array.isArray(itemInsert.params[0]) ? itemInsert.params[0][0] : itemInsert.params
+    assert.equal(itemRow[12], 1.2345)
   }
 })
 test('事务内复用核心亦复核scope，非法计划组不能在已传conn中建采购', async () => {

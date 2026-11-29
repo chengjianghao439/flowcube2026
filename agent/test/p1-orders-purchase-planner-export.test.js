@@ -451,7 +451,7 @@ test('页面实测回归：无空格采购句式、追问补齐、部分退货�
         };
       }
       if (path.startsWith('/api/assistant/context')) return { memoryItems: [], experienceItems: [] };
-      if (path.startsWith('/api/purchase?')) {
+      if (path.startsWith('/api/purchase?') || path.startsWith('/api/purchase/?')) {
         return {
           list: [{ id: 1, orderNo: 'PC20261129001', supplierName: '大一多五金厂', warehouseName: '一仓', status: 1, totalAmount: 180, createdAt: '2026-11-28T16:45:00.000Z' }],
           total: 1,
