@@ -158,12 +158,13 @@ function startScheduler() {
   // 注意:巡检只报警不自动修——漂移是「机制失效」信号,自动改可能掩盖根因。
   let lastDriftAlertDate = ''
   startWorker('stock-drift-check', async () => {
+    if (!String(process.env.DINGTALK_ALERT_WEBHOOK || '').trim()) return
     const today = beijingTodayYmd()
+    if (lastDriftAlertDate === today) return
     const { findStockDrift } = require('./modules/inventory/inventory.service')
     const { list } = await findStockDrift({})
     const drifted = list.filter(r => r.drifted)
     if (!drifted.length) return
-    if (lastDriftAlertDate === today) return
     const totalDiffValue = Math.round(drifted.reduce((s, r) => s + r.diffValue, 0) * 100) / 100
     const top = drifted.slice(0, 5).map(r => `- ${r.productName}（仓 ${r.warehouseId}）缓存 ${r.cacheQty} / 容器 ${r.containerQty}，差 ${r.diffQty}`)
     const ok = await sendDingtalkAlert(

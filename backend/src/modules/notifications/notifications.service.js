@@ -10,11 +10,54 @@ function pushNotification(items, seen, item) {
   items.push({ ...item, dedupeKey })
 }
 
+const NOTIF_CACHE_TTL_MS = 30_000
+const STALE_COUNT_CACHE_TTL_MS = 5 * 60 * 1000
+const notifCache = new Map()
+const staleCountCache = new Map()
+
+function cacheScopeKey(scopeWarehouseIds) {
+  if (!Array.isArray(scopeWarehouseIds)) return 'all'
+  return [...scopeWarehouseIds].map(Number).sort((a, b) => a - b).join(',')
+}
+
+async function queryStaleCount(cSc, staleDays, useCache) {
+  const key = `${cacheScopeKey(cSc.params[0])}:${staleDays}:${cSc.sql}`
+  if (useCache) {
+    const hit = staleCountCache.get(key)
+    if (hit && Date.now() - hit.at < STALE_COUNT_CACHE_TTL_MS) return hit.value
+  }
+  const [[{ staleCount }]] = await pool.query(
+    `SELECT COUNT(*) AS staleCount FROM (
+       SELECT c.product_id, c.warehouse_id
+       FROM inventory_containers c
+       LEFT JOIN (SELECT product_id, warehouse_id, MAX(created_at) AS last_out
+                  FROM inventory_logs WHERE type=2 GROUP BY product_id, warehouse_id) lo
+              ON lo.product_id=c.product_id AND lo.warehouse_id=c.warehouse_id
+       WHERE c.status=1 AND c.remaining_qty>0 AND c.deleted_at IS NULL${cSc.sql}
+       GROUP BY c.product_id, c.warehouse_id
+       HAVING MAX(lo.last_out) IS NULL OR DATEDIFF(NOW(), MAX(lo.last_out)) > ?
+     ) t`,
+    [...cSc.params, staleDays],
+  )
+  if (useCache) {
+    if (staleCountCache.size > 100) staleCountCache.clear()
+    staleCountCache.set(key, { value: staleCount, at: Date.now() })
+  }
+  return staleCount
+}
+
 /**
  * 站内通知：按当前用户仓库 scope 过滤「仓库相关」的计数（采购/销售/库存/调拨/收货/打印）。
  * 账款等无仓库维度的全局项不受影响；已取消的系统巡检不再产生通知。
  */
 async function buildNotifications(scopeWarehouseIds = null, userId = null) {
+  const useCache = process.env.NODE_ENV !== 'test'
+  const cacheKey = `${cacheScopeKey(scopeWarehouseIds)}:${userId ?? 'anon'}`
+  if (useCache) {
+    const hit = notifCache.get(cacheKey)
+    if (hit && Date.now() - hit.at < NOTIF_CACHE_TTL_MS) return hit.value
+  }
+
   const inboundThresholds = await getInboundClosureThresholds()
   const printTimeoutMinutes = Number(inboundThresholds.printTimeoutMinutes)
   const putawayTimeoutHours = Number(inboundThresholds.putawayTimeoutHours)
@@ -28,208 +71,166 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null) {
   const printSc = scopeFilter(scopeWarehouseIds, 'j.warehouse_id')
   const warehouseSc = scopeFilter(scopeWarehouseIds, 'warehouse_id')
 
-  const [[{ pendingPurchase }]] = await pool.query(
-    `SELECT COUNT(*) AS pendingPurchase FROM purchase_orders WHERE status IN (1,2) AND deleted_at IS NULL${poSc.sql}`,
-    poSc.params,
-  )
-  const [[{ pendingSale }]] = await pool.query(
-    `SELECT COUNT(*) AS pendingSale FROM sale_orders WHERE status IN (1,2,3) AND deleted_at IS NULL${soSc.sql}`,
-    soSc.params,
-  )
-  // 低于补货点的库存项数（按仓判定，补货点取 COALESCE(本仓行, warehouse_id=0 默认行, 0)，只算补货点>0 的）
-  // 口径较补货建议报表保守：只看可用<补货点、不含在途，宁可多提醒；点进报表看含在途的精确清单。
-  const [[{ lowStockCount }]] = await pool.query(
-    `SELECT COUNT(*) AS lowStockCount FROM (
-       SELECT s.product_id, s.warehouse_id
-       FROM inventory_stock s
-       LEFT JOIN product_stock_policies sp_wh  ON sp_wh.product_id = s.product_id AND sp_wh.warehouse_id = s.warehouse_id
-       LEFT JOIN product_stock_policies sp_def ON sp_def.product_id = s.product_id AND sp_def.warehouse_id = 0
-       WHERE COALESCE(sp_wh.reorder_point, sp_def.reorder_point, 0) > 0
-         AND GREATEST(0, s.quantity - s.reserved) < COALESCE(sp_wh.reorder_point, sp_def.reorder_point, 0)${stSc.sql}
-     ) t`,
-    stSc.params,
-  )
-  // 临期预警（P2-8）：batch_managed 商品 30 天内到期的在库容器数（ACTIVE），提示尽快消化/处理
   const EXPIRY_WINDOW_DAYS = Number(process.env.EXPIRY_WARNING_DAYS || 30)
-  const [[{ expiringCount }]] = await pool.query(
-    `SELECT COUNT(*) AS expiringCount
-     FROM inventory_containers c
-     INNER JOIN product_items p ON p.id = c.product_id AND p.batch_managed = 1
-     WHERE c.status = 1 AND c.deleted_at IS NULL
-       AND c.exp_date IS NOT NULL
-       AND c.exp_date BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL ? DAY)${cSc.sql}`,
-    [EXPIRY_WINDOW_DAYS, ...cSc.params],
-  )
-  // 按商品和仓库统计有效在库。最近出库取 inventory_logs type=2 的最近一条；
-  // 从未出库或最近出库距今超过阈值均提醒。
   const STALE_DAYS = Number(process.env.STALE_WARNING_DAYS || 90)
-  const [[{ staleCount }]] = await pool.query(
-    `SELECT COUNT(*) AS staleCount FROM (
-       SELECT c.product_id, c.warehouse_id
+  const printFailureCond = '(j.status = 3 OR (j.status IN (0,1) AND j.updated_at <= DATE_SUB(NOW(), INTERVAL ? MINUTE)))'
+  const putawayTimeoutCond = '(putaway_deadline_at IS NOT NULL AND putaway_deadline_at < NOW()) OR (putaway_deadline_at IS NULL AND created_at <= DATE_SUB(NOW(), INTERVAL ? HOUR))'
+
+  const [
+    [[{ pendingPurchase }]],
+    [[{ pendingSale }]],
+    [[{ lowStockCount }]],
+    [[{ expiringCount }]],
+    staleCount,
+    [[{ unpaidPayable }]],
+    [[{ unpaidReceivable }]],
+    [[{ pendingTransfer }]],
+    [[{ overduePayable }]],
+    [[{ overdueReceivable }]],
+    [[{ pendingInbound }]],
+    [[{ failedPrintJobs }]],
+    [[{ inboundPrintFailures }]],
+    [[failedInboundTarget]],
+    [[{ overdueInboundPutaway }]],
+    [[putawayTimeoutTarget]],
+    [[{ outboundPrintFailures }]],
+    [[failedOutboundTarget]],
+    [[{ staleWavePicking }]],
+    [[staleWavePickingTarget]],
+    [[{ staleWaveSorting }]],
+    [[staleWaveSortingTarget]],
+    [[{ logisticsPrintFailures }]],
+    pendingApprovals,
+  ] = await Promise.all([
+    pool.query(`SELECT COUNT(*) AS pendingPurchase FROM purchase_orders WHERE status IN (1,2) AND deleted_at IS NULL${poSc.sql}`, poSc.params),
+    pool.query(`SELECT COUNT(*) AS pendingSale FROM sale_orders WHERE status IN (1,2,3) AND deleted_at IS NULL${soSc.sql}`, soSc.params),
+    pool.query(
+      `SELECT COUNT(*) AS lowStockCount FROM (
+         SELECT s.product_id, s.warehouse_id
+         FROM inventory_stock s
+         LEFT JOIN product_stock_policies sp_wh  ON sp_wh.product_id = s.product_id AND sp_wh.warehouse_id = s.warehouse_id
+         LEFT JOIN product_stock_policies sp_def ON sp_def.product_id = s.product_id AND sp_def.warehouse_id = 0
+         WHERE COALESCE(sp_wh.reorder_point, sp_def.reorder_point, 0) > 0
+           AND GREATEST(0, s.quantity - s.reserved) < COALESCE(sp_wh.reorder_point, sp_def.reorder_point, 0)${stSc.sql}
+       ) t`,
+      stSc.params,
+    ),
+    pool.query(
+      `SELECT COUNT(*) AS expiringCount
        FROM inventory_containers c
-       LEFT JOIN (SELECT product_id, warehouse_id, MAX(created_at) AS last_out
-                  FROM inventory_logs WHERE type=2 GROUP BY product_id, warehouse_id) lo
-              ON lo.product_id=c.product_id AND lo.warehouse_id=c.warehouse_id
-       WHERE c.status=1 AND c.remaining_qty>0 AND c.deleted_at IS NULL${cSc.sql}
-       GROUP BY c.product_id, c.warehouse_id
-       HAVING MAX(lo.last_out) IS NULL OR DATEDIFF(NOW(), MAX(lo.last_out)) > ?
-     ) t`,
-    [...cSc.params, STALE_DAYS],
-  )
-  const [[{ unpaidPayable }]] = await pool.query(
-    `SELECT COUNT(*) AS unpaidPayable FROM payment_records WHERE type=1 AND status IN (1,2)`,
-  )
-  const [[{ unpaidReceivable }]] = await pool.query(
-    `SELECT COUNT(*) AS unpaidReceivable FROM payment_records WHERE type=2 AND status IN (1,2)`,
-  )
-  const [[{ pendingTransfer }]] = await pool.query(
-    `SELECT COUNT(*) AS pendingTransfer FROM transfer_orders WHERE status IN (1,2) AND deleted_at IS NULL${trSc.sql}`,
-    trSc.params,
-  )
-  const [[{ overduePayable }]] = await pool.query(
-    `SELECT COUNT(*) AS overduePayable FROM payment_records WHERE type=1 AND status IN (1,2) AND due_date IS NOT NULL AND due_date < CURDATE()`,
-  )
-  const [[{ overdueReceivable }]] = await pool.query(
-    `SELECT COUNT(*) AS overdueReceivable FROM payment_records WHERE type=2 AND status IN (1,2) AND due_date IS NOT NULL AND due_date < CURDATE()`,
-  )
-  const [[{ pendingInbound }]] = await pool.query(
-    `SELECT COUNT(*) AS pendingInbound FROM inbound_tasks WHERE status IN (1,2,3) AND deleted_at IS NULL${inSc.sql}`,
-    inSc.params,
-  )
-  const [[{ failedPrintJobs }]] = await pool.query(
-    `SELECT COUNT(*) AS failedPrintJobs FROM print_jobs WHERE status = 3${warehouseSc.sql}`,
-    warehouseSc.params,
-  )
-  const [[{ inboundPrintFailures }]] = await pool.query(
-    `SELECT COUNT(*) AS inboundPrintFailures
-     FROM print_jobs j
-     WHERE j.ref_type = 'inventory_container'
-       AND (
-         (j.status = 3 AND IFNULL(j.error_message, '') <> 'no printer available')
-         OR (j.status IN (0,1) AND TIMESTAMPDIFF(MINUTE, j.updated_at, NOW()) >= ?)
-         OR (j.status = 3 AND IFNULL(j.error_message, '') = 'no printer available')
-       )${printSc.sql}`,
-    [printTimeoutMinutes, ...printSc.params],
-  )
-  const [[failedInboundTarget]] = await pool.query(
-    `SELECT c.inbound_task_id AS taskId
-     FROM print_jobs j
-     INNER JOIN inventory_containers c ON c.id = j.ref_id AND j.ref_type = 'inventory_container'
-     WHERE c.inbound_task_id IS NOT NULL
-       AND (
-         (j.status = 3 AND IFNULL(j.error_message, '') <> 'no printer available')
-         OR (j.status IN (0,1) AND TIMESTAMPDIFF(MINUTE, j.updated_at, NOW()) >= ?)
-         OR (j.status = 3 AND IFNULL(j.error_message, '') = 'no printer available')
-       )${printSc.sql}
-     ORDER BY j.updated_at DESC
-     LIMIT 1`,
-    [printTimeoutMinutes, ...printSc.params],
-  )
-  // 待上架容器是 status=4（CONTAINER_STATUS.PENDING_PUTAWAY）。此前这里写成 `status = 0`，
-  // 容器根本没有 0 状态，条件恒不成立——「打印后未上架超时」这条通知从来没有出现过，
-  // 现场收完货不上架没人提醒（2026-09-16 修复：生产有 2 张单各压着 1 个待上架容器躺了 5 个多月）。
-  const [[{ overdueInboundPutaway }]] = await pool.query(
-    `SELECT COUNT(*) AS overdueInboundPutaway
-     FROM inventory_containers
-     WHERE deleted_at IS NULL
-       AND status = ?
-       AND inbound_task_id IS NOT NULL
-       AND (
-         (putaway_deadline_at IS NOT NULL AND putaway_deadline_at < NOW())
-         OR (putaway_deadline_at IS NULL AND TIMESTAMPDIFF(HOUR, created_at, NOW()) >= ?)
-       )${warehouseSc.sql}`,
-    [CONTAINER_STATUS.PENDING_PUTAWAY, putawayTimeoutHours, ...warehouseSc.params],
-  )
-  const [[putawayTimeoutTarget]] = await pool.query(
-    `SELECT inbound_task_id AS taskId
-     FROM inventory_containers
-     WHERE deleted_at IS NULL
-       AND status = ?
-       AND inbound_task_id IS NOT NULL
-       AND (
-         (putaway_deadline_at IS NOT NULL AND putaway_deadline_at < NOW())
-         OR (putaway_deadline_at IS NULL AND TIMESTAMPDIFF(HOUR, created_at, NOW()) >= ?)
-       )${warehouseSc.sql}
-     ORDER BY created_at ASC
-     LIMIT 1`,
-    [CONTAINER_STATUS.PENDING_PUTAWAY, putawayTimeoutHours, ...warehouseSc.params],
-  )
-  const [[{ outboundPrintFailures }]] = await pool.query(
-    `SELECT COUNT(*) AS outboundPrintFailures
-     FROM print_jobs j
-     INNER JOIN packages p ON p.id = j.ref_id AND j.ref_type = 'package'
-     WHERE (
-       (j.status = 3 AND IFNULL(j.error_message, '') <> 'no printer available')
-       OR (j.status IN (0,1) AND TIMESTAMPDIFF(MINUTE, j.updated_at, NOW()) >= ?)
-       OR (j.status = 3 AND IFNULL(j.error_message, '') = 'no printer available')
-     )${printSc.sql}`,
-    [printTimeoutMinutes, ...printSc.params],
-  )
-  const [[failedOutboundTarget]] = await pool.query(
-    `SELECT pw.id AS waveId, pw.wave_no AS waveNo, wt.task_no AS taskNo
-     FROM print_jobs j
-     INNER JOIN packages p ON p.id = j.ref_id AND j.ref_type = 'package'
-     INNER JOIN warehouse_tasks wt ON wt.id = p.warehouse_task_id
-     LEFT JOIN picking_wave_tasks pwt ON pwt.task_id = wt.id
-     LEFT JOIN picking_waves pw ON pw.id = pwt.wave_id
-     WHERE (
-       (j.status = 3 AND IFNULL(j.error_message, '') <> 'no printer available')
-       OR (j.status IN (0,1) AND TIMESTAMPDIFF(MINUTE, j.updated_at, NOW()) >= ?)
-       OR (j.status = 3 AND IFNULL(j.error_message, '') = 'no printer available')
-     )${printSc.sql}
-     ORDER BY j.updated_at DESC
-     LIMIT 1`,
-    [printTimeoutMinutes, ...printSc.params],
-  )
-  const [[{ staleWavePicking }]] = await pool.query(
-    `SELECT COUNT(*) AS staleWavePicking
-     FROM picking_waves
-     WHERE status = 2
-       AND created_at < DATE_SUB(NOW(), INTERVAL 8 HOUR)${warehouseSc.sql}`,
-    warehouseSc.params,
-  )
-  const [[staleWavePickingTarget]] = await pool.query(
-    `SELECT id AS waveId, wave_no AS waveNo
-     FROM picking_waves
-     WHERE status = 2
-       AND created_at < DATE_SUB(NOW(), INTERVAL 8 HOUR)${warehouseSc.sql}
-     ORDER BY created_at ASC
-     LIMIT 1`,
-    warehouseSc.params,
-  )
-  const [[{ staleWaveSorting }]] = await pool.query(
-    `SELECT COUNT(*) AS staleWaveSorting
-     FROM picking_waves
-     WHERE status = 3
-       AND updated_at < DATE_SUB(NOW(), INTERVAL 4 HOUR)${warehouseSc.sql}`,
-    warehouseSc.params,
-  )
-  const [[staleWaveSortingTarget]] = await pool.query(
-    `SELECT id AS waveId, wave_no AS waveNo
-     FROM picking_waves
-     WHERE status = 3
-       AND updated_at < DATE_SUB(NOW(), INTERVAL 4 HOUR)${warehouseSc.sql}
-     ORDER BY updated_at ASC
-     LIMIT 1`,
-    warehouseSc.params,
-  )
-  const [[{ logisticsPrintFailures }]] = await pool.query(
-    `SELECT COUNT(*) AS logisticsPrintFailures
-     FROM print_jobs j
-     WHERE (j.ref_type = 'waybill' OR j.job_type = 'waybill')
-       AND (
-         (j.status = 3 AND IFNULL(j.error_message, '') <> 'no printer available')
-         OR (j.status IN (0,1) AND TIMESTAMPDIFF(MINUTE, j.updated_at, NOW()) >= ?)
-         OR (j.status = 3 AND IFNULL(j.error_message, '') = 'no printer available')
-       )${printSc.sql}`,
-    [printTimeoutMinutes, ...printSc.params],
-  )
-  // 审批待办（2026-08-22 功能）：按当前用户待审批数（userId 为空时跳过，如 scheduler 全局扫描）
-  let pendingApprovals = 0
-  if (userId != null) {
-    const approvalEngine = require('../../engine/approvalEngine')
-    pendingApprovals = await approvalEngine.countPendingTasks(pool, { userId: Number(userId) })
-  }
+       INNER JOIN product_items p ON p.id = c.product_id AND p.batch_managed = 1
+       WHERE c.status = 1 AND c.deleted_at IS NULL
+         AND c.exp_date IS NOT NULL
+         AND c.exp_date BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL ? DAY)${cSc.sql}`,
+      [EXPIRY_WINDOW_DAYS, ...cSc.params],
+    ),
+    queryStaleCount(cSc, STALE_DAYS, useCache),
+    pool.query(`SELECT COUNT(*) AS unpaidPayable FROM payment_records WHERE type=1 AND status IN (1,2)`),
+    pool.query(`SELECT COUNT(*) AS unpaidReceivable FROM payment_records WHERE type=2 AND status IN (1,2)`),
+    pool.query(`SELECT COUNT(*) AS pendingTransfer FROM transfer_orders WHERE status IN (1,2) AND deleted_at IS NULL${trSc.sql}`, trSc.params),
+    pool.query(`SELECT COUNT(*) AS overduePayable FROM payment_records WHERE type=1 AND status IN (1,2) AND due_date IS NOT NULL AND due_date < CURDATE()`),
+    pool.query(`SELECT COUNT(*) AS overdueReceivable FROM payment_records WHERE type=2 AND status IN (1,2) AND due_date IS NOT NULL AND due_date < CURDATE()`),
+    pool.query(`SELECT COUNT(*) AS pendingInbound FROM inbound_tasks WHERE status IN (1,2,3) AND deleted_at IS NULL${inSc.sql}`, inSc.params),
+    pool.query(`SELECT COUNT(*) AS failedPrintJobs FROM print_jobs WHERE status = 3${warehouseSc.sql}`, warehouseSc.params),
+    pool.query(
+      `SELECT COUNT(*) AS inboundPrintFailures
+       FROM print_jobs j
+       WHERE j.ref_type = 'inventory_container'
+         AND ${printFailureCond}${printSc.sql}`,
+      [printTimeoutMinutes, ...printSc.params],
+    ),
+    pool.query(
+      `SELECT c.inbound_task_id AS taskId
+       FROM print_jobs j
+       INNER JOIN inventory_containers c ON c.id = j.ref_id AND j.ref_type = 'inventory_container'
+       WHERE c.inbound_task_id IS NOT NULL
+         AND ${printFailureCond}${printSc.sql}
+       ORDER BY j.updated_at DESC
+       LIMIT 1`,
+      [printTimeoutMinutes, ...printSc.params],
+    ),
+    pool.query(
+      `SELECT COUNT(*) AS overdueInboundPutaway
+       FROM inventory_containers
+       WHERE deleted_at IS NULL
+         AND status = ?
+         AND inbound_task_id IS NOT NULL
+         AND (${putawayTimeoutCond})${warehouseSc.sql}`,
+      [CONTAINER_STATUS.PENDING_PUTAWAY, putawayTimeoutHours, ...warehouseSc.params],
+    ),
+    pool.query(
+      `SELECT inbound_task_id AS taskId
+       FROM inventory_containers
+       WHERE deleted_at IS NULL
+         AND status = ?
+         AND inbound_task_id IS NOT NULL
+         AND (${putawayTimeoutCond})${warehouseSc.sql}
+       ORDER BY created_at ASC
+       LIMIT 1`,
+      [CONTAINER_STATUS.PENDING_PUTAWAY, putawayTimeoutHours, ...warehouseSc.params],
+    ),
+    pool.query(
+      `SELECT COUNT(*) AS outboundPrintFailures
+       FROM print_jobs j
+       INNER JOIN packages p ON p.id = j.ref_id AND j.ref_type = 'package'
+       WHERE ${printFailureCond}${printSc.sql}`,
+      [printTimeoutMinutes, ...printSc.params],
+    ),
+    pool.query(
+      `SELECT pw.id AS waveId, pw.wave_no AS waveNo, wt.task_no AS taskNo
+       FROM print_jobs j
+       INNER JOIN packages p ON p.id = j.ref_id AND j.ref_type = 'package'
+       INNER JOIN warehouse_tasks wt ON wt.id = p.warehouse_task_id
+       LEFT JOIN picking_wave_tasks pwt ON pwt.task_id = wt.id
+       LEFT JOIN picking_waves pw ON pw.id = pwt.wave_id
+       WHERE ${printFailureCond}${printSc.sql}
+       ORDER BY j.updated_at DESC
+       LIMIT 1`,
+      [printTimeoutMinutes, ...printSc.params],
+    ),
+    pool.query(
+      `SELECT COUNT(*) AS staleWavePicking
+       FROM picking_waves
+       WHERE status = 2
+         AND created_at < DATE_SUB(NOW(), INTERVAL 8 HOUR)${warehouseSc.sql}`,
+      warehouseSc.params,
+    ),
+    pool.query(
+      `SELECT id AS waveId, wave_no AS waveNo
+       FROM picking_waves
+       WHERE status = 2
+         AND created_at < DATE_SUB(NOW(), INTERVAL 8 HOUR)${warehouseSc.sql}
+       ORDER BY created_at ASC
+       LIMIT 1`,
+      warehouseSc.params,
+    ),
+    pool.query(
+      `SELECT COUNT(*) AS staleWaveSorting
+       FROM picking_waves
+       WHERE status = 3
+         AND updated_at < DATE_SUB(NOW(), INTERVAL 4 HOUR)${warehouseSc.sql}`,
+      warehouseSc.params,
+    ),
+    pool.query(
+      `SELECT id AS waveId, wave_no AS waveNo
+       FROM picking_waves
+       WHERE status = 3
+         AND updated_at < DATE_SUB(NOW(), INTERVAL 4 HOUR)${warehouseSc.sql}
+       ORDER BY updated_at ASC
+       LIMIT 1`,
+      warehouseSc.params,
+    ),
+    pool.query(
+      `SELECT COUNT(*) AS logisticsPrintFailures
+       FROM print_jobs j
+       WHERE (j.ref_type = 'waybill' OR j.job_type = 'waybill')
+         AND ${printFailureCond}${printSc.sql}`,
+      [printTimeoutMinutes, ...printSc.params],
+    ),
+    userId != null
+      ? require('../../engine/approvalEngine').countPendingTasks(pool, { userId: Number(userId) })
+      : Promise.resolve(0),
+  ])
   const items = []
   const seen = new Set()
   if (pendingApprovals > 0) pushNotification(items, seen, { code: 'PENDING_APPROVAL', category: 'approval', priority: 5, type: 'warning', icon: '✅', text: `${pendingApprovals} 条审批待处理`, path: '/approvals' })
@@ -256,7 +257,7 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null) {
 
   items.sort((a, b) => (a.priority ?? 100) - (b.priority ?? 100))
 
-  return {
+  const result = {
     total: items.length,
     items,
     counts: {
@@ -281,6 +282,11 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null) {
       healthAnomalies: 0, // 保留旧响应字段；巡检功能已取消，不再查询或发提醒。
     },
   }
+  if (useCache) {
+    if (notifCache.size > 200) notifCache.clear()
+    notifCache.set(cacheKey, { value: result, at: Date.now() })
+  }
+  return result
 }
 
 module.exports = {

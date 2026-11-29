@@ -4,6 +4,7 @@
  */
 import { useEffect, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
+import { getRecentOriginProbe } from '@/config/api'
 import { checkErpApiHealth, getStoredApiOrigin } from '@/lib/apiOrigin'
 import { isElectronRuntime } from '@/lib/platform'
 import { Button } from '@/components/ui/button'
@@ -12,7 +13,11 @@ type Phase = 'ok' | 'checking' | 'fail'
 
 function initialPhase(): Phase {
   if (!isElectronRuntime() || import.meta.env.DEV) return 'ok'
-  return getStoredApiOrigin() ? 'checking' : 'fail'
+  const origin = getStoredApiOrigin()
+  if (!origin) return 'fail'
+  const recent = getRecentOriginProbe(origin)
+  if (recent === true) return 'ok'
+  return 'checking'
 }
 
 export default function ErpDesktopConnectionGate({ children }: { children: React.ReactNode }) {
@@ -28,6 +33,10 @@ export default function ErpDesktopConnectionGate({ children }: { children: React
     void (async () => {
       if (!origin) {
         if (!cancelled) setPhase('fail')
+        return
+      }
+      if (tick === 0 && getRecentOriginProbe(origin) === true) {
+        if (!cancelled) setPhase('ok')
         return
       }
       if (!cancelled) setPhase('checking')

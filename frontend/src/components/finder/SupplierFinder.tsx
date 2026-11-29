@@ -60,7 +60,7 @@ export function SupplierFinder({ open, onClose, onConfirm, context: suppliedCont
     return () => clearTimeout(debounceRef.current)
   }, [open])
 
-  const { data, isFetching, isError, error, refetch } = useSuppliers({ pageSize: 500, keyword: searchText }, context ? { ...context, enabled: open && context.enabled } : undefined)
+  const { data, isFetching, isError, error, refetch } = useSuppliers({ pageSize: 500, keyword: searchText }, context ? { ...context, enabled: open && context.enabled } : undefined, open)
   function current() {
     if (compact && (!latest.current.open || delivery.current.closed)) return false
     if (compact && latest.current.context) {

@@ -6,6 +6,7 @@
 - `graphRepeatSaleOrder` 读取客户画像 `lastOrder.items` 时使用 `Number(it.qty ?? it.quantity)` 并按当前仓库范围校验复用 `lastOrder.warehouseId`。
 - `/api/assistant/chat-stream` 每 15s 发送 `: ping\n\n` SSE 心跳并监听 `req.on('close')` 清理定时器，避免弱网或中间反代空闲断流。
 - `pdaSession.js` 对 `last_seen_at` 展示字段按 `(sessionId, deviceId)` 做 30s 内存节流并并行更新两张表，不改变设备停用、会话吊销或换仓即时拒绝规则。
+- **Wave 2 数据库与查询防抖（2026-11-30）**：`fulfillment.worker.js` 先无锁读快照比对履约事项差异，无变化直接跳过不加主表 `FOR UPDATE` 行锁；`notifications.service.js` 并行发查并改写 `DATE_SUB` 走索引、非测试环境加 30s 响应缓存与 5m 呆滞库存缓存；`scheduler.js` 的 `stock-drift-check` 前置校验 Webhook 与当日去重；`inventory.service.getAvailabilityByProducts` 子查询补 `AND product_id IN (?)`；`purchase.service.findAll` 改两段式批量聚合；`sale.service.findById` 明细聚合下推 `WHERE order_id = ?`；`warehouse-tasks.query.js` 限定本任务包裹 ID 查打印记录；`dashboard.service.getSummary` 三次库存扫描合并为一次；`reports.query.js` 对账去冗余 COUNT 且 `type=2` 跳过 `inbound_tasks` 关联、待办低于进价收敛近 90 天；`search.service.js` 限制并发至 4 路防连接池打满；`opLogger.js` 无需写 `document_operation_events` 时省去独立事务包装；`errorHandler.js` 将 MySQL 死锁/锁超时映射为 409/503 重试提示。
 
 ## 小满续办、库存和 Flow 回执
 

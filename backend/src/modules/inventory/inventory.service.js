@@ -117,12 +117,12 @@ async function getAvailabilityByProducts({ productIds, scopeWarehouseIds = null,
      LEFT JOIN (
        SELECT product_id, warehouse_id, SUM(remaining_qty) AS quantity
        FROM inventory_containers
-       WHERE status = 1 AND deleted_at IS NULL
+       WHERE status = 1 AND deleted_at IS NULL AND product_id IN (?)
        GROUP BY product_id, warehouse_id
      ) c ON c.product_id = p.id AND c.warehouse_id = w.id
      LEFT JOIN inventory_stock s ON s.product_id = p.id AND s.warehouse_id = w.id
      WHERE p.id IN (?) AND w.deleted_at IS NULL ${scope.sql}`,
-    [productIds, ...scope.params],
+    [productIds, productIds, ...scope.params],
   )
 
   // 销售占库预览：把「已提交采购单预计到货量」算进可用（ATP）。默认 false ⇒ 其它场景不引入。

@@ -118,18 +118,40 @@ function hasSameOriginPackagedDefault(): boolean {
     typeof window !== 'undefined' && ERP_PRODUCTION_ORIGIN === window.location.origin
 }
 
+const HEALTH_PROBE_TIMEOUT_MS = 5000
+
+function fetchWithTimeout(url: string, init: RequestInit, timeoutMs = HEALTH_PROBE_TIMEOUT_MS): Promise<Response> {
+  if (typeof AbortController === 'undefined') return fetch(url, init)
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  return fetch(url, { ...init, signal: controller.signal }).finally(() => clearTimeout(timer))
+}
+
+let lastOriginProbe: { origin: string; ok: boolean; at: number } | null = null
+
+export function getRecentOriginProbe(origin: string, maxAgeMs = 10_000): boolean | null {
+  const o = normalizeApiBase(origin)
+  if (!o || !lastOriginProbe || lastOriginProbe.origin !== o) return null
+  if (Date.now() - lastOriginProbe.at > maxAgeMs) return null
+  return lastOriginProbe.ok
+}
+
 export function probeErpApiOrigin(origin: string): Promise<boolean> {
   const o = normalizeApiBase(origin)
   if (!o) return Promise.resolve(false)
   return (async () => {
+    let ok = false
     try {
-      const res = await fetch(`${o}/api/health`, { method: 'GET', cache: 'no-store' })
-      if (!res.ok) return false
-      const j = (await res.json()) as HealthPayload
-      return isHealthyApiPayload(j)
+      const res = await fetchWithTimeout(`${o}/api/health`, { method: 'GET', cache: 'no-store' })
+      if (res.ok) {
+        const j = (await res.json()) as HealthPayload
+        ok = isHealthyApiPayload(j)
+      }
     } catch {
-      return false
+      ok = false
     }
+    lastOriginProbe = { origin: o, ok, at: Date.now() }
+    return ok
   })()
 }
 
@@ -139,7 +161,7 @@ export function probeRelativeErpApi(): Promise<boolean> {
   if (isFileProtocol()) return Promise.resolve(false)
   return (async () => {
     try {
-      const res = await fetch(`${window.location.origin}/api/health`, {
+      const res = await fetchWithTimeout(`${window.location.origin}/api/health`, {
         method: 'GET',
         cache: 'no-store',
       })

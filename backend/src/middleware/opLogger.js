@@ -123,22 +123,29 @@ function opLogger(req, res, next) {
   const finalize = (body, send) => {
     const operation = resolveOperation(req.method, requestPath, res.statusCode, body)
     const statusCode = res.statusCode
+    const needsEventInsert = Boolean(operation && req.documentChangeHandled !== true)
     ;(async () => {
+      if (!needsEventInsert) {
+        // 无需写入 document_operation_events 时省去 getConnection + BEGIN/COMMIT 事务开销
+        await pool.query(
+          'UPDATE operation_logs SET user_id=?,user_name=?,status_code=?,document_change_handled=? WHERE id=?',
+          [userId(), userName(), statusCode, req.documentChangeHandled === true ? 1 : null, logged.insertId],
+        )
+        return
+      }
       const conn = await pool.getConnection()
       try {
         await conn.beginTransaction()
         await conn.query('UPDATE operation_logs SET user_id=?,user_name=?,status_code=?,document_change_handled=? WHERE id=?',
           [userId(), userName(), statusCode, req.documentChangeHandled === true ? 1 : null, logged.insertId])
-        if (operation && req.documentChangeHandled !== true) {
-          // 仅保存明确的操作说明，不复制请求体或认证、付款等字段。
-          const reason = typeof req.body?.reason === 'string' ? req.body.reason.slice(0, 500) : null
-          await conn.query(
-            `INSERT INTO document_operation_events
-             (document_type,document_id,operation_log_id,title,description,created_by,created_by_name)
-             VALUES (?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE operation_log_id=VALUES(operation_log_id)`,
-            [operation.type, operation.id, logged.insertId, operation.title, reason, userId(), actor()?.realName || userName()],
-          )
-        }
+        // 仅保存明确的操作说明，不复制请求体或认证、付款等字段。
+        const reason = typeof req.body?.reason === 'string' ? req.body.reason.slice(0, 500) : null
+        await conn.query(
+          `INSERT INTO document_operation_events
+           (document_type,document_id,operation_log_id,title,description,created_by,created_by_name)
+           VALUES (?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE operation_log_id=VALUES(operation_log_id)`,
+          [operation.type, operation.id, logged.insertId, operation.title, reason, userId(), actor()?.realName || userName()],
+        )
         await conn.commit()
       } catch (error) {
         await conn.rollback()
