@@ -83,15 +83,15 @@ export default function DataTable<T extends object>({
     const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(entries => {
       const updates: [HTMLElement, boolean][] = entries.map(({ target }) => {
         const el = target as HTMLElement
-        return [el, el.scrollWidth > el.clientWidth + 1]
+        const width = el.clientWidth
+        return [el, width > 0 && el.scrollWidth > width]
       })
       for (const [el, overflow] of updates) {
-        if (overflow) el.setAttribute('tabindex', '0')
-        else el.removeAttribute('tabindex')
+        if (overflow && el.tabIndex !== 0) el.tabIndex = 0
+        else if (!overflow && el.hasAttribute('tabindex')) el.removeAttribute('tabindex')
       }
     })
     let measured = new Set<HTMLElement>()
-    let frame = 0
     const measureCells = () => {
       const cells = new Set(table.querySelectorAll<HTMLElement>(':scope > tbody > tr > td > [data-table-cell-scroll]'))
       for (const cell of measured) {
@@ -103,29 +103,22 @@ export default function DataTable<T extends object>({
       const nextStates: [HTMLElement, boolean][] = []
       for (const cell of cells) {
         if (!measured.has(cell)) resize?.observe(cell)
-        nextStates.push([cell, cell.scrollWidth > cell.clientWidth + 1])
+        const width = cell.clientWidth
+        nextStates.push([cell, width > 0 && cell.scrollWidth > width])
       }
       for (const [cell, overflow] of nextStates) {
-        if (overflow) cell.setAttribute('tabindex', '0')
-        else cell.removeAttribute('tabindex')
+        if (overflow && cell.tabIndex !== 0) cell.tabIndex = 0
+        else if (!overflow && cell.hasAttribute('tabindex')) cell.removeAttribute('tabindex')
       }
       measured = cells
     }
-    const scheduleMeasure = () => {
-      if (frame) return
-      frame = window.requestAnimationFrame(() => {
-        frame = 0
-        measureCells()
-      })
-    }
     measureCells()
-    // 虚拟行挂载与内容换字会改变溢出，合并到下一帧统一测量避免重排风暴。
-    const content = new MutationObserver(scheduleMeasure)
+    // MutationObserver 自身已将同微任务内的 DOM 变更合批为一次回调，配合读写分离避免重排风暴。
+    const content = new MutationObserver(measureCells)
     content.observe(table, {
       subtree: true, childList: true, characterData: true, attributeFilter: ['data-table-cell-scroll'],
     })
     return () => {
-      if (frame) window.cancelAnimationFrame(frame)
       content.disconnect()
       resize?.disconnect()
       for (const cell of measured) cell.removeAttribute('tabindex')
