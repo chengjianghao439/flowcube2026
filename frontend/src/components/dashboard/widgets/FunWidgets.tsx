@@ -5,6 +5,7 @@ import {
   Droplet, StickyNote, CheckCircle2, Circle, Gauge,
 } from 'lucide-react'
 import { WidgetShell } from '../WidgetShell'
+import { useSectionActive } from '@/components/layout/SectionVisibilityContext'
 import { Input } from '@/components/ui/input'
 import { DatePicker } from '@/components/shared/DatePicker'
 import { cn } from '@/lib/utils'
@@ -142,11 +143,17 @@ export function WoodenFish() {
 
 // ── 下班倒计时（到点撒花）· sm ───────────────────────────────────────────────
 export function OffWorkCountdown() {
+  const active = useSectionActive()
   const [off, setOff] = useState(() => localStorage.getItem('dash-offwork') || '18:00')
   const [editing, setEditing] = useState(false)
   const [now, setNow] = useState(() => new Date())
   const [celebrate, setCelebrate] = useState(false)
-  useEffect(() => { const t = window.setInterval(() => setNow(new Date()), 1000); return () => window.clearInterval(t) }, [])
+  useEffect(() => {
+    if (!active) return
+    setNow(new Date())
+    const t = window.setInterval(() => setNow(new Date()), 1000)
+    return () => window.clearInterval(t)
+  }, [active])
 
   const day = now.getDay()
   const isWeekend = day === 0 || day === 6
@@ -414,10 +421,16 @@ export function DailyQuote() {
 
 // ── 摸鱼倒计时（距周末 / 发薪日）· sm ────────────────────────────────────────
 export function SlackingCountdown() {
+  const active = useSectionActive()
   const [payday, setPayday] = useState(() => Number(localStorage.getItem('dash-payday') || 15))
   const [editing, setEditing] = useState(false)
   const [now, setNow] = useState(() => new Date())
-  useEffect(() => { const t = window.setInterval(() => setNow(new Date()), 60000); return () => window.clearInterval(t) }, [])
+  useEffect(() => {
+    if (!active) return
+    setNow(new Date())
+    const t = window.setInterval(() => setNow(new Date()), 60000)
+    return () => window.clearInterval(t)
+  }, [active])
 
   const day = now.getDay()
   const isWeekend = day === 0 || day === 6

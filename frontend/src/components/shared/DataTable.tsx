@@ -4,6 +4,7 @@ import { VirtualTableBody, VIRTUAL_TABLE_THRESHOLD } from './VirtualTableBody'
 import { Inbox } from 'lucide-react'
 import { TableTextPreview } from './TableTextPreview'
 import { TableColumnHeader } from './TableColumnHeader'
+import { useSectionActive } from '@/components/layout/SectionVisibilityContext'
 import type { TableColumn } from '@/types'
 
 interface DataTableProps<T extends object> {
@@ -47,13 +48,6 @@ interface DataTableProps<T extends object> {
 
 const scrollCellClass = 'overflow-x-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring'
 
-function updateCellScrollTabStop(cell: HTMLElement) {
-  const width = cell.clientWidth
-  const overflow = width > 0 && cell.scrollWidth > width
-  if (overflow && cell.tabIndex !== 0) cell.tabIndex = 0
-  if (!overflow && cell.hasAttribute('tabindex')) cell.removeAttribute('tabindex')
-}
-
 export default function DataTable<T extends object>({
   columns, data, loading = false, virtualized = false, preserveFocus = false, retainFocusedRow = false,
   rowKey = 'id' as keyof T, emptyText = '暂无数据', emptyState,
@@ -81,12 +75,21 @@ export default function DataTable<T extends object>({
     return () => observer.disconnect()
   }, [scrollLabel, tableRef, percentMinWidth, tableWidth])
 
+  const sectionActive = useSectionActive()
   const hasScrollableCells = orderedColumns.some(col => col.noWrap || isAction(String(col.key), col.title))
   useEffect(() => {
     const table = tableRef.current
-    if (!table || !hasScrollableCells) return
+    if (!table || !hasScrollableCells || !sectionActive) return
     const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(entries => {
-      entries.forEach(({ target }) => updateCellScrollTabStop(target as HTMLElement))
+      const updates: [HTMLElement, boolean][] = entries.map(({ target }) => {
+        const el = target as HTMLElement
+        const width = el.clientWidth
+        return [el, width > 0 && el.scrollWidth > width]
+      })
+      for (const [el, overflow] of updates) {
+        if (overflow && el.tabIndex !== 0) el.tabIndex = 0
+        else if (!overflow && el.hasAttribute('tabindex')) el.removeAttribute('tabindex')
+      }
     })
     let measured = new Set<HTMLElement>()
     const measureCells = () => {
@@ -96,14 +99,21 @@ export default function DataTable<T extends object>({
         resize?.unobserve(cell)
         cell.removeAttribute('tabindex')
       }
+      // 读写分离：先批量读取 scrollWidth/clientWidth，再统一写 tabindex，避免每格强制回流
+      const nextStates: [HTMLElement, boolean][] = []
       for (const cell of cells) {
         if (!measured.has(cell)) resize?.observe(cell)
-        updateCellScrollTabStop(cell)
+        const width = cell.clientWidth
+        nextStates.push([cell, width > 0 && cell.scrollWidth > width])
+      }
+      for (const [cell, overflow] of nextStates) {
+        if (overflow && cell.tabIndex !== 0) cell.tabIndex = 0
+        else if (!overflow && cell.hasAttribute('tabindex')) cell.removeAttribute('tabindex')
       }
       measured = cells
     }
     measureCells()
-    // 虚拟行挂载与内容换字会改变溢出，即使容器尺寸未变也重新测量。
+    // MutationObserver 自身已将同微任务内的 DOM 变更合批为一次回调，配合读写分离避免重排风暴。
     const content = new MutationObserver(measureCells)
     content.observe(table, {
       subtree: true, childList: true, characterData: true, attributeFilter: ['data-table-cell-scroll'],
@@ -113,7 +123,7 @@ export default function DataTable<T extends object>({
       resize?.disconnect()
       for (const cell of measured) cell.removeAttribute('tabindex')
     }
-  }, [hasScrollableCells, tableRef])
+  }, [hasScrollableCells, sectionActive, tableRef])
 
   const enabledIds = useMemo(() => data.filter(row => !selectableCheck || selectableCheck(row))
     .map(row => Number((row as Record<string, unknown>)[String(rowKey)])), [data, rowKey, selectableCheck])

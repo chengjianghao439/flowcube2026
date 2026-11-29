@@ -55,6 +55,8 @@ let refCount = 0
 function startHeartbeat() {
   if (heartbeatTimer) return
   heartbeatTimer = setInterval(async () => {
+    // 页面切后台或 PDA 息屏时暂停心跳，切回前台由 visibilitychange 立刻补探
+    if (typeof document !== 'undefined' && document.hidden) return
     // navigator.onLine 在部分环境不可靠（浏览器 dev + 代理/VPN、开发者工具、macOS 网络切换
     // 都可能让它长期为 false 而实际后端可达）。因此 onLine=false 时不直接判离线，
     // 仍做一次真实探测：后端可达就保持 online，只有探测也失败才报 offline。
@@ -74,6 +76,13 @@ function startHeartbeat() {
       setGlobal(ok ? 'online' : 'offline')
     })
     window.addEventListener('offline', () => setGlobal('offline'))
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', async () => {
+        if (document.hidden || refCount <= 0) return
+        const ok = await probe()
+        setGlobal(ok ? 'online' : 'offline')
+      })
+    }
     eventHandlersBound = true
   }
 }

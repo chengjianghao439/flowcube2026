@@ -13,6 +13,7 @@ interface XiaomanPetState {
   dismissedBySource: Record<string, string[]>
   seenBySource: Record<string, string[]>
   panelOpen: boolean
+  pendingTaskId: string | null
   setSourceAlerts: (params: {
     sourceKey: string
     orderType: 'sale' | 'purchase'
@@ -25,6 +26,8 @@ interface XiaomanPetState {
   dismissAllAlerts: () => void
   setPanelOpen: (open: boolean) => void
   togglePanel: () => void
+  setPendingTaskId: (taskId: string | null) => void
+  consumePendingTaskId: () => string | null
 }
 
 export const useXiaomanPetStore = create<XiaomanPetState>((set, get) => ({
@@ -35,6 +38,7 @@ export const useXiaomanPetStore = create<XiaomanPetState>((set, get) => ({
   dismissedBySource: {},
   seenBySource: {},
   panelOpen: false,
+  pendingTaskId: null,
 
   setSourceAlerts: ({ sourceKey, orderType, partyId, alerts }) => {
     const state = get()
@@ -111,4 +115,10 @@ export const useXiaomanPetStore = create<XiaomanPetState>((set, get) => ({
 
   setPanelOpen: (open) => set({ panelOpen: open }),
   togglePanel: () => set(s => ({ panelOpen: !s.panelOpen })),
+  setPendingTaskId: (taskId) => set({ pendingTaskId: taskId }),
+  consumePendingTaskId: () => {
+    const id = get().pendingTaskId
+    if (id) set({ pendingTaskId: null })
+    return id
+  },
 }))

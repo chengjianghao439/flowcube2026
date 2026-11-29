@@ -175,7 +175,9 @@ async function fixture(amount='4.0000',gross='100.0000',options={}) {
     }
     if(sql.startsWith('INSERT INTO acct_voucher_entries')){
       const keys=['voucher_id','line_no','account_id','account_code','account_name','direction','amount','summary','aux_type','aux_id','aux_name']
-      state.acct_voucher_entries.push({id:601+state.acct_voucher_entries.length,...Object.fromEntries(keys.map((k,i)=>[k,args[i]]))});return [{affectedRows:1}]
+      const batch=Array.isArray(args[0])?args[0]:[args]
+      for(const row of batch)state.acct_voucher_entries.push({id:601+state.acct_voucher_entries.length,...Object.fromEntries(keys.map((k,i)=>[k,row[i]]))})
+      return [{affectedRows:batch.length}]
     }
     if(sql==='UPDATE supplier_refund_orders SET voucher_id=?,voucher_generate_error=? WHERE id=? AND status=3'){
       assert.equal(args.length,3)

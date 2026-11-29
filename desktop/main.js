@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, ipcMain, dialog, safeStorage } = require('electron')
+const { app, BrowserWindow, Menu, ipcMain, dialog, safeStorage, screen } = require('electron')
 const os = require('os')
 const path = require('path')
 const fs = require('fs')
@@ -158,17 +158,26 @@ const PACKAGED_UPDATE_CHECK_DELAY_MS = Math.min(
   30_000,
   Math.max(800, Number(process.env.FLOWCUBE_UPDATE_CHECK_DELAY_MS) || 1800),
 )
+const PACKAGED_UPDATE_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000 // 每 4 小时定期复查新版本
 
-/** 安装包仅触发一次自动更新检查（IPC 优先，避免引导写入 localStorage 晚于主进程定时器） */
+/** 安装包触发自动更新检查：启动后首次检查 + 每 4 小时定期复查 */
 let packagedUpdateCheckStarted = false
+let packagedUpdateTimer = null
 function triggerPackagedUpdateCheck(win) {
   if (!supportsWindowsUpdate(app) || packagedUpdateCheckStarted) return
   packagedUpdateCheckStarted = true
-  setTimeout(() => {
-    checkAppUpdate(app, win).catch((err) => {
+  const runCheck = () => {
+    const target = mainWindow && !mainWindow.isDestroyed() ? mainWindow : win
+    if (!target || target.isDestroyed()) return
+    checkAppUpdate(app, target).catch((err) => {
       log.error('[FlowCube] 自动更新检查失败:', err)
     })
-  }, PACKAGED_UPDATE_CHECK_DELAY_MS)
+  }
+  setTimeout(runCheck, PACKAGED_UPDATE_CHECK_DELAY_MS)
+  if (typeof setInterval === 'function') {
+    packagedUpdateTimer = setInterval(runCheck, PACKAGED_UPDATE_CHECK_INTERVAL_MS)
+    if (typeof packagedUpdateTimer.unref === 'function') packagedUpdateTimer.unref()
+  }
 }
 
 onRenderer('flowcube:api-origin-ready', (event) => {
@@ -267,10 +276,60 @@ handleRenderer('flowcube:print-zpl', async (event, opts) => {
   }
 })
 
+function getWindowStatePath() {
+  return path.join(app.getPath('userData'), 'window-state.json')
+}
+
+function loadWindowState() {
+  const defaults = { width: 1280, height: 800, isMaximized: false }
+  try {
+    const raw = fs.readFileSync(getWindowStatePath(), 'utf8')
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object') return defaults
+    const width = Number.isFinite(parsed.width) ? Math.max(960, Math.round(parsed.width)) : defaults.width
+    const height = Number.isFinite(parsed.height) ? Math.max(640, Math.round(parsed.height)) : defaults.height
+    const isMaximized = parsed.isMaximized === true
+    if (Number.isFinite(parsed.x) && Number.isFinite(parsed.y)) {
+      const candidate = { x: Math.round(parsed.x), y: Math.round(parsed.y), width, height }
+      const workArea = screen.getDisplayMatching(candidate).workArea
+      const clampedW = Math.min(width, workArea.width)
+      const clampedH = Math.min(height, workArea.height)
+      const clampedX = Math.max(workArea.x, Math.min(candidate.x, workArea.x + workArea.width - clampedW))
+      const clampedY = Math.max(workArea.y, Math.min(candidate.y, workArea.y + workArea.height - clampedH))
+      return { x: clampedX, y: clampedY, width: clampedW, height: clampedH, isMaximized }
+    }
+    return { width, height, isMaximized }
+  } catch {
+    return defaults
+  }
+}
+
+function saveWindowState(win) {
+  if (!win || win.isDestroyed() || win.isMinimized()) return
+  try {
+    const isMaximized = win.isMaximized()
+    const bounds = isMaximized ? win.getNormalBounds() : win.getBounds()
+    const payload = {
+      x: bounds.x,
+      y: bounds.y,
+      width: Math.max(960, bounds.width),
+      height: Math.max(640, bounds.height),
+      isMaximized,
+    }
+    fs.writeFileSync(getWindowStatePath(), JSON.stringify(payload), 'utf8')
+  } catch (e) {
+    log.warn('[FlowCube] 保存窗口状态失败:', e?.message || e)
+  }
+}
+
 function createWindow() {
+  const savedState = loadWindowState()
   const win = new BrowserWindow({
-    width: 1280,
-    height: 800,
+    width: savedState.width,
+    height: savedState.height,
+    ...(Number.isFinite(savedState.x) && Number.isFinite(savedState.y)
+      ? { x: savedState.x, y: savedState.y }
+      : {}),
     minWidth: 960,
     minHeight: 640,
     show: false,
@@ -286,7 +345,25 @@ function createWindow() {
     },
   })
 
+  let saveBoundsTimer = null
+  const scheduleSaveWindowState = () => {
+    if (saveBoundsTimer) clearTimeout(saveBoundsTimer)
+    saveBoundsTimer = setTimeout(() => {
+      saveBoundsTimer = null
+      saveWindowState(win)
+    }, 400)
+  }
+  win.on('resize', scheduleSaveWindowState)
+  win.on('move', scheduleSaveWindowState)
+  win.on('maximize', () => saveWindowState(win))
+  win.on('unmaximize', () => saveWindowState(win))
+
   win.on('close', (e) => {
+    if (saveBoundsTimer) {
+      clearTimeout(saveBoundsTimer)
+      saveBoundsTimer = null
+    }
+    saveWindowState(win)
     if (closeAllowed.has(win)) return
     e.preventDefault()
     void (async () => {
@@ -314,6 +391,7 @@ function createWindow() {
   })
 
   win.once('ready-to-show', () => {
+    if (savedState.isMaximized) win.maximize()
     win.show()
   })
 

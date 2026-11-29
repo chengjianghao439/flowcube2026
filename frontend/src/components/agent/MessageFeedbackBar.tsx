@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Check, ThumbsDown, ThumbsUp } from 'lucide-react'
+import { Check, Copy, ThumbsDown, ThumbsUp } from 'lucide-react'
 import { submitAssistantFeedbackApi, type AssistantFeedbackIssueType } from '@/api/assistant'
 import { Button } from '@/components/ui/button'
 import { toast } from '@/lib/toast'
@@ -27,7 +27,18 @@ export default function MessageFeedbackBar({
   replyText: string
 }) {
   const [submitted, setSubmitted] = useState<'up' | 'down' | null>(null)
+  const [copied, setCopied] = useState(false)
   const [formOpen, setFormOpen] = useState(false)
+
+  async function handleCopy() {
+    try {
+      await navigator.clipboard.writeText(replyText)
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1800)
+    } catch {
+      toast.error('当前浏览器不支持自动复制，请手动选中复制')
+    }
+  }
   const [issueType, setIssueType] = useState<AssistantFeedbackIssueType>('wrong_intent')
   const [note, setNote] = useState('')
   const [createPersonal, setCreatePersonal] = useState(true)
@@ -80,9 +91,20 @@ export default function MessageFeedbackBar({
 
   if (submitted) {
     return (
-      <div className="mt-1.5 inline-flex items-center gap-1 text-[11px] text-slate-400">
-        <Check className="h-3 w-3 text-emerald-600" />
-        {submitted === 'up' ? '已记录有帮助' : '已提交纠错反馈'}
+      <div className="mt-1.5 inline-flex items-center gap-2 text-[11px] text-slate-400">
+        <button
+          type="button"
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-slate-100 hover:text-slate-700"
+          aria-label="复制这条回复"
+          onClick={() => void handleCopy()}
+        >
+          {copied ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+          {copied ? '已复制' : '复制'}
+        </button>
+        <span className="inline-flex items-center gap-1">
+          <Check className="h-3 w-3 text-emerald-600" />
+          {submitted === 'up' ? '已记录有帮助' : '已提交纠错反馈'}
+        </span>
       </div>
     )
   }
@@ -90,6 +112,15 @@ export default function MessageFeedbackBar({
   return (
     <div className="mt-1.5">
       <div className="flex items-center gap-2 text-[11px] text-slate-400">
+        <button
+          type="button"
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-slate-100 hover:text-slate-700"
+          aria-label="复制这条回复"
+          onClick={() => void handleCopy()}
+        >
+          {copied ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+          {copied ? '已复制' : '复制'}
+        </button>
         <button
           type="button"
           className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-slate-100 hover:text-slate-700"

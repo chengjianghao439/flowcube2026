@@ -73,29 +73,32 @@ async function findById(id, scopeWarehouseIds = null) {
     totalItems: Number(packageItemAgg?.[0]?.total_items || 0),
   }
 
-  const [printRows] = await pool.query(
-    `SELECT
-        j.id AS job_id,
-        j.status,
-        j.updated_at,
-        j.error_message,
-        pr.code AS printer_code,
-        pr.name AS printer_name
-     FROM packages p
-     LEFT JOIN (
-       SELECT j1.*
-       FROM print_jobs j1
-       INNER JOIN (
-         SELECT ref_id, MAX(id) AS max_id
-         FROM print_jobs
-         WHERE ref_type = 'package'
-         GROUP BY ref_id
-       ) latest ON latest.max_id = j1.id
-     ) j ON j.ref_id = p.id AND j.ref_type = 'package'
-     LEFT JOIN printers pr ON pr.id = j.printer_id
-     WHERE p.warehouse_task_id = ?`,
-    [id],
-  )
+  const packageIds = packageRows.map(row => Number(row.id)).filter(Boolean)
+  const [printRows] = packageIds.length
+    ? await pool.query(
+        `SELECT
+            j.id AS job_id,
+            j.status,
+            j.updated_at,
+            j.error_message,
+            pr.code AS printer_code,
+            pr.name AS printer_name
+         FROM packages p
+         LEFT JOIN (
+           SELECT j1.*
+           FROM print_jobs j1
+           INNER JOIN (
+             SELECT ref_id, MAX(id) AS max_id
+             FROM print_jobs
+             WHERE ref_type = 'package' AND ref_id IN (?)
+             GROUP BY ref_id
+           ) latest ON latest.max_id = j1.id
+         ) j ON j.ref_id = p.id AND j.ref_type = 'package'
+         LEFT JOIN printers pr ON pr.id = j.printer_id
+         WHERE p.warehouse_task_id = ?`,
+        [packageIds, id],
+      )
+    : [[]]
   task.printSummary = buildPackagePrintSummary(printRows, packageRows.length, {
     timeoutMinutes: inboundThresholds.printTimeoutMinutes,
   })

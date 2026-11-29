@@ -596,6 +596,7 @@ async function fetchRoleWorkbenchRows({ thresholds, scopeWarehouseIds = null, ba
        INNER JOIN product_items p ON p.id = soi.product_id
        WHERE o.deleted_at IS NULL
          AND o.status != 5
+         AND o.created_at >= DATE_SUB(NOW(), INTERVAL 90 DAY)
          AND p.cost_price IS NOT NULL
          AND p.cost_price > 0
          AND soi.unit_price < p.cost_price${oWh.sql}`,
@@ -614,6 +615,7 @@ async function fetchRoleWorkbenchRows({ thresholds, scopeWarehouseIds = null, ba
        INNER JOIN product_items p ON p.id = soi.product_id
        WHERE o.deleted_at IS NULL
          AND o.status != 5
+         AND o.created_at >= DATE_SUB(NOW(), INTERVAL 90 DAY)
          AND p.cost_price IS NOT NULL
          AND p.cost_price > 0
          AND soi.unit_price < p.cost_price${oWh.sql}
@@ -693,7 +695,24 @@ async function fetchReconciliationRows({ type = 1, startDate = null, endDate = n
     [...todayParams, ...params], conn,
   )
 
-  const countRow = await fetchOne(`SELECT COUNT(*) AS total FROM payment_records pr ${where}`, params, conn)
+  const countRow = { total: Number(summaryRow?.totalRecords || 0) }
+  const includeInboundJoin = typeNum === 1
+  const receiptColsSql = includeInboundJoin
+    ? `lt.id AS receipt_task_id,
+       lt.task_no AS receipt_task_no,
+       CASE WHEN pr.type = 1 AND lt.id IS NOT NULL THEN CONCAT('/inbound-tasks/', lt.id) ELSE NULL END AS receipt_path`
+    : `NULL AS receipt_task_id,
+       NULL AS receipt_task_no,
+       NULL AS receipt_path`
+  const inboundJoinSql = includeInboundJoin
+    ? `LEFT JOIN (
+       SELECT purchase_order_id, MAX(id) AS task_id
+       FROM inbound_tasks
+       WHERE deleted_at IS NULL AND purchase_order_id IS NOT NULL
+       GROUP BY purchase_order_id
+     ) task_map ON pr.type = 1 AND task_map.purchase_order_id = pr.order_id
+     LEFT JOIN inbound_tasks lt ON lt.id = task_map.task_id`
+    : ''
 
   const rows = await fetchMany(
     `SELECT
@@ -729,9 +748,7 @@ async function fetchReconciliationRows({ type = 1, startDate = null, endDate = n
          WHEN pr.type = 2 AND so.id IS NOT NULL THEN CONCAT('/sale/', so.id)
          ELSE NULL
        END AS source_path,
-       lt.id AS receipt_task_id,
-       lt.task_no AS receipt_task_no,
-       CASE WHEN pr.type = 1 AND lt.id IS NOT NULL THEN CONCAT('/inbound-tasks/', lt.id) ELSE NULL END AS receipt_path
+       ${receiptColsSql}
      FROM payment_records pr
      LEFT JOIN purchase_orders po
        ON pr.type = 1
@@ -741,13 +758,7 @@ async function fetchReconciliationRows({ type = 1, startDate = null, endDate = n
        ON pr.type = 2
       AND so.id = pr.order_id
       AND so.deleted_at IS NULL
-     LEFT JOIN (
-       SELECT purchase_order_id, MAX(id) AS task_id
-       FROM inbound_tasks
-       WHERE deleted_at IS NULL AND purchase_order_id IS NOT NULL
-       GROUP BY purchase_order_id
-     ) task_map ON pr.type = 1 AND task_map.purchase_order_id = pr.order_id
-     LEFT JOIN inbound_tasks lt ON lt.id = task_map.task_id
+     ${inboundJoinSql}
      ${where}
      ORDER BY
        CASE WHEN pr.status IN (1, 2) THEN 0 ELSE 1 END ASC,

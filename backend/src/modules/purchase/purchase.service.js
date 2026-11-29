@@ -124,45 +124,62 @@ async function findAll({ page=1, pageSize=20, keyword='', status=null, productId
     whereExtra += scope.sql
     params.push(...scope.params)
   }
-  const [rows] = await pool.query(
-    `SELECT ${PO_COLUMNS},
-       COALESCE((
-         SELECT SUM(poi.quantity) FROM purchase_order_items poi WHERE poi.order_id=po.id
-       ), 0) AS total_ordered_qty,
-       COALESCE((SELECT SUM(${EFFECTIVE_ASSIGNED_QTY_SQL})
-         FROM inbound_task_items iti JOIN inbound_tasks it ON it.id=iti.task_id
-         WHERE iti.purchase_order_id=po.id AND it.deleted_at IS NULL AND it.status<>5),0) AS total_assigned_qty,
-       COALESCE((SELECT SUM(iti.putaway_qty)
-         FROM inbound_task_items iti JOIN inbound_tasks it ON it.id=iti.task_id
-         WHERE iti.purchase_order_id=po.id AND it.deleted_at IS NULL AND it.status<>5),0) AS total_putaway_qty,
-       COALESCE((
-         SELECT SUM(iti.received_qty)
+  const [[pageRows], [[{ total }]]] = await Promise.all([
+    pool.query(
+      `SELECT ${PO_COLUMNS}
+       FROM purchase_orders po
+       WHERE po.deleted_at IS NULL ${whereExtra}
+       ORDER BY po.created_at DESC, po.id DESC LIMIT ? OFFSET ?`,
+      [...params, ps, offset],
+    ),
+    pool.query(
+      `SELECT COUNT(*) AS total FROM purchase_orders po
+       WHERE po.deleted_at IS NULL ${whereExtra}`,
+      params,
+    ),
+  ])
+
+  const pageIds = pageRows.map(r => Number(r.id)).filter(Boolean)
+  const orderedMap = new Map()
+  const inboundMap = new Map()
+  if (pageIds.length) {
+    const [[orderedRows], [inboundRows]] = await Promise.all([
+      pool.query(
+        'SELECT order_id, COALESCE(SUM(quantity), 0) AS total_ordered_qty FROM purchase_order_items WHERE order_id IN (?) GROUP BY order_id',
+        [pageIds],
+      ),
+      pool.query(
+        `SELECT
+           iti.purchase_order_id AS order_id,
+           COALESCE(SUM(${EFFECTIVE_ASSIGNED_QTY_SQL}), 0) AS total_assigned_qty,
+           COALESCE(SUM(iti.putaway_qty), 0) AS total_putaway_qty,
+           COALESCE(SUM(iti.received_qty), 0) AS total_received_qty,
+           COUNT(DISTINCT CASE WHEN it.audit_status <> 1 THEN it.id END) AS pending_inbound_count,
+           COALESCE(SUM(CASE WHEN it.audit_status = 1 THEN iti.putaway_qty ELSE 0 END), 0) AS putaway_received_qty
          FROM inbound_task_items iti
          JOIN inbound_tasks it ON it.id = iti.task_id
-         WHERE iti.purchase_order_id = po.id AND it.deleted_at IS NULL AND it.status<>5
-       ), 0) AS total_received_qty,
-       (
-         SELECT COUNT(DISTINCT it.id)
-         FROM inbound_task_items iti
-         JOIN inbound_tasks it ON it.id = iti.task_id
-         WHERE iti.purchase_order_id = po.id AND it.deleted_at IS NULL AND it.status <> 5 AND it.audit_status <> 1
-       ) AS pending_inbound_count,
-       COALESCE((
-         SELECT SUM(iti.putaway_qty)
-         FROM inbound_task_items iti
-         JOIN inbound_tasks it ON it.id = iti.task_id
-         WHERE iti.purchase_order_id = po.id AND it.deleted_at IS NULL AND it.status <> 5 AND it.audit_status = 1
-       ), 0) AS putaway_received_qty
-     FROM purchase_orders po
-     WHERE po.deleted_at IS NULL ${whereExtra}
-     ORDER BY po.created_at DESC, po.id DESC LIMIT ? OFFSET ?`,
-    [...params, ps, offset],
-  )
-  const [[{ total }]] = await pool.query(
-    `SELECT COUNT(*) AS total FROM purchase_orders po
-     WHERE po.deleted_at IS NULL ${whereExtra}`,
-    params,
-  )
+         WHERE iti.purchase_order_id IN (?) AND it.deleted_at IS NULL AND it.status <> 5
+         GROUP BY iti.purchase_order_id`,
+        [pageIds],
+      ),
+    ])
+    for (const r of orderedRows) orderedMap.set(Number(r.order_id), r.total_ordered_qty)
+    for (const r of inboundRows) inboundMap.set(Number(r.order_id), r)
+  }
+
+  const rows = pageRows.map(r => {
+    const oid = Number(r.id)
+    const inb = inboundMap.get(oid)
+    return {
+      ...r,
+      total_ordered_qty: orderedMap.get(oid) ?? 0,
+      total_assigned_qty: inb?.total_assigned_qty ?? 0,
+      total_putaway_qty: inb?.total_putaway_qty ?? 0,
+      total_received_qty: inb?.total_received_qty ?? 0,
+      pending_inbound_count: inb?.pending_inbound_count ?? 0,
+      putaway_received_qty: inb?.putaway_received_qty ?? 0,
+    }
+  })
   return { list: rows.map(fmtOrder), pagination: { page, pageSize: ps, total } }
 }
 
@@ -236,10 +253,15 @@ async function createWithinTransaction(conn, { supplierId, supplierName, warehou
     [orderNo,supplierId,supplierName,warehouseId,warehouseName,expectedDate||null,total,remark||null,operator.userId,operator.realName]
   )
   const orderId = r.insertId
-  for(const item of folded) {
+  if (folded.length) {
+    const itemRows = folded.map(item => [
+      orderId, item.productId, item.productCode, item.productName, item.unit, item.entryUnit,
+      item.articleNumber || null, item.spec || null, item.color || null,
+      item.quantity, item.entryQty, item.conversionRate, item.unitPrice, item.amount, item.remark || null,
+    ])
     await conn.query(
-      `INSERT INTO purchase_order_items (order_id,product_id,product_code,product_name,unit,entry_unit,article_number,spec,color,quantity,entry_qty,conversion_rate,unit_price,amount,remark) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-      [orderId,item.productId,item.productCode,item.productName,item.unit,item.entryUnit,item.articleNumber||null,item.spec||null,item.color||null,item.quantity,item.entryQty,item.conversionRate,item.unitPrice,item.amount,item.remark||null]
+      `INSERT INTO purchase_order_items (order_id,product_id,product_code,product_name,unit,entry_unit,article_number,spec,color,quantity,entry_qty,conversion_rate,unit_price,amount,remark) VALUES ?`,
+      [itemRows],
     )
   }
   const [cashRows]=await conn.query('SELECT id,product_id,unit,quantity,unit_price,amount FROM purchase_order_items WHERE order_id=? ORDER BY id',[orderId])
@@ -303,10 +325,15 @@ async function update(id, { supplierId, supplierName, warehouseId, warehouseName
       [supplierId,supplierName,warehouseId,warehouseName,expectedDate||null,total,remark||null,id]
     )
     await conn.query('DELETE FROM purchase_order_items WHERE order_id=?', [id])
-    for(const item of folded) {
+    if (folded.length) {
+      const itemRows = folded.map(item => [
+        id, item.productId, item.productCode, item.productName, item.unit, item.entryUnit,
+        item.articleNumber || null, item.spec || null, item.color || null,
+        item.quantity, item.entryQty, item.conversionRate, item.unitPrice, item.amount, item.remark || null,
+      ])
       await conn.query(
-        `INSERT INTO purchase_order_items (order_id,product_id,product_code,product_name,unit,entry_unit,article_number,spec,color,quantity,entry_qty,conversion_rate,unit_price,amount,remark) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        [id,item.productId,item.productCode,item.productName,item.unit,item.entryUnit,item.articleNumber||null,item.spec||null,item.color||null,item.quantity,item.entryQty,item.conversionRate,item.unitPrice,item.amount,item.remark||null]
+        `INSERT INTO purchase_order_items (order_id,product_id,product_code,product_name,unit,entry_unit,article_number,spec,color,quantity,entry_qty,conversion_rate,unit_price,amount,remark) VALUES ?`,
+        [itemRows],
       )
     }
     const [cashRows]=await conn.query('SELECT id,product_id,unit,quantity,unit_price,amount FROM purchase_order_items WHERE order_id=? ORDER BY id',[id])

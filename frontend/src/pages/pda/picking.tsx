@@ -163,7 +163,8 @@ export default function PdaPickingPage() {
   const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['pda-my-tasks'],
     queryFn: () => getMyTasksApi().then(r => r ?? []),
-    refetchInterval: 30_000,
+    // 按当前视图按需轮询，避免 sku 视图同时跑两路 30s 并发轮询
+    refetchInterval: viewMode === 'order' ? 30_000 : false,
     // 重进列表（keep-alive 下组件仍在挂载）必须立刻取一次最新状态，
     // 否则会出现「商品列表还显示已完成任务、订单列表已经没有」的自相矛盾
     //（2026-09-17 验收 ISSUE-001 / ISSUE-017）。

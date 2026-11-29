@@ -2,6 +2,58 @@ import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { ChevronDown } from 'lucide-react'
 import { useSectionActive } from '@/components/layout/SectionVisibilityContext'
 
+// 共享单例观察器与全局事件派发：避免 200+ 表格单元格各自挂载独立 ResizeObserver / window.resize / fonts 监听
+const sharedResizeCallbacks = new Map<Element, (width: number) => void>()
+let sharedResizeObserver: ResizeObserver | null = null
+let sharedResizeObserverCtor: typeof ResizeObserver | null = null
+const globalRefreshListeners = new Set<() => void>()
+let globalEventsBound = false
+let globalRefreshFrame = 0
+
+function notifyGlobalRefresh() {
+  if (globalRefreshFrame) return
+  globalRefreshFrame = window.requestAnimationFrame(() => {
+    globalRefreshFrame = 0
+    globalRefreshListeners.forEach(fn => fn())
+  })
+}
+
+function getSharedResizeObserver(): ResizeObserver | null {
+  if (typeof ResizeObserver === 'undefined') return null
+  if (!sharedResizeObserver || sharedResizeObserverCtor !== ResizeObserver) {
+    sharedResizeObserver?.disconnect()
+    sharedResizeObserverCtor = ResizeObserver
+    sharedResizeObserver = new ResizeObserver(entries => {
+      if (Array.isArray(entries) && entries.length > 0) {
+        for (const entry of entries) {
+          sharedResizeCallbacks.get(entry.target)?.(entry.contentRect?.width ?? 0)
+        }
+      } else {
+        sharedResizeCallbacks.forEach(fn => fn(0))
+      }
+    })
+  }
+  return sharedResizeObserver
+}
+
+function subscribeGlobalRefresh(fn: () => void) {
+  globalRefreshListeners.add(fn)
+  if (!globalEventsBound && typeof window !== 'undefined') {
+    window.addEventListener('resize', notifyGlobalRefresh)
+    document.fonts?.addEventListener('loadingdone', notifyGlobalRefresh)
+    globalEventsBound = true
+  }
+  return () => {
+    globalRefreshListeners.delete(fn)
+    if (globalRefreshListeners.size === 0 && globalEventsBound && typeof window !== 'undefined') {
+      window.removeEventListener('resize', notifyGlobalRefresh)
+      document.fonts?.removeEventListener('loadingdone', notifyGlobalRefresh)
+      globalEventsBound = false
+      if (globalRefreshFrame) { window.cancelAnimationFrame(globalRefreshFrame); globalRefreshFrame = 0 }
+    }
+  }
+}
+
 /** 只有实际被两行预览截断的辅助文字才提供展开操作。 */
 export function TableTextPreview({ title, value, children, previewLines = 2 }: { title: string; value: string; children: ReactNode; previewLines?: 1 | 2 }) {
   const wrapperRef = useRef<HTMLDivElement>(null)
@@ -36,19 +88,28 @@ export function TableTextPreview({ title, value, children, previewLines = 2 }: {
       if (!frame) frame = window.requestAnimationFrame(() => { frame = 0; measure() })
     }
     measure()
-    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(entries => {
-      const width = entries[0]?.contentRect.width ?? wrapper.clientWidth
-      if (width > 0 && Math.abs(width - measuredWidth) > 0.5) schedule()
-    })
-    observer?.observe(wrapper)
-    window.addEventListener('resize', schedule)
-    document.fonts?.ready.then(() => { if (!disposed) measure() })
-    document.fonts?.addEventListener('loadingdone', schedule)
+    const observer = getSharedResizeObserver()
+    if (observer) {
+      sharedResizeCallbacks.set(wrapper, (width) => {
+        const nextWidth = width || wrapper.clientWidth
+        if (nextWidth > 0 && Math.abs(nextWidth - measuredWidth) > 0.5) schedule()
+      })
+      observer.observe(wrapper)
+    }
+    const unsubscribeGlobal = subscribeGlobalRefresh(schedule)
+    document.fonts?.ready.then(() => { if (!disposed) schedule() })
     return () => {
       disposed = true
-      observer?.disconnect()
-      window.removeEventListener('resize', schedule)
-      document.fonts?.removeEventListener('loadingdone', schedule)
+      if (observer) {
+        sharedResizeCallbacks.delete(wrapper)
+        if (typeof observer.unobserve === 'function') observer.unobserve(wrapper)
+        if (sharedResizeCallbacks.size === 0 && sharedResizeObserver === observer) {
+          observer.disconnect()
+          sharedResizeObserver = null
+          sharedResizeObserverCtor = null
+        }
+      }
+      unsubscribeGlobal()
       if (frame) window.cancelAnimationFrame(frame)
     }
   }, [active, children, previewLines])

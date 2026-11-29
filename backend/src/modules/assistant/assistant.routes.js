@@ -1,5 +1,5 @@
 const { Router, json } = require('express')
-const { authMiddleware, requirePermission } = require('../../middleware/auth')
+const { authMiddleware, loadRolePermissions, requirePermission } = require('../../middleware/auth')
 const { PERMISSIONS } = require('../../constants/permissions')
 const { validateBodyBudget } = require('../../middleware/apiIngress')
 const { validatePositiveIntParam } = require('../../utils/route')
@@ -9,6 +9,9 @@ const ctrl = require('./assistant.controller')
 const router = Router()
 const checkId = validatePositiveIntParam('id', '记录编号')
 router.use(authMiddleware)
+// 小满运行时（assistant.service / agent）会透传并校验 req.user.permissions 为数组（含超管），
+// 因此显式保留每请求权限读取，不受 requirePermission 超管直通优化影响。
+router.use(loadRolePermissions)
 router.use(requirePermission(PERMISSIONS.ASSISTANT_USE))
 // 此模块在全局大正文解析前挂载：先当前身份/权限，再有界 JSON；不自建 CORS 或限流。
 router.use((req, _res, next) => {

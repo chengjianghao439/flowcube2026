@@ -1,7 +1,7 @@
 {
-  "version": "0.15.0",
-  "versionCode": 170,
+  "version": "0.15.1",
+  "versionCode": 171,
   "filename": "app-release.apk",
-  "releaseNote": "- 新增「商品与业务知识库」页面：依托现有商品分类树沉淀产品资料、业务规则与操作规范，支持在线新建、上传资料文件（PDF / Word / Excel / Markdown）及按商品分类批量导入；大分类知识自动向下覆盖子分类与归属商品。",
-  "publishedAt": "2026-11-28T21:20:28.171Z"
+  "releaseNote": "- 默认首页升级为「小满助手」，并全新重构官网多场景介绍页，登录后可直接与小满沟通查数、开单或核对业务。",
+  "publishedAt": "2026-11-29T18:41:02.077Z"
 }

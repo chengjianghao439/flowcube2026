@@ -302,11 +302,14 @@ async function graphInventory(store, client, actor, text, presetKeyword, options
   task.transition('DRY_RUNNING');
   const perWarehouse = [];
   try {
-    const stocks = await readStockRows(client, [hit.id], warehouses.length === 1
-      ? { warehouseId: warehouses[0].id } : { warehouseCount: warehouses.length });
-    for (const warehouse of warehouses) {
+    const [stocks, invResults] = await Promise.all([
+      readStockRows(client, [hit.id], warehouses.length === 1
+        ? { warehouseId: warehouses[0].id } : { warehouseCount: warehouses.length }),
+      Promise.all(warehouses.map(warehouse => run('inventory.query_by_product', client, { productId: hit.id, warehouseId: Number(warehouse.id) }, actor))),
+    ]);
+    warehouses.forEach((warehouse, idx) => {
       const wid = Number(warehouse.id);
-      const inv = await run('inventory.query_by_product', client, { productId: hit.id, warehouseId: wid }, actor);
+      const inv = invResults[idx];
       const stock = stocks.find(row => Number(row.warehouseId) === wid);
       perWarehouse.push({
         warehouseId: wid, warehouseName: warehouse.name,
@@ -320,7 +323,7 @@ async function graphInventory(store, client, actor, text, presetKeyword, options
         })),
         basis: inv.basis, asOf: inv.asOf,
       });
-    }
+    });
   } catch (error) {
     if (task.stockSale && (error.kind === 'unknown' || error.status >= 500)) return pauseStockRead(store, task);
     task.error = '库存取数失败，请稍后重查或到库存管理核对。';
@@ -381,9 +384,23 @@ export async function buildSalePreview(client, { customerHit, lines, warehouseId
   }
   const stocks = await readStockRows(client, resolved.map(row => row.hit.id), { warehouseId });
   const byProduct = new Map(stocks.filter(row => Number(row.warehouseId) === Number(warehouseId)).map(row => [Number(row.productId), row]));
+  // 并行拉取商品资料与客户定价（限并发 5），保持行序与校验报错顺序一致
+  const lineDetails = new Array(resolved.length);
+  let nextLine = 0;
+  await Promise.all(Array.from({ length: Math.min(5, resolved.length) }, async () => {
+    while (nextLine < resolved.length) {
+      const idx = nextLine++;
+      const { hit } = resolved[idx];
+      const [product, price] = await Promise.all([
+        client.get(`/api/products/${hit.id}`),
+        client.get(`/api/price-lists/customer-price?customerId=${customer.id}&productId=${hit.id}`),
+      ]);
+      lineDetails[idx] = { product, price };
+    }
+  }));
   const outLines = [];
   for (const [index, { line, hit }] of resolved.entries()) {
-    const product = await client.get(`/api/products/${hit.id}`);
+    const { product, price } = lineDetails[index];
     if (typeof product?.allowDecimalQty !== 'boolean') throw new Error(`无法核对商品「${hit.title}」当前数量规则，已停下请到商品页核对`);
     if (line.requestedUnit && product.unit !== line.requestedUnit) {
       throw Object.assign(new Error(`商品「${product.name || hit.title}」当前单位为「${product.unit}」，请按该单位说明数量。`),
@@ -391,7 +408,6 @@ export async function buildSalePreview(client, { customerHit, lines, warehouseId
     }
     const err = validateQty(line.qty, { label: `商品「${hit.title}」数量`, allowDecimal: product.allowDecimalQty });
     if (err) throw Object.assign(new Error(err.message), { code: err.code });
-    const price = await client.get(`/api/price-lists/customer-price?customerId=${customer.id}&productId=${hit.id}`);
     if (!price || price.salePrice == null) {
       throw Object.assign(new Error(`商品「${hit.title}」对该客户无定价，需人工填价，我不编价`), { code: 'NO_PRICE' });
     }
@@ -484,7 +500,13 @@ async function graphSaleDraft(store, client, actor, text, preset) {
       resolvedLines.push({ ...line, productHit });
     }
     if (stockCondition && Number(resolvedLines[0].productHit.id) !== stockCondition.productId) throw new Error('商品与刚才查库的对象不一致，请重新查询。');
-    warehouseId = stockCondition?.warehouseId ?? task.saleEditWarehouseId ?? await pickSaleWarehouse(client, actor, resolvedLines.map(l => Number(l.productHit.id)));
+    const preferredWh = Number(preset?.preferredWarehouseId);
+    const preferredWhAllowed = Number.isSafeInteger(preferredWh) && preferredWh > 0
+      && (!Array.isArray(actor?.warehouseIds) || actor.warehouseIds.map(Number).includes(preferredWh));
+    warehouseId = stockCondition?.warehouseId
+      ?? task.saleEditWarehouseId
+      ?? (preferredWhAllowed ? preferredWh : null)
+      ?? await pickSaleWarehouse(client, actor, resolvedLines.map(l => Number(l.productHit.id)));
   }
   catch (e) {
     if (e.allowCustomerCorrection) {
@@ -572,13 +594,15 @@ async function graphRepeatSaleOrder(store, client, actor, text, { customerKeywor
   }
   const lines = lastItems.map(it => ({
     productKeyword: it.productName,
-    qty: Number(it.quantity),
+    qty: Number(it.qty ?? it.quantity),
   }));
+  const lastWarehouseId = Number(profile?.lastOrder?.warehouseId);
   return graphSaleDraft(store, client, actor, text, {
     task: probeTask,
     customerKeyword: customerHit.title,
     lines,
     repeatFromOrderNo: profile.lastOrder.orderNo,
+    ...(Number.isSafeInteger(lastWarehouseId) && lastWarehouseId > 0 ? { preferredWarehouseId: lastWarehouseId } : {}),
     habits,
   });
 }
@@ -3901,6 +3925,8 @@ async function handleMessageUnlocked(store, client, actor, text, opts = {}) {
         if (planned?.reply) {
           return {
             task: null,
+            detachTask: true,
+            keepReferences: true,
             reply: planned.reply,
             result: {
               planner: true,
@@ -3936,7 +3962,7 @@ async function handleMessageUnlocked(store, client, actor, text, opts = {}) {
   if (canRunPlanner && !routing.graph && prefersDirectPlanner(t)) {
     try {
       const planned = await runAgentPlanner({ client, actor, text: t, history: opts.history, onProgress: opts.onProgress, ...(opts.modelCall ? { modelCall: opts.modelCall } : {}) });
-      if (planned?.reply) return { task: null, reply: planned.reply, result: { planner: true, factsCount: planned.facts?.length ?? 0 } };
+      if (planned?.reply) return { task: null, detachTask: true, keepReferences: true, reply: planned.reply, result: { planner: true, factsCount: planned.facts?.length ?? 0 } };
     } catch { /* 模型推理异常 → 回退确定性规则，不中断服务 */ }
   }
   if (routing.graph === 'A-inventory') {
@@ -3962,7 +3988,7 @@ async function handleMessageUnlocked(store, client, actor, text, opts = {}) {
       if (intent?.graph === 'none' && !routing.graph) {
         if (canRunPlanner) {
           const planned = await runAgentPlanner({ client, actor, text: t, history: opts.history, onProgress: opts.onProgress, ...(opts.modelCall ? { modelCall: opts.modelCall } : {}) });
-          if (planned?.reply) return { task: null, reply: planned.reply, result: { planner: true, factsCount: planned.facts?.length ?? 0 } };
+          if (planned?.reply) return { task: null, detachTask: true, keepReferences: true, reply: planned.reply, result: { planner: true, factsCount: planned.facts?.length ?? 0 } };
         }
         return refusal(t);
       }

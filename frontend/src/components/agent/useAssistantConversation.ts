@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useActiveWorkspaceTab } from '@/hooks/useActiveWorkspaceTab'
+import { useXiaomanPetStore } from '@/store/xiaomanPetStore'
 import {
   AssistantRequestError,
   cancelAssistantDraft,
@@ -9,7 +10,7 @@ import {
   requestAssistant,
   streamAssistantChat,
 } from '@/api/assistant'
-import type { AssistantMessage, AssistantResponse, AssistantTask } from './types'
+import type { AssistantCitation, AssistantMessage, AssistantResponse, AssistantTask } from './types'
 
 const pendingStates = ['PAUSED', 'DISAMBIGUATING', 'AWAITING_CONFIRM', 'CONFIRMED', 'EXECUTING', 'RESULT_UNKNOWN', 'VERIFYING', 'ESCALATED']
 const unfinished = (task: AssistantTask) => pendingStates.includes(task.state) ||
@@ -77,8 +78,10 @@ export function useAssistantConversation() {
       return await requestAssistant<T>(path, body, controller.signal)
     } finally { controllers.current.delete(controller) }
   }, [])
-  const append = useCallback((role: AssistantMessage['role'], text: string) => {
-    setMessages(items => [...items, { id: ++sequence.current, role, text }].slice(-200))
+  const append = useCallback((role: AssistantMessage['role'], text: string, citations?: AssistantCitation[]) => {
+    const id = ++sequence.current
+    setMessages(items => [...items, { id, role, text, ...(citations?.length ? { citations } : {}) }].slice(-200))
+    return id
   }, [])
   const restore = useCallback((task: AssistantTask) => {
     select(task.id); setRecoveryId(null); setError('')
@@ -115,16 +118,18 @@ export function useAssistantConversation() {
       const out = await request<{ tasks: AssistantTask[]; resumeAmbiguous?: boolean }>('/tasks')
       if (!mounted.current || loadId !== loadSequence.current) return
       let rows = Array.isArray(out.tasks) ? out.tasks.slice(0, 30) : []
+      const requestedTaskId = useXiaomanPetStore.getState().consumePendingTaskId()
+      const requestedTarget = requestedTaskId ? rows.find(task => task.id === requestedTaskId) : undefined
       const initial = !selectionTouched.current
       const pending = initial ? rows.filter(unfinished) : []
       const initialTarget = out.resumeAmbiguous ? undefined : pending.length === 1 ? pending[0] : pending.length === 0 ? rows[0] : undefined
-      const target = initial ? initialTarget
-        : rows.find(task => task.id === selectedIdRef.current)
+      const target = requestedTarget ?? (initial ? initialTarget
+        : rows.find(task => task.id === selectedIdRef.current))
       const checked = target ? await reviewSnapshot(target) : undefined
       if (!mounted.current || loadId !== loadSequence.current) return
       if (target) rows = checked ? rows.map(task => task.id === target.id ? checked : task) : rows.filter(task => task.id !== target.id)
       setTasks(rows)
-      if (initial && checked) {
+      if ((requestedTarget || initial) && checked) {
         restore(checked)
         selectionTouched.current = true
       } else if (checked?.reply && completedReview(target) && target?.reviewRequired && checked.id === selectedIdRef.current) {
@@ -168,14 +173,23 @@ export function useAssistantConversation() {
       })
       select(task.id)
     } else if (out.detachTask) select(null, out.keepReferences)
-    append('assistant', out.reply || out.error || '暂未取得结果，请查询原任务。')
+    const msgCitations = !task && Array.isArray(out.result?.citations)
+      ? (out.result.citations as AssistantCitation[])
+      : undefined
+    append('assistant', out.reply || out.error || '暂未取得结果，请查询原任务。', msgCitations)
     setRecoveryId(null); setConnected(true)
+  }
+  function stop() {
+    controllers.current.forEach(c => c.abort())
+    controllers.current.clear()
+    locked.current = false
+    if (mounted.current) { setBusy(false); setProgressStatus('') }
   }
   async function send(text: string, choiceId?: number | string) {
     const value = text.trim()
     if (!value || locked.current || loading) return
     locked.current = true; selectionTouched.current = true; setBusy(true); setProgressStatus('正在理解你的需求…'); setError(''); setInput('')
-    append('user', value)
+    const userMsgId = append('user', value)
     const controller = new AbortController()
     controllers.current.add(controller)
     try {
@@ -200,6 +214,8 @@ export function useAssistantConversation() {
     }
     catch (cause) {
       if (mounted.current && !(cause instanceof DOMException && cause.name === 'AbortError')) {
+        // 发送失败时撤回本轮未完成的用户气泡并保留输入框内容，重试不会产生两条重复气泡
+        setMessages(items => items.filter(item => item.id !== userMsgId))
         setInput(value)
         setError(cause instanceof AssistantRequestError ? cause.message : '连接失败，刚才的话已保留，可以再试一次。')
       }
@@ -398,5 +414,5 @@ export function useAssistantConversation() {
     selectionTouched.current = true; select(null); historyQuery.current = null; conversationId.current = null
     setMessages([]); setInput(''); setError(''); setRecoveryId(null)
   }
-  return { tasks, selected, messages, input, setInput, busy, progressStatus, exportingFormat, loading, error, historyError, identity, connected, recoveryId, send, confirm, resume, changeSaleDraft, cancelDraft, exportDraft, selectTask, deleteTask, clearCompletedTasks, newTask, loadTasks }
+  return { tasks, selected, messages, input, setInput, busy, progressStatus, exportingFormat, loading, error, historyError, identity, connected, recoveryId, send, stop, confirm, resume, changeSaleDraft, cancelDraft, exportDraft, selectTask, deleteTask, clearCompletedTasks, newTask, loadTasks }
 }

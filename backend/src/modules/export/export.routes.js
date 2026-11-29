@@ -51,5 +51,8 @@ router.get('/companies', requirePermission(PERMISSIONS.ACCOUNTING_LEDGER_VIEW), 
 router.get('/profit-analysis', requirePermission(PERMISSIONS.REPORT_VIEW), controller.exportProfitAnalysis)
 router.get('/purchase-price-trend', requirePermission(PERMISSIONS.REPORT_VIEW), controller.exportPurchasePriceTrend)
 router.get('/aging', requirePermission(PERMISSIONS.PAYMENT_VIEW), controller.exportAging)
+router.get('/products', requirePermission(PERMISSIONS.PRODUCT_VIEW), controller.exportProducts)
+router.get('/stockcheck', requirePermission(PERMISSIONS.STOCKCHECK_VIEW), controller.exportStockcheck)
+router.get('/warehouse-tasks', requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), controller.exportWarehouseTasks)
 
 module.exports = router

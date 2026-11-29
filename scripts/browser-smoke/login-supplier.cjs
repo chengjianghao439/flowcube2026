@@ -34,6 +34,7 @@ function login(code, expected) {
   const bindingCalls = loginCalls.slice(lastLogin + 1).filter(call => call.url === '/printer-bindings')
   assert.equal(bindingCalls.length, ['admin', 'warehouse', 'viewer'].includes(code) ? 1 : 0, `${code}打印绑定请求必须匹配查看权限`)
   const title = {
+    '/assistant': '小满',
     '/dashboard': '仪表盘',
     '/reports/role-workbench': '待办中心',
     '/payments/payable': '现结供应商账款',
@@ -69,8 +70,9 @@ async function main() {
       login(code, ['admin', 'preset_finance_specialist', 'preset_accountant'].includes(code) ? '/reports/role-workbench' : '/dashboard')
       capture('login-' + code)
     }
-    open('finance-default', '/login'); login('preset_finance_specialist', '/reports/role-workbench'); capture('finance-default-workbench')
-    open('accountant-default', '/login'); login('preset_accountant', '/reports/role-workbench'); capture('accountant-default-workbench')
+    open('admin-default', '/login'); login('admin', '/assistant'); capture('admin-default-assistant')
+    open('finance-default', '/login'); login('preset_finance_specialist', '/dashboard'); capture('finance-default-dashboard')
+    open('accountant-default', '/login'); login('preset_accountant', '/dashboard'); capture('accountant-default-dashboard')
     open('admin-switch', '/reports/role-workbench'); login('admin', '/reports/role-workbench')
     evaluate('window.__loginSupplierSwitchAccount()')
     login('sales', '/dashboard')

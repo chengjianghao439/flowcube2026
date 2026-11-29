@@ -4,13 +4,13 @@ import type { QueryParams } from '@/types'
 import type { ProductFinderReadContext } from './useProducts'
 
 const K = 'suppliers'
-export const useSuppliers = (p: QueryParams, context?: ProductFinderReadContext) => useQuery({
+export const useSuppliers = (p: QueryParams, context?: ProductFinderReadContext, enabled = true) => useQuery({
   queryKey: context ? [K, 'owned', ...context.key, p] : [K, p],
   queryFn: async query => {
     context?.assertCurrent()
     const data = context ? await getSuppliersApi(p, { ...context.config, signal: query.signal }) : await getSuppliersApi(p)
     context?.assertCurrent()
     return data
-  }, enabled: !context || context.enabled,
+  }, enabled: enabled && (!context || context.enabled),
 })
 export const useSuppliersActive = () => useQuery({ queryKey:[K,'active'], queryFn:getSuppliersActiveApi, staleTime:600000 })

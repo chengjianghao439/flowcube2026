@@ -310,6 +310,30 @@ export const TOOLS = {
     async run(c) { return c.get(`/api/approvals/pending`); },
   },
 
+  'logistics.track': {
+    level: 'L1', desc: '查询物流运单、快递单号与签收状态',
+    requires: 'logistics.view',
+    async run(c, { keyword, status, page = 1, pageSize = 20 } = {}) {
+      return c.get(`/api/logistics/?${q({ keyword, status, page, pageSize })}`);
+    },
+  },
+
+  'transfer.list': {
+    level: 'L1', desc: '查询仓库调拨单列表与在途状态',
+    requires: 'transfer.order.view',
+    async run(c, { keyword, status, warehouseId, page = 1, pageSize = 20 } = {}) {
+      return c.get(`/api/transfer/?${q({ keyword, status, warehouseId, page, pageSize })}`);
+    },
+  },
+
+  'stockcheck.list': {
+    level: 'L1', desc: '查询盘点单与盘点差异列表',
+    requires: 'stockcheck.view',
+    async run(c, { keyword, status, warehouseId, page = 1, pageSize = 20 } = {}) {
+      return c.get(`/api/stockcheck/?${q({ keyword, status, warehouseId, page, pageSize })}`);
+    },
+  },
+
   'dashboard.briefing': {
     level: 'L1', desc: '经营简报聚合：每段带口径与时点，取数失败段落标注不补位',
     requires: 'dashboard.view',

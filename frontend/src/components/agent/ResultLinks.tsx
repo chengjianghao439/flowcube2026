@@ -58,6 +58,12 @@ export default function ResultLinks({ task }: { task: AssistantTask }) {
     for (const order of (result.orders as Record<string, unknown>[]).slice(0, 5)) if (positiveId(order.orderId)) links.push({ path: `${base}/${order.orderId}`, label: `${prefix}${typeof order.orderNo === 'string' ? ` ${order.orderNo}` : ''}` })
   }
   if (['D-receipt', 'D-settle'].includes(task.graph) && positiveId(result.receiptId)) links.push({ path: '/payments/receivable', label: '查看客户往来' })
+  if (task.graph === 'A-inventory') links.push({ path: '/inventory', label: '打开库存管理' })
+  if (task.graph === 'C-replenishment') links.push({ path: '/reports/replenishment', label: '打开补货建议' })
+  if (task.graph === 'P-profile') {
+    const isSupplier = result.entityType === 'supplier' || result.kind === 'supplier'
+    links.push({ path: isSupplier ? '/suppliers' : '/customers', label: isSupplier ? '打开供应商列表' : '打开客户列表' })
+  }
   const visible = links.filter(link => { const permission = resolveRoutePermission(link.path); return permission && can(permission) })
   const visibleExports = readExports(result).filter(exp => !exp.permission || can(exp.permission as PermissionCode))
 

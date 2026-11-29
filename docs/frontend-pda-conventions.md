@@ -1,5 +1,15 @@
 # 前端与 PDA 约定
 
+## 2026-11-29 宣传首页重构与默认落地页
+
+- **默认登录落地**：无明确有权来源路径时，ERP 登录优先落地 `/assistant`（小满，校验 `assistant.use`），无权限回退 `/dashboard`（仪表盘），再沿既有注册顺位回落至首个有权页面或 `/no-access`。固定不可关闭首标签仍为 `/dashboard`，仪表盘保持原样。
+- **ERP 桌面壳层防外层滑动**：存在 `.desktop-shell-sample` 时，对 `html`/`body` 锁定 `overflow: hidden` 与 `overscroll-behavior: none`，外壳高度使用 `100vh` / `100dvh` 渐进回退，工作区滚动容器 `[data-workspace-scroll]` 补齐 `overscroll-contain`，小满桌宠浮层根容器补充 `overflow-hidden` 裁切贴边半隐溢出；官网、登录页与 PDA 不命中 `.desktop-shell-sample`，正常滚动不受影响。
+- **路由分包预加载与首屏拆包**：`frontend/src/router/routeRegistry.ts` 拆分 `componentLoaders` 并导出幂等的 `preloadRouteComponent`（加载失败时清理缓存以便重试）；`TopNav` 在一级入口与下拉菜单项 `onMouseEnter`/`onFocus` 时提前拉取对应页面分包，`AppLayout` 在非省流量模式下通过 `requestIdleCallback`（回退 `setTimeout`）对当前账号有权的高频页面（`/dashboard`、`/sale`、`/purchase`、`/inventory`）预热 JS 分包，不触发额外业务接口请求。`frontend/vite.config.ts` 将 `clsx`、`tailwind-merge`、`class-variance-authority` 显式归入 `vendor-core`，避免通用按钮与主入口意外依赖 432 KB 的 `vendor-charts`。
+- **小满桌宠草稿衔接与深链**：`XiaomanDesktopPet.tsx` 保存顶层 `preview` 与 `candidateKey`，草稿待确认时正常展示跳转按钮并透传 `pendingTaskId` 给 `/assistant` 完整页自动定位；复用 `MessageText` 保留 `[[菜单|/path]]` 站内跳转能力。
+- **关闭态选择器门控与桌面冷启探测（2026-11-30）**：`CustomerFinder` 与 `SupplierFinder` 强制按 `open` 门控查询，关闭态不再后台抢跑拉取全表；`credit-overrides` 搜前 10 张销售单启用 `summary: true` 避免全量串行分页；`probeErpApiOrigin`/`checkErpApiHealth` 统一加 5s 超时防弱网白屏，`ErpDesktopConnectionGate` 首次挂载复用刚成功的启动探测结果避免双次串行探测。
+- **小满工作台与套装巡检（2026-11-30）**：`CommercialEditor` 展开套装子件接入 `OrderXiaomanGuard` 实时巡检；小满工作台支持消息级知识引用 `citations`、一键停止生成、复制回复、发送失败撤回未发用户气泡并原地重试、合并重复加载态，窄屏保留习惯与权限入口；`ResultLinks`/`MessageText` 补齐库存、补货、客户/供应商、物流、调拨、盘点直达跳转。
+- **官网宣传首页重构**：`frontend/src/pages/landing/` 统一收敛至单一作用域样式表 `landing.css`（限定 `.official-site`，替换原三份层叠旧样式），以低饱和石墨深蓝首尾呼应 + 单一极序钢青蓝主强调 + 浅冷灰白中段为配色体系；首屏破界焦点呈现 6 大差异化岗位场景的「小满多场景展厅」（`XiaomanShowcase.tsx`，含模拟操作反馈、移动端滑动计数与三大护航机制），右侧附可交互贴边小满体验球（`LandingXiaomanPet.tsx`），下方衔接正式工作台实景舱（`ProductDemo.tsx`）与供货演进（`BusinessStory.tsx`）。公开版本与下载继续走 `/latest.json`、`/api/pda/version` 与 `/api/pda/download`，版本更新摘要继续由 `updates.ts` 驱动并受 `test:landing-updates` 守卫，`pages/landing-preview/` 保持同源同步。
+
 ## 桌面单据详情、表单与操作弹窗
 
 - 以销售订单表单（`frontend/src/pages/sale/form/index.tsx`）为单据页面基准。吸顶 `ActionBar` 显示单号、状态和当前操作。取消、作废、撤回等危险操作在按钮区最左侧成组，用描边和分隔线区分。普通操作居中，当前状态和权限允许的主动作在最右侧，顶栏按钮高 36px。
@@ -91,7 +101,7 @@ Web 部署支持上一代摘要资源，供旧浏览器标签继续懒加载。�
 
 ### 2026-10-26 小满工作区
 
-`/assistant` 为 KeepAlive 大页面，导航、工作区标签和标题统一为“小满”，不附加“助手”或“Agent”。页面沿既有仪表盘/报表查看权限准入，具体工具继续由服务端按当前身份、业务权限及仓库范围独立授权，不修改角色权限表。顶部原待办中心入口由小满替换；`/reports/role-workbench` 及旧别名、REPORT_VIEW 和原登录落地规则保留，通过仪表盘“待处理与关注”组件的“进入待办中心”继续办理。
+`/assistant` 为 KeepAlive 大页面，导航、工作区标签和标题统一为“小满”，不附加“助手”或“Agent”。页面受 `assistant.use` 权限控制，具体工具继续由服务端按当前身份、业务权限及仓库范围独立授权。顶部原待办中心入口由小满替换；登录默认落地优先进入 `/assistant`（小满），无 `assistant.use` 权限时回退 `/dashboard`（仪表盘），再按既有路由顺位回落至首个有权页面或 `/no-access`；固定首标签仍保留 `/dashboard`，`/reports/role-workbench` 及旧别名与 `REPORT_VIEW` 保留不变。
 
 大页面左侧显示当前用户最近30项可访问记录，右侧展示对话和当前唯一有效业务预览；进入原单沿工作区注册与权限校验，不覆盖其他标签/草稿。只有此页面采用全高布局，线程和记录各自滚动，输入区保留在页内底部，记录标题完整换行。正式构建保留入口，请求复用 ERP 当前服务器的 `/api/assistant`、登录和同服务器续期，兼容 Electron `file://`；不采用独立编译的 Agent URL 或本机专用代理，不内置管理员账号。服务器或登录会话切换即清除原对话，迟到401不向新服务器续期、不退出当前会话；网络错误不自动换服务器重放。确认结果未知只显示原任务查询入口，不能把传输状态0当成确定拒绝。生产是否已部署须另核，不以构建可用代替上线证据。
 
@@ -1535,3 +1545,9 @@ Android 在打开安装界面前核对下载包哈希（清单提供时）、包
 权限分配在读到对应角色的权限后开放编辑，暂时无法读取时保留已有草稿。保存期间继续勾选时，成功回包用刚提交的权限更新该角色的编辑基线，后续勾选继续作为未保存草稿。查询条件标签使用当前主题的强调底色和文字色。盘点提交先保存本次改动，用账号和盘点单绑定的请求键核对结果。套单行操作返回套单详情，商业改单中的折扣只读。打印模板仅在当前编辑画布处理快捷键，框选始末使用同一指针。退货详情隐藏期间暂停八秒刷新。
 
 退货、调拨、波次、会计期间、扫码与利润报表按目标页面权限展示跳转入口。打印列表、打印机关联及运费来源读取失败时提供原位重试。十二月的年度结转入口依据当年的结转需求展示。
+
+### 2026-11-30 渲染性能、PDA 省电与列表导出补齐（Wave 4）
+
+- **可见性感知与共享观察器**：`DataTable` 的可滚动单元格监听由 `useSectionActive()` 控启停并经 `requestAnimationFrame` 合批、`MutationObserver` 读写分离；`TableTextPreview` 复用模块级单一 `ResizeObserver` 与全局 rAF 节流的 `resize` / `fonts.loadingdone` 监听；仪表盘趣味小组件 `OffWorkCountdown` 与 `SlackingCountdown` 仅在当前 section 可见时运行计时器，重新激活时立即校正时间。
+- **PDA 息屏暂停与页面一致化**：`useNetworkStatus` 与 `usePdaTodoCounts` 监听 `visibilitychange`，后台暂停心跳与 30s 轮询、回到前台立即补探；`/pda/picking` 按当前视图（`sku` / `order`）启用单路轮询，`/pda/pack` 选任务页补齐 `PdaRefreshButton` 与 20s 轮询。
+- **字体资源瘦身与列表导出**：`frontend/src/styles/fonts.css` 与 `frontend/src/assets/fonts/` 移除无用的俄语/希腊语/越南语及纯韩语切片；商品管理页接入 `/export/products`、库存盘点页接入 `/export/stockcheck`。

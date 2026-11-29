@@ -67,7 +67,10 @@ async function searchGlobal(rawQuery, scopeWarehouseIds = null, options = {}) {
   }
   if (!keyword) return { data: [], nextCursors: {}, message: '请输入搜索词' }
   const entities = ENTITIES.filter(e => (!type || e.type === type) && user && (isAdmin || permissions.has(e.permission)))
-  const pages = await Promise.all(entities.map(async (ent) => {
+  const SEARCH_CONCURRENCY = 4
+  const pages = new Array(entities.length)
+  let nextIdx = 0
+  const searchOne = async (ent) => {
     const search = ent.type === 'product' ? productSearch(keyword) : null
     const conds = ['deleted_at IS NULL', search ? search.where : `(${ent.searchFields.map(f => `${f} LIKE ?`).join(' OR ')})`]
     const params = search ? [...search.whereParams] : ent.searchFields.map(() => `%${keyword}%`)
@@ -129,7 +132,15 @@ async function searchGlobal(rawQuery, scopeWarehouseIds = null, options = {}) {
         path: master ? ent.pathBase : `${ent.pathBase}${ent.type === 'expense' ? '?detailId=' : '/'}${Number(r.id)}`,
       })),
     }
-  }))
+  }
+  await Promise.all(
+    Array.from({ length: Math.min(SEARCH_CONCURRENCY, entities.length) }, async () => {
+      while (nextIdx < entities.length) {
+        const idx = nextIdx++
+        pages[idx] = await searchOne(entities[idx])
+      }
+    }),
+  )
   const data = pages.flatMap(p => p.items)
   return { data, nextCursors: Object.fromEntries(pages.map(p => [p.type, p.cursor])), message: data.length ? '搜索成功' : '未找到相关内容' }
 }

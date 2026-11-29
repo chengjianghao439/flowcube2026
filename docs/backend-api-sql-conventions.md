@@ -1,5 +1,14 @@
 # 后端 / API / 数据库规范
 
+## 2026-11-30 小满习惯契约、SSE 心跳与 PDA 心跳节流
+
+- `loadPromptContextForActor` 保留 `memoryItems`（供 Prompt 使用的文本摘要）的同时返回 `structuredMemories`（启用且未越仓的原始对象数组），`agent/src/habits-apply.js` 优先消费 `structuredMemories`，确保默认仓与客户/商品简称自动生效。
+- `graphRepeatSaleOrder` 读取客户画像 `lastOrder.items` 时使用 `Number(it.qty ?? it.quantity)` 并按当前仓库范围校验复用 `lastOrder.warehouseId`。
+- `/api/assistant/chat-stream` 每 15s 发送 `: ping\n\n` SSE 心跳并监听 `req.on('close')` 清理定时器，避免弱网或中间反代空闲断流。
+- `pdaSession.js` 对 `last_seen_at` 展示字段按 `(sessionId, deviceId)` 做 30s 内存节流并并行更新两张表，不改变设备停用、会话吊销或换仓即时拒绝规则。
+- **Wave 2 数据库与查询防抖（2026-11-30）**：`fulfillment.worker.js` 先无锁读快照比对履约事项差异，无变化直接跳过不加主表 `FOR UPDATE` 行锁；`notifications.service.js` 并行发查并改写 `DATE_SUB` 走索引、非测试环境加 30s 响应缓存与 5m 呆滞库存缓存；`scheduler.js` 的 `stock-drift-check` 前置校验 Webhook 与当日去重；`inventory.service.getAvailabilityByProducts` 子查询补 `AND product_id IN (?)`；`purchase.service.findAll` 改两段式批量聚合；`sale.service.findById` 明细聚合下推 `WHERE order_id = ?`；`warehouse-tasks.query.js` 限定本任务包裹 ID 查打印记录；`dashboard.service.getSummary` 三次库存扫描合并为一次；`reports.query.js` 对账去冗余 COUNT 且 `type=2` 跳过 `inbound_tasks` 关联、待办低于进价收敛近 90 天；`search.service.js` 限制并发至 4 路防连接池打满；`opLogger.js` 无需写 `document_operation_events` 时省去独立事务包装；`errorHandler.js` 将 MySQL 死锁/锁超时映射为 409/503 重试提示。
+- **Wave 3 小满并行化与能力扩展（2026-11-30）**：`reports.profile.js` 客户/供应商画像独立统计改为 `Promise.all` 并支持 `skipLastOrder`/`skipReturnSummary`；`order-check.service.js` 启用轻量画像 + 60s 主体缓存并在 `entity-notes` 变更时主动失效；`agent/src/planner.js` 与 `agent/src/agent.js` 并行化多工具/多仓查库/多行销售预览取价，规划器新增接入既有 7 个 L1 只读工具与 `logistics.track`、`transfer.list`、`stockcheck.list` 三个只读工具，并在规划器无任务回复中返回 `detachTask: true, keepReferences: true`。
+
 ## 小满续办、库存和 Flow 回执
 
 从聊天引用以前的任务时，先以当前员工和仓库范围调用 `assertTaskAccess`，再读取单号、批次、行仓及历史结果。权限变化后可由员工给出完整单号，以当前来源另查。交接卡刷新保留曾展示的来源权限、办理权限和仓库范围。规则和模型开销售草稿都用原话逐行核对商品、数量与明示单位，无法配对时请员工补充。
@@ -624,3 +633,9 @@ Excel 日期单元格将 mysql2 的北京时间业务时刻转换为 UTC 分量�
 ### PDA 改单确认回执
 
 拆箱与容器归还分别以 `warehouse.adjustment-void.<拆箱项ID>`、`warehouse.adjustment-return.<归还项ID>` 保存回执。两条确认路由先锁原销售单与作业明细，核当前仓库范围及设备仓，再开始资源幂等操作。业务推进和回执一起提交。归还的原键回放还核对实扫库位。结果查询按员工、原键及具体明细定位，在原任务仓复核范围。前端只允许员工以完整的原请求重试，切换明细或库位需核对原操作。
+
+### 2026-11-30 批量明细写入、商品导入完善与导出补齐（Wave 4）
+
+- **批量写入收敛**：`purchase.service.js`（新建与编辑明细）、`sale.service.js`（非套单改单明细）与 `voucher-engine.js`（`insertEntries`）的循环逐行插入统一收敛为判空后的 `VALUES ?` 批量写入。
+- **商品导入补齐**：`importBudget.js` 将 `products` 列上限由 10 扩至 13，`import.service.js` 的 `buildProductTemplate` / `importProducts` 向后兼容既有 10 列并新增可选列（`商品分类`、`供应商`、`条码`）；每行在独立事务内调用 `generateMasterCode` 生成编码/SKU/条码（含 `ER_DUP_ENTRY` 一次换号重试）并同步写入 `product_units` 基准单位。
+- **导出路由补齐**：`export.routes.js` 新增 `GET /export/products`（`product.view`）、`GET /export/stockcheck`（`stockcheck.view` + 仓库范围）与 `GET /export/warehouse-tasks`（`warehouse.task.view` + 仓库范围），复用各自模块 `findAll` 与 `collectExportRows`。回归见 `tests/wave4-desktop-and-batch.test.js`。

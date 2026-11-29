@@ -64,7 +64,7 @@ export function CustomerFinder({ open, onClose, onConfirm, readOwner, readGuard,
     return () => clearTimeout(debounceRef.current)
   }, [open])
 
-  const { data, isFetching, isError, error, refetch } = useCustomers({ pageSize: 500, keyword: searchText }, false, readOwner, readGuard ? current : undefined, readGuard ? abort.signal : undefined)
+  const { data, isFetching, isError, error, refetch } = useCustomers({ pageSize: 500, keyword: searchText }, false, readOwner, readGuard ? current : undefined, readGuard ? abort.signal : undefined, open)
 
   function handleKeywordChange(v: string) {
     if (readGuard && !current()) return

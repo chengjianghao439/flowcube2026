@@ -100,9 +100,12 @@ function startScheduler() {
   // 只保留「已作废且 7 天前」或「已过期且 7 天前」的，避免表随登录次数无界增长。
   // 保留 7 天兜底期：重放攻击的审计与排查需要近期作废记录（refresh 有效期 30 天）。
   startWorker('refresh-session-cleanup', async () => {
-    await pool.query(
-      'DELETE FROM refresh_token_sessions WHERE (revoked_at IS NOT NULL OR expires_at < NOW()) AND created_at < DATE_SUB(NOW(), INTERVAL 7 DAY)',
-    )
+    for (let batch = 0; batch < 4; batch++) {
+      const [res] = await pool.query(
+        'DELETE FROM refresh_token_sessions WHERE (revoked_at IS NOT NULL OR expires_at < NOW()) AND created_at < DATE_SUB(NOW(), INTERVAL 7 DAY) LIMIT 500',
+      )
+      if ((res?.affectedRows ?? 0) < 500) break
+    }
     await cleanupSessionFamilies()
   }, num('REFRESH_SESSION_CLEAN_INTERVAL_MS', 24 * 60 * 60 * 1000))
 
@@ -155,12 +158,13 @@ function startScheduler() {
   // 注意:巡检只报警不自动修——漂移是「机制失效」信号,自动改可能掩盖根因。
   let lastDriftAlertDate = ''
   startWorker('stock-drift-check', async () => {
+    if (!String(process.env.DINGTALK_ALERT_WEBHOOK || '').trim()) return
     const today = beijingTodayYmd()
+    if (lastDriftAlertDate === today) return
     const { findStockDrift } = require('./modules/inventory/inventory.service')
     const { list } = await findStockDrift({})
     const drifted = list.filter(r => r.drifted)
     if (!drifted.length) return
-    if (lastDriftAlertDate === today) return
     const totalDiffValue = Math.round(drifted.reduce((s, r) => s + r.diffValue, 0) * 100) / 100
     const top = drifted.slice(0, 5).map(r => `- ${r.productName}（仓 ${r.warehouseId}）缓存 ${r.cacheQty} / 容器 ${r.containerQty}，差 ${r.diffQty}`)
     const ok = await sendDingtalkAlert(

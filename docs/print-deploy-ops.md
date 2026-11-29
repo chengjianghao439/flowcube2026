@@ -24,6 +24,8 @@
 
 ## 现行业务与发布约束
 
+- **Nginx 反代长连接与压缩、MySQL 缓冲池与打印空转止血（2026-11-30）**：`docker/nginx.conf` 启用 `upstream backend_api`（`keepalive 32`）并在 `location /api/` 使用 HTTP/1.1 与 `proxy_set_header Connection ""`，同时在 `server` 块开启 `gzip`；为 `/api/assistant/chat-stream` 配置独立 SSE `location`（关闭 `proxy_buffering`/`proxy_cache`/`gzip`，`proxy_read_timeout 180s`），`docker/Caddyfile` 域名与 IP 站点均对 SSE 绕过压缩并设 `flush_interval -1`。`docker/mysql/my.cnf` 基于 3.5 GiB 生产内存设置 `innodb_buffer_pool_size = 768M` 与 `innodb_redo_log_capacity = 256M`（保持 `innodb_flush_log_at_trx_commit=1` 不变）。桌面打印客户端心跳（20s）与自适应领单（4s→8s→15s）解耦，后端 `claimClientJobs` 无待打任务时无锁快返 `[]`；过期打印任务与 refresh 会话清理改为 `LIMIT 500` 有界分批删除，迁移 `309_add_perf_indexes.sql` 幂等补齐 `print_jobs(status, updated_at)` 与 `operation_logs(path(100), status_code)` 索引。
+
 - **打印模板编辑器（2026-11-13）**：坐标、尺寸、字号、列宽、最小行高和页边距的连续录入按一次字段编辑记录撤销，按 Enter 或离开字段结束。输入期间画布按合法范围即时更新，删除、拖动等动作单独保留历史。A4 编辑器屏幕预览的商品编码优先在常规断点换行，连续长码可在列内折行并悬停核对全文。模板坐标、列宽、纸张尺寸和实际打印渲染仍沿原布局。实体出纸需现场验收。
 
 - **条码打印查询（2026-11-13）**：表格分别显示条码业务状态和最近打印任务状态。独立打印记录弹窗展示打开时的任务，轮询可更新同一任务回报。出现另一个最新任务时，先关闭再从该行重新打开。关闭回到原行入口，原行消失时回到查询按钮。这里能核对的是任务和客户端回报，实际出纸需要到现场核对。
@@ -343,3 +345,8 @@ HTTP 连接关闭还不能证明业务 Promise 已完成。路由装配完成后
 安装前先重取清单和摘要，启动时复核文件及上级目录的重解析点，并在只允许共享读取的文件句柄上再次计算 SHA-256。句柄持有至系统接受启动。当前 Windows 发布配置保留未签名策略。启用 Authenticode 的前置工作包括确定发布者证书及轮换重叠期，在受保护的 Windows 发布环境配置签名，验证安装器和卸载器签名及可信时间戳。先发布能识别签名的过渡版本，再要求可信链与预置发布者证书同时匹配，并用实际 Windows 普通账户验证 UAC、拒绝签名不符、取消和再次启动。
 
 Windows RAW 打印直接运行安装包 `app.asar.unpacked/lib/print-zpl-raw.ps1`。每份标签使用独立私有临时目录中的独占文件；Windows 依赖用户临时目录的 ACL。提交子进程超时为 30 秒，同时最多接收 8 个批次，按批逐份提交，失败后结合打印机队列核对实际结果。桌面入口使用独立 CSP 文档，禁用子框架导航和默认 Chromium 权限。
+
+### 2026-11-30 Windows 批打合入、窗口状态持久化与定期更新（Wave 4）
+
+- **Windows ZPL 多份单进程批打**：`desktop/lib/print-zpl-raw.ps1` 支持 `-Copies` 参数，在同一 PowerShell 进程内只编译一次 `Add-Type` P/Invoke 并在循环中提交全部份数；`desktop/lib/localPrint.js` 标记 `printZpl.supportsBatchCopies = os.platform() === 'win32'`，`desktop/lib/printBudget.js` 在此模式下单次传入全部 `copies`（非 Windows 与无标记回调保持逐份调用兼容）。物理出纸效果须在 Windows 真机验收。
+- **窗口状态记忆与定期查更新**：`desktop/main.js` 将窗口坐标、尺寸与最大化状态持久化至 `userData/window-state.json`，启动恢复时通过 `screen.getDisplayMatching` 钳制到可见工作区以防拔掉外接屏后窗口跑偏；安装包模式在首次延迟检查外追加每 4 小时定期复查更新（`.unref()` 不阻止退出）。回归见 `tests/wave4-desktop-and-batch.test.js`。

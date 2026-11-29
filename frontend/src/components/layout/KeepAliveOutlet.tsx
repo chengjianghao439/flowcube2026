@@ -79,7 +79,7 @@ function TabPanel({ tabKey, path, title, isActive }: TabPanelProps) {
         <div
           key={tabKey}
           style={{ display: isActive ? 'block' : 'none' }}
-          className={isConversation ? 'h-full overflow-hidden' : 'h-full overflow-y-auto'}
+          className={isConversation ? 'h-full overflow-hidden overscroll-none' : 'h-full overflow-y-auto overscroll-contain'}
           data-workspace-scroll
         >
           <div className={isConversation ? 'h-full p-4' : 'p-6'}>

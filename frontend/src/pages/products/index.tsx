@@ -212,6 +212,14 @@ export default function ProductsPage() {
       <PageHeader title="商品管理"
         description="维护商品资料、分类与数量规则。"  actions={
         <div className="flex gap-2 flex-wrap">
+          <Button variant="outline" onClick={()=>downloadExport('/export/products', {
+            ...(keyword && { keyword }),
+            ...(catFilter && { categoryId: String(catFilter) }),
+            ...(statusFilter && { isActive: statusFilter }),
+            ...(supplierId && { supplierId: String(supplierId) }),
+            ...(minPrice && { minPrice }),
+            ...(maxPrice && { maxPrice }),
+          }).catch(e=>toast.error((e as Error).message))}>导出商品</Button>
           <Button variant="outline" onClick={()=>downloadExport('/export/stock').catch(e=>toast.error((e as Error).message))}>导出库存</Button>
           <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
           {can(PERMISSIONS.PRODUCT_CREATE) && <Button variant="outline" onClick={()=>setImportOpen(true)}>批量导入</Button>}

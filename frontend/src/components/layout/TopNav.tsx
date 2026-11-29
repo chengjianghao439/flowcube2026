@@ -20,6 +20,7 @@ import { RepeatSaleRecoveryEntry } from '@/pages/sale/RepeatSaleRecoveryPage'
 import {
   PATH_TITLES,
   buildTopNavSections,
+  preloadRouteComponent,
   type NavMenuSection,
   type TopNavSection,
 } from '@/router/routeRegistry'
@@ -63,6 +64,8 @@ function NavItemLink(props: {
     <Link
       to={path}
       aria-current={active ? 'page' : undefined}
+      onMouseEnter={() => { void preloadRouteComponent(path) }}
+      onFocus={() => { void preloadRouteComponent(path) }}
       onClick={(e) => {
         e.preventDefault()
         openNavPath(path)
@@ -296,6 +299,8 @@ function NavItemMenu(props: {
                         tabIndex={-1}
                         to={item.path}
                         aria-current={active ? 'page' : undefined}
+                        onMouseEnter={() => { void preloadRouteComponent(item.path) }}
+                        onFocus={() => { void preloadRouteComponent(item.path) }}
                         onClick={(e) => {
                           e.preventDefault()
                           closeMenu(menu.current?.contains(document.activeElement))

@@ -35,8 +35,6 @@ const SRC = path.join(ROOT, 'backend/src')
 const ALLOWLIST = new Map([
   ['backend/src/engine/containerEngine.js::for (let offset = 0; offset < dimensions.length; offset += 500) {',
     '每次读一批 500 个独立维度'],
-  ['backend/src/modules/search/search.service.js::const pages = await Promise.all(entities.map(async (ent) => {',
-    '按固定 ENTITIES 登记表及可见分类查询，每类仅一条查询，与命中行数无关'],
   ['backend/src/modules/stockcheck/stockcheck.cycle.js::for (const wh of warehouses) {',
     '每仓独立重算 ABC、创建盘点任务并记录失败，允许其余仓库继续调度'],
   ['backend/src/modules/customers/customers.service.js::for (const sql of checks) {',

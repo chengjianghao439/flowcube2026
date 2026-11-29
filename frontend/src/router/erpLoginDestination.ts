@@ -3,13 +3,15 @@ import { hasPermission } from '@/lib/permissions'
 import { isRegisteredErpRoute, resolveRoutePermission, routeRegistry } from './routeDefinitions'
 import { normalizeWorkspacePath } from './workspaceRouteMeta'
 
-const WORKBENCH = '/reports/role-workbench'
+const ASSISTANT = '/assistant'
+const DASHBOARD = '/dashboard'
 export const ERP_NO_ACCESS_PATH = '/no-access'
 
-// 待办优先，其余沿现有注册顺序（仪表盘起）；对外查询放在ERP业务页面之后。
+// 小满优先，无小满权限时回退仪表盘，其余沿现有注册顺序；对外查询放在ERP业务页面之后。
 const defaultPaths = [
-  WORKBENCH,
-  ...routeRegistry.filter(route => !route.path.startsWith('/portal/')).map(route => route.path),
+  ASSISTANT,
+  DASHBOARD,
+  ...routeRegistry.filter(route => !route.path.startsWith('/portal/') && route.path !== ASSISTANT && route.path !== DASHBOARD).map(route => route.path),
   ...routeRegistry.filter(route => route.path.startsWith('/portal/')).map(route => route.path),
 ]
 

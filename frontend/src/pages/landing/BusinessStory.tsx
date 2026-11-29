@@ -42,83 +42,102 @@ const steps = [
     note: "上架兑现预计供应，不重复增加销售预占。",
   },
 ];
+
 export default function BusinessStory() {
   const [active, setActive] = useState(0);
   const step = steps[active];
+
   return (
-    <div className="lp-story">
+    <div className="lp-story" data-reveal>
       <div className="lp-story-copy">
-        <span className="lp-section-label">从一张订单开始</span>
-        <h2>
-          每一步业务，
-          <br />
-          都有下一步。
-        </h2>
-        <p>
+        <span className="lp-story-tag">供货状态演进</span>
+        <h3>
           销售的承诺，采购接得住；
           <br />
           仓库的动作，账上看得清。
+        </h3>
+        <p className="lp-story-intro">
+          点击切换三个真实节点，看一张 80 件订单如何从「半现货 + 半在途」平稳走到「实物齐套出库」。
         </p>
-        <div className="lp-story-steps" aria-label="查看供货阶段">
+
+        <div className="lp-story-steps" role="group" aria-label="查看供货阶段">
           {steps.map((item, index) => {
             const Icon = item.icon;
+            const current = index === active;
             return (
               <button
                 key={item.name}
-                aria-pressed={index === active}
+                type="button"
+                className={current ? "lp-story-btn is-active" : "lp-story-btn"}
+                aria-pressed={current}
                 onClick={() => setActive(index)}
               >
-                <span>{index + 1}</span>
-                <Icon size={19} />
-                {item.name}
-                <ArrowRight size={17} />
+                <span className="lp-story-num">0{index + 1}</span>
+                <Icon size={17} strokeWidth={1.9} aria-hidden="true" />
+                <span className="lp-story-btn-label">{item.name}</span>
+                <ArrowRight size={15} className="lp-story-arrow" aria-hidden="true" />
               </button>
             );
           })}
         </div>
       </div>
+
       <div className="lp-story-visual" aria-live="polite">
-        <div className="lp-order-title">
-          <span>销售订单 / 供货跟踪</span>
-          <span className="lp-demo-label">流程示意</span>
+        <div className="lp-story-visual-head">
+          <span>销售订单 · 供货追踪</span>
+          <span className="lp-story-pill">{step.status}</span>
         </div>
-        <div className="lp-order-product">
-          <div className="lp-parcel" aria-hidden="true">
-            <PackageCheck size={38} strokeWidth={1.3} />
+
+        <div className="lp-story-order">
+          <div className="lp-story-parcel" aria-hidden="true">
+            <PackageCheck size={28} strokeWidth={1.6} />
           </div>
-          <div>
+          <div className="lp-story-product">
             <span>缓冲铰链 · 全盖</span>
             <strong>
               80 <small>件</small>
             </strong>
           </div>
-          <span className="lp-status">{step.status}</span>
+          <div className="lp-story-warehouse">华东一仓</div>
         </div>
-        <div className="lp-supply-labels">
-          <span>
-            实物支撑 <b>{step.stock} 件</b>
-          </span>
-          <span>
-            待兑现采购 <b>{step.expected} 件</b>
-          </span>
-        </div>
-        <div
-          className="lp-supply-bar"
-          role="img"
-          aria-label={`实物支撑 ${step.stock} 件，待兑现采购 ${step.expected} 件`}
-        >
-          <span style={{ width: `${(step.stock / 80) * 100}%` }} />
-          <span style={{ width: `${(step.expected / 80) * 100}%` }} />
-        </div>
-        <div className="lp-story-explanation" key={active}>
-          <h3>{step.title}</h3>
-          <p>{step.description}</p>
-          <div>
-            <Check size={16} />
-            {step.note}
+
+        <div className="lp-supply-block">
+          <div className="lp-supply-labels">
+            <span>
+              <i className="lp-swatch lp-swatch-solid" aria-hidden="true" />
+              实物支撑 <b>{step.stock} 件</b>
+            </span>
+            <span>
+              <i className="lp-swatch lp-swatch-expected" aria-hidden="true" />
+              待兑现采购 <b>{step.expected} 件</b>
+            </span>
+          </div>
+          <div
+            className="lp-supply-bar"
+            role="img"
+            aria-label={`实物支撑 ${step.stock} 件，待兑现采购 ${step.expected} 件`}
+          >
+            <span
+              className="lp-bar-solid"
+              style={{ width: `${(step.stock / 80) * 100}%` }}
+            />
+            <span
+              className="lp-bar-expected"
+              style={{ width: `${(step.expected / 80) * 100}%` }}
+            />
           </div>
         </div>
-        <p className="lp-example-note">固定示例：假设期间没有其他库存变动。</p>
+
+        <div className="lp-story-explanation" key={active}>
+          <h4>{step.title}</h4>
+          <p>{step.description}</p>
+          <div className="lp-story-check">
+            <Check size={15} strokeWidth={2.4} aria-hidden="true" />
+            <span>{step.note}</span>
+          </div>
+        </div>
+
+        <p className="lp-story-footnote">固定业务示例：假设期间没有其他库存变动。</p>
       </div>
     </div>
   );

@@ -68,7 +68,7 @@ function CreateDialog({ open, onClose, source, onCreated }: { open: boolean; onC
     if (!draft.canEdit()) return
     const serial = ++searchSerial.current
     try {
-      const r = await getSaleListApi({ page: 1, pageSize: 10, keyword: kw })
+      const r = await getSaleListApi({ page: 1, pageSize: 10, keyword: kw }, true)
       if (serial !== searchSerial.current || !draft.canEdit()) return
       setSales(r.list.filter(s=>[1,2,3,6].includes(s.status)))
       setPicked(null)

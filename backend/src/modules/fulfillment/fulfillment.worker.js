@@ -5,7 +5,27 @@ const { event } = require('./fulfillment.events')
 const { fulfillmentFallback } = require('./fulfillment.fallback')
 const logger = require('../../utils/logger')
 
+function hasIssueDiff(active, existing) {
+  for (const condition of active) {
+    const issue = existing.find(i => i.source_key === condition.key)
+    if (!issue || issue.status === 'resolved' || issue.reason !== condition.reason) return true
+  }
+  for (const issue of existing) {
+    if (issue.status !== 'resolved' && !active.some(a => a.key === issue.source_key)) return true
+  }
+  return false
+}
+
 async function syncDocument(type, id) {
+  // 先做无锁快照比对：若履约事项无任何增删改，直接跳过，避免后台巡检对主业务表加排他行锁阻塞前台操作。
+  const [[snapshotRow]] = await pool.query(`SELECT * FROM ${definitions[type].table} WHERE id=?`, [id])
+  if (!snapshotRow) return
+  const [snapshotActive, [snapshotExisting]] = await Promise.all([
+    snapshotRow.deleted_at ? Promise.resolve([]) : detect(pool, type, snapshotRow),
+    pool.query("SELECT id,source_key,status,reason FROM order_fulfillment_issues WHERE document_type=? AND document_id=? AND source='auto' ORDER BY id", [type, id]),
+  ])
+  if (!hasIssueDiff(snapshotActive, snapshotExisting)) return
+
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()

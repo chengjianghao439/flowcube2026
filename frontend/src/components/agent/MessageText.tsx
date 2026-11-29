@@ -17,6 +17,7 @@ const GUIDE_PATHS = new Set<string>([
   '/inbound-tasks', '/returns/purchase', '/returns/sale',
   '/reports/reconciliation/receivable',
   '/refunds', '/accounting/backfills',
+  '/logistics', '/transfer', '/stockcheck', '/customers', '/suppliers', '/reports/replenishment',
 ])
 
 function useOpenWorkspacePath() {

@@ -1,3 +1,4 @@
+import { useEffect } from 'react'
 import { KeepAliveOutlet } from '@/components/layout/KeepAliveOutlet'
 import { TopNav } from '@/components/layout/TopNav'
 import { WorkspaceTabs } from '@/components/layout/WorkspaceTabs'
@@ -12,14 +13,36 @@ import UserMenu from '@/components/shared/UserMenu'
 import SystemBrand from '@/components/shared/SystemBrand'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
+import { preloadRouteComponent, resolveRoutePermission } from '@/router/routeRegistry'
 import '@/styles/desktop-page-samples.css'
+
+const IDLE_WARMUP_PATHS = ['/dashboard', '/sale', '/purchase', '/inventory'] as const
 
 export default function AppLayout() {
   const { can } = usePermission()
   const canUseGlobalTools = can(PERMISSIONS.DASHBOARD_VIEW)
 
+  useEffect(() => {
+    const conn = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection
+    if (conn?.saveData) return
+    const paths = IDLE_WARMUP_PATHS.filter((path) => {
+      const perm = resolveRoutePermission(path)
+      return !perm || can(perm)
+    })
+    if (!paths.length) return
+    const warmup = () => {
+      for (const path of paths) void preloadRouteComponent(path)
+    }
+    if (typeof window.requestIdleCallback === 'function') {
+      const handle = window.requestIdleCallback(warmup, { timeout: 2500 })
+      return () => window.cancelIdleCallback(handle)
+    }
+    const timer = window.setTimeout(warmup, 1500)
+    return () => window.clearTimeout(timer)
+  }, [can])
+
   return (
-    <div className="desktop-shell-sample flex h-screen flex-col overflow-hidden bg-background">
+    <div className="desktop-shell-sample flex h-screen flex-col overflow-hidden overscroll-none bg-background">
       {/*
         电脑常用窗口首行排列 Logo、菜单和工具。较窄窗口允许菜单换行。工作区标签独占末行。
       */}

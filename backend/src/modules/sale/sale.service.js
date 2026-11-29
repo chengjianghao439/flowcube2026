@@ -117,8 +117,8 @@ const warehouseTaskProjection = `
   wt_by_id.adjustment_requested_at AS warehouse_task_adjustment_requested_at
 `
 
-// 发货进度汇总（分仓/分批展示用）：一次聚合避免逐行相关子查询
-const itemAggJoin = `
+// 单据详情发货进度汇总（按单号下推过滤，避免全表 GROUP BY 派生表扫描）
+const singleOrderItemAggJoin = `
   LEFT JOIN (
     SELECT order_id,
            SUM(quantity) AS ordered_total_qty,
@@ -126,7 +126,9 @@ const itemAggJoin = `
            COUNT(DISTINCT warehouse_id) AS warehouse_count,
            SUM(CASE WHEN dispatched_qty < LEAST(reserved_qty, quantity) THEN 1 ELSE 0 END) AS undispatched_count,
            SUM(CASE WHEN reserved_qty < quantity THEN 1 ELSE 0 END) AS unreserved_count
-    FROM sale_order_items GROUP BY order_id
+    FROM sale_order_items
+    WHERE order_id = ?
+    GROUP BY order_id
   ) soi_agg ON soi_agg.order_id = so.id
 `
 const itemAggProjection = `
@@ -455,10 +457,10 @@ async function findById(id, scopeWarehouseIds = null) {
      FROM sale_orders so
      LEFT JOIN carriers c ON c.id = so.carrier_id AND c.deleted_at IS NULL
      ${latestWarehouseTaskJoin}
-     ${itemAggJoin}
+     ${singleOrderItemAggJoin}
      ${paymentJoin}
      WHERE so.id=? AND so.deleted_at IS NULL`,
-    [id]
+    [id, id]
   )
   if(!rows[0]) throw new AppError('销售单不存在',404)
   assertInScope(scopeWarehouseIds, rows[0].warehouse_id, '销售单')
@@ -895,10 +897,17 @@ async function requestAdjustment(id, input) {
       ?? Number(orderRow.warehouse_id)
     const keptWarehouseName = oldItemRows.find(r => r.warehouse_name != null)?.warehouse_name
       ?? orderRow.warehouse_name
-    for (const item of commercial ? [] : folded) {
+    const nonCommercialItems = commercial ? [] : folded
+    if (nonCommercialItems.length) {
+      const itemRows = nonCommercialItems.map(item => [
+        id, keptWarehouseId, keptWarehouseName, item.productId, item.productCode, item.productName,
+        item.unit, item.entryUnit, item.articleNumber || null, item.spec || null, item.color || null,
+        item.quantity, item.entryQty, item.conversionRate, item.unitPrice, item.amount, item.remark || null,
+        item.allowDecimalQtySnapshot, 1, item.quantity, item.quantity,
+      ])
       await conn.query(
-        `INSERT INTO sale_order_items (order_id,warehouse_id,warehouse_name,product_id,product_code,product_name,unit,entry_unit,article_number,spec,color,quantity,entry_qty,conversion_rate,unit_price,amount,remark,allow_decimal_qty_snapshot,dispatched,reserved_qty,dispatched_qty) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)`,
-        [id, keptWarehouseId, keptWarehouseName, item.productId, item.productCode, item.productName, item.unit, item.entryUnit, item.articleNumber||null, item.spec||null, item.color||null, item.quantity, item.entryQty, item.conversionRate, item.unitPrice, item.amount, item.remark||null, item.allowDecimalQtySnapshot, item.quantity, item.quantity]
+        `INSERT INTO sale_order_items (order_id,warehouse_id,warehouse_name,product_id,product_code,product_name,unit,entry_unit,article_number,spec,color,quantity,entry_qty,conversion_rate,unit_price,amount,remark,allow_decimal_qty_snapshot,dispatched,reserved_qty,dispatched_qty) VALUES ?`,
+        [itemRows],
       )
     }
 

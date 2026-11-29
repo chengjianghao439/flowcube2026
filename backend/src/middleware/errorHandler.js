@@ -57,6 +57,17 @@ function errorHandler(err, req, res, next) {
     return errorResponse(res, '数据已存在，请勿重复提交', 400, null, 'DUPLICATE_ENTRY')
   }
 
+  // ── MySQL 死锁与锁等待超时 ────────────────────────────────────────────────
+  if (err.code === 'ER_LOCK_DEADLOCK' || err.errno === 1213) {
+    logger.warn('数据库并发锁冲突（死锁）', { path, userId, requestId, code: 'DB_LOCK_CONFLICT' }, 'DB')
+    return errorResponse(res, '当前单据或库存正被他人操作，请稍后重试', 409, null, 'DB_LOCK_CONFLICT')
+  }
+
+  if (err.code === 'ER_LOCK_WAIT_TIMEOUT' || err.errno === 1205) {
+    logger.warn('数据库锁等待超时', { path, userId, requestId, code: 'DB_LOCK_TIMEOUT' }, 'DB')
+    return errorResponse(res, '系统繁忙，当前单据正被他人处理，请稍后重试', 503, null, 'DB_LOCK_TIMEOUT')
+  }
+
   // ── MySQL 外键约束 ────────────────────────────────────────────────────────
   if (err.code === 'ER_ROW_IS_REFERENCED_2') {
     logger.warn('外键约束冲突', { path, userId, requestId, code: 'FK_CONFLICT' }, 'DB')

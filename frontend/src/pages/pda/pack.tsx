@@ -11,7 +11,7 @@ import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { parseBarcode } from '@/utils/barcode'
 import PdaScanner from '@/components/pda/PdaScanner'
-import PdaHeader from '@/components/pda/PdaHeader'
+import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
 import PdaFlash from '@/components/pda/PdaFlash'
@@ -56,12 +56,22 @@ function TaskSelectStep({ onSelect }: { onSelect: (t: WarehouseTask) => void }) 
     queryKey: ['pda-pack-tasks'],
     // 重进列表必须立刻取最新数据（2026-09-17 验收 ISSUE-017：新派发单据长时间看不到）
     refetchOnMount: 'always',
+    refetchInterval: 20_000,
     queryFn: () => getTasksApi({ status: WT_STATUS.PACKING, pageSize: 200 }),
   })
   const tasks = data?.list ?? []
   return (
     <div className="flex min-h-screen flex-col bg-background">
-      <PdaHeader title="选择打包任务" onBack={() => navigate('/pda')} right={<span className="text-xs text-muted-foreground">{tasks.length} 个待打包</span>} />
+      <PdaHeader
+        title="选择打包任务"
+        onBack={() => navigate('/pda')}
+        right={
+          <div className="flex items-center gap-2">
+            <span className="text-xs text-muted-foreground">{tasks.length} 个待打包</span>
+            <PdaRefreshButton onRefresh={() => { void refetch() }} />
+          </div>
+        }
+      />
       <div className="flex-1 overflow-y-auto">
         <div className="max-w-md mx-auto px-4 py-4 space-y-3">
           {isLoading && <PdaLoading className="h-40" />}

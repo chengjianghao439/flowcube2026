@@ -7,35 +7,36 @@ const { beijingTodayYmd, beijingYmdAddDays } = require('../../utils/backendTime'
 async function getSummary(scopeWarehouseIds = null) {
   const inventoryDisplayProjectionSql = getInventoryDisplayProjectionSql()
   const wh = scopeFilter(scopeWarehouseIds, 'ip.warehouse_id')
-  const [[{ totalSkus }]] = await pool.query(
-    `SELECT COUNT(DISTINCT ip.product_id) AS totalSkus
-     FROM ${inventoryDisplayProjectionSql} ip
-     WHERE ip.quantity > 0${wh.sql}`,
-    wh.params,
-  )
-  const [[{ totalQty }]] = await pool.query(
-    `SELECT COALESCE(SUM(ip.quantity),0) AS totalQty FROM ${inventoryDisplayProjectionSql} ip WHERE 1=1${wh.sql}`,
-    wh.params,
-  )
-  const [[{ totalValue }]] = await pool.query(
-    `SELECT COALESCE(SUM(ip.quantity * COALESCE(NULLIF(p.cost_price, 0), p.sale_price, 0)),0) AS totalValue
-     FROM ${inventoryDisplayProjectionSql} ip
-     JOIN product_items p ON ip.product_id=p.id
-     WHERE p.deleted_at IS NULL${wh.sql}`,
-    wh.params,
-  )
   const poScope = scopeFilter(scopeWarehouseIds, 'warehouse_id')
   const soScope = scopeFilter(scopeWarehouseIds, 'warehouse_id')
-  const [[{ purchaseOrders }]] = await pool.query(
-    `SELECT COUNT(*) AS purchaseOrders FROM purchase_orders WHERE deleted_at IS NULL AND status IN (1,2)${poScope.sql}`,
-    poScope.params,
-  )
   const itemScope = Array.isArray(scopeWarehouseIds) && scopeWarehouseIds.length
     ? ' AND NOT EXISTS (SELECT 1 FROM sale_order_items si WHERE si.order_id=sale_orders.id AND si.warehouse_id NOT IN (?))' : ''
-  const [saleRows] = await pool.query(
-    `SELECT status, COUNT(*) AS count FROM sale_orders WHERE deleted_at IS NULL${soScope.sql}${itemScope} GROUP BY status`,
-    [...soScope.params, ...(itemScope ? [scopeWarehouseIds] : [])],
-  )
+
+  const [
+    [[stockSummary]],
+    [[{ purchaseOrders }]],
+    [saleRows],
+  ] = await Promise.all([
+    pool.query(
+      `SELECT
+         COUNT(DISTINCT CASE WHEN ip.quantity > 0 THEN ip.product_id END) AS totalSkus,
+         COALESCE(SUM(ip.quantity), 0) AS totalQty,
+         COALESCE(SUM(CASE WHEN p.id IS NOT NULL THEN ip.quantity * COALESCE(NULLIF(p.cost_price, 0), p.sale_price, 0) ELSE 0 END), 0) AS totalValue
+       FROM ${inventoryDisplayProjectionSql} ip
+       LEFT JOIN product_items p ON ip.product_id = p.id AND p.deleted_at IS NULL
+       WHERE 1=1${wh.sql}`,
+      wh.params,
+    ),
+    pool.query(
+      `SELECT COUNT(*) AS purchaseOrders FROM purchase_orders WHERE deleted_at IS NULL AND status IN (1,2)${poScope.sql}`,
+      poScope.params,
+    ),
+    pool.query(
+      `SELECT status, COUNT(*) AS count FROM sale_orders WHERE deleted_at IS NULL${soScope.sql}${itemScope} GROUP BY status`,
+      [...soScope.params, ...(itemScope ? [scopeWarehouseIds] : [])],
+    ),
+  ])
+  const { totalSkus, totalQty, totalValue } = stockSummary || { totalSkus: 0, totalQty: 0, totalValue: 0 }
   const saleStatusCounts = Object.fromEntries(saleRows.map(r => [String(r.status), Number(r.count)]))
   return {
     totalSkus: Number(totalSkus),

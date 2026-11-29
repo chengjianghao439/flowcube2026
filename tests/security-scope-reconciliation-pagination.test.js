@@ -42,11 +42,11 @@ for (const [file, method, cap] of [
     }
   })
 }
-test('reconciliation summary, count and rows apply identical authoritative source-warehouse predicates', async () => {
+test('reconciliation summary+count and rows apply identical authoritative source-warehouse predicates', async () => {
   for (const scopeWarehouseIds of [[2], []]) {
     const h = fixture('backend/src/modules/reports/reports.query.js')
     await h.svc.fetchReconciliationRows({ type: 2, scopeWarehouseIds })
-    assert.equal(h.calls.length, 3)
+    assert.equal(h.calls.length, 2)
     for (const q of h.calls) {
       if (!scopeWarehouseIds.length) assert.match(q.sql, /1=0/)
       else {

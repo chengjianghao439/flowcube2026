@@ -99,7 +99,7 @@ function buildPurchaseScopeWhere(supplierId, scopeWarehouseIds) {
   return { whereSql: clauses.join(' AND '), params }
 }
 
-async function getCustomerProfile(customerIdRaw, { scopeWarehouseIds = null, permissions = [], isSuper = false } = {}) {
+async function getCustomerProfile(customerIdRaw, { scopeWarehouseIds = null, permissions = [], isSuper = false, skipLastOrder = false, skipReturnSummary = false } = {}) {
   const customerId = positiveInt(customerIdRaw)
   if (!customerId) throw new AppError('客户编号无效', 400, 'INVALID_CUSTOMER_ID')
 
@@ -114,19 +114,128 @@ async function getCustomerProfile(customerIdRaw, { scopeWarehouseIds = null, per
 
   const { whereSql, params } = buildSaleScopeWhere(customerId, scopeWarehouseIds)
   const today = beijingTodayYmd()
+  const permSet = new Set(Array.isArray(permissions) ? permissions : [])
+  const shouldLoadReturn = !skipReturnSummary && (isSuper || permSet.has('return.order.view'))
 
-  const [[summaryRow]] = await pool.query(
-    `SELECT
-       COUNT(DISTINCT o.id) AS order_count,
-       COUNT(DISTINCT CASE WHEN o.created_at >= DATE_SUB(NOW(), INTERVAL 90 DAY) THEN o.id END) AS order_count_90d,
-       COALESCE(SUM(o.total_amount), 0) AS total_amount,
-       COALESCE(AVG(o.total_amount), 0) AS avg_order_amount,
-       MIN(o.created_at) AS first_order_at,
-       MAX(o.created_at) AS last_order_at
-     FROM sale_orders o
-     WHERE ${whereSql}`,
-    params,
-  )
+  const [
+    [[summaryRow]],
+    [topProductRows],
+    [warehouseRows],
+    [carrierRows],
+    [pairRows],
+    lastOrderQueryRes,
+    returnQueryRes,
+  ] = await Promise.all([
+    pool.query(
+      `SELECT
+         COUNT(DISTINCT o.id) AS order_count,
+         COUNT(DISTINCT CASE WHEN o.created_at >= DATE_SUB(NOW(), INTERVAL 90 DAY) THEN o.id END) AS order_count_90d,
+         COALESCE(SUM(o.total_amount), 0) AS total_amount,
+         COALESCE(AVG(o.total_amount), 0) AS avg_order_amount,
+         MIN(o.created_at) AS first_order_at,
+         MAX(o.created_at) AS last_order_at
+       FROM sale_orders o
+       WHERE ${whereSql}`,
+      params,
+    ),
+    pool.query(
+      `SELECT
+         soi.product_id,
+         MAX(soi.product_code) AS product_code,
+         MAX(soi.product_name) AS product_name,
+         MAX(soi.spec) AS spec,
+         MAX(soi.unit) AS unit,
+         MAX(p.category_id) AS category_id,
+         COUNT(DISTINCT o.id) AS order_count,
+         COALESCE(SUM(soi.quantity), 0) AS total_qty,
+         COALESCE(AVG(soi.quantity), 0) AS avg_qty,
+         COALESCE(MIN(soi.quantity), 0) AS min_qty,
+         COALESCE(MAX(soi.quantity), 0) AS max_qty,
+         COALESCE(SUM(soi.amount), 0) AS total_amount,
+         CASE WHEN COALESCE(SUM(soi.quantity), 0) > 0
+              THEN COALESCE(SUM(soi.amount), 0) / SUM(soi.quantity)
+              ELSE COALESCE(AVG(soi.unit_price), 0) END AS avg_unit_price,
+         SUBSTRING_INDEX(GROUP_CONCAT(soi.quantity ORDER BY o.created_at DESC, soi.id DESC), ',', 1) AS last_qty,
+         SUBSTRING_INDEX(GROUP_CONCAT(soi.unit_price ORDER BY o.created_at DESC, soi.id DESC), ',', 1) AS last_unit_price,
+         MAX(o.created_at) AS last_order_at
+       FROM sale_order_items soi
+       JOIN sale_orders o ON soi.order_id = o.id
+       LEFT JOIN product_items p ON p.id = soi.product_id
+       WHERE ${whereSql}
+       GROUP BY soi.product_id
+       ORDER BY order_count DESC, total_qty DESC
+       LIMIT 15`,
+      params,
+    ),
+    pool.query(
+      `SELECT
+         COALESCE(soi.warehouse_id, o.warehouse_id) AS warehouse_id,
+         MAX(COALESCE(soi.warehouse_name, o.warehouse_name)) AS warehouse_name,
+         COUNT(DISTINCT o.id) AS order_count
+       FROM sale_order_items soi
+       JOIN sale_orders o ON soi.order_id = o.id
+       WHERE ${whereSql} AND COALESCE(soi.warehouse_id, o.warehouse_id) IS NOT NULL
+       GROUP BY COALESCE(soi.warehouse_id, o.warehouse_id)
+       ORDER BY order_count DESC
+       LIMIT 8`,
+      params,
+    ),
+    pool.query(
+      `SELECT
+         o.carrier AS carrier,
+         COUNT(*) AS order_count
+       FROM sale_orders o
+       WHERE ${whereSql} AND o.carrier IS NOT NULL AND TRIM(o.carrier) <> ''
+       GROUP BY o.carrier
+       ORDER BY order_count DESC
+       LIMIT 5`,
+      params,
+    ),
+    pool.query(
+      `SELECT
+         a.product_id AS product_a_id,
+         MAX(a.product_name) AS product_a_name,
+         b.product_id AS product_b_id,
+         MAX(b.product_name) AS product_b_name,
+         COUNT(DISTINCT a.order_id) AS co_count
+       FROM sale_order_items a
+       JOIN sale_order_items b ON a.order_id = b.order_id AND a.product_id < b.product_id
+       JOIN sale_orders o ON o.id = a.order_id
+       WHERE ${whereSql}
+       GROUP BY a.product_id, b.product_id
+       HAVING co_count >= 2
+       ORDER BY co_count DESC
+       LIMIT 10`,
+      params,
+    ),
+    skipLastOrder
+      ? Promise.resolve([[null]])
+      : pool.query(
+          `SELECT o.id, o.order_no, o.warehouse_id, o.warehouse_name, o.carrier, o.created_at
+             FROM sale_orders o
+            WHERE ${whereSql}
+            ORDER BY o.created_at DESC, o.id DESC
+            LIMIT 1`,
+          params,
+        ),
+    shouldLoadReturn
+      ? (() => {
+          const retClauses = ['deleted_at IS NULL', 'status != 4', 'customer_id = ?']
+          const retParams = [customerId]
+          const retSc = scopeFilter(scopeWarehouseIds ?? null, 'warehouse_id')
+          if (retSc.sql) {
+            retClauses.push(retSc.sql.replace(/^\s*AND\s+/i, ''))
+            retParams.push(...retSc.params)
+          }
+          return pool.query(
+            `SELECT COUNT(*) AS cnt, COALESCE(SUM(total_amount), 0) AS total_amount
+               FROM sale_returns
+              WHERE ${retClauses.join(' AND ')}`,
+            retParams,
+          )
+        })()
+      : Promise.resolve(null),
+  ])
 
   const orderCount = Number(summaryRow?.order_count || 0)
   const firstOrderDate = formatYmd(summaryRow?.first_order_at)
@@ -136,90 +245,7 @@ async function getCustomerProfile(customerIdRaw, { scopeWarehouseIds = null, per
     ? Math.max(1, Math.round((daysBetweenYmd(firstOrderDate, lastOrderDate) || 0) / (orderCount - 1)))
     : null
 
-  const [topProductRows] = await pool.query(
-    `SELECT
-       soi.product_id,
-       MAX(soi.product_code) AS product_code,
-       MAX(soi.product_name) AS product_name,
-       MAX(soi.spec) AS spec,
-       MAX(soi.unit) AS unit,
-       MAX(p.category_id) AS category_id,
-       COUNT(DISTINCT o.id) AS order_count,
-       COALESCE(SUM(soi.quantity), 0) AS total_qty,
-       COALESCE(AVG(soi.quantity), 0) AS avg_qty,
-       COALESCE(MIN(soi.quantity), 0) AS min_qty,
-       COALESCE(MAX(soi.quantity), 0) AS max_qty,
-       COALESCE(SUM(soi.amount), 0) AS total_amount,
-       CASE WHEN COALESCE(SUM(soi.quantity), 0) > 0
-            THEN COALESCE(SUM(soi.amount), 0) / SUM(soi.quantity)
-            ELSE COALESCE(AVG(soi.unit_price), 0) END AS avg_unit_price,
-       SUBSTRING_INDEX(GROUP_CONCAT(soi.quantity ORDER BY o.created_at DESC, soi.id DESC), ',', 1) AS last_qty,
-       SUBSTRING_INDEX(GROUP_CONCAT(soi.unit_price ORDER BY o.created_at DESC, soi.id DESC), ',', 1) AS last_unit_price,
-       MAX(o.created_at) AS last_order_at
-     FROM sale_order_items soi
-     JOIN sale_orders o ON soi.order_id = o.id
-     LEFT JOIN product_items p ON p.id = soi.product_id
-     WHERE ${whereSql}
-     GROUP BY soi.product_id
-     ORDER BY order_count DESC, total_qty DESC
-     LIMIT 15`,
-    params,
-  )
-
-  const [warehouseRows] = await pool.query(
-    `SELECT
-       COALESCE(soi.warehouse_id, o.warehouse_id) AS warehouse_id,
-       MAX(COALESCE(soi.warehouse_name, o.warehouse_name)) AS warehouse_name,
-       COUNT(DISTINCT o.id) AS order_count
-     FROM sale_order_items soi
-     JOIN sale_orders o ON soi.order_id = o.id
-     WHERE ${whereSql} AND COALESCE(soi.warehouse_id, o.warehouse_id) IS NOT NULL
-     GROUP BY COALESCE(soi.warehouse_id, o.warehouse_id)
-     ORDER BY order_count DESC
-     LIMIT 8`,
-    params,
-  )
-
-  const [carrierRows] = await pool.query(
-    `SELECT
-       o.carrier AS carrier,
-       COUNT(*) AS order_count
-     FROM sale_orders o
-     WHERE ${whereSql} AND o.carrier IS NOT NULL AND TRIM(o.carrier) <> ''
-     GROUP BY o.carrier
-     ORDER BY order_count DESC
-     LIMIT 5`,
-    params,
-  )
-
-  // 同单高频搭配商品对（至少共同出现 2 次）
-  const [pairRows] = await pool.query(
-    `SELECT
-       a.product_id AS product_a_id,
-       MAX(a.product_name) AS product_a_name,
-       b.product_id AS product_b_id,
-       MAX(b.product_name) AS product_b_name,
-       COUNT(DISTINCT a.order_id) AS co_count
-     FROM sale_order_items a
-     JOIN sale_order_items b ON a.order_id = b.order_id AND a.product_id < b.product_id
-     JOIN sale_orders o ON o.id = a.order_id
-     WHERE ${whereSql}
-     GROUP BY a.product_id, b.product_id
-     HAVING co_count >= 2
-     ORDER BY co_count DESC
-     LIMIT 10`,
-    params,
-  )
-
-  // 最近一笔有效销售单快照（用于「按上次再开一单」）
-  const [[lastOrderRow]] = await pool.query(
-    `SELECT o.id, o.order_no, o.warehouse_id, o.warehouse_name, o.carrier, o.created_at
-       FROM sale_orders o
-      WHERE ${whereSql}
-      ORDER BY o.created_at DESC, o.id DESC
-      LIMIT 1`,
-    params,
-  )
+  const [[lastOrderRow]] = lastOrderQueryRes
   let lastOrder = null
   if (lastOrderRow) {
     const [lastItems] = await pool.query(
@@ -249,22 +275,9 @@ async function getCustomerProfile(customerIdRaw, { scopeWarehouseIds = null, per
     }
   }
 
-  const permSet = new Set(Array.isArray(permissions) ? permissions : [])
   let returnSummary = null
-  if (isSuper || permSet.has('return.order.view')) {
-    const retClauses = ['deleted_at IS NULL', 'status != 4', 'customer_id = ?']
-    const retParams = [customerId]
-    const retSc = scopeFilter(scopeWarehouseIds ?? null, 'warehouse_id')
-    if (retSc.sql) {
-      retClauses.push(retSc.sql.replace(/^\s*AND\s+/i, ''))
-      retParams.push(...retSc.params)
-    }
-    const [[retRow]] = await pool.query(
-      `SELECT COUNT(*) AS cnt, COALESCE(SUM(total_amount), 0) AS total_amount
-         FROM sale_returns
-        WHERE ${retClauses.join(' AND ')}`,
-      retParams,
-    )
+  if (returnQueryRes) {
+    const [[retRow]] = returnQueryRes
     returnSummary = {
       count: Number(retRow?.cnt || 0),
       totalAmount: roundMoney(retRow?.total_amount),
@@ -350,7 +363,7 @@ async function getCustomerProfile(customerIdRaw, { scopeWarehouseIds = null, per
   }
 }
 
-async function getSupplierProfile(supplierIdRaw, { scopeWarehouseIds = null, permissions = [], isSuper = false } = {}) {
+async function getSupplierProfile(supplierIdRaw, { scopeWarehouseIds = null, permissions = [], isSuper = false, skipLastOrder = false, skipReturnSummary = false } = {}) {
   const supplierId = positiveInt(supplierIdRaw)
   if (!supplierId) throw new AppError('供应商编号无效', 400, 'INVALID_SUPPLIER_ID')
 
@@ -365,76 +378,104 @@ async function getSupplierProfile(supplierIdRaw, { scopeWarehouseIds = null, per
 
   const { whereSql, params } = buildPurchaseScopeWhere(supplierId, scopeWarehouseIds)
   const today = beijingTodayYmd()
+  const permSet = new Set(Array.isArray(permissions) ? permissions : [])
+  const shouldLoadReturn = !skipReturnSummary && (isSuper || permSet.has('return.order.view'))
 
-  const [[summaryRow]] = await pool.query(
-    `SELECT
-       COUNT(DISTINCT o.id) AS order_count,
-       COUNT(DISTINCT CASE WHEN o.created_at >= DATE_SUB(NOW(), INTERVAL 90 DAY) THEN o.id END) AS order_count_90d,
-       COUNT(DISTINCT CASE WHEN o.status = 3 THEN o.id END) AS completed_count,
-       COUNT(DISTINCT CASE WHEN o.status IN (1, 2, 5) AND o.expected_date IS NOT NULL AND o.expected_date < ? THEN o.id END) AS overdue_count,
-       COALESCE(AVG(CASE WHEN o.status = 3 THEN GREATEST(0, DATEDIFF(o.updated_at, o.created_at)) END), NULL) AS avg_lead_days,
-       COALESCE(SUM(o.total_amount), 0) AS total_amount,
-       COALESCE(AVG(o.total_amount), 0) AS avg_order_amount,
-       MAX(o.created_at) AS last_order_at
-     FROM purchase_orders o
-     WHERE ${whereSql}`,
-    [today, ...params],
-  )
+  const [
+    [[summaryRow]],
+    [topProductRows],
+    [warehouseRows],
+    lastOrderQueryRes,
+    returnQueryRes,
+  ] = await Promise.all([
+    pool.query(
+      `SELECT
+         COUNT(DISTINCT o.id) AS order_count,
+         COUNT(DISTINCT CASE WHEN o.created_at >= DATE_SUB(NOW(), INTERVAL 90 DAY) THEN o.id END) AS order_count_90d,
+         COUNT(DISTINCT CASE WHEN o.status = 3 THEN o.id END) AS completed_count,
+         COUNT(DISTINCT CASE WHEN o.status IN (1, 2, 5) AND o.expected_date IS NOT NULL AND o.expected_date < ? THEN o.id END) AS overdue_count,
+         COALESCE(AVG(CASE WHEN o.status = 3 THEN GREATEST(0, DATEDIFF(o.updated_at, o.created_at)) END), NULL) AS avg_lead_days,
+         COALESCE(SUM(o.total_amount), 0) AS total_amount,
+         COALESCE(AVG(o.total_amount), 0) AS avg_order_amount,
+         MAX(o.created_at) AS last_order_at
+       FROM purchase_orders o
+       WHERE ${whereSql}`,
+      [today, ...params],
+    ),
+    pool.query(
+      `SELECT
+         poi.product_id,
+         MAX(poi.product_code) AS product_code,
+         MAX(poi.product_name) AS product_name,
+         MAX(poi.spec) AS spec,
+         MAX(poi.unit) AS unit,
+         MAX(p.category_id) AS category_id,
+         COUNT(DISTINCT o.id) AS order_count,
+         COALESCE(SUM(poi.quantity), 0) AS total_qty,
+         COALESCE(AVG(poi.quantity), 0) AS avg_qty,
+         COALESCE(MIN(poi.quantity), 0) AS min_qty,
+         COALESCE(MAX(poi.quantity), 0) AS max_qty,
+         COALESCE(SUM(poi.amount), 0) AS total_amount,
+         CASE WHEN COALESCE(SUM(poi.quantity), 0) > 0
+              THEN COALESCE(SUM(poi.amount), 0) / SUM(poi.quantity)
+              ELSE COALESCE(AVG(poi.unit_price), 0) END AS avg_unit_price,
+         SUBSTRING_INDEX(GROUP_CONCAT(poi.quantity ORDER BY o.created_at DESC, poi.id DESC), ',', 1) AS last_qty,
+         SUBSTRING_INDEX(GROUP_CONCAT(poi.unit_price ORDER BY o.created_at DESC, poi.id DESC), ',', 1) AS last_unit_price,
+         MAX(o.created_at) AS last_order_at
+       FROM purchase_order_items poi
+       JOIN purchase_orders o ON poi.order_id = o.id
+       LEFT JOIN product_items p ON p.id = poi.product_id
+       WHERE ${whereSql}
+       GROUP BY poi.product_id
+       ORDER BY order_count DESC, total_qty DESC
+       LIMIT 15`,
+      params,
+    ),
+    pool.query(
+      `SELECT
+         o.warehouse_id AS warehouse_id,
+         MAX(o.warehouse_name) AS warehouse_name,
+         COUNT(DISTINCT o.id) AS order_count
+       FROM purchase_orders o
+       WHERE ${whereSql} AND o.warehouse_id IS NOT NULL
+       GROUP BY o.warehouse_id
+       ORDER BY order_count DESC
+       LIMIT 8`,
+      params,
+    ),
+    skipLastOrder
+      ? Promise.resolve([[null]])
+      : pool.query(
+          `SELECT o.id, o.order_no, o.warehouse_id, o.warehouse_name, o.created_at
+             FROM purchase_orders o
+            WHERE ${whereSql}
+            ORDER BY o.created_at DESC, o.id DESC
+            LIMIT 1`,
+          params,
+        ),
+    shouldLoadReturn
+      ? (() => {
+          const retClauses = ['deleted_at IS NULL', 'status != 4', 'supplier_id = ?']
+          const retParams = [supplierId]
+          const retSc = scopeFilter(scopeWarehouseIds ?? null, 'warehouse_id')
+          if (retSc.sql) {
+            retClauses.push(retSc.sql.replace(/^\s*AND\s+/i, ''))
+            retParams.push(...retSc.params)
+          }
+          return pool.query(
+            `SELECT COUNT(*) AS cnt, COALESCE(SUM(total_amount), 0) AS total_amount
+               FROM purchase_returns
+              WHERE ${retClauses.join(' AND ')}`,
+            retParams,
+          )
+        })()
+      : Promise.resolve(null),
+  ])
 
   const orderCount = Number(summaryRow?.order_count || 0)
   const completedCount = Number(summaryRow?.completed_count || 0)
 
-  const [topProductRows] = await pool.query(
-    `SELECT
-       poi.product_id,
-       MAX(poi.product_code) AS product_code,
-       MAX(poi.product_name) AS product_name,
-       MAX(poi.spec) AS spec,
-       MAX(poi.unit) AS unit,
-       MAX(p.category_id) AS category_id,
-       COUNT(DISTINCT o.id) AS order_count,
-       COALESCE(SUM(poi.quantity), 0) AS total_qty,
-       COALESCE(AVG(poi.quantity), 0) AS avg_qty,
-       COALESCE(MIN(poi.quantity), 0) AS min_qty,
-       COALESCE(MAX(poi.quantity), 0) AS max_qty,
-       COALESCE(SUM(poi.amount), 0) AS total_amount,
-       CASE WHEN COALESCE(SUM(poi.quantity), 0) > 0
-            THEN COALESCE(SUM(poi.amount), 0) / SUM(poi.quantity)
-            ELSE COALESCE(AVG(poi.unit_price), 0) END AS avg_unit_price,
-       SUBSTRING_INDEX(GROUP_CONCAT(poi.quantity ORDER BY o.created_at DESC, poi.id DESC), ',', 1) AS last_qty,
-       SUBSTRING_INDEX(GROUP_CONCAT(poi.unit_price ORDER BY o.created_at DESC, poi.id DESC), ',', 1) AS last_unit_price,
-       MAX(o.created_at) AS last_order_at
-     FROM purchase_order_items poi
-     JOIN purchase_orders o ON poi.order_id = o.id
-     LEFT JOIN product_items p ON p.id = poi.product_id
-     WHERE ${whereSql}
-     GROUP BY poi.product_id
-     ORDER BY order_count DESC, total_qty DESC
-     LIMIT 15`,
-    params,
-  )
-
-  const [warehouseRows] = await pool.query(
-    `SELECT
-       o.warehouse_id AS warehouse_id,
-       MAX(o.warehouse_name) AS warehouse_name,
-       COUNT(DISTINCT o.id) AS order_count
-     FROM purchase_orders o
-     WHERE ${whereSql} AND o.warehouse_id IS NOT NULL
-     GROUP BY o.warehouse_id
-     ORDER BY order_count DESC
-     LIMIT 8`,
-    params,
-  )
-
-  const [[lastOrderRow]] = await pool.query(
-    `SELECT o.id, o.order_no, o.warehouse_id, o.warehouse_name, o.created_at
-       FROM purchase_orders o
-      WHERE ${whereSql}
-      ORDER BY o.created_at DESC, o.id DESC
-      LIMIT 1`,
-    params,
-  )
+  const [[lastOrderRow]] = lastOrderQueryRes
   let lastOrder = null
   if (lastOrderRow) {
     const [lastItems] = await pool.query(
@@ -463,22 +504,9 @@ async function getSupplierProfile(supplierIdRaw, { scopeWarehouseIds = null, per
     }
   }
 
-  const permSet = new Set(Array.isArray(permissions) ? permissions : [])
   let returnSummary = null
-  if (isSuper || permSet.has('return.order.view')) {
-    const retClauses = ['deleted_at IS NULL', 'status != 4', 'supplier_id = ?']
-    const retParams = [supplierId]
-    const retSc = scopeFilter(scopeWarehouseIds ?? null, 'warehouse_id')
-    if (retSc.sql) {
-      retClauses.push(retSc.sql.replace(/^\s*AND\s+/i, ''))
-      retParams.push(...retSc.params)
-    }
-    const [[retRow]] = await pool.query(
-      `SELECT COUNT(*) AS cnt, COALESCE(SUM(total_amount), 0) AS total_amount
-         FROM purchase_returns
-        WHERE ${retClauses.join(' AND ')}`,
-      retParams,
-    )
+  if (returnQueryRes) {
+    const [[retRow]] = returnQueryRes
     returnSummary = {
       count: Number(retRow?.cnt || 0),
       totalAmount: roundMoney(retRow?.total_amount),

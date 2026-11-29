@@ -98,18 +98,20 @@ async function makeSeqAllocator(conn, companyId = 1) {
 // ─── upsert 单张凭证 ─────────────────────────────────────────────────────────
 
 async function insertEntries(conn, voucherId, legs, accountMap) {
-  let lineNo = 0
-  for (const l of legs) {
-    lineNo += 1
+  if (!legs.length) return
+  const rows = legs.map((l, idx) => {
     const acct = resolveAccount(accountMap, l.code)
-    await conn.query(
-      `INSERT INTO acct_voucher_entries
-         (voucher_id, line_no, account_id, account_code, account_name, direction, amount, summary, aux_type, aux_id, aux_name)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [voucherId, lineNo, acct.id, l.code, acct.name, l.direction, l.amount, l.summary || null,
-       l.auxType || 0, l.auxId || null, l.auxName || null],
-    )
-  }
+    return [
+      voucherId, idx + 1, acct.id, l.code, acct.name, l.direction, l.amount, l.summary || null,
+      l.auxType || 0, l.auxId || null, l.auxName || null,
+    ]
+  })
+  await conn.query(
+    `INSERT INTO acct_voucher_entries
+       (voucher_id, line_no, account_id, account_code, account_name, direction, amount, summary, aux_type, aux_id, aux_name)
+     VALUES ?`,
+    [rows],
+  )
 }
 
 async function upsertVoucher(conn, spec, accountMap, allocSeq, createdBy, companyId = 1) {

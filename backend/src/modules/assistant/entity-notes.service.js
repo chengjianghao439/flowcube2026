@@ -154,6 +154,7 @@ async function createEntityNote({ entityType, entityId, category = 'general', co
     ],
   )
   const [[row]] = await getPool().query('SELECT * FROM ai_entity_notes WHERE id = ? LIMIT 1', [res.insertId])
+  try { require('./order-check.service').invalidateOrderCheckCache(entityType, meta.id) } catch { /* 忽略测试环境 */ }
   return formatNoteRow(row)
 }
 
@@ -180,15 +181,17 @@ async function updateEntityNote(id, { content, category, isActive } = {}, actor)
     [nextCategory, nextContent, nextStructured ? JSON.stringify(nextStructured) : null, nextActive, actor.id, actor.name || '', id],
   )
   const [[updated]] = await pool.query('SELECT * FROM ai_entity_notes WHERE id = ? LIMIT 1', [id])
+  try { require('./order-check.service').invalidateOrderCheckCache(existing.entity_type, existing.entity_id) } catch { /* 忽略测试环境 */ }
   return formatNoteRow(updated)
 }
 
 async function deleteEntityNote(id, actor) {
   const pool = getPool()
-  const [[existing]] = await pool.query('SELECT id, entity_type FROM ai_entity_notes WHERE id = ? AND deleted_at IS NULL LIMIT 1', [id])
+  const [[existing]] = await pool.query('SELECT id, entity_type, entity_id FROM ai_entity_notes WHERE id = ? AND deleted_at IS NULL LIMIT 1', [id])
   if (!existing) throw new AppError('该往来习惯备注不存在', 404, 'NOT_FOUND')
   if (!hasEntityPermission(actor, existing.entity_type)) throw new AppError('当前账号无权删除该往来习惯', 403, 'FORBIDDEN')
   await pool.query('UPDATE ai_entity_notes SET deleted_at = NOW(), updated_by = ?, updated_by_name = ? WHERE id = ?', [actor.id, actor.name || '', id])
+  try { require('./order-check.service').invalidateOrderCheckCache(existing.entity_type, existing.entity_id) } catch { /* 忽略测试环境 */ }
   return { id: Number(id) }
 }
 
