@@ -251,3 +251,53 @@ test('5. 批量清空已完成记录保留待确认/执行中任务，且 runtim
   const listed = await runtime.dispatch({ method: 'GET', pathname: '/tasks', actor: ACTOR, client });
   assert.deepEqual(listed.tasks.map(t => t.id), [draftOut.task.id]);
 });
+
+test('6. 泛指占位词（查一下某个商品库存 / 查下某个商品库存 / 帮我查客户平时买什么）先追问具体对象，不字面搜索占位词', async () => {
+  const store = new TaskStore(null);
+  const client = makeMockClient();
+  const origGet = client.get;
+  client.get = async (path) => {
+    if (path.startsWith('/api/reports/customer-profile/11')) {
+      return {
+        customer: { id: 11, name: '宏达橱柜有限公司' },
+        summary: { orderCount: 5, totalAmount: 12000, lastOrderDate: '2026-11-28' },
+        topProducts: [{ productName: '百隆快装阻尼铰链直弯', orderCount: 5, totalQty: 100, unit: '个', avgQtyPerOrder: 20, lastUnitPrice: 22 }],
+        warehouses: [{ warehouseName: '一仓', orderCount: 5, ratio: 1 }],
+        carriers: [],
+        notes: [],
+      };
+    }
+    return origGet(path);
+  };
+
+  for (const phrase of ['查一下某个商品库存', '查下某个商品库存']) {
+    const ask = await handleMessage(store, client, ACTOR, phrase, { parseIntent: async () => null });
+    assert.equal(ask.task?.graph, 'A-inventory');
+    assert.equal(ask.task?.state, 'DISAMBIGUATING');
+    assert.match(ask.reply, /请给出要查的商品名称或编号/);
+    assert.doesNotMatch(ask.reply, /未找到商品/);
+    assert.equal(client.calls.some(p => p.includes(encodeURIComponent('某个商品'))), false);
+
+    // 紧接着回复具体商品名即可完成同一任务的查询
+    const follow = await handleMessage(store, client, ACTOR, '百隆快装阻尼铰链直弯', {
+      taskId: ask.task.id,
+      parseIntent: async () => null,
+    });
+    assert.equal(follow.task?.id, ask.task.id);
+    assert.equal(follow.task?.state, 'DONE');
+    assert.match(follow.reply, /百隆快装阻尼铰链直弯/);
+  }
+
+  const profileAsk = await handleMessage(store, client, ACTOR, '帮我查客户平时买什么', { parseIntent: async () => null });
+  assert.equal(profileAsk.task?.graph, 'P-profile');
+  assert.equal(profileAsk.task?.state, 'DISAMBIGUATING');
+  assert.match(profileAsk.reply, /请告诉我具体客户名称/);
+
+  const profileDone = await handleMessage(store, client, ACTOR, '宏达橱柜有限公司', {
+    taskId: profileAsk.task.id,
+    parseIntent: async () => null,
+  });
+  assert.equal(profileDone.task?.id, profileAsk.task.id);
+  assert.equal(profileDone.task?.state, 'DONE');
+  assert.match(profileDone.reply, /宏达橱柜有限公司/);
+});

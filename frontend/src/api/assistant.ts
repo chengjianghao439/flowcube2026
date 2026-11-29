@@ -185,6 +185,8 @@ export const cancelAssistantDraft = <T>(taskId: string, revision: number, signal
   assistantJson<T>('POST', `/tasks/${encodeURIComponent(taskId)}/cancel`, { revision }, undefined, signal)
 
 /** 通过 SSE 流式接收小满步骤进度与最终答复；若令牌需刷新或环境不支持流式，则无缝回退 /assistant/chat。 */
+const STREAM_IDLE_TIMEOUT_MS = 75_000
+
 export async function streamAssistantChat<T>(
   body: unknown,
   onStatus?: (label: string) => void,
@@ -198,8 +200,30 @@ export async function streamAssistantChat<T>(
     return requestAssistant<T>('/chat', body, signal)
   }
   const url = `${(baseURL || '/api').replace(/\/$/, '')}/assistant/chat-stream`
+  const streamController = new AbortController()
+  let streamTimedOut = false
+  let idleTimer: ReturnType<typeof setTimeout> | null = null
+  const resetIdleTimer = () => {
+    if (idleTimer != null) clearTimeout(idleTimer)
+    idleTimer = setTimeout(() => {
+      streamTimedOut = true
+      streamController.abort()
+    }, STREAM_IDLE_TIMEOUT_MS)
+  }
+  const onCallerAbort = () => streamController.abort()
+  if (signal?.aborted) throw new DOMException('请求已中止', 'AbortError')
+  signal?.addEventListener('abort', onCallerAbort, { once: true })
+  const cleanupStreamGuard = () => {
+    if (idleTimer != null) {
+      clearTimeout(idleTimer)
+      idleTimer = null
+    }
+    signal?.removeEventListener('abort', onCallerAbort)
+  }
+
   let res: Response
   try {
+    resetIdleTimer()
     res = await fetch(url, {
       method: 'POST',
       headers: {
@@ -208,16 +232,21 @@ export async function streamAssistantChat<T>(
         Authorization: `Bearer ${token}`,
       },
       body: JSON.stringify(body),
-      signal,
+      signal: streamController.signal,
     })
   } catch {
+    cleanupStreamGuard()
     if (signal?.aborted) throw new DOMException('请求已中止', 'AbortError')
+    if (streamTimedOut) {
+      throw new AssistantRequestError('小满响应超时，请稍后重试或到「最近记录」查看原任务。', 504, 'ASSISTANT_STREAM_TIMEOUT')
+    }
     return requestAssistant<T>('/chat', body, signal)
   }
 
   // 401 交由 axios client 走正式 refresh token 续期；非 SSE 响应同样回退
   const contentType = res.headers.get('content-type') || ''
   if (res.status === 401 || !res.ok || !contentType.includes('text/event-stream') || !res.body) {
+    cleanupStreamGuard()
     if (res.status >= 400 && res.status < 500 && res.status !== 401 && res.status !== 404) {
       try {
         const errBody = await res.json() as { message?: string; code?: string }
@@ -235,38 +264,50 @@ export async function streamAssistantChat<T>(
   let donePayload: T | null = null
   let streamError: AssistantRequestError | null = null
 
+  const consumeChunk = (chunk: string) => {
+    let eventName = 'message'
+    let dataText = ''
+    for (const line of chunk.split(/\r?\n/)) {
+      if (line.startsWith('event:')) eventName = line.slice(6).trim()
+      else if (line.startsWith('data:')) dataText += line.slice(5).trim()
+    }
+    if (!dataText) return
+    try {
+      const parsed = JSON.parse(dataText) as Record<string, unknown>
+      if (eventName === 'status' && typeof parsed.label === 'string') {
+        onStatus?.(parsed.label)
+      } else if (eventName === 'done' && parsed.success === true && parsed.data && typeof parsed.data === 'object') {
+        donePayload = parsed.data as T
+      } else if (eventName === 'error') {
+        streamError = new AssistantRequestError(
+          typeof parsed.message === 'string' ? parsed.message : '操作失败',
+          typeof parsed.status === 'number' ? parsed.status : 500,
+          typeof parsed.code === 'string' ? parsed.code : undefined,
+        )
+      }
+    } catch { /* ignore malformed partial chunk */ }
+  }
+
   try {
     while (true) {
+      resetIdleTimer()
       const { value, done } = await reader.read()
       if (done) break
       buffer += decoder.decode(value, { stream: true })
-      const chunks = buffer.split('\n\n')
+      const chunks = buffer.split(/\r?\n\r?\n/)
       buffer = chunks.pop() || ''
-      for (const chunk of chunks) {
-        let eventName = 'message'
-        let dataText = ''
-        for (const line of chunk.split('\n')) {
-          if (line.startsWith('event:')) eventName = line.slice(6).trim()
-          else if (line.startsWith('data:')) dataText += line.slice(5).trim()
-        }
-        if (!dataText) continue
-        try {
-          const parsed = JSON.parse(dataText) as Record<string, unknown>
-          if (eventName === 'status' && typeof parsed.label === 'string') {
-            onStatus?.(parsed.label)
-          } else if (eventName === 'done' && parsed.success === true && parsed.data && typeof parsed.data === 'object') {
-            donePayload = parsed.data as T
-          } else if (eventName === 'error') {
-            streamError = new AssistantRequestError(
-              typeof parsed.message === 'string' ? parsed.message : '操作失败',
-              typeof parsed.status === 'number' ? parsed.status : 500,
-              typeof parsed.code === 'string' ? parsed.code : undefined,
-            )
-          }
-        } catch { /* ignore malformed partial chunk */ }
-      }
+      for (const chunk of chunks) consumeChunk(chunk)
     }
+    buffer += decoder.decode()
+    if (buffer.trim()) consumeChunk(buffer)
+  } catch (err) {
+    if (signal?.aborted) throw new DOMException('请求已中止', 'AbortError')
+    if (streamTimedOut) {
+      throw new AssistantRequestError('小满响应超时，请稍后重试或到「最近记录」查看原任务。', 504, 'ASSISTANT_STREAM_TIMEOUT')
+    }
+    throw err
   } finally {
+    cleanupStreamGuard()
     try { reader.releaseLock() } catch { /* ignore */ }
   }
 

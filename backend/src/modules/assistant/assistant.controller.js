@@ -210,9 +210,14 @@ function createAssistantController(activeService = service, { loadTemplate = loa
     res.setHeader('X-Accel-Buffering', 'no')
     if (typeof res.flushHeaders === 'function') res.flushHeaders()
 
+    // Node 18+ 中 express.json() 读完 POST body 后 req 会立刻触发 close，不能用 req.on('close') 判断断连；
+    // 必须监听 res.on('close') 且仅在尚未 writableEnded 时视为客户端提前断开。
     let closed = false
-    const onClose = () => { closed = true }
-    req.on('close', onClose)
+    const onClose = () => {
+      if (!res.writableEnded) closed = true
+    }
+    res.on('close', onClose)
+    if (!res.writableEnded && !res.destroyed) res.write(': ok\n\n')
 
     // 每 15s 发送 SSE 注释心跳，防止中间反代或弱网链路因空闲断开长连接
     const heartbeatTimer = setInterval(() => {
@@ -240,8 +245,8 @@ function createAssistantController(activeService = service, { loadTemplate = loa
       })
     } finally {
       clearInterval(heartbeatTimer)
-      req.off('close', onClose)
-      if (!closed && !res.writableEnded) res.end()
+      if (typeof res.off === 'function') res.off('close', onClose)
+      if (!res.writableEnded && !res.destroyed) res.end()
     }
   }
 

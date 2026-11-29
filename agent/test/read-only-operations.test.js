@@ -215,3 +215,21 @@ test('规则模式能用原话中的引号和门店名准备销售草稿', async
   assert.equal(out.preview.customer.name, '远山机电2号店');
   assert.equal(writes.length, 0);
 });
+
+test('口语待办提问（看看今天有哪些待办 / 今天有什么待办 / 看看待办）直达 H-workbench 并落最近记录', async () => {
+  const who = actor(['dashboard.view', 'sale.order.view', 'warehouse.task.view']);
+  for (const phrase of ['看看今天有哪些待办', '今天有什么待办？', '看看待办', '今日待办事项']) {
+    const h = setup();
+    const out = await h.read(who, phrase);
+    assert.equal(out.task?.graph, 'H-workbench', phrase);
+    assert.equal(out.task?.state, 'DONE', phrase);
+    assert.match(out.reply, /待处理销售订单.*3/, phrase);
+    assert.equal(listTaskViews(h.store, who).length, 1, phrase);
+    assert.equal(h.planned(), 0, phrase);
+  }
+  const hScoped = setup();
+  const scopedOut = await hScoped.read(who, '一仓今天有哪些待办');
+  assert.equal(scopedOut.task, null);
+  assert.match(scopedOut.reply, /可见仓库范围/);
+  assert.equal(hScoped.planned(), 0);
+});

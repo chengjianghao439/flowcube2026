@@ -231,7 +231,7 @@ function inventoryItem(text, preset, warehousePhrase, warehouses = []) {
   let keyword = preset ?? inventoryWords(text).withoutHead;
   if (warehousePhrase) keyword = keyword.replace(warehousePhrase, '');
   for (const w of warehouses) keyword = keyword.replace(w.name, '');
-  return inventoryProductCode(keyword.replace(/帮我查一下|帮我查|查一下|只查|只看|先查|还剩多少|还有多少|有多少|库存|在哪个仓|在哪|[？?。]/g, '')
+  return inventoryProductCode(keyword.replace(/帮我查一下|帮我查下|帮我查|查一下|查下|看下|只查|只看|先查|还剩多少|还有多少|有多少|库存|在哪个仓|在哪|[？?。]/g, '')
     .replace(/^(?:的|在|里|中|[，,:：\s])+|[的\s]+$/g, ''));
 }
 
@@ -3709,6 +3709,18 @@ async function continueTask(store, client, actor, text, opts) {
     if (task.graph === MANUAL_PURCHASE_GRAPH && (!nextGraph || nextGraph === MANUAL_PURCHASE_GRAPH)) {
       const merged = mergeManualPurchaseFollowUp(text, task.intent);
       return runManualPurchaseDraft(store, client, actor, text, { ...merged, task }, { resolveEntity });
+    }
+    if (task.graph === PROFILE_GRAPH && !nextGraph) {
+      const entityName = text.replace(/^(?:客户|供应商|采购商)\s*[:：是为]?\s*/, '').replace(/[。！!？?]+$/, '').trim();
+      if (entityName && entityName.length <= 40) {
+        assertTaskAccess(task, actor, store);
+        return runProfileQuery(store, client, actor, task.userText, {
+          task,
+          entityType: task.intent.entityType,
+          keyword: entityName,
+          onProgress: opts.onProgress,
+        });
+      }
     }
     if (task.graph === 'A-inventory' && !nextGraph) {
       if (task.intent.needsWarehouse) {

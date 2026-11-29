@@ -28,7 +28,7 @@ export const WORKBENCH_SOURCES = {
 
 const readWords = /查|看|状态|进度|卡在|卡点|卡住|为什么|为啥|怎么还|到哪|没退完|核销了(?:吗|没|多少)|还没核销|尚未核销|未核销|还有.*没核销|有没有核销|是否核销|解释/;
 const command = /(?:帮我|替我|请|我要|想要|马上|立即|直接|再|然后|顺便)\s*(?:把.{0,28}?)?(?:取消|删除|作废|审核|审批|确认|执行|登记|发货|出库|退款|付款|核销)(?!了|没|吗|多少|状态|进度)/;
-const warehouseFilter = /(?:只(?:查|看)|仅(?:查|看)|限定|指定|在)\s*[^，,！!？?。]{1,28}?仓(?:库)?(?:的|里|中|范围|[，,\s]|$)|[^，,！!？?。\s]{1,22}仓(?:库)?的?(?:岗位待办|退货)|[一二三四五六七八九十\d]+号?仓/;
+const warehouseFilter = /(?:只(?:查|看)|仅(?:查|看)|限定|指定|在)\s*[^，,！!？?。]{1,28}?仓(?:库)?(?:的|里|中|范围|[，,\s]|$)|[^，,！!？?。\s]{1,22}仓(?:库)?的?(?:岗位待办|待办|退货)|[一二三四五六七八九十\d]+号?仓/;
 
 export function operationsReadRoute(text) {
   const standard = text.match(/(?<![a-z0-9_-])(?:PR|SR|RC)\d{6,28}(?![a-z0-9_-])/gi) ?? [];
@@ -49,7 +49,8 @@ export function operationsReadRoute(text) {
   const returnType = namedReturnType ?? (isReturn ? defaultType : undefined);
   const taskStages = Object.entries(TASK_STAGES).filter(([, { label }]) => text.includes(label));
   const focusedWorkbench = taskStages.length === 1 && /(?:先|优先|待办|队列).{0,6}(?:看|做|处理|哪些|哪[几一]单)|(?:下一步|现在).{0,6}(?:看|做|处理)/.test(text);
-  const workbench = focusedWorkbench || /岗位待办|(?:我的|本岗(?:位)?|今天的|今日)待办|(?:我|本岗(?:位)?)(?:今天|现在|目前)(?:该|要|应该)?先(?:做|处理|看)(?:什么|哪些|哪[几一]单)/.test(text);
+  const workbench = focusedWorkbench
+    || /岗位待办|(?:我的|本岗(?:位)?|今天的|今日)待办|(?:看看|查(?:一下|下|看)?|看(?:一下|下)?|今天|今日|现在|目前).{0,6}(?:有(?:什么|哪些)|的)?待办(?:事项|任务)?|^(?:小满[，,:：\s]*)?(?:有什么|有哪些)?待办(?:事项|任务)?[？?。！!]*$|(?:我|本岗(?:位)?)(?:今天|现在|目前)(?:该|要|应该)?先(?:做|处理|看)(?:什么|哪些|哪[几一]单)/.test(text);
   if (!no && !isReturn && !workbench && /(?:待核销|部分核销|已核销)/.test(text)
       && /区别|什么意思|是什么|含义|解释/.test(text) && !command.test(text)) {
     return { kind: 'clarify', reply: Object.values(RECEIPT_STATES).map(([name, note]) => name + ' · ' + note).join('\n')
