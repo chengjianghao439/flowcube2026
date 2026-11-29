@@ -24,6 +24,7 @@
     "generate:status": "node scripts/generate-status-constants.js",
     "deploy:keygen": "bash scripts/setup-deploy-key.sh",
     "test:upload": "node --test tests/upload-limits.test.js",
+    "test:frontend-unit": "node scripts/run-frontend-unit-tests.cjs",
     "test:agent": "npm --prefix agent test",
     "test:export": "node --test tests/export-xlsx.test.js",
     "test:party-profile": "node --test tests/party-profile.test.js tests/sale-order-capacity.test.js",
