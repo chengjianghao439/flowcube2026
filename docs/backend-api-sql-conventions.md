@@ -633,3 +633,9 @@ Excel 日期单元格将 mysql2 的北京时间业务时刻转换为 UTC 分量�
 ### PDA 改单确认回执
 
 拆箱与容器归还分别以 `warehouse.adjustment-void.<拆箱项ID>`、`warehouse.adjustment-return.<归还项ID>` 保存回执。两条确认路由先锁原销售单与作业明细，核当前仓库范围及设备仓，再开始资源幂等操作。业务推进和回执一起提交。归还的原键回放还核对实扫库位。结果查询按员工、原键及具体明细定位，在原任务仓复核范围。前端只允许员工以完整的原请求重试，切换明细或库位需核对原操作。
+
+### 2026-11-30 批量明细写入、商品导入完善与导出补齐（Wave 4）
+
+- **批量写入收敛**：`purchase.service.js`（新建与编辑明细）、`sale.service.js`（非套单改单明细）与 `voucher-engine.js`（`insertEntries`）的循环逐行插入统一收敛为判空后的 `VALUES ?` 批量写入。
+- **商品导入补齐**：`importBudget.js` 将 `products` 列上限由 10 扩至 13，`import.service.js` 的 `buildProductTemplate` / `importProducts` 向后兼容既有 10 列并新增可选列（`商品分类`、`供应商`、`条码`）；每行在独立事务内调用 `generateMasterCode` 生成编码/SKU/条码（含 `ER_DUP_ENTRY` 一次换号重试）并同步写入 `product_units` 基准单位。
+- **导出路由补齐**：`export.routes.js` 新增 `GET /export/products`（`product.view`）、`GET /export/stockcheck`（`stockcheck.view` + 仓库范围）与 `GET /export/warehouse-tasks`（`warehouse.task.view` + 仓库范围），复用各自模块 `findAll` 与 `collectExportRows`。回归见 `tests/wave4-desktop-and-batch.test.js`。

@@ -1545,3 +1545,9 @@ Android 在打开安装界面前核对下载包哈希（清单提供时）、包
 权限分配在读到对应角色的权限后开放编辑，暂时无法读取时保留已有草稿。保存期间继续勾选时，成功回包用刚提交的权限更新该角色的编辑基线，后续勾选继续作为未保存草稿。查询条件标签使用当前主题的强调底色和文字色。盘点提交先保存本次改动，用账号和盘点单绑定的请求键核对结果。套单行操作返回套单详情，商业改单中的折扣只读。打印模板仅在当前编辑画布处理快捷键，框选始末使用同一指针。退货详情隐藏期间暂停八秒刷新。
 
 退货、调拨、波次、会计期间、扫码与利润报表按目标页面权限展示跳转入口。打印列表、打印机关联及运费来源读取失败时提供原位重试。十二月的年度结转入口依据当年的结转需求展示。
+
+### 2026-11-30 渲染性能、PDA 省电与列表导出补齐（Wave 4）
+
+- **可见性感知与共享观察器**：`DataTable` 的可滚动单元格监听由 `useSectionActive()` 控启停并经 `requestAnimationFrame` 合批、`MutationObserver` 读写分离；`TableTextPreview` 复用模块级单一 `ResizeObserver` 与全局 rAF 节流的 `resize` / `fonts.loadingdone` 监听；仪表盘趣味小组件 `OffWorkCountdown` 与 `SlackingCountdown` 仅在当前 section 可见时运行计时器，重新激活时立即校正时间。
+- **PDA 息屏暂停与页面一致化**：`useNetworkStatus` 与 `usePdaTodoCounts` 监听 `visibilitychange`，后台暂停心跳与 30s 轮询、回到前台立即补探；`/pda/picking` 按当前视图（`sku` / `order`）启用单路轮询，`/pda/pack` 选任务页补齐 `PdaRefreshButton` 与 20s 轮询。
+- **字体资源瘦身与列表导出**：`frontend/src/styles/fonts.css` 与 `frontend/src/assets/fonts/` 移除无用的俄语/希腊语/越南语及纯韩语切片；商品管理页接入 `/export/products`、库存盘点页接入 `/export/stockcheck`。

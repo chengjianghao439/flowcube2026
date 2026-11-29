@@ -1,9 +1,14 @@
-# FlowCube：将 ZPL/TSPL 字节以 RAW 作业提交到本机已安装的打印机（WinSpool）
+﻿# FlowCube：将 ZPL/TSPL 字节以 RAW 作业提交到本机已安装的打印机（WinSpool）
 # 打印机名由 Node 进程环境变量 FC_PRINTER_NAME 传入（UTF-16 环境块，避免命令行中文损坏）
 param(
-  [Parameter(Mandatory = $true)][string]$ZplPath
+  [Parameter(Mandatory = $true)][string]$ZplPath,
+  [int]$Copies = 1
 )
 $ErrorActionPreference = 'Stop'
+if ($Copies -lt 1 -or $Copies -gt 100) {
+  Write-Error "Invalid copies count: $Copies"
+  exit 4
+}
 if (-not (Test-Path -LiteralPath $ZplPath)) {
   Write-Error "ZPL file not found"
   exit 2
@@ -80,4 +85,16 @@ public static class FlowCubeRawPrint {
 }
 '@
 
-[FlowCubeRawPrint]::Send($PrinterName, $bytes)
+for ($i = 0; $i -lt $Copies; $i++) {
+  try {
+    [FlowCubeRawPrint]::Send($PrinterName, $bytes)
+  } catch {
+    $msg = $_.Exception.Message
+    if ($Copies -gt 1) {
+      Write-Error "$msg；已提交 $i 份，当前份结果需核对，请人工核对后再补打"
+    } else {
+      Write-Error $msg
+    }
+    exit 5
+  }
+}

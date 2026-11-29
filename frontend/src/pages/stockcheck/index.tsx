@@ -5,6 +5,7 @@ import { focusOrderEntryField } from '@/lib/orderEntryNavigation'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { toast } from '@/lib/toast'
+import { downloadExport } from '@/lib/exportDownload'
 import PageHeader from '@/components/shared/PageHeader'
 import DataTable from '@/components/shared/DataTable'
 import ListSummary from '@/components/shared/ListSummary'
@@ -100,6 +101,7 @@ export default function StockCheckPage() {
     <div className="space-y-4">
       <PageHeader title="库存盘点"
         description={!error && !isLoading && data?.truncated ? <><span role="status">已读取 {data.list.length.toLocaleString()} / 总匹配 {total.toLocaleString()} 单，请缩小查询范围。</span> 创建盘点单并填写实盘数量，提交后自动调整库存。</> : '创建盘点单并填写实盘数量，提交后自动调整库存。'}  actions={<>
+          <Button variant="outline" onClick={() => downloadExport('/export/stockcheck', { ...(keyword && { keyword }), ...(status && { status }) }).catch(e => toast.error((e as Error).message))}>导出</Button>
           <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
           {can(PERMISSIONS.STOCKCHECK_CREATE) ? <Button onClick={()=>setCreateOpen(true)}>新建盘点</Button> : undefined}
         </>} />

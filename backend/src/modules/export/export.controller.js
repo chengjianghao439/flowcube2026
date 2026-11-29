@@ -237,6 +237,30 @@ async function exportPurchasePriceTrend(req, res, next) {
   } catch (e) { next(e) }
 }
 
+async function exportProducts(req, res, next) {
+  try {
+    await sendExport(res, await exportService.getProductsExportPayload(req.query))
+  } catch (e) { next(e) }
+}
+
+async function exportStockcheck(req, res, next) {
+  try {
+    await sendExport(res, await exportService.getStockcheckExportPayload({
+      ...req.query,
+      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+    }))
+  } catch (e) { next(e) }
+}
+
+async function exportWarehouseTasks(req, res, next) {
+  try {
+    await sendExport(res, await exportService.getWarehouseTasksExportPayload({
+      ...req.query,
+      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+    }))
+  } catch (e) { next(e) }
+}
+
 module.exports = {
   exportPurchase,
   exportSale,
@@ -277,4 +301,7 @@ module.exports = {
   exportCompanies,
   exportProfitAnalysis,
   exportAging,
+  exportProducts,
+  exportStockcheck,
+  exportWarehouseTasks,
 }

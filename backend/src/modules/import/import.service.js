@@ -57,14 +57,55 @@ async function parseStockImportRows(fileBuffer) {
 
 async function buildProductTemplate() {
   const rows = [
-    ['商品名称*', '单位*', '型号*', '颜色*', '供应商型号', '进价*', '销售价A', '销售价B', '销售价C', '销售价D'],
-    ['示例商品', '个', 'ABC-100', '红色', 'ABC-替换件', '10.00', '15.00', '18.00', '20.00', '25.00'],
+    ['商品名称*', '单位*', '型号*', '颜色*', '供应商型号', '进价*', '销售价A', '销售价B', '销售价C', '销售价D', '商品分类', '供应商', '条码'],
+    ['示例商品', '个', 'ABC-100', '红色', 'ABC-替换件', '10.00', '15.00', '18.00', '20.00', '25.00', '', '', ''],
   ]
-  const widths = [22, 6, 12, 8, 16, 10, 10, 10, 10, 10]
+  const widths = [22, 6, 12, 8, 16, 10, 10, 10, 10, 10, 18, 18, 18]
   return {
     filename: '商品导入模板.xlsx',
     buffer: await buildWorkbookBuffer([{ name: '商品导入', rows, widths }]),
   }
+}
+
+async function loadImportCategoryMap() {
+  const [rows] = await pool.query('SELECT id, name, parent_id FROM product_categories WHERE deleted_at IS NULL')
+  const byId = new Map(rows.map((r) => [Number(r.id), r]))
+  const map = new Map()
+  const buildChain = (id) => {
+    const parts = []
+    let cur = byId.get(id)
+    const seen = new Set()
+    while (cur && !seen.has(cur.id)) {
+      seen.add(cur.id)
+      parts.unshift(String(cur.name || '').trim())
+      cur = cur.parent_id ? byId.get(Number(cur.parent_id)) : null
+    }
+    return parts
+  }
+  for (const row of rows) {
+    const id = Number(row.id)
+    const name = String(row.name || '').trim()
+    const chain = buildChain(id)
+    if (name && !map.has(name)) map.set(name, id)
+    if (chain.length > 1) {
+      map.set(chain.join(' > '), id)
+      map.set(chain.join('/'), id)
+    }
+  }
+  return map
+}
+
+async function loadImportSupplierMap() {
+  const [rows] = await pool.query('SELECT id, code, name FROM supply_suppliers WHERE deleted_at IS NULL')
+  const map = new Map()
+  for (const row of rows) {
+    const id = Number(row.id)
+    const name = String(row.name || '').trim()
+    const code = String(row.code || '').trim()
+    if (name && !map.has(name)) map.set(name, id)
+    if (code && !map.has(code)) map.set(code, id)
+  }
+  return map
 }
 
 async function importProducts({ fileBuffer }) {
@@ -86,52 +127,112 @@ async function importProducts({ fileBuffer }) {
     return price
   }
 
+  const cut = (v, max) => {
+    const s = String(v || '').trim()
+    return s ? s.slice(0, max) : null
+  }
+
+  const hasCategoryInput = dataRows.some((r) => String(r[10] || '').trim())
+  const hasSupplierInput = dataRows.some((r) => String(r[11] || '').trim())
+  const [categoryMap, supplierMap] = await Promise.all([
+    hasCategoryInput ? loadImportCategoryMap() : Promise.resolve(null),
+    hasSupplierInput ? loadImportSupplierMap() : Promise.resolve(null),
+  ])
+
   for (let index = 0; index < dataRows.length; index += 1) {
-    const [name, unit, spec, color, articleNumber, costPrice, salePriceA, salePriceB, salePriceC, salePriceD] = dataRows[index]
+    const [
+      name, unit, spec, color, articleNumber, costPrice,
+      salePriceA, salePriceB, salePriceC, salePriceD,
+      categoryName, supplierName, barcode,
+    ] = dataRows[index]
     if (!name || !unit || !spec || !color) {
       errors.push(`第${index + 2}行：名称、单位、型号、颜色、进价为必填`)
       continue
     }
 
+    let conn = null
     try {
-
       // 供应商型号：供应商给的型号文本，人工填写、缺省 NULL（2026-09 起不再自动生成货号/补齐6位）
       const finalArticle = String(articleNumber || '').trim() || null
-
       const cp = toPrice(costPrice, '进价', true)
       const pa = toPrice(salePriceA, '销售价A')
       const pb = toPrice(salePriceB, '销售价B')
       const pc = toPrice(salePriceC, '销售价C')
       const pd = toPrice(salePriceD, '销售价D')
-      const code = await generateMasterCode(pool, 'P', 'product_items')
 
-      const cut = (v, max) => {
-        const s = String(v || '').trim()
-        return s ? s.slice(0, max) : null
+      const categoryKey = String(categoryName || '').trim()
+      let categoryId = null
+      if (categoryKey) {
+        categoryId = categoryMap?.get(categoryKey) ?? null
+        if (!categoryId) throw new AppError(`商品分类「${categoryKey}」不存在`, 400)
       }
 
-      await pool.query(
-        `INSERT INTO product_items
-          (code, name, unit, spec, color, article_number, cost_price, sale_price, sale_price_a, sale_price_b, sale_price_c, sale_price_d)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-        [
-          code,
-          cut(name, 150),
-          cut(unit, 20),
-          cut(spec, 200),
-          cut(color, 60),
-          finalArticle,
-          cp,
-          pa ?? 0,
-          pa,
-          pb,
-          pc,
-          pd,
-        ],
+      const supplierKey = String(supplierName || '').trim()
+      let supplierId = null
+      if (supplierKey) {
+        supplierId = supplierMap?.get(supplierKey) ?? null
+        if (!supplierId) throw new AppError(`供应商「${supplierKey}」不存在`, 400)
+      }
+
+      const explicitBarcode = cut(barcode, 100)
+      const trimmedUnit = cut(unit, 20)
+
+      // 取号、写商品与写基准单位必须在同一事务内完成，遇撞号换号重试一次（对齐 products.service.js）
+      conn = await pool.getConnection()
+      await conn.beginTransaction()
+      let insertId = null
+      for (let attempt = 0; attempt < 2 && insertId == null; attempt += 1) {
+        const code = await generateMasterCode(conn, 'P', 'product_items')
+        const skuCode = await generateMasterCode(conn, 'SKU', 'product_items', 'sku_code')
+        const finalBarcode = explicitBarcode || await generateMasterCode(conn, 'BC', 'product_items', 'barcode')
+        try {
+          const [r] = await conn.query(
+            `INSERT INTO product_items
+              (code, sku_code, name, category_id, supplier_id, unit, spec, color, barcode, article_number, cost_price, sale_price, sale_price_a, sale_price_b, sale_price_c, sale_price_d)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+            [
+              code,
+              skuCode,
+              cut(name, 150),
+              categoryId,
+              supplierId,
+              trimmedUnit,
+              cut(spec, 200),
+              cut(color, 60),
+              finalBarcode,
+              finalArticle,
+              cp,
+              pa ?? 0,
+              pa,
+              pb,
+              pc,
+              pd,
+            ],
+          )
+          insertId = r.insertId
+        } catch (e) {
+          if (e.code !== 'ER_DUP_ENTRY' || attempt > 0) {
+            if (e.code === 'ER_DUP_ENTRY' && explicitBarcode) {
+              throw new AppError(`条码「${explicitBarcode}」已存在`, 409)
+            }
+            throw e
+          }
+        }
+      }
+      await conn.query(
+        `INSERT INTO product_units (product_id, unit_name, conversion_rate, is_base, sort_order)
+         VALUES (?, ?, 1, 1, 0)`,
+        [insertId, trimmedUnit],
       )
+      await conn.commit()
       success += 1
     } catch (error) {
+      if (conn) {
+        try { await conn.rollback() } catch { /* ignore rollback error */ }
+      }
       errors.push(`第${index + 2}行：${error instanceof AppError ? error.message : '导入失败（数据格式或约束不符）'}`)
+    } finally {
+      if (conn) conn.release()
     }
   }
 

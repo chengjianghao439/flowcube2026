@@ -253,10 +253,15 @@ async function createWithinTransaction(conn, { supplierId, supplierName, warehou
     [orderNo,supplierId,supplierName,warehouseId,warehouseName,expectedDate||null,total,remark||null,operator.userId,operator.realName]
   )
   const orderId = r.insertId
-  for(const item of folded) {
+  if (folded.length) {
+    const itemRows = folded.map(item => [
+      orderId, item.productId, item.productCode, item.productName, item.unit, item.entryUnit,
+      item.articleNumber || null, item.spec || null, item.color || null,
+      item.quantity, item.entryQty, item.conversionRate, item.unitPrice, item.amount, item.remark || null,
+    ])
     await conn.query(
-      `INSERT INTO purchase_order_items (order_id,product_id,product_code,product_name,unit,entry_unit,article_number,spec,color,quantity,entry_qty,conversion_rate,unit_price,amount,remark) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-      [orderId,item.productId,item.productCode,item.productName,item.unit,item.entryUnit,item.articleNumber||null,item.spec||null,item.color||null,item.quantity,item.entryQty,item.conversionRate,item.unitPrice,item.amount,item.remark||null]
+      `INSERT INTO purchase_order_items (order_id,product_id,product_code,product_name,unit,entry_unit,article_number,spec,color,quantity,entry_qty,conversion_rate,unit_price,amount,remark) VALUES ?`,
+      [itemRows],
     )
   }
   const [cashRows]=await conn.query('SELECT id,product_id,unit,quantity,unit_price,amount FROM purchase_order_items WHERE order_id=? ORDER BY id',[orderId])
@@ -320,10 +325,15 @@ async function update(id, { supplierId, supplierName, warehouseId, warehouseName
       [supplierId,supplierName,warehouseId,warehouseName,expectedDate||null,total,remark||null,id]
     )
     await conn.query('DELETE FROM purchase_order_items WHERE order_id=?', [id])
-    for(const item of folded) {
+    if (folded.length) {
+      const itemRows = folded.map(item => [
+        id, item.productId, item.productCode, item.productName, item.unit, item.entryUnit,
+        item.articleNumber || null, item.spec || null, item.color || null,
+        item.quantity, item.entryQty, item.conversionRate, item.unitPrice, item.amount, item.remark || null,
+      ])
       await conn.query(
-        `INSERT INTO purchase_order_items (order_id,product_id,product_code,product_name,unit,entry_unit,article_number,spec,color,quantity,entry_qty,conversion_rate,unit_price,amount,remark) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        [id,item.productId,item.productCode,item.productName,item.unit,item.entryUnit,item.articleNumber||null,item.spec||null,item.color||null,item.quantity,item.entryQty,item.conversionRate,item.unitPrice,item.amount,item.remark||null]
+        `INSERT INTO purchase_order_items (order_id,product_id,product_code,product_name,unit,entry_unit,article_number,spec,color,quantity,entry_qty,conversion_rate,unit_price,amount,remark) VALUES ?`,
+        [itemRows],
       )
     }
     const [cashRows]=await conn.query('SELECT id,product_id,unit,quantity,unit_price,amount FROM purchase_order_items WHERE order_id=? ORDER BY id',[id])

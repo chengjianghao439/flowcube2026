@@ -897,10 +897,17 @@ async function requestAdjustment(id, input) {
       ?? Number(orderRow.warehouse_id)
     const keptWarehouseName = oldItemRows.find(r => r.warehouse_name != null)?.warehouse_name
       ?? orderRow.warehouse_name
-    for (const item of commercial ? [] : folded) {
+    const nonCommercialItems = commercial ? [] : folded
+    if (nonCommercialItems.length) {
+      const itemRows = nonCommercialItems.map(item => [
+        id, keptWarehouseId, keptWarehouseName, item.productId, item.productCode, item.productName,
+        item.unit, item.entryUnit, item.articleNumber || null, item.spec || null, item.color || null,
+        item.quantity, item.entryQty, item.conversionRate, item.unitPrice, item.amount, item.remark || null,
+        item.allowDecimalQtySnapshot, 1, item.quantity, item.quantity,
+      ])
       await conn.query(
-        `INSERT INTO sale_order_items (order_id,warehouse_id,warehouse_name,product_id,product_code,product_name,unit,entry_unit,article_number,spec,color,quantity,entry_qty,conversion_rate,unit_price,amount,remark,allow_decimal_qty_snapshot,dispatched,reserved_qty,dispatched_qty) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)`,
-        [id, keptWarehouseId, keptWarehouseName, item.productId, item.productCode, item.productName, item.unit, item.entryUnit, item.articleNumber||null, item.spec||null, item.color||null, item.quantity, item.entryQty, item.conversionRate, item.unitPrice, item.amount, item.remark||null, item.allowDecimalQtySnapshot, item.quantity, item.quantity]
+        `INSERT INTO sale_order_items (order_id,warehouse_id,warehouse_name,product_id,product_code,product_name,unit,entry_unit,article_number,spec,color,quantity,entry_qty,conversion_rate,unit_price,amount,remark,allow_decimal_qty_snapshot,dispatched,reserved_qty,dispatched_qty) VALUES ?`,
+        [itemRows],
       )
     }
 

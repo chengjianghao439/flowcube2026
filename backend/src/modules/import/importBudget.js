@@ -3,7 +3,7 @@ const path = require('node:path')
 const AppError = require('../../utils/AppError')
 
 const LIMITS = Object.freeze({ uploadBytes: 5 * 1024 * 1024, zipEntries: 256, expandedBytes: 20 * 1024 * 1024, entryBytes: 8 * 1024 * 1024, compressionRatio: 100, rows: 1001, stringChars: 2048, stringBytes: 2 * 1024 * 1024, parseMs: 5000, heapMb: 96, concurrent: 2 })
-const ENTITIES = Object.freeze({ products: { columns: 10, sheets: 1 }, stock: { columns: 3, sheets: 2 }, customers: { columns: 7, sheets: 1 }, suppliers: { columns: 8, sheets: 1 }, priceListItems: { columns: 3, sheets: 1 } })
+const ENTITIES = Object.freeze({ products: { columns: 13, sheets: 1 }, stock: { columns: 3, sheets: 2 }, customers: { columns: 7, sheets: 1 }, suppliers: { columns: 8, sheets: 1 }, priceListItems: { columns: 3, sheets: 1 } })
 function budgetError() { return new AppError('导入文件超过安全预算，请按模板拆分为每批最多1000条数据', 400, 'IMPORT_BUDGET_EXCEEDED') }
 function invalidFile() { return new AppError('导入文件格式无效或已损坏', 400, 'IMPORT_FILE_INVALID') }
 

@@ -8,6 +8,10 @@ function validatePrintBudget(content, copies = 1) {
   return { content, copies }
 }
 async function submitBatch(opts, printCopy, batch) {
+  if (batch.copies > 1 && printCopy && printCopy.supportsBatchCopies === true) {
+    await printCopy({ printerName: opts.printerName, content: batch.content, copies: batch.copies })
+    return
+  }
   for (let i = 0; i < batch.copies; i += 1) {
     try { await printCopy({ printerName: opts.printerName, content: batch.content }) }
     catch (e) { throw new Error(`${e?.message || 'RAW 打印失败'}；已提交 ${i} 份，当前份结果需核对，请人工核对后再补打`) }

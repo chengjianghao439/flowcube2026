@@ -4,6 +4,7 @@ import { VirtualTableBody, VIRTUAL_TABLE_THRESHOLD } from './VirtualTableBody'
 import { Inbox } from 'lucide-react'
 import { TableTextPreview } from './TableTextPreview'
 import { TableColumnHeader } from './TableColumnHeader'
+import { useSectionActive } from '@/components/layout/SectionVisibilityContext'
 import type { TableColumn } from '@/types'
 
 interface DataTableProps<T extends object> {
@@ -47,13 +48,6 @@ interface DataTableProps<T extends object> {
 
 const scrollCellClass = 'overflow-x-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring'
 
-function updateCellScrollTabStop(cell: HTMLElement) {
-  const width = cell.clientWidth
-  const overflow = width > 0 && cell.scrollWidth > width
-  if (overflow && cell.tabIndex !== 0) cell.tabIndex = 0
-  if (!overflow && cell.hasAttribute('tabindex')) cell.removeAttribute('tabindex')
-}
-
 export default function DataTable<T extends object>({
   columns, data, loading = false, virtualized = false, preserveFocus = false, retainFocusedRow = false,
   rowKey = 'id' as keyof T, emptyText = '暂无数据', emptyState,
@@ -81,14 +75,23 @@ export default function DataTable<T extends object>({
     return () => observer.disconnect()
   }, [scrollLabel, tableRef, percentMinWidth, tableWidth])
 
+  const sectionActive = useSectionActive()
   const hasScrollableCells = orderedColumns.some(col => col.noWrap || isAction(String(col.key), col.title))
   useEffect(() => {
     const table = tableRef.current
-    if (!table || !hasScrollableCells) return
+    if (!table || !hasScrollableCells || !sectionActive) return
     const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(entries => {
-      entries.forEach(({ target }) => updateCellScrollTabStop(target as HTMLElement))
+      const updates: [HTMLElement, boolean][] = entries.map(({ target }) => {
+        const el = target as HTMLElement
+        return [el, el.scrollWidth > el.clientWidth + 1]
+      })
+      for (const [el, overflow] of updates) {
+        if (overflow) el.setAttribute('tabindex', '0')
+        else el.removeAttribute('tabindex')
+      }
     })
     let measured = new Set<HTMLElement>()
+    let frame = 0
     const measureCells = () => {
       const cells = new Set(table.querySelectorAll<HTMLElement>(':scope > tbody > tr > td > [data-table-cell-scroll]'))
       for (const cell of measured) {
@@ -96,24 +99,38 @@ export default function DataTable<T extends object>({
         resize?.unobserve(cell)
         cell.removeAttribute('tabindex')
       }
+      // 读写分离：先批量读取 scrollWidth/clientWidth，再统一写 tabindex，避免每格强制回流
+      const nextStates: [HTMLElement, boolean][] = []
       for (const cell of cells) {
         if (!measured.has(cell)) resize?.observe(cell)
-        updateCellScrollTabStop(cell)
+        nextStates.push([cell, cell.scrollWidth > cell.clientWidth + 1])
+      }
+      for (const [cell, overflow] of nextStates) {
+        if (overflow) cell.setAttribute('tabindex', '0')
+        else cell.removeAttribute('tabindex')
       }
       measured = cells
     }
+    const scheduleMeasure = () => {
+      if (frame) return
+      frame = window.requestAnimationFrame(() => {
+        frame = 0
+        measureCells()
+      })
+    }
     measureCells()
-    // 虚拟行挂载与内容换字会改变溢出，即使容器尺寸未变也重新测量。
-    const content = new MutationObserver(measureCells)
+    // 虚拟行挂载与内容换字会改变溢出，合并到下一帧统一测量避免重排风暴。
+    const content = new MutationObserver(scheduleMeasure)
     content.observe(table, {
       subtree: true, childList: true, characterData: true, attributeFilter: ['data-table-cell-scroll'],
     })
     return () => {
+      if (frame) window.cancelAnimationFrame(frame)
       content.disconnect()
       resize?.disconnect()
       for (const cell of measured) cell.removeAttribute('tabindex')
     }
-  }, [hasScrollableCells, tableRef])
+  }, [hasScrollableCells, sectionActive, tableRef])
 
   const enabledIds = useMemo(() => data.filter(row => !selectableCheck || selectableCheck(row))
     .map(row => Number((row as Record<string, unknown>)[String(rowKey)])), [data, rowKey, selectableCheck])

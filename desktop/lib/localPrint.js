@@ -58,15 +58,18 @@ function bufferForWindowsRaw(stringContent) {
   return Buffer.from(stringContent, 'utf8')
 }
 
-async function printZplWindowsRaw(printerName, payload) {
+async function printZplWindowsRaw(printerName, payload, copies = 1) {
   const directory = __dirname.replace(/([\\/])app\.asar(?=[\\/])/, '$1app.asar.unpacked')
   const script = path.join(directory, 'print-zpl-raw.ps1')
   await fs.promises.access(script, fs.constants.R_OK)
+  const count = Math.max(1, Math.min(100, Math.trunc(Number(copies) || 1)))
+  const timeoutMs = Math.min(180_000, RAW_TIMEOUT_MS + (count - 1) * 1500)
   await withLabelFile(payload, file => new Promise((resolve, reject) => {
     execFile(powershellExe(), [
-      '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, '-ZplPath', file,
+      '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script,
+      '-ZplPath', file, '-Copies', String(count),
     ], {
-      timeout: RAW_TIMEOUT_MS, maxBuffer: 1024 * 1024, windowsHide: true, encoding: 'buffer',
+      timeout: timeoutMs, maxBuffer: 1024 * 1024, windowsHide: true, encoding: 'buffer',
       env: { ...process.env, FC_PRINTER_NAME: printerName },
     }, (error, stdout, stderr) => {
       if (!error) return resolve()
@@ -77,7 +80,7 @@ async function printZplWindowsRaw(printerName, payload) {
 }
 
 /**
- * @param {{ content: string, printerName: string }} opts
+ * @param {{ content: string, printerName: string, copies?: number }} opts
  */
 async function printZpl(opts) {
   let content = stripUtf8Bom(String(opts?.content ?? '').trim())
@@ -90,21 +93,24 @@ async function printZpl(opts) {
   if (!isZpl) {
     throw new Error('RAW 格式异常：须为 ZPL（^XA…^XZ），请检查模板或打印机指令集设置')
   }
+  const copies = Math.max(1, Math.min(100, Math.trunc(Number(opts?.copies) || 1)))
   const kind = 'ZPL'
   const platform = os.platform()
   const winPayload = platform === 'win32' ? bufferForWindowsRaw(content) : null
   try {
     const n = winPayload ? winPayload.length : Buffer.byteLength(content, 'utf8')
-    console.log(`[FlowCube RAW] ${kind} ${n} bytes → ${printerName}`)
+    console.log(`[FlowCube RAW] ${kind} ${n} bytes x${copies} → ${printerName}`)
   } catch {
     /* 忽略 */
   }
   if (platform === 'win32') {
-    await printZplWindowsRaw(printerName, winPayload || Buffer.from(content, 'utf8'))
+    await printZplWindowsRaw(printerName, winPayload || Buffer.from(content, 'utf8'), copies)
     return
   }
   try {
-    await printZplViaLp(printerName, content)
+    for (let i = 0; i < copies; i += 1) {
+      await printZplViaLp(printerName, content)
+    }
   } catch (err) {
     const msg = err && err.message ? String(err.message) : String(err)
     throw new Error(
@@ -113,5 +119,6 @@ async function printZpl(opts) {
     )
   }
 }
+printZpl.supportsBatchCopies = os.platform() === 'win32'
 
 module.exports = { printZpl }

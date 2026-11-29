@@ -29,6 +29,9 @@ const sortingBinsService = require('../sorting-bins/sorting-bins.service')
 const accountingPeriodService = require('../accounting/accounting.period.service')
 const taxService = require('../accounting/accounting.tax.service')
 const companiesService = require('../accounting/companies.service')
+const productsService = require('../products/products.service')
+const stockcheckService = require('../stockcheck/stockcheck.service')
+const warehouseTasksQuery = require('../warehouse-tasks/warehouse-tasks.query')
 
 function buildDateStamp() {
   // 北京时间的 YYYYMMDD（文件名日期戳；此前 toLocaleDateString 依赖宿主区域设置）
@@ -1945,6 +1948,114 @@ async function getPurchasePriceTrendExportPayload(query = {}) {
   })
 }
 
+/** 商品档案导出 */
+async function getProductsExportPayload(query = {}) {
+  const { list } = await collectExportRows(productsService.findAll, query)
+  const rows = list.map((p) => ({
+    code: p.code || '',
+    sku_code: p.skuCode || '',
+    name: p.name || '',
+    category_name: p.categoryName || '—',
+    supplier_name: p.supplierName || '—',
+    unit: p.unit || '',
+    article_number: p.articleNumber || '',
+    spec: p.spec || '',
+    color: p.color || '',
+    barcode: p.barcode || '',
+    cost_price: p.costPrice ?? '',
+    sale_price_a: p.salePriceA ?? '',
+    sale_price_b: p.salePriceB ?? '',
+    sale_price_c: p.salePriceC ?? '',
+    sale_price_d: p.salePriceD ?? '',
+    is_active: p.isActive ? '启用' : '停用',
+    remark: p.remark || '',
+  }))
+  return buildExportPayload({
+    filenamePrefix: '商品档案',
+    sheetName: '商品档案',
+    columns: [
+      { header: '商品编码', key: 'code', width: 16 },
+      { header: 'SKU 编码', key: 'sku_code', width: 16 },
+      { header: '商品名称', key: 'name', width: 26 },
+      { header: '分类', key: 'category_name', width: 18 },
+      { header: '供应商', key: 'supplier_name', width: 18 },
+      { header: '单位', key: 'unit', width: 8 },
+      { header: '供应商型号', key: 'article_number', width: 16 },
+      { header: '型号', key: 'spec', width: 14 },
+      { header: '颜色', key: 'color', width: 10 },
+      { header: '条码', key: 'barcode', width: 18 },
+      { header: '进价', key: 'cost_price', width: 12 },
+      { header: '销售价A', key: 'sale_price_a', width: 12 },
+      { header: '销售价B', key: 'sale_price_b', width: 12 },
+      { header: '销售价C', key: 'sale_price_c', width: 12 },
+      { header: '销售价D', key: 'sale_price_d', width: 12 },
+      { header: '状态', key: 'is_active', width: 8 },
+      { header: '备注', key: 'remark', width: 24 },
+    ],
+    rows,
+  })
+}
+
+/** 盘点单列表导出 */
+async function getStockcheckExportPayload(query = {}) {
+  const { list } = await collectExportRows(stockcheckService.findAll, query)
+  const rows = list.map((c) => ({
+    check_no: c.checkNo || '',
+    warehouse_name: c.warehouseName || '',
+    check_type: Number(c.checkType) === 2 ? `分批盘点${c.scopeValue ? `·${c.scopeValue}` : ''}` : '全盘',
+    status_name: c.statusName || '',
+    operator_name: c.operatorName || '',
+    created_at: c.createdAt ? String(c.createdAt).slice(0, 16) : '',
+    remark: c.remark || '',
+  }))
+  return buildExportPayload({
+    filenamePrefix: '盘点单列表',
+    sheetName: '盘点单',
+    columns: [
+      { header: '盘点单号', key: 'check_no', width: 20 },
+      { header: '仓库', key: 'warehouse_name', width: 16 },
+      { header: '盘点类型', key: 'check_type', width: 14 },
+      { header: '状态', key: 'status_name', width: 10 },
+      { header: '经办人', key: 'operator_name', width: 12 },
+      { header: '创建时间', key: 'created_at', width: 18 },
+      { header: '备注', key: 'remark', width: 24 },
+    ],
+    rows,
+  })
+}
+
+/** 出库任务列表导出 */
+async function getWarehouseTasksExportPayload(query = {}) {
+  const { list } = await collectExportRows(warehouseTasksQuery.findAll, query)
+  const rows = list.map((t) => ({
+    task_no: t.taskNo || '',
+    sale_order_no: t.saleOrderNo || '',
+    customer_name: t.customerName || '',
+    warehouse_name: t.warehouseName || '',
+    status_name: t.statusName || '',
+    priority_name: t.priorityName || '',
+    assignee_name: t.assigneeName || '',
+    created_at: t.createdAt ? String(t.createdAt).slice(0, 16) : '',
+    remark: t.remark || '',
+  }))
+  return buildExportPayload({
+    filenamePrefix: '出库任务列表',
+    sheetName: '出库任务',
+    columns: [
+      { header: '任务单号', key: 'task_no', width: 20 },
+      { header: '销售单号', key: 'sale_order_no', width: 20 },
+      { header: '客户', key: 'customer_name', width: 20 },
+      { header: '仓库', key: 'warehouse_name', width: 16 },
+      { header: '状态', key: 'status_name', width: 10 },
+      { header: '优先级', key: 'priority_name', width: 10 },
+      { header: '执行人', key: 'assignee_name', width: 12 },
+      { header: '创建时间', key: 'created_at', width: 18 },
+      { header: '备注', key: 'remark', width: 24 },
+    ],
+    rows,
+  })
+}
+
 module.exports = {
   getPurchaseExportPayload,
   getSaleExportPayload,
@@ -1984,6 +2095,9 @@ module.exports = {
   getTaxAdjustmentsExportPayload,
   getCompaniesExportPayload,
   getProfitAnalysisExportPayload,
+  getProductsExportPayload,
+  getStockcheckExportPayload,
+  getWarehouseTasksExportPayload,
   // 导出仅供契约测试断言「未知态不得伪报快照」（tests/report-cost-basis.smoke.test.js）
   costBasisText,
   getAgingExportPayload,
