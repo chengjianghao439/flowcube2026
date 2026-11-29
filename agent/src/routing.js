@@ -75,9 +75,9 @@ export function activeTopicText(input) {
   return last ? text.slice(last.index + last[0].length).trim() : text;
 }
 
-// 只有查库存的指令与仓库说明，未提供具体商品。
+// 只有查库存的指令与仓库说明（或泛指“某个商品/商品”），未提供具体商品。
 export function missingInventoryProduct(text) {
-  const match = /^(?:(?:小满|请|帮我|麻烦)[，,:：\s]*)*(?:只查|只看|查询一下|查一下|查询|查看|看一下|看看|查|看)\s*(?:(.{1,32}?[仓倉](?:库|庫)?)(?:的|里(?:的)?|中(?:的)?)?\s*)?(?:库存|现存|可用量)[：:。！!？?]*$/.exec(text);
+  const match = /^(?:(?:小满|请|帮我|麻烦)[，,:：\s]*)*(?:只查|只看|查询一下|查一下|查下|查询|查看|看一下|看下|看看|查|看)\s*(?:(.{1,32}?[仓倉](?:库|庫)?)(?:的|里(?:的)?|中(?:的)?)?\s*)?(?:(?:某(?:个|款|种|件)?|一个|指定|任意)?(?:商品|产品|货品|物品)(?:的)?\s*)?(?:库存|现存|可用量)[：:。！!？?]*$/.exec(text);
   if (!match) return null;
   return { warehouseKeyword: match[1] };
 }

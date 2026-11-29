@@ -88,7 +88,21 @@ async function fixture({ dataDir, seed = [], defaultLoader = false } = {}) {
     });
     return { status: response.status, body: await response.json() };
   };
-  return { users, directory, service, request, flowCalls, loads: () => loads,
+  const streamRequest = async (path, { id = 11, body, headers = {} } = {}) => {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/api/assistant${path}`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(5000),
+      headers: {
+        ...(id ? { Authorization: `Bearer ${token(id)}` } : {}),
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+        ...headers,
+      },
+      body: JSON.stringify(body ?? {}),
+    });
+    return { status: response.status, contentType: response.headers.get('content-type') || '', text: await response.text() };
+  };
+  return { users, directory, service, request, streamRequest, flowCalls, loads: () => loads,
     close: async () => { await new Promise(resolve => server.close(resolve)); if (!dataDir) await rm(directory, { recursive: true, force: true }); } };
   } catch (error) {
     if (!dataDir) await rm(directory, { recursive: true, force: true });
@@ -458,3 +472,29 @@ test('最近记录支持本人删除，执行中拒绝，删除后重启不恢�
     }, { dataDir: directory });
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
+
+test('POST /api/assistant/chat-stream 在 express.json 读完请求体后仍正常推送 status/done 事件并结束流', () => usingFixture(async f => {
+  const res = await f.streamRequest('/chat-stream', { body: { message: '查二仓合成铰链库存' } });
+  assert.equal(res.status, 200);
+  assert.match(res.contentType, /text\/event-stream/i);
+  assert.match(res.text, /event: status\ndata:/);
+  assert.match(res.text, /event: done\ndata:/);
+  const doneLine = res.text.split(/\r?\n\r?\n/)
+    .find(chunk => chunk.includes('event: done'))
+    ?.split(/\r?\n/)
+    .find(line => line.startsWith('data:'));
+  assert.ok(doneLine, '应收到完整的 done 事件载荷');
+  const parsed = JSON.parse(doneLine.slice(5).trim());
+  assert.equal(parsed.success, true);
+  assert.equal(parsed.data.task?.graph, 'A-inventory');
+  assert.equal(parsed.data.task?.state, 'DONE');
+
+  // 流式对话产生的任务立即可在最近记录中查到
+  const listed = await f.request('/tasks');
+  assert.ok(listed.body.data.tasks.some(t => t.id === parsed.data.task.id));
+
+  // 参数错误时返回 error 事件并正常关闭流，不挂起
+  const bad = await f.streamRequest('/chat-stream', { body: { message: '' } });
+  assert.equal(bad.status, 200);
+  assert.match(bad.text, /event: error\ndata:/);
+}));

@@ -47,11 +47,11 @@ export function profileQueryRequest(text) {
   const stripped = t.replace(/^(?:小满[，,:\s]*)?(?:请|帮我|麻烦|给我|帮忙)?\s*(?:查(?:一下|询|看)?|看看|看一下|了解(?:一下)?|介绍(?:一下)?|说说)\s*/, '').trim();
   const patterns = entityType === 'supplier'
     ? [
-      /(?:供应商|采购商)\s*[:：是为]?\s*([^，,。！？!?\s]{2,30}?)(?=的|平时|经常|常采|供|交期|画像|习惯|履约|$)/,
+      /(?:供应商|采购商)\s*[:：是为]?\s*(?!的|平时|经常|一般|通常|常采|供(?:什么|哪些|货)|交期|画像|习惯|条款|履约|到货率)([^，,。！？!?\s]{2,30}?)(?=的|平时|经常|常采|供|交期|画像|习惯|履约|$)/,
       /([^，,。！？!?\s]{2,30}?)(?:平时|经常|一般|通常|的)?(?:常采|供(?:哪些|什么)货|供货|交期|画像|习惯|条款|履约|到货率)/,
     ]
     : [
-      /(?:客户)\s*[:：是为]?\s*([^，,。！？!?\s]{2,30}?)(?=的|平时|经常|常买|爱买|画像|习惯|偏好|复购|$)/,
+      /(?:客户)\s*[:：是为]?\s*(?!的|平时|经常|一般|通常|都?买(?:什么|哪些)|常买|爱买|画像|习惯|偏好|复购|常用)([^，,。！？!?\s]{2,30}?)(?=的|平时|经常|常买|爱买|画像|习惯|偏好|复购|$)/,
       /([^，,。！？!?\s]{2,30}?)(?:平时|经常|一般|通常|的)?(?:都?买(?:什么|哪些)|常买|爱买|画像|习惯|偏好|复购|常用(?:仓库|快递|物流))/,
     ];
 
@@ -60,13 +60,27 @@ export function profileQueryRequest(text) {
     const m = re.exec(stripped);
     if (!m) continue;
     const candidate = cleanName(m[1]);
-    if (candidate && !/^(?:哪个|哪些|什么|客户|供应商|采购商|所有|全部|这个|那个|采购订单|进货订单|销售订单|订单|单据|逾期)$/.test(candidate)) {
+    if (
+      candidate
+      && !/^(?:哪个|哪些|什么|某(?:个|家|位)?(?:客户|供应商|采购商)?|一个(?:客户|供应商|采购商)|客户|供应商|采购商|所有|全部|这个|那个|采购订单|进货订单|销售订单|订单|单据|逾期)$/.test(candidate)
+      && !/(?:平时|买什么|买哪些|常买|常采|供什么|供哪些|画像|习惯|偏好|交期|履约)/.test(candidate)
+    ) {
       keyword = candidate;
       break;
     }
   }
 
-  if (!keyword) return null;
+  if (!keyword) {
+    if (/(?:怎么|如何|是什么|什么意思|概念|区别|原理|解释)/.test(t)) return null;
+    if (/^(?:(?:小满|请|帮我|麻烦|给我)[，,:：\s]*)*(?:查|看|了解)|平时(?:都)?买|常买|常采/.test(t)) {
+      return {
+        graph: PROFILE_GRAPH,
+        entityType,
+        missingKeyword: true,
+      };
+    }
+    return null;
+  }
   return {
     graph: PROFILE_GRAPH,
     entityType,
@@ -144,6 +158,16 @@ export async function runProfileQuery(store, client, actor, text, params = {}) {
   }
 
   const labelText = entityType === 'supplier' ? '供应商' : '客户';
+  if (params.missingKeyword || (!entityId && !effectiveKeyword)) {
+    task.intent = { graph: PROFILE_GRAPH, entityType, intake: true };
+    store.save(task);
+    return {
+      task,
+      reply: entityType === 'supplier'
+        ? '请告诉我具体供应商名称，我可以帮你查常采商品、履约交期和合作习惯备注。'
+        : '请告诉我具体客户名称，我可以帮你查他平时常买的商品、常用发货仓和历史习惯备注。',
+    };
+  }
   if (!entityId && effectiveKeyword) {
     params.onProgress?.(`正在查找${labelText}「${effectiveKeyword}」…`);
     try {

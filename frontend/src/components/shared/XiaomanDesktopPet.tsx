@@ -8,6 +8,7 @@ import {
   Info,
   Loader2,
   RotateCcw,
+  Square,
   X,
 } from 'lucide-react'
 import { streamAssistantChat } from '@/api/assistant'
@@ -44,10 +45,11 @@ const VERTICAL_MARGIN = 12
 const DRAG_THRESHOLD_PX = 5
 const STORAGE_KEY = 'xiaoman_pet_pos_v1'
 
-const QUICK_PROMPTS = [
-  '查下某个商品库存',
-  '帮我查客户平时买什么',
-  '看看今天有哪些待办',
+const QUICK_PROMPTS: { label: string; text: string; autoSend: boolean }[] = [
+  { label: '看看今天有哪些待办', text: '看看今天有哪些待办', autoSend: true },
+  { label: '哪些商品需要补货', text: '哪些商品需要补货', autoSend: true },
+  { label: '查商品库存', text: '查库存：', autoSend: false },
+  { label: '查客户常买与习惯', text: '查客户习惯：', autoSend: false },
 ]
 
 function getViewportSize() {
@@ -284,8 +286,16 @@ export function XiaomanDesktopPet() {
     navigate('/assistant')
   }
 
+  function stopCurrentRequest() {
+    abortRef.current?.abort()
+    abortRef.current = null
+    setBusy(false)
+    setProgressLabel('')
+  }
+
   function resetConversation() {
     abortRef.current?.abort()
+    abortRef.current = null
     setMessages([])
     setConversationId(undefined)
     setActiveTaskId(undefined)
@@ -324,6 +334,7 @@ export function XiaomanDesktopPet() {
       if (controller.signal.aborted) return
       if (data.conversationId) setConversationId(data.conversationId)
       if (data.task?.id) setActiveTaskId(data.task.id)
+      else if (data.detachTask) setActiveTaskId(undefined)
       const replyText = data.reply || data.task?.reply || '已处理完成。'
       setMessages(prev => [
         ...prev,
@@ -339,6 +350,7 @@ export function XiaomanDesktopPet() {
       ])
     } catch (err) {
       if (controller.signal.aborted) return
+      if (choiceId == null && trimmed) setInput(trimmed)
       const errMsg = err instanceof Error ? err.message : '暂时无法联系小满，请稍后再试。'
       setMessages(prev => [
         ...prev,
@@ -517,15 +529,19 @@ export function XiaomanDesktopPet() {
                 <div className="flex flex-wrap gap-1.5">
                   {QUICK_PROMPTS.map(prompt => (
                     <button
-                      key={prompt}
+                      key={prompt.label}
                       type="button"
                       className="rounded-[8px] border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11.5px] text-slate-600 transition-colors hover:border-blue-300 hover:bg-blue-50/70 hover:text-blue-700"
                       onClick={() => {
-                        setInput(prompt)
-                        inputRef.current?.focus()
+                        if (prompt.autoSend) {
+                          void sendText(prompt.text)
+                        } else {
+                          setInput(prompt.text)
+                          inputRef.current?.focus()
+                        }
                       }}
                     >
-                      {prompt}
+                      {prompt.label}
                     </button>
                   ))}
                 </div>
@@ -602,15 +618,27 @@ export function XiaomanDesktopPet() {
                   }
                 }}
               />
-              <button
-                type="button"
-                disabled={busy || !input.trim()}
-                aria-label="发送给小满"
-                onClick={() => void sendText(input)}
-                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] bg-blue-600 text-white transition-colors hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-400"
-              >
-                <ArrowUp className="h-3.5 w-3.5" />
-              </button>
+              {busy ? (
+                <button
+                  type="button"
+                  aria-label="停止本次查询"
+                  title="停止本次查询"
+                  onClick={stopCurrentRequest}
+                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] bg-slate-700 text-white transition-colors hover:bg-slate-900"
+                >
+                  <Square className="h-3 w-3 fill-current" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={!input.trim()}
+                  aria-label="发送给小满"
+                  onClick={() => void sendText(input)}
+                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] bg-blue-600 text-white transition-colors hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-400"
+                >
+                  <ArrowUp className="h-3.5 w-3.5" />
+                </button>
+              )}
             </div>
           </div>
         </section>

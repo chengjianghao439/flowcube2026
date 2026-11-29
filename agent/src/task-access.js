@@ -122,7 +122,7 @@ export function assertTaskAccess(task, actor, store) {
         })()
         : task.graph === PROFILE_GRAPH
           ? (() => {
-            const miss = checkProfilePermission(actor, task.result?.entityType || 'customer');
+            const miss = checkProfilePermission(actor, task.result?.entityType || task.intent?.entityType || 'customer');
             return miss ? [miss] : [];
           })()
           : READ_PERMISSIONS[task.graph];

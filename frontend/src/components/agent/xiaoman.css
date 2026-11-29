@@ -278,12 +278,12 @@
   color: hsl(var(--muted-foreground));
 }
 
-/* ── 流式进度条 ── */
+/* ── 流式进度条（位于输入框正上方，与 .xiaoman-input-box 左缘齐平） ── */
 .xiaoman-progress-pill {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  margin: 8px 0 6px 40px;
+  margin: 0 0 8px;
   padding: 6px 12px;
   border-radius: 8px;
   border: 1px solid hsl(var(--primary) / 0.22);
