@@ -174,8 +174,10 @@ function triggerPackagedUpdateCheck(win) {
     })
   }
   setTimeout(runCheck, PACKAGED_UPDATE_CHECK_DELAY_MS)
-  packagedUpdateTimer = setInterval(runCheck, PACKAGED_UPDATE_CHECK_INTERVAL_MS)
-  if (typeof packagedUpdateTimer.unref === 'function') packagedUpdateTimer.unref()
+  if (typeof setInterval === 'function') {
+    packagedUpdateTimer = setInterval(runCheck, PACKAGED_UPDATE_CHECK_INTERVAL_MS)
+    if (typeof packagedUpdateTimer.unref === 'function') packagedUpdateTimer.unref()
+  }
 }
 
 onRenderer('flowcube:api-origin-ready', (event) => {

@@ -62,7 +62,7 @@ test('authMiddleware 并行查询会话族与仓库范围，且会话失效时�
   assert.deepEqual(req.user.warehouseIds, [1, 3])
 })
 
-test('requirePermission / requireAnyPermission 超管跳过权限表查询，普通角色仍按库校验', () => {
+test('requirePermission / requireAnyPermission 全角色经 loadRolePermissions 校验且超管仍按库权限放行', () => {
   let loadCalls = 0
   const auth = loadAuthModule({
     jsonwebtoken: {},
@@ -70,7 +70,7 @@ test('requirePermission / requireAnyPermission 超管跳过权限表查询，普
     './loadRolePermissions': {
       loadRolePermissions: (req, _res, next) => {
         loadCalls += 1
-        req.user.permissions = ['sale.order.view']
+        req.user.permissions = req.user.roleId === 1 ? ['*'] : ['sale.order.view']
         next()
       },
     },
@@ -81,34 +81,33 @@ test('requirePermission / requireAnyPermission 超管跳过权限表查询，普
     '../utils/requestContext': { updateRequestContext: () => {} },
   })
 
-  // 超管调用 requirePermission：直通且不查权限表
+  // 超管经 loadRolePermissions 查库后放行（满足岗位迁移零信任权限契约）
   let err = 'unset'
   auth.requirePermission('sale.order.create')({ user: { roleId: 1 } }, {}, (e) => { err = e })
   assert.equal(err, undefined)
-  assert.equal(loadCalls, 0)
+  assert.equal(loadCalls, 1)
 
-  // 超管调用 requireAnyPermission：直通且不查权限表
   err = 'unset'
   auth.requireAnyPermission(['sale.order.create', 'sale.order.view'])({ user: { roleId: 1 } }, {}, (e) => { err = e })
   assert.equal(err, undefined)
-  assert.equal(loadCalls, 0)
+  assert.equal(loadCalls, 2)
 
   // 空权限数组即使超管也不得放行
   err = 'unset'
   auth.requireAnyPermission([])({ user: { roleId: 1 } }, {}, (e) => { err = e })
   assert.equal(err?.statusCode, 403)
-  assert.equal(loadCalls, 1)
+  assert.equal(loadCalls, 3)
 
   // 普通角色仍每次加载权限并校验
   err = 'unset'
   auth.requirePermission('sale.order.view')({ user: { roleId: 2 } }, {}, (e) => { err = e })
   assert.equal(err, undefined)
-  assert.equal(loadCalls, 2)
+  assert.equal(loadCalls, 4)
 
   err = 'unset'
   auth.requirePermission('sale.order.create')({ user: { roleId: 2 } }, {}, (e) => { err = e })
   assert.equal(err?.statusCode, 403)
-  assert.equal(loadCalls, 3)
+  assert.equal(loadCalls, 5)
 })
 
 test('assistant.routes.js 仍显式挂载 loadRolePermissions 以保障小满运行时读取 req.user.permissions', () => {

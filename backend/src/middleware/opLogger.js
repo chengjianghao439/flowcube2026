@@ -125,16 +125,16 @@ function opLogger(req, res, next) {
     const statusCode = res.statusCode
     const needsEventInsert = Boolean(operation && req.documentChangeHandled !== true)
     ;(async () => {
-      if (!needsEventInsert) {
-        // 无需写入 document_operation_events 时省去 getConnection + BEGIN/COMMIT 事务开销
-        await pool.query(
-          'UPDATE operation_logs SET user_id=?,user_name=?,status_code=?,document_change_handled=? WHERE id=?',
-          [userId(), userName(), statusCode, req.documentChangeHandled === true ? 1 : null, logged.insertId],
-        )
-        return
-      }
       const conn = await pool.getConnection()
       try {
+        if (!needsEventInsert) {
+          // 无需写入 document_operation_events 时省去 BEGIN/COMMIT 两次事务往返
+          await conn.query(
+            'UPDATE operation_logs SET user_id=?,user_name=?,status_code=?,document_change_handled=? WHERE id=?',
+            [userId(), userName(), statusCode, req.documentChangeHandled === true ? 1 : null, logged.insertId],
+          )
+          return
+        }
         await conn.beginTransaction()
         await conn.query('UPDATE operation_logs SET user_id=?,user_name=?,status_code=?,document_change_handled=? WHERE id=?',
           [userId(), userName(), statusCode, req.documentChangeHandled === true ? 1 : null, logged.insertId])
@@ -148,7 +148,7 @@ function opLogger(req, res, next) {
         )
         await conn.commit()
       } catch (error) {
-        await conn.rollback()
+        if (needsEventInsert) await conn.rollback()
         throw error
       } finally {
         conn.release()

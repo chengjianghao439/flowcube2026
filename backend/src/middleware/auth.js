@@ -116,7 +116,6 @@ function permissionMiddleware(permissionCode, options = {}) {
 function requirePermission(permissionCode, options = {}) {
   const checker = permissionMiddleware(permissionCode, options)
   return (req, res, next) => {
-    if (isSuperAdmin(req, options)) return next()
     loadRolePermissions(req, res, (error) => {
       if (error) return next(error)
       return checker(req, res, next)
@@ -137,7 +136,6 @@ function requirePermission(permissionCode, options = {}) {
 function requireAnyPermission(permissionCodes = [], options = {}) {
   const codes = permissionCodes.filter(Boolean)
   return (req, res, next) => {
-    if (codes.length && isSuperAdmin(req, options)) return next()
     loadRolePermissions(req, res, (error) => {
       if (error) return next(error)
       if (codes.some((code) => hasPermission(req, code, options))) return next()
