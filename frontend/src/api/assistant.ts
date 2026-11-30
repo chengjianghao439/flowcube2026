@@ -233,12 +233,12 @@ async function streamAssistantEndpoint<T>(
     }
     if (streamErr) throw streamErr
     if (finalData === null) {
-      throw new AssistantRequestError('流式响应提前中断，请刷新查看会话状态。', 502, 'STREAM_INCOMPLETE')
+      throw new AssistantRequestError('流式响应提前中断，请刷新查看对话状态。', 502, 'STREAM_INCOMPLETE')
     }
     return finalData
   } catch (err) {
     if (timedOut) {
-      throw new AssistantRequestError('等待小满响应超时，请稍后重试或查看原会话状态。', 408, 'STREAM_TIMEOUT')
+      throw new AssistantRequestError('等待小满响应超时，请稍后重试或查看原对话状态。', 408, 'STREAM_TIMEOUT')
     }
     throw err
   } finally {

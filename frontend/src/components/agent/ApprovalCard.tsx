@@ -20,7 +20,7 @@ const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
   executing: { label: '执行中…', cls: 'bg-blue-100 text-blue-800 border-blue-200' },
   verifying: { label: '回查验证中…', cls: 'bg-blue-100 text-blue-800 border-blue-200' },
   result_unknown: { label: '结果待核对', cls: 'bg-orange-100 text-orange-800 border-orange-200' },
-  succeeded: { label: '已落库核验', cls: 'bg-emerald-100 text-emerald-800 border-emerald-200' },
+  succeeded: { label: '已保存核验', cls: 'bg-emerald-100 text-emerald-800 border-emerald-200' },
   failed: { label: '未成功', cls: 'bg-rose-100 text-rose-800 border-rose-200' },
   rejected: { label: '已取消', cls: 'bg-slate-100 text-slate-600 border-slate-200' },
   expired: { label: '预览已过期', cls: 'bg-slate-100 text-slate-600 border-slate-200' },
@@ -169,7 +169,7 @@ export default function ApprovalCard({
           <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs text-emerald-900">
             <span className="inline-flex items-center gap-1.5 font-medium">
               <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-              <span>已通过极序事务校验并落库{verifiedNo ? `（单号：${verifiedNo}）` : ''}</span>
+              <span>已通过极序事务校验并保存{verifiedNo ? `（单号：${verifiedNo}）` : ''}</span>
             </span>
             {verifiedRoute && (
               <button

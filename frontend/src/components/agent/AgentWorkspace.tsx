@@ -374,7 +374,7 @@ function WorkspaceInner() {
                       )}
                       <button
                         type="button"
-                        title="重命名会话"
+                        title="重命名对话"
                         onClick={e => {
                           e.stopPropagation()
                           setRenamingId(s.id)
@@ -388,7 +388,7 @@ function WorkspaceInner() {
                       </button>
                       <button
                         type="button"
-                        title="删除会话"
+                        title="删除对话"
                         onClick={e => {
                           e.stopPropagation()
                           void deleteSession(s.id)

@@ -28,7 +28,7 @@ import { toast } from '@/lib/toast'
 const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
   ok: { label: '成功', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
   proposed: { label: '生成确认卡', cls: 'bg-blue-50 text-blue-700 border-blue-200' },
-  recovered: { label: '回执恢复', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+  recovered: { label: '结果恢复', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
   denied: { label: '权限拦截', cls: 'bg-amber-50 text-amber-800 border-amber-200' },
   error: { label: '报错', cls: 'bg-rose-50 text-rose-700 border-rose-200' },
 }
@@ -125,7 +125,7 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
             <span className="text-xs font-medium text-emerald-700 tabular-nums">{kpi.successRate}</span>
           </div>
           {kpi.totalSessions > 0 && (
-            <div className="text-[11px] text-muted-foreground mt-0.5">活跃会话 {kpi.totalSessions} 个</div>
+            <div className="text-[11px] text-muted-foreground mt-0.5">活跃对话 {kpi.totalSessions} 个</div>
           )}
         </div>
 
@@ -189,7 +189,7 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-900">
               <ThumbsDown className="h-3.5 w-3.5" />
-              <span>待处理员工点踩反馈（{pendingDownList.length} 条）— 可直查会话工具轨迹或一键沉淀为全局经验</span>
+              <span>待处理员工点踩反馈（{pendingDownList.length} 条）— 可直查对话工具轨迹或一键沉淀为全局经验</span>
             </div>
           </div>
           <div className="space-y-1.5">
@@ -222,7 +222,7 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
                       onClick={() => setSessionFilter(fb.conversationId || '')}
                     >
                       <Filter className="h-3 w-3 mr-1" />
-                      查会话轨迹
+                      查对话轨迹
                     </Button>
                   )}
                   <Button
@@ -274,7 +274,7 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
             <SelectItem value="proposed">生成确认卡</SelectItem>
             <SelectItem value="denied">权限拦截</SelectItem>
             <SelectItem value="error">报错</SelectItem>
-            <SelectItem value="recovered">回执恢复</SelectItem>
+            <SelectItem value="recovered">结果恢复</SelectItem>
           </SelectContent>
         </Select>
         <Select value={String(days)} onValueChange={v => setDays(Number(v))}>
@@ -289,7 +289,7 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
         </Select>
         {sessionFilter && (
           <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-blue-50 border border-blue-200 text-xs text-blue-800">
-            <span>会话：{sessionFilter.slice(0, 8)}…</span>
+            <span>对话：{sessionFilter.slice(0, 8)}…</span>
             <button type="button" onClick={() => setSessionFilter('')} className="hover:text-blue-950">
               <X className="h-3 w-3" />
             </button>

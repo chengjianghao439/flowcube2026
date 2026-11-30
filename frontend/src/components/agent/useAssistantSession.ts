@@ -93,7 +93,7 @@ export function useAssistantSession() {
       setMessages(detail.messages || [])
       setProposals(detail.proposals || [])
     } catch (err) {
-      setError(err instanceof Error ? err.message : '加载会话失败')
+      setError(err instanceof Error ? err.message : '加载对话失败')
     }
   }, [])
 
@@ -363,7 +363,7 @@ export function useAssistantSession() {
       }
       return true
     } catch (err) {
-      setError(err instanceof Error ? err.message : '重命名会话失败')
+      setError(err instanceof Error ? err.message : '重命名对话失败')
       return false
     }
   }, [activeSessionId])
@@ -375,7 +375,7 @@ export function useAssistantSession() {
       if (sessionId === activeSessionId) startNewSession()
       await refreshSessions()
     } catch (err) {
-      setError(err instanceof Error ? err.message : '删除会话失败')
+      setError(err instanceof Error ? err.message : '删除对话失败')
     }
   }, [activeSessionId, refreshSessions, startNewSession])
 

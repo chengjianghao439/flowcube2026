@@ -432,7 +432,7 @@ export function XiaomanDesktopPet() {
               </button>
               <button
                 type="button"
-                title="在完整工作区继续此会话"
+                title="在完整工作区继续此对话"
                 onClick={openFullWorkspace}
                 className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-700 hover:bg-slate-600 text-[11px]"
               >

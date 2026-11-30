@@ -147,47 +147,47 @@ function createMysqlSessionStore(dbPool = pool) {
     },
 
     async updateSession(sessionId, userId, patch = {}) {
-      const fields = []
+      const setClauses = []
       const params = []
       if (patch.title !== undefined) {
-        fields.push('title = ?')
+        setClauses.push('title = ?')
         params.push(String(patch.title || '新对话').trim().slice(0, 160) || '新对话')
       }
       if (patch.status !== undefined) {
-        fields.push('status = ?')
+        setClauses.push('status = ?')
         params.push(patch.status)
       }
       if (patch.summaryText !== undefined) {
-        fields.push('summary_text = ?')
+        setClauses.push('summary_text = ?')
         params.push(patch.summaryText)
       }
       if (patch.summaryThroughSeq !== undefined) {
-        fields.push('summary_through_seq = ?')
+        setClauses.push('summary_through_seq = ?')
         params.push(Number(patch.summaryThroughSeq || 0))
       }
       if (patch.activeContext !== undefined) {
-        fields.push('active_context_json = ?')
+        setClauses.push('active_context_json = ?')
         params.push(toJsonParam(patch.activeContext))
       }
       if (patch.unlockedTools !== undefined) {
-        fields.push('unlocked_tools_json = ?')
+        setClauses.push('unlocked_tools_json = ?')
         params.push(toJsonParam(Array.isArray(patch.unlockedTools) ? [...new Set(patch.unlockedTools)] : []))
       }
       if (patch.addInputTokens) {
-        fields.push('total_input_tokens = total_input_tokens + ?')
+        setClauses.push('total_input_tokens = total_input_tokens + ?')
         params.push(Math.max(0, Math.round(Number(patch.addInputTokens) || 0)))
       }
       if (patch.addOutputTokens) {
-        fields.push('total_output_tokens = total_output_tokens + ?')
+        setClauses.push('total_output_tokens = total_output_tokens + ?')
         params.push(Math.max(0, Math.round(Number(patch.addOutputTokens) || 0)))
       }
       if (patch.touchLastMessage) {
-        fields.push('last_message_at = NOW()')
+        setClauses.push('last_message_at = NOW()')
       }
-      if (!fields.length) return this.getSession(sessionId, userId)
+      if (!setClauses.length) return this.getSession(sessionId, userId)
       params.push(sessionId, Number(userId))
       await dbPool.query(
-        `UPDATE ai_sessions SET ${fields.join(', ')} WHERE id = ? AND user_id = ? AND deleted_at IS NULL`,
+        `UPDATE ai_sessions SET ${setClauses.join(', ')} WHERE id = ? AND user_id = ? AND deleted_at IS NULL`,
         params,
       )
       return this.getSession(sessionId, userId)
@@ -201,13 +201,13 @@ function createMysqlSessionStore(dbPool = pool) {
         [sessionId, Number(userId)],
       )
       if (inFlight.length) {
-        throw new AppError('该会话仍有正在执行或结果待核的业务操作，暂不可删除', 409, 'SESSION_PROPOSAL_IN_FLIGHT')
+        throw new AppError('该对话仍有正在执行或结果待核的业务操作，暂不可删除', 409, 'SESSION_PROPOSAL_IN_FLIGHT')
       }
       const [res] = await dbPool.query(
         `UPDATE ai_sessions SET deleted_at = NOW() WHERE id = ? AND user_id = ? AND deleted_at IS NULL`,
         [sessionId, Number(userId)],
       )
-      if (!res.affectedRows) throw new AppError('会话不存在', 404, 'SESSION_NOT_FOUND')
+      if (!res.affectedRows) throw new AppError('对话不存在', 404, 'SESSION_NOT_FOUND')
       await dbPool.query(
         `UPDATE ai_action_proposals SET status = 'rejected'
           WHERE session_id = ? AND user_id = ? AND status = 'pending_confirm'`,
@@ -224,7 +224,7 @@ function createMysqlSessionStore(dbPool = pool) {
           `SELECT id FROM ai_sessions WHERE id = ? AND user_id = ? AND deleted_at IS NULL FOR UPDATE`,
           [sessionId, Number(userId)],
         )
-        if (!sessionRows.length) throw new AppError('会话不存在', 404, 'SESSION_NOT_FOUND')
+        if (!sessionRows.length) throw new AppError('对话不存在', 404, 'SESSION_NOT_FOUND')
         const [seqRows] = await conn.query(
           `SELECT COALESCE(MAX(seq), 0) AS max_seq FROM ai_session_messages WHERE session_id = ?`,
           [sessionId],
@@ -336,21 +336,21 @@ function createMysqlSessionStore(dbPool = pool) {
         const current = mapProposal(rows[0])
         if (!current) throw new AppError('待确认操作不存在或无权访问', 404, 'PROPOSAL_NOT_FOUND')
         const update = async (patch) => {
-          const fields = []
+          const setClauses = []
           const params = []
-          if (patch.status !== undefined) { fields.push('status = ?'); params.push(patch.status) }
-          if (patch.revision !== undefined) { fields.push('revision = ?'); params.push(Number(patch.revision)) }
-          if (patch.preview !== undefined) { fields.push('preview_json = ?'); params.push(toJsonParam(patch.preview)) }
-          if (patch.exportModel !== undefined) { fields.push('export_model_json = ?'); params.push(toJsonParam(patch.exportModel)) }
-          if (patch.preflightHash !== undefined) { fields.push('preflight_hash = ?'); params.push(patch.preflightHash) }
-          if (patch.expiresAt !== undefined) { fields.push('expires_at = ?'); params.push(toMysqlDateTime(patch.expiresAt)) }
-          if (patch.result !== undefined) { fields.push('result_json = ?'); params.push(toJsonParam(patch.result)) }
-          if (patch.verification !== undefined) { fields.push('verification_json = ?'); params.push(toJsonParam(patch.verification)) }
-          if (patch.error !== undefined) { fields.push('error_json = ?'); params.push(toJsonParam(patch.error)) }
-          if (!fields.length) return current
+          if (patch.status !== undefined) { setClauses.push('status = ?'); params.push(patch.status) }
+          if (patch.revision !== undefined) { setClauses.push('revision = ?'); params.push(Number(patch.revision)) }
+          if (patch.preview !== undefined) { setClauses.push('preview_json = ?'); params.push(toJsonParam(patch.preview)) }
+          if (patch.exportModel !== undefined) { setClauses.push('export_model_json = ?'); params.push(toJsonParam(patch.exportModel)) }
+          if (patch.preflightHash !== undefined) { setClauses.push('preflight_hash = ?'); params.push(patch.preflightHash) }
+          if (patch.expiresAt !== undefined) { setClauses.push('expires_at = ?'); params.push(toMysqlDateTime(patch.expiresAt)) }
+          if (patch.result !== undefined) { setClauses.push('result_json = ?'); params.push(toJsonParam(patch.result)) }
+          if (patch.verification !== undefined) { setClauses.push('verification_json = ?'); params.push(toJsonParam(patch.verification)) }
+          if (patch.error !== undefined) { setClauses.push('error_json = ?'); params.push(toJsonParam(patch.error)) }
+          if (!setClauses.length) return current
           params.push(proposalId, Number(userId))
           await conn.query(
-            `UPDATE ai_action_proposals SET ${fields.join(', ')} WHERE id = ? AND user_id = ?`,
+            `UPDATE ai_action_proposals SET ${setClauses.join(', ')} WHERE id = ? AND user_id = ?`,
             params,
           )
           const [nextRows] = await conn.query(

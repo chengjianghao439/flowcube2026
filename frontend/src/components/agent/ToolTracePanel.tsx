@@ -61,7 +61,7 @@ export default function ToolTracePanel({
               </span>
               {t.status !== 'running' && (
                 <span className="inline-flex items-center gap-1 text-slate-400 tabular-nums shrink-0">
-                  {t.cached && <span className="px-1 py-0.2 rounded bg-slate-200/80 text-slate-600 text-[10px]">复用缓存</span>}
+                  {t.cached && <span className="px-1 py-0.2 rounded bg-slate-200/80 text-slate-600 text-[10px]">复用结果</span>}
                   {t.durationMs != null && <span>{t.durationMs}ms</span>}
                 </span>
               )}

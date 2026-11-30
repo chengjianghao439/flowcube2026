@@ -3,7 +3,7 @@ import { PERMISSIONS } from './permission-codes'
 export const DOMAIN_LABELS: Record<string, string> = {
   general: '全局检索与单据',
   master: '基础资料与报价',
-  inventory: '库存与容器',
+  inventory: '库存与条码',
   orders: '业务单据',
   sale: '销售与履约',
   purchase: '采购管理',
@@ -53,7 +53,7 @@ interface RolePreviewCapability {
 }
 
 const ROLE_PREVIEW_CAPABILITIES: RolePreviewCapability[] = [
-  { id: 'inventory', label: '库存与容器核查', description: '查 ACTIVE 容器实存、预占、流水与库龄', allOf: [PERMISSIONS.INVENTORY_VIEW] },
+  { id: 'inventory', label: '库存与条码核查', description: '查库存条码实存、预占、流水与库龄', allOf: [PERMISSIONS.INVENTORY_VIEW] },
   { id: 'sale_read', label: '销售单与客户画像', description: '查销售订单、交接进度与客户交易习惯', allOf: [PERMISSIONS.SALE_ORDER_VIEW] },
   { id: 'sale_write', label: '销售草稿与占库提案', description: '准备销售草稿与占库确认卡', allOf: [PERMISSIONS.SALE_ORDER_CREATE] },
   { id: 'purchase_read', label: '采购单与供应商画像', description: '查采购单、逾期到货与历史进价', allOf: [PERMISSIONS.PURCHASE_ORDER_VIEW] },
