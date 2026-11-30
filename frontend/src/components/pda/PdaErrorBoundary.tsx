@@ -9,6 +9,7 @@
 import { Component } from 'react'
 import type { ReactNode, ErrorInfo } from 'react'
 import { TriangleAlert } from 'lucide-react'
+import { reportReactRenderError } from '@/lib/errorReporting'
 
 interface Props {
   children: ReactNode
@@ -38,6 +39,7 @@ export default class PdaErrorBoundary extends Component<Props, State> {
         time: new Date().toISOString(),
       }))
     } catch { /* ignore */ }
+    reportReactRenderError(error, info, { boundary: 'pda' })
   }
 
   handleRetry = () => {

@@ -68,6 +68,11 @@ function errorHandler(err, req, res, next) {
     return errorResponse(res, '系统繁忙，当前单据正被他人处理，请稍后重试', 503, null, 'DB_LOCK_TIMEOUT')
   }
 
+  if (err.code === 'ER_QUERY_TIMEOUT' || err.errno === 3024) {
+    logger.warn('只读查询执行超时（max_execution_time）', { path, userId, requestId, code: 'DB_QUERY_TIMEOUT' }, 'DB')
+    return errorResponse(res, '查询数据量过大或耗时超时，请缩小日期或筛选范围后重试', 503, null, 'DB_QUERY_TIMEOUT')
+  }
+
   // ── MySQL 外键约束 ────────────────────────────────────────────────────────
   if (err.code === 'ER_ROW_IS_REFERENCED_2') {
     logger.warn('外键约束冲突', { path, userId, requestId, code: 'FK_CONFLICT' }, 'DB')

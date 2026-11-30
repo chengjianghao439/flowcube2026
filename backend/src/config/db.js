@@ -24,10 +24,17 @@ const pool = mysql.createPool({
 
 // mysql2 timezone only controls Date serialization/parsing. NOW()/CURRENT_TIMESTAMP
 // and DATE_FORMAT need the same server-session zone, including UTC-hosted MySQL.
+// max_execution_time 仅约束只读 SELECT，不中断事务写入或 DDL，防止极端报表慢查询拖垮连接池。
+const READ_MAX_EXECUTION_MS = Math.min(
+  120_000,
+  Math.max(5_000, Number(typeof process !== 'undefined' ? process.env?.DB_READ_MAX_EXECUTION_MS : 0) || 30_000),
+)
 const sessionReady = new WeakMap()
 pool.on('connection', (connection) => {
   const client = connection.promise()
-  const ready = client.query("SET SESSION time_zone = '+08:00', innodb_lock_wait_timeout = 30")
+  const ready = client.query(
+    `SET SESSION time_zone = '+08:00', innodb_lock_wait_timeout = 30, max_execution_time = ${READ_MAX_EXECUTION_MS}`,
+  )
     .then(() => client.query('SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci'))
   sessionReady.set(connection, ready)
   // Connection events fire before acquisition resolves. Retain the rejection for

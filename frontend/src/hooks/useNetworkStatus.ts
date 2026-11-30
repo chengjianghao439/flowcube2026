@@ -4,20 +4,18 @@
  * 监听 online/offline 事件 + 定期心跳探测，区分：
  *  - online：有网且服务器可达
  *  - offline：无网或服务器不可达
- *  - recovering：刚恢复，正在同步中
  */
 import { useState, useEffect } from 'react'
 import { Capacitor } from '@capacitor/core'
 import { getApiHealthUrl, getRelativeApiHealthUrl } from '@/lib/apiOrigin'
 import { IS_CAPACITOR_PDA } from '@/lib/platform'
 
-type NetworkStatus = 'online' | 'offline' | 'recovering'
+type NetworkStatus = 'online' | 'offline'
 
 const HEARTBEAT_INTERVAL = 10_000  // 10 秒探一次
 const HEARTBEAT_TIMEOUT  = 5_000
 
-// 初始不直接采用 navigator.onLine（部分环境它长期为 false 而实际可达，见 startHeartbeat 注释），
-// 以 online 起步，由首次心跳用真实探测在 10 秒内修正。
+// 初始以 online 起步，首个订阅者挂载时立刻触发一次异步真实探测，避免长达 10s 的离线盲窗。
 let globalStatus: NetworkStatus = 'online'
 const listeners = new Set<(s: NetworkStatus) => void>()
 
@@ -52,22 +50,24 @@ let heartbeatTimer: ReturnType<typeof setInterval> | null = null
 let eventHandlersBound = false
 let refCount = 0
 
+async function runProbeCycle() {
+  if (typeof document !== 'undefined' && document.hidden) return
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    const ok = await probe()
+    setGlobal(ok ? 'online' : 'offline')
+    return
+  }
+  const ok = await probe()
+  if (ok && globalStatus !== 'online') setGlobal('online')
+  if (!ok) setGlobal('offline')
+}
+
 function startHeartbeat() {
   if (heartbeatTimer) return
-  heartbeatTimer = setInterval(async () => {
-    // 页面切后台或 PDA 息屏时暂停心跳，切回前台由 visibilitychange 立刻补探
-    if (typeof document !== 'undefined' && document.hidden) return
-    // navigator.onLine 在部分环境不可靠（浏览器 dev + 代理/VPN、开发者工具、macOS 网络切换
-    // 都可能让它长期为 false 而实际后端可达）。因此 onLine=false 时不直接判离线，
-    // 仍做一次真实探测：后端可达就保持 online，只有探测也失败才报 offline。
-    if (!navigator.onLine) {
-      const ok = await probe()
-      setGlobal(ok ? 'online' : 'offline')
-      return
-    }
-    const ok = await probe()
-    if (ok && globalStatus !== 'online') setGlobal('online')
-    if (!ok) setGlobal('offline')
+  // 首次挂载立即探测，消除长达 10 秒的弱网/断网盲窗
+  void runProbeCycle()
+  heartbeatTimer = setInterval(() => {
+    void runProbeCycle()
   }, HEARTBEAT_INTERVAL)
 
   if (!eventHandlersBound) {

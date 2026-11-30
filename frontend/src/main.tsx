@@ -9,15 +9,8 @@ import { applyErpApiBaseFromStorage } from '@/lib/apiOrigin'
 import { bootstrapErpApiConnection } from '@/lib/erpApiBootstrap'
 import { IS_CAPACITOR_PDA } from '@/lib/platform'
 
-async function loadPlatformPolyfills(): Promise<void> {
-  if (!IS_CAPACITOR_PDA) return
-  await Promise.all([
-    import('core-js/stable'),
-    import('regenerator-runtime/runtime'),
-  ])
-}
-
 // ── Capacitor PDA：API 基址（bundled）、ZPL 打印桥、路由入口 ─────────────────
+// 注：PDA 兼容垫片统一由 vite.config.ts 中的 @vitejs/plugin-legacy 注入，不再重复引入 core-js。
 async function boot(): Promise<void> {
   // PDA 判据：真机（Capacitor 原生 WebView）或 dev:pda / build:pda（VITE_CAPACITOR=1）。
   // 仅靠 Capacitor.isNativePlatform() 会漏掉浏览器里的 dev:pda——Vite 在浏览器跑时
@@ -49,7 +42,6 @@ installUnhandledRejectionReporting(Boolean(import.meta.env.VITE_SENTRY_DSN))
 // ── 渲染入口（PDA 先加载 polyfill；ERP 先静默探测 API，再挂载）──────────────
 const rootEl = document.getElementById('root')!
 void (async () => {
-  await loadPlatformPolyfills()
   const [
     reactDom,
     reactQuery,

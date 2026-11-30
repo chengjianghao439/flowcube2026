@@ -861,3 +861,54 @@ test('后端镜像固定 root 入口脚本所有者及执行权限', () => {
     assert.throws(() => verify(dockerfile.replace(from, to)), { code: 'ERR_ASSERTION' })
   }
 })
+
+test('磁盘上的 tests/*.test.js 不可成为游离于 package.json 与 CI 之外的孤儿测试', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
+  const workflowText = fs.readFileSync(path.join(root, '.github/workflows/test.yml'), 'utf8')
+  const helperDir = path.join(root, 'tests/helpers')
+  const scriptBlob = [
+    ...Object.values(pkg.scripts || {}),
+    workflowText,
+    ...fs.readdirSync(path.join(root, 'scripts'))
+      .filter(f => /\.(sh|js|cjs|mjs)$/.test(f))
+      .map(f => fs.readFileSync(path.join(root, 'scripts', f), 'utf8')),
+    ...(fs.existsSync(helperDir)
+      ? fs.readdirSync(helperDir).filter(f => /\.(js|cjs|mjs)$/.test(f)).map(f => fs.readFileSync(path.join(helperDir, f), 'utf8'))
+      : []),
+  ].join('\n')
+
+  function findOrphans(files, corpus) {
+    return files.filter(f => !corpus.includes(`tests/${f}`) && !corpus.includes(f))
+  }
+
+  const diskTests = fs.readdirSync(path.join(root, 'tests'))
+    .filter(f => /\.test\.js$/.test(f))
+    .sort()
+  assert.ok(diskTests.length > 50)
+  const orphans = findOrphans(diskTests, scriptBlob)
+  assert.deepEqual(orphans, [], `存在未接入任何脚本或 CI 的孤儿测试文件：${orphans.join(', ')}`)
+
+  // 反向验证：引入一个未被引用的虚拟测试文件名时，守卫必须报错
+  assert.deepEqual(findOrphans(['imaginary-orphan-guard.test.js'], scriptBlob), ['imaginary-orphan-guard.test.js'])
+})
+
+test('docker-compose.yml 所有服务均配置内存/PID 限额与 json-file 日志轮转', () => {
+  const yaml = require(path.resolve(root, 'frontend/node_modules/js-yaml'))
+  const compose = yaml.load(fs.readFileSync(path.join(root, 'docker-compose.yml'), 'utf8'))
+
+  function verifyServices(services) {
+    for (const [name, cfg] of Object.entries(services)) {
+      assert.ok(cfg.mem_limit, `服务 ${name} 缺少 mem_limit（3.5GiB 无 Swap 主机防 OOM 杀 mysqld）`)
+      assert.ok(cfg.pids_limit, `服务 ${name} 缺少 pids_limit`)
+      assert.equal(cfg.logging?.driver, 'json-file', `服务 ${name} 必须配置 json-file 日志轮转`)
+      assert.ok(cfg.logging?.options?.['max-size'], `服务 ${name} 缺少日志 max-size`)
+      assert.ok(cfg.logging?.options?.['max-file'], `服务 ${name} 缺少日志 max-file`)
+    }
+  }
+
+  verifyServices(compose.services)
+  // 反向验证：去掉任一服务的 mem_limit 或 logging 必须失败
+  const broken = structuredClone(compose.services)
+  delete broken.loki.mem_limit
+  assert.throws(() => verifyServices(broken))
+})

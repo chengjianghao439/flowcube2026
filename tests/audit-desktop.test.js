@@ -317,3 +317,17 @@ test('桌面窗口限制框架导航和权限，打包时生成专用 CSP 文档
   assert.match(config, /frame-src 'none'; object-src 'none'/)
   assert.match(config, /http-equiv="Content-Security-Policy"/)
 })
+
+test('scheduled auto-recheck still runs after initial check ended in current stage', async t => {
+  const h = harness(t)
+  // First check sees current version 1.0.0 -> enters 'current' stage
+  h.manifest.version = '1.0.0'
+  await h.update.checkAppUpdate(h.app, h.win)
+  assert.equal(h.update.getUpdateState().stage, 'current')
+
+  // Later server publishes 2.0.0; scheduled 4-hour check (manual=false) must NOT no-op
+  h.manifest.version = '2.0.0'
+  await h.update.checkAppUpdate(h.app, h.win)
+  assert.equal(h.update.getUpdateState().stage, 'ready')
+  assert.equal(h.update.getUpdateState().version, '2.0.0')
+})
