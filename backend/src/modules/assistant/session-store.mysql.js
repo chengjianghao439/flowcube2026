@@ -1,0 +1,503 @@
+'use strict'
+
+const { randomUUID } = require('node:crypto')
+const { pool } = require('../../config/db')
+const AppError = require('../../utils/AppError')
+
+function parseJson(value, fallback = null) {
+  if (value == null) return fallback
+  if (typeof value === 'object') return value
+  try { return JSON.parse(value) } catch { return fallback }
+}
+
+function toJsonParam(value) {
+  if (value === undefined || value === null) return null
+  return JSON.stringify(value)
+}
+
+function formatDateTime(value) {
+  if (!value) return null
+  if (value instanceof Date) return value.toISOString()
+  return String(value)
+}
+
+function toMysqlDateTime(value) {
+  const date = value instanceof Date ? value : new Date(value)
+  if (Number.isNaN(date.getTime())) return null
+  const pad = n => String(n).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+}
+
+function mapSession(row) {
+  if (!row) return null
+  return {
+    id: row.id,
+    userId: Number(row.user_id),
+    title: row.title || '新对话',
+    status: row.status || 'idle',
+    summaryText: row.summary_text || null,
+    summaryThroughSeq: Number(row.summary_through_seq || 0),
+    activeContext: parseJson(row.active_context_json, null),
+    unlockedTools: parseJson(row.unlocked_tools_json, []),
+    totalInputTokens: Number(row.total_input_tokens || 0),
+    totalOutputTokens: Number(row.total_output_tokens || 0),
+    pendingProposals: row.pending_proposals != null ? Number(row.pending_proposals) : undefined,
+    lastMessageAt: formatDateTime(row.last_message_at),
+    createdAt: formatDateTime(row.created_at),
+    updatedAt: formatDateTime(row.updated_at),
+  }
+}
+
+function mapMessage(row) {
+  if (!row) return null
+  return {
+    id: Number(row.id),
+    sessionId: row.session_id,
+    userId: Number(row.user_id),
+    seq: Number(row.seq),
+    role: row.role,
+    content: row.content ?? '',
+    reasoningContent: row.reasoning_content ?? null,
+    toolCalls: parseJson(row.tool_calls_json, null),
+    toolCallId: row.tool_call_id || null,
+    toolName: row.tool_name || null,
+    uiBlocks: parseJson(row.ui_blocks_json, []),
+    metadata: parseJson(row.metadata_json, null),
+    createdAt: formatDateTime(row.created_at),
+  }
+}
+
+function mapProposal(row) {
+  if (!row) return null
+  return {
+    id: row.id,
+    sessionId: row.session_id,
+    messageId: row.message_id != null ? Number(row.message_id) : null,
+    toolCallId: row.tool_call_id || null,
+    userId: Number(row.user_id),
+    toolName: row.tool_name,
+    riskTier: row.risk_tier || 'R2',
+    requestKey: row.request_key,
+    idempotencyAction: row.idempotency_action || null,
+    status: row.status,
+    revision: Number(row.revision || 1),
+    args: parseJson(row.args_json, {}),
+    preview: parseJson(row.preview_json, {}),
+    exportModel: parseJson(row.export_model_json, null),
+    preflightHash: row.preflight_hash,
+    warehouseIdsSnapshot: parseJson(row.warehouse_ids_snapshot_json, []),
+    expiresAt: formatDateTime(row.expires_at),
+    result: parseJson(row.result_json, null),
+    verification: parseJson(row.verification_json, null),
+    error: parseJson(row.error_json, null),
+    createdAt: formatDateTime(row.created_at),
+    updatedAt: formatDateTime(row.updated_at),
+  }
+}
+
+function createMysqlSessionStore(dbPool = pool) {
+  return {
+    async createSession({ userId, title = '新对话', activeContext = null }) {
+      const id = randomUUID()
+      const safeTitle = String(title || '新对话').trim().slice(0, 160) || '新对话'
+      await dbPool.query(
+        `INSERT INTO ai_sessions (id, user_id, title, status, active_context_json, unlocked_tools_json, last_message_at)
+         VALUES (?, ?, ?, 'idle', ?, '[]', NOW())`,
+        [id, Number(userId), safeTitle, toJsonParam(activeContext)],
+      )
+      return this.getSession(id, userId)
+    },
+
+    async getSession(sessionId, userId) {
+      const [rows] = await dbPool.query(
+        `SELECT s.*,
+                (SELECT COUNT(*) FROM ai_action_proposals p
+                  WHERE p.session_id = s.id AND p.user_id = s.user_id
+                    AND p.status IN ('pending_confirm', 'result_unknown')) AS pending_proposals
+           FROM ai_sessions s
+          WHERE s.id = ? AND s.user_id = ? AND s.deleted_at IS NULL
+          LIMIT 1`,
+        [sessionId, Number(userId)],
+      )
+      return mapSession(rows[0])
+    },
+
+    async listSessions(userId, { keyword = '', limit = 40, offset = 0 } = {}) {
+      const safeLimit = Math.min(Math.max(Number(limit) || 40, 1), 100)
+      const safeOffset = Math.max(Number(offset) || 0, 0)
+      const params = [Number(userId)]
+      let keywordClause = ''
+      if (keyword && String(keyword).trim()) {
+        keywordClause = ' AND s.title LIKE ?'
+        params.push(`%${String(keyword).trim().slice(0, 80)}%`)
+      }
+      params.push(safeLimit, safeOffset)
+      const [rows] = await dbPool.query(
+        `SELECT s.*,
+                (SELECT COUNT(*) FROM ai_action_proposals p
+                  WHERE p.session_id = s.id AND p.user_id = s.user_id
+                    AND p.status IN ('pending_confirm', 'result_unknown')) AS pending_proposals
+           FROM ai_sessions s
+          WHERE s.user_id = ? AND s.deleted_at IS NULL${keywordClause}
+          ORDER BY s.last_message_at DESC, s.created_at DESC
+          LIMIT ? OFFSET ?`,
+        params,
+      )
+      return rows.map(mapSession)
+    },
+
+    async updateSession(sessionId, userId, patch = {}) {
+      const fields = []
+      const params = []
+      if (patch.title !== undefined) {
+        fields.push('title = ?')
+        params.push(String(patch.title || '新对话').trim().slice(0, 160) || '新对话')
+      }
+      if (patch.status !== undefined) {
+        fields.push('status = ?')
+        params.push(patch.status)
+      }
+      if (patch.summaryText !== undefined) {
+        fields.push('summary_text = ?')
+        params.push(patch.summaryText)
+      }
+      if (patch.summaryThroughSeq !== undefined) {
+        fields.push('summary_through_seq = ?')
+        params.push(Number(patch.summaryThroughSeq || 0))
+      }
+      if (patch.activeContext !== undefined) {
+        fields.push('active_context_json = ?')
+        params.push(toJsonParam(patch.activeContext))
+      }
+      if (patch.unlockedTools !== undefined) {
+        fields.push('unlocked_tools_json = ?')
+        params.push(toJsonParam(Array.isArray(patch.unlockedTools) ? [...new Set(patch.unlockedTools)] : []))
+      }
+      if (patch.addInputTokens) {
+        fields.push('total_input_tokens = total_input_tokens + ?')
+        params.push(Math.max(0, Math.round(Number(patch.addInputTokens) || 0)))
+      }
+      if (patch.addOutputTokens) {
+        fields.push('total_output_tokens = total_output_tokens + ?')
+        params.push(Math.max(0, Math.round(Number(patch.addOutputTokens) || 0)))
+      }
+      if (patch.touchLastMessage) {
+        fields.push('last_message_at = NOW()')
+      }
+      if (!fields.length) return this.getSession(sessionId, userId)
+      params.push(sessionId, Number(userId))
+      await dbPool.query(
+        `UPDATE ai_sessions SET ${fields.join(', ')} WHERE id = ? AND user_id = ? AND deleted_at IS NULL`,
+        params,
+      )
+      return this.getSession(sessionId, userId)
+    },
+
+    async deleteSession(sessionId, userId) {
+      const [inFlight] = await dbPool.query(
+        `SELECT id FROM ai_action_proposals
+          WHERE session_id = ? AND user_id = ? AND status IN ('confirmed', 'executing', 'result_unknown', 'verifying')
+          LIMIT 1`,
+        [sessionId, Number(userId)],
+      )
+      if (inFlight.length) {
+        throw new AppError('该会话仍有正在执行或结果待核的业务操作，暂不可删除', 409, 'SESSION_PROPOSAL_IN_FLIGHT')
+      }
+      const [res] = await dbPool.query(
+        `UPDATE ai_sessions SET deleted_at = NOW() WHERE id = ? AND user_id = ? AND deleted_at IS NULL`,
+        [sessionId, Number(userId)],
+      )
+      if (!res.affectedRows) throw new AppError('会话不存在', 404, 'SESSION_NOT_FOUND')
+      await dbPool.query(
+        `UPDATE ai_action_proposals SET status = 'rejected'
+          WHERE session_id = ? AND user_id = ? AND status = 'pending_confirm'`,
+        [sessionId, Number(userId)],
+      )
+      return { id: sessionId, deleted: true }
+    },
+
+    async appendMessage(sessionId, userId, msg) {
+      const conn = await dbPool.getConnection()
+      try {
+        await conn.beginTransaction()
+        const [sessionRows] = await conn.query(
+          `SELECT id FROM ai_sessions WHERE id = ? AND user_id = ? AND deleted_at IS NULL FOR UPDATE`,
+          [sessionId, Number(userId)],
+        )
+        if (!sessionRows.length) throw new AppError('会话不存在', 404, 'SESSION_NOT_FOUND')
+        const [seqRows] = await conn.query(
+          `SELECT COALESCE(MAX(seq), 0) AS max_seq FROM ai_session_messages WHERE session_id = ?`,
+          [sessionId],
+        )
+        const nextSeq = Number(seqRows[0]?.max_seq || 0) + 1
+        const [ins] = await conn.query(
+          `INSERT INTO ai_session_messages
+            (session_id, user_id, seq, role, content, reasoning_content, tool_calls_json, tool_call_id, tool_name, ui_blocks_json, metadata_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            sessionId,
+            Number(userId),
+            nextSeq,
+            msg.role,
+            String(msg.content ?? ''),
+            msg.reasoningContent ?? null,
+            toJsonParam(msg.toolCalls ?? null),
+            msg.toolCallId ?? null,
+            msg.toolName ?? null,
+            toJsonParam(msg.uiBlocks && msg.uiBlocks.length ? msg.uiBlocks : null),
+            toJsonParam(msg.metadata ?? null),
+          ],
+        )
+        await conn.query(
+          `UPDATE ai_sessions SET last_message_at = NOW() WHERE id = ? AND user_id = ?`,
+          [sessionId, Number(userId)],
+        )
+        await conn.commit()
+        const [rows] = await dbPool.query(`SELECT * FROM ai_session_messages WHERE id = ?`, [ins.insertId])
+        return mapMessage(rows[0])
+      } catch (err) {
+        await conn.rollback()
+        throw err
+      } finally {
+        conn.release()
+      }
+    },
+
+    async listMessages(sessionId, userId, { afterSeq = 0, limit = 500 } = {}) {
+      const safeLimit = Math.min(Math.max(Number(limit) || 500, 1), 1000)
+      const [rows] = await dbPool.query(
+        `SELECT * FROM ai_session_messages
+          WHERE session_id = ? AND user_id = ? AND seq > ?
+          ORDER BY seq ASC
+          LIMIT ?`,
+        [sessionId, Number(userId), Number(afterSeq || 0), safeLimit],
+      )
+      return rows.map(mapMessage)
+    },
+
+    async createProposal(data) {
+      const id = data.id || randomUUID()
+      const requestKey = data.requestKey || `prop-${id}`
+      await dbPool.query(
+        `INSERT INTO ai_action_proposals
+          (id, session_id, message_id, tool_call_id, user_id, tool_name, risk_tier, request_key, idempotency_action,
+           status, revision, args_json, preview_json, export_model_json, preflight_hash, warehouse_ids_snapshot_json, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_confirm', 1, ?, ?, ?, ?, ?, ?)`,
+        [
+          id,
+          data.sessionId,
+          data.messageId ?? null,
+          data.toolCallId ?? null,
+          Number(data.userId),
+          data.toolName,
+          data.riskTier || 'R2',
+          requestKey,
+          data.idempotencyAction ?? null,
+          toJsonParam(data.args ?? {}),
+          toJsonParam(data.preview ?? {}),
+          toJsonParam(data.exportModel ?? null),
+          data.preflightHash,
+          toJsonParam(data.warehouseIdsSnapshot ?? []),
+          toMysqlDateTime(data.expiresAt),
+        ],
+      )
+      return this.getProposal(id, data.userId)
+    },
+
+    async getProposal(proposalId, userId) {
+      const [rows] = await dbPool.query(
+        `SELECT * FROM ai_action_proposals WHERE id = ? AND user_id = ? LIMIT 1`,
+        [proposalId, Number(userId)],
+      )
+      return mapProposal(rows[0])
+    },
+
+    async listSessionProposals(sessionId, userId) {
+      const [rows] = await dbPool.query(
+        `SELECT * FROM ai_action_proposals
+          WHERE session_id = ? AND user_id = ?
+          ORDER BY created_at ASC`,
+        [sessionId, Number(userId)],
+      )
+      return rows.map(mapProposal)
+    },
+
+    /**
+     * 基于 MySQL 行锁（FOR UPDATE）的提案原子状态流转，天然多实例安全。
+     */
+    async withProposalLock(proposalId, userId, handler) {
+      const conn = await dbPool.getConnection()
+      try {
+        await conn.beginTransaction()
+        const [rows] = await conn.query(
+          `SELECT * FROM ai_action_proposals WHERE id = ? AND user_id = ? FOR UPDATE`,
+          [proposalId, Number(userId)],
+        )
+        const current = mapProposal(rows[0])
+        if (!current) throw new AppError('待确认操作不存在或无权访问', 404, 'PROPOSAL_NOT_FOUND')
+        const update = async (patch) => {
+          const fields = []
+          const params = []
+          if (patch.status !== undefined) { fields.push('status = ?'); params.push(patch.status) }
+          if (patch.revision !== undefined) { fields.push('revision = ?'); params.push(Number(patch.revision)) }
+          if (patch.preview !== undefined) { fields.push('preview_json = ?'); params.push(toJsonParam(patch.preview)) }
+          if (patch.exportModel !== undefined) { fields.push('export_model_json = ?'); params.push(toJsonParam(patch.exportModel)) }
+          if (patch.preflightHash !== undefined) { fields.push('preflight_hash = ?'); params.push(patch.preflightHash) }
+          if (patch.expiresAt !== undefined) { fields.push('expires_at = ?'); params.push(toMysqlDateTime(patch.expiresAt)) }
+          if (patch.result !== undefined) { fields.push('result_json = ?'); params.push(toJsonParam(patch.result)) }
+          if (patch.verification !== undefined) { fields.push('verification_json = ?'); params.push(toJsonParam(patch.verification)) }
+          if (patch.error !== undefined) { fields.push('error_json = ?'); params.push(toJsonParam(patch.error)) }
+          if (!fields.length) return current
+          params.push(proposalId, Number(userId))
+          await conn.query(
+            `UPDATE ai_action_proposals SET ${fields.join(', ')} WHERE id = ? AND user_id = ?`,
+            params,
+          )
+          const [nextRows] = await conn.query(
+            `SELECT * FROM ai_action_proposals WHERE id = ? AND user_id = ?`,
+            [proposalId, Number(userId)],
+          )
+          return mapProposal(nextRows[0])
+        }
+        const out = await handler(current, update)
+        await conn.commit()
+        return out
+      } catch (err) {
+        await conn.rollback()
+        throw err
+      } finally {
+        conn.release()
+      }
+    },
+
+    async updateProposal(proposalId, userId, patch) {
+      return this.withProposalLock(proposalId, userId, (_current, update) => update(patch))
+    },
+
+    async recordToolAudit(entry) {
+      try {
+        await dbPool.query(
+          `INSERT INTO ai_tool_audit_logs
+            (session_id, proposal_id, user_id, user_name, tool_name, risk_tier, status, duration_ms, redacted_args_json, error_code, error_message)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            entry.sessionId ?? null,
+            entry.proposalId ?? null,
+            Number(entry.userId || 0),
+            String(entry.userName || '').slice(0, 80),
+            String(entry.toolName || '').slice(0, 80),
+            String(entry.riskTier || 'R0').slice(0, 8),
+            String(entry.status || 'ok').slice(0, 24),
+            Math.max(0, Math.round(Number(entry.durationMs) || 0)),
+            toJsonParam(entry.redactedArgs ?? null),
+            entry.errorCode ? String(entry.errorCode).slice(0, 64) : null,
+            entry.errorMessage ? String(entry.errorMessage).slice(0, 400) : null,
+          ],
+        )
+      } catch {
+        // 审计写入失败不阻断主业务，但调用方仍可通过日志观测
+      }
+    },
+
+    async listToolAuditLogs({ userId = null, sessionId = null, toolName = null, status = null, limit = 100 } = {}) {
+      const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 300)
+      const clauses = []
+      const params = []
+      if (userId != null) { clauses.push('user_id = ?'); params.push(Number(userId)) }
+      if (sessionId) { clauses.push('session_id = ?'); params.push(String(sessionId)) }
+      if (toolName) { clauses.push('tool_name = ?'); params.push(String(toolName)) }
+      if (status) { clauses.push('status = ?'); params.push(String(status)) }
+      const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
+      params.push(safeLimit)
+      const [rows] = await dbPool.query(
+        `SELECT * FROM ai_tool_audit_logs ${where} ORDER BY created_at DESC LIMIT ?`,
+        params,
+      )
+      return rows.map(r => ({
+        id: Number(r.id),
+        sessionId: r.session_id,
+        proposalId: r.proposal_id,
+        userId: Number(r.user_id),
+        userName: r.user_name,
+        toolName: r.tool_name,
+        riskTier: r.risk_tier,
+        status: r.status,
+        durationMs: Number(r.duration_ms || 0),
+        redactedArgs: parseJson(r.redacted_args_json, null),
+        errorCode: r.error_code,
+        errorMessage: r.error_message,
+        createdAt: formatDateTime(r.created_at),
+      }))
+    },
+
+    async getAuditSummary({ days = 7 } = {}) {
+      const safeDays = Math.min(Math.max(Number(days) || 7, 1), 90)
+      const [[agg]] = await dbPool.query(
+        `SELECT COUNT(*) AS total_calls,
+                SUM(CASE WHEN status IN ('ok','proposed','recovered') THEN 1 ELSE 0 END) AS ok_calls,
+                SUM(CASE WHEN status = 'denied' THEN 1 ELSE 0 END) AS denied_calls,
+                SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS error_calls,
+                COALESCE(ROUND(AVG(duration_ms)), 0) AS avg_ms
+           FROM ai_tool_audit_logs
+          WHERE created_at >= DATE_SUB(NOW(), INTERVAL ? DAY)`,
+        [safeDays],
+      )
+      const [durations] = await dbPool.query(
+        `SELECT duration_ms FROM ai_tool_audit_logs
+          WHERE created_at >= DATE_SUB(NOW(), INTERVAL ? DAY)
+          ORDER BY duration_ms ASC
+          LIMIT 2000`,
+        [safeDays],
+      )
+      const p95DurationMs = durations.length
+        ? Number(durations[Math.min(durations.length - 1, Math.floor(durations.length * 0.95))]?.duration_ms || 0)
+        : 0
+
+      const [[tok]] = await dbPool.query(
+        `SELECT COUNT(*) AS total_sessions,
+                COALESCE(SUM(total_input_tokens), 0) AS total_input_tokens,
+                COALESCE(SUM(total_output_tokens), 0) AS total_output_tokens
+           FROM ai_sessions
+          WHERE updated_at >= DATE_SUB(NOW(), INTERVAL ? DAY)`,
+        [safeDays],
+      )
+
+      const [topTools] = await dbPool.query(
+        `SELECT tool_name,
+                COUNT(*) AS calls,
+                COALESCE(ROUND(AVG(duration_ms)), 0) AS avg_ms,
+                SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS error_count
+           FROM ai_tool_audit_logs
+          WHERE created_at >= DATE_SUB(NOW(), INTERVAL ? DAY)
+          GROUP BY tool_name
+          ORDER BY calls DESC
+          LIMIT 6`,
+        [safeDays],
+      )
+
+      const totalCalls = Number(agg?.total_calls || 0)
+      const okCalls = Number(agg?.ok_calls || 0)
+      return {
+        days: safeDays,
+        totalCalls,
+        okCalls,
+        successRate: totalCalls > 0 ? Number(((okCalls / totalCalls) * 100).toFixed(1)) : null,
+        deniedCount: Number(agg?.denied_calls || 0),
+        errorCount: Number(agg?.error_calls || 0),
+        avgDurationMs: Number(agg?.avg_ms || 0),
+        p95DurationMs,
+        totalSessions: Number(tok?.total_sessions || 0),
+        totalInputTokens: Number(tok?.total_input_tokens || 0),
+        totalOutputTokens: Number(tok?.total_output_tokens || 0),
+        topTools: topTools.map(r => ({
+          toolName: r.tool_name,
+          calls: Number(r.calls || 0),
+          avgMs: Number(r.avg_ms || 0),
+          errorCount: Number(r.error_count || 0),
+        })),
+      }
+    },
+  }
+}
+
+module.exports = { createMysqlSessionStore }

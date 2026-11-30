@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  Activity,
   BookOpen,
   ChevronDown,
   ChevronRight,
@@ -66,6 +67,7 @@ import {
   KnowledgeImportDialog,
   KnowledgeUploadDialog,
 } from './KnowledgeDialogs'
+import { AgentAuditLogsPanel } from './AgentAuditLogsPanel'
 import {
   DOC_TYPE_LABELS,
   DOC_TYPE_TONE,
@@ -104,7 +106,7 @@ type NavFilter =
   | { kind: 'global' }
   | { kind: 'category'; categoryId: number; label: string; fullPath: string }
 
-type ActiveTab = 'docs' | 'aliases' | 'sandbox' | 'experiences'
+type ActiveTab = 'docs' | 'aliases' | 'sandbox' | 'experiences' | 'observability'
 
 type PendingDelete =
   | { kind: 'doc'; id: number; label: string }
@@ -1301,6 +1303,13 @@ export default function KnowledgePage() {
       Icon: ClipboardCheck,
       hidden: !canManage,
       content: experiencesTabContent,
+    },
+    {
+      value: 'observability' as const,
+      label: '小满运行观测',
+      Icon: Activity,
+      hidden: !canManage,
+      content: <AgentAuditLogsPanel enabled={activeTab === 'observability' && canManage} />,
     },
   ]
 

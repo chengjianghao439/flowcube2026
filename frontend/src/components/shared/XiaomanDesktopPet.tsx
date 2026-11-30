@@ -6,14 +6,22 @@ import {
   ArrowUp,
   ExternalLink,
   Info,
-  Loader2,
   RotateCcw,
   Square,
   X,
 } from 'lucide-react'
-import { streamAssistantChat } from '@/api/assistant'
+import {
+  recoverProposalApi,
+  streamAgentTurn,
+  streamApproveProposal,
+  streamBatchApproveProposals,
+  streamRejectProposal,
+} from '@/api/assistant'
 import MessageText from '@/components/agent/MessageText'
-import type { AssistantResponse, AssistantTask } from '@/components/agent/types'
+import ToolTracePanel from '@/components/agent/ToolTracePanel'
+import ApprovalCard from '@/components/agent/ApprovalCard'
+import AgentBlocks from '@/components/agent/AgentBlocks'
+import type { AgentProposal, AgentToolTrace, AgentUiBlock } from '@/components/agent/types'
 import xiaomanLogo from '@/assets/brand/xiaoman-logo.svg'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
@@ -21,36 +29,23 @@ import { useWorkspaceStore } from '@/store/workspaceStore'
 import { buildWorkspaceTabRegistrationFromPath } from '@/router/workspaceRouteMeta'
 import { petAlertKey, useXiaomanPetStore } from '@/store/xiaomanPetStore'
 
-interface PetChatMessage {
-  id: number
+interface PetMessage {
+  id: string
   role: 'user' | 'assistant'
-  text: string
-  task?: AssistantTask | null
-  preview?: AssistantTask['preview'] | null
-  candidateKey?: string
-  candidates?: { id: number | string; title: string; subtitle?: string }[]
+  content: string
+  reasoning?: string
+  traces?: AgentToolTrace[]
+  uiBlocks?: AgentUiBlock[]
 }
 
 type DockedSide = 'left' | 'right' | null
-
-interface PetPosition {
-  x: number
-  y: number
-  docked: DockedSide
-}
+interface PetPosition { x: number; y: number; docked: DockedSide }
 
 const ORB_SIZE = 46
 const EDGE_SNAP_PX = 40
 const VERTICAL_MARGIN = 12
 const DRAG_THRESHOLD_PX = 5
 const STORAGE_KEY = 'xiaoman_pet_pos_v1'
-
-const QUICK_PROMPTS: { label: string; text: string; autoSend: boolean }[] = [
-  { label: '看看今天有哪些待办', text: '看看今天有哪些待办', autoSend: true },
-  { label: '哪些商品需要补货', text: '哪些商品需要补货', autoSend: true },
-  { label: '查商品库存', text: '查库存：', autoSend: false },
-  { label: '查客户常买与习惯', text: '查客户习惯：', autoSend: false },
-]
 
 function getViewportSize() {
   if (typeof window === 'undefined') return { w: 1280, h: 800 }
@@ -63,20 +58,12 @@ function clampPosition(pos: PetPosition, vw: number, vh: number): PetPosition {
   const y = Math.min(maxY, Math.max(VERTICAL_MARGIN, Math.round(pos.y)))
   if (pos.docked === 'left') return { x: 0, y, docked: 'left' }
   if (pos.docked === 'right') return { x: maxX, y, docked: 'right' }
-  return {
-    x: Math.min(maxX, Math.max(0, Math.round(pos.x))),
-    y,
-    docked: null,
-  }
+  return { x: Math.min(maxX, Math.max(0, Math.round(pos.x))), y, docked: null }
 }
 
 function loadInitialPosition(): PetPosition {
   const { w, h } = getViewportSize()
-  const fallback: PetPosition = {
-    x: Math.max(0, w - ORB_SIZE),
-    y: Math.max(VERTICAL_MARGIN, h - ORB_SIZE - 28),
-    docked: 'right',
-  }
+  const fallback: PetPosition = { x: Math.max(0, w - ORB_SIZE), y: Math.max(VERTICAL_MARGIN, h - ORB_SIZE - 28), docked: 'right' }
   if (typeof window === 'undefined') return fallback
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY)
@@ -90,28 +77,18 @@ function loadInitialPosition(): PetPosition {
   }
 }
 
-function persistPosition(pos: PetPosition) {
-  try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(pos))
-  } catch {
-    // 忽略本地存储受限场景
-  }
-}
-
-/**
- * 全局小满桌面伴侣（可拖动桌宠式悬浮圆球）：
- * 1. 收起时以纯小满圆形标志存在（无文字），拖到屏幕左/右边缘时自动半隐吸附，悬停自动滑出；
- * 2. 任意位置点击即可原地唤出小满快捷对话浮窗，点击浮窗外或按 Esc 自动收起；
- * 3. 在人工做销售单/采购单时，如有习惯或异常发现，自动弹出浮窗展示提醒。
- */
 export function XiaomanDesktopPet() {
   const { can } = usePermission()
   const location = useLocation()
   const navigate = useNavigate()
+  const openWorkspaceTab = useWorkspaceStore(s => s.addTab)
+
   const hasAssistantPerm = can(PERMISSIONS.ASSISTANT_USE)
   const isAssistantPage = location.pathname === '/assistant' || location.pathname.startsWith('/assistant/')
 
   const activeSourceKey = useXiaomanPetStore(s => s.activeSourceKey)
+  const orderType = useXiaomanPetStore(s => s.orderType)
+  const partyId = useXiaomanPetStore(s => s.partyId)
   const alerts = useXiaomanPetStore(s => s.alerts)
   const dismissedBySource = useXiaomanPetStore(s => s.dismissedBySource)
   const panelOpen = useXiaomanPetStore(s => s.panelOpen)
@@ -119,579 +96,490 @@ export function XiaomanDesktopPet() {
   const togglePanel = useXiaomanPetStore(s => s.togglePanel)
   const dismissAlert = useXiaomanPetStore(s => s.dismissAlert)
   const dismissAllAlerts = useXiaomanPetStore(s => s.dismissAllAlerts)
+  const setPendingSessionId = useXiaomanPetStore(s => s.setPendingSessionId)
 
-  const [messages, setMessages] = useState<PetChatMessage[]>([])
+  const [pos, setPos] = useState<PetPosition>(loadInitialPosition)
+  const [hovering, setHovering] = useState(false)
+  const [dragging, setDragging] = useState(false)
+  const [sessionId, setSessionId] = useState<string | null>(null)
+  const [messages, setMessages] = useState<PetMessage[]>([])
+  const [proposals, setProposals] = useState<AgentProposal[]>([])
   const [input, setInput] = useState('')
   const [busy, setBusy] = useState(false)
-  const [progressLabel, setProgressLabel] = useState('')
-  const [conversationId, setConversationId] = useState<string | undefined>(undefined)
-  const [activeTaskId, setActiveTaskId] = useState<string | undefined>(undefined)
+  const [stepStatus, setStepStatus] = useState<string | null>(null)
+  const [streamText, setStreamText] = useState('')
+  const [streamTraces, setStreamTraces] = useState<AgentToolTrace[]>([])
+  const [error, setError] = useState<string | null>(null)
 
-  const [viewport, setViewport] = useState(getViewportSize)
-  const [pos, setPos] = useState<PetPosition>(loadInitialPosition)
-  const [isDragging, setIsDragging] = useState(false)
-
-  const msgIdRef = useRef(1)
-  const rootRef = useRef<HTMLDivElement>(null)
-  const listEndRef = useRef<HTMLDivElement>(null)
-  const inputRef = useRef<HTMLTextAreaElement>(null)
+  const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number; moved: boolean } | null>(null)
+  const panelRef = useRef<HTMLDivElement | null>(null)
+  const orbRef = useRef<HTMLButtonElement | null>(null)
+  const bottomRef = useRef<HTMLDivElement | null>(null)
   const abortRef = useRef<AbortController | null>(null)
-  const posRef = useRef(pos)
-  posRef.current = pos
 
-  const dragRef = useRef<{
-    pointerId: number
-    startClientX: number
-    startClientY: number
-    originX: number
-    originY: number
-    moved: boolean
-  } | null>(null)
-  const suppressClickRef = useRef(false)
-
-  const visibleAlerts = useMemo(() => {
-    if (!activeSourceKey || !alerts.length) return []
-    const dismissed = new Set(dismissedBySource[activeSourceKey] || [])
-    return alerts.filter(a => !dismissed.has(petAlertKey(a)))
-  }, [activeSourceKey, alerts, dismissedBySource])
-
-  const warningCount = visibleAlerts.filter(a => a.severity === 'warning').length
-  const infoCount = visibleAlerts.length - warningCount
-  const hasWarning = warningCount > 0
-
-  useEffect(() => {
-    function handleResize() {
-      const nextVp = getViewportSize()
-      setViewport(nextVp)
-      setPos(prev => clampPosition(prev, nextVp.w, nextVp.h))
-    }
-    window.addEventListener('resize', handleResize)
-    return () => window.removeEventListener('resize', handleResize)
+  const upsertProposal = useCallback((next: AgentProposal) => {
+    setProposals(prev => {
+      const idx = prev.findIndex(p => p.id === next.id)
+      if (idx === -1) return [...prev, next]
+      const copy = [...prev]
+      copy[idx] = next
+      return copy
+    })
   }, [])
 
   useEffect(() => {
     if (panelOpen) {
-      listEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+      bottomRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' })
     }
-  }, [messages, progressLabel, panelOpen])
+  }, [panelOpen, messages.length, streamText, streamTraces.length, proposals.length])
+
+  const visibleAlerts = useMemo(() => {
+    const dismissed = new Set(activeSourceKey ? (dismissedBySource[activeSourceKey] || []) : [])
+    return alerts.filter(a => !dismissed.has(petAlertKey(a)))
+  }, [alerts, activeSourceKey, dismissedBySource])
+
+  useEffect(() => {
+    const onResize = () => {
+      const { w, h } = getViewportSize()
+      setPos(prev => clampPosition(prev, w, h))
+    }
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
 
   useEffect(() => {
     if (!panelOpen) return
-    function handleOutsidePointerDown(e: PointerEvent) {
-      const target = e.target as Node | null
-      if (rootRef.current && target && rootRef.current.contains(target)) return
+    const onKeyDown = (e: KeyboardEvent) => { if (e.key === 'Escape') setPanelOpen(false) }
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node
+      if (panelRef.current?.contains(target) || orbRef.current?.contains(target)) return
       setPanelOpen(false)
     }
-    function handleKeyDown(e: KeyboardEvent) {
-      if (e.key === 'Escape') setPanelOpen(false)
-    }
-    document.addEventListener('pointerdown', handleOutsidePointerDown)
-    document.addEventListener('keydown', handleKeyDown)
+    document.addEventListener('keydown', onKeyDown)
+    document.addEventListener('mousedown', onMouseDown)
     return () => {
-      document.removeEventListener('pointerdown', handleOutsidePointerDown)
-      document.removeEventListener('keydown', handleKeyDown)
+      document.removeEventListener('keydown', onKeyDown)
+      document.removeEventListener('mousedown', onMouseDown)
     }
   }, [panelOpen, setPanelOpen])
 
-  useEffect(() => () => {
-    abortRef.current?.abort()
-  }, [])
+  const openRoute = useCallback((route: string) => {
+    const clean = route.startsWith('/') ? route : `/${route}`
+    openWorkspaceTab({ ...buildWorkspaceTabRegistrationFromPath(clean), title: clean })
+    navigate(clean)
+    setPanelOpen(false)
+  }, [navigate, openWorkspaceTab, setPanelOpen])
 
-  const handleOrbPointerDown = useCallback((e: React.PointerEvent<HTMLButtonElement>) => {
-    if (e.button !== 0) return
-    const rect = e.currentTarget.getBoundingClientRect()
-    dragRef.current = {
-      pointerId: e.pointerId,
-      startClientX: e.clientX,
-      startClientY: e.clientY,
-      originX: rect.left,
-      originY: rect.top,
-      moved: false,
-    }
+  const openFullWorkspace = useCallback(() => {
+    if (sessionId) setPendingSessionId(sessionId)
+    openRoute('/assistant')
+  }, [openRoute, sessionId, setPendingSessionId])
+
+  const buildPageContext = useCallback(() => ({
+    route: location.pathname,
+    ...(orderType ? { orderType } : {}),
+    ...(partyId ? { partyId } : {}),
+  }), [location.pathname, orderType, partyId])
+
+  const sendMessage = useCallback(async (rawText?: string) => {
+    const text = (rawText ?? input).trim()
+    if (!text || busy) return
+    if (rawText === undefined) setInput('')
+    setError(null)
+    setBusy(true)
+    setStepStatus('正在理解目标…')
+    setStreamText('')
+    setStreamTraces([])
+
+    const userMsg: PetMessage = { id: `u-${Date.now()}`, role: 'user', content: text }
+    setMessages(prev => [...prev, userMsg])
+    const ctrl = new AbortController()
+    abortRef.current = ctrl
+
+    let finalTraces: AgentToolTrace[] = []
+    let finalBlocks: AgentUiBlock[] = []
     try {
-      e.currentTarget.setPointerCapture(e.pointerId)
-    } catch {
-      // 某些自动化或模拟事件不支持 pointerCapture
-    }
-  }, [])
-
-  const handleOrbPointerMove = useCallback((e: React.PointerEvent<HTMLButtonElement>) => {
-    const drag = dragRef.current
-    if (!drag || drag.pointerId !== e.pointerId) return
-    const dx = e.clientX - drag.startClientX
-    const dy = e.clientY - drag.startClientY
-    if (!drag.moved) {
-      if (Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return
-      drag.moved = true
-      setIsDragging(true)
-    }
-    const { w, h } = getViewportSize()
-    const next = clampPosition(
-      { x: drag.originX + dx, y: drag.originY + dy, docked: null },
-      w,
-      h,
-    )
-    posRef.current = next
-    setPos(next)
-  }, [])
-
-  const finishDrag = useCallback((e: React.PointerEvent<HTMLButtonElement>) => {
-    const drag = dragRef.current
-    if (!drag || drag.pointerId !== e.pointerId) return
-    dragRef.current = null
-    try {
-      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-        e.currentTarget.releasePointerCapture(e.pointerId)
+      const res = await streamAgentTurn(
+        { sessionId, message: text, activeContext: buildPageContext() },
+        {
+          onStepStatus: label => setStepStatus(label),
+          onTextDelta: delta => { setStepStatus(null); setStreamText(prev => prev + delta) },
+          onToolStart: t => {
+            finalTraces = [...finalTraces, t]
+            setStreamTraces(finalTraces)
+          },
+          onToolResult: t => {
+            finalTraces = finalTraces.map(x => (x.toolCallId === t.toolCallId ? { ...x, ...t } : x))
+            setStreamTraces(finalTraces)
+          },
+          onUiBlock: b => { finalBlocks = [...finalBlocks, b] },
+          onProposalCreated: p => upsertProposal(p),
+          onProposalUpdated: p => upsertProposal(p),
+        },
+        ctrl.signal,
+      )
+      if (res.session?.id) setSessionId(res.session.id)
+      const returnedProposals = res.proposals?.length ? res.proposals : (res.proposal ? [res.proposal] : [])
+      for (const p of returnedProposals) upsertProposal(p)
+      if (res.message?.content) {
+        setMessages(prev => [...prev, {
+          id: String(res.message!.id || `a-${Date.now()}`),
+          role: 'assistant',
+          content: res.message!.content,
+          traces: finalTraces,
+          uiBlocks: res.uiBlocks?.length ? res.uiBlocks : finalBlocks,
+        }])
       }
-    } catch {
-      // 忽略
+    } catch (err) {
+      if ((err as Error)?.name !== 'AbortError') {
+        setError(err instanceof Error ? err.message : '发送失败，请重试')
+      }
+    } finally {
+      setBusy(false)
+      setStepStatus(null)
+      setStreamText('')
+      setStreamTraces([])
+      abortRef.current = null
     }
-    if (!drag.moved) return
-    suppressClickRef.current = true
-    setIsDragging(false)
+  }, [buildPageContext, busy, input, sessionId, upsertProposal])
 
-    const { w, h } = getViewportSize()
-    const cur = posRef.current
-    let snapped: PetPosition
-    if (cur.x <= EDGE_SNAP_PX) {
-      snapped = clampPosition({ x: 0, y: cur.y, docked: 'left' }, w, h)
-    } else if (cur.x + ORB_SIZE >= w - EDGE_SNAP_PX) {
-      snapped = clampPosition({ x: w - ORB_SIZE, y: cur.y, docked: 'right' }, w, h)
-    } else {
-      snapped = clampPosition({ x: cur.x, y: cur.y, docked: null }, w, h)
+  const handleProposalAction = useCallback(async (action: 'approve' | 'reject' | 'recover', prop: AgentProposal) => {
+    if (busy) return
+    setError(null)
+    setBusy(true)
+    setStepStatus(action === 'approve' ? '正在执行并核验…' : (action === 'recover' ? '正在核对原结果…' : '正在取消…'))
+    setStreamText('')
+    try {
+      if (action === 'recover') {
+        const res = await recoverProposalApi(prop.id)
+        if (res.proposal) upsertProposal(res.proposal)
+      } else if (action === 'approve') {
+        const res = await streamApproveProposal(prop.id, { revision: prop.revision, resume: true }, {
+          onProposalUpdated: p => upsertProposal(p),
+          onTextDelta: delta => setStreamText(prev => prev + delta),
+        })
+        if (res.proposal) upsertProposal(res.proposal)
+        if (res.continued?.message?.content) {
+          setMessages(prev => [...prev, {
+            id: `a-${Date.now()}`,
+            role: 'assistant',
+            content: res.continued!.message!.content,
+            uiBlocks: res.continued!.uiBlocks,
+          }])
+        }
+      } else {
+        const res = await streamRejectProposal(prop.id, { resume: true }, {
+          onProposalUpdated: p => upsertProposal(p),
+          onTextDelta: delta => setStreamText(prev => prev + delta),
+        })
+        if (res.proposal) upsertProposal(res.proposal)
+        if (res.continued?.message?.content) {
+          setMessages(prev => [...prev, {
+            id: `a-${Date.now()}`,
+            role: 'assistant',
+            content: res.continued!.message!.content,
+          }])
+        }
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '操作失败')
+    } finally {
+      setBusy(false)
+      setStepStatus(null)
+      setStreamText('')
     }
-    posRef.current = snapped
-    setPos(snapped)
-    persistPosition(snapped)
-  }, [])
+  }, [busy, upsertProposal])
 
-  const handleOrbClick = useCallback(() => {
-    if (suppressClickRef.current) {
-      suppressClickRef.current = false
+  const handleBatchApprove = useCallback(async () => {
+    const pending = proposals.filter(p => p.status === 'pending_confirm')
+    if (pending.length < 2 || busy) return
+    setError(null)
+    setBusy(true)
+    setStepStatus(`正在依次确认 ${pending.length} 项操作…`)
+    setStreamText('')
+    try {
+      const res = await streamBatchApproveProposals(
+        pending.map(p => ({ proposalId: p.id, revision: p.revision })),
+        {
+          onProposalUpdated: p => upsertProposal(p),
+          onTextDelta: delta => setStreamText(prev => prev + delta),
+        },
+      )
+      for (const item of res?.results || []) {
+        if (item?.proposal) upsertProposal(item.proposal)
+      }
+      if (res?.continued?.message?.content) {
+        setMessages(prev => [...prev, {
+          id: `a-${Date.now()}`,
+          role: 'assistant',
+          content: res.continued!.message!.content,
+          uiBlocks: res.continued!.uiBlocks,
+        }])
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '批量确认失败')
+    } finally {
+      setBusy(false)
+      setStepStatus(null)
+      setStreamText('')
+    }
+  }, [busy, proposals, upsertProposal])
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    e.currentTarget.setPointerCapture(e.pointerId)
+    dragRef.current = { startX: e.clientX, startY: e.clientY, origX: pos.x, origY: pos.y, moved: false }
+  }
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (!dragRef.current) return
+    const dx = e.clientX - dragRef.current.startX
+    const dy = e.clientY - dragRef.current.startY
+    if (!dragRef.current.moved && Math.hypot(dx, dy) > DRAG_THRESHOLD_PX) {
+      dragRef.current.moved = true
+      setDragging(true)
+    }
+    if (dragRef.current.moved) {
+      const { w, h } = getViewportSize()
+      setPos(clampPosition({ x: dragRef.current.origX + dx, y: dragRef.current.origY + dy, docked: null }, w, h))
+    }
+  }
+
+  const handlePointerUp = () => {
+    const state = dragRef.current
+    dragRef.current = null
+    setDragging(false)
+    if (!state) return
+    if (!state.moved) {
+      togglePanel()
       return
     }
-    togglePanel()
-  }, [togglePanel])
-
-  if (!hasAssistantPerm || isAssistantPage || typeof document === 'undefined') {
-    return null
+    const { w, h } = getViewportSize()
+    let docked: DockedSide = null
+    if (pos.x <= EDGE_SNAP_PX) docked = 'left'
+    else if (pos.x >= w - ORB_SIZE - EDGE_SNAP_PX) docked = 'right'
+    const snapped = clampPosition({ x: pos.x, y: pos.y, docked }, w, h)
+    setPos(snapped)
+    try { window.localStorage.setItem(STORAGE_KEY, JSON.stringify(snapped)) } catch { /* ignore */ }
   }
 
-  function openFullAssistantPage(targetTaskId?: string) {
-    setPanelOpen(false)
-    const idToOpen = (typeof targetTaskId === 'string' && targetTaskId) ? targetTaskId : (activeTaskId ?? null)
-    if (idToOpen) useXiaomanPetStore.getState().setPendingTaskId(idToOpen)
-    const reg = buildWorkspaceTabRegistrationFromPath('/assistant')
-    useWorkspaceStore.getState().addTab({ ...reg, title: '小满' })
-    navigate('/assistant')
-  }
+  if (!hasAssistantPerm || isAssistantPage) return null
 
-  function stopCurrentRequest() {
-    abortRef.current?.abort()
-    abortRef.current = null
-    setBusy(false)
-    setProgressLabel('')
-  }
+  const { w: vw, h: vh } = getViewportSize()
+  const halfHidden = !panelOpen && !hovering && !dragging && visibleAlerts.length === 0
+  const orbTranslateX = halfHidden
+    ? (pos.docked === 'right' ? 22 : pos.docked === 'left' ? -22 : 0)
+    : 0
 
-  function resetConversation() {
-    abortRef.current?.abort()
-    abortRef.current = null
-    setMessages([])
-    setConversationId(undefined)
-    setActiveTaskId(undefined)
-    setProgressLabel('')
-    setBusy(false)
-  }
-
-  async function sendText(rawText: string, choiceId?: number | string, candidateKey?: string) {
-    const trimmed = rawText.trim()
-    if ((!trimmed && choiceId == null) || busy) return
-
-    abortRef.current?.abort()
-    const controller = new AbortController()
-    abortRef.current = controller
-
-    const userText = trimmed || '选择候选项'
-    const historyPayload = messages.slice(-6).map(m => ({ role: m.role, text: m.text }))
-    setMessages(prev => [...prev, { id: msgIdRef.current++, role: 'user', text: userText }])
-    if (choiceId == null) setInput('')
-    setBusy(true)
-    setProgressLabel('小满思考中…')
-
-    try {
-      const data = await streamAssistantChat<AssistantResponse>(
-        {
-          message: userText,
-          ...(conversationId ? { conversationId } : {}),
-          ...(activeTaskId ? { taskId: activeTaskId } : {}),
-          ...(choiceId != null ? { choiceId } : {}),
-          ...(candidateKey ? { candidateKey } : {}),
-          history: historyPayload,
-        },
-        label => setProgressLabel(label),
-        controller.signal,
-      )
-      if (controller.signal.aborted) return
-      if (data.conversationId) setConversationId(data.conversationId)
-      if (data.task?.id) setActiveTaskId(data.task.id)
-      else if (data.detachTask) setActiveTaskId(undefined)
-      const replyText = data.reply || data.task?.reply || '已处理完成。'
-      setMessages(prev => [
-        ...prev,
-        {
-          id: msgIdRef.current++,
-          role: 'assistant',
-          text: replyText,
-          task: data.task ?? null,
-          preview: data.preview ?? data.task?.preview ?? null,
-          candidateKey: data.task?.candidateKey,
-          candidates: data.candidates ?? data.task?.candidates,
-        },
-      ])
-    } catch (err) {
-      if (controller.signal.aborted) return
-      if (choiceId == null && trimmed) setInput(trimmed)
-      const errMsg = err instanceof Error ? err.message : '暂时无法联系小满，请稍后再试。'
-      setMessages(prev => [
-        ...prev,
-        { id: msgIdRef.current++, role: 'assistant', text: errMsg },
-      ])
-    } finally {
-      if (!controller.signal.aborted) {
-        setBusy(false)
-        setProgressLabel('')
-      }
-    }
-  }
-
-  // 根据圆球当前坐标智能计算浮窗位置，确保贴左右边缘或任意位置都不裁切
-  const popoverWidth = Math.min(376, Math.max(280, viewport.w - 24))
-  const isOrbOnRightHalf = pos.x + ORB_SIZE / 2 >= viewport.w / 2
-  const popoverLeft = isOrbOnRightHalf
-    ? Math.max(12, Math.min(viewport.w - popoverWidth - 12, pos.x + ORB_SIZE - popoverWidth - (pos.docked === 'right' ? 12 : 0)))
-    : Math.max(12, Math.min(viewport.w - popoverWidth - 12, pos.x + (pos.docked === 'left' ? 12 : 0)))
-  const openAbove = pos.y + ORB_SIZE / 2 >= viewport.h * 0.45
-  const popoverStyle: React.CSSProperties = openAbove
-    ? {
-        left: popoverLeft,
-        bottom: Math.max(12, viewport.h - pos.y + 10),
-        width: popoverWidth,
-        maxHeight: Math.max(220, Math.min(540, pos.y - 22)),
-      }
-    : {
-        left: popoverLeft,
-        top: Math.max(12, pos.y + ORB_SIZE + 10),
-        width: popoverWidth,
-        maxHeight: Math.max(220, Math.min(540, viewport.h - pos.y - ORB_SIZE - 22)),
-      }
-
-  // 贴边自动半隐样式：仅当停靠在左右边缘且未展开、未拖动时生效；
-  // 留出内侧唤醒热区并在悬停时向内滑出 14px，避免与浏览器/桌面窗口边缘拉伸鼠标区冲突。
-  const edgeHideClass = isDragging
-    ? 'translate-x-0 opacity-100 scale-105 cursor-grabbing shadow-[0_12px_28px_-6px_rgba(42,103,195,0.42)]'
-    : panelOpen
-      ? pos.docked === 'right'
-        ? '-translate-x-3.5 opacity-100 border-blue-300 shadow-[0_8px_22px_-4px_rgba(42,103,195,0.36)]'
-        : pos.docked === 'left'
-          ? 'translate-x-3.5 opacity-100 border-blue-300 shadow-[0_8px_22px_-4px_rgba(42,103,195,0.36)]'
-          : 'translate-x-0 opacity-100 border-blue-300 shadow-[0_8px_22px_-4px_rgba(42,103,195,0.36)]'
-      : pos.docked === 'right'
-        ? `translate-x-[30%] before:content-[''] before:absolute before:-inset-y-1.5 before:-left-3 before:-right-4 ${visibleAlerts.length > 0 ? 'opacity-95 border-blue-200/90' : 'opacity-75 border-slate-200/90'} hover:-translate-x-3.5 hover:opacity-100 hover:border-blue-300 focus-visible:-translate-x-3.5 focus-visible:opacity-100 shadow-[0_6px_18px_-4px_rgba(15,23,42,0.20)] hover:shadow-[0_10px_24px_-4px_rgba(42,103,195,0.36)]`
-        : pos.docked === 'left'
-          ? `-translate-x-[30%] before:content-[''] before:absolute before:-inset-y-1.5 before:-left-4 before:-right-3 ${visibleAlerts.length > 0 ? 'opacity-95 border-blue-200/90' : 'opacity-75 border-slate-200/90'} hover:translate-x-3.5 hover:opacity-100 hover:border-blue-300 focus-visible:translate-x-3.5 focus-visible:opacity-100 shadow-[0_6px_18px_-4px_rgba(15,23,42,0.20)] hover:shadow-[0_10px_24px_-4px_rgba(42,103,195,0.36)]`
-          : `translate-x-0 opacity-95 ${visibleAlerts.length > 0 ? 'border-blue-200/90' : 'border-slate-200/90'} hover:opacity-100 hover:border-blue-300 shadow-[0_6px_20px_-4px_rgba(42,103,195,0.26)] hover:shadow-[0_10px_24px_-4px_rgba(42,103,195,0.36)]`
+  const panelWidth = Math.min(410, vw - 24)
+  const panelHeight = Math.min(540, vh - 32)
+  const panelLeft = pos.x + ORB_SIZE / 2 > vw / 2
+    ? Math.max(12, pos.x - panelWidth - 10)
+    : Math.min(vw - panelWidth - 12, pos.x + ORB_SIZE + 10)
+  const panelTop = Math.min(vh - panelHeight - 16, Math.max(16, pos.y - panelHeight + ORB_SIZE))
 
   return createPortal(
-    <div
-      ref={rootRef}
-      className="pointer-events-none fixed inset-0 z-40 overflow-hidden"
-      data-testid="xiaoman-desktop-pet-root"
-    >
-      {/* 弹出浮窗：做单提醒 + 快捷对话 */}
-      {panelOpen && (
-        <section
-          style={popoverStyle}
-          className="pointer-events-auto fixed flex flex-col overflow-hidden rounded-[14px] border border-slate-200/95 bg-white shadow-[0_18px_46px_-12px_rgba(15,23,42,0.24),0_4px_14px_-2px_rgba(42,103,195,0.14)]"
-          role="dialog"
-          aria-label="小满快捷助手"
-          data-testid="order-xiaoman-bubble"
-        >
-          {/* 顶栏 */}
-          <div className={`flex shrink-0 items-center justify-between gap-2 border-b px-3.5 py-2.5 ${
-            hasWarning
-              ? 'border-amber-200/70 bg-gradient-to-r from-amber-50/90 via-amber-50/40 to-white'
-              : 'border-slate-200/80 bg-gradient-to-r from-blue-50/80 via-slate-50/40 to-white'
-          }`}>
-            <div className="flex min-w-0 items-center gap-2">
-              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[7px] border border-blue-200/80 bg-white p-0.5 shadow-sm">
-                <img src={xiaomanLogo} alt="" aria-hidden="true" className="h-4 w-4 object-contain" />
-              </span>
-              <div className="flex min-w-0 items-center gap-1.5">
-                <span className="text-[13px] font-semibold text-slate-900">小满</span>
-                {warningCount > 0 && (
-                  <span className="inline-flex items-center rounded-[5px] bg-amber-100 px-1.5 py-0.5 text-[10.5px] font-medium leading-3 text-amber-900">
-                    {warningCount} 项需核对
-                  </span>
-                )}
-                {infoCount > 0 && (
-                  <span className="inline-flex items-center rounded-[5px] bg-blue-100/90 px-1.5 py-0.5 text-[10.5px] font-medium leading-3 text-blue-800">
-                    {infoCount} 条习惯
-                  </span>
-                )}
-              </div>
-            </div>
-
-            <div className="flex shrink-0 items-center gap-0.5">
-              {messages.length > 0 && (
-                <button
-                  type="button"
-                  className="rounded-[6px] p-1 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"
-                  title="清空快捷对话"
-                  aria-label="清空快捷对话"
-                  onClick={resetConversation}
-                >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                </button>
-              )}
-              <button
-                type="button"
-                className="inline-flex items-center gap-1 rounded-[6px] px-1.5 py-1 text-[11px] font-medium text-slate-500 transition-colors hover:bg-slate-100 hover:text-blue-600"
-                title="进入小满完整工作台"
-                onClick={() => openFullAssistantPage()}
-              >
-                <span>完整页</span>
-                <ExternalLink className="h-3 w-3" />
-              </button>
-            </div>
-          </div>
-
-          {/* 区域 1：当前做单实时提醒（仅有发现时展示） */}
-          {visibleAlerts.length > 0 && (
-            <div
-              className="shrink-0 border-b border-slate-200/80 bg-slate-50/70 px-3 py-2"
-              data-testid="order-xiaoman-guard"
-            >
-              <div className="mb-1.5 flex items-center justify-between text-[11px]">
-                <span className="font-medium text-slate-600">当前做单提醒（仅供参考，不阻断保存）</span>
-                <button
-                  type="button"
-                  className="rounded-[5px] px-1 py-0.5 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"
-                  onClick={dismissAllAlerts}
-                >
-                  全部忽略
-                </button>
-              </div>
-              <ul className="max-h-40 space-y-1.5 overflow-y-auto text-xs">
-                {visibleAlerts.map(alert => {
-                  const key = petAlertKey(alert)
-                  const isWarn = alert.severity === 'warning'
-                  return (
-                    <li
-                      key={key}
-                      className={`group flex items-start justify-between gap-2 rounded-[8px] border px-2.5 py-1.5 ${
-                        isWarn
-                          ? 'border-amber-200/90 bg-amber-50/70 text-slate-800'
-                          : 'border-blue-100 bg-white text-slate-700'
-                      }`}
-                    >
-                      <div className="flex min-w-0 items-start gap-1.5 leading-[1.45]">
-                        {isWarn
-                          ? <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" aria-hidden="true" />
-                          : <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-blue-600" aria-hidden="true" />}
-                        <div className="min-w-0">
-                          <span className="font-semibold text-slate-900">{alert.title}</span>
-                          <span className="text-slate-600">：{alert.detail}</span>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        className="shrink-0 rounded-[6px] p-0.5 text-slate-400 hover:bg-white hover:text-slate-700"
-                        title="忽略此条"
-                        aria-label={`忽略提醒：${alert.title}`}
-                        onClick={() => dismissAlert(alert)}
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    </li>
-                  )
-                })}
-              </ul>
-            </div>
-          )}
-
-          {/* 区域 2：快捷对话消息流 */}
-          <div className="min-h-[140px] flex-1 space-y-2.5 overflow-y-auto px-3 py-3 text-xs">
-            {messages.length === 0 ? (
-              <div className="space-y-2.5 py-1">
-                <p className="text-[12px] leading-5 text-slate-500">
-                  做单或看报表时，不用切页面，直接在这里问小满查库存、看客户/供应商习惯或记住新习惯：
-                </p>
-                <div className="flex flex-wrap gap-1.5">
-                  {QUICK_PROMPTS.map(prompt => (
-                    <button
-                      key={prompt.label}
-                      type="button"
-                      className="rounded-[8px] border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11.5px] text-slate-600 transition-colors hover:border-blue-300 hover:bg-blue-50/70 hover:text-blue-700"
-                      onClick={() => {
-                        if (prompt.autoSend) {
-                          void sendText(prompt.text)
-                        } else {
-                          setInput(prompt.text)
-                          inputRef.current?.focus()
-                        }
-                      }}
-                    >
-                      {prompt.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            ) : (
-              messages.map(msg => (
-                <div key={msg.id} className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}>
-                  <div
-                    className={`max-w-[90%] whitespace-pre-wrap break-words rounded-[10px] px-3 py-2 text-[12.5px] leading-[1.55] ${
-                      msg.role === 'user'
-                        ? 'rounded-br-[4px] bg-blue-600 text-white'
-                        : 'rounded-bl-[4px] border border-slate-200/80 bg-slate-50/90 text-slate-800'
-                    }`}
-                  >
-                    {msg.role === 'assistant' ? (
-                      <div className="[&_button.xiaoman-guide]:mx-0.5 [&_button.xiaoman-guide]:inline-flex [&_button.xiaoman-guide]:items-center [&_button.xiaoman-guide]:rounded [&_button.xiaoman-guide]:border [&_button.xiaoman-guide]:border-blue-200 [&_button.xiaoman-guide]:bg-blue-50/80 [&_button.xiaoman-guide]:px-1.5 [&_button.xiaoman-guide]:py-0.5 [&_button.xiaoman-guide]:text-[11px] [&_button.xiaoman-guide]:font-medium [&_button.xiaoman-guide]:text-blue-700 [&_button.xiaoman-guide]:hover:bg-blue-100 [&_p+p]:mt-1.5 [&_strong]:font-semibold [&_strong]:text-slate-900">
-                        <MessageText text={msg.text} />
-                      </div>
-                    ) : msg.text}
-                  </div>
-                  {msg.role === 'assistant' && msg.candidates && msg.candidates.length > 0 && (
-                    <div className="mt-1.5 flex max-w-[92%] flex-wrap gap-1.5">
-                      {msg.candidates.slice(0, 5).map(c => (
-                        <button
-                          key={String(c.id)}
-                          type="button"
-                          disabled={busy}
-                          className="rounded-[7px] border border-blue-200 bg-blue-50/70 px-2 py-1 text-[11px] font-medium text-blue-700 transition-colors hover:bg-blue-100"
-                          onClick={() => void sendText(c.title, c.id, msg.candidateKey)}
-                        >
-                          {c.title}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                  {msg.role === 'assistant' && Boolean(msg.preview || msg.task?.preview) && msg.task?.state === 'AWAITING_CONFIRM' && (
-                    <button
-                      type="button"
-                      className="mt-1.5 inline-flex items-center gap-1 rounded-[7px] border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11.5px] font-medium text-blue-700 hover:bg-blue-100"
-                      onClick={() => openFullAssistantPage(msg.task?.id)}
-                    >
-                      <span>前往小满完整页核对并确认草稿</span>
-                      <ExternalLink className="h-3 w-3" />
-                    </button>
-                  )}
-                </div>
-              ))
-            )}
-            {busy && (
-              <div className="flex items-center gap-1.5 text-[11.5px] text-slate-500">
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-600" />
-                <span>{progressLabel || '小满处理中…'}</span>
-              </div>
-            )}
-            <div ref={listEndRef} />
-          </div>
-
-          {/* 区域 3：快捷输入框 */}
-          <div className="shrink-0 border-t border-slate-200/80 bg-white px-2.5 py-2">
-            <div className="flex items-end gap-1.5 rounded-[10px] border border-slate-200 bg-slate-50/60 px-2.5 py-1.5 transition-colors focus-within:border-blue-400 focus-within:bg-white focus-within:ring-2 focus-within:ring-blue-500/15">
-              <textarea
-                ref={inputRef}
-                rows={1}
-                value={input}
-                disabled={busy}
-                placeholder="问小满查库存、查客户习惯或「记住：…」"
-                aria-label="向小满发消息"
-                className="max-h-24 min-h-[26px] flex-1 resize-none bg-transparent py-0.5 text-[12.5px] leading-5 text-slate-800 placeholder:text-slate-400 focus:outline-none"
-                onChange={e => setInput(e.target.value)}
-                onKeyDown={e => {
-                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                    e.preventDefault()
-                    void sendText(input)
-                  }
-                }}
-              />
-              {busy ? (
-                <button
-                  type="button"
-                  aria-label="停止本次查询"
-                  title="停止本次查询"
-                  onClick={stopCurrentRequest}
-                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] bg-slate-700 text-white transition-colors hover:bg-slate-900"
-                >
-                  <Square className="h-3 w-3 fill-current" />
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  disabled={!input.trim()}
-                  aria-label="发送给小满"
-                  onClick={() => void sendText(input)}
-                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] bg-blue-600 text-white transition-colors hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-400"
-                >
-                  <ArrowUp className="h-3.5 w-3.5" />
-                </button>
-              )}
-            </div>
-          </div>
-        </section>
-      )}
-
-      {/* 桌宠可拖动圆形标志：无文字、纯小满 Logo 圆球；拖至左右边缘自动半隐，悬停滑出，点击唤出对话 */}
+    <>
       <button
+        ref={orbRef}
         type="button"
-        onClick={handleOrbClick}
-        onPointerDown={handleOrbPointerDown}
-        onPointerMove={handleOrbPointerMove}
-        onPointerUp={finishDrag}
-        onPointerCancel={finishDrag}
-        data-testid="order-xiaoman-pet"
-        data-docked={pos.docked ?? 'floating'}
+        title="唤出小满"
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onMouseEnter={() => setHovering(true)}
+        onMouseLeave={() => setHovering(false)}
         style={{
+          position: 'fixed',
           left: pos.x,
           top: pos.y,
           width: ORB_SIZE,
           height: ORB_SIZE,
-          touchAction: 'none',
+          transform: `translateX(${orbTranslateX}px)`,
+          zIndex: 60,
         }}
-        title={panelOpen
-          ? '拖动可移动位置，点击可收起小满'
-          : visibleAlerts.length > 0
-            ? `小满有 ${visibleAlerts.length} 条做单提醒（点击展开，拖动至边缘自动隐藏）`
-            : '点击唤出小满快捷对话（可拖动，拖至边缘自动隐藏）'}
-        aria-label={panelOpen
-          ? '收起小满快捷助手'
-          : visibleAlerts.length > 0
-            ? `唤出小满（${visibleAlerts.length} 条提醒）`
-            : '唤出小满快捷对话'}
-        className={`pointer-events-auto fixed flex select-none items-center justify-center rounded-full border bg-white/95 backdrop-blur focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
-          isDragging ? 'transition-none' : 'cursor-grab transition-[transform,opacity,box-shadow,border-color] duration-200'
-        } ${edgeHideClass}`}
+        className="rounded-full shadow-lg bg-white border border-slate-200 flex items-center justify-center transition-transform duration-200 cursor-grab active:cursor-grabbing"
       >
-        <img
-          src={xiaomanLogo}
-          alt="小满"
-          draggable={false}
-          className="pointer-events-none h-[38px] w-[38px] select-none object-contain"
-        />
+        <img src={xiaomanLogo} alt="小满" className="w-9 h-9 rounded-full pointer-events-none select-none" />
         {visibleAlerts.length > 0 && (
-          <span
-            className={`pointer-events-none absolute -top-1 flex h-[18px] min-w-[18px] items-center justify-center rounded-[6px] px-1 text-[10px] font-bold text-white shadow-sm ring-2 ring-white ${
-              pos.docked === 'right' && !panelOpen ? '-left-1' : '-right-1'
-            } ${hasWarning ? 'bg-amber-500' : 'bg-blue-600'}`}
-          >
+          <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-amber-500 text-white text-[10px] font-bold flex items-center justify-center shadow">
             {visibleAlerts.length}
           </span>
         )}
       </button>
-    </div>,
+
+      {panelOpen && (
+        <div
+          ref={panelRef}
+          style={{ position: 'fixed', left: panelLeft, top: panelTop, width: panelWidth, height: panelHeight, zIndex: 61 }}
+          className="rounded-2xl bg-white border border-slate-200 shadow-2xl flex flex-col overflow-hidden"
+        >
+          <div className="px-3.5 py-2.5 bg-slate-900 text-white flex items-center justify-between gap-2 shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <img src={xiaomanLogo} alt="小满" className="w-6 h-6 rounded-full" />
+              <div className="min-w-0">
+                <div className="text-xs font-semibold leading-tight">小满 · 随行伙伴</div>
+                <div className="text-[10px] text-slate-300 truncate">当前页：{location.pathname}</div>
+              </div>
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                title="清空当前对话"
+                onClick={() => { setSessionId(null); setMessages([]); setProposals([]); setError(null) }}
+                className="p-1 rounded hover:bg-slate-700 text-slate-300"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                title="在完整工作区继续此会话"
+                onClick={openFullWorkspace}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-700 hover:bg-slate-600 text-[11px]"
+              >
+                <span>完整页</span>
+                <ExternalLink className="w-3 h-3" />
+              </button>
+              <button type="button" onClick={() => setPanelOpen(false)} className="p-1 rounded hover:bg-slate-700 text-slate-300">
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {visibleAlerts.length > 0 && (
+            <div className="p-2.5 bg-amber-50/90 border-b border-amber-200 space-y-1.5 max-h-40 overflow-y-auto shrink-0">
+              <div className="flex items-center justify-between text-[11px] font-semibold text-amber-900">
+                <span>做单习惯巡检提醒（{visibleAlerts.length}）</span>
+                <button type="button" onClick={dismissAllAlerts} className="text-amber-700 hover:underline font-normal">全部忽略</button>
+              </div>
+              {visibleAlerts.map(a => (
+                <div key={petAlertKey(a)} className="flex items-start justify-between gap-2 bg-white/80 rounded-lg px-2 py-1.5 text-[11px] border border-amber-200/80">
+                  <div className="flex items-start gap-1.5 min-w-0">
+                    {a.severity === 'warning'
+                      ? <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                      : <Info className="w-3.5 h-3.5 text-blue-600 shrink-0 mt-0.5" />}
+                    <div className="min-w-0">
+                      <div className="font-medium text-slate-900">{a.title}</div>
+                      <div className="text-slate-600">{a.detail}</div>
+                    </div>
+                  </div>
+                  <button type="button" onClick={() => dismissAlert(a)} className="text-slate-400 hover:text-slate-600 shrink-0">
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="flex-1 overflow-y-auto p-3 space-y-2.5 bg-slate-50/50">
+            {messages.length === 0 && !busy && (
+              <div className="text-center py-6 space-y-2">
+                <p className="text-xs text-slate-500">我会结合你当前打开的页面帮你查证或准备业务单据。</p>
+                <div className="flex flex-wrap justify-center gap-1.5 pt-1">
+                  {['看看今天有哪些待办和异常', '查哪些商品急需补货'].map(q => (
+                    <button
+                      key={q}
+                      type="button"
+                      onClick={() => void sendMessage(q)}
+                      className="px-2.5 py-1 rounded-full border border-slate-200 bg-white hover:bg-slate-100 text-[11px] text-slate-700"
+                    >
+                      {q}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {messages.map(m => (
+              <div key={m.id} className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+                {m.role === 'user' ? (
+                  <div className="max-w-[85%] rounded-2xl rounded-tr-sm bg-slate-900 text-white px-3 py-1.5 text-xs leading-relaxed">
+                    {m.content}
+                  </div>
+                ) : (
+                  <div className="w-full rounded-xl bg-white border border-slate-200 px-3 py-2 text-xs">
+                    <ToolTracePanel traces={m.traces} />
+                    <MessageText text={m.content} onNavigate={openRoute} />
+                    <AgentBlocks blocks={m.uiBlocks} onNavigate={openRoute} />
+                  </div>
+                )}
+              </div>
+            ))}
+
+            {proposals.map(p => (
+              <ApprovalCard
+                key={p.id}
+                proposal={p}
+                busy={busy}
+                compact
+                onApprove={prop => void handleProposalAction('approve', prop)}
+                onReject={prop => void handleProposalAction('reject', prop)}
+                onRecover={prop => void handleProposalAction('recover', prop)}
+                onNavigate={openRoute}
+              />
+            ))}
+
+            {proposals.filter(p => p.status === 'pending_confirm').length >= 2 && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50/90 px-2.5 py-2 flex items-center justify-between gap-2 text-[11px]">
+                <span className="text-amber-900 font-medium">
+                  共 {proposals.filter(p => p.status === 'pending_confirm').length} 项待确认
+                </span>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleBatchApprove()}
+                  className="px-2.5 py-1 rounded bg-slate-900 hover:bg-slate-800 text-white font-medium disabled:opacity-50"
+                >
+                  一键全部确认
+                </button>
+              </div>
+            )}
+
+            {busy && (
+              <div className="rounded-xl bg-white border border-blue-200 px-3 py-2">
+                <ToolTracePanel traces={streamTraces} stepStatus={stepStatus} defaultOpen />
+                {streamText && <MessageText text={streamText} onNavigate={openRoute} />}
+              </div>
+            )}
+
+            {error && (
+              <div className="rounded-lg bg-rose-50 border border-rose-200 px-2.5 py-1.5 text-[11px] text-rose-700">{error}</div>
+            )}
+            <div ref={bottomRef} />
+          </div>
+
+          <div className="p-2.5 border-t border-slate-200 bg-white flex items-center gap-1.5 shrink-0">
+            <input
+              type="text"
+              value={input}
+              onChange={e => setInput(e.target.value)}
+              onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); void sendMessage() } }}
+              placeholder="直接说你想查或办的事…"
+              className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs focus:outline-none focus:border-slate-400"
+            />
+            {busy ? (
+              <button
+                type="button"
+                onClick={() => abortRef.current?.abort()}
+                className="p-2 rounded-lg bg-rose-600 text-white"
+              >
+                <Square className="w-3.5 h-3.5 fill-current" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={!input.trim()}
+                onClick={() => void sendMessage()}
+                className="p-2 rounded-lg bg-slate-900 disabled:bg-slate-200 text-white"
+              >
+                <ArrowUp className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+    </>,
     document.body,
   )
 }
+
+export default XiaomanDesktopPet

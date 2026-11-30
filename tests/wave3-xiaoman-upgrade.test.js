@@ -6,31 +6,33 @@ const { pathToFileURL } = require('node:url')
 
 const root = path.resolve(__dirname, '..')
 
-test('authorizedPlannerTools 暴露已有的 7 个 L1 工具及新增物流/调拨/盘点工具并严格按权限过滤', async () => {
-  const { authorizedPlannerTools } = await import(pathToFileURL(path.join(root, 'agent/src/planner.js')).href)
-  const superTools = authorizedPlannerTools({ isSuper: true, roleId: 1, permissions: [] }).names
-  for (const name of [
-    'approvals.pending', 'tasks.progress', 'print.diagnose',
-    'operations.sale_handoff', 'operations.returns', 'operations.receipt_status',
-    'inventory.containers', 'logistics.track', 'transfer.list', 'stockcheck.list',
-  ]) {
-    assert.ok(superTools.includes(name), `超管规划器应包含 ${name}`)
+test('小满 2.0 工具注册表严格按当前账号 RBAC 过滤常驻与按需工具', async () => {
+  const { registry } = await import(pathToFileURL(path.join(root, 'agent/src/tools.js')).href)
+  const superCore = registry.getActiveToolSpecs({ isSuper: true, roleId: 1, permissions: [] }, []).names
+  for (const name of ['erp.search', 'inventory.inspect', 'orders.query', 'warehouse.ops_query', 'finance.query', 'analytics.query', 'approvals.query']) {
+    assert.ok(superCore.includes(name), `超管常驻工具应包含 ${name}`)
   }
 
-  const limitedTools = authorizedPlannerTools({ isSuper: false, roleId: 2, permissions: ['logistics.view'] }).names
-  assert.ok(limitedTools.includes('logistics.track'))
-  assert.equal(limitedTools.includes('transfer.list'), false)
-  assert.equal(limitedTools.includes('stockcheck.list'), false)
-  assert.equal(limitedTools.includes('approvals.pending'), false)
+  const limitedCore = registry.getActiveToolSpecs({ isSuper: false, roleId: 2, permissions: ['sale.order.view'] }, []).names
+  assert.equal(limitedCore.includes('approvals.query'), false)
+  assert.equal(limitedCore.includes('inventory.inspect'), false)
+  assert.equal(limitedCore.includes('knowledge.search'), false)
+
+  const limitedWrite = registry.discover({ isSuper: false, roleId: 2, permissions: ['sale.order.create'] }, { domain: 'sale' }).map(t => t.name)
+  assert.ok(limitedWrite.includes('sale.create_draft'))
+  assert.equal(limitedWrite.includes('sale.reserve'), false)
 })
 
-test('runAgentPlanner 同一轮多个 toolCalls 并行执行且结果顺序保持一致', async () => {
-  const { runAgentPlanner } = await import(pathToFileURL(path.join(root, 'agent/src/planner.js')).href)
+test('小满 2.0 统一 Agent Loop 同一轮多个只读工具并行执行', async () => {
+  const { createAgentRuntime } = await import(pathToFileURL(path.join(root, 'agent/src/runtime.js')).href)
+  const { createMemorySessionStore } = await import(pathToFileURL(path.join(root, 'agent/src/store.js')).href)
   let inFlight = 0
   let maxInFlight = 0
   let step = 0
+
   const client = {
     async get(url) {
+      if (url.startsWith('/api/assistant/context')) return { memoryItems: [], experienceItems: [] }
       inFlight += 1
       if (inFlight > maxInFlight) maxInFlight = inFlight
       await new Promise(resolve => setTimeout(resolve, 15))
@@ -40,26 +42,33 @@ test('runAgentPlanner 同一轮多个 toolCalls 并行执行且结果顺序保�
       return { list: [] }
     },
   }
-  const out = await runAgentPlanner({
-    client,
-    actor: { isSuper: true, roleId: 1, permissions: [] },
-    text: '查一下物流和调拨单',
-    modelCall: async () => {
+
+  const runtime = createAgentRuntime({
+    store: createMemorySessionStore(),
+    llmCall: async () => {
       step += 1
       if (step === 1) {
         return {
           content: '',
           toolCalls: [
-            { id: 'c1', function: { name: 'logistics__track', arguments: '{"keyword":"SF"}' } },
-            { id: 'c2', function: { name: 'transfer__list', arguments: '{"keyword":"TR"}' } },
+            { id: 'c1', function: { name: 'warehouse__ops_query', arguments: '{"action":"logistics","keyword":"SF"}' } },
+            { id: 'c2', function: { name: 'orders__query', arguments: '{"domain":"transfer","keyword":"TR"}' } },
           ],
         }
       }
       return { content: '已核对：物流单 SF123456、调拨单 TR2026001。', toolCalls: [] }
     },
+    fastLlmCall: async () => ({ content: '物流与调拨核查' }),
+  })
+
+  const out = await runtime.dispatch({
+    method: 'POST',
+    pathname: '/chat',
+    body: { message: '查一下物流和调拨单' },
+    actor: { id: 1, username: 'admin', realName: '管理员', isSuper: true, roleId: 1, permissions: [], warehouseIds: null },
+    client,
   })
   assert.equal(maxInFlight, 2, `同轮两个工具应并行执行，实际并发 ${maxInFlight}`)
-  assert.equal(out?.facts?.length, 2)
-  assert.equal(out.facts[0].tool, 'logistics.track')
-  assert.equal(out.facts[1].tool, 'transfer.list')
+  assert.equal(out.traces.length, 2)
+  assert.match(out.message.content, /SF123456/)
 })

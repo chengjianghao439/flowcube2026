@@ -117,6 +117,40 @@ function startScheduler() {
     }
   }, num('PDA_ANOMALY_LOG_CLEAN_INTERVAL_MS', 24 * 60 * 60 * 1000))
 
+  // 小满 2.0 审计日志与过期提案/已软删会话低 IO 留存清理（迁移 310）：
+  // 遵循生产云盘低 IO 约束，全部小批轮转，避免单次大删除阻塞业务写入。
+  startWorker('ai-agent-retention-cleanup', async () => {
+    try {
+      // 1) 超期未确认提案自动标记为 expired（每次最多 200 条）
+      await pool.query(
+        "UPDATE ai_action_proposals SET status = 'expired' WHERE status = 'pending_confirm' AND expires_at < NOW() LIMIT 200",
+      )
+      // 2) 工具审计日志默认保留 90 天，分批删除
+      const auditTtlDays = num('AI_AUDIT_LOG_TTL_DAYS', 90)
+      await cleanupRetentionRows(limit => pool.query(
+        'DELETE FROM ai_tool_audit_logs WHERE created_at < DATE_SUB(NOW(), INTERVAL ? DAY) ORDER BY id LIMIT ?',
+        [auditTtlDays, limit],
+      ))
+      // 3) 软删超过 30 天的会话，先小批清理其消息与终态提案，再清理空壳会话
+      const deletedSessionTtlDays = num('AI_DELETED_SESSION_TTL_DAYS', 30)
+      const [staleSessions] = await pool.query(
+        'SELECT id FROM ai_sessions WHERE deleted_at IS NOT NULL AND deleted_at < DATE_SUB(NOW(), INTERVAL ? DAY) LIMIT 50',
+        [deletedSessionTtlDays],
+      )
+      for (const row of staleSessions || []) {
+        await pool.query('DELETE FROM ai_session_messages WHERE session_id = ? LIMIT 500', [row.id])
+        const [[msgLeft]] = await pool.query('SELECT COUNT(*) AS cnt FROM ai_session_messages WHERE session_id = ?', [row.id])
+        if (Number(msgLeft?.cnt || 0) === 0) {
+          await pool.query('DELETE FROM ai_action_proposals WHERE session_id = ? LIMIT 200', [row.id])
+          await pool.query('DELETE FROM ai_sessions WHERE id = ? LIMIT 1', [row.id])
+        }
+      }
+    } catch (err) {
+      if (err?.code === 'ER_NO_SUCH_TABLE') return
+      throw err
+    }
+  }, num('AI_AGENT_RETENTION_INTERVAL_MS', RETENTION_INTERVAL_MS), { initialDelayMs: 150_000 })
+
   // 电子面单（文档 06）：取号 worker + 轨迹 worker，均在事务外做 HTTP。
   // 可用 LOGISTICS_WORKER_ENABLED=0 关闭（如无快递平台对接的部署）。
   if (bool('LOGISTICS_WORKER_ENABLED', true)) {

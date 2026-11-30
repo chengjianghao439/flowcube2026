@@ -1,142 +1,105 @@
-import { PERMISSIONS, PERMISSION_GROUPS, type PermissionCode } from './permission-codes'
+import { PERMISSIONS } from './permission-codes'
 
-export interface XiaomanCapabilityDef {
+export const DOMAIN_LABELS: Record<string, string> = {
+  general: '全局检索与单据',
+  master: '基础资料与报价',
+  inventory: '库存与容器',
+  orders: '业务单据',
+  sale: '销售与履约',
+  purchase: '采购管理',
+  warehouse: '仓储作业',
+  finance: '往来与资金',
+  accounting: '会计核算',
+  returns: '退货管理',
+  analytics: '经营分析与画像',
+  approvals: '审批查询',
+  knowledge: '知识库与记忆',
+  operations: '扩展业务域',
+  export: '报表导出',
+  system: '系统辅助',
+}
+
+export const RISK_TIER_LABELS: Record<string, string> = {
+  R0: '只读查证',
+  R1: '个人习惯',
+  R2: '写入·须确认',
+  R3: '系统禁止',
+}
+
+const PERM_LABEL_MAP: Record<string, string> = {
+  [PERMISSIONS.ASSISTANT_USE]: '使用小满（总开关）',
+  [PERMISSIONS.KNOWLEDGE_VIEW]: '查看知识库',
+  [PERMISSIONS.INVENTORY_VIEW]: '库存查看',
+  [PERMISSIONS.SALE_ORDER_VIEW]: '销售单查看',
+  [PERMISSIONS.SALE_ORDER_CREATE]: '销售单新建',
+  [PERMISSIONS.SALE_ORDER_RESERVE]: '销售单占库',
+  [PERMISSIONS.PURCHASE_ORDER_VIEW]: '采购单查看',
+  [PERMISSIONS.PURCHASE_ORDER_CREATE]: '采购单新建',
+  [PERMISSIONS.RETURN_ORDER_VIEW]: '退货单查看',
+  [PERMISSIONS.TRANSFER_ORDER_VIEW]: '调拨单查看',
+  [PERMISSIONS.STOCKCHECK_VIEW]: '盘点单查看',
+  [PERMISSIONS.PAYMENT_VIEW]: '收付款查看',
+  [PERMISSIONS.PAYMENT_EXECUTE]: '收付款执行',
+  [PERMISSIONS.REPORT_VIEW]: '经营报表查看',
+  [PERMISSIONS.ACCOUNTING_LEDGER_VIEW]: '会计总账与报表查看',
+  [PERMISSIONS.APPROVAL_TASK_VIEW]: '待审批查看',
+}
+
+interface RolePreviewCapability {
   id: string
   label: string
   description: string
-  /** 全部满足的必需权限 */
-  allOf?: PermissionCode[]
-  /** 满足其一即可的权限组 */
-  anyOf?: PermissionCode[]
+  allOf: string[]
 }
 
-export interface XiaomanCapabilityStatus extends XiaomanCapabilityDef {
+const ROLE_PREVIEW_CAPABILITIES: RolePreviewCapability[] = [
+  { id: 'inventory', label: '库存与容器核查', description: '查 ACTIVE 容器实存、预占、流水与库龄', allOf: [PERMISSIONS.INVENTORY_VIEW] },
+  { id: 'sale_read', label: '销售单与客户画像', description: '查销售订单、交接进度与客户交易习惯', allOf: [PERMISSIONS.SALE_ORDER_VIEW] },
+  { id: 'sale_write', label: '销售草稿与占库提案', description: '准备销售草稿与占库确认卡', allOf: [PERMISSIONS.SALE_ORDER_CREATE] },
+  { id: 'purchase_read', label: '采购单与供应商画像', description: '查采购单、逾期到货与历史进价', allOf: [PERMISSIONS.PURCHASE_ORDER_VIEW] },
+  { id: 'purchase_write', label: '采购草稿提案', description: '按补货建议或指定供应商起草采购单', allOf: [PERMISSIONS.PURCHASE_ORDER_CREATE] },
+  { id: 'warehouse_ops', label: '仓储调拨与盘点核查', description: '查调拨在途、盘点差异与仓储作业', allOf: [PERMISSIONS.TRANSFER_ORDER_VIEW] },
+  { id: 'returns', label: '退货进度查询', description: '查销售退货与采购退货状态', allOf: [PERMISSIONS.RETURN_ORDER_VIEW] },
+  { id: 'finance_read', label: '往来账款与账龄核对', description: '查应收应付台账、月结对账单与逾期账龄', allOf: [PERMISSIONS.PAYMENT_VIEW] },
+  { id: 'finance_write', label: '收款登记与核销提案', description: '分两步确认登记客户收款与应收核销', allOf: [PERMISSIONS.PAYMENT_EXECUTE] },
+  { id: 'analytics', label: '利润/滞销/补货分析', description: '跨模块经营分析、滞销与补货建议', allOf: [PERMISSIONS.REPORT_VIEW] },
+  { id: 'accounting', label: '会计凭证与财务报表', description: '只读查凭证、试算平衡与三大报表', allOf: [PERMISSIONS.ACCOUNTING_LEDGER_VIEW] },
+  { id: 'approvals', label: '待审批队列查看', description: '只读查看待办审批任务', allOf: [PERMISSIONS.APPROVAL_TASK_VIEW] },
+  { id: 'knowledge', label: '产品与规则知识库', description: '按商品分类树检索技术参数与业务规则', allOf: [PERMISSIONS.KNOWLEDGE_VIEW] },
+]
+
+export interface ResolvedXiaomanCapability {
+  id: string
+  label: string
+  description: string
   enabled: boolean
   missingLabels: string[]
 }
 
-const CODE_LABEL_MAP = new Map<string, string>()
-for (const group of PERMISSION_GROUPS) {
-  for (const item of group.items) {
-    CODE_LABEL_MAP.set(item.code, item.label)
-  }
-}
-
-export function permissionLabel(code: string): string {
-  return CODE_LABEL_MAP.get(code) || code
-}
-
-/**
- * 小满能力与现有系统权限的唯一映射清单。
- * 小满不另设第二套权限表：先验总开关「使用小满（assistant.use）」，再实时联动下方对应业务权限与用户仓库范围。
- */
-export const XIAOMAN_CAPABILITIES: XiaomanCapabilityDef[] = [
-  {
-    id: 'inventory',
-    label: '查库存与导出库存',
-    description: '查询现存、预占、可用量、库位库存条码并导出库存表',
-    allOf: [PERMISSIONS.INVENTORY_VIEW, PERMISSIONS.PRODUCT_VIEW, PERMISSIONS.WAREHOUSE_VIEW, PERMISSIONS.DASHBOARD_VIEW],
-  },
-  {
-    id: 'sale_query',
-    label: '查销售单 / 销量 / 天月销量与导出',
-    description: '查询销售单列表、商品销量、客户出货去向、天/月销量趋势及导出 Excel',
-    allOf: [PERMISSIONS.SALE_ORDER_VIEW],
-  },
-  {
-    id: 'purchase_query',
-    label: '查采购单 / 采购明细与导出',
-    description: '查询采购单列表、供应商采购记录、商品采购汇总及导出 Excel',
-    allOf: [PERMISSIONS.PURCHASE_ORDER_VIEW],
-  },
-  {
-    id: 'profit',
-    label: '查利润 / 毛利 / 滞销库存与导出',
-    description: '查看经营毛利、商品利润榜、库存占用与滞销库存分析并导出 4 表 Excel',
-    allOf: [PERMISSIONS.REPORT_VIEW],
-  },
-  {
-    id: 'price_trend',
-    label: '查采购进价趋势与导出',
-    description: '查询商品历史采购均价波动趋势并导出 Excel',
-    allOf: [PERMISSIONS.REPORT_VIEW],
-  },
-  {
-    id: 'aging_ledger',
-    label: '查账龄 / 客户往来与导出',
-    description: '查询应收/应付账龄、客户往来欠款并导出账龄表',
-    allOf: [PERMISSIONS.PAYMENT_VIEW],
-  },
-  {
-    id: 'returns_sale',
-    label: '查销售退货与导出',
-    description: '查询销售退货记录并导出销售退货表',
-    allOf: [PERMISSIONS.RETURN_ORDER_VIEW, PERMISSIONS.SALE_ORDER_VIEW],
-  },
-  {
-    id: 'returns_purchase',
-    label: '查采购退货与导出',
-    description: '查询采购退货记录并导出采购退货表',
-    allOf: [PERMISSIONS.RETURN_ORDER_VIEW, PERMISSIONS.PURCHASE_ORDER_VIEW],
-  },
-  {
-    id: 'inventory_logs',
-    label: '查出入库流水与导出',
-    description: '按商品、仓库、类型追溯出入库流水并导出 Excel',
-    allOf: [PERMISSIONS.INVENTORY_VIEW],
-  },
-  {
-    id: 'sale_draft',
-    label: '起草销售单与模板导出',
-    description: '生成销售草稿预览、按打印模板导出 Excel/PDF 核对并人工确认保存',
-    allOf: [PERMISSIONS.SALE_ORDER_CREATE, PERMISSIONS.SALE_ORDER_VIEW, PERMISSIONS.CUSTOMER_VIEW, PERMISSIONS.PRODUCT_VIEW, PERMISSIONS.PRICE_LIST_VIEW],
-  },
-  {
-    id: 'purchase_draft',
-    label: '起草采购单与模板导出',
-    description: '自由指定供应商或按补货建议生成采购草稿、按打印模板导出并确认保存',
-    allOf: [PERMISSIONS.PURCHASE_ORDER_CREATE, PERMISSIONS.PURCHASE_ORDER_VIEW, PERMISSIONS.SUPPLIER_VIEW, PERMISSIONS.PRODUCT_VIEW, PERMISSIONS.WAREHOUSE_VIEW],
-  },
-  {
-    id: 'knowledge_read',
-    label: '专业知识库问答',
-    description: '基于商品分类树检索百隆、大一多选型手册与公司业务规则',
-    allOf: [PERMISSIONS.KNOWLEDGE_VIEW],
-  },
-  {
-    id: 'knowledge_manage',
-    label: '管理知识库与审核全员经验',
-    description: '上传/按分类导入知识文档，审核员工纠错并采纳为全员生效经验',
-    allOf: [PERMISSIONS.KNOWLEDGE_MANAGE],
-  },
-]
-
+/** 供「权限管理」页实时预览当前角色勾选权限后小满具备哪些业务域能力（运行态以 /api/assistant/capabilities 为准）。 */
 export function resolveXiaomanCapabilities(
-  granted: Set<string> | string[],
+  permissions: Iterable<string>,
   options: { isSuperAdmin?: boolean } = {},
-): { entryEnabled: boolean; items: XiaomanCapabilityStatus[] } {
-  const permSet = granted instanceof Set ? granted : new Set(granted)
+): { entryEnabled: boolean; items: ResolvedXiaomanCapability[] } {
   const isSuper = Boolean(options.isSuperAdmin)
+  const permSet = new Set(permissions || [])
   const entryEnabled = isSuper || permSet.has(PERMISSIONS.ASSISTANT_USE)
 
-  const items: XiaomanCapabilityStatus[] = XIAOMAN_CAPABILITIES.map(cap => {
+  const items: ResolvedXiaomanCapability[] = ROLE_PREVIEW_CAPABILITIES.map(cap => {
     if (isSuper) {
-      return { ...cap, enabled: true, missingLabels: [] }
+      return { id: cap.id, label: cap.label, description: cap.description, enabled: true, missingLabels: [] }
     }
-    const missing: string[] = []
-    if (!entryEnabled) missing.push(permissionLabel(PERMISSIONS.ASSISTANT_USE))
-    if (cap.allOf) {
-      for (const code of cap.allOf) {
-        if (!permSet.has(code)) missing.push(permissionLabel(code))
-      }
-    }
-    if (cap.anyOf && !cap.anyOf.some(code => permSet.has(code))) {
-      missing.push(cap.anyOf.map(permissionLabel).join(' 或 '))
+    const missingCodes: string[] = []
+    if (!entryEnabled) missingCodes.push(PERMISSIONS.ASSISTANT_USE)
+    for (const code of cap.allOf) {
+      if (!permSet.has(code)) missingCodes.push(code)
     }
     return {
-      ...cap,
-      enabled: entryEnabled && missing.length === 0,
-      missingLabels: missing,
+      id: cap.id,
+      label: cap.label,
+      description: cap.description,
+      enabled: missingCodes.length === 0,
+      missingLabels: missingCodes.map(c => PERM_LABEL_MAP[c] || c),
     }
   })
 

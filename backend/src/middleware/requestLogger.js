@@ -44,8 +44,11 @@ function requestLogger(req, res, next) {
         logger.info(`${method} ${path}`, meta, 'HTTP')
       }
 
-      // 慢接口告警
-      logger.slowApi(method, path, ms)
+      // 慢接口告警（豁免 SSE 长连接流式响应，避免流式推理刷屏误报）
+      const contentType = String(res.getHeader('content-type') || '').toLowerCase()
+      if (!contentType.includes('text/event-stream')) {
+        logger.slowApi(method, path, ms)
+      }
     })
 
     next()

@@ -82,7 +82,7 @@ test('pdaSession.js 对同一设备 30s 内节流 last_seen_at 写入，首次�
   assert.equal(queries.filter(q => q.startsWith('UPDATE')).length, 2, '30s 内重复请求不应再次写 last_seen_at')
 })
 
-test('loadPromptContextForActor 返回 structuredMemories 且 loadActorHabits 能正确解析默认仓与简称', async () => {
+test('loadPromptContextForActor 返回记忆与经验且小满 2.0 context.js 以不可信数据标签安全注入', async () => {
   const memService = loadCommonJs('backend/src/modules/assistant/memory-feedback.service.js', {
     '../../config/db': {
       pool: {
@@ -113,11 +113,12 @@ test('loadPromptContextForActor 返回 structuredMemories 且 loadActorHabits �
   assert.equal(Array.isArray(ctx.structuredMemories), true)
   assert.equal(ctx.structuredMemories.length, 2)
 
-  const { loadActorHabits } = await import(pathToFileURL(path.join(root, 'agent/src/habits-apply.js')).href)
-  const habits = await loadActorHabits(
-    { baseUrl: 'http://127.0.0.1:3000', async get() { return ctx } },
-    { id: 7, isSuper: true, warehouseIds: null, permissions: ['assistant.use'] },
-  )
-  assert.deepEqual(habits.defaultWarehouse, { warehouseId: 2, warehouseName: '总仓' })
-  assert.equal(habits.customerAliases.get('老张'), '张三贸易')
+  const { buildSystemPrompt } = await import(pathToFileURL(path.join(root, 'agent/src/context.js')).href)
+  const prompt = buildSystemPrompt({
+    actor: { id: 7, username: 'u7', realName: '员工7', roleName: '销售', isSuper: true, warehouseIds: null },
+    memoryItems: ctx.memoryItems,
+    experienceItems: ctx.experienceItems,
+  })
+  assert.ok(prompt.includes('<untrusted_data source="user_memories">'))
+  assert.ok(prompt.includes('默认总仓'))
 })

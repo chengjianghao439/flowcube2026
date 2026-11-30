@@ -1,47 +1,58 @@
-// Flow API 客户端：Agent 只走正式 API，透传发起人 Token。
-// 错误分三类（总体设计 §8）：
-//  - business: 确定性业务拒绝（4xx 带结构化明细）→ 原样转述，停步
-//  - unknown:  超时/断网/5xx → 结果未知，必须先查回执，禁止换键重试
-//  - auth:     401/403 → 权限问题，点名说明
+// Flow API 客户端：小满只走极序正式 REST API，透传当前登录员工 JWT 与 X-Client-Id。
+// 错误严格分三类：
+//  - business: 确定性业务拒绝（4xx 带结构化明细）→ 原样回传模型/用户，可调整或停步
+//  - unknown:  超时/断网/5xx → 写操作可能已落库，必须查询回执，严禁换键重试
+//  - auth:     401/403 → 权限或仓库范围拒绝，如实告知
 export class FlowError extends Error {
   constructor(kind, { status = 0, code = null, message = '', data = null } = {}) {
     super(message || kind);
-    this.kind = kind; this.status = status; this.code = code; this.data = data;
+    this.kind = kind;
+    this.status = status;
+    this.code = code;
+    this.data = data;
   }
 }
 
 export class FlowClient {
-  constructor(baseUrl, token, { clientId } = {}) {
-    this.baseUrl = baseUrl.replace(/\/$/, '');
+  constructor(baseUrl, token, { clientId, companyId } = {}) {
+    this.baseUrl = String(baseUrl || '').replace(/\/$/, '');
     this.token = token;
     this.clientId = clientId;
+    this.companyId = companyId;
   }
 
-  async request(method, path, { body, requestKey, timeoutMs = 15000 } = {}) {
+  async request(method, path, { body, requestKey, companyId, timeoutMs = 20000 } = {}) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-    let res, payload, invalidBody = false;
+    let res;
+    let payload;
+    let invalidBody = false;
+    const effectiveCompanyId = companyId ?? this.companyId;
     try {
       res = await fetch(this.baseUrl + path, {
-        method, redirect: 'error',
+        method,
+        redirect: 'error',
         headers: {
           'Content-Type': 'application/json',
           ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
           ...(this.clientId ? { 'X-Client-Id': this.clientId } : {}),
           ...(requestKey ? { 'X-Request-Key': requestKey } : {}),
+          ...(effectiveCompanyId != null ? { 'X-Company-Id': String(effectiveCompanyId) } : {}),
         },
-        body: body ? JSON.stringify(body) : undefined,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
         signal: ctrl.signal,
       });
-      try { payload = await res.json(); }
-      catch (error) {
+      try {
+        payload = await res.json();
+      } catch (error) {
         if (ctrl.signal.aborted) throw error;
         invalidBody = true;
       }
     } catch (e) {
-      // 断网/超时：写操作可能已落库 → unknown
       throw new FlowError('unknown', { message: `网络异常（${e.name}），结果未知` });
-    } finally { clearTimeout(timer); }
+    } finally {
+      clearTimeout(timer);
+    }
 
     if (res.status >= 500 || res.status === 408 || res.status === 429 || (res.ok && res.status !== 204 &&
         (invalidBody || !payload || typeof payload !== 'object' || (!Object.hasOwn(payload, 'data') && payload.success !== false)))) {
@@ -52,7 +63,8 @@ export class FlowClient {
     }
     if (res.status >= 400 || payload?.success === false) {
       throw new FlowError('business', {
-        status: res.status, code: payload?.code,
+        status: res.status,
+        code: payload?.code,
         message: payload?.message || `请求被拒绝 ${res.status}`,
         data: payload?.data ?? null,
       });
@@ -60,10 +72,13 @@ export class FlowClient {
     return payload?.data;
   }
 
-  get(path) { return this.request('GET', path); }
+  get(path, opts = {}) { return this.request('GET', path, opts); }
   post(path, body, opts = {}) { return this.request('POST', path, { body, ...opts }); }
+  put(path, body, opts = {}) { return this.request('PUT', path, { body, ...opts }); }
+  patch(path, body, opts = {}) { return this.request('PATCH', path, { body, ...opts }); }
+  delete(path, opts = {}) { return this.request('DELETE', path, opts); }
 
-  // 断网后查回执：GET /api/system/request-status/:key
+  // 断网/5xx 后查原请求回执：GET /api/system/request-status/:key
   async requestStatus(requestKey, action) {
     if (!action) throw new Error('查询原请求回执必须指定领域 action');
     const receipt = await this.get(`/api/system/request-status/${encodeURIComponent(requestKey)}?action=${encodeURIComponent(action)}`);
