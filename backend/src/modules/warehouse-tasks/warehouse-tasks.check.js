@@ -29,12 +29,6 @@ async function checkDoneWithinTransaction(conn, id, { requestKey = null, userId 
     entityName: '仓库任务',
   })
   assertTaskScope(taskRow, { scopeWarehouseIds, pdaWarehouseId })
-  if (taskRow.cancel_requested_at) {
-    throw new AppError('该任务正在拣货退回中，不可继续复核', 409)
-  }
-  if (taskRow.adjustment_requested_at) {
-    throw new AppError('该任务有改单正在等待仓库确认，请先处理完成', 409)
-  }
   const requestState = await beginResourceOperationRequest(conn, {
     requestKey,
     action: 'warehouse.check-done',
@@ -44,6 +38,12 @@ async function checkDoneWithinTransaction(conn, id, { requestKey = null, userId 
   })
   if (requestState.replay) {
     return requestState.responseData
+  }
+  if (taskRow.cancel_requested_at) {
+    throw new AppError('该任务正在拣货退回中，不可继续复核', 409)
+  }
+  if (taskRow.adjustment_requested_at) {
+    throw new AppError('该任务有改单正在等待仓库确认，请先处理完成', 409)
   }
   const rule = assertWarehouseTaskAction('checkDone', taskRow.status)
   if (!isValidTransition(taskRow.status, rule.toStatus)) {

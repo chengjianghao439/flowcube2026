@@ -6,6 +6,7 @@ import { useLocation } from 'react-router-dom'
 import { Capacitor } from '@capacitor/core'
 import { API_BASE_STORAGE_KEY } from '@/config/api'
 import { getApiClientBaseRevision, subscribeApiClientBaseURL } from '@/api/client'
+import { redirectReplaceToLogin, resetSessionForServerSwitch } from '@/lib/authSession'
 import {
   applyPdaApiBaseFromStorage,
   checkPdaApiHealth,
@@ -84,8 +85,19 @@ export default function PdaConnectionGate({ children }: { children: React.ReactN
               size="lg"
               type="button"
               onClick={() => {
-                try { localStorage.removeItem(API_BASE_STORAGE_KEY) } catch { /* ignore */ }
-                void applyPdaApiBaseFromStorage().finally(() => setProbeSeq(seq => seq + 1))
+                void (async () => {
+                  const prevOrigin = getResolvedPdaApiOrigin()
+                  try { localStorage.removeItem(API_BASE_STORAGE_KEY) } catch { /* ignore */ }
+                  const nextOrigin = getResolvedPdaApiOrigin()
+                  if (prevOrigin !== nextOrigin) {
+                    await resetSessionForServerSwitch({ redirect: false })
+                  }
+                  await applyPdaApiBaseFromStorage()
+                  if (prevOrigin !== nextOrigin) {
+                    redirectReplaceToLogin()
+                  }
+                  setProbeSeq(seq => seq + 1)
+                })()
               }}
             >
               恢复默认服务器地址并重试

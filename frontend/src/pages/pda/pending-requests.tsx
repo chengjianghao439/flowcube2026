@@ -108,7 +108,8 @@ function legacyBaseAction(action: string): string | null {
   return null
 }
 
-function resolveQuerySpec(record: PendingRequestRecord): {
+// eslint-disable-next-line react-refresh/only-export-components
+export function resolveQuerySpec(record: PendingRequestRecord): {
   queryAction: string
   expectedPackageId?: number
   expectedTaskId?: number
@@ -129,7 +130,7 @@ function resolveQuerySpec(record: PendingRequestRecord): {
     if (!record.unverifiedOwner && Number.isInteger(pkgId) && pkgId > 0) {
       return { queryAction: `${base}.${pkgId}`, expectedPackageId: pkgId }
     }
-    return { queryAction: base }
+    return { queryAction: '', blockedMessage: '该历史打包记录缺少箱号定位，无法自动确认归属，请前往原打包页人工核对' }
   }
 
   if (base === 'warehouse.pack-done') {
@@ -137,7 +138,7 @@ function resolveQuerySpec(record: PendingRequestRecord): {
     if (!record.unverifiedOwner && Number.isInteger(tid) && tid > 0) {
       return { queryAction: `warehouse.pack-done.${tid}`, expectedTaskId: tid }
     }
-    return { queryAction: base }
+    return { queryAction: '', blockedMessage: '该历史打包完成记录缺少任务定位，无法自动确认归属，请前往原打包页人工核对' }
   }
 
   if (/^return\.(?:receive|check|putaway)\.\d+$/.test(record.action)) {

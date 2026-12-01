@@ -14,11 +14,44 @@
  */
 
 import { secureStorage } from '@/lib/secureStorage'
+import { ERP_PRODUCTION_ORIGIN } from '@/config/env'
 
+const API_BASE_STORAGE_KEY = 'API_BASE_URL'
 const CREDENTIAL_KEY = 'flowcube-pda-device'
 const SESSION_KEY = 'flowcube-pda-session'
 const PRINTER_ID_KEY = 'flowcube:pdaLabelPrinterId'
 const PRINTER_META_KEY = 'flowcube:pdaLabelPrinterMeta'
+
+function normalizeOrigin(raw?: string | null): string {
+  const s = String(raw || '').trim().replace(/\/+$/, '')
+  if (!s) return ''
+  try {
+    const u = new URL(s)
+    return `${u.protocol}//${u.host}`.toLowerCase()
+  } catch {
+    return s.toLowerCase()
+  }
+}
+
+function currentBindingServerOrigin(): string {
+  try {
+    const stored = typeof localStorage !== 'undefined' ? normalizeOrigin(localStorage.getItem(API_BASE_STORAGE_KEY)) : ''
+    if (stored) return stored
+  } catch { /* ignore */ }
+  const envDefault = normalizeOrigin(ERP_PRODUCTION_ORIGIN)
+  if (envDefault) return envDefault
+  if (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null') {
+    return normalizeOrigin(window.location.origin)
+  }
+  return ''
+}
+
+function matchesCurrentServerOrigin(savedOrigin?: string | null): boolean {
+  if (!savedOrigin) return true
+  const current = currentBindingServerOrigin()
+  if (!current) return true
+  return savedOrigin === current
+}
 
 function clearStoredPdaPrinterCache() {
   try {
@@ -33,6 +66,7 @@ interface PdaDeviceCredential {
   deviceCode: string
   deviceSecret: string
   boundAt: string
+  serverOrigin?: string
 }
 
 export interface PdaDeviceSession {
@@ -42,6 +76,7 @@ export interface PdaDeviceSession {
   warehouseName?: string | null
   expiresAt: string | null
   scopes: string[]
+  serverOrigin?: string
 }
 
 // ── 内存缓存（同步 getter 的数据源）──────────────────────────────────────
@@ -154,14 +189,18 @@ export function retryInitDeviceBinding(): Promise<boolean> {
 
 export function getDeviceCredential(): PdaDeviceCredential | null {
   if (!hydrated) return null
+  if (!cachedCredential) return null
+  if (!matchesCurrentServerOrigin(cachedCredential.serverOrigin)) return null
   return cachedCredential
 }
 
 export function saveDeviceCredential(deviceCode: string, deviceSecret: string) {
+  const serverOrigin = currentBindingServerOrigin()
   const payload: PdaDeviceCredential = {
     deviceCode: deviceCode.trim(),
     deviceSecret: deviceSecret.trim(),
     boundAt: new Date().toISOString(),
+    ...(serverOrigin ? { serverOrigin } : {}),
   }
   bindingGeneration++
   sessionRevision++
@@ -197,21 +236,27 @@ export function clearDeviceBinding() {
 
 export function getDeviceSession(): PdaDeviceSession | null {
   if (!cachedSession?.token) return null
+  if (!matchesCurrentServerOrigin(cachedSession.serverOrigin)) return null
   // 本地先按 expiresAt 判一次，省掉一次必然失败的请求；服务端仍会独立校验
   if (cachedSession.expiresAt && new Date(cachedSession.expiresAt).getTime() <= Date.now()) return null
   return cachedSession
 }
 
 export function saveDeviceSession(session: PdaDeviceSession) {
-  const nextWarehouseId = session.warehouseId ?? null
+  const serverOrigin = session.serverOrigin || currentBindingServerOrigin()
+  if (serverOrigin && !session.serverOrigin) {
+    session.serverOrigin = serverOrigin
+  }
+  const stored: PdaDeviceSession = session
+  const nextWarehouseId = stored.warehouseId ?? null
   if (lastKnownWarehouseId !== undefined && lastKnownWarehouseId !== nextWarehouseId) {
     clearStoredPdaPrinterCache()
   }
   sessionRevision++
-  cachedSession = session
+  cachedSession = stored
   lastKnownWarehouseId = nextWarehouseId
   emitDeviceBindingChange()
-  return persistChange(() => secureStorage.setItem(SESSION_KEY, JSON.stringify(session)))
+  return persistChange(() => secureStorage.setItem(SESSION_KEY, JSON.stringify(stored)))
 }
 
 export function clearDeviceSession(options?: { resetKnownWarehouse?: boolean }) {

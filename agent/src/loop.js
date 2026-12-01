@@ -91,6 +91,20 @@ async function maybeGenerateTitle({ store, session, userText, fastLlmCall, signa
   }
 }
 
+export async function loadAllMessagesSince(store, sessionId, userId, startAfterSeq = 0, { pageSize = 500, maxPages = 50 } = {}) {
+  const all = [];
+  let cursor = Math.max(0, Number(startAfterSeq) || 0);
+  for (let page = 0; page < maxPages; page++) {
+    const batch = await store.listMessages(sessionId, userId, { afterSeq: cursor, limit: pageSize });
+    if (!Array.isArray(batch) || !batch.length) break;
+    all.push(...batch);
+    const lastSeq = Number(batch[batch.length - 1]?.seq || 0);
+    if (batch.length < pageSize || lastSeq <= cursor) break;
+    cursor = lastSeq;
+  }
+  return all;
+}
+
 /**
  * 执行一次完整的自主 Agent Loop（既可用于新用户消息，也可用于 R2 提案确认/拒绝后的自动续跑）。
  */
@@ -144,7 +158,12 @@ export async function runAgentLoop({
         throw abortErr;
       }
 
-      const persistedMessages = await store.listMessages(currentSession.id, actor.id);
+      const persistedMessages = await loadAllMessagesSince(
+        store,
+        currentSession.id,
+        actor.id,
+        currentSession.summaryThroughSeq || 0,
+      );
       const { specs, names } = registry.getActiveToolSpecs(actor, [...unlockedTools]);
       let systemPrompt = buildSystemPrompt({
         actor,

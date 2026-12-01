@@ -9,7 +9,7 @@ const { transferScopeFilter, assertTransferInScope, assertInScope } = require('.
 const { assertStatusAction } = require('../../constants/documentStatusRules')
 const { TRANSFER_EVENT, record: recordTransferEvent } = require('./transfer-events.service')
 const { getRequestId } = require('../../utils/requestContext')
-const { completeOperationRequest } = require('../../utils/operationRequest')
+const { beginCreationOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { beginTransferRequest } = require('./transfer-requests')
 const { normalizePagination } = require('../../utils/pagination')
 const { assertQtyPrecision } = require('../../utils/qtyPrecision')  // 商品级数量精度开关（迁移 254）
@@ -110,12 +110,22 @@ async function findById(id, scopeWarehouseIds = null) {
   return order
 }
 
-async function create({ fromWarehouseId, fromWarehouseName, toWarehouseId, toWarehouseName, remark, items, operator, scopeWarehouseIds = null }) {
+async function create({ fromWarehouseId, fromWarehouseName, toWarehouseId, toWarehouseName, remark, items, operator, scopeWarehouseIds = null, requestKey = null }) {
   assertDifferentWarehouses(fromWarehouseId, toWarehouseId)
   assertTransferInScope(scopeWarehouseIds, fromWarehouseId, toWarehouseId)
   const conn=await pool.getConnection()
   try {
     await conn.beginTransaction()
+    const requestState = await beginCreationOperationRequest(conn, {
+      requestKey,
+      action: 'transfer.create',
+      userId: operator?.userId ?? null,
+      payload: { fromWarehouseId, toWarehouseId, remark: remark || null, items },
+    })
+    if (requestState.replay) {
+      await conn.rollback()
+      return requestState.responseData
+    }
     const orderNo=await genNo(conn)
     const [r]=await conn.query(`INSERT INTO transfer_orders (order_no,from_warehouse_id,from_warehouse_name,to_warehouse_id,to_warehouse_name,remark,operator_id,operator_name) VALUES (?,?,?,?,?,?,?,?)`,[orderNo,fromWarehouseId,fromWarehouseName,toWarehouseId,toWarehouseName,remark||null,operator.userId,operator.realName])
     // 批量插入（2026-09-18）：同一明细表在循环里逐行 INSERT，改为一次 `VALUES ?`；
@@ -145,8 +155,15 @@ async function create({ fromWarehouseId, fromWarehouseName, toWarehouseId, toWar
         totalQty: items.reduce((sum, item) => sum + Number(item.quantity || 0), 0),
       },
     })
+    const result = { id: r.insertId, orderNo }
+    await completeOperationRequest(conn, requestState, {
+      data: result,
+      message: '创建成功',
+      resourceType: 'transfer_order',
+      resourceId: r.insertId,
+    })
     await commitFulfillment(conn, 'transfer', r.insertId)
-    return { id:r.insertId, orderNo }
+    return result
   } catch(e){ await conn.rollback(); throw e } finally { conn.release() }
 }
 

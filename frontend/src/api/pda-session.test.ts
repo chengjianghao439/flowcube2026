@@ -246,3 +246,32 @@ test('原生票据已在内存生效但持久化尚未完成时仍共享原换�
   expect(calls).toHaveLength(1)
   expect(tickets.map(item=>item?.token)).toEqual(['renewed-device','renewed-device'])
 })
+
+test('切换服务器地址后不复用原服务器设备凭据与票据，且切服重置清除旧登录但保留待核对记录', async () => {
+  localStorage.setItem('API_BASE_URL', 'https://custom-a.example.com')
+  await saveDeviceCredential('dev-server-a', 'secret-a')
+  await saveDeviceSession(session('ticket-a'))
+  expect(getDeviceCredential()?.deviceCode).toBe('dev-server-a')
+  expect(getDeviceSession()?.token).toBe('ticket-a')
+
+  // 切到另一服务器后，原服务器的凭据与票据立即隔离不可读
+  localStorage.setItem('API_BASE_URL', 'https://default-b.example.com')
+  expect(getDeviceCredential()).toBeNull()
+  expect(getDeviceSession()).toBeNull()
+
+  // 切回原服务器并写入待核对记录后执行 resetSessionForServerSwitch
+  localStorage.setItem('API_BASE_URL', 'https://custom-a.example.com')
+  localStorage.setItem('pda_pending_request_confirmations', JSON.stringify({ version: 2, userId: 1, records: [{ action: 'warehouse.pack-done', requestKey: 'k-1' }] }))
+  const { resetSessionForServerSwitch } = await import('@/lib/authSession')
+  await resetSessionForServerSwitch({ redirect: false })
+
+  expect(useAuthStore.getState().isAuthenticated).toBe(false)
+  expect(useAuthStore.getState().token).toBeNull()
+  expect(useAuthStore.getState().refreshToken).toBeNull()
+  expect(getDeviceCredential()).toBeNull()
+  expect(getDeviceSession()).toBeNull()
+  // 待核对记录保留，防止丢失原服务器未核对操作
+  expect(localStorage.getItem('pda_pending_request_confirmations')).toContain('k-1')
+  localStorage.removeItem('API_BASE_URL')
+  localStorage.removeItem('pda_pending_request_confirmations')
+})

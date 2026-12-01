@@ -3,12 +3,72 @@ import { config } from './config.js';
 import { registry } from './tools.js';
 import { createMemorySessionStore } from './store.js';
 import { isModelConfigured, streamModelCompletion, callFastModel } from './llm.js';
-import { runAgentLoop } from './loop.js';
+import { runAgentLoop, loadAllMessagesSince } from './loop.js';
 import { approveProposal, rejectProposal, recoverProposal, sanitizeProposalForClient } from './policy.js';
+import { checkToolAuthorization, denialReply, isWarehouseInActorScope } from './perms.js';
 export { FlowClient, FlowError } from './flow.js';
 
 const failure = (status, code, message) => Object.assign(new Error(message), { status, code });
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function evaluateProposalLiveAccess(actor, proposal, toolRegistry) {
+  const tool = toolRegistry.get(proposal?.toolName);
+  if (!tool) {
+    return { allowed: false, code: 'PROPOSAL_TOOL_UNAVAILABLE', message: `工具 ${proposal?.toolName || ''} 不可用` };
+  }
+  const auth = checkToolAuthorization(actor, tool);
+  if (!auth.allowed) {
+    return { allowed: false, code: 'PERMISSION_DENIED', message: denialReply(actor, auth.missing) };
+  }
+  for (const wid of proposal?.warehouseIdsSnapshot || []) {
+    if (!isWarehouseInActorScope(actor, wid)) {
+      return {
+        allowed: false,
+        code: 'WAREHOUSE_SCOPE_DENIED',
+        message: `目标仓库（#${wid}）已超出当前账号授权仓库范围`,
+      };
+    }
+  }
+  return { allowed: true };
+}
+
+function sanitizeProposalWithLiveAccess(actor, proposal, toolRegistry) {
+  const access = evaluateProposalLiveAccess(actor, proposal, toolRegistry);
+  if (access.allowed) return sanitizeProposalForClient(proposal);
+  const base = sanitizeProposalForClient(proposal);
+  return {
+    ...base,
+    preview: {
+      title: '历史操作记录（当前无权查看业务明细）',
+      summaryFields: [],
+      table: null,
+      alerts: [{
+        severity: 'warning',
+        title: '业务权限或仓库范围已变更',
+        detail: access.message,
+      }],
+    },
+    result: null,
+    verification: null,
+    exportable: false,
+    redacted: true,
+  };
+}
+
+function sanitizeMessagesWithLiveAccess(actor, messages, toolRegistry) {
+  return (messages || []).map(msg => {
+    if (msg?.role === 'tool' && msg.toolName) {
+      const tool = toolRegistry.get(msg.toolName);
+      if (tool && !checkToolAuthorization(actor, tool).allowed) {
+        return {
+          ...msg,
+          content: JSON.stringify({ redacted: true, reason: '当前账号已无该业务查看权限' }),
+        };
+      }
+    }
+    return msg;
+  });
+}
 
 export function buildHealth() {
   return {
@@ -194,13 +254,13 @@ export function createAgentRuntime({
           const session = await store.getSession(sid, actor.id);
           if (!session) throw failure(404, 'SESSION_NOT_FOUND', '会话不存在或无权访问');
           const [messages, proposals] = await Promise.all([
-            store.listMessages(sid, actor.id),
+            loadAllMessagesSince(store, sid, actor.id, 0),
             store.listSessionProposals(sid, actor.id),
           ]);
           return {
             session,
-            messages,
-            proposals: proposals.map(sanitizeProposalForClient),
+            messages: sanitizeMessagesWithLiveAccess(actor, messages, toolRegistry),
+            proposals: proposals.map(p => sanitizeProposalWithLiveAccess(actor, p, toolRegistry)),
           };
         }
         if (method === 'PATCH' && sub === 'title') {
@@ -297,6 +357,8 @@ export function createAgentRuntime({
         if (method === 'GET' && action === 'export-data') {
           const proposal = await store.getProposal(pid, actor.id);
           if (!proposal) throw failure(404, 'PROPOSAL_NOT_FOUND', '待确认操作不存在或无权访问');
+          const access = evaluateProposalLiveAccess(actor, proposal, toolRegistry);
+          if (!access.allowed) throw failure(403, access.code, access.message);
           if (!proposal.exportModel) throw failure(400, 'PROPOSAL_NOT_EXPORTABLE', '当前提案不支持导出单据文件');
           if (!['pending_confirm', 'succeeded'].includes(proposal.status)) {
             throw failure(409, 'PROPOSAL_EXPORT_NOT_READY', '当前提案状态不支持导出');

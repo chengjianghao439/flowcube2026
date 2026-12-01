@@ -272,3 +272,193 @@ test('并发双击确认在途提案（executing < 30s）返回 409 PROPOSAL_IN_
   assert.equal(done.status, 'succeeded');
   assert.equal(postCount, 1);
 });
+
+test('409 REQUEST_IN_PROGRESS 与回执 not_found/pending 保持 result_unknown，绝不误判 failed 引导重复建单', async () => {
+  const store = createMemorySessionStore();
+  const session = await store.createSession({ userId: SUPER_ACTOR.id });
+  const saleTool = registry.get('sale.create_draft');
+  let receiptResponse = { status: 'not_found' };
+
+  const client = {
+    async get(path) {
+      if (path === '/api/customers/18') return { id: 18, name: '华东客户A' };
+      if (path.startsWith('/api/warehouses/')) return [{ id: 1, name: '主仓' }];
+      if (path === '/api/products/101') return { id: 101, name: '铰链', salePrice: 10, allowDecimalQty: false };
+      if (path.startsWith('/api/price-lists/customer-price')) return { salePrice: 8, priceLevelName: 'VIP价' };
+      throw new Error(`unexpected GET ${path}`);
+    },
+    async post(path) {
+      if (path === '/api/assistant/order-check') return { alerts: [] };
+      if (path === '/api/sale/') {
+        throw new FlowError('business', { status: 409, code: 'REQUEST_IN_PROGRESS', message: '请求正在处理中' });
+      }
+      throw new Error(`unexpected POST ${path}`);
+    },
+    async requestStatus() {
+      return receiptResponse;
+    },
+  };
+
+  const proposal = await createR2Proposal({
+    store, client, actor: SUPER_ACTOR, sessionId: session.id, tool: saleTool,
+    args: { customerId: 18, warehouseId: 1, items: [{ productId: 101, qty: 2 }] },
+  });
+  // 同时验证真实 salePrice=8 优先于商品标准价 10（2 件 = 1600 分）
+  assert.equal(proposal.preview.totalCents, 1600);
+
+  const first = await approveProposal({ store, client, actor: SUPER_ACTOR, proposalId: proposal.id, revision: 1, registry });
+  assert.equal(first.status, 'result_unknown');
+
+  const recNotFound = await recoverProposal({ store, client, actor: SUPER_ACTOR, proposalId: proposal.id, registry });
+  assert.equal(recNotFound.status, 'result_unknown');
+
+  receiptResponse = { status: 'pending', message: '处理中' };
+  const recPending = await recoverProposal({ store, client, actor: SUPER_ACTOR, proposalId: proposal.id, registry });
+  assert.equal(recPending.status, 'result_unknown');
+
+  receiptResponse = { status: 'failed', code: 'BUSINESS_FAILED', message: '库存不足导致失败' };
+  const recFailed = await recoverProposal({ store, client, actor: SUPER_ACTOR, proposalId: proposal.id, registry });
+  assert.equal(recFailed.status, 'failed');
+});
+
+test('跨期补录严格校验枚举、采购历史价核对单位、占库预览与漂移对齐真实后端结构、销售退货绑定 sourceItemId', async () => {
+  const backfillTool = registry.get('finance.backfill_action');
+  await assert.rejects(
+    () => backfillTool.preflight({ async get() { return { id: 1, status: 'pending' }; } }, { backfillId: 1, action: 'reject' }),
+    { code: 'INVALID_BACKFILL_ACTION' },
+  );
+  let calledPath = null;
+  const backfillClient = {
+    async get() { return { id: 9, applicationNo: 'BF009', bizType: 'receipt', businessDate: '2026-10-01', status: 'pending' }; },
+    async post(p) { calledPath = p; return { id: 9 }; },
+  };
+  const bfPre = await backfillTool.preflight(backfillClient, { backfillId: 9, action: 'approve', remark: '同意' });
+  assert.equal(bfPre.preview.actionLabel, '确认批准补录');
+  await backfillTool.execute(backfillClient, { backfillId: 9, action: 'approve' }, 'k-bf', bfPre);
+  assert.equal(calledPath, '/api/accounting/backfills/9/approve');
+
+  // 采购历史价为 100元/箱，但商品基本单位为「个」且无换算关系 → 不得直接按 100元/个 提交
+  const purchaseTool = registry.get('purchase.create_draft');
+  const purPre = await purchaseTool.preflight({
+    async get(p) {
+      if (p.startsWith('/api/suppliers/')) return { id: 5, name: '五金厂' };
+      if (p.startsWith('/api/warehouses/')) return [{ id: 1, name: '主仓' }];
+      if (p.startsWith('/api/products/101')) return { id: 101, code: 'P101', name: '螺钉', unit: '个', purchasePrice: 12 };
+      if (p.startsWith('/api/purchase/supplier-price-history')) return [{ unitPrice: 100, unit: '箱' }];
+      return [];
+    },
+    async post() { return { alerts: [] }; },
+  }, { supplierId: 5, warehouseId: 1, items: [{ productId: 101, qty: 2 }] }, SUPER_ACTOR);
+  assert.equal(purPre.payload.items[0].unitPrice, 12);
+  assert.equal(purPre.preview.totalCents, 2400);
+  assert.ok(purPre.preview.alerts.some(a => a.title.includes('单位不一致')));
+
+  // 销售占库预览对齐真实 remainToReserve + warehouses[].available，且可用量变化触发 preflightHash 漂移
+  const reserveTool = registry.get('sale.reserve');
+  let availWh1 = 25;
+  const resClient = {
+    async get(p) {
+      if (p === '/api/sale/501') return { id: 501, orderNo: 'SL501', customerName: '甲', warehouseId: 1, status: 1 };
+      if (p === '/api/sale/501/reserve-preview') {
+        return {
+          orderId: 501, warehouseId: 1, reserveFingerprint: 'b'.repeat(64), reservationEventId: 3,
+          items: [{
+            itemId: 11, allowDecimalQty: false, productId: 101, productName: '铰链',
+            quantity: 10, reservedQty: 0, remainToReserve: 10, currentWarehouseId: 1, currentWarehouseName: '主仓',
+            warehouses: [{ warehouseId: 1, warehouseName: '主仓', available: availWh1 }],
+          }],
+        };
+      }
+      if (p.startsWith('/api/warehouses/')) return [{ id: 1, name: '主仓' }];
+      return [];
+    },
+  };
+  const r1 = await reserveTool.preflight(resClient, { saleOrderId: 501, items: [{ id: 11, warehouseId: 1, qty: 4 }] });
+  assert.equal(r1.preview.table.rows[0].reserveQty, 4);
+  assert.equal(r1.preview.table.rows[0].availableQty, 25);
+  assert.equal(r1.preview.table.rows[0].shortageQty, 0);
+  availWh1 = 2;
+  const r2 = await reserveTool.preflight(resClient, { saleOrderId: 501, items: [{ id: 11, warehouseId: 1, qty: 4 }] });
+  assert.equal(r2.preview.table.rows[0].shortageQty, 2);
+  assert.notEqual(r1.preflightHash, r2.preflightHash);
+
+  // 销售退货按 orderNo 查原单、绑定 sourceItemId、回执 action 为 saleReturn.create
+  const retTool = registry.get('returns.sale_create_draft');
+  assert.equal(retTool.idempotencyAction, 'saleReturn.create');
+  const retPre = await retTool.preflight({
+    async get(p) {
+      if (p === '/api/sale/501') return { id: 501, orderNo: 'SL20261201001' };
+      if (p === '/api/returns/sale/source-order?orderNo=SL20261201001') {
+        return {
+          id: 501, orderNo: 'SL20261201001', customerId: 18, customerName: '甲', warehouseId: 1,
+          items: [{ sourceItemId: 77, productId: 101, productCode: 'P101', productName: '铰链', unit: '个', allowDecimalQty: false, remainingQty: 5, unitPrice: 9.5 }],
+        };
+      }
+      if (p.startsWith('/api/warehouses/')) return [{ id: 1, name: '主仓' }];
+      throw new Error(`unexpected GET ${p}`);
+    },
+  }, { saleOrderId: 501, warehouseId: 1, items: [{ productId: 101, quantity: 2 }] });
+  assert.equal(retPre.payload.items[0].sourceItemId, 77);
+  assert.equal(retPre.payload.items[0].unitPrice, 9.5);
+});
+
+test('撤销仓库或业务权限后，会话详情脱敏历史提案且导出接口返回 403', async () => {
+  const store = createMemorySessionStore();
+  const runtime = createAgentRuntime({ store });
+  const session = await store.createSession({ userId: LIMITED_ACTOR.id });
+  const proposal = await store.createProposal({
+    sessionId: session.id,
+    userId: LIMITED_ACTOR.id,
+    toolName: 'sale.create_draft',
+    args: { customerId: 18, warehouseId: 2, items: [{ productId: 101, qty: 2 }] },
+    preview: { title: '机密销售草稿 · 二仓', summaryFields: [{ label: '金额', value: '¥200' }] },
+    exportModel: { orderType: 'sale', sections: [{ title: '销售草稿' }] },
+    preflightHash: 'c'.repeat(64),
+    warehouseIdsSnapshot: [2],
+    expiresAt: new Date(Date.now() + 60000),
+  });
+
+  // 撤销二仓范围（只剩三仓）→ 导出必须 403 WAREHOUSE_SCOPE_DENIED，会话详情脱敏
+  const revokedWarehouseActor = { ...LIMITED_ACTOR, warehouseIds: [3] };
+  await assert.rejects(
+    () => runtime.dispatch({ method: 'GET', pathname: `/proposals/${proposal.id}/export-data`, actor: revokedWarehouseActor, client: {} }),
+    err => err.status === 403 && err.code === 'WAREHOUSE_SCOPE_DENIED',
+  );
+  const detail = await runtime.dispatch({ method: 'GET', pathname: `/sessions/${session.id}`, actor: revokedWarehouseActor, client: {} });
+  assert.equal(detail.proposals[0].exportable, false);
+  assert.equal(detail.proposals[0].redacted, true);
+  assert.equal(detail.proposals[0].preview.summaryFields.length, 0);
+
+  // 撤销 sale.order.create 权限 → 导出必须 403 PERMISSION_DENIED
+  const revokedPermActor = { ...LIMITED_ACTOR, permissions: ['assistant.use'] };
+  await assert.rejects(
+    () => runtime.dispatch({ method: 'GET', pathname: `/proposals/${proposal.id}/export-data`, actor: revokedPermActor, client: {} }),
+    err => err.status === 403 && err.code === 'PERMISSION_DENIED',
+  );
+});
+
+test('长会话超过 500 条消息时按游标分页读取至最新一条指令', async () => {
+  const store = createMemorySessionStore();
+  const session = await store.createSession({ userId: SUPER_ACTOR.id });
+  for (let i = 1; i <= 515; i++) {
+    await store.appendMessage(session.id, SUPER_ACTOR.id, { role: i % 2 ? 'user' : 'assistant', content: `历史消息#${i}` });
+  }
+  await store.updateSession(session.id, SUPER_ACTOR.id, { summaryText: '前 480 条摘要', summaryThroughSeq: 480 });
+
+  let capturedMessages = null;
+  const runtime = createAgentRuntime({
+    store,
+    llmCall: async ({ messages }) => {
+      capturedMessages = messages;
+      return { content: '已收到最新指令', toolCalls: [], usage: { inputTokens: 10, outputTokens: 10 } };
+    },
+  });
+  await runtime.dispatch({
+    method: 'POST',
+    pathname: `/sessions/${session.id}/turns`,
+    body: { message: '第 516 条最新业务指令' },
+    actor: SUPER_ACTOR,
+    client: { async get() { return []; } },
+  });
+  assert.ok(capturedMessages.some(m => m.role === 'user' && String(m.content).includes('第 516 条最新业务指令')));
+});

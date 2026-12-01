@@ -56,9 +56,29 @@ function createContractClient() {
       if (path.startsWith('/api/warehouses/')) return [{ id: 1, name: '华东主仓' }, { id: 2, name: '华南二仓' }];
       if (path.startsWith('/api/products/101')) return { id: 101, code: 'P101', name: '缓冲铰链165度', unit: '个', salePrice: 12.5, purchasePrice: 7.2, allowDecimalQty: false };
       if (path.startsWith('/api/products/')) return { id: 102, code: 'P102', name: '三节静音导轨', unit: '副', salePrice: 38, purchasePrice: 22, allowDecimalQty: false };
-      if (path.startsWith('/api/price-lists/customer-price')) return { price: 12.5, sourceLabel: '客户协议价' };
-      if (path.startsWith('/api/purchase/supplier-price-history')) return [{ unitPrice: 7.2 }];
-      if (path === '/api/sale/501/reserve-preview') return { reserveFingerprint: 'a'.repeat(64), canFullReserve: true, items: [{ id: 11, productId: 101, productName: '缓冲铰链165度', requestQty: 10, reserveQty: 10, shortageQty: 0 }] };
+      if (path.startsWith('/api/price-lists/customer-price')) return { salePrice: 12.5, priceLevelName: '客户协议价', source: 'price_list' };
+      if (path.startsWith('/api/purchase/supplier-price-history')) return [{ unitPrice: 7.2, unit: '个' }];
+      if (path === '/api/sale/501/reserve-preview') {
+        return {
+          orderId: 501,
+          warehouseId: 1,
+          warehouseName: '华东主仓',
+          reserveFingerprint: 'a'.repeat(64),
+          reservationEventId: 9,
+          items: [{
+            itemId: 11,
+            allowDecimalQty: false,
+            productId: 101,
+            productName: '缓冲铰链165度',
+            quantity: 10,
+            reservedQty: 0,
+            remainToReserve: 10,
+            currentWarehouseId: 1,
+            currentWarehouseName: '华东主仓',
+            warehouses: [{ warehouseId: 1, warehouseName: '华东主仓', available: 25 }],
+          }],
+        };
+      }
       if (path === '/api/sale/501') {
         return {
           id: 501, orderNo: 'SL20261101001', customerId: 18, customerName: '远山装饰',
@@ -71,11 +91,13 @@ function createContractClient() {
       if (path.startsWith('/api/payments/')) return { list: [{ id: 901, orderNo: 'SL20261101001', totalAmount: 500, paidAmount: 0, balance: 500 }] };
       if (path === '/api/refunds/701') return { id: 701, refundNo: 'RF20261101001', customerName: '远山装饰', amount: 120, status: 2, updatedAt: '2026-11-30 10:00:00' };
       if (path === '/api/refunds/701/execute-preview') return { refundOrderId: 701, amount: 120, accountId: 1, accountName: '招行基本户', refundDate: '2026-11-30', previewToken: 'tok-1' };
-      if (path === '/api/accounting/finance-backfills/801') return { id: 801, status: 'pending', targetPeriod: '202610', bizType: 'receipt', amount: 500, updatedAt: '2026-11-30 10:00:00' };
+      if (path === '/api/accounting/backfills/801') return { id: 801, status: 'pending', targetPeriod: '202610', bizType: 'receipt', amount: 500, updatedAt: '2026-11-30 10:00:00' };
       if (path.startsWith('/api/returns/sale/source-order')) {
+        const u = new URL(`http://local${path}`);
+        assert.equal(u.searchParams.get('orderNo'), 'SL20261101001', '销售退货查询原单必须携带 orderNo 参数');
         return {
           id: 501, orderNo: 'SL20261101001', customerId: 18, customerName: '远山装饰', warehouseId: 1, warehouseName: '华东主仓',
-          items: [{ id: 11, productId: 101, productCode: 'P101', productName: '缓冲铰链165度', unit: '个', shippedQty: 10, returnedQty: 0, returnableQty: 10, unitPrice: 12.5, warehouseId: 1 }],
+          items: [{ sourceItemId: 11, productId: 101, productCode: 'P101', productName: '缓冲铰链165度', unit: '个', allowDecimalQty: false, shippedQty: 10, returnedQty: 0, remainingQty: 10, unitPrice: 12.5 }],
         };
       }
       if (path === '/api/finance/expense-categories') return [{ id: 3, name: '差旅交通' }];

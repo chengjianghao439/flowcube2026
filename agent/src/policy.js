@@ -234,7 +234,8 @@ export async function approveProposal({ store, client, actor, proposalId, revisi
 
     return { status: 'succeeded', proposal: done };
   } catch (err) {
-    const isUnknown = err?.kind === 'unknown' || err?.status >= 500 || err?.status === 408 || err?.status === 429;
+    const isInProgressConflict = err?.status === 409 && ['REQUEST_IN_PROGRESS', 'OPERATION_REQUEST_PENDING'].includes(err?.code);
+    const isUnknown = err?.kind === 'unknown' || err?.status >= 500 || err?.status === 408 || err?.status === 429 || isInProgressConflict;
     const nextStatus = isUnknown ? 'result_unknown' : 'failed';
     const errorObj = {
       kind: err?.kind || (isUnknown ? 'unknown' : 'business'),
@@ -311,18 +312,48 @@ export async function recoverProposal({ store, client, actor, proposalId, regist
       });
       return { status: 'succeeded', proposal: done, recovered: true };
     }
-    // 落 failed 前加行锁二次复核，绝不覆盖刚刚并发成功的提案
-    const outcome = await store.withProposalLock(proposal.id, actor.id, async (latest, update) => {
-      if (latest.status === 'succeeded') {
-        return { status: 'succeeded', proposal: latest, recovered: true };
-      }
-      const notFound = await update({
-        status: 'failed',
-        error: { code: 'RECEIPT_NOT_FOUND', message: '经回执核对，原请求未成功落库。如仍需办理，请告诉小满重新发起确认。' },
+    if (receipt && receipt.status === 'failed') {
+      // 仅当后端回执明确记录为 failed 时才落失败，落前加行锁二次复核，绝不覆盖刚刚并发成功的提案
+      const outcome = await store.withProposalLock(proposal.id, actor.id, async (latest, update) => {
+        if (latest.status === 'succeeded') {
+          return { status: 'succeeded', proposal: latest, recovered: true };
+        }
+        const failed = await update({
+          status: 'failed',
+          error: {
+            code: receipt.code || 'ORIGINAL_FAILED',
+            message: receipt.message || '经核对，原请求已明确失败未生效。如仍需办理，请告诉小满重新发起确认。',
+          },
+        });
+        return { status: 'failed', proposal: failed, recovered: true };
       });
-      return { status: 'failed', proposal: notFound, recovered: true };
+      return outcome;
+    }
+
+    if (receipt && receipt.status === 'pending') {
+      const pendingError = {
+        code: 'RECEIPT_PENDING',
+        message: receipt.message || '原操作仍在处理中，请稍后再点击核对原结果，切勿重复提交。',
+      };
+      const kept = await store.withProposalLock(proposal.id, actor.id, async (latest, update) => {
+        if (latest.status === 'succeeded') return { status: 'succeeded', proposal: latest, recovered: true };
+        const updated = await update({ status: 'result_unknown', error: pendingError });
+        return { status: 'result_unknown', proposal: updated, recovered: false, error: pendingError };
+      });
+      return kept;
+    }
+
+    // not_found 或缺失回执不能证明未生效（例如网络抖动或非幂等入口）：保持 result_unknown 要求人工核对，严禁判 failed 引导重复建单
+    const unknownError = {
+      code: 'RECEIPT_NOT_FOUND',
+      message: '暂未查到原操作结果，无法确认是否已生效。请先打开对应业务页面核对单据状态，切勿直接重复提交。',
+    };
+    const kept = await store.withProposalLock(proposal.id, actor.id, async (latest, update) => {
+      if (latest.status === 'succeeded') return { status: 'succeeded', proposal: latest, recovered: true };
+      const updated = await update({ status: 'result_unknown', error: unknownError });
+      return { status: 'result_unknown', proposal: updated, recovered: false, error: unknownError };
     });
-    return outcome;
+    return kept;
   } catch (err) {
     if (err?.kind === 'business') {
       const failed = await store.updateProposal(proposal.id, actor.id, {
