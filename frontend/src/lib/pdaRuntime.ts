@@ -109,25 +109,37 @@ export async function applyPdaApiBaseFromStorage(): Promise<string> {
 type PrinterBindingLike = {
   printer_id?: number
   printerId?: number
+  warehouse_id?: number | null
+  warehouseId?: number | null
+  print_type?: string
+  printType?: string
 }
 
 function readStoredPdaPrinterId(): number | null {
   const pid = Number(localStorage.getItem(PDA_LABEL_PRINTER_ID_KEY) || '')
   if (!Number.isFinite(pid) || pid <= 0) return null
+  const currentWarehouseId = getDeviceSession()?.warehouseId ?? null
   const rawMeta = localStorage.getItem(PDA_LABEL_PRINTER_META_KEY)
-  if (rawMeta) {
-    try {
-      const meta = JSON.parse(rawMeta) as { warehouseId?: number | null; endpoint?: string }
-      const currentWarehouseId = getDeviceSession()?.warehouseId ?? null
-      const currentEndpoint = currentApiEndpoint()
-      if ((meta.warehouseId ?? null) !== currentWarehouseId || (meta.endpoint && meta.endpoint !== currentEndpoint)) {
-        localStorage.removeItem(PDA_LABEL_PRINTER_ID_KEY)
-        localStorage.removeItem(PDA_LABEL_PRINTER_META_KEY)
-        return null
-      }
-    } catch {
-      localStorage.removeItem(PDA_LABEL_PRINTER_META_KEY)
+  if (!rawMeta) {
+    // 已有绑定仓库但缺少归属元数据的旧缓存须失效重拉，避免跨仓/跨服沿用旧打印机
+    if (currentWarehouseId != null) {
+      localStorage.removeItem(PDA_LABEL_PRINTER_ID_KEY)
+      return null
     }
+    return pid
+  }
+  try {
+    const meta = JSON.parse(rawMeta) as { warehouseId?: number | null; endpoint?: string }
+    const currentEndpoint = currentApiEndpoint()
+    if (!meta || typeof meta !== 'object' || !meta.endpoint || (meta.warehouseId ?? null) !== currentWarehouseId || meta.endpoint !== currentEndpoint) {
+      localStorage.removeItem(PDA_LABEL_PRINTER_ID_KEY)
+      localStorage.removeItem(PDA_LABEL_PRINTER_META_KEY)
+      return null
+    }
+  } catch {
+    localStorage.removeItem(PDA_LABEL_PRINTER_ID_KEY)
+    localStorage.removeItem(PDA_LABEL_PRINTER_META_KEY)
+    return null
   }
   return pid
 }
@@ -143,13 +155,21 @@ export async function syncPdaLabelPrinterBinding(): Promise<number | null> {
   try {
     const res = await payloadClient.get<{
       defaultBindings?: Record<string, PrinterBindingLike | undefined>
+      routes?: PrinterBindingLike[]
     }>('/printer-bindings', { skipGlobalError: true })
-    const binding = res?.defaultBindings?.container_label
+    const deviceWarehouseId = getDeviceSession()?.warehouseId ?? null
+    const warehouseRoute = deviceWarehouseId != null && Array.isArray(res?.routes)
+      ? res.routes.find(r =>
+        Number(r.warehouse_id ?? r.warehouseId ?? 0) === Number(deviceWarehouseId)
+        && (r.print_type ?? r.printType) === 'container_label',
+      )
+      : undefined
+    const binding = warehouseRoute ?? res?.defaultBindings?.container_label
     const pid = Number(binding?.printer_id ?? binding?.printerId ?? '')
     if (Number.isFinite(pid) && pid > 0) {
       localStorage.setItem(PDA_LABEL_PRINTER_ID_KEY, String(pid))
       localStorage.setItem(PDA_LABEL_PRINTER_META_KEY, JSON.stringify({
-        warehouseId: getDeviceSession()?.warehouseId ?? null,
+        warehouseId: deviceWarehouseId,
         endpoint: currentApiEndpoint(),
       }))
       return pid

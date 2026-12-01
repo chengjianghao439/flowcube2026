@@ -10,18 +10,25 @@ function digest(value) {
   return crypto.createHash('sha256').update(value).digest('hex')
 }
 
-function assertRawJob(job, actor, uniqueKey, scopeWarehouseIds) {
+function assertRawJob(job, actor, uniqueKey, scopeWarehouseIds, pdaWarehouseId = null) {
   assertBoundWarehouseInScope(scopeWarehouseIds, job.warehouseId, '打印任务')
+  if (pdaWarehouseId != null && job.warehouseId != null && Number(job.warehouseId) !== Number(pdaWarehouseId)) {
+    throw new AppError('设备绑定仓库与打印任务仓库不一致', 403, 'PDA_WAREHOUSE_MISMATCH')
+  }
   if (job.createdBy !== actor || job.jobUniqueKey !== uniqueKey || job.refType !== null || job.refId !== null) {
     throw new AppError('原打印请求与任务身份不一致，请核对原操作', 409, 'IDEMPOTENCY_CONFLICT')
   }
 }
 
 /** Only the authenticated raw controller supplies rawRequest; domain queue keys stay unchanged. */
-async function createRawRecord({ rawRequest, createdBy, scopeWarehouseIds = null, ...input }) {
+async function createRawRecord({ rawRequest, createdBy, scopeWarehouseIds = null, pdaWarehouseId = null, ...input }) {
   const actor = Number(createdBy)
   if (!Number.isSafeInteger(actor) || actor <= 0) throw new AppError('无法确认打印请求人', 401, 'PRINT_REQUEST_ACTOR_REQUIRED')
-  const warehouseId = input.warehouseId != null && input.warehouseId !== '' && Number.isFinite(Number(input.warehouseId)) ? Number(input.warehouseId) : null
+  const rawWarehouseId = input.warehouseId != null && input.warehouseId !== '' && Number.isFinite(Number(input.warehouseId)) ? Number(input.warehouseId) : null
+  if (pdaWarehouseId != null && rawWarehouseId != null && rawWarehouseId !== Number(pdaWarehouseId)) {
+    throw new AppError('设备绑定仓库与打印任务仓库不一致', 403, 'PDA_WAREHOUSE_MISMATCH')
+  }
+  const warehouseId = rawWarehouseId ?? (pdaWarehouseId != null ? Number(pdaWarehouseId) : null)
   assertBoundWarehouseInScope(scopeWarehouseIds, warehouseId, '打印任务')
   // Keep the existing expansion budget before hashing or acquiring a transaction.
   assertPrintBudget(input.content, input.copies ?? 1)
@@ -49,7 +56,7 @@ async function createRawRecord({ rawRequest, createdBy, scopeWarehouseIds = null
       )
       if (row) {
         prior = await findByIdWithExecutor(conn, Number(row.id))
-        assertRawJob(prior, actor, uniqueKey, scopeWarehouseIds)
+        assertRawJob(prior, actor, uniqueKey, scopeWarehouseIds, pdaWarehouseId)
       }
     }
     let job
@@ -60,15 +67,15 @@ async function createRawRecord({ rawRequest, createdBy, scopeWarehouseIds = null
         throw new AppError('该请求键已有不同打印正文，请核对原操作', 409, 'IDEMPOTENCY_CONFLICT')
       }
       job = await findByIdWithExecutor(conn, id)
-      assertRawJob(job, actor, uniqueKey, scopeWarehouseIds)
+      assertRawJob(job, actor, uniqueKey, scopeWarehouseIds, pdaWarehouseId)
     } else {
       // Server-only dispatch/reference fields are not raw API parameters.
       const { printerId, templateId, title, contentType, content, copies, priority, jobType } = input
       job = prior || await require('./print-jobs.command').createWithinTransaction(conn, {
         printerId, templateId, title, contentType, content, copies, priority, jobType,
-        warehouseId, createdBy: actor, scopeWarehouseIds, jobUniqueKey: uniqueKey,
+        warehouseId, createdBy: actor, scopeWarehouseIds, pdaWarehouseId, jobUniqueKey: uniqueKey,
       })
-      assertRawJob(job, actor, uniqueKey, scopeWarehouseIds)
+      assertRawJob(job, actor, uniqueKey, scopeWarehouseIds, pdaWarehouseId)
       await completeOperationRequest(conn, operation, {
         data: { jobId: job.id, jobUniqueKey: uniqueKey, payloadHash },
         message: '创建成功', resourceType: 'print_job', resourceId: job.id,

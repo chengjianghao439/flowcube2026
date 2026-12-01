@@ -6,30 +6,37 @@ const AppError = require('../../utils/AppError')
 
 const APK_DIR = path.resolve(__dirname, '../../../apk')
 
-// 不可变包按文件身份缓存（有界 Map，避免切换新旧包时反复重算或无界增长）。
+// 不可变包按文件身份缓存（有界 Map，且并发冷启动合并单次流式计算，避免重复读盘）。
 const APK_HASH_CACHE_MAX = 16
 const apkHashCache = new Map()
+const apkHashInFlight = new Map()
 
 function sha256OfApk(apkPath, statInput = null) {
   const stat = statInput || fs.statSync(apkPath)
   const key = `${apkPath}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`
   const cached = apkHashCache.get(key)
   if (cached) return Promise.resolve(cached)
-  return new Promise((resolve, reject) => {
+  const inFlight = apkHashInFlight.get(key)
+  if (inFlight) return inFlight
+  const promise = new Promise((resolve, reject) => {
     const hash = crypto.createHash('sha256')
     const stream = fs.createReadStream(apkPath)
     stream.on('data', chunk => hash.update(chunk))
     stream.on('error', reject)
     stream.on('end', () => {
       const digest = hash.digest('hex')
-      if (apkHashCache.size >= APK_HASH_CACHE_MAX) {
+      if (!apkHashCache.has(key) && apkHashCache.size >= APK_HASH_CACHE_MAX) {
         const oldestKey = apkHashCache.keys().next().value
         if (oldestKey !== undefined) apkHashCache.delete(oldestKey)
       }
       apkHashCache.set(key, digest)
       resolve(digest)
     })
+  }).finally(() => {
+    apkHashInFlight.delete(key)
   })
+  apkHashInFlight.set(key, promise)
+  return promise
 }
 
 function pathExists(filename) {
@@ -174,13 +181,15 @@ const downloadApk = async (req, res) => {
     res.setHeader('Content-Length', chunkSize)
     res.status(206)
     const stream = fs.createReadStream(apkPath, { start, end })
-    stream.on('error', () => { if (!res.headersSent) res.status(500).end() })
+    stream.on('error', () => { if (!res.headersSent) res.status(500).end(); else res.destroy() })
+    res.on('close', () => { if (!res.writableEnded) stream.destroy() })
     stream.pipe(res)
   } else {
     res.setHeader('Content-Length', fileSize)
     res.status(200)
     const stream = fs.createReadStream(apkPath)
-    stream.on('error', () => { if (!res.headersSent) res.status(500).end() })
+    stream.on('error', () => { if (!res.headersSent) res.status(500).end(); else res.destroy() })
+    res.on('close', () => { if (!res.writableEnded) stream.destroy() })
     stream.pipe(res)
   }
 }

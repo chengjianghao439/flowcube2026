@@ -205,7 +205,7 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
                     <span>{formatDisplayDateTime(fb.createdAt)}</span>
                     {fb.issueType && <span className="px-1.5 py-0.2 rounded bg-amber-100 text-amber-800">{fb.issueType}</span>}
                   </div>
-                  <div className="text-foreground truncate" title={fb.userQuery || ''}>
+                  <div className="text-foreground break-words" title={fb.userQuery || ''}>
                     问：{fb.userQuery || '（未记录原提问）'}
                   </div>
                   {fb.correctionNote && (
@@ -353,7 +353,7 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
                       </span>
                     </td>
                     <td className="px-3 py-2 text-right tabular-nums text-muted-foreground">{row.durationMs}ms</td>
-                    <td className="px-3 py-2 max-w-xs truncate text-muted-foreground" title={row.errorMessage || ''}>
+                    <td className="px-3 py-2 max-w-xs break-words text-muted-foreground" title={row.errorMessage || ''}>
                       {row.errorCode ? `[${row.errorCode}] ` : ''}{row.errorMessage || '—'}
                     </td>
                   </tr>

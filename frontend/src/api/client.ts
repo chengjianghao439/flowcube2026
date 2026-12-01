@@ -299,9 +299,16 @@ apiClient.interceptors.request.use(
     if (deviceSession?.token || IS_CAPACITOR_PDA || isPdaPage || isDeviceSessionRoute(config.url)) {
       config._pdaBindingGeneration ??= getDeviceBindingGeneration()
     }
-    // 发起时刻即冻结当前设备所属仓库，避免并发 403 换票或过期清理后误判为未切仓而静默重放
-    if (!isDeviceSessionRoute(config.url) && !config._hasPdaWarehouseSnapshot) {
-      const knownWarehouseId = deviceSession ? (deviceSession.warehouseId ?? null) : getLastKnownDeviceWarehouseId()
+    // 发起时刻即冻结当前 PDA 设备所属仓库，避免并发 403 换票或过期清理后误判为未切仓而静默重放
+    if ((deviceSession || IS_CAPACITOR_PDA || isPdaPage) && !isDeviceSessionRoute(config.url) && !config._hasPdaWarehouseSnapshot) {
+      let knownWarehouseId: number | null | undefined = deviceSession ? (deviceSession.warehouseId ?? null) : undefined
+      if (!deviceSession) {
+        try {
+          knownWarehouseId = getLastKnownDeviceWarehouseId()
+        } catch {
+          knownWarehouseId = undefined
+        }
+      }
       if (knownWarehouseId !== undefined) {
         config._pdaWarehouseId = knownWarehouseId
         config._hasPdaWarehouseSnapshot = true

@@ -82,7 +82,7 @@ export default function ApprovalCard({
       <div className="px-3.5 py-2.5 bg-slate-50/90 border-b border-slate-200 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <ShieldCheck className="w-4 h-4 text-slate-700 shrink-0" />
-          <span className="font-semibold text-[13px] text-slate-900 truncate">{preview.title}</span>
+          <span className="font-semibold text-[13px] text-slate-900 break-words">{preview.title}</span>
           <span className="text-[11px] text-slate-400 shrink-0">v{proposal.revision}</span>
         </div>
         <span className={`px-2 py-0.5 rounded-full border text-[11px] font-medium shrink-0 ${badge.cls}`}>

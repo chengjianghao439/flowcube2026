@@ -15,16 +15,16 @@ let server, ctx
 before(async () => {
  const suffix='R2FT'+crypto.randomBytes(6).toString('hex'); evidence.suffix=suffix
  async function insert(sql,values){return (await q(sql,values))[0].insertId}
- const wh=[];for(let i=0;i<3;i++) wh.push(await insert('INSERT INTO inventory_warehouses(code,name) VALUES(?,?)',[suffix+'W'+i,suffix+'仓'+i]))
- const loc=[];for(let i=0;i<3;i++) loc.push(await insert('INSERT INTO warehouse_locations(warehouse_id,code,name) VALUES(?,?,?)',[wh[i],suffix+'L'+i,'审计库位']))
+ const wh=[];for(let i=0;i<4;i++) wh.push(await insert('INSERT INTO inventory_warehouses(code,name) VALUES(?,?)',[suffix+'W'+i,suffix+'仓'+i]))
+ const loc=[];for(let i=0;i<4;i++) loc.push(await insert('INSERT INTO warehouse_locations(warehouse_id,code,name) VALUES(?,?,?)',[wh[i],suffix+'L'+i,'审计库位']))
  const product=await insert('INSERT INTO product_items(code,name,unit,sale_price_a,allow_decimal_qty) VALUES(?,?,?,10,1)',[suffix+'P','调拨审计商品','个'])
  const role=await insert('INSERT INTO sys_roles(name,code,remark,is_system) VALUES(?,?,?,0)',[suffix,suffix,'审计独占'])
  const P=req('backend/src/constants/permissions').PERMISSIONS
  for(const permission of [P.TRANSFER_ORDER_VIEW,P.TRANSFER_ORDER_CREATE,P.TRANSFER_ORDER_CONFIRM,P.TRANSFER_ORDER_EXECUTE,P.WAREHOUSE_VIEW]) if(permission) await q('INSERT INTO sys_role_permissions(role_id,permission) VALUES(?,?)',[role,permission])
  const uid=await insert('INSERT INTO sys_users(username,password,real_name,role_id,role_name,is_active) VALUES(?,?,?,?,?,1)',[suffix,bcrypt.hashSync(crypto.randomBytes(24).toString('hex'),4),'调拨审计员',role,suffix])
- await q('INSERT INTO user_warehouse_scope(user_id,warehouse_id) VALUES(?,?)',[uid,wh[0]])
+ await q('INSERT INTO user_warehouse_scope(user_id,warehouse_id) VALUES(?,?),(?,?)',[uid,wh[0],uid,wh[1]])
  const token=await issueFixtureAccessToken(pool, uid, {expiresIn:'10m'})
- const sessions=[]; for(let i=0;i<3;i++) { const session=crypto.randomBytes(24).toString('hex');const did=await insert('INSERT INTO pda_devices(device_code,device_name,warehouse_id,status,secret_hash) VALUES(?,?,?,\'active\',?)',[suffix+'D'+i,'审计设备',wh[i],bcrypt.hashSync('fixture',4)]);await q('INSERT INTO pda_device_sessions(device_id,user_id,session_token_hash,warehouse_id,scopes,expires_at) VALUES(?,?,?,?,?,DATE_ADD(NOW(),INTERVAL 1 DAY))',[did,uid,req('backend/src/modules/pda/pda.sessions.service').hashToken(session),wh[i],'[]']); sessions.push(session) }
+ const sessions=[]; for(let i=0;i<4;i++) { const session=crypto.randomBytes(24).toString('hex');const did=await insert('INSERT INTO pda_devices(device_code,device_name,warehouse_id,status,secret_hash) VALUES(?,?,?,\'active\',?)',[suffix+'D'+i,'审计设备',wh[i],bcrypt.hashSync('fixture',4)]);await q('INSERT INTO pda_device_sessions(device_id,user_id,session_token_hash,warehouse_id,scopes,expires_at) VALUES(?,?,?,?,?,DATE_ADD(NOW(),INTERVAL 1 DAY))',[did,uid,req('backend/src/modules/pda/pda.sessions.service').hashToken(session),wh[i],'[]']); sessions.push(session) }
  const app=express(); app.use(express.json());app.use('/api/system',req('backend/src/modules/system/system.routes'));app.use('/api/warehouses',req('backend/src/modules/warehouses/warehouses.routes'));app.use('/api/transfer',req('backend/src/modules/transfer/transfer.routes'));app.use(req('backend/src/middleware/errorHandler'));server=await new Promise(r=>{const s=app.listen(0,'127.0.0.1',()=>r(s))});const base='http://127.0.0.1:'+server.address().port
  async function http(label,method,path,body,device,key){const headers={Authorization:'Bearer '+token,'Content-Type':'application/json'};if(device!==undefined){headers['X-Client']='pda';headers['X-PDA-Session']=sessions[device]}if(key)headers['X-Request-Key']=suffix+key;const r=await fetch(base+path,{method,headers,body:body?JSON.stringify(body):undefined});const data=await r.json();const record={label,method,path,status:r.status,response:data};if(path.includes('/scan-')) record.sqlAfter={items:(await q('SELECT order_id,quantity,deducted_qty,received_qty FROM transfer_order_items WHERE order_id=?',[Number(path.split('/')[3])]))[0],order:(await q('SELECT id,status FROM transfer_orders WHERE id=?',[Number(path.split('/')[3])]))[0],container:(await q('SELECT barcode,warehouse_id,status,transfer_order_id FROM inventory_containers WHERE barcode=?',[body.containerBarcode]))[0]};evidence.calls.push(record);return record}
  const item=quantity=>({productId:product,productCode:suffix+'P',productName:'调拨审计商品',unit:'个',quantity})
@@ -62,7 +62,7 @@ after(async () => {
 function success(r) { assert.equal(r.status,200,JSON.stringify(r)); return r.response.data }
 test('R2-06 creation rejects both warehouses outside scope without inserting',async()=>{
  const {http,payload,item}=ctx; const [[before]]=await q('SELECT COUNT(*) n FROM transfer_orders')
- const result=await http('outside-create','POST','/api/transfer',payload(1,2,[item(1)]));assert.equal(result.status,403)
+ const result=await http('outside-create','POST','/api/transfer',payload(2,3,[item(1)]));assert.equal(result.status,403)
  const [[after]]=await q('SELECT COUNT(*) n FROM transfer_orders'); assert.equal(after.n,before.n)
 })
 test('R2-01 partial arrival keeps plan open until second batch is received',async()=>{
@@ -179,13 +179,13 @@ test('PDA list returns this authorized page of ordered duplicate-line quantities
   assert.ok(Array.isArray(listed.list[0].items), '列表必须携带逐行数量')
   assert.deepEqual(listed.list[0].items.map(i => [i.quantity, i.deductedQty, i.receivedQty]), [[0.01, 0.01, 0], [9.99, 4.99, 0]])
   assert.ok(listed.list[0].items[0].id < listed.list[0].items[1].id)
-  const hidden = await req('backend/src/modules/transfer/transfer.service').create({ ...payload(1, 2, [item(1)]), operator: { userId: ctx.uid, realName: '列表范围夹具' } })
+  const hidden = await req('backend/src/modules/transfer/transfer.service').create({ ...payload(2, 3, [item(1)]), operator: { userId: ctx.uid, realName: '列表范围夹具' } })
   const hiddenPage = success(await http('hidden-list', 'GET', `/api/transfer?keyword=${encodeURIComponent(hidden.orderNo)}`))
   assert.deepEqual(hiddenPage.list, [])
   assert.equal(hiddenPage.pagination.total, 0)
   const page = success(await http('bounded-list', 'GET', '/api/transfer?page=1&pageSize=1'))
   assert.equal(page.list.length, 1)
-  assert.ok(page.list.every(o => o.fromWarehouseId === wh[0] || o.toWarehouseId === wh[0]))
+  assert.ok(page.list.every(o => [wh[0], wh[1]].includes(o.fromWarehouseId) || [wh[0], wh[1]].includes(o.toWarehouseId)))
   const [[expected]] = await q('SELECT COUNT(*) n FROM transfer_order_items WHERE order_id=?', [page.list[0].id])
   assert.equal(page.list[0].items.length, Number(expected.n))
 })

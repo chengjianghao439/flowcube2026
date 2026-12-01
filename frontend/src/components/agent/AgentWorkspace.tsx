@@ -290,7 +290,7 @@ function WorkspaceInner() {
               <img src={xiaomanLogo} alt="小满" className="w-7 h-7 rounded-full shrink-0" />
               <div className="min-w-0">
                 <div className="text-sm font-semibold text-slate-900 leading-tight">小满</div>
-                <div className="text-[11px] text-slate-500 truncate">
+                <div className="text-[11px] text-slate-500 break-words">
                   {me ? `${me.roleName} · ${me.warehouseScope}` : '极序自主业务伙伴'}
                 </div>
               </div>
@@ -360,7 +360,7 @@ function WorkspaceInner() {
                         className="w-full px-1.5 py-0.5 rounded text-xs bg-white text-slate-900 border border-slate-300 focus:outline-none"
                       />
                     ) : (
-                      <span className="text-xs font-medium truncate">{s.title || '新对话'}</span>
+                      <span className="text-xs font-medium break-words">{s.title || '新对话'}</span>
                     )}
                   </div>
                   {!isEditing && (
@@ -432,7 +432,7 @@ function WorkspaceInner() {
         {activeSession && (
           <header className="px-5 py-2.5 border-b border-slate-200 bg-white/90 flex items-center justify-between gap-3 shrink-0">
             <div className="min-w-0 flex items-center gap-2">
-              <h1 className="text-sm font-semibold text-slate-900 truncate">{activeSession.title}</h1>
+              <h1 className="text-sm font-semibold text-slate-900 break-words">{activeSession.title}</h1>
               {((activeSession.totalInputTokens ?? 0) + (activeSession.totalOutputTokens ?? 0)) > 0 && (
                 <span
                   title={`输入 ${activeSession.totalInputTokens ?? 0} / 输出 ${activeSession.totalOutputTokens ?? 0} tokens`}
@@ -469,7 +469,7 @@ function WorkspaceInner() {
                       className="text-left p-3.5 rounded-xl border border-slate-200 bg-white hover:border-slate-400 hover:shadow-sm transition-all"
                     >
                       <div className="text-xs font-semibold text-slate-900">{g.title}</div>
-                      <div className="text-xs text-slate-500 mt-1 line-clamp-2 leading-relaxed">{g.prompt}</div>
+                      <div className="text-xs text-slate-500 mt-1 break-words leading-relaxed">{g.prompt}</div>
                     </button>
                   ))}
                 </div>
@@ -603,7 +603,7 @@ function WorkspaceInner() {
             {attachedTable && (
               <div className="inline-flex items-center gap-2 rounded-lg border border-blue-200 bg-blue-50/80 px-3 py-1.5 text-xs text-blue-900">
                 <FileSpreadsheet className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                <span className="font-medium truncate max-w-[220px]">{attachedTable.name}</span>
+                <span className="font-medium break-words max-w-[220px]">{attachedTable.name}</span>
                 <span className="text-blue-700/80">
                   {attachedTable.rowCount} 行 × {attachedTable.colCount} 列
                   {attachedTable.truncated ? '（已按长度截取）' : ''}
@@ -711,7 +711,7 @@ function WorkspaceInner() {
                           }`}
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <span className="font-medium text-slate-900 truncate">{item.label}</span>
+                            <span className="font-medium text-slate-900 break-words">{item.label}</span>
                             <span className={`px-1.5 py-0.5 rounded text-[10px] shrink-0 ${
                               item.riskTier === 'R2'
                                 ? 'bg-amber-100 text-amber-800'

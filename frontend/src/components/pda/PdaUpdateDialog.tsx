@@ -251,7 +251,7 @@ export default function PdaUpdateDialog({ version, onDismiss }: Props) {
           disabled={!canDismiss}
           className="rounded-xl border border-border bg-background px-5 py-3 text-sm text-muted-foreground motion-safe:active:scale-95 disabled:opacity-60"
         >
-          {terminal ? '关闭' : stage === 'downloading' ? '后台继续' : '稍后更新'}
+          {terminal ? '关闭' : stage === 'downloading' ? (native ? '后台继续' : '取消下载') : '稍后更新'}
         </button>
       </div>
     }>

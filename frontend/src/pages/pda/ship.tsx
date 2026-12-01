@@ -387,7 +387,7 @@ export default function PdaShipPage() {
       <PdaBottomBar>
         {info ? (
           <PdaCard className="flex items-center justify-between gap-2">
-            <span className="min-w-0 truncate text-sm text-muted-foreground">{info.taskNo} · {info.customerName}</span>
+            <span className="min-w-0 break-words text-sm text-muted-foreground">{info.taskNo} · {info.customerName}</span>
             <div className="flex shrink-0 items-center gap-2">
               <span className="text-sm font-bold text-foreground">{totalBoxes} 箱</span>
               <button

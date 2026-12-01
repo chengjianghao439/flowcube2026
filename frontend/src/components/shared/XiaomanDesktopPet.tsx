@@ -418,7 +418,7 @@ export function XiaomanDesktopPet() {
               <img src={xiaomanLogo} alt="小满" className="w-6 h-6 rounded-full" />
               <div className="min-w-0">
                 <div className="text-xs font-semibold leading-tight">小满 · 随行伙伴</div>
-                <div className="text-[10px] text-slate-300 truncate">当前页：{location.pathname}</div>
+                <div className="text-[10px] text-slate-300 break-words">当前页：{location.pathname}</div>
               </div>
             </div>
             <div className="flex items-center gap-1 shrink-0">

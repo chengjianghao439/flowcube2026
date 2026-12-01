@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useLocation } from 'react-router-dom'
 import { Capacitor } from '@capacitor/core'
 import { API_BASE_STORAGE_KEY } from '@/config/api'
+import { getApiClientBaseRevision, subscribeApiClientBaseURL } from '@/api/client'
 import {
   applyPdaApiBaseFromStorage,
   checkPdaApiHealth,
@@ -24,12 +25,19 @@ export default function PdaConnectionGate({ children }: { children: React.ReactN
   const onLoginConfig = location.pathname.startsWith('/pda/login')
   const [phase, setPhase] = useState<'checking' | 'ok' | 'fail'>(initialGatePhase)
   const [probeSeq, setProbeSeq] = useState(0)
+  const [apiBaseRev, setApiBaseRev] = useState(() => getApiClientBaseRevision())
   const verifiedOnce = useRef(phase === 'ok')
+  const lastProbeRef = useRef({ seq: -1, baseRev: apiBaseRev })
+
+  useEffect(() => subscribeApiClientBaseURL(() => setApiBaseRev(getApiClientBaseRevision())), [])
 
   useEffect(() => {
     if (!Capacitor.isNativePlatform() || isPdaViteLiveHost()) return
-    // 已通过首次连接探测后，不要因为路由从 /pda/login 切到 /pda 卸载整棵页面树
-    if (verifiedOnce.current && probeSeq === 0) return
+    const baseChanged = apiBaseRev !== lastProbeRef.current.baseRev
+    if (baseChanged) verifiedOnce.current = false
+    // 已通过首次连接探测且未触发手动重试/切换服务器时，不要因为路由从 /pda/login 切到 /pda 卸载整棵页面树
+    if (verifiedOnce.current && probeSeq === lastProbeRef.current.seq && !baseChanged) return
+    lastProbeRef.current = { seq: probeSeq, baseRev: apiBaseRev }
     let cancelled = false
     setPhase('checking')
     ;(async () => {
@@ -41,7 +49,7 @@ export default function PdaConnectionGate({ children }: { children: React.ReactN
     return () => {
       cancelled = true
     }
-  }, [probeSeq])
+  }, [onLoginConfig, probeSeq, apiBaseRev])
 
   if (phase === 'checking' && !onLoginConfig) {
     return (

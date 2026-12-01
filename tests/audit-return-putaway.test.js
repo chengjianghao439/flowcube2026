@@ -92,7 +92,7 @@ test('lookup routes require authentication, return execute permission, PDA clien
     express: { Router: () => router }, './return-tasks.controller': {},
     '../../middleware/auth': { authMiddleware: auth, requirePermission: code => code === 'return:execute' ? permission : () => {} },
     '../../constants/permissions': { PERMISSIONS: { RETURN_ORDER_EXECUTE: 'return:execute' } },
-    '../../middleware/pdaSession': { pdaSessionRequired: () => device }, '../../middleware/pdaOnly': { pdaOnly: pda },
+    '../../middleware/pdaSession': { pdaSessionRequired: () => device, pdaSessionOptional: () => {} }, '../../middleware/pdaOnly': { pdaOnly: pda },
   })
   assert.ok(uses.includes(auth))
   for (const url of ['/:id/putaway-container', '/:id/putaway-location']) {

@@ -195,7 +195,7 @@ function CheckWork({ checkId }: { checkId: number }) {
       <div className="flex min-h-screen flex-col bg-background">
         <PdaHeader title={activeItem.productCode || '盘点作业'} subtitle={`账面 ${activeItem.bookQty} ${activeItem.unit} · ${activeItem.bookContainerCount} 个在库条码`}
           backLabel="← 商品列表" onBack={() => {
-            if (saveAction.phase === 'submitting' || saveAction.submitBlocked) {
+            if (saveAction.phase === 'submitting' || saveAction.confirming || Boolean(saveAction.pendingRecord)) {
               err(saveAction.blockedReason || '盘点正在提交或待确认，暂不能退出当前商品')
               return
             }

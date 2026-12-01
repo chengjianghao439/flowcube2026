@@ -151,7 +151,7 @@ export default function PdaSaleReturnPutawayPage() {
               {step === 'location' && (
                 <button
                   type="button"
-                  disabled={scanning || putawayAction.submitBlocked}
+                  disabled={scanning || putawayAction.phase === 'submitting' || putawayAction.confirming || Boolean(putawayAction.pendingRecord)}
                   onClick={() => {
                     setContainerId(null)
                     setContainerBarcode('')

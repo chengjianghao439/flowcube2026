@@ -25,16 +25,6 @@ async function detail(req, res, next) {
   }
 }
 
-const effectiveScopeOf = (req) => {
-  const userScope = req.user?.warehouseIds ?? null
-  const pdaWh = req.pda?.warehouseId ?? null
-  if (pdaWh == null) return userScope
-  const id = Number(pdaWh)
-  if (!Number.isFinite(id) || id <= 0) return []
-  if (Array.isArray(userScope)) return userScope.map(Number).includes(id) ? [id] : []
-  return [id]
-}
-
 async function create(req, res, next) {
   try {
     // 业务引用必须由对应业务打印入口读取真实来源，不能由原始打印载荷伪造。
@@ -47,7 +37,8 @@ async function create(req, res, next) {
     }
     const job = await svc.create({
       ...req.body,
-      scopeWarehouseIds: effectiveScopeOf(req),
+      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      pdaWarehouseId: req.pda?.warehouseId ?? null,
       createdBy: req.user?.userId ?? req.user?.id,
       rawRequest: {
         requestKey: req.headers ? extractRequestKey(req) : null,

@@ -34,7 +34,7 @@ export default function ToolTracePanel({
           {running
             ? <Loader2 className="w-3.5 h-3.5 text-blue-600 animate-spin shrink-0" />
             : <Sparkles className="w-3.5 h-3.5 text-slate-500 shrink-0" />}
-          <span className="truncate font-medium text-slate-700">{summaryLabel}</span>
+          <span className="break-words font-medium text-slate-700">{summaryLabel}</span>
         </span>
         <span className="inline-flex items-center gap-1 text-[11px] text-slate-400 shrink-0">
           {traces.length > 0 && <span>{traces.length} 步</span>}
@@ -56,8 +56,8 @@ export default function ToolTracePanel({
                 {t.status === 'ok' && <CheckCircle2 className="w-3 h-3 text-emerald-600 shrink-0" />}
                 {t.status === 'denied' && <ShieldAlert className="w-3 h-3 text-amber-600 shrink-0" />}
                 {t.status === 'error' && <XCircle className="w-3 h-3 text-rose-600 shrink-0" />}
-                <span className="text-slate-700 truncate">{t.label || t.toolName}</span>
-                {t.error && <span className="text-rose-600 truncate">· {t.error}</span>}
+                <span className="text-slate-700 break-words">{t.label || t.toolName}</span>
+                {t.error && <span className="text-rose-600 break-words">· {t.error}</span>}
               </span>
               {t.status !== 'running' && (
                 <span className="inline-flex items-center gap-1 text-slate-400 tabular-nums shrink-0">

@@ -148,7 +148,7 @@ export default function AgentBlocks({ blocks, onNavigate }: AgentBlocksProps) {
                   <div className="font-medium text-slate-800">
                     《{c.title}》{c.categoryPath ? <span className="text-slate-400 font-normal ml-1">[{c.categoryPath}]</span> : null}
                   </div>
-                  {c.snippet && <div className="text-[11px] text-slate-500 mt-0.5 line-clamp-2">{c.snippet}</div>}
+                  {c.snippet && <div className="text-[11px] text-slate-500 mt-0.5 break-words">{c.snippet}</div>}
                 </div>
               ))}
             </div>

@@ -214,9 +214,10 @@ export function saveDeviceSession(session: PdaDeviceSession) {
   return persistChange(() => secureStorage.setItem(SESSION_KEY, JSON.stringify(session)))
 }
 
-export function clearDeviceSession() {
+export function clearDeviceSession(options?: { resetKnownWarehouse?: boolean }) {
   sessionRevision++
   cachedSession = null
+  if (options?.resetKnownWarehouse) lastKnownWarehouseId = undefined
   emitDeviceBindingChange()
   return persistChange(() => secureStorage.removeItem(SESSION_KEY))
 }

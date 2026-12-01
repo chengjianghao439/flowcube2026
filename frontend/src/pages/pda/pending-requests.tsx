@@ -103,6 +103,8 @@ function legacyBaseAction(action: string): string | null {
   if (/^package\.finish\.\d+$/.test(action)) return 'package.finish'
   if (/^package\.print\.(?:\d+|none)$/.test(action)) return 'package.print-label'
   if (/^warehouse\.pack-done\.(?:\d+|none)$/.test(action)) return 'warehouse.pack-done'
+  const mCancel = /^warehouse\.(cancel-return(?:-box)?)\.(\d+)$/.exec(action)
+  if (mCancel) return `scan-log.${mCancel[1]}.${mCancel[2]}`
   return null
 }
 
@@ -182,6 +184,7 @@ export default function PdaPendingRequestsPage() {
   const totalCount = records.length + splitRecords.length
 
   async function handleCheck(record: PendingRequestRecord) {
+    if (checkingKey !== null) return
     if (networkStatus !== 'online') {
       warn('当前网络未恢复，请先等待网络恢复后再查询')
       return
@@ -250,7 +253,7 @@ export default function PdaPendingRequestsPage() {
     } catch (error: unknown) {
       err(formatPdaActionError(error, '查询原结果失败，请稍后重试'))
     } finally {
-      setCheckingKey(null)
+      setCheckingKey(prev => (prev === record.requestKey ? null : prev))
     }
   }
 
@@ -327,7 +330,7 @@ export default function PdaPendingRequestsPage() {
                     type="button"
                     size="lg"
                     className="min-h-11 flex-1 px-3"
-                    disabled={busy || networkStatus !== 'online'}
+                    disabled={checkingKey !== null || networkStatus !== 'online'}
                     onClick={() => void handleCheck(record)}
                   >
                     {busy ? '查询中…' : '查询原结果'}

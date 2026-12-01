@@ -182,7 +182,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
 
   const handleBack = () => {
     if (step !== 'select') {
-      if (locked) {
+      if (actions.some(a => a.phase === 'submitting' || a.confirming || Boolean(a.pendingRecord))) {
         warn('当前提交处理中或结果待确认，暂不能切换商品')
         return
       }
