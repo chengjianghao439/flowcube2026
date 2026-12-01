@@ -39,9 +39,15 @@ const requestStatus = async (req, res, next) => {
     if ([receiptContext.requestedAction, receiptContext.matchedAction].some(action => /^inbound\.closeReceiving(?:\.[1-9]\d*)?$/.test(String(action ?? '')))) {
       await require('../inbound-tasks/inbound-tasks.short-receipt').assertCloseReceivingReceipt(require('../../config/db').pool, data, req.user?.warehouseIds, receiptContext)
     }
-    // 本人采购创建结果也须按实际命中动作核当前原采购仓；宽查询不能绕过。
+    // 本人采购、调拨、盘点创建结果均须按实际命中动作核当前原单仓库范围；宽查询不能绕过。
     if (/^purchase\.create(?:\.[a-f0-9]{16})?$/.test(String(receiptContext.matchedAction ?? ''))) {
       await require('../purchase/purchase.create-receipt').assertPurchaseCreateReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
+    }
+    if (/^transfer\.create(?:\.[a-f0-9]{16})?$/.test(String(receiptContext.matchedAction ?? ''))) {
+      await require('../transfer/transfer.create-receipt').assertTransferCreateReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
+    }
+    if (/^stockcheck\.create(?:\.[a-f0-9]{16})?$/.test(String(receiptContext.matchedAction ?? ''))) {
+      await require('../stockcheck/stockcheck.create-receipt').assertStockcheckCreateReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
     }
     if (/^procurement\.plan\.convert(?:\.[1-9]\d*)?$/.test(String(receiptContext.matchedAction ?? ''))) {
       await require('../procurement/procurement.convert-receipt').assertConvertReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)

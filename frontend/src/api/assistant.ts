@@ -1,6 +1,7 @@
 import axios from 'axios'
 import client, { ApiClientError, getApiClientBaseURL } from './client'
 import { useAuthStore } from '@/store/authStore'
+import { useCompanyStore } from '@/store/companyStore'
 import type { ApiResponse } from '@/types'
 import type {
   AgentAuditLogItem,
@@ -115,12 +116,15 @@ async function streamAssistantEndpoint<T>(
   resetIdle()
 
   try {
+    const rawCompanyId = Number(useCompanyStore.getState().companyId)
+    const companyId = Number.isInteger(rawCompanyId) && rawCompanyId > 0 ? rawCompanyId : 1
     const res = await fetch(streamUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Accept: 'text/event-stream',
         Authorization: `Bearer ${token}`,
+        'X-Company-Id': String(companyId),
       },
       body: JSON.stringify(body),
       signal: ctrl.signal,

@@ -11,7 +11,8 @@ import {
 } from './context.js';
 import { checkToolAuthorization, denialReply } from './perms.js';
 import { redactSensitiveValue } from './guards.js';
-import { createR2Proposal, sanitizeProposalForClient, verifyResponseGrounding } from './policy.js';
+import { createR2Proposal, verifyResponseGrounding } from './policy.js';
+import { extractWarehouseIdsDeep, sanitizeProposalWithLiveAccess, sanitizeSessionForLiveAccess } from './access.js';
 import { restoreToolName } from './tools/registry.js';
 
 function parseToolArgs(rawArgs) {
@@ -134,6 +135,7 @@ export async function runAgentLoop({
 
   const accumulatedUiBlocks = [];
   const executedTraces = [];
+  const turnWarehouseIds = new Set();
   const readCache = new Map(); // 单轮只读工具短期去重缓存（写操作后清空）
   let wroteBusinessData = Boolean(hasSucceededWrite);
   let lastAssistantMessage = null;
@@ -158,26 +160,33 @@ export async function runAgentLoop({
         throw abortErr;
       }
 
-      const persistedMessages = await loadAllMessagesSince(
-        store,
-        currentSession.id,
-        actor.id,
-        currentSession.summaryThroughSeq || 0,
-      );
+      const [allPersistedMessages, sessionProposals] = await Promise.all([
+        loadAllMessagesSince(store, currentSession.id, actor.id, 0),
+        store.listSessionProposals(currentSession.id, actor.id),
+      ]);
+      const liveView = sanitizeSessionForLiveAccess({
+        actor,
+        session: currentSession,
+        messages: allPersistedMessages,
+        proposals: sessionProposals,
+        toolRegistry: registry,
+      });
+      const persistedMessages = liveView.messages.filter(m => Number(m.seq || 0) > Number(currentSession.summaryThroughSeq || 0));
+      let activeSummaryText = liveView.session?.summaryText || null;
       const { specs, names } = registry.getActiveToolSpecs(actor, [...unlockedTools]);
       let systemPrompt = buildSystemPrompt({
         actor,
         activeContext: currentSession.activeContext,
         memoryItems,
         experienceItems,
-        sessionSummary: currentSession.summaryText,
+        sessionSummary: activeSummaryText,
         activeToolNames: names,
       });
 
-      // 必要时自动压缩历史上下文
+      // 必要时自动压缩历史上下文（使用实时权限脱敏后的消息，防止已撤权业务明细进入摘要）
       const compacted = await maybeCompactSession({
         store,
-        session: currentSession,
+        session: { ...currentSession, summaryText: activeSummaryText },
         persistedMessages,
         systemPrompt,
         fastLlmCall,
@@ -185,12 +194,13 @@ export async function runAgentLoop({
       });
       if (compacted && compacted.summaryThroughSeq !== currentSession.summaryThroughSeq) {
         currentSession = compacted;
+        activeSummaryText = compacted.summaryText || null;
         systemPrompt = buildSystemPrompt({
           actor,
           activeContext: currentSession.activeContext,
           memoryItems,
           experienceItems,
-          sessionSummary: currentSession.summaryText,
+          sessionSummary: activeSummaryText,
           activeToolNames: names,
         });
       }
@@ -243,7 +253,12 @@ export async function runAgentLoop({
           content: finalText || '已完成核查，如还需要进一步处理请告诉我。',
           reasoningContent: completion.reasoningContent || null,
           uiBlocks: accumulatedUiBlocks,
-          metadata: { steps: step + 1, toolCount: executedTraces.length },
+          metadata: {
+            steps: step + 1,
+            toolCount: executedTraces.length,
+            sourceTools: [...new Set(executedTraces.map(t => t.toolName))],
+            warehouseIds: [...turnWarehouseIds],
+          },
         });
         currentSession = await store.updateSession(currentSession.id, actor.id, {
           status: 'idle',
@@ -387,16 +402,19 @@ export async function runAgentLoop({
             emit('ui_block', block);
           }
 
-          return { tc, toolName, payload, status, durationMs, cached: cacheHit };
+          return { tc, toolName, payload, status, durationMs, cached: cacheHit, args: parseToolArgs(tc?.function?.arguments).value };
         });
 
         for (const r of autoResults) {
           executedTraces.push({ toolName: r.toolName, status: r.status, durationMs: r.durationMs, cached: r.cached });
+          const whIds = extractWarehouseIdsDeep({ args: r.args, payload: r.payload });
+          for (const wid of whIds) turnWarehouseIds.add(wid);
           await store.appendMessage(currentSession.id, actor.id, {
             role: 'tool',
             toolCallId: r.tc.id,
             toolName: r.toolName,
             content: compactToolResultForModel(r.toolName, r.payload),
+            metadata: { toolName: r.toolName, warehouseIds: whIds },
           });
           markResponded(r.tc.id);
         }
@@ -438,7 +456,7 @@ export async function runAgentLoop({
             });
             createdThisTurn.push(proposal);
             markResponded(item.tc.id); // 挂起提案将由人工确认/拒绝流回补对应 tool 消息
-            emit('proposal_created', { proposal: sanitizeProposalForClient(proposal) });
+            emit('proposal_created', { proposal: sanitizeProposalWithLiveAccess(actor, proposal, registry) });
           } catch (err) {
             const errPayload = {
               ok: false,
@@ -517,7 +535,7 @@ export async function runAgentLoop({
     }
 
     const latestSession = await store.getSession(currentSession.id, actor.id);
-    const sanitizedProposals = pausedProposals.map(sanitizeProposalForClient);
+    const sanitizedProposals = pausedProposals.map(p => sanitizeProposalWithLiveAccess(actor, p, registry));
     const result = {
       session: latestSession,
       message: lastAssistantMessage,

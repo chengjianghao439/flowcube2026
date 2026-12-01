@@ -33,6 +33,7 @@ import { triggerPrintPoll } from '@/lib/printQueue'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
 import { usePendingRequests } from '@/hooks/usePendingRequests'
 import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
+import { resolvePackPendingSpec } from '@/lib/pdaPackRecovery'
 import { PdaTaskState } from '@/components/pda/PdaTaskState'
 import PdaDoneView from '@/components/pda/PdaDoneView'
 import PdaNextStep from '@/components/pda/PdaNextStep'
@@ -323,21 +324,11 @@ export default function PdaPackPage() {
       }
     },
     resolveServerState: async ({ record }) => {
-      const packageId = Number(record.metadata?.packageId ?? 0)
-      if (!Number.isInteger(packageId) || packageId <= 0) return { effective: false }
-      // 旧版 scoped 记录：`package.finish.<taskId>` 的后缀必须与 metadata.taskId 一致，
-      // 否则这条记录可能被挪用 / 属于别的任务 ⇒ **不据以恢复**（仍保留记录继续阻断）。
-      const scoped = /^package\.finish\.(\d+)$/.exec(String(record.action || ''))
-      if (scoped && Number(record.metadata?.taskId) !== Number(scoped[1])) return { effective: false }
-      // owner 不可信的历史记录一律不据以恢复
-      if (record.unverifiedOwner) return { effective: false }
-      // **只认原键回执**。列表里 `status === 2` 只能说明「这个箱现在是已完成」——
-      // 它**完全可能来自上一次**（工人重复点、或该箱本来就早完成了），
-      // 所以拿列表状态当「本次完成成功」的证据是错的：那正是把「本次意图」猜成了别的操作的结果。
-      // 服务端回执行是按原键 + 原箱落库的（`package.finish.<箱id>`），只有它 success 才算本次成功。
-      const st = await getOperationRequestStatusApi(record.requestKey, `package.finish.${packageId}`)
+      const spec = resolvePackPendingSpec(record, 'package.finish')
+      if (!spec || spec.blockedMessage || !spec.expectedPackageId) return { effective: false }
+      const packageId = spec.expectedPackageId
+      const st = await getOperationRequestStatusApi(record.requestKey, spec.queryAction)
       if (st?.status !== 'success') return { effective: false }
-      // 回执必须绑定**原箱**
       if (st.resourceId != null && Number(st.resourceId) !== packageId) return { effective: false }
       return {
         effective: true,
@@ -376,19 +367,12 @@ export default function PdaPackPage() {
       }
     },
     resolveServerState: async ({ record }) => {
-      // 与 finish 同口径：**只认原键回执**，且回执必须绑**原箱**（含回执里 job 的归属）。
-      // 列表里的打印状态只说明「这只箱现在打印到哪一步了」，完全可能来自上一次，不能当本次证据。
-      const packageId = Number(record.metadata?.packageId ?? 0)
-      if (!Number.isInteger(packageId) || packageId <= 0) return { effective: false }
-      if (record.unverifiedOwner) return { effective: false }
-      // 旧版 scoped 记录的后缀是 **taskId**（原实现 `package.print.<taskId>`），
-      // 必须与 metadata.taskId **严格相等**才据以恢复；对不上/残缺一律只阻断不恢复。
-      const scoped = /^package\.print\.(\d+)$/.exec(String(record.action || ''))
-      if (scoped && Number(scoped[1]) !== Number(record.metadata?.taskId)) return { effective: false }
-      const st = await getOperationRequestStatusApi(record.requestKey, `package.print-label.${packageId}`)
+      const spec = resolvePackPendingSpec(record, 'package.print-label')
+      if (!spec || spec.blockedMessage || !spec.expectedPackageId) return { effective: false }
+      const packageId = spec.expectedPackageId
+      const st = await getOperationRequestStatusApi(record.requestKey, spec.queryAction)
       if (st?.status !== 'success') return { effective: false }
       if (st.resourceId != null && Number(st.resourceId) !== packageId) return { effective: false }
-      // 回执里的 job 也必须指向原箱（后端已在写重放/查询两处拦住跨箱历史行，这里再兜一道）
       const job = (st.data as { job?: { refId?: number } } | null)?.job
       if (job && job.refId != null && Number(job.refId) !== packageId) return { effective: false }
       return {
@@ -419,18 +403,10 @@ export default function PdaPackPage() {
       }
     },
     resolveServerState: async ({ record }) => {
-      // **只认原键回执**，并校验它绑定的是**原任务**。
-      // 不能用「当前任务状态已是待出库(6)」当本次成功的证据 —— 那可能来自上一次、或别的操作。
-      const scoped = /^warehouse\.pack-done\.(\d+)$/.exec(String(record.action || ''))
-      const metaTaskId = Number(record.metadata?.taskId)
-      const origTaskId = scoped ? Number(scoped[1]) : metaTaskId
-      if (!Number.isInteger(origTaskId) || origTaskId <= 0) return { effective: false }
-      if (record.unverifiedOwner) return { effective: false }
-      // 旧版 scoped 记录**必须**与 metadata.taskId **严格相等**才敢用：只凭 action 后缀就恢复，
-      // 等于用「action 名叫什么」代替「这条记录是谁的」——残缺/被挪用的记录会指错原目标。
-      // 对不上就**只阻断不恢复**，由用户显式核对后清除。
-      if (scoped && (!Number.isInteger(metaTaskId) || metaTaskId !== origTaskId)) return { effective: false }
-      const st = await getOperationRequestStatusApi(record.requestKey, `warehouse.pack-done.${origTaskId}`)
+      const spec = resolvePackPendingSpec(record, 'warehouse.pack-done')
+      if (!spec || spec.blockedMessage || !spec.expectedTaskId) return { effective: false }
+      const origTaskId = spec.expectedTaskId
+      const st = await getOperationRequestStatusApi(record.requestKey, spec.queryAction)
       if (st?.status !== 'success') return { effective: false }
       if (st.resourceId != null && Number(st.resourceId) !== origTaskId) return { effective: false }
       return { effective: true, data: { taskId: origTaskId }, message: '本次完成打包已确认' }

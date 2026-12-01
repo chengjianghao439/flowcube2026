@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest'
 import { resolveQuerySpec } from './pending-requests'
+import { resolvePackPendingSpec } from '@/lib/pdaPackRecovery'
 import type { PendingRequestRecord } from '@/hooks/usePendingRequests'
 
 function makeRecord(overrides: Partial<PendingRequestRecord>): PendingRequestRecord {
@@ -65,5 +66,45 @@ describe('pending-requests resolveQuerySpec', () => {
     expect(spec.queryAction).toBe('warehouse.pack-done.42')
     expect(spec.expectedTaskId).toBe(42)
     expect(spec.blockedMessage).toBeUndefined()
+  })
+
+  it('F11: 旧打包记录动作后缀任务号(11)与元数据任务号(22)冲突时，待核页与打包页共用规则均阻断自动清成功', () => {
+    const conflicted = makeRecord({
+      action: 'package.finish.11',
+      requestAction: 'package.finish',
+      metadata: { taskId: 22, packageId: 33 },
+    })
+    const pendingSpec = resolveQuerySpec(conflicted)
+    const packSpec = resolvePackPendingSpec(conflicted)
+    expect(pendingSpec.queryAction).toBe('')
+    expect(pendingSpec.blockedMessage).toContain('冲突')
+    expect(packSpec?.queryAction).toBe('')
+    expect(packSpec?.blockedMessage).toContain('冲突')
+
+    const printConflict = makeRecord({
+      action: 'package.print.11',
+      requestAction: 'package.print-label',
+      metadata: { taskId: 22, packageId: 33 },
+    })
+    expect(resolveQuerySpec(printConflict).queryAction).toBe('')
+    expect(resolvePackPendingSpec(printConflict)?.queryAction).toBe('')
+
+    const printNone = makeRecord({
+      action: 'package.print.none',
+      requestAction: 'package.print-label',
+      metadata: { packageId: 33 },
+    })
+    expect(resolveQuerySpec(printNone).queryAction).toBe('')
+
+    // 任务号一致且带合法 packageId 时正常放行
+    const validLegacy = makeRecord({
+      action: 'package.finish.11',
+      requestAction: 'package.finish',
+      metadata: { taskId: 11, packageId: 33 },
+    })
+    const okSpec = resolveQuerySpec(validLegacy)
+    expect(okSpec.queryAction).toBe('package.finish.33')
+    expect(okSpec.expectedPackageId).toBe(33)
+    expect(okSpec.blockedMessage).toBeUndefined()
   })
 })

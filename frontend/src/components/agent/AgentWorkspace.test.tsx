@@ -141,17 +141,15 @@ describe('AgentWorkspace v2', () => {
     act(() => { approveBtn!.click() })
     expect(onApprove).toHaveBeenCalledWith(proposal)
 
-    act(() => {
-      root.render(
-        <ApprovalCard
-          proposal={{ ...proposal, status: 'result_unknown', error: { message: '网关超时，结果未知' } }}
-          onRecover={onRecover}
-        />,
-      )
-    })
-    const recoverBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('核对原执行结果'))
-    expect(recoverBtn).toBeTruthy()
-    act(() => { recoverBtn!.click() })
-    expect(onRecover).toHaveBeenCalled()
+    for (const status of ['executing', 'verifying', 'result_unknown'] as const) {
+      const card = { ...proposal, status }
+      act(() => { root.render(<ApprovalCard proposal={card} onRecover={onRecover} />) })
+      const buttons = Array.from(container.querySelectorAll('button'))
+      const recoverBtn = buttons.find(b => b.textContent?.includes('核对原执行结果'))
+      expect(recoverBtn).toBeTruthy()
+      expect(buttons.some(b => b.textContent?.includes('确认创建销售草稿'))).toBe(false)
+      act(() => { recoverBtn!.click() })
+      expect(onRecover).toHaveBeenCalledWith(card)
+    }
   })
 })

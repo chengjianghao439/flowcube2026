@@ -82,9 +82,8 @@ export class FlowClient {
   async requestStatus(requestKey, action) {
     if (!action) throw new Error('查询原请求回执必须指定领域 action');
     const receipt = await this.get(`/api/system/request-status/${encodeURIComponent(requestKey)}?action=${encodeURIComponent(action)}`);
-    if (receipt?.status === 'success') return receipt;
     if (receipt?.status === 'not_found') return null;
-    if (receipt?.status === 'failed') throw new FlowError('business', { status: 409, message: receipt.message || '原请求失败，请核对原操作' });
-    throw new FlowError('unknown', { message: receipt?.status === 'pending' ? '原请求仍在处理，请稍后核对' : '回执格式无法核对' });
+    if (['success', 'failed', 'pending'].includes(receipt?.status)) return receipt;
+    throw new FlowError('unknown', { message: '回执格式无法核对' });
   }
 }

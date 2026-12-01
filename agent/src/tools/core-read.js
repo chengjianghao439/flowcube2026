@@ -569,6 +569,7 @@ export function createCoreReadTools(registry) {
           partyId: { type: 'integer' },
           keyword: { type: 'string' },
           status: { type: 'string' },
+          companyId: { type: 'integer', description: '可选账套 ID（跨期补录查询默认采用当前选中账套）' },
           startDate: { type: 'string' },
           endDate: { type: 'string' },
           topLimit: { type: 'integer' },
@@ -641,8 +642,10 @@ export function createCoreReadTools(registry) {
           if (!hasPerm(actor, 'finance.period.backfill') && !hasPerm(actor, 'finance.period.backfill.approve')) {
             throw Object.assign(new Error('缺少跨期补录查看权限'), { status: 403, code: 'PERMISSION_DENIED' });
           }
-          const data = await client.get(`/api/accounting/backfills?${qs({ status, page, pageSize })}`);
-          return { action, data, asOf: new Date().toISOString() };
+          const rawCompanyId = Number(args.companyId ?? client?.companyId ?? actor?.companyId ?? 1);
+          const companyId = Number.isInteger(rawCompanyId) && rawCompanyId > 0 ? rawCompanyId : 1;
+          const data = await client.get(`/api/accounting/backfills?${qs({ status, page, pageSize })}`, { companyId });
+          return { action, companyId, data, asOf: new Date().toISOString() };
         }
         throw new Error(`不支持的财务查询：${action}`);
       },

@@ -5,9 +5,9 @@ import { join } from 'node:path';
 import { registry, getTool } from '../src/tools.js';
 import { createMemorySessionStore } from '../src/store.js';
 import { createAgentRuntime } from '../src/runtime.js';
-import { createR2Proposal, approveProposal, recoverProposal, rejectProposal, verifyResponseGrounding } from '../src/policy.js';
+import { createR2Proposal, approveProposal, recoverProposal, rejectProposal, sanitizeProposalForClient, verifyResponseGrounding } from '../src/policy.js';
 import { validateQty, validateMoneyCents, calculatePrecise, amountCents } from '../src/guards.js';
-import { FlowError } from '../src/flow.js';
+import { FlowClient, FlowError } from '../src/flow.js';
 
 const SUPER_ACTOR = {
   id: 1, username: 'admin', realName: '管理员', roleId: 1, roleName: '超级管理员',
@@ -377,10 +377,15 @@ test('跨期补录严格校验枚举、采购历史价核对单位、占库预�
   assert.equal(r1.preview.table.rows[0].reserveQty, 4);
   assert.equal(r1.preview.table.rows[0].availableQty, 25);
   assert.equal(r1.preview.table.rows[0].shortageQty, 0);
-  availWh1 = 2;
+  availWh1 = 10;
   const r2 = await reserveTool.preflight(resClient, { saleOrderId: 501, items: [{ id: 11, warehouseId: 1, qty: 4 }] });
-  assert.equal(r2.preview.table.rows[0].shortageQty, 2);
+  assert.equal(r2.preview.table.rows[0].availableQty, 10);
   assert.notEqual(r1.preflightHash, r2.preflightHash);
+  availWh1 = 2;
+  await assert.rejects(
+    () => reserveTool.preflight(resClient, { saleOrderId: 501, items: [{ id: 11, warehouseId: 1, qty: 4 }] }),
+    err => err.code === 'STOCK_SHORTAGE' && err.status === 409,
+  );
 
   // 销售退货按 orderNo 查原单、绑定 sourceItemId、回执 action 为 saleReturn.create
   const retTool = registry.get('returns.sale_create_draft');
@@ -461,4 +466,72 @@ test('长会话超过 500 条消息时按游标分页读取至最新一条指令
     client: { async get() { return []; } },
   });
   assert.ok(capturedMessages.some(m => m.role === 'user' && String(m.content).includes('第 516 条最新业务指令')));
+});
+
+test('真实回执客户端区分查询 409、处理中、迟到的成功和明确失败，全程沿用原键', async t => {
+  const store = createMemorySessionStore();
+  const proposal = await store.createProposal({
+    userId: SUPER_ACTOR.id, sessionId: 'receipt', toolName: 'stockcheck.create_draft',
+    idempotencyAction: 'stockcheck.create', warehouseIdsSnapshot: [1],
+  });
+  await store.updateProposal(proposal.id, SUPER_ACTOR.id, { status: 'result_unknown' });
+  const client = new FlowClient('https://fixture.invalid');
+  const recover = () => recoverProposal({ store, client, actor: SUPER_ACTOR, proposalId: proposal.id, registry });
+  let response;
+  let releaseLate;
+  let expectedKey = proposal.requestKey;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(options.method, 'GET');
+    if (url.endsWith('/api/stockcheck/42')) {
+      return Response.json({ data: { id: 42, status: 1 } });
+    }
+    assert.equal(url, 'https://fixture.invalid/api/system/request-status/' + expectedKey + '?action=stockcheck.create');
+    return response;
+  });
+  response = Response.json({ success: false, code: 'RECEIPT_CONFLICT', message: '回执待人工核对' }, { status: 409 });
+  assert.equal((await recover()).proposal.status, 'result_unknown');
+  response = Response.json({ data: { status: 'pending' } });
+  assert.equal((await recover()).proposal.error.code, 'RECEIPT_PENDING');
+  response = new Promise(resolve => { releaseLate = resolve; });
+  const late = recover();
+  await new Promise(resolve => setImmediate(resolve));
+  response = Response.json({ data: { status: 'success', data: { id: 42 } } });
+  assert.equal((await recover()).proposal.status, 'succeeded');
+  releaseLate(Response.json({ data: { status: 'not_found' } }));
+  assert.equal((await late).proposal.status, 'succeeded');
+
+  const other = await store.createProposal({
+    userId: SUPER_ACTOR.id, sessionId: 'receipt', toolName: 'stockcheck.create_draft', idempotencyAction: 'stockcheck.create',
+  });
+  expectedKey = other.requestKey;
+  await store.updateProposal(other.id, SUPER_ACTOR.id, { status: 'result_unknown' });
+  response = Response.json({ data: { status: 'failed', code: 'WRITE_REJECTED', message: '原事务已失败' } });
+  const failed = await recoverProposal({ store, client, actor: SUPER_ACTOR, proposalId: other.id, registry });
+  assert.equal(failed.proposal.error.code, 'WRITE_REJECTED');
+  assert.equal(failed.status, 'failed');
+});
+
+test('待确认和已取消卡片不能被回执查询改写，旧版误判失败可按原键恢复', async () => {
+  const store = createMemorySessionStore();
+  const proposal = await store.createProposal({
+    userId: SUPER_ACTOR.id, sessionId: 'receipt', toolName: 'transfer.create_draft', warehouseIdsSnapshot: [1, 2],
+  });
+  let reads = 0;
+  const client = { async requestStatus() { reads++; return { status: 'not_found' }; } };
+  const recover = () => recoverProposal({ store, client, actor: SUPER_ACTOR, proposalId: proposal.id, registry });
+  for (const status of ['pending_confirm', 'rejected']) {
+    await store.updateProposal(proposal.id, SUPER_ACTOR.id, { status });
+    await assert.rejects(recover, { code: 'PROPOSAL_NOT_SUBMITTED' });
+    assert.equal((await store.getProposal(proposal.id, SUPER_ACTOR.id)).status, status);
+  }
+  assert.equal(reads, 0);
+  await store.updateProposal(proposal.id, SUPER_ACTOR.id, { status: 'failed', error: { code: 'RECEIPT_NOT_FOUND' } });
+  const legacy = await store.getProposal(proposal.id, SUPER_ACTOR.id);
+  assert.equal(sanitizeProposalForClient(legacy).status, 'result_unknown');
+  await assert.rejects(() => recoverProposal({
+    store, client, actor: { ...SUPER_ACTOR, isSuper: false, roleId: 2, permissions: ['transfer.order.create'], warehouseIds: [], unrestrictedWarehouseScope: false },
+    proposalId: proposal.id, registry,
+  }), { code: 'WAREHOUSE_SCOPE_DENIED' });
+  assert.equal((await approveProposal({ store, client, actor: SUPER_ACTOR, proposalId: proposal.id, registry })).proposal.status, 'result_unknown');
+  assert.equal(reads, 1);
 });

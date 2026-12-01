@@ -37,6 +37,67 @@ function startWorker(name, fn, intervalMs, options = {}) {
   })
 }
 
+const { LEGACY_OR_RESULT_UNKNOWN_SQL } = require('./modules/assistant/session-store.mysql')
+
+const UNALIASED_LEGACY_OR_RESULT_UNKNOWN_SQL = LEGACY_OR_RESULT_UNKNOWN_SQL.replace(/\bp\./g, '')
+const PROTECTED_PROPOSAL_SQL = `(status IN ('confirmed', 'executing', 'verifying') OR ${UNALIASED_LEGACY_OR_RESULT_UNKNOWN_SQL})`
+
+/**
+ * 清理软删超期的小满会话（F16）：
+ * - 单批小额删除（默认消息 500 条 / 提案 200 条），遵循低 IO 约束；
+ * - 绝不删除仍在执行或待核对结果（含旧版误记 failed）的提案；
+ * - 仅在消息与提案全部清零后才删除父级 ai_sessions，避免超过 200 条提案时留下孤儿提案。
+ */
+async function cleanupStaleDeletedAiSessions(dbPool, {
+  ttlDays = 30,
+  sessionBatchSize = 50,
+  messageBatchSize = 500,
+  proposalBatchSize = 200,
+} = {}) {
+  const [staleSessions] = await dbPool.query(
+    'SELECT id FROM ai_sessions WHERE deleted_at IS NOT NULL AND deleted_at < DATE_SUB(NOW(), INTERVAL ? DAY) LIMIT ?',
+    [ttlDays, sessionBatchSize],
+  )
+  let deletedSessions = 0
+  let skippedProtected = 0
+  for (const row of staleSessions || []) {
+    const [[protectedRow]] = await dbPool.query(
+      `SELECT COUNT(*) AS cnt FROM ai_action_proposals WHERE session_id = ? AND ${PROTECTED_PROPOSAL_SQL}`,
+      [row.id],
+    )
+    if (Number(protectedRow?.cnt || 0) > 0) {
+      await dbPool.query(
+        `DELETE FROM ai_action_proposals WHERE session_id = ? AND NOT ${PROTECTED_PROPOSAL_SQL} LIMIT ?`,
+        [row.id, proposalBatchSize],
+      )
+      skippedProtected++
+      continue
+    }
+    await dbPool.query('DELETE FROM ai_session_messages WHERE session_id = ? LIMIT ?', [row.id, messageBatchSize])
+    const [[msgLeft]] = await dbPool.query('SELECT COUNT(*) AS cnt FROM ai_session_messages WHERE session_id = ?', [row.id])
+    if (Number(msgLeft?.cnt || 0) > 0) continue
+
+    await dbPool.query(
+      `DELETE FROM ai_action_proposals WHERE session_id = ? AND NOT ${PROTECTED_PROPOSAL_SQL} LIMIT ?`,
+      [row.id, proposalBatchSize],
+    )
+    const [[propLeft]] = await dbPool.query('SELECT COUNT(*) AS cnt FROM ai_action_proposals WHERE session_id = ?', [row.id])
+    if (Number(propLeft?.cnt || 0) > 0) continue
+
+    const [delRes] = await dbPool.query(
+      `DELETE FROM ai_sessions
+        WHERE id = ?
+          AND deleted_at IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM ai_session_messages WHERE session_id = ?)
+          AND NOT EXISTS (SELECT 1 FROM ai_action_proposals WHERE session_id = ?)
+        LIMIT 1`,
+      [row.id, row.id, row.id],
+    )
+    deletedSessions += Number(delRes?.affectedRows || 0)
+  }
+  return { scanned: (staleSessions || []).length, deletedSessions, skippedProtected }
+}
+
 function startScheduler() {
   const { runFulfillmentSync } = require('./modules/fulfillment/fulfillment.worker')
   startWorker('order-fulfillment', runFulfillmentSync, 30 * 1000)
@@ -131,20 +192,9 @@ function startScheduler() {
         'DELETE FROM ai_tool_audit_logs WHERE created_at < DATE_SUB(NOW(), INTERVAL ? DAY) ORDER BY id LIMIT ?',
         [auditTtlDays, limit],
       ))
-      // 3) 软删超过 30 天的会话，先小批清理其消息与终态提案，再清理空壳会话
+      // 3) 软删超过 30 天的会话，先小批清理其消息与可清理提案，待子记录全部清零后再删父会话（F16）
       const deletedSessionTtlDays = num('AI_DELETED_SESSION_TTL_DAYS', 30)
-      const [staleSessions] = await pool.query(
-        'SELECT id FROM ai_sessions WHERE deleted_at IS NOT NULL AND deleted_at < DATE_SUB(NOW(), INTERVAL ? DAY) LIMIT 50',
-        [deletedSessionTtlDays],
-      )
-      for (const row of staleSessions || []) {
-        await pool.query('DELETE FROM ai_session_messages WHERE session_id = ? LIMIT 500', [row.id])
-        const [[msgLeft]] = await pool.query('SELECT COUNT(*) AS cnt FROM ai_session_messages WHERE session_id = ?', [row.id])
-        if (Number(msgLeft?.cnt || 0) === 0) {
-          await pool.query('DELETE FROM ai_action_proposals WHERE session_id = ? LIMIT 200', [row.id])
-          await pool.query('DELETE FROM ai_sessions WHERE id = ? LIMIT 1', [row.id])
-        }
-      }
+      await cleanupStaleDeletedAiSessions(pool, { ttlDays: deletedSessionTtlDays })
     } catch (err) {
       if (err?.code === 'ER_NO_SUCH_TABLE') return
       throw err
@@ -213,4 +263,4 @@ function startScheduler() {
   logger.info('[scheduler] 库存缓存漂移巡检 worker 已启动（30 分钟扫描，DINGTALK_ALERT_WEBHOOK 未配置则静默）', {}, 'Scheduler')
 }
 
-module.exports = { startScheduler }
+module.exports = { startScheduler, cleanupStaleDeletedAiSessions }

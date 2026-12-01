@@ -55,10 +55,20 @@ async function listBookStocksFromActiveContainers(conn, warehouseId, productIds 
   return rows
 }
 
-async function findAll({ page=1, pageSize=20, keyword='', status=null, scopeWarehouseIds=null }) {
+function narrowWarehouseScope(scopeWarehouseIds, requestedWarehouseId) {
+  if (requestedWarehouseId == null || requestedWarehouseId === '') return scopeWarehouseIds
+  const id = Number(requestedWarehouseId)
+  if (!Number.isSafeInteger(id) || id <= 0) return []
+  if (scopeWarehouseIds === null || scopeWarehouseIds === undefined) return [id]
+  if (Array.isArray(scopeWarehouseIds)) return scopeWarehouseIds.map(Number).includes(id) ? [id] : []
+  return []
+}
+
+async function findAll({ page=1, pageSize=20, keyword='', status=null, warehouseId=null, scopeWarehouseIds=null }) {
   const { pageSize: ps, offset } = normalizePagination({ page, pageSize }), like=`%${keyword}%`
   let cond=status?'AND status=?':''
-  const scope = scopeFilter(scopeWarehouseIds, 'warehouse_id')
+  const effectiveScope = narrowWarehouseScope(scopeWarehouseIds, warehouseId)
+  const scope = scopeFilter(effectiveScope, 'warehouse_id')
   const scopeParams = []
   if (scope.sql) { cond += scope.sql; scopeParams.push(...scope.params) }
   const base=status?[like,like,status,...scopeParams]:[like,like,...scopeParams]

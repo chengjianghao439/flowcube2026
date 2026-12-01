@@ -95,6 +95,18 @@ function mapProposal(row) {
   }
 }
 
+// 与 agent/src/policy.js 中 proposalStatus() 保持完全一致：
+// 旧版将 RECEIPT_NOT_FOUND / REQUEST_IN_PROGRESS / OPERATION_REQUEST_PENDING 误记为 failed
+// （且 error.kind !== 'receipt_failure'）的历史提案，语义上仍属于待核对的 result_unknown。
+const LEGACY_OR_RESULT_UNKNOWN_SQL = `(
+  p.status = 'result_unknown'
+  OR (
+    p.status = 'failed'
+    AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(p.error_json, '$.kind')), '') <> 'receipt_failure'
+    AND JSON_UNQUOTE(JSON_EXTRACT(p.error_json, '$.code')) IN ('RECEIPT_NOT_FOUND', 'REQUEST_IN_PROGRESS', 'OPERATION_REQUEST_PENDING')
+  )
+)`
+
 function createMysqlSessionStore(dbPool = pool) {
   return {
     async createSession({ userId, title = '新对话', activeContext = null }) {
@@ -113,7 +125,7 @@ function createMysqlSessionStore(dbPool = pool) {
         `SELECT s.*,
                 (SELECT COUNT(*) FROM ai_action_proposals p
                   WHERE p.session_id = s.id AND p.user_id = s.user_id
-                    AND p.status IN ('pending_confirm', 'result_unknown')) AS pending_proposals
+                    AND (p.status = 'pending_confirm' OR ${LEGACY_OR_RESULT_UNKNOWN_SQL})) AS pending_proposals
            FROM ai_sessions s
           WHERE s.id = ? AND s.user_id = ? AND s.deleted_at IS NULL
           LIMIT 1`,
@@ -136,7 +148,7 @@ function createMysqlSessionStore(dbPool = pool) {
         `SELECT s.*,
                 (SELECT COUNT(*) FROM ai_action_proposals p
                   WHERE p.session_id = s.id AND p.user_id = s.user_id
-                    AND p.status IN ('pending_confirm', 'result_unknown')) AS pending_proposals
+                    AND (p.status = 'pending_confirm' OR ${LEGACY_OR_RESULT_UNKNOWN_SQL})) AS pending_proposals
            FROM ai_sessions s
           WHERE s.user_id = ? AND s.deleted_at IS NULL${keywordClause}
           ORDER BY s.last_message_at DESC, s.created_at DESC
@@ -195,8 +207,9 @@ function createMysqlSessionStore(dbPool = pool) {
 
     async deleteSession(sessionId, userId) {
       const [inFlight] = await dbPool.query(
-        `SELECT id FROM ai_action_proposals
-          WHERE session_id = ? AND user_id = ? AND status IN ('confirmed', 'executing', 'result_unknown', 'verifying')
+        `SELECT p.id FROM ai_action_proposals p
+          WHERE p.session_id = ? AND p.user_id = ?
+            AND (p.status IN ('confirmed', 'executing', 'verifying') OR ${LEGACY_OR_RESULT_UNKNOWN_SQL})
           LIMIT 1`,
         [sessionId, Number(userId)],
       )
@@ -218,6 +231,7 @@ function createMysqlSessionStore(dbPool = pool) {
 
     async appendMessage(sessionId, userId, msg) {
       const conn = await dbPool.getConnection()
+      let committed = false
       try {
         await conn.beginTransaction()
         const [sessionRows] = await conn.query(
@@ -252,11 +266,15 @@ function createMysqlSessionStore(dbPool = pool) {
           `UPDATE ai_sessions SET last_message_at = NOW() WHERE id = ? AND user_id = ?`,
           [sessionId, Number(userId)],
         )
+        // 复用同一事务连接回读刚插入的消息，避免 commit 后向连接池二次借连接在满池时死等/报错且触发无效回滚
+        const [rows] = await conn.query(`SELECT * FROM ai_session_messages WHERE id = ?`, [ins.insertId])
         await conn.commit()
-        const [rows] = await dbPool.query(`SELECT * FROM ai_session_messages WHERE id = ?`, [ins.insertId])
+        committed = true
         return mapMessage(rows[0])
       } catch (err) {
-        await conn.rollback()
+        if (!committed) {
+          await conn.rollback()
+        }
         throw err
       } finally {
         conn.release()
@@ -500,4 +518,4 @@ function createMysqlSessionStore(dbPool = pool) {
   }
 }
 
-module.exports = { createMysqlSessionStore }
+module.exports = { createMysqlSessionStore, LEGACY_OR_RESULT_UNKNOWN_SQL }

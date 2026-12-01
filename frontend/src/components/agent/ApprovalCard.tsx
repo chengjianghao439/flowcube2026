@@ -223,7 +223,7 @@ export default function ApprovalCard({
               </>
             )}
 
-            {proposal.status === 'result_unknown' && (
+            {['executing', 'verifying', 'result_unknown'].includes(proposal.status) && (
               <button
                 type="button"
                 disabled={busy}

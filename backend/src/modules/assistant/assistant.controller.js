@@ -298,6 +298,7 @@ function createAssistantController(activeService = service, { loadTemplate = loa
     deleteSession: handle('DELETE', req => `/sessions/${encodeURIComponent(req.params.id)}`),
     chat: handle('POST', '/chat'),
     chatStream: handleStream('POST', '/chat'),
+    turn: handle('POST', req => `/sessions/${encodeURIComponent(req.params.id)}/turns`),
     turnStream: handleStream('POST', req => `/sessions/${encodeURIComponent(req.params.id)}/turns`),
     approveProposal: handle('POST', req => `/proposals/${encodeURIComponent(req.params.id)}/approve`),
     approveProposalStream: handleStream('POST', req => `/proposals/${encodeURIComponent(req.params.id)}/approve`),

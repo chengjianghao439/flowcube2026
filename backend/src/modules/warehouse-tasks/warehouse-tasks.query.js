@@ -288,12 +288,22 @@ async function findMyTaskSkuSummary(scopeWarehouseIds = null) {
   }))
 }
 
-async function getTaskStats(scopeWarehouseIds = null) {
+function narrowWarehouseScope(scopeWarehouseIds, requestedWarehouseId) {
+  if (requestedWarehouseId == null || requestedWarehouseId === '') return scopeWarehouseIds
+  const id = Number(requestedWarehouseId)
+  if (!Number.isSafeInteger(id) || id <= 0) return []
+  if (scopeWarehouseIds === null || scopeWarehouseIds === undefined) return [id]
+  if (Array.isArray(scopeWarehouseIds)) return scopeWarehouseIds.map(Number).includes(id) ? [id] : []
+  return []
+}
+
+async function getTaskStats(scopeWarehouseIds = null, warehouseId = null) {
   const counts = { picking: 0, sorting: 0, checking: 0, packing: 0, shipping: 0, done: 0, urgent: 0 }
+  const effectiveScope = narrowWarehouseScope(scopeWarehouseIds, warehouseId)
   const params = []
   let scopeSql = ''
-  if (Array.isArray(scopeWarehouseIds)) {
-    if (scopeWarehouseIds.length) { scopeSql = ' AND warehouse_id IN (?)'; params.push(scopeWarehouseIds) }
+  if (Array.isArray(effectiveScope)) {
+    if (effectiveScope.length) { scopeSql = ' AND warehouse_id IN (?)'; params.push(effectiveScope) }
     else scopeSql = ' AND 1=0'
   }
   const [rows] = await pool.query(`

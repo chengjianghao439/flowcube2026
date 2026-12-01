@@ -6,6 +6,16 @@ import { redactSensitiveValue } from './guards.js';
 
 const failure = (status, code, message, extra = {}) => Object.assign(new Error(message), { status, code, ...extra });
 
+const inProgressCodes = new Set(['REQUEST_IN_PROGRESS', 'OPERATION_REQUEST_PENDING']);
+
+export function proposalStatus(proposal) {
+  const code = proposal?.error?.code;
+  if (proposal?.status === 'failed' && proposal?.error?.kind !== 'receipt_failure' && (code === 'RECEIPT_NOT_FOUND' || inProgressCodes.has(code))) {
+    return 'result_unknown';
+  }
+  return proposal?.status;
+}
+
 export function sanitizeProposalForClient(proposal) {
   if (!proposal) return null;
   return {
@@ -14,13 +24,15 @@ export function sanitizeProposalForClient(proposal) {
     messageId: proposal.messageId ?? null,
     toolName: proposal.toolName,
     riskTier: proposal.riskTier,
-    status: proposal.status,
+    status: proposalStatus(proposal),
     revision: proposal.revision,
     preview: proposal.preview,
     expiresAt: proposal.expiresAt,
     result: proposal.result,
     verification: proposal.verification,
-    error: proposal.error,
+    error: proposal.status !== proposalStatus(proposal)
+      ? { code: proposal.error.code, message: '原操作结果待核对，请先查询原回执。' }
+      : proposal.error,
     exportable: Boolean(proposal.exportModel),
     createdAt: proposal.createdAt,
     updatedAt: proposal.updatedAt,
@@ -145,7 +157,7 @@ export async function approveProposal({ store, client, actor, proposalId, revisi
         proposal: sanitizeProposalForClient(proposal),
       });
     }
-    if (['result_unknown', 'executing', 'verifying'].includes(proposal.status)) {
+    if (['result_unknown', 'executing', 'verifying'].includes(proposalStatus(proposal))) {
       return { needsRecovery: true, proposal };
     }
     if (proposal.status === 'rejected' || proposal.status === 'failed') {
@@ -200,53 +212,24 @@ export async function approveProposal({ store, client, actor, proposalId, revisi
   }
 
   const activeProposal = gateOutcome.proposal;
+  let execResult;
   try {
-    const execResult = await tool.execute(client, activeProposal.args, activeProposal.requestKey, prepared);
-    await store.updateProposal(activeProposal.id, actor.id, { status: 'verifying', result: execResult });
-
-    let verification = { verified: true };
-    if (typeof tool.verify === 'function') {
-      try {
-        verification = await tool.verify(client, execResult, activeProposal.args, actor);
-      } catch (vErr) {
-        verification = { verified: false, warning: vErr?.message || '回查核验超时，请打开对应业务页面确认' };
-      }
-    }
-
-    const done = await store.updateProposal(activeProposal.id, actor.id, {
-      status: 'succeeded',
-      result: execResult,
-      verification,
-      error: null,
-    });
-
-    await store.recordToolAudit({
-      sessionId: done.sessionId,
-      proposalId: done.id,
-      userId: actor.id,
-      userName: actor.realName || actor.username,
-      toolName: tool.name,
-      riskTier: 'R2',
-      status: 'ok',
-      durationMs: Date.now() - started,
-      redactedArgs: redactSensitiveValue(activeProposal.args),
-    });
-
-    return { status: 'succeeded', proposal: done };
+    execResult = await tool.execute(client, activeProposal.args, activeProposal.requestKey, prepared);
   } catch (err) {
-    const isInProgressConflict = err?.status === 409 && ['REQUEST_IN_PROGRESS', 'OPERATION_REQUEST_PENDING'].includes(err?.code);
+    const isInProgressConflict = err?.status === 409 && inProgressCodes.has(err?.code);
     const isUnknown = err?.kind === 'unknown' || err?.status >= 500 || err?.status === 408 || err?.status === 429 || isInProgressConflict;
     const nextStatus = isUnknown ? 'result_unknown' : 'failed';
     const errorObj = {
-      kind: err?.kind || (isUnknown ? 'unknown' : 'business'),
+      kind: isUnknown ? 'unknown' : (err?.kind || 'business'),
       code: err?.code || (isUnknown ? 'RESULT_UNKNOWN' : 'EXECUTION_FAILED'),
       message: err?.message || '业务写入失败',
       data: err?.data ?? null,
     };
-    const updated = await store.updateProposal(activeProposal.id, actor.id, {
-      status: nextStatus,
-      error: errorObj,
+    const updated = await store.withProposalLock(activeProposal.id, actor.id, (latest, update) => {
+      if (['succeeded', 'failed'].includes(proposalStatus(latest))) return latest;
+      return update({ status: nextStatus, error: errorObj });
     });
+    if (updated.status === 'succeeded') return { status: 'succeeded', proposal: updated };
     await store.recordToolAudit({
       sessionId: updated.sessionId,
       proposalId: updated.id,
@@ -260,8 +243,44 @@ export async function approveProposal({ store, client, actor, proposalId, revisi
       errorCode: errorObj.code,
       errorMessage: errorObj.message,
     });
-    return { status: nextStatus, proposal: updated, error: errorObj };
+    return { status: updated.status, proposal: updated, error: updated.error };
   }
+
+  const verifying = await store.withProposalLock(activeProposal.id, actor.id, (latest, update) => {
+    if (latest.status === 'succeeded') return latest;
+    return update({ status: 'verifying', result: execResult });
+  });
+  if (verifying.status === 'succeeded') return { status: 'succeeded', proposal: verifying };
+
+  let verification = { verified: true };
+  if (typeof tool.verify === 'function') {
+    try {
+      verification = await tool.verify(client, execResult, activeProposal.args, actor, prepared);
+    } catch (vErr) {
+      verification = { verified: false, warning: vErr?.message || '回查核验超时，请打开对应业务页面确认' };
+    }
+  }
+
+  const done = await store.updateProposal(activeProposal.id, actor.id, {
+    status: 'succeeded',
+    result: execResult,
+    verification,
+    error: null,
+  });
+
+  await store.recordToolAudit({
+    sessionId: done.sessionId,
+    proposalId: done.id,
+    userId: actor.id,
+    userName: actor.realName || actor.username,
+    toolName: tool.name,
+    riskTier: 'R2',
+    status: 'ok',
+    durationMs: Date.now() - started,
+    redactedArgs: redactSensitiveValue(activeProposal.args),
+  });
+
+  return { status: 'succeeded', proposal: done };
 }
 
 /**
@@ -274,7 +293,12 @@ export async function recoverProposal({ store, client, actor, proposalId, regist
   if (!tool) throw failure(400, 'PROPOSAL_TOOL_UNAVAILABLE', `工具 ${proposal.toolName} 不可用`);
   const auth = checkToolAuthorization(actor, tool);
   if (!auth.allowed) throw failure(403, 'PERMISSION_DENIED', denialReply(actor, auth.missing));
-  if (proposal.status === 'succeeded') return { status: 'succeeded', proposal, recovered: true };
+  assertActorWarehouseSnapshot(actor, proposal.warehouseIdsSnapshot);
+  const status = proposalStatus(proposal);
+  if (['succeeded', 'failed'].includes(status)) return { status, proposal, recovered: true };
+  if (!['result_unknown', 'executing', 'verifying'].includes(status)) {
+    throw failure(409, 'PROPOSAL_NOT_SUBMITTED', '只有已提交的操作才能核对原结果');
+  }
   if (isActivelyInFlight(proposal)) {
     throw failure(409, 'PROPOSAL_IN_PROGRESS', '该操作仍在执行中，请稍候片刻后再核对结果', {
       proposal: sanitizeProposalForClient(proposal),
@@ -282,105 +306,84 @@ export async function recoverProposal({ store, client, actor, proposalId, regist
   }
 
   const action = proposal.idempotencyAction || resolveIdempotencyAction(tool, proposal.args);
+  let receipt;
+  let error;
   try {
-    const receipt = await client.requestStatus(proposal.requestKey, action);
-    if (receipt && receipt.status === 'success') {
-      const execResult = receipt.data ?? { id: receipt.resourceId };
-      let verification = { verified: true, recoveredFromReceipt: true };
-      if (typeof tool.verify === 'function') {
-        try {
-          verification = { ...(await tool.verify(client, execResult, proposal.args, actor)), recoveredFromReceipt: true };
-        } catch (vErr) {
-          verification = { verified: false, recoveredFromReceipt: true, warning: vErr?.message || '回查异常' };
-        }
-      }
-      const done = await store.updateProposal(proposal.id, actor.id, {
-        status: 'succeeded',
-        result: execResult,
-        verification,
-        error: null,
-      });
-      await store.recordToolAudit({
-        sessionId: done.sessionId,
-        proposalId: done.id,
-        userId: actor.id,
-        userName: actor.realName || actor.username,
-        toolName: tool.name,
-        riskTier: 'R2',
-        status: 'recovered',
-        durationMs: 0,
-      });
-      return { status: 'succeeded', proposal: done, recovered: true };
-    }
-    if (receipt && receipt.status === 'failed') {
-      // 仅当后端回执明确记录为 failed 时才落失败，落前加行锁二次复核，绝不覆盖刚刚并发成功的提案
-      const outcome = await store.withProposalLock(proposal.id, actor.id, async (latest, update) => {
-        if (latest.status === 'succeeded') {
-          return { status: 'succeeded', proposal: latest, recovered: true };
-        }
-        const failed = await update({
-          status: 'failed',
-          error: {
-            code: receipt.code || 'ORIGINAL_FAILED',
-            message: receipt.message || '经核对，原请求已明确失败未生效。如仍需办理，请告诉小满重新发起确认。',
-          },
-        });
-        return { status: 'failed', proposal: failed, recovered: true };
-      });
-      return outcome;
-    }
-
-    if (receipt && receipt.status === 'pending') {
-      const pendingError = {
-        code: 'RECEIPT_PENDING',
-        message: receipt.message || '原操作仍在处理中，请稍后再点击核对原结果，切勿重复提交。',
-      };
-      const kept = await store.withProposalLock(proposal.id, actor.id, async (latest, update) => {
-        if (latest.status === 'succeeded') return { status: 'succeeded', proposal: latest, recovered: true };
-        const updated = await update({ status: 'result_unknown', error: pendingError });
-        return { status: 'result_unknown', proposal: updated, recovered: false, error: pendingError };
-      });
-      return kept;
-    }
-
-    // not_found 或缺失回执不能证明未生效（例如网络抖动或非幂等入口）：保持 result_unknown 要求人工核对，严禁判 failed 引导重复建单
-    const unknownError = {
-      code: 'RECEIPT_NOT_FOUND',
-      message: '暂未查到原操作结果，无法确认是否已生效。请先打开对应业务页面核对单据状态，切勿直接重复提交。',
-    };
-    const kept = await store.withProposalLock(proposal.id, actor.id, async (latest, update) => {
-      if (latest.status === 'succeeded') return { status: 'succeeded', proposal: latest, recovered: true };
-      const updated = await update({ status: 'result_unknown', error: unknownError });
-      return { status: 'result_unknown', proposal: updated, recovered: false, error: unknownError };
-    });
-    return kept;
+    receipt = await client.requestStatus(proposal.requestKey, action);
   } catch (err) {
-    if (err?.kind === 'business') {
-      const failed = await store.updateProposal(proposal.id, actor.id, {
-        status: 'failed',
-        error: { code: err.code || 'ORIGINAL_FAILED', message: err.message },
-      });
-      return { status: 'failed', proposal: failed, recovered: true };
-    }
-    return {
-      status: 'result_unknown',
-      proposal,
-      error: { code: 'STILL_UNKNOWN', message: err?.message || '回执暂未就绪，请稍后再点击核对原结果' },
-    };
+    if (err?.kind === 'auth') throw err;
+    error = { code: 'RECEIPT_QUERY_FAILED', message: err?.message || '查询原回执未完成，请稍后核对。' };
   }
+
+  let patch;
+  if (receipt?.status === 'success') {
+    const result = receipt.data ?? { id: receipt.resourceId };
+    let verification = { recoveredFromReceipt: true, verified: true };
+    if (typeof tool.verify === 'function') {
+      try {
+        verification = { ...(await tool.verify(client, result, proposal.args, actor, proposal)), recoveredFromReceipt: true };
+      } catch (err) {
+        verification = { recoveredFromReceipt: true, verified: false, warning: err?.message || '回查异常' };
+      }
+    }
+    patch = { status: 'succeeded', result, verification, error: null };
+  } else if (receipt?.status === 'failed') {
+    patch = { status: 'failed', error: { kind: 'receipt_failure', code: receipt.code || 'ORIGINAL_FAILED', message: receipt.message || '原请求已确认失败' } };
+  } else {
+    error ??= receipt?.status === 'pending'
+      ? { code: 'RECEIPT_PENDING', message: receipt.message || '原操作仍在处理中，请稍后核对。' }
+      : { code: 'RECEIPT_NOT_FOUND', message: '暂未查到原操作结果，请先核对原单据，切勿重复提交。' };
+    patch = { status: 'result_unknown', error };
+  }
+  // HTTP 查询在锁外完成。迟到的结果不能覆盖其他查询已经证实的终态。
+  let recordedSuccess = false;
+  const outcome = await store.withProposalLock(proposal.id, actor.id, async (latest, update) => {
+    const current = proposalStatus(latest);
+    if (['succeeded', 'failed'].includes(current)) {
+      return { status: current, proposal: latest, recovered: true };
+    }
+    const updated = await update(patch);
+    recordedSuccess = updated.status === 'succeeded';
+    return { status: updated.status, proposal: updated, recovered: updated.status !== 'result_unknown', error: updated.error };
+  });
+  if (recordedSuccess) {
+    await store.recordToolAudit({
+      sessionId: proposal.sessionId, proposalId: proposal.id, userId: actor.id,
+      userName: actor.realName || actor.username, toolName: tool.name,
+      riskTier: 'R2', status: 'recovered', durationMs: 0,
+    });
+  }
+  return outcome;
 }
 
 export async function rejectProposal({ store, actor, proposalId, reason = '' }) {
-  return store.withProposalLock(proposalId, actor.id, async (proposal, update) => {
-    if (['succeeded', 'executing', 'verifying', 'result_unknown'].includes(proposal.status)) {
+  let newlyRejected = null;
+  const result = await store.withProposalLock(proposalId, actor.id, async (proposal, update) => {
+    if (['succeeded', 'executing', 'verifying', 'result_unknown'].includes(proposalStatus(proposal))) {
       throw failure(409, 'PROPOSAL_CANNOT_REJECT', '该操作已提交或正在核验结果，不能取消');
     }
     if (proposal.status === 'rejected') return proposal;
-    return update({
+    newlyRejected = await update({
       status: 'rejected',
       error: reason ? { code: 'USER_REJECTED', message: String(reason).slice(0, 300) } : null,
     });
+    return newlyRejected;
   });
+  if (newlyRejected && typeof store.recordToolAudit === 'function') {
+    await store.recordToolAudit({
+      sessionId: newlyRejected.sessionId,
+      proposalId: newlyRejected.id,
+      userId: actor.id,
+      userName: actor.realName || actor.username,
+      toolName: newlyRejected.toolName,
+      riskTier: newlyRejected.riskTier || 'R2',
+      status: 'rejected',
+      durationMs: 0,
+      errorCode: 'USER_REJECTED',
+      errorMessage: reason ? String(reason).slice(0, 300) : '员工取消待确认操作',
+    });
+  }
+  return result;
 }
 
 /**

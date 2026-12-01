@@ -1,5 +1,6 @@
 // 内存版会话与提案存储（供单测、集成测试与独立无库模式使用；生产由 backend 注入 MySQL Store）。
 import { randomUUID } from 'node:crypto';
+import { proposalStatus } from './policy.js';
 
 const failure = (status, code, message) => Object.assign(new Error(message), { status, code });
 
@@ -42,7 +43,7 @@ export function createMemorySessionStore() {
       if (!s || s.deletedAt || s.userId !== Number(userId)) return null;
       let pendingProposals = 0;
       for (const p of proposals.values()) {
-        if (p.sessionId === s.id && p.userId === s.userId && ['pending_confirm', 'result_unknown'].includes(p.status)) {
+        if (p.sessionId === s.id && p.userId === s.userId && ['pending_confirm', 'result_unknown'].includes(proposalStatus(p))) {
           pendingProposals++;
         }
       }
@@ -80,7 +81,7 @@ export function createMemorySessionStore() {
       const s = sessions.get(sessionId);
       if (!s || s.deletedAt || s.userId !== Number(userId)) throw failure(404, 'SESSION_NOT_FOUND', '会话不存在');
       for (const p of proposals.values()) {
-        if (p.sessionId === sessionId && p.userId === Number(userId) && ['confirmed', 'executing', 'result_unknown', 'verifying'].includes(p.status)) {
+        if (p.sessionId === sessionId && p.userId === Number(userId) && ['confirmed', 'executing', 'result_unknown', 'verifying'].includes(proposalStatus(p))) {
           throw failure(409, 'SESSION_PROPOSAL_IN_FLIGHT', '该会话仍有正在执行或结果待核的业务操作，暂不可删除');
         }
       }

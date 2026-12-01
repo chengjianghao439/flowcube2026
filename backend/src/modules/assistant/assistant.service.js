@@ -12,6 +12,11 @@ function loadRuntimeModule() {
   return import(pathToFileURL(existsSync(sourceRuntime) ? sourceRuntime : packagedRuntime).href)
 }
 
+function resolveCompanyId(req) {
+  const raw = Number(req?.headers?.['x-company-id'])
+  return Number.isInteger(raw) && raw > 0 ? raw : 1
+}
+
 function currentActor(req) {
   const user = req.user
   if (!Number.isSafeInteger(Number(user?.userId)) || Number(user.userId) <= 0 || !user.username
@@ -25,6 +30,7 @@ function currentActor(req) {
     realName: user.realName,
     roleId: Number(user.roleId),
     roleName: user.roleName,
+    companyId: resolveCompanyId(req),
     permissions: [...user.permissions],
     warehouseIds: user.warehouseIds === null ? null : user.warehouseIds.map(Number),
     unrestrictedWarehouseScope: user.warehouseIds === null,
@@ -61,6 +67,7 @@ function createAssistantService({ loadRuntime = loadRuntimeModule, storeFactory 
         if (!token) throw new AppError('请先登录极序 Flow', 401, 'AUTH_TOKEN_MISSING')
         const client = new module.FlowClient(`http://127.0.0.1:${port}`, token, {
           clientId: req.headers['x-client-id'],
+          companyId: actor.companyId,
         })
         return await active.dispatch({
           method,

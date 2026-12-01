@@ -4,71 +4,12 @@ import { registry } from './tools.js';
 import { createMemorySessionStore } from './store.js';
 import { isModelConfigured, streamModelCompletion, callFastModel } from './llm.js';
 import { runAgentLoop, loadAllMessagesSince } from './loop.js';
-import { approveProposal, rejectProposal, recoverProposal, sanitizeProposalForClient } from './policy.js';
-import { checkToolAuthorization, denialReply, isWarehouseInActorScope } from './perms.js';
+import { approveProposal, rejectProposal, recoverProposal } from './policy.js';
+import { evaluateProposalLiveAccess, sanitizeProposalWithLiveAccess, sanitizeSessionForLiveAccess } from './access.js';
 export { FlowClient, FlowError } from './flow.js';
 
 const failure = (status, code, message) => Object.assign(new Error(message), { status, code });
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-function evaluateProposalLiveAccess(actor, proposal, toolRegistry) {
-  const tool = toolRegistry.get(proposal?.toolName);
-  if (!tool) {
-    return { allowed: false, code: 'PROPOSAL_TOOL_UNAVAILABLE', message: `工具 ${proposal?.toolName || ''} 不可用` };
-  }
-  const auth = checkToolAuthorization(actor, tool);
-  if (!auth.allowed) {
-    return { allowed: false, code: 'PERMISSION_DENIED', message: denialReply(actor, auth.missing) };
-  }
-  for (const wid of proposal?.warehouseIdsSnapshot || []) {
-    if (!isWarehouseInActorScope(actor, wid)) {
-      return {
-        allowed: false,
-        code: 'WAREHOUSE_SCOPE_DENIED',
-        message: `目标仓库（#${wid}）已超出当前账号授权仓库范围`,
-      };
-    }
-  }
-  return { allowed: true };
-}
-
-function sanitizeProposalWithLiveAccess(actor, proposal, toolRegistry) {
-  const access = evaluateProposalLiveAccess(actor, proposal, toolRegistry);
-  if (access.allowed) return sanitizeProposalForClient(proposal);
-  const base = sanitizeProposalForClient(proposal);
-  return {
-    ...base,
-    preview: {
-      title: '历史操作记录（当前无权查看业务明细）',
-      summaryFields: [],
-      table: null,
-      alerts: [{
-        severity: 'warning',
-        title: '业务权限或仓库范围已变更',
-        detail: access.message,
-      }],
-    },
-    result: null,
-    verification: null,
-    exportable: false,
-    redacted: true,
-  };
-}
-
-function sanitizeMessagesWithLiveAccess(actor, messages, toolRegistry) {
-  return (messages || []).map(msg => {
-    if (msg?.role === 'tool' && msg.toolName) {
-      const tool = toolRegistry.get(msg.toolName);
-      if (tool && !checkToolAuthorization(actor, tool).allowed) {
-        return {
-          ...msg,
-          content: JSON.stringify({ redacted: true, reason: '当前账号已无该业务查看权限' }),
-        };
-      }
-    }
-    return msg;
-  });
-}
 
 export function buildHealth() {
   return {
@@ -127,6 +68,7 @@ export function createAgentRuntime({
                 status: 'rejected_by_new_input',
                 note: '员工未直接确认该提案，而是发出了新的指令或修改意见，请结合下一条用户消息重新规划。',
               }),
+              metadata: { proposalId: p.id, toolName: p.toolName, warehouseIds: p.warehouseIdsSnapshot || [] },
             });
           }
         }
@@ -170,6 +112,7 @@ export function createAgentRuntime({
         toolCallId: proposal.toolCallId,
         toolName: proposal.toolName,
         content: JSON.stringify(outcomePayload),
+        metadata: { proposalId: proposal.id, toolName: proposal.toolName, warehouseIds: proposal.warehouseIdsSnapshot || [] },
       });
     }
     // 同批次仍有其他待确认提案时，先等待全部确认/取消后再统一唤醒续跑
@@ -257,10 +200,17 @@ export function createAgentRuntime({
             loadAllMessagesSince(store, sid, actor.id, 0),
             store.listSessionProposals(sid, actor.id),
           ]);
-          return {
+          const liveView = sanitizeSessionForLiveAccess({
+            actor,
             session,
-            messages: sanitizeMessagesWithLiveAccess(actor, messages, toolRegistry),
-            proposals: proposals.map(p => sanitizeProposalWithLiveAccess(actor, p, toolRegistry)),
+            messages,
+            proposals,
+            toolRegistry,
+          });
+          return {
+            session: liveView.session,
+            messages: liveView.messages,
+            proposals: liveView.proposals,
           };
         }
         if (method === 'PATCH' && sub === 'title') {
@@ -304,7 +254,7 @@ export function createAgentRuntime({
             revision: item?.revision,
             registry: toolRegistry,
           });
-          const card = sanitizeProposalForClient(outcome.proposal);
+          const card = sanitizeProposalWithLiveAccess(actor, outcome.proposal, toolRegistry);
           emit('proposal_updated', { proposal: card, status: outcome.status });
           results.push({ status: outcome.status, proposal: card, error: outcome.error || null });
           if (outcome.status === 'succeeded' || outcome.status === 'failed') {
@@ -319,6 +269,11 @@ export function createAgentRuntime({
                 toolCallId: outcome.proposal.toolCallId,
                 toolName: outcome.proposal.toolName,
                 content: JSON.stringify(payload),
+                metadata: {
+                  proposalId: outcome.proposal.id,
+                  toolName: outcome.proposal.toolName,
+                  warehouseIds: outcome.proposal.warehouseIdsSnapshot || [],
+                },
               });
             }
           }
@@ -383,7 +338,7 @@ export function createAgentRuntime({
             revision: body?.revision,
             registry: toolRegistry,
           });
-          const card = sanitizeProposalForClient(outcome.proposal);
+          const card = sanitizeProposalWithLiveAccess(actor, outcome.proposal, toolRegistry);
           emit('proposal_updated', { proposal: card, status: outcome.status });
 
           if (outcome.status === 'refreshed' || outcome.status === 'result_unknown') {
@@ -415,7 +370,7 @@ export function createAgentRuntime({
 
         if (method === 'POST' && action === 'reject') {
           const rejected = await rejectProposal({ store, actor, proposalId: pid, reason: body?.reason || '' });
-          const card = sanitizeProposalForClient(rejected);
+          const card = sanitizeProposalWithLiveAccess(actor, rejected, toolRegistry);
           emit('proposal_updated', { proposal: card, status: 'rejected' });
           let continued = null;
           if (body?.resume !== false && rejected.toolCallId && isModelConfigured()) {
@@ -438,7 +393,7 @@ export function createAgentRuntime({
 
         if (method === 'POST' && action === 'recover') {
           const outcome = await recoverProposal({ store, client, actor, proposalId: pid, registry: toolRegistry });
-          const card = sanitizeProposalForClient(outcome.proposal);
+          const card = sanitizeProposalWithLiveAccess(actor, outcome.proposal, toolRegistry);
           emit('proposal_updated', { proposal: card, status: outcome.status });
           return { status: outcome.status, proposal: card, recovered: outcome.recovered, error: outcome.error || null };
         }

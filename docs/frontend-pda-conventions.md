@@ -1,5 +1,7 @@
 # 前端与 PDA 约定
 
+小满确认卡在执行中、回查验证中和结果待核对时均提供“核对原执行结果”。重新打开会话后仍可沿原提案查询。在途保护期内提示稍后再查，旧版误记失败的待核对卡片显示更正后的状态和提示。
+
 ## 2026-12-01 PDA 全链路交互、会话与原生层加固
 
 - **布局、安全区与导航返回**：`PdaLayout.tsx` 主容器改为 `overflow-x-clip`（修复全站 `PdaHeader`/`PdaBottomBar` `sticky` 失效），移除浏览器 `popstate` 强制回推占位历史以恢复 PDA 内部页正常返回；`PdaBottomBar` 与 `PdaDialog`、`login.tsx` 补齐 `env(safe-area-inset-bottom)` 安全区；`PdaHardwareBack` 先派发可取消 `pda:hardware-back` 事件，由打开中的 `PdaDialog` 与 `CameraOverlay` 优先消费。工作台（`pages/pda/index.tsx`）新增「换班/退出」二次确认弹窗入口。
@@ -1566,3 +1568,9 @@ Android 在打开安装界面前核对下载包哈希（清单提供时）、包
 - **作业页与小数精度**：`/pda/check` 与 `/pda/pack` 路由参数回到空时同步重置本地任务状态；`/pda/ship` 补齐底部确认出库操作栏；`/pda/stockcheck` 拒绝已锁定库存条码并拦截负值/超账面值/非整数；`/pda/sale-return-receive` 质检阶段展示实收与待质检双进度；`/pda/receive`、`/pda/split`、`/pda/inbound`、`/pda/transfer`、`/pda/transfer-out` 统一 `roundQuantity` / `formatQty` 精度与输入校验；`/pda/task` 与 `/pda/bind` 补齐并发扫码锁与繁忙态。
 - **后端 PDA 仓库范围与 APK 校验**：为 PDA 消费的只读接口与双端写接口（`warehouse-tasks`、`transfer`、`locations`、`return-tasks`、`sorting-bins`、`packages`、`inventory`、`inbound-tasks`、`stockcheck`、`scan-logs`、`print-jobs` 全读/写入口）挂载 `pdaSessionOptional()` 并按用户范围与设备绑定仓库求交集（纯桌面端保留原用户范围）；调拨 `scanOut`/`scanIn` 分别按源仓/目标仓校验用户范围；调拨与盘点草稿创建入口接入事务幂等回执（`transfer.create` / `stockcheck.create`）；复核完成在校验仓库范围后先返回已授权成功回执再执行后续退回/改单挂起闸门；库位按码查询在 SQL 内先按有效范围筛选再兜底跨仓 403；移库校验设备仓与启用状态；`pda.apk.service` 改为流式异步 SHA-256 有界缓存并按 Express `trust proxy` 解析主机。
 - **Android 原生层**：`PdaScanBridgePlugin` 对广播注册、模式租约与生命周期方法加锁同步（保留真机验证过的 `RECEIVER_NOT_EXPORTED`）；`PdaAppUpdatePlugin` 增加单飞下载锁、关闭后防拒收与活动 APK 清理保护；`SecureStoragePlugin` 同步密钥生成并校验 GCM IV 与密文长度；补齐 Android 12+ `data_extraction_rules.xml` 排除敏感 `SharedPreferences`，并将 `capacitor.config.json` 对齐 `allowMixedContent: false`。自动化单测、契约守卫与构建已验证，真机扫码/安装授权/覆盖安装仍须发版前在 PDA 真机核对。
+
+### 2026-12-02 复核前端与 PDA 补齐（F07 / F11 / F14 / F15）
+
+- **小满多账套与续聊回退**：`frontend/src/api/assistant.ts` 的流式接口携带当前 `X-Company-Id`，遇 401/404 或无流式能力时统一回退到已注册的 `POST /assistant/sessions/:id/turns` 走 Axios 令牌续期与账套头（回归 `frontend/src/api/assistant.test.ts`）。
+- **打包待核规则单一来源**：抽取 `frontend/src/lib/pdaPackRecovery.ts` 由 `/pda/pack` 与 `/pda/pending-requests` 共用，对未验归属、缺箱号/任务号、`.none` 占位后缀以及动作后缀任务号与元数据 `taskId` 冲突的历史记录一律阻断自动清成功并保留人工核对（回归 `frontend/src/pages/pda/pending-requests.test.tsx`）。
+- **Sentry 启动隔离**：`frontend/src/main.tsx` 先完成 `initializeWorkspaceHistoryGuard()` 与业务根节点挂载，再异步非阻塞初始化可选 `@sentry/react`；分包加载失败或 `Sentry.init` 抛错时降级回已认证的常规错误上报，不阻断 ERP/PDA 启动（回归 `frontend/src/main.sentry-resilience.test.tsx`）。

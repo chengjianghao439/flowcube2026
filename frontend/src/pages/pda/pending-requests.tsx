@@ -33,6 +33,7 @@ import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { getOperationRequestStatusApi, type OperationRequestStatus } from '@/api/operation-requests'
 import { getDeviceBindingGeneration } from '@/lib/pdaDeviceBinding'
 import { matchingCompactTerminal } from '@/lib/criticalTerminalStorage'
+import { resolvePackPendingSpec } from '@/lib/pdaPackRecovery'
 import { criticalTerminalKey } from '@/lib/pendingRequestStorage'
 import { splitEndpoint } from '@/lib/pdaSplitRecovery'
 import { formatDisplayDateTime } from '@/lib/dateTime'
@@ -87,14 +88,6 @@ function resolveTargetRoute(record: PendingRequestRecord): string | null {
   return null
 }
 
-const PACKAGE_SCOPED_BASES = new Set([
-  'package.add',
-  'package.remove-item',
-  'package.void',
-  'package.finish',
-  'package.print-label',
-])
-
 function legacyBaseAction(action: string): string | null {
   if (/^warehouse\.pick-scan\.\d+$/.test(action)) return 'scan-log.pick'
   if (/^warehouse\.ready\.\d+$/.test(action)) return 'warehouse.ready-to-ship'
@@ -124,22 +117,10 @@ export function resolveQuerySpec(record: PendingRequestRecord): {
     return { queryAction: record.action.replace(/\.\d+$/, `.${id}`) }
   }
 
-  const base = record.requestAction || legacyBaseAction(record.action) || record.action
-  if (PACKAGE_SCOPED_BASES.has(base)) {
-    const pkgId = Number(record.metadata?.packageId ?? 0)
-    if (!record.unverifiedOwner && Number.isInteger(pkgId) && pkgId > 0) {
-      return { queryAction: `${base}.${pkgId}`, expectedPackageId: pkgId }
-    }
-    return { queryAction: '', blockedMessage: '该历史打包记录缺少箱号定位，无法自动确认归属，请前往原打包页人工核对' }
-  }
+  const packSpec = resolvePackPendingSpec(record)
+  if (packSpec) return packSpec
 
-  if (base === 'warehouse.pack-done') {
-    const tid = Number(record.metadata?.taskId ?? 0)
-    if (!record.unverifiedOwner && Number.isInteger(tid) && tid > 0) {
-      return { queryAction: `warehouse.pack-done.${tid}`, expectedTaskId: tid }
-    }
-    return { queryAction: '', blockedMessage: '该历史打包完成记录缺少任务定位，无法自动确认归属，请前往原打包页人工核对' }
-  }
+  const base = record.requestAction || legacyBaseAction(record.action) || record.action
 
   if (/^return\.(?:receive|check|putaway)\.\d+$/.test(record.action)) {
     return { queryAction: record.action }
@@ -166,8 +147,7 @@ function assertExtraReceiptBinding(
         throw new Error('打印任务与原箱子不一致，请保留记录并核对')
       }
     }
-  }
-  if (spec.expectedTaskId != null && status.resourceId != null && Number(status.resourceId) !== spec.expectedTaskId) {
+  } else if (spec.expectedTaskId != null && status.resourceId != null && Number(status.resourceId) !== spec.expectedTaskId) {
     throw new Error('返回结果与原任务不一致，请保留记录并核对')
   }
 }

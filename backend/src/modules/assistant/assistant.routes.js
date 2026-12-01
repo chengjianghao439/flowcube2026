@@ -38,6 +38,7 @@ router.post('/sessions', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.crea
 router.get('/sessions/:id', ctrl.sessionDetail)
 router.patch('/sessions/:id/title', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.renameSession)
 router.delete('/sessions/:id', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.deleteSession)
+router.post('/sessions/:id/turns', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.turn)
 router.post('/sessions/:id/turns/stream', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.turnStream)
 
 router.post('/chat', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.chat)
