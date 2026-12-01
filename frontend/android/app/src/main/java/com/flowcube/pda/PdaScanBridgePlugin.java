@@ -74,7 +74,11 @@ public class PdaScanBridgePlugin extends Plugin {
     }
 
     @Override protected void handleOnResume() {
-        if (enabled && !startReceiving()) enabled = false;
+        // 切回前台时若广播服务瞬时未就绪，保留 enabled 意图供下次恢复重试；
+        // getStatus() 以 enabled && receiverRegistered 如实反映当前是否在线。
+        if (enabled && !startReceiving()) {
+            Log.w(TAG, "恢复前台时暂未能重启广播扫码，将在下次恢复时重试");
+        }
     }
 
     @PluginMethod public void getStatus(PluginCall call) {

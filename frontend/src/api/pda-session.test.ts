@@ -73,15 +73,28 @@ test('主动取消当前心跳保留仍有效的设备票据', async () => {
   expect(getDeviceSession()?.token).toBe('A-device')
 })
 
-test('当前心跳正常失败仍清理旧票据，后续凭据换票可恢复', async () => {
+test('当前心跳遇到 403 拒绝时清理旧票据，后续凭据换票可恢复', async () => {
   transport = async config => {
-    if (config.url === '/pda/sessions/renew') throw new AxiosError('offline', 'ECONNABORTED', config)
+    if (config.url === '/pda/sessions/renew') {
+      throw new AxiosError('revoked', 'ERR_BAD_REQUEST', config, undefined, {
+        ...ok(config, ''), status: 403, data: { code: 'PDA_SESSION_REQUIRED' },
+      })
+    }
     return ok(config, 'recovered-device')
   }
   expect(await renewDeviceSession()).toBeNull()
   expect(getDeviceSession()).toBeNull()
   expect((await ensureDeviceSession())?.token).toBe('recovered-device')
   expect(getDeviceSession()?.token).toBe('recovered-device')
+})
+
+test('当前心跳遇到瞬时网络超时保留仍有效的设备票据', async () => {
+  transport = async config => {
+    if (config.url === '/pda/sessions/renew') throw new AxiosError('offline', 'ECONNABORTED', config)
+    return ok(config, 'recovered-device')
+  }
+  expect(await renewDeviceSession()).toBeNull()
+  expect(getDeviceSession()?.token).toBe('A-device')
 })
 
 test('当前心跳成功保存续期票据', async () => {

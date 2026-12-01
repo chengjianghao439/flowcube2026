@@ -3,8 +3,10 @@ import { useNavigate } from 'react-router-dom'
 import { usePendingRequests } from '@/hooks/usePendingRequests'
 import { usePdaSplitRecovery } from '@/hooks/usePdaSplitRecovery'
 import PdaHeader from '@/components/pda/PdaHeader'
+import PdaFlash from '@/components/pda/PdaFlash'
 import { Button } from '@/components/ui/button'
 import KeepAliveSection from '@/components/shared/KeepAliveSection'
+import { usePdaFeedback } from '@/hooks/usePdaFeedback'
 import PdaFillPage from './fill'
 import PdaSplitPage from './split'
 type Action = 'fill' | 'repack' | 'split'
@@ -16,6 +18,7 @@ const choices: { action: Action; label: string; hint: string }[] = [
 ]
 export default function PdaPlasticBoxPage() {
   const navigate = useNavigate()
+  const { flash, warn } = usePdaFeedback()
   const [selected, setSelected] = useState<Action | null>(null)
   const [states, setStates] = useState<Partial<Record<Action, WorkState>>>({})
   const splitRecovery = usePdaSplitRecovery({ active: false })
@@ -35,7 +38,18 @@ export default function PdaPlasticBoxPage() {
   const hasUnsubmittedInput = choices.some(c => states[c.action]?.hasInput && !states[c.action]?.pending)
   return <div>
     <KeepAliveSection active={selected === null}>
-      <PdaHeader title="塑料盒作业" subtitle="选择本次动作，分别按原条码和数量规则执行" onBack={() => { if (!hasUnsubmittedInput) navigate('/pda') }} />
+      <PdaHeader
+        title="塑料盒作业"
+        subtitle="选择本次动作，分别按原条码和数量规则执行"
+        onBack={() => {
+          if (hasUnsubmittedInput) {
+            warn('还有未提交的输入，请先进入原动作完成或取消后再返回工作台')
+            return
+          }
+          navigate('/pda')
+        }}
+      />
+      <PdaFlash flash={flash} />
       <div className="mx-auto max-w-md space-y-4 p-4">
         {hasDraft && <p className="rounded border border-warning/30 bg-warning/10 p-3 text-sm text-warning-ink">原动作的输入和待确认记录已保留，请点原动作继续；有结果待确认时先核对原提交，再切换其他塑料盒动作。{hasUnsubmittedInput ? '返回工作台前请先完成或取消尚未提交的输入。' : '原请求已保存，可返回工作台进行其他仓库作业，再从原动作继续核对。'}</p>}
         {choices.map(c => <Button size="lg" key={c.action} variant="outline" className="px-3 h-auto w-full flex-col items-start whitespace-normal py-4 text-left" disabled={pendingActions.size > 0 && !pendingActions.has(c.action)} onClick={() => setSelected(c.action)}>

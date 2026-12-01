@@ -309,8 +309,10 @@ export default function PdaTaskPage() {
         if (item.allowDecimalQty === false && !Number.isSafeInteger(addQty)) { err('原出货任务要求整数数量，请核对库存条码'); return 'rejected' }
         pickedName = item.productName || b
         pickedQty = addQty
-        const scanResult = await pickAction.run((requestKey) =>
-          submitScan<PickScanResult>({ taskId, itemId: item.id, containerId: c.containerId, barcode: b, productId: c.productId, qty: addQty, scanMode: addQty > 1 ? '整件' : '散件', locationCode: c.locationCode ?? undefined }, requestKey),
+        const scanResult = await pickAction.run((requestKey, config) =>
+          config
+            ? submitScan<PickScanResult>({ taskId, itemId: item.id, containerId: c.containerId, barcode: b, productId: c.productId, qty: addQty, scanMode: addQty > 1 ? '整件' : '散件', locationCode: c.locationCode ?? undefined }, requestKey, config)
+            : submitScan<PickScanResult>({ taskId, itemId: item.id, containerId: c.containerId, barcode: b, productId: c.productId, qty: addQty, scanMode: addQty > 1 ? '整件' : '散件', locationCode: c.locationCode ?? undefined }, requestKey),
         )
         if (scanResult.kind === 'pending') {
           setPendingScan({ requestKey: scanResult.requestKey, action: 'pick' })
@@ -329,8 +331,10 @@ export default function PdaTaskPage() {
         if (sourceItem?.allowDecimalQty === false && !Number.isSafeInteger(addQty)) { err('原出货任务要求整数数量，请核对库存条码'); return 'rejected' }
         pickedName = match.productName || b
         pickedQty = addQty
-        const scanResult = await pickAction.run((requestKey) =>
-          submitScan<PickScanResult>({ taskId, itemId: match.id, containerId: container.containerId, barcode: b, productId: match.productId, qty: addQty, scanMode: addQty > 1 ? '整件' : '散件', locationCode: container.locationCode ?? undefined }, requestKey),
+        const scanResult = await pickAction.run((requestKey, config) =>
+          config
+            ? submitScan<PickScanResult>({ taskId, itemId: match.id, containerId: container.containerId, barcode: b, productId: match.productId, qty: addQty, scanMode: addQty > 1 ? '整件' : '散件', locationCode: container.locationCode ?? undefined }, requestKey, config)
+            : submitScan<PickScanResult>({ taskId, itemId: match.id, containerId: container.containerId, barcode: b, productId: match.productId, qty: addQty, scanMode: addQty > 1 ? '整件' : '散件', locationCode: container.locationCode ?? undefined }, requestKey),
         )
         if (scanResult.kind === 'pending') {
           setPendingScan({ requestKey: scanResult.requestKey, action: 'pick' })
@@ -353,8 +357,8 @@ export default function PdaTaskPage() {
       if (refetchResult.status === 'success') {
         const fresh = refetchResult.data?.items ?? []
         if (fresh.length > 0 && fresh.every(i => i.remaining <= 0)) {
-          const readyResult = await readyAction.run((requestKey) =>
-            readyToShipApi(taskId, requestKey).then(result => result ?? { taskId }),
+          const readyResult = await readyAction.run((requestKey, config) =>
+            (config ? readyToShipApi(taskId, requestKey, config) : readyToShipApi(taskId, requestKey)).then(result => result ?? { taskId }),
           )
           if (readyResult.kind === 'pending') {
             setPendingScan({ requestKey: readyResult.requestKey, action: 'ready' })

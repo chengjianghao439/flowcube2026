@@ -19,6 +19,11 @@ export default function PdaHardwareBack() {
 
     void CapacitorApp.addListener('backButton', async ({ canGoBack }) => {
       if (disposed) return
+      // 先广播给当前打开的弹窗/扫码全屏层拦截，若被消费则不触发页面回退
+      const backEvent = new CustomEvent('pda:hardware-back', { cancelable: true })
+      window.dispatchEvent(backEvent)
+      if (backEvent.defaultPrevented) return
+
       const path = routeRef.current
       if (path === '/pda' || path === '/pda/' || path === '/pda/login') {
         await CapacitorApp.minimizeApp()

@@ -62,7 +62,7 @@ afterEach(async () => {
 
 test('任务已经待复核仍不能凭业务进度确认原请求，原键pending时保留未知', async () => {
   await mount(); await scan('P1'); await scan('A01')
-  expect(api.sort).toHaveBeenCalledWith(42, [{ itemId: 9, sortedQty: 1 }], expect.any(String))
+  expect(api.sort).toHaveBeenCalledWith(42, [{ itemId: 9, sortedQty: 1 }], expect.any(String), expect.objectContaining({ automaticReplay: false }))
   expect(api.task).not.toHaveBeenCalled()
   expect(button('去复核')).toBeUndefined()
   expect(host.textContent).toContain('待确认')

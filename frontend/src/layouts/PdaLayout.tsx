@@ -11,7 +11,7 @@
  */
 import { useEffect } from 'react'
 import { Capacitor } from '@capacitor/core'
-import { Outlet, useLocation, useNavigate } from 'react-router-dom'
+import { Outlet, useNavigate } from 'react-router-dom'
 import { AppToast } from '@/components/shared/AppToast'
 import { usePdaUpdate } from '@/hooks/usePdaUpdate'
 import PdaUpdateDialog from '@/components/pda/PdaUpdateDialog'
@@ -20,7 +20,6 @@ import PdaErrorBoundary from '@/components/pda/PdaErrorBoundary'
 import { getHashRouterWindowLocation } from '@/router/hashLocation'
 
 export default function PdaLayout() {
-  const location = useLocation()
   const navigate  = useNavigate()
   const { newVersion, dismiss, checkUpdate } = usePdaUpdate()
 
@@ -40,23 +39,20 @@ export default function PdaLayout() {
     ].join(', ')
   }, [])
 
-  // ── 路由锁定（返回键不跳出 PDA）──────────────────────────────────────
+  // ── 路由锁定（返回键不跳出 PDA，同时保留 PDA 内部页正常返回）───────────
   useEffect(() => {
     if (Capacitor.isNativePlatform()) return
-    window.history.pushState(null, '', window.location.href)
 
     const handleBack = () => {
       const target = getHashRouterWindowLocation()
       if (!target.pathname.startsWith('/pda')) {
         navigate('/pda', { replace: true })
-      } else {
-        window.history.pushState(null, '', window.location.href)
       }
     }
 
     window.addEventListener('popstate', handleBack)
     return () => window.removeEventListener('popstate', handleBack)
-  }, [location.pathname, navigate])
+  }, [navigate])
 
   useEffect(() => {
     const onManualCheck = () => { void checkUpdate({ manual: true }) }
@@ -69,11 +65,11 @@ export default function PdaLayout() {
       {/*
         pda-root：
         - min-h-[100dvh]  保持至少一屏高，内容超出时允许整页下滑
-        - overflow-y-auto  避免工作台 / 列表页被外层容器裁掉
+        - overflow-x-clip 防止横向滚动条，同时不破坏内部 sticky Header/BottomBar
         - touch-action: manipulation 加快点击响应，消除 300ms 延迟
       */}
       <main
-        className="pda-root flex min-h-[100dvh] flex-col overflow-x-hidden overflow-y-auto bg-background text-foreground antialiased"
+        className="pda-root flex min-h-[100dvh] flex-col overflow-x-clip bg-background text-foreground antialiased"
         style={{
           WebkitTapHighlightColor: 'transparent',
           touchAction: 'manipulation',

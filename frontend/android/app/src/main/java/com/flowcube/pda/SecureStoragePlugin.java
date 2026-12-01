@@ -5,6 +5,7 @@ import android.content.SharedPreferences;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
+import android.util.Log;
 
 import androidx.annotation.NonNull;
 
@@ -36,6 +37,7 @@ import javax.crypto.spec.GCMParameterSpec;
 @CapacitorPlugin(name = "SecureStorage")
 public class SecureStoragePlugin extends Plugin {
 
+    private static final String TAG = "SecureStorage";
     private static final String KEY_ALIAS = "flowcube_pda_secure_key";
     private static final String PREFS_NAME = "flowcube_secure";
     private static final String ANDROID_KEYSTORE = "AndroidKeyStore";
@@ -92,9 +94,13 @@ public class SecureStoragePlugin extends Plugin {
             SecretKey secretKey = getOrCreateKey();
             byte[] enc = encrypt(secretKey, value);
             SharedPreferences prefs = getContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-            prefs.edit().putString(key, Base64.encodeToString(enc, Base64.NO_WRAP)).apply();
+            if (!prefs.edit().putString(key, Base64.encodeToString(enc, Base64.NO_WRAP)).commit()) {
+                call.reject("加密存储落盘失败");
+                return;
+            }
             call.resolve();
         } catch (Exception e) {
+            Log.w(TAG, "加密存储写入失败: key=" + key, e);
             call.reject("加密存储失败: " + e.getMessage());
         }
     }
@@ -117,7 +123,8 @@ public class SecureStoragePlugin extends Plugin {
             String plain = decrypt(secretKey, Base64.decode(encoded, Base64.NO_WRAP));
             call.resolve(new JSObject().put("value", plain));
         } catch (Exception e) {
-            // 密钥不可用（Keystore 异常）时视为不存在，避免把损坏数据当凭据
+            // 密钥不可用（Keystore 异常）时记日志并视为不存在，避免把损坏数据当凭据
+            Log.w(TAG, "加密存储读取解密失败，按空值处理: key=" + key, e);
             call.resolve(new JSObject().put("value", (String) null));
         }
     }
@@ -130,14 +137,14 @@ public class SecureStoragePlugin extends Plugin {
             return;
         }
         SharedPreferences prefs = getContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        prefs.edit().remove(key).apply();
+        prefs.edit().remove(key).commit();
         call.resolve();
     }
 
     @PluginMethod
     public void clear(PluginCall call) {
         SharedPreferences prefs = getContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        prefs.edit().clear().apply();
+        prefs.edit().clear().commit();
         call.resolve();
     }
 

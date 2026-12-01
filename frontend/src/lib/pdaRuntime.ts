@@ -11,6 +11,7 @@ import { PERMISSIONS } from '@/lib/permission-codes'
 import { toast } from '@/lib/toast'
 import { getDeviceSession } from '@/lib/pdaDeviceBinding'
 import { getHashRouterWindowLocation } from '@/router/hashLocation'
+import { createRequestKey, withRequestKeyHeaders } from '@/lib/requestKey'
 
 /** 标签打印机 ID（数字），供 window.printLabel 提交 print-jobs */
 export const PDA_LABEL_PRINTER_ID_KEY = 'flowcube:pdaLabelPrinterId'
@@ -142,13 +143,17 @@ export async function checkPdaApiHealth(): Promise<boolean> {
   if (!Capacitor.isNativePlatform() || isPdaViteLiveHost()) return true
   const origin = await resolveHealthyPdaApiOrigin()
   if (!origin) return false
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), 5_000)
   try {
-    const res = await fetch(`${origin}/api/health`, { method: 'GET', cache: 'no-store' })
+    const res = await fetch(`${origin}/api/health`, { method: 'GET', cache: 'no-store', signal: ctrl.signal })
     if (!res.ok) return false
     const j = await res.json()
     return isHealthyApiPayload(j)
   } catch {
     return false
+  } finally {
+    clearTimeout(timer)
   }
 }
 
@@ -173,7 +178,8 @@ async function waitPrintJobTerminal(jobId: number): Promise<{ ok: boolean; detai
       if (j.statusKey === 'success') return { ok: true }
       if (j.statusKey === 'failed') return { ok: false, detail: j.errorMessage?.trim() || undefined }
     } catch (e: unknown) {
-      const status = (e as { response?: { status?: number } })?.response?.status
+      const status = (e as { status?: number; response?: { status?: number } })?.status
+        ?? (e as { response?: { status?: number } })?.response?.status
       if (status === 401) throw e instanceof Error ? e : new Error('未授权')
       if (status === 404) return { ok: false, detail: '打印任务不存在' }
     }
@@ -210,7 +216,10 @@ export function installPdaGlobals(): void {
           contentType: 'zpl',
           copies: 1,
         },
-        { skipGlobalError: true },
+        {
+          skipGlobalError: true,
+          headers: withRequestKeyHeaders(createRequestKey('pda-label-print')),
+        },
       )
       const jobId = res?.id
       if (!jobId) {

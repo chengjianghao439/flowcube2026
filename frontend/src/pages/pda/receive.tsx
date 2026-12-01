@@ -154,7 +154,7 @@ function ReceiveEditor({
       <div className="space-y-2">
         <div className="flex items-center justify-between">
           <p className="text-sm font-medium text-foreground">逐箱数量</p>
-          <Button className="px-3" type="button" size="lg" variant="outline" onClick={onAddBox}>+ 增加一箱</Button>
+          <Button className="px-3" type="button" size="lg" variant="outline" onClick={onAddBox} disabled={submitting}>+ 增加一箱</Button>
         </div>
 
         <div className="space-y-2">
@@ -163,10 +163,11 @@ function ReceiveEditor({
               <div className="w-14 shrink-0 text-xs text-muted-foreground">箱 {index + 1}</div>
               <Input quantity aria-label={`箱 ${index + 1} 数量`} data-scanner-manual="true"
                 type="number"
-                inputMode="decimal"
+                inputMode={allowDecimalOf(product.productId) ? 'decimal' : 'numeric'}
                 min="0"
                 step={qtyStep(allowDecimalOf(product.productId))}
                 value={value}
+                disabled={submitting}
                 onChange={e => onChangeBox(index, e.target.value)}
                 placeholder="输入本箱数量"
                 className="min-h-11 font-mono"
@@ -176,7 +177,7 @@ function ReceiveEditor({
                 variant="ghost"
                 size="lg"
                 onClick={() => onRemoveBox(index)}
-                disabled={boxes.length === 1}
+                disabled={submitting || boxes.length === 1}
               >
                 删除
               </Button>

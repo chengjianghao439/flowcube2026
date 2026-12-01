@@ -18,7 +18,7 @@ async function boot(): Promise<void> {
   const isPdaBuild = IS_CAPACITOR_PDA
   const isNative = Capacitor.isNativePlatform()
   if (isNative) {
-    applyPdaApiBaseFromStorage()
+    await applyPdaApiBaseFromStorage()
     installPdaGlobals()
   }
   if (isPdaBuild || isNative) {

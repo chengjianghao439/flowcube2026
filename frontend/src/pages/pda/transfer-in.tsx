@@ -63,9 +63,9 @@ export default function PdaTransferInPage() {
   const submitMut = useMutation({
     mutationFn: async (intent: ScanInIntent) => {
       if (!currentIntent(intent)) throw Error('原扫码来源已变化，请返回调拨执行重新打开')
-      return scanAction.run((requestKey) => {
+      return scanAction.run((requestKey, config) => {
         if (!currentIntent(intent)) throw Error('原扫码来源已变化，本次不提交')
-        return scanInTransferApi(intent.transferId, intent.containerBarcode, intent.locationId, requestKey).then(r => r!)
+        return scanInTransferApi(intent.transferId, intent.containerBarcode, intent.locationId, requestKey, config).then(r => r!)
       }, { barcode: intent.containerBarcode })
     },
     onSuccess: (result, intent) => {

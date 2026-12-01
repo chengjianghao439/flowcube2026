@@ -64,8 +64,10 @@ async function runProbeCycle() {
 
 function startHeartbeat() {
   if (heartbeatTimer) return
-  // 首次挂载立即探测，消除长达 10 秒的弱网/断网盲窗
-  void runProbeCycle()
+  // 首次挂载立即探测，消除长达 10 秒的弱网/断网盲窗（Vitest 环境下不自动发真实 fetch）
+  if (import.meta.env.MODE !== 'test') {
+    void runProbeCycle()
+  }
   heartbeatTimer = setInterval(() => {
     void runProbeCycle()
   }, HEARTBEAT_INTERVAL)

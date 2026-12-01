@@ -22,7 +22,7 @@ import { getLocationByCodeApi } from '@/api/locations'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
-import PdaScanner from '@/components/pda/PdaScanner'
+import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaFlash from '@/components/pda/PdaFlash'
 import { PdaEmptyCard, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
@@ -129,85 +129,100 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
     if (boxAction.canApply(answer)) { await reloadOriginal(); ok('原拆箱结果已核实'); }
   }
 
-  async function handleBoxScan(raw: string) {
+  async function handleBoxScan(raw: string): Promise<PdaScanOutcome> {
     const code = raw.trim()
-    if (!code || !detail) return
+    if (!code || !detail) return 'ignored'
     const found = detail.packages.find(p => p.barcode.toUpperCase() === code.toUpperCase())
-    if (!found) { err('该箱子不属于本任务的待拆箱清单，请确认条码'); return }
-    if (blocked) { err('原操作待核对或当前来源不可提交'); return }
+    if (!found) { err('该箱子不属于本任务的待拆箱清单，请确认条码'); return 'rejected' }
+    if (blocked) { err('原操作待核对或当前来源不可提交'); return 'rejected' }
     setScanning(true)
     try {
       const submitted = await boxAction.submit(
         { taskId, packageId: found.packageId, barcode: found.barcode },
         { action: `scan-log.cancel-return-box.${taskId}`, kind: 'cancel-return-box', resourceType: 'warehouse_task', resourceId: taskId, context: { taskId, packageId: found.packageId } },
       )
-      if (!submitted) return
-      if (!boxAction.canApply(submitted)) return
+      if (!submitted) return 'ignored'
+      if (!boxAction.canApply(submitted)) return 'ignored'
       const result = submitted.data
       if (result.finalized) {
         ok(`✓ 已确认拆箱 ${found.barcode}，任务全部处理完成，已取消`)
         await qc.invalidateQueries({ queryKey: ['pda-cancel-returns-pending'] })
         navigate('/pda/cancel-return')
-        return
+        return 'accepted'
       }
       ok(`✓ 已确认拆箱 ${found.barcode}，剩余 ${result.containersRemaining} 个库存条码 / ${result.packagesRemaining} 个箱子待处理`)
       await refetch()
+      return 'accepted'
     } catch (error: unknown) {
       err(formatPdaErrorMessage((error as { message?: string })?.message, '拆箱确认失败，请重试'))
+      return 'rejected'
     } finally {
       setScanning(false)
     }
   }
 
-  function handleContainerScan(raw: string) {
+  function handleContainerScan(raw: string): PdaScanOutcome {
     const code = raw.trim()
-    if (!code || !detail || blocked) return
+    if (!code || !detail || blocked) return 'ignored'
     const found = detail.containers.find(c => c.barcode.toUpperCase() === code.toUpperCase())
-    if (!found) { err('该条码不属于本任务的待归还清单'); return }
+    if (!found) { err('该条码不属于本任务的待归还清单'); return 'rejected' }
     setTarget(found)
     setStep('scan-location')
+    return 'accepted'
   }
 
-  async function handleLocationScan(raw: string) {
+  async function handleLocationScan(raw: string): Promise<PdaScanOutcome> {
     const code = raw.trim()
-    if (!code || !target) return
-    if (blocked) { err('原操作待核对或当前来源不可提交'); return }
+    if (!code || !target) return 'ignored'
+    if (blocked) { err('原操作待核对或当前来源不可提交'); return 'rejected' }
     setScanning(true)
     try {
       const originalTarget = target
       assertKitReadOwner(owner)
       const loc = await getLocationByCodeApi(code, commercialReadConfig(owner))
       assertKitReadOwner(owner)
-      if (!loc) { err('库位不对，请重扫'); return }
+      if (!loc) { err('库位不对，请重扫'); return 'rejected' }
       const submitted = await returnAction.submit(
         { taskId, containerId: originalTarget.containerId, barcode: originalTarget.barcode, locationId: loc.id },
         { action: `scan-log.cancel-return.${taskId}`, kind: 'cancel-return-row', resourceType: 'warehouse_task', resourceId: taskId, context: { taskId, containerId: originalTarget.containerId, locationId: loc.id } },
       )
-      if (!submitted) return
-      if (!returnAction.canApply(submitted)) return
+      if (!submitted) {
+        setStep('scan-container')
+        setTarget(null)
+        return 'ignored'
+      }
+      if (!returnAction.canApply(submitted)) {
+        setStep('scan-container')
+        setTarget(null)
+        return 'ignored'
+      }
       const result = submitted.data
       if (result.finalized) {
         ok(`✓ 已归还到 ${loc.code}，任务全部归还完成，已取消`)
+        setStep('scan-container')
+        setTarget(null)
         await qc.invalidateQueries({ queryKey: ['pda-cancel-returns-pending'] })
         navigate('/pda/cancel-return')
-        return
+        return 'accepted'
       }
       ok(`✓ 已归还到 ${loc.code}，剩余 ${result.remaining} 个库存条码待归还`)
-      await refetch()
-    } catch (error: unknown) {
-      err(formatPdaErrorMessage((error as { message?: string })?.message, '归还失败，请重试'))
-    } finally {
-      setScanning(false)
       setStep('scan-container')
       setTarget(null)
+      await refetch()
+      return 'accepted'
+    } catch (error: unknown) {
+      err(formatPdaErrorMessage((error as { message?: string })?.message, '归还失败，请重试'))
+      return 'rejected'
+    } finally {
+      setScanning(false)
     }
   }
 
-  function handleScan(code: string) {
-    if (step === 'scan-location') { void handleLocationScan(code); return }
+  function handleScan(code: string): Promise<PdaScanOutcome> | PdaScanOutcome {
+    if (step === 'scan-location') return handleLocationScan(code)
     // 待归还容器和待拆箱箱子共用同一个扫码入口，按条码类型自动分流。
-    if (parseBarcode(code).type === 'box') { void handleBoxScan(code); return }
-    handleContainerScan(code)
+    if (parseBarcode(code).type === 'box') return handleBoxScan(code)
+    return handleContainerScan(code)
   }
 
   // Receipt ownership is independent of detail VIEW permission and loading.
@@ -275,7 +290,8 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
                   {target.quantitySource === 'active_pick' ? <><p className="font-bold text-primary">本任务应归还 {target.taskReturnQty}</p><p className="text-xs text-muted-foreground">条码账面 {target.remainingQty}</p></> : <><p className="text-xs text-muted-foreground">数量</p><p className="font-bold text-primary">{target.qty}</p></>}
                 </div>
               </div>
-              <button className="min-h-11 rounded-md px-2 text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              <button className="min-h-11 rounded-md px-2 text-xs text-muted-foreground hover:text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                disabled={scanning || blocked}
                 onClick={() => { setStep('scan-container'); setTarget(null) }}
               >← 取消，重新扫条码</button>
             </div>
@@ -323,6 +339,7 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
         <PdaScanner
           onScan={handleScan}
           placeholder={step === 'scan-location' ? `扫描原库位条码确认放回：${target?.suggestedLocationCode ?? ''}` : '扫描待归还库存条码或待拆箱箱子条码'}
+          busy={scanning}
           disabled={scanning || blocked}
           onDuplicate={() => err('重复扫码，请稍候')}
         />

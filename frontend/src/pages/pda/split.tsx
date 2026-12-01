@@ -164,7 +164,7 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
       const list = itemsStr.split(/[\s,，]+/).filter(Boolean).map(Number)
       if (!list.length) { err('请填写逐箱数量'); return }
       if (list.some((v) => !Number.isFinite(v) || v <= 0)) { err('逐箱数量必须是大于 0 的数字'); return }
-      const sum = list.reduce((a, b) => a + b, 0)
+      const sum = Math.round(list.reduce((a, b) => a + b, 0) * 100) / 100
       if (sum > remaining) { err(`合计 ${sum} 超过盒内余量 ${remaining}`); return }
       body = { items: list }
     } else {
@@ -172,7 +172,8 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
       const cnt = Number(boxCount)
       if (!Number.isFinite(per) || per <= 0) { err('每箱数量无效'); return }
       if (!Number.isInteger(cnt) || cnt <= 0) { err('箱数无效'); return }
-      if (per * cnt > remaining) { err(`合计 ${per * cnt} 超过盒内余量 ${remaining}`); return }
+      const total = Math.round(per * cnt * 100) / 100
+      if (total > remaining) { err(`合计 ${total} 超过盒内余量 ${remaining}`); return }
       body = { perBoxQty: per, boxCount: cnt }
     }
     try {
@@ -264,10 +265,10 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
   useEffect(() => { onWorkStateChange?.({ hasInput: step !== 'scan', pending }) }, [step, pending, onWorkStateChange])
   const perNum = Number(perBoxQty)
   const cntNum = Number(boxCount)
-  const estTotal = Number.isFinite(perNum) && Number.isInteger(cntNum) && perNum > 0 && cntNum > 0 ? perNum * cntNum : 0
+  const estTotal = Number.isFinite(perNum) && Number.isInteger(cntNum) && perNum > 0 && cntNum > 0 ? Math.round(perNum * cntNum * 100) / 100 : 0
   const listQtys = itemsStr.split(/[\s,，]+/).filter(Boolean).map(Number).filter((v) => Number.isFinite(v) && v > 0)
   const listCount = listQtys.length
-  const listSum = listQtys.reduce((a, b) => a + b, 0)
+  const listSum = Math.round(listQtys.reduce((a, b) => a + b, 0) * 100) / 100
 
   return (
     <div className="flex min-h-screen flex-col bg-background">
@@ -330,7 +331,7 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
                     <p className="text-xs text-muted-foreground">
                       将生成 <span className="font-semibold text-foreground">{estTotal > 0 ? Math.floor(cntNum) : 0}</span> 个整件码，合计
                       <span className="font-semibold text-foreground"> {estTotal}</span>，盒内留
-                      <span className="font-semibold text-foreground"> {Math.max(0, remaining - estTotal)}</span>
+                      <span className="font-semibold text-foreground"> {Math.max(0, Math.round((remaining - estTotal) * 100) / 100)}</span>
                     </p>
                   </>
                 ) : (
@@ -343,7 +344,7 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
                     <p className="text-xs text-muted-foreground">
                       共 <span className="font-semibold text-foreground">{listCount}</span> 箱，合计
                       <span className="font-semibold text-foreground"> {listSum}</span>，盒内留
-                      <span className="font-semibold text-foreground"> {Math.max(0, remaining - listSum)}</span>
+                      <span className="font-semibold text-foreground"> {Math.max(0, Math.round((remaining - listSum) * 100) / 100)}</span>
                     </p>
                   </>
                 )}

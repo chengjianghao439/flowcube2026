@@ -73,7 +73,7 @@ export default function PdaCriticalActionNotice({
         <p className="text-sm font-semibold">{title}</p>
         <p className={`text-xs leading-5 ${bodyTone}`}>{body}</p>
         {pendingRecord ? (
-          <p className="text-xs text-warning-ink">记录号:{pendingRecord.requestKey.slice(0, 8)}（报修时提供）</p>
+          <p className="text-xs text-warning-ink">记录号:{pendingRecord.requestKey.slice(-12)}（报修时提供）</p>
         ) : null}
         {pendingRecord?.action.startsWith('return.putaway.') && pendingRecord.metadata?.containerId != null && (
           <p className="text-xs leading-5">原上架：{String(pendingRecord.metadata.containerBarcode || pendingRecord.metadata.containerId)} → {String(pendingRecord.metadata.locationCode || pendingRecord.metadata.locationId)}</p>

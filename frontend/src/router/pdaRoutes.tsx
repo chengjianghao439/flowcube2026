@@ -31,6 +31,7 @@ import {
   PdaTransferOutPage,
   PdaTransferInPage,
   PdaInventoryQueryPage,
+  PdaPendingRequestsPage,
 } from './pdaPages'
 
 // ERP 浏览器与独立 PDA 构建共用同一份路由、认证及权限定义。
@@ -71,6 +72,7 @@ export function pdaRoutes() {
               {/* 设备绑定不挂业务权限：任何能登录 PDA 的操作员都要能绑定，
                   否则会陷入「没绑定 → 请求被拒 → 绑不了」的死结 */}
               <Route path="bind" element={<PdaBindPage />} />
+              <Route path="pending-requests" element={<PdaRoutePermission title="待确认操作" required={[]}><PdaPendingRequestsPage /></PdaRoutePermission>} />
               <Route path="ship/:id" element={<PdaRoutePermission title="出库确认" required={[PERMISSIONS.WAREHOUSE_TASK_SHIP]}><PdaShipPage /></PdaRoutePermission>} />
               <Route path="ship" element={<PdaRoutePermission title="出库确认" required={[PERMISSIONS.WAREHOUSE_TASK_SHIP]}><PdaShipPage /></PdaRoutePermission>} />
               <Route path="sort" element={<PdaRoutePermission title="分拣作业" required={[PERMISSIONS.SORTING_BIN_VIEW, PERMISSIONS.WAREHOUSE_TASK_SORT]}><PdaSortPage /></PdaRoutePermission>} />

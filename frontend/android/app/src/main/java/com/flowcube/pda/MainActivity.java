@@ -56,8 +56,11 @@ public class MainActivity extends BridgeActivity {
             // 缓存模式：优先使用缓存，断网也可打开已缓存页面
             settings.setCacheMode(WebSettings.LOAD_DEFAULT);
 
-            // 混合内容（HTTP + HTTPS 共存，局域网内网需要）
-            settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+            // 允许硬件广播扫码直接触发 Web Audio 提示音（不要求先有触摸手势）
+            settings.setMediaPlaybackRequiresUserGesture(false);
+
+            // 禁止 HTTPS 页面加载明文 HTTP 混合内容，防止降级注入
+            settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         }
     }
 }

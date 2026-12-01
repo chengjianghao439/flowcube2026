@@ -14,7 +14,7 @@ import { resolveErpLoginDestination } from '@/router/erpLoginDestination'
 export type LoginMutationVars = LoginParams
 
 export function useLogin(redirectTo?: string) {
-  const { login } = useAuthStore()
+  const login = useAuthStore(s => s.login)
   const navigate = useNavigate()
   const isPdaLogin = !!matchPath('/pda/login', useLocation().pathname)
 
@@ -38,14 +38,13 @@ export function useLogin(redirectTo?: string) {
       // refreshToken（2026-08-21 权衡修复）：access 2h 过期后自动换新
       login(data.token, data.refreshToken ?? null, data.user)
       const sessionGeneration = useAuthStore.getState().sessionGeneration
-      await syncPdaLabelPrinterBinding().catch(() => null)
-      if (useAuthStore.getState().sessionGeneration !== sessionGeneration) return
-      // PDA 端登录后立刻用本机设备凭据换一张设备票据；没绑定过设备就跳过，
-      // 由后端的观察/强制模式决定后续作业是否放行，不在这里打断登录
+      // PDA 端先换取当前仓库的设备票据，再同步该仓库下的标签打印机绑定，避免无票据时命中错误仓库打印机
       if (isPdaLogin) {
         await ensureDeviceSession().catch(() => null)
         if (useAuthStore.getState().sessionGeneration !== sessionGeneration) return
       }
+      await syncPdaLabelPrinterBinding().catch(() => null)
+      if (useAuthStore.getState().sessionGeneration !== sessionGeneration) return
       persistLoginSuccess(variables.username)
       const destination = isPdaLogin
         ? redirectTo || '/pda'

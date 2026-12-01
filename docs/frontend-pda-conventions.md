@@ -1,5 +1,12 @@
 # 前端与 PDA 约定
 
+## 2026-12-01 PDA 全链路交互、会话与原生层加固
+
+- **布局、安全区与导航返回**：`PdaLayout.tsx` 主容器改为 `overflow-x-clip`（修复全站 `PdaHeader`/`PdaBottomBar` `sticky` 失效），移除浏览器 `popstate` 强制回推占位历史以恢复 PDA 内部页正常返回；`PdaBottomBar` 与 `PdaDialog`、`login.tsx` 补齐 `env(safe-area-inset-bottom)` 安全区；`PdaHardwareBack` 先派发可取消 `pda:hardware-back` 事件，由打开中的 `PdaDialog` 与 `CameraOverlay` 优先消费。工作台（`pages/pda/index.tsx`）新增「换班/退出」二次确认弹窗入口。
+- **核心作业页状态与输入修复**：`sale-return-receive.tsx` 与 `stockcheck.tsx` 数量框改用字符串草稿态 + 动态 `inputMode` + `roundQuantity` 精度汇总，修复小数（`0.5`/`1.05`）无法输入及 360px 窄屏挤压；`ship.tsx` 修正包裹状态展示（仅任务 `SHIPPED` 时标「已出库」，打包完成标「已打包」）、支持 `/pda/ship/:id` 深链并修复待确认恢复后 `PdaScanner` 解锁；`pack.tsx` 切换任务路由时清理跨任务选箱状态、为「作废本箱」与 `bind.tsx`「解除绑定」增加 `PdaDialog` 二次确认；`cancel-return.tsx`/`adjustment.tsx` 仅在归还成功或进入待确认时重置当前目标（扫错库位不清空当前条码）；`stockcheck.tsx`/`adjustment.tsx` 补齐路由参数 `key`；`check.tsx`/`pack.tsx`/`cancel-return.tsx`/`adjustment.tsx`/`sale-return-receive.tsx` 扫码回调统一返回 `PdaScanOutcome` 并透传 `busy`。
+- **设备授权、防串仓重放与待确认统一恢复**：`pdaDeviceBinding.ts` 新增响应式订阅（`subscribeDeviceBinding`）供 `PdaRoutePermission` 实时感知设备停用；`client.ts` 在 `403 PDA_SESSION_REQUIRED` 换票时，遇设备被停用返回真实 `403 ApiClientError`（不抛 `CanceledError` 触发假待确认），遇仓库变更拒绝静默重放并返回 `403 PDA_WAREHOUSE_CHANGED`；`renewDeviceSession` 仅在明确 `401`/`403` 时清票据、瞬时网络超时保留 7 天票据；`performSessionLogout` 清理设备票据与打印机记忆，`useAuth` 登录后先换设备票据再同步打印机；`useCriticalPdaAction` 将 HTTP `408` 及 `409 REQUEST_IN_PROGRESS` 纳入未确定状态，只读 `confirmPending` 允许同设备跨仓核对结果，全量 11+ 处关键写调用点透传 `captured.config`；新增 `/pda/pending-requests` 待确认操作统一恢复页，顶部黄色横幅可直接点击进入。
+- **音效、更新、打印、审计守卫与 Android 原生层**：`usePdaFeedback.ts` 在 `AudioContext` 休眠时自动 `resume()` 并配合 `MainActivity.java` `setMediaPlaybackRequiresUserGesture(false)`；`usePdaUpdate.ts` 恢复原生端启动 3 秒静默检查更新；`pdaRuntime.ts` 为 `checkPdaApiHealth` 增加 5 秒超时、修复 `waitPrintJobTerminal` 状态码提取并为 `POST /print-jobs` 附带 `X-Request-Key`；后端 `POST /scan-logs/error` 与 `POST /scan-logs/undo` 补齐 `pdaOnly`、`pdaSessionRequired()` 与 `assertTaskScope` 校验（前端 `useOfflineScan` 同步携带 `X-Client: pda`）；Android 原生层禁用混合内容（`allowMixedContent: false` / `MIXED_CONTENT_NEVER_ALLOW`），`PdaScanBridgePlugin` 瞬时恢复失败保留 `enabled` 意图下次重试，`PdaAppUpdatePlugin` 下载前清理历史缓存 APK 并在销毁时关闭线程池，`SecureStoragePlugin` 改用同步 `.commit()` 并记录 Keystore 异常日志。
+
 ## 2026-11-29 宣传首页重构与默认落地页
 
 - **默认登录落地**：无明确有权来源路径时，ERP 登录优先落地 `/assistant`（小满，校验 `assistant.use`），无权限回退 `/dashboard`（仪表盘），再沿既有注册顺位回落至首个有权页面或 `/no-access`。固定不可关闭首标签仍为 `/dashboard`，仪表盘保持原样。

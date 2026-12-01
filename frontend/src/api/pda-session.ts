@@ -110,7 +110,12 @@ export async function renewDeviceSession(): Promise<PdaDeviceSession | null> {
     await saveDeviceSession(session)
     return binding.currentBinding() && getDeviceSession() === session ? session : null
   } catch (error) {
-    if (!isCancel(error) && binding.currentSession()) await clearDeviceSession()
+    const status = (error as { status?: number; response?: { status?: number } })?.status
+      ?? (error as { response?: { status?: number } })?.response?.status
+    // 仅在服务端明确拒绝当前票据（401/403）时清理旧票据；瞬时超时/断网/5xx 保留仍在 7 天有效期内的票据
+    if (!isCancel(error) && (status === 401 || status === 403) && binding.currentSession()) {
+      await clearDeviceSession()
+    }
     return null
   }
 }

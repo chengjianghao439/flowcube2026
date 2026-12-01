@@ -21,24 +21,53 @@ export interface FlashState {
 
 // ── Web Audio 音效合成 ────────────────────────────────────────────────────────
 let audioCtx: AudioContext | null = null
+let audioUnlockBound = false
 function getAudioCtx() {
-  if (!audioCtx) audioCtx = new (window.AudioContext || (window as any).webkitAudioContext)()
+  if (!audioCtx) {
+    const AudioCtor = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+    if (AudioCtor) audioCtx = new AudioCtor()
+  }
   return audioCtx
+}
+
+function bindAudioUnlockOnce() {
+  if (audioUnlockBound || typeof window === 'undefined') return
+  audioUnlockBound = true
+  const unlock = () => {
+    try {
+      const ctx = getAudioCtx()
+      if (ctx && ctx.state === 'suspended') void ctx.resume().catch(() => { /* ignore */ })
+    } catch { /* ignore */ }
+  }
+  window.addEventListener('pointerdown', unlock, { passive: true, once: true })
+  window.addEventListener('keydown', unlock, { passive: true, once: true })
+}
+
+function scheduleTone(ctx: AudioContext, freq: number, duration: number, type: OscillatorType, gain: number) {
+  const osc = ctx.createOscillator()
+  const vol = ctx.createGain()
+  osc.connect(vol)
+  vol.connect(ctx.destination)
+  osc.type = type
+  osc.frequency.setValueAtTime(freq, ctx.currentTime)
+  vol.gain.setValueAtTime(gain, ctx.currentTime)
+  vol.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + duration)
+  osc.start(ctx.currentTime)
+  osc.stop(ctx.currentTime + duration)
 }
 
 function playTone(freq: number, duration: number, type: OscillatorType = 'sine', gain = 0.3) {
   try {
-    const ctx  = getAudioCtx()
-    const osc  = ctx.createOscillator()
-    const vol  = ctx.createGain()
-    osc.connect(vol)
-    vol.connect(ctx.destination)
-    osc.type      = type
-    osc.frequency.setValueAtTime(freq, ctx.currentTime)
-    vol.gain.setValueAtTime(gain, ctx.currentTime)
-    vol.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + duration)
-    osc.start(ctx.currentTime)
-    osc.stop(ctx.currentTime + duration)
+    const ctx = getAudioCtx()
+    if (!ctx) return
+    // Android WebView 下硬件广播扫码不产生用户点击手势，AudioContext 可能处于 suspended，需先 resume
+    if (ctx.state === 'suspended') {
+      void ctx.resume().then(() => {
+        try { scheduleTone(ctx, freq, duration, type, gain) } catch { /* ignore */ }
+      }).catch(() => { /* ignore */ })
+      return
+    }
+    scheduleTone(ctx, freq, duration, type, gain)
   } catch { /* 忽略不支持的环境 */ }
 }
 
@@ -64,6 +93,7 @@ export function usePdaFeedback(options: {
   // 会在卸载后 setFlash(null) 触发已卸载组件 setState。audioCtx 是模块级单例，
   // 被所有组件共享，不能在单个组件卸载时 close（否则会让其它组件的音效失效）。
   useEffect(() => {
+    bindAudioUnlockOnce()
     return () => {
       if (timerRef.current) clearTimeout(timerRef.current)
     }

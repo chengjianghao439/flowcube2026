@@ -54,9 +54,9 @@ export default function PdaTransferOutPage() {
   const scanMut = useMutation({
     mutationFn: async ({ barcode, originalId }: { barcode: string; originalId: number }) => {
       if (!currentOrder(originalId)) throw Error('原扫码来源已变化，请返回调拨执行重新打开')
-      const result = await scanAction.run((requestKey) => {
+      const result = await scanAction.run((requestKey, config) => {
         if (!currentOrder(originalId)) throw Error('原扫码来源已变化，本次不提交')
-        return scanOutTransferApi(originalId, barcode, requestKey).then(r => r!)
+        return scanOutTransferApi(originalId, barcode, requestKey, config).then(r => r!)
       }, { barcode })
       return result
     },

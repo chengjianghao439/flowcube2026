@@ -36,12 +36,30 @@ export interface PdaDeviceSession {
 // ── 内存缓存（同步 getter 的数据源）──────────────────────────────────────
 let bindingGeneration = 0
 let sessionRevision = 0
+let bindingVersion = 0
 let persistence = Promise.resolve()
 let cachedCredential: PdaDeviceCredential | null = null
 let cachedSession: PdaDeviceSession | null = null
 let hydrated = false
 let hydrationFailed = false
 let hydrationPromise: Promise<boolean> | null = null
+const bindingListeners = new Set<() => void>()
+
+function emitDeviceBindingChange() {
+  bindingVersion++
+  bindingListeners.forEach(listener => {
+    try { listener() } catch { /* ignore */ }
+  })
+}
+
+export function subscribeDeviceBinding(listener: () => void): () => void {
+  bindingListeners.add(listener)
+  return () => { bindingListeners.delete(listener) }
+}
+
+export function getDeviceBindingSnapshot(): number {
+  return bindingVersion
+}
 
 export function getDeviceBindingGeneration(): number {
   return bindingGeneration
@@ -98,6 +116,7 @@ export function initDeviceBinding(): Promise<boolean> {
     } finally {
       hydrated = true
       hydrationPromise = null
+      emitDeviceBindingChange()
     }
   })()
   return hydrationPromise
@@ -118,6 +137,7 @@ export function saveDeviceCredential(deviceCode: string, deviceSecret: string) {
   sessionRevision++
   cachedCredential = payload
   cachedSession = null
+  emitDeviceBindingChange()
   return persistChange(async () => {
     await secureStorage.removeItem(SESSION_KEY)
     await secureStorage.setItem(CREDENTIAL_KEY, JSON.stringify(payload))
@@ -130,6 +150,7 @@ export function clearDeviceBinding() {
   sessionRevision++
   cachedCredential = null
   cachedSession = null
+  emitDeviceBindingChange()
   return persistChange(async () => {
     await secureStorage.removeItem(CREDENTIAL_KEY)
     await secureStorage.removeItem(SESSION_KEY)
@@ -146,12 +167,14 @@ export function getDeviceSession(): PdaDeviceSession | null {
 export function saveDeviceSession(session: PdaDeviceSession) {
   sessionRevision++
   cachedSession = session
+  emitDeviceBindingChange()
   return persistChange(() => secureStorage.setItem(SESSION_KEY, JSON.stringify(session)))
 }
 
 export function clearDeviceSession() {
   sessionRevision++
   cachedSession = null
+  emitDeviceBindingChange()
   return persistChange(() => secureStorage.removeItem(SESSION_KEY))
 }
 

@@ -6,10 +6,13 @@
  *  - offline：顶部红色横幅「关键操作已阻断」
  *  - pending：黄色横幅「结果待确认」
  */
+import { useNavigate } from 'react-router-dom'
+import { ChevronRight } from 'lucide-react'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { useOfflineQueue } from '@/hooks/useOfflineQueue'
 
 export default function PdaNetworkBar() {
+  const navigate = useNavigate()
   const status = useNetworkStatus()
   const { pendingCount } = useOfflineQueue()
 
@@ -26,10 +29,18 @@ export default function PdaNetworkBar() {
 
   if (pendingCount > 0) {
     return (
-      <div role="status" className="w-full bg-warning/10 px-4 py-2 flex items-center gap-2 text-warning-ink text-xs font-semibold">
-        <span className="h-3 w-3 rounded-full border-2 border-warning-ink border-t-transparent motion-safe:animate-spin shrink-0" />
-        <span>有 {pendingCount} 个操作待确认，请先确认再继续。</span>
-      </div>
+      <button
+        type="button"
+        role="status"
+        onClick={() => navigate('/pda/pending-requests')}
+        className="w-full bg-warning/10 px-4 py-2.5 flex items-center justify-between gap-2 text-left text-warning-ink text-xs font-semibold motion-safe:active:opacity-80"
+      >
+        <span className="flex items-center gap-2 min-w-0">
+          <span className="h-3 w-3 rounded-full border-2 border-warning-ink border-t-transparent motion-safe:animate-spin shrink-0" />
+          <span className="truncate">有 {pendingCount} 个操作待确认，点击查看并核对</span>
+        </span>
+        <ChevronRight className="h-4 w-4 shrink-0" />
+      </button>
     )
   }
 

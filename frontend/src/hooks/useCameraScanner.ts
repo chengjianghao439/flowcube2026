@@ -80,7 +80,7 @@ export function useCameraScanner() {
     return () => document.body.classList.remove('barcode-scanner-active')
   }, [open])
 
-  const scan = useCallback(async (onResult: (raw: string) => void, onFail?: () => void) => {
+  const scan = useCallback(async (onResult: (raw: string) => void, onFail?: (reason?: string) => void) => {
     if (!Capacitor.isNativePlatform() || !mountedRef.current || sessionRef.current || nativeOwner) return
     const session: ScanSession = { cancelled: false, starting: true, startIssued: false, onResult, cleanup: [] }
     sessionRef.current = session
@@ -98,15 +98,30 @@ export function useCameraScanner() {
       if (session.cancelled) return
       if (!supported) {
         cancelSession()
-        onFail?.()
+        onFail?.('本机不支持相机扫码，请使用工业扫码枪或手动输入')
         return
+      }
+      if (typeof BarcodeScanner.checkPermissions === 'function' && typeof BarcodeScanner.requestPermissions === 'function') {
+        const perm = await BarcodeScanner.checkPermissions()
+        if (session.cancelled) return
+        if (perm.camera !== 'granted' && perm.camera !== 'limited') {
+          const requested = await BarcodeScanner.requestPermissions()
+          if (session.cancelled) return
+          if (requested.camera !== 'granted' && requested.camera !== 'limited') {
+            cancelSession()
+            onFail?.('未获得相机权限，请在系统设置中开启相机权限后重试')
+            return
+          }
+        }
       }
       session.startIssued = true
       await BarcodeScanner.startScan({ formats: [BarcodeFormat.QrCode] })
-    } catch {
+    } catch (error: unknown) {
       if (!session.cancelled && mountedRef.current) {
         cancelSession()
-        onFail?.()
+        const rawMsg = error instanceof Error ? error.message : ''
+        const denied = /permission|denied|camera/i.test(rawMsg)
+        onFail?.(denied ? '未获得相机权限，请在系统设置中开启相机权限后重试' : undefined)
       }
     } finally {
       if (session.cancelled) {

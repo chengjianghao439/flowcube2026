@@ -7,11 +7,11 @@ import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
  * 须扫描拣货阶段使用过的库存条码 / 塑料盒条码（I/B，兼容旧版 CNT），由后端按库存单元累加 checked_qty；禁止手填。
  */
 import { CircleCheck, ClipboardList } from 'lucide-react'
-import { useState, useCallback, useRef } from 'react'
+import { useState, useCallback, useRef, useEffect } from 'react'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { parseBarcode } from '@/utils/barcode'
-import PdaScanner from '@/components/pda/PdaScanner'
+import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaHeader from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
@@ -146,11 +146,26 @@ export default function PdaCheckPage() {
   )
   const [selectedTask, setSelectedTask] = useState<WarehouseTask | null>(null)
   const [allChecked, setAllChecked]     = useState(false)
-  const taskId = selectedTask?.id ?? routeTaskId
+  const taskId = routeTaskId || selectedTask?.id || 0
   const currentTaskId = useRef(taskId)
   currentTaskId.current = taskId
   const [confirmedTaskId, setConfirmedTaskId] = useState<number | null>(null)
   const [packTaskId, setPackTaskId] = useState<number | null>(null)
+
+  const goSelectTask = useCallback(() => {
+    setSelectedTask(null)
+    setAllChecked(false)
+    setConfirmedTaskId(null)
+    setPackTaskId(null)
+    setStep('select-task')
+    navigate('/pda/check')
+  }, [navigate])
+
+  useEffect(() => {
+    if (!routeTaskId) return
+    setSelectedTask(prev => (prev && prev.id !== routeTaskId ? null : prev))
+    setStep('checking')
+  }, [routeTaskId])
 
   const { flash, ok, err, warn } = usePdaFeedback()
   const checkAction = useCriticalPdaAction<{
@@ -203,8 +218,8 @@ export default function PdaCheckPage() {
     mutationFn: async (barcode: string) => {
       if (!taskDetail) throw new Error('任务数据仍在加载，请稍后重试')
       if (taskDetail.status !== WT_STATUS.CHECKING) throw new Error('当前任务不是待复核状态，不能执行复核扫码')
-      const result = await checkAction.run((requestKey) =>
-        submitCheckScanApi(taskId, barcode, requestKey).then((res) => res!),
+      const result = await checkAction.run((requestKey, config) =>
+        submitCheckScanApi(taskId, barcode, requestKey, config).then((res) => res!),
       )
       return result
     },
@@ -218,26 +233,31 @@ export default function PdaCheckPage() {
     },
   })
 
-  const handleScan = useCallback((raw: string) => {
+  const handleScan = useCallback(async (raw: string): Promise<PdaScanOutcome> => {
     const b = raw.trim()
-    if (!b) return
+    if (!b) return 'ignored'
     if (taskLoading) {
       err('任务数据加载中，请稍后扫码')
-      return
+      return 'rejected'
     }
     if (!taskDetail) {
       err('任务不存在或加载失败，请返回任务列表重新选择')
-      return
+      return 'rejected'
     }
     if (taskDetail.status !== WT_STATUS.CHECKING) {
       err(`当前任务状态为「${taskDetail.statusName}」，不能执行复核`)
-      return
+      return 'rejected'
     }
     if (parseBarcode(b).type !== 'container') {
       err('扫描库存条码')
-      return
+      return 'rejected'
     }
-    scanMut.mutate(b)
+    try {
+      const res = await scanMut.mutateAsync(b)
+      return res.kind === 'pending' ? 'ignored' : 'accepted'
+    } catch {
+      return 'rejected'
+    }
   }, [err, scanMut, taskDetail, taskLoading])
 
   const totalPick   = items.reduce((s, i) => s + i.pickedQty, 0)
@@ -286,7 +306,7 @@ export default function PdaCheckPage() {
         title="缺少复核任务"
         description="未找到复核任务信息，请返回列表重新选择。"
         actionText="选择任务"
-        onAction={() => setStep('select-task')}
+        onAction={goSelectTask}
         secondaryText="返回工作台"
         onSecondary={() => navigate('/pda')}
       />
@@ -296,7 +316,7 @@ export default function PdaCheckPage() {
   if (taskLoading) {
     return (
       <div className="flex min-h-screen flex-col bg-background">
-        <PdaHeader title="复核作业" onBack={() => setStep('select-task')} />
+        <PdaHeader title="复核作业" onBack={goSelectTask} />
         {recoveryNotice}
         <div className="flex flex-1 items-center justify-center">
           <div className="space-y-3 text-center">
@@ -315,7 +335,7 @@ export default function PdaCheckPage() {
         title="复核任务不存在"
         description={(taskLoadError as { message?: string })?.message || `未找到任务 #${taskId}，请确认任务是否已被删除或状态已变化。`}
         actionText="选择其他任务"
-        onAction={() => setStep('select-task')}
+        onAction={goSelectTask}
         secondaryText="返回工作台"
         onSecondary={() => navigate('/pda')}
       />
@@ -330,7 +350,7 @@ export default function PdaCheckPage() {
         title="当前任务不能复核"
         description={`任务 ${taskDetail.taskNo} 当前状态为「${taskDetail.statusName}」。复核页只允许处理「待复核」任务，请选择其他待复核任务。`}
         actionText="选择其他任务"
-        onAction={() => setStep('select-task')}
+        onAction={goSelectTask}
         secondaryText="返回工作台"
         onSecondary={() => navigate('/pda')}
       />
@@ -364,7 +384,7 @@ export default function PdaCheckPage() {
               继续复核
             </Button>
           )}
-          <Button size="lg" variant="outline" className="px-3 flex-1" onClick={() => setStep('select-task')}>
+          <Button size="lg" variant="outline" className="px-3 flex-1" onClick={goSelectTask}>
             选择任务
           </Button>
           <Button size="lg" variant="outline" className="px-3 flex-1" onClick={() => navigate('/pda')}>
@@ -381,7 +401,7 @@ export default function PdaCheckPage() {
       <PdaHeader
         title={taskDetail?.taskNo ?? '…'}
         subtitle={taskDetail?.customerName}
-        onBack={() => step === 'checking' ? setStep('select-task') : navigate('/pda')}
+        onBack={() => step === 'checking' ? goSelectTask() : navigate('/pda')}
         right={<SoftStatusLabel label="复核中" tone="active" />}
         progress={{ current: totalChecked, total: totalPick || 1, label: '复核进度（按已拣数量）' }}
       />
@@ -407,7 +427,7 @@ export default function PdaCheckPage() {
       </div>
 
       <PdaBottomBar>
-        <PdaScanner onScan={handleScan} placeholder="扫描库存条码" disabled={scanMut.isPending || checkAction.submitBlocked} onDuplicate={() => err('重复扫码，请稍候')} />
+        <PdaScanner onScan={handleScan} placeholder="扫描库存条码" busy={scanMut.isPending} disabled={scanMut.isPending || checkAction.submitBlocked} onDuplicate={() => err('重复扫码，请稍候')} />
       </PdaBottomBar>
 
     </div>

@@ -184,6 +184,7 @@ public class PdaAppUpdatePlugin extends Plugin {
 
             File parent = new File(getContext().getCacheDir(), "updates");
             if (!parent.isDirectory() && !parent.mkdirs()) throw new Exception("无法创建更新目录");
+            pruneOldUpdates(parent);
             partial = File.createTempFile("pda-", ".part", parent);
             long downloaded = 0;
             int lastProgress = -1;
@@ -264,6 +265,21 @@ public class PdaAppUpdatePlugin extends Plugin {
                 emitProgress(operationId, "error", 100, "安装界面无法打开");
             }
         });
+    }
+
+    private void pruneOldUpdates(File updatesDir) {
+        File[] files = updatesDir.listFiles();
+        if (files == null) return;
+        for (File file : files) {
+            if (file.isFile() && (file.getName().endsWith(".apk") || file.getName().endsWith(".part"))) {
+                file.delete();
+            }
+        }
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        executor.shutdownNow();
     }
 
     private void emitProgress(String operationId, String status, int progress, String message) {

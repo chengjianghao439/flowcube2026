@@ -6,6 +6,7 @@ import { useWorkspaceStore } from '@/store/workspaceStore'
 import { queryClient } from '@/lib/queryClient'
 import { logoutApi } from '@/api/auth'
 import { clearPendingSessionStorage } from './pendingRequestStorage'
+import { clearDeviceSession } from './pdaDeviceBinding'
 
 function routeLooksLikePda(): boolean {
   const h = (window.location.hash.replace(/^#/, '').split('?')[0] || '/').trim()
@@ -39,6 +40,9 @@ export function performSessionLogout(): void {
   queryClient.clear()
   // 清 PDA 待确认请求（2026-08-30 审计）：跨会话残留会命中上一账号的 pending 误报「结果待确认」
   clearPendingSessionStorage()
+  // 退出时清理操作员期间的设备票据与默认打印机记忆（保留机器级设备绑定凭据，换班登录后重新换票）
+  void clearDeviceSession()
+  try { localStorage.removeItem('flowcube:pdaLabelPrinterId') } catch { /* ignore */ }
   // fire-and-forget：不阻塞本地登出跳转
   void logoutApi(refreshToken)
   redirectReplaceToLogin()

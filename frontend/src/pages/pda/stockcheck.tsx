@@ -30,13 +30,14 @@ import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import { formatPdaActionError, formatPdaErrorMessage } from '@/utils/displayFormatters'
 import { useProductQtyPolicies } from '@/hooks/useProductQtyPolicies'
-import { qtyStep } from '@/lib/qtyStep'
+import { qtyStep, roundQuantity } from '@/lib/qtyStep'
 
 interface ScannedContainer {
   barcode: string
   individual: boolean
   bookQty: number | null
   countedQty: number
+  countedQtyText: string
 }
 
 // ── 待盘点单列表 ──
@@ -132,10 +133,10 @@ function CheckWork({ checkId }: { checkId: number }) {
         return 'rejected'
       }
       if (d.individual) {
-        setScanned(prev => [...prev, { barcode: d.barcode, individual: true, bookQty: 1, countedQty: 1 }])
+        setScanned(prev => [...prev, { barcode: d.barcode, individual: true, bookQty: 1, countedQty: 1, countedQtyText: '1' }])
         ok(`单件 ${d.barcode} 计 1（已扫 ${scanned.length + 1} 个）`)
       } else {
-        setScanned(prev => [...prev, { barcode: d.barcode, individual: false, bookQty: d.remainingQty, countedQty: d.remainingQty }])
+        setScanned(prev => [...prev, { barcode: d.barcode, individual: false, bookQty: d.remainingQty, countedQty: d.remainingQty, countedQtyText: String(d.remainingQty) }])
         ok(`已扫 ${d.barcode}（账面 ${d.remainingQty}，请核对实物数量）`)
       }
       return 'accepted'
@@ -157,27 +158,30 @@ function CheckWork({ checkId }: { checkId: number }) {
     ).catch((e: unknown) => err(formatPdaErrorMessage((e as { message?: string })?.message, '记录失败，请重试')))
   }, [activeItem, scanned, checkId, saveAction, err])
 
-  const totalCounted = useMemo(() => scanned.reduce((sum, s) => sum + s.countedQty, 0), [scanned])
+  const totalCounted = useMemo(() => roundQuantity(scanned.reduce((sum, s) => sum + s.countedQty, 0)), [scanned])
   const diffPreview = useMemo(() => {
     if (!activeItem) return null
-    return totalCounted - activeItem.bookQty
+    return roundQuantity(totalCounted - activeItem.bookQty)
   }, [activeItem, totalCounted])
 
   const recoveryNotice = <PdaCriticalActionNotice blockedReason={saveAction.blockedReason} pendingRecord={saveAction.pendingRecord}
     confirming={saveAction.confirming} phase={saveAction.phase} phaseMessage={saveAction.phaseMessage} lastErrorMessage={saveAction.lastErrorMessage}
     onConfirm={() => { void saveAction.confirmPending() }} onRetry={saveAction.canRetry ? () => { void saveAction.retryPending().catch(e => err(e.message)) } : undefined}
+    onClear={() => saveAction.clearPending()}
     onDismissError={() => saveAction.clearError()} />
 
-  if (isLoading) return <>{recoveryNotice}<PdaLoading /></>
+  if (isLoading) return <div className="flex min-h-screen flex-col bg-background"><PdaHeader title="扫码盘点" onBack={() => navigate('/pda/stockcheck')} /><div className="mx-auto w-full max-w-md p-4">{recoveryNotice}<PdaLoading /></div></div>
   if (isError) return <div className="min-h-screen bg-background"><PdaHeader title="扫码盘点" onBack={() => navigate('/pda/stockcheck')} /><div className="mx-auto max-w-md p-4">{recoveryNotice}<PdaQueryError onRetry={() => { void refetch() }} /></div></div>
-  if (!detail) return <>{recoveryNotice}<div className="p-8 text-center text-muted-foreground">盘点单不存在</div></>
+  if (!detail) return <div className="flex min-h-screen flex-col bg-background"><PdaHeader title="扫码盘点" onBack={() => navigate('/pda/stockcheck')} /><div className="mx-auto w-full max-w-md p-4">{recoveryNotice}<div className="p-8 text-center text-muted-foreground">盘点单不存在</div></div></div>
 
   // ── 作业中：某商品逐只扫容器 ──
   if (activeItem) {
+    const allowDecimal = allowDecimalOf(activeItem.productId)
     return (
       <div className="flex min-h-screen flex-col bg-background">
         <PdaHeader title={activeItem.productCode || '盘点作业'} subtitle={`账面 ${activeItem.bookQty} ${activeItem.unit} · ${activeItem.bookContainerCount} 个在库条码`}
           backLabel="← 商品列表" onBack={() => { setActiveItem(null); setScanned([]) }} />
+        <PdaFlash flash={flash} />
         <div className="max-w-md mx-auto flex-1 space-y-3 overflow-y-auto p-3 w-full">
           {recoveryNotice}
           <PdaCard>
@@ -196,45 +200,49 @@ function CheckWork({ checkId }: { checkId: number }) {
           <PdaCard>
             <p className="mb-2 text-sm font-medium">已扫条码（{scanned.length}）</p>
             {scanned.length === 0 && <p className="py-4 text-center text-xs text-muted-foreground">尚未扫描（扫码枪对准库存条码 / 塑料盒条码）</p>}
-            <div className="space-y-1">
+            <div className="space-y-2">
               {scanned.map(s => (
-                <div key={s.barcode} className="flex items-center justify-between gap-2 rounded-md bg-background px-2 py-1 text-sm">
-                  <span className="text-doc-code min-w-0 [overflow-wrap:anywhere]">{s.barcode}</span>
-                  {s.individual ? (
-                    <span className="text-xs text-muted-foreground">单件 ×1</span>
-                  ) : (
-                    <span className="flex items-center gap-1 text-xs text-muted-foreground">
-                      实盘
-                      <Input quantity
-                        type="number" min={0} max={s.bookQty ?? undefined} step={qtyStep(allowDecimalOf(activeItem?.productId))}
-                        data-scanner-manual="true"
-                        aria-label={`${s.barcode} 实盘数量`} className="min-h-11 w-20 text-right tabular-nums"
-                        disabled={saveAction.submitBlocked}
-                        value={String(s.countedQty)}
-                        onChange={e => {
-                          if (saveAction.submitBlocked) return
-                          const v = Number(e.target.value)
-                          setScanned(prev => prev.map(x => x.barcode === s.barcode ? { ...x, countedQty: Number.isFinite(v) ? v : 0 } : x))
-                        }}
-                      />
-                      <span className={s.countedQty !== s.bookQty ? 'text-warning-ink' : ''}>/ 账面 {s.bookQty ?? '待核对'}</span>
-                    </span>
-                  )}
-                  <button type="button" className="min-h-11 min-w-11 px-2 text-xs text-destructive-ink shrink-0"
-                    disabled={saveAction.submitBlocked} onClick={() => { if (!saveAction.submitBlocked) setScanned(prev => prev.filter(x => x.barcode !== s.barcode)) }}
-                  >移除</button>
+                <div key={s.barcode} className="rounded-xl border border-border/60 bg-background px-3 py-2 text-sm space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-doc-code min-w-0 font-mono [overflow-wrap:anywhere]">{s.barcode}</span>
+                    <button type="button" className="min-h-11 min-w-11 px-2 text-xs text-destructive-ink shrink-0"
+                      disabled={saveAction.submitBlocked} onClick={() => { if (!saveAction.submitBlocked) setScanned(prev => prev.filter(x => x.barcode !== s.barcode)) }}
+                    >移除</button>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                    {s.individual ? (
+                      <span>单件 ×1</span>
+                    ) : (
+                      <div className="flex items-center gap-2">
+                        <span>实盘</span>
+                        <Input quantity
+                          type="number" inputMode={allowDecimal ? 'decimal' : 'numeric'} min={0} max={s.bookQty ?? undefined} step={qtyStep(allowDecimal)}
+                          data-scanner-manual="true"
+                          aria-label={`${s.barcode} 实盘数量`} className="min-h-11 w-24 text-right tabular-nums"
+                          disabled={saveAction.submitBlocked}
+                          value={s.countedQtyText}
+                          onChange={e => {
+                            if (saveAction.submitBlocked) return
+                            const text = e.target.value
+                            const v = text.trim() === '' ? 0 : Number(text)
+                            setScanned(prev => prev.map(x => x.barcode === s.barcode ? { ...x, countedQtyText: text, countedQty: Number.isFinite(v) ? v : 0 } : x))
+                          }}
+                        />
+                        <span className={s.countedQty !== s.bookQty ? 'text-warning-ink' : ''}>/ 账面 {s.bookQty ?? '待核对'}</span>
+                      </div>
+                    )}
+                  </div>
                 </div>
               ))}
             </div>
           </PdaCard>
         </div>
         <PdaBottomBar>
-          <PdaScanner onScan={addContainer} placeholder="扫描在架库存条码" disabled={checking || saveAction.submitBlocked} />
+          <PdaScanner onScan={addContainer} placeholder="扫描在架库存条码" busy={checking} disabled={checking || saveAction.submitBlocked} />
           <Button size="lg" className="px-3 w-full" disabled={saveAction.submitBlocked || saveAction.phase === 'submitting' || checking} onClick={submit}>
             {saveAction.phase === 'submitting' ? '提交中…' : `提交本商品（${scanned.length} 个条码 / 实盘 ${totalCounted}）`}
           </Button>
         </PdaBottomBar>
-        <PdaFlash flash={flash} />
       </div>
     )
   }
@@ -243,18 +251,19 @@ function CheckWork({ checkId }: { checkId: number }) {
   return (
     <div className="flex min-h-screen flex-col bg-background">
       <PdaHeader title={detail.checkNo} subtitle={`${detail.warehouseName} · 扫码盘点`} onBack={() => navigate('/pda/stockcheck')} />
+      <PdaFlash flash={flash} />
       <div className="max-w-md mx-auto flex-1 space-y-2 overflow-y-auto p-3 w-full">
         {recoveryNotice}
         {detail.items.length === 0 && <PdaCard><p className="py-8 text-center text-sm text-muted-foreground">该盘点单没有明细</p></PdaCard>}
         {detail.items.map(it => {
           const done = it.actualQty != null
-          const diff = done && it.actualQty != null ? it.actualQty - it.bookQty : 0
+          const diff = done && it.actualQty != null ? roundQuantity(it.actualQty - it.bookQty) : 0
           return (
             <button key={it.id} className="w-full" disabled={saveAction.submitBlocked} onClick={() => {
               if (saveAction.submitBlocked) return
               setActiveItem(it)
               // 断点续扫：回显已扫集（整行替换语义要求带全量重提交）
-              setScanned(it.scans.map(s => ({ barcode: s.barcode, individual: s.individual, bookQty: s.containerBookQty ?? null, countedQty: s.countedQty })))
+              setScanned(it.scans.map(s => ({ barcode: s.barcode, individual: s.individual, bookQty: s.containerBookQty ?? null, countedQty: s.countedQty, countedQtyText: String(s.countedQty) })))
             }}>
               <PdaCard>
                 <div className="flex items-center justify-between">
@@ -278,12 +287,11 @@ function CheckWork({ checkId }: { checkId: number }) {
       <PdaBottomBar>
         <p className="w-full text-center text-xs text-muted-foreground">选商品后逐一扫描在架库存条码；盈亏由系统比对账面得出</p>
       </PdaBottomBar>
-      <PdaFlash flash={flash} />
     </div>
   )
 }
 
 export default function PdaStockcheckPage() {
   const { id } = useParams<{ id?: string }>()
-  return id ? <CheckWork checkId={Number(id)} /> : <CheckList />
+  return id ? <CheckWork key={id} checkId={Number(id)} /> : <CheckList />
 }

@@ -79,7 +79,7 @@ export default class PdaErrorBoundary extends Component<Props, State> {
     }
 
     return (
-      <div key={this.state.errorKey}>
+      <div key={this.state.errorKey} className="flex flex-1 flex-col">
         {this.props.children}
       </div>
     )
