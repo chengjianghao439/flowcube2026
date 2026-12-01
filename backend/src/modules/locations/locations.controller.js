@@ -2,6 +2,15 @@ const locationsService = require('./locations.service')
 const { successResponse } = require('../../utils/response')
 
 const scopeOf = (req) => req.user?.warehouseIds ?? null
+const effectiveScopeOf = (req) => {
+  const userScope = scopeOf(req)
+  const pdaWh = req.pda?.warehouseId ?? null
+  if (pdaWh == null) return userScope
+  const id = Number(pdaWh)
+  if (!Number.isFinite(id) || id <= 0) return []
+  if (Array.isArray(userScope)) return userScope.map(Number).includes(id) ? [id] : []
+  return [id]
+}
 
 async function list(req, res, next) {
   try {
@@ -49,14 +58,14 @@ async function remove(req, res, next) {
 
 async function findByCode(req, res, next) {
   try {
-    const data = await locationsService.findByCode(req.params.code, scopeOf(req))
+    const data = await locationsService.findByCode(req.params.code, effectiveScopeOf(req))
     return successResponse(res, data, '查询成功')
   } catch (err) { next(err) }
 }
 
 async function listByWarehouse(req, res, next) {
   try {
-    const data = await locationsService.findAllByWarehouseId(req.params.warehouseId, scopeOf(req))
+    const data = await locationsService.findAllByWarehouseId(req.params.warehouseId, effectiveScopeOf(req))
     return successResponse(res, data, '查询成功')
   } catch (err) { next(err) }
 }

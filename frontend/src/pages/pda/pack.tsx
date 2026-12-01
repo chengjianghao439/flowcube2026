@@ -217,9 +217,15 @@ export default function PdaPackPage() {
   const [shipTaskId, setShipTaskId] = useState<number | null>(null)
   const [voidConfirmPkg, setVoidConfirmPkg] = useState<Package | null>(null)
 
-  // 路由切换任务时清空上一任务的选中箱子与状态，防止跨任务串箱提交
+  // 路由切换任务或返回任务列表（routeTaskId===0）时清空上一任务的选中箱子与状态，防止跨任务串箱或返回键卡死
   useEffect(() => {
-    setTask(prev => (prev && routeTaskId > 0 && prev.id !== routeTaskId ? null : prev))
+    if (!routeTaskId) {
+      setTask(null)
+      setCompletedTaskId(null)
+      setShipTaskId(null)
+    } else {
+      setTask(prev => (prev && prev.id !== routeTaskId ? null : prev))
+    }
     setActivePackageId(null)
     setVoidConfirmPkg(null)
   }, [routeTaskId])

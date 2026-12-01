@@ -150,10 +150,12 @@ export const fillPlasticBoxApi = async (
   body: { sourceContainerId: number; expectedSourceQty?: number },
   requestKey: string,
   client?: 'pda',
+  config?: AxiosRequestConfig,
 ) =>
   apiClient.post<PlasticBoxFillResult>(`/plastic-boxes/${boxId}/fill`, body, {
+    ...config,
     skipGlobalError: true,
-    headers: { 'X-Request-Key': requestKey, ...(client === 'pda' ? { 'X-Client': 'pda' } : {}) },
+    headers: { ...config?.headers, 'X-Request-Key': requestKey, ...(client === 'pda' ? { 'X-Client': 'pda' } : {}) },
   })
 
 export interface PlasticBoxRepackResult {

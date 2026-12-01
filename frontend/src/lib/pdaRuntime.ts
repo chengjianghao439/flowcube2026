@@ -12,9 +12,11 @@ import { toast } from '@/lib/toast'
 import { getDeviceSession } from '@/lib/pdaDeviceBinding'
 import { getHashRouterWindowLocation } from '@/router/hashLocation'
 import { createRequestKey, withRequestKeyHeaders } from '@/lib/requestKey'
+import { currentApiEndpoint } from '@/lib/apiEndpoint'
 
 /** 标签打印机 ID（数字），供 window.printLabel 提交 print-jobs */
 export const PDA_LABEL_PRINTER_ID_KEY = 'flowcube:pdaLabelPrinterId'
+const PDA_LABEL_PRINTER_META_KEY = 'flowcube:pdaLabelPrinterMeta'
 
 /**
  * 独立 PDA 的内置后端兜底地址。
@@ -111,7 +113,23 @@ type PrinterBindingLike = {
 
 function readStoredPdaPrinterId(): number | null {
   const pid = Number(localStorage.getItem(PDA_LABEL_PRINTER_ID_KEY) || '')
-  return Number.isFinite(pid) && pid > 0 ? pid : null
+  if (!Number.isFinite(pid) || pid <= 0) return null
+  const rawMeta = localStorage.getItem(PDA_LABEL_PRINTER_META_KEY)
+  if (rawMeta) {
+    try {
+      const meta = JSON.parse(rawMeta) as { warehouseId?: number | null; endpoint?: string }
+      const currentWarehouseId = getDeviceSession()?.warehouseId ?? null
+      const currentEndpoint = currentApiEndpoint()
+      if ((meta.warehouseId ?? null) !== currentWarehouseId || (meta.endpoint && meta.endpoint !== currentEndpoint)) {
+        localStorage.removeItem(PDA_LABEL_PRINTER_ID_KEY)
+        localStorage.removeItem(PDA_LABEL_PRINTER_META_KEY)
+        return null
+      }
+    } catch {
+      localStorage.removeItem(PDA_LABEL_PRINTER_META_KEY)
+    }
+  }
+  return pid
 }
 
 /** 登录后自动读取容器标签打印机绑定，避免 PDA 手填 printerId */
@@ -130,6 +148,10 @@ export async function syncPdaLabelPrinterBinding(): Promise<number | null> {
     const pid = Number(binding?.printer_id ?? binding?.printerId ?? '')
     if (Number.isFinite(pid) && pid > 0) {
       localStorage.setItem(PDA_LABEL_PRINTER_ID_KEY, String(pid))
+      localStorage.setItem(PDA_LABEL_PRINTER_META_KEY, JSON.stringify({
+        warehouseId: getDeviceSession()?.warehouseId ?? null,
+        endpoint: currentApiEndpoint(),
+      }))
       return pid
     }
   } catch {

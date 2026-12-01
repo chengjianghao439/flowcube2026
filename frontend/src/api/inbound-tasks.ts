@@ -54,12 +54,13 @@ export const receiveInboundApi = (id: number, data: ReceiveParams, requestKey?: 
   })
 
 /** 仅 PDA 可调：后端校验请求头 X-Client: pda */
-export const putawayInboundApi = (id: number, data: PutawayParams, requestKey?: string) =>
+export const putawayInboundApi = (id: number, data: PutawayParams, requestKey?: string, config?: Parameters<typeof client.post>[2]) =>
   client.post(`/inbound-tasks/${id}/putaway`, data, {
+    ...config,
     skipGlobalError: true,
     headers: requestKey
-      ? withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' })
-      : { 'X-Client': 'pda' },
+      ? withRequestKeyHeaders(requestKey, { ...config?.headers, 'X-Client': 'pda' } as Record<string, string>)
+      : { ...config?.headers, 'X-Client': 'pda' },
   })
 
 export const cancelInboundApi = (id: number, config?: Parameters<typeof client.post>[2]) =>

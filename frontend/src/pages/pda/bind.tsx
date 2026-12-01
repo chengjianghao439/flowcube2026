@@ -14,7 +14,7 @@ import { Camera } from 'lucide-react'
 import PdaHeader from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
 import PdaFlash from '@/components/pda/PdaFlash'
-import PdaScanner from '@/components/pda/PdaScanner'
+import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
 import PdaDialog from '@/components/pda/PdaDialog'
 import { Button } from '@/components/ui/button'
@@ -88,8 +88,8 @@ export default function PdaBindPage() {
 
   const bindingInProgress = useRef(false)
 
-  async function bind(deviceCode: string, deviceSecret: string) {
-    if (bindingInProgress.current) return
+  async function bind(deviceCode: string, deviceSecret: string): Promise<boolean> {
+    if (bindingInProgress.current) return false
     bindingInProgress.current = true
     setBinding(true)
     const saving = saveDeviceCredential(deviceCode, deviceSecret)
@@ -98,7 +98,7 @@ export default function PdaBindPage() {
     setSession(null)
     try {
       await saving
-      if (generation !== getDeviceBindingGeneration()) return
+      if (generation !== getDeviceBindingGeneration()) return false
       const created = await ensureDeviceSession()
       const currentCredential = getDeviceCredential()
       setCredential(currentCredential)
@@ -109,25 +109,27 @@ export default function PdaBindPage() {
         } else {
           err('绑定失败：设备码或密钥无效，也可能该设备已被停用，请让管理员确认后重新生成二维码')
         }
-        return
+        return false
       }
       // 已使用的设备密钥无需继续显示。
       setManual({ code: '', secret: '' })
       setManualOpen(false)
       ok('设备绑定成功')
+      return true
     } finally {
       bindingInProgress.current = false
       setBinding(false)
     }
   }
 
-  function handleScan(raw: string) {
+  async function handleScan(raw: string): Promise<PdaScanOutcome> {
     const parsed = parseBindingPayload(raw)
     if (!parsed) {
       err('这不是设备绑定二维码，请在 ERP「系统 → PDA 设备」里登记设备后扫那个码')
-      return
+      return 'rejected'
     }
-    void bind(parsed.deviceCode, parsed.deviceSecret)
+    const success = await bind(parsed.deviceCode, parsed.deviceSecret)
+    return success ? 'accepted' : 'rejected'
   }
 
   async function handleCameraScan() {
@@ -135,7 +137,7 @@ export default function PdaBindPage() {
       raw => {
         // 相机取景在原生层，一个扫码结果回调即完成本次绑定；关闭取景后 toast 提示
         close()
-        handleScan(raw)
+        void handleScan(raw)
       },
       reason => err(reason || '无法打开相机，请检查系统相机权限或确认相机未被其他应用占用'),
     )
@@ -243,7 +245,7 @@ export default function PdaBindPage() {
       <PdaBottomBar>
         <div className="flex items-stretch gap-2">
           <div className="flex-1">
-            <PdaScanner onScan={handleScan} placeholder="扫描绑定二维码" manualEntryLabel="输入二维码内容" disabled={binding} />
+            <PdaScanner onScan={handleScan} placeholder="扫描绑定二维码" manualEntryLabel="输入二维码内容" busy={binding} disabled={binding} />
           </div>
           {Capacitor.isNativePlatform() && (
             <button

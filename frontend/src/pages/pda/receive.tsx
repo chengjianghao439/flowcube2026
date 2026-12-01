@@ -49,9 +49,9 @@ function groupProducts(task: InboundTask): ProductSummary[] {
     const current = map.get(item.productId)
     const purchaseRef = item.purchaseOrderNo ?? '—'
     if (current) {
-      current.orderedQty += item.orderedQty
-      current.receivedQty += item.receivedQty
-      current.remainingQty += Math.max(0, item.orderedQty - item.receivedQty)
+      current.orderedQty = roundQuantity(current.orderedQty + item.orderedQty)
+      current.receivedQty = roundQuantity(current.receivedQty + item.receivedQty)
+      current.remainingQty = roundQuantity(current.remainingQty + Math.max(0, roundQuantity(item.orderedQty - item.receivedQty)))
       if (!current.purchaseRefs.includes(purchaseRef)) current.purchaseRefs.push(purchaseRef)
       continue
     }
@@ -60,9 +60,9 @@ function groupProducts(task: InboundTask): ProductSummary[] {
       productCode: item.productCode,
       productName: item.productName,
       unit: item.unit,
-      orderedQty: item.orderedQty,
-      receivedQty: item.receivedQty,
-      remainingQty: Math.max(0, item.orderedQty - item.receivedQty),
+      orderedQty: roundQuantity(item.orderedQty),
+      receivedQty: roundQuantity(item.receivedQty),
+      remainingQty: Math.max(0, roundQuantity(item.orderedQty - item.receivedQty)),
       purchaseRefs: [purchaseRef],
       boxUnit: item.boxUnit ?? null,
       boxRate: item.boxRate ?? null,
@@ -129,8 +129,8 @@ function ReceiveEditor({
 }) {
   // 「只能整数」的商品把收货数量框的 step 切成 1（迁移 254）；服务端同样会拦
   const allowDecimalOf = useProductQtyPolicies([product.productId])
-  const parsedBoxes = boxes.map(parseQty).filter(qty => Number.isFinite(qty) && qty > 0)
-  const totalQty = parsedBoxes.reduce((sum, qty) => sum + qty, 0)
+  const parsedBoxes = boxes.map(parseQty).filter(q => Number.isFinite(q) && q > 0)
+  const totalQty = roundQuantity(parsedBoxes.reduce((sum, q) => sum + q, 0))
   const remainingAfter = roundQuantity(product.remainingQty - totalQty)
   const overReceived = remainingAfter < 0
 
@@ -319,14 +319,15 @@ function ReceiveRunner({ task, readError, onRetry }: { task: InboundTask; readEr
       return
     }
 
-    const totalQty = normalizedBoxes.reduce((sum, box) => sum + box.qty, 0)
+    const totalQty = roundQuantity(normalizedBoxes.reduce((sum, box) => sum + box.qty, 0))
     const duplicateConfirmed = duplicateArmed?.productId === activeProduct.productId && duplicateArmed.qty === totalQty
+    const leftAfter = roundQuantity(activeProduct.remainingQty - totalQty)
 
     // 超收不再由前端预判：阈值（比例 OR 金额）只在后端维护一份，触发时返回
     // 409 OVER_RECEIVE_CONFIRM_REQUIRED，带着准确的数量与金额，前端据此弹确认框。
     // 以前前端也硬编码了一份 0.2 的比例判断，既算不出金额，又会和后端阈值悄悄漂移。
-    if (totalQty < activeProduct.remainingQty) {
-      warn(`当前只登记 ${totalQty}，提交后该商品还剩 ${activeProduct.remainingQty - totalQty}`)
+    if (leftAfter > 0) {
+      warn(`当前只登记 ${qty(totalQty)}，提交后该商品还剩 ${qty(leftAfter)}`)
     }
 
     submitToServer({
@@ -360,7 +361,7 @@ function ReceiveRunner({ task, readError, onRetry }: { task: InboundTask; readEr
       setDuplicateArmed(null)
       setOverReceivePrompt(null)
       if (result.kind === 'success') {
-        if ((product.remainingQty - totalQty) > 0) {
+        if (roundQuantity(product.remainingQty - totalQty) > 0) {
           resetBoxes(1, boxFill(product))   // 继续收同商品：预填箱规（文档03 Phase4b）
         } else {
           // 本商品收完：收货页已无扫码框，自动切到下一个还没收完的商品，免去现场再点一次卡片。

@@ -12,10 +12,10 @@ const router = Router()
 router.use(authMiddleware)
 
 // GET  /api/packages?taskId=:taskId     — 查询任务下所有箱子
-router.get('/', requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ctrl.list)
+router.get('/', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ctrl.list)
 
 // GET  /api/packages/barcode/:barcode  — 按条码查询箱子（PDA 扫码出库）
-router.get('/barcode/:barcode', requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ctrl.getByBarcode)
+router.get('/barcode/:barcode', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ctrl.getByBarcode)
 
 // 打包是现场扫码作业：建箱、装箱、移出、作废、完成一律要求 X-Client: pda。
 // 缺了这道闸门，ERP 端可以凭 warehouse_task.pack 权限直接构造请求把箱子"打包完成"，

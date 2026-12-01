@@ -155,9 +155,19 @@ async function overview(req, res, next) {
   } catch(e){next(e)}
 }
 
+const effectiveScopeOf = (req) => {
+  const userScope = req.user?.warehouseIds ?? null
+  const pdaWh = req.pda?.warehouseId ?? null
+  if (pdaWh == null) return userScope
+  const id = Number(pdaWh)
+  if (!Number.isFinite(id) || id <= 0) return []
+  if (Array.isArray(userScope)) return userScope.map(Number).includes(id) ? [id] : []
+  return [id]
+}
+
 async function containerByBarcode(req, res, next) {
   try {
-    const result = await svc.getContainerByBarcode(req.params.bc, req.user?.warehouseIds ?? null)
+    const result = await svc.getContainerByBarcode(req.params.bc, effectiveScopeOf(req))
     return successResponse(res, result, '查询成功')
   } catch (e) { next(e) }
 }
@@ -167,7 +177,7 @@ async function queryByBarcode(req, res, next) {
     const barcode = String(req.query.barcode || '').trim()
     if (!barcode) return res.status(400).json({ success: false, message: '缺少条码参数', data: null })
     const result = await svc.queryByBarcode(barcode, {
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, result, '查询成功')
   } catch (e) { next(e) }
@@ -181,7 +191,7 @@ async function queryByProduct(req, res, next) {
     const result = await svc.queryByProduct({
       productId,
       warehouseId,
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, result, '查询成功')
   } catch (e) { next(e) }
@@ -192,7 +202,7 @@ async function assignContainerLocation(req, res, next) {
     const containerId = +req.params.containerId
     const { locationId } = req.body
     if (!containerId || !locationId) return res.status(400).json({ success: false, message: 'containerId 和 locationId 必填', data: null })
-    const result = await svc.assignContainerLocation(containerId, locationId, req.user?.warehouseIds ?? null)
+    const result = await svc.assignContainerLocation(containerId, locationId, req.user?.warehouseIds ?? null, req.pda?.warehouseId ?? null)
     return successResponse(res, result, '上架成功')
   } catch (e) { next(e) }
 }

@@ -59,8 +59,11 @@ function PutawayRunner({ taskId }: { taskId: number }) {
       makePutawayFlow({
         submitPutaway: async ({ taskId: nextTaskId, containerId, locationId, deviatedFromSuggestion, suggestedLocationCode }) => {
           const result = await putawayAction.run(
-            (requestKey) => putawayInboundApi(nextTaskId, { containerId, locationId, deviatedFromSuggestion, suggestedLocationCode }, requestKey).then(() => undefined),
-            { containerId },
+            (requestKey, config) => (config
+              ? putawayInboundApi(nextTaskId, { containerId, locationId, deviatedFromSuggestion, suggestedLocationCode }, requestKey, config)
+              : putawayInboundApi(nextTaskId, { containerId, locationId, deviatedFromSuggestion, suggestedLocationCode }, requestKey)
+            ).then(() => undefined),
+            { taskId: nextTaskId, containerId },
           )
           if (result.kind === 'pending') {
             throw new Error('网络中断，上架结果待确认。请先确认结果，再决定是否重试。')

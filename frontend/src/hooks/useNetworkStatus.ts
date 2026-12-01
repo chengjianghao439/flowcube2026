@@ -104,6 +104,8 @@ export function useNetworkStatus() {
     refCount += 1
     startHeartbeat()
     listeners.add(setStatus)
+    // 同步首帧渲染与 useEffect 订阅间隙的全局状态变化
+    setStatus(globalStatus)
     return () => {
       listeners.delete(setStatus)
       refCount -= 1

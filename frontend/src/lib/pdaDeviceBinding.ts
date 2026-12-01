@@ -17,6 +17,17 @@ import { secureStorage } from '@/lib/secureStorage'
 
 const CREDENTIAL_KEY = 'flowcube-pda-device'
 const SESSION_KEY = 'flowcube-pda-session'
+const PRINTER_ID_KEY = 'flowcube:pdaLabelPrinterId'
+const PRINTER_META_KEY = 'flowcube:pdaLabelPrinterMeta'
+
+function clearStoredPdaPrinterCache() {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(PRINTER_ID_KEY)
+      localStorage.removeItem(PRINTER_META_KEY)
+    }
+  } catch { /* ignore */ }
+}
 
 interface PdaDeviceCredential {
   deviceCode: string
@@ -40,16 +51,24 @@ let bindingVersion = 0
 let persistence = Promise.resolve()
 let cachedCredential: PdaDeviceCredential | null = null
 let cachedSession: PdaDeviceSession | null = null
+let lastKnownWarehouseId: number | null | undefined = undefined
 let hydrated = false
 let hydrationFailed = false
 let hydrationPromise: Promise<boolean> | null = null
 const bindingListeners = new Set<() => void>()
+
+export function getLastKnownDeviceWarehouseId(): number | null | undefined {
+  return lastKnownWarehouseId
+}
 
 function emitDeviceBindingChange() {
   bindingVersion++
   bindingListeners.forEach(listener => {
     try { listener() } catch { /* ignore */ }
   })
+  if (typeof window !== 'undefined') {
+    try { window.dispatchEvent(new Event('pda:device-binding-change')) } catch { /* ignore */ }
+  }
 }
 
 export function subscribeDeviceBinding(listener: () => void): () => void {
@@ -104,6 +123,7 @@ export function initDeviceBinding(): Promise<boolean> {
       if (generation === bindingGeneration) {
         cachedCredential = credential
         cachedSession = credential ? session : null
+        lastKnownWarehouseId = cachedSession ? (cachedSession.warehouseId ?? null) : undefined
       }
       hydrationFailed = false
       return true
@@ -111,6 +131,7 @@ export function initDeviceBinding(): Promise<boolean> {
       if (generation !== bindingGeneration) return true
       cachedCredential = null
       cachedSession = null
+      lastKnownWarehouseId = undefined
       hydrationFailed = true
       return false
     } finally {
@@ -120,6 +141,15 @@ export function initDeviceBinding(): Promise<boolean> {
     }
   })()
   return hydrationPromise
+}
+
+/** 启动水合失败后重新尝试从加密存储加载，避免一次异常永久锁死门控 */
+export function retryInitDeviceBinding(): Promise<boolean> {
+  if (hydrationFailed) {
+    hydrated = false
+    hydrationFailed = false
+  }
+  return initDeviceBinding()
 }
 
 export function getDeviceCredential(): PdaDeviceCredential | null {
@@ -135,8 +165,12 @@ export function saveDeviceCredential(deviceCode: string, deviceSecret: string) {
   }
   bindingGeneration++
   sessionRevision++
+  hydrated = true
+  hydrationFailed = false
   cachedCredential = payload
   cachedSession = null
+  lastKnownWarehouseId = undefined
+  clearStoredPdaPrinterCache()
   emitDeviceBindingChange()
   return persistChange(async () => {
     await secureStorage.removeItem(SESSION_KEY)
@@ -148,8 +182,12 @@ export function saveDeviceCredential(deviceCode: string, deviceSecret: string) {
 export function clearDeviceBinding() {
   bindingGeneration++
   sessionRevision++
+  hydrated = true
+  hydrationFailed = false
   cachedCredential = null
   cachedSession = null
+  lastKnownWarehouseId = undefined
+  clearStoredPdaPrinterCache()
   emitDeviceBindingChange()
   return persistChange(async () => {
     await secureStorage.removeItem(CREDENTIAL_KEY)
@@ -165,8 +203,13 @@ export function getDeviceSession(): PdaDeviceSession | null {
 }
 
 export function saveDeviceSession(session: PdaDeviceSession) {
+  const nextWarehouseId = session.warehouseId ?? null
+  if (lastKnownWarehouseId !== undefined && lastKnownWarehouseId !== nextWarehouseId) {
+    clearStoredPdaPrinterCache()
+  }
   sessionRevision++
   cachedSession = session
+  lastKnownWarehouseId = nextWarehouseId
   emitDeviceBindingChange()
   return persistChange(() => secureStorage.setItem(SESSION_KEY, JSON.stringify(session)))
 }

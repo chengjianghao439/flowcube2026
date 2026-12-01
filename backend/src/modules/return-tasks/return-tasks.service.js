@@ -687,7 +687,7 @@ async function findPutawayContainer(taskId, barcode, access = {}) {
 async function findPutawayLocation(taskId, barcode, access = {}) {
   const task = await findPutawayTask(taskId, access)
   const { findByCode } = require('../locations/locations.service')
-  const location = await findByCode(String(barcode).trim())
+  const location = await findByCode(String(barcode).trim(), [Number(task.warehouse_id)])
   if (Number(location.warehouseId) !== Number(task.warehouse_id)) throw new AppError('库位和退货任务不在同一仓库', 400)
   return { id: Number(location.id), code: location.code, warehouseId: Number(location.warehouseId), status: Number(location.status) }
 }

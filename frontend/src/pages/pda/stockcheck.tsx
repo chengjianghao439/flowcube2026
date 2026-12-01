@@ -132,6 +132,10 @@ function CheckWork({ checkId }: { checkId: number }) {
         err(`${bc} 不是在库条码，不能盘点`)
         return 'rejected'
       }
+      if (d.lockedByTaskId) {
+        err(`${bc} 正在拣货占用中，不能录入盘点`)
+        return 'rejected'
+      }
       if (d.individual) {
         setScanned(prev => [...prev, { barcode: d.barcode, individual: true, bookQty: 1, countedQty: 1, countedQtyText: '1' }])
         ok(`单件 ${d.barcode} 计 1（已扫 ${scanned.length + 1} 个）`)
@@ -151,12 +155,22 @@ function CheckWork({ checkId }: { checkId: number }) {
   const submit = useCallback(() => {
     if (!activeItem) return
     if (saveAction.submitBlocked) { err(saveAction.blockedReason || '当前不可提交'); return }
-    const requestBody = { scans: scanned.map(s => s.individual ? { barcode: s.barcode } : { barcode: s.barcode, countedQty: s.countedQty }) }
+    const allowDecimal = allowDecimalOf(activeItem.productId)
+    for (const s of scanned) {
+      if (s.individual) continue
+      const raw = s.countedQtyText.trim()
+      if (!raw) { err(`请填写 ${s.barcode} 的实盘数量（盘亏请显式填 0）`); return }
+      const n = Number(raw)
+      if (!Number.isFinite(n) || n < 0) { err(`${s.barcode} 实盘数量不能为负数`); return }
+      if (!allowDecimal && !Number.isInteger(n)) { err(`${s.barcode} 该商品只允许填写整数数量`); return }
+      if (s.bookQty != null && n > s.bookQty + 1e-9) { err(`${s.barcode} 实盘数量不能大于账面数 ${s.bookQty}`); return }
+    }
+    const requestBody = { scans: scanned.map(s => s.individual ? { barcode: s.barcode } : { barcode: s.barcode, countedQty: roundQuantity(Number(s.countedQtyText.trim())) }) }
     saveAction.run(
       (requestKey, config, metadata) => saveCheckItemScansApi(checkId, Number(metadata!.itemId), (metadata!.requestBody as typeof requestBody).scans, requestKey, config),
       { checkId, itemId: activeItem.id, productName: activeItem.productName, requestBody },
     ).catch((e: unknown) => err(formatPdaErrorMessage((e as { message?: string })?.message, '记录失败，请重试')))
-  }, [activeItem, scanned, checkId, saveAction, err])
+  }, [activeItem, allowDecimalOf, scanned, checkId, saveAction, err])
 
   const totalCounted = useMemo(() => roundQuantity(scanned.reduce((sum, s) => sum + s.countedQty, 0)), [scanned])
   const diffPreview = useMemo(() => {
@@ -180,7 +194,14 @@ function CheckWork({ checkId }: { checkId: number }) {
     return (
       <div className="flex min-h-screen flex-col bg-background">
         <PdaHeader title={activeItem.productCode || '盘点作业'} subtitle={`账面 ${activeItem.bookQty} ${activeItem.unit} · ${activeItem.bookContainerCount} 个在库条码`}
-          backLabel="← 商品列表" onBack={() => { setActiveItem(null); setScanned([]) }} />
+          backLabel="← 商品列表" onBack={() => {
+            if (saveAction.phase === 'submitting' || saveAction.submitBlocked) {
+              err(saveAction.blockedReason || '盘点正在提交或待确认，暂不能退出当前商品')
+              return
+            }
+            setActiveItem(null)
+            setScanned([])
+          }} />
         <PdaFlash flash={flash} />
         <div className="max-w-md mx-auto flex-1 space-y-3 overflow-y-auto p-3 w-full">
           {recoveryNotice}

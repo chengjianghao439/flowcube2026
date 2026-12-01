@@ -5,7 +5,7 @@ const { MOVE_TYPE, writeInventoryLog } = require('../../engine/inventoryEngine')
 const { SOURCE_TYPE, getAvailableStockForDecision, syncStockFromContainers, CONTAINER_STATUS, lockStockDimension } = require('../../engine/containerEngine')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
-const { transferScopeFilter, assertTransferInScope } = require('../../utils/warehouseScope')
+const { transferScopeFilter, assertTransferInScope, assertInScope } = require('../../utils/warehouseScope')
 const { assertStatusAction } = require('../../constants/documentStatusRules')
 const { TRANSFER_EVENT, record: recordTransferEvent } = require('./transfer-events.service')
 const { getRequestId } = require('../../utils/requestContext')
@@ -272,7 +272,7 @@ async function scanOut(id, { containerBarcode }, operator, requestKey, scopeWare
   try {
     await conn.beginTransaction()
     const orderRow = await lockStatusRow(conn, { table: 'transfer_orders', id, entityName: '调拨单' })
-    assertTransferInScope(scopeWarehouseIds, orderRow.from_warehouse_id, orderRow.to_warehouse_id)
+    assertInScope(scopeWarehouseIds, orderRow.from_warehouse_id, '调拨源仓')
     // 设备绑定仓拦截（对齐 putaway/warehouse-tasks 范式）：扫出必须由源仓设备执行
     if (pdaWarehouseId != null && Number(pdaWarehouseId) !== Number(orderRow.from_warehouse_id)) {
       throw new AppError('设备绑定仓库与调拨源仓不一致，无法扫出', 403, 'PDA_WAREHOUSE_MISMATCH')
@@ -386,7 +386,7 @@ async function scanIn(id, { containerBarcode, locationId }, operator, requestKey
   try {
     await conn.beginTransaction()
     const orderRow = await lockStatusRow(conn, { table: 'transfer_orders', id, entityName: '调拨单' })
-    assertTransferInScope(scopeWarehouseIds, orderRow.from_warehouse_id, orderRow.to_warehouse_id)
+    assertInScope(scopeWarehouseIds, orderRow.to_warehouse_id, '调拨目标仓')
     // 设备绑定仓拦截（对齐 putaway/warehouse-tasks 范式）：扫入必须由目标仓设备执行
     if (pdaWarehouseId != null && Number(pdaWarehouseId) !== Number(orderRow.to_warehouse_id)) {
       throw new AppError('设备绑定仓库与调拨目标仓不一致，无法扫入', 403, 'PDA_WAREHOUSE_MISMATCH')

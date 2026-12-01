@@ -31,12 +31,16 @@ import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 @CapacitorPlugin(name = "PdaAppUpdate")
 public class PdaAppUpdatePlugin extends Plugin {
 
     private static final long MAX_APK_BYTES = 150L * 1024 * 1024;
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final AtomicBoolean downloading = new AtomicBoolean(false);
+    private volatile String activeInstallApkName = null;
 
     private boolean hasInstallPermission() {
         return Build.VERSION.SDK_INT < Build.VERSION_CODES.O
@@ -102,33 +106,49 @@ public class PdaAppUpdatePlugin extends Plugin {
             call.reject("更新地址必须来自安装包配置的 HTTPS 服务器");
             return;
         }
-        call.resolve();
+        if (executor.isShutdown()) {
+            call.reject("更新服务已关闭，请重新打开应用");
+            return;
+        }
+        if (!downloading.compareAndSet(false, true)) {
+            call.reject("更新包正在下载中，请稍候");
+            return;
+        }
 
-        executor.execute(() -> {
-            File partial = null;
-            try {
-                if (!hasInstallPermission()) {
-                    emitProgress(operationId, "permission_required", 0, "请开启此应用的安装授权");
-                    return;
+        try {
+            executor.execute(() -> {
+                File partial = null;
+                try {
+                    if (!hasInstallPermission()) {
+                        emitProgress(operationId, "permission_required", 0, "请开启此应用的安装授权");
+                        return;
+                    }
+                    emitProgress(operationId, "starting", 0, "准备下载更新包");
+                    partial = downloadApk(downloadUrl, operationId);
+                    File apkFile = partial;
+                    if (!expectedSha256.equalsIgnoreCase(sha256Of(apkFile))) {
+                        throw new Exception("更新包 SHA-256 校验失败");
+                    }
+                    verifyApkVersion(apkFile, expectedVersionCode);
+                    apkFile = new File(partial.getParentFile(), expectedSha256.toLowerCase(Locale.ROOT) + ".apk");
+                    Os.rename(partial.getAbsolutePath(), apkFile.getAbsolutePath());
+                    partial = null;
+                    activeInstallApkName = apkFile.getName();
+                    emitProgress(operationId, "downloaded", 100, "下载完成，准备安装");
+                    installApk(apkFile, operationId);
+                } catch (Exception e) {
+                    emitProgress(operationId, "error", 0, e.getMessage() == null ? "下载失败" : e.getMessage());
+                } finally {
+                    if (partial != null) partial.delete();
+                    downloading.set(false);
                 }
-                emitProgress(operationId, "starting", 0, "准备下载更新包");
-                partial = downloadApk(downloadUrl, operationId);
-                File apkFile = partial;
-                if (!expectedSha256.equalsIgnoreCase(sha256Of(apkFile))) {
-                    throw new Exception("更新包 SHA-256 校验失败");
-                }
-                verifyApkVersion(apkFile, expectedVersionCode);
-                apkFile = new File(partial.getParentFile(), expectedSha256.toLowerCase(Locale.ROOT) + ".apk");
-                Os.rename(partial.getAbsolutePath(), apkFile.getAbsolutePath());
-                partial = null;
-                emitProgress(operationId, "downloaded", 100, "下载完成，准备安装");
-                installApk(apkFile, operationId);
-            } catch (Exception e) {
-                emitProgress(operationId, "error", 0, e.getMessage() == null ? "下载失败" : e.getMessage());
-            } finally {
-                if (partial != null) partial.delete();
-            }
-        });
+            });
+        } catch (RejectedExecutionException error) {
+            downloading.set(false);
+            call.reject("更新服务已关闭，请重新打开应用");
+            return;
+        }
+        call.resolve();
     }
 
     private String sha256Of(File file) throws Exception {
@@ -179,7 +199,9 @@ public class PdaAppUpdatePlugin extends Plugin {
             connection.setRequestProperty("Cache-Control", "no-cache, no-store");
             connection.setRequestProperty("Accept-Encoding", "identity");
             if (connection.getResponseCode() != HttpURLConnection.HTTP_OK) throw new Exception("更新服务器未返回完整安装包");
-            long contentLength = connection.getContentLength();
+            long contentLength = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
+                ? connection.getContentLengthLong()
+                : connection.getContentLength();
             if (contentLength <= 0 || contentLength > MAX_APK_BYTES) throw new Exception("更新包长度无效或超出大小限制");
 
             File parent = new File(getContext().getCacheDir(), "updates");
@@ -270,7 +292,9 @@ public class PdaAppUpdatePlugin extends Plugin {
     private void pruneOldUpdates(File updatesDir) {
         File[] files = updatesDir.listFiles();
         if (files == null) return;
+        String activeName = activeInstallApkName;
         for (File file : files) {
+            if (activeName != null && activeName.equals(file.getName())) continue;
             if (file.isFile() && (file.getName().endsWith(".apk") || file.getName().endsWith(".part"))) {
                 file.delete();
             }

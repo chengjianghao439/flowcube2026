@@ -3,9 +3,19 @@ const { successResponse } = require('../../utils/response')
 const { extractRequestKey } = require('../../utils/requestKey')
 const { getOperatorFromRequest } = require('../../utils/operator')
 
+const effectiveScopeOf = (req) => {
+  const userScope = req.user?.warehouseIds ?? null
+  const pdaWh = req.pda?.warehouseId ?? null
+  if (pdaWh == null) return userScope
+  const id = Number(pdaWh)
+  if (!Number.isFinite(id) || id <= 0) return []
+  if (Array.isArray(userScope)) return userScope.map(Number).includes(id) ? [id] : []
+  return [id]
+}
+
 const pendingContainers = async (req, res, next) => {
   try {
-    const data = await svc.listAllPendingPutawayContainers(req.user?.warehouseIds ?? null)
+    const data = await svc.listAllPendingPutawayContainers(effectiveScopeOf(req))
     return successResponse(res, data)
   } catch (e) { next(e) }
 }
@@ -30,7 +40,7 @@ const list = async (req, res, next) => {
       endDate: endDate || null,
       remark: remark || null,
       supplierId: supplierId ? +supplierId : null,
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, data)
   } catch (e) { next(e) }
@@ -61,7 +71,7 @@ const create = async (req, res, next) => {
 }
 
 const detail = async (req, res, next) => {
-  try { return successResponse(res, await svc.findById(+req.params.id, req.user?.warehouseIds ?? null)) } catch (e) { next(e) }
+  try { return successResponse(res, await svc.findById(+req.params.id, effectiveScopeOf(req))) } catch (e) { next(e) }
 }
 
 const editContext = async (req, res, next) => {
@@ -100,7 +110,7 @@ const reprint = async (req, res, next) => {
 
 const containers = async (req, res, next) => {
   try {
-    return successResponse(res, await svc.listContainers(+req.params.id, req.user?.warehouseIds ?? null))
+    return successResponse(res, await svc.listContainers(+req.params.id, effectiveScopeOf(req)))
   } catch (e) { next(e) }
 }
 

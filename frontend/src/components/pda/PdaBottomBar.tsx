@@ -20,12 +20,7 @@ export default function PdaBottomBar({
   return (
     <div
       className={`sticky bottom-0 z-20 mt-auto border-t border-border bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/85 ${className}`}
-      style={{
-        paddingTop: 12,
-        paddingLeft: 12,
-        paddingRight: 12,
-        paddingBottom: 'max(12px, env(safe-area-inset-bottom))',
-      }}
+      style={{ padding: 12 }}
     >
       <div className={`mx-auto flex h-full max-w-md flex-col gap-2 ${contentClassName}`.trim()}>
         {children}

@@ -16,7 +16,16 @@ const cycleCandidates = async(req,res,next)=>{ try{return successResponse(res,aw
 const cycleRules = async(req,res,next)=>{ try{return successResponse(res,await cycle.getCycleRules({ warehouseId:req.query.warehouseId?+req.query.warehouseId:0, scopeWarehouseIds:req.user?.warehouseIds??null }),'查询成功')}catch(e){next(e)} }
 const saveCycleRules = async(req,res,next)=>{ try{return successResponse(res,await cycle.saveCycleRules({ warehouseId:req.body.warehouseId?+req.body.warehouseId:0, rules:req.body.rules, scopeWarehouseIds:req.user?.warehouseIds }),'规则已保存')}catch(e){next(e)} }
 const coverage = async(req,res,next)=>{ try{return successResponse(res,await cycle.getCoverage({ warehouseId:req.query.warehouseId?+req.query.warehouseId:null, scopeWarehouseIds:req.user?.warehouseIds??null }),'查询成功')}catch(e){next(e)} }
-const pendingScanChecks = async(req,res,next)=>{ try{return successResponse(res,await svc.listPendingScanChecks(req.user?.warehouseIds??null),'查询成功')}catch(e){next(e)} }
-const scanItems = async(req,res,next)=>{ try{return successResponse(res,await svc.getScanItems(+req.params.id,req.user?.warehouseIds??null),'查询成功')}catch(e){next(e)} }
+const effectiveScopeOf = (req) => {
+  const userScope = req.user?.warehouseIds ?? null
+  const pdaWh = req.pda?.warehouseId ?? null
+  if (pdaWh == null) return userScope
+  const id = Number(pdaWh)
+  if (!Number.isFinite(id) || id <= 0) return []
+  if (Array.isArray(userScope)) return userScope.map(Number).includes(id) ? [id] : []
+  return [id]
+}
+const pendingScanChecks = async(req,res,next)=>{ try{return successResponse(res,await svc.listPendingScanChecks(effectiveScopeOf(req)),'查询成功')}catch(e){next(e)} }
+const scanItems = async(req,res,next)=>{ try{return successResponse(res,await svc.getScanItems(+req.params.id,effectiveScopeOf(req)),'查询成功')}catch(e){next(e)} }
 const saveItemScans = async(req,res,next)=>{ try{const data=await svc.saveItemContainerScans(+req.params.id,+req.params.itemId,req.body.scans,getOperatorFromRequest(req),req.user?.warehouseIds??null,require('../../utils/requestKey').extractRequestKey(req),req.pda?.warehouseId??null);return successResponse(res,data,`已记录 ${data.scannedContainers} 个条码`)}catch(e){next(e)} }
 module.exports = { list, detail, create, update, submit, refreshItem, cancel, recomputeAbc, listAbc, cycleCandidates, cycleRules, saveCycleRules, coverage, pendingScanChecks, scanItems, saveItemScans }

@@ -16,12 +16,14 @@ import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
 import { PdaEmptyCard, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
+import { qty as formatQty } from '@/lib/format'
+import { roundQuantity } from '@/lib/qtyStep'
 
 function TransferCard({ order, phase, onTap }: { order: TransferOrder; phase: 'out' | 'in'; onTap: () => void }) {
   const lineCount = order.items?.length ?? 0
-  const planned  = order.items?.reduce((s, i) => s + (i.quantity ?? 0), 0) ?? 0
-  const deducted = order.items?.reduce((s, i) => s + (i.deductedQty ?? 0), 0) ?? 0
-  const received = order.items?.reduce((s, i) => s + (i.receivedQty ?? 0), 0) ?? 0
+  const planned  = roundQuantity(order.items?.reduce((s, i) => s + (i.quantity ?? 0), 0) ?? 0)
+  const deducted = roundQuantity(order.items?.reduce((s, i) => s + (i.deductedQty ?? 0), 0) ?? 0)
+  const received = roundQuantity(order.items?.reduce((s, i) => s + (i.receivedQty ?? 0), 0) ?? 0)
   return (
     <PdaCard>
       <div className="space-y-3">
@@ -29,13 +31,13 @@ function TransferCard({ order, phase, onTap }: { order: TransferOrder; phase: 'o
           <div className="min-w-0">
             <p className="font-mono font-semibold text-foreground whitespace-normal [overflow-wrap:anywhere]">{order.orderNo}</p>
             <PdaOverviewText>{`${order.fromWarehouseName} → ${order.toWarehouseName}`}</PdaOverviewText>
-            <p className="text-sm text-muted-foreground mt-0.5">{lineCount} 种商品 · 计划 {planned}</p>
+            <p className="text-sm text-muted-foreground mt-0.5">{lineCount} 种商品 · 计划 {formatQty(planned)}</p>
           </div>
           <SoftStatusLabel label={phase === 'out' ? '待出库' : '在途'} tone={phase === 'out' ? 'active' : 'warning'} />
         </div>
         {phase === 'out'
-          ? <p className="text-xs text-muted-foreground">已出库 {deducted}</p>
-          : <p className="text-xs text-muted-foreground">已出库 {deducted} · 已入库 {received}</p>}
+          ? <p className="text-xs text-muted-foreground">已出库 {formatQty(deducted)}</p>
+          : <p className="text-xs text-muted-foreground">已出库 {formatQty(deducted)} · 已入库 {formatQty(received)}</p>}
         <Button size="pda" className="w-full" variant={phase === 'out' ? 'default' : 'outline'} onClick={onTap}>
           {phase === 'out' ? '调出仓扫码出库' : '调入仓扫码入库'}
         </Button>

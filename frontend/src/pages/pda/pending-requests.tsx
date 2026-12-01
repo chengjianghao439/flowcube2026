@@ -2,12 +2,13 @@
  * PDA 待确认操作统一恢复页
  * 路由：/pda/pending-requests
  *
- * 集中展示当前操作员在本机尚未确认结果的关键操作记录，提供「回到原页面」、
- * 「查询原结果」和（仅对归属不明的历史记录）「清除历史记录」入口，避免操作员
- * 离开原页面后看不到顶部黄色横幅对应的待确认条目。
+ * 集中展示当前操作员在本机尚未确认结果的关键操作记录（含拆分待确认记录），
+ * 提供「前往原页面」、「查询原结果」与（仅对归属不明的历史记录）「清除历史记录」入口。
+ * 查询与清除严格复用 useCriticalPdaAction 的同源身份、固定配置、指纹与单据归属校验。
  */
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
+import { useQueryClient } from '@tanstack/react-query'
 import { CircleCheck } from 'lucide-react'
 import PdaHeader from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
@@ -15,9 +16,25 @@ import PdaFlash from '@/components/pda/PdaFlash'
 import { PdaEmptyCard } from '@/components/pda/PdaEmptyState'
 import { Button } from '@/components/ui/button'
 import { usePendingRequests, type PendingRequestRecord } from '@/hooks/usePendingRequests'
+import { usePdaSplitRecovery } from '@/hooks/usePdaSplitRecovery'
+import {
+  assertReceiptIdentity,
+  bodyFingerprint,
+  requestIdentity,
+  sameDeviceCode,
+} from '@/hooks/useCriticalPdaAction'
+import {
+  captureInboundEditOwner,
+  inboundEditConfig,
+  inboundEditOwnerCurrent,
+} from '@/hooks/useInboundTaskEditRecovery'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
-import { getOperationRequestStatusApi } from '@/api/operation-requests'
+import { getOperationRequestStatusApi, type OperationRequestStatus } from '@/api/operation-requests'
+import { getDeviceBindingGeneration } from '@/lib/pdaDeviceBinding'
+import { matchingCompactTerminal } from '@/lib/criticalTerminalStorage'
+import { criticalTerminalKey } from '@/lib/pendingRequestStorage'
+import { splitEndpoint } from '@/lib/pdaSplitRecovery'
 import { formatDisplayDateTime } from '@/lib/dateTime'
 import { formatPdaActionError } from '@/utils/displayFormatters'
 
@@ -28,15 +45,19 @@ function resolveTargetRoute(record: PendingRequestRecord): string | null {
 
   const mInbound = /^inbound\.receive\.(\d+)$/.exec(action)
   if (mInbound) return `/pda/receive/${mInbound[1]}`
+  const mPutaway = /^inbound\.putaway\.(\d+)$/.exec(action)
+  if (mPutaway) return `/pda/putaway/${mPutaway[1]}`
   if (action.startsWith('inbound.putaway')) return taskId > 0 ? `/pda/putaway/${taskId}` : '/pda/putaway'
 
-  const mPick = /^warehouse\.(?:pick|ready)\.(\d+)$/.exec(action)
+  const mPick = /^warehouse\.(?:pick-scan|pick|ready)\.(\d+)$/.exec(action)
   if (mPick) return `/pda/task/${mPick[1]}`
 
   const mCheck = /^warehouse\.check-scan\.(\d+)$/.exec(action)
   if (mCheck) return `/pda/check/${mCheck[1]}`
 
-  if (action === 'warehouse.sort-done') return '/pda/sort'
+  if (action === 'warehouse.sort' || action === 'warehouse.sort-done') {
+    return taskId > 0 ? `/pda/sort?taskId=${taskId}` : '/pda/sort'
+  }
   if (action.startsWith('package.') || action.startsWith('warehouse.pack-done')) {
     return taskId > 0 ? `/pda/pack/${taskId}` : '/pda/pack'
   }
@@ -59,48 +80,165 @@ function resolveTargetRoute(record: PendingRequestRecord): string | null {
   const mAdj = /^warehouse\.adjustment-(?:void|return)\.(\d+)$/.exec(action)
   if (mAdj) return `/pda/adjustments/${mAdj[1]}`
 
-  const mCancel = /^scan-log\.cancel-return(?:-box)?\.(\d+)$/.exec(action)
+  const mCancel = /^(?:scan-log|warehouse)\.cancel-return(?:-box)?\.(\d+)$/.exec(action)
   if (mCancel) return `/pda/cancel-return/${mCancel[1]}`
 
   if (action.startsWith('plastic_box.')) return '/pda/plastic-box'
   return null
 }
 
-function queryActionFor(record: PendingRequestRecord): string {
+const PACKAGE_SCOPED_BASES = new Set([
+  'package.add',
+  'package.remove-item',
+  'package.void',
+  'package.finish',
+  'package.print-label',
+])
+
+function legacyBaseAction(action: string): string | null {
+  if (/^warehouse\.pick-scan\.\d+$/.test(action)) return 'scan-log.pick'
+  if (/^warehouse\.ready\.\d+$/.test(action)) return 'warehouse.ready-to-ship'
+  if (/^warehouse\.check-scan\.\d+$/.test(action)) return 'scan-log.check'
+  if (action === 'warehouse.ship.confirm') return 'warehouse.ship'
+  if (/^package\.finish\.\d+$/.test(action)) return 'package.finish'
+  if (/^package\.print\.(?:\d+|none)$/.test(action)) return 'package.print-label'
+  if (/^warehouse\.pack-done\.(?:\d+|none)$/.test(action)) return 'warehouse.pack-done'
+  return null
+}
+
+function resolveQuerySpec(record: PendingRequestRecord): {
+  queryAction: string
+  expectedPackageId?: number
+  expectedTaskId?: number
+  blockedMessage?: string
+} {
   const mAdj = /^warehouse\.adjustment-(void|return)\.(\d+)$/.exec(record.action)
   if (mAdj) {
     const id = Number(mAdj[1] === 'return' ? record.metadata?.returnId : record.metadata?.voidId)
-    if (Number.isInteger(id) && id > 0) return record.action.replace(/\.\d+$/, `.${id}`)
+    if (record.unverifiedOwner || !Number.isInteger(id) || id <= 0) {
+      return { queryAction: '', blockedMessage: '该改单记录缺少明细定位，请前往原页面人工核对' }
+    }
+    return { queryAction: record.action.replace(/\.\d+$/, `.${id}`) }
   }
-  if (/^return\.(?:receive|check|putaway)\.\d+$/.test(record.action)) return record.action
-  if (/^transfer\.scan(?:Out|In)\.\d+$/.test(record.requestAction ?? '')) return record.requestAction!
-  return record.requestAction || record.action
+
+  const base = record.requestAction || legacyBaseAction(record.action) || record.action
+  if (PACKAGE_SCOPED_BASES.has(base)) {
+    const pkgId = Number(record.metadata?.packageId ?? 0)
+    if (!record.unverifiedOwner && Number.isInteger(pkgId) && pkgId > 0) {
+      return { queryAction: `${base}.${pkgId}`, expectedPackageId: pkgId }
+    }
+    return { queryAction: base }
+  }
+
+  if (base === 'warehouse.pack-done') {
+    const tid = Number(record.metadata?.taskId ?? 0)
+    if (!record.unverifiedOwner && Number.isInteger(tid) && tid > 0) {
+      return { queryAction: `warehouse.pack-done.${tid}`, expectedTaskId: tid }
+    }
+    return { queryAction: base }
+  }
+
+  if (/^return\.(?:receive|check|putaway)\.\d+$/.test(record.action)) {
+    return { queryAction: record.action }
+  }
+  if (/^transfer\.scan(?:Out|In)\.\d+$/.test(record.requestAction ?? '')) {
+    return { queryAction: record.requestAction! }
+  }
+  return { queryAction: base }
+}
+
+function assertExtraReceiptBinding(
+  record: PendingRequestRecord,
+  status: OperationRequestStatus,
+  spec: ReturnType<typeof resolveQuerySpec>,
+) {
+  assertReceiptIdentity(record, status)
+  if (spec.expectedPackageId != null) {
+    if (status.resourceId != null && Number(status.resourceId) !== spec.expectedPackageId) {
+      throw new Error('返回结果与原箱子不一致，请保留记录并核对')
+    }
+    if (spec.queryAction.startsWith('package.print-label.')) {
+      const job = (status.data as { job?: { refId?: number } } | null)?.job
+      if (job && job.refId != null && Number(job.refId) !== spec.expectedPackageId) {
+        throw new Error('打印任务与原箱子不一致，请保留记录并核对')
+      }
+    }
+  }
+  if (spec.expectedTaskId != null && status.resourceId != null && Number(status.resourceId) !== spec.expectedTaskId) {
+    throw new Error('返回结果与原任务不一致，请保留记录并核对')
+  }
 }
 
 export default function PdaPendingRequestsPage() {
   const navigate = useNavigate()
-  const { records, removePending, discardUnclaimed, storageError } = usePendingRequests()
+  const qc = useQueryClient()
+  const { records, removePending, discardUnclaimed, storageError, isPendingCurrent } = usePendingRequests()
+  const splitRecovery = usePdaSplitRecovery({ active: false })
+  const splitRecords = splitRecovery.records.filter(r => r.endpoint === splitEndpoint())
   const { flash, ok, err, warn } = usePdaFeedback()
   const networkStatus = useNetworkStatus()
   const [checkingKey, setCheckingKey] = useState<string | null>(null)
+
+  const totalCount = records.length + splitRecords.length
 
   async function handleCheck(record: PendingRequestRecord) {
     if (networkStatus !== 'online') {
       warn('当前网络未恢复，请先等待网络恢复后再查询')
       return
     }
+    const spec = resolveQuerySpec(record)
+    if (spec.blockedMessage) {
+      warn(spec.blockedMessage)
+      return
+    }
+    const owner = captureInboundEditOwner()
+    const bindingGen = getDeviceBindingGeneration()
+    if (record.endpoint && (record.endpoint !== owner.baseURL || !sameDeviceCode(record))) {
+      err('服务器或设备已变化，请回原服务器和设备确认上次结果')
+      return
+    }
+    if (isPendingCurrent && !isPendingCurrent(record)) {
+      err('原请求记录已变化，请刷新后核对')
+      return
+    }
+    const isStillCurrent = () =>
+      inboundEditOwnerCurrent(owner)
+      && sameDeviceCode(record)
+      && (!isPendingCurrent || isPendingCurrent(record))
+
     setCheckingKey(record.requestKey)
     try {
-      const status = await getOperationRequestStatusApi(record.requestKey, queryActionFor(record))
+      if (record.endpoint && owner.userId) {
+        await matchingCompactTerminal(criticalTerminalKey(owner.userId, record.requestKey), record)
+      }
+      if (record.requestFingerprint && await bodyFingerprint(requestIdentity(record)) !== record.requestFingerprint) {
+        throw new Error('原请求正文或单据定位已变化，请保留记录并人工核对')
+      }
+      if (!isStillCurrent()) return
+
+      const config = { ...inboundEditConfig(owner), _pdaBindingGeneration: bindingGen }
+      const status = await getOperationRequestStatusApi(record.requestKey, spec.queryAction, config)
+      if (!isStillCurrent()) return
+
+      assertExtraReceiptBinding(record, status, spec)
       if (status.status === 'success') {
         if (record.unverifiedOwner) discardUnclaimed(record.action, record.requestKey)
-        await removePending(record.action, record.requestKey, 'success', status.data, record)
+        const removed = await removePending(record.action, record.requestKey, 'success', status.data, record)
+        if (removed === false) {
+          warn('原记录状态已变化，请刷新核对后再继续')
+          return
+        }
+        await qc.invalidateQueries()
         ok(`「${record.label}」已确认成功，无需重复操作`)
         return
       }
       if (status.status === 'failed') {
         if (record.unverifiedOwner) discardUnclaimed(record.action, record.requestKey)
-        await removePending(record.action, record.requestKey, 'failed', undefined, record)
+        const removed = await removePending(record.action, record.requestKey, 'failed', undefined, record)
+        if (removed === false) {
+          warn('原记录状态已变化，请刷新核对后再继续')
+          return
+        }
         warn(`「${record.label}」确认未生效，可返回原页面重新提交`)
         return
       }
@@ -108,7 +246,7 @@ export default function PdaPendingRequestsPage() {
         warn(status.message || '系统仍在处理中，请稍后再查')
         return
       }
-      warn('暂时查不到原记录，请返回原页面核对业务状态后再决定是否重扫')
+      warn('暂时查不到原记录，请前往原页面核对业务状态后再决定是否重扫')
     } catch (error: unknown) {
       err(formatPdaActionError(error, '查询原结果失败，请稍后重试'))
     } finally {
@@ -120,7 +258,7 @@ export default function PdaPendingRequestsPage() {
     <div className="flex min-h-screen flex-col bg-background">
       <PdaHeader
         title="待确认操作"
-        subtitle={`共 ${records.length} 条记录`}
+        subtitle={`共 ${totalCount} 条记录`}
         onBack={() => navigate('/pda')}
       />
       <PdaFlash flash={flash} />
@@ -132,7 +270,26 @@ export default function PdaPendingRequestsPage() {
           </div>
         )}
 
-        {records.length === 0 ? (
+        {splitRecords.length > 0 && (
+          <PdaCard className="border-warning/30 bg-warning/10 space-y-2">
+            <p className="text-sm font-semibold text-warning-ink">
+              整件拆分待确认（{splitRecords.length} 条）
+            </p>
+            <p className="text-xs text-warning-ink">
+              存在尚未核对结果的拆分提交，请进入专用核对页确认。
+            </p>
+            <Button
+              type="button"
+              size="lg"
+              className="min-h-11 w-full px-3"
+              onClick={() => navigate('/pda/split-recovery')}
+            >
+              前往拆分结果核对
+            </Button>
+          </PdaCard>
+        )}
+
+        {totalCount === 0 ? (
           <PdaEmptyCard
             icon={<CircleCheck className="h-12 w-12 text-success-ink" />}
             title="当前没有待确认操作"

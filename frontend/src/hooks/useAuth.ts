@@ -10,6 +10,7 @@ import { useWorkspaceStore } from '@/store/workspaceStore'
 import { syncPdaLabelPrinterBinding } from '@/lib/pdaRuntime'
 import { ensureDeviceSession } from '@/api/pda-session'
 import { resolveErpLoginDestination } from '@/router/erpLoginDestination'
+import { getHashRouterWindowLocation } from '@/router/hashLocation'
 
 export type LoginMutationVars = LoginParams
 
@@ -49,6 +50,11 @@ export function useLogin(redirectTo?: string) {
       const destination = isPdaLogin
         ? redirectTo || '/pda'
         : resolveErpLoginDestination(useAuthStore.getState().user, redirectTo)
+      // PdaGuestRoute 在 login() 后已自动切到 /pda；若操作员在异步同步完成前已点入具体作业页，不要强行拉回首页
+      if (isPdaLogin) {
+        const currentPath = getHashRouterWindowLocation().pathname
+        if (currentPath !== '/pda/login' && currentPath !== '/pda' && currentPath !== '/pda/') return
+      }
       navigate(destination, { replace: true })
     },
   })

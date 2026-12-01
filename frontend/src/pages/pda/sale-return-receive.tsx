@@ -209,23 +209,32 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
         <ReturnLabelReceiptView receipt={labelReceipt} />
         {notices}
         {/* 产品列表 */}
-        {step === 'select' && productList.map(p => (
-          <PdaCard key={p.productId} className="w-full" active={p.totalExpected > p.totalReceived} onClick={locked ? undefined : () => selectProduct(p.productId)}>
-            <div className="flex justify-between items-center">
-              <div className="min-w-0 flex-1 text-left">
-                <PdaProductIdentity code={p.productCode} name={p.productName} view="overview" />
+        {step === 'select' && productList.map(p => {
+          const isCheckPhase = taskPhase === 'check'
+          const targetTotal = isCheckPhase ? p.totalReceived : p.totalExpected
+          const doneTotal = isCheckPhase ? p.totalChecked : p.totalReceived
+          const pendingLine = targetTotal > doneTotal
+          const pct = targetTotal > 0 ? Math.min(100, (doneTotal / targetTotal) * 100) : 0
+          return (
+            <PdaCard key={p.productId} className="w-full" active={pendingLine} onClick={locked ? undefined : () => selectProduct(p.productId)}>
+              <div className="flex justify-between items-center">
+                <div className="min-w-0 flex-1 text-left">
+                  <PdaProductIdentity code={p.productCode} name={p.productName} view="overview" />
+                </div>
+                <div className="shrink-0 ml-2 text-right text-sm text-muted-foreground">
+                  {isCheckPhase
+                    ? `已收 ${p.totalReceived} / 已质检 ${p.totalChecked}`
+                    : `应退 ${p.totalExpected} / 已收 ${p.totalReceived}`}
+                </div>
               </div>
-              <div className="shrink-0 ml-2 text-right text-sm text-muted-foreground">
-                应退 {p.totalExpected} / 已收 {p.totalReceived}
-              </div>
-            </div>
-            {p.totalExpected > p.totalReceived && (
-              <div className="mt-2 h-1.5 bg-muted rounded-full overflow-hidden">
-                <div className="h-full bg-info/100 rounded-full" style={{ width: `${(p.totalReceived / p.totalExpected) * 100}%` }} />
-              </div>
-            )}
-          </PdaCard>
-        ))}
+              {pendingLine && (
+                <div className="mt-2 h-1.5 bg-muted rounded-full overflow-hidden">
+                  <div className="h-full bg-info/100 rounded-full" style={{ width: `${pct}%` }} />
+                </div>
+              )}
+            </PdaCard>
+          )
+        })}
 
         {/* 数量录入 */}
         {step === 'qty' && selectedProduct && (
@@ -258,7 +267,9 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
         {step === 'check' && selectedProduct && (
           <PdaCard>
             <div className="mb-3"><PdaProductIdentity code={selectedProduct.productCode} name={selectedProduct.productName} view="detail" /></div>
-            <div className="text-sm text-muted-foreground mb-3">已收货：{selectedProduct.totalReceived} {selectedProduct.unit}</div>
+            <div className="text-sm text-muted-foreground mb-3">
+              已收货：{selectedProduct.totalReceived} {selectedProduct.unit} · 待质检：{roundQuantity(selectedProduct.totalReceived - selectedProduct.totalChecked)} {selectedProduct.unit}
+            </div>
             <div className="mb-3">
               <span className="text-sm">质检通过数量：</span>
               <Input aria-label="质检通过数量" data-scanner-manual="true" disabled={locked} quantity type="number" inputMode={allowDecimal ? 'decimal' : 'numeric'} min={0} step={qtyStep(allowDecimal)} value={boxes[0] ?? ''} className="min-h-11 text-lg mt-1"
@@ -275,25 +286,29 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
         )}
       </div>
 
-      <PdaBottomBar>
-        {step === 'select' && (
-          <PdaScanner onScan={handleScan} disabled={locked} placeholder="扫描商品条码…" />
-        )}
-        {step === 'qty' && selectedProduct && totalQty > 0 && (
-          <Button size="lg" className="px-3 w-full h-12 text-lg" disabled={locked || !canReceive}
-            onClick={() => void doReceive()}
-          >
-            {`确认收货 ${totalQty} ${selectedProduct.unit}`}
-          </Button>
-        )}
-        {step === 'check' && selectedProduct && ((Number.isFinite(passedQtyNum) && passedQtyNum > 0) || (Number.isFinite(rejectedQtyNum) && rejectedQtyNum > 0)) && (
-          <Button size="lg" className="px-3 w-full h-12 text-lg" disabled={locked || !canCheck}
-            onClick={() => void doCheck()}
-          >
-            确认质检：合格 {Number.isFinite(passedQtyNum) ? roundQuantity(passedQtyNum) : 0}{Number.isFinite(rejectedQtyNum) && rejectedQtyNum > 0 ? `，不合格 ${roundQuantity(rejectedQtyNum)}` : ''} {selectedProduct.unit}
-          </Button>
-        )}
-      </PdaBottomBar>
+      {(step === 'select'
+        || (step === 'qty' && selectedProduct && totalQty > 0)
+        || (step === 'check' && selectedProduct && ((Number.isFinite(passedQtyNum) && passedQtyNum > 0) || (Number.isFinite(rejectedQtyNum) && rejectedQtyNum > 0)))) && (
+        <PdaBottomBar>
+          {step === 'select' && (
+            <PdaScanner onScan={handleScan} disabled={locked} placeholder="扫描商品条码…" />
+          )}
+          {step === 'qty' && selectedProduct && totalQty > 0 && (
+            <Button size="lg" className="px-3 w-full h-12 text-lg" disabled={locked || !canReceive}
+              onClick={() => void doReceive()}
+            >
+              {`确认收货 ${totalQty} ${selectedProduct.unit}`}
+            </Button>
+          )}
+          {step === 'check' && selectedProduct && ((Number.isFinite(passedQtyNum) && passedQtyNum > 0) || (Number.isFinite(rejectedQtyNum) && rejectedQtyNum > 0)) && (
+            <Button size="lg" className="px-3 w-full h-12 text-lg" disabled={locked || !canCheck}
+              onClick={() => void doCheck()}
+            >
+              确认质检：合格 {Number.isFinite(passedQtyNum) ? roundQuantity(passedQtyNum) : 0}{Number.isFinite(rejectedQtyNum) && rejectedQtyNum > 0 ? `，不合格 ${roundQuantity(rejectedQtyNum)}` : ''} {selectedProduct.unit}
+            </Button>
+          )}
+        </PdaBottomBar>
+      )}
 
     </div>
   )

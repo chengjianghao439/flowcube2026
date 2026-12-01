@@ -174,7 +174,7 @@ export default function PdaPickingPage() {
   const tasks = data ?? []
   const tasksById = new Map(tasks.map(task => [task.id, task]))
 
-  const { data: skuData, isLoading: skuLoading, isError: skuError, refetch: refetchSku } = useQuery({
+  const { data: skuData, isLoading: skuLoading, isError: skuError } = useQuery({
     queryKey: ['pda-my-task-sku-summary'],
     queryFn: () => getMyTaskSkuSummaryApi().then(r => r ?? []),
     enabled: viewMode === 'sku',
@@ -204,7 +204,9 @@ export default function PdaPickingPage() {
   })
 
   function handleTaskStart(t: Pick<MyTask, 'id' | 'status'>) {
+    if (startMut.isPending || (startingId !== null && startingId !== t.id)) return
     if (t.status !== 1 && t.status !== 2) {
+      setStartingId(null)
       err('任务状态已变化，请刷新后重试')
       void refreshAll()
       return
@@ -217,7 +219,7 @@ export default function PdaPickingPage() {
   }
 
   async function handleTaskStartById(taskId: number) {
-    if (startMut.isPending) return
+    if (startMut.isPending || startingId !== null) return
     const knownTask = tasksById.get(taskId)
     if (knownTask) { handleTaskStart(knownTask); return }
     setStartingId(taskId)
@@ -258,7 +260,7 @@ export default function PdaPickingPage() {
         {(isError || (viewMode === 'sku' && skuError)) && (
           <div className="rounded-xl border border-destructive/30 bg-destructive/10 p-4 text-center">
             <p className="text-sm text-destructive-ink">加载失败</p>
-            <Button variant="outline" size="pda" className="mt-2" onClick={() => { void (viewMode === 'sku' && skuError ? refetchSku() : refetch()) }}>重试</Button>
+            <Button variant="outline" size="pda" className="mt-2" onClick={() => { void refreshAll() }}>重试</Button>
           </div>
         )}
 
@@ -288,7 +290,7 @@ export default function PdaPickingPage() {
                   key={t.id}
                   task={t}
                   onStart={() => handleTaskStart(t)}
-                  starting={startingId === t.id && startMut.isPending}
+                  starting={startingId !== null && (startingId === t.id || startMut.isPending)}
                 />
               ))
         )}

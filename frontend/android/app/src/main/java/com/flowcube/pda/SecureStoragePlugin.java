@@ -17,7 +17,6 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
-import java.security.SecureRandom;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -41,9 +40,8 @@ public class SecureStoragePlugin extends Plugin {
     private static final String KEY_ALIAS = "flowcube_pda_secure_key";
     private static final String PREFS_NAME = "flowcube_secure";
     private static final String ANDROID_KEYSTORE = "AndroidKeyStore";
-    private static final String SEP = ".";
 
-    private SecretKey getOrCreateKey() throws Exception {
+    private synchronized SecretKey getOrCreateKey() throws Exception {
         KeyStore ks = KeyStore.getInstance(ANDROID_KEYSTORE);
         ks.load(null);
         SecretKey existing = (SecretKey) ks.getKey(KEY_ALIAS, null);
@@ -64,6 +62,9 @@ public class SecureStoragePlugin extends Plugin {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.ENCRYPT_MODE, key);
         byte[] iv = cipher.getIV();
+        if (iv == null || iv.length != 12) {
+            throw new IllegalStateException("无效的加密初始化向量");
+        }
         byte[] enc = cipher.doFinal(plain.getBytes(StandardCharsets.UTF_8));
         byte[] out = new byte[iv.length + enc.length];
         System.arraycopy(iv, 0, out, 0, iv.length);
@@ -73,6 +74,9 @@ public class SecureStoragePlugin extends Plugin {
 
     private String decrypt(SecretKey key, byte[] data) throws Exception {
         int ivLen = 12; // GCM 标准 IV 12 字节
+        if (data == null || data.length < ivLen + 16) {
+            throw new IllegalArgumentException("密文长度无效");
+        }
         byte[] iv = new byte[ivLen];
         byte[] enc = new byte[data.length - ivLen];
         System.arraycopy(data, 0, iv, 0, ivLen);

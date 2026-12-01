@@ -145,6 +145,7 @@ async function scanProduct(code, scopeWarehouseIds = null, handoffTaskId = null)
      FROM warehouse_task_items wti
      JOIN warehouse_tasks wt ON wt.id = wti.task_id
      WHERE wt.status IN (${WT_STATUS.PICKING},${WT_STATUS.SORTING})
+       AND wt.deleted_at IS NULL
        AND wt.cancel_requested_at IS NULL
        AND wti.product_code = ?${scope.sql}${taskSql}
      ORDER BY wt.created_at ASC
@@ -161,6 +162,7 @@ async function scanProduct(code, scopeWarehouseIds = null, handoffTaskId = null)
        FROM warehouse_task_items wti
        JOIN warehouse_tasks wt ON wt.id = wti.task_id
        WHERE wt.status IN (${WT_STATUS.PICKING},${WT_STATUS.SORTING})
+         AND wt.deleted_at IS NULL
          AND wt.cancel_requested_at IS NULL
          AND (wti.product_code LIKE ? OR wti.product_name LIKE ?)${scope.sql}${taskSql}
        ORDER BY wt.created_at ASC

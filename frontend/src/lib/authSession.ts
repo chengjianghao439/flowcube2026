@@ -42,7 +42,10 @@ export function performSessionLogout(): void {
   clearPendingSessionStorage()
   // 退出时清理操作员期间的设备票据与默认打印机记忆（保留机器级设备绑定凭据，换班登录后重新换票）
   void clearDeviceSession()
-  try { localStorage.removeItem('flowcube:pdaLabelPrinterId') } catch { /* ignore */ }
+  try {
+    localStorage.removeItem('flowcube:pdaLabelPrinterId')
+    localStorage.removeItem('flowcube:pdaLabelPrinterMeta')
+  } catch { /* ignore */ }
   // fire-and-forget：不阻塞本地登出跳转
   void logoutApi(refreshToken)
   redirectReplaceToLogin()

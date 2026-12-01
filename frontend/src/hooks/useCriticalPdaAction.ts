@@ -22,12 +22,12 @@ function isUncertain(e: unknown) {
 }
 const deviceIdentity = () => ({ deviceCode: getDeviceCredential()?.deviceCode ?? null, deviceWarehouseId: getDeviceSession()?.warehouseId ?? null })
 const activeClaims = new Set<string>()
-async function bodyFingerprint(body: unknown) {
+export async function bodyFingerprint(body: unknown) {
   if (!crypto.subtle) throw Error('此客户端无法安全保存原内容，本次不发送')
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(body)))
   return [...new Uint8Array(digest)].map(n => n.toString(16).padStart(2, '0')).join('')
 }
-const requestIdentity = (record: PendingRequestRecord) => ({ action: record.action, requestAction: record.requestAction, taskId: record.metadata?.taskId ?? null, checkId: record.metadata?.checkId ?? null, itemId: record.metadata?.itemId ?? null, body: record.metadata?.requestBody })
+export const requestIdentity = (record: PendingRequestRecord) => ({ action: record.action, requestAction: record.requestAction, taskId: record.metadata?.taskId ?? null, checkId: record.metadata?.checkId ?? null, itemId: record.metadata?.itemId ?? null, body: record.metadata?.requestBody })
 const resource = (record: PendingRequestRecord) => {
   const adjustment = /^warehouse\.adjustment-(void|return)\.([1-9]\d*)$/.exec(record.action)
   if (adjustment) {
@@ -42,7 +42,7 @@ const resource = (record: PendingRequestRecord) => {
   const count = /^stockcheck\.scan\.([1-9]\d*)$/.exec(record.action)
   return receive ? { type: 'inbound_task', id: Number(receive[1]), kind: 'receive' } : count ? { type: 'stockcheck', id: Number(count[1]), kind: 'stockcheck' } : null
 }
-function assertReceiptIdentity(record: PendingRequestRecord, receipt: OperationRequestStatus) {
+export function assertReceiptIdentity(record: PendingRequestRecord, receipt: OperationRequestStatus) {
   const expected = resource(record)
   if (!expected) return
   if (receipt.resourceType != null && receipt.resourceType !== expected.type || receipt.resourceId != null && receipt.resourceId !== expected.id) throw Error('返回结果与原单据不一致，请保留原记录并核对')
@@ -62,7 +62,7 @@ function assertReceiptIdentity(record: PendingRequestRecord, receipt: OperationR
     }
   }
 }
-const sameDeviceCode = (record: PendingRequestRecord) => !record.endpoint || record.deviceCode === deviceIdentity().deviceCode
+export const sameDeviceCode = (record: PendingRequestRecord) => !record.endpoint || record.deviceCode === deviceIdentity().deviceCode
 const sameDevice = (record: PendingRequestRecord) => sameDeviceCode(record) && (!record.endpoint || record.deviceWarehouseId === deviceIdentity().deviceWarehouseId)
 
 type ConfirmContext = { recovered: boolean; requestKey: string }
@@ -143,10 +143,12 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
     setLastErrorMessage(status === 'failed' ? message || `${record.label}未执行，可检查原输入后重新提交。` : null)
     if (status === 'success') await onConfirmed?.(data as T, { recovered: true, requestKey: record.requestKey })
   }, [action, discardUnclaimed, onConfirmed, ownerKey, removePending])
+  const renderUserId = renderOwner.userId
   useEffect(() => {
-    if (!lostRecord || !active || renderOwner.userId == null || !sameDevice(lostRecord)) return
+    if (!lostRecord || !active || renderUserId == null || !sameDeviceCode(lostRecord)) return
+    if (view.busy || phase === 'confirming') return
     try {
-      const terminal = readCriticalTerminal(renderOwner.userId, lostRecord)
+      const terminal = readCriticalTerminal(renderUserId, lostRecord)
       if (!terminal) { setPhase('pending'); setPhaseMessage('原记录已变化但结果尚未确认，请保留原内容并人工核对。'); return }
       if (terminal.compact) { setPhase('pending'); setPhaseMessage('原操作已确认，请查询原结果详情；暂勿重新提交。'); return }
       assertReceiptIdentity(lostRecord, { status: terminal.status, data: terminal.data, message: '' })
@@ -155,7 +157,7 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
       if (terminal.status === 'success') void onConfirmed?.(terminal.data as T, { recovered: true, requestKey: lostRecord.requestKey })
       else setLastErrorMessage('已确认原操作未执行，可核对原输入后重新提交。')
     } catch (e) { setPhase('pending'); setPhaseMessage((e as Error).message) }
-  }, [active, lostRecord, onConfirmed, ownerKey, renderOwner])
+  }, [active, lostRecord, onConfirmed, ownerKey, phase, renderUserId, view])
   const query = useCallback(async (record: PendingRequestRecord, captured: ReturnType<typeof capture>) => {
     if (record.endpoint && captured.owner.userId) await matchingCompactTerminal(criticalTerminalKey(captured.owner.userId, record.requestKey), record)
     if (record.requestFingerprint && await bodyFingerprint(requestIdentity(record)) !== record.requestFingerprint) throw Error('原请求正文或单据定位已变化，请保留记录并人工核对')

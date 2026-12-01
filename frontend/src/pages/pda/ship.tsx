@@ -77,7 +77,7 @@ export default function PdaShipPage() {
     if (!routeTaskId) return
     let cancelled = false
     setLoading(true)
-    void getPackagesApi(routeTaskId)
+    void getPackagesApi(routeTaskId, { skipGlobalError: true })
       .then(async (pkgs) => {
         if (cancelled) return
         const activePkg = pkgs.find(p => p.status !== 3) ?? pkgs[0]
@@ -347,7 +347,7 @@ export default function PdaShipPage() {
                         <div className="min-w-0">
                           <PdaProductIdentity code={item.productCode} name={item.productName} view="detail" />
                         </div>
-                        <p className="font-bold text-primary shrink-0 ml-3">{item.qty}<span className="text-xs font-normal text-muted-foreground ml-0.5">{item.unit}</span></p>
+                        <p className="font-bold text-primary shrink-0 ml-3">{formatQty(item.qty)}<span className="text-xs font-normal text-muted-foreground ml-0.5">{item.unit}</span></p>
                       </div>
                     ))
                 }
@@ -386,15 +386,35 @@ export default function PdaShipPage() {
 
       <PdaBottomBar>
         {info ? (
-          <PdaCard className="flex items-center justify-between">
-            <span className="text-sm text-muted-foreground">{info.taskNo} · {info.customerName}</span>
-            <span className="text-sm font-bold text-foreground">{totalBoxes} 箱</span>
+          <PdaCard className="flex items-center justify-between gap-2">
+            <span className="min-w-0 truncate text-sm text-muted-foreground">{info.taskNo} · {info.customerName}</span>
+            <div className="flex shrink-0 items-center gap-2">
+              <span className="text-sm font-bold text-foreground">{totalBoxes} 箱</span>
+              <button
+                type="button"
+                className="min-h-11 px-2 text-xs text-muted-foreground hover:text-foreground"
+                disabled={shipMut.isPending || shipAction.submitBlocked}
+                onClick={() => { setInfo(null); setDoneTaskId(null) }}
+              >
+                切换
+              </button>
+            </div>
           </PdaCard>
         ) : null}
+        {info && currentCanShip ? (
+          <Button
+            size="pda"
+            className="w-full"
+            disabled={loading || shipMut.isPending || shipAction.submitBlocked}
+            onClick={() => shipMut.mutate({ taskId: info.warehouseTaskId })}
+          >
+            {shipMut.isPending ? '出库中…' : '确认本任务出库'}
+          </Button>
+        ) : null}
         <p className="pb-1 text-xs text-muted-foreground">扫描有效条码将立即确认本任务出库</p>
-        <PdaScanner onScan={handleScan} placeholder="扫描物流码或箱码" disabled={loading || shipMut.isPending || shipAction.submitBlocked}
+        <PdaScanner onScan={handleScan} placeholder="扫描物流码或箱码" busy={loading || shipMut.isPending} disabled={loading || shipMut.isPending || shipAction.submitBlocked}
           resolution={scanResolution ?? (pendingScanKey && shipAction.phase === 'failed' ? { requestKey: pendingScanKey, outcome: 'rejected' } : null)} />
-        {loading && <div className="flex items-center justify-center gap-2 py-1"><PdaLoading size={16} /><span className="text-xs text-muted-foreground">出库中…</span></div>}
+        {shipMut.isPending && <div className="flex items-center justify-center gap-2 py-1"><PdaLoading size={16} /><span className="text-xs text-muted-foreground">出库中…</span></div>}
       </PdaBottomBar>
 
     </div>

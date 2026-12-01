@@ -72,9 +72,19 @@ const createCancelReturnBoxScan = async (req, res, next) => {
   } catch (e) { next(e) }
 }
 
+const effectiveScopeOf = (req) => {
+  const userScope = req.user?.warehouseIds ?? null
+  const pdaWh = req.pda?.warehouseId ?? null
+  if (pdaWh == null) return userScope
+  const id = Number(pdaWh)
+  if (!Number.isFinite(id) || id <= 0) return []
+  if (Array.isArray(userScope)) return userScope.map(Number).includes(id) ? [id] : []
+  return [id]
+}
+
 const listByTask = async (req, res, next) => {
   try {
-    const data = await svc.findByTask(+req.params.taskId, req.user?.warehouseIds ?? null)
+    const data = await svc.findByTask(+req.params.taskId, effectiveScopeOf(req))
     return successResponse(res, data)
   } catch (e) { next(e) }
 }

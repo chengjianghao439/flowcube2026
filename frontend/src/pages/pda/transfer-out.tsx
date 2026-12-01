@@ -1,4 +1,6 @@
 import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
+import { qty as formatQty } from '@/lib/format'
+import { roundQuantity } from '@/lib/qtyStep'
 /**
  * PDA 调拨 · 调出仓扫码出库 — 路由 /pda/transfer-out/:id
  * 扫调出仓容器条码 → POST /transfer/:id/scan-out（整容器移到调入仓，标记在途）。
@@ -160,7 +162,7 @@ export default function PdaTransferOutPage() {
           */}
           <p className="text-xs text-muted-foreground">扫描调出仓库存条码，按整条码调拨出库（数量需不超过剩余可调量）</p>
           {(order.items ?? []).map(item => {
-            const remaining = Math.max(0, Number(item.quantity || 0) - Number(item.deductedQty ?? 0))
+            const remaining = Math.max(0, roundQuantity(Number(item.quantity || 0) - Number(item.deductedQty ?? 0)))
             return (
             <PdaCard key={item.id}>
               <div className="flex items-start justify-between gap-2">
@@ -168,9 +170,9 @@ export default function PdaTransferOutPage() {
                   <PdaProductIdentity code={item.productCode} name={item.productName} view="detail" />
                 </div>
                 <div className="text-right shrink-0">
-                  <p className="text-xs text-muted-foreground">计划 {item.quantity}</p>
-                  <p className="text-sm font-semibold text-warning-ink">已出库 {item.deductedQty ?? 0}</p>
-                  <p className="text-xs text-muted-foreground">剩余可调 {remaining}</p>
+                  <p className="text-xs text-muted-foreground">计划 {formatQty(item.quantity)}</p>
+                  <p className="text-sm font-semibold text-warning-ink">已出库 {formatQty(item.deductedQty ?? 0)}</p>
+                  <p className="text-xs text-muted-foreground">剩余可调 {formatQty(remaining)}</p>
                 </div>
               </div>
             </PdaCard>

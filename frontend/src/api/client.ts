@@ -19,7 +19,7 @@ import {
 } from '@/config/api'
 import { getHashRouterWindowLocation } from '@/router/hashLocation'
 import { resolveApiErrorMessage } from '@/utils/displayFormatters'
-import { getDeviceBindingGeneration, getDeviceCredential, getDeviceSession } from '@/lib/pdaDeviceBinding'
+import { getDeviceBindingGeneration, getDeviceCredential, getDeviceSession, getLastKnownDeviceWarehouseId } from '@/lib/pdaDeviceBinding'
 import { queryClient } from '@/lib/queryClient'
 import { ensureDeviceSession, renewDeviceSession } from './pda-session'
 
@@ -195,6 +195,8 @@ declare module 'axios' {
     _apiBaseRevision?: number
     /** PDA 作业与换票均绑定原设备代次。 */
     _pdaBindingGeneration?: number
+    _pdaWarehouseId?: number | null
+    _hasPdaWarehouseSnapshot?: boolean
   }
 }
 
@@ -297,6 +299,14 @@ apiClient.interceptors.request.use(
     if (deviceSession?.token || IS_CAPACITOR_PDA || isPdaPage || isDeviceSessionRoute(config.url)) {
       config._pdaBindingGeneration ??= getDeviceBindingGeneration()
     }
+    // 发起时刻即冻结当前设备所属仓库，避免并发 403 换票或过期清理后误判为未切仓而静默重放
+    if (!isDeviceSessionRoute(config.url) && !config._hasPdaWarehouseSnapshot) {
+      const knownWarehouseId = deviceSession ? (deviceSession.warehouseId ?? null) : getLastKnownDeviceWarehouseId()
+      if (knownWarehouseId !== undefined) {
+        config._pdaWarehouseId = knownWarehouseId
+        config._hasPdaWarehouseSnapshot = true
+      }
+    }
     if (deviceSession?.token && !(isDeviceSessionRoute(config.url) && config.headers.has('X-PDA-Session'))) {
       config.headers['X-PDA-Session'] = deviceSession.token
     }
@@ -386,20 +396,28 @@ apiClient.interceptors.response.use(
     ) {
       assertCurrentAuthSession(cfg)
       if (!matchesActiveApiBase(cfg.baseURL)) throw new axios.CanceledError('服务器已切换，请重新操作')
-      const previousSession = getDeviceSession()
+      const dispatchedWarehouseId = cfg._hasPdaWarehouseSnapshot
+        ? (cfg._pdaWarehouseId ?? null)
+        : (getDeviceSession()?.warehouseId ?? getLastKnownDeviceWarehouseId())
       const renewed = await ensureDeviceSession()
       assertCurrentAuthSession(cfg)
       if (renewed?.token) {
         assertCurrentPdaBinding(cfg)
         // 设备在服务端被换绑到其他仓库时，禁止静默用新仓票据重放旧仓请求
-        if (previousSession && previousSession.warehouseId !== renewed.warehouseId) {
+        const renewedWarehouseId = renewed.warehouseId ?? null
+        if (dispatchedWarehouseId !== undefined && dispatchedWarehouseId !== renewedWarehouseId) {
           queryClient.clear()
-          try { localStorage.removeItem('flowcube:pdaLabelPrinterId') } catch { /* ignore */ }
+          try {
+            localStorage.removeItem('flowcube:pdaLabelPrinterId')
+            localStorage.removeItem('flowcube:pdaLabelPrinterMeta')
+          } catch { /* ignore */ }
+          const changedMessage = '设备所属仓库已变更，请返回工作台刷新后重新操作'
+          if (!cfg.skipGlobalError) toast.error(changedMessage)
           return Promise.reject(new ApiClientError<Record<string, unknown>>({
-            message: '设备所属仓库已变更，请返回工作台刷新后重新操作',
+            message: changedMessage,
             status: 403,
             code: 'PDA_WAREHOUSE_CHANGED',
-            data: { previousWarehouseId: previousSession.warehouseId, warehouseId: renewed.warehouseId },
+            data: { previousWarehouseId: dispatchedWarehouseId, warehouseId: renewedWarehouseId },
             response: (error.response?.data as ApiErrorResponse<Record<string, unknown>> | undefined) ?? null,
           }))
         }

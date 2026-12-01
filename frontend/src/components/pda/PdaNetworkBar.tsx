@@ -20,7 +20,7 @@ export default function PdaNetworkBar() {
 
   if (status === 'offline') {
     return (
-      <div role="alert" className="w-full bg-destructive/10 px-4 py-2 flex items-center gap-2 text-destructive-ink text-xs font-semibold">
+      <div role="alert" className="sticky top-0 z-30 w-full bg-destructive/10 px-4 py-2 backdrop-blur flex items-center gap-2 text-destructive-ink text-xs font-semibold">
         <span className="h-2 w-2 rounded-full bg-destructive-ink motion-safe:animate-pulse shrink-0" />
         <span>网络中断，作业已暂停。恢复网络后再提交。</span>
       </div>
@@ -33,7 +33,7 @@ export default function PdaNetworkBar() {
         type="button"
         role="status"
         onClick={() => navigate('/pda/pending-requests')}
-        className="w-full bg-warning/10 px-4 py-2.5 flex items-center justify-between gap-2 text-left text-warning-ink text-xs font-semibold motion-safe:active:opacity-80"
+        className="sticky top-0 z-30 w-full bg-warning/10 px-4 py-2.5 backdrop-blur flex items-center justify-between gap-2 text-left text-warning-ink text-xs font-semibold motion-safe:active:opacity-80"
       >
         <span className="flex items-center gap-2 min-w-0">
           <span className="h-3 w-3 rounded-full border-2 border-warning-ink border-t-transparent motion-safe:animate-spin shrink-0" />

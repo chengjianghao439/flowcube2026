@@ -8,7 +8,7 @@
  *
  * 图标统一用 lucide（不用 emoji）。
  */
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
   Inbox, ArrowUpFromLine, ClipboardList, Shuffle,
@@ -107,7 +107,13 @@ export default function PdaWorkbench() {
   const hasSplitRecovery = splitRecovery.records.some(r => r.endpoint === splitEndpoint())
   const [moreOpen, setMoreOpen] = useState(false)
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false)
-  // 绑定状态在渲染时读一次即可：绑定/解绑都会离开本页再回来，回来时组件重新挂载
+  // 订阅设备绑定与票据变化事件：登录后异步换票完成时立即刷新提示条，避免停在「设备授权将过期」
+  const [, setBindingTick] = useState(0)
+  useEffect(() => {
+    const onChange = () => setBindingTick(t => t + 1)
+    window.addEventListener('pda:device-binding-change', onChange)
+    return () => window.removeEventListener('pda:device-binding-change', onChange)
+  }, [])
   const deviceCredential = getDeviceCredential()
   const deviceBound = !!deviceCredential
   const deviceCode = deviceCredential?.deviceCode ?? ''

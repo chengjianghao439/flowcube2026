@@ -21,12 +21,14 @@ interface Options {
   onScan: (barcode: string) => void
   /** 是否激活监听（false 时暂停，用于处理中禁止重复扫码）*/
   enabled?: boolean
+  /** 同步闸门：若返回 false 直接丢弃本次扫码且不污染防重去重窗口 */
+  canAccept?: () => boolean
   /** 命中防重复窗口时触发（可选，用于页面自定义提示）；不传则静默丢弃 */
   onDuplicate?: (barcode: string) => void
   allowIntentionalRepeat?: boolean
 }
 
-export function usePdaScanner({ onScan, enabled = true, onDuplicate, allowIntentionalRepeat = false }: Options) {
+export function usePdaScanner({ onScan, enabled = true, canAccept, onDuplicate, allowIntentionalRepeat = false }: Options) {
   const bufferRef   = useRef<string>('')
   const lastTimeRef = useRef<number>(0)
   const timerRef    = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -34,21 +36,25 @@ export function usePdaScanner({ onScan, enabled = true, onDuplicate, allowIntent
   // 这个保护原本只有 task.tsx 自己实现，现在下沉到这里，所有走 usePdaScanner/PdaScanner 的
   // 页面（check.tsx、pack.tsx 等）默认就有，不用每个页面各自记一份 lastScanRef。
   const lastScanRef = useRef<{ barcode: string; time: number; source: 'keyboard' | 'native' } | null>(null)
-  // ── 关键：用 ref 存 onScan，避免事件监听因回调引用变化而反复注册/销毁
+  // ── 关键：渲染期同步更新 ref，避免 useEffect 延迟导致高速连扫误过闸门
   const onScanRef   = useRef(onScan)
-  useEffect(() => { onScanRef.current = onScan }, [onScan])
+  onScanRef.current = onScan
   const onDuplicateRef = useRef(onDuplicate)
-  useEffect(() => { onDuplicateRef.current = onDuplicate }, [onDuplicate])
+  onDuplicateRef.current = onDuplicate
+  const canAcceptRef = useRef(canAccept)
+  canAcceptRef.current = canAccept
 
   const enabledRef = useRef(enabled)
-  useEffect(() => { enabledRef.current = enabled }, [enabled])
+  enabledRef.current = enabled
   const allowIntentionalRepeatRef = useRef(allowIntentionalRepeat)
-  useEffect(() => { allowIntentionalRepeatRef.current = allowIntentionalRepeat }, [allowIntentionalRepeat])
+  allowIntentionalRepeatRef.current = allowIntentionalRepeat
 
   useEffect(() => {
     // portalled PDA dialog 标记同步生效，原生广播与延迟 flush 也必须受同一道闸门约束。
     function paused() {
-      return !enabledRef.current || document.querySelector('[data-pda-scan-paused="true"]') !== null
+      return !enabledRef.current
+        || (canAcceptRef.current != null && !canAcceptRef.current())
+        || document.querySelector('[data-pda-scan-paused="true"]') !== null
     }
     function acceptCode(raw: string, source: 'keyboard' | 'native') {
       if (paused()) return

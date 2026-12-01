@@ -61,7 +61,7 @@ async function downloaded(service, query) {
   output.status = code => { output.statusCode = code; return output }
   output.on('data', bytes => chunks.push(bytes))
   const done = new Promise((resolve, reject) => { output.on('finish', resolve); output.on('error', reject) })
-  service.downloadApk(req(query), output)
+  await service.downloadApk(req(query), output)
   await done
   return { bytes: Buffer.concat(chunks), headers: output.headers, status: output.statusCode }
 }

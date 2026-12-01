@@ -1,5 +1,32 @@
-import { useEffect, type ReactNode } from 'react'
+import { useEffect, useRef, type ReactNode } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
+
+// LIFO 栈：多层 PdaDialog 同时打开时，单次实体返回键只关闭最顶层弹窗
+const dialogBackStack: Array<() => void> = []
+let backListenerBound = false
+
+function handleTopDialogBack(event: Event) {
+  if (dialogBackStack.length === 0) return
+  event.preventDefault()
+  const top = dialogBackStack[dialogBackStack.length - 1]
+  top?.()
+}
+
+function registerDialogBack(handler: () => void): () => void {
+  dialogBackStack.push(handler)
+  if (!backListenerBound && typeof window !== 'undefined') {
+    window.addEventListener('pda:hardware-back', handleTopDialogBack)
+    backListenerBound = true
+  }
+  return () => {
+    const idx = dialogBackStack.lastIndexOf(handler)
+    if (idx !== -1) dialogBackStack.splice(idx, 1)
+    if (dialogBackStack.length === 0 && backListenerBound && typeof window !== 'undefined') {
+      window.removeEventListener('pda:hardware-back', handleTopDialogBack)
+      backListenerBound = false
+    }
+  }
+}
 
 /** PDA 模态壳：固定操作区、短屏滚动、焦点边界；标记同时暂停后台扫码。 */
 export default function PdaDialog({ title, description, children, footer, onDismiss, titleClassName = '' }: {
@@ -10,15 +37,13 @@ export default function PdaDialog({ title, description, children, footer, onDism
   onDismiss: () => void
   titleClassName?: string
 }) {
-  // 拦截 Android 硬件返回键，优先关闭当前弹窗而不是直接返回上一页
+  const dismissRef = useRef(onDismiss)
+  dismissRef.current = onDismiss
+
   useEffect(() => {
-    const onHardwareBack = (event: Event) => {
-      event.preventDefault()
-      onDismiss()
-    }
-    window.addEventListener('pda:hardware-back', onHardwareBack)
-    return () => window.removeEventListener('pda:hardware-back', onHardwareBack)
-  }, [onDismiss])
+    const handler = () => dismissRef.current()
+    return registerDialogBack(handler)
+  }, [])
 
   return <Dialog.Root open onOpenChange={open => { if (!open) onDismiss() }}>
     <Dialog.Portal>

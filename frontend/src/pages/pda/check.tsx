@@ -162,8 +162,16 @@ export default function PdaCheckPage() {
   }, [navigate])
 
   useEffect(() => {
-    if (!routeTaskId) return
+    if (!routeTaskId) {
+      setSelectedTask(null)
+      setAllChecked(false)
+      setConfirmedTaskId(null)
+      setPackTaskId(null)
+      setStep('select-task')
+      return
+    }
     setSelectedTask(prev => (prev && prev.id !== routeTaskId ? null : prev))
+    setAllChecked(false)
     setStep('checking')
   }, [routeTaskId])
 

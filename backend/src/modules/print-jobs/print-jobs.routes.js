@@ -1,6 +1,7 @@
 const { Router } = require('express')
 const ctrl = require('./print-jobs.controller')
 const { authMiddleware, requirePermission } = require('../../middleware/auth')
+const { pdaSessionOptional } = require('../../middleware/pdaSession')
 const { validateJobPrinterHeader } = require('./print-jobs.middleware')
 const { PERMISSIONS } = require('../../constants/permissions')
 
@@ -15,7 +16,7 @@ router.get('/barcodes', requirePermission(PERMISSIONS.PRINT_JOB_VIEW), ctrl.barc
 router.post('/barcodes/reprint', requirePermission(PERMISSIONS.PRINT_JOB_REPRINT), ctrl.reprintBarcode)
 router.post('/claim-client', requirePermission(PERMISSIONS.PRINT_CLIENT_CONSUME), printClientRequired, ctrl.claimClientJobs)
 router.get('/:id', requirePermission(PERMISSIONS.PRINT_JOB_VIEW), ctrl.detail)
-router.post('/', requirePermission(PERMISSIONS.PRINT_JOB_CREATE), ctrl.create)
+router.post('/', pdaSessionOptional(), requirePermission(PERMISSIONS.PRINT_JOB_CREATE), ctrl.create)
 // 本机和外部客户端统一使用认证工作站绑定的领取令牌核销。
 router.post('/:id/complete-local', requirePermission(PERMISSIONS.PRINT_CLIENT_CONSUME), validateJobPrinterHeader, ctrl.completeLocal)
 router.post('/:id/complete-client', requirePermission(PERMISSIONS.PRINT_CLIENT_CONSUME), validateJobPrinterHeader, ctrl.complete)

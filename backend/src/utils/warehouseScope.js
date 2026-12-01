@@ -85,6 +85,25 @@ function assertTransferInScope(warehouseIds, fromWarehouseId, toWarehouseId) {
   throw new AppError('无权访问其他仓库的调拨单', 403, 'WAREHOUSE_SCOPE_DENIED')
 }
 
+/**
+ * 计算有效仓库范围：当请求携带已认证的 PDA 设备绑定仓库（pdaWarehouseId）时，
+ * 将用户仓库范围与设备仓求交集；不限仓用户缩小到 [pdaWarehouseId]，
+ * 限仓用户若不包含该设备仓则返回空数组 []。非 PDA 请求原样返回 scopeWarehouseIds。
+ *
+ * @param {number[]|null|undefined} scopeWarehouseIds - req.user.warehouseIds
+ * @param {number|null|undefined} pdaWarehouseId - req.pda.warehouseId
+ * @returns {number[]|null}
+ */
+function effectiveWarehouseScope(scopeWarehouseIds, pdaWarehouseId) {
+  if (pdaWarehouseId == null) return scopeWarehouseIds ?? null
+  const pdaWh = Number(pdaWarehouseId)
+  if (!Number.isFinite(pdaWh) || pdaWh <= 0) return []
+  if (Array.isArray(scopeWarehouseIds)) {
+    return scopeWarehouseIds.map(Number).includes(pdaWh) ? [pdaWh] : []
+  }
+  return [pdaWh]
+}
+
 module.exports = {
   loadUserWarehouseScope,
   clearScopeCache,
@@ -93,4 +112,5 @@ module.exports = {
   assertBoundWarehouseInScope,
   transferScopeFilter,
   assertTransferInScope,
+  effectiveWarehouseScope,
 }
