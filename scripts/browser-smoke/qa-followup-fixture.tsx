@@ -28,6 +28,13 @@ useWorkspaceStore.setState({ tabs: [HOME_TAB], activeKey: HOME_TAB.key })
 const calls: Array<{ method?: string; url?: string; at: number }> = []
 const feedback: Array<{ pattern: number | number[]; at: number }> = []
 Object.defineProperty(navigator, 'vibrate', { configurable: true, value: (pattern: number | number[]) => { feedback.push({ pattern, at: Date.now() }); return true } })
+window.fetch = async (input: RequestInfo | URL) => {
+  const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+  if (url === 'https://qa-followup.invalid/api/health' || url.endsWith('/api/health')) {
+    return new Response(JSON.stringify({ status: 'ok' }), { status: 200, headers: { 'content-type': 'application/json' } })
+  }
+  throw Error('禁止未声明 fetch 端点: ' + url)
+}
 const errors: string[] = []
 window.addEventListener('error', event => errors.push(event.message))
 window.addEventListener('unhandledrejection', event => errors.push(String(event.reason)))

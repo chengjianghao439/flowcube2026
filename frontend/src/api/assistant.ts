@@ -145,7 +145,7 @@ async function streamAssistantEndpoint<T>(
   const origin = captureAssistantContext()
   const token = useAuthStore.getState().token
 
-  const isTestEnv = typeof import.meta !== 'undefined' && import.meta.env?.MODE === 'test'
+  const isTestEnv = import.meta.env?.MODE === 'test'
   if (isTestEnv || !token || typeof fetch !== 'function' || typeof ReadableStream === 'undefined') {
     const fallbackPath = path.replace(/-stream$/, '').replace(/\/turns\/stream$/, '/turns')
     return assistantJson<T>('POST', fallbackPath === '/chat' ? '/chat' : fallbackPath, body, undefined, signal, 90000, origin)

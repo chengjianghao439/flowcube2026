@@ -101,6 +101,7 @@ function legacyBaseAction(action: string): string | null {
   return null
 }
 
+// 导出纯函数供单元测试直接验证待核对查询规格推导，避免测试复制生产逻辑；热更新退化为该页重挂载无副作用。
 // eslint-disable-next-line react-refresh/only-export-components
 export function resolveQuerySpec(record: PendingRequestRecord): {
   queryAction: string
