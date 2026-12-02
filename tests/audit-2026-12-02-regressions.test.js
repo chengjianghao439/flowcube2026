@@ -514,11 +514,14 @@ test('R5(Backend): 普通销售单退货来源查询回传明细行级 warehouse
   })
 
   const src = await returnsSaleSvc.loadSaleSourceOrderByNo('SO-R5-77', [1, 2])
+  const candidateWh = new Map((src.candidateWarehouses || []).map(w => [Number(w.warehouseId), w.warehouseName]))
   assert.equal(src.items.length, 2)
   assert.equal(src.items[0].warehouseId, 1)
-  assert.equal(src.items[0].warehouseName, '华东主仓')
+  assert.equal(Object.hasOwn(src.items[0], 'warehouseName'), false)
+  assert.equal(candidateWh.get(1), '华东主仓')
   assert.equal(src.items[1].warehouseId, 2)
-  assert.equal(src.items[1].warehouseName, '华南分仓')
+  assert.equal(Object.hasOwn(src.items[1], 'warehouseName'), false)
+  assert.equal(candidateWh.get(2), '华南分仓')
 })
 
 // ─── R7(SQL): proposal-status-sql.js 使用 COALESCE 消除 NULL 三值逻辑 ─────────
