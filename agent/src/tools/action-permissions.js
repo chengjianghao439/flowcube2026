@@ -92,11 +92,34 @@ export const INVENTORY_ACTION_PERMS = {
 
 export const SEARCH_ENTITY_PERMS = {
   product: 'product.view',
-  customer: 'customer.view',
   supplier: 'supplier.view',
-  sale: 'sale.order.view',
+  customer: 'customer.view',
   purchase: 'purchase.order.view',
+  sale: 'sale.order.view',
+  transfer: 'transfer.order.view',
+  purchaseReturn: 'return.order.view',
+  saleReturn: 'return.order.view',
+  inbound: 'inbound.order.view',
+  expense: 'finance.expense.view',
+  disposal: 'inventory.disposal.view',
+  refund: 'refund.order.view',
+  creditOverride: 'sale.credit.override.view',
+  stockcheck: 'stockcheck.view',
+  invoice: 'invoice.view',
 };
+
+export const WAREHOUSE_SCOPED_SEARCH_TYPES = new Set([
+  'purchase',
+  'sale',
+  'transfer',
+  'purchaseReturn',
+  'saleReturn',
+  'inbound',
+  'disposal',
+  'stockcheck',
+  'refund',
+  'creditOverride',
+]);
 
 export const HABIT_CHECK_PERMS = {
   sale: { any: ['sale.order.view', 'sale.order.create'] },
@@ -148,6 +171,15 @@ export const EXPORT_ALLOWLIST = {
 
 function checkRule(actor, rule) {
   if (!rule) return { allowed: true };
+  if (rule.deny) {
+    if (actor?.isSuper) return { allowed: true };
+    return {
+      allowed: false,
+      code: rule.code || 'PERMISSION_DENIED',
+      missing: Array.isArray(rule.missing) ? rule.missing : [],
+      message: rule.message || '当前账号无权查看该历史业务数据',
+    };
+  }
   if (typeof rule === 'string') {
     return hasPerm(actor, rule)
       ? { allowed: true }
@@ -177,19 +209,27 @@ function checkRule(actor, rule) {
 
 export const MULTI_ACTION_TOOL_AUTH_RESOLVERS = {
   'erp.search': (argsObj, contentObj) => {
+    const reqPerms = new Set();
     const type = argsObj?.type ?? contentObj?.data?.type ?? contentObj?.type;
-    if (type && SEARCH_ENTITY_PERMS[String(type)]) {
-      return SEARCH_ENTITY_PERMS[String(type)];
+    if (type != null && String(type).trim() !== '') {
+      const perm = SEARCH_ENTITY_PERMS[String(type)];
+      if (!perm) {
+        return { deny: true, message: `历史搜索包含未登记的业务类型（${String(type)}），已按最小权限隐藏` };
+      }
+      reqPerms.add(perm);
     }
     const hits = Array.isArray(contentObj?.data?.hits)
       ? contentObj.data.hits
       : (Array.isArray(contentObj?.hits) ? contentObj.hits : []);
-    const hitPerms = [...new Set(
-      hits
-        .map(h => SEARCH_ENTITY_PERMS[String(h?.type || '')])
-        .filter(Boolean),
-    )];
-    return hitPerms.length ? { all: hitPerms } : null;
+    for (const h of hits) {
+      const hitType = String(h?.type || '').trim();
+      const perm = SEARCH_ENTITY_PERMS[hitType];
+      if (!perm) {
+        return { deny: true, message: `历史搜索结果包含未登记的业务类型（${hitType || 'unknown'}），已按最小权限隐藏` };
+      }
+      reqPerms.add(perm);
+    }
+    return reqPerms.size ? { all: [...reqPerms] } : null;
   },
   'erp.get_document': (argsObj, contentObj) => {
     const docType = argsObj?.docType ?? contentObj?.data?.docType ?? contentObj?.docType;
@@ -217,6 +257,16 @@ export const MULTI_ACTION_TOOL_AUTH_RESOLVERS = {
   },
   'analytics.query': (argsObj, contentObj) => {
     const action = argsObj?.action ?? contentObj?.data?.action ?? contentObj?.action;
+    if (action === 'dashboard_briefing') {
+      const sections = contentObj?.data?.sections ?? contentObj?.sections;
+      const hasPendingApprovalsData = Boolean(
+        sections?.pendingApprovals?.ok && sections.pendingApprovals.data != null,
+      );
+      if (hasPendingApprovalsData) {
+        return { all: ['dashboard.view', 'approval.task.view'] };
+      }
+      return ANALYTICS_ACTION_PERMS.dashboard_briefing;
+    }
     return action ? ANALYTICS_ACTION_PERMS[String(action)] || null : null;
   },
   'accounting.query': (argsObj, contentObj) => {
@@ -255,4 +305,71 @@ export function assertToolActionAuthorized(actor, toolName, argsObj) {
   if (!res.allowed) {
     throw Object.assign(new Error(res.message || `缺少所需权限`), { status: 403, code: 'PERMISSION_DENIED' });
   }
+}
+
+export function snapshotActorWarehouseScope(actor) {
+  if (!actor || actor.isSuper || actor.unrestrictedWarehouseScope || actor.warehouseIds === null) {
+    return 'ALL';
+  }
+  const ids = Array.isArray(actor.warehouseIds)
+    ? [...new Set(actor.warehouseIds.map(Number).filter(n => Number.isSafeInteger(n) && n > 0))].sort((a, b) => a - b)
+    : [];
+  return ids;
+}
+
+/**
+ * 在工具执行完成后，采集本次结果实际依赖的业务权限清单与仓库范围快照（供历史回放与跨轮回答继承）。
+ */
+export function collectToolExecutionAuthMeta({ toolName, tool = null, argsObj = {}, payload = null, actor = null }) {
+  const perms = new Set();
+  if (tool?.requires) perms.add(tool.requires);
+  if (Array.isArray(tool?.requiresAny) && tool.requiresAny.length) {
+    const matched = tool.requiresAny.filter(p => hasPerm(actor, p));
+    if (matched.length === 1) perms.add(matched[0]);
+  }
+  const resolver = MULTI_ACTION_TOOL_AUTH_RESOLVERS[toolName];
+  const rule = resolver ? resolver(argsObj || {}, payload || {}) : null;
+  if (typeof rule === 'string') {
+    perms.add(rule);
+  } else if (rule && typeof rule === 'object') {
+    if (rule.perm) perms.add(rule.perm);
+    if (Array.isArray(rule.all)) {
+      for (const p of rule.all) perms.add(p);
+    }
+    if (Array.isArray(rule.any)) {
+      const matched = rule.any.filter(p => hasPerm(actor, p));
+      if (matched.length === 1) perms.add(matched[0]);
+      else if (rule.any.length === 1) perms.add(rule.any[0]);
+    }
+    if (Array.isArray(rule.permAny)) {
+      const matched = rule.permAny.filter(p => hasPerm(actor, p));
+      if (matched.length === 1) perms.add(matched[0]);
+      else if (rule.permAny.length === 1) perms.add(rule.permAny[0]);
+    }
+  }
+
+  let warehouseScopeSnapshot = null;
+  if (toolName === 'erp.search') {
+    const hits = Array.isArray(payload?.data?.hits) ? payload.data.hits : (Array.isArray(payload?.hits) ? payload.hits : []);
+    const reqType = argsObj?.type ? String(argsObj.type) : '';
+    const hasWarehouseScopedHit = (reqType && WAREHOUSE_SCOPED_SEARCH_TYPES.has(reqType))
+      || hits.some(h => WAREHOUSE_SCOPED_SEARCH_TYPES.has(String(h?.type || '')));
+    if (hasWarehouseScopedHit) {
+      warehouseScopeSnapshot = snapshotActorWarehouseScope(actor);
+    }
+    const hasExpenseHit = reqType === 'expense' || hits.some(h => String(h?.type || '') === 'expense');
+    if (hasExpenseHit && actor && !actor.isSuper && hasPerm(actor, 'finance.expense.view.all')) {
+      perms.add('finance.expense.view.all');
+    }
+  } else if (toolName === 'analytics.query') {
+    const action = argsObj?.action ?? payload?.data?.action ?? payload?.action;
+    if (action === 'dashboard_briefing') {
+      warehouseScopeSnapshot = snapshotActorWarehouseScope(actor);
+    }
+  }
+
+  return {
+    requiredPermissions: [...perms],
+    warehouseScopeSnapshot,
+  };
 }

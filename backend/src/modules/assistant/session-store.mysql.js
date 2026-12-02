@@ -134,7 +134,10 @@ function createMysqlSessionStore(dbPool = pool) {
       }
       params.push(safeLimit, safeOffset)
       const [rows] = await dbPool.query(
-        `SELECT s.*,
+        `SELECT s.id, s.user_id, s.title, s.status, s.summary_through_seq,
+                s.active_context_json, s.unlocked_tools_json,
+                s.total_input_tokens, s.total_output_tokens,
+                s.last_message_at, s.created_at, s.updated_at,
                 (SELECT COUNT(*) FROM ai_action_proposals p
                   WHERE p.session_id = s.id AND p.user_id = s.user_id
                     AND (p.status = 'pending_confirm' OR ${LEGACY_OR_RESULT_UNKNOWN_SQL})) AS pending_proposals

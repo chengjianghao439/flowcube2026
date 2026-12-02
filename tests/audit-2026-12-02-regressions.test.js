@@ -283,6 +283,8 @@ test('F10(MySQL) + R6: session-store.mysql.js 的计数与删会话保护覆盖�
   const store = createMysqlSessionStore(fakePool)
   await store.getSession('s1', 1)
   await store.listSessions(1)
+  const listSql = sqls.find(q => q.includes('ORDER BY s.last_message_at DESC'))
+  assert.ok(listSql && !listSql.includes('summary_text') && !listSql.includes('SELECT s.*'), 'listSessions 应仅取轻概览列，不读取 summary_text')
   await assert.rejects(() => store.deleteSession('s1', 1), err => err.code === 'SESSION_PROPOSAL_IN_FLIGHT')
 
   const guardedSqls = sqls.filter(q => q.includes('ai_action_proposals p'))

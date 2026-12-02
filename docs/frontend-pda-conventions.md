@@ -1571,6 +1571,6 @@ Android 在打开安装界面前核对下载包哈希（清单提供时）、包
 
 ### 2026-12-02 复核前端与 PDA 补齐（F07 / F11 / F14 / F15）
 
-- **小满多账套与续聊回退**：`frontend/src/api/assistant.ts` 的流式接口在发起时固定 `companyId` 并携带 `X-Company-Id`，遇 401/404 或无流式能力时先核对当前账套未切换，再以同一 `_companyScopeId` 回退到已注册的 `POST /assistant/sessions/:id/turns`（`client.ts` 对显式携带 `_companyScopeId` 的请求同样校验切账套拦截）；若中途切换账套则直接中止并提示重新发起，不按新账套静默重发（F07/F14/R8，回归 `frontend/src/api/assistant.stream.test.ts` 与 `frontend/src/api/assistant.test.ts`）。
+- **小满多账套与续聊回退**：`frontend/src/api/assistant.ts` 在流式与 JSON 请求发起时统一冻结原账号（`userId` / `sessionGeneration`）、服务器（`baseURL`）与账套（`companyId`）；无论 401/404 回退还是 200 正常 SSE 响应（首个事件前、逐事件回调与完成返回），均实时校验上述三项上下文，一旦切换即中止并阻断旧文本、表格、确认卡与完成结果进入新界面，绝不按新上下文静默回退（`client.ts` 对显式携带 `_companyScopeId` 的请求同样执行切账套拦截；`useAssistantSession.ts` 按上下文代次同步中断在途流并丢弃过期回调；F07/F14/R8/P1-3/P2-1，回归 `frontend/src/api/assistant.stream.test.ts` 与 `frontend/src/api/assistant.test.ts`）。
 - **打包待核规则单一来源**：抽取 `frontend/src/lib/pdaPackRecovery.ts` 由 `/pda/pack` 与 `/pda/pending-requests` 共用，对未验归属、缺箱号/任务号、`.none` 占位后缀以及动作后缀任务号与元数据 `taskId` 冲突的历史记录一律阻断自动清成功并保留人工核对（回归 `frontend/src/pages/pda/pending-requests.test.tsx`）。
 - **Sentry 启动隔离**：`frontend/src/main.tsx` 先完成 `initializeWorkspaceHistoryGuard()` 与业务根节点挂载，再异步非阻塞初始化可选 `@sentry/react`；分包加载失败或 `Sentry.init` 抛错时降级回已认证的常规错误上报，不阻断 ERP/PDA 启动（回归 `frontend/src/main.sentry-resilience.test.tsx`）。

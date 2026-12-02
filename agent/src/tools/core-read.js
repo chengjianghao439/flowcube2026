@@ -6,6 +6,7 @@ import {
   DOC_ENDPOINT_MAP,
   MASTER_RESOURCE_PERMS,
   ORDER_DOMAIN_PERMS,
+  SEARCH_ENTITY_PERMS,
   assertToolActionAuthorized,
 } from './action-permissions.js';
 
@@ -137,15 +138,18 @@ export function createCoreReadTools(registry) {
         type: 'object',
         properties: {
           keyword: { type: 'string', description: '商品名称/货号/条码、客户名、供应商名或单号关键词' },
-          type: { type: 'string', enum: ['product', 'customer', 'supplier', 'sale', 'purchase'], description: '可选对象类型过滤' },
+          type: { type: 'string', enum: Object.keys(SEARCH_ENTITY_PERMS), description: '可选对象类型过滤' },
         },
         required: ['keyword'],
       },
-      async run(client, { keyword, type } = {}) {
-        const data = await client.get(`/api/search/?${qs({ q: keyword })}`);
-        const hits = Array.isArray(data) ? data : (data?.list ?? []);
+      async run(client, { keyword, type } = {}, actor) {
+        if (type) {
+          assertToolActionAuthorized(actor, 'erp.search', { type });
+        }
+        const data = await client.get(`/api/search/?${qs({ q: keyword, type })}`);
+        const hits = Array.isArray(data) ? data : (data?.list ?? data?.data ?? []);
         const filtered = type ? hits.filter(h => h.type === type) : hits;
-        return { keyword, hits: filtered.slice(0, 30), total: filtered.length, asOf: new Date().toISOString() };
+        return { keyword, ...(type ? { type } : {}), hits: filtered.slice(0, 30), total: filtered.length, asOf: new Date().toISOString() };
       },
     },
 

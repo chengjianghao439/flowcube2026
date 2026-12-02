@@ -4,7 +4,7 @@
 import { checkToolAuthorization, denialReply, hasPerm, isWarehouseInActorScope } from './perms.js';
 import { sanitizeProposalForClient } from './policy.js';
 import { restoreToolName } from './tools/registry.js';
-import { evaluateToolActionAuthorization } from './tools/action-permissions.js';
+import { collectToolExecutionAuthMeta, evaluateToolActionAuthorization } from './tools/action-permissions.js';
 
 const WAREHOUSE_KEYS = new Set([
   'warehouseId',
@@ -116,6 +116,48 @@ export function sanitizeProposalWithLiveAccess(actor, proposal, toolRegistry) {
   };
 }
 
+export function isWarehouseScopeSnapshotCovered(actor, snapshot) {
+  if (!snapshot) return true;
+  if (actor?.isSuper || actor?.unrestrictedWarehouseScope || actor?.warehouseIds === null) {
+    return true;
+  }
+  if (snapshot === 'ALL') return false;
+  if (Array.isArray(snapshot)) {
+    for (const rawId of snapshot) {
+      const wid = Number(rawId);
+      if (Number.isSafeInteger(wid) && wid > 0 && !isWarehouseInActorScope(actor, wid)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return true;
+}
+
+export function dedupeWarehouseScopeSnapshots(snapshots = []) {
+  const out = [];
+  const seen = new Set();
+  for (const snap of snapshots) {
+    if (!snap) continue;
+    if (snap === 'ALL') {
+      if (!seen.has('ALL')) {
+        seen.add('ALL');
+        out.push('ALL');
+      }
+      continue;
+    }
+    if (Array.isArray(snap)) {
+      const normalized = [...new Set(snap.map(Number).filter(n => Number.isSafeInteger(n) && n > 0))].sort((a, b) => a - b);
+      const key = normalized.join(',');
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(normalized);
+      }
+    }
+  }
+  return out;
+}
+
 function evaluateToolCallOrMessageAccess({ actor, toolName, argsObj, contentObj, metadata, linkedProposal, toolRegistry }) {
   if (linkedProposal) {
     const propAccess = evaluateProposalLiveAccess(actor, linkedProposal, toolRegistry);
@@ -136,6 +178,19 @@ function evaluateToolCallOrMessageAccess({ actor, toolName, argsObj, contentObj,
     const missing = metadata.requiredPermissions.filter(p => !hasPerm(actor, p));
     if (missing.length) {
       return { allowed: false, code: 'PERMISSION_DENIED', message: denialReply(actor, missing) };
+    }
+  }
+  const snapshots = [
+    ...(metadata?.warehouseScopeSnapshot ? [metadata.warehouseScopeSnapshot] : []),
+    ...(Array.isArray(metadata?.warehouseScopeSnapshots) ? metadata.warehouseScopeSnapshots : []),
+  ];
+  for (const snap of snapshots) {
+    if (!isWarehouseScopeSnapshotCovered(actor, snap)) {
+      return {
+        allowed: false,
+        code: 'WAREHOUSE_SCOPE_DENIED',
+        message: '历史数据涉及的授权仓库范围已收窄，已隐藏原明细',
+      };
     }
   }
   const whIds = new Set([
@@ -228,7 +283,9 @@ export function sanitizeSessionForLiveAccess({ actor, session, messages = [], pr
   if (currentTurn.length > 0) turns.push(currentTurn);
 
   let anyMessageDenied = false;
+  let priorTurnDenied = false;
   let deniedBeforeSummary = false;
+  const deniedTurnSeqs = new Set();
   const summaryThroughSeq = Number(session?.summaryThroughSeq || 0);
   const sanitizedMessages = [];
 
@@ -265,7 +322,7 @@ export function sanitizeSessionForLiveAccess({ actor, session, messages = [], pr
             }
           }
         }
-        // 检查 assistant 自身 metadata 记录的来源工具与仓库
+        // 检查 assistant 自身 metadata 记录的来源工具、权限、仓库与跨轮引用上下文（P1-2）
         if (msg.metadata) {
           const metaAccess = evaluateToolCallOrMessageAccess({
             actor,
@@ -288,6 +345,24 @@ export function sanitizeSessionForLiveAccess({ actor, session, messages = [], pr
               if (proposalAccessById.has(pid) && !proposalAccessById.get(pid)?.allowed) turnDenied = true;
             }
           }
+          if (msg.metadata.provenanceTracked === true) {
+            if (Array.isArray(msg.metadata.contextTurnSeqs)) {
+              for (const depSeq of msg.metadata.contextTurnSeqs) {
+                if (deniedTurnSeqs.has(Number(depSeq))) {
+                  turnDenied = true;
+                  break;
+                }
+              }
+            }
+            if (Number(msg.metadata.usedSummaryThroughSeq || 0) > 0 && deniedBeforeSummary) {
+              turnDenied = true;
+            }
+          } else if (priorTurnDenied) {
+            // 兼容早于 provenanceTracked 的历史多轮回答：若前文已有失权回合，后续未声明干净上下文的回答同步脱敏
+            turnDenied = true;
+          }
+        } else if (priorTurnDenied) {
+          turnDenied = true;
         }
       } else if (msg?.role === 'tool') {
         const tcInfo = msg.toolCallId ? toolCallInfoById.get(msg.toolCallId) : null;
@@ -311,6 +386,11 @@ export function sanitizeSessionForLiveAccess({ actor, session, messages = [], pr
 
     if (turnDenied) {
       anyMessageDenied = true;
+      priorTurnDenied = true;
+      for (const m of turn) {
+        const s = Number(m?.seq || 0);
+        if (s > 0) deniedTurnSeqs.add(s);
+      }
       if (summaryThroughSeq > 0 && turn.some(m => Number(m?.seq || 0) <= summaryThroughSeq)) {
         deniedBeforeSummary = true;
       }
@@ -402,4 +482,93 @@ export async function sanitizeSessionOverviewForLiveAccess({
     toolRegistry,
   });
   return liveView.session;
+}
+
+/**
+ * 列表与改名等轻概览接口无需返回摘要字段，避免对每条会话加载全量历史消息与提案造成 N+1 读放大。
+ */
+export function stripSessionSummaryForOverview(session) {
+  if (!session) return null;
+  return { ...session, summaryText: null };
+}
+
+/**
+ * 从本轮实际送入模型的未脱敏前文消息中汇总权限、仓库与回合序号依据，
+ * 让不调工具直接引用前文明细的后续回答自动继承完整权限溯源（P1-2）。
+ */
+export function collectInheritedContextProvenance({ liveMessages = [], toolRegistry = null, actor = null }) {
+  const requiredPermissions = new Set();
+  const warehouseIds = new Set();
+  const sourceTools = new Set();
+  const scopeSnapshots = [];
+  const contextTurnSeqs = new Set();
+
+  const toolCallInfoById = new Map();
+  for (const msg of liveMessages) {
+    if (msg?.redacted) continue;
+    if (msg?.role === 'assistant' && Array.isArray(msg.toolCalls)) {
+      for (const tc of msg.toolCalls) {
+        if (!tc?.id) continue;
+        toolCallInfoById.set(tc.id, {
+          toolName: restoreToolName(tc?.function?.name || ''),
+          argsObj: safeJsonParse(tc?.function?.arguments) || {},
+        });
+      }
+    }
+  }
+
+  for (const msg of liveMessages) {
+    if (!msg || msg.redacted) continue;
+    const seq = Number(msg.seq || 0);
+    if ((msg.role === 'assistant' || msg.role === 'tool') && seq > 0) {
+      contextTurnSeqs.add(seq);
+    }
+    const meta = msg.metadata || {};
+    if (Array.isArray(meta.requiredPermissions)) {
+      for (const p of meta.requiredPermissions) if (p) requiredPermissions.add(String(p));
+    }
+    if (Array.isArray(meta.warehouseIds)) {
+      for (const wid of meta.warehouseIds) {
+        const n = Number(wid);
+        if (Number.isSafeInteger(n) && n > 0) warehouseIds.add(n);
+      }
+    }
+    if (Array.isArray(meta.sourceTools)) {
+      for (const st of meta.sourceTools) if (st) sourceTools.add(String(st));
+    }
+    if (meta.warehouseScopeSnapshot) scopeSnapshots.push(meta.warehouseScopeSnapshot);
+    if (Array.isArray(meta.warehouseScopeSnapshots)) {
+      for (const s of meta.warehouseScopeSnapshots) if (s) scopeSnapshots.push(s);
+    }
+
+    if (msg.role === 'tool') {
+      const tcInfo = msg.toolCallId ? toolCallInfoById.get(msg.toolCallId) : null;
+      const toolName = msg.toolName || tcInfo?.toolName || null;
+      const contentObj = safeJsonParse(msg.content);
+      if (toolName) {
+        sourceTools.add(toolName);
+        const tool = toolRegistry?.get?.(toolName) || null;
+        const authMeta = collectToolExecutionAuthMeta({
+          toolName,
+          tool,
+          argsObj: tcInfo?.argsObj || {},
+          payload: contentObj,
+          actor,
+        });
+        for (const p of authMeta.requiredPermissions) requiredPermissions.add(p);
+        if (authMeta.warehouseScopeSnapshot) scopeSnapshots.push(authMeta.warehouseScopeSnapshot);
+      }
+      for (const wid of extractWarehouseIdsDeep({ args: tcInfo?.argsObj, content: contentObj })) {
+        warehouseIds.add(wid);
+      }
+    }
+  }
+
+  return {
+    requiredPermissions: [...requiredPermissions],
+    warehouseIds: [...warehouseIds],
+    warehouseScopeSnapshots: dedupeWarehouseScopeSnapshots(scopeSnapshots),
+    sourceTools: [...sourceTools],
+    contextTurnSeqs: [...contextTurnSeqs].sort((a, b) => a - b),
+  };
 }

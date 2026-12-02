@@ -32,6 +32,47 @@ function resolveCurrentCompanyId(): number {
   return Number.isInteger(raw) && raw > 0 ? raw : 1
 }
 
+interface AssistantRequestContext {
+  baseURL: string
+  generation: number
+  userId: number | null
+  companyId: number
+}
+
+function captureAssistantContext(): AssistantRequestContext {
+  const auth = useAuthStore.getState()
+  const rawUid = auth.user?.id
+  return {
+    baseURL: getApiClientBaseURL() || '',
+    generation: auth.sessionGeneration,
+    userId: rawUid != null ? Number(rawUid) : null,
+    companyId: resolveCurrentCompanyId(),
+  }
+}
+
+function getAssistantContextDriftError(origin: AssistantRequestContext): Error | null {
+  const auth = useAuthStore.getState()
+  const currentBaseURL = getApiClientBaseURL() || ''
+  const rawUid = auth.user?.id
+  const currentUserId = rawUid != null ? Number(rawUid) : null
+  if (
+    auth.sessionGeneration !== origin.generation
+    || currentUserId !== origin.userId
+    || currentBaseURL !== origin.baseURL
+  ) {
+    return new DOMException('连接或登录状态已变化', 'AbortError')
+  }
+  if (resolveCurrentCompanyId() !== origin.companyId) {
+    return new AssistantRequestError('当前账套已切换，请重新发起请求', 409, 'COMPANY_SCOPE_CHANGED')
+  }
+  return null
+}
+
+function assertAssistantContextUnchanged(origin: AssistantRequestContext): void {
+  const drift = getAssistantContextDriftError(origin)
+  if (drift) throw drift
+}
+
 async function assistantJson<T>(
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
   path: string,
@@ -39,34 +80,28 @@ async function assistantJson<T>(
   params?: Record<string, unknown>,
   signal?: AbortSignal,
   timeout = 45000,
-  expectedCompanyId?: number,
+  originContext?: AssistantRequestContext,
 ): Promise<T> {
-  const baseURL = getApiClientBaseURL()
-  const generation = useAuthStore.getState().sessionGeneration
-  const companyId = expectedCompanyId ?? resolveCurrentCompanyId()
-  if (resolveCurrentCompanyId() !== companyId) {
-    throw new AssistantRequestError('当前账套已切换，请重新发起请求', 409, 'COMPANY_SCOPE_CHANGED')
-  }
+  const origin = originContext ?? captureAssistantContext()
+  assertAssistantContextUnchanged(origin)
   try {
     const response = await client.request<ApiResponse<T>>({
       url: `/assistant${path}`,
       method,
       data: body,
       params,
-      baseURL,
+      baseURL: origin.baseURL,
       signal,
       timeout,
       skipGlobalError: true,
       _erpApiFallbackTried: true,
-      _authSessionGeneration: generation,
-      _companyScopeId: companyId,
+      _authSessionGeneration: origin.generation,
+      _companyScopeId: origin.companyId,
     })
-    if (signal?.aborted || generation !== useAuthStore.getState().sessionGeneration || baseURL !== getApiClientBaseURL()) {
-      throw new DOMException('连接或登录状态已变化', 'AbortError')
+    if (signal?.aborted) {
+      throw new DOMException('请求已中止', 'AbortError')
     }
-    if (resolveCurrentCompanyId() !== companyId) {
-      throw new AssistantRequestError('当前账套已切换，请重新发起请求', 409, 'COMPANY_SCOPE_CHANGED')
-    }
+    assertAssistantContextUnchanged(origin)
     const envelope = response.data
     if (!envelope || envelope.success !== true) {
       throw new AssistantRequestError(envelope?.message || '请求失败，请稍后重试。', 502)
@@ -74,9 +109,7 @@ async function assistantJson<T>(
     return envelope.data as T
   } catch (cause) {
     if (axios.isCancel(cause)) {
-      if (resolveCurrentCompanyId() !== companyId) {
-        throw new AssistantRequestError('当前账套已切换，请重新发起请求', 409, 'COMPANY_SCOPE_CHANGED')
-      }
+      assertAssistantContextUnchanged(origin)
       throw new DOMException('请求已中止', 'AbortError')
     }
     if (cause instanceof ApiClientError) {
@@ -109,21 +142,21 @@ async function streamAssistantEndpoint<T>(
   callbacks: AgentStreamCallbacks = {},
   signal?: AbortSignal,
 ): Promise<T> {
-  const baseURL = getApiClientBaseURL() || ''
-  const generation = useAuthStore.getState().sessionGeneration
+  const origin = captureAssistantContext()
   const token = useAuthStore.getState().token
-  const companyId = resolveCurrentCompanyId()
 
   const isTestEnv = typeof import.meta !== 'undefined' && import.meta.env?.MODE === 'test'
   if (isTestEnv || !token || typeof fetch !== 'function' || typeof ReadableStream === 'undefined') {
     const fallbackPath = path.replace(/-stream$/, '').replace(/\/turns\/stream$/, '/turns')
-    return assistantJson<T>('POST', fallbackPath === '/chat' ? '/chat' : fallbackPath, body, undefined, signal, 90000, companyId)
+    return assistantJson<T>('POST', fallbackPath === '/chat' ? '/chat' : fallbackPath, body, undefined, signal, 90000, origin)
   }
 
-  const streamUrl = `${baseURL.replace(/\/$/, '')}/assistant${path}`
+  const streamUrl = `${origin.baseURL.replace(/\/$/, '')}/assistant${path}`
   const ctrl = new AbortController()
   let timedOut = false
+  let contextDriftErr: Error | null = null
   let idleTimer: ReturnType<typeof setTimeout> | null = null
+  let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null
   const resetIdle = () => {
     if (idleTimer) clearTimeout(idleTimer)
     idleTimer = setTimeout(() => {
@@ -131,8 +164,24 @@ async function streamAssistantEndpoint<T>(
       ctrl.abort()
     }, STREAM_IDLE_TIMEOUT_MS)
   }
+  const checkDrift = (): Error | null => {
+    if (!contextDriftErr) {
+      contextDriftErr = getAssistantContextDriftError(origin)
+    }
+    if (contextDriftErr) {
+      ctrl.abort()
+      void activeReader?.cancel().catch(() => {})
+    }
+    return contextDriftErr
+  }
   const onAbort = () => ctrl.abort()
   signal?.addEventListener('abort', onAbort, { once: true })
+  const unsubCompany = typeof useCompanyStore.subscribe === 'function'
+    ? useCompanyStore.subscribe(() => { checkDrift() })
+    : null
+  const unsubAuth = typeof useAuthStore.subscribe === 'function'
+    ? useAuthStore.subscribe(() => { checkDrift() })
+    : null
   resetIdle()
 
   try {
@@ -142,18 +191,22 @@ async function streamAssistantEndpoint<T>(
         'Content-Type': 'application/json',
         Accept: 'text/event-stream',
         Authorization: `Bearer ${token}`,
-        'X-Company-Id': String(companyId),
+        'X-Company-Id': String(origin.companyId),
       },
       body: JSON.stringify(body),
       signal: ctrl.signal,
     })
 
     if (res.status === 401 || res.status === 404) {
-      if (resolveCurrentCompanyId() !== companyId) {
-        throw new AssistantRequestError('当前账套已切换，请重新发起请求', 409, 'COMPANY_SCOPE_CHANGED')
-      }
+      assertAssistantContextUnchanged(origin)
       const fallbackPath = path.replace(/-stream$/, '').replace(/\/turns\/stream$/, '/turns')
-      return assistantJson<T>('POST', fallbackPath, body, undefined, signal, 90000, companyId)
+      return assistantJson<T>('POST', fallbackPath, body, undefined, signal, 90000, origin)
+    }
+
+    const driftBeforeRead = checkDrift()
+    if (driftBeforeRead) {
+      void res.body?.cancel?.().catch(() => {})
+      throw driftBeforeRead
     }
 
     const contentType = String(res.headers.get('content-type') || '').toLowerCase()
@@ -167,10 +220,12 @@ async function streamAssistantEndpoint<T>(
         code = parsed?.code
         data = parsed?.data
       } catch { /* ignore */ }
+      assertAssistantContextUnchanged(origin)
       throw new AssistantRequestError(msg, res.status, code, data)
     }
 
     const reader = res.body.getReader()
+    activeReader = reader
     const decoder = new TextDecoder('utf-8')
     let buffer = ''
     let eventName = 'message'
@@ -178,10 +233,12 @@ async function streamAssistantEndpoint<T>(
     let finalData: T | null = null
     let streamErr: AssistantRequestError | null = null
 
-    const dispatchEvent = (evt: string, rawData: string) => {
-      if (!rawData) return
+    const dispatchEvent = (evt: string, rawData: string): boolean => {
+      if (checkDrift()) return false
+      if (!rawData) return true
       let parsed: Record<string, unknown>
-      try { parsed = JSON.parse(rawData) as Record<string, unknown> } catch { return }
+      try { parsed = JSON.parse(rawData) as Record<string, unknown> } catch { return true }
+      if (checkDrift()) return false
 
       if (evt === 'step_status' || evt === 'status') {
         callbacks.onStepStatus?.(String(parsed.label || ''))
@@ -225,10 +282,15 @@ async function streamAssistantEndpoint<T>(
           parsed.data,
         )
       }
+      return true
     }
 
     while (true) {
+      const driftBeforeChunk = checkDrift()
+      if (driftBeforeChunk) throw driftBeforeChunk
       const { value, done } = await reader.read()
+      const driftAfterChunk = checkDrift()
+      if (driftAfterChunk) throw driftAfterChunk
       if (done) break
       resetIdle()
       buffer += decoder.decode(value, { stream: true })
@@ -237,8 +299,9 @@ async function streamAssistantEndpoint<T>(
       for (const rawLine of lines) {
         if (rawLine === '') {
           if (dataLines.length) {
-            dispatchEvent(eventName, dataLines.join('\n'))
+            const ok = dispatchEvent(eventName, dataLines.join('\n'))
             dataLines = []
+            if (!ok) throw checkDrift()!
           }
           eventName = 'message'
           continue
@@ -251,22 +314,27 @@ async function streamAssistantEndpoint<T>(
         }
       }
     }
-    if (dataLines.length) dispatchEvent(eventName, dataLines.join('\n'))
-
-    if (generation !== useAuthStore.getState().sessionGeneration || baseURL !== getApiClientBaseURL()) {
-      throw new DOMException('连接或登录状态已变化', 'AbortError')
+    if (dataLines.length) {
+      const ok = dispatchEvent(eventName, dataLines.join('\n'))
+      if (!ok) throw checkDrift()!
     }
+
+    assertAssistantContextUnchanged(origin)
     if (streamErr) throw streamErr
     if (finalData === null) {
       throw new AssistantRequestError('流式响应提前中断，请刷新查看对话状态。', 502, 'STREAM_INCOMPLETE')
     }
     return finalData
   } catch (err) {
+    const drift = contextDriftErr ?? getAssistantContextDriftError(origin)
+    if (drift) throw drift
     if (timedOut) {
       throw new AssistantRequestError('等待小满响应超时，请稍后重试或查看原对话状态。', 408, 'STREAM_TIMEOUT')
     }
     throw err
   } finally {
+    unsubCompany?.()
+    unsubAuth?.()
     if (idleTimer) clearTimeout(idleTimer)
     signal?.removeEventListener('abort', onAbort)
   }

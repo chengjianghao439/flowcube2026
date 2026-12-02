@@ -6,11 +6,14 @@ import { createAgentRuntime } from '../src/runtime.js';
 import { createMemorySessionStore } from '../src/store.js';
 import { registry } from '../src/tools.js';
 import { createR2Proposal, approveProposal } from '../src/policy.js';
-import { MULTI_ACTION_TOOL_AUTH_RESOLVERS } from '../src/tools/action-permissions.js';
+import { MULTI_ACTION_TOOL_AUTH_RESOLVERS, SEARCH_ENTITY_PERMS } from '../src/tools/action-permissions.js';
 
 const require = createRequire(import.meta.url);
+process.env.NODE_ENV = process.env.NODE_ENV || 'test';
+process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-jwt-secret-for-unit-only-32chars';
 const { reserveSaleSchema } = require('../../backend/src/modules/sale/sale.contracts.js');
 const { saleReturnSchema } = require('../../backend/src/modules/returns/returns.contracts.js');
+const { ENTITIES: BACKEND_SEARCH_ENTITIES } = require('../../backend/src/modules/search/search.service.js');
 
 function makeActor(overrides = {}) {
   return {
@@ -488,13 +491,12 @@ test('R1: GET /sessions、PATCH /sessions/:id/title 与 loop done 均脱敏旧�
   assert.ok(!JSON.stringify(detailNoSale).includes('SO-R1-SECRET'));
   assert.ok(!JSON.stringify(detailNoSale).includes('机密客户R1'));
 
-  // GET /sessions 列表也必须脱敏 summaryText
+  // GET /sessions 列表轻概览不返回 summaryText
   const listRes = await rt.dispatch({ method: 'GET', pathname: '/sessions', actor: noSalePermActor, client: { get: async () => [] } });
   const listed = listRes.sessions.find(s => s.id === session.id);
   assert.equal(listed.summaryText, null, 'GET /sessions 不得返回未脱敏 summaryText');
-  assert.equal(listed.summaryRedacted, true);
 
-  // PATCH /sessions/:id/title 重命名响应也必须脱敏 summaryText
+  // PATCH /sessions/:id/title 重命名响应同样不返回 summaryText
   const renameRes = await rt.dispatch({
     method: 'PATCH',
     pathname: `/sessions/${session.id}/title`,
@@ -504,7 +506,6 @@ test('R1: GET /sessions、PATCH /sessions/:id/title 与 loop done 均脱敏旧�
   });
   assert.equal(renameRes.session.title, '改名后标题');
   assert.equal(renameRes.session.summaryText, null, 'PATCH /sessions/:id/title 不得返回未脱敏 summaryText');
-  assert.equal(renameRes.session.summaryRedacted, true);
 
   // POST /sessions/:id/turns（loop done 事件与返回值）同样不得返回未脱敏 summaryText
   const doneEvents = [];
@@ -782,4 +783,261 @@ test('R5(Agent): 普通销售退货同商品多仓候选提示显示真实仓库
       && err.message.includes('华南分仓')
       && !err.message.includes('默认仓'),
   );
+});
+
+// ─── P1-1: 全部 15 类搜索结果权限与仓库依据 + 简报待审批权限 ──────────────────────
+test('P1-1: 历史搜索覆盖后端全部 15 类结果类型与仓库范围收窄，且简报待审批在撤权后脱敏', async () => {
+  // 1) 与后端 search.service.js ENTITIES 15 类严格 1:1 对齐
+  assert.equal(BACKEND_SEARCH_ENTITIES.length, 15);
+  for (const ent of BACKEND_SEARCH_ENTITIES) {
+    assert.equal(
+      SEARCH_ENTITY_PERMS[ent.type],
+      ent.permission,
+      `SEARCH_ENTITY_PERMS[${ent.type}] 必须与后端 search.service.js 权限 ${ent.permission} 完全一致`,
+    );
+  }
+
+  // 2) 逐一验证此前漏登记的 10 类搜索结果（未限定 type 搜出后撤掉该模块权限但保留 dashboard.view）
+  const extraTenTypes = [
+    'transfer', 'purchaseReturn', 'saleReturn', 'inbound', 'expense',
+    'disposal', 'refund', 'creditOverride', 'stockcheck', 'invoice',
+  ];
+  for (const hitType of extraTenTypes) {
+    const store = createMemorySessionStore();
+    const permCode = SEARCH_ENTITY_PERMS[hitType];
+    const allPerms = ['assistant.use', 'dashboard.view', permCode];
+    const origActor = makeActor({ warehouseIds: [1, 2], permissions: allPerms });
+    const secretNo = `SECRET-${hitType.toUpperCase()}-999`;
+
+    let llmStep = 0;
+    const llmCall = async () => {
+      llmStep++;
+      if (llmStep === 1) {
+        return {
+          content: '',
+          toolCalls: [{ id: `tc-${hitType}`, type: 'function', function: { name: 'erp__search', arguments: JSON.stringify({ keyword: '999' }) } }],
+        };
+      }
+      return { content: `搜索命中单据 ${secretNo}`, toolCalls: [] };
+    };
+    const rt = createAgentRuntime({ store, toolRegistry: registry, llmCall });
+    const client = {
+      async get(path) {
+        if (path.startsWith('/api/search/')) {
+          return { data: [{ id: 10, type: hitType, title: secretNo, subtitle: '机密对象' }] };
+        }
+        return { items: [] };
+      },
+    };
+
+    const turn1 = await rt.dispatch({
+      method: 'POST',
+      pathname: '/chat',
+      body: { message: `帮我搜 999` },
+      actor: origActor,
+      client,
+    });
+    const sid = turn1.session.id;
+
+    // 撤销该模块权限，保留 dashboard.view 与原仓
+    const revokedActor = makeActor({ warehouseIds: [1, 2], permissions: ['assistant.use', 'dashboard.view'] });
+    const detail = await rt.dispatch({ method: 'GET', pathname: `/sessions/${sid}`, actor: revokedActor, client });
+    assert.ok(!JSON.stringify(detail).includes(secretNo), `撤销 ${permCode} 后历史搜索中的 ${hitType} 业务字段不得泄露`);
+
+    // 若为仓库范围实体，再验证保留模块权限但将仓域从 [1,2] 收窄为 [1] 同样脱敏
+    if (['transfer', 'purchaseReturn', 'saleReturn', 'inbound', 'disposal', 'refund', 'creditOverride', 'stockcheck'].includes(hitType)) {
+      const narrowedWhActor = makeActor({ warehouseIds: [1], permissions: allPerms });
+      const detailNarrow = await rt.dispatch({ method: 'GET', pathname: `/sessions/${sid}`, actor: narrowedWhActor, client });
+      assert.ok(!JSON.stringify(detailNarrow).includes(secretNo), `收窄仓域后历史搜索中的 ${hitType} 业务字段不得泄露`);
+    }
+  }
+
+  // 3) 经营简报（dashboard_briefing）含待审批列表：撤销 approval.task.view（保留 dashboard.view）后必须脱敏
+  const storeBrief = createMemorySessionStore();
+  let briefCapturedMessages = null;
+  let briefCallCount = 0;
+  const briefRt = createAgentRuntime({
+    store: storeBrief,
+    toolRegistry: registry,
+    llmCall: async ({ messages }) => {
+      briefCallCount++;
+      briefCapturedMessages = messages;
+      if (briefCallCount === 1) {
+        return {
+          content: '',
+          toolCalls: [{ id: 'tc-brief', type: 'function', function: { name: 'analytics__query', arguments: JSON.stringify({ action: 'dashboard_briefing' }) } }],
+        };
+      }
+      if (briefCallCount === 2) {
+        return { content: '今日待审批包含【机密特批放行单-AP888】，请尽快处理。', toolCalls: [] };
+      }
+      return { content: '已收到。', toolCalls: [] };
+    },
+  });
+  const briefClient = {
+    async get(path) {
+      if (path === '/api/approvals/pending') return { list: [{ id: 888, title: '机密特批放行单-AP888' }] };
+      if (path.startsWith('/api/dashboard/')) return { ok: true };
+      return { items: [] };
+    },
+  };
+  const briefWithApproval = makeActor({ permissions: ['assistant.use', 'dashboard.view', 'approval.task.view'] });
+  const briefTurn = await briefRt.dispatch({
+    method: 'POST',
+    pathname: '/chat',
+    body: { message: '看下今天经营简报' },
+    actor: briefWithApproval,
+    client: briefClient,
+  });
+
+  // 收回 approval.task.view（保留 dashboard.view）
+  const briefNoApproval = makeActor({ permissions: ['assistant.use', 'dashboard.view'] });
+  const briefDetail = await briefRt.dispatch({
+    method: 'GET',
+    pathname: `/sessions/${briefTurn.session.id}`,
+    actor: briefNoApproval,
+    client: briefClient,
+  });
+  assert.ok(!JSON.stringify(briefDetail).includes('机密特批放行单-AP888'), '收回 approval.task.view 后历史简报待审批内容必须隐藏');
+
+  await briefRt.dispatch({
+    method: 'POST',
+    pathname: `/sessions/${briefTurn.session.id}/turns`,
+    body: { message: '继续看今天概况' },
+    actor: briefNoApproval,
+    client: briefClient,
+  });
+  assert.ok(!JSON.stringify(briefCapturedMessages).includes('机密特批放行单-AP888'), '续聊模型上下文不得包含已撤权的待审批简报');
+});
+
+// ─── P1-2: 多轮无工具引用回答继承前文权限依据并在撤权后同步隐藏 ─────────────────
+test('P1-2: 读取业务数据后不调工具直接引用回答，撤权后历史详情与续聊上下文均隐藏受影响回合且不误伤撤权后的新回合', async () => {
+  const store = createMemorySessionStore();
+  const capturedInputs = [];
+  let callIndex = 0;
+  const rt = createAgentRuntime({
+    store,
+    toolRegistry: registry,
+    llmCall: async ({ messages }) => {
+      callIndex++;
+      capturedInputs.push(messages);
+      // Turn 1 step 1: 调 erp.get_document 查仓2销售单
+      if (callIndex === 1) {
+        return {
+          content: '',
+          toolCalls: [{ id: 'tc-so-77', type: 'function', function: { name: 'erp__get_document', arguments: JSON.stringify({ docType: 'sale', id: 77 }) } }],
+        };
+      }
+      // Turn 1 step 2: 输出销售单明细
+      if (callIndex === 2) {
+        return { content: '已查到销售单 SO-CROSS-77，客户跨轮保密客户，数量 88 件。', toolCalls: [] };
+      }
+      // Turn 2: 不调用任何工具，直接引用 Turn 1 明细作答
+      if (callIndex === 3) {
+        return { content: '复述刚才那单：SO-CROSS-77（跨轮保密客户）共 88 件。', toolCalls: [] };
+      }
+      // Turn 3: 撤权后的干净回答
+      return { content: '当前账号无权查看原销售单，我可以帮您做其他操作。', toolCalls: [] };
+    },
+  });
+  const client = {
+    async get(path) {
+      if (path === '/api/sale/77') {
+        return { id: 77, orderNo: 'SO-CROSS-77', customerName: '跨轮保密客户', warehouseId: 2, quantity: 88 };
+      }
+      return { items: [] };
+    },
+  };
+
+  const fullActor = makeActor({ warehouseIds: [1, 2], permissions: ['assistant.use', 'sale.order.view'] });
+  const turn1 = await rt.dispatch({ method: 'POST', pathname: '/chat', body: { message: '查销售单 77' }, actor: fullActor, client });
+  const sid = turn1.session.id;
+
+  // Turn 2（权限未变，模型不调工具直接引用前文）
+  const turn2 = await rt.dispatch({ method: 'POST', pathname: `/sessions/${sid}/turns`, body: { message: '把刚才那单再总结一下' }, actor: fullActor, client });
+  assert.ok(turn2.message.metadata.requiredPermissions.includes('sale.order.view'), 'Turn 2 必须继承前文所需权限');
+  assert.ok(turn2.message.metadata.warehouseIds.includes(2), 'Turn 2 必须继承前文涉及仓库');
+
+  // 撤销 sale.order.view 后查详情 → Turn 1 与 Turn 2 全部脱敏
+  const noSaleActor = makeActor({ warehouseIds: [1, 2], permissions: ['assistant.use'] });
+  const detailNoSale = await rt.dispatch({ method: 'GET', pathname: `/sessions/${sid}`, actor: noSaleActor, client });
+  assert.ok(!JSON.stringify(detailNoSale).includes('SO-CROSS-77'), '撤权后 Turn 2 引用回答必须一并隐藏');
+  assert.ok(!JSON.stringify(detailNoSale).includes('跨轮保密客户'));
+
+  // 仅移除仓库 2（保留 sale.order.view）→ Turn 1 与 Turn 2 同样全部脱敏
+  const wh1Actor = makeActor({ warehouseIds: [1], permissions: ['assistant.use', 'sale.order.view'] });
+  const detailWh1 = await rt.dispatch({ method: 'GET', pathname: `/sessions/${sid}`, actor: wh1Actor, client });
+  assert.ok(!JSON.stringify(detailWh1).includes('SO-CROSS-77'), '移除仓库 2 后 Turn 2 引用回答必须一并隐藏');
+
+  // 撤权后发起 Turn 3：模型输入不得包含 Turn 1/2 的旧明细，且 Turn 3 自身干净回复保持可见
+  await rt.dispatch({ method: 'POST', pathname: `/sessions/${sid}/turns`, body: { message: '那我还能做什么？' }, actor: noSaleActor, client });
+  const turn3ModelInput = JSON.stringify(capturedInputs[3]);
+  assert.ok(!turn3ModelInput.includes('SO-CROSS-77'), 'Turn 3 送入模型的上下文绝不可包含已撤权的 Turn 2 引用正文');
+  assert.ok(!turn3ModelInput.includes('跨轮保密客户'));
+
+  const detailAfterTurn3 = await rt.dispatch({ method: 'GET', pathname: `/sessions/${sid}`, actor: noSaleActor, client });
+  assert.ok(JSON.stringify(detailAfterTurn3).includes('我可以帮您做其他操作'), '撤权后生成的干净 Turn 3 回答不应被误脱敏');
+  assert.ok(!JSON.stringify(detailAfterTurn3).includes('SO-CROSS-77'));
+});
+
+// ─── 性能与文案: 会话列表 O(1) 读取 + accounting.query 账套参数说明 ─────────────
+test('会话列表与改名不触发全量历史消息/提案 N+1 读取，且 accounting.query 参数说明对齐当前所选账套', async () => {
+  const baseStore = createMemorySessionStore();
+  const actor = makeActor();
+  for (let i = 0; i < 50; i++) {
+    const s = await baseStore.createSession({ userId: actor.id, title: `历史会话-${i}` });
+    await baseStore.appendMessage(s.id, actor.id, { role: 'user', content: `问题-${i}` });
+    await baseStore.appendMessage(s.id, actor.id, { role: 'assistant', content: `回答-${i}` });
+    await baseStore.updateSession(s.id, actor.id, { summaryText: `机密摘要-${i}`, summaryThroughSeq: 2 });
+  }
+
+  let listSessionsCalls = 0;
+  let listMessagesCalls = 0;
+  let listProposalsCalls = 0;
+  const countingStore = {
+    ...baseStore,
+    async listSessions(...args) {
+      listSessionsCalls++;
+      return baseStore.listSessions(...args);
+    },
+    async listMessages(...args) {
+      listMessagesCalls++;
+      return baseStore.listMessages(...args);
+    },
+    async listSessionProposals(...args) {
+      listProposalsCalls++;
+      return baseStore.listSessionProposals(...args);
+    },
+  };
+
+  const rt = createAgentRuntime({ store: countingStore, toolRegistry: registry });
+  const listRes = await rt.dispatch({
+    method: 'GET',
+    pathname: '/sessions',
+    query: { limit: 50 },
+    actor,
+    client: { get: async () => [] },
+  });
+  assert.equal(listRes.sessions.length, 50);
+  assert.equal(listSessionsCalls, 1, '打开 50 条带摘要会话列表只能触发 1 次列表查询');
+  assert.equal(listMessagesCalls, 0, '会话列表不得逐会话读取历史消息');
+  assert.equal(listProposalsCalls, 0, '会话列表不得逐会话读取历史提案');
+  for (const s of listRes.sessions) {
+    assert.equal(s.summaryText, null, '列表概览不返回 summaryText');
+  }
+
+  const renameRes = await rt.dispatch({
+    method: 'PATCH',
+    pathname: `/sessions/${listRes.sessions[0].id}/title`,
+    body: { title: '新标题' },
+    actor,
+    client: { get: async () => [] },
+  });
+  assert.equal(renameRes.session.summaryText, null);
+  assert.equal(listMessagesCalls, 0, '改名接口不得读取全量历史消息');
+  assert.equal(listProposalsCalls, 0, '改名接口不得读取全量历史提案');
+
+  const accTool = registry.get('accounting.query');
+  const desc = accTool.parameters.properties.companyId.description;
+  assert.ok(desc.includes('当前所选账套') && !desc.includes('默认主账套 1'), `companyId 参数说明应同步为当前所选账套，实际: ${desc}`);
 });

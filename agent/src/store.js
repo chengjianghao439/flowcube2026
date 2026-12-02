@@ -75,7 +75,8 @@ export function createMemorySessionStore() {
         .filter(s => !s.deletedAt && s.userId === uid && (!kw || s.title.toLowerCase().includes(kw)))
         .sort((a, b) => String(b.lastMessageAt).localeCompare(String(a.lastMessageAt)));
       const sliced = rows.slice(offset, offset + limit);
-      return Promise.all(sliced.map(s => this.getSession(s.id, uid)));
+      const list = await Promise.all(sliced.map(s => this.getSession(s.id, uid)));
+      return list.map(s => (s ? { ...s, summaryText: null } : s));
     },
 
     async updateSession(sessionId, userId, patch = {}) {

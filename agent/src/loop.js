@@ -13,11 +13,14 @@ import { checkToolAuthorization, denialReply } from './perms.js';
 import { redactSensitiveValue } from './guards.js';
 import { createR2Proposal, verifyResponseGrounding } from './policy.js';
 import {
+  collectInheritedContextProvenance,
+  dedupeWarehouseScopeSnapshots,
   extractWarehouseIdsDeep,
   sanitizeProposalWithLiveAccess,
   sanitizeSessionForLiveAccess,
   sanitizeSessionOverviewForLiveAccess,
 } from './access.js';
+import { collectToolExecutionAuthMeta } from './tools/action-permissions.js';
 import { restoreToolName } from './tools/registry.js';
 
 function parseToolArgs(rawArgs) {
@@ -141,6 +144,40 @@ export async function runAgentLoop({
   const accumulatedUiBlocks = [];
   const executedTraces = [];
   const turnWarehouseIds = new Set();
+  const turnRequiredPermissions = new Set();
+  const turnWarehouseScopeSnapshots = [];
+  let latestInheritedProvenance = {
+    requiredPermissions: [],
+    warehouseIds: [],
+    warehouseScopeSnapshots: [],
+    sourceTools: [],
+    contextTurnSeqs: [],
+    usedSummaryThroughSeq: 0,
+  };
+  const buildAssistantProvenanceMeta = (extra = {}) => {
+    const mergedPerms = [...new Set([...latestInheritedProvenance.requiredPermissions, ...turnRequiredPermissions])];
+    const mergedWhIds = [...new Set([...latestInheritedProvenance.warehouseIds, ...turnWarehouseIds])];
+    const mergedScopeSnapshots = dedupeWarehouseScopeSnapshots([
+      ...latestInheritedProvenance.warehouseScopeSnapshots,
+      ...turnWarehouseScopeSnapshots,
+    ]);
+    const mergedSourceTools = [...new Set([
+      ...latestInheritedProvenance.sourceTools,
+      ...executedTraces.map(t => t.toolName),
+    ])];
+    return {
+      provenanceTracked: true,
+      requiredPermissions: mergedPerms,
+      warehouseIds: mergedWhIds,
+      ...(mergedScopeSnapshots.length ? { warehouseScopeSnapshots: mergedScopeSnapshots } : {}),
+      sourceTools: mergedSourceTools,
+      contextTurnSeqs: latestInheritedProvenance.contextTurnSeqs,
+      ...(latestInheritedProvenance.usedSummaryThroughSeq > 0
+        ? { usedSummaryThroughSeq: latestInheritedProvenance.usedSummaryThroughSeq }
+        : {}),
+      ...extra,
+    };
+  };
   const readCache = new Map(); // 单轮只读工具短期去重缓存（写操作后清空）
   let wroteBusinessData = Boolean(hasSucceededWrite);
   let lastAssistantMessage = null;
@@ -215,6 +252,15 @@ export async function runAgentLoop({
         persistedMessages,
         summaryThroughSeq: currentSession.summaryThroughSeq,
       });
+      const inheritedNow = collectInheritedContextProvenance({
+        liveMessages: persistedMessages,
+        toolRegistry: registry,
+        actor,
+      });
+      latestInheritedProvenance = {
+        ...inheritedNow,
+        usedSummaryThroughSeq: activeSummaryText ? Number(currentSession.summaryThroughSeq || 0) : 0,
+      };
 
       emit('step_status', { label: step === 0 ? '正在规划执行方案…' : '正在整理分析结果…' });
       streamedTextThisStep = '';
@@ -258,12 +304,10 @@ export async function runAgentLoop({
           content: finalText || '已完成核查，如还需要进一步处理请告诉我。',
           reasoningContent: completion.reasoningContent || null,
           uiBlocks: accumulatedUiBlocks,
-          metadata: {
+          metadata: buildAssistantProvenanceMeta({
             steps: step + 1,
             toolCount: executedTraces.length,
-            sourceTools: [...new Set(executedTraces.map(t => t.toolName))],
-            warehouseIds: [...turnWarehouseIds],
-          },
+          }),
         });
         currentSession = await store.updateSession(currentSession.id, actor.id, {
           status: 'idle',
@@ -278,6 +322,7 @@ export async function runAgentLoop({
         content: completion.content || '',
         reasoningContent: completion.reasoningContent || null,
         toolCalls,
+        metadata: buildAssistantProvenanceMeta({ toolStep: true }),
       });
       lastAssistantMessage = assistantStepMsg;
       unrespondedToolCalls = toolCalls.map(tc => ({
@@ -414,12 +459,26 @@ export async function runAgentLoop({
           executedTraces.push({ toolName: r.toolName, status: r.status, durationMs: r.durationMs, cached: r.cached });
           const whIds = extractWarehouseIdsDeep({ args: r.args, payload: r.payload });
           for (const wid of whIds) turnWarehouseIds.add(wid);
+          const authMeta = collectToolExecutionAuthMeta({
+            toolName: r.toolName,
+            tool: registry.get(r.toolName),
+            argsObj: r.args,
+            payload: r.payload,
+            actor,
+          });
+          for (const perm of authMeta.requiredPermissions) turnRequiredPermissions.add(perm);
+          if (authMeta.warehouseScopeSnapshot) turnWarehouseScopeSnapshots.push(authMeta.warehouseScopeSnapshot);
           await store.appendMessage(currentSession.id, actor.id, {
             role: 'tool',
             toolCallId: r.tc.id,
             toolName: r.toolName,
             content: compactToolResultForModel(r.toolName, r.payload),
-            metadata: { toolName: r.toolName, warehouseIds: whIds },
+            metadata: {
+              toolName: r.toolName,
+              warehouseIds: whIds,
+              requiredPermissions: authMeta.requiredPermissions,
+              ...(authMeta.warehouseScopeSnapshot ? { warehouseScopeSnapshot: authMeta.warehouseScopeSnapshot } : {}),
+            },
           });
           markResponded(r.tc.id);
         }
@@ -509,7 +568,10 @@ export async function runAgentLoop({
               role: 'assistant',
               content: guideText,
               uiBlocks: accumulatedUiBlocks,
-              metadata: { proposalGuide: true, proposalIds: createdThisTurn.map(p => p.id) },
+              metadata: buildAssistantProvenanceMeta({
+                proposalGuide: true,
+                proposalIds: createdThisTurn.map(p => p.id),
+              }),
             });
           }
           currentSession = await store.updateSession(currentSession.id, actor.id, {
@@ -530,7 +592,7 @@ export async function runAgentLoop({
           role: 'assistant',
           content: capReply,
           uiBlocks: accumulatedUiBlocks,
-          metadata: { steps: maxSteps, truncated: true },
+          metadata: buildAssistantProvenanceMeta({ steps: maxSteps, truncated: true }),
         });
         currentSession = await store.updateSession(currentSession.id, actor.id, {
           status: 'idle',
@@ -590,7 +652,7 @@ export async function runAgentLoop({
         content: `${streamedTextThisStep.trim()}\n\n> （已应要求停止继续生成）`,
         reasoningContent: streamedReasoningThisStep || null,
         uiBlocks: accumulatedUiBlocks,
-        metadata: { aborted: true, toolCount: executedTraces.length },
+        metadata: buildAssistantProvenanceMeta({ aborted: true, toolCount: executedTraces.length }),
       }).catch(() => {});
     }
     await store.updateSession(currentSession.id, actor.id, { status: 'idle', unlockedTools: [...unlockedTools] }).catch(() => {});

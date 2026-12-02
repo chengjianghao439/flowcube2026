@@ -26,7 +26,7 @@ export function createDomainReadTools() {
             type: 'string',
             enum: ['companies', 'accounts', 'vouchers', 'voucher_reconciliation', 'trial_balance', 'account_ledger', 'income_statement', 'balance_sheet', 'cash_flow', 'periods', 'invoices', 'tax_vat', 'tax_income'],
           },
-          companyId: { type: 'integer', description: '可选账套 ID（默认主账套 1）' },
+          companyId: { type: 'integer', description: '可选账套 ID（省略时默认使用当前所选账套）' },
           period: { type: 'string', description: '会计期间 YYYYMM，如 202611' },
           accountId: { type: 'integer', description: 'account_ledger 时必填' },
           keyword: { type: 'string' },

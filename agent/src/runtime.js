@@ -9,7 +9,7 @@ import {
   evaluateProposalLiveAccess,
   sanitizeProposalWithLiveAccess,
   sanitizeSessionForLiveAccess,
-  sanitizeSessionOverviewForLiveAccess,
+  stripSessionSummaryForOverview,
 } from './access.js';
 export { FlowClient, FlowError } from './flow.js';
 
@@ -170,13 +170,7 @@ export function createAgentRuntime({
           limit: query.limit,
           offset: query.offset,
         });
-        const sessions = await Promise.all(rawSessions.map(s => sanitizeSessionOverviewForLiveAccess({
-          actor,
-          session: s,
-          store,
-          toolRegistry,
-          loadMessages: loadAllMessagesSince,
-        })));
+        const sessions = rawSessions.map(stripSessionSummaryForOverview);
         return { sessions };
       }
       if (method === 'POST' && pathname === '/sessions') {
@@ -228,14 +222,7 @@ export function createAgentRuntime({
         if (method === 'PATCH' && sub === 'title') {
           const updated = await store.updateSession(sid, actor.id, { title: body?.title });
           if (!updated) throw failure(404, 'SESSION_NOT_FOUND', '会话不存在');
-          const session = await sanitizeSessionOverviewForLiveAccess({
-            actor,
-            session: updated,
-            store,
-            toolRegistry,
-            loadMessages: loadAllMessagesSince,
-          });
-          return { session };
+          return { session: stripSessionSummaryForOverview(updated) };
         }
         if (method === 'DELETE' && !sub) {
           return store.deleteSession(sid, actor.id);

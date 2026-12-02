@@ -8,23 +8,61 @@ const { requestSpy } = vi.hoisted(() => ({
 
 let activeCompanyId = 2
 let activeToken = 'expired-token'
+let activeSessionGeneration = 1
+let activeUserId: number | null = 10
+let activeBaseURL = 'http://127.0.0.1:3001/api'
+const companyListeners = new Set<() => void>()
+const authListeners = new Set<() => void>()
+
+function setActiveCompany(id: number) {
+  activeCompanyId = id
+  for (const fn of companyListeners) fn()
+}
+
+function setActiveAuth(patch: { token?: string; sessionGeneration?: number; userId?: number | null }) {
+  if (patch.token !== undefined) activeToken = patch.token
+  if (patch.sessionGeneration !== undefined) activeSessionGeneration = patch.sessionGeneration
+  if (patch.userId !== undefined) activeUserId = patch.userId
+  for (const fn of authListeners) fn()
+}
 
 vi.mock('@/store/companyStore', () => ({
-  useCompanyStore: { getState: () => ({ companyId: activeCompanyId }) },
+  useCompanyStore: {
+    getState: () => ({ companyId: activeCompanyId }),
+    subscribe: (fn: () => void) => {
+      companyListeners.add(fn)
+      return () => companyListeners.delete(fn)
+    },
+  },
 }))
 vi.mock('@/store/authStore', () => ({
-  useAuthStore: { getState: () => ({ token: activeToken, sessionGeneration: 1 }) },
+  useAuthStore: {
+    getState: () => ({
+      token: activeToken,
+      sessionGeneration: activeSessionGeneration,
+      user: activeUserId != null ? { id: activeUserId } : null,
+    }),
+    subscribe: (fn: () => void) => {
+      authListeners.add(fn)
+      return () => authListeners.delete(fn)
+    },
+  },
 }))
 vi.mock('./client', () => ({
   default: { request: requestSpy },
   ApiClientError: class extends Error { status = 0; code = '' },
-  getApiClientBaseURL: () => 'http://127.0.0.1:3001/api',
+  getApiClientBaseURL: () => activeBaseURL,
 }))
 
 describe('assistant API F07 & F14', () => {
   beforeEach(() => {
     activeCompanyId = 2
     activeToken = 'jwt-token'
+    activeSessionGeneration = 1
+    activeUserId = 10
+    activeBaseURL = 'http://127.0.0.1:3001/api'
+    companyListeners.clear()
+    authListeners.clear()
     requestSpy.mockReset()
   })
 
@@ -101,5 +139,137 @@ describe('assistant API F07 & F14', () => {
         && err.status === 409
     })
     expect(requestSpy).not.toHaveBeenCalled()
+  })
+
+  it('P1-3: 账套相同但登录会话/账号已切换，401/404 回退前立即中止，绝不向新账号发送旧提问', async () => {
+    vi.stubEnv('MODE', 'production')
+    for (const status of [401, 404]) {
+      activeCompanyId = 2
+      activeSessionGeneration = 1
+      activeUserId = 10
+      requestSpy.mockReset()
+      const fetchMock = vi.fn().mockImplementation(async () => {
+        setActiveAuth({ sessionGeneration: 2, userId: 20, token: 'other-user-token' })
+        return { status, ok: false, headers: new Headers() }
+      })
+      vi.stubGlobal('fetch', fetchMock)
+
+      const { streamAgentTurn } = await import('./assistant')
+      await expect(streamAgentTurn({ sessionId: 'sess-p13-auth', message: '旧账号问题' })).rejects.toSatisfy(
+        (err: unknown) => (err as Error)?.name === 'AbortError',
+      )
+      expect(requestSpy).not.toHaveBeenCalled()
+    }
+  })
+
+  it('P1-3: 账套相同但服务器地址已切换，401/404 回退前立即中止，绝不发往新服务器', async () => {
+    vi.stubEnv('MODE', 'production')
+    for (const status of [401, 404]) {
+      activeBaseURL = 'http://127.0.0.1:3001/api'
+      requestSpy.mockReset()
+      const fetchMock = vi.fn().mockImplementation(async () => {
+        activeBaseURL = 'http://127.0.0.1:3002/api'
+        return { status, ok: false, headers: new Headers() }
+      })
+      vi.stubGlobal('fetch', fetchMock)
+
+      const { streamAgentTurn } = await import('./assistant')
+      await expect(streamAgentTurn({ sessionId: 'sess-p13-srv', message: '旧服务器问题' })).rejects.toSatisfy(
+        (err: unknown) => (err as Error)?.name === 'AbortError',
+      )
+      expect(requestSpy).not.toHaveBeenCalled()
+    }
+  })
+
+  it('P2-1: 200 正常流式响应在首个事件前切账套，绝不触发文本/表格/确认卡回调且不返回旧账套结果', async () => {
+    vi.stubEnv('MODE', 'production')
+    const encoder = new TextEncoder()
+    const ssePayload = [
+      'event: text_delta\ndata: {"delta":"账套2机密报表"}\n\n',
+      'event: ui_block\ndata: {"type":"entity_links","items":[{"label":"账套2凭证","route":"/accounting/vouchers"}]}\n\n',
+      'event: proposal_created\ndata: {"proposal":{"id":"p-c2","status":"pending_confirm"}}\n\n',
+      'event: done\ndata: {"success":true,"data":{"session":{"id":"sess-p21"}}}\n\n',
+    ].join('')
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(ssePayload))
+        controller.close()
+      },
+    })
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      setActiveCompany(3)
+      return {
+        status: 200,
+        ok: true,
+        headers: new Headers({ 'content-type': 'text/event-stream' }),
+        body: stream,
+      }
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const onTextDelta = vi.fn()
+    const onUiBlock = vi.fn()
+    const onProposalCreated = vi.fn()
+    const { AssistantRequestError, streamAgentTurn } = await import('./assistant')
+    await expect(
+      streamAgentTurn({ sessionId: 'sess-p21', message: '查账套2报表' }, { onTextDelta, onUiBlock, onProposalCreated }),
+    ).rejects.toSatisfy((err: unknown) => err instanceof AssistantRequestError && err.code === 'COMPANY_SCOPE_CHANGED' && err.status === 409)
+
+    expect(onTextDelta).not.toHaveBeenCalled()
+    expect(onUiBlock).not.toHaveBeenCalled()
+    expect(onProposalCreated).not.toHaveBeenCalled()
+  })
+
+  it('P2-1: 200 正常流式响应输出中途切账套，后续文本、表格、确认卡与完成结果均不进入新账套界面', async () => {
+    vi.stubEnv('MODE', 'production')
+    const encoder = new TextEncoder()
+    let releaseSecondChunk!: () => void
+    const secondChunkGate = new Promise<void>(resolve => { releaseSecondChunk = resolve })
+    const stream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        controller.enqueue(encoder.encode('event: text_delta\ndata: {"delta":"第一段"}\n\n'))
+        await secondChunkGate
+        controller.enqueue(encoder.encode([
+          'event: text_delta\ndata: {"delta":"切账套后绝不可展示的旧文本"}\n\n',
+          'event: ui_block\ndata: {"type":"table","rows":[1]}\n\n',
+          'event: proposal_created\ndata: {"proposal":{"id":"p-stale","status":"pending_confirm"}}\n\n',
+          'event: done\ndata: {"success":true,"data":{"session":{"id":"sess-p21-mid"}}}\n\n',
+        ].join('')))
+        controller.close()
+      },
+    })
+    const fetchMock = vi.fn().mockResolvedValue({
+      status: 200,
+      ok: true,
+      headers: new Headers({ 'content-type': 'text/event-stream' }),
+      body: stream,
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const deltas: string[] = []
+    const onUiBlock = vi.fn()
+    const onProposalCreated = vi.fn()
+    const { AssistantRequestError, streamAgentTurn } = await import('./assistant')
+    await expect(
+      streamAgentTurn(
+        { sessionId: 'sess-p21-mid', message: '查账套2利润' },
+        {
+          onTextDelta: d => {
+            deltas.push(d)
+            // 第一段流出后用户中途切换账套 2 -> 3，再放出第二段旧账套数据
+            if (d === '第一段') {
+              setActiveCompany(3)
+              releaseSecondChunk()
+            }
+          },
+          onUiBlock,
+          onProposalCreated,
+        },
+      ),
+    ).rejects.toSatisfy((err: unknown) => err instanceof AssistantRequestError && err.code === 'COMPANY_SCOPE_CHANGED' && err.status === 409)
+
+    expect(deltas).toEqual(['第一段'])
+    expect(onUiBlock).not.toHaveBeenCalled()
+    expect(onProposalCreated).not.toHaveBeenCalled()
   })
 })
