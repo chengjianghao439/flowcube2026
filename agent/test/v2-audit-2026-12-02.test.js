@@ -1041,3 +1041,230 @@ test('会话列表与改名不触发全量历史消息/提案 N+1 读取，且 a
   const desc = accTool.parameters.properties.companyId.description;
   assert.ok(desc.includes('当前所选账套') && !desc.includes('默认主账套 1'), `companyId 参数说明应同步为当前所选账套，实际: ${desc}`);
 });
+
+// ─── d8ee3a8 复核 P1-A: 升级前旧搜索记录（无 warehouseId / 无范围快照）撤仓处理 ────
+test('d8ee3a8 P1-A: 旧版无快照搜索记录能定位原单的按当前权限重查，撤仓或无法核验时在详情与续聊中一致隐藏', async () => {
+  const store = createMemorySessionStore();
+  let capturedModelMessages = null;
+  const rt = createAgentRuntime({
+    store,
+    toolRegistry: registry,
+    llmCall: async ({ messages }) => {
+      capturedModelMessages = messages;
+      return { content: '已收到。', toolCalls: [] };
+    },
+  });
+
+  // 1) 构造 9705749 旧版真实记录格式：metadata 无 warehouseScopeSnapshot、hits 仅有 id/type/仓名/path
+  const actor = makeActor({ warehouseIds: [1], permissions: ['assistant.use', 'dashboard.view', 'sale.order.view', 'sale.credit.override.view'] });
+
+  const seedLegacySearchSession = async ({ hit, replyText, summaryText }) => {
+    const s = await store.createSession({ userId: actor.id, title: '旧版搜索对话' });
+    await store.appendMessage(s.id, actor.id, { role: 'user', content: '帮我查一下单据' });
+    await store.appendMessage(s.id, actor.id, {
+      role: 'assistant',
+      content: '',
+      toolCalls: [{ id: 'tc-legacy-1', type: 'function', function: { name: 'erp__search', arguments: JSON.stringify({ keyword: hit.title }) } }],
+    });
+    await store.appendMessage(s.id, actor.id, {
+      role: 'tool',
+      toolCallId: 'tc-legacy-1',
+      toolName: 'erp.search',
+      content: JSON.stringify({ ok: true, data: { keyword: hit.title, hits: [hit], total: 1 } }),
+      metadata: { toolName: 'erp.search', warehouseIds: [] }, // 旧版 9705749 格式：无 warehouseScopeSnapshot
+    });
+    await store.appendMessage(s.id, actor.id, {
+      role: 'assistant',
+      content: replyText,
+      metadata: { steps: 2, toolCount: 1, sourceTools: ['erp.search'], warehouseIds: [] },
+    });
+    await store.updateSession(s.id, actor.id, { summaryText, summaryThroughSeq: 4 });
+    return s.id;
+  };
+
+  // 子场景 1：原单属于已撤销的仓库 2，重查 /api/sale/202 返回 403 → 详情与续聊上下文均隐藏
+  const sidWh2 = await seedLegacySearchSession({
+    hit: { id: 202, type: 'sale', title: 'SO-LEGACY-WH2', subtitle: '二号仓客户', details: [{ label: '仓库', value: '二号仓' }], path: '/sale/202' },
+    replyText: '已搜到二号仓销售单 SO-LEGACY-WH2（二号仓客户）。',
+    summaryText: '摘要含 SO-LEGACY-WH2 二号仓客户',
+  });
+  const liveClient = {
+    async get(path) {
+      if (path === '/api/sale/202') throw Object.assign(new Error('无权访问仓库2'), { status: 403, code: 'WAREHOUSE_SCOPE_DENIED' });
+      if (path === '/api/sale/101') return { id: 101, orderNo: 'SO-LEGACY-WH1', warehouseId: 1 };
+      return { items: [] };
+    },
+  };
+
+  const detailWh2 = await rt.dispatch({ method: 'GET', pathname: `/sessions/${sidWh2}`, actor, client: liveClient });
+  assert.equal(detailWh2.session.summaryText, null, '撤仓后旧版搜索摘要必须脱敏');
+  assert.ok(!JSON.stringify(detailWh2).includes('SO-LEGACY-WH2'), '撤仓后旧版搜索详情不得泄露原单号');
+  assert.ok(!JSON.stringify(detailWh2).includes('二号仓客户'));
+
+  await rt.dispatch({ method: 'POST', pathname: `/sessions/${sidWh2}/turns`, body: { message: '继续' }, actor, client: liveClient });
+  assert.ok(!JSON.stringify(capturedModelMessages).includes('SO-LEGACY-WH2'), '撤仓后旧版搜索续聊模型输入不得泄露原单号');
+
+  // 子场景 2：原单仍在当前授权仓库 1，重查 /api/sale/101 返回 200（warehouseId=1）→ 详情与续聊正常放行
+  const sidWh1 = await seedLegacySearchSession({
+    hit: { id: 101, type: 'sale', title: 'SO-LEGACY-WH1', subtitle: '一号仓客户', details: [{ label: '仓库', value: '一号仓' }], path: '/sale/101' },
+    replyText: '已搜到一号仓销售单 SO-LEGACY-WH1（一号仓客户）。',
+    summaryText: '摘要含 SO-LEGACY-WH1',
+  });
+  const detailWh1 = await rt.dispatch({ method: 'GET', pathname: `/sessions/${sidWh1}`, actor, client: liveClient });
+  assert.ok(JSON.stringify(detailWh1).includes('SO-LEGACY-WH1'), '原单仍在授权仓且实库重查通过时应保持可见');
+
+  // 子场景 3：无法单据重核的类型（creditOverride 无单据详情入口）→ fail-closed 隐藏
+  const sidUnverifiable = await seedLegacySearchSession({
+    hit: { id: 303, type: 'creditOverride', title: 'CO-LEGACY-303', subtitle: '超额客户', details: [], path: '/credit-overrides/303' },
+    replyText: '搜到超额放行 CO-LEGACY-303（超额客户）。',
+    summaryText: '摘要含 CO-LEGACY-303',
+  });
+  const detailUnverifiable = await rt.dispatch({ method: 'GET', pathname: `/sessions/${sidUnverifiable}`, actor, client: liveClient });
+  assert.ok(!JSON.stringify(detailUnverifiable).includes('CO-LEGACY-303'), '无法重查仓库归属的旧搜索记录必须 fail-closed 隐藏');
+  await rt.dispatch({ method: 'POST', pathname: `/sessions/${sidUnverifiable}/turns`, body: { message: '继续' }, actor, client: liveClient });
+  assert.ok(!JSON.stringify(capturedModelMessages).includes('CO-LEGACY-303'));
+});
+
+// ─── d8ee3a8 复核 P1-B: 经营简报待审批单据业务权限（授信特批查看权与审批权）─────
+test('d8ee3a8 P1-B: 经营简报含授信特批待审批记录，单独收回查看权或审批权后历史与跨轮引用均隐藏', async () => {
+  const store = createMemorySessionStore();
+  const capturedInputs = [];
+  let llmStep = 0;
+  const rt = createAgentRuntime({
+    store,
+    toolRegistry: registry,
+    llmCall: async ({ messages }) => {
+      llmStep++;
+      capturedInputs.push(messages);
+      if (llmStep === 1) {
+        return {
+          content: '',
+          toolCalls: [{ id: 'tc-brief-co', type: 'function', function: { name: 'analytics__query', arguments: JSON.stringify({ action: 'dashboard_briefing' }) } }],
+        };
+      }
+      if (llmStep === 2) {
+        return { content: '待审批授信特批：CO-2026-999（大客户紧急超额放行），金额 ¥58,000。', toolCalls: [] };
+      }
+      if (llmStep === 3) {
+        return { content: '复述刚才的授信特批：CO-2026-999，事由大客户紧急超额放行，金额 58000 元。', toolCalls: [] };
+      }
+      return { content: '已核对。', toolCalls: [] };
+    },
+  });
+  const client = {
+    async get(path) {
+      if (path === '/api/approvals/pending') {
+        return {
+          list: [{
+            sourceKind: 'engine',
+            bizType: 'sale_credit_override',
+            bizId: 999,
+            no: 'CO-2026-999',
+            title: '大客户紧急超额放行',
+            amount: 58000,
+          }],
+        };
+      }
+      if (path.startsWith('/api/dashboard/')) return { ok: true };
+      return { items: [] };
+    },
+  };
+
+  const fullBriefActor = makeActor({
+    warehouseIds: [1, 2],
+    permissions: ['assistant.use', 'dashboard.view', 'approval.task.view', 'sale.credit.override.view', 'sale.credit.override.approve'],
+  });
+  const turn1 = await rt.dispatch({ method: 'POST', pathname: '/chat', body: { message: '看今天简报' }, actor: fullBriefActor, client });
+  const sid = turn1.session.id;
+  // Turn 2：不调工具直接引用授信特批明细
+  const turn2 = await rt.dispatch({ method: 'POST', pathname: `/sessions/${sid}/turns`, body: { message: '把那条授信特批再说一遍' }, actor: fullBriefActor, client });
+  assert.ok(turn2.message.metadata.requiredPermissions.includes('sale.credit.override.view'));
+  assert.ok(turn2.message.metadata.requiredPermissions.includes('sale.credit.override.approve'));
+
+  // 1) 仅收回 sale.credit.override.view（保留 dashboard.view、approval.task.view、sale.credit.override.approve）
+  const noViewActor = makeActor({
+    warehouseIds: [1, 2],
+    permissions: ['assistant.use', 'dashboard.view', 'approval.task.view', 'sale.credit.override.approve'],
+  });
+  const detailNoView = await rt.dispatch({ method: 'GET', pathname: `/sessions/${sid}`, actor: noViewActor, client });
+  assert.ok(!JSON.stringify(detailNoView).includes('CO-2026-999'), '仅收回特批查看权后简报与跨轮引用均不得泄露单号');
+  assert.ok(!JSON.stringify(detailNoView).includes('大客户紧急超额放行'));
+
+  // 2) 仅收回 sale.credit.override.approve（保留 dashboard.view、approval.task.view、sale.credit.override.view）
+  const noApproveActor = makeActor({
+    warehouseIds: [1, 2],
+    permissions: ['assistant.use', 'dashboard.view', 'approval.task.view', 'sale.credit.override.view'],
+  });
+  const detailNoApprove = await rt.dispatch({ method: 'GET', pathname: `/sessions/${sid}`, actor: noApproveActor, client });
+  assert.ok(!JSON.stringify(detailNoApprove).includes('CO-2026-999'), '仅收回特批审批权后简报与跨轮引用均不得泄露单号');
+  assert.ok(!JSON.stringify(detailNoApprove).includes('58000'));
+
+  await rt.dispatch({ method: 'POST', pathname: `/sessions/${sid}/turns`, body: { message: '继续汇报' }, actor: noApproveActor, client });
+  assert.ok(!JSON.stringify(capturedInputs.at(-1)).includes('CO-2026-999'), '收回特批审批权后续聊上下文不得包含旧授信特批');
+});
+
+// ─── d8ee3a8 复核 P1-C: 超级管理员搜索他人报销后降为仅看本人报销的岗位 ──────────
+test('d8ee3a8 P1-C: 超级管理员搜索他人报销后降为仅看本人报销岗位，历史与续聊均隐藏他人报销记录', async () => {
+  const store = createMemorySessionStore();
+  let capturedInput = null;
+  let step = 0;
+  const rt = createAgentRuntime({
+    store,
+    toolRegistry: registry,
+    llmCall: async ({ messages }) => {
+      step++;
+      capturedInput = messages;
+      if (step === 1) {
+        return {
+          content: '',
+          toolCalls: [{ id: 'tc-sup-exp', type: 'function', function: { name: 'erp__search', arguments: JSON.stringify({ keyword: 'EX-OTHER' }) } }],
+        };
+      }
+      if (step === 2) {
+        return { content: '查到张三的费用报销单 EX-OTHER-505（机密差旅报销）。', toolCalls: [] };
+      }
+      return { content: '已收到。', toolCalls: [] };
+    },
+  });
+  const client = {
+    async get(path) {
+      if (path.startsWith('/api/search/')) {
+        return {
+          data: [{
+            id: 505,
+            type: 'expense',
+            typeLabel: '费用报销',
+            title: 'EX-OTHER-505',
+            subtitle: '张三',
+            details: [{ label: '报销标题', value: '机密差旅报销' }],
+            path: '/finance/expenses?detailId=505',
+          }],
+        };
+      }
+      if (path === '/api/finance/expense-claims/505') {
+        throw Object.assign(new Error('无权查看他人报销'), { status: 403, code: 'EXPENSE_VIEW_DENIED' });
+      }
+      return { items: [] };
+    },
+  };
+
+  // 以超级管理员身份搜索他人报销
+  const superAdmin = makeActor({ id: 42, isSuper: true, roleId: 1, permissions: [], warehouseIds: null, unrestrictedWarehouseScope: true });
+  const turn1 = await rt.dispatch({ method: 'POST', pathname: '/chat', body: { message: '搜一下 EX-OTHER' }, actor: superAdmin, client });
+  const sid = turn1.session.id;
+
+  // 管理员降权为仅保留基础 finance.expense.view（无 finance.expense.view.all）的普通岗位
+  const demotedUser = makeActor({
+    id: 42,
+    isSuper: false,
+    roleId: 5,
+    permissions: ['assistant.use', 'dashboard.view', 'finance.expense.view'],
+    warehouseIds: [1],
+  });
+  const detailDemoted = await rt.dispatch({ method: 'GET', pathname: `/sessions/${sid}`, actor: demotedUser, client });
+  assert.ok(!JSON.stringify(detailDemoted).includes('EX-OTHER-505'), '超管降权后不得再展示他人报销单号');
+  assert.ok(!JSON.stringify(detailDemoted).includes('机密差旅报销'));
+
+  await rt.dispatch({ method: 'POST', pathname: `/sessions/${sid}/turns`, body: { message: '汇总刚才的报销' }, actor: demotedUser, client });
+  assert.ok(!JSON.stringify(capturedInput).includes('EX-OTHER-505'), '超管降权后续聊模型上下文不得包含他人报销明细');
+});

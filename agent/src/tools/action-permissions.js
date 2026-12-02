@@ -121,6 +121,91 @@ export const WAREHOUSE_SCOPED_SEARCH_TYPES = new Set([
   'creditOverride',
 ]);
 
+// 旧版搜索记录缺少 warehouseScopeSnapshot / 报销归属时，可按原单 ID 经当前账号重新鉴权的单据接口映射
+export const SEARCH_TYPE_RECHECK_ENDPOINT = {
+  sale: id => `/api/sale/${id}`,
+  purchase: id => `/api/purchase/${id}`,
+  transfer: id => `/api/transfer/${id}`,
+  purchaseReturn: id => `/api/returns/purchase/${id}`,
+  saleReturn: id => `/api/returns/sale/${id}`,
+  inbound: id => `/api/inbound-tasks/${id}`,
+  disposal: id => `/api/disposals/${id}`,
+  stockcheck: id => `/api/stockcheck/${id}`,
+  refund: id => `/api/refunds/${id}`,
+  expense: id => `/api/finance/expense-claims/${id}`,
+};
+
+// 与 backend/src/modules/approvals/approvals.service.js 严格对齐的待审批单据级权限映射
+export const APPROVAL_BIZ_VIEW_PERMS = {
+  sale_credit_override: 'sale.credit.override.view',
+  expense_claim: 'finance.expense.view',
+  purchase_order: 'purchase.order.view',
+  inventory_disposal: 'inventory.disposal.view',
+  product_price: 'product.view',
+  supplier_refund: 'supplier.refund.view',
+};
+
+export function extractPendingApprovalItems(data) {
+  if (!data) return [];
+  if (Array.isArray(data)) return data;
+  if (Array.isArray(data.list)) return data.list;
+  if (Array.isArray(data.items)) return data.items;
+  return [];
+}
+
+export function resolvePendingApprovalItemRule(item, actor = null) {
+  const bizType = String(item?.bizType || item?.biz_type || '').trim();
+  const sourceKind = String(item?.sourceKind || item?.source_kind || 'engine').trim();
+  const applicantId = item?.applicantId ?? item?.applicant_id ?? null;
+  if (!bizType || !APPROVAL_BIZ_VIEW_PERMS[bizType]) {
+    return {
+      deny: true,
+      message: `历史审批记录包含未登记的业务类型（${bizType || 'unknown'}），已按最小权限隐藏`,
+    };
+  }
+  const perms = new Set();
+  if (bizType === 'sale_credit_override') {
+    perms.add('approval.task.view');
+    perms.add('sale.credit.override.view');
+    perms.add('sale.credit.override.approve');
+  } else if (bizType === 'supplier_refund') {
+    perms.add('supplier.refund.view');
+    perms.add('supplier.refund.confirm');
+    perms.add('purchase.order.view');
+    perms.add('return.order.view');
+    perms.add('payment.view');
+  } else if (bizType === 'purchase_order') {
+    perms.add('purchase.order.view');
+    if (sourceKind === 'document') perms.add('purchase.order.approve');
+    else perms.add('approval.task.view');
+  } else if (bizType === 'inventory_disposal') {
+    perms.add('inventory.disposal.view');
+    if (sourceKind === 'document') perms.add('inventory.disposal.approve');
+    else perms.add('approval.task.view');
+  } else if (bizType === 'expense_claim') {
+    perms.add('finance.expense.view');
+    if (sourceKind === 'document') perms.add('finance.expense.approve');
+    else perms.add('approval.task.view');
+    if (applicantId == null || !actor?.id || Number(applicantId) !== Number(actor.id)) {
+      perms.add('finance.expense.view.all');
+    }
+  } else if (bizType === 'product_price') {
+    perms.add('approval.task.view');
+    perms.add('product.view');
+  }
+  return { all: [...perms] };
+}
+
+export function resolvePendingApprovalsCollectionRule(items, basePerms = [], actor = null) {
+  const reqPerms = new Set(basePerms);
+  for (const item of items) {
+    const itemRule = resolvePendingApprovalItemRule(item, actor);
+    if (itemRule.deny) return itemRule;
+    for (const p of itemRule.all || []) reqPerms.add(p);
+  }
+  return { all: [...reqPerms] };
+}
+
 export const HABIT_CHECK_PERMS = {
   sale: { any: ['sale.order.view', 'sale.order.create'] },
   purchase: { any: ['purchase.order.view', 'purchase.order.create'] },
@@ -208,7 +293,7 @@ function checkRule(actor, rule) {
 }
 
 export const MULTI_ACTION_TOOL_AUTH_RESOLVERS = {
-  'erp.search': (argsObj, contentObj) => {
+  'erp.search': (argsObj, contentObj, actor = null) => {
     const reqPerms = new Set();
     const type = argsObj?.type ?? contentObj?.data?.type ?? contentObj?.type;
     if (type != null && String(type).trim() !== '') {
@@ -228,6 +313,12 @@ export const MULTI_ACTION_TOOL_AUTH_RESOLVERS = {
         return { deny: true, message: `历史搜索结果包含未登记的业务类型（${hitType || 'unknown'}），已按最小权限隐藏` };
       }
       reqPerms.add(perm);
+      if (hitType === 'expense') {
+        const applicantId = h?.applicantId ?? h?.applicant_id ?? null;
+        if (applicantId != null && actor?.id != null && Number(applicantId) !== Number(actor.id)) {
+          reqPerms.add('finance.expense.view.all');
+        }
+      }
     }
     return reqPerms.size ? { all: [...reqPerms] } : null;
   },
@@ -255,7 +346,7 @@ export const MULTI_ACTION_TOOL_AUTH_RESOLVERS = {
     const action = argsObj?.action ?? contentObj?.data?.action ?? contentObj?.action;
     return action ? FINANCE_ACTION_PERMS[String(action)] || null : null;
   },
-  'analytics.query': (argsObj, contentObj) => {
+  'analytics.query': (argsObj, contentObj, actor = null) => {
     const action = argsObj?.action ?? contentObj?.data?.action ?? contentObj?.action;
     if (action === 'dashboard_briefing') {
       const sections = contentObj?.data?.sections ?? contentObj?.sections;
@@ -263,11 +354,28 @@ export const MULTI_ACTION_TOOL_AUTH_RESOLVERS = {
         sections?.pendingApprovals?.ok && sections.pendingApprovals.data != null,
       );
       if (hasPendingApprovalsData) {
-        return { all: ['dashboard.view', 'approval.task.view'] };
+        const items = extractPendingApprovalItems(sections.pendingApprovals.data);
+        return resolvePendingApprovalsCollectionRule(items, ['dashboard.view', 'approval.task.view'], actor);
       }
       return ANALYTICS_ACTION_PERMS.dashboard_briefing;
     }
     return action ? ANALYTICS_ACTION_PERMS[String(action)] || null : null;
+  },
+  'approvals.query': (argsObj, contentObj, actor = null) => {
+    const action = argsObj?.action ?? contentObj?.data?.action ?? contentObj?.action;
+    if (action === 'pending') {
+      const data = contentObj?.data?.data ?? contentObj?.data;
+      const items = extractPendingApprovalItems(data);
+      return resolvePendingApprovalsCollectionRule(items, ['approval.task.view'], actor);
+    }
+    if (action === 'biz_status') {
+      const bizType = String(argsObj?.bizType ?? contentObj?.data?.bizType ?? '').trim();
+      if (!bizType) return { all: ['approval.task.view'] };
+      const viewPerm = APPROVAL_BIZ_VIEW_PERMS[bizType];
+      if (!viewPerm) return { deny: true, message: `历史审批状态包含未登记的业务类型（${bizType}），已按最小权限隐藏` };
+      return { all: ['approval.task.view', viewPerm] };
+    }
+    return { all: ['approval.task.view'] };
   },
   'accounting.query': (argsObj, contentObj) => {
     const action = argsObj?.action ?? contentObj?.data?.action ?? contentObj?.action;
@@ -295,7 +403,7 @@ export const MULTI_ACTION_TOOL_AUTH_RESOLVERS = {
 export function evaluateToolActionAuthorization(actor, toolName, argsObj, contentObj) {
   const resolver = MULTI_ACTION_TOOL_AUTH_RESOLVERS[toolName];
   if (!resolver) return { allowed: true };
-  const rule = resolver(argsObj || {}, contentObj || {});
+  const rule = resolver(argsObj || {}, contentObj || {}, actor);
   if (!rule) return { allowed: true };
   return checkRule(actor, rule);
 }
@@ -328,7 +436,7 @@ export function collectToolExecutionAuthMeta({ toolName, tool = null, argsObj = 
     if (matched.length === 1) perms.add(matched[0]);
   }
   const resolver = MULTI_ACTION_TOOL_AUTH_RESOLVERS[toolName];
-  const rule = resolver ? resolver(argsObj || {}, payload || {}) : null;
+  const rule = resolver ? resolver(argsObj || {}, payload || {}, actor) : null;
   if (typeof rule === 'string') {
     perms.add(rule);
   } else if (rule && typeof rule === 'object') {
@@ -349,6 +457,7 @@ export function collectToolExecutionAuthMeta({ toolName, tool = null, argsObj = 
   }
 
   let warehouseScopeSnapshot = null;
+  let expenseSelfOnlyUserId = null;
   if (toolName === 'erp.search') {
     const hits = Array.isArray(payload?.data?.hits) ? payload.data.hits : (Array.isArray(payload?.hits) ? payload.hits : []);
     const reqType = argsObj?.type ? String(argsObj.type) : '';
@@ -357,9 +466,24 @@ export function collectToolExecutionAuthMeta({ toolName, tool = null, argsObj = 
     if (hasWarehouseScopedHit) {
       warehouseScopeSnapshot = snapshotActorWarehouseScope(actor);
     }
-    const hasExpenseHit = reqType === 'expense' || hits.some(h => String(h?.type || '') === 'expense');
-    if (hasExpenseHit && actor && !actor.isSuper && hasPerm(actor, 'finance.expense.view.all')) {
-      perms.add('finance.expense.view.all');
+    const expenseHits = hits.filter(h => String(h?.type || '') === 'expense');
+    const hasExpenseHit = reqType === 'expense' || expenseHits.length > 0;
+    if (hasExpenseHit && actor) {
+      const actorHasAllExpenseScope = Boolean(actor.isSuper || hasPerm(actor, 'finance.expense.view.all'));
+      if (actorHasAllExpenseScope) {
+        // 无论超级管理员还是具备全员报销权限的普通角色，只要无法证明全部命中均为本人报销，
+        // 均记录 finance.expense.view.all，防止降权为仅看本人报销后继续展示他人记录。
+        const allProvenSelf = expenseHits.length > 0 && expenseHits.every(h => {
+          const aid = h?.applicantId ?? h?.applicant_id ?? null;
+          return aid != null && actor.id != null && Number(aid) === Number(actor.id);
+        });
+        if (!allProvenSelf) {
+          perms.add('finance.expense.view.all');
+        }
+      } else if (actor.id != null) {
+        // 查询当下员工本身无全员报销权，后端 search.service.js 已强制 applicant_id = userId
+        expenseSelfOnlyUserId = Number(actor.id);
+      }
     }
   } else if (toolName === 'analytics.query') {
     const action = argsObj?.action ?? payload?.data?.action ?? payload?.action;
@@ -371,5 +495,6 @@ export function collectToolExecutionAuthMeta({ toolName, tool = null, argsObj = 
   return {
     requiredPermissions: [...perms],
     warehouseScopeSnapshot,
+    ...(expenseSelfOnlyUserId != null ? { expenseSelfOnlyUserId } : {}),
   };
 }

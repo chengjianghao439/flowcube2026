@@ -62,11 +62,15 @@ export function useAssistantSession() {
 
   const abortRef = useRef<AbortController | null>(null)
   const contextEpochRef = useRef(0)
+  const prevAuthKeyRef = useRef(`${sessionGeneration}:${activeUserId ?? ''}`)
   const prevContextKeyRef = useRef(`${sessionGeneration}:${activeUserId ?? ''}:${companyId}`)
 
   useEffect(() => {
-    const nextKey = `${sessionGeneration}:${activeUserId ?? ''}:${companyId}`
+    const nextAuthKey = `${sessionGeneration}:${activeUserId ?? ''}`
+    const nextKey = `${nextAuthKey}:${companyId}`
     if (prevContextKeyRef.current === nextKey) return
+    const authChanged = prevAuthKeyRef.current !== nextAuthKey
+    prevAuthKeyRef.current = nextAuthKey
     prevContextKeyRef.current = nextKey
     contextEpochRef.current += 1
     abortRef.current?.abort()
@@ -74,6 +78,17 @@ export function useAssistantSession() {
     setStreaming(false)
     setProposalBusyId(null)
     setDraft(EMPTY_DRAFT)
+    setError(null)
+    // 切换账套/登录态时立即清理当前界面已展示的待确认卡与未落定乐观消息，
+    // 防止旧账套确认卡残留在新账套工作区；重新打开原对话时按服务端正式状态恢复。
+    setProposals([])
+    setMessages(prev => prev.filter(m => !String(m.id).startsWith('opt-')))
+    if (authChanged) {
+      setActiveSessionId(null)
+      setActiveSession(null)
+      setMessages([])
+      setSessions([])
+    }
   }, [companyId, sessionGeneration, activeUserId])
 
   const refreshSessions = useCallback(async (keyword?: string) => {
@@ -104,15 +119,19 @@ export function useAssistantSession() {
 
   const openSession = useCallback(async (sessionId: string) => {
     abortRef.current?.abort()
+    const epoch = contextEpochRef.current
     setError(null)
     setActiveSessionId(sessionId)
     setDraft(EMPTY_DRAFT)
+    setProposals([])
     try {
       const detail = await getAssistantSessionDetailApi(sessionId)
+      if (contextEpochRef.current !== epoch) return
       setActiveSession(detail.session)
       setMessages(detail.messages || [])
       setProposals(detail.proposals || [])
     } catch (err) {
+      if (contextEpochRef.current !== epoch) return
       setError(err instanceof Error ? err.message : '加载对话失败')
     }
   }, [])
@@ -130,12 +149,15 @@ export function useAssistantSession() {
 
   const stopGeneration = useCallback(() => {
     abortRef.current?.abort()
+    const epoch = contextEpochRef.current
     setStreaming(false)
     setDraft(EMPTY_DRAFT)
     if (activeSessionId) {
       // 后端收到断链后会落库已流出的半截回答与工具中断占位，稍后回拉刷新保持视图一致
       setTimeout(() => {
+        if (contextEpochRef.current !== epoch) return
         getAssistantSessionDetailApi(activeSessionId).then(detail => {
+          if (contextEpochRef.current !== epoch) return
           setActiveSession(detail.session)
           setMessages(detail.messages || [])
           setProposals(detail.proposals || [])
@@ -235,10 +257,11 @@ export function useAssistantSession() {
       if (contextEpochRef.current === epoch) await refreshSessions()
       return true
     } catch (err) {
+      if (contextEpochRef.current !== epoch) {
+        setMessages(prev => prev.filter(m => m.id !== optimisticUser.id))
+        return false
+      }
       if ((err as Error)?.name === 'AbortError') {
-        if (contextEpochRef.current !== epoch) {
-          setMessages(prev => prev.filter(m => m.id !== optimisticUser.id))
-        }
         return false
       }
       setMessages(prev => prev.filter(m => m.id !== optimisticUser.id))

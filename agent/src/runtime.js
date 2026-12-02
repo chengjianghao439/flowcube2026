@@ -8,7 +8,7 @@ import { approveProposal, rejectProposal, recoverProposal } from './policy.js';
 import {
   evaluateProposalLiveAccess,
   sanitizeProposalWithLiveAccess,
-  sanitizeSessionForLiveAccess,
+  sanitizeSessionForLiveAccessAsync,
   stripSessionSummaryForOverview,
 } from './access.js';
 export { FlowClient, FlowError } from './flow.js';
@@ -206,12 +206,13 @@ export function createAgentRuntime({
             loadAllMessagesSince(store, sid, actor.id, 0),
             store.listSessionProposals(sid, actor.id),
           ]);
-          const liveView = sanitizeSessionForLiveAccess({
+          const liveView = await sanitizeSessionForLiveAccessAsync({
             actor,
             session,
             messages,
             proposals,
             toolRegistry,
+            client,
           });
           return {
             session: liveView.session,

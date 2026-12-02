@@ -4,7 +4,12 @@
 import { checkToolAuthorization, denialReply, hasPerm, isWarehouseInActorScope } from './perms.js';
 import { sanitizeProposalForClient } from './policy.js';
 import { restoreToolName } from './tools/registry.js';
-import { collectToolExecutionAuthMeta, evaluateToolActionAuthorization } from './tools/action-permissions.js';
+import {
+  SEARCH_TYPE_RECHECK_ENDPOINT,
+  WAREHOUSE_SCOPED_SEARCH_TYPES,
+  collectToolExecutionAuthMeta,
+  evaluateToolActionAuthorization,
+} from './tools/action-permissions.js';
 
 const WAREHOUSE_KEYS = new Set([
   'warehouseId',
@@ -116,9 +121,13 @@ export function sanitizeProposalWithLiveAccess(actor, proposal, toolRegistry) {
   };
 }
 
+export function isUnrestrictedWarehouseActor(actor) {
+  return Boolean(actor?.isSuper || actor?.unrestrictedWarehouseScope || actor?.warehouseIds === null);
+}
+
 export function isWarehouseScopeSnapshotCovered(actor, snapshot) {
   if (!snapshot) return true;
-  if (actor?.isSuper || actor?.unrestrictedWarehouseScope || actor?.warehouseIds === null) {
+  if (isUnrestrictedWarehouseActor(actor)) {
     return true;
   }
   if (snapshot === 'ALL') return false;
@@ -158,7 +167,46 @@ export function dedupeWarehouseScopeSnapshots(snapshots = []) {
   return out;
 }
 
-function evaluateToolCallOrMessageAccess({ actor, toolName, argsObj, contentObj, metadata, linkedProposal, toolRegistry }) {
+function getSearchHitsFromContent(contentObj) {
+  if (Array.isArray(contentObj?.data?.hits)) return contentObj.data.hits;
+  if (Array.isArray(contentObj?.hits)) return contentObj.hits;
+  return [];
+}
+
+function searchNeedsLegacyWarehouseRecheck(actor, argsObj, contentObj, metadata) {
+  if (isUnrestrictedWarehouseActor(actor)) return false;
+  const hasSnapshot = Boolean(
+    metadata?.warehouseScopeSnapshot
+    || (Array.isArray(metadata?.warehouseScopeSnapshots) && metadata.warehouseScopeSnapshots.length > 0),
+  );
+  if (hasSnapshot) return false;
+  const reqType = argsObj?.type ? String(argsObj.type) : '';
+  const hits = getSearchHitsFromContent(contentObj);
+  const whHits = hits.filter(h => WAREHOUSE_SCOPED_SEARCH_TYPES.has(String(h?.type || '')));
+  if (!WAREHOUSE_SCOPED_SEARCH_TYPES.has(reqType) && whHits.length === 0) return false;
+  if (whHits.length > 0 && whHits.every(h => extractWarehouseIdsDeep(h).length > 0)) return false;
+  return true;
+}
+
+function searchNeedsLegacyExpenseRecheck(actor, argsObj, contentObj, metadata) {
+  if (!actor || actor.isSuper || hasPerm(actor, 'finance.expense.view.all')) return false;
+  const reqType = argsObj?.type ? String(argsObj.type) : '';
+  const hits = getSearchHitsFromContent(contentObj);
+  const expenseHits = hits.filter(h => String(h?.type || '') === 'expense');
+  if (reqType !== 'expense' && expenseHits.length === 0) return false;
+  if (metadata?.expenseSelfOnlyUserId != null && actor.id != null && Number(metadata.expenseSelfOnlyUserId) === Number(actor.id)) {
+    return false;
+  }
+  if (expenseHits.length > 0 && expenseHits.every(h => {
+    const aid = h?.applicantId ?? h?.applicant_id ?? null;
+    return aid != null && actor.id != null && Number(aid) === Number(actor.id);
+  })) {
+    return false;
+  }
+  return true;
+}
+
+function evaluateToolCallOrMessageAccess({ actor, toolName, argsObj, contentObj, metadata, linkedProposal, toolRegistry, liveRecheckVerdict = null }) {
   if (linkedProposal) {
     const propAccess = evaluateProposalLiveAccess(actor, linkedProposal, toolRegistry);
     if (!propAccess.allowed) return propAccess;
@@ -207,6 +255,34 @@ function evaluateToolCallOrMessageAccess({ actor, toolName, argsObj, contentObj,
       };
     }
   }
+  // 兼容旧版 erp.search 记录（缺 warehouseScopeSnapshot / 缺报销归属）：
+  // 能经实库重查且全部命中通过才放行，否则按最小权限 fail-closed 隐藏。
+  if (toolName === 'erp.search' && contentObj) {
+    const needsWh = searchNeedsLegacyWarehouseRecheck(actor, argsObj, contentObj, metadata);
+    const needsExp = searchNeedsLegacyExpenseRecheck(actor, argsObj, contentObj, metadata);
+    if (needsWh || needsExp) {
+      if (liveRecheckVerdict !== true) {
+        return {
+          allowed: false,
+          code: needsWh ? 'WAREHOUSE_SCOPE_DENIED' : 'PERMISSION_DENIED',
+          message: needsWh
+            ? '历史搜索记录缺少原仓库范围依据且未通过原单重核，已按当前授权范围隐藏'
+            : '历史报销搜索记录无法确认归属本人，缺少 finance.expense.view.all 权限',
+        };
+      }
+    }
+  }
+  // 兼容旧版经营简报记录（缺 warehouseScopeSnapshot）：限仓用户按最小权限隐藏
+  if (toolName === 'analytics.query' && contentObj) {
+    const action = argsObj?.action ?? contentObj?.data?.action ?? contentObj?.action;
+    if (action === 'dashboard_briefing' && !isUnrestrictedWarehouseActor(actor) && snapshots.length === 0) {
+      return {
+        allowed: false,
+        code: 'WAREHOUSE_SCOPE_DENIED',
+        message: '历史经营简报缺少原仓库范围依据，已按当前授权范围隐藏',
+      };
+    }
+  }
   return { allowed: true };
 }
 
@@ -233,7 +309,7 @@ const REDACTED_ASSISTANT_PLACEHOLDER = '（历史业务明细已隐藏：当前�
  * 统一裁剪会话（会话摘要、历史消息、工具调用参数、正文/表格块与关联提案）。
  * 返回结果同时用于 GET /sessions/:id 和 runAgentLoop 模型上下文装配，保证完全一致。
  */
-export function sanitizeSessionForLiveAccess({ actor, session, messages = [], proposals = [], toolRegistry }) {
+export function sanitizeSessionForLiveAccess({ actor, session, messages = [], proposals = [], toolRegistry, liveRecheckVerdicts = null }) {
   const proposalList = Array.isArray(proposals) ? proposals : [];
   const messageList = Array.isArray(messages) ? messages : [];
 
@@ -368,6 +444,8 @@ export function sanitizeSessionForLiveAccess({ actor, session, messages = [], pr
         const tcInfo = msg.toolCallId ? toolCallInfoById.get(msg.toolCallId) : null;
         const linkedProp = msg.toolCallId ? proposalByToolCallId.get(msg.toolCallId) : null;
         const contentObj = safeJsonParse(msg.content);
+        const msgKey = msg.id != null ? `id:${msg.id}` : `seq:${msg.seq ?? ''}:tc:${msg.toolCallId ?? ''}`;
+        const liveRecheckVerdict = liveRecheckVerdicts instanceof Map ? (liveRecheckVerdicts.get(msgKey) ?? null) : null;
         const access = evaluateToolCallOrMessageAccess({
           actor,
           toolName: msg.toolName || tcInfo?.toolName || null,
@@ -376,6 +454,7 @@ export function sanitizeSessionForLiveAccess({ actor, session, messages = [], pr
           metadata: msg.metadata,
           linkedProposal: linkedProp,
           toolRegistry,
+          liveRecheckVerdict,
         });
         if (!access.allowed) {
           turnDenied = true;
@@ -458,8 +537,131 @@ export function sanitizeSessionForLiveAccess({ actor, session, messages = [], pr
 }
 
 /**
- * 统一裁剪会话概览对象（用于 GET /sessions、PATCH /sessions/:id/title、loop done 事件）。
- * 只要会话带有 summaryText，即走同一份 sanitizeSessionForLiveAccess 实时裁决，避免旧摘要绕过会话详情脱敏暴露。
+ * 对缺少仓库范围快照或报销归属标记的旧版 erp.search 历史消息按原单 ID 重新调用当前后端核验。
+ * 能定位原单且当前账号仍有权访问时放行；403/404/无法定位或缺少 client 时按最小权限 fail-closed 隐藏。
+ */
+async function recheckLegacySearchMessages({ actor, messages = [], client = null }) {
+  const verdicts = new Map();
+  if (!client || typeof client.get !== 'function' || !Array.isArray(messages) || !messages.length) {
+    return verdicts;
+  }
+
+  const toolCallInfoById = new Map();
+  for (const msg of messages) {
+    if (msg?.role === 'assistant' && Array.isArray(msg.toolCalls)) {
+      for (const tc of msg.toolCalls) {
+        if (!tc?.id) continue;
+        toolCallInfoById.set(tc.id, {
+          toolName: restoreToolName(tc?.function?.name || ''),
+          argsObj: safeJsonParse(tc?.function?.arguments) || {},
+        });
+      }
+    }
+  }
+
+  const docCheckCache = new Map();
+  const verifySingleHit = async (hit, checkWarehouse, checkExpenseSelf) => {
+    const hitType = String(hit?.type || '').trim();
+    const hitId = Number(hit?.id);
+    const endpointBuilder = SEARCH_TYPE_RECHECK_ENDPOINT[hitType];
+    if (!endpointBuilder || !Number.isSafeInteger(hitId) || hitId <= 0) {
+      return false;
+    }
+    const cacheKey = `${hitType}:${hitId}:${checkWarehouse ? 'w' : ''}${checkExpenseSelf ? 'e' : ''}`;
+    if (docCheckCache.has(cacheKey)) return docCheckCache.get(cacheKey);
+    const task = (async () => {
+      try {
+        const doc = await client.get(endpointBuilder(hitId));
+        if (!doc || typeof doc !== 'object' || Array.isArray(doc) || Number(doc.id) !== hitId) {
+          return false;
+        }
+        if (checkWarehouse && !isUnrestrictedWarehouseActor(actor)) {
+          if (hitType === 'transfer') {
+            const fromWid = Number(doc.fromWarehouseId ?? doc.from_warehouse_id ?? 0);
+            const toWid = Number(doc.toWarehouseId ?? doc.to_warehouse_id ?? 0);
+            const known = [fromWid, toWid].filter(n => Number.isSafeInteger(n) && n > 0);
+            if (!known.length || !known.some(wid => isWarehouseInActorScope(actor, wid))) return false;
+          } else {
+            const docWhIds = extractWarehouseIdsDeep(doc);
+            if (docWhIds.some(wid => !isWarehouseInActorScope(actor, wid))) return false;
+            if (hitType !== 'refund' && !docWhIds.length) return false;
+          }
+        }
+        if (checkExpenseSelf && hitType === 'expense' && !actor?.isSuper && !hasPerm(actor, 'finance.expense.view.all')) {
+          const aid = doc.applicantId ?? doc.applicant_id ?? null;
+          if (aid != null && actor?.id != null && Number(aid) !== Number(actor.id)) return false;
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    })();
+    docCheckCache.set(cacheKey, task);
+    return task;
+  };
+
+  for (const msg of messages) {
+    if (msg?.role !== 'tool') continue;
+    const tcInfo = msg.toolCallId ? toolCallInfoById.get(msg.toolCallId) : null;
+    const toolName = msg.toolName || tcInfo?.toolName || null;
+    if (toolName !== 'erp.search') continue;
+    const contentObj = safeJsonParse(msg.content);
+    if (!contentObj) continue;
+    const argsObj = tcInfo?.argsObj || {};
+    const needsWh = searchNeedsLegacyWarehouseRecheck(actor, argsObj, contentObj, msg.metadata);
+    const needsExp = searchNeedsLegacyExpenseRecheck(actor, argsObj, contentObj, msg.metadata);
+    if (!needsWh && !needsExp) continue;
+
+    const msgKey = msg.id != null ? `id:${msg.id}` : `seq:${msg.seq ?? ''}:tc:${msg.toolCallId ?? ''}`;
+    const hits = getSearchHitsFromContent(contentObj);
+    if (!hits.length) {
+      verdicts.set(msgKey, false);
+      continue;
+    }
+    const targetHits = hits.filter(h => {
+      const t = String(h?.type || '').trim();
+      return (needsWh && WAREHOUSE_SCOPED_SEARCH_TYPES.has(t) && extractWarehouseIdsDeep(h).length === 0)
+        || (needsExp && t === 'expense');
+    });
+    if (!targetHits.length) {
+      verdicts.set(msgKey, false);
+      continue;
+    }
+    const checks = await Promise.all(targetHits.map(h => {
+      const t = String(h?.type || '').trim();
+      return verifySingleHit(h, needsWh && WAREHOUSE_SCOPED_SEARCH_TYPES.has(t), needsExp && t === 'expense');
+    }));
+    verdicts.set(msgKey, checks.every(Boolean));
+  }
+
+  return verdicts;
+}
+
+/**
+ * 异步统一裁剪会话（含旧版无快照搜索记录的原单重核），供 GET /sessions/:id、runAgentLoop 与 done 复用。
+ */
+export async function sanitizeSessionForLiveAccessAsync({
+  actor,
+  session,
+  messages = [],
+  proposals = [],
+  toolRegistry,
+  client = null,
+}) {
+  const liveRecheckVerdicts = await recheckLegacySearchMessages({ actor, messages, client });
+  return sanitizeSessionForLiveAccess({
+    actor,
+    session,
+    messages,
+    proposals,
+    toolRegistry,
+    liveRecheckVerdicts,
+  });
+}
+
+/**
+ * 统一裁剪会话概览对象（用于 loop done 事件）。
+ * 只要会话带有 summaryText，即走同一份 sanitizeSessionForLiveAccessAsync 实时裁决，避免旧摘要绕过会话详情脱敏暴露。
  */
 export async function sanitizeSessionOverviewForLiveAccess({
   actor,
@@ -467,6 +669,7 @@ export async function sanitizeSessionOverviewForLiveAccess({
   store,
   toolRegistry,
   loadMessages,
+  client = null,
 }) {
   if (!session) return null;
   if (!session.summaryText) return { ...session };
@@ -474,12 +677,13 @@ export async function sanitizeSessionOverviewForLiveAccess({
     loadMessages(store, session.id, actor.id, 0),
     store.listSessionProposals(session.id, actor.id),
   ]);
-  const liveView = sanitizeSessionForLiveAccess({
+  const liveView = await sanitizeSessionForLiveAccessAsync({
     actor,
     session,
     messages,
     proposals,
     toolRegistry,
+    client,
   });
   return liveView.session;
 }

@@ -17,7 +17,7 @@ import {
   dedupeWarehouseScopeSnapshots,
   extractWarehouseIdsDeep,
   sanitizeProposalWithLiveAccess,
-  sanitizeSessionForLiveAccess,
+  sanitizeSessionForLiveAccessAsync,
   sanitizeSessionOverviewForLiveAccess,
 } from './access.js';
 import { collectToolExecutionAuthMeta } from './tools/action-permissions.js';
@@ -206,12 +206,13 @@ export async function runAgentLoop({
         loadAllMessagesSince(store, currentSession.id, actor.id, 0),
         store.listSessionProposals(currentSession.id, actor.id),
       ]);
-      const liveView = sanitizeSessionForLiveAccess({
+      const liveView = await sanitizeSessionForLiveAccessAsync({
         actor,
         session: currentSession,
         messages: allPersistedMessages,
         proposals: sessionProposals,
         toolRegistry: registry,
+        client,
       });
       const persistedMessages = liveView.messages.filter(m => Number(m.seq || 0) > Number(currentSession.summaryThroughSeq || 0));
       let activeSummaryText = liveView.session?.summaryText || null;
@@ -478,6 +479,7 @@ export async function runAgentLoop({
               warehouseIds: whIds,
               requiredPermissions: authMeta.requiredPermissions,
               ...(authMeta.warehouseScopeSnapshot ? { warehouseScopeSnapshot: authMeta.warehouseScopeSnapshot } : {}),
+              ...(authMeta.expenseSelfOnlyUserId != null ? { expenseSelfOnlyUserId: authMeta.expenseSelfOnlyUserId } : {}),
             },
           });
           markResponded(r.tc.id);
@@ -608,6 +610,7 @@ export async function runAgentLoop({
       store,
       toolRegistry: registry,
       loadMessages: loadAllMessagesSince,
+      client,
     });
     const sanitizedProposals = pausedProposals.map(p => sanitizeProposalWithLiveAccess(actor, p, registry));
     const result = {
