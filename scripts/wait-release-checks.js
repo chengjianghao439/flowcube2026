@@ -28,34 +28,53 @@ async function waitForChecks({ repository, sha, token, apiUrl = 'https://api.git
   }
   const deadline = now() + timeoutMs
   const missingSince = new Map()
+  async function fetchJsonWithRetry(url, workflow) {
+    // 只重试读取 GitHub 状态的网络故障及暂时 HTTP 错误，不重试检查失败或鉴权错误。
+    let response
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const remaining = deadline - now()
+      if (remaining <= 0) throw new Error(`等待同一提交检查超时：${sha}`)
+      try {
+        response = await fetchImpl(url, { headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2026-03-10' }, signal: AbortSignal.timeout(Math.min(20000, remaining)) })
+      } catch {
+        // 网络异常可能包含请求地址或凭据，不能将原始异常写入发布日志。
+        response = null
+      }
+      if (response?.ok) break
+      if (response && ![429, 502, 503, 504].includes(response.status)) {
+        throw new Error(`${workflow} 检查查询失败：HTTP ${response.status}`)
+      }
+      if (now() >= deadline) throw new Error(`等待同一提交检查超时：${sha}`)
+      if (attempt === 2) throw new Error(`${workflow} 检查查询暂时失败，重试耗尽`)
+      log(`${workflow} 检查查询暂时失败，准备第 ${attempt + 2}/3 次尝试`)
+      await sleep(Math.min(1000 * (attempt + 1), Math.max(0, deadline - now())))
+    }
+    return response.json()
+  }
   while (true) {
     const states = await Promise.all(requiredWorkflows.map(async workflow => {
       const url = new URL(`/repos/${repository}/actions/workflows/${workflow}/runs`, apiUrl)
       url.searchParams.set('head_sha', sha)
       url.searchParams.set('per_page', '100')
-      // 只重试读取 GitHub 状态的网络故障及暂时 HTTP 错误，不重试检查失败或鉴权错误。
-      let response
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const remaining = deadline - now()
-        if (remaining <= 0) throw new Error(`等待同一提交检查超时：${sha}`)
-        try {
-          response = await fetchImpl(url, { headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2026-03-10' }, signal: AbortSignal.timeout(Math.min(20000, remaining)) })
-        } catch {
-          // 网络异常可能包含请求地址或凭据，不能将原始异常写入发布日志。
-          response = null
-        }
-        if (response?.ok) break
-        if (response && ![429, 502, 503, 504].includes(response.status)) {
-          throw new Error(`${workflow} 检查查询失败：HTTP ${response.status}`)
-        }
-        if (now() >= deadline) throw new Error(`等待同一提交检查超时：${sha}`)
-        if (attempt === 2) throw new Error(`${workflow} 检查查询暂时失败，重试耗尽`)
-        log(`${workflow} 检查查询暂时失败，准备第 ${attempt + 2}/3 次尝试`)
-        await sleep(Math.min(1000 * (attempt + 1), Math.max(0, deadline - now())))
-      }
-      const data = await response.json()
+      const data = await fetchJsonWithRetry(url, workflow)
       const runId = dispatchRunIds[workflow]
-      const state = assessRuns(data.workflow_runs, sha, { branch, events: runId ? ['workflow_dispatch'] : events, runId })
+      const expectedEvents = runId ? ['workflow_dispatch'] : events
+      let state = assessRuns(data.workflow_runs, sha, { branch, events: expectedEvents, runId })
+      // GitHub Actions 的 ?head_sha= 检索索引偶发延迟数十分钟返回空数组，而主库最近运行与按 runId 直查已实时落库。
+      // 二次轮询仍未从索引查到时回退主库列表或精确 runId 直查，继续由 assessRuns 严格核验 sha/branch/event/runId。
+      if (!state.run && missingSince.has(workflow)) {
+        if (runId) {
+          const runUrl = new URL(`/repos/${repository}/actions/runs/${runId}`, apiUrl)
+          const single = await fetchJsonWithRetry(runUrl, workflow)
+          const matchedPath = single && typeof single === 'object' && (!single.path || single.path === `.github/workflows/${workflow}`)
+          state = assessRuns(matchedPath ? [single] : [], sha, { branch, events: expectedEvents, runId })
+        } else {
+          const listUrl = new URL(`/repos/${repository}/actions/workflows/${workflow}/runs`, apiUrl)
+          listUrl.searchParams.set('per_page', '100')
+          const listData = await fetchJsonWithRetry(listUrl, workflow)
+          state = assessRuns(listData.workflow_runs, sha, { branch, events: expectedEvents, runId })
+        }
+      }
       if (state.state === 'failed') throw new Error(`${workflow} 在 ${sha} 的检查未通过：${state.run.conclusion}`)
       return { workflow, ...state }
     }))
