@@ -75,6 +75,11 @@ function harness({ replay = false, status = 1, fault = null, empty = false, inpu
     '../../engine/inventoryEngine': { MOVE_TYPE: {} },
     '../../utils/logger': {},
     '../../utils/operationRequest': {
+      beginCreationOperationRequest: async (_conn, opts) => {
+        if (!opts?.requestKey) return { replay: false, action: null, responseData: null }
+        calls.push('receipt')
+        return { replay, action: 'stockcheck.create.fp', responseData: receipt }
+      },
       beginResourceOperationRequest: async () => { calls.push('receipt'); return { replay, responseData: receipt } },
       completeOperationRequest: async () => {
         calls.push('complete')

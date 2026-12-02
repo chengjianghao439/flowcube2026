@@ -761,13 +761,17 @@ test('R5(Agent): 普通销售退货同商品多仓候选提示显示真实仓库
           customerName: '普通客户',
           warehouseId: 1,
           warehouseName: '华东主仓',
+          candidateWarehouses: [
+            { warehouseId: 1, warehouseName: '华东主仓' },
+            { warehouseId: 2, warehouseName: '华南分仓' },
+          ],
           items: [
-            { sourceItemId: 1101, productId: 33, productCode: 'P33', productName: '支架', unit: '个', warehouseId: 1, warehouseName: '华东主仓', unitPrice: 20, remainingQty: 5 },
-            { sourceItemId: 1102, productId: 33, productCode: 'P33', productName: '支架', unit: '个', warehouseId: 2, warehouseName: '华南分仓', unitPrice: 20, remainingQty: 3 },
+            { sourceItemId: 1101, productId: 33, productCode: 'P33', productName: '支架', unit: '个', warehouseId: 1, unitPrice: 20, remainingQty: 5 },
+            { sourceItemId: 1102, productId: 33, productCode: 'P33', productName: '支架', unit: '个', warehouseId: 2, unitPrice: 20, remainingQty: 3 },
           ],
         };
       }
-      if (path.startsWith('/api/warehouses/')) return [{ id: 1, name: '华东主仓' }, { id: 2, name: '华南分仓' }];
+      if (path.startsWith('/api/warehouses/')) return [];
       return {};
     },
   };

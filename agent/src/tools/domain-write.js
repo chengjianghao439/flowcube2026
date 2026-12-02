@@ -1222,6 +1222,16 @@ export function createDomainWriteTools() {
         const warehousesRes = await client.get('/api/warehouses/?page=1&pageSize=100').catch(() => []);
         const warehouses = Array.isArray(warehousesRes) ? warehousesRes : (warehousesRes?.list ?? []);
         const whMap = new Map(warehouses.map(w => [Number(w.id), w.name]));
+        if (src?.warehouseId != null && src?.warehouseName && !whMap.has(Number(src.warehouseId))) {
+          whMap.set(Number(src.warehouseId), src.warehouseName);
+        }
+        if (Array.isArray(src?.candidateWarehouses)) {
+          for (const cw of src.candidateWarehouses) {
+            if (cw?.warehouseId != null && cw?.warehouseName && !whMap.has(Number(cw.warehouseId))) {
+              whMap.set(Number(cw.warehouseId), cw.warehouseName);
+            }
+          }
+        }
         const whName = whMap.get(Number(args.warehouseId)) || `仓库#${args.warehouseId}`;
         const srcItems = Array.isArray(src?.items) ? src.items : [];
         const isOrdinaryNet = src?.moneyModel === 'ordinary-net-v1' || src?.netAmountStatus === 'save_to_determine';

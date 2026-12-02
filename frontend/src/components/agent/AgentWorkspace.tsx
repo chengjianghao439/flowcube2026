@@ -289,7 +289,7 @@ function WorkspaceInner() {
             <div className="flex items-center gap-2 min-w-0">
               <img src={xiaomanLogo} alt="小满" className="w-7 h-7 rounded-full shrink-0" />
               <div className="min-w-0">
-                <div className="text-sm font-semibold text-slate-900 leading-tight">小满</div>
+                <h1 className="text-sm font-semibold text-slate-900 leading-tight">小满</h1>
                 <div className="text-[11px] text-slate-500 break-words">
                   {me ? `${me.roleName} · ${me.warehouseScope}` : '极序自主业务伙伴'}
                 </div>

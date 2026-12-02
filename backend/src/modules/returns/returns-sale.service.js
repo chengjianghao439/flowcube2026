@@ -66,6 +66,19 @@ async function loadSaleSourceOrderByNo(orderNo, scopeWarehouseIds = null) {
   for (const row of items) {
     assertInScope(scopeWarehouseIds, row.warehouse_id ?? order.warehouse_id, '销售单')
   }
+  const candidateWarehouseMap = new Map()
+  if (order.warehouse_id != null && order.warehouse_name) {
+    candidateWarehouseMap.set(Number(order.warehouse_id), order.warehouse_name)
+  }
+  for (const row of items) {
+    const wid = row.resolved_warehouse_id != null
+      ? Number(row.resolved_warehouse_id)
+      : (row.warehouse_id != null ? Number(row.warehouse_id) : Number(order.warehouse_id))
+    const wname = row.resolved_warehouse_name || row.warehouse_name || order.warehouse_name || null
+    if (wid != null && wname && !candidateWarehouseMap.has(wid)) {
+      candidateWarehouseMap.set(wid, wname)
+    }
+  }
   return {
     id: Number(order.id),
     orderNo: order.order_no,
@@ -73,6 +86,10 @@ async function loadSaleSourceOrderByNo(orderNo, scopeWarehouseIds = null) {
     customerName: order.customer_name,
     warehouseId: Number(order.warehouse_id),
     warehouseName: order.warehouse_name,
+    candidateWarehouses: Array.from(candidateWarehouseMap.entries()).map(([wid, wname]) => ({
+      warehouseId: wid,
+      warehouseName: wname,
+    })),
     ...(await ordinaryReturnMoney.sourceMetadata(pool,order.id)),
     items: items.map((row) => {
       const shippedQty = Number(row.shipped_qty || 0)
@@ -84,7 +101,6 @@ async function loadSaleSourceOrderByNo(orderNo, scopeWarehouseIds = null) {
         allowDecimalQty: row.allow_decimal_qty == null || Number(row.allow_decimal_qty)===1,
         sourceItemId: Number(row.id),
         warehouseId: resolvedWarehouseId,
-        warehouseName: row.resolved_warehouse_name || row.warehouse_name || order.warehouse_name || null,
         productId: Number(row.product_id),
         productCode: row.product_code,
         productName: row.product_name,
