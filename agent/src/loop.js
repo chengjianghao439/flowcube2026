@@ -12,7 +12,12 @@ import {
 import { checkToolAuthorization, denialReply } from './perms.js';
 import { redactSensitiveValue } from './guards.js';
 import { createR2Proposal, verifyResponseGrounding } from './policy.js';
-import { extractWarehouseIdsDeep, sanitizeProposalWithLiveAccess, sanitizeSessionForLiveAccess } from './access.js';
+import {
+  extractWarehouseIdsDeep,
+  sanitizeProposalWithLiveAccess,
+  sanitizeSessionForLiveAccess,
+  sanitizeSessionOverviewForLiveAccess,
+} from './access.js';
 import { restoreToolName } from './tools/registry.js';
 
 function parseToolArgs(rawArgs) {
@@ -534,7 +539,14 @@ export async function runAgentLoop({
       }
     }
 
-    const latestSession = await store.getSession(currentSession.id, actor.id);
+    const rawLatestSession = await store.getSession(currentSession.id, actor.id);
+    const latestSession = await sanitizeSessionOverviewForLiveAccess({
+      actor,
+      session: rawLatestSession,
+      store,
+      toolRegistry: registry,
+      loadMessages: loadAllMessagesSince,
+    });
     const sanitizedProposals = pausedProposals.map(p => sanitizeProposalWithLiveAccess(actor, p, registry));
     const result = {
       session: latestSession,

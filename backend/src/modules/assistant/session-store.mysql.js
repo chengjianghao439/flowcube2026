@@ -3,6 +3,7 @@
 const { randomUUID } = require('node:crypto')
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
+const { LEGACY_OR_RESULT_UNKNOWN_SQL, ALIASED_PROTECTED_PROPOSAL_SQL } = require('./proposal-status-sql')
 
 function parseJson(value, fallback = null) {
   if (value == null) return fallback
@@ -94,18 +95,6 @@ function mapProposal(row) {
     updatedAt: formatDateTime(row.updated_at),
   }
 }
-
-// 与 agent/src/policy.js 中 proposalStatus() 保持完全一致：
-// 旧版将 RECEIPT_NOT_FOUND / REQUEST_IN_PROGRESS / OPERATION_REQUEST_PENDING 误记为 failed
-// （且 error.kind !== 'receipt_failure'）的历史提案，语义上仍属于待核对的 result_unknown。
-const LEGACY_OR_RESULT_UNKNOWN_SQL = `(
-  p.status = 'result_unknown'
-  OR (
-    p.status = 'failed'
-    AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(p.error_json, '$.kind')), '') <> 'receipt_failure'
-    AND JSON_UNQUOTE(JSON_EXTRACT(p.error_json, '$.code')) IN ('RECEIPT_NOT_FOUND', 'REQUEST_IN_PROGRESS', 'OPERATION_REQUEST_PENDING')
-  )
-)`
 
 function createMysqlSessionStore(dbPool = pool) {
   return {
@@ -206,27 +195,46 @@ function createMysqlSessionStore(dbPool = pool) {
     },
 
     async deleteSession(sessionId, userId) {
-      const [inFlight] = await dbPool.query(
-        `SELECT p.id FROM ai_action_proposals p
-          WHERE p.session_id = ? AND p.user_id = ?
-            AND (p.status IN ('confirmed', 'executing', 'verifying') OR ${LEGACY_OR_RESULT_UNKNOWN_SQL})
-          LIMIT 1`,
-        [sessionId, Number(userId)],
-      )
-      if (inFlight.length) {
-        throw new AppError('该对话仍有正在执行或结果待核的业务操作，暂不可删除', 409, 'SESSION_PROPOSAL_IN_FLIGHT')
+      const conn = await dbPool.getConnection()
+      try {
+        await conn.beginTransaction()
+        // 统一锁顺序（R6）：先锁 ai_sessions 行，再锁该会话下的 ai_action_proposals，
+        // 与 withProposalLock / appendMessage 保持同序，消除删会话与确认提案之间的竞态与死锁。
+        const [sessionRows] = await conn.query(
+          `SELECT id, deleted_at FROM ai_sessions WHERE id = ? AND user_id = ? FOR UPDATE`,
+          [sessionId, Number(userId)],
+        )
+        if (!sessionRows.length || sessionRows[0].deleted_at != null) {
+          throw new AppError('对话不存在', 404, 'SESSION_NOT_FOUND')
+        }
+        const [inFlight] = await conn.query(
+          `SELECT p.id FROM ai_action_proposals p
+            WHERE p.session_id = ? AND p.user_id = ?
+              AND ${ALIASED_PROTECTED_PROPOSAL_SQL}
+            ORDER BY p.id ASC
+            FOR UPDATE`,
+          [sessionId, Number(userId)],
+        )
+        if (inFlight.length) {
+          throw new AppError('该对话仍有正在执行或结果待核的业务操作，暂不可删除', 409, 'SESSION_PROPOSAL_IN_FLIGHT')
+        }
+        await conn.query(
+          `UPDATE ai_sessions SET deleted_at = NOW() WHERE id = ? AND user_id = ? AND deleted_at IS NULL`,
+          [sessionId, Number(userId)],
+        )
+        await conn.query(
+          `UPDATE ai_action_proposals SET status = 'rejected'
+            WHERE session_id = ? AND user_id = ? AND status = 'pending_confirm'`,
+          [sessionId, Number(userId)],
+        )
+        await conn.commit()
+        return { id: sessionId, deleted: true }
+      } catch (err) {
+        await conn.rollback()
+        throw err
+      } finally {
+        conn.release()
       }
-      const [res] = await dbPool.query(
-        `UPDATE ai_sessions SET deleted_at = NOW() WHERE id = ? AND user_id = ? AND deleted_at IS NULL`,
-        [sessionId, Number(userId)],
-      )
-      if (!res.affectedRows) throw new AppError('对话不存在', 404, 'SESSION_NOT_FOUND')
-      await dbPool.query(
-        `UPDATE ai_action_proposals SET status = 'rejected'
-          WHERE session_id = ? AND user_id = ? AND status = 'pending_confirm'`,
-        [sessionId, Number(userId)],
-      )
-      return { id: sessionId, deleted: true }
     },
 
     async appendMessage(sessionId, userId, msg) {
@@ -342,17 +350,32 @@ function createMysqlSessionStore(dbPool = pool) {
 
     /**
      * 基于 MySQL 行锁（FOR UPDATE）的提案原子状态流转，天然多实例安全。
+     * 统一锁顺序（R6）：先无锁解析所属 session_id，事务内先锁 ai_sessions 行再锁 ai_action_proposals，
+     * 确保与 deleteSession 严格串行化且不产生交叉加锁死锁。
      */
     async withProposalLock(proposalId, userId, handler) {
+      const [metaRows] = await dbPool.query(
+        `SELECT session_id FROM ai_action_proposals WHERE id = ? AND user_id = ? LIMIT 1`,
+        [proposalId, Number(userId)],
+      )
+      if (!metaRows.length) throw new AppError('待确认操作不存在或无权访问', 404, 'PROPOSAL_NOT_FOUND')
+      const sessionId = metaRows[0].session_id
+
       const conn = await dbPool.getConnection()
       try {
         await conn.beginTransaction()
+        const [sessionRows] = await conn.query(
+          `SELECT id, deleted_at FROM ai_sessions WHERE id = ? AND user_id = ? FOR UPDATE`,
+          [sessionId, Number(userId)],
+        )
+        const sessionDeleted = !sessionRows.length || sessionRows[0].deleted_at != null
         const [rows] = await conn.query(
           `SELECT * FROM ai_action_proposals WHERE id = ? AND user_id = ? FOR UPDATE`,
           [proposalId, Number(userId)],
         )
-        const current = mapProposal(rows[0])
-        if (!current) throw new AppError('待确认操作不存在或无权访问', 404, 'PROPOSAL_NOT_FOUND')
+        const base = mapProposal(rows[0])
+        if (!base) throw new AppError('待确认操作不存在或无权访问', 404, 'PROPOSAL_NOT_FOUND')
+        const current = { ...base, sessionDeleted }
         const update = async (patch) => {
           const setClauses = []
           const params = []
@@ -375,7 +398,7 @@ function createMysqlSessionStore(dbPool = pool) {
             `SELECT * FROM ai_action_proposals WHERE id = ? AND user_id = ?`,
             [proposalId, Number(userId)],
           )
-          return mapProposal(nextRows[0])
+          return { ...mapProposal(nextRows[0]), sessionDeleted }
         }
         const out = await handler(current, update)
         await conn.commit()

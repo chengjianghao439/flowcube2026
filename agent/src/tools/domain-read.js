@@ -1,18 +1,13 @@
 // Tier-2 按需解锁的扩展只读原语（通过 tools.discover 按需装载，不常驻污染上下文）。
 import { qs } from './core-read.js';
-import { hasPerm } from '../perms.js';
+import { EXPORT_ALLOWLIST, assertToolActionAuthorized } from './action-permissions.js';
 
 const clampPageSize = (v, def = 20, max = 50) => Math.min(Math.max(Number(v) || def, 1), max);
 
-const EXPORT_ALLOWLIST = {
-  sale_orders: { label: '导出销售订单列表', path: '/export/sale', perm: 'sale.order.view' },
-  purchase_orders: { label: '导出采购订单列表', path: '/export/purchase', perm: 'purchase.order.view' },
-  inventory_stock: { label: '导出当前库存明细', path: '/export/inventory', perm: 'inventory.view' },
-  payments_receivable: { label: '导出应收账款列表', path: '/export/payments?type=2', perm: 'payment.view' },
-  payments_payable: { label: '导出应付账款列表', path: '/export/payments?type=1', perm: 'payment.view' },
-  sale_returns: { label: '导出销售退货单', path: '/export/sale-returns', perm: 'return.order.view' },
-  purchase_returns: { label: '导出采购退货单', path: '/export/purchase-returns', perm: 'return.order.view' },
-};
+function resolveEffectiveCompanyId(explicitCompanyId, client, actor) {
+  const raw = Number(explicitCompanyId ?? client?.companyId ?? actor?.companyId ?? 1);
+  return Number.isInteger(raw) && raw > 0 ? raw : 1;
+}
 
 export function createDomainReadTools() {
   return [
@@ -45,34 +40,30 @@ export function createDomainReadTools() {
       async run(client, args = {}, actor) {
         const { action, companyId, period, accountId, keyword, startDate, endDate, page = 1 } = args;
         const pageSize = clampPageSize(args.pageSize, 30, 100);
-        const opts = companyId != null ? { companyId: Number(companyId) } : {};
-        const need = code => {
-          if (!hasPerm(actor, code)) {
-            throw Object.assign(new Error(`缺少权限 ${code}`), { status: 403, code: 'PERMISSION_DENIED' });
-          }
-        };
+        const effectiveCompanyId = resolveEffectiveCompanyId(companyId, client, actor);
+        const opts = { companyId: effectiveCompanyId };
+        assertToolActionAuthorized(actor, 'accounting.query', { action });
         const map = {
-          companies: () => { need('accounting.ledger.view'); return client.get('/api/accounting/companies', opts); },
-          accounts: () => { need('accounting.account.view'); return client.get('/api/accounting/accounts/flat', opts); },
-          vouchers: () => { need('accounting.voucher.view'); return client.get(`/api/accounting/vouchers?${qs({ period, keyword, startDate, endDate, page, pageSize })}`, opts); },
-          voucher_reconciliation: () => { need('accounting.voucher.view'); return client.get(`/api/accounting/vouchers/reconciliation?${qs({ period })}`, opts); },
-          trial_balance: () => { need('accounting.ledger.view'); return client.get(`/api/accounting/ledger/trial-balance?${qs({ period })}`, opts); },
+          companies: () => client.get('/api/accounting/companies', opts),
+          accounts: () => client.get('/api/accounting/accounts/flat', opts),
+          vouchers: () => client.get(`/api/accounting/vouchers?${qs({ period, keyword, startDate, endDate, page, pageSize })}`, opts),
+          voucher_reconciliation: () => client.get(`/api/accounting/vouchers/reconciliation?${qs({ period })}`, opts),
+          trial_balance: () => client.get(`/api/accounting/ledger/trial-balance?${qs({ period })}`, opts),
           account_ledger: () => {
-            need('accounting.ledger.view');
             if (!accountId) throw new Error('account_ledger 需要 accountId');
             return client.get(`/api/accounting/ledger/account/${Number(accountId)}?${qs({ period, startDate, endDate })}`, opts);
           },
-          income_statement: () => { need('accounting.ledger.view'); return client.get(`/api/accounting/reports/income?${qs({ period })}`, opts); },
-          balance_sheet: () => { need('accounting.ledger.view'); return client.get(`/api/accounting/reports/balance-sheet?${qs({ period })}`, opts); },
-          cash_flow: () => { need('accounting.ledger.view'); return client.get(`/api/accounting/reports/cash-flow?${qs({ period })}`, opts); },
-          periods: () => { need('accounting.ledger.view'); return client.get('/api/accounting/periods', opts); },
-          invoices: () => { need('invoice.view'); return client.get(`/api/accounting/invoices?${qs({ keyword, startDate, endDate, page, pageSize })}`, opts); },
-          tax_vat: () => { need('accounting.ledger.view'); return client.get(`/api/accounting/tax/vat?${qs({ period })}`, opts); },
-          tax_income: () => { need('accounting.ledger.view'); return client.get(`/api/accounting/tax/income?${qs({ period })}`, opts); },
+          income_statement: () => client.get(`/api/accounting/reports/income?${qs({ period })}`, opts),
+          balance_sheet: () => client.get(`/api/accounting/reports/balance-sheet?${qs({ period })}`, opts),
+          cash_flow: () => client.get(`/api/accounting/reports/cash-flow?${qs({ period })}`, opts),
+          periods: () => client.get('/api/accounting/periods', opts),
+          invoices: () => client.get(`/api/accounting/invoices?${qs({ keyword, startDate, endDate, page, pageSize })}`, opts),
+          tax_vat: () => client.get(`/api/accounting/tax/vat?${qs({ period })}`, opts),
+          tax_income: () => client.get(`/api/accounting/tax/income?${qs({ period })}`, opts),
         };
         const fn = map[action];
         if (!fn) throw new Error(`不支持的会计查询：${action}`);
-        return { action, companyId: companyId ?? 1, data: await fn(), asOf: new Date().toISOString() };
+        return { action, companyId: effectiveCompanyId, data: await fn(), asOf: new Date().toISOString() };
       },
     },
 
@@ -103,25 +94,28 @@ export function createDomainReadTools() {
       async run(client, args = {}, actor) {
         const { resource, keyword, warehouseId, status, companyId, page = 1 } = args;
         const pageSize = clampPageSize(args.pageSize, 20, 50);
-        const need = code => {
-          if (!hasPerm(actor, code)) {
-            throw Object.assign(new Error(`缺少权限 ${code}`), { status: 403, code: 'PERMISSION_DENIED' });
-          }
-        };
+        const effectiveCompanyId = resolveEffectiveCompanyId(companyId, client, actor);
+        const companyScoped = ['fixed_assets', 'hr_employees', 'hr_payroll'].includes(resource);
+        assertToolActionAuthorized(actor, 'operations.extended_query', { resource });
         const map = {
-          disposals: () => { need('inventory.disposal.view'); return client.get(`/api/disposals/?${qs({ keyword, warehouseId, status, page, pageSize })}`); },
-          picking_waves: () => { need('picking.wave.view'); return client.get(`/api/picking-waves/?${qs({ keyword, warehouseId, status, page, pageSize })}`); },
-          fixed_assets: () => { need('accounting.ledger.view'); return client.get(`/api/fixed-assets/?${qs({ keyword, status, page, pageSize })}`, companyId != null ? { companyId: Number(companyId) } : {}); },
-          hr_employees: () => { need('accounting.ledger.view'); return client.get(`/api/hr/employees?${qs({ keyword, status, page, pageSize })}`, companyId != null ? { companyId: Number(companyId) } : {}); },
-          hr_payroll: () => { need('accounting.ledger.view'); return client.get(`/api/hr/payrolls?${qs({ keyword, status, page, pageSize })}`, companyId != null ? { companyId: Number(companyId) } : {}); },
-          oplogs: () => { need('audit.log.view'); return client.get(`/api/oplogs/?${qs({ keyword, page, pageSize })}`); },
-          price_changes: () => { need('price.list.view'); return client.get(`/api/price-change/?${qs({ keyword, status, page, pageSize })}`); },
-          credit_overrides: () => { need('sale.credit.override.view'); return client.get(`/api/credit-overrides/?${qs({ keyword, status, page, pageSize })}`); },
-          kits: () => { need('product.view'); return client.get(`/api/kits/?${qs({ keyword, page, pageSize })}`); },
+          disposals: () => client.get(`/api/disposals/?${qs({ keyword, warehouseId, status, page, pageSize })}`),
+          picking_waves: () => client.get(`/api/picking-waves/?${qs({ keyword, warehouseId, status, page, pageSize })}`),
+          fixed_assets: () => client.get(`/api/fixed-assets/?${qs({ keyword, status, page, pageSize })}`, { companyId: effectiveCompanyId }),
+          hr_employees: () => client.get(`/api/hr/employees?${qs({ keyword, status, page, pageSize })}`, { companyId: effectiveCompanyId }),
+          hr_payroll: () => client.get(`/api/hr/payrolls?${qs({ keyword, status, page, pageSize })}`, { companyId: effectiveCompanyId }),
+          oplogs: () => client.get(`/api/oplogs/?${qs({ keyword, page, pageSize })}`),
+          price_changes: () => client.get(`/api/price-change/?${qs({ keyword, status, page, pageSize })}`),
+          credit_overrides: () => client.get(`/api/credit-overrides/?${qs({ keyword, status, page, pageSize })}`),
+          kits: () => client.get(`/api/kits/?${qs({ keyword, page, pageSize })}`),
         };
         const fn = map[resource];
         if (!fn) throw new Error(`不支持的扩展资源：${resource}`);
-        return { resource, data: await fn(), asOf: new Date().toISOString() };
+        return {
+          resource,
+          ...(companyScoped ? { companyId: effectiveCompanyId } : {}),
+          data: await fn(),
+          asOf: new Date().toISOString(),
+        };
       },
     },
 
@@ -172,9 +166,7 @@ export function createDomainReadTools() {
       async run(_client, args = {}, actor) {
         const meta = EXPORT_ALLOWLIST[args.exportType];
         if (!meta) throw new Error(`不支持的导出类型：${args.exportType}`);
-        if (!hasPerm(actor, meta.perm)) {
-          throw Object.assign(new Error(`缺少权限 ${meta.perm}`), { status: 403, code: 'PERMISSION_DENIED' });
-        }
+        assertToolActionAuthorized(actor, 'export.build_link', { exportType: args.exportType });
         const extra = qs({
           startDate: args.startDate,
           endDate: args.endDate,

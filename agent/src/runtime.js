@@ -5,7 +5,12 @@ import { createMemorySessionStore } from './store.js';
 import { isModelConfigured, streamModelCompletion, callFastModel } from './llm.js';
 import { runAgentLoop, loadAllMessagesSince } from './loop.js';
 import { approveProposal, rejectProposal, recoverProposal } from './policy.js';
-import { evaluateProposalLiveAccess, sanitizeProposalWithLiveAccess, sanitizeSessionForLiveAccess } from './access.js';
+import {
+  evaluateProposalLiveAccess,
+  sanitizeProposalWithLiveAccess,
+  sanitizeSessionForLiveAccess,
+  sanitizeSessionOverviewForLiveAccess,
+} from './access.js';
 export { FlowClient, FlowError } from './flow.js';
 
 const failure = (status, code, message) => Object.assign(new Error(message), { status, code });
@@ -160,11 +165,18 @@ export function createAgentRuntime({
 
       // ─── 会话 CRUD ──────────────────────────────────────────────────────────
       if (method === 'GET' && pathname === '/sessions') {
-        const sessions = await store.listSessions(actor.id, {
+        const rawSessions = await store.listSessions(actor.id, {
           keyword: query.keyword || '',
           limit: query.limit,
           offset: query.offset,
         });
+        const sessions = await Promise.all(rawSessions.map(s => sanitizeSessionOverviewForLiveAccess({
+          actor,
+          session: s,
+          store,
+          toolRegistry,
+          loadMessages: loadAllMessagesSince,
+        })));
         return { sessions };
       }
       if (method === 'POST' && pathname === '/sessions') {
@@ -214,8 +226,15 @@ export function createAgentRuntime({
           };
         }
         if (method === 'PATCH' && sub === 'title') {
-          const session = await store.updateSession(sid, actor.id, { title: body?.title });
-          if (!session) throw failure(404, 'SESSION_NOT_FOUND', '会话不存在');
+          const updated = await store.updateSession(sid, actor.id, { title: body?.title });
+          if (!updated) throw failure(404, 'SESSION_NOT_FOUND', '会话不存在');
+          const session = await sanitizeSessionOverviewForLiveAccess({
+            actor,
+            session: updated,
+            store,
+            toolRegistry,
+            loadMessages: loadAllMessagesSince,
+          });
           return { session };
         }
         if (method === 'DELETE' && !sub) {

@@ -62,7 +62,44 @@ describe('assistant API F07 & F14', () => {
       url: '/assistant/sessions/sess-1/turns',
       method: 'POST',
       data: { message: '第二轮追问' },
+      _companyScopeId: 2,
     })
     expect(res.session.id).toBe('sess-1')
+  })
+
+  it('R8: 流式请求发出后账套从 2 切换到 3，收到 404 时中止并提示重问，绝不按新账套 3 静默回退', async () => {
+    vi.stubEnv('MODE', 'production')
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      activeCompanyId = 3
+      return { status: 404, ok: false, headers: new Headers() }
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const { AssistantRequestError, streamAgentTurn } = await import('./assistant')
+    await expect(streamAgentTurn({ sessionId: 'sess-r8', message: '查科目余额表' })).rejects.toSatisfy((err: unknown) => {
+      return err instanceof AssistantRequestError
+        && err.code === 'COMPANY_SCOPE_CHANGED'
+        && err.status === 409
+        && err.message.includes('当前账套已切换')
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(requestSpy).not.toHaveBeenCalled()
+  })
+
+  it('R8: 流式请求发出后账套从 2 切换到 3，收到 401 时同样中止且不按新账套静默回退', async () => {
+    vi.stubEnv('MODE', 'production')
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      activeCompanyId = 3
+      return { status: 401, ok: false, headers: new Headers() }
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const { AssistantRequestError, streamAgentTurn } = await import('./assistant')
+    await expect(streamAgentTurn({ sessionId: 'sess-r8-401', message: '查利润表' })).rejects.toSatisfy((err: unknown) => {
+      return err instanceof AssistantRequestError
+        && err.code === 'COMPANY_SCOPE_CHANGED'
+        && err.status === 409
+    })
+    expect(requestSpy).not.toHaveBeenCalled()
   })
 })

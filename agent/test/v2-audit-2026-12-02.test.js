@@ -1,10 +1,16 @@
 // F01, F02, F03, F04, F05, F07, F10, F12 专项回归测试（对应 docs/system-audit-2026-12-02.md）
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 import { createAgentRuntime } from '../src/runtime.js';
 import { createMemorySessionStore } from '../src/store.js';
 import { registry } from '../src/tools.js';
 import { createR2Proposal, approveProposal } from '../src/policy.js';
+import { MULTI_ACTION_TOOL_AUTH_RESOLVERS } from '../src/tools/action-permissions.js';
+
+const require = createRequire(import.meta.url);
+const { reserveSaleSchema } = require('../../backend/src/modules/sale/sale.contracts.js');
+const { saleReturnSchema } = require('../../backend/src/modules/returns/returns.contracts.js');
 
 function makeActor(overrides = {}) {
   return {
@@ -411,4 +417,369 @@ test('F12: 小满人事工具使用正式权限 accounting.ledger.view 且工资
   await tool.run(client, { resource: 'hr_payroll' }, actor);
   assert.ok(paths[0].startsWith('/api/hr/employees?'));
   assert.ok(paths[1].startsWith('/api/hr/payrolls?'), `工资路由应为复数 /api/hr/payrolls，实际为 ${paths[1]}`);
+});
+
+// ─── R1: 摘要全入口脱敏 + 多动作工具单一权限真源 ─────────────────────────────────
+test('R1: GET /sessions、PATCH /sessions/:id/title 与 loop done 均脱敏旧摘要，且多动作工具仅撤模块权限即完整脱敏', async () => {
+  const store = createMemorySessionStore();
+  let capturedModelMessages = null;
+  const llmCall = async ({ messages }) => {
+    capturedModelMessages = messages;
+    return { content: '好的，请说明新查询需求。', toolCalls: [], usage: { inputTokens: 8, outputTokens: 4 } };
+  };
+  const rt = createAgentRuntime({ store, toolRegistry: registry, llmCall });
+
+  const fullActor = makeActor({
+    warehouseIds: [1, 2],
+    permissions: [
+      'assistant.use',
+      'sale.order.view',
+      'warehouse.task.view',
+      'accounting.ledger.view',
+    ],
+  });
+
+  // 1) 构造一条历史会话，包含 erp.get_document(sale)、warehouse.ops_query(warehouse_tasks)、accounting.query(trial_balance)
+  const session = await store.createSession({ userId: fullActor.id, title: '多模块历史对话' });
+  await store.appendMessage(session.id, fullActor.id, { role: 'user', content: '查销售单、出库任务和科目余额表' });
+  await store.appendMessage(session.id, fullActor.id, {
+    role: 'assistant',
+    content: '',
+    toolCalls: [
+      { id: 'tc-doc', type: 'function', function: { name: 'erp__get_document', arguments: JSON.stringify({ docType: 'sale', id: 88 }) } },
+      { id: 'tc-wh', type: 'function', function: { name: 'warehouse__ops_query', arguments: JSON.stringify({ action: 'warehouse_tasks', warehouseId: 1 }) } },
+      { id: 'tc-acc', type: 'function', function: { name: 'accounting__query', arguments: JSON.stringify({ action: 'trial_balance', period: '2026-11' }) } },
+    ],
+  });
+  await store.appendMessage(session.id, fullActor.id, {
+    role: 'tool',
+    toolCallId: 'tc-doc',
+    toolName: 'erp.get_document',
+    content: JSON.stringify({ ok: true, data: { docType: 'sale', detail: { orderNo: 'SO-R1-SECRET', warehouseId: 1, customerName: '机密客户R1' } } }),
+  });
+  await store.appendMessage(session.id, fullActor.id, {
+    role: 'tool',
+    toolCallId: 'tc-wh',
+    toolName: 'warehouse.ops_query',
+    content: JSON.stringify({ ok: true, data: { action: 'warehouse_tasks', data: { list: [{ taskNo: 'WT-R1-SECRET', warehouseId: 1 }] } } }),
+  });
+  await store.appendMessage(session.id, fullActor.id, {
+    role: 'tool',
+    toolCallId: 'tc-acc',
+    toolName: 'accounting.query',
+    content: JSON.stringify({ ok: true, data: { action: 'trial_balance', data: { rows: [{ accountName: '机密银行科目R1' }] } } }),
+  });
+  await store.appendMessage(session.id, fullActor.id, {
+    role: 'assistant',
+    content: '查到销售单 SO-R1-SECRET（机密客户R1）、出库任务 WT-R1-SECRET、科目 机密银行科目R1。',
+  });
+  await store.updateSession(session.id, fullActor.id, {
+    summaryText: '【历史摘要】含 SO-R1-SECRET / 机密客户R1 / WT-R1-SECRET / 机密银行科目R1',
+    summaryThroughSeq: 5,
+  });
+
+  // 场景 1：仅撤销 sale.order.view（仓库 [1, 2] 与其他权限均不变！）
+  const noSalePermActor = makeActor({
+    warehouseIds: [1, 2],
+    permissions: ['assistant.use', 'warehouse.task.view', 'accounting.ledger.view'],
+  });
+  const detailNoSale = await rt.dispatch({ method: 'GET', pathname: `/sessions/${session.id}`, actor: noSalePermActor, client: { get: async () => [] } });
+  assert.equal(detailNoSale.session.summaryText, null, '仅撤销 sale.order.view 后详情摘要必须脱敏');
+  assert.ok(!JSON.stringify(detailNoSale).includes('SO-R1-SECRET'));
+  assert.ok(!JSON.stringify(detailNoSale).includes('机密客户R1'));
+
+  // GET /sessions 列表也必须脱敏 summaryText
+  const listRes = await rt.dispatch({ method: 'GET', pathname: '/sessions', actor: noSalePermActor, client: { get: async () => [] } });
+  const listed = listRes.sessions.find(s => s.id === session.id);
+  assert.equal(listed.summaryText, null, 'GET /sessions 不得返回未脱敏 summaryText');
+  assert.equal(listed.summaryRedacted, true);
+
+  // PATCH /sessions/:id/title 重命名响应也必须脱敏 summaryText
+  const renameRes = await rt.dispatch({
+    method: 'PATCH',
+    pathname: `/sessions/${session.id}/title`,
+    body: { title: '改名后标题' },
+    actor: noSalePermActor,
+    client: { get: async () => [] },
+  });
+  assert.equal(renameRes.session.title, '改名后标题');
+  assert.equal(renameRes.session.summaryText, null, 'PATCH /sessions/:id/title 不得返回未脱敏 summaryText');
+  assert.equal(renameRes.session.summaryRedacted, true);
+
+  // POST /sessions/:id/turns（loop done 事件与返回值）同样不得返回未脱敏 summaryText
+  const doneEvents = [];
+  const turnRes = await rt.dispatch({
+    method: 'POST',
+    pathname: `/sessions/${session.id}/turns`,
+    body: { message: '打个招呼' },
+    actor: noSalePermActor,
+    client: { get: async () => ({ items: [] }) },
+    emit: (evt, data) => { if (evt === 'done') doneEvents.push(data); },
+  });
+  assert.equal(turnRes.session.summaryText, null, 'turn 返回的 session 不得包含未脱敏 summaryText');
+  assert.equal(doneEvents[0]?.data?.session?.summaryText, null, 'SSE done 事件不得包含未脱敏 summaryText');
+  assert.ok(!JSON.stringify(capturedModelMessages).includes('SO-R1-SECRET'), '续聊模型上下文不得包含已撤权工具结果');
+
+  // 场景 2：仅撤销 warehouse.task.view（保留 sale.order.view、accounting.ledger.view、仓 [1, 2]）
+  const noWhTaskActor = makeActor({
+    warehouseIds: [1, 2],
+    permissions: ['assistant.use', 'sale.order.view', 'accounting.ledger.view'],
+  });
+  const detailNoWhTask = await rt.dispatch({ method: 'GET', pathname: `/sessions/${session.id}`, actor: noWhTaskActor, client: { get: async () => [] } });
+  assert.equal(detailNoWhTask.session.summaryText, null, '仅撤销 warehouse.task.view 必须命中 warehouse.ops_query');
+  assert.ok(!JSON.stringify(detailNoWhTask).includes('WT-R1-SECRET'));
+
+  // 场景 3：仅撤销 accounting.ledger.view（保留 sale.order.view、warehouse.task.view、仓 [1, 2]）
+  const noAccActor = makeActor({
+    warehouseIds: [1, 2],
+    permissions: ['assistant.use', 'sale.order.view', 'warehouse.task.view'],
+  });
+  const detailNoAcc = await rt.dispatch({ method: 'GET', pathname: `/sessions/${session.id}`, actor: noAccActor, client: { get: async () => [] } });
+  assert.equal(detailNoAcc.session.summaryText, null, '仅撤销 accounting.ledger.view 必须命中 accounting.query');
+  assert.ok(!JSON.stringify(detailNoAcc).includes('机密银行科目R1'));
+
+  // 契约守卫：所有未声明静态 requires / requiresAny 的多动作业务工具（除纯工具 tools.discover / math.calculate / playbooks.read）必须在单一权限真源中登记
+  for (const tool of registry.listAll()) {
+    if (tool.name === 'tools.discover' || tool.name === 'math.calculate' || tool.name === 'playbooks.read') continue;
+    if (!tool.requires && !(Array.isArray(tool.requiresAny) && tool.requiresAny.length)) {
+      assert.ok(
+        Object.prototype.hasOwnProperty.call(MULTI_ACTION_TOOL_AUTH_RESOLVERS, tool.name),
+        `工具 ${tool.name} 未声明静态权限且未接入 action-permissions.js 单一真源`,
+      );
+    }
+  }
+});
+
+// ─── R2: accounting.query & operations.extended_query 账套回标一致 ─────────────
+test('R2: accounting.query 与账套级 operations.extended_query 省略 companyId 时按请求账套返回且显式参数一致', async () => {
+  const actor = makeActor({ companyId: 2, permissions: ['assistant.use', 'accounting.ledger.view'] });
+  const calls = [];
+  const client = {
+    companyId: 2,
+    async get(path, opts = {}) {
+      calls.push({ path, companyId: opts.companyId ?? this.companyId });
+      return { rows: [{ ok: true }] };
+    },
+  };
+
+  const accTool = registry.get('accounting.query');
+  const tbDefault = await accTool.run(client, { action: 'trial_balance', period: '2026-11' }, actor);
+  assert.equal(tbDefault.companyId, 2, '省略 companyId 时必须回标实际请求账套 2，而非硬编码 1');
+  assert.equal(calls.at(-1).companyId, 2);
+
+  const tbExplicit = await accTool.run(client, { action: 'trial_balance', period: '2026-11', companyId: 3 }, actor);
+  assert.equal(tbExplicit.companyId, 3);
+  assert.equal(calls.at(-1).companyId, 3);
+
+  const extTool = registry.get('operations.extended_query');
+  const payDefault = await extTool.run(client, { resource: 'hr_payroll', month: '2026-11' }, actor);
+  assert.equal(payDefault.companyId, 2);
+  assert.equal(calls.at(-1).companyId, 2);
+});
+
+// ─── R4: 成套销售单（kit-v1）占库与退货契约闭环 ───────────────────────────────
+test('R4: 成套销售单占库与销售退货草稿严格满足后端 reserveSaleSchema 与 saleReturnSchema', async () => {
+  const reserveTool = registry.get('sale.reserve');
+  const kitOrder = {
+    id: 501,
+    orderNo: 'SO-KIT-501',
+    customerName: '成套客户',
+    warehouseId: 1,
+    status: 1,
+    commercialModel: 'kit-v1',
+    commercialRevision: 4,
+  };
+  const makeKitReserveClient = rev => ({
+    async get(path) {
+      if (path === '/api/sale/501') return { ...kitOrder, commercialRevision: rev };
+      if (path === '/api/sale/501/reserve-preview') {
+        return {
+          commercialModel: 'kit-v1',
+          commercialRevision: rev,
+          reserveFingerprint: 'a'.repeat(64),
+          reservationEventId: 7,
+          items: [{
+            itemId: 901,
+            productId: 11,
+            productName: '主控板',
+            allowDecimalQty: false,
+            remainToReserve: 6,
+            currentWarehouseId: 1,
+            currentWarehouseName: '总仓',
+            warehouses: [{ warehouseId: 1, warehouseName: '总仓', available: 10 }],
+          }],
+        };
+      }
+      if (path.startsWith('/api/warehouses/')) return [{ id: 1, name: '总仓' }, { id: 2, name: '分仓' }];
+      return {};
+    },
+  });
+
+  const kitReservePreflight = await reserveTool.preflight(makeKitReserveClient(4), { saleOrderId: 501 });
+  assert.equal(kitReservePreflight.payload.commercialModel, 'kit-v1');
+  assert.equal(kitReservePreflight.payload.expectedRevision, 4);
+  const parsedReserve = reserveSaleSchema.safeParse(kitReservePreflight.payload);
+  assert.equal(parsedReserve.success, true, `套单占库载荷应通过真实后端 reserveSaleSchema: ${JSON.stringify(parsedReserve.error?.issues)}`);
+
+  // 版本漂移 4 -> 5 必须改变 preflightHash
+  const kitReserveRev5 = await reserveTool.preflight(makeKitReserveClient(5), { saleOrderId: 501 });
+  assert.notEqual(kitReservePreflight.preflightHash, kitReserveRev5.preflightHash);
+
+  // 套单不允许更换发货仓
+  await assert.rejects(
+    () => reserveTool.preflight(makeKitReserveClient(4), {
+      saleOrderId: 501,
+      items: [{ id: 901, warehouseId: 2, qty: 2 }],
+    }),
+    err => err.code === 'RESERVE_WAREHOUSE_CHANGE_NOT_ALLOWED' && err.status === 400,
+  );
+
+  // 套单销售退货：带 dispatchComponentId / commercialComponentId / commercialModel / expectedRevision
+  const returnTool = registry.get('returns.sale_create_draft');
+  const kitReturnClient = {
+    async get(path) {
+      if (path.startsWith('/api/returns/sale/source-order')) {
+        return {
+          id: 501,
+          orderNo: 'SO-KIT-501',
+          customerId: 18,
+          customerName: '成套客户',
+          warehouseId: 1,
+          warehouseName: '总仓',
+          commercialModel: 'kit-v1',
+          commercialRevision: 3,
+          items: [
+            {
+              dispatchComponentId: 7001,
+              commercialComponentId: 6001,
+              sourceItemId: 901,
+              productId: 11,
+              productCode: 'P-11',
+              productName: '主控板',
+              unit: '块',
+              warehouseId: 1,
+              warehouseName: '总仓',
+              kitName: '标准主机套',
+              taskNo: 'CK-01',
+              shippedQty: 4,
+              remainingQty: 4,
+              unitPrice: 120,
+              allowDecimalQty: false,
+            },
+            {
+              dispatchComponentId: 7002,
+              commercialComponentId: 6002,
+              sourceItemId: 902,
+              productId: 11,
+              productCode: 'P-11',
+              productName: '主控板',
+              unit: '块',
+              warehouseId: 1,
+              warehouseName: '总仓',
+              kitName: '高配主机套',
+              taskNo: 'CK-02',
+              shippedQty: 2,
+              remainingQty: 2,
+              unitPrice: 150,
+              allowDecimalQty: false,
+            },
+          ],
+        };
+      }
+      if (path.startsWith('/api/warehouses/')) return [{ id: 1, name: '总仓' }, { id: 2, name: '分仓' }];
+      return {};
+    },
+  };
+
+  // 未指定 dispatchComponentId 命中多批次 → 409 列出批次与仓库候选
+  await assert.rejects(
+    () => returnTool.preflight(kitReturnClient, {
+      saleOrderId: 501,
+      saleOrderNo: 'SO-KIT-501',
+      warehouseId: 1,
+      items: [{ productId: 11, quantity: 1 }],
+    }),
+    err => err.code === 'SALE_RETURN_AMBIGUOUS_SOURCE_ITEM'
+      && err.status === 409
+      && err.message.includes('批次组件#7001')
+      && err.message.includes('总仓')
+      && err.data?.candidates?.length === 2,
+  );
+
+  // 指定原发货仓 + dispatchComponentId → 通过真实后端 commercialSaleReturnSchema（含 .strict()）
+  const kitRetPreflight = await returnTool.preflight(kitReturnClient, {
+    saleOrderId: 501,
+    saleOrderNo: 'SO-KIT-501',
+    warehouseId: 1,
+    items: [{ productId: 11, dispatchComponentId: 7001, quantity: 2 }],
+  });
+  assert.equal(kitRetPreflight.payload.commercialModel, 'kit-v1');
+  assert.equal(kitRetPreflight.payload.expectedRevision, 3);
+  assert.equal(kitRetPreflight.payload.items[0].dispatchComponentId, 7001);
+  assert.equal(kitRetPreflight.payload.items[0].commercialComponentId, 6001);
+  assert.equal(kitRetPreflight.payload.items[0].sourceItemId, 901);
+  const parsedReturn = saleReturnSchema.safeParse(kitRetPreflight.payload);
+  assert.equal(parsedReturn.success, true, `套单退货载荷应通过真实后端 saleReturnSchema: ${JSON.stringify(parsedReturn.error?.issues)}`);
+
+  // 退货仓不是原实际发货仓 → 400 SALE_RETURN_SOURCE_WAREHOUSE
+  await assert.rejects(
+    () => returnTool.preflight(kitReturnClient, {
+      saleOrderId: 501,
+      saleOrderNo: 'SO-KIT-501',
+      warehouseId: 2,
+      items: [{ productId: 11, dispatchComponentId: 7001, quantity: 1 }],
+    }),
+    err => err.code === 'SALE_RETURN_SOURCE_WAREHOUSE' && err.status === 400,
+  );
+
+  // 同退货单同商品跨两个原出库批次 → 400 SALE_RETURN_SAME_SKU_SOURCE_SPLIT_REQUIRED
+  await assert.rejects(
+    () => returnTool.preflight(kitReturnClient, {
+      saleOrderId: 501,
+      saleOrderNo: 'SO-KIT-501',
+      warehouseId: 1,
+      items: [
+        { productId: 11, dispatchComponentId: 7001, quantity: 1 },
+        { productId: 11, dispatchComponentId: 7002, quantity: 1 },
+      ],
+    }),
+    err => err.code === 'SALE_RETURN_SAME_SKU_SOURCE_SPLIT_REQUIRED' && err.status === 400,
+  );
+});
+
+// ─── R5(Agent): 普通销售退货多仓候选展示真实仓库名 ─────────────────────────────
+test('R5(Agent): 普通销售退货同商品多仓候选提示显示真实仓库名而非默认仓', async () => {
+  const returnTool = registry.get('returns.sale_create_draft');
+  const client = {
+    async get(path) {
+      if (path.startsWith('/api/returns/sale/source-order')) {
+        return {
+          id: 601,
+          orderNo: 'SO-ORD-601',
+          customerId: 8,
+          customerName: '普通客户',
+          warehouseId: 1,
+          warehouseName: '华东主仓',
+          items: [
+            { sourceItemId: 1101, productId: 33, productCode: 'P33', productName: '支架', unit: '个', warehouseId: 1, warehouseName: '华东主仓', unitPrice: 20, remainingQty: 5 },
+            { sourceItemId: 1102, productId: 33, productCode: 'P33', productName: '支架', unit: '个', warehouseId: 2, warehouseName: '华南分仓', unitPrice: 20, remainingQty: 3 },
+          ],
+        };
+      }
+      if (path.startsWith('/api/warehouses/')) return [{ id: 1, name: '华东主仓' }, { id: 2, name: '华南分仓' }];
+      return {};
+    },
+  };
+  await assert.rejects(
+    () => returnTool.preflight(client, {
+      saleOrderId: 601,
+      saleOrderNo: 'SO-ORD-601',
+      warehouseId: 1,
+      items: [{ productId: 33, quantity: 2 }],
+    }),
+    err => err.code === 'SALE_RETURN_AMBIGUOUS_SOURCE_ITEM'
+      && err.message.includes('华东主仓')
+      && err.message.includes('华南分仓')
+      && !err.message.includes('默认仓'),
+  );
 });

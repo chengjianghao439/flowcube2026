@@ -9,10 +9,28 @@ export function createMemorySessionStore() {
   const messages = new Map(); // sessionId -> Message[]
   const proposals = new Map(); // proposalId -> Proposal
   const proposalLocks = new Set();
+  const sessionLockQueues = new Map(); // sessionId -> Promise chain
   const audits = [];
   let nextMsgId = 1;
 
   const clone = v => (v == null ? v : structuredClone(v));
+
+  const runWithSessionLock = async (sessionId, fn) => {
+    const prev = sessionLockQueues.get(sessionId) || Promise.resolve();
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const next = prev.then(() => gate);
+    sessionLockQueues.set(sessionId, next);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (sessionLockQueues.get(sessionId) === next) {
+        sessionLockQueues.delete(sessionId);
+      }
+    }
+  };
 
   return {
     async createSession({ userId, title = '新对话', activeContext = null }) {
@@ -78,20 +96,22 @@ export function createMemorySessionStore() {
     },
 
     async deleteSession(sessionId, userId) {
-      const s = sessions.get(sessionId);
-      if (!s || s.deletedAt || s.userId !== Number(userId)) throw failure(404, 'SESSION_NOT_FOUND', '会话不存在');
-      for (const p of proposals.values()) {
-        if (p.sessionId === sessionId && p.userId === Number(userId) && ['confirmed', 'executing', 'result_unknown', 'verifying'].includes(proposalStatus(p))) {
-          throw failure(409, 'SESSION_PROPOSAL_IN_FLIGHT', '该会话仍有正在执行或结果待核的业务操作，暂不可删除');
+      return runWithSessionLock(sessionId, async () => {
+        const s = sessions.get(sessionId);
+        if (!s || s.deletedAt || s.userId !== Number(userId)) throw failure(404, 'SESSION_NOT_FOUND', '会话不存在');
+        for (const p of proposals.values()) {
+          if (p.sessionId === sessionId && p.userId === Number(userId) && ['confirmed', 'executing', 'result_unknown', 'verifying'].includes(proposalStatus(p))) {
+            throw failure(409, 'SESSION_PROPOSAL_IN_FLIGHT', '该会话仍有正在执行或结果待核的业务操作，暂不可删除');
+          }
         }
-      }
-      s.deletedAt = new Date().toISOString();
-      for (const p of proposals.values()) {
-        if (p.sessionId === sessionId && p.userId === Number(userId) && p.status === 'pending_confirm') {
-          p.status = 'rejected';
+        s.deletedAt = new Date().toISOString();
+        for (const p of proposals.values()) {
+          if (p.sessionId === sessionId && p.userId === Number(userId) && p.status === 'pending_confirm') {
+            p.status = 'rejected';
+          }
         }
-      }
-      return { id: sessionId, deleted: true };
+        return { id: sessionId, deleted: true };
+      });
     },
 
     async appendMessage(sessionId, userId, msg) {
@@ -174,30 +194,38 @@ export function createMemorySessionStore() {
     },
 
     async withProposalLock(proposalId, userId, handler) {
-      if (proposalLocks.has(proposalId)) {
-        throw failure(409, 'PROPOSAL_BUSY', '该操作正在执行中，请稍候查看结果');
-      }
       const p = proposals.get(proposalId);
       if (!p || p.userId !== Number(userId)) throw failure(404, 'PROPOSAL_NOT_FOUND', '待确认操作不存在或无权访问');
-      proposalLocks.add(proposalId);
-      try {
-        const update = async (patch) => {
-          if (patch.status !== undefined) p.status = patch.status;
-          if (patch.revision !== undefined) p.revision = Number(patch.revision);
-          if (patch.preview !== undefined) p.preview = clone(patch.preview);
-          if (patch.exportModel !== undefined) p.exportModel = clone(patch.exportModel);
-          if (patch.preflightHash !== undefined) p.preflightHash = patch.preflightHash;
-          if (patch.expiresAt !== undefined) p.expiresAt = patch.expiresAt instanceof Date ? patch.expiresAt.toISOString() : String(patch.expiresAt);
-          if (patch.result !== undefined) p.result = clone(patch.result);
-          if (patch.verification !== undefined) p.verification = clone(patch.verification);
-          if (patch.error !== undefined) p.error = clone(patch.error);
-          p.updatedAt = new Date().toISOString();
-          return clone(p);
-        };
-        return await handler(clone(p), update);
-      } finally {
-        proposalLocks.delete(proposalId);
-      }
+      return runWithSessionLock(p.sessionId, async () => {
+        if (proposalLocks.has(proposalId)) {
+          throw failure(409, 'PROPOSAL_BUSY', '该操作正在执行中，请稍候查看结果');
+        }
+        const currentProposal = proposals.get(proposalId);
+        if (!currentProposal || currentProposal.userId !== Number(userId)) {
+          throw failure(404, 'PROPOSAL_NOT_FOUND', '待确认操作不存在或无权访问');
+        }
+        const parentSession = sessions.get(currentProposal.sessionId);
+        const sessionDeleted = !parentSession || Boolean(parentSession.deletedAt);
+        proposalLocks.add(proposalId);
+        try {
+          const update = async (patch) => {
+            if (patch.status !== undefined) currentProposal.status = patch.status;
+            if (patch.revision !== undefined) currentProposal.revision = Number(patch.revision);
+            if (patch.preview !== undefined) currentProposal.preview = clone(patch.preview);
+            if (patch.exportModel !== undefined) currentProposal.exportModel = clone(patch.exportModel);
+            if (patch.preflightHash !== undefined) currentProposal.preflightHash = patch.preflightHash;
+            if (patch.expiresAt !== undefined) currentProposal.expiresAt = patch.expiresAt instanceof Date ? patch.expiresAt.toISOString() : String(patch.expiresAt);
+            if (patch.result !== undefined) currentProposal.result = clone(patch.result);
+            if (patch.verification !== undefined) currentProposal.verification = clone(patch.verification);
+            if (patch.error !== undefined) currentProposal.error = clone(patch.error);
+            currentProposal.updatedAt = new Date().toISOString();
+            return { ...clone(currentProposal), sessionDeleted };
+          };
+          return await handler({ ...clone(currentProposal), sessionDeleted }, update);
+        } finally {
+          proposalLocks.delete(proposalId);
+        }
+      });
     },
 
     async updateProposal(proposalId, userId, patch) {

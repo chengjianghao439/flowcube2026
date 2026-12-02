@@ -1,9 +1,10 @@
 // 小满历史业务数据实时权限与仓库范围统一裁决模块（F01 单一事实源）。
 // 会话详情（GET /sessions/:id）、提案取消/审批/恢复响应、导出前复核及后续 Agent Loop 模型输入
 // 全部复用本模块，保证同一员工权限或仓库范围变更后，三处对旧业务明细得出完全一致的可见性结论。
-import { checkToolAuthorization, denialReply, hasAnyPerm, hasPerm, isWarehouseInActorScope } from './perms.js';
+import { checkToolAuthorization, denialReply, hasPerm, isWarehouseInActorScope } from './perms.js';
 import { sanitizeProposalForClient } from './policy.js';
 import { restoreToolName } from './tools/registry.js';
+import { evaluateToolActionAuthorization } from './tools/action-permissions.js';
 
 const WAREHOUSE_KEYS = new Set([
   'warehouseId',
@@ -19,82 +20,6 @@ const WAREHOUSE_KEYS = new Set([
 ]);
 
 const WAREHOUSE_LIST_KEYS = new Set(['warehouseIds', 'warehouse_ids', 'warehouseIdsSnapshot']);
-
-const ACTION_PERMISSION_RULES = {
-  'orders.query': {
-    field: 'orderType',
-    map: {
-      sale: ['sale.order.view'],
-      purchase: ['purchase.order.view'],
-      sale_return: ['return.order.view'],
-      purchase_return: ['return.order.view'],
-      transfer: ['transfer.order.view'],
-      stockcheck: ['stockcheck.view'],
-      disposal: ['inventory.disposal.view'],
-    },
-  },
-  'warehouse.query': {
-    field: 'action',
-    map: {
-      task_stats: ['warehouse.task.view'],
-      sorting_bin_pending: ['warehouse.task.assign'],
-      warehouse_tasks: ['warehouse.task.view'],
-      inbound_tasks: ['inbound.order.view'],
-      sale_fulfillment: ['sale.order.view', 'warehouse.task.view'],
-      logistics: ['logistics.view'],
-      print_diagnose: ['print.job.view'],
-      overdue_containers: ['inventory.view'],
-    },
-  },
-  'finance.query': {
-    field: 'action',
-    map: {
-      party_ledger: ['payment.view'],
-      unsettled_payments: ['payment.view'],
-      payment_records: ['payment.view'],
-      receipts: ['payment.view'],
-      statements: ['payment.view'],
-      statement_candidates: ['payment.view'],
-      aging: ['payment.view'],
-      refunds: ['refund.order.view'],
-      supplier_refunds: ['supplier.refund.view'],
-      expense_claims: ['finance.expense.view'],
-      backfills: ['finance.period.backfill', 'finance.period.backfill.approve'],
-    },
-  },
-  'analytics.query': {
-    field: 'action',
-    map: {
-      sale_trade: ['sale.order.view'],
-      purchase_trade: ['purchase.order.view'],
-      profit_analysis: ['report.view'],
-      purchase_price_trend: ['report.view'],
-      supplier_price_history: ['purchase.order.view'],
-      customer_profile: ['sale.order.view'],
-      supplier_profile: ['purchase.order.view'],
-      dashboard_briefing: ['dashboard.view'],
-    },
-  },
-  'inventory.query': {
-    field: 'action',
-    map: {
-      reservations: ['inventory.view', 'report.view'],
-      aging: ['inventory.view', 'report.view'],
-    },
-    requireAll: true,
-  },
-  'entities.search': {
-    field: 'entityType',
-    map: {
-      product: ['product.view'],
-      customer: ['customer.view'],
-      supplier: ['supplier.view'],
-      warehouse: ['warehouse.view'],
-      carrier: ['logistics.view', 'sale.order.view'],
-      account: ['finance.account.view', 'payment.view'],
-    },
-  },
-};
 
 function safeJsonParse(raw) {
   if (!raw) return null;
@@ -135,23 +60,7 @@ export function extractWarehouseIdsDeep(input, maxDepth = 6) {
 }
 
 function checkActionPermissions(actor, toolName, argsObj, contentObj) {
-  const rule = ACTION_PERMISSION_RULES[toolName];
-  if (!rule) return { allowed: true };
-  const rawAction = argsObj?.[rule.field]
-    ?? contentObj?.data?.[rule.field]
-    ?? contentObj?.[rule.field]
-    ?? (toolName === 'orders.query' ? (argsObj?.orderType ?? contentObj?.data?.orderType) : null);
-  if (!rawAction) return { allowed: true };
-  const perms = rule.map[String(rawAction)];
-  if (!perms || !perms.length) return { allowed: true };
-  if (rule.requireAll) {
-    const missing = perms.filter(p => !hasPerm(actor, p));
-    return missing.length ? { allowed: false, code: 'PERMISSION_DENIED', message: denialReply(actor, missing) } : { allowed: true };
-  }
-  if (!hasAnyPerm(actor, perms)) {
-    return { allowed: false, code: 'PERMISSION_DENIED', message: denialReply(actor, [perms.join(' 或 ')]) };
-  }
-  return { allowed: true };
+  return evaluateToolActionAuthorization(actor, toolName, argsObj, contentObj);
 }
 
 export function evaluateProposalLiveAccess(actor, proposal, toolRegistry) {
@@ -162,6 +71,10 @@ export function evaluateProposalLiveAccess(actor, proposal, toolRegistry) {
   const auth = checkToolAuthorization(actor, tool);
   if (!auth.allowed) {
     return { allowed: false, code: 'PERMISSION_DENIED', message: denialReply(actor, auth.missing) };
+  }
+  const actionAuth = checkActionPermissions(actor, proposal?.toolName, proposal?.args, null);
+  if (!actionAuth.allowed) {
+    return actionAuth;
   }
   const whIds = new Set([
     ...(Array.isArray(proposal?.warehouseIdsSnapshot) ? proposal.warehouseIdsSnapshot.map(Number) : []),
@@ -462,4 +375,31 @@ export function sanitizeSessionForLiveAccess({ actor, session, messages = [], pr
     proposals: sanitizedProposals,
     anyRedacted: anyProposalDenied || anyMessageDenied || Boolean(sanitizedSession?.summaryRedacted),
   };
+}
+
+/**
+ * 统一裁剪会话概览对象（用于 GET /sessions、PATCH /sessions/:id/title、loop done 事件）。
+ * 只要会话带有 summaryText，即走同一份 sanitizeSessionForLiveAccess 实时裁决，避免旧摘要绕过会话详情脱敏暴露。
+ */
+export async function sanitizeSessionOverviewForLiveAccess({
+  actor,
+  session,
+  store,
+  toolRegistry,
+  loadMessages,
+}) {
+  if (!session) return null;
+  if (!session.summaryText) return { ...session };
+  const [messages, proposals] = await Promise.all([
+    loadMessages(store, session.id, actor.id, 0),
+    store.listSessionProposals(session.id, actor.id),
+  ]);
+  const liveView = sanitizeSessionForLiveAccess({
+    actor,
+    session,
+    messages,
+    proposals,
+    toolRegistry,
+  });
+  return liveView.session;
 }

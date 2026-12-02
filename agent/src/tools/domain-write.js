@@ -321,6 +321,20 @@ export function createDomainWriteTools() {
         const simById = new Map(simItems.map(it => [Number(it.itemId ?? it.id), it]));
 
         const payload = {};
+        const commercialModel = sim?.commercialModel ?? order?.commercialModel ?? null;
+        const isKit = commercialModel === 'kit-v1';
+        const rawRevision = sim?.commercialRevision ?? order?.commercialRevision ?? null;
+        const expectedRevision = rawRevision != null ? Number(rawRevision) : null;
+        if (isKit) {
+          if (!Number.isSafeInteger(expectedRevision) || expectedRevision <= 0) {
+            throw Object.assign(
+              new Error('成套销售单缺少有效商业版本号，请刷新销售单后再占库'),
+              { status: 400, code: 'SALE_COMMERCIAL_VERSION_REQUIRED' },
+            );
+          }
+          payload.commercialModel = 'kit-v1';
+          payload.expectedRevision = expectedRevision;
+        }
         if (sim?.reserveFingerprint) {
           payload.expectedReserveFingerprint = sim.reserveFingerprint;
         }
@@ -349,6 +363,13 @@ export function createDomainWriteTools() {
             const simItem = simById.get(itemId) || null;
             if (simItems.length > 0 && !simItem) {
               throw Object.assign(new Error(`销售单明细行 #${itemId} 不存在或无需占库`), { status: 400, code: 'INVALID_RESERVE_ITEM' });
+            }
+            const existingWhId = Number(simItem?.currentWarehouseId ?? order?.warehouseId ?? 0);
+            if (isKit && existingWhId > 0 && whId !== existingWhId) {
+              throw Object.assign(
+                new Error(`成套销售单明细行 #${itemId} 不允许更换发货仓库（原发货仓 #${existingWhId}，请求仓 #${whId}）`),
+                { status: 400, code: 'RESERVE_WAREHOUSE_CHANGE_NOT_ALLOWED' },
+              );
             }
             const allowDecimal = simItem ? (simItem.allowDecimalQty !== false) : true;
             assertCleanResult(validateQty(i.qty, { allowDecimal, label: `行#${itemId} 占库量` }));
@@ -502,6 +523,8 @@ export function createDomainWriteTools() {
           preflightHash: computePreflightHash({
             saleOrderId: Number(args.saleOrderId),
             status: order?.status,
+            commercialModel,
+            expectedRevision: isKit ? expectedRevision : null,
             reserveFingerprint: sim?.reserveFingerprint ?? null,
             reservationEventId: sim?.reservationEventId ?? null,
             rows: previewRows.map(r => [r.itemId, r.warehouseId, r.requestQty, r.availableQty, r.reserveQty, r.shortageQty]),
@@ -1171,6 +1194,8 @@ export function createDomainWriteTools() {
               type: 'object',
               properties: {
                 sourceItemId: { type: 'integer', description: '可选原销售明细行 ID' },
+                dispatchComponentId: { type: 'integer', description: '成套单退货时指定原出库批次组件 ID（跨多批次/多套组时必填）' },
+                commercialComponentId: { type: 'integer', description: '可选成套单商业组件 ID（与 dispatchComponentId 配套校验）' },
                 productId: { type: 'integer' },
                 quantity: { type: 'number' },
                 unitPrice: { type: 'number' },
@@ -1196,16 +1221,123 @@ export function createDomainWriteTools() {
         const src = await client.get(`/api/returns/sale/source-order?${qs({ orderNo })}`);
         const warehousesRes = await client.get('/api/warehouses/?page=1&pageSize=100').catch(() => []);
         const warehouses = Array.isArray(warehousesRes) ? warehousesRes : (warehousesRes?.list ?? []);
-        const whName = warehouses.find(w => Number(w.id) === Number(args.warehouseId))?.name || `仓库#${args.warehouseId}`;
+        const whMap = new Map(warehouses.map(w => [Number(w.id), w.name]));
+        const whName = whMap.get(Number(args.warehouseId)) || `仓库#${args.warehouseId}`;
         const srcItems = Array.isArray(src?.items) ? src.items : [];
         const isOrdinaryNet = src?.moneyModel === 'ordinary-net-v1' || src?.netAmountStatus === 'save_to_determine';
         const isKit = src?.commercialModel === 'kit-v1';
+        const expectedRevision = isKit ? Number(src?.commercialRevision ?? 0) : null;
+        if (isKit && (!Number.isSafeInteger(expectedRevision) || expectedRevision <= 0)) {
+          throw Object.assign(
+            new Error(`成套销售单 ${orderNo} 缺少有效商业版本号，请刷新来源单后重试`),
+            { status: 400, code: 'SALE_COMMERCIAL_VERSION_REQUIRED' },
+          );
+        }
+        const resolveLineWhLabel = l => (
+          l.warehouseName
+          || (l.warehouseId != null ? (whMap.get(Number(l.warehouseId)) || `仓库#${l.warehouseId}`) : '默认仓')
+        );
         let totalCents = 0;
         const rows = [];
-        const usedSourceItemIds = new Set();
+        const usedSourceKeys = new Set();
+        const kitSkuBatchMap = new Map();
         for (const i of args.items) {
           let srcLine = null;
-          if (i.sourceItemId != null) {
+          if (isKit) {
+            if (i.dispatchComponentId != null) {
+              srcLine = srcItems.find(l => Number(l.dispatchComponentId) === Number(i.dispatchComponentId)) || null;
+              if (!srcLine) {
+                throw Object.assign(
+                  new Error(`原成套销售单 ${orderNo} 中未找到指定的原出库批次组件 #${i.dispatchComponentId}`),
+                  { status: 400, code: 'SALE_RETURN_SOURCE_INVALID' },
+                );
+              }
+              if (
+                (i.commercialComponentId != null && Number(srcLine.commercialComponentId) !== Number(i.commercialComponentId))
+                || (i.sourceItemId != null && Number(srcLine.sourceItemId ?? srcLine.id) !== Number(i.sourceItemId))
+                || (i.productId != null && Number(srcLine.productId) !== Number(i.productId))
+              ) {
+                throw Object.assign(
+                  new Error(`退货组件与原出库批次 #${i.dispatchComponentId} 的商品或商业组件身份不一致，请核对来源后再提交`),
+                  { status: 400, code: 'SALE_RETURN_SOURCE_INVALID' },
+                );
+              }
+            } else {
+              const matchedAll = srcItems.filter(l => (
+                Number(l.productId) === Number(i.productId)
+                && (i.sourceItemId == null || Number(l.sourceItemId ?? l.id) === Number(i.sourceItemId))
+                && (i.commercialComponentId == null || Number(l.commercialComponentId) === Number(i.commercialComponentId))
+              ));
+              const candidates = matchedAll.filter(l => l.remainingQty == null || Number(l.remainingQty) > 0);
+              if (candidates.length > 1) {
+                const options = candidates.map(l => {
+                  const whText = resolveLineWhLabel(l);
+                  const kitTag = l.kitName ? `套组「${l.kitName}」` : '普通行';
+                  const taskTag = l.taskNo ? `出库单 ${l.taskNo}` : '';
+                  return `批次组件#${l.dispatchComponentId}（${[whText, kitTag, taskTag].filter(Boolean).join(' / ')}，可退 ${l.remainingQty ?? l.shippedQty ?? '?'}）`;
+                });
+                throw Object.assign(
+                  new Error(`原成套销售单 ${orderNo} 中商品 #${i.productId} 存在 ${candidates.length} 个可退原出库批次，请明确指定 dispatchComponentId：${options.join('；')}`),
+                  {
+                    status: 409,
+                    code: 'SALE_RETURN_AMBIGUOUS_SOURCE_ITEM',
+                    data: {
+                      candidates: candidates.map(l => ({
+                        dispatchComponentId: Number(l.dispatchComponentId),
+                        commercialComponentId: Number(l.commercialComponentId),
+                        sourceItemId: Number(l.sourceItemId ?? l.id),
+                        productId: Number(l.productId),
+                        warehouseId: l.warehouseId ?? null,
+                        warehouseName: resolveLineWhLabel(l),
+                        kitName: l.kitName ?? null,
+                        taskNo: l.taskNo ?? null,
+                        unitPrice: l.unitPrice != null ? Number(l.unitPrice) : null,
+                        remainingQty: l.remainingQty != null ? Number(l.remainingQty) : null,
+                      })),
+                    },
+                  },
+                );
+              }
+              srcLine = candidates[0] || matchedAll[0] || null;
+            }
+            const dispatchComponentId = Number(srcLine?.dispatchComponentId ?? 0);
+            const commercialComponentId = Number(srcLine?.commercialComponentId ?? 0);
+            const resolvedSourceItemId = Number(srcLine?.sourceItemId ?? srcLine?.id ?? 0);
+            if (
+              !srcLine
+              || !Number.isSafeInteger(dispatchComponentId) || dispatchComponentId <= 0
+              || !Number.isSafeInteger(commercialComponentId) || commercialComponentId <= 0
+              || !Number.isSafeInteger(resolvedSourceItemId) || resolvedSourceItemId <= 0
+            ) {
+              throw Object.assign(
+                new Error(`原成套销售单 ${orderNo} 中未找到商品 #${i.productId} 对应的完整原出库批次组件`),
+                { status: 400, code: 'SALE_RETURN_SOURCE_INVALID' },
+              );
+            }
+            if (srcLine.warehouseId != null && Number(args.warehouseId) !== Number(srcLine.warehouseId)) {
+              throw Object.assign(
+                new Error(`成套销售退货仓库须为原实际发货仓库（${resolveLineWhLabel(srcLine)}，仓库#${srcLine.warehouseId}）`),
+                { status: 400, code: 'SALE_RETURN_SOURCE_WAREHOUSE' },
+              );
+            }
+            const sourceKey = `kit:${dispatchComponentId}`;
+            if (usedSourceKeys.has(sourceKey)) {
+              throw Object.assign(
+                new Error(`原出库批次组件 #${dispatchComponentId} 在同一退货草稿中重复提交，请合并数量后再提交`),
+                { status: 400, code: 'SALE_RETURN_DUPLICATE_SOURCE_ITEM' },
+              );
+            }
+            usedSourceKeys.add(sourceKey);
+            const skuWhPair = `${Number(srcLine.productId)}:${Number(srcLine.warehouseId ?? args.warehouseId)}`;
+            const batchKey = `${commercialComponentId}:${dispatchComponentId}`;
+            if (kitSkuBatchMap.has(skuWhPair) && kitSkuBatchMap.get(skuWhPair) !== batchKey) {
+              throw Object.assign(
+                new Error('同一退货单同款商品仅允许一个原出库批次，跨批次请分单退货'),
+                { status: 400, code: 'SALE_RETURN_SAME_SKU_SOURCE_SPLIT_REQUIRED' },
+              );
+            }
+            kitSkuBatchMap.set(skuWhPair, batchKey);
+          } else if (i.sourceItemId != null) {
             srcLine = srcItems.find(l => Number(l.sourceItemId ?? l.id) === Number(i.sourceItemId)) || null;
             if (!srcLine) {
               throw Object.assign(
@@ -1225,7 +1357,7 @@ export function createDomainWriteTools() {
             if (candidates.length > 1) {
               const options = candidates.map(l => {
                 const sid = Number(l.sourceItemId ?? l.id);
-                const whText = l.warehouseName || (l.warehouseId != null ? `仓库#${l.warehouseId}` : '默认仓');
+                const whText = resolveLineWhLabel(l);
                 return `明细#${sid}（${whText}，单价 ¥${Number(l.unitPrice ?? 0).toFixed(2)}，可退 ${l.remainingQty ?? l.quantity ?? '?'}）`;
               });
               throw Object.assign(
@@ -1238,7 +1370,7 @@ export function createDomainWriteTools() {
                       sourceItemId: Number(l.sourceItemId ?? l.id),
                       productId: Number(l.productId),
                       warehouseId: l.warehouseId ?? null,
-                      warehouseName: l.warehouseName ?? null,
+                      warehouseName: l.warehouseName ?? (l.warehouseId != null ? (whMap.get(Number(l.warehouseId)) || null) : null),
                       unitPrice: l.unitPrice != null ? Number(l.unitPrice) : null,
                       remainingQty: l.remainingQty != null ? Number(l.remainingQty) : null,
                     })),
@@ -1255,13 +1387,16 @@ export function createDomainWriteTools() {
               { status: 400, code: 'SALE_RETURN_SOURCE_ITEM_NOT_FOUND' },
             );
           }
-          if (usedSourceItemIds.has(resolvedSourceItemId)) {
-            throw Object.assign(
-              new Error(`原销售明细 #${resolvedSourceItemId} 在同一退货草稿中重复提交，请合并数量后再提交`),
-              { status: 400, code: 'SALE_RETURN_DUPLICATE_SOURCE_ITEM' },
-            );
+          if (!isKit) {
+            const sourceKey = `ord:${resolvedSourceItemId}`;
+            if (usedSourceKeys.has(sourceKey)) {
+              throw Object.assign(
+                new Error(`原销售明细 #${resolvedSourceItemId} 在同一退货草稿中重复提交，请合并数量后再提交`),
+                { status: 400, code: 'SALE_RETURN_DUPLICATE_SOURCE_ITEM' },
+              );
+            }
+            usedSourceKeys.add(sourceKey);
           }
-          usedSourceItemIds.add(resolvedSourceItemId);
           assertCleanResult(validateQty(i.quantity, {
             allowDecimal: srcLine.allowDecimalQty !== false,
             label: `${srcLine.productName || `商品#${i.productId}`} 退货数`,
@@ -1278,6 +1413,11 @@ export function createDomainWriteTools() {
           totalCents += c;
           rows.push({
             sourceItemId: resolvedSourceItemId,
+            ...(isKit ? {
+              commercialComponentId: Number(srcLine.commercialComponentId),
+              dispatchComponentId: Number(srcLine.dispatchComponentId),
+            } : {}),
+            warehouseId: srcLine.warehouseId != null ? Number(srcLine.warehouseId) : null,
             productId: Number(srcLine.productId),
             productCode: srcLine.productCode || `P${srcLine.productId}`,
             productName: srcLine.productName || `商品#${srcLine.productId}`,
@@ -1295,8 +1435,19 @@ export function createDomainWriteTools() {
           warehouseName: whName,
           saleOrderId: Number(src?.id ?? args.saleOrderId),
           saleOrderNo: src?.orderNo || orderNo,
+          ...(isKit ? { commercialModel: 'kit-v1', expectedRevision } : {}),
           ...(args.remark ? { remark: args.remark } : {}),
-          items: rows.map(r => ({
+          items: rows.map(r => (isKit ? {
+            sourceItemId: r.sourceItemId,
+            commercialComponentId: r.commercialComponentId,
+            dispatchComponentId: r.dispatchComponentId,
+            productId: r.productId,
+            productCode: r.productCode,
+            productName: r.productName,
+            unit: r.unit,
+            quantity: r.quantity,
+            unitPrice: r.unitPrice,
+          } : {
             sourceItemId: r.sourceItemId,
             productId: r.productId,
             productCode: r.productCode,
@@ -1360,10 +1511,12 @@ export function createDomainWriteTools() {
             },
             alerts: returnAlerts,
           },
-          warehouseIdsSnapshot: collectWarehouseIds(args.warehouseId, src?.warehouseId),
+          warehouseIdsSnapshot: collectWarehouseIds(args.warehouseId, src?.warehouseId, rows.map(r => r.warehouseId)),
           preflightHash: computePreflightHash({
             saleOrderId: payload.saleOrderId,
             warehouseId: payload.warehouseId,
+            commercialModel: isKit ? 'kit-v1' : null,
+            expectedRevision: isKit ? expectedRevision : null,
             moneyModel: src?.moneyModel ?? null,
             netAmountStatus: src?.netAmountStatus ?? null,
             totalCents,

@@ -160,6 +160,9 @@ export async function approveProposal({ store, client, actor, proposalId, revisi
     if (['result_unknown', 'executing', 'verifying'].includes(proposalStatus(proposal))) {
       return { needsRecovery: true, proposal };
     }
+    if (proposal.sessionDeleted) {
+      throw failure(409, 'PROPOSAL_SESSION_DELETED', '所属对话已删除，该待确认操作已失效');
+    }
     if (proposal.status === 'rejected' || proposal.status === 'failed') {
       throw failure(409, 'PROPOSAL_ALREADY_CLOSED', `该操作已处于 ${proposal.status} 状态，无法再次确认`);
     }

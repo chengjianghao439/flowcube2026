@@ -318,11 +318,13 @@ apiClient.interceptors.request.use(
       config.headers['X-PDA-Session'] = deviceSession.token
     }
     // 会计账套（文档10 多账套）：当前账套 id 注入头，后端 companyScope 中间件解析。
-    // 只对会计相关接口有意义；非会计接口忽略该头。
+    // 只对会计相关接口或显式固定 _companyScopeId 的接口（如小满）做切账套防串单拦截。
     const companyId = useCompanyStore.getState().companyId
     if (isAccountingRequest(config.url)) {
-      if (config._companyScopeId != null && config._companyScopeId !== companyId) throw new axios.CanceledError('账套已切换，请重新操作')
       config._companyScopeId ??= companyId
+    }
+    if (config._companyScopeId != null && config._companyScopeId !== companyId) {
+      throw new axios.CanceledError('账套已切换，请重新操作')
     }
     config.headers['X-Company-Id'] = String(config._companyScopeId ?? companyId)
     return config

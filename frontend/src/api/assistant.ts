@@ -27,6 +27,11 @@ export class AssistantRequestError extends Error {
   }
 }
 
+function resolveCurrentCompanyId(): number {
+  const raw = Number(useCompanyStore.getState().companyId)
+  return Number.isInteger(raw) && raw > 0 ? raw : 1
+}
+
 async function assistantJson<T>(
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
   path: string,
@@ -34,9 +39,14 @@ async function assistantJson<T>(
   params?: Record<string, unknown>,
   signal?: AbortSignal,
   timeout = 45000,
+  expectedCompanyId?: number,
 ): Promise<T> {
   const baseURL = getApiClientBaseURL()
   const generation = useAuthStore.getState().sessionGeneration
+  const companyId = expectedCompanyId ?? resolveCurrentCompanyId()
+  if (resolveCurrentCompanyId() !== companyId) {
+    throw new AssistantRequestError('当前账套已切换，请重新发起请求', 409, 'COMPANY_SCOPE_CHANGED')
+  }
   try {
     const response = await client.request<ApiResponse<T>>({
       url: `/assistant${path}`,
@@ -49,9 +59,13 @@ async function assistantJson<T>(
       skipGlobalError: true,
       _erpApiFallbackTried: true,
       _authSessionGeneration: generation,
+      _companyScopeId: companyId,
     })
     if (signal?.aborted || generation !== useAuthStore.getState().sessionGeneration || baseURL !== getApiClientBaseURL()) {
       throw new DOMException('连接或登录状态已变化', 'AbortError')
+    }
+    if (resolveCurrentCompanyId() !== companyId) {
+      throw new AssistantRequestError('当前账套已切换，请重新发起请求', 409, 'COMPANY_SCOPE_CHANGED')
     }
     const envelope = response.data
     if (!envelope || envelope.success !== true) {
@@ -59,7 +73,12 @@ async function assistantJson<T>(
     }
     return envelope.data as T
   } catch (cause) {
-    if (axios.isCancel(cause)) throw new DOMException('请求已中止', 'AbortError')
+    if (axios.isCancel(cause)) {
+      if (resolveCurrentCompanyId() !== companyId) {
+        throw new AssistantRequestError('当前账套已切换，请重新发起请求', 409, 'COMPANY_SCOPE_CHANGED')
+      }
+      throw new DOMException('请求已中止', 'AbortError')
+    }
     if (cause instanceof ApiClientError) {
       throw new AssistantRequestError(cause.message, cause.status ?? 0, cause.code ?? undefined)
     }
@@ -93,11 +112,12 @@ async function streamAssistantEndpoint<T>(
   const baseURL = getApiClientBaseURL() || ''
   const generation = useAuthStore.getState().sessionGeneration
   const token = useAuthStore.getState().token
+  const companyId = resolveCurrentCompanyId()
 
   const isTestEnv = typeof import.meta !== 'undefined' && import.meta.env?.MODE === 'test'
   if (isTestEnv || !token || typeof fetch !== 'function' || typeof ReadableStream === 'undefined') {
     const fallbackPath = path.replace(/-stream$/, '').replace(/\/turns\/stream$/, '/turns')
-    return assistantJson<T>('POST', fallbackPath === '/chat' ? '/chat' : fallbackPath, body, undefined, signal, 90000)
+    return assistantJson<T>('POST', fallbackPath === '/chat' ? '/chat' : fallbackPath, body, undefined, signal, 90000, companyId)
   }
 
   const streamUrl = `${baseURL.replace(/\/$/, '')}/assistant${path}`
@@ -116,8 +136,6 @@ async function streamAssistantEndpoint<T>(
   resetIdle()
 
   try {
-    const rawCompanyId = Number(useCompanyStore.getState().companyId)
-    const companyId = Number.isInteger(rawCompanyId) && rawCompanyId > 0 ? rawCompanyId : 1
     const res = await fetch(streamUrl, {
       method: 'POST',
       headers: {
@@ -131,8 +149,11 @@ async function streamAssistantEndpoint<T>(
     })
 
     if (res.status === 401 || res.status === 404) {
+      if (resolveCurrentCompanyId() !== companyId) {
+        throw new AssistantRequestError('当前账套已切换，请重新发起请求', 409, 'COMPANY_SCOPE_CHANGED')
+      }
       const fallbackPath = path.replace(/-stream$/, '').replace(/\/turns\/stream$/, '/turns')
-      return assistantJson<T>('POST', fallbackPath, body, undefined, signal, 90000)
+      return assistantJson<T>('POST', fallbackPath, body, undefined, signal, 90000, companyId)
     }
 
     const contentType = String(res.headers.get('content-type') || '').toLowerCase()

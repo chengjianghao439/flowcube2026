@@ -37,10 +37,10 @@ function startWorker(name, fn, intervalMs, options = {}) {
   })
 }
 
-const { LEGACY_OR_RESULT_UNKNOWN_SQL } = require('./modules/assistant/session-store.mysql')
-
-const UNALIASED_LEGACY_OR_RESULT_UNKNOWN_SQL = LEGACY_OR_RESULT_UNKNOWN_SQL.replace(/\bp\./g, '')
-const PROTECTED_PROPOSAL_SQL = `(status IN ('confirmed', 'executing', 'verifying') OR ${UNALIASED_LEGACY_OR_RESULT_UNKNOWN_SQL})`
+const {
+  PROTECTED_PROPOSAL_SQL,
+  ALIASED_PROTECTED_PROPOSAL_SQL,
+} = require('./modules/assistant/proposal-status-sql')
 
 /**
  * 清理软删超期的小满会话（F16）：
@@ -54,8 +54,25 @@ async function cleanupStaleDeletedAiSessions(dbPool, {
   messageBatchSize = 500,
   proposalBatchSize = 200,
 } = {}) {
+  // 跳过「仅剩受保护提案、已无可删提案」的会话，避免前 50 条受保护会话长期占满批次、
+  // 导致第 51 条起已过期的可清理会话永远扫描不到（R7）。
   const [staleSessions] = await dbPool.query(
-    'SELECT id FROM ai_sessions WHERE deleted_at IS NOT NULL AND deleted_at < DATE_SUB(NOW(), INTERVAL ? DAY) LIMIT ?',
+    `SELECT s.id
+       FROM ai_sessions s
+      WHERE s.deleted_at IS NOT NULL
+        AND s.deleted_at < DATE_SUB(NOW(), INTERVAL ? DAY)
+        AND (
+          NOT EXISTS (
+            SELECT 1 FROM ai_action_proposals p
+             WHERE p.session_id = s.id AND ${ALIASED_PROTECTED_PROPOSAL_SQL}
+          )
+          OR EXISTS (
+            SELECT 1 FROM ai_action_proposals p
+             WHERE p.session_id = s.id AND NOT ${ALIASED_PROTECTED_PROPOSAL_SQL}
+          )
+        )
+      ORDER BY s.deleted_at ASC, s.id ASC
+      LIMIT ?`,
     [ttlDays, sessionBatchSize],
   )
   let deletedSessions = 0

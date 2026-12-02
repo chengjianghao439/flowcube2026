@@ -247,25 +247,66 @@ test('F09: appendMessage 在单连接池下复用原连接回读，不向 pool �
   assert.equal(checkedOut, 0)
 })
 
-// ─── F10(MySQL): getSession / listSessions / deleteSession 共享状态 SQL ──────
-test('F10(MySQL): session-store.mysql.js 的计数与删会话保护覆盖旧版误记 failed 待核提案', async () => {
+// ─── F10(MySQL) + R6: getSession / listSessions / deleteSession 共享状态 SQL 与统一锁序 ─
+test('F10(MySQL) + R6: session-store.mysql.js 的计数与删会话保护覆盖旧版待核提案，且 deleteSession/withProposalLock 统一先锁 ai_sessions 再锁 ai_action_proposals', async () => {
   const { createMysqlSessionStore } = require('../backend/src/modules/assistant/session-store.mysql')
   const sqls = []
+  const makeFakeConn = (sessionRow = { id: 's1', deleted_at: null }, inFlightRows = [{ id: 'legacy-unknown-1' }]) => ({
+    async beginTransaction() {},
+    async commit() {},
+    async rollback() {},
+    release() {},
+    async query(sql) {
+      sqls.push(sql)
+      if (sql.includes('FROM ai_sessions WHERE id = ? AND user_id = ? FOR UPDATE')) return [[sessionRow]]
+      if (sql.includes('SELECT p.id FROM ai_action_proposals p')) return [inFlightRows]
+      if (sql.includes('SELECT * FROM ai_action_proposals WHERE id = ? AND user_id = ? FOR UPDATE')) {
+        return [[{
+          id: 'p1', session_id: 's1', user_id: 1, tool_name: 'sale.create_draft', risk_tier: 'R2',
+          request_key: 'k1', status: 'pending_confirm', revision: 1, args_json: '{}', preview_json: '{}',
+          preflight_hash: 'h1', expires_at: '2099-01-01 00:00:00', created_at: '2026-12-02 00:00:00', updated_at: '2026-12-02 00:00:00',
+        }]]
+      }
+      return [[]]
+    },
+  })
   const fakePool = {
     async query(sql) {
       sqls.push(sql)
-      if (sql.includes('SELECT p.id FROM ai_action_proposals p')) return [[{ id: 'legacy-unknown-1' }]]
+      if (sql.includes('SELECT session_id FROM ai_action_proposals')) return [[{ session_id: 's1' }]]
       return [[]]
+    },
+    async getConnection() {
+      return makeFakeConn()
     },
   }
   const store = createMysqlSessionStore(fakePool)
   await store.getSession('s1', 1)
   await store.listSessions(1)
   await assert.rejects(() => store.deleteSession('s1', 1), err => err.code === 'SESSION_PROPOSAL_IN_FLIGHT')
-  for (const q of sqls) {
-    assert.ok(q.includes('RECEIPT_NOT_FOUND') && q.includes('REQUEST_IN_PROGRESS') && q.includes("receipt_failure"),
+
+  const guardedSqls = sqls.filter(q => q.includes('ai_action_proposals p'))
+  assert.ok(guardedSqls.length >= 3)
+  for (const q of guardedSqls) {
+    assert.ok(q.includes('RECEIPT_NOT_FOUND') && q.includes('REQUEST_IN_PROGRESS') && q.includes('receipt_failure'),
       `SQL 缺少旧版待核语义判断: ${q}`)
+    assert.ok(q.includes("COALESCE(JSON_UNQUOTE(JSON_EXTRACT(p.error_json, '$.code')), '')"),
+      `SQL 缺少 COALESCE 防 NULL 三值陷阱: ${q}`)
   }
+
+  // 验证 deleteSession 锁顺序：ai_sessions FOR UPDATE 在 ai_action_proposals FOR UPDATE 之前
+  const delSessionIdx = sqls.findIndex(q => q.includes('FROM ai_sessions WHERE id = ? AND user_id = ? FOR UPDATE'))
+  const delPropIdx = sqls.findIndex(q => q.includes('SELECT p.id FROM ai_action_proposals p') && q.includes('FOR UPDATE'))
+  assert.ok(delSessionIdx >= 0 && delPropIdx > delSessionIdx, 'deleteSession 必须先锁 ai_sessions 再锁 ai_action_proposals')
+
+  // 验证 withProposalLock 锁顺序及 sessionDeleted 透传
+  sqls.length = 0
+  let seenProposal = null
+  await store.withProposalLock('p1', 1, async proposal => { seenProposal = proposal })
+  const lockSessionIdx = sqls.findIndex(q => q.includes('FROM ai_sessions WHERE id = ? AND user_id = ? FOR UPDATE'))
+  const lockPropIdx = sqls.findIndex(q => q.includes('FROM ai_action_proposals WHERE id = ? AND user_id = ? FOR UPDATE'))
+  assert.ok(lockSessionIdx >= 0 && lockPropIdx > lockSessionIdx, 'withProposalLock 必须先锁 ai_sessions 再锁 ai_action_proposals')
+  assert.equal(seenProposal.sessionDeleted, false)
 })
 
 // ─── F13: 盘点列表与任务统计按 warehouseId 与可见仓求交集 ─────────────────────
@@ -359,8 +400,16 @@ test('F16: cleanupStaleDeletedAiSessions 对 201 条提案多批删空后才删�
 
   const fakePool = {
     async query(sql, params = []) {
-      if (sql.includes('SELECT id FROM ai_sessions WHERE deleted_at IS NOT NULL')) {
-        return [[...sessions.values()].map(s => ({ id: s.id }))]
+      if (sql.includes('FROM ai_sessions s') && sql.includes('s.deleted_at IS NOT NULL')) {
+        assert.ok(sql.includes('NOT EXISTS') && sql.includes('OR EXISTS'), 'R7: 清理扫描 SQL 必须跳过已无可删提案的受保护会话')
+        const limit = params[1] || 50
+        const eligible = [...sessions.values()].filter(s => {
+          const sProps = proposals.filter(p => p.session_id === s.id)
+          const hasProtected = sProps.some(isProtected)
+          const hasCleanable = sProps.some(p => !isProtected(p))
+          return !hasProtected || hasCleanable
+        })
+        return [eligible.slice(0, limit).map(s => ({ id: s.id }))]
       }
       if (sql.includes('SELECT COUNT(*) AS cnt FROM ai_action_proposals WHERE session_id = ? AND (')) {
         const sid = params[0]
@@ -418,4 +467,63 @@ test('F16: cleanupStaleDeletedAiSessions 对 201 条提案多批删空后才删�
   assert.equal(proposals.filter(p => p.session_id === 'S1').length, 0)
   assert.ok(sessions.has('S2'))
   assert.ok(sessions.has('S3'))
+})
+
+// ─── R5(Backend): loadSaleSourceOrderByNo 回传每行发货仓 warehouseId / warehouseName ─
+test('R5(Backend): 普通销售单退货来源查询回传明细行级 warehouseId 与 warehouseName', async () => {
+  const returnsSaleSvc = loadModuleInVm('backend/src/modules/returns/returns-sale.service.js', {
+    '../../config/db': {
+      pool: {
+        async query(sql) {
+          if (sql.includes('FROM sale_orders WHERE order_no=?')) {
+            return [[{
+              id: 77,
+              order_no: 'SO-R5-77',
+              customer_id: 9,
+              customer_name: '客户R5',
+              warehouse_id: 1,
+              warehouse_name: '华东主仓',
+              commercial_model: null,
+              cash_policy: null,
+            }]]
+          }
+          if (sql.includes('FROM sale_order_items soi')) {
+            assert.ok(sql.includes('LEFT JOIN inventory_warehouses w'), '应回退关联 inventory_warehouses 获取真实仓名')
+            return [[
+              {
+                id: 701, product_id: 12, product_code: 'P12', product_name: '同款商品', unit: '个',
+                quantity: 5, shipped_qty: 5, returned_qty: 0, unit_price: 20, amount: 100,
+                allow_decimal_qty: 0, warehouse_id: 1, warehouse_name: '华东主仓',
+                resolved_warehouse_id: 1, resolved_warehouse_name: '华东主仓',
+              },
+              {
+                id: 702, product_id: 12, product_code: 'P12', product_name: '同款商品', unit: '个',
+                quantity: 3, shipped_qty: 3, returned_qty: 0, unit_price: 20, amount: 60,
+                allow_decimal_qty: 0, warehouse_id: 2, warehouse_name: null,
+                resolved_warehouse_id: 2, resolved_warehouse_name: '华南分仓',
+              },
+            ]]
+          }
+          return [[]]
+        },
+      },
+    },
+    '../sale/sale.ordinary-return-money': { CASH_POLICY: 'cash-cents-v1', sourceMetadata: async () => ({}) },
+  })
+
+  const src = await returnsSaleSvc.loadSaleSourceOrderByNo('SO-R5-77', [1, 2])
+  assert.equal(src.items.length, 2)
+  assert.equal(src.items[0].warehouseId, 1)
+  assert.equal(src.items[0].warehouseName, '华东主仓')
+  assert.equal(src.items[1].warehouseId, 2)
+  assert.equal(src.items[1].warehouseName, '华南分仓')
+})
+
+// ─── R7(SQL): proposal-status-sql.js 使用 COALESCE 消除 NULL 三值逻辑 ─────────
+test('R7(SQL): proposal-status-sql 独立零库加载且对 $.code 与 $.kind 均使用 COALESCE 避免 NULL 阻断清理', () => {
+  const sqlMod = require('../backend/src/modules/assistant/proposal-status-sql')
+  for (const fragment of [sqlMod.LEGACY_OR_RESULT_UNKNOWN_SQL, sqlMod.UNALIASED_LEGACY_OR_RESULT_UNKNOWN_SQL, sqlMod.PROTECTED_PROPOSAL_SQL, sqlMod.ALIASED_PROTECTED_PROPOSAL_SQL]) {
+    assert.ok(fragment.includes("COALESCE(JSON_UNQUOTE(JSON_EXTRACT("), `SQL 缺少 COALESCE 包裹 JSON_EXTRACT: ${fragment}`)
+    assert.ok(!/AND\s+JSON_UNQUOTE\(/.test(fragment), `不允许裸 JSON_UNQUOTE 参与 IN 判定: ${fragment}`)
+  }
 })

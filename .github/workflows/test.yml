@@ -366,6 +366,9 @@ jobs:
       - name: 已确认审计问题回归
         run: npm run test:confirmed-audit
 
+      - name: 2026-12-02 系统审查离线回归（小满 / 后端 / 权限 / 清理）
+        run: npm run test:audit-2026-12-02
+
       - name: ESLint — 后端
         run: npm --prefix backend run lint
 
@@ -865,6 +868,9 @@ jobs:
 
       - name: 已确认审计问题实库回归
         run: npm run smoke:confirmed-audit
+
+      - name: 2026-12-02 系统审查独立 MySQL 实库回归（并发锁 / 软删清理 / 退货多仓 / 打印范围）
+        run: npm run smoke:audit-2026-12-02
 
       - name: 冒烟测试 — 财务（收款核销 / 对账单 / 资金账户 / 费用报销）
         run: npm run smoke:finance

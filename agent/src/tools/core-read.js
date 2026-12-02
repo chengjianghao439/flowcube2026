@@ -2,31 +2,18 @@
 import { calculatePrecise, redactSensitiveText } from '../guards.js';
 import { listPlaybooks, getPlaybook } from '../playbooks/index.js';
 import { hasPerm } from '../perms.js';
+import {
+  DOC_ENDPOINT_MAP,
+  MASTER_RESOURCE_PERMS,
+  ORDER_DOMAIN_PERMS,
+  assertToolActionAuthorized,
+} from './action-permissions.js';
 
 export const qs = obj => new URLSearchParams(
   Object.entries(obj || {}).filter(([, v]) => v !== undefined && v !== null && v !== ''),
 ).toString();
 
 const clampPageSize = (v, def = 20, max = 50) => Math.min(Math.max(Number(v) || def, 1), max);
-
-const DOC_ENDPOINT_MAP = {
-  sale: { path: id => `/api/sale/${id}`, perm: 'sale.order.view', activityType: 'sale_order', route: id => `/sale/${id}` },
-  purchase: { path: id => `/api/purchase/${id}`, perm: 'purchase.order.view', activityType: 'purchase_order', route: id => `/purchase/${id}` },
-  sale_return: { path: id => `/api/returns/sale/${id}`, perm: 'return.order.view', activityType: 'sale_return', route: id => `/returns/sale/${id}` },
-  purchase_return: { path: id => `/api/returns/purchase/${id}`, perm: 'return.order.view', activityType: 'purchase_return', route: id => `/returns/purchase/${id}` },
-  transfer: { path: id => `/api/transfer/${id}`, perm: 'transfer.order.view', activityType: 'transfer_order', route: id => `/transfer/${id}` },
-  stockcheck: { path: id => `/api/stockcheck/${id}`, perm: 'stockcheck.view', activityType: 'stockcheck', route: id => `/stockcheck/${id}` },
-  receipt: { path: id => `/api/payments/receipts/${id}`, perm: 'payment.view', route: () => '/payments/receivable' },
-  statement: { path: id => `/api/payments/statements/${id}`, perm: 'payment.view', route: () => '/payments/receivable' },
-  refund: { path: id => `/api/refunds/${id}`, perm: 'refund.order.view', route: () => '/refunds' },
-  supplier_refund: { path: id => `/api/supplier-refunds/${id}`, perm: 'supplier.refund.view', route: () => '/supplier-refunds' },
-  expense_claim: { path: id => `/api/finance/expense-claims/${id}`, perm: 'finance.expense.view', route: () => '/finance/expenses' },
-  backfill: { path: id => `/api/accounting/backfills/${id}`, permAny: ['finance.period.backfill', 'finance.period.backfill.approve'], route: () => '/accounting/backfills' },
-  inbound_task: { path: id => `/api/inbound-tasks/${id}`, perm: 'inbound.order.view', route: id => `/inbound-tasks/${id}` },
-  warehouse_task: { path: id => `/api/warehouse-tasks/${id}`, perm: 'warehouse.task.view', route: id => `/warehouse-tasks/${id}` },
-  disposal: { path: id => `/api/disposals/${id}`, perm: 'inventory.disposal.view', route: id => `/disposals/${id}` },
-  procurement_plan: { path: id => `/api/procurement/plans/${id}`, perm: 'procurement.plan.view', route: id => `/procurement/plans/${id}` },
-};
 
 export function createCoreReadTools(registry) {
   return [
@@ -185,12 +172,7 @@ export function createCoreReadTools(registry) {
       async run(client, { docType, id, includeActivity = false } = {}, actor) {
         const meta = DOC_ENDPOINT_MAP[docType];
         if (!meta) throw new Error(`不支持的单据类型：${docType}`);
-        if (meta.perm && !hasPerm(actor, meta.perm)) {
-          throw Object.assign(new Error(`缺少权限 ${meta.perm}`), { status: 403, code: 'PERMISSION_DENIED' });
-        }
-        if (meta.permAny && !meta.permAny.some(p => hasPerm(actor, p))) {
-          throw Object.assign(new Error(`缺少权限 ${meta.permAny.join(' 或 ')}`), { status: 403, code: 'PERMISSION_DENIED' });
-        }
+        assertToolActionAuthorized(actor, 'erp.get_document', { docType });
         const detail = await client.get(meta.path(Number(id)));
         let activity = null;
         if (includeActivity && meta.activityType) {
@@ -245,21 +227,10 @@ export function createCoreReadTools(registry) {
       async run(client, args = {}, actor) {
         const { resource, keyword, customerId, productId, categoryId, page = 1 } = args;
         const pageSize = clampPageSize(args.pageSize, 30, 100);
-        const permMap = {
-          warehouses: 'warehouse.view',
-          products: 'product.view',
-          categories: 'product.view',
-          customers: 'customer.view',
-          suppliers: 'supplier.view',
-          carriers: 'logistics.view',
-          finance_accounts: 'finance.account.view',
-          price_lists: 'price.list.view',
-          customer_price: 'price.list.view',
-        };
-        const reqPerm = permMap[resource];
-        if (reqPerm && !hasPerm(actor, reqPerm)) {
-          throw Object.assign(new Error(`缺少权限 ${reqPerm}`), { status: 403, code: 'PERMISSION_DENIED' });
+        if (!MASTER_RESOURCE_PERMS[resource]) {
+          throw new Error(`不支持的主数据资源：${resource}`);
         }
+        assertToolActionAuthorized(actor, 'master.list', { resource });
         const endpointMap = {
           warehouses: () => `/api/warehouses/?${qs({ keyword, page, pageSize })}`,
           products: () => `/api/products/?${qs({ keyword, categoryId, page, pageSize })}`,
@@ -305,6 +276,7 @@ export function createCoreReadTools(registry) {
       async run(client, args = {}, actor) {
         const { action, productId, warehouseId, barcode, logType, startDate, endDate, page = 1 } = args;
         const pageSize = clampPageSize(args.pageSize, 30, 100);
+        assertToolActionAuthorized(actor, 'inventory.inspect', { action });
         if (action === 'product_stock') {
           if (!productId) throw new Error('product_stock 需要提供 productId');
           const data = await client.get(`/api/inventory/query-by-product?${qs({ productId, warehouseId })}`);
@@ -426,18 +398,16 @@ export function createCoreReadTools(registry) {
         const { domain, keyword, customerId, supplierId, productId, warehouseId, status, focus, overdueOnly, startDate, endDate, page = 1 } = args;
         const pageSize = clampPageSize(args.pageSize, 20, 50);
         const cfg = {
-          sale: { perm: 'sale.order.view', url: `/api/sale/?${qs({ keyword, customerId, productId, warehouseId, status, focus, startDate, endDate, page, pageSize })}` },
-          purchase: { perm: 'purchase.order.view', url: `/api/purchase/?${qs({ keyword, supplierId, productId, warehouseId, status, overdueOnly: overdueOnly ? 'true' : undefined, startDate, endDate, page, pageSize })}` },
-          sale_return: { perm: 'return.order.view', url: `/api/returns/sale?${qs({ keyword, customerId, warehouseId, status, startDate, endDate, page, pageSize })}` },
-          purchase_return: { perm: 'return.order.view', url: `/api/returns/purchase?${qs({ keyword, supplierId, warehouseId, status, startDate, endDate, page, pageSize })}` },
-          transfer: { perm: 'transfer.order.view', url: `/api/transfer/?${qs({ keyword, warehouseId, status, page, pageSize })}` },
-          stockcheck: { perm: 'stockcheck.view', url: `/api/stockcheck/?${qs({ keyword, warehouseId, status, page, pageSize })}` },
-          procurement_plan: { perm: 'procurement.plan.view', url: `/api/procurement/plans?${qs({ keyword, status, page, pageSize })}` },
+          sale: { perm: ORDER_DOMAIN_PERMS.sale, url: `/api/sale/?${qs({ keyword, customerId, productId, warehouseId, status, focus, startDate, endDate, page, pageSize })}` },
+          purchase: { perm: ORDER_DOMAIN_PERMS.purchase, url: `/api/purchase/?${qs({ keyword, supplierId, productId, warehouseId, status, overdueOnly: overdueOnly ? 'true' : undefined, startDate, endDate, page, pageSize })}` },
+          sale_return: { perm: ORDER_DOMAIN_PERMS.sale_return, url: `/api/returns/sale?${qs({ keyword, customerId, warehouseId, status, startDate, endDate, page, pageSize })}` },
+          purchase_return: { perm: ORDER_DOMAIN_PERMS.purchase_return, url: `/api/returns/purchase?${qs({ keyword, supplierId, warehouseId, status, startDate, endDate, page, pageSize })}` },
+          transfer: { perm: ORDER_DOMAIN_PERMS.transfer, url: `/api/transfer/?${qs({ keyword, warehouseId, status, page, pageSize })}` },
+          stockcheck: { perm: ORDER_DOMAIN_PERMS.stockcheck, url: `/api/stockcheck/?${qs({ keyword, warehouseId, status, page, pageSize })}` },
+          procurement_plan: { perm: ORDER_DOMAIN_PERMS.procurement_plan, url: `/api/procurement/plans?${qs({ keyword, status, page, pageSize })}` },
         }[domain];
         if (!cfg) throw new Error(`不支持的订单域：${domain}`);
-        if (!hasPerm(actor, cfg.perm)) {
-          throw Object.assign(new Error(`缺少权限 ${cfg.perm}`), { status: 403, code: 'PERMISSION_DENIED' });
-        }
+        assertToolActionAuthorized(actor, 'orders.query', { domain });
         const data = await client.get(cfg.url);
         const list = Array.isArray(data) ? data : (data?.list ?? []);
         return {
@@ -499,25 +469,17 @@ export function createCoreReadTools(registry) {
       async run(client, args = {}, actor) {
         const { action, warehouseId, saleOrderId, keyword, status, page = 1 } = args;
         const pageSize = clampPageSize(args.pageSize, 20, 50);
-        const need = code => {
-          if (!hasPerm(actor, code)) {
-            throw Object.assign(new Error(`缺少权限 ${code}`), { status: 403, code: 'PERMISSION_DENIED' });
-          }
-        };
+        assertToolActionAuthorized(actor, 'warehouse.ops_query', { action });
         if (action === 'task_stats') {
-          need('warehouse.task.view');
           return { action, data: await client.get(`/api/warehouse-tasks/stats?${qs({ warehouseId })}`), asOf: new Date().toISOString() };
         }
         if (action === 'sorting_bin_pending') {
-          need('warehouse.task.assign');
           return { action, data: await client.get(`/api/warehouse-tasks/sorting-bin-pending?${qs({ warehouseId })}`), asOf: new Date().toISOString() };
         }
         if (action === 'warehouse_tasks') {
-          need('warehouse.task.view');
           return { action, data: await client.get(`/api/warehouse-tasks/?${qs({ warehouseId, keyword, status, page, pageSize })}`), asOf: new Date().toISOString() };
         }
         if (action === 'inbound_tasks') {
-          need('inbound.order.view');
           return { action, data: await client.get(`/api/inbound-tasks/?${qs({ warehouseId, keyword, status, page, pageSize })}`), asOf: new Date().toISOString() };
         }
         if (action === 'sale_fulfillment') {
@@ -525,11 +487,9 @@ export function createCoreReadTools(registry) {
           return { action, data: await client.get(`/api/fulfillment/sale/${Number(saleOrderId)}`), asOf: new Date().toISOString() };
         }
         if (action === 'logistics') {
-          need('logistics.view');
           return { action, data: await client.get(`/api/logistics/?${qs({ keyword, status, page, pageSize })}`), asOf: new Date().toISOString() };
         }
         if (action === 'print_diagnose') {
-          need('print.job.view');
           const [jobs, bindings, stats] = await Promise.allSettled([
             client.get(`/api/print-jobs/?${qs({ warehouseId, page: 1, pageSize: 20 })}`),
             client.get(`/api/printer-bindings/?${qs({ warehouseId })}`),
@@ -544,7 +504,6 @@ export function createCoreReadTools(registry) {
           };
         }
         if (action === 'overdue_containers') {
-          need('inventory.view');
           return { action, data: await client.get(`/api/containers/overdue?${qs({ warehouseId })}`), asOf: new Date().toISOString() };
         }
         throw new Error(`不支持的仓储操作查询：${action}`);
@@ -582,66 +541,49 @@ export function createCoreReadTools(registry) {
         const { action, partyType, partyId, keyword, status, startDate, endDate, topLimit = 10, page = 1 } = args;
         const pageSize = clampPageSize(args.pageSize, 30, 100);
         const typeNum = partyType === 'supplier' ? 1 : (partyType === 'customer' ? 2 : undefined);
-        const need = code => {
-          if (!hasPerm(actor, code)) {
-            throw Object.assign(new Error(`缺少权限 ${code}`), { status: 403, code: 'PERMISSION_DENIED' });
-          }
-        };
+        assertToolActionAuthorized(actor, 'finance.query', { action });
         if (action === 'party_ledger') {
-          need('payment.view');
           if (!typeNum || !partyId) throw new Error('party_ledger 必须提供 partyType 与 partyId');
           const data = await client.get(`/api/payments/party-ledger?${qs({ type: typeNum, partyId, page, pageSize })}`);
           return { action, partyType, partyId, data, asOf: new Date().toISOString() };
         }
         if (action === 'unsettled_payments') {
-          need('payment.view');
           const data = await client.get(`/api/payments/?${qs({ type: typeNum ?? 2, partyId, status: 'unsettled', keyword, page, pageSize })}`);
           return { action, data, asOf: new Date().toISOString() };
         }
         if (action === 'payment_records') {
-          need('payment.view');
           const data = await client.get(`/api/payments/?${qs({ type: typeNum, partyId, status, keyword, startDate, endDate, page, pageSize })}`);
           return { action, data, asOf: new Date().toISOString() };
         }
         if (action === 'receipts') {
-          need('payment.view');
           const data = await client.get(`/api/payments/receipts?${qs({ type: typeNum, partyId, keyword, startDate, endDate, page, pageSize })}`);
           return { action, data, asOf: new Date().toISOString() };
         }
         if (action === 'statements') {
-          need('payment.view');
           const data = await client.get(`/api/payments/statements?${qs({ type: typeNum, partyId, keyword, status, page, pageSize })}`);
           return { action, data, asOf: new Date().toISOString() };
         }
         if (action === 'statement_candidates') {
-          need('payment.view');
           const data = await client.get(`/api/payments/statements/candidates?${qs({ type: typeNum, partyId, keyword })}`);
           return { action, data, asOf: new Date().toISOString() };
         }
         if (action === 'aging') {
-          need('payment.view');
           const data = await client.get(`/api/payments/aging?${qs({ topLimit })}`);
           return { action, data, asOf: new Date().toISOString() };
         }
         if (action === 'refunds') {
-          need('refund.order.view');
           const data = await client.get(`/api/refunds?${qs({ keyword, status, page, pageSize })}`);
           return { action, data, asOf: new Date().toISOString() };
         }
         if (action === 'supplier_refunds') {
-          need('supplier.refund.view');
           const data = await client.get(`/api/supplier-refunds?${qs({ keyword, status, page, pageSize })}`);
           return { action, data, asOf: new Date().toISOString() };
         }
         if (action === 'expense_claims') {
-          need('finance.expense.view');
           const data = await client.get(`/api/finance/expense-claims?${qs({ keyword, status, startDate, endDate, page, pageSize })}`);
           return { action, data, asOf: new Date().toISOString() };
         }
         if (action === 'backfills') {
-          if (!hasPerm(actor, 'finance.period.backfill') && !hasPerm(actor, 'finance.period.backfill.approve')) {
-            throw Object.assign(new Error('缺少跨期补录查看权限'), { status: 403, code: 'PERMISSION_DENIED' });
-          }
           const rawCompanyId = Number(args.companyId ?? client?.companyId ?? actor?.companyId ?? 1);
           const companyId = Number.isInteger(rawCompanyId) && rawCompanyId > 0 ? rawCompanyId : 1;
           const data = await client.get(`/api/accounting/backfills?${qs({ status, page, pageSize })}`, { companyId });
@@ -695,44 +637,32 @@ export function createCoreReadTools(registry) {
       },
       async run(client, args = {}, actor) {
         const { action, productId, customerId, supplierId, warehouseId, keyword, startDate, endDate, limit = 50 } = args;
-        const need = code => {
-          if (!hasPerm(actor, code)) {
-            throw Object.assign(new Error(`缺少权限 ${code}`), { status: 403, code: 'PERMISSION_DENIED' });
-          }
-        };
+        assertToolActionAuthorized(actor, 'analytics.query', { action });
         if (action === 'sale_trade') {
-          need('sale.order.view');
           return { action, data: await client.get(`/api/reports/sale-trade?${qs({ productId, customerId, warehouseId, keyword, startDate, endDate, limit })}`), asOf: new Date().toISOString() };
         }
         if (action === 'purchase_trade') {
-          need('purchase.order.view');
           return { action, data: await client.get(`/api/reports/purchase-trade?${qs({ productId, supplierId, warehouseId, keyword, startDate, endDate, limit })}`), asOf: new Date().toISOString() };
         }
         if (action === 'profit_analysis') {
-          need('report.view');
           return { action, data: await client.get(`/api/reports/profit-analysis?${qs({ startDate, endDate })}`), asOf: new Date().toISOString() };
         }
         if (action === 'purchase_price_trend') {
-          need('report.view');
           if (!productId) throw new Error('purchase_price_trend 需要提供 productId');
           return { action, data: await client.get(`/api/reports/purchase-price-trend?${qs({ productId, startDate, endDate })}`), asOf: new Date().toISOString() };
         }
         if (action === 'supplier_price_history') {
-          need('purchase.order.view');
           return { action, data: await client.get(`/api/purchase/supplier-price-history?${qs({ supplierId, productId, limit: Math.min(Number(limit) || 5, 20) })}`), asOf: new Date().toISOString() };
         }
         if (action === 'customer_profile') {
-          need('sale.order.view');
           if (!customerId) throw new Error('customer_profile 需要提供 customerId');
           return { action, data: await client.get(`/api/reports/customer-profile/${Number(customerId)}`), asOf: new Date().toISOString() };
         }
         if (action === 'supplier_profile') {
-          need('purchase.order.view');
           if (!supplierId) throw new Error('supplier_profile 需要提供 supplierId');
           return { action, data: await client.get(`/api/reports/supplier-profile/${Number(supplierId)}`), asOf: new Date().toISOString() };
         }
         if (action === 'dashboard_briefing') {
-          need('dashboard.view');
           const parts = {
             summary: client.get('/api/dashboard/summary'),
             lowStock: client.get('/api/dashboard/low-stock'),
