@@ -536,3 +536,86 @@ test('重试仍受总等待预算约束', async () => {
   assert.equal(tick, 1500)
   assert.equal(calls, 2)
 })
+
+test('GitHub head_sha 索引延迟返回空列表时回退主库列表与精确 runId 直查，仍严格校验 SHA/分支/工作流路径', async () => {
+  const { waitForChecks } = require('../scripts/wait-release-checks')
+  let tick = 0
+  const result = await waitForChecks({
+    repository: 'fixture/repo',
+    sha,
+    token: 'fixture',
+    requiredWorkflows: ['test.yml', 'deploy-browser.yml'],
+    dispatchRunIds: { 'deploy-browser.yml': '777' },
+    now: () => tick,
+    sleep: async ms => { tick += ms },
+    intervalMs: 10,
+    timeoutMs: 1000,
+    log: () => {},
+    fetchImpl: async url => {
+      // 模拟 ?head_sha= 索引持续延迟返回空
+      if (url.searchParams.get('head_sha')) {
+        return { ok: true, json: async () => ({ workflow_runs: [] }) }
+      }
+      if (url.pathname.endsWith('/actions/runs/777')) {
+        return {
+          ok: true,
+          json: async () => ({
+            id: 777,
+            path: '.github/workflows/deploy-browser.yml',
+            head_sha: sha,
+            head_branch: 'main',
+            event: 'workflow_dispatch',
+            status: 'completed',
+            conclusion: 'success',
+          }),
+        }
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          workflow_runs: [
+            { id: 9, head_sha: 'b'.repeat(40), head_branch: 'main', event: 'push', status: 'completed', conclusion: 'success' },
+            { id: 10, head_sha: sha, head_branch: 'main', event: 'push', status: 'completed', conclusion: 'success' },
+          ],
+        }),
+      }
+    },
+  })
+  assert.equal(result.length, 2)
+  assert.equal(result.find(r => r.workflow === 'test.yml').run.id, 10)
+  assert.equal(result.find(r => r.workflow === 'deploy-browser.yml').run.id, 777)
+
+  // 工作流路径伪造时不得误认其它工作流的同名 runId
+  let badTick = 0
+  await assert.rejects(
+    () => waitForChecks({
+      repository: 'fixture/repo',
+      sha,
+      token: 'fixture',
+      requiredWorkflows: ['deploy-browser.yml'],
+      dispatchRunIds: { 'deploy-browser.yml': '777' },
+      now: () => badTick,
+      sleep: async ms => { badTick += ms },
+      intervalMs: 10,
+      timeoutMs: 1000,
+      missingRunTimeoutMs: 30,
+      log: () => {},
+      fetchImpl: async url => {
+        if (url.searchParams.get('head_sha')) return { ok: true, json: async () => ({ workflow_runs: [] }) }
+        return {
+          ok: true,
+          json: async () => ({
+            id: 777,
+            path: '.github/workflows/other.yml',
+            head_sha: sha,
+            head_branch: 'main',
+            event: 'workflow_dispatch',
+            status: 'completed',
+            conclusion: 'success',
+          }),
+        }
+      },
+    }),
+    /找不到 deploy-browser\.yml 的运行 #777/,
+  )
+})
