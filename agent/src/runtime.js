@@ -1,203 +1,429 @@
-// 共享运行入口：不监听端口、不自行认证；HTTP 包装必须先提供当前身份和正式 API 客户端。
-import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+// 小满 2.0 统一运行入口：无端口监听、无本地文件锁、完全围绕 Session + Unified Agent Loop + R2 Proposal Gate。
 import { config } from './config.js';
-import { buildHealth } from './health.js';
-import { TaskStore } from './tasks.js';
-import { handleMessage, confirmTask, changeSaleDraft, cancelDraftTask, resumeTask, deleteTask, deleteCompletedTasks } from './agent.js';
-import { TOOLS } from './tools.js';
-import { assertTaskAccess, listTaskViews, ownsTask, safeTaskView, sanitizePreview } from './task-access.js';
-import { findHistoricalTask } from './history-resume.js';
-import { conversationScope, createConversationJournal, isConversationId, taskConversationId } from './conversation-journal.js';
-export { FlowClient } from './flow.js';
+import { registry } from './tools.js';
+import { createMemorySessionStore } from './store.js';
+import { isModelConfigured, streamModelCompletion, callFastModel } from './llm.js';
+import { runAgentLoop, loadAllMessagesSince } from './loop.js';
+import { approveProposal, rejectProposal, recoverProposal } from './policy.js';
+import {
+  evaluateProposalLiveAccess,
+  sanitizeProposalWithLiveAccess,
+  sanitizeSessionForLiveAccessAsync,
+  stripSessionSummaryForOverview,
+} from './access.js';
+export { FlowClient, FlowError } from './flow.js';
 
-const failure = (status, message) => Object.assign(new Error(message), { status });
+const failure = (status, code, message) => Object.assign(new Error(message), { status, code });
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-function response(out, store) {
-  const view = out.task ? safeTaskView(out.task, store) : null;
-  return { reply: out.preserveTask ? out.reply : view?.reply ?? out.reply,
-    task: view ? { id: view.id, graph: view.graph, state: view.state, revision: view.revision, userText: view.userText, candidateKey: view.candidateKey,
-      conversationId: view.conversationId,
-      ...(view.reviewRequired ? { reviewRequired: true } : {}) } : null,
-    preview: view?.state === 'AWAITING_CONFIRM' ? view.preview : sanitizePreview(out.preview), result: view?.result ?? out.result,
-    candidates: view?.candidates ?? out.candidates, diffs: out.diffs, ...(out.detachTask ? { detachTask: true } : {}),
-    ...(out.keepReferences ? { keepReferences: true } : {}),
-    ...(out.historyLookup ? { historyLookup: true, historyQuery: out.historyQuery } : {}) };
+export function buildHealth() {
+  return {
+    status: 'ok',
+    engine: 'xiaoman-v2-autonomous',
+    modelConfigured: isModelConfigured(),
+    modelName: config.model.name || null,
+    fastModelName: config.model.fastName || null,
+    maxSteps: config.maxSteps,
+    toolCount: registry.listAll().length,
+  };
 }
 
-export function openTaskStore(dataDir = config.dataDir) {
-  return TaskStore.open(join(dataDir, 'tasks.json'));
-}
+export function createAgentRuntime({
+  store = createMemorySessionStore(),
+  toolRegistry = registry,
+  llmCall = streamModelCompletion,
+  fastLlmCall = callFastModel,
+} = {}) {
+  const activeRuns = new Set(); // 防止同一会话并发双跑
 
-export function createAgentRuntime({ dataDir, store = new TaskStore(join(dataDir ?? config.dataDir, 'tasks.json')), messageOptions = {} } = {}) {
-  const executing = new Set();
-  const conversationHistory = new Map();
-  const observe = dataDir ? createConversationJournal(dataDir) : (_metadata, execute) => execute();
+  async function runTurn({ sessionId, message, activeContext, actor, client, emit, signal }) {
+    const text = String(message || '').trim();
+    if (!text || text.length > 8000) throw failure(400, 'INVALID_MESSAGE', '请输入 1 至 8000 字的目标或问题');
 
-  function recordConversationTurn(conversationId, userText, replyText) {
-    if (!conversationId || !userText || !replyText) return;
-    const list = conversationHistory.get(conversationId) || [];
-    list.push({ role: 'user', content: String(userText).slice(0, 600) });
-    list.push({ role: 'assistant', content: String(replyText).slice(0, 600) });
-    conversationHistory.set(conversationId, list.slice(-10));
-    if (conversationHistory.size > 200) {
-      const oldest = conversationHistory.keys().next().value;
-      if (oldest) conversationHistory.delete(oldest);
+    let session = null;
+    if (sessionId) {
+      if (!UUID_RE.test(sessionId)) throw failure(400, 'INVALID_SESSION_ID', '会话编号格式无效');
+      session = await store.getSession(sessionId, actor.id);
+      if (!session) throw failure(404, 'SESSION_NOT_FOUND', '会话不存在或无权访问');
+    } else {
+      session = await store.createSession({ userId: actor.id, activeContext: activeContext || null });
+    }
+
+    const runKey = `${actor.id}:${session.id}`;
+    if (activeRuns.has(runKey)) {
+      throw failure(409, 'SESSION_BUSY', '当前会话上一轮仍在处理中，请稍候');
+    }
+    activeRuns.add(runKey);
+    try {
+      if (activeContext !== undefined) {
+        session = await store.updateSession(session.id, actor.id, { activeContext });
+      }
+      // 如果会话有挂起的 pending_confirm 提案而用户改口继续发消息，自动把未确认提案标为已取消并告知模型
+      const existingProposals = await store.listSessionProposals(session.id, actor.id);
+      for (const p of existingProposals) {
+        if (p.status === 'pending_confirm') {
+          await rejectProposal({ store, actor, proposalId: p.id, reason: '用户发起了新的补充或修改说明' });
+          if (p.toolCallId) {
+            await store.appendMessage(session.id, actor.id, {
+              role: 'tool',
+              toolCallId: p.toolCallId,
+              toolName: p.toolName,
+              content: JSON.stringify({
+                ok: false,
+                status: 'rejected_by_new_input',
+                note: '员工未直接确认该提案，而是发出了新的指令或修改意见，请结合下一条用户消息重新规划。',
+              }),
+              metadata: { proposalId: p.id, toolName: p.toolName, warehouseIds: p.warehouseIdsSnapshot || [] },
+            });
+          }
+        }
+      }
+
+      await store.appendMessage(session.id, actor.id, {
+        role: 'user',
+        content: text,
+        metadata: activeContext ? { activeContext } : null,
+      });
+
+      return await runAgentLoop({
+        store,
+        client,
+        actor,
+        session,
+        registry: toolRegistry,
+        triggerText: text,
+        llmCall,
+        fastLlmCall,
+        emit,
+        signal,
+      });
+    } finally {
+      activeRuns.delete(runKey);
     }
   }
 
-  function observeRequest(actor, operation, { message, taskId, conversationId: requestedId }, execute) {
-    let owned;
-    if (taskId) {
-      try {
-        const task = store.get(taskId);
-        if (task && ownsTask(task, actor)) owned = task;
-      } catch { /* The actual request still performs its task lookup and returns its own error. */ }
+  async function hasSiblingPendingProposals(proposal, actorId) {
+    if (!proposal?.sessionId) return false;
+    const all = await store.listSessionProposals(proposal.sessionId, actorId);
+    return all.some(p => p.id !== proposal.id && p.status === 'pending_confirm' && (proposal.messageId == null || p.messageId === proposal.messageId));
+  }
+
+  async function continueAfterProposal({ proposal, outcomePayload, hasSucceededWrite, actor, client, emit, signal }) {
+    const session = await store.getSession(proposal.sessionId, actor.id);
+    if (!session) return null;
+    if (proposal.toolCallId) {
+      await store.appendMessage(session.id, actor.id, {
+        role: 'tool',
+        toolCallId: proposal.toolCallId,
+        toolName: proposal.toolName,
+        content: JSON.stringify(outcomePayload),
+        metadata: { proposalId: proposal.id, toolName: proposal.toolName, warehouseIds: proposal.warehouseIdsSnapshot || [] },
+      });
     }
-    const conversationId = taskConversationId(owned) ?? requestedId ?? randomUUID();
-    return observe({ actor, operation, conversationId, message, taskId: owned?.id }, () =>
-      conversationScope.run(conversationId, async () => ({ ...await execute(), conversationId })));
+    // 同批次仍有其他待确认提案时，先等待全部确认/取消后再统一唤醒续跑
+    if (await hasSiblingPendingProposals(proposal, actor.id)) {
+      return null;
+    }
+    return runAgentLoop({
+      store,
+      client,
+      actor,
+      session,
+      registry: toolRegistry,
+      hasSucceededWrite,
+      llmCall,
+      fastLlmCall,
+      emit,
+      signal,
+    });
   }
 
   return {
-    async dispatch({ method, pathname, body = {}, actor, client, onProgress }) {
-      if (!actor?.username) throw failure(401, '请先登录极序 Flow');
-      if (method === 'GET' && pathname === '/health') return { ...buildHealth(), flow: client.baseUrl };
-      if (method === 'GET' && pathname === '/tools') return { tools: Object.entries(TOOLS).map(([name, tool]) => ({ name, level: tool.level, desc: tool.desc })) };
-      if (method === 'GET' && pathname === '/me') return { realName: actor.realName, roleName: actor.roleName, warehouseScope: actor.unrestrictedWarehouseScope ? '全部仓库' : `${actor.warehouseIds.length} 个仓库` };
-      if (method === 'GET' && pathname === '/tasks') {
-        const { choices, restricted } = findHistoricalTask(store, actor, {});
-        return { tasks: listTaskViews(store, actor), resumeAmbiguous: choices.length > 1 || (restricted && choices.length === 1) };
+    store,
+    registry: toolRegistry,
+
+    async dispatch({ method, pathname, query = {}, body = {}, actor, client, emit = () => {}, signal }) {
+      if (!actor?.id || !actor?.username) throw failure(401, 'AUTH_REQUIRED', '请先登录极序 Flow');
+
+      if (method === 'GET' && pathname === '/health') {
+        return { ...buildHealth(), flow: client?.baseUrl || null };
       }
-      if (method === 'DELETE' && pathname === '/tasks/completed') {
-        return deleteCompletedTasks(store, actor);
+      if (method === 'GET' && pathname === '/me') {
+        return {
+          id: actor.id,
+          username: actor.username,
+          realName: actor.realName,
+          roleName: actor.roleName,
+          warehouseScope: actor.isSuper || actor.unrestrictedWarehouseScope || actor.warehouseIds === null
+            ? '全部仓库'
+            : `${actor.warehouseIds.length} 个仓库`,
+        };
       }
-      if (method === 'POST' && (!body || typeof body !== 'object' || Array.isArray(body))) throw failure(400, '请求内容格式不正确');
-      if (method === 'POST' && pathname === '/chat') {
-        const { message, taskId, choiceId, previousTaskId, referenceTaskId, candidateKey, historyLookup, historyQuery, conversationId } = body;
-        if (typeof message !== 'string' || !message.trim() || message.length > 4000) throw failure(400, '请输入 1 至 4000 字的任务说明');
-        if (taskId != null && (typeof taskId !== 'string' || !/^[\w-]{1,100}$/.test(taskId))) throw failure(400, '任务编号无效');
-        if (previousTaskId != null && (typeof previousTaskId !== 'string' || !/^[\w-]{1,100}$/.test(previousTaskId))) throw failure(400, '上一条任务编号无效');
-        if (referenceTaskId != null && (taskId || typeof referenceTaskId !== 'string' || !/^[\w-]{1,100}$/.test(referenceTaskId))) throw failure(400, '引用任务编号无效');
-        if (candidateKey != null && (typeof candidateKey !== 'string' || !/^[a-f\d]{64}$/.test(candidateKey))) throw failure(400, '候选列表版本无效');
-        if ((historyLookup != null && typeof historyLookup !== 'boolean') ||
-            (historyQuery != null && (!historyLookup || typeof historyQuery !== 'string' || historyQuery.length > 4000))) throw failure(400, '续办查询格式无效');
-        if (choiceId != null && (!taskId || !['number', 'string'].includes(typeof choiceId) || !/^[1-9]\d{0,15}$/.test(String(choiceId)))) throw failure(400, '候选编号无效，请从原任务候选中选择');
-        if (conversationId != null && !isConversationId(conversationId)) throw failure(400, '会话编号无效');
-        const metadata = { message, taskId: taskId ?? referenceTaskId, conversationId };
-        const lock = `chat:${actor.id ?? actor.username}`;
-        if (executing.has(lock)) return observeRequest(actor, 'chat', metadata, () => {
-          throw failure(409, '上一条请求仍在处理中，请稍候');
+      if (method === 'GET' && (pathname === '/capabilities' || pathname === '/tools')) {
+        return toolRegistry.getCapabilitiesForActor(actor);
+      }
+
+      // ─── 会话 CRUD ──────────────────────────────────────────────────────────
+      if (method === 'GET' && pathname === '/sessions') {
+        const rawSessions = await store.listSessions(actor.id, {
+          keyword: query.keyword || '',
+          limit: query.limit,
+          offset: query.offset,
         });
-        executing.add(lock);
-        try {
-          const out = await observeRequest(actor, 'chat', metadata, async () => {
-            const activeCid = conversationScope.getStore();
-            const history = activeCid ? (conversationHistory.get(activeCid) || []) : [];
-            onProgress?.('正在分析你的需求…');
-            const handled = await handleMessage(store, client, actor, message, {
-              ...messageOptions, taskId, previousTaskId, referenceTaskId,
-              choiceId, candidateKey, historyLookup, historyQuery, history, onProgress,
-            });
-            const formatted = response(handled, store);
-            recordConversationTurn(activeCid, message, formatted.reply);
-            return formatted;
-          });
-          return out;
-        } finally { executing.delete(lock); }
+        const sessions = rawSessions.map(stripSessionSummaryForOverview);
+        return { sessions };
       }
-      const match = pathname.match(/^\/tasks\/([\w-]{1,100})(?:\/(confirm|sale-draft|cancel|resume|export-data))?$/);
-      if (match) {
-        const [, taskId, operation] = match;
-        if (method === 'GET' && !operation) return { task: safeTaskView(assertTaskAccess(store.get(taskId), actor, store), store, true) };
-        if (method === 'DELETE' && !operation) return observeRequest(actor, 'delete', { taskId }, () => deleteTask(store, taskId, actor));
-        if (method === 'GET' && operation === 'export-data') {
-          const task = assertTaskAccess(store.get(taskId), actor, store);
-          if (!['B-sale-draft', 'C-purchase-draft', 'C2-manual-purchase-draft'].includes(task.graph)) {
-            throw failure(400, '当前任务不支持导出草稿文件');
-          }
-          if (!['AWAITING_CONFIRM', 'DONE'].includes(task.state)) {
-            throw Object.assign(new Error('当前草稿尚未就绪或已失效，请重新试算后再导出'), { status: 409, code: 'DRAFT_EXPORT_NOT_READY' });
-          }
-          if (task.state === 'AWAITING_CONFIRM' && task.previewExpired()) {
-            throw Object.assign(new Error('草稿预览已过期，请先重新核对生成新版后再导出'), { status: 409, code: 'PREVIEW_EXPIRED' });
-          }
-          const preview = sanitizePreview(task.preview);
-          if (!preview) throw failure(409, '缺少可导出的草稿预览数据');
-          const isSale = task.graph === 'B-sale-draft';
-          const sections = isSale
-            ? [{
-                title: preview.title || '销售草稿',
-                counterpartyLabel: '客户',
-                counterpartyName: preview.customer?.name || '',
-                warehouseName: preview.warehouseName || '',
-                lines: (preview.lines || []).map(l => ({
-                  productCode: l.productCode || '',
-                  productName: l.productName || '',
-                  articleNumber: l.articleNumber || '',
-                  spec: l.spec || '',
-                  color: l.color || '',
-                  unit: l.unit || '',
-                  qty: Number(l.qty || 0),
-                  unitPrice: l.unitPrice != null ? Number(l.unitPrice) : (l.unitPriceCents != null ? Number(l.unitPriceCents) / 100 : 0),
-                  lineAmountCents: l.lineAmountCents != null ? Number(l.lineAmountCents) : Math.round(Number(l.qty || 0) * Number(l.unitPrice ?? (Number(l.unitPriceCents || 0) / 100)) * 100),
-                  priceSourceLabel: l.priceSource?.level || '',
-                  remark: l.remark || '',
-                })),
-                totalCents: Number(preview.totalCents ?? 0),
-              }]
-            : (preview.drafts || []).map((draft, idx) => ({
-                title: preview.drafts.length > 1 ? `采购草稿-${idx + 1}` : (preview.title || '采购草稿'),
-                counterpartyLabel: '供应商',
-                counterpartyName: draft.supplierName || preview.supplier?.name || '',
-                warehouseName: draft.warehouseName || preview.warehouseName || '',
-                lines: (draft.lines || []).map(l => ({
-                  productCode: l.productCode || '',
-                  productName: l.productName || '',
-                  articleNumber: l.articleNumber || '',
-                  spec: l.spec || '',
-                  color: l.color || '',
-                  unit: l.unit || '',
-                  qty: Number(l.qty || 0),
-                  unitPrice: l.unitPrice != null ? Number(l.unitPrice) : (l.unitPriceCents != null ? Number(l.unitPriceCents) / 100 : 0),
-                  lineAmountCents: l.lineAmountCents != null ? Number(l.lineAmountCents) : Math.round(Number(l.qty || 0) * Number(l.unitPrice ?? (Number(l.unitPriceCents || 0) / 100)) * 100),
-                  priceSourceLabel: l.priceSource?.level || '',
-                  remark: l.remark || '',
-                })),
-                totalCents: Number(draft.totalCents ?? 0),
-              }));
+      if (method === 'POST' && pathname === '/sessions') {
+        const session = await store.createSession({
+          userId: actor.id,
+          title: body?.title || '新对话',
+          activeContext: body?.activeContext || null,
+        });
+        return { session };
+      }
+
+      // ─── 统一对话 / 流式对话入口 ──────────────────────────────────────────────
+      if (method === 'POST' && pathname === '/chat') {
+        return runTurn({
+          sessionId: body?.sessionId || null,
+          message: body?.message,
+          activeContext: body?.activeContext,
+          actor,
+          client,
+          emit,
+          signal,
+        });
+      }
+
+      const sessionMatch = pathname.match(/^\/sessions\/([\w-]+)(?:\/(turns|title))?$/);
+      if (sessionMatch) {
+        const [, sid, sub] = sessionMatch;
+        if (!UUID_RE.test(sid)) throw failure(400, 'INVALID_SESSION_ID', '会话编号格式无效');
+        if (method === 'GET' && !sub) {
+          const session = await store.getSession(sid, actor.id);
+          if (!session) throw failure(404, 'SESSION_NOT_FOUND', '会话不存在或无权访问');
+          const [messages, proposals] = await Promise.all([
+            loadAllMessagesSince(store, sid, actor.id, 0),
+            store.listSessionProposals(sid, actor.id),
+          ]);
+          const liveView = await sanitizeSessionForLiveAccessAsync({
+            actor,
+            session,
+            messages,
+            proposals,
+            toolRegistry,
+            client,
+          });
           return {
-            taskId: task.id,
-            graph: task.graph,
-            orderType: isSale ? 'sale' : 'purchase',
-            templateType: isSale ? 1 : 2,
-            state: task.state,
-            revision: Number(task.revision || 1),
-            operatorName: actor.realName || actor.username || '',
-            builtAt: preview.builtAt || task.updatedAt || task.createdAt,
-            expiresAt: preview.expiresAt || null,
-            grandTotalCents: Number(preview.grandTotalCents ?? preview.totalCents ?? sections.reduce((s, x) => s + x.totalCents, 0)),
-            orderNo: task.result?.orderNo || task.result?.orders?.map(o => o.orderNo).filter(Boolean).join('、') || null,
-            sections,
+            session: liveView.session,
+            messages: liveView.messages,
+            proposals: liveView.proposals,
           };
         }
-        if (method === 'POST' && operation) return observeRequest(actor, operation, { taskId }, async () => {
-          const task = assertTaskAccess(store.get(taskId), actor, store);
-          if (operation === 'resume') return response(await resumeTask(store, client, task.id, actor), store);
-          const { action, revision } = body;
-          if (operation === 'confirm') {
-            if (revision != null && (!Number.isSafeInteger(revision) || revision < 0)) throw failure(400, '预览版本无效');
-            return response(await confirmTask(store, client, task.id, actor, { revision }), store);
-          }
-          if (operation === 'cancel') {
-            if (revision != null && (!Number.isSafeInteger(revision) || revision < 0)) throw failure(400, '预览版本无效');
-            return response(await cancelDraftTask(store, task.id, actor, { revision }), store);
-          }
-          if (!['reselect', 'cancel'].includes(action) || !Number.isSafeInteger(revision) || revision < 0) throw failure(400, '销售草稿操作或预览版本无效');
-          return response(await changeSaleDraft(store, task.id, actor, { action, revision }), store);
-        });
+        if (method === 'PATCH' && sub === 'title') {
+          const updated = await store.updateSession(sid, actor.id, { title: body?.title });
+          if (!updated) throw failure(404, 'SESSION_NOT_FOUND', '会话不存在');
+          return { session: stripSessionSummaryForOverview(updated) };
+        }
+        if (method === 'DELETE' && !sub) {
+          return store.deleteSession(sid, actor.id);
+        }
+        if (method === 'POST' && sub === 'turns') {
+          return runTurn({
+            sessionId: sid,
+            message: body?.message,
+            activeContext: body?.activeContext,
+            actor,
+            client,
+            emit,
+            signal,
+          });
+        }
       }
-      throw failure(404, '接口不存在');
+
+      // ─── 批量确认多提案（同批次一键顺序执行并统一续跑）────────────────────────────
+      if (method === 'POST' && pathname === '/proposals/batch-approve') {
+        const items = Array.isArray(body?.items) ? body.items : [];
+        if (!items.length || items.length > 10) {
+          throw failure(400, 'INVALID_BATCH', '批量确认需提供 1 至 10 项待确认提案');
+        }
+        const results = [];
+        let lastProposal = null;
+        let anySucceeded = false;
+        for (const item of items) {
+          const pid = String(item?.proposalId || '');
+          if (!UUID_RE.test(pid)) throw failure(400, 'INVALID_PROPOSAL_ID', '提案编号格式无效');
+          const outcome = await approveProposal({
+            store,
+            client,
+            actor,
+            proposalId: pid,
+            revision: item?.revision,
+            registry: toolRegistry,
+          });
+          const card = sanitizeProposalWithLiveAccess(actor, outcome.proposal, toolRegistry);
+          emit('proposal_updated', { proposal: card, status: outcome.status });
+          results.push({ status: outcome.status, proposal: card, error: outcome.error || null });
+          if (outcome.status === 'succeeded' || outcome.status === 'failed') {
+            lastProposal = outcome.proposal;
+            if (outcome.status === 'succeeded') anySucceeded = true;
+            if (outcome.proposal.toolCallId) {
+              const payload = outcome.status === 'succeeded'
+                ? { ok: true, status: 'succeeded', result: outcome.proposal.result, verification: outcome.proposal.verification }
+                : { ok: false, status: 'failed', error: outcome.error || outcome.proposal.error };
+              await store.appendMessage(outcome.proposal.sessionId, actor.id, {
+                role: 'tool',
+                toolCallId: outcome.proposal.toolCallId,
+                toolName: outcome.proposal.toolName,
+                content: JSON.stringify(payload),
+                metadata: {
+                  proposalId: outcome.proposal.id,
+                  toolName: outcome.proposal.toolName,
+                  warehouseIds: outcome.proposal.warehouseIdsSnapshot || [],
+                },
+              });
+            }
+          }
+        }
+        let continued = null;
+        if (body?.resume !== false && lastProposal && !(await hasSiblingPendingProposals(lastProposal, actor.id)) && isModelConfigured()) {
+          const session = await store.getSession(lastProposal.sessionId, actor.id);
+          if (session) {
+            try {
+              continued = await runAgentLoop({
+                store,
+                client,
+                actor,
+                session,
+                registry: toolRegistry,
+                hasSucceededWrite: anySucceeded,
+                llmCall,
+                fastLlmCall,
+                emit,
+                signal,
+              });
+            } catch {
+              continued = null;
+            }
+          }
+        }
+        return { results, continued };
+      }
+
+      // ─── 通用 R2 提案审批 / 拒绝 / 断网恢复 / 导出 ────────────────────────────
+      const proposalMatch = pathname.match(/^\/proposals\/([\w-]+)\/(approve|reject|recover|export-data)$/);
+      if (proposalMatch) {
+        const [, pid, action] = proposalMatch;
+        if (!UUID_RE.test(pid)) throw failure(400, 'INVALID_PROPOSAL_ID', '提案编号格式无效');
+
+        if (method === 'GET' && action === 'export-data') {
+          const proposal = await store.getProposal(pid, actor.id);
+          if (!proposal) throw failure(404, 'PROPOSAL_NOT_FOUND', '待确认操作不存在或无权访问');
+          const access = evaluateProposalLiveAccess(actor, proposal, toolRegistry);
+          if (!access.allowed) throw failure(403, access.code, access.message);
+          if (!proposal.exportModel) throw failure(400, 'PROPOSAL_NOT_EXPORTABLE', '当前提案不支持导出单据文件');
+          if (!['pending_confirm', 'succeeded'].includes(proposal.status)) {
+            throw failure(409, 'PROPOSAL_EXPORT_NOT_READY', '当前提案状态不支持导出');
+          }
+          return {
+            taskId: proposal.id,
+            revision: proposal.revision,
+            state: proposal.status,
+            builtAt: proposal.updatedAt,
+            expiresAt: proposal.expiresAt,
+            orderNo: proposal.verification?.orderNo || proposal.result?.orderNo || null,
+            ...proposal.exportModel,
+          };
+        }
+
+        if (method === 'POST' && action === 'approve') {
+          const outcome = await approveProposal({
+            store,
+            client,
+            actor,
+            proposalId: pid,
+            revision: body?.revision,
+            registry: toolRegistry,
+          });
+          const card = sanitizeProposalWithLiveAccess(actor, outcome.proposal, toolRegistry);
+          emit('proposal_updated', { proposal: card, status: outcome.status });
+
+          if (outcome.status === 'refreshed' || outcome.status === 'result_unknown') {
+            return { status: outcome.status, proposal: card, error: outcome.error || null, continued: null };
+          }
+          // 确认执行成功或确定性失败 → 若调用方要求续跑（默认 true），自动回灌工具回执唤醒 Agent Loop 完成后续步骤
+          let continued = null;
+          if (body?.resume !== false && outcome.proposal.toolCallId && isModelConfigured()) {
+            const payload = outcome.status === 'succeeded'
+              ? { ok: true, status: 'succeeded', result: outcome.proposal.result, verification: outcome.proposal.verification }
+              : { ok: false, status: 'failed', error: outcome.error || outcome.proposal.error };
+            try {
+              continued = await continueAfterProposal({
+                proposal: outcome.proposal,
+                outcomePayload: payload,
+                hasSucceededWrite: outcome.status === 'succeeded',
+                actor,
+                client,
+                emit,
+                signal,
+              });
+            } catch {
+              // 写入本身已落库并验证，续跑摘要失败绝不回滚或掩盖成功事实
+              continued = null;
+            }
+          }
+          return { status: outcome.status, proposal: card, error: outcome.error || null, continued };
+        }
+
+        if (method === 'POST' && action === 'reject') {
+          const rejected = await rejectProposal({ store, actor, proposalId: pid, reason: body?.reason || '' });
+          const card = sanitizeProposalWithLiveAccess(actor, rejected, toolRegistry);
+          emit('proposal_updated', { proposal: card, status: 'rejected' });
+          let continued = null;
+          if (body?.resume !== false && rejected.toolCallId && isModelConfigured()) {
+            try {
+              continued = await continueAfterProposal({
+                proposal: rejected,
+                outcomePayload: { ok: false, status: 'rejected', reason: body?.reason || '员工取消了该项写入操作' },
+                hasSucceededWrite: false,
+                actor,
+                client,
+                emit,
+                signal,
+              });
+            } catch {
+              continued = null;
+            }
+          }
+          return { status: 'rejected', proposal: card, continued };
+        }
+
+        if (method === 'POST' && action === 'recover') {
+          const outcome = await recoverProposal({ store, client, actor, proposalId: pid, registry: toolRegistry });
+          const card = sanitizeProposalWithLiveAccess(actor, outcome.proposal, toolRegistry);
+          emit('proposal_updated', { proposal: card, status: outcome.status });
+          return { status: outcome.status, proposal: card, recovered: outcome.recovered, error: outcome.error || null };
+        }
+      }
+
+      // ─── 管理员工具审计观测与 7 天聚合指标 ───────────────────────────────────────
+      if (method === 'GET' && pathname === '/audit-logs') {
+        const [logs, summary] = await Promise.all([
+          store.listToolAuditLogs({
+            userId: query.userId != null ? Number(query.userId) : null,
+            sessionId: query.sessionId || null,
+            toolName: query.toolName || null,
+            status: query.status || null,
+            limit: query.limit,
+          }),
+          typeof store.getAuditSummary === 'function'
+            ? store.getAuditSummary({ days: query.days })
+            : Promise.resolve(null),
+        ]);
+        return { logs, summary };
+      }
+
+      throw failure(404, 'NOT_FOUND', '接口不存在');
     },
   };
 }

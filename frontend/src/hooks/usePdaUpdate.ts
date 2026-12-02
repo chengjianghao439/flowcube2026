@@ -6,7 +6,7 @@
  *  2. 对比本地已安装原生版本与服务器版本
  *  3. 有新版本时返回版本信息，由 UI 层决定是否弹出提示
  */
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import axios from 'axios'
 import { Capacitor } from '@capacitor/core'
 import { App } from '@capacitor/app'
@@ -53,29 +53,39 @@ export function usePdaUpdate() {
   const [newVersion, setNewVersion] = useState<PdaVersionInfo | null>(null)
   const [checking, setChecking]     = useState(false)
   const nativeUpdateSupported = Capacitor.isNativePlatform()
+  const checkingRef = useRef(false)
+  const mountedRef = useRef(true)
+  const abortRef = useRef<AbortController | null>(null)
 
   useEffect(() => {
-    if (!nativeUpdateSupported) return
-    void readInstalledVersionCode().then((code) => {
-      if (code > 0) localStorage.setItem(LOCAL_VERSION_KEY, String(code))
-    })
-  }, [nativeUpdateSupported])
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      abortRef.current?.abort()
+    }
+  }, [])
 
-  async function checkUpdate(options?: { manual?: boolean }) {
+  const checkUpdate = useCallback(async (options?: { manual?: boolean }) => {
     const manual = options?.manual === true
     if (!nativeUpdateSupported) {
       if (manual) toast.success('已是最新版本，无需安装')
       setNewVersion(null)
       return
     }
+    if (checkingRef.current) return
+    checkingRef.current = true
+    const ctrl = new AbortController()
+    abortRef.current = ctrl
     try {
       setChecking(true)
       const versionApi = getVersionApiUrl()
       const res = await axios.get(versionApi, {
         timeout: 8000,
+        signal: ctrl.signal,
         params: { _: Date.now() },
         headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' },
       })
+      if (!mountedRef.current) return
       const info: PdaVersionInfo | null = res.data?.data
       if (!info || info.available === false || !info.downloadUrl) {
         if (manual) toast.success('当前没有可下载的 PDA 更新包')
@@ -83,6 +93,7 @@ export function usePdaUpdate() {
       }
 
       const localCode = await readInstalledVersionCode()
+      if (!mountedRef.current) return
       if (localCode > 0) localStorage.setItem(LOCAL_VERSION_KEY, String(localCode))
       if (info.versionCode > localCode) {
         setNewVersion({
@@ -93,13 +104,28 @@ export function usePdaUpdate() {
         toast.success('当前已是最新版本')
       }
     } catch (e) {
+      if (!mountedRef.current || axios.isCancel(e)) return
       if (manual) {
         toast.error(e instanceof Error ? e.message : '检查更新失败')
       }
     } finally {
-      setChecking(false)
+      if (abortRef.current === ctrl) abortRef.current = null
+      checkingRef.current = false
+      if (mountedRef.current) setChecking(false)
     }
-  }
+  }, [nativeUpdateSupported])
+
+  useEffect(() => {
+    if (!nativeUpdateSupported) return
+    void readInstalledVersionCode().then((code) => {
+      if (code > 0) localStorage.setItem(LOCAL_VERSION_KEY, String(code))
+    })
+    // 启动 3 秒后静默检查一次新版本，不打断首屏加载与扫码
+    const timer = setTimeout(() => {
+      void checkUpdate({ manual: false })
+    }, 3000)
+    return () => clearTimeout(timer)
+  }, [nativeUpdateSupported, checkUpdate])
 
   function dismiss() { setNewVersion(null) }
 

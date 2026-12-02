@@ -4,7 +4,7 @@ const { MOVE_TYPE, writeInventoryLog } = require('../../engine/inventoryEngine')
 const { assertStockcheckLossSupported, adjustContainersForStockcheck, SOURCE_TYPE, CONTAINER_STATUS, lockStockDimension, syncStockFromContainers } = require('../../engine/containerEngine')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
-const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
+const { beginCreationOperationRequest, beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { assertStatusAction } = require('../../constants/documentStatusRules')
 const { scopeFilter, assertInScope } = require('../../utils/warehouseScope')
 const { normalizePagination } = require('../../utils/pagination')
@@ -55,10 +55,20 @@ async function listBookStocksFromActiveContainers(conn, warehouseId, productIds 
   return rows
 }
 
-async function findAll({ page=1, pageSize=20, keyword='', status=null, scopeWarehouseIds=null }) {
+function narrowWarehouseScope(scopeWarehouseIds, requestedWarehouseId) {
+  if (requestedWarehouseId == null || requestedWarehouseId === '') return scopeWarehouseIds
+  const id = Number(requestedWarehouseId)
+  if (!Number.isSafeInteger(id) || id <= 0) return []
+  if (scopeWarehouseIds === null || scopeWarehouseIds === undefined) return [id]
+  if (Array.isArray(scopeWarehouseIds)) return scopeWarehouseIds.map(Number).includes(id) ? [id] : []
+  return []
+}
+
+async function findAll({ page=1, pageSize=20, keyword='', status=null, warehouseId=null, scopeWarehouseIds=null }) {
   const { pageSize: ps, offset } = normalizePagination({ page, pageSize }), like=`%${keyword}%`
   let cond=status?'AND status=?':''
-  const scope = scopeFilter(scopeWarehouseIds, 'warehouse_id')
+  const effectiveScope = narrowWarehouseScope(scopeWarehouseIds, warehouseId)
+  const scope = scopeFilter(effectiveScope, 'warehouse_id')
   const scopeParams = []
   if (scope.sql) { cond += scope.sql; scopeParams.push(...scope.params) }
   const base=status?[like,like,status,...scopeParams]:[like,like,...scopeParams]
@@ -273,7 +283,7 @@ async function saveItemContainerScans(id, itemId, scans, operator, scopeWarehous
 }
 
 // 新建盘点单，自动拉取该仓库所有有库存的商品为盘点明细
-async function create({ warehouseId, warehouseName, remark, operator, scopeWarehouseIds = null, checkType = 1, scopeType = null, scopeValue = null, productIds = null }, borrowedConnection = null) {
+async function create({ warehouseId, warehouseName, remark, operator, scopeWarehouseIds = null, checkType = 1, scopeType = null, scopeValue = null, productIds = null, requestKey = null }, borrowedConnection = null) {
   assertInScope(scopeWarehouseIds, warehouseId, '盘点单')
   const type = Number(checkType) === 2 ? 2 : 1
   if (type === 2 && (!Array.isArray(productIds) || !productIds.length)) {
@@ -285,6 +295,23 @@ async function create({ warehouseId, warehouseName, remark, operator, scopeWareh
       // The stock read after the product policy locks needs the latest committed data.
       await conn.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
       await conn.beginTransaction()
+    }
+    const requestState = await beginCreationOperationRequest(conn, {
+      requestKey,
+      action: 'stockcheck.create',
+      userId: operator?.userId ?? null,
+      payload: {
+        warehouseId,
+        checkType: type,
+        scopeType: type === 2 ? scopeType : null,
+        scopeValue: type === 2 ? scopeValue : null,
+        productIds: type === 2 ? productIds : null,
+        remark: remark || null,
+      },
+    })
+    if (requestState.replay) {
+      if (!borrowedConnection) await conn.rollback()
+      return requestState.responseData
     }
     const checkNo = await genNo(conn)
     const [r] = await conn.query(
@@ -310,8 +337,15 @@ async function create({ warehouseId, warehouseName, remark, operator, scopeWareh
     for(const s of stocks) {
       await conn.query(`INSERT INTO inventory_check_items (check_id,product_id,product_code,product_name,unit,book_qty) VALUES (?,?,?,?,?,?)`,[checkId,s.product_id,s.product_code,s.product_name,s.unit,s.quantity])
     }
+    const result = { id: checkId, checkNo }
+    await completeOperationRequest(conn, requestState, {
+      data: result,
+      message: '创建成功',
+      resourceType: 'stockcheck',
+      resourceId: checkId,
+    })
     if (!borrowedConnection) await conn.commit()
-    return { id:checkId, checkNo }
+    return result
   } catch (error) {
     if (!borrowedConnection) await conn.rollback()
     throw error

@@ -145,7 +145,25 @@ export default function PdaSaleReturnPutawayPage() {
         <PdaCard active={step === 'container'} done={!!containerBarcode}>
           <div className="text-sm text-muted-foreground">步骤 1</div>
           <div className="font-semibold">扫描库存条码</div>
-          {containerBarcode && <div className="mt-2 font-mono text-lg text-success-ink">{containerBarcode}</div>}
+          {containerBarcode && (
+            <div className="mt-2 flex items-center justify-between gap-2">
+              <div className="font-mono text-lg text-success-ink">{containerBarcode}</div>
+              {step === 'location' && (
+                <button
+                  type="button"
+                  disabled={scanning || putawayAction.phase === 'submitting' || putawayAction.confirming || Boolean(putawayAction.pendingRecord)}
+                  onClick={() => {
+                    setContainerId(null)
+                    setContainerBarcode('')
+                    setStep('container')
+                  }}
+                  className="min-h-11 shrink-0 rounded-md px-2 text-xs text-muted-foreground hover:text-foreground disabled:opacity-50"
+                >
+                  ← 取消重扫
+                </button>
+              )}
+            </div>
+          )}
         </PdaCard>
         <PdaCard active={step === 'location'}>
           <div className="text-sm text-muted-foreground">步骤 2</div>
@@ -160,7 +178,7 @@ export default function PdaSaleReturnPutawayPage() {
               {task.pendingPutawayContainers.map(container => (
                 <li key={container.id} className="flex justify-between gap-3 py-2">
                   <div><p className="font-mono">{container.barcode}</p><p className="text-muted-foreground">{container.productName}</p></div>
-                  <span className="shrink-0">数量 {container.qty}</span>
+                  <span className="shrink-0">数量 {formatQty(container.qty)}</span>
                 </li>
               ))}
             </ul>

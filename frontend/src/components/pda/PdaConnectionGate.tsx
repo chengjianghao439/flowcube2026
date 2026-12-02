@@ -1,10 +1,18 @@
 /**
  * 独立 APK：使用单一 API origin 规则（API_BASE_URL runtime override，否则回退到构建期默认）探测 /api/health。
  */
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useLocation } from 'react-router-dom'
 import { Capacitor } from '@capacitor/core'
-import { checkPdaApiHealth, isPdaViteLiveHost } from '@/lib/pdaRuntime'
+import { API_BASE_STORAGE_KEY } from '@/config/api'
+import { getApiClientBaseRevision, subscribeApiClientBaseURL } from '@/api/client'
+import { redirectReplaceToLogin, resetSessionForServerSwitch } from '@/lib/authSession'
+import {
+  applyPdaApiBaseFromStorage,
+  checkPdaApiHealth,
+  getResolvedPdaApiOrigin,
+  isPdaViteLiveHost,
+} from '@/lib/pdaRuntime'
 import { Button } from '@/components/ui/button'
 
 function initialGatePhase(): 'checking' | 'ok' | 'fail' {
@@ -18,20 +26,31 @@ export default function PdaConnectionGate({ children }: { children: React.ReactN
   const onLoginConfig = location.pathname.startsWith('/pda/login')
   const [phase, setPhase] = useState<'checking' | 'ok' | 'fail'>(initialGatePhase)
   const [probeSeq, setProbeSeq] = useState(0)
+  const [apiBaseRev, setApiBaseRev] = useState(() => getApiClientBaseRevision())
+  const verifiedOnce = useRef(phase === 'ok')
+  const lastProbeRef = useRef({ seq: -1, baseRev: apiBaseRev })
+
+  useEffect(() => subscribeApiClientBaseURL(() => setApiBaseRev(getApiClientBaseRevision())), [])
 
   useEffect(() => {
     if (!Capacitor.isNativePlatform() || isPdaViteLiveHost()) return
+    const baseChanged = apiBaseRev !== lastProbeRef.current.baseRev
+    if (baseChanged) verifiedOnce.current = false
+    // 已通过首次连接探测且未触发手动重试/切换服务器时，不要因为路由从 /pda/login 切到 /pda 卸载整棵页面树
+    if (verifiedOnce.current && probeSeq === lastProbeRef.current.seq && !baseChanged) return
+    lastProbeRef.current = { seq: probeSeq, baseRev: apiBaseRev }
     let cancelled = false
     setPhase('checking')
     ;(async () => {
       const ok = await checkPdaApiHealth()
       if (cancelled) return
+      if (ok) verifiedOnce.current = true
       setPhase(ok ? 'ok' : 'fail')
     })()
     return () => {
       cancelled = true
     }
-  }, [onLoginConfig, probeSeq])
+  }, [onLoginConfig, probeSeq, apiBaseRev])
 
   if (phase === 'checking' && !onLoginConfig) {
     return (
@@ -46,15 +65,45 @@ export default function PdaConnectionGate({ children }: { children: React.ReactN
   }
 
   if (phase === 'fail' && !onLoginConfig) {
+    const hasCustomOrigin = typeof localStorage !== 'undefined' && Boolean(localStorage.getItem(API_BASE_STORAGE_KEY))
+    const currentOrigin = getResolvedPdaApiOrigin()
     return (
       <div className="flex h-[100dvh] flex-col items-center justify-center gap-4 bg-background px-6 text-center">
         <p className="text-base font-medium text-destructive-ink">无法连接服务器</p>
         <p className="text-xs text-muted-foreground max-w-sm">
-          请确认 PDA 与服务器网络互通、服务器已启动。应用会优先使用上次保存的服务器地址，未保存时使用安装包内置的默认地址。
+          请确认 PDA 与服务器网络互通、服务器已启动。
+          {currentOrigin ? `当前地址：${currentOrigin}` : '未配置有效服务器地址。'}
         </p>
-        <Button className="px-3" size="lg" type="button" onClick={() => setProbeSeq(seq => seq + 1)}>
-          重试连接
-        </Button>
+        <div className="flex w-full max-w-xs flex-col gap-2">
+          <Button className="px-3 w-full" size="lg" type="button" onClick={() => setProbeSeq(seq => seq + 1)}>
+            重试连接
+          </Button>
+          {hasCustomOrigin && (
+            <Button
+              className="px-3 w-full"
+              variant="outline"
+              size="lg"
+              type="button"
+              onClick={() => {
+                void (async () => {
+                  const prevOrigin = getResolvedPdaApiOrigin()
+                  try { localStorage.removeItem(API_BASE_STORAGE_KEY) } catch { /* ignore */ }
+                  const nextOrigin = getResolvedPdaApiOrigin()
+                  if (prevOrigin !== nextOrigin) {
+                    await resetSessionForServerSwitch({ redirect: false })
+                  }
+                  await applyPdaApiBaseFromStorage()
+                  if (prevOrigin !== nextOrigin) {
+                    redirectReplaceToLogin()
+                  }
+                  setProbeSeq(seq => seq + 1)
+                })()
+              }}
+            >
+              恢复默认服务器地址并重试
+            </Button>
+          )}
+        </div>
       </div>
     )
   }

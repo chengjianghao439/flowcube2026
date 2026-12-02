@@ -1075,7 +1075,7 @@ async function queryByProduct({ productId, warehouseId, scopeWarehouseIds = null
  * @param {number} locationId
  * @returns {{ containerId, barcode, locationCode }}
  */
-async function assignContainerLocation(containerId, locationId, scopeWarehouseIds = null) {
+async function assignContainerLocation(containerId, locationId, scopeWarehouseIds = null, pdaWarehouseId = null) {
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
@@ -1089,18 +1089,22 @@ async function assignContainerLocation(containerId, locationId, scopeWarehouseId
     )
     if (!container) throw new AppError('库存条码不存在', 404)
     assertInScope(scopeWarehouseIds, container.warehouse_id, '库存容器')
+    if (pdaWarehouseId != null && Number(container.warehouse_id) !== Number(pdaWarehouseId)) {
+      throw new AppError('设备绑定仓库与库存条码所在仓库不一致，无法移动库位', 403, 'PDA_WAREHOUSE_MISMATCH')
+    }
     if (Number(container.status) === 4) {
       throw new AppError('待上架库存条码请使用「入库任务」上架接口绑定库位', 400)
     }
     if (Number(container.status) !== 1) throw new AppError('库存条码已清空或作废，无法移动库位', 400)
 
-    // 校验库位存在，且必须与容器同仓：跨仓库位会让容器带着「别仓库位」在册，
+    // 校验库位存在且启用，且必须与容器同仓：跨仓库位会让容器带着「别仓库位」在册，
     // 之后的拣货路由、盘点与追溯都会按这个错误位置取数（静默数据错误）。
     const [[location]] = await conn.query(
-      'SELECT id, code, warehouse_id FROM warehouse_locations WHERE id=? AND deleted_at IS NULL FOR SHARE',
+      'SELECT id, code, warehouse_id, status FROM warehouse_locations WHERE id=? AND deleted_at IS NULL FOR SHARE',
       [locationId],
     )
     if (!location) throw new AppError('库位不存在', 404)
+    if (Number(location.status) !== 1) throw new AppError(`库位 ${location.code} 已停用，无法上架`, 400)
     if (Number(location.warehouse_id) !== Number(container.warehouse_id)) {
       throw new AppError('目标库位不属于该库存条码所在仓库，无法移动库位', 400)
     }

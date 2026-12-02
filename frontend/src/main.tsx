@@ -9,15 +9,8 @@ import { applyErpApiBaseFromStorage } from '@/lib/apiOrigin'
 import { bootstrapErpApiConnection } from '@/lib/erpApiBootstrap'
 import { IS_CAPACITOR_PDA } from '@/lib/platform'
 
-async function loadPlatformPolyfills(): Promise<void> {
-  if (!IS_CAPACITOR_PDA) return
-  await Promise.all([
-    import('core-js/stable'),
-    import('regenerator-runtime/runtime'),
-  ])
-}
-
 // ── Capacitor PDA：API 基址（bundled）、ZPL 打印桥、路由入口 ─────────────────
+// 注：PDA 兼容垫片统一由 vite.config.ts 中的 @vitejs/plugin-legacy 注入，不再重复引入 core-js。
 async function boot(): Promise<void> {
   // PDA 判据：真机（Capacitor 原生 WebView）或 dev:pda / build:pda（VITE_CAPACITOR=1）。
   // 仅靠 Capacitor.isNativePlatform() 会漏掉浏览器里的 dev:pda——Vite 在浏览器跑时
@@ -25,7 +18,7 @@ async function boot(): Promise<void> {
   const isPdaBuild = IS_CAPACITOR_PDA
   const isNative = Capacitor.isNativePlatform()
   if (isNative) {
-    applyPdaApiBaseFromStorage()
+    await applyPdaApiBaseFromStorage()
     installPdaGlobals()
   }
   if (isPdaBuild || isNative) {
@@ -44,12 +37,37 @@ async function boot(): Promise<void> {
 }
 
 // ── 全局未捕获 Promise 错误监听 ──────────────────────────────────────────────
-installUnhandledRejectionReporting(Boolean(import.meta.env.VITE_SENTRY_DSN))
+const cleanupUnhandledReporting = installUnhandledRejectionReporting(Boolean(import.meta.env.VITE_SENTRY_DSN))
+
+async function initOptionalSentry(dsn: string): Promise<void> {
+  if (!dsn) return
+  try {
+    const Sentry = await import('@sentry/react')
+    Sentry.init({
+      dsn,
+      environment: import.meta.env.PROD ? 'production' : 'development',
+      release: (import.meta.env.VITE_APP_VERSION as string | undefined) || undefined,
+      integrations: [
+        Sentry.browserTracingIntegration(),
+        Sentry.replayIntegration(),
+      ],
+      tracesSampleRate: 0.1,
+      // 不上报用户输入（避免敏感数据进 Sentry）
+      beforeSend: (event) => {
+        if (event.request?.data) event.request.data = undefined
+        return event
+      },
+    })
+  } catch (err) {
+    console.warn('[sentry] 可选遥测初始化失败，已降级为常规错误上报:', err)
+    cleanupUnhandledReporting()
+    installUnhandledRejectionReporting(false)
+  }
+}
 
 // ── 渲染入口（PDA 先加载 polyfill；ERP 先静默探测 API，再挂载）──────────────
 const rootEl = document.getElementById('root')!
 void (async () => {
-  await loadPlatformPolyfills()
   const [
     reactDom,
     reactQuery,
@@ -72,27 +90,6 @@ void (async () => {
 
   await boot()
 
-  // 错误追踪初始化（P2-12）：配置 VITE_SENTRY_DSN 时启用 Sentry；否则 GlobalErrorBoundary 退回 Loki 上报
-  const sentryDsn = (import.meta.env.VITE_SENTRY_DSN as string | undefined) || ''
-  if (sentryDsn) {
-    const Sentry = await import('@sentry/react')
-    Sentry.init({
-      dsn: sentryDsn,
-      environment: import.meta.env.PROD ? 'production' : 'development',
-      release: (import.meta.env.VITE_APP_VERSION as string | undefined) || undefined,
-      integrations: [
-        Sentry.browserTracingIntegration(),
-        Sentry.replayIntegration(),
-      ],
-      tracesSampleRate: 0.1,
-      // 不上报用户输入（避免敏感数据进 Sentry）
-      beforeSend: (event) => {
-        if (event.request?.data) event.request.data = undefined
-        return event
-      },
-    })
-  }
-
   if (!IS_CAPACITOR_PDA) {
     const { initializeWorkspaceHistoryGuard } = await import('@/router/workspaceHistoryGuard')
     initializeWorkspaceHistoryGuard()
@@ -106,4 +103,10 @@ void (async () => {
       </GlobalErrorBoundary>
     </StrictMode>,
   )
+
+  // 错误追踪初始化（P2-12）：异步非阻塞挂载，确保遥测分包丢失或初始化异常绝不阻断业务启动（F15）
+  const sentryDsn = (import.meta.env.VITE_SENTRY_DSN as string | undefined) || ''
+  if (sentryDsn) {
+    void initOptionalSentry(sentryDsn)
+  }
 })()

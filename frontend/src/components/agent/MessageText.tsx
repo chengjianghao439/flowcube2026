@@ -1,63 +1,193 @@
-import { Fragment, type ReactNode } from 'react'
-import { useNavigate } from 'react-router-dom'
-import { useWorkspaceStore } from '@/store/workspaceStore'
-import { resolveRouteTitle } from '@/router/routeRegistry'
-import { buildWorkspaceTabRegistrationFromPath } from '@/router/workspaceRouteMeta'
+import type { ReactNode } from 'react'
 
-const ASSISTANT_GUIDE_LINKS = [
-  { label: '新建销售单', path: '/sale/new-kit' },
-  { label: '销售订单', path: '/sale' },
-  { label: '采购订单', path: '/purchase' },
-  { label: '库存管理', path: '/inventory' },
-  { label: '客户往来', path: '/payments/receivable' },
-] as const
-const GUIDE_PATHS = new Set<string>([
-  ...ASSISTANT_GUIDE_LINKS.map(link => link.path),
-  '/payments/payable', '/approvals/pending', '/warehouse-shipping', '/products',
-  '/inbound-tasks', '/returns/purchase', '/returns/sale',
-  '/reports/reconciliation/receivable',
-  '/refunds', '/accounting/backfills',
-  '/logistics', '/transfer', '/stockcheck', '/customers', '/suppliers', '/reports/replenishment',
-])
-
-function useOpenWorkspacePath() {
-  const navigate = useNavigate()
-  const addTab = useWorkspaceStore(s => s.addTab)
-  return (path: string) => {
-    if (!GUIDE_PATHS.has(path)) return
-    const tab = { ...buildWorkspaceTabRegistrationFromPath(path), title: resolveRouteTitle(path) || path }
-    if (addTab(tab)) navigate(path)
-  }
-}
-
-// 只呈现强调、文字列表，以及回复里显式给出的站内菜单。其他 HTML、链接与脚本保留为普通文本。
-function inline(text: string, open: (path: string) => void) {
-  const nodes: ReactNode[] = []
-  const pattern = /\[\[([^[\]|]{1,20})\|(\/[a-z0-9\-/]+)\]\]/g
+function renderInline(text: string, onNavigate?: (path: string) => void): ReactNode[] {
+  const parts: ReactNode[] = []
+  const tokenRe = /(\[\[([^\]|]+)\|(\/[^\]]+)\]\]|\*\*([^*]+)\*\*|`([^`]+)`)/g
   let last = 0
-  for (const match of text.matchAll(pattern)) {
-    const index = match.index ?? 0
-    nodes.push(...emphasize(text.slice(last, index), `${index}-text`))
-    const label = match[1]
-    const path = match[2]
-    nodes.push(GUIDE_PATHS.has(path)
-      ? <button key={`${index}-guide`} type="button" className="xiaoman-guide" onClick={() => open(path)}>{label}</button>
-      : <Fragment key={`${index}-plain`}>{label}</Fragment>)
-    last = index + match[0].length
+  let match: RegExpExecArray | null
+  while ((match = tokenRe.exec(text)) !== null) {
+    if (match.index > last) parts.push(text.slice(last, match.index))
+    if (match[2] && match[3]) {
+      const label = match[2]
+      const route = match[3]
+      parts.push(
+        <button
+          key={`link-${match.index}`}
+          type="button"
+          className="inline-flex items-center px-1.5 py-0.5 mx-0.5 rounded bg-blue-50 text-blue-700 hover:bg-blue-100 text-xs font-medium transition-colors"
+          onClick={() => onNavigate?.(route)}
+        >
+          {label}
+        </button>,
+      )
+    } else if (match[4]) {
+      parts.push(<strong key={`b-${match.index}`} className="font-semibold text-slate-900">{match[4]}</strong>)
+    } else if (match[5]) {
+      parts.push(
+        <code key={`c-${match.index}`} className="px-1 py-0.5 rounded bg-slate-100 text-slate-800 text-[12px] font-mono">
+          {match[5]}
+        </code>,
+      )
+    }
+    last = match.index + match[0].length
   }
-  nodes.push(...emphasize(text.slice(last), `${last}-rest`))
-  return nodes
+  if (last < text.length) parts.push(text.slice(last))
+  return parts
 }
-function emphasize(text: string, keyPrefix: string) {
-  return text.split(/(\*\*[^*\n]+\*\*)/g).map((part, index) => part.startsWith('**') && part.endsWith('**')
-    ? <strong key={`${keyPrefix}-${index}`}>{part.slice(2, -2)}</strong> : <Fragment key={`${keyPrefix}-${index}`}>{part}</Fragment>)
+
+function isTableSeparator(line: string): boolean {
+  return /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(line)
 }
-export default function MessageText({ text }: { text: string }) {
-  const open = useOpenWorkspacePath()
-  return <>{text.split(/\n\s*\n/).map((block, index) => {
-    const lines = block.split('\n')
-    if (lines.every(line => /^\d+[.)]\s+/.test(line))) return <ol key={index} start={Number(lines[0].match(/^\d+/)?.[0]) || 1}>{lines.map((line, i) => <li key={i}>{inline(line.replace(/^\d+[.)]\s+/, ''), open)}</li>)}</ol>
-    if (lines.every(line => /^[-*•]\s+/.test(line))) return <ul key={index}>{lines.map((line, i) => <li key={i}>{inline(line.replace(/^[-*•]\s+/, ''), open)}</li>)}</ul>
-    return <p key={index}>{lines.map((line, i) => <Fragment key={i}>{i > 0 && <br />}{inline(line, open)}</Fragment>)}</p>
-  })}</>
+
+function splitTableRow(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '')
+  return trimmed.split('|').map(c => c.trim())
+}
+
+export default function MessageText({ text, onNavigate }: { text: string; onNavigate?: (path: string) => void }) {
+  const raw = String(text || '')
+  if (!raw.trim()) return null
+  const lines = raw.split(/\r?\n/)
+  const blocks: ReactNode[] = []
+  let i = 0
+
+  while (i < lines.length) {
+    const line = lines[i]
+    if (!line.trim()) {
+      i++
+      continue
+    }
+
+    // Fenced code block
+    if (line.trim().startsWith('```')) {
+      const codeLines: string[] = []
+      i++
+      while (i < lines.length && !lines[i].trim().startsWith('```')) {
+        codeLines.push(lines[i])
+        i++
+      }
+      if (i < lines.length) i++
+      blocks.push(
+        <pre key={`code-${i}`} className="my-2 p-2.5 rounded-lg bg-slate-900 text-slate-100 text-xs overflow-x-auto font-mono leading-relaxed">
+          <code>{codeLines.join('\n')}</code>
+        </pre>,
+      )
+      continue
+    }
+
+    // Markdown table
+    if (line.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+      const headers = splitTableRow(line)
+      i += 2
+      const rows: string[][] = []
+      while (i < lines.length && lines[i].includes('|') && lines[i].trim() !== '') {
+        rows.push(splitTableRow(lines[i]))
+        i++
+      }
+      blocks.push(
+        <div key={`tbl-${i}`} className="my-2 overflow-x-auto rounded-lg border border-slate-200 bg-white">
+          <table className="min-w-full text-xs border-collapse">
+            <thead className="bg-slate-50 text-slate-600">
+              <tr>
+                {headers.map((h, idx) => (
+                  <th key={idx} className="px-2.5 py-1.5 text-left font-medium border-b border-slate-200 whitespace-nowrap">
+                    {renderInline(h, onNavigate)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {rows.map((r, rIdx) => (
+                <tr key={rIdx} className="hover:bg-slate-50/70">
+                  {headers.map((_, cIdx) => (
+                    <td key={cIdx} className="px-2.5 py-1.5 text-slate-700 align-top">
+                      {renderInline(r[cIdx] || '', onNavigate)}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>,
+      )
+      continue
+    }
+
+    // Headings
+    const headingMatch = /^(#{1,4})\s+(.+)$/.exec(line.trim())
+    if (headingMatch) {
+      const level = headingMatch[1].length
+      const cls = level <= 2 ? 'text-sm font-semibold text-slate-900 mt-3 mb-1' : 'text-[13px] font-semibold text-slate-800 mt-2.5 mb-1'
+      blocks.push(<div key={`h-${i}`} className={cls}>{renderInline(headingMatch[2], onNavigate)}</div>)
+      i++
+      continue
+    }
+
+    // Blockquote
+    if (line.trim().startsWith('>')) {
+      const quoteLines: string[] = []
+      while (i < lines.length && lines[i].trim().startsWith('>')) {
+        quoteLines.push(lines[i].trim().replace(/^>\s?/, ''))
+        i++
+      }
+      blocks.push(
+        <blockquote key={`q-${i}`} className="my-2 pl-3 border-l-2 border-amber-400 text-xs text-slate-600 bg-amber-50/50 py-1.5 pr-2 rounded-r">
+          {quoteLines.map((ql, idx) => <div key={idx}>{renderInline(ql, onNavigate)}</div>)}
+        </blockquote>,
+      )
+      continue
+    }
+
+    // Ordered list
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const items: string[] = []
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        items.push(lines[i].replace(/^\s*\d+\.\s+/, ''))
+        i++
+      }
+      blocks.push(
+        <ol key={`ol-${i}`} className="my-1.5 pl-5 list-decimal space-y-1 text-[13.5px] leading-relaxed text-slate-800">
+          {items.map((it, idx) => <li key={idx}>{renderInline(it, onNavigate)}</li>)}
+        </ol>,
+      )
+      continue
+    }
+
+    // Unordered list
+    if (/^\s*[-*•]\s+/.test(line)) {
+      const items: string[] = []
+      while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
+        items.push(lines[i].replace(/^\s*[-*•]\s+/, ''))
+        i++
+      }
+      blocks.push(
+        <ul key={`ul-${i}`} className="my-1.5 pl-5 list-disc space-y-1 text-[13.5px] leading-relaxed text-slate-800">
+          {items.map((it, idx) => <li key={idx}>{renderInline(it, onNavigate)}</li>)}
+        </ul>,
+      )
+      continue
+    }
+
+    // Paragraph
+    const paraLines: string[] = []
+    while (
+      i < lines.length
+      && lines[i].trim() !== ''
+      && !lines[i].trim().startsWith('```')
+      && !lines[i].trim().startsWith('>')
+      && !/^(#{1,4})\s+/.test(lines[i].trim())
+      && !/^\s*(\d+\.|[-*•])\s+/.test(lines[i])
+      && !(lines[i].includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1]))
+    ) {
+      paraLines.push(lines[i])
+      i++
+    }
+    blocks.push(
+      <p key={`p-${i}`} className="my-1.5 text-[13.5px] leading-relaxed text-slate-800 whitespace-pre-wrap break-words">
+        {renderInline(paraLines.join('\n'), onNavigate)}
+      </p>,
+    )
+  }
+
+  return <div className="xiaoman-markdown">{blocks}</div>
 }

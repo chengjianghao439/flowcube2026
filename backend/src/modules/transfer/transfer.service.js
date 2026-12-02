@@ -5,11 +5,11 @@ const { MOVE_TYPE, writeInventoryLog } = require('../../engine/inventoryEngine')
 const { SOURCE_TYPE, getAvailableStockForDecision, syncStockFromContainers, CONTAINER_STATUS, lockStockDimension } = require('../../engine/containerEngine')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
-const { transferScopeFilter, assertTransferInScope } = require('../../utils/warehouseScope')
+const { transferScopeFilter, assertTransferInScope, assertInScope } = require('../../utils/warehouseScope')
 const { assertStatusAction } = require('../../constants/documentStatusRules')
 const { TRANSFER_EVENT, record: recordTransferEvent } = require('./transfer-events.service')
 const { getRequestId } = require('../../utils/requestContext')
-const { completeOperationRequest } = require('../../utils/operationRequest')
+const { beginCreationOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { beginTransferRequest } = require('./transfer-requests')
 const { normalizePagination } = require('../../utils/pagination')
 const { assertQtyPrecision } = require('../../utils/qtyPrecision')  // 商品级数量精度开关（迁移 254）
@@ -110,12 +110,22 @@ async function findById(id, scopeWarehouseIds = null) {
   return order
 }
 
-async function create({ fromWarehouseId, fromWarehouseName, toWarehouseId, toWarehouseName, remark, items, operator, scopeWarehouseIds = null }) {
+async function create({ fromWarehouseId, fromWarehouseName, toWarehouseId, toWarehouseName, remark, items, operator, scopeWarehouseIds = null, requestKey = null }) {
   assertDifferentWarehouses(fromWarehouseId, toWarehouseId)
   assertTransferInScope(scopeWarehouseIds, fromWarehouseId, toWarehouseId)
   const conn=await pool.getConnection()
   try {
     await conn.beginTransaction()
+    const requestState = await beginCreationOperationRequest(conn, {
+      requestKey,
+      action: 'transfer.create',
+      userId: operator?.userId ?? null,
+      payload: { fromWarehouseId, toWarehouseId, remark: remark || null, items },
+    })
+    if (requestState.replay) {
+      await conn.rollback()
+      return requestState.responseData
+    }
     const orderNo=await genNo(conn)
     const [r]=await conn.query(`INSERT INTO transfer_orders (order_no,from_warehouse_id,from_warehouse_name,to_warehouse_id,to_warehouse_name,remark,operator_id,operator_name) VALUES (?,?,?,?,?,?,?,?)`,[orderNo,fromWarehouseId,fromWarehouseName,toWarehouseId,toWarehouseName,remark||null,operator.userId,operator.realName])
     // 批量插入（2026-09-18）：同一明细表在循环里逐行 INSERT，改为一次 `VALUES ?`；
@@ -145,8 +155,15 @@ async function create({ fromWarehouseId, fromWarehouseName, toWarehouseId, toWar
         totalQty: items.reduce((sum, item) => sum + Number(item.quantity || 0), 0),
       },
     })
+    const result = { id: r.insertId, orderNo }
+    await completeOperationRequest(conn, requestState, {
+      data: result,
+      message: '创建成功',
+      resourceType: 'transfer_order',
+      resourceId: r.insertId,
+    })
     await commitFulfillment(conn, 'transfer', r.insertId)
-    return { id:r.insertId, orderNo }
+    return result
   } catch(e){ await conn.rollback(); throw e } finally { conn.release() }
 }
 
@@ -272,7 +289,7 @@ async function scanOut(id, { containerBarcode }, operator, requestKey, scopeWare
   try {
     await conn.beginTransaction()
     const orderRow = await lockStatusRow(conn, { table: 'transfer_orders', id, entityName: '调拨单' })
-    assertTransferInScope(scopeWarehouseIds, orderRow.from_warehouse_id, orderRow.to_warehouse_id)
+    assertInScope(scopeWarehouseIds, orderRow.from_warehouse_id, '调拨源仓')
     // 设备绑定仓拦截（对齐 putaway/warehouse-tasks 范式）：扫出必须由源仓设备执行
     if (pdaWarehouseId != null && Number(pdaWarehouseId) !== Number(orderRow.from_warehouse_id)) {
       throw new AppError('设备绑定仓库与调拨源仓不一致，无法扫出', 403, 'PDA_WAREHOUSE_MISMATCH')
@@ -386,7 +403,7 @@ async function scanIn(id, { containerBarcode, locationId }, operator, requestKey
   try {
     await conn.beginTransaction()
     const orderRow = await lockStatusRow(conn, { table: 'transfer_orders', id, entityName: '调拨单' })
-    assertTransferInScope(scopeWarehouseIds, orderRow.from_warehouse_id, orderRow.to_warehouse_id)
+    assertInScope(scopeWarehouseIds, orderRow.to_warehouse_id, '调拨目标仓')
     // 设备绑定仓拦截（对齐 putaway/warehouse-tasks 范式）：扫入必须由目标仓设备执行
     if (pdaWarehouseId != null && Number(pdaWarehouseId) !== Number(orderRow.to_warehouse_id)) {
       throw new AppError('设备绑定仓库与调拨目标仓不一致，无法扫入', 403, 'PDA_WAREHOUSE_MISMATCH')

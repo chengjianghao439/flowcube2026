@@ -6,20 +6,37 @@ const AppError = require('../../utils/AppError')
 
 const APK_DIR = path.resolve(__dirname, '../../../apk')
 
-// 不可变包按文件身份缓存；不同版本即使 mtime/大小相同也不能共用摘要。
-let apkHashCache = { key: '', sha256: '' }
+// 不可变包按文件身份缓存（有界 Map，且并发冷启动合并单次流式计算，避免重复读盘）。
+const APK_HASH_CACHE_MAX = 16
+const apkHashCache = new Map()
+const apkHashInFlight = new Map()
 
-function sha256OfApk(apkPath) {
-  const stat = fs.statSync(apkPath)
+function sha256OfApk(apkPath, statInput = null) {
+  const stat = statInput || fs.statSync(apkPath)
   const key = `${apkPath}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`
-  if (apkHashCache.key === key && apkHashCache.sha256) {
-    return apkHashCache.sha256
-  }
-  const hash = crypto.createHash('sha256')
-  hash.update(fs.readFileSync(apkPath))
-  const digest = hash.digest('hex')
-  apkHashCache = { key, sha256: digest }
-  return digest
+  const cached = apkHashCache.get(key)
+  if (cached) return Promise.resolve(cached)
+  const inFlight = apkHashInFlight.get(key)
+  if (inFlight) return inFlight
+  const promise = new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256')
+    const stream = fs.createReadStream(apkPath)
+    stream.on('data', chunk => hash.update(chunk))
+    stream.on('error', reject)
+    stream.on('end', () => {
+      const digest = hash.digest('hex')
+      if (!apkHashCache.has(key) && apkHashCache.size >= APK_HASH_CACHE_MAX) {
+        const oldestKey = apkHashCache.keys().next().value
+        if (oldestKey !== undefined) apkHashCache.delete(oldestKey)
+      }
+      apkHashCache.set(key, digest)
+      resolve(digest)
+    })
+  }).finally(() => {
+    apkHashInFlight.delete(key)
+  })
+  apkHashInFlight.set(key, promise)
+  return promise
 }
 
 function pathExists(filename) {
@@ -59,9 +76,9 @@ function resolveApkPath(meta) {
   return apkPath
 }
 
-function verifyApk(meta, apkPath) {
+async function verifyApk(meta, apkPath) {
   const stat = fs.statSync(apkPath)
-  const sha256 = sha256OfApk(apkPath)
+  const sha256 = await sha256OfApk(apkPath, stat)
   if (!stat.size || (meta.sha256 !== undefined && meta.sha256 !== sha256) ||
     (meta.size !== undefined && meta.size !== stat.size)) {
     throw new AppError('APK 与发布清单不一致', 500, 'PDA_APK_INTEGRITY_INVALID')
@@ -70,8 +87,9 @@ function verifyApk(meta, apkPath) {
 }
 
 function resolvePublicBase(req) {
-  const proto = req.get('x-forwarded-proto') || req.protocol || 'http'
-  const host = req.get('x-forwarded-host') || req.get('host')
+  // 信任 Express 的 trust proxy 配置（req.protocol 与 req.get('host')），不再直接拼未校验的 x-forwarded-* 头。
+  const proto = req.protocol || 'http'
+  const host = req.get('host')
   if (!host) return ''
   return `${proto}://${host}`
 }
@@ -95,7 +113,7 @@ const getApkVersion = async (req) => {
   if (!meta) return null
   const apkPath = resolveApkPath(meta)
   if (!fs.existsSync(apkPath)) return null
-  const { stat, sha256 } = verifyApk(meta, apkPath)
+  const { stat, sha256 } = await verifyApk(meta, apkPath)
   const base = resolvePublicBase(req)
   const downloadPath = buildPdaDownloadPath(meta, stat, sha256)
   return {
@@ -112,7 +130,7 @@ const getApkVersion = async (req) => {
   }
 }
 
-const downloadApk = (req, res) => {
+const downloadApk = async (req, res) => {
   let meta
   try { meta = loadVersionMeta() } catch { throw new AppError('版本信息 JSON 损坏', 500, 'PDA_VERSION_INVALID') }
   if (!meta) throw new AppError('APK 未部署', 404, 'PDA_APK_NOT_DEPLOYED')
@@ -141,7 +159,7 @@ const downloadApk = (req, res) => {
     throw new AppError('APK 版本已更新，请刷新版本信息', 409, 'PDA_DOWNLOAD_VERSION_CHANGED')
   }
   if (!fs.existsSync(apkPath)) throw new AppError('APK 文件不存在', 404, 'PDA_APK_NOT_FOUND')
-  const { stat } = verifyApk(meta, apkPath)
+  const { stat } = await verifyApk(meta, apkPath)
   const fileSize = stat.size
   const range = req.headers.range
   res.setHeader('Content-Type', 'application/vnd.android.package-archive')
@@ -163,13 +181,15 @@ const downloadApk = (req, res) => {
     res.setHeader('Content-Length', chunkSize)
     res.status(206)
     const stream = fs.createReadStream(apkPath, { start, end })
-    stream.on('error', () => { if (!res.headersSent) res.status(500).end() })
+    stream.on('error', () => { if (!res.headersSent) res.status(500).end(); else res.destroy() })
+    res.on('close', () => { if (!res.writableEnded) stream.destroy() })
     stream.pipe(res)
   } else {
     res.setHeader('Content-Length', fileSize)
     res.status(200)
     const stream = fs.createReadStream(apkPath)
-    stream.on('error', () => { if (!res.headersSent) res.status(500).end() })
+    stream.on('error', () => { if (!res.headersSent) res.status(500).end(); else res.destroy() })
+    res.on('close', () => { if (!res.writableEnded) stream.destroy() })
     stream.pipe(res)
   }
 }

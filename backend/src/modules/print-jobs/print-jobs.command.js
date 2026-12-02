@@ -68,6 +68,7 @@ async function createRecord(exec, {
   createdBy,
   reloadAfterCreate = false,
   scopeWarehouseIds = null,
+  pdaWarehouseId = null,
   // 2026-09-14：没有可用打印机时也要留一条打印记录（用户规则：「只要发出打印任务都要记录」）。
   // 这类记录不绑定打印机、直接置为失败并标注原因，对象因此出现在打印记录页，打印机就绪后补打。
   unprintableReason = null,
@@ -109,8 +110,11 @@ async function createRecord(exec, {
   const warehouseId =
     warehouseIdIn != null && warehouseIdIn !== '' && Number.isFinite(Number(warehouseIdIn))
       ? Number(warehouseIdIn)
-      : null
+      : (pdaWarehouseId != null ? Number(pdaWarehouseId) : null)
 
+  if (pdaWarehouseId != null && warehouseId != null && warehouseId !== Number(pdaWarehouseId)) {
+    throw new AppError('设备绑定仓库与打印任务仓库不一致', 403, 'PDA_WAREHOUSE_MISMATCH')
+  }
   assertBoundWarehouseInScope(scopeWarehouseIds, warehouseId, '打印任务')
 
   if (jobUniqueKey) {
@@ -153,6 +157,9 @@ async function createRecord(exec, {
     const [[printer]] = await exec.query('SELECT id, code, status, warehouse_id FROM printers WHERE id=?', [resolvedId])
     if (!printer) throw new AppError('打印机不存在', 404, 'PRINT_PRINTER_NOT_FOUND')
     assertBoundWarehouseInScope(scopeWarehouseIds, printer.warehouse_id, '打印机')
+    if (pdaWarehouseId != null && printer.warehouse_id != null && Number(printer.warehouse_id) !== Number(pdaWarehouseId)) {
+      throw new AppError('设备绑定仓库与打印机所在仓库不一致', 403, 'PDA_WAREHOUSE_MISMATCH')
+    }
   }
   const jobStatus = unprintableReason ? 3 : 0
   const jobError = unprintableReason ? String(unprintableReason).slice(0, 500) : null

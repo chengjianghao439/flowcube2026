@@ -37,6 +37,84 @@ function startWorker(name, fn, intervalMs, options = {}) {
   })
 }
 
+const {
+  PROTECTED_PROPOSAL_SQL,
+  ALIASED_PROTECTED_PROPOSAL_SQL,
+} = require('./modules/assistant/proposal-status-sql')
+
+/**
+ * 清理软删超期的小满会话（F16）：
+ * - 单批小额删除（默认消息 500 条 / 提案 200 条），遵循低 IO 约束；
+ * - 绝不删除仍在执行或待核对结果（含旧版误记 failed）的提案；
+ * - 仅在消息与提案全部清零后才删除父级 ai_sessions，避免超过 200 条提案时留下孤儿提案。
+ */
+async function cleanupStaleDeletedAiSessions(dbPool, {
+  ttlDays = 30,
+  sessionBatchSize = 50,
+  messageBatchSize = 500,
+  proposalBatchSize = 200,
+} = {}) {
+  // 跳过「仅剩受保护提案、已无可删提案」的会话，避免前 50 条受保护会话长期占满批次、
+  // 导致第 51 条起已过期的可清理会话永远扫描不到（R7）。
+  const [staleSessions] = await dbPool.query(
+    `SELECT s.id
+       FROM ai_sessions s
+      WHERE s.deleted_at IS NOT NULL
+        AND s.deleted_at < DATE_SUB(NOW(), INTERVAL ? DAY)
+        AND (
+          NOT EXISTS (
+            SELECT 1 FROM ai_action_proposals p
+             WHERE p.session_id = s.id AND ${ALIASED_PROTECTED_PROPOSAL_SQL}
+          )
+          OR EXISTS (
+            SELECT 1 FROM ai_action_proposals p
+             WHERE p.session_id = s.id AND NOT ${ALIASED_PROTECTED_PROPOSAL_SQL}
+          )
+        )
+      ORDER BY s.deleted_at ASC, s.id ASC
+      LIMIT ?`,
+    [ttlDays, sessionBatchSize],
+  )
+  let deletedSessions = 0
+  let skippedProtected = 0
+  for (const row of staleSessions || []) {
+    const [[protectedRow]] = await dbPool.query(
+      `SELECT COUNT(*) AS cnt FROM ai_action_proposals WHERE session_id = ? AND ${PROTECTED_PROPOSAL_SQL}`,
+      [row.id],
+    )
+    if (Number(protectedRow?.cnt || 0) > 0) {
+      await dbPool.query(
+        `DELETE FROM ai_action_proposals WHERE session_id = ? AND NOT ${PROTECTED_PROPOSAL_SQL} LIMIT ?`,
+        [row.id, proposalBatchSize],
+      )
+      skippedProtected++
+      continue
+    }
+    await dbPool.query('DELETE FROM ai_session_messages WHERE session_id = ? LIMIT ?', [row.id, messageBatchSize])
+    const [[msgLeft]] = await dbPool.query('SELECT COUNT(*) AS cnt FROM ai_session_messages WHERE session_id = ?', [row.id])
+    if (Number(msgLeft?.cnt || 0) > 0) continue
+
+    await dbPool.query(
+      `DELETE FROM ai_action_proposals WHERE session_id = ? AND NOT ${PROTECTED_PROPOSAL_SQL} LIMIT ?`,
+      [row.id, proposalBatchSize],
+    )
+    const [[propLeft]] = await dbPool.query('SELECT COUNT(*) AS cnt FROM ai_action_proposals WHERE session_id = ?', [row.id])
+    if (Number(propLeft?.cnt || 0) > 0) continue
+
+    const [delRes] = await dbPool.query(
+      `DELETE FROM ai_sessions
+        WHERE id = ?
+          AND deleted_at IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM ai_session_messages WHERE session_id = ?)
+          AND NOT EXISTS (SELECT 1 FROM ai_action_proposals WHERE session_id = ?)
+        LIMIT 1`,
+      [row.id, row.id, row.id],
+    )
+    deletedSessions += Number(delRes?.affectedRows || 0)
+  }
+  return { scanned: (staleSessions || []).length, deletedSessions, skippedProtected }
+}
+
 function startScheduler() {
   const { runFulfillmentSync } = require('./modules/fulfillment/fulfillment.worker')
   startWorker('order-fulfillment', runFulfillmentSync, 30 * 1000)
@@ -117,6 +195,29 @@ function startScheduler() {
     }
   }, num('PDA_ANOMALY_LOG_CLEAN_INTERVAL_MS', 24 * 60 * 60 * 1000))
 
+  // 小满 2.0 审计日志与过期提案/已软删会话低 IO 留存清理（迁移 310）：
+  // 遵循生产云盘低 IO 约束，全部小批轮转，避免单次大删除阻塞业务写入。
+  startWorker('ai-agent-retention-cleanup', async () => {
+    try {
+      // 1) 超期未确认提案自动标记为 expired（每次最多 200 条）
+      await pool.query(
+        "UPDATE ai_action_proposals SET status = 'expired' WHERE status = 'pending_confirm' AND expires_at < NOW() LIMIT 200",
+      )
+      // 2) 工具审计日志默认保留 90 天，分批删除
+      const auditTtlDays = num('AI_AUDIT_LOG_TTL_DAYS', 90)
+      await cleanupRetentionRows(limit => pool.query(
+        'DELETE FROM ai_tool_audit_logs WHERE created_at < DATE_SUB(NOW(), INTERVAL ? DAY) ORDER BY id LIMIT ?',
+        [auditTtlDays, limit],
+      ))
+      // 3) 软删超过 30 天的会话，先小批清理其消息与可清理提案，待子记录全部清零后再删父会话（F16）
+      const deletedSessionTtlDays = num('AI_DELETED_SESSION_TTL_DAYS', 30)
+      await cleanupStaleDeletedAiSessions(pool, { ttlDays: deletedSessionTtlDays })
+    } catch (err) {
+      if (err?.code === 'ER_NO_SUCH_TABLE') return
+      throw err
+    }
+  }, num('AI_AGENT_RETENTION_INTERVAL_MS', RETENTION_INTERVAL_MS), { initialDelayMs: 150_000 })
+
   // 电子面单（文档 06）：取号 worker + 轨迹 worker，均在事务外做 HTTP。
   // 可用 LOGISTICS_WORKER_ENABLED=0 关闭（如无快递平台对接的部署）。
   if (bool('LOGISTICS_WORKER_ENABLED', true)) {
@@ -179,4 +280,4 @@ function startScheduler() {
   logger.info('[scheduler] 库存缓存漂移巡检 worker 已启动（30 分钟扫描，DINGTALK_ALERT_WEBHOOK 未配置则静默）', {}, 'Scheduler')
 }
 
-module.exports = { startScheduler }
+module.exports = { startScheduler, cleanupStaleDeletedAiSessions }

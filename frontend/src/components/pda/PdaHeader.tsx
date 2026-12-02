@@ -45,8 +45,8 @@ export default function PdaHeader({
     <header className="sticky top-0 z-10 border-b border-border bg-card text-card-foreground" style={{ minHeight: 56 }}>
       <div className="max-w-md mx-auto px-4 py-2 flex items-center" style={{ minHeight: 56 }}>
 
-        {/* 左：返回按钮（固定宽度保证标题居中） */}
-        <div className="w-20 shrink-0">
+        {/* 左：返回按钮（最小宽度保证标题尽量居中且不截断文案） */}
+        <div className="min-w-[4.5rem] shrink-0">
           {onBack && (
             <button
               onClick={onBack}
@@ -65,8 +65,8 @@ export default function PdaHeader({
           )}
         </div>
 
-        {/* 右：插槽（固定宽度，右对齐） */}
-        <div className="w-20 shrink-0 flex justify-end">
+        {/* 右：插槽（最小宽度，右对齐） */}
+        <div className="min-w-[4.5rem] shrink-0 flex justify-end">
           {right}
         </div>
 
@@ -98,5 +98,5 @@ export default function PdaHeader({
 
 /** 刷新按钮快捷帮助器（常用 right 插槽） */
 export function PdaRefreshButton({ onRefresh }: { onRefresh: () => void }) {
-  return <Button variant="outline" size="lg" className="px-3 min-h-11 min-w-11 px-2" onClick={onRefresh}>刷新</Button>
+  return <Button variant="outline" size="lg" className="min-h-11 min-w-11 px-3" onClick={onRefresh}>刷新</Button>
 }

@@ -5,7 +5,7 @@ import { useQuery } from '@tanstack/react-query'
 import PdaHeader from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
-import PdaScanner from '@/components/pda/PdaScanner'
+import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
 import PdaFlash from '@/components/pda/PdaFlash'
 import { PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
@@ -23,14 +23,22 @@ export default function PdaSaleReturnReceivePage() {
   return <SaleReturnReceive key={id} taskId={Number(id)} />
 }
 
+function parseQtyDraft(raw: string): number {
+  const trimmed = raw.trim()
+  if (!trimmed) return 0
+  const n = Number(trimmed)
+  return Number.isFinite(n) ? n : Number.NaN
+}
+
 function SaleReturnReceive({ taskId }: { taskId: number }) {
   const nav = useNavigate()
-  const { flash, ok, err } = usePdaFeedback()
+  const { flash, ok, err, warn } = usePdaFeedback()
   const [productId, setProductId] = useState<number | null>(null)
   // 「只能整数」的商品把收货/质检数量框的 step 切成 1（迁移 254）
   const allowDecimalOf = useProductQtyPolicies([productId])
-  const [boxes, setBoxes] = useState<number[]>([0])
-  const [rejectedQty, setRejectedQty] = useState(0)
+  // 数量框存原始输入字符串，避免输入 "0." 或 "1.05" 时被 Number() 截断丢失小数点
+  const [boxes, setBoxes] = useState<string[]>([''])
+  const [rejectedQty, setRejectedQty] = useState('')
   const [draftPhase, setDraftPhase] = useState<'qty' | 'check' | null>(null)
   const [labelReceipt, setLabelReceipt] = useState<Partial<ReturnTaskActionResult> | null>(null)
 
@@ -58,12 +66,13 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
   const remaining = selectedProduct ? roundQuantity(selectedProduct.totalExpected - selectedProduct.totalReceived) : 0
   const onConfirmed = useCallback((receipt: Partial<ReturnTaskActionResult>) => {
     setLabelReceipt(receipt)
+    ok('已提交并记录结果')
     void refetch()
     setProductId(null)
-    setBoxes([0])
-    setRejectedQty(0)
+    setBoxes([''])
+    setRejectedQty('')
     setDraftPhase(null)
-  }, [refetch])
+  }, [refetch, ok])
   const receiveAction = useCriticalPdaAction<Partial<ReturnTaskActionResult>>({
     action: `return.receive.${taskId}`,
     requestAction: 'return.receive',
@@ -83,13 +92,13 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
   const selectProduct = useCallback((id: number) => {
     if (locked || !taskPhase) return
     setProductId(id)
-    setBoxes([0])
-    setRejectedQty(0)
+    setBoxes([''])
+    setRejectedQty('')
     setDraftPhase(taskPhase)
   }, [locked, taskPhase])
-  const handleScan = useCallback((raw: string) => {
+  const handleScan = useCallback((raw: string): PdaScanOutcome => {
     const trimmed = raw.trim()
-    if (!trimmed || locked || !taskPhase) return
+    if (!trimmed || locked || !taskPhase) return 'ignored'
     const parsed = parseBarcode(trimmed)
     // 现场标签上印的通常是商品编码（SKU0001），而 ERP 早已不再维护商品条码
     //（见 docs/pda-receive-remove-scan-2026-09-14.md）。此前这里只接受 P<id>/PRD<id>，
@@ -101,10 +110,11 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
       || (/^\d+$/.test(trimmed) ? productList.find(p => p.productId === Number(trimmed)) : undefined)
     if (!product) {
       err('这件货不在本退货单，请核对条码或点选商品')
-      return
+      return 'rejected'
     }
     ok(`${product.productName} ${product.productCode}`)
     selectProduct(product.productId)
+    return 'accepted'
   }, [productList, err, ok, locked, selectProduct, taskPhase])
 
   const notices = actions.map((action, index) => {
@@ -135,15 +145,22 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
     </div>
   )
 
-  const totalQty = roundQuantity(boxes.reduce((sum, qty) => sum + qty, 0))
+  const parsedBoxes = boxes.map(parseQtyDraft)
+  const allBoxesValid = parsedBoxes.every(q => Number.isFinite(q))
+  const totalQty = allBoxesValid ? roundQuantity(parsedBoxes.reduce((sum, qty) => sum + qty, 0)) : 0
+  const passedQtyNum = parseQtyDraft(boxes[0] ?? '')
+  const rejectedQtyNum = parseQtyDraft(rejectedQty)
+  const allowDecimal = allowDecimalOf(productId)
 
-  const canReceive = boxes.every(qty => Number.isFinite(qty) && qty > 0) && totalQty <= remaining
-  const canCheck = selectedProduct && boxes[0] >= 0 && rejectedQty >= 0 && boxes[0] + rejectedQty > 0 &&
-    roundQuantity(boxes[0] + rejectedQty) <= roundQuantity(selectedProduct.totalReceived - selectedProduct.totalChecked)
+  const canReceive = parsedBoxes.length > 0 && parsedBoxes.every(qty => Number.isFinite(qty) && qty > 0) && totalQty <= remaining
+  const canCheck = Boolean(selectedProduct)
+    && Number.isFinite(passedQtyNum) && Number.isFinite(rejectedQtyNum)
+    && passedQtyNum >= 0 && rejectedQtyNum >= 0 && passedQtyNum + rejectedQtyNum > 0
+    && roundQuantity(passedQtyNum + rejectedQtyNum) <= roundQuantity(selectedProduct!.totalReceived - selectedProduct!.totalChecked)
 
   async function doReceive() {
     if (!selectedProduct || step !== 'qty' || locked || !canReceive) return
-    const body = { productId: selectedProduct.productId, packages: boxes.map(qty => ({ qty })) }
+    const body = { productId: selectedProduct.productId, packages: parsedBoxes.map(qty => ({ qty: roundQuantity(qty) })) }
     try {
       await receiveAction.run(
         (requestKey, config) => receiveReturnApi(taskId, body, requestKey, config),
@@ -154,7 +171,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
 
   async function doCheck() {
     if (!selectedProduct || step !== 'check' || locked || !canCheck) return
-    const body = { productId: selectedProduct.productId, passedQty: boxes[0], rejectedQty }
+    const body = { productId: selectedProduct.productId, passedQty: roundQuantity(passedQtyNum), rejectedQty: roundQuantity(rejectedQtyNum) }
     try {
       await checkAction.run(
         (requestKey, config) => checkReturnApi(taskId, body, requestKey, config),
@@ -163,32 +180,61 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
     } catch (error) { err(error instanceof Error ? error.message : '退货质检失败，请重试') }
   }
 
+  const handleBack = () => {
+    if (step !== 'select') {
+      if (actions.some(a => a.phase === 'submitting' || a.confirming || Boolean(a.pendingRecord))) {
+        warn('当前提交处理中或结果待确认，暂不能切换商品')
+        return
+      }
+      setProductId(null)
+      setBoxes([''])
+      setRejectedQty('')
+      setDraftPhase(null)
+      return
+    }
+    nav('/pda/sale-return')
+  }
+
   return (
     <div className="flex min-h-screen flex-col bg-background">
-      <PdaHeader title={task.status <= 2 ? '退货收货' : '退货质检'} subtitle={task.taskNo} onBack={() => nav('/pda/sale-return')} />
+      <PdaHeader
+        title={task.status <= 2 ? '退货收货' : '退货质检'}
+        subtitle={task.taskNo}
+        backLabel={step !== 'select' ? '← 重选商品' : '← 返回'}
+        onBack={handleBack}
+      />
       <PdaFlash flash={flash} />
 
       <div className="flex-1 overflow-y-auto px-4 py-4 max-w-md mx-auto w-full space-y-3">
         <ReturnLabelReceiptView receipt={labelReceipt} />
         {notices}
         {/* 产品列表 */}
-        {step === 'select' && productList.map(p => (
-          <PdaCard key={p.productId} className="w-full" active={p.totalExpected > p.totalReceived} onClick={locked ? undefined : () => selectProduct(p.productId)}>
-            <div className="flex justify-between items-center">
-              <div className="min-w-0 flex-1 text-left">
-                <PdaProductIdentity code={p.productCode} name={p.productName} view="overview" />
+        {step === 'select' && productList.map(p => {
+          const isCheckPhase = taskPhase === 'check'
+          const targetTotal = isCheckPhase ? p.totalReceived : p.totalExpected
+          const doneTotal = isCheckPhase ? p.totalChecked : p.totalReceived
+          const pendingLine = targetTotal > doneTotal
+          const pct = targetTotal > 0 ? Math.min(100, (doneTotal / targetTotal) * 100) : 0
+          return (
+            <PdaCard key={p.productId} className="w-full" active={pendingLine} onClick={locked ? undefined : () => selectProduct(p.productId)}>
+              <div className="flex justify-between items-center">
+                <div className="min-w-0 flex-1 text-left">
+                  <PdaProductIdentity code={p.productCode} name={p.productName} view="overview" />
+                </div>
+                <div className="shrink-0 ml-2 text-right text-sm text-muted-foreground">
+                  {isCheckPhase
+                    ? `已收 ${p.totalReceived} / 已质检 ${p.totalChecked}`
+                    : `应退 ${p.totalExpected} / 已收 ${p.totalReceived}`}
+                </div>
               </div>
-              <div className="shrink-0 ml-2 text-right text-sm text-muted-foreground">
-                应退 {p.totalExpected} / 已收 {p.totalReceived}
-              </div>
-            </div>
-            {p.totalExpected > p.totalReceived && (
-              <div className="mt-2 h-1.5 bg-muted rounded-full overflow-hidden">
-                <div className="h-full bg-info/100 rounded-full" style={{ width: `${(p.totalReceived / p.totalExpected) * 100}%` }} />
-              </div>
-            )}
-          </PdaCard>
-        ))}
+              {pendingLine && (
+                <div className="mt-2 h-1.5 bg-muted rounded-full overflow-hidden">
+                  <div className="h-full bg-info/100 rounded-full" style={{ width: `${pct}%` }} />
+                </div>
+              )}
+            </PdaCard>
+          )
+        })}
 
         {/* 数量录入 */}
         {step === 'qty' && selectedProduct && (
@@ -198,15 +244,15 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
             {boxes.map((qty, i) => (
               <div key={i} className="flex items-center gap-2 mb-2">
                 <span className="text-sm w-10">箱{i + 1}</span>
-                <Input aria-label={`箱${i + 1}数量`} data-scanner-manual="true" disabled={locked} quantity type="number" min={0} step={qtyStep(allowDecimalOf(productId))} value={qty || ''} className="min-h-11 text-lg"
+                <Input aria-label={`箱${i + 1}数量`} data-scanner-manual="true" disabled={locked} quantity type="number" inputMode={allowDecimal ? 'decimal' : 'numeric'} min={0} step={qtyStep(allowDecimal)} value={qty} className="min-h-11 text-lg"
                   onChange={e => {
                     const next = [...boxes]
-                    next[i] = Number(e.target.value) || 0
+                    next[i] = e.target.value
                     setBoxes(next)
                   }}
                 />
                 {i === boxes.length - 1 && (
-                  <Button className="px-3" variant="outline" size="lg" disabled={locked} aria-label="添加一箱" onClick={() => setBoxes([...boxes, 0])}>+</Button>
+                  <Button className="px-3" variant="outline" size="lg" disabled={locked} aria-label="添加一箱" onClick={() => setBoxes([...boxes, ''])}>+</Button>
                 )}
                 {boxes.length > 1 && (
                   <Button className="px-3" variant="outline" size="lg" disabled={locked} aria-label={`删除箱${i + 1}`} onClick={() => setBoxes(boxes.filter((_, j) => j !== i))}>-</Button>
@@ -221,42 +267,48 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
         {step === 'check' && selectedProduct && (
           <PdaCard>
             <div className="mb-3"><PdaProductIdentity code={selectedProduct.productCode} name={selectedProduct.productName} view="detail" /></div>
-            <div className="text-sm text-muted-foreground mb-3">已收货：{selectedProduct.totalReceived} {selectedProduct.unit}</div>
+            <div className="text-sm text-muted-foreground mb-3">
+              已收货：{selectedProduct.totalReceived} {selectedProduct.unit} · 待质检：{roundQuantity(selectedProduct.totalReceived - selectedProduct.totalChecked)} {selectedProduct.unit}
+            </div>
             <div className="mb-3">
               <span className="text-sm">质检通过数量：</span>
-              <Input aria-label="质检通过数量" data-scanner-manual="true" disabled={locked} quantity type="number" min={0} step={qtyStep(allowDecimalOf(productId))} value={boxes[0] || ''} className="min-h-11 text-lg mt-1"
-                onChange={e => setBoxes([Number(e.target.value) || 0])}
+              <Input aria-label="质检通过数量" data-scanner-manual="true" disabled={locked} quantity type="number" inputMode={allowDecimal ? 'decimal' : 'numeric'} min={0} step={qtyStep(allowDecimal)} value={boxes[0] ?? ''} className="min-h-11 text-lg mt-1"
+                onChange={e => setBoxes([e.target.value])}
               />
             </div>
             <div className="mb-1">
               <span className="text-sm text-destructive-ink">不合格数量：</span>
-              <Input aria-label="不合格数量" data-scanner-manual="true" disabled={locked} quantity type="number" min={0} step={qtyStep(allowDecimalOf(productId))} value={rejectedQty || ''} className="min-h-11 text-lg mt-1"
-                onChange={e => setRejectedQty(Number(e.target.value) || 0)}
+              <Input aria-label="不合格数量" data-scanner-manual="true" disabled={locked} quantity type="number" inputMode={allowDecimal ? 'decimal' : 'numeric'} min={0} step={qtyStep(allowDecimal)} value={rejectedQty} className="min-h-11 text-lg mt-1"
+                onChange={e => setRejectedQty(e.target.value)}
               />
             </div>
           </PdaCard>
         )}
       </div>
 
-      <PdaBottomBar>
-        {step === 'select' && (
-          <PdaScanner onScan={handleScan} disabled={locked} placeholder="扫描商品条码…" />
-        )}
-        {step === 'qty' && selectedProduct && totalQty > 0 && (
-          <Button size="lg" className="px-3 w-full h-12 text-lg" disabled={locked || !canReceive}
-            onClick={() => void doReceive()}
-          >
-            {`确认收货 ${totalQty} ${selectedProduct.unit}`}
-          </Button>
-        )}
-        {step === 'check' && selectedProduct && (Number(boxes[0]) > 0 || rejectedQty > 0) && (
-          <Button size="lg" className="px-3 w-full h-12 text-lg" disabled={locked || !canCheck}
-            onClick={() => void doCheck()}
-          >
-            确认质检：合格 {Number(boxes[0]) || 0}{rejectedQty > 0 ? `，不合格 ${rejectedQty}` : ''} {selectedProduct.unit}
-          </Button>
-        )}
-      </PdaBottomBar>
+      {(step === 'select'
+        || (step === 'qty' && selectedProduct && totalQty > 0)
+        || (step === 'check' && selectedProduct && ((Number.isFinite(passedQtyNum) && passedQtyNum > 0) || (Number.isFinite(rejectedQtyNum) && rejectedQtyNum > 0)))) && (
+        <PdaBottomBar>
+          {step === 'select' && (
+            <PdaScanner onScan={handleScan} disabled={locked} placeholder="扫描商品条码…" />
+          )}
+          {step === 'qty' && selectedProduct && totalQty > 0 && (
+            <Button size="lg" className="px-3 w-full h-12 text-lg" disabled={locked || !canReceive}
+              onClick={() => void doReceive()}
+            >
+              {`确认收货 ${totalQty} ${selectedProduct.unit}`}
+            </Button>
+          )}
+          {step === 'check' && selectedProduct && ((Number.isFinite(passedQtyNum) && passedQtyNum > 0) || (Number.isFinite(rejectedQtyNum) && rejectedQtyNum > 0)) && (
+            <Button size="lg" className="px-3 w-full h-12 text-lg" disabled={locked || !canCheck}
+              onClick={() => void doCheck()}
+            >
+              确认质检：合格 {Number.isFinite(passedQtyNum) ? roundQuantity(passedQtyNum) : 0}{Number.isFinite(rejectedQtyNum) && rejectedQtyNum > 0 ? `，不合格 ${roundQuantity(rejectedQtyNum)}` : ''} {selectedProduct.unit}
+            </Button>
+          )}
+        </PdaBottomBar>
+      )}
 
     </div>
   )

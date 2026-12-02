@@ -9,7 +9,7 @@ const { generateDailyCode, generateMasterCode } = require('../../utils/codeGener
 const { assertStatusAction } = require('../../constants/documentStatusRules')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
 const { assertNotSelfApproval, canSelfApprove } = require('../../utils/selfApprove')
-const { beginResourceOperationRequest, completeOperationRequest, stableStringify } = require('../../utils/operationRequest')
+const { beginCreationOperationRequest, beginResourceOperationRequest, completeOperationRequest, stableStringify } = require('../../utils/operationRequest')
 const { assertFinancePeriodOpen, tryRecordBackfillApplication } = require('../accounting/finance-period.guard')
 const accountSvc = require('./finance-accounts.service')
 
@@ -97,12 +97,26 @@ async function replaceItems(conn, claimId, items) {
   return refreshTotal(conn, claimId)
 }
 
-async function create({ title, items = [], remark }, operator) {
+async function create({ title, items = [], remark }, operator, requestKey = null) {
   if (!items.length) throw new AppError('请至少填写一条费用明细', 400)
   const normalizedItems = normalizeClaimItems(items)
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
+    const requestState = await beginCreationOperationRequest(conn, {
+      requestKey,
+      action: 'finance.expense.create',
+      userId: operator?.operatorId ?? null,
+      payload: {
+        title: title || null,
+        remark: remark || null,
+        items: normalizedItems,
+      },
+    })
+    if (requestState.replay) {
+      await conn.rollback()
+      return requestState.responseData
+    }
     const claimNo = await generateDailyCode(conn, 'EX', 'expense_claims', 'claim_no')
     const [r] = await conn.query(
       `INSERT INTO expense_claims (claim_no,title,applicant_id,applicant_name,status,remark)
@@ -110,8 +124,15 @@ async function create({ title, items = [], remark }, operator) {
       [claimNo, title || null, operator.operatorId, operator.operatorName, remark || null],
     )
     const total = await replaceItems(conn, r.insertId, normalizedItems)
+    const result = { id: r.insertId, claimNo, totalAmount: total }
+    await completeOperationRequest(conn, requestState, {
+      data: result,
+      message: '报销单已创建',
+      resourceType: 'expense_claim',
+      resourceId: r.insertId,
+    })
     await conn.commit()
-    return { id: r.insertId, claimNo, totalAmount: total }
+    return result
   } catch (error) {
     await conn.rollback()
     throw error

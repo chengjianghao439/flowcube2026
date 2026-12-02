@@ -1,7 +1,7 @@
 {
   "name": "flowcube-desktop",
   "private": true,
-  "version": "0.15.2",
+  "version": "0.15.3",
   "description": "极序 Flow 桌面客户端（Electron）",
   "main": "main.js",
   "engines": {
@@ -27,7 +27,9 @@
     "undici": "7.30.1"
   },
   "overrides": {
-    "@electron/get": "5.1.0"
+    "@electron/get": "5.1.0",
+    "cross-spawn": "^7.1.2",
+    "tar": "^8.0.5"
   },
   "build": {
     "appId": "com.flowcube.erp",

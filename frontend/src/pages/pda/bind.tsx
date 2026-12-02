@@ -8,14 +8,15 @@
  * 绑定后这台机器的每次作业都会带上设备身份：绑了仓库的设备扫别仓的单据会被直接拒绝，
  * 机器丢了也能在 ERP 里一键停用、立即吊销它手上的票据。
  */
-import { useState, useId, useRef } from 'react'
+import { useState, useId, useRef, useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Camera } from 'lucide-react'
 import PdaHeader from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
 import PdaFlash from '@/components/pda/PdaFlash'
-import PdaScanner from '@/components/pda/PdaScanner'
+import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
+import PdaDialog from '@/components/pda/PdaDialog'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
@@ -38,6 +39,15 @@ import { ensureDeviceSession } from '@/api/pda-session'
  * 悬浮 UI 只负责引导文案与取消按钮。
  */
 function CameraOverlay({ onCancel, scanning }: { onCancel: () => void; scanning: boolean }) {
+  useEffect(() => {
+    const onHardwareBack = (event: Event) => {
+      event.preventDefault()
+      onCancel()
+    }
+    window.addEventListener('pda:hardware-back', onHardwareBack)
+    return () => window.removeEventListener('pda:hardware-back', onHardwareBack)
+  }, [onCancel])
+
   return (
     <div className="fixed inset-0 z-[60] flex flex-col items-center justify-end pb-[16vh] pointer-events-none">
       <div className="pointer-events-auto rounded-2xl border border-border bg-black/60 px-5 py-3 text-center text-white backdrop-blur-sm">
@@ -56,7 +66,7 @@ function CameraOverlay({ onCancel, scanning }: { onCancel: () => void; scanning:
       <button
         type="button"
         onClick={onCancel}
-        className="pointer-events-auto mt-4 rounded-[10px] bg-background/90 px-8 py-2 text-sm font-medium text-foreground shadow-lg motion-safe:active:scale-95"
+        className="pointer-events-auto mt-4 min-h-11 rounded-[10px] bg-background/90 px-8 py-2.5 text-sm font-medium text-foreground shadow-lg motion-safe:active:scale-95"
       >
         取消
       </button>
@@ -74,11 +84,12 @@ export default function PdaBindPage() {
   const [manual, setManual] = useState({ code: '', secret: '' })
   const [manualOpen, setManualOpen] = useState(false)
   const [binding, setBinding] = useState(false)
+  const [unbindConfirmOpen, setUnbindConfirmOpen] = useState(false)
 
   const bindingInProgress = useRef(false)
 
-  async function bind(deviceCode: string, deviceSecret: string) {
-    if (bindingInProgress.current) return
+  async function bind(deviceCode: string, deviceSecret: string): Promise<boolean> {
+    if (bindingInProgress.current) return false
     bindingInProgress.current = true
     setBinding(true)
     const saving = saveDeviceCredential(deviceCode, deviceSecret)
@@ -87,7 +98,7 @@ export default function PdaBindPage() {
     setSession(null)
     try {
       await saving
-      if (generation !== getDeviceBindingGeneration()) return
+      if (generation !== getDeviceBindingGeneration()) return false
       const created = await ensureDeviceSession()
       const currentCredential = getDeviceCredential()
       setCredential(currentCredential)
@@ -98,25 +109,27 @@ export default function PdaBindPage() {
         } else {
           err('绑定失败：设备码或密钥无效，也可能该设备已被停用，请让管理员确认后重新生成二维码')
         }
-        return
+        return false
       }
       // 已使用的设备密钥无需继续显示。
       setManual({ code: '', secret: '' })
       setManualOpen(false)
       ok('设备绑定成功')
+      return true
     } finally {
       bindingInProgress.current = false
       setBinding(false)
     }
   }
 
-  function handleScan(raw: string) {
+  async function handleScan(raw: string): Promise<PdaScanOutcome> {
     const parsed = parseBindingPayload(raw)
     if (!parsed) {
       err('这不是设备绑定二维码，请在 ERP「系统 → PDA 设备」里登记设备后扫那个码')
-      return
+      return 'rejected'
     }
-    void bind(parsed.deviceCode, parsed.deviceSecret)
+    const success = await bind(parsed.deviceCode, parsed.deviceSecret)
+    return success ? 'accepted' : 'rejected'
   }
 
   async function handleCameraScan() {
@@ -124,9 +137,9 @@ export default function PdaBindPage() {
       raw => {
         // 相机取景在原生层，一个扫码结果回调即完成本次绑定；关闭取景后 toast 提示
         close()
-        handleScan(raw)
+        void handleScan(raw)
       },
-      () => err('无法打开相机，本机可能没有摄像头或相机被其他应用占用'),
+      reason => err(reason || '无法打开相机，请检查系统相机权限或确认相机未被其他应用占用'),
     )
   }
 
@@ -180,7 +193,7 @@ export default function PdaBindPage() {
                 <SoftStatusLabel label={session ? '有效' : '需重新登录以获取'} tone={session ? 'success' : 'danger'} />
               </div>
             </div>
-            <Button size="lg" variant="outline" className="px-3 w-full" onClick={handleUnbind} disabled={binding}>解除绑定</Button>
+            <Button size="lg" variant="outline" className="px-3 w-full text-destructive-ink" onClick={() => setUnbindConfirmOpen(true)} disabled={binding}>解除绑定</Button>
           </PdaCard>
         ) : (
           <PdaCard className="space-y-2">
@@ -232,7 +245,7 @@ export default function PdaBindPage() {
       <PdaBottomBar>
         <div className="flex items-stretch gap-2">
           <div className="flex-1">
-            <PdaScanner onScan={handleScan} placeholder="扫描绑定二维码" manualEntryLabel="输入二维码内容" disabled={binding} />
+            <PdaScanner onScan={handleScan} placeholder="扫描绑定二维码" manualEntryLabel="输入二维码内容" busy={binding} disabled={binding} />
           </div>
           {Capacitor.isNativePlatform() && (
             <button
@@ -248,6 +261,37 @@ export default function PdaBindPage() {
           )}
         </div>
       </PdaBottomBar>
+
+      {unbindConfirmOpen && (
+        <PdaDialog
+          title="确认解除设备绑定"
+          description="解除后这台 PDA 将无法执行任何作业，需要重新扫描管理员提供的设备绑定二维码。"
+          onDismiss={() => setUnbindConfirmOpen(false)}
+          footer={
+            <div className="flex gap-2">
+              <Button variant="outline" size="lg" className="min-h-11 flex-1" onClick={() => setUnbindConfirmOpen(false)}>
+                取消
+              </Button>
+              <Button
+                variant="destructive"
+                size="lg"
+                className="min-h-11 flex-1"
+                disabled={binding}
+                onClick={() => {
+                  setUnbindConfirmOpen(false)
+                  void handleUnbind()
+                }}
+              >
+                确认解除
+              </Button>
+            </div>
+          }
+        >
+          <p className="text-sm text-foreground">
+            当前设备码：<span className="font-mono font-semibold">{credential?.deviceCode ?? '—'}</span>
+          </p>
+        </PdaDialog>
+      )}
     </div>
   )
 }

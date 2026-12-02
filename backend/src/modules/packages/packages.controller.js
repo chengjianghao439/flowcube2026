@@ -2,11 +2,21 @@ const svc = require('./packages.service')
 const { successResponse } = require('../../utils/response')
 const { extractRequestKey } = require('../../utils/requestKey')
 
+const effectiveScopeOf = (req) => {
+  const userScope = req.user?.warehouseIds ?? null
+  const pdaWh = req.pda?.warehouseId ?? null
+  if (pdaWh == null) return userScope
+  const id = Number(pdaWh)
+  if (!Number.isFinite(id) || id <= 0) return []
+  if (Array.isArray(userScope)) return userScope.map(Number).includes(id) ? [id] : []
+  return [id]
+}
+
 async function list(req, res, next) {
   try {
     const taskId = +req.query.taskId
     if (!taskId) return res.status(400).json({ success: false, message: '缺少 taskId', data: null })
-    const result = await svc.listByTask(taskId, req.user?.warehouseIds ?? null)
+    const result = await svc.listByTask(taskId, effectiveScopeOf(req))
     return successResponse(res, result, '查询成功')
   } catch (e) { next(e) }
 }
@@ -101,7 +111,7 @@ async function printLabel(req, res, next) {
 
 async function getByBarcode(req, res, next) {
   try {
-    const result = await svc.getByBarcode(req.params.barcode, req.user?.warehouseIds ?? null)
+    const result = await svc.getByBarcode(req.params.barcode, effectiveScopeOf(req))
     return successResponse(res, result, '查询成功')
   } catch (e) { next(e) }
 }

@@ -4,9 +4,9 @@ import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
  * PDA 出库确认  /pda/ship
  * 扫物流码或箱码 → 查询任务 → 确认本任务出库
  */
-import { useState, useCallback } from 'react'
-import { Truck, CircleCheck, Package } from 'lucide-react'
-import { useNavigate } from 'react-router-dom'
+import { useState, useCallback, useEffect } from 'react'
+import { Truck, CircleCheck, Package, Ban } from 'lucide-react'
+import { useNavigate, useParams } from 'react-router-dom'
 import { useMutation, useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
 import { parseBarcode } from '@/utils/barcode'
 import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
@@ -15,10 +15,10 @@ import PdaCard from '@/components/pda/PdaCard'
 import PdaSection from '@/components/pda/PdaSection'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
 import PdaFlash from '@/components/pda/PdaFlash'
-import { PdaLoading } from '@/components/pda/PdaEmptyState'
+import { PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { Button } from '@/components/ui/button'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
-import { getPackageByBarcodeApi } from '@/api/packages'
+import { getPackageByBarcodeApi, getPackagesApi } from '@/api/packages'
 import { getTaskByIdApi, shipTaskApi, getReturnOutPendingApi } from '@/api/warehouse-tasks'
 import { WT_STATUS, WT_STATUS_NAME, WT_STATUS_TONE } from '@/constants/warehouseTaskStatus'
 import type { PackageShipInfo } from '@/api/packages'
@@ -62,12 +62,33 @@ function shipBlockedMessage(data: PackageShipInfo) {
 
 export default function PdaShipPage() {
   const navigate = useNavigate()
+  const { id: routeIdParam } = useParams<{ id?: string }>()
+  const routeTaskId = routeIdParam && Number.isInteger(Number(routeIdParam)) && Number(routeIdParam) > 0 ? Number(routeIdParam) : 0
   const qc = useQueryClient()
   const { flash, ok, err, warn } = usePdaFeedback()
   const [info, setInfo]       = useState<PackageShipInfo | null>(null)
   const [loading, setLoading] = useState(false)
   const [doneTaskId, setDoneTaskId] = useState<number | null>(null)
   const [pendingScanKey, setPendingScanKey] = useState<string | null>(null)
+  const [scanResolution, setScanResolution] = useState<{ requestKey: string; outcome: 'accepted' | 'rejected' } | null>(null)
+
+  // 支持 /pda/ship/:id 路由深链：加载对应任务首个有效包裹展示核对，扫码或点确认出库
+  useEffect(() => {
+    if (!routeTaskId) return
+    let cancelled = false
+    setLoading(true)
+    void getPackagesApi(routeTaskId, { skipGlobalError: true })
+      .then(async (pkgs) => {
+        if (cancelled) return
+        const activePkg = pkgs.find(p => p.status !== 3) ?? pkgs[0]
+        if (!activePkg?.barcode) return
+        const shipInfo = await getPackageByBarcodeApi(activePkg.barcode)
+        if (!cancelled && shipInfo) setInfo(shipInfo)
+      })
+      .catch(() => { /* 无包裹（如退货出库）时保留默认列表与扫码入口 */ })
+      .finally(() => { if (!cancelled) setLoading(false) })
+    return () => { cancelled = true }
+  }, [routeTaskId])
   // 待出库的退货任务（采购退货 / 销售退货返货）：这两类跳过了打包，**没有包裹也没有物流箱码**，
   // 上面那条「扫箱码 → 反查包裹」的路径对它们无从下手。没有这个列表，货拣完了也出不了库，
   // 退货单就永远收不了口。列表常驻，扫到箱码时让位给单据详情。
@@ -90,8 +111,14 @@ export default function PdaShipPage() {
     action: `warehouse.ship.confirm`,
     requestAction: 'warehouse.ship',
     label: '出库确认',
-    onConfirmed: async data => {
+    onConfirmed: async (data, meta) => {
       setDoneTaskId(data?.taskId ?? null)
+      if (meta?.requestKey) {
+        setScanResolution({ requestKey: meta.requestKey, outcome: 'accepted' })
+      } else if (pendingScanKey) {
+        setScanResolution({ requestKey: pendingScanKey, outcome: 'accepted' })
+      }
+      setPendingScanKey(null)
       ok('出库成功！')
       await qc.invalidateQueries({ queryKey: ['return-out-pending'] })
     },
@@ -108,8 +135,8 @@ export default function PdaShipPage() {
 
   const shipMut = useMutation({
     mutationFn: async ({ taskId }: { taskId: number; fromList?: boolean }) => {
-      const result = await shipAction.run((requestKey) =>
-        shipTaskApi(taskId, requestKey).then((res) => res as { taskId: number }),
+      const result = await shipAction.run((requestKey, config) =>
+        (config ? shipTaskApi(taskId, requestKey, config) : shipTaskApi(taskId, requestKey)).then((res) => res as { taskId: number }),
         { taskId },
       )
       return result
@@ -139,6 +166,7 @@ export default function PdaShipPage() {
       return 'rejected'
     }
     setPendingScanKey(null)
+    setScanResolution(null)
     setLoading(true)
     try {
       const res  = await getPackageByBarcodeApi(raw)
@@ -182,7 +210,11 @@ export default function PdaShipPage() {
           if (status.status === 'failed') err(formatPdaErrorMessage(status.message, '出库失败，请确认任务状态或联系管理员'))
         })
       }}
-      onClear={() => shipAction.clearPending()}
+      onClear={() => {
+        if (pendingScanKey) setScanResolution({ requestKey: pendingScanKey, outcome: 'rejected' })
+        setPendingScanKey(null)
+        shipAction.clearPending()
+      }}
       onDismissError={() => shipAction.clearError()}
     />
   )
@@ -230,6 +262,10 @@ export default function PdaShipPage() {
           {recoveryNotice}
           {/* 扫码区移至底栏，此处保留加载状态 */}
           {loading && <div className="flex items-center justify-center gap-2 py-1"><PdaLoading size={16} /><span className="text-xs text-muted-foreground">查询中…</span></div>}
+
+          {!info && returnOutQuery.isError && (
+            <PdaQueryError onRetry={() => { void returnOutQuery.refetch() }} />
+          )}
 
           {/* 待出库的退货任务：没有包裹/物流箱码，只能从这里出库。扫到箱码后让位给单据详情。 */}
           {!info && returnOutTasks.length > 0 && (
@@ -311,7 +347,7 @@ export default function PdaShipPage() {
                         <div className="min-w-0">
                           <PdaProductIdentity code={item.productCode} name={item.productName} view="detail" />
                         </div>
-                        <p className="font-bold text-primary shrink-0 ml-3">{item.qty}<span className="text-xs font-normal text-muted-foreground ml-0.5">{item.unit}</span></p>
+                        <p className="font-bold text-primary shrink-0 ml-3">{formatQty(item.qty)}<span className="text-xs font-normal text-muted-foreground ml-0.5">{item.unit}</span></p>
                       </div>
                     ))
                 }
@@ -327,9 +363,13 @@ export default function PdaShipPage() {
                     }`}>
                       <div className="flex items-center gap-2">
                         <span className="flex items-center gap-1">
-                          {pkg.status === 2
+                          {warehouseStatus(info) === WT_STATUS.SHIPPED
                             ? <><CircleCheck className="h-4 w-4 text-success-ink" /><SoftStatusLabel label="已出库" tone="success" /></>
-                            : <><Package className="h-4 w-4 text-muted-foreground" /><SoftStatusLabel label="待出库" tone="draft" /></>}
+                            : pkg.status === 2
+                              ? <><CircleCheck className="h-4 w-4 text-primary" /><SoftStatusLabel label="已打包" tone="active" /></>
+                              : pkg.status === 3
+                                ? <><Ban className="h-4 w-4 text-muted-foreground" /><SoftStatusLabel label="已作废" tone="draft" /></>
+                                : <><Package className="h-4 w-4 text-muted-foreground" /><SoftStatusLabel label="打包中" tone="draft" /></>}
                         </span>
                         <p className="font-mono text-sm font-semibold text-foreground">{pkg.barcode}</p>
                         {pkg.barcode === info.barcode && <SoftStatusLabel label="当前" tone="active" />}
@@ -346,15 +386,35 @@ export default function PdaShipPage() {
 
       <PdaBottomBar>
         {info ? (
-          <PdaCard className="flex items-center justify-between">
-            <span className="text-sm text-muted-foreground">{info.taskNo} · {info.customerName}</span>
-            <span className="text-sm font-bold text-foreground">{totalBoxes} 箱</span>
+          <PdaCard className="flex items-center justify-between gap-2">
+            <span className="min-w-0 break-words text-sm text-muted-foreground">{info.taskNo} · {info.customerName}</span>
+            <div className="flex shrink-0 items-center gap-2">
+              <span className="text-sm font-bold text-foreground">{totalBoxes} 箱</span>
+              <button
+                type="button"
+                className="min-h-11 px-2 text-xs text-muted-foreground hover:text-foreground"
+                disabled={shipMut.isPending || shipAction.submitBlocked}
+                onClick={() => { setInfo(null); setDoneTaskId(null) }}
+              >
+                切换
+              </button>
+            </div>
           </PdaCard>
         ) : null}
+        {info && currentCanShip ? (
+          <Button
+            size="pda"
+            className="w-full"
+            disabled={loading || shipMut.isPending || shipAction.submitBlocked}
+            onClick={() => shipMut.mutate({ taskId: info.warehouseTaskId })}
+          >
+            {shipMut.isPending ? '出库中…' : '确认本任务出库'}
+          </Button>
+        ) : null}
         <p className="pb-1 text-xs text-muted-foreground">扫描有效条码将立即确认本任务出库</p>
-        <PdaScanner onScan={handleScan} placeholder="扫描物流码或箱码" disabled={loading || shipMut.isPending || shipAction.submitBlocked}
-          resolution={pendingScanKey && shipAction.phase === 'failed' ? { requestKey: pendingScanKey, outcome: 'rejected' } : null} />
-        {loading && <div className="flex items-center justify-center gap-2 py-1"><PdaLoading size={16} /><span className="text-xs text-muted-foreground">出库中…</span></div>}
+        <PdaScanner onScan={handleScan} placeholder="扫描物流码或箱码" busy={loading || shipMut.isPending} disabled={loading || shipMut.isPending || shipAction.submitBlocked}
+          resolution={scanResolution ?? (pendingScanKey && shipAction.phase === 'failed' ? { requestKey: pendingScanKey, outcome: 'rejected' } : null)} />
+        {shipMut.isPending && <div className="flex items-center justify-center gap-2 py-1"><PdaLoading size={16} /><span className="text-xs text-muted-foreground">出库中…</span></div>}
       </PdaBottomBar>
 
     </div>

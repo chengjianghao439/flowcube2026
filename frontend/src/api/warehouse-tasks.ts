@@ -168,12 +168,16 @@ export const assignSortingBinApi = (taskId: number, requestKey: string) =>
 export const startPickingApi = (id: number) =>
   client.put(`/warehouse-tasks/${id}/start-picking`, {}, { headers: { 'X-Client': 'pda' }, skipGlobalError: true })
 
-export const readyToShipApi = (id: number, requestKey?: string) =>
+export const readyToShipApi = (id: number, requestKey?: string, config?: AxiosRequestConfig) =>
   client.put<{ taskId: number; status?: TaskStatus }>(`/warehouse-tasks/${id}/ready`, {}, {
+    ...config,
     skipGlobalError: true,
-    headers: requestKey
-      ? withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' })
-      : { 'X-Client': 'pda' },
+    headers: {
+      ...config?.headers,
+      ...(requestKey
+        ? withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' })
+        : { 'X-Client': 'pda' }),
+    },
   })
 
 /** 分拣明细项：商品码路径给 `{ itemId, sortedQty }`；取货码路径给 `{ containerId, binCode }` */
@@ -181,33 +185,46 @@ export type SortDoneItem =
   | { itemId: number; sortedQty: number }
   | { containerId: number; binCode: string }
 
-export const sortDoneApi = (id: number, items?: SortDoneItem[], requestKey?: string) =>
+export const sortDoneApi = (id: number, items?: SortDoneItem[], requestKey?: string, config?: AxiosRequestConfig) =>
   client.put<{ allSorted: boolean; progress?: string; warning?: string | null }>(`/warehouse-tasks/${id}/sort-done`, { items: items ?? null }, {
+    ...config,
     skipGlobalError: true,
-    headers: requestKey
-      ? withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' })
-      : { 'X-Client': 'pda' },
+    headers: {
+      ...config?.headers,
+      ...(requestKey
+        ? withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' })
+        : { 'X-Client': 'pda' }),
+    },
   })
 
-export const packDoneApi = (id: number, requestKey?: string) =>
+export const packDoneApi = (id: number, requestKey?: string, config?: AxiosRequestConfig) =>
   client.put(`/warehouse-tasks/${id}/pack-done`, {}, {
+    ...config,
     skipGlobalError: true,
-    headers: requestKey
-      ? withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' })
-      : { 'X-Client': 'pda' },
+    headers: {
+      ...config?.headers,
+      ...(requestKey
+        ? withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' })
+        : { 'X-Client': 'pda' }),
+    },
   })
 
 export const shipTaskApi = (
   id: number,
   requestKey?: string,
+  config?: AxiosRequestConfig,
 ) =>
   client.put(`/warehouse-tasks/${id}/ship`,
     {},
     {
+      ...config,
       skipGlobalError: true,
-      headers: requestKey
-        ? withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' })
-        : { 'X-Client': 'pda' },
+      headers: {
+        ...config?.headers,
+        ...(requestKey
+          ? withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' })
+          : { 'X-Client': 'pda' }),
+      },
     })
 
 // ── 推荐拣货容器 ─────────────────────────────────────────────────────────────
@@ -241,15 +258,19 @@ export const getPickSuggestionsApi = (taskId: number) =>
 // ── 复核（须扫描容器，禁止手填明细）──────────────────────────────────────────
 
 /** 复核扫码：确认本任务拣货时扫过的容器 */
-export const submitCheckScanApi = (taskId: number, barcode: string, requestKey?: string) =>
+export const submitCheckScanApi = (taskId: number, barcode: string, requestKey?: string, config?: AxiosRequestConfig) =>
   client.post<{ id: number; allChecked: boolean; itemId: number; qty: number }>(
     '/scan-logs/check',
     { taskId, barcode },
     {
+      ...config,
       skipGlobalError: true,
-      headers: requestKey
-        ? withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' })
-        : { 'X-Client': 'pda' },
+      headers: {
+        ...config?.headers,
+        ...(requestKey
+          ? withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' })
+          : { 'X-Client': 'pda' }),
+      },
     },
   )
 

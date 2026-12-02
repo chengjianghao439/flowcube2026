@@ -3,6 +3,16 @@ const AppError = require('../../utils/AppError')
 const { extractRequestKey } = require('../../utils/requestKey')
 const { successResponse } = require('../../utils/response')
 
+const effectiveScopeOf = (req) => {
+  const userScope = req.user?.warehouseIds ?? null
+  const pdaWh = req.pda?.warehouseId ?? null
+  if (pdaWh == null) return userScope
+  const id = Number(pdaWh)
+  if (!Number.isFinite(id) || id <= 0) return []
+  if (Array.isArray(userScope)) return userScope.map(Number).includes(id) ? [id] : []
+  return [id]
+}
+
 async function list(req, res, next) {
   try {
     const { printerId, status, page, pageSize } = req.query
@@ -11,7 +21,7 @@ async function list(req, res, next) {
       status:    svc.parseListStatus(status),
       page,
       pageSize,
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      scopeWarehouseIds: effectiveScopeOf(req),
     })
     return successResponse(res, result)
   } catch(e) { next(e) }
@@ -19,7 +29,7 @@ async function list(req, res, next) {
 
 async function detail(req, res, next) {
   try {
-    return successResponse(res, await svc.findById(+req.params.id, req.user?.warehouseIds ?? null))
+    return successResponse(res, await svc.findById(+req.params.id, effectiveScopeOf(req)))
   } catch (e) {
     next(e)
   }
@@ -38,6 +48,7 @@ async function create(req, res, next) {
     const job = await svc.create({
       ...req.body,
       scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      pdaWarehouseId: req.pda?.warehouseId ?? null,
       createdBy: req.user?.userId ?? req.user?.id,
       rawRequest: {
         requestKey: req.headers ? extractRequestKey(req) : null,
@@ -61,7 +72,7 @@ async function claimClientJobs(req, res, next) {
 
 async function stats(req, res, next) {
   try {
-    return successResponse(res, await svc.getStatsCounts(req.user?.warehouseIds ?? null))
+    return successResponse(res, await svc.getStatsCounts(effectiveScopeOf(req)))
   } catch (e) {
     next(e)
   }
@@ -79,7 +90,7 @@ async function barcodeRecords(req, res, next) {
       pageSize,
       inboundTaskId: inboundTaskId ? Number(inboundTaskId) : null,
       inboundTaskItemId: inboundTaskItemId ? Number(inboundTaskItemId) : null,
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      scopeWarehouseIds: effectiveScopeOf(req),
     }))
   } catch (e) {
     next(e)
@@ -106,7 +117,7 @@ async function reprintBarcode(req, res, next) {
 
 async function printerHealth(req, res, next) {
   try {
-    return successResponse(res, await svc.listPrinterHealth(req.user?.warehouseIds ?? null))
+    return successResponse(res, await svc.listPrinterHealth(effectiveScopeOf(req)))
   } catch (e) {
     next(e)
   }

@@ -57,11 +57,16 @@ export const addPackageItemApi = (
   packageId: number,
   payload: AddPackageItemPayload,
   requestKey?: string,
+  config?: AxiosRequestConfig,
 ) =>
   client.post<PackageItem>(`/packages/${packageId}/add-item`, payload, {
-    headers: requestKey
-      ? withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' })
-      : { 'X-Client': 'pda' },
+    ...config,
+    headers: {
+      ...config?.headers,
+      ...(requestKey
+        ? withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' })
+        : { 'X-Client': 'pda' }),
+    },
     skipGlobalError: true,
   })
 
@@ -82,26 +87,35 @@ export const removePackageItemApi = (
   itemId: number,
   qty?: number,
   requestKey?: string,
+  config?: AxiosRequestConfig,
 ) =>
   client.post<RemovePackageItemResult>(
     `/packages/${packageId}/remove-item`,
     { itemId, qty },
     {
-      headers: requestKey
-        ? withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' })
-        : { 'X-Client': 'pda' },
+      ...config,
+      headers: {
+        ...config?.headers,
+        ...(requestKey
+          ? withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' })
+          : { 'X-Client': 'pda' }),
+      },
       skipGlobalError: true,
     },
   )
 
-export const voidPackageApi = (packageId: number, requestKey?: string) =>
+export const voidPackageApi = (packageId: number, requestKey?: string, config?: AxiosRequestConfig) =>
   client.post<{ id: number; warehouseTaskId: number; status: number; statusName: string }>(
     `/packages/${packageId}/void`,
     undefined,
     {
-      headers: requestKey
-        ? withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' })
-        : { 'X-Client': 'pda' },
+      ...config,
+      headers: {
+        ...config?.headers,
+        ...(requestKey
+          ? withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' })
+          : { 'X-Client': 'pda' }),
+      },
       skipGlobalError: true,
     },
   )
@@ -133,7 +147,7 @@ export interface PackagePrintJob {
   dispatchHint?: PackagePrintDispatchHint | null
 }
 
-export const finishPackageApi = (packageId: number, requestKey?: string) =>
+export const finishPackageApi = (packageId: number, requestKey?: string, config?: AxiosRequestConfig) =>
   client.put<{
     id: number
     status: number
@@ -146,18 +160,29 @@ export const finishPackageApi = (packageId: number, requestKey?: string) =>
   }>(
     `/packages/${packageId}/finish`,
     undefined,
-    { headers: requestKey ? withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' }) : { 'X-Client': 'pda' }, skipGlobalError: true },
+    {
+      ...config,
+      headers: {
+        ...config?.headers,
+        ...(requestKey ? withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' }) : { 'X-Client': 'pda' }),
+      },
+      skipGlobalError: true,
+    },
   )
 
-export const printPackageLabelApi = (packageId: number, requestKey?: string) =>
+export const printPackageLabelApi = (packageId: number, requestKey?: string, config?: AxiosRequestConfig) =>
   client.post<{
     queued: boolean
     job: PackagePrintJob | unknown
   }>(`/packages/${packageId}/print-label`, undefined, {
+    ...config,
     skipGlobalError: true,
-    headers: requestKey
-      ? withRequestKeyHeaders(requestKey, desktopLocalPrintRequestHeaders())
-      : desktopLocalPrintRequestHeaders(),
+    headers: {
+      ...config?.headers,
+      ...(requestKey
+        ? withRequestKeyHeaders(requestKey, desktopLocalPrintRequestHeaders())
+        : desktopLocalPrintRequestHeaders()),
+    },
   })
 
 export interface PackageShipInfo {

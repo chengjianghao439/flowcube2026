@@ -18,7 +18,15 @@ export default function PdaLoginPage() {
   }
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-background px-6 font-display">
+    <div
+      className="flex min-h-[100dvh] flex-col items-center justify-center bg-background font-display"
+      style={{
+        paddingTop: 'max(1.5rem, env(safe-area-inset-top))',
+        paddingBottom: 'max(1.5rem, env(safe-area-inset-bottom))',
+        paddingLeft: 'max(1.5rem, env(safe-area-inset-left))',
+        paddingRight: 'max(1.5rem, env(safe-area-inset-right))',
+      }}
+    >
 
       {/* Logo */}
       <div className="mb-8 flex flex-col items-center gap-2.5">

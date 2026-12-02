@@ -3,14 +3,16 @@ const AppError = require('../../utils/AppError')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
 const { isValidTransition, assertWarehouseTaskAction } = require('../../constants/warehouseTaskStatus')
 const { WT_EVENT, record: recordEvent } = require('./warehouse-task-events.service')
+const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { logSideEffectFailure, assertTaskCheckScanClosure, assertTaskScope } = require('./warehouse-tasks.helpers')
 
-async function checkDone(id, { scopeWarehouseIds = null, pdaWarehouseId = null } = {}) {
+async function checkDone(id, { requestKey = null, userId = null, scopeWarehouseIds = null, pdaWarehouseId = null } = {}) {
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    await checkDoneWithinTransaction(conn, id, { scopeWarehouseIds, pdaWarehouseId })
+    const result = await checkDoneWithinTransaction(conn, id, { requestKey, userId, scopeWarehouseIds, pdaWarehouseId })
     await conn.commit()
+    return result
   } catch (e) {
     await conn.rollback()
     throw e
@@ -19,7 +21,7 @@ async function checkDone(id, { scopeWarehouseIds = null, pdaWarehouseId = null }
   }
 }
 
-async function checkDoneWithinTransaction(conn, id, { scopeWarehouseIds = null, pdaWarehouseId = null } = {}) {
+async function checkDoneWithinTransaction(conn, id, { requestKey = null, userId = null, scopeWarehouseIds = null, pdaWarehouseId = null } = {}) {
   const taskRow = await lockStatusRow(conn, {
     table: 'warehouse_tasks',
     id,
@@ -27,6 +29,16 @@ async function checkDoneWithinTransaction(conn, id, { scopeWarehouseIds = null, 
     entityName: '仓库任务',
   })
   assertTaskScope(taskRow, { scopeWarehouseIds, pdaWarehouseId })
+  const requestState = await beginResourceOperationRequest(conn, {
+    requestKey,
+    action: 'warehouse.check-done',
+    userId: userId || null,
+    resourceType: 'warehouse_task',
+    resourceId: id,
+  })
+  if (requestState.replay) {
+    return requestState.responseData
+  }
   if (taskRow.cancel_requested_at) {
     throw new AppError('该任务正在拣货退回中，不可继续复核', 409)
   }
@@ -60,7 +72,14 @@ async function checkDoneWithinTransaction(conn, id, { scopeWarehouseIds = null, 
       eventType: WT_EVENT.CHECK_DONE,
     })
   }
-  return { taskId: id, status: rule.toStatus }
+  const result = { taskId: id, status: rule.toStatus }
+  await completeOperationRequest(conn, requestState, {
+    data: result,
+    message: '已标记为待打包',
+    resourceType: 'warehouse_task',
+    resourceId: id,
+  })
+  return result
 }
 
 /**

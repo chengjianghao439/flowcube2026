@@ -154,10 +154,15 @@ export default defineConfig(({ command }) => {
           manualChunks(id) {
             if (!id.includes('node_modules')) return
 
+            // 先隔离 @sentry/*，防止 @sentry/react 路径里的 /react/ 误命中 vendor-react 被迫首屏加载
+            if (id.includes('/@sentry/') || id.includes('/@sentry-internal/')) {
+              return 'vendor-sentry'
+            }
+
             if (
-              id.includes('/react/') ||
-              id.includes('/react-dom/') ||
-              id.includes('/scheduler/')
+              id.includes('/node_modules/react/') ||
+              id.includes('/node_modules/react-dom/') ||
+              id.includes('/node_modules/scheduler/')
             ) {
               return 'vendor-react'
             }

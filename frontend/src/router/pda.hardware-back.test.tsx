@@ -44,6 +44,7 @@ vi.mock('@/pages/pda', () => ({ default: function Home() {
   return <button onClick={() => navigate('/pda/picking')}>进入拣货</button>
 } }))
 vi.mock('@/pages/pda/picking', () => ({ default: () => <div>拣货页面</div> }))
+vi.mock('@/pages/pda/login', () => ({ default: () => <div>PDA 登录页</div> }))
 
 let host: HTMLDivElement
 let root: Root

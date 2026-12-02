@@ -155,7 +155,11 @@ async function create(input, ctx) {
       const [[legacy]] = await conn.query('SELECT status,response_json,error_message FROM operation_requests WHERE request_key=? AND action=? AND user_id <=> ?', [requestKey, `kit.create.${creationFingerprint(input)}`, ctx.userId])
       if (legacy) {
         if (Number(legacy.status) === 1) return JSON.parse(legacy.response_json)
-        throw new AppError(Number(legacy.status) === 0 ? '上次提交结果仍待确认，请刷新或稍后查询结果' : (legacy.error_message || '上次提交失败，请重新操作'), 409)
+        throw new AppError(
+          Number(legacy.status) === 0 ? '上次提交结果仍待确认，请刷新或稍后查询结果' : (legacy.error_message || '上次提交失败，请重新操作'),
+          409,
+          Number(legacy.status) === 0 ? 'REQUEST_IN_PROGRESS' : null,
+        )
       }
     }
     const state = await beginCreationOperationRequest(conn, { requestKey, action: 'kit.create', userId: ctx.userId, payload })

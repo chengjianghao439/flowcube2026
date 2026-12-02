@@ -172,11 +172,16 @@ export default function PdaFillPage({ active = true, onBack, onWorkStateChange }
     if (!active || !contextCurrent || !source || !box) return
     try {
       const res = await fillAction.run(
-        (requestKey) =>
-          fillPlasticBoxApi(box.containerId, {
-            sourceContainerId: source.containerId,
-            expectedSourceQty: source.remainingQty,
-          }, requestKey, 'pda'),
+        (requestKey, config) =>
+          config
+            ? fillPlasticBoxApi(box.containerId, {
+                sourceContainerId: source.containerId,
+                expectedSourceQty: source.remainingQty,
+              }, requestKey, 'pda', config)
+            : fillPlasticBoxApi(box.containerId, {
+                sourceContainerId: source.containerId,
+                expectedSourceQty: source.remainingQty,
+              }, requestKey, 'pda'),
         // 原提交快照：原盒 / 原来源 / 原数量（不依赖界面当前显示值）
         {
           boxId: box.containerId,
@@ -269,16 +274,16 @@ export default function PdaFillPage({ active = true, onBack, onWorkStateChange }
         )}
       </div>
 
-      <PdaBottomBar>
-        {contextCurrent && step !== 'confirm' && (
+      {contextCurrent && step !== 'confirm' && (
+        <PdaBottomBar>
           <PdaScanner
             onScan={handleScan}
             placeholder={step === 'source' ? '扫描整件库存条码' : '扫描目标塑料盒条码'}
             disabled={!active || sourceMut.isPending || boxMut.isPending || fillAction.submitBlocked}
             busy={sourceMut.isPending || boxMut.isPending}
           />
-        )}
-      </PdaBottomBar>
+        </PdaBottomBar>
+      )}
     </div>
   )
 }

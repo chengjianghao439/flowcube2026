@@ -770,12 +770,24 @@ async function findByTask(taskId, scopeWarehouseIds = null) {
   return rows.map(fmt)
 }
 
+async function assertAuditTaskScope(taskId, scopeWarehouseIds, pdaWarehouseId) {
+  if (!taskId) return
+  if (!Array.isArray(scopeWarehouseIds) && pdaWarehouseId == null) return
+  const [[taskRow]] = await pool.query(
+    'SELECT id, warehouse_id FROM warehouse_tasks WHERE id = ? AND deleted_at IS NULL',
+    [taskId],
+  )
+  if (!taskRow) throw new AppError('仓库任务不存在', 404)
+  assertTaskScope(taskRow, { scopeWarehouseIds, pdaWarehouseId })
+}
+
 /**
  * 记录错误扫码事件（不写 scan_logs，写单独的 pda_error_logs）
  * 表结构由迁移 293_pda_audit_logs_formal_schema.sql 管理；请求路径不得执行任何 DDL。
  * 默认写入失败只降级记日志；仅显式日志 API 启用 strict，避免未保存却返回成功。
  */
-async function logScanError({ taskId, barcode, reason, operatorId, operatorName }, { strict = false } = {}) {
+async function logScanError({ taskId, barcode, reason, operatorId, operatorName, scopeWarehouseIds = null, pdaWarehouseId = null }, { strict = false } = {}) {
+  await assertAuditTaskScope(taskId, scopeWarehouseIds, pdaWarehouseId)
   try {
     await pool.query(
       `INSERT INTO pda_error_logs (task_id, barcode, reason, operator_id, operator_name)
@@ -796,10 +808,11 @@ async function logScanError({ taskId, barcode, reason, operatorId, operatorName 
 /**
  * 记录撤销操作
  */
-async function logUndo({ taskId, itemId, barcode, prevQty, newQty, operatorId, operatorName }, { strict = false } = {}) {
-  // 用户输入错误应返回 400，不能被下方可选审计日志的失败降级吞掉。
+async function logUndo({ taskId, itemId, barcode, prevQty, newQty, operatorId, operatorName, scopeWarehouseIds = null, pdaWarehouseId = null }, { strict = false } = {}) {
+  // 用户输入错误与跨仓越权应立即返回 400/403/404，不能被下方可选审计日志的失败降级吞掉。
   assertQtyScale(prevQty, '撤销前数量')
   assertQtyScale(newQty, '撤销后数量')
+  await assertAuditTaskScope(taskId, scopeWarehouseIds, pdaWarehouseId)
   try {
     await pool.query(
       `INSERT INTO pda_undo_logs (task_id, item_id, barcode, prev_qty, new_qty, operator_id, operator_name)

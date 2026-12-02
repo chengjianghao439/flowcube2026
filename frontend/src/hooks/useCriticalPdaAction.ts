@@ -5,26 +5,29 @@ import { usePendingRequests, type PendingRequestRecord } from './usePendingReque
 import { createRequestKey } from '@/lib/requestKey'
 import { getOperationRequestStatusApi, type OperationRequestStatus } from '@/api/operation-requests'
 import { captureInboundEditOwner, inboundEditOwnerCurrent, inboundEditConfig } from './useInboundTaskEditRecovery'
-import { getDeviceCredential, getDeviceSession } from '@/lib/pdaDeviceBinding'
+import { getDeviceBindingGeneration, getDeviceCredential, getDeviceSession } from '@/lib/pdaDeviceBinding'
 import { isUncertainError } from '@/components/shared/payments/useIdempotentSubmit'
 import { reserveTerminalSlot, matchingCompactTerminal, cancelUnsentTerminalSlot, assertTerminalReadyForPost } from '@/lib/criticalTerminalStorage'
 import { criticalTerminalKey, readCriticalTerminal } from '@/lib/pendingRequestStorage'
 
 function isUncertain(e: unknown) {
-  const error = e as { status?: number; message?: string } | null
+  const error = e as { status?: number; code?: string | null; message?: string } | null
   if (isUncertainError(e)) return true
+  // HTTP 408（网关/服务端请求超时）和 409 REQUEST_IN_PROGRESS（同键仍在执行中）均属结果未确定，必须保留原键核对
+  if (error?.status === 408) return true
+  if (error?.status === 409 && (error.code === 'REQUEST_IN_PROGRESS' || error.code === 'OPERATION_REQUEST_PENDING')) return true
   if (typeof error?.status === 'number' && error.status >= 400 && error.status < 500) return false
   // 原始网络错误和无可证实状态码的异常均保留原身份。
   return true
 }
 const deviceIdentity = () => ({ deviceCode: getDeviceCredential()?.deviceCode ?? null, deviceWarehouseId: getDeviceSession()?.warehouseId ?? null })
 const activeClaims = new Set<string>()
-async function bodyFingerprint(body: unknown) {
+export async function bodyFingerprint(body: unknown) {
   if (!crypto.subtle) throw Error('此客户端无法安全保存原内容，本次不发送')
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(body)))
   return [...new Uint8Array(digest)].map(n => n.toString(16).padStart(2, '0')).join('')
 }
-const requestIdentity = (record: PendingRequestRecord) => ({ action: record.action, requestAction: record.requestAction, taskId: record.metadata?.taskId ?? null, checkId: record.metadata?.checkId ?? null, itemId: record.metadata?.itemId ?? null, body: record.metadata?.requestBody })
+export const requestIdentity = (record: PendingRequestRecord) => ({ action: record.action, requestAction: record.requestAction, taskId: record.metadata?.taskId ?? null, checkId: record.metadata?.checkId ?? null, itemId: record.metadata?.itemId ?? null, body: record.metadata?.requestBody })
 const resource = (record: PendingRequestRecord) => {
   const adjustment = /^warehouse\.adjustment-(void|return)\.([1-9]\d*)$/.exec(record.action)
   if (adjustment) {
@@ -39,7 +42,7 @@ const resource = (record: PendingRequestRecord) => {
   const count = /^stockcheck\.scan\.([1-9]\d*)$/.exec(record.action)
   return receive ? { type: 'inbound_task', id: Number(receive[1]), kind: 'receive' } : count ? { type: 'stockcheck', id: Number(count[1]), kind: 'stockcheck' } : null
 }
-function assertReceiptIdentity(record: PendingRequestRecord, receipt: OperationRequestStatus) {
+export function assertReceiptIdentity(record: PendingRequestRecord, receipt: OperationRequestStatus) {
   const expected = resource(record)
   if (!expected) return
   if (receipt.resourceType != null && receipt.resourceType !== expected.type || receipt.resourceId != null && receipt.resourceId !== expected.id) throw Error('返回结果与原单据不一致，请保留原记录并核对')
@@ -59,7 +62,8 @@ function assertReceiptIdentity(record: PendingRequestRecord, receipt: OperationR
     }
   }
 }
-const sameDevice = (record: PendingRequestRecord) => !record.endpoint || record.deviceCode === deviceIdentity().deviceCode && record.deviceWarehouseId === deviceIdentity().deviceWarehouseId
+export const sameDeviceCode = (record: PendingRequestRecord) => !record.endpoint || record.deviceCode === deviceIdentity().deviceCode
+const sameDevice = (record: PendingRequestRecord) => sameDeviceCode(record) && (!record.endpoint || record.deviceWarehouseId === deviceIdentity().deviceWarehouseId)
 
 type ConfirmContext = { recovered: boolean; requestKey: string }
 export type CriticalPdaActionPhase = 'idle' | 'submitting' | 'pending' | 'confirming' | 'failed'
@@ -106,8 +110,9 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
   const view = activeView.current
   const lastUnverifiedQuery = useRef<string | null>(null)
   const statusAction = requestAction || action
-  const capture = useCallback((record?: PendingRequestRecord) => {
+  const capture = useCallback((record?: PendingRequestRecord, mode: 'write' | 'query' = 'write') => {
     const owner = captureInboundEditOwner(), visible = visibility.current.epoch
+    const bindingGen = getDeviceBindingGeneration()
     if (record?.endpoint) {
       if (record.action !== action || record.requestAction !== statusAction) throw Error('原操作的单据定位不一致，请保留记录并核对')
       const expected = resource(record)
@@ -116,10 +121,11 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
       if (expected?.kind === 'returnTask' && record.metadata?.taskId != null && record.metadata.taskId !== expected.id) throw Error('原退货任务定位不一致，请保留记录并核对')
       if (expected?.kind === 'stockcheck' && (record.metadata?.checkId !== expected.id || !Number.isSafeInteger(record.metadata?.itemId) || Number(record.metadata?.itemId) <= 0)) throw Error('原盘点单或商品定位不一致，请保留记录并核对')
     }
-    if (record?.endpoint && (record.endpoint !== owner.baseURL || !sameDevice(record))) throw Error('服务器或设备已变化，请回原服务器和设备确认上次结果')
+    const deviceAllowed = mode === 'query' ? sameDeviceCode : sameDevice
+    if (record?.endpoint && (record.endpoint !== owner.baseURL || !deviceAllowed(record))) throw Error('服务器或设备已变化，请回原服务器和设备确认上次结果')
     if (record && isPendingCurrent && !isPendingCurrent(record)) throw Error('原请求记录已变化，请保留全部原内容并核对')
-    const current = () => mounted.current && visibility.current.active && visibility.current.epoch === visible && inboundEditOwnerCurrent(owner) && (!record || sameDevice(record) && (!isPendingCurrent || isPendingCurrent(record)))
-    return { current, config: inboundEditConfig(owner), owner }
+    const current = () => mounted.current && visibility.current.active && visibility.current.epoch === visible && inboundEditOwnerCurrent(owner) && (!record || deviceAllowed(record) && (!isPendingCurrent || isPendingCurrent(record)))
+    return { current, config: { ...inboundEditConfig(owner), _pdaBindingGeneration: bindingGen }, owner }
   }, [action, isPendingCurrent, statusAction])
   const receiptAction = useCallback((record: PendingRequestRecord) => {
     const expected = resource(record)
@@ -137,10 +143,12 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
     setLastErrorMessage(status === 'failed' ? message || `${record.label}未执行，可检查原输入后重新提交。` : null)
     if (status === 'success') await onConfirmed?.(data as T, { recovered: true, requestKey: record.requestKey })
   }, [action, discardUnclaimed, onConfirmed, ownerKey, removePending])
+  const renderUserId = renderOwner.userId
   useEffect(() => {
-    if (!lostRecord || !active || renderOwner.userId == null || !sameDevice(lostRecord)) return
+    if (!lostRecord || !active || renderUserId == null || !sameDeviceCode(lostRecord)) return
+    if (view.busy || phase === 'confirming') return
     try {
-      const terminal = readCriticalTerminal(renderOwner.userId, lostRecord)
+      const terminal = readCriticalTerminal(renderUserId, lostRecord)
       if (!terminal) { setPhase('pending'); setPhaseMessage('原记录已变化但结果尚未确认，请保留原内容并人工核对。'); return }
       if (terminal.compact) { setPhase('pending'); setPhaseMessage('原操作已确认，请查询原结果详情；暂勿重新提交。'); return }
       assertReceiptIdentity(lostRecord, { status: terminal.status, data: terminal.data, message: '' })
@@ -149,7 +157,7 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
       if (terminal.status === 'success') void onConfirmed?.(terminal.data as T, { recovered: true, requestKey: lostRecord.requestKey })
       else setLastErrorMessage('已确认原操作未执行，可核对原输入后重新提交。')
     } catch (e) { setPhase('pending'); setPhaseMessage((e as Error).message) }
-  }, [active, lostRecord, onConfirmed, ownerKey, renderOwner])
+  }, [active, lostRecord, onConfirmed, ownerKey, phase, renderUserId, view])
   const query = useCallback(async (record: PendingRequestRecord, captured: ReturnType<typeof capture>) => {
     if (record.endpoint && captured.owner.userId) await matchingCompactTerminal(criticalTerminalKey(captured.owner.userId, record.requestKey), record)
     if (record.requestFingerprint && await bodyFingerprint(requestIdentity(record)) !== record.requestFingerprint) throw Error('原请求正文或单据定位已变化，请保留记录并人工核对')
@@ -167,7 +175,7 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
   const confirmPending = useCallback(async (): Promise<CriticalPdaConfirmResult | null> => {
     if (!visibility.current.active || !pendingRecord || networkStatus !== 'online' || view.busy || matches.length > 1) return null
     let captured: ReturnType<typeof capture>
-    try { captured = capture(pendingRecord) } catch (e) { setPhaseMessage((e as Error).message); return null }
+    try { captured = capture(pendingRecord, 'query') } catch (e) { setPhaseMessage((e as Error).message); return null }
     view.busy = true; setConfirming(true); setPhase('confirming'); setLastErrorMessage(null)
     setPhaseMessage(`正在确认${pendingRecord.label}的结果，请勿重复提交。`)
     try { return await query(pendingRecord, captured) }

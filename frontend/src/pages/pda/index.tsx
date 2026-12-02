@@ -8,13 +8,13 @@
  *
  * 图标统一用 lucide（不用 emoji）。
  */
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
   Inbox, ArrowUpFromLine, ClipboardList, Shuffle,
   ClipboardCheck, Package, Scissors, ScanSearch, Truck, ArrowLeftRight,
   Undo2, PackageX, PencilLine, Smartphone, ShieldAlert, Ban, MoreHorizontal, ChevronDown,
-  Search, type LucideIcon,
+  Search, LogOut, type LucideIcon,
 } from 'lucide-react'
 import { useAuthStore } from '@/store/authStore'
 import { usePdaRole } from '@/hooks/usePdaRole'
@@ -22,7 +22,9 @@ import { usePdaTodoCounts } from '@/hooks/usePdaTodoCounts'
 import type { PdaPerm } from '@/hooks/usePdaRole'
 import type { PdaTodoCounts } from '@/api/pda'
 import { PdaEmptyCard } from '@/components/pda/PdaEmptyState'
+import PdaDialog from '@/components/pda/PdaDialog'
 import SystemBrand from '@/components/shared/SystemBrand'
+import { Button } from '@/components/ui/button'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { performSessionLogout } from '@/lib/authSession'
 import { formatDisplayDateTime, beijingHour } from '@/lib/dateTime'
@@ -104,7 +106,14 @@ export default function PdaWorkbench() {
   const splitRecovery = usePdaSplitRecovery({ active: false })
   const hasSplitRecovery = splitRecovery.records.some(r => r.endpoint === splitEndpoint())
   const [moreOpen, setMoreOpen] = useState(false)
-  // 绑定状态在渲染时读一次即可：绑定/解绑都会离开本页再回来，回来时组件重新挂载
+  const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false)
+  // 订阅设备绑定与票据变化事件：登录后异步换票完成时立即刷新提示条，避免停在「设备授权将过期」
+  const [, setBindingTick] = useState(0)
+  useEffect(() => {
+    const onChange = () => setBindingTick(t => t + 1)
+    window.addEventListener('pda:device-binding-change', onChange)
+    return () => window.removeEventListener('pda:device-binding-change', onChange)
+  }, [])
   const deviceCredential = getDeviceCredential()
   const deviceBound = !!deviceCredential
   const deviceCode = deviceCredential?.deviceCode ?? ''
@@ -125,21 +134,31 @@ export default function PdaWorkbench() {
   const totalTodo = todoItems.reduce((s, i) => s + i.count, 0)
 
   return (
-    <div className="min-h-screen bg-background">
+    <div className="flex-1 bg-background">
       <div className="border-b border-border bg-card px-4 pt-4 pb-4">
         <div className="max-w-md mx-auto">
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
               {/* 系统品牌（极序，产品门面恒为系统 Logo，不受公司 Logo 影响） */}
               <SystemBrand variant="lockup" boxClassName="h-7 w-7 rounded-lg" wordmarkClassName="h-4" />
             </div>
-            <button
-              type="button"
-              onClick={() => window.dispatchEvent(new Event('pda:check-update'))}
-              className="min-h-11 rounded-[8px] border border-border px-3 py-1 text-[11px] font-medium text-muted-foreground motion-safe:active:scale-95"
-            >
-              检查更新
-            </button>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => window.dispatchEvent(new Event('pda:check-update'))}
+                className="min-h-11 rounded-[8px] border border-border px-2.5 py-1 text-[11px] font-medium text-muted-foreground motion-safe:active:scale-95"
+              >
+                检查更新
+              </button>
+              <button
+                type="button"
+                onClick={() => setLogoutConfirmOpen(true)}
+                className="inline-flex min-h-11 items-center gap-1 rounded-[8px] border border-border px-2.5 py-1 text-[11px] font-medium text-foreground motion-safe:active:scale-95"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                换班/退出
+              </button>
+            </div>
           </div>
           <div className="mt-1 flex items-center justify-between">
             <h1 className="text-xl font-semibold text-foreground">{greeting}，{visibleAccountIdentity(user ?? {}).name}</h1>
@@ -297,6 +316,36 @@ export default function PdaWorkbench() {
           )}
         </div>
       </div>
+
+      {logoutConfirmOpen && (
+        <PdaDialog
+          title="退出当前账号"
+          description="退出后将返回操作员登录页，下一位同事可直接登录作业。"
+          onDismiss={() => setLogoutConfirmOpen(false)}
+          footer={
+            <div className="flex gap-2">
+              <Button variant="outline" size="lg" className="min-h-11 flex-1" onClick={() => setLogoutConfirmOpen(false)}>
+                取消
+              </Button>
+              <Button
+                variant="destructive"
+                size="lg"
+                className="min-h-11 flex-1"
+                onClick={() => {
+                  setLogoutConfirmOpen(false)
+                  performSessionLogout()
+                }}
+              >
+                确认退出
+              </Button>
+            </div>
+          }
+        >
+          <p className="text-sm text-foreground">
+            当前操作员：<span className="font-semibold">{visibleAccountIdentity(user ?? {}).name}</span>
+          </p>
+        </PdaDialog>
+      )}
     </div>
   )
 }

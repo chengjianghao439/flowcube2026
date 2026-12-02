@@ -6,6 +6,7 @@ const { Router } = require('express')
 const { z } = require('zod')
 const ctrl = require('./sorting-bins.controller')
 const { authMiddleware, requirePermission } = require('../../middleware/auth')
+const { pdaSessionOptional } = require('../../middleware/pdaSession')
 const { PERMISSIONS } = require('../../constants/permissions')
 const { validateBody } = require('../../utils/route')
 
@@ -13,13 +14,13 @@ const router = Router()
 router.use(authMiddleware)
 
 // GET /api/sorting-bins/scan?code=xxx&taskId=（可选，限定普通商品匹配）
-router.get('/scan', requirePermission(PERMISSIONS.SORTING_BIN_VIEW), ctrl.scan)
+router.get('/scan', pdaSessionOptional(), requirePermission(PERMISSIONS.SORTING_BIN_VIEW), ctrl.scan)
 
 // GET /api/sorting-bins?warehouseId=&keyword=&status=
-router.get('/', requirePermission(PERMISSIONS.SORTING_BIN_VIEW), ctrl.listAllWarehouses)
+router.get('/', pdaSessionOptional(), requirePermission(PERMISSIONS.SORTING_BIN_VIEW), ctrl.listAllWarehouses)
 
 // GET /api/sorting-bins/warehouse/:warehouseId
-router.get('/warehouse/:warehouseId', requirePermission(PERMISSIONS.SORTING_BIN_VIEW), ctrl.listByWarehouse)
+router.get('/warehouse/:warehouseId', pdaSessionOptional(), requirePermission(PERMISSIONS.SORTING_BIN_VIEW), ctrl.listByWarehouse)
 
 // POST /api/sorting-bins
 router.post('/',

@@ -12,8 +12,15 @@ services:
       disable: true
 
   rclone-sync:
-    image: rclone/rclone:latest
+    image: rclone/rclone:1.69.1
     restart: unless-stopped
+    mem_limit: ${RCLONE_MEM_LIMIT:-256m}
+    pids_limit: 64
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
     volumes:
       - ${BACKUP_DIR:-/opt/flowcube/backups}:/backups:ro
       - ${RCLONE_CONFIG:-/root/.config/rclone}:/config/rclone:ro

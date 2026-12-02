@@ -14,14 +14,16 @@ import type { StatusTone } from '@/lib/statusTone'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
 import { PdaEmptyCard, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
+import { qty as formatQty } from '@/lib/format'
+import { roundQuantity } from '@/lib/qtyStep'
 /** 1待收货 2收货中 3待上架 4已完成 5已取消 */
 const STATUS_TONE: Record<number, StatusTone> = {
   1:'draft', 2:'active', 3:'active', 4:'success', 5:'danger'
 }
 
 function InboundCard({ task, onTap, onPutaway }: { task:InboundTask; onTap:()=>void; onPutaway:()=>void }) {
-  const totalOrdered  = task.orderedQty ?? task.items?.reduce((s,i)=>s+i.orderedQty,0) ?? 0
-  const totalReceived = task.receivedQty ?? task.items?.reduce((s,i)=>s+i.receivedQty,0) ?? 0
+  const totalOrdered  = roundQuantity(task.orderedQty ?? task.items?.reduce((s,i)=>s+i.orderedQty,0) ?? 0)
+  const totalReceived = roundQuantity(task.receivedQty ?? task.items?.reduce((s,i)=>s+i.receivedQty,0) ?? 0)
   const pct = totalOrdered > 0 ? Math.min(100, Math.round(totalReceived/totalOrdered*100)) : 0
   const isReady = task.status === 3
 
@@ -41,7 +43,7 @@ function InboundCard({ task, onTap, onPutaway }: { task:InboundTask; onTap:()=>v
           <SoftStatusLabel label={task.receiptStatus?.label ?? task.statusName} tone={STATUS_TONE[task.status] ?? 'draft'} />
         </div>
         <div>
-          <p className="text-xs text-muted-foreground">应到 {totalOrdered}，已收 {totalReceived}，未收 {Math.max(0, totalOrdered - totalReceived)}</p>
+          <p className="text-xs text-muted-foreground">应到 {formatQty(totalOrdered)}，已收 {formatQty(totalReceived)}，未收 {formatQty(Math.max(0, roundQuantity(totalOrdered - totalReceived)))}</p>
           <p className="text-xs text-muted-foreground mt-1">打印 {task.printStatus?.label ?? '—'} · 上架 {task.putawayStatus?.label ?? '—'} · 待上架 {task.putawaySummary?.waitingQty ?? 0}</p>
           {task.exceptionFlags?.hasException && <p className="text-xs text-destructive-ink">有打印或上架异常，请查看详情；收货阶段不变</p>}
         </div>

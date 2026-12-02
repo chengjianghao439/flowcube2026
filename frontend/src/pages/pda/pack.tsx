@@ -10,10 +10,11 @@ import { useState, useCallback, useEffect, useMemo, useRef } from 'react'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { parseBarcode } from '@/utils/barcode'
-import PdaScanner from '@/components/pda/PdaScanner'
+import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
+import PdaDialog from '@/components/pda/PdaDialog'
 import PdaFlash from '@/components/pda/PdaFlash'
 import { PdaEmptyCard, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import PdaStat, { PdaStatGrid } from '@/components/pda/PdaStat'
@@ -32,6 +33,7 @@ import { triggerPrintPoll } from '@/lib/printQueue'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
 import { usePendingRequests } from '@/hooks/usePendingRequests'
 import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
+import { resolvePackPendingSpec } from '@/lib/pdaPackRecovery'
 import { PdaTaskState } from '@/components/pda/PdaTaskState'
 import PdaDoneView from '@/components/pda/PdaDoneView'
 import PdaNextStep from '@/components/pda/PdaNextStep'
@@ -103,6 +105,9 @@ function PackageCard({ pkg, active, onActivate, onFinish, finishing, onPrintLabe
   onVoid: () => void; voiding: boolean
 }) {
   const [open, setOpen] = useState(active)
+  useEffect(() => {
+    if (active) setOpen(true)
+  }, [active])
   const totalQty = pkg.items.reduce((s, i) => s + i.qty, 0)
   const editable = active && pkg.status === 1
   return (
@@ -189,7 +194,7 @@ function PackageCard({ pkg, active, onActivate, onFinish, finishing, onPrintLabe
             </Button>
           )}
           {editable && (
-            <Button size="lg" variant="outline" className="px-3 w-full mt-1 text-destructive-ink hover:text-destructive-ink" onClick={onVoid} disabled={voiding}>
+            <Button size="lg" variant="outline" className="px-3 w-full mt-3 text-destructive-ink hover:text-destructive-ink" onClick={onVoid} disabled={voiding}>
               {voiding ? '作废中…' : '作废本箱（装错重来）'}
             </Button>
           )}
@@ -211,8 +216,22 @@ export default function PdaPackPage() {
   const [activePackageId, setActivePackageId] = useState<number | null>(null)
   const [completedTaskId, setCompletedTaskId] = useState<number | null>(null)
   const [shipTaskId, setShipTaskId] = useState<number | null>(null)
+  const [voidConfirmPkg, setVoidConfirmPkg] = useState<Package | null>(null)
 
-  const taskId = task?.id ?? routeTaskId
+  // 路由切换任务或返回任务列表（routeTaskId===0）时清空上一任务的选中箱子与状态，防止跨任务串箱或返回键卡死
+  useEffect(() => {
+    if (!routeTaskId) {
+      setTask(null)
+      setCompletedTaskId(null)
+      setShipTaskId(null)
+    } else {
+      setTask(prev => (prev && prev.id !== routeTaskId ? null : prev))
+    }
+    setActivePackageId(null)
+    setVoidConfirmPkg(null)
+  }, [routeTaskId])
+
+  const taskId = routeTaskId || task?.id || 0
   const currentTaskId = useRef(taskId)
   currentTaskId.current = taskId
   const allDone = completedTaskId === taskId
@@ -305,21 +324,11 @@ export default function PdaPackPage() {
       }
     },
     resolveServerState: async ({ record }) => {
-      const packageId = Number(record.metadata?.packageId ?? 0)
-      if (!Number.isInteger(packageId) || packageId <= 0) return { effective: false }
-      // 旧版 scoped 记录：`package.finish.<taskId>` 的后缀必须与 metadata.taskId 一致，
-      // 否则这条记录可能被挪用 / 属于别的任务 ⇒ **不据以恢复**（仍保留记录继续阻断）。
-      const scoped = /^package\.finish\.(\d+)$/.exec(String(record.action || ''))
-      if (scoped && Number(record.metadata?.taskId) !== Number(scoped[1])) return { effective: false }
-      // owner 不可信的历史记录一律不据以恢复
-      if (record.unverifiedOwner) return { effective: false }
-      // **只认原键回执**。列表里 `status === 2` 只能说明「这个箱现在是已完成」——
-      // 它**完全可能来自上一次**（工人重复点、或该箱本来就早完成了），
-      // 所以拿列表状态当「本次完成成功」的证据是错的：那正是把「本次意图」猜成了别的操作的结果。
-      // 服务端回执行是按原键 + 原箱落库的（`package.finish.<箱id>`），只有它 success 才算本次成功。
-      const st = await getOperationRequestStatusApi(record.requestKey, `package.finish.${packageId}`)
+      const spec = resolvePackPendingSpec(record, 'package.finish')
+      if (!spec || spec.blockedMessage || !spec.expectedPackageId) return { effective: false }
+      const packageId = spec.expectedPackageId
+      const st = await getOperationRequestStatusApi(record.requestKey, spec.queryAction)
       if (st?.status !== 'success') return { effective: false }
-      // 回执必须绑定**原箱**
       if (st.resourceId != null && Number(st.resourceId) !== packageId) return { effective: false }
       return {
         effective: true,
@@ -358,19 +367,12 @@ export default function PdaPackPage() {
       }
     },
     resolveServerState: async ({ record }) => {
-      // 与 finish 同口径：**只认原键回执**，且回执必须绑**原箱**（含回执里 job 的归属）。
-      // 列表里的打印状态只说明「这只箱现在打印到哪一步了」，完全可能来自上一次，不能当本次证据。
-      const packageId = Number(record.metadata?.packageId ?? 0)
-      if (!Number.isInteger(packageId) || packageId <= 0) return { effective: false }
-      if (record.unverifiedOwner) return { effective: false }
-      // 旧版 scoped 记录的后缀是 **taskId**（原实现 `package.print.<taskId>`），
-      // 必须与 metadata.taskId **严格相等**才据以恢复；对不上/残缺一律只阻断不恢复。
-      const scoped = /^package\.print\.(\d+)$/.exec(String(record.action || ''))
-      if (scoped && Number(scoped[1]) !== Number(record.metadata?.taskId)) return { effective: false }
-      const st = await getOperationRequestStatusApi(record.requestKey, `package.print-label.${packageId}`)
+      const spec = resolvePackPendingSpec(record, 'package.print-label')
+      if (!spec || spec.blockedMessage || !spec.expectedPackageId) return { effective: false }
+      const packageId = spec.expectedPackageId
+      const st = await getOperationRequestStatusApi(record.requestKey, spec.queryAction)
       if (st?.status !== 'success') return { effective: false }
       if (st.resourceId != null && Number(st.resourceId) !== packageId) return { effective: false }
-      // 回执里的 job 也必须指向原箱（后端已在写重放/查询两处拦住跨箱历史行，这里再兜一道）
       const job = (st.data as { job?: { refId?: number } } | null)?.job
       if (job && job.refId != null && Number(job.refId) !== packageId) return { effective: false }
       return {
@@ -401,18 +403,10 @@ export default function PdaPackPage() {
       }
     },
     resolveServerState: async ({ record }) => {
-      // **只认原键回执**，并校验它绑定的是**原任务**。
-      // 不能用「当前任务状态已是待出库(6)」当本次成功的证据 —— 那可能来自上一次、或别的操作。
-      const scoped = /^warehouse\.pack-done\.(\d+)$/.exec(String(record.action || ''))
-      const metaTaskId = Number(record.metadata?.taskId)
-      const origTaskId = scoped ? Number(scoped[1]) : metaTaskId
-      if (!Number.isInteger(origTaskId) || origTaskId <= 0) return { effective: false }
-      if (record.unverifiedOwner) return { effective: false }
-      // 旧版 scoped 记录**必须**与 metadata.taskId **严格相等**才敢用：只凭 action 后缀就恢复，
-      // 等于用「action 名叫什么」代替「这条记录是谁的」——残缺/被挪用的记录会指错原目标。
-      // 对不上就**只阻断不恢复**，由用户显式核对后清除。
-      if (scoped && (!Number.isInteger(metaTaskId) || metaTaskId !== origTaskId)) return { effective: false }
-      const st = await getOperationRequestStatusApi(record.requestKey, `warehouse.pack-done.${origTaskId}`)
+      const spec = resolvePackPendingSpec(record, 'warehouse.pack-done')
+      if (!spec || spec.blockedMessage || !spec.expectedTaskId) return { effective: false }
+      const origTaskId = spec.expectedTaskId
+      const st = await getOperationRequestStatusApi(record.requestKey, spec.queryAction)
       if (st?.status !== 'success') return { effective: false }
       if (st.resourceId != null && Number(st.resourceId) !== origTaskId) return { effective: false }
       return { effective: true, data: { taskId: origTaskId }, message: '本次完成打包已确认' }
@@ -637,7 +631,7 @@ export default function PdaPackPage() {
     if (taskDetail.status !== WT_STATUS.PACKING) { err('当前任务不是待打包状态，不能移出商品'); return }
     try {
       await removeAction.run(
-        (requestKey) => removePackageItemApi(pkg.id, item.id, undefined, requestKey),
+        (requestKey, config) => removePackageItemApi(pkg.id, item.id, undefined, requestKey, config),
         {
           // 冻结**原目标与原货**：恢复定位与展示只用这份快照，不读当前 activePackageId 或列表状态。
           // 只留 itemId 认不出是哪件货——**整行移出后原明细行会被删掉**，
@@ -661,7 +655,7 @@ export default function PdaPackPage() {
     if (taskDetail.status !== WT_STATUS.PACKING) { err('当前任务不是待打包状态，不能作废箱子'); return }
     try {
       await voidAction.run(
-        (requestKey) => voidPackageApi(pkg.id, requestKey),
+        (requestKey, config) => voidPackageApi(pkg.id, requestKey, config),
         { taskId, taskNo: taskDetail.taskNo, packageId: pkg.id, packageBarcode: pkg.barcode },
       )
     } catch (e) {
@@ -674,8 +668,8 @@ export default function PdaPackPage() {
       if (!taskDetail) throw new Error('任务数据仍在加载，请稍后重试')
       if (taskDetail.status !== WT_STATUS.PACKING) throw new Error('当前任务不是待打包状态，不能打印箱贴')
       const pkg = (packages ?? []).find(p => Number(p.id) === pkgId)
-      const result = await printAction.run((requestKey) =>
-        printPackageLabelApi(pkgId, requestKey),
+      const result = await printAction.run((requestKey, config) =>
+        printPackageLabelApi(pkgId, requestKey, config),
         // 冻结**原目标**：任务号 + 箱条码。只存 ID 时，换任务 / 重挂之后待确认卡片
         // 说不清「上次要补打的是哪只箱」，认不出原货，也无法判断旧 scoped 记录是否自洽。
         { taskId, taskNo: taskDetail.taskNo, packageId: pkgId, packageBarcode: pkg?.barcode ?? null },
@@ -695,8 +689,8 @@ export default function PdaPackPage() {
       if (!taskDetail) throw new Error('任务数据仍在加载，请稍后重试')
       if (taskDetail.status !== WT_STATUS.PACKING) throw new Error('当前任务不是待打包状态，不能完成箱子')
       const pkg = (packages ?? []).find(p => Number(p.id) === pkgId)
-      const result = await finishAction.run((requestKey) =>
-        finishPackageApi(pkgId, requestKey).then((res) => res!),
+      const result = await finishAction.run((requestKey, config) =>
+        finishPackageApi(pkgId, requestKey, config).then((res) => res!),
         {
           // 冻结**原目标**：任务号 + 箱条码。只存 taskId/pkgId 时，换目标 / 重挂之后
           // 待确认卡片说不清「上次要完成的到底是哪个箱」，也认不出原货。
@@ -723,8 +717,8 @@ export default function PdaPackPage() {
     mutationFn: async () => {
       if (!taskDetail) throw new Error('任务数据仍在加载，请稍后重试')
       if (taskDetail.status !== WT_STATUS.PACKING) throw new Error('当前任务不是待打包状态，不能完成打包')
-      const result = await finalizeAction.run((requestKey) =>
-        packDoneApi(taskId, requestKey).then((res) => res as { taskId: number }),
+      const result = await finalizeAction.run((requestKey, config) =>
+        packDoneApi(taskId, requestKey, config).then((res) => res as { taskId: number }),
         // 冻结**原任务**：只存 taskId 时，换任务 / 重挂后待确认卡片只能说「任务 1207」，
         // 现场认不出那是哪个作业单，也没法跟单据核对。补 taskNo。
         { taskId, taskNo: taskDetail.taskNo },
@@ -739,12 +733,12 @@ export default function PdaPackPage() {
     onError: (e: unknown) => err((e as { message?: string })?.message ?? '完成打包失败'),
   })
 
-  const submitAdd = useCallback(async (payload: AddPackageItemPayload) => {
+  const submitAdd = useCallback(async (payload: AddPackageItemPayload): Promise<PdaScanOutcome> => {
     const targetPackageId = activePackageId
-    if (!targetPackageId) { err('请先创建或选择一个箱子'); return }
+    if (!targetPackageId) { err('请先创建或选择一个箱子'); return 'rejected' }
     try {
       const submitted = await addAction.run(
-        (requestKey) => addPackageItemApi(targetPackageId, payload, requestKey),
+        (requestKey, config) => addPackageItemApi(targetPackageId, payload, requestKey, config),
         // 冻结**原目标**：箱 id/箱码、任务 id/任务号、条码、数量。重挂后按这份记录定位与核对，
         // 不取当前 activePackageId；同时留有**人能看懂**的 taskNo / packageBarcode，
         // 免得只给工人一串数据库编号。
@@ -761,27 +755,30 @@ export default function PdaPackPage() {
       // 成功提示**不在这里**发：统一由 `onConfirmed` 给（避免与恢复/兜底确认路径双提示）
       if (submitted.kind === 'pending') {
         warn('网络中断，装箱结果待确认。请先确认结果，再决定是否重扫。')
+        return 'ignored'
       }
+      return 'accepted'
     } catch (e: unknown) {
       err((e as { message?: string })?.message ?? '添加失败')
+      return 'rejected'
     }
   }, [activePackageId, addAction, err, warn, taskDetail, packages])
 
-  const handleScan = useCallback((raw: string) => {
-    if (onlineBlocked) { err('网络已断开，打包装箱已阻断，请恢复网络后再继续'); return }
-    if (taskLoading) { err('任务数据加载中，请稍后扫码'); return }
-    if (!taskDetail) { err('任务不存在或加载失败，请返回任务列表重新选择'); return }
-    if (taskDetail.status !== WT_STATUS.PACKING) { err(`当前任务状态为「${taskDetail.statusName}」，不能打包`); return }
-    if (!activePackageId) { err('请先创建或选择一个箱子'); return }
+  const handleScan = useCallback(async (raw: string): Promise<PdaScanOutcome> => {
+    if (onlineBlocked) { err('网络已断开，打包装箱已阻断，请恢复网络后再继续'); return 'rejected' }
+    if (taskLoading) { err('任务数据加载中，请稍后扫码'); return 'rejected' }
+    if (!taskDetail) { err('任务不存在或加载失败，请返回任务列表重新选择'); return 'rejected' }
+    if (taskDetail.status !== WT_STATUS.PACKING) { err(`当前任务状态为「${taskDetail.statusName}」，不能打包`); return 'rejected' }
+    if (!activePackageId) { err('请先创建或选择一个箱子'); return 'rejected' }
     // 待确认期间冻结：不能再扫新的商品/标签，否则会把「原目标」换掉、与冻结记录不一致
-    if (anySubmitBlocked) { err(anyBlockedReason || '上次操作结果待确认，请先确认后再扫'); return }
+    if (anySubmitBlocked) { err(anyBlockedReason || '上次操作结果待确认，请先确认后再扫'); return 'rejected' }
     const parsed = parseBarcode(raw)
     // 取货标签（整件 I 码）：整份装入该标签的未装余量，数量由服务端在锁内决定，
     // 这里**不传 qty**——工人扫一张标签就该把这张标签的货全放进去，不是 1 件。
-    if (parsed.type === 'container') { void submitAdd({ labelBarcode: raw.trim() }); return }
-    if (parsed.type !== 'product' && parsed.type !== 'unknown') { err('扫描商品条码或取货标签'); return }
+    if (parsed.type === 'container') return submitAdd({ labelBarcode: raw.trim() })
+    if (parsed.type !== 'product' && parsed.type !== 'unknown') { err('扫描商品条码或取货标签'); return 'rejected' }
     // 商品码路径保持原语义：扫码即直接装箱（默认数量 1），无需额外确认
-    void submitAdd({ productCode: raw, qty: 1 })
+    return submitAdd({ productCode: raw, qty: 1 })
   }, [activePackageId, err, anyBlockedReason, anySubmitBlocked, onlineBlocked, taskDetail, taskLoading, submitAdd])
 
   const recoveryNotice = <>
@@ -1015,8 +1012,11 @@ export default function PdaPackPage() {
                 finishMut.mutate(pkg.id)
               }}
               finishing={finishMut.isPending || finishAction.submitBlocked || anySubmitBlocked || onlineBlocked}
-              onPrintLabel={() => printLabelMut.mutate(pkg.id)}
-              printingLabel={(printLabelMut.isPending && printLabelMut.variables === pkg.id) || printAction.submitBlocked || onlineBlocked}
+              onPrintLabel={() => {
+                if (anySubmitBlocked) { err(anyBlockedReason || '上次操作结果待确认，请先确认'); return }
+                printLabelMut.mutate(pkg.id)
+              }}
+              printingLabel={(printLabelMut.isPending && printLabelMut.variables === pkg.id) || printAction.submitBlocked || anySubmitBlocked || onlineBlocked}
               onRemoveItem={(itemId) => {
                 // 待确认期间不得移出：会改变冻结记录对应的箱内状态
                 if (anySubmitBlocked) { err(anyBlockedReason || '上次操作结果待确认，请先确认'); return }
@@ -1027,7 +1027,7 @@ export default function PdaPackPage() {
               removingItemId={removeAction.phase === 'submitting' ? Number(removeAction.pendingRecord?.metadata?.itemId ?? 0) || null : null}
               onVoid={() => {
                 if (anySubmitBlocked) { err(anyBlockedReason || '上次操作结果待确认，请先确认'); return }
-                void runVoid(pkg)
+                setVoidConfirmPkg(pkg)
               }}
               voiding={voidAction.phase === 'submitting' || anySubmitBlocked}
             />
@@ -1075,7 +1075,7 @@ export default function PdaPackPage() {
       </div>
 
       <PdaBottomBar>
-          {activePackageId && <PdaScanner onScan={handleScan} placeholder="扫描商品条码或取货标签" disabled={anySubmitBlocked || onlineBlocked || pkgLoading || pkgError} onDuplicate={() => err('重复扫码，请稍候')} />}
+          {activePackageId && <PdaScanner onScan={handleScan} placeholder="扫描商品条码或取货标签" busy={addAction.phase === 'submitting'} disabled={anySubmitBlocked || onlineBlocked || pkgLoading || pkgError} onDuplicate={() => err('重复扫码，请稍候')} />}
           <Button size="lg" variant={activePackageId ? 'outline' : 'default'} className="px-3 w-full" onClick={() => {
             if (anySubmitBlocked) { err(anyBlockedReason || '上次操作结果待确认，请先确认'); return }
             createMut.mutate()
@@ -1083,6 +1083,38 @@ export default function PdaPackPage() {
             {createMut.isPending ? '创建中…' : '＋ 新建箱子'}
           </Button>
       </PdaBottomBar>
+
+      {voidConfirmPkg && (
+        <PdaDialog
+          title="确认作废本箱"
+          description="作废后箱内已装商品将退回待装箱状态，该箱条码不可再继续使用。"
+          onDismiss={() => setVoidConfirmPkg(null)}
+          footer={
+            <div className="flex gap-2">
+              <Button variant="outline" size="lg" className="min-h-11 flex-1" onClick={() => setVoidConfirmPkg(null)}>
+                取消
+              </Button>
+              <Button
+                variant="destructive"
+                size="lg"
+                className="min-h-11 flex-1"
+                disabled={anySubmitBlocked}
+                onClick={() => {
+                  const target = voidConfirmPkg
+                  setVoidConfirmPkg(null)
+                  void runVoid(target)
+                }}
+              >
+                确认作废
+              </Button>
+            </div>
+          }
+        >
+          <p className="text-sm text-foreground">
+            待作废箱号：<span className="font-mono font-semibold">{voidConfirmPkg.barcode}</span>（已装 {formatQty(voidConfirmPkg.items.reduce((s, i) => s + i.qty, 0))} 件）
+          </p>
+        </PdaDialog>
+      )}
 
     </div>
   )

@@ -7,7 +7,7 @@ const config: CapacitorConfig = {
   webDir: 'dist',
 
   android: {
-    allowMixedContent: true,
+    allowMixedContent: false,
     captureInput: true,
     initialFocus: true,
   },

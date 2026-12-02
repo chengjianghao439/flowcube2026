@@ -133,6 +133,11 @@ export function usePendingRequests() {
       const stored = readOwnedCriticalPending(auth.user.id)
       if (stored.some(r => isRecord(r) && (r.requestKey === record.requestKey || sameAction(r)))) return false
       saveOwnedCriticalPending(auth.user.id, record)
+      const claimed = update(current => current.some(sameAction) ? current : [...current, record])
+      if (!claimed) {
+        try { removeOwnedCriticalPending(auth.user.id, record.requestKey) } catch { /* ignore */ }
+      }
+      return claimed
     }
     return update(current => current.some(sameAction) ? current : [...current, record])
   }, [endpoint, endpointRevision, generation, update, userId])

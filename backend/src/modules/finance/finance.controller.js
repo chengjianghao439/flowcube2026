@@ -39,7 +39,7 @@ const expenseDetail = async(req,res,next)=>{ try{
   const approverId = expensePermission(req.user, PERMISSIONS.FINANCE_EXPENSE_APPROVE) ? op.operatorId : null
   return successResponse(res, await expenseSvc.findById(+req.params.id, { applicantId: canViewAll ? null : op.operatorId, allowAll: canViewAll, approverId }), '查询成功')
 }catch(e){next(e)} }
-const expenseCreate = async(req,res,next)=>{ try{const op=getOperatorFromRequest(req);return successResponse(res,await expenseSvc.create(req.body,op),'报销单已创建',201)}catch(e){next(e)} }
+const expenseCreate = async(req,res,next)=>{ try{const op=getOperatorFromRequest(req);return successResponse(res,await expenseSvc.create(req.body,op,extractRequestKey(req)),'报销单已创建',201)}catch(e){next(e)} }
 const expenseUpdate = async(req,res,next)=>{ try{const op=getOperatorFromRequest(req);return successResponse(res,await expenseSvc.update(+req.params.id,req.body,op),'保存成功')}catch(e){next(e)} }
 const expenseSubmit = async(req,res,next)=>{ try{const op=getOperatorFromRequest(req);return successResponse(res,await expenseSvc.submit(+req.params.id,op),'已提交审批')}catch(e){next(e)} }
 const expenseWithdraw = async(req,res,next)=>{ try{const op=getOperatorFromRequest(req);return successResponse(res,await expenseSvc.withdraw(+req.params.id,op),'已撤回为草稿')}catch(e){next(e)} }

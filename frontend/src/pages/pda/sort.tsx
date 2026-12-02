@@ -224,9 +224,9 @@ export default function PdaSortPage() {
         binCode: hint.binCode,
         qty: hint.qty,
       }
-      const submitted = await sortAction.run((requestKey) => {
+      const submitted = await sortAction.run((requestKey, config) => {
         submittedSort.current = { requestKey, metadata, generation }
-        return sortDoneApi(metadata.taskId, items, requestKey)
+        return (config ? sortDoneApi(metadata.taskId, items, requestKey, config) : sortDoneApi(metadata.taskId, items, requestKey))
           .then((res) => res as { allSorted: boolean; progress?: string; warning?: string | null })
       }, metadata)
       if (submitted.kind === 'pending') {

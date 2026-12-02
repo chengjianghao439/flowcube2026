@@ -30,6 +30,7 @@ import { PERMISSIONS } from '@/lib/permission-codes'
 import { plasticReadContext, usePdaPlasticReadGuard } from '@/hooks/usePdaPlasticReadGuard'
 import { usePdaSplitRecovery } from '@/hooks/usePdaSplitRecovery'
 import { formatPdaActionError, formatPdaInventoryError } from '@/utils/displayFormatters'
+import { quantityInputError, roundQuantity } from '@/lib/qtyStep'
 
 type Mode = 'repack' | 'split'
 const LEGACY_PAGE_TITLE = '塑料盒作业'
@@ -161,10 +162,15 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
     if (!active || !contextCurrent || !canExecute || !boxId) return
     let body: { perBoxQty?: number; boxCount?: number; items?: number[] }
     if (repackMode === 'list') {
-      const list = itemsStr.split(/[\s,，]+/).filter(Boolean).map(Number)
-      if (!list.length) { err('请填写逐箱数量'); return }
+      const tokens = itemsStr.split(/[\s,，]+/).filter(Boolean)
+      if (!tokens.length) { err('请填写逐箱数量'); return }
+      for (const token of tokens) {
+        const tokenErr = quantityInputError(token)
+        if (tokenErr) { err(`逐箱数量「${token}」${tokenErr}`); return }
+      }
+      const list = tokens.map(Number)
       if (list.some((v) => !Number.isFinite(v) || v <= 0)) { err('逐箱数量必须是大于 0 的数字'); return }
-      const sum = list.reduce((a, b) => a + b, 0)
+      const sum = roundQuantity(list.reduce((a, b) => a + b, 0))
       if (sum > remaining) { err(`合计 ${sum} 超过盒内余量 ${remaining}`); return }
       body = { items: list }
     } else {
@@ -172,12 +178,15 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
       const cnt = Number(boxCount)
       if (!Number.isFinite(per) || per <= 0) { err('每箱数量无效'); return }
       if (!Number.isInteger(cnt) || cnt <= 0) { err('箱数无效'); return }
-      if (per * cnt > remaining) { err(`合计 ${per * cnt} 超过盒内余量 ${remaining}`); return }
+      const total = roundQuantity(per * cnt)
+      if (total > remaining) { err(`合计 ${total} 超过盒内余量 ${remaining}`); return }
       body = { perBoxQty: per, boxCount: cnt }
     }
     try {
       const res = await repackAction.run(
-        (requestKey) => repackPlasticBoxApi(boxId, body, requestKey, 'pda'),
+        (requestKey, config) => config
+          ? repackPlasticBoxApi(boxId, body, requestKey, 'pda', config)
+          : repackPlasticBoxApi(boxId, body, requestKey, 'pda'),
         // 原提交快照：原盒 + 原箱数/清单（不依赖界面当前值）
         // remaining 也冻结进快照：重挂后若只剩默认 0，会把原提交清单算成「盒内 0 / 负留量」
         { boxId, barcode, mode: repackMode, remaining, ...body },
@@ -264,10 +273,10 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
   useEffect(() => { onWorkStateChange?.({ hasInput: step !== 'scan', pending }) }, [step, pending, onWorkStateChange])
   const perNum = Number(perBoxQty)
   const cntNum = Number(boxCount)
-  const estTotal = Number.isFinite(perNum) && Number.isInteger(cntNum) && perNum > 0 && cntNum > 0 ? perNum * cntNum : 0
+  const estTotal = Number.isFinite(perNum) && Number.isInteger(cntNum) && perNum > 0 && cntNum > 0 ? Math.round(perNum * cntNum * 100) / 100 : 0
   const listQtys = itemsStr.split(/[\s,，]+/).filter(Boolean).map(Number).filter((v) => Number.isFinite(v) && v > 0)
   const listCount = listQtys.length
-  const listSum = listQtys.reduce((a, b) => a + b, 0)
+  const listSum = Math.round(listQtys.reduce((a, b) => a + b, 0) * 100) / 100
 
   return (
     <div className="flex min-h-screen flex-col bg-background">
@@ -323,14 +332,14 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
                       </div>
                       <div className="flex-1 space-y-1">
                         <label htmlFor={`${fieldId}-box-count`} className="text-xs text-muted-foreground">箱数</label>
-                        <Input id={`${fieldId}-box-count`} data-scanner-manual="true" quantity type="number" inputMode="numeric" min={1} max={100} value={boxCount} disabled={repackLocked}
+                        <Input id={`${fieldId}-box-count`} data-scanner-manual="true" quantity type="number" inputMode="numeric" min={1} max={100} step={1} value={boxCount} disabled={repackLocked}
                           onChange={e => setBoxCount(e.target.value)} className="min-h-11 font-mono text-lg" />
                       </div>
                     </div>
                     <p className="text-xs text-muted-foreground">
                       将生成 <span className="font-semibold text-foreground">{estTotal > 0 ? Math.floor(cntNum) : 0}</span> 个整件码，合计
                       <span className="font-semibold text-foreground"> {estTotal}</span>，盒内留
-                      <span className="font-semibold text-foreground"> {Math.max(0, remaining - estTotal)}</span>
+                      <span className="font-semibold text-foreground"> {Math.max(0, Math.round((remaining - estTotal) * 100) / 100)}</span>
                     </p>
                   </>
                 ) : (
@@ -343,7 +352,7 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
                     <p className="text-xs text-muted-foreground">
                       共 <span className="font-semibold text-foreground">{listCount}</span> 箱，合计
                       <span className="font-semibold text-foreground"> {listSum}</span>，盒内留
-                      <span className="font-semibold text-foreground"> {Math.max(0, remaining - listSum)}</span>
+                      <span className="font-semibold text-foreground"> {Math.max(0, Math.round((remaining - listSum) * 100) / 100)}</span>
                     </p>
                   </>
                 )}
@@ -352,7 +361,7 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
               <>
                 <div className="space-y-1">
                   <label htmlFor={`${fieldId}-split-qty`} className="text-xs text-muted-foreground">拆分数量</label>
-                  <Input id={`${fieldId}-split-qty`} data-scanner-manual="true" quantity type="number" inputMode="decimal" min={1} max={Math.max(0, remaining - 1)}
+                  <Input id={`${fieldId}-split-qty`} data-scanner-manual="true" quantity type="number" inputMode="decimal" min={0.01} max={Math.max(0, roundQuantity(remaining - 0.01))}
                     value={qtyStr} disabled={splitAction.blocked} onChange={e => setQtyStr(e.target.value)} className="min-h-11 font-mono text-lg" />
                 </div>
                 <label className="flex min-h-11 items-center gap-2 text-sm">
@@ -383,11 +392,11 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
         )}
       </div>
 
-      <PdaBottomBar>
-        {step === 'scan' && (
-          <PdaScanner onScan={handleScan} placeholder="扫描塑料盒或库存条码" disabled={!active || !canExecute || loadMut.isPending || splitAction.blocked || repackAction.submitBlocked} />
-        )}
-      </PdaBottomBar>
+      {step === 'scan' && (
+        <PdaBottomBar>
+          <PdaScanner onScan={handleScan} placeholder="扫描塑料盒或库存条码" busy={loadMut.isPending} disabled={!active || !canExecute || loadMut.isPending || splitAction.blocked || repackAction.submitBlocked} />
+        </PdaBottomBar>
+      )}
     </div>
   )
 }

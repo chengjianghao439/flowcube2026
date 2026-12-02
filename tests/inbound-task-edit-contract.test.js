@@ -10,7 +10,7 @@ const read = relative => fs.readFileSync(path.join(base, relative), 'utf8').repl
 const permissions = require(path.join(base, 'constants/permissions')).PERMISSIONS
 function routes() {
   const filename = path.join(base, 'modules/inbound-tasks/inbound-tasks.routes.js'), real = createRequire(filename), module_ = { exports: {} }
-  const noop = () => {}, stubs = { './inbound-tasks.controller': new Proxy({}, { get: () => noop }), '../../middleware/auth': { authMiddleware: noop, requirePermission: code => Object.assign(noop.bind(null), { permission: code }) }, '../../middleware/pdaSession': { pdaSessionRequired: () => noop }, '../../middleware/pdaOnly': { pdaOnly: noop }, './inbound-tasks.suggestion': { putawaySuggestionHandler: noop } }
+  const noop = () => {}, stubs = { './inbound-tasks.controller': new Proxy({}, { get: () => noop }), '../../middleware/auth': { authMiddleware: noop, requirePermission: code => Object.assign(noop.bind(null), { permission: code }) }, '../../middleware/pdaSession': { pdaSessionRequired: () => noop, pdaSessionOptional: () => noop }, '../../middleware/pdaOnly': { pdaOnly: noop }, './inbound-tasks.suggestion': { putawaySuggestionHandler: noop } }
   vm.runInNewContext(fs.readFileSync(filename, 'utf8'), { module: module_, require: id => Object.hasOwn(stubs, id) ? stubs[id] : real(id) }, { filename })
   return module_.exports.stack.filter(l => l.route).map(l => l.route)
 }

@@ -75,7 +75,7 @@ async function beginOperationRequest(conn, { requestKey, action, userId }) {
       forShare: true,
     })
     if (!existing) {
-      throw new AppError('请求结果暂不可确认，请稍后重试', 409)
+      throw new AppError('请求结果暂不可确认，请稍后重试', 409, 'REQUEST_IN_PROGRESS')
     }
     if (Number(existing.status) === STATUS.SUCCESS) {
       return {
@@ -91,7 +91,7 @@ async function beginOperationRequest(conn, { requestKey, action, userId }) {
       }
     }
     if (Number(existing.status) === STATUS.PENDING) {
-      throw new AppError('上次提交结果仍待确认，请刷新或稍后查询结果', 409)
+      throw new AppError('上次提交结果仍待确认，请刷新或稍后查询结果', 409, 'REQUEST_IN_PROGRESS')
     }
     throw new AppError(existing.error_message || '上次提交失败，请重新操作', 409)
   }
@@ -182,6 +182,7 @@ async function beginResourceOperationRequest(conn, { requestKey, action, userId,
         ? '上次提交结果仍待确认，请刷新或稍后查询结果'
         : (legacy.error_message || '上次提交失败，请重新操作'),
       409,
+      Number(legacy.status) === STATUS.PENDING ? 'REQUEST_IN_PROGRESS' : null,
     )
   }
 
@@ -270,6 +271,7 @@ async function beginCreationOperationRequest(conn, { requestKey, action, userId,
         ? '上次提交结果仍待确认，请刷新或稍后查询结果'
         : (legacy.error_message || '上次提交失败，请重新操作'),
       409,
+      Number(legacy.status) === STATUS.PENDING ? 'REQUEST_IN_PROGRESS' : null,
     )
   }
 

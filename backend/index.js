@@ -63,6 +63,11 @@ async function bootstrap() {
   server = app.listen(PORT, () => {
     logger.info(`FlowCube API 已启动 http://localhost:${PORT}  env=${env.NODE_ENV}`, {}, 'Server')
   })
+  // 对齐上游 Nginx/Caddy keep-alive（通常 60s），避免后端先于反向代理断连导致偶发 502；
+  // 保持 requestTimeout = 0，避免小满 SSE 等长流式响应被中途切断。
+  server.keepAliveTimeout = 65_000
+  server.headersTimeout = 66_000
+  server.requestTimeout = 0
   server.on('error', err => { void gracefulShutdown('serverError', err, 1) })
   logger.info('数据库迁移已改为显式执行：请在部署前运行 `npm run migrate`', {}, 'Server')
   startScheduler()

@@ -47,7 +47,7 @@ function createFixture(query) {
     express, zod: require('../../backend/node_modules/zod'), './scan-logs.controller': controller,
     '../../middleware/auth': { authMiddleware(req, _res, next) { req.user = { userId: 7, realName: '合成操作员' }; next() }, requirePermission: () => pass },
     '../../constants/permissions': require('../../backend/src/constants/permissions'),
-    '../../middleware/pdaSession': { pdaSessionRequired: () => pass }, '../../middleware/pdaOnly': { pdaOnly: pass },
+    '../../middleware/pdaSession': { pdaSessionRequired: () => pass, pdaSessionOptional: () => pass }, '../../middleware/pdaOnly': { pdaOnly: pass },
     '../../utils/route': require('../../backend/src/utils/route'),
   })
   const errorHandler = load('backend/src/middleware/errorHandler.js', {

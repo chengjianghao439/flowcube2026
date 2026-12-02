@@ -6,6 +6,7 @@ import { useWorkspaceStore } from '@/store/workspaceStore'
 import { queryClient } from '@/lib/queryClient'
 import { logoutApi } from '@/api/auth'
 import { clearPendingSessionStorage } from './pendingRequestStorage'
+import { clearDeviceBinding, clearDeviceSession } from './pdaDeviceBinding'
 
 function routeLooksLikePda(): boolean {
   const h = (window.location.hash.replace(/^#/, '').split('?')[0] || '/').trim()
@@ -39,7 +40,31 @@ export function performSessionLogout(): void {
   queryClient.clear()
   // 清 PDA 待确认请求（2026-08-30 审计）：跨会话残留会命中上一账号的 pending 误报「结果待确认」
   clearPendingSessionStorage()
+  // 退出时清理操作员期间的设备票据与默认打印机记忆（保留机器级设备绑定凭据，换班登录后重新换票）
+  void clearDeviceSession({ resetKnownWarehouse: true })
+  try {
+    localStorage.removeItem('flowcube:pdaLabelPrinterId')
+    localStorage.removeItem('flowcube:pdaLabelPrinterMeta')
+  } catch { /* ignore */ }
   // fire-and-forget：不阻塞本地登出跳转
   void logoutApi(refreshToken)
   redirectReplaceToLogin()
+}
+
+/**
+ * 切换或恢复服务器地址时清理旧服务器的员工登录态与设备绑定，防止向新服务器发送原服务器凭据；
+ * 保留原服务器名下的待核对记录（每条记录均按 endpoint 归属隔离，切回原服务器仍可核对）。
+ */
+export async function resetSessionForServerSwitch(options?: { redirect?: boolean }): Promise<void> {
+  useWorkspaceStore.getState().closeAll()
+  useAuthStore.getState().logout()
+  queryClient.clear()
+  await clearDeviceBinding()
+  try {
+    localStorage.removeItem('flowcube:pdaLabelPrinterId')
+    localStorage.removeItem('flowcube:pdaLabelPrinterMeta')
+  } catch { /* ignore */ }
+  if (options?.redirect !== false) {
+    redirectReplaceToLogin()
+  }
 }

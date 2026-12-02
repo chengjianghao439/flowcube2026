@@ -221,12 +221,18 @@ function versionInfo(app, manifest) {
   return { current: app.getVersion(), version: manifest.version, notes: manifest.notes }
 }
 
+const AUTO_RECHECKABLE_STAGES = new Set(['idle', 'current', 'error', 'cancelled'])
+
+function canAutoRecheckStage(stage) {
+  return AUTO_RECHECKABLE_STAGES.has(stage)
+}
+
 async function checkAppUpdate(app, win, { manual = false } = {}) {
   if (!supportsWindowsUpdate(app)) {
     if (manual) publish(win, { stage: 'unsupported', current: app.getVersion(), message: '自动更新适用于 Windows 安装版。' })
     return
   }
-  if (active || state.stage === 'installing' || (!manual && state.stage !== 'idle')) return
+  if (active || state.stage === 'installing' || (!manual && !canAutoRecheckStage(state.stage))) return
   const controller = new AbortController()
   active = controller
   let info = { current: app.getVersion() }

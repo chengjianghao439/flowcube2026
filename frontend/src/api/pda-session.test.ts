@@ -73,15 +73,28 @@ test('主动取消当前心跳保留仍有效的设备票据', async () => {
   expect(getDeviceSession()?.token).toBe('A-device')
 })
 
-test('当前心跳正常失败仍清理旧票据，后续凭据换票可恢复', async () => {
+test('当前心跳遇到 403 拒绝时清理旧票据，后续凭据换票可恢复', async () => {
   transport = async config => {
-    if (config.url === '/pda/sessions/renew') throw new AxiosError('offline', 'ECONNABORTED', config)
+    if (config.url === '/pda/sessions/renew') {
+      throw new AxiosError('revoked', 'ERR_BAD_REQUEST', config, undefined, {
+        ...ok(config, ''), status: 403, data: { code: 'PDA_SESSION_REQUIRED' },
+      })
+    }
     return ok(config, 'recovered-device')
   }
   expect(await renewDeviceSession()).toBeNull()
   expect(getDeviceSession()).toBeNull()
   expect((await ensureDeviceSession())?.token).toBe('recovered-device')
   expect(getDeviceSession()?.token).toBe('recovered-device')
+})
+
+test('当前心跳遇到瞬时网络超时保留仍有效的设备票据', async () => {
+  transport = async config => {
+    if (config.url === '/pda/sessions/renew') throw new AxiosError('offline', 'ECONNABORTED', config)
+    return ok(config, 'recovered-device')
+  }
+  expect(await renewDeviceSession()).toBeNull()
+  expect(getDeviceSession()?.token).toBe('A-device')
 })
 
 test('当前心跳成功保存续期票据', async () => {
@@ -232,4 +245,33 @@ test('原生票据已在内存生效但持久化尚未完成时仍共享原换�
   const tickets = await Promise.all([first,second])
   expect(calls).toHaveLength(1)
   expect(tickets.map(item=>item?.token)).toEqual(['renewed-device','renewed-device'])
+})
+
+test('切换服务器地址后不复用原服务器设备凭据与票据，且切服重置清除旧登录但保留待核对记录', async () => {
+  localStorage.setItem('API_BASE_URL', 'https://custom-a.example.com')
+  await saveDeviceCredential('dev-server-a', 'secret-a')
+  await saveDeviceSession(session('ticket-a'))
+  expect(getDeviceCredential()?.deviceCode).toBe('dev-server-a')
+  expect(getDeviceSession()?.token).toBe('ticket-a')
+
+  // 切到另一服务器后，原服务器的凭据与票据立即隔离不可读
+  localStorage.setItem('API_BASE_URL', 'https://default-b.example.com')
+  expect(getDeviceCredential()).toBeNull()
+  expect(getDeviceSession()).toBeNull()
+
+  // 切回原服务器并写入待核对记录后执行 resetSessionForServerSwitch
+  localStorage.setItem('API_BASE_URL', 'https://custom-a.example.com')
+  localStorage.setItem('pda_pending_request_confirmations', JSON.stringify({ version: 2, userId: 1, records: [{ action: 'warehouse.pack-done', requestKey: 'k-1' }] }))
+  const { resetSessionForServerSwitch } = await import('@/lib/authSession')
+  await resetSessionForServerSwitch({ redirect: false })
+
+  expect(useAuthStore.getState().isAuthenticated).toBe(false)
+  expect(useAuthStore.getState().token).toBeNull()
+  expect(useAuthStore.getState().refreshToken).toBeNull()
+  expect(getDeviceCredential()).toBeNull()
+  expect(getDeviceSession()).toBeNull()
+  // 待核对记录保留，防止丢失原服务器未核对操作
+  expect(localStorage.getItem('pda_pending_request_confirmations')).toContain('k-1')
+  localStorage.removeItem('API_BASE_URL')
+  localStorage.removeItem('pda_pending_request_confirmations')
 })

@@ -1,51 +1,472 @@
 import axios from 'axios'
 import client, { ApiClientError, getApiClientBaseURL } from './client'
 import { useAuthStore } from '@/store/authStore'
+import { useCompanyStore } from '@/store/companyStore'
 import type { ApiResponse } from '@/types'
+import type {
+  AgentAuditLogItem,
+  AgentAuditSummary,
+  AgentCapabilitiesResponse,
+  AgentMeResponse,
+  AgentMessage,
+  AgentProposal,
+  AgentSession,
+  AgentToolTrace,
+  AgentTurnResult,
+  AgentUiBlock,
+} from '@/components/agent/types'
 
 export class AssistantRequestError extends Error {
-  constructor(message: string, readonly status: number, readonly code?: string) { super(message) }
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code?: string,
+    readonly data?: unknown,
+  ) {
+    super(message)
+  }
 }
 
-/** 小满与 ERP 使用同一服务器、登录与续期；未知结果交给原任务恢复。 */
-export async function requestAssistant<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
-  const baseURL = getApiClientBaseURL()
-  const generation = useAuthStore.getState().sessionGeneration
+function resolveCurrentCompanyId(): number {
+  const raw = Number(useCompanyStore.getState().companyId)
+  return Number.isInteger(raw) && raw > 0 ? raw : 1
+}
+
+interface AssistantRequestContext {
+  baseURL: string
+  generation: number
+  userId: number | null
+  companyId: number
+}
+
+function captureAssistantContext(): AssistantRequestContext {
+  const auth = useAuthStore.getState()
+  const rawUid = auth.user?.id
+  return {
+    baseURL: getApiClientBaseURL() || '',
+    generation: auth.sessionGeneration,
+    userId: rawUid != null ? Number(rawUid) : null,
+    companyId: resolveCurrentCompanyId(),
+  }
+}
+
+function getAssistantContextDriftError(origin: AssistantRequestContext): Error | null {
+  const auth = useAuthStore.getState()
+  const currentBaseURL = getApiClientBaseURL() || ''
+  const rawUid = auth.user?.id
+  const currentUserId = rawUid != null ? Number(rawUid) : null
+  if (
+    auth.sessionGeneration !== origin.generation
+    || currentUserId !== origin.userId
+    || currentBaseURL !== origin.baseURL
+  ) {
+    return new DOMException('连接或登录状态已变化', 'AbortError')
+  }
+  if (resolveCurrentCompanyId() !== origin.companyId) {
+    return new AssistantRequestError('当前账套已切换，请重新发起请求', 409, 'COMPANY_SCOPE_CHANGED')
+  }
+  return null
+}
+
+function assertAssistantContextUnchanged(origin: AssistantRequestContext): void {
+  const drift = getAssistantContextDriftError(origin)
+  if (drift) throw drift
+}
+
+async function assistantJson<T>(
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
+  path: string,
+  body?: unknown,
+  params?: Record<string, unknown>,
+  signal?: AbortSignal,
+  timeout = 45000,
+  originContext?: AssistantRequestContext,
+): Promise<T> {
+  const origin = originContext ?? captureAssistantContext()
+  assertAssistantContextUnchanged(origin)
   try {
     const response = await client.request<ApiResponse<T>>({
-      url: `/assistant${path}`, method: body === undefined ? 'GET' : 'POST', data: body,
-      baseURL, signal, timeout: 60000, skipGlobalError: true,
-      _erpApiFallbackTried: true, _authSessionGeneration: generation,
+      url: `/assistant${path}`,
+      method,
+      data: body,
+      params,
+      baseURL: origin.baseURL,
+      signal,
+      timeout,
+      skipGlobalError: true,
+      _erpApiFallbackTried: true,
+      _authSessionGeneration: origin.generation,
+      _companyScopeId: origin.companyId,
     })
-    if (signal?.aborted || generation !== useAuthStore.getState().sessionGeneration || baseURL !== getApiClientBaseURL()) {
-      throw new DOMException('连接或登录状态已变化', 'AbortError')
+    if (signal?.aborted) {
+      throw new DOMException('请求已中止', 'AbortError')
     }
+    assertAssistantContextUnchanged(origin)
     const envelope = response.data
-    if (!envelope || envelope.success !== true || !envelope.data || typeof envelope.data !== 'object') {
-      throw new AssistantRequestError('暂时没能取得完整结果，请查询原任务后再继续。', 502)
+    if (!envelope || envelope.success !== true) {
+      throw new AssistantRequestError(envelope?.message || '请求失败，请稍后重试。', 502)
     }
-    return envelope.data
+    return envelope.data as T
   } catch (cause) {
-    if (axios.isCancel(cause)) throw new DOMException('请求已中止', 'AbortError')
-    if (cause instanceof ApiClientError) throw new AssistantRequestError(cause.message, cause.status ?? 0, cause.code ?? undefined)
+    if (axios.isCancel(cause)) {
+      assertAssistantContextUnchanged(origin)
+      throw new DOMException('请求已中止', 'AbortError')
+    }
+    if (cause instanceof ApiClientError) {
+      throw new AssistantRequestError(cause.message, cause.status ?? 0, cause.code ?? undefined)
+    }
     throw cause
   }
 }
+
+export async function requestAssistant<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  return assistantJson<T>(body === undefined ? 'GET' : 'POST', path, body, undefined, signal, 60000)
+}
+
+export interface AgentStreamCallbacks {
+  onStepStatus?: (label: string) => void
+  onReasoningDelta?: (delta: string) => void
+  onTextDelta?: (delta: string) => void
+  onToolStart?: (trace: AgentToolTrace) => void
+  onToolResult?: (trace: AgentToolTrace) => void
+  onUiBlock?: (block: AgentUiBlock) => void
+  onProposalCreated?: (proposal: AgentProposal) => void
+  onProposalUpdated?: (proposal: AgentProposal, status?: string) => void
+}
+
+const STREAM_IDLE_TIMEOUT_MS = 95_000
+
+async function streamAssistantEndpoint<T>(
+  path: string,
+  body: Record<string, unknown>,
+  callbacks: AgentStreamCallbacks = {},
+  signal?: AbortSignal,
+): Promise<T> {
+  const origin = captureAssistantContext()
+  const token = useAuthStore.getState().token
+
+  const isTestEnv = import.meta.env?.MODE === 'test'
+  if (isTestEnv || !token || typeof fetch !== 'function' || typeof ReadableStream === 'undefined') {
+    const fallbackPath = path.replace(/-stream$/, '').replace(/\/turns\/stream$/, '/turns')
+    return assistantJson<T>('POST', fallbackPath === '/chat' ? '/chat' : fallbackPath, body, undefined, signal, 90000, origin)
+  }
+
+  const streamUrl = `${origin.baseURL.replace(/\/$/, '')}/assistant${path}`
+  const ctrl = new AbortController()
+  let timedOut = false
+  let contextDriftErr: Error | null = null
+  let idleTimer: ReturnType<typeof setTimeout> | null = null
+  let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null
+  const resetIdle = () => {
+    if (idleTimer) clearTimeout(idleTimer)
+    idleTimer = setTimeout(() => {
+      timedOut = true
+      ctrl.abort()
+    }, STREAM_IDLE_TIMEOUT_MS)
+  }
+  const checkDrift = (): Error | null => {
+    if (!contextDriftErr) {
+      contextDriftErr = getAssistantContextDriftError(origin)
+    }
+    if (contextDriftErr) {
+      ctrl.abort()
+      void activeReader?.cancel().catch(() => {})
+    }
+    return contextDriftErr
+  }
+  const onAbort = () => ctrl.abort()
+  signal?.addEventListener('abort', onAbort, { once: true })
+  const unsubCompany = typeof useCompanyStore.subscribe === 'function'
+    ? useCompanyStore.subscribe(() => { checkDrift() })
+    : null
+  const unsubAuth = typeof useAuthStore.subscribe === 'function'
+    ? useAuthStore.subscribe(() => { checkDrift() })
+    : null
+  resetIdle()
+
+  try {
+    const res = await fetch(streamUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+        Authorization: `Bearer ${token}`,
+        'X-Company-Id': String(origin.companyId),
+      },
+      body: JSON.stringify(body),
+      signal: ctrl.signal,
+    })
+
+    if (res.status === 401 || res.status === 404) {
+      assertAssistantContextUnchanged(origin)
+      const fallbackPath = path.replace(/-stream$/, '').replace(/\/turns\/stream$/, '/turns')
+      return assistantJson<T>('POST', fallbackPath, body, undefined, signal, 90000, origin)
+    }
+
+    const driftBeforeRead = checkDrift()
+    if (driftBeforeRead) {
+      void res.body?.cancel?.().catch(() => {})
+      throw driftBeforeRead
+    }
+
+    const contentType = String(res.headers.get('content-type') || '').toLowerCase()
+    if (!res.ok || !contentType.includes('text/event-stream') || !res.body) {
+      let msg = `请求失败（${res.status}）`
+      let code: string | undefined
+      let data: unknown
+      try {
+        const parsed = await res.json() as { message?: string; code?: string; data?: unknown }
+        if (parsed?.message) msg = parsed.message
+        code = parsed?.code
+        data = parsed?.data
+      } catch { /* ignore */ }
+      assertAssistantContextUnchanged(origin)
+      throw new AssistantRequestError(msg, res.status, code, data)
+    }
+
+    const reader = res.body.getReader()
+    activeReader = reader
+    const decoder = new TextDecoder('utf-8')
+    let buffer = ''
+    let eventName = 'message'
+    let dataLines: string[] = []
+    let finalData: T | null = null
+    let streamErr: AssistantRequestError | null = null
+
+    const dispatchEvent = (evt: string, rawData: string): boolean => {
+      if (checkDrift()) return false
+      if (!rawData) return true
+      let parsed: Record<string, unknown>
+      try { parsed = JSON.parse(rawData) as Record<string, unknown> } catch { return true }
+      if (checkDrift()) return false
+
+      if (evt === 'step_status' || evt === 'status') {
+        callbacks.onStepStatus?.(String(parsed.label || ''))
+      } else if (evt === 'reasoning_delta') {
+        callbacks.onReasoningDelta?.(String(parsed.delta || ''))
+      } else if (evt === 'text_delta') {
+        callbacks.onTextDelta?.(String(parsed.delta || ''))
+      } else if (evt === 'tool_start') {
+        callbacks.onToolStart?.({
+          toolCallId: String(parsed.toolCallId || ''),
+          toolName: String(parsed.toolName || ''),
+          label: String(parsed.label || parsed.toolName || ''),
+          riskTier: (parsed.riskTier as 'R0' | 'R1' | 'R2') || 'R0',
+          status: 'running',
+        })
+      } else if (evt === 'tool_result') {
+        callbacks.onToolResult?.({
+          toolCallId: String(parsed.toolCallId || ''),
+          toolName: String(parsed.toolName || ''),
+          label: String(parsed.label || parsed.toolName || ''),
+          status: (parsed.status as AgentToolTrace['status']) || 'ok',
+          durationMs: Number(parsed.durationMs || 0),
+          cached: Boolean(parsed.cached),
+          error: parsed.error ? String(parsed.error) : null,
+        })
+      } else if (evt === 'ui_block') {
+        callbacks.onUiBlock?.(parsed as unknown as AgentUiBlock)
+      } else if (evt === 'proposal_created' && parsed.proposal) {
+        callbacks.onProposalCreated?.(parsed.proposal as AgentProposal)
+      } else if (evt === 'proposal_updated' && parsed.proposal) {
+        callbacks.onProposalUpdated?.(parsed.proposal as AgentProposal, parsed.status ? String(parsed.status) : undefined)
+      } else if (evt === 'done') {
+        if (parsed.success === true && parsed.data !== undefined) {
+          finalData = parsed.data as T
+        }
+      } else if (evt === 'error') {
+        streamErr = new AssistantRequestError(
+          String(parsed.message || '小满处理异常，请稍后重试'),
+          Number(parsed.status || 500),
+          parsed.code ? String(parsed.code) : undefined,
+          parsed.data,
+        )
+      }
+      return true
+    }
+
+    while (true) {
+      const driftBeforeChunk = checkDrift()
+      if (driftBeforeChunk) throw driftBeforeChunk
+      const { value, done } = await reader.read()
+      const driftAfterChunk = checkDrift()
+      if (driftAfterChunk) throw driftAfterChunk
+      if (done) break
+      resetIdle()
+      buffer += decoder.decode(value, { stream: true })
+      const lines = buffer.split(/\r?\n/)
+      buffer = lines.pop() || ''
+      for (const rawLine of lines) {
+        if (rawLine === '') {
+          if (dataLines.length) {
+            const ok = dispatchEvent(eventName, dataLines.join('\n'))
+            dataLines = []
+            if (!ok) throw checkDrift()!
+          }
+          eventName = 'message'
+          continue
+        }
+        if (rawLine.startsWith(':')) continue
+        if (rawLine.startsWith('event:')) {
+          eventName = rawLine.slice(6).trim()
+        } else if (rawLine.startsWith('data:')) {
+          dataLines.push(rawLine.slice(5).trimStart())
+        }
+      }
+    }
+    if (dataLines.length) {
+      const ok = dispatchEvent(eventName, dataLines.join('\n'))
+      if (!ok) throw checkDrift()!
+    }
+
+    assertAssistantContextUnchanged(origin)
+    if (streamErr) throw streamErr
+    if (finalData === null) {
+      throw new AssistantRequestError('流式响应提前中断，请刷新查看对话状态。', 502, 'STREAM_INCOMPLETE')
+    }
+    return finalData
+  } catch (err) {
+    const drift = contextDriftErr ?? getAssistantContextDriftError(origin)
+    if (drift) throw drift
+    if (timedOut) {
+      throw new AssistantRequestError('等待小满响应超时，请稍后重试或查看原对话状态。', 408, 'STREAM_TIMEOUT')
+    }
+    throw err
+  } finally {
+    unsubCompany?.()
+    unsubAuth?.()
+    if (idleTimer) clearTimeout(idleTimer)
+    signal?.removeEventListener('abort', onAbort)
+  }
+}
+
+// ─── 小满 2.0 会话、流式推理与提案接口 ───────────────────────────────────────
+export const getAssistantMeApi = (signal?: AbortSignal) =>
+  assistantJson<AgentMeResponse>('GET', '/me', undefined, undefined, signal)
+
+export const getAssistantCapabilitiesApi = (signal?: AbortSignal) =>
+  assistantJson<AgentCapabilitiesResponse>('GET', '/capabilities', undefined, undefined, signal)
+
+export const listAssistantSessionsApi = (params?: { keyword?: string; limit?: number; offset?: number }, signal?: AbortSignal) =>
+  assistantJson<{ sessions: AgentSession[] }>('GET', '/sessions', undefined, params, signal)
+
+export const createAssistantSessionApi = (body?: { title?: string; activeContext?: Record<string, unknown> | null }) =>
+  assistantJson<{ session: AgentSession }>('POST', '/sessions', body || {})
+
+export const getAssistantSessionDetailApi = (sessionId: string, signal?: AbortSignal) =>
+  assistantJson<{ session: AgentSession; messages: AgentMessage[]; proposals: AgentProposal[] }>(
+    'GET',
+    `/sessions/${encodeURIComponent(sessionId)}`,
+    undefined,
+    undefined,
+    signal,
+  )
+
+export const renameAssistantSessionApi = (sessionId: string, title: string) =>
+  assistantJson<{ session: AgentSession }>('PATCH', `/sessions/${encodeURIComponent(sessionId)}/title`, { title })
+
+export const deleteAssistantSessionApi = (sessionId: string) =>
+  assistantJson<{ id: string; deleted: boolean }>('DELETE', `/sessions/${encodeURIComponent(sessionId)}`)
+
+export function streamAgentTurn(
+  params: {
+    sessionId?: string | null
+    message: string
+    activeContext?: Record<string, unknown> | null
+  },
+  callbacks: AgentStreamCallbacks = {},
+  signal?: AbortSignal,
+): Promise<AgentTurnResult> {
+  const path = params.sessionId
+    ? `/sessions/${encodeURIComponent(params.sessionId)}/turns/stream`
+    : '/chat-stream'
+  return streamAssistantEndpoint<AgentTurnResult>(
+    path,
+    {
+      ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+      message: params.message,
+      ...(params.activeContext ? { activeContext: params.activeContext } : {}),
+    },
+    callbacks,
+    signal,
+  )
+}
+
+export interface ProposalActionResult {
+  status: string
+  proposal: AgentProposal
+  error?: { code?: string; message?: string } | null
+  continued?: AgentTurnResult | null
+  recovered?: boolean
+}
+
+export function streamApproveProposal(
+  proposalId: string,
+  body: { revision?: number; resume?: boolean },
+  callbacks: AgentStreamCallbacks = {},
+  signal?: AbortSignal,
+): Promise<ProposalActionResult> {
+  return streamAssistantEndpoint<ProposalActionResult>(
+    `/proposals/${encodeURIComponent(proposalId)}/approve-stream`,
+    body,
+    callbacks,
+    signal,
+  )
+}
+
+export function streamBatchApproveProposals(
+  items: { proposalId: string; revision?: number }[],
+  callbacks: AgentStreamCallbacks = {},
+  signal?: AbortSignal,
+): Promise<{ results: ProposalActionResult[]; continued?: AgentTurnResult | null }> {
+  return streamAssistantEndpoint<{ results: ProposalActionResult[]; continued?: AgentTurnResult | null }>(
+    '/proposals/batch-approve-stream',
+    { items, resume: true },
+    callbacks,
+    signal,
+  )
+}
+
+export const listAssistantAuditLogsApi = (params?: {
+  userId?: number
+  sessionId?: string
+  toolName?: string
+  status?: string
+  days?: number
+  limit?: number
+}) =>
+  assistantJson<{ logs: AgentAuditLogItem[]; summary?: AgentAuditSummary | null }>('GET', '/audit-logs', undefined, params)
+
+export function streamRejectProposal(
+  proposalId: string,
+  body: { reason?: string; resume?: boolean } = {},
+  callbacks: AgentStreamCallbacks = {},
+  signal?: AbortSignal,
+): Promise<ProposalActionResult> {
+  return streamAssistantEndpoint<ProposalActionResult>(
+    `/proposals/${encodeURIComponent(proposalId)}/reject-stream`,
+    body,
+    callbacks,
+    signal,
+  )
+}
+
+export const recoverProposalApi = (proposalId: string, signal?: AbortSignal) =>
+  assistantJson<ProposalActionResult>('POST', `/proposals/${encodeURIComponent(proposalId)}/recover`, {}, undefined, signal, 60000)
 
 function parseFilenameFromHeader(header: unknown, fallback: string): string {
   const raw = typeof header === 'string' ? header : ''
   const utf8Match = /filename\*\s*=\s*UTF-8''([^;\s]+)/i.exec(raw)
   if (utf8Match?.[1]) {
-    try { return decodeURIComponent(utf8Match[1]) } catch { /* ignore malformed encoding */ }
+    try { return decodeURIComponent(utf8Match[1]) } catch { /* ignore */ }
   }
   const plainMatch = /filename\s*=\s*"?([^";\r\n]+)"?/i.exec(raw)
   if (plainMatch?.[1]) return plainMatch[1].trim()
   return fallback
 }
 
-/** 导出小满待确认或已保存的销售/采购草稿（Excel 或 PDF），沿用同一鉴权与会话保护。 */
-export async function downloadAssistantDraft(
-  taskId: string,
+export async function downloadProposalDraft(
+  proposalId: string,
   format: 'xlsx' | 'pdf',
   signal?: AbortSignal,
 ): Promise<{ blob: Blob; filename: string }> {
@@ -53,36 +474,36 @@ export async function downloadAssistantDraft(
   const generation = useAuthStore.getState().sessionGeneration
   try {
     const response = await client.request<Blob>({
-      url: `/assistant/tasks/${encodeURIComponent(taskId)}/export`,
+      url: `/assistant/proposals/${encodeURIComponent(proposalId)}/export`,
       method: 'GET',
       params: { format },
       responseType: 'blob',
-      baseURL, signal, timeout: 60000, skipGlobalError: true,
-      _erpApiFallbackTried: true, _authSessionGeneration: generation,
+      baseURL,
+      signal,
+      timeout: 60000,
+      skipGlobalError: true,
+      _erpApiFallbackTried: true,
+      _authSessionGeneration: generation,
     })
     if (signal?.aborted || generation !== useAuthStore.getState().sessionGeneration || baseURL !== getApiClientBaseURL()) {
       throw new DOMException('连接或登录状态已变化', 'AbortError')
     }
     const blob = response.data instanceof Blob ? response.data : new Blob([response.data])
     const disposition = response.headers?.['content-disposition']
-    const filename = parseFilenameFromHeader(disposition, `草稿_${taskId.slice(0, 8)}.${format}`)
+    const filename = parseFilenameFromHeader(disposition, `草稿_${proposalId.slice(0, 8)}.${format}`)
     return { blob, filename }
   } catch (cause) {
     if (axios.isCancel(cause)) throw new DOMException('请求已中止', 'AbortError')
-    if (cause instanceof ApiClientError) throw new AssistantRequestError(cause.message, cause.status ?? 0, cause.code ?? undefined)
-    if (axios.isAxiosError(cause) && cause.response?.data instanceof Blob) {
-      try {
-        const text = await cause.response.data.text()
-        const parsed = JSON.parse(text) as { message?: string; code?: string }
-        throw new AssistantRequestError(parsed.message || '导出草稿失败，请稍后重试。', cause.response.status, parsed.code)
-      } catch (inner) {
-        if (inner instanceof AssistantRequestError) throw inner
-      }
+    if (cause instanceof ApiClientError) {
+      throw new AssistantRequestError(cause.message, cause.status ?? 0, cause.code ?? undefined)
     }
     throw cause
   }
 }
 
+export const downloadAssistantDraft = downloadProposalDraft
+
+// ─── 个人记忆、反馈、经验库、往来备注与做单巡检（完整保留）───────────────────────
 export type AssistantMemoryCategory =
   | 'default_warehouse'
   | 'customer_alias'
@@ -143,180 +564,6 @@ export interface AssistantExperienceRule {
   hitCount: number
   createdAt: string
   updatedAt: string
-}
-
-async function assistantJson<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, body?: unknown, params?: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
-  const baseURL = getApiClientBaseURL()
-  const generation = useAuthStore.getState().sessionGeneration
-  try {
-    const response = await client.request<ApiResponse<T>>({
-      url: `/assistant${path}`,
-      method,
-      data: body,
-      params,
-      baseURL,
-      signal,
-      timeout: 30000,
-      skipGlobalError: true,
-      _erpApiFallbackTried: true,
-      _authSessionGeneration: generation,
-    })
-    if (signal?.aborted || generation !== useAuthStore.getState().sessionGeneration || baseURL !== getApiClientBaseURL()) {
-      throw new DOMException('连接或登录状态已变化', 'AbortError')
-    }
-    if (!response.data || response.data.success !== true) {
-      throw new AssistantRequestError(response.data?.message || '操作失败', response.status)
-    }
-    return response.data.data
-  } catch (cause) {
-    if (axios.isCancel(cause)) throw new DOMException('请求已中止', 'AbortError')
-    if (cause instanceof ApiClientError) throw new AssistantRequestError(cause.message, cause.status ?? 0, cause.code ?? undefined)
-    throw cause
-  }
-}
-
-export const deleteAssistantTask = (taskId: string, signal?: AbortSignal) =>
-  assistantJson<{ deleted: boolean; id: string }>('DELETE', `/tasks/${encodeURIComponent(taskId)}`, undefined, undefined, signal)
-
-export const clearCompletedAssistantTasks = (signal?: AbortSignal) =>
-  assistantJson<{ deletedCount: number }>('DELETE', '/tasks/completed', undefined, undefined, signal)
-
-export const cancelAssistantDraft = <T>(taskId: string, revision: number, signal?: AbortSignal) =>
-  assistantJson<T>('POST', `/tasks/${encodeURIComponent(taskId)}/cancel`, { revision }, undefined, signal)
-
-/** 通过 SSE 流式接收小满步骤进度与最终答复；若令牌需刷新或环境不支持流式，则无缝回退 /assistant/chat。 */
-const STREAM_IDLE_TIMEOUT_MS = 75_000
-
-export async function streamAssistantChat<T>(
-  body: unknown,
-  onStatus?: (label: string) => void,
-  signal?: AbortSignal,
-): Promise<T> {
-  const baseURL = getApiClientBaseURL()
-  const auth = useAuthStore.getState()
-  const generation = auth.sessionGeneration
-  const token = auth.token
-  if (!token || typeof fetch !== 'function' || typeof ReadableStream === 'undefined') {
-    return requestAssistant<T>('/chat', body, signal)
-  }
-  const url = `${(baseURL || '/api').replace(/\/$/, '')}/assistant/chat-stream`
-  const streamController = new AbortController()
-  let streamTimedOut = false
-  let idleTimer: ReturnType<typeof setTimeout> | null = null
-  const resetIdleTimer = () => {
-    if (idleTimer != null) clearTimeout(idleTimer)
-    idleTimer = setTimeout(() => {
-      streamTimedOut = true
-      streamController.abort()
-    }, STREAM_IDLE_TIMEOUT_MS)
-  }
-  const onCallerAbort = () => streamController.abort()
-  if (signal?.aborted) throw new DOMException('请求已中止', 'AbortError')
-  signal?.addEventListener('abort', onCallerAbort, { once: true })
-  const cleanupStreamGuard = () => {
-    if (idleTimer != null) {
-      clearTimeout(idleTimer)
-      idleTimer = null
-    }
-    signal?.removeEventListener('abort', onCallerAbort)
-  }
-
-  let res: Response
-  try {
-    resetIdleTimer()
-    res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'text/event-stream',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify(body),
-      signal: streamController.signal,
-    })
-  } catch {
-    cleanupStreamGuard()
-    if (signal?.aborted) throw new DOMException('请求已中止', 'AbortError')
-    if (streamTimedOut) {
-      throw new AssistantRequestError('小满响应超时，请稍后重试或到「最近记录」查看原任务。', 504, 'ASSISTANT_STREAM_TIMEOUT')
-    }
-    return requestAssistant<T>('/chat', body, signal)
-  }
-
-  // 401 交由 axios client 走正式 refresh token 续期；非 SSE 响应同样回退
-  const contentType = res.headers.get('content-type') || ''
-  if (res.status === 401 || !res.ok || !contentType.includes('text/event-stream') || !res.body) {
-    cleanupStreamGuard()
-    if (res.status >= 400 && res.status < 500 && res.status !== 401 && res.status !== 404) {
-      try {
-        const errBody = await res.json() as { message?: string; code?: string }
-        throw new AssistantRequestError(errBody.message || '请求失败', res.status, errBody.code)
-      } catch (inner) {
-        if (inner instanceof AssistantRequestError) throw inner
-      }
-    }
-    return requestAssistant<T>('/chat', body, signal)
-  }
-
-  const reader = res.body.getReader()
-  const decoder = new TextDecoder()
-  let buffer = ''
-  let donePayload: T | null = null
-  let streamError: AssistantRequestError | null = null
-
-  const consumeChunk = (chunk: string) => {
-    let eventName = 'message'
-    let dataText = ''
-    for (const line of chunk.split(/\r?\n/)) {
-      if (line.startsWith('event:')) eventName = line.slice(6).trim()
-      else if (line.startsWith('data:')) dataText += line.slice(5).trim()
-    }
-    if (!dataText) return
-    try {
-      const parsed = JSON.parse(dataText) as Record<string, unknown>
-      if (eventName === 'status' && typeof parsed.label === 'string') {
-        onStatus?.(parsed.label)
-      } else if (eventName === 'done' && parsed.success === true && parsed.data && typeof parsed.data === 'object') {
-        donePayload = parsed.data as T
-      } else if (eventName === 'error') {
-        streamError = new AssistantRequestError(
-          typeof parsed.message === 'string' ? parsed.message : '操作失败',
-          typeof parsed.status === 'number' ? parsed.status : 500,
-          typeof parsed.code === 'string' ? parsed.code : undefined,
-        )
-      }
-    } catch { /* ignore malformed partial chunk */ }
-  }
-
-  try {
-    while (true) {
-      resetIdleTimer()
-      const { value, done } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      const chunks = buffer.split(/\r?\n\r?\n/)
-      buffer = chunks.pop() || ''
-      for (const chunk of chunks) consumeChunk(chunk)
-    }
-    buffer += decoder.decode()
-    if (buffer.trim()) consumeChunk(buffer)
-  } catch (err) {
-    if (signal?.aborted) throw new DOMException('请求已中止', 'AbortError')
-    if (streamTimedOut) {
-      throw new AssistantRequestError('小满响应超时，请稍后重试或到「最近记录」查看原任务。', 504, 'ASSISTANT_STREAM_TIMEOUT')
-    }
-    throw err
-  } finally {
-    cleanupStreamGuard()
-    try { reader.releaseLock() } catch { /* ignore */ }
-  }
-
-  if (signal?.aborted || generation !== useAuthStore.getState().sessionGeneration || baseURL !== getApiClientBaseURL()) {
-    throw new DOMException('连接或登录状态已变化', 'AbortError')
-  }
-  if (streamError) throw streamError
-  if (donePayload) return donePayload
-  throw new AssistantRequestError('暂时没能取得完整结果，请查询原任务后再继续。', 502)
 }
 
 export const listAssistantMemoriesApi = () => assistantJson<AssistantMemory[]>('GET', '/memories')

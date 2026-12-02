@@ -3,7 +3,7 @@ const { z } = require('zod')
 const ctrl = require('./scan-logs.controller')
 const { authMiddleware, requirePermission } = require('../../middleware/auth')
 const { PERMISSIONS } = require('../../constants/permissions')
-const { pdaSessionRequired } = require('../../middleware/pdaSession')
+const { pdaSessionRequired, pdaSessionOptional } = require('../../middleware/pdaSession')
 const { pdaOnly } = require('../../middleware/pdaOnly')
 const { validateBody } = require('../../utils/route')
 
@@ -64,13 +64,13 @@ router.post('/',             requirePermission(PERMISSIONS.SCAN_LOG_CREATE), pda
 router.post('/check',        requirePermission(PERMISSIONS.SCAN_LOG_CREATE), pdaOnly, pdaSessionRequired(), validateBody(checkScanSchema), ctrl.createCheckScan)
 router.post('/cancel-return', requirePermission(PERMISSIONS.WAREHOUSE_TASK_CANCEL_RETURN), pdaOnly, pdaSessionRequired(), validateBody(cancelReturnScanSchema), ctrl.createCancelReturnScan)
 router.post('/cancel-return/box', requirePermission(PERMISSIONS.WAREHOUSE_TASK_CANCEL_RETURN), pdaOnly, pdaSessionRequired(), validateBody(cancelReturnBoxScanSchema), ctrl.createCancelReturnBoxScan)
-router.get('/task/:taskId',  requirePermission(PERMISSIONS.SCAN_LOG_VIEW), ctrl.listByTask)
+router.get('/task/:taskId',  pdaSessionOptional(), requirePermission(PERMISSIONS.SCAN_LOG_VIEW), ctrl.listByTask)
 
-// 错误日志
-router.post('/error',        requirePermission(PERMISSIONS.SCAN_LOG_CREATE), validateBody(errorSchema),  ctrl.logError)
+// 错误日志（仅 PDA，带设备与仓库范围校验）
+router.post('/error',        requirePermission(PERMISSIONS.SCAN_LOG_CREATE), pdaOnly, pdaSessionRequired(), validateBody(errorSchema),  ctrl.logError)
 
-// 撤销日志
-router.post('/undo',         requirePermission(PERMISSIONS.SCAN_LOG_CREATE), validateBody(undoSchema),   ctrl.logUndo)
+// 撤销日志（仅 PDA，带设备与仓库范围校验）
+router.post('/undo',         requirePermission(PERMISSIONS.SCAN_LOG_CREATE), pdaOnly, pdaSessionRequired(), validateBody(undoSchema),   ctrl.logUndo)
 
 // 统计（仓库管理员 / 主管）
 router.get('/stats',         requirePermission(PERMISSIONS.SCAN_LOG_VIEW), ctrl.getStats)

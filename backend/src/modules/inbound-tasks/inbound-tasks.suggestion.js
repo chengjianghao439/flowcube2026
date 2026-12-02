@@ -15,7 +15,7 @@ const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { successResponse } = require('../../utils/response')
 const { CONTAINER_STATUS } = require('../../engine/containerEngine')
-const { assertInScope } = require('../../utils/warehouseScope')
+const { assertInScope, effectiveWarehouseScope } = require('../../utils/warehouseScope')
 const { ensureInboundTaskExists } = require('./inbound-tasks.status')
 
 const SUGGEST_LIMIT = 5
@@ -84,7 +84,8 @@ async function getPutawaySuggestion(taskId, containerId, scopeWarehouseIds = nul
 
 const putawaySuggestionHandler = async (req, res, next) => {
   try {
-    const data = await getPutawaySuggestion(+req.params.id, +req.query.containerId, req.user?.warehouseIds ?? null)
+    const scope = effectiveWarehouseScope(req.user?.warehouseIds ?? null, req.pda?.warehouseId ?? null)
+    const data = await getPutawaySuggestion(+req.params.id, +req.query.containerId, scope)
     return successResponse(res, data, '查询成功')
   } catch (e) { next(e) }
 }

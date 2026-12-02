@@ -20,7 +20,7 @@ import { getLocationByCodeApi } from '@/api/locations'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
-import PdaScanner from '@/components/pda/PdaScanner'
+import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaFlash from '@/components/pda/PdaFlash'
 import { PdaEmptyCard, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
@@ -111,8 +111,8 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
     },
   })
 
-  async function handleVoidScan(found: AdjustmentPackageVoid) {
-    if (voidAction.submitBlocked) { err(voidAction.blockedReason || '当前不可提交'); return }
+  async function handleVoidScan(found: AdjustmentPackageVoid): Promise<PdaScanOutcome> {
+    if (voidAction.submitBlocked) { err(voidAction.blockedReason || '当前不可提交'); return 'rejected' }
     setScanning(true)
     try {
       const submitted = await voidAction.run(
@@ -121,74 +121,82 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
       )
       if (submitted.kind === 'pending') {
         warn('网络中断，拆箱确认结果待确认。请先确认结果，再决定是否重扫。')
-        return
+        return 'ignored'
       }
       if (submitted.data.finalized) {
         ok(`✓ 已确认拆箱 ${found.barcode}，该笔改单已全部处理完成`)
         await qc.invalidateQueries({ queryKey: ['pda-adjustments-pending'] })
         navigate('/pda/adjustments')
-        return
+        return 'accepted'
       }
       ok(`✓ 已确认拆箱 ${found.barcode}`)
       await refetch()
+      return 'accepted'
     } catch (error: unknown) {
       err(formatPdaErrorMessage((error as { message?: string })?.message, '拆箱确认失败，请重试'))
+      return 'rejected'
     } finally {
       setScanning(false)
     }
   }
 
-  function handleScan(raw: string) {
+  async function handleScan(raw: string): Promise<PdaScanOutcome> {
     const code = raw.trim()
-    if (!code || !detail) return
+    if (!code || !detail) return 'ignored'
     if (parseBarcode(code).type === 'box') {
       const found = pendingVoids.find(v => v.barcode.toUpperCase() === code.toUpperCase())
-      if (!found) { err('该箱子不属于本次改单的待拆箱清单，请确认条码'); return }
-      void handleVoidScan(found)
-      return
+      if (!found) { err('该箱子不属于本次改单的待拆箱清单，请确认条码'); return 'rejected' }
+      return handleVoidScan(found)
     }
     const found = pendingReturns.find(r => r.barcode.toUpperCase() === code.toUpperCase())
-    if (!found) { err('该条码不属于本次改单的待归还清单'); return }
+    if (!found) { err('该条码不属于本次改单的待归还清单'); return 'rejected' }
     setTarget(found)
     setStep('scan-location')
+    return 'accepted'
   }
 
-  async function handleLocationScan(raw: string) {
+  async function handleLocationScan(raw: string): Promise<PdaScanOutcome> {
     const code = raw.trim()
-    if (!code || !target) return
-    if (returnAction.submitBlocked) { err(returnAction.blockedReason || '当前不可提交'); return }
+    if (!code || !target) return 'ignored'
+    if (returnAction.submitBlocked) { err(returnAction.blockedReason || '当前不可提交'); return 'rejected' }
     setScanning(true)
     try {
       const loc = await getLocationByCodeApi(code)
-      if (!loc) { err('库位不对，请重扫'); return }
+      if (!loc) { err('库位不对，请重扫'); return 'rejected' }
       const submitted = await returnAction.run(
         (requestKey, config) => confirmAdjustmentContainerReturnApi(target.id, loc.id, requestKey, config),
         { returnId: target.id, requestBody: { adjustmentId, returnId: target.id, locationId: loc.id } },
       )
       if (submitted.kind === 'pending') {
         warn('网络中断，归还结果待确认。请先确认结果，再决定是否重扫。')
-        return
+        setStep('scan')
+        setTarget(null)
+        return 'ignored'
       }
       if (submitted.data.finalized) {
         ok(`✓ 已归还到 ${loc.code}，该笔改单已全部处理完成`)
+        setStep('scan')
+        setTarget(null)
         await qc.invalidateQueries({ queryKey: ['pda-adjustments-pending'] })
         navigate('/pda/adjustments')
-        return
+        return 'accepted'
       }
       ok(`✓ 已归还到 ${loc.code}`)
-      await refetch()
-    } catch (error: unknown) {
-      err(formatPdaErrorMessage((error as { message?: string })?.message, '归还失败，请重试'))
-    } finally {
-      setScanning(false)
       setStep('scan')
       setTarget(null)
+      await refetch()
+      return 'accepted'
+    } catch (error: unknown) {
+      err(formatPdaErrorMessage((error as { message?: string })?.message, '归还失败，请重试'))
+      return 'rejected'
+    } finally {
+      setScanning(false)
     }
   }
 
-  function handleScannerInput(code: string) {
-    if (step === 'scan-location') { void handleLocationScan(code); return }
-    handleScan(code)
+  function handleScannerInput(code: string): Promise<PdaScanOutcome> {
+    if (step === 'scan-location') return handleLocationScan(code)
+    return handleScan(code)
   }
 
   const recoveryNotice = (
@@ -214,7 +222,7 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
         onDismissError={() => returnAction.clearError()}
       />
       <PdaCriticalActionNotice
-        blockedReason={voidAction.blockedReason}
+        blockedReason={voidAction.blockedReason && voidAction.blockedReason !== returnAction.blockedReason ? voidAction.blockedReason : null}
         pendingRecord={voidAction.pendingRecord}
         confirming={voidAction.confirming}
         phase={voidAction.phase}
@@ -292,7 +300,8 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
                 <div><p className="text-xs text-muted-foreground">条码</p><p className="font-semibold min-w-0 whitespace-normal [overflow-wrap:anywhere]">{target.barcode}</p></div>
                 <div><p className="text-xs text-muted-foreground">数量</p><p className="font-bold text-primary">{target.qty}</p></div>
               </div>
-              <button className="min-h-11 rounded-md px-2 text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              <button className="min-h-11 rounded-md px-2 text-xs text-muted-foreground hover:text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                disabled={scanning || returnAction.submitBlocked || voidAction.submitBlocked}
                 onClick={() => { setStep('scan'); setTarget(null) }}
               >← 取消，重新扫描</button>
             </div>
@@ -340,6 +349,7 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
         <PdaScanner
           onScan={handleScannerInput}
           placeholder={step === 'scan-location' ? `扫描原库位条码确认放回：${target?.suggestedLocationCode ?? ''}` : '扫描待拆箱箱子条码或待归还库存条码'}
+          busy={scanning}
           disabled={scanning || returnAction.submitBlocked || voidAction.submitBlocked}
           onDuplicate={() => err('重复扫码，请稍候')}
         />
@@ -352,5 +362,5 @@ export default function PdaAdjustmentPage() {
   const { id } = useParams<{ id?: string }>()
   const adjustmentId = id ? Number(id) : 0
   if (!adjustmentId) return <AdjustmentListPage />
-  return <AdjustmentDetailPage adjustmentId={adjustmentId} />
+  return <AdjustmentDetailPage key={adjustmentId} adjustmentId={adjustmentId} />
 }

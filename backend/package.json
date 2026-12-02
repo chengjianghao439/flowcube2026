@@ -1,6 +1,6 @@
 {
   "name": "flowcube-backend",
-  "version": "0.15.2",
+  "version": "0.15.3",
   "description": "极序 Flow ERP Backend API",
   "main": "index.js",
   "type": "commonjs",
@@ -11,9 +11,7 @@
     "smoke:reports": "node scripts/smoke-reports.js",
     "migrate": "node scripts/migrate.js",
     "bootstrap:admin": "node scripts/bootstrap-admin.js",
-    "resync:inventory-stock": "node scripts/resync-inventory-stock.js",
-    "test:package-add-item": "echo 'removed'",
-    "test:package-finish-print": "echo 'removed'"
+    "resync:inventory-stock": "node scripts/resync-inventory-stock.js"
   },
   "dependencies": {
     "@napi-rs/canvas": "1.0.13",
@@ -41,6 +39,7 @@
     "globals": "^17.13.0"
   },
   "overrides": {
+    "cross-spawn": "^7.1.2",
     "qs": "^6.16.1",
     "path-to-regexp": "0.1.13",
     "uuid": "^11.1.1"

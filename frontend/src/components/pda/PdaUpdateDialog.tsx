@@ -35,11 +35,19 @@ export default function PdaUpdateDialog({ version, onDismiss }: Props) {
   const [error, setError] = useState<string | null>(null)
   const stageRef = useRef<Stage>('ready')
   const operation = useRef<string | null>(null)
+  const downloadAbort = useRef<AbortController | null>(null)
   const openingSettings = useRef(false)
   const progressListener = useRef<Promise<PluginListenerHandle> | null>(null)
   const setStage = useCallback((next: Stage) => {
     stageRef.current = next
     renderStage(next)
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      operation.current = null
+      downloadAbort.current?.abort()
+    }
   }, [])
 
   useEffect(() => {
@@ -149,7 +157,9 @@ export default function PdaUpdateDialog({ version, onDismiss }: Props) {
       }
 
       setStage('downloading')
-      const response = await fetch(version.downloadUrl)
+      const ctrl = new AbortController()
+      downloadAbort.current = ctrl
+      const response = await fetch(version.downloadUrl, { signal: ctrl.signal })
       if (!response.ok) throw new Error('下载失败')
       const contentLength = parseInt(response.headers.get('content-length') || '0', 10)
       const reader = response.body?.getReader()
@@ -158,6 +168,10 @@ export default function PdaUpdateDialog({ version, onDismiss }: Props) {
       let received = 0
       while (true) {
         const { done, value } = await reader.read()
+        if (operation.current !== operationId) {
+          void reader.cancel().catch(() => {})
+          return
+        }
         if (done) break
         chunks.push(value)
         received += value.length
@@ -165,7 +179,9 @@ export default function PdaUpdateDialog({ version, onDismiss }: Props) {
       }
       const blob = new Blob(chunks as BlobPart[], { type: 'application/vnd.android.package-archive' })
       if (version.sha256) {
+        if (!crypto?.subtle) throw new Error('当前浏览器环境不支持安装包完整性校验，请改用 HTTPS 或原生端下载')
         const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer())
+        if (operation.current !== operationId) return
         const hex = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('')
         if (hex !== version.sha256.toLowerCase()) throw new Error('更新包已损坏，请重新下载')
       }
@@ -178,17 +194,29 @@ export default function PdaUpdateDialog({ version, onDismiss }: Props) {
       link.remove()
       setTimeout(() => URL.revokeObjectURL(url), 5000)
       operation.current = null
+      downloadAbort.current = null
       setStage('browser-downloaded')
     } catch (reason) {
       if (operation.current !== operationId) return
       operation.current = null
+      downloadAbort.current = null
       setError(reason instanceof Error ? reason.message : '更新失败，请重试')
       setStage('error')
     }
   }
 
-  const dismiss = () => { if (!operation.current) onDismiss() }
+  // 允许在弱网下载卡住时主动退出弹窗，避免操作员被锁死在更新对话框
+  const dismiss = () => {
+    if (stageRef.current === 'checking' || stageRef.current === 'opening-installer') return
+    if (operation.current) {
+      operation.current = null
+      downloadAbort.current?.abort()
+      downloadAbort.current = null
+    }
+    onDismiss()
+  }
   const busy = stage === 'checking' || stage === 'downloading' || stage === 'opening-installer'
+  const canDismiss = stage !== 'checking' && stage !== 'opening-installer'
   const terminal = stage === 'installed' || stage === 'already-current' || stage === 'browser-downloaded'
   const actionText = stage === 'ready' ? '立即更新'
     : stage === 'permission' ? '打开安装授权设置'
@@ -220,10 +248,10 @@ export default function PdaUpdateDialog({ version, onDismiss }: Props) {
         <button
           type="button"
           onClick={dismiss}
-          disabled={busy}
+          disabled={!canDismiss}
           className="rounded-xl border border-border bg-background px-5 py-3 text-sm text-muted-foreground motion-safe:active:scale-95 disabled:opacity-60"
         >
-          {terminal ? '关闭' : '稍后更新'}
+          {terminal ? '关闭' : stage === 'downloading' ? (native ? '后台继续' : '取消下载') : '稍后更新'}
         </button>
       </div>
     }>

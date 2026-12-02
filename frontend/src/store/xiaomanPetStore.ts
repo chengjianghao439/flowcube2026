@@ -13,6 +13,7 @@ interface XiaomanPetState {
   dismissedBySource: Record<string, string[]>
   seenBySource: Record<string, string[]>
   panelOpen: boolean
+  pendingSessionId: string | null
   pendingTaskId: string | null
   setSourceAlerts: (params: {
     sourceKey: string
@@ -26,6 +27,8 @@ interface XiaomanPetState {
   dismissAllAlerts: () => void
   setPanelOpen: (open: boolean) => void
   togglePanel: () => void
+  setPendingSessionId: (sessionId: string | null) => void
+  consumePendingSessionId: () => string | null
   setPendingTaskId: (taskId: string | null) => void
   consumePendingTaskId: () => string | null
 }
@@ -38,6 +41,7 @@ export const useXiaomanPetStore = create<XiaomanPetState>((set, get) => ({
   dismissedBySource: {},
   seenBySource: {},
   panelOpen: false,
+  pendingSessionId: null,
   pendingTaskId: null,
 
   setSourceAlerts: ({ sourceKey, orderType, partyId, alerts }) => {
@@ -76,10 +80,7 @@ export const useXiaomanPetStore = create<XiaomanPetState>((set, get) => ({
     const nextSeen = { ...state.seenBySource }
     delete nextDismissed[sourceKey]
     delete nextSeen[sourceKey]
-    set({
-      dismissedBySource: nextDismissed,
-      seenBySource: nextSeen,
-    })
+    set({ dismissedBySource: nextDismissed, seenBySource: nextSeen })
   },
 
   dismissAlert: (alert) => {
@@ -90,10 +91,7 @@ export const useXiaomanPetStore = create<XiaomanPetState>((set, get) => ({
     const prev = state.dismissedBySource[sourceKey] || []
     if (prev.includes(key)) return
     set({
-      dismissedBySource: {
-        ...state.dismissedBySource,
-        [sourceKey]: [...prev, key],
-      },
+      dismissedBySource: { ...state.dismissedBySource, [sourceKey]: [...prev, key] },
     })
   },
 
@@ -106,15 +104,18 @@ export const useXiaomanPetStore = create<XiaomanPetState>((set, get) => ({
       ...state.alerts.map(petAlertKey),
     ])
     set({
-      dismissedBySource: {
-        ...state.dismissedBySource,
-        [sourceKey]: [...allKeys],
-      },
+      dismissedBySource: { ...state.dismissedBySource, [sourceKey]: [...allKeys] },
     })
   },
 
   setPanelOpen: (open) => set({ panelOpen: open }),
   togglePanel: () => set(s => ({ panelOpen: !s.panelOpen })),
+  setPendingSessionId: (sessionId) => set({ pendingSessionId: sessionId }),
+  consumePendingSessionId: () => {
+    const id = get().pendingSessionId
+    if (id) set({ pendingSessionId: null })
+    return id
+  },
   setPendingTaskId: (taskId) => set({ pendingTaskId: taskId }),
   consumePendingTaskId: () => {
     const id = get().pendingTaskId

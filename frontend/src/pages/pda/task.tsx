@@ -267,13 +267,18 @@ export default function PdaTaskPage() {
   // ── Flash helpers ─────────────────────────────────────────────────────
   // (由 usePdaFeedback 提供，下方旧定义已移除)
 
-  // ── 防重复扫码：同一条码 1 秒内不重复处理 ─────────────────────────────────
+  // ── 防重复扫码与同步并发锁 ─────────────────────────────────────────────
   const lastScanRef = useRef<{ barcode: string; time: number } | null>(null)
+  const scanInFlight = useRef(false)
 
   // ── Scan handler ─────────────────────────────────────────────────────
   async function handleScan(barcode: string): Promise<PdaScanOutcome> {
     const b = barcode.trim()
-    if (!b || !task?.items?.length) return 'ignored'
+    if (!b || !task?.items?.length || scanInFlight.current) return 'ignored'
+    if (pickAction.submitBlocked || readyAction.submitBlocked) {
+      err(pickAction.blockedReason || readyAction.blockedReason || '当前有待确认操作或网络中断，请先处理后再继续')
+      return 'ignored'
+    }
     if (parseBarcode(b).type !== 'container') {
       err(PDA_INVENTORY_NOT_FOUND)
       logError({ taskId, barcode: b, reason: `条码格式无效：${b}` })
@@ -287,6 +292,7 @@ export default function PdaTaskPage() {
     }
     lastScanRef.current = { barcode: b, time: now }
 
+    scanInFlight.current = true
     setScanning(true)
     // 成功提示要回显「商品 + 数量」，工人才能自查是否扫对（2026-09-19 文案审计）
     let pickedName = b
@@ -309,8 +315,10 @@ export default function PdaTaskPage() {
         if (item.allowDecimalQty === false && !Number.isSafeInteger(addQty)) { err('原出货任务要求整数数量，请核对库存条码'); return 'rejected' }
         pickedName = item.productName || b
         pickedQty = addQty
-        const scanResult = await pickAction.run((requestKey) =>
-          submitScan<PickScanResult>({ taskId, itemId: item.id, containerId: c.containerId, barcode: b, productId: c.productId, qty: addQty, scanMode: addQty > 1 ? '整件' : '散件', locationCode: c.locationCode ?? undefined }, requestKey),
+        const scanResult = await pickAction.run((requestKey, config) =>
+          config
+            ? submitScan<PickScanResult>({ taskId, itemId: item.id, containerId: c.containerId, barcode: b, productId: c.productId, qty: addQty, scanMode: addQty > 1 ? '整件' : '散件', locationCode: c.locationCode ?? undefined }, requestKey, config)
+            : submitScan<PickScanResult>({ taskId, itemId: item.id, containerId: c.containerId, barcode: b, productId: c.productId, qty: addQty, scanMode: addQty > 1 ? '整件' : '散件', locationCode: c.locationCode ?? undefined }, requestKey),
         )
         if (scanResult.kind === 'pending') {
           setPendingScan({ requestKey: scanResult.requestKey, action: 'pick' })
@@ -329,8 +337,10 @@ export default function PdaTaskPage() {
         if (sourceItem?.allowDecimalQty === false && !Number.isSafeInteger(addQty)) { err('原出货任务要求整数数量，请核对库存条码'); return 'rejected' }
         pickedName = match.productName || b
         pickedQty = addQty
-        const scanResult = await pickAction.run((requestKey) =>
-          submitScan<PickScanResult>({ taskId, itemId: match.id, containerId: container.containerId, barcode: b, productId: match.productId, qty: addQty, scanMode: addQty > 1 ? '整件' : '散件', locationCode: container.locationCode ?? undefined }, requestKey),
+        const scanResult = await pickAction.run((requestKey, config) =>
+          config
+            ? submitScan<PickScanResult>({ taskId, itemId: match.id, containerId: container.containerId, barcode: b, productId: match.productId, qty: addQty, scanMode: addQty > 1 ? '整件' : '散件', locationCode: container.locationCode ?? undefined }, requestKey, config)
+            : submitScan<PickScanResult>({ taskId, itemId: match.id, containerId: container.containerId, barcode: b, productId: match.productId, qty: addQty, scanMode: addQty > 1 ? '整件' : '散件', locationCode: container.locationCode ?? undefined }, requestKey),
         )
         if (scanResult.kind === 'pending') {
           setPendingScan({ requestKey: scanResult.requestKey, action: 'pick' })
@@ -353,8 +363,8 @@ export default function PdaTaskPage() {
       if (refetchResult.status === 'success') {
         const fresh = refetchResult.data?.items ?? []
         if (fresh.length > 0 && fresh.every(i => i.remaining <= 0)) {
-          const readyResult = await readyAction.run((requestKey) =>
-            readyToShipApi(taskId, requestKey).then(result => result ?? { taskId }),
+          const readyResult = await readyAction.run((requestKey, config) =>
+            (config ? readyToShipApi(taskId, requestKey, config) : readyToShipApi(taskId, requestKey)).then(result => result ?? { taskId }),
           )
           if (readyResult.kind === 'pending') {
             setPendingScan({ requestKey: readyResult.requestKey, action: 'ready' })
@@ -369,7 +379,7 @@ export default function PdaTaskPage() {
       err(rawMsg)
       logError({ taskId, barcode: b, reason: rawMsg })
       return 'rejected'
-    } finally { setScanning(false) }
+    } finally { scanInFlight.current = false; setScanning(false) }
   }
 
   const items: PickSuggestionItem[] = sugData?.items ?? []
@@ -455,7 +465,7 @@ export default function PdaTaskPage() {
           {isLoading && <PdaLoading className="h-32" />}
           {(taskError || suggestionError) && <PdaQueryError onRetry={() => { void refetchTask(); void refetchSug() }} />}
           {!taskError && !suggestionError && items.map(item => (
-            <ProductCard key={item.id} item={item} scanning={scanning}
+            <ProductCard key={item.id} item={item} scanning={scanning || pickAction.submitBlocked || readyAction.submitBlocked}
               onScan={(b) => handleScan(b)} />
           ))}
           {!isLoading && !taskError && !suggestionError && items.length===0 && task?.status!==2 && (
@@ -474,6 +484,7 @@ export default function PdaTaskPage() {
           resolution={pendingScan && (pendingScan.action === 'pick' ? pickAction : readyAction).phase === 'failed'
             ? { requestKey: pendingScan.requestKey, outcome: 'rejected' } : scanResolution}
           placeholder="扫描库存条码"
+          busy={scanning}
           disabled={isLoading || taskError || suggestionError || scanning || pickAction.submitBlocked || readyAction.submitBlocked}
           onDuplicate={() => err('重复扫码，请稍候')}
         />

@@ -5,7 +5,7 @@ function asyncRoute(handler) {
 }
 
 function validateBody(schema) {
-  return (req, res, next) => {
+  const middleware = (req, res, next) => {
     try {
       req.body = schema.parse(req.body)
       next()
@@ -13,6 +13,8 @@ function validateBody(schema) {
       next(err)
     }
   }
+  middleware.__zodSchema = schema
+  return middleware
 }
 
 function validateParams(schema) {

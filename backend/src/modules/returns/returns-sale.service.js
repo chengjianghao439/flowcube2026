@@ -35,6 +35,8 @@ async function loadSaleSourceOrderByNo(orderNo, scopeWarehouseIds = null) {
   if (order.commercial_model === 'kit-v1') return { id:Number(order.id),orderNo:order.order_no,customerId:Number(order.customer_id),customerName:order.customer_name,warehouseId:Number(order.warehouse_id),warehouseName:order.warehouse_name,commercialModel:order.commercial_model,commercialRevision:Number(order.commercial_revision),...(order.cash_policy===ordinaryReturnMoney.CASH_POLICY?{moneyPrecision:2,cashPolicy:order.cash_policy}:{}),items:await commercialReturns.loadView(pool,order,scopeWarehouseIds) }
   const [items] = await pool.query(
     `SELECT soi.*, p.allow_decimal_qty,
+            COALESCE(soi.warehouse_id, ?) AS resolved_warehouse_id,
+            COALESCE(NULLIF(soi.warehouse_name, ''), w.name, ?) AS resolved_warehouse_name,
             COALESCE((
               SELECT SUM(wti.picked_qty)
               FROM warehouse_task_items wti
@@ -53,14 +55,29 @@ async function loadSaleSourceOrderByNo(orderNo, scopeWarehouseIds = null) {
                 AND sr.deleted_at IS NULL
                 AND sr.status <> 4
             ), 0) AS returned_qty
-       FROM sale_order_items soi LEFT JOIN product_items p ON p.id=soi.product_id
+       FROM sale_order_items soi
+       LEFT JOIN product_items p ON p.id=soi.product_id
+       LEFT JOIN inventory_warehouses w ON w.id = COALESCE(soi.warehouse_id, ?)
       WHERE soi.order_id=?
       ORDER BY soi.id`,
-    [order.id],
+    [order.warehouse_id, order.warehouse_name || null, order.warehouse_id, order.id],
   )
   // 销售单整单口径：明细行的发货仓也必须逐行在范围内（头仓在范围内不代表每行都可见）
   for (const row of items) {
     assertInScope(scopeWarehouseIds, row.warehouse_id ?? order.warehouse_id, '销售单')
+  }
+  const candidateWarehouseMap = new Map()
+  if (order.warehouse_id != null && order.warehouse_name) {
+    candidateWarehouseMap.set(Number(order.warehouse_id), order.warehouse_name)
+  }
+  for (const row of items) {
+    const wid = row.resolved_warehouse_id != null
+      ? Number(row.resolved_warehouse_id)
+      : (row.warehouse_id != null ? Number(row.warehouse_id) : Number(order.warehouse_id))
+    const wname = row.resolved_warehouse_name || row.warehouse_name || order.warehouse_name || null
+    if (wid != null && wname && !candidateWarehouseMap.has(wid)) {
+      candidateWarehouseMap.set(wid, wname)
+    }
   }
   return {
     id: Number(order.id),
@@ -69,13 +86,21 @@ async function loadSaleSourceOrderByNo(orderNo, scopeWarehouseIds = null) {
     customerName: order.customer_name,
     warehouseId: Number(order.warehouse_id),
     warehouseName: order.warehouse_name,
+    candidateWarehouses: Array.from(candidateWarehouseMap.entries()).map(([wid, wname]) => ({
+      warehouseId: wid,
+      warehouseName: wname,
+    })),
     ...(await ordinaryReturnMoney.sourceMetadata(pool,order.id)),
     items: items.map((row) => {
       const shippedQty = Number(row.shipped_qty || 0)
       const returnedQty = Number(row.returned_qty || 0)
+      const resolvedWarehouseId = row.resolved_warehouse_id != null
+        ? Number(row.resolved_warehouse_id)
+        : (row.warehouse_id != null ? Number(row.warehouse_id) : Number(order.warehouse_id))
       return {
         allowDecimalQty: row.allow_decimal_qty == null || Number(row.allow_decimal_qty)===1,
         sourceItemId: Number(row.id),
+        warehouseId: resolvedWarehouseId,
         productId: Number(row.product_id),
         productCode: row.product_code,
         productName: row.product_name,

@@ -143,7 +143,13 @@ export default function PdaScanner({
   }, [onScan, closeManual, resolveManual])
 
   // 手输框中的键盘事件由 hook 忽略；原生广播仍可完成扫码并退出手输模式。
-  usePdaScanner({ onScan: code => { void handleScan(code, 'hardware') }, enabled: !paused, onDuplicate, allowIntentionalRepeat })
+  usePdaScanner({
+    onScan: code => { void handleScan(code, 'hardware') },
+    enabled: !paused,
+    canAccept: () => !current.current.disabled && !flight.current && !pending.current,
+    onDuplicate,
+    allowIntentionalRepeat,
+  })
 
   // ── 进入手动输入模式 ──────────────────────────────────────────────────────
   function enterManualMode() {

@@ -1,0 +1,848 @@
+// Tier-1 核心正交原语（常驻上下文，覆盖跨模块检索、单据读取、库存、订单、作业、财务、报表、知识、精确计算与按需工具发现）。
+import { calculatePrecise, redactSensitiveText } from '../guards.js';
+import { listPlaybooks, getPlaybook } from '../playbooks/index.js';
+import { hasPerm } from '../perms.js';
+import {
+  DOC_ENDPOINT_MAP,
+  MASTER_RESOURCE_PERMS,
+  ORDER_DOMAIN_PERMS,
+  SEARCH_ENTITY_PERMS,
+  assertToolActionAuthorized,
+} from './action-permissions.js';
+
+export const qs = obj => new URLSearchParams(
+  Object.entries(obj || {}).filter(([, v]) => v !== undefined && v !== null && v !== ''),
+).toString();
+
+const clampPageSize = (v, def = 20, max = 50) => Math.min(Math.max(Number(v) || def, 1), max);
+
+export function createCoreReadTools(registry) {
+  return [
+    {
+      name: 'tools.discover',
+      label: '发现并加载扩展业务工具',
+      domain: 'system',
+      tier: 'core',
+      riskTier: 'R0',
+      internalOnly: true,
+      description: '当需要执行写操作（建销售/采购/退货/调拨/盘点/报销草稿、占库、改单明细、收款登记、核销、退款执行、跨期补录）或查询会计凭证/财务报表/发票/固定资产/HR/报废/拣货波次/日志/导出链接时，先调用本工具按域或关键词解锁对应工具的完整参数定义（自动按当前账号权限过滤）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: '意图或关键词，例如 "销售草稿"、"收款"、"会计"、"调拨"、"导出"' },
+          domain: {
+            type: 'string',
+            enum: ['sale', 'purchase', 'inventory', 'finance', 'accounting', 'returns', 'warehouse', 'operations', 'export'],
+            description: '可选业务域过滤',
+          },
+        },
+      },
+      async run(_client, args, actor, ctx) {
+        const found = registry.discover(actor, { query: args?.query, domain: args?.domain });
+        if (ctx?.unlockTools && found.length) {
+          ctx.unlockTools(found.map(f => f.name));
+        }
+        return {
+          unlocked: found,
+          count: found.length,
+          note: found.length
+            ? '以上工具已装载至当前对话，下一轮可直接按其参数规范调用。'
+            : '当前账号权限下没有更多匹配的扩展工具（请确认是否已在常驻工具中，或当前角色缺少对应权限）。',
+        };
+      },
+    },
+
+    {
+      name: 'math.calculate',
+      label: '精确十进制与整数分计算器',
+      domain: 'system',
+      tier: 'core',
+      riskTier: 'R0',
+      internalOnly: true,
+      description: '高精度金额/数量计算工具（基于 BigInt 整数分算术）。涉及多行金额合计、差额、占比、增长率、均价核算时优先调用本工具，严禁口算大数或浮点金额。',
+      parameters: {
+        type: 'object',
+        properties: {
+          operation: {
+            type: 'string',
+            enum: ['sum_cents', 'diff_cents', 'line_totals', 'ratio', 'growth_rate', 'sum', 'avg', 'min', 'max'],
+            description: 'sum_cents=金额求和(按分), diff_cents=金额相减, line_totals=逐行单价×数量并汇总, ratio=分子/分母占比, growth_rate=(现期-基期)/基期',
+          },
+          values: { type: 'array', items: { type: 'number' }, description: '数值数组（sum_cents/diff_cents/sum/avg/min/max 用）' },
+          items: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                label: { type: 'string' },
+                qty: { type: 'number' },
+                unitPrice: { type: 'number' },
+              },
+              required: ['qty', 'unitPrice'],
+            },
+            description: '明细行数组（line_totals 用）',
+          },
+          numerator: { type: 'number', description: '分子 / 现期值（ratio / growth_rate 用）' },
+          denominator: { type: 'number', description: '分母 / 基期值（ratio / growth_rate 用）' },
+          decimals: { type: 'integer', description: '保留小数位，默认 2' },
+        },
+        required: ['operation'],
+      },
+      async run(_client, args) {
+        return calculatePrecise(args || {});
+      },
+    },
+
+    {
+      name: 'playbooks.read',
+      label: '查阅极序业务规则与 SOP 手册',
+      domain: 'knowledge',
+      tier: 'core',
+      riskTier: 'R0',
+      internalOnly: true,
+      description: '查阅极序内置业务 SOP 与口径指南（销售交接与欠款、收款核销两阶段、退货与返货不动账、会计期间与跨期补录、库存 ACTIVE 容器与 ATP、月结对账）。不传 id 时列出所有手册目录。',
+      parameters: {
+        type: 'object',
+        properties: {
+          id: {
+            type: 'string',
+            enum: [
+              'sale-handoff-and-ar',
+              'receipt-and-settlement',
+              'returns-and-refunds',
+              'accounting-period-and-backfill',
+              'inventory-atp-and-containers',
+              'monthly-reconciliation',
+            ],
+            description: '可选 Playbook ID；省略则返回完整目录',
+          },
+        },
+      },
+      async run(_client, { id } = {}) {
+        if (!id) return { playbooks: listPlaybooks() };
+        const pb = getPlaybook(id);
+        if (!pb) return { error: `未找到手册 ${id}`, available: listPlaybooks() };
+        return pb;
+      },
+    },
+
+    {
+      name: 'erp.search',
+      label: '全局实体与单据消歧搜索',
+      domain: 'general',
+      tier: 'core',
+      riskTier: 'R0',
+      requires: 'dashboard.view',
+      description: '按关键词搜索商品、客户、供应商、销售单、采购单等对象，用于名称消歧并获取稳定 ID 与单号。',
+      parameters: {
+        type: 'object',
+        properties: {
+          keyword: { type: 'string', description: '商品名称/货号/条码、客户名、供应商名或单号关键词' },
+          type: { type: 'string', enum: Object.keys(SEARCH_ENTITY_PERMS), description: '可选对象类型过滤' },
+        },
+        required: ['keyword'],
+      },
+      async run(client, { keyword, type } = {}, actor) {
+        if (type) {
+          assertToolActionAuthorized(actor, 'erp.search', { type });
+        }
+        const data = await client.get(`/api/search/?${qs({ q: keyword, type })}`);
+        const hits = Array.isArray(data) ? data : (data?.list ?? data?.data ?? []);
+        const filtered = type ? hits.filter(h => h.type === type) : hits;
+        return { keyword, ...(type ? { type } : {}), hits: filtered.slice(0, 30), total: filtered.length, asOf: new Date().toISOString() };
+      },
+    },
+
+    {
+      name: 'erp.get_document',
+      label: '读取任意单据完整详情与动态时间线',
+      domain: 'general',
+      tier: 'core',
+      riskTier: 'R0',
+      description: '按单据类型与 ID（或先由单号定位）读取单据完整详情、行项目与可选单据动态操作记录。',
+      parameters: {
+        type: 'object',
+        properties: {
+          docType: {
+            type: 'string',
+            enum: Object.keys(DOC_ENDPOINT_MAP),
+            description: '单据类型',
+          },
+          id: { type: 'integer', description: '单据整数 ID' },
+          includeActivity: { type: 'boolean', description: '是否同时附带单据动态时间线（默认 false）' },
+        },
+        required: ['docType', 'id'],
+      },
+      async run(client, { docType, id, includeActivity = false } = {}, actor) {
+        const meta = DOC_ENDPOINT_MAP[docType];
+        if (!meta) throw new Error(`不支持的单据类型：${docType}`);
+        assertToolActionAuthorized(actor, 'erp.get_document', { docType });
+        const detail = await client.get(meta.path(Number(id)));
+        let activity = null;
+        if (includeActivity && meta.activityType) {
+          try {
+            activity = await client.get(`/api/document-activity/${meta.activityType}/${Number(id)}`);
+          } catch {
+            activity = null;
+          }
+        }
+        return {
+          docType,
+          id: Number(id),
+          route: meta.route ? meta.route(Number(id)) : null,
+          detail,
+          ...(includeActivity ? { activity } : {}),
+          asOf: new Date().toISOString(),
+        };
+      },
+      toUiBlocks(result) {
+        if (!result?.route) return [];
+        const docNo = result?.detail?.orderNo || result?.detail?.returnNo || result?.detail?.receiptNo || result?.detail?.transferNo || `#${result.id}`;
+        return [{
+          type: 'entity_links',
+          items: [{ label: `打开单据 ${docNo}`, route: result.route }],
+        }];
+      },
+    },
+
+    {
+      name: 'master.list',
+      label: '查询主数据与报价（商品/客户/供应商/仓库/账户/承运商）',
+      domain: 'master',
+      tier: 'core',
+      riskTier: 'R0',
+      description: '查询基础档案与客户价目表：warehouses（仓库）、products（商品）、categories（商品分类）、customers（客户）、suppliers（供应商）、carriers（承运商）、finance_accounts（可用资金账户）、price_lists（价格表）、customer_price（查询指定客户对指定商品的实时报价）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          resource: {
+            type: 'string',
+            enum: ['warehouses', 'products', 'categories', 'customers', 'suppliers', 'carriers', 'finance_accounts', 'price_lists', 'customer_price'],
+          },
+          keyword: { type: 'string', description: '可选搜索关键词' },
+          customerId: { type: 'integer', description: 'customer_price 时必填' },
+          productId: { type: 'integer', description: 'customer_price 时必填' },
+          categoryId: { type: 'integer', description: 'products 可选分类过滤' },
+          page: { type: 'integer' },
+          pageSize: { type: 'integer' },
+        },
+        required: ['resource'],
+      },
+      async run(client, args = {}, actor) {
+        const { resource, keyword, customerId, productId, categoryId, page = 1 } = args;
+        const pageSize = clampPageSize(args.pageSize, 30, 100);
+        if (!MASTER_RESOURCE_PERMS[resource]) {
+          throw new Error(`不支持的主数据资源：${resource}`);
+        }
+        assertToolActionAuthorized(actor, 'master.list', { resource });
+        const endpointMap = {
+          warehouses: () => `/api/warehouses/?${qs({ keyword, page, pageSize })}`,
+          products: () => `/api/products/?${qs({ keyword, categoryId, page, pageSize })}`,
+          categories: () => `/api/categories/`,
+          customers: () => `/api/customers/?${qs({ keyword, page, pageSize })}`,
+          suppliers: () => `/api/suppliers/?${qs({ keyword, page, pageSize })}`,
+          carriers: () => `/api/carriers/?${qs({ keyword })}`,
+          finance_accounts: () => `/api/finance/accounts/active`,
+          price_lists: () => `/api/price-lists/?${qs({ keyword })}`,
+          customer_price: () => `/api/price-lists/customer-price?${qs({ customerId, productId })}`,
+        };
+        const data = await client.get(endpointMap[resource]());
+        return { resource, data, asOf: new Date().toISOString() };
+      },
+    },
+
+    {
+      name: 'inventory.inspect',
+      label: '库存全维核查（现存容器/预占/补货/流水/库龄）',
+      domain: 'inventory',
+      tier: 'core',
+      riskTier: 'R0',
+      requires: 'inventory.view',
+      description: '统一核查实时库存：product_stock（按商品查 ACTIVE 容器实存与预占）、containers（容器条码/库位/锁定明细）、reservations（预占明细）、replenishment（补货建议与低库存，需 report.view）、logs（出入库流水）、aging（库龄/效期预警，需 report.view）、stock_overview（库存汇总）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['product_stock', 'containers', 'reservations', 'replenishment', 'logs', 'aging', 'stock_overview'],
+          },
+          productId: { type: 'integer', description: '商品 ID' },
+          warehouseId: { type: 'integer', description: '可选仓库 ID（用户指定仓库时务必传入）' },
+          barcode: { type: 'string', description: '可选容器条码（containers 时有效）' },
+          logType: { type: 'integer', description: 'logs 可选：1入库 2出库 3盘点调整' },
+          startDate: { type: 'string', description: 'YYYY-MM-DD' },
+          endDate: { type: 'string', description: 'YYYY-MM-DD' },
+          page: { type: 'integer' },
+          pageSize: { type: 'integer' },
+        },
+        required: ['action'],
+      },
+      async run(client, args = {}, actor) {
+        const { action, productId, warehouseId, barcode, logType, startDate, endDate, page = 1 } = args;
+        const pageSize = clampPageSize(args.pageSize, 30, 100);
+        assertToolActionAuthorized(actor, 'inventory.inspect', { action });
+        if (action === 'product_stock') {
+          if (!productId) throw new Error('product_stock 需要提供 productId');
+          const data = await client.get(`/api/inventory/query-by-product?${qs({ productId, warehouseId })}`);
+          const containers = data?.containers ?? [];
+          const onHand = containers.reduce((s, x) => s + Number(x.remainingQty || 0), 0);
+          // /api/inventory/reservations 要求单个合法正整数 warehouseId；未指定仓库时按在库容器涉及仓库并行查询
+          const targetWhIds = warehouseId != null
+            ? [Number(warehouseId)]
+            : [...new Set(containers.map(c => Number(c.warehouseId ?? c.warehouse_id)).filter(n => Number.isSafeInteger(n) && n > 0))];
+          const resvSettled = await Promise.allSettled(
+            targetWhIds.map(wid => client.get(`/api/inventory/reservations?${qs({ productId, warehouseId: wid })}`)),
+          );
+          const reservations = [];
+          for (const r of resvSettled) {
+            if (r.status === 'fulfilled') {
+              const items = Array.isArray(r.value) ? r.value : (r.value?.list ?? []);
+              reservations.push(...items);
+            }
+          }
+          const reservedQty = reservations.reduce((s, r) => s + Number(r.quantity ?? r.reservedQty ?? 0), 0);
+          return {
+            action,
+            productId: data?.productId ?? productId,
+            productName: data?.productName ?? null,
+            unit: data?.unit ?? null,
+            warehouseId: warehouseId ?? null,
+            onHand,
+            reservedQty,
+            available: Math.max(0, Number((onHand - reservedQty).toFixed(2))),
+            basis: 'ACTIVE容器实存合计；列表可用=max(0, 现存-预占)',
+            containers: containers.slice(0, 50),
+            reservations: reservations.slice(0, 30),
+            asOf: new Date().toISOString(),
+          };
+        }
+        if (action === 'containers') {
+          if (barcode && !productId) {
+            const byBc = await client.get(`/api/inventory/containers/barcode/${encodeURIComponent(barcode)}`);
+            return { action, containers: byBc ? [byBc] : [], asOf: new Date().toISOString() };
+          }
+          const data = await client.get(`/api/inventory/containers?${qs({ productId, warehouseId, barcode, page, pageSize })}`);
+          const list = Array.isArray(data) ? data : (data?.list ?? []);
+          return { action, containers: list, total: Number(data?.total ?? list.length), asOf: new Date().toISOString() };
+        }
+        if (action === 'reservations') {
+          const data = await client.get(`/api/inventory/reservations?${qs({ productId, warehouseId })}`);
+          const list = Array.isArray(data) ? data : (data?.list ?? []);
+          return { action, reservations: list, asOf: new Date().toISOString() };
+        }
+        if (action === 'replenishment') {
+          if (!hasPerm(actor, 'report.view')) {
+            throw Object.assign(new Error('查看补货建议需要 report.view 权限'), { status: 403, code: 'PERMISSION_DENIED' });
+          }
+          const [rep, low] = await Promise.allSettled([
+            client.get(`/api/inventory/replenishment?${qs({ warehouseId, page, pageSize })}`),
+            client.get('/api/dashboard/low-stock'),
+          ]);
+          if (rep.status === 'rejected') throw rep.reason;
+          return {
+            action,
+            replenishment: rep.value,
+            lowStock: low.status === 'fulfilled' ? low.value : null,
+            asOf: new Date().toISOString(),
+          };
+        }
+        if (action === 'logs') {
+          const data = await client.get(`/api/inventory/logs?${qs({ productId, warehouseId, type: logType, startDate, endDate, page, pageSize })}`);
+          return { action, data, asOf: new Date().toISOString() };
+        }
+        if (action === 'aging') {
+          if (!hasPerm(actor, 'report.view')) {
+            throw Object.assign(new Error('查看库龄分析需要 report.view 权限'), { status: 403, code: 'PERMISSION_DENIED' });
+          }
+          const data = await client.get(`/api/inventory/aging?${qs({ warehouseId, page, pageSize })}`);
+          return { action, data, asOf: new Date().toISOString() };
+        }
+        const data = await client.get(`/api/inventory/stock?${qs({ warehouseId, page, pageSize })}`);
+        return { action, data, asOf: new Date().toISOString() };
+      },
+      toUiBlocks(result) {
+        if (!result?.action) return [];
+        if (result.action === 'replenishment') {
+          return [{ type: 'entity_links', items: [{ label: '打开补货建议页', route: '/reports/replenishment', permission: 'report.view' }] }];
+        }
+        return [{ type: 'entity_links', items: [{ label: '打开库存管理', route: '/inventory', permission: 'inventory.view' }] }];
+      },
+    },
+
+    {
+      name: 'orders.query',
+      label: '查询业务单据列表（销售/采购/退货/调拨/盘点/采购计划）',
+      domain: 'orders',
+      tier: 'core',
+      riskTier: 'R0',
+      description: '统一按条件分页查询各类核心业务单据列表。',
+      parameters: {
+        type: 'object',
+        properties: {
+          domain: {
+            type: 'string',
+            enum: ['sale', 'purchase', 'sale_return', 'purchase_return', 'transfer', 'stockcheck', 'procurement_plan'],
+          },
+          keyword: { type: 'string', description: '单号/客户/供应商/商品关键词' },
+          customerId: { type: 'integer' },
+          supplierId: { type: 'integer' },
+          productId: { type: 'integer' },
+          warehouseId: { type: 'integer' },
+          status: { type: 'integer', description: '状态枚举值（销售:1草稿2已占库3拣货中4已出库5已取消6部分占库；采购:1草稿2已提交3已完成4已取消5待审批）' },
+          focus: { type: 'string', description: '销售单可选 pending 只看待处理' },
+          overdueOnly: { type: 'boolean', description: '采购单仅看逾期' },
+          startDate: { type: 'string', description: 'YYYY-MM-DD' },
+          endDate: { type: 'string', description: 'YYYY-MM-DD' },
+          page: { type: 'integer' },
+          pageSize: { type: 'integer' },
+        },
+        required: ['domain'],
+      },
+      async run(client, args = {}, actor) {
+        const { domain, keyword, customerId, supplierId, productId, warehouseId, status, focus, overdueOnly, startDate, endDate, page = 1 } = args;
+        const pageSize = clampPageSize(args.pageSize, 20, 50);
+        const cfg = {
+          sale: { perm: ORDER_DOMAIN_PERMS.sale, url: `/api/sale/?${qs({ keyword, customerId, productId, warehouseId, status, focus, startDate, endDate, page, pageSize })}` },
+          purchase: { perm: ORDER_DOMAIN_PERMS.purchase, url: `/api/purchase/?${qs({ keyword, supplierId, productId, warehouseId, status, overdueOnly: overdueOnly ? 'true' : undefined, startDate, endDate, page, pageSize })}` },
+          sale_return: { perm: ORDER_DOMAIN_PERMS.sale_return, url: `/api/returns/sale?${qs({ keyword, customerId, warehouseId, status, startDate, endDate, page, pageSize })}` },
+          purchase_return: { perm: ORDER_DOMAIN_PERMS.purchase_return, url: `/api/returns/purchase?${qs({ keyword, supplierId, warehouseId, status, startDate, endDate, page, pageSize })}` },
+          transfer: { perm: ORDER_DOMAIN_PERMS.transfer, url: `/api/transfer/?${qs({ keyword, warehouseId, status, page, pageSize })}` },
+          stockcheck: { perm: ORDER_DOMAIN_PERMS.stockcheck, url: `/api/stockcheck/?${qs({ keyword, warehouseId, status, page, pageSize })}` },
+          procurement_plan: { perm: ORDER_DOMAIN_PERMS.procurement_plan, url: `/api/procurement/plans?${qs({ keyword, status, page, pageSize })}` },
+        }[domain];
+        if (!cfg) throw new Error(`不支持的订单域：${domain}`);
+        assertToolActionAuthorized(actor, 'orders.query', { domain });
+        const data = await client.get(cfg.url);
+        const list = Array.isArray(data) ? data : (data?.list ?? []);
+        return {
+          domain,
+          list,
+          total: Number(data?.total ?? list.length),
+          statusCounts: data?.statusCounts ?? null,
+          asOf: new Date().toISOString(),
+        };
+      },
+      toUiBlocks(result) {
+        const list = Array.isArray(result?.list) ? result.list : [];
+        if (!list.length) return [];
+        const routePrefix = {
+          sale: { prefix: '/sale', noKey: 'orderNo', perm: 'sale.order.view' },
+          purchase: { prefix: '/purchase', noKey: 'orderNo', perm: 'purchase.order.view' },
+          sale_return: { prefix: '/returns/sale', noKey: 'returnNo', perm: 'return.order.view' },
+          purchase_return: { prefix: '/returns/purchase', noKey: 'returnNo', perm: 'return.order.view' },
+          transfer: { prefix: '/transfer', noKey: 'transferNo', perm: 'transfer.order.view' },
+          stockcheck: { prefix: '/stockcheck', noKey: 'checkNo', perm: 'stockcheck.view' },
+          procurement_plan: { prefix: '/procurement/plans', noKey: 'planNo', perm: 'procurement.plan.view' },
+        }[result.domain];
+        if (!routePrefix) return [];
+        const links = list
+          .filter(row => row?.id)
+          .slice(0, 5)
+          .map(row => ({
+            label: row[routePrefix.noKey] || row.orderNo || `#${row.id}`,
+            route: `${routePrefix.prefix}/${row.id}`,
+            permission: routePrefix.perm,
+          }));
+        return links.length ? [{ type: 'entity_links', items: links }] : [];
+      },
+    },
+
+    {
+      name: 'warehouse.ops_query',
+      label: '仓储作业、履约、物流与打印诊断查询',
+      domain: 'warehouse',
+      tier: 'core',
+      riskTier: 'R0',
+      description: '查询仓库执行现场与卡点：task_stats（出库作业统计）、sorting_bin_pending（分拣暂存位积压）、warehouse_tasks（出库任务列表）、inbound_tasks（收货入库任务）、sale_fulfillment（某销售单履约与预占快照）、logistics（物流运单与签收状态）、print_diagnose（打印任务与打印机绑定诊断）、overdue_containers（超期滞留容器）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['task_stats', 'sorting_bin_pending', 'warehouse_tasks', 'inbound_tasks', 'sale_fulfillment', 'logistics', 'print_diagnose', 'overdue_containers'],
+          },
+          warehouseId: { type: 'integer' },
+          saleOrderId: { type: 'integer', description: 'sale_fulfillment 时必填' },
+          keyword: { type: 'string' },
+          status: { type: 'integer' },
+          page: { type: 'integer' },
+          pageSize: { type: 'integer' },
+        },
+        required: ['action'],
+      },
+      async run(client, args = {}, actor) {
+        const { action, warehouseId, saleOrderId, keyword, status, page = 1 } = args;
+        const pageSize = clampPageSize(args.pageSize, 20, 50);
+        assertToolActionAuthorized(actor, 'warehouse.ops_query', { action });
+        if (action === 'task_stats') {
+          return { action, data: await client.get(`/api/warehouse-tasks/stats?${qs({ warehouseId })}`), asOf: new Date().toISOString() };
+        }
+        if (action === 'sorting_bin_pending') {
+          return { action, data: await client.get(`/api/warehouse-tasks/sorting-bin-pending?${qs({ warehouseId })}`), asOf: new Date().toISOString() };
+        }
+        if (action === 'warehouse_tasks') {
+          return { action, data: await client.get(`/api/warehouse-tasks/?${qs({ warehouseId, keyword, status, page, pageSize })}`), asOf: new Date().toISOString() };
+        }
+        if (action === 'inbound_tasks') {
+          return { action, data: await client.get(`/api/inbound-tasks/?${qs({ warehouseId, keyword, status, page, pageSize })}`), asOf: new Date().toISOString() };
+        }
+        if (action === 'sale_fulfillment') {
+          if (!saleOrderId) throw new Error('sale_fulfillment 需要 saleOrderId');
+          return { action, data: await client.get(`/api/fulfillment/sale/${Number(saleOrderId)}`), asOf: new Date().toISOString() };
+        }
+        if (action === 'logistics') {
+          return { action, data: await client.get(`/api/logistics/?${qs({ keyword, status, page, pageSize })}`), asOf: new Date().toISOString() };
+        }
+        if (action === 'print_diagnose') {
+          const [jobs, bindings, stats] = await Promise.allSettled([
+            client.get(`/api/print-jobs/?${qs({ warehouseId, page: 1, pageSize: 20 })}`),
+            client.get(`/api/printer-bindings/?${qs({ warehouseId })}`),
+            client.get(`/api/print-jobs/stats?${qs({ warehouseId })}`),
+          ]);
+          return {
+            action,
+            jobs: jobs.status === 'fulfilled' ? jobs.value : null,
+            bindings: bindings.status === 'fulfilled' ? bindings.value : null,
+            stats: stats.status === 'fulfilled' ? stats.value : null,
+            asOf: new Date().toISOString(),
+          };
+        }
+        if (action === 'overdue_containers') {
+          return { action, data: await client.get(`/api/containers/overdue?${qs({ warehouseId })}`), asOf: new Date().toISOString() };
+        }
+        throw new Error(`不支持的仓储操作查询：${action}`);
+      },
+    },
+
+    {
+      name: 'finance.query',
+      label: '往来账款、收款、对账单、退款与跨期补录查询',
+      domain: 'finance',
+      tier: 'core',
+      riskTier: 'R0',
+      description: '查询财务资金与往来：party_ledger（往来台账，严格区分 customer 应收 vs supplier 应付）、unsettled_payments（未结应收/应付明细）、payment_records（账款记录列表）、receipts（收款单列表）、statements（月结对账单列表）、statement_candidates（月结候选账款）、aging（应收/应付账龄与逾期排行）、refunds（客户退款单）、supplier_refunds（供应商退款单）、expense_claims（报销单）、backfills（跨期补录申请单）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['party_ledger', 'unsettled_payments', 'payment_records', 'receipts', 'statements', 'statement_candidates', 'aging', 'refunds', 'supplier_refunds', 'expense_claims', 'backfills'],
+          },
+          partyType: { type: 'string', enum: ['customer', 'supplier'], description: 'customer=客户应收(type=2), supplier=供应商应付(type=1)' },
+          partyId: { type: 'integer' },
+          keyword: { type: 'string' },
+          status: { type: 'string' },
+          companyId: { type: 'integer', description: '可选账套 ID（跨期补录查询默认采用当前选中账套）' },
+          startDate: { type: 'string' },
+          endDate: { type: 'string' },
+          topLimit: { type: 'integer' },
+          page: { type: 'integer' },
+          pageSize: { type: 'integer' },
+        },
+        required: ['action'],
+      },
+      async run(client, args = {}, actor) {
+        const { action, partyType, partyId, keyword, status, startDate, endDate, topLimit = 10, page = 1 } = args;
+        const pageSize = clampPageSize(args.pageSize, 30, 100);
+        const typeNum = partyType === 'supplier' ? 1 : (partyType === 'customer' ? 2 : undefined);
+        assertToolActionAuthorized(actor, 'finance.query', { action });
+        if (action === 'party_ledger') {
+          if (!typeNum || !partyId) throw new Error('party_ledger 必须提供 partyType 与 partyId');
+          const data = await client.get(`/api/payments/party-ledger?${qs({ type: typeNum, partyId, page, pageSize })}`);
+          return { action, partyType, partyId, data, asOf: new Date().toISOString() };
+        }
+        if (action === 'unsettled_payments') {
+          const data = await client.get(`/api/payments/?${qs({ type: typeNum ?? 2, partyId, status: 'unsettled', keyword, page, pageSize })}`);
+          return { action, data, asOf: new Date().toISOString() };
+        }
+        if (action === 'payment_records') {
+          const data = await client.get(`/api/payments/?${qs({ type: typeNum, partyId, status, keyword, startDate, endDate, page, pageSize })}`);
+          return { action, data, asOf: new Date().toISOString() };
+        }
+        if (action === 'receipts') {
+          const data = await client.get(`/api/payments/receipts?${qs({ type: typeNum, partyId, keyword, startDate, endDate, page, pageSize })}`);
+          return { action, data, asOf: new Date().toISOString() };
+        }
+        if (action === 'statements') {
+          const data = await client.get(`/api/payments/statements?${qs({ type: typeNum, partyId, keyword, status, page, pageSize })}`);
+          return { action, data, asOf: new Date().toISOString() };
+        }
+        if (action === 'statement_candidates') {
+          const data = await client.get(`/api/payments/statements/candidates?${qs({ type: typeNum, partyId, keyword })}`);
+          return { action, data, asOf: new Date().toISOString() };
+        }
+        if (action === 'aging') {
+          const data = await client.get(`/api/payments/aging?${qs({ topLimit })}`);
+          return { action, data, asOf: new Date().toISOString() };
+        }
+        if (action === 'refunds') {
+          const data = await client.get(`/api/refunds?${qs({ keyword, status, page, pageSize })}`);
+          return { action, data, asOf: new Date().toISOString() };
+        }
+        if (action === 'supplier_refunds') {
+          const data = await client.get(`/api/supplier-refunds?${qs({ keyword, status, page, pageSize })}`);
+          return { action, data, asOf: new Date().toISOString() };
+        }
+        if (action === 'expense_claims') {
+          const data = await client.get(`/api/finance/expense-claims?${qs({ keyword, status, startDate, endDate, page, pageSize })}`);
+          return { action, data, asOf: new Date().toISOString() };
+        }
+        if (action === 'backfills') {
+          const rawCompanyId = Number(args.companyId ?? client?.companyId ?? actor?.companyId ?? 1);
+          const companyId = Number.isInteger(rawCompanyId) && rawCompanyId > 0 ? rawCompanyId : 1;
+          const data = await client.get(`/api/accounting/backfills?${qs({ status, page, pageSize })}`, { companyId });
+          return { action, companyId, data, asOf: new Date().toISOString() };
+        }
+        throw new Error(`不支持的财务查询：${action}`);
+      },
+      toUiBlocks(result) {
+        if (!result?.action) return [];
+        const map = {
+          party_ledger: result.partyType === 'supplier'
+            ? { label: '打开供应商往来', route: '/payments/payable', permission: 'payment.view' }
+            : { label: '打开客户往来', route: '/payments/receivable', permission: 'payment.view' },
+          unsettled_payments: { label: '打开应收/应付管理', route: '/payments/receivable', permission: 'payment.view' },
+          receipts: { label: '查看收款记录', route: '/payments/receivable', permission: 'payment.view' },
+          statements: { label: '查看月结对账单', route: '/payments/receivable', permission: 'payment.view' },
+          refunds: { label: '打开客户退款单', route: '/refunds', permission: 'refund.order.view' },
+          supplier_refunds: { label: '打开供应商退款', route: '/supplier-refunds', permission: 'supplier.refund.view' },
+          expense_claims: { label: '打开费用报销', route: '/finance/expenses', permission: 'finance.expense.view' },
+          backfills: { label: '打开跨期补录管理', route: '/accounting/backfills' },
+        };
+        const item = map[result.action];
+        return item ? [{ type: 'entity_links', items: [item] }] : [];
+      },
+    },
+
+    {
+      name: 'analytics.query',
+      label: '经营分析、销采统计与客户/供应商画像',
+      domain: 'analytics',
+      tier: 'core',
+      riskTier: 'R0',
+      description: '查询经营报表与画像：sale_trade（销售统计与客户分布）、purchase_trade（采购统计与供应商分布）、profit_analysis（毛利/利润/库存价值/滞销商品）、purchase_price_trend（商品采购月度均价波动）、supplier_price_history（供应商历史成交价）、customer_profile（客户交易画像与共享备注）、supplier_profile（供应商画像与交期/备注）、dashboard_briefing（当日经营简报汇总）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['sale_trade', 'purchase_trade', 'profit_analysis', 'purchase_price_trend', 'supplier_price_history', 'customer_profile', 'supplier_profile', 'dashboard_briefing'],
+          },
+          productId: { type: 'integer' },
+          customerId: { type: 'integer' },
+          supplierId: { type: 'integer' },
+          warehouseId: { type: 'integer' },
+          keyword: { type: 'string' },
+          startDate: { type: 'string', description: 'YYYY-MM-DD' },
+          endDate: { type: 'string', description: 'YYYY-MM-DD' },
+          limit: { type: 'integer' },
+        },
+        required: ['action'],
+      },
+      async run(client, args = {}, actor) {
+        const { action, productId, customerId, supplierId, warehouseId, keyword, startDate, endDate, limit = 50 } = args;
+        assertToolActionAuthorized(actor, 'analytics.query', { action });
+        if (action === 'sale_trade') {
+          return { action, data: await client.get(`/api/reports/sale-trade?${qs({ productId, customerId, warehouseId, keyword, startDate, endDate, limit })}`), asOf: new Date().toISOString() };
+        }
+        if (action === 'purchase_trade') {
+          return { action, data: await client.get(`/api/reports/purchase-trade?${qs({ productId, supplierId, warehouseId, keyword, startDate, endDate, limit })}`), asOf: new Date().toISOString() };
+        }
+        if (action === 'profit_analysis') {
+          return { action, data: await client.get(`/api/reports/profit-analysis?${qs({ startDate, endDate })}`), asOf: new Date().toISOString() };
+        }
+        if (action === 'purchase_price_trend') {
+          if (!productId) throw new Error('purchase_price_trend 需要提供 productId');
+          return { action, data: await client.get(`/api/reports/purchase-price-trend?${qs({ productId, startDate, endDate })}`), asOf: new Date().toISOString() };
+        }
+        if (action === 'supplier_price_history') {
+          return { action, data: await client.get(`/api/purchase/supplier-price-history?${qs({ supplierId, productId, limit: Math.min(Number(limit) || 5, 20) })}`), asOf: new Date().toISOString() };
+        }
+        if (action === 'customer_profile') {
+          if (!customerId) throw new Error('customer_profile 需要提供 customerId');
+          return { action, data: await client.get(`/api/reports/customer-profile/${Number(customerId)}`), asOf: new Date().toISOString() };
+        }
+        if (action === 'supplier_profile') {
+          if (!supplierId) throw new Error('supplier_profile 需要提供 supplierId');
+          return { action, data: await client.get(`/api/reports/supplier-profile/${Number(supplierId)}`), asOf: new Date().toISOString() };
+        }
+        if (action === 'dashboard_briefing') {
+          const parts = {
+            summary: client.get('/api/dashboard/summary'),
+            lowStock: client.get('/api/dashboard/low-stock'),
+            creditWarning: client.get('/api/dashboard/credit-warning'),
+            incomingPurchases: client.get('/api/dashboard/incoming-purchases'),
+            pendingApprovals: hasPerm(actor, 'approval.task.view') ? client.get('/api/approvals/pending') : Promise.resolve(null),
+          };
+          const settled = await Promise.allSettled(Object.values(parts));
+          const sections = {};
+          Object.keys(parts).forEach((k, idx) => {
+            sections[k] = settled[idx].status === 'fulfilled'
+              ? { ok: true, data: settled[idx].value }
+              : { ok: false, error: settled[idx].reason?.message || '取数失败' };
+          });
+          return { action, sections, asOf: new Date().toISOString() };
+        }
+        throw new Error(`不支持的分析查询：${action}`);
+      },
+    },
+
+    {
+      name: 'approvals.query',
+      label: '查询待审批队列与单据审批进度',
+      domain: 'approvals',
+      tier: 'core',
+      riskTier: 'R0',
+      requires: 'approval.task.view',
+      description: '查询当前账号待处理的审批任务队列，或查询某张具体业务单据的审批流实例状态（只读不批）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['pending', 'biz_status'] },
+          bizType: { type: 'string', description: 'biz_status 时必填，如 purchase_order / refund_order / inventory_disposal / sale_credit_override / price_change' },
+          bizId: { type: 'integer', description: 'biz_status 时必填' },
+        },
+        required: ['action'],
+      },
+      async run(client, { action, bizType, bizId } = {}) {
+        if (action === 'pending') {
+          return { action, data: await client.get('/api/approvals/pending'), asOf: new Date().toISOString() };
+        }
+        if (!bizType || !bizId) throw new Error('biz_status 需要 bizType 与 bizId');
+        return { action, data: await client.get(`/api/approvals/biz/${encodeURIComponent(bizType)}/${Number(bizId)}`), asOf: new Date().toISOString() };
+      },
+    },
+
+    {
+      name: 'knowledge.search',
+      label: '检索商品分类知识库与公司业务文档',
+      domain: 'knowledge',
+      tier: 'core',
+      riskTier: 'R0',
+      requires: 'knowledge.view',
+      description: '检索依托商品大/小分类树维护的产品技术参数、配型选型资料、SOP 与公司业务规则文档。',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: '检索关键词或问题' },
+          categoryId: { type: 'integer' },
+          productId: { type: 'integer' },
+          docType: { type: 'string', enum: ['product_knowledge', 'business_rule', 'sop'] },
+          limit: { type: 'integer' },
+        },
+        required: ['query'],
+      },
+      async run(client, { query, categoryId, productId, docType, limit = 5 } = {}) {
+        const data = await client.get(`/api/knowledge/search?${qs({
+          q: query, categoryId, productId, docType,
+          limit: Math.min(Math.max(Number(limit) || 5, 1), 10),
+        })}`);
+        return {
+          query: data?.query ?? query,
+          matchedCategories: Array.isArray(data?.matchedCategories) ? data.matchedCategories : [],
+          hits: Array.isArray(data?.hits) ? data.hits : [],
+          relatedProducts: Array.isArray(data?.relatedProducts) ? data.relatedProducts : [],
+          asOf: new Date().toISOString(),
+        };
+      },
+      toUiBlocks(result) {
+        const hits = Array.isArray(result?.hits) ? result.hits : [];
+        if (!hits.length) return [];
+        return [{
+          type: 'citations',
+          items: hits.slice(0, 5).map(h => ({
+            docId: h.documentId ?? h.id ?? null,
+            title: h.title || '知识库文档',
+            categoryPath: Array.isArray(h.categories)
+              ? h.categories.map(c => (typeof c === 'string' ? c : (c?.fullPath || c?.name || ''))).filter(Boolean).join(' / ')
+              : '',
+            snippet: String(h.snippet || '').slice(0, 220),
+          })),
+        }];
+      },
+    },
+
+    {
+      name: 'order.habit_check',
+      label: '订单习惯与往来备注异常巡检',
+      domain: 'orders',
+      tier: 'core',
+      riskTier: 'R0',
+      description: '根据客户/供应商历史成交习惯与全公司共享备注，巡检拟开销售单/采购单是否存在异常仓库、异常数量、异常单价、低于成本、漏配关联商品、承运商禁忌或未满包邮门槛。',
+      parameters: {
+        type: 'object',
+        properties: {
+          orderType: { type: 'string', enum: ['sale', 'purchase'] },
+          customerId: { type: 'integer' },
+          supplierId: { type: 'integer' },
+          warehouseId: { type: 'integer' },
+          carrierName: { type: 'string' },
+          items: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                productId: { type: 'integer' },
+                qty: { type: 'number' },
+                unitPrice: { type: 'number' },
+              },
+              required: ['productId', 'qty'],
+            },
+          },
+        },
+        required: ['orderType', 'items'],
+      },
+      async run(client, args = {}) {
+        return client.post('/api/assistant/order-check', args);
+      },
+    },
+
+    {
+      name: 'memory.manage',
+      label: '读写个人习惯记忆与共享往来备注',
+      domain: 'knowledge',
+      tier: 'core',
+      riskTier: 'R1',
+      description: '仅当员工明确要求“记住某习惯/别名/默认仓库/客户或供应商备注”或查看/删除已存习惯时调用。所有文本自动过滤敏感口令/手机号。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['list_memories', 'save_memory', 'list_entity_notes', 'save_entity_note'] },
+          category: { type: 'string', description: '记忆分类（default_warehouse/customer_alias/product_alias/output_style/workflow_habit）或备注分类' },
+          memoryKey: { type: 'string', description: 'save_memory 唯一键，如 default_warehouse 或 alias:大客户A' },
+          content: { type: 'string', description: '要记住的内容' },
+          structuredValue: { type: 'object', description: '可选结构化数据，如 { warehouseId, warehouseName }' },
+          entityType: { type: 'string', enum: ['customer', 'supplier', 'product'], description: 'save_entity_note / list_entity_notes 用' },
+          entityId: { type: 'integer' },
+        },
+        required: ['action'],
+      },
+      async run(client, args = {}) {
+        const { action } = args;
+        if (action === 'list_memories') return client.get('/api/assistant/memories');
+        if (action === 'save_memory') {
+          return client.post('/api/assistant/memories', {
+            category: args.category || 'workflow_habit',
+            memoryKey: args.memoryKey || `habit:${Date.now()}`,
+            content: redactSensitiveText(String(args.content || '').trim()),
+            structuredValue: args.structuredValue ?? null,
+            source: 'explicit',
+          });
+        }
+        if (action === 'list_entity_notes') {
+          return client.get(`/api/assistant/entity-notes?${qs({ entityType: args.entityType, entityId: args.entityId })}`);
+        }
+        if (action === 'save_entity_note') {
+          return client.post('/api/assistant/entity-notes', {
+            entityType: args.entityType,
+            entityId: Number(args.entityId),
+            category: args.category || 'general',
+            content: redactSensitiveText(String(args.content || '').trim()),
+            source: 'explicit',
+          });
+        }
+        throw new Error(`不支持的记忆操作：${action}`);
+      },
+    },
+  ];
+}

@@ -226,24 +226,46 @@ async function softDelete(id, scopeWarehouseIds = null) {
  * @returns {number} location_id
  */
 async function findByCode(code, scopeWarehouseIds = null) {
+  const scope = scopeFilter(scopeWarehouseIds, 'warehouse_id')
   let rows
+  let hasBarcodeCol = true
   try {
     ;[rows] = await pool.query(
       `SELECT id, code, barcode, name, zone, aisle, rack, level, position, warehouse_id, status
        FROM warehouse_locations
-       WHERE (code = ? OR UPPER(barcode) = UPPER(?)) AND deleted_at IS NULL
+       WHERE (code = ? OR UPPER(barcode) = UPPER(?)) AND deleted_at IS NULL${scope.sql}
        ORDER BY CASE WHEN UPPER(barcode) = UPPER(?) THEN 0 ELSE 1 END
        LIMIT 1`,
-      [code, code, code],
+      [code, code, ...scope.params, code],
     )
   } catch (e) {
     if (!(e.code === 'ER_BAD_FIELD_ERROR' || /Unknown column ['`]?barcode/i.test(String(e.message)))) throw e
+    hasBarcodeCol = false
     ;[rows] = await pool.query(
-      'SELECT id, code, name, zone, aisle, rack, level, position, warehouse_id, status FROM warehouse_locations WHERE code = ? AND deleted_at IS NULL LIMIT 1',
-      [code],
+      `SELECT id, code, name, zone, aisle, rack, level, position, warehouse_id, status
+       FROM warehouse_locations
+       WHERE code = ? AND deleted_at IS NULL${scope.sql}
+       LIMIT 1`,
+      [code, ...scope.params],
     )
   }
-  if (!rows.length) throw new AppError(`库位编码 ${code} 不存在`, 404)
+  if (!rows.length) {
+    if (Array.isArray(scopeWarehouseIds)) {
+      const [other] = hasBarcodeCol
+        ? await pool.query(
+          'SELECT warehouse_id FROM warehouse_locations WHERE (code = ? OR UPPER(barcode) = UPPER(?)) AND deleted_at IS NULL LIMIT 1',
+          [code, code],
+        )
+        : await pool.query(
+          'SELECT warehouse_id FROM warehouse_locations WHERE code = ? AND deleted_at IS NULL LIMIT 1',
+          [code],
+        )
+      if (other.length) {
+        assertInScope(scopeWarehouseIds, other[0].warehouse_id, '库位')
+      }
+    }
+    throw new AppError(`库位编码 ${code} 不存在`, 404)
+  }
   const r = rows[0]
   assertInScope(scopeWarehouseIds, r.warehouse_id, '库位')
   if (Number(r.status) !== 1) throw new AppError(`库位 ${code} 已停用`, 400)

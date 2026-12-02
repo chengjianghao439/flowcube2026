@@ -1,3 +1,4 @@
+import type { AxiosRequestConfig } from 'axios'
 import { payloadClient as client } from './client'
 import { withRequestKeyHeaders } from '@/lib/requestKey'
 import type { PaginatedData } from '@/types'
@@ -15,13 +16,21 @@ export const forceCloseTransferApi = (id:number, reason:string) => client.post<n
 
 // ── PDA 调拨执行（仅 PDA：后端校验 X-Client: pda + 设备会话）──
 export interface TransferScanResult { transferId:number; containerBarcode:string; productId:number; productName?:string; qty:number; completed?:boolean }
-export const scanOutTransferApi = (id:number, containerBarcode:string, requestKey?:string) =>
+export const scanOutTransferApi = (id:number, containerBarcode:string, requestKey?:string, config?:AxiosRequestConfig) =>
   client.post<TransferScanResult>(`/transfer/${id}/scan-out`, { containerBarcode }, {
+    ...config,
     skipGlobalError: true,
-    headers: requestKey ? withRequestKeyHeaders(requestKey, { 'X-Client':'pda' }) : { 'X-Client':'pda' },
+    headers: {
+      ...config?.headers,
+      ...(requestKey ? withRequestKeyHeaders(requestKey, { 'X-Client':'pda' }) : { 'X-Client':'pda' }),
+    },
   })
-export const scanInTransferApi = (id:number, containerBarcode:string, locationId:number, requestKey?:string) =>
+export const scanInTransferApi = (id:number, containerBarcode:string, locationId:number, requestKey?:string, config?:AxiosRequestConfig) =>
   client.post<TransferScanResult>(`/transfer/${id}/scan-in`, { containerBarcode, locationId }, {
+    ...config,
     skipGlobalError: true,
-    headers: requestKey ? withRequestKeyHeaders(requestKey, { 'X-Client':'pda' }) : { 'X-Client':'pda' },
+    headers: {
+      ...config?.headers,
+      ...(requestKey ? withRequestKeyHeaders(requestKey, { 'X-Client':'pda' }) : { 'X-Client':'pda' }),
+    },
   })

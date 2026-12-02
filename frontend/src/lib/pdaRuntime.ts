@@ -11,9 +11,12 @@ import { PERMISSIONS } from '@/lib/permission-codes'
 import { toast } from '@/lib/toast'
 import { getDeviceSession } from '@/lib/pdaDeviceBinding'
 import { getHashRouterWindowLocation } from '@/router/hashLocation'
+import { createRequestKey, withRequestKeyHeaders } from '@/lib/requestKey'
+import { currentApiEndpoint } from '@/lib/apiEndpoint'
 
 /** 标签打印机 ID（数字），供 window.printLabel 提交 print-jobs */
 export const PDA_LABEL_PRINTER_ID_KEY = 'flowcube:pdaLabelPrinterId'
+const PDA_LABEL_PRINTER_META_KEY = 'flowcube:pdaLabelPrinterMeta'
 
 /**
  * 独立 PDA 的内置后端兜底地址。
@@ -106,11 +109,39 @@ export async function applyPdaApiBaseFromStorage(): Promise<string> {
 type PrinterBindingLike = {
   printer_id?: number
   printerId?: number
+  warehouse_id?: number | null
+  warehouseId?: number | null
+  print_type?: string
+  printType?: string
 }
 
 function readStoredPdaPrinterId(): number | null {
   const pid = Number(localStorage.getItem(PDA_LABEL_PRINTER_ID_KEY) || '')
-  return Number.isFinite(pid) && pid > 0 ? pid : null
+  if (!Number.isFinite(pid) || pid <= 0) return null
+  const currentWarehouseId = getDeviceSession()?.warehouseId ?? null
+  const rawMeta = localStorage.getItem(PDA_LABEL_PRINTER_META_KEY)
+  if (!rawMeta) {
+    // 已有绑定仓库但缺少归属元数据的旧缓存须失效重拉，避免跨仓/跨服沿用旧打印机
+    if (currentWarehouseId != null) {
+      localStorage.removeItem(PDA_LABEL_PRINTER_ID_KEY)
+      return null
+    }
+    return pid
+  }
+  try {
+    const meta = JSON.parse(rawMeta) as { warehouseId?: number | null; endpoint?: string }
+    const currentEndpoint = currentApiEndpoint()
+    if (!meta || typeof meta !== 'object' || !meta.endpoint || (meta.warehouseId ?? null) !== currentWarehouseId || meta.endpoint !== currentEndpoint) {
+      localStorage.removeItem(PDA_LABEL_PRINTER_ID_KEY)
+      localStorage.removeItem(PDA_LABEL_PRINTER_META_KEY)
+      return null
+    }
+  } catch {
+    localStorage.removeItem(PDA_LABEL_PRINTER_ID_KEY)
+    localStorage.removeItem(PDA_LABEL_PRINTER_META_KEY)
+    return null
+  }
+  return pid
 }
 
 /** 登录后自动读取容器标签打印机绑定，避免 PDA 手填 printerId */
@@ -124,11 +155,23 @@ export async function syncPdaLabelPrinterBinding(): Promise<number | null> {
   try {
     const res = await payloadClient.get<{
       defaultBindings?: Record<string, PrinterBindingLike | undefined>
+      routes?: PrinterBindingLike[]
     }>('/printer-bindings', { skipGlobalError: true })
-    const binding = res?.defaultBindings?.container_label
+    const deviceWarehouseId = getDeviceSession()?.warehouseId ?? null
+    const warehouseRoute = deviceWarehouseId != null && Array.isArray(res?.routes)
+      ? res.routes.find(r =>
+        Number(r.warehouse_id ?? r.warehouseId ?? 0) === Number(deviceWarehouseId)
+        && (r.print_type ?? r.printType) === 'container_label',
+      )
+      : undefined
+    const binding = warehouseRoute ?? res?.defaultBindings?.container_label
     const pid = Number(binding?.printer_id ?? binding?.printerId ?? '')
     if (Number.isFinite(pid) && pid > 0) {
       localStorage.setItem(PDA_LABEL_PRINTER_ID_KEY, String(pid))
+      localStorage.setItem(PDA_LABEL_PRINTER_META_KEY, JSON.stringify({
+        warehouseId: deviceWarehouseId,
+        endpoint: currentApiEndpoint(),
+      }))
       return pid
     }
   } catch {
@@ -142,13 +185,17 @@ export async function checkPdaApiHealth(): Promise<boolean> {
   if (!Capacitor.isNativePlatform() || isPdaViteLiveHost()) return true
   const origin = await resolveHealthyPdaApiOrigin()
   if (!origin) return false
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), 5_000)
   try {
-    const res = await fetch(`${origin}/api/health`, { method: 'GET', cache: 'no-store' })
+    const res = await fetch(`${origin}/api/health`, { method: 'GET', cache: 'no-store', signal: ctrl.signal })
     if (!res.ok) return false
     const j = await res.json()
     return isHealthyApiPayload(j)
   } catch {
     return false
+  } finally {
+    clearTimeout(timer)
   }
 }
 
@@ -173,7 +220,8 @@ async function waitPrintJobTerminal(jobId: number): Promise<{ ok: boolean; detai
       if (j.statusKey === 'success') return { ok: true }
       if (j.statusKey === 'failed') return { ok: false, detail: j.errorMessage?.trim() || undefined }
     } catch (e: unknown) {
-      const status = (e as { response?: { status?: number } })?.response?.status
+      const status = (e as { status?: number; response?: { status?: number } })?.status
+        ?? (e as { response?: { status?: number } })?.response?.status
       if (status === 401) throw e instanceof Error ? e : new Error('未授权')
       if (status === 404) return { ok: false, detail: '打印任务不存在' }
     }
@@ -210,7 +258,10 @@ export function installPdaGlobals(): void {
           contentType: 'zpl',
           copies: 1,
         },
-        { skipGlobalError: true },
+        {
+          skipGlobalError: true,
+          headers: withRequestKeyHeaders(createRequestKey('pda-label-print')),
+        },
       )
       const jobId = res?.id
       if (!jobId) {

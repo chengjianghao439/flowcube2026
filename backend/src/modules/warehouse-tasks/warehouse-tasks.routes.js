@@ -4,7 +4,7 @@ const ctrl = require('./warehouse-tasks.controller')
 const { authMiddleware, requirePermission } = require('../../middleware/auth')
 const { PERMISSIONS } = require('../../constants/permissions')
 const { validateBody, validateQuery } = require('../../utils/route')
-const { pdaSessionRequired } = require('../../middleware/pdaSession')
+const { pdaSessionRequired, pdaSessionOptional } = require('../../middleware/pdaSession')
 const { pdaOnly } = require('../../middleware/pdaOnly')
 const AppError = require('../../utils/AppError')
 
@@ -12,12 +12,12 @@ const router = Router()
 router.use(authMiddleware)
 
 // GET /api/warehouse-tasks — 列表
-router.get('/', requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ctrl.list)
+router.get('/', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ctrl.list)
 
 // GET /api/warehouse-tasks/my — PDA 任务池
-router.get('/my', requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ctrl.myTasks)
+router.get('/my', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ctrl.myTasks)
 
-router.get('/my-sku-summary', requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ctrl.myTaskSkuSummary)
+router.get('/my-sku-summary', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ctrl.myTaskSkuSummary)
 
 router.get('/stats', requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ctrl.stats)
 
@@ -27,18 +27,18 @@ const sortingBinPendingQuery = z.object({ taskId: handoffId.optional(), warehous
 router.get('/sorting-bin-pending', requirePermission(PERMISSIONS.WAREHOUSE_TASK_ASSIGN), validateQuery(sortingBinPendingQuery), ctrl.listAwaitingSortingBin)
 
 // GET /api/warehouse-tasks/cancel-returns/pending — PDA「拣货退回」任务池（必须在 /:id 之前注册）
-router.get('/cancel-returns/pending', requirePermission(PERMISSIONS.WAREHOUSE_TASK_CANCEL_RETURN_VIEW), ctrl.pendingCancelReturns)
+router.get('/cancel-returns/pending', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_CANCEL_RETURN_VIEW), ctrl.pendingCancelReturns)
 
 // GET /api/warehouse-tasks/return-out-pending — PDA 出库页「待出库的退货任务」列表
 // （采购退货 / 销售退货返货没有包裹与物流箱码，扫箱码找不到它们，必须另给列表入口。
 //   必须在 /:id 之前注册，否则被 /:id 吃掉。）
-router.get('/return-out-pending', requirePermission(PERMISSIONS.WAREHOUSE_TASK_SHIP), ctrl.returnOutPending)
+router.get('/return-out-pending', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_SHIP), ctrl.returnOutPending)
 
 // GET /api/warehouse-tasks/adjustments/pending — PDA「改单确认」任务池（必须在 /:id 之前注册）
-router.get('/adjustments/pending', requirePermission(PERMISSIONS.WAREHOUSE_TASK_ADJUST_VIEW), ctrl.pendingAdjustments)
+router.get('/adjustments/pending', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_ADJUST_VIEW), ctrl.pendingAdjustments)
 
 // GET /api/warehouse-tasks/adjustments/:id — 改单确认详情
-router.get('/adjustments/:id', requirePermission(PERMISSIONS.WAREHOUSE_TASK_ADJUST_VIEW), ctrl.adjustmentDetail)
+router.get('/adjustments/:id', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_ADJUST_VIEW), ctrl.adjustmentDetail)
 
 // POST /api/warehouse-tasks/adjustments/package-voids/:voidId/confirm — PDA 扫码确认拆箱
 router.post('/adjustments/package-voids/:voidId/confirm', requirePermission(PERMISSIONS.WAREHOUSE_TASK_ADJUST), pdaOnly, pdaSessionRequired(), ctrl.confirmAdjustmentPackageVoid)
@@ -47,16 +47,16 @@ router.post('/adjustments/package-voids/:voidId/confirm', requirePermission(PERM
 router.post('/adjustments/container-returns/:returnId/confirm', requirePermission(PERMISSIONS.WAREHOUSE_TASK_ADJUST), pdaOnly, pdaSessionRequired(), validateBody(z.object({ targetLocationId: z.number().int().positive().optional().nullable() })), ctrl.confirmAdjustmentContainerReturn)
 
 // GET /api/warehouse-tasks/:id/pick-suggestions
-router.get('/:id/pick-suggestions', requirePermission(PERMISSIONS.WAREHOUSE_TASK_PICK), ctrl.pickSuggestions)
+router.get('/:id/pick-suggestions', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_PICK), ctrl.pickSuggestions)
 
 // GET /api/warehouse-tasks/:id/pick-route
-router.get('/:id/pick-route', requirePermission(PERMISSIONS.WAREHOUSE_TASK_PICK), ctrl.pickRoute)
+router.get('/:id/pick-route', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_PICK), ctrl.pickRoute)
 
 // GET /api/warehouse-tasks/:id/cancel-return-detail — 取消逆向归还详情
-router.get('/:id/cancel-return-detail', requirePermission(PERMISSIONS.WAREHOUSE_TASK_CANCEL_RETURN_VIEW), ctrl.cancelReturnDetail)
+router.get('/:id/cancel-return-detail', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_CANCEL_RETURN_VIEW), ctrl.cancelReturnDetail)
 
 // GET /api/warehouse-tasks/:id — 详情
-router.get('/:id', requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ctrl.detail)
+router.get('/:id', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ctrl.detail)
 
 // PUT /api/warehouse-tasks/:id/assign — 分配操作员
 router.put('/:id/assign', requirePermission(PERMISSIONS.WAREHOUSE_TASK_ASSIGN), validateBody(z.object({ userId: z.number().int().positive(), userName: z.string().min(1) })), ctrl.assign)

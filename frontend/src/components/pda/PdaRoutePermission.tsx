@@ -1,10 +1,10 @@
-import type { ReactNode } from 'react'
+import { useSyncExternalStore, type ReactNode } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { ShieldAlert, Ban, Smartphone } from 'lucide-react'
 import PdaHeader from '@/components/pda/PdaHeader'
 import PdaEmptyState from '@/components/pda/PdaEmptyState'
 import { usePdaRole, type PdaPerm } from '@/hooks/usePdaRole'
-import { getDeviceCredential } from '@/lib/pdaDeviceBinding'
+import { getDeviceBindingSnapshot, getDeviceCredential, subscribeDeviceBinding } from '@/lib/pdaDeviceBinding'
 
 interface PdaRoutePermissionProps {
   title: string
@@ -23,6 +23,8 @@ export default function PdaRoutePermission({
 }: PdaRoutePermissionProps) {
   const navigate = useNavigate()
   const { permissionsMissing, canAll, canAny } = usePdaRole()
+  // 订阅设备绑定状态：若作业中途设备被 ERP 停用/清绑，路由壳立即切入受限引导页
+  useSyncExternalStore(subscribeDeviceBinding, getDeviceBindingSnapshot, getDeviceBindingSnapshot)
 
   // 设备未绑定：后端 pdaSessionRequired 强制校验，一切作业接口都会 403 PDA_SESSION_REQUIRED。
   // 与其等请求发出后弹全局错误 toast（用户看到「显示错误」），不如在路由层直接拦截成

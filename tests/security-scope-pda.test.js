@@ -144,3 +144,76 @@ test('PDA controllers propagate authenticated scope/device context and ignore bo
   await checks.saveItemScans(req, {}, e => { throw e })
   assert.equal(calls[0].args[4][0],2); assert.equal(calls[0].args[6],2)
 })
+
+test('print-jobs read endpoints enforce intersected PDA device warehouse while keeping desktop scope', async () => {
+  const calls = []
+  const response = { successResponse: () => {} }
+  const record = name => async (...args) => { calls.push({ name, args }); return {} }
+  const ctrl = load('backend/src/modules/print-jobs/print-jobs.controller.js', {
+    './print-jobs.service': {
+      findAll: record('findAll'),
+      findById: record('findById'),
+      getStatsCounts: record('getStatsCounts'),
+      listPrinterHealth: record('listPrinterHealth'),
+      findBarcodeRecords: record('findBarcodeRecords'),
+      parseListStatus: () => undefined,
+    },
+    '../../utils/AppError': require('../backend/src/utils/AppError'),
+    '../../utils/requestKey': { extractRequestKey: () => null },
+    '../../utils/response': response,
+  })
+  const pdaReq = { params: { id: '7' }, query: {}, user: { userId: 8, warehouseIds: [1, 2] }, pda: { warehouseId: 1 } }
+  for (const method of ['detail', 'list', 'stats', 'printerHealth', 'barcodeRecords']) {
+    await ctrl[method](pdaReq, {}, e => { throw e })
+  }
+  assert.deepEqual([...calls[0].args[1]], [1])
+  assert.deepEqual([...calls[1].args[0].scopeWarehouseIds], [1])
+  assert.deepEqual([...calls[2].args[0]], [1])
+  assert.deepEqual([...calls[3].args[0]], [1])
+  assert.deepEqual([...calls[4].args[0].scopeWarehouseIds], [1])
+
+  // PDA 设备绑定的仓库不在员工范围内时，交集为空（拒绝读任何仓）
+  calls.length = 0
+  const mismatchedPdaReq = { params: { id: '7' }, query: {}, user: { userId: 8, warehouseIds: [1, 2] }, pda: { warehouseId: 9 } }
+  await ctrl.detail(mismatchedPdaReq, {}, e => { throw e })
+  assert.deepEqual([...calls[0].args[1]], [])
+
+  // 纯桌面端请求保留员工原有仓库范围
+  calls.length = 0
+  const desktopReq = { params: { id: '7' }, query: {}, user: { userId: 8, warehouseIds: [1, 2] }, pda: null }
+  await ctrl.detail(desktopReq, {}, e => { throw e })
+  assert.deepEqual([...calls[0].args[1]], [1, 2])
+})
+
+test('warehouse-tasks checkDone replays authorized success receipt even after cancel/adjustment flag is set', async () => {
+  const order = []
+  const conn = tx(async () => [[]])
+  const checkMod = load('backend/src/modules/warehouse-tasks/warehouse-tasks.check.js', {
+    '../../config/db': { pool: { getConnection: async () => conn } },
+    '../../utils/AppError': require('../backend/src/utils/AppError'),
+    '../../utils/statusTransition': {
+      lockStatusRow: async () => {
+        order.push('lock')
+        return { id: 12, task_no: 'WT12', status: 5, cancel_requested_at: '2026-12-01 10:00:00', adjustment_requested_at: null, warehouse_id: 2 }
+      },
+      compareAndSetStatus: async () => { throw new Error('replay must not update status') },
+    },
+    '../../constants/warehouseTaskStatus': { isValidTransition: () => true, assertWarehouseTaskAction: () => ({ toStatus: 5 }) },
+    './warehouse-task-events.service': { WT_EVENT: { CHECK_DONE: 'CHECK_DONE' }, record: async () => {} },
+    '../../utils/operationRequest': {
+      beginResourceOperationRequest: async () => {
+        order.push('receipt')
+        return { replay: true, responseData: { taskId: 12, status: 5 } }
+      },
+      completeOperationRequest: async () => {},
+    },
+    './warehouse-tasks.helpers': {
+      logSideEffectFailure: () => {},
+      assertTaskCheckScanClosure: async () => {},
+      assertTaskScope: () => { order.push('scope') },
+    },
+  })
+  const res = await checkMod.checkDone(12, { requestKey: 'k-check', userId: 8, scopeWarehouseIds: [2], pdaWarehouseId: 2 })
+  assert.deepEqual(res, { taskId: 12, status: 5 })
+  assert.deepEqual(order, ['lock', 'scope', 'receipt'])
+})

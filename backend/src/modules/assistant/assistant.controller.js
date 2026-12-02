@@ -31,7 +31,6 @@ async function loadDocumentPrintTemplate(orderType, templateIdRaw) {
   const type = orderType === 'purchase' ? 2 : 1
   let printTemplatesService
   try {
-    // 懒加载打印模板服务，避免模块导入时提前初始化数据库连接池与环境变量。
     printTemplatesService = require('../print-templates/print-templates.service')
   } catch {
     if (templateIdRaw != null && String(templateIdRaw).trim() !== '') {
@@ -58,15 +57,95 @@ async function loadDocumentPrintTemplate(orderType, templateIdRaw) {
   }
 }
 
+function createSseBridge(res) {
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
+  res.setHeader('Cache-Control', 'no-cache, no-store')
+  res.setHeader('Connection', 'keep-alive')
+  res.setHeader('X-Accel-Buffering', 'no')
+  if (typeof res.flushHeaders === 'function') res.flushHeaders()
+
+  // Node 18+ 中 express.json() 读完 POST body 后 req 会立即触发 close，必须监听 res.on('close')。
+  let closed = false
+  const abortController = new AbortController()
+  const onClose = () => {
+    if (!res.writableEnded) {
+      closed = true
+      abortController.abort(new Error('CLIENT_DISCONNECTED'))
+    }
+  }
+  res.on('close', onClose)
+  if (!res.writableEnded && !res.destroyed) res.write(': ok\n\n')
+
+  const heartbeatTimer = setInterval(() => {
+    if (closed || res.writableEnded || res.destroyed) return
+    res.write(': ping\n\n')
+  }, 15_000)
+
+  const writeEvent = (event, payload) => {
+    if (closed || res.writableEnded || res.destroyed) return
+    res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`)
+  }
+
+  const cleanup = () => {
+    clearInterval(heartbeatTimer)
+    if (typeof res.off === 'function') res.off('close', onClose)
+    if (!res.writableEnded && !res.destroyed) res.end()
+  }
+
+  return {
+    signal: abortController.signal,
+    writeEvent,
+    cleanup,
+    isClosed: () => closed,
+  }
+}
+
 function createAssistantController(activeService = service, { loadTemplate = loadDocumentPrintTemplate } = {}) {
   const handle = (method, pathname) => async (req, res, next) => {
     try {
-      const data = await activeService.dispatch(req, { method, pathname: typeof pathname === 'function' ? pathname(req) : pathname })
+      const data = await activeService.dispatch(req, {
+        method,
+        pathname: typeof pathname === 'function' ? pathname(req) : pathname,
+      })
       res.setHeader('Cache-Control', 'no-store')
       return successResponse(res, data)
-    } catch (error) { return next(error) }
+    } catch (error) {
+      return next(error)
+    }
   }
-  const exportDraft = async (req, res, next) => {
+
+  const handleStream = (method, pathname) => async (req, res) => {
+    const sse = createSseBridge(res)
+    let doneSent = false
+    const emit = (event, payload) => {
+      if (event === 'done') doneSent = true
+      sse.writeEvent(event, payload)
+    }
+    try {
+      const data = await activeService.dispatch(req, {
+        method,
+        pathname: typeof pathname === 'function' ? pathname(req) : pathname,
+        emit,
+        signal: sse.signal,
+      })
+      if (!doneSent) {
+        sse.writeEvent('done', { success: true, data })
+      }
+    } catch (error) {
+      if (!sse.isClosed()) {
+        sse.writeEvent('error', {
+          message: error?.message || '小满暂时连不上，请稍后重试。',
+          status: Number(error?.statusCode || error?.status || 500),
+          code: error?.code || 'ASSISTANT_ERROR',
+          data: error?.data ?? null,
+        })
+      }
+    } finally {
+      sse.cleanup()
+    }
+  }
+
+  const exportProposalDraft = async (req, res, next) => {
     try {
       const format = String(req.query.format || 'xlsx').trim().toLowerCase()
       if (!['xlsx', 'pdf'].includes(format)) {
@@ -74,7 +153,7 @@ function createAssistantController(activeService = service, { loadTemplate = loa
       }
       const model = await activeService.dispatch(req, {
         method: 'GET',
-        pathname: `/tasks/${encodeURIComponent(req.params.id)}/export-data`,
+        pathname: `/proposals/${encodeURIComponent(req.params.id)}/export-data`,
       })
       const template = await loadTemplate(model.orderType, req.query.templateId)
       const filename = buildExportFilename(model, template)
@@ -88,8 +167,12 @@ function createAssistantController(activeService = service, { loadTemplate = loa
         : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
       res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodedName}.${format}`)
       return res.send(buffer)
-    } catch (error) { return next(error) }
+    } catch (error) {
+      return next(error)
+    }
   }
+
+  // ─── 个人记忆、反馈与经验库（保持不变）────────────────────────────────────
   const listMemories = async (req, res, next) => {
     try {
       const a = actorFromReq(req)
@@ -203,65 +286,29 @@ function createAssistantController(activeService = service, { loadTemplate = loa
     } catch (e) { return next(e) }
   }
 
-  const chatStream = async (req, res) => {
-    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
-    res.setHeader('Cache-Control', 'no-cache, no-store')
-    res.setHeader('Connection', 'keep-alive')
-    res.setHeader('X-Accel-Buffering', 'no')
-    if (typeof res.flushHeaders === 'function') res.flushHeaders()
-
-    // Node 18+ 中 express.json() 读完 POST body 后 req 会立刻触发 close，不能用 req.on('close') 判断断连；
-    // 必须监听 res.on('close') 且仅在尚未 writableEnded 时视为客户端提前断开。
-    let closed = false
-    const onClose = () => {
-      if (!res.writableEnded) closed = true
-    }
-    res.on('close', onClose)
-    if (!res.writableEnded && !res.destroyed) res.write(': ok\n\n')
-
-    // 每 15s 发送 SSE 注释心跳，防止中间反代或弱网链路因空闲断开长连接
-    const heartbeatTimer = setInterval(() => {
-      if (closed || res.writableEnded || res.destroyed) return
-      res.write(': ping\n\n')
-    }, 15_000)
-
-    const writeEvent = (event, payload) => {
-      if (closed || res.writableEnded || res.destroyed) return
-      res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`)
-    }
-
-    try {
-      const data = await activeService.dispatch(req, {
-        method: 'POST',
-        pathname: '/chat',
-        onProgress: label => writeEvent('status', { label: String(label || '正在处理…') }),
-      })
-      writeEvent('done', { success: true, data })
-    } catch (error) {
-      writeEvent('error', {
-        message: error?.message || '小满暂时连不上，请稍后重试。',
-        status: Number(error?.statusCode || error?.status || 500),
-        code: error?.code || 'ASSISTANT_ERROR',
-      })
-    } finally {
-      clearInterval(heartbeatTimer)
-      if (typeof res.off === 'function') res.off('close', onClose)
-      if (!res.writableEnded && !res.destroyed) res.end()
-    }
-  }
-
   return {
-    health: handle('GET', '/health'), me: handle('GET', '/me'), tools: handle('GET', '/tools'), list: handle('GET', '/tasks'),
-    clearCompleted: handle('DELETE', '/tasks/completed'),
+    health: handle('GET', '/health'),
+    me: handle('GET', '/me'),
+    capabilities: handle('GET', '/capabilities'),
+    tools: handle('GET', '/tools'),
+    listSessions: handle('GET', '/sessions'),
+    createSession: handle('POST', '/sessions'),
+    sessionDetail: handle('GET', req => `/sessions/${encodeURIComponent(req.params.id)}`),
+    renameSession: handle('PATCH', req => `/sessions/${encodeURIComponent(req.params.id)}/title`),
+    deleteSession: handle('DELETE', req => `/sessions/${encodeURIComponent(req.params.id)}`),
     chat: handle('POST', '/chat'),
-    chatStream,
-    detail: handle('GET', req => `/tasks/${encodeURIComponent(req.params.id)}`),
-    remove: handle('DELETE', req => `/tasks/${encodeURIComponent(req.params.id)}`),
-    exportDraft,
-    confirm: handle('POST', req => `/tasks/${encodeURIComponent(req.params.id)}/confirm`),
-    cancelDraft: handle('POST', req => `/tasks/${encodeURIComponent(req.params.id)}/cancel`),
-    resume: handle('POST', req => `/tasks/${encodeURIComponent(req.params.id)}/resume`),
-    saleDraft: handle('POST', req => `/tasks/${encodeURIComponent(req.params.id)}/sale-draft`),
+    chatStream: handleStream('POST', '/chat'),
+    turn: handle('POST', req => `/sessions/${encodeURIComponent(req.params.id)}/turns`),
+    turnStream: handleStream('POST', req => `/sessions/${encodeURIComponent(req.params.id)}/turns`),
+    approveProposal: handle('POST', req => `/proposals/${encodeURIComponent(req.params.id)}/approve`),
+    approveProposalStream: handleStream('POST', req => `/proposals/${encodeURIComponent(req.params.id)}/approve`),
+    batchApproveProposals: handle('POST', '/proposals/batch-approve'),
+    batchApproveProposalsStream: handleStream('POST', '/proposals/batch-approve'),
+    rejectProposal: handle('POST', req => `/proposals/${encodeURIComponent(req.params.id)}/reject`),
+    rejectProposalStream: handleStream('POST', req => `/proposals/${encodeURIComponent(req.params.id)}/reject`),
+    recoverProposal: handle('POST', req => `/proposals/${encodeURIComponent(req.params.id)}/recover`),
+    exportProposalDraft,
+    auditLogs: handle('GET', '/audit-logs'),
     listMemories, saveMemory, updateMemory, deleteMemory,
     submitFeedback, feedbackQueue, reviewFeedback,
     listExperiences, createGlobalExperience, setExperienceStatus, deleteExperience,

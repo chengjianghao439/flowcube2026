@@ -2,6 +2,7 @@ const { Router } = require('express')
 const { z } = require('zod')
 const ctrl = require('./inventory.controller')
 const { authMiddleware, requirePermission } = require('../../middleware/auth')
+const { pdaSessionOptional } = require('../../middleware/pdaSession')
 const { PERMISSIONS } = require('../../constants/permissions')
 const { validateBody } = require('../../utils/route')
 
@@ -48,10 +49,10 @@ router.get('/aging',                   requirePermission(PERMISSIONS.REPORT_VIEW
 router.get('/aging/expiry',            requirePermission(PERMISSIONS.REPORT_VIEW), ctrl.expiryAlerts)
 router.get('/procurement-plan',        requirePermission(PERMISSIONS.REPORT_VIEW), ctrl.procurementPlan)
 router.get('/containers',              requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.containers)
-router.get('/containers/barcode/:bc',  requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.containerByBarcode)
+router.get('/containers/barcode/:bc',  pdaSessionOptional(), requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.containerByBarcode)
 // PDA 只读库存查询（按条码 / 按商品×仓库），复用 INVENTORY_VIEW，经 scopeFilter 做仓库数据权限过滤
-router.get('/query-by-barcode',        requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.queryByBarcode)
-router.get('/query-by-product',        requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.queryByProduct)
+router.get('/query-by-barcode',        pdaSessionOptional(), requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.queryByBarcode)
+router.get('/query-by-product',        pdaSessionOptional(), requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.queryByProduct)
 router.get('/containers/:id/logs',     requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.containerLogs)
 router.get('/stock',                   requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.stock)
 router.get('/logs',                    requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.logs)
@@ -59,12 +60,13 @@ router.post('/inbound',     requirePermission(PERMISSIONS.INVENTORY_ADJUST), val
 router.post('/outbound',    requirePermission(PERMISSIONS.INVENTORY_ADJUST), validateBody(changeSchema), ctrl.outbound)
 router.post('/adjust',      requirePermission(PERMISSIONS.INVENTORY_ADJUST), validateBody(adjustSchema), ctrl.adjust)
 router.put('/containers/:containerId/location',
+  pdaSessionOptional(),
   requirePermission(PERMISSIONS.INVENTORY_CONTAINER_MOVE),
   validateBody(z.object({ locationId: z.number().int().positive('locationId 必须为正整数') })),
   ctrl.assignContainerLocation
 )
 router.post('/containers/:id/split',
-  require('../../middleware/pdaSession').pdaSessionOptional(),
+  pdaSessionOptional(),
   requirePermission(PERMISSIONS.INVENTORY_CONTAINER_SPLIT),
   validateBody(z.object({
     qty: z.number().positive('拆分数量须大于 0'),

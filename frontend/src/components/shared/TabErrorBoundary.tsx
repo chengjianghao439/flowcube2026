@@ -8,6 +8,7 @@
 
 import { Component, type ReactNode, type ErrorInfo } from 'react'
 import { AlertTriangle, RefreshCw } from 'lucide-react'
+import { reportReactRenderError } from '@/lib/errorReporting'
 
 interface Props {
   children: ReactNode
@@ -29,8 +30,12 @@ export default class TabErrorBoundary extends Component<Props, State> {
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {
-    // 记录到 console，不阻塞用户
+    // 记录到 console 并走统一错误上报，不阻塞用户
     console.error('[TabErrorBoundary]', this.props.tabName, error?.message ?? String(error), info.componentStack?.slice(0, 200))
+    reportReactRenderError(error, info, {
+      boundary: 'tab',
+      label: this.props.tabName || this.props.scope || 'page',
+    })
   }
 
   componentDidUpdate(previous: Props) {

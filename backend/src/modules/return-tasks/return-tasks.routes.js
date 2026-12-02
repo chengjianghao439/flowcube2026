@@ -2,7 +2,7 @@ const { Router } = require('express')
 const ctrl = require('./return-tasks.controller')
 const { authMiddleware, requirePermission } = require('../../middleware/auth')
 const { PERMISSIONS } = require('../../constants/permissions')
-const { pdaSessionRequired } = require('../../middleware/pdaSession')
+const { pdaSessionRequired, pdaSessionOptional } = require('../../middleware/pdaSession')
 const { pdaOnly } = require('../../middleware/pdaOnly')
 const { z } = require('zod')
 const { validateBody, validateParams, validateQuery } = require('../../utils/route')
@@ -35,6 +35,7 @@ router.get('/pda',
 
 // 详情
 router.get('/:id',
+  pdaSessionOptional(),
   requirePermission(PERMISSIONS.RETURN_ORDER_VIEW),
   ctrl.detail,
 )
