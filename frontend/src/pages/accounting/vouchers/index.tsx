@@ -472,7 +472,7 @@ export default function VouchersPage() {
 
       {isError ? <QueryErrorState error={error} onRetry={() => void refetch()} /> : <DataTable fluid virtualized scrollLabel="记账凭证表格" columns={columns} data={list} loading={isLoading} emptyText="暂无凭证，点击「生成本期凭证」" columnStorageKey="acct-vouchers" />}
 
-      {!isError && !isLoading && data && <ListSummary total={total} unit="张" />}
+      {!isError && !isLoading && data && <ListSummary total={total} unit="张" loaded={data.list.length} truncated={Boolean((data as { truncated?: boolean }).truncated)} />}
 
       <GenerateDialog open={genOpen} onClose={() => setGenOpen(false)} />
       <ManualDialog open={manualOpen} onClose={() => setManualOpen(false)} />

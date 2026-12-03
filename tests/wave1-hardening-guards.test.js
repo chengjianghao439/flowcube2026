@@ -661,3 +661,38 @@ test('FuncAudit-P0: 收货严格禁止超收、拣货收口放行拣货权、发
   const tplApi = fs.readFileSync(path.join(ROOT, 'frontend/src/api/print-templates.ts'), 'utf8')
   assert.match(tplApi, /setDefaultPrintTemplateApi/)
 })
+
+test('Stage2-PR-A: 观测日志按天过滤、知识库分页与别名大小写不敏感、截断提醒、桌面打印门控与全员版本入口守卫', () => {
+  const sessionStoreSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/assistant/session-store.mysql.js'), 'utf8')
+  assert.match(sessionStoreSrc, /listToolAuditLogs\([^)]*days = null/)
+  assert.match(sessionStoreSrc, /created_at >= DATE_SUB\(NOW\(\), INTERVAL \? DAY\)/)
+
+  const kbSvc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/knowledge/knowledge.service.js'), 'utf8')
+  assert.match(kbSvc, /cleanQueryLower\.includes\(aliasTerm\.toLowerCase\(\)\)/)
+
+  const kbPage = fs.readFileSync(path.join(ROOT, 'frontend/src/pages/knowledge/index.tsx'), 'utf8')
+  assert.match(kbPage, /DOCS_PAGE_SIZE/)
+  assert.match(kbPage, /上一页/)
+  assert.match(kbPage, /下一页/)
+
+  const listSummary = fs.readFileSync(path.join(ROOT, 'frontend/src/components/shared/ListSummary.tsx'), 'utf8')
+  assert.match(listSummary, /truncated\?: boolean/)
+  assert.match(listSummary, /超过单次加载上限/)
+
+  const printBridge = fs.readFileSync(path.join(ROOT, 'frontend/src/components/desktop/DesktopPrintClientBridge.tsx'), 'utf8')
+  assert.match(printBridge, /PERMISSIONS\.PRINT_CLIENT_CONSUME/)
+  assert.match(printBridge, /PRINT_CLIENT_REGISTERED_EVENT/)
+
+  const userMenu = fs.readFileSync(path.join(ROOT, 'frontend/src/components/shared/UserMenu.tsx'), 'utf8')
+  assert.match(userMenu, /版本与更新/)
+  assert.match(userMenu, /openDesktopUpdateCenter/)
+
+  for (const rel of [
+    'frontend/src/pages/finance/expenses/index.tsx',
+    'frontend/src/pages/transfer/form/index.tsx',
+    'frontend/src/pages/stockcheck/index.tsx',
+  ]) {
+    const src = fs.readFileSync(path.join(ROOT, rel), 'utf8')
+    assert.match(src, /createRequestKeyRef/, `${rel} 应持有稳定的草稿级创建幂等键`)
+  }
+})

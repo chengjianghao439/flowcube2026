@@ -611,9 +611,11 @@ async function searchKnowledge({ query = '', categoryId = null, productId = null
     'SELECT alias_term, canonical_term, category_id, document_id FROM ai_kb_aliases WHERE deleted_at IS NULL AND is_active = 1 LIMIT 300',
   )
   const expandedTerms = [cleanQuery]
+  const cleanQueryLower = cleanQuery.toLowerCase()
   const aliasMatchedDocIds = new Set()
   for (const a of aliasRows) {
-    if (a.alias_term && cleanQuery.includes(a.alias_term)) {
+    const aliasTerm = a.alias_term ? String(a.alias_term).trim() : ''
+    if (aliasTerm && cleanQueryLower.includes(aliasTerm.toLowerCase())) {
       expandedTerms.push(a.canonical_term)
       if (a.category_id) {
         matchedCatIds.add(Number(a.category_id))

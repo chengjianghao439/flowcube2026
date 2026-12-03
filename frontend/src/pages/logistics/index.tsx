@@ -210,7 +210,7 @@ export default function LogisticsPage() {
             rowKey="id"
             emptyText={chips.length || applied.status !== 'all' || applied.startDate || applied.endDate ? '没有符合条件的运单' : '暂无运单'}
           />
-          {data && <ListSummary total={data.pagination?.total ?? list.length} unit="张运单" />}
+          {data && <ListSummary total={data.pagination?.total ?? list.length} unit="张运单" loaded={list.length} truncated={Boolean((data as { truncated?: boolean }).truncated)} />}
         </>
       )}
 

@@ -443,7 +443,7 @@ function createMysqlSessionStore(dbPool = pool) {
       }
     },
 
-    async listToolAuditLogs({ userId = null, sessionId = null, toolName = null, status = null, limit = 100 } = {}) {
+    async listToolAuditLogs({ userId = null, sessionId = null, toolName = null, status = null, days = null, limit = 100 } = {}) {
       const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 300)
       const clauses = []
       const params = []
@@ -451,6 +451,11 @@ function createMysqlSessionStore(dbPool = pool) {
       if (sessionId) { clauses.push('session_id = ?'); params.push(String(sessionId)) }
       if (toolName) { clauses.push('tool_name = ?'); params.push(String(toolName)) }
       if (status) { clauses.push('status = ?'); params.push(String(status)) }
+      if (days != null && Number.isFinite(Number(days)) && Number(days) > 0) {
+        const safeDays = Math.min(Math.max(Math.trunc(Number(days)), 1), 90)
+        clauses.push('created_at >= DATE_SUB(NOW(), INTERVAL ? DAY)')
+        params.push(safeDays)
+      }
       const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
       params.push(safeLimit)
       const [rows] = await dbPool.query(

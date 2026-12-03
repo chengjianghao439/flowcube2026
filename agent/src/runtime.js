@@ -427,6 +427,7 @@ export function createAgentRuntime({
             sessionId: query.sessionId || null,
             toolName: query.toolName || null,
             status: query.status || null,
+            days: query.days != null ? Number(query.days) : null,
             limit: query.limit,
           }),
           typeof store.getAuditSummary === 'function'

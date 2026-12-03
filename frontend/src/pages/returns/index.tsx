@@ -360,7 +360,7 @@ export default function ReturnsPage() {
           emptyText={chips.length || statusFilter || effectiveStartDate || effectiveEndDate ? '没有符合条件的退货单' : '暂无退货单'} />
       )}
 
-      {!isError && !isLoading && data && <ListSummary total={total} unit="单" />}
+      {!isError && !isLoading && data && <ListSummary total={total} unit="单" loaded={data.list.length} truncated={Boolean((data as { truncated?: boolean }).truncated)} />}
 
       <ConfirmDialog
         open={confirmState.open}

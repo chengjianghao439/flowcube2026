@@ -296,3 +296,16 @@ test('FuncAudit-P0: 小满导出路径与单据跳转路由均指向真实有效
   assert.equal(DOC_ENDPOINT_MAP.disposal.route(42), '/disposals');
   assert.equal(DOC_ENDPOINT_MAP.warehouse_task.route(42), '/picking-waves');
 });
+
+test('Stage2-PR-A: listToolAuditLogs 支持 days 时间窗过滤并排除超期历史明细', async () => {
+  const store = createMemorySessionStore();
+  await store.recordToolAudit({
+    userId: 1, userName: '测试员', toolName: 'erp.search', riskTier: 'R0', status: 'ok', durationMs: 12,
+    createdAt: new Date(Date.now() - 40 * 86400 * 1000).toISOString(),
+  });
+  await store.recordToolAudit({
+    userId: 1, userName: '测试员', toolName: 'erp.search', riskTier: 'R0', status: 'ok', durationMs: 15,
+  });
+  assert.equal((await store.listToolAuditLogs({ days: 7 })).length, 1);
+  assert.equal((await store.listToolAuditLogs({ days: 60 })).length, 2);
+});

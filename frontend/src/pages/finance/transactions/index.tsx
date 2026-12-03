@@ -256,7 +256,7 @@ export default function FinanceTransactionsPage() {
 
       {isError ? <QueryErrorState error={error} onRetry={() => void refetch()} /> : <DataTable fluid virtualized scrollLabel="资金流水表格" columnStorageKey="finance-transactions" columns={columns} data={data?.list || []} loading={isLoading} rowKey="id" />}
 
-      {!isError && !isLoading && data && <ListSummary total={total} unit="笔" />}
+      {!isError && !isLoading && data && <ListSummary total={total} unit="笔" loaded={data.list.length} truncated={Boolean((data as { truncated?: boolean }).truncated)} />}
 
       <Dialog open={traceCurrent} onOpenChange={open=>{if(!open&&traceCurrent)setTrace(null)}}>
         <DialogContent className="fc-form-dialog"><DialogHeader><DialogTitle>供应商退款</DialogTitle></DialogHeader>

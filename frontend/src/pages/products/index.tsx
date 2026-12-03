@@ -245,7 +245,7 @@ export default function ProductsPage() {
       {isError ? <QueryErrorState error={error} onRetry={() => void refetch()} title="商品列表加载失败" /> : (
         <>
           <ProductsTable virtualized columns={cols} data={data?.list ?? EMPTY_PRODUCTS} loading={isLoading} rowKey="id" scrollLabel="商品管理表格" />
-          {!isLoading && data && <ListSummary total={total} unit="件" />}
+          {!isLoading && data && <ListSummary total={total} unit="件" loaded={data.list.length} truncated={Boolean((data as { truncated?: boolean }).truncated)} />}
         </>
       )}
 
