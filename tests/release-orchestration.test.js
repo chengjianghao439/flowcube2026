@@ -619,3 +619,314 @@ test('GitHub head_sha 索引延迟返回空列表时回退主库列表与精确 
     /找不到 deploy-browser\.yml 的运行 #777/,
   )
 })
+
+test('WSS 模式的 setup-release-tunnel.sh 启动本地桥接、设置 1280 MTU 并在退出时清理临时私钥', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flowcube-wg-wss-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const readyPath = path.join(dir, 'ready')
+  const tunnelCopy = path.join(dir, 'setup-release-tunnel.sh')
+  const rawTunnel = fs.readFileSync(path.join(root, 'scripts/setup-release-tunnel.sh'), 'utf8')
+    .replace('/run/flowcube-wg-ws.ready', readyPath)
+  fs.writeFileSync(tunnelCopy, rawTunnel, { mode: 0o755 })
+  fs.copyFileSync(path.join(root, 'scripts/wg-ws-relay.js'), path.join(dir, 'wg-ws-relay.js'))
+
+  fs.writeFileSync(path.join(dir, 'wg'), '#!/bin/sh\nexit 99\n', { mode: 0o755 })
+  fs.writeFileSync(path.join(dir, 'sudo'), `#!/usr/bin/env bash
+set -euo pipefail
+fixture_key="$FLOWCUBE_WG_TEST_DIR/key"
+case "$1" in
+  mkdir) [[ "$*" == 'mkdir -p -m 0700 -- /etc/wireguard' ]] ;;
+  mktemp)
+    [[ "$2" == /etc/wireguard/.flowcube-ci-key.XXXXXX ]]
+    : > "$fixture_key"
+    printf '/etc/wireguard/.flowcube-ci-key.test\\n'
+    ;;
+  tee)
+    [[ "$2" == /etc/wireguard/.flowcube-ci-key.test ]]
+    cat > "$fixture_key"
+    ;;
+  install) : ;;
+  systemctl) printf '%s\\n' "$*" >> "$FLOWCUBE_WG_TEST_DIR/systemctl-log" ;;
+  systemd-run)
+    test -s "$fixture_key"
+    printf '45182\\n' > "${readyPath}"
+    ;;
+  wg)
+    printf '%s\\n' "$*" >> "$FLOWCUBE_WG_TEST_DIR/wg-log"
+    test -s "$fixture_key"
+    test "$FLOWCUBE_WG_TEST_RESULT" = ok
+    ;;
+  rm)
+    if [[ "$*" == *".flowcube-ci-key.test"* ]]; then rm -f "$fixture_key"; fi
+    if [[ "$*" == *"${readyPath}"* ]]; then rm -f "${readyPath}"; fi
+    ;;
+  ip) printf '%s\\n' "$*" >> "$FLOWCUBE_WG_TEST_DIR/ip-log" ;;
+  *) exit 98 ;;
+esac
+`, { mode: 0o755 })
+
+  const privateKey = 'A'.repeat(43) + '='
+  const baseEnv = {
+    ...process.env,
+    PATH: dir + path.delimiter + process.env.PATH,
+    FLOWCUBE_WG_TEST_DIR: dir,
+    FLOWCUBE_WG_PRIVATE_KEY: privateKey,
+    FLOWCUBE_WG_SERVER_PUBLIC_KEY: 'B'.repeat(43) + '=',
+    FLOWCUBE_WG_SERVER_IP: '10.203.85.1',
+    FLOWCUBE_WG_CLIENT_IP: '10.203.85.11',
+  }
+
+  // 拒绝明文 ws:// 入口
+  const insecure = spawnSync('bash', [tunnelCopy], {
+    cwd: root,
+    env: { ...baseEnv, FLOWCUBE_WG_TEST_RESULT: 'ok', FLOWCUBE_WG_ENDPOINT: 'ws://server.example.test/_ops/wg-tunnel' },
+    encoding: 'utf8',
+  })
+  assert.notEqual(insecure.status, 0)
+
+  for (const scenario of ['ok', 'fail']) {
+    const run = spawnSync('bash', [tunnelCopy], {
+      cwd: root,
+      env: { ...baseEnv, FLOWCUBE_WG_TEST_RESULT: scenario, FLOWCUBE_WG_ENDPOINT: 'wss://server.example.test/_ops/wg-tunnel' },
+      encoding: 'utf8',
+    })
+    assert.equal(run.status, scenario === 'ok' ? 0 : 1, run.stderr)
+    assert.ok(!(run.stdout + run.stderr).includes(privateKey))
+    assert.ok(!fs.existsSync(path.join(dir, 'key')))
+  }
+  const wgLog = fs.readFileSync(path.join(dir, 'wg-log'), 'utf8')
+  assert.match(wgLog, /endpoint 127\.0\.0\.1:45182 persistent-keepalive 25/)
+  const ipLog = fs.readFileSync(path.join(dir, 'ip-log'), 'utf8')
+  assert.match(ipLog, /ip link set dev flowcube-wg mtu 1280 up/)
+  assert.match(ipLog, /^ip link delete dev flowcube-wg$/m)
+  const ctlLog = fs.readFileSync(path.join(dir, 'systemctl-log'), 'utf8')
+  assert.match(ctlLog, /systemctl stop flowcube-wg-ws-relay/)
+})
+
+test('wg-ws-relay 端到端通过 TLS + X25519 预认证转发 WireGuard 报文，并拒绝探测、重放与非回环绑定', async t => {
+  const crypto = require('node:crypto')
+  const dgram = require('node:dgram')
+  const https = require('node:https')
+  const tls = require('node:tls')
+  const { spawn } = require('node:child_process')
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flowcube-wg-ws-e2e-'))
+  const children = []
+  const sockets = []
+  t.after(() => {
+    for (const s of sockets) { try { s.close() } catch { /* ignore */ } }
+    for (const p of children) { try { p.kill('SIGTERM') } catch { /* ignore */ } }
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  // 拒绝服务端监听非回环地址
+  const nonLoopback = spawnSync(process.execPath, [
+    path.join(root, 'scripts/wg-ws-relay.js'),
+    '--mode', 'server',
+    '--listen-host', '0.0.0.0',
+  ], { encoding: 'utf8' })
+  assert.notEqual(nonLoopback.status, 0)
+  assert.match(nonLoopback.stderr, /仅允许监听回环地址/)
+
+  // 生成临时自签证书
+  const certFile = path.join(dir, 'cert.pem')
+  const keyFile = path.join(dir, 'key.pem')
+  const certGen = spawnSync('openssl', [
+    'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+    '-keyout', keyFile, '-out', certFile, '-days', '1',
+    '-subj', '/CN=localhost',
+    '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1',
+  ], { encoding: 'utf8' })
+  assert.equal(certGen.status, 0, certGen.stderr)
+
+  const pkcs8Prefix = Buffer.from('302e020100300506032b656e04220420', 'hex')
+  function makeWgKeyPair() {
+    const raw = crypto.randomBytes(32)
+    raw[0] &= 248
+    raw[31] &= 127
+    raw[31] |= 64
+    const priv = crypto.createPrivateKey({ key: Buffer.concat([pkcs8Prefix, raw]), format: 'der', type: 'pkcs8' })
+    const spki = crypto.createPublicKey(priv).export({ format: 'der', type: 'spki' })
+    return { privB64: raw.toString('base64'), pubB64: spki.subarray(spki.length - 32).toString('base64') }
+  }
+
+  const serverKp = makeWgKeyPair()
+  const clientKp = makeWgKeyPair()
+  const rogueKp = makeWgKeyPair()
+
+  const serverKeyFile = path.join(dir, 'server.wg')
+  const clientKeyFile = path.join(dir, 'client.wg')
+  const rogueKeyFile = path.join(dir, 'rogue.wg')
+  fs.writeFileSync(serverKeyFile, serverKp.privB64 + '\n', { mode: 0o600 })
+  fs.writeFileSync(clientKeyFile, clientKp.privB64 + '\n', { mode: 0o600 })
+  fs.writeFileSync(rogueKeyFile, rogueKp.privB64 + '\n', { mode: 0o600 })
+
+  // 模拟内核 flowcube-wg UDP 服务端：148B type 1 -> 92B type 2，type 4 原样加标记返回
+  const fakeWgServer = dgram.createSocket('udp4')
+  sockets.push(fakeWgServer)
+  await new Promise(resolve => fakeWgServer.bind(0, '127.0.0.1', resolve))
+  const fakeWgPort = fakeWgServer.address().port
+  let fakeWgReceived = 0
+  fakeWgServer.on('message', (msg, rinfo) => {
+    fakeWgReceived++
+    if (msg[0] === 1 && msg.length === 148) {
+      const resp = Buffer.alloc(92, 0x22)
+      resp[0] = 2
+      msg.subarray(4, 12).copy(resp, 4)
+      fakeWgServer.send(resp, rinfo.port, rinfo.address)
+    } else if (msg[0] === 4 && msg.length >= 32) {
+      const echo = Buffer.from(msg)
+      echo[echo.length - 1] ^= 0xff
+      fakeWgServer.send(echo, rinfo.port, rinfo.address)
+    }
+  })
+
+  const waitReady = async file => {
+    for (let i = 0; i < 100; i++) {
+      if (fs.existsSync(file)) {
+        const text = fs.readFileSync(file, 'utf8').trim()
+        if (text) return Number(text)
+      }
+      await new Promise(r => setTimeout(r, 50))
+    }
+    throw new Error(`等待就绪超时: ${file}`)
+  }
+
+  const serverReady = path.join(dir, 'server.ready')
+  const serverProc = spawn(process.execPath, [
+    path.join(root, 'scripts/wg-ws-relay.js'),
+    '--mode', 'server',
+    '--listen-host', '127.0.0.1',
+    '--listen-port', '0',
+    '--path', '/_ops/wg-tunnel',
+    '--wg-host', '127.0.0.1',
+    '--wg-port', String(fakeWgPort),
+    '--server-private-key-file', serverKeyFile,
+    '--allowed-peers', clientKp.pubB64,
+    '--tls-cert-file', certFile,
+    '--tls-key-file', keyFile,
+    '--ready-file', serverReady,
+  ], { stdio: 'pipe' })
+  children.push(serverProc)
+  const serverPort = await waitReady(serverReady)
+
+  // 1) 未授权普通 HTTPS 访问必须返回 404
+  const probeStatus = await new Promise((resolve, reject) => {
+    const req = https.get({
+      hostname: 'localhost',
+      port: serverPort,
+      path: '/_ops/wg-tunnel',
+      ca: fs.readFileSync(certFile),
+    }, res => {
+      res.resume()
+      resolve(res.statusCode)
+    })
+    req.on('error', reject)
+  })
+  assert.equal(probeStatus, 404)
+
+  // 2) 未登记 peer 私钥握手必须快速失败且返回非 0
+  const rogueRun = spawnSync(process.execPath, [
+    path.join(root, 'scripts/wg-ws-relay.js'),
+    '--mode', 'client',
+    '--url', `wss://localhost:${serverPort}/_ops/wg-tunnel`,
+    '--private-key-file', rogueKeyFile,
+    '--server-public-key', serverKp.pubB64,
+    '--ready-file', path.join(dir, 'rogue.ready'),
+  ], {
+    env: { ...process.env, NODE_EXTRA_CA_CERTS: certFile },
+    encoding: 'utf8',
+    timeout: 5000,
+  })
+  assert.notEqual(rogueRun.status, 0)
+  assert.match(rogueRun.stderr, /404/)
+
+  // 3) 同一签名与 nonce 重放第 2 次必须返回 404
+  const spkiPrefix = Buffer.from('302a300506032b656e032100', 'hex')
+  const cPriv = crypto.createPrivateKey({ key: Buffer.concat([pkcs8Prefix, Buffer.from(clientKp.privB64, 'base64')]), format: 'der', type: 'pkcs8' })
+  const sPub = crypto.createPublicKey({ key: Buffer.concat([spkiPrefix, Buffer.from(serverKp.pubB64, 'base64')]), format: 'der', type: 'spki' })
+  const shared = crypto.diffieHellman({ privateKey: cPriv, publicKey: sPub })
+  const authKey = crypto.createHmac('sha256', shared).update('flowcube-wg-ws-auth-v1').digest()
+  const ts = Math.floor(Date.now() / 1000)
+  const nonce = crypto.randomBytes(16).toString('hex')
+  const hmac = crypto.createHmac('sha256', authKey).update(`flowcube-wg-ws-v1\n/_ops/wg-tunnel\n${clientKp.pubB64}\n${ts}\n${nonce}`).digest('hex')
+  const sendUpgrade = () => new Promise((resolve, reject) => {
+    const s = tls.connect({ host: 'localhost', port: serverPort, servername: 'localhost', ca: fs.readFileSync(certFile) }, () => {
+      s.write([
+        'GET /_ops/wg-tunnel HTTP/1.1',
+        `Host: localhost:${serverPort}`,
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        `Sec-WebSocket-Key: ${crypto.randomBytes(16).toString('base64')}`,
+        'Sec-WebSocket-Version: 13',
+        `X-Flowcube-Wg-Peer: ${clientKp.pubB64}`,
+        `X-Flowcube-Wg-Timestamp: ${ts}`,
+        `X-Flowcube-Wg-Nonce: ${nonce}`,
+        `X-Flowcube-Wg-Auth: ${hmac}`,
+        '', '',
+      ].join('\r\n'))
+    })
+    s.once('data', buf => {
+      const firstLine = buf.toString('latin1').split('\r\n')[0]
+      s.destroy()
+      resolve(firstLine)
+    })
+    s.on('error', reject)
+  })
+  assert.match(await sendUpgrade(), /^HTTP\/1\.1 101\b/)
+  assert.match(await sendUpgrade(), /^HTTP\/1\.1 404\b/)
+
+  // 4) 合法客户端完整转发 148B 握手与 1312B 数据帧，且过滤非法 UDP 载荷
+  const clientReady = path.join(dir, 'client.ready')
+  const clientProc = spawn(process.execPath, [
+    path.join(root, 'scripts/wg-ws-relay.js'),
+    '--mode', 'client',
+    '--url', `wss://localhost:${serverPort}/_ops/wg-tunnel`,
+    '--private-key-file', clientKeyFile,
+    '--server-public-key', serverKp.pubB64,
+    '--ready-file', clientReady,
+  ], {
+    env: { ...process.env, NODE_EXTRA_CA_CERTS: certFile },
+    stdio: 'pipe',
+  })
+  children.push(clientProc)
+  const localRelayUdpPort = await waitReady(clientReady)
+
+  const fakeWgClient = dgram.createSocket('udp4')
+  sockets.push(fakeWgClient)
+  await new Promise(resolve => fakeWgClient.bind(0, '127.0.0.1', resolve))
+
+  const sendAndWait = pkt => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('UDP 往返超时')), 3000)
+    fakeWgClient.once('message', msg => {
+      clearTimeout(timer)
+      resolve(msg)
+    })
+    fakeWgClient.send(pkt, localRelayUdpPort, '127.0.0.1')
+  })
+
+  // 非法类型包不得被转发到服务端
+  const beforeInvalid = fakeWgReceived
+  const invalidPkt = Buffer.alloc(64, 0xaa)
+  invalidPkt[0] = 99
+  fakeWgClient.send(invalidPkt, localRelayUdpPort, '127.0.0.1')
+  await new Promise(r => setTimeout(r, 80))
+  assert.equal(fakeWgReceived, beforeInvalid)
+
+  // 148B 握手包 -> 92B 响应
+  const initPkt = Buffer.alloc(148, 0x11)
+  initPkt[0] = 1
+  crypto.randomFillSync(initPkt, 4, 8)
+  const hsResp = await sendAndWait(initPkt)
+  assert.equal(hsResp.length, 92)
+  assert.equal(hsResp[0], 2)
+  assert.deepEqual(hsResp.subarray(4, 12), initPkt.subarray(4, 12))
+
+  // 1312B 传输包（测试 >125B 的扩展长度 WebSocket 二进制帧）
+  const dataPkt = crypto.randomBytes(1312)
+  dataPkt[0] = 4
+  const dataResp = await sendAndWait(dataPkt)
+  assert.equal(dataResp.length, 1312)
+  assert.equal(dataResp[1311], dataPkt[1311] ^ 0xff)
+  assert.deepEqual(dataResp.subarray(0, 1311), dataPkt.subarray(0, 1311))
+})

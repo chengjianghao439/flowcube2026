@@ -1,0 +1,17 @@
+[Unit]
+Description=FlowCube WireGuard over HTTPS WebSocket Relay
+After=network-online.target wg-quick@flowcube-wg.service
+Wants=network-online.target wg-quick@flowcube-wg.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/node /usr/local/libexec/flowcube-wg-ws-relay.js --mode server --listen-host 127.0.0.1 --listen-port 15182 --path /_ops/wg-tunnel --wg-interface flowcube-wg --wg-host 127.0.0.1 --wg-port 51820
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
