@@ -771,7 +771,7 @@ test('Round2-PR1: Excel 公式注入防护与时间规范化、导出零 Date.sl
   // 4) sorting-bins.service.js 过滤改单挂起、已分拣完与未配格任务，且条件删除防并发
   const sortSvc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/sorting-bins/sorting-bins.service.js'), 'utf8')
   assert.match(sortSvc, /wt\.adjustment_requested_at IS NULL/)
-  assert.match(sortSvc, /COALESCE\(wti\.sorted_qty,\s*0\) < COALESCE\(wti\.picked_qty,\s*0\)/)
+  assert.match(sortSvc, /COALESCE\(wti\.sorted_qty,\s*0\) < IF\(COALESCE\(wti\.picked_qty,\s*0\) > 0, wti\.picked_qty, wti\.required_qty\)/)
   assert.match(sortSvc, /DELETE FROM sorting_bins WHERE id=\? AND status=1 AND current_task_id IS NULL/)
 
   // 5) PDA 5 个关键页补齐 retryExecutor 与 requestBody 防止 not_found 永久锁死

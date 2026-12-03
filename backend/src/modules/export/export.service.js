@@ -57,7 +57,7 @@ async function getPurchaseExportPayload(query) {
   if (supplierId) { sql += ' AND o.supplier_id=?'; params.push(+supplierId) }
   if (warehouseId) { sql += ' AND o.warehouse_id=?'; params.push(+warehouseId) }
   if (overdueOnly === 'true') {
-    sql += ' AND o.status IN (1,2,5) AND o.expected_date IS NOT NULL AND o.expected_date < CURDATE()'
+    sql += ' AND o.status IN (1,2) AND o.expected_date IS NOT NULL AND o.expected_date < CURDATE()'
   }
   if (startDate) { sql += ' AND o.created_at >= ?'; params.push(`${startDate} 00:00:00`) }
   if (endDate) { sql += ' AND o.created_at < DATE_ADD(?, INTERVAL 1 DAY)'; params.push(endDate) }
@@ -516,6 +516,7 @@ async function getPaymentReceiptsExportPayload(query) {
     status: query.status || '',
     keyword: query.keyword || '',
     receiptNo: query.receiptNo || '',
+    partyId: query.partyId || '',
     partyName: query.partyName || '',
     startDate: query.startDate || '',
     endDate: query.endDate || '',

@@ -159,7 +159,7 @@ async function scanProduct(code, scopeWarehouseIds = null, handoffTaskId = null)
        AND wt.cancel_requested_at IS NULL
        AND wt.adjustment_requested_at IS NULL
        AND wt.sorting_bin_id IS NOT NULL
-       AND COALESCE(wti.sorted_qty, 0) < COALESCE(wti.picked_qty, 0)
+       AND COALESCE(wti.sorted_qty, 0) < IF(COALESCE(wti.picked_qty, 0) > 0, wti.picked_qty, wti.required_qty)
        AND wti.product_code = ?${scope.sql}${taskSql}
      ORDER BY wt.created_at ASC
      LIMIT 10`,
@@ -179,7 +179,7 @@ async function scanProduct(code, scopeWarehouseIds = null, handoffTaskId = null)
          AND wt.cancel_requested_at IS NULL
          AND wt.adjustment_requested_at IS NULL
          AND wt.sorting_bin_id IS NOT NULL
-         AND COALESCE(wti.sorted_qty, 0) < COALESCE(wti.picked_qty, 0)
+         AND COALESCE(wti.sorted_qty, 0) < IF(COALESCE(wti.picked_qty, 0) > 0, wti.picked_qty, wti.required_qty)
          AND (wti.product_code LIKE ? OR wti.product_name LIKE ?)${scope.sql}${taskSql}
        ORDER BY wt.created_at ASC
        LIMIT 10`,
@@ -189,22 +189,33 @@ async function scanProduct(code, scopeWarehouseIds = null, handoffTaskId = null)
     items.push(...fuzzy)
   }
 
-  // 逐条检查商品码可分拣份额（picked - labelTotal）：优先命中仍有可分拣份额的任务，
-  // 避免前序「全由盒取货标签占满」的任务挡住后面可按商品码分拣的任务；若全部为 0 则保留首条以提示扫取货码。
+  // 一次批量查出所有候选任务的盒取货份额（零 N+1），优先命中仍有商品码可分拣份额的任务；
+  // 若全部被盒取货标签占满，则保留首条返回 sortableQty=0 以提示改扫取货码。
+  const candidateTaskIds = [...new Set(items.map(c => Number(c.task_id)).filter(n => Number.isFinite(n) && n > 0))]
+  const labelTotalMap = new Map()
+  if (candidateTaskIds.length) {
+    const [labelRows] = await pool.query(
+      `SELECT sl.task_id, wti.product_id, COALESCE(SUM(sl.qty), 0) AS labelTotal
+       FROM scan_logs sl
+       JOIN warehouse_task_items wti ON wti.id = sl.item_id AND wti.task_id = sl.task_id
+       WHERE sl.task_id IN (?)
+         AND COALESCE(sl.scan_purpose, 1) = 1
+         AND sl.source_container_id IS NOT NULL
+       GROUP BY sl.task_id, wti.product_id`,
+      [candidateTaskIds],
+    )
+    for (const r of labelRows) {
+      if (r.task_id != null && r.product_id != null) {
+        labelTotalMap.set(`${Number(r.task_id)}:${Number(r.product_id)}`, Number(r.labelTotal || 0))
+      }
+    }
+  }
+
   let chosen = null
   let fallback = null
   for (const candidate of items) {
-    const [[{ labelTotal }]] = await pool.query(
-      `SELECT COALESCE(SUM(sl.qty), 0) AS labelTotal
-       FROM scan_logs sl
-       JOIN warehouse_task_items wti ON wti.id = sl.item_id AND wti.task_id = sl.task_id
-       WHERE sl.task_id = ? AND wti.product_id = ?
-         AND COALESCE(sl.scan_purpose, 1) = 1
-         AND sl.source_container_id IS NOT NULL`,
-      [candidate.task_id, candidate.product_id],
-    )
     const pickedQty = Number(candidate.picked_qty)
-    const labelTotalQty = Number(labelTotal)
+    const labelTotalQty = labelTotalMap.get(`${Number(candidate.task_id)}:${Number(candidate.product_id)}`) ?? 0
     const sortableQty = Math.max(0, pickedQty - labelTotalQty)
     if (!fallback) fallback = { item: candidate, labelTotalQty, sortableQty }
     if (sortableQty > 0) {
