@@ -841,12 +841,15 @@ test('wg-ws-relay 端到端通过 TLS + X25519 预认证转发 WireGuard 报文�
   assert.notEqual(rogueRun.status, 0)
   assert.match(rogueRun.stderr, /404/)
 
+  const net = require('node:net')
   await new Promise(resolve => {
-    const rstSock = tls.connect({ host: '127.0.0.1', port: serverPort, ca: fs.readFileSync(certFile) }, () => {
-      rstSock.write('GET /_ops/wg-tunnel HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n\r\n')
-      if (typeof rstSock.resetAndDestroy === 'function') rstSock.resetAndDestroy()
-      else rstSock.destroy()
-      setTimeout(resolve, 50)
+    const rawTcp = net.connect(serverPort, '127.0.0.1')
+    rawTcp.on('error', () => resolve())
+    const rstSock = tls.connect({ socket: rawTcp, ca: fs.readFileSync(certFile) }, () => {
+      rstSock.write('GET /_ops/wg-tunnel HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n\r\n', () => {
+        rawTcp.resetAndDestroy()
+        setTimeout(resolve, 50)
+      })
     })
     rstSock.on('error', () => resolve())
   })
