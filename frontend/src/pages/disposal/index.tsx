@@ -162,7 +162,7 @@ export default function DisposalPage() {
 
       {isError ? <QueryErrorState title="处置单读取失败" error={error} onRetry={() => void refetch()} /> :
         <DataTable fluid virtualized scrollLabel="处置单表格" columnStorageKey="disposal:v1" columns={columns} data={data?.list || []} loading={isLoading} />}
-      {!isError && !isLoading && data && <ListSummary total={total} unit="单" />}
+      {!isError && !isLoading && data && <ListSummary total={total} unit="单" loaded={data.list.length} truncated={Boolean((data as { truncated?: boolean }).truncated)} />}
 
       <HandlingSourcesPanel />
       <ApprovalHandoffNotice {...handoff} />

@@ -158,7 +158,7 @@ export default function CustomersPage() {
       <section aria-label="客户列表">
         {isError ? <QueryErrorState error={error} onRetry={() => void refetch()} /> : <DataTable columns={columns} data={data?.list || []} loading={isFetching}
           fluid virtualized scrollLabel="客户表格" columnStorageKey="customers:v1" />}
-        {!isError && !isFetching && data && <ListSummary total={total} unit="位" />}
+        {!isError && !isFetching && data && <ListSummary total={total} unit="位" loaded={data.list.length} truncated={Boolean((data as { truncated?: boolean }).truncated)} />}
       </section>
       <CustomerFormDialog open={dialogOpen && (editing ? canUpdate : can(PERMISSIONS.CUSTOMER_CREATE))} onClose={()=>setDialogOpen(false)} customer={editing} />
       <ConfirmDialog

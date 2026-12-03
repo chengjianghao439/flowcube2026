@@ -293,7 +293,7 @@ export default function PickingWavesPage() {
             <EmptyState variant="no-result" title="没有符合条件的拣货批次"
               action={<Button variant="outline" size="sm" onClick={clearAll}>清空</Button>} />
           ) : <EmptyState variant="no-data" title="暂无拣货批次" description="当前可查看的仓库还没有拣货批次。" />} />
-        {!isLoading && data && <ListSummary total={total} unit="个" />}
+        {!isLoading && data && <ListSummary total={total} unit="个" loaded={data.list.length} truncated={Boolean((data as { truncated?: boolean }).truncated)} />}
       </>}
 
       <Dialog open={!!selectedWaveId} onOpenChange={v => !v && closeDetail()}>

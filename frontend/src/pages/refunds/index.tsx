@@ -142,7 +142,7 @@ export default function RefundsPage() {
       {isError ? <QueryErrorState error={error} onRetry={() => void refetch()} /> : (
         <DataTable fluid virtualized scrollLabel="退款单表格" columnStorageKey="refunds:v1" columns={columns} data={data?.list || []} loading={isLoading} />
       )}
-      {!isError && !isLoading && data && <ListSummary total={total} unit="单" />}
+      {!isError && !isLoading && data && <ListSummary total={total} unit="单" loaded={data.list.length} truncated={Boolean((data as { truncated?: boolean }).truncated)} />}
 
       <CreateRefundDialog open={createOpen} onClose={() => setCreateOpen(false)} />
       <RefundDetailDialog open={!!detailId} onClose={() => setDetailId(null)} id={detailId} />

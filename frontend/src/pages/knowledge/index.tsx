@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Activity,
@@ -112,6 +112,12 @@ export default function KnowledgePage() {
   const [collapsedIds, setCollapsedIds] = useState<Set<number>>(() => new Set())
   const [keyword, setKeyword] = useState('')
   const [docTypeFilter, setDocTypeFilter] = useState<KnowledgeDocType | ''>('')
+  const [page, setPage] = useState(1)
+  const DOCS_PAGE_SIZE = 50
+
+  useEffect(() => {
+    setPage(1)
+  }, [nav, docTypeFilter, keyword])
 
   // 新建/编辑弹窗状态
   const [editorMode, setEditorMode] = useState<'closed' | 'create' | 'edit'>('closed')
@@ -165,7 +171,7 @@ export default function KnowledgePage() {
   )
 
   const docsQuery = useQuery({
-    queryKey: ['knowledge', 'docs', nav, docTypeFilter, keyword],
+    queryKey: ['knowledge', 'docs', nav, docTypeFilter, keyword, page],
     queryFn: () =>
       listKnowledgeDocsApi({
         docType: docTypeFilter,
@@ -173,7 +179,8 @@ export default function KnowledgePage() {
         categoryId: nav.kind === 'category' ? nav.categoryId : null,
         includeInherited: true,
         keyword: keyword.trim() || undefined,
-        pageSize: 50,
+        page,
+        pageSize: DOCS_PAGE_SIZE,
       }),
     enabled: activeTab === 'docs',
   })
@@ -393,6 +400,7 @@ export default function KnowledgePage() {
 
   const docs = docsQuery.data?.list ?? []
   const totalDocs = docsQuery.data?.total ?? docs.length
+  const totalPages = Math.max(1, Math.ceil(totalDocs / DOCS_PAGE_SIZE))
   const pendingFeedbackCount = (feedbackQueueQuery.data ?? []).length
   const hasDocFilters = Boolean(keyword.trim() || docTypeFilter)
 
@@ -640,6 +648,33 @@ export default function KnowledgePage() {
               })}
             </tbody>
           </table>
+          {totalPages > 1 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-muted/20 px-4 py-2.5 text-xs text-muted-foreground">
+              <span>第 {page} / {totalPages} 页 · 共 {totalDocs.toLocaleString()} 篇文档</span>
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-7 px-2.5 text-xs"
+                  disabled={page <= 1 || docsQuery.isFetching}
+                  onClick={() => setPage(p => Math.max(1, p - 1))}
+                >
+                  上一页
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-7 px-2.5 text-xs"
+                  disabled={page >= totalPages || docsQuery.isFetching}
+                  onClick={() => setPage(p => Math.min(totalPages, p + 1))}
+                >
+                  下一页
+                </Button>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

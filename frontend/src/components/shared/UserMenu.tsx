@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { useLocation } from 'react-router-dom'
-import { LogOut, KeyRound, UserCircle2, Building2, Warehouse, ShieldCheck, ChevronDown, Loader2 } from 'lucide-react'
+import { LogOut, KeyRound, UserCircle2, Building2, Warehouse, ShieldCheck, ChevronDown, Loader2, Package, RefreshCw, Download } from 'lucide-react'
 import { useAuthStore } from '@/store/authStore'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
@@ -9,10 +9,13 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { payloadClient as client } from '@/api/client'
+import { getAppUpdateLatestApi } from '@/api/appUpdate'
 import { getMyInfoApi, getMyWarehouseScopeApi } from '@/api/users'
+import { CURRENT_ERP_WEB_VERSION } from '@/constants/appVersion'
+import { isRemoteNewer, normalizeVersion } from '@/lib/appVersionCompare'
 import { toast } from '@/lib/toast'
 import { performSessionLogout } from '@/lib/authSession'
-import { isElectronRuntime } from '@/lib/platform'
+import { getElectronBridge, isElectronRuntime, openDesktopUpdateCenter } from '@/lib/platform'
 import { visibleAccountIdentity } from '@/lib/visibleAccountIdentity'
 
 export default function UserMenu() {
@@ -22,6 +25,8 @@ export default function UserMenu() {
   const [menuOpen, setMenuOpen] = useState(false)
   const [pwdOpen, setPwdOpen] = useState(false)
   const [infoOpen, setInfoOpen] = useState(false)
+  const [versionOpen, setVersionOpen] = useState(false)
+  const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [logoutOpen, setLogoutOpen] = useState(false)
   const [oldPwd, setOldPwd] = useState('')
   const [newPwd, setNewPwd] = useState('')
@@ -50,6 +55,63 @@ export default function UserMenu() {
     queryFn: getMyWarehouseScopeApi,
     enabled: infoOpen && myId > 0,
   })
+  const desktop = getElectronBridge()
+  const { data: desktopRuntime } = useQuery({
+    queryKey: ['desktop-runtime-info'],
+    queryFn: async () => {
+      if (!desktop?.isPackaged || !desktop.getAppVersion) return { packaged: false as const, version: null as string | null }
+      const packaged = await desktop.isPackaged()
+      if (!packaged) return { packaged: false as const, version: null as string | null }
+      const version = await desktop.getAppVersion()
+      return { packaged: true as const, version }
+    },
+    enabled: versionOpen,
+    staleTime: Infinity,
+  })
+  const {
+    data: latestUpdate,
+    isLoading: updateLoading,
+    isError: updateError,
+    refetch: refetchLatestUpdate,
+  } = useQuery({
+    queryKey: ['app-update-latest'],
+    queryFn: async () => {
+      const res = await getAppUpdateLatestApi()
+      return res?.version ? res : null
+    },
+    enabled: versionOpen,
+    staleTime: 1000 * 60 * 5,
+    retry: 1,
+  })
+  const currentVersion = desktopRuntime?.packaged && desktopRuntime.version
+    ? desktopRuntime.version
+    : CURRENT_ERP_WEB_VERSION
+  const latestVersion = latestUpdate?.version ?? null
+  const hasNewerVersion = latestVersion != null && isRemoteNewer(currentVersion, latestVersion)
+  const canOpenDesktopUpdater = Boolean(desktopRuntime?.packaged && desktop?.triggerUpdateCheck)
+
+  async function handleCheckVersionUpdate() {
+    if (desktop?.triggerUpdateCheck) {
+      openDesktopUpdateCenter()
+      return
+    }
+    setCheckingUpdate(true)
+    try {
+      const res = await refetchLatestUpdate({ throwOnError: true })
+      const fresh = res.data?.version
+      if (fresh && isRemoteNewer(currentVersion, fresh)) {
+        toast.success(`发现新版本 v${normalizeVersion(fresh)}`)
+      } else if (fresh) {
+        toast.success(`已是最新版本 v${normalizeVersion(currentVersion)}`)
+      } else {
+        toast.warning('暂无法获取最新版本，请稍后重试')
+      }
+    } catch {
+      toast.error('检查更新失败，请检查网络连接')
+    } finally {
+      setCheckingUpdate(false)
+    }
+  }
 
   const handlePwdSubmit = (e: React.FormEvent) => {
     e.preventDefault()
@@ -99,7 +161,7 @@ export default function UserMenu() {
           <ChevronDown aria-hidden="true" className="size-3 text-muted-foreground" />
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-72 max-w-[calc(100vw-2rem)] max-h-[var(--radix-dropdown-menu-content-available-height)] overflow-y-auto p-0"
-          onCloseAutoFocus={event => { if (infoOpen || pwdOpen || logoutOpen) event.preventDefault() }}>
+          onCloseAutoFocus={event => { if (infoOpen || pwdOpen || versionOpen || logoutOpen) event.preventDefault() }}>
           <div className="flex items-center gap-3 border-b bg-muted/30 px-4 py-3">
             <div className="flex size-9 shrink-0 items-center justify-center rounded-[10px] bg-primary text-sm font-bold text-primary-foreground">
               {initials}
@@ -116,6 +178,9 @@ export default function UserMenu() {
             </DropdownMenuItem>
             <DropdownMenuItem onSelect={() => setPwdOpen(true)} className="px-3 py-2">
               <KeyRound aria-hidden="true" className="text-muted-foreground" /> 修改密码
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => setVersionOpen(true)} className="px-3 py-2">
+              <Package aria-hidden="true" className="text-muted-foreground" /> 版本与更新
             </DropdownMenuItem>
             <DropdownMenuSeparator />
             <DropdownMenuItem onSelect={handleLogoutSelect} className="px-3 py-2 text-destructive-ink focus:bg-destructive/10 focus:text-destructive-ink">
@@ -210,6 +275,55 @@ export default function UserMenu() {
               <Button type="submit" disabled={changePwd.isPending}>{changePwd.isPending ? '提交中…' : '确认修改'}</Button>
             </DialogFooter>
           </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* 全员可见：本机版本与检查更新（不依赖仪表盘权限） */}
+      <Dialog open={versionOpen} onOpenChange={setVersionOpen}>
+        <DialogContent className="fc-form-dialog max-w-lg" onCloseAutoFocus={restoreMenuFocus}>
+          <DialogHeader description="查看当前客户端版本与服务器最新发布说明。">
+            <DialogTitle>版本与更新</DialogTitle>
+          </DialogHeader>
+          <div className="fc-form-dialog-body space-y-4">
+            <dl className="grid grid-cols-2 gap-4 rounded-lg border border-border bg-muted/20 p-4">
+              <div>
+                <dt className="text-xs text-muted-foreground">当前版本</dt>
+                <dd className="mt-1 text-lg font-semibold tabular-nums">v{normalizeVersion(currentVersion)}</dd>
+              </div>
+              <div>
+                <dt className="text-xs text-muted-foreground">最新版本</dt>
+                <dd className="mt-1 text-lg font-semibold tabular-nums">
+                  {updateLoading ? '加载中…' : updateError || !latestVersion ? '暂无法获取' : `v${normalizeVersion(latestVersion)}`}
+                </dd>
+              </div>
+            </dl>
+            {hasNewerVersion && (
+              <div className="rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning-ink">
+                {canOpenDesktopUpdater
+                  ? '检测到新版本，点击下方「查看更新」可在桌面端直接下载安装。'
+                  : '检测到新版本，请在极序 Flow 桌面客户端完成自动更新。'}
+              </div>
+            )}
+            <div className="space-y-1.5">
+              <h4 className="text-xs font-medium text-muted-foreground">更新说明</h4>
+              <div className="max-h-48 overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-card p-3 text-xs leading-6 text-foreground">
+                {updateLoading ? '正在加载更新内容…' : updateError || !latestUpdate?.notes?.trim() ? '暂无更新说明或获取失败，可点击检查更新重试。' : latestUpdate.notes.trim()}
+              </div>
+            </div>
+          </div>
+          <DialogFooter className="gap-2 sm:gap-0">
+            <Button type="button" variant="outline" onClick={() => setVersionOpen(false)}>关闭</Button>
+            {canOpenDesktopUpdater ? (
+              <Button type="button" onClick={openDesktopUpdateCenter}>
+                <Download className="h-3.5 w-3.5" />查看更新
+              </Button>
+            ) : (
+              <Button type="button" disabled={checkingUpdate} onClick={() => void handleCheckVersionUpdate()}>
+                <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdate ? 'motion-safe:animate-spin' : ''}`} />
+                {checkingUpdate ? '检查中…' : '检查更新'}
+              </Button>
+            )}
+          </DialogFooter>
         </DialogContent>
       </Dialog>
     </div>

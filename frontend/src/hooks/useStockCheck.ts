@@ -7,9 +7,12 @@ import type { CreateCheckParams } from '@/types/stockcheck'
 export const useCheckList   = (params: object) => useQuery({ queryKey: ['stockcheck', params], queryFn: () => getCheckListApi(params) })
 export const useCheckDetail = (id: number, visible = true) => useWarehouseHandoffQuery({ queryKey: ['stockcheck', id], queryFn: () => getCheckDetailApi(id), enabled: !!id }, visible)
 
-export const useCreateCheck = () => {
+export const useCreateCheck = (requestKeyRef?: { current: string }) => {
   const invalidate = useInvalidate()
-  return useMutation({ mutationFn: (data: CreateCheckParams) => createCheckApi(data), onSuccess: () => invalidate('stockcheck_action') })
+  return useMutation({
+    mutationFn: (data: CreateCheckParams) => createCheckApi(data, requestKeyRef?.current),
+    onSuccess: () => invalidate('stockcheck_action'),
+  })
 }
 
 export const useUpdateCheckItems = () => {

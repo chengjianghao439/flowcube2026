@@ -5,7 +5,9 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import apiClient, { setApiClientBaseURL } from '@/api/client'
 import { useAuthStore } from '@/store/authStore'
-import DesktopPrintClientBridge from './DesktopPrintClientBridge'
+import { PERMISSIONS } from '@/lib/permission-codes'
+import type { User } from '@/types'
+import DesktopPrintClientBridge, { PRINT_CLIENT_REGISTERED_EVENT } from './DesktopPrintClientBridge'
 
 const origin = 'https://print-test.invalid'
 vi.mock('@/config/api', async importOriginal => ({
@@ -28,7 +30,11 @@ beforeEach(() => {
   transport.mockReset()
   print.mockReset().mockResolvedValue(undefined)
   apiClient.defaults.adapter = transport
-  useAuthStore.setState({ isAuthenticated: true, token: 'fixture-desktop-token' })
+  useAuthStore.setState({
+    isAuthenticated: true,
+    token: 'fixture-desktop-token',
+    user: { id: 1, roleId: 2, permissions: [PERMISSIONS.PRINT_CLIENT_CONSUME] } as User,
+  })
   Object.defineProperty(window, 'flowcubeDesktop', { configurable: true, value: {
     isDesktop: true,
     getClientInfo: async () => ({ clientId: 'test-client', hostname: 'test-only' }),
@@ -165,4 +171,34 @@ test('撤销凭据错误按实际ApiClientError形状显示注册指引', async 
   expect(print).not.toHaveBeenCalled()
   expect(host.textContent).toContain('由管理员')
   expect(useAuthStore.getState().token).toBe('fixture-desktop-token')
+})
+
+test('缺少 PRINT_CLIENT_CONSUME 权限的账号不轮询打印接口也不显示未注册横幅', async () => {
+  useAuthStore.setState({
+    isAuthenticated: true,
+    token: 'fixture-desktop-token',
+    user: { id: 9, roleId: 9, permissions: [PERMISSIONS.DASHBOARD_VIEW] } as User,
+  })
+  window.flowcubeDesktop!.getPrintClientCredential = async () => null
+  await run()
+  expect(transport).not.toHaveBeenCalled()
+  expect(print).not.toHaveBeenCalled()
+  expect(host.textContent).toBe('')
+})
+
+test('重注册工作站事件立即刷新本地凭据缓存并恢复心跳与领取', async () => {
+  let credential: string | null = null
+  window.flowcubeDesktop!.getPrintClientCredential = async () => credential
+  await run()
+  expect(host.textContent).toContain('由管理员')
+  expect(transport).not.toHaveBeenCalled()
+
+  credential = 'b'.repeat(64)
+  await act(async () => {
+    window.dispatchEvent(new CustomEvent(PRINT_CLIENT_REGISTERED_EVENT))
+    await vi.advanceTimersByTimeAsync(1500)
+  })
+  expect(host.textContent).toBe('')
+  expect(requests().some(r => r.url === `${origin}/api/printers/client-heartbeat`)).toBe(true)
+  expect(print).toHaveBeenCalledTimes(1)
 })
