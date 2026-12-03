@@ -864,3 +864,59 @@ test('Round2-PR2: 调度清理/物流游标/退货上架留痕/权限与通知�
     assert.doesNotMatch(src, new RegExp(`downloadExport\\('${endpoint.replace(/\//g, '\\/')}'\\)`), `${rel} 导出应透传当前筛选参数`)
   }
 })
+
+test('Round2-PR3: 财务会计口径/迁移312/对账解锁/固定资产损益/0应发社保/PDA与桌面原生守卫', async () => {
+  // 1) 迁移 312 回填二级预置科目 parent_id 且不把 6602 置为非叶子
+  const mig312 = fs.readFileSync(path.join(ROOT, 'backend/src/database/312_fix_acct_subaccount_parent_id.sql'), 'utf8')
+  assert.match(mig312, /'221101',\s*'221102'/)
+  assert.match(mig312, /'224101',\s*'224102'/)
+  assert.match(mig312, /'660201',\s*'660202',\s*'660203'/)
+  assert.doesNotMatch(mig312, /is_leaf\s*=\s*0/i)
+
+  // 2) 利润表按前缀聚合管理费用二级科目、税表走 companyOf 且支持 0 税率、VAT 先净额后夹断
+  const ledgerSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/accounting/accounting.ledger.service.js'), 'utf8')
+  assert.match(ledgerSrc, /startsWith\(code\)/)
+  const acctCtrlSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/accounting/accounting.controller.js'), 'utf8')
+  const taxBlock = acctCtrlSrc.slice(acctCtrlSrc.indexOf('const taxVat'))
+  assert.doesNotMatch(taxBlock, /\+req\.(?:query|body)\.companyId\s*\|\|\s*1/)
+  const taxSvcSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/accounting/accounting.tax.service.js'), 'utf8')
+  assert.match(taxSvcSrc, /Math\.max\(0,\s*round2\(\(sales - input\) \+ adjustTotal\)\)/)
+  assert.match(taxSvcSrc, /rate < 0 \|\| rate > 1/)
+
+  // 3) 固定资产处置净损益（收益正/损失负）、对账单 unlock 实时核查核销金额、0 应发工资基数为 0
+  const faSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/fixed-assets/fixed-assets.service.js'), 'utf8')
+  assert.match(faSrc, /incCents - netBookCents - expCents/)
+  const stmtSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/payments/reconciliation-statements.service.js'), 'utf8')
+  assert.match(stmtSrc, /SUM\(pr\.paid_amount\)\s*,\s*0\)\s+AS live_settled[\s\S]*?FOR SHARE/)
+  const hrSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/hr/hr.service.js'), 'utf8')
+  assert.match(hrSrc, /gross <= 0\s*\?\s*0/)
+
+  // 4) 合并利润表按科目编码合并、账套禁止自指向、报税/凭证来源标签与期间并集
+  const consolSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/accounting/consolidation.service.js'), 'utf8')
+  assert.match(consolSrc, /GROUP BY a\.code, a\.category/)
+  const compSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/accounting/companies.service.js'), 'utf8')
+  assert.match(compSrc, /nextParentId === Number\(id\)/)
+  const periodSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/accounting/accounting.period.service.js'), 'utf8')
+  assert.match(periodSrc, /\.\.\.closedRows\.map\(r => r\.period\)/)
+
+  // 5) PDA 待办与调拨方向隔离、塑料盒硬件返回、桌面打印 UTF-8/GB18030 解码、Android 插件加固
+  const todoSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/pda/todo-counts.service.js'), 'utf8')
+  assert.match(todoSrc, /cancel_requested_at IS NULL AND adjustment_requested_at IS NULL/)
+  assert.match(todoSrc, /\(\(status = 2 \$\{fromScope\.sql\}\) OR \(status = 3 \$\{toScope\.sql\}\)\)/)
+  const plasticSrc = fs.readFileSync(path.join(ROOT, 'frontend/src/pages/pda/plastic-box.tsx'), 'utf8')
+  assert.match(plasticSrc, /pda:hardware-back/)
+  const ps1Src = fs.readFileSync(path.join(ROOT, 'desktop/lib/print-zpl-raw.ps1'), 'utf8')
+  assert.match(ps1Src, /\[Console\]::OutputEncoding\s*=\s*\[System\.Text\.Encoding\]::UTF8/)
+  const localPrintSrc = fs.readFileSync(path.join(ROOT, 'desktop/lib/localPrint.js'), 'utf8')
+  assert.match(localPrintSrc, /TextDecoder\('gb18030'/)
+  const desktopMainSrc = fs.readFileSync(path.join(ROOT, 'desktop/main.js'), 'utf8')
+  assert.match(desktopMainSrc, /render-process-gone/)
+  assert.match(desktopMainSrc, /before-quit/)
+  const scanJava = fs.readFileSync(path.join(ROOT, 'frontend/android/app/src/main/java/com/flowcube/pda/PdaScanBridgePlugin.java'), 'utf8')
+  assert.match(scanJava, /enabled = true;\s*if \(!startReceiving\(\)\)/)
+  const secJava = fs.readFileSync(path.join(ROOT, 'frontend/android/app/src/main/java/com/flowcube/pda/SecureStoragePlugin.java'), 'utf8')
+  assert.match(secJava, /regenerateKey\(\)/)
+  const updJava = fs.readFileSync(path.join(ROOT, 'frontend/android/app/src/main/java/com/flowcube/pda/PdaAppUpdatePlugin.java'), 'utf8')
+  assert.match(updJava, /public void getStatus\(PluginCall call\)/)
+  assert.match(updJava, /public void cancelDownload\(PluginCall call\)/)
+})

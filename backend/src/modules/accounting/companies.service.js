@@ -101,6 +101,9 @@ async function updateCompany(id, { name, taxNo, parentId, isGroup, isActive, sta
     const nextStartPeriod = startPeriod !== undefined ? (startPeriod || null) : row.start_period
     const nextRemark = remark !== undefined ? (remark || null) : row.remark
     if (Number(id) === 1 && !nextIsActive) throw new AppError('主账套不能停用', 400)
+    if (nextParentId !== null && nextParentId === Number(id)) {
+      throw new AppError('上级集团账套不能设为自身', 400)
+    }
     await conn.query(
       'UPDATE acct_companies SET name=?, tax_no=?, parent_id=?, is_group=?, is_active=?, start_period=?, remark=? WHERE id=?',
       [nextName, nextTaxNo, nextParentId, nextIsGroup, nextIsActive, nextStartPeriod, nextRemark, Number(id)],

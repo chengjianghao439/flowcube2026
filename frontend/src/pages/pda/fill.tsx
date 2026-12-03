@@ -30,6 +30,8 @@ interface ScannedSource {
   barcode: string
   productHint: string
   remainingQty: number
+  productId?: number
+  warehouseId?: number
 }
 
 export default function PdaFillPage({ active = true, onBack, onWorkStateChange }: {
@@ -155,6 +157,8 @@ export default function PdaFillPage({ active = true, onBack, onWorkStateChange }
         barcode: d.barcode,
         productHint: `${d.productName}（${d.productCode}）`,
         remainingQty: d.remainingQty,
+        productId: d.productId,
+        warehouseId: d.warehouseId,
       })
       setStep('target')
       ok(`来源 ${d.barcode}：${d.remainingQty} 件，请扫目标塑料盒`)
@@ -169,6 +173,12 @@ export default function PdaFillPage({ active = true, onBack, onWorkStateChange }
       if (!owner.current()) return null
       if (d.containerKind !== 'plastic_box') throw new Error('目标必须是塑料盒条码（B 开头）')
       if (d.lockedByTaskId) throw new Error('该塑料盒已被拣货任务锁定，不能放货')
+      if (source?.productId != null && d.productId != null && Number(d.productId) !== Number(source.productId)) {
+        throw new Error('目标塑料盒商品与来源整件不一致，请核对条码')
+      }
+      if (source?.warehouseId != null && d.warehouseId != null && Number(d.warehouseId) !== Number(source.warehouseId)) {
+        throw new Error('目标塑料盒与来源整件不在同一仓库，不能跨仓放货')
+      }
       return d
     },
     onSuccess: (d, { owner }) => {

@@ -70,7 +70,7 @@ function connection(f) {
       if (/pr.order_id AS poId/.test(sql)) return [f.purchase]
       if (/pr.debit_account_code,/.test(sql)) return [f.manual]
       if (/FROM fin_invoices/.test(sql)) return [[]]
-      if (/SELECT id, code, name FROM acct_accounts/.test(sql)) return [f.accounts]
+      if (/SELECT id, code, name(?:, is_leaf)? FROM acct_accounts/.test(sql)) return [f.accounts]
       throw Error('Unexpected offline SQL: ' + sql)
     },
     async beginTransaction() { f.events.push('begin') }, async commit() { f.events.push('commit') },

@@ -226,7 +226,12 @@ async function categoryNet(start, end, companyId = 1) {
 async function getIncomeStatement({ period, companyId = 1 }) {
   const { start, end } = periodRange(period)
   const rows = await categoryNet(start, end, companyId)
-  const net = (code) => { const r = rows.find(x => x.code === code); if (!r) return 0; return categoryBalance(r) }
+  // 按一级科目编码前缀聚合（覆盖 660201 工资 / 660202 社保 / 660203 折旧等二级明细科目，同时保留 6602 本身）
+  const net = (code) => round2(
+    rows
+      .filter(x => x.code === code || String(x.code || '').startsWith(code))
+      .reduce((sum, r) => sum + categoryBalance(r), 0),
+  )
   // 收入类(贷方净额)取正，费用/成本类(借方净额)取正
   const revenue = net('6001')
   const cost = net('6401')

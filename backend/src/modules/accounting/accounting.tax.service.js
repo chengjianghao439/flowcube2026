@@ -75,26 +75,30 @@ async function getVatReport({ companyId = 1, period }) {
   const adjustTotal = round2(adjustments.reduce((s, a) => s + a.amount, 0))
   const sales = round2(salesTax.credit - salesTax.debit)
   const input = round2(inputTax.debit - inputTax.credit)
-  const taxDue = round2(Math.max(0, sales - input) + adjustTotal)
+  // 先净额叠加调整项，再按 0 夹断：存在留抵税额（sales < input）时，正向调整（如进项转出）先冲减留抵再计算应纳税额
+  const taxDue = Math.max(0, round2((sales - input) + adjustTotal))
   return {
     period: p, companyId: cid,
     salesTaxAmount: sales, inputTaxAmount: input,
     netPayable: round2(sales - input),
     adjustments: adjustments.map(a => ({ ...a })),
-    taxDue: Math.max(0, taxDue),
+    taxDue,
   }
 }
 
-/** 所得税申报要素：利润总额 + 调整 = 应纳税所得额 → 25% 应纳所得税额 */
+/** 所得税申报要素：利润总额 + 调整 = 应纳税所得额 → 可配税率（默认 25%，支持 0 税率免税） */
 async function getIncomeTaxReport({ companyId = 1, period, taxRate = 0.25 }) {
   if (!/^\d{6}$/.test(String(period || ''))) throw new AppError('请提供申报期间 YYYYMM', 400)
   const cid = Number(companyId) || 1
   const p = String(period)
+  const rate = taxRate === undefined || taxRate === null || taxRate === '' ? 0.25 : Number(taxRate)
+  if (!Number.isFinite(rate) || rate < 0 || rate > 1) {
+    throw new AppError('所得税税率须在 0 到 1 之间', 400)
+  }
   const pl = await profitAndLoss(cid, p)
   const adjustments = await loadAdjustments(cid, p, 2)
   const adjustTotal = round2(adjustments.reduce((s, a) => s + a.amount, 0))
   const taxableIncome = round2(Math.max(0, pl.profit + adjustTotal))
-  const rate = Number(taxRate) || 0.25
   const taxDue = round2(taxableIncome * rate)
   return {
     period: p, companyId: cid,

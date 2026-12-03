@@ -130,8 +130,8 @@ async function fixture(amount='4.0000',gross='100.0000',options={}) {
     }
     if(sql.startsWith('INSERT INTO acct_periods (company_id, period, status,')){assert.equal(args[0],1);assert.equal(args[1],'202610');state.acct_periods.push({company_id:args[0],period:args[1],status:2});return [{affectedRows:1}]}
     // Preserve the historical gross metrics with the ordinary-fund owner filter.
-    if(sql.includes('COALESCE(SUM(IF(v.is_reversal=1,-e.amount,e.amount)),0) s')){assert.match(sql,/source_type IN \('receipt_in','payment_out','expense_pay'\)/);return [[{s:'100.00'}]]}
-    if(sql==='SELECT COALESCE(SUM(t.amount),0) s FROM finance_account_transactions t JOIN finance_accounts fa ON fa.id=t.account_id WHERE t.biz_type IN (1,2,3) AND fa.company_id=?'){
+    if(sql.includes('COALESCE(SUM(IF(v.is_reversal=1,-e.amount,e.amount)),0) s')){assert.match(sql,/source_type IN \('receipt_in','payment_out','expense_pay','refund_pay'\)/);return [[{s:'100.00'}]]}
+    if(sql==='SELECT COALESCE(SUM(t.amount),0) s FROM finance_account_transactions t JOIN finance_accounts fa ON fa.id=t.account_id WHERE t.biz_type IN (1,2,3,5) AND fa.company_id=?'){
       assert.equal(args[0],1)
       return [[{s:'100.00'}]]
     }
@@ -157,7 +157,7 @@ async function fixture(amount='4.0000',gross='100.0000',options={}) {
     if(sql==='SELECT * FROM supplier_refund_orders WHERE id IN (?) OR fund_transaction_id IN (?) ORDER BY id')return [state.supplier_refund_orders.filter(r=>args[0].includes(r.id)||args[1].includes(r.fund_transaction_id)).map(copy)]
     if(sql==='SELECT * FROM finance_account_transactions WHERE biz_type=6 AND biz_id IN (?) ORDER BY id')return [state.finance_account_transactions.filter(t=>t.biz_type===6&&args[0].includes(t.biz_id)).map(copy)]
     if(sql==='SELECT * FROM finance_account_transactions WHERE biz_type=2 AND (biz_id IN (?) OR biz_no IN (?)) ORDER BY id')return [state.finance_account_transactions.filter(t=>t.biz_type===2&&(args[0].includes(t.biz_id)||args[1].includes(t.biz_no))).map(copy)]
-    if(sql==='SELECT id, code, name FROM acct_accounts WHERE company_id = ? AND deleted_at IS NULL')return [state.acct_accounts.filter(a=>a.company_id===args[0]).map(({id,code,name})=>({id,code,name}))]
+    if(sql==='SELECT id, code, name, is_leaf FROM acct_accounts WHERE company_id = ? AND deleted_at IS NULL')return [state.acct_accounts.filter(a=>a.company_id===args[0]).map(({id,code,name,is_leaf})=>({id,code,name,is_leaf:is_leaf??1}))]
     if(sql==='SELECT id FROM acct_companies WHERE id = ? FOR UPDATE'){
       assert.equal(args[0],1);events.push('company:X');fail.companyGate?.(state);return [[{id:1}]]
     }

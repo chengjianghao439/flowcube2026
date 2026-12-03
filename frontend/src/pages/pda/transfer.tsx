@@ -19,6 +19,7 @@ import PdaCard from '@/components/pda/PdaCard'
 import { PdaEmptyCard, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { qty as formatQty } from '@/lib/format'
 import { roundQuantity } from '@/lib/qtyStep'
+import { getDeviceSession } from '@/lib/pdaDeviceBinding'
 
 function TransferCard({ order, phase, onTap }: { order: TransferOrder; phase: 'out' | 'in'; onTap: () => void }) {
   const lineCount = order.items?.length ?? 0
@@ -58,10 +59,16 @@ export default function PdaTransferPage() {
     refetchInterval: isOnline ? 30_000 : false,
   })
   const list = (data ?? []) as TransferOrder[]
-  const outbound = list.filter(o => o.status === 2 || (o.status === 3 && o.items?.some(item =>
-    Math.round(item.quantity * 100) > Math.round((item.deductedQty ?? 0) * 100),
-  )))
-  const inbound  = list.filter(o => o.status === 3)
+  const deviceWh = getDeviceSession()?.warehouseId ?? null
+  const outbound = list.filter(o =>
+    (!deviceWh || Number(o.fromWarehouseId) === Number(deviceWh))
+    && (o.status === 2 || (o.status === 3 && o.items?.some(item =>
+      Math.round(item.quantity * 100) > Math.round((item.deductedQty ?? 0) * 100),
+    ))),
+  )
+  const inbound = list.filter(o =>
+    (!deviceWh || Number(o.toWarehouseId) === Number(deviceWh)) && o.status === 3,
+  )
 
   return (
     <div className="min-h-screen bg-background">

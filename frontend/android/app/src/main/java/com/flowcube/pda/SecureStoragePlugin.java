@@ -86,6 +86,15 @@ public class SecureStoragePlugin extends Plugin {
         return new String(cipher.doFinal(enc), StandardCharsets.UTF_8);
     }
 
+    private synchronized SecretKey regenerateKey() throws Exception {
+        KeyStore ks = KeyStore.getInstance(ANDROID_KEYSTORE);
+        ks.load(null);
+        if (ks.containsAlias(KEY_ALIAS)) {
+            ks.deleteEntry(KEY_ALIAS);
+        }
+        return getOrCreateKey();
+    }
+
     @PluginMethod
     public void setItem(PluginCall call) {
         String key = call.getString("key");
@@ -95,8 +104,16 @@ public class SecureStoragePlugin extends Plugin {
             return;
         }
         try {
-            SecretKey secretKey = getOrCreateKey();
-            byte[] enc = encrypt(secretKey, value);
+            byte[] enc;
+            try {
+                SecretKey secretKey = getOrCreateKey();
+                enc = encrypt(secretKey, value);
+            } catch (Exception firstError) {
+                // 系统升级或锁屏策略变更可能导致旧 Keystore 密钥失效，重建一次密钥后重试写入
+                Log.w(TAG, "Keystore 加密异常，重建密钥重试: key=" + key, firstError);
+                SecretKey freshKey = regenerateKey();
+                enc = encrypt(freshKey, value);
+            }
             SharedPreferences prefs = getContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
             if (!prefs.edit().putString(key, Base64.encodeToString(enc, Base64.NO_WRAP)).commit()) {
                 call.reject("加密存储落盘失败");

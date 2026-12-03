@@ -10,7 +10,6 @@ const { Transform } = require('stream')
 const semver = require('semver')
 const { verifyManifestSignature, normalizePemKey } = require('./manifestSignature')
 
-const IGNORE_STATE_FILE = 'app-update-state.json'
 const HEAD_TIMEOUT_MS = 12_000
 const DOWNLOAD_TIMEOUT_MS = 30 * 60 * 1000
 const MAX_REDIRECTS = 5
@@ -47,22 +46,6 @@ function isGitHubReleaseOrCdnUrl(urlString) {
     return false
   } catch {
     return false
-  }
-}
-
-function getStatePath(app) {
-  return path.join(app.getPath('userData'), IGNORE_STATE_FILE)
-}
-
-async function loadIgnoredVersions(app) {
-  const filePath = getStatePath(app)
-  try {
-    const raw = await fs.readFile(filePath, 'utf8')
-    const data = JSON.parse(raw)
-    if (!Array.isArray(data.ignoredVersions)) return []
-    return data.ignoredVersions.filter((v) => typeof v === 'string' && v.trim()).map((v) => v.trim())
-  } catch {
-    return []
   }
 }
 
@@ -269,7 +252,7 @@ async function checkAppUpdate(app, win, { manual = false } = {}) {
   let info = { current: app.getVersion() }
   let partial
   let downloading = false
-  prepared = null
+  const previousPrepared = prepared
   publish(win, { stage: 'checking', ...info })
   try {
     const origin = await trustedUpdateOrigin()
@@ -277,13 +260,11 @@ async function checkAppUpdate(app, win, { manual = false } = {}) {
     info = versionInfo(app, manifest)
     if (process.env.FLOWCUBE_UPDATE_DIAG === '1') console.info('[FlowCube] 更新检查', info.current, '→', info.version)
     if (!isNewer(info.current, info.version)) {
+      prepared = null
       publish(win, { stage: 'current', ...info })
       return
     }
-    if (!manual && (await loadIgnoredVersions(app)).includes(manifest.version)) {
-      publish(win, { stage: 'idle', ...info })
-      return
-    }
+    prepared = null
     const directory = path.join(app.getPath('userData'), 'update-cache')
     await fs.mkdir(directory, { recursive: true, mode: 0o700 })
     if (!(await fs.lstat(directory)).isDirectory()) throw new Error('更新缓存目录不可用')
@@ -317,6 +298,10 @@ async function checkAppUpdate(app, win, { manual = false } = {}) {
     if (partial) await fs.unlink(partial).catch(() => {})
     if (controller.signal.aborted) {
       publish(win, { stage: 'cancelled', ...info })
+    } else if (!downloading && previousPrepared && prepared === previousPrepared) {
+      const message = error.name === 'TimeoutError' ? '更新请求超时，已保留已下载安装包。' : (error.message || '更新检查失败，已保留已下载安装包。')
+      console.warn('[FlowCube] 复查更新失败，保留就绪安装包:', message)
+      publish(win, { stage: 'ready', ...versionInfo(app, previousPrepared.manifest), message })
     } else {
       const message = error.name === 'TimeoutError' ? '更新请求超时，请重试。' : error.message || '更新失败，请重试。'
       console.warn('[FlowCube] 更新未完成:', message)

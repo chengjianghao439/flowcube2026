@@ -44,16 +44,23 @@ const periodOf = (dateStr) => dateStr.slice(0, 4) + dateStr.slice(5, 7)
 
 async function loadAccountMap(conn, companyId = 1) {
   const [rows] = await conn.query(
-    'SELECT id, code, name FROM acct_accounts WHERE company_id = ? AND deleted_at IS NULL',
+    'SELECT id, code, name, is_leaf FROM acct_accounts WHERE company_id = ? AND deleted_at IS NULL',
     [Number(companyId) || 1],
   )
   const map = new Map()
-  for (const r of rows) map.set(r.code, { id: r.id, name: r.name })
+  for (const r of rows) {
+    map.set(r.code, {
+      id: r.id,
+      name: r.name,
+      isLeaf: r.is_leaf === undefined ? true : Boolean(Number(r.is_leaf)),
+    })
+  }
   return map
 }
 function resolveAccount(map, code) {
   const a = map.get(code)
   if (!a) throw new AppError(`凭证映射所需科目 ${code} 不存在（请勿删除预置科目）`, 500, 'ACCT_MAPPING_MISSING_ACCOUNT')
+  if (a.isLeaf === false) throw new AppError(`凭证映射所需科目 ${code} 已非明细科目，无法直接入账`, 500, 'ACCT_MAPPING_NON_LEAF_ACCOUNT')
   return a
 }
 

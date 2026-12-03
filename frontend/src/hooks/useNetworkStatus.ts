@@ -40,9 +40,9 @@ function setGlobal(s: NetworkStatus) {
 }
 
 async function probe(): Promise<boolean> {
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), HEARTBEAT_TIMEOUT)
   try {
-    const ctrl = new AbortController()
-    const timer = setTimeout(() => ctrl.abort(), HEARTBEAT_TIMEOUT)
     // PDA 浏览器 dev（VITE_CAPACITOR 构建但非原生，即 Vite live 跑在浏览器）：心跳强制走相对 /api
     // （Vite 代理到本机后端），不依赖 apiClient.defaults.baseURL——baseURL 一旦被 ERP fallback
     // 改写成绝对地址，探测就会落到代理之外误报断网。真机 APK 无 Vite 代理，仍走 getApiHealthUrl。
@@ -50,10 +50,11 @@ async function probe(): Promise<boolean> {
       ? getRelativeApiHealthUrl()
       : getApiHealthUrl()
     const res = await fetch(url, { signal: ctrl.signal, cache: 'no-store' })
-    clearTimeout(timer)
     return res.ok
   } catch {
     return false
+  } finally {
+    clearTimeout(timer)
   }
 }
 
@@ -114,10 +115,9 @@ function startHeartbeat() {
     })
     window.addEventListener('offline', () => setGlobal('offline'))
     if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', async () => {
+      document.addEventListener('visibilitychange', () => {
         if (document.hidden || refCount <= 0) return
-        const ok = await probe()
-        setGlobal(ok ? 'online' : 'offline')
+        void runProbeCycle(false)
       })
     }
     eventHandlersBound = true

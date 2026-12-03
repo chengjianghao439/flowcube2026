@@ -12,6 +12,14 @@
 const { pool } = require('../../config/db')
 const AppError  = require('../../utils/AppError')
 const logger    = require('../../utils/logger')
+const { referencedAccountCodes } = require('../../constants/voucherSource')
+
+const AUTO_VOUCHER_LEAF_CODES = new Set([
+  ...referencedAccountCodes(),
+  '1601', '1602', '1606', '6115',
+  '221101', '221102', '224101', '224102',
+  '660201', '660202', '660203',
+])
 
 const MAX_LEVEL = 4
 const CATEGORY_VALUES = [1, 2, 3, 4, 5, 6] // 1资产 2负债 3权益 4成本 5损益(收入) 6损益(费用)
@@ -112,10 +120,13 @@ async function create({ code, name, category, balanceDir, parentId, auxType, sor
     let level = 1
     if (parentId) {
       const [[parent]] = await conn.query(
-        'SELECT id, code, name, level, is_leaf FROM acct_accounts WHERE company_id = ? AND id = ? FOR UPDATE',
+        'SELECT id, code, name, level, is_leaf, is_preset FROM acct_accounts WHERE company_id = ? AND id = ? AND deleted_at IS NULL FOR UPDATE',
         [companyId, parentId],
       )
       if (!parent) throw new AppError('父科目不存在', 404)
+      if (parent.is_preset && AUTO_VOUCHER_LEAF_CODES.has(String(parent.code))) {
+        throw new AppError(`科目「${parent.code} ${parent.name}」被自动凭证映射引用，不可在其下新建下级科目，请改建同级科目`, 409, 'ACCT_PRESET_MAPPED_PARENT')
+      }
       if (parent.level >= MAX_LEVEL) throw new AppError(`已达最大层级（${MAX_LEVEL}级），无法在此科目下新建下级`, 400)
       const [[usedEntry]] = await conn.query(
         `SELECT e.id FROM acct_voucher_entries e

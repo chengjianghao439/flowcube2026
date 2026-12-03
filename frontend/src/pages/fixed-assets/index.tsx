@@ -19,7 +19,6 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
-import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { toast } from '@/lib/toast'
 import {
   listFixedAssetsApi, createFixedAssetApi, runDepreciationApi, disposeFixedAssetApi,
@@ -220,6 +219,8 @@ export default function FixedAssetsPage() {
   managePermission.current = canManage
   const [queryOpen, setQueryOpen] = useState(false)
   const [applied, setApplied] = useState<{ keyword: string }>({ keyword: '' })
+  const [page, setPage] = useState(1)
+  const pageSize = 20
   const [createOpen, setCreateOpen] = useState(false)
   const [confirmDeprPeriod, setConfirmDeprPeriod] = useState<string | null>(null)
   const companyId = useCompanyStore(state => state.companyId)
@@ -231,6 +232,7 @@ export default function FixedAssetsPage() {
     if (current.companyId === previous.companyId) return
     currentTarget.current = null
     setDisposeTarget(null)
+    setPage(1)
   }), [])
 
   useEffect(() => {
@@ -255,8 +257,8 @@ export default function FixedAssetsPage() {
   }
 
   const { data, isLoading, isError, error, refetch } = useQuery({
-    queryKey: useCompanyQueryKey(['fixed-assets', applied]),
-    queryFn: () => listFixedAssetsApi({ page: 1, pageSize: 20, keyword: applied.keyword || undefined }),
+    queryKey: useCompanyQueryKey(['fixed-assets', applied, page, pageSize]),
+    queryFn: () => listFixedAssetsApi({ page, pageSize, keyword: applied.keyword || undefined }),
   })
   const { mutate: runDepr, isPending: deprPending } = useMutation({
     mutationFn: runDepreciationApi,
@@ -315,31 +317,61 @@ export default function FixedAssetsPage() {
 
 
       <KeywordQueryDialog open={queryOpen} dialogId="fixed-assets-query" title="查询固定资产" initial={applied.keyword} label="搜索固定资产" placeholder="编号 / 名称 / 类别"
-        onClose={() => setQueryOpen(false)} onApply={keyword => setApplied({ keyword })} />
-      <KeywordQueryChips keyword={applied.keyword} onClear={() => setApplied({ keyword: '' })} />
+        onClose={() => setQueryOpen(false)} onApply={keyword => { setPage(1); setApplied({ keyword }) }} />
+      <KeywordQueryChips keyword={applied.keyword} onClear={() => { setPage(1); setApplied({ keyword: '' }) }} />
 
       {isError && !data ? (
         <QueryErrorState error={error} onRetry={() => void refetch()} title="加载失败" />
       ) : (
         <DataTable fluid columnStorageKey="fixed-assets" scrollLabel="固定资产表格" virtualized columns={columns} data={list} loading={isLoading} rowKey="id" emptyText="暂无固定资产卡片" />
       )}
-      {data && !isError && !isLoading && <ListSummary total={total} />}
+      {data && !isError && !isLoading && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <ListSummary total={total} />
+          {total > pageSize && (
+            <div className="flex items-center gap-2 text-xs text-muted-foreground">
+              <span>第 {page} / {Math.max(1, Math.ceil(total / pageSize))} 页</span>
+              <Button size="sm" variant="outline" className="h-7 px-2" disabled={page <= 1} onClick={() => setPage(p => Math.max(1, p - 1))}>上一页</Button>
+              <Button size="sm" variant="outline" className="h-7 px-2" disabled={page >= Math.ceil(total / pageSize)} onClick={() => setPage(p => p + 1)}>下一页</Button>
+            </div>
+          )}
+        </div>
+      )}
 
       {canManage && <CreateDialog open={createOpen} onClose={() => setCreateOpen(false)} onSaved={() => refetch()} />}
       {canManage && (
-        <ConfirmDialog
-          open={confirmDeprPeriod != null}
-          title="确认计提本月折旧"
-          description={`确认为期间 ${confirmDeprPeriod ?? ''} 计提固定资产折旧？系统将为本期未计提的在用资产生成折旧凭证并扣减账面净值。`}
-          confirmText="确认计提"
-          loading={deprPending}
-          onCancel={() => setConfirmDeprPeriod(null)}
-          onConfirm={() => {
-            const targetPeriod = confirmDeprPeriod
-            setConfirmDeprPeriod(null)
-            if (targetPeriod) runDepr(targetPeriod)
-          }}
-        />
+        <Dialog open={confirmDeprPeriod != null} onOpenChange={(open) => { if (!open && !deprPending) setConfirmDeprPeriod(null) }}>
+          <DialogContent className="fc-form-dialog sm:max-w-md">
+            <DialogHeader description="系统将为所选期间未计提的在用资产生成折旧凭证并扣减账面净值。">
+              <DialogTitle>确认计提固定资产折旧</DialogTitle>
+            </DialogHeader>
+            <div className="fc-form-dialog-body space-y-3 py-2">
+              <div className="space-y-1">
+                <Label htmlFor="fixed-asset-depr-period">计提期间（YYYYMM）</Label>
+                <Input
+                  id="fixed-asset-depr-period"
+                  value={confirmDeprPeriod ?? ''}
+                  onChange={e => setConfirmDeprPeriod(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="例如 202611"
+                  className="h-9"
+                />
+              </div>
+            </div>
+            <DialogFooter>
+              <Button variant="outline" onClick={() => setConfirmDeprPeriod(null)} disabled={deprPending}>取消</Button>
+              <Button
+                disabled={deprPending || !/^[1-9]\d{3}(0[1-9]|1[0-2])$/.test(confirmDeprPeriod ?? '')}
+                onClick={() => {
+                  const targetPeriod = confirmDeprPeriod
+                  setConfirmDeprPeriod(null)
+                  if (targetPeriod) runDepr(targetPeriod)
+                }}
+              >
+                {deprPending ? '计提中…' : '确认计提'}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
       )}
       {canManage && disposeTarget?.companyId === companyId && (
         <DisposeDialog

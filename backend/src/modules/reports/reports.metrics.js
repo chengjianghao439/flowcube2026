@@ -135,7 +135,7 @@ async function warehouseOps(scopeWarehouseIds = null) {
   const hourlyTrend = hourlyRows && Array.from({ length: 24 }, (_, h) => ({
     hour: `${String(h).padStart(2, '0')}:00`,
     count: Number(hourlyRows.find(r => r.hr === h)?.cnt ?? 0),
-  })).filter((_, h) => h >= 6 && h <= 22)
+  }))
 
   const summary = {
     shippedToday: count(todayShipped, 'shipped_count'),
@@ -459,7 +459,19 @@ async function avgCostReconciliation({ scopeWarehouseIds = null } = {}) {
   const list = all.slice(0, 200)
   const driftedCount = list.filter(r => r.drifted).length
   const totalDiffValue = Math.round(list.reduce((s, r) => s + r.diffValue, 0) * 100) / 100
-  return { ok: driftedCount === 0, driftedCount, totalDiffValue, totalRows: list.length, list, matchedRows: all.length, truncated: all.length > list.length }
+  const allDriftedCount = all.filter(r => r.drifted).length
+  const allDiffValue = Math.round(all.reduce((s, r) => s + r.diffValue, 0) * 100) / 100
+  return {
+    ok: allDriftedCount === 0,
+    driftedCount,
+    totalDiffValue,
+    allDriftedCount,
+    allDiffValue,
+    totalRows: list.length,
+    list,
+    matchedRows: all.length,
+    truncated: all.length > list.length,
+  }
 }
 
 /**

@@ -185,7 +185,11 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
     } finally { view.busy = false; if (mounted.current && activeView.current === view) setConfirming(false) }
   }, [capture, matches.length, networkStatus, pendingRecord, query, view])
   useEffect(() => {
-    if (!active || networkStatus !== 'online' || !pendingRecord || phase === 'submitting' || view.busy) return
+    if (networkStatus !== 'online') {
+      view.autoConfirmed = ''
+      return
+    }
+    if (!active || !pendingRecord || phase === 'submitting' || view.busy) return
     if (pendingRecord.unverifiedOwner) {
       if (lastUnverifiedQuery.current === pendingRecord.requestKey) return
       lastUnverifiedQuery.current = pendingRecord.requestKey

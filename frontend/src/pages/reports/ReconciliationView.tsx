@@ -86,6 +86,12 @@ export default function ReconciliationView({ type }: { type: StatementType }) {
   const effectiveTab = canViewPayments ? tab : 'records'
   // 查询条件统一收在弹窗里；不设默认日期，进来即全量（可在查询弹窗里自行按日期筛）
   const [query, setQuery] = useState<PaymentQueryValues>(EMPTY_PAYMENT_QUERY)
+  const [page, setPage] = useState(1)
+  const pageSize = 50
+  const applyQuery = (next: PaymentQueryValues | ((prev: PaymentQueryValues) => PaymentQueryValues)) => {
+    setPage(1)
+    setQuery(next)
+  }
   const [queryOpen, setQueryOpen] = useState(false)
   // 汇总对账 / 核销 tab 的动作按钮挪到本页 PageHeader（与「全部账款」tab 对齐），通过 ref 驱动面板
   const statementRef = useRef<StatementPanelHandle>(null)
@@ -113,15 +119,17 @@ export default function ReconciliationView({ type }: { type: StatementType }) {
   }
 
   const reconciliationQ = useVisibleQuery({
-    queryKey: ['reconciliation', type, query],
-    queryFn: () => getReconciliationApi({ ...exportParams, pageSize: 500 }),
+    queryKey: ['reconciliation', type, query, page, pageSize],
+    queryFn: () => getReconciliationApi({ ...exportParams, page, pageSize }),
     enabled: active && effectiveTab === 'records',
   })
 
   const { data, isLoading, isError, error, refetch } = reconciliationQ
+  const totalRecords = data?.pagination?.total ?? data?.list?.length ?? 0
+  const totalPages = Math.max(1, Math.ceil(totalRecords / pageSize))
   const hasDateRange = Boolean(query.startDate || query.endDate)
   const hasFilters = Object.values(query).some(Boolean)
-  const clearDates = () => setQuery(current => ({ ...current, startDate: '', endDate: '' }))
+  const clearDates = () => applyQuery(current => ({ ...current, startDate: '', endDate: '' }))
   // 必须 useMemo：`data?.list ?? []` 每次渲染都是新数组引用，下面 displayRows 的排序
   // 会因此每次重跑（列表页动辄几百行）
   const rows = useMemo(() => data?.list ?? [], [data])
@@ -243,7 +251,7 @@ export default function ReconciliationView({ type }: { type: StatementType }) {
             {effectiveTab === 'records' && (
               <>
                 <AppliedDateRange label="创建日期" startDate={query.startDate} endDate={query.endDate} onClear={clearDates} />
-                <PaymentQueryBar query={query} onChange={setQuery} labels={queryLabels} showDateChip={false} />
+                <PaymentQueryBar query={query} onChange={applyQuery} labels={queryLabels} showDateChip={false} />
               </>
             )}
           </div>
@@ -260,7 +268,7 @@ export default function ReconciliationView({ type }: { type: StatementType }) {
             open={queryOpen}
             initial={query}
             onClose={() => setQueryOpen(false)}
-            onApply={setQuery}
+            onApply={applyQuery}
             labels={queryLabels}
             partyType={type}
             statusOptions={copy.statusOptions}
@@ -281,17 +289,31 @@ export default function ReconciliationView({ type }: { type: StatementType }) {
           )}
 
           {!isError && (
-            <DataTable
-              columns={columns}
-              data={displayRows}
-              loading={isLoading}
-              onRowDoubleClick={(row) => openPath(row.sourcePath || row.receiptPath, row.orderNo)}
-              emptyState={hasFilters ? (
-                <EmptyState variant="no-result" title="没有符合条件的月结账款"
-                  description="可调整筛选条件后重新查询。"
-                  action={hasDateRange ? <Button variant="outline" size="sm" onClick={clearDates}>清除创建日期</Button> : undefined} />
-              ) : <EmptyState variant="no-data" title="暂无月结账款" description="当前可查看的范围内还没有月结账款。" />}
-            />
+            <>
+              <DataTable
+                columns={columns}
+                data={displayRows}
+                loading={isLoading}
+                onRowDoubleClick={(row) => openPath(row.sourcePath || row.receiptPath, row.orderNo)}
+                emptyState={hasFilters ? (
+                  <EmptyState variant="no-result" title="没有符合条件的月结账款"
+                    description="可调整筛选条件后重新查询。"
+                    action={hasDateRange ? <Button variant="outline" size="sm" onClick={clearDates}>清除创建日期</Button> : undefined} />
+                ) : <EmptyState variant="no-data" title="暂无月结账款" description="当前可查看的范围内还没有月结账款。" />}
+              />
+              {!isLoading && totalRecords > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-muted-foreground">
+                  <span>共 {totalRecords.toLocaleString()} 条</span>
+                  {totalPages > 1 && (
+                    <div className="flex items-center gap-2">
+                      <span>第 {page} / {totalPages} 页</span>
+                      <Button size="sm" variant="outline" className="h-7 px-2" disabled={page <= 1} onClick={() => setPage(p => Math.max(1, p - 1))}>上一页</Button>
+                      <Button size="sm" variant="outline" className="h-7 px-2" disabled={page >= totalPages} onClick={() => setPage(p => Math.min(totalPages, p + 1))}>下一页</Button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
           )}
         </div> },
       ]} />
