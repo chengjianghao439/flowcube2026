@@ -1,6 +1,7 @@
 'use strict'
 
 const reportsService = require('../reports/reports.service')
+const { normalizeExportDateTime } = require('../../utils/excelExport')
 const { buildDateStamp, buildExportPayload } = require('./export.format')
 
 /**
@@ -68,7 +69,7 @@ async function getProfitAnalysisExportPayload(query) {
     unit: r.unit,
     currentQty: Number(r.currentQty).toFixed(2),
     stockValue: round2(r.stockValue),
-    lastOutboundAt: r.lastOutboundAt ? String(r.lastOutboundAt).slice(0, 16) : '',
+    lastOutboundAt: normalizeExportDateTime(r.lastOutboundAt),
     outbound90d: Number(r.outbound90d).toFixed(2),
   }))
 

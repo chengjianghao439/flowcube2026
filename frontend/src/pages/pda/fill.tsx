@@ -49,6 +49,19 @@ export default function PdaFillPage({ active = true, onBack, onWorkStateChange }
     active,
     action: `plastic_box.fill.${box?.containerId ?? 'none'}`,
     label: '塑料盒放货',
+    retryExecutor: (record, key, config) => {
+      const body = record.metadata?.requestBody as { boxId?: number; sourceContainerId?: number; expectedSourceQty?: number } | undefined
+      if (!body?.boxId || !body.sourceContainerId || !body.expectedSourceQty) {
+        throw Error('原放货参数不完整，请只查询原结果')
+      }
+      return fillPlasticBoxApi(
+        body.boxId,
+        { sourceContainerId: body.sourceContainerId, expectedSourceQty: body.expectedSourceQty },
+        key,
+        'pda',
+        config,
+      )
+    },
     onConfirmed: (data, ctx) => {
       ok(
         ctx.recovered
@@ -189,6 +202,11 @@ export default function PdaFillPage({ active = true, onBack, onWorkStateChange }
           sourceContainerId: source.containerId,
           sourceBarcode: source.barcode,
           expectedSourceQty: source.remainingQty,
+          requestBody: {
+            boxId: box.containerId,
+            sourceContainerId: source.containerId,
+            expectedSourceQty: source.remainingQty,
+          },
         },
       )
       if (res.kind === 'pending') {
@@ -255,10 +273,15 @@ export default function PdaFillPage({ active = true, onBack, onWorkStateChange }
             {fillAction.phaseMessage || fillAction.lastErrorMessage
               || `${fillAction.pendingRecord?.label ?? '放货'}结果待确认，请核对原提交后再继续。`}
             {fillAction.pendingRecord && (
-              <div className="mt-2">
+              <div className="mt-2 flex flex-wrap gap-2">
                 <Button className="px-3" size="lg" variant="outline" onClick={() => { void fillAction.confirmPending() }} disabled={fillAction.confirming}>
                   {fillAction.confirming ? '核对中…' : '确认结果'}
                 </Button>
+                {fillAction.canRetry && (
+                  <Button className="px-3" size="lg" variant="outline" onClick={() => { void fillAction.retryPending() }} disabled={fillAction.confirming}>
+                    按原请求重试
+                  </Button>
+                )}
               </div>
             )}
           </div>

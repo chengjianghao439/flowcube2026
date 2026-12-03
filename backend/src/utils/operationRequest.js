@@ -295,10 +295,8 @@ async function getScopedOperationRequestStatus({ requestKey, action, userId, rec
   if (exact.status !== 'not_found') return exact
 
   // 请求方可能传**基础 action**（旧客户端：`transfer.scanIn`），也可能传**完整 scoped action**
-  // （新客户端：`transfer.scanIn.15`）。后者必须先把尾巴去掉才能在库里找到迁移前留下的
-  // 旧固定 action 行——否则「上一次提交到底成没成」在升级后会一律查不到，PDA 只能靠
-  // resolveServerState 兜底（CI 的 round2-transfer 用例正是守这一条，2026-09-18 修复）。
-  const scoped = /^(.*)\.([1-9]\d*)$/.exec(requestedAction)
+  // （点号 `transfer.scanIn.15` 或冒号 `sale.reserve:15`）。先剥离尾部的 `.id` / `:id` 再查兼容行。
+  const scoped = /^(.*)[.:]([1-9]\d*)$/.exec(requestedAction)
   const baseAction = scoped ? scoped[1] : requestedAction
   const requestedId = scoped ? Number(scoped[2]) : null
 
@@ -308,7 +306,11 @@ async function getScopedOperationRequestStatus({ requestKey, action, userId, rec
   // 不做这一步就会出现「问 A 单却回 B 单回执」——正是审计点名的错法。
   const matched = requestedId == null
     ? candidates
-    : candidates.filter(r => Number(r.resource_id) === requestedId)
+    : candidates.filter(r => {
+      if (r.resource_id != null && Number(r.resource_id) === requestedId) return true
+      const rowScoped = /^(.*)[.:]([1-9]\d*)$/.exec(String(r.action || ''))
+      return Boolean(rowScoped && rowScoped[1] === baseAction && Number(rowScoped[2]) === requestedId)
+    })
   // 同键对应多单时保持「待核实」，不任选一单（与迁移前 transfer 的语义一致）
   if (matched.length !== 1) return exact
   return getOperationRequestStatus({ requestKey, action: matched[0].action, userId, receiptContext })
@@ -320,9 +322,9 @@ async function findScopedOperationRequests({ requestKey, baseAction, userId }) {
   const uid = userId != null ? Number(userId) : null
   const [rows] = await pool.query(
     `SELECT action, resource_id FROM operation_requests
-     WHERE request_key = ? AND user_id <=> ? AND (action = ? OR action LIKE ?)
+     WHERE request_key = ? AND user_id <=> ? AND (action = ? OR action LIKE ? OR action LIKE ?)
      ORDER BY id LIMIT 2`,
-    [key, uid, baseAction, `${baseAction}.%`],
+    [key, uid, baseAction, `${baseAction}.%`, `${baseAction}:%`],
   )
   return rows
 }

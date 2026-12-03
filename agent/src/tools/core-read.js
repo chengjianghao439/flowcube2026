@@ -211,13 +211,13 @@ export function createCoreReadTools(registry) {
       domain: 'master',
       tier: 'core',
       riskTier: 'R0',
-      description: '查询基础档案与客户价目表：warehouses（仓库）、products（商品）、categories（商品分类）、customers（客户）、suppliers（供应商）、carriers（承运商）、finance_accounts（可用资金账户）、price_lists（价格表）、customer_price（查询指定客户对指定商品的实时报价）。',
+      description: '查询基础档案与客户价目表：warehouses（仓库）、products（商品）、categories（商品分类）、customers（客户）、suppliers（供应商）、carriers（承运商）、finance_accounts（可用资金账户）、expense_categories（费用报销类别）、price_lists（价格表）、customer_price（查询指定客户对指定商品的实时报价）。',
       parameters: {
         type: 'object',
         properties: {
           resource: {
             type: 'string',
-            enum: ['warehouses', 'products', 'categories', 'customers', 'suppliers', 'carriers', 'finance_accounts', 'price_lists', 'customer_price'],
+            enum: ['warehouses', 'products', 'categories', 'customers', 'suppliers', 'carriers', 'finance_accounts', 'expense_categories', 'price_lists', 'customer_price'],
           },
           keyword: { type: 'string', description: '可选搜索关键词' },
           customerId: { type: 'integer', description: 'customer_price 时必填' },
@@ -243,6 +243,7 @@ export function createCoreReadTools(registry) {
           suppliers: () => `/api/suppliers/?${qs({ keyword, page, pageSize })}`,
           carriers: () => `/api/carriers/?${qs({ keyword })}`,
           finance_accounts: () => `/api/finance/accounts/active`,
+          expense_categories: () => `/api/finance/expense-categories`,
           price_lists: () => `/api/price-lists/?${qs({ keyword })}`,
           customer_price: () => `/api/price-lists/customer-price?${qs({ customerId, productId })}`,
         };
@@ -294,13 +295,32 @@ export function createCoreReadTools(registry) {
             targetWhIds.map(wid => client.get(`/api/inventory/reservations?${qs({ productId, warehouseId: wid })}`)),
           );
           const reservations = [];
+          let reservedQty = 0;
+          let expectedQty = 0;
+          let atpQty = 0;
+          let hasAtpSummary = false;
           for (const r of resvSettled) {
             if (r.status === 'fulfilled') {
               const items = Array.isArray(r.value) ? r.value : (r.value?.list ?? []);
               reservations.push(...items);
+              const summary = r.value && !Array.isArray(r.value) ? r.value.summary : null;
+              if (summary && summary.reserved != null) {
+                reservedQty += Number(summary.reserved || 0);
+                if (summary.expected != null) expectedQty += Number(summary.expected || 0);
+                if (summary.atp != null) {
+                  atpQty += Number(summary.atp || 0);
+                  hasAtpSummary = true;
+                }
+              } else {
+                reservedQty += items.reduce(
+                  (s, item) => s + Number(item.reservationQuantity ?? item.quantity ?? item.reservedQty ?? 0),
+                  0,
+                );
+              }
             }
           }
-          const reservedQty = reservations.reduce((s, r) => s + Number(r.quantity ?? r.reservedQty ?? 0), 0);
+          reservedQty = Number(reservedQty.toFixed(2));
+          expectedQty = Number(expectedQty.toFixed(2));
           return {
             action,
             productId: data?.productId ?? productId,
@@ -310,6 +330,7 @@ export function createCoreReadTools(registry) {
             onHand,
             reservedQty,
             available: Math.max(0, Number((onHand - reservedQty).toFixed(2))),
+            ...(hasAtpSummary ? { expectedQty, atp: Math.max(0, Number(atpQty.toFixed(2))) } : {}),
             basis: 'ACTIVE容器实存合计；列表可用=max(0, 现存-预占)',
             containers: containers.slice(0, 50),
             reservations: reservations.slice(0, 30),
@@ -326,9 +347,13 @@ export function createCoreReadTools(registry) {
           return { action, containers: list, total: Number(data?.total ?? list.length), asOf: new Date().toISOString() };
         }
         if (action === 'reservations') {
+          if (!productId || !warehouseId) {
+            throw Object.assign(new Error('reservations 查询必须同时提供 productId 与 warehouseId'), { status: 400 });
+          }
           const data = await client.get(`/api/inventory/reservations?${qs({ productId, warehouseId })}`);
           const list = Array.isArray(data) ? data : (data?.list ?? []);
-          return { action, reservations: list, asOf: new Date().toISOString() };
+          const summary = data && !Array.isArray(data) ? (data.summary ?? null) : null;
+          return { action, summary, reservations: list, asOf: new Date().toISOString() };
         }
         if (action === 'replenishment') {
           if (!hasPerm(actor, 'report.view')) {
@@ -532,6 +557,7 @@ export function createCoreReadTools(registry) {
           },
           partyType: { type: 'string', enum: ['customer', 'supplier'], description: 'customer=客户应收(type=2), supplier=供应商应付(type=1)' },
           partyId: { type: 'integer' },
+          partyName: { type: 'string', description: 'statement_candidates 可传往来方名称（缺省时若提供 partyId+partyType 会自动查询）' },
           keyword: { type: 'string' },
           status: { type: 'string' },
           companyId: { type: 'integer', description: '可选账套 ID（跨期补录查询默认采用当前选中账套）' },
@@ -544,13 +570,13 @@ export function createCoreReadTools(registry) {
         required: ['action'],
       },
       async run(client, args = {}, actor) {
-        const { action, partyType, partyId, keyword, status, startDate, endDate, topLimit = 10, page = 1 } = args;
+        const { action, partyType, partyId, partyName, keyword, status, startDate, endDate, topLimit = 10, page = 1 } = args;
         const pageSize = clampPageSize(args.pageSize, 30, 100);
         const typeNum = partyType === 'supplier' ? 1 : (partyType === 'customer' ? 2 : undefined);
         assertToolActionAuthorized(actor, 'finance.query', { action });
         if (action === 'party_ledger') {
           if (!typeNum || !partyId) throw new Error('party_ledger 必须提供 partyType 与 partyId');
-          const data = await client.get(`/api/payments/party-ledger?${qs({ type: typeNum, partyId, page, pageSize })}`);
+          const data = await client.get(`/api/payments/party-ledger?${qs({ type: typeNum, partyId, startDate, endDate, page, pageSize })}`);
           return { action, partyType, partyId, data, asOf: new Date().toISOString() };
         }
         if (action === 'unsettled_payments') {
@@ -562,7 +588,7 @@ export function createCoreReadTools(registry) {
           return { action, data, asOf: new Date().toISOString() };
         }
         if (action === 'receipts') {
-          const data = await client.get(`/api/payments/receipts?${qs({ type: typeNum, partyId, keyword, startDate, endDate, page, pageSize })}`);
+          const data = await client.get(`/api/payments/receipts?${qs({ type: typeNum, partyId, partyName, keyword, startDate, endDate, page, pageSize })}`);
           return { action, data, asOf: new Date().toISOString() };
         }
         if (action === 'statements') {
@@ -570,7 +596,16 @@ export function createCoreReadTools(registry) {
           return { action, data, asOf: new Date().toISOString() };
         }
         if (action === 'statement_candidates') {
-          const data = await client.get(`/api/payments/statements/candidates?${qs({ type: typeNum, partyId, keyword })}`);
+          let resolvedPartyName = String(partyName || keyword || '').trim();
+          if (!resolvedPartyName && partyId && typeNum) {
+            const masterPath = typeNum === 1 ? `/api/suppliers/${Number(partyId)}` : `/api/customers/${Number(partyId)}`;
+            const masterDoc = await client.get(masterPath).catch(() => null);
+            resolvedPartyName = String(masterDoc?.name || '').trim();
+          }
+          if (!resolvedPartyName) {
+            throw Object.assign(new Error('statement_candidates 必须提供 partyName（或 partyType + partyId）'), { status: 400 });
+          }
+          const data = await client.get(`/api/payments/statements/candidates?${qs({ type: typeNum ?? 2, partyId, partyName: resolvedPartyName, startDate, endDate })}`);
           return { action, data, asOf: new Date().toISOString() };
         }
         if (action === 'aging') {
@@ -701,16 +736,22 @@ export function createCoreReadTools(registry) {
         type: 'object',
         properties: {
           action: { type: 'string', enum: ['pending', 'biz_status'] },
-          bizType: { type: 'string', description: 'biz_status 时必填，如 purchase_order / refund_order / inventory_disposal / sale_credit_override / price_change' },
+          bizType: {
+            type: 'string',
+            enum: ['sale_credit_override', 'expense_claim', 'purchase_order', 'inventory_disposal', 'product_price'],
+            description: 'biz_status 时必填',
+          },
           bizId: { type: 'integer', description: 'biz_status 时必填' },
         },
         required: ['action'],
       },
-      async run(client, { action, bizType, bizId } = {}) {
+      async run(client, { action, bizType, bizId } = {}, actor) {
         if (action === 'pending') {
+          assertToolActionAuthorized(actor, 'approvals.query', { action });
           return { action, data: await client.get('/api/approvals/pending'), asOf: new Date().toISOString() };
         }
         if (!bizType || !bizId) throw new Error('biz_status 需要 bizType 与 bizId');
+        assertToolActionAuthorized(actor, 'approvals.query', { action, bizType });
         return { action, data: await client.get(`/api/approvals/biz/${encodeURIComponent(bizType)}/${Number(bizId)}`), asOf: new Date().toISOString() };
       },
     },
@@ -794,7 +835,8 @@ export function createCoreReadTools(registry) {
         },
         required: ['orderType', 'items'],
       },
-      async run(client, args = {}) {
+      async run(client, args = {}, actor) {
+        assertToolActionAuthorized(actor, 'order.habit_check', { orderType: args.orderType });
         const partyId = args.partyId ?? (args.orderType === 'purchase' ? args.supplierId : args.customerId);
         const carrier = args.carrier ?? args.carrierName;
         return client.post('/api/assistant/order-check', {
@@ -817,7 +859,8 @@ export function createCoreReadTools(registry) {
       parameters: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['list_memories', 'save_memory', 'list_entity_notes', 'save_entity_note'] },
+          action: { type: 'string', enum: ['list_memories', 'save_memory', 'delete_memory', 'list_entity_notes', 'save_entity_note'] },
+          memoryId: { type: 'integer', description: 'delete_memory 时必填（先通过 list_memories 查出 id）' },
           category: { type: 'string', description: '记忆分类（default_warehouse/customer_alias/product_alias/output_style/workflow_habit）或备注分类' },
           memoryKey: { type: 'string', description: 'save_memory 唯一键，如 default_warehouse 或 alias:大客户A' },
           content: { type: 'string', description: '要记住的内容' },
@@ -838,6 +881,11 @@ export function createCoreReadTools(registry) {
             structuredValue: args.structuredValue ?? null,
             source: 'explicit',
           });
+        }
+        if (action === 'delete_memory') {
+          const mid = Number(args.memoryId);
+          if (!Number.isInteger(mid) || mid <= 0) throw Object.assign(new Error('delete_memory 必须提供有效的 memoryId'), { status: 400 });
+          return client.delete(`/api/assistant/memories/${mid}`);
         }
         if (action === 'list_entity_notes') {
           return client.get(`/api/assistant/entity-notes?${qs({ entityType: args.entityType, entityId: args.entityId })}`);

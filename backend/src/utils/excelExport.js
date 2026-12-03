@@ -36,6 +36,49 @@ function wrappedTextHeight(value, width) {
 }
 
 /**
+ * 防护 Excel/WPS 公式注入（CSV/Excel Injection）：
+ * 仅对以 =/+/-/@/\t/\r 开头的文本前置单引号，保留合法纯负数字符串与占位符 '-' / '—'。
+ */
+function sanitizeExcelCellValue(val) {
+  if (typeof val !== 'string' || !val) return val
+  if (val === '-' || val === '—') return val
+  if (/^-?\d+(?:\.\d+)?$/.test(val)) return val
+  if (/^[=+\-@\t\r]/.test(val)) return `'${val}`
+  return val
+}
+
+/**
+ * 统一规范化导出时间值，避免把 mysql2 返回的 JS Date 对象直接 String(d).slice(0, 16)
+ * 截成 "Thu Dec 03 2026 " 英文乱码：
+ * - 合法 Date 直接透传，交由 fillSheet 转为北京时间可排序 Excel 日期单元格；
+ * - ISO 字符串解析为 Date；
+ * - 已格式化的本地日期字符串安全截取到分钟/秒。
+ */
+function normalizeExportDateTime(val, { withSeconds = false } = {}) {
+  if (val == null || val === '') return ''
+  if (val instanceof Date) {
+    return Number.isNaN(val.getTime()) ? '' : val
+  }
+  const s = String(val).trim()
+  if (!s) return ''
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(s)) {
+    const parsed = new Date(s)
+    if (!Number.isNaN(parsed.getTime())) return parsed
+  }
+  return s.slice(0, withSeconds ? 19 : 16)
+}
+
+function sanitizeRowForExcel(row) {
+  if (!row || typeof row !== 'object') return row
+  if (Array.isArray(row)) return row.map(sanitizeExcelCellValue)
+  const out = {}
+  for (const [k, v] of Object.entries(row)) {
+    out[k] = sanitizeExcelCellValue(v)
+  }
+  return out
+}
+
+/**
  * 单 sheet 渲染（表头 + 斑马纹 + 细边框），多 sheet 导出复用同一份样式。
  * @param {number} startRow - 表头所在行（1 起）；startRow>1 时其上方的行留给汇总块
  */
@@ -58,7 +101,7 @@ function fillSheet(ws, columns, data, startRow = 1) {
   headerRow.height = 24
 
   data.forEach((row, i) => {
-    ws.addRow(row)
+    ws.addRow(sanitizeRowForExcel(row))
     const r = ws.getRow(startRow + 1 + i)
     r.eachCell((cell, columnNumber) => {
       cell.border = { bottom: { style: 'hair', color: { argb: 'FFDDDDDD' } } }
@@ -113,10 +156,10 @@ async function exportMultiSheetXlsx(res, filename, sheets) {
       summary.forEach(([label, value], i) => {
         const r = i + 1
         const labelCell = ws.getCell(`A${r}`)
-        labelCell.value = label
+        labelCell.value = sanitizeExcelCellValue(label)
         labelCell.font = { bold: true }
         const valueCell = ws.getCell(`B${r}`)
-        valueCell.value = value
+        valueCell.value = sanitizeExcelCellValue(value)
         valueCell.font = { bold: true }
         ws.getRow(r).height = 20
       })
@@ -164,8 +207,8 @@ async function exportStatementXlsx(res, meta, items) {
     const r = 2 + i
     ws.mergeCells(`A${r}:D${r}`)
     ws.mergeCells(`E${r}:G${r}`)
-    ws.getCell(`A${r}`).value = pair[0]
-    ws.getCell(`E${r}`).value = pair[1]
+    ws.getCell(`A${r}`).value = sanitizeExcelCellValue(pair[0])
+    ws.getCell(`E${r}`).value = sanitizeExcelCellValue(pair[1])
     ws.getRow(r).height = 20
     ;['A', 'E'].forEach(c => { ws.getCell(`${c}${r}`).alignment = { vertical: 'middle' } })
     if (i === 0) {
@@ -199,7 +242,7 @@ async function exportStatementXlsx(res, meta, items) {
     ]
     values.forEach((v, ci) => {
       const cell = ws.getCell(`${COLS[ci]}${r}`)
-      cell.value = v
+      cell.value = sanitizeExcelCellValue(v)
       cell.border = { top: { style: 'hair' }, bottom: { style: 'hair' }, left: { style: 'thin' }, right: { style: 'thin' } }
       if (ci >= 4) { cell.numFmt = '#,##0.00'; cell.alignment = { horizontal: 'right' } }
       else if (ci === 0) cell.alignment = { horizontal: 'center' }
@@ -229,7 +272,7 @@ async function exportStatementXlsx(res, meta, items) {
   let r = totalRow + 2
   if (meta.remark) {
     ws.mergeCells(`A${r}:G${r}`)
-    ws.getCell(`A${r}`).value = `备注：${meta.remark}`
+    ws.getCell(`A${r}`).value = sanitizeExcelCellValue(`备注：${meta.remark}`)
     r += 1
   }
   ws.mergeCells(`A${r}:G${r}`)
@@ -251,4 +294,11 @@ async function exportStatementXlsx(res, meta, items) {
   res.end()
 }
 
-module.exports = { exportXlsx, exportStatementXlsx, exportMultiSheetXlsx, ymd }
+module.exports = {
+  exportXlsx,
+  exportStatementXlsx,
+  exportMultiSheetXlsx,
+  ymd,
+  sanitizeExcelCellValue,
+  normalizeExportDateTime,
+}

@@ -170,13 +170,22 @@ export function buildModelMessages({ systemPrompt, persistedMessages = [], summa
           const expectedSet = new Set(expectedIds);
           const matched = new Map();
           let j = i + 1;
-          while (j < active.length && active[j].role === 'tool') {
-            const tm = active[j];
-            const tid = tm.toolCallId || '';
-            if (expectedSet.has(tid) && !matched.has(tid)) {
-              matched.set(tid, { msg: tm, idx: j });
+          while (j < active.length) {
+            const cur = active[j];
+            if (cur.role === 'tool') {
+              const tid = cur.toolCallId || '';
+              if (expectedSet.has(tid) && !matched.has(tid)) {
+                matched.set(tid, { msg: cur, idx: j });
+              }
+              j += 1;
+              continue;
             }
-            j += 1;
+            // R2 提案挂起期间插入的纯 UI 引导消息（proposalGuide）不应阻断紧随其后的真实 tool 回执
+            if (cur.role === 'assistant' && cur.metadata?.proposalGuide && !cur.toolCalls?.length) {
+              j += 1;
+              continue;
+            }
+            break;
           }
           for (const tid of expectedIds) {
             const hit = matched.get(tid);

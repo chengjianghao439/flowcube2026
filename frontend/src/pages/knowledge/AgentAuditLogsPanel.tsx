@@ -29,6 +29,7 @@ const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
   ok: { label: '成功', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
   proposed: { label: '生成确认卡', cls: 'bg-blue-50 text-blue-700 border-blue-200' },
   recovered: { label: '结果恢复', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+  rejected: { label: '已取消', cls: 'bg-slate-100 text-slate-700 border-slate-200' },
   denied: { label: '权限拦截', cls: 'bg-amber-50 text-amber-800 border-amber-200' },
   error: { label: '报错', cls: 'bg-rose-50 text-rose-700 border-rose-200' },
 }
@@ -59,7 +60,7 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
   })
 
   const feedbackQuery = useQuery({
-    queryKey: ['assistant', 'feedback-queue', 'pending-down'],
+    queryKey: ['knowledge', 'feedback-queue', 'pending-down'],
     queryFn: () => listFeedbackQueueApi({ status: 'pending', rating: 'down', limit: 8 }),
     enabled,
   })
@@ -69,7 +70,10 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
       reviewFeedbackApi(id, { action, lessonContent }),
     onSuccess: (_data, vars) => {
       toast.success(vars.action === 'adopt_global' ? '已沉淀为全局业务经验提示' : '已忽略该条反馈')
-      void queryClient.invalidateQueries({ queryKey: ['assistant', 'feedback-queue'] })
+      void queryClient.invalidateQueries({ queryKey: ['knowledge', 'feedback-queue'] })
+      if (vars.action === 'adopt_global') {
+        void queryClient.invalidateQueries({ queryKey: ['knowledge', 'global-experiences'] })
+      }
     },
     onError: (err: Error) => {
       toast.error(err.message || '操作失败')
@@ -230,7 +234,8 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
                     size="sm"
                     variant="default"
                     className="h-7 text-[11px]"
-                    disabled={reviewMutation.isPending}
+                    disabled={reviewMutation.isPending || !fb.correctionNote?.trim()}
+                    title={!fb.correctionNote?.trim() ? '该反馈未填写纠偏说明，请到「反馈与经验」页补充后再采纳' : undefined}
                     onClick={() => reviewMutation.mutate({
                       id: fb.id,
                       action: 'adopt_global',
@@ -272,6 +277,7 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
             <SelectItem value="all">全部状态</SelectItem>
             <SelectItem value="ok">成功</SelectItem>
             <SelectItem value="proposed">生成确认卡</SelectItem>
+            <SelectItem value="rejected">已取消</SelectItem>
             <SelectItem value="denied">权限拦截</SelectItem>
             <SelectItem value="error">报错</SelectItem>
             <SelectItem value="recovered">结果恢复</SelectItem>

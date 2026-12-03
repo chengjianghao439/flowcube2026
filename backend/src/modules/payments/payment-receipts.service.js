@@ -743,7 +743,7 @@ async function settle(receiptId, { allocations = [], expectedAllocation }, opera
 
 async function findAll({
   page = 1, pageSize = 20, type = '', status = '', keyword = '',
-  receiptNo = '', partyName = '',
+  receiptNo = '', partyId = '', partyName = '',
   startDate = '', endDate = '', minAmount = '', maxAmount = '',
 } = {}) {
   const { page: p, pageSize: ps, offset } = normalizePagination({ page, pageSize })
@@ -752,6 +752,8 @@ async function findAll({
   const params = []
   if (type) { conds.push('r.type=?'); params.push(Number(type)) }
   if (status) { conds.push('r.status=?'); params.push(Number(status)) }
+  const pid = Number(partyId)
+  if (Number.isInteger(pid) && pid > 0) { conds.push('r.party_id=?'); params.push(pid) }
   const kw = String(keyword || '').trim()
   if (kw) { conds.push('(r.receipt_no LIKE ? OR r.party_name LIKE ?)'); params.push(`%${kw}%`, `%${kw}%`) }
   const no = String(receiptNo || '').trim()

@@ -38,7 +38,7 @@ const fmt = r => ({
  *
  * @returns {Promise<object|null>} 命中容器则返回解析结果；未命中容器返回 null（交回商品码路径）
  */
-async function resolvePickCode(code, scopeWarehouseIds = null) {
+async function resolvePickCode(code, scopeWarehouseIds = null, handoffTaskId = null) {
   const [[c]] = await pool.query(
     `SELECT id, barcode, container_type, product_id, locked_by_task_id, warehouse_id
      FROM inventory_containers WHERE barcode = ? AND deleted_at IS NULL`,
@@ -90,6 +90,9 @@ async function resolvePickCode(code, scopeWarehouseIds = null) {
     throw new AppError('取货码上的商品与该任务明细不一致，无法分拣', 409, 'PICK_CODE_PRODUCT_MISMATCH')
   }
   assertInScope(scopeWarehouseIds, row.warehouse_id, '仓库任务')
+  if (handoffTaskId !== null && Number(row.task_id) !== Number(handoffTaskId)) {
+    throw new AppError(`该取货码属于任务 ${row.task_no}，不是当前交接任务，请核对后再扫`, 409, 'PICK_CODE_TASK_MISMATCH')
+  }
   if (row.cancel_requested_at) {
     throw new AppError('该取货码所属任务正在拣货退回中，不可继续分拣', 409, 'PICK_CODE_TASK_CANCELLING')
   }
@@ -98,6 +101,13 @@ async function resolvePickCode(code, scopeWarehouseIds = null) {
   }
   if (![WT_STATUS.PICKING, WT_STATUS.SORTING].includes(Number(row.status))) {
     throw new AppError('该取货码所属任务不在分拣阶段（仅拣货中/待分拣可扫取货码）', 409, 'PICK_CODE_TASK_NOT_SORTING')
+  }
+  const [sortedDup] = await pool.query(
+    'SELECT 1 FROM sorting_bin_items WHERE task_id = ? AND container_id = ? LIMIT 1',
+    [row.task_id, c.id],
+  )
+  if (sortedDup.length) {
+    throw new AppError(`取货码 ${c.barcode} 已经分拣过，请勿重复扫描`, 409, 'PICK_CODE_ALREADY_SORTED')
   }
 
   const [[{ itemCount }]] = await pool.query(
@@ -131,22 +141,25 @@ async function resolvePickCode(code, scopeWarehouseIds = null) {
  */
 async function scanProduct(code, scopeWarehouseIds = null, handoffTaskId = null) {
   // 取货码优先且**互斥**：命中容器就不会再走下面的商品码匹配
-  const pickHit = await resolvePickCode(code, scopeWarehouseIds)
+  const pickHit = await resolvePickCode(code, scopeWarehouseIds, handoffTaskId)
   if (pickHit) return pickHit
   const scope = scopeFilter(scopeWarehouseIds, 'wt.warehouse_id')
   const taskSql = handoffTaskId === null ? '' : ' AND wt.id = ?'
   const taskParams = handoffTaskId === null ? [] : [handoffTaskId]
-  // 1. 在备货中（status=2）任务的明细里找匹配商品
-  // 不限制 picked_qty，分拣操作面向整个任务，只要商品属于备货中任务即可
+  // 1. 仅在待分拣（status=3）、未取消/未改单挂起、已配格且该明细尚未分拣完的任务里查找，
+  //    避免早期已分完或改单冻结的任务永久遮蔽后续正常待分拣任务。
   const [items] = await pool.query(
     `SELECT wti.*, wt.task_no, wt.customer_name, wt.warehouse_id,
             wt.sorting_bin_id, wt.sorting_bin_code,
             wt.id AS task_id
      FROM warehouse_task_items wti
      JOIN warehouse_tasks wt ON wt.id = wti.task_id
-     WHERE wt.status IN (${WT_STATUS.PICKING},${WT_STATUS.SORTING})
+     WHERE wt.status = ${WT_STATUS.SORTING}
        AND wt.deleted_at IS NULL
        AND wt.cancel_requested_at IS NULL
+       AND wt.adjustment_requested_at IS NULL
+       AND wt.sorting_bin_id IS NOT NULL
+       AND COALESCE(wti.sorted_qty, 0) < IF(COALESCE(wti.picked_qty, 0) > 0, wti.picked_qty, wti.required_qty)
        AND wti.product_code = ?${scope.sql}${taskSql}
      ORDER BY wt.created_at ASC
      LIMIT 10`,
@@ -161,42 +174,62 @@ async function scanProduct(code, scopeWarehouseIds = null, handoffTaskId = null)
               wt.id AS task_id
        FROM warehouse_task_items wti
        JOIN warehouse_tasks wt ON wt.id = wti.task_id
-       WHERE wt.status IN (${WT_STATUS.PICKING},${WT_STATUS.SORTING})
+       WHERE wt.status = ${WT_STATUS.SORTING}
          AND wt.deleted_at IS NULL
          AND wt.cancel_requested_at IS NULL
+         AND wt.adjustment_requested_at IS NULL
+         AND wt.sorting_bin_id IS NOT NULL
+         AND COALESCE(wti.sorted_qty, 0) < IF(COALESCE(wti.picked_qty, 0) > 0, wti.picked_qty, wti.required_qty)
          AND (wti.product_code LIKE ? OR wti.product_name LIKE ?)${scope.sql}${taskSql}
        ORDER BY wt.created_at ASC
-       LIMIT 5`,
+       LIMIT 10`,
       [`%${code}%`, `%${code}%`, ...scope.params, ...taskParams],
     )
     if (!fuzzy.length) return null
     items.push(...fuzzy)
   }
 
-  // 取第一条匹配结果
-  const item = items[0]
+  // 一次批量查出所有候选任务的盒取货份额（零 N+1），优先命中仍有商品码可分拣份额的任务；
+  // 若全部被盒取货标签占满，则保留首条返回 sortableQty=0 以提示改扫取货码。
+  const candidateTaskIds = [...new Set(items.map(c => Number(c.task_id)).filter(n => Number.isFinite(n) && n > 0))]
+  const labelTotalMap = new Map()
+  if (candidateTaskIds.length) {
+    const [labelRows] = await pool.query(
+      `SELECT sl.task_id, wti.product_id, COALESCE(SUM(sl.qty), 0) AS labelTotal
+       FROM scan_logs sl
+       JOIN warehouse_task_items wti ON wti.id = sl.item_id AND wti.task_id = sl.task_id
+       WHERE sl.task_id IN (?)
+         AND COALESCE(sl.scan_purpose, 1) = 1
+         AND sl.source_container_id IS NOT NULL
+       GROUP BY sl.task_id, wti.product_id`,
+      [candidateTaskIds],
+    )
+    for (const r of labelRows) {
+      if (r.task_id != null && r.product_id != null) {
+        labelTotalMap.set(`${Number(r.task_id)}:${Number(r.product_id)}`, Number(r.labelTotal || 0))
+      }
+    }
+  }
+
+  let chosen = null
+  let fallback = null
+  for (const candidate of items) {
+    const pickedQty = Number(candidate.picked_qty)
+    const labelTotalQty = labelTotalMap.get(`${Number(candidate.task_id)}:${Number(candidate.product_id)}`) ?? 0
+    const sortableQty = Math.max(0, pickedQty - labelTotalQty)
+    if (!fallback) fallback = { item: candidate, labelTotalQty, sortableQty }
+    if (sortableQty > 0) {
+      chosen = { item: candidate, labelTotalQty, sortableQty }
+      break
+    }
+  }
+  const { item, labelTotalQty, sortableQty } = chosen || fallback
 
   // 查询该任务的总商品种数
   const [[{ itemCount }]] = await pool.query(
     'SELECT COUNT(*) AS itemCount FROM warehouse_task_items WHERE task_id=?',
     [item.task_id],
   )
-
-  // A —— 该明细**全部有效盒取货量**（含尚未扫标签分拣的那部分），口径同 warehouse-tasks.sort.js。
-  // 旧商品码路径可选份额的上限依据是 **A**，不是「已确认标签量 C」：标签份额在拣货那一刻
-  // 就已归属，未扫任何标签时旧码也只能报 picked - A（否则会把标签份额静默标掉）。
-  // 无盒取货时 A=0 ⇒ sortableQty === pickedQty，与既有行为完全一致。
-  const [[{ labelTotal }]] = await pool.query(
-    `SELECT COALESCE(SUM(sl.qty), 0) AS labelTotal
-     FROM scan_logs sl
-     JOIN warehouse_task_items wti ON wti.id = sl.item_id AND wti.task_id = sl.task_id
-     WHERE sl.task_id = ? AND wti.product_id = ?
-       AND COALESCE(sl.scan_purpose, 1) = 1
-       AND sl.source_container_id IS NOT NULL`,
-    [item.task_id, item.product_id],
-  )
-  const pickedQty = Number(item.picked_qty)
-  const labelTotalQty = Number(labelTotal)
 
   return {
     productCode:    item.product_code,
@@ -214,7 +247,7 @@ async function scanProduct(code, scopeWarehouseIds = null, handoffTaskId = null)
     taskItemCount:  Number(itemCount),
     // ── 商品码路径的可报份额（被盒取货标签占走的部分之外）──
     labelTotalQty,
-    sortableQty:    Math.max(0, pickedQty - labelTotalQty),
+    sortableQty,
   }
 }
 
@@ -343,8 +376,9 @@ async function remove(id, scopeWarehouseIds = null) {
   const [[bin]] = await pool.query('SELECT * FROM sorting_bins WHERE id=?', [id])
   if (!bin) throw new AppError('分拣格不存在', 404)
   assertInScope(scopeWarehouseIds, bin.warehouse_id, '分拣格')
-  if (bin.status === 2) throw new AppError('占用中的分拣格不能删除', 400)
-  await pool.query('DELETE FROM sorting_bins WHERE id=?', [id])
+  if (bin.status === 2 || bin.current_task_id != null) throw new AppError('占用中的分拣格不能删除', 400)
+  const [res] = await pool.query('DELETE FROM sorting_bins WHERE id=? AND status=1 AND current_task_id IS NULL', [id])
+  if (!res.affectedRows) throw new AppError('占用中的分拣格不能删除', 409)
 }
 
 /**

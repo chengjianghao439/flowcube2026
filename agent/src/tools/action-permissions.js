@@ -30,6 +30,7 @@ export const MASTER_RESOURCE_PERMS = {
   suppliers: 'supplier.view',
   carriers: 'carrier.view',
   finance_accounts: 'finance.account.view',
+  expense_categories: 'finance.expense.view',
   price_lists: 'price.list.view',
   customer_price: 'price.list.view',
 };

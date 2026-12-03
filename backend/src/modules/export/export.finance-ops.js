@@ -1,6 +1,7 @@
 'use strict'
 
 const { collectExportRows } = require('../../utils/exportRows')
+const { normalizeExportDateTime } = require('../../utils/excelExport')
 const { beijingTodayYmd } = require('../../utils/backendTime')
 const fixedAssetsService = require('../fixed-assets/fixed-assets.service')
 const expenseClaimsService = require('../finance/expense-claims.service')
@@ -78,15 +79,15 @@ async function getExpenseClaimsExportPayload(query = {}) {
     total_amount: c.totalAmount != null ? c.totalAmount : '',
     status_name: c.statusName,
     item_count: c.itemCount ?? '',
-    submitted_at: c.submittedAt ? String(c.submittedAt).slice(0, 16) : '',
+    submitted_at: normalizeExportDateTime(c.submittedAt),
     approved_by_name: c.approvedByName || '—',
-    approved_at: c.approvedAt ? String(c.approvedAt).slice(0, 16) : '',
+    approved_at: normalizeExportDateTime(c.approvedAt),
     reject_reason: c.rejectReason || '',
     paid_account_name: c.paidAccountName || '—',
-    paid_at: c.paidAt ? String(c.paidAt).slice(0, 16) : '',
+    paid_at: normalizeExportDateTime(c.paidAt),
     paid_by_name: c.paidByName || '—',
     remark: c.remark || '',
-    created_at: c.createdAt ? String(c.createdAt).slice(0, 16) : '',
+    created_at: normalizeExportDateTime(c.createdAt),
   }))
   return buildExportPayload({
     filenamePrefix: '费用报销列表',
@@ -156,7 +157,7 @@ async function getAccountingPeriodsExportPayload(query = {}) {
       : p.closingStatus === 'stale' ? '待结转'
       : p.closingStatus === 'missing' ? '未生成' : p.closingStatus === 'not_required' ? '无需结转' : '—',
     closed_by_name: p.closedByName || '—',
-    closed_at: p.closedAt ? String(p.closedAt).slice(0, 16) : '',
+    closed_at: normalizeExportDateTime(p.closedAt),
   }))
   return buildExportPayload({
     filenamePrefix: '会计期间列表',
