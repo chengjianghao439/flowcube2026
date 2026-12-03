@@ -1,3 +1,4 @@
+const crypto = require('crypto')
 const { assertTaskShipmentQuantity } = require('../sale/sale.shipping-quantity')
 const { assertQtyScale } = require('../../utils/qtyPrecision')
 const { roundQty } = require('../../utils/unitConversion')
@@ -121,9 +122,11 @@ async function createPackage(taskId, remark = null, scopeWarehouseIds = null, pd
       throw new AppError('仅「待打包」任务可创建装箱', 400)
     }
 
+    // 使用每请求唯一临时占位条码，避免并发建箱在 uk_barcode('TMP') 上全局串行争锁
+    const tmpBarcode = `T${crypto.randomBytes(8).toString('hex')}`
     const [result] = await conn.query(
       'INSERT INTO packages (barcode, warehouse_task_id, remark) VALUES (?, ?, ?)',
-      ['TMP', taskId, remark],
+      [tmpBarcode, taskId, remark],
     )
     const newId  = result.insertId
     const barcode = `L${String(newId).padStart(6, '0')}`
@@ -645,18 +648,26 @@ async function voidPackage(packageId, { requestKey, userId, scopeWarehouseIds = 
 // 该商品的 packedUnits 统计口径本就是 `WHERE package.status != 3` 实时 SUM，作废后自动归零，
 // 调用方（warehouse-tasks.adjust.js）负责后续把因此腾出的数量纳入分层处理。
 async function voidCompletedPackage(conn, packageId, { operator, reason = '改单调整' } = {}) {
+  // 统一锁序：始终先锁 warehouse_tasks、再锁 packages，与本模块其余写路径保持一致，避免 AB-BA 死锁
+  const [[pkgRef]] = await conn.query(
+    'SELECT warehouse_task_id FROM packages WHERE id=?',
+    [packageId],
+  )
+  if (!pkgRef) throw new AppError('箱子不存在', 404)
+
+  const [[task]] = await conn.query(
+    'SELECT id, status FROM warehouse_tasks WHERE id=? AND deleted_at IS NULL FOR UPDATE',
+    [pkgRef.warehouse_task_id],
+  )
+  if (!task) throw new AppError('任务不存在', 404)
+
   const [[pkg]] = await conn.query(
     'SELECT id, status, warehouse_task_id, barcode FROM packages WHERE id=? FOR UPDATE',
     [packageId],
   )
   if (!pkg) throw new AppError('箱子不存在', 404)
+  if (Number(pkg.warehouse_task_id) !== Number(task.id)) throw new AppError('箱子归属任务已变化', 409)
   if (Number(pkg.status) === 3) throw new AppError('该箱已作废，无需重复操作', 400)
-
-  const [[task]] = await conn.query(
-    'SELECT id, status FROM warehouse_tasks WHERE id=? AND deleted_at IS NULL FOR UPDATE',
-    [pkg.warehouse_task_id],
-  )
-  if (!task) throw new AppError('任务不存在', 404)
 
   const [items] = await conn.query(
     'SELECT product_id, product_code, product_name, unit, qty FROM package_items WHERE package_id=?',

@@ -238,7 +238,7 @@ export function createCoreReadTools(registry) {
         const endpointMap = {
           warehouses: () => `/api/warehouses/?${qs({ keyword, page, pageSize })}`,
           products: () => `/api/products/?${qs({ keyword, categoryId, page, pageSize })}`,
-          categories: () => `/api/categories/`,
+          categories: () => `/api/categories/flat`,
           customers: () => `/api/customers/?${qs({ keyword, page, pageSize })}`,
           suppliers: () => `/api/suppliers/?${qs({ keyword, page, pageSize })}`,
           carriers: () => `/api/carriers/?${qs({ keyword })}`,
@@ -496,7 +496,9 @@ export function createCoreReadTools(registry) {
         if (action === 'print_diagnose') {
           const [jobs, bindings, stats] = await Promise.allSettled([
             client.get(`/api/print-jobs/?${qs({ warehouseId, page: 1, pageSize: 20 })}`),
-            client.get(`/api/printer-bindings/?${qs({ warehouseId })}`),
+            hasPerm(actor, 'print.printer.view')
+              ? client.get(`/api/printer-bindings/?${qs({ warehouseId })}`)
+              : Promise.resolve(null),
             client.get(`/api/print-jobs/stats?${qs({ warehouseId })}`),
           ]);
           return {
@@ -670,7 +672,7 @@ export function createCoreReadTools(registry) {
           const parts = {
             summary: client.get('/api/dashboard/summary'),
             lowStock: client.get('/api/dashboard/low-stock'),
-            creditWarning: client.get('/api/dashboard/credit-warning'),
+            creditWarning: hasPerm(actor, 'sale.credit.view') ? client.get('/api/dashboard/credit-warning') : Promise.resolve(null),
             incomingPurchases: client.get('/api/dashboard/incoming-purchases'),
             pendingApprovals: hasPerm(actor, 'approval.task.view') ? client.get('/api/approvals/pending') : Promise.resolve(null),
           };
@@ -793,7 +795,15 @@ export function createCoreReadTools(registry) {
         required: ['orderType', 'items'],
       },
       async run(client, args = {}) {
-        return client.post('/api/assistant/order-check', args);
+        const partyId = args.partyId ?? (args.orderType === 'purchase' ? args.supplierId : args.customerId);
+        const carrier = args.carrier ?? args.carrierName;
+        return client.post('/api/assistant/order-check', {
+          orderType: args.orderType,
+          ...(partyId != null ? { partyId: Number(partyId) } : {}),
+          ...(args.warehouseId != null ? { warehouseId: Number(args.warehouseId) } : {}),
+          ...(carrier ? { carrier } : {}),
+          items: Array.isArray(args.items) ? args.items : [],
+        });
       },
     },
 

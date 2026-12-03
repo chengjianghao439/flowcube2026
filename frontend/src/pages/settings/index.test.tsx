@@ -101,3 +101,15 @@ test('页头说明优先显示当前编辑提示，取消后回到用途说明�
     expect(state.update).not.toHaveBeenCalled()
   } finally { view.close() }
 })
+
+test('Logo 上传输入框仅允许 PNG / JPEG / WebP，拒绝 SVG 防存储型 XSS', async () => {
+  const view = await mount()
+  try {
+    await act(async () => { await view.user.click(getByRole(view.host, 'button', { name: '编辑' })) })
+    const fileInput = view.host.querySelector('input[type="file"]') as HTMLInputElement | null
+    expect(fileInput).not.toBeNull()
+    expect(fileInput?.accept).toBe('.png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp')
+    expect(fileInput?.accept).not.toContain('svg')
+    expect(view.host.textContent).not.toContain('SVG')
+  } finally { view.close() }
+})

@@ -1,5 +1,7 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { HashRouter, Routes, Route, Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom'
+// 仅桌面 ERP 加载内置 Noto Sans SC 字体；PDA 构建不引入此路由文件，直接复用 Android 系统自带 CJK 字体，避免 4.4MB woff2 打入 APK
+import '@/styles/fonts.css'
 import { useAuthStore } from '@/store/authStore'
 import AppLayout from '@/layouts/AppLayout'
 import PdaConnectionGate from '@/components/pda/PdaConnectionGate'

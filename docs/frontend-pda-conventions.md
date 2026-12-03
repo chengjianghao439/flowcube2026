@@ -1574,3 +1574,9 @@ Android 在打开安装界面前核对下载包哈希（清单提供时）、包
 - **小满多账套与续聊回退**：`frontend/src/api/assistant.ts` 在流式与 JSON 请求发起时统一冻结原账号（`userId` / `sessionGeneration`）、服务器（`baseURL`）与账套（`companyId`）；无论 401/404 回退还是 200 正常 SSE 响应（首个事件前、逐事件回调与完成返回），均实时校验上述三项上下文，一旦切换即中止并阻断旧文本、表格、确认卡与完成结果进入新界面，绝不按新上下文静默回退（`client.ts` 对显式携带 `_companyScopeId` 的请求同样执行切账套拦截；`useAssistantSession.ts` 在上下文变化时同步中断在途流、清空草稿并隔离清理本轮已显示的旧确认卡，重新打开原对话时按服务端正式状态恢复；F07/F14/R8/P1-3/P2-1/d8ee3a8，回归 `frontend/src/api/assistant.stream.test.ts`、`frontend/src/api/assistant.test.ts` 与 `frontend/src/components/agent/useAssistantSession.test.tsx`）。
 - **打包待核规则单一来源**：抽取 `frontend/src/lib/pdaPackRecovery.ts` 由 `/pda/pack` 与 `/pda/pending-requests` 共用，对未验归属、缺箱号/任务号、`.none` 占位后缀以及动作后缀任务号与元数据 `taskId` 冲突的历史记录一律阻断自动清成功并保留人工核对（回归 `frontend/src/pages/pda/pending-requests.test.tsx`）。
 - **Sentry 启动隔离**：`frontend/src/main.tsx` 先完成 `initializeWorkspaceHistoryGuard()` 与业务根节点挂载，再异步非阻塞初始化可选 `@sentry/react`；分包加载失败或 `Sentry.init` 抛错时降级回已认证的常规错误上报，不阻断 ERP/PDA 启动（回归 `frontend/src/main.sentry-resilience.test.tsx`）。
+
+### 2026-12-03 Wave 1 安全止血、依赖对齐与 PDA/首屏瘦身
+
+- **Logo 上传禁用 SVG**：前后端统一仅允许 PNG / JPEG / WebP（≤2MB，后端按位图魔术字节校验），`GET /api/settings/logo/image` 强制输出 `Content-Security-Policy: default-src 'none'; sandbox` 与 `X-Content-Type-Options: nosniff`；`docker/nginx.conf` 的 `location /api/` 放开 `client_max_body_size 25m;` 覆盖后端导入与知识库接口。
+- **依赖版本对齐与 PDA 瘦身**：`frontend/package.json` 对齐 `react-is@^18.3.1` 与 `@capacitor/cli@8.4.3`（移入 `devDependencies`），移除未使用的 `core-js`、`regenerator-runtime` 与 `@vitejs/plugin-legacy`，PDA 构建目标提升至 `es2020`；`styles/fonts.css` 从全局 `index.css` 迁至桌面路由 `router/index.tsx`，PDA 产物不再打入 4.4MB 桌面字体与 ES5 legacy 分包。
+- **首屏与遥测瘦身**：通过 `frontend/src/lib/sentrySdk.ts` 窄导出移除未配置的 `Sentry.replayIntegration()`；`AppLayout.tsx` 按 `assistant.use` 权限懒加载 `XiaomanDesktopPet` 并以独立错误边界隔离。回归见 `tests/wave1-hardening-guards.test.js` 与 `agent/test/v2-wave1-hardening.test.js`。

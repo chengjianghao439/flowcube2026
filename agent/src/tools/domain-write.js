@@ -163,9 +163,9 @@ export function createDomainWriteTools() {
 
         const habitRes = await client.post('/api/assistant/order-check', {
           orderType: 'sale',
-          customerId: Number(args.customerId),
+          partyId: Number(args.customerId),
           warehouseId: args.warehouseId ? Number(args.warehouseId) : undefined,
-          carrierName: args.carrierName || undefined,
+          carrier: args.carrierName || undefined,
           items: resolvedLines.map(l => ({ productId: l.productId, qty: l.qty, unitPrice: l.unitPrice })),
         }).catch(() => ({ alerts: [] }));
 
@@ -739,7 +739,7 @@ export function createDomainWriteTools() {
 
         const habitRes = await client.post('/api/assistant/order-check', {
           orderType: 'purchase',
-          supplierId: Number(args.supplierId),
+          partyId: Number(args.supplierId),
           warehouseId: Number(args.warehouseId),
           items: resolvedLines.map(l => ({ productId: l.productId, qty: l.qty, unitPrice: l.unitPrice })),
         }).catch(() => ({ alerts: [] }));

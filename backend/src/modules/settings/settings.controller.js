@@ -34,6 +34,8 @@ const getLogoImage = async (req, res, next) => {
     }
     const body = Buffer.from(m[2], 'base64')
     res.set('Content-Type', m[1])
+    res.set('Content-Security-Policy', "default-src 'none'; sandbox")
+    res.set('X-Content-Type-Options', 'nosniff')
     // 浏览器行为区分：图标被 HTTP 缓存时（含 v 参数同 URL），GET 返回 304 省流量；
     // v 参数变化即全新 URL，正常回 200。
     res.set('Cache-Control', 'public, max-age=3600')
@@ -43,7 +45,7 @@ const getLogoImage = async (req, res, next) => {
   }
 }
 
-// ── 图片内容安全校验（上传文件始终是风险点；前端 <img> 渲染不执行脚本，这里再兜一道）──
+// ── 图片内容安全校验（仅允许位图 PNG/JPEG/WebP，禁用可携带脚本的 SVG）──
 
 /** PNG/JPEG/WebP magic bytes 校验：防「mimetype 伪装成图片」的 HTML/脚本文件 */
 function hasValidImageMagicBytes(buf, mime) {
@@ -53,19 +55,7 @@ function hasValidImageMagicBytes(buf, mime) {
     // RIFF....WEBP
     return buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP'
   }
-  return true // SVG 走文本黑名单校验
-}
-
-/**
- * SVG 是脚本载体：拒绝事件属性(on*=/javascript:)、<script>、外部引用
- * (<image>/<use> 指向 http(s) 的外部资源、<iframe>、<foreignObject>)。
- * 前端一律 <img> 渲染（不 innerHTML），脚本本不可执行，双保险。
- */
-const SVG_BLACKLIST = [/<script/i, /\son[a-z]+\s*=/i, /\shref\s*=\s*["']?\s*(?:javascript:|https?:)/i, /<iframe/i, /<foreignObject/i, /<image[^>]*xlink:href/i]
-
-function hasSafeSvg(content) {
-  const s = content.toString('utf8', 0, Math.min(content.length, 512 * 1024))
-  return !SVG_BLACKLIST.some(re => re.test(s))
+  return false
 }
 
 const uploadLogo = async (req, res, next) => {
@@ -76,9 +66,6 @@ const uploadLogo = async (req, res, next) => {
     const { buffer, mimetype } = req.file
     if (!hasValidImageMagicBytes(buffer, mimetype)) {
       throw new AppError('文件内容与图片类型不符，上传被拒绝', 400, 'LOGO_MAGIC_BYTES_MISMATCH')
-    }
-    if (mimetype === 'image/svg+xml' && !hasSafeSvg(buffer)) {
-      throw new AppError('SVG 内容包含脚本或外部引用，上传被拒绝', 400, 'LOGO_SVG_UNSAFE')
     }
     const dataUrl = `data:${mimetype};base64,${buffer.toString('base64')}`
     await svc.updateLogo(dataUrl)

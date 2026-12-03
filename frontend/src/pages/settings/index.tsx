@@ -18,8 +18,8 @@ import { todayYmd } from '@/lib/dateTime'
 import { groupSettings } from './settingsSections'
 
 const LOGO_MAX_BYTES = 2 * 1024 * 1024
-const LOGO_ACCEPT = ['image/png', 'image/jpeg', 'image/webp', 'image/svg+xml']
-const LOGO_FRIENDLY = ['PNG', 'JPEG', 'WebP', 'SVG'].join(' / ')
+const LOGO_ACCEPT = ['image/png', 'image/jpeg', 'image/webp']
+const LOGO_FRIENDLY = ['PNG', 'JPEG', 'WebP'].join(' / ')
 
 export default function SettingsPage() {
   const { can } = usePermission()
@@ -160,7 +160,7 @@ export default function SettingsPage() {
                 <input
                   ref={fileRef}
                   type="file"
-                  accept=".png,.jpg,.jpeg,.webp,.svg,image/png,image/jpeg,image/webp,image/svg+xml"
+                  accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp"
                   className="hidden"
                   onChange={handleLogoFile}
                 />
