@@ -68,6 +68,7 @@ function createAssistantService({ loadRuntime = loadRuntimeModule, storeFactory 
         const client = new module.FlowClient(`http://127.0.0.1:${port}`, token, {
           clientId: req.headers['x-client-id'],
           companyId: actor.companyId,
+          signal,
         })
         return await active.dispatch({
           method,

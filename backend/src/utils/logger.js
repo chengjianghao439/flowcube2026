@@ -13,11 +13,18 @@ const IS_DEV = process.env.NODE_ENV !== 'production'
 const SLOW_MS = parseInt(process.env.SLOW_API_MS || '800', 10)
 const { getRequestContext } = require('./requestContext')
 
-// ── 日志集中检索（P2-12）：配置 LOKI_URL 时把 warn/error 级日志异步推送到 Grafana Loki ──
-// 推送失败在本地输出限频诊断，业务无需等待。未配置则完全无副作用。
+// ── 日志集中检索（P2-12）：配置 LOKI_URL 时把 warn/error 级日志合批异步推送到 Grafana Loki ──
+// 使用有界环形缓冲（上限 200 条，满 50 条或每 2s 批量单飞刷出），防止日志风暴触发大量并发 fetch。
 const LOKI_URL = String(process.env.LOKI_URL || '').trim()
 const LOKI_LABELS = { app: 'flowcube-backend', env: process.env.NODE_ENV || 'development' }
+const LOKI_MAX_QUEUE = 200
+const LOKI_BATCH_SIZE = 50
+const LOKI_FLUSH_INTERVAL_MS = 2000
+const lokiQueue = []
+let lokiFlushTimer = null
+let lokiFlushing = false
 let lastLokiFailureAt = -Infinity
+
 function reportLokiFailure(reason) {
   const now = Date.now()
   if (now - lastLokiFailureAt < 60_000) return
@@ -25,16 +32,40 @@ function reportLokiFailure(reason) {
   console.error('[logger] loki push failed:', reason)
 }
 
-function pushToLoki(level, msg, meta) {
-  if (!LOKI_URL) return
-  const line = JSON.stringify({ level, msg, meta: meta || {}, requestId: (getRequestContext() || {}).requestId || null })
-  const body = JSON.stringify({ streams: [{ stream: LOKI_LABELS, values: [[String(Date.now() * 1000000), line]] }] })
+function scheduleLokiFlush() {
+  if (lokiFlushTimer || lokiFlushing || !lokiQueue.length) return
+  lokiFlushTimer = setTimeout(() => {
+    lokiFlushTimer = null
+    flushLokiQueue()
+  }, LOKI_FLUSH_INTERVAL_MS)
+  lokiFlushTimer.unref?.()
+}
+
+function flushLokiQueue() {
+  if (!LOKI_URL || lokiFlushing || !lokiQueue.length) return
+  lokiFlushing = true
+  const batch = lokiQueue.splice(0, LOKI_BATCH_SIZE)
+  const body = JSON.stringify({ streams: [{ stream: LOKI_LABELS, values: batch }] })
   fetch(LOKI_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal: AbortSignal.timeout(2000) })
     .then(response => {
       if (!response.ok) reportLokiFailure(`HTTP ${response.status}`)
       return response.body?.cancel()
     })
     .catch(error => reportLokiFailure(error?.name || 'network error'))
+    .finally(() => {
+      lokiFlushing = false
+      if (lokiQueue.length >= LOKI_BATCH_SIZE) flushLokiQueue()
+      else if (lokiQueue.length > 0) scheduleLokiFlush()
+    })
+}
+
+function pushToLoki(level, msg, meta) {
+  if (!LOKI_URL) return
+  const line = JSON.stringify({ level, msg, meta: meta || {}, requestId: (getRequestContext() || {}).requestId || null })
+  if (lokiQueue.length >= LOKI_MAX_QUEUE) lokiQueue.shift()
+  lokiQueue.push([String(Date.now() * 1000000), line])
+  if (lokiQueue.length >= LOKI_BATCH_SIZE) flushLokiQueue()
+  else scheduleLokiFlush()
 }
 function emit(level, msg, meta, module_) {
   if (level === 'warn' || level === 'error') pushToLoki(level, `[${module_}] ${msg}`, meta)

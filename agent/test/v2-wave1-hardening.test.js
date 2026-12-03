@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildSystemPrompt } from '../src/context.js';
+import { buildModelMessages, buildSystemPrompt, estimateMessagesTokens } from '../src/context.js';
+import { FlowClient } from '../src/flow.js';
 import { approveProposal, createR2Proposal } from '../src/policy.js';
 import { createMemorySessionStore } from '../src/store.js';
 import { registry } from '../src/tools.js';
@@ -248,4 +249,41 @@ test('Wave1: action-permissions 与 core-read 路由/权限/历史脱敏严格�
   );
   assert.equal(evaluateToolActionAuthorization(actor, 'warehouse.ops_query', { action: 'print_diagnose' }, diagWithPrinter).allowed, true);
   assert.equal(evaluateToolActionAuthorization(noPrinterActor, 'warehouse.ops_query', { action: 'print_diagnose' }, diagWithPrinter).allowed, false);
+});
+
+test('Wave2: buildModelMessages 在单轮多步超预算时折叠更早步骤的大工具结果，且 estimateMessagesTokens 计入 toolSpecs', () => {
+  const bigPayload = JSON.stringify({ rows: 'x'.repeat(24000) });
+  const persistedMessages = [
+    { seq: 1, role: 'user', content: '查全部库存与历史单据' },
+    { seq: 2, role: 'assistant', content: '', toolCalls: [{ id: 'tc1', type: 'function', function: { name: 'erp__search', arguments: '{}' } }] },
+    { seq: 3, role: 'tool', toolCallId: 'tc1', toolName: 'erp.search', content: bigPayload },
+    { seq: 4, role: 'assistant', content: '', toolCalls: [{ id: 'tc2', type: 'function', function: { name: 'erp__search', arguments: '{}' } }] },
+    { seq: 5, role: 'tool', toolCallId: 'tc2', toolName: 'erp.search', content: bigPayload },
+    { seq: 6, role: 'assistant', content: '', toolCalls: [{ id: 'tc3', type: 'function', function: { name: 'erp__search', arguments: '{}' } }] },
+    { seq: 7, role: 'tool', toolCallId: 'tc3', toolName: 'erp.search', content: bigPayload },
+    { seq: 8, role: 'assistant', content: '', toolCalls: [{ id: 'tc4', type: 'function', function: { name: 'erp__search', arguments: '{}' } }] },
+    { seq: 9, role: 'tool', toolCallId: 'tc4', toolName: 'erp.search', content: bigPayload },
+  ];
+  const fakeSpecs = [{ type: 'function', function: { name: 'demo', description: 'y'.repeat(12000) } }];
+  assert.ok(
+    estimateMessagesTokens([{ role: 'user', content: 'hi' }], fakeSpecs) > estimateMessagesTokens([{ role: 'user', content: 'hi' }]),
+    'estimateMessagesTokens 必须计入 toolSpecs 估算开销',
+  );
+  const built = buildModelMessages({ systemPrompt: 'sys', persistedMessages, summaryThroughSeq: 0, toolSpecs: fakeSpecs });
+  const toolMsgs = built.filter(m => m.role === 'tool');
+  assert.equal(toolMsgs.length, 4);
+  assert.ok(JSON.parse(toolMsgs[0].content).folded === true, '单轮早期步骤的大工具载荷应被折叠');
+  assert.ok(JSON.parse(toolMsgs[1].content).folded === true, '单轮早于最近2步的大工具载荷应被折叠');
+  assert.equal(toolMsgs[2].content, bigPayload, '最近 2 步工具载荷应保持完整');
+  assert.equal(toolMsgs[3].content, bigPayload, '最后一步工具载荷应保持完整');
+});
+
+test('Wave2: FlowClient 在外部 signal 中止时立即抛出 AbortError 停止在途回环请求', async () => {
+  const ctrl = new AbortController();
+  ctrl.abort(new Error('USER_STOPPED'));
+  const client = new FlowClient('http://127.0.0.1:1', 'tok', { signal: ctrl.signal });
+  await assert.rejects(
+    () => client.get('/api/health'),
+    err => err?.name === 'AbortError',
+  );
 });

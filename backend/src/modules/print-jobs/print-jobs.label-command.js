@@ -15,7 +15,7 @@ const { findByIdWithExecutor } = require('./print-jobs.query')
 const { beginReprintIntent, completeReprintIntent } = require('./print-jobs.reprint-intent')
 const { getDispatchHintForJob } = require('./print-jobs.dispatch')
 
-async function resolveLabelPrinterId(warehouseId, scopeWarehouseIds = null) {
+async function resolveLabelPrinterId(warehouseId, scopeWarehouseIds = null, db = pool) {
   const wh = Number(warehouseId)
   const scoped = Number.isFinite(wh) && wh > 0
   let scopeSql = scoped ? ' AND (warehouse_id IS NULL OR warehouse_id = ?)' : ''
@@ -27,14 +27,14 @@ async function resolveLabelPrinterId(warehouseId, scopeWarehouseIds = null) {
   }
   const code = (process.env.INBOUND_LABEL_PRINTER_CODE || process.env.PDA_LABEL_PRINTER_CODE || '').trim()
   if (code) {
-    const [[byCode]] = await pool.query(
+    const [[byCode]] = await db.query(
       `SELECT id, code FROM printers WHERE code = ? AND status = 1 AND type = 1${scopeSql}`,
       [code, ...scopeParams],
     )
     if (byCode) return byCode.id
     logger.warn(`[print] 环境变量指定的标签机 code=${code} 不可用于当前仓库，将尝试使用同仓或全局标签机`, {}, 'PrintJobs')
   }
-  const [[first]] = await pool.query(
+  const [[first]] = await db.query(
     `SELECT id, code FROM printers WHERE status = 1 AND type = 1${scopeSql}
      ORDER BY id ASC LIMIT 1`,
     scopeParams,
@@ -50,7 +50,7 @@ async function resolveLabelPrinterId(warehouseId, scopeWarehouseIds = null) {
  * 纸从 B 仓出来。以发起请求的客户端为准最符合直觉，且不需要操作员做任何选择。
  * 同一客户端接多台标签机时，优先取配置了该用途绑定的那台。
  */
-async function resolveClientPreferredPrinterId(clientId, printType, scopeWarehouseIds = null) {
+async function resolveClientPreferredPrinterId(clientId, printType, scopeWarehouseIds = null, db = pool) {
   const cid = String(clientId || '').trim()
   if (!cid) return null
   let whSql = ''
@@ -60,7 +60,7 @@ async function resolveClientPreferredPrinterId(clientId, printType, scopeWarehou
     whSql = ' AND p.warehouse_id IN (?)'
     whParams.push(scopeWarehouseIds)
   }
-  const [[bound]] = await pool.query(
+  const [[bound]] = await db.query(
     `SELECT p.id
      FROM printers p
      INNER JOIN printer_bindings b ON b.printer_id = p.id AND b.print_type = ?
@@ -69,7 +69,7 @@ async function resolveClientPreferredPrinterId(clientId, printType, scopeWarehou
     [printType, cid, ...whParams],
   )
   if (bound?.id) return Number(bound.id)
-  const [[any]] = await pool.query(
+  const [[any]] = await db.query(
     `SELECT p.id FROM printers p
      WHERE p.client_id = ? AND p.status = 1 AND p.type = 1${whSql}
      ORDER BY p.id ASC LIMIT 1`,
@@ -85,12 +85,14 @@ async function resolveLabelPrinter({
   allowBindingFallback = true,
   preferClientId = null,
   scopeWarehouseIds = null,
+  conn = null,
 }) {
+  const db = conn || pool
   if (Array.isArray(scopeWarehouseIds) && !scopeWarehouseIds.length) {
     return { printerId: null, dispatchReason: null }
   }
   if (preferClientId) {
-    const byClient = await resolveClientPreferredPrinterId(preferClientId, jobType, scopeWarehouseIds)
+    const byClient = await resolveClientPreferredPrinterId(preferClientId, jobType, scopeWarehouseIds, db)
     if (byClient) return { printerId: byClient, dispatchReason: 'client_local' }
   }
   const wh = warehouseId != null ? Number(warehouseId) : null
@@ -100,25 +102,26 @@ async function resolveLabelPrinter({
     contentType: 'zpl',
     requireBinding,
     allowBindingFallback,
+    conn: db,
   })
   let printerId = resolved.printerId
   let dispatchReason = resolved.dispatchReason || 'fallback'
   if (printerId && Array.isArray(scopeWarehouseIds)) {
-    const [[printerRow]] = await pool.query('SELECT warehouse_id FROM printers WHERE id = ?', [printerId])
+    const [[printerRow]] = await db.query('SELECT warehouse_id FROM printers WHERE id = ?', [printerId])
     if (!printerRow || printerRow.warehouse_id == null || !scopeWarehouseIds.map(Number).includes(Number(printerRow.warehouse_id))) {
       printerId = null
       dispatchReason = null
     }
   }
   if (!printerId && !requireBinding) {
-    printerId = await resolveLabelPrinterId(wh, scopeWarehouseIds)
+    printerId = await resolveLabelPrinterId(wh, scopeWarehouseIds, db)
     dispatchReason = 'fallback'
   }
   return { printerId, dispatchReason }
 }
 
-async function buildLabelBody({ templateType, vars }) {
-  const content = (await getLabelZplFromDefaultTemplate(templateType, vars)) ?? (await renderLabelAsync({ layout: defaultLabelLayout(templateType), data: vars, preview: false })).zpl
+async function buildLabelBody({ templateType, vars, conn = null }) {
+  const content = (await getLabelZplFromDefaultTemplate(templateType, vars, conn || pool)) ?? (await renderLabelAsync({ layout: defaultLabelLayout(templateType), data: vars, preview: false })).zpl
   // 在已有渲染降级边界内检查，超预算也只留失败打印记录，不回滚收货/装箱。
   require('./print-budget').assertPrintBudget(content)
   return { contentType: 'zpl', content }
@@ -198,6 +201,7 @@ async function enqueueContainerLabelJob(payload) {
   const { printerId, dispatchReason } = await resolveLabelPrinter({
     warehouseId: wh,
     jobType: 'container_label',
+    conn,
   })
   if (!printerId) {
     return recordUnprintableJob(createJob, {
@@ -238,6 +242,7 @@ async function enqueueContainerLabelJob(payload) {
       printerId,
       templateType: isPlasticBox ? 9 : 6,
       vars,
+      conn,
     })
   } catch (e) {
     // 标签渲染/模板读取失败**不得回滚业务事务**（2026-09-18 审计 P1）：本函数的调用方是收货、
@@ -282,7 +287,7 @@ async function enqueuePickLabelJob(payload) {
   const wh = payload.warehouseId != null ? Number(payload.warehouseId) : null
   const createJob = conn ? createWithinTransaction.bind(null, conn) : create
 
-  const { printerId, dispatchReason } = await resolveLabelPrinter({ warehouseId: wh, jobType: 'pick_label' })
+  const { printerId, dispatchReason } = await resolveLabelPrinter({ warehouseId: wh, jobType: 'pick_label', conn })
   const jobFields = {
     warehouseId: Number.isFinite(wh) && wh > 0 ? wh : null,
     jobType: 'pick_label',
@@ -328,7 +333,7 @@ async function enqueuePickLabelJob(payload) {
 
   let label
   try {
-    label = await buildLabelBody({ printerId, templateType: 11, vars })
+    label = await buildLabelBody({ printerId, templateType: 11, vars, conn })
   } catch (e) {
     logger.warn('取货标签渲染失败，降级为无内容打印任务', {
       jobType: 'pick_label',
@@ -478,6 +483,7 @@ async function enqueuePackageLabelJob(payload) {
     jobType: 'package_label',
     requireBinding: true,
     allowBindingFallback: false,
+    conn,
   })
   if (!printerId) {
     return recordUnprintableJob(createJob, {
@@ -510,6 +516,7 @@ async function enqueuePackageLabelJob(payload) {
       printerId,
       templateType: 7,
       vars,
+      conn,
     })
   } catch (e) {
     // 同 enqueueContainerLabelJob：完成装箱是「箱已经装好了」的事实记录，渲染失败不得回滚它

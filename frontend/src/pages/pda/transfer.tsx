@@ -9,6 +9,7 @@ import PdaOverviewText from '@/components/pda/PdaOverviewText'
 import { ArrowUpFromLine, ArrowDownToLine } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
+import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { getTransferListApi } from '@/api/transfer'
 import type { TransferOrder } from '@/api/transfer'
 import { Button } from '@/components/ui/button'
@@ -48,12 +49,13 @@ function TransferCard({ order, phase, onTap }: { order: TransferOrder; phase: 'o
 
 export default function PdaTransferPage() {
   const navigate = useNavigate()
+  const isOnline = useNetworkStatus() === 'online'
   const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['pda-transfers'],
     // 重进列表必须立刻取最新数据（2026-09-17 验收 ISSUE-017：新派发单据长时间看不到）
     refetchOnMount: 'always',
     queryFn: () => getTransferListApi({ page: 1, pageSize: 200 }).then(r => r?.list ?? []),
-    refetchInterval: 30_000,
+    refetchInterval: isOnline ? 30_000 : false,
   })
   const list = (data ?? []) as TransferOrder[]
   const outbound = list.filter(o => o.status === 2 || (o.status === 3 && o.items?.some(item =>

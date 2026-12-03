@@ -25,15 +25,15 @@ const LABEL_TEMPLATE_TYPES = [5, 6, 7, 8, 9, 10, 11]
  * @param {number} templateType 5–10
  * @param {Record<string, string|number|null|undefined>} vars
  */
-async function getLabelZplFromDefaultTemplate(templateType, vars) {
+async function getLabelZplFromDefaultTemplate(templateType, vars, db = pool) {
   const t = Number(templateType)
   if (!LABEL_TEMPLATE_TYPES.includes(t)) return null
-  let [rows] = await pool.query(
+  let [rows] = await db.query(
     `SELECT layout_json, paper_size FROM print_templates WHERE type=? AND is_default=1 ORDER BY id ASC LIMIT 1`,
     [t],
   )
   if (!rows[0]) {
-    ;[rows] = await pool.query(
+    ;[rows] = await db.query(
       `SELECT layout_json, paper_size FROM print_templates WHERE type=? ORDER BY updated_at DESC, id DESC LIMIT 1`,
       [t],
     )

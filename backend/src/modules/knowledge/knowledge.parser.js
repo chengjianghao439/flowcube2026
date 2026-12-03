@@ -2,7 +2,7 @@
 
 /**
  * 知识库文档解析、智能切块与「按大分类 / 小分类批量导入」解析器。
- * 支持 .md / .txt / .xlsx / .xls / .csv / .docx / .pdf。
+ * 支持 .md / .txt / .xlsx / .csv / .docx / .pdf（ExcelJS 仅支持 OOXML .xlsx，不再放行二进制 .xls）。
  * 严格依托现有 product_categories（1–4 级大/小分类树），绝不生成第二套商品或分类体系。
  */
 
@@ -13,7 +13,7 @@ const mammoth = require('mammoth')
 const { PDFParse } = require('pdf-parse')
 const AppError = require('../../utils/AppError')
 
-const ALLOWED_EXTS = new Set(['md', 'txt', 'csv', 'xlsx', 'xls', 'docx', 'pdf'])
+const ALLOWED_EXTS = new Set(['md', 'txt', 'csv', 'xlsx', 'docx', 'pdf'])
 const MAX_CHUNK_CHARS = 750
 const OVERLAP_CHARS = 80
 

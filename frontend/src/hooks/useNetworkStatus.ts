@@ -14,12 +14,26 @@ type NetworkStatus = 'online' | 'offline'
 
 const HEARTBEAT_INTERVAL = 10_000  // 10 秒探一次
 const HEARTBEAT_TIMEOUT  = 5_000
+const RETRY_CONFIRM_DELAY_MS = 1_500 // 仓库 AP 切换单次丢包抗抖动：首次失败后 1.5s 复探确认再判离线
 
 // 初始以 online 起步，首个订阅者挂载时立刻触发一次异步真实探测，避免长达 10s 的离线盲窗。
 let globalStatus: NetworkStatus = 'online'
+let consecutiveFailures = 0
+let confirmTimer: ReturnType<typeof setTimeout> | null = null
 const listeners = new Set<(s: NetworkStatus) => void>()
 
+function clearConfirmTimer() {
+  if (confirmTimer) {
+    clearTimeout(confirmTimer)
+    confirmTimer = null
+  }
+}
+
 function setGlobal(s: NetworkStatus) {
+  if (s === 'online') {
+    consecutiveFailures = 0
+    clearConfirmTimer()
+  }
   if (s === globalStatus) return
   globalStatus = s
   listeners.forEach(fn => fn(s))
@@ -50,16 +64,37 @@ let heartbeatTimer: ReturnType<typeof setInterval> | null = null
 let eventHandlersBound = false
 let refCount = 0
 
-async function runProbeCycle() {
-  if (typeof document !== 'undefined' && document.hidden) return
+async function runProbeCycle(immediate = false): Promise<boolean> {
+  if (!immediate && typeof document !== 'undefined' && document.hidden) return globalStatus === 'online'
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
     const ok = await probe()
     setGlobal(ok ? 'online' : 'offline')
-    return
+    return ok
   }
   const ok = await probe()
-  if (ok && globalStatus !== 'online') setGlobal('online')
-  if (!ok) setGlobal('offline')
+  if (ok) {
+    setGlobal('online')
+    return true
+  }
+  consecutiveFailures += 1
+  // 主动重连或已连续失败 2 次，或本就处于 offline，直接判离线；首次偶发超时先 1.5s 快速复探确认
+  if (immediate || globalStatus === 'offline' || consecutiveFailures >= 2) {
+    setGlobal('offline')
+    return false
+  }
+  if (!confirmTimer) {
+    confirmTimer = setTimeout(() => {
+      confirmTimer = null
+      void runProbeCycle(true)
+    }, RETRY_CONFIRM_DELAY_MS)
+  }
+  return false
+}
+
+/** 供 PdaNetworkBar 离线条「重试连接」按钮主动触发，无需苦等下一个 10s 心跳周期 */
+export async function recheckNetworkStatus(): Promise<boolean> {
+  clearConfirmTimer()
+  return runProbeCycle(true)
 }
 
 function startHeartbeat() {
@@ -90,6 +125,7 @@ function startHeartbeat() {
 }
 
 function stopHeartbeat() {
+  clearConfirmTimer()
   if (heartbeatTimer) {
     clearInterval(heartbeatTimer)
     heartbeatTimer = null

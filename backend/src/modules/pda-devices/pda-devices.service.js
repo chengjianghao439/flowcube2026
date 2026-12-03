@@ -116,10 +116,11 @@ async function create({ deviceName, warehouseId = null, scopeWarehouseIds = null
 
   const deviceCode = await generateDeviceCode()
   const secret = generateSecret()
+  const secretHash = await bcrypt.hash(secret, 10)
   const [r] = await pool.query(
     `INSERT INTO pda_devices (device_code, device_name, warehouse_id, status, secret_hash)
      VALUES (?, ?, ?, 'active', ?)`,
-    [deviceCode, name, whId, bcrypt.hashSync(secret, 10)],
+    [deviceCode, name, whId, secretHash],
   )
   return { ...await findById(r.insertId), deviceSecret: secret }
 }

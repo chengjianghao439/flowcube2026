@@ -955,29 +955,32 @@ async function getByBarcode(barcode, scopeWarehouseIds = null) {
 
   // 返回该任务下所有箱子的明细（方便一次展示全订单）
   const allPkgs = await listByTask(pkg.warehouse_task_id, scopeWarehouseIds)
-  const [printRows] = await pool.query(
-    `SELECT
-        j.id AS job_id,
-        j.status,
-        j.updated_at,
-        j.error_message,
-        pr.code AS printer_code,
-        pr.name AS printer_name
-     FROM packages p
-     LEFT JOIN (
-       SELECT j1.*
-       FROM print_jobs j1
-       INNER JOIN (
-         SELECT ref_id, MAX(id) AS max_id
-         FROM print_jobs
-         WHERE ref_type = 'package'
-         GROUP BY ref_id
-       ) latest ON latest.max_id = j1.id
-     ) j ON j.ref_id = p.id AND j.ref_type = 'package'
-     LEFT JOIN printers pr ON pr.id = j.printer_id
-     WHERE p.warehouse_task_id = ?`,
-    [pkg.warehouse_task_id],
-  )
+  const allPkgIds = allPkgs.map(p => Number(p.id)).filter(n => Number.isFinite(n) && n > 0)
+  const [printRows] = allPkgIds.length
+    ? await pool.query(
+        `SELECT
+            j.id AS job_id,
+            j.status,
+            j.updated_at,
+            j.error_message,
+            pr.code AS printer_code,
+            pr.name AS printer_name
+         FROM packages p
+         LEFT JOIN (
+           SELECT j1.*
+           FROM print_jobs j1
+           INNER JOIN (
+             SELECT ref_id, MAX(id) AS max_id
+             FROM print_jobs
+             WHERE ref_type = 'package' AND ref_id IN (${allPkgIds.map(() => '?').join(',')})
+             GROUP BY ref_id
+           ) latest ON latest.max_id = j1.id
+         ) j ON j.ref_id = p.id AND j.ref_type = 'package'
+         LEFT JOIN printers pr ON pr.id = j.printer_id
+         WHERE p.warehouse_task_id = ?`,
+        [...allPkgIds, pkg.warehouse_task_id],
+      )
+    : [[]]
   const printSummary = buildPackagePrintSummary(printRows, allPkgs.length, {
     timeoutMinutes: inboundThresholds.printTimeoutMinutes,
   })

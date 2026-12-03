@@ -9,6 +9,7 @@ import { Package as PackageIcon, CircleCheck, Ban, PartyPopper } from 'lucide-re
 import { useState, useCallback, useEffect, useMemo, useRef } from 'react'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { parseBarcode } from '@/utils/barcode'
 import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
@@ -54,11 +55,12 @@ function packageLabelTraceMessage(job?: PackagePrintJob | null): string {
 
 function TaskSelectStep({ onSelect }: { onSelect: (t: WarehouseTask) => void }) {
   const navigate = useNavigate()
+  const isOnline = useNetworkStatus() === 'online'
   const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['pda-pack-tasks'],
     // 重进列表必须立刻取最新数据（2026-09-17 验收 ISSUE-017：新派发单据长时间看不到）
     refetchOnMount: 'always',
-    refetchInterval: 20_000,
+    refetchInterval: isOnline ? 20_000 : false,
     queryFn: () => getTasksApi({ status: WT_STATUS.PACKING, pageSize: 200 }),
   })
   const tasks = data?.list ?? []

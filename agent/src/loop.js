@@ -232,6 +232,7 @@ export async function runAgentLoop({
         session: { ...currentSession, summaryText: activeSummaryText },
         persistedMessages,
         systemPrompt,
+        toolSpecs: specs,
         fastLlmCall,
         signal,
       });
@@ -252,6 +253,7 @@ export async function runAgentLoop({
         systemPrompt,
         persistedMessages,
         summaryThroughSeq: currentSession.summaryThroughSeq,
+        toolSpecs: specs,
       });
       const inheritedNow = collectInheritedContextProvenance({
         liveMessages: persistedMessages,

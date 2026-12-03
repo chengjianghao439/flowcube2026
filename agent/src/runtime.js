@@ -124,18 +124,25 @@ export function createAgentRuntime({
     if (await hasSiblingPendingProposals(proposal, actor.id)) {
       return null;
     }
-    return runAgentLoop({
-      store,
-      client,
-      actor,
-      session,
-      registry: toolRegistry,
-      hasSucceededWrite,
-      llmCall,
-      fastLlmCall,
-      emit,
-      signal,
-    });
+    const runKey = `${actor.id}:${session.id}`;
+    if (activeRuns.has(runKey)) return null;
+    activeRuns.add(runKey);
+    try {
+      return await runAgentLoop({
+        store,
+        client,
+        actor,
+        session,
+        registry: toolRegistry,
+        hasSucceededWrite,
+        llmCall,
+        fastLlmCall,
+        emit,
+        signal,
+      });
+    } finally {
+      activeRuns.delete(runKey);
+    }
   }
 
   return {
@@ -289,21 +296,27 @@ export function createAgentRuntime({
         if (body?.resume !== false && lastProposal && !(await hasSiblingPendingProposals(lastProposal, actor.id)) && isModelConfigured()) {
           const session = await store.getSession(lastProposal.sessionId, actor.id);
           if (session) {
-            try {
-              continued = await runAgentLoop({
-                store,
-                client,
-                actor,
-                session,
-                registry: toolRegistry,
-                hasSucceededWrite: anySucceeded,
-                llmCall,
-                fastLlmCall,
-                emit,
-                signal,
-              });
-            } catch {
-              continued = null;
+            const runKey = `${actor.id}:${session.id}`;
+            if (!activeRuns.has(runKey)) {
+              activeRuns.add(runKey);
+              try {
+                continued = await runAgentLoop({
+                  store,
+                  client,
+                  actor,
+                  session,
+                  registry: toolRegistry,
+                  hasSucceededWrite: anySucceeded,
+                  llmCall,
+                  fastLlmCall,
+                  emit,
+                  signal,
+                });
+              } catch {
+                continued = null;
+              } finally {
+                activeRuns.delete(runKey);
+              }
             }
           }
         }

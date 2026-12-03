@@ -143,7 +143,7 @@ export default function PdaSortPage() {
     staleTime: 0,
     refetchOnMount: 'always',
     refetchOnWindowFocus: 'always',
-    refetchInterval: 15_000,
+    refetchInterval: sortAction.networkStatus === 'online' ? 15_000 : false,
   })
 
   async function handleProductScan(raw: string): Promise<PdaScanOutcome> {

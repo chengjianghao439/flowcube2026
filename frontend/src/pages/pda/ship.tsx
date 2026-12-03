@@ -8,6 +8,7 @@ import { useState, useCallback, useEffect } from 'react'
 import { Truck, CircleCheck, Package, Ban } from 'lucide-react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useMutation, useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
+import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { parseBarcode } from '@/utils/barcode'
 import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaHeader from '@/components/pda/PdaHeader'
@@ -95,6 +96,7 @@ export default function PdaShipPage() {
   //
   // 分页：后端按 page/pageSize 返回，逐页翻。不能用「一次多拉一点」——排队量没有上界，
   // 抬上限只是把看不见的那张往后挪。已加载的页累积在前，任意排队长都能翻到底并出库。
+  const isOnline = useNetworkStatus() === 'online'
   const returnOutQuery = useInfiniteQuery({
     queryKey: ['return-out-pending'],
     queryFn: ({ pageParam }) => getReturnOutPendingApi({ page: pageParam, pageSize: RETURN_OUT_PAGE_SIZE }),
@@ -103,7 +105,7 @@ export default function PdaShipPage() {
       const loaded = allPages.reduce((n, p) => n + p.list.length, 0)
       return loaded < (allPages[0]?.total ?? 0) ? allPages.length + 1 : undefined
     },
-    refetchInterval: 15000,
+    refetchInterval: isOnline ? 15_000 : false,
   })
   const returnOutTasks = returnOutQuery.data?.pages.flatMap(p => p.list) ?? []
   const returnOutTotal = returnOutQuery.data?.pages[0]?.total ?? 0

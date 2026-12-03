@@ -196,3 +196,112 @@ test('Wave1 P0-8/P0-9: 前端依赖版本对齐且 PDA 排除 plugin-legacy、�
   const mainTsx = fs.readFileSync(path.join(ROOT, 'frontend/src/main.tsx'), 'utf8')
   assert.doesNotMatch(mainTsx, /replayIntegration\s*\(/, '未配置采样率时不得打包 Sentry.replayIntegration')
 })
+
+test('Wave2: 后端 1024m 内存护栏、异步 bcrypt、导出与知识库并发闸门、Loki 有界批推契约', () => {
+  const compose = fs.readFileSync(path.join(ROOT, 'docker-compose.yml'), 'utf8')
+  assert.match(compose, /NODE_OPTIONS:.*--max-old-space-size=640/)
+
+  const pdaDevicesSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/pda-devices/pda-devices.service.js'), 'utf8')
+  assert.doesNotMatch(pdaDevicesSrc, /bcrypt\.hashSync/)
+
+  const kbParser = require('../backend/src/modules/knowledge/knowledge.parser')
+  assert.equal(kbParser.ALLOWED_EXTS.has('xls'), false, 'ExcelJS 不支持二进制 .xls，必须禁用')
+  assert.equal(kbParser.ALLOWED_EXTS.has('xlsx'), true)
+
+  const kbRoutes = fs.readFileSync(path.join(ROOT, 'backend/src/modules/knowledge/knowledge.routes.js'), 'utf8')
+  assert.match(kbRoutes, /knowledgeParseAdmission/)
+
+  const exportRoutes = fs.readFileSync(path.join(ROOT, 'backend/src/modules/export/export.routes.js'), 'utf8')
+  assert.match(exportRoutes, /exportAdmission/)
+  const exportSvc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/export/export.service.js'), 'utf8')
+  assert.match(exportSvc, /ORDER BY w\.name,p\.code\s+LIMIT \?/)
+
+  const loggerSrc = fs.readFileSync(path.join(ROOT, 'backend/src/utils/logger.js'), 'utf8')
+  assert.match(loggerSrc, /LOKI_MAX_QUEUE/)
+  assert.match(loggerSrc, /LOKI_BATCH_SIZE/)
+})
+
+test('Wave2: runtimeLifecycle.onDrain 在 beginDrain 时立即触发，SSE 排空不挂死', () => {
+  const { createRuntimeLifecycle } = require('../backend/src/utils/runtimeLifecycle')
+  const lc = createRuntimeLifecycle()
+  let fired = 0
+  const unsub = lc.onDrain(() => { fired += 1 })
+  let skipped = 0
+  const unsub2 = lc.onDrain(() => { skipped += 1 })
+  unsub2()
+  lc.beginDrain()
+  assert.equal(fired, 1)
+  assert.equal(skipped, 0)
+  // 再次 beginDrain 不重复触发已消费监听器
+  lc.beginDrain()
+  assert.equal(fired, 1)
+  unsub()
+
+  const ctrlSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/assistant/assistant.controller.js'), 'utf8')
+  assert.match(ctrlSrc, /lifecycle\.onDrain/)
+})
+
+test('Wave2: print-jobs 事务内解析打印机与模板全面透传 conn，零嵌套 pool.query 调用', async () => {
+  let poolTouched = false
+  const forbiddenPool = {
+    async query() {
+      poolTouched = true
+      throw new Error('事务内禁止回退到 pool.query 防止连接池自锁')
+    },
+  }
+  const connQueries = []
+  const mockConn = {
+    async query(sql) {
+      connQueries.push(sql)
+      if (sql.includes('FROM printer_bindings')) return [[{ printer_id: 7, warehouse_id: 1 }]]
+      if (sql.includes('FROM printer_health_stats')) return [[]]
+      if (sql.includes('FROM print_clients')) return [[{ id: 7, last_seen: new Date() }]]
+      if (sql.includes('FROM print_jobs')) return [[]]
+      if (sql.includes('FROM printers WHERE status = 1 AND id IN')) return [[{ id: 7 }]]
+      if (sql.includes('FROM print_templates')) return [[{ layout_json: { format: 'zpl', body: '^XA^FO10,10^FD{{code}}^FS^XZ' }, paper_size: 'thermal80' }]]
+      return [[]]
+    },
+  }
+
+  const healthMod = loadModuleInVm('backend/src/modules/print-jobs/printer-health.js', {
+    '../../config/db': { pool: forbiddenPool },
+  })
+  const dispatchMod = loadModuleInVm('backend/src/modules/print-jobs/print-dispatch.js', {
+    '../../config/db': { pool: forbiddenPool },
+    './printer-health': healthMod,
+  })
+  const tplMod = loadModuleInVm('backend/src/modules/print-jobs/labelZplTemplate.js', {
+    '../../config/db': { pool: forbiddenPool },
+  })
+
+  const resolved = await dispatchMod.resolvePrinterForJob({ warehouseId: 1, jobType: 'container_label', contentType: 'zpl', conn: mockConn })
+  assert.equal(resolved.printerId, 7)
+  const zpl = await tplMod.getLabelZplFromDefaultTemplate(6, { code: 'I000001' }, mockConn)
+  assert.match(zpl, /I000001/)
+  assert.equal(poolTouched, false)
+  assert.ok(connQueries.length >= 5)
+})
+
+test('Wave2: oplogs.findAll 空 keyword 不拼 LIKE 也不拼 %undefined%，packages.getByBarcode 与 reports.query 消除全表扫描反模式', async () => {
+  const oplogSqls = []
+  const oplogsSvc = loadModuleInVm('backend/src/modules/oplogs/oplogs.service.js', {
+    '../../config/db': {
+      pool: {
+        async query(sql, params) {
+          oplogSqls.push({ sql, params })
+          if (sql.includes('COUNT(*)')) return [[{ total: 0 }]]
+          return [[]]
+        },
+      },
+    },
+  })
+  await oplogsSvc.findAll({ page: 1, pageSize: 20 })
+  assert.ok(oplogSqls.every(q => !q.sql.includes('LIKE') && !JSON.stringify(q.params).includes('undefined')))
+
+  const pkgSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/packages/packages.service.js'), 'utf8')
+  assert.match(pkgSrc, /WHERE ref_type = 'package' AND ref_id IN \(\$\{allPkgIds/)
+
+  const reportsSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/reports/reports.query.js'), 'utf8')
+  assert.doesNotMatch(reportsSrc, /TIMESTAMPDIFF\(MINUTE,\s*j\.updated_at,\s*NOW\(\)\)/)
+  assert.match(reportsSrc, /j\.updated_at <= DATE_SUB\(NOW\(\), INTERVAL \? MINUTE\)/)
+})

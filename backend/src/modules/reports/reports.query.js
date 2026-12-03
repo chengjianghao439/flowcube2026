@@ -479,14 +479,25 @@ async function fetchRoleWorkbenchRows({ thresholds, scopeWarehouseIds = null, ba
   const oWh = saleDocumentScopeFilter(scopeWarehouseIds, 'o.id')
   // print_failure / waiting_putaway 经容器关联收货任务，用任务仓库过滤
   const cWh = scopeFilter(scopeWarehouseIds, 't.warehouse_id')
-  return {
-    pendingReceiveCount: await fetchOne(
+  const [
+    pendingReceiveCount,
+    pendingReceiveRows,
+    waitingPutawayCount,
+    waitingPutawayRows,
+    printFailureCount,
+    printFailureRows,
+    pendingShipCount,
+    pendingShipRows,
+    belowCostCount,
+    belowCostRows,
+  ] = await Promise.all([
+    fetchOne(
       `SELECT COUNT(*) AS count
        FROM inbound_tasks t
        WHERE t.deleted_at IS NULL AND t.status IN (1, 2)${tWh.sql}`,
       tWh.params,
     ),
-    pendingReceiveRows: await fetchMany(
+    fetchMany(
       `SELECT t.id,
               t.task_no AS title,
               CONCAT(COALESCE(t.supplier_name, '未知供应商'), ' · ', COALESCE(t.purchase_order_no, '混合采购')) AS subtitle,
@@ -502,7 +513,7 @@ async function fetchRoleWorkbenchRows({ thresholds, scopeWarehouseIds = null, ba
     ),
     // 待上架容器是 status=4（CONTAINER_STATUS.PENDING_PUTAWAY），此前这里写成 `status = 0`，
     // 容器根本没有 0 状态，条件恒不成立——岗位工作台/待办的「待上架」卡片一直是空的（2026-09-16 修复）。
-    waitingPutawayCount: await fetchOne(
+    fetchOne(
       `SELECT COUNT(*) AS count
        FROM inventory_containers c
        INNER JOIN inbound_tasks t ON t.id = c.inbound_task_id AND c.warehouse_id = t.warehouse_id
@@ -511,7 +522,7 @@ async function fetchRoleWorkbenchRows({ thresholds, scopeWarehouseIds = null, ba
          AND c.transfer_order_id IS NULL${cWh.sql}`,
       [CONTAINER_STATUS.PENDING_PUTAWAY, ...cWh.params],
     ),
-    waitingPutawayRows: await fetchMany(
+    fetchMany(
       `SELECT c.id,
               c.barcode AS title,
               CONCAT(COALESCE(t.task_no, '收货任务'), ' · ', COALESCE(c.source_ref_no, '待上架')) AS subtitle,
@@ -531,20 +542,19 @@ async function fetchRoleWorkbenchRows({ thresholds, scopeWarehouseIds = null, ba
        LIMIT ${take} OFFSET ${offset}`,
       [CONTAINER_STATUS.PENDING_PUTAWAY, ...cWh.params],
     ),
-    printFailureCount: await fetchOne(
+    fetchOne(
       `SELECT COUNT(*) AS count
        FROM print_jobs j
        INNER JOIN inventory_containers c ON c.id = j.ref_id AND j.ref_type = 'inventory_container'
        INNER JOIN inbound_tasks t ON t.id = c.inbound_task_id
        WHERE c.inbound_task_id IS NOT NULL
          AND (
-           (j.status = 3 AND IFNULL(j.error_message, '') <> 'no printer available')
-           OR (j.status IN (0, 1) AND TIMESTAMPDIFF(MINUTE, j.updated_at, NOW()) >= ?)
-           OR (j.status = 3 AND IFNULL(j.error_message, '') = 'no printer available')
+           j.status = 3
+           OR (j.status IN (0, 1) AND j.updated_at <= DATE_SUB(NOW(), INTERVAL ? MINUTE))
          )${cWh.sql}`,
       [Number(thresholds.printTimeoutMinutes), ...cWh.params],
     ),
-    printFailureRows: await fetchMany(
+    fetchMany(
       `SELECT j.id AS id,
               COALESCE(t.task_no, '收货任务') AS title,
               CONCAT(COALESCE(c.barcode, '库存条码'), ' · ', COALESCE(j.status, 'queued')) AS subtitle,
@@ -561,21 +571,20 @@ async function fetchRoleWorkbenchRows({ thresholds, scopeWarehouseIds = null, ba
        LEFT JOIN inbound_tasks t ON t.id = c.inbound_task_id
        WHERE c.inbound_task_id IS NOT NULL
          AND (
-           (j.status = 3 AND IFNULL(j.error_message, '') <> 'no printer available')
-           OR (j.status IN (0, 1) AND TIMESTAMPDIFF(MINUTE, j.updated_at, NOW()) >= ?)
-           OR (j.status = 3 AND IFNULL(j.error_message, '') = 'no printer available')
+           j.status = 3
+           OR (j.status IN (0, 1) AND j.updated_at <= DATE_SUB(NOW(), INTERVAL ? MINUTE))
          )${cWh.sql}
        ORDER BY j.updated_at DESC,j.id DESC
        LIMIT ${take} OFFSET ${offset}`,
       [Number(thresholds.printTimeoutMinutes), ...cWh.params],
     ),
-    pendingShipCount: await fetchOne(
+    fetchOne(
       `SELECT COUNT(*) AS count
        FROM sale_orders o
        WHERE o.deleted_at IS NULL AND o.status IN (2, 3, 6)${oWh.sql}`,
       oWh.params,
     ),
-    pendingShipRows: await fetchMany(
+    fetchMany(
       `SELECT o.id,
               o.order_no AS title,
               CONCAT(COALESCE(o.customer_name, '未知客户'), ' · ', COALESCE(o.warehouse_name, '未知仓库')) AS subtitle,
@@ -589,7 +598,7 @@ async function fetchRoleWorkbenchRows({ thresholds, scopeWarehouseIds = null, ba
        LIMIT ${take} OFFSET ${offset}`,
       oWh.params,
     ),
-    belowCostCount: await fetchOne(
+    fetchOne(
       `SELECT COUNT(DISTINCT o.id) AS count
        FROM sale_orders o
        INNER JOIN sale_order_items soi ON soi.order_id = o.id
@@ -602,7 +611,7 @@ async function fetchRoleWorkbenchRows({ thresholds, scopeWarehouseIds = null, ba
          AND soi.unit_price < p.cost_price${oWh.sql}`,
       oWh.params,
     ),
-    belowCostRows: await fetchMany(
+    fetchMany(
       `SELECT o.id,
               o.order_no AS title,
               CONCAT(COALESCE(o.customer_name, '未知客户'), ' · 低于进价 ', COUNT(*) , ' 行') AS subtitle,
@@ -624,6 +633,18 @@ async function fetchRoleWorkbenchRows({ thresholds, scopeWarehouseIds = null, ba
        LIMIT ${take} OFFSET ${offset}`,
       oWh.params,
     ),
+  ])
+  return {
+    pendingReceiveCount,
+    pendingReceiveRows,
+    waitingPutawayCount,
+    waitingPutawayRows,
+    printFailureCount,
+    printFailureRows,
+    pendingShipCount,
+    pendingShipRows,
+    belowCostCount,
+    belowCostRows,
   }
 }
 

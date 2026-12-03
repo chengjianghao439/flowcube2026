@@ -283,8 +283,9 @@ async function getStockExportPayload(scopeOrQuery = null) {
      JOIN inventory_warehouses w ON s.warehouse_id=w.id
      LEFT JOIN product_categories c ON p.category_id=c.id
      WHERE p.deleted_at IS NULL AND w.deleted_at IS NULL${sc.sql}${extraSql}
-     ORDER BY w.name,p.code`,
-    params,
+     ORDER BY w.name,p.code
+     LIMIT ?`,
+    [...params, EXPORT_MAX_ROWS + 1],
   )
   return buildExportPayload({
     filenamePrefix: '当前库存',

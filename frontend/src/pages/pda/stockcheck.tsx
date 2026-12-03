@@ -22,6 +22,7 @@ import PdaFlash from '@/components/pda/PdaFlash'
 import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
 import { PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
+import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
 import { getPendingScanChecksApi, getScanCheckItemsApi, saveCheckItemScansApi } from '@/api/stockcheck'
 import { getContainerByBarcodeApi } from '@/api/inventory'
@@ -43,12 +44,13 @@ interface ScannedContainer {
 // ── 待盘点单列表 ──
 function CheckList() {
   const navigate = useNavigate()
+  const isOnline = useNetworkStatus() === 'online'
   const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['pda-stockcheck-pending'],
     // 重进列表必须立刻取最新数据（2026-09-17 验收 ISSUE-017：新派发单据长时间看不到）
     refetchOnMount: 'always',
     queryFn: () => getPendingScanChecksApi().then(r => r ?? []),
-    refetchInterval: 15_000,
+    refetchInterval: isOnline ? 15_000 : false,
   })
   const list: PendingScanCheck[] = data ?? []
   if (isLoading) return <PdaLoading />
