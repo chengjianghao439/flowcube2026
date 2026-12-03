@@ -734,3 +734,56 @@ test('Stage2-PR-B: PDA 盲扫上架与待上架清单、库内移库、按商品
   assert.match(pdaPutaway, /PutawaySelectStep/)
   assert.match(pdaPutaway, /待上架条码清单/)
 })
+
+test('Round2-PR1: Excel 公式注入防护与时间规范化、导出零 Date.slice 残留、回执冒号兼容、分拣过滤与 PDA 5 页重试守卫', () => {
+  // 1) Excel 公式注入防护与时间规范化真实行为校验
+  const { sanitizeExcelCellValue, normalizeExportDateTime } = require('../backend/src/utils/excelExport')
+  assert.equal(sanitizeExcelCellValue('=SUM(A1:A2)'), "'=SUM(A1:A2)")
+  assert.equal(sanitizeExcelCellValue('+cmd|\' /C calc\'!A0'), "'+cmd|' /C calc'!A0")
+  assert.equal(sanitizeExcelCellValue('@SUM(1+1)'), "'@SUM(1+1)")
+  assert.equal(sanitizeExcelCellValue('-2+3'), "'-2+3")
+  assert.equal(sanitizeExcelCellValue('\t=1+1'), "'\t=1+1")
+  assert.equal(sanitizeExcelCellValue('-12.50'), '-12.50')
+  assert.equal(sanitizeExcelCellValue('—'), '—')
+  assert.equal(sanitizeExcelCellValue('正常客户名称'), '正常客户名称')
+
+  const sampleDate = new Date('2026-12-03T10:20:00.000Z')
+  assert.ok(normalizeExportDateTime(sampleDate) instanceof Date, 'Date 对象应保持 Date 交由 fillSheet 转北京时间 Excel 日期')
+  assert.ok(normalizeExportDateTime('2026-12-03T10:20:00.000Z') instanceof Date)
+  assert.equal(normalizeExportDateTime('2026-12-03 18:20:30'), '2026-12-03 18:20')
+
+  // 2) 全量 export 模块禁止再出现 String(...).slice(0, 16/19) 破坏 Date 对象
+  for (const rel of [
+    'backend/src/modules/export/export.wms-ops.js',
+    'backend/src/modules/export/export.finance-ops.js',
+    'backend/src/modules/export/export.service.js',
+    'backend/src/modules/export/export.analytics.js',
+  ]) {
+    const src = fs.readFileSync(path.join(ROOT, rel), 'utf8')
+    assert.doesNotMatch(src, /String\([^)]*\)\.slice\(0,\s*1[69]\)/, `${rel} 不得再对日期字段执行 String(...).slice(0, 16/19)`)
+  }
+
+  // 3) operationRequest.js 兼容点号与冒号 scoped action
+  const opReqSrc = fs.readFileSync(path.join(ROOT, 'backend/src/utils/operationRequest.js'), 'utf8')
+  assert.match(opReqSrc, /\[.:]\(\[1-9]\\d\*\)/)
+  assert.match(opReqSrc, /\$\{baseAction\}:%/)
+
+  // 4) sorting-bins.service.js 过滤改单挂起、已分拣完与未配格任务，且条件删除防并发
+  const sortSvc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/sorting-bins/sorting-bins.service.js'), 'utf8')
+  assert.match(sortSvc, /wt\.adjustment_requested_at IS NULL/)
+  assert.match(sortSvc, /COALESCE\(wti\.sorted_qty,\s*0\) < COALESCE\(wti\.picked_qty,\s*0\)/)
+  assert.match(sortSvc, /DELETE FROM sorting_bins WHERE id=\? AND status=1 AND current_task_id IS NULL/)
+
+  // 5) PDA 5 个关键页补齐 retryExecutor 与 requestBody 防止 not_found 永久锁死
+  for (const rel of [
+    'frontend/src/pages/pda/sort.tsx',
+    'frontend/src/pages/pda/fill.tsx',
+    'frontend/src/pages/pda/split.tsx',
+    'frontend/src/pages/pda/transfer-out.tsx',
+    'frontend/src/pages/pda/transfer-in.tsx',
+  ]) {
+    const src = fs.readFileSync(path.join(ROOT, rel), 'utf8')
+    assert.match(src, /retryExecutor:/, `${rel} 应提供 retryExecutor`)
+    assert.match(src, /requestBody:/, `${rel} 应持久化 requestBody`)
+  }
+})

@@ -1,6 +1,7 @@
 'use strict'
 
 const { collectExportRows, EXPORT_MAX_ROWS } = require('../../utils/exportRows')
+const { normalizeExportDateTime } = require('../../utils/excelExport')
 const disposalService = require('../disposal/disposal.service')
 const stockcheckCycleService = require('../stockcheck/stockcheck.cycle')
 const pickingWavesService = require('../picking-waves/picking-waves.service')
@@ -33,11 +34,11 @@ async function getDisposalsExportPayload(query = {}) {
     total_value: d.totalValue != null ? d.totalValue : '',
     operator_name: d.operatorName || '—',
     approved_by_name: d.approvedByName || '—',
-    approved_at: d.approvedAt ? String(d.approvedAt).slice(0, 16) : '',
+    approved_at: normalizeExportDateTime(d.approvedAt),
     reject_reason: d.rejectReason || '',
-    disposed_at: d.disposedAt ? String(d.disposedAt).slice(0, 16) : '',
+    disposed_at: normalizeExportDateTime(d.disposedAt),
     remark: d.remark || '',
-    created_at: d.createdAt ? String(d.createdAt).slice(0, 16) : '',
+    created_at: normalizeExportDateTime(d.createdAt),
   }))
   return buildExportPayload({
     filenamePrefix: '呆滞处置列表',
@@ -71,11 +72,14 @@ async function getAbcExportPayload(query = {}) {
     product_code: a.productCode,
     product_name: a.productName,
     abc_class: a.abcClass,
-    metric_type_name: a.metricType === 'sold_value' ? '销售额' : a.metricType === 'sold_qty' ? '销量' : a.metricType || '—',
+    metric_type_name: a.metricType === 'sold_value' ? '销售额'
+      : a.metricType === 'sold_qty' ? '销量'
+      : a.metricType === 'stock_value' ? '库存价值'
+      : a.metricType || '—',
     metric_value: a.metricValue,
-    cumulative_pct: a.cumulativePct,
+    cumulative_pct: a.cumulativePct != null ? Math.round(Number(a.cumulativePct) * 10000) / 100 : '',
     window_days: a.windowDays,
-    computed_at: a.computedAt ? String(a.computedAt).slice(0, 16) : '',
+    computed_at: normalizeExportDateTime(a.computedAt),
   }))
   return buildExportPayload({
     filenamePrefix: 'ABC分类结果',
@@ -113,7 +117,7 @@ async function getPickingWavesExportPayload(query = {}) {
     task_count: w.taskCount ?? '',
     operator_name: w.operatorName || '—',
     remark: w.remark || '',
-    created_at: w.createdAt ? String(w.createdAt).slice(0, 16) : '',
+    created_at: normalizeExportDateTime(w.createdAt),
   }))
   return buildExportPayload({
     filenamePrefix: '波次列表',
@@ -141,7 +145,7 @@ async function getUsersExportPayload(query = {}) {
     role_name: u.roleName || '—',
     department_name: u.departmentName || '—',
     is_active: u.isActive ? '启用' : '停用',
-    created_at: u.createdAt ? String(u.createdAt).slice(0, 16) : '',
+    created_at: normalizeExportDateTime(u.createdAt),
   }))
   return buildExportPayload({
     filenamePrefix: '用户列表',
@@ -175,7 +179,7 @@ async function getOplogsExportPayload(query = {}) {
     module: o.module || '',
     status_code: o.statusCode ?? '',
     ip: o.ip || '',
-    created_at: o.createdAt ? String(o.createdAt).slice(0, 19) : '',
+    created_at: normalizeExportDateTime(o.createdAt, { withSeconds: true }),
   }))
   return buildExportPayload({
     filenamePrefix: '操作日志',
@@ -235,7 +239,7 @@ async function getPlasticBoxesExportPayload(query = {}) {
     remaining_qty: b.remainingQty ?? '',
     status_name: Number(b.status) === 1 ? '在库' : '空置',
     unit: b.unit || '',
-    created_at: b.createdAt ? String(b.createdAt).slice(0, 16) : '',
+    created_at: normalizeExportDateTime(b.createdAt),
   }))
   return buildExportPayload({
     filenamePrefix: '塑料盒列表',
@@ -404,7 +408,7 @@ async function getStockcheckExportPayload(query = {}) {
     check_type: Number(c.checkType) === 2 ? `分批盘点${c.scopeValue ? `·${c.scopeValue}` : ''}` : '全盘',
     status_name: c.statusName || '',
     operator_name: c.operatorName || '',
-    created_at: c.createdAt ? String(c.createdAt).slice(0, 16) : '',
+    created_at: normalizeExportDateTime(c.createdAt),
     remark: c.remark || '',
   }))
   return buildExportPayload({
@@ -434,7 +438,7 @@ async function getWarehouseTasksExportPayload(query = {}) {
     status_name: t.statusName || '',
     priority_name: t.priorityName || '',
     assignee_name: t.assigneeName || '',
-    created_at: t.createdAt ? String(t.createdAt).slice(0, 16) : '',
+    created_at: normalizeExportDateTime(t.createdAt),
     remark: t.remark || '',
   }))
   return buildExportPayload({

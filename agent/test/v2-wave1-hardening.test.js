@@ -309,3 +309,56 @@ test('Stage2-PR-A: listToolAuditLogs 支持 days 时间窗过滤并排除超期�
   assert.equal((await store.listToolAuditLogs({ days: 7 })).length, 1);
   assert.equal((await store.listToolAuditLogs({ days: 60 })).length, 2);
 });
+
+test('Round2-PR1: inventory.inspect(product_stock) 正确累加 summary.reserved 与 reservationQuantity，不再恒报 0 预占', async () => {
+  const actor = { id: 1, isSuper: true, permissions: ['*'], warehouseIds: null, unrestrictedWarehouseScope: true };
+  const client = {
+    async get(p) {
+      if (p.startsWith('/api/inventory/query-by-product')) {
+        return {
+          productId: 10,
+          productName: '封箱胶带',
+          unit: '卷',
+          containers: [
+            { warehouseId: 1, remainingQty: 100 },
+            { warehouseId: 2, remainingQty: 50 },
+          ],
+        };
+      }
+      if (p.includes('warehouseId=1')) {
+        return {
+          summary: { activeQuantity: 100, reserved: 80, available: 20, expected: 10, atp: 30 },
+          list: [{ saleOrderId: 1, reservationQuantity: 80 }],
+        };
+      }
+      return {
+        list: [{ saleOrderId: 2, reservationQuantity: 20 }],
+      };
+    },
+  };
+  const out = await registry.get('inventory.inspect').run(client, { action: 'product_stock', productId: 10 }, actor);
+  assert.equal(out.onHand, 150);
+  assert.equal(out.reservedQty, 100);
+  assert.equal(out.available, 50);
+  assert.equal(out.expectedQty, 10);
+  assert.equal(out.atp, 30);
+});
+
+test('Round2-PR1: buildModelMessages 跨过 proposalGuide 收集紧随其后的真实 tool 回执，绝不伪造 aborted:true', () => {
+  const persistedMessages = [
+    { seq: 1, role: 'user', content: '给客户A建销售草稿' },
+    { seq: 2, role: 'assistant', content: '', toolCalls: [{ id: 'tc_r2', type: 'function', function: { name: 'sale__create_draft', arguments: '{}' } }] },
+    { seq: 3, role: 'assistant', content: '已为您准备好待确认预览', metadata: { proposalGuide: true, proposalIds: ['p1'] } },
+    { seq: 4, role: 'tool', toolCallId: 'tc_r2', toolName: 'sale.create_draft', content: JSON.stringify({ ok: true, status: 'succeeded', result: { id: 88, orderNo: 'SO20261204001' } }) },
+  ];
+  const built = buildModelMessages({ systemPrompt: 'sys', persistedMessages, summaryThroughSeq: 0 });
+  const toolMsgs = built.filter(m => m.role === 'tool');
+  assert.equal(toolMsgs.length, 1);
+  assert.equal(toolMsgs[0].tool_call_id, 'tc_r2');
+  const parsed = JSON.parse(toolMsgs[0].content);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.aborted, undefined);
+  assert.equal(parsed.result.orderNo, 'SO20261204001');
+  // proposalGuide 纯 UI 引导消息不应夹在 tool_calls 和 tool 之间
+  assert.equal(built.filter(m => m.role === 'assistant').length, 1);
+});

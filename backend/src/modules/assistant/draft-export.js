@@ -141,14 +141,15 @@ function buildTemplateFieldData(model, section, template) {
   const totalText = formatMoneyFromCents(section.totalCents)
   const builtDateTime = formatBeijingDateTime(model.builtAt || new Date().toISOString())
   const builtDate = builtDateTime.slice(0, 10)
-  const draftStateNote = model.state === 'DONE'
+  const isSaved = model.state === 'succeeded' || model.state === 'DONE'
+  const draftStateNote = isSaved
     ? `正式草稿${model.orderNo ? `（${model.orderNo}）` : ''}`
     : `小满草稿预览（第 ${model.revision || 1} 版，待确认保存）`
   const titleEl = (template.layout?.elements || []).find(e => e.type === 'title')
   const baseTitle = titleEl?.label || (isPurchase ? '采购订单' : '销售订单')
 
   return {
-    title: model.state === 'DONE' ? baseTitle : `${baseTitle}（草稿）`,
+    title: isSaved ? baseTitle : `${baseTitle}（草稿）`,
     orderNo: model.orderNo || `草稿-v${model.revision || 1}`,
     customerName: isPurchase ? '' : (section.counterpartyName || ''),
     supplierName: isPurchase ? (section.counterpartyName || '') : '',

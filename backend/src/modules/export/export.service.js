@@ -2,7 +2,7 @@ const { pool } = require('../../config/db')
 const { collectExportRows, collectSnapshotExportRows, assertExportLimit, EXPORT_MAX_ROWS } = require('../../utils/exportRows')
 const { beijingTodayYmd } = require('../../utils/backendTime')
 const reportsService = require('../reports/reports.service')
-const { ymd } = require('../../utils/excelExport')
+const { ymd, normalizeExportDateTime } = require('../../utils/excelExport')
 const paymentsService = require('../payments/payments.service')
 const receiptsService = require('../payments/payment-receipts.service')
 const statementsService = require('../payments/reconciliation-statements.service')
@@ -35,7 +35,7 @@ function buildExportPayload({ filenamePrefix, sheetName, columns, rows }) {
 async function getPurchaseExportPayload(query) {
   const { startDate, endDate, status, productId, keyword, supplierId, warehouseId, remark, operator, operatorId, overdueOnly, scopeWarehouseIds } = query
   let sql = `SELECT o.order_no,o.supplier_name,o.warehouse_name,
-    CASE o.status WHEN 1 THEN '草稿' WHEN 2 THEN '已确认' WHEN 3 THEN '已收货' WHEN 4 THEN '已取消' END AS status_name,
+    CASE o.status WHEN 1 THEN '草稿' WHEN 2 THEN '已确认' WHEN 3 THEN '已收货' WHEN 4 THEN '已取消' WHEN 5 THEN '待审批' END AS status_name,
     o.total_amount,o.expected_date,o.operator_name,DATE_FORMAT(o.created_at,'%Y-%m-%d %H:%i') AS created_at,o.remark
     FROM purchase_orders o WHERE o.deleted_at IS NULL`
   const params = []
@@ -57,7 +57,7 @@ async function getPurchaseExportPayload(query) {
   if (supplierId) { sql += ' AND o.supplier_id=?'; params.push(+supplierId) }
   if (warehouseId) { sql += ' AND o.warehouse_id=?'; params.push(+warehouseId) }
   if (overdueOnly === 'true') {
-    sql += ' AND o.status IN (1,2) AND o.expected_date IS NOT NULL AND o.expected_date < CURDATE()'
+    sql += ' AND o.status IN (1,2,5) AND o.expected_date IS NOT NULL AND o.expected_date < CURDATE()'
   }
   if (startDate) { sql += ' AND o.created_at >= ?'; params.push(`${startDate} 00:00:00`) }
   if (endDate) { sql += ' AND o.created_at < DATE_ADD(?, INTERVAL 1 DAY)'; params.push(endDate) }
@@ -408,6 +408,7 @@ async function getPurchaseReturnsExportPayload(query = {}) {
       { header: '金额', key: 'total_amount', width: 14 },
       { header: '经办人', key: 'operator_name', width: 12 },
       { header: '创建时间', key: 'created_at', width: 20 },
+      { header: '备注', key: 'remark', width: 24 },
     ],
     rows,
   })
@@ -452,6 +453,7 @@ async function getSaleReturnsExportPayload(query = {}) {
       { header: '金额', key: 'total_amount', width: 14 },
       { header: '经办人', key: 'operator_name', width: 12 },
       { header: '创建时间', key: 'created_at', width: 20 },
+      { header: '备注', key: 'remark', width: 24 },
     ],
     rows,
   })
@@ -709,7 +711,7 @@ async function getFinanceTransactionsExportPayload(query = {}) {
   const { accountId, bizType, direction, startDate, endDate, keyword } = query
   let sql = `SELECT DATE_FORMAT(t.happened_at,'%Y-%m-%d') AS happened_at, a.name AS account_name,
       CASE t.biz_type WHEN 1 THEN '收款' WHEN 2 THEN '付款' WHEN 3 THEN '费用报销'
-                      WHEN 4 THEN '余额调整' WHEN 5 THEN '退货退款' ELSE '其他' END AS biz_type_name,
+                      WHEN 4 THEN '余额调整' WHEN 5 THEN '退货退款' WHEN 6 THEN '供应商退款' ELSE '其他' END AS biz_type_name,
       t.direction, t.amount, t.balance_after, t.biz_no, t.party_name, t.operator_name, t.remark
     FROM finance_account_transactions t
     JOIN finance_accounts a ON a.id = t.account_id
@@ -779,7 +781,7 @@ async function getCreditOverridesExportPayload(query = {}) {
     applicant_name: c.applicantName || '—',
     status_name: c.statusName,
     reject_reason: c.rejectReason || '',
-    created_at: c.createdAt ? String(c.createdAt).slice(0, 16) : '',
+    created_at: normalizeExportDateTime(c.createdAt),
   }))
   return buildExportPayload({
     filenamePrefix: '授信预警列表',
@@ -900,7 +902,7 @@ async function getWaybillsExportPayload(query = {}) {
     receiver_address: w.receiverAddress || '—',
     track_status: logisticsService.trackStatusLabel(w.trackStatus),
     error_message: w.errorMessage || '',
-    created_at: w.createdAt ? String(w.createdAt).slice(0, 16) : '',
+    created_at: normalizeExportDateTime(w.createdAt),
   }))
   return buildExportPayload({
     filenamePrefix: '物流运单列表',

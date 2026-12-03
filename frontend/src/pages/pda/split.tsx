@@ -72,6 +72,16 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
     active,
     action: `plastic_box.repack.${boxId ?? 'none'}`,
     label: '还原整件',
+    retryExecutor: (record, key, config) => {
+      const body = record.metadata?.requestBody as {
+        boxId?: number
+        payload?: { perBoxQty?: number; boxCount?: number; items?: number[] }
+      } | undefined
+      if (!body?.boxId || !body.payload) {
+        throw Error('原还原整件参数不完整，请只查询原结果')
+      }
+      return repackPlasticBoxApi(body.boxId, body.payload, key, 'pda', config)
+    },
     onConfirmed: (res, ctx) => {
       const codes = res.created.map((c) => `${c.barcode}(${c.qty})`).join('、')
       ok(`${ctx.recovered ? '已核对：' : ''}已生成 ${res.created.length} 个整件码：${codes}；盒内余 ${res.boxRemainingAfter}`)
@@ -189,7 +199,7 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
           : repackPlasticBoxApi(boxId, body, requestKey, 'pda'),
         // 原提交快照：原盒 + 原箱数/清单（不依赖界面当前值）
         // remaining 也冻结进快照：重挂后若只剩默认 0，会把原提交清单算成「盒内 0 / 负留量」
-        { boxId, barcode, mode: repackMode, remaining, ...body },
+        { boxId, barcode, mode: repackMode, remaining, ...body, requestBody: { boxId, payload: body } },
       )
       if (res.kind === 'pending') {
         err('结果未确认，请点「确认上次结果」核对原提交，暂勿重复提交')
@@ -288,7 +298,9 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
       <PdaFlash flash={contextCurrent ? flash : null} />
       {!canExecute && <p className="px-4 py-2 text-sm text-warning-ink">当前无拆分执行权限，仍可核对本人原拆分结果。</p>}
       {fixedMode !== 'split' && <PdaCriticalActionNotice {...repackAction}
-        onConfirm={() => void repackAction.confirmPending()} onClear={repackAction.clearPending}
+        onConfirm={() => void repackAction.confirmPending()}
+        onRetry={repackAction.canRetry ? () => { void repackAction.retryPending() } : undefined}
+        onClear={repackAction.clearPending}
         onDismissError={repackAction.clearError} />}
       <PdaSplitRecoveryPanel recovery={splitAction} onError={err} />
 
