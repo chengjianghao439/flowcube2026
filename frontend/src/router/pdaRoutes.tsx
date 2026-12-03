@@ -31,6 +31,7 @@ import {
   PdaTransferOutPage,
   PdaTransferInPage,
   PdaInventoryQueryPage,
+  PdaMovePage,
   PdaPendingRequestsPage,
 } from './pdaPages'
 
@@ -85,6 +86,8 @@ export function pdaRoutes() {
               <Route path="transfer-in/:id" element={<PdaRoutePermission title="调入仓扫码入库" required={[PERMISSIONS.TRANSFER_ORDER_VIEW, PERMISSIONS.TRANSFER_ORDER_EXECUTE]}><PdaTransferInPage /></PdaRoutePermission>} />
               {/* 只读库存查询（无决策入口）：仅需库存查看权限 */}
               <Route path="inventory-query" element={<PdaRoutePermission title="库存查询" required={[PERMISSIONS.INVENTORY_VIEW]}><PdaInventoryQueryPage /></PdaRoutePermission>} />
+              {/* 同仓库内移库（调整在库容器库位，不动库存数量） */}
+              <Route path="move" element={<PdaRoutePermission title="库内移库" required={[PERMISSIONS.INVENTORY_CONTAINER_MOVE]}><PdaMovePage /></PdaRoutePermission>} />
               <Route path="sale-return" element={<PdaRoutePermission title="销售退货" required={[PERMISSIONS.RETURN_ORDER_VIEW]}><PdaSaleReturnListPage /></PdaRoutePermission>} />
               <Route path="sale-return/:id/receive" element={<PdaRoutePermission title="退货收货" required={[PERMISSIONS.RETURN_ORDER_VIEW, PERMISSIONS.RETURN_ORDER_EXECUTE]}><PdaSaleReturnReceivePage /></PdaRoutePermission>} />
               <Route path="sale-return/:id/putaway" element={<PdaRoutePermission title="退货上架" required={[PERMISSIONS.RETURN_ORDER_VIEW, PERMISSIONS.RETURN_ORDER_EXECUTE]}><PdaSaleReturnPutawayPage /></PdaRoutePermission>} />

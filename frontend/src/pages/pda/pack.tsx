@@ -34,6 +34,7 @@ import PdaNextStep from '@/components/pda/PdaNextStep'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import {
   PackageCard,
+  PackSkuProgressCard,
   TaskSelectStep,
   VoidPackageDialog,
 } from './pack/PackComponents'
@@ -839,6 +840,9 @@ export default function PdaPackPage() {
             <PdaStat label="已完成" value={pkgError ? '—' : doneBoxes} accent />
             <PdaStat label="总件数" value={pkgError ? '—' : formatQty(totalItems)} />
           </PdaStatGrid>
+
+          {/* 待装商品进度 */}
+          {!pkgError && <PackSkuProgressCard taskItems={taskDetail.items} activeBoxes={activeBoxes} />}
 
           {/* 箱子列表 */}
           {pkgLoading && <PdaLoading className="h-24" />}

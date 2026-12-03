@@ -97,6 +97,62 @@ export const queryInventoryByBarcodeApi = async (barcode: string) =>
     skipGlobalError: true,
   })
 
+export interface ProductInventoryContainer {
+  containerId: number
+  barcode: string
+  warehouseId: number
+  warehouseName: string
+  locationCode: string | null
+  batchNo: string | null
+  mfgDate: string | null
+  expDate: string | null
+  remainingQty: number
+  containerKind: 'inventory' | 'plastic_box'
+  individual: boolean
+  lockedByTaskId: number | null
+  lockedByTaskNo: string | null
+}
+
+export interface ProductInventoryQueryGroup {
+  productId: number
+  productCode: string
+  productName: string
+  unit: string | null
+  articleNumber: string | null
+  spec: string | null
+  color: string | null
+  totalQty: number
+  containers: ProductInventoryContainer[]
+}
+
+export const queryInventoryByProductKeywordApi = async (keyword: string) =>
+  apiClient.get<ProductInventoryQueryGroup[]>('/inventory/query-by-product', {
+    params: { keyword },
+    skipGlobalError: true,
+  })
+
+export interface AssignContainerLocationResult {
+  containerId: number
+  barcode: string
+  locationCode: string
+}
+
+/** PDA 库内移库：将已上架的 ACTIVE 容器调整到同仓新库位（不改变库存数量） */
+export const assignContainerLocationApi = async (
+  containerId: number,
+  locationId: number,
+  config?: AxiosRequestConfig,
+) =>
+  apiClient.put<AssignContainerLocationResult>(
+    `/inventory/containers/${containerId}/location`,
+    { locationId },
+    {
+      ...config,
+      skipGlobalError: true,
+      headers: { ...config?.headers, 'X-Client': 'pda' },
+    },
+  )
+
 export interface SplitContainerResult {
   sourceContainerId: number
   sourceBarcode: string

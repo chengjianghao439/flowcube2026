@@ -14,7 +14,7 @@ import {
   Inbox, ArrowUpFromLine, ClipboardList, Shuffle,
   ClipboardCheck, Package, Scissors, ScanSearch, Truck, ArrowLeftRight,
   Undo2, PackageX, PencilLine, Smartphone, ShieldAlert, Ban, MoreHorizontal, ChevronDown,
-  Search, LogOut, type LucideIcon,
+  Search, LogOut, MapPin, type LucideIcon,
 } from 'lucide-react'
 import { useAuthStore } from '@/store/authStore'
 import { usePdaRole } from '@/hooks/usePdaRole'
@@ -78,6 +78,7 @@ const ALL_OPS: OpEntry[] = [
   { icon: PencilLine,      label: '改单确认', path: '/pda/adjustments',   perm: PERMISSIONS.WAREHOUSE_TASK_ADJUST_VIEW, tone: 'indigo' },
   // ── 更多（自主操作，收进底部折叠区） ──
   { icon: Scissors,        label: '塑料盒作业', path: '/pda/plastic-box',   perm: PERMISSIONS.INVENTORY_CONTAINER_SPLIT, tone: 'cyan', more: true },
+  { icon: MapPin,          label: '库内移库',   path: '/pda/move',          perm: PERMISSIONS.INVENTORY_CONTAINER_MOVE, tone: 'blue', more: true },
   { icon: Search,          label: '库存查询',   path: '/pda/inventory-query', perm: PERMISSIONS.INVENTORY_VIEW, tone: 'teal', more: true },
 ]
 

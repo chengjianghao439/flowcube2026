@@ -54,7 +54,7 @@ export default function PdaTransferPage() {
     queryKey: ['pda-transfers'],
     // 重进列表必须立刻取最新数据（2026-09-17 验收 ISSUE-017：新派发单据长时间看不到）
     refetchOnMount: 'always',
-    queryFn: () => getTransferListApi({ page: 1, pageSize: 200 }).then(r => r?.list ?? []),
+    queryFn: () => getTransferListApi({ page: 1, pageSize: 200, status: '2,3' }).then(r => r?.list ?? []),
     refetchInterval: isOnline ? 30_000 : false,
   })
   const list = (data ?? []) as TransferOrder[]
