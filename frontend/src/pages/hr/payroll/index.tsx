@@ -5,6 +5,7 @@ import PageHeader from '@/components/shared/PageHeader'
 import { SectionCard } from '@/components/shared/SectionCard'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { AppDialog } from '@/components/shared/AppDialog'
+import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { toast } from '@/lib/toast'
@@ -38,6 +39,7 @@ export default function HrPayrollPage() {
 
   const defaultPeriod = todayYmd().slice(0, 7).replace('-', '')
   const [selectedPayrollId, setSelectedPayrollId] = useState<number | null>(null)
+  const [confirmPayId, setConfirmPayId] = useState<number | null>(null)
   const [empDialogOpen, setEmpDialogOpen] = useState(false)
   const [payrollDialogOpen, setPayrollDialogOpen] = useState(false)
   const [empName, setEmpName] = useState('')
@@ -200,7 +202,7 @@ export default function HrPayrollPage() {
                 )}
                 {detail.status === 2 && (
                   <Button size="sm" className="h-8 gap-1" disabled={payPayroll.isPending}
-                    onClick={() => payPayroll.mutate(detail.id)}>
+                    onClick={() => setConfirmPayId(detail.id)}>
                     <CheckCircle2 className="h-3.5 w-3.5" />确认发放
                   </Button>
                 )}
@@ -305,6 +307,21 @@ export default function HrPayrollPage() {
           <Button className="h-9" disabled={!/^[1-9]\d{3}(0[1-9]|1[0-2])$/.test(newPeriod.trim()) || createPayroll.isPending} onClick={() => createPayroll.mutate()}>创建</Button>
         </div>
       </AppDialog>
+
+      <ConfirmDialog
+        open={confirmPayId != null}
+        title="确认发放工资单"
+        description={`确认发放 ${detail ? `${detail.period}（${detail.payrollNo}）` : '当前工资单'}？发放后将锁定明细并生成工资计提与发放凭证，不可撤销。`}
+        confirmText="确认发放"
+        variant="destructive"
+        loading={payPayroll.isPending}
+        onCancel={() => setConfirmPayId(null)}
+        onConfirm={() => {
+          const targetId = confirmPayId
+          setConfirmPayId(null)
+          if (targetId != null) payPayroll.mutate(targetId)
+        }}
+      />
     </div>
   )
 }

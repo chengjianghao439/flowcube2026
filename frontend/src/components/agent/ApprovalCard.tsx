@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { AlertTriangle, CheckCircle2, Clock, Download, ExternalLink, Loader2, Pencil, RefreshCw, ShieldCheck, XCircle } from 'lucide-react'
 import { downloadProposalDraft } from '@/api/assistant'
+import { toast } from '@/lib/toast'
 import type { AgentProposal } from './types'
 
 interface ApprovalCardProps {
@@ -24,6 +25,7 @@ const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
   failed: { label: '未成功', cls: 'bg-rose-100 text-rose-800 border-rose-200' },
   rejected: { label: '已取消', cls: 'bg-slate-100 text-slate-600 border-slate-200' },
   expired: { label: '预览已过期', cls: 'bg-slate-100 text-slate-600 border-slate-200' },
+  escalated: { label: '已升级审批', cls: 'bg-purple-100 text-purple-800 border-purple-200' },
 }
 
 export default function ApprovalCard({
@@ -64,6 +66,8 @@ export default function ApprovalCard({
       a.click()
       a.remove()
       setTimeout(() => URL.revokeObjectURL(url), 2000)
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : '草稿导出失败，请稍后重试')
     } finally {
       setExporting(null)
     }
@@ -76,6 +80,7 @@ export default function ApprovalCard({
     || proposal.verification?.transferNo
     || proposal.verification?.checkNo
     || proposal.verification?.claimNo
+    || proposal.verification?.refundNo
 
   return (
     <div className="mt-2.5 rounded-xl border border-slate-200 bg-white shadow-sm overflow-hidden">

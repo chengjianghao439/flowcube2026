@@ -113,7 +113,7 @@ export default function PriceChangePage() {
   const canUpdate = can(PERMISSIONS.PRODUCT_UPDATE)
   const canApprove = can(PERMISSIONS.APPROVAL_TASK_VIEW)
   const [manualDetailOpen, setManualDetailOpen] = useState(false)
-  const handoff = useApprovalDetailHandoff('/price-change', 'product.view', readPriceChange, createOpen || productFinderOpen || !!rejectTarget || !!cancelTarget || manualDetailOpen)
+  const handoff = useApprovalDetailHandoff('/price-change', PERMISSIONS.PRODUCT_VIEW, readPriceChange, createOpen || productFinderOpen || !!rejectTarget || !!cancelTarget || manualDetailOpen)
   const scope = useApprovalReadScope()
   const active = useActiveWorkspaceTab()
   const canReadReference = can(PERMISSIONS.PRODUCT_VIEW)

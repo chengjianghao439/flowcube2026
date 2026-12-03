@@ -10,6 +10,7 @@ const logger = require('../../utils/logger')
 const { lockAccountingCompany } = require('./accounting.period-lock')
 
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100
+const round4 = (n) => Math.round((Number(n) || 0) * 10000) / 10000
 const optionalText = (value) => String(value ?? '').trim() || null
 
 // 发票日期序列化：DB 读出的 Date 对象 → 'YYYY-MM-DD'（String(Date) 会得到 'Sun Aug 09 2026...'，
@@ -322,7 +323,7 @@ async function createInvoice(d, operator, companyId = 1) {
           source_type, source_id, source_no, remark, operator_id, operator_name, company_id)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)`,
       [v.type, code, v.no, v.party, taxNo,
-       v.noTax, round2(d.taxRate), v.tax, v.withTax, fmtDate(d.invoiceDate),
+       v.noTax, round4(d.taxRate), v.tax, v.withTax, fmtDate(d.invoiceDate),
        source.sourceType, source.sourceId, source.sourceNo, d.remark || null,
        operator?.userId || null, operator?.username || null, cid])
     await conn.commit()
@@ -445,7 +446,7 @@ async function updateInvoice(id, d, operator, companyId = 1) {
          source_type=?, source_id=?, source_no=?, remark=?, revision = revision + 1
        WHERE id=? AND status=1 AND revision=? AND company_id=? AND deleted_at IS NULL`,
       [code, v.no, v.party, taxNo,
-       v.noTax, round2(d.taxRate ?? cur.taxRate), v.tax, v.withTax, date,
+       v.noTax, round4(d.taxRate ?? cur.taxRate), v.tax, v.withTax, date,
        source.sourceType, source.sourceId, source.sourceNo, d.remark ?? cur.remark,
        Number(id), clientRev, cid])
     if (r.affectedRows !== 1) {

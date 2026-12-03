@@ -538,14 +538,12 @@ async function scenarioContainerCarriesPurchaseOwnership(ctx, log, token) {
 }
 
 // ───────────────────────────────────────────────────────────────────────────
-// P1-3：超收闸门必须是「比例 OR 金额」双闸门；任何超收都要留痕
+// P1-3：严格禁止超收（任意超出应到数量的收货均直接 400 拒绝，且不向 PDA 暴露采购金额）
 // ───────────────────────────────────────────────────────────────────────────
 async function scenarioOverReceiveDualGate(ctx, log, token) {
-  log.section('P1-3 超收：比例 OR 金额双闸门 + 全量留痕')
+  log.section('P1-3 严格禁止超收（任意超收直接 400 OVER_RECEIVE_NOT_ALLOWED）')
   const { http, pool, warehouse, supplier, pdaHeaders } = ctx
 
-  // 贵重商品：应到 100 件 × 100 元。超收 10 件 = 10%，低于 20% 比例闸门，
-  // 但金额 1000 元远超默认 500 元闸门——这正是纯比例阈值放行的危险区间。
   const pricey = await createTestProduct(pool, 'overamt')
   const poId = await seedPurchase(http, token, { supplier, warehouse, product: pricey, quantity: 100, unitPrice: 100 })
   const taskResp = await http.post('/api/inbound-tasks', { token, json: { poId } })
@@ -556,13 +554,15 @@ async function scenarioOverReceiveDualGate(ctx, log, token) {
     token, headers: pdaHeaders(), json: { productId: Number(pricey.id), packages: [{ qty: 110 }] },
   })
   log.assert(
-    '★P1-3 超收 10%（低于比例闸门）但金额 1000 元时被拦下要求确认（修复前静默放行并自动计入应付）',
-    blocked.status === 409 && blocked.data?.code === 'OVER_RECEIVE_CONFIRM_REQUIRED',
+    '★P1-3 超收 10 件直接返回 400 OVER_RECEIVE_NOT_ALLOWED（系统不允许超收）',
+    blocked.status === 400 && blocked.data?.code === 'OVER_RECEIVE_NOT_ALLOWED',
     `status=${blocked.status} code=${blocked.data?.code} msg=${blocked.data?.message}`,
   )
   log.assert(
-    '★P1-3 拦截信息里带出金额影响，便于现场判断是不是真多送了这么多货',
-    Number(blocked.data?.data?.overAmount) === 1000 && (blocked.data?.data?.reasons || []).includes('amount'),
+    '★P1-3 错误载荷仅返回数量维度，不向 PDA 暴露采购单价或金额',
+    Number(blocked.data?.data?.overQty) === 10
+      && blocked.data?.data?.overAmount === undefined
+      && blocked.data?.data?.unitPrice === undefined,
     JSON.stringify(blocked.data?.data),
   )
 
@@ -571,67 +571,38 @@ async function scenarioOverReceiveDualGate(ctx, log, token) {
   )
   log.assert('被拦下时一件都没入账（事务完整回滚）', Number(beforeCount.q) === 0, `received=${beforeCount.q}`)
 
-  const badReason = await http.post(`/api/inbound-tasks/${taskId}/receive`, {
-    token, headers: pdaHeaders(),
-    json: { productId: Number(pricey.id), packages: [{ qty: 110 }], confirmOverReceive: true, overReceiveReason: 'whatever' },
-  })
-  log.assert(
-    '★P1-8 原因码只接受约定枚举，乱传直接 400（防止塞自由文本绕过追溯）',
-    badReason.status === 400,
-    `status=${badReason.status} ${JSON.stringify(badReason.data).slice(0, 120)}`,
-  )
-
-  const confirmed = await http.post(`/api/inbound-tasks/${taskId}/receive`, {
+  const forced = await http.post(`/api/inbound-tasks/${taskId}/receive`, {
     token, headers: pdaHeaders(),
     json: {
       productId: Number(pricey.id), packages: [{ qty: 110 }],
       confirmOverReceive: true, overReceiveReason: 'supplier_over_delivery',
     },
   })
-  log.assert('确认后可以正常收货', confirmed.ok, JSON.stringify(confirmed.data).slice(0, 200))
-
-  const events = await dbQuery(
-    pool,
-    `SELECT payload_json FROM inbound_task_events WHERE task_id=? AND event_type='over_receive'`,
-    [taskId],
-  )
-  const payload = readPayload(events[0])
   log.assert(
-    '★P1-3 超收写入独立事件留痕，含数量/金额/闸门原因（修复前单据上不留任何异常痕迹）',
-    events.length === 1 && Number(payload?.overQty) === 10 && Number(payload?.overAmount) === 1000
-      && payload?.confirmed === true,
-    JSON.stringify(payload),
-  )
-  log.assert(
-    '★P1-8 留痕里带着现场选的超收原因码（财务据此区分「真多送」和「扫错了」）',
-    payload?.reasonCode === 'supplier_over_delivery',
-    JSON.stringify(payload?.reasonCode),
+    '★P1-3 即使携带历史 confirmOverReceive 参数也必须被 400 拒绝',
+    forced.status === 400 && forced.data?.code === 'OVER_RECEIVE_NOT_ALLOWED',
+    `status=${forced.status} code=${forced.data?.code}`,
   )
 
-  // 小额超收：既不到比例闸门也不到金额闸门 → 不打断现场，但同样要留痕
+  const exact = await http.post(`/api/inbound-tasks/${taskId}/receive`, {
+    token, headers: pdaHeaders(),
+    json: { productId: Number(pricey.id), packages: [{ qty: 100 }] },
+  })
+  log.assert('按应到数量（100 件）收货可以正常完成', exact.ok, JSON.stringify(exact.data).slice(0, 200))
+
+  // 小额超收同样严格拒绝（不再存在豁免阈值）
   const cheap = await createTestProduct(pool, 'overlow')
   const poId2 = await seedPurchase(http, token, { supplier, warehouse, product: cheap, quantity: 100, unitPrice: 1 })
   const taskResp2 = await http.post('/api/inbound-tasks', { token, json: { poId: poId2 } })
   const taskId2 = Number(taskResp2.data?.data?.taskId)
   await http.post(`/api/inbound-tasks/${taskId2}/submit`, { token })
   const smallOver = await http.post(`/api/inbound-tasks/${taskId2}/receive`, {
-    token, headers: pdaHeaders(), json: { productId: Number(cheap.id), packages: [{ qty: 110 }] },
+    token, headers: pdaHeaders(), json: { productId: Number(cheap.id), packages: [{ qty: 101 }] },
   })
   log.assert(
-    '小额超收（10 件 × 1 元）不打断现场作业，直接放行',
-    smallOver.ok,
-    `status=${smallOver.status} ${JSON.stringify(smallOver.data).slice(0, 160)}`,
-  )
-  const events2 = await dbQuery(
-    pool,
-    `SELECT payload_json FROM inbound_task_events WHERE task_id=? AND event_type='over_receive'`,
-    [taskId2],
-  )
-  const payload2 = readPayload(events2[0])
-  log.assert(
-    '★P1-3 未触发闸门的超收也留痕（gateTriggered=false），财务日终能捞到全部超收',
-    events2.length === 1 && Number(payload2?.overQty) === 10 && payload2?.gateTriggered === false,
-    JSON.stringify(payload2),
+    '★P1-3 小额超收（多收 1 件）同样直接 400 拒绝',
+    smallOver.status === 400 && smallOver.data?.code === 'OVER_RECEIVE_NOT_ALLOWED',
+    `status=${smallOver.status} code=${smallOver.data?.code}`,
   )
 }
 

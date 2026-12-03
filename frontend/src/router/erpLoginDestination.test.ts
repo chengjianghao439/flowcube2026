@@ -49,3 +49,8 @@ test('仅有账款查看权时，有权来源优先于默认供应商往来并�
 test('管理员默认落地进入小满', () => {
   expect(resolveErpLoginDestination({ roleId: 1, permissions: [] })).toBe('/assistant')
 })
+
+test('默认登录落点不会落入新建表单子路由（如 /sale/new-kit 或 /disposals/new）', () => {
+  expect(resolveErpLoginDestination({ roleId: 99, permissions: ['sale.order.create'] })).toBe('/no-access')
+  expect(resolveErpLoginDestination({ roleId: 99, permissions: ['inventory.disposal.create'] })).toBe('/no-access')
+})

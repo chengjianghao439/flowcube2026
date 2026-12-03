@@ -113,6 +113,6 @@ test('requirePermission / requireAnyPermission 全角色经 loadRolePermissions 
 test('assistant.routes.js 仍显式挂载 loadRolePermissions 以保障小满运行时读取 req.user.permissions', () => {
   const src = fs.readFileSync(path.join(root, 'backend/src/modules/assistant/assistant.routes.js'), 'utf8')
   const loadIdx = src.indexOf('router.use(loadRolePermissions)')
-  const permIdx = src.indexOf('router.use(requirePermission(PERMISSIONS.ASSISTANT_USE))')
-  assert.ok(loadIdx > 0 && permIdx > loadIdx, 'assistant.routes.js 必须在 requirePermission 之前挂载 loadRolePermissions')
+  const permIdx = src.indexOf('router.use(requireAnyPermission([PERMISSIONS.ASSISTANT_USE, PERMISSIONS.KNOWLEDGE_MANAGE]))')
+  assert.ok(loadIdx > 0 && permIdx > loadIdx, 'assistant.routes.js 必须在权限门之前挂载 loadRolePermissions')
 })

@@ -146,7 +146,7 @@ function FormView({ closeTab, tabPath, editOrder, onSaved }: {
     : !!(fromWarehouseId || toWarehouseId || remark || items.length)
   useDirtyGuard(tabPath, canEdit && isDirty)
 
-  const createMutate = useMutation({ mutationFn: createTransferApi })
+  const createMutate = useMutation({ mutationFn: (d: Parameters<typeof createTransferApi>[0]) => createTransferApi(d) })
   const updateMutate = useMutation({ mutationFn: (v: { id: number; data: Parameters<typeof updateTransferApi>[1] }) => updateTransferApi(v.id, v.data) })
   const saving = submitLocked || createMutate.isPending || updateMutate.isPending
 

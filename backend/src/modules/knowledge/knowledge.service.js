@@ -125,7 +125,7 @@ async function syncDocumentChunks(conn, documentId, chunks) {
   )
 }
 
-function formatDocumentRow(row, docCategories = [], catIndex = null, selectedCategoryId = null) {
+function formatDocumentRow(row, docCategories = [], catIndex = null, selectedCategoryId = null, ancestorIdSet = null) {
   const bound = docCategories.map(dc => {
     const live = catIndex?.byId.get(Number(dc.category_id))
     return {
@@ -136,6 +136,10 @@ function formatDocumentRow(row, docCategories = [], catIndex = null, selectedCat
     }
   })
   const directMatch = selectedCategoryId != null && bound.some(c => c.categoryId === Number(selectedCategoryId))
+  const inheritedFromAncestor = selectedCategoryId != null
+    && row.scope_type === 'category'
+    && !directMatch
+    && (ancestorIdSet ? bound.some(c => ancestorIdSet.has(c.categoryId)) : bound.length > 0)
   return {
     id: Number(row.id),
     docType: row.doc_type,
@@ -152,7 +156,7 @@ function formatDocumentRow(row, docCategories = [], catIndex = null, selectedCat
     tags: typeof row.tags_json === 'string' ? (safeJsonParse(row.tags_json, 'kb.tags') || []) : (row.tags_json || []),
     chunkCount: row.chunk_count != null ? Number(row.chunk_count) : undefined,
     categories: bound,
-    inherited: selectedCategoryId != null && row.scope_type === 'category' && !directMatch && bound.length > 0,
+    inherited: inheritedFromAncestor,
     createdByName: row.created_by_name || '',
     updatedByName: row.updated_by_name || '',
     createdAt: row.created_at,
@@ -186,12 +190,15 @@ async function listDocuments({ docType, scopeType, categoryId, includeInherited 
   }
 
   let selectedCatId = null
+  let ancestorIdSet = null
   if (categoryId != null && String(categoryId).trim() !== '') {
     selectedCatId = Number(categoryId)
     if (Number.isSafeInteger(selectedCatId) && selectedCatId > 0) {
       const targetIds = new Set(catIndex.descendantIdsOf(selectedCatId))
+      ancestorIdSet = new Set(catIndex.ancestorIdsOf(selectedCatId))
+      ancestorIdSet.delete(selectedCatId)
       if (includeInherited) {
-        for (const anc of catIndex.ancestorIdsOf(selectedCatId)) targetIds.add(anc)
+        for (const anc of ancestorIdSet) targetIds.add(anc)
       }
       const idList = [...targetIds]
       where.push(`EXISTS (SELECT 1 FROM ai_kb_document_categories dc WHERE dc.document_id = d.id AND dc.category_id IN (${idList.map(() => '?').join(',')}))`)
@@ -238,7 +245,7 @@ async function listDocuments({ docType, scopeType, categoryId, includeInherited 
   }
 
   return {
-    list: rows.map(r => formatDocumentRow(r, catMap.get(Number(r.id)) || [], catIndex, selectedCatId)),
+    list: rows.map(r => formatDocumentRow(r, catMap.get(Number(r.id)) || [], catIndex, selectedCatId, ancestorIdSet)),
     total: Number(countRow?.total || 0),
     page: safePage,
     pageSize: safeSize,

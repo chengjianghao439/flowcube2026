@@ -18,6 +18,7 @@ import {
 import { getContainerByBarcodeApi } from '@/api/inventory'
 import type { PickSuggestionItem, PickSuggestionContainer } from '@/api/warehouse-tasks'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
+import { Button } from '@/components/ui/button'
 import PdaHeader from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
@@ -385,6 +386,28 @@ export default function PdaTaskPage() {
   const items: PickSuggestionItem[] = sugData?.items ?? []
   const totalReq  = items.reduce((s,i) => s + i.requiredQty, 0)
   const totalPick = items.reduce((s,i) => s + i.pickedQty,   0)
+  const allItemsPicked = items.length > 0 && items.every(i => i.remaining <= 0)
+  const canManualReady = allItemsPicked && task?.status === WT_STATUS.PICKING
+
+  const handleManualReady = useCallback(async () => {
+    if (scanInFlight.current || pickAction.submitBlocked || readyAction.submitBlocked) return
+    scanInFlight.current = true
+    setScanning(true)
+    try {
+      const readyResult = await readyAction.run((requestKey, config) =>
+        (config ? readyToShipApi(taskId, requestKey, config) : readyToShipApi(taskId, requestKey)).then(result => result ?? { taskId }),
+      )
+      if (readyResult.kind === 'pending') {
+        setPendingScan({ requestKey: readyResult.requestKey, action: 'ready' })
+        warn('网络中断，完成拣货的结果待确认。请先核对原任务状态。')
+      }
+    } catch (e: unknown) {
+      err(formatPdaActionError(e, '完成拣货失败，请重试'))
+    } finally {
+      scanInFlight.current = false
+      setScanning(false)
+    }
+  }, [err, pickAction.submitBlocked, readyAction, taskId, warn])
 
   const currentHandoff = handoffTask?.id === taskId ? handoffTask : null
   const nextStatus = currentHandoff?.status ?? (finished?.id === taskId ? finished.status : undefined)
@@ -479,6 +502,16 @@ export default function PdaTaskPage() {
         需要手输时点「手动输入」按钮才渲染输入框并唤起软键盘（2026-09-17 用户要求）。
       */}
       <PdaBottomBar>
+        {canManualReady && (
+          <Button
+            size="pda"
+            className="w-full"
+            disabled={isLoading || taskError || suggestionError || scanning || pickAction.submitBlocked || readyAction.submitBlocked}
+            onClick={() => { void handleManualReady() }}
+          >
+            {scanning ? '提交中…' : '完成拣货'}
+          </Button>
+        )}
         <PdaScanner
           onScan={handleScan}
           resolution={pendingScan && (pendingScan.action === 'pick' ? pickAction : readyAction).phase === 'failed'

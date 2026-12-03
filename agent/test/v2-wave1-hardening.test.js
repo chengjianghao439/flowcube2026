@@ -287,3 +287,12 @@ test('Wave2: FlowClient 在外部 signal 中止时立即抛出 AbortError 停止
     err => err?.name === 'AbortError',
   );
 });
+
+test('FuncAudit-P0: 小满导出路径与单据跳转路由均指向真实有效端点', async () => {
+  const { EXPORT_ALLOWLIST, DOC_ENDPOINT_MAP } = await import('../src/tools/action-permissions.js');
+  assert.equal(EXPORT_ALLOWLIST.inventory_stock.path, '/export/stock');
+  assert.equal(DOC_ENDPOINT_MAP.procurement_plan.route(42), '/procurement/42');
+  assert.equal(DOC_ENDPOINT_MAP.stockcheck.route(42), '/stockcheck');
+  assert.equal(DOC_ENDPOINT_MAP.disposal.route(42), '/disposals');
+  assert.equal(DOC_ENDPOINT_MAP.warehouse_task.route(42), '/picking-waves');
+});

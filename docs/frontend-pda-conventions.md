@@ -809,7 +809,7 @@ PDA Header、Stat、Section、Scanner、反馈与恢复提示消费共享 surfac
 
 设备绑定页分别提供“输入二维码内容”和“输入设备码与密钥”。ERP 设备登记及编辑在所属仓库字段旁说明设备限制及登录账号仓库范围。设备状态未读取时提示重新登录查看所属仓库。仓库默认值与服务端登记权限沿现行规则。
 
-`PdaDialog` 统一超收/更新浮层的 dialog 标题、描述、焦点边界、短屏内部滚动和固定操作区。portalled Content 在打开期间带 `data-pda-scan-paused="true"`；`usePdaScanner` 在键盘、原生回调及延迟 flush 同步检查，浮层关闭后恢复原监听。强制超收原因仍默认未选、确认仍禁用；不新增自动写入或原键重放。
+`PdaDialog` 统一更新浮层等 PDA 弹窗的 dialog 标题、描述、焦点边界、短屏内部滚动和固定操作区（超收功能已于 2026-12-03 下线，`PdaOverReceiveDialog` 已移除）。portalled Content 在打开期间带 `data-pda-scan-paused="true"`；`usePdaScanner` 在键盘、原生回调及延迟 flush 同步检查，浮层关闭后恢复原监听。不新增自动写入或原键重放。
 
 初始与次级读取失败显示失败和重试，不能显示为不存在、持续加载或零箱。成功空结果才使用空态；打包读取失败仍保留原待确认定位与确认入口，不能因刷新错误清 pending。收货缓存读取失败保留原输入并阻止新的登记。PDA 必要按钮和人工数量输入至少44px；较长操作名允许换行。Scanner 显式区分 busy 与暂停原因，待核对/完成不伪装为正在处理。
 
