@@ -266,10 +266,15 @@ function writeReadyFileAtomic(filePath, content) {
 }
 
 function rejectHttp404(socket) {
+  socket.on('error', () => {})
   try {
     socket.end('HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+    const kill = setTimeout(() => {
+      try { socket.destroy() } catch { /* ignore */ }
+    }, 2000)
+    kill.unref()
   } catch {
-    socket.destroy()
+    try { socket.destroy() } catch { /* ignore */ }
   }
 }
 
@@ -351,12 +356,25 @@ function startServer(opts) {
     : () => http.createServer()
 
   const server = createHttpServer()
+  server.on('clientError', (_err, socket) => {
+    if (socket) {
+      socket.on('error', () => {})
+      try { socket.destroy() } catch { /* ignore */ }
+    }
+  })
+  server.on('tlsClientError', (_err, socket) => {
+    if (socket) {
+      socket.on('error', () => {})
+      try { socket.destroy() } catch { /* ignore */ }
+    }
+  })
   server.on('request', (_req, res) => {
     res.writeHead(404, { 'Content-Length': '0', Connection: 'close' })
     res.end()
   })
 
   server.on('upgrade', (req, socket, head) => {
+    socket.on('error', () => {})
     if (activeSessions.size >= MAX_ACTIVE_CLIENTS) {
       rejectHttp404(socket)
       return
@@ -551,6 +569,9 @@ function startClient(opts) {
   const hostHeader = parsedUrl.port ? `${targetHost}:${targetPort}` : targetHost
 
   const udp = dgram.createSocket('udp4')
+  udp.on('error', err => {
+    if (!initialReady) failInitial(err && err.message ? err.message : '本地 UDP 错误')
+  })
   let wgLocalClientPort = 0
   let activeWs = null
   let initialReady = false

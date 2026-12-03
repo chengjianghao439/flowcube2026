@@ -825,7 +825,7 @@ test('wg-ws-relay 端到端通过 TLS + X25519 预认证转发 WireGuard 报文�
   })
   assert.equal(probeStatus, 404)
 
-  // 2) 未登记 peer 私钥握手必须快速失败且返回非 0
+  // 2) 未登记 peer 私钥握手必须快速失败且返回非 0，且客户端立即 RST 不得导致服务端进程退出
   const rogueRun = spawnSync(process.execPath, [
     path.join(root, 'scripts/wg-ws-relay.js'),
     '--mode', 'client',
@@ -840,6 +840,17 @@ test('wg-ws-relay 端到端通过 TLS + X25519 预认证转发 WireGuard 报文�
   })
   assert.notEqual(rogueRun.status, 0)
   assert.match(rogueRun.stderr, /404/)
+
+  await new Promise(resolve => {
+    const rstSock = tls.connect({ host: '127.0.0.1', port: serverPort, ca: fs.readFileSync(certFile) }, () => {
+      rstSock.write('GET /_ops/wg-tunnel HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n\r\n')
+      if (typeof rstSock.resetAndDestroy === 'function') rstSock.resetAndDestroy()
+      else rstSock.destroy()
+      setTimeout(resolve, 50)
+    })
+    rstSock.on('error', () => resolve())
+  })
+  assert.equal(serverProc.exitCode, null, '非法 Upgrade + TCP RST 不得使服务端桥接进程崩溃')
 
   // 3) 同一签名与 nonce 重放第 2 次必须返回 404
   const spkiPrefix = Buffer.from('302a300506032b656e032100', 'hex')
