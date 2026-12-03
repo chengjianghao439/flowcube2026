@@ -813,7 +813,7 @@ test('wg-ws-relay 端到端通过 TLS + X25519 预认证转发 WireGuard 报文�
   // 1) 未授权普通 HTTPS 访问必须返回 404
   const probeStatus = await new Promise((resolve, reject) => {
     const req = https.get({
-      hostname: 'localhost',
+      hostname: '127.0.0.1',
       port: serverPort,
       path: '/_ops/wg-tunnel',
       ca: fs.readFileSync(certFile),
@@ -829,7 +829,7 @@ test('wg-ws-relay 端到端通过 TLS + X25519 预认证转发 WireGuard 报文�
   const rogueRun = spawnSync(process.execPath, [
     path.join(root, 'scripts/wg-ws-relay.js'),
     '--mode', 'client',
-    '--url', `wss://localhost:${serverPort}/_ops/wg-tunnel`,
+    '--url', `wss://127.0.0.1:${serverPort}/_ops/wg-tunnel`,
     '--private-key-file', rogueKeyFile,
     '--server-public-key', serverKp.pubB64,
     '--ready-file', path.join(dir, 'rogue.ready'),
@@ -851,10 +851,10 @@ test('wg-ws-relay 端到端通过 TLS + X25519 预认证转发 WireGuard 报文�
   const nonce = crypto.randomBytes(16).toString('hex')
   const hmac = crypto.createHmac('sha256', authKey).update(`flowcube-wg-ws-v1\n/_ops/wg-tunnel\n${clientKp.pubB64}\n${ts}\n${nonce}`).digest('hex')
   const sendUpgrade = () => new Promise((resolve, reject) => {
-    const s = tls.connect({ host: 'localhost', port: serverPort, servername: 'localhost', ca: fs.readFileSync(certFile) }, () => {
+    const s = tls.connect({ host: '127.0.0.1', port: serverPort, ca: fs.readFileSync(certFile) }, () => {
       s.write([
         'GET /_ops/wg-tunnel HTTP/1.1',
-        `Host: localhost:${serverPort}`,
+        `Host: 127.0.0.1:${serverPort}`,
         'Upgrade: websocket',
         'Connection: Upgrade',
         `Sec-WebSocket-Key: ${crypto.randomBytes(16).toString('base64')}`,
@@ -881,7 +881,7 @@ test('wg-ws-relay 端到端通过 TLS + X25519 预认证转发 WireGuard 报文�
   const clientProc = spawn(process.execPath, [
     path.join(root, 'scripts/wg-ws-relay.js'),
     '--mode', 'client',
-    '--url', `wss://localhost:${serverPort}/_ops/wg-tunnel`,
+    '--url', `wss://127.0.0.1:${serverPort}/_ops/wg-tunnel`,
     '--private-key-file', clientKeyFile,
     '--server-public-key', serverKp.pubB64,
     '--ready-file', clientReady,

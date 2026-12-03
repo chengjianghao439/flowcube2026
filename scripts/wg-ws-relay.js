@@ -17,6 +17,7 @@ const dgram = require('node:dgram')
 const fs = require('node:fs')
 const http = require('node:http')
 const https = require('node:https')
+const net = require('node:net')
 const path = require('node:path')
 const tls = require('node:tls')
 const { execFileSync } = require('node:child_process')
@@ -606,13 +607,16 @@ function startClient(opts) {
     const nonce = crypto.randomBytes(16).toString('hex')
     const authHex = computeUpgradeHmacHex(authKey, targetPath, clientPubB64, tsSec, nonce)
 
-    const sock = tls.connect({
+    const tlsOpts = {
       host: targetHost,
       port: targetPort,
-      servername: targetHost,
       rejectUnauthorized: true,
       ALPNProtocols: ['http/1.1'],
-    })
+    }
+    if (net.isIP(targetHost) === 0) {
+      tlsOpts.servername = targetHost
+    }
+    const sock = tls.connect(tlsOpts)
 
     let upgraded = false
     let closed = false
