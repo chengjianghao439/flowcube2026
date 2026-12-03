@@ -1068,6 +1068,82 @@ async function queryByProduct({ productId, warehouseId, scopeWarehouseIds = null
 }
 
 /**
+ * PDA 只读库存查询（按商品关键词查库位）：支持编码/名称/货号模糊匹配，
+ * 返回按商品分组的在库 ACTIVE 容器及库位分布（上限 100 个容器）。
+ * 复用 scopeFilter 过滤仓库数据权限；不提供任何写操作。
+ */
+async function queryByProductKeyword({ keyword, warehouseId = null, scopeWarehouseIds = null }) {
+  const kw = String(keyword || '').trim()
+  if (!kw) throw new AppError('请输入商品编码、名称或货号', 400)
+  if (kw.length > 80) throw new AppError('搜索关键词过长', 400)
+  const scope = scopeFilter(scopeWarehouseIds, 'c.warehouse_id')
+  const wh = warehouseId ? Number(warehouseId) : null
+  const whCond = wh ? 'AND c.warehouse_id = ?' : ''
+  const like = `%${kw}%`
+  const params = wh ? [like, like, like, wh, ...scope.params] : [like, like, like, ...scope.params]
+  const [rows] = await pool.query(
+    `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
+            c.remaining_qty, c.initial_qty, c.unit,
+            c.batch_no, c.mfg_date, c.exp_date,
+            c.locked_by_task_id,
+            p.code AS product_code, p.name AS product_name, p.article_number, p.spec, p.color,
+            w.name AS warehouse_name,
+            loc.code AS location_code,
+            lt.task_no AS locked_task_no
+     FROM inventory_containers c
+     JOIN product_items p ON p.id = c.product_id
+     JOIN inventory_warehouses w ON w.id = c.warehouse_id
+     LEFT JOIN warehouse_locations loc ON loc.id = c.location_id
+     LEFT JOIN warehouse_tasks lt ON lt.id = c.locked_by_task_id
+     WHERE c.status = 1 AND c.deleted_at IS NULL
+       AND (c.is_legacy = 0 OR c.is_legacy IS NULL)
+       AND (p.code LIKE ? OR p.name LIKE ? OR p.article_number LIKE ?)
+       ${whCond}
+       ${scope.sql}
+     ORDER BY p.code ASC, c.warehouse_id ASC, loc.code ASC, c.id ASC
+     LIMIT 100`,
+    params,
+  )
+  if (!rows.length) return []
+  const groups = new Map()
+  for (const r of rows) {
+    let g = groups.get(r.product_id)
+    if (!g) {
+      g = {
+        productId:     r.product_id,
+        productCode:   r.product_code,
+        productName:   r.product_name,
+        unit:          r.unit,
+        articleNumber: r.article_number || null,
+        spec:          r.spec || null,
+        color:         r.color || null,
+        totalQty:      0,
+        containers:    [],
+      }
+      groups.set(r.product_id, g)
+    }
+    const qty = Number(r.remaining_qty)
+    g.totalQty = Math.round((g.totalQty + qty) * 100) / 100
+    g.containers.push({
+      containerId:    r.id,
+      barcode:        r.barcode,
+      warehouseId:    r.warehouse_id,
+      warehouseName:  r.warehouse_name,
+      locationCode:   r.location_code || null,
+      batchNo:        r.batch_no     || null,
+      mfgDate:        r.mfg_date     || null,
+      expDate:        r.exp_date     || null,
+      remainingQty:   qty,
+      containerKind:  Number(r.container_type) === 2 || /^B/i.test(String(r.barcode || '')) ? 'plastic_box' : 'inventory',
+      individual:     Number(r.container_type) === 1 && Number(r.initial_qty) === 1,
+      lockedByTaskId: r.locked_by_task_id != null ? Number(r.locked_by_task_id) : null,
+      lockedByTaskNo: r.locked_task_no || null,
+    })
+  }
+  return [...groups.values()]
+}
+
+/**
  * 上架操作：将容器绑定到指定库位
  * 仅更新 location_id，不触发库存数量变动
  *
@@ -1084,7 +1160,7 @@ async function assignContainerLocation(containerId, locationId, scopeWarehouseId
     // warehouse_id 必须一并取出：库存容器是唯一事实源，写入口必须做仓库数据权限校验
     // （2026-09-18 审计 P0-2），同时用于校验目标库位与容器同仓。
     const [[container]] = await conn.query(
-      'SELECT id, barcode, status, warehouse_id FROM inventory_containers WHERE id=? AND deleted_at IS NULL FOR UPDATE',
+      'SELECT id, barcode, status, warehouse_id, locked_by_task_id FROM inventory_containers WHERE id=? AND deleted_at IS NULL FOR UPDATE',
       [containerId],
     )
     if (!container) throw new AppError('库存条码不存在', 404)
@@ -1096,6 +1172,9 @@ async function assignContainerLocation(containerId, locationId, scopeWarehouseId
       throw new AppError('待上架库存条码请使用「入库任务」上架接口绑定库位', 400)
     }
     if (Number(container.status) !== 1) throw new AppError('库存条码已清空或作废，无法移动库位', 400)
+    if (container.locked_by_task_id != null) {
+      throw new AppError('该库存条码已被拣货任务锁定，无法移动库位', 400, 'CONTAINER_LOCKED')
+    }
 
     // 校验库位存在且启用，且必须与容器同仓：跨仓库位会让容器带着「别仓库位」在册，
     // 之后的拣货路由、盘点与追溯都会按这个错误位置取数（静默数据错误）。
@@ -1255,6 +1334,7 @@ module.exports = {
   getContainerByBarcode,
   queryByBarcode,
   queryByProduct,
+  queryByProductKeyword,
   assignContainerLocation,
   splitContainerOp,
 }

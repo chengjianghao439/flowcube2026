@@ -186,13 +186,22 @@ async function queryByBarcode(req, res, next) {
 async function queryByProduct(req, res, next) {
   try {
     const productId = req.query.productId ? +req.query.productId : null
-    if (!productId) return res.status(400).json({ success: false, message: '缺少 productId 参数', data: null })
+    const keyword = typeof req.query.keyword === 'string' ? req.query.keyword.trim() : ''
+    if (!productId && !keyword) {
+      return res.status(400).json({ success: false, message: '缺少 productId 或 keyword 参数', data: null })
+    }
     const warehouseId = req.query.warehouseId ? +req.query.warehouseId : null
-    const result = await svc.queryByProduct({
-      productId,
-      warehouseId,
-      scopeWarehouseIds: effectiveScopeOf(req),
-    })
+    const result = productId
+      ? await svc.queryByProduct({
+          productId,
+          warehouseId,
+          scopeWarehouseIds: effectiveScopeOf(req),
+        })
+      : await svc.queryByProductKeyword({
+          keyword,
+          warehouseId,
+          scopeWarehouseIds: effectiveScopeOf(req),
+        })
     return successResponse(res, result, '查询成功')
   } catch (e) { next(e) }
 }

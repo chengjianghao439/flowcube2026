@@ -2,6 +2,12 @@
 
 小满确认卡在执行中、回查验证中和结果待核对时均提供“核对原执行结果”。重新打开会话后仍可沿原提案查询。在途保护期内提示稍后再查，旧版误记失败的待核对卡片显示更正后的状态和提示。
 
+## 2026-12-04 PDA 现场作业闭环升级（上架/移库/查库位/打包/复核/告警）
+
+- **扫码上架直达与待上架清单（`/pda/putaway`）**：无单号入口改为展示待上架收货单列表（按 `status=[2,3]` 过滤、支持 30s 轮询与手动刷新），并在底部支持盲扫待上架库存条码（`I…`）直接定位跳转至对应收货单；上架作业页（`/pda/putaway/:id`）同步拉取 `GET /inbound-tasks/:id/containers`，展示本单上架进度条与待上架条码清单。
+- **库内移库与按商品查库位（`/pda/move`、`/pda/inventory-query`）**：新增 `/pda/move`（受 `INVENTORY_CONTAINER_MOVE` 权限与后端仓库范围/设备仓守卫，拒绝待上架容器及拣货锁定容器 `CONTAINER_LOCKED`，支持连续扫码将已上架容器调整至同仓新库位）；`/pda/inventory-query` 保留默认「扫条码」模式并新增「按商品查库位」模式（调用扩展后的 `GET /inventory/query-by-product?keyword=...`，仅需 `INVENTORY_VIEW` 权限，按 `scopeFilter` 严格限仓）。
+- **复核刷新、打包进度、调拨限状态与统一待确认条**：`/pda/check` 任务列表补齐 `refetchInterval` 与 `PdaRefreshButton`；`/pda/pack` 新增「待装商品进度」折叠卡片（按 SKU 展示已装/待装与剩余件数）；`/pda/transfer` 改为服务端多状态过滤（`status=2,3`，后端 `transfer.controller.js`/`transfer.service.js` 向后兼容单值与逗号分隔多值）；`PdaNetworkBar` 聚合当前站点的普通待确认与拆分待确认计数（`usePdaSplitRecovery`），点击统一进入 `/pda/pending-requests`。
+
 ## 2026-12-01 PDA 全链路交互、会话与原生层加固
 
 - **布局、安全区与导航返回**：`PdaLayout.tsx` 主容器改为 `overflow-x-clip`（修复全站 `PdaHeader`/`PdaBottomBar` `sticky` 失效），移除浏览器 `popstate` 强制回推占位历史以恢复 PDA 内部页正常返回；`PdaBottomBar` 与 `PdaDialog`、`login.tsx` 补齐 `env(safe-area-inset-bottom)` 安全区；`PdaHardwareBack` 先派发可取消 `pda:hardware-back` 事件，由打开中的 `PdaDialog` 与 `CameraOverlay` 优先消费。工作台（`pages/pda/index.tsx`）新增「换班/退出」二次确认弹窗入口。

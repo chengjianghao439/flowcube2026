@@ -11,14 +11,19 @@ import { useNavigate } from 'react-router-dom'
 import { ChevronRight } from 'lucide-react'
 import { recheckNetworkStatus, useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { useOfflineQueue } from '@/hooks/useOfflineQueue'
+import { usePdaSplitRecovery } from '@/hooks/usePdaSplitRecovery'
+import { splitEndpoint } from '@/lib/pdaSplitRecovery'
 
 export default function PdaNetworkBar() {
   const navigate = useNavigate()
   const status = useNetworkStatus()
   const { pendingCount } = useOfflineQueue()
+  const splitRecovery = usePdaSplitRecovery({ active: false })
+  const splitPendingCount = splitRecovery.records.filter(r => r.endpoint === splitEndpoint()).length
+  const totalPending = pendingCount + splitPendingCount
   const [rechecking, setRechecking] = useState(false)
 
-  if (status === 'online' && pendingCount === 0) return null
+  if (status === 'online' && totalPending === 0) return null
 
   if (status === 'offline') {
     const handleRecheck = async () => {
@@ -48,7 +53,7 @@ export default function PdaNetworkBar() {
     )
   }
 
-  if (pendingCount > 0) {
+  if (totalPending > 0) {
     return (
       <button
         type="button"
@@ -58,7 +63,7 @@ export default function PdaNetworkBar() {
       >
         <span className="flex items-center gap-2 min-w-0">
           <span className="h-3 w-3 rounded-full border-2 border-warning-ink border-t-transparent motion-safe:animate-spin shrink-0" />
-          <span className="break-words">有 {pendingCount} 个操作待确认，点击查看并核对</span>
+          <span className="break-words">有 {totalPending} 个操作待确认，点击查看并核对</span>
         </span>
         <ChevronRight className="h-4 w-4 shrink-0" />
       </button>

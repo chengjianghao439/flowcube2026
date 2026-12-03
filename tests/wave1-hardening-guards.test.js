@@ -696,3 +696,41 @@ test('Stage2-PR-A: 观测日志按天过滤、知识库分页与别名大小写�
     assert.match(src, /createRequestKeyRef/, `${rel} 应持有稳定的草稿级创建幂等键`)
   }
 })
+
+test('Stage2-PR-B: PDA 盲扫上架与待上架清单、库内移库、按商品查库位、调拨服务端多状态过滤与待确认黄条聚合守卫', () => {
+  // 1) 后端调拨列表支持多状态（status=2,3）过滤 + PDA 列表传 status: '2,3'
+  const transferCtrl = fs.readFileSync(path.join(ROOT, 'backend/src/modules/transfer/transfer.controller.js'), 'utf8')
+  assert.match(transferCtrl, /function normalizeStatusParam/)
+  const transferSvc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/transfer/transfer.service.js'), 'utf8')
+  assert.match(transferSvc, /AND status IN \(\?\)/)
+  const pdaTransfer = fs.readFileSync(path.join(ROOT, 'frontend/src/pages/pda/transfer.tsx'), 'utf8')
+  assert.match(pdaTransfer, /status:\s*'2,3'/)
+
+  // 2) 后端按商品关键词查库位受 scopeFilter 约束 + 移库拒绝已锁定容器
+  const invSvc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/inventory/inventory.service.js'), 'utf8')
+  assert.match(invSvc, /async function queryByProductKeyword/)
+  assert.match(invSvc, /CONTAINER_LOCKED/)
+
+  // 3) PDA 路由与工作台接入 /pda/move，受 INVENTORY_CONTAINER_MOVE 权限控制
+  const pdaRoutes = fs.readFileSync(path.join(ROOT, 'frontend/src/router/pdaRoutes.tsx'), 'utf8')
+  assert.match(pdaRoutes, /path="move"[\s\S]*PERMISSIONS\.INVENTORY_CONTAINER_MOVE/)
+  const pdaIndex = fs.readFileSync(path.join(ROOT, 'frontend/src/pages/pda/index.tsx'), 'utf8')
+  assert.match(pdaIndex, /path:\s*'\/pda\/move'/)
+
+  // 4) PDA 顶部网络状态条聚合拆分待确认记录
+  const networkBar = fs.readFileSync(path.join(ROOT, 'frontend/src/components/pda/PdaNetworkBar.tsx'), 'utf8')
+  assert.match(networkBar, /usePdaSplitRecovery/)
+  assert.match(networkBar, /totalPending/)
+
+  // 5) PDA 复核列表自动轮询与刷新按钮 + 打包待装商品进度 + 上架页待上架容器清单
+  const pdaCheck = fs.readFileSync(path.join(ROOT, 'frontend/src/pages/pda/check.tsx'), 'utf8')
+  assert.match(pdaCheck, /PdaRefreshButton/)
+  assert.match(pdaCheck, /refetchInterval/)
+  const pdaPack = fs.readFileSync(path.join(ROOT, 'frontend/src/pages/pda/pack.tsx'), 'utf8')
+  assert.match(pdaPack, /PackSkuProgressCard/)
+  const pdaPackComponents = fs.readFileSync(path.join(ROOT, 'frontend/src/pages/pda/pack/PackComponents.tsx'), 'utf8')
+  assert.match(pdaPackComponents, /待装商品进度/)
+  const pdaPutaway = fs.readFileSync(path.join(ROOT, 'frontend/src/pages/pda/putaway.tsx'), 'utf8')
+  assert.match(pdaPutaway, /PutawaySelectStep/)
+  assert.match(pdaPutaway, /待上架条码清单/)
+})

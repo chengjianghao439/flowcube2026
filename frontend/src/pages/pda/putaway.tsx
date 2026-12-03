@@ -1,31 +1,158 @@
 /**
- * PDA 上架（收货订单）— 路由 /pda/putaway/:id
- * 扫库存条码 → 扫库位条码或输入库位编码 → 调用 POST /inbound-tasks/:id/putaway
+ * PDA 上架（收货订单）— 路由 /pda/putaway 与 /pda/putaway/:id
+ * - /pda/putaway：展示待上架收货单列表 + 支持盲扫待上架库存条码直达对应收货单上架
+ * - /pda/putaway/:id：扫库存条码 → 扫库位条码或输入库位编码 → 调用 POST /inbound-tasks/:id/putaway，
+ *   并展示当前收货单的待上架容器清单与进度。
  */
 import { ArrowUpFromLine, CircleCheck, Hourglass } from 'lucide-react'
-import { useLayoutEffect, useMemo, useRef } from 'react'
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { getInboundTaskByIdApi, putawayInboundApi, getInboundTaskContainersApi } from '@/api/inbound-tasks'
-import PdaHeader from '@/components/pda/PdaHeader'
+import { getInboundTaskByIdApi, getInboundTasksApi, putawayInboundApi, getInboundTaskContainersApi } from '@/api/inbound-tasks'
+import { getContainerByBarcodeApi } from '@/api/inventory'
+import type { InboundTask } from '@/types/inbound-tasks'
+import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
+import PdaCard from '@/components/pda/PdaCard'
+import PdaOverviewText from '@/components/pda/PdaOverviewText'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
-import PdaScanner from '@/components/pda/PdaScanner'
-import PdaEmptyState, { PdaLoading } from '@/components/pda/PdaEmptyState'
+import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
+import PdaEmptyState, { PdaEmptyCard, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
+import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { usePdaFlow } from '@/hooks/usePdaFlow'
 import PdaFlowSteps from '@/components/pda/PdaFlowSteps'
 import PdaFlash from '@/components/pda/PdaFlash'
 import { makePutawayFlow, type PutawayFlowContext } from '@/flows/putawayFlow'
+import { parseBarcode } from '@/utils/barcode'
+import { formatPdaInventoryError } from '@/utils/displayFormatters'
+import { qty as formatQty } from '@/lib/format'
+import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
 import PdaInboundReceiptNotice from '@/components/pda/PdaInboundReceiptNotice'
 import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
 
+function PutawaySelectStep() {
+  const navigate = useNavigate()
+  const isOnline = useNetworkStatus() === 'online'
+  const { flash, ok, err } = usePdaFeedback()
+  const [scanning, setScanning] = useState(false)
+
+  const { data, isLoading, isError, refetch } = useQuery({
+    queryKey: ['pda-putaway-tasks'],
+    refetchOnMount: 'always',
+    queryFn: () => getInboundTasksApi({ page: 1, pageSize: 200, status: [2, 3] }).then(r => r?.list ?? []),
+    refetchInterval: isOnline ? 30_000 : false,
+  })
+
+  const tasks = useMemo(
+    () => (data ?? []).filter((t: InboundTask) =>
+      !!t.submittedAt && (t.status === 3 || (t.putawaySummary?.waitingContainers ?? 0) > 0),
+    ),
+    [data],
+  )
+
+  const handleBlindScan = useCallback(async (raw: string): Promise<PdaScanOutcome> => {
+    const trimmed = raw.trim()
+    if (!trimmed || scanning) return 'ignored'
+    const parsed = parseBarcode(trimmed)
+    if (parsed.type !== 'container') {
+      err('请扫描待上架的库存条码（I…）')
+      return 'rejected'
+    }
+    setScanning(true)
+    try {
+      const c = await getContainerByBarcodeApi(trimmed, { skipGlobalError: true })
+      if (c.containerStatus !== 'waiting_putaway') {
+        err('该库存条码不是待上架状态')
+        return 'rejected'
+      }
+      if (!c.inboundTaskId) {
+        err('该库存条码未关联收货单，请从收货订单列表进入')
+        return 'rejected'
+      }
+      ok(`已定位到收货单 #${c.inboundTaskId}`)
+      navigate(`/pda/putaway/${c.inboundTaskId}`)
+      return 'accepted'
+    } catch (e: unknown) {
+      err(formatPdaInventoryError(e))
+      return 'rejected'
+    } finally {
+      setScanning(false)
+    }
+  }, [err, navigate, ok, scanning])
+
+  return (
+    <div className="flex min-h-screen flex-col bg-background">
+      <PdaHeader
+        title="扫码上架"
+        subtitle="扫待上架条码直达，或选单进入"
+        onBack={() => navigate('/pda')}
+        right={
+          <div className="flex items-center gap-2">
+            <span className="text-xs text-muted-foreground">{tasks.length} 单待上架</span>
+            <PdaRefreshButton onRefresh={() => { void refetch() }} />
+          </div>
+        }
+      />
+      <PdaFlash flash={flash} />
+
+      <div className="flex-1 overflow-y-auto">
+        <div className="max-w-md mx-auto px-4 py-4 space-y-3">
+          {isLoading && <PdaLoading className="h-32" />}
+          {isError && <PdaQueryError onRetry={() => { void refetch() }} />}
+          {!isLoading && !isError && tasks.length === 0 && (
+            <PdaEmptyCard
+              icon={<ArrowUpFromLine className="h-12 w-12 text-muted-foreground" />}
+              title="暂无待上架收货单"
+              description="收货登记后自动出现；也可以直接扫描待上架库存条码进入对应收货单。"
+            />
+          )}
+          {!isError && tasks.map(t => {
+            const waiting = t.putawaySummary?.waitingContainers ?? 0
+            const stored = t.putawaySummary?.storedContainers ?? 0
+            return (
+              <PdaCard key={t.id} onClick={() => navigate(`/pda/putaway/${t.id}`)} className="w-full text-left space-y-2">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="font-mono text-sm font-semibold text-foreground [overflow-wrap:anywhere]">{t.taskNo}</p>
+                    <PdaOverviewText>{t.supplierName ?? '未知供应商'}</PdaOverviewText>
+                    <p className="text-xs text-muted-foreground mt-0.5">{t.warehouseName}</p>
+                  </div>
+                  <SoftStatusLabel label={t.status === 3 ? '待上架' : '收货中'} tone="active" />
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  待上架 <b className="tabular-nums text-foreground">{waiting}</b> 箱 · 已上架 <b className="tabular-nums text-foreground">{stored}</b> 箱
+                  {t.putawaySummary?.waitingQty ? `（待上 ${formatQty(t.putawaySummary.waitingQty)}）` : ''}
+                </p>
+              </PdaCard>
+            )
+          })}
+        </div>
+      </div>
+
+      <PdaBottomBar>
+        <PdaScanner
+          onScan={handleBlindScan}
+          placeholder="直接扫描待上架库存条码（I…）"
+          disabled={scanning}
+          busy={scanning}
+        />
+      </PdaBottomBar>
+    </div>
+  )
+}
+
 function PutawayRunner({ taskId }: { taskId: number }) {
   const navigate = useNavigate()
   const qc = useQueryClient()
   const { warn, err, flash } = usePdaFeedback()
   const resetScanner = useRef<(() => void) | null>(null)
+  const { data: containersData } = useQuery({
+    queryKey: ['pda-inbound-task-containers', taskId],
+    queryFn: () => getInboundTaskContainersApi(taskId, { skipGlobalError: true }),
+    enabled: taskId > 0,
+  })
   const putawayAction = useCriticalPdaAction<void>({
     action: `inbound.putaway.${taskId}`,
     label: `收货单 ${taskId} 上架`,
@@ -34,6 +161,8 @@ function PutawayRunner({ taskId }: { taskId: number }) {
       resetScanner.current?.()
       await Promise.all([
         qc.invalidateQueries({ queryKey: ['pda-inbound-task', taskId] }),
+        qc.invalidateQueries({ queryKey: ['pda-inbound-task-containers', taskId] }),
+        qc.invalidateQueries({ queryKey: ['pda-putaway-tasks'] }),
         qc.invalidateQueries({ queryKey: ['pda-inbound-tasks'] }),
         qc.invalidateQueries({ queryKey: ['inbound-tasks'] }),
       ])
@@ -133,7 +262,50 @@ function PutawayRunner({ taskId }: { taskId: number }) {
         ) : null}
       </div>
 
-      <div className="flex-1" />
+      <div className="max-w-md mx-auto flex-1 w-full overflow-y-auto px-4 py-3">
+        {containersData ? (() => {
+          const waiting = containersData.waiting ?? []
+          const stored = containersData.stored ?? []
+          const total = waiting.length + stored.length
+          const pct = total > 0 ? Math.round((stored.length / total) * 100) : 0
+          return (
+            <div className="space-y-2.5">
+              <div className="rounded-2xl border border-border bg-card px-4 py-3 space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-medium text-foreground">本单上架进度</span>
+                  <span className="tabular-nums text-muted-foreground">
+                    已上架 {stored.length} / 共 {total} 箱 · 待上架 {waiting.length} 箱
+                  </span>
+                </div>
+                <div className="h-1.5 rounded-full bg-muted">
+                  <div
+                    className="h-1.5 rounded-full bg-primary transition-all motion-reduce:transition-none"
+                    style={{ width: `${pct}%` }}
+                  />
+                </div>
+              </div>
+              {waiting.length > 0 && (
+                <div className="rounded-2xl border border-border bg-card px-4 py-3 space-y-2">
+                  <p className="text-xs font-medium text-muted-foreground">待上架条码清单（{waiting.length}）</p>
+                  <div className="divide-y divide-border/60">
+                    {waiting.map(item => (
+                      <div key={item.id} className="flex items-start justify-between gap-2 py-2 first:pt-0 last:pb-0 text-xs">
+                        <div className="min-w-0">
+                          <p className="font-mono font-semibold text-foreground break-all">{item.barcode}</p>
+                          <p className="text-muted-foreground [overflow-wrap:anywhere]">{item.productName ?? '未命名商品'}</p>
+                        </div>
+                        <span className="shrink-0 font-semibold tabular-nums text-foreground">
+                          {formatQty(item.qty)} {item.unit ?? ''}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )
+        })() : null}
+      </div>
 
       <PdaBottomBar>
         {(flash ?? engine.flash) && (
@@ -164,18 +336,7 @@ export default function PdaPutawayPage() {
   })
 
   if (!taskId) {
-    return (
-      <div className="min-h-screen bg-background">
-        <PdaHeader title="扫码上架" onBack={() => navigate('/pda/inbound')} />
-        <PdaEmptyState
-          icon={<ArrowUpFromLine className="h-12 w-12 text-muted-foreground" />}
-          title="请选择上架任务"
-          description="请先从收货订单列表进入待上架任务。"
-          actionText="返回收货订单"
-          onAction={() => navigate('/pda/inbound')}
-        />
-      </div>
-    )
+    return <PutawaySelectStep />
   }
 
   const recoveryNotice = <PdaInboundReceiptNotice taskId={taskId} operation="putaway" />

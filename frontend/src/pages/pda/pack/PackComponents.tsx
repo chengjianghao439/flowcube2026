@@ -196,3 +196,90 @@ export function VoidPackageDialog({ pkg, disabled, onCancel, onConfirm }: {
     </PdaDialog>
   )
 }
+
+export function PackSkuProgressCard({
+  taskItems,
+  activeBoxes,
+}: {
+  taskItems?: WarehouseTask['items']
+  activeBoxes: Package[]
+}) {
+  const skuProgressMap = new Map<number, { productId: number; productCode: string; productName: string; unit: string; targetQty: number; packedQty: number }>()
+  for (const item of taskItems ?? []) {
+    const target = Number(item.pickedQty ?? 0) > 0 ? Number(item.pickedQty) : Number(item.requiredQty ?? 0)
+    const prev = skuProgressMap.get(item.productId)
+    if (prev) {
+      prev.targetQty = Math.round((prev.targetQty + target) * 100) / 100
+    } else {
+      skuProgressMap.set(item.productId, {
+        productId: item.productId,
+        productCode: item.productCode ?? '',
+        productName: item.productName,
+        unit: item.unit ?? '',
+        targetQty: Math.round(target * 100) / 100,
+        packedQty: 0,
+      })
+    }
+  }
+  for (const box of activeBoxes) {
+    for (const bi of box.items ?? []) {
+      const prev = skuProgressMap.get(bi.productId)
+      if (prev) {
+        prev.packedQty = Math.round((prev.packedQty + Number(bi.qty ?? 0)) * 100) / 100
+      } else {
+        skuProgressMap.set(bi.productId, {
+          productId: bi.productId,
+          productCode: bi.productCode ?? '',
+          productName: bi.productName,
+          unit: bi.unit ?? '',
+          targetQty: 0,
+          packedQty: Math.round(Number(bi.qty ?? 0) * 100) / 100,
+        })
+      }
+    }
+  }
+  const skuProgress = [...skuProgressMap.values()]
+  if (skuProgress.length === 0) return null
+  const remainingTotalQty = Math.round(
+    skuProgress.reduce((s, row) => s + Math.max(0, row.targetQty - row.packedQty), 0) * 100,
+  ) / 100
+  const doneCount = skuProgress.filter(r => r.packedQty >= r.targetQty && r.targetQty > 0).length
+
+  return (
+    <details
+      open={remainingTotalQty > 0 && skuProgress.length <= 5}
+      className="rounded-2xl border border-border bg-card px-4 py-3"
+    >
+      <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-foreground">
+        <span>待装商品进度（{doneCount}/{skuProgress.length} 种已齐）</span>
+        <span className={`shrink-0 tabular-nums ${remainingTotalQty > 0 ? 'text-warning-ink' : 'text-success-ink'}`}>
+          {remainingTotalQty > 0 ? `还剩 ${formatQty(remainingTotalQty)} 件` : '已全部装箱'}
+        </span>
+      </summary>
+      <div className="mt-2.5 divide-y divide-border/60 border-t border-border/60">
+        {skuProgress.map(row => {
+          const remain = Math.max(0, Math.round((row.targetQty - row.packedQty) * 100) / 100)
+          const done = row.targetQty > 0 && remain === 0
+          return (
+            <div key={row.productId} className="flex items-start justify-between gap-2 py-2 last:pb-0 text-xs">
+              <div className="min-w-0">
+                <p className="font-medium text-foreground [overflow-wrap:anywhere]">{row.productName}</p>
+                {row.productCode && (
+                  <p className="font-mono text-[11px] text-muted-foreground [overflow-wrap:anywhere]">{row.productCode}</p>
+                )}
+              </div>
+              <div className="shrink-0 text-right tabular-nums">
+                <p className={done ? 'font-semibold text-success-ink' : 'font-semibold text-foreground'}>
+                  {formatQty(row.packedQty)} / {formatQty(row.targetQty)} {row.unit}
+                </p>
+                <p className={`text-[11px] ${done ? 'text-success-ink' : 'text-warning-ink'}`}>
+                  {done ? '已装齐' : `差 ${formatQty(remain)}`}
+                </p>
+              </div>
+            </div>
+          )
+        })}
+      </div>
+    </details>
+  )
+}
