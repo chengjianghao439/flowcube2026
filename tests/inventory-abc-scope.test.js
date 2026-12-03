@@ -151,12 +151,12 @@ function coverageFixture(rules) {
   const { DatabaseSync } = require('node:sqlite')
   const db = new DatabaseSync(':memory:')
   db.exec(`CREATE TABLE inventory_warehouses (id INTEGER PRIMARY KEY,name TEXT,deleted_at TEXT,is_active INTEGER);
-    CREATE TABLE inventory_containers (warehouse_id INTEGER,status INTEGER,deleted_at TEXT);
+    CREATE TABLE inventory_containers (warehouse_id INTEGER,product_id INTEGER,status INTEGER,deleted_at TEXT);
     CREATE TABLE product_abc_classes (warehouse_id INTEGER,product_id INTEGER,abc_class TEXT);
     CREATE TABLE inventory_count_coverage (warehouse_id INTEGER,product_id INTEGER,last_counted_at TEXT);
     CREATE TABLE inventory_cycle_rules (warehouse_id INTEGER,abc_class TEXT,interval_days INTEGER,enabled INTEGER,UNIQUE(warehouse_id,abc_class));
     INSERT INTO inventory_warehouses VALUES (8,'A',NULL,1),(9,'B',NULL,1);
-    INSERT INTO inventory_containers VALUES (8,1,NULL),(9,1,NULL);
+    INSERT INTO inventory_containers VALUES (8,37,1,NULL),(8,38,1,NULL),(9,39,1,NULL);
     INSERT INTO product_abc_classes VALUES (8,37,'A'),(8,38,'A'),(9,39,'A');
     INSERT INTO inventory_count_coverage VALUES (8,37,'2026-09-01'),(8,38,'2026-10-14');`)
   for (const r of rules) db.prepare('INSERT INTO inventory_cycle_rules VALUES (?,?,?,?)').run(...r)
