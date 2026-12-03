@@ -34,6 +34,14 @@ function reportLokiFailure(reason) {
 
 function scheduleLokiFlush() {
   if (lokiFlushTimer || lokiFlushing || !lokiQueue.length) return
+  if (typeof setTimeout !== 'function') {
+    lokiFlushTimer = true
+    Promise.resolve().then(() => {
+      lokiFlushTimer = null
+      flushLokiQueue()
+    })
+    return
+  }
   lokiFlushTimer = setTimeout(() => {
     lokiFlushTimer = null
     flushLokiQueue()

@@ -1,7 +1,6 @@
 'use strict'
 
 const { collectExportRows, EXPORT_MAX_ROWS } = require('../../utils/exportRows')
-const logisticsService = require('../logistics/logistics.service')
 const disposalService = require('../disposal/disposal.service')
 const stockcheckCycleService = require('../stockcheck/stockcheck.cycle')
 const pickingWavesService = require('../picking-waves/picking-waves.service')
@@ -16,55 +15,6 @@ const productsService = require('../products/products.service')
 const stockcheckService = require('../stockcheck/stockcheck.service')
 const warehouseTasksQuery = require('../warehouse-tasks/warehouse-tasks.query')
 const { buildExportPayload } = require('./export.format')
-
-/** 物流运单 */
-async function getWaybillsExportPayload(query = {}) {
-  const { list } = await collectExportRows(logisticsService.listWaybills, {
-    keyword: query.keyword || '',
-    status: query.status || null,
-    startDate: query.startDate || '',
-    endDate: query.endDate || '',
-    carrierId: query.carrierId || null,
-    warehouseIds: query.scopeWarehouseIds ?? null,
-  })
-  const rows = list.map(w => ({
-    waybill_no: w.waybillNo,
-    sale_order_no: w.saleOrderNo || '—',
-    warehouse_name: w.warehouseName || '—',
-    carrier_name: w.carrierName || '—',
-    tracking_no: w.trackingNo || '—',
-    status_name: w.statusLabel,
-    freight_type_name: w.freightTypeLabel || '—',
-    est_freight: w.estFreight != null ? w.estFreight : '',
-    receiver_name: w.receiverName || '—',
-    receiver_phone: w.receiverPhone || '—',
-    receiver_address: w.receiverAddress || '—',
-    track_status: logisticsService.trackStatusLabel(w.trackStatus),
-    error_message: w.errorMessage || '',
-    created_at: w.createdAt ? String(w.createdAt).slice(0, 16) : '',
-  }))
-  return buildExportPayload({
-    filenamePrefix: '物流运单列表',
-    sheetName: '物流运单',
-    columns: [
-      { header: '运单号', key: 'waybill_no', width: 24 },
-      { header: '销售单', key: 'sale_order_no', width: 18 },
-      { header: '仓库', key: 'warehouse_name', width: 16 },
-      { header: '承运商', key: 'carrier_name', width: 16 },
-      { header: '物流单号', key: 'tracking_no', width: 20 },
-      { header: '状态', key: 'status_name', width: 10 },
-      { header: '运费方式', key: 'freight_type_name', width: 10 },
-      { header: '预估运费', key: 'est_freight', width: 12 },
-      { header: '收件人', key: 'receiver_name', width: 12 },
-      { header: '收件电话', key: 'receiver_phone', width: 16 },
-      { header: '收件地址', key: 'receiver_address', width: 30 },
-      { header: '签收状态', key: 'track_status', width: 12 },
-      { header: '错误信息', key: 'error_message', width: 24 },
-      { header: '创建时间', key: 'created_at', width: 18 },
-    ],
-    rows,
-  })
-}
 
 /** 呆滞处置单 */
 async function getDisposalsExportPayload(query = {}) {
@@ -506,7 +456,6 @@ async function getWarehouseTasksExportPayload(query = {}) {
 }
 
 module.exports = {
-  getWaybillsExportPayload,
   getDisposalsExportPayload,
   getAbcExportPayload,
   getPickingWavesExportPayload,

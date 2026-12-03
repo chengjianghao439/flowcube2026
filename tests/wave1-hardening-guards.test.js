@@ -191,10 +191,9 @@ test('Wave1 P0-8/P0-9: 前端依赖版本对齐且 PDA 排除 plugin-legacy、�
 
   const indexCss = fs.readFileSync(path.join(ROOT, 'frontend/src/index.css'), 'utf8')
   assert.doesNotMatch(indexCss, /styles\/fonts\.css/, 'index.css 不得无条件引入 fonts.css 导致 4.4MB 字体打入 PDA APK')
-  const desktopRouter = fs.readFileSync(path.join(ROOT, 'frontend/src/router/index.tsx'), 'utf8')
-  assert.match(desktopRouter, /styles\/fonts\.css/, '桌面端 router/index.tsx 必须继续加载 fonts.css')
 
   const mainTsx = fs.readFileSync(path.join(ROOT, 'frontend/src/main.tsx'), 'utf8')
+  assert.match(mainTsx, /VITE_CAPACITOR === '1' \? Promise\.resolve\(\) : import\('\.\/styles\/fonts\.css'\)/, '桌面/网页端入口 main.tsx 必须按非 Capacitor 条件加载 fonts.css')
   assert.doesNotMatch(mainTsx, /replayIntegration\s*\(/, '未配置采样率时不得打包 Sentry.replayIntegration')
 })
 
