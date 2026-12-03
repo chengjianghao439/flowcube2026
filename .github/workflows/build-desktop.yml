@@ -368,6 +368,7 @@ jobs:
           VITE_ELECTRON: 1
           VITE_ERP_PRODUCTION_ORIGIN: ${{ steps.deploy_config.outputs.erp_origin }}
           FLOWCUBE_SKIP_RENDERER_BUILD: '1'
+          FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY: ${{ vars.FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY }}
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
           GITHUB_SHA: ${{ needs.resolve-release-target.outputs.sha }}
         run: |
@@ -636,6 +637,8 @@ jobs:
           SERVER_USER: ${{ steps.deploy_config.outputs.server_user }}
           SERVER_SSH_PORT: ${{ steps.deploy_config.outputs.server_ssh_port }}
           SERVER_DOWNLOADS_PATH: ${{ steps.deploy_config.outputs.server_downloads_path }}
+          FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY: ${{ vars.FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY }}
+          RELEASE_MANIFEST_ED25519_PRIVATE_KEY: ${{ secrets.RELEASE_MANIFEST_ED25519_PRIVATE_KEY }}
         run: |
           set -euo pipefail
           notes_file="desktop/release/releaseNotes.md"

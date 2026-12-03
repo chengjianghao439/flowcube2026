@@ -520,3 +520,99 @@ test('Wave3: CI 超时与 npm 缓存、桌面去重构建、低 IO 备份恢复�
   const gitignore = fs.readFileSync(path.join(ROOT, '.gitignore'), 'utf8')
   assert.match(gitignore, /^output\/$/m)
 })
+
+test('Wave4: keygen-desktop-manifest 与 publish-desktop-workflow.sh 离线签名防锁死守卫', (t) => {
+  const os = require('node:os')
+  const { spawnSync } = require('node:child_process')
+  const { generateManifestKeyPair } = require('../desktop/lib/manifestSignature')
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'flowcube-wave4-keygen-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+
+  // 1) keygen 脚本落盘 0600 私钥、不在输出回显私钥，且 --verify 通过
+  const gen = spawnSync(process.execPath, [
+    path.join(ROOT, 'scripts/keygen-desktop-manifest.js'),
+    `--out-dir=${tmp}`,
+  ], { encoding: 'utf8' })
+  assert.equal(gen.status, 0, gen.stderr + gen.stdout)
+  assert.doesNotMatch(gen.stdout + gen.stderr, /BEGIN PRIVATE KEY/, '私钥绝不能回显到终端日志')
+  const privFile = path.join(tmp, 'desktop-manifest-ed25519.pem')
+  const pubFile = path.join(tmp, 'desktop-manifest-ed25519.pub.pem')
+  assert.equal(fs.statSync(privFile).mode & 0o777, 0o600)
+  const ver = spawnSync(process.execPath, [
+    path.join(ROOT, 'scripts/keygen-desktop-manifest.js'),
+    `--out-dir=${tmp}`,
+    '--verify',
+  ], { encoding: 'utf8' })
+  assert.equal(ver.status, 0, ver.stderr + ver.stdout)
+
+  // 2) publish-desktop-workflow.sh：启用公钥却缺私钥时必须直接拒绝（防发未签名清单锁死自动更新）
+  const baseEnv = {
+    ...process.env,
+    RELEASE_VERSION: '1.2.3',
+    RELEASE_TAG: 'v1.2.3',
+    TARGET_SHA: 'a'.repeat(40),
+    DESKTOP_ARTIFACT: 'fixture.exe',
+    DESKTOP_ARTIFACT_SHA: 'b'.repeat(64),
+    SERVER_HOST: 'fixture.invalid',
+    SERVER_USER: 'fixture',
+    SERVER_SSH_PORT: '22',
+    SERVER_DOWNLOADS_PATH: '/isolated/downloads',
+    RUNNER_TEMP: tmp,
+    FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY: fs.readFileSync(pubFile, 'utf8'),
+    RELEASE_MANIFEST_ED25519_PRIVATE_KEY: '',
+  }
+  const locked = spawnSync('bash', [path.join(ROOT, 'scripts/publish-desktop-workflow.sh')], {
+    cwd: tmp,
+    encoding: 'utf8',
+    env: baseEnv,
+  })
+  assert.notEqual(locked.status, 0)
+  assert.match(locked.stderr, /缺少 RELEASE_MANIFEST_ED25519_PRIVATE_KEY/)
+
+  // 3) 私钥与公钥不匹配时必须在接触服务器前直接拒绝
+  const other = generateManifestKeyPair()
+  const mismatched = spawnSync('bash', [path.join(ROOT, 'scripts/publish-desktop-workflow.sh')], {
+    cwd: tmp,
+    encoding: 'utf8',
+    env: { ...baseEnv, RELEASE_MANIFEST_ED25519_PRIVATE_KEY: other.privateKey },
+  })
+  assert.notEqual(mismatched.status, 0)
+  assert.match(mismatched.stderr, /不匹配/)
+
+  // 4) build-desktop.yml 仅向 build/publish 注入公钥 Variable，仅向 publish 注入私钥 Secret
+  const desktopWf = fs.readFileSync(path.join(ROOT, '.github/workflows/build-desktop.yml'), 'utf8')
+  assert.match(desktopWf, /FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY:\s*\$\{\{\s*vars\.FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY\s*\}\}/)
+  assert.match(desktopWf, /RELEASE_MANIFEST_ED25519_PRIVATE_KEY:\s*\$\{\{\s*secrets\.RELEASE_MANIFEST_ED25519_PRIVATE_KEY\s*\}\}/)
+})
+
+test('Wave4: 后端与前端超大核心文件拆分边界与完整导出契约', () => {
+  const exportSvc = require('../backend/src/modules/export/export.service')
+  const expectedExportKeys = [
+    'getPurchaseExportPayload', 'getSaleExportPayload', 'getSaleTradeExportPayload',
+    'getPurchaseTradeExportPayload', 'getPurchasePriceTrendExportPayload', 'getReconciliationExportPayload',
+    'getPaymentsExportPayload', 'getPaymentReceiptsExportPayload', 'getStatementsExportPayload',
+    'getStatementDetailExportPayload', 'getInboundTasksExportPayload', 'getStockExportPayload',
+    'getInventoryLogsExportPayload', 'getTransferExportPayload', 'getPurchaseReturnsExportPayload',
+    'getSaleReturnsExportPayload', 'getWaybillsExportPayload', 'getFixedAssetsExportPayload',
+    'getExpenseClaimsExportPayload', 'getFinanceAccountsExportPayload', 'getFinanceTransactionsExportPayload',
+    'getDisposalsExportPayload', 'getAbcExportPayload', 'getCreditOverridesExportPayload',
+    'getPickingWavesExportPayload', 'getUsersExportPayload', 'getOplogsExportPayload',
+    'getCarriersExportPayload', 'getPlasticBoxesExportPayload', 'getLocationsExportPayload',
+    'getRacksExportPayload', 'getSortingBinsExportPayload', 'getSuppliersExportPayload',
+    'getCustomersExportPayload', 'getAccountingPeriodsExportPayload', 'getTaxAdjustmentsExportPayload',
+    'getCompaniesExportPayload', 'getProfitAnalysisExportPayload', 'getProductsExportPayload',
+    'getStockcheckExportPayload', 'getWarehouseTasksExportPayload', 'costBasisText', 'getAgingExportPayload',
+  ]
+  for (const key of expectedExportKeys) {
+    assert.equal(typeof exportSvc[key], 'function', `export.service 缺失导出函数 ${key}`)
+  }
+  assert.equal(exportSvc.costBasisText({ costBasis: 'snapshot' }), '出库时记录的成本')
+  assert.equal(exportSvc.costBasisText({}), '成本来源待核实')
+
+  const lineCount = rel => fs.readFileSync(path.join(ROOT, rel), 'utf8').split('\n').length
+  assert.ok(lineCount('backend/src/modules/export/export.service.js') < 1000, 'export.service.js 应保持拆分后的精简规模')
+  assert.ok(lineCount('backend/src/modules/reports/reports.query.js') < 900, 'reports.query.js 应保持拆分后的精简规模')
+  assert.ok(lineCount('frontend/src/pages/knowledge/index.tsx') < 1000, 'knowledge/index.tsx 应保持拆分后的精简规模')
+  assert.ok(lineCount('frontend/src/pages/pda/pack.tsx') < 1000, 'pda/pack.tsx 应保持拆分后的精简规模')
+})
