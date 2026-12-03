@@ -306,7 +306,9 @@ async function disposeAsset(id, { disposeType, disposeDate, income = 0, expense 
       [dDate, Number(disposeType), inc, fa.id],
     )
     await conn.commit()
-    return { id: Number(dr.insertId), disposeNo, netBook, gain: balance, voucher: r }
+    // 净损益口径：收益为正、损失为负（与「清理余额 = 净值 - 收入 + 费用」相反）
+    const gain = cashNumber(incCents - netBookCents - expCents) || 0
+    return { id: Number(dr.insertId), disposeNo, netBook, gain, voucher: r }
   } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
 }
 

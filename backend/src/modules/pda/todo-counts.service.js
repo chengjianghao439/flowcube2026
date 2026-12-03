@@ -18,7 +18,7 @@
  * - cancelReturn 拣货退回：warehouse_tasks cancel_requested_at 非空（逆向归还中）
  * - adjustments  改单确认：warehouse_tasks adjustment_requested_at 非空
  */
-const { scopeFilter, transferScopeFilter } = require('../../utils/warehouseScope')
+const { scopeFilter } = require('../../utils/warehouseScope')
 const { PERMISSIONS } = require('../../constants/permissions')
 const { pool } = require('../../config/db')
 const { WT_STATUS_PICK_POOL } = require('../../constants/warehouseTaskStatus')
@@ -30,7 +30,8 @@ async function getTodoCounts(warehouseId, scopeWarehouseIds = null, user = null)
   const scope = scopeFilter(effectiveScope, 'warehouse_id')
   const whCond = scope.sql
   const whParams = scope.params
-  const transferScope = transferScopeFilter(effectiveScope, 'from_warehouse_id', 'to_warehouse_id')
+  const fromScope = scopeFilter(effectiveScope, 'from_warehouse_id')
+  const toScope = scopeFilter(effectiveScope, 'to_warehouse_id')
 
   const [inboundRows] = await pool.query(
     `SELECT COUNT(*) AS n FROM inbound_tasks
@@ -40,10 +41,10 @@ async function getTodoCounts(warehouseId, scopeWarehouseIds = null, user = null)
 
   const [taskRows] = await pool.query(
     `SELECT
-       COALESCE(SUM(CASE WHEN status IN (${WT_STATUS_PICK_POOL.join(',')}) AND cancel_requested_at IS NULL THEN 1 ELSE 0 END),0) AS picking,
-       COALESCE(SUM(CASE WHEN status = 4 THEN 1 ELSE 0 END),0) AS checking,
-       COALESCE(SUM(CASE WHEN status = 5 THEN 1 ELSE 0 END),0) AS packing,
-       COALESCE(SUM(CASE WHEN status = 6 THEN 1 ELSE 0 END),0) AS shipping,
+       COALESCE(SUM(CASE WHEN status IN (${WT_STATUS_PICK_POOL.join(',')}) AND cancel_requested_at IS NULL AND adjustment_requested_at IS NULL THEN 1 ELSE 0 END),0) AS picking,
+       COALESCE(SUM(CASE WHEN status = 4 AND cancel_requested_at IS NULL AND adjustment_requested_at IS NULL THEN 1 ELSE 0 END),0) AS checking,
+       COALESCE(SUM(CASE WHEN status = 5 AND cancel_requested_at IS NULL AND adjustment_requested_at IS NULL THEN 1 ELSE 0 END),0) AS packing,
+       COALESCE(SUM(CASE WHEN status = 6 AND cancel_requested_at IS NULL AND adjustment_requested_at IS NULL THEN 1 ELSE 0 END),0) AS shipping,
        COALESCE(SUM(CASE WHEN cancel_requested_at IS NOT NULL THEN 1 ELSE 0 END),0) AS cancel_return,
        COALESCE(SUM(CASE WHEN adjustment_requested_at IS NOT NULL THEN 1 ELSE 0 END),0) AS adjustments
      FROM warehouse_tasks
@@ -57,10 +58,19 @@ async function getTodoCounts(warehouseId, scopeWarehouseIds = null, user = null)
     whParams,
   )
 
+  // 调拨按方向匹配：待出库(2)只计调出仓、在途待入库(3)只计调入仓，与 /pda/transfer 列表页口径一致
+  const transferCond = effectiveScope === null
+    ? 'status IN (2,3)'
+    : effectiveScope.length === 0
+      ? '1 = 0'
+      : `((status = 2 ${fromScope.sql}) OR (status = 3 ${toScope.sql}))`
+  const transferParams = effectiveScope && effectiveScope.length > 0
+    ? [...fromScope.params, ...toScope.params]
+    : []
   const [transferRows] = await pool.query(
     `SELECT COUNT(*) AS n FROM transfer_orders
-     WHERE status IN (2,3) AND deleted_at IS NULL ${transferScope.sql}`,
-    transferScope.params,
+     WHERE deleted_at IS NULL AND ${transferCond}`,
+    transferParams,
   )
 
   const [checkRows] = await pool.query(

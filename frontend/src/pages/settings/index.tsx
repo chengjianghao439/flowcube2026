@@ -54,6 +54,7 @@ export default function SettingsPage() {
   /** 默认态=只读查看；点「编辑」才可改，保存成功后自动回到默认态 */
   const [editing, setEditing] = useState(false)
   const [logoImgFailed, setLogoImgFailed] = useState(false)
+  useEffect(() => { setLogoImgFailed(false) }, [logo?.url])
 
   /** 设置基线：与后端返回一致，用于「是否改过」判断与「取消编辑」回滚 */
   const baseline = useMemo(() => {
@@ -91,6 +92,7 @@ export default function SettingsPage() {
   const upload = useMutation({
     mutationFn: (file: File) => uploadLogoApi(file),
     onSuccess: () => {
+      setLogoImgFailed(false)
       // 刷新 Logo（所有品牌位立即更新）与设置列表（含 logo 时间戳键）
       qc.invalidateQueries({ queryKey: BRAND_LOGO_QUERY_KEY })
       qc.invalidateQueries({ queryKey: ['settings'] })

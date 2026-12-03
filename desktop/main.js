@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, ipcMain, dialog, safeStorage, screen } = require('electron')
+const { app, BrowserWindow, Menu, ipcMain, dialog, safeStorage, screen, powerMonitor } = require('electron')
 const os = require('os')
 const path = require('path')
 const fs = require('fs')
@@ -96,6 +96,12 @@ async function resolveCanonicalPrinterNameForRaw(event, requestedName) {
 /** 用户已在渲染层确认退出，允许真正关闭窗口（与 ipc flowcube:close-accept 共用） */
 const closeAllowed = new WeakSet()
 let mainWindow = null
+
+function allowAllWindowsClose() {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (win && !win.isDestroyed()) closeAllowed.add(win)
+  }
+}
 
 function focusExistingWindow() {
   const win = mainWindow && !mainWindow.isDestroyed()
@@ -396,7 +402,7 @@ function createWindow() {
         message: '确定要退出极序 Flow吗？',
         noLink: true,
       })
-      if (response !== 0) return
+      if (response !== 0 || win.isDestroyed()) return
       try {
         await win.webContents.executeJavaScript(
           `window.dispatchEvent(new CustomEvent('flowcube-quit-confirmed'))`,
@@ -405,6 +411,7 @@ function createWindow() {
       } catch {
         /* 页面未就绪等 */
       }
+      if (win.isDestroyed()) return
       closeAllowed.add(win)
       win.close()
     })()
@@ -439,6 +446,34 @@ function createWindow() {
   ))
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   win.webContents.on('will-attach-webview', event => event.preventDefault())
+  let recoverAttempts = 0
+  win.webContents.on('render-process-gone', (_event, details) => {
+    log.error('[FlowCube] 渲染进程异常退出:', details)
+    if (win.isDestroyed() || details?.reason === 'clean-exit') return
+    if (recoverAttempts < 2) {
+      recoverAttempts += 1
+      win.loadURL(url).catch((err) => log.error('[FlowCube] 渲染进程恢复重载失败:', err))
+    } else {
+      dialog.showMessageBox(win, {
+        type: 'error',
+        title: '界面异常',
+        message: '极序 Flow 界面多次异常退出，请关闭后重新启动应用。',
+        buttons: ['确定'],
+        noLink: true,
+      }).catch(() => {})
+    }
+  })
+  win.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (!isMainFrame || errorCode === -3 || win.isDestroyed()) return
+    log.error('[FlowCube] 主界面加载失败:', { errorCode, errorDescription, validatedURL })
+    if (recoverAttempts < 2) {
+      recoverAttempts += 1
+      setTimeout(() => {
+        if (!win.isDestroyed()) win.loadURL(url).catch(() => {})
+      }, 800)
+    }
+  })
+  win.webContents.on('did-finish-load', () => { recoverAttempts = 0 })
   win.loadURL(url).catch((err) => {
     log.error('[FlowCube] 无法加载界面文件:', indexHtml, err)
   })
@@ -456,6 +491,16 @@ app.on('certificate-error', (_event, _webContents, _url, _error, _certificate, c
   callback(false)
 })
 
+app.on('before-quit', () => {
+  allowAllWindowsClose()
+})
+
+if (powerMonitor && typeof powerMonitor.on === 'function') {
+  powerMonitor.on('shutdown', () => {
+    allowAllWindowsClose()
+  })
+}
+
 const gotTheLock = app.requestSingleInstanceLock()
 
 if (!gotTheLock) {
@@ -465,8 +510,10 @@ if (!gotTheLock) {
     focusExistingWindow()
   })
   app.whenReady().then(() => {
-    // 去掉默认「文件 / 编辑 / 视图…」等系统菜单栏（Windows/Linux）；界面以 Web 为准
-    Menu.setApplicationMenu(null)
+    // 去掉默认「文件 / 编辑 / 视图…」等系统菜单栏（仅 Windows/Linux，macOS 保留原生编辑快捷键菜单）
+    if (process.platform !== 'darwin' && typeof Menu.setApplicationMenu === 'function') {
+      Menu.setApplicationMenu(null)
+    }
 
     mainWindow = createWindow()
 

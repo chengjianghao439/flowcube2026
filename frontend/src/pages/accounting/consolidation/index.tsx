@@ -15,6 +15,9 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { useCompanyStore } from '@/store/companyStore'
+import { useAuthStore } from '@/store/authStore'
+import { usePermission } from '@/hooks/usePermission'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import {
   createCompanyApi, listCompaniesApi, getConsolidatedBalanceSheetApi, getConsolidatedIncomeApi,
   type AcctCompany,
@@ -45,6 +48,9 @@ function LedgerTable({ title, rows, total, accent }: { title: string; rows: Arra
 
 export default function ConsolidationPage() {
   const { companyId, setCompany } = useCompanyStore()
+  const authUser = useAuthStore(s => s.user)
+  const { can } = usePermission()
+  const canManageCompany = authUser == null || can(PERMISSIONS.ACCOUNTING_PERIOD_MANAGE)
   const [period, setPeriod] = useState(() => beijingPeriod())
   const queryClient = useQueryClient()
   const createInFlight = useRef(false)
@@ -121,7 +127,7 @@ export default function ConsolidationPage() {
         actions={
           <>
             <Button variant="outline" onClick={() => downloadExport('/export/companies').catch(e => toast.error((e as Error).message))}>导出 Excel</Button>
-            <Button disabled={createMutation.isPending} onClick={() => setCreateOpen(true)}>新建账套</Button>
+            {canManageCompany && <Button disabled={createMutation.isPending} onClick={() => setCreateOpen(true)}>新建账套</Button>}
           </>
         }
       />

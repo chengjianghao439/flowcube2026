@@ -151,6 +151,23 @@ export function queryRecordOwned(record: KitQueryRecord) {
     (apiClient.defaults.baseURL ?? '/api') === record.baseURL
   )
 }
+export function listOwnedPdaKitQueries(): KitQueryRecord[] {
+  try {
+    return readAll().filter(
+      (r) =>
+        r.resourceType === 'warehouse_task' &&
+        (r.kind === 'cancel-return-row' || r.kind === 'cancel-return-box') &&
+        queryRecordOwned(r),
+    )
+  } catch {
+    return []
+  }
+}
+function notifyKitQueryChange() {
+  if (typeof window !== 'undefined') {
+    try { window.dispatchEvent(new Event('flowcube:kit-query-change')) } catch { /* ignore */ }
+  }
+}
 export function loadKitQuery(scope: string): KitQueryRecord | null {
   return readAll().find((r) => r.scope === scope) ?? null
 }
@@ -204,6 +221,7 @@ export function saveKitQuery(record: KitQueryRecord) {
     })
   )
   if (!sameStoredKitQuery(safe)) throw new Error('原查询身份未保存，请保留草稿')
+  notifyKitQueryChange()
 }
 export function sameStoredKitQuery(record: KitQueryRecord) {
   return readAll().some(
@@ -224,6 +242,7 @@ export function removeKitQuery(record: KitQueryRecord) {
   )
   if (readAll().some((r) => r.requestKey === record.requestKey))
     throw new Error('已核实业务结果，但原记录未清理，请继续保留阻断')
+  notifyKitQueryChange()
 }
 export function receiptMatches(
   record: KitQueryRecord,

@@ -66,9 +66,15 @@ public class PdaScanBridgePlugin extends Plugin {
                     }
                 });
                 // 先处理上次进程异常退出留下的设备模式，再启用已在 i6310pro 真机验证的广播接收。
+                // 冷启动时厂商扫码服务可能尚未就绪：先记下 enabled=true，失败时由 handleOnResume 自动重试。
                 if (!modeLease.release()) {
                     Log.w(TAG, "启动时未能恢复设备键盘扫码模式");
-                } else if (startReceiving()) enabled = true;
+                } else {
+                    enabled = true;
+                    if (!startReceiving()) {
+                        Log.w(TAG, "启动时暂未能启用广播扫码，将在恢复前台时自动重试");
+                    }
+                }
             } catch (Throwable error) {
                 // 非该厂商设备仍可使用既有键盘扫码；广播名沿用文档默认值。
                 Log.w(TAG, "厂商扫码接口不可用，保留键盘扫码", error);

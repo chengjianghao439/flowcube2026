@@ -1,15 +1,17 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Calculator, CheckCircle2, Plus, UserPlus } from 'lucide-react'
 import PageHeader from '@/components/shared/PageHeader'
 import { SectionCard } from '@/components/shared/SectionCard'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { AppDialog } from '@/components/shared/AppDialog'
-import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
+import { DatePicker } from '@/components/shared/DatePicker'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { toast } from '@/lib/toast'
 import { usePermission } from '@/hooks/usePermission'
+import { useCompanyQueryKey } from '@/hooks/useCompanyQueryKey'
+import { useCompanyStore } from '@/store/companyStore'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { money } from '@/lib/format'
 import { todayYmd } from '@/lib/dateTime'
@@ -37,9 +39,11 @@ export default function HrPayrollPage() {
   const canManage = can(PERMISSIONS.ACCOUNTING_VOUCHER_MANAGE)
   const qc = useQueryClient()
 
+  const companyId = useCompanyStore(s => s.companyId)
   const defaultPeriod = todayYmd().slice(0, 7).replace('-', '')
   const [selectedPayrollId, setSelectedPayrollId] = useState<number | null>(null)
   const [confirmPayId, setConfirmPayId] = useState<number | null>(null)
+  const [payDate, setPayDate] = useState(() => todayYmd())
   const [empDialogOpen, setEmpDialogOpen] = useState(false)
   const [payrollDialogOpen, setPayrollDialogOpen] = useState(false)
   const [empName, setEmpName] = useState('')
@@ -48,16 +52,22 @@ export default function HrPayrollPage() {
   const [newPeriod, setNewPeriod] = useState(defaultPeriod)
   const [grossDrafts, setGrossDrafts] = useState<Record<number, string>>({})
 
+  useEffect(() => {
+    setSelectedPayrollId(null)
+    setConfirmPayId(null)
+    setGrossDrafts({})
+  }, [companyId])
+
   const employeesQuery = useQuery({
-    queryKey: ['hr-employees'],
+    queryKey: useCompanyQueryKey(['hr-employees']),
     queryFn: () => getHrEmployeesApi({ page: 1, pageSize: 100 }),
   })
   const payrollsQuery = useQuery({
-    queryKey: ['hr-payrolls'],
+    queryKey: useCompanyQueryKey(['hr-payrolls']),
     queryFn: () => getHrPayrollsApi({ page: 1, pageSize: 50 }),
   })
   const detailQuery = useQuery({
-    queryKey: ['hr-payroll-detail', selectedPayrollId],
+    queryKey: useCompanyQueryKey(['hr-payroll-detail', selectedPayrollId]),
     queryFn: () => getHrPayrollDetailApi(selectedPayrollId!),
     enabled: selectedPayrollId != null,
   })
@@ -108,10 +118,10 @@ export default function HrPayrollPage() {
   })
 
   const payPayroll = useMutation({
-    mutationFn: (id: number) => payHrPayrollApi(id, todayYmd()),
+    mutationFn: ({ id, paidDate }: { id: number; paidDate: string }) => payHrPayrollApi(id, paidDate),
     onSuccess: () => {
       toast.success('工资已发放')
-      void qc.invalidateQueries({ queryKey: ['hr-payroll-detail', selectedPayrollId] })
+      void qc.invalidateQueries({ queryKey: ['hr-payroll-detail'] })
       void qc.invalidateQueries({ queryKey: ['hr-payrolls'] })
     },
   })
@@ -194,15 +204,15 @@ export default function HrPayrollPage() {
             noPadding
             actions={detail && canManage ? (
               <div className="flex items-center gap-2">
-                {detail.status === 1 && (
+                {(detail.status === 1 || detail.status === 2) && (
                   <Button size="sm" variant="outline" className="h-8 gap-1" disabled={calcPayroll.isPending}
                     onClick={() => calcPayroll.mutate(detail.id)}>
-                    <Calculator className="h-3.5 w-3.5" />核算个税
+                    <Calculator className="h-3.5 w-3.5" />{detail.status === 1 ? '核算个税' : '重新核算'}
                   </Button>
                 )}
                 {detail.status === 2 && (
                   <Button size="sm" className="h-8 gap-1" disabled={payPayroll.isPending}
-                    onClick={() => setConfirmPayId(detail.id)}>
+                    onClick={() => { setPayDate(todayYmd()); setConfirmPayId(detail.id) }}>
                     <CheckCircle2 className="h-3.5 w-3.5" />确认发放
                   </Button>
                 )}
@@ -308,20 +318,38 @@ export default function HrPayrollPage() {
         </div>
       </AppDialog>
 
-      <ConfirmDialog
+      <AppDialog
+        dialogId="hr-payroll-pay-confirm"
         open={confirmPayId != null}
+        onOpenChange={(open) => { if (!open) setConfirmPayId(null) }}
         title="确认发放工资单"
-        description={`确认发放 ${detail ? `${detail.period}（${detail.payrollNo}）` : '当前工资单'}？发放后将锁定明细并生成工资计提与发放凭证，不可撤销。`}
-        confirmText="确认发放"
-        variant="destructive"
-        loading={payPayroll.isPending}
-        onCancel={() => setConfirmPayId(null)}
-        onConfirm={() => {
-          const targetId = confirmPayId
-          setConfirmPayId(null)
-          if (targetId != null) payPayroll.mutate(targetId)
-        }}
-      />
+        formDialog
+      >
+        <div className="fc-form-dialog-body space-y-3">
+          <p className="text-sm text-muted-foreground">
+            确认发放 {detail ? `${detail.period}（${detail.payrollNo}）` : '当前工资单'}？发放后将锁定明细并生成工资计提与发放凭证，不可撤销。
+          </p>
+          <label className="block space-y-1">
+            <span className="text-xs font-medium text-muted-foreground">发放日期</span>
+            <DatePicker value={payDate} onChange={setPayDate} />
+          </label>
+        </div>
+        <div className="fc-form-dialog-footer">
+          <Button variant="outline" className="h-9" onClick={() => setConfirmPayId(null)}>取消</Button>
+          <Button
+            variant="destructive"
+            className="h-9"
+            disabled={!payDate || payPayroll.isPending}
+            onClick={() => {
+              const targetId = confirmPayId
+              setConfirmPayId(null)
+              if (targetId != null) payPayroll.mutate({ id: targetId, paidDate: payDate })
+            }}
+          >
+            确认发放
+          </Button>
+        </div>
+      </AppDialog>
     </div>
   )
 }

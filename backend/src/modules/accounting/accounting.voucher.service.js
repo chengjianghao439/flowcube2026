@@ -23,6 +23,17 @@ const SOURCE_TYPE_LABELS = {
   [SOURCE_TYPES.PURCHASE_RETURN]: '采购退货',
   [SOURCE_TYPES.SALE_RETURN]:     '销售退货',
   [SOURCE_TYPES.STOCK_CHECK]:     '盘点盈亏',
+  [SOURCE_TYPES.FREIGHT_SETTLE]:  '运费结算',
+  [SOURCE_TYPES.MANUAL_PAYABLE]:  '手工应付',
+  [SOURCE_TYPES.PERIOD_CLOSE]:    '期末损益结转',
+  [SOURCE_TYPES.PERIOD_CLOSE_Y]:  '年末利润结转',
+  [SOURCE_TYPES.ASSET_ACQUIRE]:   '固定资产购入',
+  [SOURCE_TYPES.ASSET_DEPRECIATION]: '固定资产折旧',
+  [SOURCE_TYPES.ASSET_DISPOSAL]:  '固定资产处置',
+  [SOURCE_TYPES.SALARY_ACCRUAL]:  '工资计提',
+  [SOURCE_TYPES.SOCIAL_COMPANY]:  '单位社保计提',
+  [SOURCE_TYPES.SOCIAL_PERSONAL]: '个人社保代扣',
+  [SOURCE_TYPES.SALARY_PAYMENT]:  '工资发放',
   [SOURCE_TYPES.MANUAL]:          '手工凭证',
 }
 const round2 = engine.round2
@@ -277,16 +288,16 @@ async function reconciliation(companyId = 1) {
     `SELECT COALESCE(SUM(IF(v.is_reversal=1,-e.amount,e.amount)),0) s FROM acct_voucher_entries e
        JOIN acct_vouchers v ON v.id = e.voucher_id
       WHERE v.company_id = ? AND e.account_code IN ('1001','1002')
-        AND (v.source_type IN ('receipt_in','payment_out','expense_pay')
+        AND (v.source_type IN ('receipt_in','payment_out','expense_pay','refund_pay')
           OR (v.source_type='manual' AND v.is_reversal=1 AND EXISTS (
             SELECT 1 FROM acct_vouchers origin WHERE origin.id=v.reversed_id AND origin.company_id=v.company_id
-              AND origin.is_reversal=0 AND origin.source_type IN ('receipt_in','payment_out','expense_pay'))))`,
+              AND origin.is_reversal=0 AND origin.source_type IN ('receipt_in','payment_out','expense_pay','refund_pay'))))`,
     [companyId],
   )
   const [[fundT]] = await pool.query(
     `SELECT COALESCE(SUM(t.amount),0) s FROM finance_account_transactions t
        JOIN finance_accounts fa ON fa.id=t.account_id
-      WHERE t.biz_type IN (1,2,3) AND fa.company_id=?`, [companyId])
+      WHERE t.biz_type IN (1,2,3,5) AND fa.company_id=?`, [companyId])
   const [[payableV]] = await pool.query(
     `SELECT COALESCE(SUM(CASE WHEN direction=2 THEN amount ELSE -amount END),0) s
        FROM acct_voucher_entries e JOIN acct_vouchers v ON v.id=e.voucher_id

@@ -195,7 +195,7 @@ test('资产 B 的实际处置单和凭证采用其最终确认金额与日期',
     [DIR.DEBIT, 112.35], [DIR.CREDIT, 4.85],
   ])
   assert.deepEqual(voucher.legs.filter(leg => leg.code === '6115').map(leg => [leg.direction, leg.amount]), [[DIR.CREDIT, 27.5]])
-  assert.equal(result.gain, -27.5)
+  assert.equal(result.gain, 27.5)
   assert.equal(facts.asset.status, 3)
   assert.deepEqual(f.events.slice(-2), ['commit', 'release'])
 })

@@ -184,6 +184,8 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
       if (sum > remaining) { err(`合计 ${sum} 超过盒内余量 ${remaining}`); return }
       body = { items: list }
     } else {
+      const perErr = quantityInputError(perBoxQty)
+      if (perErr) { err(`每箱数量${perErr}`); return }
       const per = Number(perBoxQty)
       const cnt = Number(boxCount)
       if (!Number.isFinite(per) || per <= 0) { err('每箱数量无效'); return }
@@ -221,6 +223,8 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
   }, [splitAction.records, boxId, fixedMode])
   const submitSplit = async () => {
     if (!active || !contextCurrent || !canExecute || !boxId || !barcode || !dimension) return
+    const qtyErr = quantityInputError(qtyStr)
+    if (qtyErr) { err(`拆分数量${qtyErr}`); return }
     const qty = Number(qtyStr)
     if (!Number.isFinite(qty) || qty <= 0 || qty >= remaining) { err('拆分数量须大于0且小于剩余数量'); return }
     try { await splitAction.run({ sourceContainerId: boxId, sourceBarcode: barcode, ...dimension, remaining }, { qty, printLabel }) }
@@ -339,7 +343,7 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
                     <div className="flex gap-2">
                       <div className="flex-1 space-y-1">
                         <label htmlFor={`${fieldId}-per-box`} className="text-xs text-muted-foreground">每箱数量</label>
-                        <Input id={`${fieldId}-per-box`} data-scanner-manual="true" quantity type="number" inputMode="decimal" min={1} value={perBoxQty} disabled={repackLocked}
+                        <Input id={`${fieldId}-per-box`} data-scanner-manual="true" quantity type="number" inputMode="decimal" min={0.01} value={perBoxQty} disabled={repackLocked}
                           onChange={e => setPerBoxQty(e.target.value)} className="min-h-11 font-mono text-lg" />
                       </div>
                       <div className="flex-1 space-y-1">

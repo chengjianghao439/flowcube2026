@@ -6,13 +6,14 @@
  *  - offline：顶部红色横幅「关键操作已阻断」
  *  - pending：黄色横幅「结果待确认」
  */
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { ChevronRight } from 'lucide-react'
 import { recheckNetworkStatus, useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { useOfflineQueue } from '@/hooks/useOfflineQueue'
 import { usePdaSplitRecovery } from '@/hooks/usePdaSplitRecovery'
 import { splitEndpoint } from '@/lib/pdaSplitRecovery'
+import { listOwnedPdaKitQueries } from '@/lib/kitOperationRecovery'
 
 export default function PdaNetworkBar() {
   const navigate = useNavigate()
@@ -20,7 +21,17 @@ export default function PdaNetworkBar() {
   const { pendingCount } = useOfflineQueue()
   const splitRecovery = usePdaSplitRecovery({ active: false })
   const splitPendingCount = splitRecovery.records.filter(r => r.endpoint === splitEndpoint()).length
-  const totalPending = pendingCount + splitPendingCount
+  const [kitPendingCount, setKitPendingCount] = useState(() => listOwnedPdaKitQueries().length)
+  useEffect(() => {
+    const sync = () => setKitPendingCount(listOwnedPdaKitQueries().length)
+    window.addEventListener('flowcube:kit-query-change', sync)
+    window.addEventListener('storage', sync)
+    return () => {
+      window.removeEventListener('flowcube:kit-query-change', sync)
+      window.removeEventListener('storage', sync)
+    }
+  }, [])
+  const totalPending = pendingCount + splitPendingCount + kitPendingCount
   const [rechecking, setRechecking] = useState(false)
 
   if (status === 'online' && totalPending === 0) return null

@@ -212,8 +212,9 @@ async function confirm(id, operator) {
       [ST.CONFIRMED, operator.operatorId, operator.operatorName, id],
     )
     await refreshSettlement(conn, id)
+    const [[after]] = await conn.query('SELECT status FROM reconciliation_statements WHERE id=?', [id])
     await conn.commit()
-    return { id: Number(id), status: ST.CONFIRMED }
+    return { id: Number(id), status: Number(after?.status ?? ST.CONFIRMED) }
   } catch (error) {
     await conn.rollback()
     throw error
@@ -233,7 +234,15 @@ async function unlock(id) {
     const [[st]] = await conn.query('SELECT * FROM reconciliation_statements WHERE id=? AND deleted_at IS NULL FOR UPDATE', [id])
     if (!st) throw new AppError('对账单不存在', 404)
     if (Number(st.status) === ST.DRAFT) throw new AppError('该对账单已是草稿状态', 400)
-    if (Number(st.settled_amount) > 1e-6) {
+    const [[live]] = await conn.query(
+      `SELECT COALESCE(SUM(pr.paid_amount), 0) AS live_settled
+         FROM reconciliation_statement_items rsi
+         JOIN payment_records pr ON pr.id = rsi.record_id
+        WHERE rsi.statement_id = ?
+        FOR SHARE`,
+      [id],
+    )
+    if (Number(st.settled_amount) > 1e-6 || Number(live?.live_settled || 0) > 1e-6) {
       throw new AppError('该对账单已有核销记录，不能解锁；如需调整请先冲销已核销金额', 409)
     }
     await conn.query(

@@ -106,7 +106,8 @@ function main() {
   // 加载插件时自动开启，手动关闭后本次运行不得因页面切换重新开启。
   const nativeSrc = fs.readFileSync(NATIVE_BRIDGE, 'utf8')
   const loadBody = nativeSrc.match(/@Override public void load\(\)\s*\{([\s\S]*?)\n    \}/)?.[1] ?? ''
-  assert.match(loadBody, /if\s*\(startReceiving\(\)\)\s*enabled\s*=\s*true/, '原生扫码桥应在首次加载时默认开启')
+  assert.match(loadBody, /enabled\s*=\s*true/, '原生扫码桥应在首次加载时默认开启')
+  assert.match(loadBody, /startReceiving\(\)/, '原生扫码桥首次加载应尝试启动广播接收')
   assert.match(nativeSrc, /ContextCompat\.RECEIVER_NOT_EXPORTED/, '扫码广播接收器必须保持非导出')
   assert.doesNotMatch(nativeSrc, /ContextCompat\.RECEIVER_EXPORTED/, '扫码广播不得开放给其他应用伪造')
 

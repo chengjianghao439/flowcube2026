@@ -274,8 +274,8 @@ async function listPeriods(companyId = 1) {
   const [rows] = await pool.query('SELECT DISTINCT period FROM acct_vouchers WHERE company_id = ? ORDER BY period DESC LIMIT 36', [companyId])
   // 当前期间 = 北京时间的 YYYYMM（显式 backendTime，不依赖进程 TZ；历史依赖 TZ=Asia/Shanghai 容器配置）
   const current = beijingTodayYmd().replace(/-/g, '').slice(0, 6)
-  const periods = [...new Set([current, ...rows.map(r => r.period)])].sort().reverse()
   const [closedRows] = await pool.query('SELECT period, status, closed_by_name, closed_at FROM acct_periods WHERE company_id = ?', [companyId])
+  const periods = [...new Set([current, ...rows.map(r => r.period), ...closedRows.map(r => r.period)])].sort().reverse()
   const stateMap = new Map(closedRows.map(r => [r.period, r]))
   const conn = await pool.getConnection()
   try {

@@ -269,17 +269,23 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
           <p className="text-sm font-semibold text-foreground">
             {scanning ? <span className="inline-flex items-center gap-1"><Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" />处理中…</span> :
              step === 'scan-container' ? '扫描待归还库存条码，或待拆箱箱子条码' :
-             `扫描原库位条码确认放回：${target?.suggestedLocationCode ?? ''}`}
+             target?.suggestedLocationCode
+               ? `扫描原库位条码确认放回：${target.suggestedLocationCode}`
+               : '原库位缺失，请扫描本仓可用库位条码确认放回'}
           </p>
         </div>
 
         {target && step === 'scan-location' && (
           <PdaCard>
             <div className="space-y-2 text-sm">
-              <p className="text-xs text-muted-foreground">必须放回原库位，系统仅接受下方指定库位的条码</p>
+              <p className="text-xs text-muted-foreground">
+                {target.suggestedLocationCode
+                  ? '必须放回原库位，系统仅接受下方指定库位的条码'
+                  : '原库位记录缺失，请扫描本仓任意可用库位条码放回'}
+              </p>
               <div className="rounded-xl bg-primary/5 border border-primary/20 p-4 text-center">
-                <p className="text-3xl font-black text-primary tracking-widest">{target.suggestedLocationCode ?? '—'}</p>
-                <p className="text-xs text-muted-foreground mt-1">请放回此库位</p>
+                <p className="text-3xl font-black text-primary tracking-widest">{target.suggestedLocationCode ?? '本仓可用库位'}</p>
+                <p className="text-xs text-muted-foreground mt-1">{target.suggestedLocationCode ? '请放回此库位' : '扫描目标库位条码确认'}</p>
               </div>
               <div className="flex items-center justify-between gap-3">
                 <div className="min-w-0">

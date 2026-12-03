@@ -5,6 +5,8 @@ param(
   [int]$Copies = 1
 )
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
 if ($Copies -lt 1 -or $Copies -gt 100) {
   Write-Error "Invalid copies count: $Copies"
   exit 4

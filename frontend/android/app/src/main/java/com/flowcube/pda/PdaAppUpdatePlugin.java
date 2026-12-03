@@ -40,11 +40,32 @@ public class PdaAppUpdatePlugin extends Plugin {
     private static final long MAX_APK_BYTES = 150L * 1024 * 1024;
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final AtomicBoolean downloading = new AtomicBoolean(false);
+    private final AtomicBoolean cancelled = new AtomicBoolean(false);
+    private volatile String activeOperationId = null;
     private volatile String activeInstallApkName = null;
 
     private boolean hasInstallPermission() {
         return Build.VERSION.SDK_INT < Build.VERSION_CODES.O
             || getContext().getPackageManager().canRequestPackageInstalls();
+    }
+
+    @PluginMethod
+    public void getStatus(PluginCall call) {
+        JSObject result = new JSObject();
+        result.put("downloading", downloading.get());
+        result.put("operationId", activeOperationId);
+        result.put("installPermissionAllowed", hasInstallPermission());
+        call.resolve(result);
+    }
+
+    @PluginMethod
+    public void cancelDownload(PluginCall call) {
+        if (downloading.get()) {
+            cancelled.set(true);
+        }
+        JSObject result = new JSObject();
+        result.put("cancelled", downloading.get());
+        call.resolve(result);
     }
 
     @PluginMethod
@@ -114,6 +135,8 @@ public class PdaAppUpdatePlugin extends Plugin {
             call.reject("更新包正在下载中，请稍候");
             return;
         }
+        cancelled.set(false);
+        activeOperationId = operationId;
 
         try {
             executor.execute(() -> {
@@ -123,27 +146,51 @@ public class PdaAppUpdatePlugin extends Plugin {
                         emitProgress(operationId, "permission_required", 0, "请开启此应用的安装授权");
                         return;
                     }
-                    emitProgress(operationId, "starting", 0, "准备下载更新包");
-                    partial = downloadApk(downloadUrl, operationId);
-                    File apkFile = partial;
-                    if (!expectedSha256.equalsIgnoreCase(sha256Of(apkFile))) {
-                        throw new Exception("更新包 SHA-256 校验失败");
+                    File updatesDir = new File(getContext().getCacheDir(), "updates");
+                    File cachedApk = new File(updatesDir, expectedSha256.toLowerCase(Locale.ROOT) + ".apk");
+                    boolean cacheHit = false;
+                    if (cachedApk.isFile() && expectedSha256.equalsIgnoreCase(sha256Of(cachedApk))) {
+                        try {
+                            verifyApkVersion(cachedApk, expectedVersionCode);
+                            cacheHit = true;
+                        } catch (Exception ignored) {
+                            cachedApk.delete();
+                        }
                     }
-                    verifyApkVersion(apkFile, expectedVersionCode);
-                    apkFile = new File(partial.getParentFile(), expectedSha256.toLowerCase(Locale.ROOT) + ".apk");
-                    Os.rename(partial.getAbsolutePath(), apkFile.getAbsolutePath());
-                    partial = null;
+                    File apkFile;
+                    if (cacheHit) {
+                        apkFile = cachedApk;
+                    } else {
+                        emitProgress(operationId, "starting", 0, "准备下载更新包");
+                        partial = downloadApk(downloadUrl, operationId);
+                        apkFile = partial;
+                        if (!expectedSha256.equalsIgnoreCase(sha256Of(apkFile))) {
+                            throw new Exception("更新包 SHA-256 校验失败");
+                        }
+                        verifyApkVersion(apkFile, expectedVersionCode);
+                        apkFile = new File(partial.getParentFile(), expectedSha256.toLowerCase(Locale.ROOT) + ".apk");
+                        Os.rename(partial.getAbsolutePath(), apkFile.getAbsolutePath());
+                        partial = null;
+                    }
                     activeInstallApkName = apkFile.getName();
                     emitProgress(operationId, "downloaded", 100, "下载完成，准备安装");
                     installApk(apkFile, operationId);
                 } catch (Exception e) {
-                    emitProgress(operationId, "error", 0, e.getMessage() == null ? "下载失败" : e.getMessage());
+                    if (cancelled.get()) {
+                        emitProgress(operationId, "cancelled", 0, "已取消下载更新包");
+                    } else {
+                        emitProgress(operationId, "error", 0, e.getMessage() == null ? "下载失败" : e.getMessage());
+                    }
                 } finally {
                     if (partial != null) partial.delete();
+                    activeOperationId = null;
+                    cancelled.set(false);
                     downloading.set(false);
                 }
             });
         } catch (RejectedExecutionException error) {
+            activeOperationId = null;
+            cancelled.set(false);
             downloading.set(false);
             call.reject("更新服务已关闭，请重新打开应用");
             return;
@@ -214,6 +261,7 @@ public class PdaAppUpdatePlugin extends Plugin {
                 byte[] buffer = new byte[8192];
                 int read;
                 while ((read = input.read(buffer)) != -1) {
+                    if (cancelled.get()) throw new Exception("已取消下载更新包");
                     downloaded += read;
                     if (downloaded > MAX_APK_BYTES || downloaded > contentLength) throw new Exception("更新包超出声明长度");
                     output.write(buffer, 0, read);

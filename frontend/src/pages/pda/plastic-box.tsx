@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { usePendingRequests } from '@/hooks/usePendingRequests'
 import { usePdaSplitRecovery } from '@/hooks/usePdaSplitRecovery'
@@ -36,6 +36,22 @@ export default function PdaPlasticBoxPage() {
   }
   const hasDraft = pendingActions.size > 0 || choices.some(c => states[c.action]?.hasInput)
   const hasUnsubmittedInput = choices.some(c => states[c.action]?.hasInput && !states[c.action]?.pending)
+
+  useEffect(() => {
+    const onHardwareBack = (event: Event) => {
+      if (selected !== null) {
+        event.preventDefault()
+        setSelected(null)
+        return
+      }
+      if (hasUnsubmittedInput) {
+        event.preventDefault()
+        warn('还有未提交的输入，请先进入原动作完成或取消后再返回工作台')
+      }
+    }
+    window.addEventListener('pda:hardware-back', onHardwareBack)
+    return () => window.removeEventListener('pda:hardware-back', onHardwareBack)
+  }, [selected, hasUnsubmittedInput, warn])
   return <div>
     <KeepAliveSection active={selected === null}>
       <PdaHeader
