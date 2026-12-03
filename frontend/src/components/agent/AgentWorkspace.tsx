@@ -22,6 +22,7 @@ import { useAuthStore } from '@/store/authStore'
 import { useWorkspaceStore } from '@/store/workspaceStore'
 import { useXiaomanPetStore } from '@/store/xiaomanPetStore'
 import { buildWorkspaceTabRegistrationFromPath } from '@/router/workspaceRouteMeta'
+import { resolveRouteTitle } from '@/router/routeDefinitions'
 import { getApiClientBaseURL } from '@/api/client'
 import MessageText from './MessageText'
 import AgentBlocks from './AgentBlocks'
@@ -110,6 +111,7 @@ function groupVisibleMessages(rawMessages: AgentMessage[]): {
 function WorkspaceInner() {
   const navigate = useNavigate()
   const openWorkspaceTab = useWorkspaceStore(s => s.addTab)
+  const pendingSessionId = useXiaomanPetStore(s => s.pendingSessionId)
   const consumePendingSessionId = useXiaomanPetStore(s => s.consumePendingSessionId)
 
   const {
@@ -157,13 +159,14 @@ function WorkspaceInner() {
   const inputRef = useRef<HTMLTextAreaElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
 
-  // 从桌宠跳转过来时自动打开同一会话
+  // 从桌宠跳转过来时自动打开同一会话（支持 keep-alive 已挂载时再次切入）
   useEffect(() => {
+    if (!pendingSessionId) return
     const handoffSessionId = consumePendingSessionId()
     if (handoffSessionId) {
       void openSession(handoffSessionId)
     }
-  }, [consumePendingSessionId, openSession])
+  }, [pendingSessionId, consumePendingSessionId, openSession])
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' })
@@ -171,7 +174,8 @@ function WorkspaceInner() {
 
   const openRoute = useCallback((route: string) => {
     const clean = route.startsWith('/') ? route : `/${route}`
-    openWorkspaceTab({ ...buildWorkspaceTabRegistrationFromPath(clean), title: clean })
+    const title = resolveRouteTitle(clean.split(/[?#]/)[0] || '/') || clean
+    openWorkspaceTab({ ...buildWorkspaceTabRegistrationFromPath(clean), title })
     navigate(clean)
   }, [navigate, openWorkspaceTab])
 

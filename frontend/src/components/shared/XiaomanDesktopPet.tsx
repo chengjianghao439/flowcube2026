@@ -26,7 +26,10 @@ import xiaomanLogo from '@/assets/brand/xiaoman-logo.svg'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { useWorkspaceStore } from '@/store/workspaceStore'
+import { useCompanyStore } from '@/store/companyStore'
+import { useAuthStore } from '@/store/authStore'
 import { buildWorkspaceTabRegistrationFromPath } from '@/router/workspaceRouteMeta'
+import { resolveRouteTitle } from '@/router/routeDefinitions'
 import { petAlertKey, useXiaomanPetStore } from '@/store/xiaomanPetStore'
 
 interface PetMessage {
@@ -82,6 +85,9 @@ export function XiaomanDesktopPet() {
   const location = useLocation()
   const navigate = useNavigate()
   const openWorkspaceTab = useWorkspaceStore(s => s.addTab)
+  const companyId = useCompanyStore(s => s.companyId)
+  const sessionGeneration = useAuthStore(s => s.sessionGeneration)
+  const activeUserId = useAuthStore(s => s.user?.id ?? null)
 
   const hasAssistantPerm = can(PERMISSIONS.ASSISTANT_USE)
   const isAssistantPage = location.pathname === '/assistant' || location.pathname.startsWith('/assistant/')
@@ -116,6 +122,31 @@ export function XiaomanDesktopPet() {
   const orbRef = useRef<HTMLButtonElement | null>(null)
   const bottomRef = useRef<HTMLDivElement | null>(null)
   const abortRef = useRef<AbortController | null>(null)
+  const contextEpochRef = useRef(0)
+  const prevAuthKeyRef = useRef(`${sessionGeneration}:${activeUserId ?? ''}`)
+  const prevContextKeyRef = useRef(`${sessionGeneration}:${activeUserId ?? ''}:${companyId}`)
+
+  useEffect(() => {
+    const nextAuthKey = `${sessionGeneration}:${activeUserId ?? ''}`
+    const nextKey = `${nextAuthKey}:${companyId}`
+    if (prevContextKeyRef.current === nextKey) return
+    const authChanged = prevAuthKeyRef.current !== nextAuthKey
+    prevAuthKeyRef.current = nextAuthKey
+    prevContextKeyRef.current = nextKey
+    contextEpochRef.current += 1
+    abortRef.current?.abort()
+    abortRef.current = null
+    setBusy(false)
+    setStepStatus(null)
+    setStreamText('')
+    setStreamTraces([])
+    setError(null)
+    setProposals([])
+    if (authChanged) {
+      setSessionId(null)
+      setMessages([])
+    }
+  }, [companyId, sessionGeneration, activeUserId])
 
   const upsertProposal = useCallback((next: AgentProposal) => {
     setProposals(prev => {
@@ -165,7 +196,8 @@ export function XiaomanDesktopPet() {
 
   const openRoute = useCallback((route: string) => {
     const clean = route.startsWith('/') ? route : `/${route}`
-    openWorkspaceTab({ ...buildWorkspaceTabRegistrationFromPath(clean), title: clean })
+    const title = resolveRouteTitle(clean.split(/[?#]/)[0] || '/') || clean
+    openWorkspaceTab({ ...buildWorkspaceTabRegistrationFromPath(clean), title })
     navigate(clean)
     setPanelOpen(false)
   }, [navigate, openWorkspaceTab, setPanelOpen])
@@ -245,19 +277,24 @@ export function XiaomanDesktopPet() {
 
   const handleProposalAction = useCallback(async (action: 'approve' | 'reject' | 'recover', prop: AgentProposal) => {
     if (busy) return
+    const epoch = contextEpochRef.current
+    const ctrl = new AbortController()
+    abortRef.current = ctrl
     setError(null)
     setBusy(true)
     setStepStatus(action === 'approve' ? '正在执行并核验…' : (action === 'recover' ? '正在核对原结果…' : '正在取消…'))
     setStreamText('')
     try {
       if (action === 'recover') {
-        const res = await recoverProposalApi(prop.id)
+        const res = await recoverProposalApi(prop.id, ctrl.signal)
+        if (contextEpochRef.current !== epoch) return
         if (res.proposal) upsertProposal(res.proposal)
       } else if (action === 'approve') {
         const res = await streamApproveProposal(prop.id, { revision: prop.revision, resume: true }, {
-          onProposalUpdated: p => upsertProposal(p),
-          onTextDelta: delta => setStreamText(prev => prev + delta),
-        })
+          onProposalUpdated: p => { if (contextEpochRef.current === epoch) upsertProposal(p) },
+          onTextDelta: delta => { if (contextEpochRef.current === epoch) setStreamText(prev => prev + delta) },
+        }, ctrl.signal)
+        if (contextEpochRef.current !== epoch) return
         if (res.proposal) upsertProposal(res.proposal)
         if (res.continued?.message?.content) {
           setMessages(prev => [...prev, {
@@ -269,9 +306,10 @@ export function XiaomanDesktopPet() {
         }
       } else {
         const res = await streamRejectProposal(prop.id, { resume: true }, {
-          onProposalUpdated: p => upsertProposal(p),
-          onTextDelta: delta => setStreamText(prev => prev + delta),
-        })
+          onProposalUpdated: p => { if (contextEpochRef.current === epoch) upsertProposal(p) },
+          onTextDelta: delta => { if (contextEpochRef.current === epoch) setStreamText(prev => prev + delta) },
+        }, ctrl.signal)
+        if (contextEpochRef.current !== epoch) return
         if (res.proposal) upsertProposal(res.proposal)
         if (res.continued?.message?.content) {
           setMessages(prev => [...prev, {
@@ -282,17 +320,25 @@ export function XiaomanDesktopPet() {
         }
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : '操作失败')
+      if (contextEpochRef.current === epoch && (err as Error)?.name !== 'AbortError') {
+        setError(err instanceof Error ? err.message : '操作失败')
+      }
     } finally {
-      setBusy(false)
-      setStepStatus(null)
-      setStreamText('')
+      if (contextEpochRef.current === epoch) {
+        setBusy(false)
+        setStepStatus(null)
+        setStreamText('')
+      }
+      if (abortRef.current === ctrl) abortRef.current = null
     }
   }, [busy, upsertProposal])
 
   const handleBatchApprove = useCallback(async () => {
     const pending = proposals.filter(p => p.status === 'pending_confirm')
     if (pending.length < 2 || busy) return
+    const epoch = contextEpochRef.current
+    const ctrl = new AbortController()
+    abortRef.current = ctrl
     setError(null)
     setBusy(true)
     setStepStatus(`正在依次确认 ${pending.length} 项操作…`)
@@ -301,10 +347,12 @@ export function XiaomanDesktopPet() {
       const res = await streamBatchApproveProposals(
         pending.map(p => ({ proposalId: p.id, revision: p.revision })),
         {
-          onProposalUpdated: p => upsertProposal(p),
-          onTextDelta: delta => setStreamText(prev => prev + delta),
+          onProposalUpdated: p => { if (contextEpochRef.current === epoch) upsertProposal(p) },
+          onTextDelta: delta => { if (contextEpochRef.current === epoch) setStreamText(prev => prev + delta) },
         },
+        ctrl.signal,
       )
+      if (contextEpochRef.current !== epoch) return
       for (const item of res?.results || []) {
         if (item?.proposal) upsertProposal(item.proposal)
       }
@@ -317,11 +365,16 @@ export function XiaomanDesktopPet() {
         }])
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : '批量确认失败')
+      if (contextEpochRef.current === epoch && (err as Error)?.name !== 'AbortError') {
+        setError(err instanceof Error ? err.message : '批量确认失败')
+      }
     } finally {
-      setBusy(false)
-      setStepStatus(null)
-      setStreamText('')
+      if (contextEpochRef.current === epoch) {
+        setBusy(false)
+        setStepStatus(null)
+        setStreamText('')
+      }
+      if (abortRef.current === ctrl) abortRef.current = null
     }
   }, [busy, proposals, upsertProposal])
 

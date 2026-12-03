@@ -12,7 +12,6 @@ const {
   parseJson,
   assertPurchaseOrdersOpen,
 } = require('./inbound-tasks.helpers')
-const { env } = require('../../config/env')
 const { assertInScope } = require('../../utils/warehouseScope')
 const {
   distributePackagesToLines,
@@ -185,74 +184,36 @@ async function submit(taskId, operator, scopeWarehouseIds = null) {
   }
 }
 
-// 超收确认闸门：比例 OR 绝对金额，任一超限都要求前端显式带 confirmOverReceive:true 才放行。
-// 审核环节下线后（v0.4.22），这是唯一挡在"扫错数量直接进正式账"前面的安全网。
-//
-// 为什么不能只看比例（审计 P1-3）：比例阈值对大单形同虚设——应到 10000 件时可以静默超收
-// 1999 件，上架完成即自动结算，直接多付供应商这笔钱，且单据上不留任何异常痕迹。
-// 金额闸门按「超收量 × 该商品在本任务中的最高采购单价」估算，取最高价是刻意保守：
-// 混单时宁可多问一次，也不要让贵重商品的超收从便宜那行的单价里溜过去。
-const OVER_RECEIVE_CONFIRM_RATIO = 0.2
-
 // 重复扫码判定时间窗（秒）。见 detectDuplicateScan。
 const DUPLICATE_SCAN_WINDOW_SECONDS = 30
 
-// 超收原因码 → 中文（写进事件描述，ERP 时间线上直接可读）
-const OVER_RECEIVE_REASON_LABEL = {
-  supplier_over_delivery: '供应商多发货',
-  previous_short_makeup: '前次少收本次补发',
-  scan_mistake: '扫码/数量录错',
-  other: '其他',
-}
-
 /**
- * 评估本次收货造成的超收情况。返回 null 表示该商品不在本任务明细里（由后续逻辑报错）。
- * needsConfirm 为 true 时必须有 confirmOverReceive 才能放行；overQty>0 一律留痕（不阻断）。
+ * 严格禁止超收：单商品累计实收（含本次）不得超过本任务应到总量。
+ * 超出时直接 400 OVER_RECEIVE_NOT_ALLOWED 拒绝，不向仓库/PDA 端暴露采购单价或金额。
  */
-async function evaluateOverReceive(conn, { taskId, productId, taskItems, totalQty }) {
+function assertNoOverReceive(taskItems, productId, totalQty) {
   const productLines = taskItems.filter(i => i.productId === productId)
-  if (!productLines.length) return null
+  if (!productLines.length) return
 
-  const orderedTotal = productLines.reduce((s, i) => s + Number(i.orderedQty || 0), 0)
-  const receivedBefore = productLines.reduce((s, i) => s + Number(i.receivedQty || 0), 0)
-  const overQty = receivedBefore + totalQty - orderedTotal
-  const base = {
-    orderedTotal,
-    receivedBefore,
-    thisQty: totalQty,
-    overQty: Math.max(0, overQty),
-    overRatio: 0,
-    overAmount: 0,
-    unitPrice: null,
-    needsConfirm: false,
-    reasons: [],
-    unit: productLines[0]?.unit || '',
-  }
-  if (overQty <= 0) return base
-
-  const [[priceRow]] = await conn.query(
-    `SELECT MAX(poi.unit_price) AS maxPrice
-       FROM inbound_task_items iti
-       JOIN purchase_order_items poi ON poi.id = iti.purchase_item_id
-      WHERE iti.task_id = ? AND iti.product_id = ?`,
-    [taskId, productId],
-  )
-  const unitPrice = Number(priceRow?.maxPrice) || 0
-  const overRatio = orderedTotal > 0 ? overQty / orderedTotal : Infinity
-  const overAmount = Number((overQty * unitPrice).toFixed(2))
-  const reasons = []
-  if (overRatio > OVER_RECEIVE_CONFIRM_RATIO) reasons.push('ratio')
-  // 单价查不到（历史脏数据）时不触发金额闸门，避免把 0 元当成"没超"或误判成超限
-  if (unitPrice > 0 && overAmount > env.OVER_RECEIVE_CONFIRM_AMOUNT) reasons.push('amount')
-
-  return {
-    ...base,
-    overQty,
-    overRatio,
-    overAmount,
-    unitPrice: unitPrice > 0 ? unitPrice : null,
-    needsConfirm: reasons.length > 0,
-    reasons,
+  const orderedTotal = Math.round(productLines.reduce((s, i) => s + Number(i.orderedQty || 0), 0) * 100) / 100
+  const receivedBefore = Math.round(productLines.reduce((s, i) => s + Number(i.receivedQty || 0), 0) * 100) / 100
+  const remainingQty = Math.max(0, Math.round((orderedTotal - receivedBefore) * 100) / 100)
+  const overQty = Math.round((receivedBefore + totalQty - orderedTotal) * 100) / 100
+  if (overQty > 0) {
+    const unit = productLines[0]?.unit || ''
+    throw new AppError(
+      `收货数量超出剩余应收（应到 ${orderedTotal}${unit}，已收 ${receivedBefore}${unit}，剩余 ${remainingQty}${unit}，本次 ${totalQty}${unit}），系统不允许超收`,
+      400,
+      'OVER_RECEIVE_NOT_ALLOWED',
+      {
+        productId,
+        orderedQty: orderedTotal,
+        receivedQty: receivedBefore,
+        remainingQty,
+        thisQty: totalQty,
+        overQty,
+      },
+    )
   }
 }
 
@@ -296,7 +257,7 @@ async function detectDuplicateScan(conn, { taskId, productId, totalQty, packageC
 }
 
 async function receive(taskId, payload, { userId, requestKey, pdaWarehouseId, scopeWarehouseIds = null } = {}) {
-  const { productId, qty, packages: rawPackages, confirmOverReceive, confirmDuplicate, overReceiveReason, scannedBarcode, batchNo, mfgDate } = payload
+  const { productId, qty, packages: rawPackages, confirmDuplicate, scannedBarcode, batchNo, mfgDate } = payload
   let { expDate } = payload
   const productIdN = Number(productId)
   const packages = Array.isArray(rawPackages) && rawPackages.length
@@ -437,32 +398,7 @@ async function receive(taskId, payload, { userId, requestKey, pdaWarehouseId, sc
       }
     }
 
-    const overReceive = await evaluateOverReceive(conn, {
-      taskId,
-      productId: productIdN,
-      taskItems,
-      totalQty,
-    })
-    if (overReceive?.needsConfirm && !confirmOverReceive) {
-      const amountHint = overReceive.reasons.includes('amount') && overReceive.overAmount > 0
-        ? `，涉及金额约 ${overReceive.overAmount} 元`
-        : ''
-      throw new AppError(
-        `本次收货后将超收 ${overReceive.overQty}${overReceive.unit}（应到 ${overReceive.orderedTotal}，已收 ${overReceive.receivedBefore}，本次 ${totalQty}）${amountHint}，请确认后重试`,
-        409,
-        'OVER_RECEIVE_CONFIRM_REQUIRED',
-        {
-          productId: productIdN,
-          orderedQty: overReceive.orderedTotal,
-          receivedQty: overReceive.receivedBefore,
-          thisQty: totalQty,
-          overQty: overReceive.overQty,
-          overAmount: overReceive.overAmount,
-          unitPrice: overReceive.unitPrice,
-          reasons: overReceive.reasons,
-        },
-      )
-    }
+    assertNoOverReceive(taskItems, productIdN, totalQty)
 
     // 逐箱分配：既算出各明细行的实收增量（与历史 first-fit 顺序一致），又记录每箱的归属行，
     // 供下面建容器时写入 inbound_task_item_id，让上架能精确回写 putaway_qty（P1-4）。
@@ -534,38 +470,6 @@ async function receive(taskId, payload, { userId, requestKey, pdaWarehouseId, sc
         packages: normalizedPackages.length,
       },
     )
-
-    // 任何超收都留痕（哪怕 1 件、哪怕没触发确认闸门），供财务日终复核——不阻断现场作业。
-    // 自动结算把"超收多少钱"直接写进应付，此前单据上没有任何可供事后追溯的异常记录，
-    // 对账时只能靠人肉比对采购单和收货单（审计 P1-3）。
-    if (overReceive && overReceive.overQty > 0) {
-      await appendInboundEvent(
-        conn,
-        taskId,
-        'over_receive',
-        '超收登记',
-        `${productName} 超收 ${overReceive.overQty}${overReceive.unit}`
-        + `（应到 ${overReceive.orderedTotal}，本次收货后累计 ${overReceive.receivedBefore + totalQty}）`
-        + (overReceive.overAmount > 0 ? `，涉及金额约 ${overReceive.overAmount} 元` : '')
-        + (confirmOverReceive ? `，已由操作员确认${overReceiveReason ? `（原因：${OVER_RECEIVE_REASON_LABEL[overReceiveReason] || overReceiveReason}）` : ''}` : ''),
-        { userId, realName: null },
-        {
-          productId: productIdN,
-          productName,
-          orderedQty: overReceive.orderedTotal,
-          receivedBefore: overReceive.receivedBefore,
-          thisQty: totalQty,
-          overQty: overReceive.overQty,
-          overAmount: overReceive.overAmount,
-          unitPrice: overReceive.unitPrice,
-          gateTriggered: overReceive.needsConfirm,
-          gateReasons: overReceive.reasons,
-          confirmed: Boolean(confirmOverReceive),
-          // 现场给出的超收原因（弹窗强制选择），财务日终复核时按它区分「真多送」和「扫错了」
-          reasonCode: overReceiveReason || null,
-        },
-      )
-    }
 
     const [updatedItems] = await conn.query('SELECT * FROM inbound_task_items WHERE task_id = ?', [taskId])
     const allReceived = updatedItems.every(i => Number(i.received_qty) >= Number(i.ordered_qty))

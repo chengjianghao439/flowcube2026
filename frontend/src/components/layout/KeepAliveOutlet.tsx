@@ -64,8 +64,9 @@ interface TabPanelProps {
 function TabPanel({ tabKey, path, title, isActive }: TabPanelProps) {
   // 首次激活前不渲染，激活后永久保留（keep-alive 核心）
   const { companyId, companyName } = useCompanyStore()
-  const isAccounting = normalizePath(path).startsWith('/accounting/')
-  const isConversation = normalizePath(path) === '/assistant'
+  const normalizedPath = normalizePath(path)
+  const isAccounting = normalizedPath.startsWith('/accounting/') || normalizedPath.startsWith('/hr/')
+  const isConversation = normalizedPath === '/assistant'
   const mountedRef = useRef(false)
   if (isActive) mountedRef.current = true
   if (!mountedRef.current) return null

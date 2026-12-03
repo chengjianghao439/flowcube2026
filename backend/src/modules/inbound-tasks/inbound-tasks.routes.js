@@ -44,15 +44,11 @@ const createSchema = z.union([
 
 /** 收货：兼容旧客户端单包；新版支持同商品多箱录入 { productId, packages:[{ qty }] } */
 const dateStr = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, '日期格式须为 YYYY-MM-DD')
-// 超收原因码：确认超收时必须说明为什么多收，写进 over_receive 事件供财务追溯
-const overReceiveReason = z.enum(['supplier_over_delivery', 'previous_short_makeup', 'scan_mistake', 'other'])
 const receiveSchema = z.union([
   z.object({
     productId: z.number().int().positive('商品无效'),
     qty:       z.number().positive('本包数量必须大于 0'),
-    confirmOverReceive: z.boolean().optional(),
     confirmDuplicate: z.boolean().optional(),
-    overReceiveReason: overReceiveReason.optional(),
     scannedBarcode: z.string().trim().min(1).optional(),
     batchNo: z.string().trim().max(50).optional(),
     mfgDate: dateStr.optional(),
@@ -63,11 +59,9 @@ const receiveSchema = z.union([
     packages: z.array(
       z.object({
         qty: z.number().positive('箱数量必须大于 0'),
-          }),
+      }),
     ).min(1, '请至少填写一箱数量'),
-    confirmOverReceive: z.boolean().optional(),
     confirmDuplicate: z.boolean().optional(),
-    overReceiveReason: overReceiveReason.optional(),
     scannedBarcode: z.string().trim().min(1).optional(),
     batchNo: z.string().trim().max(50).optional(),
     mfgDate: dateStr.optional(),
@@ -83,7 +77,6 @@ const receiveSchema = z.union([
           }),
         )
         .min(1, '请至少填写一条收货记录'),
-      confirmOverReceive: z.boolean().optional(),
       confirmDuplicate: z.boolean().optional(),
     })
     .refine(d => new Set(d.items.map(item => item.productId)).size === 1, {
@@ -94,7 +87,6 @@ const receiveSchema = z.union([
       return {
         productId: d.items[0].productId,
         packages: d.items.map(item => ({ qty: item.qty })),
-        confirmOverReceive: d.confirmOverReceive,
         confirmDuplicate: d.confirmDuplicate,
       }
     }),

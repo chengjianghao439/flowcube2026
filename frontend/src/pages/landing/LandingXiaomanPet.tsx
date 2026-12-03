@@ -92,7 +92,11 @@ export default function LandingXiaomanPet({
             <a
               className="lp-btn lp-btn-outline lp-btn-sm"
               href="#download"
-              onClick={() => setOpen(false)}
+              onClick={(e) => {
+                e.preventDefault();
+                setOpen(false);
+                document.getElementById("download")?.scrollIntoView({ behavior: "smooth" });
+              }}
             >
               <Download size={14} aria-hidden="true" />
               下载端

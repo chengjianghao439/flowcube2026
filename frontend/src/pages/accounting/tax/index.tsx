@@ -24,6 +24,7 @@ import {
 import type { TableColumn } from '@/types'
 import { beijingPeriod } from '@/lib/dateTime'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
+import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
 
@@ -73,6 +74,7 @@ function TaxReport({ companyId, period, tab }: { companyId: number; period: stri
   const validPeriod = /^\d{4}(0[1-9]|1[0-2])$/.test(period)
   const [adjItem, setAdjItem] = useState('')
   const [adjAmount, setAdjAmount] = useState('')
+  const [pendingDeleteAdj, setPendingDeleteAdj] = useState<TaxAdjustment | null>(null)
   const draftRevision = useRef(0)
 
   const taxType = tab === 'vat' ? 1 : 2
@@ -113,7 +115,7 @@ function TaxReport({ companyId, period, tab }: { companyId: number; period: stri
   ]
   if (canManage) adjColumns.push({
     key: 'id', title: '操作', width: 80, render: (_, r) => <TableActionsMenu primaryVariant="outline" primaryLabel="删除" rowLabel={r.adjustItem}
-      onPrimaryClick={() => { if (active && canManage && readReady) removeAdj(r.id) }} items={[]} />,
+      onPrimaryClick={() => { if (active && canManage && readReady) setPendingDeleteAdj(r) }} items={[]} />,
   })
 
   if (!validPeriod) return <p role="status" className="py-6 text-sm text-muted-foreground">请输入有效的申报期间（YYYYMM）</p>
@@ -180,6 +182,19 @@ function TaxReport({ companyId, period, tab }: { companyId: number; period: stri
           </div>
         </div>
       )}
+      <ConfirmDialog
+        open={pendingDeleteAdj != null}
+        title="确认删除税会差异调整项"
+        description={pendingDeleteAdj ? `确认删除调整项「${pendingDeleteAdj.adjustItem}」（金额 ${money(Number(pendingDeleteAdj.amount))}）？删除后将立即重新计算本期应纳税额。` : ''}
+        confirmText="确认删除"
+        variant="destructive"
+        onCancel={() => setPendingDeleteAdj(null)}
+        onConfirm={() => {
+          const target = pendingDeleteAdj
+          setPendingDeleteAdj(null)
+          if (target && active && canManage && readReady) removeAdj(target.id)
+        }}
+      />
     </>
   )
 }

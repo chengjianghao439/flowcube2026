@@ -1701,7 +1701,7 @@ export function createDomainWriteTools() {
         const id = execResult?.id;
         if (!id) return { verified: false, reason: '返回缺少盘点单 ID' };
         const doc = await client.get(`/api/stockcheck/${id}`);
-        return { verified: true, id: doc?.id ?? id, checkNo: doc?.checkNo ?? null, status: doc?.status ?? null, route: `/stockcheck/${id}` };
+        return { verified: true, id: doc?.id ?? id, checkNo: doc?.checkNo ?? null, status: doc?.status ?? null, route: '/stockcheck' };
       },
     },
 

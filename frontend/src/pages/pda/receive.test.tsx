@@ -17,7 +17,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import type { AxiosAdapter } from 'axios'
-import apiClient, { ApiClientError } from '@/api/client'
+import apiClient from '@/api/client'
 import Page from './receive'
 import { useAuthStore } from '@/store/authStore'
 import type { User } from '@/types'
@@ -178,28 +178,19 @@ test('点选商品后点一次「打印并登记」即提交，不再要求二�
   expect(payload.scannedBarcode).toBeUndefined()
 })
 
-test('应收 1 件填 2 件时显示正数超收，原因必选且取消后保留未登记的输入', async () => {
-  api.receive.mockRejectedValueOnce(new ApiClientError({
-    status: 409, code: 'OVER_RECEIVE_CONFIRM_REQUIRED', message: '请确认本次超收',
-    data: { orderedQty: 1, receivedQty: 0, overQty: 1 },
-  }))
+test('应收 1 件填 2 件时直接拦截超收，禁用提交且不弹出超收确认框', async () => {
   await mountPage({ ...TASK, items: [{ ...TASK.items[0], orderedQty: 1, unit: '件' }] })
   const input = host.querySelector<HTMLInputElement>('input[type="number"]')!
   await act(async () => setInputValue(input, '2'))
-  const summary = [...host.querySelectorAll('span')].find(span => span.textContent === '超收')
-  expect(summary?.parentElement?.textContent ?? '').toMatch(/^超收\s*1 件$/)
+  const summary = [...host.querySelectorAll('span')].find(span => span.textContent === '超出剩余')
+  expect(summary?.parentElement?.textContent ?? '').toMatch(/^超出剩余\s*1 件$/)
+  expect(host.textContent).toContain('系统不允许超收')
+  const submitBtn = buttonByText('打印并登记')
+  expect(submitBtn.disabled).toBe(true)
 
-  await act(async () => { buttonByText('打印并登记').click() })
-  await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')?.textContent).toContain('超收原因（必选）'))
-  const dialogButtons = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
-  expect(dialogButtons.find(button => button.textContent === '确认超收登记')?.disabled).toBe(true)
-  await act(async () => { dialogButtons.find(button => button.textContent === '取消')!.click() })
+  await act(async () => { submitBtn.click() })
   expect(document.querySelector('[role="dialog"]')).toBeNull()
-  expect(host.textContent).toContain('已收 0')
-  expect(input.value).toBe('2')
-  expect(api.receive).toHaveBeenCalledTimes(1)
-  expect(api.receive.mock.calls[0][1].confirmOverReceive).toBeUndefined()
-  expect(api.warn).toHaveBeenCalledWith('已取消本次超收登记，请核对实物数量后重新录入')
+  expect(api.receive).not.toHaveBeenCalled()
 })
 
 test('小数数量恰好收满时显示剩余 0，不显示超收', async () => {

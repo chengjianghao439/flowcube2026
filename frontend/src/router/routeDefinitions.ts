@@ -201,7 +201,6 @@ export const routeRegistry: RouteRegistryEntry[] = [
     componentKey: 'PortalStatementsPage',
     keepAlive: true,
     tabIdentity: pathnameIdentity,
-    nav: { kind: 'menu', group: '销售', section: '对外查询', order: 50 },
   },
   {
     path: '/carriers',
@@ -940,7 +939,7 @@ export const routePatterns: RoutePatternEntry[] = [
   {
     pattern: /^\/inbound-tasks\/new$/,
     title: () => '新建收货订单',
-    permission: PERMISSIONS.INBOUND_ORDER_VIEW,
+    permission: PERMISSIONS.INBOUND_ORDER_CREATE,
     componentKey: 'InboundTaskCreatePage',
     keepAlive: true,
     tabIdentity: pathnameIdentity,

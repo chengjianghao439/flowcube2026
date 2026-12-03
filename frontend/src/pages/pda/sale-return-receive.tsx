@@ -17,7 +17,7 @@ import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import { parseBarcode } from '@/utils/barcode'
 import { useProductQtyPolicies } from '@/hooks/useProductQtyPolicies'
-import { qtyStep, roundQuantity } from '@/lib/qtyStep'
+import { qtyStep, quantityInputError, roundQuantity } from '@/lib/qtyStep'
 
 export default function PdaSaleReturnReceivePage() {
   const { id } = useParams<{ id: string }>()
@@ -162,6 +162,13 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
 
   async function doReceive() {
     if (!selectedProduct || step !== 'qty' || locked || !canReceive) return
+    for (let idx = 0; idx < boxes.length; idx++) {
+      const precisionErr = quantityInputError(boxes[idx] ?? '', !allowDecimal)
+      if (precisionErr) {
+        err(`第 ${idx + 1} 箱 ${precisionErr}`)
+        return
+      }
+    }
     const body = { productId: selectedProduct.productId, packages: parsedBoxes.map(qty => ({ qty: roundQuantity(qty) })) }
     try {
       await receiveAction.run(
@@ -173,6 +180,10 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
 
   async function doCheck() {
     if (!selectedProduct || step !== 'check' || locked || !canCheck) return
+    const passedErr = quantityInputError(boxes[0] ?? '', !allowDecimal)
+    if (passedErr) { err(`合格数量：${passedErr}`); return }
+    const rejectedErr = quantityInputError(rejectedQty, !allowDecimal)
+    if (rejectedErr) { err(`拒收数量：${rejectedErr}`); return }
     const body = { productId: selectedProduct.productId, passedQty: roundQuantity(passedQtyNum), rejectedQty: roundQuantity(rejectedQtyNum) }
     try {
       await checkAction.run(

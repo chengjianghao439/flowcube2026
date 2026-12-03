@@ -431,8 +431,8 @@ export function createCoreReadTools(registry) {
           sale_return: { prefix: '/returns/sale', noKey: 'returnNo', perm: 'return.order.view' },
           purchase_return: { prefix: '/returns/purchase', noKey: 'returnNo', perm: 'return.order.view' },
           transfer: { prefix: '/transfer', noKey: 'transferNo', perm: 'transfer.order.view' },
-          stockcheck: { prefix: '/stockcheck', noKey: 'checkNo', perm: 'stockcheck.view' },
-          procurement_plan: { prefix: '/procurement/plans', noKey: 'planNo', perm: 'procurement.plan.view' },
+          stockcheck: { listOnly: '/stockcheck', noKey: 'checkNo', perm: 'stockcheck.view' },
+          procurement_plan: { prefix: '/procurement', noKey: 'planNo', perm: 'procurement.plan.view' },
         }[result.domain];
         if (!routePrefix) return [];
         const links = list
@@ -440,7 +440,7 @@ export function createCoreReadTools(registry) {
           .slice(0, 5)
           .map(row => ({
             label: row[routePrefix.noKey] || row.orderNo || `#${row.id}`,
-            route: `${routePrefix.prefix}/${row.id}`,
+            route: routePrefix.listOnly || `${routePrefix.prefix}/${row.id}`,
             permission: routePrefix.perm,
           }));
         return links.length ? [{ type: 'entity_links', items: links }] : [];

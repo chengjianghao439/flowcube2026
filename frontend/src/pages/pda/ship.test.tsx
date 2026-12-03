@@ -95,22 +95,81 @@ test('列表点「确认出库」后，待出库列表被重新拉取且 total �
   expect(host.textContent).toContain('WT-RET-B')                   // 未出库的仍在
 })
 
-test('出库入口提示物流码、箱码及扫码的即时后果', () => {
+test('出库入口提示物流码、箱码及逐箱核对要求', () => {
   expect(host.textContent).toContain('扫描物流码或箱码')
-  expect(host.textContent).toContain('扫描有效条码将立即确认本任务出库')
+  expect(host.textContent).toContain('请逐箱扫描本任务全部物流码或箱码')
 })
 
 async function scanBox(barcode = 'BOX1') {
-  const manual=[...host.querySelectorAll('button')].find(b=>b.textContent==='手动输入')!
-  await act(async()=>manual.click())
+  const manual=[...host.querySelectorAll('button')].find(b=>b.textContent==='手动输入')
+  if (manual) await act(async()=>manual.click())
   const input=host.querySelector<HTMLInputElement>('[data-scanner-manual]')!
   await act(async()=>{Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')!.set!.call(input,barcode);input.dispatchEvent(new Event('input',{bubbles:true}))})
   await act(async()=>{input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));await new Promise(r=>setTimeout(r,10))})
 }
-test.each(['L000001', 'BOX1'])('FE07 扫 %s 完成单个仓库任务只提示本批',async barcode=>{
-  api.pkg.mockResolvedValue({warehouseTaskId:21,taskNo:'WT-BATCH-2',customerName:'多批客户',warehouseName:'第二仓',warehouseTaskStatus:6,packages:[]})
-  await scanBox(barcode)
-  expect(api.ship).toHaveBeenCalledWith(21,'stable-key')
+
+const twoBoxShipInfo = (scannedBarcode: string) => ({
+  packageId: scannedBarcode === 'L000001' ? 101 : 102,
+  barcode: scannedBarcode,
+  packageStatus: 2 as const,
+  packageStatusName: '已打包',
+  warehouseTaskId: 21,
+  taskNo: 'WT-BATCH-2',
+  customerName: '多批客户',
+  warehouseName: '第二仓',
+  warehouseTaskStatus: 6,
+  taskStatus: 6,
+  packages: [
+    {
+      id: 101,
+      barcode: 'L000001',
+      status: 2 as const,
+      statusName: '已打包',
+      remark: null,
+      createdAt: '2026-09-27T00:00:00.000Z',
+      items: [{ id: 1, productId: 11, productCode: 'P001', productName: 'A型铰链', unit: '个', qty: 6, labelBarcode: 'I000101' }],
+    },
+    {
+      id: 102,
+      barcode: 'L000002',
+      status: 2 as const,
+      statusName: '已打包',
+      remark: null,
+      createdAt: '2026-09-27T00:01:00.000Z',
+      items: [{ id: 2, productId: 12, productCode: 'P002', productName: 'B型底座', unit: '套', qty: 4, labelBarcode: 'I000102' }],
+    },
+  ],
+})
+
+test('多箱任务必须逐箱扫码核对每箱所装商品，未核全禁止出库，核全后点击确认出库', async () => {
+  api.pkg.mockImplementation(async (barcode: string) => twoBoxShipInfo(barcode))
+
+  await scanBox('L000001')
+  expect(api.ship).not.toHaveBeenCalled()
+  expect(host.textContent).toContain('已核对 1 / 2 箱')
+  expect(host.textContent).toContain('A型铰链')
+  expect(host.textContent).toContain('B型底座')
+  const disabledBtn = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('请先逐箱扫码核对')) as HTMLButtonElement | undefined
+  expect(disabledBtn?.disabled).toBe(true)
+
+  api.pkg.mockResolvedValueOnce({
+    ...twoBoxShipInfo('L999999'),
+    warehouseTaskId: 99,
+    taskNo: 'WT-OTHER',
+  })
+  await scanBox('L999999')
+  expect(api.err).toHaveBeenCalledWith(expect.stringContaining('与当前正在核对的任务 WT-BATCH-2 不一致'))
+  expect(host.textContent).toContain('已核对 1 / 2 箱')
+
+  await scanBox('L000002')
+  expect(api.ship).not.toHaveBeenCalled()
+  expect(host.textContent).toContain('全部 2 箱已核对')
+  const confirmBtn = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('确认本任务出库')) as HTMLButtonElement | undefined
+  expect(confirmBtn?.disabled).toBe(false)
+
+  await act(async () => { confirmBtn!.click() })
+  await act(async () => { await new Promise(r => setTimeout(r, 10)) })
+  expect(api.ship).toHaveBeenCalledWith(21, 'stable-key')
   expect(host.textContent).toContain('本任务出库完成')
   expect(host.textContent).toContain('仓库任务 WT-BATCH-2')
   expect(host.textContent).toContain('本批已发往 多批客户，整单进度请查看销售单')
@@ -142,5 +201,9 @@ test('当前包裹不得用其它任务的成功回执显示完成页', async ()
   api.ship.mockResolvedValue({taskId:199})
   api.pkg.mockResolvedValue({warehouseTaskId:21,taskNo:'WT21',customerName:'测试',warehouseTaskStatus:6,packages:[]})
   await scanBox()
+  const confirmBtn = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('确认本任务出库')) as HTMLButtonElement | undefined
+  expect(confirmBtn?.disabled).toBe(false)
+  await act(async () => { confirmBtn!.click() })
+  await act(async () => { await new Promise(r => setTimeout(r, 10)) })
   expect(host.textContent).not.toContain('本任务出库完成')
 })

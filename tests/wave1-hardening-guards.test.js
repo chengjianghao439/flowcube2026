@@ -615,3 +615,49 @@ test('Wave4: 后端与前端超大核心文件拆分边界与完整导出契约'
   assert.ok(lineCount('frontend/src/pages/knowledge/index.tsx') < 1000, 'knowledge/index.tsx 应保持拆分后的精简规模')
   assert.ok(lineCount('frontend/src/pages/pda/pack.tsx') < 1000, 'pda/pack.tsx 应保持拆分后的精简规模')
 })
+
+test('FuncAudit-P0: 收货严格禁止超收、拣货收口放行拣货权、发票税率保四位、反馈审核防重与单账套隔离守卫', () => {
+  // 1) 删除超收功能：后端 400 OVER_RECEIVE_NOT_ALLOWED，不再存在 confirmOverReceive 或 PdaOverReceiveDialog
+  const inboundCmd = fs.readFileSync(path.join(ROOT, 'backend/src/modules/inbound-tasks/inbound-tasks.command.js'), 'utf8')
+  assert.match(inboundCmd, /OVER_RECEIVE_NOT_ALLOWED/)
+  assert.doesNotMatch(inboundCmd, /OVER_RECEIVE_CONFIRM_REQUIRED/)
+  assert.doesNotMatch(inboundCmd, /confirmOverReceive/)
+  assert.equal(
+    fs.existsSync(path.join(ROOT, 'frontend/src/components/pda/PdaOverReceiveDialog.tsx')),
+    false,
+    '超收确认弹窗组件 PdaOverReceiveDialog.tsx 应已删除',
+  )
+
+  // 2) PDA 出库确认必须逐箱核对，不得扫一箱即自动 ship
+  const shipPage = fs.readFileSync(path.join(ROOT, 'frontend/src/pages/pda/ship.tsx'), 'utf8')
+  assert.match(shipPage, /verifiedBarcodes/)
+  assert.match(shipPage, /allBoxesVerified/)
+  assert.doesNotMatch(shipPage, /扫描有效条码将立即确认本任务出库/)
+
+  // 3) 拣货收口 PUT /ready 兼容 WAREHOUSE_TASK_PICK 与 WAREHOUSE_TASK_CHECK
+  const wtRoutes = fs.readFileSync(path.join(ROOT, 'backend/src/modules/warehouse-tasks/warehouse-tasks.routes.js'), 'utf8')
+  assert.match(wtRoutes, /router\.put\('\/:id\/ready',\s*requireAnyPermission\(\[PERMISSIONS\.WAREHOUSE_TASK_PICK,\s*PERMISSIONS\.WAREHOUSE_TASK_CHECK\]\)/)
+
+  // 4) 发票税率使用 round4 保留 DECIMAL(6,4) 精度
+  const invoiceSvc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/accounting/accounting.invoice.service.js'), 'utf8')
+  assert.match(invoiceSvc, /round4\(d\.taxRate\)/)
+  assert.match(invoiceSvc, /round4\(d\.taxRate \?\? cur\.taxRate\)/)
+
+  // 5) 反馈审核防重 + 知识管理员免 ASSISTANT_USE 阻断 + 分类 inherited 仅认祖先
+  const feedbackSvc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/assistant/memory-feedback.service.js'), 'utf8')
+  assert.match(feedbackSvc, /FEEDBACK_ALREADY_REVIEWED/)
+  const kbSvc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/knowledge/knowledge.service.js'), 'utf8')
+  assert.match(kbSvc, /ancestorIdSet/)
+  const assistantRoutes = fs.readFileSync(path.join(ROOT, 'backend/src/modules/assistant/assistant.routes.js'), 'utf8')
+  assert.match(assistantRoutes, /requireAnyPermission\(\[PERMISSIONS\.ASSISTANT_USE,\s*PERMISSIONS\.KNOWLEDGE_MANAGE\]\)/)
+
+  // 6) 单账套隔离覆盖 HR 与跨期补录 + 打印模板默认入口
+  const companyScope = fs.readFileSync(path.join(ROOT, 'frontend/src/lib/companyScope.ts'), 'utf8')
+  for (const key of ['hr-employees', 'hr-payrolls', 'hr-payroll-detail', 'acct-backfills']) {
+    assert.ok(companyScope.includes(`'${key}'`), `companyScope.ts 应包含 ${key}`)
+  }
+  const keepAlive = fs.readFileSync(path.join(ROOT, 'frontend/src/components/layout/KeepAliveOutlet.tsx'), 'utf8')
+  assert.match(keepAlive, /startsWith\('\/hr\/'\)/)
+  const tplApi = fs.readFileSync(path.join(ROOT, 'frontend/src/api/print-templates.ts'), 'utf8')
+  assert.match(tplApi, /setDefaultPrintTemplateApi/)
+})

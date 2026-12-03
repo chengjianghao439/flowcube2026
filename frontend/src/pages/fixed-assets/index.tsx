@@ -19,6 +19,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
+import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { toast } from '@/lib/toast'
 import {
   listFixedAssetsApi, createFixedAssetApi, runDepreciationApi, disposeFixedAssetApi,
@@ -220,6 +221,7 @@ export default function FixedAssetsPage() {
   const [queryOpen, setQueryOpen] = useState(false)
   const [applied, setApplied] = useState<{ keyword: string }>({ keyword: '' })
   const [createOpen, setCreateOpen] = useState(false)
+  const [confirmDeprPeriod, setConfirmDeprPeriod] = useState<string | null>(null)
   const companyId = useCompanyStore(state => state.companyId)
   const [disposeTarget, setDisposeTarget] = useState<DisposalTarget | null>(null)
   const currentTarget = useRef<DisposalTarget | null>(null)
@@ -304,7 +306,7 @@ export default function FixedAssetsPage() {
             <Button variant="outline" onClick={() => downloadExport('/export/fixed-assets', applied.keyword ? { keyword: applied.keyword } : undefined).catch(e => toast.error((e as Error).message))}>导出 Excel</Button>
             <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
             {canManage && <>
-              <Button variant="outline" disabled={deprPending} onClick={() => runDepr(beijingPeriod())}>{deprPending ? '计提中…' : '计提本月折旧'}</Button>
+              <Button variant="outline" disabled={deprPending} onClick={() => setConfirmDeprPeriod(beijingPeriod())}>{deprPending ? '计提中…' : '计提本月折旧'}</Button>
               <Button onClick={() => setCreateOpen(true)}>新增资产</Button>
             </>}
           </div>
@@ -324,6 +326,21 @@ export default function FixedAssetsPage() {
       {data && !isError && !isLoading && <ListSummary total={total} />}
 
       {canManage && <CreateDialog open={createOpen} onClose={() => setCreateOpen(false)} onSaved={() => refetch()} />}
+      {canManage && (
+        <ConfirmDialog
+          open={confirmDeprPeriod != null}
+          title="确认计提本月折旧"
+          description={`确认为期间 ${confirmDeprPeriod ?? ''} 计提固定资产折旧？系统将为本期未计提的在用资产生成折旧凭证并扣减账面净值。`}
+          confirmText="确认计提"
+          loading={deprPending}
+          onCancel={() => setConfirmDeprPeriod(null)}
+          onConfirm={() => {
+            const targetPeriod = confirmDeprPeriod
+            setConfirmDeprPeriod(null)
+            if (targetPeriod) runDepr(targetPeriod)
+          }}
+        />
+      )}
       {canManage && disposeTarget?.companyId === companyId && (
         <DisposeDialog
           key={disposeTarget.opening}

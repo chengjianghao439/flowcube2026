@@ -213,7 +213,7 @@ function chunkMarkdownText(markdown, fallbackHeading = '正文') {
 async function parseUploadedFile(filename, buffer) {
   const ext = detectExtension(filename)
   if (!ALLOWED_EXTS.has(ext)) {
-    throw new AppError('仅支持上传 PDF、Word(.docx)、Excel(.xlsx/.xls)、CSV、Markdown(.md) 或纯文本(.txt) 文件', 400, 'KB_FILE_TYPE_INVALID')
+    throw new AppError('仅支持上传 PDF、Word(.docx)、Excel(.xlsx)、CSV、Markdown(.md) 或纯文本(.txt) 文件', 400, 'KB_FILE_TYPE_INVALID')
   }
   assertFileMagic(ext, buffer)
   const digest = sha256(buffer)
@@ -226,7 +226,7 @@ async function parseUploadedFile(filename, buffer) {
     return { ext, fileSha256: digest, markdown, chunks: chunkMarkdownText(markdown, path.basename(filename, `.${ext}`)), parseStatus: 'ready', parseError: null }
   }
 
-  if (ext === 'xlsx' || ext === 'xls' || ext === 'csv') {
+  if (ext === 'xlsx' || ext === 'csv') {
     const { markdown, structuredChunks } = await extractTextFromSpreadsheet(ext, buffer)
     if (!markdown.trim()) {
       return { ext, fileSha256: digest, markdown: '', chunks: [], parseStatus: 'failed', parseError: '表格中未检测到有效内容行' }
@@ -336,8 +336,8 @@ const DOC_TYPE_MAP = {
  */
 async function parseCategoryImportWorkbook(filename, buffer, categories) {
   const ext = detectExtension(filename)
-  if (!['xlsx', 'xls', 'csv'].includes(ext)) {
-    throw new AppError('按分类批量导入仅支持 Excel (.xlsx/.xls) 或 CSV 文件', 400, 'KB_IMPORT_FILE_INVALID')
+  if (!['xlsx', 'csv'].includes(ext)) {
+    throw new AppError('按分类批量导入仅支持 Excel (.xlsx) 或 CSV 文件', 400, 'KB_IMPORT_FILE_INVALID')
   }
   assertFileMagic(ext, buffer)
 

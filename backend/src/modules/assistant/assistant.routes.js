@@ -1,5 +1,5 @@
 const { Router, json } = require('express')
-const { authMiddleware, loadRolePermissions, requirePermission } = require('../../middleware/auth')
+const { authMiddleware, loadRolePermissions, requirePermission, requireAnyPermission } = require('../../middleware/auth')
 const { PERMISSIONS } = require('../../constants/permissions')
 const { validateBodyBudget } = require('../../middleware/apiIngress')
 const { validatePositiveIntParam } = require('../../utils/route')
@@ -12,7 +12,9 @@ router.use(authMiddleware)
 // 小满运行时会透传并校验 req.user.permissions 为数组（含超管），
 // 因此显式保留每请求权限读取，不受 requirePermission 超管直通优化影响。
 router.use(loadRolePermissions)
-router.use(requirePermission(PERMISSIONS.ASSISTANT_USE))
+// 入口放行「使用小满」或「知识/经验治理」任一权限，具体路由再细化；
+// 防止仅有 knowledge.manage 的知识管理员访问审核队列/全局经验/审计日志被 403 挡住。
+router.use(requireAnyPermission([PERMISSIONS.ASSISTANT_USE, PERMISSIONS.KNOWLEDGE_MANAGE]))
 
 // 此模块在全局大正文解析前挂载：先当前身份/权限，再有界 JSON；不自建 CORS 或限流。
 router.use((req, _res, next) => {
@@ -28,14 +30,14 @@ router.use(json({ limit: 32768, strict: true, inflate: false }))
 router.use(validateBodyBudget)
 
 // ─── 小满 2.0 自主 Agent 会话、流式推理与通用提案网关 ──────────────────────────
-router.get('/health', ctrl.health)
-router.get('/me', ctrl.me)
-router.get('/capabilities', ctrl.capabilities)
-router.get('/tools', ctrl.tools)
+router.get('/health', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.health)
+router.get('/me', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.me)
+router.get('/capabilities', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.capabilities)
+router.get('/tools', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.tools)
 
-router.get('/sessions', ctrl.listSessions)
+router.get('/sessions', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.listSessions)
 router.post('/sessions', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.createSession)
-router.get('/sessions/:id', ctrl.sessionDetail)
+router.get('/sessions/:id', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.sessionDetail)
 router.patch('/sessions/:id/title', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.renameSession)
 router.delete('/sessions/:id', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.deleteSession)
 router.post('/sessions/:id/turns', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.turn)
@@ -51,13 +53,13 @@ router.post('/proposals/:id/approve-stream', requirePermission(PERMISSIONS.ASSIS
 router.post('/proposals/:id/reject', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.rejectProposal)
 router.post('/proposals/:id/reject-stream', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.rejectProposalStream)
 router.post('/proposals/:id/recover', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.recoverProposal)
-router.get('/proposals/:id/export', ctrl.exportProposalDraft)
+router.get('/proposals/:id/export', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.exportProposalDraft)
 
 router.get('/audit-logs', requirePermission(PERMISSIONS.KNOWLEDGE_MANAGE), ctrl.auditLogs)
 
 // ─── 长期记忆（个人习惯）、单轮反馈与分级经验库 ─────────────────────────────────
-router.get('/context', ctrl.promptContext)
-router.get('/memories', ctrl.listMemories)
+router.get('/context', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.promptContext)
+router.get('/memories', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.listMemories)
 router.post('/memories', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.saveMemory)
 router.put('/memories/:id', requirePermission(PERMISSIONS.ASSISTANT_USE), checkId, ctrl.updateMemory)
 router.delete('/memories/:id', requirePermission(PERMISSIONS.ASSISTANT_USE), checkId, ctrl.deleteMemory)
@@ -68,11 +70,11 @@ router.post('/feedback/:id/review', requirePermission(PERMISSIONS.KNOWLEDGE_MANA
 
 router.get('/experiences', ctrl.listExperiences)
 router.post('/experiences', requirePermission(PERMISSIONS.KNOWLEDGE_MANAGE), ctrl.createGlobalExperience)
-router.patch('/experiences/:id/status', requirePermission(PERMISSIONS.ASSISTANT_USE), checkId, ctrl.setExperienceStatus)
-router.delete('/experiences/:id', requirePermission(PERMISSIONS.ASSISTANT_USE), checkId, ctrl.deleteExperience)
+router.patch('/experiences/:id/status', requireAnyPermission([PERMISSIONS.ASSISTANT_USE, PERMISSIONS.KNOWLEDGE_MANAGE]), checkId, ctrl.setExperienceStatus)
+router.delete('/experiences/:id', requireAnyPermission([PERMISSIONS.ASSISTANT_USE, PERMISSIONS.KNOWLEDGE_MANAGE]), checkId, ctrl.deleteExperience)
 
 // ─── 全公司共享往来对象习惯备注（客户 / 供应商 / 商品）与人工做单实时巡检 ──────────
-router.get('/entity-notes', ctrl.listEntityNotes)
+router.get('/entity-notes', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.listEntityNotes)
 router.post('/entity-notes', requirePermission(PERMISSIONS.ASSISTANT_USE), ctrl.createEntityNote)
 router.put('/entity-notes/:id', requirePermission(PERMISSIONS.ASSISTANT_USE), checkId, ctrl.updateEntityNote)
 router.delete('/entity-notes/:id', requirePermission(PERMISSIONS.ASSISTANT_USE), checkId, ctrl.deleteEntityNote)

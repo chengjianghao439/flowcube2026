@@ -91,17 +91,20 @@ export function useAssistantSession() {
     }
   }, [companyId, sessionGeneration, activeUserId])
 
+  const sessionSearchRef = useRef(sessionSearch)
+  sessionSearchRef.current = sessionSearch
+
   const refreshSessions = useCallback(async (keyword?: string) => {
     setLoadingSessions(true)
     try {
-      const res = await listAssistantSessionsApi({ keyword: keyword ?? sessionSearch, limit: 50 })
+      const res = await listAssistantSessionsApi({ keyword: keyword ?? sessionSearchRef.current, limit: 50 })
       setSessions(res.sessions || [])
     } catch {
       // 忽略静默列表刷新失败
     } finally {
       setLoadingSessions(false)
     }
-  }, [sessionSearch])
+  }, [])
 
   const loadInitial = useCallback(async () => {
     const [meRes, capRes] = await Promise.allSettled([
