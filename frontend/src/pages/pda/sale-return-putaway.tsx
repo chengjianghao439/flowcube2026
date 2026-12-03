@@ -9,6 +9,7 @@ import PdaScanner from '@/components/pda/PdaScanner'
 import PdaFlash from '@/components/pda/PdaFlash'
 import { PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
+import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
 import { getReturnTaskByIdApi, getReturnPutawayContainerApi, getReturnPutawayLocationApi, putawayReturnApi } from '@/api/returns'
 import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
@@ -37,11 +38,12 @@ export default function PdaSaleReturnPutawayPage() {
     return () => { scanGeneration.current += 1; taskLifetime.active = false }
   }, [taskId, taskLifetime])
 
+  const isOnline = useNetworkStatus() === 'online'
   const { data: task, isLoading, isError, refetch } = useQuery({
     queryKey: ['pda-return-task', taskId],
     queryFn: () => getReturnTaskByIdApi(taskId),
     enabled: !!taskId,
-    refetchInterval: 10_000,
+    refetchInterval: isOnline ? 10_000 : false,
   })
 
   // 结果不确定时依照同一操作回执确认，不将扫码当作自动重放。

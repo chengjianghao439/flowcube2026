@@ -24,6 +24,12 @@
 
 ## 现行业务与发布约束
 
+- **免费桌面更新清单 Ed25519 离线签名、CI 提速与 3.5 GiB 低 IO 运维加固（2026-12-03）**：
+  - 桌面端更新链路新增零成本 Ed25519 离线清单签名能力（`desktop/lib/manifestSignature.js`、`desktop/lib/updateCheck.js`、`backend/src/modules/app-update/app-update.service.js`、`scripts/release-desktop.js`、`scripts/publish-desktop-workflow.sh`、`scripts/keygen-desktop-manifest.js`）。清单规范化载荷绑定 `version / sha256 / filename`；`publish-desktop-workflow.sh` 在 GitHub Actions 发布 runner 内存完成加签并仅通过 `--signature=<base64> --signature-alg=ed25519` 传给 `release-desktop.js`（私钥绝不经 SSH 传入生产机），且启用公钥验签后若缺少私钥或密钥对不匹配会在接触服务器前直接熔断，防止发出未签名清单锁死自动更新。运行 `node scripts/keygen-desktop-manifest.js` 可在本机 `~/.config/flowcube/` 免费生成 `0600` 私钥与公钥，配置 GitHub Environment Secret `RELEASE_MANIFEST_ED25519_PRIVATE_KEY`（环境 `flowcube-release-desktop`）与 Variable `FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY` 即可一键开启强制验签。
+  - 桌面端正式安装包（`app.isPackaged=true`）强制 `printClientIdentity` 仅通过 `https:` 存取工作站凭据；`flowcube:show-message-box` 收口 `type` 白名单、按钮数量（≤6）与下标钳制。
+  - CI 工作流统一 `actions/setup-node` commit SHA、全量补齐 `cache: npm` 与 `test.yml` 作业 `timeout-minutes`；`build-desktop.yml` 移除 9 个历史 `DEBUG —` 步骤并通过 `FLOWCUBE_SKIP_RENDERER_BUILD=1` 消除渲染层双构建。
+  - `scripts/lib/ops-common.sh` 提供 `run_low_io`（Linux 下 `ionice -c3 nice -n19`）并接入 `backup-db.sh` / `restore-check.sh` 压缩与解压流；`restore-check.sh` 固定与 `docker-compose.yml` 同源的 `mysql:8.0@sha256:...` digest、显式限制 `--innodb-buffer-pool-size=128M`，并用 `-e MYSQL_PWD=...` 替代命令行明文密码；`docker/Caddyfile` 升级 `encode zstd gzip`（SSE 路径仍独立绕过）；`.gitignore` 显式忽略 `output/`。回归守卫位于 `tests/wave1-hardening-guards.test.js`（已接入 `test:wave-and-route-guards` 与 CI）。
+
 - **Nginx 反代长连接与压缩、MySQL 缓冲池与打印空转止血（2026-11-30）**：`docker/nginx.conf` 启用 `upstream backend_api`（`keepalive 32`）并在 `location /api/` 使用 HTTP/1.1 与 `proxy_set_header Connection ""`，同时在 `server` 块开启 `gzip`；为 `/api/assistant/chat-stream` 配置独立 SSE `location`（关闭 `proxy_buffering`/`proxy_cache`/`gzip`，`proxy_read_timeout 180s`），`docker/Caddyfile` 域名与 IP 站点均对 SSE 绕过压缩并设 `flush_interval -1`。`docker/mysql/my.cnf` 基于 3.5 GiB 生产内存设置 `innodb_buffer_pool_size = 768M` 与 `innodb_redo_log_capacity = 256M`（保持 `innodb_flush_log_at_trx_commit=1` 不变）。桌面打印客户端心跳（20s）与自适应领单（4s→8s→15s）解耦，后端 `claimClientJobs` 无待打任务时无锁快返 `[]`；过期打印任务与 refresh 会话清理改为 `LIMIT 500` 有界分批删除，迁移 `309_add_perf_indexes.sql` 幂等补齐 `print_jobs(status, updated_at)` 与 `operation_logs(path(100), status_code)` 索引。
 
 - **打印模板编辑器（2026-11-13）**：坐标、尺寸、字号、列宽、最小行高和页边距的连续录入按一次字段编辑记录撤销，按 Enter 或离开字段结束。输入期间画布按合法范围即时更新，删除、拖动等动作单独保留历史。A4 编辑器屏幕预览的商品编码优先在常规断点换行，连续长码可在列内折行并悬停核对全文。模板坐标、列宽、纸张尺寸和实际打印渲染仍沿原布局。实体出纸需现场验收。

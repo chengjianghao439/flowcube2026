@@ -486,15 +486,19 @@ function createMysqlSessionStore(dbPool = pool) {
           WHERE created_at >= DATE_SUB(NOW(), INTERVAL ? DAY)`,
         [safeDays],
       )
+      // 按最近 2000 条样本取样后再排序计算 P95，避免 ORDER BY duration_ms ASC LIMIT 2000 截断慢尾
       const [durations] = await dbPool.query(
         `SELECT duration_ms FROM ai_tool_audit_logs
           WHERE created_at >= DATE_SUB(NOW(), INTERVAL ? DAY)
-          ORDER BY duration_ms ASC
+          ORDER BY id DESC
           LIMIT 2000`,
         [safeDays],
       )
-      const p95DurationMs = durations.length
-        ? Number(durations[Math.min(durations.length - 1, Math.floor(durations.length * 0.95))]?.duration_ms || 0)
+      const sortedDurations = durations
+        .map(row => Number(row?.duration_ms || 0))
+        .sort((a, b) => a - b)
+      const p95DurationMs = sortedDurations.length
+        ? sortedDurations[Math.min(sortedDurations.length - 1, Math.floor(sortedDurations.length * 0.95))]
         : 0
 
       const [[tok]] = await dbPool.query(

@@ -94,8 +94,8 @@ snapshot_assistant() {
     "$ASSISTANT_VOLUME" =~ ^[A-Za-z0-9_.-]+$ && "$backend_project" =~ ^[A-Za-z0-9_.-]+$ && "$backend_project" = "$MYSQL_PROJECT" ]] || return 1
   [ "$(docker volume inspect -f '{{index .Labels "com.docker.compose.volume"}} {{index .Labels "com.docker.compose.project"}}' "$ASSISTANT_VOLUME")" = "assistant_data $backend_project" ] || return 1
   DOCKER_COMMAND_TIMEOUT=60 docker exec -i "$backend_id" node --input-type=commonjs - snapshot /var/lib/flowcube/assistant \
-    < "$SCRIPT_DIR/lib/assistant-backup.cjs" | gzip > "$STAGE_DIR/assistant.json.gz" || return 1
-  ASSISTANT_SUMMARY=$(gzip -dc "$STAGE_DIR/assistant.json.gz" | node "$SCRIPT_DIR/lib/assistant-backup.cjs" verify) || return 1
+    < "$SCRIPT_DIR/lib/assistant-backup.cjs" | run_low_io gzip > "$STAGE_DIR/assistant.json.gz" || return 1
+  ASSISTANT_SUMMARY=$(run_low_io gzip -dc "$STAGE_DIR/assistant.json.gz" | node "$SCRIPT_DIR/lib/assistant-backup.cjs" verify) || return 1
   [ "$(docker inspect -f '{{.Image}} {{index .Config.Labels "com.docker.compose.project"}} {{range .Mounts}}{{if eq .Destination "/var/lib/flowcube/assistant"}}{{.Type}} {{.Name}}{{end}}{{end}}' "$backend_id")" = "$backend_identity" ]
 }
 
@@ -119,7 +119,7 @@ MYSQL_STARTED=$(node -p 'new Date().toISOString()') || fail '无法记录 MySQL 
 # 仅在失败时打印 mysqldump 诊断。
 "$DOCKER_BIN" exec "$CONTAINER" bash -c \
   'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysqldump -u root --single-transaction --routines --triggers --add-drop-table -- "$MYSQL_DATABASE"' \
-  2>"$ERRLOG" | gzip > "$PART"
+  2>"$ERRLOG" | run_low_io gzip > "$PART"
 # PIPESTATUS 必须整体复制：它在下一条命令（哪怕是赋值）执行后就被重置，
 # 逐个取 ${PIPESTATUS[0]} / ${PIPESTATUS[1]} 会在第二次取值时越界（set -u 直接报错）
 pipe_rc=("${PIPESTATUS[@]}")
@@ -135,10 +135,10 @@ BYTES=$(wc -c < "$PART" | tr -d ' ')
 [ "${BYTES:-0}" -lt "$MIN_BYTES" ] && fail "备份文件疑似损坏（仅 ${BYTES} 字节，阈值 ${MIN_BYTES}）"
 
 # 完整性校验：能解压且含建表语句，才算真备份（防止 dump 出一份合法 gzip 的错误内容）
-gzip -t "$PART" 2>/dev/null || fail "备份文件 gzip 校验不通过"
+run_low_io gzip -t "$PART" 2>/dev/null || fail "备份文件 gzip 校验不通过"
 # 用 grep -c 而非 grep -q：-q 一匹配就退出会让上游 zcat 收到 SIGPIPE（退出码 141），
 # 在 `set -o pipefail` 下整条管道被判为失败，好备份会被误删
-TABLE_COUNT=$(gzip -dc "$PART" 2>/dev/null | grep -c '^CREATE TABLE' || true)
+TABLE_COUNT=$(run_low_io gzip -dc "$PART" 2>/dev/null | grep -c '^CREATE TABLE' || true)
 [ "${TABLE_COUNT:-0}" -lt 1 ] \
   && fail "备份内容不含 CREATE TABLE 语句，疑似导出了空库"
 

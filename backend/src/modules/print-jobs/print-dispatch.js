@@ -55,7 +55,7 @@ function bindingFallbackChain(primary) {
  * 最终兜底到全库第一台打印机 —— 表现为绑定配置整体失效、跨仓库出纸。
  * 同理排除已停用（status<>1）的打印机，让解析继续沿 fallback 链走到真正可用的机器。
  */
-async function fetchBindingCandidates(printType, whNum) {
+async function fetchBindingCandidates(printType, whNum, db = pool) {
   const params = [printType]
   let sql = `SELECT b.printer_id, b.warehouse_id FROM printer_bindings b
      INNER JOIN printers p ON p.id = b.printer_id AND p.status = 1
@@ -72,7 +72,7 @@ async function fetchBindingCandidates(printType, whNum) {
   } else {
     sql += ` ORDER BY b.printer_id ASC`
   }
-  const [bindRows] = await pool.query(sql, params)
+  const [bindRows] = await db.query(sql, params)
   if (whNum) {
     const exactIds = bindRows
       .filter((r) => Number(r.warehouse_id) === whNum)
@@ -90,10 +90,10 @@ function printerTypeForContentType(contentType) {
   return 1
 }
 
-async function fetchHeartbeatMap(printerIds) {
+async function fetchHeartbeatMap(printerIds, db = pool) {
   const ids = [...new Set(printerIds.map(Number).filter((n) => n > 0))]
   if (!ids.length) return new Map()
-  const [rows] = await pool.query(
+  const [rows] = await db.query(
     `SELECT p.id, pc.last_seen
      FROM printers p
      LEFT JOIN print_clients pc ON pc.client_id = p.client_id
@@ -107,13 +107,15 @@ async function fetchHeartbeatMap(printerIds) {
  * @param {{
  *   warehouseId?: number|null,
  *   jobType?: string|null,
- *   contentType?: string
- *   requireBinding?: boolean
- *   allowBindingFallback?: boolean
+ *   contentType?: string,
+ *   requireBinding?: boolean,
+ *   allowBindingFallback?: boolean,
+ *   conn?: object|null,
  * }} opts
  * @returns {Promise<{ printerId: number|null, dispatchReason: string|null, explorationRate?: number }>}
  */
-async function resolvePrinterForJob({ warehouseId, jobType, contentType, requireBinding = false, allowBindingFallback = true }) {
+async function resolvePrinterForJob({ warehouseId, jobType, contentType, requireBinding = false, allowBindingFallback = true, conn = null }) {
+  const db = conn || pool
   const wh = warehouseId != null && warehouseId !== '' ? Number(warehouseId) : null
   const ptype = normalizeJobType(jobType, contentType)
   const whNum = Number.isFinite(wh) && wh > 0 ? wh : null
@@ -124,7 +126,7 @@ async function resolvePrinterForJob({ warehouseId, jobType, contentType, require
   if (ptype) {
     const chain = allowBindingFallback ? bindingFallbackChain(ptype) : [ptype]
     for (const pt of chain) {
-      const ids = await fetchBindingCandidates(pt, whNum)
+      const ids = await fetchBindingCandidates(pt, whNum, db)
       if (ids.length) {
         candidates = ids
         fromBinding = true
@@ -147,7 +149,7 @@ async function resolvePrinterForJob({ warehouseId, jobType, contentType, require
       params.push(whNum)
     }
     sql += ' ORDER BY p.id ASC LIMIT 16'
-    const [rows] = await pool.query(sql, params)
+    const [rows] = await db.query(sql, params)
     candidates = rows.map((r) => Number(r.id))
   }
 
@@ -155,11 +157,11 @@ async function resolvePrinterForJob({ warehouseId, jobType, contentType, require
 
   const uniq = [...new Set(candidates)]
   const dispatchPolicy = defaultDispatchPolicy()
-  const healthMap = await getHealthMap(uniq)
+  const healthMap = await getHealthMap(uniq, db)
   const explorationRate = computeExplorationRate(healthMap, uniq, dispatchPolicy)
-  const hbMap = await fetchHeartbeatMap(uniq)
+  const hbMap = await fetchHeartbeatMap(uniq, db)
 
-  const [loads] = await pool.query(
+  const [loads] = await db.query(
     `SELECT printer_id, COUNT(*) AS load_cnt
      FROM print_jobs
      WHERE status IN (0, 1) AND printer_id IN (${uniq.map(() => '?').join(',')})
@@ -180,7 +182,7 @@ async function resolvePrinterForJob({ warehouseId, jobType, contentType, require
     return a - b
   })
 
-  const [onlineRows] = await pool.query(
+  const [onlineRows] = await db.query(
     `SELECT id FROM printers WHERE status = 1 AND id IN (${uniq.map(() => '?').join(',')})`,
     uniq,
   )

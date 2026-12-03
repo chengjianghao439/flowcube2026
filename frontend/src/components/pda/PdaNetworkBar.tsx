@@ -6,23 +6,44 @@
  *  - offline：顶部红色横幅「关键操作已阻断」
  *  - pending：黄色横幅「结果待确认」
  */
+import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { ChevronRight } from 'lucide-react'
-import { useNetworkStatus } from '@/hooks/useNetworkStatus'
+import { recheckNetworkStatus, useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { useOfflineQueue } from '@/hooks/useOfflineQueue'
 
 export default function PdaNetworkBar() {
   const navigate = useNavigate()
   const status = useNetworkStatus()
   const { pendingCount } = useOfflineQueue()
+  const [rechecking, setRechecking] = useState(false)
 
   if (status === 'online' && pendingCount === 0) return null
 
   if (status === 'offline') {
+    const handleRecheck = async () => {
+      if (rechecking) return
+      setRechecking(true)
+      try {
+        await recheckNetworkStatus()
+      } finally {
+        setRechecking(false)
+      }
+    }
     return (
-      <div role="alert" className="w-full bg-destructive/10 px-4 py-2 backdrop-blur flex items-center gap-2 text-destructive-ink text-xs font-semibold">
-        <span className="h-2 w-2 rounded-full bg-destructive-ink motion-safe:animate-pulse shrink-0" />
-        <span>网络中断，作业已暂停。恢复网络后再提交。</span>
+      <div role="alert" className="w-full bg-destructive/10 px-4 py-2 backdrop-blur flex items-center justify-between gap-2 text-destructive-ink text-xs font-semibold">
+        <span className="flex items-center gap-2 min-w-0">
+          <span className="h-2 w-2 rounded-full bg-destructive-ink motion-safe:animate-pulse shrink-0" />
+          <span>网络中断，作业已暂停。恢复网络后再提交。</span>
+        </span>
+        <button
+          type="button"
+          onClick={() => void handleRecheck()}
+          disabled={rechecking}
+          className="shrink-0 rounded-md border border-destructive-ink/30 bg-background/80 px-2 py-0.5 text-[11px] font-medium text-destructive-ink disabled:opacity-50"
+        >
+          {rechecking ? '检测中…' : '重试连接'}
+        </button>
       </div>
     )
   }

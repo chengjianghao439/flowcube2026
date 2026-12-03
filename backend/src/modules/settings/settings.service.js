@@ -50,7 +50,7 @@ async function getAll() {
  * 防持 settings.update 权限者塞任意 key_name（如把审批阈值置 0 关闭审批）。
  * 白名单 = 当前 sys_settings 表里已有的键；新增键需走迁移 seed。
  * 2026-08-25 再收紧：type='image'/'timestamp' 的键（公司 Logo）禁止走本批量接口——
- * 它们有独立的校验链路（POST /settings/logo 的魔术字节/SVG 黑名单校验），
+ * 它们有独立的校验链路（POST /settings/logo 的位图魔术字节校验，禁用 SVG），
  * 且基础参数表单一次提交会把整组键（含 logo 键的空值）打进来，不拦会误清 Logo。
  */
 async function updateMany(updates) {

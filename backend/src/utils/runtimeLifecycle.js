@@ -7,10 +7,25 @@ function createRuntimeLifecycle({
   setTimeoutFn = setTimeout, clearTimeoutFn = clearTimeout,
 } = {}) {
   let draining = false
-  const tasks = new Map(), active = new Set()
+  const tasks = new Map(), active = new Set(), drainListeners = new Set()
+  const notifyDrain = () => {
+    for (const listener of [...drainListeners]) {
+      drainListeners.delete(listener)
+      try { listener() } catch {}
+    }
+  }
   return {
     isDraining: () => draining,
-    beginDrain() { draining = true },
+    onDrain(listener) {
+      if (typeof listener !== 'function') return () => {}
+      if (draining) {
+        try { listener() } catch {}
+        return () => {}
+      }
+      drainListeners.add(listener)
+      return () => { drainListeners.delete(listener) }
+    },
+    beginDrain() { draining = true; notifyDrain() },
     startTask(name, fn, intervalMs, { immediate = false, initialDelayMs = 0, onError = error => console.error(`[${name}]`, error) } = {}) {
       if (draining || tasks.has(name)) return
       let running = false
@@ -45,6 +60,7 @@ function createRuntimeLifecycle({
     },
     stopTasks() {
       draining = true
+      notifyDrain()
       for (const task of tasks.values()) task.cancel?.()
       tasks.clear()
     },

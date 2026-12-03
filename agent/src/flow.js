@@ -14,16 +14,23 @@ export class FlowError extends Error {
 }
 
 export class FlowClient {
-  constructor(baseUrl, token, { clientId, companyId } = {}) {
+  constructor(baseUrl, token, { clientId, companyId, signal } = {}) {
     this.baseUrl = String(baseUrl || '').replace(/\/$/, '');
     this.token = token;
     this.clientId = clientId;
     this.companyId = companyId;
+    this.signal = signal || null;
   }
 
-  async request(method, path, { body, requestKey, companyId, timeoutMs = 20000 } = {}) {
+  async request(method, path, { body, requestKey, companyId, timeoutMs = 20000, signal } = {}) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    const parentSignal = signal || this.signal;
+    const onParentAbort = () => ctrl.abort(parentSignal?.reason || new Error('ABORTED'));
+    if (parentSignal) {
+      if (parentSignal.aborted) onParentAbort();
+      else parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
     let res;
     let payload;
     let invalidBody = false;
@@ -49,9 +56,15 @@ export class FlowClient {
         invalidBody = true;
       }
     } catch (e) {
+      if (parentSignal?.aborted) {
+        const abortErr = new Error('请求已取消');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
       throw new FlowError('unknown', { message: `网络异常（${e.name}），结果未知` });
     } finally {
       clearTimeout(timer);
+      if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
     }
 
     if (res.status >= 500 || res.status === 408 || res.status === 429 || (res.ok && res.status !== 204 &&

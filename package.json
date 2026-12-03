@@ -25,7 +25,7 @@
     "test:upload": "node --test tests/upload-limits.test.js",
     "test:frontend-unit": "node scripts/run-frontend-unit-tests.cjs",
     "test:agent": "npm --prefix agent test",
-    "test:wave-and-route-guards": "node --test tests/auth-middleware-perf.test.js tests/logistics-route-params.test.js tests/purchase-price-history.test.js tests/route-id-param-guard.test.js tests/sale-price-history.test.js tests/wave1-perf-and-xiaoman.test.js tests/wave2-perf-guards.test.js tests/wave3-xiaoman-upgrade.test.js tests/wave4-desktop-and-batch.test.js",
+    "test:wave-and-route-guards": "node --test tests/auth-middleware-perf.test.js tests/logistics-route-params.test.js tests/purchase-price-history.test.js tests/route-id-param-guard.test.js tests/sale-price-history.test.js tests/wave1-hardening-guards.test.js tests/wave1-perf-and-xiaoman.test.js tests/wave2-perf-guards.test.js tests/wave3-xiaoman-upgrade.test.js tests/wave4-desktop-and-batch.test.js",
     "eval:agent": "node agent/eval/run-live-eval.mjs",
     "test:export": "node --test tests/export-xlsx.test.js",
     "test:party-profile": "node --test tests/party-profile.test.js tests/sale-order-capacity.test.js",

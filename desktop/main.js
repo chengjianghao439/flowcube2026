@@ -17,7 +17,14 @@ const { validatePrintBudget, printBoundedBatch } = require('./lib/printBudget')
 const { createPrintClientIdentity } = require('./lib/printClientIdentity')
 let printClientIdentity
 function getPrintClientIdentity() {
-  if (!printClientIdentity) printClientIdentity = createPrintClientIdentity({ userDataPath: app.getPath('userData'), safeStorage, hostname: os.hostname() })
+  if (!printClientIdentity) {
+    printClientIdentity = createPrintClientIdentity({
+      userDataPath: app.getPath('userData'),
+      safeStorage,
+      hostname: os.hostname(),
+      requireHttps: Boolean(app.isPackaged),
+    })
+  }
   return printClientIdentity
 }
 const { createRendererGuard } = require('./lib/rendererSecurity')
@@ -215,22 +222,35 @@ onRenderer('flowcube:close-accept', (event) => {
   win.close()
 })
 
+const ALLOWED_MESSAGE_BOX_TYPES = new Set(['none', 'info', 'error', 'question', 'warning'])
+
 /** 渲染进程请求系统原生提示框（离开确认、confirmAction 等） */
 handleRenderer('flowcube:show-message-box', async (event, payload) => {
   const win = BrowserWindow.fromWebContents(event.sender)
   const parent = win && !win.isDestroyed() ? win : null
   const p = payload && typeof payload === 'object' ? payload : {}
+  const rawButtons = Array.isArray(p.buttons)
+    ? p.buttons
+      .filter((item) => typeof item === 'string' && item.trim())
+      .slice(0, 6)
+      .map((item) => item.slice(0, 64))
+    : []
+  const buttons = rawButtons.length ? rawButtons : ['确定']
+  const clampButtonIndex = (value, fallback) => {
+    if (!Number.isInteger(value) || value < 0 || value >= buttons.length) return fallback
+    return value
+  }
+  const type = typeof p.type === 'string' && ALLOWED_MESSAGE_BOX_TYPES.has(p.type) ? p.type : 'none'
   const options = {
-    type: p.type || 'none',
-    title: typeof p.title === 'string' ? p.title : '',
-    message: typeof p.message === 'string' ? p.message : '',
-    buttons:
-      Array.isArray(p.buttons) && p.buttons.length ? p.buttons : ['确定'],
-    defaultId: typeof p.defaultId === 'number' ? p.defaultId : 0,
+    type,
+    title: typeof p.title === 'string' ? p.title.slice(0, 200) : '',
+    message: typeof p.message === 'string' ? p.message.slice(0, 2000) : '',
+    buttons,
+    defaultId: clampButtonIndex(p.defaultId, 0),
     noLink: p.noLink !== false,
   }
-  if (typeof p.detail === 'string' && p.detail) options.detail = p.detail
-  if (typeof p.cancelId === 'number') options.cancelId = p.cancelId
+  if (typeof p.detail === 'string' && p.detail) options.detail = p.detail.slice(0, 4000)
+  if (typeof p.cancelId === 'number') options.cancelId = clampButtonIndex(p.cancelId, buttons.length - 1)
   return dialog.showMessageBox(parent, options)
 })
 

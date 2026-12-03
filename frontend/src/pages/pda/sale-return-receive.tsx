@@ -10,6 +10,7 @@ import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
 import PdaFlash from '@/components/pda/PdaFlash'
 import { PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
+import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
 import { getReturnTaskByIdApi, receiveReturnApi, checkReturnApi, type ReturnTaskActionResult, type ReturnTaskItem } from '@/api/returns'
 import { Input } from '@/components/ui/input'
@@ -42,11 +43,12 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
   const [draftPhase, setDraftPhase] = useState<'qty' | 'check' | null>(null)
   const [labelReceipt, setLabelReceipt] = useState<Partial<ReturnTaskActionResult> | null>(null)
 
+  const isOnline = useNetworkStatus() === 'online'
   const { data: task, isLoading, isError, refetch } = useQuery({
     queryKey: ['pda-return-task', taskId],
     queryFn: () => getReturnTaskByIdApi(taskId),
     enabled: !!taskId,
-    refetchInterval: 10_000,
+    refetchInterval: isOnline ? 10_000 : false,
   })
 
   const groupedItems = (task?.items || []).reduce((acc, item) => {

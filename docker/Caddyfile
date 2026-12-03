@@ -50,7 +50,7 @@ YOUR_DOMAIN, www.YOUR_DOMAIN {
     }
 
     handle {
-        encode gzip
+        encode zstd gzip
         reverse_proxy 127.0.0.1:8080 {
             header_up X-Forwarded-For {remote_host}
         }
@@ -77,7 +77,7 @@ PUBLIC_IP, LAN_IP {
     }
 
     handle {
-        encode gzip
+        encode zstd gzip
         reverse_proxy 127.0.0.1:8080 {
             header_up X-Forwarded-For {remote_host}
         }

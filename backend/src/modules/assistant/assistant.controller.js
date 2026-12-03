@@ -3,6 +3,7 @@ const { successResponse } = require('../../utils/response')
 const AppError = require('../../utils/AppError')
 const { PERMISSIONS } = require('../../constants/permissions')
 const { buildExportFilename, buildDraftXlsxBuffer, buildDraftPdfBuffer } = require('./draft-export')
+const { lifecycle } = require('../../utils/runtimeLifecycle')
 
 function loadMemoryFeedbackService() {
   return require('./memory-feedback.service')
@@ -86,11 +87,21 @@ function createSseBridge(res) {
     res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`)
   }
 
+  let offDrain = () => {}
   const cleanup = () => {
+    offDrain()
     clearInterval(heartbeatTimer)
     if (typeof res.off === 'function') res.off('close', onClose)
     if (!res.writableEnded && !res.destroyed) res.end()
   }
+
+  // 订阅服务排空信号：发布重启时主动通知前端并中止 SSE 与下游工具调用，避免挂死 25s 被强杀
+  offDrain = lifecycle.onDrain(() => {
+    writeEvent('error', { code: 'SERVER_RESTARTING', message: '系统正在升级重启，请稍后重试' })
+    closed = true
+    abortController.abort(new Error('SERVER_DRAINING'))
+    cleanup()
+  })
 
   return {
     signal: abortController.signal,

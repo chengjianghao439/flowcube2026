@@ -25,10 +25,10 @@ export const DOC_ENDPOINT_MAP = {
 export const MASTER_RESOURCE_PERMS = {
   warehouses: 'warehouse.view',
   products: 'product.view',
-  categories: 'product.view',
+  categories: 'category.view',
   customers: 'customer.view',
   suppliers: 'supplier.view',
-  carriers: 'logistics.view',
+  carriers: 'carrier.view',
   finance_accounts: 'finance.account.view',
   price_lists: 'price.list.view',
   customer_price: 'price.list.view',
@@ -213,7 +213,7 @@ export const HABIT_CHECK_PERMS = {
 
 export const BACKFILL_ACTION_PERMS = {
   approve: 'finance.period.backfill.approve',
-  execute: 'finance.period.backfill',
+  execute: 'finance.period.backfill.approve',
 };
 
 export const ACCOUNTING_ACTION_PERMS = {
@@ -239,7 +239,7 @@ export const EXTENDED_RESOURCE_PERMS = {
   hr_employees: 'accounting.ledger.view',
   hr_payroll: 'accounting.ledger.view',
   oplogs: 'audit.log.view',
-  price_changes: 'price.list.view',
+  price_changes: 'product.view',
   credit_overrides: 'sale.credit.override.view',
   kits: 'product.view',
 };
@@ -340,6 +340,12 @@ export const MULTI_ACTION_TOOL_AUTH_RESOLVERS = {
   },
   'warehouse.ops_query': (argsObj, contentObj) => {
     const action = argsObj?.action ?? contentObj?.data?.action ?? contentObj?.action;
+    if (action === 'print_diagnose') {
+      const hasBindingsData = contentObj?.data?.bindings != null || contentObj?.bindings != null;
+      return hasBindingsData
+        ? { all: ['print.job.view', 'print.printer.view'] }
+        : WAREHOUSE_OPS_ACTION_PERMS.print_diagnose;
+    }
     return action ? WAREHOUSE_OPS_ACTION_PERMS[String(action)] || null : null;
   },
   'finance.query': (argsObj, contentObj) => {
@@ -350,14 +356,18 @@ export const MULTI_ACTION_TOOL_AUTH_RESOLVERS = {
     const action = argsObj?.action ?? contentObj?.data?.action ?? contentObj?.action;
     if (action === 'dashboard_briefing') {
       const sections = contentObj?.data?.sections ?? contentObj?.sections;
+      const basePerms = ['dashboard.view'];
+      if (sections?.creditWarning?.ok && sections.creditWarning.data != null) {
+        basePerms.push('sale.credit.view');
+      }
       const hasPendingApprovalsData = Boolean(
         sections?.pendingApprovals?.ok && sections.pendingApprovals.data != null,
       );
       if (hasPendingApprovalsData) {
         const items = extractPendingApprovalItems(sections.pendingApprovals.data);
-        return resolvePendingApprovalsCollectionRule(items, ['dashboard.view', 'approval.task.view'], actor);
+        return resolvePendingApprovalsCollectionRule(items, [...basePerms, 'approval.task.view'], actor);
       }
-      return ANALYTICS_ACTION_PERMS.dashboard_briefing;
+      return basePerms.length > 1 ? { all: basePerms } : ANALYTICS_ACTION_PERMS.dashboard_briefing;
     }
     return action ? ANALYTICS_ACTION_PERMS[String(action)] || null : null;
   },
