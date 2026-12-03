@@ -2,12 +2,14 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
 process.env.JWT_SECRET = 'security-session-cleanup-fixture-secret-only-20261006'
-const callbacks = [], queries = []
+const callbacks = [], delayedStarts = [], queries = []
 const { createRuntimeLifecycle } = require('../backend/src/utils/runtimeLifecycle')
 // The scheduler captures its lifecycle at import; inject the real factory with a local clock first.
 const runtime = createRuntimeLifecycle({
   setIntervalFn(callback) { callbacks.push(callback); return { unref() {} } },
   clearIntervalFn() {},
+  setTimeoutFn(callback) { delayedStarts.push(callback); return { unref() {} } },
+  clearTimeoutFn() {},
 })
 const families = [{ family_id: 'old-empty', old: true }, { family_id: 'old-retained', old: true }, { family_id: 'recent-empty', old: false }]
 const sessions = [{ family_id: 'old-retained', revoked_at: new Date(), created_at: new Date() }]
@@ -31,7 +33,9 @@ const scheduler = require('../backend/src/scheduler')
 test('scheduler removes only old families without any retained refresh row after existing JTI cleanup', async t => {
   t.after(async () => { runtime.stopTasks(); await runtime.waitForTasks() })
   scheduler.startScheduler()
-  for (const fn of callbacks) await fn()
+  for (const start of delayedStarts) start()
+  await runtime.waitForTasks()
+  if (queries.length === 0) for (const fn of callbacks) await fn()
   assert.equal(queries.length, 2, 'refresh retention gains one exact family cleanup')
   assert.match(queries[0], /DELETE FROM refresh_token_sessions/)
   assert.match(queries[1], /NOT EXISTS/)

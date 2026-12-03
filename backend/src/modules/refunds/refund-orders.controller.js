@@ -29,7 +29,7 @@ async function detail(req, res, next) {
 
 async function create(req, res, next) {
   try {
-    const result = await svc.create(req.body || {}, getOperatorFromRequest(req), req.user?.warehouseIds ?? null)
+    const result = await svc.create(req.body || {}, getOperatorFromRequest(req), req.user?.warehouseIds ?? null, extractRequestKey(req))
     return successResponse(res, result, '退款单已创建')
   } catch (e) { next(e) }
 }

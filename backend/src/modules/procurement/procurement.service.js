@@ -184,6 +184,24 @@ async function updatePlanItem(planId, itemId, { adjustedQty, supplierId, ignore 
     if (Number(updated.status) === ITEM_STATUS.PENDING && Number(updated.adjusted_qty) > 0) {
       await validatePlanSupply(conn, plan, [updated], scopeWarehouseIds, supplierId !== undefined && adjustedQty == null)
     }
+    if (ignore != null) {
+      const [[counts]] = await conn.query(
+        `SELECT SUM(CASE WHEN status = ? THEN 1 ELSE 0 END) AS pending_cnt,
+                SUM(CASE WHEN status = ? THEN 1 ELSE 0 END) AS converted_cnt
+           FROM procurement_plan_items WHERE plan_id = ?`,
+        [ITEM_STATUS.PENDING, ITEM_STATUS.CONVERTED, planId],
+      )
+      const pendingCnt = Number(counts?.pending_cnt || 0)
+      const convertedCnt = Number(counts?.converted_cnt || 0)
+      const nextStatus = pendingCnt === 0 && convertedCnt > 0
+        ? PLAN_STATUS.DONE
+        : convertedCnt > 0
+          ? PLAN_STATUS.PARTIAL
+          : PLAN_STATUS.DRAFT
+      if (nextStatus !== Number(plan.status)) {
+        await compareAndSetStatus(conn, { table: 'procurement_plans', id: planId, fromStatus: plan.status, toStatus: nextStatus, entityName: '采购计划' })
+      }
+    }
     await conn.commit()
     return getPlan(planId, scopeWarehouseIds)
   } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
@@ -282,7 +300,7 @@ async function cancel(planId, scopeWarehouseIds = null) {
     const plan = await lockStatusRow(conn, { table: 'procurement_plans', id: planId, columns: 'id, status, forecast_window, horizon_days, forecast_method, default_lead_time', entityName: '采购计划' })
     // 作废仅需计划头级校验；明细跨仓，limited 用户能否作废由是否看得到该计划兜底（此处放行 scope=null 情形）
     if (scopeWarehouseIds) {
-      const [warehouses] = await conn.query('SELECT DISTINCT warehouse_id FROM procurement_plan_items WHERE plan_id=? AND status=1', [planId])
+      const [warehouses] = await conn.query('SELECT DISTINCT warehouse_id FROM procurement_plan_items WHERE plan_id=?', [planId])
       if (!warehouses.length) throw new AppError('没有可作废的明细', 400)
       for (const row of warehouses) assertInScope(scopeWarehouseIds, row.warehouse_id, '计划明细')
     }

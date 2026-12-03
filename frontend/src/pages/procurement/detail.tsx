@@ -73,13 +73,17 @@ export default function ProcurementPlanDetailPage() {
   useWorkspaceTabTitle(plan?.code)
 
   const invalidate = () => qc.invalidateQueries({ queryKey: ['procurement-plan', planId] })
+  const [qtyResetCounter, setQtyResetCounter] = useState(0)
   const updateItemKey = ['procurement-plan-item', planId]
   const savingItems = useIsMutating({ mutationKey: updateItemKey }) > 0
   const updateItem = useMutation({
     mutationKey: updateItemKey,
     mutationFn: ({ itemId, patch }: { itemId: number; patch: { adjustedQty?: number; supplierId?: number | null; ignore?: boolean } }) => updatePlanItemApi(planId, itemId, patch, { skipGlobalError: true }),
     onSuccess: () => invalidate(),
-    onError: (e: unknown) => toast.error((e as { message?: string })?.message || '保存失败'),
+    onError: (e: unknown) => {
+      setQtyResetCounter(c => c + 1)
+      toast.error((e as { message?: string })?.message || '保存失败')
+    },
   })
   const convert = useMutation({
     mutationFn: async(ids:number[])=>{const answer=await conversion.submit({itemIds:ids});if(!answer)throw Error('原转单结果待确认');return answer.data as PlanConverted},
@@ -99,8 +103,10 @@ export default function ProcurementPlanDetailPage() {
   const missingSupplierCount = selectedItems.filter(item => !item.supplierId).length
   const allSelected = pendingItems.length > 0 && selectedItems.length === pendingItems.length
   const conversionDisabled = !selectedItems.length || missingSupplierCount > 0 || savingItems || convert.isPending || conversion.blocked
-  const editable = canManage && plan && (plan.status === 1 || plan.status === 2)
-  const showSelection = Boolean(editable && canConvert && pendingItems.length > 0)
+  const isOpenPlan = Boolean(plan && (plan.status === 1 || plan.status === 2))
+  const editable = canManage && isOpenPlan
+  const canConvertPlan = canConvert && isOpenPlan
+  const showSelection = Boolean(canConvertPlan && pendingItems.length > 0)
 
   const toggle = (id: number) => {if(conversion.blocked)return;setSelected(prev => { const n = new Set(prev); if (n.has(id)) n.delete(id); else n.add(id); return n })}
   const toggleAll = () => {
@@ -129,7 +135,7 @@ export default function ProcurementPlanDetailPage() {
             </div>
           )}
           <Button variant="outline" disabled={isFetching} onClick={() => void refetch()}>{isFetching ? '刷新中…' : '刷新需求'}</Button>
-          {editable && canConvert && (
+          {canConvertPlan && (
             <Button disabled={conversionDisabled} onClick={() => {
               if (!conversionDisabled) convert.mutate(selectedItems.map(item => item.id))
             }}>
@@ -182,7 +188,7 @@ export default function ProcurementPlanDetailPage() {
                     {editable && pending
                       ? <div className="flex items-center justify-end gap-1">
                           <Input disabled={conversion.blocked} quantity aria-label={`${it.productName} ${it.warehouseName}采购量`}
-                            type="number" step={qtyStep(allowDecimalOf(it.productId))} defaultValue={it.adjustedQty} key={`${it.id}-${it.adjustedQty}`}
+                            type="number" step={qtyStep(allowDecimalOf(it.productId))} defaultValue={it.adjustedQty} key={`${it.id}-${it.adjustedQty}-${qtyResetCounter}`}
                             className="ml-auto h-8 w-full min-w-0 max-w-24 text-right tabular-nums"
                             onBlur={event => {
                               if (conversion.blocked) return
@@ -246,7 +252,7 @@ export default function ProcurementPlanDetailPage() {
         </ReportTable>
       </div>
 
-      {editable && canConvert && (
+      {canConvertPlan && (
         <div className="text-xs text-muted-foreground">
           <p>按供应商与仓库分组生成采购单草稿。转换时重新核对最新供给和包装规则；数量过期时先调整或忽略，切换供应商时按其包装规则重新调整数量。</p>
           <div role="status">

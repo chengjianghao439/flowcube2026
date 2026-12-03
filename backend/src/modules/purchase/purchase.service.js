@@ -240,17 +240,19 @@ async function createWithinTransaction(conn, { supplierId, supplierName, warehou
   if (!Number(warehouseRow.is_active)) throw new AppError('该仓库已停用，无法新建采购单', 400)
   // 前端选择器已过滤停用供应商，这里补一道后端校验，防止绕过前端直接调 API 建单（禁用供应商未在下单流程过滤）
   const [[supplierRow]] = await conn.query(
-    'SELECT is_active FROM supply_suppliers WHERE id = ? AND deleted_at IS NULL',
+    'SELECT id, name, is_active FROM supply_suppliers WHERE id = ? AND deleted_at IS NULL FOR SHARE',
     [supplierId],
   )
   if (!supplierRow) throw new AppError('供应商不存在', 404)
   if (!supplierRow.is_active) throw new AppError('该供应商已停用，无法新建采购单', 400)
+  const resolvedSupplierName = supplierRow.name || supplierName
+  const resolvedWarehouseName = warehouseRow.name || warehouseName
   const orderNo = await genOrderNo(conn)
   const folded=(await foldEntryItems(conn,items)).map(i=>({...i,amount:cash.cashNumber(cash.productCents(i.quantity,i.unitPrice))}))
   const total=cash.cashNumber(cash.sumCashCents(folded.map(i=>i.amount)))
   const [r] = await conn.query(
     `INSERT INTO purchase_orders (order_no,supplier_id,supplier_name,warehouse_id,warehouse_name,expected_date,total_amount,remark,operator_id,operator_name) VALUES (?,?,?,?,?,?,?,?,?,?)`,
-    [orderNo,supplierId,supplierName,warehouseId,warehouseName,expectedDate||null,total,remark||null,operator.userId,operator.realName]
+    [orderNo,supplierId,resolvedSupplierName,warehouseId,resolvedWarehouseName,expectedDate||null,total,remark||null,operator.userId,operator.realName]
   )
   const orderId = r.insertId
   if (folded.length) {
@@ -313,6 +315,20 @@ async function update(id, { supplierId, supplierName, warehouseId, warehouseName
     // 改单同时限制目标仓：不能把单据「搬」到 scope 之外的仓库
     assertInScope(scopeWarehouseIds, warehouseId, '采购单')
     assertStatusAction('purchase', 'edit', row.status)
+    const [[warehouseRow]] = await conn.query(
+      'SELECT id, name, is_active FROM inventory_warehouses WHERE id = ? AND deleted_at IS NULL FOR SHARE',
+      [warehouseId],
+    )
+    if (!warehouseRow) throw new AppError('仓库不存在', 404)
+    if (!Number(warehouseRow.is_active)) throw new AppError('该仓库已停用，无法保存采购单', 400)
+    const [[supplierRow]] = await conn.query(
+      'SELECT id, name, is_active FROM supply_suppliers WHERE id = ? AND deleted_at IS NULL FOR SHARE',
+      [supplierId],
+    )
+    if (!supplierRow) throw new AppError('供应商不存在', 404)
+    if (!Number(supplierRow.is_active)) throw new AppError('该供应商已停用，无法保存采购单', 400)
+    const resolvedSupplierName = supplierRow.name || supplierName
+    const resolvedWarehouseName = warehouseRow.name || warehouseName
     const previousDimensions = await captureDimensions(conn, 'purchase', id)
     await assertNoActiveSaleBinding(conn, id, '修改采购明细')
     const [[financial]]=await conn.query('SELECT id FROM payment_records WHERE type=1 AND order_id=? LIMIT 1 FOR SHARE',[id])
@@ -322,7 +338,7 @@ async function update(id, { supplierId, supplierName, warehouseId, warehouseName
     const total=cash.cashNumber(cash.sumCashCents(folded.map(i=>i.amount)))
     await conn.query(
       `UPDATE purchase_orders SET supplier_id=?, supplier_name=?, warehouse_id=?, warehouse_name=?, expected_date=?, total_amount=?, remark=? WHERE id=?`,
-      [supplierId,supplierName,warehouseId,warehouseName,expectedDate||null,total,remark||null,id]
+      [supplierId,resolvedSupplierName,warehouseId,resolvedWarehouseName,expectedDate||null,total,remark||null,id]
     )
     await conn.query('DELETE FROM purchase_order_items WHERE order_id=?', [id])
     if (folded.length) {
@@ -638,7 +654,21 @@ async function cancel(id, operator, scopeWarehouseIds = null) {
           { purchaseOrderId: id, purchaseOrderNo: orderRow.order_no },
         )
       } else {
-        await conn.query('UPDATE inbound_tasks SET lock_version=lock_version+1 WHERE id=?', [taskRow.id])
+        const [remainingSources] = await conn.query(
+          `SELECT DISTINCT purchase_order_id, purchase_order_no
+             FROM inbound_task_items
+            WHERE task_id = ? AND purchase_order_id IS NOT NULL
+            ORDER BY purchase_order_id ASC`,
+          [taskRow.id],
+        )
+        const nextPoId = remainingSources.length === 1 ? Number(remainingSources[0].purchase_order_id) : null
+        const nextPoNo = remainingSources.length === 1
+          ? remainingSources[0].purchase_order_no
+          : (remainingSources.length > 1 ? `${remainingSources.length} 单混合` : null)
+        await conn.query(
+          'UPDATE inbound_tasks SET purchase_order_id=?, purchase_order_no=?, lock_version=lock_version+1 WHERE id=?',
+          [nextPoId, nextPoNo, taskRow.id],
+        )
         await appendInboundEvent(
           conn,
           Number(taskRow.id),

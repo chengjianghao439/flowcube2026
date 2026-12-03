@@ -37,7 +37,20 @@ const BIZ_DOC_META = {
   expense_claim: { table: 'expense_claims', permission: P.FINANCE_EXPENSE_VIEW, warehouseCol: null, name: '费用报销', authorize: authorizeExpenseApproval, noCol: 'claim_no', titleCol: 'title', softDelete: true },
   purchase_order: { table: 'purchase_orders', permission: P.PURCHASE_ORDER_VIEW, warehouseCol: 'warehouse_id', name: '采购单', noCol: 'order_no', titleCol: 'remark', softDelete: true },
   inventory_disposal: { table: 'inventory_disposal_orders', permission: P.INVENTORY_DISPOSAL_VIEW, warehouseCol: 'warehouse_id', name: '呆滞处置单', noCol: 'disposal_no', titleCol: 'remark', softDelete: true },
-  product_price: { table: 'price_change_requests', permission: P.PRODUCT_VIEW, warehouseCol: null, name: '商品改价申请', noCol: 'request_no', titleCol: 'reason', softDelete: false },
+  product_price: { table: 'price_change_requests', permission: P.PRODUCT_VIEW, warehouseCol: null, name: '商品改价申请', authorize: authorizePriceChangeApproval, noCol: 'request_no', titleCol: 'reason', softDelete: false },
+}
+
+async function isAssignedApproverForBiz(conn, { bizType, bizId, userId }) {
+  if (!userId) return false
+  const [[assigned]] = await conn.query(
+    `SELECT 1 AS ok
+       FROM approval_instance_task_approvers a
+       JOIN approval_instances i ON i.id = a.instance_id
+      WHERE i.biz_type = ? AND i.biz_id = ? AND a.user_id = ?
+      LIMIT 1`,
+    [bizType, bizId, Number(userId)],
+  )
+  return Boolean(assigned)
 }
 
 async function authorizeExpenseApproval(conn, { bizId, user }) {
@@ -48,9 +61,23 @@ async function authorizeExpenseApproval(conn, { bizId, user }) {
     'SELECT 1 AS ok FROM sys_role_permissions WHERE role_id=? AND permission=? LIMIT 1',
     [Number(user?.roleId), P.FINANCE_EXPENSE_VIEW_ALL],
   )
-  if (!viewAll && (!user?.userId || Number(claim.applicant_id) !== Number(user.userId))) {
-    throw new AppError('无权查看他人的费用报销单', 403, 'EXPENSE_VIEW_DENIED')
-  }
+  if (viewAll || (user?.userId && Number(claim.applicant_id) === Number(user.userId))) return
+  if (await isAssignedApproverForBiz(conn, { bizType: 'expense_claim', bizId, userId: user?.userId })) return
+  throw new AppError('无权查看他人的费用报销单', 403, 'EXPENSE_VIEW_DENIED')
+}
+
+async function authorizePriceChangeApproval(conn, { bizId, user }) {
+  const [[reqRow]] = await conn.query('SELECT applicant_id FROM price_change_requests WHERE id=?', [bizId])
+  if (!reqRow) throw new AppError('改价申请不存在', 404)
+  if (Number(user?.roleId) === 1) return
+  if (user?.userId && reqRow.applicant_id != null && Number(reqRow.applicant_id) === Number(user.userId)) return
+  const [[canApprove]] = await conn.query(
+    'SELECT 1 AS ok FROM sys_role_permissions WHERE role_id=? AND permission=? LIMIT 1',
+    [Number(user?.roleId), 'product.price.approve'],
+  )
+  if (canApprove) return
+  if (await isAssignedApproverForBiz(conn, { bizType: 'product_price', bizId, userId: user?.userId })) return
+  throw new AppError('无权查看他人的改价申请', 403, 'PRICE_CHANGE_ACCESS_DENIED')
 }
 
 function fmtFlow(r) {
@@ -116,27 +143,38 @@ async function createFlow({ bizType, name, minAmount = 0, maxAmount = null, isAc
   if (!BIZ_TYPES.some(b => b.value === bizType)) throw new AppError('业务类型无效', 400)
   const n = String(name || '').trim()
   if (!n) throw new AppError('流程名称不能为空', 400)
+  const minVal = Number(minAmount)
+  const maxVal = maxAmount == null ? null : Number(maxAmount)
+  if (!Number.isFinite(minVal) || minVal < 0) throw new AppError('金额下限必须为非负数字', 400)
+  if (maxVal !== null && (!Number.isFinite(maxVal) || maxVal < minVal)) {
+    throw new AppError('金额上限不能小于金额下限', 400)
+  }
   const sorted = validateSteps(steps)
-  // 同一业务类型的金额区间不允许与现有流程重叠（避免分流歧义）
-  const overlap = await checkOverlap(pool, { bizType, minAmount, maxAmount, excludeId: null })
-  if (overlap) throw new AppError(`金额区间与现有流程「${overlap.name}」重叠，请调整`, 409)
 
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
+    // 同一业务类型的启用流程金额区间不允许重叠（避免分流歧义）
+    if (isActive) {
+      const overlap = await checkOverlap(conn, { bizType, minAmount: minVal, maxAmount: maxVal, excludeId: null })
+      if (overlap) throw new AppError(`金额区间与现有启用流程「${overlap.name}」重叠，请调整`, 409)
+    }
     const [r] = await conn.query(
       'INSERT INTO approval_flows (biz_type,name,min_amount,max_amount,is_active,remark) VALUES (?,?,?,?,?,?)',
-      [bizType, n, Number(minAmount), maxAmount == null ? null : Number(maxAmount), isActive ? 1 : 0, remark || null],
+      [bizType, n, minVal, maxVal, isActive ? 1 : 0, remark || null],
     )
     const flowId = r.insertId
-    for (const s of sorted) {
+    if (sorted.length) {
+      const stepRows = sorted.map(s => [
+        flowId, Number(s.stepOrder), Number(s.approverType),
+        s.approverType === 1 ? Number(s.roleId) : null,
+        s.approverType === 2 ? Number(s.departmentId) : null,
+        s.approverType === 3 ? Number(s.userId) : null,
+      ])
       await conn.query(
         `INSERT INTO approval_flow_steps (flow_id,step_order,approver_type,role_id,department_id,user_id)
-         VALUES (?,?,?,?,?,?)`,
-        [flowId, Number(s.stepOrder), Number(s.approverType),
-          s.approverType === 1 ? Number(s.roleId) : null,
-          s.approverType === 2 ? Number(s.departmentId) : null,
-          s.approverType === 3 ? Number(s.userId) : null],
+         VALUES ?`,
+        [stepRows],
       )
     }
     await conn.commit()
@@ -145,7 +183,7 @@ async function createFlow({ bizType, name, minAmount = 0, maxAmount = null, isAc
 }
 
 /**
- * 区间重叠校验：新流程 [minAmount, maxAmount] 与现有流程区间相交即冲突。
+ * 区间重叠校验：新流程 [minAmount, maxAmount] 与现有启用流程区间相交即冲突。
  * 区间重叠 ⇔ 新下限 ≤ 现上限 且 现下限 ≤ 新上限（NULL 上限视为 +∞）。
  */
 async function checkOverlap(conn, { bizType, minAmount, maxAmount, excludeId }) {
@@ -154,6 +192,7 @@ async function checkOverlap(conn, { bizType, minAmount, maxAmount, excludeId }) 
   const [rows] = await conn.query(
     `SELECT name FROM approval_flows
       WHERE biz_type=?
+        AND is_active=1
         AND (? <= IFNULL(max_amount, ?))
         AND (min_amount <= IFNULL(?, ?))
         AND id<>?
@@ -171,29 +210,39 @@ async function updateFlow(id, { name, minAmount, maxAmount, isActive, remark, st
     if (!f) throw new AppError('审批流不存在', 404)
     if (!BIZ_TYPES.some(type => type.value === f.biz_type)) throw new AppError('该业务功能已移除', 410)
     // 金额区间/节点可改：运行中的实例已是快照，不受改配影响；历史实例的归属由实例自身字段记录。
-    // 仅改名的流程不影响任何历史（区间是选流依据，但已建实例不重新选流）。
-    const n = String(name || '').trim()
+    // 仅改名或仅切换启停时不要求重传全部字段。
+    const n = name !== undefined ? String(name || '').trim() : String(f.name || '').trim()
     if (!n) throw new AppError('流程名称不能为空', 400)
-    if (steps !== undefined) validateSteps(steps)
+    const nextMin = minAmount !== undefined ? Number(minAmount) : Number(f.min_amount)
+    const nextMax = maxAmount === undefined ? (f.max_amount == null ? null : Number(f.max_amount)) : (maxAmount == null ? null : Number(maxAmount))
+    const nextActive = isActive !== undefined ? (isActive ? 1 : 0) : Number(f.is_active)
+    if (!Number.isFinite(nextMin) || nextMin < 0) throw new AppError('金额下限必须为非负数字', 400)
+    if (nextMax !== null && (!Number.isFinite(nextMax) || nextMax < nextMin)) {
+      throw new AppError('金额上限不能小于金额下限', 400)
+    }
+    const sorted = steps !== undefined ? validateSteps(steps) : null
+    if (nextActive === 1) {
+      const overlap = await checkOverlap(conn, { bizType: f.biz_type, minAmount: nextMin, maxAmount: nextMax, excludeId: Number(id) })
+      if (overlap) throw new AppError(`金额区间与现有启用流程「${overlap.name}」重叠，请调整`, 409)
+    }
 
     await conn.query(
       'UPDATE approval_flows SET name=?,min_amount=?,max_amount=?,is_active=?,remark=? WHERE id=?',
-      [n,
-        minAmount !== undefined ? Number(minAmount) : Number(f.min_amount),
-        maxAmount === undefined ? f.max_amount : (maxAmount == null ? null : Number(maxAmount)),
-        isActive !== undefined ? (isActive ? 1 : 0) : Number(f.is_active),
-        remark !== undefined ? remark : f.remark, Number(id)],
+      [n, nextMin, nextMax, nextActive, remark !== undefined ? remark : f.remark, Number(id)],
     )
-    if (steps !== undefined) {
+    if (sorted !== null) {
       await conn.query('DELETE FROM approval_flow_steps WHERE flow_id=?', [Number(id)])
-      for (const s of validateSteps(steps)) {
+      if (sorted.length) {
+        const stepRows = sorted.map(s => [
+          Number(id), Number(s.stepOrder), Number(s.approverType),
+          s.approverType === 1 ? Number(s.roleId) : null,
+          s.approverType === 2 ? Number(s.departmentId) : null,
+          s.approverType === 3 ? Number(s.userId) : null,
+        ])
         await conn.query(
           `INSERT INTO approval_flow_steps (flow_id,step_order,approver_type,role_id,department_id,user_id)
-           VALUES (?,?,?,?,?,?)`,
-          [Number(id), Number(s.stepOrder), Number(s.approverType),
-            s.approverType === 1 ? Number(s.roleId) : null,
-            s.approverType === 2 ? Number(s.departmentId) : null,
-            s.approverType === 3 ? Number(s.userId) : null],
+           VALUES ?`,
+          [stepRows],
         )
       }
     }
@@ -204,14 +253,19 @@ async function updateFlow(id, { name, minAmount, maxAmount, isActive, remark, st
 
 /** 删除流程：有运行中实例或历史实例时禁止删除（审批留痕不可断链）。 */
 async function removeFlow(id) {
-  const [[f]] = await pool.query('SELECT biz_type FROM approval_flows WHERE id=?', [Number(id)])
-  if (!f) throw new AppError('审批流不存在', 404)
-  if (!BIZ_TYPES.some(type => type.value === f.biz_type)) throw new AppError('该业务功能已移除', 410)
-  const [[{ n }]] = await pool.query('SELECT COUNT(*) AS n FROM approval_instances WHERE flow_id=?', [Number(id)])
-  if (Number(n) > 0) throw new AppError('该审批流已被使用（存在审批实例），不能删除；请停用', 409)
-  await pool.query('DELETE FROM approval_flows WHERE id=?', [Number(id)])
-  await pool.query('DELETE FROM approval_flow_steps WHERE flow_id=?', [Number(id)])
-  return { id: Number(id) }
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const [[f]] = await conn.query('SELECT biz_type FROM approval_flows WHERE id=? FOR UPDATE', [Number(id)])
+    if (!f) throw new AppError('审批流不存在', 404)
+    if (!BIZ_TYPES.some(type => type.value === f.biz_type)) throw new AppError('该业务功能已移除', 410)
+    const [[{ n }]] = await conn.query('SELECT COUNT(*) AS n FROM approval_instances WHERE flow_id=?', [Number(id)])
+    if (Number(n) > 0) throw new AppError('该审批流已被使用（存在审批实例），不能删除；请停用', 409)
+    await conn.query('DELETE FROM approval_flow_steps WHERE flow_id=?', [Number(id)])
+    await conn.query('DELETE FROM approval_flows WHERE id=?', [Number(id)])
+    await conn.commit()
+    return { id: Number(id) }
+  } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
 }
 
 const DOCUMENT_PENDING_META = {
@@ -269,7 +323,7 @@ async function listPending({ page = 1, pageSize = 20 }, user) {
         if (filter.sql) conds.push(filter.sql.replace(/^ AND /, ''))
         branchParams.push(...filter.params)
       }
-      if (bizType === 'expense_claim' && !can(P.FINANCE_EXPENSE_VIEW_ALL)) { conds.push('d.applicant_id=?'); branchParams.push(userId) }
+      if (bizType === 'expense_claim' && !can(P.FINANCE_EXPENSE_VIEW_ALL)) { conds.push('(d.applicant_id=? OR a.user_id=?)'); branchParams.push(userId, userId) }
       // 支持的业务类型只关联当前本人快照；新单级审核菜单权不能放宽此集合。
       parts.push(`SELECT 'engine' AS source_kind,i.id AS instance_id,t.id AS task_id,i.biz_type,i.biz_id,
         i.applicant_id,i.applicant_name,i.amount,i.current_step,i.flow_id,i.created_at,

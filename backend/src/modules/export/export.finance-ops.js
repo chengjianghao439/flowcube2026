@@ -114,8 +114,12 @@ async function getExpenseClaimsExportPayload(query = {}) {
 }
 
 /** 资金账户 */
-async function getFinanceAccountsExportPayload() {
-  const { list } = await financeAccountsService.findAll({})
+async function getFinanceAccountsExportPayload(query = {}) {
+  const { list } = await financeAccountsService.findAll({
+    keyword: query.keyword || '',
+    type: query.type || '',
+    isActive: query.isActive ?? '',
+  })
   const rows = list.map(a => ({
     code: a.code,
     name: a.name,

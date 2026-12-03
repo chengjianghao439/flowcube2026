@@ -159,9 +159,14 @@ export default function RefundsPage() {
 
 /** 新建退款单弹窗：销售单号 → 金额 → 退款账户 → 日期 */
 function CreateRefundDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const { can } = usePermission()
   const fieldId = useId()
   const formRef = useRef<HTMLDivElement>(null)
-  const { data: accounts } = useQuery({ queryKey: ['finance-accounts-active'], queryFn: getActiveAccountsApi })
+  const { data: accounts } = useQuery({
+    queryKey: ['finance-accounts-active'],
+    queryFn: getActiveAccountsApi,
+    enabled: open && can(PERMISSIONS.FINANCE_ACCOUNT_VIEW),
+  })
   const create = useCreateRefund()
   const [saleOrderNo, setSaleOrderNo] = useState('')
   const [amount, setAmount] = useState('')

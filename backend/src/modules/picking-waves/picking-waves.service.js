@@ -167,10 +167,6 @@ async function findById(id, scopeWarehouseIds = null, { refreshProgress = true }
   // 单据级数据权限（2026-08-21 审计 A.3 修复）：限仓用户不能看他人仓库波次
   assertInScope(scopeWarehouseIds, row.warehouse_id, '波次')
 
-  if (refreshProgress && row.status < 4) {
-    await refreshWavePickedFromTasks(pool, id)
-  }
-
   const wave = fmt(row)
   const inboundThresholds = await getInboundClosureThresholds()
 
@@ -197,6 +193,25 @@ async function findById(id, scopeWarehouseIds = null, { refreshProgress = true }
        JOIN product_items p ON p.id = pwi.product_id
       WHERE pwi.wave_id = ? ORDER BY pwi.id ASC`, [id],
   )
+
+  const [pickLinesRows] = await pool.query(
+    `SELECT wt.task_id, wti.id AS item_id, wti.product_id, wti.required_qty, wti.picked_qty
+     FROM picking_wave_tasks wt
+     JOIN warehouse_task_items wti ON wti.task_id = wt.task_id
+     WHERE wt.wave_id = ?
+     ORDER BY wt.id ASC, wti.id ASC`,
+    [id],
+  )
+
+  // 只读详情不再写回 picking_wave_items；活动波次按实时任务明细在内存汇总已拣数量。
+  const livePickedByProduct = new Map()
+  if (refreshProgress && Number(row.status) < 4) {
+    for (const pl of pickLinesRows) {
+      const pid = Number(pl.product_id)
+      livePickedByProduct.set(pid, (livePickedByProduct.get(pid) || 0) + Number(pl.picked_qty || 0))
+    }
+  }
+
   wave.items = items.map(i => ({
     id:          i.id,
     productId:   i.product_id,
@@ -207,17 +222,10 @@ async function findById(id, scopeWarehouseIds = null, { refreshProgress = true }
     spec:        i.spec || null,
     color:       i.color || null,
     totalQty:    Number(i.total_qty),
-    pickedQty:   Number(i.picked_qty),
+    pickedQty:   livePickedByProduct.has(Number(i.product_id))
+      ? Math.round(livePickedByProduct.get(Number(i.product_id)) * 100) / 100
+      : Number(i.picked_qty),
   }))
-
-  const [pickLinesRows] = await pool.query(
-    `SELECT wt.task_id, wti.id AS item_id, wti.product_id, wti.required_qty, wti.picked_qty
-     FROM picking_wave_tasks wt
-     JOIN warehouse_task_items wti ON wti.task_id = wt.task_id
-     WHERE wt.wave_id = ?
-     ORDER BY wt.id ASC, wti.id ASC`,
-    [id],
-  )
   wave.pickLines = pickLinesRows.map(r => ({
     taskId:      r.task_id,
     itemId:      r.item_id,
@@ -310,10 +318,18 @@ async function create({ taskIds, remark, priority = 2 }, scopeWarehouseIds = nul
       )
     }
 
-    // 校验：所有任务状态必须为 2（备货中）
+    // 校验：仅销售出库且处于备货中、无退回/改单挂起的任务可建批次
+    const invalidType = tasks.find(t => t.task_type && t.task_type !== 'sale_out')
+    if (invalidType) {
+      throw new AppError(`任务 ${invalidType.task_no} 不是销售出库任务，无法创建批次`, 400)
+    }
     const invalid = tasks.find(t => Number(t.status) !== WT_STATUS.PICKING)
     if (invalid) {
       throw new AppError(`任务 ${invalid.task_no} 状态不是"备货中"，无法创建批次`, 400)
+    }
+    const pendingHandoff = tasks.find(t => t.cancel_requested_at || t.adjustment_requested_at)
+    if (pendingHandoff) {
+      throw new AppError(`任务 ${pendingHandoff.task_no} 正在处理退回或改单确认，无法加入批次`, 409)
     }
 
     // 校验：所有任务必须同一仓库
@@ -337,12 +353,13 @@ async function create({ taskIds, remark, priority = 2 }, scopeWarehouseIds = nul
     )
     const waveId = result.insertId
 
-    // 写入波次任务关联
-    for (const t of tasks) {
+    // 批量写入波次任务关联
+    if (tasks.length) {
+      const waveTaskRows = tasks.map(t => [waveId, t.id, t.sale_order_id, t.sale_order_no, t.customer_name])
       await conn.query(
         `INSERT INTO picking_wave_tasks (wave_id, task_id, sale_order_id, sale_order_no, customer_name)
-         VALUES (?, ?, ?, ?, ?)`,
-        [waveId, t.id, t.sale_order_id, t.sale_order_no, t.customer_name],
+         VALUES ?`,
+        [waveTaskRows],
       )
     }
 
@@ -361,11 +378,14 @@ async function create({ taskIds, remark, priority = 2 }, scopeWarehouseIds = nul
       [uniqueTaskIds],
     )
 
-    for (const item of allItems) {
+    if (allItems.length) {
+      const waveItemRows = allItems.map(item => [
+        waveId, item.product_id, item.product_code, item.product_name, item.unit, item.total_qty, 0,
+      ])
       await conn.query(
         `INSERT INTO picking_wave_items (wave_id, product_id, product_code, product_name, unit, total_qty, picked_qty)
-         VALUES (?, ?, ?, ?, ?, ?, 0)`,
-        [waveId, item.product_id, item.product_code, item.product_name, item.unit, item.total_qty],
+         VALUES ?`,
+        [waveItemRows],
       )
     }
 
@@ -521,6 +541,14 @@ async function finish(id, scopeWarehouseIds = null) {
 async function cancel(id, scopeWarehouseIds = null) {
   const conn = await pool.getConnection()
   try {
+    // 事务前预读成员归属，保证加锁顺序与 finish() 一致：波次 → 销售单 → 成员任务(按 id 升序)
+    const [members] = await conn.query(
+      `SELECT wt.id AS task_id, wt.task_type, wt.sale_order_id
+       FROM picking_wave_tasks pwt
+       JOIN warehouse_tasks wt ON wt.id = pwt.task_id
+       WHERE pwt.wave_id = ?`,
+      [id],
+    )
     await conn.beginTransaction()
     const wave = await lockWaveForTransition(conn, id)
     assertInScope(scopeWarehouseIds, wave.warehouse_id, '波次')
@@ -528,17 +556,20 @@ async function cancel(id, scopeWarehouseIds = null) {
     if (currentStatus === WAVE_STATUS_CODE.DONE || currentStatus === WAVE_STATUS_CODE.CANCELLED) {
       throw new AppError('批次已完成或已取消', 409)
     }
-    // 波次取消必须联动取消其下仍在进行中的仓库任务，否则任务会脱离波次孤立卡在
-    // 拣货中/待分拣等状态：容器锁被下面这行简单粗暴地清空，但任务本身既没有被取消，
-    // 也没有别的入口能再管它，形成"半吊子"死状态（见拣货波次取消风险）。
-    // 改为逐个走 warehouse-tasks 完整的 cancel 流程（释放容器/分拣格/联动销售单状态)。
+    await lockPickingSales(conn, members.map(m => getPickingSaleId(m)))
     const [waveTasks] = await conn.query(
-      `SELECT wt.id, wt.status
+      `SELECT wt.id, wt.task_no, wt.status
        FROM picking_wave_tasks pwt
        JOIN warehouse_tasks wt ON wt.id = pwt.task_id
-       WHERE pwt.wave_id = ?`,
+       WHERE pwt.wave_id = ?
+       ORDER BY wt.id ASC
+       FOR UPDATE`,
       [id],
     )
+    const progressed = waveTasks.find(t => [WT_STATUS.CHECKING, WT_STATUS.PACKING, WT_STATUS.SHIPPING, WT_STATUS.SHIPPED].includes(Number(t.status)))
+    if (progressed) {
+      throw new AppError(`任务 ${progressed.task_no} 已进入复核/打包/出库阶段，无法取消批次`, 409, 'PICKING_WAVE_MEMBER_PROGRESSED')
+    }
     for (const t of waveTasks) {
       if (WT_STATUS_ACTIVE.includes(Number(t.status))) {
         await cancelWarehouseTask(Number(t.id), { conn })

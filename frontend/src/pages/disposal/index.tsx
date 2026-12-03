@@ -129,7 +129,13 @@ export default function DisposalPage() {
         description="处理滞销库存报废与历史处置单追溯。"
         actions={
           <>
-            <Button variant="outline" onClick={() => downloadExport('/export/disposals').catch(e => toast.error((e as Error).message))}>导出 Excel</Button>
+            <Button variant="outline" onClick={() => downloadExport('/export/disposals', {
+              ...(keyword ? { keyword } : {}),
+              ...(statusFilter ? { status: statusFilter } : {}),
+              ...(warehouseFilter ? { warehouseId: String(warehouseFilter) } : {}),
+              ...(startDate ? { startDate } : {}),
+              ...(endDate ? { endDate } : {}),
+            }).catch(e => toast.error((e as Error).message))}>导出 Excel</Button>
             <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
             <Button variant="outline" onClick={() => { setSuggestionVisited(true); setSuggestionOpen(true) }}>滞销建议</Button>
             {can(PERMISSIONS.INVENTORY_DISPOSAL_CREATE) && <Button variant="outline" onClick={() => { setIntentVisited(true); setIntentOpen(true) }}>保存处理意图</Button>}

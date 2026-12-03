@@ -47,15 +47,18 @@ async function recomputeAbc({ warehouseId, metricType = 'sold_value', windowDays
     await conn.beginTransaction()
     await conn.query('DELETE FROM product_abc_classes WHERE warehouse_id=?', [wid])   // 整仓覆盖
     let cum = 0
-    for (const r of rows) {
+    const insertRows = rows.map(r => {
       const mv = Number(r.metric_value)
       cum += mv
       const pct = total > 0 ? cum / total : 1
       const cls = pct <= A_THRESHOLD ? 'A' : (pct <= B_THRESHOLD ? 'B' : 'C')
+      return [wid, r.product_id, cls, metricType, mv, Math.round(pct * 1e6) / 1e6, N]
+    })
+    if (insertRows.length) {
       await conn.query(
         `INSERT INTO product_abc_classes (warehouse_id,product_id,abc_class,metric_type,metric_value,cumulative_pct,window_days)
-         VALUES (?,?,?,?,?,?,?)`,
-        [wid, r.product_id, cls, metricType, mv, Math.round(pct * 1e6) / 1e6, N],
+         VALUES ?`,
+        [insertRows],
       )
     }
     await conn.commit()
@@ -331,7 +334,7 @@ async function runAutoCycleScheduling({ plannedDate = beijingTodayYmd() } = {}) 
  */
 async function getCoverage({ warehouseId = null, scopeWarehouseIds = null } = {}) {
   const scoped = scopeFilter(scopeWarehouseIds, 'w.id')
-  const conds = ['w.deleted_at IS NULL', 'w.is_active=1', 'EXISTS (SELECT 1 FROM inventory_containers c WHERE c.warehouse_id=w.id AND c.status=1 AND c.deleted_at IS NULL)']
+  const conds = ['w.deleted_at IS NULL', 'w.is_active=1', 'EXISTS (SELECT 1 FROM inventory_containers c WHERE c.warehouse_id=w.id AND c.product_id=a.product_id AND c.status=1 AND c.deleted_at IS NULL)']
   const params = []
   if (warehouseId) { conds.push('w.id=?'); params.push(Number(warehouseId)) }
   const whConds = conds.join(' AND ') + scoped.sql

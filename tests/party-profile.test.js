@@ -115,7 +115,13 @@ function importer() {
     if (sql.startsWith('SELECT id')) return [sql.includes('name=?') && names.has(values[0]) ? [{ id: 1 }] : []]
     if (sql.includes('INSERT INTO')) names.add(values[1])
     return [{ insertId: calls.length }]
-  } }
+  }, getConnection: async () => ({
+    query: (...args) => pool.query(...args),
+    beginTransaction: async () => {},
+    commit: async () => {},
+    rollback: async () => {},
+    release() {},
+  }) }
   return { calls, generatedCodes, service: load('backend/src/modules/import/import.service.js', {
     '../../utils/warehouseScope': load('backend/src/utils/warehouseScope.js', { '../config/db': { pool } }),
     './stockImportBatches': load('backend/src/modules/import/stockImportBatches.js', { '../../config/db': { pool } }),

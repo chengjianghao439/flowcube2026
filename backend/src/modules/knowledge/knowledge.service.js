@@ -180,8 +180,9 @@ async function listDocuments({ docType, scopeType, categoryId, includeInherited 
     params.push(scopeType)
   }
   if (isActive !== undefined && isActive !== '' && isActive !== null) {
+    const normalizedActive = isActive === true || isActive === 1 || String(isActive).toLowerCase() === 'true' || String(isActive) === '1'
     where.push('d.is_active = ?')
-    params.push(Number(isActive) ? 1 : 0)
+    params.push(normalizedActive ? 1 : 0)
   }
   if (keyword && String(keyword).trim()) {
     const like = `%${String(keyword).trim()}%`
@@ -443,11 +444,18 @@ async function updateDocument(id, { title, docType, scopeType, categoryIds, summ
 }
 
 async function setDocumentStatus(id, isActive, operator) {
-  const [res] = await pool.query(
+  const [[doc]] = await pool.query(
+    'SELECT id, parse_status FROM ai_kb_documents WHERE id = ? AND deleted_at IS NULL',
+    [id],
+  )
+  if (!doc) throw new AppError('知识文档不存在', 404, 'KB_DOC_NOT_FOUND')
+  if (isActive && doc.parse_status !== 'ready') {
+    throw new AppError('文档尚未解析成功，无法启用', 400, 'KB_DOC_NOT_READY')
+  }
+  await pool.query(
     'UPDATE ai_kb_documents SET is_active = ?, updated_by = ?, updated_by_name = ? WHERE id = ? AND deleted_at IS NULL',
     [isActive ? 1 : 0, operator.id || null, operator.name || '', id],
   )
-  if (!res.affectedRows) throw new AppError('知识文档不存在', 404, 'KB_DOC_NOT_FOUND')
   return { id, isActive: Boolean(isActive) }
 }
 
@@ -583,27 +591,42 @@ function tokenizeQuery(query) {
   return [...new Set(tokens)].slice(0, 12)
 }
 
-async function searchKnowledge({ query = '', categoryId = null, productId = null, docType = null, limit = 5 } = {}) {
+async function searchKnowledge({ query = '', categoryId = null, productId = null, docType = null, limit = 5, canViewProducts = true } = {}) {
   const cleanQuery = String(query || '').trim()
   const safeLimit = Math.min(12, Math.max(1, Number(limit) || 5))
   const categories = await loadAllCategories()
   const catIndex = buildCategoryIndex(categories)
 
-  // 1. 解析目标分类（支持传入 productId 自动读取商品所属分类，或传入 categoryId，或从问句匹配现有大/小分类名称）
+  // 1. 解析目标分类：显式传入的 categoryId / productId 作为 AND 硬过滤（叠加全局文档），
+  //    问句自动识别的分类仅作为相关性加分，避免显式筛选失效。
+  const explicitCatIds = new Set()
   const matchedCatIds = new Set()
   const inheritedAncestorIds = new Set()
 
   if (productId != null && Number.isSafeInteger(Number(productId)) && Number(productId) > 0) {
     const [[prod]] = await pool.query('SELECT category_id FROM product_items WHERE id = ? AND deleted_at IS NULL', [Number(productId)])
     if (prod?.category_id) {
-      matchedCatIds.add(Number(prod.category_id))
-      for (const anc of catIndex.ancestorIdsOf(prod.category_id)) inheritedAncestorIds.add(anc)
+      const cid = Number(prod.category_id)
+      matchedCatIds.add(cid)
+      explicitCatIds.add(cid)
+      for (const anc of catIndex.ancestorIdsOf(cid)) {
+        inheritedAncestorIds.add(anc)
+        explicitCatIds.add(anc)
+      }
     }
   }
   if (categoryId != null && Number.isSafeInteger(Number(categoryId)) && Number(categoryId) > 0) {
-    matchedCatIds.add(Number(categoryId))
-    for (const anc of catIndex.ancestorIdsOf(categoryId)) inheritedAncestorIds.add(anc)
-    for (const desc of catIndex.descendantIdsOf(categoryId)) matchedCatIds.add(desc)
+    const cid = Number(categoryId)
+    matchedCatIds.add(cid)
+    explicitCatIds.add(cid)
+    for (const anc of catIndex.ancestorIdsOf(cid)) {
+      inheritedAncestorIds.add(anc)
+      explicitCatIds.add(anc)
+    }
+    for (const desc of catIndex.descendantIdsOf(cid)) {
+      matchedCatIds.add(desc)
+      explicitCatIds.add(desc)
+    }
   }
 
   // 2. 匹配行业简称别名表
@@ -643,6 +666,11 @@ async function searchKnowledge({ query = '', categoryId = null, productId = null
   if (docType && VALID_DOC_TYPES.has(docType)) {
     where.push('d.doc_type = ?')
     params.push(docType)
+  }
+  if (explicitCatIds.size) {
+    const explicitArr = [...explicitCatIds]
+    where.push(`(d.scope_type = 'global' OR EXISTS (SELECT 1 FROM ai_kb_document_categories dc WHERE dc.document_id = d.id AND dc.category_id IN (${explicitArr.map(() => '?').join(',')})))`)
+    params.push(...explicitArr)
   }
 
   const tokens = tokenizeQuery(expandedQuery)
@@ -746,9 +774,9 @@ async function searchKnowledge({ query = '', categoryId = null, productId = null
     if (hits.length >= safeLimit) break
   }
 
-  // 附带现有商品资料中归属命中分类的代表商品（单一商品事实源，供小满回答时联动）
+  // 附带现有商品资料中归属命中分类的代表商品（单一商品事实源，供小满回答时联动；仅对有商品查看权限的调用方返回）
   let relatedProducts = []
-  if (matchedCatIds.size) {
+  if (canViewProducts && matchedCatIds.size) {
     const catArr = [...matchedCatIds].slice(0, 30)
     const [prodRows] = await pool.query(
       `SELECT p.id, p.code, p.name, p.spec, p.unit, p.category_id

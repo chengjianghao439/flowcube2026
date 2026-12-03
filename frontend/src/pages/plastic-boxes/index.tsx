@@ -157,7 +157,9 @@ export default function PlasticBoxesPage() {
         deleteMessage="确认删除该塑料盒？"
         createLabel="新建塑料盒"
         headerActions={<>
-          <Button variant="outline" onClick={() => downloadExport('/export/plastic-boxes').catch(e => toast.error((e as Error).message))}>导出 Excel</Button>
+          <Button variant="outline" onClick={() => downloadExport('/export/plastic-boxes', {
+            ...(keyword ? { keyword } : {}),
+          }).catch(e => toast.error((e as Error).message))}>导出 Excel</Button>
           <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
         </>}
         saveSuccessMessage={() => '塑料盒已创建'}

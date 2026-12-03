@@ -220,9 +220,9 @@ export default function ProductsPage() {
             ...(minPrice && { minPrice }),
             ...(maxPrice && { maxPrice }),
           }).catch(e=>toast.error((e as Error).message))}>导出商品</Button>
-          <Button variant="outline" onClick={()=>downloadExport('/export/stock').catch(e=>toast.error((e as Error).message))}>导出库存</Button>
+          {can(PERMISSIONS.INVENTORY_VIEW) && <Button variant="outline" onClick={()=>downloadExport('/export/stock').catch(e=>toast.error((e as Error).message))}>导出库存</Button>}
           <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
-          {can(PERMISSIONS.PRODUCT_CREATE) && <Button variant="outline" onClick={()=>setImportOpen(true)}>批量导入</Button>}
+          {can(PERMISSIONS.IMPORT_PRODUCT_EXECUTE) && <Button variant="outline" onClick={()=>setImportOpen(true)}>批量导入</Button>}
           <Button variant="outline" onClick={()=>navigate('/categories')}>分类管理</Button>
           {can(PERMISSIONS.PRODUCT_CREATE) && <Button onClick={()=>navigate('/products/new')}>新增商品</Button>}
         </div>

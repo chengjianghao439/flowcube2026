@@ -252,11 +252,15 @@ async function getStockExportPayload(scopeOrQuery = null) {
   const scopeWarehouseIds = isQueryObj ? (scopeOrQuery.scopeWarehouseIds ?? null) : scopeOrQuery
   const productId = isQueryObj && Number(scopeOrQuery.productId) > 0 ? Number(scopeOrQuery.productId) : null
   const warehouseId = isQueryObj && Number(scopeOrQuery.warehouseId) > 0 ? Number(scopeOrQuery.warehouseId) : null
+  const categoryId = isQueryObj && Number(scopeOrQuery.categoryId) > 0 ? Number(scopeOrQuery.categoryId) : null
+  const keyword = isQueryObj ? String(scopeOrQuery.keyword || '').trim() : ''
   const sc = scopeFilter(scopeWarehouseIds, 's.warehouse_id')
   let extraSql = ''
   const params = [...sc.params]
   if (productId) { extraSql += ' AND s.product_id = ?'; params.push(productId) }
   if (warehouseId) { extraSql += ' AND s.warehouse_id = ?'; params.push(warehouseId) }
+  if (categoryId) { extraSql += ' AND p.category_id = ?'; params.push(categoryId) }
+  if (keyword) { extraSql += ' AND (p.code LIKE ? OR p.name LIKE ?)'; params.push(`%${keyword}%`, `%${keyword}%`) }
   const [rows] = await pool.query(
     `SELECT p.code,p.name,c.name AS category_name,p.unit,w.name AS warehouse_name,
       s.quantity,COALESCE(NULLIF(p.cost_price, 0), p.sale_price, 0) AS cost_price,ROUND(s.quantity * COALESCE(NULLIF(p.cost_price, 0), p.sale_price, 0),4) AS value
@@ -806,8 +810,8 @@ async function getCreditOverridesExportPayload(query = {}) {
 }
 
 /** 供应商 */
-async function getSuppliersExportPayload() {
-  const { list } = await collectExportRows(suppliersService.findAll, { })
+async function getSuppliersExportPayload(query = {}) {
+  const { list } = await collectExportRows(suppliersService.findAll, { keyword: query.keyword || '' })
   const rows = list.map(s => ({
     code: s.code,
     name: s.name,
@@ -842,8 +846,8 @@ async function getSuppliersExportPayload() {
 }
 
 /** 客户 */
-async function getCustomersExportPayload() {
-  const { list } = await collectExportRows(customersService.findAll, { })
+async function getCustomersExportPayload(query = {}) {
+  const { list } = await collectExportRows(customersService.findAll, { keyword: query.keyword || '' })
   const rows = list.map(c => ({
     code: c.code,
     name: c.name,

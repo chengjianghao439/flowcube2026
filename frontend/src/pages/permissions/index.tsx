@@ -10,6 +10,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { usePermission } from '@/hooks/usePermission'
+import { useAuthStore } from '@/store/authStore'
 import { EditModeBadge, UnsavedBadge } from '@/components/shared/EditModeBadge'
 import { useDirtyGuardStore } from '@/store/dirtyGuardStore'
 import {
@@ -135,7 +136,8 @@ function CreateRoleDialog({ open, onClose }: { open: boolean; onClose: () => voi
 
 export default function PermissionsPage() {
   const { can } = usePermission()
-  const isSuperAdmin = can(PERMISSIONS.ROLE_ASSIGN)
+  const user = useAuthStore(s => s.user)
+  const isSuperAdmin = can(PERMISSIONS.ROLE_ASSIGN) && (user == null || Number(user.roleId) === 1)
   const [selectedRole, setSelectedRole] = useState<number>(2)
   const [dupTarget, setDupTarget] = useState<Role | null>(null)
   const [createOpen, setCreateOpen] = useState(false)
@@ -207,6 +209,12 @@ export default function PermissionsPage() {
   }
 
   const roleList = visibleRoles(roles ?? [])
+  useEffect(() => {
+    if (roleList.length > 0 && !roleList.some(r => r.id === selectedRole)) {
+      setEditing(false)
+      setSelectedRole(roleList[0].id)
+    }
+  }, [roleList, selectedRole])
   const currentRole = roleList.find(r => r.id === selectedRole)
   const xiaomanPreview = useMemo(
     () => resolveXiaomanCapabilities(perms, { isSuperAdmin: currentRole?.code === 'admin' }),

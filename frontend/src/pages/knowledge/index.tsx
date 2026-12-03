@@ -541,7 +541,7 @@ export default function KnowledgePage() {
                       },
                       {
                         label: doc.isActive ? '停用' : '启用',
-                        disabled: toggleStatusMutation.isPending,
+                        disabled: toggleStatusMutation.isPending || (!doc.isActive && doc.parseStatus !== 'ready'),
                         onClick: () => toggleStatusMutation.mutate({ id: doc.id, isActive: !doc.isActive }),
                       },
                       {
