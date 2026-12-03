@@ -47,7 +47,7 @@ export FLOWCUBE_TIMEOUT_GROUP=1
 
 PROJECT_DIR="${PROJECT_DIR:-/opt/flowcube}"
 BACKUP_DIR="${BACKUP_DIR:-/opt/flowcube/backups}"
-RESTORE_IMAGE="${RESTORE_IMAGE:-mysql:8.0}"
+RESTORE_IMAGE="${RESTORE_IMAGE:-mysql:8.0@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b}"
 RESTORE_DB="${RESTORE_DB:-flowcube_restore_check}"
 # 具名演练卷用于回收上次 SIGKILL / 机器重启等留下的本脚本残留。
 # 已存在而无归属标签的卷需要人工核对，避免回收源卷或另建的切换候选卷。
@@ -194,7 +194,7 @@ CONTAINER_ID=$(docker run -d --name "$CONTAINER" \
   -v "$RESTORE_VOLUME:/var/lib/mysql" \
   -e MYSQL_ROOT_PASSWORD=restore_check_pw \
   -e MYSQL_DATABASE="$RESTORE_DB" \
-  "$RESTORE_IMAGE") || fail "无法启动临时 MySQL 容器 $CONTAINER"
+  "$RESTORE_IMAGE" --innodb-buffer-pool-size=128M) || fail "无法启动临时 MySQL 容器 $CONTAINER"
 [[ "$CONTAINER_ID" =~ ^[a-f0-9]{64}$ ]] || fail "临时 MySQL 容器身份无效"
 IMAGE_ID=$(docker inspect --format '{{.Image}}' "$CONTAINER_ID") || fail "无法核对临时 MySQL 镜像"
 [[ "$IMAGE_ID" =~ ^sha256:[a-f0-9]{64}$ ]] || fail "临时 MySQL 镜像身份无效"
@@ -203,7 +203,7 @@ IMAGE_ID=$(docker inspect --format '{{.Image}}' "$CONTAINER_ID") || fail "无法
 # （MySQL 8.0 首次启动做初始化，ping 可能在 init 完成前就应答）
 ready=0
 for i in $(seq 1 60); do
-  if docker exec "$CONTAINER_ID" mysql -h 127.0.0.1 -uroot -prestore_check_pw \
+  if docker exec -e MYSQL_PWD=restore_check_pw "$CONTAINER_ID" mysql -h 127.0.0.1 -uroot \
       -e "SELECT 1" >/dev/null 2>&1; then
     ready=1
     break
@@ -212,7 +212,7 @@ for i in $(seq 1 60); do
   sleep 2
 done
 [ "$ready" = "1" ] && echo "[$(ts)] [INFO] 临时 MySQL 已就绪"
-DB_IDENTITY=$(docker exec "$CONTAINER_ID" mysql -uroot -prestore_check_pw -N -e 'SELECT @@server_uuid, VERSION()' 2>/dev/null) \
+DB_IDENTITY=$(docker exec -e MYSQL_PWD=restore_check_pw "$CONTAINER_ID" mysql -uroot -N -e 'SELECT @@server_uuid, VERSION()' 2>/dev/null) \
   || fail "无法核对演练 MySQL 实例身份"
 [[ "$DB_IDENTITY" =~ ^[[:xdigit:]-]{36}[[:space:]]+[^[:space:]]+$ ]] || fail "演练 MySQL 实例身份无效"
 echo "[$(ts)] [INFO] 演练目标：容器 ${CONTAINER_ID}，数据卷 ${RESTORE_VOLUME}，镜像 ${IMAGE_ID}，MySQL UUID 和版本 $DB_IDENTITY"
@@ -220,16 +220,16 @@ echo "[$(ts)] [INFO] 演练目标：容器 ${CONTAINER_ID}，数据卷 ${RESTORE
 echo "[$(ts)] [INFO] 解压并导入备份到 $RESTORE_DB ..."
 # 备份是 mysqldump 单库输出（不含 CREATE DATABASE/USE，见 backup-db.sh），
 # 须显式指定目标库；先建库确保存在（幂等），再导入。
-docker exec "$CONTAINER_ID" \
-  mysql -uroot -prestore_check_pw -e "CREATE DATABASE IF NOT EXISTS \`$RESTORE_DB\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci" >/dev/null 2>&1
+docker exec -e MYSQL_PWD=restore_check_pw "$CONTAINER_ID" \
+  mysql -uroot -e "CREATE DATABASE IF NOT EXISTS \`$RESTORE_DB\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci" >/dev/null 2>&1
 # 导入失败时要拿到真实原因：旧写法把 stderr 丢进 /dev/null，只报「备份可能损坏」，
 # 让一份完好的备份被误判（2026-09-14）。这里落盘再透出，区分文件损坏与语法问题。
 IMPORT_LOG="$(mktemp)"
 trap - ERR
 set +e
-{ gunzip -c "$FILE" | normalize_trigger_terminators \
-  | DOCKER_COMMAND_TIMEOUT="$RESTORE_TIMEOUT_SECONDS" docker exec -i "$CONTAINER_ID" \
-      mysql -uroot -prestore_check_pw "$RESTORE_DB" >/dev/null; } 2>"$IMPORT_LOG"
+{ run_low_io gunzip -c "$FILE" | normalize_trigger_terminators \
+  | DOCKER_COMMAND_TIMEOUT="$RESTORE_TIMEOUT_SECONDS" docker exec -i -e MYSQL_PWD=restore_check_pw "$CONTAINER_ID" \
+      mysql -uroot "$RESTORE_DB" >/dev/null; } 2>"$IMPORT_LOG"
 IMPORT_RC=$?
 set -e
 trap 'fail "恢复演练在第 ${LINENO} 行失败（退出码 $?）"' ERR
@@ -246,8 +246,8 @@ if [ "$IMPORT_RC" -ne 0 ]; then
 fi
 
 # 校验表数
-TABLES=$(docker exec "$CONTAINER_ID" \
-  mysql -uroot -prestore_check_pw -N -e \
+TABLES=$(docker exec -e MYSQL_PWD=restore_check_pw "$CONTAINER_ID" \
+  mysql -uroot -N -e \
   "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='$RESTORE_DB'" 2>/dev/null | tr -d ' ')
 
 echo "[$(ts)] [INFO] 恢复后表数：${TABLES}（阈值 ${MIN_TABLES}）"
@@ -260,8 +260,8 @@ fi
 # 关键表是业务主链路的核心表，任何一张是空表都说明备份不完整或导入有问题。
 echo "[$(ts)] [INFO] 关键表行数抽查（阈值 ≥${MIN_ROWS} 行）："
 for t in sys_users product_items sale_orders purchase_orders inventory_containers; do
-  ROWS=$(docker exec "$CONTAINER_ID" \
-    mysql -uroot -prestore_check_pw -N -e \
+  ROWS=$(docker exec -e MYSQL_PWD=restore_check_pw "$CONTAINER_ID" \
+    mysql -uroot -N -e \
     "SELECT COUNT(*) FROM \`$RESTORE_DB\`.\`$t\`" 2>/dev/null | tr -d ' ')
   [[ "$ROWS" =~ ^[0-9]+$ ]] || fail "无法读取关键表 $t 行数"
   echo "    $t: ${ROWS} 行"

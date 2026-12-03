@@ -31,6 +31,8 @@ const sourceSha = args.find(arg => arg.startsWith('--source-sha='))?.slice('--so
 const expectedDigest = args.find(arg => arg.startsWith('--sha256='))?.slice('--sha256='.length)
 const notesArg = args.find((arg) => arg.startsWith('--notes='))
 const artifactArg = args.find((arg) => arg.startsWith('--artifact='))
+const signatureArg = args.find((arg) => arg.startsWith('--signature='))?.slice('--signature='.length)
+const signatureAlgArg = args.find((arg) => arg.startsWith('--signature-alg='))?.slice('--signature-alg='.length)
 function readReleaseNotes() {
   if (notesArg) return notesArg.slice('--notes='.length)
   if (process.env.FLOWCUBE_RELEASE_NOTES_B64) {
@@ -69,6 +71,45 @@ function fileSha256(filePath) {
   const hash = crypto.createHash('sha256')
   hash.update(fs.readFileSync(filePath))
   return hash.digest('hex')
+}
+
+// 与 desktop/lib/manifestSignature.js 保持一致；release-desktop.js 会被单文件挂载到远端容器，因此内联零外部依赖。
+function normalizeEd25519PrivateKeyPem(raw) {
+  if (typeof raw !== 'string') return ''
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  if (trimmed.includes('-----BEGIN ')) return trimmed.replace(/\\n/g, '\n')
+  try {
+    const decoded = Buffer.from(trimmed, 'base64').toString('utf8').trim()
+    if (decoded.includes('-----BEGIN ')) return decoded
+  } catch { /* ignore */ }
+  return ''
+}
+
+function attachManifestSignature(target, manifestInfo, fallbackMeta) {
+  const explicitSig = (signatureArg || process.env.FLOWCUBE_MANIFEST_SIGNATURE || '').trim()
+  if (explicitSig) {
+    const alg = (signatureAlgArg || process.env.FLOWCUBE_MANIFEST_SIGNATURE_ALG || 'ed25519').trim().toLowerCase()
+    if (alg !== 'ed25519' || !/^[A-Za-z0-9+/]+={0,2}$/.test(explicitSig) || Buffer.from(explicitSig, 'base64').length !== 64) {
+      fail('更新清单预签名参数格式无效（须为合法 64 字节 Ed25519 Base64 签名）')
+    }
+    target.signature = explicitSig
+    target.signatureAlg = 'ed25519'
+    return
+  }
+  const privateKeyPem = normalizeEd25519PrivateKeyPem(process.env.RELEASE_MANIFEST_ED25519_PRIVATE_KEY || '')
+  if (privateKeyPem) {
+    const payload = `flowcube-desktop-manifest-v1\nversion=${manifestInfo.version}\nsha256=${manifestInfo.sha256.toLowerCase()}\nfilename=${manifestInfo.filename}\n`
+    const key = crypto.createPrivateKey(privateKeyPem)
+    if (key.asymmetricKeyType !== 'ed25519') fail('RELEASE_MANIFEST_ED25519_PRIVATE_KEY 必须是 Ed25519 私钥')
+    target.signature = crypto.sign(null, Buffer.from(payload, 'utf8'), key).toString('base64')
+    target.signatureAlg = 'ed25519'
+    return
+  }
+  if (fallbackMeta?.signature && fallbackMeta?.signatureAlg) {
+    target.signature = fallbackMeta.signature
+    target.signatureAlg = fallbackMeta.signatureAlg
+  }
 }
 
 function statOrNull(filePath) {
@@ -191,6 +232,7 @@ if (rollback) {
     notes: metadata.notes || '',
     publishedAt,
   }
+  attachManifestSignature(latest, { version, sha256: metadata.sha256, filename: fileName }, metadata)
   assertCanonicalManifestUrl(latest.url)
   log(`下载根目录: ${DOWNLOAD_ROOT}`)
   log(`回滚目标: ${versionDir}`)
@@ -277,6 +319,11 @@ const latest = {
   sourceSha,
   notes: metadata.notes,
   publishedAt,
+}
+attachManifestSignature(latest, { version, sha256, filename: fileName }, existing)
+if (latest.signature && latest.signatureAlg) {
+  metadata.signature = latest.signature
+  metadata.signatureAlg = latest.signatureAlg
 }
 assertCanonicalManifestUrl(latest.url)
 

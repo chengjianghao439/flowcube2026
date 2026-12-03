@@ -8,6 +8,7 @@ const { execFile } = require('node:child_process')
 const { pipeline } = require('stream/promises')
 const { Transform } = require('stream')
 const semver = require('semver')
+const { verifyManifestSignature, normalizePemKey } = require('./manifestSignature')
 
 const IGNORE_STATE_FILE = 'app-update-state.json'
 const HEAD_TIMEOUT_MS = 12_000
@@ -122,6 +123,18 @@ async function trustedUpdateOrigin() {
   return value
 }
 
+async function loadManifestPublicKey() {
+  const envKey = normalizePemKey(process.env.FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY || '')
+  if (envKey) return envKey
+  if (!process.resourcesPath) return ''
+  try {
+    const fileKey = await fs.readFile(path.join(process.resourcesPath, 'renderer', 'update-manifest-pubkey.pem'), 'utf8')
+    return normalizePemKey(fileKey)
+  } catch {
+    return ''
+  }
+}
+
 /** 主进程从已配置的 HTTPS API 读取清单；不接收渲染层提供的摘要。 */
 async function fetchUpdateManifest(origin) {
   if (!isValidDownloadUrl(origin)) throw new Error('更新清单需要有效的 HTTPS 服务器地址')
@@ -141,6 +154,24 @@ async function fetchUpdateManifest(origin) {
   const downloadUrl = resolveDownloadUrl(payload, base)
   if (!version || !/^[a-f0-9]{64}$/.test(sha256) || !isValidDownloadUrl(downloadUrl)) {
     throw new Error('更新清单缺少有效版本、下载地址或 SHA-256 校验值，请联系管理员重新发布')
+  }
+  const publicKey = await loadManifestPublicKey()
+  if (publicKey) {
+    const rawFilename = typeof payload.filename === 'string' && payload.filename.trim()
+      ? payload.filename.trim()
+      : (typeof payload.fileName === 'string' && payload.fileName.trim()
+        ? payload.fileName.trim()
+        : decodeURIComponent(path.basename(new URL(downloadUrl).pathname)))
+    const verified = verifyManifestSignature({
+      version,
+      sha256,
+      filename: rawFilename,
+      signature: payload.signature,
+      signatureAlg: payload.signatureAlg,
+    }, publicKey)
+    if (!verified) {
+      throw new Error('更新清单离线签名校验失败，已拒绝下载安装')
+    }
   }
   return { version, sha256, downloadUrl, notes: typeof payload.notes === 'string' ? payload.notes : '' }
 }
@@ -356,4 +387,4 @@ async function restartToUpdate(app, win, quitForInstall) {
   quitForInstall()
 }
 
-module.exports = { supportsWindowsUpdate, getUpdateState, checkAppUpdate, cancelUpdateDownload, restartToUpdate }
+module.exports = { supportsWindowsUpdate, getUpdateState, checkAppUpdate, cancelUpdateDownload, restartToUpdate, fetchUpdateManifest }

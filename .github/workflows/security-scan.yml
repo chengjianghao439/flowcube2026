@@ -84,6 +84,8 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '22'
+          cache: npm
+          cache-dependency-path: ${{ matrix.target }}/package-lock.json
       - name: Install dependencies (${{ matrix.target }})
         run: npm ci --prefix ${{ matrix.target }} --ignore-scripts --no-audit
       - name: Audit dependencies and enforce result integrity

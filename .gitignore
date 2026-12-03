@@ -84,3 +84,6 @@ backend/apk/.publish-pda-*
 
 # Previous browser assets stored by the deployment script.
 .web-asset-history/
+
+# 本地临时分析/脚本导出产物目录（勿提交）
+output/

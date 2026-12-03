@@ -62,6 +62,8 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '22'
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
       - run: npm --prefix backend ci
       - name: 准备本地 Docker context 与镜像
         run: |
@@ -78,6 +80,8 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '22'
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
       - run: npm --prefix backend ci
       - name: 准备本地 Docker context 与镜像
         run: |
@@ -94,6 +98,8 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '22'
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
       - run: npm --prefix backend ci
       - name: 准备本地 Docker context 与镜像
         run: |
@@ -110,6 +116,8 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '22'
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
       - run: npm --prefix backend ci
       - name: 准备本地 Docker context 与镜像
         run: |
@@ -126,6 +134,8 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '22'
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
       - run: npm --prefix backend ci
       - name: 准备本地 Docker context 与镜像
         run: |
@@ -142,6 +152,8 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '22'
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
       - run: npm --prefix backend ci
       - name: 准备本地 Docker context 与镜像
         run: |
@@ -160,6 +172,8 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '22'
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
       - run: npm --prefix backend ci
       - name: 准备本地 Docker context 与镜像
         run: |
@@ -215,6 +229,7 @@ jobs:
   static:
     name: 静态检查（lint + 类型）
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     # 不需要 MySQL，和回归门禁并行跑，几分钟内就能给出反馈
     steps:
       - name: Checkout
@@ -234,6 +249,10 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '22.13.0'
+          cache: npm
+          cache-dependency-path: |
+            backend/package-lock.json
+            frontend/package-lock.json
 
       - name: 项目 Node 版本一致性检查
         run: npm run test:node-version
@@ -429,6 +448,7 @@ jobs:
   regression-plastic-box:
     name: 批 A 塑料盒作业流（放货 / 混批 / 还原整件）
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     services:
       mysql:
@@ -564,6 +584,7 @@ jobs:
   regression:
     name: 回归门禁（smoke + 集成）
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     services:
       mysql:
@@ -975,6 +996,7 @@ jobs:
   prelaunch-regression:
     name: 上线审计专项（独立数据库）
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -1003,6 +1025,8 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: "22"
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
       - run: npm --prefix backend ci
       - name: 迁移独立专项测试库
         run: node tests/helpers/prepareQaRoleTestDatabase.js
@@ -1011,6 +1035,7 @@ jobs:
   consistency-audit-20260926:
     name: 一致性审计修复回归（独占数据库）
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     services:
       mysql:
         image: mysql:8.0
@@ -1035,6 +1060,8 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: "22"
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
       - run: npm --prefix backend ci
       - name: 迁移独占审计测试库
         run: node tests/helpers/prepareQaRoleTestDatabase.js

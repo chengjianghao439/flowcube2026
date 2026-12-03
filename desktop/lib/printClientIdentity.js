@@ -2,7 +2,7 @@ const fs = require('fs')
 const path = require('path')
 const crypto = require('crypto')
 
-function createPrintClientIdentity({ userDataPath, safeStorage, hostname }) {
+function createPrintClientIdentity({ userDataPath, safeStorage, hostname, requireHttps = false }) {
   const identityFile = path.join(userDataPath, 'print-client-id.json')
   let clientId
   try {
@@ -12,7 +12,10 @@ function createPrintClientIdentity({ userDataPath, safeStorage, hostname }) {
   const credentials = new Map()
   const keyFor = origin => {
     const url = new URL(origin)
-    if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw new Error('打印服务器地址无效')
+    const allowedProtocols = requireHttps ? ['https:'] : ['https:', 'http:']
+    if (!allowedProtocols.includes(url.protocol) || url.username || url.password) {
+      throw new Error(requireHttps ? '正式安装包仅允许通过 HTTPS 存取打印工作站凭据' : '打印服务器地址无效')
+    }
     return url.origin
   }
   function reset() {

@@ -11,7 +11,7 @@ const vm = require('node:vm')
 
 const ROOT = path.resolve(__dirname, '..')
 
-function loadModuleInVm(relPath, stubs = {}) {
+function loadModuleInVm(relPath, stubs = {}, extraGlobals = {}) {
   const absPath = path.join(ROOT, relPath)
   const code = fs.readFileSync(absPath, 'utf8')
   const mod = { exports: {} }
@@ -24,6 +24,7 @@ function loadModuleInVm(relPath, stubs = {}) {
     {
       console, setTimeout, clearTimeout, Buffer, process, URL, URLSearchParams,
       Date, Math, JSON, Set, Map, Promise, Number, String, Array, Object, Error, RegExp, Boolean, BigInt,
+      ...extraGlobals,
     },
     { filename: absPath },
   )
@@ -304,4 +305,218 @@ test('Wave2: oplogs.findAll 空 keyword 不拼 LIKE 也不拼 %undefined%，pack
   const reportsSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/reports/reports.query.js'), 'utf8')
   assert.doesNotMatch(reportsSrc, /TIMESTAMPDIFF\(MINUTE,\s*j\.updated_at,\s*NOW\(\)\)/)
   assert.match(reportsSrc, /j\.updated_at <= DATE_SUB\(NOW\(\), INTERVAL \? MINUTE\)/)
+})
+
+test('Wave3: 桌面更新清单免费 Ed25519 离线签名、release-desktop 签发、app-update 透传与 updateCheck 验签', async (t) => {
+  const os = require('node:os')
+  const crypto = require('node:crypto')
+  const { spawnSync } = require('node:child_process')
+  const {
+    generateManifestKeyPair,
+    signManifestPayload,
+    verifyManifestSignature,
+  } = require('../desktop/lib/manifestSignature')
+
+  const { publicKey, privateKey } = generateManifestKeyPair()
+  const { publicKey: otherPublicKey } = generateManifestKeyPair()
+  const sha = 'a'.repeat(64)
+  const baseManifest = { version: '2.3.4', sha256: sha, filename: 'FlowCube-Setup-2.3.4.exe' }
+
+  const sig = signManifestPayload(baseManifest, privateKey)
+  assert.equal(sig.signatureAlg, 'ed25519')
+  assert.equal(verifyManifestSignature({ ...baseManifest, ...sig }, publicKey), true)
+  // 支持 Base64 编码 PEM（适配 GitHub Secrets 单行存储）
+  const pubB64 = Buffer.from(publicKey, 'utf8').toString('base64')
+  const privB64 = Buffer.from(privateKey, 'utf8').toString('base64')
+  const sigFromB64 = signManifestPayload(baseManifest, privB64)
+  assert.equal(verifyManifestSignature({ ...baseManifest, ...sigFromB64 }, pubB64), true)
+  // 篡改任一核心字段、换公钥或缺失签名均拒绝
+  assert.equal(verifyManifestSignature({ ...baseManifest, version: '2.3.5', ...sig }, publicKey), false)
+  assert.equal(verifyManifestSignature({ ...baseManifest, sha256: 'b'.repeat(64), ...sig }, publicKey), false)
+  assert.equal(verifyManifestSignature({ ...baseManifest, filename: 'evil.exe', ...sig }, publicKey), false)
+  assert.equal(verifyManifestSignature({ ...baseManifest, ...sig }, otherPublicKey), false)
+  assert.equal(verifyManifestSignature({ ...baseManifest }, publicKey), false)
+
+  // 端到端验证 scripts/release-desktop.js（1）私钥签发；（2）预签名参数签发（私钥不落生产机）
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'flowcube-wave3-release-'))
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
+  const downloadsRoot = path.join(tmpDir, 'downloads')
+  const exePath = path.join(tmpDir, 'FlowCube-Setup-2.3.4.exe')
+  fs.writeFileSync(exePath, Buffer.from('wave3-installer-fixture'))
+  const exeSha = crypto.createHash('sha256').update(fs.readFileSync(exePath)).digest('hex')
+  const sourceSha = '1'.repeat(40)
+
+  const run1 = spawnSync(process.execPath, [
+    path.join(ROOT, 'scripts/release-desktop.js'),
+    '2.3.4',
+    `--artifact=${exePath}`,
+    `--source-sha=${sourceSha}`,
+    `--sha256=${exeSha}`,
+  ], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      FLOWCUBE_DOWNLOADS_ROOT: downloadsRoot,
+      RELEASE_MANIFEST_ED25519_PRIVATE_KEY: privB64,
+    },
+  })
+  assert.equal(run1.status, 0, run1.stderr + run1.stdout)
+  const latest1 = JSON.parse(fs.readFileSync(path.join(downloadsRoot, 'latest.json'), 'utf8'))
+  assert.equal(latest1.signatureAlg, 'ed25519')
+  assert.equal(verifyManifestSignature({
+    version: latest1.version,
+    sha256: latest1.sha256,
+    filename: 'FlowCube-Setup-2.3.4.exe',
+    signature: latest1.signature,
+    signatureAlg: latest1.signatureAlg,
+  }, publicKey), true)
+
+  // 预签名模式（不传私钥给生产容器）
+  const downloadsRoot2 = path.join(tmpDir, 'downloads2')
+  const preSig = signManifestPayload({ version: '2.3.4', sha256: exeSha, filename: 'FlowCube-Setup-2.3.4.exe' }, privateKey)
+  const run2 = spawnSync(process.execPath, [
+    path.join(ROOT, 'scripts/release-desktop.js'),
+    '2.3.4',
+    `--artifact=${exePath}`,
+    `--source-sha=${sourceSha}`,
+    `--sha256=${exeSha}`,
+    `--signature=${preSig.signature}`,
+    '--signature-alg=ed25519',
+  ], {
+    encoding: 'utf8',
+    env: { ...process.env, FLOWCUBE_DOWNLOADS_ROOT: downloadsRoot2, RELEASE_MANIFEST_ED25519_PRIVATE_KEY: '' },
+  })
+  assert.equal(run2.status, 0, run2.stderr + run2.stdout)
+  const latest2 = JSON.parse(fs.readFileSync(path.join(downloadsRoot2, 'latest.json'), 'utf8'))
+  assert.equal(latest2.signature, preSig.signature)
+  assert.equal(latest2.signatureAlg, 'ed25519')
+
+  // 验证后端 app-update.service.js 原样透传 signature 与 signatureAlg
+  const appUpdateSvc = loadModuleInVm('backend/src/modules/app-update/app-update.service.js', {
+    '../../config/env': {
+      env: {
+        APP_UPDATE_USE_GITHUB_DIRECT_URL: false,
+        APP_UPDATE_DOWNLOADS_DIR: downloadsRoot,
+        APP_UPDATE_MANIFEST_PATH: path.join(downloadsRoot, 'latest.json'),
+        APP_PUBLIC_URL: 'https://erp.example.test',
+        GITHUB_OWNER: 'o',
+        GITHUB_REPO: 'r',
+      },
+    },
+  })
+  const served = await appUpdateSvc.getLatestVersion({ get: () => '' })
+  assert.equal(served.signature, latest1.signature)
+  assert.equal(served.signatureAlg, 'ed25519')
+
+  // 验证 desktop/lib/updateCheck.js：存在内置公钥时严格拦截无签名/篡改清单，合法签名放行
+  const resDir = path.join(tmpDir, 'resources')
+  fs.mkdirSync(path.join(resDir, 'renderer'), { recursive: true })
+  fs.writeFileSync(path.join(resDir, 'renderer', 'update-manifest-pubkey.pem'), publicKey, 'utf8')
+  let nextManifest = {
+    version: '2.3.4',
+    sha256: exeSha,
+    filename: 'FlowCube-Setup-2.3.4.exe',
+    url: 'https://erp.example.test/versions/v2.3.4/FlowCube-Setup-2.3.4.exe',
+    signature: latest1.signature,
+    signatureAlg: latest1.signatureAlg,
+  }
+  const updateMod = loadModuleInVm('desktop/lib/updateCheck.js', {
+    electron: {
+      net: {
+        fetch: async () => Response.json({ success: true, data: nextManifest }),
+      },
+    },
+    semver: {
+      valid: v => (/^\d+\.\d+\.\d+$/.test(String(v || '')) ? String(v) : null),
+      gt: (a, b) => String(a) !== String(b),
+    },
+  }, {
+    process: { env: {}, resourcesPath: resDir, platform: 'win32', on() {} },
+    AbortSignal,
+  })
+  const okManifest = await updateMod.fetchUpdateManifest('https://erp.example.test')
+  assert.equal(okManifest.version, '2.3.4')
+
+  nextManifest = { ...nextManifest, sha256: 'f'.repeat(64) }
+  await assert.rejects(
+    updateMod.fetchUpdateManifest('https://erp.example.test'),
+    /更新清单离线签名校验失败/,
+  )
+  nextManifest = { version: '2.3.4', sha256: exeSha, filename: 'FlowCube-Setup-2.3.4.exe', url: 'https://erp.example.test/versions/v2.3.4/FlowCube-Setup-2.3.4.exe' }
+  await assert.rejects(
+    updateMod.fetchUpdateManifest('https://erp.example.test'),
+    /更新清单离线签名校验失败/,
+  )
+})
+
+test('Wave3: 正式包打印凭据强制 HTTPS，show-message-box 严格校验白名单与边界', () => {
+  const os = require('node:os')
+  const crypto = require('node:crypto')
+  const { createPrintClientIdentity } = require('../desktop/lib/printClientIdentity')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flowcube-wave3-print-id-'))
+  try {
+    const id = createPrintClientIdentity({
+      userDataPath: dir,
+      safeStorage: { isEncryptionAvailable: () => false },
+      hostname: 'test-host',
+      requireHttps: true,
+    })
+    const cred = crypto.randomBytes(32).toString('hex')
+    assert.throws(() => id.setCredential('http://plain.example.test', cred), /HTTPS/)
+    assert.throws(() => id.getCredential('http://plain.example.test'), /HTTPS/)
+    assert.deepEqual(id.setCredential('https://secure.example.test', cred), { persisted: false })
+    assert.equal(id.getCredential('https://secure.example.test'), cred)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+
+  const mainSrc = fs.readFileSync(path.join(ROOT, 'desktop/main.js'), 'utf8')
+  assert.match(mainSrc, /requireHttps:\s*Boolean\(app\.isPackaged\)/)
+  assert.match(mainSrc, /ALLOWED_MESSAGE_BOX_TYPES\s*=\s*new Set\(/)
+  assert.match(mainSrc, /\.slice\(0,\s*6\)/)
+  assert.match(mainSrc, /clampButtonIndex/)
+})
+
+test('Wave3: CI 超时与 npm 缓存、桌面去重构建、低 IO 备份恢复、Caddy zstd 与 .gitignore 守卫', () => {
+  const testWf = fs.readFileSync(path.join(ROOT, '.github/workflows/test.yml'), 'utf8')
+  for (const job of ['static:', 'regression-plastic-box:', 'regression:', 'prelaunch-regression:', 'consistency-audit-20260926:']) {
+    const idx = testWf.indexOf(`\n  ${job}`)
+    assert.ok(idx >= 0, `test.yml 缺少作业 ${job}`)
+    const snippet = testWf.slice(idx, idx + 400)
+    assert.match(snippet, /timeout-minutes:\s*\d+/, `test.yml 作业 ${job} 缺少 timeout-minutes`)
+  }
+  const setupNodeBlocks = testWf.split('uses: actions/setup-node@').slice(1)
+  const cachedBlocks = setupNodeBlocks.filter(block => /cache:\s*npm/.test(block.slice(0, 320)))
+  assert.ok(cachedBlocks.length >= 14, `期望 test.yml 至少 14 处 setup-node 开启 npm 缓存，实际 ${cachedBlocks.length}`)
+  for (const block of setupNodeBlocks) {
+    const untilNextJob = block.split(/\n  [a-z0-9_-]+:\n/i)[0]
+    if (/\bnpm\s+(--prefix\s+\S+\s+)?ci\b/.test(untilNextJob)) {
+      assert.match(block.slice(0, 320), /cache:\s*npm/, 'test.yml 中运行 npm ci 的作业必须开启 cache: npm')
+    }
+  }
+
+  const desktopWf = fs.readFileSync(path.join(ROOT, '.github/workflows/build-desktop.yml'), 'utf8')
+  assert.doesNotMatch(desktopWf, /DEBUG —/, 'build-desktop.yml 不应保留调试步骤')
+  assert.match(desktopWf, /FLOWCUBE_SKIP_RENDERER_BUILD:\s*'1'/)
+
+  const opsCommon = fs.readFileSync(path.join(ROOT, 'scripts/lib/ops-common.sh'), 'utf8')
+  assert.match(opsCommon, /run_low_io\(\)/)
+  assert.match(opsCommon, /ionice -c3 nice -n19/)
+
+  const backupSh = fs.readFileSync(path.join(ROOT, 'scripts/backup-db.sh'), 'utf8')
+  assert.match(backupSh, /run_low_io gzip/)
+
+  const restoreSh = fs.readFileSync(path.join(ROOT, 'scripts/restore-check.sh'), 'utf8')
+  assert.doesNotMatch(restoreSh, /-prestore_check_pw/, 'restore-check.sh 不应在命令行参数暴露密码')
+  assert.match(restoreSh, /MYSQL_PWD=restore_check_pw/)
+  assert.match(restoreSh, /--innodb-buffer-pool-size=128M/)
+  assert.match(restoreSh, /mysql:8\.0@sha256:/)
+  assert.match(restoreSh, /run_low_io gunzip/)
+
+  const caddyfile = fs.readFileSync(path.join(ROOT, 'docker/Caddyfile'), 'utf8')
+  assert.doesNotMatch(caddyfile, /encode gzip\b/)
+  assert.match(caddyfile, /encode zstd gzip/)
+
+  const gitignore = fs.readFileSync(path.join(ROOT, '.gitignore'), 'utf8')
+  assert.match(gitignore, /^output\/$/m)
 })
