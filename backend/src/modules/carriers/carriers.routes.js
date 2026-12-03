@@ -7,16 +7,22 @@ const { validateBody } = require('../../utils/route')
 
 const router = Router()
 
-const phoneRule = z.string().max(11).regex(/^1\d{10}$/, '请输入正确的手机号').optional().or(z.literal(''))
+const phoneRule = z
+  .string()
+  .trim()
+  .max(20, '联系电话最多 20 个字符')
+  .regex(/^(?:1\d{10}|(?:0\d{2,3}-?)?\d{7,8}|(?:400|800)-?\d{3}-?\d{4}|9[56]\d{3,6})$/, '请输入正确的手机号、座机或 400/95 客服热线')
+  .optional()
+  .or(z.literal(''))
 
 const optStr = max => z.string().max(max).optional().or(z.literal(''))
 
 const createSchema = z.object({
   code:    z.string().min(1,'编码不能为空').max(30).optional(),
-  name:    z.string().min(1,'名称不能为空').max(10,'承运商名称最多 10 个字符'),
-  contact: z.string().max(5,'联系人最多 5 个字符').optional(),
+  name:    z.string().min(1,'名称不能为空').max(50,'承运商名称最多 50 个字符'),
+  contact: z.string().max(20,'联系人最多 20 个字符').optional(),
   phone:   phoneRule,
-  remark:  z.string().max(30,'备注最多 30 个字符').optional(),
+  remark:  z.string().max(200,'备注最多 200 个字符').optional(),
   // 电子面单平台对接（文档 06）——全部非敏感项。密钥不经此接口。
   platformCode:    optStr(30),
   platformCarrier: optStr(30),
@@ -41,7 +47,7 @@ const bindingSchema = z.union([z.object({ action: z.enum(['pause', 'unbind']), r
   revision: z.string().regex(/^[a-f0-9]{64}$/),
 }).strict()])
 const newAccountSchema = z.object({
-  name: z.string().trim().min(1).max(10, '账号名称最多10个字符'),
+  name: z.string().trim().min(1).max(50, '账号名称最多 50 个字符'),
   platformCode: z.enum(['sf', 'deppon']),
   monthlyAccount: z.string().trim().min(1).max(32).regex(/^[A-Za-z0-9_-]+$/, '请填写月结账号'),
 }).strict()

@@ -172,28 +172,29 @@ function startScheduler() {
     await pool.query(
       'DELETE FROM pda_device_sessions WHERE (expires_at < NOW() OR revoked_at IS NOT NULL) AND COALESCE(revoked_at, expires_at) < DATE_SUB(NOW(), INTERVAL 30 DAY) LIMIT 1000',
     )
-  }, num('PDA_SESSION_CLEAN_INTERVAL_MS', 24 * 60 * 60 * 1000))
+  }, num('PDA_SESSION_CLEAN_INTERVAL_MS', 24 * 60 * 60 * 1000), { initialDelayMs: 180_000, immediate: true })
 
   // refresh token 会话清理（迁移 221，一次性轮换配套）：作废/过期的 jti 记录不再需要，
   // 只保留「已作废且 7 天前」或「已过期且 7 天前」的，避免表随登录次数无界增长。
-  // 保留 7 天兜底期：重放攻击的审计与排查需要近期作废记录（refresh 有效期 30 天）。
+  // 保留 7 天兜底期：以实际失效时间 COALESCE(revoked_at, expires_at) 起算，避免刚登出/刚过期的长生命周期令牌被立即清理。
   startWorker('refresh-session-cleanup', async () => {
     for (let batch = 0; batch < 4; batch++) {
       const [res] = await pool.query(
-        'DELETE FROM refresh_token_sessions WHERE (revoked_at IS NOT NULL OR expires_at < NOW()) AND created_at < DATE_SUB(NOW(), INTERVAL 7 DAY) LIMIT 500',
+        'DELETE FROM refresh_token_sessions WHERE (revoked_at IS NOT NULL OR expires_at < NOW()) AND COALESCE(revoked_at, expires_at) < DATE_SUB(NOW(), INTERVAL 7 DAY) LIMIT 500',
       )
       if ((res?.affectedRows ?? 0) < 500) break
     }
     await cleanupSessionFamilies()
-  }, num('REFRESH_SESSION_CLEAN_INTERVAL_MS', 24 * 60 * 60 * 1000))
+  }, num('REFRESH_SESSION_CLEAN_INTERVAL_MS', 24 * 60 * 60 * 1000), { initialDelayMs: 210_000, immediate: true })
 
   // PDA 现场错误扫码/撤销流水清理（2026-08-30 审计）：两表（迁移 293 建表，含 created_at 索引）无 TTL 会随 PDA 作业无界增长。
-  // 保留 180 天（与 scan_logs 一致），异常查询只查短期窗口。
+  // 默认保留 180 天（与 scan_logs 一致），支持 PDA_ANOMALY_LOG_TTL_DAYS 配置。
   startWorker('pda-anomaly-log-cleanup', async () => {
+    const ttlDays = num('PDA_ANOMALY_LOG_TTL_DAYS', 180)
     for (const t of ['pda_error_logs', 'pda_undo_logs']) {
-      await cleanupRetentionRows(limit => pool.query(`DELETE FROM \`${t}\` WHERE created_at < DATE_SUB(NOW(), INTERVAL 180 DAY) ORDER BY created_at LIMIT ?`, [limit]))
+      await cleanupRetentionRows(limit => pool.query(`DELETE FROM \`${t}\` WHERE created_at < DATE_SUB(NOW(), INTERVAL ? DAY) ORDER BY created_at LIMIT ?`, [ttlDays, limit]))
     }
-  }, num('PDA_ANOMALY_LOG_CLEAN_INTERVAL_MS', 24 * 60 * 60 * 1000))
+  }, num('PDA_ANOMALY_LOG_CLEAN_INTERVAL_MS', 24 * 60 * 60 * 1000), { initialDelayMs: 240_000, immediate: true })
 
   // 小满 2.0 审计日志与过期提案/已软删会话低 IO 留存清理（迁移 310）：
   // 遵循生产云盘低 IO 约束，全部小批轮转，避免单次大删除阻塞业务写入。
@@ -255,17 +256,25 @@ function startScheduler() {
 
   // 库存缓存漂移巡检（2026-08-25）：缓存(投影)与容器(事实源)失联时,业务判断会静默出错。
   // 每 30 分钟跑一次 findStockDrift,发现漂移推钉钉,人工经成本对账页「修复缓存」或 resync 处理。
-  // 与 dingtalk-alert 复用同一 webhook;去重:同一天只推一次,避免每轮扫描都刷屏。
+  // 与 dingtalk-alert 复用同一 webhook;去重:按「业务日 + 漂移集合指纹」去重，新增/变化漂移当天仍及时通知。
   // 注意:巡检只报警不自动修——漂移是「机制失效」信号,自动改可能掩盖根因。
-  let lastDriftAlertDate = ''
+  let lastDriftAlertKey = ''
   startWorker('stock-drift-check', async () => {
     if (!String(process.env.DINGTALK_ALERT_WEBHOOK || '').trim()) return
     const today = beijingTodayYmd()
-    if (lastDriftAlertDate === today) return
     const { findStockDrift } = require('./modules/inventory/inventory.service')
     const { list } = await findStockDrift({})
     const drifted = list.filter(r => r.drifted)
-    if (!drifted.length) return
+    if (!drifted.length) {
+      lastDriftAlertKey = ''
+      return
+    }
+    const fingerprint = drifted
+      .map(r => `${r.productId}:${r.warehouseId}:${r.diffQty}`)
+      .sort()
+      .join(',')
+    const alertKey = `${today}|${fingerprint}`
+    if (lastDriftAlertKey === alertKey) return
     const totalDiffValue = Math.round(drifted.reduce((s, r) => s + r.diffValue, 0) * 100) / 100
     const top = drifted.slice(0, 5).map(r => `- ${r.productName}（仓 ${r.warehouseId}）缓存 ${r.cacheQty} / 容器 ${r.containerQty}，差 ${r.diffQty}`)
     const ok = await sendDingtalkAlert(
@@ -273,7 +282,7 @@ function startScheduler() {
       `### 发现 ${drifted.length} 项缓存漂移,总价值差 ¥${totalDiffValue.toLocaleString('zh-CN')}\n\n${top.join('\n')}${drifted.length > 5 ? `\n- …共 ${drifted.length} 项` : ''}\n\n> 请在「报表 → 库存分析 → 成本对账」查看明细并点击「修复缓存」。`,
     )
     if (ok) {
-      lastDriftAlertDate = today
+      lastDriftAlertKey = alertKey
       logger.warn(`[scheduler] 库存缓存漂移告警已推送：${drifted.length} 项`, { top }, 'Scheduler')
     }
   }, num('STOCK_DRIFT_CHECK_INTERVAL_MS', 30 * 60 * 1000))

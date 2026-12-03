@@ -787,3 +787,80 @@ test('Round2-PR1: Excel 公式注入防护与时间规范化、导出零 Date.sl
     assert.match(src, /requestBody:/, `${rel} 应持久化 requestBody`)
   }
 })
+
+test('Round2-PR2: 调度清理/物流游标/退货上架留痕/权限与通知隔离/知识库切块/12页导出筛选透传守卫', async () => {
+  // 1) 知识库解析器：纯标题回退单块 + CSV 分批合并避免每行一块爆炸
+  const kbParser = require('../backend/src/modules/knowledge/knowledge.parser')
+  const headingOnly = kbParser.chunkMarkdownText('# 仅有一行标题', '默认')
+  assert.equal(headingOnly.length, 1)
+  assert.match(headingOnly[0].content, /仅有一行标题/)
+  const csvRows = ['名称,说明', ...Array.from({ length: 40 }, (_, i) => `商品${i},短说明${i}`)].join('\n')
+  const parsedCsv = await kbParser.parseUploadedFile('batch.csv', Buffer.from(csvRows, 'utf8'))
+  assert.ok(parsedCsv.chunks.length >= 1 && parsedCsv.chunks.length < 15, 'CSV 应按字符窗口分批合并分块')
+
+  // 2) 站内通知权限隔离：无 payment.view 的仓管账号绝不查询 payment_records 且不返回财务计数
+  const notifSqls = []
+  const notifSvc = loadModuleInVm('backend/src/modules/notifications/notifications.service.js', {
+    '../../config/db': {
+      pool: {
+        async query(sql) {
+          notifSqls.push(sql)
+          const alias = sql.match(/COUNT\(\*\) AS (\w+)/)?.[1]
+          return alias ? [[{ [alias]: 0 }]] : [[]]
+        },
+      },
+    },
+    '../../utils/inboundThresholds': { getInboundClosureThresholds: async () => ({ printTimeoutMinutes: 10, putawayTimeoutHours: 24 }) },
+    '../../engine/containerEngine': { CONTAINER_STATUS: { PENDING_PUTAWAY: 4 } },
+  })
+  const whNotif = await notifSvc.buildNotifications([1], null, { roleId: 3, permissions: ['inventory.view', 'inbound.task.view'] })
+  assert.equal(whNotif.counts.unpaidPayable, 0)
+  assert.equal(whNotif.counts.overdueReceivable, 0)
+  assert.ok(notifSqls.every(s => !s.includes('payment_records')), '无 payment.view 权限不应查询 payment_records')
+
+  // 3) 调度与物流游标守卫
+  const schedSrc = fs.readFileSync(path.join(ROOT, 'backend/src/scheduler.js'), 'utf8')
+  assert.match(schedSrc, /COALESCE\(revoked_at,\s*expires_at\)\s*<\s*DATE_SUB\(NOW\(\),\s*INTERVAL 7 DAY\)/)
+  assert.match(schedSrc, /PDA_ANOMALY_LOG_TTL_DAYS/)
+  assert.match(schedSrc, /lastDriftAlertKey/)
+  const logWorkerSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/logistics/logistics.worker.js'), 'utf8')
+  assert.match(logWorkerSrc, /lastTrackCursorId/)
+  assert.match(logWorkerSrc, /INTERVAL 90 DAY/)
+
+  // 4) 供应链长尾：退货上架写流水、退货取消废打印、改单减量含未封箱、波次只读详情与校验
+  const rtSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/return-tasks/return-tasks.service.js'), 'utf8')
+  assert.match(rtSrc, /writeInventoryLog/)
+  assert.match(rtSrc, /voidPendingPrintJobsForContainers/)
+  assert.match(rtSrc, /Number\(row\.status\) !== RT_STATUS\.PENDING_RECEIVE/)
+  const adjSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/warehouse-tasks/warehouse-tasks.adjust.js'), 'utf8')
+  assert.match(adjSrc, /p\.status IN \(1, 2\)/)
+  assert.match(adjSrc, /ADJUST_PACKED_SHORTFALL/)
+  const waveSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/picking-waves/picking-waves.service.js'), 'utf8')
+  assert.match(waveSrc, /PICKING_WAVE_MEMBER_PROGRESSED/)
+  assert.match(waveSrc, /INSERT INTO picking_wave_tasks[\s\S]*VALUES \?/)
+  assert.match(waveSrc, /INSERT INTO picking_wave_items[\s\S]*VALUES \?/)
+
+  // 5) 权限分组：PRINT_CLIENT_CONSUME 可分配、ROLE_ASSIGN 不出现在普通角色可分配分组
+  const permSrc = fs.readFileSync(path.join(ROOT, 'frontend/src/lib/permission-codes.ts'), 'utf8')
+  const groupsBlock = permSrc.slice(permSrc.indexOf('export const PERMISSION_GROUPS'))
+  assert.match(groupsBlock, /PERMISSIONS\.PRINT_CLIENT_CONSUME/)
+  assert.doesNotMatch(groupsBlock, /PERMISSIONS\.ROLE_ASSIGN/)
+
+  // 6) 12 个前端列表页导出按钮均携带当前筛选参数对象（不再裸调无参 downloadExport）
+  for (const [rel, endpoint] of [
+    ['frontend/src/pages/disposal/index.tsx', '/export/disposals'],
+    ['frontend/src/pages/stockcheck/abc.tsx', '/export/abc'],
+    ['frontend/src/pages/racks/index.tsx', '/export/racks'],
+    ['frontend/src/pages/credit-overrides/index.tsx', '/export/credit-overrides'],
+    ['frontend/src/pages/plastic-boxes/index.tsx', '/export/plastic-boxes'],
+    ['frontend/src/pages/sorting-bins/index.tsx', '/export/sorting-bins'],
+    ['frontend/src/pages/accounting/tax/index.tsx', '/export/tax-adjustments'],
+    ['frontend/src/pages/customers/index.tsx', '/export/customers'],
+    ['frontend/src/pages/suppliers/index.tsx', '/export/suppliers'],
+    ['frontend/src/pages/carriers/index.tsx', '/export/carriers'],
+    ['frontend/src/pages/finance/accounts/index.tsx', '/export/finance-accounts'],
+  ]) {
+    const src = fs.readFileSync(path.join(ROOT, rel), 'utf8')
+    assert.doesNotMatch(src, new RegExp(`downloadExport\\('${endpoint.replace(/\//g, '\\/')}'\\)`), `${rel} 导出应透传当前筛选参数`)
+  }
+})

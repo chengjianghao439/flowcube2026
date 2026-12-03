@@ -43,9 +43,12 @@ async function readSheetRows(fileBuffer, options) {
 }
 
 async function parseProductImportRows(fileBuffer) {
-  const rows = await readSheetRows(fileBuffer, { entity: 'products' })
+  const rows = await readSheetRows(fileBuffer, { entity: 'products', preserveRowNumbers: true })
   if (rows.length < 2) throw new AppError('文件无数据行', 400)
-  return rows.slice(1).filter((row) => row[0] || row[1])
+  return rows
+    .slice(1)
+    .map((row, index) => ({ row, rowNumber: index + 2 }))
+    .filter(({ row }) => row.some((v) => String(v ?? '').trim() !== ''))
 }
 
 async function parseStockImportRows(fileBuffer) {
@@ -132,21 +135,21 @@ async function importProducts({ fileBuffer }) {
     return s ? s.slice(0, max) : null
   }
 
-  const hasCategoryInput = dataRows.some((r) => String(r[10] || '').trim())
-  const hasSupplierInput = dataRows.some((r) => String(r[11] || '').trim())
+  const hasCategoryInput = dataRows.some(({ row }) => String(row[10] || '').trim())
+  const hasSupplierInput = dataRows.some(({ row }) => String(row[11] || '').trim())
   const [categoryMap, supplierMap] = await Promise.all([
     hasCategoryInput ? loadImportCategoryMap() : Promise.resolve(null),
     hasSupplierInput ? loadImportSupplierMap() : Promise.resolve(null),
   ])
 
-  for (let index = 0; index < dataRows.length; index += 1) {
+  for (const { row, rowNumber } of dataRows) {
     const [
       name, unit, spec, color, articleNumber, costPrice,
       salePriceA, salePriceB, salePriceC, salePriceD,
       categoryName, supplierName, barcode,
-    ] = dataRows[index]
+    ] = row
     if (!name || !unit || !spec || !color) {
-      errors.push(`第${index + 2}行：名称、单位、型号、颜色、进价为必填`)
+      errors.push(`第${rowNumber}行：名称、单位、型号、颜色、进价为必填`)
       continue
     }
 
@@ -230,7 +233,7 @@ async function importProducts({ fileBuffer }) {
       if (conn) {
         try { await conn.rollback() } catch { /* ignore rollback error */ }
       }
-      errors.push(`第${index + 2}行：${error instanceof AppError ? error.message : '导入失败（数据格式或约束不符）'}`)
+      errors.push(`第${rowNumber}行：${error instanceof AppError ? error.message : '导入失败（数据格式或约束不符）'}`)
     } finally {
       if (conn) conn.release()
     }
@@ -432,59 +435,86 @@ async function importCustomers({ fileBuffer }) {
   const errors = []
   for (const { row, rowNumber } of dataRows) {
     const [code, name, contact, phone, settlementType, creditLimit, address] = row
+    let conn = null
     try {
       const profile = normalizePartyProfile({ name: String(name ?? ''), contact: String(contact ?? ''), phone: String(phone ?? ''), address: String(address ?? '') }, '客户')
       const normalizedName = profile.name
       const settle = parseImportedSettlementType(settlementType)
+      const terms = normalizeTermsDays(settle, null)
+      let limit = null
+      if (creditLimit !== '' && creditLimit !== null && creditLimit !== undefined) {
+        const parsedLimit = Number(creditLimit)
+        if (!Number.isFinite(parsedLimit) || parsedLimit < 0) {
+          throw new AppError('授信额度必须为非负数字', 400)
+        }
+        limit = parsedLimit
+      }
+
+      conn = await pool.getConnection()
+      await conn.beginTransaction()
       // 名称唯一（与 customers.service.ensureCustomerNameUnique 同口径）
-      const [dup] = await pool.query(
+      const [dup] = await conn.query(
         'SELECT id FROM sale_customers WHERE name=? AND deleted_at IS NULL LIMIT 1',
         [normalizedName],
       )
       if (dup[0]) {
+        await conn.rollback()
         errors.push(`第${rowNumber}行：客户名称"${normalizedName}"已存在`)
         continue
       }
 
-      // 编码：留空自动生成，填写则查重后使用
-      let finalCode = String(code ?? '').trim()
-      if (!finalCode) {
-        finalCode = await generateMasterCode(pool, 'CUS', 'sale_customers')
-      } else {
-        const [codeDup] = await pool.query(
+      const explicitCode = String(code ?? '').trim()
+      if (explicitCode) {
+        const [codeDup] = await conn.query(
           'SELECT id FROM sale_customers WHERE code=? AND deleted_at IS NULL LIMIT 1',
-          [finalCode],
+          [explicitCode],
         )
         if (codeDup[0]) {
-          errors.push(`第${rowNumber}行：客户编码"${finalCode}"已存在`)
+          await conn.rollback()
+          errors.push(`第${rowNumber}行：客户编码"${explicitCode}"已存在`)
           continue
         }
       }
 
-      const terms = normalizeTermsDays(settle, null)
-      const limit = creditLimit === '' || creditLimit === null || creditLimit === undefined
-        ? null
-        : Math.max(0, Number(creditLimit))
-
-      await pool.query(
-        `INSERT INTO sale_customers
-           (code,name,contact,phone,price_level,settlement_type,payment_terms_days,credit_limit,address)
-         VALUES (?,?,?,?,?,?,?,?,?)`,
-        [
-          finalCode,
-          normalizedName,
-          profile.contact || null,
-          profile.phone || null,
-          'A',
-          settle,
-          terms,
-          limit,
-          profile.address || null,
-        ],
-      )
+      let inserted = false
+      for (let attempt = 0; attempt < 2 && !inserted; attempt += 1) {
+        const finalCode = explicitCode || await generateMasterCode(conn, 'CUS', 'sale_customers')
+        try {
+          await conn.query(
+            `INSERT INTO sale_customers
+               (code,name,contact,phone,price_level,settlement_type,payment_terms_days,credit_limit,address)
+             VALUES (?,?,?,?,?,?,?,?,?)`,
+            [
+              finalCode,
+              normalizedName,
+              profile.contact || null,
+              profile.phone || null,
+              'A',
+              settle,
+              terms,
+              limit,
+              profile.address || null,
+            ],
+          )
+          inserted = true
+        } catch (e) {
+          if (e.code !== 'ER_DUP_ENTRY' || explicitCode || attempt > 0) {
+            if (e.code === 'ER_DUP_ENTRY' && explicitCode) {
+              throw new AppError(`客户编码"${explicitCode}"已存在`, 409)
+            }
+            throw e
+          }
+        }
+      }
+      await conn.commit()
       success += 1
     } catch (error) {
+      if (conn) {
+        try { await conn.rollback() } catch { /* ignore rollback error */ }
+      }
       errors.push(`第${rowNumber}行：${error instanceof AppError ? error.message : '导入失败（数据格式或约束不符）'}`)
+    } finally {
+      if (conn) conn.release()
     }
   }
 
@@ -525,59 +555,86 @@ async function importSuppliers({ fileBuffer }) {
   const errors = []
   for (const { row, rowNumber } of dataRows) {
     const [code, name, contact, phone, settlementType, paymentTermsDays, leadTimeDays, address] = row
+    let conn = null
     try {
       const profile = normalizePartyProfile({ name: String(name ?? ''), contact: String(contact ?? ''), phone: String(phone ?? ''), address: String(address ?? '') }, '供应商')
       const normalizedName = profile.name
       const settle = parseImportedSettlementType(settlementType)
+      const terms = normalizeTermsDays(settle, paymentTermsDays)
+      let leadTime = 0
+      if (leadTimeDays !== '' && leadTimeDays !== null && leadTimeDays !== undefined) {
+        const parsedLead = Number(leadTimeDays)
+        if (!Number.isFinite(parsedLead) || parsedLead < 0 || !Number.isInteger(parsedLead)) {
+          throw new AppError('采购提前期必须为非负整数', 400)
+        }
+        leadTime = parsedLead
+      }
+
+      conn = await pool.getConnection()
+      await conn.beginTransaction()
       // 名称唯一（与 suppliers.service.ensureSupplierNameUnique 同口径）
-      const [dup] = await pool.query(
+      const [dup] = await conn.query(
         'SELECT id FROM supply_suppliers WHERE name=? AND deleted_at IS NULL LIMIT 1',
         [normalizedName],
       )
       if (dup[0]) {
+        await conn.rollback()
         errors.push(`第${rowNumber}行：供应商名称"${normalizedName}"已存在`)
         continue
       }
 
-      // 编码：留空自动生成，填写则查重后使用（前缀必须与 create 一致，用 'SUP'）
-      let finalCode = String(code ?? '').trim()
-      if (!finalCode) {
-        finalCode = await generateMasterCode(pool, 'SUP', 'supply_suppliers')
-      } else {
-        const [codeDup] = await pool.query(
+      const explicitCode = String(code ?? '').trim()
+      if (explicitCode) {
+        const [codeDup] = await conn.query(
           'SELECT id FROM supply_suppliers WHERE code=? AND deleted_at IS NULL LIMIT 1',
-          [finalCode],
+          [explicitCode],
         )
         if (codeDup[0]) {
-          errors.push(`第${rowNumber}行：供应商编码"${finalCode}"已存在`)
+          await conn.rollback()
+          errors.push(`第${rowNumber}行：供应商编码"${explicitCode}"已存在`)
           continue
         }
       }
 
-      const terms = normalizeTermsDays(settle, paymentTermsDays)
-      const leadTime = leadTimeDays === '' || leadTimeDays == null || leadTimeDays === undefined
-        ? 0
-        : Math.max(0, Number(leadTimeDays))
-
-      await pool.query(
-        `INSERT INTO supply_suppliers
-           (code,name,contact,phone,email,address,settlement_type,payment_terms_days,lead_time_days,is_active)
-         VALUES (?,?,?,?,?,?,?,?,?,1)`,
-        [
-          finalCode,
-          normalizedName,
-          profile.contact || null,
-          profile.phone || null,
-          null, // email 不在模板里
-          profile.address || null,
-          settle,
-          terms,
-          leadTime,
-        ],
-      )
+      let inserted = false
+      for (let attempt = 0; attempt < 2 && !inserted; attempt += 1) {
+        const finalCode = explicitCode || await generateMasterCode(conn, 'SUP', 'supply_suppliers')
+        try {
+          await conn.query(
+            `INSERT INTO supply_suppliers
+               (code,name,contact,phone,email,address,settlement_type,payment_terms_days,lead_time_days,is_active)
+             VALUES (?,?,?,?,?,?,?,?,?,1)`,
+            [
+              finalCode,
+              normalizedName,
+              profile.contact || null,
+              profile.phone || null,
+              null, // email 不在模板里
+              profile.address || null,
+              settle,
+              terms,
+              leadTime,
+            ],
+          )
+          inserted = true
+        } catch (e) {
+          if (e.code !== 'ER_DUP_ENTRY' || explicitCode || attempt > 0) {
+            if (e.code === 'ER_DUP_ENTRY' && explicitCode) {
+              throw new AppError(`供应商编码"${explicitCode}"已存在`, 409)
+            }
+            throw e
+          }
+        }
+      }
+      await conn.commit()
       success += 1
     } catch (error) {
+      if (conn) {
+        try { await conn.rollback() } catch { /* ignore rollback error */ }
+      }
       errors.push(`第${rowNumber}行：${error instanceof AppError ? error.message : '导入失败（数据格式或约束不符）'}`)
+    } finally {
+      if (conn) conn.release()
     }
   }
 

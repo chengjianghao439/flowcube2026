@@ -122,7 +122,9 @@ export default function SuppliersPage() {
       createLabel="新增供应商"
       headerActions={
         <>
-          <Button variant="outline" onClick={() => downloadExport('/export/suppliers').catch(e => toast.error((e as Error).message))}>导出 Excel</Button>
+          <Button variant="outline" onClick={() => downloadExport('/export/suppliers', {
+            ...(keyword ? { keyword } : {}),
+          }).catch(e => toast.error((e as Error).message))}>导出 Excel</Button>
           {can(PERMISSIONS.SUPPLIER_CREATE) && <Button variant="outline" onClick={() => setImportOpen(v => !v)}>批量导入</Button>}
           <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
         </>

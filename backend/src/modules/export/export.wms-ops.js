@@ -198,8 +198,8 @@ async function getOplogsExportPayload(query = {}) {
 }
 
 /** 承运商 */
-async function getCarriersExportPayload() {
-  const { list } = await collectExportRows(carriersService.findAll, {})
+async function getCarriersExportPayload(query = {}) {
+  const { list } = await collectExportRows(carriersService.findAll, { keyword: query.keyword || '' })
   const rows = list.map(c => ({
     code: c.code,
     name: c.name,

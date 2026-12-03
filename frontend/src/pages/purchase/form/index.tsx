@@ -676,15 +676,27 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
                 审批通过
               </Button>
             )}
-            {canConfirm && (
-              <Button disabled={isPending}
-                onClick={() => ask('提交采购单', '提交后采购单将进入待收货阶段，后续由收货入库单承接到货。', 'default', () => {
-                  setConfirmState(s => ({ ...s, open: false }))
-                  confirmMutate.mutate(order.id)
-                })}>
-                提交
-              </Button>
-            )}
+            {canConfirm && (() => {
+              const zeroPriceCount = (order.items ?? []).filter(i => Number(i.unitPrice) <= 0).length
+              const confirmDesc = zeroPriceCount > 0
+                ? `注意：本单有 ${zeroPriceCount} 条商品单价为 0（合计 ${money(order.totalAmount)}）。提交后将按当前金额进入审批/待收货流程，请核对是否漏填采购单价。`
+                : '提交后采购单将进入待收货阶段，后续由收货入库单承接到货。'
+              return (
+                <Button disabled={isPending}
+                  onClick={() => ask(
+                    zeroPriceCount > 0 ? '确认提交含 0 元单价的采购单？' : '提交采购单',
+                    confirmDesc,
+                    zeroPriceCount > 0 ? 'destructive' : 'default',
+                    () => {
+                      setConfirmState(s => ({ ...s, open: false }))
+                      confirmMutate.mutate(order.id)
+                    },
+                    zeroPriceCount > 0 ? '仍要提交' : undefined,
+                  )}>
+                  提交
+                </Button>
+              )
+            })()}
           </>
         }
       />

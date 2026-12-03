@@ -174,7 +174,11 @@ export default function RacksPage() {
         canSubmit={(editing) => !!form.code && (!!editing || !!form.warehouseId)}
         headerActions={
           <>
-            <Button variant="outline" onClick={() => downloadExport('/export/racks').catch(e => toast.error((e as Error).message))}>导出 Excel</Button>
+            <Button variant="outline" onClick={() => downloadExport('/export/racks', {
+              ...(keyword ? { keyword } : {}),
+              ...(warehouseFilter ? { warehouseId: String(warehouseFilter) } : {}),
+              ...(zoneFilter ? { zone: zoneFilter } : {}),
+            }).catch(e => toast.error((e as Error).message))}>导出 Excel</Button>
             <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
           </>
         }

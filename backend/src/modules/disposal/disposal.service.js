@@ -111,7 +111,8 @@ async function getSuggestions({ page = 1, pageSize = 50, keyword = '', warehouse
             ON lo.product_id = c.product_id AND lo.warehouse_id = c.warehouse_id
      WHERE ${where}
      GROUP BY c.product_id, p.code, p.name, p.unit, p.avg_cost, c.warehouse_id, w.name
-     HAVING MAX(lo.last_outbound_at) IS NULL OR DATEDIFF(NOW(), MAX(lo.last_outbound_at)) > ?
+     HAVING (SUM(c.remaining_qty) - COALESCE(MAX(st.reserved), 0)) > 0
+        AND (MAX(lo.last_outbound_at) IS NULL OR DATEDIFF(NOW(), MAX(lo.last_outbound_at)) > ?)
      ORDER BY total_value DESC, c.product_id ASC, c.warehouse_id ASC LIMIT ? OFFSET ?`,
     [...whereParams, staleDays, ps, offset],
   )
@@ -122,12 +123,14 @@ async function getSuggestions({ page = 1, pageSize = 50, keyword = '', warehouse
        FROM inventory_containers c
        JOIN product_items p        ON p.id = c.product_id AND p.deleted_at IS NULL
        JOIN inventory_warehouses w ON w.id = c.warehouse_id AND w.deleted_at IS NULL
+       LEFT JOIN inventory_stock st ON st.product_id = c.product_id AND st.warehouse_id = c.warehouse_id
        LEFT JOIN (SELECT product_id, warehouse_id, MAX(created_at) AS last_outbound_at
                   FROM inventory_logs WHERE type = 2 GROUP BY product_id, warehouse_id) lo
               ON lo.product_id = c.product_id AND lo.warehouse_id = c.warehouse_id
        WHERE ${where}
        GROUP BY c.product_id, c.warehouse_id
-       HAVING MAX(lo.last_outbound_at) IS NULL OR DATEDIFF(NOW(), MAX(lo.last_outbound_at)) > ?
+       HAVING (SUM(c.remaining_qty) - COALESCE(MAX(st.reserved), 0)) > 0
+          AND (MAX(lo.last_outbound_at) IS NULL OR DATEDIFF(NOW(), MAX(lo.last_outbound_at)) > ?)
      ) t`,
     [...whereParams, staleDays],
   )
@@ -271,6 +274,7 @@ async function create({ warehouseId, remark, items, operator, scopeWarehouseIds 
     )
     const disposalId = r.insertId
     let totalValue = 0
+    const itemRows = []
     for (const it of items) {
       const p = productMap.get(Number(it.productId))
       const unitValue = Number(p.unit_value)
@@ -282,11 +286,14 @@ async function create({ warehouseId, remark, items, operator, scopeWarehouseIds 
         '处置数量',
       )
       totalValue += unitValue * quantity
+      itemRows.push([disposalId, p.id, p.code, p.name, p.unit, quantity, unitValue, Number(it.disposeType), it.remark || null])
+    }
+    if (itemRows.length) {
       await conn.query(
         `INSERT INTO inventory_disposal_items
            (disposal_id, product_id, product_code, product_name, unit, quantity, unit_value, dispose_type, remark)
-         VALUES (?,?,?,?,?,?,?,?,?)`,
-        [disposalId, p.id, p.code, p.name, p.unit, quantity, unitValue, Number(it.disposeType), it.remark || null],
+         VALUES ?`,
+        [itemRows],
       )
     }
     await conn.query(
@@ -333,6 +340,7 @@ async function update(id, { warehouseId, remark, items }, scopeWarehouseIds = nu
 
     await conn.query('DELETE FROM inventory_disposal_items WHERE disposal_id=?', [id])
     let totalValue = 0
+    const itemRows = []
     for (const it of items) {
       const p = productMap.get(Number(it.productId))
       const unitValue = Number(p.unit_value)
@@ -344,11 +352,14 @@ async function update(id, { warehouseId, remark, items }, scopeWarehouseIds = nu
         '处置数量',
       )
       totalValue += unitValue * quantity
+      itemRows.push([id, p.id, p.code, p.name, p.unit, quantity, unitValue, Number(it.disposeType), it.remark || null])
+    }
+    if (itemRows.length) {
       await conn.query(
         `INSERT INTO inventory_disposal_items
            (disposal_id, product_id, product_code, product_name, unit, quantity, unit_value, dispose_type, remark)
-         VALUES (?,?,?,?,?,?,?,?,?)`,
-        [id, p.id, p.code, p.name, p.unit, quantity, unitValue, Number(it.disposeType), it.remark || null],
+         VALUES ?`,
+        [itemRows],
       )
     }
     await conn.query(

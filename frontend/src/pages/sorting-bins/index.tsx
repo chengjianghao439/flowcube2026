@@ -222,7 +222,11 @@ function SortingBinsManagementPage({ notice }: { notice?: ReactNode }) {
         canSubmit={(editing) => editing ? true : !!form.code && !!form.warehouseId}
         headerActions={
           <>
-            <Button variant="outline" onClick={() => downloadExport('/export/sorting-bins').catch(e => toast.error((e as Error).message))}>导出 Excel</Button>
+            <Button variant="outline" onClick={() => downloadExport('/export/sorting-bins', {
+              ...(keyword ? { keyword } : {}),
+              ...(statusFilter ? { status: statusFilter } : {}),
+              ...(warehouseFilter ? { warehouseId: String(warehouseFilter) } : {}),
+            }).catch(e => toast.error((e as Error).message))}>导出 Excel</Button>
             <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
             {can(PERMISSIONS.WAREHOUSE_TASK_ASSIGN) && <Button variant="outline" onClick={() => setAssignOpen(true)}>补分配分拣格</Button>}
             {can(PERMISSIONS.SORTING_BIN_MANAGE) && <Button variant="outline" onClick={() => setBatchOpen(true)}>批量创建</Button>}

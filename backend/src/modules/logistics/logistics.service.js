@@ -246,9 +246,9 @@ async function retryFetch(id, { warehouseIds = null } = {}) {
       throw new AppError('仅待取号/取号失败的运单可重试', 409)
     }
     if (!row.platform_code) throw new AppError('该承运商未配置电子面单平台，无法自动取号（可手工录号）', 400)
-    // 置回待取号，交给 worker 抢占；清错误信息
+    // 置回待取号，重置重试计数与上次尝试时间，交给 worker 立即抢占；清错误信息
     await conn.query(
-      `UPDATE logistics_waybills SET status = ?, error_message = NULL WHERE id = ? AND status IN (?,?)`,
+      `UPDATE logistics_waybills SET status = ?, retry_count = 0, last_tried_at = NULL, error_message = NULL WHERE id = ? AND status IN (?,?)`,
       [WB_STATUS.PENDING, id, WB_STATUS.PENDING, WB_STATUS.FAILED],
     )
     await conn.commit()

@@ -306,7 +306,12 @@ export default function CreditOverridesPage() {
         description="金额为申请时的授信额度。"
         actions={
           <>
-            <Button variant="outline" onClick={() => downloadExport('/export/credit-overrides').catch(e => toast.error((e as Error).message))}>导出 Excel</Button>
+            <Button variant="outline" onClick={() => downloadExport('/export/credit-overrides', {
+              ...(keyword ? { keyword } : {}),
+              ...(status ? { status } : {}),
+              ...(startDate ? { startDate } : {}),
+              ...(endDate ? { endDate } : {}),
+            }).catch(e => toast.error((e as Error).message))}>导出 Excel</Button>
             <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
             {canApply ? <Button onClick={() => {setReapplySource(null);setCreateOpen(true)}}>发起申请</Button> : undefined}
           </>
