@@ -107,7 +107,9 @@ test('schema reconciliation and retention use the migration without changing 180
   assert.doesNotMatch(service, /ensurePda(?:Error|Undo)Logs/)
   const reconcile = read('backend/scripts/schema-reconcile.js').match(/KNOWN_RUNTIME_TABLES = new Set\(([^)]*)\)/)[1]
   assert.doesNotMatch(reconcile, /pda_error_logs|pda_undo_logs/)
-  assert.match(read('backend/src/scheduler.js'), /for \(const t of \['pda_error_logs', 'pda_undo_logs'\]\)[^]*?INTERVAL 180 DAY/)
+  const schedulerSrc = read('backend/src/scheduler.js')
+  assert.match(schedulerSrc, /PDA_ANOMALY_LOG_TTL_DAYS['"],\s*180\)/)
+  assert.match(schedulerSrc, /for \(const t of \['pda_error_logs', 'pda_undo_logs'\]\)[^]*?INTERVAL \? DAY/)
 })
 test('new offline and owned suites are reachable in CI, with no permission-probe entry added', () => {
   const p = JSON.parse(read('package.json')), ci = read('.github/workflows/test.yml'), runner = read('scripts/repair-smoke-ephemeral.sh')
