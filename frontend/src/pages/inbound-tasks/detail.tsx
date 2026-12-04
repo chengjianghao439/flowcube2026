@@ -125,7 +125,7 @@ export default function InboundTaskDetailPage() {
   const canEdit = !error && isActiveTab && can(PERMISSIONS.INBOUND_ORDER_UPDATE) && isInboundDraftEditable(task)
   const canSubmit = !error && can(PERMISSIONS.INBOUND_ORDER_SUBMIT) && receiptStatus?.key === 'draft'
   const canCancel = !error && can(PERMISSIONS.INBOUND_ORDER_CANCEL) && task?.status === 1
-  const canVoidReceipt = !error && can(PERMISSIONS.INBOUND_ORDER_CANCEL) && (task?.status === 2 || task?.status === 3 || task?.status === 4)
+  const canVoidReceipt = !error && can(PERMISSIONS.INBOUND_ORDER_VOID_RECEIPT) && (task?.status === 2 || task?.status === 3 || task?.status === 4)
   const canCloseReceiving = !error && can(PERMISSIONS.INBOUND_ORDER_CANCEL) && task?.status === 2
   const canPrint = can(PERMISSIONS.PRINT_TEMPLATE_VIEW)
   const statusTone = receiptStatus?.key === 'audited'
@@ -253,7 +253,25 @@ export default function InboundTaskDetailPage() {
 
       </section>
 
-      {inboundExceptionReason(task.exceptionFlags) && <p className="text-sm text-warning-ink">{inboundExceptionReason(task.exceptionFlags)}；请核对对应状态。</p>}
+      {inboundExceptionReason(task.exceptionFlags) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-warning-ink">
+          <span>{inboundExceptionReason(task.exceptionFlags)}；请核对对应状态。</span>
+          {(task.exceptionFlags?.failedPrintJobs || task.exceptionFlags?.timeoutPrintJobs || task.exceptionFlags?.unassignedPrintJobs) ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                const path = `/settings/barcode-print-query?category=inbound&inboundTaskId=${task.id}`
+                useWorkspaceStore.getState().addTab({ key: '/settings/barcode-print-query', path, title: '条码打印查询' })
+                navigate(path)
+              }}
+            >
+              去条码打印查询补打
+            </Button>
+          ) : null}
+        </div>
+      )}
       <OrderDetailSections type="inbound" id={task.id} compactTabs>
       <SectionCard title="基础信息" compact contentClassName="p-3">
         <OrderFacts>
@@ -292,8 +310,10 @@ export default function InboundTaskDetailPage() {
               },
             },
             { key: 'putawayQty', title: '已上架', width: 9, minWidth: 70, align: 'right', render: v => <span className="tabular-nums">{String(v)}</span> },
-            { key: 'unitPrice', title: '单价', width: 10, minWidth: 90, align: 'right', render: v => <span className="tabular-nums">{v != null ? unitPrice(v as number) : '—'}</span> },
-            { key: 'lineAmount', title: '已上架金额', width: 9, minWidth: 98, align: 'right', render: v => <span className="font-semibold tabular-nums">{v != null ? money(v as number) : '—'}</span> },
+            ...(can(PERMISSIONS.PURCHASE_ORDER_VIEW) ? [
+              { key: 'unitPrice' as const, title: '单价', width: 10, minWidth: 90, align: 'right' as const, render: (v: unknown) => <span className="tabular-nums">{v != null ? unitPrice(v as number) : '—'}</span> },
+              { key: 'lineAmount' as const, title: '已上架金额', width: 9, minWidth: 98, align: 'right' as const, render: (v: unknown) => <span className="font-semibold tabular-nums">{v != null ? money(v as number) : '—'}</span> },
+            ] : []),
           ] satisfies TableColumn<InboundTaskItem & { lineRemain: number; lineAmount: number | null }>[]}
           data={items.map(it => ({
             ...it,
@@ -313,8 +333,10 @@ export default function InboundTaskDetailPage() {
           <div className="flex min-w-0 flex-wrap items-center gap-x-6 gap-y-2 text-muted-foreground">
             {(['orderedQty', 'receivedQty', 'putawayQty'] as const).map((field, index) => <span key={field} className="min-w-0">{(quantityGroups.length <= 3 || areInboundQuantitiesZero(quantityGroups, field)) && <span className="mr-2">{['应到', '已收', '已上架'][index]}</span>}<InboundQuantitySummary collapseZero groups={quantityGroups} field={field} label={['应到', '已收', '已上架'][index]} /></span>)}
           </div>
-          <strong className="tabular-nums"><span className="mr-2 font-normal">已上架金额合计</span>{money(items.reduce((sum, it) => sum + (it.unitPrice != null ? it.putawayQty * it.unitPrice : 0), 0))}</strong>
-          {task.status === 2 && <p className="w-full text-sm text-muted-foreground">收货尚未结束，此金额不是本次已结算应付或采购结算凭证；仍可继续收货。</p>}
+          {can(PERMISSIONS.PURCHASE_ORDER_VIEW) && (
+            <strong className="tabular-nums"><span className="mr-2 font-normal">已上架金额合计</span>{money(items.reduce((sum, it) => sum + (it.unitPrice != null ? it.putawayQty * it.unitPrice : 0), 0))}</strong>
+          )}
+          {can(PERMISSIONS.PURCHASE_ORDER_VIEW) && task.status === 2 && <p className="w-full text-sm text-muted-foreground">收货尚未结束，此金额不是本次已结算应付或采购结算凭证；仍可继续收货。</p>}
         </div>
       </SectionCard>
 

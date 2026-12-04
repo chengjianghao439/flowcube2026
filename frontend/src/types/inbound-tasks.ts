@@ -22,6 +22,8 @@ export interface InboundTaskItem {
   putawayQty: number
   boxUnit?: string | null    // 主辅助单位名（如"箱"），供 PDA 收货按箱快捷录入（文档03 Phase4b）
   boxRate?: number | null    // 1 辅助单位 = N 基本单位（率由系统给定，现场不可改）
+  batchManaged?: boolean
+  shelfLifeDays?: number | null
   unitPrice: number | null
   /** 行备注：收货明细无快照列，详情联表查询时从来源采购明细现查；手动建单为 null */
   remark?: string | null
@@ -237,6 +239,12 @@ export interface InboundContainersResult {
 export interface CreateInboundTaskResult {
   taskId: number
   taskNo: string
+}
+
+export interface CreateInboundTaskFromPoParams {
+  poId: number
+  freightType?: 1 | 2 | 3 | null
+  freightAmount?: number | null
 }
 
 export interface CreateInboundTaskParams {

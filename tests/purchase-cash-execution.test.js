@@ -25,7 +25,7 @@ function fixture({legacy=false,price='0.33333333',quantity=3,gross='1.00',receiv
   if(q.startsWith('UPDATE purchase_returns SET cash_execution_basis')){returns.find(r=>r.id===args[1]).cash_execution_basis=JSON.parse(args[0]);writes.push(q);return [{affectedRows:1}]}
   if(q.startsWith('UPDATE payment_records SET cash_projection')){ap.cash_projection=JSON.parse(args[0]);writes.push(q);return [{affectedRows:1}]}
   if(q.startsWith('UPDATE payment_records SET total_amount')){[ap.total_amount,ap.balance,ap.status]=args;writes.push(q);return [{affectedRows:1}]}
-  if(q.startsWith('UPDATE `purchase_returns`')||/UPDATE purchase_returns\s+SET status/.test(q)){const r=returns.find(r=>r.id===Number(args[1]));r.status=Number(args[0]);writes.push(q);return [{affectedRows:1}]}
+  if(q.startsWith('UPDATE `purchase_returns`')||/UPDATE purchase_returns\s+SET status/.test(q)){const r=returns.find(r=>r.id===Number(args.at(-2)));r.status=Number(args[0]);writes.push(q);return [{affectedRows:1}]}
   if(q.startsWith('INSERT INTO payment_records')){ap={...(ap||{id:70,type:1,order_id:9,order_no:'PO9',paid_amount:0}),total_amount:args[3],balance:cash.cashNumber(cash.storedCashCents(args[3])-cash.storedCashCents(ap?.paid_amount||0)),cash_projection:JSON.parse(args.at(-1))};writes.push(q);return [{affectedRows:1}]}
   throw Error('Unexpected SQL '+q)
  }}

@@ -385,7 +385,13 @@ async function scenarioInvoiceBeforeShipmentKeepsLink(ctx, log, token, cleanup) 
 
   const amountWithTax = 565
   const taxAmount = round2(amountWithTax - amountWithTax / 1.13)
-  const ok = await postInvoice(http, token, { sourceNo: orderNo, amountWithTax })
+  const mismatch = await postInvoice(http, token, { sourceNo: orderNo, partyName: '开票量测试客户', amountWithTax })
+  log.assert(
+    '先开票后发货：发票往来方与订单客户不一致被拒（INVOICE_PARTY_MISMATCH）',
+    mismatch.status === 400 && mismatch.data?.code === 'INVOICE_PARTY_MISMATCH',
+    `status=${mismatch.status} code=${mismatch.data?.code}`,
+  )
+  const ok = await postInvoice(http, token, { sourceNo: orderNo, partyName: '先开票后发货客户', amountWithTax })
   const invId = Number(ok.data?.data?.id)
   if (!Number.isInteger(invId)) throw new Error(`建票失败: ${JSON.stringify(ok.data)}`)
   cleanup.invoiceIds.push(invId)

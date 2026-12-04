@@ -276,6 +276,8 @@ export interface ReplenishmentItem extends ProcurementSupply {
   reorderPoint: number
   targetStock: number
   suggestQty: number
+  costPrice?: number
+  expectedArrival?: string | null
   adu: number
   leadTimeDays: number
   suggestReorderPoint: number

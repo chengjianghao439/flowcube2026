@@ -17,7 +17,7 @@ vi.mock('@/api/accounting', () => ({
 vi.mock('@/hooks/usePermission', () => ({ usePermission: () => ({ can: (code: string) => code === PERMISSIONS.INVOICE_MANAGE && access.manage, permissions: [] }) }))
 vi.mock('@/lib/toast', () => ({ toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn() } }))
 
-const rows = [[1, 1], [1, 2], [1, 3], [2, 1], [2, 2]].map(([invoiceType, status], i) => ({
+const rows = [[1, 1], [1, 2], [1, 3], [2, 1], [2, 2], [1, 4]].map(([invoiceType, status], i) => ({
   id: i + 1, invoiceType, invoiceTypeName: invoiceType === 1 ? '进项' : '销项',
   invoiceNo: `FILTER-INV-${i + 1}`, invoiceCode: null, partyName: '仅离线合成单位', partyTaxNo: null,
   amountNoTax: 100, taxRate: .13, taxAmount: 13, amountWithTax: 113, invoiceDate: '2026-10-24',
@@ -71,10 +71,12 @@ async function openDelete(id: number) {
   await vi.waitFor(() => expect(deleteDialog()?.textContent).toContain(`FILTER-INV-${id}`))
 }
 
-it('进项已认证只保留抵扣，进项已抵扣和销项已红冲没有行操作', async () => {
+it('进项已认证支持抵扣与红冲/转出，进项已抵扣支持红冲/转出，终态已红冲没有行操作', async () => {
   await mount()
-  expect(buttons(invoiceRow(2)).filter(value => !value.disabled).map(value => value.textContent)).toEqual(['抵扣'])
-  expect(buttons(invoiceRow(3))).toHaveLength(0)
+  expect(buttons(invoiceRow(2)).filter(value => !value.disabled).map(value => value.textContent?.trim()).filter(Boolean)).toEqual(['抵扣'])
+  expect(invoiceRow(2).querySelector('button[aria-label="更多操作"]')).toBeTruthy()
+  expect(buttons(invoiceRow(3)).filter(value => !value.disabled).map(value => value.textContent?.trim()).filter(Boolean)).toEqual(['红冲/转出'])
+  expect(buttons(invoiceRow(6))).toHaveLength(0)
   await click('销项发票')
   await vi.waitFor(() => expect(invoiceRow(5)).toBeTruthy())
   expect(buttons(invoiceRow(5))).toHaveLength(0)
@@ -124,7 +126,7 @@ it.each([[400, 'INVOICE_DELETE_LOCKED'], [409, 'INVOICE_STATUS_CHANGED'], [404, 
   expect(lastQuery()).toEqual(originalQuery)
   expect(deleteInvoiceApi).toHaveBeenCalledExactlyOnceWith(1)
   if (status === 404) await vi.waitFor(() => expect(invoiceRow(1)).toBeUndefined())
-  else await vi.waitFor(() => expect(buttons(invoiceRow(1)).filter(value => !value.disabled).map(value => value.textContent)).toEqual(['抵扣']))
+  else await vi.waitFor(() => expect(buttons(invoiceRow(1)).filter(value => !value.disabled).map(value => value.textContent?.trim()).filter(Boolean)).toEqual(['抵扣']))
 })
 
 it('重复进项票被拒绝后，弹窗保留原草稿和可读的核对提示', async () => {
@@ -192,21 +194,25 @@ it('查询应用与 chips 共用状态源，单条清除保留其他条件，全
   expect(lastQuery().status).toBeUndefined(); expect(lastQuery().invoiceType).toBe(1)
 })
 
-it('认证、抵扣与红冲仍调用原 action 与原单 id', async () => {
+it('认证、抵扣与红冲（含进项红冲/转出）仍调用原 action 与原单 id', async () => {
   await mount(); await click('认证')
   await vi.waitFor(() => expect(changeInvoiceStatusApi).toHaveBeenCalledWith(1, 'certify'))
   await click('抵扣')
   await vi.waitFor(() => expect(changeInvoiceStatusApi).toHaveBeenCalledWith(2, 'deduct'))
+  await click('红冲/转出')
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('FILTER-INV-3')
+  await click('确认红冲', document.querySelector('[role="dialog"]')!)
+  await vi.waitFor(() => expect(changeInvoiceStatusApi).toHaveBeenCalledWith(3, 'redFlush'))
   await click('销项发票'); await vi.waitFor(() => expect(host.textContent).toContain('FILTER-INV-4'))
   await click('红冲')
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain('FILTER-INV-4')
-  expect(changeInvoiceStatusApi).toHaveBeenCalledTimes(2)
+  expect(changeInvoiceStatusApi).toHaveBeenCalledTimes(3)
   await click('取消', document.querySelector('[role="dialog"]')!)
-  expect(changeInvoiceStatusApi).toHaveBeenCalledTimes(2)
+  expect(changeInvoiceStatusApi).toHaveBeenCalledTimes(3)
   await click('红冲')
   await click('确认红冲', document.querySelector('[role="dialog"]')!)
   await vi.waitFor(() => expect(changeInvoiceStatusApi).toHaveBeenCalledWith(4, 'redFlush'))
-  expect(changeInvoiceStatusApi).toHaveBeenCalledTimes(3)
+  expect(changeInvoiceStatusApi).toHaveBeenCalledTimes(4)
 })
 
 it('只读岗位不因归编获得录入或行操作', async () => {

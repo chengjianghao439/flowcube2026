@@ -249,9 +249,9 @@ export interface CreateInvoiceParams {
   /** 编辑时的乐观锁版本（创建不需要）；缺失会被后端 400 拒绝 */
   revision?: number | null
 }
-// 状态标签按 invoiceType 分：进项 1待认证2已认证3已抵扣；销项 1已开具2已红冲
+// 状态标签按 invoiceType 分：进项 1待认证2已认证3已抵扣4已红冲；销项 1已开具2已红冲
 export const INVOICE_STATUS_LABELS: Record<number, Record<number, string>> = {
-  1: { 1: '待认证', 2: '已认证', 3: '已抵扣' },
+  1: { 1: '待认证', 2: '已认证', 3: '已抵扣', 4: '已红冲' },
   2: { 1: '已开具', 2: '已红冲' },
 }
 

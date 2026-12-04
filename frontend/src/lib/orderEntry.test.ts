@@ -29,3 +29,8 @@ test('销售提交拒绝三位以上数量，四位单价仍然合法', () => {
  expect(collectOrderIssues({ ...valid, items: [{ ...row, quantity: 1.234, unitPrice: 1.2345 }] }).map(x => x.target)).toEqual(['item-7-quantity'])
  expect(collectOrderIssues({ ...valid, items: [{ ...row, quantity: 1.23, unitPrice: 1.2345 }] })).toEqual([])
 })
+
+test('采购允许小数商品支持两位小数数量，超两位仍拒绝', () => {
+ expect(collectOrderIssues({ ...valid, kind: 'purchase', items: [{ ...row, quantity: 1.25, allowDecimal: true }] })).toEqual([])
+ expect(collectOrderIssues({ ...valid, kind: 'purchase', items: [{ ...row, quantity: 1.255, allowDecimal: true }] }).map(x => x.target)).toEqual(['item-7-quantity'])
+})

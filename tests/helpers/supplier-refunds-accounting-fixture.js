@@ -162,6 +162,7 @@ async function fixture(amount='4.0000',gross='100.0000',options={}) {
       assert.equal(args[0],1);events.push('company:X');fail.companyGate?.(state);return [[{id:1}]]
     }
     if(sql==='SELECT status FROM acct_periods WHERE period = ? AND company_id = ? FOR SHARE'||sql==='SELECT status FROM acct_periods WHERE period = ? AND company_id = ? FOR UPDATE')return [state.acct_periods.filter(p=>p.period===args[0]&&p.company_id===args[1]).map(p=>({status:p.status}))]
+    if(sql.startsWith('SELECT id, return_no, purchase_order_id, supplier_id, supplier_name, total_amount, COALESCE(executed_at, updated_at) AS vdate FROM purchase_returns'))return [[]]
     if(sql==='SELECT id, voucher_no, source_hash, status, period FROM acct_vouchers WHERE company_id = ? AND source_type = ? AND source_id = ? AND source_period = ? FOR UPDATE')return [state.acct_vouchers.filter(v=>v.company_id===args[0]&&v.source_type===args[1]&&v.source_id===args[2]&&v.source_period===args[3]).map(copy)]
     if(sql==='SELECT * FROM acct_vouchers WHERE company_id=? AND source_type=? AND source_id IN (?) ORDER BY id')return [state.acct_vouchers.filter(v=>v.company_id===args[0]&&v.source_type===args[1]&&args[2].includes(v.source_id)).map(copy)]
     if(sql==='SELECT * FROM acct_voucher_entries WHERE voucher_id IN (?) ORDER BY voucher_id, line_no')return [state.acct_voucher_entries.filter(e=>args[0].includes(e.voucher_id)).map(copy)]
@@ -211,6 +212,7 @@ async function fixture(amount='4.0000',gross='100.0000',options={}) {
     './accounting.report-basis': require('../../backend/src/modules/accounting/accounting.report-basis'),
     './voucher-sale-money':saleMoney,'../accounting/voucher-sale-money':saleMoney,
     './voucher-sale-periods':{SALE_TYPES:['sale_revenue','sale_cogs'],loadSaleShipmentFacts:async()=>({orders:[]}),projectSaleShipments:()=>[],reconcileSalePeriods:async()=>[]},
+    './voucher-purchase-periods':{buildCrossPeriodPurchaseSpecs:async()=>({splitPoIds:new Set(),baseOverrides:new Map(),extraSpecs:[]})},
     '../inbound-tasks/inbound-purchase-source':{assertPurchaseSettlementSources:async()=>{throw Error('unexpected old PO source in empty boundary')}},
     './voucher-sale-returns':{loadCommercialReturnVoucherAmounts:async()=>new Map()},
     './voucher-source-revisions':{reviseSourceVoucher:()=>{throw Error('unexpected old source revision')}},

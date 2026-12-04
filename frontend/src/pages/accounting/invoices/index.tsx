@@ -38,7 +38,7 @@ const PAGE_SIZE = 20
 const m = amount
 const TAX_RATES = [0.13, 0.09, 0.06, 0.03, 0.01, 0]
 const statusTone = (type: number, status: number) => {
-  if (type === 1) return status === 3 ? 'success' : status === 2 ? 'active' : 'warning'
+  if (type === 1) return status === 4 ? 'danger' : status === 3 ? 'success' : status === 2 ? 'active' : 'warning'
   return status === 2 ? 'danger' : 'success'
 }
 
@@ -242,16 +242,21 @@ export default function InvoicesPage() {
       if (!canManage) return null
       const primary = r.invoiceType === 1 && r.status === 1 ? { label: '认证', action: 'certify' as const }
         : r.invoiceType === 1 && r.status === 2 ? { label: '抵扣', action: 'deduct' as const }
-          : r.invoiceType === 2 && r.status === 1 ? { label: '红冲', action: 'redFlush' as const } : null
+          : r.invoiceType === 1 && r.status === 3 ? { label: '红冲/转出', action: 'redFlush' as const }
+            : r.invoiceType === 2 && r.status === 1 ? { label: '红冲', action: 'redFlush' as const } : null
       if (!primary) return null
+      const items = r.status === 1 ? [
+        { label: '编辑', disabled: isFetching || isError, afterMenuClose: true,
+          onClick: () => { setEditTarget(r); setDialogOpen(true) } },
+        { label: '删除', destructive: true, separatorBefore: true, disabled: isFetching || isError, afterMenuClose: true,
+          onClick: () => { setDeleteRefreshNotice(false); setDeleteTarget(r) } },
+      ] : r.invoiceType === 1 && r.status === 2 ? [
+        { label: '红冲/转出', destructive: true, disabled: isFetching || isError, afterMenuClose: true,
+          onClick: () => doStatus(r, 'redFlush', '红冲/转出') },
+      ] : []
       return <TableActionsMenu primaryLabel={primary.label} primaryVariant="outline"
         onPrimaryClick={() => doStatus(r, primary.action, primary.label)}
-        items={r.status === 1 ? [
-          { label: '编辑', disabled: isFetching || isError, afterMenuClose: true,
-            onClick: () => { setEditTarget(r); setDialogOpen(true) } },
-          { label: '删除', destructive: true, separatorBefore: true, disabled: isFetching || isError, afterMenuClose: true,
-            onClick: () => { setDeleteRefreshNotice(false); setDeleteTarget(r) } },
-        ] : []} />
+        items={items} />
     } },
   ]
 
@@ -305,8 +310,10 @@ export default function InvoicesPage() {
       <ConfirmDialog
         open={canManage && !!redFlushTarget}
         variant="destructive"
-        title={`红冲发票「${redFlushTarget?.invoiceNo}」`}
-        description="确认后，这张销项发票将标为已红冲，并从关联业务单的已开票金额中扣除。请先核对发票号码。"
+        title={redFlushTarget?.invoiceType === 1 ? `红冲/转出进项发票「${redFlushTarget.invoiceNo}」` : `红冲发票「${redFlushTarget?.invoiceNo}」`}
+        description={redFlushTarget?.invoiceType === 1
+          ? '确认后，这张进项发票将标为已红冲，并释放关联采购单的可开票额度（后续重算凭证将不再抵扣本票税额）。请先核对发票号码。'
+          : '确认后，这张销项发票将标为已红冲，并从关联业务单的已开票金额中扣除。请先核对发票号码。'}
         confirmText="确认红冲"
         loading={redFlushing}
         onConfirm={confirmRedFlush}

@@ -16,6 +16,27 @@ export interface PurchaseOrderItem {
   unitPrice: number
   amount: number
   remark?: string
+  assignedQty?: number
+  receivedQty?: number
+  putawayQty?: number
+  remainingUnreceivedQty?: number
+}
+export interface PurchasePayableSummary {
+  id: number
+  totalAmount: number
+  paidAmount: number
+  balance: number
+  status: number
+  confirmStatus: number
+  settlementType: number
+  dueDate?: string | null
+}
+export interface PurchaseReturnLink {
+  id: number
+  returnNo: string
+  status: number
+  totalAmount: number
+  createdAt: string
 }
 export interface PurchaseOrder {
   id: number
@@ -46,12 +67,15 @@ export interface PurchaseOrder {
   approvedByName?: string | null
   approvedAt?: string | null
   rejectReason?: string | null
+  sourcePlanId?: number | null
   remark?: string
   operatorId: number
   operatorName: string
   createdAt: string
   items?: PurchaseOrderItem[]
   inboundTasks?: { id: number; taskNo: string; status: number; receiptStatus?: InboundStatusView }[]
+  payableSummary?: PurchasePayableSummary | null
+  purchaseReturns?: PurchaseReturnLink[]
 }
 export interface CreatePurchaseParams {
   supplierId: number

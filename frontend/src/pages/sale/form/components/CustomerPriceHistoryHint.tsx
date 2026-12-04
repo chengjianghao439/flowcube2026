@@ -1,15 +1,22 @@
 import type { CustomerSalePriceHistoryItem } from '@/api/sale'
 
+export interface PriceHistoryHintItem extends CustomerSalePriceHistoryItem {
+  baseUnitPrice?: number
+  baseUnit?: string
+  conversionRate?: number
+}
+
 interface CustomerPriceHistoryHintProps {
-  history?: CustomerSalePriceHistoryItem[]
+  history?: PriceHistoryHintItem[]
   disabled?: boolean
-  onSelect: (unitPrice: number) => void
+  showUnit?: boolean
+  onSelect: (unitPrice: number, item: PriceHistoryHintItem) => void
 }
 
 /**
- * 在销售明细「历史价」独立列中展示该客户对此商品的最近一次成交价，点击一键填入单价。
+ * 在明细「历史价」独立列中展示最近一次成交价，点击一键填入单价。
  */
-export function CustomerPriceHistoryHint({ history, disabled = false, onSelect }: CustomerPriceHistoryHintProps) {
+export function CustomerPriceHistoryHint({ history, disabled = false, showUnit = false, onSelect }: CustomerPriceHistoryHintProps) {
   const latest = history?.[0]
   if (!latest) return <span className="text-muted-foreground">—</span>
   return (
@@ -17,10 +24,10 @@ export function CustomerPriceHistoryHint({ history, disabled = false, onSelect }
       type="button"
       disabled={disabled}
       title={`${latest.orderNo} · ${latest.orderDate} · ${latest.quantity}${latest.unit}（点击填入单价）`}
-      onClick={() => onSelect(latest.unitPrice)}
+      onClick={() => onSelect(latest.unitPrice, latest)}
       className="text-sm text-muted-foreground tabular-nums transition-colors hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
     >
-      ¥{latest.unitPrice}
+      ¥{latest.unitPrice}{showUnit && latest.unit ? `/${latest.unit}` : ''}
     </button>
   )
 }

@@ -1,4 +1,6 @@
 import { useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { useWorkspaceStore } from '@/store/workspaceStore';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
@@ -81,6 +83,7 @@ export default function RefundDetailDialog({ row, ready, error, onRetry, onClose
         if (scope.current())
             setBusy(false);
     } }
+    const navigate = useNavigate();
     const status = SUPPLIER_REFUND_STATUS_NAME[row.status];
     return <Dialog open={scope.active} onOpenChange={v => { if (!v && scope.current()) onClose(); }}>
       <DialogContent className="fc-form-dialog sm:max-w-3xl">
@@ -91,8 +94,8 @@ export default function RefundDetailDialog({ row, ready, error, onRetry, onClose
           <dl className="grid gap-x-6 gap-y-3 border-y border-border py-4 text-sm sm:grid-cols-2">
             <div><dt className="text-xs text-muted-foreground">供应商</dt><dd className="mt-1 break-words">{row.supplier_name || '原单未记录供应商名称'}</dd></div>
             <div><dt className="text-xs text-muted-foreground">仓库</dt><dd className="mt-1">{row.warehouse_name || `原仓库 #${row.warehouse_id}`}</dd></div>
-            <div><dt className="text-xs text-muted-foreground">原采购退货</dt><dd className="mt-1 text-doc-code">{row.purchase_return_no || `#${row.purchase_return_id}`}</dd></div>
-            <div><dt className="text-xs text-muted-foreground">原采购</dt><dd className="mt-1 text-doc-code">{row.purchase_order_no || `#${row.purchase_order_id}`}</dd></div>
+            <div><dt className="text-xs text-muted-foreground">原采购退货</dt><dd className="mt-1"><button type="button" className="text-doc-code text-primary underline underline-offset-2" onClick={() => { const p = `/returns/purchase/${row.purchase_return_id}`; useWorkspaceStore.getState().addTab({ key: p, path: p, title: row.purchase_return_no || `退货 #${row.purchase_return_id}` }); onClose(); navigate(p); }}>{row.purchase_return_no || `#${row.purchase_return_id}`}</button></dd></div>
+            <div><dt className="text-xs text-muted-foreground">原采购</dt><dd className="mt-1"><button type="button" className="text-doc-code text-primary underline underline-offset-2" onClick={() => { const p = `/purchase/${row.purchase_order_id}`; useWorkspaceStore.getState().addTab({ key: p, path: p, title: row.purchase_order_no || `采购 #${row.purchase_order_id}` }); onClose(); navigate(p); }}>{row.purchase_order_no || `#${row.purchase_order_id}`}</button></dd></div>
             <div><dt className="text-xs text-muted-foreground">真实银行回款日</dt><dd className="mt-1 tabular-nums">{row.refund_date}</dd></div>
             <div><dt className="text-xs text-muted-foreground">收入账户</dt><dd className="mt-1">{row.income_account_name || `原账户 #${row.income_account_id}`}</dd></div>
             {row.remark && <div className="sm:col-span-2"><dt className="text-xs text-muted-foreground">退款事由</dt><dd className="mt-1 break-words whitespace-pre-wrap">{row.remark}</dd></div>}

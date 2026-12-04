@@ -26,10 +26,11 @@ const entryColumns: TableColumn<Record<string, unknown>>[] = [
 type RowElement = ReactElement<HTMLAttributes<HTMLTableRowElement> & RefAttributes<HTMLTableRowElement>>
 export type InboundEntryFocus = (index: number, target: string) => void
 
-export function InboundEntryTable<T>({ data, getRowKey, renderRow, picker = false, focusRowRef }: {
-  data: T[]; getRowKey: (row: T) => number; renderRow: (row: T, index: number) => RowElement; picker?: boolean; focusRowRef?: Ref<InboundEntryFocus>
+export function InboundEntryTable<T>({ data, getRowKey, renderRow, picker = false, showPrice = true, focusRowRef }: {
+  data: T[]; getRowKey: (row: T) => number; renderRow: (row: T, index: number) => RowElement; picker?: boolean; showPrice?: boolean; focusRowRef?: Ref<InboundEntryFocus>
 }) {
-  const columns = picker ? pickerColumns : entryColumns
+  const baseColumns = picker ? pickerColumns : entryColumns
+  const columns = showPrice ? baseColumns : baseColumns.filter(col => col.key !== 'price')
   const scrollToIndex = useRef<((index: number) => void) | null>(null)
   const registerScroll = useCallback((scroll: ((index: number) => void) | null) => { scrollToIndex.current = scroll }, [])
   const layout = useTableColumns({ columns, fluid: true, columnStorageKey: picker ? 'inbound-picker-items' : 'inbound-entry-items', isSelectEnabled: false })

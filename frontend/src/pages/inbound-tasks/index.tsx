@@ -322,7 +322,7 @@ export default function InboundTasksPage() {
             onClick: () => setCloseTargetId(task.id),
           })
         }
-        if (can(PERMISSIONS.INBOUND_ORDER_CANCEL) && (task.status === 2 || task.status === 3 || task.status === 4)) {
+        if (can(PERMISSIONS.INBOUND_ORDER_VOID_RECEIPT) && (task.status === 2 || task.status === 3 || task.status === 4)) {
           items.push({
             label: '撤回收货',
             destructive: true,
