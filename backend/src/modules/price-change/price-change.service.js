@@ -76,7 +76,9 @@ async function findById(id, viewer = null) {
       WHERE pcr.id = ?`, [Number(id)])
   if (!row) throw new AppError('改价申请不存在', 404)
   if (viewer && !viewer.isAdmin && !viewer.canApprove && row.applicant_id != null && Number(row.applicant_id) !== Number(viewer.userId)) {
-    throw new AppError('无权查看他人的改价申请', 403, 'PRICE_CHANGE_ACCESS_DENIED')
+    const { isAssignedApproverForBiz } = require('../approvals/approvals.service')
+    const assigned = await isAssignedApproverForBiz(pool, { bizType: 'product_price', bizId: Number(id), userId: viewer.userId })
+    if (!assigned) throw new AppError('无权查看他人的改价申请', 403, 'PRICE_CHANGE_ACCESS_DENIED')
   }
   return fmt(row)
 }

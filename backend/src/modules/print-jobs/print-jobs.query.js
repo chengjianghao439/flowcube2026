@@ -499,7 +499,12 @@ async function findOutboundBarcodeRecords({ keyword = '', status, page = 1, page
         pj.printer_name
      FROM packages p
      INNER JOIN warehouse_tasks wt ON wt.id = p.warehouse_task_id
-     LEFT JOIN picking_wave_tasks pwt ON pwt.task_id = wt.id
+     LEFT JOIN (
+       SELECT pwt_in.task_id, MAX(pwt_in.wave_id) AS wave_id
+       FROM picking_wave_tasks pwt_in
+       INNER JOIN picking_waves pw_in ON pw_in.id = pwt_in.wave_id AND pw_in.status <> 5
+       GROUP BY pwt_in.task_id
+     ) pwt ON pwt.task_id = wt.id
      LEFT JOIN picking_waves pw ON pw.id = pwt.wave_id
      LEFT JOIN (
        SELECT j.id, j.ref_id, j.status, j.error_message, j.printer_id,

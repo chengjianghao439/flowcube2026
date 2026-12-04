@@ -335,9 +335,9 @@ async function getTaskStats(scopeWarehouseIds = null, warehouseId = null) {
   return counts
 }
 
-async function findEvents(taskId, scopeWarehouseIds = null, { canViewAmounts = true } = {}) {
+async function findEvents(taskId, scopeWarehouseIds = null, { canViewAmounts = null, canViewSaleAmounts = true, canViewPurchaseAmounts = true } = {}) {
   // 越权读防护：必须先查任务（含已软删）并校验仓库归属，防止软删任务绕过 scope 读取事件历史
-  const [[taskRow]] = await pool.query('SELECT warehouse_id FROM warehouse_tasks WHERE id=?', [taskId])
+  const [[taskRow]] = await pool.query('SELECT warehouse_id, task_type FROM warehouse_tasks WHERE id=?', [taskId])
   if (!taskRow) throw new AppError('仓库任务不存在', 404)
   assertInScope(scopeWarehouseIds, taskRow.warehouse_id, '仓库任务')
   const [events] = await pool.query(
@@ -347,7 +347,10 @@ async function findEvents(taskId, scopeWarehouseIds = null, { canViewAmounts = t
      ORDER BY created_at ASC`,
     [taskId],
   )
-  if (canViewAmounts) return events
+  const allowAmounts = canViewAmounts !== null
+    ? Boolean(canViewAmounts)
+    : (taskRow.task_type === 'purchase_return_out' ? Boolean(canViewPurchaseAmounts) : Boolean(canViewSaleAmounts))
+  if (allowAmounts) return events
   return events.map(ev => {
     if (!ev.detail) return ev
     try {

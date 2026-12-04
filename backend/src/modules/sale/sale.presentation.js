@@ -45,7 +45,7 @@ async function loadSalePresentation(conn, ids) {
         AND (p.expires_at IS NULL OR p.expires_at > NOW())
         AND NOT EXISTS (
           SELECT 1 FROM sale_credit_overrides newer
-           WHERE newer.sale_order_id = c.sale_order_id AND newer.id > c.id AND newer.deleted_at IS NULL
+           WHERE newer.sale_order_id = c.sale_order_id AND newer.id > c.id
         )`,
     [ids],
   )

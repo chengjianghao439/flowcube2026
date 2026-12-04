@@ -49,7 +49,7 @@ const readyToShip = async (req, res, next) => {
     return successResponse(res, data, statusName ? `已标记为${statusName}` : '已完成拣货')
   } catch (e) { next(e) }
 }
-const findEvents = async(req,res,next)=>{ try{const canViewAmounts=hasPermission(req,PERMISSIONS.SALE_ORDER_VIEW)||hasPermission(req,PERMISSIONS.PURCHASE_ORDER_VIEW);return successResponse(res,await svc.findEvents(+req.params.id, scopeOf(req), { canViewAmounts }),'ok')}catch(e){next(e)} }
+const findEvents = async(req,res,next)=>{ try{return successResponse(res,await svc.findEvents(+req.params.id, scopeOf(req), { canViewSaleAmounts: hasPermission(req,PERMISSIONS.SALE_ORDER_VIEW), canViewPurchaseAmounts: hasPermission(req,PERMISSIONS.PURCHASE_ORDER_VIEW) }),'ok')}catch(e){next(e)} }
 const debugSnapshot = async(req,res,next)=>{ try{return successResponse(res,await svc.getDebugSnapshot(+req.params.id, scopeOf(req)),'任务数据快照')}catch(e){next(e)} }
 const sortDone = async(req,res,next)=>{ try{const sortedItems=req.body?.items??null;const result=await svc.sortTask(+req.params.id,sortedItems,{requestKey:extractRequestKey(req),userId:req.user?.userId??null,operatorName:getOperatorFromRequest(req).realName,scopeWarehouseIds:scopeOf(req),pdaWarehouseId:pdaWarehouseOf(req)});const msg=result.allSorted?'分拣完成，已进入待复核':`分拣进度 ${result.progress}，继续操作`;return successResponse(res,result,msg)}catch(e){next(e)} }
 const checkDone = async(req,res,next)=>{ try{await svc.checkDone(+req.params.id,{requestKey:extractRequestKey(req),userId:req.user?.userId??null,scopeWarehouseIds:scopeOf(req),pdaWarehouseId:pdaWarehouseOf(req)});return successResponse(res,null,'已标记为待打包')}catch(e){next(e)} }

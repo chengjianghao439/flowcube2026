@@ -479,4 +479,4 @@ async function getBizApproval({ bizType, bizId, user = null, scopeWarehouseIds =
   }
 }
 
-module.exports = { BIZ_TYPES, listFlows, getFlow, createFlow, updateFlow, removeFlow, listPending, getBizApproval }
+module.exports = { BIZ_TYPES, isAssignedApproverForBiz, listFlows, getFlow, createFlow, updateFlow, removeFlow, listPending, getBizApproval }

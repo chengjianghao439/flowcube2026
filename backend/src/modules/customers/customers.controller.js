@@ -13,13 +13,20 @@ const credit      = async(req,res,next)=>{ try{return successResponse(res,await 
 const performance = async(req,res,next)=>{
   try {
     const data = await svc.getPerformance(+req.params.id, req.user?.warehouseIds ?? null)
-    if (data && !hasPermission(req, PERMISSIONS.SALE_ORDER_VIEW)) {
+    const canViewSale = hasPermission(req, PERMISSIONS.SALE_ORDER_VIEW)
+    const canViewPayment = hasPermission(req, PERMISSIONS.PAYMENT_VIEW)
+    if (data && !canViewSale) {
       data.totalOrderAmount = null
       data.returnAmount = null
-      data.unpaidReceivableAmount = null
+      data.returnRate = null
       if (Array.isArray(data.recentOrders)) {
         data.recentOrders = data.recentOrders.map(o => ({ ...o, netAmount: null }))
       }
+    }
+    if (data && !canViewPayment) {
+      data.unpaidReceivableAmount = null
+      data.collectionRate = null
+      if (!canViewSale) data.overdueReceivableCount = 0
     }
     return successResponse(res, data, '查询成功')
   } catch (e) { next(e) }

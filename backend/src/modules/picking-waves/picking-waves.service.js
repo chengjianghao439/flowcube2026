@@ -8,7 +8,6 @@ const {
   readyToShipWithinTransaction,
   getPickingSaleId,
   lockPickingSales,
-  cancel: cancelWarehouseTask,
 } = require('../warehouse-tasks/warehouse-tasks.service')
 const { getInboundClosureThresholds } = require('../../utils/inboundThresholds')
 const { buildPackagePrintSummary } = require('../../utils/printSummary')
@@ -234,32 +233,34 @@ async function findById(id, scopeWarehouseIds = null, { refreshProgress = true }
     pickedQty:   Number(r.picked_qty),
   }))
 
-  const [packagePrintRows] = await pool.query(
-    `SELECT
-        p.id,
-        p.barcode,
-        j.id AS job_id,
-        j.status,
-        j.updated_at,
-        j.error_message,
-        pr.code AS printer_code,
-        pr.name AS printer_name
-     FROM picking_wave_tasks pwt
-     INNER JOIN packages p ON p.warehouse_task_id = pwt.task_id AND p.status <> 3
-     LEFT JOIN (
-       SELECT j1.*
-       FROM print_jobs j1
-       INNER JOIN (
-         SELECT ref_id, MAX(id) AS max_id
-         FROM print_jobs
-         WHERE ref_type = 'package'
-         GROUP BY ref_id
-       ) latest ON latest.max_id = j1.id
-     ) j ON j.ref_id = p.id AND j.ref_type = 'package'
-     LEFT JOIN printers pr ON pr.id = j.printer_id
-     WHERE pwt.wave_id = ?`,
-    [id],
-  )
+  const [packagePrintRows] = Number(wave.status) === WAVE_STATUS_CODE.CANCELLED
+    ? [[]]
+    : await pool.query(
+      `SELECT
+          p.id,
+          p.barcode,
+          j.id AS job_id,
+          j.status,
+          j.updated_at,
+          j.error_message,
+          pr.code AS printer_code,
+          pr.name AS printer_name
+       FROM picking_wave_tasks pwt
+       INNER JOIN packages p ON p.warehouse_task_id = pwt.task_id AND p.status <> 3
+       LEFT JOIN (
+         SELECT j1.*
+         FROM print_jobs j1
+         INNER JOIN (
+           SELECT ref_id, MAX(id) AS max_id
+           FROM print_jobs
+           WHERE ref_type = 'package'
+           GROUP BY ref_id
+         ) latest ON latest.max_id = j1.id
+       ) j ON j.ref_id = p.id AND j.ref_type = 'package'
+       LEFT JOIN printers pr ON pr.id = j.printer_id
+       WHERE pwt.wave_id = ?`,
+      [id],
+    )
   wave.printSummary = buildPackagePrintSummary(packagePrintRows, packagePrintRows.length, {
     timeoutMinutes: inboundThresholds.printTimeoutMinutes,
   })

@@ -11,8 +11,16 @@ SET @s := (SELECT IF(
 PREPARE stmt FROM @s; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 
 UPDATE `sale_returns`
-   SET `executed_at` = `updated_at`
+   SET `executed_at` = `updated_at`,
+       `updated_at` = `updated_at`
  WHERE `status` = 3 AND `executed_at` IS NULL;
+
+UPDATE `party_ledger_events` e
+  JOIN `payment_records` pr ON pr.id = e.record_id
+   SET e.party_id = pr.party_id
+ WHERE e.party_id IS NULL
+   AND pr.order_id IS NULL
+   AND pr.party_id IS NOT NULL;
 
 DROP TRIGGER IF EXISTS trg_party_ledger_record_insert;
 CREATE TRIGGER trg_party_ledger_record_insert AFTER INSERT ON payment_records

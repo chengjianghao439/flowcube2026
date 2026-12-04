@@ -5,6 +5,7 @@ const { getCustomerCreditUsed } = require('../../utils/creditExposure')
 const { normalizePagination } = require('../../utils/pagination')
 const { normalizePartyProfile } = require('../../utils/partyProfile')
 const { scopeFilter } = require('../../utils/warehouseScope')
+const { saleDocumentScopeFilter } = require('../../utils/saleDocumentScope')
 const {
   SETTLEMENT_TYPE_NAME,
   normalizeSettlementType,
@@ -141,21 +142,30 @@ async function getPerformance(id, scopeWarehouseIds = null) {
       creditLimit: customer.creditLimit,
       orderCount: 0,
       completedCount: 0,
+      partialCloseCount: 0,
       totalOrderAmount: 0,
       returnCount: 0,
       returnAmount: 0,
       returnRate: null,
       unpaidReceivableAmount: 0,
-      overdueCount: 0,
+      overdueReceivableCount: 0,
+      collectionRate: null,
       recentOrders: [],
     }
   }
-  const soScope = scopeFilter(scopeWarehouseIds, 'so.warehouse_id')
+  const soScope = saleDocumentScopeFilter(scopeWarehouseIds, 'so.id')
   const srScope = scopeFilter(scopeWarehouseIds, 'sr.warehouse_id')
   const [soRows] = await pool.query(
     `SELECT so.id, so.order_no,
             DATE_FORMAT(so.created_at, '%Y-%m-%d') AS order_date,
             so.status,
+            CASE
+              WHEN EXISTS (
+                SELECT 1 FROM sale_order_events soe
+                 WHERE soe.sale_order_id = so.id AND soe.event_type = 'partial_ship_closed'
+              ) THEN 'partial_ship_closed'
+              ELSE so.closed_reason
+            END AS closed_reason,
             GREATEST(0, so.total_amount - COALESCE(so.discount_amount, 0)) AS net_amount
        FROM sale_orders so
       WHERE so.customer_id = ? AND so.deleted_at IS NULL AND so.status IN (2, 3, 4, 6)${soScope.sql}
@@ -168,30 +178,41 @@ async function getPerformance(id, scopeWarehouseIds = null) {
       WHERE sr.customer_id = ? AND sr.deleted_at IS NULL AND sr.status = 3${srScope.sql}`,
     [id, ...srScope.params],
   )
+  // 限仓用户仅统计其授权仓库整单关联的应收记录，避免越权读取其他仓库或全局手工账款
+  const arScopeSql = Array.isArray(scopeWarehouseIds)
+    ? ` AND pr.order_id IS NOT NULL${soScope.sql}`
+    : ''
+  const arScopeParams = Array.isArray(scopeWarehouseIds) ? soScope.params : []
   const [[arRow]] = await pool.query(
-    `SELECT COALESCE(SUM(pr.balance), 0) AS unpaid_amount,
-            SUM(CASE WHEN pr.due_date IS NOT NULL AND pr.due_date < CURDATE() AND pr.balance > 0 THEN 1 ELSE 0 END) AS overdue_count
+    `SELECT COALESCE(SUM(CASE WHEN pr.status IN (1, 2) THEN pr.balance ELSE 0 END), 0) AS unpaid_amount,
+            SUM(CASE WHEN pr.status IN (1, 2) AND pr.due_date IS NOT NULL AND pr.due_date < CURDATE() AND pr.balance > 0 THEN 1 ELSE 0 END) AS overdue_count,
+            COALESCE(SUM(CASE WHEN pr.status IN (1, 2, 3) THEN pr.total_amount ELSE 0 END), 0) AS total_ar_amount,
+            COALESCE(SUM(CASE WHEN pr.status IN (1, 2, 3) THEN pr.paid_amount ELSE 0 END), 0) AS paid_ar_amount
        FROM payment_records pr
        LEFT JOIN sale_orders so ON so.id = pr.order_id
-      WHERE pr.type = 2 AND pr.status IN (1, 2)
-        AND COALESCE(so.customer_id, pr.party_id) = ?`,
-    [id],
+      WHERE pr.type = 2 AND pr.status IN (1, 2, 3)
+        AND COALESCE(so.customer_id, pr.party_id) = ?${arScopeSql}`,
+    [id, ...arScopeParams],
   )
 
   let completedCount = 0
+  let partialCloseCount = 0
   let totalOrderAmount = 0
   const recentOrders = []
   for (const r of soRows) {
     const status = Number(r.status)
+    const closedReason = r.closed_reason || null
     const netAmount = Math.round(Number(r.net_amount || 0) * 100) / 100
     totalOrderAmount += netAmount
     if (status === 4) completedCount += 1
+    if (closedReason === 'partial_ship_closed' || closedReason === 'partial_ship_close') partialCloseCount += 1
     if (recentOrders.length < 8) {
       recentOrders.push({
         id: Number(r.id),
         orderNo: r.order_no,
         orderDate: r.order_date,
         status,
+        closedReason,
         netAmount,
       })
     }
@@ -199,18 +220,22 @@ async function getPerformance(id, scopeWarehouseIds = null) {
   totalOrderAmount = Math.round(totalOrderAmount * 100) / 100
   const returnCount = Number(retRow?.return_count || 0)
   const returnAmount = Math.round(Number(retRow?.return_amount || 0) * 100) / 100
+  const totalArAmount = Number(arRow?.total_ar_amount || 0)
+  const paidArAmount = Number(arRow?.paid_ar_amount || 0)
   return {
     customerId: customer.id,
     customerName: customer.name,
     creditLimit: customer.creditLimit,
     orderCount: soRows.length,
     completedCount,
+    partialCloseCount,
     totalOrderAmount,
     returnCount,
     returnAmount,
     returnRate: totalOrderAmount > 0 ? Math.round((returnAmount / totalOrderAmount) * 1000) / 10 : null,
     unpaidReceivableAmount: Math.round(Number(arRow?.unpaid_amount || 0) * 100) / 100,
-    overdueCount: Number(arRow?.overdue_count || 0),
+    overdueReceivableCount: Number(arRow?.overdue_count || 0),
+    collectionRate: totalArAmount > 0 ? Math.min(100, Math.round((paidArAmount / totalArAmount) * 1000) / 10) : null,
     recentOrders,
   }
 }

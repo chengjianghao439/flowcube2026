@@ -232,7 +232,12 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null, authC
          FROM print_jobs j
          INNER JOIN packages p ON p.id = j.ref_id AND j.ref_type = 'package'
          INNER JOIN warehouse_tasks wt ON wt.id = p.warehouse_task_id
-         LEFT JOIN picking_wave_tasks pwt ON pwt.task_id = wt.id
+         LEFT JOIN (
+           SELECT pwt_in.task_id, MAX(pwt_in.wave_id) AS wave_id
+           FROM picking_wave_tasks pwt_in
+           INNER JOIN picking_waves pw_in ON pw_in.id = pwt_in.wave_id AND pw_in.status <> 5
+           GROUP BY pwt_in.task_id
+         ) pwt ON pwt.task_id = wt.id
          LEFT JOIN picking_waves pw ON pw.id = pwt.wave_id
          WHERE p.status IN (1, 2) AND wt.deleted_at IS NULL AND wt.status IN (5, 6)
            AND ${printFailureCond} AND ${noNewerSuccessPrintCond}${printSc.sql}

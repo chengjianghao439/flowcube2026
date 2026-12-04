@@ -1,6 +1,7 @@
 const svc = require('./logistics.service')
 const freight = require('./logistics.freight')
 const { successResponse } = require('../../utils/response')
+const { getOperatorFromRequest } = require('../../utils/operator')
 const AppError = require('../../utils/AppError')
 
 const scope = req => req.user?.warehouseIds ?? null
@@ -52,6 +53,7 @@ const voidOne = async (req, res, next) => {
         {
           reason: req.body?.reason || null,
           confirmExternalCancel: Boolean(req.body?.confirmExternalCancel),
+          operator: getOperatorFromRequest(req),
         },
         { warehouseIds: scope(req) },
       ),

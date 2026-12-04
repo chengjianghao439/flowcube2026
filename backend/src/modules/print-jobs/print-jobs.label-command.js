@@ -786,21 +786,54 @@ async function reprintOutboundBarcode(recordId, { createdBy, conn, requestId }) 
   if (!existing) throw new AppError('该箱贴没有打印记录，无法补打', 400, 'PRINT_BARCODE_NO_PRINT_RECORD')
   return enqueuePackageLabelJob({ conn, packageId: recordId, createdBy, requestPurpose: 'reprint', jobUniqueKey: `manual_reprint:${requestId}:${recordId}` })
 }
-async function reprintLogisticsBarcode(recordId, { createdBy, conn, requestId }) {
+async function reprintLogisticsBarcode(recordId, { createdBy, scopeWarehouseIds = null, conn, requestId }) {
   const job = await findByIdWithExecutor(conn, recordId)
   if (job.jobType !== 'waybill' && job.refType !== 'waybill') throw new AppError('该记录不是物流条码打印任务', 400, 'PRINT_BARCODE_CATEGORY_INVALID')
-  let printerId = job.printerId
+  if (!job.content || !String(job.content).trim()) {
+    throw new AppError('该面单记录未保存可打印内容，请先配置面单打印机并在运单详情重新打印', 409, 'PRINT_WAYBILL_CONTENT_EMPTY')
+  }
+  let printerId = null
   let dispatchReason = 'manual_reprint'
-  if (!printerId) {
-    const resolved = await resolvePrinterForJob({ conn, jobType: 'waybill', warehouseId: job.warehouseId }).catch(() => null)
-    if (resolved?.printerId) {
-      printerId = resolved.printerId
-      dispatchReason = resolved.dispatchReason || 'manual_reprint'
+  if (job.printerId) {
+    const [[existingPrinter]] = await conn.query(
+      'SELECT id, warehouse_id, status FROM printers WHERE id = ? AND deleted_at IS NULL',
+      [job.printerId],
+    )
+    const inScope = existingPrinter && (!Array.isArray(scopeWarehouseIds) || (existingPrinter.warehouse_id != null && scopeWarehouseIds.includes(Number(existingPrinter.warehouse_id))))
+    if (existingPrinter && Number(existingPrinter.status) === 1 && inScope) {
+      printerId = Number(existingPrinter.id)
     }
+  }
+  if (!printerId) {
+    const resolved = await resolvePrinterForJob({
+      conn,
+      jobType: 'waybill',
+      contentType: job.contentType || 'zpl',
+      warehouseId: job.warehouseId,
+      requireBinding: true,
+      allowBindingFallback: false,
+    }).catch(() => null)
+    if (resolved?.printerId) {
+      const [[resolvedPrinter]] = await conn.query(
+        'SELECT id, warehouse_id, status FROM printers WHERE id = ? AND deleted_at IS NULL',
+        [resolved.printerId],
+      )
+      if (resolvedPrinter && Number(resolvedPrinter.status) === 1) {
+        if (Array.isArray(scopeWarehouseIds)) {
+          assertBoundWarehouseInScope(scopeWarehouseIds, resolvedPrinter.warehouse_id, '补打面单打印机')
+        }
+        printerId = Number(resolvedPrinter.id)
+        dispatchReason = resolved.dispatchReason || 'manual_reprint'
+      }
+    }
+  }
+  if (!printerId) {
+    throw new AppError('未找到可用的面单打印机，请先在打印配置中绑定当前仓库的面单打印机', 409, 'WAYBILL_PRINTER_UNAVAILABLE')
   }
   return createWithinTransaction(conn, {
     printerId, warehouseId: job.warehouseId, jobType: 'waybill', title: job.title,
     contentType: job.contentType, content: job.content, copies: job.copies || 1, createdBy,
+    scopeWarehouseIds,
     requestPurpose: 'reprint', sourcePrintJobId: job.id,
     dispatchReason, refType: 'waybill', refId: job.refId, refCode: job.refCode,
     jobUniqueKey: `manual_reprint:${requestId}:${recordId}`,
