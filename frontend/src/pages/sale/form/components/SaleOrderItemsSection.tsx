@@ -23,7 +23,7 @@ export function SaleOrderItemsSection({ hasItems, onAdd, children, allowAdd = tr
     }>
       {hasItems ? children : compact ? <div className="flex min-h-32 items-center justify-center px-4 py-6 text-sm text-muted-foreground">尚未添加商品</div> : (
         <div className="flex items-center justify-center gap-4 py-10 text-left">
-          <PackageOpen className="h-9 w-9 shrink-0 text-muted-foreground/50" />
+          <PackageOpen aria-hidden="true" className="h-9 w-9 shrink-0 text-muted-foreground" />
           <div>
             <p className="text-sm font-medium">添加本单商品</p>
           </div>

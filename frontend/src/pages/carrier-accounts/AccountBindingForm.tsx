@@ -66,7 +66,7 @@ export function AccountBindingForm({ data, onSave, canEdit, saving, onDirtyChang
     <form className="min-w-0 space-y-5" onSubmit={e => { e.preventDefault(); void submit(false) }}>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <span className="inline-flex flex-wrap items-center gap-2">
-          <h2 className="text-base font-semibold">{company}月结资料</h2>
+          <h3 className="text-base font-semibold">{company}月结资料</h3>
           {editing && <EditModeBadge />}
           <UnsavedBadge show={dirty} />
         </span>
@@ -89,7 +89,7 @@ export function AccountBindingForm({ data, onSave, canEdit, saving, onDirtyChang
         <dl className="space-y-4 text-sm">
           <div>
             <dt className="text-helper">月结账号</dt>
-            <dd className="mt-0.5 font-medium">{data.monthlyAccount || <span className="font-normal text-muted-foreground">未绑定</span>}</dd>
+            <dd className={`mt-0.5 font-medium ${data.monthlyAccount ? 'font-mono tabular-nums' : ''}`}>{data.monthlyAccount || <span className="font-normal text-muted-foreground">未绑定</span>}</dd>
           </div>
           <div>
             <dt className="text-helper">常用发货服务</dt>
@@ -106,7 +106,7 @@ export function AccountBindingForm({ data, onSave, canEdit, saving, onDirtyChang
       {error && <p role="alert" className="text-sm text-destructive-ink">{error}</p>}
       {canEdit ? <div className="flex flex-wrap gap-3">
         {data.enabled ? (
-          <Button type="button" variant="outline" disabled={saving} onClick={() => void submit(false)}>暂停自动下单</Button>
+          <Button type="button" variant="outline" disabled={saving} onClick={() => void submit(false)}>{saving ? '暂停中…' : '暂停自动下单'}</Button>
         ) : editing ? (
           <>
             <Button type="submit" disabled={saving}>{saving ? '正在保存…' : '保存修改'}</Button>
@@ -116,7 +116,7 @@ export function AccountBindingForm({ data, onSave, canEdit, saving, onDirtyChang
           <>
             <Button type="button" variant="outline" disabled={saving} onClick={() => setEditing(true)}>编辑</Button>
             {data.monthlyAccount && <Button type="button" variant="ghost" disabled={saving} onClick={() => setConfirmUnbind(true)}>解绑账号</Button>}
-            <Button type="button" variant="outline" disabled={saving || !data.canEnable} onClick={() => void submit(true)}>启用自动下单</Button>
+            <Button type="button" variant="outline" disabled={saving || !data.canEnable} onClick={() => void submit(true)}>{saving ? '启用中…' : '启用自动下单'}</Button>
           </>
         )}
       </div> : <p className="text-sm text-muted-foreground">你有查看权限；修改绑定资料请联系拥有承运商编辑权限的同事。</p>}

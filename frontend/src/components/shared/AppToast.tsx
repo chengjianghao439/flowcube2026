@@ -42,27 +42,27 @@ const STYLES: Record<ToastType, {
   Icon:    React.ComponentType<{ className?: string }>
 }> = {
   success: {
-    wrap:    'border-green-200 bg-green-50 dark:border-green-800 dark:bg-green-950/50',
-    icon:    'text-green-600 dark:text-green-400',
-    message: 'text-green-800 dark:text-green-200',
-    close:   'text-green-600/70 hover:text-green-800 dark:text-green-400/70 dark:hover:text-green-200',
-    bar:     'bg-green-600/70 dark:bg-green-400/60',
+    wrap:    'border-success/35 bg-card [background-image:linear-gradient(hsl(var(--success)/0.08),hsl(var(--success)/0.08))]',
+    icon:    'text-success-ink',
+    message: 'text-success-ink',
+    close:   'text-success-ink/75 hover:text-success-ink hover:bg-success/10',
+    bar:     'bg-success/70',
     Icon:    CheckCircle2,
   },
   error: {
-    wrap:    'border-red-200 bg-red-50 dark:border-red-800 dark:bg-red-950/50',
-    icon:    'text-red-600 dark:text-red-400',
-    message: 'text-red-800 dark:text-red-200',
-    close:   'text-red-600/70 hover:text-red-800 dark:text-red-400/70 dark:hover:text-red-200',
-    bar:     'bg-red-600/70 dark:bg-red-400/60',
+    wrap:    'border-destructive/35 bg-card [background-image:linear-gradient(hsl(var(--destructive)/0.08),hsl(var(--destructive)/0.08))]',
+    icon:    'text-destructive-ink',
+    message: 'text-destructive-ink',
+    close:   'text-destructive-ink/75 hover:text-destructive-ink hover:bg-destructive/10',
+    bar:     'bg-destructive/70',
     Icon:    XCircle,
   },
   warning: {
-    wrap:    'border-orange-200 bg-orange-50 dark:border-orange-800 dark:bg-orange-950/50',
-    icon:    'text-orange-600 dark:text-orange-400',
-    message: 'text-orange-800 dark:text-orange-200',
-    close:   'text-orange-600/70 hover:text-orange-800 dark:text-orange-400/70 dark:hover:text-orange-200',
-    bar:     'bg-orange-600/70 dark:bg-orange-400/60',
+    wrap:    'border-warning/35 bg-card [background-image:linear-gradient(hsl(var(--warning)/0.08),hsl(var(--warning)/0.08))]',
+    icon:    'text-warning-ink',
+    message: 'text-warning-ink',
+    close:   'text-warning-ink/75 hover:text-warning-ink hover:bg-warning/10',
+    bar:     'bg-warning/70',
     Icon:    AlertTriangle,
   },
 }
@@ -73,9 +73,11 @@ const MAX_TOASTS = 5
 
 const ToastInstance = memo(function ToastInstance({
   t,
+  placement,
   onRequestClose,
 }: {
   t: ToastItem
+  placement: 'desktop' | 'pda'
   onRequestClose: (id: string) => void
 }) {
   const s = STYLES[t.type]
@@ -123,7 +125,8 @@ const ToastInstance = memo(function ToastInstance({
             type="button"
             aria-label="关闭提示"
             className={cn(
-              '-mr-1 -mt-0.5 ml-auto flex h-5 w-5 shrink-0 items-center justify-center rounded-[6px] transition-colors',
+              'ml-auto flex shrink-0 items-center justify-center rounded-[6px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+              placement === 'pda' ? '-mr-2 -my-2 min-h-11 min-w-11' : '-mr-1 -mt-0.5 h-6 w-6',
               s.close,
             )}
           >
@@ -133,11 +136,11 @@ const ToastInstance = memo(function ToastInstance({
       </div>
 
       <div
-        className="pointer-events-none h-0.5 w-full shrink-0 overflow-hidden bg-black/10 dark:bg-white/10"
+        className="pointer-events-none h-0.5 w-full shrink-0 overflow-hidden bg-foreground/10"
         aria-hidden
       >
         <div
-          className={cn('h-full w-full origin-left', s.bar)}
+          className={cn('fc-toast-progress h-full w-full origin-left', s.bar)}
           style={{
             animation: `fc-toast-countdown ${t.duration}ms linear forwards`,
           }}
@@ -188,13 +191,13 @@ export function AppToast({ placement = 'desktop' }: { placement?: 'desktop' | 'p
   return (
     <Toast.Provider swipeDirection="right" duration={Infinity}>
       {toasts.map(t => (
-        <ToastInstance key={t.id} t={t} onRequestClose={handleRemove} />
+        <ToastInstance key={t.id} t={t} placement={placement} onRequestClose={handleRemove} />
       ))}
 
       <Toast.Viewport className={cn(
         'flex flex-col gap-2 outline-none',
         placement === 'pda'
-          ? 'fixed top-4 left-1/2 z-[9999] w-[calc(100vw-2rem)] max-w-[320px] -translate-x-1/2 [&_.fc-toast]:w-full'
+          ? 'fixed top-[calc(1rem+env(safe-area-inset-top,0px))] left-1/2 z-50 w-[calc(100vw-2rem)] max-w-[320px] -translate-x-1/2 [&_.fc-toast]:w-full'
           : 'desktop-toast-viewport absolute top-2 right-4 z-[var(--desktop-layer-toast,35)] max-w-[calc(100vw-2rem)] [&_.fc-toast]:max-w-full',
       )} />
     </Toast.Provider>

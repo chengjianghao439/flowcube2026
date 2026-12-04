@@ -113,7 +113,7 @@ export default function BaseCrudPage<T extends RowLike>(props: Props<T>) {
   activeRef.current = active
   const tabPath = useContext(TabPathContext)
 
-  const { data, isLoading, isError, error, refetch } = useQuery({ queryKey, queryFn: listQuery })
+  const { data, isLoading, isFetching, isError, error, refetch } = useQuery({ queryKey, queryFn: listQuery })
   const invalidate = () => qc.invalidateQueries({ queryKey: [queryKey[0]] })
 
   const saveMut = useMutation({
@@ -181,7 +181,7 @@ export default function BaseCrudPage<T extends RowLike>(props: Props<T>) {
                   primaryVariant="outline"
                   onPrimaryClick={() => openEdit(row)}
                   items={[
-                    ...(canDelete ? [{ label: '删除', destructive: true, onClick: () => openDelete(row) }] : []),
+                    ...(canDelete ? [{ label: '删除', destructive: true, afterMenuClose: true, onClick: () => openDelete(row) }] : []),
                   ]}
                 /> : canDelete ? <Button size="sm" variant="outline" onClick={() => openDelete(row)}>删除</Button> : null}
               </div>
@@ -209,7 +209,7 @@ export default function BaseCrudPage<T extends RowLike>(props: Props<T>) {
         <EmptyState variant="no-permission" description={`当前账号无权查看${title.replace(/管理$/, '')}。`} />
       ) : isError ? (
         <QueryErrorState error={error} onRetry={() => void refetch()} title={`${title}加载失败`} />
-      ) : <DataTable fluid virtualized scrollLabel={`${title}表格`} columnStorageKey={`base-crud-${queryKey[0]}`} columns={columns} data={list} loading={isLoading} rowKey="id" emptyState={emptyState ?? <EmptyState variant="no-data" title={emptyText ?? `暂无${title.replace(/管理$/, '')}`} description={emptyText ? undefined : renderToolbar ? '当前列表没有匹配记录，可使用上方查询核对筛选范围。' : canCreate ? `使用右上角「${createLabel}」添加记录。` : '当前没有可查看的记录。'} />} />}
+      ) : <DataTable fluid virtualized scrollLabel={`${title}表格`} columnStorageKey={`base-crud-${queryKey[0]}`} columns={columns} data={list} loading={isLoading} isFetching={isFetching} rowKey="id" emptyState={emptyState ?? <EmptyState variant="no-data" title={emptyText ?? `暂无${title.replace(/管理$/, '')}`} description={emptyText ? undefined : renderToolbar ? '当前列表没有匹配记录，可使用上方查询核对筛选范围。' : canCreate ? `使用右上角「${createLabel}」添加记录。` : '当前没有可查看的记录。'} />} />}
       {!isError && !isLoading && <ListSummary total={(data as { pagination?: { total?: number } } | undefined)?.pagination?.total ?? list.length} unit={recordUnit} />}
 
       <Dialog open={formOpen} onOpenChange={v => !v && closeDialog()}>

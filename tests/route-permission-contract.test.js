@@ -47,6 +47,10 @@ const ALLOWED_WITHOUT_PERMISSION = {
     routes: ['POST /error-report'],
     reason: '幂等回执查询与前端错误上报：挂在 authMiddleware 之后，仅按当前用户读自己的回执/写日志，不含业务数据',
   },
+  'users.routes.js': {
+    routes: ['PUT /me', 'POST /me/avatar', 'DELETE /me/avatar'],
+    reason: '登录者自助维护本人资料与头像，挂在 authMiddleware 之后并强制绑定 req.user.userId，strict Zod 拒绝提权字段',
+  },
   'fulfillment.routes.js': {
     routes: ['POST /:type/:id/sync', 'PUT /:type/:id/dates', 'POST /:type/:id/issues', 'PATCH /:type/:id/issues/:issueId'],
     reason: '该模块用服务层 authorize() 同时校验权限码（def.view/def.write）与仓库范围（scopeDocument），不经 requirePermission 中间件',

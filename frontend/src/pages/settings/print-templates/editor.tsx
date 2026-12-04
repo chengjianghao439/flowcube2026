@@ -34,6 +34,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { toast } from '@/lib/toast'
 import { formatDisplayDateTime } from '@/lib/dateTime'
 import PageHeader from '@/components/shared/PageHeader'
+import { UnsavedBadge } from '@/components/shared/EditModeBadge'
 import type { PaperSize, PrintPageMargins, TemplateElement, TemplateLayout, TemplateType } from '@/types/print-template'
 import { isZplTemplateLayout } from '@/types/print-template'
 import {
@@ -682,6 +683,20 @@ export default function PrintTemplateEditor() {
     setSelectedIds([newEl.id])
   }
 
+  /** 点击/回车字段列表直接插入画布，按已有元素数量轻微错位避免重叠遮挡 */
+  function handlePaletteInsert(field: PrintFieldDef) {
+    if (preview) return
+    const offset = (elementsRef.current.length % 6) * 4
+    const defW = field.defaultW ?? 80
+    const defH = field.defaultH ?? 7
+    const xMm = Math.round(clampVal((paper.w - defW) / 2 + offset, 2, Math.max(2, paper.w - defW)))
+    const yMm = Math.round(clampVal(Math.min(paper.h / 4, 12) + offset, 2, Math.max(2, paper.h - defH)))
+    snapshot()
+    const newEl = mkElement(field, xMm, yMm, isZplLabelType(type))
+    setElements(prev => [...prev, newEl])
+    setSelectedIds([newEl.id])
+  }
+
   // ── Element mouse-drag (move) ────────────────────────────────
   function handleElementMouseDown(e: React.MouseEvent, el: TemplateElement) {
     if (preview) return
@@ -893,8 +908,10 @@ export default function PrintTemplateEditor() {
   // isNew 不需要 hydrated（新建页没有远程数据）；编辑页等 remote 加载完成
   if (!isNew && (!validId || isError || (isPaused && hydrated === null))) {
     return <div className="space-y-4">
-      <PageHeader title="打印模板" description="查看或编辑打印版式。" actions={<Button variant="outline" onClick={() => navigate(getWorkspaceListPath('/settings/print-templates'))}>返回列表</Button>} />
-      {!validId ? <p>模板编号无效</p> : <QueryErrorState title={isPaused ? '正在等待网络连接' : '模板加载失败'} error={error} onRetry={refetch} />}
+      <PageHeader title="打印模板" description="查看或编辑打印版式。" actions={<Button type="button" variant="outline" onClick={() => navigate(getWorkspaceListPath('/settings/print-templates'))}>返回列表</Button>} />
+      {!validId
+        ? <div role="alert" className="rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm text-destructive-ink">模板编号无效</div>
+        : <QueryErrorState title={isPaused ? '正在等待网络连接' : '模板加载失败'} error={error} onRetry={refetch} />}
     </div>
   }
   if (!isNew && (isLoading || hydrated !== Number(id))) {
@@ -903,7 +920,7 @@ export default function PrintTemplateEditor() {
         <PageHeader title="编辑打印模板"
         description="核对模板字段、纸张与打印版式。"  />
         <div className="flex flex-1 items-center justify-center gap-2 text-sm text-muted-foreground">
-          <Loader2 className="size-4 animate-spin" />
+          <Loader2 className="size-4 motion-safe:animate-spin" />
           正在加载模板…
         </div>
       </div>
@@ -915,7 +932,8 @@ export default function PrintTemplateEditor() {
     <div className="desktop-print-editor flex h-full min-h-0 flex-col gap-5 overflow-hidden">
       <PageHeader
         title={isNew ? '新建打印模板' : `${canManage ? '编辑' : '查看'}打印模板 #${id}`}
-        description={`${preview ? '画布下方显示真实纸张尺寸，保存后打印以预览为准。' : '从字段列表拖入元素，点选后拖动、缩放或修改属性，按 Delete 删除。画布下方显示真实纸张尺寸，打印以预览为准。'}${isZplLabelType(type) ? '打印时按毫米坐标生成 ZPL。' : ''}`}
+        status={canManage ? <UnsavedBadge show={isDirty} /> : undefined}
+        description={`${preview ? '画布下方显示真实纸张尺寸，保存后打印以预览为准。' : '从字段列表拖拽或点击添加元素，点选后拖动、缩放或修改属性，按 Delete 删除。画布下方显示真实纸张尺寸，打印以预览为准。'}${isZplLabelType(type) ? '打印时按毫米坐标生成 ZPL。' : ''}`}
         actions={<>
           {!preview && (
             <div className="flex items-center gap-1">
@@ -962,7 +980,7 @@ export default function PrintTemplateEditor() {
           </Button>}
 
           {canManage && <Button type="button" onClick={handleSave} disabled={isPending} className="gap-1.5">
-            {isPending ? <Loader2 className="size-4 animate-spin" /> : <Save className="size-4" />}
+            {isPending ? <Loader2 className="size-4 motion-safe:animate-spin" /> : <Save className="size-4" />}
             {isPending ? '保存中…' : '保存'}
           </Button>}
         </>}
@@ -1002,6 +1020,7 @@ export default function PrintTemplateEditor() {
                 onComplete={endInputEdit}
                 className="h-9 w-[4.25rem] text-sm"
                 title="宽度 mm"
+                aria-label="纸张宽度 mm"
               />
               <span className="text-muted-foreground">×</span>
               <LayoutNumberInput
@@ -1014,6 +1033,7 @@ export default function PrintTemplateEditor() {
                 onComplete={endInputEdit}
                 className="h-9 w-[4.25rem] text-sm"
                 title="高度 mm"
+                aria-label="纸张高度 mm"
               />
               <span className="text-xs text-muted-foreground">宽×高</span>
               <Select value={String(dpi)} onValueChange={value => { snapshot(); setDpi(value === '300' ? 300 : 203) }}>
@@ -1027,7 +1047,7 @@ export default function PrintTemplateEditor() {
                 type="button"
                 variant="outline"
                 size="sm"
-                className="h-8 text-xs"
+                className="h-9 text-xs tabular-nums"
                 onClick={() => { setCanvasWidthMm(75); setCanvasHeightMm(50) }}
               >
                 75×50
@@ -1036,7 +1056,7 @@ export default function PrintTemplateEditor() {
                 type="button"
                 variant="outline"
                 size="sm"
-                className="h-8 text-xs"
+                className="h-9 text-xs tabular-nums"
                 onClick={() => { setCanvasWidthMm(80); setCanvasHeightMm(200) }}
               >
                 80×200
@@ -1045,7 +1065,7 @@ export default function PrintTemplateEditor() {
                 type="button"
                 variant="outline"
                 size="sm"
-                className="h-8 text-xs"
+                className="h-9 text-xs tabular-nums"
                 onClick={() => { setCanvasWidthMm(58); setCanvasHeightMm(150) }}
               >
                 58×150
@@ -1065,7 +1085,7 @@ export default function PrintTemplateEditor() {
           )}
 
           {isZplLabelType(type) && (
-            <Button type="button" variant="outline" size="sm" className="gap-1.5" onClick={restoreLabelLayout}>
+            <Button type="button" variant="outline" size="sm" className="h-9 gap-1.5" onClick={restoreLabelLayout}>
               <RotateCcw className="size-3.5" />
               恢复默认布局
             </Button>
@@ -1087,6 +1107,7 @@ export default function PrintTemplateEditor() {
                     onComplete={endInputEdit}
                     className="h-9 w-10 px-2 text-sm"
                     title={`页面${zh}边距 mm`}
+                    aria-label={`页面${zh}边距 mm`}
                   />
                 </div>
               ))}
@@ -1108,7 +1129,7 @@ export default function PrintTemplateEditor() {
               >
                 <ZoomOut className="size-3.5" />
               </Button>
-              <span className="min-w-[2.75rem] text-center text-xs text-muted-foreground">
+              <span className="min-w-[2.75rem] text-center text-xs tabular-nums text-muted-foreground">
                 {Math.round(editorZoom * 100)}%
               </span>
               <Button
@@ -1164,8 +1185,9 @@ export default function PrintTemplateEditor() {
             <div id={fieldsPanelId} className={fieldsOpen ? 'flex min-h-0 shrink-0' : 'hidden'}>
               <PalettePanel
                 fields={paletteFields}
-                hint={isZplLabelType(type) ? '拖拽条码或文字到画布' : undefined}
+                hint={isZplLabelType(type) ? '拖拽或点击添加条码/文字' : undefined}
                 onDragStart={handlePaletteDragStart}
+                onInsertField={handlePaletteInsert}
                 layers={elements}
                 selectedIds={selectedIds}
                 onSelectLayer={(id, additive) =>
@@ -1199,10 +1221,12 @@ export default function PrintTemplateEditor() {
           >
             <div className="mx-auto flex max-w-full flex-wrap items-center justify-center gap-2 text-xs text-muted-foreground" role="status">
               {realPreview.source && <span className="max-w-full break-words">真实数据：{realPreview.source.sourceLabel}</span>}
-              {realPreview.isError ? <>
+              {realPreview.isError ? (
+                <span className="inline-flex flex-wrap items-center gap-1.5 rounded-md border border-destructive/30 bg-destructive/5 px-2.5 py-1 text-destructive-ink">
                   <span>{(realPreview.error as { status?: number }).status === 403 ? '暂无可用业务数据（无查看权限）' : '真实数据加载失败，保留当前模板'}</span>
-                  <Button variant="ghost" size="sm" onClick={() => { void realPreview.refetch() }}>重试</Button>
-                </>
+                  <Button type="button" variant="ghost" size="sm" className="h-6 px-2 text-xs" onClick={() => { void realPreview.refetch() }}>重试</Button>
+                </span>
+              )
                 : !realPreview.source && (realPreview.isPending ? <span>正在加载真实数据…</span>
                   : <span>暂无可用业务数据，保留当前模板</span>)}
               {preview && <span>· 预览模式</span>}
@@ -1212,7 +1236,7 @@ export default function PrintTemplateEditor() {
             <div
               ref={canvasRef}
               style={{ width: canvasW, height: canvasH, position: 'relative' }}
-              className={`mx-auto shrink-0 bg-white shadow-xl ring-1 ring-border/30 ${!preview ? 'cursor-crosshair' : ''}`}
+              className={`mx-auto shrink-0 bg-white text-neutral-900 shadow-xl ring-1 ring-border/30 ${!preview ? 'cursor-crosshair' : ''}`}
               onDragOver={handleCanvasDragOver}
               onDrop={handleCanvasDrop}
               onPointerDown={e => {
@@ -1283,7 +1307,7 @@ export default function PrintTemplateEditor() {
                   bottom: margins.bottom * canvasScale,
                   left: margins.left * canvasScale,
                   right: margins.right * canvasScale,
-                  border: '1px dashed rgba(245,158,11,0.45)',
+                  border: '1px dashed hsl(var(--warning) / 0.45)',
                   pointerEvents: 'none', zIndex: 1,
                 }} />
               )}
@@ -1331,8 +1355,7 @@ export default function PrintTemplateEditor() {
               {/* 坐标 HUD（评审 P2）：选中元素的位置/尺寸读数，拖动实时更新——不用移开视线看属性面板 */}
               {!preview && selected && (
                 <div
-                  className="pointer-events-none absolute right-1 top-1 z-40 rounded bg-white/90 px-1.5 py-0.5 font-mono text-xs text-foreground/70"
-                  style={{ boxShadow: '0 1px 3px rgba(0,0,0,0.15)' }}
+                  className="pointer-events-none absolute right-1 top-1 z-40 rounded border border-border bg-card/95 px-1.5 py-0.5 font-mono text-xs tabular-nums text-foreground shadow-sm"
                 >
                   X {selected.x} · Y {selected.y} · {selected.width}×{selected.height} mm
                 </div>
@@ -1340,7 +1363,7 @@ export default function PrintTemplateEditor() {
 
               {!preview && marqueeActive && (
                 <div
-                  className="pointer-events-none absolute z-40 border border-dashed bg-blue-500/5"
+                  className="pointer-events-none absolute z-40 border border-dashed border-primary bg-primary/10"
                   style={{
                     left: marqueeRect.minX,
                     top: marqueeRect.minY,
@@ -1351,14 +1374,14 @@ export default function PrintTemplateEditor() {
               )}
 
               {elements.length === 0 && (
-                <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-muted-foreground pointer-events-none">
+                <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-neutral-500 pointer-events-none">
                   <Table2 className="size-10" />
                   <p className="text-sm">{preview || fieldsOpen ? '从左侧拖拽字段到这里' : '展开字段列表后拖入字段'}</p>
                 </div>
               )}
             </div>
 
-            <p className="mx-auto text-xs text-muted-foreground">
+            <p className="mx-auto text-xs tabular-nums text-muted-foreground">
               {paper.label} · {paper.w} × {paper.h} mm · {elements.length} 个元素
             </p>
           </div>

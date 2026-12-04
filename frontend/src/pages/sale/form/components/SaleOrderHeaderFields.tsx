@@ -112,7 +112,7 @@ export function SaleOrderHeaderFields({
             </SelectContent>
           </Select>
           {carrierError && !headerReadOnly && retryCarriers && (
-            <button type="button" aria-label="重试加载承运商" className="text-xs font-medium text-primary hover:underline" onClick={() => apply(retryCarriers)}>重试</button>
+            <button type="button" aria-label="重试加载承运商" className="rounded-sm text-xs font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => apply(retryCarriers)}>重试</button>
           )}
         </div>
         <div className="space-y-1.5 [&_label]:text-xs [&_label]:text-muted-foreground">
@@ -138,7 +138,7 @@ export function SaleOrderHeaderFields({
       <div className={cn('border-t border-border', compact ? 'my-3' : 'my-4')} />
       <div className="mb-2 flex items-center justify-between gap-3">
         <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">{!compact && <MapPin className="h-3.5 w-3.5 text-primary" />}收货信息</div>
-        {!headerReadOnly && <button type="button" onClick={openAddrBook} className="text-xs font-medium text-primary hover:underline">从地址簿选择</button>}
+        {!headerReadOnly && <button type="button" onClick={openAddrBook} className="rounded-sm text-xs font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">从地址簿选择</button>}
       </div>
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-12">
         <div className="space-y-1.5 [&_label]:text-xs [&_label]:text-muted-foreground xl:col-span-2">

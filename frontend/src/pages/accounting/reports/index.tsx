@@ -1,5 +1,6 @@
 import { amount } from '@/lib/format'
 import KeepAliveSection from '@/components/shared/KeepAliveSection'
+import { PeriodPicker } from '@/components/shared/PeriodPicker'
 import { FilterCard } from '@/components/shared/FilterCard'
 import { ReportTable } from '@/components/shared/ReportTable'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
@@ -10,7 +11,6 @@ import { QueryErrorState } from '@/components/shared/QueryErrorState'
  */
 import { useId, useState } from 'react'
 import { CheckCircle2, AlertTriangle } from 'lucide-react'
-import { Input } from '@/components/ui/input'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import PageHeader from '@/components/shared/PageHeader'
 import { cn } from '@/lib/utils'
@@ -33,7 +33,9 @@ function SimpleReport({ rows, loading }: { rows: ReportRow[]; loading: boolean }
   return (
     <ReportTable className="w-full text-sm">
       <tbody>
-        {rows.map((r, i) => (
+        {rows.length === 0 ? (
+          <tr><td colSpan={2} className="px-4 py-6 text-center text-muted-foreground">暂无数据</td></tr>
+        ) : rows.map((r, i) => (
           <tr key={i} className={cn('border-b border-border/40', r.bold && 'bg-muted/20 font-semibold')}>
             <td className="px-4 py-2.5">{r.name}</td>
             <td className="px-4 py-2.5 text-right tabular-nums">{m(r.amount)}</td>
@@ -72,7 +74,7 @@ function BalanceSheetView({ period }: { period: string }) {
       <ReportTable className="w-full text-sm">
         <tbody>
           {items.length === 0 ? (
-            <tr><td className="px-4 py-3 text-muted-foreground">无</td></tr>
+            <tr><td colSpan={2} className="px-4 py-3 text-muted-foreground">无</td></tr>
           ) : items.map((it, i) => (
             <tr key={i} className="border-b border-border/40">
               <td className="px-4 py-2.5">{it.code !== '——' && <span className="mr-1 font-mono text-doc-code-muted">{it.code}</span>}{it.name}</td>
@@ -86,7 +88,7 @@ function BalanceSheetView({ period }: { period: string }) {
   )
   return (
     <div>
-      <div className="mb-3 flex items-center gap-2 text-sm">
+      <div className="mb-3 flex items-center gap-2 text-sm tabular-nums" role={data.balanced ? undefined : 'alert'}>
         {data.balanced
           ? <><CheckCircle2 className="h-4 w-4 text-success-ink" /><span>资产 {m(data.assetTotal)} = 负债+所有者权益 {m(data.liabEquityTotal)}，会计等式成立</span></>
           : <><AlertTriangle className="h-4 w-4 text-warning-ink" /><span className="text-warning-ink">资产 {m(data.assetTotal)} ≠ 负债+权益 {m(data.liabEquityTotal)}</span></>}
@@ -121,7 +123,7 @@ export default function ReportsPage() {
           {TABS.map(item => <ToggleGroupItem key={item.key} value={item.key}>{item.label}</ToggleGroupItem>)}
         </ToggleGroup>
         <label htmlFor={periodId} className="ml-2 text-sm text-muted-foreground">会计期间</label>
-        <Input id={periodId} value={period} onChange={e => setPeriod(e.target.value.replace(/\D/g, '').slice(0, 6))} placeholder="YYYYMM" className="h-9 w-36 font-mono" />
+        <PeriodPicker id={periodId} value={period} onChange={setPeriod} />
         {tab === 'balance' && <span className="text-xs text-muted-foreground">期末时点</span>}
       </FilterCard>
 

@@ -2,12 +2,12 @@ import { AppliedDateRange } from '@/components/shared/AppliedDateRange'
 import { OrderStatusFilter } from '@/components/shared/OrderStatusFilter'
 import { TRANSFER_STATUS_OPTIONS } from './constants'
 import { useWorkspaceSearchParams } from '@/hooks/useWorkspaceSearchParams'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS, type PermissionCode } from '@/lib/permission-codes'
 import { useNavigate } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { X } from 'lucide-react'
+import { QueryChips } from '@/components/shared/QueryChips'
 import PageHeader from '@/components/shared/PageHeader'
 import DataTable from '@/components/shared/DataTable'
 import ListSummary from '@/components/shared/ListSummary'
@@ -17,6 +17,7 @@ import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { AppDialog } from '@/components/shared/AppDialog'
 import { LimitedTextarea } from '@/components/shared/LimitedTextarea'
 import { Button } from '@/components/ui/button'
+import { Label } from '@/components/ui/label'
 import TableActionsMenu from '@/components/shared/TableActionsMenu'
 import { getTransferListApi, confirmTransferApi, cancelTransferApi, forceCloseTransferApi } from '@/api/transfer'
 import { downloadExport } from '@/lib/exportDownload'
@@ -55,6 +56,7 @@ export default function TransferPage() {
   // 无法嵌入文本输入框，这里不能复用它）
   const [forceCloseState, setForceCloseState] = useState<{ open: boolean; id: number | null }>({ open: false, id: null })
   const [forceCloseReason, setForceCloseReason] = useState('')
+  const forceCloseReasonId = useId()
 
   // ── 当前生效的筛选（全部存于 URL 参数，刷新/分享可保留） ──
   const keyword       = readStringParam(searchParams, 'keyword')
@@ -204,12 +206,12 @@ export default function TransferPage() {
       return <SoftStatusLabel label={(row as TransferOrder).statusName} tone={tone} />
     } },
     { key: 'operatorName', title: '经办人', width: 112, minWidth: 112 },
-    { key: 'createdAt', title: '创建时间', width: 160, render: (v) => formatDisplayDateTime(v) },
+    { key: 'createdAt', title: '创建时间', width: 160, render: (v) => <span className="tabular-nums">{formatDisplayDateTime(v)}</span> },
     {
       key: 'remark', title: '备注', expandableText: true, width: 200,
       render: (v) => v
         ? <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere] text-xs text-muted-foreground" title={String(v)}>{String(v)}</span>
-        : <span className="text-xs text-muted-foreground/50">—</span>
+        : <span className="text-xs text-muted-foreground">—</span>
     },
     { key: 'id', title: '操作', width: 120, render: (_, row) => {
       const r = row as TransferOrder
@@ -268,15 +270,12 @@ export default function TransferPage() {
         <div className="fc-filter-bar-filters" aria-label="已应用筛选">
           <AppliedDateRange label="创建日期" startDate={effectiveStartDate} endDate={effectiveEndDate}
             onClear={() => updateParams({ startDate: null, endDate: null, range: 'all', page: 1 })} />
-          {chips.map(c => (
-            <span key={c.key} className="fc-query-chip">
-              {c.label}
-              <button type="button" onClick={c.onRemove} className="text-muted-foreground/70 hover:text-foreground" aria-label={`移除「${c.label}」`}>
-                <X className="h-3 w-3" />
-              </button>
-            </span>
-          ))}
-          {(chips.length > 0 || statusFilter || effectiveStartDate || effectiveEndDate) && <Button size="sm" variant="ghost" onClick={clearAll}>清空</Button>}
+          <QueryChips
+            inline
+            chips={chips.map(c => ({ key: c.key, text: c.label, onClear: c.onRemove }))}
+            onClearAll={clearAll}
+            showClearAll={chips.length > 0 || Boolean(statusFilter || effectiveStartDate || effectiveEndDate)}
+          />
         </div>
       </div>
 
@@ -295,9 +294,7 @@ export default function TransferPage() {
         onCancel={closeConfirm}
       />
 
-      <AppDialog formDialog descriptionInHeader description={<>{<>
-            仅用于运输途中货物丢失、长期无法送达等无法正常扫码入库的情况。确认后，在途库存条码按运输损耗核销：不退回调出仓，也不计入调入仓；调拨单直接标记为已完成，不能撤回。
-          </>}</>}
+      <AppDialog formDialog descriptionInHeader description="仅用于运输途中货物丢失、长期无法送达等无法正常扫码入库的情况。确认后，在途库存条码按运输损耗核销：不退回调出仓，也不计入调入仓；调拨单直接标记为已完成，不能撤回。"
         open={can(PERMISSIONS.TRANSFER_ORDER_FORCE_CLOSE) && forceCloseState.open && canActOnTransfer(forceCloseState.id, [3])}
         onOpenChange={(v) => { if (!v && pendingId !== forceCloseState.id) setForceCloseState({ open: false, id: null }) }}
         dialogId="transfer-force-close-dialog"
@@ -326,9 +323,10 @@ export default function TransferPage() {
           </div>
         }
       >
-        <div className="space-y-4 text-sm leading-6">
-
+        <div className="space-y-1.5 text-sm leading-6">
+          <Label htmlFor={forceCloseReasonId}>异常了结原因 *</Label>
           <LimitedTextarea
+            id={forceCloseReasonId}
             maxLength={200}
             placeholder="请填写异常了结原因（必填，会记入操作记录）"
             value={forceCloseReason}

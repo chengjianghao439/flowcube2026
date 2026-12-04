@@ -143,12 +143,12 @@ export default function UserFormDialog({ open, onClose, editUser }: UserFormDial
   return (
     <>
     <Dialog open={open} onOpenChange={v => { if (!v) draft.requestClose() }}>
-      <DialogContent ref={draft.contentRef} onFocusCapture={draft.rememberFocus} className="fc-form-dialog flex max-h-[calc(100dvh-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-2xl">
-        <DialogHeader description={<>{<>
-            {isEdit && editUser
+      <DialogContent ref={draft.contentRef} onFocusCapture={draft.rememberFocus} className="fc-form-dialog sm:max-w-2xl">
+        <DialogHeader description={
+            isEdit && editUser
               ? <>正在编辑账号 <span className="font-medium text-foreground">{editUser.username}</span>。{isOperatorSuperAdmin ? '修改账号后，下次登录需使用新账号。' : '只有超级管理员可以修改登录账号。'}原密码无法查看，可在用户列表中重置。</>
-              : '填写登录信息并选择角色；新账号创建后默认启用。'}
-          </>}</>} className="shrink-0 px-6 pb-4 pt-6">
+              : '填写登录信息并选择角色；新账号创建后默认启用。'
+          }>
           {/* 编辑态与默认（新增）态一眼可分 */}
           <DialogTitle className="flex flex-wrap items-center gap-2">
             {isEdit ? '编辑用户' : '新增用户'}
@@ -158,8 +158,8 @@ export default function UserFormDialog({ open, onClose, editUser }: UserFormDial
 
         </DialogHeader>
 
-        <form onSubmit={handleSubmit} noValidate className="flex min-h-0 flex-col overflow-hidden">
-          <div className="fc-form-dialog-body grid min-h-0 grid-cols-1 gap-x-5 gap-y-4 overflow-y-auto px-6 py-4 sm:grid-cols-2">
+        <form onSubmit={handleSubmit} noValidate className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          <div className="fc-form-dialog-body grid grid-cols-1 gap-x-5 gap-y-4 sm:grid-cols-2">
           <h3 className="border-b pb-2 text-sm font-semibold sm:col-span-2">账号信息</h3>
           <div className="space-y-2">
             <Label htmlFor="form-username">账号 <span className="text-destructive-ink">*</span></Label>
@@ -226,7 +226,7 @@ export default function UserFormDialog({ open, onClose, editUser }: UserFormDial
                 ))}
               </SelectContent>
             </Select>
-            {departmentsError && <p className="text-sm text-destructive-ink">部门加载失败。<button type="button" className="underline" onClick={() => void refetchDepartments()}>重试</button></p>}
+            {departmentsError && <p className="text-sm text-destructive-ink">部门加载失败。<button type="button" className="rounded-sm underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => void refetchDepartments()}>重试</button></p>}
           </div>
 
           <h3 className="border-b pb-2 text-sm font-semibold sm:col-span-2">访问权限</h3>
@@ -262,7 +262,7 @@ export default function UserFormDialog({ open, onClose, editUser }: UserFormDial
               ))}
             </div>
             {rolesLoading && <p className="text-sm text-muted-foreground">正在加载角色…</p>}
-            {rolesError && <p className="text-sm text-destructive-ink">角色加载失败。<button type="button" className="underline" onClick={() => void refetchRoles()}>重试</button></p>}
+            {rolesError && <p className="text-sm text-destructive-ink">角色加载失败。<button type="button" className="rounded-sm underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => void refetchRoles()}>重试</button></p>}
             {!rolesLoading && !rolesError && roles.length === 0 && <p className="text-sm text-muted-foreground">暂无可分配角色，请联系管理员。</p>}
             {currentRoleHidden && <p className="text-sm text-foreground/80">当前角色不可选；保存其他资料时会保留原角色。</p>}
             {fieldErrors.roleId && <p id="form-role-error" className="text-sm text-destructive-ink">{fieldErrors.roleId}</p>}
@@ -313,7 +313,7 @@ export default function UserFormDialog({ open, onClose, editUser }: UserFormDial
           )}
           </div>
 
-          <DialogFooter className="shrink-0 border-t px-6 py-4">
+          <DialogFooter>
             <Button type="button" variant="outline" onClick={draft.requestClose} disabled={isPending}>
               取消
             </Button>

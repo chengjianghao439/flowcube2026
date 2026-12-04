@@ -6,6 +6,7 @@ import { Capacitor, type PluginListenerHandle } from '@capacitor/core'
 import { App } from '@capacitor/app'
 import type { PdaVersionInfo } from '@/hooks/usePdaUpdate'
 import { PdaAppUpdate } from '@/lib/pdaNativeUpdate'
+import { Button } from '@/components/ui/button'
 import PdaDialog from './PdaDialog'
 
 interface Props {
@@ -234,42 +235,52 @@ export default function PdaUpdateDialog({ version, onDismiss }: Props) {
 
   return (
     <PdaDialog title={`发现新版本 v${version.version}`} description="安装状态以设备报告的版本为准" onDismiss={dismiss} footer={
-      <div className="flex gap-3">
+      <div className="flex flex-wrap gap-3">
         {!terminal && (
-          <button
+          <Button
             type="button"
+            size="pda"
             onClick={stage === 'permission' ? openSettings : handleUpdate}
             disabled={busy}
-            className="flex-1 rounded-xl bg-primary py-3 font-bold text-primary-foreground motion-safe:active:scale-95 disabled:opacity-60"
+            className="flex-1 rounded-xl px-4 font-bold"
           >
             {actionText}
-          </button>
+          </Button>
         )}
-        <button
+        <Button
           type="button"
+          variant="outline"
+          size="pda"
           onClick={dismiss}
           disabled={!canDismiss}
-          className="rounded-xl border border-border bg-background px-5 py-3 text-sm text-muted-foreground motion-safe:active:scale-95 disabled:opacity-60"
+          className="rounded-xl px-5 text-sm"
         >
           {terminal ? '关闭' : stage === 'downloading' ? (native ? '后台继续' : '取消下载') : '稍后更新'}
-        </button>
+        </Button>
       </div>
     }>
       {version.releaseNote && (
         <div className="mb-4 rounded-2xl border border-border bg-muted/40 p-3">
           <p className="mb-1 text-xs font-semibold text-muted-foreground">更新内容</p>
-          <p className="text-sm text-foreground">{version.releaseNote}</p>
+          <p className="text-sm text-foreground whitespace-pre-line break-words">{version.releaseNote}</p>
         </div>
       )}
       {version.size > 0 && (
-        <p className="mb-4 text-xs text-muted-foreground">文件大小：{formatSize(version.size)}</p>
+        <p className="mb-4 text-xs text-muted-foreground tabular-nums">文件大小：{formatSize(version.size)}</p>
       )}
       {stage === 'downloading' && (
         <div className="mb-4">
           <div className="mb-1 flex justify-between text-xs text-muted-foreground">
-            <span>正在下载更新包</span><span>{progress}%</span>
+            <span>正在下载更新包</span><span className="tabular-nums">{progress}%</span>
           </div>
-          <div className="h-2 rounded-full bg-muted">
+          <div
+            role="progressbar"
+            aria-valuenow={progress}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-label="下载进度"
+            className="h-2 rounded-full bg-muted"
+          >
             <div className="h-2 rounded-full bg-primary transition-all motion-reduce:transition-none" style={{ width: `${progress}%` }} />
           </div>
         </div>

@@ -265,14 +265,14 @@ export function PackSkuProgressCard({
               <div className="min-w-0">
                 <p className="font-medium text-foreground [overflow-wrap:anywhere]">{row.productName}</p>
                 {row.productCode && (
-                  <p className="font-mono text-[11px] text-muted-foreground [overflow-wrap:anywhere]">{row.productCode}</p>
+                  <p className="font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">{row.productCode}</p>
                 )}
               </div>
               <div className="shrink-0 text-right tabular-nums">
                 <p className={done ? 'font-semibold text-success-ink' : 'font-semibold text-foreground'}>
                   {formatQty(row.packedQty)} / {formatQty(row.targetQty)} {row.unit}
                 </p>
-                <p className={`text-[11px] ${done ? 'text-success-ink' : 'text-warning-ink'}`}>
+                <p className={`text-xs ${done ? 'text-success-ink' : 'text-warning-ink'}`}>
                   {done ? '已装齐' : `差 ${formatQty(remain)}`}
                 </p>
               </div>
@@ -281,5 +281,21 @@ export function PackSkuProgressCard({
         })}
       </div>
     </details>
+  )
+}
+
+export function UnprintedBoxesNotice({ boxes }: { boxes: Package[] }) {
+  if (boxes.length === 0) return null
+  return (
+    <div role="status" className="rounded-2xl border border-warning/30 bg-warning/10 px-4 py-3 text-xs text-warning-ink space-y-1">
+      <p className="font-semibold">箱贴尚未打印完成，暂时不能进入待出库</p>
+      <p>
+        待处理箱：{boxes.map(pkg => `${pkg.barcode}（${pkg.printStatus?.label ?? '未生成箱贴'}）`).join('、')}
+      </p>
+      <p className="text-warning-ink">
+        处理办法：点该箱的「打印箱贴」重新入队，或在 ERP「系统 → 条码打印查询 → 出库条码」重新打印；
+        若无出纸，请先启动绑定该打印机的极序 Flow 桌面端，客户端上线后会自动领取待派发任务。
+      </p>
+    </div>
   )
 }

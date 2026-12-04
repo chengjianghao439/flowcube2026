@@ -22,7 +22,7 @@ test('选择结果具有合法grid、列头、单元格与选中行结构', asyn
   expect(grid.querySelectorAll('[role="gridcell"]')).toHaveLength(2)
   expect(grid.querySelector('[aria-selected="true"]')!.textContent).toContain('长商品名称及供应商型号保持完整')
 })
-test('方向键移动焦点而不提交选择，Enter选择与Space确认仍沿原动作', async () => {
+test('方向键移动焦点而不提交选择，Space选择与Enter确认与FinderDataTable统一', async () => {
   const { host, rows, select, confirm } = await render()
   const first = host.querySelector<HTMLElement>('[role="row"][aria-selected]')!
   first.focus()
@@ -30,8 +30,8 @@ test('方向键移动焦点而不提交选择，Enter选择与Space确认仍沿�
   const focused = document.activeElement as HTMLElement
   expect(focused.textContent).toContain('第二项')
   expect(select).not.toHaveBeenCalled(); expect(confirm).not.toHaveBeenCalled()
-  await act(async () => focused.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
-  expect(select).toHaveBeenCalledWith(rows[1])
   await act(async () => focused.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true })))
+  expect(select).toHaveBeenCalledWith(rows[1])
+  await act(async () => focused.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })))
   expect(confirm).toHaveBeenCalledWith(rows[1])
 })

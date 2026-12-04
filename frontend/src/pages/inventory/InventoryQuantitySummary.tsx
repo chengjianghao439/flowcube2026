@@ -22,7 +22,7 @@ export function InventoryQuantitySummary({ summary, field, label, readState = 'r
   )}</span>
   return <div className="space-y-2">
     <Button type="button" variant="link" size="sm" className="h-auto max-w-full whitespace-normal p-0 text-base" aria-expanded={expanded} aria-controls={id} onClick={() => setExpanded(value => !value)}>{expanded ? '收起' : '查看'} {summary.groups.length} 种单位</Button>
-    {expanded && <div id={id} className="max-h-48 overflow-y-auto text-sm" data-workspace-scroll aria-label={`${label}单位明细`}>
+    {expanded && <div id={id} role="region" className="max-h-48 overflow-y-auto text-sm" data-workspace-scroll aria-label={`${label}单位明细`}>
       <DataTable columns={columns} data={summary.groups} rowKey="unit" fluid virtualized columnStorageKey={`inventory-unit-summary-${field}`} />
     </div>}
   </div>

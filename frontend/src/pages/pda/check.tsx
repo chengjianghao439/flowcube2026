@@ -16,6 +16,7 @@ import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
 import PdaFlash from '@/components/pda/PdaFlash'
+import PdaDoneView from '@/components/pda/PdaDoneView'
 import { PdaEmptyCard, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { Button } from '@/components/ui/button'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
@@ -63,13 +64,9 @@ function TaskSelectStep({
     <div className="flex min-h-screen flex-col bg-background">
       <PdaHeader
         title="选择复核任务"
+        subtitle={`${tasks.length} 个待复核`}
         onBack={() => navigate('/pda')}
-        right={
-          <div className="flex items-center gap-2">
-            <span className="text-xs text-muted-foreground">{tasks.length} 个待复核</span>
-            <PdaRefreshButton onRefresh={() => { void refetch() }} />
-          </div>
-        }
+        right={<PdaRefreshButton onRefresh={() => { void refetch() }} />}
       />
       <div className="flex-1 overflow-y-auto">
         <div className="max-w-md mx-auto px-4 py-4 space-y-3">
@@ -128,17 +125,17 @@ function CheckItemRow({ item }: { item: CheckItem }) {
       <div className="flex items-center gap-3 text-sm">
         <div className="text-center">
           <p className="text-xs text-muted-foreground">需求</p>
-          <p className="font-bold text-foreground">{item.requiredQty}</p>
+          <p className="font-bold tabular-nums text-foreground">{item.requiredQty}</p>
         </div>
         <div className="h-6 w-px bg-border" />
         <div className="text-center">
           <p className="text-xs text-muted-foreground">已拣</p>
-          <p className="font-semibold text-foreground">{item.pickedQty}</p>
+          <p className="font-semibold tabular-nums text-foreground">{item.pickedQty}</p>
         </div>
         <div className="h-6 w-px bg-border" />
         <div className="text-center flex-1">
           <p className="text-xs text-muted-foreground">已核</p>
-          <p className="font-bold text-primary">{checkedQty}</p>
+          <p className="font-bold tabular-nums text-primary">{checkedQty}</p>
         </div>
         <span className="text-xs text-muted-foreground shrink-0">{item.unit}</span>
       </div>
@@ -379,39 +376,29 @@ export default function PdaCheckPage() {
 
   if (currentDone) {
     return (
-      <div className="flex min-h-screen flex-col items-center justify-center bg-background px-6 text-center">
+      <PdaDoneView
+        icon={allChecked
+          ? <CircleCheck className="h-20 w-20 text-success-ink" />
+          : <ClipboardList className="h-20 w-20 text-muted-foreground" />}
+        title={allChecked ? '复核完成！' : '已保存'}
+        description={`任务号：${taskDetail?.taskNo ?? ''} · ${allChecked ? '任务已进入待打包' : `进度约 ${pct}%`}`}
+        actionText="返回工作台"
+        onAction={() => navigate('/pda')}
+        secondaryText="选择任务"
+        onSecondary={goSelectTask}
+      >
         {recoveryNotice}
-        {allChecked
-          ? <CircleCheck className="mx-auto mb-6 h-20 w-20 text-success-ink" />
-          : <ClipboardList className="mx-auto mb-6 h-20 w-20 text-muted-foreground" />}
-        <h2 className="text-2xl font-bold text-foreground">
-          {allChecked ? '复核完成！' : '已保存'}
-        </h2>
-        <p className="text-muted-foreground mt-2 mb-1">
-          任务号：<span className="font-mono font-semibold text-foreground">{taskDetail?.taskNo}</span>
-        </p>
-        <p className="text-muted-foreground mb-8">
-          {allChecked ? '任务已进入待打包' : `进度约 ${pct}%`}
-        </p>
-        <div className="flex flex-col gap-3 w-full max-w-xs">
-          <PdaNextStep
-            enabled={allChecked && packTaskId === taskId && taskDetail.id === taskId && !checkAction.submitBlocked && checkAction.networkStatus === 'online'}
-            required={[PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_PACK]}
-            to={`/pda/pack/${taskId}`} label="去打包"
-          />
-          {!allChecked && (
-            <Button size="lg" variant="outline" className="px-3 flex-1" onClick={() => setStep('checking')}>
-              继续复核
-            </Button>
-          )}
-          <Button size="lg" variant="outline" className="px-3 flex-1" onClick={goSelectTask}>
-            选择任务
+        <PdaNextStep
+          enabled={allChecked && packTaskId === taskId && taskDetail.id === taskId && !checkAction.submitBlocked && checkAction.networkStatus === 'online'}
+          required={[PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_PACK]}
+          to={`/pda/pack/${taskId}`} label="去打包"
+        />
+        {!allChecked && (
+          <Button size="lg" variant="outline" className="px-3" onClick={() => setStep('checking')}>
+            继续复核
           </Button>
-          <Button size="lg" variant="outline" className="px-3 flex-1" onClick={() => navigate('/pda')}>
-            返回工作台
-          </Button>
-        </div>
-      </div>
+        )}
+      </PdaDoneView>
     )
   }
 
@@ -432,11 +419,7 @@ export default function PdaCheckPage() {
         <div className="max-w-md mx-auto px-4 py-4 space-y-3">
           {recoveryNotice}
 
-          {taskLoading && (
-            <div className="flex h-40 items-center justify-center">
-              <div className="h-7 w-7 motion-safe:animate-spin rounded-full border-2 border-primary border-t-transparent" />
-            </div>
-          )}
+          {taskLoading && <PdaLoading className="h-40" />}
           {items.map(item => (
             <CheckItemRow key={item.id} item={item} />
           ))}

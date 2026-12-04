@@ -21,6 +21,7 @@ import { createRequestKey } from '@/lib/requestKey'
 import { qtyStep } from '@/lib/qtyStep'
 import { useWorkspaceStore } from '@/store/workspaceStore'
 import { useDirtyGuard } from '@/hooks/useDirtyGuard'
+import { confirmDirtyLeave } from '@/lib/unsavedChanges'
 import { usePermission } from '@/hooks/usePermission'
 import { useWorkspaceTabTitle } from '@/hooks/useWorkspaceTabTitle'
 import { useGlobalPolicyWriteCapability } from '@/hooks/useGlobalPolicyWriteCapability'
@@ -34,6 +35,7 @@ import { ApiClientError } from '@/api/client'
 import { CategoryFinder, SupplierFinder } from '@/components/finder'
 import { PickerField } from '@/components/shared/PickerField'
 import { EmptyState } from '@/components/shared/EmptyState'
+import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import type { FinderResult } from '@/types/finder'
 
 const DEFAULT_RATES = { A: 10, B: 20, C: 30, D: 40 }
@@ -263,6 +265,14 @@ export default function ProductFormPage() {
     navigate(getWorkspaceListPath('/products'))
   }
 
+  function handleBackToList() {
+    confirmDirtyLeave({
+      isDirty: isDirty || (canOpen && canSave && !!changeReason.trim()),
+      willNavigate: true,
+      proceed: closeTab,
+    })
+  }
+
   if (!canOpen || (error instanceof ApiClientError && error.status === 403)) {
     return <EmptyState variant="no-permission" title={isNew ? '无权新增商品' : '无权查看商品'} />
   }
@@ -273,24 +283,24 @@ export default function ProductFormPage() {
   // 且整页错误态只在**尚未拿到基线**时使用——已初始化后后台刷新失败要保持草稿（见下方提示条）。
   if (isEdit && isError && baseline === null) {
     return (
-      <div className="flex h-64 flex-col items-center justify-center gap-3 text-sm text-muted-foreground">
-        <p>最新商品信息加载失败，请重试。</p>
-        <Button variant="outline" onClick={() => { void refetch() }}>重试</Button>
+      <div className="py-8" role="alert">
+        <QueryErrorState
+          title="最新商品信息加载失败"
+          description="最新商品信息加载失败，请重试。"
+          error={error}
+          onRetry={() => { void refetch() }}
+        />
       </div>
     )
   }
   // 本次取数已完成但仍无数据（接口成功返回空）⇒ 商品不存在；否则视为仍在加载
   if (isEdit && isFetchedAfterMount && !product) {
-    return (
-      <div className="flex h-64 items-center justify-center text-sm text-muted-foreground">
-        商品不存在
-      </div>
-    )
+    return <EmptyState variant="no-data" title="商品不存在" description="" />
   }
   if (isEdit && (!product || !isFetchedAfterMount)) {
     return (
-      <div className="flex h-64 items-center justify-center gap-2 text-sm text-muted-foreground">
-        <Loader2 className="h-4 w-4 animate-spin" />正在加载最新商品数据…
+      <div role="status" className="flex h-64 items-center justify-center gap-2 text-sm text-muted-foreground">
+        <Loader2 className="h-4 w-4 motion-safe:animate-spin" aria-hidden="true" />正在加载最新商品数据…
       </div>
     )
   }
@@ -299,7 +309,7 @@ export default function ProductFormPage() {
     <div className="desktop-entry-controls flex flex-col gap-4">
       {canSave && conflict && (
         // 冲突提示：**保留草稿**（不自动刷新详情，否则会抹掉未保存输入）
-        <div className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm">
+        <div role="alert" className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm">
           <p className="font-medium text-destructive-ink">该商品已被他人修改，本次修改未保存</p>
           <p className="mt-1 text-xs text-muted-foreground">
             当前填写内容仍在。请先复制需要保留的内容，关闭本页重新打开，核对最新价格后再编辑。
@@ -308,7 +318,7 @@ export default function ProductFormPage() {
       )}
       {isEdit && isError && baseline !== null && (
         // 已初始化后的后台刷新失败：**保留当前表单与草稿**，只提示"看到的可能不是最新"，并提供重试。
-        <div className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm">
+        <div role="alert" className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm">
           <p className="font-medium text-destructive-ink">最新数据刷新失败</p>
           <p className="mt-1 text-xs text-muted-foreground">
             {canSave ? '当前填写内容仍在。保存时若提示已被修改，请复制需要保留的内容后关闭重开核对。' : '当前显示上次读取的商品资料。'}
@@ -330,18 +340,20 @@ export default function ProductFormPage() {
         ) : undefined}
         rightActions={
           <>
-
+            <Button type="button" variant="outline" onClick={handleBackToList} disabled={submitting}>
+              {canSave ? '取消' : '返回列表'}
+            </Button>
             {canSave && <Button onClick={handleSubmit} disabled={submitting || !form.name} className="gap-1.5">
               {submitting
-                ? <><Loader2 className="h-4 w-4 animate-spin" />保存中…</>
-                : <><Save className="h-4 w-4" />{isEdit ? '保存修改' : '保存'}</>}
+                ? <><Loader2 className="h-4 w-4 motion-safe:animate-spin" aria-hidden="true" />保存中…</>
+                : <><Save className="h-4 w-4" aria-hidden="true" />{isEdit ? '保存修改' : '保存'}</>}
             </Button>}
           </>
         }
       />
 
       <Section title="基本信息">
-        <div className="grid grid-cols-3 gap-x-6 gap-y-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-4">
           <div className="space-y-1.5">
             <Label htmlFor={`${fieldId}-name`}>名称{canSave && ' *'}</Label>
             <Input id={`${fieldId}-name`} value={form.name} onChange={e => set('name', e.target.value)} disabled={fieldsDisabled} />
@@ -409,9 +421,9 @@ export default function ProductFormPage() {
             <Input id={`${fieldId}-costPrice`} type="number" step="0.01" min="0.01" value={form.costPrice} onChange={e => set('costPrice', e.target.value)} disabled={fieldsDisabled} />
           </div>
           <div className="space-y-1.5">
-            <Label>数量规则</Label>
+            <p className="text-sm font-medium leading-none">数量规则</p>
             <label className="flex min-h-9 items-center gap-2 text-sm">
-              <input type="checkbox" className="h-4 w-4" checked={form.allowDecimalQty}
+              <input type="checkbox" className="h-4 w-4 accent-primary" checked={form.allowDecimalQty}
                 onChange={e => set('allowDecimalQty', e.target.checked)} disabled={fieldsDisabled} />
               <span>允许小数数量</span>
             </label>
@@ -419,7 +431,7 @@ export default function ProductFormPage() {
           <div className="space-y-1.5">
             <Label id={`${fieldId}-batch-label`} htmlFor={`${fieldId}-batch`}>批次管理</Label>
             <label className="flex min-h-9 items-center gap-2 text-sm">
-              <input id={`${fieldId}-batch`} type="checkbox" className="h-4 w-4" checked={form.batchManaged}
+              <input id={`${fieldId}-batch`} type="checkbox" className="h-4 w-4 accent-primary" checked={form.batchManaged}
                 aria-labelledby={`${fieldId}-batch-label`} aria-describedby={`${fieldId}-batch-hint`}
                 onChange={e => set('batchManaged', e.target.checked)} disabled={fieldsDisabled} />
               <span id={`${fieldId}-batch-hint`} className="text-muted-foreground">收货强制录入批次/效期，出库先到期先出</span>
@@ -458,7 +470,7 @@ export default function ProductFormPage() {
 
       <Section title="销售价格">
         {canSave && <p className="mb-3 text-xs text-muted-foreground">留空则按系统加价比例自动生成{rates ? `（价格A +${rates.A}%  B +${rates.B}%  C +${rates.C}%  D +${rates.D}%）` : ''}。</p>}
-        <div className="grid grid-cols-4 gap-x-6 gap-y-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-x-6 gap-y-4">
           {priceLevels.map(item => {
             const cost = Number(form.costPrice || 0)
             const sale = Number(form[item.field] || 0)
@@ -474,7 +486,7 @@ export default function ProductFormPage() {
                   placeholder={rates && Number.isFinite(cost) ? (cost * (1 + rates[item.key] / 100)).toFixed(2) : '—'}
                 />
                 {margin != null && (
-                  <p className={`text-xs ${margin >= 0 ? 'text-success-ink' : 'text-destructive-ink'}`}>
+                  <p className={`text-xs tabular-nums ${margin >= 0 ? 'text-success-ink' : 'text-destructive-ink'}`}>
                     利润率 {margin}%
                   </p>
                 )}
@@ -510,7 +522,7 @@ export default function ProductFormPage() {
       {editId && <ProductPriceHistory id={editId} />}
       <Section title="库存策略">
         <p className="mb-3 text-xs text-muted-foreground">{globalPolicy.allowed ? '全局默认（所有仓库）。留空不启用；按仓覆盖请到「补货建议」。' : '全局默认只读；仅不限仓管理账号可修改。'}</p>
-        <div className="grid grid-cols-2 gap-x-6 gap-y-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-4">
           <div className="space-y-1.5">
             <Label htmlFor={`${fieldId}-safetyStock`}>安全库存</Label>
             <Input id={`${fieldId}-safetyStock`} quantity type="number" step={qtyStep(form.allowDecimalQty)} min="0" value={globalPolicy.allowed ? form.safetyStock : isEdit ? product?.safetyStock ?? '' : ''}
@@ -533,8 +545,8 @@ export default function ProductFormPage() {
         </div>
         {isEdit && (
           <div className="mt-4 flex items-center gap-2">
-            <input type="checkbox" id="pd-active" checked={form.isActive} onChange={e => set('isActive', e.target.checked)} disabled={fieldsDisabled} className="accent-primary" />
-            <Label htmlFor="pd-active" className="cursor-pointer">启用</Label>
+            <input type="checkbox" id={`${fieldId}-active`} checked={form.isActive} onChange={e => set('isActive', e.target.checked)} disabled={fieldsDisabled} className="accent-primary" />
+            <Label htmlFor={`${fieldId}-active`} className="cursor-pointer">启用</Label>
           </div>
         )}
       </Section>

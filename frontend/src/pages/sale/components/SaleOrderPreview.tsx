@@ -14,6 +14,7 @@ import {
 } from '@/lib/salePresentation'
 import { getReceivableStatus } from '@/lib/receivableStatus'
 import { formatDisplayDateTime } from '@/lib/dateTime'
+import { money } from '@/lib/format'
 import type { SaleOrder } from '@/types/sale'
 
 export default function SaleOrderPreview({
@@ -47,22 +48,22 @@ export default function SaleOrderPreview({
     >
       <SheetContent side="right" closeLabel="关闭订单预览" className="z-40 flex w-full flex-col gap-0 p-0 outline-none sm:max-w-[560px]">
         <SheetHeader className="shrink-0 border-b px-6 py-5 pr-12 text-left">
-          <SheetTitle className="break-words text-base">{order?.orderNo ?? '销售订单'}</SheetTitle>
+          <SheetTitle className={`break-words text-base ${order?.orderNo ? 'text-doc-code' : ''}`}>{order?.orderNo ?? '销售订单'}</SheetTitle>
           <SheetDescription>订单快速预览 · 保留列表位置</SheetDescription>
           {workflow && (
             <div><SoftStatusLabel label={workflow.label} tone={workflow.tone} /></div>
           )}
         </SheetHeader>
         {navigation && <nav aria-label="连续浏览订单" className="flex items-center justify-between border-b px-6 py-2">
-          <Button size="sm" variant="ghost" disabled={position <= 0} onClick={()=>navigation.onSelect(navigation.ids[position-1])}><ChevronLeft className="h-4 w-4"/>上一单</Button>
-          <span className="text-xs text-muted-foreground" aria-live="polite">当前页 {position < 0 ? '—' : position + 1} / {navigation.ids.length}</span>
-          <Button size="sm" variant="ghost" disabled={position < 0 || position >= navigation.ids.length-1} onClick={()=>navigation.onSelect(navigation.ids[position+1])}>下一单<ChevronRight className="h-4 w-4"/></Button>
+          <Button type="button" size="sm" variant="ghost" disabled={position <= 0} onClick={()=>navigation.onSelect(navigation.ids[position-1])}><ChevronLeft className="h-4 w-4"/>上一单</Button>
+          <span className="text-xs tabular-nums text-muted-foreground" aria-live="polite">当前页 {position < 0 ? '—' : position + 1} / {navigation.ids.length}</span>
+          <Button type="button" size="sm" variant="ghost" disabled={position < 0 || position >= navigation.ids.length-1} onClick={()=>navigation.onSelect(navigation.ids[position+1])}>下一单<ChevronRight className="h-4 w-4"/></Button>
         </nav>}
         <div key={id} className="min-h-0 flex-1 overflow-y-auto">
           {isLoading && (
             <div className="space-y-4 p-6" aria-label="加载订单">
-              <div className="h-24 animate-pulse rounded bg-muted" />
-              <div className="h-48 animate-pulse rounded bg-muted" />
+              <div className="h-24 rounded bg-muted motion-safe:animate-pulse" />
+              <div className="h-48 rounded bg-muted motion-safe:animate-pulse" />
             </div>
           )}
           {error && (
@@ -87,11 +88,7 @@ export default function SaleOrderPreview({
                       折后金额
                     </dt>
                     <dd className="font-semibold tabular-nums">
-                      ¥
-                      {Math.max(
-                        0,
-                        order.totalAmount - (order.discountAmount ?? 0),
-                      ).toFixed(2)}
+                      {money(Math.max(0, order.totalAmount - (order.discountAmount ?? 0)))}
                     </dd>
                   </div>
                   <div>
@@ -139,7 +136,7 @@ export default function SaleOrderPreview({
                     <p className="mb-2 text-xs text-muted-foreground">
                       基本单位：{q.unit}
                     </p>
-                    <div className="grid grid-cols-4 gap-2">
+                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                       {[
                         ['订单', q.ordered],
                         ['已占库', q.reserved],
@@ -165,7 +162,7 @@ export default function SaleOrderPreview({
               <section className="border-b border-border p-6">
                 <h3 className="text-sm font-semibold">
                   商品明细{' '}
-                  <span className="font-normal text-muted-foreground">
+                  <span className="font-normal tabular-nums text-muted-foreground">
                     ({order.items?.length ?? 0})
                   </span>
                 </h3>
@@ -204,7 +201,7 @@ export default function SaleOrderPreview({
                       className="flex justify-between gap-3 border-b border-border py-3 text-xs"
                     >
                       <div>
-                        <p className="font-medium">{task.taskNo}</p>
+                        <p className="text-doc-code font-medium">{task.taskNo}</p>
                         <p className="mt-1 text-muted-foreground">
                           {task.warehouseName}
                         </p>
@@ -219,7 +216,7 @@ export default function SaleOrderPreview({
                     </div>
                   ))
                 )}
-                <p className="mt-4 text-xs text-muted-foreground">
+                <p className="mt-4 text-xs tabular-nums text-muted-foreground">
                   创建于 {formatDisplayDateTime(order.createdAt)} ·{' '}
                   {order.operatorName}
                 </p>

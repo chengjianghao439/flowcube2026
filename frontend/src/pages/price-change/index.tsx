@@ -8,7 +8,7 @@ import { unitPrice } from '@/lib/format'
 import { invalidateAfterPriceChange } from '@/hooks/useProducts'
 import { OrderActivityDialog } from '@/components/shared/OrderActivityDialog'
 import { productIdentityColumns } from '@/components/shared/productIdentityColumns'
-import { useContext, useEffect, useRef, useState } from 'react'
+import { useContext, useEffect, useId, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useLocation } from 'react-router-dom'
 import PageHeader from '@/components/shared/PageHeader'
@@ -18,6 +18,7 @@ import { KeywordStatusFilters } from '@/components/shared/KeywordStatusFilters'
 import { EMPTY_KEYWORD_STATUS } from '@/components/shared/keywordStatus'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
@@ -93,6 +94,7 @@ const STATUS_OPTIONS = [
 export default function PriceChangePage() {
   const qc = useQueryClient()
   const invalidate = useInvalidate()
+  const fieldId = useId()
   const tabPath = useContext(TabPathContext)
   const location = useLocation()
   const [ownPath, ownSearch = ''] = (tabPath || `${location.pathname}${location.search}`).split('?')
@@ -166,7 +168,7 @@ export default function PriceChangePage() {
   }, [preselectProductId, product, canPreselectProduct, scope.key])
 
   const PAGE_SIZE = 20
-  const { data, isLoading, isError, error, refetch } = useQuery({
+  const { data, isLoading, isFetching, isError, error, refetch } = useQuery({
     queryKey: ['price-change', { page: 1, keyword, ...(status && { status: Number(status) }) }],
     queryFn: () => payloadClient.get<PriceChangeListResult>('/price-change', { params: { page: 1, pageSize: PAGE_SIZE, keyword, ...(status && { status: Number(status) }) } }),
   })
@@ -231,17 +233,17 @@ export default function PriceChangePage() {
   })
 
   const columns: TableColumn<PriceChangeRequest>[] = [
-    { key: 'requestNo', title: '申请单号', width: 136 },
+    { key: 'requestNo', title: '申请单号', width: 136, render: v => <span className="text-doc-code">{String(v)}</span> },
     { ...productIdentityColumns({ compact: true })[0], width: 252 },
     { key: 'priceType', title: '价格类型', width: 94, render: v => priceTypeLabel(String(v)) },
     { key: 'oldPrice', title: '申请时原价', width: 106, align: 'right', render: v => <span className="tabular-nums">{v != null ? unitPrice(Number(v)) : '—'}</span> },
     { key: 'newPrice', title: '申请新价', width: 104, align: 'right', render: v => <span className="tabular-nums">{unitPrice(Number(v))}</span> },
     { key: 'status', title: '状态', width: 96, minWidth: 96, render: (v, row) => <SoftStatusLabel label={row.statusName ?? String(v)} tone={row.status === 1 && row.approvalId === null ? 'draft' : STATUS_TONE[Number(v)] ?? 'info'} /> },
     { key: 'applicantName', title: '申请人', width: 100 },
-    { key: 'createdAt', title: '申请时间', width: 148, noWrap: true, render: v => formatDisplayDateTime(v) },
+    { key: 'createdAt', title: '申请时间', width: 148, noWrap: true, render: v => <span className="tabular-nums">{formatDisplayDateTime(v)}</span> },
     { key: 'id', title: '操作', width: 192, render: (_, row) => (
       <OrderActivityDialog onOpenChange={setManualDetailOpen} type="price" id={row.id} title={row.requestNo} fields={[
-          ['商品', row.productName], ['价格类型', priceTypeLabel(row.priceType)], ['原价格', row.oldPrice], ['申请价格', row.newPrice], ['状态', row.statusName], ['申请人', row.applicantName], ['申请原因', row.reason],
+          ['商品', row.productName], ['价格类型', priceTypeLabel(row.priceType)], ['原价格', row.oldPrice != null ? unitPrice(Number(row.oldPrice)) : '—'], ['申请价格', unitPrice(Number(row.newPrice))], ['状态', row.statusName], ['申请人', row.applicantName], ['申请原因', row.reason],
         ]} items={row.status === 1 ? [
           ...(canUpdate && row.approvalId === null ? [{ label: '提交', disabled: submitMut.isPending, onClick: () => submitMut.mutate(row.id) }] : []),
           ...(canApprove && row.approvalId != null ? [
@@ -263,36 +265,36 @@ export default function PriceChangePage() {
 
       <KeywordStatusFilters title="改价申请" dialogId="price-change-query" placeholder="搜索单号/商品…"
         options={STATUS_OPTIONS} value={filters} onChange={setFilters} open={queryOpen} onClose={() => setQueryOpen(false)} />
-      {isError ? <QueryErrorState error={error} onRetry={() => void refetch()} /> : <DataTable fluid columnStorageKey="price-change" scrollLabel="商品改价申请表格" virtualized preserveFocus retainFocusedRow={manualDetailOpen} columns={columns} data={list} loading={isLoading} />}
+      {isError ? <QueryErrorState error={error} onRetry={() => void refetch()} /> : <DataTable fluid columnStorageKey="price-change" scrollLabel="商品改价申请表格" virtualized preserveFocus retainFocusedRow={manualDetailOpen} columns={columns} data={list} loading={isLoading} isFetching={isFetching} />}
       {data && !isLoading && !isError && <ListSummary total={total} unit="单" />}
 
       <ApprovalHandoffNotice {...handoff} />
       {handoff.data && <OrderActivityDialog type="price" id={handoff.data.id} title={handoff.data.requestNo} open={handoff.open} hideTrigger onOpenChange={open => { if (!open) handoff.close() }} fields={[
-        ['商品', handoff.data.productName], ['价格类型', priceTypeLabel(handoff.data.priceType)], ['原价格', handoff.data.oldPrice], ['申请价格', handoff.data.newPrice], ['状态', handoff.data.statusName], ['申请人', handoff.data.applicantName], ['申请原因', handoff.data.reason],
+        ['商品', handoff.data.productName], ['价格类型', priceTypeLabel(handoff.data.priceType)], ['原价格', handoff.data.oldPrice != null ? unitPrice(Number(handoff.data.oldPrice)) : '—'], ['申请价格', unitPrice(Number(handoff.data.newPrice))], ['状态', handoff.data.statusName], ['申请人', handoff.data.applicantName], ['申请原因', handoff.data.reason],
       ]} />}
       {/* 新建改价申请 */}
-      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
+      <Dialog open={createOpen} onOpenChange={open => { if (!open && createMut.isPending) return; setCreateOpen(open) }}>
         <DialogContent className="fc-form-dialog max-w-2xl">
           <DialogHeader><DialogTitle>申请改价</DialogTitle></DialogHeader>
           <div className="fc-form-dialog-body space-y-4">
             <div>
-              <p className="mb-1 text-sm font-medium">商品</p>
-              <Button variant="outline" className="h-auto min-h-9 w-full justify-start whitespace-normal py-1.5 text-left" onClick={() => setProductFinderOpen(true)}>
+              <Label htmlFor={`${fieldId}-product`} className="mb-1 block">商品</Label>
+              <Button id={`${fieldId}-product`} type="button" variant="outline" className="h-auto min-h-9 w-full justify-start whitespace-normal py-1.5 text-left" onClick={() => setProductFinderOpen(true)}>
                 {product ? `${product.code} · ${product.name}` : '选择商品…'}
               </Button>
             </div>
             <div>
-              <p className="mb-1 text-sm font-medium">价格类型</p>
+              <Label htmlFor={`${fieldId}-priceType`} className="mb-1 block">价格类型</Label>
               <Select value={priceType} onValueChange={value => { if (Object.hasOwn(PRICE_TYPES, value)) setPriceType(value as PriceType) }}>
-                <SelectTrigger aria-label="价格类型" className="w-full"><SelectValue /></SelectTrigger>
+                <SelectTrigger id={`${fieldId}-priceType`} aria-label="价格类型" className="w-full"><SelectValue /></SelectTrigger>
                 <SelectContent>
                   {Object.entries(PRICE_TYPES).map(([key, { label }]) => <SelectItem key={key} value={key}>{label}</SelectItem>)}
                 </SelectContent>
               </Select>
             </div>
             <div>
-              <p className="mb-1 text-sm font-medium">新价格</p>
-              <Input aria-label="新价格" type="number" min="0" step="0.01" value={newPrice} onChange={(e) => setNewPrice(e.target.value)} placeholder="输入新价格" />
+              <Label htmlFor={`${fieldId}-newPrice`} className="mb-1 block">新价格</Label>
+              <Input id={`${fieldId}-newPrice`} aria-label="新价格" type="number" min="0" step="0.01" className="tabular-nums" value={newPrice} onChange={(e) => setNewPrice(e.target.value)} placeholder="输入新价格" />
               {product && canUpdate && canReadReference && active && scope.isCurrent() && <div role="status" className="mt-2 text-sm text-muted-foreground">
                 {priceReference.isPaused ? '等待网络连接，价格参考暂不可用。'
                   : priceReference.isFetching || priceReference.isPending ? '正在加载当前价格…'
@@ -305,13 +307,13 @@ export default function PriceChangePage() {
               </div>}
             </div>
             <div>
-              <p className="mb-1 text-sm font-medium">申请理由</p>
-              <Input aria-label="申请理由" value={reason} onChange={(e) => setReason(e.target.value)} placeholder="选填" />
+              <Label htmlFor={`${fieldId}-reason`} className="mb-1 block">申请理由</Label>
+              <Input id={`${fieldId}-reason`} aria-label="申请理由" value={reason} onChange={(e) => setReason(e.target.value)} placeholder="选填" />
             </div>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setCreateOpen(false)}>取消</Button>
-            {canUpdate && <Button onClick={() => createMut.mutate()} disabled={!product || !newPrice || createMut.isPending}>创建申请</Button>}
+            <Button variant="outline" disabled={createMut.isPending} onClick={() => setCreateOpen(false)}>取消</Button>
+            {canUpdate && <Button onClick={() => createMut.mutate()} disabled={!product || !newPrice || createMut.isPending}>{createMut.isPending ? '创建中…' : '创建申请'}</Button>}
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -324,16 +326,18 @@ export default function PriceChangePage() {
       />
 
       {/* 驳回 */}
-      <Dialog open={!!rejectTarget} onOpenChange={(o) => { if (!o) setRejectTarget(null) }}>
+      <Dialog open={!!rejectTarget} onOpenChange={(o) => { if (!o && !rejectMut.isPending) setRejectTarget(null) }}>
         <DialogContent className="fc-form-dialog max-w-lg">
-          <DialogHeader description={<>{<>商品「{rejectTarget?.productName}」：¥{rejectTarget?.oldPrice ?? '—'} → ¥{rejectTarget?.newPrice}</>}</>}><DialogTitle>驳回改价申请</DialogTitle></DialogHeader>
+          <DialogHeader description={`商品「${rejectTarget?.productName ?? ''}」：${rejectTarget?.oldPrice != null ? unitPrice(Number(rejectTarget.oldPrice)) : '—'} → ${rejectTarget ? unitPrice(Number(rejectTarget.newPrice)) : '—'}`}><DialogTitle>驳回改价申请</DialogTitle></DialogHeader>
           <div className="fc-form-dialog-body space-y-4">
-
-            <label className="block space-y-2"><span className="text-sm font-medium">驳回理由（选填）</span><Input value={rejectReason} onChange={(e) => setRejectReason(e.target.value)} placeholder="驳回理由（选填）" /></label>
+            <div className="space-y-2">
+              <Label htmlFor={`${fieldId}-rejectReason`}>驳回理由（选填）</Label>
+              <Input id={`${fieldId}-rejectReason`} value={rejectReason} onChange={(e) => setRejectReason(e.target.value)} placeholder="驳回理由（选填）" />
+            </div>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setRejectTarget(null)}>取消</Button>
-            {canApprove && <Button variant="destructive" onClick={() => rejectTarget && rejectMut.mutate({ id: rejectTarget.id, reason: rejectReason })} disabled={rejectMut.isPending}>确认驳回</Button>}
+            <Button variant="outline" disabled={rejectMut.isPending} onClick={() => setRejectTarget(null)}>取消</Button>
+            {canApprove && <Button variant="destructive" onClick={() => rejectTarget && rejectMut.mutate({ id: rejectTarget.id, reason: rejectReason })} disabled={rejectMut.isPending}>{rejectMut.isPending ? '驳回中…' : '确认驳回'}</Button>}
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -343,8 +347,10 @@ export default function PriceChangePage() {
         title="取消改价申请"
         description={`取消「${cancelTarget?.productName}」的改价申请？`}
         confirmText="取消申请"
+        variant="destructive"
+        loading={cancelMut.isPending}
         onConfirm={() => cancelTarget && cancelMut.mutate(cancelTarget.id)}
-        onCancel={() => setCancelTarget(null)}
+        onCancel={() => { if (!cancelMut.isPending) setCancelTarget(null) }}
       />
     </div>
   )

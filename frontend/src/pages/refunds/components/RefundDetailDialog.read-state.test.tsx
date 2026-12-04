@@ -6,15 +6,14 @@ import { beforeEach, expect, test, vi } from 'vitest'
 import RefundDetailDialog from './RefundDetailDialog'
 import { SectionVisibilityContext } from '@/components/layout/SectionVisibilityContext'
 
-const fixture = vi.hoisted(() => ({ detail: vi.fn(), execute: vi.fn(), confirm: null as null | (() => void) }))
+const fixture = vi.hoisted(() => ({ detail: vi.fn(), execute: vi.fn() }))
 vi.mock('@/api/refund', async original => ({ ...await original<typeof import('@/api/refund')>(), getRefundDetailApi: fixture.detail, executeRefundApi: fixture.execute }))
 vi.mock('@/hooks/usePermission', () => ({ usePermission: () => ({ can: () => true }) }))
 vi.mock('@/components/shared/OrderDetailSections', () => ({ OrderDetailSections: ({ children }: { children: React.ReactNode }) => <div>{children}</div> }))
-vi.mock('@/lib/confirm', () => ({ confirmAction: ({ onConfirm }: { onConfirm: () => void }) => { fixture.confirm = onConfirm } }))
 const refund = (id: number) => ({ id, refundNo: `RF-${id}`, saleOrderNo: 'SL-1', customerName: '验收客户', amount: 1, status: 2, statusName: '已确认', refundDate: '2026-10-08' })
 const button = (text: string) => [...document.querySelectorAll('button')].find(button => button.textContent === text)
 const flush = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) }) }
-beforeEach(() => { Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true }); fixture.detail.mockReset(); fixture.execute.mockReset(); fixture.confirm = null })
+beforeEach(() => { Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true }); fixture.detail.mockReset(); fixture.execute.mockReset() })
 
 async function page(run: (cache: QueryClient, render: (id: number, open?: boolean, active?: boolean) => Promise<void>) => Promise<void>) {
   const host = document.createElement('div'); document.body.append(host)
@@ -47,7 +46,7 @@ test.each(['error', 'fetching', 'switched', 'switched-back', 'recovered', 'hidde
   await page(async (cache, render) => {
     await render(7)
     await act(async () => button('执行退款')!.click())
-    expect(fixture.confirm).toBeTruthy()
+    expect(button('确认执行退款')).toBeTruthy()
     if (scenario === 'hidden') await render(7, false)
     else if (scenario === 'section-hidden') await render(7, true, false)
     else if (scenario.startsWith('switched')) {
@@ -64,7 +63,7 @@ test.each(['error', 'fetching', 'switched', 'switched-back', 'recovered', 'hidde
         expect(button('执行退款')).toBeTruthy()
       }
     }
-    await act(async () => fixture.confirm?.()); await flush()
+    expect(button('确认执行退款')).toBeUndefined()
     expect(fixture.execute).not.toHaveBeenCalled()
   })
 })

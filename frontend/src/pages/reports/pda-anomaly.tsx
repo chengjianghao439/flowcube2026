@@ -9,7 +9,7 @@ import { useState } from 'react'
 import { AlertTriangle, Undo2, ScanLine, Percent } from 'lucide-react'
 import { getPdaAnomalyApi } from '@/api/reports'
 import PageHeader from '@/components/shared/PageHeader'
-import { QueryErrorState } from '@/components/shared/QueryErrorState'
+import { ReportQueryFeedback } from './ReportQueryFeedback'
 import { DateRangeQueryBar } from '@/components/shared/DateRangeQueryBar'
 import { ReportPanel } from '@/components/shared/ReportPanel'
 import { StatTile } from '@/components/dashboard/StatTile'
@@ -23,7 +23,7 @@ import { CHART_TONES } from '@/components/dashboard/chartTheme'
 function BarRow({ label, value, max, color = CHART_TONES.destructive }: { label: string; value: number; max: number; color?: string }) {
   return (
     <div className="fc-report-bar-row flex items-center gap-3">
-      <p className="w-44 shrink-0 break-words text-sm leading-5 text-foreground">{label}</p>
+      <p className="w-28 shrink-0 break-words text-sm leading-5 text-foreground sm:w-44">{label}</p>
       <ReportMeter value={value} max={max} label={label} valueText={`${value} 次`} color={color} />
       <p className="w-14 text-right tabular-nums text-sm font-semibold text-foreground">{value}</p>
     </div>
@@ -55,7 +55,7 @@ function AnomalyReport() {
     stopOnForbidden: true,
   })
 
-  const { data, isLoading, isError, error, dataUpdatedAt, refetch } = pdaAnomalyQ
+  const { data, isLoading, isFetching, isError, error, dataUpdatedAt, refetch } = pdaAnomalyQ
 
   if ((error as { status?: number } | null)?.status === 403) return <EmptyState variant="no-permission" description="当前账号没有查看扫码记录的权限。" />
 
@@ -79,15 +79,14 @@ function AnomalyReport() {
         description="核对扫码错误、撤销与异常趋势。"
       />
 
-      {isError && !data && (
-        <QueryErrorState
-          error={error}
-          onRetry={() => void refetch()}
-          title="PDA 异常分析加载失败"
-          description="当前异常分析数据暂时无法加载，请点击重试或稍后再试"
-          compact
-        />
-      )}
+      <ReportQueryFeedback
+        title="PDA 异常分析"
+        hasData={!!data}
+        isError={isError}
+        isFetching={isFetching}
+        error={error}
+        onRetry={() => void refetch()}
+      />
 
       <DateRangeQueryBar
         label="异常日期"
@@ -111,12 +110,12 @@ function AnomalyReport() {
         updatedAt={dataUpdatedAt ? formatDisplayDateTime(new Date(dataUpdatedAt)) : undefined}
       />
 
-      {isLoading && <div className="flex h-40 items-center justify-center"><div className="h-8 w-8 animate-spin rounded-full border-2 border-primary border-t-transparent" /></div>}
+      {isLoading && <div role="status" aria-label="加载中" className="flex h-40 items-center justify-center"><div className="h-8 w-8 motion-safe:animate-spin rounded-full border-2 border-primary border-t-transparent" /></div>}
 
-      {!isLoading && data && !isError && (<>
+      {!isLoading && data && (<>
 
         {/* 汇总 */}
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-4">
           <StatTile icon={ScanLine} label="总扫码次数" value={s?.totalScans ?? 0} />
           <StatTile icon={AlertTriangle} label="错误次数" value={s?.totalErrors ?? 0} tone={(s?.totalErrors ?? 0) > 0 ? 'danger' : 'primary'} accent={(s?.totalErrors ?? 0) > 0} />
           <StatTile icon={Undo2} label="撤销次数" value={s?.totalUndos ?? 0} tone={(s?.totalUndos ?? 0) > 0 ? 'warning' : 'primary'} accent={(s?.totalUndos ?? 0) > 0} />

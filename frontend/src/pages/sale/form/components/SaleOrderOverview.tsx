@@ -19,8 +19,8 @@ export function SaleOrderOverview({ order }: { order: SaleOrder }) {
   ]
   return (
     <OrderOverviewStrip cells={cells}>
-          <div><p className="text-[11px] text-muted-foreground">回款状态</p><div className="mt-1"><SoftStatusLabel label={receivable.label} tone={receivable.tone} className="whitespace-nowrap" /></div></div>
-          {receivable.dueDate && <span className="text-[11px] text-muted-foreground">至 {formatDisplayDate(receivable.dueDate)}</span>}
+          <div><p className="text-xs text-muted-foreground">回款状态</p><div className="mt-1"><SoftStatusLabel label={receivable.label} tone={receivable.tone} className="whitespace-nowrap" /></div></div>
+          {receivable.dueDate && <span className="text-xs text-muted-foreground tabular-nums">至 {formatDisplayDate(receivable.dueDate)}</span>}
     </OrderOverviewStrip>
   )
 }

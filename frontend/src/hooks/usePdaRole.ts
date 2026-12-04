@@ -38,11 +38,11 @@ const PDA_ROLE_LABEL: Record<PdaRole, string> = {
 }
 
 const PDA_ROLE_COLOR: Record<PdaRole, string> = {
-  supervisor: 'bg-purple-100 text-purple-800 border-purple-200',
-  picker:     'bg-blue-100   text-blue-800   border-blue-200',
-  packer:     'bg-orange-100 text-orange-800 border-orange-200',
-  receiver:   'bg-teal-100   text-teal-800   border-teal-200',
-  other:      'bg-slate-100 text-slate-800 border-slate-200',
+  supervisor: 'bg-primary/10 text-primary border-primary/25',
+  picker:     'bg-info/10 text-info-ink border-info/25',
+  packer:     'bg-warning/10 text-warning-ink border-warning/25',
+  receiver:   'bg-success/10 text-success-ink border-success/25',
+  other:      'bg-muted text-muted-foreground border-border',
 }
 
 // ── Hook ──────────────────────────────────────────────────────────────────

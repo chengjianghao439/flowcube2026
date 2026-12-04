@@ -48,7 +48,7 @@ export default function UsersPage() {
 
   const desktop = isElectronRuntime()
   const hideDevelopment = showDevelopment && operatorRoleId === 1 ? '0' : '1'
-  const { data, isLoading, isError, error, refetch } = useUsers({ page: 1, pageSize: 200, keyword, hideDevelopment }, 'all')
+  const { data, isLoading, isFetching, isError, error, refetch } = useUsers({ page: 1, pageSize: 200, keyword, hideDevelopment }, 'all')
   const total = data?.pagination?.total ?? 0
   const { mutate: deleteUser, isPending: deleting } = useDeleteUser()
 
@@ -105,7 +105,7 @@ export default function UsersPage() {
         ? <SoftStatusLabel label="已开启" tone="warning" />
         : <span className="text-muted-foreground">—</span>),
     },
-    { key: 'createdAt', title: '创建时间', render: (v) => formatDisplayDateTime(v) },
+    { key: 'createdAt', title: '创建时间', render: (v) => <span className="tabular-nums">{formatDisplayDateTime(v)}</span> },
     {
       key: 'id',
       title: '操作',
@@ -115,14 +115,15 @@ export default function UsersPage() {
         const items: TableActionItem[] = []
         if (canResetPwd && !targetProtected) items.push({ label: '重置密码', afterMenuClose: true, onClick: () => handleResetPassword(row) })
         if (canUpdate && !targetProtected) items.push({ label: '仓库访问范围', afterMenuClose: true, onClick: () => setScopeTarget({ id: row.id, name: row.realName || row.username }) })
-        if (canDelete && !targetProtected && row.id !== currentUser?.id) items.push({ label: '删除', afterMenuClose: true, destructive: true, separatorBefore: true, onClick: () => handleDelete(row) })
-        if ((!canUpdate || targetProtected) && items.length === 0) return null
+        if (canDelete && !targetProtected && row.id !== currentUser?.id) items.push({ label: '删除', afterMenuClose: true, destructive: true, separatorBefore: items.length > 0, onClick: () => handleDelete(row) })
+        const canEditRow = canUpdate && !targetProtected
+        if (!canEditRow && items.length === 0) return null
         return (
           <TableActionsMenu
-            primaryLabel={canUpdate && !targetProtected ? '编辑' : items[0].label}
-            primaryVariant="outline"
-            onPrimaryClick={() => (canUpdate && !targetProtected ? handleEdit(row) : items[0].onClick())}
-            items={canUpdate && !targetProtected ? items : items.slice(1)}
+            primaryLabel={canEditRow ? '编辑' : items[0].label}
+            primaryVariant={!canEditRow && items[0].destructive ? 'destructive' : 'outline'}
+            onPrimaryClick={() => (canEditRow ? handleEdit(row) : items[0].onClick())}
+            items={canEditRow ? items : items.slice(1)}
           />
         )
       },
@@ -157,8 +158,8 @@ export default function UsersPage() {
               onChange={event => setDraft({ ...draft, keyword: event.target.value })} />
           </label>
           {operatorRoleId === 1 && (
-            <label className="flex items-center gap-2 text-sm text-foreground">
-              <input type="checkbox" checked={draft.showDevelopment} className="size-4 accent-primary"
+            <label className="flex cursor-pointer items-center gap-2 text-sm text-foreground">
+              <input type="checkbox" checked={draft.showDevelopment} className="size-4 cursor-pointer accent-primary"
                 onChange={event => setDraft({ ...draft, showDevelopment: event.target.checked })} />
               显示开发账号
             </label>
@@ -174,6 +175,7 @@ export default function UsersPage() {
             columns={columns}
             data={data?.list ?? []}
             loading={isLoading}
+            isFetching={isFetching}
             rowKey="id"
             virtualized fluid scrollLabel="用户表格" columnStorageKey="users:v1"
             preserveFocus

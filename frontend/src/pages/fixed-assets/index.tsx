@@ -65,45 +65,45 @@ function CreateDialog({ open, onClose, onSaved }: { open: boolean; onClose: () =
   }
 
   return (
-    <Dialog open={open} onOpenChange={v => !v && onClose()}>
+    <Dialog open={open} onOpenChange={v => { if (!v && !isPending) onClose() }}>
       <DialogContent className="fc-form-dialog sm:max-w-3xl">
         <DialogHeader description="直线法月折旧 = 原值 × (1 − 残值率) ÷ 使用月数；购置当月开始计提。示例：12000×(1−5%)÷36 = ¥316.67/月。"><DialogTitle>新增固定资产</DialogTitle></DialogHeader>
         <div className="fc-form-dialog-body space-y-3 py-2">
           <div className="space-y-1">
-            <Label>资产名称 *</Label>
-            <Input aria-label="资产名称" value={form.assetName} onChange={e => set('assetName')(e.target.value)} placeholder="如：联想台式机" />
+            <Label htmlFor={`${fieldId}-name`}>资产名称 <span aria-hidden="true">*</span></Label>
+            <Input id={`${fieldId}-name`} aria-label="资产名称" value={form.assetName} onChange={e => set('assetName')(e.target.value)} placeholder="如：联想台式机" />
           </div>
-          <div className="grid grid-cols-2 gap-x-5 gap-y-4">
+          <div className="grid grid-cols-1 gap-x-5 gap-y-4 sm:grid-cols-2">
             <div className="space-y-1">
-              <Label>类别</Label>
-              <Input aria-label="类别" value={form.category} onChange={e => set('category')(e.target.value)} placeholder="电子设备" />
+              <Label htmlFor={`${fieldId}-category`}>类别</Label>
+              <Input id={`${fieldId}-category`} aria-label="类别" value={form.category} onChange={e => set('category')(e.target.value)} placeholder="电子设备" />
             </div>
             <div className="space-y-1">
-              <Label>使用部门</Label>
-              <Input aria-label="使用部门" value={form.departmentName} onChange={e => set('departmentName')(e.target.value)} placeholder="财务部" />
+              <Label htmlFor={`${fieldId}-dept`}>使用部门</Label>
+              <Input id={`${fieldId}-dept`} aria-label="使用部门" value={form.departmentName} onChange={e => set('departmentName')(e.target.value)} placeholder="财务部" />
             </div>
           </div>
-          <div className="grid grid-cols-2 gap-x-5 gap-y-4">
+          <div className="grid grid-cols-1 gap-x-5 gap-y-4 sm:grid-cols-2">
             <div className="space-y-1">
-              <Label>购置日期 *</Label>
-              <DatePicker aria-label="购置日期" value={form.acquireDate} onChange={v => set('acquireDate')(v)} />
+              <Label htmlFor={`${fieldId}-acquireDate`}>购置日期 <span aria-hidden="true">*</span></Label>
+              <DatePicker id={`${fieldId}-acquireDate`} aria-label="购置日期" value={form.acquireDate} onChange={v => set('acquireDate')(v)} />
             </div>
             <div className="space-y-1">
               <Label htmlFor={`${fieldId}-cost`}>原值（元）<span aria-hidden="true">*</span></Label>
               <Input id={`${fieldId}-cost`} type="number" step="any" aria-required="true"
                 aria-invalid={showCostError || undefined}
                 aria-describedby={showCostError ? `${fieldId}-cost-error` : undefined}
-                value={form.originalCost} onChange={e => set('originalCost')(e.target.value)} placeholder="12000" className="text-right" />
+                value={form.originalCost} onChange={e => set('originalCost')(e.target.value)} placeholder="12000" className="text-right tabular-nums" />
               {showCostError && <p id={`${fieldId}-cost-error`} className="text-xs text-destructive-ink" role="alert">原值必须大于 0</p>}
             </div>
           </div>
-          <div className="grid grid-cols-2 gap-x-5 gap-y-4">
+          <div className="grid grid-cols-1 gap-x-5 gap-y-4 sm:grid-cols-2">
             <div className="space-y-1">
               <Label htmlFor={`${fieldId}-rate`}>残值率</Label>
               <Input id={`${fieldId}-rate`} type="number" min="0" max="0.9999" step="0.0001"
                 aria-invalid={rateError || undefined} aria-describedby={`${fieldId}-rate-hint`}
                 onInput={event => setRateBadInput(event.currentTarget.validity.badInput)}
-                value={form.residualRate} onChange={e => set('residualRate')(e.target.value)} className="text-right" />
+                value={form.residualRate} onChange={e => set('residualRate')(e.target.value)} className="text-right tabular-nums" />
               <p id={`${fieldId}-rate-hint`} role={rateError ? 'alert' : undefined}
                 className={rateError ? 'text-xs text-destructive-ink' : 'text-xs text-muted-foreground'}>
                 {rateError ? '残值率必须在 0 至 0.9999 之间' : '输入 0 至 0.9999 的数值。默认 0.05 表示 5%。'}
@@ -113,7 +113,7 @@ function CreateDialog({ open, onClose, onSaved }: { open: boolean; onClose: () =
               <Label htmlFor={`${fieldId}-months`}>使用年限（月）<span aria-hidden="true">*</span></Label>
               <Input id={`${fieldId}-months`} type="number" min="1" max="600" step="1" aria-required="true"
                 aria-invalid={monthsError || undefined} aria-describedby={monthsError ? `${fieldId}-months-error` : undefined}
-                value={form.usefulMonths} onChange={e => set('usefulMonths')(e.target.value)} className="text-right" />
+                value={form.usefulMonths} onChange={e => set('usefulMonths')(e.target.value)} className="text-right tabular-nums" />
               {monthsError && <p id={`${fieldId}-months-error`} className="text-xs text-destructive-ink" role="alert">使用年限必须为 1 至 600 的整数月</p>}
             </div>
           </div>
@@ -172,7 +172,7 @@ function DisposeDialog({ target, isCurrent, onClose }: {
       <DialogContent aria-busy={isPending} className="fc-form-dialog sm:max-w-2xl">
         <DialogHeader><DialogTitle>处置资产 · {asset.assetName}</DialogTitle></DialogHeader>
         <div className="fc-form-dialog-body space-y-3 py-2">
-          <div className="rounded-md bg-muted/60 px-3 py-2 text-sm">
+          <div className="rounded-md bg-muted/60 px-3 py-2 text-sm tabular-nums">
             账面净值 <span className="font-semibold">{money(asset.netBookValue)}</span>（累计折旧 {money(asset.accumDepr)}）
           </div>
           <div className="space-y-1">
@@ -189,7 +189,7 @@ function DisposeDialog({ target, isCurrent, onClose }: {
             <Label htmlFor={`${fieldId}-date`}>处置日期</Label>
             <DatePicker id={`${fieldId}-date`} disabled={isPending} value={form.disposeDate} onChange={v => setForm(p => ({ ...p, disposeDate: v }))} className="h-9" />
           </div>
-          <div className="grid grid-cols-2 gap-x-5 gap-y-4">
+          <div className="grid grid-cols-1 gap-x-5 gap-y-4 sm:grid-cols-2">
             <div className="space-y-1">
               <Label htmlFor={`${fieldId}-income`}>处置收入</Label>
               <Input id={`${fieldId}-income`} disabled={isPending} type="number" value={form.income} onChange={e => setForm(p => ({ ...p, income: e.target.value }))} className="h-9 text-right" />
@@ -232,12 +232,14 @@ export default function FixedAssetsPage() {
     if (current.companyId === previous.companyId) return
     currentTarget.current = null
     setDisposeTarget(null)
+    setConfirmDeprPeriod(null)
     setPage(1)
   }), [])
 
   useEffect(() => {
     if (canManage) return
     setCreateOpen(false)
+    setConfirmDeprPeriod(null)
     currentTarget.current = null
     setDisposeTarget(null)
   }, [canManage])
@@ -256,7 +258,7 @@ export default function FixedAssetsPage() {
     setDisposeTarget(null)
   }
 
-  const { data, isLoading, isError, error, refetch } = useQuery({
+  const { data, isLoading, isFetching, isError, error, refetch } = useQuery({
     queryKey: useCompanyQueryKey(['fixed-assets', applied, page, pageSize]),
     queryFn: () => listFixedAssetsApi({ page, pageSize, keyword: applied.keyword || undefined }),
   })
@@ -280,7 +282,7 @@ export default function FixedAssetsPage() {
     { key: 'assetNo', title: '固定资产 / 编号', width: 280, render: (_, r) => <RecordIdentity title={r.assetName || '—'} code={r.assetNo} /> },
     { key: 'category', title: '类别', width: 110, render: v => String(v || '—') },
     { key: 'departmentName', title: '使用部门', width: 110, render: v => String(v || '—') },
-    { key: 'acquireDate', title: '购置日期', width: 110, render: v => <span className="whitespace-nowrap">{String(v)}</span> },
+    { key: 'acquireDate', title: '购置日期', width: 110, render: v => <span className="whitespace-nowrap tabular-nums">{String(v)}</span> },
     { key: 'originalCost', title: '原值', width: 110, align: 'right', render: v => <span className="tabular-nums">{money(v as number)}</span> },
     { key: 'monthlyDepr', title: '月折旧', width: 100, align: 'right', render: v => <span className="tabular-nums">{money(v as number)}</span> },
     { key: 'accumDepr', title: '累计折旧', width: 110, align: 'right', render: v => <span className="tabular-nums text-muted-foreground">{money(v as number)}</span> },
@@ -308,8 +310,8 @@ export default function FixedAssetsPage() {
             <Button variant="outline" onClick={() => downloadExport('/export/fixed-assets', applied.keyword ? { keyword: applied.keyword } : undefined).catch(e => toast.error((e as Error).message))}>导出 Excel</Button>
             <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
             {canManage && <>
-              <Button variant="outline" disabled={deprPending} onClick={() => setConfirmDeprPeriod(beijingPeriod())}>{deprPending ? '计提中…' : '计提本月折旧'}</Button>
-              <Button onClick={() => setCreateOpen(true)}>新增资产</Button>
+              <Button type="button" variant="outline" disabled={deprPending} onClick={() => setConfirmDeprPeriod(beijingPeriod())}>{deprPending ? '计提中…' : '计提本月折旧'}</Button>
+              <Button type="button" onClick={() => setCreateOpen(true)}>新增资产</Button>
             </>}
           </div>
         }
@@ -323,7 +325,7 @@ export default function FixedAssetsPage() {
       {isError && !data ? (
         <QueryErrorState error={error} onRetry={() => void refetch()} title="加载失败" />
       ) : (
-        <DataTable fluid columnStorageKey="fixed-assets" scrollLabel="固定资产表格" virtualized columns={columns} data={list} loading={isLoading} rowKey="id" emptyText="暂无固定资产卡片" />
+        <DataTable fluid columnStorageKey="fixed-assets" scrollLabel="固定资产表格" virtualized columns={columns} data={list} loading={isLoading} isFetching={isFetching} rowKey="id" emptyText="暂无固定资产卡片" />
       )}
       {data && !isError && !isLoading && (
         <div className="flex flex-wrap items-center justify-between gap-2">

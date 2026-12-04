@@ -14,7 +14,7 @@ import { PERMISSIONS } from '@/lib/permission-codes'
  */
 import { useEffect, useMemo, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
-import { X } from 'lucide-react'
+import { QueryChips } from '@/components/shared/QueryChips'
 import PageHeader from '@/components/shared/PageHeader'
 import { Button } from '@/components/ui/button'
 import TableActionsMenu from '@/components/shared/TableActionsMenu'
@@ -269,7 +269,7 @@ export default function InboundTasksPage() {
       width: 150,
       minWidth: 150,
       noWrap: true,
-      render: v => formatDisplayDateTime(v),
+      render: v => <span className="tabular-nums">{formatDisplayDateTime(v)}</span>,
     },
     {
       key: 'remark',
@@ -278,7 +278,7 @@ export default function InboundTasksPage() {
       minWidth: 80,
       render: v => v
         ? <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere] text-muted-foreground" title={String(v)}>{v as string}</span>
-        : <span className="text-muted-foreground/50">—</span>,
+        : <span className="text-muted-foreground">—</span>,
     },
     {
       key: 'id',
@@ -318,6 +318,7 @@ export default function InboundTasksPage() {
           items.push({
             label: '结束本次收货',
             separatorBefore: true,
+            afterMenuClose: true,
             onClick: () => setCloseTargetId(task.id),
           })
         }
@@ -326,6 +327,7 @@ export default function InboundTasksPage() {
             label: '撤回收货',
             destructive: true,
             separatorBefore: task.status !== 2,
+            afterMenuClose: true,
             onClick: () => openConfirm(
               '撤回收货',
               '整单撤回后：已扫码的库存条码将全部作废、恢复为待收货状态，可重新扫码收货。'
@@ -347,6 +349,7 @@ export default function InboundTasksPage() {
             label: '取消',
             destructive: true,
             separatorBefore: true,
+            afterMenuClose: true,
             onClick: () => openConfirm(
               '取消收货订单',
               '确定取消该收货订单？取消后需重新创建收货订单才能继续收货。',
@@ -409,15 +412,12 @@ export default function InboundTasksPage() {
         <div className="fc-filter-bar-filters" aria-label="已应用筛选">
           <AppliedDateRange label="创建日期" startDate={effectiveStartDate} endDate={effectiveEndDate}
             onClear={() => updateParams({ startDate: null, endDate: null, range: 'all', page: 1 })} />
-          {chips.map(c => (
-            <span key={c.key} className="fc-query-chip">
-              {c.label}
-              <button type="button" onClick={c.onRemove} className="text-muted-foreground/70 hover:text-foreground" aria-label={`移除「${c.label}」`}>
-                <X className="h-3 w-3" />
-              </button>
-            </span>
-          ))}
-          {(chips.length > 0 || statusFilter || effectiveStartDate || effectiveEndDate) && <Button size="sm" variant="ghost" onClick={clearAll}>清空</Button>}
+          <QueryChips
+            inline
+            chips={chips.map(c => ({ key: c.key, text: c.label, onClear: c.onRemove }))}
+            onClearAll={clearAll}
+            showClearAll={chips.length > 0 || Boolean(statusFilter || effectiveStartDate || effectiveEndDate)}
+          />
         </div>
       </div>
 

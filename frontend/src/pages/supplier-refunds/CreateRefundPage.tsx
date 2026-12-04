@@ -110,7 +110,7 @@ function CreateRefundDraft({ purchaseReturnId, identity }: {
         </dl>
         <p className="text-sm leading-6 text-muted-foreground">这三项是不同口径，最终可退款由系统逐笔核对。无原单、手工应付、预付无分配或历史身份不完整请人工核对。</p>
         <DataTable data={displaySource.items} rowKey="id" columns={[
-          { key: 'productId', title: '商品编码', width: 160, render: (_, item) => displaySource?.itemLabels?.find(l => l.id === item.id)?.productCode || '历史编码未记录' },
+          { key: 'productId', title: '商品编码', width: 160, render: (_, item) => { const code = displaySource?.itemLabels?.find(l => l.id === item.id)?.productCode; return code ? <span className="font-mono text-xs">{code}</span> : <span className="text-xs text-muted-foreground">历史编码未记录</span> } },
           { key: 'id', title: '商品名称与规格', render: (_, item) => { const label = displaySource?.itemLabels?.find(l => l.id === item.id); return <div className="space-y-1"><p>{label?.productName || '历史商品名称未记录，请人工核对'}</p>{(label?.articleNumber || label?.spec || label?.color) && <p className="text-xs text-muted-foreground">{[label.articleNumber && `供应商型号 ${label.articleNumber}`, label.spec && `型号 ${label.spec}`, label.color && `颜色 ${label.color}`].filter(Boolean).join(' · ')}</p>}<p className="text-xs text-muted-foreground">原退货行 {item.id} / 原采购行 {item.purchaseItemId}</p></div> } },
           { key: 'quantity', title: '基本量', width: 120, align: 'right', render: (_, item) => <span className="tabular-nums">{item.quantity} {item.unit}</span> },
           { key: 'unitPrice', title: '原成交单价', width: 140, align: 'right', render: value => <span className="tabular-nums">{sourceUnitPriceLabel(value)}</span> },
@@ -146,7 +146,7 @@ function CreateRefundDraft({ purchaseReturnId, identity }: {
             const allocationError = showFieldErrors && allocationErrors.get(e.entryId);
             const errorId = `${fieldId}-allocation-${e.entryId}-error`;
             return <div key={e.entryId} className="grid gap-3 border-t border-border pt-3 sm:grid-cols-[minmax(0,1fr)_14rem]">
-            <div className="space-y-1 text-sm"><p><span className="font-medium">{e.receipt?.receiptNo || e.out.bizNo}</span> · 原分配 {e.entryId}</p><p className="text-xs text-muted-foreground">原日期 {e.paymentDate} · 原本金 {refundCashLabel(e.originalAmount)} · 剩余 {refundCashLabel(e.availableAmount)}</p></div>
+            <div className="space-y-1 text-sm"><p><span className="font-mono font-medium">{e.receipt?.receiptNo || e.out.bizNo}</span> · 原分配 <span className="font-mono tabular-nums">{e.entryId}</span></p><p className="text-xs tabular-nums text-muted-foreground">原日期 {e.paymentDate} · 原本金 {refundCashLabel(e.originalAmount)} · 剩余 {refundCashLabel(e.availableAmount)}</p></div>
             <div className="space-y-1.5" data-entry-field={`allocation-${e.entryId}`}>
               <Label htmlFor={`${fieldId}-allocation-${e.entryId}`}>本笔退款金额</Label>
               <Input id={`${fieldId}-allocation-${e.entryId}`} aria-label={`原付款分配${e.entryId}退款金额`} className="text-right tabular-nums" inputMode="decimal"
@@ -168,7 +168,7 @@ function CreateRefundDraft({ purchaseReturnId, identity }: {
       </SectionCard>
       </form>
       <RefundRecoveryPanel write={write} />
-      {write.result && <p role="status">退款单 {write.result.refundNo} 已创建，尚未实际收款。</p>}
+      {write.result && <p role="status" className="rounded-md border border-success/30 bg-success/5 px-3 py-2 text-sm text-success-ink">退款单 <span className="font-mono">{write.result.refundNo}</span> 已创建，尚未实际收款。</p>}
     </div>;
 
 }

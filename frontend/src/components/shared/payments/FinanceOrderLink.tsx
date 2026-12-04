@@ -17,7 +17,7 @@ export function FinanceOrderLink({ orderId, type, orderNo, enabled = true, onNav
   const hasSource = Number.isSafeInteger(orderId) && Number(orderId) > 0 && (type === 1 || type === 2)
   const allowed = hasSource && enabled && can(type === 2 ? PERMISSIONS.SALE_ORDER_VIEW : PERMISSIONS.PURCHASE_ORDER_VIEW)
   return <span className="text-doc-code">
-    {allowed ? <button type="button" className="text-primary underline-offset-4 hover:underline focus-visible:underline" onClick={() => {
+    {allowed ? <button type="button" className="rounded-sm text-primary underline-offset-4 hover:underline focus-visible:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => {
       const path = `/${type === 2 ? 'sale' : 'purchase'}/${orderId}`
       onNavigate?.()
       addTab({ key: path, path, title: type === 2 ? '销售详情' : '采购详情' })

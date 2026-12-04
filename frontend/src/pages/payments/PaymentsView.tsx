@@ -114,7 +114,7 @@ export default function PaymentsView({ type }: { type: PaymentType }) {
   const columns: TableColumn<PaymentRecord>[] = [
     { key: 'orderNo', title: '关联单号', width: 160, render: (_, row) => <FinanceOrderLink {...row} enabled={active && tab === 'records' && row.type === type && !isFetching && !isPaused && !isError} /> },
     { key: 'partyName', title: copy.party, width: 140 },
-    { key: 'totalAmount', title: '总金额', width: 100, align: 'right', render: (v) => money(Number(v)) },
+    { key: 'totalAmount', title: '总金额', width: 100, align: 'right', render: (v) => <span className="tabular-nums">{money(Number(v))}</span> },
     { key: 'paidAmount', title: copy.amountCol, width: 100, align: 'right', render: (v) => <span className="tabular-nums text-success-ink">{money(Number(v))}</span> },
     { key: 'balance', title: '余额', width: 100, align: 'right', render: (v) => <span className={`tabular-nums ${Number(v) > 0 ? 'font-medium text-destructive-ink' : 'text-muted-foreground'}`}>{money(Number(v))}</span> },
     { key: 'status', title: '状态', width: 130, render: (v, row) => {
@@ -136,7 +136,7 @@ export default function PaymentsView({ type }: { type: PaymentType }) {
     ) }] as TableColumn<PaymentRecord>[] : []),
     // 现结只保留一个日期：到期日恒等于下单当天，与创建日期重复，展示创建日期即可
     { key: 'createdAt', title: '创建日期', width: 110,
-      render: v => v ? formatDisplayDate(String(v)) : <span className="text-muted-foreground">-</span> },
+      render: v => v ? <span className="tabular-nums">{formatDisplayDate(String(v))}</span> : <span className="text-muted-foreground">—</span> },
     { key: 'id', title: '操作', width: 120, render: (_, row) => renderActions(row as PaymentRecord) }
   ]
 
@@ -195,7 +195,7 @@ export default function PaymentsView({ type }: { type: PaymentType }) {
           {isPayable && <h2 className="text-base font-semibold">现结账款</h2>}
 
           {isPayable && !isError && !isLoading && data && <SummaryStrip items={[{ label: '现结余额', value: money(data.summary.balance) }]} />}
-          {isError ? <QueryErrorState error={error} onRetry={() => void refetch()} /> : <DataTable fluid virtualized columnStorageKey={`payments-${type}`} scrollLabel="账款表格" columns={columns} data={data?.list || []} loading={isLoading} />}
+          {isError ? <QueryErrorState error={error} onRetry={() => void refetch()} /> : <DataTable fluid virtualized columnStorageKey={`payments-${type}`} scrollLabel="账款表格" columns={columns} data={data?.list || []} loading={isLoading} isFetching={isFetching} />}
 
           {!isError && !isLoading && data && <ListSummary total={total} unit="笔" loaded={data.list.length} truncated={Boolean((data as { truncated?: boolean }).truncated)} />}
           </section>

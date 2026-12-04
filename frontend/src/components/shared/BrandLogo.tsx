@@ -16,7 +16,7 @@
  * 图片一律 <img> 渲染（SVG 脚本不可执行）。
  */
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import SystemBrand from './SystemBrand'
 import { getLogoApi } from '@/api/settings'
@@ -54,6 +54,7 @@ export default function BrandLogo(props: {
   })
   const [imgFailed, setImgFailed] = useState(false)
   const url = data?.url || ''
+  useEffect(() => { setImgFailed(false) }, [url])
 
   if (url && !imgFailed) {
     return (

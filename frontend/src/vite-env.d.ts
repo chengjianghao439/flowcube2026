@@ -31,6 +31,13 @@ interface DesktopUpdateState {
   showNotice?: boolean
 }
 
+interface DesktopWorkAreaInset {
+  top: number
+  right: number
+  bottom: number
+  left: number
+}
+
 interface Window {
   __FLOWCUBE_DEFAULT_API_ORIGIN__?: string
   /** PDA：ZPL 经后端 POST /api/print-jobs 入队，由打印客户端执行 */
@@ -40,6 +47,8 @@ interface Window {
     isDesktop: boolean
     /** 订阅主进程的更新进度和结果，返回取消订阅函数 */
     subscribeUpdateState?: (cb: (state: DesktopUpdateState) => void) => () => void
+    /** 订阅主进程的工作区安全内边距（Windows 最大化超出任务栏时补偿） */
+    subscribeWorkAreaInset?: (cb: (inset: DesktopWorkAreaInset) => void) => () => void
     getAppVersion?: () => Promise<string>
     isPackaged?: () => Promise<boolean>
     cancelUpdateDownload?: () => Promise<void>
@@ -47,6 +56,8 @@ interface Window {
     /** 手动触发更新检查（仪表盘「检查更新」按钮） */
     triggerUpdateCheck?: () => Promise<void>
     notifyApiOriginReady?: (origin: string) => void
+    /** 同步主题偏好到 Electron 主进程（nativeTheme + 窗口背景色） */
+    setThemePreference?: (preference: 'light' | 'dark' | 'system') => void
     /** 渲染层已确认后通知主进程关闭窗口 */
     acceptClose?: () => void
     /** 系统原生 messageBox（与 Electron dialog.showMessageBox 一致） */

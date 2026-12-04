@@ -2,6 +2,7 @@ import { payloadClient as client } from './client'
 import { withRequestKeyHeaders } from '@/lib/requestKey'
 import type { PaginatedData } from '@/types'
 import type { SaleOrder, CreateSaleParams, UpdateSaleParams, AdjustSaleResult, ReservePreview, ReserveItemOverride, ShipItemRequest } from '@/types/sale'
+import type { SalePackingList } from '@/types/packing-list'
 import type { SaleReorderSource } from '@/types/sale-reorder'
 import type { CommercialBody } from '@/types/sale-commercial'
 export interface CustomerSalePriceHistoryItem {
@@ -14,6 +15,11 @@ export interface CustomerSalePriceHistoryItem {
 }
 export const getSaleListApi    = (params: object, summary = false, signal?: AbortSignal) => client.get<PaginatedData<SaleOrder> & { statusCounts?: Record<string, number> }>('/sale', { params, signal, ...(summary ? { listMode: 'summary' as const } : {}) })
 export const getSaleDetailApi  = (id: number) => client.get<SaleOrder>(`/sale/${id}`)
+export const getSalePackingListApi = (id: number, taskId?: number | null) =>
+  client.get<SalePackingList>(`/sale/${id}/packing-list`, {
+    params: taskId ? { taskId } : undefined,
+    skipGlobalError: true,
+  })
 export const getCustomerPriceHistoryApi = (customerId: number, productId: number, limit = 3, signal?: AbortSignal) =>
   client.get<CustomerSalePriceHistoryItem[]>('/sale/customer-price-history', { params: { customerId, productId, limit }, signal, skipGlobalError: true })
 export const getSaleReorderSourceApi = (id: number, config?: Parameters<typeof client.get>[1]) => client.get<SaleReorderSource>(`/sale/${id}/reorder-source`, config)

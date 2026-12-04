@@ -1,5 +1,5 @@
 import { ChartContainer } from '@/components/shared/ChartContainer'
-import { chartGrid, chartBarCursor, CHART_TONES, axisTick, CHART_COLORS as PIE_COLORS } from '@/components/dashboard/chartTheme'
+import { chartGrid, chartBarCursor, CHART_TONES, axisTick, CHART_COLORS as PIE_COLORS, wan } from '@/components/dashboard/chartTheme'
 import { ChartTooltipContent, ChartLegendContent, ChartValueLegend } from '@/components/shared/ChartPresentation'
 import { ResizableTable } from '@/components/shared/ResizableTable'
 import { useVisibleQuery } from '@/hooks/useVisibleQuery'
@@ -27,7 +27,6 @@ import { downloadExport } from '@/lib/exportDownload'
 import { toast } from '@/lib/toast'
 import { limitTopSeries } from '@/lib/topSeries'
 
-const wan = (n: number) => Math.abs(n) >= 10000 ? `${(n / 10000).toFixed(n >= 1e6 ? 0 : 1)}万` : String(Math.round(n))
 const pct = (n: number) => `${(n * 100).toFixed(1)}%`
 
 // 账户余额饼图配色：语义色打头，其余用几个协调的固定色轮转。
@@ -72,7 +71,7 @@ function ExposureTile({ title, side, tone }: { title: string; side: AgingSide; t
       <p className="mt-1 tabular-nums text-2xl font-bold text-foreground" title={money(side.total)}>{money(side.total)}</p>
       <p className="mt-1 text-xs">
         {side.overdueAmount > 0
-          ? <span className="text-destructive-ink">其中逾期 {money(side.overdueAmount)}（{side.overdueCount} 笔）</span>
+          ? <span className="text-destructive-ink tabular-nums">其中逾期 {money(side.overdueAmount)}（{side.overdueCount} 笔）</span>
           : <span className="text-success-ink">暂无逾期</span>}
       </p>
     </div>
@@ -215,7 +214,7 @@ export default function FinanceDashboardPage() {
       />
 
       {isError && <QueryErrorState error={error} onRetry={() => void refetch()} title="资金数据加载失败" compact />}
-      {isLoading && <p className="py-10 text-center text-sm text-muted-foreground">加载中…</p>}
+      {isLoading && <p role="status" className="py-10 text-center text-sm text-muted-foreground">加载中…</p>}
 
       {data && !isError && (
         <>
@@ -257,7 +256,7 @@ export default function FinanceDashboardPage() {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
               <h2 className="text-section-title">应收 / 应付账龄</h2>
-              {aging && <span className="text-xs text-muted-foreground">截至 {aging.asOf} · 全量未结清敞口</span>}
+              {aging && <span className="text-xs text-muted-foreground tabular-nums">截至 {aging.asOf} · 全量未结清敞口</span>}
             </div>
             <Button variant="outline"
               onClick={() => downloadExport('/export/aging').catch(e => toast.error((e as Error).message))}>
@@ -265,7 +264,7 @@ export default function FinanceDashboardPage() {
             </Button>
           </div>
           {agingQuery.isError && <QueryErrorState error={agingQuery.error} onRetry={() => void agingQuery.refetch()} title="账龄数据加载失败" compact />}
-          {agingQuery.isLoading && <p className="text-sm text-muted-foreground">正在加载账龄…</p>}
+          {agingQuery.isLoading && <p role="status" className="text-sm text-muted-foreground">正在加载账龄…</p>}
           {aging && (
             <>
               <div className="grid gap-4 md:grid-cols-2">

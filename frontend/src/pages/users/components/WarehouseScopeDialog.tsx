@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
+import { EmptyState } from '@/components/shared/EmptyState'
 import { toast } from '@/lib/toast'
 import { getWarehousesApi } from '@/api/warehouses'
 import { useUserWarehouseScope, useSaveUserWarehouseScope } from '@/hooks/useUserWarehouseScope'
@@ -40,24 +41,28 @@ export default function WarehouseScopeDialog({ open, onClose, userId, userName }
         </>}><DialogTitle>仓库数据权限{userName ? ` — ${userName}` : ''}</DialogTitle></DialogHeader>
 
         <div className="fc-form-dialog-body space-y-4">
-          {scopeError && <p role="alert" className="text-sm text-destructive-ink">当前仓库权限加载失败。<button type="button" className="underline" onClick={() => void refetchScope()}>重试</button></p>}
-          {warehousesError && <p role="alert" className="text-sm text-destructive-ink">仓库列表加载失败。<button type="button" className="underline" onClick={() => void refetchWarehouses()}>重试</button></p>}
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            {list.map((w: { id: number; name: string; code?: string }) => (
-              <label key={w.id} className="flex items-start gap-3 rounded-md border px-4 py-3 text-sm hover:bg-muted/50">
-                <input type="checkbox" className="mt-1 h-4 w-4 shrink-0 accent-primary" checked={selected.has(w.id)} disabled={!ready || save.isPending}
-                  onChange={e => {
-                    setSelected(prev => {
-                      const next = new Set(prev)
-                      if (e.target.checked) next.add(w.id); else next.delete(w.id)
-                      return next
-                    })
-                  }} />
-                <span className="min-w-0 flex-1 break-words leading-6">{w.name}</span>
-                {w.code && <span className="text-xs text-muted-foreground">{w.code}</span>}
-              </label>
-            ))}
-          </div>
+          {scopeError && <p role="alert" className="text-sm text-destructive-ink">当前仓库权限加载失败。<button type="button" className="rounded-sm underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => void refetchScope()}>重试</button></p>}
+          {warehousesError && <p role="alert" className="text-sm text-destructive-ink">仓库列表加载失败。<button type="button" className="rounded-sm underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => void refetchWarehouses()}>重试</button></p>}
+          {ready && list.length === 0 ? (
+            <EmptyState compact variant="no-data" title="暂无可用仓库" description="尚未创建可分配的仓库。" />
+          ) : (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              {list.map((w: { id: number; name: string; code?: string }) => (
+                <label key={w.id} className={`flex items-start gap-3 rounded-md border px-4 py-3 text-sm ${!ready || save.isPending ? 'cursor-not-allowed opacity-60' : 'cursor-pointer hover:bg-muted/50'}`}>
+                  <input type="checkbox" className="mt-1 size-4 shrink-0 cursor-pointer accent-primary" checked={selected.has(w.id)} disabled={!ready || save.isPending}
+                    onChange={e => {
+                      setSelected(prev => {
+                        const next = new Set(prev)
+                        if (e.target.checked) next.add(w.id); else next.delete(w.id)
+                        return next
+                      })
+                    }} />
+                  <span className="min-w-0 flex-1 break-words leading-6">{w.name}</span>
+                  {w.code && <span className="text-xs text-muted-foreground">{w.code}</span>}
+                </label>
+              ))}
+            </div>
+          )}
           {ready && <p className="text-sm text-muted-foreground">已选择 {selected.size} 个仓库{selected.size === 0 ? ' · 当前为不限仓' : ''}</p>}
           {save.error && <p role="alert" className="text-sm text-destructive-ink">{save.error.message}</p>}
         </div>

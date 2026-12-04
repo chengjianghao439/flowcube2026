@@ -139,10 +139,10 @@ export default function ReserveAllocationDialog({ open, orderId, onClose, onShor
 
   const description = isLoading ? <span role="status">加载商品与库存信息…</span>
     : !readUnavailable && credit?.willExceed ? (
-      <span className="text-warning-ink">
+      <span className="tabular-nums text-warning-ink">
         客户授信将超额：额度 {money(credit.creditLimit)}，已用 {money(credit.used)}，本单 {money(credit.thisOrder)}，超出约 {money(credit.overAmount)}。
         超额占库须先取得有效批准；原批准失效时可重新发起{' '}
-        <a href="#/credit-overrides" className="font-medium text-primary underline underline-offset-2">超额放行申请</a>。
+        <a href="#/credit-overrides" className="rounded-sm font-medium text-primary underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">超额放行申请</a>。
       </span>
     ) : undefined
 
@@ -170,7 +170,7 @@ export default function ReserveAllocationDialog({ open, orderId, onClose, onShor
                       <input type="checkbox" checked={allChecked} disabled={frozen} onChange={e => toggleAll(e.target.checked)} aria-label="全选待占商品" />
                     </th>
                     <th className="w-52 px-3 py-2 text-left">商品</th>
-                    <th className="w-18 px-3 py-2 text-left">待占</th>
+                    <th className="w-18 px-3 py-2 text-right">待占</th>
                     <th className="w-52 px-3 py-2 text-left">发货仓库</th>
                     <th className="w-24 px-3 py-2 text-right">本次占库</th>
                     <th className="w-26 px-3 py-2 text-right">本仓可用</th>
@@ -198,7 +198,7 @@ export default function ReserveAllocationDialog({ open, orderId, onClose, onShor
                           <input type="checkbox" checked={row.checked} disabled={frozen || fullyReserved} onChange={e => setRow(item.itemId, { checked: e.target.checked })} aria-label={`选择 ${item.productName} ${item.spec || ''} ${item.color || ''}`} />
                         </td>
                         <td className="px-3 py-3"><ProductIdentitySummary product={item} /></td>
-                        <td className="space-y-1 px-3 py-3 tabular-nums">
+                        <td className="space-y-1 px-3 py-3 text-right tabular-nums">
                           <div className="font-medium">{item.remainToReserve} {item.unit}</div>
                           {item.reservedQty > 0 && <div className="text-xs text-muted-foreground">已占 {item.reservedQty} / {item.quantity}</div>}
                         </td>
@@ -223,7 +223,7 @@ export default function ReserveAllocationDialog({ open, orderId, onClose, onShor
                           <Input quantity aria-label={`${item.productName}本次占库数量`} aria-invalid={invalid || undefined} aria-describedby={invalid || noAvailable ? feedbackId : undefined}
                             type="number" step={qtyStep(item.allowDecimalQty !== false)} min={0} max={limit} value={row.qty} disabled={frozen || !row.checked || fullyReserved}
                             onQuantityError={message => setRow(item.itemId, { qtyError: message ?? undefined })}
-                            onChange={e => setRow(item.itemId, { qty: Number(e.target.value), qtyEdited: true })} className="h-8 text-right font-semibold tabular-nums" />
+                            onChange={e => setRow(item.itemId, { qty: Number(e.target.value), qtyEdited: true })} className="h-9 text-right font-semibold tabular-nums" />
                           <OrderFieldError id={feedbackId}>{fieldError}</OrderFieldError>
                           {!invalid && noAvailable && (
                             <p id={feedbackId} className="mt-1 text-xs text-muted-foreground">本仓暂无可占量</p>
@@ -235,7 +235,7 @@ export default function ReserveAllocationDialog({ open, orderId, onClose, onShor
                               <Button type="button" variant="link" size="sm" className="h-auto p-0 font-semibold" aria-label={`查看${item.productName}库存参考，本仓可用 ${available} ${item.unit}`}>{available} {item.unit}</Button>
                             </PopoverTrigger>
                             <PopoverContent side="top" align="end" className="w-64 space-y-2 p-3 text-left text-xs" aria-label={`${item.productName}库存参考`}>
-                              <dl className="grid grid-cols-2 gap-2">
+                              <dl className="grid grid-cols-2 gap-2 tabular-nums">
                                 <dt>现货</dt><dd className="text-right">{warehouse?.quantity ?? 0} {item.unit}</dd>
                                 <dt>已占</dt><dd className="text-right">{warehouse?.reserved ?? 0} {item.unit}</dd>
                                 <dt>预计到货</dt><dd className="text-right">{warehouse?.expected ?? 0} {item.unit}</dd>
@@ -263,7 +263,7 @@ export default function ReserveAllocationDialog({ open, orderId, onClose, onShor
         </div>
 
         <DialogFooter>
-          {!readUnavailable && <div className="mr-auto text-sm text-muted-foreground">
+          {!readUnavailable && <div className="mr-auto text-sm tabular-nums text-muted-foreground">
             {shortRows.length > 0 ? <span className="text-destructive-ink">请检查占库数量</span>
               : selectedRows.length > 0 ? <>
                 本次占用 <strong className="text-foreground">{selectedQty}</strong>

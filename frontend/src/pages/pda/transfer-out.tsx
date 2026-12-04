@@ -187,7 +187,7 @@ export default function PdaTransferOutPage() {
                 <div className="min-w-0">
                   <PdaProductIdentity code={item.productCode} name={item.productName} view="detail" />
                 </div>
-                <div className="text-right shrink-0">
+                <div className="text-right shrink-0 tabular-nums">
                   <p className="text-xs text-muted-foreground">计划 {formatQty(item.quantity)}</p>
                   <p className="text-sm font-semibold text-warning-ink">已出库 {formatQty(item.deductedQty ?? 0)}</p>
                   <p className="text-xs text-muted-foreground">剩余可调 {formatQty(remaining)}</p>

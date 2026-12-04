@@ -71,9 +71,9 @@ function NavItemLink(props: {
         openNavPath(path)
       }}
       className={cn(
-        'inline-flex items-center rounded-md px-3 py-2 text-sm font-medium transition-colors',
+        'inline-flex items-center rounded-md px-3 py-2 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
         active
-          ? 'bg-primary/10 text-primary'
+          ? 'bg-accent text-accent-foreground'
           : 'text-muted-foreground hover:bg-muted hover:text-foreground'
       )}
     >
@@ -99,6 +99,7 @@ function NavItemMenu(props: {
 }) {
   const { label, sections, activePath, location, openNavPath } = props
   const [open, setOpen] = useState(false)
+  const [alignEnd, setAlignEnd] = useState(false)
   const id = useId()
   const trigger = useRef<HTMLButtonElement>(null)
   const menu = useRef<HTMLDivElement>(null)
@@ -155,9 +156,12 @@ function NavItemMenu(props: {
     const anchor = trigger.current
     const dropdown = menu.current
     const measure = () => {
-      // 浮层顶部留 4px 过渡区，窗口底部留 8px 给边缘与焦点。
-      const height = Math.max(0, Math.floor(window.innerHeight - anchor.getBoundingClientRect().bottom - 12))
+      // 浮层顶部留 4px 过渡区，窗口底部留 8px 给边缘与焦点；右端超界时右对齐防裁切。
+      const rect = anchor.getBoundingClientRect()
+      const height = Math.max(0, Math.floor(window.innerHeight - rect.bottom - 12))
       dropdown.style.setProperty('--topnav-menu-height', `${height}px`)
+      const menuWidth = Math.max(dropdown.offsetWidth, 192)
+      setAlignEnd(rect.left + menuWidth > window.innerWidth - 12 && rect.right >= menuWidth)
     }
     measure()
     window.addEventListener('resize', measure)
@@ -258,17 +262,17 @@ function NavItemMenu(props: {
         className={cn(
           'inline-flex items-center gap-0.5 rounded-md px-3 py-2 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
           sectionActive || open
-            ? 'bg-primary/10 text-primary'
+            ? 'bg-accent text-accent-foreground'
             : 'text-muted-foreground hover:bg-muted hover:text-foreground'
         )}
       >
         {label}
-        <ChevronDown aria-hidden="true" className={cn('h-3.5 w-3.5 opacity-70 transition-transform', open && 'rotate-180')} />
+        <ChevronDown aria-hidden="true" className={cn('h-3.5 w-3.5 opacity-70 transition-transform motion-reduce:transition-none', open && 'rotate-180')} />
       </button>
         <div
           ref={menu}
           id={`${id}-menu`}
-          className="fc-topnav-menu absolute left-0 top-full z-50 min-w-[12rem] pt-1"
+          className={cn('fc-topnav-menu absolute top-full z-50 min-w-[12rem] pt-1', alignEnd ? 'right-0' : 'left-0')}
           role="menu"
           aria-labelledby={id}
           hidden={!open}
@@ -309,7 +313,7 @@ function NavItemMenu(props: {
                         className={cn(
                           'block px-3 py-2 text-sm transition-colors focus-visible:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring',
                           active
-                            ? 'bg-primary/10 font-medium text-primary'
+                            ? 'bg-accent font-medium text-accent-foreground'
                             : 'text-foreground hover:bg-muted'
                         )}
                       >
@@ -356,7 +360,7 @@ export function TopNav() {
 
   for (const section of visibleNav) {
     if (section.kind === 'link') {
-      if (!can(section.perm)) continue
+      if (section.perm !== undefined && !can(section.perm)) continue
       nodes.push(
         <NavItemLink
           key={section.path}
@@ -373,7 +377,7 @@ export function TopNav() {
     const visibleSections = section.sections
       .map((menuSection) => ({
         label: menuSection.label,
-        items: menuSection.items.filter((item) => can(item.perm)),
+        items: menuSection.items.filter((item) => item.perm === undefined || can(item.perm)),
       }))
       .filter((menuSection) => menuSection.items.length > 0)
     const visibleItems = visibleSections.flatMap((menuSection) => menuSection.items)

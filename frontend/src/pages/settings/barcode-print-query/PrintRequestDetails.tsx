@@ -42,11 +42,11 @@ export default function PrintRequestDetails({ job, hasNewerJob }: { job: Barcode
       <dl className="grid grid-cols-1 gap-x-5 gap-y-3 leading-5 sm:grid-cols-2">
         {fields.map(([label, value]) => <div key={label} className="min-w-0 space-y-0.5">
           <dt className="text-xs text-muted-foreground">{label}</dt>
-          <dd className="[overflow-wrap:anywhere]">{value}</dd>
+          <dd className="tabular-nums [overflow-wrap:anywhere]">{value}</dd>
         </div>)}
         {job.errorMessage && <div className="min-w-0 space-y-0.5 sm:col-span-2">
           <dt className="text-xs text-muted-foreground">错误</dt>
-          <dd className="whitespace-pre-wrap [overflow-wrap:anywhere]">{job.errorMessage}</dd>
+          <dd className="whitespace-pre-wrap text-destructive-ink [overflow-wrap:anywhere]">{job.errorMessage}</dd>
         </div>}
       </dl>
       <p className="border-t pt-3 text-xs leading-5 text-muted-foreground">

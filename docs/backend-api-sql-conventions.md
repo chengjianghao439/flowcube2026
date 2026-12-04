@@ -1,5 +1,12 @@
 # 后端 / API / 数据库规范
 
+## 2026-12-04 公司信息配置白名单与个人资料/头像接口
+
+- **迁移 `313_enrich_company_settings_and_default_warehouse.sql`**：幂等 `INSERT IGNORE` 补齐 13 项企业资料（`company_name`、`company_short_name`、`company_tax_no`、`company_legal_person`、`company_contact`、`company_phone`、`company_email`、`company_website`、`company_address`、`company_bank_name`、`company_bank_account`、`company_intro`、`company_invoice_note`）、`default_warehouse`（`type='warehouse'`）及 `price_rate_a/b/c/d`；历史 `code_prefix_*` 行留在库内，保障 `codeGenerator.js` 连续取号不受影响。
+- **`settings.service.js` 显式托管白名单**：`getAll()` 只返回受托管的公司资料、Logo 元数据与 `default_warehouse` / `price_rate_*`（对外屏蔽 `code_prefix_*`、`low_stock_threshold`、`inbound_*_timeout_*`、`purchase_approval_threshold`）；`updateMany()` 静默忽略已停用旧键、拒绝未知键与 `image`/`timestamp` 独立键，并校验 `company_email` 格式、`price_rate_*`（`0..1000`）与活跃 `default_warehouse`。
+- **迁移 `314_enrich_user_profile_and_avatar.sql` 与个人资料/头像接口**：幂等为 `sys_users` 增加 `phone`、`email`、`job_title`、`bio`、`avatar_data MEDIUMTEXT`、`avatar_updated_at VARCHAR(20)`；在 `users.routes.js` 新增 `PUT /users/me`（strict Zod 仅允许 `realName`/`phone`/`email`/`jobTitle`/`bio`，拒绝 `roleId`/`isActive`/`allowSelfApprove`/`username`/`departmentId` 提权字段）、`GET /users/me/avatar`（私有缓存图片流）、`POST /users/me/avatar`（2MB 内仅 PNG/JPEG/WebP 且经 `utils/imageUpload.js` 魔数校验，禁止 SVG）与 `DELETE /users/me/avatar`；登录与 `/auth/me` 同步返回 `hasAvatar` 与 `avatarUpdatedAt`。回归测试见 `tests/settings-and-profile.test.js`。
+- **已出库订单「发货清单（装箱单）」接口与 Excel 导出**：新增只读模块 `backend/src/modules/sale/sale.packing-list.js`，注册 `GET /api/sale/:id/packing-list` 与 `GET /api/export/sale/:id/packing-list`（均走 `sale.order.view` + 整单仓库范围 `assertInScope`，不含任何单价/成本/金额）；仅纳入已出库任务（`warehouse_tasks.status = 7`）下已完成箱（`packages.status = 2`），按出库顺序自动编排「第一批、第二批、第三批…」批次标签，按 `(package_id, product_id)` 合并因 `label_container_id` 产生的多行装箱记录（`roundQty` 两位小数），按单位分组汇总件数、附商品所在箱号反查表及订单剩余「未发货明细（`orderedQty - shippedQty > 0`）」，支持可选 `taskId` 单批筛选。回归测试见 `tests/sale-packing-list.test.js`。
+
 ## 2026-11-30 小满习惯契约、SSE 心跳与 PDA 心跳节流
 
 - `loadPromptContextForActor` 保留 `memoryItems`（供 Prompt 使用的文本摘要）的同时返回 `structuredMemories`（启用且未越仓的原始对象数组），`agent/src/habits-apply.js` 优先消费 `structuredMemories`，确保默认仓与客户/商品简称自动生效。

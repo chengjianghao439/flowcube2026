@@ -263,8 +263,26 @@ export default function CommercialEditor({
     if (input && pendingFocus.current === field) { pendingFocus.current = null; input.focus({ preventScroll: true }); input.select() }
   }
   function navigateEntry(event: KeyboardEvent<HTMLDivElement>) {
-    if (event.key !== 'Enter' || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || event.ctrlKey || event.altKey || event.metaKey) return
+    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || event.ctrlKey || event.altKey || event.metaKey) return
     const input = event.target, table = entryTableRef.current
+    if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && input instanceof HTMLInputElement && table?.contains(input)) {
+      const currentField = input.closest<HTMLElement>('[data-entry-field]')?.dataset.entryField
+      const matched = currentField && /^item-(.+)-(quantity|price)$/.exec(currentField)
+      if (matched) {
+        const [, lineKey, kind] = matched
+        const colFields = rows
+          .filter(r => kind === 'price' || r.packagingExpressible)
+          .map(r => `item-${r.input.lineKey}-${kind}`)
+        const colIdx = colFields.indexOf(`item-${lineKey}-${kind}`)
+        const nextTarget = colIdx >= 0 ? colFields[colIdx + (event.key === 'ArrowUp' ? -1 : 1)] : undefined
+        if (nextTarget) {
+          event.preventDefault()
+          focusEntryField(nextTarget)
+        }
+        return
+      }
+    }
+    if (event.key !== 'Enter') return
     if (!(input instanceof HTMLInputElement) || !input.hasAttribute('data-entry-input') || !table) { handleEntryKeyDown(event); return }
     const outside = [...(entryRef.current?.querySelectorAll<HTMLInputElement>('input[data-entry-input]:not(:disabled)') ?? [])].filter(element => !table.contains(element) && !element.closest('[hidden]'))
     const before = outside.filter(element => element.compareDocumentPosition(table) & Node.DOCUMENT_POSITION_FOLLOWING)
@@ -404,7 +422,7 @@ export default function CommercialEditor({
           <CommercialItemIdentity {...row} kitLine={row.input.kind === 'kit' ? 'parent' : undefined} groupKey={row.input.lineKey} />
           {row.input.kind === 'kit' && row.input.warehouseId !== Number(h.warehouseId) && <p className="text-xs text-muted-foreground">{order && row.input.warehouseId ? commercialWarehouseName(order, row.input.warehouseId) : h.warehouseName || '待选仓库'}</p>}
           {resolved?.metadata.entry && row.unit !== row.baseUnit && <p className="text-xs text-muted-foreground">折合 {resolved.quantity}{row.baseUnit || resolved.components[0]?.unit}</p>}
-          {row.costPrice != null && resolved && (row.input.kind === 'kit' ? resolved.unitPrice : (resolved.metadata.entry?.entryUnitPrice ?? resolved.unitPrice) / (resolved.metadata.entry?.conversionRate ?? 1)) < row.costPrice && <p className="text-xs text-destructive">成交价低于进价，请核对</p>}
+          {row.costPrice != null && resolved && (row.input.kind === 'kit' ? resolved.unitPrice : (resolved.metadata.entry?.entryUnitPrice ?? resolved.unitPrice) / (resolved.metadata.entry?.conversionRate ?? 1)) < row.costPrice && <p className="text-xs text-destructive-ink">成交价低于进价，请核对</p>}
           {!row.packagingExpressible && (
             <p className="text-destructive-ink">
               当前 {row.saved?.targetQty ?? row.quantity}
@@ -446,7 +464,7 @@ export default function CommercialEditor({
               })}
             />
           ) : (
-            <span className="text-muted-foreground/50">—</span>
+            <span className="text-muted-foreground">—</span>
           )}
         </td>
         <td data-entry-field={`item-${row.input.lineKey}-price`} className="p-2">
@@ -489,6 +507,7 @@ export default function CommercialEditor({
         </td>
         <td className="p-2">
           <Button
+            type="button"
             variant="ghost"
             size="sm"
             aria-label="删除商品行"
@@ -545,15 +564,20 @@ export default function CommercialEditor({
         <Button variant="outline" disabled={!active || !ownerCurrent || !sourceCurrent() || !can(PERMISSIONS.SALE_ORDER_VIEW) || !write.canViewConfirmation(savedConfirmation)} onClick={viewSaved}>查看已保存销售单</Button>
       </div>}
       {write.pending && (
-        <div className="space-y-2 rounded-md border p-3">
+        <div role="status" className="space-y-2 rounded-md border border-warning/30 bg-warning/5 p-3 text-sm">
           <p>原请求结果待确认，离开或刷新不会自动重新提交。刷新后仅保留查询身份，不保存表单内容。</p>
-          <Button disabled={write.busy} onClick={() => void recover(false)}>查询原操作结果</Button>
-          <Button
-            disabled={write.busy || !write.canRetry}
-            onClick={() => void recover(true)}
-          >
-            按原请求重试
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" size="sm" variant="outline" disabled={write.busy} onClick={() => void recover(false)}>查询原操作结果</Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={write.busy || !write.canRetry}
+              onClick={() => void recover(true)}
+            >
+              按原请求重试
+            </Button>
+          </div>
         </div>
       )}
       {write.conflict && !write.pending && (
@@ -658,7 +682,7 @@ export default function CommercialEditor({
         }>
           {!rows.length ? <div className="flex min-h-32 flex-col items-center justify-center gap-2 px-4 py-6 text-sm">
             <p className="text-muted-foreground">尚未添加商品</p>
-          </div> : <div ref={entryTableRef} data-sale-entry-items data-workspace-scroll tabIndex={0} aria-label="销售录入明细" className={`max-h-[min(60vh,36rem)] overflow-auto ${SALE_KIT_TABLE_CLASSES}`}>
+          </div> : <div ref={entryTableRef} role="region" data-sale-entry-items data-workspace-scroll tabIndex={0} aria-label="销售录入明细" className={`max-h-[min(60vh,36rem)] overflow-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${SALE_KIT_TABLE_CLASSES}`}>
 
             <SaleEntryTable stickyHeader rowCount={displayRows.length + 1}>
               {displayRows.length >= VIRTUAL_TABLE_THRESHOLD

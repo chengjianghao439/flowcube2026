@@ -140,7 +140,7 @@ function CategoryFormDialog({ open, mode, parentCat, editCat, onClose, onCreated
         </DialogHeader>
 
         <form id={formId} onSubmit={handleSubmit} className="fc-form-dialog-body space-y-4">
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div className="space-y-1.5">
               <Label htmlFor="category-name">分类名称 *</Label>
               <Input
@@ -172,8 +172,9 @@ function CategoryFormDialog({ open, mode, parentCat, editCat, onClose, onCreated
                   type="checkbox"
                   id="cat-status"
                   checked={!!form.status}
+                  disabled={isPending}
                   onChange={e => set('status', e.target.checked)}
-                  className="accent-primary"
+                  className="size-4 cursor-pointer accent-primary"
                 />
                 <Label htmlFor="cat-status" className="cursor-pointer">启用</Label>
               </div>
@@ -203,7 +204,7 @@ function CategoryFormDialog({ open, mode, parentCat, editCat, onClose, onCreated
 
 export default function CategoriesPage() {
   const { can } = usePermission()
-  const { data: tree = [], isLoading, isError, error, refetch } = useCategoryTree()
+  const { data: tree = [], isLoading, isFetching, isError, error, refetch } = useCategoryTree()
   const hierarchy = useTreeTable(tree)
   const canCreate = can(PERMISSIONS.CATEGORY_CREATE)
   const canUpdate = can(PERMISSIONS.CATEGORY_UPDATE)
@@ -314,7 +315,7 @@ export default function CategoriesPage() {
         searching={hierarchy.searching} expandAll={hierarchy.expandAll} collapseAll={hierarchy.collapseAll} />
 
       {isError ? <QueryErrorState title="商品分类加载失败" error={error} onRetry={() => void refetch()} /> : (
-        <DataTable columns={columns} data={hierarchy.rows} loading={isLoading} virtualized preserveFocus retainFocusedRow
+        <DataTable columns={columns} data={hierarchy.rows} loading={isLoading} isFetching={isFetching} fluid columnStorageKey="categories:v1" virtualized preserveFocus retainFocusedRow
           scrollLabel="商品分类表格" emptyText="没有匹配的分类"
           emptyState={hierarchy.searching ? undefined : <EmptyState variant="empty-folder" title="暂无分类"
             description={canCreate ? '点击右上角「新增一级分类」开始' : '当前账号没有新增分类权限'} />} />

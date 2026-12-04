@@ -1,7 +1,10 @@
 import '@/lib/kitRecoveryIdentity'
+import { initTheme } from '@/store/themeStore'
 import { StrictMode } from 'react'
 import { installUnhandledRejectionReporting } from '@/lib/unhandledRejection'
 import './index.css'
+
+initTheme()
 import { Capacitor } from '@capacitor/core'
 import { applyPdaApiBaseFromStorage, installPdaGlobals } from '@/lib/pdaRuntime'
 import { initDeviceBinding } from '@/lib/pdaDeviceBinding'

@@ -65,6 +65,7 @@ const componentLoaders: Record<definitions.RouteComponentKey, RouteComponentLoad
   ApprovalFlowsPage: () => import('@/pages/approvals/flows'),
   ApprovalPendingPage: () => import('@/pages/approvals/pending'),
   PermissionsPage: () => import('@/pages/permissions'),
+  CompanyInfoPage: () => import('@/pages/settings/company'),
   SettingsPage: () => import('@/pages/settings'),
   BarcodePrintQueryPage: () => import('@/pages/settings/barcode-print-query'),
   OplogsPage: () => import('@/pages/oplogs'),

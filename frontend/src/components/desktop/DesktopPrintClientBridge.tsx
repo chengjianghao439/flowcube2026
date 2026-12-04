@@ -240,5 +240,12 @@ export default function DesktopPrintClientBridge() {
     }
   }, [isAuthenticated, canConsumePrint])
 
-  return registrationRequired && isAuthenticated && canConsumePrint ? <div role="status" className="px-4 py-2 text-sm text-warning-ink">本机打印尚未注册或凭据已失效。请升级桌面端，由管理员打开「设置 → 打印机管理」注册本机后继续打印。</div> : null
+  return registrationRequired && isAuthenticated && canConsumePrint ? (
+    <div
+      role="status"
+      className="fixed bottom-4 right-4 z-[45] max-w-md rounded-xl border border-warning/40 bg-popover px-4 py-3 text-sm text-warning-ink shadow-lg"
+    >
+      本机打印尚未注册或凭据已失效。请升级桌面端，由管理员打开「设置 → 打印机管理」注册本机后继续打印。
+    </div>
+  ) : null
 }

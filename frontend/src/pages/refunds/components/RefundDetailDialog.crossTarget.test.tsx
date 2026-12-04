@@ -20,7 +20,6 @@ vi.mock('@/components/shared/StatusBadge', () => ({ SoftStatusLabel: ({ label }:
 vi.mock('@/components/shared/payments/BackfillRequestDialog', () => ({ BackfillRequestDialog: () => null }))
 vi.mock('@/hooks/usePermission', () => ({ usePermission: () => ({ can: () => true }) }))
 vi.mock('@/lib/toast', () => ({ toast: { success: (m: string) => fixture.toasts.push(m), error: vi.fn(), warning: vi.fn() } }))
-vi.mock('@/lib/confirm', () => ({ confirmAction: ({ onConfirm }: { onConfirm?: () => void }) => onConfirm?.() }))
 vi.mock('@/api/refund', () => ({
   getRefundListApi: async () => ({ list: [] }),
   getRefundDetailApi: async (id: number) => ({
@@ -83,6 +82,7 @@ it('★ 退款「查询上次结果」要按本次退款单 ID 定位；切到�
   const { root, rerender } = await mount(7)
   fixture.failWith = Object.assign(new Error('Network Error'), { code: 'NETWORK_ERROR' })
   await act(async () => button('执行退款').click())
+  await act(async () => button('确认执行退款').click())
   expect(document.body.textContent).toContain('没有收到')
   expect(fixture.execCalls).toHaveLength(1)
 
@@ -105,10 +105,12 @@ it('★ 同键先 A 后 B 都未确认，再查最后一张 B：action/label/toa
   const { root, rerender } = await mount(7)
   fixture.failWith = Object.assign(new Error('Network Error'), { code: 'NETWORK_ERROR' })
   await act(async () => button('执行退款').click())
+  await act(async () => button('确认执行退款').click())
   expect(fixture.execCalls).toHaveLength(1)
 
   await rerender(8)                                  // 未确认期间切到 B 并提交（同键，不换键）
   await act(async () => button('执行退款').click())
+  await act(async () => button('确认执行退款').click())
   expect(fixture.execCalls).toHaveLength(2)
   expect(fixture.execCalls[1].requestKey).toBe(fixture.execCalls[0].requestKey)
 

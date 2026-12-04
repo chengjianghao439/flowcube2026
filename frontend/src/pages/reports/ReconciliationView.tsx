@@ -124,7 +124,7 @@ export default function ReconciliationView({ type }: { type: StatementType }) {
     enabled: active && effectiveTab === 'records',
   })
 
-  const { data, isLoading, isError, error, refetch } = reconciliationQ
+  const { data, isLoading, isFetching, isError, error, refetch } = reconciliationQ
   const totalRecords = data?.pagination?.total ?? data?.list?.length ?? 0
   const totalPages = Math.max(1, Math.ceil(totalRecords / pageSize))
   const hasDateRange = Boolean(query.startDate || query.endDate)
@@ -186,8 +186,8 @@ export default function ReconciliationView({ type }: { type: StatementType }) {
         </div>
       )
     } },
-    { key: 'dueDate', title: '到期日', width: 120, render: v => v ? formatDisplayDate(String(v)) : <span className="text-muted-foreground">-</span> },
-    { key: 'createdAt', title: '创建时间', width: 160, render: v => formatDisplayDateTime(String(v)) },
+    { key: 'dueDate', title: '到期日', width: 120, render: v => v ? <span className="tabular-nums">{formatDisplayDate(String(v))}</span> : <span className="text-muted-foreground">—</span> },
+    { key: 'createdAt', title: '创建时间', width: 160, render: v => <span className="tabular-nums">{formatDisplayDateTime(String(v))}</span> },
     { key: 'id', title: '操作', width: 120, render: (_, row) => {
       const r = row as ReconciliationRecord
       // 月结账款只能通过对账单核销；待确认应付先由财务核对上架结算。
@@ -294,6 +294,7 @@ export default function ReconciliationView({ type }: { type: StatementType }) {
                 columns={columns}
                 data={displayRows}
                 loading={isLoading}
+                isFetching={isFetching}
                 onRowDoubleClick={(row) => openPath(row.sourcePath || row.receiptPath, row.orderNo)}
                 emptyState={hasFilters ? (
                   <EmptyState variant="no-result" title="没有符合条件的月结账款"

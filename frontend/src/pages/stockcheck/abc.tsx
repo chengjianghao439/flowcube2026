@@ -23,6 +23,7 @@ import { toast } from '@/lib/toast'
 import { formatDisplayDateTime } from '@/lib/dateTime'
 import { downloadExport } from '@/lib/exportDownload'
 import { useWarehousesActive } from '@/hooks/useWarehouses'
+import { WarehouseSelect } from '@/components/shared/WarehouseSelect'
 import { usePermission } from '@/hooks/usePermission'
 import { useGlobalPolicyWriteCapability } from '@/hooks/useGlobalPolicyWriteCapability'
 import { useDirtyGuard } from '@/hooks/useDirtyGuard'
@@ -155,26 +156,27 @@ export default function AbcClassPage() {
     { key: 'metricValue', title: metricType === 'stock_value' ? '库存占用金额' : '出库消耗金额', width: 150, align: 'right', render: (v) => <span className="tabular-nums">{amount(Number(v))}</span> },
     { key: 'cumulativePct', title: '累计占比', width: 110, align: 'right', render: (v) => <span className="tabular-nums">{(Number(v) * 100).toFixed(2)}%</span> },
     { key: 'windowDays', title: '统计天数', width: 80, align: 'right', render: (v) => <span className="tabular-nums">{Number(v)} 天</span> },
-    { key: 'computedAt', title: '计算时间', width: 160, render: (v) => formatDisplayDateTime(String(v)) },
+    { key: 'computedAt', title: '计算时间', width: 160, render: (v) => <span className="tabular-nums">{formatDisplayDateTime(String(v))}</span> },
   ]
 
   const warehouseSelect = (
-    <Select value={String(warehouseId)} onValueChange={(v) => {
-      const nextWarehouseId = Number(v)
-      if (nextWarehouseId === warehouseId) return
-      const changeWarehouse = () => {
-        setRuleDraft({ warehouseId: nextWarehouseId, baseline: [], rules: [] })
-        setWarehouseId(nextWarehouseId)
-      }
-      if (hasUnsavedRules) confirmAction({ title: '切换仓库', description: '当前规则有未保存的修改，切换仓库将丢弃这些修改。', confirmText: '丢弃并切换', onConfirm: changeWarehouse })
-      else changeWarehouse()
-    }}>
-      <SelectTrigger aria-label="当前仓库" className="h-9 w-52"><SelectValue /></SelectTrigger>
-      <SelectContent>
-        <SelectItem value="0">{tab === 'rules' ? '全局默认（所有仓库）' : '请选择仓库'}</SelectItem>
-        {warehouses.data?.map(w => <SelectItem key={w.id} value={String(w.id)}>{w.name}</SelectItem>)}
-      </SelectContent>
-    </Select>
+    <WarehouseSelect
+      aria-label="当前仓库"
+      className="h-9 w-52"
+      allowClear
+      clearLabel={tab === 'rules' ? '全局默认（所有仓库）' : '请选择仓库'}
+      value={warehouseId > 0 ? warehouseId : null}
+      onChange={nextId => {
+        const nextWarehouseId = nextId ?? 0
+        if (nextWarehouseId === warehouseId) return
+        const changeWarehouse = () => {
+          setRuleDraft({ warehouseId: nextWarehouseId, baseline: [], rules: [] })
+          setWarehouseId(nextWarehouseId)
+        }
+        if (hasUnsavedRules) confirmAction({ title: '切换仓库', description: '当前规则有未保存的修改，切换仓库将丢弃这些修改。', confirmText: '丢弃并切换', onConfirm: changeWarehouse })
+        else changeWarehouse()
+      }}
+    />
   )
 
   return (
@@ -220,7 +222,7 @@ export default function AbcClassPage() {
           {warehouseId <= 0 && warehouses.data && <EmptyState variant="empty-folder" title="先选择仓库" description="商品分档按仓划分，选择仓库后查看该仓结果。" className="rounded-lg border border-border bg-card" />}
           {warehouseId > 0 && (abcQ.isError
             ? <div role="alert"><QueryErrorState title="商品分档结果加载失败" error={abcQ.error} onRetry={() => void abcQ.refetch()} compact /></div>
-            : <DataTable columns={abcColumns} data={abcQ.data ?? []} loading={abcQ.isLoading} />)}
+            : <DataTable columns={abcColumns} data={abcQ.data ?? []} loading={abcQ.isLoading} isFetching={abcQ.isFetching} />)}
         </div> },
         { value: 'rules', label: '分批盘点规则', content: <div className="space-y-4">
           <FilterCard>
@@ -292,7 +294,7 @@ export default function AbcClassPage() {
           </FilterCard>
           {coverageQ.isError
             ? <div role="alert"><QueryErrorState title="按期盘点率加载失败" error={coverageQ.error} onRetry={() => void coverageQ.refetch()} compact /></div>
-            : <DataTable columns={coverageColumns} data={coverageRows} loading={coverageQ.isLoading} rowKey="rowKey" emptyText="暂无按期盘点数据（先运行一次分档重算）" />}
+            : <DataTable columns={coverageColumns} data={coverageRows} loading={coverageQ.isLoading} isFetching={coverageQ.isFetching} rowKey="rowKey" emptyText="暂无按期盘点数据（先运行一次分档重算）" />}
         </div> },
       ]} />
     </div>

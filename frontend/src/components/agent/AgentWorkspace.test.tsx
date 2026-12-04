@@ -81,9 +81,9 @@ describe('AgentWorkspace v2', () => {
     await act(async () => {
       permBtn!.click()
     })
-    expect(container.textContent).toContain('我的小满可用能力与安全边界')
-    expect(container.textContent).toContain('库存全维核查')
-    expect(container.textContent).toContain('物理删除单据')
+    expect(document.body.textContent).toContain('我的小满可用能力与安全边界')
+    expect(document.body.textContent).toContain('库存全维核查')
+    expect(document.body.textContent).toContain('物理删除单据')
   })
 
   it('renders Markdown tables and inline navigation buttons in MessageText', () => {

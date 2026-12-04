@@ -86,6 +86,12 @@ test('列表点「确认出库」后，待出库列表被重新拉取且 total �
   expect(shipButtons).toHaveLength(2)
 
   await act(async () => { (shipButtons[0] as HTMLButtonElement).click() })
+  // 点击后先弹出二次确认弹窗，未确认前不得直接出库
+  expect(api.ship).not.toHaveBeenCalled()
+  const dialog = document.querySelector('[role="dialog"]')
+  expect(dialog).not.toBeNull()
+  const confirmBtn = [...dialog!.querySelectorAll('button')].find(b => b.textContent?.includes('确认出库'))!
+  await act(async () => { (confirmBtn as HTMLButtonElement).click() })
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
 
   expect(api.ship).toHaveBeenCalledWith(1, 'stable-key')

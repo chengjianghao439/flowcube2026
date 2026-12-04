@@ -123,8 +123,8 @@ export default function CustomerFormDialog({ open, onClose, customer }: Props) {
             disabled={loading}
           />
           <div className="space-y-3 rounded-md bg-muted/40 p-4">
-            <label className="flex items-center gap-2 text-sm font-medium">
-              <input type="checkbox" className="h-4 w-4" checked={f.creditEnabled}
+            <label className="flex cursor-pointer items-center gap-2 text-sm font-medium">
+              <input type="checkbox" className="size-4 cursor-pointer accent-primary" checked={f.creditEnabled}
                 onChange={e => setF(p => ({ ...p, creditEnabled: e.target.checked }))} disabled={loading} />
               启用授信信控
             </label>
@@ -139,7 +139,7 @@ export default function CustomerFormDialog({ open, onClose, customer }: Props) {
             <div className="flex items-center gap-2 border-t pt-4">
               <input type="checkbox" id="customer-active" checked={f.isActive}
                 onChange={e => setF(p => ({ ...p, isActive: e.target.checked }))}
-                disabled={loading} className="accent-primary" />
+                disabled={loading} className="size-4 cursor-pointer accent-primary" />
               <Label htmlFor="customer-active" className="cursor-pointer">启用</Label>
               <span className="text-xs text-muted-foreground">停用后不能用于新建业务，历史单据保留。</span>
             </div>

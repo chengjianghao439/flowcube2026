@@ -89,7 +89,7 @@ export default function PurchaseQueryDialog({ open, initial, resetValues, onClos
           <label className="flex flex-col gap-1">
             <span className="text-xs font-medium text-muted-foreground">状态</span>
             <Select value={draft.status || '__all__'} onValueChange={v => set('status', v === '__all__' ? '' : v)}>
-              <SelectTrigger className="h-9"><SelectValue placeholder="全部状态" /></SelectTrigger>
+              <SelectTrigger className="h-9" aria-label="状态"><SelectValue placeholder="全部状态" /></SelectTrigger>
               <SelectContent>
                 {PURCHASE_STATUS_OPTIONS.map(s => <SelectItem key={s.value} value={s.value || '__all__'}>{s.label}</SelectItem>)}
               </SelectContent>

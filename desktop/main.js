@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, ipcMain, dialog, safeStorage, screen, powerMonitor } = require('electron')
+const { app, BrowserWindow, Menu, ipcMain, dialog, safeStorage, screen, nativeTheme, powerMonitor } = require('electron')
 const os = require('os')
 const path = require('path')
 const fs = require('fs')
@@ -28,6 +28,13 @@ function getPrintClientIdentity() {
   return printClientIdentity
 }
 const { createRendererGuard } = require('./lib/rendererSecurity')
+const {
+  ZERO_WORKAREA_INSET,
+  resolveMinimumWindowSize,
+  clampWindowState,
+  computeWorkAreaOverflow,
+  insetsEqual,
+} = require('./lib/windowState')
 const rendererGuard = createRendererGuard()
 
 function handleRenderer(channel, handler) {
@@ -95,6 +102,8 @@ async function resolveCanonicalPrinterNameForRaw(event, requestedName) {
 
 /** 用户已在渲染层确认退出，允许真正关闭窗口（与 ipc flowcube:close-accept 共用） */
 const closeAllowed = new WeakSet()
+const workAreaInsetsByWindow = new WeakMap()
+const minSizeByWindow = new WeakMap()
 let mainWindow = null
 
 function allowAllWindowsClose() {
@@ -202,6 +211,12 @@ handleRenderer('flowcube:get-app-version', () => app.getVersion())
 
 handleRenderer('flowcube:is-packaged', () => app.isPackaged)
 
+handleRenderer('flowcube:get-workarea-inset', (event) => {
+  const win = BrowserWindow.fromWebContents(event.sender)
+  if (!win || win.isDestroyed()) return { ...ZERO_WORKAREA_INSET }
+  return workAreaInsetsByWindow.get(win) || { ...ZERO_WORKAREA_INSET }
+})
+
 handleRenderer('flowcube:trigger-update-check', async (event) => {
   const win = BrowserWindow.fromWebContents(event.sender)
   if (!win || win.isDestroyed()) return
@@ -302,32 +317,104 @@ handleRenderer('flowcube:print-zpl', async (event, opts) => {
   }
 })
 
+const THEME_BACKGROUND_COLORS = Object.freeze({
+  light: '#F5F5F7',
+  dark: '#0A101A',
+})
+
+function normalizeThemePreference(raw) {
+  return raw === 'dark' || raw === 'system' ? raw : 'light'
+}
+
+function getThemePreferencePath() {
+  return path.join(app.getPath('userData'), 'theme-preference.json')
+}
+
+function loadThemePreference() {
+  try {
+    const raw = fs.readFileSync(getThemePreferencePath(), 'utf8')
+    const data = JSON.parse(raw)
+    return normalizeThemePreference(data?.preference)
+  } catch {
+    return 'light'
+  }
+}
+
+function saveThemePreference(preference) {
+  try {
+    fs.writeFileSync(getThemePreferencePath(), JSON.stringify({ preference }), 'utf8')
+  } catch (e) {
+    log.warn('[FlowCube] 保存主题偏好失败:', e?.message || e)
+  }
+}
+
+function resolveWindowBackgroundColor() {
+  const isDark = nativeTheme && typeof nativeTheme.shouldUseDarkColors === 'boolean'
+    ? nativeTheme.shouldUseDarkColors
+    : false
+  return isDark ? THEME_BACKGROUND_COLORS.dark : THEME_BACKGROUND_COLORS.light
+}
+
+function syncAllWindowsBackgroundColor() {
+  const bg = resolveWindowBackgroundColor()
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed() && typeof win.setBackgroundColor === 'function') {
+      try {
+        win.setBackgroundColor(bg)
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+function applyDesktopThemePreference(rawPreference, { persist = true } = {}) {
+  const preference = normalizeThemePreference(rawPreference)
+  if (nativeTheme) {
+    try {
+      nativeTheme.themeSource = preference
+    } catch (e) {
+      log.warn('[FlowCube] 设置 nativeTheme.themeSource 失败:', e?.message || e)
+    }
+  }
+  if (persist) saveThemePreference(preference)
+  syncAllWindowsBackgroundColor()
+}
+
+onRenderer('flowcube:set-theme', (_event, preference) => {
+  applyDesktopThemePreference(preference, { persist: true })
+})
+
 function getWindowStatePath() {
   return path.join(app.getPath('userData'), 'window-state.json')
 }
 
+function getWindowDisplay(win) {
+  if (!screen || !win || win.isDestroyed()) return null
+  try {
+    const bounds = typeof win.getContentBounds === 'function' ? win.getContentBounds() : win.getBounds()
+    if (bounds && typeof screen.getDisplayMatching === 'function') {
+      return screen.getDisplayMatching(bounds)
+    }
+    if (typeof screen.getPrimaryDisplay === 'function') {
+      return screen.getPrimaryDisplay()
+    }
+  } catch {
+    return null
+  }
+  return null
+}
+
 function loadWindowState() {
-  const defaults = { width: 1280, height: 800, isMaximized: false }
+  let parsed = null
   try {
     const raw = fs.readFileSync(getWindowStatePath(), 'utf8')
-    const parsed = JSON.parse(raw)
-    if (!parsed || typeof parsed !== 'object') return defaults
-    const width = Number.isFinite(parsed.width) ? Math.max(960, Math.round(parsed.width)) : defaults.width
-    const height = Number.isFinite(parsed.height) ? Math.max(640, Math.round(parsed.height)) : defaults.height
-    const isMaximized = parsed.isMaximized === true
-    if (Number.isFinite(parsed.x) && Number.isFinite(parsed.y)) {
-      const candidate = { x: Math.round(parsed.x), y: Math.round(parsed.y), width, height }
-      const workArea = screen.getDisplayMatching(candidate).workArea
-      const clampedW = Math.min(width, workArea.width)
-      const clampedH = Math.min(height, workArea.height)
-      const clampedX = Math.max(workArea.x, Math.min(candidate.x, workArea.x + workArea.width - clampedW))
-      const clampedY = Math.max(workArea.y, Math.min(candidate.y, workArea.y + workArea.height - clampedH))
-      return { x: clampedX, y: clampedY, width: clampedW, height: clampedH, isMaximized }
-    }
-    return { width, height, isMaximized }
+    const data = JSON.parse(raw)
+    if (data && typeof data === 'object') parsed = data
   } catch {
-    return defaults
+    parsed = null
   }
+  return clampWindowState(parsed, screen)
 }
 
 function saveWindowState(win) {
@@ -335,16 +422,74 @@ function saveWindowState(win) {
   try {
     const isMaximized = win.isMaximized()
     const bounds = isMaximized ? win.getNormalBounds() : win.getBounds()
+    const display = getWindowDisplay(win)
+    const { minWidth, minHeight } = resolveMinimumWindowSize(display?.workArea)
     const payload = {
       x: bounds.x,
       y: bounds.y,
-      width: Math.max(960, bounds.width),
-      height: Math.max(640, bounds.height),
+      width: Math.max(minWidth, bounds.width),
+      height: Math.max(minHeight, bounds.height),
       isMaximized,
     }
     fs.writeFileSync(getWindowStatePath(), JSON.stringify(payload), 'utf8')
   } catch (e) {
     log.warn('[FlowCube] 保存窗口状态失败:', e?.message || e)
+  }
+}
+
+function syncWindowMinimumSize(win) {
+  if (!win || win.isDestroyed() || typeof win.setMinimumSize !== 'function') return
+  const display = getWindowDisplay(win)
+  if (!display?.workArea) return
+  const next = resolveMinimumWindowSize(display.workArea)
+  const prev = minSizeByWindow.get(win)
+  if (prev && prev.minWidth === next.minWidth && prev.minHeight === next.minHeight) return
+  minSizeByWindow.set(win, next)
+  try {
+    win.setMinimumSize(next.minWidth, next.minHeight)
+  } catch {
+    /* ignore */
+  }
+}
+
+function syncWindowWorkAreaInset(win) {
+  if (!win || win.isDestroyed()) return
+  const isFullScreen = typeof win.isFullScreen === 'function' && win.isFullScreen()
+  const isMinimized = typeof win.isMinimized === 'function' && win.isMinimized()
+  const isMaximized = typeof win.isMaximized === 'function' && win.isMaximized()
+
+  let next = { ...ZERO_WORKAREA_INSET }
+  if (process.platform === 'win32' && isMaximized && !isFullScreen && !isMinimized) {
+    const display = getWindowDisplay(win)
+    const contentBounds = typeof win.getContentBounds === 'function' ? win.getContentBounds() : null
+    if (display?.workArea && contentBounds) {
+      next = computeWorkAreaOverflow(contentBounds, display.workArea)
+    }
+  }
+
+  const prev = workAreaInsetsByWindow.get(win)
+  if (prev && insetsEqual(prev, next)) return
+  workAreaInsetsByWindow.set(win, next)
+  if (next.top > 0 || next.right > 0 || next.bottom > 0 || next.left > 0) {
+    try {
+      const display = getWindowDisplay(win)
+      log.info('[FlowCube] 检测到 Windows 最大化客户区超出可用工作区，已启用安全内边距补偿:', {
+        inset: next,
+        bounds: typeof win.getBounds === 'function' ? win.getBounds() : null,
+        contentBounds: typeof win.getContentBounds === 'function' ? win.getContentBounds() : null,
+        workArea: display?.workArea || null,
+        scaleFactor: display?.scaleFactor ?? null,
+      })
+    } catch {
+      /* ignore */
+    }
+  }
+  if (win.webContents && !win.webContents.isDestroyed()) {
+    try {
+      win.webContents.send('flowcube:workarea-inset', next)
+    } catch {
+      /* ignore */
+    }
   }
 }
 
@@ -356,8 +501,9 @@ function createWindow() {
     ...(Number.isFinite(savedState.x) && Number.isFinite(savedState.y)
       ? { x: savedState.x, y: savedState.y }
       : {}),
-    minWidth: 960,
-    minHeight: 640,
+    minWidth: savedState.minWidth,
+    minHeight: savedState.minHeight,
+    backgroundColor: resolveWindowBackgroundColor(),
     show: false,
     icon: path.join(__dirname, 'build/icon.png'),
     webPreferences: {
@@ -370,8 +516,11 @@ function createWindow() {
       allowRunningInsecureContent: false,
     },
   })
+  minSizeByWindow.set(win, { minWidth: savedState.minWidth, minHeight: savedState.minHeight })
+  workAreaInsetsByWindow.set(win, { ...ZERO_WORKAREA_INSET })
 
   let saveBoundsTimer = null
+  let workAreaSettleTimer = null
   const scheduleSaveWindowState = () => {
     if (saveBoundsTimer) clearTimeout(saveBoundsTimer)
     saveBoundsTimer = setTimeout(() => {
@@ -379,10 +528,46 @@ function createWindow() {
       saveWindowState(win)
     }, 400)
   }
-  win.on('resize', scheduleSaveWindowState)
-  win.on('move', scheduleSaveWindowState)
-  win.on('maximize', () => saveWindowState(win))
-  win.on('unmaximize', () => saveWindowState(win))
+  const syncWindowWorkAreaState = ({ settle = false } = {}) => {
+    if (win.isDestroyed()) return
+    syncWindowMinimumSize(win)
+    syncWindowWorkAreaInset(win)
+    if (settle && process.platform === 'win32') {
+      if (workAreaSettleTimer) clearTimeout(workAreaSettleTimer)
+      workAreaSettleTimer = setTimeout(() => {
+        workAreaSettleTimer = null
+        if (win.isDestroyed()) return
+        syncWindowMinimumSize(win)
+        syncWindowWorkAreaInset(win)
+      }, 80)
+    }
+  }
+
+  win.on('resize', () => {
+    scheduleSaveWindowState()
+    syncWindowWorkAreaState()
+  })
+  win.on('move', () => {
+    scheduleSaveWindowState()
+    syncWindowWorkAreaState()
+  })
+  win.on('maximize', () => {
+    syncWindowWorkAreaState({ settle: true })
+    saveWindowState(win)
+  })
+  win.on('unmaximize', () => {
+    syncWindowWorkAreaState()
+    saveWindowState(win)
+  })
+  win.on('enter-full-screen', () => syncWindowWorkAreaState({ settle: true }))
+  win.on('leave-full-screen', () => syncWindowWorkAreaState({ settle: true }))
+
+  const onDisplayChanged = () => syncWindowWorkAreaState({ settle: true })
+  if (screen && typeof screen.on === 'function') {
+    screen.on('display-metrics-changed', onDisplayChanged)
+    screen.on('display-added', onDisplayChanged)
+    screen.on('display-removed', onDisplayChanged)
+  }
 
   win.on('close', (e) => {
     if (saveBoundsTimer) {
@@ -418,12 +603,33 @@ function createWindow() {
   })
 
   win.once('ready-to-show', () => {
-    if (savedState.isMaximized) win.maximize()
+    // Windows 下先显示窗口再最大化，避免对隐藏窗口 maximize 后再 show 导致任务栏工作区计算偏差。
     win.show()
+    if (savedState.isMaximized) {
+      win.maximize()
+    }
+    syncWindowWorkAreaState({ settle: true })
   })
 
   win.on('closed', () => {
+    if (saveBoundsTimer) {
+      clearTimeout(saveBoundsTimer)
+      saveBoundsTimer = null
+    }
+    if (workAreaSettleTimer) {
+      clearTimeout(workAreaSettleTimer)
+      workAreaSettleTimer = null
+    }
+    if (screen && typeof screen.removeListener === 'function') {
+      screen.removeListener('display-metrics-changed', onDisplayChanged)
+      screen.removeListener('display-added', onDisplayChanged)
+      screen.removeListener('display-removed', onDisplayChanged)
+    }
     if (mainWindow === win) mainWindow = null
+  })
+
+  win.webContents.on('did-finish-load', () => {
+    syncWindowWorkAreaState()
   })
 
   const indexHtml = path.join(rendererDist(), 'desktop.html')
@@ -513,6 +719,11 @@ if (!gotTheLock) {
     // 去掉默认「文件 / 编辑 / 视图…」等系统菜单栏（仅 Windows/Linux，macOS 保留原生编辑快捷键菜单）
     if (process.platform !== 'darwin' && typeof Menu.setApplicationMenu === 'function') {
       Menu.setApplicationMenu(null)
+    }
+
+    applyDesktopThemePreference(loadThemePreference(), { persist: false })
+    if (nativeTheme && typeof nativeTheme.on === 'function') {
+      nativeTheme.on('updated', syncAllWindowsBackgroundColor)
     }
 
     mainWindow = createWindow()

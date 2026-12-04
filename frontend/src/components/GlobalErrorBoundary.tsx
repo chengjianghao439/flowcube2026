@@ -54,12 +54,12 @@ export class GlobalErrorBoundary extends Component<Props, State> {
     }
 
     return (
-      <div className="flex min-h-screen flex-col items-center justify-center bg-background p-8">
-        <div className="w-full max-w-lg rounded-lg border border-destructive/20 bg-card p-8 shadow-lg">
+      <main className="flex min-h-dvh flex-col items-center justify-center bg-background p-8">
+        <div role="alert" className="w-full max-w-lg rounded-lg border border-destructive/20 bg-card p-8 shadow-lg">
           {/* 图标 */}
           <div className="mb-6 flex justify-center">
             <div className="flex h-16 w-16 items-center justify-center rounded-[12px] bg-destructive/10">
-              <AlertTriangle className="h-8 w-8 text-destructive-ink" />
+              <AlertTriangle className="h-8 w-8 text-destructive-ink" aria-hidden="true" />
             </div>
           </div>
 
@@ -77,14 +77,14 @@ export class GlobalErrorBoundary extends Component<Props, State> {
               尝试恢复
             </Button>
             <Button onClick={this.handleReload}>
-              <RefreshCw className="mr-2 h-4 w-4" />
+              <RefreshCw className="mr-2 h-4 w-4" aria-hidden="true" />
               刷新页面
             </Button>
           </div>
         </div>
 
         <p className="mt-4 text-xs text-muted-foreground">极序 Flow · 错误已被记录</p>
-      </div>
+      </main>
     )
   }
 }

@@ -65,7 +65,7 @@ export default function SaleQueryDialog({ open, initial, resetValues, onClose, o
   const dateInvalid = isReversedDateRange(draft.startDate, draft.endDate)
   const apply = () => { if (!dateInvalid) onApply(draft) }
 
-  useEffect(() => { if (open) setDraft(initial) }, [open, initial])
+  useEffect(() => { if (open) setDraft(initial); else setProductOpen(false) }, [open, initial])
   useEffect(() => { if (!open || !canFindCustomer) setCustomerReadOwner(null) }, [open, canFindCustomer])
 
   function set<K extends keyof SaleQueryValues>(key: K, value: SaleQueryValues[K]) {
@@ -100,7 +100,7 @@ export default function SaleQueryDialog({ open, initial, resetValues, onClose, o
           <label className="flex flex-col gap-1">
             <span className="text-xs font-medium text-muted-foreground">状态</span>
             <Select value={draft.status || '__all__'} onValueChange={v => set('status', v === '__all__' ? '' : v)}>
-              <SelectTrigger className="h-9"><SelectValue placeholder="全部状态" /></SelectTrigger>
+              <SelectTrigger className="h-9" aria-label="状态"><SelectValue placeholder="全部状态" /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="__all__">全部状态</SelectItem>
                 {/* 与列表页同一份文案（生成物），不再手写——手写过一次就漂了（审计 [30]） */}
@@ -189,7 +189,7 @@ export default function SaleQueryDialog({ open, initial, resetValues, onClose, o
         onConfirm={r => setDraft(d => ({ ...d, customerId: r.id, customerName: r.name }))}
       />}
       <ProductFinder compact
-        open={productOpen}
+        open={open && productOpen}
         onClose={() => setProductOpen(false)}
         onConfirm={r => setDraft(d => ({ ...d, productId: r.id, productCode: r.code ?? '', productName: r.name }))}
       />

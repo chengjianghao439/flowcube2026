@@ -8,11 +8,11 @@ export default function SaleCancelRecoveryNotice({ recovery, onConfirmed }: {
     {recovery.error && <p className="whitespace-pre-wrap break-words">{recovery.error}</p>}
   </div>
   if(!recovery?.pending)return null
-  return <div className="space-y-2 text-xs">
+  return <div role="status" className="space-y-2 rounded-md border border-warning/30 bg-warning/5 p-3 text-xs">
     <p>原订单 #{recovery.pending.resourceId} 的取消结果待确认，原因与原请求已冻结；刷新后仅恢复查询身份，不保存原因输入。</p>
     <div className="flex flex-wrap gap-2">
-      <Button size="sm" variant="outline" disabled={recovery.busy} onClick={()=>void recovery.queryOriginal().then(ok=>{if(ok)onConfirmed()})}>查询原操作结果</Button>
-      <Button size="sm" variant="outline" disabled={recovery.busy || !recovery.canRetry} onClick={()=>void recovery.retry().then(ok=>{if(ok)onConfirmed()})}>按原请求重试</Button>
+      <Button type="button" size="sm" variant="outline" disabled={recovery.busy} onClick={()=>void recovery.queryOriginal().then(ok=>{if(ok)onConfirmed()})}>查询原操作结果</Button>
+      <Button type="button" size="sm" variant="outline" disabled={recovery.busy || !recovery.canRetry} onClick={()=>void recovery.retry().then(ok=>{if(ok)onConfirmed()})}>按原请求重试</Button>
     </div>
   </div>
 }

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import { Button } from '@/components/ui/button'
 import { EmptyState } from './EmptyState'
 import { formatErrorMessage } from '@/utils/displayFormatters'
@@ -55,6 +55,9 @@ interface QueryErrorStateProps {
   title?: string
   description?: string
   compact?: boolean
+  retryLabel?: string
+  retryDisabled?: boolean
+  extraAction?: ReactNode
 }
 
 export function QueryErrorState({
@@ -63,6 +66,9 @@ export function QueryErrorState({
   title = '加载失败',
   description = '没能加载数据，请稍后重试',
   compact = false,
+  retryLabel = '重试',
+  retryDisabled = false,
+  extraAction,
 }: QueryErrorStateProps) {
   const [showDetail, setShowDetail] = useState(false)
   const displaySource = resolveDisplayMessage(error, description)
@@ -80,9 +86,10 @@ export function QueryErrorState({
       action={
         <div className="space-y-3">
           <div className="flex flex-wrap justify-center gap-2">
-            <Button onClick={onRetry}>重试</Button>
+            <Button onClick={onRetry} disabled={retryDisabled}>{retryLabel}</Button>
+            {extraAction}
             {hasDetail && (
-              <Button type="button" variant="outline" onClick={() => setShowDetail(v => !v)}>
+              <Button type="button" variant="outline" aria-expanded={showDetail} onClick={() => setShowDetail(v => !v)}>
                 {showDetail ? '隐藏错误详情' : '查看错误详情'}
               </Button>
             )}

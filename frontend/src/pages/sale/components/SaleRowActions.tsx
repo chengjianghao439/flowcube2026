@@ -16,12 +16,13 @@ interface SaleRowActionsProps {
   onDetail: () => void
   onEdit: () => void
   onPrint: () => void
+  onPackingList?: () => void
 }
 
 export function SaleRowActions({
   row, anyPending,
   onAsk, onReserveSale, onCancelSale, onDeleteSale,
-  onViewTask, onDetail, onEdit, onPrint,
+  onViewTask, onDetail, onEdit, onPrint, onPackingList,
 }: SaleRowActionsProps) {
   const { can } = usePermission()
   const original=useOrdinarySaleOperation(row.id)
@@ -42,6 +43,7 @@ export function SaleRowActions({
 
   // 打印与订单状态无关（模板只依赖订单基础信息 + 明细），每个状态都可打印，与采购单一致
   const printItem = { label: '打印订单', onClick: onPrint }
+  const packingListItem = onPackingList ? { label: '发货清单', onClick: onPackingList } : null
 
   if (row.status === 1) {
     // 待占用（草稿）：动作未发生，用描边弱化 + 动态标签，避免实心按钮看起来像已占用
@@ -113,6 +115,7 @@ export function SaleRowActions({
           ...(canContinueShip ? [{ label: '查看详情', onClick: onViewTask }] : []),
           ...(canSupplement && canContinueShip ? [{ label: '补占库存', onClick: onDetail, disabled: writePending }] : []),
           ...(canAdjust ? [adjustAction] : []),
+          ...((row.shippedTotalQty ?? 0) > 0 && packingListItem ? [packingListItem] : []),
           printItem,
           ...(canCancel ? [{
             label: isKit ? '查看并取消订单' : '取消订单',
@@ -131,7 +134,7 @@ export function SaleRowActions({
         primaryLabel="详情"
         onPrimaryClick={onDetail}
         primaryVariant="outline"
-        items={[printItem]}
+        items={[...(packingListItem ? [packingListItem] : []), printItem]}
       />
     )
   }
@@ -142,8 +145,9 @@ export function SaleRowActions({
       onPrimaryClick={onDetail}
       primaryVariant="outline"
       items={[
+        ...((row.shippedTotalQty ?? 0) > 0 && packingListItem ? [packingListItem] : []),
         printItem,
-        ...(canDelete ? [{ label: isKit ? '查看并删除订单' : '删除订单', onClick: isKit ? onDetail : () => onAsk('确认删除订单', '删除后订单将无法恢复。', () => onDeleteSale(row.id)), destructive: true, separatorBefore: true, disabled: writePending }] : []),
+        ...(canDelete ? [{ label: isKit ? '查看并删除订单' : '删除订单', onClick: isKit ? onDetail : () => onAsk('确认删除订单', '删除后订单将无法恢复。', () => onDeleteSale(row.id)), afterMenuClose: true, destructive: true, separatorBefore: true, disabled: writePending }] : []),
       ]}
     />
   )

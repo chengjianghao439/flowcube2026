@@ -1,4 +1,5 @@
 import PageHeader from '@/components/shared/PageHeader'
+import { EmptyState } from '@/components/shared/EmptyState'
 import { Button } from '@/components/ui/button'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
@@ -7,7 +8,7 @@ import { isElectronRuntime } from '@/lib/platform'
 export default function WarehouseShippingPage() {
   const { can } = usePermission()
   if (!can(PERMISSIONS.WAREHOUSE_TASK_SHIP)) {
-    return <p className="py-12 text-center text-muted-foreground">无访问权限</p>
+    return <EmptyState variant="no-permission" description="当前账号无权执行仓库发货操作。" />
   }
   return <div className="space-y-4">
     <PageHeader title="仓库发货"

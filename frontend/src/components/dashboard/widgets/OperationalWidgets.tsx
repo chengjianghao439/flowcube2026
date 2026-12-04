@@ -112,6 +112,7 @@ export function BoardSalesActions() {
       ) : (
         rows.map((row) => (
           <button
+            type="button"
             key={row.label}
             onClick={() => open(row.path, row.label)}
             className="dashboard-row-action flex w-full items-center gap-3 border-b border-border px-2 py-2.5 text-left disabled:opacity-60"
@@ -151,7 +152,7 @@ function RiskRow({ label, hint, count, unit, icon: Icon, error, onClick }: {
   onClick: () => void
 }) {
   return (
-    <button onClick={onClick} className="dashboard-row-action flex w-full items-center gap-3 border-b border-border px-2 py-2.5 text-left">
+    <button type="button" onClick={onClick} className="dashboard-row-action flex w-full items-center gap-3 border-b border-border px-2 py-2.5 text-left">
       <span className={cn('flex h-9 w-9 shrink-0 items-center justify-center rounded-lg', count && count > 0 ? 'bg-warning/10 text-foreground' : 'bg-muted text-muted-foreground')}>
         <Icon className="h-4 w-4" aria-hidden />
       </span>

@@ -67,6 +67,7 @@ export default function InventoryOverviewQueryDialog({ open, canSelectCategory, 
         <label className="flex flex-col gap-1 col-span-2">
           <span className="text-xs font-medium text-muted-foreground">仓库</span>
           <WarehouseSelect
+            aria-label="仓库"
             value={draft.warehouseId}
             onChange={(id, name) => setDraft(d => ({ ...d, warehouseId: id, warehouseName: name }))}
             allowClear

@@ -21,7 +21,7 @@ import { productIdentityColumns } from '@/components/shared/productIdentityColum
 import { useContext, useId, useRef, useState, useMemo } from 'react'
 import { useNavigate, useLocation } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { Loader2, Plus, Save } from 'lucide-react'
+import { Loader2, Plus, Save, Trash2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { EditModeBadge, UnsavedBadge } from '@/components/shared/EditModeBadge'
 import { Input } from '@/components/ui/input'
@@ -35,6 +35,7 @@ import { useDirtyGuard } from '@/hooks/useDirtyGuard'
 import { ActionBar } from '@/components/shared/ActionBar'
 import { StatusBadge } from '@/components/shared/StatusBadge'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
+import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { SectionCard } from '@/components/shared/SectionCard'
 import { OrderFact, OrderFacts } from '@/components/shared/OrderFacts'
 import { ProductFinder } from '@/components/finder'
@@ -252,7 +253,7 @@ function FormView({ closeTab, tabPath, editOrder, onSaved }: {
 
   const totalQuantity = items.reduce((s, i) => s + i.quantity, 0)
 
-  if (!canEdit) return <p>当前账号没有编辑调拨单的权限</p>
+  if (!canEdit) return <div role="status" className="rounded-lg border border-border bg-muted/30 px-4 py-3 text-sm text-muted-foreground">当前账号没有编辑调拨单的权限</div>
   return (
     <div ref={entryRef} className="desktop-document-form desktop-entry-controls flex flex-col gap-3">
       {incomingDraft && <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border bg-muted/30 px-4 py-3 text-sm"><p>收到采购调拨建议：{incomingDraft.fromWarehouseName} → {incomingDraft.toWarehouseName}。{isDirty ? '当前有未保存内容，带入将替换当前表单。' : '核对后带入表单。'}</p><div className="flex gap-2"><Button size="sm" variant="outline" disabled={saving} onClick={() => setAppliedProcurementKey(incomingKey)}>保留当前表单</Button><Button size="sm" disabled={saving} onClick={applyProcurementDraft}>带入采购建议</Button></div></div>}
@@ -272,7 +273,7 @@ function FormView({ closeTab, tabPath, editOrder, onSaved }: {
             )}
             <Button onClick={handleSubmit} disabled={saving} className="gap-1.5">
               {saving ? (
-                <><Loader2 className="h-4 w-4 animate-spin" />保存中…</>
+                <><Loader2 className="h-4 w-4 motion-safe:animate-spin" />保存中…</>
               ) : (
                 <><Save className="h-4 w-4" />{isEdit ? '保存修改' : '保存草稿'}</>
               )}
@@ -282,8 +283,8 @@ function FormView({ closeTab, tabPath, editOrder, onSaved }: {
       />
 
       <SectionCard title="调拨信息" compact>
-        <div className="desktop-form-fields desktop-transfer-fields flex items-start gap-4">
-          <div data-entry-field="from" className="w-56 shrink-0 space-y-1.5">
+        <div className="desktop-form-fields desktop-transfer-fields grid grid-cols-1 gap-4 md:grid-cols-[14rem_14rem_minmax(0,1fr)]">
+          <div data-entry-field="from" className="min-w-0 space-y-1.5">
             <Label htmlFor={`${fieldPrefix}-from`}>调出仓库 *</Label>
             <WarehouseSelect
               id={`${fieldPrefix}-from`}
@@ -298,7 +299,7 @@ function FormView({ closeTab, tabPath, editOrder, onSaved }: {
             <OrderFieldError id={errorId('from')}>{fromError}</OrderFieldError>
           </div>
 
-          <div data-entry-field="to" className="w-56 shrink-0 space-y-1.5">
+          <div data-entry-field="to" className="min-w-0 space-y-1.5">
             <Label htmlFor={`${fieldPrefix}-to`}>调入仓库 *</Label>
             <WarehouseSelect
               id={`${fieldPrefix}-to`}
@@ -313,7 +314,7 @@ function FormView({ closeTab, tabPath, editOrder, onSaved }: {
             <OrderFieldError id={errorId('to')}>{toError}</OrderFieldError>
           </div>
 
-          <div className="desktop-field-wide flex-1 space-y-1.5">
+          <div className="desktop-field-wide min-w-0 space-y-1.5">
             <Label htmlFor={`${fieldPrefix}-remark`}>备注</Label>
             <Input
               id={`${fieldPrefix}-remark`}
@@ -388,7 +389,7 @@ function FormView({ closeTab, tabPath, editOrder, onSaved }: {
                         aria-label={`${item.productName}调拨数量`}
                         onQuantityError={error => reportQuantityError(item._key, error)}
                         onChange={(e: React.ChangeEvent<HTMLInputElement>) => updateItem(item._key, 'quantity', parsePositive(e.target.value))}
-                        className="text-right text-sm"
+                        className="text-right text-sm tabular-nums"
                       />
                       <OrderFieldError id={errorId(quantityField)} className="mt-1">{quantityError}</OrderFieldError>
                     </td>
@@ -403,7 +404,7 @@ function FormView({ closeTab, tabPath, editOrder, onSaved }: {
                         className="h-8 w-9 p-0 text-muted-foreground hover:text-destructive-ink"
                         onClick={() => removeItem(item._key)}
                       >
-                        ✕
+                        <Trash2 className="h-4 w-4" aria-hidden />
                       </Button>
                     </td>
                   </tr>
@@ -448,7 +449,7 @@ function DetailView({ transferId, closeTab, tabPath }: { transferId: number; clo
   permission.current = can
   const canEdit = can(PERMISSIONS.TRANSFER_ORDER_CREATE)
   const qc = useQueryClient()
-  const { data: order, isLoading } = useQuery({
+  const { data: order, isLoading, isError, error, refetch } = useQuery({
     queryKey: ['transfer', transferId],
     queryFn: () => getTransferDetailApi(transferId),
     enabled: !!transferId,
@@ -471,9 +472,12 @@ function DetailView({ transferId, closeTab, tabPath }: { transferId: number; clo
   if (isLoading) {
     return (
       <div className="flex h-40 items-center justify-center text-muted-body">
-        <Loader2 className="mr-2 h-4 w-4 animate-spin" />加载中…
+        <Loader2 className="mr-2 h-4 w-4 motion-safe:animate-spin" />加载中…
       </div>
     )
+  }
+  if (isError && !order) {
+    return <QueryErrorState title="调拨单加载失败" error={error} onRetry={() => void refetch()} />
   }
   if (!order) {
     return (
@@ -539,11 +543,11 @@ function DetailView({ transferId, closeTab, tabPath }: { transferId: number; clo
         <DataTable
           columns={[
             ...productIdentityColumns({ compact: true }),
-            { key: 'unit', title: '单位', width: 70, render: v => <span className="text-muted-foreground">{String(v)}</span> },
-            { key: 'quantity', title: '计划', width: 90 },
+            { key: 'unit', title: '单位', width: 70, render: v => <span className="text-muted-foreground">{(v as string) || '—'}</span> },
+            { key: 'quantity', title: '计划', width: 90, align: 'right', render: v => <span className="tabular-nums">{(v as number) ?? 0}</span> },
             ...(showProgress ? [
-              { key: 'deductedQty', title: '已出库', width: 90, render: v => <span className="text-warning-ink">{(v as number) ?? 0}</span> },
-              { key: 'receivedQty', title: '已入库', width: 90, render: v => <span className="text-success-ink">{(v as number) ?? 0}</span> },
+              { key: 'deductedQty', title: '已出库', width: 90, align: 'right', render: v => <span className="tabular-nums text-warning-ink">{(v as number) ?? 0}</span> },
+              { key: 'receivedQty', title: '已入库', width: 90, align: 'right', render: v => <span className="tabular-nums text-success-ink">{(v as number) ?? 0}</span> },
             ] as TableColumn<TransferItem>[] : []),
           ] satisfies TableColumn<TransferItem>[]}
           data={order.items ?? []}

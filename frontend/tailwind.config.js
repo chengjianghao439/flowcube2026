@@ -18,9 +18,6 @@ export default {
     extend: {
       colors: {
         ...legacyColors,
-        // LoginPage 专属 token（不影响 ERP 主题）
-        'background-light': '#f5f6f8',
-        'background-dark':  '#0f1523',
         border: 'hsl(var(--border))',
         input: 'hsl(var(--input))',
         ring: 'hsl(var(--ring))',

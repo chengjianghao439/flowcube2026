@@ -228,12 +228,51 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
   // Receipt ownership is independent of detail VIEW permission and loading.
   const recoveryUI = <>
         <PdaFlash flash={flash} />
-        {legacy && <PdaCard><p className="text-sm text-destructive-ink">历史归还记录缺少原服务器与登录身份，不能认作当前操作；请人工核对原任务，暂勿重复扫码。</p><p className="text-xs">原记录号 {legacy.requestKey}</p></PdaCard>}
-        {(!ownerCurrent || network !== 'online') && <p role="alert" className="text-sm text-destructive-ink">当前登录、服务器或网络不可提交，请完成正常登录 / 设备绑定后核对原记录。</p>}
-        {returnAction.error && <p role="alert" className="text-sm text-destructive-ink">{returnAction.error}</p>}
-        {returnAction.pending && <PdaCard><p className="font-medium">归还结果待确认</p><p className="text-xs">{recoveredContext(returnAction.pending)}。按原键查询；刷新只恢复查询身份，不保存条码表单，不自动提交。</p><div className="mt-2 flex gap-2"><Button className="px-3" size="lg" disabled={returnAction.busy} onClick={() => void recoverRow(false)}>查询原归还结果</Button><Button className="px-3" size="lg" variant="outline" disabled={returnAction.busy || !returnAction.canRetry} onClick={() => void recoverRow(true)}>按原归还请求重试</Button></div></PdaCard>}
-        {boxAction.error && <p role="alert" className="text-sm text-destructive-ink">{boxAction.error}</p>}
-        {boxAction.pending && <PdaCard><p className="font-medium">拆箱结果待确认</p><p className="text-xs">{recoveredContext(boxAction.pending)}。刷新只允许查询原结果。</p><div className="mt-2 flex gap-2"><Button className="px-3" size="lg" disabled={boxAction.busy} onClick={() => void recoverBox(false)}>查询原拆箱结果</Button><Button className="px-3" size="lg" variant="outline" disabled={boxAction.busy || !boxAction.canRetry} onClick={() => void recoverBox(true)}>按原拆箱请求重试</Button></div></PdaCard>}
+        {legacy && (
+          <PdaCard className="border-destructive/30 bg-destructive/10 text-destructive-ink space-y-1">
+            <p className="text-sm font-semibold">历史归还记录缺少原服务器与登录身份，不能认作当前操作；请人工核对原任务，暂勿重复扫码。</p>
+            <p className="text-xs font-mono">原记录号 {legacy.requestKey}</p>
+          </PdaCard>
+        )}
+        {(!ownerCurrent || network !== 'online') && (
+          <PdaCard className="border-destructive/30 bg-destructive/10 text-destructive-ink">
+            <p role="alert" className="text-sm font-medium">当前登录、服务器或网络不可提交，请完成正常登录 / 设备绑定后核对原记录。</p>
+          </PdaCard>
+        )}
+        {returnAction.error && (
+          <PdaCard className="border-destructive/30 bg-destructive/10 text-destructive-ink">
+            <p role="alert" className="text-sm font-medium">{returnAction.error}</p>
+          </PdaCard>
+        )}
+        {returnAction.pending && (
+          <PdaCard className="border-warning/30 bg-warning/10 text-warning-ink space-y-3">
+            <div role="status" aria-atomic="true" className="space-y-1">
+              <p className="text-sm font-semibold">归还结果待确认</p>
+              <p className="text-xs leading-5 text-warning-ink">{recoveredContext(returnAction.pending)}。按原键查询；刷新只恢复查询身份，不保存条码表单，不自动提交。</p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button className="px-3 flex-1" size="lg" disabled={returnAction.busy} onClick={() => void recoverRow(false)}>查询原归还结果</Button>
+              <Button className="px-3 flex-1" size="lg" variant="outline" disabled={returnAction.busy || !returnAction.canRetry} onClick={() => void recoverRow(true)}>按原归还请求重试</Button>
+            </div>
+          </PdaCard>
+        )}
+        {boxAction.error && (
+          <PdaCard className="border-destructive/30 bg-destructive/10 text-destructive-ink">
+            <p role="alert" className="text-sm font-medium">{boxAction.error}</p>
+          </PdaCard>
+        )}
+        {boxAction.pending && (
+          <PdaCard className="border-warning/30 bg-warning/10 text-warning-ink space-y-3">
+            <div role="status" aria-atomic="true" className="space-y-1">
+              <p className="text-sm font-semibold">拆箱结果待确认</p>
+              <p className="text-xs leading-5 text-warning-ink">{recoveredContext(boxAction.pending)}。刷新只允许查询原结果。</p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button className="px-3 flex-1" size="lg" disabled={boxAction.busy} onClick={() => void recoverBox(false)}>查询原拆箱结果</Button>
+              <Button className="px-3 flex-1" size="lg" variant="outline" disabled={boxAction.busy || !boxAction.canRetry} onClick={() => void recoverBox(true)}>按原拆箱请求重试</Button>
+            </div>
+          </PdaCard>
+        )}
   </>
 
   if (isError || (!isLoading && !detail)) {
@@ -284,19 +323,19 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
                   : '原库位记录缺失，请扫描本仓任意可用库位条码放回'}
               </p>
               <div className="rounded-xl bg-primary/5 border border-primary/20 p-4 text-center">
-                <p className="text-3xl font-black text-primary tracking-widest">{target.suggestedLocationCode ?? '本仓可用库位'}</p>
+                <p className="font-mono text-3xl font-black text-primary tracking-widest [overflow-wrap:anywhere]">{target.suggestedLocationCode ?? '本仓可用库位'}</p>
                 <p className="text-xs text-muted-foreground mt-1">{target.suggestedLocationCode ? '请放回此库位' : '扫描目标库位条码确认'}</p>
               </div>
-              <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0">
                   <p className="text-xs text-muted-foreground">商品</p>
                   <PdaProductIdentity code={target.barcode} name={target.productName} view="detail" />
                 </div>
-                <div className="shrink-0 text-right">
+                <div className="shrink-0 text-right tabular-nums">
                   {target.quantitySource === 'active_pick' ? <><p className="font-bold text-primary">本任务应归还 {target.taskReturnQty}</p><p className="text-xs text-muted-foreground">条码账面 {target.remainingQty}</p></> : <><p className="text-xs text-muted-foreground">数量</p><p className="font-bold text-primary">{target.qty}</p></>}
                 </div>
               </div>
-              <button className="min-h-11 rounded-md px-2 text-xs text-muted-foreground hover:text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              <button type="button" className="min-h-11 rounded-md px-2 text-xs text-muted-foreground hover:text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 disabled={scanning || blocked}
                 onClick={() => { setStep('scan-container'); setTarget(null) }}
               >← 取消，重新扫条码</button>
@@ -311,11 +350,11 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
           )}
           <div className="space-y-2">
             {detail.containers.map(c => (
-              <div key={c.containerId} className="rounded-xl border border-border bg-card p-3 flex items-center justify-between">
+              <div key={c.containerId} className="rounded-xl border border-border bg-card p-3 flex items-center justify-between gap-2">
                 <div className="min-w-0">
                   <PdaProductIdentity code={c.barcode} name={c.productName} view="detail" />
                 </div>
-                <div className="shrink-0 ml-2 text-right">{c.quantitySource === 'active_pick' ? <><p className="text-sm font-bold text-primary">本任务应归还 {c.taskReturnQty}</p><p className="text-xs text-muted-foreground">条码账面 {c.remainingQty}</p></> : <p className="text-sm font-bold text-primary">{c.qty}</p>}</div>
+                <div className="shrink-0 text-right tabular-nums">{c.quantitySource === 'active_pick' ? <><p className="text-sm font-bold text-primary">本任务应归还 {c.taskReturnQty}</p><p className="text-xs text-muted-foreground">条码账面 {c.remainingQty}</p></> : <p className="text-sm font-bold text-primary">{c.qty}</p>}</div>
               </div>
             ))}
           </div>
@@ -328,9 +367,9 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
             <div className="space-y-2">
               {detail.packages.map(p => (
                 <div key={p.packageId} className="rounded-xl border border-border bg-card p-3">
-                  <div className="flex items-center justify-between">
-                    <p className="font-mono text-xs font-semibold text-foreground">{p.barcode}</p>
-                    <span className="text-xs text-muted-foreground">{p.items.length} 种商品</span>
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="font-mono text-xs font-semibold text-foreground min-w-0 [overflow-wrap:anywhere]">{p.barcode}</p>
+                    <span className="text-xs text-muted-foreground shrink-0 tabular-nums">{p.items.length} 种商品</span>
                   </div>
                   <p className="text-xs text-muted-foreground min-w-0 whitespace-normal [overflow-wrap:anywhere] mt-1">
                     {p.items.map(i => `${i.productName ?? '—'} × ${i.qty}${i.unit ? ` ${i.unit}` : ''}`).join('、') || '（箱内无商品记录）'}

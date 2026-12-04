@@ -3,6 +3,9 @@ const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { normalizePagination } = require('../../utils/pagination')
 const { revokeAllFamilies } = require('../auth/sessionFamilies')
+const { buildBeijingTimestamp } = require('../../utils/imageUpload')
+
+const AVATAR_DATA_URL_MAX_LENGTH = 12 * 1024 * 1024
 
 // roleId=1 是超管，跳过全部权限校验（前后端都是）。允许创建/改到超管的唯一入口是
 // 调用方自己就是超管——否则任何一个有 user.create / user.update 权限的普通角色
@@ -116,7 +119,9 @@ async function listOptions(currentUserId = null, hideDevelopment = false) {
 async function findById(id) {
   const [rows] = await pool.query(
     `SELECT u.id, u.username, u.real_name, u.role_id, u.role_name, u.is_active, u.allow_self_approve,
-            u.department_id, d.name AS department_name
+            u.department_id, d.name AS department_name,
+            u.phone, u.email, u.job_title, u.bio, u.avatar_updated_at, u.created_at,
+            (u.avatar_data IS NOT NULL AND u.avatar_data <> '') AS has_avatar
      FROM sys_users u
      LEFT JOIN sys_departments d ON d.id = u.department_id AND d.deleted_at IS NULL
      WHERE u.id = ? AND u.deleted_at IS NULL`,
@@ -134,7 +139,81 @@ async function findById(id) {
     allowSelfApprove: !!user.allow_self_approve,
     departmentId: user.department_id != null ? Number(user.department_id) : null,
     departmentName: user.department_name || null,
+    phone: user.phone || '',
+    email: user.email || '',
+    jobTitle: user.job_title || '',
+    bio: user.bio || '',
+    hasAvatar: Boolean(user.has_avatar),
+    avatarUpdatedAt: user.avatar_updated_at || null,
+    createdAt: user.created_at || null,
   }
+}
+
+/**
+ * 本人自助修改个人资料：严格限定白名单字段（不含角色/启用状态/部门/登录账号/自行审批）。
+ */
+async function updateMyProfile(userId, { realName, phone = '', email = '', jobTitle = '', bio = '' }) {
+  const cleanName = String(realName || '').trim()
+  if (!cleanName) throw new AppError('姓名不能为空', 400, 'PROFILE_NAME_REQUIRED')
+  const [result] = await pool.query(
+    `UPDATE sys_users
+     SET real_name = ?, phone = ?, email = ?, job_title = ?, bio = ?
+     WHERE id = ? AND deleted_at IS NULL AND is_active = 1`,
+    [
+      cleanName,
+      String(phone || '').trim() || null,
+      String(email || '').trim() || null,
+      String(jobTitle || '').trim() || null,
+      String(bio || '').trim() || null,
+      userId,
+    ],
+  )
+  if (result.affectedRows === 0) {
+    throw new AppError('当前账号不可用或不存在', 404, 'USER_NOT_FOUND')
+  }
+  return findById(userId)
+}
+
+async function getAvatarData(userId) {
+  const [rows] = await pool.query(
+    'SELECT avatar_data FROM sys_users WHERE id = ? AND deleted_at IS NULL LIMIT 1',
+    [userId],
+  )
+  return rows[0]?.avatar_data || ''
+}
+
+async function updateMyAvatar(userId, dataUrl) {
+  if (typeof dataUrl !== 'string' || !/^data:image\/(?:png|jpeg|webp);base64,/.test(dataUrl)) {
+    throw new AppError('头像格式不正确，仅支持 PNG / JPEG / WebP', 400, 'AVATAR_INVALID')
+  }
+  if (dataUrl.length > AVATAR_DATA_URL_MAX_LENGTH) {
+    throw new AppError('头像文件过大', 400, 'AVATAR_TOO_LARGE')
+  }
+  const timestamp = buildBeijingTimestamp()
+  const avatarPath = `/api/users/me/avatar?v=${encodeURIComponent(timestamp)}`
+  const [result] = await pool.query(
+    `UPDATE sys_users
+     SET avatar = ?, avatar_data = ?, avatar_updated_at = ?
+     WHERE id = ? AND deleted_at IS NULL AND is_active = 1`,
+    [avatarPath, dataUrl, timestamp, userId],
+  )
+  if (result.affectedRows === 0) {
+    throw new AppError('当前账号不可用或不存在', 404, 'USER_NOT_FOUND')
+  }
+  return { hasAvatar: true, avatarUpdatedAt: timestamp }
+}
+
+async function removeMyAvatar(userId) {
+  const [result] = await pool.query(
+    `UPDATE sys_users
+     SET avatar = NULL, avatar_data = NULL, avatar_updated_at = NULL
+     WHERE id = ? AND deleted_at IS NULL AND is_active = 1`,
+    [userId],
+  )
+  if (result.affectedRows === 0) {
+    throw new AppError('当前账号不可用或不存在', 404, 'USER_NOT_FOUND')
+  }
+  return { hasAvatar: false, avatarUpdatedAt: null }
 }
 
 async function resolveRoleName(roleId, db = pool) {
@@ -319,4 +398,21 @@ async function setWarehouseScope(userId, warehouseIds, operator = null) {
   })
 }
 
-module.exports = { listAssignableRoles, findAll, listOptions, findById, create, update, resetPassword, softDelete, getWarehouseScope, setWarehouseScope, assertCanManageTarget, assertCanResetTarget }
+module.exports = {
+  listAssignableRoles,
+  findAll,
+  listOptions,
+  findById,
+  updateMyProfile,
+  getAvatarData,
+  updateMyAvatar,
+  removeMyAvatar,
+  create,
+  update,
+  resetPassword,
+  softDelete,
+  getWarehouseScope,
+  setWarehouseScope,
+  assertCanManageTarget,
+  assertCanResetTarget,
+}

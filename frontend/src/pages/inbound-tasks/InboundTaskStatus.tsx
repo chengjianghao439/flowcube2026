@@ -14,7 +14,7 @@ export function InboundTaskStatus({ task, onView }: { task: InboundTask; onView:
   return (
     <div className="flex min-w-0 items-center gap-1 whitespace-nowrap">
       <SoftStatusLabel label={task.receiptStatus?.label ?? INBOUND_STATUS_LABEL[task.status]} tone={tone} />
-      {reason && <Button variant="ghost" size="icon" className="h-6 w-6 shrink-0 text-warning-ink hover:bg-warning/10 hover:text-warning-ink" aria-label={`${reason}；查看详情`} title={`${reason}；查看详情`} onClick={onView}>
+      {reason && <Button type="button" variant="ghost" size="icon" className="h-6 w-6 shrink-0 text-warning-ink hover:bg-warning/10 hover:text-warning-ink focus-visible:ring-2 focus-visible:ring-ring" aria-label={`${reason}；查看详情`} title={`${reason}；查看详情`} onClick={onView}>
         <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
       </Button>}
     </div>

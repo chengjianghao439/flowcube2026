@@ -135,7 +135,7 @@ export default function FinanceAccountsPage() {
     if (!canDelete) setDeleteTarget(null)
   }, [canDelete])
 
-  const { data, isLoading, isError, error, refetch } = useVisibleQuery({
+  const { data, isLoading, isFetching, isError, error, refetch } = useVisibleQuery({
     queryKey: ['finance-accounts', query],
     queryFn: () => getAccountsApi({
       keyword: query.keyword || undefined,
@@ -261,8 +261,8 @@ export default function FinanceAccountsPage() {
           primaryVariant="outline"
           onPrimaryClick={() => setTxAccount(a)}
           items={[
-            ...(canUpdate ? [{ label: '编辑', onClick: () => openEdit(a) }] : []),
-            ...(canAdjust ? [{ label: '余额调整', onClick: () => openAdjustment(a) }] : []),
+            ...(canUpdate ? [{ label: '编辑', afterMenuClose: true, onClick: () => openEdit(a) }] : []),
+            ...(canAdjust ? [{ label: '余额调整', afterMenuClose: true, onClick: () => openAdjustment(a) }] : []),
             ...(canDelete ? [{ label: '删除', destructive: true, afterMenuClose: true, onClick: () => {
               if (mayDeleteFinanceAccount()) setDeleteTarget(a)
             } }] : []),
@@ -301,13 +301,13 @@ export default function FinanceAccountsPage() {
       <QueryChips chips={queryChips} onClearAll={() => setQuery(EMPTY_ACCT_QUERY)} />
 
       {isError ? <QueryErrorState title="资金账户加载失败" error={error} onRetry={() => void refetch()} /> :
-        <DataTable fluid virtualized scrollLabel="资金账户表格" columnStorageKey="finance-accounts" columns={columns} data={data?.list || []} loading={isLoading} rowKey="id" />}
+        <DataTable fluid virtualized scrollLabel="资金账户表格" columnStorageKey="finance-accounts" columns={columns} data={data?.list || []} loading={isLoading} isFetching={isFetching} retainFocusedRow={!!(formOpen || txAccount || adjustTarget || deleteTarget)} rowKey="id" />}
       {!isError && !isLoading && data && <ListSummary total={data.summary?.accountCount ?? data.list.length} unit="个" />}
 
       <AccountsQueryDialog open={queryOpen} initial={query} onClose={() => setQueryOpen(false)} onApply={setQuery} />
 
       {/* 新建 / 编辑 */}
-      <Dialog open={formOpen && (editing ? canUpdate : canCreate)} onOpenChange={v => !v && setFormOpen(false)}>
+      <Dialog open={formOpen && (editing ? canUpdate : canCreate)} onOpenChange={v => { if (!v && !saveMut.isPending) setFormOpen(false) }}>
         <DialogContent className="fc-form-dialog max-w-2xl">
           {/* 编辑态与默认（新建）态一眼可分 */}
           <DialogHeader description={editing ? <>
@@ -319,7 +319,7 @@ export default function FinanceAccountsPage() {
             </DialogTitle>
 
           </DialogHeader>
-          <div className="fc-form-dialog-body grid grid-cols-2 gap-4">
+          <div className="fc-form-dialog-body grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="space-y-1">
               <Label htmlFor={`${fieldId}-name`}>账户名称 *</Label>
               <Input id={`${fieldId}-name`} value={form.name} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setForm(f => ({ ...f, name: e.target.value }))} placeholder="如：工商银行基本户" />
@@ -351,20 +351,20 @@ export default function FinanceAccountsPage() {
                 onChange={(e: React.ChangeEvent<HTMLInputElement>) => setForm(f => ({ ...f, openingBalance: e.target.value }))} />
               {editing && <p className="text-helper">已有流水后不可再改，需调整请用「余额调整」</p>}
             </div>
-            <div className="space-y-1 col-span-2">
+            <div className="space-y-1 col-span-full">
               <Label htmlFor={`${fieldId}-remark`}>备注</Label>
               <Input id={`${fieldId}-remark`} value={form.remark} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setForm(f => ({ ...f, remark: e.target.value }))} />
             </div>
             {editing && (
-              <div className="col-span-2 flex items-center gap-2">
-                <input type="checkbox" id="acc-active" className="accent-primary" checked={form.isActive}
+              <div className="col-span-full flex items-center gap-2">
+                <input type="checkbox" id={`${fieldId}-active`} className="accent-primary" checked={form.isActive}
                   onChange={(e: React.ChangeEvent<HTMLInputElement>) => setForm(f => ({ ...f, isActive: e.target.checked }))} />
-                <Label htmlFor="acc-active" className="cursor-pointer">启用（停用后不可再选作收付款账户）</Label>
+                <Label htmlFor={`${fieldId}-active`} className="cursor-pointer">启用（停用后不可再选作收付款账户）</Label>
               </div>
             )}
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setFormOpen(false)}>取消</Button>
+            <Button variant="outline" disabled={saveMut.isPending} onClick={() => setFormOpen(false)}>取消</Button>
             <Button disabled={!form.name.trim() || saveMut.isPending} onClick={() => saveMut.mutate()}>
               {saveMut.isPending ? '保存中…' : (editing ? '保存修改' : '保存')}
             </Button>
@@ -378,7 +378,7 @@ export default function FinanceAccountsPage() {
           <DialogHeader><DialogTitle>账户流水 — {txAccount?.name}</DialogTitle></DialogHeader>
           <div className="fc-form-dialog-body space-y-4">
             {txAccount && (
-              <div className="text-sm text-muted-foreground">
+              <div className="text-sm text-muted-foreground tabular-nums">
                 当前余额 <span className="font-semibold text-foreground">{money(txAccount.currentBalance)}</span>
                 {transactions && <>
                   {' '}· 累计收入 <span className="text-success-ink">{money(transactions.summary.inAmount)}</span>
@@ -390,7 +390,7 @@ export default function FinanceAccountsPage() {
               <QueryErrorState error={transactionsQuery.error} onRetry={() => void transactionsQuery.refetch()} title="账户流水加载失败" compact />
             ) : transactionsQuery.isLoading ? (
               <p role="status" className="text-sm text-muted-foreground">正在加载账户流水…</p>
-            ) : transactions && <div className="rounded-md border">
+            ) : transactions && <div className="overflow-x-auto rounded-md border">
               <ReportTable className="w-full text-sm">
                 <thead className="sticky top-0 text-xs text-muted-foreground">
                   <tr>
@@ -422,7 +422,7 @@ export default function FinanceAccountsPage() {
               </ReportTable>
             </div>}
             {transactions && transactions.pagination.total > transactions.list.length && (
-              <p className="text-xs text-muted-foreground">
+              <p className="text-xs text-muted-foreground tabular-nums">
                 明细显示最近 {transactions.list.length} 条，共 {transactions.pagination.total} 条。累计金额覆盖全部日期。
               </p>
             )}
@@ -439,7 +439,7 @@ export default function FinanceAccountsPage() {
           </>}</>}><DialogTitle>余额调整 — {adjustTarget?.name}</DialogTitle></DialogHeader>
 
           <div className="fc-form-dialog-body space-y-4">
-            <div className="grid grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-1">
                 <Label htmlFor={`${fieldId}-current`}>当前余额</Label>
                 <Input id={`${fieldId}-current`} value={adjustTarget ? money(adjustTarget.currentBalance) : ''} disabled className="bg-muted/50" />
@@ -449,7 +449,7 @@ export default function FinanceAccountsPage() {
                 <Input id={`${fieldId}-adjusted`} type="number" step="0.01" value={adjustBalance} disabled={adjustMut.isPending}
                   onChange={(e: React.ChangeEvent<HTMLInputElement>) => setAdjustBalance(e.target.value)} />
               </div>
-              <div className="space-y-1 col-span-2">
+              <div className="space-y-1 col-span-full">
                 <Label htmlFor={`${fieldId}-reason`}>调整原因</Label>
                 <Input id={`${fieldId}-reason`} value={adjustRemark} disabled={adjustMut.isPending} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setAdjustRemark(e.target.value)} placeholder="如：与银行流水核对差异" />
               </div>

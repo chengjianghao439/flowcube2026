@@ -1,6 +1,7 @@
 import { qty as formatQty } from '@/lib/format'
 import { ProductIdentityDetails } from '@/components/shared/ProductIdentityCells'
 import { EmptyState } from './EmptyState'
+import { QueryErrorState } from './QueryErrorState'
 /**
  * ContainerDrawer — 库存条码可视化侧滑面板
  *
@@ -10,7 +11,7 @@ import { EmptyState } from './EmptyState'
 
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { Loader2, Package2, ChevronDown, ChevronUp } from 'lucide-react'
+import { Loader2, ChevronDown, ChevronUp } from 'lucide-react'
 import {
   Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription,
 } from '@/components/ui/sheet'
@@ -27,7 +28,7 @@ interface ContainerDrawerProps {
 }
 
 export default function ContainerDrawer({ open, onClose, item }: ContainerDrawerProps) {
-  const { data: containers, isLoading } = useInventoryContainers(
+  const { data: containers, isLoading, isError, error, refetch } = useInventoryContainers(
     item?.productId ?? null,
     item?.warehouseId ?? null,
   )
@@ -42,7 +43,7 @@ export default function ContainerDrawer({ open, onClose, item }: ContainerDrawer
       {/* 覆盖 SheetContent 的默认宽度 */}
       <SheetContent
         side="right"
-        className="desktop-container-drawer flex w-[640px] max-w-[640px] flex-col gap-0 p-0 sm:max-w-[640px]"
+        className="desktop-container-drawer flex w-full max-w-[640px] flex-col gap-0 p-0 sm:max-w-[640px]"
       >
         {/* ── 顶部信息区 ───────────────────────────────────────────────── */}
         <SheetHeader className="desktop-container-header border-b px-6 py-5 pr-12">
@@ -73,8 +74,10 @@ export default function ContainerDrawer({ open, onClose, item }: ContainerDrawer
               </p>
               {individualCount > 0 && (
                 <button
+                  type="button"
+                  aria-pressed={onlyIndividual}
                   onClick={() => setOnlyIndividual(v => !v)}
-                  className={`rounded-[6px] px-2 py-0.5 text-xs font-medium transition-colors ${
+                  className={`rounded-[6px] px-2 py-0.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                     onlyIndividual ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground hover:text-foreground'
                   }`}
                 >
@@ -89,14 +92,13 @@ export default function ContainerDrawer({ open, onClose, item }: ContainerDrawer
 
           <div className="flex-1 overflow-y-auto">
             {isLoading ? (
-              <div className="flex h-40 items-center justify-center gap-2 text-sm text-muted-foreground">
-                <Loader2 className="h-4 w-4 animate-spin" />加载中…
+              <div role="status" className="flex h-40 items-center justify-center gap-2 text-sm text-muted-foreground">
+                <Loader2 aria-hidden="true" className="h-4 w-4 motion-safe:animate-spin" />加载中…
               </div>
+            ) : isError ? (
+              <QueryErrorState compact title="条码加载失败" error={error} onRetry={() => void refetch()} />
             ) : visible.length === 0 ? (
-              <div className="flex h-40 flex-col items-center justify-center gap-2 text-muted-foreground">
-                <Package2 className="h-8 w-8 opacity-30" />
-                <p className="text-sm">{onlyIndividual ? '无单件条码' : '暂无在库条码'}</p>
-              </div>
+              <EmptyState variant="no-data" compact title={onlyIndividual ? '无单件条码' : '暂无在库条码'} />
             ) : (
               <div className="divide-y divide-border/60">
                 {visible.map((c, idx) => (
@@ -108,12 +110,14 @@ export default function ContainerDrawer({ open, onClose, item }: ContainerDrawer
                           {idx + 1}
                         </span>
                         <button
-                          className="flex items-center gap-1 break-words font-mono text-xs text-foreground hover:text-primary"
+                          type="button"
+                          aria-expanded={expandedId === c.id}
+                          className="flex items-center gap-1 rounded-sm break-words font-mono text-xs text-foreground hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                           title="查看流转时间线"
                           onClick={() => setExpandedId(expandedId === c.id ? null : c.id)}
                         >
                           {c.barcode}
-                          {expandedId === c.id ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+                          {expandedId === c.id ? <ChevronUp aria-hidden="true" className="h-3 w-3" /> : <ChevronDown aria-hidden="true" className="h-3 w-3" />}
                         </button>
                         {c.individual && <SoftStatusLabel label="单件" tone="info" />}
                         {/^B/i.test(c.barcode) && <SoftStatusLabel label="塑料盒" tone="draft" />}
@@ -132,7 +136,7 @@ export default function ContainerDrawer({ open, onClose, item }: ContainerDrawer
                     {/* 进度条 */}
                     <div className="mb-3 h-1.5 w-full overflow-hidden rounded-full bg-muted">
                       <div
-                        className="h-full rounded-full bg-primary/70 transition-all"
+                        className="h-full rounded-full bg-primary/70 transition-all motion-reduce:transition-none"
                         style={{
                           width: c.initialQty > 0
                             ? `${Math.min(100, (c.remainingQty / c.initialQty) * 100)}%`
@@ -182,15 +186,22 @@ const LOG_TYPE_NAMES: Record<number, string> = { 1: '入库', 2: '出库', 3: '�
 
 /** 单条条码的流转时间线（追溯）：该容器从建到今的全部库存动作 */
 function ContainerTimeline({ containerId }: { containerId: number }) {
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: ['container-logs', containerId],
     queryFn: () => getContainerLogsApi(containerId),
     staleTime: 30000,
   })
   if (isLoading) {
     return (
-      <div className="mt-3 flex items-center gap-2 border-t border-border/60 pt-3 text-xs text-muted-foreground">
-        <Loader2 className="h-3 w-3 animate-spin" />加载流转记录…
+      <div role="status" className="mt-3 flex items-center gap-2 border-t border-border/60 pt-3 text-xs text-muted-foreground">
+        <Loader2 aria-hidden="true" className="h-3 w-3 motion-safe:animate-spin" />加载流转记录…
+      </div>
+    )
+  }
+  if (isError) {
+    return (
+      <div className="mt-3 border-t border-border/60 pt-3">
+        <QueryErrorState compact title="流转记录加载失败" error={error} onRetry={() => void refetch()} />
       </div>
     )
   }

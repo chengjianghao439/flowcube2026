@@ -5,7 +5,8 @@ import KeepAliveSection from '@/components/shared/KeepAliveSection'
 import { money } from '@/lib/format'
 import { useActiveWorkspaceTab } from '@/hooks/useActiveWorkspaceTab'
 import { FilterCard } from '@/components/shared/FilterCard'
-import { useRef, useState } from 'react'
+import { PeriodPicker } from '@/components/shared/PeriodPicker'
+import { useId, useRef, useState } from 'react'
 import PageHeader from '@/components/shared/PageHeader'
 import DataTable from '@/components/shared/DataTable'
 import { Button } from '@/components/ui/button'
@@ -32,6 +33,7 @@ const TAX_REPORTS = [{ value: 'vat', label: '增值税' }, { value: 'income', la
 
 export default function TaxFilingPage() {
   const { companyId } = useCompanyStore()
+  const periodId = useId()
   const [period, setPeriod] = useState(() => beijingPeriod())
   const [tab, setTab] = useState<'vat' | 'income'>('vat')
   return (
@@ -47,9 +49,8 @@ export default function TaxFilingPage() {
 
 
       <FilterCard>
-        <label className="flex items-center gap-2 text-sm font-medium">申报期间
-          <Input aria-label="申报期间" value={period} onChange={e => setPeriod(e.target.value.replace(/\D/g, '').slice(0, 6))} placeholder="YYYYMM" className="h-9 w-32 text-center" />
-        </label>
+        <label htmlFor={periodId} className="text-sm font-medium">申报期间</label>
+        <PeriodPicker id={periodId} aria-label="申报期间" value={period} onChange={setPeriod} allowRawInput />
       </FilterCard>
 
       <Tabs.Root value={tab} onValueChange={value => { if (value === 'vat' || value === 'income') setTab(value) }}>
@@ -77,7 +78,7 @@ function TaxReport({ companyId, period, tab }: { companyId: number; period: stri
   const validPeriod = /^\d{4}(0[1-9]|1[0-2])$/.test(period)
   const [adjItem, setAdjItem] = useState('')
   const [adjAmount, setAdjAmount] = useState('')
-  const [pendingDeleteAdj, setPendingDeleteAdj] = useState<TaxAdjustment | null>(null)
+  const [deleteTarget, setDeleteTarget] = useState<TaxAdjustment | null>(null)
   const draftRevision = useRef(0)
 
   const taxType = tab === 'vat' ? 1 : 2
@@ -92,7 +93,7 @@ function TaxReport({ companyId, period, tab }: { companyId: number; period: stri
     && !reportQuery.isPaused && !adjustmentsQuery.isPaused
 
   const { mutate: addAdj, isPending } = useCreateTaxAdjustment(companyId, period, tab)
-  const { mutate: removeAdj } = useDeleteTaxAdjustment(companyId, period, tab)
+  const { mutate: removeAdj, isPending: deleting } = useDeleteTaxAdjustment(companyId, period, tab)
 
   function submitAdjustment() {
     if (!active || !canManage || !readReady) return
@@ -118,7 +119,7 @@ function TaxReport({ companyId, period, tab }: { companyId: number; period: stri
   ]
   if (canManage) adjColumns.push({
     key: 'id', title: '操作', width: 80, render: (_, r) => <TableActionsMenu primaryVariant="outline" primaryLabel="删除" rowLabel={r.adjustItem}
-      onPrimaryClick={() => { if (active && canManage && readReady) setPendingDeleteAdj(r) }} items={[]} />,
+      onPrimaryClick={() => { if (active && canManage && readReady) setDeleteTarget(r) }} items={[]} />,
   })
 
   if (!validPeriod) return <p role="status" className="py-6 text-sm text-muted-foreground">请输入有效的申报期间（YYYYMM）</p>
@@ -133,7 +134,7 @@ function TaxReport({ companyId, period, tab }: { companyId: number; period: stri
   return (
     <>
       {tab === 'vat' ? (
-        <div className="grid gap-4 lg:grid-cols-2">
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <div className="space-y-2">
             <div className="fc-tax-panel rounded-lg border border-border bg-card">
               <h2 className="fc-report-section-title border-b border-border px-4 py-3 text-sm font-semibold">增值税申报要素</h2>
@@ -150,15 +151,15 @@ function TaxReport({ companyId, period, tab }: { companyId: number; period: stri
               {canManage && <div className="fc-tax-adjustment-form flex flex-wrap items-start gap-2 p-3">
                 <Input aria-label="增值税调整项" placeholder="调整项，如：视同销售" value={adjItem} onChange={e => { draftRevision.current += 1; setAdjItem(e.target.value) }} className="h-9" />
                 <Input aria-label="增值税调整金额" placeholder="金额" type="number" value={adjAmount} onChange={e => { draftRevision.current += 1; setAdjAmount(e.target.value) }} className="h-9 w-28 text-right" />
-                <Button size="sm" disabled={!adjItem.trim() || isPending} onClick={submitAdjustment}>添加</Button>
+                <Button size="sm" disabled={!adjItem.trim() || isPending} onClick={submitAdjustment}>{isPending ? '添加中…' : '添加'}</Button>
               </div>}
             </div>
-            <DataTable virtualized fluid scrollLabel="增值税调整项表格" columnStorageKey="acct-tax-vat" columns={adjColumns} data={adjustments ?? []} rowKey="id" emptyText="无调整项" />
+            <DataTable virtualized fluid scrollLabel="增值税调整项表格" columnStorageKey="acct-tax-vat" columns={adjColumns} data={adjustments ?? []} isFetching={adjustmentsQuery.isFetching} retainFocusedRow={!!deleteTarget} rowKey="id" emptyText="无调整项" />
             <ListSummary total={adjustments?.length ?? 0} unit="项" />
           </div>
         </div>
       ) : (
-        <div className="grid gap-4 lg:grid-cols-2">
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <div className="space-y-2">
             <div className="fc-tax-panel rounded-lg border border-border bg-card">
               <h2 className="fc-report-section-title border-b border-border px-4 py-3 text-sm font-semibold">所得税申报要素</h2>
@@ -177,26 +178,30 @@ function TaxReport({ companyId, period, tab }: { companyId: number; period: stri
               {canManage && <div className="fc-tax-adjustment-form flex flex-wrap items-start gap-2 p-3">
                 <Input aria-label="所得税调整项" placeholder="调整项，如：业务招待费调增" value={adjItem} onChange={e => { draftRevision.current += 1; setAdjItem(e.target.value) }} className="h-9" />
                 <Input aria-label="所得税调整金额" placeholder="金额" type="number" value={adjAmount} onChange={e => { draftRevision.current += 1; setAdjAmount(e.target.value) }} className="h-9 w-28 text-right" />
-                <Button size="sm" disabled={!adjItem.trim() || isPending} onClick={submitAdjustment}>添加</Button>
+                <Button size="sm" disabled={!adjItem.trim() || isPending} onClick={submitAdjustment}>{isPending ? '添加中…' : '添加'}</Button>
               </div>}
             </div>
-            <DataTable virtualized fluid scrollLabel="所得税调整项表格" columnStorageKey="acct-tax-income" columns={adjColumns} data={adjustments ?? []} rowKey="id" emptyText="无调整项" />
+            <DataTable virtualized fluid scrollLabel="所得税调整项表格" columnStorageKey="acct-tax-income" columns={adjColumns} data={adjustments ?? []} isFetching={adjustmentsQuery.isFetching} retainFocusedRow={!!deleteTarget} rowKey="id" emptyText="无调整项" />
             <ListSummary total={adjustments?.length ?? 0} unit="项" />
           </div>
         </div>
       )}
       <ConfirmDialog
-        open={pendingDeleteAdj != null}
+        open={!!deleteTarget && active && canManage && readReady}
         title="确认删除税会差异调整项"
-        description={pendingDeleteAdj ? `确认删除调整项「${pendingDeleteAdj.adjustItem}」（金额 ${money(Number(pendingDeleteAdj.amount))}）？删除后将立即重新计算本期应纳税额。` : ''}
-        confirmText="确认删除"
+        description={deleteTarget ? `确认删除调整项「${deleteTarget.adjustItem}」（金额 ${money(Number(deleteTarget.amount))}）？删除后将立即重新计算本期应纳税额。` : ''}
         variant="destructive"
-        onCancel={() => setPendingDeleteAdj(null)}
+        confirmText="确认删除"
+        loading={deleting}
         onConfirm={() => {
-          const target = pendingDeleteAdj
-          setPendingDeleteAdj(null)
-          if (target && active && canManage && readReady) removeAdj(target.id)
+          if (deleteTarget && active && canManage && readReady) {
+            removeAdj(deleteTarget.id, {
+              onSuccess: () => setDeleteTarget(null),
+              onError: (e: Error) => toast.error(e.message),
+            })
+          }
         }}
+        onCancel={() => { if (!deleting) setDeleteTarget(null) }}
       />
     </>
   )

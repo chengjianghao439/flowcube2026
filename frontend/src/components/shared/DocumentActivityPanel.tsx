@@ -4,6 +4,8 @@ import { assertKitReadOwner } from '@/hooks/useKits'
 import { useSectionActive } from '@/components/layout/SectionVisibilityContext'
 import { OrderFulfillmentPanel } from './OrderFulfillmentPanel'
 import { EmptyState } from './EmptyState'
+import { QueryErrorState } from './QueryErrorState'
+import { cn } from '@/lib/utils'
 import type { ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { RefreshCw } from 'lucide-react'
@@ -39,14 +41,14 @@ export function DocumentActivityPanel({ type, id, view, extra, readOwner }: { ty
   })
   if (!ownerCurrent) return <p role="alert" className="py-8 text-center text-sm text-destructive-ink">读取来源已变化，请回原服务器核对操作记录。</p>
   if (query.isPending) return <p role="status" className="py-10 text-center text-sm text-muted-foreground">正在加载作业记录…</p>
-  if (query.isError && !query.data) return <div role="alert" className="space-y-3 py-8 text-center"><p className="text-sm text-destructive-ink">{query.error.message || '记录加载失败'}</p><Button variant="outline" onClick={() => query.refetch()}>重新加载</Button></div>
+  if (query.isError && !query.data) return <QueryErrorState compact title="记录加载失败" error={query.error} onRetry={() => void query.refetch()} />
   const data = query.data
   const sections = data.sections.filter(s => s.group === view)
   return <div className="space-y-3">
     {query.isError && <p role="alert" className="text-sm text-destructive-ink">刷新失败，当前显示上次记录；已填写内容保留，请重试。</p>}
     <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
       <p className="text-muted-foreground">当前状态：<span className="font-medium text-foreground">{data.status || '—'}</span></p>
-      <Button size="sm" variant="outline" onClick={() => query.refetch()} disabled={query.isFetching}><RefreshCw className="mr-1.5 h-3.5 w-3.5" />刷新</Button>
+      <Button type="button" size="sm" variant="outline" onClick={() => query.refetch()} disabled={query.isFetching}><RefreshCw aria-hidden="true" className={cn('h-3.5 w-3.5', query.isFetching && 'motion-safe:animate-spin')} />刷新</Button>
     </div>
     {view === 'progress' && (type === 'purchase' || type === 'inbound' || type === 'transfer') && <OrderFulfillmentPanel type={type} id={id} />}
     {extra}
@@ -60,6 +62,6 @@ export function DocumentActivityPanel({ type, id, view, extra, readOwner }: { ty
     </SectionCard> : sections.length ? sections.map((s, index) => <SectionCard key={`${s.title}-${index}`} title={s.title} compact>
       {s.description && <p className="mb-3 text-xs text-muted-foreground">{s.description}</p>}
       {s.rows.length ? <div className="overflow-x-auto"><ReportTable className="w-full text-sm"><thead><tr className="border-b text-left text-muted-foreground">{s.columns.map(c => <th key={c.key} className="whitespace-nowrap px-3 py-2 font-medium">{c.label}</th>)}</tr></thead><tbody className="divide-y">{s.rows.map((row, index) => <tr key={`${row.id ?? 'row'}-${index}`}>{s.columns.map(c => <td key={c.key} className="min-w-24 px-3 py-3 align-top tabular-nums">{row[c.key] == null ? '—' : c.format === 'date' ? formatDisplayDateTime(String(row[c.key])) : String(row[c.key])}</td>)}</tr>)}</tbody></ReportTable></div> : <EmptyState variant="no-data" compact title={`暂无${s.title.includes('打印') ? '打印任务' : '作业明细'}`} />}
-    </SectionCard>) : !extra && <p className="py-10 text-center text-sm text-muted-foreground">{view === 'print' ? '尚未生成打印任务' : view === 'containers' ? '尚未生成库存条码' : '尚无已记录的作业进度'}</p>}
+    </SectionCard>) : !extra && <EmptyState variant="no-data" compact title={view === 'print' ? '尚未生成打印任务' : view === 'containers' ? '尚未生成库存条码' : '尚无已记录的作业进度'} />}
   </div>
 }

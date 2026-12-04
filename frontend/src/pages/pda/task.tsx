@@ -24,7 +24,7 @@ import PdaCard from '@/components/pda/PdaCard'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
 import PdaScanner, { type PdaScanOutcome, type PdaScanResolution } from '@/components/pda/PdaScanner'
 import PdaFlash from '@/components/pda/PdaFlash'
-import { PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
+import { PdaEmptyCard, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { useOfflineScan } from '@/hooks/useOfflineScan'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
@@ -60,21 +60,27 @@ function SuggestionRow({ c, onTap, disabled }: {
 }) {
   const kindLabel = c.containerKind === 'plastic_box' ? '塑料盒' : '库存'
   return (
-    <button onClick={onTap} disabled={disabled||c.locked}
-      className={`mt-1.5 flex w-full items-center justify-between rounded-lg border px-3 py-2 text-left text-sm transition-all motion-reduce:transition-none motion-safe:active:scale-95
-        ${c.locked ? 'border-border bg-muted opacity-50' : 'border-primary/20 bg-primary/5 hover:bg-primary/10'}`}
+    <button type="button" onClick={onTap} disabled={disabled||c.locked}
+      className={`mt-2 flex min-h-11 w-full items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-all motion-reduce:transition-none motion-safe:active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring
+        ${c.locked ? 'border-border bg-muted opacity-50' : 'border-primary/25 bg-primary/5 hover:bg-primary/10'}`}
     >
-      <div>
-        <p className="font-medium text-foreground"><MapPin className="mr-1 inline h-3.5 w-3.5 text-muted-foreground" />{c.locationCode||'无库位'}</p>
-        <div className="mt-0.5 flex items-center gap-2">
-          <p className="font-mono text-xs text-muted-foreground">{c.barcode}</p>
-          <span className={`rounded-[6px] px-1.5 py-0.5 text-[10px] font-medium ${c.containerKind === 'plastic_box' ? 'bg-warning/10 text-warning-ink' : 'bg-muted text-muted-foreground'}`}>{kindLabel}</span>
-          {c.expDate && <span className="rounded-[6px] bg-warning/10 px-1.5 py-0.5 text-[10px] font-medium text-warning-ink">效期 {String(c.expDate).slice(0, 10)}</span>}
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-1.5">
+          <MapPin className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
+          <p className="font-mono text-2xl font-black leading-tight text-foreground [overflow-wrap:anywhere]">
+            {c.locationCode || '无库位'}
+          </p>
+        </div>
+        <div className="mt-1 flex flex-wrap items-center gap-1.5">
+          <p className="font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">{c.barcode}</p>
+          <span className={`rounded-[6px] px-1.5 py-0.5 text-xs font-medium ${c.containerKind === 'plastic_box' ? 'bg-warning/10 text-warning-ink' : 'bg-muted text-muted-foreground'}`}>{kindLabel}</span>
+          {c.expDate && <span className="rounded-[6px] bg-warning/10 px-1.5 py-0.5 text-xs font-medium text-warning-ink">效期 {String(c.expDate).slice(0, 10)}</span>}
         </div>
       </div>
-      <div className="text-right">
-        <p className="text-sm font-bold text-primary">{c.remainingQty}</p>
-        {c.locked && <p className="text-xs text-warning-ink">锁定</p>}
+      <div className="shrink-0 text-right tabular-nums">
+        <p className="text-xs text-muted-foreground">箱内余量</p>
+        <p className="text-xl font-black leading-tight text-primary">{formatQty(c.remainingQty)}</p>
+        {c.locked && <p className="text-xs font-medium text-warning-ink">锁定</p>}
       </div>
     </button>
   )
@@ -92,7 +98,7 @@ function ProductCard({ item, onScan, scanning }: {
   return (
     <PdaCard done={done}>
       <div className="space-y-2">
-        <div className="flex items-start justify-between">
+        <div className="flex items-start justify-between gap-2">
           <div className="min-w-0 flex-1">
             <PdaProductIdentity code={item.productCode} name={item.productName} view="detail" />
             {(item.articleNumber || item.spec || item.color) && (
@@ -101,12 +107,20 @@ function ProductCard({ item, onScan, scanning }: {
               </p>
             )}
           </div>
-          {done
-            ? <SoftStatusLabel label="✓ 完成" tone="success" className="shrink-0 ml-2" />
-            : <SoftStatusLabel label={`剩余 ${item.remaining} ${item.unit}`} tone="active" className="shrink-0 ml-2" />}
+          {done ? (
+            <SoftStatusLabel label="✓ 完成" tone="success" className="shrink-0" />
+          ) : (
+            <div className="shrink-0 rounded-xl bg-primary/10 px-2.5 py-1 text-right tabular-nums">
+              <p className="text-xs font-medium text-primary/80">剩余待拣</p>
+              <p className="text-xl font-black leading-tight text-primary">
+                {formatQty(item.remaining)}
+                <span className="ml-0.5 text-xs font-semibold">{item.unit}</span>
+              </p>
+            </div>
+          )}
         </div>
         <div>
-          <div className="flex justify-between text-xs text-muted-foreground mb-1">
+          <div className="flex justify-between text-xs tabular-nums text-muted-foreground mb-1">
             <span>已拣 {formatQty(item.pickedQty)}</span><span>共需 {formatQty(item.requiredQty)}</span>
           </div>
           <div className="h-1.5 rounded-full bg-muted">
@@ -115,7 +129,7 @@ function ProductCard({ item, onScan, scanning }: {
           </div>
         </div>
         {!done && (
-          <button onClick={()=>setOpen(o=>!o)} className="min-h-11 rounded-md px-2 text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">{open?'▲ 收起推荐':'▼ 查看推荐库位'}</button>
+          <button type="button" aria-expanded={open} onClick={()=>setOpen(o=>!o)} className="min-h-11 rounded-md px-2 text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">{open?'▲ 收起推荐':'▼ 查看推荐库位'}</button>
         )}
         {open && !done && (
           item.suggestions.length===0
@@ -492,7 +506,7 @@ export default function PdaTaskPage() {
               onScan={(b) => handleScan(b)} />
           ))}
           {!isLoading && !taskError && !suggestionError && items.length===0 && task?.status!==2 && (
-            <div className="py-10 text-center"><p className="text-muted-foreground text-sm">任务状态：{task?.statusName??'…'}</p></div>
+            <PdaEmptyCard title={`任务状态：${task?.statusName ?? '…'}`} />
           )}
         </div>
       </div>

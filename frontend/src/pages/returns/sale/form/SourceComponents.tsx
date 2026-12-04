@@ -96,12 +96,18 @@ export function SourceComponents({
                     data-entry-field="source-selection"
                     size="sm"
                     variant="outline"
+                    className="whitespace-nowrap"
                     disabled={disabled || item.remainingQty <= 0}
                     aria-describedby={error ? choiceErrorId : selectionErrorId}
+                    title={`选择 ${item.taskNo || `#${item.taskId}`} · ${item.kitName || '普通成交行'} · ${item.productName}`}
                     onClick={() => onSelect(item)}
                   >
-                    选择 {item.taskNo || `#${item.taskId}`} ·{' '}
-                    {item.kitName || '普通成交行'} · {item.productName}
+                    选择
+                    <span className="sr-only">
+                      {' '}
+                      {item.taskNo || `#${item.taskId}`} ·{' '}
+                      {item.kitName || '普通成交行'} · {item.productName}
+                    </span>
                   </Button>
                   <OrderFieldError id={error ? choiceErrorId : undefined} className="mt-1">{error}</OrderFieldError>
                 </td>

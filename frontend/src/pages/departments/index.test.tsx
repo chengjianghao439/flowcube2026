@@ -105,7 +105,7 @@ test('expand control exposes state and search results show full paths', async ()
     { ...baseDepartment, id: 2, name: '华东采购', parentId: 1, managerId: null, managerName: null },
   ]
   await render()
-  const expand = document.querySelector('button[aria-label="收起子部门"]')
+  const expand = document.querySelector('button[aria-label="收起 采购部"]')
   expect(expand?.getAttribute('aria-expanded')).toBe('true')
   await click(expand)
   expect(document.querySelectorAll('tbody tr')).toHaveLength(1)
@@ -119,7 +119,7 @@ test('expand control exposes state and search results show full paths', async ()
   })
   await click([...dialog.querySelectorAll('button')].find(button => button.textContent === '查询') ?? null)
   expect(document.body.textContent).toContain('采购部 / 华东采购')
-  expect(document.querySelector('button[aria-label="搜索时子部门已展开"]')?.getAttribute('aria-expanded')).toBe('true')
+  expect(document.querySelector('button[aria-label="搜索结果已展开 采购部"]')?.getAttribute('aria-expanded')).toBe('true')
   expect(document.querySelector('tbody tr:first-child td:first-child')?.textContent?.match(/采购部/g)).toHaveLength(1)
 })
 

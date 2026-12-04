@@ -5,7 +5,8 @@ import { qty as formatQty } from '@/lib/format'
  * 两步：扫在途库存条码 → 扫目标库位 → POST /transfer/:id/scan-in（容器落库位、翻在库）。
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ArrowDownToLine, CircleAlert, CircleCheck, Hourglass } from 'lucide-react'
+import { ArrowDownToLine, CircleAlert, CircleCheck, Hourglass, MapPin } from 'lucide-react'
+import { roundQuantity } from '@/lib/qtyStep'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { parseBarcode } from '@/utils/barcode'
@@ -16,6 +17,7 @@ import PdaBottomBar from '@/components/pda/PdaBottomBar'
 import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaCard from '@/components/pda/PdaCard'
 import PdaFlash from '@/components/pda/PdaFlash'
+import PdaFlowSteps from '@/components/pda/PdaFlowSteps'
 import PdaEmptyState, { PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
@@ -25,6 +27,11 @@ import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
 import { captureInboundEditOwner, inboundEditConfig, inboundEditOwnerCurrent } from '@/hooks/useInboundTaskEditRecovery'
 
 interface ScanInIntent { transferId: number; containerBarcode: string; locationId: number; lookupId: number }
+
+const TRANSFER_IN_STEPS = [
+  { id: 'container', label: '扫在途条码' },
+  { id: 'location', label: '扫目标库位' },
+] as const
 
 export default function PdaTransferInPage() {
   const navigate = useNavigate()
@@ -210,40 +217,72 @@ export default function PdaTransferInPage() {
         }
       />
       <PdaFlash flash={flash} />
+      <PdaFlowSteps steps={TRANSFER_IN_STEPS} currentId={currentContainer ? 'location' : 'container'} />
 
       <div className="flex-1 overflow-y-auto">
         <div className="max-w-md mx-auto px-4 py-4 space-y-3">
           {isError && <PdaQueryError onRetry={() => { void refetch() }} />}
           {recoveryNotice}
 
-          <div className={`rounded-xl border px-3 py-2 text-sm ${currentContainer ? 'border-primary/40 bg-primary/5 text-primary' : 'border-border bg-card text-muted-foreground'}`}>
-            {currentContainer ? `已扫条码 ${currentContainer}，请扫目标库位` : '第一步：扫描在途库存条码'}
-            {currentContainer && (
-              <button
-                type="button"
-                disabled={submitMut.isPending || scanAction.submitBlocked}
-                className="ml-2 inline-flex min-h-11 items-center rounded-md px-2 underline disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                onClick={resetContainer}
-              >
-                重扫
-              </button>
+          <div className={`rounded-2xl border px-4 py-3 ${currentContainer ? 'border-primary/40 bg-primary/5' : 'border-border bg-card'}`}>
+            {currentContainer ? (
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex items-center gap-1.5 text-xs font-medium text-primary">
+                    <MapPin className="h-3.5 w-3.5 shrink-0" />
+                    <span>已扫在途条码 · 请扫目标库位</span>
+                  </div>
+                  <p className="font-mono text-2xl font-black leading-tight text-primary [overflow-wrap:anywhere]">
+                    {currentContainer}
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    目标仓库：<span className="font-medium text-foreground">{order.toWarehouseName}</span>（扫本仓库位标签或库位码）
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={submitMut.isPending || scanAction.submitBlocked}
+                  className="inline-flex min-h-11 shrink-0 items-center rounded-xl border border-primary/30 bg-background px-3 text-xs font-medium text-primary disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  onClick={resetContainer}
+                >重扫</button>
+              </div>
+            ) : (
+              <div className="space-y-1">
+                <p className="text-sm font-medium text-foreground">第一步：扫描在途库存条码</p>
+                <p className="text-xs text-muted-foreground">
+                  扫完在途条码后，再扫 <span className="font-medium text-foreground">{order.toWarehouseName}</span> 目标库位完成入库。
+                </p>
+              </div>
             )}
           </div>
 
-          {(order.items ?? []).map(item => (
-            <PdaCard key={item.id}>
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <PdaProductIdentity code={item.productCode} name={item.productName} view="detail" />
+          {(order.items ?? []).map(item => {
+            const deducted = item.deductedQty ?? 0
+            const received = item.receivedQty ?? 0
+            const remainingIn = Math.max(0, roundQuantity(deducted - received))
+            const itemDone = deducted > 0 && remainingIn <= 0
+            return (
+              <PdaCard key={item.id} done={itemDone}>
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <PdaProductIdentity code={item.productCode} name={item.productName} view="detail" />
+                    <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs tabular-nums text-muted-foreground">
+                      <span>计划 {formatQty(item.quantity)}</span>
+                      <span>已出库 {formatQty(deducted)}</span>
+                      <span className="font-medium text-success-ink">已入库 {formatQty(received)}</span>
+                    </div>
+                  </div>
+                  <div className={`shrink-0 rounded-xl px-2.5 py-1 text-right tabular-nums ${itemDone ? 'bg-success/10 text-success-ink' : 'bg-accent text-accent-foreground'}`}>
+                    <p className="text-xs font-medium opacity-80">{itemDone ? '已入库完' : '待入库'}</p>
+                    <p className="text-xl font-black leading-tight">
+                      {formatQty(remainingIn)}
+                      {item.unit ? <span className="ml-0.5 text-xs font-semibold">{item.unit}</span> : null}
+                    </p>
+                  </div>
                 </div>
-                <div className="text-right shrink-0 text-xs">
-                  <p className="text-muted-foreground">计划 {formatQty(item.quantity)}</p>
-                  <p className="text-muted-foreground">已出库 {formatQty(item.deductedQty ?? 0)}</p>
-                  <p className="font-semibold text-success-ink">已入库 {formatQty(item.receivedQty ?? 0)}</p>
-                </div>
-              </div>
-            </PdaCard>
-          ))}
+              </PdaCard>
+            )
+          })}
         </div>
       </div>
 

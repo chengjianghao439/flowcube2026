@@ -55,9 +55,9 @@ export default function WarehousesPage() {
         <SoftStatusLabel label={row.typeName} tone="info" />
       ),
     },
-    { key: 'manager', title: '负责人', width: 100, render: (v) => (v as string) || '-' },
-    { key: 'phone', title: '联系电话', width: 130, render: (v) => (v as string) || '-' },
-    { key: 'address', title: '地址', render: (v) => (v as string) || '-' },
+    { key: 'manager', title: '负责人', width: 100, render: (v) => (v as string) || <span className="text-muted-foreground">—</span> },
+    { key: 'phone', title: '联系电话', width: 130, render: (v) => (v as string) || <span className="text-muted-foreground">—</span> },
+    { key: 'address', title: '地址', render: (v) => (v as string) || <span className="text-muted-foreground">—</span> },
     {
       key: 'isActive', title: '状态', width: 80,
       render: (_, row) => (
@@ -97,7 +97,7 @@ export default function WarehousesPage() {
         const isEdit = !!editing
         return (
           <div className="space-y-4">
-            <div className={`grid gap-4 ${isEdit ? 'grid-cols-2' : 'grid-cols-1'}`}>
+            <div className={`grid grid-cols-1 gap-4 ${isEdit ? 'sm:grid-cols-2' : ''}`}>
               {isEdit && (
                 <div className="space-y-2">
                   <Label htmlFor="warehouse-code">仓库编码</Label>
@@ -119,14 +119,14 @@ export default function WarehousesPage() {
                     <input type="radio" name="type" value={t.value}
                       checked={form.type === t.value}
                       onChange={() => set('type', t.value)}
-                      className="accent-primary" />
+                      className="size-4 cursor-pointer accent-primary" />
                     <span className="text-sm">{t.label}</span>
                   </label>
                 ))}
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div className="space-y-2">
                 <Label htmlFor="warehouse-manager">负责人</Label>
                 <Input id="warehouse-manager" value={form.manager} onChange={(e: React.ChangeEvent<HTMLInputElement>) => set('manager', e.target.value)}
@@ -134,7 +134,7 @@ export default function WarehousesPage() {
               </div>
               <div className="space-y-2">
                 <Label htmlFor="warehouse-phone">联系电话</Label>
-                <Input id="warehouse-phone" value={form.phone} onChange={(e: React.ChangeEvent<HTMLInputElement>) => set('phone', e.target.value)}
+                <Input id="warehouse-phone" inputMode="tel" value={form.phone} onChange={(e: React.ChangeEvent<HTMLInputElement>) => set('phone', e.target.value)}
                   placeholder="联系电话" />
               </div>
             </div>
@@ -155,7 +155,7 @@ export default function WarehousesPage() {
               <div className="flex items-center gap-2">
                 <input type="checkbox" id="wh-active" checked={form.isActive}
                   onChange={(e: React.ChangeEvent<HTMLInputElement>) => set('isActive', e.target.checked)}
-                  className="accent-primary" />
+                  className="size-4 cursor-pointer accent-primary" />
                 <Label htmlFor="wh-active" className="cursor-pointer">启用仓库</Label>
               </div>
             )}

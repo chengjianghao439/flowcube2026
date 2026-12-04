@@ -60,7 +60,7 @@ export function OrderFulfillmentPanel({ type, id }: {
     onError: (error: Error) => toast.error(error.message),
   })
   if (query.isPending) return <p role="status" className="p-4 text-sm text-muted-foreground">正在加载订单进度和待处理问题…</p>
-  if (query.isError) return <div role="alert" className="p-4 text-sm"><p>{query.error.message}</p><p className="mt-1 text-muted-foreground">已填写的进展和日期保留；重新读取后继续。</p><Button variant="outline" onClick={() => query.refetch()}>重新加载订单进度</Button></div>
+  if (query.isError) return <div role="alert" className="p-4 text-sm"><p className="text-destructive-ink">{query.error.message}</p><p className="mt-1 text-muted-foreground">已填写的进展和日期保留；重新读取后继续。</p><Button className="mt-3" variant="outline" onClick={() => query.refetch()}>重新加载订单进度</Button></div>
   const data = query.data
   const head = data.commitments.find(c => c.itemId === 0)
   const issues = data.issues.filter(i => showResolved || i.status !== 'resolved')
@@ -97,8 +97,8 @@ export function OrderFulfillmentPanel({ type, id }: {
         <div className="flex gap-2"><Button type="submit" disabled={mutation.isPending}>保存</Button><Button variant="ghost" type="button" onClick={() => setDateEditor(false)}>取消</Button></div>
       </form>}
       <div className="mt-4"><p className="mb-2 text-sm font-medium">正在等待这批采购的销售订单</p>
-        {data.impacts.length ? <DataTable columns={[
-          { key: 'orderNo', title: '销售单号', render: (_, r) => <a className="text-primary underline" href={`#/sale/${r.saleId}`}>{r.orderNo}</a> },
+        {data.impacts.length ? <DataTable isFetching={query.isFetching} columns={[
+          { key: 'orderNo', title: '销售单号', render: (_, r) => <a className="rounded-sm text-primary underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" href={`#/sale/${r.saleId}`}>{r.orderNo}</a> },
           { key: 'productCode', title: '商品编码' }, { key: 'productName', title: '商品名称' }, { key: 'quantity', title: '等待到货数量' }, { key: 'unit', title: '单位' },
         ]} data={data.impacts.map((r, i) => ({ ...r, id: i }))} rowKey="id" /> : <p className="text-sm text-muted-foreground">当前没有你可查看的销售订单关联这批采购。</p>}
       </div>
@@ -117,7 +117,7 @@ export function OrderFulfillmentPanel({ type, id }: {
             ? <Button size="sm" variant="outline" disabled={query.isFetching || query.isPaused} onClick={() => void locateIssue(issue)}>{action.label}</Button>
             : action.path && (query.isFetching || query.isPaused
               ? <span role="status" className="text-muted-foreground">{action.label}：{query.isPaused ? '网络已暂停，等待恢复后重新读取事项。' : '正在重新读取事项，稍后再交接。'}</span>
-              : <a className="text-primary underline" href={`#${action.path}`}>{action.label}</a>)}
+              : <a className="rounded-sm text-primary underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" href={`#${action.path}`}>{action.label}</a>)}
             {action.note && <p className="mt-1 text-xs text-muted-foreground">{action.note}</p>}</div>
         })()}{data.canManage && <>{!issue.owner_id && issue.status !== 'resolved' && <Button size="sm" variant="outline" disabled={mutation.isPending} onClick={() => mutation.mutate({ action: 'issue', issueId: issue.id, version: issue.version, operation: 'claim' })}>认领</Button>}<Button size="sm" variant="outline" onClick={() => openIssue(issue)}>{issue.status === 'resolved' ? '重新跟进' : '处理'}</Button></>}</div>
       </div>)}</div>

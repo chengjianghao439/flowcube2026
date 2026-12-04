@@ -39,7 +39,7 @@ function FlowBar({ items }: { items: FlowBottleneck[] }) {
         <div key={item.status} className="flex items-center gap-3">
           <p className="w-16 shrink-0 text-helper">{item.label}</p>
           <ReportMeter value={item.count} max={max} label={item.label} valueText={`${item.count} 个任务`} color={FLOW_COLOR[item.status]} />
-          <p className="w-8 text-left text-sm font-bold text-foreground">{item.count}</p>
+          <p className="w-10 text-right text-sm font-bold tabular-nums text-foreground">{item.count}</p>
         </div>
       ))}
     </div>
@@ -84,7 +84,7 @@ export default function WarehouseOpsPage() {
   const undoCount = summary?.undoCount ?? 0
   const updatedTime = dataUpdatedAt
     ? formatDisplayDateTime(new Date(dataUpdatedAt))
-    : '--'
+    : '—'
 
   function openPath(path: string, title: string) {
     addTab({ key: path, title, path })
@@ -99,7 +99,7 @@ export default function WarehouseOpsPage() {
         description="查看仓库任务、扫码量与作业趋势。"
         actions={(
           <div className="flex flex-wrap gap-2">
-            <span className="desktop-page-meta">实时数据 · 每分钟自动刷新 · 更新于 {updatedTime}</span>
+            <span className="desktop-page-meta tabular-nums">实时数据 · 每分钟自动刷新 · 更新于 {updatedTime}</span>
             <Button variant="outline" onClick={() => openPath('/reports/wave-performance', '批次效率')}>
               查看批次效率
             </Button>
@@ -123,19 +123,29 @@ export default function WarehouseOpsPage() {
         />
       )}
 
-      {isLoading && <div className="flex h-40 items-center justify-center"><div className="h-8 w-8 animate-spin rounded-full border-2 border-primary border-t-transparent" /></div>}
+      {isLoading && <div role="status" aria-label="加载中" className="flex h-40 items-center justify-center"><div className="h-8 w-8 motion-safe:animate-spin rounded-full border-2 border-primary border-t-transparent" /></div>}
 
       {data && (
-        <div role="status" className={unavailable || isError ? 'text-sm text-muted-foreground' : 'sr-only'}>
-          {isError ? '刷新失败，显示上次取得的数据。' : null}
-          {unavailable ? `暂不可用：${unavailable}。页面会自动刷新。` : null}
+        <div
+          role={isError ? 'alert' : 'status'}
+          className={isError ? 'flex flex-wrap items-center justify-between gap-2 rounded-md border border-warning/30 bg-warning/5 px-3 py-2 text-sm text-warning-ink' : unavailable ? 'text-sm text-muted-foreground' : 'sr-only'}
+        >
+          <span>
+            {isError ? '刷新失败，显示上次取得的数据。' : null}
+            {unavailable ? `暂不可用：${unavailable}。页面会自动刷新。` : null}
+          </span>
+          {isError && (
+            <Button size="sm" variant="outline" disabled={isFetching} onClick={() => void refetch()}>
+              {isFetching ? '重试中…' : '重试'}
+            </Button>
+          )}
         </div>
       )}
 
       {!isLoading && data && (<>
 
         {/* 今日核心指标 */}
-        <div className="fc-ops-metrics grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
+        <div className="fc-ops-metrics grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-6">
           <StatTile icon={Truck} label="今日出库单数" value={summary?.shippedToday ?? '暂不可用'} hint="已完成出库" tone="success" />
           <StatTile icon={Layers} label="拣货中任务" value={summary?.pickingNow ?? '暂不可用'} hint="进行中" />
           <StatTile icon={PackageOpen} label="今日入库单数" value={summary?.inboundToday ?? '暂不可用'} hint="已全部上架完成" />
@@ -180,15 +190,15 @@ export default function WarehouseOpsPage() {
             {data.operators ? <div className="space-y-3">
               {data.operators.map((op: OpsOperator) => (
                 <div key={op.operatorId} className="flex items-center gap-3">
-                  <div className="h-8 w-8 rounded-[8px] bg-primary/10 flex items-center justify-center text-sm font-bold text-primary shrink-0">
+                  <div className="h-8 w-8 rounded-[8px] bg-accent flex items-center justify-center text-sm font-bold text-accent-foreground shrink-0">
                     {op.operatorName.slice(0, 1)}
                   </div>
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center justify-between">
                       <p className="text-sm font-medium text-foreground min-w-0 whitespace-normal [overflow-wrap:anywhere]">{op.operatorName}</p>
-                      <p className="text-helper shrink-0">{op.pickQty} 件</p>
+                      <p className="text-helper shrink-0 tabular-nums">{op.pickQty} 件</p>
                     </div>
-                    <div className="flex items-center gap-2 mt-0.5">
+                    <div className="flex items-center gap-2 mt-0.5 tabular-nums">
                       <span className="text-xs text-muted-foreground">扫码 {op.scanCount}</span>
                       {op.errorCount != null && op.errorCount > 0 && (
                         <span className="text-xs text-destructive-ink">错误 {op.errorCount}（{op.errorRate}）</span>
@@ -217,7 +227,7 @@ export default function WarehouseOpsPage() {
                   <AlertTriangle className="size-4 text-destructive-ink shrink-0 mt-0.5" />
                   <div className="min-w-0">
                     <p className="text-xs font-medium text-destructive-ink min-w-0 whitespace-normal [overflow-wrap:anywhere]">{e.reason}</p>
-                    <p className="text-xs text-destructive-ink">{e.operatorName} · {e.barcode} · {formatDisplayDateTime(e.createdAt)}</p>
+                    <p className="text-xs tabular-nums text-destructive-ink">{e.operatorName} · {e.barcode} · {formatDisplayDateTime(e.createdAt)}</p>
                   </div>
                 </div>
               ))}

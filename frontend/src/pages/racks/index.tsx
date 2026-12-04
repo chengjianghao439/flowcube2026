@@ -16,6 +16,7 @@ import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { activeTone } from '@/lib/statusTone'
 import { getRacksApi, createRackApi, updateRackApi, deleteRackApi, printRackLabelApi, scanRackHintApi } from '@/api/racks'
 import { getWarehousesActiveApi } from '@/api/warehouses'
+import { WarehouseSelect } from '@/components/shared/WarehouseSelect'
 import TableActionsMenu from '@/components/shared/TableActionsMenu'
 import type { TableColumn } from '@/types'
 import type { Rack } from '@/types/racks'
@@ -209,21 +210,15 @@ export default function RacksPage() {
                 {isEdit ? (
                   <Input id="rack-warehouse" value={editing?.warehouseName ?? ''} disabled className="bg-muted/50 text-sm" />
                 ) : (
-                  <Select
+                  <WarehouseSelect
+                    id="rack-warehouse"
                     disabled={locked}
-                    value={form.warehouseId ? String(form.warehouseId) : '__none__'}
-                    onValueChange={v => !locked && setForm(f => ({ ...f, warehouseId: v === '__none__' ? 0 : +v }))}
-                  >
-                    <SelectTrigger id="rack-warehouse" className="h-9 w-full">
-                      <SelectValue placeholder="请选择仓库" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="__none__">请选择仓库</SelectItem>
-                      {whData?.map(w => (
-                        <SelectItem key={w.id} value={String(w.id)}>{w.name}</SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+                    showReadStatus
+                    placeholder="请选择仓库"
+                    className="h-9 w-full"
+                    value={form.warehouseId || null}
+                    onChange={id => !locked && setForm(f => ({ ...f, warehouseId: id ?? 0 }))}
+                  />
                 )}
               </div>
 
@@ -272,7 +267,7 @@ export default function RacksPage() {
                 </div>
               )}
 
-              <div className="grid grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div className="space-y-2">
                   <Label htmlFor="rack-zone">库区</Label>
                   <Input id="rack-zone"
@@ -303,7 +298,7 @@ export default function RacksPage() {
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div className="space-y-2">
                   <Label htmlFor="rack-maxLevels">最大层数</Label>
                   <Input id="rack-maxLevels"

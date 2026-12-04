@@ -47,16 +47,20 @@ export default function PdaNetworkBar() {
       }
     }
     return (
-      <div role="alert" className="w-full bg-destructive/10 px-4 py-2 backdrop-blur flex items-center justify-between gap-2 text-destructive-ink text-xs font-semibold">
+      <div
+        role="alert"
+        style={{ paddingTop: 'calc(0.5rem + var(--pda-padding-top, 0px))' }}
+        className="w-full border-b border-destructive/30 bg-card [background-image:linear-gradient(hsl(var(--destructive)/0.14),hsl(var(--destructive)/0.14))] px-4 pb-2 flex items-center justify-between gap-2 text-destructive-ink text-xs font-semibold"
+      >
         <span className="flex items-center gap-2 min-w-0">
-          <span className="h-2 w-2 rounded-full bg-destructive-ink motion-safe:animate-pulse shrink-0" />
+          <span aria-hidden="true" className="h-2 w-2 rounded-full bg-destructive-ink motion-safe:animate-pulse shrink-0" />
           <span>网络中断，作业已暂停。恢复网络后再提交。</span>
         </span>
         <button
           type="button"
           onClick={() => void handleRecheck()}
           disabled={rechecking}
-          className="shrink-0 rounded-md border border-destructive-ink/30 bg-background/80 px-2 py-0.5 text-[11px] font-medium text-destructive-ink disabled:opacity-50"
+          className="shrink-0 rounded-md border border-destructive-ink/30 bg-background/80 px-2 py-0.5 text-[11px] font-medium text-destructive-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
         >
           {rechecking ? '检测中…' : '重试连接'}
         </button>
@@ -68,15 +72,17 @@ export default function PdaNetworkBar() {
     return (
       <button
         type="button"
-        role="status"
         onClick={() => navigate('/pda/pending-requests')}
-        className="w-full bg-warning/10 px-4 py-2.5 backdrop-blur flex items-center justify-between gap-2 text-left text-warning-ink text-xs font-semibold motion-safe:active:opacity-80"
+        style={{ paddingTop: 'calc(0.5rem + var(--pda-padding-top, 0px))' }}
+        className="min-h-11 w-full border-b border-warning/35 bg-card [background-image:linear-gradient(hsl(var(--warning)/0.15),hsl(var(--warning)/0.15))] px-4 pb-2 flex items-center justify-between gap-2 text-left text-warning-ink text-xs font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-safe:active:opacity-80"
       >
         <span className="flex items-center gap-2 min-w-0">
-          <span className="h-3 w-3 rounded-full border-2 border-warning-ink border-t-transparent motion-safe:animate-spin shrink-0" />
-          <span className="break-words">有 {totalPending} 个操作待确认，点击查看并核对</span>
+          <span aria-hidden="true" className="h-3 w-3 rounded-full border-2 border-warning-ink border-t-transparent motion-safe:animate-spin shrink-0" />
+          <span role="status" className="break-words">
+            有 <span className="tabular-nums">{totalPending}</span> 个操作待确认，点击查看并核对
+          </span>
         </span>
-        <ChevronRight className="h-4 w-4 shrink-0" />
+        <ChevronRight aria-hidden="true" className="h-4 w-4 shrink-0" />
       </button>
     )
   }

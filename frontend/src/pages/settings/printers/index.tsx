@@ -16,6 +16,7 @@ import { PERMISSIONS } from '@/lib/permission-codes'
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -84,15 +85,11 @@ interface BindDialogProps {
 
 function BindDialog({ printer, bindings, onToggleBind, busy, onClose }: BindDialogProps) {
   return (
-    <Dialog open onOpenChange={open => { if (!open) onClose() }}>
+    <Dialog open onOpenChange={open => { if (!open && !busy) onClose() }}>
       <DialogContent className="fc-form-dialog sm:max-w-2xl">
-        <DialogHeader description={<>{<>
-          {printer.name} <span className="text-doc-code">({printer.code})</span>
-        </>} {<>
-          与添加打印机时的「设备类型」不同：此处指定各业务场景使用的打印机。已绑定本项时再次点击可解除绑定。
-        </>}</>}><DialogTitle>绑定业务用途</DialogTitle></DialogHeader>
+        <DialogHeader description={<>{printer.name} <span className="text-doc-code">({printer.code})</span> 与添加打印机时的「设备类型」不同：此处指定各业务场景使用的打印机。已绑定本项时再次点击可解除绑定。</>}><DialogTitle>绑定业务用途</DialogTitle></DialogHeader>
         <div className="fc-form-dialog-body space-y-4">
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             {BIND_TYPES.map(t => {
               const isBound = bindings[t.key]?.printer_code === printer.code
               const currentCode = bindings[t.key]?.printer_code
@@ -104,8 +101,8 @@ function BindDialog({ printer, bindings, onToggleBind, busy, onClose }: BindDial
                   aria-pressed={isBound}
                   onClick={() => onToggleBind(t.key, printer)}
                   className={[
-                    'w-full rounded-lg border px-4 py-3 text-left text-sm transition-colors disabled:opacity-60',
-                    isBound ? 'border-primary/40 bg-primary/10 text-primary' : 'border-border hover:bg-muted/40',
+                    'w-full rounded-lg border px-4 py-3 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60',
+                    isBound ? 'border-primary/40 bg-accent text-accent-foreground' : 'border-border hover:bg-muted/40',
                   ].join(' ')}
                 >
                   <div className="font-medium">{t.label}</div>
@@ -294,7 +291,7 @@ export default function PrintersPage() {
   }
 
   function getDeviceName(p: Printer): string {
-    return p.clientAliasName || p.clientHostname || p.clientId || '-'
+    return p.clientAliasName || p.clientHostname || p.clientId || '—'
   }
 
   function saveAlias(p: Printer) {
@@ -386,7 +383,8 @@ export default function PrintersPage() {
         <SoftStatusLabel
           label={p.status === 1 ? '在线' : '离线'}
           tone={activeTone(p.status === 1)}
-          onClick={canManagePrinters ? () => { if (managePermissionRef.current) toggleStatus.mutate(p) } : undefined}
+          title={canManagePrinters ? '点击切换在线/离线状态' : undefined}
+          onClick={canManagePrinters && !toggleStatus.isPending ? () => { if (managePermissionRef.current && !toggleStatus.isPending) toggleStatus.mutate(p) } : undefined}
         />
       ),
     },
@@ -414,11 +412,11 @@ export default function PrintersPage() {
               onChange={e => setAliasDraft(s => ({ ...s, [p.clientId!]: e.target.value }))}
             />
             <Button size="sm" variant="outline" onClick={() => saveAlias(p)} disabled={aliasMutation.isPending}>
-              保存
+              {aliasMutation.isPending && aliasMutation.variables?.clientId === p.clientId ? '保存中…' : '保存'}
             </Button>
           </div>}
         </div>
-      ) : '-',
+      ) : <span className="text-muted-foreground">—</span>,
     },
     {
       key: 'bindings', title: '绑定', width: 160,
@@ -441,13 +439,13 @@ export default function PrintersPage() {
 
       {canUseSystemPrinters ? (
         <div className="rounded-lg border border-border bg-card p-4">
-          <h3 className="text-card-title">本机标签打印机</h3>
+          <h2 className="text-card-title">本机标签打印机</h2>
           {canManagePrinters && <div className="mt-3 flex items-center gap-3">
             <Select value={warehouseId} onValueChange={setWarehouseId}>
-              <SelectTrigger className="w-48"><SelectValue placeholder="本机所属仓库" /></SelectTrigger>
+              <SelectTrigger aria-label="本机所属仓库" className="w-48"><SelectValue placeholder="本机所属仓库" /></SelectTrigger>
               <SelectContent>{registrationWarehouses?.map(w => <SelectItem key={w.id} value={String(w.id)}>{w.name}</SelectItem>)}</SelectContent>
             </Select>
-            <Button variant="outline" disabled={registering || !warehouseReady} onClick={() => { void registerThisDesktop() }}>重新注册本机</Button>
+            <Button variant="outline" disabled={registering || !warehouseReady} onClick={() => { void registerThisDesktop() }}>{registering ? '注册中…' : '重新注册本机'}</Button>
           </div>}
           {warehouseQuery.isError && <QueryErrorState error={warehouseQuery.error} onRetry={warehouseQuery.refetch} title="可注册仓库加载失败" />}
           <p className="mt-2 text-helper">重新注册会撤销本机旧凭据；请将已有本机打印机逐台点击「关联本机」。已领取任务需先人工核对原打印结果。</p>
@@ -457,22 +455,19 @@ export default function PrintersPage() {
         </div>
       ) : null}
 
-      <Dialog open={showAddDialog && canManagePrinters} onOpenChange={setShowAddDialog}>
+      <Dialog open={showAddDialog && canManagePrinters} onOpenChange={open => { if (!open && addPrinter.isPending) return; setShowAddDialog(open) }}>
         <DialogContent className="fc-form-dialog sm:max-w-2xl">
-          <DialogHeader description={<>{<>
-              仅可选择当前操作系统中已安装的打印机（与「设置 → 打印机」列表一致）。浏览器中无法枚举本机设备，请使用桌面客户端。
-            </>}</>}>
+          <DialogHeader description="仅可选择当前操作系统中已安装的打印机（与「设置 → 打印机」列表一致）。浏览器中无法枚举本机设备，请使用桌面客户端。">
             <DialogTitle>从本机添加打印机</DialogTitle>
-
           </DialogHeader>
           <div className="fc-form-dialog-body space-y-4">
             <div className="space-y-4">
-              {listLoading && <p className="text-muted-body">正在加载本机打印机…</p>}
-              {listError && <p className="text-sm text-destructive-ink">{listError}</p>}
+              {listLoading && <p role="status" className="text-muted-body">正在加载本机打印机…</p>}
+              {listError && <p role="alert" className="text-sm text-destructive-ink">{listError}</p>}
               {!listLoading && !listError && systemList.length > 0 && (
                 <>
                   <div>
-                    <label htmlFor="system-printer-name" className="text-label mb-1 block">本机打印机 <span className="text-destructive-ink">*</span></label>
+                    <Label htmlFor="system-printer-name" className="text-label mb-1 block">本机打印机 <span className="text-destructive-ink">*</span></Label>
                     <Select value={selectedName} onValueChange={setSelectedName}>
                       <SelectTrigger id="system-printer-name">
                         <SelectValue placeholder="请选择" />
@@ -489,7 +484,7 @@ export default function PrintersPage() {
                     </Select>
                   </div>
                   <div>
-                    <label htmlFor="system-printer-type" className="text-label mb-1 block">设备类型 <span className="text-destructive-ink">*</span></label>
+                    <Label htmlFor="system-printer-type" className="text-label mb-1 block">设备类型 <span className="text-destructive-ink">*</span></Label>
                     <Select value={String(addType)} onValueChange={v => setAddType(+v as 1 | 2 | 3)}>
                       <SelectTrigger id="system-printer-type">
                         <SelectValue />
@@ -515,9 +510,9 @@ export default function PrintersPage() {
             </div>
           </div>
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setShowAddDialog(false)}>取消</Button>
+            <Button type="button" variant="outline" disabled={addPrinter.isPending} onClick={() => setShowAddDialog(false)}>取消</Button>
             <Button type="button" variant="outline" onClick={() => void loadSystemPrinters()} disabled={listLoading}>
-              刷新列表
+              {listLoading ? '刷新中…' : '刷新列表'}
             </Button>
             <Button
               type="button"
@@ -536,7 +531,7 @@ export default function PrintersPage() {
       </Dialog>
 
       {bindingQuery.isError && <QueryErrorState error={bindingQuery.error} onRetry={bindingQuery.refetch} title="打印用途绑定加载失败" />}
-      {printerQuery.isError ? <QueryErrorState error={printerQuery.error} onRetry={printerQuery.refetch} title="打印机列表加载失败" /> : <DataTable fluid columnStorageKey="settings-printers" scrollLabel="打印机表格" virtualized columns={cols} data={printers} loading={isLoading} rowKey="id" emptyText="暂无打印机" />}
+      {printerQuery.isError ? <QueryErrorState error={printerQuery.error} onRetry={printerQuery.refetch} title="打印机列表加载失败" /> : <DataTable fluid columnStorageKey="settings-printers" scrollLabel="打印机表格" virtualized columns={cols} data={printers} loading={isLoading} isFetching={printerQuery.isFetching} rowKey="id" emptyText="暂无打印机" />}
       {isSuccess && <ListSummary total={printers.length} unit="台" />}
 
       {bindTarget && canManagePrinters && bindingQuery.isSuccess && (

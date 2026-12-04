@@ -79,7 +79,7 @@ export default function PdaDevicesPage() {
     setResetTarget(null)
   }, [canManage])
 
-  const { data, isLoading, isError, error, refetch } = useQuery({
+  const { data, isLoading, isFetching, isError, error, refetch } = useQuery({
     queryKey: ['pda-devices', keyword],
     queryFn: () => listPdaDevicesApi({ page: 1, pageSize: 20, keyword }),
   })
@@ -145,17 +145,17 @@ export default function PdaDevicesPage() {
     },
     {
       key: 'activeSessions', title: '在线登录', width: 10,
-      render: v => Number(v) > 0 ? <span className="text-success-ink">{v as number}</span> : <span className="text-muted-foreground">0</span>,
+      render: v => Number(v) > 0 ? <span className="tabular-nums text-success-ink">{v as number}</span> : <span className="tabular-nums text-muted-foreground">0</span>,
     },
-    { key: 'lastSeenAt', title: '最后在线', width: 14, render: v => v ? formatDisplayDateTime(v as string) : '从未连接' },
+    { key: 'lastSeenAt', title: '最后在线', width: 14, render: v => <span className="tabular-nums">{v ? formatDisplayDateTime(v as string) : '从未连接'}</span> },
   ]
   if (canManage) {
     columns.push({
       key: 'id', title: '操作', width: 20,
       render: (_, row) => {
         const items: TableActionItem[] = [
-          { label: row.status === 'active' ? '停用' : '启用', onClick: () => statusMut.mutate({ id: row.id, status: row.status === 'active' ? 'disabled' : 'active' }) },
-          { label: '重置密钥', destructive: true, separatorBefore: true, onClick: () => setResetTarget(row) },
+          { label: row.status === 'active' ? '停用' : '启用', disabled: statusMut.isPending, onClick: () => statusMut.mutate({ id: row.id, status: row.status === 'active' ? 'disabled' : 'active' }) },
+          { label: '重置密钥', destructive: true, separatorBefore: true, afterMenuClose: true, onClick: () => setResetTarget(row) },
         ]
         return <TableActionsMenu primaryLabel="编辑" primaryVariant="outline" onPrimaryClick={() => setEditing(row)} items={items} />
       },
@@ -181,6 +181,7 @@ export default function PdaDevicesPage() {
           columns={columns}
           data={data?.list ?? []}
           loading={isLoading}
+          isFetching={isFetching}
           rowKey="id"
           fluid
           virtualized
@@ -194,13 +195,10 @@ export default function PdaDevicesPage() {
       )}
 
       {/* 登记新设备 */}
-      <Dialog open={canManage && createOpen} onOpenChange={setCreateOpen}>
+      <Dialog open={canManage && createOpen} onOpenChange={open => { if (!open && createMut.isPending) return; setCreateOpen(open) }}>
         <DialogContent className="fc-form-dialog sm:max-w-2xl">
-          <DialogHeader description={<>{<>
-              登记后会生成设备码与密钥，密钥只显示一次，请立刻拿 PDA 扫码绑定。
-            </>}</>}>
+          <DialogHeader description="登记后会生成设备码与密钥，密钥只显示一次，请立刻拿 PDA 扫码绑定。">
             <DialogTitle>登记新 PDA 设备</DialogTitle>
-
           </DialogHeader>
           <div className="fc-form-dialog-body space-y-3">
             <div>
@@ -230,7 +228,7 @@ export default function PdaDevicesPage() {
             </div>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setCreateOpen(false)}>取消</Button>
+            <Button variant="outline" disabled={createMut.isPending} onClick={() => setCreateOpen(false)}>取消</Button>
             <Button
               disabled={!form.deviceName.trim() || createMut.isPending}
               onClick={() => createMut.mutate()}
@@ -244,11 +242,8 @@ export default function PdaDevicesPage() {
       {/* 密钥与绑定二维码：仅此一次 */}
       <Dialog open={canManage && !!secretView} onOpenChange={open => { if (!open) setSecretView(null) }}>
         <DialogContent className="fc-form-dialog sm:max-w-2xl">
-          <DialogHeader description={<>{<>
-              密钥仅显示一次，关闭后不可再查看；如遗失，需重置密钥后重新绑定。
-            </>}</>}>
+          <DialogHeader description="密钥仅显示一次，关闭后不可再查看；如遗失，需重置密钥后重新绑定。">
             <DialogTitle>用 PDA 扫这个码完成绑定</DialogTitle>
-
           </DialogHeader>
           <div className="fc-form-dialog-body space-y-4">
             {secretView && (
@@ -271,7 +266,7 @@ export default function PdaDevicesPage() {
                   </div>
                 </div>
                 {typeof secretView.revokedSessions === 'number' && secretView.revokedSessions > 0 && (
-                  <p className="text-xs text-destructive-ink">
+                  <p role="status" className="text-xs text-destructive-ink">
                     已退出该设备原有的 {secretView.revokedSessions} 个登录，这台机器需要重新绑定才能继续作业。
                   </p>
                 )}
@@ -285,17 +280,15 @@ export default function PdaDevicesPage() {
       </Dialog>
 
       {/* 编辑 */}
-      <Dialog open={canManage && !!editing} onOpenChange={open => { if (!open) setEditing(null) }}>
+      <Dialog open={canManage && !!editing} onOpenChange={open => { if (!open && !updateMut.isPending) setEditing(null) }}>
         <DialogContent className="fc-form-dialog sm:max-w-2xl">
           <DialogHeader description={<>{editing && (<>
-                正在编辑：<span className="font-medium text-foreground">{editing.deviceName || editing.deviceCode}</span>
-              </>)} {<>{<>改绑仓库会让这台设备退出登录，需要重新登录。</>}</>}</>}>
+                正在编辑：<span className="font-medium text-foreground">{editing.deviceName || editing.deviceCode}</span>{' '}
+              </>)}改绑仓库会让这台设备退出登录，需要重新登录。</>}>
             <DialogTitle className="flex flex-wrap items-center gap-2">
               编辑设备
               <EditModeBadge />
             </DialogTitle>
-
-
           </DialogHeader>
           {editing && (
             <div className="fc-form-dialog-body space-y-3">
@@ -327,7 +320,7 @@ export default function PdaDevicesPage() {
             </div>
           )}
           <DialogFooter>
-            <Button variant="outline" onClick={() => setEditing(null)}>取消</Button>
+            <Button variant="outline" disabled={updateMut.isPending} onClick={() => setEditing(null)}>取消</Button>
             <Button
               disabled={!editing?.deviceName?.trim() || updateMut.isPending}
               onClick={() => editing && updateMut.mutate({
@@ -336,7 +329,7 @@ export default function PdaDevicesPage() {
                 warehouseId: editing.warehouseId,
               })}
             >
-              保存修改
+              {updateMut.isPending ? '保存中…' : '保存修改'}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -347,8 +340,10 @@ export default function PdaDevicesPage() {
         title="重置设备密钥"
         description={`「${resetTarget?.deviceName ?? ''}」的旧密钥将立即作废，这台设备会退出登录、必须重新扫码绑定才能继续作业。确定要重置吗？`}
         confirmText="重置密钥"
+        variant="destructive"
+        loading={resetMut.isPending}
         onConfirm={() => { if (managePermission.current && resetTarget) resetMut.mutate(resetTarget.id) }}
-        onCancel={() => setResetTarget(null)}
+        onCancel={() => { if (!resetMut.isPending) setResetTarget(null) }}
       />
     </div>
   )

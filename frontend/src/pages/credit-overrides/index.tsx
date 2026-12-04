@@ -15,7 +15,7 @@ import { RecordIdentity } from '@/components/shared/RecordIdentity'
 import { useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { TabPathContext } from '@/components/layout/TabPathContext'
 import { useSearchParams } from 'react-router-dom'
-import { X } from 'lucide-react'
+import { QueryChips } from '@/components/shared/QueryChips'
 import PageHeader from '@/components/shared/PageHeader'
 import TableActionsMenu, { type TableActionItem } from '@/components/shared/TableActionsMenu'
 import DataTable from '@/components/shared/DataTable'
@@ -112,7 +112,7 @@ function CreateDialog({ open, onClose, source, onCreated }: { open: boolean; onC
         <div className="fc-form-dialog-body min-w-0 space-y-4">
           <form onSubmit={search} className="flex items-center gap-2">
             <Input aria-label="搜索销售单号或客户" placeholder="销售单号 / 客户名" value={kw} disabled={draft.locked} onChange={e => { searchSerial.current++; setKw(e.target.value) }} className="flex-1" />
-            <Button type="submit" size="sm" variant="outline" disabled={draft.locked}>搜索</Button>
+            <Button type="submit" variant="outline" disabled={draft.locked}>搜索</Button>
           </form>
           {sales.length > 0 && (
             <div className="max-h-48 overflow-auto rounded-md border">
@@ -129,7 +129,7 @@ function CreateDialog({ open, onClose, source, onCreated }: { open: boolean; onC
                   {sales.map(s => (
                     <tr key={s.id} className={`cursor-pointer border-t hover:bg-accent/50 ${picked === s.id ? 'bg-accent/60' : ''}`} onClick={() => { if (draft.canEdit()) setPicked(s.id) }}>
                       <td className="px-3 py-1.5">
-                        <input type="radio" aria-label={`选择 ${s.orderNo}`} checked={picked === s.id} disabled={draft.locked} onChange={() => setPicked(s.id)} className="accent-primary" />
+                        <input type="radio" name="credit-override-sale" aria-label={`选择 ${s.orderNo}`} checked={picked === s.id} disabled={draft.locked} onChange={() => setPicked(s.id)} className="size-4 cursor-pointer accent-primary" />
                       </td>
                       <td className="px-3 py-1.5 text-doc-code">{s.orderNo}</td>
                       <td className="px-3 py-1.5">{s.customerName}</td>
@@ -197,7 +197,7 @@ export default function CreditOverridesPage() {
   const [reapplySource, setReapplySource] = useState<CreditOverride | null>(null)
   const [manualDetailId, setManualDetailId] = useState<number | null>(null)
 
-  const { data, isLoading, isError, error, refetch } = useCreditOverrides({
+  const { data, isLoading, isFetching, isError, error, refetch } = useCreditOverrides({
     page: 1,
     pageSize: 20,
     status: status || undefined,
@@ -326,36 +326,33 @@ export default function CreditOverridesPage() {
         <div className="fc-filter-bar-filters" aria-label="已应用筛选">
           <AppliedDateRange label="创建日期" startDate={startDate} endDate={endDate}
             onClear={() => updateParams({ startDate: null, endDate: null })} />
-          {chips.map(c => (
-            <span key={c.key} className="fc-query-chip">
-              {c.label}
-              <button type="button" onClick={c.onRemove} className="text-muted-foreground/70 hover:text-foreground" aria-label={`移除「${c.label}」`}>
-                <X className="h-3 w-3" />
-              </button>
-            </span>
-          ))}
-          {(chips.length > 0 || status || startDate || endDate) && <Button size="sm" variant="ghost" onClick={clearAll}>清空</Button>}
+          <QueryChips
+            inline
+            chips={chips.map(c => ({ key: c.key, text: c.label, onClear: c.onRemove }))}
+            onClearAll={clearAll}
+            showClearAll={chips.length > 0 || Boolean(status || startDate || endDate)}
+          />
         </div>
       </div>
 
       {isError ? (
         <QueryErrorState error={error} onRetry={() => void refetch()} title="超额放行申请读取失败" />
       ) : (
-        <DataTable fluid virtualized scrollLabel="超额放行申请表格" columnStorageKey="credit-overrides:v1" columns={columns} data={list} loading={isLoading} rowKey="id" emptyText="暂无超额放行申请" />
+        <DataTable fluid virtualized scrollLabel="超额放行申请表格" columnStorageKey="credit-overrides:v1" columns={columns} data={list} loading={isLoading} isFetching={isFetching} rowKey="id" emptyText="暂无超额放行申请" />
       )}
       {!isError && !isLoading && data && <ListSummary total={total} />}
 
       <Dialog open={!!approveTarget} onOpenChange={open => {if (!open && !approving) setApproveTarget(null)}}>
-        <DialogContent className="fc-form-dialog max-w-lg"><DialogHeader description={<>{<>核对当前申请后审批；自行审批必须填写原因。</>}</>}><DialogTitle>{approveTarget?.isSelfApproval ? '自行审批' : '批准当前节点'}</DialogTitle></DialogHeader>
+        <DialogContent className="fc-form-dialog max-w-lg"><DialogHeader description="核对当前申请后审批；自行审批必须填写原因。"><DialogTitle>{approveTarget?.isSelfApproval ? '自行审批' : '批准当前节点'}</DialogTitle></DialogHeader>
           <div className="fc-form-dialog-body space-y-2">
-            <Label htmlFor="credit-approve-reason">审批原因</Label>
-            <Textarea id="credit-approve-reason" aria-label="审批原因" value={approveReason} onChange={e=>setApproveReason(e.target.value)} maxLength={500} className="min-h-24" />
-            <p className="text-right text-xs text-muted-foreground">{approveReason.length} / 500</p>
+            <Label htmlFor="credit-approve-reason">审批原因{approveTarget?.isSelfApproval && <> <span aria-hidden="true" className="text-destructive-ink">*</span></>}</Label>
+            <Textarea id="credit-approve-reason" aria-label="审批原因" value={approveReason} disabled={approving} onChange={e=>setApproveReason(e.target.value)} maxLength={500} className="min-h-24" />
+            <p className="text-right text-xs tabular-nums text-muted-foreground">{approveReason.length} / 500</p>
           </div>
-          <DialogFooter><Button variant="outline" disabled={approving} onClick={()=>setApproveTarget(null)}>取消</Button><Button disabled={approving || (approveTarget?.isSelfApproval && !approveReason.trim())} onClick={()=>{
+          <DialogFooter><Button variant="outline" disabled={approving} onClick={()=>setApproveTarget(null)}>取消</Button><Button loading={approving} disabled={approving || (approveTarget?.isSelfApproval && !approveReason.trim())} onClick={()=>{
             if (!approveTarget?.currentTaskId) return
             approve({id:approveTarget.id,expectedTaskId:approveTarget.currentTaskId,reason:approveReason},{onSuccess:()=>{setApproveTarget(null);toast.success('当前节点已批准')},onError:(e:Error)=>toast.error(e.message)})
-          }}>确认批准</Button></DialogFooter>
+          }}>{approving ? '提交中…' : '确认批准'}</Button></DialogFooter>
         </DialogContent>
       </Dialog>
       {manualDetail && <OrderActivityDialog type="credit" id={manualDetail.id} title={manualDetail.overrideNo} open hideTrigger
@@ -365,16 +362,16 @@ export default function CreditOverridesPage() {
         onOpenChange={open => { if (!open) handoff.close() }} fields={detailFields(handoff.data)} />}
       <Dialog open={!!rejectTarget} onOpenChange={open => { if (!open && !rejecting) setRejectTarget(null) }}>
         <DialogContent className="fc-form-dialog max-w-lg">
-          <DialogHeader description={<>{<>说明驳回原因，便于申请人调整销售安排。</>}</>}><DialogTitle>驳回超额放行申请</DialogTitle></DialogHeader>
+          <DialogHeader description="说明驳回原因，便于申请人调整销售安排。"><DialogTitle>驳回超额放行申请</DialogTitle></DialogHeader>
           <div className="fc-form-dialog-body space-y-4">
           <RecordIdentity title={rejectTarget?.overrideNo} detail={rejectTarget?.customerName} />
           <div className="space-y-2">
-            <Label htmlFor="credit-reject-reason">驳回原因</Label>
+            <Label htmlFor="credit-reject-reason">驳回原因 <span aria-hidden="true" className="text-destructive-ink">*</span></Label>
             <Textarea id="credit-reject-reason" autoFocus rows={4} maxLength={300} value={rejectReason} onChange={e => setRejectReason(e.target.value)} disabled={rejecting} placeholder="填写具体原因，最多 300 字" />
-            <p className="text-right text-xs text-muted-foreground">{rejectReason.length} / 300</p>
+            <p className="text-right text-xs tabular-nums text-muted-foreground">{rejectReason.length} / 300</p>
           </div>
           </div>
-          <DialogFooter><Button variant="outline" disabled={rejecting} onClick={() => setRejectTarget(null)}>取消</Button><Button variant="destructive" disabled={rejecting || !rejectReason.trim()} onClick={() => {
+          <DialogFooter><Button variant="outline" disabled={rejecting} onClick={() => setRejectTarget(null)}>取消</Button><Button variant="destructive" loading={rejecting} disabled={rejecting || !rejectReason.trim()} onClick={() => {
             if (!rejectTarget) return
             reject({ id: rejectTarget.id, expectedTaskId: rejectTarget.currentTaskId!, reason: rejectReason.trim() }, { onSuccess: () => { toast.success('已驳回'); setRejectTarget(null) }, onError: (e: Error) => toast.error(e.message) })
           }}>{rejecting ? '提交中…' : '确认驳回'}</Button></DialogFooter>

@@ -10,22 +10,44 @@ import { xiaomanDemos } from "./product-content";
 export default function LandingXiaomanPet({
   activeScene,
   onPickScene,
+  onGoDownload,
 }: {
   activeScene: number
   onPickScene: (index: number) => void
+  onGoDownload?: () => void
 }) {
   const [open, setOpen] = useState(false);
   const [hovered, setHovered] = useState(false);
   const panelRef = useRef<HTMLDivElement>(null);
+  const orbRef = useRef<HTMLButtonElement>(null);
+  const closeBtnRef = useRef<HTMLButtonElement>(null);
+  const restoreFocusRef = useRef(false);
+
+  function closePanel(restoreFocus = false) {
+    restoreFocusRef.current = restoreFocus;
+    setOpen(false);
+  }
+
+  useEffect(() => {
+    if (open) {
+      closeBtnRef.current?.focus();
+    } else if (restoreFocusRef.current) {
+      restoreFocusRef.current = false;
+      orbRef.current?.focus();
+    }
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
     function onKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape") setOpen(false);
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closePanel(true);
+      }
     }
     function onPointerDown(event: MouseEvent) {
       if (panelRef.current && !panelRef.current.contains(event.target as Node)) {
-        setOpen(false);
+        closePanel(false);
       }
     }
     document.addEventListener("keydown", onKeyDown);
@@ -54,10 +76,11 @@ export default function LandingXiaomanPet({
               </div>
             </div>
             <button
+              ref={closeBtnRef}
               type="button"
               className="lp-pet-close"
               aria-label="收起小满面板"
-              onClick={() => setOpen(false)}
+              onClick={() => closePanel(true)}
             >
               <X size={15} aria-hidden="true" />
             </button>
@@ -75,7 +98,7 @@ export default function LandingXiaomanPet({
                   }
                   onClick={() => {
                     onPickScene(index);
-                    setOpen(false);
+                    closePanel(false);
                   }}
                 >
                   <span>{item.tab}</span>
@@ -92,10 +115,18 @@ export default function LandingXiaomanPet({
             <a
               className="lp-btn lp-btn-outline lp-btn-sm"
               href="#download"
-              onClick={(e) => {
-                e.preventDefault();
-                setOpen(false);
-                document.getElementById("download")?.scrollIntoView({ behavior: "smooth" });
+              onClick={(event) => {
+                event.preventDefault();
+                closePanel(false);
+                if (onGoDownload) {
+                  onGoDownload();
+                } else {
+                  document.getElementById("download")?.scrollIntoView({
+                    behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
+                      ? "instant"
+                      : "smooth",
+                  });
+                }
               }}
             >
               <Download size={14} aria-hidden="true" />
@@ -106,6 +137,7 @@ export default function LandingXiaomanPet({
       )}
 
       <button
+        ref={orbRef}
         type="button"
         className={open || hovered ? "lp-pet-orb is-revealed" : "lp-pet-orb"}
         aria-label={open ? "收起小满体验球" : "展开小满贴边体验球"}

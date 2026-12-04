@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react'
+import { useId, useMemo, useRef, useState } from 'react'
 import {
   Check,
   Download,
@@ -23,6 +23,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet'
 import { Textarea } from '@/components/ui/textarea'
 import { EmptyState } from '@/components/shared/EmptyState'
+import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { formatDisplayDateTime } from '@/lib/dateTime'
 import { cn } from '@/lib/utils'
@@ -56,6 +57,7 @@ function CategoryMultiPicker({
   label,
   helper,
 }: CategoryMultiPickerProps) {
+  const labelId = useId()
   const [filter, setFilter] = useState('')
   const filtered = useMemo(() => {
     const q = filter.trim().toLowerCase()
@@ -66,14 +68,14 @@ function CategoryMultiPicker({
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <Label className="fc-field-label">{label}</Label>
+        <Label id={labelId} className="fc-field-label">{label}</Label>
         <div className="flex items-center gap-2 text-xs text-muted-foreground">
           <span className="tabular-nums">已选 {selectedIds.length} 项</span>
           {selectedIds.length > 0 && (
             <button
               type="button"
               onClick={onClear}
-              className="rounded-[5px] px-1.5 py-0.5 text-primary hover:bg-accent"
+              className="rounded-[5px] px-1.5 py-0.5 text-primary hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               清空
             </button>
@@ -82,15 +84,16 @@ function CategoryMultiPicker({
       </div>
       {helper && <p className="text-xs text-muted-foreground">{helper}</p>}
 
-      <div className="rounded-[10px] border border-border bg-card">
+      <div role="group" aria-labelledby={labelId} className="rounded-[10px] border border-border bg-card">
         {categories.length > 8 && (
           <div className="border-b border-border px-2.5 py-2">
             <div className="relative">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
               <Input
                 value={filter}
                 onChange={e => setFilter(e.target.value)}
                 placeholder="筛选商品分类名称…"
+                aria-label="筛选商品分类名称"
                 className="h-8 pl-8 pr-8 text-xs"
               />
               {filter && (
@@ -98,9 +101,9 @@ function CategoryMultiPicker({
                   type="button"
                   aria-label="清空分类筛选"
                   onClick={() => setFilter('')}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded-[5px] p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded-[5px] p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
-                  <X className="h-3.5 w-3.5" />
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>
               )}
             </div>
@@ -122,13 +125,13 @@ function CategoryMultiPicker({
                     aria-pressed={checked}
                     onClick={() => onToggle(c.id)}
                     className={cn(
-                      'inline-flex items-center gap-1 rounded-[7px] border px-2.5 py-1 text-xs transition-colors',
+                      'inline-flex items-center gap-1 rounded-[7px] border px-2.5 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                       checked
                         ? 'border-primary/40 bg-accent font-medium text-primary'
                         : 'border-border bg-background text-foreground/80 hover:bg-muted/60 hover:text-foreground',
                     )}
                   >
-                    {checked && <Check className="h-3 w-3 shrink-0" />}
+                    {checked && <Check className="h-3 w-3 shrink-0" aria-hidden="true" />}
                     <span>{c.fullPath}</span>
                   </button>
                 )
@@ -142,6 +145,7 @@ function CategoryMultiPicker({
 }
 
 interface FileDropPickerProps {
+  id?: string
   accept: string
   file: File | null
   onSelect: (file: File | null) => void
@@ -151,6 +155,7 @@ interface FileDropPickerProps {
 }
 
 function FileDropPicker({
+  id,
   accept,
   file,
   onSelect,
@@ -164,6 +169,7 @@ function FileDropPicker({
   return (
     <div>
       <input
+        id={id}
         ref={inputRef}
         type="file"
         accept={accept}
@@ -174,7 +180,7 @@ function FileDropPicker({
         <div className="flex items-center justify-between gap-3 rounded-[10px] border border-primary/25 bg-accent/50 px-3.5 py-3">
           <div className="flex min-w-0 items-center gap-2.5">
             <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[8px] bg-card text-primary shadow-xs">
-              <Icon className="h-4 w-4" />
+              <Icon className="h-4 w-4" aria-hidden="true" />
             </span>
             <div className="min-w-0">
               <p className="break-words text-sm font-medium text-foreground">{file.name}</p>
@@ -192,9 +198,9 @@ function FileDropPicker({
                 onSelect(null)
                 if (inputRef.current) inputRef.current.value = ''
               }}
-              className="flex h-8 w-8 items-center justify-center rounded-[6px] text-muted-foreground hover:bg-muted hover:text-foreground"
+              className="flex h-8 w-8 items-center justify-center rounded-[6px] text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
-              <X className="h-4 w-4" />
+              <X className="h-4 w-4" aria-hidden="true" />
             </button>
           </div>
         </div>
@@ -205,7 +211,7 @@ function FileDropPicker({
           className="flex w-full flex-col items-center justify-center gap-1.5 rounded-[10px] border border-dashed border-border bg-muted/30 px-4 py-6 text-center transition-colors hover:border-primary/50 hover:bg-accent/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <span className="flex h-10 w-10 items-center justify-center rounded-[10px] bg-card text-muted-foreground shadow-xs">
-            <Icon className="h-5 w-5" />
+            <Icon className="h-5 w-5" aria-hidden="true" />
           </span>
           <span className="text-sm font-medium text-foreground">{emptyLabel}</span>
           <span className="text-xs text-muted-foreground">{hint}</span>
@@ -283,9 +289,9 @@ export function KnowledgeEditorDialog({
             </div>
 
             <div className="space-y-1.5">
-              <Label className="fc-field-label">知识类型</Label>
+              <Label htmlFor="kb-editor-doctype" className="fc-field-label">知识类型</Label>
               <Select value={docType} onValueChange={v => setDocType(v as KnowledgeDocType)}>
-                <SelectTrigger aria-label="知识类型">
+                <SelectTrigger id="kb-editor-doctype" aria-label="知识类型">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -297,9 +303,9 @@ export function KnowledgeEditorDialog({
             </div>
 
             <div className="space-y-1.5">
-              <Label className="fc-field-label">适用范围</Label>
+              <Label htmlFor="kb-editor-scope" className="fc-field-label">适用范围</Label>
               <Select value={scopeType} onValueChange={v => setScopeType(v as KnowledgeScopeType)}>
-                <SelectTrigger aria-label="适用范围">
+                <SelectTrigger id="kb-editor-scope" aria-label="适用范围">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -405,8 +411,9 @@ export function KnowledgeUploadDialog({
 
         <div className="fc-form-dialog-body space-y-4">
           <div className="space-y-1.5">
-            <Label className="fc-field-label">资料文件 *</Label>
+            <Label htmlFor="kb-upload-file" className="fc-field-label">资料文件 *</Label>
             <FileDropPicker
+              id="kb-upload-file"
               accept=".pdf,.docx,.xlsx,.csv,.md,.txt"
               file={file}
               onSelect={setFile}
@@ -427,9 +434,9 @@ export function KnowledgeUploadDialog({
             </div>
 
             <div className="space-y-1.5">
-              <Label className="fc-field-label">知识类型</Label>
+              <Label htmlFor="kb-upload-doctype" className="fc-field-label">知识类型</Label>
               <Select value={docType} onValueChange={v => setDocType(v as KnowledgeDocType)}>
-                <SelectTrigger aria-label="上传文档类型">
+                <SelectTrigger id="kb-upload-doctype" aria-label="上传文档类型">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -441,9 +448,9 @@ export function KnowledgeUploadDialog({
             </div>
 
             <div className="space-y-1.5">
-              <Label className="fc-field-label">适用范围</Label>
+              <Label htmlFor="kb-upload-scope" className="fc-field-label">适用范围</Label>
               <Select value={scopeType} onValueChange={v => setScopeType(v as KnowledgeScopeType)}>
-                <SelectTrigger aria-label="上传适用范围">
+                <SelectTrigger id="kb-upload-scope" aria-label="上传适用范围">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -519,14 +526,15 @@ export function KnowledgeImportDialog({
               className="shrink-0 bg-card"
               onClick={() => void downloadKnowledgeTemplateApi()}
             >
-              <Download className="h-3.5 w-3.5" />
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
               下载模板 (.xlsx)
             </Button>
           </div>
 
           <div className="space-y-1.5">
-            <Label className="fc-field-label">上传填好的表格文件 *</Label>
+            <Label htmlFor="kb-import-file" className="fc-field-label">上传填好的表格文件 *</Label>
             <FileDropPicker
+              id="kb-import-file"
               accept=".xlsx,.csv"
               file={file}
               onSelect={setFile}
@@ -537,7 +545,7 @@ export function KnowledgeImportDialog({
           </div>
 
           {result && (
-            <div className="space-y-2 rounded-[10px] border border-border bg-muted/40 p-3.5">
+            <div role={result.errorCount > 0 ? 'alert' : 'status'} className="space-y-2 rounded-[10px] border border-border bg-muted/40 p-3.5">
               <div className="flex flex-wrap items-center gap-2 text-sm">
                 <span className="font-medium text-foreground">导入校验结果</span>
                 <SoftStatusLabel label={`成功 ${result.importedCount} 条`} tone="success" />
@@ -571,6 +579,9 @@ export interface KnowledgeDetailSheetProps {
   open: boolean
   onClose: () => void
   loading: boolean
+  isError?: boolean
+  error?: unknown
+  onRetry?: () => void
   detail: KnowledgeDocumentDetail | undefined
   canManage: boolean
   onEdit?: (detail: KnowledgeDocumentDetail) => void
@@ -580,6 +591,9 @@ export function KnowledgeDetailSheet({
   open,
   onClose,
   loading,
+  isError = false,
+  error,
+  onRetry,
   detail,
   canManage,
   onEdit,
@@ -595,7 +609,7 @@ export function KnowledgeDetailSheet({
         <SheetHeader className="shrink-0 space-y-2 border-b border-border px-6 py-4 pr-12 text-left">
           <div className="flex items-start justify-between gap-3">
             <div className="flex min-w-0 items-center gap-2">
-              <FileText className="h-4 w-4 shrink-0 text-primary" />
+              <FileText className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
               <SheetTitle className="min-w-0 break-words text-base font-semibold leading-6 text-foreground">
                 {detail?.title || '知识文档详情'}
               </SheetTitle>
@@ -608,7 +622,7 @@ export function KnowledgeDetailSheet({
                 className="h-8 shrink-0"
                 onClick={() => onEdit(detail)}
               >
-                <Pencil className="h-3.5 w-3.5" />
+                <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
                 编辑
               </Button>
             )}
@@ -627,7 +641,7 @@ export function KnowledgeDetailSheet({
                 detail.categories.map(c => (
                   <span
                     key={c.categoryId}
-                    className="inline-flex items-center rounded-[5px] bg-accent px-2 py-0.5 text-[11.5px] font-medium text-accent-foreground"
+                    className="inline-flex items-center rounded-[5px] bg-accent px-2 py-0.5 text-xs font-medium text-accent-foreground"
                   >
                     {c.fullPath}
                   </span>
@@ -643,9 +657,13 @@ export function KnowledgeDetailSheet({
         <div className="flex min-h-0 flex-1 flex-col">
           {loading ? (
             <div className="space-y-3 p-6">
-              <div className="h-4 w-1/3 animate-pulse rounded-[6px] bg-muted" />
-              <div className="h-24 animate-pulse rounded-[10px] bg-muted/70" />
-              <div className="h-24 animate-pulse rounded-[10px] bg-muted/70" />
+              <div className="h-4 w-1/3 motion-safe:animate-pulse rounded-[6px] bg-muted" />
+              <div className="h-24 motion-safe:animate-pulse rounded-[10px] bg-muted/70" />
+              <div className="h-24 motion-safe:animate-pulse rounded-[10px] bg-muted/70" />
+            </div>
+          ) : isError ? (
+            <div className="p-6" role="alert">
+              <QueryErrorState compact title="文档详情加载失败" error={error} onRetry={() => onRetry?.()} />
             </div>
           ) : !detail ? (
             <div className="p-6">
@@ -660,7 +678,7 @@ export function KnowledgeDetailSheet({
                     aria-pressed={viewMode === 'chunks'}
                     data-state={viewMode === 'chunks' ? 'on' : 'off'}
                     onClick={() => setViewMode('chunks')}
-                    className="fc-segmented-option"
+                    className="fc-segmented-option focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     索引分块 ({detail.chunks.length})
                   </button>
@@ -669,7 +687,7 @@ export function KnowledgeDetailSheet({
                     aria-pressed={viewMode === 'raw'}
                     data-state={viewMode === 'raw' ? 'on' : 'off'}
                     onClick={() => setViewMode('raw')}
-                    className="fc-segmented-option"
+                    className="fc-segmented-option focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     完整正文
                   </button>
@@ -717,7 +735,7 @@ export function KnowledgeDetailSheet({
                               </span>
                               {chunk.heading || '未命名段落'}
                             </h3>
-                            <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
+                            <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
                               {chunk.tokenCount} tokens
                             </span>
                           </div>

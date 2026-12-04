@@ -12,6 +12,7 @@ import type { InventoryStats, TurnoverUnavailableReason } from '@/api/reports'
 import { getInventoryStatsApi, getPurchaseStatsApi, getSaleStatsApi, getPurchasePriceTrendApi } from '@/api/reports'
 import PageHeader from '@/components/shared/PageHeader'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
+import { ReportQueryFeedback } from './ReportQueryFeedback'
 import { Button } from '@/components/ui/button'
 import { DatePicker } from '@/components/shared/DatePicker'
 import ProductFinderModal from '@/components/shared/ProductFinderModal'
@@ -27,7 +28,7 @@ function withRank<T extends object>(rows: T[]): (T & { rank: number })[] {
 function rankColumn<T extends { rank: number }>(): TableColumn<T> {
   return {
     key: 'rank', title: '排名', width: 70,
-    render: v => <span className="text-muted-foreground">#{v as number}</span>,
+    render: v => <span className="tabular-nums text-muted-foreground">#{v as number}</span>,
   }
 }
 
@@ -41,19 +42,20 @@ const turnoverUnavailableText: Record<TurnoverUnavailableReason, string> = {
 }
 
 const turnoverColumns: TableColumn<InventoryStats['turnover'][number] & { rank: number }>[] = [
-  { key: 'rank', title: '排名', width: 70, render: v => <span className="text-muted-foreground">#{v as number}</span> },
+  { key: 'rank', title: '排名', width: 70, render: v => <span className="tabular-nums text-muted-foreground">#{v as number}</span> },
   { key: 'code', title: '编码', width: 120, render: v => <span className="text-muted-foreground">{String(v)}</span> },
   { key: 'name', title: '名称', width: 180, render: v => <span className="font-medium">{String(v)}</span> },
   { key: 'unit', title: '单位', width: 70 },
-  { key: 'inboundQty', title: '入库量', width: 95, render: v => <span className="text-success-ink">+{String(v)}</span> },
-  { key: 'outboundQty', title: '出库量', width: 95, render: v => <span className="text-destructive-ink">-{String(v)}</span> },
-  { key: 'currentQty', title: '当前库存', width: 100, render: v => <span className="font-semibold">{String(v)}</span> },
-  { key: 'periodEndQty', title: '期末库存', width: 95, render: v => v == null ? '—' : String(v) },
-  { key: 'avgStock', title: '平均库存', width: 100, render: v => v == null ? '—' : String(v) },
+  { key: 'inboundQty', title: '入库量', width: 95, align: 'right', render: v => <span className="tabular-nums text-success-ink">+{String(v)}</span> },
+  { key: 'outboundQty', title: '出库量', width: 95, align: 'right', render: v => <span className="tabular-nums text-destructive-ink">-{String(v)}</span> },
+  { key: 'currentQty', title: '当前库存', width: 100, align: 'right', render: v => <span className="font-semibold tabular-nums">{String(v)}</span> },
+  { key: 'periodEndQty', title: '期末库存', width: 95, align: 'right', render: v => v == null ? <span className="text-muted-foreground">—</span> : <span className="tabular-nums">{String(v)}</span> },
+  { key: 'avgStock', title: '平均库存', width: 100, align: 'right', render: v => v == null ? <span className="text-muted-foreground">—</span> : <span className="tabular-nums">{String(v)}</span> },
   {
     key: 'turnRate',
     title: '周转率',
     width: 100,
+    align: 'right',
     render: (v, row) => v == null
       ? <span className="text-muted-foreground" title={row.unavailableReason ? turnoverUnavailableText[row.unavailableReason] : undefined}>暂不可用</span>
       : <span className="font-medium tabular-nums">{Number(v).toFixed(2)}</span>,
@@ -62,6 +64,7 @@ const turnoverColumns: TableColumn<InventoryStats['turnover'][number] & { rank: 
     key: 'turnDays',
     title: '周转天数',
     width: 100,
+    align: 'right',
     render: v => v == null
       ? <span className="text-muted-foreground">—</span>
       : <span className="font-medium tabular-nums">{Number(v).toFixed(1)}</span>,
@@ -129,7 +132,7 @@ export default function ReportsPage() {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="space-y-1">
             <h2 className="text-card-title">经营总览</h2>
-            <p role="status" className="text-xs text-muted-foreground">已应用日期：{appliedRange}</p>
+            <p role="status" className="text-xs text-muted-foreground tabular-nums">已应用日期：{appliedRange}</p>
           </div>
           <form className="flex flex-wrap items-start gap-2"
             onInvalid={event => event.preventDefault()}
@@ -181,18 +184,18 @@ export default function ReportsPage() {
           ))}
         </div>
 
-        {activeQ.isError && !activeQ.data && (
-          <QueryErrorState
-            error={activeQ.error}
-            onRetry={() => activeQ.refetch()}
-            title="报表加载失败"
-            description="当前经营总览暂时无法加载，请重试或稍后再试。"
-          />
-        )}
+        <ReportQueryFeedback
+          title="经营总览报表"
+          hasData={!!activeQ.data}
+          isError={activeQ.isError}
+          isFetching={activeQ.isFetching}
+          error={activeQ.error}
+          onRetry={() => void activeQ.refetch()}
+        />
 
-        <KeepAliveSection active={tab === 'purchase' && !purchaseQ.isError}>
+        <KeepAliveSection active={tab === 'purchase' && (!purchaseQ.isError || !!purchaseQ.data)}>
           <div className="space-y-6">
-            {purchaseQ.isLoading && <p className="py-12 text-center text-muted-foreground">加载中…</p>}
+            {purchaseQ.isLoading && <p role="status" className="py-12 text-center text-muted-foreground">加载中…</p>}
             {purchaseQ.data && (
               <>
                 <div className="grid gap-6 lg:grid-cols-2">
@@ -207,10 +210,11 @@ export default function ReportsPage() {
                       columns={[
                         rankColumn(),
                         { key: 'supplierName', title: '供应商', width: 180 },
-                        { key: 'orderCount', title: '单数', width: 90 },
-                        { key: 'totalAmount', title: '金额', width: 120, align: 'right', render: v => <span className="font-medium">{money(Number(v))}</span> },
+                        { key: 'orderCount', title: '单数', width: 90, align: 'right', render: v => <span className="tabular-nums">{String(v)}</span> },
+                        { key: 'totalAmount', title: '金额', width: 120, align: 'right', render: v => <span className="font-medium tabular-nums">{money(Number(v))}</span> },
                       ]}
                       data={withRank(purchaseQ.data.bySupplier)}
+                      isFetching={purchaseQ.isFetching}
                       rowKey="rank"
                       emptyText="暂无数据"
                     />
@@ -222,10 +226,11 @@ export default function ReportsPage() {
                     columns={[
                       rankColumn(),
                       ...productIdentityColumns(),
-                      { key: 'totalQty', title: '数量', width: 90 },
-                      { key: 'totalAmount', title: '金额', width: 120, align: 'right', render: v => <span className="font-medium">{money(Number(v))}</span> },
+                      { key: 'totalQty', title: '数量', width: 90, align: 'right', render: v => <span className="tabular-nums">{String(v)}</span> },
+                      { key: 'totalAmount', title: '金额', width: 120, align: 'right', render: v => <span className="font-medium tabular-nums">{money(Number(v))}</span> },
                     ]}
                     data={withRank(purchaseQ.data.byProduct)}
+                    isFetching={purchaseQ.isFetching}
                     rowKey="rank"
                     emptyText="暂无数据"
                   />
@@ -246,9 +251,9 @@ export default function ReportsPage() {
                     <QueryErrorState error={priceTrendQ.error} onRetry={() => priceTrendQ.refetch()} title="价格趋势加载失败" />
                   )}
                   {!priceProduct ? (
-                    <p className="py-8 text-center text-muted-body">先选择商品，查看其采购单价走势</p>
+                    <EmptyState variant="no-data" compact title="先选择商品" description="选择商品后查看其采购单价走势" />
                   ) : priceTrendQ.isLoading ? (
-                    <p className="py-8 text-center text-muted-foreground">加载中…</p>
+                    <p role="status" className="py-8 text-center text-muted-foreground">加载中…</p>
                   ) : priceTrendQ.data && priceTrendQ.data.length > 0 ? (
                     <div className="h-72">
                       <ChartContainer width="100%" height="100%">
@@ -266,7 +271,7 @@ export default function ReportsPage() {
                       </ChartContainer>
                     </div>
                   ) : (
-                    <p className="py-8 text-center text-muted-body">该区间内没有已收齐的采购记录</p>
+                    <EmptyState variant="no-data" compact title="暂无采购记录" description="该区间内没有已收齐的采购记录" />
                   )}
                 </div>
               </>
@@ -274,9 +279,9 @@ export default function ReportsPage() {
           </div>
         </KeepAliveSection>
 
-        <KeepAliveSection active={tab === 'sale' && !saleQ.isError}>
+        <KeepAliveSection active={tab === 'sale' && (!saleQ.isError || !!saleQ.data)}>
           <div className="space-y-6">
-            {saleQ.isLoading && <p className="py-12 text-center text-muted-foreground">加载中…</p>}
+            {saleQ.isLoading && <p role="status" className="py-12 text-center text-muted-foreground">加载中…</p>}
             {saleQ.data && (
               <>
                 <div className="grid gap-6 lg:grid-cols-2">
@@ -291,10 +296,11 @@ export default function ReportsPage() {
                       columns={[
                         rankColumn(),
                         { key: 'customerName', title: '客户', width: 180 },
-                        { key: 'orderCount', title: '单数', width: 90 },
-                        { key: 'totalAmount', title: '金额', width: 120, align: 'right', render: v => <span className="font-medium">{money(Number(v))}</span> },
+                        { key: 'orderCount', title: '单数', width: 90, align: 'right', render: v => <span className="tabular-nums">{String(v)}</span> },
+                        { key: 'totalAmount', title: '金额', width: 120, align: 'right', render: v => <span className="font-medium tabular-nums">{money(Number(v))}</span> },
                       ]}
                       data={withRank(saleQ.data.byCustomer)}
+                      isFetching={saleQ.isFetching}
                       rowKey="rank"
                       emptyText="暂无数据"
                     />
@@ -305,9 +311,9 @@ export default function ReportsPage() {
           </div>
         </KeepAliveSection>
 
-        <KeepAliveSection active={tab === 'inventory' && !invQ.isError}>
+        <KeepAliveSection active={tab === 'inventory' && (!invQ.isError || !!invQ.data)}>
           <div className="space-y-6">
-            {invQ.isLoading && <p className="py-12 text-center text-muted-foreground">加载中…</p>}
+            {invQ.isLoading && <p role="status" className="py-12 text-center text-muted-foreground">加载中…</p>}
             {invQ.data && (
               <>
                 <div className="rounded-lg border border-border bg-card p-5">
@@ -315,6 +321,7 @@ export default function ReportsPage() {
                   <DataTable
                     columns={turnoverColumns}
                     data={invQ.data.turnover.map((item, index) => ({ ...item, rank: index + 1 }))}
+                    isFetching={invQ.isFetching}
                     rowKey="rank"
                     emptyText="暂无数据"
                   />

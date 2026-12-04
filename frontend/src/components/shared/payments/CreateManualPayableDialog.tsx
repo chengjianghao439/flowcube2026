@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import { useVisibleQuery } from '@/hooks/useVisibleQuery'
 import { AppDialog } from '@/components/shared/AppDialog'
@@ -10,6 +10,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { createPaymentApi, getDebitAccountOptionsApi } from '@/api/payments'
 import { getOperationRequestStatusApi } from '@/api/operation-requests'
 import { isUncertainError, receiptDecision } from './useIdempotentSubmit'
+import { UncertainSubmitNotice } from './UncertainSubmitNotice'
 import { createRequestKey } from '@/lib/requestKey'
 import { todayYmd, shiftYmd, beijingYmd } from '@/lib/dateTime'
 import { toast } from '@/lib/toast'
@@ -69,6 +70,7 @@ interface Props {
  *     键在弹窗打开时生成一次、成功后换新，连点两次/断网重试不会落两条。
  */
 export function CreateManualPayableDialog({ open, onClose }: Props) {
+  const idPrefix = useId()
   const { can } = usePermission()
   const canCreate = can(PERMISSIONS.PAYMENT_CREATE)
   const invalidatePaymentViews = usePaymentViewInvalidation()
@@ -90,7 +92,7 @@ export function CreateManualPayableDialog({ open, onClose }: Props) {
   const markUncertain = (v: boolean) => { uncertainRef.current = v; setUncertain(v) }
 
   // 借方科目下拉：只在弹窗打开时拉取；科目停用/汇总都由后端拒绝，这里只提供合法候选
-  const { data: options } = useVisibleQuery({
+  const { data: options, isPending: optionsPending, isError: optionsError, refetch: refetchOptions } = useVisibleQuery({
     queryKey: ['debit-account-options'],
     queryFn: () => getDebitAccountOptionsApi().then(r => r || []),
     enabled: open,
@@ -211,13 +213,6 @@ export function CreateManualPayableDialog({ open, onClose }: Props) {
       minHeight={480}
       footer={
         <div className="flex justify-end gap-2">
-          {/* 上次提交没收到服务器答复时，唯一能确定「到底建没建成」的办法就是按请求键查回执；
-              查清楚之前不要关掉重开重录，那可能把同一笔应付录两遍（手工账款没有唯一约束兜底）。 */}
-          {uncertain && (
-            <Button type="button" variant="outline" onClick={() => checkMut.mutate()} disabled={checkMut.isPending}>
-              {checkMut.isPending ? '查询中…' : '查询上次结果'}
-            </Button>
-          )}
           <Button type="button" variant="outline" onClick={onClose}>取消</Button>
           {canCreate && <Button type="submit" form={FORM_ID} disabled={mut.isPending}>
             {mut.isPending ? '创建中…' : '创建'}
@@ -226,22 +221,32 @@ export function CreateManualPayableDialog({ open, onClose }: Props) {
       }
     >
       <form id={FORM_ID} onSubmit={submit} className="min-h-full">
+        {uncertain && (
+          <div className="mb-4">
+            <UncertainSubmitNotice
+              visible={uncertain}
+              pending={checkMut.isPending}
+              onCheck={() => checkMut.mutate()}
+              message={error || undefined}
+            />
+          </div>
+        )}
 
-        <div className="grid grid-cols-2 gap-4">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div className="space-y-1">
-            <Label>单号 *</Label>
-            <Input value={orderNo} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setOrderNo(e.target.value)} placeholder="如 AP-20260926-0001" />
+            <Label htmlFor={`${idPrefix}-order-no`}>单号 *</Label>
+            <Input id={`${idPrefix}-order-no`} value={orderNo} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setOrderNo(e.target.value)} placeholder="如 AP-20260926-0001" />
           </div>
           <div className="space-y-1">
-            <Label>供应商 *</Label>
-            <Input value={partyName} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setPartyName(e.target.value)} placeholder="输入供应商名称" />
+            <Label htmlFor={`${idPrefix}-party`}>供应商 *</Label>
+            <Input id={`${idPrefix}-party`} value={partyName} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setPartyName(e.target.value)} placeholder="输入供应商名称" />
           </div>
           <div className="space-y-1">
-            <Label>金额 *</Label>
-            <Input type="number" min={AMOUNT_STEP} step={AMOUNT_STEP} value={totalAmount} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setTotalAmount(e.target.value)} placeholder="本次应付金额" />
+            <Label htmlFor={`${idPrefix}-amount`}>金额 *</Label>
+            <Input id={`${idPrefix}-amount`} type="number" min={AMOUNT_STEP} step={AMOUNT_STEP} value={totalAmount} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setTotalAmount(e.target.value)} placeholder="本次应付金额" />
           </div>
           <div className="space-y-1">
-            <Label>结算方式 *</Label>
+            <Label htmlFor={`${idPrefix}-settlement`}>结算方式 *</Label>
             <Select
               value={String(settlementType)}
               onValueChange={v => {
@@ -251,7 +256,7 @@ export function CreateManualPayableDialog({ open, onClose }: Props) {
                 if (!dueTouched) setDueDate(defaultDueDate(next))
               }}
             >
-              <SelectTrigger className="h-9 w-full"><SelectValue /></SelectTrigger>
+              <SelectTrigger id={`${idPrefix}-settlement`} className="h-9 w-full"><SelectValue /></SelectTrigger>
               <SelectContent>
                 <SelectItem value={String(SETTLE_CASH)}>现结（进「现结供应商账款」页）</SelectItem>
                 <SelectItem value={String(SETTLE_MONTHLY)}>月结（进「月结供应商对账」页）</SelectItem>
@@ -259,14 +264,14 @@ export function CreateManualPayableDialog({ open, onClose }: Props) {
             </Select>
           </div>
           <div className="space-y-1">
-            <Label>到期日</Label>
-            <DatePicker value={dueDate} onChange={v => { setDueDate(v); setDueTouched(true) }} />
+            <Label htmlFor={`${idPrefix}-due-date`}>到期日</Label>
+            <DatePicker id={`${idPrefix}-due-date`} value={dueDate} onChange={v => { setDueDate(v); setDueTouched(true) }} />
           </div>
           <div className="space-y-1">
-            <Label>借方科目 *</Label>
-            <Select value={debitAccountCode} onValueChange={setDebitAccountCode}>
-              <SelectTrigger className="h-9 w-full">
-                <SelectValue placeholder="选择这笔应付计入的费用/资产科目" />
+            <Label htmlFor={`${idPrefix}-debit-account`}>借方科目 *</Label>
+            <Select value={debitAccountCode} onValueChange={setDebitAccountCode} disabled={optionsError}>
+              <SelectTrigger id={`${idPrefix}-debit-account`} className="h-9 w-full">
+                <SelectValue placeholder={optionsPending ? '正在加载借方科目…' : '选择这笔应付计入的费用/资产科目'} />
               </SelectTrigger>
               <SelectContent>
                 {(options || []).map(a => (
@@ -274,6 +279,12 @@ export function CreateManualPayableDialog({ open, onClose }: Props) {
                 ))}
               </SelectContent>
             </Select>
+            {optionsError && (
+              <div className="flex flex-wrap items-center gap-2">
+                <p role="alert" className="text-xs text-destructive-ink">借方科目读取失败，请重试。</p>
+                <Button type="button" size="sm" variant="outline" onClick={() => void refetchOptions()}>重读科目</Button>
+              </div>
+            )}
             {/* 下拉里只显示 code+name，选中后把这笔将生成的分录写清楚，财务能一眼核对 */}
             {selectedAccount && (
               <p className="text-xs text-muted-foreground">
@@ -281,12 +292,12 @@ export function CreateManualPayableDialog({ open, onClose }: Props) {
               </p>
             )}
           </div>
-          <div className="space-y-1 col-span-2">
-            <Label>备注</Label>
-            <Input value={remark} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setRemark(e.target.value)} placeholder="选填：为什么没有单据、对应哪笔业务" />
+          <div className="space-y-1 sm:col-span-2">
+            <Label htmlFor={`${idPrefix}-remark`}>备注</Label>
+            <Input id={`${idPrefix}-remark`} value={remark} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setRemark(e.target.value)} placeholder="选填：为什么没有单据、对应哪笔业务" />
           </div>
         </div>
-        {error && <p className="mt-4 text-sm text-destructive-ink">{error}</p>}
+        {error && !uncertain && <p role="alert" className="mt-4 text-sm text-destructive-ink">{error}</p>}
       </form>
     </AppDialog>
   )

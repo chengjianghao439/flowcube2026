@@ -59,7 +59,7 @@ export default function SortingBinQueryDialog({ open, initial, onClose, onApply 
         <label className="flex flex-col gap-1">
           <span className="text-xs font-medium text-muted-foreground">状态</span>
           <Select value={draft.status || '__all__'} onValueChange={v => set('status', v === '__all__' ? '' : v)}>
-            <SelectTrigger className="h-9"><SelectValue placeholder="全部状态" /></SelectTrigger>
+            <SelectTrigger aria-label="状态" className="h-9"><SelectValue placeholder="全部状态" /></SelectTrigger>
             <SelectContent>
               <SelectItem value="__all__">全部状态</SelectItem>
               {SORTING_BIN_STATUS_OPTIONS.map(o => (
@@ -72,6 +72,7 @@ export default function SortingBinQueryDialog({ open, initial, onClose, onApply 
         <label className="flex flex-col gap-1">
           <span className="text-xs font-medium text-muted-foreground">仓库</span>
           <WarehouseSelect
+            aria-label="仓库"
             value={draft.warehouseId}
             onChange={(id, name) => setDraft(d => ({ ...d, warehouseId: id, warehouseName: name }))}
             allowClear

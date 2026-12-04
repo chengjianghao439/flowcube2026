@@ -41,7 +41,7 @@ export function PickerField({ id, label, value, placeholder, onOpen, onClear, on
           'fc-picker-trigger min-h-10 !h-auto w-full min-w-0 whitespace-normal [overflow-wrap:anywhere] rounded-md border border-input bg-background px-3 py-2',
           'text-left text-sm transition-colors',
           'hover:border-primary hover:bg-muted/30',
-          'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+          'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
           'disabled:cursor-not-allowed disabled:opacity-50',
           className,
         )}
@@ -53,7 +53,7 @@ export function PickerField({ id, label, value, placeholder, onOpen, onClear, on
       </button>
       {value && onClear ? (
         <Button type="button" variant="ghost" size="icon" className="shrink-0" onClick={onClear} disabled={disabled} aria-label={`清除${label ?? '选择'}`}>
-          <X className="h-4 w-4" />
+          <X aria-hidden="true" className="h-4 w-4" />
         </Button>
       ) : null}
     </div>

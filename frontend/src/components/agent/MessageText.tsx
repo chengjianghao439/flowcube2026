@@ -14,17 +14,17 @@ function renderInline(text: string, onNavigate?: (path: string) => void): ReactN
         <button
           key={`link-${match.index}`}
           type="button"
-          className="inline-flex items-center px-1.5 py-0.5 mx-0.5 rounded bg-blue-50 text-blue-700 hover:bg-blue-100 text-xs font-medium transition-colors"
+          className="inline-flex items-center px-1.5 py-0.5 mx-0.5 rounded bg-accent text-accent-foreground hover:opacity-85 text-xs font-medium transition-opacity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           onClick={() => onNavigate?.(route)}
         >
           {label}
         </button>,
       )
     } else if (match[4]) {
-      parts.push(<strong key={`b-${match.index}`} className="font-semibold text-slate-900">{match[4]}</strong>)
+      parts.push(<strong key={`b-${match.index}`} className="font-semibold text-foreground">{match[4]}</strong>)
     } else if (match[5]) {
       parts.push(
-        <code key={`c-${match.index}`} className="px-1 py-0.5 rounded bg-slate-100 text-slate-800 text-[12px] font-mono">
+        <code key={`c-${match.index}`} className="px-1 py-0.5 rounded bg-muted text-foreground text-[12px] font-mono">
           {match[5]}
         </code>,
       )
@@ -68,7 +68,7 @@ export default function MessageText({ text, onNavigate }: { text: string; onNavi
       }
       if (i < lines.length) i++
       blocks.push(
-        <pre key={`code-${i}`} className="my-2 p-2.5 rounded-lg bg-slate-900 text-slate-100 text-xs overflow-x-auto font-mono leading-relaxed">
+        <pre key={`code-${i}`} className="my-2 p-2.5 rounded-lg border border-border bg-muted text-foreground text-xs overflow-x-auto font-mono leading-relaxed">
           <code>{codeLines.join('\n')}</code>
         </pre>,
       )
@@ -85,22 +85,22 @@ export default function MessageText({ text, onNavigate }: { text: string; onNavi
         i++
       }
       blocks.push(
-        <div key={`tbl-${i}`} className="my-2 overflow-x-auto rounded-lg border border-slate-200 bg-white">
-          <table className="min-w-full text-xs border-collapse">
-            <thead className="bg-slate-50 text-slate-600">
+        <div key={`tbl-${i}`} className="my-2 overflow-x-auto rounded-lg border border-border bg-card">
+          <table className="fc-report-table fc-table-compact min-w-full text-xs border-collapse">
+            <thead>
               <tr>
                 {headers.map((h, idx) => (
-                  <th key={idx} className="px-2.5 py-1.5 text-left font-medium border-b border-slate-200 whitespace-nowrap">
+                  <th key={idx} scope="col" className="px-2.5 py-1.5 text-left font-medium whitespace-nowrap">
                     {renderInline(h, onNavigate)}
                   </th>
                 ))}
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100">
+            <tbody className="divide-y divide-border/60">
               {rows.map((r, rIdx) => (
-                <tr key={rIdx} className="hover:bg-slate-50/70">
+                <tr key={rIdx}>
                   {headers.map((_, cIdx) => (
-                    <td key={cIdx} className="px-2.5 py-1.5 text-slate-700 align-top">
+                    <td key={cIdx} className="px-2.5 py-1.5 text-foreground/90 align-top">
                       {renderInline(r[cIdx] || '', onNavigate)}
                     </td>
                   ))}
@@ -117,13 +117,16 @@ export default function MessageText({ text, onNavigate }: { text: string; onNavi
     const headingMatch = /^(#{1,4})\s+(.+)$/.exec(line.trim())
     if (headingMatch) {
       const level = headingMatch[1].length
-      const cls = level <= 2 ? 'text-sm font-semibold text-slate-900 mt-3 mb-1' : 'text-[13px] font-semibold text-slate-800 mt-2.5 mb-1'
-      blocks.push(<div key={`h-${i}`} className={cls}>{renderInline(headingMatch[2], onNavigate)}</div>)
+      const cls = level <= 2 ? 'text-sm font-semibold text-foreground mt-3 mb-1' : 'text-[13px] font-semibold text-foreground mt-2.5 mb-1'
+      const headingNode = level <= 2
+        ? <h3 key={`h-${i}`} className={cls}>{renderInline(headingMatch[2], onNavigate)}</h3>
+        : <h4 key={`h-${i}`} className={cls}>{renderInline(headingMatch[2], onNavigate)}</h4>
+      blocks.push(headingNode)
       i++
       continue
     }
 
-    // Blockquote
+    // Blockquote（中性语义块，不再误用告警黄）
     if (line.trim().startsWith('>')) {
       const quoteLines: string[] = []
       while (i < lines.length && lines[i].trim().startsWith('>')) {
@@ -131,7 +134,7 @@ export default function MessageText({ text, onNavigate }: { text: string; onNavi
         i++
       }
       blocks.push(
-        <blockquote key={`q-${i}`} className="my-2 pl-3 border-l-2 border-amber-400 text-xs text-slate-600 bg-amber-50/50 py-1.5 pr-2 rounded-r">
+        <blockquote key={`q-${i}`} className="my-2 rounded-md border border-border bg-muted/45 px-3 py-1.5 text-xs text-muted-foreground">
           {quoteLines.map((ql, idx) => <div key={idx}>{renderInline(ql, onNavigate)}</div>)}
         </blockquote>,
       )
@@ -146,7 +149,7 @@ export default function MessageText({ text, onNavigate }: { text: string; onNavi
         i++
       }
       blocks.push(
-        <ol key={`ol-${i}`} className="my-1.5 pl-5 list-decimal space-y-1 text-[13.5px] leading-relaxed text-slate-800">
+        <ol key={`ol-${i}`} className="my-1.5 pl-5 list-decimal space-y-1 text-[13.5px] leading-relaxed text-foreground/90">
           {items.map((it, idx) => <li key={idx}>{renderInline(it, onNavigate)}</li>)}
         </ol>,
       )
@@ -161,7 +164,7 @@ export default function MessageText({ text, onNavigate }: { text: string; onNavi
         i++
       }
       blocks.push(
-        <ul key={`ul-${i}`} className="my-1.5 pl-5 list-disc space-y-1 text-[13.5px] leading-relaxed text-slate-800">
+        <ul key={`ul-${i}`} className="my-1.5 pl-5 list-disc space-y-1 text-[13.5px] leading-relaxed text-foreground/90">
           {items.map((it, idx) => <li key={idx}>{renderInline(it, onNavigate)}</li>)}
         </ul>,
       )
@@ -183,7 +186,7 @@ export default function MessageText({ text, onNavigate }: { text: string; onNavi
       i++
     }
     blocks.push(
-      <p key={`p-${i}`} className="my-1.5 text-[13.5px] leading-relaxed text-slate-800 whitespace-pre-wrap break-words">
+      <p key={`p-${i}`} className="my-1.5 text-[13.5px] leading-relaxed text-foreground/90 whitespace-pre-wrap break-words">
         {renderInline(paraLines.join('\n'), onNavigate)}
       </p>,
     )

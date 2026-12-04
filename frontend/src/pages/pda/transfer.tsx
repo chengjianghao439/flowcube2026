@@ -33,13 +33,13 @@ function TransferCard({ order, phase, onTap }: { order: TransferOrder; phase: 'o
           <div className="min-w-0">
             <p className="font-mono font-semibold text-foreground whitespace-normal [overflow-wrap:anywhere]">{order.orderNo}</p>
             <PdaOverviewText>{`${order.fromWarehouseName} → ${order.toWarehouseName}`}</PdaOverviewText>
-            <p className="text-sm text-muted-foreground mt-0.5">{lineCount} 种商品 · 计划 {formatQty(planned)}</p>
+            <p className="text-sm text-muted-foreground mt-0.5 tabular-nums">{lineCount} 种商品 · 计划 {formatQty(planned)}</p>
           </div>
-          <SoftStatusLabel label={phase === 'out' ? '待出库' : '在途'} tone={phase === 'out' ? 'active' : 'warning'} />
+          <SoftStatusLabel label={phase === 'out' ? '待出库' : '在途'} tone={phase === 'out' ? 'active' : 'warning'} className="shrink-0" />
         </div>
         {phase === 'out'
-          ? <p className="text-xs text-muted-foreground">已出库 {formatQty(deducted)}</p>
-          : <p className="text-xs text-muted-foreground">已出库 {formatQty(deducted)} · 已入库 {formatQty(received)}</p>}
+          ? <p className="text-xs tabular-nums text-muted-foreground">已出库 {formatQty(deducted)}</p>
+          : <p className="text-xs tabular-nums text-muted-foreground">已出库 {formatQty(deducted)} · 已入库 {formatQty(received)}</p>}
         <Button size="pda" className="w-full" variant={phase === 'out' ? 'default' : 'outline'} onClick={onTap}>
           {phase === 'out' ? '调出仓扫码出库' : '调入仓扫码入库'}
         </Button>

@@ -44,9 +44,9 @@ export default function LabelRasterPreview({ elements, canvasWidthMm, canvasHeig
       {current?.image ? (
         <img src={current.image} alt="标签打印效果" draggable={false} style={{ width: '100%', height: '100%', imageRendering: 'pixelated' }} />
       ) : (
-        <div role={current?.error ? 'alert' : 'status'} className="absolute inset-x-2 top-2 z-40 rounded border bg-white/95 p-2 text-xs text-slate-700">
+        <div role={current?.error ? 'alert' : 'status'} className={`absolute inset-x-2 top-2 z-40 rounded border bg-popover/95 p-2 text-xs shadow-sm ${current?.error ? 'border-destructive/40 text-destructive-ink' : 'border-border text-popover-foreground'}`}>
           {current?.error || '正在生成标签预览…'}
-          {current?.error && <button type="button" onClick={() => setRetry(n => n + 1)} className="pointer-events-auto ml-2 underline">重新绘制</button>}
+          {current?.error && <button type="button" onClick={() => setRetry(n => n + 1)} className="pointer-events-auto ml-2 rounded underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">重新绘制</button>}
         </div>
       )}
     </div>

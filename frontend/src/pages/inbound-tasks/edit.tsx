@@ -1,6 +1,6 @@
 import { useContext, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { Loader2, Save, ShoppingCart } from 'lucide-react'
+import { Loader2, Save, ShoppingCart, Trash2 } from 'lucide-react'
 import { TabPathContext } from '@/components/layout/TabPathContext'
 import { ActionBar } from '@/components/shared/ActionBar'
 import { SectionCard } from '@/components/shared/SectionCard'
@@ -169,7 +169,7 @@ export default function InboundTaskEditPage() {
     <ActionBar title={baseline ? `编辑 ${baseline.context.task.taskNo}` : '编辑收货订单'}
         description="核对收货草稿的来源与商品明细。" rightActions={<>
       <Button variant="outline" onClick={() => confirmDirtyLeave({ dirtyKeys: [path], willNavigate: true, proceed: closeTab })}>取消编辑</Button>
-      <Button className="gap-1.5" disabled={blocked || !draft} onClick={() => { void save() }}>{recovery.busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}{recovery.busy ? '保存中…' : '保存修改'}</Button>
+      <Button className="gap-1.5" disabled={blocked || !draft} onClick={() => { void save() }}>{recovery.busy ? <Loader2 className="h-4 w-4 motion-safe:animate-spin" /> : <Save className="h-4 w-4" />}{recovery.busy ? '保存中…' : '保存修改'}</Button>
     </>} />
     {recoveryPanel}
     {recovery.error && <p role="alert" className="text-sm text-destructive-ink">{recovery.error}</p>}
@@ -178,12 +178,12 @@ export default function InboundTaskEditPage() {
     {!can(PERMISSIONS.INBOUND_ORDER_UPDATE) && <p className="text-sm text-warning-ink">没有收货订单编辑权限，原输入已保留。</p>}
     {ready && !editable(read.data?.task) && <p className="text-sm text-warning-ink">原单已不属于可编辑草稿，请核对；原输入已保留。</p>}
     {ready && baseline && read.data?.expectedEditFingerprint !== baseline.fingerprint && <p className="text-sm text-warning-ink">原单已变化，请重新打开核对；未保存输入已保留。</p>}
-    {!id && <p role="alert">收货订单编号无效</p>}
+    {!id && <p role="alert" className="rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm text-destructive-ink">收货订单编号无效</p>}
     {!draft && read.isLoading && <p className="p-6 text-sm text-muted-foreground">加载中…</p>}
     {draft && baseline && <div className="flex flex-col gap-4" hidden={!!read.error && [403, 404].includes(Number((read.error as { status?: number }).status))}>
       <SectionCard title="订单信息" compact><div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-        <div className="space-y-1.5"><label className="text-sm font-medium" htmlFor={`${prefix}-supplier`}>供应商</label><Input id={`${prefix}-supplier`} readOnly className="h-9" value={baseline.context.task.supplierName ?? '—'} /></div>
-        <div className="space-y-1.5"><label className="text-sm font-medium" htmlFor={`${prefix}-warehouse`}>仓库</label><Input id={`${prefix}-warehouse`} readOnly className="h-9" value={baseline.context.task.warehouseName ?? '—'} /></div>
+        <div className="space-y-1.5"><label className="text-sm font-medium" htmlFor={`${prefix}-supplier`}>供应商</label><Input id={`${prefix}-supplier`} readOnly className="h-9 bg-muted/50 text-muted-foreground" value={baseline.context.task.supplierName ?? '—'} /></div>
+        <div className="space-y-1.5"><label className="text-sm font-medium" htmlFor={`${prefix}-warehouse`}>仓库</label><Input id={`${prefix}-warehouse`} readOnly className="h-9 bg-muted/50 text-muted-foreground" value={baseline.context.task.warehouseName ?? '—'} /></div>
         <div data-entry-field="remark" className="space-y-1.5">
           <label className="text-sm font-medium" htmlFor={`${prefix}-remark`}>备注</label>
           <Input id={`${prefix}-remark`} className="h-9" aria-invalid={!!describedBy('remark', remarkError)} aria-describedby={describedBy('remark', remarkError)}
@@ -222,11 +222,11 @@ export default function InboundTaskEditPage() {
                     delete selected[item.purchaseItemId]
                     reportQuantityError(item.purchaseItemId, null)
                     patch({ selected })
-                  }}>✕</Button></td>
+                  }}><Trash2 className="h-4 w-4" aria-hidden /></Button></td>
               </tr>
             }} />
           </div>
-          <div className="desktop-order-total border-t border-border px-3 py-2 text-sm text-muted-body">商品明细：{rows.length} 行</div>
+          <div className="desktop-order-total border-t border-border px-3 py-2 text-sm tabular-nums text-muted-body">商品明细：{rows.length} 行</div>
         </>}
       </SectionCard>
       <PurchaseItemPickerDialog open={pickerOpen && !blocked} supplierId={baseline.context.supplierId} editTaskId={id!} readOwner={owner} canInteract={() => !blocked} initialSelection={draft.selected} onClose={() => setPickerOpen(false)} onConfirm={picked} />

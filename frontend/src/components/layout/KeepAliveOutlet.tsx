@@ -43,12 +43,20 @@ import TabErrorBoundary from '@/components/shared/TabErrorBoundary'
 // ── 加载占位 ──────────────────────────────────────────────────────────────────
 function PageLoader() {
   return (
-    <div className="flex h-32 items-center justify-center text-sm text-muted-foreground">
-      <svg className="mr-2 h-4 w-4 animate-spin" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
-        <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-        <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-      </svg>
-      加载中…
+    <div className="space-y-4" role="status" aria-label="页面加载中">
+      <div className="flex items-center justify-between gap-4">
+        <div className="h-7 w-40 rounded-md bg-muted motion-safe:animate-pulse" />
+        <div className="h-9 w-24 rounded-md bg-muted motion-safe:animate-pulse" />
+      </div>
+      <div className="h-12 w-full rounded-lg border border-border bg-card p-3">
+        <div className="h-full w-2/3 rounded bg-muted/70 motion-safe:animate-pulse" />
+      </div>
+      <div className="rounded-lg border border-border bg-card p-4 space-y-3">
+        {Array.from({ length: 5 }).map((_, idx) => (
+          <div key={idx} className="h-8 w-full rounded bg-muted/60 motion-safe:animate-pulse" />
+        ))}
+      </div>
+      <span className="sr-only">加载中…</span>
     </div>
   )
 }
@@ -173,6 +181,13 @@ export function KeepAliveOutlet() {
         <div className="card-base w-full max-w-xl p-6 text-center">
           <h2 className="text-lg font-semibold text-foreground">页面不存在</h2>
           <p className="mt-2 text-sm text-muted-foreground">这个地址没有对应的页面，请从顶部导航进入。</p>
+          <button
+            type="button"
+            onClick={() => navigate(HOME_TAB.path, { replace: true })}
+            className="mt-4 inline-flex h-9 items-center justify-center rounded-md border border-border bg-card px-4 text-sm font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            返回首页
+          </button>
         </div>
       </div>
     )

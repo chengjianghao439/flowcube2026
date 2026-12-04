@@ -11,7 +11,7 @@ interface CustomerPriceHistoryHintProps {
  */
 export function CustomerPriceHistoryHint({ history, disabled = false, onSelect }: CustomerPriceHistoryHintProps) {
   const latest = history?.[0]
-  if (!latest) return <span className="text-muted-foreground/50">—</span>
+  if (!latest) return <span className="text-muted-foreground">—</span>
   return (
     <button
       type="button"

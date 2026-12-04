@@ -11,10 +11,10 @@ import { useMutation, useInfiniteQuery, useQueryClient } from '@tanstack/react-q
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { parseBarcode } from '@/utils/barcode'
 import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
-import PdaHeader from '@/components/pda/PdaHeader'
-import PdaCard from '@/components/pda/PdaCard'
+import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaSection from '@/components/pda/PdaSection'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
+import PdaDialog from '@/components/pda/PdaDialog'
 import PdaFlash from '@/components/pda/PdaFlash'
 import { PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { Button } from '@/components/ui/button'
@@ -70,6 +70,7 @@ export default function PdaShipPage() {
   const [info, setInfo]       = useState<PackageShipInfo | null>(null)
   const [loading, setLoading] = useState(false)
   const [doneTaskId, setDoneTaskId] = useState<number | null>(null)
+  const [pendingShipTask, setPendingShipTask] = useState<{ id: number; taskNo: string; partyName?: string | null; warehouseName?: string | null; totalRequired: number } | null>(null)
   const [verifiedBarcodes, setVerifiedBarcodes] = useState<string[]>([])
   const [lastScannedBarcode, setLastScannedBarcode] = useState<string | null>(null)
 
@@ -259,9 +260,9 @@ export default function PdaShipPage() {
   )
 
   if (info && doneTaskId === info.warehouseTaskId) return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-background px-6 text-center">
+    <div className="flex min-h-dvh flex-col items-center justify-center bg-background px-6 pt-[max(1.5rem,env(safe-area-inset-top))] pb-[max(1.5rem,env(safe-area-inset-bottom))] text-center">
       {recoveryNotice}
-      <Truck className="h-16 w-16 text-primary mb-6" />
+      <Truck className="h-16 w-16 text-primary mb-6" aria-hidden="true" />
       <h2 className="text-2xl font-bold text-foreground">本任务出库完成！</h2>
       <p className="text-muted-foreground mt-2 mb-1">仓库任务 <span className="font-mono font-semibold text-foreground">{info.taskNo}</span></p>
       <p className="text-muted-foreground mb-8">本批已发往 {info.customerName}，整单进度请查看销售单。</p>
@@ -292,7 +293,11 @@ export default function PdaShipPage() {
   // BODY_SPLIT
   return (
     <div className="flex min-h-screen flex-col bg-background">
-      <PdaHeader title="出库确认" onBack={() => navigate('/pda')} />
+      <PdaHeader
+        title="出库确认"
+        onBack={() => navigate('/pda')}
+        right={!info ? <PdaRefreshButton onRefresh={() => { void returnOutQuery.refetch() }} /> : undefined}
+      />
 
       <PdaFlash flash={flash} />
 
@@ -309,50 +314,52 @@ export default function PdaShipPage() {
           {/* 待出库的退货任务：没有包裹/物流箱码，只能从这里出库。扫到箱码后让位给单据详情。 */}
           {!info && returnOutTasks.length > 0 && (
             <PdaSection title={`待出库的退货任务（${returnOutTotal}）`}>
-              <p className="mb-3 text-xs leading-5 text-muted-foreground">
-                退货出库没有物流箱码，请直接点单据出库。
-              </p>
-              <div className="space-y-2">
-                {returnOutTasks.map(t => (
-                  <div key={t.id} className="rounded-xl border border-border bg-card px-3 py-3">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="font-mono text-sm font-semibold text-foreground">{t.taskNo}</span>
-                          <SoftStatusLabel
-                            label={t.taskType === 'sale_return_out' ? '返货出库' : '采购退货'}
-                            tone={t.taskType === 'sale_return_out' ? 'active' : 'draft'}
-                          />
+              <div className="p-3.5 space-y-3">
+                <p className="text-xs leading-5 text-muted-foreground">
+                  退货出库没有物流箱码，请核对单据后点击确认出库。
+                </p>
+                <div className="space-y-2.5">
+                  {returnOutTasks.map(t => (
+                    <div key={t.id} className="rounded-xl border border-border bg-background/60 px-3 py-3">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono text-sm font-semibold text-foreground">{t.taskNo}</span>
+                            <SoftStatusLabel
+                              label={t.taskType === 'sale_return_out' ? '返货出库' : '采购退货'}
+                              tone={t.taskType === 'sale_return_out' ? 'active' : 'draft'}
+                            />
+                          </div>
+                          <p className="mt-1 text-xs text-muted-foreground tabular-nums">
+                            {t.partyName || t.warehouseName} · {t.itemCount} 种商品 · 共 {t.totalRequired} 件
+                          </p>
                         </div>
-                        <p className="mt-1 text-xs text-muted-foreground">
-                          {t.partyName || t.warehouseName} · {t.itemCount} 种商品 · 共 {t.totalRequired} 件
-                        </p>
                       </div>
+                      <Button
+                        size="pda"
+                        className="mt-3 w-full"
+                        disabled={shipMut.isPending || shipAction.submitBlocked}
+                        onClick={() => setPendingShipTask(t)}
+                      >
+                        {shipMut.isPending ? '出库中…' : '确认出库'}
+                      </Button>
                     </div>
-                    <Button
-                      size="pda"
-                      className="mt-3 w-full"
-                      disabled={shipMut.isPending || shipAction.submitBlocked}
-                      onClick={() => shipMut.mutate({ taskId: t.id, fromList: true })}
-                    >
-                      {shipMut.isPending ? '出库中…' : '确认出库'}
-                    </Button>
-                  </div>
-                ))}
+                  ))}
+                </div>
+                {returnOutQuery.hasNextPage && (
+                  <Button
+                    variant="outline"
+                    size="pda"
+                    className="w-full"
+                    disabled={returnOutQuery.isFetchingNextPage}
+                    onClick={() => void returnOutQuery.fetchNextPage()}
+                  >
+                    {returnOutQuery.isFetchingNextPage
+                      ? '加载中…'
+                      : `加载更多（已显示 ${returnOutTasks.length} / 共 ${returnOutTotal}）`}
+                  </Button>
+                )}
               </div>
-              {returnOutQuery.hasNextPage && (
-                <Button
-                  variant="outline"
-                  size="pda"
-                  className="mt-3 w-full"
-                  disabled={returnOutQuery.isFetchingNextPage}
-                  onClick={() => void returnOutQuery.fetchNextPage()}
-                >
-                  {returnOutQuery.isFetchingNextPage
-                    ? '加载中…'
-                    : `加载更多（已显示 ${returnOutTasks.length} / 共 ${returnOutTotal}）`}
-                </Button>
-              )}
             </PdaSection>
           )}
 
@@ -360,20 +367,22 @@ export default function PdaShipPage() {
             <>
               {/* 订单信息 */}
               <PdaSection title="订单信息">
-                <div className="flex items-center justify-between -mt-1 mb-1">
-                  <span className="text-xs text-muted-foreground">仓库任务状态</span>
-                  <SoftStatusLabel label={currentWarehouseStatusName ?? '—'} tone={currentWarehouseStatusTone} />
-                </div>
-                {!currentCanShip ? (
-                  <div className="mb-3 rounded-xl border border-warning/30 bg-warning/10 px-3 py-2 text-xs leading-5 text-warning-ink">
-                    {shipBlockedMessage(info)}
+                <div className="space-y-3 p-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs text-muted-foreground">仓库任务状态</span>
+                    <SoftStatusLabel label={currentWarehouseStatusName ?? '—'} tone={currentWarehouseStatusTone} />
                   </div>
-                ) : null}
-                <dl className="space-y-3 p-4 text-sm">
-                  {[['任务号', info.taskNo], ['客户', info.customerName], ['仓库', info.warehouseName], ['箱数/总件', `${totalBoxes}箱/${formatQty(totalQty)}件`]].map(([label, value]) => <div key={label} className="grid grid-cols-[5rem_minmax(0,1fr)] gap-3">
-                    <dt className="text-muted-foreground">{label}</dt><dd className="min-w-0 font-medium [overflow-wrap:anywhere]">{value || '—'}</dd>
-                  </div>)}
-                </dl>
+                  {!currentCanShip ? (
+                    <div role="status" className="rounded-xl border border-warning/30 bg-warning/10 px-3 py-2 text-xs leading-5 text-warning-ink">
+                      {shipBlockedMessage(info)}
+                    </div>
+                  ) : null}
+                  <dl className="space-y-2.5 text-sm">
+                    {[['任务号', info.taskNo], ['客户', info.customerName], ['仓库', info.warehouseName], ['箱数/总件', `${totalBoxes}箱/${formatQty(totalQty)}件`]].map(([label, value]) => <div key={label} className="grid grid-cols-[5rem_minmax(0,1fr)] gap-3">
+                      <dt className="text-muted-foreground">{label}</dt><dd className="min-w-0 font-medium tabular-nums [overflow-wrap:anywhere]">{value || '—'}</dd>
+                    </div>)}
+                  </dl>
+                </div>
               </PdaSection>
 
               {/* 逐箱核对进度与当前箱内容 */}
@@ -407,7 +416,7 @@ export default function PdaShipPage() {
                                 <PdaProductIdentity code={item.productCode} name={item.productName} view="detail" />
                                 {item.labelBarcode && <p className="font-mono text-[11px] text-muted-foreground">标签：{item.labelBarcode}</p>}
                               </div>
-                              <span className="font-bold text-primary shrink-0 ml-2">{formatQty(item.qty)}{item.unit}</span>
+                              <span className="font-bold tabular-nums text-primary shrink-0 ml-2">{formatQty(item.qty)}{item.unit}</span>
                             </div>
                           ))}
                         </div>
@@ -486,22 +495,19 @@ export default function PdaShipPage() {
 
       <PdaBottomBar>
         {info ? (
-          <PdaCard className="flex items-center justify-between gap-2">
-            <span className="min-w-0 break-words text-sm text-muted-foreground">{info.taskNo} · {info.customerName}</span>
-            <div className="flex shrink-0 items-center gap-2">
-              <span className="text-sm font-bold text-foreground">
-                {totalBoxes > 0 ? `${verifiedCount}/${totalBoxes} 箱` : '0 箱'}
-              </span>
-              <button
-                type="button"
-                className="min-h-11 px-2 text-xs text-muted-foreground hover:text-foreground"
-                disabled={shipMut.isPending || shipAction.submitBlocked}
-                onClick={resetActiveTask}
-              >
-                切换
-              </button>
-            </div>
-          </PdaCard>
+          <div className="flex items-center justify-between gap-2 px-0.5 text-xs">
+            <span className="min-w-0 break-words text-muted-foreground">
+              {info.taskNo} · {info.customerName} · <b className="text-foreground tabular-nums">{totalBoxes > 0 ? `${verifiedCount}/${totalBoxes} 箱` : '0 箱'}</b>
+            </span>
+            <button
+              type="button"
+              className="min-h-11 shrink-0 rounded-md px-2 text-xs font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              disabled={shipMut.isPending || shipAction.submitBlocked}
+              onClick={resetActiveTask}
+            >
+              切换
+            </button>
+          </div>
         ) : null}
         {info && currentCanShip ? (
           <Button
@@ -523,6 +529,35 @@ export default function PdaShipPage() {
         <PdaScanner onScan={handleScan} placeholder="扫描物流码或箱码" busy={loading || shipMut.isPending} disabled={loading || shipMut.isPending || shipAction.submitBlocked} />
         {shipMut.isPending && <div className="flex items-center justify-center gap-2 py-1"><PdaLoading size={16} /><span className="text-xs text-muted-foreground">出库中…</span></div>}
       </PdaBottomBar>
+
+      {pendingShipTask && (
+        <PdaDialog
+          title="确认退货任务出库"
+          description="出库后不可撤回，请核对实物后再确认。"
+          onDismiss={() => setPendingShipTask(null)}
+          footer={
+            <div className="flex gap-2">
+              <Button variant="outline" size="pda" className="flex-1" onClick={() => setPendingShipTask(null)}>取消</Button>
+              <Button
+                size="pda"
+                className="flex-1"
+                disabled={shipMut.isPending || shipAction.submitBlocked}
+                onClick={() => {
+                  const targetId = pendingShipTask.id
+                  setPendingShipTask(null)
+                  shipMut.mutate({ taskId: targetId, fromList: true })
+                }}
+              >
+                确认出库
+              </Button>
+            </div>
+          }
+        >
+          <p className="text-sm text-foreground">
+            任务 <span className="font-mono font-semibold">{pendingShipTask.taskNo}</span>（{pendingShipTask.partyName || pendingShipTask.warehouseName || '—'}，共 <span className="tabular-nums font-semibold">{pendingShipTask.totalRequired}</span> 件）
+          </p>
+        </PdaDialog>
+      )}
 
     </div>
   )

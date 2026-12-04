@@ -74,7 +74,7 @@ export default function KitsPage() {
     <KeywordQueryDialog open={queryOpen} dialogId="kits-query" title="查询成套配件"
       label="关键词" placeholder="按编码、名称、型号、颜色或供应商型号搜索" maxLength={100} initial={keyword}
       onClose={() => setQueryOpen(false)} onApply={value => updateKeyword(value.trim())} />
-    {query.isError ? <QueryErrorState error={query.error} title="成套配件加载失败" onRetry={() => void query.refetch()} /> : <KitsTable columns={columns} data={query.data?.list ?? EMPTY_KITS} loading={query.isLoading} emptyText="暂无成套配件；有维护权限的员工可添加固定商品组成。" columnStorageKey="kits-v3" fluid scrollLabel="成套配件表格" virtualized preserveFocus retainFocusedRow={editor != null || !!deleting} />}
+    {query.isError ? <QueryErrorState error={query.error} title="成套配件加载失败" onRetry={() => void query.refetch()} /> : <KitsTable columns={columns} data={query.data?.list ?? EMPTY_KITS} loading={query.isLoading} isFetching={query.isFetching} emptyText="暂无成套配件；有维护权限的员工可添加固定商品组成。" columnStorageKey="kits-v3" fluid scrollLabel="成套配件表格" virtualized preserveFocus retainFocusedRow={editor != null || !!deleting} />}
     {!query.isError && !query.isLoading && query.data && !query.data.truncated && <ListSummary total={total} />}
     {editor != null && <KitEditor key={editor} id={editor} source={query.readOwner} onClose={() => setEditor(null)} />}
     {deleting && <DeleteKitDialog initial={deleting} readOwner={query.readOwner} onClose={() => setDeleting(null)} />}

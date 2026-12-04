@@ -15,6 +15,7 @@ import DataTable from '@/components/shared/DataTable'
 import ListSummary from '@/components/shared/ListSummary'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
+import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { confirmAction as confirm } from '@/lib/confirm'
 import { toast } from '@/lib/toast'
@@ -77,7 +78,7 @@ export default function AccountingPeriodsPage() {
   }
 
   const columns: TableColumn<AccountingPeriod>[] = [
-    { key: 'period', title: '会计期间', width: 120, render: v => <span className="font-semibold">{fmtPeriod(v as string)}</span> },
+    { key: 'period', title: '会计期间', width: 120, render: v => <span className="font-semibold tabular-nums">{fmtPeriod(v as string)}</span> },
     {
       key: 'closed', title: '状态', width: 100,
       render: (_, r) => r.closed
@@ -94,8 +95,8 @@ export default function AccountingPeriodsPage() {
         ? <SoftStatusLabel label={CLOSING_STATUS_LABELS[r.yearClosingStatus] ?? r.yearClosingStatus} tone={closingTone(r.yearClosingStatus)} />
         : <span className="text-muted-foreground">—</span>,
     },
-    { key: 'closedByName', title: '结账人', width: 100, render: v => (v as string) || '—' },
-    { key: 'closedAt', title: '结账时间', width: 160, render: v => v ? formatDisplayDateTime(v) : '—' },
+    { key: 'closedByName', title: '结账人', width: 100, render: v => (v as string) || <span className="text-muted-foreground">—</span> },
+    { key: 'closedAt', title: '结账时间', width: 160, render: v => v ? <span className="tabular-nums">{formatDisplayDateTime(v)}</span> : <span className="text-muted-foreground">—</span> },
     {
       key: 'id', title: '操作', width: 148,
       render: (_, row) => {
@@ -126,26 +127,20 @@ export default function AccountingPeriodsPage() {
       {!isError && data && !isLoading && <ListSummary total={data.length} unit="个" />}
 
       {/* 生成结转确认 */}
-      <Dialog open={!!generating} onOpenChange={v => !v && setGenerating(null)}>
-        <DialogContent className="fc-form-dialog sm:max-w-xl">
-          <DialogHeader description={<>{<>
-            确认 {generating && fmtPeriod(generating.period)} 的期末结转凭证
-            {generating?.closingStatus === 'current' ? '重新生成（结转后又有新发生额时会更新金额）' : '？'} 按本期损益或年终结转所需金额生成凭证。
-          </>}</>}><DialogTitle>生成结转凭证</DialogTitle></DialogHeader>
-
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setGenerating(null)} disabled={genMut.isPending}>取消</Button>
-            <Button onClick={() => generating && genMut.mutate(generating.period)} disabled={!canManage || isError || genMut.isPending}>{genMut.isPending ? '生成中…' : '生成'}</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <ConfirmDialog
+        open={!!generating && canManage && !isError}
+        title="生成结转凭证"
+        description={`确认 ${generating ? fmtPeriod(generating.period) : ''} 的期末结转凭证${generating?.closingStatus === 'current' ? '重新生成（结转后又有新发生额时会更新金额）' : '？'} 按本期损益或年终结转所需金额生成凭证。`}
+        confirmText="生成"
+        loading={genMut.isPending}
+        onConfirm={() => { if (generating && canManage && !isError) genMut.mutate(generating.period) }}
+        onCancel={() => setGenerating(null)}
+      />
 
       {/* 结账确认 */}
       <Dialog open={!!closing} onOpenChange={v => !v && !closeMut.isPending && setClosing(null)}>
         <DialogContent className="fc-form-dialog sm:max-w-xl">
-          <DialogHeader description={<>{<>
-            确认结账 {closing && fmtPeriod(closing.period)}？结账后该期间凭证锁定，账面视为已确认；如需调整须反结账。
-          </>}</>}><DialogTitle>结账</DialogTitle></DialogHeader>
+          <DialogHeader description={`确认结账 ${closing ? fmtPeriod(closing.period) : ''}？结账后该期间凭证锁定，账面视为已确认；如需调整须反结账。`}><DialogTitle>结账</DialogTitle></DialogHeader>
 
           {closeMut.isError && (
             <div className="fc-form-dialog-body">

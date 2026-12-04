@@ -27,8 +27,8 @@
 .fc-filter-bar-filters:empty { display:none; }
 .desktop-workspace .fc-filter-bar-underline { border-bottom:1px solid hsl(var(--border)); }
 .desktop-workspace .fc-filter-bar-underline > .fc-underline-tabs { border-bottom:0; }
-/* 精修规则仅覆盖浅色电脑端；暗色与 PDA 由既有组件样式负责。 */
-@scope (:root:not(.dark):not(:has(:where(.pda-root,#pda-username)))) {
+/* 精修规则覆盖浅色与暗色电脑端（全部走语义令牌）；PDA 由既有组件样式负责。 */
+@scope (:root:not(:has(:where(.pda-root,#pda-username)))) {
 /* ERP refinement: approved website materials + the original compact application reference.
    The layout owns these tokens. Portals receive them only while the ERP shell exists. */
 .desktop-shell-sample,
@@ -42,9 +42,13 @@ body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog,.fc-sheet,[data-ra
   font-family:"Inter","Noto Sans SC","PingFang SC","Microsoft YaHei",sans-serif;
   font-variant-numeric:tabular-nums;
 }
+:scope.dark :is(.desktop-shell-sample,.desktop-page-sample,.desktop-workspace),
+:scope.dark body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog,.fc-sheet,[data-radix-popper-content-wrapper]) {
+  --desktop-shadow-menu:0 16px 40px rgb(0 0 0 / 56%),0 0 0 1px hsl(217 24% 28% / 0.55);
+}
 
 /* Keep the full navigation and workspace tabs, with a quieter visual hierarchy. */
-.desktop-shell-sample > header { background:hsl(var(--card) / .86); backdrop-filter:blur(16px) saturate(1.4); -webkit-backdrop-filter:blur(16px) saturate(1.4); border-bottom:1px solid hsl(var(--border)); }
+.desktop-shell-sample > header { background:hsl(var(--card)); border-bottom:1px solid hsl(var(--border)); }
 .desktop-shell-sample .desktop-topbar { min-height:54px; padding:6px 20px; gap:12px; }
 .desktop-shell-sample .desktop-nav nav { gap:2px; }
 .desktop-shell-sample .desktop-nav nav :is(a,button) { padding:7px 10px; font-size:13px; font-weight:500; border-radius:8px; }
@@ -57,7 +61,7 @@ body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog,.fc-sheet,[data-ra
 .desktop-shell-sample .desktop-tabs [role="tab"][aria-selected="true"] { color:hsl(var(--foreground)); font-weight:600; }
 
 :is(.desktop-page-sample,.desktop-workspace) { width:100%; min-width:0; max-width:none; margin-inline:auto; color:hsl(var(--foreground)); font-size:13.5px; }
-:is(.desktop-page-sample,.desktop-workspace) h1 { font-size:22px; font-weight:600; line-height:1.4; letter-spacing:-.025em; }
+:is(.desktop-page-sample,.desktop-workspace) :is(.desktop-page-heading,.desktop-action-bar) h1 { font-size:22px; font-weight:600; line-height:1.4; letter-spacing:-.025em; }
 .desktop-workspace .desktop-page-heading { margin-block:0 20px; }
 .desktop-workspace .desktop-page-heading + * { margin-top:0; }
 .desktop-workspace .desktop-page-header { gap:12px 16px; min-height:36px; }
@@ -193,7 +197,8 @@ body:has(.desktop-shell-sample) .fc-form-dialog .desktop-entry-controls .fc-sele
 .desktop-workspace .desktop-inbound-facts { gap:12px 28px; font-size:13px; line-height:1.7; }
 :is(.desktop-workspace,body:has(.desktop-shell-sample) .fc-dialog,body:has(.desktop-shell-sample) .fc-app-dialog) [data-inbound-entry-table] { font-size:13px; }
 :is(.desktop-workspace,body:has(.desktop-shell-sample) .fc-dialog,body:has(.desktop-shell-sample) .fc-app-dialog) [data-inbound-entry-table] td { padding-block:10px; }
-body:has(.desktop-shell-sample) .fc-sheet { --background:0 0% 100%; color:hsl(var(--foreground)); box-shadow:-16px 0 64px rgb(var(--shadow-ink) / 12%); }
+body:has(.desktop-shell-sample) .fc-sheet { --background:var(--card); color:hsl(var(--foreground)); box-shadow:-16px 0 64px rgb(var(--shadow-ink) / 12%); }
+:scope.dark body:has(.desktop-shell-sample) .fc-sheet { box-shadow:-16px 0 64px rgb(0 0 0 / 56%),-1px 0 0 hsl(var(--border)); }
 body:has(.desktop-shell-sample) .fc-sheet-overlay { background:rgb(var(--shadow-ink) / 28%); }
 body:has(.desktop-shell-sample) .desktop-container-drawer { width:min(640px,100vw); }
 body:has(.desktop-shell-sample) .desktop-container-header { padding:22px 24px; padding-right:48px; text-align:left; }
@@ -251,11 +256,15 @@ body:has(.desktop-shell-sample) .desktop-wave-items td { padding-block:10px; }
 /* Radix portals sit beside AppLayout. Conditional ownership keeps these styles out of PDA. */
 body:has(.desktop-shell-sample) .fc-dialog-overlay,
 .fc-dialog-overlay:has(+ .fc-update-dialog) { background:rgb(var(--shadow-ink) / 28%); }
+:scope.dark body:has(.desktop-shell-sample) .fc-dialog-overlay,
+:scope.dark .fc-dialog-overlay:has(+ .fc-update-dialog),
+:scope.dark body:has(.desktop-shell-sample) .fc-sheet-overlay { background:rgb(var(--shadow-ink) / 56%); }
 /* Radix 对话框的门户并列挂在 body 下。保留每层遮罩的交互，只让最上层着色。 */
 body:has(.desktop-shell-sample) > .fc-dialog-overlay:has(~ .fc-dialog-overlay) { background:transparent; }
+:scope.dark body:has(.desktop-shell-sample) > .fc-dialog-overlay:has(~ .fc-dialog-overlay) { background:transparent; }
 body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog),
 .fc-update-dialog {
-  --background:0 0% 100%;
+  --background:var(--card);
   border-radius:16px;
   font-size:13.5px; box-shadow:0 24px 64px rgb(var(--shadow-ink) / 16%);
 }
@@ -267,7 +276,7 @@ body:has(.desktop-shell-sample) .fc-query-dialog-content > .grid { padding:20px;
 body:has(.desktop-shell-sample) .fc-query-dialog-content .fc-query-date-start { grid-column-start:1; }
 body:has(.desktop-shell-sample) .fc-query-dialog-content .fc-field-label { font-size:12px; line-height:18px; color:hsl(var(--muted-foreground)); }
 body:has(.desktop-shell-sample) .fc-payment-query .grid > * { min-width:0; }
-body:has(.desktop-shell-sample) .fc-payment-query .flex > .fc-date-picker { min-width:0; flex:1; }
+body:has(.desktop-shell-sample) .fc-payment-query .flex > :is(.fc-date-picker,.fc-date-picker-wrap) { min-width:0; flex:1; }
 body:has(.desktop-shell-sample) .fc-app-dialog-description { overflow-wrap:anywhere; }
 body:has(.desktop-shell-sample) .fc-category-menu { display:flex; flex-direction:column; max-height:min(440px,var(--radix-dropdown-menu-content-available-height)); }
 body:has(.desktop-shell-sample) .fc-category-menu > :not(.fc-category-options) { flex-shrink:0; }
@@ -276,10 +285,10 @@ body:has(.desktop-shell-sample) .fc-category-menu :is(.fc-category-level,.fc-cat
 body:has(.desktop-shell-sample) .fc-category-menu .fc-category-row { min-height:34px; border-color:transparent; border-radius:7px; background:transparent; padding:7px 10px; font-size:13px; line-height:20px; }
 body:has(.desktop-shell-sample) .fc-category-menu .fc-category-row:is(:hover,[aria-expanded="true"]) { background:hsl(var(--muted) / .7); }
 body:has(.desktop-shell-sample) .fc-category-menu .fc-category-row:focus-visible { outline:2px solid hsl(var(--ring)); outline-offset:-2px; }
-body:has(.desktop-shell-sample) .fc-category-menu .fc-category-row[aria-pressed="true"] { background:hsl(var(--primary) / .08); color:hsl(var(--primary)); }
+body:has(.desktop-shell-sample) .fc-category-menu .fc-category-row[aria-pressed="true"] { background:hsl(var(--accent)); color:hsl(var(--accent-foreground)); }
 body:has(.desktop-shell-sample) .fc-category-menu .fc-category-children { margin-left:17px; border:0; border-left:1px solid hsl(var(--border)); border-radius:0; background:transparent; padding:0 0 0 8px; }
 body:has(.desktop-shell-sample) .fc-category-menu .fc-category-caption { margin-bottom:4px; border:0; border-radius:0; background:transparent; padding:7px 10px; font-size:12px; line-height:18px; }
-body:has(.desktop-shell-sample) .fc-app-dialog-footer { background:hsl(var(--surface-subtle)); border-color:hsl(var(--border)); border-radius:0 0 15px 15px; }
+body:has(.desktop-shell-sample) .fc-app-dialog-footer { background:hsl(var(--surface-subtle)); border-color:hsl(var(--border)); border-radius:0 0 calc(var(--radius-dialog) - 1px) calc(var(--radius-dialog) - 1px); }
 body:has(.desktop-shell-sample) .fc-app-dialog-footer .fc-button { height:36px; font-size:13px; }
 body:has(.desktop-shell-sample) [data-radix-popper-content-wrapper] > :is([role="menu"],[role="listbox"],[role="dialog"]) { border-radius:10px; box-shadow:var(--desktop-shadow-menu); }
 
@@ -291,8 +300,8 @@ body:has(.desktop-shell-sample) [data-radix-popper-content-wrapper] > :is([role=
   :is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) :is(.fc-input,textarea:not(:where(.fc-composite-input)),.fc-picker-trigger,.fc-select-trigger,.fc-date-picker > input) {
     transition:background-color 140ms ease-out,border-color 140ms ease-out,box-shadow 140ms ease-out;
   }
-  :is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) :is(.fc-picker-trigger,.fc-select-trigger,.fc-date-picker > input):hover:not(:disabled) {
-    border-color:hsl(var(--input)); background-color:hsl(var(--card));
+  :is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) :is(.fc-input:not([type="checkbox"]):not([type="radio"]):not([type="file"]),.fc-picker-trigger,.fc-select-trigger,.fc-date-picker > input):hover:not(:disabled) {
+    border-color:color-mix(in srgb,hsl(var(--foreground)) 26%,hsl(var(--input))); background-color:hsl(var(--card));
   }
 }
 :is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) .fc-picker-trigger { display:flex; align-items:center; justify-content:space-between; gap:12px; }
@@ -373,6 +382,9 @@ body:has(.desktop-shell-sample) .fc-app-dialog-header > button { border-radius:6
 body:has(.desktop-shell-sample) .fc-icon-tooltip {
   max-width:min(240px,calc(100vw - 24px)); border-radius:8px; font-size:12px;
   box-shadow:0 4px 16px rgb(var(--shadow-ink) / 10%); pointer-events:none;
+}
+:scope.dark body:has(.desktop-shell-sample) .fc-icon-tooltip {
+  box-shadow:0 8px 24px rgb(0 0 0 / 50%),0 0 0 1px hsl(217 24% 28% / 0.55);
 }
 body:has(.desktop-shell-sample) .fc-icon-tooltip[data-state="delayed-open"] { animation:desktop-tool-open 140ms ease-out; }
 .desktop-workspace .fc-status-label { border-radius:5px; padding:1px 7px; font-size:11.5px; line-height:18px; font-weight:500; white-space:nowrap; }
@@ -531,9 +543,9 @@ body:has(.desktop-shell-sample)   .fc-audit-detail .fc-detail-row { grid-templat
   padding:11px 13px;
   border:1px solid hsl(var(--border));
   border-radius:10px;
-  background:hsl(var(--card));
-  color:hsl(var(--foreground));
-  box-shadow:0 4px 18px rgb(var(--shadow-ink) / .07),0 1px 3px rgb(var(--shadow-ink) / .03);
+  background:hsl(var(--popover));
+  color:hsl(var(--popover-foreground));
+  box-shadow:var(--shadow-popover);
   font-size:12px;
   line-height:1.5;
   white-space:normal;
@@ -575,10 +587,11 @@ body:has(.desktop-shell-sample) .fc-order-activity .fc-order-facts > [data-long]
 .desktop-workspace .recharts-surface:focus-visible { outline:2px solid hsl(var(--ring)); outline-offset:2px; border-radius:6px; }
 @media (prefers-reduced-motion:reduce) {
   .desktop-shell-sample :is(.fc-button,[role="tab"],.desktop-table tbody > tr),
+  .fc-update-dialog,
   body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog,.fc-dialog-overlay,.fc-sheet,.fc-sheet-overlay,[data-radix-popper-content-wrapper]) { animation:none !important; transition:none !important; }
   body:has(.desktop-shell-sample) :is(.fc-popover,.fc-select-menu,.fc-dropdown-menu,.fc-select-trigger,.fc-select-trigger > svg,.fc-picker-trigger,.fc-date-picker > input,.fc-input,textarea) { animation:none !important; transition:none !important; }
   body:has(.desktop-shell-sample) :is(.fc-icon-tooltip,.fc-character-count),
-  .desktop-workspace .fc-segmented-option { animation:none !important; transition:none !important; }
+  .desktop-workspace :is(.fc-segmented-option,.fc-underline-tabs > :is(a,button)) { animation:none !important; transition:none !important; }
 }
 
 /* 电脑端弹窗：提示或用途只占标题下同一位置，PDA 保持原样。 */
@@ -597,8 +610,8 @@ body:has(.desktop-shell-sample) [data-radix-popper-content-wrapper] :is([role="m
 /* ── v2 列表页精修（针对"列表页平铺发闷、弹窗反而好"的反馈）──
    思路：弹窗好看在卡片构图与层级；列表页缺的是层级与降噪。 */
 /* 行操作主按钮降噪：雾面底深蓝字，不再一列实心深蓝抢眼；悬停才实心 */
-.desktop-workspace .desktop-table .fc-button.bg-primary { background:hsl(var(--blue-10)); color:hsl(var(--primary-action)); }
-.desktop-workspace .desktop-table .fc-button.bg-primary:hover { background:hsl(var(--primary-action)); color:hsl(var(--card)); }
+.desktop-workspace .desktop-table .fc-button.bg-primary { background:hsl(var(--blue-10)); color:hsl(var(--accent-foreground)); }
+.desktop-workspace .desktop-table .fc-button.bg-primary:hover { background:hsl(var(--primary-action)); color:hsl(var(--primary-foreground)); }
 /* 表头给一层极淡的灰，与白行拉开结构；表头字加深一档 */
 :is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) :is(.fc-table-header-cell,.data-table-header > tr > th,.data-table-header-surface > th,.fc-report-table > thead > tr > th) { background:hsl(var(--surface-subtle)); font-weight:600; }
 .desktop-workspace :is(.data-table-header,.data-table-header-surface) { background:hsl(var(--surface-subtle)); }
@@ -608,7 +621,7 @@ body:has(.desktop-shell-sample) [data-radix-popper-content-wrapper] :is([role="m
 /* 行高略放，呼吸感向弹窗看齐 */
 .desktop-workspace .desktop-table td:not([colspan]) { padding-block:11px; }
 /* 页头标题升一号，层级立起来 */
-:is(.desktop-page-sample,.desktop-workspace) h1 { font-size:24px; }
+:is(.desktop-page-sample,.desktop-workspace) :is(.desktop-page-heading,.desktop-action-bar) h1 { font-size:24px; }
 
 /* ── v3 深读修正：回到组件自身的布局语言，只改样式值 ──
    依据：OrderStatusFilter 是下划线页签（border-b-2 + data-state）、WorkspaceTabs 是
@@ -631,10 +644,10 @@ body:has(.desktop-shell-sample) [data-radix-popper-content-wrapper] :is([role="m
 .desktop-shell-sample .desktop-tabs [role="presentation"] > span.absolute { display:block; }
 /* 行操作分体按钮 .fc-table-actions：边框组圆角 + 主按钮降噪（雾面→悬停实心深蓝） */
 .desktop-workspace .desktop-table .fc-table-actions { border-radius:var(--radius-button); }
-.desktop-workspace .desktop-table .fc-table-actions > button:is(.bg-primary,.bg-transparent) { background:hsl(var(--blue-10)); color:hsl(var(--primary-action)); }
-.desktop-workspace .desktop-table .fc-table-actions > button:is(.bg-primary,.bg-transparent):hover { background:hsl(var(--primary-action)); color:hsl(var(--card)); }
-.desktop-workspace .desktop-table button.fc-table-actions:is(.bg-primary,.bg-transparent) { background:hsl(var(--blue-10)); color:hsl(var(--primary-action)); }
-.desktop-workspace .desktop-table button.fc-table-actions:is(.bg-primary,.bg-transparent):hover { background:hsl(var(--primary-action)); color:hsl(var(--card)); }
+.desktop-workspace .desktop-table .fc-table-actions > button:is(.bg-primary,.bg-transparent) { background:hsl(var(--blue-10)); color:hsl(var(--accent-foreground)); }
+.desktop-workspace .desktop-table .fc-table-actions > button:is(.bg-primary,.bg-transparent):hover { background:hsl(var(--primary-action)); color:hsl(var(--primary-foreground)); }
+.desktop-workspace .desktop-table button.fc-table-actions:is(.bg-primary,.bg-transparent) { background:hsl(var(--blue-10)); color:hsl(var(--accent-foreground)); }
+.desktop-workspace .desktop-table button.fc-table-actions:is(.bg-primary,.bg-transparent):hover { background:hsl(var(--primary-action)); color:hsl(var(--primary-foreground)); }
 /* TopNav.tsx: nav > div.relative > div[role="menu"] > ul; current source includes the role. */
 .desktop-shell-sample .desktop-nav nav [role="menu"] > ul { border-radius:14px; box-shadow:var(--desktop-shadow-menu); padding:6px; }
 
@@ -698,7 +711,7 @@ body:has(.desktop-shell-sample) .fc-global-search-result[cmdk-item][data-selecte
 }
 body:has(.desktop-shell-sample) .fc-global-search-list [cmdk-group-heading] {
   padding:8px 12px 4px;
-  font-size:11px;
+  font-size:12px;
   font-weight:600;
   letter-spacing:.04em;
 }
@@ -789,19 +802,19 @@ body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog,.fc-dialog-overlay
   .desktop-shell-sample .fc-topnav-menu:not([hidden]) { opacity:0; translate:0 -3px; }
 }
 
-/* 使用独立 scale 属性，避免与已有 active:scale 叠乘；列宽拖动手柄保持原命中几何。 */
-body:has(.desktop-shell-sample) :is(.desktop-shell-sample,.fc-dialog,.fc-app-dialog,.fc-sheet,.fc-popover,.fc-select-menu,.fc-dropdown-menu) :is(button,[role="button"],.fc-button):not(.cursor-col-resize) {
+/* 仅对紧凑按钮与图标按钮启用独立按压微缩，避免整行折叠头/列表项整体抖动；列宽拖动手柄保持原命中几何。 */
+body:has(.desktop-shell-sample) :is(.desktop-shell-sample,.fc-dialog,.fc-app-dialog,.fc-sheet,.fc-popover,.fc-select-menu,.fc-dropdown-menu) :is(.fc-button,.fc-icon-button):not(.cursor-col-resize) {
   scale:1;
   transition-property:background-color,border-color,color,box-shadow,opacity,scale;
   transition-duration:150ms,150ms,150ms,150ms,150ms,120ms;
   transition-timing-function:ease-out;
 }
-body:has(.desktop-shell-sample) :is(.desktop-shell-sample,.fc-dialog,.fc-app-dialog,.fc-sheet,.fc-popover,.fc-select-menu,.fc-dropdown-menu) :is(button,[role="button"],.fc-button):not(.cursor-col-resize):not(:disabled):not([disabled]):not([aria-disabled="true"]):not([data-disabled]):active {
+body:has(.desktop-shell-sample) :is(.desktop-shell-sample,.fc-dialog,.fc-app-dialog,.fc-sheet,.fc-popover,.fc-select-menu,.fc-dropdown-menu) :is(.fc-button,.fc-icon-button):not(.cursor-col-resize):not(:disabled):not([disabled]):not([aria-disabled="true"]):not([data-disabled]):active {
   scale:.98;
 }
 @media (prefers-reduced-motion:reduce) {
   .desktop-shell-sample .fc-topnav-menu,
-  body:has(.desktop-shell-sample) :is(.desktop-shell-sample,.fc-dialog,.fc-app-dialog,.fc-sheet,.fc-popover,.fc-select-menu,.fc-dropdown-menu) :is(button,[role="button"],.fc-button):not(.cursor-col-resize) {
+  body:has(.desktop-shell-sample) :is(.desktop-shell-sample,.fc-dialog,.fc-app-dialog,.fc-sheet,.fc-popover,.fc-select-menu,.fc-dropdown-menu) :is(.fc-button,.fc-icon-button):not(.cursor-col-resize) {
     animation:none !important;
     transition:none !important;
     scale:none !important;

@@ -5,7 +5,7 @@
 ## 通用原则
 
 - **围绕岗位任务组织。** 销售开单、仓库执行、财务核对、系统配置各按经办人需要安排层级。首屏先呈现当前位置、关键业务事实和当前可执行的动作。标签和提示只保留有助于识别、判断或操作的信息。
-- **视觉语言保持一致。** ERP 沿用灰白工作面、深蓝主操作和紧凑浅色布局。正文、辅助文字、边框、主操作、危险、警告和成功使用语义令牌。状态同时用文字传达。沿用当前字体栈、Lucide 图标和工作区与门户样式。 [颜色令牌](../frontend/src/index.css) · [ERP 样式](../frontend/src/styles/desktop-page-samples.css)
+- **视觉语言保持一致。** ERP 桌面端与 PDA 均支持浅色（默认）与暗色双主题，用户可在「系统设置 › 外观与显示」、右上角用户菜单、登录页及 PDA 首页切换（`light` / `dark` / `system`，本地持久化于 `localStorage['flowcube_theme']`，不混入后端全局设置保存）。正文、辅助文字、边框、主操作、危险、警告和成功一律使用语义令牌（禁止硬编码 Tailwind 调色板），浅/暗双主题正文与状态徽章对比度均通过 `statusTone.contrast.test.ts` 守卫（≥ 4.5:1）。打印模板纸张画布保持白纸黑字、官网（`.official-site`）保持独立主题。状态同时用文字传达。沿用当前字体栈、Lucide 图标和工作区与门户样式。 [颜色令牌](../frontend/src/index.css) · [主题状态](../frontend/src/store/themeStore.ts) · [ERP 样式](../frontend/src/styles/desktop-page-samples.css)
 - **界面呈现业务事实。** 字段名称、单位、币种、状态、仓库、账套、日期及汇总口径来自真实数据和业务规则。区分零值、缺值、暂不可用和读取失败，历史记录按原口径展示。 [业务语义](business-semantics.md) · [数量规则](sale-shipping-quantity-policy.md) · [金额规则](cash-cents-policy.md)
 
 ## 视觉对照与退役入口验收（2026-11-24 第二版）

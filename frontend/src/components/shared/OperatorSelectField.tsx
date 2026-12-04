@@ -18,10 +18,12 @@ interface Props {
   enabled?: boolean
   /** 占位文案（默认「全部经办人」） */
   placeholder?: string
+  id?: string
+  'aria-label'?: string
   className?: string
 }
 
-export default function OperatorSelectField({ value, onChange, onChangeName, enabled = true, placeholder = '全部经办人', className }: Props) {
+export default function OperatorSelectField({ value, onChange, onChangeName, enabled = true, placeholder = '全部经办人', id, 'aria-label': ariaLabel, className }: Props) {
   const { options, currentUserId } = useUserOptions(enabled)
   return (
     <Select
@@ -33,7 +35,7 @@ export default function OperatorSelectField({ value, onChange, onChangeName, ena
         onChangeName?.(options.find(u => u.id === id)?.realName ?? '')
       }}
     >
-      <SelectTrigger className={className}><SelectValue placeholder={placeholder} /></SelectTrigger>
+      <SelectTrigger id={id} aria-label={ariaLabel ?? placeholder} className={className}><SelectValue placeholder={placeholder} /></SelectTrigger>
       <SelectContent>
         <SelectItem value="__all__">{placeholder}</SelectItem>
         {options.map(u => (

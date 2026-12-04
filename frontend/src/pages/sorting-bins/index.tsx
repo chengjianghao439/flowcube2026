@@ -4,7 +4,7 @@
  */
 import { useContext, useEffect, useState, type ReactNode } from 'react'
 import PageHeader from '@/components/shared/PageHeader'
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 
 import { toast } from '@/lib/toast'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
@@ -12,14 +12,13 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { Label } from '@/components/ui/label'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { WarehouseSelect } from '@/components/shared/WarehouseSelect'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import {
   getSortingBinsApi, createSortingBinApi, batchCreateSortingBinsApi,
   releaseSortingBinApi, deleteSortingBinApi, updateSortingBinApi,
 } from '@/api/sorting-bins'
 import type { SortingBin } from '@/api/sorting-bins'
-import { getWarehousesActiveApi } from '@/api/warehouses'
 import type { TableColumn } from '@/types'
 import TableActionsMenu from '@/components/shared/TableActionsMenu'
 import SortingBinQueryDialog, { type SortingBinQueryValues } from './SortingBinQueryDialog'
@@ -41,11 +40,6 @@ function BatchDialog({ open, onClose, onSuccess }: { open: boolean; onClose: () 
   const [from, setFrom]               = useState('1')
   const [to, setTo]                   = useState('10')
 
-  const { data: whData } = useQuery({
-    queryKey: ['warehouses-simple'],
-    queryFn: () => getWarehousesActiveApi().then(r => r ?? []),
-  })
-
   const mut = useMutation({
     mutationFn: () => batchCreateSortingBinsApi({ warehouseId: +warehouseId, prefix, from: +from, to: +to }),
     onSuccess: (res) => {
@@ -59,31 +53,30 @@ function BatchDialog({ open, onClose, onSuccess }: { open: boolean; onClose: () 
     : ''
 
   return (
-    <Dialog open={open} onOpenChange={onClose}>
+    <Dialog open={open} onOpenChange={next => { if (!next && !mut.isPending) onClose() }}>
       <DialogContent className="fc-form-dialog max-w-2xl">
         <DialogHeader><DialogTitle>批量创建分拣格</DialogTitle></DialogHeader>
         <div className="fc-form-dialog-body space-y-4">
           <div>
             <Label htmlFor="sorting-batch-warehouse">仓库</Label>
-            <Select value={warehouseId} onValueChange={setWarehouseId}>
-              <SelectTrigger id="sorting-batch-warehouse" className="mt-1"><SelectValue placeholder="选择仓库" /></SelectTrigger>
-              <SelectContent>
-                {(whData ?? []).map((w: { id: number; name: string }) => (
-                  <SelectItem key={w.id} value={String(w.id)}>{w.name}</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            <WarehouseSelect
+              id="sorting-batch-warehouse"
+              className="mt-1"
+              value={warehouseId ? Number(warehouseId) : null}
+              onChange={id => setWarehouseId(id ? String(id) : '')}
+              placeholder="选择仓库"
+            />
           </div>
-          <div className="grid grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div><Label htmlFor="sorting-batch-prefix">前缀</Label><Input id="sorting-batch-prefix" className="mt-1" placeholder="A" value={prefix} onChange={e => setPrefix(e.target.value.toUpperCase())} maxLength={5} /></div>
             <div><Label htmlFor="sorting-batch-from">起始序号</Label><Input id="sorting-batch-from" className="mt-1" type="number" min={1} value={from} onChange={e => setFrom(e.target.value)} /></div>
             <div><Label htmlFor="sorting-batch-to">结束序号</Label><Input id="sorting-batch-to" className="mt-1" type="number" min={1} value={to} onChange={e => setTo(e.target.value)} /></div>
           </div>
-          {preview && <p className="text-sm text-muted-foreground">将创建：{preview}</p>}
+          {preview && <p className="text-sm text-muted-foreground">将创建：<span className="font-mono tabular-nums">{preview}</span></p>}
         </div>
         <DialogFooter>
-          <Button variant="outline" onClick={onClose}>取消</Button>
-          <Button disabled={!warehouseId || !prefix || !from || !to || mut.isPending} onClick={() => mut.mutate()}>批量创建</Button>
+          <Button variant="outline" onClick={onClose} disabled={mut.isPending}>取消</Button>
+          <Button loading={mut.isPending} disabled={!warehouseId || !prefix || !from || !to || mut.isPending} onClick={() => mut.mutate()}>{mut.isPending ? '创建中…' : '批量创建'}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -133,11 +126,6 @@ function SortingBinsManagementPage({ notice }: { notice?: ReactNode }) {
 
   const qc = useQueryClient()
   const { can } = usePermission()
-
-  const { data: whData } = useQuery({
-    queryKey: ['warehouses-simple'],
-    queryFn: () => getWarehousesActiveApi().then(r => r ?? []),
-  })
 
   // 打开弹窗时回填表单（新建=默认值，编辑=备注/容量阈值）
   function handleOpen(editing: SortingBin | null) {
@@ -192,8 +180,8 @@ function SortingBinsManagementPage({ notice }: { notice?: ReactNode }) {
       render: (v) => v ? <span className="text-doc-code">{v as string}</span> : <span className="text-muted-foreground">—</span> },
     { key: 'customerName',  title: '客户', width: 140,
       render: (v) => (v as string | null) ?? <span className="text-muted-foreground">—</span> },
-    { key: 'capacity',      title: '容量阈值', width: 90,
-      render: (v) => (v != null ? `${v} 件` : <span className="text-muted-foreground">不限</span>) },
+    { key: 'capacity',      title: '容量阈值', width: 90, align: 'right',
+      render: (v) => (v != null ? <span className="tabular-nums">{`${v} 件`}</span> : <span className="text-muted-foreground">不限</span>) },
     { key: 'remark',        title: '备注', expandableText: true,
       render: (v) => (v as string | null) ?? <span className="text-muted-foreground">—</span> },
   ]
@@ -237,19 +225,21 @@ function SortingBinsManagementPage({ notice }: { notice?: ReactNode }) {
           !can(PERMISSIONS.SORTING_BIN_MANAGE) ? null : row.status === 2 ? (
             <TableActionsMenu
               primaryLabel="释放"
+              rowLabel={row.code}
               primaryVariant="outline"
               onPrimaryClick={() => setReleaseTarget(row)}
               items={[
-                { label: '编辑', onClick: () => helpers.openEdit(row) },
-                { label: '删除', destructive: true, onClick: () => helpers.openDelete(row) },
+                { label: '编辑', afterMenuClose: true, onClick: () => helpers.openEdit(row) },
+                { label: '删除', destructive: true, afterMenuClose: true, onClick: () => helpers.openDelete(row) },
               ]}
             />
           ) : (
             <TableActionsMenu
               primaryLabel="编辑"
+              rowLabel={row.code}
               primaryVariant="outline"
               onPrimaryClick={() => helpers.openEdit(row)}
-              items={[{ label: '删除', destructive: true, onClick: () => helpers.openDelete(row) }]}
+              items={[{ label: '删除', destructive: true, afterMenuClose: true, onClick: () => helpers.openDelete(row) }]}
             />
           )
         )}
@@ -267,14 +257,14 @@ function SortingBinsManagementPage({ notice }: { notice?: ReactNode }) {
             <div><Label htmlFor="sorting-bin-code">编号</Label><Input id="sorting-bin-code" className="mt-1" placeholder="如 A01" value={form.code} onChange={e => setForm(f => ({ ...f, code: e.target.value }))} /></div>
             <div>
               <Label htmlFor="sorting-bin-warehouse">仓库</Label>
-              <Select disabled={locked} value={form.warehouseId} onValueChange={v => !locked && setForm(f => ({ ...f, warehouseId: v }))}>
-                <SelectTrigger id="sorting-bin-warehouse" className="mt-1"><SelectValue placeholder="选择仓库" /></SelectTrigger>
-                <SelectContent>
-                  {(whData ?? []).map((w: { id: number; name: string }) => (
-                    <SelectItem key={w.id} value={String(w.id)}>{w.name}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              <WarehouseSelect
+                id="sorting-bin-warehouse"
+                className="mt-1"
+                disabled={locked}
+                value={form.warehouseId ? Number(form.warehouseId) : null}
+                onChange={id => !locked && setForm(f => ({ ...f, warehouseId: id ? String(id) : '' }))}
+                placeholder="选择仓库"
+              />
             </div>
             <div><Label htmlFor="sorting-bin-remark">备注</Label><Input id="sorting-bin-remark" className="mt-1" placeholder="可选" value={form.remark} onChange={e => setForm(f => ({ ...f, remark: e.target.value }))} /></div>
           </div>
@@ -311,6 +301,7 @@ function SortingBinsManagementPage({ notice }: { notice?: ReactNode }) {
         title="强制释放分拣格"
         description={`确认释放 ${releaseTarget?.code}？当前关联任务将解除绑定。`}
         confirmText="确认释放"
+        loading={releaseMut.isPending}
         onConfirm={() => { releaseMut.mutate(releaseTarget!.id) }}
         onCancel={() => setReleaseTarget(null)}
       />

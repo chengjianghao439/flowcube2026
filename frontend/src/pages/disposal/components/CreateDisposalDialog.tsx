@@ -15,7 +15,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { WarehouseSelect } from '@/components/shared/WarehouseSelect'
 import { useDisposalSuggestions, useDisposalMutation } from '@/hooks/useDisposal'
 import { useWarehousesActive } from '@/hooks/useWarehouses'
 import type { DisposalSuggestion } from '@/types/disposal'
@@ -143,9 +143,10 @@ export default function CreateDisposalDialog({ open, onClose, mode = 'create', h
   }
   const basis = { avg_cost: '平均成本', cost_price: '成本参考价', sale_price: '销售参考价', none: '暂无参考价' }
   const selectedIds = new Set(rows.map(r => Number(r.suggestion.productId)))
+  const isBusy = submitting || mutation.create.isPending || !!handling?.write.busy
 
   return (
-    <Dialog open={open && (!handling || (handling.source.current && handling.source.active))} onOpenChange={(next) => { if (!next) onClose() }}>
+    <Dialog open={open && (!handling || (handling.source.current && handling.source.active))} onOpenChange={(next) => { if (!next && !isBusy) onClose() }}>
       <DialogContent ref={formRef} className="fc-form-dialog grid-cols-1 max-w-6xl max-h-[90vh]">
         <DialogHeader description={!disposalOwnerCurrent(owner) ? <span role="alert">账号、权限或服务器已变化。原圈选保留，不转入当前上下文；请关闭本页后重新查看最新建议。</span> : handling ? '按本来源的商品基本单位填写数量。草稿使用当前参考价估值，实际执行按当时的实物、预占和权限核定。' : '选择仓库和商品，再核对本次处理数量。'}><DialogTitle>{mode === 'create' ? '新建报废单' : '滞销建议'}</DialogTitle></DialogHeader>
         {!disposalOwnerCurrent(owner) ? null : <div className="fc-form-dialog-body space-y-4 py-2">
@@ -156,23 +157,31 @@ export default function CreateDisposalDialog({ open, onClose, mode = 'create', h
           </div>
           <p className="text-xs text-muted-foreground">这些入口只打开原正常业务并保留圈选，不携带参考价、供应商或采购行，不表示已关联或处理完成。</p>
           {/* 仓库 + 滞销建议列表 */}
-          <div className="grid grid-cols-2 gap-5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
             <div className="space-y-1" data-entry-field="warehouse">
               <Label htmlFor={`${fieldId}-warehouse`}>选择仓库 *</Label>
-              <Select value={whId || '__none__'} onValueChange={v => { if (!current()) return; if (rows.length) { toast.warning('已有圈选，先主动移除或清空圈选后再换仓；原数量保留'); return }; setWhId(v === '__none__' ? '' : v) }}>
-                <SelectTrigger id={`${fieldId}-warehouse`} className="h-9 w-full" aria-invalid={!!warehouseError}
-                  aria-describedby={warehouseError ? `${fieldId}-warehouse-error` : undefined}><SelectValue placeholder="请选择" /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="__none__">请选择</SelectItem>
-                  {warehouses?.map(w => <SelectItem key={w.id} value={String(w.id)}>{w.name}</SelectItem>)}
-                </SelectContent>
-              </Select>
+              <WarehouseSelect
+                id={`${fieldId}-warehouse`}
+                value={whId ? Number(whId) : null}
+                onChange={id => {
+                  if (!current()) return
+                  if (rows.length) { toast.warning('已有圈选，先主动移除或清空圈选后再换仓；原数量保留'); return }
+                  setWhId(id == null ? '' : String(id))
+                }}
+                allowClear
+                clearLabel="请选择"
+                placeholder="请选择"
+                className="h-9 w-full"
+                aria-invalid={!!warehouseError}
+                aria-describedby={warehouseError ? `${fieldId}-warehouse-error` : undefined}
+              />
               <OrderFieldError id={`${fieldId}-warehouse-error`}>{warehouseError}</OrderFieldError>
               <p className="text-xs text-muted-foreground">建议包含本仓从未出库的商品，以及最近一次出库距今超过 90 天的商品</p>
             </div>
-            <div className="space-y-1 col-span-2">
-              <Label>筛选建议</Label>
+            <div className="space-y-1 sm:col-span-2">
+              <Label htmlFor={`${fieldId}-keyword`}>筛选建议</Label>
               <Input
+                id={`${fieldId}-keyword`}
                 placeholder="按商品编码/名称过滤滞销商品…" value={keyword}
                 onChange={(e: React.ChangeEvent<HTMLInputElement>) => setKeyword(e.target.value)}
                 disabled={!whId}
@@ -205,7 +214,7 @@ export default function CreateDisposalDialog({ open, onClose, mode = 'create', h
               return (
                 <tr key={`${s.productId}`} className={`border-b last:border-0 text-sm ${selected ? 'bg-primary/5' : ''}`}>
                   <td className="text-center">
-                    <input type="checkbox" checked={selected} disabled={s.totalQty <= 0 && !selected} onChange={() => toggleSuggestion(s)} className="accent-primary" />
+                    <input type="checkbox" aria-label={`选择 ${s.productName}`} checked={selected} disabled={s.totalQty <= 0 && !selected} onChange={() => toggleSuggestion(s)} className="accent-primary" />
                   </td>
                   <td className="px-3 py-3 align-top"><ProductIdentitySummary product={s} /></td>
                   <td className="tabular-nums">{qty(s.onHandQty)}{s.unit}／{qty(s.totalQty)}{s.unit}<p className="text-xs text-muted-foreground">预占 {qty(s.reservedQty)}；{basis[s.valuationBasis]} {money(s.unitValue)}</p>{s.totalQty <= 0 && <p className="text-xs text-destructive-ink">参考量为零或异常，请核对</p>}</td>
@@ -248,7 +257,7 @@ export default function CreateDisposalDialog({ open, onClose, mode = 'create', h
           {/* 已选明细：数量 + 处置方式 */}
           {rows.length > 0 && (
             <div className="space-y-2">
-              <Label>处置明细（{rows.length} 项）</Label>
+              <p className="text-sm font-medium">处置明细（{rows.length} 项）</p>
               <div className="border rounded-lg overflow-x-auto">
                 <ReportTable className="w-full min-w-[740px] text-sm"><thead><tr>
                   <th className="min-w-48 px-3 py-2 text-left">商品</th>
@@ -280,7 +289,7 @@ export default function CreateDisposalDialog({ open, onClose, mode = 'create', h
                       <span>报废（新独立单）</span>
                     </td>
                     <td>
-                      <Input className="h-8 text-sm" placeholder="备注" value={r.remark || ''}
+                      <Input aria-label={`${r.suggestion.productName}备注`} className="h-8 text-sm" placeholder="备注" value={r.remark || ''}
                         onChange={(e: React.ChangeEvent<HTMLInputElement>) => updateRow(r.suggestion.productId, { remark: e.target.value })} />
                     </td>
                     <td>
@@ -297,14 +306,14 @@ export default function CreateDisposalDialog({ open, onClose, mode = 'create', h
           )}
 
           <div className="space-y-1">
-            <Label>备注</Label>
-            <Input value={remark} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setRemark(e.target.value)} />
+            <Label htmlFor={`${fieldId}-remark`}>备注</Label>
+            <Input id={`${fieldId}-remark`} value={remark} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setRemark(e.target.value)} />
           </div>
         </div>}
         <DialogFooter>
-          <Button type="button" variant="outline" onClick={onClose} disabled={submitting}>关闭并保留圈选</Button>
-          {canCreate && <Button onClick={handleCreate} disabled={!readable || submitting || mutation.create.isPending}>
-            {submitting || mutation.create.isPending ? '创建中…' : '创建报废草稿'}
+          <Button type="button" variant="outline" onClick={onClose} disabled={isBusy}>关闭并保留圈选</Button>
+          {canCreate && <Button onClick={handleCreate} loading={isBusy} disabled={!readable || isBusy}>
+            {isBusy ? '创建中…' : '创建报废草稿'}
           </Button>}
         </DialogFooter>
       </DialogContent>

@@ -83,9 +83,7 @@ export default function ReleaseAllocationDialog({ open, orderId, items, onClose 
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!next) requestClose() }}>
       <DialogContent aria-busy={release.isPending} onEscapeKeyDown={e => { if (submitting.current || frozen) e.preventDefault() }} className="fc-form-dialog max-h-[90dvh] w-[calc(100%-2rem)] max-w-4xl">
-        <DialogHeader description={<>{<>
-          选择需要释放的商品并填写数量。未勾选的明细继续保留占库。
-        </>}</>}><DialogTitle>取消占库</DialogTitle></DialogHeader>
+        <DialogHeader description="选择需要释放的商品并填写数量。未勾选的明细继续保留占库。"><DialogTitle>取消占库</DialogTitle></DialogHeader>
 
         <div className="fc-form-dialog-body space-y-4">
           <OrdinarySaleRecoveryNotice recovery={release.recovery} onConfirmed={onClose} />
@@ -102,7 +100,7 @@ export default function ReleaseAllocationDialog({ open, orderId, items, onClose 
                       aria-label="全选"
                     />
                   </th>
-                  <th className="min-w-48 px-3 py-2 text-left">商品</th><th className="min-w-20 px-3 py-3 text-left">单位</th>
+                  <th className="min-w-48 px-3 py-2 text-left">商品</th><th className="min-w-20 px-3 py-2 text-left">单位</th>
                   <th className="w-28 px-2 py-2 text-left">仓库</th>
                   <th className="w-24 px-2 py-2 text-right">已占数量</th>
                   <th className="w-28 px-2 py-2 text-right">释放数量</th>
@@ -136,7 +134,7 @@ export default function ReleaseAllocationDialog({ open, orderId, items, onClose 
                           value={st.qty ?? 0}
                           disabled={frozen || !st.checked}
                           onChange={e => setRow(item.id, { qty: Number(e.target.value) })}
-                          className={cn('h-9 text-sm tabular-nums', !isAllocationQtyValid(st.qty, item.reservedQty ?? 0, item.allowDecimalQty !== false) && st.checked && 'border-destructive')}
+                          className={cn('h-9 text-right text-sm tabular-nums', !isAllocationQtyValid(st.qty, item.reservedQty ?? 0, item.allowDecimalQty !== false) && st.checked && 'border-destructive')}
                         />
                       </td>
                     </tr>
@@ -152,9 +150,9 @@ export default function ReleaseAllocationDialog({ open, orderId, items, onClose 
           {invalid.length > 0 && <p role="alert" className="text-sm text-destructive-ink">释放数量须大于 0、不超过已占数量，最多保留 2 位小数。</p>}
         </div>
         <DialogFooter>
-          <Button variant="outline" onClick={releaseAll} disabled={frozen}>选中全部已占数量</Button>
-          <Button variant="outline" disabled={release.isPending} onClick={requestClose}>取消</Button>
-          <Button disabled={frozen || !selected.length || invalid.length > 0} onClick={() => handleConfirm(true)}>
+          <Button type="button" variant="outline" className="mr-auto" onClick={releaseAll} disabled={frozen}>选中全部已占数量</Button>
+          <Button type="button" variant="outline" disabled={release.isPending} onClick={requestClose}>取消</Button>
+          <Button type="button" disabled={frozen || !selected.length || invalid.length > 0} onClick={() => handleConfirm(true)}>
             {release.isPending ? '释放中…' : `释放选中 ${selected.length} 项`}
           </Button>
         </DialogFooter>

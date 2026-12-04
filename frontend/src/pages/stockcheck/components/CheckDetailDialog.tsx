@@ -23,6 +23,8 @@ import { confirmDirtyLeave } from '@/lib/unsavedChanges'
 import type { CheckItem } from '@/types/stockcheck'
 
 interface Props { open: boolean; onClose: () => void; checkId: number | null }
+const EMPTY_RECORD: Record<number, string> = {}
+
 interface ActualDraft {
   checkId: number
   actuals: Record<number, string>
@@ -63,8 +65,8 @@ export default function CheckDetailDialog({ open, onClose, checkId }: Props) {
   const cancel = useCancelCheck()
   const [draft, setDraft] = useState<ActualDraft | null>(null)
   const currentDraft = draft?.checkId === checkId ? draft : null
-  const actuals = currentDraft?.actuals ?? {}
-  const fieldErrors = currentDraft?.fieldErrors ?? {}
+  const actuals = currentDraft?.actuals ?? EMPTY_RECORD
+  const fieldErrors = currentDraft?.fieldErrors ?? EMPTY_RECORD
   // 「只能整数」的商品把实盘数量框的 step 切成 1（迁移 254）
   const allowDecimalOf = useProductQtyPolicies((check?.items ?? []).map(i => i.productId))
   const [submitConfirm, setSubmitConfirm] = useState(false)
@@ -72,6 +74,7 @@ export default function CheckDetailDialog({ open, onClose, checkId }: Props) {
   const [saveLocked, setSaveLocked] = useState(false)
   const [submitLocked, setSubmitLocked] = useState(false)
   const [cancelLocked, setCancelLocked] = useState(false)
+  const [rowFilter, setRowFilter] = useState<'all' | 'diff' | 'uncounted'>('all')
   useEffect(() => {
     if(check?.items) {
       setDraft(previous => {
@@ -90,6 +93,7 @@ export default function CheckDetailDialog({ open, onClose, checkId }: Props) {
     setSubmitConfirm(false)
     setCancelConfirm(false)
     setFormError('')
+    setRowFilter('all')
   }, [checkId, error, open, check?.status])
 
   function setActuals(update: (previous: Record<number, string>) => Record<number, string>) {
@@ -142,6 +146,7 @@ export default function CheckDetailDialog({ open, onClose, checkId }: Props) {
   }
 
   function showValidationError(message: string, itemId: number | null) {
+    setRowFilter('all')
     if (itemId !== null) {
       setFieldErrors(previous => ({ ...previous, [itemId]: message }))
       focusOrderEntryField(formRef.current, `actual-${itemId}`)
@@ -270,6 +275,53 @@ export default function CheckDetailDialog({ open, onClose, checkId }: Props) {
     }
   }
 
+  const rowMeta = useMemo(() => {
+    const items = check?.items ?? []
+    return items.map((item: CheckItem) => {
+      const actualRaw = actuals[item.id]
+      const actual = actualRaw !== '' && actualRaw !== undefined ? parseFloat(actualRaw) : null
+      const hasError = !!fieldErrors[item.id]
+      const diff = item.scanDriven || check?.status !== 1
+        ? (item.diffQty ?? null)
+        : (actual != null && !hasError ? actual - item.bookQty : null)
+      const isUncounted = item.scanDriven
+        ? item.actualQty == null
+        : (actualRaw ?? '').trim() === ''
+      const isDiff = diff != null && diff !== 0
+      return { item, hasError, diff, isUncounted, isDiff }
+    })
+  }, [check?.items, check?.status, actuals, fieldErrors])
+
+  const diffCount = useMemo(() => rowMeta.filter(r => r.isDiff).length, [rowMeta])
+  const uncountedCount = useMemo(() => rowMeta.filter(r => r.isUncounted).length, [rowMeta])
+  const uncountedManualItems = useMemo(
+    () => rowMeta.filter(r => !r.item.scanDriven && r.isUncounted).map(r => r.item),
+    [rowMeta],
+  )
+  const visibleRows = useMemo(() => {
+    if (check?.status !== 1 || rowFilter === 'all') return rowMeta
+    if (rowFilter === 'diff') return rowMeta.filter(r => r.isDiff)
+    return rowMeta.filter(r => r.isUncounted)
+  }, [check?.status, rowFilter, rowMeta])
+
+  function handleFillUncountedByBook() {
+    if (!canOperate || !canUpdate || !uncountedManualItems.length) return
+    setFormError('')
+    setActuals(prev => {
+      const next = { ...prev }
+      for (const item of uncountedManualItems) {
+        if ((next[item.id] ?? '').trim() === '') next[item.id] = String(item.bookQty)
+      }
+      return next
+    })
+    setFieldErrors(prev => {
+      const next = { ...prev }
+      for (const item of uncountedManualItems) next[item.id] = ''
+      return next
+    })
+    toast.success(`已按账面填充 ${uncountedManualItems.length} 项未录明细`)
+  }
+
   return (
     <>
     <Dialog open={open} onOpenChange={(nextOpen) => { if (!nextOpen) requestClose() }}>
@@ -282,48 +334,83 @@ export default function CheckDetailDialog({ open, onClose, checkId }: Props) {
         </DialogHeader>
         <div ref={formRef} className="fc-form-dialog-body space-y-4">
           {error && <QueryErrorState error={error} title={readTitle} onRetry={() => { void refetch() }} />}
-          {!error && isLoading && <p className="text-center py-8 text-muted-foreground">加载中…</p>}
+          {!error && isLoading && <p role="status" className="text-center py-8 text-muted-foreground">加载中…</p>}
           {check && (
             <OrderDetailSections type="stockcheck" id={checkId || 0}>
             <div className="space-y-4">
-              <div className="grid grid-cols-3 gap-x-6 gap-y-3 rounded-lg bg-muted/30 p-4 text-sm">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-x-6 gap-y-3 rounded-lg bg-muted/30 p-4 text-sm">
                 <div><span className="text-muted-foreground">盘点单号：</span><span className="text-doc-code-strong">{check.checkNo}</span></div>
-                <div><span className="text-muted-foreground">仓库：</span>{check.warehouseName}</div>
-                <div><span className="text-muted-foreground">经办人：</span>{check.operatorName}</div>
-                {check.remark && <div className="col-span-3"><span className="text-muted-foreground">备注：</span>{check.remark}</div>}
+                <div><span className="text-muted-foreground">仓库：</span>{check.warehouseName || '—'}</div>
+                <div><span className="text-muted-foreground">经办人：</span>{check.operatorName || '—'}</div>
+                {check.remark && <div className="col-span-full"><span className="text-muted-foreground">备注：</span>{check.remark}</div>}
               </div>
               <div data-entry-field="actuals" tabIndex={-1}>
                 <OrderFieldError className="mb-2">{formError}</OrderFieldError>
+                {check.status === 1 && (
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="盘点明细筛选">
+                      {([
+                        { key: 'all', label: `全部（${rowMeta.length}）` },
+                        { key: 'diff', label: `仅看差异（${diffCount}）` },
+                        { key: 'uncounted', label: `仅看未录（${uncountedCount}）` },
+                      ] as const).map(tab => (
+                        <Button
+                          key={tab.key}
+                          type="button"
+                          size="sm"
+                          variant={rowFilter === tab.key ? 'secondary' : 'ghost'}
+                          className="h-8 px-2.5 text-xs"
+                          aria-pressed={rowFilter === tab.key}
+                          onClick={() => setRowFilter(tab.key)}
+                        >
+                          {tab.label}
+                        </Button>
+                      ))}
+                    </div>
+                    {canUpdate && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-8 text-xs"
+                        disabled={!uncountedManualItems.length || submitLocked || submit.isPending || saveLocked}
+                        onClick={handleFillUncountedByBook}
+                      >
+                        一键按账面填充
+                      </Button>
+                    )}
+                  </div>
+                )}
                 <div className="overflow-x-auto"><ReportTable className="w-full min-w-[680px] text-sm"><thead><tr>
                   <th className="min-w-48 px-3 py-2 text-left">商品</th>
                   <th className="w-20">单位</th>
-                  <th className="w-32">账面数量</th>
-                  <th className="w-44">实盘数量</th>
-                  <th className="w-32">差异</th>
+                  <th className="w-32 text-right">账面数量</th>
+                  <th className="w-44 text-right">实盘数量</th>
+                  <th className="w-32 text-right">差异</th>
                   {check.status === 1 && <th className="w-28">操作</th>}
                 </tr></thead><tbody>
-                {check.items?.map((item: CheckItem)=>{
-                  const actualRaw = actuals[item.id]
-                  const actual = actualRaw!==''&&actualRaw!==undefined ? parseFloat(actualRaw) : null
-                  const hasError = !!fieldErrors[item.id]
-                  const diff = item.scanDriven || check.status !== 1
-                    ? (item.diffQty ?? null)
-                    : (actual!=null && !hasError ? actual - item.bookQty : null)
-                  return (
+                {visibleRows.length === 0 && (
+                  <tr>
+                    <td colSpan={check.status === 1 ? 6 : 5} className="py-6 text-center text-sm text-muted-foreground">
+                      当前筛选条件下无匹配明细
+                    </td>
+                  </tr>
+                )}
+                {visibleRows.map(({ item, hasError, diff }) => (
                     <tr key={item.id} className="border-b last:border-0">
                       <td className="px-3 py-3 align-top"><ProductIdentitySummary product={item} /></td>
-                      <td className="text-sm text-muted-foreground">{item.unit}</td>
-                      <td className="text-sm">{item.bookQty}</td>
-                      <td>
+                      <td className="text-sm text-muted-foreground">{item.unit || '—'}</td>
+                      <td className="text-right text-sm tabular-nums">{item.bookQty}</td>
+                      <td className="text-right">
                         {item.scanDriven ? (
-                          <div className="space-y-0.5">
-                            <span className="text-sm block">
+                          <div className="space-y-0.5 text-right">
+                            <span className="text-sm tabular-nums block">
                               {item.actualQty!=null ? `${item.actualQty}（扫码）` : <span className="text-muted-foreground">待 PDA 扫码</span>}
                             </span>
                             <p className="text-xs text-muted-foreground">PDA 扫码盘点 · 已扫 {item.scannedContainerCount ?? 0} 个条码</p>
                           </div>
                         ) : check.status===1 && canUpdate ? (
-                          <div className="space-y-1" data-entry-field={`actual-${item.id}`}>
+                          <div className="space-y-1 text-left" data-entry-field={`actual-${item.id}`}>
                             <Input quantity
                               onQuantityError={message => setFieldErrors(previous => ({ ...previous, [item.id]: message ?? '' }))}
                               disabled={submitLocked || submit.isPending}
@@ -339,11 +426,11 @@ export default function CheckDetailDialog({ open, onClose, checkId }: Props) {
                             <OrderFieldError id={`${errorPrefix}-${item.id}-error`}>{fieldErrors[item.id]}</OrderFieldError>
                           </div>
                         ) : (
-                          <span className="text-sm block">{item.actualQty??'-'}</span>
+                          <span className="text-sm tabular-nums block">{item.actualQty ?? '—'}</span>
                         )}
                       </td>
-                      <td className={`text-sm font-medium ${diff!=null&&diff>0?'text-success-ink':diff!=null&&diff<0?'text-destructive-ink':''}`}>
-                        {diff!=null ? (diff>0?'+':'')+diff.toFixed(2) : '-'}
+                      <td className={`text-right text-sm font-medium tabular-nums ${diff!=null&&diff>0?'text-success-ink':diff!=null&&diff<0?'text-destructive-ink':''}`}>
+                        {diff!=null ? (diff>0?'+':'')+diff.toFixed(2) : '—'}
                       </td>
                       {check.status === 1 && <td>
                         {check.status===1 && canUpdate && (
@@ -358,8 +445,7 @@ export default function CheckDetailDialog({ open, onClose, checkId }: Props) {
                         )}
                       </td>}
                     </tr>
-                  )
-                })}
+                ))}
               </tbody></ReportTable></div>
               </div>
             </div>
@@ -367,19 +453,23 @@ export default function CheckDetailDialog({ open, onClose, checkId }: Props) {
           )}
         </div>
         <DialogFooter className="gap-2">
-          {canOperate && <>
-            {canUpdate && <Button variant="outline" onClick={handleSave} disabled={updateItems.isPending || saveLocked || submitLocked}>保存实盘数</Button>}
-            {canSubmit && <Button onClick={() => {
+          {canOperate && canCancel && (
+            <Button variant="destructive" className="mr-auto" loading={cancel.isPending || cancelLocked} onClick={() => setCancelConfirm(true)} disabled={submitLocked || cancel.isPending || cancelLocked}>{cancel.isPending || cancelLocked ? '取消中…' : '取消盘点'}</Button>
+          )}
+          <Button variant="outline" onClick={requestClose} disabled={saveLocked || submitLocked || cancelLocked || updateItems.isPending || submit.isPending || cancel.isPending}>关闭</Button>
+          {canOperate && canUpdate && (
+            <Button variant="outline" loading={updateItems.isPending || saveLocked} onClick={handleSave} disabled={updateItems.isPending || saveLocked || submitLocked}>{updateItems.isPending || saveLocked ? '保存中…' : '保存实盘数'}</Button>
+          )}
+          {canOperate && canSubmit && (
+            <Button loading={submit.isPending || submitLocked} onClick={() => {
               const validation = validateActuals()
               if (!validation.ok) {
                 showValidationError(validation.message, validation.itemId)
                 return
               }
               setSubmitConfirm(true)
-            }} disabled={saveLocked || updateItems.isPending || submit.isPending || submitLocked}>{submit.isPending || submitLocked?'提交中…':'提交盘点'}</Button>}
-            {canCancel && <Button variant="destructive" onClick={() => setCancelConfirm(true)} disabled={submitLocked || cancel.isPending || cancelLocked}>取消盘点</Button>}
-          </>}
-          <Button variant="outline" onClick={requestClose}>关闭</Button>
+            }} disabled={saveLocked || updateItems.isPending || submit.isPending || submitLocked}>{submit.isPending || submitLocked?'提交中…':'提交盘点'}</Button>
+          )}
         </DialogFooter>
       </DialogContent>
     </Dialog>

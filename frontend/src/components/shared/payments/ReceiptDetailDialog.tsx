@@ -78,7 +78,9 @@ export function ReceiptDetailDialog({ open, onClose, receiptId, type }: Props) {
               </tr>
             </thead>
             <tbody>
-              {detail?.settlements?.map(s => (
+              {query.isFetching && !detail ? (
+                <tr><td colSpan={4} className="px-2 py-8 text-center text-muted-foreground">正在加载核销明细…</td></tr>
+              ) : detail?.settlements?.map(s => (
                 <tr key={s.entryId} className="border-t">
                   <td className="px-4 py-3"><FinanceOrderLink {...s} enabled={canNavigate && s.type === type} onNavigate={onClose} /></td>
                   <td className="px-4 py-3 text-right tabular-nums">{money(s.amount)}</td>

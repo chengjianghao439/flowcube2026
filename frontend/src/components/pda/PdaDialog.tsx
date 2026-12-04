@@ -47,10 +47,10 @@ export default function PdaDialog({ title, description, children, footer, onDism
 
   return <Dialog.Root open onOpenChange={open => { if (!open) onDismiss() }}>
     <Dialog.Portal>
-      <Dialog.Overlay className="fixed inset-0 z-50 bg-black/40" />
+      <Dialog.Overlay className="fixed inset-0 z-50 bg-black/50 dark:bg-black/70" />
       <Dialog.Content
         data-pda-scan-paused="true"
-        className="fixed bottom-[max(1rem,env(safe-area-inset-bottom))] left-1/2 z-50 flex max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-md -translate-x-1/2 flex-col overflow-hidden rounded-2xl border border-border bg-card text-card-foreground shadow-xl outline-none"
+        className="pda-root fixed bottom-[max(1rem,env(safe-area-inset-bottom))] left-1/2 z-50 flex max-h-[calc(100dvh-2rem-env(safe-area-inset-top)-env(safe-area-inset-bottom))] w-[calc(100%-2rem)] max-w-md -translate-x-1/2 flex-col overflow-hidden rounded-2xl border border-border bg-card text-card-foreground shadow-xl outline-none"
         onPointerDownOutside={event => event.preventDefault()}
         onEscapeKeyDown={event => { event.preventDefault(); onDismiss() }}
       >

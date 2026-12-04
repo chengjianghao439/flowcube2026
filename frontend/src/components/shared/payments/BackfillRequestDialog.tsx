@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useId, useState, type ReactNode } from 'react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -31,6 +31,7 @@ export function BackfillRequestDialog({
   pending: boolean
   onConfirm: (reason: string) => void
 }) {
+  const reasonId = useId()
   const [reason, setReason] = useState('')
   // 每次打开都清空：上一次的原因留在框里会被下一次误提交，审批人看到的就是别人写的话
   useEffect(() => { if (open) setReason('') }, [open])
@@ -38,7 +39,7 @@ export function BackfillRequestDialog({
 
   return (
     <Dialog open={open} onOpenChange={v => { if (!v && !pending) onClose() }}>
-      <DialogContent className="fc-form-dialog sm:max-w-xl">
+      <DialogContent className="fc-form-dialog sm:max-w-xl" hideClose={pending}>
         <DialogHeader description={<>
             {message && <span role="alert">{message} </span>}
             这个会计期间已经结账，凭证已经封存，所以这笔业务<strong>不能当场记账</strong>。
@@ -50,8 +51,9 @@ export function BackfillRequestDialog({
 
             {summary && <div className="text-xs text-muted-foreground">{summary}</div>}
             <div className="space-y-1.5">
-              <Label>申请原因 *</Label>
+              <Label htmlFor={reasonId}>申请原因 *</Label>
               <Input
+                id={reasonId}
                 value={reason}
                 onChange={e => setReason(e.target.value)}
                 placeholder="如：上月已结账后才发现这笔付款漏登，凭证与银行流水都已确认"

@@ -170,6 +170,7 @@ test.each(['purchase', 'sale'])('%s 退货取消弹窗打开后撤权不能写�
   await draw(<ReturnsPage />, `/returns/${type}`)
   await menu()
   await act(async () => { await userEvent.click(getByRole(document.body, 'menuitem', { name: '取消' })) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
   await act(async () => authorize())
   await click('确认取消', getByRole(document.body, 'dialog', { name: '取消退货单' }))
   expect(writes).toEqual([])

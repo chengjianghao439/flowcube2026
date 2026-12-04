@@ -14,7 +14,7 @@ import { ProductIdentitySummary } from '@/components/shared/ProductIdentitySumma
 import { useCallback, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from 'react-router-dom'
-import { X } from 'lucide-react'
+import { QueryChips } from '@/components/shared/QueryChips'
 import { toast } from '@/lib/toast'
 import { downloadExport } from '@/lib/exportDownload'
 import PageHeader from '@/components/shared/PageHeader'
@@ -107,7 +107,7 @@ export default function PickingWavesPage() {
     ...(endDate && { endDate }),
   }
 
-  const { data, isLoading, isError, error, refetch } = useQuery({
+  const { data, isLoading, isFetching, isError, error, refetch } = useQuery({
     queryKey: ['picking-waves', keyword, statusFilter, warehouseFilter, startDate, endDate],
     queryFn: () => getWavesApi({ keyword, page: 1, pageSize: 20, ...(statusFilter ? { status: statusFilter } : {}), ...(warehouseFilter ? { warehouseId: warehouseFilter } : {}), ...(startDate ? { startDate } : {}), ...(endDate ? { endDate } : {}) }),
   })
@@ -188,7 +188,7 @@ export default function PickingWavesPage() {
       title: '批次号',
       width: 160,
       render: (_, row) => (
-        <button type="button" className="text-left" onClick={() => openWaveDetail(row)}>
+        <button type="button" className="rounded-sm text-left hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1" onClick={() => openWaveDetail(row)}>
           <span className="text-doc-code">{row.waveNo}</span>
         </button>
       ),
@@ -220,7 +220,7 @@ export default function PickingWavesPage() {
       width: 80,
       render: v => WAVE_PRIORITY_LABEL[v as 1 | 2 | 3],
     },
-    { key: 'taskCount', title: '任务数', width: 80 },
+    { key: 'taskCount', title: '任务数', width: 80, align: 'right', render: v => <span className="tabular-nums">{String(v ?? 0)}</span> },
     {
       key: 'operatorName',
       title: '拣货人',
@@ -230,7 +230,7 @@ export default function PickingWavesPage() {
       key: 'createdAt',
       title: '创建时间',
       width: 160,
-      render: v => formatDisplayDateTime(v),
+      render: v => <span className="tabular-nums">{formatDisplayDateTime(v)}</span>,
     },
     {
       key: 'id',
@@ -239,10 +239,11 @@ export default function PickingWavesPage() {
       render: (_, row) => (
         <TableActionsMenu
           primaryLabel="详情"
+          rowLabel={row.waveNo}
           onPrimaryClick={() => openWaveDetail(row)}
           primaryVariant="outline"
           items={[
-            { label: '查看打印进度', onClick: () => openWaveDetail(row, 'print-closure') },
+            { label: '查看打印进度', afterMenuClose: true, onClick: () => openWaveDetail(row, 'print-closure') },
             ...(canPrint ? [{ label: '打开出库补打', onClick: () => openPath(`/settings/barcode-print-query?category=outbound&keyword=${encodeURIComponent(row.waveNo)}`, '条码打印查询') }] : []),
           ]}
         />
@@ -251,6 +252,7 @@ export default function PickingWavesPage() {
   ], [canPrint, openPath, openWaveDetail])
 
   const detailCopy = getWaveClosureCopy(detail ?? null)
+  const detailMutating = startMut.isPending || finishPickMut.isPending || finishMut.isPending || cancelMut.isPending
 
   return (
     <div className="desktop-wave-page space-y-4">
@@ -273,22 +275,19 @@ export default function PickingWavesPage() {
         <div className="fc-filter-bar-filters" aria-label="已应用筛选">
           <AppliedDateRange label="创建日期" startDate={startDate} endDate={endDate}
             onClear={() => updateParams({ startDate: null, endDate: null })} />
-          {chips.map(c => (
-            <span key={c.key} className="fc-query-chip">
-              {c.label}
-              <button type="button" onClick={c.onRemove} className="text-muted-foreground/70 hover:text-foreground" aria-label={`移除「${c.label}」`}>
-                <X className="h-3 w-3" />
-              </button>
-            </span>
-          ))}
-          {hasFilters && <Button size="sm" variant="ghost" onClick={clearAll}>清空</Button>}
+          <QueryChips
+            inline
+            chips={chips.map(c => ({ key: c.key, text: c.label, onClear: c.onRemove }))}
+            onClearAll={clearAll}
+            showClearAll={hasFilters}
+          />
         </div>
       </div>
 
       {error instanceof ApiClientError && error.status === 403 ? (
         <EmptyState variant="no-permission" description="当前账号无权查看拣货批次。" />
       ) : isError ? <QueryErrorState error={error} onRetry={() => { void refetch() }} title="批次列表加载失败" /> : <>
-        <DataTable fluid virtualized scrollLabel="拣货批次表格" columnStorageKey="picking-waves:v1" columns={columns} data={data?.list ?? []} loading={isLoading} rowKey="id"
+        <DataTable fluid virtualized scrollLabel="拣货批次表格" columnStorageKey="picking-waves:v1" columns={columns} data={data?.list ?? []} loading={isLoading} isFetching={isFetching} rowKey="id"
           emptyState={hasFilters ? (
             <EmptyState variant="no-result" title="没有符合条件的拣货批次"
               action={<Button variant="outline" size="sm" onClick={clearAll}>清空</Button>} />
@@ -296,7 +295,7 @@ export default function PickingWavesPage() {
         {!isLoading && data && <ListSummary total={total} unit="个" loaded={data.list.length} truncated={Boolean((data as { truncated?: boolean }).truncated)} />}
       </>}
 
-      <Dialog open={!!selectedWaveId} onOpenChange={v => !v && closeDetail()}>
+      <Dialog open={!!selectedWaveId} onOpenChange={v => { if (!v && !detailMutating) closeDetail() }}>
         <DialogContent className="fc-form-dialog desktop-wave-dialog max-w-6xl">
           <DialogHeader description={detailError ? '核对批次任务、执行进度与异常。'
             : detailLoading ? <span role="status">正在加载批次详情…</span>
@@ -336,12 +335,11 @@ export default function PickingWavesPage() {
           </div>
 
           <DialogFooter className="gap-2">
-            {canManage && !detailError && detail?.status === 1 ? <Button onClick={() => startMut.mutate(detail.id)} disabled={startMut.isPending}>开始拣货</Button> : null}
-            {canManage && !detailError && detail?.status === 2 ? <Button onClick={() => finishPickMut.mutate(detail.id)} disabled={finishPickMut.isPending}>完成拣货</Button> : null}
-            {canManage && !detailError && detail?.status === 3 ? <Button onClick={() => finishMut.mutate(detail.id)} disabled={finishMut.isPending}>完成批次</Button> : null}
             {canManage && !detailError && detail && [1, 2, 3].includes(detail.status) ? (
               <Button
                 variant="destructive"
+                className="mr-auto"
+                loading={cancelMut.isPending}
                 onClick={() => confirmAction({
                   title: '取消批次',
                   description: `确定取消批次「${detail.waveNo}」吗？此操作不可随意撤销。`,
@@ -349,12 +347,15 @@ export default function PickingWavesPage() {
                   confirmText: '取消批次',
                   onConfirm: () => { if (managePermission.current) cancelMut.mutate(detail.id) },
                 })}
-                disabled={cancelMut.isPending}
+                disabled={detailMutating}
               >
-                取消
+                {cancelMut.isPending ? '取消中…' : '取消'}
               </Button>
             ) : null}
-            <Button variant="outline" onClick={closeDetail}>关闭</Button>
+            <Button variant="outline" onClick={closeDetail} disabled={detailMutating}>关闭</Button>
+            {canManage && !detailError && detail?.status === 1 ? <Button loading={startMut.isPending} onClick={() => startMut.mutate(detail.id)} disabled={detailMutating}>{startMut.isPending ? '提交中…' : '开始拣货'}</Button> : null}
+            {canManage && !detailError && detail?.status === 2 ? <Button loading={finishPickMut.isPending} onClick={() => finishPickMut.mutate(detail.id)} disabled={detailMutating}>{finishPickMut.isPending ? '提交中…' : '完成拣货'}</Button> : null}
+            {canManage && !detailError && detail?.status === 3 ? <Button loading={finishMut.isPending} onClick={() => finishMut.mutate(detail.id)} disabled={detailMutating}>{finishMut.isPending ? '提交中…' : '完成批次'}</Button> : null}
           </DialogFooter>
         </DialogContent>
       </Dialog>

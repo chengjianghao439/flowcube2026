@@ -91,7 +91,7 @@ export const ReceiptPanel = forwardRef<ReceiptPanelHandle, Props>(function Recei
     ...(query.minAmount ? { minAmount: query.minAmount } : {}),
     ...(query.maxAmount ? { maxAmount: query.maxAmount } : {}),
   }
-  const { data, isLoading, isError, error, refetch } = useQuery({
+  const { data, isLoading, isFetching, isError, error, refetch } = useQuery({
     queryKey: ['payment-receipts', { type, query }],
     queryFn: () => getReceiptsApi({ ...exportParams, pageSize: 500 }),
     enabled: active,
@@ -161,7 +161,7 @@ export const ReceiptPanel = forwardRef<ReceiptPanelHandle, Props>(function Recei
 
       {isError ? <QueryErrorState error={error} onRetry={() => void refetch()} /> : (
         <DataTable fluid virtualized scrollLabel={`${actionLabel}核销表格`} columnStorageKey={`receipts-${type}-${target}`}
-          columns={columns} data={data?.list || []} loading={isLoading} rowKey="id" />
+          columns={columns} data={data?.list || []} loading={isLoading} isFetching={isFetching} rowKey="id" />
       )}
       {!isError && !isLoading && data && <ListSummary total={data.pagination?.total ?? data.list.length} unit="笔" />}
 

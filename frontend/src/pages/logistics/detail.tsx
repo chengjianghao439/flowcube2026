@@ -5,7 +5,7 @@ import { OrderDetailSections } from '@/components/shared/OrderDetailSections'
  * 物流运单详情页（含轨迹时间线）
  * 路由：/logistics/:id
  */
-import { useState, useContext } from 'react'
+import { useId, useState, useContext } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { TabPathContext } from '@/components/layout/TabPathContext'
@@ -48,6 +48,7 @@ export default function LogisticsDetailPage() {
   const [shipmentTarget, setShipmentTarget] = useState<LogisticsWaybill | null>(null)
   const [trackTarget, setTrackTarget] = useState<LogisticsWaybill | null>(null)
   const [trackingInput, setTrackingInput] = useState('')
+  const trackingInputId = `${useId()}-tracking-number`
 
   const query = useQuery({
     queryKey: ['waybill', waybillId],
@@ -128,15 +129,15 @@ export default function LogisticsDetailPage() {
         rightActions={canManage && <>
           {canVoid && (
             <div role="group" aria-label="运单作废操作" className="flex items-center gap-2 border-r border-border pr-2 last:border-r-0 last:pr-0">
-              <Button variant="outline" className="text-destructive-ink border-destructive/30 hover:bg-destructive/5" onClick={() => confirmAction({
+              <Button variant="outline" loading={voidMut.isPending} disabled={voidMut.isPending} className="text-destructive-ink border-destructive/30 hover:bg-destructive/5" onClick={() => confirmAction({
                 title: '作废运单本地记录', description: `确认作废运单 ${wb?.waybillNo} 的本地记录？此操作不代表快递官方订单已取消。`, variant: 'destructive', confirmText: '确认作废',
                 onConfirm: () => voidMut.mutate(wb!.id),
-              })}>作废</Button>
+              })}>{voidMut.isPending ? '作废中…' : '作废'}</Button>
             </div>
           )}
           {canEditShipment && <Button variant={canRetry ? 'outline' : 'default'} onClick={() => setShipmentTarget(wb!)}>补充寄件资料</Button>}
           {canRecord && <Button variant={canRetry ? 'outline' : 'default'} onClick={() => { setTrackingInput(wb?.trackingNo ?? ''); setTrackTarget(wb!) }}>手工录入快递单号</Button>}
-          {canRetry && <Button onClick={() => retryMut.mutate(wb!.id)} disabled={retryMut.isPending}>{wb?.submittedToPlatform || wb?.status === 6 ? '查询原单' : '重试取号'}</Button>}
+          {canRetry && <Button loading={retryMut.isPending} onClick={() => retryMut.mutate(wb!.id)} disabled={retryMut.isPending}>{wb?.submittedToPlatform || wb?.status === 6 ? '查询原单' : '重试取号'}</Button>}
         </>}
       />
 
@@ -148,17 +149,17 @@ export default function LogisticsDetailPage() {
             <OrderFact label="快递单号">{wb?.trackingNo ? <span className="text-doc-code">{wb.trackingNo}</span> : '—'}</OrderFact>
             <OrderFact label="承运商">{wb?.carrierName ?? '—'}</OrderFact>
             <OrderFact label="对接平台">{wb?.platformCode ?? '未对接'}</OrderFact>
-            <OrderFact label="预估运费">{wb?.estFreight != null ? Number(wb.estFreight).toFixed(2) : '—'}</OrderFact>
+            <OrderFact label="预估运费"><span className="tabular-nums">{wb?.estFreight != null ? Number(wb.estFreight).toFixed(2) : '—'}</span></OrderFact>
             <OrderFact label="运费方式">{wb?.freightTypeLabel ?? '—'}</OrderFact>
             <OrderFact label="面单数据">{wb?.printDataRef === 'official_platform' ? '请通过快递官方打印面单' : wb?.printDataRef ?? '—'}</OrderFact>
             <OrderFact label="销售单">{canOperate && safeSaleId && can(PERMISSIONS.SALE_ORDER_VIEW) ? <Button size="sm" variant="link" className="h-auto justify-start p-0 text-doc-code" onClick={() => openPath(`/sale/${saleOrderId}`)}>{wb?.saleOrderNo || `销售单 #${saleOrderId}`}</Button> : wb?.saleOrderNo ?? '—'}</OrderFact>
             <OrderFact label="包裹条码">{wb?.shipment?.packages.map(p => p.barcode || p.id).join('、') || wb?.packageBarcode || '—'}</OrderFact>
             <OrderFact label="仓库">{wb?.warehouseName ?? '—'}</OrderFact>
-            {direct && <OrderFact label="实际打包件数">{wb?.shipment?.packages.length ?? '—'}</OrderFact>}
+            {direct && <OrderFact label="实际打包件数"><span className="tabular-nums">{wb?.shipment?.packages.length ?? '—'}</span></OrderFact>}
             {direct && <OrderFact label="发货产品">{shippingProductLabel(wb?.platformCode, wb?.shipment?.productCode)}</OrderFact>}
             {direct && <OrderFact label="重量">由快递员称重确认</OrderFact>}
             {!!wb?.trackingNumbers?.length && <OrderFact label="本批全部快递单号" className="col-span-full">{wb.trackingNumbers.join('、')}</OrderFact>}
-            <OrderFact label="创建时间">{wb ? formatDisplayDateTime(wb.createdAt) : '—'}</OrderFact>
+            <OrderFact label="创建时间"><span className="tabular-nums">{wb ? formatDisplayDateTime(wb.createdAt) : '—'}</span></OrderFact>
           </OrderFacts>
           {canOperate && can(PERMISSIONS.PRINT_JOB_VIEW) && (
             <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-border pt-3">
@@ -169,13 +170,13 @@ export default function LogisticsDetailPage() {
           <div className="mt-4 border-t border-border pt-4">
             <OrderFacts>
               <OrderFact label="收件人">{wb?.receiverName ?? '—'}</OrderFact>
-              <OrderFact label="收件电话">{wb?.receiverPhone ?? '—'}</OrderFact>
+              <OrderFact label="收件电话"><span className="tabular-nums">{wb?.receiverPhone ?? '—'}</span></OrderFact>
               <OrderFact label="收件地址" className="col-span-full">{wb?.receiverAddress ?? '—'}</OrderFact>
             </OrderFacts>
           </div>
           {wb && [4, 6].includes(wb.status) && wb.errorMessage && (
-            <div className="mt-4 rounded-md border border-danger/20 bg-danger/10 px-3 py-2 text-sm text-danger">
-              {wb.statusLabel}：{wb.errorMessage}（已重试 {wb.retryCount} 次）
+            <div role="alert" className="mt-4 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive-ink">
+              {wb.statusLabel}：{wb.errorMessage}（已重试 <span className="tabular-nums">{wb.retryCount}</span> 次）
             </div>
           )}
         </SectionCard>
@@ -184,25 +185,25 @@ export default function LogisticsDetailPage() {
       </OrderDetailSections>
 
       {shipmentTarget && <DirectShipmentDialog waybill={shipmentTarget} submitDisabled={!canManage || !canEditShipment || shipmentTarget.id !== waybillId} onClose={() => setShipmentTarget(null)} onSaved={invalidate} />}
-      <Dialog open={!!trackTarget} onOpenChange={v => { if (!v) { setTrackTarget(null); setTrackingInput('') } }}>
+      <Dialog open={!!trackTarget} onOpenChange={v => { if (!v && !trackMut.isPending) { setTrackTarget(null); setTrackingInput('') } }}>
         <DialogContent className="fc-form-dialog max-w-lg">
           <DialogHeader description={<>{<>保留原运单草稿，核实最新状态后保存。</>} {<>运单 {trackTarget?.waybillNo}｜{trackTarget?.carrierName ?? '未指定承运商'}</>}</>}><DialogTitle>录入快递单号</DialogTitle></DialogHeader>
           <div className="fc-form-dialog-body space-y-4 py-3">
 
             {(!canRecord || trackTarget?.id !== waybillId) && <p className="text-sm text-muted-foreground" role="status">原运单最新状态待核对，已输入的单号保留，暂不能保存。</p>}
             <div>
-              <Label htmlFor="logistics-detail-tracking-number">快递单号</Label>
-              <Input id="logistics-detail-tracking-number" className="mt-2 font-mono" placeholder="输入承运商快递单号" value={trackingInput} onChange={e => setTrackingInput(e.target.value)} autoFocus />
+              <Label htmlFor={trackingInputId}>快递单号</Label>
+              <Input id={trackingInputId} className="mt-2 font-mono" placeholder="输入承运商快递单号" value={trackingInput} onChange={e => setTrackingInput(e.target.value)} autoFocus />
             </div>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => { setTrackTarget(null); setTrackingInput('') }}>取消</Button>
-            <Button disabled={!canManage || !canRecord || trackTarget?.id !== waybillId || !trackingInput.trim() || trackMut.isPending} onClick={() => trackMut.mutate()}>保存</Button>
+            <Button variant="outline" disabled={trackMut.isPending} onClick={() => { setTrackTarget(null); setTrackingInput('') }}>取消</Button>
+            <Button loading={trackMut.isPending} disabled={!canManage || !canRecord || trackTarget?.id !== waybillId || !trackingInput.trim() || trackMut.isPending} onClick={() => trackMut.mutate()}>{trackMut.isPending ? '保存中…' : '保存'}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
 
-      {isLoading && <div className="text-sm text-muted-foreground">加载中…</div>}
+      {isLoading && <div role="status" className="text-sm text-muted-foreground">加载中…</div>}
     </div>
   )
 }

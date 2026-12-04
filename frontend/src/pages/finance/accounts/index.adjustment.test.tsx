@@ -40,6 +40,7 @@ test('余额冲突后保留目标，展示反向差额并等待再次确认', as
     await act(async () => menu.click())
     const adjustment = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(el => el.textContent === '余额调整')!
     await act(async () => adjustment.click())
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
     const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
     const target = dialog.querySelector<HTMLInputElement>('input[type="number"]')!
     await act(async () => {

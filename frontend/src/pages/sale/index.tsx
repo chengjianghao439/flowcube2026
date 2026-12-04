@@ -4,7 +4,7 @@ import { useContext } from 'react'
 import { OrderStatusFilter } from '@/components/shared/OrderStatusFilter'
 import { useEffect, useMemo, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
-import { X } from 'lucide-react'
+import { QueryChips } from '@/components/shared/QueryChips'
 import { downloadExport } from '@/lib/exportDownload'
 import PageHeader from '@/components/shared/PageHeader'
 import DataTable from '@/components/shared/DataTable'
@@ -23,6 +23,7 @@ import SaleQueryDialog, { type SaleQueryValues } from './SaleQueryDialog'
 import { useSaleList, useCancelSale, useDeleteSale } from '@/hooks/useSale'
 import { getSaleDetailApi } from '@/api/sale'
 import { PrintPreviewOverlay } from '@/components/print/SaleOrderPrintTemplate'
+import { PackingListOverlay } from '@/components/print/PackingListOverlay'
 import { useWorkspaceStore } from '@/store/workspaceStore'
 import { toast } from '@/lib/toast'
 import { formatDisplayDate, formatDisplayDateTime, defaultRangeYmds } from '@/lib/dateTime'
@@ -98,9 +99,10 @@ export default function SalePage() {
   const [queryOpen, setQueryOpen] = useState(false)
   const [confirmState, setConfirmState] = useState<ConfirmState>(EMPTY_CONFIRM)
   const [printOrder,   setPrintOrder]   = useState<SaleOrder | null>(null)
+  const [packingListTarget, setPackingListTarget] = useState<{ orderId: number; orderNo: string } | null>(null)
 
   const PAGE_SIZE = 20
-  const { data, isLoading, refetch, error } = useSaleList({
+  const { data, isLoading, isFetching, refetch, error } = useSaleList({
     page: 1,
     pageSize: PAGE_SIZE,
     focus: focus || undefined,
@@ -240,16 +242,17 @@ export default function SalePage() {
     ) },
     { key: 'customerName', title: '客户', width: 124, minWidth: 112 },
     { key: 'status', title: '状态', width: 104, minWidth: 104, render: (_, r) => { const ws = getSaleWorkflowStatus(r); return <SoftStatusLabel label={ws.label} tone={ws.tone} title={ws.detail} onClick={r.taskNo && r.taskId ? () => goToDetail(r) : undefined} /> } },
-    { key: 'totalAmount', title: '折后金额', width: 108, minWidth: 108, noWrap: true, align: 'right', render: (_, r) => <span className="font-medium">{money(Math.max(0, r.totalAmount - (r.discountAmount ?? 0)))}</span> },
+    { key: 'totalAmount', title: '折后金额', width: 108, minWidth: 108, noWrap: true, align: 'right', render: (_, r) => <span className="font-medium tabular-nums">{money(Math.max(0, r.totalAmount - (r.discountAmount ?? 0)))}</span> },
     { key: 'receivableStatus', title: '回款状态', width: 100, minWidth: 100, render: (_, r) => { const rs = getReceivableStatus(r); return <SoftStatusLabel label={rs.label} tone={rs.tone} className="whitespace-nowrap" title={rs.dueDate ? `账期至 ${formatDisplayDate(rs.dueDate)}` : undefined} /> } },
     { key: 'warehouseName', title: '仓库', width: 112, minWidth: 112 },
     { key: 'operatorName', title: '经办人', width: 90, minWidth: 90, noWrap: true },
-    { key: 'createdAt', title: '创建时间', width: 150, minWidth: 150, noWrap: true, render: v => formatDisplayDateTime(v) },
+    { key: 'createdAt', title: '创建时间', width: 150, minWidth: 150, noWrap: true, render: v => <span className="tabular-nums">{formatDisplayDateTime(v)}</span> },
     { key: 'remark', title: '备注', expandableText: true, width: 92, minWidth: 80, render: v => (v as string) || '—' },
     { key:'id', title:'操作', width:144, minWidth:144, render:(_,r) => <SaleRowActions row={r} anyPending={cancel.isPending || deleteMutate.isPending || !!cancel.recovery?.blocked}
-        onAsk={(title,desc,cb)=>openConfirm(title,desc,()=>{closeConfirm();cb()})}
-        onReserveSale={setReserveDialogOrderId} onCancelSale={()=>setCancelOrder(r)} onDeleteSale={id=>deleteMutate.mutate(id)}
-        onViewTask={()=>goToDetail(r)} onDetail={()=>goToDetail(r)} onEdit={()=>goToDetail(r, true)} onPrint={()=>handlePrint(r.id)} /> },
+        onAsk={(title,desc,cb)=>openConfirm(title,desc,cb)}
+        onReserveSale={setReserveDialogOrderId} onCancelSale={()=>setCancelOrder(r)} onDeleteSale={id=>deleteMutate.mutate(id, { onSettled: closeConfirm })}
+        onViewTask={()=>goToDetail(r)} onDetail={()=>goToDetail(r)} onEdit={()=>goToDetail(r, true)} onPrint={()=>handlePrint(r.id)}
+        onPackingList={()=>setPackingListTarget({ orderId: r.id, orderNo: r.orderNo })} /> },
   ]
 
   // ── 渲染 ─────────────────────────────────────────────────────────────────
@@ -279,15 +282,12 @@ export default function SalePage() {
         <div className="fc-filter-bar-filters" aria-label="已应用筛选">
           <AppliedDateRange label="创建日期" startDate={effectiveStartDate} endDate={effectiveEndDate}
             onClear={() => updateParams({ startDate: null, endDate: null, range: 'all', page: 1 })} />
-          {chips.map(c => (
-            <span key={c.key} className="fc-query-chip">
-              {c.label}
-              <button type="button" onClick={c.onRemove} className="text-muted-foreground/70 hover:text-foreground" aria-label={`移除「${c.label}」`}>
-                <X className="h-3 w-3" />
-              </button>
-            </span>
-          ))}
-          {chips.length > 0 && <Button size="sm" variant="ghost" onClick={clearOtherFilters}>清空其他条件</Button>}
+          <QueryChips
+            inline
+            chips={chips.map(c => ({ key: c.key, text: c.label, onClear: c.onRemove }))}
+            onClearAll={clearOtherFilters}
+            clearLabel="清空其他条件"
+          />
         </div>
       </div>
 
@@ -296,6 +296,8 @@ export default function SalePage() {
         columns={columns}
         data={data?.list ?? []}
         loading={isLoading}
+        isFetching={isFetching}
+        retainFocusedRow={!!(confirmState.open || cancelOrder || printOrder || packingListTarget || shortageDialog || reserveDialogOrderId)}
         onRowDoubleClick={goToDetail}
         fluid
         scrollLabel="销售订单表格"
@@ -310,10 +312,11 @@ export default function SalePage() {
         open={confirmState.open}
         title={confirmState.title}
         description={confirmState.description}
-        variant={confirmState.title.includes('取消') ? 'destructive' : 'default'}
-        confirmText={confirmState.title.includes('取消') ? '确认取消' : '确认'}
+        variant={confirmState.title.includes('取消') || confirmState.title.includes('删除') ? 'destructive' : 'default'}
+        confirmText={confirmState.title.includes('取消') ? '确认取消' : confirmState.title.includes('删除') ? '确认删除' : '确认'}
+        loading={deleteMutate.isPending}
         onConfirm={confirmState.onConfirm}
-        onCancel={closeConfirm}
+        onCancel={() => { if (!deleteMutate.isPending) closeConfirm() }}
       />
       <SaleCancelDialog open={!!cancelOrder || !!cancel.recovery?.pending} title={(cancelOrder?.shippedTotalQty ?? 0)>0 ? '关闭剩余未发' : '取消订单'}
         description={`${cancelOrder?.orderNo || `原订单 #${cancel.recovery?.pending?.resourceId}`}：${(cancelOrder?.shippedTotalQty ?? 0)>0 ? '保留已出库事实并关闭剩余未发部分。' : '按原流程取消订单。'}已拣实物仍需仓库在原任务扫码归还。`}
@@ -333,6 +336,15 @@ export default function SalePage() {
       {/* 打印预览全屏遮罩 */}
       {printOrder && (
         <PrintPreviewOverlay order={printOrder} onClose={() => setPrintOrder(null)} />
+      )}
+
+      {/* 发货清单预览遮罩 */}
+      {packingListTarget && (
+        <PackingListOverlay
+          saleOrderId={packingListTarget.orderId}
+          orderNo={packingListTarget.orderNo}
+          onClose={() => setPackingListTarget(null)}
+        />
       )}
 
       <SaleQueryDialog

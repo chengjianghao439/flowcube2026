@@ -21,6 +21,7 @@ import { useContext, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { ActionBar } from '@/components/shared/ActionBar'
 import { SectionCard } from '@/components/shared/SectionCard'
+import { OrderFact, OrderFacts } from '@/components/shared/OrderFacts'
 import { CircleDollarSign, PackageCheck, Printer, Send, Undo2, X, type LucideIcon } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { TabPathContext } from '@/components/layout/TabPathContext'
@@ -60,7 +61,7 @@ const PRINT_TONE: Record<string, StatusTone> = {
 function StatusCard({ label, value, tone, detail, help, icon: Icon }: { label: string; value: string; tone: StatusTone; detail?: React.ReactNode; help?: React.ReactNode; icon: LucideIcon }) {
   return (
     <div className="desktop-inbound-status flex min-w-0 items-center gap-2.5 px-4 py-2.5">
-      <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary"><Icon className="h-3.5 w-3.5" /></span>
+      <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-accent text-accent-foreground"><Icon className="h-3.5 w-3.5" aria-hidden="true" /></span>
       <div className="min-w-0 space-y-1 [overflow-wrap:anywhere]">
         <div className="flex items-center gap-1"><p className="text-helper">{label}</p>{help}</div>
         <SoftStatusLabel label={value} tone={tone} />
@@ -255,24 +256,24 @@ export default function InboundTaskDetailPage() {
       {inboundExceptionReason(task.exceptionFlags) && <p className="text-sm text-warning-ink">{inboundExceptionReason(task.exceptionFlags)}；请核对对应状态。</p>}
       <OrderDetailSections type="inbound" id={task.id} compactTabs>
       <SectionCard title="基础信息" compact contentClassName="p-3">
-        <div className="desktop-inbound-facts grid grid-cols-1 gap-x-8 gap-y-2 text-sm sm:grid-cols-2 xl:grid-cols-3 [&>div]:min-w-0 [&>div]:[overflow-wrap:anywhere]">
-          <div><span className="text-muted-foreground">供应商：</span>{task.supplierName ?? '—'}</div>
-          <div><span className="text-muted-foreground">仓库：</span>{task.warehouseName ?? '—'}</div>
-          <div><span className="text-muted-foreground">采购单：</span>{task.purchaseOrderId && can(PERMISSIONS.PURCHASE_ORDER_VIEW) ? <button className="text-primary underline underline-offset-2" onClick={() => { const path = `/purchase/${task.purchaseOrderId}`; useWorkspaceStore.getState().addTab({ key: path, path, title: task.purchaseOrderNo ?? '采购详情' }); navigate(path) }}>{task.purchaseOrderNo}</button> : <span>{task.purchaseOrderNo ?? '混合采购'}</span>}</div>
-          <div><span className="text-muted-foreground">时间：</span>{formatDisplayDateTime(task.createdAt)}</div>
-          <div><span className="text-muted-foreground">经办人：</span>{task.operatorName ?? '—'}</div>
-          {task.submittedAt && <div><span className="text-muted-foreground">提交人：</span>{task.submittedByName?.trim() || '未记录'}</div>}
-          <div><span className="text-muted-foreground">运费方式：</span>{task.freightType != null ? INBOUND_FREIGHT_LABEL[task.freightType] ?? '—' : '—'}</div>
-          <div><span className="text-muted-foreground">运费金额：</span>{task.freightAmount != null ? money(task.freightAmount) : '—'}</div>
-          <div className="sm:col-span-2 xl:col-span-3"><span className="text-muted-foreground">备注：</span>{task.remark || '—'}</div>
-        </div>
+        <OrderFacts>
+          <OrderFact label="供应商">{task.supplierName ?? '—'}</OrderFact>
+          <OrderFact label="仓库">{task.warehouseName ?? '—'}</OrderFact>
+          <OrderFact label="采购单">{task.purchaseOrderId && can(PERMISSIONS.PURCHASE_ORDER_VIEW) ? <button type="button" className="rounded-sm text-primary underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => { const path = `/purchase/${task.purchaseOrderId}`; useWorkspaceStore.getState().addTab({ key: path, path, title: task.purchaseOrderNo ?? '采购详情' }); navigate(path) }}>{task.purchaseOrderNo}</button> : <span>{task.purchaseOrderNo ?? '混合采购'}</span>}</OrderFact>
+          <OrderFact label="时间" className="tabular-nums">{formatDisplayDateTime(task.createdAt)}</OrderFact>
+          <OrderFact label="经办人">{task.operatorName ?? '—'}</OrderFact>
+          {task.submittedAt && <OrderFact label="提交人">{task.submittedByName?.trim() || '未记录'}</OrderFact>}
+          <OrderFact label="运费方式">{task.freightType != null ? INBOUND_FREIGHT_LABEL[task.freightType] ?? '—' : '—'}</OrderFact>
+          <OrderFact label="运费金额" className="tabular-nums">{task.freightAmount != null ? money(task.freightAmount) : '—'}</OrderFact>
+          <OrderFact label="备注" className="sm:col-span-2 xl:col-span-6">{task.remark || '—'}</OrderFact>
+        </OrderFacts>
       </SectionCard>
       <SectionCard title="商品明细" compact noPadding>
-        <div data-workspace-scroll tabIndex={0} aria-label="收货商品明细" className="max-h-[min(60vh,36rem)] overflow-auto [&>div]:rounded-none [&>div]:border-0 [&>div]:overflow-visible [&_[data-table-scroll]]:overflow-visible [&_thead]:sticky [&_thead]:top-0 [&_thead]:z-10">
+        <div role="region" data-workspace-scroll tabIndex={0} aria-label="收货商品明细" className="max-h-[min(60vh,36rem)] overflow-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [&>div]:rounded-none [&>div]:border-0 [&>div]:overflow-visible [&_[data-table-scroll]]:overflow-visible [&_thead]:sticky [&_thead]:top-0 [&_thead]:z-10">
         <DataTable
           columns={[
             { key: 'productName', title: '商品', width: 25, minWidth: 220, render: (_, item) => <InboundProductIdentity item={{ ...item, productCode: item.productCode ?? '' }} /> },
-            { key: 'purchaseOrderNo', title: '采购来源', width: 15, minWidth: 145, render: (_, item) => item.purchaseOrderId && can(PERMISSIONS.PURCHASE_ORDER_VIEW) ? <button className="text-primary underline underline-offset-2 text-sm font-mono" onClick={() => { const path = `/purchase/${item.purchaseOrderId}`; useWorkspaceStore.getState().addTab({ key: path, path, title: item.purchaseOrderNo ?? '采购详情' }); navigate(path) }}>{item.purchaseOrderNo}</button> : item.purchaseOrderNo ?? '—' },
+            { key: 'purchaseOrderNo', title: '采购来源', width: 15, minWidth: 145, render: (_, item) => item.purchaseOrderId && can(PERMISSIONS.PURCHASE_ORDER_VIEW) ? <button type="button" className="rounded-sm text-primary underline underline-offset-2 text-sm font-mono focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => { const path = `/purchase/${item.purchaseOrderId}`; useWorkspaceStore.getState().addTab({ key: path, path, title: item.purchaseOrderNo ?? '采购详情' }); navigate(path) }}>{item.purchaseOrderNo}</button> : item.purchaseOrderNo ?? '—' },
             { key: 'unit', title: '单位', width: 5, minWidth: 60, render: v => <span>{(v as string) || '—'}</span> },
             { key: 'orderedQty', title: '应到', width: 9, minWidth: 70, align: 'right', render: v => <span className="tabular-nums">{String(v)}</span> },
             {

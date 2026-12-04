@@ -21,6 +21,7 @@ export function PalettePanel({
   fields,
   hint,
   onDragStart,
+  onInsertField,
   layers,
   selectedIds,
   onSelectLayer,
@@ -31,6 +32,8 @@ export function PalettePanel({
   fields: PrintFieldDef[]
   hint?: string
   onDragStart: (field: PrintFieldDef) => void
+  /** 点击或键盘回车即可插入到画布（与拖拽并行，兼顾键盘无障碍与高效排布） */
+  onInsertField?: (field: PrintFieldDef) => void
   /** 图层列表（= elements 数组，渲染顺序即 z 序；评审 P2） */
   layers: TemplateElement[]
   selectedIds: string[]
@@ -39,26 +42,31 @@ export function PalettePanel({
   onDeleteLayer: (id: string) => void
   showLayers: boolean
 }) {
+  const renderFieldButton = (f: PrintFieldDef) => (
+    <button
+      key={f.key}
+      type="button"
+      draggable
+      onDragStart={() => onDragStart(f)}
+      onClick={() => onInsertField?.(f)}
+      title="点击直接插入或拖拽到画布"
+      className="flex w-full cursor-grab items-center gap-2 rounded-md border border-border/60 bg-background px-2.5 py-2 text-left text-sm text-foreground transition-colors hover:border-primary/50 hover:bg-primary/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring active:cursor-grabbing select-none"
+    >
+      <span className="shrink-0 text-muted-foreground">{fieldIcon(f)}</span>
+      <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere]">{f.label}</span>
+    </button>
+  )
+
   return (
     <div className="flex w-52 shrink-0 flex-col overflow-hidden border-r bg-muted/20">
       <div className="border-b px-4 py-3">
         <p className="text-sm font-medium text-foreground">字段列表</p>
-        <p className="mt-0.5 text-xs text-muted-foreground">{hint ?? '拖拽字段到画布'}</p>
+        <p className="mt-0.5 text-xs text-muted-foreground">{hint ?? '拖拽或点击字段添加到画布'}</p>
       </div>
       {showLayers ? (
         <>
           <div className="max-h-[42%] overflow-y-auto p-3 space-y-1">
-            {fields.map(f => (
-              <div
-                key={f.key}
-                draggable
-                onDragStart={() => onDragStart(f)}
-                className="flex cursor-grab items-center gap-2 rounded-md border border-border/60 bg-background px-2.5 py-2 text-sm hover:border-primary/50 hover:bg-primary/5 active:cursor-grabbing select-none"
-              >
-                <span className="text-muted-foreground">{fieldIcon(f)}</span>
-                <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere]">{f.label}</span>
-              </div>
-            ))}
+            {fields.map(renderFieldButton)}
           </div>
           {/* 元素图层（评审 P2）：列表点击选中、上下移动调 z 序、× 删除——重叠元素不再只能「删了重加」 */}
           <div className="flex min-h-0 flex-1 flex-col border-t border-border/60">
@@ -75,44 +83,49 @@ export function PalettePanel({
               {layers.map((el, idx) => (
                 <div
                   key={el.id}
-                  className={`flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1.5 text-xs ${
+                  className={`flex items-center gap-1.5 rounded-md border px-2 py-1.5 text-xs ${
                     selectedIds.includes(el.id)
                       ? 'border-primary/50 bg-primary/10 text-foreground'
                       : 'border-border/60 bg-background text-muted-foreground hover:border-primary/40'
                   }`}
-                  onClick={(e) => onSelectLayer(el.id, e.ctrlKey || e.metaKey || e.shiftKey)}
                 >
-                  <span className="w-5 shrink-0 text-center text-[10px] text-muted-foreground/70">{idx + 1}</span>
-                  <span className="shrink-0">{fieldIcon({ key: el.fieldKey, label: el.label, type: el.type === 'image' ? 'image' : el.type === 'barcode' ? 'barcode' : el.type === 'table' ? 'table' : el.type === 'divider' ? 'divider' : 'text' })}</span>
-                  <span className="min-w-0 flex-1 whitespace-normal [overflow-wrap:anywhere]">{el.label || el.fieldKey}</span>
                   <button
                     type="button"
-                    className="rounded p-0.5 text-muted-foreground/60 hover:text-foreground disabled:opacity-30"
+                    className="flex min-w-0 flex-1 items-center gap-1.5 rounded text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    onClick={(e) => onSelectLayer(el.id, e.ctrlKey || e.metaKey || e.shiftKey)}
+                  >
+                    <span className="w-5 shrink-0 text-center text-xs tabular-nums text-muted-foreground/70">{idx + 1}</span>
+                    <span className="shrink-0">{fieldIcon({ key: el.fieldKey, label: el.label, type: el.type === 'image' ? 'image' : el.type === 'barcode' ? 'barcode' : el.type === 'table' ? 'table' : el.type === 'divider' ? 'divider' : 'text' })}</span>
+                    <span className="min-w-0 flex-1 whitespace-normal [overflow-wrap:anywhere]">{el.label || el.fieldKey}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="rounded p-0.5 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-30"
                     title="上移（更早绘制，垫底）"
                     aria-label={`上移元素 ${el.label || el.fieldKey}`}
                     disabled={idx === 0}
-                    onClick={(e) => { e.stopPropagation(); onMoveLayer(el.id, -1) }}
+                    onClick={() => onMoveLayer(el.id, -1)}
                   >
-                    <ChevronUp className="size-3.5" />
+                    <ChevronUp className="size-3.5" aria-hidden="true" />
                   </button>
                   <button
                     type="button"
-                    className="rounded p-0.5 text-muted-foreground/60 hover:text-foreground disabled:opacity-30"
+                    className="rounded p-0.5 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-30"
                     title="下移（更晚绘制，置顶）"
                     aria-label={`下移元素 ${el.label || el.fieldKey}`}
                     disabled={idx === layers.length - 1}
-                    onClick={(e) => { e.stopPropagation(); onMoveLayer(el.id, 1) }}
+                    onClick={() => onMoveLayer(el.id, 1)}
                   >
-                    <ChevronDown className="size-3.5" />
+                    <ChevronDown className="size-3.5" aria-hidden="true" />
                   </button>
                   <button
                     type="button"
-                    className="rounded p-0.5 text-muted-foreground/60 hover:text-destructive-ink"
+                    className="rounded p-0.5 text-muted-foreground hover:text-destructive-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     title="删除元素"
                     aria-label={`删除元素 ${el.label || el.fieldKey}`}
-                    onClick={(e) => { e.stopPropagation(); onDeleteLayer(el.id) }}
+                    onClick={() => onDeleteLayer(el.id)}
                   >
-                    <X className="size-3.5" />
+                    <X className="size-3.5" aria-hidden="true" />
                   </button>
                 </div>
               ))}
@@ -121,17 +134,7 @@ export function PalettePanel({
         </>
       ) : (
         <div className="flex-1 overflow-y-auto p-3 space-y-1">
-          {fields.map(f => (
-            <div
-              key={f.key}
-              draggable
-              onDragStart={() => onDragStart(f)}
-              className="flex cursor-grab items-center gap-2 rounded-md border border-border/60 bg-background px-2.5 py-2 text-sm hover:border-primary/50 hover:bg-primary/5 active:cursor-grabbing select-none"
-            >
-              <span className="text-muted-foreground">{fieldIcon(f)}</span>
-              <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere]">{f.label}</span>
-            </div>
-          ))}
+          {fields.map(renderFieldButton)}
         </div>
       )}
     </div>

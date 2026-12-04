@@ -45,10 +45,10 @@ export default function AgentBlocks({ blocks, onNavigate }: AgentBlocksProps) {
           return (
             <div key={idx} className="grid grid-cols-2 sm:grid-cols-4 gap-2">
               {block.items.map((item, k) => (
-                <div key={k} className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2">
-                  <div className="text-[11px] text-slate-500">{item.label}</div>
-                  <div className="text-sm font-semibold text-slate-900 mt-0.5 tabular-nums">{item.value}</div>
-                  {item.subtext && <div className="text-[11px] text-slate-500 mt-0.5">{item.subtext}</div>}
+                <div key={k} className="rounded-lg border border-border bg-muted/35 px-3 py-2">
+                  <div className="text-xs text-muted-foreground">{item.label}</div>
+                  <div className="text-sm font-semibold text-foreground mt-0.5 tabular-nums">{item.value}</div>
+                  {item.subtext && <div className="text-xs text-muted-foreground mt-0.5">{item.subtext}</div>}
                 </div>
               ))}
             </div>
@@ -57,34 +57,35 @@ export default function AgentBlocks({ blocks, onNavigate }: AgentBlocksProps) {
 
         if (block.type === 'data_table' && block.columns.length > 0) {
           return (
-            <div key={idx} className="rounded-lg border border-slate-200 bg-white overflow-hidden">
+            <div key={idx} className="rounded-lg border border-border bg-card overflow-hidden">
               {(block.title || block.total != null) && (
-                <div className="px-3 py-1.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs text-slate-600">
-                  <span className="font-medium text-slate-800">{block.title || '数据明细'}</span>
-                  {block.total != null && <span>共 {block.total} 条</span>}
+                <div className="px-3 py-1.5 bg-muted/40 border-b border-border flex items-center justify-between text-xs text-muted-foreground">
+                  <span className="font-medium text-foreground">{block.title || '数据明细'}</span>
+                  {block.total != null && <span className="tabular-nums">共 {block.total} 条</span>}
                 </div>
               )}
               <div className="overflow-x-auto">
-                <table className="min-w-full text-xs border-collapse">
-                  <thead className="bg-slate-50/80 text-slate-600">
+                <table className="fc-report-table fc-table-compact min-w-full text-xs border-collapse">
+                  <thead>
                     <tr>
                       {block.columns.map(col => (
                         <th
                           key={col.key}
-                          className={`px-2.5 py-1.5 font-medium border-b border-slate-200 whitespace-nowrap ${col.align === 'right' ? 'text-right' : 'text-left'}`}
+                          scope="col"
+                          className={`px-2.5 py-1.5 font-medium whitespace-nowrap ${col.align === 'right' ? 'text-right' : 'text-left'}`}
                         >
                           {col.label}
                         </th>
                       ))}
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-100">
+                  <tbody className="divide-y divide-border/60">
                     {block.rows.slice(0, 20).map((row, rIdx) => (
-                      <tr key={rIdx} className="hover:bg-slate-50/60">
+                      <tr key={rIdx}>
                         {block.columns.map(col => (
                           <td
                             key={col.key}
-                            className={`px-2.5 py-1.5 text-slate-700 ${col.align === 'right' ? 'text-right tabular-nums' : 'text-left'}`}
+                            className={`px-2.5 py-1.5 text-foreground/90 ${col.align === 'right' ? 'text-right tabular-nums' : 'text-left'}`}
                           >
                             {row[col.key] == null ? '—' : String(row[col.key])}
                           </td>
@@ -108,9 +109,9 @@ export default function AgentBlocks({ blocks, onNavigate }: AgentBlocksProps) {
                   key={lIdx}
                   type="button"
                   onClick={() => onNavigate?.(item.route)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 transition-colors"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-border bg-card hover:bg-accent hover:text-accent-foreground text-xs font-medium text-foreground transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
-                  <ExternalLink className="w-3 h-3 text-slate-400" />
+                  <ExternalLink className="w-3 h-3 text-muted-foreground" aria-hidden="true" />
                   <span>{item.label}</span>
                 </button>
               ))}
@@ -129,9 +130,9 @@ export default function AgentBlocks({ blocks, onNavigate }: AgentBlocksProps) {
                   type="button"
                   disabled={downloadingUrl === item.url}
                   onClick={() => handleExport(item.url, item.label, item.format)}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-xs font-medium text-emerald-800 transition-colors disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-success/30 bg-success/10 hover:bg-success/15 text-xs font-medium text-success-ink transition-colors disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
-                  {downloadingUrl === item.url ? <Loader2 className="w-3 h-3 animate-spin" /> : <Download className="w-3 h-3" />}
+                  {downloadingUrl === item.url ? <Loader2 className="w-3 h-3 motion-safe:animate-spin" aria-hidden="true" /> : <Download className="w-3 h-3" aria-hidden="true" />}
                   <span>{item.label}</span>
                 </button>
               ))}
@@ -141,17 +142,17 @@ export default function AgentBlocks({ blocks, onNavigate }: AgentBlocksProps) {
 
         if (block.type === 'citations' && block.items.length > 0) {
           return (
-            <div key={idx} className="rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 space-y-1.5">
-              <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-600">
-                <BookOpen className="w-3.5 h-3.5 text-slate-500" />
+            <div key={idx} className="rounded-lg border border-border bg-muted/35 p-2.5 space-y-1.5">
+              <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                <BookOpen className="w-3.5 h-3.5" aria-hidden="true" />
                 <span>参考知识库来源（{block.items.length}）</span>
               </div>
               {block.items.map((c, cIdx) => (
-                <div key={cIdx} className="text-xs text-slate-600 pl-2 border-l-2 border-slate-300">
-                  <div className="font-medium text-slate-800">
-                    《{c.title}》{c.categoryPath ? <span className="text-slate-400 font-normal ml-1">[{c.categoryPath}]</span> : null}
+                <div key={cIdx} className="rounded-md bg-card/70 px-2.5 py-1.5 text-xs text-muted-foreground border border-border/60">
+                  <div className="font-medium text-foreground">
+                    《{c.title}》{c.categoryPath ? <span className="text-muted-foreground font-normal ml-1">[{c.categoryPath}]</span> : null}
                   </div>
-                  {c.snippet && <div className="text-[11px] text-slate-500 mt-0.5 break-words">{c.snippet}</div>}
+                  {c.snippet && <div className="text-xs text-muted-foreground mt-0.5 break-words">{c.snippet}</div>}
                 </div>
               ))}
             </div>
@@ -164,15 +165,18 @@ export default function AgentBlocks({ blocks, onNavigate }: AgentBlocksProps) {
               {block.items.map((a, aIdx) => (
                 <div
                   key={aIdx}
+                  role={a.severity === 'error' ? 'alert' : 'status'}
                   className={`flex items-start gap-2 rounded-lg border px-2.5 py-2 text-xs ${
-                    a.severity === 'warning' || a.severity === 'error'
-                      ? 'border-amber-200 bg-amber-50/80 text-amber-900'
-                      : 'border-blue-200 bg-blue-50/60 text-blue-900'
+                    a.severity === 'error'
+                      ? 'border-destructive/30 bg-destructive/10 text-destructive-ink'
+                      : a.severity === 'warning'
+                        ? 'border-warning/30 bg-warning/10 text-warning-ink'
+                        : 'border-info/30 bg-info/10 text-info-ink'
                   }`}
                 >
                   {a.severity === 'warning' || a.severity === 'error'
-                    ? <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-600" />
-                    : <Info className="w-3.5 h-3.5 shrink-0 mt-0.5 text-blue-600" />}
+                    ? <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                    : <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />}
                   <div>
                     <div className="font-medium">{a.title}</div>
                     {a.detail && <div className="opacity-90 mt-0.5">{a.detail}</div>}

@@ -8,7 +8,7 @@ import { ApprovalHandoffNotice } from '@/components/shared/ApprovalHandoffNotice
 import { getDisposalDetailApi } from '@/api/disposal'
 import { money } from '@/lib/format'
 import { useMemo, useState } from 'react'
-import { X } from 'lucide-react'
+import { QueryChips } from '@/components/shared/QueryChips'
 import PageHeader from '@/components/shared/PageHeader'
 import TableActionsMenu from '@/components/shared/TableActionsMenu'
 import DataTable from '@/components/shared/DataTable'
@@ -52,7 +52,7 @@ export default function DisposalPage() {
   const handoff = useApprovalDetailHandoff('/disposals', PERMISSIONS.INVENTORY_DISPOSAL_VIEW, getDisposalDetailApi, createOpen || suggestionOpen || queryOpen || detailId != null)
   const { data: warehouses } = useWarehousesActive()
 
-  const { data, isLoading, isError, error, refetch } = useDisposalList({
+  const { data, isLoading, isFetching, isError, error, refetch } = useDisposalList({
     page: 1,
     pageSize: 20,
     keyword: keyword || undefined,
@@ -108,7 +108,7 @@ export default function DisposalPage() {
     { key: 'operatorName', title: '经办人', width: 100 },
     {
       key: 'createdAt', title: '创建时间', width: 160,
-      render: (v) => formatDisplayDateTime(v),
+      render: (v) => <span className="tabular-nums">{formatDisplayDateTime(v)}</span>,
     },
     {
       key: 'id', title: '操作', width: 148,
@@ -154,20 +154,17 @@ export default function DisposalPage() {
         <div className="fc-filter-bar-filters" aria-label="已应用筛选">
           <AppliedDateRange label="创建日期" startDate={startDate} endDate={endDate}
             onClear={() => { setStartDate(''); setEndDate('') }} />
-          {chips.map(c => (
-            <span key={c.key} className="fc-query-chip">
-              {c.label}
-              <button type="button" onClick={c.onRemove} className="text-muted-foreground/70 hover:text-foreground" aria-label={`移除「${c.label}」`}>
-                <X className="h-3 w-3" />
-              </button>
-            </span>
-          ))}
-          {(chips.length > 0 || statusFilter || startDate || endDate) && <Button size="sm" variant="ghost" onClick={clearAll}>清空</Button>}
+          <QueryChips
+            inline
+            chips={chips.map(c => ({ key: c.key, text: c.label, onClear: c.onRemove }))}
+            onClearAll={clearAll}
+            showClearAll={chips.length > 0 || Boolean(statusFilter || startDate || endDate)}
+          />
         </div>
       </div>
 
       {isError ? <QueryErrorState title="处置单读取失败" error={error} onRetry={() => void refetch()} /> :
-        <DataTable fluid virtualized scrollLabel="处置单表格" columnStorageKey="disposal:v1" columns={columns} data={data?.list || []} loading={isLoading} />}
+        <DataTable fluid virtualized scrollLabel="处置单表格" columnStorageKey="disposal:v1" columns={columns} data={data?.list || []} loading={isLoading} isFetching={isFetching} />}
       {!isError && !isLoading && data && <ListSummary total={total} unit="单" loaded={data.list.length} truncated={Boolean((data as { truncated?: boolean }).truncated)} />}
 
       <HandlingSourcesPanel />

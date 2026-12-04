@@ -194,6 +194,35 @@ export function OrderPrintOverlay({ templateType, title, data, items, onClose }:
     }
   }
 
+  const pickerRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!active) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      e.preventDefault()
+      if (showPicker) {
+        setShowPicker(false)
+      } else {
+        printGeneration.current += 1
+        onClose()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [active, showPicker, onClose])
+
+  useEffect(() => {
+    if (!showPicker) return
+    const onPointerDown = (e: MouseEvent) => {
+      if (pickerRef.current && !pickerRef.current.contains(e.target as Node)) {
+        setShowPicker(false)
+      }
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    return () => document.removeEventListener('mousedown', onPointerDown)
+  }, [showPicker])
+
   function handleClose() {
     printGeneration.current += 1
     onClose()
@@ -205,103 +234,107 @@ export function OrderPrintOverlay({ templateType, title, data, items, onClose }:
   return createPortal(
     <div
       id={printRootId}
+      role="dialog"
+      aria-modal="true"
+      aria-label={`打印预览：${title}`}
       hidden={!active}
       ref={printRootRef}
-      style={{ display: active ? undefined : 'none', position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, zIndex: 9999, overflowY: 'auto', background: '#e0e0e0' }}
+      style={{
+        display: active ? undefined : 'none',
+        position: 'fixed',
+        inset: 0,
+        zIndex: 9999,
+        overflowY: 'auto',
+        background: 'hsl(var(--muted))',
+        color: 'hsl(var(--foreground))',
+      }}
     >
       {/* 工具栏 */}
       <div
         id={`${printRootId}-tb`}
-        style={{
-          position: 'sticky', top: 0, zIndex: 1,
-          background: 'hsl(var(--background))', color: 'hsl(var(--foreground))', borderBottom: '1px solid hsl(var(--border))',
-          padding: '10px 24px', display: 'flex', alignItems: 'center',
-          justifyContent: 'space-between', boxShadow: '0 1px 4px rgba(0,0,0,0.08)',
-          gap: 12,
-        }}
+        className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-3 border-b border-border bg-card px-6 py-2.5 text-card-foreground shadow-sm"
       >
-        <div style={{ position: 'relative', display: 'flex', alignItems: 'center', gap: 8 }}>
-          <span style={{ fontSize: 13, fontWeight: 600, color: 'hsl(var(--foreground))' }}>打印预览</span>
-          <span style={{ color: '#bbb' }}>·</span>
-          <span style={{ fontSize: 13, color: 'hsl(var(--foreground))' }}>{title}</span>
-          <span style={{ color: '#bbb' }}>·</span>
+        <div ref={pickerRef} className="relative flex flex-wrap items-center gap-2">
+          <span className="text-[13px] font-semibold text-foreground">打印预览</span>
+          <span className="text-muted-foreground" aria-hidden="true">·</span>
+          <span className="text-[13px] text-foreground">{title}</span>
+          <span className="text-muted-foreground" aria-hidden="true">·</span>
           {loading ? (
-            <span style={{ fontSize: 12, color: '#999', display: 'flex', alignItems: 'center', gap: 4 }}>
-              <Loader2 style={{ width: 14, height: 14, animation: 'spin 1s linear infinite' }} />
+            <span role="status" className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+              <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" aria-hidden="true" />
               正在加载模板…
             </span>
           ) : selected ? (
             <button
+              type="button"
               aria-label="选择打印模板"
-              aria-expanded={showPicker}
-              onClick={() => setShowPicker(p => !p)}
-              style={{
-                display: 'flex', alignItems: 'center', gap: 4,
-                padding: '3px 8px', borderRadius: 6, border: '1px solid hsl(var(--border))',
-                background: 'hsl(var(--background))', cursor: 'pointer', fontSize: 13, color: 'hsl(var(--foreground))',
-              }}
+              aria-expanded={templates.length > 1 ? showPicker : undefined}
+              disabled={templates.length <= 1}
+              onClick={() => { if (templates.length > 1) setShowPicker(p => !p) }}
+              className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2.5 py-1 text-[13px] text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-90"
             >
               {selected.name}
-              {templates.length > 1 && <ChevronDown style={{ width: 12, height: 12 }} />}
+              {templates.length > 1 && <ChevronDown className="h-3 w-3 text-muted-foreground" aria-hidden="true" />}
             </button>
           ) : (
-            <span style={{ fontSize: 12, color: '#e88' }}>暂无打印模板</span>
+            <span role="status" className="text-xs font-medium text-destructive-ink">暂无打印模板</span>
           )}
 
           {showPicker && templates.length > 1 && (
-            <div style={{
-              position: 'absolute', top: '100%', left: 0, marginTop: 4,
-              background: 'hsl(var(--popover))', border: '1px solid hsl(var(--border))', borderRadius: 8,
-              boxShadow: '0 4px 16px rgba(0,0,0,0.12)', zIndex: 10, minWidth: 200, padding: 4,
-            }}>
+            <div
+              role="menu"
+              aria-label="可用打印模板"
+              className="absolute left-0 top-full z-20 mt-1 min-w-[200px] rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg"
+            >
               {templates.map(t => (
                 <button
                   key={t.id}
+                  type="button"
+                  role="menuitem"
                   onClick={() => { setSelected(t); setShowPicker(false) }}
-                  style={{
-                    display: 'block', width: '100%', textAlign: 'left',
-                    padding: '7px 12px', border: 'none', background: t.id === selected?.id ? 'hsl(var(--accent))' : 'transparent',
-                    color: t.id === selected?.id ? 'hsl(var(--primary))' : 'hsl(var(--popover-foreground))', cursor: 'pointer', borderRadius: 6,
-                    fontSize: 13,
-                  }}
+                  className={`block w-full rounded-md px-3 py-1.5 text-left text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                    t.id === selected?.id
+                      ? 'bg-accent font-medium text-accent-foreground'
+                      : 'text-popover-foreground hover:bg-muted'
+                  }`}
                 >
                   {t.name}
-                  {t.isDefault && <span style={{ fontSize: 12, marginLeft: 6, color: 'hsl(var(--muted-foreground))' }}>默认</span>}
+                  {t.isDefault && <span className="ml-1.5 text-xs text-muted-foreground">默认</span>}
                 </button>
               ))}
             </div>
           )}
         </div>
 
-        <div style={{ flexShrink: 0 }}>
+        <div className="shrink-0">
           <PrintPreviewZoomControls value={docZoom} onChange={setDocZoom} compact />
         </div>
 
-        {partyTextNotice && <p role="status" style={{ margin: 0, fontSize: 12, color: 'hsl(var(--destructive))' }}>{partyTextNotice}</p>}
+        {partyTextNotice && <p role="status" className="m-0 text-xs font-medium text-destructive-ink">{partyTextNotice}</p>}
 
-        <div style={{ display: 'flex', gap: 8 }}>
-          <Button size="sm" onClick={handlePrint} disabled={!selected}>
-            <Printer className="mr-1.5 h-4 w-4" />
+        <div className="flex items-center gap-2">
+          <Button type="button" size="sm" onClick={handlePrint} disabled={!selected}>
+            <Printer className="mr-1.5 h-4 w-4" aria-hidden="true" />
             打印
           </Button>
-          <Button size="sm" variant="outline" onClick={handleClose}>
-            <X className="mr-1.5 h-4 w-4" />
+          <Button type="button" size="sm" variant="outline" onClick={handleClose}>
+            <X className="mr-1.5 h-4 w-4" aria-hidden="true" />
             关闭
           </Button>
         </div>
       </div>
 
       {/* 纸张预览 */}
-      <div style={{ padding: '28px 0 56px', display: 'flex', justifyContent: 'center' }}>
+      <div className="flex justify-center px-4 pb-14 pt-7">
         {loading ? (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: '#888', marginTop: 60 }}>
-            <Loader2 style={{ width: 20, height: 20, animation: 'spin 1s linear infinite' }} />
+          <div role="status" className="mt-14 flex items-center gap-2 text-sm text-muted-foreground">
+            <Loader2 className="h-5 w-5 motion-safe:animate-spin" aria-hidden="true" />
             <span>加载模板中…</span>
           </div>
         ) : selected ? (
           <div
             id={`${printRootId}-page`}
-            style={{ background: '#fff', boxShadow: '0 4px 24px rgba(0,0,0,0.15)' }}
+            style={{ background: '#fff', color: '#111827', boxShadow: '0 4px 24px rgba(0,0,0,0.2)' }}
           >
             <TemplateRenderer
               layout={selected.layout}
@@ -312,13 +345,10 @@ export function OrderPrintOverlay({ templateType, title, data, items, onClose }:
             />
           </div>
         ) : (
-          <div style={{
-            marginTop: 60, padding: '32px 48px', background: '#fff', borderRadius: 12,
-            boxShadow: '0 2px 12px rgba(0,0,0,0.1)', textAlign: 'center', color: '#666',
-          }}>
-            <p style={{ fontSize: 15, fontWeight: 600, marginBottom: 8 }}>暂无可用的打印模板</p>
-            <p style={{ fontSize: 13 }}>
-              请前往 <strong>系统设置 → 打印模板</strong> 创建对应类型的模板后再打印。
+          <div className="mt-14 max-w-md rounded-xl border border-border bg-card px-10 py-8 text-center text-card-foreground shadow-sm">
+            <p className="mb-2 text-[15px] font-semibold text-foreground">暂无可用的打印模板</p>
+            <p className="text-[13px] text-muted-foreground">
+              请前往 <strong className="text-foreground">系统设置 → 打印模板</strong> 创建对应类型的模板后再打印。
             </p>
           </div>
         )}

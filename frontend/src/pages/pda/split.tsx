@@ -16,6 +16,7 @@ import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaHeader from '@/components/pda/PdaHeader'
 import PdaFlash from '@/components/pda/PdaFlash'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
+import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { getContainerByBarcodeApi, repackPlasticBoxApi, type PlasticBoxRepackResult } from '@/api/inventory'
@@ -50,6 +51,8 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
   const [mode, setMode] = useState<Mode>(fixedMode ?? 'repack')
   const [boxId, setBoxId] = useState<number | null>(null)
   const [barcode, setBarcode] = useState<string | null>(null)
+  const [productCode, setProductCode] = useState<string | null>(null)
+  const [productName, setProductName] = useState<string | null>(null)
   const [productHint, setProductHint] = useState('')
   const [remaining, setRemaining] = useState(0)
   const [qtyStr, setQtyStr] = useState('1')
@@ -115,6 +118,8 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
       setMode(isBox ? 'repack' : 'split')
       setBoxId(d.containerId)
       setBarcode(d.barcode)
+      setProductCode(d.productCode)
+      setProductName(d.productName)
       setProductHint(`${d.productName}（${d.productCode}）`)
       setRemaining(d.remainingQty)
       setQtyStr('1')
@@ -241,6 +246,8 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
     setStep('scan')
     setBoxId(null)
     setBarcode(null)
+    setProductCode(null)
+    setProductName(null)
     setProductHint('')
     setRemaining(0)
     setQtyStr('1')
@@ -315,26 +322,36 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
           </div>
         )}
 
-        {!contextCurrent && <div className="space-y-2 rounded border border-warning/30 p-3 text-sm"><p>账号、服务器或权限已变，原输入已保留但不能用于当前作业；请核对原结果或重新扫码。</p><Button className="px-3" size="lg" variant="outline" onClick={resetToScan}>重新扫码</Button></div>}
+        {!contextCurrent && <div role="alert" className="space-y-2 rounded border border-warning/30 bg-warning/10 p-3 text-sm text-warning-ink"><p>账号、服务器或权限已变，原输入已保留但不能用于当前作业；请核对原结果或重新扫码。</p><Button className="px-3" size="lg" variant="outline" onClick={resetToScan}>重新扫码</Button></div>}
         {step === 'form' && boxId && contextCurrent && (
           <div className="rounded-2xl border border-primary/30 bg-primary/5 p-4 space-y-3">
-            <p className="font-mono text-lg font-bold text-foreground">{barcode}</p>
-            <p className="text-sm text-foreground">{productHint}</p>
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0 flex-1 space-y-1">
+                <p className="font-mono text-xl font-black text-foreground [overflow-wrap:anywhere]">{barcode}</p>
+                {(productCode || productName)
+                  ? <PdaProductIdentity code={productCode} name={productName} view="detail" />
+                  : productHint ? <p className="text-sm text-foreground">{productHint}</p> : null}
+              </div>
+              <div className="shrink-0 rounded-xl bg-background/80 px-2.5 py-1 text-right tabular-nums">
+                <p className="text-xs text-muted-foreground">{restoredSnapshot ? '原余量' : '当前余量'}</p>
+                <p className="text-xl font-black leading-tight text-primary">{remaining}</p>
+              </div>
+            </div>
             <p className="text-xs text-muted-foreground">
               作业方向：<span className="font-semibold text-foreground">{mode === 'repack' ? '还原整件（盒 → 整件码）' : '拆出散件盒（整件 → 盒）'}</span>
             </p>
-            <p className="text-xs text-muted-foreground">
-              {restoredSnapshot ? '盒内余量（原提交时数据）' : '当前余量'}：<span className="font-semibold text-foreground">{remaining}</span>
+            <p className="sr-only">
+              {restoredSnapshot ? '盒内余量（原提交时数据）' : '当前余量'}：{remaining}
             </p>
 
             {mode === 'repack' ? (
               <>
                 <div className="flex gap-2">
                   <button type="button" disabled={repackLocked} aria-pressed={repackMode === 'quick'}
-                    className={`min-h-11 flex-1 rounded-md border px-3 py-2 text-xs ${repackMode === 'quick' ? 'border-primary bg-primary/10 font-semibold' : 'border-border'} disabled:opacity-50`}
+                    className={`min-h-11 flex-1 rounded-md border px-3 py-2 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${repackMode === 'quick' ? 'border-primary bg-primary/10 font-semibold' : 'border-border'} disabled:opacity-50`}
                     onClick={() => setRepackMode('quick')}>等量快捷</button>
                   <button type="button" disabled={repackLocked} aria-pressed={repackMode === 'list'}
-                    className={`min-h-11 flex-1 rounded-md border px-3 py-2 text-xs ${repackMode === 'list' ? 'border-primary bg-primary/10 font-semibold' : 'border-border'} disabled:opacity-50`}
+                    className={`min-h-11 flex-1 rounded-md border px-3 py-2 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${repackMode === 'list' ? 'border-primary bg-primary/10 font-semibold' : 'border-border'} disabled:opacity-50`}
                     onClick={() => setRepackMode('list')}>逐箱清单</button>
                 </div>
 
@@ -344,15 +361,15 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
                       <div className="flex-1 space-y-1">
                         <label htmlFor={`${fieldId}-per-box`} className="text-xs text-muted-foreground">每箱数量</label>
                         <Input id={`${fieldId}-per-box`} data-scanner-manual="true" quantity type="number" inputMode="decimal" min={0.01} value={perBoxQty} disabled={repackLocked}
-                          onChange={e => setPerBoxQty(e.target.value)} className="min-h-11 font-mono text-lg" />
+                          onChange={e => setPerBoxQty(e.target.value)} className="min-h-11 font-mono text-lg tabular-nums" />
                       </div>
                       <div className="flex-1 space-y-1">
                         <label htmlFor={`${fieldId}-box-count`} className="text-xs text-muted-foreground">箱数</label>
                         <Input id={`${fieldId}-box-count`} data-scanner-manual="true" quantity type="number" inputMode="numeric" min={1} max={100} step={1} value={boxCount} disabled={repackLocked}
-                          onChange={e => setBoxCount(e.target.value)} className="min-h-11 font-mono text-lg" />
+                          onChange={e => setBoxCount(e.target.value)} className="min-h-11 font-mono text-lg tabular-nums" />
                       </div>
                     </div>
-                    <p className="text-xs text-muted-foreground">
+                    <p className="text-xs text-muted-foreground tabular-nums">
                       将生成 <span className="font-semibold text-foreground">{estTotal > 0 ? Math.floor(cntNum) : 0}</span> 个整件码，合计
                       <span className="font-semibold text-foreground"> {estTotal}</span>，盒内留
                       <span className="font-semibold text-foreground"> {Math.max(0, Math.round((remaining - estTotal) * 100) / 100)}</span>
@@ -363,9 +380,9 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
                     <div className="space-y-1">
                       <label htmlFor={`${fieldId}-box-list`} className="text-xs text-muted-foreground">逐箱数量（空格或逗号分隔，每箱可不同）</label>
                       <Input id={`${fieldId}-box-list`} data-scanner-manual="true" type="text" inputMode="text" value={itemsStr} disabled={repackLocked}
-                        onChange={e => setItemsStr(e.target.value)} placeholder="如 30 25 25" className="min-h-11 font-mono text-lg" />
+                        onChange={e => setItemsStr(e.target.value)} placeholder="如 30 25 25" className="min-h-11 font-mono text-lg tabular-nums" />
                     </div>
-                    <p className="text-xs text-muted-foreground">
+                    <p className="text-xs text-muted-foreground tabular-nums">
                       共 <span className="font-semibold text-foreground">{listCount}</span> 箱，合计
                       <span className="font-semibold text-foreground"> {listSum}</span>，盒内留
                       <span className="font-semibold text-foreground"> {Math.max(0, Math.round((remaining - listSum) * 100) / 100)}</span>
@@ -378,7 +395,7 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
                 <div className="space-y-1">
                   <label htmlFor={`${fieldId}-split-qty`} className="text-xs text-muted-foreground">拆分数量</label>
                   <Input id={`${fieldId}-split-qty`} data-scanner-manual="true" quantity type="number" inputMode="decimal" min={0.01} max={Math.max(0, roundQuantity(remaining - 0.01))}
-                    value={qtyStr} disabled={splitAction.blocked} onChange={e => setQtyStr(e.target.value)} className="min-h-11 font-mono text-lg" />
+                    value={qtyStr} disabled={splitAction.blocked} onChange={e => setQtyStr(e.target.value)} className="min-h-11 font-mono text-lg tabular-nums" />
                 </div>
                 <label className="flex min-h-11 items-center gap-2 text-sm">
                   <input type="checkbox" checked={printLabel} disabled={splitAction.blocked} onChange={e => setPrintLabel(e.target.checked)}
@@ -387,23 +404,6 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
                 </label>
               </>
             )}
-
-            <div className="flex gap-2 pt-2">
-              <Button size="lg" variant="outline" className="px-3 flex-1"
-                onClick={() => { if (repackAction.phase === 'submitting') { err('提交中，暂勿取消'); return } resetToScan() }}
-                disabled={repackAction.phase === 'submitting'}>
-                重新扫码
-              </Button>
-              <Button size="lg"
-                className="px-3 flex-1"
-                onClick={() => { if (mode === 'repack') void submitRepack(); else void submitSplit() }}
-                disabled={!active || !canExecute || (mode === 'repack' ? repackAction.phase === 'submitting' || repackAction.submitBlocked : splitAction.blocked)}
-              >
-                {mode === 'repack'
-                  ? (repackAction.phase === 'submitting' ? '提交中…' : '确认还原')
-                  : '确认拆分'}
-              </Button>
-            </div>
           </div>
         )}
       </div>
@@ -411,6 +411,35 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
       {step === 'scan' && (
         <PdaBottomBar>
           <PdaScanner onScan={handleScan} placeholder="扫描塑料盒或库存条码" busy={loadMut.isPending} disabled={!active || !canExecute || loadMut.isPending || splitAction.blocked || repackAction.submitBlocked} />
+        </PdaBottomBar>
+      )}
+
+      {step === 'form' && boxId && contextCurrent && (
+        <PdaBottomBar>
+          <div className="flex items-center justify-between gap-2 text-xs tabular-nums text-muted-foreground">
+            <span className="min-w-0 font-mono [overflow-wrap:anywhere]">{barcode}</span>
+            <span className="shrink-0">
+              {mode === 'repack'
+                ? <>本次合计 <strong className="font-semibold text-foreground">{repackMode === 'quick' ? estTotal : listSum}</strong></>
+                : <>拆出 <strong className="font-semibold text-foreground">{Number.isFinite(Number(qtyStr)) && Number(qtyStr) > 0 ? Number(qtyStr) : 0}</strong> / 余 <strong className="font-semibold text-foreground">{remaining}</strong></>}
+            </span>
+          </div>
+          <div className="flex gap-2">
+            <Button size="lg" variant="outline" className="min-h-11 px-3 flex-1"
+              onClick={() => { if (repackAction.phase === 'submitting') { err('提交中，暂勿取消'); return } resetToScan() }}
+              disabled={repackAction.phase === 'submitting'}>
+              重新扫码
+            </Button>
+            <Button size="lg"
+              className="min-h-11 px-3 flex-1 font-semibold"
+              onClick={() => { if (mode === 'repack') void submitRepack(); else void submitSplit() }}
+              disabled={!active || !canExecute || (mode === 'repack' ? repackAction.phase === 'submitting' || repackAction.submitBlocked : splitAction.blocked)}
+            >
+              {mode === 'repack'
+                ? (repackAction.phase === 'submitting' ? '提交中…' : '确认还原')
+                : '确认拆分'}
+            </Button>
+          </div>
         </PdaBottomBar>
       )}
     </div>

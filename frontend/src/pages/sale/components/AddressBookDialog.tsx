@@ -6,6 +6,7 @@ import { AppDialog } from '@/components/shared/AppDialog'
 import { Button } from '@/components/ui/button'
 import { LimitedInput } from '@/components/shared/LimitedInput'
 import { LimitedTextarea } from '@/components/shared/LimitedTextarea'
+import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { toast } from '@/lib/toast'
 import { confirmAction } from '@/lib/confirm'
 import { cn } from '@/lib/utils'
@@ -50,7 +51,7 @@ export default function AddressBookDialog({ open, onOpenChange, customerId, cust
   const guard = readGuard ? { epoch: readGuard.epoch, isCurrent: () => currentRead.current.open && !!currentRead.current.readGuard?.isCurrent() } : undefined
   const guardAllowed = !guard || guard.isCurrent()
   const mayInteract = () => !guard || guard.isCurrent()
-  const { data: addresses = [], isLoading } = useCustomerAddresses(customerId, open && guardAllowed, readOwner, guard)
+  const { data: addresses = [], isLoading, isError, error, refetch } = useCustomerAddresses(customerId, open && guardAllowed, readOwner, guard)
 
   const [paste, setPaste] = useState('')
   const [form, setForm] = useState(emptyForm)
@@ -153,6 +154,7 @@ export default function AddressBookDialog({ open, onOpenChange, customerId, cust
     confirmAction({
       title: '删除常用地址',
       description: `确认删除「${a.receiverName || '未填收货人'} · ${a.receiverAddress}」？`,
+      variant: 'destructive',
       confirmText: '删除',
       onConfirm: () => { if (!mayInteract() || (guard && getDraftContext() !== submittedDraft)) return; remove.mutate(a.id, { onSuccess: () => {
         if (!mayInteract()) return
@@ -180,13 +182,13 @@ export default function AddressBookDialog({ open, onOpenChange, customerId, cust
       minWidth={360}
       minHeight={460}
     >
-      {!ownerCurrent ? <p role="alert">读取来源已变化，请回原来源选择或维护地址。</p> : <div className="flex h-full flex-col gap-3 overflow-hidden">
+      {!ownerCurrent ? <p role="alert" className="rounded-md border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm text-destructive-ink">读取来源已变化，请回原来源选择或维护地址。</p> : <div className="flex h-full flex-col gap-3 overflow-hidden">
         {/* 顶部：仅在已有地址时显示计数与新增入口；空状态用居中 CTA，避免重复 */}
         {addresses.length > 0 && (
           <div className="flex shrink-0 items-center justify-between">
-            <p className="text-sm text-muted-foreground">共 <span className="font-medium text-foreground">{addresses.length}</span> 个地址 · 双击填入订单</p>
+            <p className="text-sm tabular-nums text-muted-foreground">共 <span className="font-medium text-foreground">{addresses.length}</span> 个地址 · 双击填入订单</p>
             {canWrite && !adding && (
-              <Button size="sm" className="gap-1.5" onClick={startAdd}>
+              <Button type="button" size="sm" className="gap-1.5" onClick={startAdd}>
                 <Plus className="h-4 w-4" />新增地址
               </Button>
             )}
@@ -195,12 +197,13 @@ export default function AddressBookDialog({ open, onOpenChange, customerId, cust
 
         {/* 录入区：按需展开，分隔线分区、不再套卡片 */}
         {canWrite && adding && (
-          <div className="shrink-0 space-y-2.5 border-b pb-3.5 duration-200 animate-in fade-in-0 slide-in-from-top-1">
+          <div className="shrink-0 space-y-2.5 border-b pb-3.5 duration-200 motion-safe:animate-in motion-safe:fade-in-0 motion-safe:slide-in-from-top-1">
             <p className="text-sm font-medium">{editingId ? '编辑地址' : '新增地址'}</p>
             {/* 智能识别：粘贴整段自动拆分 */}
             <div className="flex items-center gap-2">
               <div className="flex-1">
                 <LimitedTextarea
+                  aria-label="粘贴整段地址智能识别"
                   maxLength={120}
                   value={paste}
                   onChange={e => { if (!mayInteract()) return; markDraftChange(); setPaste(e.target.value) }}
@@ -216,12 +219,12 @@ export default function AddressBookDialog({ open, onOpenChange, customerId, cust
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-[7rem_9.5rem_1fr]">
               <LimitedInput maxLength={30} value={form.receiverName} onChange={e => { if (!mayInteract()) return; markDraftChange(); setForm(f => ({ ...f, receiverName: e.target.value })) }} aria-label="收货人或部门" placeholder="收货人或部门" />
               <LimitedInput maxLength={30} value={form.receiverPhone} onChange={e => { if (!mayInteract()) return; markDraftChange(); setForm(f => ({ ...f, receiverPhone: e.target.value })) }} aria-label="联系电话" placeholder="联系电话" inputMode="tel" />
-              <LimitedTextarea maxLength={200} value={form.receiverAddress} onChange={e => { if (!mayInteract()) return; markDraftChange(); setForm(f => ({ ...f, receiverAddress: e.target.value })) }} aria-label="详细收货地址" placeholder="详细收货地址" rows={1} className="h-10 min-h-0 py-2" singleLine />
+              <LimitedTextarea maxLength={200} value={form.receiverAddress} onChange={e => { if (!mayInteract()) return; markDraftChange(); setForm(f => ({ ...f, receiverAddress: e.target.value })) }} aria-label="详细收货地址" placeholder="详细收货地址" rows={1} className="h-9 min-h-0 py-1.5" singleLine />
             </div>
             <div className="flex flex-wrap justify-end gap-2">
-              <Button variant="ghost" onClick={closeForm}>取消</Button>
-              <Button variant="outline" onClick={handleFillOrder}>仅填入订单</Button>
-              <Button onClick={handleSave} disabled={saving}>{saving ? '保存中…' : editingId ? '保存修改' : '保存地址'}</Button>
+              <Button type="button" variant="ghost" onClick={closeForm}>取消</Button>
+              <Button type="button" variant="outline" onClick={handleFillOrder}>仅填入订单</Button>
+              <Button type="button" onClick={handleSave} disabled={saving}>{saving ? '保存中…' : editingId ? '保存修改' : '保存地址'}</Button>
             </div>
           </div>
         )}
@@ -232,14 +235,16 @@ export default function AddressBookDialog({ open, onOpenChange, customerId, cust
 
         {/* 地址列表：扁平行 + 分隔线，占满剩余高度 */}
         <div className="min-h-0 flex-1 overflow-y-auto">
-          {isLoading ? (
+          {isError ? (
+            <QueryErrorState compact title="常用地址加载失败" error={error} onRetry={() => void refetch()} />
+          ) : isLoading ? (
             <ul className="divide-y">
               {[0, 1, 2].map(i => (
                 <li key={i} className="flex items-center gap-3 py-3">
-                  <div className="h-9 w-9 shrink-0 animate-pulse rounded-full bg-muted" />
+                  <div className="h-9 w-9 shrink-0 rounded-full bg-muted motion-safe:animate-pulse" />
                   <div className="flex-1 space-y-2">
-                    <div className="h-3.5 w-28 animate-pulse rounded bg-muted" />
-                    <div className="h-3 w-48 animate-pulse rounded bg-muted" />
+                    <div className="h-3.5 w-28 rounded bg-muted motion-safe:animate-pulse" />
+                    <div className="h-3 w-48 rounded bg-muted motion-safe:animate-pulse" />
                   </div>
                 </li>
               ))}
@@ -252,14 +257,14 @@ export default function AddressBookDialog({ open, onOpenChange, customerId, cust
               </div>
             ) : (
               <div className="flex h-full flex-col items-center justify-center gap-3 py-8 text-center">
-                <div className="flex h-12 w-12 items-center justify-center rounded-[10px] bg-muted">
+                <div className="flex h-12 w-12 items-center justify-center rounded-lg bg-muted">
                   <MapPin className="h-5 w-5 text-muted-foreground" />
                 </div>
                 <p className="text-sm text-muted-foreground">
                   {canWrite ? '还没有常用地址，新增或粘贴一段地址即可' : '该客户还没有常用地址'}
                 </p>
                 {canWrite && (
-                  <Button size="sm" className="gap-1.5" onClick={startAdd}><Plus className="h-4 w-4" />新增地址</Button>
+                  <Button type="button" size="sm" className="gap-1.5" onClick={startAdd}><Plus className="h-4 w-4" />新增地址</Button>
                 )}
               </div>
             )
@@ -276,8 +281,8 @@ export default function AddressBookDialog({ open, onOpenChange, customerId, cust
                   title="双击填入订单"
                 >
                   <div className={cn(
-                    'flex h-9 w-9 shrink-0 items-center justify-center rounded-[8px]',
-                    a.isDefault ? 'bg-primary/10 text-primary' : 'bg-muted text-muted-foreground',
+                    'flex h-9 w-9 shrink-0 items-center justify-center rounded-md',
+                    a.isDefault ? 'bg-accent text-accent-foreground' : 'bg-muted text-muted-foreground',
                   )}>
                     {a.isDefault ? <Star className="h-4 w-4 fill-current" /> : <MapPin className="h-4 w-4" />}
                   </div>
@@ -290,18 +295,18 @@ export default function AddressBookDialog({ open, onOpenChange, customerId, cust
                     <p className="break-words text-sm leading-5 text-muted-foreground">{a.receiverAddress}</p>
                   </div>
                   <div className="flex shrink-0 items-center gap-0.5">
-                    <Button variant="ghost" size="sm" className="h-8 px-2.5" onClick={() => handlePick(a)}>选用</Button>
+                    <Button type="button" variant="ghost" size="sm" className="h-8 px-2.5" onClick={() => handlePick(a)}>选用</Button>
                     {canWrite && (
                       <>
                         {!a.isDefault && (
-                          <Button variant="ghost" size="icon" className="h-8 w-8 text-muted-foreground hover:text-foreground" title="设为默认" onClick={() => { if (mayInteract()) setDefault.mutate(a.id) }}>
+                          <Button type="button" variant="ghost" size="icon" className="h-8 w-8 text-muted-foreground hover:text-foreground" title="设为默认" aria-label="设为默认" onClick={() => { if (mayInteract()) setDefault.mutate(a.id) }}>
                             <Star className="h-4 w-4" />
                           </Button>
                         )}
-                        <Button variant="ghost" size="icon" className="h-8 w-8 text-muted-foreground hover:text-foreground" title="编辑" onClick={() => handleEdit(a)}>
+                        <Button type="button" variant="ghost" size="icon" className="h-8 w-8 text-muted-foreground hover:text-foreground" title="编辑" aria-label="编辑地址" onClick={() => handleEdit(a)}>
                           <Pencil className="h-4 w-4" />
                         </Button>
-                        <Button variant="ghost" size="icon" className="h-8 w-8 text-muted-foreground hover:text-destructive-ink" title="删除" onClick={() => handleDelete(a)}>
+                        <Button type="button" variant="ghost" size="icon" className="h-8 w-8 text-muted-foreground hover:text-destructive-ink" title="删除" aria-label="删除地址" onClick={() => handleDelete(a)}>
                           <Trash2 className="h-4 w-4" />
                         </Button>
                       </>

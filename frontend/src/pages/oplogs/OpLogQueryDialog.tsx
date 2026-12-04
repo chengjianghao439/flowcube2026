@@ -2,6 +2,7 @@ import { QueryFormLayout } from '@/components/shared/QueryFormLayout'
 import { useEffect, useId, useRef, useState } from 'react'
 import { QueryDialog } from '@/components/shared/QueryDialog'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { isReversedDateRange } from '@/lib/dateRange'
 import { DatePicker } from '@/components/shared/DatePicker'
@@ -32,6 +33,7 @@ interface Props {
 export default function OpLogQueryDialog({ open, initial, resetValues, onClose, onApply }: Props) {
   const [draft, setDraft] = useState<OpLogQueryValues>(EMPTY)
   const dateErrorId = useId()
+  const moduleSelectId = useId()
   const effectiveStart = draft.startDate || (draft.endDate ? resetValues?.startDate : '')
   const effectiveEnd = draft.endDate || (draft.startDate ? resetValues?.endDate : '')
   const dateInvalid = isReversedDateRange(effectiveStart, effectiveEnd)
@@ -71,10 +73,10 @@ export default function OpLogQueryDialog({ open, initial, resetValues, onClose, 
           />
         </label>
 
-        <label className="flex flex-col gap-1 col-span-2">
-          <span className="text-xs font-medium text-muted-foreground">业务模块</span>
+        <div className="flex flex-col gap-1 col-span-2">
+          <Label htmlFor={moduleSelectId} className="text-xs font-medium text-muted-foreground">业务模块</Label>
           <Select value={draft.module || '__all__'} onValueChange={v => set('module', v === '__all__' ? '' : v)}>
-            <SelectTrigger className="h-9"><SelectValue placeholder="全部模块" /></SelectTrigger>
+            <SelectTrigger id={moduleSelectId} className="h-9"><SelectValue placeholder="全部模块" /></SelectTrigger>
             <SelectContent>
               <SelectItem value="__all__">全部模块</SelectItem>
               {OPERATION_LOG_MODULE_OPTIONS.map(item => (
@@ -82,7 +84,7 @@ export default function OpLogQueryDialog({ open, initial, resetValues, onClose, 
               ))}
             </SelectContent>
           </Select>
-        </label>
+        </div>
 
         <label className="fc-query-date-start flex flex-col gap-1">
           <span className="text-xs font-medium text-muted-foreground">操作日期（起）</span>

@@ -17,6 +17,7 @@ import {
   Upload,
   X,
 } from 'lucide-react'
+import { QueryChips } from '@/components/shared/QueryChips'
 import { getCategoryTreeApi } from '@/api/categories'
 import {
   createKnowledgeMarkdownApi,
@@ -39,6 +40,7 @@ import { ContentTabs } from '@/components/shared/ContentTabs'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { EmptyState } from '@/components/shared/EmptyState'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
+import { ReportTable } from '@/components/shared/ReportTable'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import TableActionsMenu, { type TableActionItem } from '@/components/shared/TableActionsMenu'
 import { Button } from '@/components/ui/button'
@@ -364,10 +366,11 @@ export default function KnowledgePage() {
                 <button
                   type="button"
                   aria-label={expanded ? `收起 ${node.name}` : `展开 ${node.name}`}
+                  aria-expanded={expanded}
                   onClick={() => toggleNodeExpanded(node.id)}
-                  className="flex h-6 w-5 shrink-0 items-center justify-center rounded-[5px] text-muted-foreground hover:text-foreground"
+                  className="flex h-6 w-5 shrink-0 items-center justify-center rounded-[5px] text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
-                  {expanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                  {expanded ? <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" /> : <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />}
                 </button>
               ) : (
                 <span className="w-5 shrink-0" aria-hidden="true" />
@@ -377,17 +380,18 @@ export default function KnowledgePage() {
                 type="button"
                 aria-current={active ? 'true' : undefined}
                 onClick={() => setNav({ kind: 'category', categoryId: node.id, label: node.name, fullPath })}
-                className="flex min-w-0 flex-1 items-center gap-1.5 py-1.5 pr-2 text-left text-[13px] leading-5"
+                className="flex min-w-0 flex-1 items-center gap-1.5 rounded-[6px] py-1.5 pr-2 text-left text-[13px] leading-5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 <Folder
                   className={cn(
                     'h-3.5 w-3.5 shrink-0',
                     active ? 'text-primary' : 'text-muted-foreground',
                   )}
+                  aria-hidden="true"
                 />
                 <span className={cn('min-w-0 break-words', active && 'font-medium')}>{node.name}</span>
                 {node.level === 1 && (
-                  <span className="ml-auto shrink-0 text-[11px] text-muted-foreground">大类</span>
+                  <span className="ml-auto shrink-0 text-xs text-muted-foreground">大类</span>
                 )}
               </button>
             </div>
@@ -419,17 +423,15 @@ export default function KnowledgePage() {
             {docsQuery.isLoading ? '正在加载…' : `共 ${totalDocs} 篇文档`}
           </span>
           {scopeBadgeText && (
-            <span className="fc-query-chip">
-              <span>{scopeBadgeText}</span>
-              <button
-                type="button"
-                aria-label="重置为全部知识资料"
-                onClick={() => setNav({ kind: 'all' })}
-                className="inline-flex size-4 items-center justify-center rounded-[4px] hover:bg-primary/10"
-              >
-                <X className="h-3 w-3" />
-              </button>
-            </span>
+            <QueryChips
+              inline
+              chips={[{
+                key: 'scope',
+                text: scopeBadgeText,
+                onClear: () => setNav({ kind: 'all' }),
+                clearAriaLabel: '重置为全部知识资料',
+              }]}
+            />
           )}
         </div>
 
@@ -450,7 +452,7 @@ export default function KnowledgePage() {
           </Select>
 
           <div className="relative w-60 max-w-full">
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
             <Input
               value={keyword}
               onChange={e => setKeyword(e.target.value)}
@@ -463,9 +465,9 @@ export default function KnowledgePage() {
                 type="button"
                 aria-label="清空关键词"
                 onClick={() => setKeyword('')}
-                className="absolute right-2 top-1/2 -translate-y-1/2 rounded-[5px] p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                className="absolute right-2 top-1/2 -translate-y-1/2 rounded-[5px] p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
-                <X className="h-3.5 w-3.5" />
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
             )}
           </div>
@@ -481,7 +483,7 @@ export default function KnowledgePage() {
       ) : docsQuery.isLoading ? (
         <div className="space-y-2 rounded-[10px] border border-border p-4">
           {Array.from({ length: 5 }).map((_, i) => (
-            <div key={i} className="h-11 animate-pulse rounded-[8px] bg-muted/60" />
+            <div key={i} className="h-11 motion-safe:animate-pulse rounded-[8px] bg-muted/60" />
           ))}
         </div>
       ) : docs.length === 0 ? (
@@ -509,7 +511,7 @@ export default function KnowledgePage() {
                 </Button>
               ) : canManage ? (
                 <Button type="button" size="sm" onClick={openCreateEditor}>
-                  <Plus className="h-3.5 w-3.5" />
+                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                   新建知识
                 </Button>
               ) : undefined
@@ -518,7 +520,7 @@ export default function KnowledgePage() {
         </div>
       ) : (
         <div className="desktop-table overflow-x-auto rounded-[10px] border border-border bg-card">
-          <table className="fc-report-table w-full min-w-[780px] border-collapse text-left">
+          <ReportTable className="w-full min-w-[780px] border-collapse text-left">
             <thead>
               <tr>
                 <th>知识标题</th>
@@ -559,7 +561,7 @@ export default function KnowledgePage() {
                     <button
                       type="button"
                       onClick={() => setDetailId(doc.id)}
-                      className="text-left font-medium text-foreground transition-colors hover:text-primary"
+                      className="rounded-[4px] text-left font-medium text-foreground transition-colors hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
                       {doc.title}
                     </button>
@@ -571,7 +573,7 @@ export default function KnowledgePage() {
                         {doc.tags.slice(0, 3).map(tag => (
                           <span
                             key={tag}
-                            className="rounded-[5px] bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground"
+                            className="rounded-[5px] bg-muted px-1.5 py-0.5 text-xs text-muted-foreground"
                           >
                             {tag}
                           </span>
@@ -595,7 +597,7 @@ export default function KnowledgePage() {
                         {doc.categories.map(c => (
                           <span
                             key={c.categoryId}
-                            className="inline-flex items-center whitespace-nowrap rounded-[5px] bg-accent px-1.5 py-0.5 text-[11.5px] font-medium text-accent-foreground"
+                            className="inline-flex items-center whitespace-nowrap rounded-[5px] bg-accent px-1.5 py-0.5 text-xs font-medium text-accent-foreground"
                           >
                             {c.fullPath}
                           </span>
@@ -647,7 +649,7 @@ export default function KnowledgePage() {
                 )
               })}
             </tbody>
-          </table>
+          </ReportTable>
           {totalPages > 1 && (
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-muted/20 px-4 py-2.5 text-xs text-muted-foreground">
               <span>第 {page} / {totalPages} 页 · 共 {totalDocs.toLocaleString()} 篇文档</span>
@@ -742,7 +744,7 @@ export default function KnowledgePage() {
                   setImportOpen(true)
                 }}
               >
-                <FileSpreadsheet className="h-4 w-4" />
+                <FileSpreadsheet className="h-4 w-4" aria-hidden="true" />
                 按分类导入
               </Button>
               <Button
@@ -757,11 +759,11 @@ export default function KnowledgePage() {
                   setUploadOpen(true)
                 }}
               >
-                <Upload className="h-4 w-4" />
+                <Upload className="h-4 w-4" aria-hidden="true" />
                 上传资料
               </Button>
               <Button type="button" onClick={openCreateEditor}>
-                <Plus className="h-4 w-4" />
+                <Plus className="h-4 w-4" aria-hidden="true" />
                 新建知识
               </Button>
             </>
@@ -775,7 +777,7 @@ export default function KnowledgePage() {
         <aside className="desktop-split-sidebar flex flex-col max-lg:!border-r-0 max-lg:border-b">
           <div className="desktop-split-search">
             <div className="relative">
-              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
               <Input
                 value={categoryKeyword}
                 onChange={e => setCategoryKeyword(e.target.value)}
@@ -788,9 +790,9 @@ export default function KnowledgePage() {
                   type="button"
                   aria-label="清空分类搜索"
                   onClick={() => setCategoryKeyword('')}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded-[5px] p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded-[5px] p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
-                  <X className="h-3.5 w-3.5" />
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>
               )}
             </div>
@@ -801,13 +803,13 @@ export default function KnowledgePage() {
                 aria-current={nav.kind === 'all' ? 'true' : undefined}
                 onClick={() => setNav({ kind: 'all' })}
                 className={cn(
-                  'flex w-full items-center gap-2 rounded-[8px] px-2.5 py-2 text-left text-[13px] transition-colors',
+                  'flex w-full items-center gap-2 rounded-[8px] px-2.5 py-2 text-left text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                   nav.kind === 'all'
                     ? 'bg-accent font-medium text-primary'
                     : 'text-foreground/80 hover:bg-muted/70 hover:text-foreground',
                 )}
               >
-                <BookOpen className="h-4 w-4 shrink-0" />
+                <BookOpen className="h-4 w-4 shrink-0" aria-hidden="true" />
                 <span className="min-w-0 break-words">全部知识资料</span>
               </button>
               <button
@@ -815,13 +817,13 @@ export default function KnowledgePage() {
                 aria-current={nav.kind === 'global' ? 'true' : undefined}
                 onClick={() => setNav({ kind: 'global' })}
                 className={cn(
-                  'flex w-full items-center gap-2 rounded-[8px] px-2.5 py-2 text-left text-[13px] transition-colors',
+                  'flex w-full items-center gap-2 rounded-[8px] px-2.5 py-2 text-left text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                   nav.kind === 'global'
                     ? 'bg-accent font-medium text-primary'
                     : 'text-foreground/80 hover:bg-muted/70 hover:text-foreground',
                 )}
               >
-                <Globe className="h-4 w-4 shrink-0" />
+                <Globe className="h-4 w-4 shrink-0" aria-hidden="true" />
                 <span className="min-w-0 break-words">公司业务规则 / 通用 SOP</span>
               </button>
             </div>
@@ -831,7 +833,7 @@ export default function KnowledgePage() {
             <div className="mb-1.5 flex items-center justify-between px-2">
               <span className="text-xs font-medium text-muted-foreground">商品分类</span>
               {flatCategories.length > 0 && (
-                <span className="text-[11px] tabular-nums text-muted-foreground">{flatCategories.length}</span>
+                <span className="text-xs tabular-nums text-muted-foreground">{flatCategories.length}</span>
               )}
             </div>
 
@@ -839,19 +841,17 @@ export default function KnowledgePage() {
               {categoryTreeQuery.isLoading ? (
                 <div className="space-y-1.5 px-2 py-1">
                   {Array.from({ length: 6 }).map((_, i) => (
-                    <div key={i} className="h-7 animate-pulse rounded-[6px] bg-muted/70" />
+                    <div key={i} className="h-7 motion-safe:animate-pulse rounded-[6px] bg-muted/70" />
                   ))}
                 </div>
               ) : categoryTreeQuery.isError ? (
-                <div className="px-2 py-3 text-xs text-destructive-ink">
-                  分类树加载失败。
-                  <button
-                    type="button"
-                    className="ml-1 underline"
-                    onClick={() => void categoryTreeQuery.refetch()}
-                  >
-                    重试
-                  </button>
+                <div className="px-2 py-2" role="alert">
+                  <QueryErrorState
+                    compact
+                    title="分类树加载失败"
+                    error={categoryTreeQuery.error}
+                    onRetry={() => void categoryTreeQuery.refetch()}
+                  />
                 </div>
               ) : filteredCategoryTree.length === 0 ? (
                 <p className="px-2 py-3 text-xs text-muted-foreground">
@@ -934,6 +934,9 @@ export default function KnowledgePage() {
         open={detailId != null}
         onClose={() => setDetailId(null)}
         loading={detailQuery.isLoading}
+        isError={detailQuery.isError}
+        error={detailQuery.error}
+        onRetry={() => void detailQuery.refetch()}
         detail={detailQuery.data}
         canManage={canManage}
         onEdit={hydrateEditorFromDetail}

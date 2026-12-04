@@ -14,13 +14,15 @@ import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
 import { useState, useCallback, useMemo } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
-import PdaHeader from '@/components/pda/PdaHeader'
+import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
+import PdaDialog from '@/components/pda/PdaDialog'
 import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaFlash from '@/components/pda/PdaFlash'
 import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
-import { PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
+import { PdaEmptyCard, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
+import { PdaTaskState } from '@/components/pda/PdaTaskState'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
@@ -53,15 +55,20 @@ function CheckList() {
     refetchInterval: isOnline ? 15_000 : false,
   })
   const list: PendingScanCheck[] = data ?? []
-  if (isLoading) return <PdaLoading />
   return (
     <div className="flex min-h-screen flex-col bg-background">
-      <PdaHeader title="扫码盘点" subtitle="逐商品扫描在架库存条码" onBack={() => navigate('/pda')} />
+      <PdaHeader
+        title="扫码盘点"
+        subtitle="逐商品扫描在架库存条码"
+        onBack={() => navigate('/pda')}
+        right={<PdaRefreshButton onRefresh={() => { void refetch() }} />}
+      />
       <div className="max-w-md mx-auto flex-1 space-y-2 overflow-y-auto p-3 w-full">
+        {isLoading && <PdaLoading className="h-40" />}
         {isError && <PdaQueryError onRetry={() => { void refetch() }} />}
-        {!isError && list.length === 0 && <PdaCard><p className="py-8 text-center text-sm text-muted-foreground">暂无进行中的盘点单</p></PdaCard>}
-        {!isError && list.map(c => (
-          <button key={c.id} className="w-full" onClick={() => navigate(`/pda/stockcheck/${c.id}`)}>
+        {!isLoading && !isError && list.length === 0 && <PdaEmptyCard title="暂无进行中的盘点单" description="请在 ERP 下发盘点单后再回来扫码。" />}
+        {!isLoading && !isError && list.map(c => (
+          <button key={c.id} type="button" className="w-full rounded-2xl text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => navigate(`/pda/stockcheck/${c.id}`)}>
             <PdaCard>
               <div className="flex items-center justify-between">
                 <div className="text-left">
@@ -91,6 +98,7 @@ function CheckWork({ checkId }: { checkId: number }) {
   const allowDecimalOf = useProductQtyPolicies([activeItem?.productId])
   const [scanned, setScanned] = useState<ScannedContainer[]>([])
   const [checking, setChecking] = useState(false)
+  const [zeroSubmitConfirmOpen, setZeroSubmitConfirmOpen] = useState(false)
 
   const { data: detail, isLoading, isError, refetch } = useQuery({
     queryKey: ['pda-stockcheck', checkId],
@@ -190,7 +198,15 @@ function CheckWork({ checkId }: { checkId: number }) {
 
   if (isLoading) return <div className="flex min-h-screen flex-col bg-background"><PdaHeader title="扫码盘点" onBack={() => navigate('/pda/stockcheck')} /><div className="mx-auto w-full max-w-md p-4">{recoveryNotice}<PdaLoading /></div></div>
   if (isError) return <div className="min-h-screen bg-background"><PdaHeader title="扫码盘点" onBack={() => navigate('/pda/stockcheck')} /><div className="mx-auto max-w-md p-4">{recoveryNotice}<PdaQueryError onRetry={() => { void refetch() }} /></div></div>
-  if (!detail) return <div className="flex min-h-screen flex-col bg-background"><PdaHeader title="扫码盘点" onBack={() => navigate('/pda/stockcheck')} /><div className="mx-auto w-full max-w-md p-4">{recoveryNotice}<div className="p-8 text-center text-muted-foreground">盘点单不存在</div></div></div>
+  if (!detail) return (
+    <PdaTaskState
+      title="盘点单不存在"
+      notice={recoveryNotice}
+      description="未找到该盘点单，请返回列表刷新查看。"
+      actionText="返回盘点列表"
+      onAction={() => navigate('/pda/stockcheck')}
+    />
+  )
 
   // ── 作业中：某商品逐只扫容器 ──
   if (activeItem) {
@@ -230,7 +246,7 @@ function CheckWork({ checkId }: { checkId: number }) {
                 <div key={s.barcode} className="rounded-xl border border-border/60 bg-background px-3 py-2 text-sm space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-doc-code min-w-0 font-mono [overflow-wrap:anywhere]">{s.barcode}</span>
-                    <button type="button" className="min-h-11 min-w-11 px-2 text-xs text-destructive-ink shrink-0"
+                    <button type="button" className="min-h-11 min-w-11 shrink-0 rounded-md px-2 text-xs text-destructive-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       disabled={saveAction.submitBlocked} onClick={() => { if (!saveAction.submitBlocked) setScanned(prev => prev.filter(x => x.barcode !== s.barcode)) }}
                     >移除</button>
                   </div>
@@ -238,7 +254,7 @@ function CheckWork({ checkId }: { checkId: number }) {
                     {s.individual ? (
                       <span>单件 ×1</span>
                     ) : (
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span>实盘</span>
                         <Input quantity
                           type="number" inputMode={allowDecimal ? 'decimal' : 'numeric'} min={0} max={s.bookQty ?? undefined} step={qtyStep(allowDecimal)}
@@ -253,7 +269,7 @@ function CheckWork({ checkId }: { checkId: number }) {
                             setScanned(prev => prev.map(x => x.barcode === s.barcode ? { ...x, countedQtyText: text, countedQty: Number.isFinite(v) ? v : 0 } : x))
                           }}
                         />
-                        <span className={s.countedQty !== s.bookQty ? 'text-warning-ink' : ''}>/ 账面 {s.bookQty ?? '待核对'}</span>
+                        <span className={`tabular-nums ${s.countedQty !== s.bookQty ? 'text-warning-ink' : ''}`}>/ 账面 {s.bookQty ?? '待核对'}</span>
                       </div>
                     )}
                   </div>
@@ -264,10 +280,45 @@ function CheckWork({ checkId }: { checkId: number }) {
         </div>
         <PdaBottomBar>
           <PdaScanner onScan={addContainer} placeholder="扫描在架库存条码" busy={checking} disabled={checking || saveAction.submitBlocked} />
-          <Button size="lg" className="px-3 w-full" disabled={saveAction.submitBlocked || saveAction.phase === 'submitting' || checking} onClick={submit}>
+          <Button
+            size="pda"
+            className="w-full"
+            disabled={saveAction.submitBlocked || saveAction.phase === 'submitting' || checking}
+            onClick={() => {
+              if (scanned.length === 0) setZeroSubmitConfirmOpen(true)
+              else void submit()
+            }}
+          >
             {saveAction.phase === 'submitting' ? '提交中…' : `提交本商品（${scanned.length} 个条码 / 实盘 ${totalCounted}）`}
           </Button>
         </PdaBottomBar>
+        {zeroSubmitConfirmOpen && (
+          <PdaDialog
+            title="确认按 0 实盘提交"
+            description="继续提交将把未扫条码全部判为盘亏。"
+            onDismiss={() => setZeroSubmitConfirmOpen(false)}
+            footer={
+              <div className="flex gap-2">
+                <Button variant="outline" size="pda" className="flex-1" onClick={() => setZeroSubmitConfirmOpen(false)}>继续扫码</Button>
+                <Button
+                  variant="destructive"
+                  size="pda"
+                  className="flex-1"
+                  onClick={() => {
+                    setZeroSubmitConfirmOpen(false)
+                    void submit()
+                  }}
+                >
+                  确认按 0 提交
+                </Button>
+              </div>
+            }
+          >
+            <p className="text-sm text-foreground">
+              当前尚未扫描「{activeItem.productName}」的任何在架条码（账面 <span className="tabular-nums font-semibold">{activeItem.bookQty}</span> {activeItem.unit}），确定按 0 实盘提交吗？
+            </p>
+          </PdaDialog>
+        )}
       </div>
     )
   }
@@ -275,7 +326,12 @@ function CheckWork({ checkId }: { checkId: number }) {
   // ── 商品列表 ──
   return (
     <div className="flex min-h-screen flex-col bg-background">
-      <PdaHeader title={detail.checkNo} subtitle={`${detail.warehouseName} · 扫码盘点`} onBack={() => navigate('/pda/stockcheck')} />
+      <PdaHeader
+        title={detail.checkNo}
+        subtitle={`${detail.warehouseName} · 扫码盘点`}
+        onBack={() => navigate('/pda/stockcheck')}
+        right={<PdaRefreshButton onRefresh={() => { void refetch() }} />}
+      />
       <PdaFlash flash={flash} />
       <div className="max-w-md mx-auto flex-1 space-y-2 overflow-y-auto p-3 w-full">
         {recoveryNotice}
@@ -284,7 +340,7 @@ function CheckWork({ checkId }: { checkId: number }) {
           const done = it.actualQty != null
           const diff = done && it.actualQty != null ? roundQuantity(it.actualQty - it.bookQty) : 0
           return (
-            <button key={it.id} className="w-full" disabled={saveAction.submitBlocked} onClick={() => {
+            <button key={it.id} type="button" className="w-full rounded-2xl text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" disabled={saveAction.submitBlocked} onClick={() => {
               if (saveAction.submitBlocked) return
               setActiveItem(it)
               // 断点续扫：回显已扫集（整行替换语义要求带全量重提交）

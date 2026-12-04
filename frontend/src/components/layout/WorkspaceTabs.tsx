@@ -11,7 +11,7 @@
  * - 脏状态标签右上角显示橙色小圆点
  */
 
-import { useRef, useState, useEffect, useId } from 'react'
+import { useState, useRef, useEffect, useId } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { X, ChevronDown } from 'lucide-react'
 import { cn } from '@/lib/utils'
@@ -40,17 +40,18 @@ export function WorkspaceTabs() {
   const activeKey = buildWorkspaceTabRegistration(location.pathname, location.search).key
   const focusKey = tabs.some(tab => tab.key === activeKey) ? activeKey : tabs[0]?.key
   const [menuOpen, setMenuOpen] = useState(false)
-  const menuRef    = useRef<HTMLDivElement>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
   const menuButtonRef = useRef<HTMLButtonElement>(null)
   const menuItemsRef = useRef<Array<HTMLButtonElement | null>>([])
   const menuFocusIndex = useRef(0)
-  const menuId = useId()
+  const tabIdPrefix = useId()
+  const menuId = `${tabIdPrefix}-menu`
   const tabRefs = useRef(new Map<string, HTMLButtonElement>())
   const stripRef = useRef<HTMLDivElement>(null)
   const activeTabPresent = focusKey === activeKey
   const focusAfterClose = useRef(false)
   const guardedFocus = useRef<{ confirm: NonNullable<typeof pendingConfirm>; target: HTMLElement | null } | null>(null)
-  const tabId = (key: string) => `${menuId}-tab-${encodeURIComponent(key)}`
+  const tabId = (key: string) => `${tabIdPrefix}-tab-${encodeURIComponent(key)}`
 
   // 新标签注册后和窗口缩放后都核对可见范围。
   useEffect(() => {
@@ -78,6 +79,17 @@ export function WorkspaceTabs() {
     if (menuOpen) menuItemsRef.current[menuFocusIndex.current]?.focus()
   }, [menuOpen])
 
+  useEffect(() => {
+    if (!menuOpen) return
+    const handler = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', handler)
+    return () => document.removeEventListener('mousedown', handler)
+  }, [menuOpen])
+
   // The global confirmation has no Dialog.Trigger. Restore this action's own
   // focus after its dialog releases focus, including a cancelled Delete close.
   useEffect(() => {
@@ -91,18 +103,6 @@ export function WorkspaceTabs() {
     }, 0)
     return () => window.clearTimeout(timer)
   }, [pendingConfirm, activeKey])
-
-  // 点击外部关闭下拉菜单
-  useEffect(() => {
-    if (!menuOpen) return
-    const handler = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        setMenuOpen(false)
-      }
-    }
-    document.addEventListener('mousedown', handler)
-    return () => document.removeEventListener('mousedown', handler)
-  }, [menuOpen])
 
   /**
    * 脏状态守卫：检查 dirtyKeys 中是否有 dirty tab。
@@ -212,9 +212,9 @@ export function WorkspaceTabs() {
     const otherKeys = tabs.filter(t => t.key !== activeKey && t.closable).map(t => t.key)
     guardedAction(otherKeys, () => {
       closeOthers(activeKey)
+      setMenuOpen(false)
       const cur = useWorkspaceStore.getState().tabs.find(t => t.key === activeKey)
       if (cur) navigate(destination(cur.path))
-      setMenuOpen(false)
     })
   }
 
@@ -223,10 +223,25 @@ export function WorkspaceTabs() {
     const allKeys = tabs.filter(t => t.closable).map(t => t.key)
     guardedAction(allKeys, () => {
       closeAll()
-      navigate(destination('/dashboard'))
       setMenuOpen(false)
+      navigate(destination('/dashboard'))
     })
   }
+
+  // Alt+1..9 快速切页签（不在弹窗中时生效）
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return
+      if (e.key < '1' || e.key > '9') return
+      if (document.querySelector('[role="dialog"]')) return
+      const targetTab = tabs[Number(e.key) - 1]
+      if (!targetTab || targetTab.key === activeKey) return
+      e.preventDefault()
+      navigate(destination(targetTab.path))
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [tabs, activeKey, navigate])
 
   return (
     <div className="flex w-full min-w-0 items-center gap-0">
@@ -265,8 +280,15 @@ export function WorkspaceTabs() {
                 ref={element => { if (element) tabRefs.current.set(tab.key, element); else tabRefs.current.delete(tab.key) }}
                 role="tab"
                 aria-selected={isActive}
+                aria-label={isDirty ? `${tab.title}（有未保存更改）` : undefined}
                 tabIndex={tab.key === focusKey ? 0 : -1}
                 onClick={() => handleTabClick(tab.key, tab.path)}
+                onAuxClick={e => {
+                  if (e.button === 1 && tab.closable) {
+                    e.preventDefault()
+                    handleClose(e, tab.key)
+                  }
+                }}
                 onKeyDown={e => handleTabKeyDown(e, tab.key)}
                 className={cn(
                   'flex h-full items-center gap-1.5 rounded-[8px] outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring',
@@ -275,7 +297,9 @@ export function WorkspaceTabs() {
               >
                 <span className="whitespace-nowrap leading-none" title={tab.title}>{tab.title}</span>
                 {/* 未保存变更指示点 */}
-                {isDirty && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-orange-400" title="有未保存的更改" />}
+                {isDirty && (
+                  <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" title="有未保存的更改" />
+                )}
               </button>
 
               {tab.closable && (
@@ -283,15 +307,15 @@ export function WorkspaceTabs() {
                   type="button"
                   onClick={e => handleClose(e, tab.key)}
                   className={cn(
-                    'mr-1 flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                    'transition-all duration-100',
-                    'opacity-0 group-hover:opacity-50 focus-visible:!opacity-100',
-                    isActive && 'opacity-40',
+                    'mr-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-[5px] outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                    'transition-all duration-100 motion-reduce:transition-none',
+                    'opacity-0 group-hover:opacity-75 focus-visible:!opacity-100 [@media(pointer:coarse)]:opacity-70',
+                    isActive && 'opacity-70',
                     'hover:!opacity-100 hover:bg-destructive/20 hover:text-destructive-ink'
                   )}
                   aria-label={`关闭 ${tab.title}`}
                 >
-                  <X className="h-3 w-3" />
+                  <X aria-hidden="true" className="h-3.5 w-3.5" />
                 </button>
               )}
             </div>

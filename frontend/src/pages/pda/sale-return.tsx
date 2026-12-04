@@ -2,7 +2,7 @@ import { ArrowDownToLine } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
-import PdaHeader from '@/components/pda/PdaHeader'
+import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
 import { PdaLoading, PdaEmptyCard, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
@@ -26,12 +26,12 @@ function TaskCard({ task }: { task: ReturnTask }) {
         else nav(`/pda/sale-return/${task.id}/putaway`)
       } : undefined}
     >
-      <div className="flex items-start justify-between">
-        <div>
-          <div className="text-sm font-mono text-muted-foreground">{task.taskNo}</div>
-          <div className="font-semibold mt-1">{task.partyName || task.returnNo}</div>
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0 flex-1 text-left">
+          <div className="text-sm font-mono text-muted-foreground [overflow-wrap:anywhere]">{task.taskNo}</div>
+          <div className="font-semibold mt-1 [overflow-wrap:anywhere]">{task.partyName || task.returnNo}</div>
         </div>
-        <SoftStatusLabel label={task.statusName} tone={STATUS_TONE[task.status] ?? 'draft'} />
+        <SoftStatusLabel label={task.statusName} tone={STATUS_TONE[task.status] ?? 'draft'} className="shrink-0" />
       </div>
     </PdaCard>
   )
@@ -50,7 +50,12 @@ export default function PdaSaleReturnListPage() {
 
   return (
     <div className="flex min-h-screen flex-col bg-background">
-      <PdaHeader title="销售退货" subtitle="退货收货/质检/上架" onBack={() => nav('/pda')} />
+      <PdaHeader
+        title="销售退货"
+        subtitle="退货收货/质检/上架"
+        onBack={() => nav('/pda')}
+        right={<PdaRefreshButton onRefresh={() => { void refetch() }} />}
+      />
       <div className="flex-1 overflow-y-auto px-4 py-4 max-w-md mx-auto w-full space-y-3">
         {isLoading && <PdaLoading />}
         {isError && <PdaQueryError onRetry={() => { void refetch() }} />}

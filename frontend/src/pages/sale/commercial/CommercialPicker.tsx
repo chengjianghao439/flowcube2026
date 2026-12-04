@@ -40,7 +40,7 @@ function CategoryRows({ nodes, selectedId, onSelect, depth = 0 }: {
 }) {
   const [expanded, setExpanded] = useState(new Set<number>())
   return <>{nodes.map(node => <div key={node.id}>
-    <div className={cn('flex items-center rounded', selectedId === node.id ? 'bg-primary/10 text-primary' : 'hover:bg-muted/60')} style={{ paddingLeft: depth * 12 }}>
+    <div className={cn('flex items-center rounded', selectedId === node.id ? 'bg-accent text-accent-foreground' : 'hover:bg-muted/60')} style={{ paddingLeft: depth * 12 }}>
       {node.children?.length ? <button type="button" className="shrink-0 rounded p-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" aria-label={`${expanded.has(node.id) ? '收起' : '展开'}${node.name}`} aria-expanded={expanded.has(node.id)} onClick={() => setExpanded(old => {
         const next = new Set(old)
         if (next.has(node.id)) next.delete(node.id); else next.add(node.id)
@@ -252,13 +252,13 @@ export default function CommercialPicker({ kind, warehouseId, owner, readGuard, 
   </div>}>
     <div className="flex h-full flex-col overflow-hidden">
       <form className="flex shrink-0 gap-2 border-b px-4 py-3" onSubmit={event => { event.preventDefault(); if (!isCurrent() || selecting) return; setSelectedId(null); setSearch(keyword.trim()); if (keyword.trim() === search) setRetry(old => old + 1); if (scrollRef.current) scrollRef.current.scrollTop = 0 }}>
-        <div className="relative min-w-0 max-w-xl flex-1"><Search className="absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" /><Input autoFocus aria-label="搜索成交商品" placeholder={kind === 'kit' ? '搜索名称、编码、供应商型号、型号或颜色' : '搜索名称、编码、条码、供应商型号、型号或颜色'} value={keyword} maxLength={100} disabled={selecting} className="h-9 pl-8 pr-8" onChange={event => { if (isCurrent()) { setKeyword(event.target.value); setSelectedId(null) } }} />{keyword && <button type="button" aria-label="清空搜索" className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-1 text-muted-foreground hover:bg-muted" disabled={selecting} onClick={() => { if (isCurrent()) { setKeyword(''); setSearch(''); setSelectedId(null) } }}><X className="h-3.5 w-3.5" /></button>}</div>
+        <div className="relative min-w-0 max-w-xl flex-1"><Search className="absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" /><Input autoFocus aria-label="搜索成交商品" placeholder={kind === 'kit' ? '搜索名称、编码、供应商型号、型号或颜色' : '搜索名称、编码、条码、供应商型号、型号或颜色'} value={keyword} maxLength={100} disabled={selecting} className="h-9 pl-8 pr-8" onChange={event => { if (isCurrent()) { setKeyword(event.target.value); setSelectedId(null) } }} />{keyword && <button type="button" aria-label="清空搜索" className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-1 text-muted-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" disabled={selecting} onClick={() => { if (isCurrent()) { setKeyword(''); setSearch(''); setSelectedId(null) } }}><X className="h-3.5 w-3.5" /></button>}</div>
         <Button type="submit" variant="outline" className="h-9" disabled={selecting}>查询</Button>
       </form>
       <div className="flex min-h-0 flex-1">
         <aside aria-label="商品分类" className="w-44 shrink-0 overflow-auto border-r px-2 py-3">
           <p className="mb-2 px-2 text-xs font-medium text-muted-foreground">商品分类</p>
-          <button type="button" aria-pressed={selectedCategory == null} className={cn('mb-1 w-full rounded px-3 py-2 text-left text-sm', selectedCategory == null ? 'bg-primary/10 text-primary' : 'hover:bg-muted/60')} onClick={() => chooseCategory(null)}>全部分类</button>
+          <button type="button" aria-pressed={selectedCategory == null} className={cn('mb-1 w-full rounded px-3 py-2 text-left text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring', selectedCategory == null ? 'bg-accent text-accent-foreground' : 'hover:bg-muted/60')} onClick={() => chooseCategory(null)}>全部分类</button>
           {!categoryPermission ? <p className="px-2 py-3 text-xs text-muted-foreground">当前没有分类查看权限</p> : categoryError ? <div className="px-2 text-xs text-destructive-ink">分类加载失败<Button size="sm" variant="ghost" onClick={() => { if (isCurrent()) setCategoryRetry(old => old + 1) }}>重试分类</Button></div> : categoryLoading ? <p className="px-2 py-3 text-xs text-muted-foreground">正在加载分类…</p> : categories.length ? <CategoryRows nodes={categories} selectedId={selectedCategory} onSelect={chooseCategory} /> : <p className="px-2 py-3 text-xs text-muted-foreground">暂无分类</p>}
         </aside>
         <div className="flex min-w-0 flex-1 flex-col">
@@ -273,7 +273,7 @@ export default function CommercialPicker({ kind, warehouseId, owner, readGuard, 
               { key: 'stock', title: kind === 'kit' ? '独立现货参考' : '可用库存', width: 112, align: 'right', headerTitle: kind === 'kit' ? '单套现货参考；共享组件按整单核对，不保证可拣或交期' : undefined },
               { key: 'price', title: '价格 A 参考', width: 112, align: 'right', headerTitle: '实际成交价以订单核对结果为准' },
             ]} columnStorageKey={`sale-commercial-picker-${kind}`} minWidth={940} stickyHeader aria-rowcount={virtualized ? items.length + 1 : undefined}>
-              {loading ? <tbody>{Array.from({ length: 6 }, (_, index) => <tr key={index} aria-hidden="true" className="border-b"><td colSpan={8} className="px-3 py-3"><div className="h-4 rounded bg-muted" /></td></tr>)}</tbody> : blockedCategory ? <tbody /> : !items.length ? <tbody><tr><td colSpan={8} className="py-12 text-center text-sm text-muted-foreground">没有匹配的商品</td></tr></tbody> : virtualized ? <VirtualTableBody data={items} columns={8} getRowKey={item => item.id} renderRow={renderRow} onScrollToIndexReady={registerScroll} /> : <tbody>{items.map(renderRow)}</tbody>}
+              {loading ? <tbody>{Array.from({ length: 6 }, (_, index) => <tr key={index} aria-hidden="true" className="border-b"><td colSpan={8} className="px-3 py-3"><div className="h-4 rounded bg-muted motion-safe:animate-pulse" /></td></tr>)}</tbody> : blockedCategory ? <tbody /> : !items.length ? <tbody><tr><td colSpan={8} className="py-12 text-center text-sm text-muted-foreground">没有匹配的商品</td></tr></tbody> : virtualized ? <VirtualTableBody data={items} columns={8} getRowKey={item => item.id} renderRow={renderRow} onScrollToIndexReady={registerScroll} /> : <tbody>{items.map(renderRow)}</tbody>}
             </ResizableTable>}
           </div>
         </div>

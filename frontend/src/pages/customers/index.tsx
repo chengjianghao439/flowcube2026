@@ -11,6 +11,7 @@ import ListSummary from '@/components/shared/ListSummary'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { KeywordQueryChips, KeywordQueryDialog } from '@/components/shared/KeywordQueryDialog'
 import { Button } from '@/components/ui/button'
+import { Label } from '@/components/ui/label'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { activeTone, type StatusTone } from '@/lib/statusTone'
 import { SETTLEMENT_TYPE, SETTLEMENT_TYPE_TONE } from '@/generated/status'
@@ -68,7 +69,7 @@ export default function CustomersPage() {
     }
   }
 
-  const { data, isFetching, isError, error, refetch } = useCustomers({ page: 1, pageSize: 200, keyword }, true)
+  const { data, isLoading, isFetching, isError, error, refetch } = useCustomers({ page: 1, pageSize: 200, keyword }, true)
   const total = data?.pagination?.total ?? 0
   const del = useDeleteCustomer()
   const [confirmTarget, setConfirmTarget] = useState<Customer | null>(null)
@@ -88,9 +89,9 @@ export default function CustomersPage() {
   const columns: TableColumn<Customer>[] = [
     { key: 'code', title: '编码', width: 120 },
     { key: 'name', title: '客户名称', width: 180 },
-    { key: 'contact', title: '联系人', width: 100 },
-    { key: 'phone', title: '电话', width: 130 },
-    { key: 'email', title: '邮箱', width: 160 },
+    { key: 'contact', title: '联系人', width: 100, render: v => (v as string) || <span className="text-muted-foreground">—</span> },
+    { key: 'phone', title: '电话', width: 130, render: v => (v as string) || <span className="text-muted-foreground">—</span> },
+    { key: 'email', title: '邮箱', width: 160, render: v => (v as string) || <span className="text-muted-foreground">—</span> },
     { key: 'priceLevelName' as keyof Customer, title: '价格等级', width: 120, render: (_, row) => <SoftStatusLabel label={`价格${row.priceLevel ?? 'A'}`} tone="info" /> },
     { key: 'settlementType', title: '结算方式', width: 110, render: (_, row) => (
       <SoftStatusLabel
@@ -134,7 +135,10 @@ export default function CustomersPage() {
 
       {importOpen && (
         <div className="rounded-lg border border-border bg-card p-4 space-y-3">
-          <h3 className="text-sm font-medium">批量导入客户</h3>
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-medium">批量导入客户</h3>
+            <Button type="button" variant="ghost" size="sm" onClick={() => setImportOpen(false)}>收起</Button>
+          </div>
           <p className="max-w-4xl text-sm leading-6 text-muted-foreground">请先下载模板，按照格式填写后上传。列：客户编码（可空，留空自动生成）、客户名称*、联系人、电话、结算方式（现结或 1、月结或 2；留空默认月结）、授信额度（可空）、地址（选填，旧六列模板仍可用）。名称最多 100 字、联系人 50 字、电话 30 字、地址 200 字。电话支持数字、空格、+、(、)、-。格式无效、超限、名称或编码重复的行会跳过并显示行号和原因，不会截短资料。</p>
           <div className="flex gap-2">
             <Button variant="outline" size="sm" onClick={() => downloadExport('/import/customers/template').catch(e => toast.error((e as Error).message))}>下载导入模板</Button>
@@ -158,9 +162,9 @@ export default function CustomersPage() {
         </div>
       )}
       <section aria-label="客户列表">
-        {isError ? <QueryErrorState error={error} onRetry={() => void refetch()} /> : <DataTable columns={columns} data={data?.list || []} loading={isFetching}
+        {isError ? <QueryErrorState error={error} onRetry={() => void refetch()} /> : <DataTable columns={columns} data={data?.list || []} loading={isLoading} isFetching={isFetching}
           fluid virtualized scrollLabel="客户表格" columnStorageKey="customers:v1" />}
-        {!isError && !isFetching && data && <ListSummary total={total} unit="位" loaded={data.list.length} truncated={Boolean((data as { truncated?: boolean }).truncated)} />}
+        {!isError && !isLoading && data && <ListSummary total={total} unit="位" loaded={data.list.length} truncated={Boolean((data as { truncated?: boolean }).truncated)} />}
       </section>
       <CustomerFormDialog open={dialogOpen && (editing ? canUpdate : can(PERMISSIONS.CUSTOMER_CREATE))} onClose={()=>setDialogOpen(false)} customer={editing} />
       <ConfirmDialog
@@ -169,31 +173,35 @@ export default function CustomersPage() {
         description={`删除客户「${confirmTarget?.name}」？客户被销售、退货或任务引用后不能删除；如需停用，请编辑并取消启用。`}
         variant="destructive"
         confirmText="删除"
-        onConfirm={() => { if (canDelete && confirmTarget) del.mutate(confirmTarget.id); setConfirmTarget(null) }}
-        onCancel={() => setConfirmTarget(null)}
+        loading={del.isPending}
+        onConfirm={() => { if (canDelete && confirmTarget) del.mutate(confirmTarget.id, { onSuccess: () => setConfirmTarget(null) }) }}
+        onCancel={() => { if (!del.isPending) setConfirmTarget(null) }}
       />
 
       {/* 绑定价格等级弹窗 */}
-      <Dialog open={bindOpen && canBindPrice} onOpenChange={setBindOpen}>
+      <Dialog open={bindOpen && canBindPrice} onOpenChange={v => { if (!v && !bindMut.isPending) setBindOpen(false) }}>
         <DialogContent className="fc-form-dialog max-w-lg">
-          <DialogHeader description={<>{<>选择客户默认价格等级，下销售单时会自动带入对应的 A / B / C / D 价格。</>}</>}><DialogTitle>绑定价格等级</DialogTitle></DialogHeader>
+          <DialogHeader description="选择客户默认价格等级，下销售单时会自动带入对应的 A / B / C / D 价格。"><DialogTitle>绑定价格等级</DialogTitle></DialogHeader>
           <div className="fc-form-dialog-body space-y-4 py-2">
             <RecordIdentity title={bindCustomer?.name} code={bindCustomer?.code} />
 
-            <Select value={selectedPriceLevel} onValueChange={v => setSelectedPriceLevel(v as 'A' | 'B' | 'C' | 'D')}>
-              <SelectTrigger aria-label="客户默认价格等级" className="h-9 w-full">
-                <SelectValue placeholder="选择价格等级" />
-              </SelectTrigger>
-              <SelectContent>
-                {PRICE_LEVELS.map(level => (
-                  <SelectItem key={level} value={level}>价格{level}</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            <div className="space-y-1.5">
+              <Label htmlFor="customer-price-level">默认价格等级</Label>
+              <Select disabled={bindMut.isPending} value={selectedPriceLevel} onValueChange={v => setSelectedPriceLevel(v as 'A' | 'B' | 'C' | 'D')}>
+                <SelectTrigger id="customer-price-level" aria-label="客户默认价格等级" className="h-9 w-full">
+                  <SelectValue placeholder="选择价格等级" />
+                </SelectTrigger>
+                <SelectContent>
+                  {PRICE_LEVELS.map(level => (
+                    <SelectItem key={level} value={level}>价格{level}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setBindOpen(false)}>取消</Button>
-            <Button onClick={() => bindMut.mutate()} disabled={bindMut.isPending}>保存绑定</Button>
+            <Button variant="outline" onClick={() => setBindOpen(false)} disabled={bindMut.isPending}>取消</Button>
+            <Button onClick={() => bindMut.mutate()} loading={bindMut.isPending}>{bindMut.isPending ? '保存中…' : '保存绑定'}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

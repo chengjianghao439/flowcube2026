@@ -35,11 +35,11 @@
   --sidebar-border: 214.3 31.8% 91.4%;
   --sidebar-ring: 221 58% 47%;
   /* 语义扩展 token */
-  --success: 142.1 76.2% 36.3%;
-  --success-foreground: 355.7 100% 97.3%;
-  --warning: 32.1 94.6% 43.7%;
-  --warning-foreground: 355.7 100% 97.3%;
-  --info: 199.4 95.5% 39.4%;
+  --success: 142.1 76.2% 28%;
+  --success-foreground: 0 0% 100%;
+  --warning: 32.1 94.6% 32%;
+  --warning-foreground: 0 0% 100%;
+  --info: 199.4 95.5% 30%;
   --info-foreground: 210 40% 98%;
   /* 状态浅底上的文字与实心动作底色分开，12–14px 文字也达到 AA。 */
   --success-ink: 142.1 76.2% 25%;
@@ -51,12 +51,12 @@
   --blue-10: 216.1765 64.7619% 96%;
   --blue-20: 216.1765 64.7619% 91%;
   --blue-30: 216.1765 64.7619% 82%;
-  --blue-60: 216.1765 64.7619% 45.8%;
+  --blue-60: 216.1765 64.7619% 53%;
   --blue-70: 216.1765 64.7619% 45.8%;
-  --blue-80: 216.1765 64.7619% 45.8%;
-  --blue-90: 216.1765 64.7619% 45.8%;
+  --blue-80: 216.1765 64.7619% 37.5%;
+  --blue-90: 216.1765 64.7619% 29%;
   --primary-action: var(--blue-70);
-  --primary-hover: var(--blue-70);
+  --primary-hover: var(--blue-80);
   --radius-button: 10px;
   --radius-dialog: 20px;
   --shadow-card: 0 4px 24px rgb(20 24 31 / 5%);
@@ -69,10 +69,10 @@
   --blue-10: 216.1765 64.7619% 96%;
   --blue-20: 216.1765 64.7619% 91%;
   --blue-30: 216.1765 64.7619% 82%;
-  --blue-60: 216.1765 64.7619% 45.8%;
+  --blue-60: 216.1765 64.7619% 53%;
   --blue-70: 216.1765 64.7619% 45.8%;
-  --blue-80: 216.1765 64.7619% 45.8%;
-  --blue-90: 216.1765 64.7619% 45.8%;
+  --blue-80: 216.1765 64.7619% 37.5%;
+  --blue-90: 216.1765 64.7619% 29%;
   --background: 240.0000 11.1111% 96.4706%;
   --foreground: 240.0000 3.3333% 11.7647%;
   --card: 0 0% 100%;
@@ -82,7 +82,7 @@
   --primary: var(--blue-70);
   --primary-foreground: 0 0% 100%;
   --primary-action: var(--blue-70);
-  --primary-hover: var(--blue-70);
+  --primary-hover: var(--blue-80);
   --secondary: var(--background);
   --secondary-foreground: var(--foreground);
   --muted: var(--background);
@@ -125,58 +125,75 @@
 }
 
 .dark {
-  --background: 222.2 84% 4.9%;
-  --foreground: 210 40% 98%;
-  --card: 222.2 84% 4.9%;
-  --card-foreground: 210 40% 98%;
-  --popover: 222.2 84% 4.9%;
-  --popover-foreground: 210 40% 98%;
-  /* primary: 暗色模式降饱和(91→68)，避免霓虹蓝 */
-  --primary: 217 68% 58%;
-  --primary-foreground: 222.2 47.4% 1%;
-  --secondary: 217.2 32.6% 17.5%;
-  --secondary-foreground: 210 40% 98%;
-  --muted: 217.2 32.6% 17.5%;
-  --muted-foreground: 215 20.2% 65.1%;
-  --accent: 217.2 32.6% 17.5%;
-  --accent-foreground: 210 40% 98%;
-  /* destructive: 暗色模式稍提亮(30→44)保证可读性，同步降饱和 */
-  --destructive: 3 60% 44%;
+  color-scheme: dark;
+  --blue-10: 217 44% 18%;
+  --blue-20: 217 48% 24%;
+  --blue-30: 217 56% 36%;
+  --blue-60: 217 76% 66%;
+  --blue-70: 217 68% 58%;
+  --blue-80: 217 74% 64%;
+  --blue-90: 217 82% 72%;
+  --background: 222 44% 7%;
+  --foreground: 210 38% 96%;
+  --card: 222 36% 11%;
+  --card-foreground: 210 38% 96%;
+  --popover: 222 34% 13.5%;
+  --popover-foreground: 210 38% 96%;
+  /* primary: 暗色模式降饱和(91→68)，避免霓虹蓝，深底配暗字对比度 ≥ 7:1 */
+  --primary: var(--blue-70);
+  --primary-foreground: 222.2 47.4% 4%;
+  --primary-action: var(--blue-70);
+  --primary-hover: var(--blue-80);
+  --secondary: 220 28% 16%;
+  --secondary-foreground: 210 38% 96%;
+  --muted: 220 28% 16%;
+  --muted-foreground: 215 20% 70%;
+  --accent: var(--blue-10);
+  --accent-foreground: 217 85% 78%;
+  /* destructive: 暗色模式稍提亮(30→46)保证可读性，同步降饱和 */
+  --destructive: 3 66% 48%;
   --destructive-foreground: 210 40% 98%;
-  --border: 217.2 32.6% 17.5%;
-  --input: 217.2 32.6% 17.5%;
-  --ring: 217 68% 58%;
+  --border: 217 24% 22%;
+  --input: 217 24% 24%;
+  --ring: var(--blue-70);
+  --radius-button: 10px;
+  --radius-dialog: 20px;
+  --shadow-card: 0 4px 24px rgb(0 0 0 / 34%), inset 0 1px 0 rgb(255 255 255 / 4%);
+  --shadow-popover: 0 24px 64px rgb(0 0 0 / 56%), 0 0 0 1px hsl(217 24% 28% / 0.55);
+  --shadow-ink: 0 0 0;
+  --surface-subtle: 222 38% 9%;
+  --selection: var(--blue-20);
   --success: 142.1 70.6% 45.3%;
   --success-foreground: 144.9 80.4% 10%;
-  --warning: 35.5 91.7% 32.9%;
-  --warning-foreground: 355.7 100% 97.3%;
-  --info: 199.4 95.5% 39.4%;
+  --warning: 35.5 91.7% 32%;
+  --warning-foreground: 0 0% 100%;
+  --info: 199.4 95.5% 44%;
   --info-foreground: 210 40% 98%;
-  --success-ink: 142.1 70.6% 62%;
-  --warning-ink: 35.5 91.7% 65%;
-  --info-ink: 199.4 95.5% 65%;
-  --destructive-ink: 3 75% 72%;
+  --success-ink: 142.1 70.6% 64%;
+  --warning-ink: 38 92% 68%;
+  --info-ink: 199.4 95.5% 68%;
+  --destructive-ink: 3 78% 74%;
   /* Sidebar — 暗色模式：比主背景略亮，形成层次感 */
-  --sidebar-background: 222.2 47.4% 8%;
-  --sidebar-foreground: 215 20.2% 75%;
-  --sidebar-primary: 217 68% 58%;
-  --sidebar-primary-foreground: 217 68% 58%;
-  --sidebar-accent: 217.2 32.6% 14%;
-  --sidebar-accent-foreground: 210 40% 95%;
-  --sidebar-border: 217.2 32.6% 14%;
-  --sidebar-ring: 217 68% 58%;
+  --sidebar-background: 222 40% 9%;
+  --sidebar-foreground: 215 20% 78%;
+  --sidebar-primary: var(--blue-70);
+  --sidebar-primary-foreground: 222.2 47.4% 4%;
+  --sidebar-accent: 217.2 32.6% 16%;
+  --sidebar-accent-foreground: 210 40% 96%;
+  --sidebar-border: 217 24% 20%;
+  --sidebar-ring: var(--blue-70);
+  font-variant-numeric: tabular-nums;
 }
 
 
-/* Shared controls outside AppLayout (login and portals) use the same material.
- * Existing primary utility names and disabled/focus states remain unchanged. */
-:where(:root:not(.dark)) body:not(:has(:where(.pda-root,#pda-username))) .fc-button { border-radius:var(--radius-button); }
-:where(:root:not(.dark)) body:not(:has(:where(.pda-root,#pda-username))) .fc-button.bg-primary { background-color:hsl(var(--primary-action)); }
-:where(:root:not(.dark)) body:not(:has(:where(.pda-root,#pda-username))) .fc-button.bg-primary:is(:hover,:active):not(:disabled) { background-color:hsl(var(--primary-hover)); opacity:0.9; }
-:where(:root:not(.dark)) body:not(:has(:where(.pda-root,#pda-username))) .fc-button.bg-destructive:is(:hover,:active):not(:disabled) {
-  background-color:color-mix(in srgb,hsl(var(--destructive)) 85%,hsl(var(--foreground)));
+/* Shared controls outside AppLayout (login and portals) use the same material in light and dark modes. */
+:where(:root) body:not(:has(:where(.pda-root,#pda-username))) .fc-button { border-radius:var(--radius-button); }
+:where(:root) body:not(:has(:where(.pda-root,#pda-username))) .fc-button.bg-primary { background-color:hsl(var(--primary-action)); }
+:where(:root) body:not(:has(:where(.pda-root,#pda-username))) .fc-button.bg-primary:is(:hover,:active):not(:disabled) { background-color:hsl(var(--primary-hover)); }
+:where(:root) body:not(:has(:where(.pda-root,#pda-username))) .fc-button.bg-destructive:is(:hover,:active):not(:disabled) {
+  background-color:color-mix(in srgb,hsl(var(--destructive)) 86%,black);
 }
-:where(:root:not(.dark)) body:not(:has(:where(.pda-root,#pda-username))) :is(.fc-dialog,.fc-app-dialog) { border-radius:var(--radius-dialog); box-shadow:var(--shadow-popover); }
+:where(:root) body:not(:has(:where(.pda-root,#pda-username))) :is(.fc-dialog,.fc-app-dialog) { border-radius:var(--radius-dialog); box-shadow:var(--shadow-popover); }
 
 /* 共用表格与普通明细表头使用相同的不透明底色。 */
 .data-table-header-surface,
@@ -273,8 +290,7 @@
   @media (min-width: 1400px) { max-width: 1400px; }
 }
 @layer base {
-  input::placeholder, textarea::placeholder { color: var(--color-gray-400); }
-  :root:not(.dark):not(:has(:where(.pda-root,#pda-username))) :is(input,textarea)::placeholder { color:hsl(var(--muted-foreground)); }
+  input::placeholder, textarea::placeholder { color: hsl(var(--muted-foreground)); }
   button:not(:disabled), [role="button"]:not(:disabled) { cursor: pointer; }
 }
 
@@ -331,24 +347,62 @@
   animation: fc-toast-out 180ms ease-in forwards;
 }
 
-/* ── PDA 工业终端全局适配 ────────────────────────────────────────────────── */
-
-.pda-root {
-  --pda-padding-top: max(env(safe-area-inset-top), 12px);
-  --pda-padding-bottom: max(env(safe-area-inset-bottom), 12px);
+@media (prefers-reduced-motion: reduce) {
+  .fc-toast[data-state="open"],
+  .fc-toast[data-state="closed"],
+  .fc-toast-progress {
+    animation: none !important;
+  }
 }
 
-/* PDA 保留原选择器的触控高度和多行文字空间，也覆盖移到 body 的弹层。 */
+/* ── PDA 工业终端全局适配 ────────────────────────────────────────────────── */
+
+:root {
+  --pda-padding-top: env(safe-area-inset-top, 0px);
+  --pda-padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.pda-root {
+  --pda-padding-top: env(safe-area-inset-top, 0px);
+  --pda-padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+@keyframes pda-flash-in {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.pda-flash-enter {
+  animation: pda-flash-in 150ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pda-flash-enter {
+    animation: none !important;
+  }
+}
+
+:root:not(.dark) .pda-root {
+  --border: 214 20% 84%;
+  --input: 214 20% 82%;
+}
+
+.pda-root :is(input, textarea)::placeholder {
+  color: hsl(var(--muted-foreground));
+  opacity: 0.9;
+}
+
+/* PDA 保留原选择器的触控高度（>=44px）和多行文字空间，也覆盖移到 body 的弹层。 */
 body:has(:where(.pda-root,#pda-username)) .fc-select-trigger {
   height: auto;
-  min-height: 2.5rem;
+  min-height: 2.75rem;
   padding-block: .5rem;
 }
 
-/* 页面自己的 min-h-screen 要扣除外层安全边距，否则空页面也会多滚动一截。 */
+/* 顶部/底部安全区已下沉到吸顶 PdaHeader 与吸底 PdaBottomBar 自身，min-h-screen 直接占满一屏即可。 */
 .pda-root .min-h-screen {
-  min-height: calc(100vh - var(--pda-padding-top) - var(--pda-padding-bottom));
-  min-height: calc(100dvh - var(--pda-padding-top) - var(--pda-padding-bottom));
+  min-height: 100vh;
+  min-height: 100dvh;
 }
 
 /* 禁止长按弹出系统菜单（复制/粘贴等），避免误触 */
@@ -383,6 +437,11 @@ body:has(.desktop-shell-sample) {
 .desktop-shell-sample {
   height: 100vh;
   height: 100dvh;
+  box-sizing: border-box;
+  padding-top: var(--desktop-workarea-inset-top, 0px);
+  padding-right: var(--desktop-workarea-inset-right, 0px);
+  padding-bottom: var(--desktop-workarea-inset-bottom, 0px);
+  padding-left: var(--desktop-workarea-inset-left, 0px);
 }
 
 /* AppToast 底部倒计时条（与关闭时长同步） */

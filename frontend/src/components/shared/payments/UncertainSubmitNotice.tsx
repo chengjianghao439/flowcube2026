@@ -25,8 +25,8 @@ export function UncertainSubmitNotice({ visible, pending, onCheck, what, message
 }) {
   if (!visible) return null
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs">
-      <span className="text-muted-foreground">
+    <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs">
+      <span className="text-foreground">
         {message ?? (
           <>上次提交没有收到确定答复，系统可能已经记账{what ? `（${what}）` : ''}。
           请先点「查询上次结果」；查清之前请勿关掉重开重新录入，也不要改动内容后再提交——

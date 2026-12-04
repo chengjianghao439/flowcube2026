@@ -19,12 +19,14 @@ export default function MessageFeedbackBar({
   turnSeq,
   userQuery,
   replyText,
+  showCopy = true,
 }: {
   conversationId?: string | null
   taskId?: string | null
   turnSeq: number
   userQuery: string
   replyText: string
+  showCopy?: boolean
 }) {
   const [submitted, setSubmitted] = useState<'up' | 'down' | null>(null)
   const [copied, setCopied] = useState(false)
@@ -91,18 +93,20 @@ export default function MessageFeedbackBar({
 
   if (submitted) {
     return (
-      <div className="mt-1.5 inline-flex items-center gap-2 text-[11px] text-slate-400">
-        <button
-          type="button"
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-slate-100 hover:text-slate-700"
-          aria-label="复制这条回复"
-          onClick={() => void handleCopy()}
-        >
-          {copied ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
-          {copied ? '已复制' : '复制'}
-        </button>
+      <div className="mt-1.5 inline-flex items-center gap-2 text-xs text-muted-foreground">
+        {showCopy && (
+          <button
+            type="button"
+            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            aria-label="复制这条回复"
+            onClick={() => void handleCopy()}
+          >
+            {copied ? <Check className="h-3 w-3 text-success-ink" aria-hidden="true" /> : <Copy className="h-3 w-3" aria-hidden="true" />}
+            {copied ? '已复制' : '复制'}
+          </button>
+        )}
         <span className="inline-flex items-center gap-1">
-          <Check className="h-3 w-3 text-emerald-600" />
+          <Check className="h-3 w-3 text-success-ink" aria-hidden="true" />
           {submitted === 'up' ? '已记录有帮助' : '已提交纠错反馈'}
         </span>
       </div>
@@ -111,47 +115,51 @@ export default function MessageFeedbackBar({
 
   return (
     <div className="mt-1.5">
-      <div className="flex items-center gap-2 text-[11px] text-slate-400">
+      <div className="flex items-center gap-2 text-xs text-muted-foreground">
+        {showCopy && (
+          <button
+            type="button"
+            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            aria-label="复制这条回复"
+            onClick={() => void handleCopy()}
+          >
+            {copied ? <Check className="h-3 w-3 text-success-ink" aria-hidden="true" /> : <Copy className="h-3 w-3" aria-hidden="true" />}
+            {copied ? '已复制' : '复制'}
+          </button>
+        )}
         <button
           type="button"
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-slate-100 hover:text-slate-700"
-          aria-label="复制这条回复"
-          onClick={() => void handleCopy()}
-        >
-          {copied ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
-          {copied ? '已复制' : '复制'}
-        </button>
-        <button
-          type="button"
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-slate-100 hover:text-slate-700"
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           disabled={busy}
           aria-label="这条回复有帮助"
           onClick={() => void handleUp()}
         >
-          <ThumbsUp className="h-3 w-3" />有帮助
+          <ThumbsUp className="h-3 w-3" aria-hidden="true" />有帮助
         </button>
         <button
           type="button"
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-slate-100 hover:text-slate-700"
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           disabled={busy}
           aria-label="纠错这条回复"
+          aria-expanded={formOpen}
           onClick={() => setFormOpen(v => !v)}
         >
-          <ThumbsDown className="h-3 w-3" />纠错
+          <ThumbsDown className="h-3 w-3" aria-hidden="true" />纠错
         </button>
       </div>
 
       {formOpen && (
-        <div className="mt-2 space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-xs">
+        <div className="mt-2 space-y-2 rounded-lg border border-border bg-muted/35 p-2.5 text-xs">
           <div className="flex flex-wrap gap-1.5">
             {ISSUE_OPTIONS.map(opt => (
               <button
                 key={opt.value}
                 type="button"
-                className={`rounded border px-2 py-0.5 text-[11px] ${
+                aria-pressed={issueType === opt.value}
+                className={`rounded border px-2 py-0.5 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                   issueType === opt.value
-                    ? 'border-blue-600 bg-blue-50 font-medium text-blue-700'
-                    : 'border-slate-200 bg-white text-slate-600'
+                    ? 'border-primary bg-accent font-medium text-accent-foreground'
+                    : 'border-border bg-card text-muted-foreground hover:text-foreground'
                 }`}
                 onClick={() => setIssueType(opt.value)}
               >
@@ -161,15 +169,17 @@ export default function MessageFeedbackBar({
           </div>
           <textarea
             rows={2}
-            className="w-full rounded border border-slate-200 bg-white p-1.5 text-xs"
+            aria-label="纠错说明"
+            className="w-full rounded border border-input bg-card p-1.5 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             placeholder="写下正确的做法、口径或对应型号，帮助小满下次答对…"
             value={note}
             onChange={e => setNote(e.target.value)}
           />
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-600">
+            <label className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
               <input
                 type="checkbox"
+                className="accent-primary"
                 checked={createPersonal}
                 onChange={e => setCreatePersonal(e.target.checked)}
               />

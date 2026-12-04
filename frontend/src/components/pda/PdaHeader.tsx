@@ -42,15 +42,20 @@ export default function PdaHeader({
     : 0
 
   return (
-    <header className="sticky top-0 z-10 border-b border-border bg-card text-card-foreground" style={{ minHeight: 56 }}>
+    <header
+      data-has-progress={progress ? 'true' : undefined}
+      className="sticky top-0 z-20 border-b border-border bg-card text-card-foreground"
+      style={{ paddingTop: 'var(--pda-padding-top, 0px)' }}
+    >
       <div className="max-w-md mx-auto px-4 py-2 flex items-center" style={{ minHeight: 56 }}>
 
         {/* 左：返回按钮（最小宽度保证标题尽量居中且不截断文案） */}
         <div className="min-w-[4.5rem] shrink-0">
           {onBack && (
             <button
+              type="button"
               onClick={onBack}
-              className="flex min-h-11 min-w-11 items-center text-sm text-muted-foreground hover:text-foreground transition-colors motion-reduce:transition-none whitespace-nowrap"
+              className="flex min-h-11 min-w-11 items-center rounded-md text-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring transition-colors motion-reduce:transition-none whitespace-nowrap"
             >
               {backLabel}
             </button>
@@ -65,8 +70,8 @@ export default function PdaHeader({
           )}
         </div>
 
-        {/* 右：插槽（最小宽度，右对齐） */}
-        <div className="min-w-[4.5rem] shrink-0 flex justify-end">
+        {/* 右：插槽（限幅防 360px 窄屏挤压居中标题） */}
+        <div className="min-w-[4.5rem] max-w-[7.5rem] shrink-0 flex justify-end">
           {right}
         </div>
 
@@ -77,9 +82,16 @@ export default function PdaHeader({
         <div className="max-w-md mx-auto px-4 pb-2">
           <div className="flex justify-between text-xs text-muted-foreground mb-1">
             <span>{progress.label ?? '进度'}</span>
-            <span>{qty(progress.current)}/{qty(progress.total)} ({pct}%)</span>
+            <span className="tabular-nums">{qty(progress.current)}/{qty(progress.total)} ({pct}%)</span>
           </div>
-          <div className="h-1.5 rounded-full bg-muted">
+          <div
+            role="progressbar"
+            aria-valuenow={pct}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-label={progress.label ?? '进度'}
+            className="h-1.5 rounded-full bg-muted"
+          >
             <div
               className="h-1.5 rounded-full transition-all motion-reduce:transition-none"
               style={{
@@ -98,5 +110,5 @@ export default function PdaHeader({
 
 /** 刷新按钮快捷帮助器（常用 right 插槽） */
 export function PdaRefreshButton({ onRefresh }: { onRefresh: () => void }) {
-  return <Button variant="outline" size="lg" className="min-h-11 min-w-11 px-3" onClick={onRefresh}>刷新</Button>
+  return <Button type="button" variant="outline" size="lg" className="min-h-11 min-w-11 px-3" onClick={onRefresh}>刷新</Button>
 }

@@ -7,6 +7,9 @@ import PdaCard from '@/components/pda/PdaCard'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
 import PdaScanner from '@/components/pda/PdaScanner'
 import PdaFlash from '@/components/pda/PdaFlash'
+import PdaFlowSteps from '@/components/pda/PdaFlowSteps'
+import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
+import { PdaTaskState } from '@/components/pda/PdaTaskState'
 import { PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
@@ -14,6 +17,11 @@ import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
 import { getReturnTaskByIdApi, getReturnPutawayContainerApi, getReturnPutawayLocationApi, putawayReturnApi } from '@/api/returns'
 import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
 import { parseBarcode } from '@/utils/barcode'
+
+const PUTAWAY_STEPS = [
+  { id: 'container', label: '扫描库存条码' },
+  { id: 'location', label: '扫描库位条码' },
+] as const
 
 export default function PdaSaleReturnPutawayPage() {
   const { id } = useParams<{ id: string }>()
@@ -117,8 +125,16 @@ export default function PdaSaleReturnPutawayPage() {
     onDismissError={putawayAction.clearError} />
 
   if (isError) return <div className="flex min-h-screen flex-col bg-background"><PdaHeader title="退货上架" onBack={() => nav('/pda/sale-return')} />{recoveryNotice}<div className="mx-auto w-full max-w-md p-4"><PdaQueryError onRetry={() => { void refetch() }} /></div></div>
-  if (isLoading) return <div className="flex min-h-screen flex-col bg-background"><PdaHeader title="退货上架" onBack={() => nav('/pda/sale-return')} />{recoveryNotice}<PdaLoading /></div>
-  if (!task) return <div className="flex min-h-screen flex-col bg-background"><PdaHeader title="退货上架" onBack={() => nav('/pda/sale-return')} />{recoveryNotice}<div className="p-4 text-center text-muted-foreground">任务不存在</div></div>
+  if (isLoading) return <div className="flex min-h-screen flex-col bg-background"><PdaHeader title="退货上架" onBack={() => nav('/pda/sale-return')} />{recoveryNotice}<PdaLoading className="h-40" /></div>
+  if (!task) return (
+    <PdaTaskState
+      notice={recoveryNotice}
+      title="任务不存在"
+      description="未找到该退货任务，请返回退货列表重新选择。"
+      actionText="返回退货列表"
+      onAction={() => nav('/pda/sale-return')}
+    />
+  )
 
   const totals = (task.items ?? []).reduce((sum, item) => ({
     expected: sum.expected + Number(item.expectedQty),
@@ -127,34 +143,44 @@ export default function PdaSaleReturnPutawayPage() {
     remaining: sum.remaining + Math.max(0, Number(item.checkedQty) - Number(item.rejectedQty) - Number(item.putawayQty)),
   }), { expected: 0, putaway: 0, rejected: 0, remaining: 0 })
   const quantities = (
-    <div className="text-sm text-muted-foreground">
+    <div className="text-sm text-muted-foreground tabular-nums">
       <p>已上架 {formatQty(totals.putaway)} · 合格待上架 {formatQty(totals.remaining)}</p>
       <p>应收 {formatQty(totals.expected)} · 拒收 {formatQty(totals.rejected)}</p>
     </div>
   )
   if (task.status === 5) return (
-    <div className="flex min-h-screen flex-col bg-background">
-      <PdaHeader title="退货上架" subtitle={task.taskNo} onBack={() => nav('/pda/sale-return')} />{recoveryNotice}
-      <div className="space-y-2 p-4 text-center">
-        <p className="font-semibold text-success-ink">退货入仓已完成</p>
-        {quantities}
-      </div>
-    </div>
+    <PdaTaskState
+      notice={recoveryNotice}
+      title="退货入仓已完成"
+      description={`已上架 ${formatQty(totals.putaway)} · 合格待上架 ${formatQty(totals.remaining)}；应收 ${formatQty(totals.expected)} · 拒收 ${formatQty(totals.rejected)}`}
+      actionText="返回退货列表"
+      onAction={() => nav('/pda/sale-return')}
+    />
   )
-  if (task.status !== 4) return <div className="flex min-h-screen flex-col bg-background"><PdaHeader title="退货上架" onBack={() => nav('/pda/sale-return')} />{recoveryNotice}<div className="p-4 text-center text-muted-foreground">当前任务不在待上架状态，请先核对质检进度与任务状态。</div></div>
+  if (task.status !== 4) return (
+    <PdaTaskState
+      notice={recoveryNotice}
+      title="退货上架"
+      description="当前任务不在待上架状态，请先核对质检进度与任务状态。"
+      actionText="返回退货列表"
+      onAction={() => nav('/pda/sale-return')}
+    />
+  )
 
   return (
     <div className="flex min-h-screen flex-col bg-background">
-      <PdaHeader title="退货上架" subtitle={task.taskNo} onBack={() => nav('/pda/sale-return')} />{recoveryNotice}
+      <PdaHeader title="退货上架" subtitle={task.taskNo} onBack={() => nav('/pda/sale-return')} />
       <PdaFlash flash={flash} />
+      <PdaFlowSteps steps={PUTAWAY_STEPS} currentId={step} />
 
       <div className="flex-1 overflow-y-auto px-4 py-4 max-w-md mx-auto w-full space-y-3">
+        {recoveryNotice}
         <PdaCard active={step === 'container'} done={!!containerBarcode}>
           <div className="text-sm text-muted-foreground">步骤 1</div>
           <div className="font-semibold">扫描库存条码</div>
           {containerBarcode && (
             <div className="mt-2 flex items-center justify-between gap-2">
-              <div className="font-mono text-lg text-success-ink">{containerBarcode}</div>
+              <div className="font-mono text-lg text-success-ink min-w-0 [overflow-wrap:anywhere]">{containerBarcode}</div>
               {step === 'location' && (
                 <button
                   type="button"
@@ -164,7 +190,7 @@ export default function PdaSaleReturnPutawayPage() {
                     setContainerBarcode('')
                     setStep('container')
                   }}
-                  className="min-h-11 shrink-0 rounded-md px-2 text-xs text-muted-foreground hover:text-foreground disabled:opacity-50"
+                  className="min-h-11 shrink-0 rounded-md px-2 text-xs text-muted-foreground hover:text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   ← 取消重扫
                 </button>
@@ -179,16 +205,18 @@ export default function PdaSaleReturnPutawayPage() {
 
         {!!task.pendingPutawayContainers?.length && (
           <section aria-label="待上架库存条码" className="space-y-2 text-sm">
-            <p className="font-medium">待上架库存条码</p>
-            <p className="text-muted-foreground">请核对质检后的条码和数量，贴好对应标签后扫描实物上架。</p>
-            <ul className="divide-y rounded-md border px-3">
+            <p className="font-medium text-foreground">待上架库存条码</p>
+            <p className="text-xs text-muted-foreground">请核对质检后的条码和数量，贴好对应标签后扫描实物上架。</p>
+            <div className="space-y-2">
               {task.pendingPutawayContainers.map(container => (
-                <li key={container.id} className="flex justify-between gap-3 py-2">
-                  <div><p className="font-mono">{container.barcode}</p><p className="text-muted-foreground">{container.productName}</p></div>
-                  <span className="shrink-0">数量 {formatQty(container.qty)}</span>
-                </li>
+                <PdaCard key={container.id} padding="sm">
+                  <div className="flex items-start justify-between gap-2">
+                    <PdaProductIdentity code={container.barcode} name={container.productName} view="detail" />
+                    <span className="shrink-0 text-sm font-semibold tabular-nums text-foreground">数量 {formatQty(container.qty)}</span>
+                  </div>
+                </PdaCard>
               ))}
-            </ul>
+            </div>
           </section>
         )}
 

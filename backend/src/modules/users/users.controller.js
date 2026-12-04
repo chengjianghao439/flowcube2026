@@ -1,5 +1,7 @@
 const usersService = require('./users.service')
 const { successResponse } = require('../../utils/response')
+const AppError = require('../../utils/AppError')
+const { hasValidImageMagicBytes, parseImageDataUrl } = require('../../utils/imageUpload')
 
 async function assignableRoles(req, res, next) {
   try { return successResponse(res, await usersService.listAssignableRoles(req.user)) } catch (err) { next(err) }
@@ -40,6 +42,53 @@ async function detail(req, res, next) {
 
 async function myDetail(req, res, next) {
   try { return successResponse(res, await usersService.findById(req.user.userId), '查询成功') } catch (err) { next(err) }
+}
+
+async function updateMyProfile(req, res, next) {
+  try { return successResponse(res, await usersService.updateMyProfile(req.user.userId, req.body), '个人资料已更新') } catch (err) { next(err) }
+}
+
+async function myAvatar(req, res, next) {
+  try {
+    const dataUrl = await usersService.getAvatarData(req.user.userId)
+    const parsed = parseImageDataUrl(dataUrl)
+    if (!parsed) {
+      return res.status(404).json({ success: false, message: '尚未设置头像', data: null, code: 'AVATAR_NOT_SET' })
+    }
+    res.set('Content-Type', parsed.mime)
+    res.set('Content-Security-Policy', "default-src 'none'; sandbox")
+    res.set('X-Content-Type-Options', 'nosniff')
+    res.set('Cache-Control', 'private, max-age=3600')
+    return res.send(parsed.buffer)
+  } catch (err) {
+    next(err)
+  }
+}
+
+async function uploadMyAvatar(req, res, next) {
+  try {
+    if (!req.file) {
+      throw new AppError('请选择要上传的头像图片', 400, 'AVATAR_FILE_REQUIRED')
+    }
+    const { buffer, mimetype } = req.file
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(mimetype) || !hasValidImageMagicBytes(buffer, mimetype)) {
+      throw new AppError('文件内容与图片类型不符，仅支持 PNG / JPEG / WebP', 400, 'AVATAR_MAGIC_BYTES_MISMATCH')
+    }
+    const dataUrl = `data:${mimetype};base64,${buffer.toString('base64')}`
+    const result = await usersService.updateMyAvatar(req.user.userId, dataUrl)
+    return successResponse(res, result, '头像上传成功')
+  } catch (err) {
+    next(err)
+  }
+}
+
+async function removeMyAvatar(req, res, next) {
+  try {
+    const result = await usersService.removeMyAvatar(req.user.userId)
+    return successResponse(res, result, '头像已移除')
+  } catch (err) {
+    next(err)
+  }
 }
 
 async function myWarehouseScope(req, res, next) {
@@ -85,4 +134,21 @@ async function remove(req, res, next) {
 const warehouseScope = async(req,res,next)=>{ try{return successResponse(res,await usersService.getWarehouseScope(+req.params.id),'查询成功')}catch(e){next(e)} }
 const setWarehouseScope = async(req,res,next)=>{ try{return successResponse(res,await usersService.setWarehouseScope(+req.params.id,req.body.warehouseIds,req.user),'仓库数据权限已更新')}catch(e){next(e)} }
 
-module.exports = { assignableRoles, list, options, detail, myDetail, myWarehouseScope, create, update, resetPassword, remove, warehouseScope, setWarehouseScope }
+module.exports = {
+  assignableRoles,
+  list,
+  options,
+  detail,
+  myDetail,
+  updateMyProfile,
+  myAvatar,
+  uploadMyAvatar,
+  removeMyAvatar,
+  myWarehouseScope,
+  create,
+  update,
+  resetPassword,
+  remove,
+  warehouseScope,
+  setWarehouseScope,
+}

@@ -30,7 +30,8 @@ import { useCompanyStore } from '@/store/companyStore'
 import { useAuthStore } from '@/store/authStore'
 import { buildWorkspaceTabRegistrationFromPath } from '@/router/workspaceRouteMeta'
 import { resolveRouteTitle } from '@/router/routeDefinitions'
-import { petAlertKey, useXiaomanPetStore } from '@/store/xiaomanPetStore'
+import { petAlertKey, useXiaomanPetStore, XIAOMAN_PET_POS_STORAGE_KEY } from '@/store/xiaomanPetStore'
+import { UserAvatar } from '@/components/shared/UserAvatar'
 
 interface PetMessage {
   id: string
@@ -48,7 +49,24 @@ const ORB_SIZE = 46
 const EDGE_SNAP_PX = 40
 const VERTICAL_MARGIN = 12
 const DRAG_THRESHOLD_PX = 5
-const STORAGE_KEY = 'xiaoman_pet_pos_v1'
+const STORAGE_KEY = XIAOMAN_PET_POS_STORAGE_KEY
+
+function getWorkAreaInsets() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return { top: 0, right: 0, bottom: 0, left: 0 }
+  }
+  const style = window.getComputedStyle(document.documentElement)
+  const read = (name: string) => {
+    const parsed = Number.parseFloat(style.getPropertyValue(name))
+    return Number.isFinite(parsed) && parsed > 0 ? Math.ceil(parsed) : 0
+  }
+  return {
+    top: read('--desktop-workarea-inset-top'),
+    right: read('--desktop-workarea-inset-right'),
+    bottom: read('--desktop-workarea-inset-bottom'),
+    left: read('--desktop-workarea-inset-left'),
+  }
+}
 
 function getViewportSize() {
   if (typeof window === 'undefined') return { w: 1280, h: 800 }
@@ -56,17 +74,29 @@ function getViewportSize() {
 }
 
 function clampPosition(pos: PetPosition, vw: number, vh: number): PetPosition {
-  const maxX = Math.max(0, vw - ORB_SIZE)
-  const maxY = Math.max(VERTICAL_MARGIN, vh - ORB_SIZE - VERTICAL_MARGIN)
-  const y = Math.min(maxY, Math.max(VERTICAL_MARGIN, Math.round(pos.y)))
-  if (pos.docked === 'left') return { x: 0, y, docked: 'left' }
+  const inset = getWorkAreaInsets()
+  const minX = inset.left
+  const maxX = Math.max(minX, vw - inset.right - ORB_SIZE)
+  const minY = VERTICAL_MARGIN + inset.top
+  const maxY = Math.max(minY, vh - inset.bottom - ORB_SIZE - VERTICAL_MARGIN)
+  const y = Math.min(maxY, Math.max(minY, Math.round(pos.y)))
+  if (pos.docked === 'left') return { x: minX, y, docked: 'left' }
   if (pos.docked === 'right') return { x: maxX, y, docked: 'right' }
-  return { x: Math.min(maxX, Math.max(0, Math.round(pos.x))), y, docked: null }
+  return { x: Math.min(maxX, Math.max(minX, Math.round(pos.x))), y, docked: null }
+}
+
+function getDefaultPosition(): PetPosition {
+  const { w, h } = getViewportSize()
+  return clampPosition(
+    { x: Math.max(0, w - ORB_SIZE), y: Math.max(VERTICAL_MARGIN, h - ORB_SIZE - 28), docked: 'right' },
+    w,
+    h,
+  )
 }
 
 function loadInitialPosition(): PetPosition {
   const { w, h } = getViewportSize()
-  const fallback: PetPosition = { x: Math.max(0, w - ORB_SIZE), y: Math.max(VERTICAL_MARGIN, h - ORB_SIZE - 28), docked: 'right' }
+  const fallback = getDefaultPosition()
   if (typeof window === 'undefined') return fallback
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY)
@@ -98,6 +128,8 @@ export function XiaomanDesktopPet() {
   const alerts = useXiaomanPetStore(s => s.alerts)
   const dismissedBySource = useXiaomanPetStore(s => s.dismissedBySource)
   const panelOpen = useXiaomanPetStore(s => s.panelOpen)
+  const petEnabled = useXiaomanPetStore(s => s.petEnabled)
+  const positionResetSeq = useXiaomanPetStore(s => s.positionResetSeq)
   const setPanelOpen = useXiaomanPetStore(s => s.setPanelOpen)
   const togglePanel = useXiaomanPetStore(s => s.togglePanel)
   const dismissAlert = useXiaomanPetStore(s => s.dismissAlert)
@@ -106,6 +138,7 @@ export function XiaomanDesktopPet() {
 
   const [pos, setPos] = useState<PetPosition>(loadInitialPosition)
   const [hovering, setHovering] = useState(false)
+  const [orbFocused, setOrbFocused] = useState(false)
   const [dragging, setDragging] = useState(false)
   const [sessionId, setSessionId] = useState<string | null>(null)
   const [messages, setMessages] = useState<PetMessage[]>([])
@@ -118,8 +151,12 @@ export function XiaomanDesktopPet() {
   const [error, setError] = useState<string | null>(null)
 
   const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number; moved: boolean } | null>(null)
+  const suppressNextClickRef = useRef(false)
   const panelRef = useRef<HTMLDivElement | null>(null)
   const orbRef = useRef<HTMLButtonElement | null>(null)
+  const inputElRef = useRef<HTMLInputElement | null>(null)
+  const scrollAreaRef = useRef<HTMLDivElement | null>(null)
+  const pinnedToBottomRef = useRef(true)
   const bottomRef = useRef<HTMLDivElement | null>(null)
   const abortRef = useRef<AbortController | null>(null)
   const contextEpochRef = useRef(0)
@@ -159,10 +196,38 @@ export function XiaomanDesktopPet() {
   }, [])
 
   useEffect(() => {
-    if (panelOpen) {
-      bottomRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' })
-    }
+    if (!panelOpen || !pinnedToBottomRef.current) return
+    const reduceMotion = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    bottomRef.current?.scrollIntoView?.({ behavior: streamText || reduceMotion ? 'instant' : 'smooth', block: 'end' })
   }, [panelOpen, messages.length, streamText, streamTraces.length, proposals.length])
+
+  useEffect(() => {
+    if (positionResetSeq <= 0) return
+    try {
+      window.localStorage.removeItem(STORAGE_KEY)
+    } catch {
+      // 忽略本地存储写入异常
+    }
+    setPos(getDefaultPosition())
+  }, [positionResetSeq])
+
+  useEffect(() => {
+    if (!petEnabled || !hasAssistantPerm || isAssistantPage) return
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'j') {
+        e.preventDefault()
+        togglePanel()
+      }
+    }
+    window.addEventListener('keydown', onGlobalKey)
+    return () => window.removeEventListener('keydown', onGlobalKey)
+  }, [petEnabled, hasAssistantPerm, isAssistantPage, togglePanel])
+
+  useEffect(() => {
+    if (!panelOpen) return
+    pinnedToBottomRef.current = true
+    requestAnimationFrame(() => inputElRef.current?.focus())
+  }, [panelOpen])
 
   const visibleAlerts = useMemo(() => {
     const dismissed = new Set(activeSourceKey ? (dismissedBySource[activeSourceKey] || []) : [])
@@ -175,12 +240,21 @@ export function XiaomanDesktopPet() {
       setPos(prev => clampPosition(prev, w, h))
     }
     window.addEventListener('resize', onResize)
-    return () => window.removeEventListener('resize', onResize)
+    window.addEventListener('flowcube-workarea-inset-change', onResize)
+    return () => {
+      window.removeEventListener('resize', onResize)
+      window.removeEventListener('flowcube-workarea-inset-change', onResize)
+    }
   }, [])
 
   useEffect(() => {
     if (!panelOpen) return
-    const onKeyDown = (e: KeyboardEvent) => { if (e.key === 'Escape') setPanelOpen(false) }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setPanelOpen(false)
+        orbRef.current?.focus()
+      }
+    }
     const onMouseDown = (e: MouseEvent) => {
       const target = e.target as Node
       if (panelRef.current?.contains(target) || orbRef.current?.contains(target)) return
@@ -402,10 +476,8 @@ export function XiaomanDesktopPet() {
     dragRef.current = null
     setDragging(false)
     if (!state) return
-    if (!state.moved) {
-      togglePanel()
-      return
-    }
+    if (!state.moved) return
+    suppressNextClickRef.current = true
     const { w, h } = getViewportSize()
     let docked: DockedSide = null
     if (pos.x <= EDGE_SNAP_PX) docked = 'left'
@@ -415,32 +487,50 @@ export function XiaomanDesktopPet() {
     try { window.localStorage.setItem(STORAGE_KEY, JSON.stringify(snapped)) } catch { /* ignore */ }
   }
 
-  if (!hasAssistantPerm || isAssistantPage) return null
+  const handleOrbClick = () => {
+    if (suppressNextClickRef.current) {
+      suppressNextClickRef.current = false
+      return
+    }
+    togglePanel()
+  }
+
+  if (!petEnabled || !hasAssistantPerm || isAssistantPage) return null
 
   const { w: vw, h: vh } = getViewportSize()
-  const halfHidden = !panelOpen && !hovering && !dragging && visibleAlerts.length === 0
+  const halfHidden = !panelOpen && !hovering && !orbFocused && !dragging && visibleAlerts.length === 0
   const orbTranslateX = halfHidden
     ? (pos.docked === 'right' ? 22 : pos.docked === 'left' ? -22 : 0)
     : 0
 
-  const panelWidth = Math.min(410, vw - 24)
-  const panelHeight = Math.min(540, vh - 32)
-  const panelLeft = pos.x + ORB_SIZE / 2 > vw / 2
-    ? Math.max(12, pos.x - panelWidth - 10)
-    : Math.min(vw - panelWidth - 12, pos.x + ORB_SIZE + 10)
-  const panelTop = Math.min(vh - panelHeight - 16, Math.max(16, pos.y - panelHeight + ORB_SIZE))
+  const inset = getWorkAreaInsets()
+  const usableW = Math.max(320, vw - inset.left - inset.right)
+  const usableH = Math.max(320, vh - inset.top - inset.bottom)
+  const panelWidth = Math.min(410, usableW - 24)
+  const panelHeight = Math.min(540, usableH - 32)
+  const panelLeft = pos.x + ORB_SIZE / 2 > inset.left + usableW / 2
+    ? Math.max(inset.left + 12, pos.x - panelWidth - 10)
+    : Math.min(vw - inset.right - panelWidth - 12, pos.x + ORB_SIZE + 10)
+  const panelTop = Math.min(vh - inset.bottom - panelHeight - 16, Math.max(inset.top + 16, pos.y - panelHeight + ORB_SIZE))
+
+  const currentPageLabel = resolveRouteTitle(location.pathname) || location.pathname
 
   return createPortal(
     <>
       <button
         ref={orbRef}
         type="button"
-        title="唤出小满"
+        title="唤出小满（Ctrl/⌘+J）"
+        aria-label={panelOpen ? '收起小满随行助手' : '唤出小满随行助手'}
+        aria-expanded={panelOpen}
+        onClick={handleOrbClick}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onMouseEnter={() => setHovering(true)}
         onMouseLeave={() => setHovering(false)}
+        onFocus={() => setOrbFocused(true)}
+        onBlur={() => setOrbFocused(false)}
         style={{
           position: 'fixed',
           left: pos.x,
@@ -448,13 +538,13 @@ export function XiaomanDesktopPet() {
           width: ORB_SIZE,
           height: ORB_SIZE,
           transform: `translateX(${orbTranslateX}px)`,
-          zIndex: 60,
+          zIndex: 45,
         }}
-        className="rounded-full shadow-lg bg-white border border-slate-200 flex items-center justify-center transition-transform duration-200 cursor-grab active:cursor-grabbing"
+        className="rounded-full shadow-lg bg-card border border-border flex items-center justify-center transition-transform duration-200 motion-reduce:transition-none cursor-grab active:cursor-grabbing focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
       >
-        <img src={xiaomanLogo} alt="小满" className="w-9 h-9 rounded-full pointer-events-none select-none" />
+        <img src={xiaomanLogo} alt="" aria-hidden="true" className="w-9 h-9 rounded-full pointer-events-none select-none" />
         {visibleAlerts.length > 0 && (
-          <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-amber-500 text-white text-[10px] font-bold flex items-center justify-center shadow">
+          <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-warning text-warning-foreground text-xs font-bold tabular-nums flex items-center justify-center shadow">
             {visibleAlerts.length}
           </span>
         )}
@@ -463,77 +553,94 @@ export function XiaomanDesktopPet() {
       {panelOpen && (
         <div
           ref={panelRef}
-          style={{ position: 'fixed', left: panelLeft, top: panelTop, width: panelWidth, height: panelHeight, zIndex: 61 }}
-          className="rounded-2xl bg-white border border-slate-200 shadow-2xl flex flex-col overflow-hidden"
+          role="dialog"
+          aria-label="小满随行伙伴"
+          style={{ position: 'fixed', left: panelLeft, top: panelTop, width: panelWidth, height: panelHeight, zIndex: 46 }}
+          className="rounded-2xl bg-popover text-popover-foreground border border-border shadow-2xl flex flex-col overflow-hidden"
         >
-          <div className="px-3.5 py-2.5 bg-slate-900 text-white flex items-center justify-between gap-2 shrink-0">
+          <div className="px-3.5 py-2.5 bg-primary text-primary-foreground flex items-center justify-between gap-2 shrink-0">
             <div className="flex items-center gap-2 min-w-0">
-              <img src={xiaomanLogo} alt="小满" className="w-6 h-6 rounded-full" />
+              <img src={xiaomanLogo} alt="" aria-hidden="true" className="w-6 h-6 rounded-full ring-1 ring-primary-foreground/25" />
               <div className="min-w-0">
                 <div className="text-xs font-semibold leading-tight">小满 · 随行伙伴</div>
-                <div className="text-[10px] text-slate-300 break-words">当前页：{location.pathname}</div>
+                <div className="text-xs opacity-90 break-words">当前页：{currentPageLabel}</div>
               </div>
             </div>
             <div className="flex items-center gap-1 shrink-0">
               <button
                 type="button"
                 title="清空当前对话"
+                aria-label="清空当前对话"
                 onClick={() => { setSessionId(null); setMessages([]); setProposals([]); setError(null) }}
-                className="p-1 rounded hover:bg-slate-700 text-slate-300"
+                className="p-1.5 rounded-md hover:bg-primary-foreground/15 text-primary-foreground/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-foreground"
               >
-                <RotateCcw className="w-3.5 h-3.5" />
+                <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
               <button
                 type="button"
                 title="在完整工作区继续此对话"
+                aria-label="在完整工作区继续此对话"
                 onClick={openFullWorkspace}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-700 hover:bg-slate-600 text-[11px]"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-primary-foreground/15 hover:bg-primary-foreground/25 text-xs font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-foreground"
               >
                 <span>完整页</span>
-                <ExternalLink className="w-3 h-3" />
+                <ExternalLink className="w-3 h-3" aria-hidden="true" />
               </button>
-              <button type="button" onClick={() => setPanelOpen(false)} className="p-1 rounded hover:bg-slate-700 text-slate-300">
-                <X className="w-3.5 h-3.5" />
+              <button
+                type="button"
+                aria-label="关闭小满随行窗口"
+                onClick={() => { setPanelOpen(false); orbRef.current?.focus() }}
+                className="p-1.5 rounded-md hover:bg-primary-foreground/15 text-primary-foreground/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-foreground"
+              >
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
             </div>
           </div>
 
           {visibleAlerts.length > 0 && (
-            <div className="p-2.5 bg-amber-50/90 border-b border-amber-200 space-y-1.5 max-h-40 overflow-y-auto shrink-0">
-              <div className="flex items-center justify-between text-[11px] font-semibold text-amber-900">
+            <div className="p-2.5 bg-warning/10 border-b border-warning/25 space-y-1.5 max-h-40 overflow-y-auto shrink-0">
+              <div className="flex items-center justify-between text-xs font-semibold text-warning-ink">
                 <span>做单习惯巡检提醒（{visibleAlerts.length}）</span>
-                <button type="button" onClick={dismissAllAlerts} className="text-amber-700 hover:underline font-normal">全部忽略</button>
+                <button type="button" onClick={dismissAllAlerts} className="text-warning-ink hover:underline font-normal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded px-1">全部忽略</button>
               </div>
               {visibleAlerts.map(a => (
-                <div key={petAlertKey(a)} className="flex items-start justify-between gap-2 bg-white/80 rounded-lg px-2 py-1.5 text-[11px] border border-amber-200/80">
+                <div key={petAlertKey(a)} className="flex items-start justify-between gap-2 bg-card/90 rounded-lg px-2 py-1.5 text-xs border border-warning/25">
                   <div className="flex items-start gap-1.5 min-w-0">
                     {a.severity === 'warning'
-                      ? <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
-                      : <Info className="w-3.5 h-3.5 text-blue-600 shrink-0 mt-0.5" />}
+                      ? <AlertTriangle className="w-3.5 h-3.5 text-warning-ink shrink-0 mt-0.5" aria-hidden="true" />
+                      : <Info className="w-3.5 h-3.5 text-info-ink shrink-0 mt-0.5" aria-hidden="true" />}
                     <div className="min-w-0">
-                      <div className="font-medium text-slate-900">{a.title}</div>
-                      <div className="text-slate-600">{a.detail}</div>
+                      <div className="font-medium text-foreground">{a.title}</div>
+                      <div className="text-muted-foreground">{a.detail}</div>
                     </div>
                   </div>
-                  <button type="button" onClick={() => dismissAlert(a)} className="text-slate-400 hover:text-slate-600 shrink-0">
-                    <X className="w-3 h-3" />
+                  <button type="button" aria-label={`忽略提醒：${a.title}`} onClick={() => dismissAlert(a)} className="flex h-6 w-6 items-center justify-center text-muted-foreground hover:text-foreground shrink-0 rounded hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                    <X className="w-3.5 h-3.5" aria-hidden="true" />
                   </button>
                 </div>
               ))}
             </div>
           )}
 
-          <div className="flex-1 overflow-y-auto p-3 space-y-2.5 bg-slate-50/50">
+          <div
+            ref={scrollAreaRef}
+            onScroll={() => {
+              const el = scrollAreaRef.current
+              if (!el) return
+              pinnedToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48
+            }}
+            className="flex-1 overflow-y-auto p-3 space-y-2.5 bg-background/60"
+          >
             {messages.length === 0 && !busy && (
               <div className="text-center py-6 space-y-2">
-                <p className="text-xs text-slate-500">我会结合你当前打开的页面帮你查证或准备业务单据。</p>
+                <p className="text-xs text-muted-foreground">我会结合你当前打开的页面帮你查证或准备业务单据。</p>
                 <div className="flex flex-wrap justify-center gap-1.5 pt-1">
                   {['看看今天有哪些待办和异常', '查哪些商品急需补货'].map(q => (
                     <button
                       key={q}
                       type="button"
                       onClick={() => void sendMessage(q)}
-                      className="px-2.5 py-1 rounded-full border border-slate-200 bg-white hover:bg-slate-100 text-[11px] text-slate-700"
+                      className="px-2.5 py-1 rounded-full border border-border bg-card hover:bg-accent text-xs text-foreground transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
                       {q}
                     </button>
@@ -543,17 +650,28 @@ export function XiaomanDesktopPet() {
             )}
 
             {messages.map(m => (
-              <div key={m.id} className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+              <div key={m.id} className={`flex items-start gap-1.5 ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}>
                 {m.role === 'user' ? (
-                  <div className="max-w-[85%] rounded-2xl rounded-tr-sm bg-slate-900 text-white px-3 py-1.5 text-xs leading-relaxed">
-                    {m.content}
-                  </div>
+                  <>
+                    <div className="max-w-[80%] rounded-2xl rounded-tr-sm bg-primary px-3 py-1.5 text-[13px] leading-relaxed text-primary-foreground whitespace-pre-wrap break-words shadow-xs">
+                      {m.content}
+                    </div>
+                    <UserAvatar size="xs" rounded="full" className="mt-0.5 ring-1 ring-border" />
+                  </>
                 ) : (
-                  <div className="w-full rounded-xl bg-white border border-slate-200 px-3 py-2 text-xs">
-                    <ToolTracePanel traces={m.traces} />
-                    <MessageText text={m.content} onNavigate={openRoute} />
-                    <AgentBlocks blocks={m.uiBlocks} onNavigate={openRoute} />
-                  </div>
+                  <>
+                    <img
+                      src={xiaomanLogo}
+                      alt=""
+                      aria-hidden="true"
+                      className="mt-0.5 size-6 shrink-0 rounded-full bg-card ring-1 ring-border"
+                    />
+                    <div className="min-w-0 max-w-[86%] rounded-2xl rounded-tl-sm bg-card border border-border px-3 py-2 text-[13px] shadow-xs [&_.xiaoman-markdown_p]:text-[13px] [&_.xiaoman-markdown_li]:text-[13px]">
+                      <ToolTracePanel traces={m.traces} />
+                      <MessageText text={m.content} onNavigate={openRoute} />
+                      <AgentBlocks blocks={m.uiBlocks} onNavigate={openRoute} />
+                    </div>
+                  </>
                 )}
               </div>
             ))}
@@ -572,15 +690,15 @@ export function XiaomanDesktopPet() {
             ))}
 
             {proposals.filter(p => p.status === 'pending_confirm').length >= 2 && (
-              <div className="rounded-lg border border-amber-200 bg-amber-50/90 px-2.5 py-2 flex items-center justify-between gap-2 text-[11px]">
-                <span className="text-amber-900 font-medium">
+              <div className="rounded-lg border border-warning/30 bg-warning/10 px-2.5 py-2 flex items-center justify-between gap-2 text-xs">
+                <span className="text-warning-ink font-medium">
                   共 {proposals.filter(p => p.status === 'pending_confirm').length} 项待确认
                 </span>
                 <button
                   type="button"
                   disabled={busy}
                   onClick={() => void handleBatchApprove()}
-                  className="px-2.5 py-1 rounded bg-slate-900 hover:bg-slate-800 text-white font-medium disabled:opacity-50"
+                  className="px-2.5 py-1 rounded bg-primary hover:opacity-95 text-primary-foreground font-medium disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   一键全部确认
                 </button>
@@ -588,43 +706,61 @@ export function XiaomanDesktopPet() {
             )}
 
             {busy && (
-              <div className="rounded-xl bg-white border border-blue-200 px-3 py-2">
-                <ToolTracePanel traces={streamTraces} stepStatus={stepStatus} defaultOpen />
-                {streamText && <MessageText text={streamText} onNavigate={openRoute} />}
+              <div className="flex items-start justify-start gap-1.5">
+                <img
+                  src={xiaomanLogo}
+                  alt=""
+                  aria-hidden="true"
+                  className="mt-0.5 size-6 shrink-0 rounded-full bg-card ring-1 ring-border"
+                />
+                <div className="min-w-0 flex-1 max-w-[86%] rounded-2xl rounded-tl-sm bg-card border border-primary/35 px-3 py-2 text-[13px] shadow-xs [&_.xiaoman-markdown_p]:text-[13px] [&_.xiaoman-markdown_li]:text-[13px]">
+                  <ToolTracePanel traces={streamTraces} stepStatus={stepStatus} defaultOpen />
+                  {streamText && <MessageText text={streamText} onNavigate={openRoute} />}
+                </div>
               </div>
             )}
 
             {error && (
-              <div className="rounded-lg bg-rose-50 border border-rose-200 px-2.5 py-1.5 text-[11px] text-rose-700">{error}</div>
+              <div role="alert" className="rounded-lg bg-destructive/10 border border-destructive/25 px-2.5 py-1.5 text-xs text-destructive-ink">{error}</div>
             )}
             <div ref={bottomRef} />
           </div>
 
-          <div className="p-2.5 border-t border-slate-200 bg-white flex items-center gap-1.5 shrink-0">
+          <div className="p-2.5 border-t border-border bg-card flex items-center gap-1.5 shrink-0">
             <input
+              ref={inputElRef}
               type="text"
               value={input}
               onChange={e => setInput(e.target.value)}
-              onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); void sendMessage() } }}
+              onKeyDown={e => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                  e.preventDefault()
+                  pinnedToBottomRef.current = true
+                  void sendMessage()
+                }
+              }}
               placeholder="直接说你想查或办的事…"
-              className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs focus:outline-none focus:border-slate-400"
+              aria-label="向小满输入消息"
+              className="flex-1 px-2.5 py-1.5 rounded-lg border border-input bg-background text-foreground placeholder:text-muted-foreground text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             />
             {busy ? (
               <button
                 type="button"
+                aria-label="停止生成"
                 onClick={() => abortRef.current?.abort()}
-                className="p-2 rounded-lg bg-rose-600 text-white"
+                className="p-2 rounded-lg bg-destructive text-destructive-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
-                <Square className="w-3.5 h-3.5 fill-current" />
+                <Square className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
               </button>
             ) : (
               <button
                 type="button"
+                aria-label="发送消息"
                 disabled={!input.trim()}
-                onClick={() => void sendMessage()}
-                className="p-2 rounded-lg bg-slate-900 disabled:bg-slate-200 text-white"
+                onClick={() => { pinnedToBottomRef.current = true; void sendMessage() }}
+                className="p-2 rounded-lg bg-primary text-primary-foreground disabled:bg-muted disabled:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
-                <ArrowUp className="w-3.5 h-3.5" />
+                <ArrowUp className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
             )}
           </div>

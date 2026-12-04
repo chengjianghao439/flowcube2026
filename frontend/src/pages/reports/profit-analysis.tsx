@@ -98,8 +98,8 @@ export default function ProfitAnalysisPage() {
     const note = costBasisNote(row as Parameters<typeof costBasisNote>[0])
     return (
       <div className="space-y-0.5">
-        <div className="text-muted-foreground">{money(Number(v))}</div>
-        <div className={`text-[11px] leading-4 ${note.warn ? 'text-warning-ink' : 'text-muted-foreground'}`}>{note.text}</div>
+        <div className="tabular-nums text-muted-foreground">{money(Number(v))}</div>
+        <div className={`text-xs leading-4 ${note.warn ? 'text-warning-ink' : 'text-muted-foreground'}`}>{note.text}</div>
       </div>
     )
   }
@@ -108,9 +108,9 @@ export default function ProfitAnalysisPage() {
     { key: 'orderNo', title: '销售单号', width: 160, render: v => <span className="text-doc-code">{String(v)}</span> },
     { key: 'customerName', title: '客户' },
     { key: 'warehouseName', title: '仓库', width: 120 },
-    { key: 'totalAmount', title: '销售额', width: 110, align: 'right', render: v => <span className="font-medium">{money(Number(v))}</span> },
+    { key: 'totalAmount', title: '销售额', width: 110, align: 'right', render: v => <span className="font-medium tabular-nums">{money(Number(v))}</span> },
     { key: 'costAmount', title: '成本', width: 150, align: 'right', render: costCell },
-    { key: 'grossProfit', title: '毛利', width: 110, align: 'right', render: v => <span className={`font-semibold ${Number(v) < 0 ? 'text-destructive-ink' : 'text-success-ink'}`}>{money(Number(v))}</span> },
+    { key: 'grossProfit', title: '毛利', width: 110, align: 'right', render: v => <span className={`font-semibold tabular-nums ${Number(v) < 0 ? 'text-destructive-ink' : 'text-success-ink'}`}>{money(Number(v))}</span> },
     { key: 'marginRate', title: '毛利率', width: 100, align: 'right', render: v => <SoftStatusLabel label={`${Number(v).toFixed(1)}%`} tone="draft" /> },
     { key: 'path', title: '操作', width: 120, render: v => canOpen(String(v)) && <Button size="sm" variant="outline" onClick={() => openPath(String(v), '销售单详情')}>打开原单</Button> },
   ]
@@ -118,10 +118,10 @@ export default function ProfitAnalysisPage() {
   const productColumns: TableColumn<ProfitProductRow>[] = [
     { key: 'productId', title: '商品', width: 248, render: (_, row) => <ProductIdentitySummary product={row} /> },
     { key: 'unit', title: '单位', width: 70 },
-    { key: 'totalQty', title: '销售量', width: 90, align: 'right', render: v => <span>{Number(v).toFixed(2)}</span> },
-    { key: 'revenueAmount', title: '销售额', width: 110, align: 'right', render: v => <span>{money(Number(v))}</span> },
+    { key: 'totalQty', title: '销售量', width: 90, align: 'right', render: v => <span className="tabular-nums">{Number(v).toFixed(2)}</span> },
+    { key: 'revenueAmount', title: '销售额', width: 110, align: 'right', render: v => <span className="tabular-nums">{money(Number(v))}</span> },
     { key: 'costAmount', title: '成本', width: 150, align: 'right', render: costCell },
-    { key: 'grossProfit', title: '毛利', width: 110, align: 'right', render: v => <span className={`font-semibold ${Number(v) < 0 ? 'text-destructive-ink' : 'text-success-ink'}`}>{money(Number(v))}</span> },
+    { key: 'grossProfit', title: '毛利', width: 110, align: 'right', render: v => <span className={`font-semibold tabular-nums ${Number(v) < 0 ? 'text-destructive-ink' : 'text-success-ink'}`}>{money(Number(v))}</span> },
     { key: 'marginRate', title: '毛利率', width: 100, align: 'right', render: v => <SoftStatusLabel label={`${Number(v).toFixed(1)}%`} tone="draft" /> },
     { key: 'path', title: '操作', width: 120, render: v => canOpen(String(v)) && <Button size="sm" variant="outline" onClick={() => openPath(String(v), '商品管理')}>查看商品</Button> },
   ]
@@ -130,17 +130,17 @@ export default function ProfitAnalysisPage() {
     { key: 'productId', title: '商品', width: 248, render: (_, row) => <ProductIdentitySummary product={row} /> },
     { key: 'warehouseName', title: '仓库', width: 120 },
     { key: 'unit', title: '单位', width: 70 },
-    { key: 'totalQty', title: '库存数量', width: 100, align: 'right', render: v => <span className="font-medium">{Number(v).toFixed(2)}</span> },
-    { key: 'totalValue', title: '库存金额', width: 120, align: 'right', render: v => <span className="font-semibold">{money(Number(v))}</span> },
+    { key: 'totalQty', title: '库存数量', width: 100, align: 'right', render: v => <span className="font-medium tabular-nums">{Number(v).toFixed(2)}</span> },
+    { key: 'totalValue', title: '库存金额', width: 120, align: 'right', render: v => <span className="font-semibold tabular-nums">{money(Number(v))}</span> },
     { key: 'path', title: '操作', width: 120, render: v => canOpen(String(v)) && <Button size="sm" variant="outline" onClick={() => openPath(String(v), '库存总览')}>查看库存</Button> },
   ]
 
   const slowColumns: TableColumn<ProfitSlowMovingRow>[] = [
     { key: 'productId', title: '商品', width: 248, render: (_, row) => <ProductIdentitySummary product={row} /> },
     { key: 'unit', title: '单位', width: 70 },
-    { key: 'currentQty', title: '库存数量', width: 110, align: 'right' },
-    { key: 'stockValue', title: '库存金额', width: 120, align: 'right', render: v => money(Number(v)) },
-    { key: 'lastOutboundAt', title: '最后出库', width: 160, render: v => v ? formatDisplayDateTime(String(v)) : '无出库记录' },
+    { key: 'currentQty', title: '库存数量', width: 110, align: 'right', render: v => <span className="tabular-nums">{String(v)}</span> },
+    { key: 'stockValue', title: '库存金额', width: 120, align: 'right', render: v => <span className="tabular-nums">{money(Number(v))}</span> },
+    { key: 'lastOutboundAt', title: '最后出库', width: 160, render: v => v ? <span className="tabular-nums">{formatDisplayDateTime(String(v))}</span> : '无出库记录' },
     { key: 'path', title: '操作', width: 120, render: v => canOpen(String(v)) && <Button size="sm" variant="outline" onClick={() => openPath(String(v), '库存总览')}>查看库存</Button> },
   ]
 
@@ -202,6 +202,7 @@ export default function ProfitAnalysisPage() {
             columns={saleColumns}
             data={data?.saleOrders ?? []}
             loading={isLoading}
+            isFetching={isFetching}
             emptyText="暂无销售毛利数据"
             onRowDoubleClick={canOpen('/sale') ? row => openPath(row.path, row.orderNo) : undefined}
           />
@@ -212,6 +213,7 @@ export default function ProfitAnalysisPage() {
             columns={productColumns}
             data={data?.products ?? []}
             loading={isLoading}
+            isFetching={isFetching}
             emptyText="暂无商品毛利数据"
             onRowDoubleClick={canOpen('/products') ? row => openPath(row.path, row.name) : undefined}
           />
@@ -223,13 +225,14 @@ export default function ProfitAnalysisPage() {
             data={stockRows}
             rowKey="rowId"
             loading={isLoading}
+            isFetching={isFetching}
             emptyText="暂无库存金额数据"
             onRowDoubleClick={canOpen('/inventory/overview') ? row => openPath(row.path, row.name) : undefined}
           />
         </KeepAliveSection> },
         { value: 'slow', label: '滞销库存', content: <KeepAliveSection active={!isError || !!data}>
           <p className="mb-3 text-xs leading-5 text-muted-foreground">在授权仓库合并计算：仍有库存，且最近 90 天无出库（含无出库记录）。按金额展示前 30 种商品，上方数量与金额覆盖全部符合条件的商品。</p>
-          <DataTable columns={slowColumns} data={data?.slowMoving ?? []} loading={isLoading} emptyText="暂无符合条件的滞销库存" />
+          <DataTable columns={slowColumns} data={data?.slowMoving ?? []} loading={isLoading} isFetching={isFetching} emptyText="暂无符合条件的滞销库存" />
           {canOpen('/reports/inventory-aging') && <Button className="mt-3" variant="outline" onClick={() => openPath('/reports/inventory-aging', '存放时长与滞销')}>按仓库查看存放时长与效期</Button>}
         </KeepAliveSection> },
       ]} />

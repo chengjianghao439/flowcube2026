@@ -41,7 +41,7 @@ export async function createUserApi(data: CreateUserParams): Promise<{ id: numbe
   return res
 }
 
-interface MyInfo {
+export interface MyInfo {
   id: number
   username: string
   realName: string
@@ -50,13 +50,60 @@ interface MyInfo {
   isActive: boolean
   departmentId: number | null
   departmentName: string | null
-  createdAt: string
+  phone: string
+  email: string
+  jobTitle: string
+  bio: string
+  hasAvatar: boolean
+  avatarUpdatedAt: string | null
+  createdAt: string | null
 }
 
-/** 当前登录用户信息（UserMenu 头像/姓名用，仅需登录态） */
+export interface UpdateMyProfileParams {
+  realName: string
+  phone?: string
+  email?: string
+  jobTitle?: string
+  bio?: string
+}
+
+/** 当前登录用户信息（UserMenu 头像/姓名与个人资料弹窗用，仅需登录态） */
 export async function getMyInfoApi(): Promise<MyInfo | null> {
   const res = await apiClient.get<MyInfo>('/users/me')
   return res ?? null
+}
+
+/** 本人自助更新个人资料（仅限姓名/电话/邮箱/岗位/简介） */
+export async function updateMyProfileApi(data: UpdateMyProfileParams): Promise<MyInfo> {
+  return apiClient.put<MyInfo>('/users/me', data, { skipGlobalError: true })
+}
+
+/** 受鉴权拉取本人头像二进制 Blob（兼容浏览器与 Electron file:// 跨源） */
+export async function getMyAvatarBlobApi(version?: string | null, signal?: AbortSignal): Promise<Blob> {
+  const res = await rawApiClient.get<Blob>('/users/me/avatar', {
+    params: version ? { v: version } : undefined,
+    responseType: 'blob',
+    skipGlobalError: true,
+    ...(signal ? { signal } : {}),
+  })
+  return res.data
+}
+
+/** 上传或更换本人头像（PNG / JPEG / WebP，≤2MB） */
+export async function uploadMyAvatarApi(file: File): Promise<{ hasAvatar: boolean; avatarUpdatedAt: string | null }> {
+  const form = new FormData()
+  form.append('file', file)
+  return apiClient.post<{ hasAvatar: boolean; avatarUpdatedAt: string | null }>('/users/me/avatar', form, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    skipGlobalError: true,
+  })
+}
+
+/** 移除本人头像，恢复首字母默认头像 */
+export async function removeMyAvatarApi(): Promise<{ hasAvatar: boolean; avatarUpdatedAt: null }> {
+  return apiClient.delete<{ hasAvatar: boolean; avatarUpdatedAt: null }>('/users/me/avatar', {
+    skipGlobalError: true,
+  })
 }
 
 interface WarehouseScopeItem {

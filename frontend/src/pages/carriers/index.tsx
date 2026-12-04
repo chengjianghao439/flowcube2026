@@ -74,10 +74,10 @@ export default function CarriersPage() {
     { key: 'type',     title: '类型', width: 80,
       render: v => CARRIER_TYPE_LABELS[v as CarrierType] },
     { key: 'contact',  title: '联系人',
-      render: v => (v as string | null) ?? <span className="text-muted-foreground">—</span> },
+      render: v => (v as string) || <span className="text-muted-foreground">—</span> },
     { key: 'phone',    title: '电话',
-      render: v => (v as string | null) ?? <span className="text-muted-foreground">—</span> },
-    { key: 'waybillEnabled', title: '电子面单', width: 130, render: v => <span className="text-sm text-muted-foreground">{v ? '取号已启用' : '取号未启用'}</span> },
+      render: v => (v as string) || <span className="text-muted-foreground">—</span> },
+    { key: 'waybillEnabled', title: '电子面单', width: 130, render: v => <SoftStatusLabel label={v ? '已启用' : '未启用'} tone={v ? 'success' : 'draft'} /> },
     { key: 'isActive', title: '状态', width: 80,
       render: v => <SoftStatusLabel label={v ? '启用' : '停用'} tone={activeTone(v as boolean)} /> },
   ]
@@ -116,32 +116,32 @@ export default function CarriersPage() {
         </>
       }
       renderForm={(editing, _open, locked) => (
-        <div className="grid grid-cols-2 gap-x-6 gap-y-4 py-2">
-          <h3 className="col-span-2 text-sm font-medium">基本资料</h3>
+        <div className="grid grid-cols-1 gap-x-6 gap-y-4 py-2 sm:grid-cols-2">
+          <h3 className="col-span-full text-sm font-medium">基本资料</h3>
           <div className="space-y-1">
             <Label htmlFor="carrier-name">名称 <span aria-hidden="true" className="text-destructive-ink">*</span></Label>
             <Input required aria-describedby="carrier-name-hint" placeholder="承运商名称" id="carrier-name" value={form.name} onChange={e => set('name', e.target.value)} />
             <p id="carrier-name-hint" className="text-xs text-muted-foreground">填写承运商名称后可{editing ? '保存' : '创建'}。</p>
           </div>
           <div>
-            <Label>类型</Label>
+            <Label htmlFor="carrier-type">类型</Label>
             <Select disabled={locked} value={form.type} onValueChange={v => !locked && set('type', v)}>
-              <SelectTrigger aria-label="承运商类型" className="mt-1"><SelectValue /></SelectTrigger>
+              <SelectTrigger id="carrier-type" aria-label="承运商类型" className="mt-1"><SelectValue /></SelectTrigger>
               <SelectContent>
                 {CARRIER_TYPE_OPTIONS.map(o => <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>)}
               </SelectContent>
             </Select>
           </div>
           <div><Label htmlFor="carrier-contact">联系人</Label><Input className="mt-1" placeholder="可选" id="carrier-contact" value={form.contact} onChange={e => set('contact', e.target.value)} /></div>
-          <div><Label htmlFor="carrier-phone">电话</Label><Input className="mt-1" placeholder="可选" id="carrier-phone" value={form.phone} onChange={e => set('phone', e.target.value)} /></div>
+          <div><Label htmlFor="carrier-phone">电话</Label><Input className="mt-1" inputMode="tel" placeholder="可选" id="carrier-phone" value={form.phone} onChange={e => set('phone', e.target.value)} /></div>
           <div><Label htmlFor="carrier-remark">备注</Label><Input className="mt-1" placeholder="可选" id="carrier-remark" value={form.remark} onChange={e => set('remark', e.target.value)} /></div>
 
           {/* 电子面单对接（文档 06）。密钥走服务端 env，前端只填非敏感对接项。 */}
-          <div className="col-span-2 border-t border-border pt-4 mt-1 space-y-4">
+          <div className="col-span-full border-t border-border pt-4 mt-1 space-y-4">
             <div>
-              <Label>快递公司 / 对接平台</Label>
+              <Label htmlFor="carrier-platform">快递公司 / 对接平台</Label>
               <Select disabled={locked} value={form.platformCode || ''} onValueChange={v => !locked && setForm(f => ({ ...f, platformCode: v, shippingProduct: '', shippingDeliveryType: '' }))}>
-                <SelectTrigger aria-label="快递公司 / 对接平台" className="mt-1"><SelectValue placeholder="选择平台" /></SelectTrigger>
+                <SelectTrigger id="carrier-platform" aria-label="快递公司 / 对接平台" className="mt-1"><SelectValue placeholder="选择平台" /></SelectTrigger>
                 <SelectContent>
                   {WAYBILL_PLATFORM_OPTIONS.map(o => <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>)}
                 </SelectContent>
@@ -160,9 +160,9 @@ export default function CarriersPage() {
               </div>
             ) : <>
             <div className="flex items-center justify-between">
-              <Label>电子面单取号</Label>
+              <Label htmlFor="carrier-waybill">电子面单取号</Label>
               <Select disabled={locked} value={form.waybillEnabled ? '1' : '0'} onValueChange={v => !locked && set('waybillEnabled', v === '1')}>
-                <SelectTrigger aria-label="电子面单取号状态" className="h-9 w-28"><SelectValue /></SelectTrigger>
+                <SelectTrigger id="carrier-waybill" aria-label="电子面单取号状态" className="h-9 w-28"><SelectValue /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="0">未开通</SelectItem>
                   <SelectItem value="1">已开通</SelectItem>
@@ -170,7 +170,7 @@ export default function CarriersPage() {
               </Select>
             </div>
             {form.waybillEnabled && (
-              <div className="grid grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div><Label htmlFor="carrier-platformCarrier">快递公司编码</Label><Input className="mt-1" placeholder="如 SF / YTO / ZTO" id="carrier-platformCarrier" value={form.platformCarrier} onChange={e => set('platformCarrier', e.target.value)} /></div>
                 <div><Label htmlFor="carrier-monthlyAccount">月结账号</Label><Input className="mt-1" placeholder="可选" id="carrier-monthlyAccount" value={form.monthlyAccount} onChange={e => set('monthlyAccount', e.target.value)} /></div>
                 <div><Label htmlFor="carrier-netSiteCode">网点编码</Label><Input className="mt-1" placeholder="可选" id="carrier-netSiteCode" value={form.netSiteCode} onChange={e => set('netSiteCode', e.target.value)} /></div>
@@ -186,9 +186,9 @@ export default function CarriersPage() {
 
           {editing && (
             <div>
-              <Label>状态</Label>
+              <Label htmlFor="carrier-status">状态</Label>
               <Select disabled={locked} value={form.isActive ? '1' : '0'} onValueChange={v => !locked && set('isActive', v === '1')}>
-                <SelectTrigger className="mt-1"><SelectValue /></SelectTrigger>
+                <SelectTrigger id="carrier-status" aria-label="状态" className="mt-1"><SelectValue /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="1">启用</SelectItem>
                   <SelectItem value="0">停用</SelectItem>

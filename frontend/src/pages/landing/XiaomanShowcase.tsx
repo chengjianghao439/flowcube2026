@@ -1,4 +1,4 @@
-import { useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import {
   AlertTriangle,
   ArrowRight,
@@ -266,8 +266,24 @@ export default function XiaomanShowcase({
   onSelectIndex: (index: number) => void
 }) {
   const [simulatedId, setSimulatedId] = useState<string | null>(null);
+  const didMountRef = useRef(false);
   const demo = xiaomanDemos[activeIndex] ?? xiaomanDemos[0];
   const isSimulated = simulatedId === demo.id;
+
+  useEffect(() => {
+    if (!didMountRef.current) {
+      didMountRef.current = true;
+      return;
+    }
+    const tabEl = document.getElementById(`xm-tab-${demo.id}`);
+    const navEl = tabEl?.parentElement;
+    if (!tabEl || !navEl || navEl.scrollWidth <= navEl.clientWidth) return;
+    tabEl.scrollIntoView?.({
+      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
+      inline: "center",
+      block: "nearest",
+    });
+  }, [demo.id]);
 
   function select(index: number) {
     setSimulatedId(null);

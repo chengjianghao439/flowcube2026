@@ -118,7 +118,7 @@ export function TableTextPreview({ title, value, children, previewLines = 2 }: {
     {overflow ? <details className="table-text-preview group/text" onDoubleClick={event => event.stopPropagation()}>
       <summary className="flex cursor-pointer items-start gap-1 rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" title={value}>
         <span ref={textRef} style={{ WebkitLineClamp: previewLines }} className="table-text-value min-w-0 flex-1">{children}</span>
-        <ChevronDown aria-hidden="true" className="mt-1 h-3 w-3 shrink-0 text-muted-foreground transition-transform group-open/text:rotate-180" />
+        <ChevronDown aria-hidden="true" className="mt-1 h-3 w-3 shrink-0 text-muted-foreground transition-transform motion-reduce:transition-none group-open/text:rotate-180" />
         <span className="sr-only">展开或收起{title}</span>
       </summary>
     </details> : <span ref={textRef} style={{ WebkitLineClamp: previewLines }} className="table-text-value block min-w-0">{children}</span>}

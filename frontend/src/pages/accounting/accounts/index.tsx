@@ -7,7 +7,7 @@
  *  - 有下级的科目为汇总科目（不可直接记账）；最多 4 级。
  */
 
-import { useEffect, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import DataTable from '@/components/shared/DataTable'
 import ListSummary from '@/components/shared/ListSummary'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
@@ -60,6 +60,7 @@ interface FormDialogProps {
 }
 
 function AccountFormDialog({ open, mode, parentAcct, editAcct, onClose }: FormDialogProps) {
+  const fieldId = useId()
   const [form, setForm] = useState<FormState>(EMPTY_FORM)
   const { mutate: create, isPending: creating } = useCreateAccount()
   const { mutate: update, isPending: updating } = useUpdateAccount()
@@ -143,21 +144,23 @@ function AccountFormDialog({ open, mode, parentAcct, editAcct, onClose }: FormDi
         </DialogHeader>
         <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col overflow-hidden">
           <div className="fc-form-dialog-body space-y-4">
-            <div className="grid grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div className="space-y-1.5">
-                <Label>科目编码 *</Label>
+                <Label htmlFor={`${fieldId}-code`}>科目编码 *</Label>
                 <Input
+                  id={`${fieldId}-code`}
                   value={form.code}
                   onChange={e => set('code', e.target.value)}
                   placeholder="如 1001 / 660101"
                   disabled={isPending || mode === 'edit'}
                   className="font-mono"
                 />
-                {mode === 'edit' && <p className="text-[11px] text-muted-foreground">编码创建后不可修改</p>}
+                {mode === 'edit' && <p className="text-xs text-muted-foreground">编码创建后不可修改</p>}
               </div>
               <div className="space-y-1.5">
-                <Label>科目名称 *</Label>
+                <Label htmlFor={`${fieldId}-name`}>科目名称 *</Label>
                 <Input
+                  id={`${fieldId}-name`}
                   value={form.name}
                   onChange={e => set('name', e.target.value)}
                   placeholder="如 库存现金"
@@ -165,13 +168,13 @@ function AccountFormDialog({ open, mode, parentAcct, editAcct, onClose }: FormDi
                 />
               </div>
               <div className="space-y-1.5">
-                <Label>科目类别 *</Label>
+                <Label htmlFor={`${fieldId}-category`}>科目类别 *</Label>
                 <Select
                   value={String(form.category)}
                   onValueChange={v => onCategoryChange(Number(v))}
                   disabled={isPending || lockCore}
                 >
-                  <SelectTrigger className="h-9 w-full"><SelectValue /></SelectTrigger>
+                  <SelectTrigger id={`${fieldId}-category`} className="h-9 w-full"><SelectValue /></SelectTrigger>
                   <SelectContent>
                     {CATEGORY_OPTIONS.map(c => (
                       <SelectItem key={c} value={String(c)}>{c} · {ACCOUNT_CATEGORY_LABELS[c]}</SelectItem>
@@ -180,13 +183,13 @@ function AccountFormDialog({ open, mode, parentAcct, editAcct, onClose }: FormDi
                 </Select>
               </div>
               <div className="space-y-1.5">
-                <Label>余额方向 *</Label>
+                <Label htmlFor={`${fieldId}-balanceDir`}>余额方向 *</Label>
                 <Select
                   value={String(form.balanceDir)}
                   onValueChange={v => set('balanceDir', Number(v))}
                   disabled={isPending || lockCore}
                 >
-                  <SelectTrigger className="h-9 w-full"><SelectValue /></SelectTrigger>
+                  <SelectTrigger id={`${fieldId}-balanceDir`} className="h-9 w-full"><SelectValue /></SelectTrigger>
                   <SelectContent>
                     <SelectItem value="1">借</SelectItem>
                     <SelectItem value="2">贷</SelectItem>
@@ -194,32 +197,35 @@ function AccountFormDialog({ open, mode, parentAcct, editAcct, onClose }: FormDi
                 </Select>
               </div>
               <div className="space-y-1.5">
-                <Label>排序</Label>
+                <Label htmlFor={`${fieldId}-sortOrder`}>排序</Label>
                 <Input
+                  id={`${fieldId}-sortOrder`}
                   type="number"
                   value={form.sortOrder}
                   onChange={e => set('sortOrder', Number(e.target.value))}
                   placeholder="数字越小越靠前"
                   disabled={isPending}
+                  className="tabular-nums"
                 />
               </div>
               <div className="flex items-end gap-2 pb-1.5">
                 <input
                   type="checkbox"
-                  id="acct-aux"
+                  id={`${fieldId}-aux`}
                   checked={form.auxType === 1}
                   onChange={e => set('auxType', e.target.checked ? 1 : 0)}
                   disabled={isPending || lockCore}
                   className="accent-primary"
                 />
-                <Label htmlFor="acct-aux" className={cn('cursor-pointer', (isPending || lockCore) && 'opacity-50')}>
+                <Label htmlFor={`${fieldId}-aux`} className={cn('cursor-pointer', (isPending || lockCore) && 'opacity-50')}>
                   往来核算（挂客户/供应商）
                 </Label>
               </div>
             </div>
             <div className="space-y-1.5">
-              <Label>备注</Label>
+              <Label htmlFor={`${fieldId}-remark`}>备注</Label>
               <Input
+                id={`${fieldId}-remark`}
                 value={form.remark}
                 onChange={e => set('remark', e.target.value)}
                 placeholder="选填"
