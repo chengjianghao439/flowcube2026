@@ -23,6 +23,7 @@ import { useXiaomanPetStore } from '@/store/xiaomanPetStore'
 import { buildWorkspaceTabRegistrationFromPath } from '@/router/workspaceRouteMeta'
 import { resolveRouteTitle } from '@/router/routeDefinitions'
 import { getApiClientBaseURL } from '@/api/client'
+import { toast } from '@/lib/toast'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet'
@@ -155,6 +156,7 @@ function WorkspaceInner() {
     colCount: number
     truncated: boolean
   } | null>(null)
+  const [importingTable, setImportingTable] = useState(false)
   const [renamingId, setRenamingId] = useState<string | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
   const [deletingSession, setDeletingSession] = useState<{ id: string; title: string } | null>(null)
@@ -234,18 +236,32 @@ function WorkspaceInner() {
     }
   }
 
-  const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0]
-    e.target.value = ''
-    if (!file) return
+  const importSpreadsheetFile = useCallback(async (file: File) => {
+    setImportingTable(true)
     try {
       const rows = await parseSpreadsheetFile(file)
       const formatted = formatImportedTableBlock(file.name, rows)
       setAttachedTable({ name: file.name, ...formatted })
       setError(null)
+      toast.success(`已导入「${file.name}」（${formatted.rowCount} 行 × ${formatted.colCount} 列）`)
       inputRef.current?.focus()
     } catch (err) {
-      setError(err instanceof Error ? err.message : '表格解析失败，请检查文件格式')
+      const msg = err instanceof Error ? err.message : '表格解析失败，请检查文件格式'
+      setError(msg)
+      toast.error(msg)
+    } finally {
+      setImportingTable(false)
+    }
+  }, [setError])
+
+  const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const inputEl = e.target
+    const file = inputEl.files?.[0]
+    if (!file) return
+    try {
+      await importSpreadsheetFile(file)
+    } finally {
+      inputEl.value = ''
     }
   }
 
@@ -785,7 +801,9 @@ function WorkspaceInner() {
           onStop={stopGeneration}
           onPaste={handlePaste}
           onFileChange={e => void handleFileChange(e)}
+          onFileDrop={file => void importSpreadsheetFile(file)}
           streaming={streaming}
+          importingTable={importingTable}
           lastUserPrompt={lastUserPrompt}
           attachedTable={attachedTable}
           onClearAttachedTable={() => setAttachedTable(null)}

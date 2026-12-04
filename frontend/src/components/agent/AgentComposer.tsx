@@ -1,5 +1,5 @@
-import { useEffect, type ChangeEvent, type ClipboardEvent, type RefObject } from 'react'
-import { ArrowUp, FileSpreadsheet, Square, X } from 'lucide-react'
+import { useEffect, useState, type ChangeEvent, type ClipboardEvent, type DragEvent, type RefObject } from 'react'
+import { ArrowUp, FileSpreadsheet, Loader2, Square, X } from 'lucide-react'
 
 export interface AttachedTableInfo {
   name: string
@@ -15,7 +15,9 @@ interface AgentComposerProps {
   onStop: () => void
   onPaste: (e: ClipboardEvent<HTMLTextAreaElement>) => void
   onFileChange: (e: ChangeEvent<HTMLInputElement>) => void
+  onFileDrop?: (file: File) => void
   streaming: boolean
+  importingTable?: boolean
   lastUserPrompt: string
   attachedTable: AttachedTableInfo | null
   onClearAttachedTable: () => void
@@ -30,13 +32,17 @@ export default function AgentComposer({
   onStop,
   onPaste,
   onFileChange,
+  onFileDrop,
   streaming,
+  importingTable = false,
   lastUserPrompt,
   attachedTable,
   onClearAttachedTable,
   inputRef,
   fileInputRef,
 }: AgentComposerProps) {
+  const [dragActive, setDragActive] = useState(false)
+
   // 随内容自然撑高（最高约 7 行），清空后立即回到紧凑单行高度
   useEffect(() => {
     const el = inputRef.current
@@ -48,18 +54,46 @@ export default function AgentComposer({
     }
   }, [input, inputRef])
 
-  const canSend = Boolean(input.trim() || attachedTable)
+  const canSend = Boolean(input.trim() || attachedTable) && !importingTable
+
+  const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (!onFileDrop || streaming || importingTable) return
+    if (Array.from(e.dataTransfer.types).includes('Files')) {
+      e.preventDefault()
+      setDragActive(true)
+    }
+  }
+
+  const handleDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setDragActive(false)
+    }
+  }
+
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    setDragActive(false)
+    if (!onFileDrop || streaming || importingTable) return
+    const file = e.dataTransfer.files?.[0]
+    if (!file) return
+    e.preventDefault()
+    onFileDrop(file)
+  }
 
   return (
     <div className="px-4 sm:px-8 pb-5 pt-3 bg-gradient-to-t from-background via-background/95 to-transparent shrink-0">
       <div className="max-w-3xl mx-auto">
         <div
+          onDragOver={handleDragOver}
+          onDragLeave={handleDragLeave}
+          onDrop={handleDrop}
           className={[
-            'rounded-2xl border border-border/80 bg-card',
+            'rounded-2xl border bg-card',
+            dragActive
+              ? 'border-dashed border-primary ring-4 ring-primary/15'
+              : 'border-border/80 hover:border-border',
             'shadow-[0_2px_14px_-4px_rgba(15,23,42,0.08),0_1px_2px_rgba(15,23,42,0.04)]',
             'dark:shadow-[0_6px_24px_-6px_rgba(0,0,0,0.5)]',
             'transition-[border-color,box-shadow] duration-150 motion-reduce:transition-none',
-            'hover:border-border',
             'focus-within:border-primary/55 focus-within:shadow-[0_6px_24px_-6px_rgba(37,99,235,0.16),0_0_0_3px_hsl(var(--primary)/0.12)]',
           ].join(' ')}
         >
@@ -110,20 +144,24 @@ export default function AgentComposer({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept=".xlsx,.csv,.tsv,.txt"
+                accept=".xlsx,.csv,.tsv,.txt,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv,text/tab-separated-values,text/plain"
                 className="hidden"
                 onChange={onFileChange}
               />
               <button
                 type="button"
-                disabled={streaming}
+                disabled={streaming || importingTable}
                 onClick={() => fileInputRef.current?.click()}
-                title="导入 Excel (.xlsx) 或 CSV 表格（也可直接从 Excel 复制粘贴）"
+                title="导入 Excel (.xlsx) 或 CSV 表格（也可直接拖入或复制粘贴）"
                 aria-label="导入表格文件"
                 className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted/80 hover:text-foreground disabled:opacity-40 transition-colors motion-reduce:transition-none shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
-                <FileSpreadsheet className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>导入表格</span>
+                {importingTable ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <FileSpreadsheet className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
+                <span>{importingTable ? '正在解析…' : '导入表格'}</span>
               </button>
             </div>
 
