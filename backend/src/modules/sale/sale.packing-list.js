@@ -92,7 +92,29 @@ async function getPackingList(saleOrderId, { taskId = null, scopeWarehouseIds = 
     throw new AppError('销售单不存在', 404, 'SALE_ORDER_NOT_FOUND')
   }
 
-  assertInScope(scopeWarehouseIds, so.warehouse_id, '销售单')
+  const [taskRows] = await pool.query(
+    `SELECT id, task_no, warehouse_id, warehouse_name, status, shipped_at
+     FROM warehouse_tasks
+     WHERE sale_order_id = ? AND deleted_at IS NULL
+     ORDER BY shipped_at ASC, id ASC`,
+    [orderId],
+  )
+
+  // 指定单批 taskId 时，只校验该批次对应仓库权限（支持多仓销售单的分仓仓管打印本仓装箱单）；
+  // 未指定 taskId（整单装箱单）时，维持整单全部仓库范围校验。
+  if (requestedTaskId !== null) {
+    const targetTask = taskRows.find(t => Number(t.id) === requestedTaskId)
+    if (targetTask) {
+      assertInScope(scopeWarehouseIds, targetTask.warehouse_id, '销售单')
+    } else {
+      assertInScope(scopeWarehouseIds, so.warehouse_id, '销售单')
+    }
+  } else {
+    assertInScope(scopeWarehouseIds, so.warehouse_id, '销售单')
+    for (const t of taskRows) {
+      assertInScope(scopeWarehouseIds, t.warehouse_id, '销售单')
+    }
+  }
 
   // 读取全部销售单明细：既用于整单仓库范围校验，也用于计算「未发货明细」
   const [orderItemRows] = await pool.query(
@@ -104,24 +126,17 @@ async function getPackingList(saleOrderId, { taskId = null, scopeWarehouseIds = 
      ORDER BY id ASC`,
     [so.warehouse_id, orderId],
   )
-  for (const row of orderItemRows) {
-    assertInScope(scopeWarehouseIds, row.warehouse_id, '销售单')
+  if (requestedTaskId === null) {
+    for (const row of orderItemRows) {
+      assertInScope(scopeWarehouseIds, row.warehouse_id, '销售单')
+    }
   }
 
-  const [taskRows] = await pool.query(
-    `SELECT id, task_no, warehouse_id, warehouse_name, status, shipped_at
-     FROM warehouse_tasks
-     WHERE sale_order_id = ? AND deleted_at IS NULL
-     ORDER BY shipped_at ASC, id ASC`,
-    [orderId],
-  )
-  for (const t of taskRows) {
-    assertInScope(scopeWarehouseIds, t.warehouse_id, '销售单')
-  }
-
-  const shippedTaskRows = taskRows.filter(t => Number(t.status) === WT_STATUS.SHIPPED)
+  // 待出库（已完成封箱，status=6）与已出库（status=7）均支持打印发货清单/装箱单，
+  // 便于封箱后、交接物流前随箱放入纸质装箱单；未完成打包（status<=5）仍拒绝。
+  const shippedTaskRows = taskRows.filter(t => [WT_STATUS.SHIPPING, WT_STATUS.SHIPPED].includes(Number(t.status)))
   if (!shippedTaskRows.length) {
-    throw new AppError('订单尚未出库，暂无法生成发货清单', 409, 'SALE_PACKING_LIST_NOT_SHIPPED')
+    throw new AppError('订单尚未完成打包出库，暂无法生成发货清单', 409, 'SALE_PACKING_LIST_NOT_SHIPPED')
   }
 
   const allShippedTaskIds = shippedTaskRows.map(t => Number(t.id))
@@ -190,7 +205,7 @@ async function getPackingList(saleOrderId, { taskId = null, scopeWarehouseIds = 
 
   const [waybillRows] = await pool.query(
     `SELECT id, warehouse_task_id, package_id, package_barcode,
-            carrier_name, tracking_no, tracking_numbers, status
+            carrier_name, tracking_no, tracking_numbers, shipment_json, status
      FROM logistics_waybills
      WHERE sale_order_id = ? AND warehouse_task_id IN (?) AND status != ?
      ORDER BY id ASC`,
@@ -203,7 +218,7 @@ async function getPackingList(saleOrderId, { taskId = null, scopeWarehouseIds = 
   )
   const settingMap = Object.fromEntries(settingRows.map(r => [r.key_name, (r.value || '').trim()]))
 
-  // 按箱索引运单信息（优先匹配 package_id，缺省回退同任务级运单）
+  // 按箱索引运单信息（优先匹配 package_id；直连整批母子单 package_id=NULL 时按 shipment_json.packages 映射，缺省回退同任务级运单）
   const waybillsByPkgId = new Map()
   const waybillsByTaskId = new Map()
   const orderCarrierCandidates = [so.carrier_name, so.carrier]
@@ -218,6 +233,17 @@ async function getPackingList(saleOrderId, { taskId = null, scopeWarehouseIds = 
       const list = waybillsByPkgId.get(pid) || []
       list.push(wbInfo)
       waybillsByPkgId.set(pid, list)
+    } else if (wb.shipment_json) {
+      const parsedShipment = safeJsonParse(wb.shipment_json, {})
+      const batchPkgs = Array.isArray(parsedShipment?.packages) ? parsedShipment.packages : []
+      batchPkgs.forEach((bp, idx) => {
+        const pid = Number(bp?.id)
+        if (!Number.isFinite(pid) || pid <= 0) return
+        const mappedTracks = tracks.length === batchPkgs.length && tracks[idx] ? [tracks[idx]] : tracks
+        const list = waybillsByPkgId.get(pid) || []
+        list.push({ carrierName: wb.carrier_name || null, trackingNos: mappedTracks })
+        waybillsByPkgId.set(pid, list)
+      })
     }
     if (wb.warehouse_task_id != null) {
       const tid = Number(wb.warehouse_task_id)
@@ -280,7 +306,9 @@ async function getPackingList(saleOrderId, { taskId = null, scopeWarehouseIds = 
       so.carrier_name,
       so.carrier,
     ])[0] || null
-    const boxTrackingNos = uniqueStrings(pkgWbs.flatMap(w => w.trackingNos))
+    const boxTrackingNos = uniqueStrings(
+      (pkgWbs.length ? pkgWbs : fallbackTaskWbs).flatMap(w => w.trackingNos),
+    )
 
     for (const item of mergedItems) {
       let agg = skuSummaryMap.get(item.productId)

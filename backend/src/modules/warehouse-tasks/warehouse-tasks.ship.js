@@ -29,7 +29,7 @@ const { peekPurchaseReturn, lockPurchaseReturn } = require('../returns/returns.p
  * 其它订单已用额度 + 本单折后未收敞口 > 限额时拦截（只有有效已批准申请可例外）。
  * 抽成独立函数便于单测。
  */
-async function assertCreditWithinLimit(conn, customerId, thisOrderAmount, operator, excludeSaleOrderId = null) {
+async function assertCreditWithinLimit(conn, customerId, thisOrderAmount, operator, excludeSaleOrderId = null, { hideCreditAmounts = false } = {}) {
   const [[cust]] = await conn.query(
     'SELECT id, credit_limit FROM sale_customers WHERE id = ? FOR UPDATE',
     [customerId],
@@ -51,6 +51,13 @@ async function assertCreditWithinLimit(conn, customerId, thisOrderAmount, operat
     const [[order]] = excludeSaleOrderId == null ? [[]] : await conn.query('SELECT * FROM sale_orders WHERE id=? FOR SHARE', [Number(excludeSaleOrderId)])
     const allowOverride = order && await creditOverrideSvc.hasApprovedOverride(excludeSaleOrderId, { conn, order, customerId, creditLimit: limit, thisAmount: getNetOrderAmount(order.total_amount, order.discount_amount), overAmount: overBy, explainInvalid: true })
     if (!allowOverride) {
+      if (hideCreditAmounts) {
+        throw new AppError(
+          '客户信用额度不足，无法出库。请联系销售或财务先收款或申请超额审批后重试',
+          409,
+          'CREDIT_LIMIT_EXCEEDED',
+        )
+      }
       throw new AppError(
         `客户信用额度不足，无法出库（已用 ${used} + 本单 ${thisOrder} > 限额 ${limit}，超出 ${overBy}）。请先收款或申请超额审批后重试`,
         409,
@@ -65,7 +72,7 @@ async function assertCreditWithinLimit(conn, customerId, thisOrderAmount, operat
  * 调用方持有事务。仓库扣库存和更新任务，销售与退货命令回写各自单据。
  * 仓库出库回执最后写入，仍由公开 ship 入口提交。
  */
-async function shipWithinTransaction(conn, id, operator, saleData, { requestKey, scopeWarehouseIds = null, pdaWarehouseId = null, taskIdentity, purchaseReturnIdentity } = {}) {
+async function shipWithinTransaction(conn, id, operator, saleData, { requestKey, scopeWarehouseIds = null, pdaWarehouseId = null, hideCreditAmounts = false, taskIdentity, purchaseReturnIdentity } = {}) {
   const saleOrderId = saleData?.saleOrderId ?? null
   let { warehouseId, items, totalAmount } = saleData || {}
   // The wrapper's early identity check is repeated for direct internal callers;
@@ -224,6 +231,7 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
       getNetOrderAmount(saleRow.total_amount, saleRow.discount_amount),
       operator,
       saleRow.id,
+      { hideCreditAmounts },
     )
   }
 
@@ -334,7 +342,7 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
   return payload
 }
 
-async function ship(id, operator, saleData, { requestKey, scopeWarehouseIds = null, pdaWarehouseId = null } = {}) {
+async function ship(id, operator, saleData, { requestKey, scopeWarehouseIds = null, pdaWarehouseId = null, hideCreditAmounts = false } = {}) {
   const conn = await pool.getConnection()
   try {
     // begin前仅定位身份并早核范围；事务内WT锁前不能普通peek建立旧RR快照。
@@ -351,7 +359,7 @@ async function ship(id, operator, saleData, { requestKey, scopeWarehouseIds = nu
       throw new AppError('出库预检与任务销售来源不一致，请刷新后核对', 409, 'SALE_SHIP_SOURCE_CHANGED')
     }
     await conn.beginTransaction()
-    const payload = await shipWithinTransaction(conn, id, operator, purchaseReturnIdentity ? null : saleData, { requestKey, scopeWarehouseIds, pdaWarehouseId, taskIdentity, purchaseReturnIdentity })
+    const payload = await shipWithinTransaction(conn, id, operator, purchaseReturnIdentity ? null : saleData, { requestKey, scopeWarehouseIds, pdaWarehouseId, hideCreditAmounts, taskIdentity, purchaseReturnIdentity })
     await commitFulfillment(conn, 'warehouse', id)
     return payload
   } catch (e) { await conn.rollback(); throw e }

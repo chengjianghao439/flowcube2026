@@ -42,6 +42,7 @@ function warehouseCancelFixture(saleOrderId = 7) {
         calls.push('cancel task')
         return [{ affectedRows: 1 }]
       }
+      if (sql.includes('UPDATE logistics_waybills')) return [{ affectedRows: 0 }]
       assert.fail(sql)
     },
   }

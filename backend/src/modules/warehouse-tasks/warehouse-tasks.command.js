@@ -336,6 +336,12 @@ async function cancelTask(id, options, saleCancellation) {
         `UPDATE packages SET status = 3 WHERE warehouse_task_id = ? AND status = 1`,
         [id],
       )
+      // 同步作废该任务下尚未提交快递平台的物流运单，避免取消挂起期间 worker 仍自动取号
+      await conn.query(
+        `UPDATE logistics_waybills SET status = 5, error_message = '仓库任务取消挂起'
+         WHERE warehouse_task_id = ? AND status IN (1, 4) AND direct_request IS NULL`,
+        [id],
+      )
       const [sealedPackages] = await conn.query(
         `SELECT id, barcode FROM packages WHERE warehouse_task_id = ? AND status = 2`,
         [id],
@@ -397,6 +403,12 @@ async function cancelTask(id, options, saleCancellation) {
         [id],
       )
     }
+    // 同步作废该任务下尚未提交快递平台的物流运单
+    await conn.query(
+      `UPDATE logistics_waybills SET status = 5, error_message = '仓库任务已取消'
+       WHERE warehouse_task_id = ? AND status IN (1, 4) AND direct_request IS NULL`,
+      [id],
+    )
 
     try {
       await recordEvent(conn, {

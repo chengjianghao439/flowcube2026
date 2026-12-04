@@ -89,9 +89,9 @@ async function listWaybills({ page = 1, pageSize = 20, keyword = '', status = nu
   const where = ['1=1']
   const params = []
   if (keyword) {
-    where.push('(w.waybill_no LIKE ? OR w.tracking_no LIKE ? OR w.carrier_name LIKE ? OR so.order_no LIKE ? OR w.receiver_name LIKE ?)')
+    where.push("(w.waybill_no LIKE ? OR w.tracking_no LIKE ? OR JSON_SEARCH(w.tracking_numbers, 'one', ?) IS NOT NULL OR w.carrier_name LIKE ? OR so.order_no LIKE ? OR w.receiver_name LIKE ?)")
     const like = `%${keyword}%`
-    params.push(like, like, like, like, like)
+    params.push(like, like, like, like, like, like)
   }
   if (status != null && status !== '') {
     where.push('w.status = ?')
@@ -262,7 +262,7 @@ async function retryFetch(id, { warehouseIds = null } = {}) {
 }
 
 // ─── 作废运单 ─────────────────────────────────────────────────────────────────
-async function voidWaybill(id, { reason = null } = {}, { warehouseIds = null } = {}) {
+async function voidWaybill(id, { reason = null, confirmExternalCancel = false } = {}, { warehouseIds = null } = {}) {
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
@@ -271,13 +271,30 @@ async function voidWaybill(id, { reason = null } = {}, { warehouseIds = null } =
     assertInScope(warehouseIds, row.warehouse_id, '运单')
     if (Number(row.status) === WB_STATUS.VOID) throw new AppError('运单已作废', 409)
     if (Number(row.status) === WB_STATUS.FETCHING) throw new AppError('取号进行中，请稍后再作废', 409)
-    if (isDirect(row.platform_code) && (row.direct_request || [3, 6].includes(Number(row.status)))) {
+    const isSubmittedDirect = isDirect(row.platform_code) && (row.direct_request || [3, 6].includes(Number(row.status)))
+    if (isSubmittedDirect && !confirmExternalCancel) {
       throw new AppError('该运单已向快递平台提交，请通过快递官方处理取消；本地作废不能取消真实快递订单', 409)
     }
-    await conn.query(
-      `UPDATE logistics_waybills SET status = ?, error_message = ? WHERE id = ? AND status <> ?`,
-      [WB_STATUS.VOID, reason ? `已作废：${reason}` : '已作废', id, WB_STATUS.VOID],
-    )
+    const trimmedReason = String(reason || '').trim()
+    if (isSubmittedDirect && trimmedReason.length < 2) {
+      throw new AppError('确认已在快递平台外部取消并作废时，必须填写不少于 2 字的原因说明', 400)
+    }
+    if (isSubmittedDirect) {
+      // 人工确认已在顺丰/德邦官方取消后，释放 direct_batch_key 唯一键以便改箱重新打包下单，同时保留原审计记录
+      await conn.query(
+        `UPDATE logistics_waybills
+         SET status = ?,
+             direct_batch_key = CASE WHEN direct_batch_key IS NOT NULL THEN CONCAT(LEFT(direct_batch_key, 60), ':void:', id) ELSE NULL END,
+             error_message = ?
+         WHERE id = ? AND status <> ?`,
+        [WB_STATUS.VOID, `已确认外部取消并作废：${trimmedReason}`, id, WB_STATUS.VOID],
+      )
+    } else {
+      await conn.query(
+        `UPDATE logistics_waybills SET status = ?, error_message = ? WHERE id = ? AND status <> ?`,
+        [WB_STATUS.VOID, trimmedReason ? `已作废：${trimmedReason}` : '已作废', id, WB_STATUS.VOID],
+      )
+    }
     await conn.commit()
   } catch (e) {
     await conn.rollback()

@@ -245,7 +245,7 @@ async function findById(id, scopeWarehouseIds = null, { refreshProgress = true }
         pr.code AS printer_code,
         pr.name AS printer_name
      FROM picking_wave_tasks pwt
-     INNER JOIN packages p ON p.warehouse_task_id = pwt.task_id
+     INNER JOIN packages p ON p.warehouse_task_id = pwt.task_id AND p.status <> 3
      LEFT JOIN (
        SELECT j1.*
        FROM print_jobs j1
@@ -570,11 +570,9 @@ async function cancel(id, scopeWarehouseIds = null) {
     if (progressed) {
       throw new AppError(`任务 ${progressed.task_no} 已进入复核/打包/出库阶段，无法取消批次`, 409, 'PICKING_WAVE_MEMBER_PROGRESSED')
     }
-    for (const t of waveTasks) {
-      if (WT_STATUS_ACTIVE.includes(Number(t.status))) {
-        await cancelWarehouseTask(Number(t.id), { conn })
-      }
-    }
+    // 取消批次只解散批次编组（picking_waves.status → 5），不取消成员销售出库任务：
+    // 销售出库任务的取消由销售订单统一驱动（直接调 cancelWarehouseTask 会恒抛 409 SALE_ORDER_CANCEL_REQUIRED）。
+    // 解散后成员任务保留原备货/分拣状态，可单独继续执行或重新编入新批次（create 只校验 pw.status <> 5）。
     await casWaveStatus(conn, {
       id,
       fromStatus: currentStatus,

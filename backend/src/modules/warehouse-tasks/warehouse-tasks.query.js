@@ -55,7 +55,7 @@ async function findById(id, scopeWarehouseIds = null) {
   const [packageRows] = await pool.query(
     `SELECT id, status
      FROM packages
-     WHERE warehouse_task_id = ?
+     WHERE warehouse_task_id = ? AND status <> 3
      ORDER BY created_at ASC`,
     [id],
   )
@@ -63,12 +63,12 @@ async function findById(id, scopeWarehouseIds = null) {
     `SELECT COALESCE(SUM(pi.qty), 0) AS total_items
      FROM package_items pi
      INNER JOIN packages p ON p.id = pi.package_id
-     WHERE p.warehouse_task_id = ?`,
+     WHERE p.warehouse_task_id = ? AND p.status <> 3`,
     [id],
   )
   task.packageSummary = {
     totalPackages: packageRows.length,
-    openPackages: packageRows.filter(row => Number(row.status) !== 2).length,
+    openPackages: packageRows.filter(row => Number(row.status) === 1).length,
     donePackages: packageRows.filter(row => Number(row.status) === 2).length,
     totalItems: Number(packageItemAgg?.[0]?.total_items || 0),
   }
@@ -95,7 +95,7 @@ async function findById(id, scopeWarehouseIds = null) {
            ) latest ON latest.max_id = j1.id
          ) j ON j.ref_id = p.id AND j.ref_type = 'package'
          LEFT JOIN printers pr ON pr.id = j.printer_id
-         WHERE p.warehouse_task_id = ?`,
+         WHERE p.warehouse_task_id = ? AND p.status <> 3`,
         [packageIds, id],
       )
     : [[]]
@@ -127,7 +127,7 @@ async function findMyTasks(scopeWarehouseIds = null) {
     FROM warehouse_tasks wt
     LEFT JOIN warehouse_task_items wti ON wti.task_id = wt.id
     WHERE wt.status IN (${WT_STATUS_PICK_POOL.join(',')}) AND wt.deleted_at IS NULL
-      AND wt.cancel_requested_at IS NULL${scopeSql}
+      AND wt.cancel_requested_at IS NULL AND wt.adjustment_requested_at IS NULL${scopeSql}
     GROUP BY wt.id
     ORDER BY wt.priority ASC, wt.created_at DESC
     LIMIT 50
@@ -242,7 +242,8 @@ async function findMyTaskSkuSummary(scopeWarehouseIds = null) {
     INNER JOIN warehouse_task_items wti ON wti.task_id = wt.id
     WHERE wt.status IN (${WT_STATUS_PICK_POOL.join(',')})
       AND wt.deleted_at IS NULL
-      AND wt.cancel_requested_at IS NULL${scopeSql}
+      AND wt.cancel_requested_at IS NULL
+      AND wt.adjustment_requested_at IS NULL${scopeSql}
     GROUP BY wti.product_id, wti.product_code, wti.product_name, wti.unit, wti.article_number, wti.spec, wti.color
     ORDER BY
       CASE WHEN COALESCE(SUM(wti.picked_qty),0) >= COALESCE(SUM(wti.required_qty),0) THEN 1 ELSE 0 END ASC,
@@ -271,7 +272,7 @@ async function findMyTaskSkuSummary(scopeWarehouseIds = null) {
     FROM warehouse_tasks wt
     WHERE wt.id IN (?) AND wt.deleted_at IS NULL
       AND wt.status IN (${WT_STATUS_PICK_POOL.join(',')})
-      AND wt.cancel_requested_at IS NULL${scopeSql}
+      AND wt.cancel_requested_at IS NULL AND wt.adjustment_requested_at IS NULL${scopeSql}
   `, [taskIds, ...params])
   const optionsById = new Map(taskRows.map((task) => [Number(task.id), {
     id: Number(task.id),
@@ -334,7 +335,11 @@ async function getTaskStats(scopeWarehouseIds = null, warehouseId = null) {
   return counts
 }
 
-async function findEvents(taskId, scopeWarehouseIds = null) {
+async function findEvents(taskId, scopeWarehouseIds = null, { canViewAmounts = true } = {}) {
+  // 越权读防护：必须先查任务（含已软删）并校验仓库归属，防止软删任务绕过 scope 读取事件历史
+  const [[taskRow]] = await pool.query('SELECT warehouse_id FROM warehouse_tasks WHERE id=?', [taskId])
+  if (!taskRow) throw new AppError('仓库任务不存在', 404)
+  assertInScope(scopeWarehouseIds, taskRow.warehouse_id, '仓库任务')
   const [events] = await pool.query(
     `SELECT id, event_type, from_status, to_status, operator_name, detail, created_at
      FROM warehouse_task_events
@@ -342,11 +347,19 @@ async function findEvents(taskId, scopeWarehouseIds = null) {
      ORDER BY created_at ASC`,
     [taskId],
   )
-  // 越权读防护（2026-08-30 审计）：限仓用户只能看自己仓库任务的事件。
-  // 先查任务归属再 assertInScope；事件本身无 warehouse_id 列，须回查 task。
-  const [[taskRow]] = await pool.query('SELECT warehouse_id FROM warehouse_tasks WHERE id=? AND deleted_at IS NULL', [taskId])
-  if (taskRow) assertInScope(scopeWarehouseIds, taskRow.warehouse_id, '仓库任务')
-  return events
+  if (canViewAmounts) return events
+  return events.map(ev => {
+    if (!ev.detail) return ev
+    try {
+      const parsed = typeof ev.detail === 'string' ? JSON.parse(ev.detail) : { ...ev.detail }
+      if (parsed && typeof parsed === 'object' && 'totalAmount' in parsed) {
+        const sanitized = { ...parsed }
+        delete sanitized.totalAmount
+        return { ...ev, detail: typeof ev.detail === 'string' ? JSON.stringify(sanitized) : sanitized }
+      }
+    } catch { /* ignore non-JSON detail */ }
+    return ev
+  })
 }
 
 async function getDebugSnapshot(taskId, scopeWarehouseIds = null) {
@@ -408,10 +421,10 @@ async function getDebugSnapshot(taskId, scopeWarehouseIds = null) {
     [taskId],
   ), [[]])
   const [scanLogs] = await optionalTaskDetailQuery('detail.scanLogs', pool.query(
-    `SELECT id, barcode, action, result, operator_name, created_at
+    `SELECT id, barcode, scan_mode, scan_purpose, qty, operator_name, scanned_at
      FROM scan_logs
      WHERE task_id=?
-     ORDER BY created_at DESC LIMIT 10`,
+     ORDER BY scanned_at DESC LIMIT 10`,
     [taskId],
   ), [[]])
 
@@ -485,7 +498,7 @@ async function getDebugSnapshot(taskId, scopeWarehouseIds = null) {
         id: p.id,
         barcode: p.barcode,
         status: p.status,
-        statusName: p.status === 2 ? '已完成' : '打包中',
+        statusName: p.status === 3 ? '已作废' : p.status === 2 ? '已完成' : '打包中',
         itemTypes: Number(p.item_types ?? 0),
         totalQty: Number(p.total_qty ?? 0),
       })),

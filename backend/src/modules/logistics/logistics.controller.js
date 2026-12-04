@@ -44,7 +44,20 @@ const retry = async (req, res, next) => {
   try { return successResponse(res, await svc.retryFetch(parseWaybillId(req.params.id), { warehouseIds: scope(req) }), '已提交处理；已发送的平台订单仅查询原单') } catch (e) { next(e) }
 }
 const voidOne = async (req, res, next) => {
-  try { return successResponse(res, await svc.voidWaybill(parseWaybillId(req.params.id), { reason: req.body?.reason || null }, { warehouseIds: scope(req) }), '运单已作废') } catch (e) { next(e) }
+  try {
+    return successResponse(
+      res,
+      await svc.voidWaybill(
+        parseWaybillId(req.params.id),
+        {
+          reason: req.body?.reason || null,
+          confirmExternalCancel: Boolean(req.body?.confirmExternalCancel),
+        },
+        { warehouseIds: scope(req) },
+      ),
+      '运单已作废',
+    )
+  } catch (e) { next(e) }
 }
 
 // ─── 运费对账 ─────────────────────────────────────────────────────────────────

@@ -21,6 +21,7 @@ const shipmentSchema = z.object({
 }).strict() // 不接受客户端件数、箱子集合或重量
 const voidSchema = z.object({
   reason: z.string().max(200).optional().or(z.literal('')),
+  confirmExternalCancel: z.boolean().optional(),
 })
 const billSchema = z.object({
   carrierId: z.number().int().positive(),

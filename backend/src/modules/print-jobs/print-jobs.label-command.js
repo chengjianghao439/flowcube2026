@@ -789,11 +789,20 @@ async function reprintOutboundBarcode(recordId, { createdBy, conn, requestId }) 
 async function reprintLogisticsBarcode(recordId, { createdBy, conn, requestId }) {
   const job = await findByIdWithExecutor(conn, recordId)
   if (job.jobType !== 'waybill' && job.refType !== 'waybill') throw new AppError('该记录不是物流条码打印任务', 400, 'PRINT_BARCODE_CATEGORY_INVALID')
+  let printerId = job.printerId
+  let dispatchReason = 'manual_reprint'
+  if (!printerId) {
+    const resolved = await resolvePrinterForJob({ conn, jobType: 'waybill', warehouseId: job.warehouseId }).catch(() => null)
+    if (resolved?.printerId) {
+      printerId = resolved.printerId
+      dispatchReason = resolved.dispatchReason || 'manual_reprint'
+    }
+  }
   return createWithinTransaction(conn, {
-    printerId: job.printerId, warehouseId: job.warehouseId, jobType: 'waybill', title: job.title,
+    printerId, warehouseId: job.warehouseId, jobType: 'waybill', title: job.title,
     contentType: job.contentType, content: job.content, copies: job.copies || 1, createdBy,
     requestPurpose: 'reprint', sourcePrintJobId: job.id,
-    dispatchReason: 'manual_reprint', refType: 'waybill', refId: job.refId, refCode: job.refCode,
+    dispatchReason, refType: 'waybill', refId: job.refId, refCode: job.refCode,
     jobUniqueKey: `manual_reprint:${requestId}:${recordId}`,
   })
 }
