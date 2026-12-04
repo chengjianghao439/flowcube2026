@@ -163,9 +163,9 @@ export function createDomainWriteTools() {
 
         const habitRes = await client.post('/api/assistant/order-check', {
           orderType: 'sale',
-          customerId: Number(args.customerId),
+          partyId: Number(args.customerId),
           warehouseId: args.warehouseId ? Number(args.warehouseId) : undefined,
-          carrierName: args.carrierName || undefined,
+          carrier: args.carrierName || undefined,
           items: resolvedLines.map(l => ({ productId: l.productId, qty: l.qty, unitPrice: l.unitPrice })),
         }).catch(() => ({ alerts: [] }));
 
@@ -256,7 +256,7 @@ export function createDomainWriteTools() {
           payload,
           preview,
           exportModel,
-          warehouseIdsSnapshot: collectWarehouseIds(args.warehouseId, warehouseIds),
+          warehouseIdsSnapshot: collectWarehouseIds(defaultWhId, args.warehouseId, warehouseIds),
           preflightHash: computePreflightHash({
             customerId: payload.customerId,
             warehouseId: payload.warehouseId ?? null,
@@ -575,33 +575,40 @@ export function createDomainWriteTools() {
       async preflight(client, args) {
         const order = await client.get(`/api/sale/${Number(args.saleOrderId)}`);
         if (!Array.isArray(args.items) || !args.items.length) throw Object.assign(new Error('改单至少保留一行商品明细'), { status: 400 });
+        if (order?.commercialModel === 'kit-v1') {
+          throw Object.assign(new Error('成套销售单暂不支持通过本工具直接改单，请在销售单详情页操作'), { status: 400, code: 'KIT_SALE_ADJUST_UNSUPPORTED' });
+        }
+        if (![2, 3, 6].includes(Number(order?.status))) {
+          throw Object.assign(new Error('仅已占库、部分占库或执行中的销售单允许执行改单'), { status: 400, code: 'SALE_ADJUST_STATUS_INVALID' });
+        }
         let totalCents = 0;
-        const rows = args.items.map(i => {
-          assertCleanResult(validateQty(i.quantity, { allowDecimal: true, label: `商品#${i.productId} 数量` }));
+        const resolvedItems = await Promise.all(args.items.map(async i => {
+          const p = await client.get(`/api/products/${Number(i.productId)}`).catch(() => null);
+          const orig = (order.items || []).find(oi => Number(oi.productId) === Number(i.productId));
+          const allowDecimal = Boolean(p?.allowDecimalQty ?? orig?.allowDecimalQty ?? false);
+          assertCleanResult(validateQty(i.quantity, { allowDecimal, label: `${p?.name || orig?.productName || `商品#${i.productId}`} 数量` }));
           const c = amountCents(i.unitPrice, i.quantity);
           totalCents += c;
-          return { ...i, lineAmountYuan: formatYuan(c) };
-        });
+          return {
+            productId: Number(i.productId),
+            productCode: p?.code || orig?.productCode || `P${i.productId}`,
+            productName: p?.name || orig?.productName || `商品#${i.productId}`,
+            unit: p?.unit || orig?.unit || '个',
+            quantity: Number(i.quantity),
+            unitPrice: Number(i.unitPrice),
+            lineAmountYuan: formatYuan(c),
+            ...(i.warehouseId ? { warehouseId: Number(i.warehouseId) } : {}),
+            ...(i.remark ? { remark: i.remark } : {}),
+          };
+        }));
         const payload = {
           customerId: Number(order.customerId),
           customerName: order.customerName || `客户#${order.customerId}`,
           warehouseId: Number(order.warehouseId),
           warehouseName: order.warehouseName || `仓库#${order.warehouseId}`,
           remark: args.remark ?? order.remark ?? undefined,
-          items: await Promise.all(args.items.map(async i => {
-            const p = await client.get(`/api/products/${Number(i.productId)}`).catch(() => null);
-            const orig = (order.items || []).find(oi => Number(oi.productId) === Number(i.productId));
-            return {
-              productId: Number(i.productId),
-              productCode: p?.code || orig?.productCode || `P${i.productId}`,
-              productName: p?.name || orig?.productName || `商品#${i.productId}`,
-              unit: p?.unit || orig?.unit || '个',
-              quantity: Number(i.quantity),
-              unitPrice: Number(i.unitPrice),
-              ...(i.warehouseId ? { warehouseId: Number(i.warehouseId) } : {}),
-              ...(i.remark ? { remark: i.remark } : {}),
-            };
-          })),
+          ...(order.editFingerprint ? { expectedEditFingerprint: order.editFingerprint } : {}),
+          items: resolvedItems.map(({ lineAmountYuan: _omit, ...rest }) => rest),
         };
         return {
           payload,
@@ -615,17 +622,23 @@ export function createDomainWriteTools() {
             ],
             table: {
               columns: [
-                { key: 'productId', label: '商品ID' },
+                { key: 'productName', label: '商品名称' },
                 { key: 'quantity', label: '数量', align: 'right' },
                 { key: 'unitPrice', label: '单价(元)', align: 'right' },
                 { key: 'lineAmountYuan', label: '小计(元)', align: 'right' },
               ],
-              rows,
+              rows: resolvedItems,
             },
             alerts: [{ severity: 'info', title: '单头只读约束', detail: '改单仅修改商品明细与订单金额，客户、发货仓库与收货信息保持原值不变。' }],
           },
           warehouseIdsSnapshot: collectWarehouseIds(order.warehouseId, args.items.map(i => i.warehouseId)),
-          preflightHash: computePreflightHash({ saleOrderId: order.id, status: order.status, totalCents, items: payload.items }),
+          preflightHash: computePreflightHash({
+            saleOrderId: order.id,
+            status: order.status,
+            editFingerprint: order.editFingerprint || null,
+            totalCents,
+            items: payload.items,
+          }),
         };
       },
       async execute(client, args, requestKey, preflightData) {
@@ -739,7 +752,7 @@ export function createDomainWriteTools() {
 
         const habitRes = await client.post('/api/assistant/order-check', {
           orderType: 'purchase',
-          supplierId: Number(args.supplierId),
+          partyId: Number(args.supplierId),
           warehouseId: Number(args.warehouseId),
           items: resolvedLines.map(l => ({ productId: l.productId, qty: l.qty, unitPrice: l.unitPrice })),
         }).catch(() => ({ alerts: [] }));
@@ -1041,7 +1054,10 @@ export function createDomainWriteTools() {
         required: ['refundOrderId'],
       },
       async preflight(client, args) {
-        const refund = await client.get(`/api/refunds/${Number(args.refundOrderId)}`);
+        const refund = await client.get(`/api/refunds/${Number(args.refundOrderId)}?trace=1`);
+        if (Number(refund?.status) !== 2) {
+          throw Object.assign(new Error('仅已确认待出账状态的客户退款单可以执行出账'), { status: 400, code: 'REFUND_STATUS_INVALID' });
+        }
         const payload = {
           ...(args.backfillRequest ? { backfillRequest: true } : {}),
           ...(args.backfillReason ? { backfillReason: String(args.backfillReason).slice(0, 300) } : {}),
@@ -1059,7 +1075,7 @@ export function createDomainWriteTools() {
             ],
             alerts: [],
           },
-          warehouseIdsSnapshot: [],
+          warehouseIdsSnapshot: collectWarehouseIds(refund?.warehouseId, refund?.trace?.warehouseIds),
           preflightHash: computePreflightHash({ id: refund?.id, status: refund?.status, amount: refund?.amount, backfillRequest: Boolean(args.backfillRequest) }),
         };
       },
@@ -1701,7 +1717,7 @@ export function createDomainWriteTools() {
         const id = execResult?.id;
         if (!id) return { verified: false, reason: '返回缺少盘点单 ID' };
         const doc = await client.get(`/api/stockcheck/${id}`);
-        return { verified: true, id: doc?.id ?? id, checkNo: doc?.checkNo ?? null, status: doc?.status ?? null, route: `/stockcheck/${id}` };
+        return { verified: true, id: doc?.id ?? id, checkNo: doc?.checkNo ?? null, status: doc?.status ?? null, route: '/stockcheck' };
       },
     },
 
@@ -1737,17 +1753,29 @@ export function createDomainWriteTools() {
         },
         required: ['items'],
       },
-      async preflight(_client, args) {
+      async preflight(client, args) {
         if (!Array.isArray(args.items) || !args.items.length) {
           throw Object.assign(new Error('费用报销至少需要一条明细'), { status: 400 });
         }
+        const catRes = await client.get('/api/finance/expense-categories').catch(() => null);
+        const categories = Array.isArray(catRes) ? catRes : (Array.isArray(catRes?.list) ? catRes.list : null);
+        const catMap = categories ? new Map(categories.map(c => [Number(c.id), c])) : null;
         let totalCents = 0;
         const rows = args.items.map(it => {
+          const cid = Number(it.categoryId);
+          const cat = catMap ? catMap.get(cid) : null;
+          if (catMap && !cat) {
+            throw Object.assign(new Error(`费用类别 #${cid} 不存在，请先通过 master.list(resource='expense_categories') 查询有效类别`), { status: 400 });
+          }
+          if (cat && cat.isActive === false) {
+            throw Object.assign(new Error(`费用类别「${cat.name}」已停用，请选择其他类别`), { status: 400 });
+          }
           assertCleanResult(validateMoneyCents(it.amount, { label: '报销明细金额' }));
           const c = toCents(it.amount);
           totalCents += c;
           return {
-            categoryId: Number(it.categoryId),
+            categoryId: cid,
+            categoryName: cat?.name || `类别#${cid}`,
             amount: Number(formatYuan(c)),
             amountYuan: formatYuan(c),
             happenedAt: it.happenedAt || todayBeijing(),
@@ -1776,7 +1804,7 @@ export function createDomainWriteTools() {
             ],
             table: {
               columns: [
-                { key: 'categoryId', label: '类别ID' },
+                { key: 'categoryName', label: '费用类别' },
                 { key: 'happenedAt', label: '发生日期' },
                 { key: 'amountYuan', label: '金额(元)', align: 'right' },
                 { key: 'description', label: '说明' },

@@ -108,10 +108,29 @@ export function createAgentRuntime({
     return all.some(p => p.id !== proposal.id && p.status === 'pending_confirm' && (proposal.messageId == null || p.messageId === proposal.messageId));
   }
 
+  async function hasRecordedToolMessage(sessionId, actorId, toolCallId) {
+    if (!sessionId || !toolCallId) return false;
+    const recent = await store.listMessages(sessionId, actorId, { limit: 120 });
+    return recent.some(m => m.role === 'tool' && m.toolCallId === toolCallId);
+  }
+
+  async function findLatestUserTriggerText(sessionId, actorId) {
+    if (!sessionId) return '';
+    const recent = await store.listMessages(sessionId, actorId, { limit: 40 });
+    for (let i = recent.length - 1; i >= 0; i -= 1) {
+      if (recent[i]?.role === 'user' && String(recent[i].content || '').trim()) {
+        return String(recent[i].content).trim();
+      }
+    }
+    return '';
+  }
+
   async function continueAfterProposal({ proposal, outcomePayload, hasSucceededWrite, actor, client, emit, signal }) {
     const session = await store.getSession(proposal.sessionId, actor.id);
     if (!session) return null;
     if (proposal.toolCallId) {
+      const alreadyLogged = await hasRecordedToolMessage(session.id, actor.id, proposal.toolCallId);
+      if (alreadyLogged) return null;
       await store.appendMessage(session.id, actor.id, {
         role: 'tool',
         toolCallId: proposal.toolCallId,
@@ -124,18 +143,27 @@ export function createAgentRuntime({
     if (await hasSiblingPendingProposals(proposal, actor.id)) {
       return null;
     }
-    return runAgentLoop({
-      store,
-      client,
-      actor,
-      session,
-      registry: toolRegistry,
-      hasSucceededWrite,
-      llmCall,
-      fastLlmCall,
-      emit,
-      signal,
-    });
+    const runKey = `${actor.id}:${session.id}`;
+    if (activeRuns.has(runKey)) return null;
+    activeRuns.add(runKey);
+    try {
+      const triggerText = await findLatestUserTriggerText(session.id, actor.id);
+      return await runAgentLoop({
+        store,
+        client,
+        actor,
+        session,
+        registry: toolRegistry,
+        triggerText,
+        hasSucceededWrite,
+        llmCall,
+        fastLlmCall,
+        emit,
+        signal,
+      });
+    } finally {
+      activeRuns.delete(runKey);
+    }
   }
 
   return {
@@ -264,24 +292,30 @@ export function createAgentRuntime({
           const card = sanitizeProposalWithLiveAccess(actor, outcome.proposal, toolRegistry);
           emit('proposal_updated', { proposal: card, status: outcome.status });
           results.push({ status: outcome.status, proposal: card, error: outcome.error || null });
-          if (outcome.status === 'succeeded' || outcome.status === 'failed') {
-            lastProposal = outcome.proposal;
-            if (outcome.status === 'succeeded') anySucceeded = true;
+          if ((outcome.status === 'succeeded' || outcome.status === 'failed') && !outcome.alreadyDone) {
             if (outcome.proposal.toolCallId) {
-              const payload = outcome.status === 'succeeded'
-                ? { ok: true, status: 'succeeded', result: outcome.proposal.result, verification: outcome.proposal.verification }
-                : { ok: false, status: 'failed', error: outcome.error || outcome.proposal.error };
-              await store.appendMessage(outcome.proposal.sessionId, actor.id, {
-                role: 'tool',
-                toolCallId: outcome.proposal.toolCallId,
-                toolName: outcome.proposal.toolName,
-                content: JSON.stringify(payload),
-                metadata: {
-                  proposalId: outcome.proposal.id,
+              const alreadyLogged = await hasRecordedToolMessage(outcome.proposal.sessionId, actor.id, outcome.proposal.toolCallId);
+              if (!alreadyLogged) {
+                lastProposal = outcome.proposal;
+                if (outcome.status === 'succeeded') anySucceeded = true;
+                const payload = outcome.status === 'succeeded'
+                  ? { ok: true, status: 'succeeded', result: outcome.proposal.result, verification: outcome.proposal.verification }
+                  : { ok: false, status: 'failed', error: outcome.error || outcome.proposal.error };
+                await store.appendMessage(outcome.proposal.sessionId, actor.id, {
+                  role: 'tool',
+                  toolCallId: outcome.proposal.toolCallId,
                   toolName: outcome.proposal.toolName,
-                  warehouseIds: outcome.proposal.warehouseIdsSnapshot || [],
-                },
-              });
+                  content: JSON.stringify(payload),
+                  metadata: {
+                    proposalId: outcome.proposal.id,
+                    toolName: outcome.proposal.toolName,
+                    warehouseIds: outcome.proposal.warehouseIdsSnapshot || [],
+                  },
+                });
+              }
+            } else {
+              lastProposal = outcome.proposal;
+              if (outcome.status === 'succeeded') anySucceeded = true;
             }
           }
         }
@@ -289,21 +323,29 @@ export function createAgentRuntime({
         if (body?.resume !== false && lastProposal && !(await hasSiblingPendingProposals(lastProposal, actor.id)) && isModelConfigured()) {
           const session = await store.getSession(lastProposal.sessionId, actor.id);
           if (session) {
-            try {
-              continued = await runAgentLoop({
-                store,
-                client,
-                actor,
-                session,
-                registry: toolRegistry,
-                hasSucceededWrite: anySucceeded,
-                llmCall,
-                fastLlmCall,
-                emit,
-                signal,
-              });
-            } catch {
-              continued = null;
+            const runKey = `${actor.id}:${session.id}`;
+            if (!activeRuns.has(runKey)) {
+              activeRuns.add(runKey);
+              try {
+                const triggerText = await findLatestUserTriggerText(session.id, actor.id);
+                continued = await runAgentLoop({
+                  store,
+                  client,
+                  actor,
+                  session,
+                  registry: toolRegistry,
+                  triggerText,
+                  hasSucceededWrite: anySucceeded,
+                  llmCall,
+                  fastLlmCall,
+                  emit,
+                  signal,
+                });
+              } catch {
+                continued = null;
+              } finally {
+                activeRuns.delete(runKey);
+              }
             }
           }
         }
@@ -351,9 +393,9 @@ export function createAgentRuntime({
           if (outcome.status === 'refreshed' || outcome.status === 'result_unknown') {
             return { status: outcome.status, proposal: card, error: outcome.error || null, continued: null };
           }
-          // 确认执行成功或确定性失败 → 若调用方要求续跑（默认 true），自动回灌工具回执唤醒 Agent Loop 完成后续步骤
+          // 确认执行成功或确定性失败 → 若本次首次落定且调用方要求续跑（默认 true），自动回灌工具回执唤醒 Agent Loop
           let continued = null;
-          if (body?.resume !== false && outcome.proposal.toolCallId && isModelConfigured()) {
+          if (!outcome.alreadyDone && body?.resume !== false && outcome.proposal.toolCallId && isModelConfigured()) {
             const payload = outcome.status === 'succeeded'
               ? { ok: true, status: 'succeeded', result: outcome.proposal.result, verification: outcome.proposal.verification }
               : { ok: false, status: 'failed', error: outcome.error || outcome.proposal.error };
@@ -402,6 +444,32 @@ export function createAgentRuntime({
           const outcome = await recoverProposal({ store, client, actor, proposalId: pid, registry: toolRegistry });
           const card = sanitizeProposalWithLiveAccess(actor, outcome.proposal, toolRegistry);
           emit('proposal_updated', { proposal: card, status: outcome.status });
+          // 恢复到明确终态后补写 tool 回执并复位会话状态，避免后续对话误判为 aborted 导致重复提交
+          if (outcome.recovered && (outcome.status === 'succeeded' || outcome.status === 'failed') && outcome.proposal?.sessionId) {
+            if (outcome.proposal.toolCallId) {
+              const alreadyLogged = await hasRecordedToolMessage(outcome.proposal.sessionId, actor.id, outcome.proposal.toolCallId);
+              if (!alreadyLogged) {
+                const payload = outcome.status === 'succeeded'
+                  ? { ok: true, status: 'succeeded', recovered: true, result: outcome.proposal.result, verification: outcome.proposal.verification }
+                  : { ok: false, status: 'failed', recovered: true, error: outcome.error || outcome.proposal.error };
+                await store.appendMessage(outcome.proposal.sessionId, actor.id, {
+                  role: 'tool',
+                  toolCallId: outcome.proposal.toolCallId,
+                  toolName: outcome.proposal.toolName,
+                  content: JSON.stringify(payload),
+                  metadata: {
+                    proposalId: outcome.proposal.id,
+                    toolName: outcome.proposal.toolName,
+                    recovered: true,
+                    warehouseIds: outcome.proposal.warehouseIdsSnapshot || [],
+                  },
+                });
+              }
+            }
+            if (!(await hasSiblingPendingProposals(outcome.proposal, actor.id))) {
+              await store.updateSession(outcome.proposal.sessionId, actor.id, { status: 'idle' });
+            }
+          }
           return { status: outcome.status, proposal: card, recovered: outcome.recovered, error: outcome.error || null };
         }
       }
@@ -414,6 +482,7 @@ export function createAgentRuntime({
             sessionId: query.sessionId || null,
             toolName: query.toolName || null,
             status: query.status || null,
+            days: query.days != null ? Number(query.days) : null,
             limit: query.limit,
           }),
           typeof store.getAuditSummary === 'function'

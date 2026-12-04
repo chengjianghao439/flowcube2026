@@ -7,7 +7,11 @@ export interface TransferOrder { id:number; orderNo:string; fromWarehouseId:numb
 interface CreateTransferParams { fromWarehouseId:number; fromWarehouseName:string; toWarehouseId:number; toWarehouseName:string; remark?:string; items:Omit<TransferItem,'id'>[] }
 export const getTransferListApi   = (p:object) => client.get<PaginatedData<TransferOrder>>('/transfer', {params:p})
 export const getTransferDetailApi = (id:number) => client.get<TransferOrder>(`/transfer/${id}`)
-export const createTransferApi    = (d:CreateTransferParams) => client.post<{id:number;orderNo:string}>('/transfer', d)
+export const createTransferApi    = (d:CreateTransferParams, requestKey?:string, config?:AxiosRequestConfig) =>
+  client.post<{id:number;orderNo:string}>('/transfer', d, {
+    ...config,
+    ...(requestKey ? { headers: { ...config?.headers, ...withRequestKeyHeaders(requestKey) } } : {}),
+  })
 export const updateTransferApi    = (id:number, d:CreateTransferParams) => client.put<TransferOrder>(`/transfer/${id}`, d)
 export const confirmTransferApi   = (id:number) => client.post<null>(`/transfer/${id}/confirm`)
 export const cancelTransferApi    = (id:number) => client.post<null>(`/transfer/${id}/cancel`)

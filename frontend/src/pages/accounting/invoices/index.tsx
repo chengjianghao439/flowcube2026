@@ -297,7 +297,7 @@ export default function InvoicesPage() {
           <DataTable fluid virtualized scrollLabel="发票列表表格" columns={columns} data={list} loading={isLoading} emptyText="暂无发票，点击右上角录入" columnStorageKey={`acct-invoices-${invoiceType}`} />
         )}
 
-      {!isError && !isLoading && data && <ListSummary total={total} unit="张" />}
+      {!isError && !isLoading && data && <ListSummary total={total} unit="张" loaded={data.list.length} truncated={Boolean((data as { truncated?: boolean }).truncated)} />}
 
       <InvoiceQueryDialog open={queryOpen} invoiceType={invoiceType} initial={initialQuery} onClose={() => setQueryOpen(false)} onApply={applyQuery} />
 

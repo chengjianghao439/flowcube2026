@@ -56,6 +56,8 @@ async function myAvatar(req, res, next) {
       return res.status(404).json({ success: false, message: '尚未设置头像', data: null, code: 'AVATAR_NOT_SET' })
     }
     res.set('Content-Type', parsed.mime)
+    res.set('Content-Security-Policy', "default-src 'none'; sandbox")
+    res.set('X-Content-Type-Options', 'nosniff')
     res.set('Cache-Control', 'private, max-age=3600')
     return res.send(parsed.buffer)
   } catch (err) {

@@ -11,7 +11,7 @@
  */
 import { useEffect } from 'react'
 import { Capacitor } from '@capacitor/core'
-import { Outlet, useNavigate } from 'react-router-dom'
+import { Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { AppToast } from '@/components/shared/AppToast'
 import { usePdaUpdate } from '@/hooks/usePdaUpdate'
 import PdaUpdateDialog from '@/components/pda/PdaUpdateDialog'
@@ -21,6 +21,7 @@ import { getHashRouterWindowLocation } from '@/router/hashLocation'
 
 export default function PdaLayout() {
   const navigate  = useNavigate()
+  const location  = useLocation()
   const { newVersion, dismiss, checkUpdate } = usePdaUpdate()
 
   // ── viewport meta 动态修正，保留用户放大页面的能力 ────────────
@@ -78,7 +79,7 @@ export default function PdaLayout() {
         }}
       >
         <PdaNetworkBar />
-        <PdaErrorBoundary>
+        <PdaErrorBoundary resetKey={location.pathname}>
           <Outlet />
         </PdaErrorBoundary>
       </main>

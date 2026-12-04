@@ -147,3 +147,18 @@ dingtalk_send() {
   echo "[$(ts)] [ERROR] 钉钉告警被拒：${payload}" >&2
   return 1
 }
+
+# 低优先级 I/O 与 CPU 包装：生产云盘 IOPS 受限，压缩/解压等大流操作优先走 idle I/O 队列。
+run_low_io() {
+  if command -v ionice >/dev/null 2>&1; then
+    if command -v nice >/dev/null 2>&1; then
+      ionice -c3 nice -n19 "$@"
+    else
+      ionice -c3 "$@"
+    fi
+  elif command -v nice >/dev/null 2>&1; then
+    nice -n19 "$@"
+  else
+    "$@"
+  fi
+}

@@ -10,6 +10,10 @@ import UserMenu from './UserMenu'
 import { useAuthStore } from '@/store/authStore'
 import * as usersApi from '@/api/users'
 
+vi.mock('@/api/appUpdate', () => ({
+  getAppUpdateLatestApi: vi.fn().mockResolvedValue({ version: '0.15.3', notes: '测试版本说明' }),
+}))
+
 let root: Root
 let host: HTMLDivElement
 let queryClient: QueryClient
@@ -240,4 +244,17 @@ test('个人资料弹窗未保存时点击取消编辑会弹出放弃确认，�
       useAuthStore.setState({ token: null, user: null })
     })
   }
+})
+
+test('全员可通过用户菜单打开「版本与更新」弹窗查看当前版本与检查更新', async () => {
+  const user = userEvent.setup()
+  const trigger = screen.getByRole('button', { name: /用户菜单/ })
+  await act(async () => user.click(trigger))
+  const versionItem = within(screen.getByRole('menu')).getByRole('menuitem', { name: '版本与更新' })
+  await act(async () => user.click(versionItem))
+  const dialog = screen.getByRole('dialog', { name: '版本与更新' })
+  expect(dialog.textContent).toContain('当前版本')
+  expect(dialog.textContent).toContain('最新版本')
+  await press(user, '{Escape}')
+  expect(screen.queryByRole('dialog')).toBeNull()
 })

@@ -127,53 +127,74 @@ function isActivelyInFlight(proposal, nowMs = Date.now()) {
   return (nowMs - updatedMs) < IN_FLIGHT_PROTECTION_MS;
 }
 
+function validateProposalForApproval(proposal, { actor, revision, registry }) {
+  const tool = registry.get(proposal.toolName);
+  if (!tool || tool.riskTier !== 'R2') {
+    throw failure(400, 'PROPOSAL_TOOL_UNAVAILABLE', `写入工具 ${proposal.toolName} 不可用`);
+  }
+  const auth = checkToolAuthorization(actor, tool);
+  if (!auth.allowed) {
+    throw failure(403, 'PERMISSION_DENIED', denialReply(actor, auth.missing));
+  }
+  assertActorWarehouseSnapshot(actor, proposal.warehouseIdsSnapshot);
+
+  if (proposal.status === 'succeeded') {
+    return { shortCircuit: true, proposal, tool };
+  }
+  if (isActivelyInFlight(proposal)) {
+    throw failure(409, 'PROPOSAL_IN_PROGRESS', '该操作正在执行中，请勿重复提交，稍候片刻即可查看结果', {
+      proposal: sanitizeProposalForClient(proposal),
+    });
+  }
+  if (['result_unknown', 'executing', 'verifying'].includes(proposalStatus(proposal))) {
+    return { needsRecovery: true, proposal, tool };
+  }
+  if (proposal.sessionDeleted) {
+    throw failure(409, 'PROPOSAL_SESSION_DELETED', '所属对话已删除，该待确认操作已失效');
+  }
+  if (proposal.status === 'rejected' || proposal.status === 'failed') {
+    throw failure(409, 'PROPOSAL_ALREADY_CLOSED', `该操作已处于 ${proposal.status} 状态，无法再次确认`);
+  }
+  if (revision != null && Number(revision) !== Number(proposal.revision)) {
+    throw failure(409, 'PREVIEW_REVISION_CONFLICT', '预览已更新，请先核对最新版本后再确认', { proposal: sanitizeProposalForClient(proposal) });
+  }
+  return { ready: true, proposal, tool };
+}
+
 /**
  * 员工点击「确认执行」后，确定性执行提案：
- * 1. 行锁独占 2. 复核权限/仓域/revision/TTL 3. 重新预检比对新鲜度 4. 写前落状态 executing
- * 5. 带稳定 X-Request-Key 提交 6. 断网/5xx 进 result_unknown 7. 写后回查验证 → succeeded。
+ * 1. 短事务行锁前置校验 2. 释放 DB 锁后无锁重新预检（避免持连接池发回环 HTTP 自锁）
+ * 3. 短事务行锁 CAS 复核 revision/状态/新鲜度并写 executing 4. 释放锁后带稳定 X-Request-Key 提交
+ * 5. 断网/5xx 进 result_unknown 6. 写后回查验证 → succeeded。
  */
 export async function approveProposal({ store, client, actor, proposalId, revision, registry }) {
   const started = Date.now();
   let prepared = null;
   let tool = null;
 
-  // 第一阶段（短事务行锁）：校验状态、权限、新鲜度，并将状态置为 executing 后释放 DB 锁再做外部 HTTP 调用
-  const gateOutcome = await store.withProposalLock(proposalId, actor.id, async (proposal, update) => {
-    tool = registry.get(proposal.toolName);
-    if (!tool || tool.riskTier !== 'R2') {
-      throw failure(400, 'PROPOSAL_TOOL_UNAVAILABLE', `写入工具 ${proposal.toolName} 不可用`);
-    }
-    const auth = checkToolAuthorization(actor, tool);
-    if (!auth.allowed) {
-      throw failure(403, 'PERMISSION_DENIED', denialReply(actor, auth.missing));
-    }
-    assertActorWarehouseSnapshot(actor, proposal.warehouseIdsSnapshot);
+  // 第一阶段（短事务行锁，零外部 HTTP）：校验状态、权限、仓域与 revision，随后立刻释放 DB 锁
+  const precheck = await store.withProposalLock(proposalId, actor.id, async (proposal) => {
+    return validateProposalForApproval(proposal, { actor, revision, registry });
+  });
+  if (precheck.shortCircuit) {
+    return { status: 'succeeded', proposal: precheck.proposal, alreadyDone: true };
+  }
+  if (precheck.needsRecovery) {
+    return recoverProposal({ store, client, actor, proposalId, registry });
+  }
+  tool = precheck.tool;
 
-    if (proposal.status === 'succeeded') {
-      return { shortCircuit: true, proposal };
-    }
-    if (isActivelyInFlight(proposal)) {
-      throw failure(409, 'PROPOSAL_IN_PROGRESS', '该操作正在执行中，请勿重复提交，稍候片刻即可查看结果', {
-        proposal: sanitizeProposalForClient(proposal),
-      });
-    }
-    if (['result_unknown', 'executing', 'verifying'].includes(proposalStatus(proposal))) {
-      return { needsRecovery: true, proposal };
-    }
-    if (proposal.sessionDeleted) {
-      throw failure(409, 'PROPOSAL_SESSION_DELETED', '所属对话已删除，该待确认操作已失效');
-    }
-    if (proposal.status === 'rejected' || proposal.status === 'failed') {
-      throw failure(409, 'PROPOSAL_ALREADY_CLOSED', `该操作已处于 ${proposal.status} 状态，无法再次确认`);
-    }
-    if (revision != null && Number(revision) !== Number(proposal.revision)) {
-      throw failure(409, 'PREVIEW_REVISION_CONFLICT', '预览已更新，请先核对最新版本后再确认', { proposal: sanitizeProposalForClient(proposal) });
-    }
+  // 第二阶段（无 DB 锁）：执行预检与最新仓域校验，彻底避免持连接池发起回环 HTTP 导致连接池自锁
+  const fresh = await tool.preflight(client, precheck.proposal.args, actor);
+  assertActorWarehouseSnapshot(actor, fresh.warehouseIdsSnapshot);
+
+  // 第三阶段（短事务行锁 CAS，零外部 HTTP）：复核期间未被并发确认/改版/删会话，再置为 executing 或刷新预览
+  const expectedRevision = revision != null ? Number(revision) : Number(precheck.proposal.revision);
+  const gateOutcome = await store.withProposalLock(proposalId, actor.id, async (proposal, update) => {
+    const recheck = validateProposalForApproval(proposal, { actor, revision: expectedRevision, registry });
+    if (recheck.shortCircuit || recheck.needsRecovery) return recheck;
 
     const isExpired = Date.now() > new Date(proposal.expiresAt).getTime();
-    const fresh = await tool.preflight(client, proposal.args, actor);
-    assertActorWarehouseSnapshot(actor, fresh.warehouseIdsSnapshot);
-
     if (isExpired || fresh.preflightHash !== proposal.preflightHash) {
       const nextRev = Number(proposal.revision || 1) + 1;
       const refreshed = await update({

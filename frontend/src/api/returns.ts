@@ -47,7 +47,7 @@ export const getSaleReturnsApi       = (p:object) => client.get<PaginatedData<Sa
 export const getSaleReturnDetailApi  = (id:number, config?: AxiosRequestConfig) => client.get<SaleReturn>(`/returns/sale/${id}`, config)
 export const getSaleReturnSourceOrderApi = (orderNo:string, config?: AxiosRequestConfig) => client.get<SaleReturnSourceOrder>('/returns/sale/source-order', { ...config, params:{ ...config?.params, orderNo } })
 export const createSaleReturnApi     = (d:object, requestKey?: string, config?: AxiosRequestConfig) =>
-  client.post<{id:number; returnNo:string}>('/returns/sale', d, { ...config, ...(requestKey ? { headers: withRequestKeyHeaders(requestKey) } : {}) })
+  client.post<{id:number; returnNo:string}>('/returns/sale', d, { ...config, ...(requestKey ? { headers: { ...config?.headers, ...withRequestKeyHeaders(requestKey) } } : {}) })
 export const confirmSaleReturnApi    = (id:number, config?: AxiosRequestConfig) => client.post<null>(`/returns/sale/${id}/confirm`, undefined, config)
 /** 已有合格品入库时不能直接取消：后端返回 202 并生成返货出库单，取消动作要等仓库出库完成。 */
 export interface SaleReturnCancelResult { pendingReverse: true; taskId: number; taskNo: string; alreadyRequested: boolean }

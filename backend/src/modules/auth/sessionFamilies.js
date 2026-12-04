@@ -37,7 +37,7 @@ async function cleanupSessionFamilies(db = pool) {
           SELECT family_id FROM (
             SELECT f.family_id
               FROM auth_session_families f
-             WHERE f.created_at < DATE_SUB(NOW(), INTERVAL 7 DAY)
+             WHERE COALESCE(f.revoked_at, f.created_at) < DATE_SUB(NOW(), INTERVAL 7 DAY)
                AND NOT EXISTS (SELECT 1 FROM refresh_token_sessions s WHERE s.family_id = f.family_id)
              LIMIT ?
           ) AS batch

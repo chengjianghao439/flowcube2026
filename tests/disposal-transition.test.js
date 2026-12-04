@@ -101,7 +101,7 @@ test('suggestion basic-unit reference is independent of container qty, stock/res
   const service = load('modules/disposal/disposal.service.js', { './disposal.handling.target-guards': handlingGuards, '../../config/db': { pool }, '../../utils/AppError': AppError, '../../utils/qtyPrecision': precision, '../../utils/warehouseScope': scope, '../../utils/statusTransition': transition, '../../constants/documentStatusRules': status, '../../utils/pagination': { normalizePagination }, '../../utils/selfApprove': {}, '../../utils/codeGenerator': {}, '../../engine/inventoryEngine': {}, '../../engine/containerEngine': {}, '../../utils/operationRequest': {}, './disposal.receipt': {} })
   const r = await service.getSuggestions({ warehouseId: 8, scopeWarehouseIds: [8] }); assert.equal(r.list[0].unitValue, 5); assert.equal(r.list[0].totalQty, 18); assert.equal(r.list[0].onHandQty, 30); assert.equal(r.list[0].reservedQty, 12); assert.equal(r.list[0].totalValue, 150); assert.equal(r.list[0].valuationBasis, 'avg_cost'); assert.equal(queries.length, 2)
   for (const sql of queries) {
-    assert.match(sql, /HAVING MAX\(lo.last_outbound_at\) IS NULL OR DATEDIFF\(NOW\(\), MAX\(lo.last_outbound_at\)\) > \?/)
+    assert.match(sql, /HAVING \(SUM\(c\.remaining_qty\) - COALESCE\(MAX\(st\.reserved\), 0\)\) > 0\s+AND \(MAX\(lo\.last_outbound_at\) IS NULL OR DATEDIFF\(NOW\(\), MAX\(lo\.last_outbound_at\)\) > \?\)/)
   }
 })
 test('routes accept only scrap DTO; controller passes exact original request key/operator/scope', async () => {

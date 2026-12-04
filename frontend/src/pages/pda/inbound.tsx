@@ -6,6 +6,7 @@ import PdaOverviewText from '@/components/pda/PdaOverviewText'
 import { Inbox } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
+import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { getInboundTasksApi } from '@/api/inbound-tasks'
 import type { InboundTask } from '@/types/inbound-tasks'
 import { Button } from '@/components/ui/button'
@@ -66,13 +67,14 @@ function InboundCard({ task, onTap, onPutaway }: { task:InboundTask; onTap:()=>v
 
 export default function PdaInboundPage() {
   const navigate = useNavigate()
+  const isOnline = useNetworkStatus() === 'online'
   const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['pda-inbound-tasks'],
     // 重进列表必须立刻取最新数据（2026-09-17 验收 ISSUE-017：新派发单据长时间看不到）
     refetchOnMount: 'always',
     // 待收货/收货中/待上架三种状态走服务端过滤，不再拉全量历史订单回来前端筛
     queryFn: () => getInboundTasksApi({ page:1, pageSize:500, status:[1,2,3] }).then(r => r?.list ?? []),
-    refetchInterval: 30_000,
+    refetchInterval: isOnline ? 30_000 : false,
   })
   const tasks = (data ?? []).filter((t:InboundTask) => !!t.submittedAt)
 

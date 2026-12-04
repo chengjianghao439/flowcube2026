@@ -1,5 +1,4 @@
 @import "tailwindcss";
-@import "./styles/fonts.css";
 @config "../tailwind.config.js";
 /* Light primitives are shared by the ERP shell, login, print and portals. */
 /* 保留暗色与 PDA 的既有基础令牌；浅色电脑端在独立条件内覆盖。 */

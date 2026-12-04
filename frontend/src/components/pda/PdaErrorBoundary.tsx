@@ -14,6 +14,7 @@ import { reportReactRenderError } from '@/lib/errorReporting'
 
 interface Props {
   children: ReactNode
+  resetKey?: string
 }
 
 interface State {
@@ -27,6 +28,12 @@ export default class PdaErrorBoundary extends Component<Props, State> {
 
   static getDerivedStateFromError(error: Error): Partial<State> {
     return { hasError: true, errorMsg: error?.message ?? String(error) }
+  }
+
+  componentDidUpdate(prevProps: Props) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.hasError) {
+      this.handleRetry()
+    }
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {

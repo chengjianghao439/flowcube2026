@@ -24,6 +24,7 @@ import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
 import { PdaEmptyCard, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { PdaTaskState } from '@/components/pda/PdaTaskState'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
+import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
 import { getPendingScanChecksApi, getScanCheckItemsApi, saveCheckItemScansApi } from '@/api/stockcheck'
 import { getContainerByBarcodeApi } from '@/api/inventory'
@@ -32,7 +33,7 @@ import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import { formatPdaActionError, formatPdaErrorMessage } from '@/utils/displayFormatters'
 import { useProductQtyPolicies } from '@/hooks/useProductQtyPolicies'
-import { qtyStep, roundQuantity } from '@/lib/qtyStep'
+import { qtyStep, quantityInputError, roundQuantity } from '@/lib/qtyStep'
 
 interface ScannedContainer {
   barcode: string
@@ -45,12 +46,13 @@ interface ScannedContainer {
 // ── 待盘点单列表 ──
 function CheckList() {
   const navigate = useNavigate()
+  const isOnline = useNetworkStatus() === 'online'
   const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['pda-stockcheck-pending'],
     // 重进列表必须立刻取最新数据（2026-09-17 验收 ISSUE-017：新派发单据长时间看不到）
     refetchOnMount: 'always',
     queryFn: () => getPendingScanChecksApi().then(r => r ?? []),
-    refetchInterval: 15_000,
+    refetchInterval: isOnline ? 15_000 : false,
   })
   const list: PendingScanCheck[] = data ?? []
   return (
@@ -168,6 +170,8 @@ function CheckWork({ checkId }: { checkId: number }) {
       if (s.individual) continue
       const raw = s.countedQtyText.trim()
       if (!raw) { err(`请填写 ${s.barcode} 的实盘数量（盘亏请显式填 0）`); return }
+      const precisionErr = quantityInputError(raw, !allowDecimal)
+      if (precisionErr) { err(`${s.barcode} ${precisionErr}`); return }
       const n = Number(raw)
       if (!Number.isFinite(n) || n < 0) { err(`${s.barcode} 实盘数量不能为负数`); return }
       if (!allowDecimal && !Number.isInteger(n)) { err(`${s.barcode} 该商品只允许填写整数数量`); return }

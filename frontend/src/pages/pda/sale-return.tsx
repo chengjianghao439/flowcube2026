@@ -1,6 +1,7 @@
 import { ArrowDownToLine } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
+import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
 import { PdaLoading, PdaEmptyCard, PdaQueryError } from '@/components/pda/PdaEmptyState'
@@ -38,12 +39,13 @@ function TaskCard({ task }: { task: ReturnTask }) {
 
 export default function PdaSaleReturnListPage() {
   const nav = useNavigate()
+  const isOnline = useNetworkStatus() === 'online'
   const { data: tasks, isLoading, isError, refetch } = useQuery({
     queryKey: ['pda-return-tasks'],
     // 重进列表必须立刻取最新数据（2026-09-17 验收 ISSUE-017）
     refetchOnMount: 'always',
     queryFn: getPdaReturnTasksApi,
-    refetchInterval: 15_000,
+    refetchInterval: isOnline ? 15_000 : false,
   })
 
   return (

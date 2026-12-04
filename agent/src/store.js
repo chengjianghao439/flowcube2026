@@ -234,16 +234,21 @@ export function createMemorySessionStore() {
     },
 
     async recordToolAudit(entry) {
-      audits.unshift({ id: audits.length + 1, ...clone(entry), createdAt: new Date().toISOString() });
+      audits.unshift({ id: audits.length + 1, ...clone(entry), createdAt: entry?.createdAt || new Date().toISOString() });
       if (audits.length > 2000) audits.length = 2000;
     },
 
-    async listToolAuditLogs({ userId = null, sessionId = null, toolName = null, status = null, limit = 100 } = {}) {
+    async listToolAuditLogs({ userId = null, sessionId = null, toolName = null, status = null, days = null, limit = 100 } = {}) {
+      const safeDays = days != null && Number.isFinite(Number(days)) && Number(days) > 0
+        ? Math.min(Math.max(Number(days), 1), 90)
+        : null;
+      const cutoff = safeDays != null ? Date.now() - safeDays * 86400 * 1000 : null;
       return audits
         .filter(a => (userId == null || a.userId === Number(userId))
           && (!sessionId || a.sessionId === sessionId)
           && (!toolName || a.toolName === toolName)
-          && (!status || a.status === status))
+          && (!status || a.status === status)
+          && (cutoff == null || new Date(a.createdAt).getTime() >= cutoff))
         .slice(0, limit)
         .map(clone);
     },

@@ -100,7 +100,9 @@ export default function CarriersPage() {
       formWidthClass="max-w-3xl"
       headerActions={<>
         {can(PERMISSIONS.CARRIER_UPDATE) && <Button variant="outline" onClick={() => navigate('/carrier-accounts')}>绑定快递账号</Button>}
-        <Button variant="outline" onClick={() => downloadExport('/export/carriers').catch(e => toast.error((e as Error).message))}>导出 Excel</Button>
+        <Button variant="outline" onClick={() => downloadExport('/export/carriers', {
+          ...(keyword ? { keyword } : {}),
+        }).catch(e => toast.error((e as Error).message))}>导出 Excel</Button>
         <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
       </>}
       onOpen={handleOpen}

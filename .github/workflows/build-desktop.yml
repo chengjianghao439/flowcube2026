@@ -170,18 +170,6 @@ jobs:
         run: |
           echo "Commit SHA: ${{ github.sha }}"
           echo "Ref: ${{ github.ref }}"
-      - name: DEBUG — step start marker (after checkout)
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "=== START step: post-checkout DEBUG ==="
-          echo "GITHUB_WORKSPACE=${GITHUB_WORKSPACE:-}"
-          echo "GITHUB_REF=${GITHUB_REF:-}"
-          echo "GITHUB_REF_NAME=${GITHUB_REF_NAME:-}"
-          echo "GITHUB_EVENT_NAME=${GITHUB_EVENT_NAME:-}"
-          pwd
-          ls -la
-          echo "=== END step: post-checkout DEBUG ==="
       - name: Print workflow info
         run: |
           Write-Host "=== START step: Print workflow info ==="
@@ -198,13 +186,6 @@ jobs:
           Write-Host "=== END step: Print workflow info ==="
           Get-Location
           Get-ChildItem | Select-Object Name, Mode
-      - name: DEBUG — after Print workflow info
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "=== DEBUG checkpoint: after Print workflow info ==="
-          pwd
-          ls -la
       - name: Show directories
         run: |
           Write-Host "=== START step: Show directories ==="
@@ -240,28 +221,14 @@ jobs:
           Write-Host "=== END step: Check desktop exists ==="
           Get-Location
           Get-ChildItem | Select-Object Name, Mode
-      - name: DEBUG — before Setup Node.js
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "=== DEBUG checkpoint: immediately BEFORE actions/setup-node ==="
-          pwd
-          ls -la
-          test -d frontend && ls -la frontend | head -20
-          test -d desktop && ls -la desktop | head -20
       - name: Setup Node.js
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '22'
-      - name: DEBUG — after Setup Node.js
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "=== DEBUG checkpoint: immediately AFTER actions/setup-node ==="
-          node -v
-          npm -v
-          pwd
-          ls -la
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            desktop/package-lock.json
       - name: Resolve version and tag
         id: version
         shell: bash
@@ -323,19 +290,10 @@ jobs:
           pwd
           ls -la
           test -f package-lock.json || { echo "ERROR: frontend/package-lock.json 缺失，请提交 lock 文件"; exit 1; }
-          node -e "const p=require('./package.json'); console.log('@vitejs/plugin-legacy in package.json =', p.devDependencies?.['@vitejs/plugin-legacy'])"
           npm ci
           echo "=== STEP: Install frontend — END (success) ==="
           pwd
           ls -la
-      - name: DEBUG — after Install frontend
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "=== DEBUG checkpoint: after npm install (frontend) ==="
-          pwd
-          ls -la
-          ls -la frontend | head -30
       - name: Build frontend for Electron
         working-directory: ./frontend
         shell: bash
@@ -352,13 +310,6 @@ jobs:
           pwd
           ls -la
           ls -la dist | head -20
-      - name: DEBUG — after Build frontend
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "=== DEBUG checkpoint: after frontend build ==="
-          pwd
-          ls -la frontend/dist | head -30
       - name: Log frontend dist after build
         run: |
           Write-Host "=== START step: Log frontend dist ==="
@@ -386,13 +337,6 @@ jobs:
           echo "=== STEP: Install desktop — END (success) ==="
           pwd
           ls -la
-      - name: DEBUG — after Install desktop
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "=== DEBUG checkpoint: after npm install (desktop) ==="
-          pwd
-          ls -la desktop | head -30
       - name: Verify desktop main.js is current (bundle marker)
         shell: bash
         run: |
@@ -423,6 +367,8 @@ jobs:
         env:
           VITE_ELECTRON: 1
           VITE_ERP_PRODUCTION_ORIGIN: ${{ steps.deploy_config.outputs.erp_origin }}
+          FLOWCUBE_SKIP_RENDERER_BUILD: '1'
+          FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY: ${{ vars.FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY }}
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
           GITHUB_SHA: ${{ needs.resolve-release-target.outputs.sha }}
         run: |
@@ -461,13 +407,6 @@ jobs:
             throw "Installer runtime is not NSIS v3.04"
           }
           Write-Host "✅ Verified NSIS runtime v3.04 in $($exe.Name)"
-      - name: DEBUG — after Build desktop (dist:win)
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "=== DEBUG checkpoint: after dist:win ==="
-          pwd
-          ls -la desktop/release
       - name: Log desktop release after build
         run: |
           Write-Host "=== START step: Log desktop release ==="
@@ -536,13 +475,6 @@ jobs:
             echo "present=false" >> "$GITHUB_OUTPUT"
             echo "No portable ZIP artifact generated; skipping ZIP artifact upload."
           fi
-      - name: DEBUG — before upload-artifact (exe)
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "=== DEBUG checkpoint: before Upload Windows Setup EXE artifact ==="
-          pwd
-          ls -la desktop/release
       - name: Upload portable ZIP artifact (optional)
         if: steps.portable_zip.outputs.present == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
@@ -705,6 +637,8 @@ jobs:
           SERVER_USER: ${{ steps.deploy_config.outputs.server_user }}
           SERVER_SSH_PORT: ${{ steps.deploy_config.outputs.server_ssh_port }}
           SERVER_DOWNLOADS_PATH: ${{ steps.deploy_config.outputs.server_downloads_path }}
+          FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY: ${{ vars.FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY }}
+          RELEASE_MANIFEST_ED25519_PRIVATE_KEY: ${{ secrets.RELEASE_MANIFEST_ED25519_PRIVATE_KEY }}
         run: |
           set -euo pipefail
           notes_file="desktop/release/releaseNotes.md"

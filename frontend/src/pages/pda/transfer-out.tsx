@@ -10,9 +10,9 @@ import { ArrowUpFromLine, CircleCheck, Hourglass } from 'lucide-react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { getTransferDetailApi, scanOutTransferApi, type TransferScanResult } from '@/api/transfer'
-import PdaHeader from '@/components/pda/PdaHeader'
+import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
-import PdaScanner from '@/components/pda/PdaScanner'
+import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaCard from '@/components/pda/PdaCard'
 import PdaFlash from '@/components/pda/PdaFlash'
 import PdaEmptyState, { PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
@@ -46,6 +46,13 @@ export default function PdaTransferOutPage() {
     action: `transfer.scanOut.${transferId}`,
     requestAction: `transfer.scanOut.${transferId}`,
     label: `调拨单 ${transferId} 出库`,
+    retryExecutor: (record, key, config) => {
+      const body = record.metadata?.requestBody as { transferId?: number; barcode?: string } | undefined
+      if (!body?.transferId || body.transferId !== transferId || !body.barcode) {
+        throw Error('原出库条码不完整，请只查询原结果')
+      }
+      return scanOutTransferApi(body.transferId, body.barcode, key, config).then(r => r!)
+    },
     onConfirmed: async () => {
       await qc.invalidateQueries({ queryKey: ['pda-transfer', transferId] })
       await qc.invalidateQueries({ queryKey: ['pda-transfers'] })
@@ -59,7 +66,7 @@ export default function PdaTransferOutPage() {
       const result = await scanAction.run((requestKey, config) => {
         if (!currentOrder(originalId)) throw Error('原扫码来源已变化，本次不提交')
         return scanOutTransferApi(originalId, barcode, requestKey, config).then(r => r!)
-      }, { barcode })
+      }, { barcode, requestBody: { transferId: originalId, barcode } })
       return result
     },
     onSuccess: (result, { originalId }) => {
@@ -70,13 +77,18 @@ export default function PdaTransferOutPage() {
     onError: (e: unknown, { originalId }) => { if (currentOrder(originalId)) err((e as { message?: string })?.message ?? '出库失败') },
   })
 
-  const handleScan = useCallback((raw: string) => {
+  const handleScan = useCallback(async (raw: string): Promise<PdaScanOutcome> => {
     const b = raw.trim()
-    if (!b) return
-    if (!currentOrder(transferId)) { err('原扫码来源已变化，请返回调拨执行重新打开'); return }
-    if (!order) { err('调拨单加载中，请稍后扫码'); return }
-    if (order.status !== 2 && order.status !== 3) { err('该单不在待出库，不能扫码'); return }
-    scanMut.mutate({ barcode: b, originalId: transferId })
+    if (!b) return 'ignored'
+    if (!currentOrder(transferId)) { err('原扫码来源已变化，请返回调拨执行重新打开'); return 'rejected' }
+    if (!order) { err('调拨单加载中，请稍后扫码'); return 'rejected' }
+    if (order.status !== 2 && order.status !== 3) { err('该单不在待出库，不能扫码'); return 'rejected' }
+    try {
+      const res = await scanMut.mutateAsync({ barcode: b, originalId: transferId })
+      return res.kind === 'pending' ? { kind: 'pending', requestKey: res.requestKey } : 'accepted'
+    } catch {
+      return 'rejected'
+    }
   }, [order, scanMut, err, transferId, currentOrder])
 
   const recoveryNotice = (
@@ -95,6 +107,7 @@ export default function PdaTransferOutPage() {
                 if (status.status === 'failed') err(status.message || '上次出库未成功，请检查后重试')
               })
             }}
+            onRetry={scanAction.canRetry ? () => { void scanAction.retryPending() } : undefined}
             onClear={() => scanAction.clearPending()}
             onDismissError={() => scanAction.clearError()}
           />
@@ -146,7 +159,12 @@ export default function PdaTransferOutPage() {
         title="调出仓扫码出库"
         subtitle={`${order.orderNo} · ${order.fromWarehouseName} → ${order.toWarehouseName}`}
         onBack={() => navigate('/pda/transfer')}
-        right={<SoftStatusLabel label={`调出仓：${order.fromWarehouseName}`} tone="info" />}
+        right={
+          <div className="flex items-center gap-1.5">
+            <SoftStatusLabel label={`调出仓：${order.fromWarehouseName}`} tone="info" />
+            <PdaRefreshButton onRefresh={() => { void refetch() }} />
+          </div>
+        }
       />
       <PdaFlash flash={flash} />
 

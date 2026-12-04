@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react'
 import { getEffectiveApiOrigin } from '@/config/api'
 import { payloadClient as apiClient } from '@/api/client'
 import { useAuthStore } from '@/store/authStore'
+import { usePermission } from '@/hooks/usePermission'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import { isElectronRuntime } from '@/lib/platform'
 import { preparePrintJobContent } from '@/lib/printJobContent'
 import { reportPrintOutcomeWithRetry } from '@/lib/desktopLocalPrint'
@@ -95,12 +97,20 @@ async function printClaimedJob(info: ClientInfo, job: ClaimedJob) {
   await completeClientJob(info, job.id, job.ackToken).catch(() => {})
 }
 
+export const PRINT_CLIENT_REGISTERED_EVENT = 'flowcube:print-client-registered'
+
 export default function DesktopPrintClientBridge() {
   const [registrationRequired, setRegistrationRequired] = useState(false)
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated)
+  const { can } = usePermission()
+  const canConsumePrint = can(PERMISSIONS.PRINT_CLIENT_CONSUME)
 
   useEffect(() => {
-    if (!isElectronRuntime() || !isAuthenticated) return
+    if (!isElectronRuntime() || !isAuthenticated || !canConsumePrint) {
+      setRegistrationRequired(false)
+      setDesktopClientId(null)
+      return
+    }
     if (typeof window.flowcubeDesktop?.printZpl !== 'function') return
 
     let cancelled = false
@@ -203,20 +213,34 @@ export default function DesktopPrintClientBridge() {
       void runClaim(false)
     })
 
+    // 管理员在本机重新注册工作站凭据后立即清理旧缓存并重新心跳领取，无需重启桌面端
+    const handleRegistered = () => {
+      cachedInfo = null
+      claimBackoffIdx = 0
+      setRegistrationRequired(false)
+      if (claimTimer != null) {
+        window.clearTimeout(claimTimer)
+        claimTimer = null
+      }
+      void runClaim(true)
+    }
+    window.addEventListener(PRINT_CLIENT_REGISTERED_EVENT, handleRegistered)
+
     // 启动首轮完成心跳与领取；后续心跳（20s，低于后端 30s 离线阈值）与自适应退避领取（4s→8s→15s）解耦。
     void runClaim(true)
     const heartbeatTimer = window.setInterval(() => { void sendHeartbeat() }, 20_000)
 
     return () => {
       cancelled = true
+      window.removeEventListener(PRINT_CLIENT_REGISTERED_EVENT, handleRegistered)
       registerPrintPoller(null)
       setDesktopClientId(null)
       window.clearInterval(heartbeatTimer)
       if (claimTimer != null) window.clearTimeout(claimTimer)
     }
-  }, [isAuthenticated])
+  }, [isAuthenticated, canConsumePrint])
 
-  return registrationRequired && isAuthenticated ? (
+  return registrationRequired && isAuthenticated && canConsumePrint ? (
     <div
       role="status"
       className="fixed bottom-4 right-4 z-[45] max-w-md rounded-xl border border-warning/40 bg-popover px-4 py-3 text-sm text-warning-ink shadow-lg"

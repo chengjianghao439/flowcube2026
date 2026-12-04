@@ -1,27 +1,22 @@
 import { qty as formatQty } from '@/lib/format'
-import PdaOverviewText from '@/components/pda/PdaOverviewText'
-import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
 /**
  * PDA 打包作业
  * 路由：/pda/pack
  */
-import { Package as PackageIcon, CircleCheck, Ban, PartyPopper } from 'lucide-react'
+import { Package as PackageIcon, PartyPopper } from 'lucide-react'
 import { useState, useCallback, useEffect, useMemo, useRef } from 'react'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { parseBarcode } from '@/utils/barcode'
 import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
-import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
+import PdaHeader from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
-import PdaDialog from '@/components/pda/PdaDialog'
 import PdaFlash from '@/components/pda/PdaFlash'
 import { PdaEmptyCard, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import PdaStat, { PdaStatGrid } from '@/components/pda/PdaStat'
 import { Button } from '@/components/ui/button'
-import { SoftStatusLabel } from '@/components/shared/StatusBadge'
-import { WT_PRIORITY_TONE } from '@/constants/warehouseTaskStatus'
-import { getTaskByIdApi, getTasksApi, packDoneApi } from '@/api/warehouse-tasks'
+import { getTaskByIdApi, packDoneApi } from '@/api/warehouse-tasks'
 import { WT_STATUS } from '@/constants/warehouseTaskStatus'
 import { getPackagesApi, createPackageApi, addPackageItemApi, removePackageItemApi, voidPackageApi, finishPackageApi, printPackageLabelApi } from '@/api/packages'
 import type { AddPackageItemPayload, PackageItem, RemovePackageItemResult } from '@/api/packages'
@@ -38,6 +33,12 @@ import { PdaTaskState } from '@/components/pda/PdaTaskState'
 import PdaDoneView from '@/components/pda/PdaDoneView'
 import PdaNextStep from '@/components/pda/PdaNextStep'
 import { PERMISSIONS } from '@/lib/permission-codes'
+import {
+  PackageCard,
+  PackSkuProgressCard,
+  TaskSelectStep,
+  VoidPackageDialog,
+} from './pack/PackComponents'
 
 function readPositiveId(value: string | undefined | null): number {
   const n = Number(value)
@@ -50,154 +51,6 @@ function packageLabelTraceMessage(job?: PackagePrintJob | null): string {
   if (clientOnline) return '箱贴已加入打印队列'
   if (hint?.code === 'client_not_bound') return '箱贴已入队，打印机未绑定客户端'
   return '箱贴已入队，打印客户端离线'
-}
-
-function TaskSelectStep({ onSelect }: { onSelect: (t: WarehouseTask) => void }) {
-  const navigate = useNavigate()
-  const { data, isLoading, isError, refetch } = useQuery({
-    queryKey: ['pda-pack-tasks'],
-    // 重进列表必须立刻取最新数据（2026-09-17 验收 ISSUE-017：新派发单据长时间看不到）
-    refetchOnMount: 'always',
-    refetchInterval: 20_000,
-    queryFn: () => getTasksApi({ status: WT_STATUS.PACKING, pageSize: 200 }),
-  })
-  const tasks = data?.list ?? []
-  return (
-    <div className="flex min-h-screen flex-col bg-background">
-      <PdaHeader
-        title="选择打包任务"
-        subtitle={`${tasks.length} 个待打包`}
-        onBack={() => navigate('/pda')}
-        right={<PdaRefreshButton onRefresh={() => { void refetch() }} />}
-      />
-      <div className="flex-1 overflow-y-auto">
-        <div className="max-w-md mx-auto px-4 py-4 space-y-3">
-          {isLoading && <PdaLoading className="h-40" />}
-          {isError && <PdaQueryError onRetry={() => { void refetch() }} />}
-          {!isLoading && !isError && tasks.length === 0 && (
-            <PdaEmptyCard icon={<PackageIcon className="h-12 w-12 text-muted-foreground" />} title="暂无待打包任务" />
-          )}
-          {!isError && tasks.map(task => (
-            <PdaCard key={task.id} onClick={() => onSelect(task)} className="w-full text-left space-y-1.5">
-              <div className="flex items-center justify-between">
-                <p className="font-mono text-sm font-semibold text-foreground">{task.taskNo}</p>
-                <SoftStatusLabel label={task.priorityName} tone={WT_PRIORITY_TONE[task.priority] ?? 'draft'} />
-              </div>
-              <PdaOverviewText>{task.customerName || '未知客户'}</PdaOverviewText>
-              <p className="text-xs text-muted-foreground">{task.warehouseName}</p>
-            </PdaCard>
-          ))}
-        </div>
-      </div>
-    </div>
-  )
-}
-
-function PackageCard({ pkg, active, onActivate, onFinish, finishing, onPrintLabel, printingLabel, onRemoveItem, removingItemId, onVoid, voiding }: {
-  pkg: Package; active: boolean
-  onActivate: () => void; onFinish: () => void; finishing: boolean
-  onPrintLabel: () => void; printingLabel: boolean
-  onRemoveItem: (itemId: number) => void; removingItemId: number | null
-  onVoid: () => void; voiding: boolean
-}) {
-  const [open, setOpen] = useState(active)
-  useEffect(() => {
-    if (active) setOpen(true)
-  }, [active])
-  const totalQty = pkg.items.reduce((s, i) => s + i.qty, 0)
-  const editable = active && pkg.status === 1
-  return (
-    <div className={`rounded-2xl border transition-all motion-reduce:transition-none ${
-      active ? 'border-primary bg-primary/5' : pkg.status === 2 ? 'border-success/30 bg-success/10' : pkg.status === 3 ? 'border-border bg-muted/20 opacity-60' : 'border-border bg-card'
-    }`}>
-      <button type="button" aria-expanded={open} onClick={() => { setOpen(o => !o); if (!active && pkg.status !== 3) onActivate() }}
-        className="w-full flex items-center justify-between rounded-2xl px-4 py-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-        <div className="flex items-center gap-2">
-          <span className="shrink-0">
-            {pkg.status === 2
-              ? <CircleCheck className="h-4 w-4 text-success-ink" />
-              : pkg.status === 3
-                ? <Ban className="h-4 w-4 text-muted-foreground" />
-                : <PackageIcon className={active ? 'h-4 w-4 text-primary' : 'h-4 w-4 text-muted-foreground'} />}
-          </span>
-          <div>
-            <p className="font-mono font-bold text-foreground text-sm [overflow-wrap:anywhere]">{pkg.barcode}</p>
-            {/* 种数按**商品**去重：装箱行按来源取货标签分行后，同一商品会有多行
-                （旧 SKU 一行 + 各取货标签各一行），不能拿行数当"种"数 */}
-            <p className="text-xs tabular-nums text-muted-foreground">{new Set(pkg.items.map(i => i.productId)).size} 种，{formatQty(totalQty)} 件</p>
-          </div>
-        </div>
-        <div className="flex items-center gap-2">
-          {active && pkg.status === 1 && <SoftStatusLabel label="装箱中" tone="active" />}
-          {pkg.status === 2 && <SoftStatusLabel label="已完成" tone="success" />}
-          {pkg.status === 3 && <SoftStatusLabel label="已作废" tone="draft" />}
-          <span className="text-muted-foreground text-xs">{open ? '▲' : '▼'}</span>
-        </div>
-      </button>
-      {open && (
-        <div className="border-t border-border px-4 pb-4 pt-3 space-y-2">
-          {pkg.items.length === 0 && <p className="text-sm text-muted-foreground text-center py-3">尚未添加商品</p>}
-          {pkg.items.map(item => (
-            <div key={item.id} className="flex items-center justify-between text-sm py-1.5 border-b border-border/50 last:border-0">
-              <div className="min-w-0">
-                <PdaProductIdentity code={item.productCode} name={item.productName} view="detail" />
-                {/* 来源取货标签：同一商品多行时靠这行才分得清哪一份是哪张码，避免移出错行 */}
-                <p className="text-xs text-muted-foreground mt-0.5">
-                  {item.labelBarcode ? `取货码 ${item.labelBarcode}` : '按商品码装箱'}
-                </p>
-              </div>
-              <div className="flex items-center gap-2 shrink-0 ml-2">
-                <p className="font-bold tabular-nums text-primary">{item.qty} <span className="text-xs font-normal text-muted-foreground">{item.unit}</span></p>
-                {editable && (
-                  <Button
-                    size="lg"
-                    variant="ghost"
-                    className="px-3 text-xs text-destructive-ink hover:text-destructive-ink"
-                    onClick={() => onRemoveItem(item.id)}
-                    disabled={removingItemId === item.id}
-                  >
-                    {removingItemId === item.id ? '移出中…' : '移出'}
-                  </Button>
-                )}
-              </div>
-            </div>
-          ))}
-          <Button
-            size="lg"
-            variant="outline"
-            className="px-3 w-full mt-2"
-            onClick={onPrintLabel}
-            disabled={printingLabel}
-          >
-            {printingLabel ? '打印中…' : '打印箱贴'}
-          </Button>
-          {/*
-            箱贴打印状态必须显示出来：完成打包要求箱贴打印成功（系统强制），
-            此前页面不显示打印状态，操作员只能反复点「完成打包并进入待出库」
-            （2026-09-17 验收 ISSUE-003）。
-          */}
-          <p className={`mt-1 text-xs ${
-            pkg.printStatus?.key === 'success' ? 'text-success-ink'
-              : pkg.printStatus?.key === 'failed' ? 'text-destructive-ink'
-                : 'text-warning-ink'
-          }`}>
-            箱贴：{pkg.printStatus?.label ?? '未生成箱贴'}
-            {pkg.printStatus?.errorMessage ? `（${pkg.printStatus.errorMessage}）` : ''}
-          </p>
-          {editable && pkg.items.length > 0 && (
-            <Button size="lg" className="px-3 w-full mt-1" onClick={onFinish} disabled={finishing}>
-              {finishing ? '处理中…' : '✓ 完成此箱'}
-            </Button>
-          )}
-          {editable && (
-            <Button size="lg" variant="outline" className="px-3 w-full mt-3 text-destructive-ink hover:text-destructive-ink" onClick={onVoid} disabled={voiding}>
-              {voiding ? '作废中…' : '作废本箱（装错重来）'}
-            </Button>
-          )}
-        </div>
-      )}
-    </div>
-  )
 }
 
 export default function PdaPackPage() {
@@ -1022,6 +875,9 @@ export default function PdaPackPage() {
             <PdaStat label="总件数" value={pkgError ? '—' : formatQty(totalItems)} />
           </PdaStatGrid>
 
+          {/* 待装商品进度 */}
+          {!pkgError && <PackSkuProgressCard taskItems={taskDetail.items} activeBoxes={activeBoxes} />}
+
           {/* 箱子列表 */}
           {pkgLoading && <PdaLoading className="h-24" />}
           {pkgError && <PdaQueryError onRetry={() => { void refetchPackages() }} />}
@@ -1130,35 +986,15 @@ export default function PdaPackPage() {
       </PdaBottomBar>
 
       {voidConfirmPkg && (
-        <PdaDialog
-          title="确认作废本箱"
-          description="作废后箱内已装商品将退回待装箱状态，该箱条码不可再继续使用。"
-          onDismiss={() => setVoidConfirmPkg(null)}
-          footer={
-            <div className="flex gap-2">
-              <Button variant="outline" size="lg" className="min-h-11 flex-1" onClick={() => setVoidConfirmPkg(null)}>
-                取消
-              </Button>
-              <Button
-                variant="destructive"
-                size="lg"
-                className="min-h-11 flex-1"
-                disabled={anySubmitBlocked}
-                onClick={() => {
-                  const target = voidConfirmPkg
-                  setVoidConfirmPkg(null)
-                  void runVoid(target)
-                }}
-              >
-                确认作废
-              </Button>
-            </div>
-          }
-        >
-          <p className="text-sm text-foreground">
-            待作废箱号：<span className="font-mono font-semibold">{voidConfirmPkg.barcode}</span>（已装 {formatQty(voidConfirmPkg.items.reduce((s, i) => s + i.qty, 0))} 件）
-          </p>
-        </PdaDialog>
+        <VoidPackageDialog
+          pkg={voidConfirmPkg}
+          disabled={anySubmitBlocked}
+          onCancel={() => setVoidConfirmPkg(null)}
+          onConfirm={(target) => {
+            setVoidConfirmPkg(null)
+            void runVoid(target)
+          }}
+        />
       )}
 
     </div>

@@ -71,6 +71,13 @@ async function getAll() {
 /**
  * 批量保存设置项。必须在事务里：这是「一个表单一次提交」的语义，
  * 逐条裸更新时中途失败会存下半套设置——用户看到的是保存失败，实际前几项已经生效了。
+ *
+ * 安全（2026-08-22 加固）：key 白名单——只允许更新系统声明的设置键，
+ * 防持 settings.update 权限者塞任意 key_name（如把审批阈值置 0 关闭审批）。
+ * 白名单 = 当前 sys_settings 表里已有的键；新增键需走迁移 seed。
+ * 2026-08-25 再收紧：type='image'/'timestamp' 的键（公司 Logo）禁止走本批量接口——
+ * 它们有独立的校验链路（POST /settings/logo 的位图魔术字节校验，禁用 SVG），
+ * 且基础参数表单一次提交会把整组键（含 logo 键的空值）打进来，不拦会误清 Logo。
  */
 async function updateMany(updates) {
   const entries = Object.entries(updates || {})

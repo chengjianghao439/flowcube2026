@@ -479,14 +479,25 @@ async function fetchRoleWorkbenchRows({ thresholds, scopeWarehouseIds = null, ba
   const oWh = saleDocumentScopeFilter(scopeWarehouseIds, 'o.id')
   // print_failure / waiting_putaway 经容器关联收货任务，用任务仓库过滤
   const cWh = scopeFilter(scopeWarehouseIds, 't.warehouse_id')
-  return {
-    pendingReceiveCount: await fetchOne(
+  const [
+    pendingReceiveCount,
+    pendingReceiveRows,
+    waitingPutawayCount,
+    waitingPutawayRows,
+    printFailureCount,
+    printFailureRows,
+    pendingShipCount,
+    pendingShipRows,
+    belowCostCount,
+    belowCostRows,
+  ] = await Promise.all([
+    fetchOne(
       `SELECT COUNT(*) AS count
        FROM inbound_tasks t
        WHERE t.deleted_at IS NULL AND t.status IN (1, 2)${tWh.sql}`,
       tWh.params,
     ),
-    pendingReceiveRows: await fetchMany(
+    fetchMany(
       `SELECT t.id,
               t.task_no AS title,
               CONCAT(COALESCE(t.supplier_name, '未知供应商'), ' · ', COALESCE(t.purchase_order_no, '混合采购')) AS subtitle,
@@ -502,7 +513,7 @@ async function fetchRoleWorkbenchRows({ thresholds, scopeWarehouseIds = null, ba
     ),
     // 待上架容器是 status=4（CONTAINER_STATUS.PENDING_PUTAWAY），此前这里写成 `status = 0`，
     // 容器根本没有 0 状态，条件恒不成立——岗位工作台/待办的「待上架」卡片一直是空的（2026-09-16 修复）。
-    waitingPutawayCount: await fetchOne(
+    fetchOne(
       `SELECT COUNT(*) AS count
        FROM inventory_containers c
        INNER JOIN inbound_tasks t ON t.id = c.inbound_task_id AND c.warehouse_id = t.warehouse_id
@@ -511,7 +522,7 @@ async function fetchRoleWorkbenchRows({ thresholds, scopeWarehouseIds = null, ba
          AND c.transfer_order_id IS NULL${cWh.sql}`,
       [CONTAINER_STATUS.PENDING_PUTAWAY, ...cWh.params],
     ),
-    waitingPutawayRows: await fetchMany(
+    fetchMany(
       `SELECT c.id,
               c.barcode AS title,
               CONCAT(COALESCE(t.task_no, '收货任务'), ' · ', COALESCE(c.source_ref_no, '待上架')) AS subtitle,
@@ -531,20 +542,19 @@ async function fetchRoleWorkbenchRows({ thresholds, scopeWarehouseIds = null, ba
        LIMIT ${take} OFFSET ${offset}`,
       [CONTAINER_STATUS.PENDING_PUTAWAY, ...cWh.params],
     ),
-    printFailureCount: await fetchOne(
+    fetchOne(
       `SELECT COUNT(*) AS count
        FROM print_jobs j
        INNER JOIN inventory_containers c ON c.id = j.ref_id AND j.ref_type = 'inventory_container'
        INNER JOIN inbound_tasks t ON t.id = c.inbound_task_id
        WHERE c.inbound_task_id IS NOT NULL
          AND (
-           (j.status = 3 AND IFNULL(j.error_message, '') <> 'no printer available')
-           OR (j.status IN (0, 1) AND TIMESTAMPDIFF(MINUTE, j.updated_at, NOW()) >= ?)
-           OR (j.status = 3 AND IFNULL(j.error_message, '') = 'no printer available')
+           j.status = 3
+           OR (j.status IN (0, 1) AND j.updated_at <= DATE_SUB(NOW(), INTERVAL ? MINUTE))
          )${cWh.sql}`,
       [Number(thresholds.printTimeoutMinutes), ...cWh.params],
     ),
-    printFailureRows: await fetchMany(
+    fetchMany(
       `SELECT j.id AS id,
               COALESCE(t.task_no, '收货任务') AS title,
               CONCAT(COALESCE(c.barcode, '库存条码'), ' · ', COALESCE(j.status, 'queued')) AS subtitle,
@@ -561,21 +571,20 @@ async function fetchRoleWorkbenchRows({ thresholds, scopeWarehouseIds = null, ba
        LEFT JOIN inbound_tasks t ON t.id = c.inbound_task_id
        WHERE c.inbound_task_id IS NOT NULL
          AND (
-           (j.status = 3 AND IFNULL(j.error_message, '') <> 'no printer available')
-           OR (j.status IN (0, 1) AND TIMESTAMPDIFF(MINUTE, j.updated_at, NOW()) >= ?)
-           OR (j.status = 3 AND IFNULL(j.error_message, '') = 'no printer available')
+           j.status = 3
+           OR (j.status IN (0, 1) AND j.updated_at <= DATE_SUB(NOW(), INTERVAL ? MINUTE))
          )${cWh.sql}
        ORDER BY j.updated_at DESC,j.id DESC
        LIMIT ${take} OFFSET ${offset}`,
       [Number(thresholds.printTimeoutMinutes), ...cWh.params],
     ),
-    pendingShipCount: await fetchOne(
+    fetchOne(
       `SELECT COUNT(*) AS count
        FROM sale_orders o
        WHERE o.deleted_at IS NULL AND o.status IN (2, 3, 6)${oWh.sql}`,
       oWh.params,
     ),
-    pendingShipRows: await fetchMany(
+    fetchMany(
       `SELECT o.id,
               o.order_no AS title,
               CONCAT(COALESCE(o.customer_name, '未知客户'), ' · ', COALESCE(o.warehouse_name, '未知仓库')) AS subtitle,
@@ -589,7 +598,7 @@ async function fetchRoleWorkbenchRows({ thresholds, scopeWarehouseIds = null, ba
        LIMIT ${take} OFFSET ${offset}`,
       oWh.params,
     ),
-    belowCostCount: await fetchOne(
+    fetchOne(
       `SELECT COUNT(DISTINCT o.id) AS count
        FROM sale_orders o
        INNER JOIN sale_order_items soi ON soi.order_id = o.id
@@ -602,7 +611,7 @@ async function fetchRoleWorkbenchRows({ thresholds, scopeWarehouseIds = null, ba
          AND soi.unit_price < p.cost_price${oWh.sql}`,
       oWh.params,
     ),
-    belowCostRows: await fetchMany(
+    fetchMany(
       `SELECT o.id,
               o.order_no AS title,
               CONCAT(COALESCE(o.customer_name, '未知客户'), ' · 低于进价 ', COUNT(*) , ' 行') AS subtitle,
@@ -624,6 +633,18 @@ async function fetchRoleWorkbenchRows({ thresholds, scopeWarehouseIds = null, ba
        LIMIT ${take} OFFSET ${offset}`,
       oWh.params,
     ),
+  ])
+  return {
+    pendingReceiveCount,
+    pendingReceiveRows,
+    waitingPutawayCount,
+    waitingPutawayRows,
+    printFailureCount,
+    printFailureRows,
+    pendingShipCount,
+    pendingShipRows,
+    belowCostCount,
+    belowCostRows,
   }
 }
 
@@ -774,294 +795,7 @@ async function fetchReconciliationRows({ type = 1, startDate = null, endDate = n
   return { typeNum, pageNum, pageSizeNum, summaryRow, countRow, rows }
 }
 
-async function fetchProfitAnalysisRows({ startDate = null, endDate = null, scopeWarehouseIds = null } = {}) {
-  const inventoryDisplayProjectionSql = getInventoryDisplayProjectionSql()
-  const saleDate = buildDateFilter('so.created_at', startDate, endDate)
-  const soWh = saleReportScope(scopeWarehouseIds)
-  const ipWh = scopeFilter(scopeWarehouseIds, 'ip.warehouse_id')
-  const lWh = scopeFilter(scopeWarehouseIds, 'l.warehouse_id')
-  const saleWhere = `WHERE so.deleted_at IS NULL AND so.status = 4${saleDate.sql}${soWh.sql}`
-  const saleParams = [...saleDate.params, ...soWh.params]
-  // total_amount 为折前原值；净额沿用 getNetOrderAmount 的非负折扣/净额口径。
-  // 先聚合成一单一行，再累加净额，防止明细 JOIN 重复销售额。
-  const saleOrderSql = `SELECT
-       so.id, so.order_no, so.customer_name, so.warehouse_name, so.created_at,
-       GREATEST(0, GREATEST(0, so.total_amount) - GREATEST(0, COALESCE(so.discount_amount, 0))) AS total_amount,
-       COALESCE(SUM(soi.amount), 0) AS items_amount,
-       COALESCE(SUM(soi.quantity * COALESCE(soi.cost_snapshot, NULLIF(p.cost_price, 0), 0)), 0) AS cost_amount,
-       /* 成本基准（2026-09-27 P2 修复）：不再拿 p.sale_price 当成本——用售价当成本会让毛利失真。
-          回退只保留迁移 119 已定的「非零现价进价」，并把两种非快照情形分开暴露，供页面与导出提示：
-          estimated = 快照为空但进价 > 0（按当前进价估算）；missing = 快照为空且无进价（成本缺失，记 0）。 */
-       COALESCE(SUM(CASE WHEN soi.cost_snapshot IS NULL AND COALESCE(p.cost_price, 0) <> 0
-                         THEN soi.quantity * p.cost_price ELSE 0 END), 0) AS estimated_cost_amount,
-       COALESCE(SUM(CASE WHEN soi.cost_snapshot IS NULL AND COALESCE(p.cost_price, 0) = 0 THEN 1 ELSE 0 END), 0) AS missing_cost_line_count
-     FROM sale_orders so
-     INNER JOIN sale_order_items soi ON soi.order_id = so.id
-     INNER JOIN product_items p ON p.id = soi.product_id
-     ${saleWhere}
-     GROUP BY so.id`
-
-  const summaryRow = await fetchOne(
-    `SELECT COALESCE(SUM(s.total_amount), 0) AS saleAmount,
-            COALESCE(SUM(s.cost_amount), 0) AS costAmount,
-            COALESCE(SUM(s.estimated_cost_amount), 0) AS estimatedCostAmount,
-            COALESCE(SUM(s.missing_cost_line_count), 0) AS missingCostLineCount
-     FROM (${saleOrderSql}) s`,
-    saleParams,
-  )
-
-  const saleRows = await fetchMany(
-    `SELECT s.*, s.total_amount - s.cost_amount AS gross_profit
-     FROM (${saleOrderSql}) s
-     ORDER BY gross_profit DESC, s.created_at DESC, s.id DESC
-     LIMIT 20`,
-    saleParams,
-  )
-
-  // 商品收入按明细金额占整单明细总额的比例分摊净销售额；零金额单不除零。
-  // 中间值不按分截断，避免多行分摊反复舍入；展示/导出各自格式化金额。
-  const productRevenue = 'COALESCE(SUM(so.total_amount * soi.amount / NULLIF(so.items_amount, 0)), 0)'
-  const productCost = 'COALESCE(SUM(soi.quantity * COALESCE(soi.cost_snapshot, NULLIF(p.cost_price, 0), 0)), 0)'
-  const productRows = await fetchMany(
-    `SELECT
-       p.id, p.code, p.name, p.unit, p.article_number, p.spec, p.color,
-       COALESCE(SUM(soi.quantity), 0) AS total_qty,
-       ${productRevenue} AS revenue_amount,
-       ${productCost} AS cost_amount,
-       ${productRevenue} - ${productCost} AS gross_profit,
-       /* 行级成本来源（2026-09-27）：与销售榜同口径，沿用本次聚合、不额外查询。
-          缺失成本的商品会顶着 100% 毛利排在榜首，必须能在**这一行**看出它不可靠。 */
-       COALESCE(SUM(CASE WHEN soi.cost_snapshot IS NULL AND COALESCE(p.cost_price,0) <> 0
-                         THEN soi.quantity * p.cost_price ELSE 0 END), 0) AS estimated_cost_amount,
-       COALESCE(SUM(CASE WHEN soi.cost_snapshot IS NULL AND COALESCE(p.cost_price,0) = 0 THEN 1 ELSE 0 END), 0) AS missing_cost_line_count
-     FROM (${saleOrderSql}) so
-     INNER JOIN sale_order_items soi ON soi.order_id = so.id
-     INNER JOIN product_items p ON p.id = soi.product_id
-     GROUP BY p.id, p.code, p.name, p.unit, p.article_number, p.spec, p.color
-     ORDER BY gross_profit DESC, revenue_amount DESC, p.id ASC
-     LIMIT 20`,
-    saleParams,
-  )
-
-  const stockFrom = `FROM ${inventoryDisplayProjectionSql} ip
-     INNER JOIN product_items p ON p.id = ip.product_id
-     INNER JOIN inventory_warehouses w ON w.id = ip.warehouse_id
-     WHERE p.deleted_at IS NULL AND w.deleted_at IS NULL${ipWh.sql}`
-  const stockSummaryRow = await fetchOne(
-    `SELECT COALESCE(SUM(ip.quantity * COALESCE(NULLIF(p.cost_price, 0), p.sale_price, 0)), 0) AS stockValue
-     ${stockFrom}`,
-    ipWh.params,
-  )
-  const stockRows = await fetchMany(
-    `SELECT
-       p.id, p.code, p.name, p.unit, p.article_number, p.spec, p.color,
-       w.id AS warehouse_id, w.name AS warehouse_name,
-       SUM(ip.quantity) AS total_qty,
-       SUM(ip.quantity * COALESCE(NULLIF(p.cost_price, 0), p.sale_price, 0)) AS total_value
-     ${stockFrom}
-     GROUP BY p.id, p.code, p.name, p.unit, p.article_number, p.spec, p.color, w.id, w.name
-     ORDER BY total_value DESC, p.id ASC, w.id ASC
-     LIMIT 30`,
-    ipWh.params,
-  )
-
-  // 汇总和排行复用同一未截断集合；库存与最近出库都限定在授权、未删除仓库。
-  const slowFrom = `FROM product_items p
-     INNER JOIN (
-       SELECT ip.product_id, SUM(ip.quantity) AS qty,
-              SUM(ip.quantity * COALESCE(NULLIF(p.cost_price, 0), p.sale_price, 0)) AS value
-       ${stockFrom}
-       GROUP BY ip.product_id
-     ) st ON st.product_id = p.id
-     LEFT JOIN (
-       SELECT l.product_id,
-              MAX(l.created_at) AS last_outbound_at,
-              SUM(CASE WHEN l.created_at >= DATE_SUB(CURDATE(), INTERVAL 90 DAY) THEN l.quantity ELSE 0 END) AS outbound_90d
-       FROM inventory_logs l
-       INNER JOIN inventory_warehouses w ON w.id = l.warehouse_id AND w.deleted_at IS NULL
-       WHERE l.type = 2${lWh.sql}
-       GROUP BY l.product_id
-     ) lo ON lo.product_id = p.id
-     WHERE p.deleted_at IS NULL AND st.qty > 0
-       AND (lo.last_outbound_at IS NULL OR lo.last_outbound_at < DATE_SUB(CURDATE(), INTERVAL 90 DAY))`
-  const slowParams = [...ipWh.params, ...lWh.params]
-  const slowSummaryRow = await fetchOne(
-    `SELECT COUNT(*) AS slowMovingCount, COALESCE(SUM(st.value), 0) AS slowMovingValue
-     ${slowFrom}`,
-    slowParams,
-  )
-  const slowRows = await fetchMany(
-    `SELECT
-       p.id, p.code, p.name, p.unit, p.article_number, p.spec, p.color,
-       st.qty AS current_qty, st.value AS stock_value,
-       lo.last_outbound_at, COALESCE(lo.outbound_90d, 0) AS outbound_90d
-     ${slowFrom}
-     ORDER BY stock_value DESC, current_qty DESC, p.id ASC
-     LIMIT 30`,
-    slowParams,
-  )
-
-  return { summaryRow, stockSummaryRow, slowSummaryRow, saleRows, productRows, stockRows, slowRows }
-}
-
-/** 统一验证 KPI 月份与窗口；所有边界均须是 MySQL DATE 支持的月份首日。 */
-function normalizeKpiParams({ period = null, offsetPeriods = -1, months = 12, scopeWarehouseIds = null } = {}) {
-  const selected = period == null || period === '' ? beijingTodayYmd().slice(0, 7) : period
-  if (typeof selected !== 'string' || !/^[1-9]\d{3}-(?:0[1-9]|1[0-2])$/.test(selected)) {
-    throw new AppError('统计月份无效，请使用 YYYY-MM 格式和有效年月', 400, 'KPI_INVALID_PERIOD')
-  }
-  const offset = Number(offsetPeriods)
-  const count = Number(months)
-  if (!Number.isInteger(offset) || offset < -36 || offset > 36) {
-    throw new AppError('对比月份偏移必须是 -36 到 36 的整数', 400, 'KPI_INVALID_OFFSET')
-  }
-  if (!Number.isInteger(count) || count < 1 || count > 36) {
-    throw new AppError('趋势月份数必须是 1 到 36 的整数', 400, 'KPI_INVALID_MONTHS')
-  }
-  // 提前验证当期、对比期及趋势两端，不能先执行一部分查询再遇到越界日期。
-  for (const delta of [1, offset, offset + 1, -(count - 1)]) shiftKpiMonth(selected, delta)
-  return { period: selected, offsetPeriods: offset, months: count, scopeWarehouseIds }
-}
-
-function shiftKpiMonth(period, delta) {
-  const [year, month] = period.split('-').map(Number)
-  const serial = year * 12 + month - 1 + delta
-  const shiftedYear = Math.floor(serial / 12)
-  if (shiftedYear < 1000 || shiftedYear > 9999) {
-    throw new AppError('统计日期窗口超出支持范围（1000 至 9999 年）', 400, 'KPI_PERIOD_OUT_OF_RANGE')
-  }
-  return `${shiftedYear}-${String(serial % 12 + 1).padStart(2, '0')}`
-}
-
-// 销售报表与销售列表使用同一整单权限：不能展示含越权明细仓的局部销售单。
-function saleReportScope(scopeWarehouseIds) {
-  const wh = scopeFilter(scopeWarehouseIds, 'so.warehouse_id')
-  if (!Array.isArray(scopeWarehouseIds) || !scopeWarehouseIds.length) return wh
-  return {
-    sql: `${wh.sql} AND NOT EXISTS (SELECT 1 FROM sale_order_items si_scope WHERE si_scope.order_id = so.id AND si_scope.warehouse_id NOT IN (?))`,
-    params: [...wh.params, scopeWarehouseIds],
-  }
-}
-
-// 与利润分析的净额、成本快照一致；KPI 日期仍用 sale_date，先得到一单一行。
-function kpiSalesQuery(start, end, scopeWarehouseIds) {
-  const wh = saleReportScope(scopeWarehouseIds)
-  return {
-    sql: `SELECT so.id, so.sale_date, so.warehouse_id, so.warehouse_name,
-            GREATEST(0, GREATEST(0, so.total_amount) - GREATEST(0, COALESCE(so.discount_amount, 0))) AS gmv,
-            COALESCE(SUM(soi.quantity * COALESCE(soi.cost_snapshot, NULLIF(p.cost_price, 0), 0)), 0) AS cost,
-            /* 与利润分析同口径（2026-09-27 P2 修复）：不再用售价当成本，并把估算与缺失分开暴露 */
-            COALESCE(SUM(CASE WHEN soi.cost_snapshot IS NULL AND COALESCE(p.cost_price,0) <> 0
-                              THEN soi.quantity * p.cost_price ELSE 0 END), 0) AS estimated_cost_amount,
-            COALESCE(SUM(CASE WHEN soi.cost_snapshot IS NULL AND COALESCE(p.cost_price,0) = 0 THEN 1 ELSE 0 END), 0) AS missing_cost_line_count
-          FROM sale_orders so
-          INNER JOIN sale_order_items soi ON soi.order_id = so.id
-          INNER JOIN product_items p ON p.id = soi.product_id
-          WHERE so.deleted_at IS NULL AND so.status = 4
-            AND so.sale_date >= ? AND so.sale_date < ?${wh.sql}
-          GROUP BY so.id`,
-    params: [start, end, ...wh.params],
-  }
-}
-
-function kpiReceiptsQuery(start, end, scopeWarehouseIds) {
-  const wh = saleReportScope(scopeWarehouseIds)
-  // 不限仓时保留公司全部 type=2 分录，包括手工/历史无来源款。
-  // 有范围时，只有来源销售整单可查看才能归属；不依订单出库状态过滤已发生的回款。
-  const receiptScope = !Array.isArray(scopeWarehouseIds) ? ''
-    : ` AND EXISTS (SELECT 1 FROM sale_orders so WHERE so.id = pr.order_id AND so.deleted_at IS NULL${wh.sql})`
-  return {
-    sql: `FROM payment_entries pe
-          INNER JOIN payment_records pr ON pr.id = pe.record_id AND pr.type = 2
-          WHERE pe.payment_date >= ? AND pe.payment_date < ?${receiptScope}`,
-    params: [start, end, ...wh.params],
-  }
-}
-
-function mapKpiValues(sale = {}, received = 0) {
-  const gmv = Number(sale.gmv || 0)
-  const cost = Number(sale.cost || 0)
-  const orderCount = Number(sale.orderCount || 0)
-  return {
-    gmv: Math.round(gmv * 100) / 100,
-    grossProfit: Math.round((gmv - cost) * 100) / 100,
-    orderCount,
-    received: Math.round(Number(received || 0) * 100) / 100,
-    avgOrderValue: orderCount > 0 ? Math.round((gmv / orderCount) * 100) / 100 : 0,
-    // 成本基准提示（2026-09-27 P2）：只有当期/对比期的外层查询聚合了这两列才输出。
-    // `fetchKpiTrendRows` / `fetchKpiByWarehouseRows` 的外层 SQL 没有这两列，且它们同样调用本函数——
-    // 若在这里无条件输出，就会**伪报 0**，让调用方误以为"没有估算、也没有缺失"。故以键是否存在为准。
-    ...(sale.estimatedCostAmount === undefined ? {} : {
-      estimatedCostAmount: Math.round(Number(sale.estimatedCostAmount || 0) * 100) / 100,
-      missingCostLineCount: Number(sale.missingCostLineCount || 0),
-    }),
-  }
-}
-
-/** KPI 当期与对比期：销售按业务日期，回款按到账日期，均用半开月区间。 */
-async function fetchKpiRows(params = {}) {
-  const { period, offsetPeriods, scopeWarehouseIds } = normalizeKpiParams(params)
-  const prevPeriod = shiftKpiMonth(period, offsetPeriods)
-  const readMonth = async (month) => {
-    const start = `${month}-01`
-    const end = `${shiftKpiMonth(month, 1)}-01`
-    const saleQuery = kpiSalesQuery(start, end, scopeWarehouseIds)
-    const receiptQuery = kpiReceiptsQuery(start, end, scopeWarehouseIds)
-    const sale = await fetchOne(
-      `SELECT COALESCE(SUM(s.gmv), 0) AS gmv, COALESCE(SUM(s.cost), 0) AS cost, COUNT(*) AS orderCount,
-              COALESCE(SUM(s.estimated_cost_amount), 0) AS estimatedCostAmount,
-              COALESCE(SUM(s.missing_cost_line_count), 0) AS missingCostLineCount
-       FROM (${saleQuery.sql}) s`, saleQuery.params,
-    )
-    const receipt = await fetchOne(`SELECT COALESCE(SUM(pe.amount), 0) AS received ${receiptQuery.sql}`, receiptQuery.params)
-    return mapKpiValues(sale, receipt.received)
-  }
-  return { period, prevPeriod, current: await readMonth(period), previous: await readMonth(prevPeriod) }
-}
-
-/** 最近 N 个月（含所选月）；查询在数据库截断至下月首日，空月补零。 */
-async function fetchKpiTrendRows(params = {}) {
-  const { period, months, scopeWarehouseIds } = normalizeKpiParams(params)
-  const start = `${shiftKpiMonth(period, -(months - 1))}-01`
-  const end = `${shiftKpiMonth(period, 1)}-01`
-  const saleQuery = kpiSalesQuery(start, end, scopeWarehouseIds)
-  const receiptQuery = kpiReceiptsQuery(start, end, scopeWarehouseIds)
-  const saleRows = await fetchMany(
-    `SELECT DATE_FORMAT(s.sale_date, '%Y-%m') AS month,
-            COALESCE(SUM(s.gmv), 0) AS gmv, COALESCE(SUM(s.cost), 0) AS cost, COUNT(*) AS orderCount
-     FROM (${saleQuery.sql}) s
-     GROUP BY month ORDER BY month ASC`, saleQuery.params,
-  )
-  const receiptRows = await fetchMany(
-    `SELECT DATE_FORMAT(pe.payment_date, '%Y-%m') AS month, COALESCE(SUM(pe.amount), 0) AS received
-     ${receiptQuery.sql}
-     GROUP BY month ORDER BY month ASC`, receiptQuery.params,
-  )
-  const saleMap = new Map(saleRows.map(r => [r.month, r]))
-  const receiptMap = new Map(receiptRows.map(r => [r.month, r.received]))
-  return Array.from({ length: months }, (_, i) => {
-    const month = shiftKpiMonth(period, i - (months - 1))
-    return { month, ...mapKpiValues(saleMap.get(month), receiptMap.get(month)) }
-  })
-}
-
-/** 分仓归属沿用订单头；按仓库 ID 合并历史名称变化，已删除仓的历史销售保留。 */
-async function fetchKpiByWarehouseRows(params = {}) {
-  const { period, scopeWarehouseIds } = normalizeKpiParams(params)
-  const saleQuery = kpiSalesQuery(`${period}-01`, `${shiftKpiMonth(period, 1)}-01`, scopeWarehouseIds)
-  const rows = await fetchMany(
-    `SELECT s.warehouse_id, COALESCE(MAX(w.name), MAX(s.warehouse_name)) AS warehouse_name,
-            COALESCE(SUM(s.gmv), 0) AS gmv, COALESCE(SUM(s.cost), 0) AS cost, COUNT(*) AS orderCount
-     FROM (${saleQuery.sql}) s
-     LEFT JOIN inventory_warehouses w ON w.id = s.warehouse_id
-     GROUP BY s.warehouse_id
-     ORDER BY gmv DESC, s.warehouse_id ASC`, saleQuery.params,
-  )
-  return rows.map(r => {
-    const { received: _received, ...values } = mapKpiValues(r)
-    return { warehouseId: Number(r.warehouse_id), warehouseName: r.warehouse_name, ...values }
-  })
-}
+const lazyKpiProfit = (fnName) => (...args) => require("./reports.kpi-profit.query")[fnName](...args)
 
 /**
  * 采购价格趋势（P2 报表增强）：按商品返回采购单明细行的逐单均价时间序列。
@@ -1098,10 +832,10 @@ module.exports = {
   fetchWarehouseOpsRows,
   fetchRoleWorkbenchRows,
   fetchReconciliationRows,
-  fetchProfitAnalysisRows,
-  normalizeKpiParams,
-  fetchKpiRows,
-  fetchKpiTrendRows,
-  fetchKpiByWarehouseRows,
+  fetchProfitAnalysisRows: lazyKpiProfit("fetchProfitAnalysisRows"),
+  normalizeKpiParams: lazyKpiProfit("normalizeKpiParams"),
+  fetchKpiRows: lazyKpiProfit("fetchKpiRows"),
+  fetchKpiTrendRows: lazyKpiProfit("fetchKpiTrendRows"),
+  fetchKpiByWarehouseRows: lazyKpiProfit("fetchKpiByWarehouseRows"),
   fetchPurchasePriceTrend,
 }

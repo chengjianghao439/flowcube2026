@@ -270,15 +270,19 @@ test('出库拒绝错误码类型时解释物流条码要求，不发查询或�
   await retained(input, 'I000011')
 })
 
-test('出库读取成功仍等待真实出库结果；明确写拒绝保留原输入', async () => {
+test('出库扫码核对后须点击确认出库才发起写请求；明确写拒绝展示真实原因', async () => {
   lookup = () => parcel; const pending = deferred(); write = () => pending.promise
   await mount(<Ship />); const input = await inputBarcode('L000007'); await enter(input)
+  // 2026-12-03 逐箱核对策略：扫完箱码仅完成核对，不自动发起出库
+  expect(requests.some(r => r.method === 'put')).toBe(false)
+  const confirmBtn = [...host.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('确认本任务出库'))!
+  expect(confirmBtn.disabled).toBe(false)
+  await act(async () => { confirmBtn.click() })
   await vi.waitFor(() => expect(requests.some(r => r.method === 'put')).toBe(true))
-  expect(manualInput()).toBe(input)
   const config = requests.find(r => r.method === 'put')!
   await act(async () => { try { rejected(config, 409, '箱贴尚未打印，不能出库', 'PACKAGE_NOT_READY') } catch (error) { pending.reject(error) } }); await settle()
   expect(host.querySelector('[role="alert"]')?.textContent).toContain('箱贴尚未打印')
-  await retained(input, 'L000007')
+  expect(host.textContent).toContain('WT007')
 })
 
 test('分拣错格和明确写失败保留第二步目标与手输', async () => {
@@ -302,15 +306,26 @@ test('分拣写已确认成功，后续状态读取失败不会伪装本次写�
   expect(requests.filter(r => r.method === 'put')).toHaveLength(1)
 })
 
-test.each([{ name: '分拣', page: <Sort />, barcode: 'A01' }, { name: '出库', page: <Ship />, barcode: 'L000007' }])('$name：真实5xx保留原请求，手输不能换键重发，只查询原回执', async ({ page, name, barcode }) => {
+test.each([{ name: '分拣', page: <Sort />, barcode: 'A01' }, { name: '出库', page: <Ship />, barcode: 'L000007' }])('$name：真实5xx保留原请求，不能换键重发，只查询原回执', async ({ page, name, barcode }) => {
   lookup = () => name === '分拣' ? product : parcel
   write = config => rejected(config, 503, '网络中断', 'SERVICE_UNAVAILABLE')
   await mount(page)
   if (name === '分拣') await enter(await inputBarcode('P003'))
   const input = await inputBarcode(barcode); await enter(input)
+  if (name === '出库') {
+    const confirmBtn = [...host.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('确认本任务出库'))!
+    await act(async () => { confirmBtn.click() })
+  }
   await vi.waitFor(() => expect(host.textContent).toContain('结果待确认'))
-  expect(manualInput()).toBe(input); expect(input.readOnly || input.disabled).toBe(true)
-  await enter(input); await settle()
+  if (name === '分拣') {
+    expect(manualInput()).toBe(input); expect(input.readOnly || input.disabled).toBe(true)
+    await enter(input); await settle()
+  } else {
+    const confirmBtn = [...host.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('确认本任务出库'))
+    expect(confirmBtn?.disabled).toBe(true)
+    const verifyBtn = [...host.querySelectorAll<HTMLButtonElement>('button')].find(b => visible(b) && b.textContent === '确认上次结果')!
+    await act(async () => { verifyBtn.click() }); await settle()
+  }
   const writes = requests.filter(r => r.method === 'put')
   expect(writes).toHaveLength(1)
   expect(writes[0].headers.get('X-Request-Key')).toBeTruthy()
@@ -322,23 +337,30 @@ test.each([{ name: '分拣', page: <Sort />, barcode: 'A01' }, { name: '出库',
 test.each([
   { name: '分拣', page: <Sort />, code: 'A01', result: 'success' }, { name: '分拣', page: <Sort />, code: 'A01', result: 'failed' },
   { name: '出库', page: <Ship />, code: 'L000007', result: 'success' }, { name: '出库', page: <Ship />, code: 'L000007', result: 'failed' },
-])('$name原键回执$result后才清理或恢复原手输，不再写入', async ({ name, page, code, result }) => {
+])('$name原键回执$result后才清理或恢复交互，不再写入', async ({ name, page, code, result }) => {
   lookup = () => name === '分拣' ? product : parcel
   write = config => rejected(config, 503, '网络中断', 'SERVICE_UNAVAILABLE')
   await mount(page)
   if (name === '分拣') await enter(await inputBarcode('P003'))
   const input = await inputBarcode(code); await enter(input)
+  if (name === '出库') {
+    const confirmBtn = [...host.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('确认本任务出库'))!
+    await act(async () => { confirmBtn.click() })
+  }
   // 只读也覆盖原键持久化前的提交阶段；真实恢复入口挂载且可点击才可核原结果。
   await vi.waitFor(() => expect([...host.querySelectorAll('button')].some(button => visible(button) && button.textContent === '确认上次结果' && !button.disabled)).toBe(true))
-  expect(input.readOnly).toBe(true)
+  if (name === '分拣') expect(input.readOnly).toBe(true)
   receipt = () => ({ status: result, data: name === '出库' ? {taskId: parcel.warehouseTaskId} : { allSorted: false, progress: '2/4' }, message: '已确认原结果' })
   await act(async () => { [...host.querySelectorAll('button')].find(b => b.textContent === '确认上次结果')!.click() }); await settle()
   if (result === 'success') {
     await vi.waitFor(() => expect(manualInput()).toBeUndefined())
     expect(host.textContent).not.toContain('请将以下商品放入指定分拣格')
-  } else {
+  } else if (name === '分拣') {
     await retained(input, code); expect(input.readOnly).toBe(false)
-    if (name === '分拣') expect(host.textContent).toContain('请将以下商品放入指定分拣格')
+    expect(host.textContent).toContain('请将以下商品放入指定分拣格')
+  } else {
+    const confirmBtn = [...host.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('确认本任务出库'))!
+    expect(confirmBtn.disabled).toBe(false)
   }
   expect(requests.filter(r => r.method === 'put')).toHaveLength(1)
 })

@@ -122,8 +122,11 @@ export const getExpenseClaimsApi = (p: object) =>
     '/finance/expense-claims', { params: p })
 export const getExpenseClaimApi = (id: number) =>
   client.get<ExpenseClaim & { items: ExpenseClaimItem[] }>(`/finance/expense-claims/${id}`)
-export const createExpenseClaimApi = (d: { title?: string; items: ExpenseClaimItem[]; remark?: string }) =>
-  client.post<{ id:number; claimNo:string; totalAmount:number }>('/finance/expense-claims', d)
+export const createExpenseClaimApi = (d: { title?: string; items: ExpenseClaimItem[]; remark?: string }, requestKey?: string, config?: Parameters<typeof client.post>[2]) =>
+  client.post<{ id:number; claimNo:string; totalAmount:number }>('/finance/expense-claims', d, {
+    ...config,
+    ...(requestKey ? { headers: { ...config?.headers, ...withRequestKeyHeaders(requestKey) } } : {}),
+  })
 export const updateExpenseClaimApi = (id: number, d: { title?: string; items?: ExpenseClaimItem[]; remark?: string }) =>
   client.put<unknown>(`/finance/expense-claims/${id}`, d)
 

@@ -75,6 +75,42 @@ if (target === 'electron') {
   delete env.VITE_ELECTRON
 }
 
+function syncManifestPublicKeyToDist() {
+  const distDir = path.join(frontendDir, 'dist')
+  if (!fs.existsSync(distDir)) return
+  const envRaw = String(process.env.FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY || '').trim()
+  const bundledPath = path.join(root, 'desktop', 'build', 'update-manifest-pubkey.pem')
+  const targetPath = path.join(distDir, 'update-manifest-pubkey.pem')
+  if (envRaw) {
+    const pem = envRaw.includes('-----BEGIN ')
+      ? envRaw.replace(/\\n/g, '\n')
+      : Buffer.from(envRaw, 'base64').toString('utf8').trim()
+    if (!pem.includes('-----BEGIN PUBLIC KEY-----')) {
+      console.error('[build-frontend-bundle] FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY 不是有效的 PEM 公钥')
+      process.exit(1)
+    }
+    fs.writeFileSync(targetPath, `${pem}\n`, 'utf8')
+    return
+  }
+  if (fs.existsSync(bundledPath)) {
+    fs.copyFileSync(bundledPath, targetPath)
+  }
+}
+
+if (target === 'electron' && process.env.FLOWCUBE_SKIP_RENDERER_BUILD === '1') {
+  const distDir = path.join(frontendDir, 'dist')
+  const desktopHtml = path.join(distDir, 'desktop.html')
+  const originFile = path.join(distDir, 'native-update-origin.txt')
+  if (fs.existsSync(desktopHtml) && fs.existsSync(originFile)) {
+    const builtOrigin = fs.readFileSync(originFile, 'utf8').trim()
+    if (!productionOrigin || builtOrigin === productionOrigin) {
+      syncManifestPublicKeyToDist()
+      console.log(`[build-frontend-bundle] 复用已构建的 Electron 渲染层产物（origin=${builtOrigin}），跳过重复构建`)
+      process.exit(0)
+    }
+  }
+}
+
 console.log(
   `[build-frontend-bundle] target=${target} api=${productionOrigin || '(local fallback allowed)'}`,
 )
@@ -92,4 +128,8 @@ if (result.error) {
   console.error(result.error)
   process.exit(1)
 }
-process.exit(result.status == null ? 1 : result.status)
+const exitStatus = result.status == null ? 1 : result.status
+if (exitStatus === 0 && target === 'electron') {
+  syncManifestPublicKeyToDist()
+}
+process.exit(exitStatus)

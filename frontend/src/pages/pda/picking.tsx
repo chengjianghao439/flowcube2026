@@ -17,6 +17,7 @@ import type { MyTask, PdaTaskSkuSummary } from '@/api/warehouse-tasks'
 import { Button } from '@/components/ui/button'
 import PdaFlash from '@/components/pda/PdaFlash'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
+import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { formatPdaActionError } from '@/utils/displayFormatters'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { WT_PRIORITY_TONE, WT_STATUS_TONE } from '@/constants/warehouseTaskStatus'
@@ -158,13 +159,14 @@ export default function PdaPickingPage() {
   const [startingId, setStartingId] = useState<number | null>(null)
   const [viewMode, setViewMode] = useState<'sku' | 'order'>('sku')
   const { flash, err } = usePdaFeedback()
+  const isOnline = useNetworkStatus() === 'online'
 
   // ── 任务列表 ────────────────────────────────────────────────────────────────
   const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['pda-my-tasks'],
     queryFn: () => getMyTasksApi().then(r => r ?? []),
-    // 按当前视图按需轮询，避免 sku 视图同时跑两路 30s 并发轮询
-    refetchInterval: viewMode === 'order' ? 30_000 : false,
+    // 按当前视图与在线态按需轮询，避免离线空转与 sku 视图并发双轮询
+    refetchInterval: isOnline && viewMode === 'order' ? 30_000 : false,
     // 重进列表（keep-alive 下组件仍在挂载）必须立刻取一次最新状态，
     // 否则会出现「商品列表还显示已完成任务、订单列表已经没有」的自相矛盾
     //（2026-09-17 验收 ISSUE-001 / ISSUE-017）。
@@ -178,7 +180,7 @@ export default function PdaPickingPage() {
     queryKey: ['pda-my-task-sku-summary'],
     queryFn: () => getMyTaskSkuSummaryApi().then(r => r ?? []),
     enabled: viewMode === 'sku',
-    refetchInterval: viewMode === 'sku' ? 30_000 : false,
+    refetchInterval: isOnline && viewMode === 'sku' ? 30_000 : false,
     refetchOnMount: 'always',
     retry: 1,
   })

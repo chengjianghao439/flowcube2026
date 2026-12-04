@@ -120,7 +120,9 @@ export default function CustomersPage() {
       <PageHeader title="客户管理"
         description="维护客户资料、结算与授信。"  actions={
         <>
-          <Button variant="outline" onClick={() => downloadExport('/export/customers').catch(e => toast.error((e as Error).message))}>导出 Excel</Button>
+          <Button variant="outline" onClick={() => downloadExport('/export/customers', {
+            ...(keyword ? { keyword } : {}),
+          }).catch(e => toast.error((e as Error).message))}>导出 Excel</Button>
           {can(PERMISSIONS.CUSTOMER_CREATE) && <Button variant="outline" onClick={() => setImportOpen(v => !v)}>批量导入</Button>}
           <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
           {can(PERMISSIONS.CUSTOMER_CREATE) && <Button onClick={()=>{ setEditing(null); setDialogOpen(true) }}>新增客户</Button>}
@@ -162,7 +164,7 @@ export default function CustomersPage() {
       <section aria-label="客户列表">
         {isError ? <QueryErrorState error={error} onRetry={() => void refetch()} /> : <DataTable columns={columns} data={data?.list || []} loading={isLoading} isFetching={isFetching}
           fluid virtualized scrollLabel="客户表格" columnStorageKey="customers:v1" />}
-        {!isError && !isLoading && data && <ListSummary total={total} unit="位" />}
+        {!isError && !isLoading && data && <ListSummary total={total} unit="位" loaded={data.list.length} truncated={Boolean((data as { truncated?: boolean }).truncated)} />}
       </section>
       <CustomerFormDialog open={dialogOpen && (editing ? canUpdate : can(PERMISSIONS.CUSTOMER_CREATE))} onClose={()=>setDialogOpen(false)} customer={editing} />
       <ConfirmDialog

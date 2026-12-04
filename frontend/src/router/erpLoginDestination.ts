@@ -7,15 +7,16 @@ const ASSISTANT = '/assistant'
 const DASHBOARD = '/dashboard'
 export const ERP_NO_ACCESS_PATH = '/no-access'
 
-// 小满优先，无小满权限时回退仪表盘，其余沿现有注册顺序（跳过无业务权限门槛的通用偏好页如 /settings）；对外查询放在ERP业务页面之后。
+// 小满优先，无小满权限时回退仪表盘，其余沿现有注册顺序（跳过无业务权限门槛的通用偏好页如 /settings，并排除 /new、/new-* 等表单新建页）；对外查询放在ERP业务页面之后。
+const isStandaloneEntryPath = (path: string) => !/\/new(?:-[^/]+)?$/.test(path)
 const defaultPaths = [
   ASSISTANT,
   DASHBOARD,
   ...routeRegistry
-    .filter(route => route.permission !== undefined && !route.path.startsWith('/portal/') && route.path !== ASSISTANT && route.path !== DASHBOARD)
+    .filter(route => route.permission !== undefined && isStandaloneEntryPath(route.path) && !route.path.startsWith('/portal/') && route.path !== ASSISTANT && route.path !== DASHBOARD)
     .map(route => route.path),
   ...routeRegistry
-    .filter(route => route.permission !== undefined && route.path.startsWith('/portal/'))
+    .filter(route => route.permission !== undefined && isStandaloneEntryPath(route.path) && route.path.startsWith('/portal/'))
     .map(route => route.path),
 ]
 

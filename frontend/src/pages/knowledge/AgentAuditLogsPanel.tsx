@@ -32,6 +32,7 @@ const STATUS_BADGE: Record<string, { label: string; tone: StatusTone }> = {
   ok: { label: '成功', tone: 'success' },
   proposed: { label: '生成确认卡', tone: 'info' },
   recovered: { label: '结果恢复', tone: 'info' },
+  rejected: { label: '已取消', tone: 'draft' },
   denied: { label: '权限拦截', tone: 'warning' },
   error: { label: '报错', tone: 'danger' },
 }
@@ -62,7 +63,7 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
   })
 
   const feedbackQuery = useQuery({
-    queryKey: ['assistant', 'feedback-queue', 'pending-down'],
+    queryKey: ['knowledge', 'feedback-queue', 'pending-down'],
     queryFn: () => listFeedbackQueueApi({ status: 'pending', rating: 'down', limit: 8 }),
     enabled,
   })
@@ -72,7 +73,10 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
       reviewFeedbackApi(id, { action, lessonContent }),
     onSuccess: (_data, vars) => {
       toast.success(vars.action === 'adopt_global' ? '已沉淀为全局业务经验提示' : '已忽略该条反馈')
-      void queryClient.invalidateQueries({ queryKey: ['assistant', 'feedback-queue'] })
+      void queryClient.invalidateQueries({ queryKey: ['knowledge', 'feedback-queue'] })
+      if (vars.action === 'adopt_global') {
+        void queryClient.invalidateQueries({ queryKey: ['knowledge', 'global-experiences'] })
+      }
     },
     onError: (err: Error) => {
       toast.error(err.message || '操作失败')
@@ -247,7 +251,8 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
                     size="sm"
                     variant="default"
                     className="h-7 text-xs"
-                    disabled={reviewMutation.isPending}
+                    disabled={reviewMutation.isPending || !fb.correctionNote?.trim()}
+                    title={!fb.correctionNote?.trim() ? '该反馈未填写纠偏说明，请到「反馈与经验」页补充后再采纳' : undefined}
                     onClick={() => reviewMutation.mutate({
                       id: fb.id,
                       action: 'adopt_global',
@@ -294,6 +299,7 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
             <SelectItem value="all">全部状态</SelectItem>
             <SelectItem value="ok">成功</SelectItem>
             <SelectItem value="proposed">生成确认卡</SelectItem>
+            <SelectItem value="rejected">已取消</SelectItem>
             <SelectItem value="denied">权限拦截</SelectItem>
             <SelectItem value="error">报错</SelectItem>
             <SelectItem value="recovered">结果恢复</SelectItem>

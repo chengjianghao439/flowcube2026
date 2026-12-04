@@ -6,7 +6,11 @@ import type { StockCheck, CreateCheckParams, AbcClassRow, CycleCandidate, CycleR
 import { withRequestKeyHeaders } from '@/lib/requestKey'
 export const getCheckListApi   = (params: object) => client.get<PaginatedData<StockCheck>>('/stockcheck', { params })
 export const getCheckDetailApi = (id: number) => client.get<StockCheck>(`/stockcheck/${id}`)
-export const createCheckApi    = (data: CreateCheckParams) => client.post<{ id: number }>('/stockcheck', data)
+export const createCheckApi    = (data: CreateCheckParams, requestKey?: string, config?: Parameters<typeof client.post>[2]) =>
+  client.post<{ id: number }>('/stockcheck', data, {
+    ...config,
+    ...(requestKey ? { headers: { ...config?.headers, ...withRequestKeyHeaders(requestKey) } } : {}),
+  })
 // ERP 盘点详情自行展示失败原因并保留草稿，避免全局与页面重复提示。
 export const updateCheckItemsApi = (id: number, items: { id: number; actualQty: number }[]) => client.put<null>(`/stockcheck/${id}/items`, { items }, { skipGlobalError: true })
 // 每份盘点仅能正式提交一次，键由账号和盘点单唯一确定，可跨重开恢复。

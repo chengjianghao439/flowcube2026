@@ -123,10 +123,17 @@ export function getDeviceSessionRevision(): number {
   return sessionRevision
 }
 
-function persistChange(action: () => Promise<void>): Promise<void> {
-  // 原生桥接写按调用顺序完成，较旧的异步操作不会回写掉较新的绑定。
-  persistence = persistence.then(action).catch(() => { /* 保留当前内存状态。 */ })
-  return persistence
+function persistChange(action: () => Promise<void>): Promise<boolean> {
+  // 原生桥接写按调用顺序完成，较旧的异步操作不会回写掉较新的绑定；返回是否持久化成功供界面提示。
+  let ok = true
+  persistence = persistence.then(async () => {
+    try {
+      await action()
+    } catch {
+      ok = false
+    }
+  })
+  return persistence.then(() => ok)
 }
 
 function parse<T>(raw: string | null): T | null {

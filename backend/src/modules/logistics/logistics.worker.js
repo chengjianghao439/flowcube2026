@@ -140,19 +140,32 @@ async function fetchOne(row) {
 }
 
 /** 轨迹 worker：扫已取号(3) 且未签收(track_status=0) 的运单，事务外拉平台轨迹并去重写入 */
+let lastTrackCursorId = 0
+
 async function runTrackWaybills() {
   try {
-    const [rows] = await pool.query(
-      `SELECT w.id, w.tracking_no, w.platform_code, w.platform_carrier, w.created_at,
-              c.credential_ref
-       FROM logistics_waybills w
-       JOIN carriers c ON c.id = w.carrier_id
-       WHERE w.status = ? AND w.track_status = 0 AND w.tracking_no IS NOT NULL
-         AND c.waybill_enabled = 1 AND w.platform_code IS NOT NULL AND w.platform_code NOT IN ('sf','deppon')
-       ORDER BY w.id ASC
-       LIMIT ?`,
-      [WB_STATUS.FETCHED, TRACK_BATCH],
-    )
+    const queryBatch = async (cursorId) => {
+      const [rows] = await pool.query(
+        `SELECT w.id, w.tracking_no, w.platform_code, w.platform_carrier, w.created_at,
+                c.credential_ref
+         FROM logistics_waybills w
+         JOIN carriers c ON c.id = w.carrier_id
+         WHERE w.status = ? AND w.track_status = 0 AND w.tracking_no IS NOT NULL
+           AND c.waybill_enabled = 1 AND w.platform_code IS NOT NULL AND w.platform_code NOT IN ('sf','deppon')
+           AND w.created_at >= DATE_SUB(NOW(), INTERVAL 90 DAY)
+           AND w.id > ?
+         ORDER BY w.id ASC
+         LIMIT ?`,
+        [WB_STATUS.FETCHED, cursorId, TRACK_BATCH],
+      )
+      return rows
+    }
+    let rows = await queryBatch(lastTrackCursorId)
+    if (rows.length === 0 && lastTrackCursorId > 0) {
+      lastTrackCursorId = 0
+      rows = await queryBatch(0)
+    }
+    lastTrackCursorId = rows.length === TRACK_BATCH ? Number(rows[rows.length - 1].id) : 0
     for (const row of rows) {
       await trackOne(row).catch(e =>
         logger.error(`[logistics] 轨迹异常 waybill=${row.id}`, e, {}, 'Logistics'))

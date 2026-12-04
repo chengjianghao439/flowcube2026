@@ -197,7 +197,7 @@ export default function PaymentsView({ type }: { type: PaymentType }) {
           {isPayable && !isError && !isLoading && data && <SummaryStrip items={[{ label: '现结余额', value: money(data.summary.balance) }]} />}
           {isError ? <QueryErrorState error={error} onRetry={() => void refetch()} /> : <DataTable fluid virtualized columnStorageKey={`payments-${type}`} scrollLabel="账款表格" columns={columns} data={data?.list || []} loading={isLoading} isFetching={isFetching} />}
 
-          {!isError && !isLoading && data && <ListSummary total={total} unit="笔" />}
+          {!isError && !isLoading && data && <ListSummary total={total} unit="笔" loaded={data.list.length} truncated={Boolean((data as { truncated?: boolean }).truncated)} />}
           </section>
 
           <PaymentQueryDialog

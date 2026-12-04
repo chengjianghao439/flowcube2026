@@ -24,6 +24,7 @@ import { getTasksApi, getTaskByIdApi, submitCheckScanApi } from '@/api/warehouse
 import { WT_PRIORITY_TONE, WT_STATUS } from '@/constants/warehouseTaskStatus'
 import type { WarehouseTask, WarehouseTaskItem } from '@/api/warehouse-tasks'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
+import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
 import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
 import { PdaTaskState } from '@/components/pda/PdaTaskState'
@@ -48,10 +49,12 @@ function TaskSelectStep({
   onSelect: (task: WarehouseTask) => void
 }) {
   const navigate = useNavigate()
+  const isOnline = useNetworkStatus() === 'online'
   const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['pda-check-tasks'],
     // 重进列表必须立刻取最新数据（2026-09-17 验收 ISSUE-017：新派发单据长时间看不到）
     refetchOnMount: 'always',
+    refetchInterval: isOnline ? 20_000 : false,
     queryFn: () => getTasksApi({ status: WT_STATUS.CHECKING, pageSize: 200 }),
   })
 

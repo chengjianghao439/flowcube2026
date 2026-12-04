@@ -282,7 +282,11 @@ export default function FinanceAccountsPage() {
         description="余额由流水实时汇总，不可直接修改。"
         actions={(
           <div className="flex gap-2">
-            <Button variant="outline" onClick={() => downloadExport('/export/finance-accounts').catch(e => toast.error((e as Error).message))}>导出 Excel</Button>
+            <Button variant="outline" onClick={() => downloadExport('/export/finance-accounts', {
+              ...(query.keyword ? { keyword: query.keyword } : {}),
+              ...(query.type ? { type: query.type } : {}),
+              ...(query.isActive ? { isActive: query.isActive } : {}),
+            }).catch(e => toast.error((e as Error).message))}>导出 Excel</Button>
             <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
             {canCreate && <Button onClick={openCreate}>新建账户</Button>}
           </div>

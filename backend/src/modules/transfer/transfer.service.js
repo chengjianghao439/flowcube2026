@@ -75,7 +75,18 @@ async function findAll({ page=1, pageSize=20, keyword='', status=null, productId
   const { pageSize: ps, offset } = normalizePagination({ page, pageSize }), like=`%${keyword}%`
   const params=[like,like,like]
   let whereExtra=''
-  if (status) { whereExtra += ' AND status=?'; params.push(status) }
+  if (Array.isArray(status)) {
+    const statuses = [...new Set(status.map(Number).filter(n => Number.isInteger(n) && n > 0))]
+    if (statuses.length === 1) { whereExtra += ' AND status=?'; params.push(statuses[0]) }
+    else if (statuses.length > 1) { whereExtra += ' AND status IN (?)'; params.push(statuses) }
+  } else if (typeof status === 'string' && status.includes(',')) {
+    const statuses = [...new Set(status.split(',').map(v => Number(v.trim())).filter(n => Number.isInteger(n) && n > 0))]
+    if (statuses.length === 1) { whereExtra += ' AND status=?'; params.push(statuses[0]) }
+    else if (statuses.length > 1) { whereExtra += ' AND status IN (?)'; params.push(statuses) }
+  } else if (status) {
+    const numStatus = Number(status)
+    if (Number.isInteger(numStatus) && numStatus > 0) { whereExtra += ' AND status=?'; params.push(numStatus) }
+  }
   if (productId) {
     whereExtra += ' AND EXISTS (SELECT 1 FROM transfer_order_items toi WHERE toi.order_id = transfer_orders.id AND toi.product_id = ?)'
     params.push(productId)

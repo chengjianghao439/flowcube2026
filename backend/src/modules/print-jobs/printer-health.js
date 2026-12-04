@@ -86,12 +86,12 @@ async function recordPrintFailure(printerId) {
   )
 }
 
-async function getHealthMap(printerIds) {
+async function getHealthMap(printerIds, db = pool) {
   const ids = [...new Set(printerIds.map(Number).filter((n) => n > 0))]
   if (!ids.length) return new Map()
   let rows = []
   try {
-    ;[rows] = await pool.query(
+    ;[rows] = await db.query(
       `SELECT printer_id, error_rate, avg_latency_ms, sample_count FROM printer_health_stats
        WHERE printer_id IN (${ids.map(() => '?').join(',')})`,
       ids,

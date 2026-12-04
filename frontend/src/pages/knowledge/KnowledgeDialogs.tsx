@@ -414,11 +414,11 @@ export function KnowledgeUploadDialog({
             <Label htmlFor="kb-upload-file" className="fc-field-label">资料文件 *</Label>
             <FileDropPicker
               id="kb-upload-file"
-              accept=".pdf,.docx,.xlsx,.xls,.csv,.md,.txt"
+              accept=".pdf,.docx,.xlsx,.csv,.md,.txt"
               file={file}
               onSelect={setFile}
               emptyLabel="点击选择要上传的资料文件"
-              hint="支持 .pdf / .docx / .xlsx / .xls / .csv / .md / .txt，最大 20MB"
+              hint="支持 .pdf / .docx / .xlsx / .csv / .md / .txt，最大 20MB"
             />
           </div>
 
@@ -535,12 +535,12 @@ export function KnowledgeImportDialog({
             <Label htmlFor="kb-import-file" className="fc-field-label">上传填好的表格文件 *</Label>
             <FileDropPicker
               id="kb-import-file"
-              accept=".xlsx,.xls,.csv"
+              accept=".xlsx,.csv"
               file={file}
               onSelect={setFile}
               icon="sheet"
               emptyLabel="点击选择 Excel 或 CSV 文件"
-              hint="支持 .xlsx / .xls / .csv 格式"
+              hint="支持 .xlsx / .csv 格式"
             />
           </div>
 

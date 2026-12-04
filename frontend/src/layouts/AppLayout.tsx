@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { Component, lazy, Suspense, useEffect, type ErrorInfo, type ReactNode } from 'react'
 import { KeepAliveOutlet } from '@/components/layout/KeepAliveOutlet'
 import { TopNav } from '@/components/layout/TopNav'
 import { WorkspaceTabs } from '@/components/layout/WorkspaceTabs'
@@ -6,21 +6,41 @@ import TabErrorBoundary from '@/components/shared/TabErrorBoundary'
 import { DirtyGuardDialog } from '@/components/shared/DirtyGuardDialog'
 import { AppToast } from '@/components/shared/AppToast'
 import { GlobalConfirmDialog } from '@/components/shared/GlobalConfirmDialog'
-import { XiaomanDesktopPet } from '@/components/shared/XiaomanDesktopPet'
 import NotificationBell from '@/components/shared/NotificationBell'
 import GlobalSearch from '@/components/shared/GlobalSearch'
 import UserMenu from '@/components/shared/UserMenu'
 import SystemBrand from '@/components/shared/SystemBrand'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
+import { reportReactRenderError } from '@/lib/errorReporting'
 import { preloadRouteComponent, resolveRoutePermission } from '@/router/routeRegistry'
 import '@/styles/desktop-page-samples.css'
+
+const XiaomanDesktopPet = lazy(() => import('@/components/shared/XiaomanDesktopPet'))
+
+class AssistantPetErrorBoundary extends Component<{ children: ReactNode }, { hasError: boolean }> {
+  state = { hasError: false }
+
+  static getDerivedStateFromError() {
+    return { hasError: true }
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error('[AssistantPetErrorBoundary]', error?.message ?? String(error))
+    reportReactRenderError(error, info, { boundary: 'tab', label: 'assistant-pet' })
+  }
+
+  render() {
+    return this.state.hasError ? null : this.props.children
+  }
+}
 
 const IDLE_WARMUP_PATHS = ['/dashboard', '/sale', '/purchase', '/inventory'] as const
 
 export default function AppLayout() {
   const { can } = usePermission()
   const canUseGlobalTools = can(PERMISSIONS.DASHBOARD_VIEW)
+  const canUseAssistant = can(PERMISSIONS.ASSISTANT_USE)
 
   useEffect(() => {
     const subscribe = window.flowcubeDesktop?.subscribeWorkAreaInset
@@ -109,7 +129,13 @@ export default function AppLayout() {
 
       <DirtyGuardDialog />
       <GlobalConfirmDialog />
-      <XiaomanDesktopPet />
+      {canUseAssistant ? (
+        <AssistantPetErrorBoundary>
+          <Suspense fallback={null}>
+            <XiaomanDesktopPet />
+          </Suspense>
+        </AssistantPetErrorBoundary>
+      ) : null}
     </div>
   )
 }

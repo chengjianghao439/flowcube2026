@@ -14,7 +14,7 @@ import {
   Inbox, ArrowUpFromLine, ClipboardList, Shuffle,
   ClipboardCheck, Package, Scissors, ScanSearch, Truck, ArrowLeftRight,
   Undo2, PackageX, PencilLine, Smartphone, ShieldAlert, Ban, MoreHorizontal, ChevronDown,
-  Search, LogOut, Sun, Moon, type LucideIcon,
+  Search, LogOut, Sun, Moon, MapPin, type LucideIcon,
 } from 'lucide-react'
 import { useAuthStore } from '@/store/authStore'
 import { useThemeStore } from '@/store/themeStore'
@@ -76,7 +76,8 @@ const ALL_OPS: OpEntry[] = [
   { icon: Undo2,           label: '拣货退回', path: '/pda/cancel-return', perm: PERMISSIONS.WAREHOUSE_TASK_CANCEL_RETURN_VIEW, tone: 'danger' },
   { icon: PencilLine,      label: '改单确认', path: '/pda/adjustments',   perm: PERMISSIONS.WAREHOUSE_TASK_ADJUST_VIEW, tone: 'warning' },
   // ── 更多（自主操作，收进底部折叠区） ──
-  { icon: Scissors,        label: '塑料盒作业', path: '/pda/plastic-box',   perm: PERMISSIONS.INVENTORY_CONTAINER_SPLIT, tone: 'neutral', more: true },
+  { icon: Scissors,        label: '塑料盒作业', path: '/pda/plastic-box',     perm: PERMISSIONS.INVENTORY_CONTAINER_SPLIT, tone: 'neutral', more: true },
+  { icon: MapPin,          label: '库内移库',   path: '/pda/move',            perm: PERMISSIONS.INVENTORY_CONTAINER_MOVE, tone: 'neutral', more: true },
   { icon: Search,          label: '库存查询',   path: '/pda/inventory-query', perm: PERMISSIONS.INVENTORY_VIEW, tone: 'neutral', more: true },
 ]
 

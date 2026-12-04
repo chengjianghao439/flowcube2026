@@ -26,7 +26,7 @@ const AppError = require('../../utils/AppError')
 const { beijingTodayYmd } = require('../../utils/backendTime')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
-const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
+const { beginCreationOperationRequest, beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { assertStatusAction } = require('../../constants/documentStatusRules')
 const { getRequestId } = require('../../utils/requestContext')
 const { PAYMENT_EVENT, record: recordPaymentEvent } = require('../payments/payment-events.service')
@@ -147,7 +147,7 @@ async function findById(id, scopeWarehouseIds = null, { trace = false } = {}) {
  *   saleOrderId 与 saleOrderNo 二选一（前端弱关联输入单号，后端按单号反查）。
  * 金额校验：≤ 该销售单已收金额（paid_amount，FOR UPDATE 读，避免并发下超退）。
  */
-async function create(d, operator, scopeWarehouseIds = null) {
+async function create(d, operator, scopeWarehouseIds = null, requestKey = null) {
   const saleOrderId = Number(d.saleOrderId)
   const saleOrderNo = String(d.saleOrderNo ?? '').trim()
   const amount = cashNumber(cashCents(d.amount, { label: '实际退款金额' }))
@@ -159,18 +159,37 @@ async function create(d, operator, scopeWarehouseIds = null) {
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    // 反查销售单并取账款已收金额（payment_records 无 deleted_at）。有 id 用 id，否则按单号
+    // 反查并锁定销售单与应收账款（FOR UPDATE），避免并发超退或与核销竞态
     const cond = Number.isInteger(saleOrderId) && saleOrderId > 0 ? 'so.id = ?' : 'so.order_no = ?'
     const condParam = Number.isInteger(saleOrderId) && saleOrderId > 0 ? saleOrderId : saleOrderNo
     const [[sale]] = await conn.query(
       `SELECT so.id AS sale_order_id, so.order_no, so.warehouse_id, so.customer_name, pr.id AS payment_record_id, pr.total_amount, pr.paid_amount, pr.balance
          FROM sale_orders so
          LEFT JOIN payment_records pr ON pr.type = 2 AND pr.order_id = so.id
-        WHERE ${cond} AND so.deleted_at IS NULL`,
+        WHERE ${cond} AND so.deleted_at IS NULL
+        FOR UPDATE`,
       [condParam],
     )
     if (!sale) throw new AppError('关联销售单不存在', 404)
     await assertSaleDocumentInScope(conn, scopeWarehouseIds, sale.sale_order_id, { entityName: '退款单', currentRead: true })
+    const requestState = requestKey
+      ? await beginCreationOperationRequest(conn, {
+        requestKey,
+        action: 'refund.order.create',
+        userId: operator?.userId ?? null,
+        payload: {
+          saleOrderId: Number(sale.sale_order_id),
+          amount,
+          accountId: d.accountId ? Number(d.accountId) : null,
+          refundDate: d.refundDate || null,
+          remark: d.remark || null,
+        },
+      })
+      : { enabled: false }
+    if (requestState.replay) {
+      await conn.commit()
+      return requestState.responseData
+    }
     if (sale.payment_record_id) for (const field of ['total_amount', 'paid_amount', 'balance']) storedCashCents(sale[field], `原账款${field}`)
     const paid = Number(sale.paid_amount || 0)
     if (amount > paid + 1e-6) {
@@ -187,8 +206,17 @@ async function create(d, operator, scopeWarehouseIds = null) {
        sale.payment_record_id || null, d.accountId || null, d.refundDate || null, d.remark || null,
        operator?.userId || null, operator?.realName || operator?.username || null],
     )
+    const result = { id: r.insertId, refundNo }
+    if (requestState.enabled) {
+      await completeOperationRequest(conn, requestState, {
+        data: result,
+        message: '退款单已创建',
+        resourceType: 'refund_order',
+        resourceId: r.insertId,
+      })
+    }
     await conn.commit()
-    return { id: r.insertId, refundNo }
+    return result
   } catch (e) {
     await conn.rollback()
     throw e
@@ -580,6 +608,7 @@ async function cancel(id, scopeWarehouseIds = null) {
     await conn.beginTransaction()
     const row = await lockStatusRow(conn, { table: 'refund_orders', id, columns: 'id, status', entityName: '退款单' })
     await assertRefundInScope(conn, scopeWarehouseIds, id)
+    await assertNoActiveBackfill(conn, id)
     const rule = assertStatusAction('refundOrder', 'cancel', row.status)
     await compareAndSetStatus(conn, { table: 'refund_orders', id, fromStatus: rule.from, toStatus: rule.to, entityName: '退款单' })
     await conn.commit()

@@ -90,7 +90,11 @@ function fixture(type, options = {}) {
         state.lines.push(...args[0].map((row, index) => ({ id: 501 + state.lines.length + index, parent_id: row[0], product_id: row[3], warehouse_id: row[1], unit: row[6], quantity: row[11], unit_price: row[14] }))); return [{ insertId: 999 }]
       }
       if (sql.startsWith('INSERT INTO purchase_return_items')) { state.lines.push({ id: 502 + state.lines.length, parent_id: args[0], product_id: args[2], unit: args[8], quantity: args[10], unit_price: args[13], purchase_item_id: args[1], amount: args[14] }); return [{ insertId: 999 }] }
-      if (sql.startsWith('INSERT INTO inventory_disposal_items')) { state.lines.push({ id: 503 + state.lines.length, parent_id: args[0], product_id: args[1], unit: args[4], quantity: args[5] }); return [{ insertId: 999 }] }
+      if (sql.startsWith('INSERT INTO inventory_disposal_items')) {
+        const rows = Array.isArray(args[0]) ? args[0] : [args]
+        state.lines.push(...rows.map((row, index) => ({ id: 503 + state.lines.length + index, parent_id: row[0], product_id: row[1], unit: row[4], quantity: row[5] })))
+        return [{ insertId: 999 }]
+      }
       if (/FROM (sale_order_items|purchase_return_items|inventory_disposal_items)/.test(sql)) return [state.lines.filter(row => Number(row.parent_id) === Number(args[0])).map(row => ({ ...row, warehouse_id: row.warehouse_id || 8 }))]
       if (/FROM (sale_orders|purchase_returns|inventory_disposal_orders)/.test(sql)) return [state.heads.filter(row => Number(row.id) === Number(args[0])).map(row => ({ ...row }))]
       if (sql.startsWith('INSERT INTO sale_order_events')) { calls.push('event'); state.durableEvents.push({ id: args[0], kind: args[1] }); return [{}] }

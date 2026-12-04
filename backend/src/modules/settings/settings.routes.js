@@ -13,9 +13,9 @@ const upload = multer({
   // 仅接收单文件；业务参数不从 multipart 文本字段读取，拒绝额外字段以限制解析开销。
   limits: { files: 1, fields: 0, fieldArrayIndexLimit: 0, fileSize: 2 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
-    const allowed = ['image/png', 'image/jpeg', 'image/webp', 'image/svg+xml']
+    const allowed = ['image/png', 'image/jpeg', 'image/webp']
     if (allowed.includes(file.mimetype)) cb(null, true)
-    else cb(new AppError('仅支持 PNG / JPEG / WebP / SVG 图片（≤2MB）', 400, 'LOGO_TYPE_UNSUPPORTED'))
+    else cb(new AppError('仅支持 PNG / JPEG / WebP 图片（≤2MB）', 400, 'LOGO_TYPE_UNSUPPORTED'))
   },
 })
 

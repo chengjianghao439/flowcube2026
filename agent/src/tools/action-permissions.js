@@ -9,7 +9,7 @@ export const DOC_ENDPOINT_MAP = {
   sale_return: { path: id => `/api/returns/sale/${id}`, perm: 'return.order.view', activityType: 'sale_return', route: id => `/returns/sale/${id}` },
   purchase_return: { path: id => `/api/returns/purchase/${id}`, perm: 'return.order.view', activityType: 'purchase_return', route: id => `/returns/purchase/${id}` },
   transfer: { path: id => `/api/transfer/${id}`, perm: 'transfer.order.view', activityType: 'transfer_order', route: id => `/transfer/${id}` },
-  stockcheck: { path: id => `/api/stockcheck/${id}`, perm: 'stockcheck.view', activityType: 'stockcheck', route: id => `/stockcheck/${id}` },
+  stockcheck: { path: id => `/api/stockcheck/${id}`, perm: 'stockcheck.view', activityType: 'stockcheck', route: () => '/stockcheck' },
   receipt: { path: id => `/api/payments/receipts/${id}`, perm: 'payment.view', route: () => '/payments/receivable' },
   statement: { path: id => `/api/payments/statements/${id}`, perm: 'payment.view', route: () => '/payments/receivable' },
   refund: { path: id => `/api/refunds/${id}`, perm: 'refund.order.view', route: () => '/refunds' },
@@ -17,19 +17,20 @@ export const DOC_ENDPOINT_MAP = {
   expense_claim: { path: id => `/api/finance/expense-claims/${id}`, perm: 'finance.expense.view', route: () => '/finance/expenses' },
   backfill: { path: id => `/api/accounting/backfills/${id}`, permAny: ['finance.period.backfill', 'finance.period.backfill.approve'], route: () => '/accounting/backfills' },
   inbound_task: { path: id => `/api/inbound-tasks/${id}`, perm: 'inbound.order.view', route: id => `/inbound-tasks/${id}` },
-  warehouse_task: { path: id => `/api/warehouse-tasks/${id}`, perm: 'warehouse.task.view', route: id => `/warehouse-tasks/${id}` },
-  disposal: { path: id => `/api/disposals/${id}`, perm: 'inventory.disposal.view', route: id => `/disposals/${id}` },
-  procurement_plan: { path: id => `/api/procurement/plans/${id}`, perm: 'procurement.plan.view', route: id => `/procurement/plans/${id}` },
+  warehouse_task: { path: id => `/api/warehouse-tasks/${id}`, perm: 'warehouse.task.view', route: () => '/picking-waves' },
+  disposal: { path: id => `/api/disposals/${id}`, perm: 'inventory.disposal.view', route: () => '/disposals' },
+  procurement_plan: { path: id => `/api/procurement/plans/${id}`, perm: 'procurement.plan.view', route: id => `/procurement/${id}` },
 };
 
 export const MASTER_RESOURCE_PERMS = {
   warehouses: 'warehouse.view',
   products: 'product.view',
-  categories: 'product.view',
+  categories: 'category.view',
   customers: 'customer.view',
   suppliers: 'supplier.view',
-  carriers: 'logistics.view',
+  carriers: 'carrier.view',
   finance_accounts: 'finance.account.view',
+  expense_categories: 'finance.expense.view',
   price_lists: 'price.list.view',
   customer_price: 'price.list.view',
 };
@@ -213,7 +214,7 @@ export const HABIT_CHECK_PERMS = {
 
 export const BACKFILL_ACTION_PERMS = {
   approve: 'finance.period.backfill.approve',
-  execute: 'finance.period.backfill',
+  execute: 'finance.period.backfill.approve',
 };
 
 export const ACCOUNTING_ACTION_PERMS = {
@@ -239,7 +240,7 @@ export const EXTENDED_RESOURCE_PERMS = {
   hr_employees: 'accounting.ledger.view',
   hr_payroll: 'accounting.ledger.view',
   oplogs: 'audit.log.view',
-  price_changes: 'price.list.view',
+  price_changes: 'product.view',
   credit_overrides: 'sale.credit.override.view',
   kits: 'product.view',
 };
@@ -247,7 +248,7 @@ export const EXTENDED_RESOURCE_PERMS = {
 export const EXPORT_ALLOWLIST = {
   sale_orders: { label: '导出销售订单列表', path: '/export/sale', perm: 'sale.order.view' },
   purchase_orders: { label: '导出采购订单列表', path: '/export/purchase', perm: 'purchase.order.view' },
-  inventory_stock: { label: '导出当前库存明细', path: '/export/inventory', perm: 'inventory.view' },
+  inventory_stock: { label: '导出当前库存明细', path: '/export/stock', perm: 'inventory.view' },
   payments_receivable: { label: '导出应收账款列表', path: '/export/payments?type=2', perm: 'payment.view' },
   payments_payable: { label: '导出应付账款列表', path: '/export/payments?type=1', perm: 'payment.view' },
   sale_returns: { label: '导出销售退货单', path: '/export/sale-returns', perm: 'return.order.view' },
@@ -340,6 +341,12 @@ export const MULTI_ACTION_TOOL_AUTH_RESOLVERS = {
   },
   'warehouse.ops_query': (argsObj, contentObj) => {
     const action = argsObj?.action ?? contentObj?.data?.action ?? contentObj?.action;
+    if (action === 'print_diagnose') {
+      const hasBindingsData = contentObj?.data?.bindings != null || contentObj?.bindings != null;
+      return hasBindingsData
+        ? { all: ['print.job.view', 'print.printer.view'] }
+        : WAREHOUSE_OPS_ACTION_PERMS.print_diagnose;
+    }
     return action ? WAREHOUSE_OPS_ACTION_PERMS[String(action)] || null : null;
   },
   'finance.query': (argsObj, contentObj) => {
@@ -350,14 +357,18 @@ export const MULTI_ACTION_TOOL_AUTH_RESOLVERS = {
     const action = argsObj?.action ?? contentObj?.data?.action ?? contentObj?.action;
     if (action === 'dashboard_briefing') {
       const sections = contentObj?.data?.sections ?? contentObj?.sections;
+      const basePerms = ['dashboard.view'];
+      if (sections?.creditWarning?.ok && sections.creditWarning.data != null) {
+        basePerms.push('sale.credit.view');
+      }
       const hasPendingApprovalsData = Boolean(
         sections?.pendingApprovals?.ok && sections.pendingApprovals.data != null,
       );
       if (hasPendingApprovalsData) {
         const items = extractPendingApprovalItems(sections.pendingApprovals.data);
-        return resolvePendingApprovalsCollectionRule(items, ['dashboard.view', 'approval.task.view'], actor);
+        return resolvePendingApprovalsCollectionRule(items, [...basePerms, 'approval.task.view'], actor);
       }
-      return ANALYTICS_ACTION_PERMS.dashboard_briefing;
+      return basePerms.length > 1 ? { all: basePerms } : ANALYTICS_ACTION_PERMS.dashboard_briefing;
     }
     return action ? ANALYTICS_ACTION_PERMS[String(action)] || null : null;
   },

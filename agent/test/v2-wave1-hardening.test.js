@@ -1,0 +1,364 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { buildModelMessages, buildSystemPrompt, estimateMessagesTokens } from '../src/context.js';
+import { FlowClient } from '../src/flow.js';
+import { approveProposal, createR2Proposal } from '../src/policy.js';
+import { createMemorySessionStore } from '../src/store.js';
+import { registry } from '../src/tools.js';
+import {
+  BACKFILL_ACTION_PERMS,
+  EXTENDED_RESOURCE_PERMS,
+  MASTER_RESOURCE_PERMS,
+  evaluateToolActionAuthorization,
+} from '../src/tools/action-permissions.js';
+
+function makeActor(overrides = {}) {
+  return {
+    id: 101,
+    username: 'tester',
+    realName: '测试员',
+    roleName: '业务员',
+    isSuper: false,
+    warehouseIds: [1],
+    permissions: [
+      'assistant.use',
+      'sale.order.view',
+      'sale.order.create',
+      'purchase.order.view',
+      'purchase.order.create',
+      'product.view',
+      'customer.view',
+      'supplier.view',
+      'warehouse.view',
+      'category.view',
+      'carrier.view',
+      'price.list.view',
+      'dashboard.view',
+      'sale.credit.view',
+      'print.job.view',
+      'print.printer.view',
+      'finance.period.backfill.approve',
+    ],
+    ...overrides,
+  };
+}
+
+test('Wave1: buildSystemPrompt 仅输出北京日期（无秒级时间戳），保证多步前缀缓存命中', () => {
+  const actor = makeActor();
+  const prompt = buildSystemPrompt({ actor, activeToolNames: ['erp.search'] });
+  assert.match(prompt, /当前北京日期：\d{4}-\d{2}-\d{2} \(UTC\+8\)/);
+  assert.doesNotMatch(prompt, /当前北京时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/);
+});
+
+test('Wave1: approveProposal 在 withProposalLock 之外执行 tool.preflight（彻底杜绝连接池自锁），同时保留删会话并发保护', async () => {
+  const baseStore = createMemorySessionStore();
+  let lockDepth = 0;
+  let preflightObservedLockDepth = -1;
+  const wrappedStore = {
+    ...baseStore,
+    async withProposalLock(proposalId, userId, handler) {
+      lockDepth += 1;
+      try {
+        return await baseStore.withProposalLock(proposalId, userId, handler);
+      } finally {
+        lockDepth -= 1;
+      }
+    },
+  };
+
+  const session = await wrappedStore.createSession({ userId: 101, title: '审批测试' });
+  const fakeTool = {
+    name: 'mock.write_op',
+    riskTier: 'R2',
+    requires: 'sale.order.create',
+    async preflight() {
+      preflightObservedLockDepth = lockDepth;
+      return {
+        preview: { title: '测试单', summary: 'ok', lines: [], alerts: [] },
+        preflightHash: 'hash-v1',
+        warehouseIdsSnapshot: [1],
+        exportModel: null,
+      };
+    },
+    async execute(_client, _args, requestKey) {
+      return { ok: true, requestKey };
+    },
+  };
+  const customRegistry = new Map([['mock.write_op', fakeTool]]);
+  const actor = makeActor();
+
+  const proposal = await createR2Proposal({
+    store: wrappedStore,
+    client: {},
+    actor,
+    sessionId: session.id,
+    tool: fakeTool,
+    args: { demo: 1 },
+  });
+
+  const out = await approveProposal({
+    store: wrappedStore,
+    client: {},
+    actor,
+    proposalId: proposal.id,
+    revision: proposal.revision,
+    registry: customRegistry,
+  });
+
+  assert.equal(preflightObservedLockDepth, 0, 'tool.preflight 必须在释放 DB 锁之后执行');
+  assert.equal(out.status, 'succeeded');
+
+  // 并发场景：preflight 期间所属会话被删除，第三阶段短锁必须拦回 409 PROPOSAL_SESSION_DELETED
+  const session2 = await wrappedStore.createSession({ userId: 101, title: '删会话竞态测试' });
+  let deleteDuringPreflight = false;
+  const racingTool = {
+    ...fakeTool,
+    name: 'mock.write_race',
+    async preflight() {
+      if (deleteDuringPreflight) {
+        await wrappedStore.deleteSession(session2.id, 101);
+      }
+      return fakeTool.preflight();
+    },
+  };
+  const racingRegistry = new Map([['mock.write_race', racingTool]]);
+  const p2 = await createR2Proposal({
+    store: wrappedStore,
+    client: {},
+    actor,
+    sessionId: session2.id,
+    tool: racingTool,
+    args: { demo: 2 },
+  });
+  deleteDuringPreflight = true;
+  await assert.rejects(
+    () => approveProposal({ store: wrappedStore, client: {}, actor, proposalId: p2.id, revision: p2.revision, registry: racingRegistry }),
+    err => err?.code === 'PROPOSAL_SESSION_DELETED' && err?.status === 409,
+  );
+});
+
+test('Wave1: sale.create_draft / purchase.create_draft / order.habit_check 均按 order-check.service 契约传递 partyId 与 carrier', async () => {
+  const actor = makeActor();
+  const capturedOrderChecks = [];
+  const client = {
+    async get(path) {
+      if (path.startsWith('/api/customers/')) return { id: 12, name: '测试客户' };
+      if (path.startsWith('/api/suppliers/')) return { id: 34, name: '测试供应商' };
+      if (path.startsWith('/api/warehouses/')) return { items: [{ id: 1, name: '主仓' }] };
+      if (path.startsWith('/api/products/')) return { id: 56, code: 'P56', name: '商品A', unit: '个', sale_price: 20, purchase_price: 10, allow_decimal_qty: 0 };
+      if (path.startsWith('/api/price-lists/customer-price')) return { salePrice: 18 };
+      if (path.startsWith('/api/purchase/supplier-price-history')) return { items: [] };
+      return {};
+    },
+    async post(path, body) {
+      if (path === '/api/assistant/order-check') {
+        capturedOrderChecks.push(body);
+        return { alerts: [] };
+      }
+      return {};
+    },
+  };
+
+  await registry.get('sale.create_draft').preflight(client, {
+    customerId: 12,
+    warehouseId: 1,
+    carrierName: '顺丰',
+    items: [{ productId: 56, qty: 2 }],
+  }, actor);
+
+  await registry.get('purchase.create_draft').preflight(client, {
+    supplierId: 34,
+    warehouseId: 1,
+    items: [{ productId: 56, qty: 3 }],
+  }, actor);
+
+  await registry.get('order.habit_check').run(client, {
+    orderType: 'sale',
+    customerId: 12,
+    warehouseId: 1,
+    carrierName: '德邦',
+    items: [{ productId: 56, qty: 1, unitPrice: 18 }],
+  }, actor);
+
+  assert.equal(capturedOrderChecks.length, 3);
+  assert.equal(capturedOrderChecks[0].partyId, 12);
+  assert.equal(capturedOrderChecks[0].carrier, '顺丰');
+  assert.equal(capturedOrderChecks[0].customerId, undefined);
+  assert.equal(capturedOrderChecks[0].carrierName, undefined);
+
+  assert.equal(capturedOrderChecks[1].partyId, 34);
+  assert.equal(capturedOrderChecks[1].supplierId, undefined);
+
+  assert.equal(capturedOrderChecks[2].partyId, 12);
+  assert.equal(capturedOrderChecks[2].carrier, '德邦');
+});
+
+test('Wave1: action-permissions 与 core-read 路由/权限/历史脱敏严格对齐后端', async () => {
+  assert.equal(BACKFILL_ACTION_PERMS.execute, 'finance.period.backfill.approve');
+  assert.equal(MASTER_RESOURCE_PERMS.categories, 'category.view');
+  assert.equal(MASTER_RESOURCE_PERMS.carriers, 'carrier.view');
+  assert.equal(EXTENDED_RESOURCE_PERMS.price_changes, 'product.view');
+
+  const requestedPaths = [];
+  const client = {
+    async get(path) {
+      requestedPaths.push(path);
+      return { items: [] };
+    },
+  };
+  const actor = makeActor();
+  await registry.get('master.list').run(client, { resource: 'categories' }, actor);
+  assert.deepEqual(requestedPaths, ['/api/categories/flat']);
+
+  // 无 sale.credit.view 时，dashboard_briefing 不得盲发 /api/dashboard/credit-warning；
+  // 有 sale.credit.view 返回数据后，收回该权限时历史回放必须拒绝展示
+  const noCreditActor = makeActor({ permissions: ['assistant.use', 'dashboard.view'] });
+  const pathsNoCredit = [];
+  const briefNoCredit = await registry.get('analytics.query').run(
+    { async get(p) { pathsNoCredit.push(p); return { ok: true }; } },
+    { action: 'dashboard_briefing' },
+    noCreditActor,
+  );
+  assert.ok(!pathsNoCredit.includes('/api/dashboard/credit-warning'));
+  assert.equal(briefNoCredit.sections.creditWarning.data, null);
+
+  const briefWithCredit = await registry.get('analytics.query').run(
+    { async get() { return { count: 2 }; } },
+    { action: 'dashboard_briefing' },
+    actor,
+  );
+  assert.equal(evaluateToolActionAuthorization(actor, 'analytics.query', { action: 'dashboard_briefing' }, briefWithCredit).allowed, true);
+  assert.equal(evaluateToolActionAuthorization(noCreditActor, 'analytics.query', { action: 'dashboard_briefing' }, briefWithCredit).allowed, false);
+
+  // 无 print.printer.view 时，print_diagnose 不得盲发 /api/printer-bindings/；
+  // 有 bindings 数据时，收回 print.printer.view 必须拒绝历史回放
+  const noPrinterActor = makeActor({ permissions: ['assistant.use', 'print.job.view'] });
+  const pathsNoPrinter = [];
+  const diagNoPrinter = await registry.get('warehouse.ops_query').run(
+    { async get(p) { pathsNoPrinter.push(p); return { list: [] }; } },
+    { action: 'print_diagnose' },
+    noPrinterActor,
+  );
+  assert.ok(!pathsNoPrinter.some(p => p.startsWith('/api/printer-bindings/')));
+  assert.equal(diagNoPrinter.bindings, null);
+
+  const diagWithPrinter = await registry.get('warehouse.ops_query').run(
+    { async get() { return { list: [{ id: 1 }] }; } },
+    { action: 'print_diagnose' },
+    actor,
+  );
+  assert.equal(evaluateToolActionAuthorization(actor, 'warehouse.ops_query', { action: 'print_diagnose' }, diagWithPrinter).allowed, true);
+  assert.equal(evaluateToolActionAuthorization(noPrinterActor, 'warehouse.ops_query', { action: 'print_diagnose' }, diagWithPrinter).allowed, false);
+});
+
+test('Wave2: buildModelMessages 在单轮多步超预算时折叠更早步骤的大工具结果，且 estimateMessagesTokens 计入 toolSpecs', () => {
+  const bigPayload = JSON.stringify({ rows: 'x'.repeat(24000) });
+  const persistedMessages = [
+    { seq: 1, role: 'user', content: '查全部库存与历史单据' },
+    { seq: 2, role: 'assistant', content: '', toolCalls: [{ id: 'tc1', type: 'function', function: { name: 'erp__search', arguments: '{}' } }] },
+    { seq: 3, role: 'tool', toolCallId: 'tc1', toolName: 'erp.search', content: bigPayload },
+    { seq: 4, role: 'assistant', content: '', toolCalls: [{ id: 'tc2', type: 'function', function: { name: 'erp__search', arguments: '{}' } }] },
+    { seq: 5, role: 'tool', toolCallId: 'tc2', toolName: 'erp.search', content: bigPayload },
+    { seq: 6, role: 'assistant', content: '', toolCalls: [{ id: 'tc3', type: 'function', function: { name: 'erp__search', arguments: '{}' } }] },
+    { seq: 7, role: 'tool', toolCallId: 'tc3', toolName: 'erp.search', content: bigPayload },
+    { seq: 8, role: 'assistant', content: '', toolCalls: [{ id: 'tc4', type: 'function', function: { name: 'erp__search', arguments: '{}' } }] },
+    { seq: 9, role: 'tool', toolCallId: 'tc4', toolName: 'erp.search', content: bigPayload },
+  ];
+  const fakeSpecs = [{ type: 'function', function: { name: 'demo', description: 'y'.repeat(12000) } }];
+  assert.ok(
+    estimateMessagesTokens([{ role: 'user', content: 'hi' }], fakeSpecs) > estimateMessagesTokens([{ role: 'user', content: 'hi' }]),
+    'estimateMessagesTokens 必须计入 toolSpecs 估算开销',
+  );
+  const built = buildModelMessages({ systemPrompt: 'sys', persistedMessages, summaryThroughSeq: 0, toolSpecs: fakeSpecs });
+  const toolMsgs = built.filter(m => m.role === 'tool');
+  assert.equal(toolMsgs.length, 4);
+  assert.ok(JSON.parse(toolMsgs[0].content).folded === true, '单轮早期步骤的大工具载荷应被折叠');
+  assert.ok(JSON.parse(toolMsgs[1].content).folded === true, '单轮早于最近2步的大工具载荷应被折叠');
+  assert.equal(toolMsgs[2].content, bigPayload, '最近 2 步工具载荷应保持完整');
+  assert.equal(toolMsgs[3].content, bigPayload, '最后一步工具载荷应保持完整');
+});
+
+test('Wave2: FlowClient 在外部 signal 中止时立即抛出 AbortError 停止在途回环请求', async () => {
+  const ctrl = new AbortController();
+  ctrl.abort(new Error('USER_STOPPED'));
+  const client = new FlowClient('http://127.0.0.1:1', 'tok', { signal: ctrl.signal });
+  await assert.rejects(
+    () => client.get('/api/health'),
+    err => err?.name === 'AbortError',
+  );
+});
+
+test('FuncAudit-P0: 小满导出路径与单据跳转路由均指向真实有效端点', async () => {
+  const { EXPORT_ALLOWLIST, DOC_ENDPOINT_MAP } = await import('../src/tools/action-permissions.js');
+  assert.equal(EXPORT_ALLOWLIST.inventory_stock.path, '/export/stock');
+  assert.equal(DOC_ENDPOINT_MAP.procurement_plan.route(42), '/procurement/42');
+  assert.equal(DOC_ENDPOINT_MAP.stockcheck.route(42), '/stockcheck');
+  assert.equal(DOC_ENDPOINT_MAP.disposal.route(42), '/disposals');
+  assert.equal(DOC_ENDPOINT_MAP.warehouse_task.route(42), '/picking-waves');
+});
+
+test('Stage2-PR-A: listToolAuditLogs 支持 days 时间窗过滤并排除超期历史明细', async () => {
+  const store = createMemorySessionStore();
+  await store.recordToolAudit({
+    userId: 1, userName: '测试员', toolName: 'erp.search', riskTier: 'R0', status: 'ok', durationMs: 12,
+    createdAt: new Date(Date.now() - 40 * 86400 * 1000).toISOString(),
+  });
+  await store.recordToolAudit({
+    userId: 1, userName: '测试员', toolName: 'erp.search', riskTier: 'R0', status: 'ok', durationMs: 15,
+  });
+  assert.equal((await store.listToolAuditLogs({ days: 7 })).length, 1);
+  assert.equal((await store.listToolAuditLogs({ days: 60 })).length, 2);
+});
+
+test('Round2-PR1: inventory.inspect(product_stock) 正确累加 summary.reserved 与 reservationQuantity，不再恒报 0 预占', async () => {
+  const actor = { id: 1, isSuper: true, permissions: ['*'], warehouseIds: null, unrestrictedWarehouseScope: true };
+  const client = {
+    async get(p) {
+      if (p.startsWith('/api/inventory/query-by-product')) {
+        return {
+          productId: 10,
+          productName: '封箱胶带',
+          unit: '卷',
+          containers: [
+            { warehouseId: 1, remainingQty: 100 },
+            { warehouseId: 2, remainingQty: 50 },
+          ],
+        };
+      }
+      if (p.includes('warehouseId=1')) {
+        return {
+          summary: { activeQuantity: 100, reserved: 80, available: 20, expected: 10, atp: 30 },
+          list: [{ saleOrderId: 1, reservationQuantity: 80 }],
+        };
+      }
+      return {
+        list: [{ saleOrderId: 2, reservationQuantity: 20 }],
+      };
+    },
+  };
+  const out = await registry.get('inventory.inspect').run(client, { action: 'product_stock', productId: 10 }, actor);
+  assert.equal(out.onHand, 150);
+  assert.equal(out.reservedQty, 100);
+  assert.equal(out.available, 50);
+  assert.equal(out.expectedQty, 10);
+  assert.equal(out.atp, 30);
+});
+
+test('Round2-PR1: buildModelMessages 跨过 proposalGuide 收集紧随其后的真实 tool 回执，绝不伪造 aborted:true', () => {
+  const persistedMessages = [
+    { seq: 1, role: 'user', content: '给客户A建销售草稿' },
+    { seq: 2, role: 'assistant', content: '', toolCalls: [{ id: 'tc_r2', type: 'function', function: { name: 'sale__create_draft', arguments: '{}' } }] },
+    { seq: 3, role: 'assistant', content: '已为您准备好待确认预览', metadata: { proposalGuide: true, proposalIds: ['p1'] } },
+    { seq: 4, role: 'tool', toolCallId: 'tc_r2', toolName: 'sale.create_draft', content: JSON.stringify({ ok: true, status: 'succeeded', result: { id: 88, orderNo: 'SO20261204001' } }) },
+  ];
+  const built = buildModelMessages({ systemPrompt: 'sys', persistedMessages, summaryThroughSeq: 0 });
+  const toolMsgs = built.filter(m => m.role === 'tool');
+  assert.equal(toolMsgs.length, 1);
+  assert.equal(toolMsgs[0].tool_call_id, 'tc_r2');
+  const parsed = JSON.parse(toolMsgs[0].content);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.aborted, undefined);
+  assert.equal(parsed.result.orderNo, 'SO20261204001');
+  // proposalGuide 纯 UI 引导消息不应夹在 tool_calls 和 tool 之间
+  assert.equal(built.filter(m => m.role === 'assistant').length, 1);
+});

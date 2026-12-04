@@ -22,8 +22,8 @@ import { groupSettings, PRICE_RATE_KEYS } from '../settingsSections'
 
 const BRAND_LOGO_QUERY_KEY = ['brand-logo']
 const LOGO_MAX_BYTES = 2 * 1024 * 1024
-const LOGO_ACCEPT = ['image/png', 'image/jpeg', 'image/webp', 'image/svg+xml']
-const LOGO_FRIENDLY = ['PNG', 'JPEG', 'WebP', 'SVG'].join(' / ')
+const LOGO_ACCEPT = ['image/png', 'image/jpeg', 'image/webp']
+const LOGO_FRIENDLY = ['PNG', 'JPEG', 'WebP'].join(' / ')
 const MONO_KEYS = new Set(['company_tax_no', 'company_bank_account', 'company_phone'])
 const PRICE_RATE_SET = new Set<string>(PRICE_RATE_KEYS)
 
@@ -124,6 +124,7 @@ export default function CompanyInfoPage() {
   const upload = useMutation({
     mutationFn: (file: File) => uploadLogoApi(file),
     onSuccess: () => {
+      setLogoImgFailed(false)
       void qc.invalidateQueries({ queryKey: BRAND_LOGO_QUERY_KEY })
       void qc.invalidateQueries({ queryKey: ['settings'] })
       toast.success('公司 Logo 已更新，打印单据模板已同步生效')
@@ -356,7 +357,7 @@ export default function CompanyInfoPage() {
                   <input
                     ref={fileRef}
                     type="file"
-                    accept=".png,.jpg,.jpeg,.webp,.svg,image/png,image/jpeg,image/webp,image/svg+xml"
+                    accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp"
                     className="hidden"
                     onChange={handleLogoFile}
                   />

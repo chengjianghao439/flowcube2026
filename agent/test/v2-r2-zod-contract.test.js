@@ -89,7 +89,7 @@ function createContractClient() {
       if (path === '/api/finance/accounts/active') return [{ id: 1, name: '招行基本户' }];
       if (path.startsWith('/api/payments/receipts/601')) return { id: 601, receiptNo: 'RC20261101001', partyId: 18, partyName: '远山装饰', amount: 500, balance: 500, status: 1 };
       if (path.startsWith('/api/payments/')) return { list: [{ id: 901, orderNo: 'SL20261101001', totalAmount: 500, paidAmount: 0, balance: 500 }] };
-      if (path === '/api/refunds/701') return { id: 701, refundNo: 'RF20261101001', customerName: '远山装饰', amount: 120, status: 2, updatedAt: '2026-11-30 10:00:00' };
+      if (path === '/api/refunds/701' || path === '/api/refunds/701?trace=1') return { id: 701, refundNo: 'RF20261101001', customerName: '远山装饰', amount: 120, status: 2, updatedAt: '2026-11-30 10:00:00', trace: { warehouseIds: [1] } };
       if (path === '/api/refunds/701/execute-preview') return { refundOrderId: 701, amount: 120, accountId: 1, accountName: '招行基本户', refundDate: '2026-11-30', previewToken: 'tok-1' };
       if (path === '/api/accounting/backfills/801') return { id: 801, status: 'pending', targetPeriod: '202610', bizType: 'receipt', amount: 500, updatedAt: '2026-11-30 10:00:00' };
       if (path.startsWith('/api/returns/sale/source-order')) {

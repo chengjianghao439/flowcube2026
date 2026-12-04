@@ -2,7 +2,7 @@
 
 /**
  * 知识库文档解析、智能切块与「按大分类 / 小分类批量导入」解析器。
- * 支持 .md / .txt / .xlsx / .xls / .csv / .docx / .pdf。
+ * 支持 .md / .txt / .xlsx / .csv / .docx / .pdf（ExcelJS 仅支持 OOXML .xlsx，不再放行二进制 .xls）。
  * 严格依托现有 product_categories（1–4 级大/小分类树），绝不生成第二套商品或分类体系。
  */
 
@@ -13,9 +13,11 @@ const mammoth = require('mammoth')
 const { PDFParse } = require('pdf-parse')
 const AppError = require('../../utils/AppError')
 
-const ALLOWED_EXTS = new Set(['md', 'txt', 'csv', 'xlsx', 'xls', 'docx', 'pdf'])
+const ALLOWED_EXTS = new Set(['md', 'txt', 'csv', 'xlsx', 'docx', 'pdf'])
 const MAX_CHUNK_CHARS = 750
 const OVERLAP_CHARS = 80
+const MAX_SPREADSHEET_ROWS = 5000
+const MAX_STRUCTURED_CHUNKS = 500
 
 function detectExtension(filename) {
   const ext = path.extname(String(filename || '')).replace(/^\./, '').toLowerCase()
@@ -82,17 +84,34 @@ async function extractTextFromSpreadsheet(ext, buffer) {
     const headers = rows[0]
     const structuredChunks = []
     const mdLines = ['# 表格资料']
-    rows.slice(1).forEach((cells, idx) => {
+    let batchLines = []
+    let batchMeta = []
+    let part = 1
+    const flushBatch = () => {
+      if (!batchLines.length || structuredChunks.length >= MAX_STRUCTURED_CHUNKS) return
+      structuredChunks.push({
+        heading: part === 1 ? '表格资料' : `表格资料（第 ${part} 段）`,
+        content: batchLines.join('\n'),
+        meta: { headers, rowCount: batchLines.length, sample: batchMeta[0] || null },
+      })
+      batchLines = []
+      batchMeta = []
+      part++
+    }
+    rows.slice(1, 1 + MAX_SPREADSHEET_ROWS).forEach((cells) => {
       const pairs = headers.map((h, i) => [h || `列${i + 1}`, cells[i] || '']).filter(([, v]) => v !== '')
       if (!pairs.length) return
       const lineText = pairs.map(([k, v]) => `${k}：${v}`).join('；')
       mdLines.push(`- ${lineText}`)
-      structuredChunks.push({
-        heading: `表格第 ${idx + 2} 行`,
-        content: lineText,
-        meta: Object.fromEntries(pairs),
-      })
+      if (batchLines.join('\n').length + lineText.length > MAX_CHUNK_CHARS && batchLines.length > 0) {
+        flushBatch()
+      }
+      if (structuredChunks.length < MAX_STRUCTURED_CHUNKS) {
+        batchLines.push(lineText)
+        batchMeta.push(Object.fromEntries(pairs))
+      }
     })
+    flushBatch()
     return { markdown: mdLines.join('\n'), structuredChunks }
   }
 
@@ -167,6 +186,9 @@ function chunkMarkdownText(markdown, fallbackHeading = '正文') {
   if (currentLines.join('\n').trim()) {
     sections.push({ heading: currentHeading, text: currentLines.join('\n').trim() })
   }
+  if (!sections.length && normalized) {
+    sections.push({ heading: currentHeading || fallbackHeading, text: normalized })
+  }
 
   const chunks = []
   for (const sec of sections) {
@@ -213,7 +235,7 @@ function chunkMarkdownText(markdown, fallbackHeading = '正文') {
 async function parseUploadedFile(filename, buffer) {
   const ext = detectExtension(filename)
   if (!ALLOWED_EXTS.has(ext)) {
-    throw new AppError('仅支持上传 PDF、Word(.docx)、Excel(.xlsx/.xls)、CSV、Markdown(.md) 或纯文本(.txt) 文件', 400, 'KB_FILE_TYPE_INVALID')
+    throw new AppError('仅支持上传 PDF、Word(.docx)、Excel(.xlsx)、CSV、Markdown(.md) 或纯文本(.txt) 文件', 400, 'KB_FILE_TYPE_INVALID')
   }
   assertFileMagic(ext, buffer)
   const digest = sha256(buffer)
@@ -226,7 +248,7 @@ async function parseUploadedFile(filename, buffer) {
     return { ext, fileSha256: digest, markdown, chunks: chunkMarkdownText(markdown, path.basename(filename, `.${ext}`)), parseStatus: 'ready', parseError: null }
   }
 
-  if (ext === 'xlsx' || ext === 'xls' || ext === 'csv') {
+  if (ext === 'xlsx' || ext === 'csv') {
     const { markdown, structuredChunks } = await extractTextFromSpreadsheet(ext, buffer)
     if (!markdown.trim()) {
       return { ext, fileSha256: digest, markdown: '', chunks: [], parseStatus: 'failed', parseError: '表格中未检测到有效内容行' }
@@ -336,8 +358,8 @@ const DOC_TYPE_MAP = {
  */
 async function parseCategoryImportWorkbook(filename, buffer, categories) {
   const ext = detectExtension(filename)
-  if (!['xlsx', 'xls', 'csv'].includes(ext)) {
-    throw new AppError('按分类批量导入仅支持 Excel (.xlsx/.xls) 或 CSV 文件', 400, 'KB_IMPORT_FILE_INVALID')
+  if (!['xlsx', 'csv'].includes(ext)) {
+    throw new AppError('按分类批量导入仅支持 Excel (.xlsx) 或 CSV 文件', 400, 'KB_IMPORT_FILE_INVALID')
   }
   assertFileMagic(ext, buffer)
 

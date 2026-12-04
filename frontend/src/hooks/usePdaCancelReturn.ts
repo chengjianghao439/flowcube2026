@@ -3,13 +3,15 @@ import { getPendingCancelReturnsApi, getCancelReturnDetailApi } from '@/api/ware
 import type { KitReadOwner } from '@/api/kits'
 import { commercialReadConfig } from '@/api/sale-commercial'
 import { assertKitReadOwner } from './useKits'
+import { useNetworkStatus } from './useNetworkStatus'
 
-/** PDA 拣货退回 — 任务池列表（15s 轮询） */
+/** PDA 拣货退回 — 任务池列表（15s 轮询，离线时自动暂停） */
 export function usePdaPendingCancelReturns() {
+  const isOnline = useNetworkStatus() === 'online'
   return useQuery({
     queryKey: ['pda-cancel-returns-pending'],
     queryFn: () => getPendingCancelReturnsApi().then(r => r ?? []),
-    refetchInterval: 15_000,
+    refetchInterval: isOnline ? 15_000 : false,
   })
 }
 

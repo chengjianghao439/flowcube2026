@@ -15,6 +15,7 @@ import type { StatusTone } from '@/lib/statusTone'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { getAllOpLogsApi, clearLogsApi } from '@/api/oplogs'
 import { usePermission } from '@/hooks/usePermission'
+import { useAuthStore } from '@/store/authStore'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { formatDisplayDateTime, defaultRangeYmds } from '@/lib/dateTime'
 import { downloadExport } from '@/lib/exportDownload'
@@ -205,7 +206,7 @@ export default function OpLogsPage() {
         <>
           <Button variant="outline" onClick={() => downloadExport('/export/oplogs', exportParams).catch(e => toast.error((e as Error).message))}>导出 Excel</Button>
           <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
-          {can(PERMISSIONS.AUDIT_LOG_CLEAR) ? <Button variant="outline" className="border-destructive/30 text-destructive-ink hover:bg-destructive/5 hover:text-destructive-ink" onClick={() => setClearConfirm(true)}>清理旧日志</Button> : undefined}
+          {can(PERMISSIONS.AUDIT_LOG_CLEAR) && (useAuthStore.getState().user == null || Number(useAuthStore.getState().user?.roleId) === 1) ? <Button variant="outline" className="border-destructive/30 text-destructive-ink hover:bg-destructive/5 hover:text-destructive-ink" onClick={() => setClearConfirm(true)}>清理旧日志</Button> : undefined}
         </>
       } />
       <div className="flex flex-wrap items-center gap-2" aria-label="已应用筛选">

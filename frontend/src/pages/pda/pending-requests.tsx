@@ -6,7 +6,7 @@
  * 提供「前往原页面」、「查询原结果」与（仅对归属不明的历史记录）「清除历史记录」入口。
  * 查询与清除严格复用 useCriticalPdaAction 的同源身份、固定配置、指纹与单据归属校验。
  */
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import { CircleCheck } from 'lucide-react'
@@ -37,6 +37,7 @@ import { matchingCompactTerminal } from '@/lib/criticalTerminalStorage'
 import { resolvePackPendingSpec } from '@/lib/pdaPackRecovery'
 import { criticalTerminalKey } from '@/lib/pendingRequestStorage'
 import { splitEndpoint } from '@/lib/pdaSplitRecovery'
+import { listOwnedPdaKitQueries, type KitQueryRecord } from '@/lib/kitOperationRecovery'
 import { formatDisplayDateTime } from '@/lib/dateTime'
 import { formatPdaActionError } from '@/utils/displayFormatters'
 
@@ -160,11 +161,21 @@ export default function PdaPendingRequestsPage() {
   const { records, removePending, discardUnclaimed, storageError, isPendingCurrent } = usePendingRequests()
   const splitRecovery = usePdaSplitRecovery({ active: false })
   const splitRecords = splitRecovery.records.filter(r => r.endpoint === splitEndpoint())
+  const [kitRecords, setKitRecords] = useState<KitQueryRecord[]>(() => listOwnedPdaKitQueries())
+  useEffect(() => {
+    const sync = () => setKitRecords(listOwnedPdaKitQueries())
+    window.addEventListener('flowcube:kit-query-change', sync)
+    window.addEventListener('storage', sync)
+    return () => {
+      window.removeEventListener('flowcube:kit-query-change', sync)
+      window.removeEventListener('storage', sync)
+    }
+  }, [])
   const { flash, ok, err, warn } = usePdaFeedback()
   const networkStatus = useNetworkStatus()
   const [checkingKey, setCheckingKey] = useState<string | null>(null)
 
-  const totalCount = records.length + splitRecords.length
+  const totalCount = records.length + splitRecords.length + kitRecords.length
 
   async function handleCheck(record: PendingRequestRecord) {
     if (checkingKey !== null) return
@@ -275,6 +286,27 @@ export default function PdaPendingRequestsPage() {
             </Button>
           </PdaCard>
         )}
+
+        {kitRecords.map(rec => (
+          <PdaCard key={`kit:${rec.requestKey}`} className="border-warning/30 bg-warning/10 space-y-2">
+            <p className="text-sm font-semibold text-warning-ink">
+              {rec.kind === 'cancel-return-box' ? '拣货退回拆箱待确认' : '拣货退回归还待确认'}（任务 #{rec.resourceId}）
+            </p>
+            <p className="text-xs text-warning-ink">
+              记录号：{rec.requestKey.slice(-12)} · 请进入原退回页面核对结果。
+            </p>
+            {rec.resourceId && (
+              <Button
+                type="button"
+                size="lg"
+                className="min-h-11 w-full px-3"
+                onClick={() => navigate(`/pda/cancel-return/${rec.resourceId}`)}
+              >
+                前往原页面核对
+              </Button>
+            )}
+          </PdaCard>
+        ))}
 
         {totalCount === 0 ? (
           <PdaEmptyCard

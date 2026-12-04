@@ -21,7 +21,7 @@ export function reportReactRenderError(
   ctx: RenderErrorContext,
 ): void {
   if (SENTRY_ENABLED) {
-    void import('@sentry/react')
+    void import('@/lib/sentrySdk')
       .then((Sentry) => {
         Sentry.withScope((scope) => {
           scope.setTag('component_error', 'true')

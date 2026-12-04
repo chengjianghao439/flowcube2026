@@ -34,6 +34,8 @@ interface ScannedSource {
   productName?: string
   productHint: string
   remainingQty: number
+  productId?: number
+  warehouseId?: number
 }
 
 const FILL_STEPS = [
@@ -59,6 +61,19 @@ export default function PdaFillPage({ active = true, onBack, onWorkStateChange }
     active,
     action: `plastic_box.fill.${box?.containerId ?? 'none'}`,
     label: '塑料盒放货',
+    retryExecutor: (record, key, config) => {
+      const body = record.metadata?.requestBody as { boxId?: number; sourceContainerId?: number; expectedSourceQty?: number } | undefined
+      if (!body?.boxId || !body.sourceContainerId || !body.expectedSourceQty) {
+        throw Error('原放货参数不完整，请只查询原结果')
+      }
+      return fillPlasticBoxApi(
+        body.boxId,
+        { sourceContainerId: body.sourceContainerId, expectedSourceQty: body.expectedSourceQty },
+        key,
+        'pda',
+        config,
+      )
+    },
     onConfirmed: (data, ctx) => {
       ok(
         ctx.recovered
@@ -154,6 +169,8 @@ export default function PdaFillPage({ active = true, onBack, onWorkStateChange }
         productName: d.productName,
         productHint: `${d.productName}（${d.productCode}）`,
         remainingQty: d.remainingQty,
+        productId: d.productId,
+        warehouseId: d.warehouseId,
       })
       setStep('target')
       ok(`来源 ${d.barcode}：${d.remainingQty} 件，请扫目标塑料盒`)
@@ -168,6 +185,12 @@ export default function PdaFillPage({ active = true, onBack, onWorkStateChange }
       if (!owner.current()) return null
       if (d.containerKind !== 'plastic_box') throw new Error('目标必须是塑料盒条码（B 开头）')
       if (d.lockedByTaskId) throw new Error('该塑料盒已被拣货任务锁定，不能放货')
+      if (source?.productId != null && d.productId != null && Number(d.productId) !== Number(source.productId)) {
+        throw new Error('目标塑料盒商品与来源整件不一致，请核对条码')
+      }
+      if (source?.warehouseId != null && d.warehouseId != null && Number(d.warehouseId) !== Number(source.warehouseId)) {
+        throw new Error('目标塑料盒与来源整件不在同一仓库，不能跨仓放货')
+      }
       return d
     },
     onSuccess: (d, { owner }) => {
@@ -201,6 +224,11 @@ export default function PdaFillPage({ active = true, onBack, onWorkStateChange }
           sourceContainerId: source.containerId,
           sourceBarcode: source.barcode,
           expectedSourceQty: source.remainingQty,
+          requestBody: {
+            boxId: box.containerId,
+            sourceContainerId: source.containerId,
+            expectedSourceQty: source.remainingQty,
+          },
         },
       )
       if (res.kind === 'pending') {
@@ -284,10 +312,15 @@ export default function PdaFillPage({ active = true, onBack, onWorkStateChange }
             {fillAction.phaseMessage || fillAction.lastErrorMessage
               || `${fillAction.pendingRecord?.label ?? '放货'}结果待确认，请核对原提交后再继续。`}
             {fillAction.pendingRecord && (
-              <div className="mt-2">
+              <div className="mt-2 flex flex-wrap gap-2">
                 <Button className="min-h-11 px-3" size="lg" variant="outline" onClick={() => { void fillAction.confirmPending() }} disabled={fillAction.confirming}>
                   {fillAction.confirming ? '核对中…' : '确认结果'}
                 </Button>
+                {fillAction.canRetry && (
+                  <Button className="min-h-11 px-3" size="lg" variant="outline" onClick={() => { void fillAction.retryPending() }} disabled={fillAction.confirming}>
+                    按原请求重试
+                  </Button>
+                )}
               </div>
             )}
           </div>

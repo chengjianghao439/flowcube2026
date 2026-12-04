@@ -240,7 +240,7 @@ interface ReconciliationReport {
   pagination: { page: number; pageSize: number; total: number }
 }
 
-export const getReconciliationApi = (params: { type?: number | string; startDate?: string; endDate?: string; keyword?: string; status?: number | string; pageSize?: number; settlementTypes?: string; minAmount?: string; maxAmount?: string; dueStart?: string; dueEnd?: string; orderNo?: string; partyName?: string } = {}) =>
+export const getReconciliationApi = (params: { type?: number | string; startDate?: string; endDate?: string; keyword?: string; status?: number | string; page?: number; pageSize?: number; settlementTypes?: string; minAmount?: string; maxAmount?: string; dueStart?: string; dueEnd?: string; orderNo?: string; partyName?: string } = {}) =>
   client.get<ReconciliationReport>('/reports/reconciliation', { params })
 
 /** 行级成本来源（2026-09-27 P2）：让榜单每一行都能定位毛利是否可信 */

@@ -41,7 +41,10 @@ export default function TaxFilingPage() {
       <PageHeader
         title="报税数据"
         description="查看增值税与所得税申报数据及税会差异调整。"
-        actions={<Button variant="outline" onClick={() => downloadExport('/export/tax-adjustments').catch(e => toast.error((e as Error).message))}>导出 Excel</Button>}
+        actions={<Button variant="outline" onClick={() => downloadExport('/export/tax-adjustments', {
+          ...(period ? { period } : {}),
+          taxType: tab === 'vat' ? '1' : '2',
+        }).catch(e => toast.error((e as Error).message))}>导出 Excel</Button>}
       />
 
 
@@ -185,8 +188,8 @@ function TaxReport({ companyId, period, tab }: { companyId: number; period: stri
       )}
       <ConfirmDialog
         open={!!deleteTarget && active && canManage && readReady}
-        title="删除调整项"
-        description={deleteTarget ? `确认删除调整项「${deleteTarget.adjustItem}」（金额 ${money(Number(deleteTarget.amount))}）？删除后将同步刷新本期应纳税额。` : ''}
+        title="确认删除税会差异调整项"
+        description={deleteTarget ? `确认删除调整项「${deleteTarget.adjustItem}」（金额 ${money(Number(deleteTarget.amount))}）？删除后将立即重新计算本期应纳税额。` : ''}
         variant="destructive"
         confirmText="确认删除"
         loading={deleting}

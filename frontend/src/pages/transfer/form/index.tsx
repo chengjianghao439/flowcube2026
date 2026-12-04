@@ -28,6 +28,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { TabPathContext } from '@/components/layout/TabPathContext'
 import { toast } from '@/lib/toast'
+import { createRequestKey } from '@/lib/requestKey'
 import { useWorkspaceStore } from '@/store/workspaceStore'
 import { useWorkspaceTabTitle } from '@/hooks/useWorkspaceTabTitle'
 import { useDirtyGuard } from '@/hooks/useDirtyGuard'
@@ -147,7 +148,8 @@ function FormView({ closeTab, tabPath, editOrder, onSaved }: {
     : !!(fromWarehouseId || toWarehouseId || remark || items.length)
   useDirtyGuard(tabPath, canEdit && isDirty)
 
-  const createMutate = useMutation({ mutationFn: createTransferApi })
+  const createRequestKeyRef = useRef<string>(createRequestKey('transfer.create'))
+  const createMutate = useMutation({ mutationFn: (d: Parameters<typeof createTransferApi>[0]) => createTransferApi(d, createRequestKeyRef.current) })
   const updateMutate = useMutation({ mutationFn: (v: { id: number; data: Parameters<typeof updateTransferApi>[1] }) => updateTransferApi(v.id, v.data) })
   const saving = submitLocked || createMutate.isPending || updateMutate.isPending
 
@@ -224,6 +226,7 @@ function FormView({ closeTab, tabPath, editOrder, onSaved }: {
         onSaved?.()
       } else {
         const res = await createMutate.mutateAsync(payload)
+        createRequestKeyRef.current = createRequestKey('transfer.create')
         qc.invalidateQueries({ queryKey: ['transfer'] })
         toast.success('调拨单已创建')
         closeTab(res?.id ? `/transfer/${res.id}` : '/transfer')

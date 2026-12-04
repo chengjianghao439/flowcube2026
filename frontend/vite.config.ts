@@ -12,7 +12,6 @@ const pkg = JSON.parse(readFileSync(path.join(__dirname, 'package.json'), 'utf-8
   version: string
 }
 import react from '@vitejs/plugin-react'
-import legacy from '@vitejs/plugin-legacy'
 
 /** dev / preview 下 /api 的代理目标由 DEV_API_TARGET 指定。 */
 const DEV_API_TARGET = process.env.DEV_API_TARGET || 'http://localhost:3000'
@@ -139,16 +138,12 @@ export default defineConfig(({ command }) => {
     plugins: [
       react(),
       nativeUpdateAssets(isElectronBundle && !isPDA),
-      isPDA &&
-        legacy({
-          targets: ['Android >= 5'],
-          additionalLegacyPolyfills: ['regenerator-runtime/runtime'],
-          modernPolyfills: true,
-        }),
       devAuthSeedPlugin(),
     ].filter(Boolean),
     build: {
-      target: isPDA ? 'es2015' : 'modules',
+      // PDA 端最低运行基线已要求 minSdkVersion=23 且依赖 WebView 69+ 的 navigator.locks / crypto.subtle，
+      // 不再通过 @vitejs/plugin-legacy 生成 Android 5 ES5 冗余包，产物与构建耗时均显著收窄。
+      target: isPDA ? 'es2020' : 'modules',
       rollupOptions: {
         output: {
           manualChunks(id) {

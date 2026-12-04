@@ -107,6 +107,7 @@ export interface AgentProposal {
     transferNo?: string | null
     checkNo?: string | null
     claimNo?: string | null
+    refundNo?: string | null
     route?: string | null
     warning?: string | null
     recoveredFromReceipt?: boolean

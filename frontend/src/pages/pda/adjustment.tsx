@@ -74,22 +74,25 @@ function AdjustmentListPage() {
 // ── 详情：逐箱拆箱确认 + 逐容器扫码归还 ────────────────────────────────────────
 type Step = 'scan' | 'scan-location'
 
+type PendingAdjustmentReturn = AdjustmentContainerReturn & {
+  productName: string
+  productCode: string
+}
+
 function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
   const navigate = useNavigate()
   const qc = useQueryClient()
   const [step, setStep] = useState<Step>('scan')
-  const [target, setTarget] = useState<AdjustmentContainerReturn | null>(null)
+  const [target, setTarget] = useState<PendingAdjustmentReturn | null>(null)
   const [scanning, setScanning] = useState(false)
   const { flash, ok, err, warn } = usePdaFeedback()
 
   const { data: detail, isLoading, isError, refetch } = usePdaAdjustmentDetail(adjustmentId)
 
-  const pendingReturns = (detail?.items ?? []).flatMap(i =>
-    i.containerReturns.filter(r => r.status === 1).map(r => ({
-      ...r,
-      productCode: i.productCode,
-      productName: i.productName,
-    })),
+  const pendingReturns: PendingAdjustmentReturn[] = (detail?.items ?? []).flatMap(i =>
+    i.containerReturns
+      .filter(r => r.status === 1)
+      .map(r => ({ ...r, productCode: i.productCode, productName: i.productName })),
   )
   const pendingVoids = (detail?.items ?? []).flatMap(i => i.packageVoids.filter(v => v.status === 1))
 
@@ -131,7 +134,7 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
       )
       if (submitted.kind === 'pending') {
         warn('网络中断，拆箱确认结果待确认。请先确认结果，再决定是否重扫。')
-        return 'ignored'
+        return 'accepted'
       }
       if (submitted.data.finalized) {
         ok(`✓ 已确认拆箱 ${found.barcode}，该笔改单已全部处理完成`)
@@ -181,7 +184,7 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
         warn('网络中断，归还结果待确认。请先确认结果，再决定是否重扫。')
         setStep('scan')
         setTarget(null)
-        return 'ignored'
+        return 'accepted'
       }
       if (submitted.data.finalized) {
         ok(`✓ 已归还到 ${loc.code}，该笔改单已全部处理完成`)
@@ -294,20 +297,30 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
           <p className="text-sm font-semibold text-foreground">
             {scanning ? <span className="inline-flex items-center gap-1"><Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" />处理中…</span> :
              step === 'scan' ? '扫描待拆箱的箱子条码，或待归还的库存条码' :
-             `扫描原库位条码确认放回：${target?.suggestedLocationCode ?? ''}`}
+             target?.suggestedLocationCode
+               ? `扫描原库位条码确认放回：${target.suggestedLocationCode}`
+               : '原库位缺失，请扫描本仓可用库位条码确认放回'}
           </p>
         </div>
 
         {target && step === 'scan-location' && (
           <PdaCard>
             <div className="space-y-2 text-sm">
-              <p className="text-xs text-muted-foreground">必须放回原库位，系统仅接受下方指定库位的条码</p>
+              <p className="text-xs text-muted-foreground">
+                {target.suggestedLocationCode
+                  ? '必须放回原库位，系统仅接受下方指定库位的条码'
+                  : '原库位记录缺失，请扫描本仓任意可用库位条码放回'}
+              </p>
               <div className="rounded-xl bg-primary/5 border border-primary/20 p-4 text-center">
-                <p className="font-mono text-3xl font-black text-primary tracking-widest [overflow-wrap:anywhere]">{target.suggestedLocationCode ?? '—'}</p>
-                <p className="text-xs text-muted-foreground mt-1">请放回此库位</p>
+                <p className="font-mono text-3xl font-black text-primary tracking-widest [overflow-wrap:anywhere]">{target.suggestedLocationCode ?? '本仓可用库位'}</p>
+                <p className="text-xs text-muted-foreground mt-1">{target.suggestedLocationCode ? '请放回此库位' : '扫描目标库位条码确认'}</p>
               </div>
               <div className="grid grid-cols-2 gap-3">
-                <div className="min-w-0"><p className="text-xs text-muted-foreground">条码</p><p className="font-mono font-semibold min-w-0 whitespace-normal [overflow-wrap:anywhere]">{target.barcode}</p></div>
+                <div className="min-w-0">
+                  <p className="text-xs text-muted-foreground">商品 / 条码</p>
+                  <p className="font-semibold text-foreground min-w-0 whitespace-normal [overflow-wrap:anywhere]">{target.productName}</p>
+                  <p className="font-mono text-xs text-muted-foreground min-w-0 whitespace-normal [overflow-wrap:anywhere]">{target.productCode} · {target.barcode}</p>
+                </div>
                 <div className="min-w-0"><p className="text-xs text-muted-foreground">数量</p><p className="font-bold tabular-nums text-primary">{target.qty}</p></div>
               </div>
               <button type="button" className="min-h-11 rounded-md px-2 text-xs text-muted-foreground hover:text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -330,7 +343,10 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
                   {(r.productCode || r.productName) && (
                     <PdaProductIdentity code={r.productCode} name={r.productName} view="detail" />
                   )}
-                  <p className="font-mono text-xs text-muted-foreground min-w-0 whitespace-normal [overflow-wrap:anywhere]">{r.barcode}</p>
+                  <p className="font-mono text-xs text-muted-foreground min-w-0 whitespace-normal [overflow-wrap:anywhere]">
+                    {r.barcode}
+                    {r.suggestedLocationCode ? ` · 原库位 ${r.suggestedLocationCode}` : ' · 原库位缺失'}
+                  </p>
                 </div>
                 <p className="text-sm font-bold tabular-nums text-primary shrink-0">{r.qty}</p>
               </div>

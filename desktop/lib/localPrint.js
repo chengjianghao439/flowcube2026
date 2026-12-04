@@ -43,14 +43,18 @@ async function printZplViaLp(queue, content) {
   }))
 }
 
-/** 将 stderr/stdout 转为可读字符串（Windows 上 PowerShell 常为系统代码页，避免全乱码） */
+/** 将 stderr/stdout 转为可读字符串（先严格按 UTF-8 解码，非 UTF-8 再回退中文 Windows 代码页 gb18030，避免报错乱码） */
 function decodeWindowsProcessOutput(buf) {
   if (buf == null || buf.length === 0) return ''
   const b = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf))
   try {
-    return new TextDecoder('utf-8', { fatal: false }).decode(b)
+    return new TextDecoder('utf-8', { fatal: true }).decode(b)
   } catch {
-    return b.toString('utf8')
+    try {
+      return new TextDecoder('gb18030', { fatal: false }).decode(b)
+    } catch {
+      return b.toString('utf8')
+    }
   }
 }
 

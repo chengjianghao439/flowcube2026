@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { AlertTriangle, BookOpen, Download, ExternalLink, Info, Loader2 } from 'lucide-react'
 import client from '@/api/client'
+import { toast } from '@/lib/toast'
 import { usePermission } from '@/hooks/usePermission'
 import type { PermissionCode } from '@/lib/permission-codes'
 import type { AgentUiBlock } from './types'
@@ -30,6 +31,8 @@ export default function AgentBlocks({ blocks, onNavigate }: AgentBlocksProps) {
       a.click()
       a.remove()
       setTimeout(() => URL.revokeObjectURL(objUrl), 2000)
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : '导出失败，请稍后重试')
     } finally {
       setDownloadingUrl(null)
     }

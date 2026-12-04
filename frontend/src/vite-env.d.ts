@@ -90,7 +90,3 @@ interface Window {
     printZpl?: (opts: { content: string; printerName: string; copies?: number }) => Promise<null>
   }
 }
-
-// PDA 平台 polyfill：仅按副作用动态 import，无类型声明包
-declare module 'core-js/stable'
-declare module 'regenerator-runtime/runtime'

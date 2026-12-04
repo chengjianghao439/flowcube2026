@@ -158,9 +158,9 @@ async function applyProductDeltaWithinTransaction(conn, {
               -- （旧 SKU 一行 + 各取货标签各一行），标量子查询会因多行直接报错
               (SELECT COALESCE(SUM(qty), 0) FROM package_items WHERE package_id=p.id AND product_id=?) AS target_qty
        FROM packages p
-       WHERE p.warehouse_task_id=? AND p.status=2
+       WHERE p.warehouse_task_id=? AND p.status IN (1, 2)
          AND EXISTS (SELECT 1 FROM package_items WHERE package_id=p.id AND product_id=?)
-       ORDER BY p.id ASC`,
+       ORDER BY p.status ASC, p.id ASC`,
       [productId, taskId, productId],
     )
     for (const pkg of candidatePackages) {
@@ -182,6 +182,9 @@ async function applyProductDeltaWithinTransaction(conn, {
         })),
       })
       needFromPacked -= Number(pkg.target_qty)
+    }
+    if (needFromPacked > QTY_EPS) {
+      throw new AppError(`商品「${productName}」已打包包裹无法腾出足够调整余量，请先核对包裹状态`, 409, 'ADJUST_PACKED_SHORTFALL')
     }
   }
 

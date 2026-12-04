@@ -396,7 +396,7 @@ async function getPackingList(saleOrderId, { taskId = null, scopeWarehouseIds = 
   const latestShippedAt = selectedTasks
     .map(t => t.shippedAt)
     .filter(Boolean)
-    .sort()
+    .sort((a, b) => new Date(a).getTime() - new Date(b).getTime())
     .slice(-1)[0] || null
 
   const currentBatchLabel = selectedTasks.length === 1

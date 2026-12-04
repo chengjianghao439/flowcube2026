@@ -184,6 +184,7 @@ export default function PrintersPage() {
       if (!managePermissionRef.current) return
       const result = await apiClient.post<{ credential: string }>('/printers/clients/register', { ...info, warehouseId: Number(warehouseId) }, { baseURL: `${origin}/api`, skipGlobalError: true })
       const saved = await bridge.setPrintClientCredential(origin, result.credential)
+      window.dispatchEvent(new CustomEvent('flowcube:print-client-registered'))
       toast.success(saved.persisted ? '本机已注册，请将本机打印机关联到本机' : '本机已注册；系统安全存储不可用，重启后需重新注册')
       triggerPrintPoll()
     } catch (e) { toast.error(e instanceof Error ? e.message : '本机注册失败，请联系管理员') }

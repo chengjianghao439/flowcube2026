@@ -4,10 +4,31 @@ const { PERMISSIONS } = require('../../constants/permissions')
 const { validatePositiveIntParam } = require('../../utils/route')
 const controller = require('./export.controller')
 const { companyScope } = require('../../middleware/companyScope')
+const AppError = require('../../utils/AppError')
 
 const router = Router()
 
+// 导出并发闸门：ExcelJS 在 1024m 容器内构建工作簿内存开销较大，限制同时在途导出 ≤ 3
+const EXPORT_MAX_CONCURRENT = Math.max(1, Number(process.env.EXPORT_MAX_CONCURRENT) || 3)
+let activeExports = 0
+function exportAdmission(_req, res, next) {
+  if (activeExports >= EXPORT_MAX_CONCURRENT) {
+    return next(new AppError('当前导出任务较多，请稍后再试', 429, 'EXPORT_BUSY'))
+  }
+  activeExports += 1
+  let released = false
+  const release = () => {
+    if (released) return
+    released = true
+    activeExports = Math.max(0, activeExports - 1)
+  }
+  res.once('finish', release)
+  res.once('close', release)
+  return next()
+}
+
 router.use(authMiddleware)
+router.use(exportAdmission)
 
 router.get('/purchase', requirePermission(PERMISSIONS.PURCHASE_ORDER_VIEW), controller.exportPurchase)
 router.get('/sale', requirePermission(PERMISSIONS.SALE_ORDER_VIEW), controller.exportSale)

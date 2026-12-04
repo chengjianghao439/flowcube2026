@@ -1,5 +1,6 @@
 import TableActionsMenu from '@/components/shared/TableActionsMenu'
-import { useId, useState } from 'react'
+import { useId, useRef, useState } from 'react'
+import { createRequestKey } from '@/lib/requestKey'
 import { OrderFieldError } from '@/components/shared/OrderFieldError'
 import { focusOrderEntryField } from '@/lib/orderEntryNavigation'
 import { usePermission } from '@/hooks/usePermission'
@@ -53,18 +54,20 @@ export default function StockCheckPage() {
   const [createLocked, setCreateLocked] = useState(false)
   const [recomputingAbc, setRecomputingAbc] = useState(false)
   const [validationAttempted, setValidationAttempted] = useState(false)
+  const createRequestKeyRef = useRef<string>(createRequestKey('stockcheck.create'))
 
   const { data, isLoading, isFetching, error, refetch } = useCheckList({ page: 1, pageSize: 20, keyword, ...(status && { status: Number(status) }) })
   const total = data?.pagination?.total ?? 0
   const { data: warehouses } = useWarehousesActive()
-  const create = useCreateCheck()
+  const create = useCreateCheck(createRequestKeyRef)
   const selectedWarehouse = warehouses?.find(warehouse => String(warehouse.id) === whId)
   const warehouseError = validationAttempted && !selectedWarehouse ? '请选择仓库' : ''
 
   function showCreate(open: boolean) {
     if (!open && (create.isPending || createLocked)) return
     setCreateOpen(open)
-    if (!open) setValidationAttempted(false)
+    if (open) createRequestKeyRef.current = createRequestKey('stockcheck.create')
+    else setValidationAttempted(false)
   }
 
   const columns: TableColumn<StockCheck>[] = [
@@ -94,6 +97,7 @@ export default function StockCheckPage() {
       } else {
         await create.mutateAsync({ warehouseId:wh.id, warehouseName:wh.name, remark:remark||undefined })
       }
+      createRequestKeyRef.current = createRequestKey('stockcheck.create')
       showCreate(false); setWhId(''); setRemark(''); setCheckType('1')
     } finally {
       setCreateLocked(false)

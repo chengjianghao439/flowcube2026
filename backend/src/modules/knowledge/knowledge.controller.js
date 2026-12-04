@@ -3,6 +3,7 @@
 const svc = require('./knowledge.service')
 const { successResponse } = require('../../utils/response')
 const { getOperatorFromRequest } = require('../../utils/operator')
+const { PERMISSIONS } = require('../../constants/permissions')
 
 function parseJsonArrayField(raw) {
   if (Array.isArray(raw)) return raw
@@ -130,12 +131,15 @@ const deleteAlias = async (req, res, next) => {
 
 const search = async (req, res, next) => {
   try {
+    const canViewProducts = Number(req.user?.roleId) === 1
+      || (Array.isArray(req.user?.permissions) && req.user.permissions.includes(PERMISSIONS.PRODUCT_VIEW))
     const data = await svc.searchKnowledge({
       query: req.query.q || req.query.query || '',
       categoryId: req.query.categoryId || null,
       productId: req.query.productId || null,
       docType: req.query.docType || null,
       limit: req.query.limit || 5,
+      canViewProducts,
     })
     return successResponse(res, data, '查询成功')
   } catch (e) { next(e) }

@@ -140,7 +140,7 @@ async function getConsolidatedIncomeStatement({ groupId, period }) {
   const { start, end } = periodRange(period)
 
   const [rows] = await pool.query(
-    `SELECT a.code, a.name, a.category,
+    `SELECT a.code, MAX(a.name) AS name, a.category,
        COALESCE(SUM(CASE WHEN v.voucher_date BETWEEN ? AND ? AND e.direction=1 THEN e.amount END),0) d,
        COALESCE(SUM(CASE WHEN v.voucher_date BETWEEN ? AND ? AND e.direction=2 THEN e.amount END),0) c
      FROM acct_accounts a
@@ -151,7 +151,7 @@ async function getConsolidatedIncomeStatement({ groupId, period }) {
        AND v.source_type NOT IN (?, ?) AND ${excludeClosingReversals()} AND ${fundBelongsToCompany}
        AND a.company_id IN (${companies.map(() => '?').join(',')})
        AND v.company_id IN (${companies.map(() => '?').join(',')})
-     GROUP BY a.id, a.code, a.name, a.category
+     GROUP BY a.code, a.category
      ORDER BY a.code ASC`,
     [start, end, start, end, SOURCE_TYPES.PERIOD_CLOSE, SOURCE_TYPES.PERIOD_CLOSE_Y, ...companies.map(c => c.id), ...companies.map(c => c.id)],
   )

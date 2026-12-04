@@ -13,6 +13,44 @@ ssh_port="${SERVER_SSH_PORT:?}"
 [[ "$source_sha" =~ ^[a-f0-9]{40}$ && "$artifact_sha" =~ ^[a-f0-9]{64}$ ]]
 [[ "$(basename "$artifact")" =~ ^[A-Za-z0-9_.-]+\.exe$ ]]
 
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo_root="$(cd "$script_dir/.." && pwd)"
+manifest_sig_args=()
+pubkey_active=0
+if [ -n "${FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY:-}" ] || [ -f "$repo_root/desktop/build/update-manifest-pubkey.pem" ]; then
+  pubkey_active=1
+fi
+if [ -n "${RELEASE_MANIFEST_ED25519_PRIVATE_KEY:-}" ]; then
+  # 私钥仅在当前发布 runner 内存签名，绝不通过 SSH 或环境变量传入生产服务器。
+  manifest_sig="$(
+    MANIFEST_VERSION="$version" \
+    MANIFEST_SHA256="$artifact_sha" \
+    MANIFEST_FILENAME="FlowCube-Setup-${version}.exe" \
+    MANIFEST_PUBKEY_FILE="$repo_root/desktop/build/update-manifest-pubkey.pem" \
+    node -e '
+      const fs = require("fs");
+      const { signManifestPayload, verifyManifestSignature } = require(process.argv[1]);
+      const info = {
+        version: process.env.MANIFEST_VERSION,
+        sha256: process.env.MANIFEST_SHA256,
+        filename: process.env.MANIFEST_FILENAME,
+      };
+      const signed = signManifestPayload(info, process.env.RELEASE_MANIFEST_ED25519_PRIVATE_KEY);
+      const pubInput = (process.env.FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY || "").trim()
+        || (fs.existsSync(process.env.MANIFEST_PUBKEY_FILE) ? fs.readFileSync(process.env.MANIFEST_PUBKEY_FILE, "utf8") : "");
+      if (pubInput && !verifyManifestSignature({ ...info, ...signed }, pubInput)) {
+        console.error("RELEASE_MANIFEST_ED25519_PRIVATE_KEY 与已配置的桌面公钥不匹配");
+        process.exit(1);
+      }
+      process.stdout.write(signed.signature);
+    ' "$repo_root/desktop/lib/manifestSignature.js"
+  )"
+  manifest_sig_args=("--signature=$manifest_sig" "--signature-alg=ed25519")
+elif [ "$pubkey_active" = 1 ]; then
+  echo '::error::已启用桌面更新清单 Ed25519 公钥验签，但缺少 RELEASE_MANIFEST_ED25519_PRIVATE_KEY，拒绝发布未签名清单' >&2
+  exit 1
+fi
+
 ssh_opts=(-o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=20
   -o ServerAliveInterval=30 -o ServerAliveCountMax=6
   -o ControlMaster=auto -o ControlPersist=120 -o "ControlPath=${RUNNER_TEMP:?}/desktop-release-%C")
@@ -47,7 +85,8 @@ server_publish() {
     --mount "type=bind,source=$remote_artifact,target=/tmp/$(basename "$artifact"),readonly" \
     -e "FLOWCUBE_DOWNLOADS_ROOT=$downloads_path" -e "FLOWCUBE_RELEASE_NOTES_B64=${RELEASE_NOTES_B64:-}" \
     flowcube-backend /tmp/release-desktop.js "$version" \
-    "--artifact=/tmp/$(basename "$artifact")" "--source-sha=$source_sha" "--sha256=$artifact_sha" "$@"
+    "--artifact=/tmp/$(basename "$artifact")" "--source-sha=$source_sha" "--sha256=$artifact_sha" \
+    ${manifest_sig_args[@]+"${manifest_sig_args[@]}"} "$@"
   ssh_remote "$command"
 }
 

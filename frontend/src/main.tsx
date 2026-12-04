@@ -13,7 +13,6 @@ import { bootstrapErpApiConnection } from '@/lib/erpApiBootstrap'
 import { IS_CAPACITOR_PDA } from '@/lib/platform'
 
 // ── Capacitor PDA：API 基址（bundled）、ZPL 打印桥、路由入口 ─────────────────
-// 注：PDA 兼容垫片统一由 vite.config.ts 中的 @vitejs/plugin-legacy 注入，不再重复引入 core-js。
 async function boot(): Promise<void> {
   // PDA 判据：真机（Capacitor 原生 WebView）或 dev:pda / build:pda（VITE_CAPACITOR=1）。
   // 仅靠 Capacitor.isNativePlatform() 会漏掉浏览器里的 dev:pda——Vite 在浏览器跑时
@@ -45,14 +44,13 @@ const cleanupUnhandledReporting = installUnhandledRejectionReporting(Boolean(imp
 async function initOptionalSentry(dsn: string): Promise<void> {
   if (!dsn) return
   try {
-    const Sentry = await import('@sentry/react')
+    const Sentry = await import('@/lib/sentrySdk')
     Sentry.init({
       dsn,
       environment: import.meta.env.PROD ? 'production' : 'development',
       release: (import.meta.env.VITE_APP_VERSION as string | undefined) || undefined,
       integrations: [
         Sentry.browserTracingIntegration(),
-        Sentry.replayIntegration(),
       ],
       tracesSampleRate: 0.1,
       // 不上报用户输入（避免敏感数据进 Sentry）
@@ -81,6 +79,9 @@ void (async () => {
     import('@tanstack/react-query'),
     import.meta.env.VITE_CAPACITOR === '1' ? import('./router/pda') : import('./router'),
     import('@/components/GlobalErrorBoundary'),
+    // 仅桌面/网页端加载内置 Noto Sans SC 字体；PDA 构建（VITE_CAPACITOR=1）由 Vite 静态裁剪掉，避免 4.4MB woff2 打入 APK，
+    // 同时放在 main.tsx 而非 router/index.tsx 以免 esbuild 浏览器烟雾夹具尝试解析 Vite 根路径 /src/assets/fonts/*。
+    import.meta.env.VITE_CAPACITOR === '1' ? Promise.resolve() : import('./styles/fonts.css'),
   ])
 
   const { createRoot } = reactDom

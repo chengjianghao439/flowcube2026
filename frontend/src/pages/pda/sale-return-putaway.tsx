@@ -12,6 +12,7 @@ import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
 import { PdaTaskState } from '@/components/pda/PdaTaskState'
 import { PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
+import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
 import { getReturnTaskByIdApi, getReturnPutawayContainerApi, getReturnPutawayLocationApi, putawayReturnApi } from '@/api/returns'
 import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
@@ -45,11 +46,12 @@ export default function PdaSaleReturnPutawayPage() {
     return () => { scanGeneration.current += 1; taskLifetime.active = false }
   }, [taskId, taskLifetime])
 
+  const isOnline = useNetworkStatus() === 'online'
   const { data: task, isLoading, isError, refetch } = useQuery({
     queryKey: ['pda-return-task', taskId],
     queryFn: () => getReturnTaskByIdApi(taskId),
     enabled: !!taskId,
-    refetchInterval: 10_000,
+    refetchInterval: isOnline ? 10_000 : false,
   })
 
   // 结果不确定时依照同一操作回执确认，不将扫码当作自动重放。
@@ -71,8 +73,13 @@ export default function PdaSaleReturnPutawayPage() {
     if (task.status !== 4) { err('只有待上架状态可以执行上架'); return }
     const barcode = raw.trim()
     const parsed = parseBarcode(barcode)
-    if (parsed.type !== (step === 'container' ? 'container' : 'location')) {
-      err(step === 'container' ? '请扫描待上架库存条码' : '请扫描库位条码')
+    if (step === 'container') {
+      if (parsed.type !== 'container') {
+        err('请扫描待上架库存条码')
+        return
+      }
+    } else if (!barcode || parsed.type === 'container' || parsed.type === 'box') {
+      err('请扫描或输入库位条码/编码')
       return
     }
     scanInFlight.current = true
@@ -217,8 +224,8 @@ export default function PdaSaleReturnPutawayPage() {
       </div>
 
       <PdaBottomBar>
-        <PdaScanner onScan={handleScan} allowManualEntry={false} disabled={scanning || putawayAction.submitBlocked || task.status !== 4}
-          placeholder={step === 'container' ? '扫描库存条码…' : '扫描库位条码…'}
+        <PdaScanner onScan={handleScan} disabled={scanning || putawayAction.submitBlocked || task.status !== 4}
+          placeholder={step === 'container' ? '扫描库存条码…' : '扫描库位条码或输入库位编码…'}
         />
       </PdaBottomBar>
     </div>

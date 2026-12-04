@@ -1,7 +1,7 @@
 const { Router } = require('express')
 const { z } = require('zod')
 const ctrl = require('./warehouse-tasks.controller')
-const { authMiddleware, requirePermission } = require('../../middleware/auth')
+const { authMiddleware, requirePermission, requireAnyPermission } = require('../../middleware/auth')
 const { PERMISSIONS } = require('../../constants/permissions')
 const { validateBody, validateQuery } = require('../../utils/route')
 const { pdaSessionRequired, pdaSessionOptional } = require('../../middleware/pdaSession')
@@ -72,8 +72,8 @@ router.put('/:id/start-picking', requirePermission(PERMISSIONS.WAREHOUSE_TASK_PI
 // 名或改回真实写逻辑时留下一个无鉴权的破窗。
 router.put('/:id/items/:itemId/picked-qty', requirePermission(PERMISSIONS.WAREHOUSE_TASK_PICK), ctrl.pickedQtyDeprecated)
 
-// PUT /api/warehouse-tasks/:id/ready — 拣货完成，待分拣（2→3）
-router.put('/:id/ready', requirePermission(PERMISSIONS.WAREHOUSE_TASK_CHECK), pdaOnly, pdaSessionRequired(), ctrl.readyToShip)
+// PUT /api/warehouse-tasks/:id/ready — 拣货完成，待分拣（2→3）：拣货员本人扫完最后一箱自动触发，同时兼容复核权限
+router.put('/:id/ready', requireAnyPermission([PERMISSIONS.WAREHOUSE_TASK_PICK, PERMISSIONS.WAREHOUSE_TASK_CHECK]), pdaOnly, pdaSessionRequired(), ctrl.readyToShip)
 
 // GET /api/warehouse-tasks/:id/events — 任务事件历史
 router.get('/:id/events', requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ctrl.findEvents)

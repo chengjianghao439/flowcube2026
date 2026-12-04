@@ -36,6 +36,49 @@ function wrappedTextHeight(value, width) {
 }
 
 /**
+ * 防护 Excel/WPS 公式注入（CSV/Excel Injection）：
+ * 仅对以 =/+/-/@/\t/\r 开头的文本前置单引号，保留合法纯负数字符串与占位符 '-' / '—'。
+ */
+function sanitizeExcelCellValue(val) {
+  if (typeof val !== 'string' || !val) return val
+  if (val === '-' || val === '—') return val
+  if (/^-?\d+(?:\.\d+)?$/.test(val)) return val
+  if (/^[=+\-@\t\r]/.test(val)) return `'${val}`
+  return val
+}
+
+/**
+ * 统一规范化导出时间值，避免把 mysql2 返回的 JS Date 对象直接 String(d).slice(0, 16)
+ * 截成 "Thu Dec 03 2026 " 英文乱码：
+ * - 合法 Date 直接透传，交由 fillSheet 转为北京时间可排序 Excel 日期单元格；
+ * - ISO 字符串解析为 Date；
+ * - 已格式化的本地日期字符串安全截取到分钟/秒。
+ */
+function normalizeExportDateTime(val, { withSeconds = false } = {}) {
+  if (val == null || val === '') return ''
+  if (val instanceof Date) {
+    return Number.isNaN(val.getTime()) ? '' : val
+  }
+  const s = String(val).trim()
+  if (!s) return ''
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(s)) {
+    const parsed = new Date(s)
+    if (!Number.isNaN(parsed.getTime())) return parsed
+  }
+  return s.slice(0, withSeconds ? 19 : 16)
+}
+
+function sanitizeRowForExcel(row) {
+  if (!row || typeof row !== 'object') return row
+  if (Array.isArray(row)) return row.map(sanitizeExcelCellValue)
+  const out = {}
+  for (const [k, v] of Object.entries(row)) {
+    out[k] = sanitizeExcelCellValue(v)
+  }
+  return out
+}
+
+/**
  * 单 sheet 渲染（表头 + 斑马纹 + 细边框），多 sheet 导出复用同一份样式。
  * @param {number} startRow - 表头所在行（1 起）；startRow>1 时其上方的行留给汇总块
  */
@@ -58,7 +101,7 @@ function fillSheet(ws, columns, data, startRow = 1) {
   headerRow.height = 24
 
   data.forEach((row, i) => {
-    ws.addRow(row)
+    ws.addRow(sanitizeRowForExcel(row))
     const r = ws.getRow(startRow + 1 + i)
     r.eachCell((cell, columnNumber) => {
       cell.border = { bottom: { style: 'hair', color: { argb: 'FFDDDDDD' } } }
@@ -113,10 +156,10 @@ async function exportMultiSheetXlsx(res, filename, sheets) {
       summary.forEach(([label, value], i) => {
         const r = i + 1
         const labelCell = ws.getCell(`A${r}`)
-        labelCell.value = label
+        labelCell.value = sanitizeExcelCellValue(label)
         labelCell.font = { bold: true }
         const valueCell = ws.getCell(`B${r}`)
-        valueCell.value = value
+        valueCell.value = sanitizeExcelCellValue(value)
         valueCell.font = { bold: true }
         ws.getRow(r).height = 20
       })
@@ -164,8 +207,8 @@ async function exportStatementXlsx(res, meta, items) {
     const r = 2 + i
     ws.mergeCells(`A${r}:D${r}`)
     ws.mergeCells(`E${r}:G${r}`)
-    ws.getCell(`A${r}`).value = pair[0]
-    ws.getCell(`E${r}`).value = pair[1]
+    ws.getCell(`A${r}`).value = sanitizeExcelCellValue(pair[0])
+    ws.getCell(`E${r}`).value = sanitizeExcelCellValue(pair[1])
     ws.getRow(r).height = 20
     ;['A', 'E'].forEach(c => { ws.getCell(`${c}${r}`).alignment = { vertical: 'middle' } })
     if (i === 0) {
@@ -199,7 +242,7 @@ async function exportStatementXlsx(res, meta, items) {
     ]
     values.forEach((v, ci) => {
       const cell = ws.getCell(`${COLS[ci]}${r}`)
-      cell.value = v
+      cell.value = sanitizeExcelCellValue(v)
       cell.border = { top: { style: 'hair' }, bottom: { style: 'hair' }, left: { style: 'thin' }, right: { style: 'thin' } }
       if (ci >= 4) { cell.numFmt = '#,##0.00'; cell.alignment = { horizontal: 'right' } }
       else if (ci === 0) cell.alignment = { horizontal: 'center' }
@@ -229,7 +272,7 @@ async function exportStatementXlsx(res, meta, items) {
   let r = totalRow + 2
   if (meta.remark) {
     ws.mergeCells(`A${r}:G${r}`)
-    ws.getCell(`A${r}`).value = `备注：${meta.remark}`
+    ws.getCell(`A${r}`).value = sanitizeExcelCellValue(`备注：${meta.remark}`)
     r += 1
   }
   ws.mergeCells(`A${r}:G${r}`)
@@ -291,7 +334,7 @@ function buildPackingListWorkbook(packingList) {
   // ── 抬头 ──
   ws.mergeCells('A1:I1')
   const titleCell = ws.getCell('A1')
-  titleCell.value = titleText
+  titleCell.value = sanitizeExcelCellValue(titleText)
   titleCell.font = { bold: true, size: 16 }
   titleCell.alignment = { horizontal: 'center', vertical: 'middle' }
   ws.getRow(1).height = 32
@@ -315,8 +358,8 @@ function buildPackingListWorkbook(packingList) {
   headerPairs.forEach(([leftText, rightText], i) => {
     ws.mergeCells(`A${rowIdx}:E${rowIdx}`)
     ws.mergeCells(`F${rowIdx}:I${rowIdx}`)
-    ws.getCell(`A${rowIdx}`).value = leftText
-    ws.getCell(`F${rowIdx}`).value = rightText
+    ws.getCell(`A${rowIdx}`).value = sanitizeExcelCellValue(leftText)
+    ws.getCell(`F${rowIdx}`).value = sanitizeExcelCellValue(rightText)
     ws.getCell(`A${rowIdx}`).alignment = { vertical: 'middle', wrapText: true }
     ws.getCell(`F${rowIdx}`).alignment = { vertical: 'middle', wrapText: true }
     if (i === 0) {
@@ -351,7 +394,7 @@ function buildPackingListWorkbook(packingList) {
           batchInfo ? `本批共 ${batchInfo.boxCount} 箱（${formatQtyByUnit(batchInfo.qtyByUnit)}）` : '',
         ].filter(Boolean).join('   ')
         const batchCell = ws.getCell(`A${rowIdx}`)
-        batchCell.value = batchTitle
+        batchCell.value = sanitizeExcelCellValue(batchTitle)
         batchCell.font = { bold: true, size: 11, color: { argb: 'FF1F2937' } }
         batchCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDCE6F7' } }
         batchCell.alignment = { vertical: 'middle', wrapText: true }
@@ -372,7 +415,7 @@ function buildPackingListWorkbook(packingList) {
         `本箱小计：共 ${pkg.skuCount} 种 · ${formatQtyByUnit(pkg.qtyByUnit)}`,
       ].filter(Boolean).join('   ')
       const boxBanner = ws.getCell(`A${rowIdx}`)
-      boxBanner.value = boxMeta
+      boxBanner.value = sanitizeExcelCellValue(boxMeta)
       boxBanner.font = { bold: true, size: 11 }
       boxBanner.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE8F0FE' } }
       boxBanner.alignment = { vertical: 'middle', wrapText: true }
@@ -412,7 +455,7 @@ function buildPackingListWorkbook(packingList) {
         ]
         vals.forEach((v, ci) => {
           const cell = ws.getCell(`${COLS[ci]}${rowIdx}`)
-          cell.value = v
+          cell.value = sanitizeExcelCellValue(v)
           cell.border = {
             top: { style: 'hair', color: { argb: 'FFDDDDDD' } },
             bottom: { style: 'hair', color: { argb: 'FFDDDDDD' } },
@@ -439,7 +482,7 @@ function buildPackingListWorkbook(packingList) {
   if (skuSummary.length > 0) {
     ws.mergeCells(`A${rowIdx}:I${rowIdx}`)
     const sumTitle = ws.getCell(`A${rowIdx}`)
-    sumTitle.value = `商品汇总与所在箱号对照（共 ${summary?.totalSkuCount ?? skuSummary.length} 种 · ${formatQtyByUnit(summary?.qtyByUnit)}）`
+    sumTitle.value = sanitizeExcelCellValue(`商品汇总与所在箱号对照（共 ${summary?.totalSkuCount ?? skuSummary.length} 种 · ${formatQtyByUnit(summary?.qtyByUnit)}）`)
     sumTitle.font = { bold: true, size: 11 }
     sumTitle.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF2F4F8' } }
     sumTitle.alignment = { vertical: 'middle' }
@@ -476,7 +519,7 @@ function buildPackingListWorkbook(packingList) {
       ]
       vals.forEach((v, ci) => {
         const cell = ws.getCell(`${COLS[ci]}${rowIdx}`)
-        cell.value = v
+        cell.value = sanitizeExcelCellValue(v)
         cell.border = { bottom: { style: 'hair', color: { argb: 'FFDDDDDD' } } }
         if (ci === 0 || ci === 6) cell.alignment = { horizontal: 'center', vertical: 'middle' }
         else if (ci === 5) {
@@ -496,7 +539,7 @@ function buildPackingListWorkbook(packingList) {
   if (unshippedItems.length > 0) {
     ws.mergeCells(`A${rowIdx}:I${rowIdx}`)
     const unshippedTitle = ws.getCell(`A${rowIdx}`)
-    unshippedTitle.value = `未发货明细 / 后续待补发（共 ${summary?.unshippedSkuCount ?? unshippedItems.length} 种 · 剩余未发 ${formatQtyByUnit(summary?.unshippedQtyByUnit)}）`
+    unshippedTitle.value = sanitizeExcelCellValue(`未发货明细 / 后续待补发（共 ${summary?.unshippedSkuCount ?? unshippedItems.length} 种 · 剩余未发 ${formatQtyByUnit(summary?.unshippedQtyByUnit)}）`)
     unshippedTitle.font = { bold: true, size: 11, color: { argb: 'FF92400E' } }
     unshippedTitle.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } }
     unshippedTitle.alignment = { vertical: 'middle', wrapText: true }
@@ -528,7 +571,7 @@ function buildPackingListWorkbook(packingList) {
       ]
       vals.forEach((v, ci) => {
         const cell = ws.getCell(`${COLS[ci]}${rowIdx}`)
-        cell.value = v
+        cell.value = sanitizeExcelCellValue(v)
         cell.border = { bottom: { style: 'hair', color: { argb: 'FFDDDDDD' } } }
         if (ci === 0) cell.alignment = { horizontal: 'center', vertical: 'middle' }
         else if (ci >= 6) {
@@ -571,4 +614,13 @@ async function exportPackingListXlsx(res, packingList) {
   await writeWorkbook(res, wb, filename)
 }
 
-module.exports = { exportXlsx, exportStatementXlsx, exportMultiSheetXlsx, buildPackingListWorkbook, exportPackingListXlsx, ymd }
+module.exports = {
+  exportXlsx,
+  exportStatementXlsx,
+  exportMultiSheetXlsx,
+  buildPackingListWorkbook,
+  exportPackingListXlsx,
+  ymd,
+  sanitizeExcelCellValue,
+  normalizeExportDateTime,
+}

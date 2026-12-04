@@ -136,6 +136,7 @@ async function submitWithinTransaction(conn, id, operator, scopeWarehouseIds = n
     entityName: '退货任务',
   })
   assertInScope(scopeWarehouseIds, row.warehouse_id, '退货任务')
+  if (Number(row.status) !== RT_STATUS.PENDING_RECEIVE) throw new AppError('只有待收货状态可以提交到 PDA', 400)
   if (row.submitted_at) throw new AppError('任务已提交，无需重复提交', 400)
   await conn.query(
     'UPDATE return_tasks SET submitted_at = NOW(), submitted_by = ?, submitted_by_name = ? WHERE id = ?',
@@ -532,7 +533,30 @@ async function putaway(conn, taskId, { containerId, locationId, requestKey, user
      WHERE id = ? AND source_ref_type = 'sale_return' AND source_ref_id = ?`,
     [locationId, containerId, taskId],
   )
-  await syncStockFromContainers(conn, container.product_id, container.warehouse_id)
+  const afterQty = await syncStockFromContainers(conn, container.product_id, container.warehouse_id)
+  const qty = Number(container.remaining_qty)
+  const beforeQty = roundQty(Number(afterQty) - qty)
+  const { MOVE_TYPE, writeInventoryLog } = require('../../engine/inventoryEngine')
+  await writeInventoryLog(conn, {
+    moveType: MOVE_TYPE.SALE_RET,
+    type: 1,
+    productId: container.product_id,
+    warehouseId: container.warehouse_id,
+    supplierId: null,
+    quantity: qty,
+    beforeQty,
+    afterQty: Number(afterQty),
+    unitPrice: null,
+    refType: 'return_task',
+    refId: taskId,
+    refNo: taskRow.task_no,
+    containerId,
+    sourceType: SOURCE_TYPE.RETURN,
+    sourceRefId: taskId,
+    remark: `退货上架 ${taskRow.task_no} 容器#${container.barcode}`,
+    operatorId: userId || null,
+    operatorName: null,
+  })
 
   // 分配上架数量
   const [items] = await conn.query(
@@ -598,12 +622,23 @@ async function cancel(id, operator, options = {}) {
     }
     // 取消关联的容器：待质检(PENDING_QA)和质检已通过但尚未上架(PENDING_PUTAWAY)的都要作废，
     // 否则后者会永久卡在 PENDING_PUTAWAY——任务变 CANCELLED 后 putaway() 要求任务状态=4 不再满足，
-    // 这些容器既不计入库存也无法再被上架，货物实收但系统里永久找不到。
-    await conn.query(
-      `UPDATE inventory_containers SET status = 3
-       WHERE source_ref_type = 'sale_return' AND source_ref_id = ? AND status IN (?, ?)`,
+    // 这些容器既不计入库存也无法再被上架，货物实收但系统里永久找不到。同时联动取消其未打印任务。
+    const [voidContainers] = await conn.query(
+      `SELECT id FROM inventory_containers
+       WHERE source_ref_type = 'sale_return' AND source_ref_id = ? AND status IN (?, ?)
+       FOR UPDATE`,
       [id, PENDING_QA, CONTAINER_STATUS.PENDING_PUTAWAY],
     )
+    const voidContainerIds = voidContainers.map(r => Number(r.id))
+    if (voidContainerIds.length) {
+      await conn.query(
+        `UPDATE inventory_containers SET status = 3
+         WHERE id IN (?)`,
+        [voidContainerIds],
+      )
+      const { voidPendingPrintJobsForContainers } = require('../print-jobs/print-jobs.dispatch')
+      await voidPendingPrintJobsForContainers(conn, voidContainerIds)
+    }
     await compareAndSetStatus(conn, {
       table: 'return_tasks', id,
       fromStatus: Number(taskRow.status),

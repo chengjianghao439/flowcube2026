@@ -111,7 +111,9 @@ async function fetchFromLocal() {
   const manifest = JSON.parse(raw)
   const url = manifest.url ? String(manifest.url).trim() : ''
   const filename = manifest.filename || manifest.fileName ? String(manifest.filename || manifest.fileName).trim() : path.basename(url.split('?')[0] || '')
-  return { version: manifest.version, url: url || null, filename: filename || null, notes: manifest.notes || '', sha256: manifest.sha256 || null, publishedAt: manifest.publishedAt || null }
+  const signature = typeof manifest.signature === 'string' && manifest.signature.trim() ? manifest.signature.trim() : null
+  const signatureAlg = typeof manifest.signatureAlg === 'string' && manifest.signatureAlg.trim() ? manifest.signatureAlg.trim() : null
+  return { version: manifest.version, url: url || null, filename: filename || null, notes: manifest.notes || '', sha256: manifest.sha256 || null, publishedAt: manifest.publishedAt || null, signature, signatureAlg }
 }
 
 function resolveManifestAssetPath(manifest) {
@@ -153,7 +155,12 @@ async function getLatestVersion(req) {
     err.statusCode = 500
     throw err
   }
-  return { version: local.version, notes: notes || '', url: absoluteUrl, filename: local.filename, sha256: local.sha256, publishedAt: local.publishedAt }
+  const result = { version: local.version, notes: notes || '', url: absoluteUrl, filename: local.filename, sha256: local.sha256, publishedAt: local.publishedAt }
+  if (local.signature && local.signatureAlg) {
+    result.signature = local.signature
+    result.signatureAlg = local.signatureAlg
+  }
+  return result
 }
 
 module.exports = { getLatestVersion }

@@ -18,7 +18,7 @@ import { EmptyState } from '@/components/shared/EmptyState'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { formatDisplayDateTime } from '@/lib/dateTime'
 import type { TableColumn } from '@/types'
-import { getPrintTemplateListApi, deletePrintTemplateApi } from '@/api/print-templates'
+import { getPrintTemplateListApi, setDefaultPrintTemplateApi, deletePrintTemplateApi } from '@/api/print-templates'
 import type { PrintTemplate } from '@/types/print-template'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
@@ -37,6 +37,15 @@ export default function PrintTemplatesPage() {
   })
 
   function invalidate() { qc.invalidateQueries({ queryKey: ['print-templates'] }) }
+
+  const setDefaultMut = useMutation({
+    mutationFn: (id: number) => {
+      if (!can(PERMISSIONS.PRINT_TEMPLATE_MANAGE)) throw new Error('没有管理打印模板权限')
+      return setDefaultPrintTemplateApi(id)
+    },
+    onSuccess: () => { toast.success('已设为默认模板'); invalidate() },
+    onError: (e: Error) => toast.error(e.message || '设为默认失败'),
+  })
 
   const deleteMut = useMutation({
     mutationFn: (id: number) => {
@@ -75,6 +84,7 @@ export default function PrintTemplatesPage() {
           primaryVariant="outline"
           onPrimaryClick={() => goToEdit(row)}
           items={[
+            ...(!row.isDefault ? [{ label: '设为默认', onClick: () => setDefaultMut.mutate(row.id) }] : []),
             { label: '删除', destructive: true, afterMenuClose: true, onClick: () => setDeleteTarget(row) },
           ]}
         />

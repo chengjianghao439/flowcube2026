@@ -11,6 +11,12 @@
 - **个人资料弹窗与共享头像**：`UserMenu` 的「我的信息」升级为遵循 `fc-form-dialog` 规范的可编辑「个人资料」弹窗（点击头像或按钮上传 PNG/JPEG/WebP ≤2MB，移除头像与未保存关闭/取消编辑均经 `<ConfirmDialog>` 确认，编辑态固定底栏承载「取消编辑 / 保存修改」并伴 `<EditModeBadge>` + `<UnsavedBadge>`，错误态与状态标签收口至 `<QueryErrorState compact>` / `<SoftStatusLabel>` / `<Badge>`）；共享 `<UserAvatar />` + `lib/userAvatarCache.ts` 单飞 Blob→ObjectURL 缓存复用于顶栏、个人资料弹窗与小满右侧用户气泡，并在 `performSessionLogout` / `resetSessionForServerSwitch` 统一清理。
 - **已出库订单「发货清单（装箱单）」预览、打印与导出**：新增 `components/print/PackingListOverlay.tsx`（Portal 独立 `@media print`、A4/A5 切换、白底黑字纸张画布、箱码条码/商品箱号反查表/验货勾选栏/未发货明细开关与本机偏好记忆、分批下拉筛选及一键导出 Excel）；多批与部分发货按「第一批、第二批、第三批…」分节展示每箱明细并在文末附「未发货明细」，全程不显示价格与金额；入口已覆盖普通销售单详情 ActionBar 与装箱进度 Tab、成套销售单详情、销售订单列表行操作（已出库/部分已出库）与物流运单列表行操作。
 
+## 2026-12-04 PDA 现场作业闭环升级（上架/移库/查库位/打包/复核/告警）
+
+- **扫码上架直达与待上架清单（`/pda/putaway`）**：无单号入口改为展示待上架收货单列表（按 `status=[2,3]` 过滤、支持 30s 轮询与手动刷新），并在底部支持盲扫待上架库存条码（`I…`）直接定位跳转至对应收货单；上架作业页（`/pda/putaway/:id`）同步拉取 `GET /inbound-tasks/:id/containers`，展示本单上架进度条与待上架条码清单。
+- **库内移库与按商品查库位（`/pda/move`、`/pda/inventory-query`）**：新增 `/pda/move`（受 `INVENTORY_CONTAINER_MOVE` 权限与后端仓库范围/设备仓守卫，拒绝待上架容器及拣货锁定容器 `CONTAINER_LOCKED`，支持连续扫码将已上架容器调整至同仓新库位）；`/pda/inventory-query` 保留默认「扫条码」模式并新增「按商品查库位」模式（调用扩展后的 `GET /inventory/query-by-product?keyword=...`，仅需 `INVENTORY_VIEW` 权限，按 `scopeFilter` 严格限仓）。
+- **复核刷新、打包进度、调拨限状态与统一待确认条**：`/pda/check` 任务列表补齐 `refetchInterval` 与 `PdaRefreshButton`；`/pda/pack` 新增「待装商品进度」折叠卡片（按 SKU 展示已装/待装与剩余件数）；`/pda/transfer` 改为服务端多状态过滤（`status=2,3`，后端 `transfer.controller.js`/`transfer.service.js` 向后兼容单值与逗号分隔多值）；`PdaNetworkBar` 聚合当前站点的普通待确认与拆分待确认计数（`usePdaSplitRecovery`），点击统一进入 `/pda/pending-requests`。
+
 ## 2026-12-03 全站浅/暗双主题、组件收口与 ERP/PDA 交互升级
 
 - **浅/暗双主题基座与切换入口**：新增 `frontend/src/store/themeStore.ts`（`light` / `dark` / `system`，默认 `light`，持久化于 `localStorage['flowcube_theme']`），在 `main.tsx` 同步执行 `initTheme()`（不向 `index.html` 注入内联脚本，兼容桌面端 `script-src 'self'` CSP）；`index.css` 恢复 IBM 蓝阶梯度（`--blue-60` 主色 / `--blue-80` 悬停色）并补全 `.dark` 抬升层级与阴影令牌；`desktop-page-samples.css` 放开暗色作用域并将 `.fc-dialog`/`.fc-sheet` 背景改为 `--card` 语义令牌；在「系统设置 › 外观与显示」（本地偏好卡，独立于后端批量保存）、`UserMenu`、登录页与 PDA 首页/登录页均提供切换入口；打印模板纸张画布保持白纸黑字，官网保持独立。
@@ -830,7 +836,7 @@ PDA Header、Stat、Section、Scanner、反馈与恢复提示消费共享 surfac
 
 设备绑定页分别提供“输入二维码内容”和“输入设备码与密钥”。ERP 设备登记及编辑在所属仓库字段旁说明设备限制及登录账号仓库范围。设备状态未读取时提示重新登录查看所属仓库。仓库默认值与服务端登记权限沿现行规则。
 
-`PdaDialog` 统一超收/更新浮层的 dialog 标题、描述、焦点边界、短屏内部滚动和固定操作区。portalled Content 在打开期间带 `data-pda-scan-paused="true"`；`usePdaScanner` 在键盘、原生回调及延迟 flush 同步检查，浮层关闭后恢复原监听。强制超收原因仍默认未选、确认仍禁用；不新增自动写入或原键重放。
+`PdaDialog` 统一更新浮层等 PDA 弹窗的 dialog 标题、描述、焦点边界、短屏内部滚动和固定操作区（超收功能已于 2026-12-03 下线，`PdaOverReceiveDialog` 已移除）。portalled Content 在打开期间带 `data-pda-scan-paused="true"`；`usePdaScanner` 在键盘、原生回调及延迟 flush 同步检查，浮层关闭后恢复原监听。不新增自动写入或原键重放。
 
 初始与次级读取失败显示失败和重试，不能显示为不存在、持续加载或零箱。成功空结果才使用空态；打包读取失败仍保留原待确认定位与确认入口，不能因刷新错误清 pending。收货缓存读取失败保留原输入并阻止新的登记。PDA 必要按钮和人工数量输入至少44px；较长操作名允许换行。Scanner 显式区分 busy 与暂停原因，待核对/完成不伪装为正在处理。
 
@@ -1601,3 +1607,10 @@ Android 在打开安装界面前核对下载包哈希（清单提供时）、包
 - **Windows 桌面端最大化防任务栏遮挡**：Electron 主进程（`desktop/main.js`、`desktop/lib/windowState.js`）监听窗口 `maximize` / `unmaximize` / `move` / `resize` 与 `display-metrics-changed`，通过 `computeWorkAreaOverflow()` 计算全屏边界相对 `screen.getDisplayMatching(bounds).workArea` 的溢出量（忽略 ≤2px DPI 舍入误差），经 `desktop/preload.js` 下发实时 CSS 变量 `--desktop-workarea-inset-{top,right,bottom,left}` 给渲染层，避免 Windows 最大化窗口被任务栏遮挡。
 - **双主题（浅色/深色/跟随系统）与视觉基线守卫**：新增 `themeStore`（`light` / `dark` / `system`），由 `main.tsx` 在 React 首次渲染前同步调用 `initTheme()`（兼容严格 CSP `script-src 'self'`，不依赖 HTML 内联脚本），并同步驱动三端外壳：浏览器 `<meta name="theme-color">`、Electron 主进程 `nativeTheme.themeSource` 与持久化窗口 `backgroundColor`（防深色启动白闪，通过 `flowcube:set-theme` 通道同步）、以及 Android PDA 原生 `StatusBar` 颜色与图标风格；在「系统设置 → 外观设置」、ERP 顶栏 `UserMenu`、`GlobalSearch` 与 PDA 工作台提供一致的主题切换入口。`index.css` 与 `styles/desktop-page-samples.css` 完整适配 `.dark` 与 `:scope.dark` 遮罩/阴影/高亮对比度（保留浅色 96 个黄金槽位与 ≥4.5:1 AA 语义对比度，受 `style-design-baseline.test.js` 与 `statusTone.contrast.test.ts` 守卫）；`SystemBrand` 将「极序 Flow」字标内联为 `currentColor` + `hsl(var(--primary))` SVG，解决暗色模式下透明底黑字词标不可见问题，同时兼容官网深色导航栏的反白滤镜；全仓业务/PDA 选中态与高亮徽章统一使用 `bg-accent text-accent-foreground`，消除 `bg-primary/10 text-primary` 在暗色模式下的对比度退化。
 - **三轮全覆盖组件与交互收口（435/435 前端界面文件覆盖）**：统一消除硬编码颜色/字体字号（`<12px` 统一升至 `text-xs`，保留数字 `tabular-nums` 与长文本 `break-words` 无 `truncate` 规则）；`DatePicker` 通过 `splitPickerClasses` 分离宽度/弹性布局类到外层 `.fc-date-picker-wrap`，兼顾 `DateRangeQueryBar` 与 `.fc-payment-query` 排版；全量收口 `TableActionsMenu` 弹框项 `afterMenuClose: true`、表单/审批/处置/财务弹窗提交中防误关与内联二次确认（消除嵌套模态弹窗）、`DataTable` `isFetching` 刷新态与 `<Label htmlFor>` 绑定、小满工作台响应式侧栏抽屉/回到底部锚点/习惯删除确认，以及 PDA 工作台顶部/底部安全边距（`env(safe-area-inset-*)`）与交互无障碍属性。自动化单测、设计基线守卫、文案守卫与构建已验证，真实浏览器双主题视觉效果与 Windows/PDA 真机体验待线下验收。
+
+### 2026-12-03 Wave 1 安全止血、依赖对齐与 PDA/首屏瘦身
+
+- **Logo 上传禁用 SVG**：前后端统一仅允许 PNG / JPEG / WebP（≤2MB，后端按位图魔术字节校验），`GET /api/settings/logo/image` 强制输出 `Content-Security-Policy: default-src 'none'; sandbox` 与 `X-Content-Type-Options: nosniff`；`docker/nginx.conf` 的 `location /api/` 放开 `client_max_body_size 25m;` 覆盖后端导入与知识库接口。
+- **依赖版本对齐与 PDA 瘦身**：`frontend/package.json` 对齐 `react-is@^18.3.1` 与 `@capacitor/cli@8.4.3`（移入 `devDependencies`），移除未使用的 `core-js`、`regenerator-runtime` 与 `@vitejs/plugin-legacy`，PDA 构建目标提升至 `es2020`；`styles/fonts.css` 从全局 `index.css` 迁至 `main.tsx` 按非 Capacitor（`VITE_CAPACITOR !== '1'`）条件动态加载，PDA 产物不再打入 4.4MB 桌面字体与 ES5 legacy 分包，同时保持 `esbuild` 浏览器烟雾夹具兼容。
+- **首屏与遥测瘦身**：通过 `frontend/src/lib/sentrySdk.ts` 窄导出移除未配置的 `Sentry.replayIntegration()`；`AppLayout.tsx` 按 `assistant.use` 权限懒加载 `XiaomanDesktopPet` 并以独立错误边界隔离。回归见 `tests/wave1-hardening-guards.test.js` 与 `agent/test/v2-wave1-hardening.test.js`。
+- **Wave 2 PDA 弱网抗抖动与轮询门控**：`useNetworkStatus` 引入心跳首次失败 1.5s 快速复探确认（避免仓库 AP 切换单次丢包锁死扫码 10s）并导出 `recheckNetworkStatus()` 供 `PdaNetworkBar` 手动重试；全部 13 处 PDA 轮询点位（含 `usePdaAdjustment`、`usePdaCancelReturn`、`usePdaTodoCounts` 与各作业页）均接入在线态门控，离线时自动暂停后台轮询；`PdaErrorBoundary` 接入路由 `resetKey` 实现返回自动复位。

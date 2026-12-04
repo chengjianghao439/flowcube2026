@@ -347,7 +347,11 @@ export default function InventoryPage() {
               ...(logWarehouseId ? { warehouseId: String(logWarehouseId) } : {}),
               ...(effectiveLogStartDate ? { startDate: effectiveLogStartDate } : {}),
               ...(effectiveLogEndDate ? { endDate: effectiveLogEndDate } : {}),
-            } : undefined,
+            } : {
+              ...(keyword ? { keyword } : {}),
+              ...(warehouseId ? { warehouseId: String(warehouseId) } : {}),
+              ...(categoryId ? { categoryId: String(categoryId) } : {}),
+            },
           ).catch(e => toast.error((e as Error).message))}>{tab === 'logs' ? '导出流水 Excel' : '导出当前库存'}</Button>
           <Button variant="outline" onClick={() => tab === 'logs' ? setLogsQueryOpen(true) : setOverviewQueryOpen(true)}>查询</Button>
           {can(PERMISSIONS.STOCKCHECK_VIEW) && <Button variant="outline" asChild><Link to="/stockcheck">查看盘点</Link></Button>}

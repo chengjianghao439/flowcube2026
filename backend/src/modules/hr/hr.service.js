@@ -220,7 +220,9 @@ async function calculatePayroll(id, operator, companyId = 1) {
 
     for (const line of lines) {
       const gross = readPayrollInput(line)
-      const base = Math.min(Math.max(gross, rates ? Number(rates.base_min) : 0), rates && Number(rates.base_max) > 0 ? Number(rates.base_max) : Number.POSITIVE_INFINITY)
+      const base = gross <= 0
+        ? 0
+        : Math.min(Math.max(gross, rates ? Number(rates.base_min) : 0), rates && Number(rates.base_max) > 0 ? Number(rates.base_max) : Number.POSITIVE_INFINITY)
       const socialPersonal = engine.round2(base * socialPersonalRate)
       const socialCompany = engine.round2(base * socialCompanyRate)
 

@@ -24,6 +24,7 @@ import ListSummary from '@/components/shared/ListSummary'
 import TableActionsMenu, { type TableActionItem } from '@/components/shared/TableActionsMenu'
 import { QueryChips, type QueryChip } from '@/components/shared/QueryChips'
 import { formatDisplayDate, todayYmd } from '@/lib/dateTime'
+import { createRequestKey } from '@/lib/requestKey'
 import { isReversedDateRange } from '@/lib/dateRange'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -141,6 +142,7 @@ export default function ExpenseClaimsPage() {
   const [query, setQuery] = useState(defaultExpenseQuery)
   const [queryOpen, setQueryOpen] = useState(false)
   const [formOpen, setFormOpen] = useState(false)
+  const createRequestKeyRef = useRef<string>(createRequestKey('expense.create'))
   const [editingId, setEditingId] = useState<number | null>(null)
   /** 编辑态显示的报销单号（编辑态与默认态区分的编辑对象） */
   const [editingNo, setEditingNo] = useState('')
@@ -251,9 +253,12 @@ export default function ExpenseClaimsPage() {
             description: i.description || undefined,
           })),
       }
-      return editingId ? updateExpenseClaimApi(editingId, payload) : createExpenseClaimApi(payload)
+      return editingId ? updateExpenseClaimApi(editingId, payload) : createExpenseClaimApi(payload, createRequestKeyRef.current)
     },
-    onSuccess: () => { invalidate(); setFormOpen(false); toast.success(editingId ? '报销单已保存' : '报销单已创建') },
+    onSuccess: () => {
+      if (!editingId) createRequestKeyRef.current = createRequestKey('expense.create')
+      invalidate(); setFormOpen(false); toast.success(editingId ? '报销单已保存' : '报销单已创建')
+    },
   })
   const draft = useDialogDraftGuard({
     open: formOpen, identity: editingId ?? 'new',
@@ -343,6 +348,7 @@ export default function ExpenseClaimsPage() {
   }
   function openCreate() {
     if (!canCreate || loadingEdit) return
+    createRequestKeyRef.current = createRequestKey('expense.create')
     openForm()
   }
   async function openEdit(c: ExpenseClaim) {
@@ -439,7 +445,7 @@ export default function ExpenseClaimsPage() {
       {isError ? <QueryErrorState title="费用报销加载失败" error={error} onRetry={() => void refetch()} /> :
         <DataTable fluid virtualized columns={columns} data={data?.list || []} loading={isLoading} isFetching={isFetching} retainFocusedRow={!!(formOpen || detailId != null || payTarget || rejectTarget)} rowKey="id" scrollLabel="费用报销表格" columnStorageKey="finance-expenses" />}
 
-      {!isError && !isLoading && data && <ListSummary total={total} unit="张" />}
+      {!isError && !isLoading && data && <ListSummary total={total} unit="张" loaded={data.list.length} truncated={Boolean((data as { truncated?: boolean }).truncated)} />}
 
       <ExpensesQueryDialog open={queryOpen} initial={query} onClose={() => setQueryOpen(false)} onApply={(q) => { setQuery(q); }} />
 

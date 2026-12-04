@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Activity,
@@ -20,15 +20,11 @@ import {
 import { QueryChips } from '@/components/shared/QueryChips'
 import { getCategoryTreeApi } from '@/api/categories'
 import {
-  createKnowledgeAliasApi,
   createKnowledgeMarkdownApi,
-  deleteKnowledgeAliasApi,
   deleteKnowledgeDocApi,
   getKnowledgeDocDetailApi,
   importKnowledgeByCategoriesApi,
-  listKnowledgeAliasesApi,
   listKnowledgeDocsApi,
-  searchKnowledgeApi,
   toggleKnowledgeDocStatusApi,
   updateKnowledgeDocApi,
   uploadKnowledgeFileApi,
@@ -37,14 +33,7 @@ import {
   type KnowledgeDocumentDetail,
   type KnowledgeScopeType,
 } from '@/api/knowledge'
-import {
-  createGlobalExperienceApi,
-  deleteExperienceApi,
-  listExperiencesApi,
-  listFeedbackQueueApi,
-  reviewFeedbackApi,
-  toggleExperienceStatusApi,
-} from '@/api/assistant'
+import { listFeedbackQueueApi } from '@/api/assistant'
 import type { Category } from '@/types/categories'
 import PageHeader from '@/components/shared/PageHeader'
 import { ContentTabs } from '@/components/shared/ContentTabs'
@@ -56,7 +45,6 @@ import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import TableActionsMenu, { type TableActionItem } from '@/components/shared/TableActionsMenu'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
@@ -69,6 +57,9 @@ import {
   KnowledgeImportDialog,
   KnowledgeUploadDialog,
 } from './KnowledgeDialogs'
+import { KnowledgeAliasesPanel } from './KnowledgeAliasesPanel'
+import { KnowledgeSandboxPanel } from './KnowledgeSandboxPanel'
+import { KnowledgeExperiencesPanel } from './KnowledgeExperiencesPanel'
 import { AgentAuditLogsPanel } from './AgentAuditLogsPanel'
 import {
   DOC_TYPE_LABELS,
@@ -110,17 +101,7 @@ type NavFilter =
 
 type ActiveTab = 'docs' | 'aliases' | 'sandbox' | 'experiences' | 'observability'
 
-type PendingDelete =
-  | { kind: 'doc'; id: number; label: string }
-  | { kind: 'alias'; id: number; label: string }
-  | { kind: 'experience'; id: number; label: string }
-  | null
-
-const SANDBOX_EXAMPLES = [
-  '百隆 110 度直弯铰链配什么底座？',
-  '三节滑轨常见承重与长度规格',
-  '客户退货换货与月结对账规则',
-]
+type PendingDelete = { id: number; label: string } | null
 
 export default function KnowledgePage() {
   const qc = useQueryClient()
@@ -133,6 +114,12 @@ export default function KnowledgePage() {
   const [collapsedIds, setCollapsedIds] = useState<Set<number>>(() => new Set())
   const [keyword, setKeyword] = useState('')
   const [docTypeFilter, setDocTypeFilter] = useState<KnowledgeDocType | ''>('')
+  const [page, setPage] = useState(1)
+  const DOCS_PAGE_SIZE = 50
+
+  useEffect(() => {
+    setPage(1)
+  }, [nav, docTypeFilter, keyword])
 
   // 新建/编辑弹窗状态
   const [editorMode, setEditorMode] = useState<'closed' | 'create' | 'edit'>('closed')
@@ -165,20 +152,6 @@ export default function KnowledgePage() {
   const [detailId, setDetailId] = useState<number | null>(null)
   const [pendingDelete, setPendingDelete] = useState<PendingDelete>(null)
 
-  // 别名表单
-  const [aliasTerm, setAliasTerm] = useState('')
-  const [canonicalTerm, setCanonicalTerm] = useState('')
-  const [aliasCategoryId, setAliasCategoryId] = useState<string>('__all__')
-  const [aliasNotes, setAliasNotes] = useState('')
-
-  // 沙盒检索
-  const [sandboxQuery, setSandboxQuery] = useState('')
-  const [submittedQuery, setSubmittedQuery] = useState('')
-
-  // 全局经验新增表单
-  const [newExpKeywords, setNewExpKeywords] = useState('')
-  const [newExpLesson, setNewExpLesson] = useState('')
-
   const categoryTreeQuery = useQuery({
     queryKey: ['knowledge', 'category-tree'],
     queryFn: () => getCategoryTreeApi(),
@@ -200,7 +173,7 @@ export default function KnowledgePage() {
   )
 
   const docsQuery = useQuery({
-    queryKey: ['knowledge', 'docs', nav, docTypeFilter, keyword],
+    queryKey: ['knowledge', 'docs', nav, docTypeFilter, keyword, page],
     queryFn: () =>
       listKnowledgeDocsApi({
         docType: docTypeFilter,
@@ -208,7 +181,8 @@ export default function KnowledgePage() {
         categoryId: nav.kind === 'category' ? nav.categoryId : null,
         includeInherited: true,
         keyword: keyword.trim() || undefined,
-        pageSize: 50,
+        page,
+        pageSize: DOCS_PAGE_SIZE,
       }),
     enabled: activeTab === 'docs',
   })
@@ -219,80 +193,16 @@ export default function KnowledgePage() {
     enabled: detailId != null,
   })
 
-  const aliasesQuery = useQuery({
-    queryKey: ['knowledge', 'aliases', nav],
-    queryFn: () =>
-      listKnowledgeAliasesApi({
-        categoryId: nav.kind === 'category' ? nav.categoryId : null,
-      }),
-    enabled: activeTab === 'aliases',
-  })
-
-  const sandboxSearchQuery = useQuery({
-    queryKey: ['knowledge', 'sandbox', submittedQuery, nav],
-    queryFn: () =>
-      searchKnowledgeApi({
-        q: submittedQuery,
-        categoryId: nav.kind === 'category' ? nav.categoryId : null,
-        limit: 8,
-      }),
-    enabled: activeTab === 'sandbox' && submittedQuery.trim().length > 0,
-  })
-
   const feedbackQueueQuery = useQuery({
     queryKey: ['knowledge', 'feedback-queue'],
     queryFn: () => listFeedbackQueueApi({ status: 'pending', rating: 'down', limit: 50 }),
     enabled: canManage,
   })
 
-  const globalExperiencesQuery = useQuery({
-    queryKey: ['knowledge', 'global-experiences'],
-    queryFn: async () => (await listExperiencesApi()).filter(r => r.scope === 'global'),
-    enabled: activeTab === 'experiences' && canManage,
-  })
-
   const invalidateDocs = () => {
     void qc.invalidateQueries({ queryKey: ['knowledge', 'docs'] })
     void qc.invalidateQueries({ queryKey: ['knowledge', 'detail'] })
   }
-
-  const reviewFeedbackMutation = useMutation({
-    mutationFn: ({ id, action, lessonContent }: { id: number; action: 'adopt_global' | 'dismiss'; lessonContent?: string }) =>
-      reviewFeedbackApi(id, { action, lessonContent }),
-    onSuccess: () => {
-      toast.success('审核已生效')
-      void qc.invalidateQueries({ queryKey: ['knowledge', 'feedback-queue'] })
-      void qc.invalidateQueries({ queryKey: ['knowledge', 'global-experiences'] })
-    },
-    onError: (err: Error) => toast.error(err.message || '审核失败'),
-  })
-
-  const createGlobalExpMutation = useMutation({
-    mutationFn: () => createGlobalExperienceApi({ triggerKeywords: newExpKeywords.trim(), lessonContent: newExpLesson.trim() }),
-    onSuccess: () => {
-      toast.success('已新增全员生效的经验规则')
-      setNewExpKeywords('')
-      setNewExpLesson('')
-      void qc.invalidateQueries({ queryKey: ['knowledge', 'global-experiences'] })
-    },
-    onError: (err: Error) => toast.error(err.message || '新增失败'),
-  })
-
-  const toggleExpMutation = useMutation({
-    mutationFn: ({ id, status }: { id: number; status: 'active' | 'disabled' }) => toggleExperienceStatusApi(id, status),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ['knowledge', 'global-experiences'] }),
-    onError: (err: Error) => toast.error(err.message || '操作失败'),
-  })
-
-  const deleteExpMutation = useMutation({
-    mutationFn: (id: number) => deleteExperienceApi(id),
-    onSuccess: () => {
-      toast.success('已删除经验规则')
-      setPendingDelete(null)
-      void qc.invalidateQueries({ queryKey: ['knowledge', 'global-experiences'] })
-    },
-    onError: (err: Error) => toast.error(err.message || '删除失败'),
-  })
 
   const saveDocMutation = useMutation({
     mutationFn: async () => {
@@ -378,34 +288,6 @@ export default function KnowledgePage() {
     onError: (err: Error) => toast.error(err.message || '删除失败'),
   })
 
-  const createAliasMutation = useMutation({
-    mutationFn: () =>
-      createKnowledgeAliasApi({
-        aliasTerm: aliasTerm.trim(),
-        canonicalTerm: canonicalTerm.trim(),
-        categoryId: aliasCategoryId && aliasCategoryId !== '__all__' ? Number(aliasCategoryId) : null,
-        notes: aliasNotes.trim(),
-      }),
-    onSuccess: () => {
-      toast.success('已添加行业简称映射')
-      setAliasTerm('')
-      setCanonicalTerm('')
-      setAliasNotes('')
-      void qc.invalidateQueries({ queryKey: ['knowledge', 'aliases'] })
-    },
-    onError: (err: Error) => toast.error(err.message || '添加失败'),
-  })
-
-  const deleteAliasMutation = useMutation({
-    mutationFn: (id: number) => deleteKnowledgeAliasApi(id),
-    onSuccess: () => {
-      toast.success('已删除别名映射')
-      setPendingDelete(null)
-      void qc.invalidateQueries({ queryKey: ['knowledge', 'aliases'] })
-    },
-    onError: (err: Error) => toast.error(err.message || '删除失败'),
-  })
-
   function openCreateEditor() {
     setEditorMode('create')
     setEditingId(null)
@@ -453,13 +335,10 @@ export default function KnowledgePage() {
 
   function handleConfirmDelete() {
     if (!pendingDelete) return
-    if (pendingDelete.kind === 'doc') deleteDocMutation.mutate(pendingDelete.id)
-    else if (pendingDelete.kind === 'alias') deleteAliasMutation.mutate(pendingDelete.id)
-    else deleteExpMutation.mutate(pendingDelete.id)
+    deleteDocMutation.mutate(pendingDelete.id)
   }
 
-  const deleteBusy =
-    deleteDocMutation.isPending || deleteAliasMutation.isPending || deleteExpMutation.isPending
+  const deleteBusy = deleteDocMutation.isPending
 
   function renderTreeNodes(nodes: Category[], depth = 0) {
     const searching = categoryKeyword.trim().length > 0
@@ -525,6 +404,7 @@ export default function KnowledgePage() {
 
   const docs = docsQuery.data?.list ?? []
   const totalDocs = docsQuery.data?.total ?? docs.length
+  const totalPages = Math.max(1, Math.ceil(totalDocs / DOCS_PAGE_SIZE))
   const pendingFeedbackCount = (feedbackQueueQuery.data ?? []).length
   const hasDocFilters = Boolean(keyword.trim() || docTypeFilter)
 
@@ -663,7 +543,7 @@ export default function KnowledgePage() {
                       },
                       {
                         label: doc.isActive ? '停用' : '启用',
-                        disabled: toggleStatusMutation.isPending,
+                        disabled: toggleStatusMutation.isPending || (!doc.isActive && doc.parseStatus !== 'ready'),
                         onClick: () => toggleStatusMutation.mutate({ id: doc.id, isActive: !doc.isActive }),
                       },
                       {
@@ -671,7 +551,7 @@ export default function KnowledgePage() {
                         destructive: true,
                         separatorBefore: true,
                         afterMenuClose: true,
-                        onClick: () => setPendingDelete({ kind: 'doc', id: doc.id, label: doc.title }),
+                        onClick: () => setPendingDelete({ id: doc.id, label: doc.title }),
                       },
                     ]
                   : []
@@ -770,557 +650,73 @@ export default function KnowledgePage() {
               })}
             </tbody>
           </ReportTable>
-        </div>
-      )}
-    </div>
-  )
-
-  const aliasesTabContent = (
-    <div className="space-y-4">
-      {canManage && (
-        <form
-          onSubmit={e => {
-            e.preventDefault()
-            if (!aliasTerm.trim() || !canonicalTerm.trim() || createAliasMutation.isPending) return
-            createAliasMutation.mutate()
-          }}
-          className="grid grid-cols-1 items-end gap-3 rounded-[10px] border border-border bg-muted/35 p-4 md:grid-cols-2 xl:grid-cols-[1fr_1.2fr_1fr_1fr_auto]"
-        >
-          <div className="space-y-1.5">
-            <Label htmlFor="kb-alias-term" className="fc-field-label">行业简称 / 口语 *</Label>
-            <Input
-              id="kb-alias-term"
-              placeholder="如：百隆快装直弯"
-              value={aliasTerm}
-              onChange={e => setAliasTerm(e.target.value)}
-            />
-          </div>
-
-          <div className="space-y-1.5">
-            <Label htmlFor="kb-alias-canonical" className="fc-field-label">标准术语 / 系列 *</Label>
-            <Input
-              id="kb-alias-canonical"
-              placeholder="如：Blum CLIP top 110°全盖"
-              value={canonicalTerm}
-              onChange={e => setCanonicalTerm(e.target.value)}
-            />
-          </div>
-
-          <div className="space-y-1.5">
-            <Label htmlFor="kb-alias-category" className="fc-field-label">关联分类（可选）</Label>
-            <Select value={aliasCategoryId} onValueChange={setAliasCategoryId}>
-              <SelectTrigger id="kb-alias-category" aria-label="简称映射关联分类">
-                <SelectValue placeholder="不限分类（全局）" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="__all__">不限分类（全局）</SelectItem>
-                {flatCategories.map(c => (
-                  <SelectItem key={c.id} value={String(c.id)}>{c.fullPath}</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-
-          <div className="space-y-1.5">
-            <Label htmlFor="kb-alias-notes" className="fc-field-label">说明（可选）</Label>
-            <Input
-              id="kb-alias-notes"
-              placeholder="补充适用说明"
-              value={aliasNotes}
-              onChange={e => setAliasNotes(e.target.value)}
-            />
-          </div>
-
-          <Button
-            type="submit"
-            disabled={!aliasTerm.trim() || !canonicalTerm.trim() || createAliasMutation.isPending}
-            className="h-9"
-          >
-            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-            {createAliasMutation.isPending ? '新增中…' : '新增映射'}
-          </Button>
-        </form>
-      )}
-
-      {aliasesQuery.isError ? (
-        <QueryErrorState
-          error={aliasesQuery.error}
-          onRetry={() => void aliasesQuery.refetch()}
-          title="行业简称映射读取失败"
-        />
-      ) : aliasesQuery.isLoading ? (
-        <div className="space-y-2 rounded-[10px] border border-border p-4">
-          {Array.from({ length: 4 }).map((_, i) => (
-            <div key={i} className="h-10 motion-safe:animate-pulse rounded-[8px] bg-muted/60" />
-          ))}
-        </div>
-      ) : (aliasesQuery.data ?? []).length === 0 ? (
-        <div className="rounded-[10px] border border-border bg-card">
-          <EmptyState
-            variant="no-data"
-            title="暂无行业简称映射"
-            description="配置员工日常口语与标准产品术语的对应关系，可显著提升小满检索命中率。"
-          />
-        </div>
-      ) : (
-        <div className="desktop-table overflow-x-auto rounded-[10px] border border-border bg-card">
-          <ReportTable className="w-full min-w-[640px] border-collapse text-left">
-            <thead>
-              <tr>
-                <th>行业简称 / 口语</th>
-                <th>标准术语 / 系列</th>
-                <th>关联分类</th>
-                <th>说明</th>
-                {canManage && <th className="w-24 text-right">操作</th>}
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-border/60">
-              {(aliasesQuery.data ?? []).map(row => (
-                <tr key={row.id} className="transition-colors hover:bg-muted/35">
-                  <td className="font-medium text-foreground">{row.aliasTerm}</td>
-                  <td className="text-foreground/85">{row.canonicalTerm}</td>
-                  <td>
-                    {row.categoryPath ? (
-                      <span className="inline-flex items-center whitespace-nowrap rounded-[5px] bg-accent px-1.5 py-0.5 text-xs font-medium text-accent-foreground">
-                        {row.categoryPath}
-                      </span>
-                    ) : (
-                      <SoftStatusLabel label="全局" tone="draft" />
-                    )}
-                  </td>
-                  <td className="text-muted-foreground">{row.notes || '—'}</td>
-                  {canManage && (
-                    <td className="whitespace-nowrap text-right">
-                      <div className="inline-flex justify-end">
-                        <TableActionsMenu
-                          primaryLabel="删除"
-                          primaryVariant="destructive"
-                          rowLabel={row.aliasTerm}
-                          onPrimaryClick={() =>
-                            setPendingDelete({
-                              kind: 'alias',
-                              id: row.id,
-                              label: `${row.aliasTerm} → ${row.canonicalTerm}`,
-                            })
-                          }
-                          items={[]}
-                        />
-                      </div>
-                    </td>
-                  )}
-                </tr>
-              ))}
-            </tbody>
-          </ReportTable>
-        </div>
-      )}
-    </div>
-  )
-
-  const sandboxTabContent = (
-    <div className="space-y-4">
-      <form
-        className="flex flex-wrap items-center gap-2 rounded-[10px] border border-border bg-muted/35 p-3.5"
-        onSubmit={e => {
-          e.preventDefault()
-          if (sandboxQuery.trim()) setSubmittedQuery(sandboxQuery.trim())
-        }}
-      >
-        <div className="relative min-w-[240px] flex-1">
-          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
-          <Input
-            value={sandboxQuery}
-            onChange={e => setSandboxQuery(e.target.value)}
-            placeholder="输入员工口语提问，检验知识切片与商品资料的联动命中效果…"
-            aria-label="知识库检索测试输入"
-            className="h-9 pl-9 pr-8"
-          />
-          {sandboxQuery && (
-            <button
-              type="button"
-              aria-label="清空测试问题"
-              onClick={() => setSandboxQuery('')}
-              className="absolute right-2 top-1/2 -translate-y-1/2 rounded-[5px] p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <X className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-          )}
-        </div>
-        <Button type="submit" disabled={!sandboxQuery.trim() || sandboxSearchQuery.isFetching} className="h-9">
-          <Search className="h-3.5 w-3.5" aria-hidden="true" />
-          {sandboxSearchQuery.isFetching ? '检索中…' : '测试检索'}
-        </Button>
-      </form>
-
-      {!submittedQuery ? (
-        <div className="rounded-[10px] border border-border bg-card p-6">
-          <div className="mx-auto max-w-xl space-y-3 text-center">
-            <p className="text-sm font-medium text-foreground">模拟小满在对话中的知识检索</p>
-            <p className="text-xs leading-5 text-muted-foreground">
-              输入业务问题后，系统会展示自动识别到的商品分类、命中的知识分块及关联商品档案；若在左侧选中了某个分类，检索会优先限定在该分类范围。
-            </p>
-            <div className="flex flex-wrap justify-center gap-2 pt-1">
-              {SANDBOX_EXAMPLES.map(example => (
-                <button
-                  key={example}
+          {totalPages > 1 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-muted/20 px-4 py-2.5 text-xs text-muted-foreground">
+              <span>第 {page} / {totalPages} 页 · 共 {totalDocs.toLocaleString()} 篇文档</span>
+              <div className="flex items-center gap-2">
+                <Button
                   type="button"
-                  onClick={() => {
-                    setSandboxQuery(example)
-                    setSubmittedQuery(example)
-                  }}
-                  className="rounded-[8px] border border-border bg-muted/40 px-3 py-1.5 text-xs text-foreground/80 transition-colors hover:border-primary/40 hover:bg-accent hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  size="sm"
+                  variant="outline"
+                  className="h-7 px-2.5 text-xs"
+                  disabled={page <= 1 || docsQuery.isFetching}
+                  onClick={() => setPage(p => Math.max(1, p - 1))}
                 >
-                  {example}
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
-      ) : sandboxSearchQuery.isError ? (
-        <QueryErrorState
-          error={sandboxSearchQuery.error}
-          onRetry={() => void sandboxSearchQuery.refetch()}
-          title="知识检索测试失败"
-        />
-      ) : sandboxSearchQuery.isLoading ? (
-        <div className="space-y-3">
-          {Array.from({ length: 3 }).map((_, i) => (
-            <div key={i} className="h-24 motion-safe:animate-pulse rounded-[10px] border border-border bg-muted/50" />
-          ))}
-        </div>
-      ) : sandboxSearchQuery.data ? (
-        <div className="space-y-4">
-          {sandboxSearchQuery.data.matchedCategories.length > 0 && (
-            <div className="flex flex-wrap items-center gap-2 rounded-[10px] border border-primary/20 bg-accent/60 px-4 py-2.5 text-xs text-foreground">
-              <span className="font-medium text-primary">自动命中商品分类（含大类继承）：</span>
-              {sandboxSearchQuery.data.matchedCategories.map(cat => (
-                <span key={cat} className="rounded-[5px] bg-card px-2 py-0.5 font-medium text-foreground shadow-xs">
-                  {cat}
-                </span>
-              ))}
-            </div>
-          )}
-
-          {sandboxSearchQuery.data.hits.length === 0 ? (
-            <div className="rounded-[10px] border border-border bg-card">
-              <EmptyState
-                variant="no-result"
-                title="未命中知识片段"
-                description="可补充对应分类的产品资料，或在「行业简称映射」中登记口语别名后重测。"
-              />
-            </div>
-          ) : (
-            <div className="space-y-3">
-              {sandboxSearchQuery.data.hits.map(hit => (
-                <article
-                  key={hit.chunkId}
-                  className="rounded-[10px] border border-border bg-card p-4 transition-colors hover:border-primary/30"
+                  上一页
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-7 px-2.5 text-xs"
+                  disabled={page >= totalPages || docsQuery.isFetching}
+                  onClick={() => setPage(p => Math.min(totalPages, p + 1))}
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setDetailId(hit.documentId)}
-                      className="rounded-[4px] text-left text-sm font-semibold text-foreground hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    >
-                      {hit.title}
-                      {hit.heading ? <span className="font-normal text-muted-foreground"> · {hit.heading}</span> : null}
-                    </button>
-                    <div className="flex items-center gap-1.5">
-                      <SoftStatusLabel label={DOC_TYPE_LABELS[hit.docType]} tone={DOC_TYPE_TONE[hit.docType]} />
-                      <SoftStatusLabel label={`相关度 ${hit.score}`} tone="active" />
-                    </div>
-                  </div>
-                  {hit.categories.length > 0 && (
-                    <div className="mt-2 flex flex-wrap gap-1">
-                      {hit.categories.map(c => (
-                        <span
-                          key={c.categoryId}
-                          className="rounded-[5px] bg-accent px-1.5 py-0.5 text-xs font-medium text-accent-foreground"
-                        >
-                          {c.fullPath}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                  <p className="mt-2.5 max-w-[75ch] whitespace-pre-wrap text-[13px] leading-6 text-foreground/85">
-                    {hit.snippet}
-                  </p>
-                </article>
-              ))}
-            </div>
-          )}
-
-          {sandboxSearchQuery.data.relatedProducts.length > 0 && (
-            <div className="rounded-[10px] border border-border bg-card p-4">
-              <div className="mb-2.5 flex items-center justify-between gap-2">
-                <h2 className="text-sm font-semibold text-foreground">联动现有商品资料</h2>
-                <span className="text-xs text-muted-foreground">直接读取商品档案，不另建第二套商品库</span>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                {sandboxSearchQuery.data.relatedProducts.map(p => (
-                  <span
-                    key={p.productId}
-                    className="rounded-[7px] border border-border bg-muted/40 px-2.5 py-1 text-xs text-foreground"
-                  >
-                    <span className="font-mono text-muted-foreground">{p.code}</span>
-                    <span className="mx-1 text-border">·</span>
-                    <span className="font-medium">{p.name}</span>
-                    {p.spec ? <span className="text-muted-foreground">（{p.spec}）</span> : null}
-                  </span>
-                ))}
+                  下一页
+                </Button>
               </div>
             </div>
           )}
         </div>
-      ) : null}
+      )}
     </div>
   )
 
-  const experiencesTabContent = canManage ? (
-    <div className="space-y-6">
-      {/* 待审核纠错反馈 */}
-      <section className="space-y-3">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <h2 className="text-sm font-semibold text-foreground">待审核纠错反馈</h2>
-            <SoftStatusLabel
-              label={`${pendingFeedbackCount} 条待处理`}
-              tone={pendingFeedbackCount > 0 ? 'warning' : 'draft'}
-            />
-          </div>
-          <span className="text-xs text-muted-foreground">采纳后立即沉淀为全员生效的小满经验</span>
-        </div>
-
-        {feedbackQueueQuery.isError ? (
-          <QueryErrorState
-            error={feedbackQueueQuery.error}
-            onRetry={() => void feedbackQueueQuery.refetch()}
-            title="反馈队列读取失败"
-            compact
-          />
-        ) : feedbackQueueQuery.isLoading ? (
-          <div className="space-y-2 rounded-[10px] border border-border p-4">
-            {Array.from({ length: 3 }).map((_, i) => (
-              <div key={i} className="h-16 motion-safe:animate-pulse rounded-[8px] bg-muted/60" />
-            ))}
-          </div>
-        ) : pendingFeedbackCount === 0 ? (
-          <div className="rounded-[10px] border border-border bg-card">
-            <EmptyState
-              variant="no-data"
-              compact
-              title="暂无待审核纠错反馈"
-              description="员工在小满对话中点踩并补充纠错建议后，会汇总在此等待审核。"
-            />
-          </div>
-        ) : (
-          <div className="space-y-2.5">
-            {(feedbackQueueQuery.data ?? []).map(fb => (
-              <div key={fb.id} className="rounded-[10px] border border-border bg-card p-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <span className="text-sm font-medium text-foreground">
-                      {fb.userName || `用户 #${fb.userId}`}
-                    </span>
-                    <SoftStatusLabel label={fb.issueType || '纠错反馈'} tone="warning" />
-                  </div>
-                  <span className="text-xs tabular-nums text-muted-foreground">
-                    {formatDisplayDateTime(fb.createdAt)}
-                  </span>
-                </div>
-                {fb.userQuery && (
-                  <p className="mt-2 text-[13px] text-muted-foreground">原提问：{fb.userQuery}</p>
-                )}
-                {fb.correctionNote && (
-                  <div className="mt-2 rounded-[8px] border border-primary/15 bg-accent/55 px-3 py-2 text-[13px] text-foreground">
-                    <span className="font-medium text-primary">纠错建议：</span>
-                    {fb.correctionNote}
-                  </div>
-                )}
-                <div className="mt-3 flex justify-end gap-2">
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={reviewFeedbackMutation.isPending}
-                    onClick={() => reviewFeedbackMutation.mutate({ id: fb.id, action: 'dismiss' })}
-                  >
-                    {reviewFeedbackMutation.isPending && reviewFeedbackMutation.variables?.id === fb.id && reviewFeedbackMutation.variables?.action === 'dismiss'
-                      ? '忽略中…'
-                      : '忽略'}
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    disabled={reviewFeedbackMutation.isPending || !fb.correctionNote}
-                    onClick={() =>
-                      reviewFeedbackMutation.mutate({
-                        id: fb.id,
-                        action: 'adopt_global',
-                        lessonContent: fb.correctionNote,
-                      })
-                    }
-                  >
-                    {reviewFeedbackMutation.isPending && reviewFeedbackMutation.variables?.id === fb.id && reviewFeedbackMutation.variables?.action === 'adopt_global'
-                      ? '采纳中…'
-                      : '采纳为全员经验'}
-                  </Button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
-
-      {/* 全员生效的公司经验库 */}
-      <section className="space-y-3 border-t border-border pt-5">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <h2 className="text-sm font-semibold text-foreground">全员生效的公司经验库</h2>
-            <span className="text-xs tabular-nums text-muted-foreground">
-              共 {(globalExperiencesQuery.data ?? []).length} 条
-            </span>
-          </div>
-        </div>
-
-        <form
-          onSubmit={e => {
-            e.preventDefault()
-            if (!newExpLesson.trim() || createGlobalExpMutation.isPending) return
-            createGlobalExpMutation.mutate()
-          }}
-          className="grid grid-cols-1 items-end gap-3 rounded-[10px] border border-border bg-muted/35 p-4 md:grid-cols-[220px_minmax(0,1fr)_auto]"
-        >
-          <div className="space-y-1.5">
-            <Label htmlFor="kb-exp-keywords" className="fc-field-label">触发关键词</Label>
-            <Input
-              id="kb-exp-keywords"
-              placeholder="如：大一多 滑轨 承重"
-              value={newExpKeywords}
-              onChange={e => setNewExpKeywords(e.target.value)}
-            />
-          </div>
-          <div className="space-y-1.5">
-            <Label htmlFor="kb-exp-lesson" className="fc-field-label">经验规则说明 *</Label>
-            <Input
-              id="kb-exp-lesson"
-              placeholder="如：问到三节滑轨时默认先提示 450mm 常用规格并确认承重要求"
-              value={newExpLesson}
-              onChange={e => setNewExpLesson(e.target.value)}
-            />
-          </div>
-          <Button
-            type="submit"
-            disabled={!newExpLesson.trim() || createGlobalExpMutation.isPending}
-            className="h-9"
-          >
-            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-            {createGlobalExpMutation.isPending ? '新增中…' : '新增全局经验'}
-          </Button>
-        </form>
-
-        {globalExperiencesQuery.isError ? (
-          <QueryErrorState
-            error={globalExperiencesQuery.error}
-            onRetry={() => void globalExperiencesQuery.refetch()}
-            title="经验库读取失败"
-            compact
-          />
-        ) : globalExperiencesQuery.isLoading ? (
-          <div className="space-y-2 rounded-[10px] border border-border p-4">
-            {Array.from({ length: 4 }).map((_, i) => (
-              <div key={i} className="h-10 motion-safe:animate-pulse rounded-[8px] bg-muted/60" />
-            ))}
-          </div>
-        ) : (globalExperiencesQuery.data ?? []).length === 0 ? (
-          <div className="rounded-[10px] border border-border bg-card">
-            <EmptyState
-              variant="no-data"
-              compact
-              title="暂无全员经验规则"
-              description="新增的经验会在小满回答同类问题或协助做单时自动生效。"
-            />
-          </div>
-        ) : (
-          <div className="desktop-table overflow-x-auto rounded-[10px] border border-border bg-card">
-            <ReportTable className="w-full min-w-[640px] border-collapse text-left">
-              <thead>
-                <tr>
-                  <th className="w-44">触发关键词</th>
-                  <th>经验规则说明</th>
-                  <th className="w-28">审核人</th>
-                  <th className="w-24">状态</th>
-                  <th className="w-28 text-right">操作</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border/60">
-                {(globalExperiencesQuery.data ?? []).map(rule => {
-                  const isActive = rule.status === 'active'
-                  const expItems: TableActionItem[] = [
-                    {
-                      label: '删除',
-                      destructive: true,
-                      afterMenuClose: true,
-                      onClick: () =>
-                        setPendingDelete({
-                          kind: 'experience',
-                          id: rule.id,
-                          label: rule.lessonContent.slice(0, 36),
-                        }),
-                    },
-                  ]
-                  return (
-                    <tr key={rule.id} className="transition-colors hover:bg-muted/35">
-                      <td className="font-medium text-foreground">
-                        {rule.triggerKeywords || <span className="text-muted-foreground">通用</span>}
-                      </td>
-                      <td>
-                        <p className={cn('text-[13px] leading-5', !isActive && 'text-muted-foreground line-through')}>
-                          {rule.lessonContent}
-                        </p>
-                      </td>
-                      <td className="text-xs text-muted-foreground">{rule.approvedByName || '—'}</td>
-                      <td className="whitespace-nowrap">
-                        <SoftStatusLabel
-                          label={isActive ? '生效中' : '已停用'}
-                          tone={isActive ? 'success' : 'draft'}
-                        />
-                      </td>
-                      <td className="whitespace-nowrap text-right">
-                        <div className="inline-flex justify-end">
-                          <TableActionsMenu
-                            primaryLabel={isActive ? '停用' : '启用'}
-                            primaryVariant="outline"
-                            primaryDisabled={toggleExpMutation.isPending}
-                            rowLabel={rule.triggerKeywords || '通用经验'}
-                            onPrimaryClick={() =>
-                              toggleExpMutation.mutate({ id: rule.id, status: isActive ? 'disabled' : 'active' })
-                            }
-                            items={expItems}
-                          />
-                        </div>
-                      </td>
-                    </tr>
-                  )
-                })}
-              </tbody>
-            </ReportTable>
-          </div>
-        )}
-      </section>
-    </div>
-  ) : null
+  const selectedCategoryId = nav.kind === 'category' ? nav.categoryId : null
 
   const tabs = [
     { value: 'docs' as const, label: '知识文档', Icon: FileText, content: docsTabContent },
-    { value: 'aliases' as const, label: '行业简称映射', Icon: Tag, content: aliasesTabContent },
-    { value: 'sandbox' as const, label: '检索测试沙盒', Icon: Sparkles, content: sandboxTabContent },
+    {
+      value: 'aliases' as const,
+      label: '行业简称映射',
+      Icon: Tag,
+      content: (
+        <KnowledgeAliasesPanel
+          enabled={activeTab === 'aliases'}
+          canManage={canManage}
+          selectedCategoryId={selectedCategoryId}
+          flatCategories={flatCategories}
+        />
+      ),
+    },
+    {
+      value: 'sandbox' as const,
+      label: '检索测试沙盒',
+      Icon: Sparkles,
+      content: (
+        <KnowledgeSandboxPanel
+          enabled={activeTab === 'sandbox'}
+          selectedCategoryId={selectedCategoryId}
+          onOpenDetail={setDetailId}
+        />
+      ),
+    },
     {
       value: 'experiences' as const,
       label: pendingFeedbackCount > 0 ? `经验与反馈审核 (${pendingFeedbackCount})` : '经验与反馈审核',
       Icon: ClipboardCheck,
       hidden: !canManage,
-      content: experiencesTabContent,
+      content: <KnowledgeExperiencesPanel enabled={activeTab === 'experiences'} canManage={canManage} />,
     },
     {
       value: 'observability' as const,
@@ -1548,13 +944,7 @@ export default function KnowledgePage() {
 
       <ConfirmDialog
         open={pendingDelete != null}
-        title={
-          pendingDelete?.kind === 'doc'
-            ? '删除知识文档'
-            : pendingDelete?.kind === 'alias'
-              ? '删除行业简称映射'
-              : '删除公司经验规则'
-        }
+        title="删除知识文档"
         description={
           pendingDelete
             ? `确定删除「${pendingDelete.label}」吗？删除后将同时移除检索索引，且无法恢复。`

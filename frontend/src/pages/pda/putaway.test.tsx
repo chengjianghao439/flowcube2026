@@ -16,10 +16,12 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { ApiClientError } from '@/api/client'
 import Page from './putaway'
 
-const api = vi.hoisted(() => ({ task: vi.fn(), container: vi.fn(), location: vi.fn(), suggestion: vi.fn(), putaway: vi.fn() }))
+const api = vi.hoisted(() => ({ task: vi.fn(), tasks: vi.fn(), containers: vi.fn(), container: vi.fn(), location: vi.fn(), suggestion: vi.fn(), putaway: vi.fn() }))
 
 vi.mock('@/api/inbound-tasks', () => ({
   getInboundTaskByIdApi: api.task,
+  getInboundTasksApi: api.tasks,
+  getInboundTaskContainersApi: api.containers,
   putawayInboundApi: api.putaway,
 }))
 
@@ -81,6 +83,11 @@ beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   vi.resetAllMocks()
   sessionStorage.clear()
+  api.tasks.mockResolvedValue({ list: [TASK] })
+  api.containers.mockResolvedValue({
+    waiting: [{ id: 917, barcode: 'I000917', taskId: 1979, productId: 2782, productCode: 'P-1', productName: '测试商品', qty: 10, unit: '箱', status: 'waiting_putaway', locationId: null, locationCode: null, createdAt: '2026-09-02T16:12:00' }],
+    stored: [{ id: 916, barcode: 'I000916', taskId: 1979, productId: 2782, productCode: 'P-1', productName: '测试商品', qty: 10, unit: '箱', status: 'stored', locationId: 804, locationCode: 'LOC-A01', createdAt: '2026-09-02T16:10:00' }],
+  })
   api.container.mockResolvedValue({ containerId: 917, productName: '测试商品', inboundTaskId: 1979, containerStatus: 'waiting_putaway' })
   api.suggestion.mockResolvedValue({ suggestions: [{ locationId: 804, locationCode: 'LOC-A01' }] })
   api.location.mockResolvedValue({ id: 804, code: 'LOC-A01' })
@@ -293,4 +300,43 @@ test('上架请求结果未知时保留原箱和库位步骤', async () => {
   expect(host.textContent).toContain('上架结果待确认')
   const draft = JSON.parse(sessionStorage.getItem('pda_flow_inbound-putaway-1979')!)
   expect(draft).toMatchObject({ stepId: 'scan-location', context: { containerId: 917 } })
+})
+
+test('上架页展示本单进度与待上架条码清单', async () => {
+  await mountPage({ ...TASK, status: 3 })
+  await vi.waitFor(() => {
+    expect(host.textContent).toContain('已上架 1 / 共 2 箱')
+    expect(host.textContent).toContain('待上架条码清单（1）')
+    expect(host.textContent).toContain('I000917')
+  })
+})
+
+test('无任务 ID 进入 /pda/putaway 展示待上架收货单，并支持盲扫待上架条码直达任务', async () => {
+  api.task.mockResolvedValue({ ...TASK, status: 3 })
+  host = document.createElement('div')
+  document.body.appendChild(host)
+  root = createRoot(host)
+  qc = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
+  await act(async () => {
+    root!.render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={['/pda/putaway']}>
+          <Routes>
+            <Route path="/pda/putaway" element={<Page />} />
+            <Route path="/pda/putaway/:id" element={<Page />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+  })
+  await vi.waitFor(() => {
+    expect(host.textContent).toContain('IT20260902015')
+  })
+
+  await scan('I000917')
+  await vi.waitFor(() => {
+    expect(api.container).toHaveBeenCalledWith('I000917', { skipGlobalError: true })
+    expect(host.textContent).toContain('本单上架进度')
+    expect(host.textContent).toContain('待上架条码清单（1）')
+  })
 })

@@ -133,7 +133,7 @@ async function exportExpenseClaims(req, res, next) {
   } catch (e) { next(e) }
 }
 async function exportFinanceAccounts(req, res, next) {
-  try { await sendExport(res, await exportService.getFinanceAccountsExportPayload()) } catch (e) { next(e) }
+  try { await sendExport(res, await exportService.getFinanceAccountsExportPayload(req.query)) } catch (e) { next(e) }
 }
 async function exportFinanceTransactions(req, res, next) {
   try { await sendExport(res, await exportService.getFinanceTransactionsExportPayload(req.query)) } catch (e) { next(e) }
@@ -157,7 +157,7 @@ async function exportOplogs(req, res, next) {
   try { await sendExport(res, await exportService.getOplogsExportPayload(req.query)) } catch (e) { next(e) }
 }
 async function exportCarriers(req, res, next) {
-  try { await sendExport(res, await exportService.getCarriersExportPayload()) } catch (e) { next(e) }
+  try { await sendExport(res, await exportService.getCarriersExportPayload(req.query)) } catch (e) { next(e) }
 }
 async function exportPlasticBoxes(req, res, next) {
   try { await sendExport(res, await exportService.getPlasticBoxesExportPayload({ ...req.query, scopeWarehouseIds: req.user.warehouseIds })) } catch (e) { next(e) }
@@ -172,10 +172,10 @@ async function exportSortingBins(req, res, next) {
   try { await sendExport(res, await exportService.getSortingBinsExportPayload({ ...req.query, scopeWarehouseIds: req.user.warehouseIds })) } catch (e) { next(e) }
 }
 async function exportSuppliers(req, res, next) {
-  try { await sendExport(res, await exportService.getSuppliersExportPayload()) } catch (e) { next(e) }
+  try { await sendExport(res, await exportService.getSuppliersExportPayload(req.query)) } catch (e) { next(e) }
 }
 async function exportCustomers(req, res, next) {
-  try { await sendExport(res, await exportService.getCustomersExportPayload()) } catch (e) { next(e) }
+  try { await sendExport(res, await exportService.getCustomersExportPayload(req.query)) } catch (e) { next(e) }
 }
 async function exportAccountingPeriods(req, res, next) {
   try { await sendExport(res, await exportService.getAccountingPeriodsExportPayload({ companyId: req.companyId })) } catch (e) { next(e) }

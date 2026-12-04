@@ -123,7 +123,7 @@ export default function PdaBindPage() {
     setCredential(getDeviceCredential())
     setSession(null)
     try {
-      await saving
+      const persisted = await saving
       if (generation !== getDeviceBindingGeneration()) return false
       const created = await ensureDeviceSession()
       const currentCredential = getDeviceCredential()
@@ -140,8 +140,33 @@ export default function PdaBindPage() {
       // 已使用的设备密钥无需继续显示。
       setManual({ code: '', secret: '' })
       setManualOpen(false)
-      ok('设备绑定成功')
+      if (!persisted) {
+        warn('设备已临时生效，但本机加密存储写入失败，重启后可能需要重新扫码')
+      } else {
+        ok('设备绑定成功')
+      }
       return true
+    } finally {
+      bindingInProgress.current = false
+      setBinding(false)
+    }
+  }
+
+  async function handleRefreshSession() {
+    if (bindingInProgress.current || !credential) return
+    bindingInProgress.current = true
+    setBinding(true)
+    try {
+      const created = await ensureDeviceSession()
+      setCredential(getDeviceCredential())
+      setSession(getDeviceSession())
+      if (created) {
+        ok('设备票据已刷新')
+      } else if (getDeviceCredential()) {
+        err('连不上服务器，请检查网络后重试')
+      } else {
+        err('设备凭据已失效或设备已被停用，请重新扫描绑定二维码')
+      }
     } finally {
       bindingInProgress.current = false
       setBinding(false)
@@ -221,7 +246,14 @@ export default function PdaBindPage() {
                 </span>
               </div>
             </div>
-            <Button type="button" size="lg" variant="outline" className="px-3 w-full text-destructive-ink" onClick={() => setUnbindConfirmOpen(true)} disabled={binding}>解除绑定</Button>
+            <div className="space-y-2">
+              {!session && (
+                <Button type="button" size="lg" className="px-3 w-full" onClick={() => void handleRefreshSession()} disabled={binding}>
+                  {binding ? '获取中…' : '重新获取设备票据'}
+                </Button>
+              )}
+              <Button type="button" size="lg" variant="outline" className="px-3 w-full text-destructive-ink" onClick={() => setUnbindConfirmOpen(true)} disabled={binding}>解除绑定</Button>
+            </div>
           </PdaCard>
         ) : (
           <PdaCard className="space-y-2">

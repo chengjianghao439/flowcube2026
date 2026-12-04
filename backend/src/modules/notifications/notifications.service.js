@@ -2,6 +2,7 @@ const { pool } = require('../../config/db')
 const { getInboundClosureThresholds } = require('../../utils/inboundThresholds')
 const { scopeFilter, transferScopeFilter } = require('../../utils/warehouseScope')
 const { CONTAINER_STATUS } = require('../../engine/containerEngine')
+const { PERMISSIONS: P } = require('../../constants/permissions')
 
 function pushNotification(items, seen, item) {
   const dedupeKey = item.dedupeKey || `${item.category || 'general'}:${item.text}:${item.path}`
@@ -47,12 +48,29 @@ async function queryStaleCount(cSc, staleDays, useCache) {
 }
 
 /**
- * 站内通知：按当前用户仓库 scope 过滤「仓库相关」的计数（采购/销售/库存/调拨/收货/打印）。
- * 账款等无仓库维度的全局项不受影响；已取消的系统巡检不再产生通知。
+ * 站内通知：按当前用户仓库 scope 过滤「仓库相关」的计数，同时按角色权限过滤模块通知，
+ * 避免无财务/库存/采购权限的账号在通知栏看到越权经营统计。
  */
-async function buildNotifications(scopeWarehouseIds = null, userId = null) {
+async function buildNotifications(scopeWarehouseIds = null, userId = null, authContext = null) {
+  const enforcePermissions = Boolean(authContext && (authContext.roleId != null || Array.isArray(authContext.permissions)))
+  const permSet = enforcePermissions && Number(authContext.roleId) !== 1
+    ? new Set(Array.isArray(authContext.permissions) ? authContext.permissions : [])
+    : null
+  const can = perm => !permSet || permSet.has(perm)
+  const canPurchase = can(P.PURCHASE_ORDER_VIEW)
+  const canSale = can(P.SALE_ORDER_VIEW)
+  const canInventory = can(P.INVENTORY_VIEW)
+  const canPayment = can(P.PAYMENT_VIEW)
+  const canTransfer = can(P.TRANSFER_ORDER_VIEW)
+  const canInbound = can(P.INBOUND_TASK_VIEW)
+  const canPrint = can(P.PRINT_JOB_VIEW)
+  const canWave = can(P.PICKING_WAVE_VIEW)
+  const permMask = [canPurchase, canSale, canInventory, canPayment, canTransfer, canInbound, canPrint, canWave]
+    .map(v => (v ? '1' : '0'))
+    .join('')
+
   const useCache = process.env.NODE_ENV !== 'test' && !process.env.NODE_TEST_CONTEXT && !process.execArgv.includes('--test')
-  const cacheKey = `${cacheScopeKey(scopeWarehouseIds)}:${userId ?? 'anon'}`
+  const cacheKey = `${cacheScopeKey(scopeWarehouseIds)}:${userId ?? 'anon'}:${permMask}`
   if (useCache) {
     const hit = notifCache.get(cacheKey)
     if (hit && Date.now() - hit.at < NOTIF_CACHE_TTL_MS) return hit.value
@@ -74,7 +92,10 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null) {
   const EXPIRY_WINDOW_DAYS = Number(process.env.EXPIRY_WARNING_DAYS || 30)
   const STALE_DAYS = Number(process.env.STALE_WARNING_DAYS || 90)
   const printFailureCond = '(j.status = 3 OR (j.status IN (0,1) AND j.updated_at <= DATE_SUB(NOW(), INTERVAL ? MINUTE)))'
+  const noNewerSuccessPrintCond = '(j.ref_type IS NULL OR j.ref_id IS NULL OR NOT EXISTS (SELECT 1 FROM print_jobs newer WHERE newer.ref_type = j.ref_type AND newer.ref_id = j.ref_id AND newer.id > j.id AND newer.status = 2))'
   const putawayTimeoutCond = '(putaway_deadline_at IS NOT NULL AND putaway_deadline_at < NOW()) OR (putaway_deadline_at IS NULL AND created_at <= DATE_SUB(NOW(), INTERVAL ? HOUR))'
+  const zeroRow = alias => Promise.resolve([[{ [alias]: 0 }]])
+  const emptyRow = () => Promise.resolve([[null]])
 
   const [
     [[{ pendingPurchase }]],
@@ -102,131 +123,173 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null) {
     [[{ logisticsPrintFailures }]],
     pendingApprovals,
   ] = await Promise.all([
-    pool.query(`SELECT COUNT(*) AS pendingPurchase FROM purchase_orders WHERE status IN (1,2) AND deleted_at IS NULL${poSc.sql}`, poSc.params),
-    pool.query(`SELECT COUNT(*) AS pendingSale FROM sale_orders WHERE status IN (1,2,3) AND deleted_at IS NULL${soSc.sql}`, soSc.params),
-    pool.query(
-      `SELECT COUNT(*) AS lowStockCount FROM (
-         SELECT s.product_id, s.warehouse_id
-         FROM inventory_stock s
-         LEFT JOIN product_stock_policies sp_wh  ON sp_wh.product_id = s.product_id AND sp_wh.warehouse_id = s.warehouse_id
-         LEFT JOIN product_stock_policies sp_def ON sp_def.product_id = s.product_id AND sp_def.warehouse_id = 0
-         WHERE COALESCE(sp_wh.reorder_point, sp_def.reorder_point, 0) > 0
-           AND GREATEST(0, s.quantity - s.reserved) < COALESCE(sp_wh.reorder_point, sp_def.reorder_point, 0)${stSc.sql}
-       ) t`,
-      stSc.params,
-    ),
-    pool.query(
-      `SELECT COUNT(*) AS expiringCount
-       FROM inventory_containers c
-       INNER JOIN product_items p ON p.id = c.product_id AND p.batch_managed = 1
-       WHERE c.status = 1 AND c.deleted_at IS NULL
-         AND c.exp_date IS NOT NULL
-         AND c.exp_date BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL ? DAY)${cSc.sql}`,
-      [EXPIRY_WINDOW_DAYS, ...cSc.params],
-    ),
-    queryStaleCount(cSc, STALE_DAYS, useCache),
-    pool.query(`SELECT COUNT(*) AS unpaidPayable FROM payment_records WHERE type=1 AND status IN (1,2)`),
-    pool.query(`SELECT COUNT(*) AS unpaidReceivable FROM payment_records WHERE type=2 AND status IN (1,2)`),
-    pool.query(`SELECT COUNT(*) AS pendingTransfer FROM transfer_orders WHERE status IN (1,2) AND deleted_at IS NULL${trSc.sql}`, trSc.params),
-    pool.query(`SELECT COUNT(*) AS overduePayable FROM payment_records WHERE type=1 AND status IN (1,2) AND due_date IS NOT NULL AND due_date < CURDATE()`),
-    pool.query(`SELECT COUNT(*) AS overdueReceivable FROM payment_records WHERE type=2 AND status IN (1,2) AND due_date IS NOT NULL AND due_date < CURDATE()`),
-    pool.query(`SELECT COUNT(*) AS pendingInbound FROM inbound_tasks WHERE status IN (1,2,3) AND deleted_at IS NULL${inSc.sql}`, inSc.params),
-    pool.query(`SELECT COUNT(*) AS failedPrintJobs FROM print_jobs WHERE status = 3${warehouseSc.sql}`, warehouseSc.params),
-    pool.query(
-      `SELECT COUNT(*) AS inboundPrintFailures
-       FROM print_jobs j
-       WHERE j.ref_type = 'inventory_container'
-         AND ${printFailureCond}${printSc.sql}`,
-      [printTimeoutMinutes, ...printSc.params],
-    ),
-    pool.query(
-      `SELECT c.inbound_task_id AS taskId
-       FROM print_jobs j
-       INNER JOIN inventory_containers c ON c.id = j.ref_id AND j.ref_type = 'inventory_container'
-       WHERE c.inbound_task_id IS NOT NULL
-         AND ${printFailureCond}${printSc.sql}
-       ORDER BY j.updated_at DESC
-       LIMIT 1`,
-      [printTimeoutMinutes, ...printSc.params],
-    ),
-    pool.query(
-      `SELECT COUNT(*) AS overdueInboundPutaway
-       FROM inventory_containers
-       WHERE deleted_at IS NULL
-         AND status = ?
-         AND inbound_task_id IS NOT NULL
-         AND (${putawayTimeoutCond})${warehouseSc.sql}`,
-      [CONTAINER_STATUS.PENDING_PUTAWAY, putawayTimeoutHours, ...warehouseSc.params],
-    ),
-    pool.query(
-      `SELECT inbound_task_id AS taskId
-       FROM inventory_containers
-       WHERE deleted_at IS NULL
-         AND status = ?
-         AND inbound_task_id IS NOT NULL
-         AND (${putawayTimeoutCond})${warehouseSc.sql}
-       ORDER BY created_at ASC
-       LIMIT 1`,
-      [CONTAINER_STATUS.PENDING_PUTAWAY, putawayTimeoutHours, ...warehouseSc.params],
-    ),
-    pool.query(
-      `SELECT COUNT(*) AS outboundPrintFailures
-       FROM print_jobs j
-       INNER JOIN packages p ON p.id = j.ref_id AND j.ref_type = 'package'
-       WHERE ${printFailureCond}${printSc.sql}`,
-      [printTimeoutMinutes, ...printSc.params],
-    ),
-    pool.query(
-      `SELECT pw.id AS waveId, pw.wave_no AS waveNo, wt.task_no AS taskNo
-       FROM print_jobs j
-       INNER JOIN packages p ON p.id = j.ref_id AND j.ref_type = 'package'
-       INNER JOIN warehouse_tasks wt ON wt.id = p.warehouse_task_id
-       LEFT JOIN picking_wave_tasks pwt ON pwt.task_id = wt.id
-       LEFT JOIN picking_waves pw ON pw.id = pwt.wave_id
-       WHERE ${printFailureCond}${printSc.sql}
-       ORDER BY j.updated_at DESC
-       LIMIT 1`,
-      [printTimeoutMinutes, ...printSc.params],
-    ),
-    pool.query(
-      `SELECT COUNT(*) AS staleWavePicking
-       FROM picking_waves
-       WHERE status = 2
-         AND created_at < DATE_SUB(NOW(), INTERVAL 8 HOUR)${warehouseSc.sql}`,
-      warehouseSc.params,
-    ),
-    pool.query(
-      `SELECT id AS waveId, wave_no AS waveNo
-       FROM picking_waves
-       WHERE status = 2
-         AND created_at < DATE_SUB(NOW(), INTERVAL 8 HOUR)${warehouseSc.sql}
-       ORDER BY created_at ASC
-       LIMIT 1`,
-      warehouseSc.params,
-    ),
-    pool.query(
-      `SELECT COUNT(*) AS staleWaveSorting
-       FROM picking_waves
-       WHERE status = 3
-         AND updated_at < DATE_SUB(NOW(), INTERVAL 4 HOUR)${warehouseSc.sql}`,
-      warehouseSc.params,
-    ),
-    pool.query(
-      `SELECT id AS waveId, wave_no AS waveNo
-       FROM picking_waves
-       WHERE status = 3
-         AND updated_at < DATE_SUB(NOW(), INTERVAL 4 HOUR)${warehouseSc.sql}
-       ORDER BY updated_at ASC
-       LIMIT 1`,
-      warehouseSc.params,
-    ),
-    pool.query(
-      `SELECT COUNT(*) AS logisticsPrintFailures
-       FROM print_jobs j
-       WHERE (j.ref_type = 'waybill' OR j.job_type = 'waybill')
-         AND ${printFailureCond}${printSc.sql}`,
-      [printTimeoutMinutes, ...printSc.params],
-    ),
+    canPurchase
+      ? pool.query(`SELECT COUNT(*) AS pendingPurchase FROM purchase_orders WHERE status IN (1,2,5) AND deleted_at IS NULL${poSc.sql}`, poSc.params)
+      : zeroRow('pendingPurchase'),
+    canSale
+      ? pool.query(`SELECT COUNT(*) AS pendingSale FROM sale_orders WHERE status IN (1,2,3,6) AND deleted_at IS NULL${soSc.sql}`, soSc.params)
+      : zeroRow('pendingSale'),
+    canInventory
+      ? pool.query(
+        `SELECT COUNT(*) AS lowStockCount FROM (
+           SELECT s.product_id, s.warehouse_id
+           FROM inventory_stock s
+           LEFT JOIN product_stock_policies sp_wh  ON sp_wh.product_id = s.product_id AND sp_wh.warehouse_id = s.warehouse_id
+           LEFT JOIN product_stock_policies sp_def ON sp_def.product_id = s.product_id AND sp_def.warehouse_id = 0
+           WHERE COALESCE(sp_wh.reorder_point, sp_def.reorder_point, 0) > 0
+             AND GREATEST(0, s.quantity - s.reserved) < COALESCE(sp_wh.reorder_point, sp_def.reorder_point, 0)${stSc.sql}
+         ) t`,
+        stSc.params,
+      )
+      : zeroRow('lowStockCount'),
+    canInventory
+      ? pool.query(
+        `SELECT COUNT(*) AS expiringCount
+         FROM inventory_containers c
+         INNER JOIN product_items p ON p.id = c.product_id AND p.batch_managed = 1
+         WHERE c.status = 1 AND c.deleted_at IS NULL
+           AND c.exp_date IS NOT NULL
+           AND c.exp_date BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL ? DAY)${cSc.sql}`,
+        [EXPIRY_WINDOW_DAYS, ...cSc.params],
+      )
+      : zeroRow('expiringCount'),
+    canInventory ? queryStaleCount(cSc, STALE_DAYS, useCache) : Promise.resolve(0),
+    canPayment ? pool.query(`SELECT COUNT(*) AS unpaidPayable FROM payment_records WHERE type=1 AND status IN (1,2)`) : zeroRow('unpaidPayable'),
+    canPayment ? pool.query(`SELECT COUNT(*) AS unpaidReceivable FROM payment_records WHERE type=2 AND status IN (1,2)`) : zeroRow('unpaidReceivable'),
+    canTransfer
+      ? pool.query(`SELECT COUNT(*) AS pendingTransfer FROM transfer_orders WHERE status IN (1,2) AND deleted_at IS NULL${trSc.sql}`, trSc.params)
+      : zeroRow('pendingTransfer'),
+    canPayment ? pool.query(`SELECT COUNT(*) AS overduePayable FROM payment_records WHERE type=1 AND status IN (1,2) AND due_date IS NOT NULL AND due_date < CURDATE()`) : zeroRow('overduePayable'),
+    canPayment ? pool.query(`SELECT COUNT(*) AS overdueReceivable FROM payment_records WHERE type=2 AND status IN (1,2) AND due_date IS NOT NULL AND due_date < CURDATE()`) : zeroRow('overdueReceivable'),
+    canInbound
+      ? pool.query(`SELECT COUNT(*) AS pendingInbound FROM inbound_tasks WHERE status IN (1,2,3) AND deleted_at IS NULL${inSc.sql}`, inSc.params)
+      : zeroRow('pendingInbound'),
+    canPrint
+      ? pool.query(`SELECT COUNT(*) AS failedPrintJobs FROM print_jobs j WHERE j.status = 3 AND ${noNewerSuccessPrintCond}${printSc.sql}`, printSc.params)
+      : zeroRow('failedPrintJobs'),
+    canPrint
+      ? pool.query(
+        `SELECT COUNT(*) AS inboundPrintFailures
+         FROM print_jobs j
+         INNER JOIN inventory_containers c ON c.id = j.ref_id AND j.ref_type = 'inventory_container'
+         WHERE c.deleted_at IS NULL AND c.status NOT IN (3, 6)
+           AND c.inbound_task_id IS NOT NULL
+           AND ${printFailureCond} AND ${noNewerSuccessPrintCond}${printSc.sql}`,
+        [printTimeoutMinutes, ...printSc.params],
+      )
+      : zeroRow('inboundPrintFailures'),
+    canPrint
+      ? pool.query(
+        `SELECT c.inbound_task_id AS taskId
+         FROM print_jobs j
+         INNER JOIN inventory_containers c ON c.id = j.ref_id AND j.ref_type = 'inventory_container'
+         WHERE c.deleted_at IS NULL AND c.status NOT IN (3, 6)
+           AND c.inbound_task_id IS NOT NULL
+           AND ${printFailureCond} AND ${noNewerSuccessPrintCond}${printSc.sql}
+         ORDER BY j.updated_at DESC
+         LIMIT 1`,
+        [printTimeoutMinutes, ...printSc.params],
+      )
+      : emptyRow(),
+    canInbound
+      ? pool.query(
+        `SELECT COUNT(*) AS overdueInboundPutaway
+         FROM inventory_containers
+         WHERE deleted_at IS NULL
+           AND status = ?
+           AND inbound_task_id IS NOT NULL
+           AND (${putawayTimeoutCond})${warehouseSc.sql}`,
+        [CONTAINER_STATUS.PENDING_PUTAWAY, putawayTimeoutHours, ...warehouseSc.params],
+      )
+      : zeroRow('overdueInboundPutaway'),
+    canInbound
+      ? pool.query(
+        `SELECT inbound_task_id AS taskId
+         FROM inventory_containers
+         WHERE deleted_at IS NULL
+           AND status = ?
+           AND inbound_task_id IS NOT NULL
+           AND (${putawayTimeoutCond})${warehouseSc.sql}
+         ORDER BY created_at ASC
+         LIMIT 1`,
+        [CONTAINER_STATUS.PENDING_PUTAWAY, putawayTimeoutHours, ...warehouseSc.params],
+      )
+      : emptyRow(),
+    canPrint
+      ? pool.query(
+        `SELECT COUNT(*) AS outboundPrintFailures
+         FROM print_jobs j
+         INNER JOIN packages p ON p.id = j.ref_id AND j.ref_type = 'package'
+         INNER JOIN warehouse_tasks wt ON wt.id = p.warehouse_task_id
+         WHERE p.status IN (1, 2) AND wt.deleted_at IS NULL AND wt.status IN (5, 6)
+           AND ${printFailureCond} AND ${noNewerSuccessPrintCond}${printSc.sql}`,
+        [printTimeoutMinutes, ...printSc.params],
+      )
+      : zeroRow('outboundPrintFailures'),
+    canPrint
+      ? pool.query(
+        `SELECT pw.id AS waveId, pw.wave_no AS waveNo, wt.task_no AS taskNo
+         FROM print_jobs j
+         INNER JOIN packages p ON p.id = j.ref_id AND j.ref_type = 'package'
+         INNER JOIN warehouse_tasks wt ON wt.id = p.warehouse_task_id
+         LEFT JOIN picking_wave_tasks pwt ON pwt.task_id = wt.id
+         LEFT JOIN picking_waves pw ON pw.id = pwt.wave_id
+         WHERE p.status IN (1, 2) AND wt.deleted_at IS NULL AND wt.status IN (5, 6)
+           AND ${printFailureCond} AND ${noNewerSuccessPrintCond}${printSc.sql}
+         ORDER BY j.updated_at DESC
+         LIMIT 1`,
+        [printTimeoutMinutes, ...printSc.params],
+      )
+      : emptyRow(),
+    canWave
+      ? pool.query(
+        `SELECT COUNT(*) AS staleWavePicking
+         FROM picking_waves
+         WHERE status = 2
+           AND created_at < DATE_SUB(NOW(), INTERVAL 8 HOUR)${warehouseSc.sql}`,
+        warehouseSc.params,
+      )
+      : zeroRow('staleWavePicking'),
+    canWave
+      ? pool.query(
+        `SELECT id AS waveId, wave_no AS waveNo
+         FROM picking_waves
+         WHERE status = 2
+           AND created_at < DATE_SUB(NOW(), INTERVAL 8 HOUR)${warehouseSc.sql}
+         ORDER BY created_at ASC
+         LIMIT 1`,
+        warehouseSc.params,
+      )
+      : emptyRow(),
+    canWave
+      ? pool.query(
+        `SELECT COUNT(*) AS staleWaveSorting
+         FROM picking_waves
+         WHERE status = 3
+           AND updated_at < DATE_SUB(NOW(), INTERVAL 4 HOUR)${warehouseSc.sql}`,
+        warehouseSc.params,
+      )
+      : zeroRow('staleWaveSorting'),
+    canWave
+      ? pool.query(
+        `SELECT id AS waveId, wave_no AS waveNo
+         FROM picking_waves
+         WHERE status = 3
+           AND updated_at < DATE_SUB(NOW(), INTERVAL 4 HOUR)${warehouseSc.sql}
+         ORDER BY updated_at ASC
+         LIMIT 1`,
+        warehouseSc.params,
+      )
+      : emptyRow(),
+    canPrint
+      ? pool.query(
+        `SELECT COUNT(*) AS logisticsPrintFailures
+         FROM print_jobs j
+         WHERE (j.ref_type = 'waybill' OR j.job_type = 'waybill')
+           AND ${printFailureCond} AND ${noNewerSuccessPrintCond}${printSc.sql}`,
+        [printTimeoutMinutes, ...printSc.params],
+      )
+      : zeroRow('logisticsPrintFailures'),
     userId != null
       ? require('../../engine/approvalEngine').countPendingTasks(pool, { userId: Number(userId) })
       : Promise.resolve(0),

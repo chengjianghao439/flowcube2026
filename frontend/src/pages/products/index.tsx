@@ -221,9 +221,9 @@ export default function ProductsPage() {
             ...(minPrice && { minPrice }),
             ...(maxPrice && { maxPrice }),
           }).catch(e=>toast.error((e as Error).message))}>导出商品</Button>
-          <Button variant="outline" onClick={()=>downloadExport('/export/stock').catch(e=>toast.error((e as Error).message))}>导出库存</Button>
+          {can(PERMISSIONS.INVENTORY_VIEW) && <Button variant="outline" onClick={()=>downloadExport('/export/stock').catch(e=>toast.error((e as Error).message))}>导出库存</Button>}
           <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
-          {can(PERMISSIONS.PRODUCT_CREATE) && <Button variant="outline" onClick={()=>setImportOpen(true)}>批量导入</Button>}
+          {can(PERMISSIONS.IMPORT_PRODUCT_EXECUTE) && <Button variant="outline" onClick={()=>setImportOpen(true)}>批量导入</Button>}
           <Button variant="outline" onClick={()=>navigate('/categories')}>分类管理</Button>
           {can(PERMISSIONS.PRODUCT_CREATE) && <Button onClick={()=>navigate('/products/new')}>新增商品</Button>}
         </div>
@@ -237,7 +237,7 @@ export default function ProductsPage() {
       {isError ? <QueryErrorState error={error} onRetry={() => void refetch()} title="商品列表加载失败" /> : (
         <>
           <ProductsTable virtualized columns={cols} data={data?.list ?? EMPTY_PRODUCTS} loading={isLoading} isFetching={isFetching} rowKey="id" scrollLabel="商品管理表格" />
-          {!isLoading && data && <ListSummary total={total} unit="件" />}
+          {!isLoading && data && <ListSummary total={total} unit="件" loaded={data.list.length} truncated={Boolean((data as { truncated?: boolean }).truncated)} />}
         </>
       )}
 

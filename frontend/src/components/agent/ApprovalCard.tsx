@@ -3,6 +3,7 @@ import { AlertTriangle, CheckCircle2, Clock, Download, ExternalLink, Loader2, Pe
 import { downloadProposalDraft } from '@/api/assistant'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import type { StatusTone } from '@/lib/statusTone'
+import { toast } from '@/lib/toast'
 import type { AgentProposal } from './types'
 
 interface ApprovalCardProps {
@@ -26,6 +27,7 @@ const STATUS_META: Record<string, { label: string; tone: StatusTone }> = {
   failed: { label: '未成功', tone: 'danger' },
   rejected: { label: '已取消', tone: 'draft' },
   expired: { label: '预览已过期', tone: 'draft' },
+  escalated: { label: '已升级审批', tone: 'info' },
 }
 
 export default function ApprovalCard({
@@ -66,6 +68,8 @@ export default function ApprovalCard({
       a.click()
       a.remove()
       setTimeout(() => URL.revokeObjectURL(url), 2000)
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : '草稿导出失败，请稍后重试')
     } finally {
       setExporting(null)
     }
@@ -78,6 +82,7 @@ export default function ApprovalCard({
     || proposal.verification?.transferNo
     || proposal.verification?.checkNo
     || proposal.verification?.claimNo
+    || proposal.verification?.refundNo
 
   return (
     <div className="mt-2.5 rounded-xl border border-border bg-card shadow-sm overflow-hidden">

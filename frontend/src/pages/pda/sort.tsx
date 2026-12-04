@@ -79,6 +79,17 @@ export default function PdaSortPage() {
     action: 'warehouse.sort',
     requestAction: 'warehouse.sort',
     label: '分拣确认',
+    retryExecutor: (record, key, config) => {
+      const body = record.metadata?.requestBody as {
+        taskId?: number
+        items?: Array<{ containerId: number; binCode: string } | { itemId: number; sortedQty: number }>
+      } | undefined
+      if (!body?.taskId || !Array.isArray(body.items) || body.items.length === 0) {
+        throw Error('原分拣数据不完整，请刷新任务核对')
+      }
+      return sortDoneApi(body.taskId, body.items, key, config)
+        .then((res) => res as { allSorted: boolean; progress?: string; warning?: string | null })
+    },
     onConfirmed: async (data, ctx) => {
       // 只有「查回执」的恢复路径在这里提示；正常提交的提示由 handleBinScan 按任务真实状态给出，
       // 否则会双发。恢复也必须**按回执区分部分进度与整任务完成**——查到回执 ≠ 任务分拣完成。
@@ -113,28 +124,6 @@ export default function PdaSortPage() {
         warn(`本次分拣已确认（${data?.progress ?? '部分进度'}），任务尚未全部分拣完成，请继续扫其余商品`)
       }
     },
-    resolveServerState: async ({ record }) => {
-      // 只认**冻结记录**里的定位：页面重挂后 hint 已丢失，拿当前 hint 取数会张冠李戴。
-      // 定位残缺或不合法的快照一律**不推断成功**——宁可让工人刷新核对，也不能凭半份记录
-      // 就说「已完成」。兼容边界：本批之前写入的旧记录没有 itemId/binCode（甚至没有 metadata），
-      // 一律按「无法核对」处理，落到人工核对分支，绝不当成功。
-      const meta = record.metadata ?? {}
-      const taskId = Number(meta.taskId)
-      const itemId = Number(meta.itemId)
-      const binCode = typeof meta.binCode === 'string' ? meta.binCode.trim() : ''
-      if (!Number.isInteger(taskId) || taskId <= 0) return { effective: false }
-      if (!Number.isInteger(itemId) || itemId <= 0) return { effective: false }
-      if (!binCode) return { effective: false }
-      const latest = await getTaskByIdApi(taskId, { skipGlobalError: true })
-      if (taskReachedStatus(latest, WT_STATUS.CHECKING)) {
-        return {
-          effective: true,
-          data: { allSorted: true },
-          message: stateConfirmedMessage(`任务 ${latest.taskNo} 分拣`, latest.statusName),
-        }
-      }
-      return { effective: false }
-    },
   })
 
   const { data: bins, isLoading, isError, refetch } = useQuery({
@@ -143,7 +132,7 @@ export default function PdaSortPage() {
     staleTime: 0,
     refetchOnMount: 'always',
     refetchOnWindowFocus: 'always',
-    refetchInterval: 15_000,
+    refetchInterval: sortAction.networkStatus === 'online' ? 15_000 : false,
   })
 
   async function handleProductScan(raw: string): Promise<PdaScanOutcome> {
@@ -223,6 +212,7 @@ export default function PdaSortPage() {
         barcode: hint.scannedCode ?? null,
         binCode: hint.binCode,
         qty: hint.qty,
+        requestBody: { taskId: hint.taskId, items },
       }
       const submitted = await sortAction.run((requestKey, config) => {
         submittedSort.current = { requestKey, metadata, generation }
@@ -292,6 +282,7 @@ export default function PdaSortPage() {
               if (status.status === 'failed') err(formatPdaErrorMessage(status.message, '分拣失败，请刷新任务后重试'))
             })
           }}
+          onRetry={sortAction.canRetry ? () => { void sortAction.retryPending() } : undefined}
           onClear={() => sortAction.clearPending()}
           onDismissError={() => sortAction.clearError()}
         />

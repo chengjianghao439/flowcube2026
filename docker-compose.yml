@@ -63,6 +63,8 @@ services:
         condition: service_healthy
     environment:
       NODE_ENV: production
+      # 在 1024m 容器限额内将 V8 老生代上限约束在 640MiB，为 Skia(@napi-rs/canvas) 离堆缓冲与导入子进程留出余量
+      NODE_OPTIONS: ${NODE_OPTIONS:---max-old-space-size=640}
       # 【时区固化 2026-08-27】业务时间唯一权威时区 = 北京时间。
       # Dockerfile.backend 已设 ENV TZ，这里显式再声明一眼可读；mysql 容器同名，
       # 使 NOW()/CURRENT_TIMESTAMP 默认值也与 +08:00 连接池读写一致。

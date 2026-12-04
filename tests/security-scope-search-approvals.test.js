@@ -57,11 +57,12 @@ test('sale, refund and credit search respect full linked order warehouse scope; 
     assert.match(empty.calls[0].sql, /1=0/)
   }
 })
-function approvals({ applicant = 9, viewAll = false, present = true } = {}) {
+function approvals({ applicant = 9, viewAll = false, present = true, assignedApprover = false } = {}) {
   const calls = [], conn = { beginTransaction: async () => {}, commit: async () => {}, rollback: async () => {}, release() {}, query: async (sql, params) => {
     calls.push({ sql, params })
     if (sql.includes('sys_role_permissions')) return [[params[1] !== P.FINANCE_EXPENSE_VIEW_ALL || viewAll ? { ok: 1 } : undefined].filter(Boolean)]
     if (sql.includes('expense_claims')) return [present ? [{ applicant_id: applicant }] : []]
+    if (sql.includes('approval_instance_task_approvers')) return [assignedApprover ? [{ ok: 1 }] : []]
     throw new Error(`Unexpected SQL ${sql}`)
   } }, pool = { getConnection: async () => conn }
   const saleScope = load('backend/src/utils/saleDocumentScope.js', { './warehouseScope': { assertInScope: () => { throw new Error('expense approval must not read sale scope') } } })
@@ -75,8 +76,8 @@ test('approval lookup denies another applicant before reading approval contents'
   await assert.rejects(() => h.svc.getBizApproval({ bizType: 'expense_claim', bizId: 1, user: { roleId: 2, userId: 8 } }), e => e.statusCode === 403)
   assert.ok(!h.calls.includes('approval'))
 })
-test('own expense, view-all expense and superadmin can read expense approval', async () => {
-  for (const [config, user] of [[{ applicant: 8 }, { roleId: 2, userId: 8 }], [{ viewAll: true }, { roleId: 2, userId: 8 }], [{}, { roleId: 1, userId: 1 }]]) {
+test('own expense, view-all expense, assigned approver and superadmin can read expense approval', async () => {
+  for (const [config, user] of [[{ applicant: 8 }, { roleId: 2, userId: 8 }], [{ viewAll: true }, { roleId: 2, userId: 8 }], [{ assignedApprover: true }, { roleId: 2, userId: 8 }], [{}, { roleId: 1, userId: 1 }]]) {
     const h = approvals(config)
     await h.svc.getBizApproval({ bizType: 'expense_claim', bizId: 1, user })
     assert.ok(h.calls.includes('approval'))

@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, ipcMain, dialog, safeStorage, screen, nativeTheme } = require('electron')
+const { app, BrowserWindow, Menu, ipcMain, dialog, safeStorage, screen, nativeTheme, powerMonitor } = require('electron')
 const os = require('os')
 const path = require('path')
 const fs = require('fs')
@@ -17,7 +17,14 @@ const { validatePrintBudget, printBoundedBatch } = require('./lib/printBudget')
 const { createPrintClientIdentity } = require('./lib/printClientIdentity')
 let printClientIdentity
 function getPrintClientIdentity() {
-  if (!printClientIdentity) printClientIdentity = createPrintClientIdentity({ userDataPath: app.getPath('userData'), safeStorage, hostname: os.hostname() })
+  if (!printClientIdentity) {
+    printClientIdentity = createPrintClientIdentity({
+      userDataPath: app.getPath('userData'),
+      safeStorage,
+      hostname: os.hostname(),
+      requireHttps: Boolean(app.isPackaged),
+    })
+  }
   return printClientIdentity
 }
 const { createRendererGuard } = require('./lib/rendererSecurity')
@@ -98,6 +105,12 @@ const closeAllowed = new WeakSet()
 const workAreaInsetsByWindow = new WeakMap()
 const minSizeByWindow = new WeakMap()
 let mainWindow = null
+
+function allowAllWindowsClose() {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (win && !win.isDestroyed()) closeAllowed.add(win)
+  }
+}
 
 function focusExistingWindow() {
   const win = mainWindow && !mainWindow.isDestroyed()
@@ -230,22 +243,35 @@ onRenderer('flowcube:close-accept', (event) => {
   win.close()
 })
 
+const ALLOWED_MESSAGE_BOX_TYPES = new Set(['none', 'info', 'error', 'question', 'warning'])
+
 /** 渲染进程请求系统原生提示框（离开确认、confirmAction 等） */
 handleRenderer('flowcube:show-message-box', async (event, payload) => {
   const win = BrowserWindow.fromWebContents(event.sender)
   const parent = win && !win.isDestroyed() ? win : null
   const p = payload && typeof payload === 'object' ? payload : {}
+  const rawButtons = Array.isArray(p.buttons)
+    ? p.buttons
+      .filter((item) => typeof item === 'string' && item.trim())
+      .slice(0, 6)
+      .map((item) => item.slice(0, 64))
+    : []
+  const buttons = rawButtons.length ? rawButtons : ['确定']
+  const clampButtonIndex = (value, fallback) => {
+    if (!Number.isInteger(value) || value < 0 || value >= buttons.length) return fallback
+    return value
+  }
+  const type = typeof p.type === 'string' && ALLOWED_MESSAGE_BOX_TYPES.has(p.type) ? p.type : 'none'
   const options = {
-    type: p.type || 'none',
-    title: typeof p.title === 'string' ? p.title : '',
-    message: typeof p.message === 'string' ? p.message : '',
-    buttons:
-      Array.isArray(p.buttons) && p.buttons.length ? p.buttons : ['确定'],
-    defaultId: typeof p.defaultId === 'number' ? p.defaultId : 0,
+    type,
+    title: typeof p.title === 'string' ? p.title.slice(0, 200) : '',
+    message: typeof p.message === 'string' ? p.message.slice(0, 2000) : '',
+    buttons,
+    defaultId: clampButtonIndex(p.defaultId, 0),
     noLink: p.noLink !== false,
   }
-  if (typeof p.detail === 'string' && p.detail) options.detail = p.detail
-  if (typeof p.cancelId === 'number') options.cancelId = p.cancelId
+  if (typeof p.detail === 'string' && p.detail) options.detail = p.detail.slice(0, 4000)
+  if (typeof p.cancelId === 'number') options.cancelId = clampButtonIndex(p.cancelId, buttons.length - 1)
   return dialog.showMessageBox(parent, options)
 })
 
@@ -561,7 +587,7 @@ function createWindow() {
         message: '确定要退出极序 Flow吗？',
         noLink: true,
       })
-      if (response !== 0) return
+      if (response !== 0 || win.isDestroyed()) return
       try {
         await win.webContents.executeJavaScript(
           `window.dispatchEvent(new CustomEvent('flowcube-quit-confirmed'))`,
@@ -570,6 +596,7 @@ function createWindow() {
       } catch {
         /* 页面未就绪等 */
       }
+      if (win.isDestroyed()) return
       closeAllowed.add(win)
       win.close()
     })()
@@ -625,6 +652,34 @@ function createWindow() {
   ))
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   win.webContents.on('will-attach-webview', event => event.preventDefault())
+  let recoverAttempts = 0
+  win.webContents.on('render-process-gone', (_event, details) => {
+    log.error('[FlowCube] 渲染进程异常退出:', details)
+    if (win.isDestroyed() || details?.reason === 'clean-exit') return
+    if (recoverAttempts < 2) {
+      recoverAttempts += 1
+      win.loadURL(url).catch((err) => log.error('[FlowCube] 渲染进程恢复重载失败:', err))
+    } else {
+      dialog.showMessageBox(win, {
+        type: 'error',
+        title: '界面异常',
+        message: '极序 Flow 界面多次异常退出，请关闭后重新启动应用。',
+        buttons: ['确定'],
+        noLink: true,
+      }).catch(() => {})
+    }
+  })
+  win.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (!isMainFrame || errorCode === -3 || win.isDestroyed()) return
+    log.error('[FlowCube] 主界面加载失败:', { errorCode, errorDescription, validatedURL })
+    if (recoverAttempts < 2) {
+      recoverAttempts += 1
+      setTimeout(() => {
+        if (!win.isDestroyed()) win.loadURL(url).catch(() => {})
+      }, 800)
+    }
+  })
+  win.webContents.on('did-finish-load', () => { recoverAttempts = 0 })
   win.loadURL(url).catch((err) => {
     log.error('[FlowCube] 无法加载界面文件:', indexHtml, err)
   })
@@ -642,6 +697,16 @@ app.on('certificate-error', (_event, _webContents, _url, _error, _certificate, c
   callback(false)
 })
 
+app.on('before-quit', () => {
+  allowAllWindowsClose()
+})
+
+if (powerMonitor && typeof powerMonitor.on === 'function') {
+  powerMonitor.on('shutdown', () => {
+    allowAllWindowsClose()
+  })
+}
+
 const gotTheLock = app.requestSingleInstanceLock()
 
 if (!gotTheLock) {
@@ -651,8 +716,10 @@ if (!gotTheLock) {
     focusExistingWindow()
   })
   app.whenReady().then(() => {
-    // 去掉默认「文件 / 编辑 / 视图…」等系统菜单栏（Windows/Linux）；界面以 Web 为准
-    Menu.setApplicationMenu(null)
+    // 去掉默认「文件 / 编辑 / 视图…」等系统菜单栏（仅 Windows/Linux，macOS 保留原生编辑快捷键菜单）
+    if (process.platform !== 'darwin' && typeof Menu.setApplicationMenu === 'function') {
+      Menu.setApplicationMenu(null)
+    }
 
     applyDesktopThemePreference(loadThemePreference(), { persist: false })
     if (nativeTheme && typeof nativeTheme.on === 'function') {

@@ -273,6 +273,9 @@ async function reviewFeedback(feedbackId, { action, lessonContent, triggerKeywor
     await conn.beginTransaction()
     const [[fb]] = await conn.query('SELECT * FROM ai_conversation_feedback WHERE id = ? FOR UPDATE', [feedbackId])
     if (!fb) throw new AppError('反馈记录不存在', 404)
+    if (fb.status !== 'pending') {
+      throw new AppError('该反馈已审核处理，请勿重复操作', 409, 'FEEDBACK_ALREADY_REVIEWED')
+    }
 
     let createdRuleId = null
     if (action === 'adopt_global') {

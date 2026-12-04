@@ -236,11 +236,18 @@ test('正常日报一行，异常日报先写备份问题，不能宣称收到�
 })
 
 test('scheduler保留会话family清理与漂移，注册作业异常而非经营预警worker', async () => {
-  const names = [], ticks = [], sqls = []
+  const names = [], ticks = [], delayedStarts = [], sqls = []
   let familyCleanups = 0
   const noop = () => {}
   const modules = {
-    './utils/runtimeLifecycle': { lifecycle: createRuntimeLifecycle({ setIntervalFn: tick => { ticks.push(tick); return { unref: noop } }, clearIntervalFn: noop }) },
+    './utils/runtimeLifecycle': {
+      lifecycle: createRuntimeLifecycle({
+        setIntervalFn: tick => { ticks.push(tick); return { unref: noop } },
+        clearIntervalFn: noop,
+        setTimeoutFn: fn => { delayedStarts.push(fn); return { unref: noop } },
+        clearTimeoutFn: noop,
+      }),
+    },
     './config/db': { pool: { query: async sql => { sqls.push(sql); return [[]] } } },
     './modules/auth/sessionFamilies': { cleanupSessionFamilies: async () => { familyCleanups++ } },
     './utils/logger': { info: noop, warn: noop, error: noop },
@@ -256,7 +263,10 @@ test('scheduler保留会话family清理与漂移，注册作业异常而非经�
   }
   vm.runInNewContext(fs.readFileSync(path.join(root, 'backend/src/scheduler.js'), 'utf8'), context)
   context.module.exports.startScheduler()
-  for (const tick of ticks) await tick()
+  const immediateTicks = [...ticks]
+  for (const tick of immediateTicks) await tick()
+  for (const start of delayedStarts) start()
+  await new Promise(resolve => setImmediate(resolve))
   assert.ok(names.includes('scheduler:operation-alert'))
   assert.ok(names.includes('scheduler:stock-drift-check'))
   assert.ok(!names.includes('scheduler:dingtalk-alert'))
@@ -266,9 +276,16 @@ test('scheduler保留会话family清理与漂移，注册作业异常而非经�
 
 // Only the real PDA cleanup closure runs; every module, timer and SQL boundary is local.
 async function pdaCleanupSql() {
-  const ticks = [], sqls = [], noop = () => {}
+  const ticks = [], delayedStarts = [], sqls = [], noop = () => {}
   const modules = {
-    './utils/runtimeLifecycle': { lifecycle: createRuntimeLifecycle({ setIntervalFn: tick => { ticks.push(tick); return { unref: noop } }, clearIntervalFn: noop }) },
+    './utils/runtimeLifecycle': {
+      lifecycle: createRuntimeLifecycle({
+        setIntervalFn: tick => { ticks.push(tick); return { unref: noop } },
+        clearIntervalFn: noop,
+        setTimeoutFn: fn => { delayedStarts.push(fn); return { unref: noop } },
+        clearTimeoutFn: noop,
+      }),
+    },
     './config/db': { pool: { query: async sql => { sqls.push(sql); return [[]] } } },
     './utils/logger': { info: noop, warn: noop, error: noop },
     './utils/requestContext': { runWithRequestContext: async ({ requestId }, fn) => {
@@ -281,7 +298,10 @@ async function pdaCleanupSql() {
   }
   vm.runInNewContext(fs.readFileSync(path.join(root, 'backend/src/scheduler.js'), 'utf8'), context)
   context.module.exports.startScheduler()
-  for (const tick of ticks) await tick()
+  const immediateTicks = [...ticks]
+  for (const tick of immediateTicks) await tick()
+  for (const start of delayedStarts) start()
+  await new Promise(resolve => setImmediate(resolve))
   assert.equal(sqls.length, 1)
   return sqls[0]
 }

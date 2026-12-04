@@ -2,12 +2,13 @@ import { qty as formatQty } from '@/lib/format'
 import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
 /**
  * PDA 出库确认  /pda/ship
- * 扫物流码或箱码 → 查询任务 → 确认本任务出库
+ * 逐箱扫描物流码或箱码 → 核对每一箱所装商品与数量 → 全部箱核对完成后确认本任务出库
  */
 import { useState, useCallback, useEffect } from 'react'
 import { Truck, CircleCheck, Package, Ban } from 'lucide-react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useMutation, useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
+import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { parseBarcode } from '@/utils/barcode'
 import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
@@ -70,10 +71,17 @@ export default function PdaShipPage() {
   const [loading, setLoading] = useState(false)
   const [doneTaskId, setDoneTaskId] = useState<number | null>(null)
   const [pendingShipTask, setPendingShipTask] = useState<{ id: number; taskNo: string; partyName?: string | null; warehouseName?: string | null; totalRequired: number } | null>(null)
-  const [pendingScanKey, setPendingScanKey] = useState<string | null>(null)
-  const [scanResolution, setScanResolution] = useState<{ requestKey: string; outcome: 'accepted' | 'rejected' } | null>(null)
+  const [verifiedBarcodes, setVerifiedBarcodes] = useState<string[]>([])
+  const [lastScannedBarcode, setLastScannedBarcode] = useState<string | null>(null)
 
-  // 支持 /pda/ship/:id 路由深链：加载对应任务首个有效包裹展示核对，扫码或点确认出库
+  const resetActiveTask = useCallback(() => {
+    setInfo(null)
+    setDoneTaskId(null)
+    setVerifiedBarcodes([])
+    setLastScannedBarcode(null)
+  }, [])
+
+  // 支持 /pda/ship/:id 路由深链：加载对应任务包裹明细，仍须逐箱扫码核对后才能确认出库
   useEffect(() => {
     if (!routeTaskId) return
     let cancelled = false
@@ -84,7 +92,11 @@ export default function PdaShipPage() {
         const activePkg = pkgs.find(p => p.status !== 3) ?? pkgs[0]
         if (!activePkg?.barcode) return
         const shipInfo = await getPackageByBarcodeApi(activePkg.barcode)
-        if (!cancelled && shipInfo) setInfo(shipInfo)
+        if (!cancelled && shipInfo) {
+          setInfo(shipInfo)
+          setVerifiedBarcodes([])
+          setLastScannedBarcode(null)
+        }
       })
       .catch(() => { /* 无包裹（如退货出库）时保留默认列表与扫码入口 */ })
       .finally(() => { if (!cancelled) setLoading(false) })
@@ -96,6 +108,7 @@ export default function PdaShipPage() {
   //
   // 分页：后端按 page/pageSize 返回，逐页翻。不能用「一次多拉一点」——排队量没有上界，
   // 抬上限只是把看不见的那张往后挪。已加载的页累积在前，任意排队长都能翻到底并出库。
+  const isOnline = useNetworkStatus() === 'online'
   const returnOutQuery = useInfiniteQuery({
     queryKey: ['return-out-pending'],
     queryFn: ({ pageParam }) => getReturnOutPendingApi({ page: pageParam, pageSize: RETURN_OUT_PAGE_SIZE }),
@@ -104,7 +117,7 @@ export default function PdaShipPage() {
       const loaded = allPages.reduce((n, p) => n + p.list.length, 0)
       return loaded < (allPages[0]?.total ?? 0) ? allPages.length + 1 : undefined
     },
-    refetchInterval: 15000,
+    refetchInterval: isOnline ? 15_000 : false,
   })
   const returnOutTasks = returnOutQuery.data?.pages.flatMap(p => p.list) ?? []
   const returnOutTotal = returnOutQuery.data?.pages[0]?.total ?? 0
@@ -112,14 +125,8 @@ export default function PdaShipPage() {
     action: `warehouse.ship.confirm`,
     requestAction: 'warehouse.ship',
     label: '出库确认',
-    onConfirmed: async (data, meta) => {
+    onConfirmed: async (data) => {
       setDoneTaskId(data?.taskId ?? null)
-      if (meta?.requestKey) {
-        setScanResolution({ requestKey: meta.requestKey, outcome: 'accepted' })
-      } else if (pendingScanKey) {
-        setScanResolution({ requestKey: pendingScanKey, outcome: 'accepted' })
-      }
-      setPendingScanKey(null)
       ok('出库成功！')
       await qc.invalidateQueries({ queryKey: ['return-out-pending'] })
     },
@@ -149,14 +156,14 @@ export default function PdaShipPage() {
         setDoneTaskId(null)
       }
       if (result.kind === 'pending') {
-        warn('网络中断，出库结果待确认。请先确认结果，避免重复扫码出库。')
+        warn('网络中断，出库结果待确认。请先确认结果，避免重复确认出库。')
       }
     },
     onError: (e: unknown) =>
       err(formatPdaErrorMessage((e as { message?: string })?.message, '出库失败，请确认任务状态或联系管理员')),
   })
 
-  // 扫码后自动查询；可出库即自动出库
+  // 逐箱扫码核对：绝不扫一箱就自动整单出库，必须逐箱核对每箱所装商品与数量，全部有效箱核对完毕后由操作员点确认出库
   const handleScan = useCallback(async (raw: string): Promise<PdaScanOutcome> => {
     setDoneTaskId(null)
     const parsed = parseBarcode(raw)
@@ -166,33 +173,67 @@ export default function PdaShipPage() {
         : `这是${parsed.label}，请扫描物流条码或箱码（L…/BOX…）`)
       return 'rejected'
     }
-    setPendingScanKey(null)
-    setScanResolution(null)
+    const normalizedCode = raw.trim().toUpperCase()
     setLoading(true)
     try {
       const res  = await getPackageByBarcodeApi(raw)
       const data = res!
       if (warehouseStatus(data) === WT_STATUS.SHIPPED)   { err('该任务已完成出库'); return 'rejected' }
       if (warehouseStatus(data) === WT_STATUS.CANCELLED) { err('该任务已取消'); return 'rejected' }
+
+      // 若当前已有正在逐箱核对的任务且已扫过箱子，禁止扫入其他任务的箱码造成混单漏核
+      if (info && info.warehouseTaskId !== data.warehouseTaskId && verifiedBarcodes.length > 0) {
+        err(`该箱属于任务 ${data.taskNo}，与当前正在核对的任务 ${info.taskNo} 不一致，请继续扫描当前任务箱码或点击「切换」`)
+        return 'rejected'
+      }
+
+      const isSameTask = info?.warehouseTaskId === data.warehouseTaskId
       setInfo(data)
       if (!canShip(data)) {
+        setVerifiedBarcodes([])
+        setLastScannedBarcode(null)
         err(shipBlockedMessage(data))
         return 'rejected'
       }
-      // mutation接管写失败反馈；读取成功不等于出库成功。
-      try {
-        const result = await shipMut.mutateAsync({ taskId: data.warehouseTaskId })
-        if (result.kind === 'pending') {
-          setPendingScanKey(result.requestKey)
-          return { kind: 'pending', requestKey: result.requestKey }
-        }
+
+      const activeBoxes = data.packages.filter(pkg => pkg.status !== 3)
+      const matched = data.packages.find(
+        pkg => pkg.barcode.toUpperCase() === normalizedCode || pkg.barcode === data.barcode,
+      )
+      if (matched && matched.status === 3) {
+        err(`箱 ${matched.barcode} 已作废，请核对有效箱码`)
+        return 'rejected'
+      }
+
+      const priorVerified = isSameTask ? verifiedBarcodes : []
+      const matchedCode = matched?.barcode ?? data.barcode ?? null
+      const alreadyVerified = Boolean(matchedCode && priorVerified.includes(matchedCode))
+      const nextVerified = matchedCode && !alreadyVerified
+        ? [...priorVerified, matchedCode]
+        : priorVerified
+
+      setVerifiedBarcodes(nextVerified)
+      setLastScannedBarcode(matchedCode)
+
+      if (activeBoxes.length === 0) {
+        ok('已加载任务，请核对无误后点击「确认本任务出库」')
         return 'accepted'
-      } catch { return 'rejected' }
+      }
+
+      const verifiedActiveCount = activeBoxes.filter(pkg => nextVerified.includes(pkg.barcode)).length
+      if (alreadyVerified) {
+        warn(`箱 ${matchedCode} 已核对（${verifiedActiveCount}/${activeBoxes.length} 箱），请扫描其余待核对箱码`)
+      } else if (verifiedActiveCount >= activeBoxes.length) {
+        ok(`全部 ${activeBoxes.length} 箱已核对完成，核对箱内商品无误后请点击「确认本任务出库」`)
+      } else {
+        ok(`已核对 ${matchedCode}（${verifiedActiveCount}/${activeBoxes.length} 箱），请核对本箱商品并继续扫描下一箱`)
+      }
+      return 'accepted'
     } catch (e: unknown) {
-      err(formatPdaActionError(e, '出库失败，请确认任务状态或联系管理员'))
+      err(formatPdaActionError(e, '查询箱码失败，请确认条码或联系管理员'))
       return 'rejected'
     } finally { setLoading(false) }
-  }, [err, shipMut])
+  }, [err, info, ok, verifiedBarcodes, warn])
 
   const recoveryNotice = (
     <PdaCriticalActionNotice
@@ -207,13 +248,11 @@ export default function PdaShipPage() {
           if (!status) return
           if (status.status === 'pending') warn(formatPdaErrorMessage(status.message, '系统还未确认结果，请稍后再查'))
           if (status.status === 'state_unconfirmed') warn(formatPdaErrorMessage(status.message, '任务状态还未确认，请稍后再查'))
-          if (status.status === 'not_found') warn(formatPdaErrorMessage(status.message, '未找到上次出库记录；请先刷新任务状态再决定是否重扫'))
+          if (status.status === 'not_found') warn(formatPdaErrorMessage(status.message, '未找到上次出库记录；请先刷新任务状态再决定是否重试'))
           if (status.status === 'failed') err(formatPdaErrorMessage(status.message, '出库失败，请确认任务状态或联系管理员'))
         })
       }}
       onClear={() => {
-        if (pendingScanKey) setScanResolution({ requestKey: pendingScanKey, outcome: 'rejected' })
-        setPendingScanKey(null)
         shipAction.clearPending()
       }}
       onDismissError={() => shipAction.clearError()}
@@ -228,29 +267,29 @@ export default function PdaShipPage() {
       <p className="text-muted-foreground mt-2 mb-1">仓库任务 <span className="font-mono font-semibold text-foreground">{info.taskNo}</span></p>
       <p className="text-muted-foreground mb-8">本批已发往 {info.customerName}，整单进度请查看销售单。</p>
       <div className="flex gap-3 w-full max-w-xs">
-        <Button size="lg" variant="outline" className="px-3 flex-1" onClick={() => { setInfo(null); setDoneTaskId(null) }}>继续出库</Button>
+        <Button size="lg" variant="outline" className="px-3 flex-1" onClick={resetActiveTask}>继续出库</Button>
         <Button size="lg" className="px-3 flex-1" onClick={() => navigate('/pda')}>返回工作台</Button>
       </div>
     </div>
   )
 
-  const mergedItems = (() => {
-    if (!info) return []
-    const map: Record<string, { productCode: string; productName: string; unit: string; qty: number }> = {}
-    info.packages.forEach(pkg => pkg.items.forEach(item => {
-      if (map[item.productCode]) map[item.productCode].qty += item.qty
-      else map[item.productCode] = { ...item }
-    }))
-    return Object.values(map)
-  })()
-
-  const totalQty   = mergedItems.reduce((s, i) => s + i.qty, 0)
-  const totalBoxes = info?.packages.length ?? 0
+  const activePackages = info ? info.packages.filter(pkg => pkg.status !== 3) : []
+  const verifiedSet = new Set(verifiedBarcodes)
+  const verifiedCount = activePackages.filter(pkg => verifiedSet.has(pkg.barcode)).length
+  const totalBoxes = activePackages.length
+  const totalQty = activePackages.reduce(
+    (sum, pkg) => sum + pkg.items.reduce((s, item) => s + item.qty, 0),
+    0,
+  )
   const currentWarehouseStatusName = info ? warehouseStatusName(info) : null
   const currentWarehouseStatusTone = info
     ? WT_STATUS_TONE[String(warehouseStatus(info)) as keyof typeof WT_STATUS_TONE] ?? 'draft'
     : 'draft'
   const currentCanShip = info ? canShip(info) : false
+  const allBoxesVerified = currentCanShip && (totalBoxes === 0 || verifiedCount >= totalBoxes)
+  const lastScannedPkg = lastScannedBarcode
+    ? info?.packages.find(pkg => pkg.barcode === lastScannedBarcode) ?? null
+    : null
   // BODY_SPLIT
   return (
     <div className="flex min-h-screen flex-col bg-background">
@@ -346,47 +385,108 @@ export default function PdaShipPage() {
                 </div>
               </PdaSection>
 
-              {/* 商品明细 */}
-              <div className="rounded-2xl bg-card border border-border p-4">
-                <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-3">装箱商品（{mergedItems.length} 种）</p>
-                {mergedItems.length === 0
-                  ? <p className="text-sm text-muted-foreground text-center py-4">暂无商品明细</p>
-                  : mergedItems.map(item => (
-                      <div key={item.productCode} className="flex items-center justify-between py-2 border-b border-border/50 last:border-0">
-                        <div className="min-w-0">
-                          <PdaProductIdentity code={item.productCode} name={item.productName} view="detail" />
+              {/* 逐箱核对进度与当前箱内容 */}
+              {currentCanShip && totalBoxes > 0 && (
+                <div className={`rounded-2xl border p-4 ${allBoxesVerified ? 'border-success/40 bg-success/5' : 'border-primary/30 bg-primary/5'}`}>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-semibold text-foreground">逐箱核对进度</span>
+                    <SoftStatusLabel
+                      label={allBoxesVerified ? `全部 ${totalBoxes} 箱已核对` : `已核对 ${verifiedCount} / ${totalBoxes} 箱`}
+                      tone={allBoxesVerified ? 'success' : 'active'}
+                    />
+                  </div>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    {allBoxesVerified
+                      ? '本任务全部有效箱已扫描核对完毕，请核对下方各箱所装商品后点击确认出库。'
+                      : `还剩 ${totalBoxes - verifiedCount} 箱待扫码核对，必须逐箱核对每一箱所装商品后才能出库。`}
+                  </p>
+                  {lastScannedPkg && (
+                    <div className="mt-3 rounded-xl border border-primary/30 bg-card p-3">
+                      <div className="flex items-center justify-between gap-2 mb-2">
+                        <span className="font-mono text-xs font-semibold text-primary">刚刚核对：{lastScannedPkg.barcode}</span>
+                        <span className="text-xs text-muted-foreground">共 {formatQty(lastScannedPkg.items.reduce((s, i) => s + i.qty, 0))} 件</span>
+                      </div>
+                      {lastScannedPkg.items.length === 0 ? (
+                        <p className="text-xs text-muted-foreground">该箱暂无装箱商品明细</p>
+                      ) : (
+                        <div className="space-y-1.5">
+                          {lastScannedPkg.items.map(item => (
+                            <div key={`${lastScannedPkg.id}-cur-${item.id}-${item.labelBarcode ?? ''}`} className="flex items-center justify-between text-xs border-b border-border/40 pb-1.5 last:border-0 last:pb-0">
+                              <div className="min-w-0">
+                                <PdaProductIdentity code={item.productCode} name={item.productName} view="detail" />
+                                {item.labelBarcode && <p className="font-mono text-[11px] text-muted-foreground">标签：{item.labelBarcode}</p>}
+                              </div>
+                              <span className="font-bold tabular-nums text-primary shrink-0 ml-2">{formatQty(item.qty)}{item.unit}</span>
+                            </div>
+                          ))}
                         </div>
-                        <p className="font-bold text-primary shrink-0 ml-3 tabular-nums">{formatQty(item.qty)}<span className="text-xs font-normal text-muted-foreground ml-0.5">{item.unit}</span></p>
-                      </div>
-                    ))
-                }
-              </div>
-
-              {/* 箱子列表 */}
-              <div className="rounded-2xl bg-card border border-border p-4">
-                <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-3">物流条码列表（{totalBoxes} 箱）</p>
-                <div className="space-y-1.5">
-                  {info.packages.map(pkg => (
-                    <div key={pkg.id} className={`flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2 ${
-                      pkg.barcode === info.barcode ? 'bg-primary/10 border border-primary/30' : 'bg-muted/30'
-                    }`}>
-                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                        <span className="flex shrink-0 items-center gap-1">
-                          {warehouseStatus(info) === WT_STATUS.SHIPPED
-                            ? <><CircleCheck className="h-4 w-4 text-success-ink" /><SoftStatusLabel label="已出库" tone="success" /></>
-                            : pkg.status === 2
-                              ? <><CircleCheck className="h-4 w-4 text-primary" /><SoftStatusLabel label="已打包" tone="active" /></>
-                              : pkg.status === 3
-                                ? <><Ban className="h-4 w-4 text-muted-foreground" /><SoftStatusLabel label="已作废" tone="draft" /></>
-                                : <><Package className="h-4 w-4 text-muted-foreground" /><SoftStatusLabel label="打包中" tone="draft" /></>}
-                        </span>
-                        <p className="min-w-0 font-mono text-sm font-semibold text-foreground [overflow-wrap:anywhere]">{pkg.barcode}</p>
-                        {pkg.barcode === info.barcode && <SoftStatusLabel label="当前" tone="active" />}
-                      </div>
-                      <p className="shrink-0 text-xs text-muted-foreground tabular-nums">{formatQty(pkg.items.reduce((s, i) => s + i.qty, 0))} 件</p>
+                      )}
                     </div>
-                  ))}
+                  )}
                 </div>
+              )}
+
+              {/* 逐箱清单：展示每一箱的状态与箱内商品明细 */}
+              <div className="rounded-2xl bg-card border border-border p-4">
+                <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-3">
+                  逐箱核对清单（已核对 {verifiedCount} / {totalBoxes} 箱）
+                </p>
+                {info.packages.length === 0 ? (
+                  <p className="text-sm text-muted-foreground text-center py-4">暂无装箱明细</p>
+                ) : (
+                  <div className="space-y-3">
+                    {info.packages.map(pkg => {
+                      const isVoided = pkg.status === 3
+                      const isVerified = !isVoided && verifiedSet.has(pkg.barcode)
+                      const isCurrent = pkg.barcode === lastScannedBarcode
+                      const boxQty = pkg.items.reduce((s, i) => s + i.qty, 0)
+                      return (
+                        <div
+                          key={pkg.id}
+                          className={`rounded-xl border p-3 ${
+                            isCurrent
+                              ? 'border-primary/50 bg-primary/5'
+                              : isVerified
+                                ? 'border-success/40 bg-success/5'
+                                : 'border-border bg-muted/15'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              {isVoided ? (
+                                <><Ban className="h-4 w-4 shrink-0 text-muted-foreground" /><SoftStatusLabel label="已作废" tone="draft" /></>
+                              ) : isVerified ? (
+                                <><CircleCheck className="h-4 w-4 shrink-0 text-success-ink" /><SoftStatusLabel label="已核对" tone="success" /></>
+                              ) : pkg.status === 2 ? (
+                                <><Package className="h-4 w-4 shrink-0 text-muted-foreground" /><SoftStatusLabel label="待扫描" tone="draft" /></>
+                              ) : (
+                                <><Package className="h-4 w-4 shrink-0 text-muted-foreground" /><SoftStatusLabel label="打包中" tone="draft" /></>
+                              )}
+                              <p className="font-mono text-sm font-semibold text-foreground break-all">{pkg.barcode}</p>
+                              {isCurrent && <SoftStatusLabel label="当前" tone="active" />}
+                            </div>
+                            <p className="text-xs font-medium text-muted-foreground shrink-0">{formatQty(boxQty)} 件</p>
+                          </div>
+                          <div className="mt-2 pt-2 border-t border-border/50 space-y-1.5">
+                            {pkg.items.length === 0 ? (
+                              <p className="text-xs text-muted-foreground">暂无商品明细</p>
+                            ) : pkg.items.map(item => (
+                              <div key={`${pkg.id}-${item.id}-${item.labelBarcode ?? ''}`} className="flex items-center justify-between text-xs">
+                                <div className="min-w-0">
+                                  <PdaProductIdentity code={item.productCode} name={item.productName} view="detail" />
+                                  {item.labelBarcode && <p className="font-mono text-[11px] text-muted-foreground">标签：{item.labelBarcode}</p>}
+                                </div>
+                                <span className="font-semibold text-foreground shrink-0 ml-2">
+                                  {formatQty(item.qty)}<span className="text-muted-foreground ml-0.5">{item.unit}</span>
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
               </div>
             </>
           )}
@@ -396,14 +496,16 @@ export default function PdaShipPage() {
       <PdaBottomBar>
         {info ? (
           <div className="flex items-center justify-between gap-2 px-0.5 text-xs">
-            <span className="min-w-0 break-words text-muted-foreground">{info.taskNo} · {info.customerName} · <b className="text-foreground tabular-nums">{totalBoxes} 箱</b></span>
+            <span className="min-w-0 break-words text-muted-foreground">
+              {info.taskNo} · {info.customerName} · <b className="text-foreground tabular-nums">{totalBoxes > 0 ? `${verifiedCount}/${totalBoxes} 箱` : '0 箱'}</b>
+            </span>
             <button
               type="button"
               className="min-h-11 shrink-0 rounded-md px-2 text-xs font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               disabled={shipMut.isPending || shipAction.submitBlocked}
-              onClick={() => { setInfo(null); setDoneTaskId(null) }}
+              onClick={resetActiveTask}
             >
-              切换任务
+              切换
             </button>
           </div>
         ) : null}
@@ -411,15 +513,21 @@ export default function PdaShipPage() {
           <Button
             size="pda"
             className="w-full"
-            disabled={loading || shipMut.isPending || shipAction.submitBlocked}
+            disabled={!allBoxesVerified || loading || shipMut.isPending || shipAction.submitBlocked}
             onClick={() => shipMut.mutate({ taskId: info.warehouseTaskId })}
           >
-            {shipMut.isPending ? '出库中…' : '确认本任务出库'}
+            {shipMut.isPending
+              ? '出库中…'
+              : !allBoxesVerified
+                ? `请先逐箱扫码核对（已核对 ${verifiedCount}/${totalBoxes} 箱）`
+                : totalBoxes > 0
+                  ? `全部 ${totalBoxes} 箱已核对 · 确认本任务出库`
+                  : '确认本任务出库'}
           </Button>
         ) : null}
-        <p className="text-xs text-muted-foreground">扫描有效条码将立即确认本任务出库</p>
-        <PdaScanner onScan={handleScan} placeholder="扫描物流码或箱码" busy={loading || shipMut.isPending} disabled={loading || shipMut.isPending || shipAction.submitBlocked}
-          resolution={scanResolution ?? (pendingScanKey && shipAction.phase === 'failed' ? { requestKey: pendingScanKey, outcome: 'rejected' } : null)} />
+        <p className="pb-1 text-xs text-muted-foreground">请逐箱扫描本任务全部物流码或箱码，核对每箱所装商品后再确认出库</p>
+        <PdaScanner onScan={handleScan} placeholder="扫描物流码或箱码" busy={loading || shipMut.isPending} disabled={loading || shipMut.isPending || shipAction.submitBlocked} />
+        {shipMut.isPending && <div className="flex items-center justify-center gap-2 py-1"><PdaLoading size={16} /><span className="text-xs text-muted-foreground">出库中…</span></div>}
       </PdaBottomBar>
 
       {pendingShipTask && (
