@@ -201,6 +201,7 @@ def main():
         result = subprocess.run([
             'curl', '--config', '-', '--silent', '--fail', '--location',
             '--proto', '=https', '--proto-redir', '=https', '--connect-timeout', '15',
+            '--speed-limit', '262144', '--speed-time', '15',
             '--max-time', '150', '--max-filesize', str(size + MAX_METADATA + 64 * 1024), '--output', str(archive),
         ], input='url = "' + signed_url + '"\n', universal_newlines=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=160)
         if result.returncode:

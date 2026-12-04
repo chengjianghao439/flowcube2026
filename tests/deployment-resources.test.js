@@ -152,6 +152,33 @@ test('服务器只读诊断 workflow 必须保持只读，且真的在采集现�
   }
 })
 
+test('生产磁盘与镜像盘点脚本 scripts/prod-disk-audit.sh 严格只读且使用单连接复用', () => {
+  const file = path.join(root, 'scripts/prod-disk-audit.sh')
+  assert.ok(fs.existsSync(file), '缺少 scripts/prod-disk-audit.sh')
+  const code = fs.readFileSync(file, 'utf8').split('\n').filter(line => !/^\s*#/.test(line)).join('\n')
+  assert.match(code, /ControlMaster=auto/)
+  assert.match(code, /ServerAliveInterval=30/)
+  assert.match(code, /docker images/)
+  assert.match(code, /df -Pm/)
+  assert.match(code, /vmstat/)
+  for (const forbidden of [/\bdocker\s+rmi\b/, /\bdocker\s+system\s+prune\b/, /\bdocker\s+image\s+prune\b/, /\brm\s+-rf?\b/, /\bdocker\s+compose\s+(?:stop|down|up|restart)\b/]) {
+    assert.doesNotMatch(code, forbidden, `只读盘点脚本不得包含写操作：${forbidden}`)
+  }
+})
+
+test('Caddy 模板与维护页为上游 502/503 提供友好维护响应，且绝不伪装成正常页面或 200', () => {
+  const caddy = fs.readFileSync(path.join(root, 'docker/Caddyfile'), 'utf8')
+  const html = fs.readFileSync(path.join(root, 'docker/maintenance.html'), 'utf8')
+  assert.match(caddy, /\(maintenance_fallback\)/)
+  assert.equal((caddy.match(/import maintenance_fallback/g) || []).length, 2, '域名与 IP 两个站点均须启用维护页兜底')
+  assert.match(caddy, /\{http\.error\.status_code\} in \[502, 503\]/)
+  assert.match(caddy, /SERVICE_MAINTENANCE[^\n]*503/)
+  assert.match(caddy, /@web not path \/api\/\* \/_ops\/\*/)
+  assert.match(caddy, /rewrite \* \/maintenance\.html/)
+  assert.doesNotMatch(html, /<title>极序 Flow<\/title>/, '维护页不得复用正常页精确标题，避免误导发布门禁')
+  assert.match(html, /系统正在升级维护/)
+})
+
 test('部署总超时穿透内层等待，停写清理必须在强杀前执行', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flowcube-nested-timeout-'))
   const log = path.join(dir, 'events'), pids = path.join(dir, 'pids')

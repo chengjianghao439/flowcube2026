@@ -1,9 +1,39 @@
 #!/usr/bin/env bash
 # 统一正式发布入口：
-# 1. 核对已合入 main 的提交，显式触发同 SHA 的网页和 PDA 发布
+# 1. 核对已合入 main 的提交，显式触发同 SHA 的网页和 PDA 发布（支持 --resume 续跑）
 # 2. 同 SHA 的检查、浏览器及 PDA 完成后 push desktop tag
 # 3. 等待桌面 tag 发布并核对线上三端版本
 set -euo pipefail
+
+RESUME_MODE=0
+RESUME_BROWSER_RUN_ID="${BROWSER_RELEASE_RUN_ID:-}"
+RESUME_PDA_RUN_ID="${PDA_RELEASE_RUN_ID:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --resume)
+      RESUME_MODE=1
+      ;;
+    --browser-run-id=*)
+      RESUME_BROWSER_RUN_ID="${1#*=}"
+      ;;
+    --browser-run-id)
+      shift
+      RESUME_BROWSER_RUN_ID="${1:-}"
+      ;;
+    --pda-run-id=*)
+      RESUME_PDA_RUN_ID="${1#*=}"
+      ;;
+    --pda-run-id)
+      shift
+      RESUME_PDA_RUN_ID="${1:-}"
+      ;;
+    *)
+      echo "❌ 未知参数：$1（支持：--resume --browser-run-id=<id> --pda-run-id=<id>）" >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -97,10 +127,20 @@ dispatch_release_workflow() {
   printf '%s\n' "$run_id"
 }
 
-BROWSER_RELEASE_RUN_ID="$(dispatch_release_workflow deploy-browser.yml)"
-echo "==> 网页部署已触发：$GITHUB_SHA / $BROWSER_RELEASE_RUN_ID"
-PDA_RELEASE_RUN_ID="$(dispatch_release_workflow build-pda-apk.yml --raw-field "inputs[browser_run_id]=$BROWSER_RELEASE_RUN_ID")"
-echo "==> PDA 发布已触发：$GITHUB_SHA / $PDA_RELEASE_RUN_ID"
+if [ "$RESUME_MODE" = "1" ]; then
+  if [[ ! "$RESUME_BROWSER_RUN_ID" =~ ^[1-9][0-9]*$ || ! "$RESUME_PDA_RUN_ID" =~ ^[1-9][0-9]*$ || "$RESUME_BROWSER_RUN_ID" = "$RESUME_PDA_RUN_ID" ]]; then
+    echo '!! --resume 模式必须提供两个不同的有效运行编号：--browser-run-id=<id> --pda-run-id=<id>（或环境变量 BROWSER_RELEASE_RUN_ID / PDA_RELEASE_RUN_ID）' >&2
+    exit 1
+  fi
+  BROWSER_RELEASE_RUN_ID="$RESUME_BROWSER_RUN_ID"
+  PDA_RELEASE_RUN_ID="$RESUME_PDA_RUN_ID"
+  echo "==> 断点续跑模式（不重复触发工作流）：网页=$BROWSER_RELEASE_RUN_ID，PDA=$PDA_RELEASE_RUN_ID"
+else
+  BROWSER_RELEASE_RUN_ID="$(dispatch_release_workflow deploy-browser.yml)"
+  echo "==> 网页部署已触发：$GITHUB_SHA / $BROWSER_RELEASE_RUN_ID"
+  PDA_RELEASE_RUN_ID="$(dispatch_release_workflow build-pda-apk.yml --raw-field "inputs[browser_run_id]=$BROWSER_RELEASE_RUN_ID")"
+  echo "==> PDA 发布已触发：$GITHUB_SHA / $PDA_RELEASE_RUN_ID"
+fi
 export BROWSER_RELEASE_RUN_ID PDA_RELEASE_RUN_ID
 
 if [ "$USE_LOCAL_RELAY" = "1" ]; then

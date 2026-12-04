@@ -25,8 +25,37 @@
     default_sni PUBLIC_IP
 }
 
+# 上游容器停写维护（502/503）时的友好兜底：
+# - /api/* 返回 HTTP 503 + 结构化 JSON（供监控、桌面端与 PDA 准确识别维护状态，绝不返回 200）
+# - 网页路径返回中文静态维护页 /etc/caddy/maintenance.html（保留 502/503 非 200 状态码，不复用正常页面标题）
+# - 排除 /_ops/* 运维隧道路径
+(maintenance_fallback) {
+    handle_errors {
+        @upstream_down expression `{http.error.status_code} in [502, 503]`
+        handle @upstream_down {
+            @api path /api/*
+            handle @api {
+                header Retry-After "30"
+                header Cache-Control "no-store"
+                header Content-Type "application/json; charset=utf-8"
+                respond `{"success":false,"code":"SERVICE_MAINTENANCE","message":"系统正在升级维护，预计数分钟内恢复"}` 503
+            }
+            @web not path /api/* /_ops/*
+            handle @web {
+                header Retry-After "30"
+                header Cache-Control "no-store"
+                header Content-Type "text/html; charset=utf-8"
+                root * /etc/caddy
+                rewrite * /maintenance.html
+                file_server
+            }
+        }
+    }
+}
+
 # 域名站点：SNI 命中域名 → 自动申请 Let's Encrypt 正式证书
 YOUR_DOMAIN, www.YOUR_DOMAIN {
+    import maintenance_fallback
     header {
         Strict-Transport-Security "max-age=31536000; includeSubDomains"
         X-Content-Type-Options "nosniff"
@@ -60,6 +89,7 @@ YOUR_DOMAIN, www.YOUR_DOMAIN {
 # IP 直连：自签证书兜底（旧桌面端过渡期）。
 # PUBLIC_IP 为弹性公网 IP；LAN_IP 为 ECS 内网 IP（ssh 里 hostname -I 查询）。
 PUBLIC_IP, LAN_IP {
+    import maintenance_fallback
     tls /etc/caddy/certs/selfsigned.crt /etc/caddy/certs/selfsigned.key
 
     header {
