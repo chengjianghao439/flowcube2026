@@ -4,6 +4,7 @@ const { generateMasterCode } = require('../../utils/codeGenerator')
 const { getCustomerCreditUsed } = require('../../utils/creditExposure')
 const { normalizePagination } = require('../../utils/pagination')
 const { normalizePartyProfile } = require('../../utils/partyProfile')
+const { scopeFilter } = require('../../utils/warehouseScope')
 const {
   SETTLEMENT_TYPE_NAME,
   normalizeSettlementType,
@@ -32,6 +33,8 @@ const fmt = r => ({
   isActive:!!r.is_active,
   priceLevel:r.price_level || 'A',
   priceLevelName:`价格${r.price_level || 'A'}`,
+  priceListId:r.price_list_id != null ? Number(r.price_list_id) : null,
+  priceListName:r.price_list_name || null,
   settlementType:normalizeSettlementType(r.settlement_type),
   settlementTypeName:SETTLEMENT_TYPE_NAME[normalizeSettlementType(r.settlement_type)],
   paymentTermsDays:r.payment_terms_days != null ? Number(r.payment_terms_days) : 30,
@@ -41,14 +44,17 @@ const fmt = r => ({
 
 async function assertCustomerDeletable(id) {
   const checks = [
-    'SELECT 1 FROM sale_orders WHERE customer_id=? LIMIT 1',
-    'SELECT 1 FROM sale_returns WHERE customer_id=? LIMIT 1',
-    'SELECT 1 FROM warehouse_tasks WHERE customer_id=? LIMIT 1',
+    { sql: 'SELECT 1 FROM sale_orders WHERE customer_id=? LIMIT 1', label: '销售订单' },
+    { sql: 'SELECT 1 FROM sale_returns WHERE customer_id=? LIMIT 1', label: '销售退货单' },
+    { sql: 'SELECT 1 FROM warehouse_tasks WHERE customer_id=? LIMIT 1', label: '仓库任务' },
+    { sql: 'SELECT 1 FROM payment_records WHERE type=2 AND party_id=? LIMIT 1', label: '应收账款' },
+    { sql: 'SELECT 1 FROM payment_receipts WHERE type=2 AND party_id=? LIMIT 1', label: '客户收款单' },
+    { sql: 'SELECT 1 FROM sale_credit_overrides WHERE customer_id=? AND deleted_at IS NULL LIMIT 1', label: '超额授信申请' },
   ]
-  for (const sql of checks) {
-    const [rows] = await pool.query(sql, [id])
+  for (const check of checks) {
+    const [rows] = await pool.query(check.sql, [id])
     if (rows[0]) {
-      throw new AppError('客户已被业务单据或任务引用，禁止删除；请改为停用', 409)
+      throw new AppError(`客户已被${check.label}引用，禁止删除；请改为停用`, 409)
     }
   }
 }
@@ -83,21 +89,29 @@ async function create({ name,contact,phone,email,address,remark,settlementType,p
 }
 async function update(id,{name,contact,phone,email,address,remark,isActive,settlementType,paymentTermsDays,creditLimit}, operator) {
   const profile = normalizePartyProfile({ name, contact, phone, address, remark }, '客户')
-  const before = await findById(id)
-  const normalizedName = await ensureCustomerNameUnique(profile.name, id)
-  const settle = normalizeSettlementType(settlementType)
-  const terms = normalizeTermsDays(settle, paymentTermsDays)
-  // creditLimit 未传时保持原值；传 null/'' 表示关闭信控；数字表示启用（0 合法=现款现货）
-  const newLimit = creditLimit === undefined ? before.creditLimit
-    : (creditLimit === null || creditLimit === '' ? null : Math.max(0, Number(creditLimit)))
-  await pool.query('UPDATE sale_customers SET name=?,contact=?,phone=?,email=?,address=?,remark=?,is_active=?,settlement_type=?,payment_terms_days=?,credit_limit=? WHERE id=? AND deleted_at IS NULL',[normalizedName,profile.contact||null,profile.phone||null,email||null,profile.address||null,profile.remark||null,isActive?1:0,settle,terms,newLimit,id])
-  // 授信额度变化留痕（审计）
-  const changed = (before.creditLimit == null) !== (newLimit == null)
-    || (before.creditLimit != null && newLimit != null && Number(before.creditLimit) !== Number(newLimit))
-  if (changed) {
-    await pool.query('INSERT INTO sale_customer_credit_logs (customer_id,old_limit,new_limit,operator_id,operator_name) VALUES (?,?,?,?,?)',
-      [id, before.creditLimit, newLimit, operator?.operatorId ?? operator?.userId ?? null, operator?.operatorName ?? operator?.realName ?? null])
-  }
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const [[cur]] = await conn.query('SELECT * FROM sale_customers WHERE id=? AND deleted_at IS NULL FOR UPDATE', [id])
+    if (!cur) throw new AppError('客户不存在', 404)
+    const before = fmt(cur)
+    const normalizedName = String(profile.name || '').trim()
+    if (!normalizedName) throw new AppError('客户名称不能为空', 400)
+    const [dup] = await conn.query('SELECT id FROM sale_customers WHERE name=? AND deleted_at IS NULL AND id<>? LIMIT 1', [normalizedName, id])
+    if (dup[0]) throw new AppError('客户名称已存在，请勿重复', 400)
+    const settle = normalizeSettlementType(settlementType)
+    const terms = normalizeTermsDays(settle, paymentTermsDays)
+    const newLimit = creditLimit === undefined ? before.creditLimit
+      : (creditLimit === null || creditLimit === '' ? null : Math.max(0, Number(creditLimit)))
+    await conn.query('UPDATE sale_customers SET name=?,contact=?,phone=?,email=?,address=?,remark=?,is_active=?,settlement_type=?,payment_terms_days=?,credit_limit=? WHERE id=? AND deleted_at IS NULL',[normalizedName,profile.contact||null,profile.phone||null,email||null,profile.address||null,profile.remark||null,isActive?1:0,settle,terms,newLimit,id])
+    const changed = (before.creditLimit == null) !== (newLimit == null)
+      || (before.creditLimit != null && newLimit != null && Number(before.creditLimit) !== Number(newLimit))
+    if (changed) {
+      await conn.query('INSERT INTO sale_customer_credit_logs (customer_id,old_limit,new_limit,operator_id,operator_name) VALUES (?,?,?,?,?)',
+        [id, before.creditLimit, newLimit, operator?.operatorId ?? operator?.userId ?? null, operator?.operatorName ?? operator?.realName ?? null])
+    }
+    await conn.commit()
+  } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
 }
 async function softDelete(id) {
   await findById(id)
@@ -118,4 +132,87 @@ async function getCustomerCredit(id) {
   }
 }
 
-module.exports = { findAll, findAllActive, findById, create, update, softDelete, getCustomerCredit }
+async function getPerformance(id, scopeWarehouseIds = null) {
+  const customer = await findById(id)
+  if (Array.isArray(scopeWarehouseIds) && scopeWarehouseIds.length === 0) {
+    return {
+      customerId: customer.id,
+      customerName: customer.name,
+      creditLimit: customer.creditLimit,
+      orderCount: 0,
+      completedCount: 0,
+      totalOrderAmount: 0,
+      returnCount: 0,
+      returnAmount: 0,
+      returnRate: null,
+      unpaidReceivableAmount: 0,
+      overdueCount: 0,
+      recentOrders: [],
+    }
+  }
+  const soScope = scopeFilter(scopeWarehouseIds, 'so.warehouse_id')
+  const srScope = scopeFilter(scopeWarehouseIds, 'sr.warehouse_id')
+  const [soRows] = await pool.query(
+    `SELECT so.id, so.order_no,
+            DATE_FORMAT(so.created_at, '%Y-%m-%d') AS order_date,
+            so.status,
+            GREATEST(0, so.total_amount - COALESCE(so.discount_amount, 0)) AS net_amount
+       FROM sale_orders so
+      WHERE so.customer_id = ? AND so.deleted_at IS NULL AND so.status IN (2, 3, 4, 6)${soScope.sql}
+      ORDER BY so.created_at DESC, so.id DESC`,
+    [id, ...soScope.params],
+  )
+  const [[retRow]] = await pool.query(
+    `SELECT COUNT(*) AS return_count, COALESCE(SUM(sr.total_amount), 0) AS return_amount
+       FROM sale_returns sr
+      WHERE sr.customer_id = ? AND sr.deleted_at IS NULL AND sr.status = 3${srScope.sql}`,
+    [id, ...srScope.params],
+  )
+  const [[arRow]] = await pool.query(
+    `SELECT COALESCE(SUM(pr.balance), 0) AS unpaid_amount,
+            SUM(CASE WHEN pr.due_date IS NOT NULL AND pr.due_date < CURDATE() AND pr.balance > 0 THEN 1 ELSE 0 END) AS overdue_count
+       FROM payment_records pr
+       LEFT JOIN sale_orders so ON so.id = pr.order_id
+      WHERE pr.type = 2 AND pr.status IN (1, 2)
+        AND COALESCE(so.customer_id, pr.party_id) = ?`,
+    [id],
+  )
+
+  let completedCount = 0
+  let totalOrderAmount = 0
+  const recentOrders = []
+  for (const r of soRows) {
+    const status = Number(r.status)
+    const netAmount = Math.round(Number(r.net_amount || 0) * 100) / 100
+    totalOrderAmount += netAmount
+    if (status === 4) completedCount += 1
+    if (recentOrders.length < 8) {
+      recentOrders.push({
+        id: Number(r.id),
+        orderNo: r.order_no,
+        orderDate: r.order_date,
+        status,
+        netAmount,
+      })
+    }
+  }
+  totalOrderAmount = Math.round(totalOrderAmount * 100) / 100
+  const returnCount = Number(retRow?.return_count || 0)
+  const returnAmount = Math.round(Number(retRow?.return_amount || 0) * 100) / 100
+  return {
+    customerId: customer.id,
+    customerName: customer.name,
+    creditLimit: customer.creditLimit,
+    orderCount: soRows.length,
+    completedCount,
+    totalOrderAmount,
+    returnCount,
+    returnAmount,
+    returnRate: totalOrderAmount > 0 ? Math.round((returnAmount / totalOrderAmount) * 1000) / 10 : null,
+    unpaidReceivableAmount: Math.round(Number(arRow?.unpaid_amount || 0) * 100) / 100,
+    overdueCount: Number(arRow?.overdue_count || 0),
+    recentOrders,
+  }
+}
+
+module.exports = { findAll, findAllActive, findById, create, update, softDelete, getCustomerCredit, getPerformance }
