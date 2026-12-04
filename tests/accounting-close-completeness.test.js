@@ -207,7 +207,7 @@ test('FIN01 auxiliary identity corruption rejected without trusting source hash'
 })
 function periodService(f, engine) {
   const conn = connection(f)
-  const facade = { ...engine, assertSalePeriodCurrent: async () => f.events.push('sale-proof'), assertPurchaseReturnPeriodCurrent: async () => f.events.push('pr-proof'),
+  const facade = { ...engine, assertSalePeriodCurrent: async () => f.events.push('sale-proof'), assertPurchaseReturnPeriodCurrent: async () => f.events.push('pr-proof'), assertSaleReturnPeriodCurrent: async () => f.events.push('sr-proof'),
     upsertVoucher: async (_conn, spec) => {
       f.closingSpec = spec
       f.closing = { id: 900, status: 1, source_hash: engine.hashSpec(spec.voucherDate, spec.legs) }

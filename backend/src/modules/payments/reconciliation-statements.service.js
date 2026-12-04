@@ -52,14 +52,16 @@ function fmt(row) {
  * 状态推导与 refreshSettlement 同一规则，并**保留**其既定决策：草稿单不因下属账款被别处核销
  * 而自动进入终态（要改这条决策请显式改，不要在这里顺手改）。
  */
-function realShaped(row, { total, paid }) {
+function realShaped(row, { total, paid, itemCount = null }) {
   const totalUnits = moneyUnits(total ?? 0)
   const paidValue = moneyUnits(paid ?? 0)
   const paidUnits = paidValue < totalUnits ? paidValue : totalUnits
   const realBalance = totalUnits > paidUnits ? totalUnits - paidUnits : 0n
+  const count = itemCount != null ? Number(itemCount) : (row.item_count != null ? Number(row.item_count) : null)
+  const zeroCleared = totalUnits === 0n && count != null && count > 0
   const status = Number(row.status) === ST.DRAFT
     ? ST.DRAFT
-    : (realBalance === 0n && totalUnits > 0n ? ST.SETTLED : ST.CONFIRMED)
+    : (realBalance === 0n && (totalUnits > 0n || zeroCleared) ? ST.SETTLED : ST.CONFIRMED)
   return { ...row, total_amount: moneyText(totalUnits), settled_amount: moneyText(paidUnits), balance: moneyText(realBalance), status }
 }
 
@@ -82,11 +84,14 @@ async function refreshSettlement(conn, statementId, { currentRead = false, exact
     if (cashOnly) for (const row of rows) for (const field of ['total_amount', 'paid_amount', 'balance']) storedCashCents(row[field], `原对账成员${field}`)
     const sum = rows.reduce((values, row) => ({ total: values.total + moneyUnits(row.total_amount), paid: values.paid + moneyUnits(row.paid_amount) }), { total: 0n, paid: 0n })
     // Preserve the original DECIMAL4 facts, including genuine historical subcents.
-    agg = exactMoney ? sum : { total: moneyText(sum.total), paid: moneyText(sum.paid) }
+    agg = exactMoney
+      ? { ...sum, itemCount: rows.length }
+      : { total: moneyText(sum.total), paid: moneyText(sum.paid), itemCount: rows.length }
   } else {
     const [[row]] = await conn.query(
       `SELECT COALESCE(SUM(r.total_amount),0) AS total,
-              COALESCE(SUM(r.paid_amount),0)  AS paid
+              COALESCE(SUM(r.paid_amount),0)  AS paid,
+              COUNT(i.record_id)              AS itemCount
          FROM reconciliation_statement_items i
          JOIN payment_records r ON r.id = i.record_id
         WHERE i.statement_id = ?`,
@@ -99,7 +104,8 @@ async function refreshSettlement(conn, statementId, { currentRead = false, exact
     const total = agg.total, paid = agg.paid < total ? agg.paid : total
     const balance = total > paid ? total - paid : 0n
     const [[cur]] = await conn.query('SELECT status FROM reconciliation_statements WHERE id=? FOR SHARE', [statementId])
-    const status = Number(cur.status) === ST.DRAFT ? ST.DRAFT : (balance === 0n && total > 0n ? ST.SETTLED : ST.CONFIRMED)
+    const zeroCleared = total === 0n && Number(agg.itemCount || 0) > 0
+    const status = Number(cur.status) === ST.DRAFT ? ST.DRAFT : (balance === 0n && (total > 0n || zeroCleared) ? ST.SETTLED : ST.CONFIRMED)
     const shaped = { total: moneyText(total), paid: moneyText(paid), balance: moneyText(balance), status }
     await conn.query('UPDATE reconciliation_statements SET total_amount=?,settled_amount=?,balance=?,status=? WHERE id=?',
       [shaped.total, shaped.paid, shaped.balance, status, statementId])
@@ -361,7 +367,7 @@ async function findAll({
   // 补应收会改下属账款 total_amount/paid_amount，但这些路径不触发 refreshSettlement，存储在
   // reconciliation_statements 上的投影会过期，导致列表总额与详情对不上、导出的对账额与系统实时值不符。
   // （minAmount/maxAmount 仍按入单时的存储额筛选，属辅助筛选，不追求与实时显示完全一致。）
-  const list = rows.map(r => fmt(realShaped(r, { total: r.real_total, paid: r.real_paid })))
+  const list = rows.map(r => fmt(realShaped(r, { total: r.real_total, paid: r.real_paid, itemCount: r.item_count })))
   return { list, pagination: { page: p, pageSize: ps, total } }
 }
 
@@ -408,7 +414,7 @@ async function readDetail(conn, id, trace) {
   const realTotal = items.reduce((a, x) => a + moneyUnits(x.total_amount ?? 0), 0n)
   const realPaid = items.reduce((a, x) => a + moneyUnits(x.paid_amount ?? 0), 0n)
   return {
-    ...fmt(realShaped(row, { total: moneyText(realTotal), paid: moneyText(realPaid) })),
+    ...fmt(realShaped(row, { total: moneyText(realTotal), paid: moneyText(realPaid), itemCount: items.length })),
     items: items.map(x => ({
       recordId: Number(x.record_id),
       orderId: x.order_id == null ? null : Number(x.order_id),

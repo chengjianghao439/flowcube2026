@@ -160,7 +160,7 @@ async function adjustPaymentRecordForReturn(conn, {
  *    不合格其实不会负余额」的单——这与「前置拦截 + 末端兜底」的定位一致，文案用「预计」；
  *  - 账款尚未生成时（如现结应付要到收货上架完成才落库）直接放行，交由末端兜底。
  */
-async function assertReturnPaymentHeadroom(conn, { recordType, orderId = null, orderNo = null, amount, purchaseReturnId = null }) {
+async function assertReturnPaymentHeadroom(conn, { recordType, orderId = null, orderNo = null, amount, purchaseReturnId = null, saleReturnId = null }) {
   const returnCents = storedCashCents(amount, '退货预计冲减金额')
   const params = [recordType]
   let where = 'type=?'
@@ -185,6 +185,13 @@ async function assertReturnPaymentHeadroom(conn, { recordType, orderId = null, o
   const currentPaid = cashNumber(paidCents)
   const newTotal = cashNumber(totalCents - returnCents)
   if (newTotal < 0) {
+    if (recordType === 2) {
+      throw new AppError(
+        `预计退货金额 ¥${Number(amount || 0).toFixed(2)} 超出当前已出库应收账款总额 ¥${currentTotal.toFixed(2)}，请核对原销售单发货与历史退货金额`,
+        409,
+        'SALE_RETURN_EXCEEDS_SETTLED_RECEIVABLE',
+      )
+    }
     throw new AppError(
       `预计退货金额 ¥${Number(amount || 0).toFixed(2)} 超出当前已上架结算账款总额 ¥${currentTotal.toFixed(2)}（可能尚有收货批次未完成上架结算），请等待收货上架结算完成后再确认退货`,
       409,
@@ -192,13 +199,33 @@ async function assertReturnPaymentHeadroom(conn, { recordType, orderId = null, o
     )
   }
   if (currentPaid > newTotal) {
-    const refundSource = recordType === 1 && Number.isSafeInteger(purchaseReturnId) && purchaseReturnId > 0 && Number.isSafeInteger(orderId) && orderId > 0
-      ? { purchaseReturnId, purchaseOrderId: orderId } : null
+    if (recordType === 1 && Number.isSafeInteger(purchaseReturnId) && purchaseReturnId > 0 && Number.isSafeInteger(orderId) && orderId > 0) {
+      const refundSource = { purchaseReturnId, purchaseOrderId: orderId }
+      throw new AppError(
+        `该账款已登记金额 ¥${currentPaid.toFixed(2)}，预计退货 ¥${Number(amount || 0).toFixed(2)} 后将形成负余额；请先处理退款/退款凭证后再确认退货`,
+        409,
+        'PURCHASE_RETURN_REFUND_REQUIRED',
+        refundSource,
+      )
+    }
+    if (recordType === 2 && Number.isSafeInteger(saleReturnId) && saleReturnId > 0 && Number.isSafeInteger(orderId) && orderId > 0) {
+      const suggestedRefundAmount = cashNumber(paidCents - (totalCents - returnCents))
+      const saleRefundMeta = {
+        saleOrderId: orderId,
+        saleOrderNo: orderNo || null,
+        saleReturnId,
+        suggestedRefundAmount,
+      }
+      throw new AppError(
+        `该销售单已收款 ¥${currentPaid.toFixed(2)}，预计退货 ¥${Number(amount || 0).toFixed(2)} 后应收将小于已收（需先退还客户 ¥${suggestedRefundAmount.toFixed(2)}）；请先在「客户退款单」完成退款后再确认退货`,
+        409,
+        'SALE_RETURN_REFUND_REQUIRED',
+        saleRefundMeta,
+      )
+    }
     throw new AppError(
       `该账款已登记金额 ¥${currentPaid.toFixed(2)}，预计退货 ¥${Number(amount || 0).toFixed(2)} 后将形成负余额；请先处理退款/退款凭证后再确认退货`,
       409,
-      refundSource ? 'PURCHASE_RETURN_REFUND_REQUIRED' : null,
-      refundSource,
     )
   }
 }

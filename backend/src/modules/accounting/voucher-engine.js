@@ -409,7 +409,8 @@ async function buildSaleReturn(conn) {
   const commercialAmounts=await require('./voucher-sale-returns').loadCommercialReturnVoucherAmounts(conn)
   const ordinaryAmounts=await require('../sale/sale.ordinary-return-money').voucherAmounts(conn)
   const [rows] = await conn.query(`
-    SELECT sr.id, sr.sale_order_id, sr.return_no, sr.customer_id, sr.customer_name, sr.updated_at AS vdate,
+    SELECT sr.id, sr.sale_order_id, sr.return_no, sr.customer_id, sr.customer_name,
+           COALESCE(sr.executed_at, sr.updated_at) AS vdate,
            COALESCE(SUM(CASE WHEN sri.dispatch_component_id IS NOT NULL THEN cri.financial_amount ELSE (rti.checked_qty - rti.rejected_qty) * sri.unit_price END), 0) AS arAmount,
            -- 成本冲回只反转「当初出库时**已确认**的成本」（sale_order_items.cost_snapshot），
            -- **不能**回退商品主档的 avg_cost/cost_price（2026-09-18 审计 [36]）：
@@ -426,7 +427,7 @@ async function buildSaleReturn(conn) {
       LEFT JOIN sale_commercial_refund_receipts cri ON cri.return_item_id=sri.id
       LEFT JOIN sale_order_items soi ON soi.id = sri.sale_item_id AND soi.order_id = sr.sale_order_id
      WHERE sr.status = 3 AND sr.deleted_at IS NULL
-     GROUP BY sr.id, sr.sale_order_id, sr.return_no, sr.customer_id, sr.customer_name, sr.updated_at`)
+     GROUP BY sr.id, sr.sale_order_id, sr.return_no, sr.customer_id, sr.customer_name, COALESCE(sr.executed_at, sr.updated_at)`)
   const [[{missing}]]=await conn.query(`SELECT COUNT(*) AS missing FROM sale_return_items sri JOIN sale_returns sr ON sr.id=sri.return_id LEFT JOIN sale_commercial_refund_receipts r ON r.return_item_id=sri.id WHERE sr.status=3 AND sr.deleted_at IS NULL AND sri.dispatch_component_id IS NOT NULL AND r.id IS NULL`)
   if(Number(missing))throw new AppError('已执行成套退货缺少来源退款记录',409,'SALE_COMMERCIAL_SOURCE_INVALID')
   const specs = []
@@ -586,6 +587,45 @@ async function assertPurchaseReturnPeriodCurrent(conn, period, companyId = 1) {
   }
 }
 
+/** 结账只读校验当期有源销售退货凭证完整性：未生成或金额/日期已陈旧则拒绝结账。 */
+async function assertSaleReturnPeriodCurrent(conn, period, companyId = 1) {
+  const cid = Number(companyId) || 1
+  const specs = (await buildSaleReturn(conn)).filter(spec => periodOf(toDateStr(spec.voucherDate)) === period)
+  if (!specs.length) return
+  const sourceIds = specs.map(s => Number(s.sourceId))
+  const [booked] = await conn.query(
+    `SELECT id, source_id, period, status, source_hash
+       FROM acct_vouchers
+      WHERE company_id = ? AND source_type = ? AND source_id IN (?) AND source_period = ''
+      FOR UPDATE`,
+    [cid, SOURCE_TYPES.SALE_RETURN, sourceIds],
+  )
+  const bySourceId = new Map(booked.map(v => [Number(v.source_id), v]))
+  for (const spec of specs) {
+    const voucher = bySourceId.get(Number(spec.sourceId))
+    const normalizedLegs = spec.legs.map(l => ({ ...l, amount: round2(l.amount) })).filter(l => l.amount > 0)
+    const expectedHash = hashSpec(toDateStr(spec.voucherDate), normalizedLegs)
+    // 人工冲销(status=3)视为会计已显式处置，不阻断结账；未生成、错期或陈旧均拒绝结账
+    if (!voucher) {
+      throw new AppError(
+        `期间 ${period} 的销售退货 ${spec.sourceNo || `#${spec.sourceId}`} 尚未生成会计凭证，请先生成本期业务凭证再结账`,
+        409,
+        'ACCT_BUSINESS_VOUCHER_REQUIRED',
+        { period, sourceType: SOURCE_TYPES.SALE_RETURN, sourceId: Number(spec.sourceId), reason: '销售退货凭证未生成' },
+      )
+    }
+    if (Number(voucher.status) === 3) continue
+    if (voucher.period !== period || ![1, 2].includes(Number(voucher.status)) || voucher.source_hash !== expectedHash) {
+      throw new AppError(
+        `期间 ${period} 的销售退货 ${spec.sourceNo || `#${spec.sourceId}`} 凭证已陈旧或期间不符，请先重新生成本期业务凭证再结账`,
+        409,
+        'ACCT_BUSINESS_VOUCHER_REQUIRED',
+        { period, sourceType: SOURCE_TYPES.SALE_RETURN, sourceId: Number(spec.sourceId), reason: '销售退货凭证已陈旧或期间不符' },
+      )
+    }
+  }
+}
+
 /**
  * 事件：非单据应付（承运商运费结算 / 手工录入应付）。source_id = payment_records.id。
  *
@@ -731,6 +771,7 @@ module.exports = {
   generateVouchers,
   assertSalePeriodCurrent,
   assertPurchaseReturnPeriodCurrent,
+  assertSaleReturnPeriodCurrent,
   // 导出内部件供测试、对账与期末结转复用
   loadAccountMap,
   assertBalanced,

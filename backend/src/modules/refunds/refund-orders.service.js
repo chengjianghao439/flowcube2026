@@ -62,6 +62,7 @@ const fmt = r => ({
   statusName: STATUS[r.status] || '未知',
   paymentRecordId: r.payment_record_id,
   accountId: r.account_id,
+  accountName: r.account_name || null,
   refundDate: r.refund_date,
   remark: r.remark,
   operatorId: r.operator_id,
@@ -87,14 +88,24 @@ async function findAll({ page = 1, pageSize = 20, keyword = '', saleOrderNo = ''
   const where = conds.join(' AND ') + scope.sql
   const [[{ total }]] = await pool.query(`SELECT COUNT(*) AS total FROM refund_orders ro WHERE ${where}`, params)
   const [rows] = await pool.query(
-    `SELECT ro.* FROM refund_orders ro WHERE ${where} ORDER BY ro.created_at DESC, ro.id DESC LIMIT ? OFFSET ?`,
+    `SELECT ro.*, fa.name AS account_name
+       FROM refund_orders ro
+       LEFT JOIN finance_accounts fa ON fa.id = ro.account_id
+      WHERE ${where}
+      ORDER BY ro.created_at DESC, ro.id DESC LIMIT ? OFFSET ?`,
     [...params, ps, offset],
   )
   return { list: rows.map(fmt), pagination: { page, pageSize: ps, total: Number(total) } }
 }
 
 async function readRefund(db, id, scopeWarehouseIds, trace) {
-  const [[row]] = await db.query('SELECT * FROM refund_orders WHERE id = ? AND deleted_at IS NULL', [Number(id)])
+  const [[row]] = await db.query(
+    `SELECT ro.*, fa.name AS account_name
+       FROM refund_orders ro
+       LEFT JOIN finance_accounts fa ON fa.id = ro.account_id
+      WHERE ro.id = ? AND ro.deleted_at IS NULL`,
+    [Number(id)],
+  )
   if (!row) throw new AppError('退款单不存在', 404)
   await assertSaleDocumentInScope(db, scopeWarehouseIds, row.sale_order_id, { entityName: '退款单' })
   const data = fmt(row)
@@ -151,10 +162,14 @@ async function create(d, operator, scopeWarehouseIds = null, requestKey = null) 
   const saleOrderId = Number(d.saleOrderId)
   const saleOrderNo = String(d.saleOrderNo ?? '').trim()
   const amount = cashNumber(cashCents(d.amount, { label: '实际退款金额' }))
+  const accountId = Number(d.accountId)
   if (!(Number.isInteger(saleOrderId) && saleOrderId > 0) && !saleOrderNo) {
     throw new AppError('请选择关联销售单', 400)
   }
   if (!Number.isFinite(amount) || amount <= 0) throw new AppError('退款金额必须大于 0', 400)
+  if (!Number.isInteger(accountId) || accountId <= 0) {
+    throw new AppError('请选择退款资金账户（退款必须落地资金流水与会计凭证）', 400, 'REFUND_ACCOUNT_REQUIRED')
+  }
 
   const conn = await pool.getConnection()
   try {
@@ -191,9 +206,29 @@ async function create(d, operator, scopeWarehouseIds = null, requestKey = null) 
       return requestState.responseData
     }
     if (sale.payment_record_id) for (const field of ['total_amount', 'paid_amount', 'balance']) storedCashCents(sale[field], `原账款${field}`)
+    const [[accountRow]] = await conn.query('SELECT id, is_active FROM finance_accounts WHERE id = ? AND deleted_at IS NULL', [accountId])
+    if (!accountRow || Number(accountRow.is_active) === 0) {
+      throw new AppError('退款资金账户不存在或已停用', 400, 'REFUND_ACCOUNT_INVALID')
+    }
     const paid = Number(sale.paid_amount || 0)
-    if (amount > paid + 1e-6) {
-      throw new AppError(`退款金额 ¥${amount.toFixed(2)} 超过该销售单已收金额 ¥${paid.toFixed(2)}`, 400, 'REFUND_EXCEED_PAID')
+    // 扣减同销售单在途（草稿/已确认）退款单占用，避免重复开单合计超过已收金额
+    const [[pendingAgg]] = await conn.query(
+      `SELECT COALESCE(SUM(amount), 0) AS pending_amount
+         FROM refund_orders
+        WHERE sale_order_id = ? AND status IN (1, 2) AND deleted_at IS NULL
+        FOR UPDATE`,
+      [sale.sale_order_id],
+    )
+    const pendingRefund = Number(pendingAgg?.pending_amount || 0)
+    const availableRefund = Math.max(0, Math.round((paid - pendingRefund) * 100) / 100)
+    if (amount > availableRefund + 1e-6) {
+      throw new AppError(
+        pendingRefund > 0
+          ? `退款金额 ¥${amount.toFixed(2)} 超过剩余可退金额 ¥${availableRefund.toFixed(2)}（已收 ¥${paid.toFixed(2)}，另有在途退款单 ¥${pendingRefund.toFixed(2)}）`
+          : `退款金额 ¥${amount.toFixed(2)} 超过该销售单已收金额 ¥${paid.toFixed(2)}`,
+        400,
+        'REFUND_EXCEED_PAID',
+      )
     }
 
     const refundNo = await genNo(conn)
@@ -440,14 +475,16 @@ async function execute(id, operator, scopeWarehouseIds = null, requestKey = null
     // 的那天），未填则按今天。位置必须在下面 finance_accounts 锁之前——全局加锁顺序统一为
     // 「业务单据 → 账套锁 → 账户锁 → 对账单锁 → 账款锁」，凭证生成路径也以账套行为最外层锁。
     const bizDate = row.refund_date || beijingTodayYmd()
-    // 补录执行必须有退款账户：没有账户就没有资金流水、没有凭证来源，执行完只会留下一个永远
-    // 补不出调整凭证的差异（同 payment / receipt 的处理）。
-    if (backfill?.mode === 'execute' && !row.account_id) {
-      throw new AppError(
-        '这张补录退款的退款单没有指定账户，不会产生资金流水与调整凭证，不能执行。'
-        + '请驳回后重新申请并先指定退款账户。',
-        409, 'FINANCE_BACKFILL_NO_FUND_ACCOUNT',
-      )
+    // 补录执行与常规执行均必须指定退款账户：无账户则无法写入资金流水、凭证引擎无来源，会导致应收与总账永久失衡
+    if (!row.account_id) {
+      if (backfill?.mode === 'execute') {
+        throw new AppError(
+          '这张补录退款的退款单没有指定账户，不会产生资金流水与调整凭证，不能执行。'
+          + '请驳回后重新申请并先指定退款账户。',
+          409, 'FINANCE_BACKFILL_NO_FUND_ACCOUNT',
+        )
+      }
+      throw new AppError('该退款单未指定退款资金账户，无法执行退款（请取消后重新创建并选择退款账户）', 400, 'REFUND_ACCOUNT_REQUIRED')
     }
     // 只有 mode='execute'（执行已批准的补录）才把补录授权交给闸门；申请模式（'apply'）若期间真的
     // 已结账，早在上面就返回申请单了，走到这里说明期间未结账，闸门按未结账放行即可。

@@ -30,7 +30,7 @@ const createSchema = z.object({
   saleOrderId: z.number().int().positive().optional().nullable(),
   saleOrderNo: z.string().min(1).max(30).optional().nullable(),
   amount: z.number().positive('退款金额必须大于 0'),
-  accountId: z.number().int().positive('请选择退款账户').optional().nullable(),
+  accountId: z.number().int().positive('请选择退款资金账户'),
   refundDate: z.string().min(8).optional().nullable(),
   remark: z.string().max(500).optional().nullable(),
 }).refine(d => (d.saleOrderId || d.saleOrderNo), { message: '请选择关联销售单', path: ['saleOrderNo'] })

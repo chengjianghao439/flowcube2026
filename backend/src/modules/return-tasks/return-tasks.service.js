@@ -625,9 +625,9 @@ async function cancel(id, operator, options = {}) {
     // 这些容器既不计入库存也无法再被上架，货物实收但系统里永久找不到。同时联动取消其未打印任务。
     const [voidContainers] = await conn.query(
       `SELECT id FROM inventory_containers
-       WHERE source_ref_type = 'sale_return' AND source_ref_id = ? AND status IN (?, ?)
+       WHERE source_ref_type = 'sale_return' AND source_ref_id = ? AND status IN (?, ?, ?)
        FOR UPDATE`,
-      [id, PENDING_QA, CONTAINER_STATUS.PENDING_PUTAWAY],
+      [id, PENDING_QA, CONTAINER_STATUS.PENDING_PUTAWAY, CONTAINER_STATUS.REJECTED],
     )
     const voidContainerIds = voidContainers.map(r => Number(r.id))
     if (voidContainerIds.length) {

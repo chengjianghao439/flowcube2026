@@ -33,25 +33,70 @@ async function fetchProfitAnalysisRows({ startDate = null, endDate = null, scope
   const soWh = saleReportScope(scopeWarehouseIds)
   const ipWh = scopeFilter(scopeWarehouseIds, 'ip.warehouse_id')
   const lWh = scopeFilter(scopeWarehouseIds, 'l.warehouse_id')
-  const saleWhere = `WHERE so.deleted_at IS NULL AND so.status = 4${saleDate.sql}${soWh.sql}`
+  // 包含已出库(4)与已有实际发货的执行中订单(3)，并扣减已执行销售退货(status=3)的净额与成本，
+  // 避免部分发货被遗漏或全额退货后报表仍虚报高营收与毛利。
+  const saleWhere = `WHERE so.deleted_at IS NULL AND (so.status = 4 OR (so.status = 3 AND EXISTS (SELECT 1 FROM sale_order_items si_s WHERE si_s.order_id = so.id AND COALESCE(si_s.shipped_qty, 0) > 0)))${saleDate.sql}${soWh.sql}`
   const saleParams = [...saleDate.params, ...soWh.params]
 
+  const effQtyExpr = 'CASE WHEN so.status = 4 THEN soi.quantity ELSE COALESCE(soi.shipped_qty, 0) END'
+  const effGrossExpr = 'CASE WHEN so.status = 4 THEN soi.amount ELSE ROUND(COALESCE(soi.shipped_qty, 0) * soi.unit_price, 2) END'
+  const shippedOrderNetExpr = `CASE WHEN so.status = 4
+    THEN GREATEST(0, GREATEST(0, so.total_amount) - GREATEST(0, COALESCE(so.discount_amount, 0)))
+    ELSE GREATEST(0, COALESCE(SUM(${effGrossExpr}), 0) - GREATEST(0, COALESCE(so.discount_amount, 0)) * COALESCE(SUM(${effGrossExpr}), 0) / NULLIF(GREATEST(0, so.total_amount), 0))
+  END`
+  const orderReturnRevExpr = `COALESCE((
+    SELECT SUM(sr.total_amount)
+    FROM sale_returns sr
+    WHERE sr.sale_order_id = so.id AND sr.status = 3 AND sr.deleted_at IS NULL
+  ), 0)`
+  const orderReturnCostExpr = `COALESCE((
+    SELECT SUM(
+      COALESCE(rti_agg.good_qty, sri.quantity) * COALESCE(soi_r.cost_snapshot, NULLIF(p_r.cost_price, 0), 0)
+    )
+    FROM sale_returns sr
+    INNER JOIN sale_return_items sri ON sri.return_id = sr.id
+    LEFT JOIN (
+      SELECT rti.return_item_id, SUM(GREATEST(0, rti.checked_qty - rti.rejected_qty)) AS good_qty
+      FROM return_task_items rti
+      INNER JOIN return_tasks rt ON rt.id = rti.task_id AND rt.return_type = 'sale' AND rt.deleted_at IS NULL
+      GROUP BY rti.return_item_id
+    ) rti_agg ON rti_agg.return_item_id = sri.id
+    LEFT JOIN sale_order_items soi_r ON soi_r.id = sri.sale_item_id AND soi_r.order_id = sr.sale_order_id
+    LEFT JOIN product_items p_r ON p_r.id = sri.product_id
+    WHERE sr.sale_order_id = so.id AND sr.status = 3 AND sr.deleted_at IS NULL
+  ), 0)`
+
   const saleOrderSql = `SELECT
-       so.id, so.order_no, so.customer_name, so.warehouse_name, so.created_at,
-       GREATEST(0, GREATEST(0, so.total_amount) - GREATEST(0, COALESCE(so.discount_amount, 0))) AS total_amount,
-       COALESCE(SUM(soi.amount), 0) AS items_amount,
-       COALESCE(SUM(soi.quantity * COALESCE(soi.cost_snapshot, NULLIF(p.cost_price, 0), 0)), 0) AS cost_amount,
-       COALESCE(SUM(CASE WHEN soi.cost_snapshot IS NULL AND COALESCE(p.cost_price, 0) <> 0
-                         THEN soi.quantity * p.cost_price ELSE 0 END), 0) AS estimated_cost_amount,
-       COALESCE(SUM(CASE WHEN soi.cost_snapshot IS NULL AND COALESCE(p.cost_price, 0) = 0 THEN 1 ELSE 0 END), 0) AS missing_cost_line_count
+       so.id, so.order_no, so.customer_name, so.warehouse_name, so.created_at, so.status,
+       GREATEST(0, (${shippedOrderNetExpr}) - (${orderReturnRevExpr})) AS total_amount,
+       COALESCE(SUM(${effGrossExpr}), 0) AS items_amount,
+       GREATEST(0, COALESCE(SUM((${effQtyExpr}) * COALESCE(soi.cost_snapshot, NULLIF(p.cost_price, 0), 0)), 0) - (${orderReturnCostExpr})) AS cost_amount,
+       COALESCE(SUM(CASE WHEN (${effQtyExpr}) > 0 AND soi.cost_snapshot IS NULL AND COALESCE(p.cost_price, 0) <> 0
+                         THEN (${effQtyExpr}) * p.cost_price ELSE 0 END), 0) AS estimated_cost_amount,
+       COALESCE(SUM(CASE WHEN (${effQtyExpr}) > 0 AND soi.cost_snapshot IS NULL AND COALESCE(p.cost_price, 0) = 0 THEN 1 ELSE 0 END), 0) AS missing_cost_line_count
      FROM sale_orders so
      INNER JOIN sale_order_items soi ON soi.order_id = so.id
      INNER JOIN product_items p ON p.id = soi.product_id
      ${saleWhere}
      GROUP BY so.id`
 
-  const productRevenue = 'COALESCE(SUM(so.total_amount * soi.amount / NULLIF(so.items_amount, 0)), 0)'
-  const productCost = 'COALESCE(SUM(soi.quantity * COALESCE(soi.cost_snapshot, NULLIF(p.cost_price, 0), 0)), 0)'
+  const productEffQty = 'CASE WHEN so.status = 4 THEN soi.quantity ELSE COALESCE(soi.shipped_qty, 0) END'
+  const productEffGross = 'CASE WHEN so.status = 4 THEN soi.amount ELSE ROUND(COALESCE(soi.shipped_qty, 0) * soi.unit_price, 2) END'
+  const lineRetQtyExpr = `COALESCE((
+    SELECT SUM(COALESCE(rti_agg.good_qty, sri.quantity))
+    FROM sale_returns sr
+    INNER JOIN sale_return_items sri ON sri.return_id = sr.id
+    LEFT JOIN (
+      SELECT rti.return_item_id, SUM(GREATEST(0, rti.checked_qty - rti.rejected_qty)) AS good_qty
+      FROM return_task_items rti
+      INNER JOIN return_tasks rt ON rt.id = rti.task_id AND rt.return_type = 'sale' AND rt.deleted_at IS NULL
+      GROUP BY rti.return_item_id
+    ) rti_agg ON rti_agg.return_item_id = sri.id
+    WHERE sr.sale_order_id = so.id AND sr.status = 3 AND sr.deleted_at IS NULL
+      AND (sri.sale_item_id = soi.id OR (sri.sale_item_id IS NULL AND sri.product_id = soi.product_id))
+  ), 0)`
+  const productRevenue = `COALESCE(SUM(so.total_amount * (${productEffGross}) / NULLIF(so.items_amount, 0)), 0)`
+  const productCost = `COALESCE(SUM(GREATEST(0, (${productEffQty}) - (${lineRetQtyExpr})) * COALESCE(soi.cost_snapshot, NULLIF(p.cost_price, 0), 0)), 0)`
 
   // 分两批有限并发（3 + 4），既显著降低响应延迟又避免单请求打满 3.5 GiB 主机连接池。
   const [summaryRow, saleRows, productRows] = await Promise.all([
@@ -73,13 +118,13 @@ async function fetchProfitAnalysisRows({ startDate = null, endDate = null, scope
     fetchMany(
       `SELECT
          p.id, p.code, p.name, p.unit, p.article_number, p.spec, p.color,
-         COALESCE(SUM(soi.quantity), 0) AS total_qty,
+         COALESCE(SUM(GREATEST(0, (${productEffQty}) - (${lineRetQtyExpr}))), 0) AS total_qty,
          ${productRevenue} AS revenue_amount,
          ${productCost} AS cost_amount,
          ${productRevenue} - ${productCost} AS gross_profit,
-         COALESCE(SUM(CASE WHEN soi.cost_snapshot IS NULL AND COALESCE(p.cost_price,0) <> 0
-                           THEN soi.quantity * p.cost_price ELSE 0 END), 0) AS estimated_cost_amount,
-         COALESCE(SUM(CASE WHEN soi.cost_snapshot IS NULL AND COALESCE(p.cost_price,0) = 0 THEN 1 ELSE 0 END), 0) AS missing_cost_line_count
+         COALESCE(SUM(CASE WHEN (${productEffQty}) > 0 AND soi.cost_snapshot IS NULL AND COALESCE(p.cost_price,0) <> 0
+                           THEN (${productEffQty}) * p.cost_price ELSE 0 END), 0) AS estimated_cost_amount,
+         COALESCE(SUM(CASE WHEN (${productEffQty}) > 0 AND soi.cost_snapshot IS NULL AND COALESCE(p.cost_price,0) = 0 THEN 1 ELSE 0 END), 0) AS missing_cost_line_count
        FROM (${saleOrderSql}) so
        INNER JOIN sale_order_items soi ON soi.order_id = so.id
        INNER JOIN product_items p ON p.id = soi.product_id
@@ -183,17 +228,45 @@ function normalizeKpiParams({ period = null, offsetPeriods = -1, months = 12, sc
 
 function kpiSalesQuery(start, end, scopeWarehouseIds) {
   const wh = saleReportScope(scopeWarehouseIds)
+  const effQty = 'CASE WHEN so.status = 4 THEN soi.quantity ELSE COALESCE(soi.shipped_qty, 0) END'
+  const effGross = 'CASE WHEN so.status = 4 THEN soi.amount ELSE ROUND(COALESCE(soi.shipped_qty, 0) * soi.unit_price, 2) END'
+  const shippedNet = `CASE WHEN so.status = 4
+    THEN GREATEST(0, GREATEST(0, so.total_amount) - GREATEST(0, COALESCE(so.discount_amount, 0)))
+    ELSE GREATEST(0, COALESCE(SUM(${effGross}), 0) - GREATEST(0, COALESCE(so.discount_amount, 0)) * COALESCE(SUM(${effGross}), 0) / NULLIF(GREATEST(0, so.total_amount), 0))
+  END`
+  const retRev = `COALESCE((
+    SELECT SUM(sr.total_amount)
+    FROM sale_returns sr
+    WHERE sr.sale_order_id = so.id AND sr.status = 3 AND sr.deleted_at IS NULL
+  ), 0)`
+  const retCost = `COALESCE((
+    SELECT SUM(
+      COALESCE(rti_agg.good_qty, sri.quantity) * COALESCE(soi_r.cost_snapshot, NULLIF(p_r.cost_price, 0), 0)
+    )
+    FROM sale_returns sr
+    INNER JOIN sale_return_items sri ON sri.return_id = sr.id
+    LEFT JOIN (
+      SELECT rti.return_item_id, SUM(GREATEST(0, rti.checked_qty - rti.rejected_qty)) AS good_qty
+      FROM return_task_items rti
+      INNER JOIN return_tasks rt ON rt.id = rti.task_id AND rt.return_type = 'sale' AND rt.deleted_at IS NULL
+      GROUP BY rti.return_item_id
+    ) rti_agg ON rti_agg.return_item_id = sri.id
+    LEFT JOIN sale_order_items soi_r ON soi_r.id = sri.sale_item_id AND soi_r.order_id = sr.sale_order_id
+    LEFT JOIN product_items p_r ON p_r.id = sri.product_id
+    WHERE sr.sale_order_id = so.id AND sr.status = 3 AND sr.deleted_at IS NULL
+  ), 0)`
   return {
     sql: `SELECT so.id, so.sale_date, so.warehouse_id, so.warehouse_name,
-            GREATEST(0, GREATEST(0, so.total_amount) - GREATEST(0, COALESCE(so.discount_amount, 0))) AS gmv,
-            COALESCE(SUM(soi.quantity * COALESCE(soi.cost_snapshot, NULLIF(p.cost_price, 0), 0)), 0) AS cost,
-            COALESCE(SUM(CASE WHEN soi.cost_snapshot IS NULL AND COALESCE(p.cost_price,0) <> 0
-                              THEN soi.quantity * p.cost_price ELSE 0 END), 0) AS estimated_cost_amount,
-            COALESCE(SUM(CASE WHEN soi.cost_snapshot IS NULL AND COALESCE(p.cost_price,0) = 0 THEN 1 ELSE 0 END), 0) AS missing_cost_line_count
+            GREATEST(0, (${shippedNet}) - (${retRev})) AS gmv,
+            GREATEST(0, COALESCE(SUM((${effQty}) * COALESCE(soi.cost_snapshot, NULLIF(p.cost_price, 0), 0)), 0) - (${retCost})) AS cost,
+            COALESCE(SUM(CASE WHEN (${effQty}) > 0 AND soi.cost_snapshot IS NULL AND COALESCE(p.cost_price,0) <> 0
+                              THEN (${effQty}) * p.cost_price ELSE 0 END), 0) AS estimated_cost_amount,
+            COALESCE(SUM(CASE WHEN (${effQty}) > 0 AND soi.cost_snapshot IS NULL AND COALESCE(p.cost_price,0) = 0 THEN 1 ELSE 0 END), 0) AS missing_cost_line_count
           FROM sale_orders so
           INNER JOIN sale_order_items soi ON soi.order_id = so.id
           INNER JOIN product_items p ON p.id = soi.product_id
-          WHERE so.deleted_at IS NULL AND so.status = 4
+          WHERE so.deleted_at IS NULL
+            AND (so.status = 4 OR (so.status = 3 AND EXISTS (SELECT 1 FROM sale_order_items si_s WHERE si_s.order_id = so.id AND COALESCE(si_s.shipped_qty, 0) > 0)))
             AND so.sale_date >= ? AND so.sale_date < ?${wh.sql}
           GROUP BY so.id`,
     params: [start, end, ...wh.params],

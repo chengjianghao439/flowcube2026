@@ -134,7 +134,7 @@ async function assertInvoiceQuota(d, excludeId = null, conn = pool) {
   let order = null
   if (sourceNo) {
     const [[byNo]] = await conn.query(
-      `SELECT id, order_no, ${partyCol} AS party_name FROM ${table} WHERE order_no = ? AND deleted_at IS NULL FOR UPDATE`,
+      `SELECT id, order_no, status, ${partyCol} AS party_name FROM ${table} WHERE order_no = ? AND deleted_at IS NULL FOR UPDATE`,
       [sourceNo],
     )
     // 单号与 id 同时给出时，二者必须**互相印证**：单号查不到也算冲突，不能「按 id 兜底」
@@ -155,7 +155,7 @@ async function assertInvoiceQuota(d, excludeId = null, conn = pool) {
   }
   if (!order && sourceId != null) {
     const [[byId]] = await conn.query(
-      `SELECT id, order_no, ${partyCol} AS party_name FROM ${table} WHERE id = ? AND deleted_at IS NULL FOR UPDATE`,
+      `SELECT id, order_no, status, ${partyCol} AS party_name FROM ${table} WHERE id = ? AND deleted_at IS NULL FOR UPDATE`,
       [sourceId],
     )
     if (!byId) {
@@ -164,6 +164,15 @@ async function assertInvoiceQuota(d, excludeId = null, conn = pool) {
     order = byId
   }
   if (!order) return null
+
+  const cancelledStatus = type === 2 ? 5 : 4
+  if (Number(order.status) === cancelledStatus) {
+    throw new AppError(
+      `关联${label}单 ${order.order_no} 已取消，不允许继续录入发票`,
+      400,
+      'INVOICE_ORDER_CANCELLED',
+    )
+  }
 
   const inputParty = String(d.partyName ?? '').trim()
   const orderParty = String(order.party_name ?? '').trim()
@@ -180,11 +189,10 @@ async function assertInvoiceQuota(d, excludeId = null, conn = pool) {
     'SELECT total_amount FROM payment_records WHERE type = ? AND order_id = ? LIMIT 1',
     [recType, order.id],
   )
-  const base = pr ? Number(pr.total_amount) : 0
-  // 尚无账款基准（未出库/未结算）⇒ **只跳过配额校验，不丢订单身份**：
-  // 调用方要据此建立 source_id/source_type 关联，「先开票后发货」是合法场景，
-  // 身份此时已确定；返回 null 会让这类发票的关联被置空且之后不会自动回连。
-  if (!(base > 0)) return { base: 0, issued: 0, sourceId: order.id, sourceNo: order.order_no, quotaChecked: false }
+  // 尚无账款记录（未出库/未结算）⇒ 跳过配额校验、保留订单身份（「先开票后发货」合法场景）；
+  // 若已有账款记录但 total_amount <= 0（例如全额退货冲减归零）⇒ 严禁跳过配额，必须按基准 0 拦截超开。
+  if (!pr) return { base: 0, issued: 0, sourceId: order.id, sourceNo: order.order_no, quotaChecked: false }
+  const base = Number(pr.total_amount)
 
   // 3. 已开票合计（销项剔除红冲 status=2；编辑时排除自身；进项剔除删除）。
   //    同时按 source_id 与权威 order.order_no 匹配（禁止把空字符串 input sourceNo 拼进 OR 条件）。
@@ -527,4 +535,4 @@ async function removeInvoice(id, operator, companyId = 1) {
   logger.info(`删除发票 ${cur.invoiceNo}`, { operatorId: operator?.userId }, 'accounting')
 }
 
-module.exports = { listInvoices, getInvoice, createInvoice, updateInvoice, changeStatus, removeInvoice }
+module.exports = { listInvoices, getInvoice, createInvoice, updateInvoice, changeStatus, removeInvoice, assertInvoiceQuota }
