@@ -12,6 +12,7 @@ router.get('/',           requirePermission(PERMISSIONS.SALE_ORDER_VIEW), ctrl.l
 router.get('/customer-price-history', requirePermission(PERMISSIONS.SALE_ORDER_VIEW), ctrl.customerPriceHistory)
 router.get('/:id/reorder-source', requirePermission(PERMISSIONS.SALE_ORDER_VIEW), ctrl.reorderSource)
 router.get('/:id',        requirePermission(PERMISSIONS.SALE_ORDER_VIEW), checkId, ctrl.detail)
+router.get('/:id/packing-list', requirePermission(PERMISSIONS.SALE_ORDER_VIEW), checkId, ctrl.packingList)
 router.get('/:id/reserve-preview', requirePermission(PERMISSIONS.SALE_ORDER_RESERVE), checkId, ctrl.reservePreview)
 router.post('/:id/commercial-preview', requirePermission(PERMISSIONS.SALE_ORDER_UPDATE), requirePermission(PERMISSIONS.PRODUCT_VIEW), checkId, validateBody(commercialPreviewSchema),ctrl.commercialPreview)
 router.post('/',          requirePermission(PERMISSIONS.SALE_ORDER_CREATE), validateBody(createSaleSchema), ctrl.create)

@@ -64,7 +64,7 @@ export default function InventoryLogsQueryDialog({ open, initial, resetValues, o
           <label className="flex flex-col gap-1">
             <span className="text-xs font-medium text-muted-foreground">类型</span>
             <Select value={draft.type == null ? '__all__' : String(draft.type)} onValueChange={v => setDraft(d => ({ ...d, type: v === '__all__' ? null : Number(v) }))}>
-              <SelectTrigger className="h-9"><SelectValue placeholder="全部类型" /></SelectTrigger>
+              <SelectTrigger aria-label="类型" className="h-9"><SelectValue placeholder="全部类型" /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="__all__">全部类型</SelectItem>
                 <SelectItem value="1">入库</SelectItem>
@@ -77,6 +77,7 @@ export default function InventoryLogsQueryDialog({ open, initial, resetValues, o
           <label className="flex flex-col gap-1">
             <span className="text-xs font-medium text-muted-foreground">仓库</span>
             <WarehouseSelect
+              aria-label="仓库"
               value={draft.warehouseId}
               onChange={(id, name) => setDraft(d => ({ ...d, warehouseId: id, warehouseName: name }))}
               allowClear

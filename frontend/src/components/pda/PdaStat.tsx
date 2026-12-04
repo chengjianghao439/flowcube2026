@@ -24,7 +24,7 @@ interface PdaStatProps {
 export default function PdaStat({ icon, label, value, accent = false }: PdaStatProps) {
   return (
     <div className="min-w-0 flex flex-col items-center justify-center gap-1 rounded-2xl border border-border bg-card text-card-foreground px-3 py-4 text-center">
-      {icon && <span className="text-2xl leading-none">{icon}</span>}
+      {icon && <span aria-hidden="true" className="text-2xl leading-none">{icon}</span>}
       <p className="text-xs text-muted-foreground">{label}</p>
       <p
         className={`text-2xl font-bold tabular-nums leading-snug [overflow-wrap:anywhere] ${
@@ -47,6 +47,6 @@ export function PdaStatGrid({
   children: ReactNode
   cols?: 2 | 3 | 4
 }) {
-  const colClass = { 2: 'grid-cols-2', 3: 'grid-cols-3', 4: 'grid-cols-4' }[cols]
+  const colClass = { 2: 'grid-cols-2', 3: 'grid-cols-3', 4: 'grid-cols-2 sm:grid-cols-4' }[cols]
   return <div className={`grid gap-3 ${colClass}`}>{children}</div>
 }

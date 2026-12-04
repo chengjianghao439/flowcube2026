@@ -22,6 +22,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { useCheckList, useCreateCheck } from '@/hooks/useStockCheck'
 import { getCycleCandidatesApi, recomputeAbcApi } from '@/api/stockcheck'
 import { useWarehousesActive } from '@/hooks/useWarehouses'
+import { WarehouseSelect } from '@/components/shared/WarehouseSelect'
 import CheckDetailDialog from './components/CheckDetailDialog'
 import { formatDisplayDateTime } from '@/lib/dateTime'
 import type { StockCheck } from '@/types/stockcheck'
@@ -50,9 +51,10 @@ export default function StockCheckPage() {
   const [checkType, setCheckType] = useState<'1'|'2'>('1')
   const [abcClass, setAbcClass] = useState<'A'|'B'|'C'>('A')
   const [createLocked, setCreateLocked] = useState(false)
+  const [recomputingAbc, setRecomputingAbc] = useState(false)
   const [validationAttempted, setValidationAttempted] = useState(false)
 
-  const { data, isLoading, error, refetch } = useCheckList({ page: 1, pageSize: 20, keyword, ...(status && { status: Number(status) }) })
+  const { data, isLoading, isFetching, error, refetch } = useCheckList({ page: 1, pageSize: 20, keyword, ...(status && { status: Number(status) }) })
   const total = data?.pagination?.total ?? 0
   const { data: warehouses } = useWarehousesActive()
   const create = useCreateCheck()
@@ -60,6 +62,7 @@ export default function StockCheckPage() {
   const warehouseError = validationAttempted && !selectedWarehouse ? '请选择仓库' : ''
 
   function showCreate(open: boolean) {
+    if (!open && (create.isPending || createLocked)) return
     setCreateOpen(open)
     if (!open) setValidationAttempted(false)
   }
@@ -70,9 +73,9 @@ export default function StockCheckPage() {
     { key:'checkType', title:'类型', width:120, render:(_,row)=>{ const r=row as StockCheck; return <SoftStatusLabel label={r.checkType===2?`分批盘点${r.scopeValue?`·${r.scopeValue}`:''}`:'全盘'} tone="info" /> } },
     { key:'status', title:'状态', width:90, render:(v,row)=><SoftStatusLabel label={(row as StockCheck).statusName} tone={STATUS_TONE[v as number] ?? 'draft'} /> },
     { key:'operatorName', title:'经办人', width:100 },
-    { key:'createdAt', title:'创建时间', width:160, render:(v)=>formatDisplayDateTime(v) },
+    { key:'createdAt', title:'创建时间', width:160, render:(v)=><span className="tabular-nums">{formatDisplayDateTime(v)}</span> },
     { key:'id', title:'操作', width:128, minWidth:128, render:(_,row)=>(
-      <TableActionsMenu primaryVariant="outline" primaryLabel="查看/填写" onPrimaryClick={() => setDetailId(row.id)} items={[]} />
+      <TableActionsMenu primaryVariant="outline" primaryLabel="查看/填写" rowLabel={row.checkNo} onPrimaryClick={() => setDetailId(row.id)} items={[]} />
     )}
   ]
 
@@ -109,7 +112,7 @@ export default function StockCheckPage() {
       <KeywordStatusFilters title="盘点单" dialogId="stockcheck-query" placeholder="搜索单号/仓库…"
         options={STATUS_OPTIONS} value={filters} onChange={setFilters} open={queryOpen} onClose={() => setQueryOpen(false)} />
       {error ? <QueryErrorState error={error} onRetry={()=>void refetch()} />
-        : <DataTable fluid columnStorageKey="stockcheck" scrollLabel="库存盘点表格" virtualized preserveFocus retainFocusedRow={detailId !== null} columns={columns} data={data?.list||[]} loading={isLoading} />}
+        : <DataTable fluid columnStorageKey="stockcheck" scrollLabel="库存盘点表格" virtualized preserveFocus retainFocusedRow={detailId !== null} columns={columns} data={data?.list||[]} loading={isLoading} isFetching={isFetching} />}
       {!error && !isLoading && data && !data.truncated && <ListSummary total={total} unit="单" />}
 
       <Dialog open={createOpen} onOpenChange={showCreate}>
@@ -118,18 +121,18 @@ export default function StockCheckPage() {
           <form id={createFormId} onSubmit={handleCreate} className="fc-form-dialog-body desktop-entry-controls space-y-4">
             <div className="space-y-1" data-entry-field="warehouse">
               <Label htmlFor={`${createFormId}-warehouse`}>选择仓库 <span aria-hidden="true">*</span></Label>
-              <Select value={whId || '__none__'} onValueChange={v => setWhId(v === '__none__' ? '' : v)}>
-                <SelectTrigger id={`${createFormId}-warehouse`} aria-required="true" className="h-9 w-full"
-                  aria-invalid={!!warehouseError} aria-describedby={warehouseError ? `${createFormId}-warehouse-error` : undefined}>
-                  <SelectValue placeholder="请选择" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="__none__">请选择</SelectItem>
-                  {warehouses?.map(w => (
-                    <SelectItem key={w.id} value={String(w.id)}>{w.name}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              <WarehouseSelect
+                id={`${createFormId}-warehouse`}
+                aria-required="true"
+                aria-invalid={!!warehouseError}
+                aria-describedby={warehouseError ? `${createFormId}-warehouse-error` : undefined}
+                className="h-9 w-full"
+                allowClear
+                clearLabel="请选择"
+                placeholder="请选择"
+                value={whId ? Number(whId) : null}
+                onChange={id => setWhId(id == null ? '' : String(id))}
+              />
               <OrderFieldError id={`${createFormId}-warehouse-error`}>{warehouseError}</OrderFieldError>
             </div>
             <div className="space-y-1">
@@ -146,10 +149,10 @@ export default function StockCheckPage() {
               <div className="space-y-1">
                 <div className="flex items-center justify-between">
                   <Label htmlFor={`${createFormId}-abc`}>档位</Label>
-                  <Button type="button" size="sm" variant="ghost" className="h-7 text-xs" disabled={!whId} onClick={async () => {
+                  <Button type="button" size="sm" variant="ghost" className="h-7 text-xs" loading={recomputingAbc} disabled={!whId || recomputingAbc || create.isPending || createLocked} onClick={async () => {
                     const w = warehouses?.find(x=>String(x.id)===whId); if(!w){ toast.warning('请先选仓库'); return }
-                    try { const r = await recomputeAbcApi({ warehouseId: w.id }); toast.success(`已重算 ${r!.classified} 个商品的分档`) } catch { toast.error('重算失败') }
-                  }}>重算本仓分档</Button>
+                    try { setRecomputingAbc(true); const r = await recomputeAbcApi({ warehouseId: w.id }); toast.success(`已重算 ${r!.classified} 个商品的分档`) } catch { toast.error('重算失败') } finally { setRecomputingAbc(false) }
+                  }}>{recomputingAbc ? '重算中…' : '重算本仓分档'}</Button>
                 </div>
                 <Select value={abcClass} onValueChange={v => setAbcClass(v as 'A'|'B'|'C')}>
                   <SelectTrigger id={`${createFormId}-abc`} aria-describedby={`${createFormId}-abc-help`} className="h-9 w-full"><SelectValue /></SelectTrigger>

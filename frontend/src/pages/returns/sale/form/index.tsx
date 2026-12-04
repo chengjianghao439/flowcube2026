@@ -28,6 +28,7 @@ import { buildWorkspaceTabRegistrationFromPath } from '@/router/workspaceRouteMe
 import { readReturnSourceHandoff, type ReturnSourceHandoff } from '@/pages/returns/sourceHandoff'
 import { Loader2, Save, X } from 'lucide-react'
 import { ActionBar } from '@/components/shared/ActionBar'
+import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { TabPathContext } from '@/components/layout/TabPathContext'
 import { UnsavedBadge } from '@/components/shared/EditModeBadge'
 import { Button } from '@/components/ui/button'
@@ -111,10 +112,10 @@ export default function SaleReturnFormPage() {
   }
 
   if (isNew && new URLSearchParams(tabPath.split('?')[1] ?? '').has('handlingSourceId')) {
-    return <p role="alert">处理来源参数无效，销售退货不支持此来源；原参数保留</p>
+    return <p role="alert" className="rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive-ink">处理来源参数无效，销售退货不支持此来源；原参数保留</p>
   }
   if (isNew) return <FormView key={registration.key} tabPath={tabPath} tabKey={registration.key} />
-  if (!returnId) return <p role="alert">退货单路由无效，请从列表重新打开</p>
+  if (!returnId) return <p role="alert" className="rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive-ink">退货单路由无效，请从列表重新打开</p>
   return <DetailView key={returnId!} returnId={returnId!} closeTab={closeTab} tabPath={tabPath} />
 }
 
@@ -419,21 +420,22 @@ function FormView({ tabPath, tabKey }: { tabPath: string; tabKey: string }) {
         subtitle={<UnsavedBadge show={isDirty} />}
         rightActions={
           <Button onClick={handleSubmit} disabled={submitting || locked || loadingSource || noReturnableSourceItems} className="gap-1.5">
-            {submitting ? (<><Loader2 className="h-4 w-4 animate-spin" />创建中…</>) : (<><Save className="h-4 w-4" />创建退货单</>)}
+            {submitting ? (<><Loader2 className="h-4 w-4 motion-safe:animate-spin" />创建中…</>) : (<><Save className="h-4 w-4" />创建退货单</>)}
           </Button>
         }
       />
 
-      {createdReturn && <div role="status" className="rounded-md border p-3 space-y-2"><p>退货单 {createdReturn.returnNo} 已创建，可查看单据。</p><Button variant="outline" disabled={!ownerCurrent} onClick={() => openCreatedReturn(createdReturn)}>查看已创建退货单</Button></div>}
-      {(sourceError || write.error || !ownerCurrent) && <p role="alert" className="text-sm text-destructive-ink">{sourceError || write.error || '登录或服务器已变化，草稿保留'}</p>}
-      {write.pending && <div className="rounded-md border p-3 space-y-2"><p>原创建结果待确认。刷新只保留查询身份，不会重新提交。</p><Button disabled={write.busy} onClick={() => void write.queryOriginal().then(answer => { if (answer?.queryOnly) toast.success(`原退货单 ${answer.data.returnNo} 结果已核实，当前草稿未修改，请自行打开原单`); else if (answer && write.canApply(answer)) created(answer.data) })}>查询原创建结果</Button><Button disabled={write.busy || !write.canRetry} onClick={() => void write.retry().then(answer => { if (answer && write.canApply(answer)) created(answer.data) })}>按原创建请求重试</Button></div>}
-      {write.conflict && <div className="space-y-2 rounded-md border p-3"><p>原成交版本已变化，先备份当前草稿，再重读来源；不会自动合并。</p><Button onClick={() => void backup.copy(snapshot)}>复制草稿内容</Button><Button disabled={!backup.copied} onClick={() => { if (backup.canReload()) { clearSourceBinding(); backup.invalidate() } }}>备份后清除来源</Button>{backup.text && <><Textarea aria-label="退货草稿备份" readOnly value={backup.text} className="min-h-28 font-mono text-xs" /><Button onClick={() => backup.acknowledge(backup.text)}>已备份草稿</Button></>}</div>}
+      {createdReturn && <div role="status" className="rounded-md border border-success/30 bg-success/5 p-3 space-y-2 text-sm"><p>退货单 {createdReturn.returnNo} 已创建，可查看单据。</p><Button variant="outline" disabled={!ownerCurrent} onClick={() => openCreatedReturn(createdReturn)}>查看已创建退货单</Button></div>}
+      {(sourceError || write.error || !ownerCurrent) && <p role="alert" className="rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive-ink">{sourceError || write.error || '登录或服务器已变化，草稿保留'}</p>}
+      {write.pending && <div role="status" className="rounded-md border border-warning/30 bg-warning/5 p-3 space-y-2 text-sm"><p>原创建结果待确认。刷新只保留查询身份，不会重新提交。</p><div className="flex flex-wrap gap-2"><Button disabled={write.busy} onClick={() => void write.queryOriginal().then(answer => { if (answer?.queryOnly) toast.success(`原退货单 ${answer.data.returnNo} 结果已核实，当前草稿未修改，请自行打开原单`); else if (answer && write.canApply(answer)) created(answer.data) })}>查询原创建结果</Button><Button disabled={write.busy || !write.canRetry} onClick={() => void write.retry().then(answer => { if (answer && write.canApply(answer)) created(answer.data) })}>按原创建请求重试</Button></div></div>}
+      {write.conflict && <div role="alert" className="space-y-2 rounded-md border border-warning/30 bg-warning/5 p-3 text-sm"><p>原成交版本已变化，先备份当前草稿，再重读来源；不会自动合并。</p><div className="flex flex-wrap gap-2"><Button onClick={() => void backup.copy(snapshot)}>复制草稿内容</Button><Button disabled={!backup.copied} onClick={() => { if (backup.canReload()) { clearSourceBinding(); backup.invalidate() } }}>备份后清除来源</Button></div>{backup.text && <><Textarea aria-label="退货草稿备份" readOnly value={backup.text} className="min-h-28 font-mono text-xs" /><Button onClick={() => backup.acknowledge(backup.text)}>已备份草稿</Button></>}</div>}
       <fieldset disabled={locked || submitting} className="contents">
       <SectionCard title="退货信息" compact>
-        <div className="desktop-form-fields grid grid-cols-3 gap-x-5 gap-y-4">
+        <div className="desktop-form-fields grid grid-cols-1 sm:grid-cols-3 gap-x-5 gap-y-4">
           <div data-entry-field="customer" className="space-y-1.5">
-            <Label>客户 *</Label>
+            <Label htmlFor={`${errorPrefix}-field-customer`}>客户 *</Label>
             <PickerField
+              id={`${errorPrefix}-field-customer`}
               value={customer?.name ?? ''}
               placeholder="点击选择客户…"
               disabled={!!boundSource}
@@ -446,8 +448,9 @@ function FormView({ tabPath, tabKey }: { tabPath: string; tabKey: string }) {
             <OrderFieldError id={errorId('customer')}>{entryErrors.customer}</OrderFieldError>
           </div>
           <div data-entry-field="warehouse" className="space-y-1.5">
-            <Label>退货仓库 *</Label>
+            <Label htmlFor={`${errorPrefix}-field-warehouse`}>退货仓库 *</Label>
             <WarehouseSelect
+              id={`${errorPrefix}-field-warehouse`}
               value={warehouseId ? +warehouseId : null}
               onChange={(id, name) => { setWarehouseId(id ? String(id) : ''); setWarehouseName(name); setEntryError('warehouse') }}
               placeholder="选择仓库"
@@ -459,9 +462,10 @@ function FormView({ tabPath, tabKey }: { tabPath: string; tabKey: string }) {
             <OrderFieldError id={errorId('warehouse')}>{entryErrors.warehouse}</OrderFieldError>
           </div>
           <div data-entry-field="source" className="space-y-1.5">
-            <Label>关联原销售单号</Label>
+            <Label htmlFor={`${errorPrefix}-field-source`}>关联原销售单号</Label>
             <div className="flex items-center gap-1">
               <Input
+                id={`${errorPrefix}-field-source`}
                 value={orderNo}
                 aria-invalid={!!entryErrors.source}
                 aria-describedby={errorId('source')}
@@ -487,9 +491,9 @@ function FormView({ tabPath, tabKey }: { tabPath: string; tabKey: string }) {
             </div>
             <OrderFieldError id={errorId('source')}>{entryErrors.source}</OrderFieldError>
           </div>
-          <div className="desktop-field-wide col-span-3 space-y-1.5">
-            <Label>备注</Label>
-            <Input value={remark} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setRemark(e.target.value)} placeholder="选填" />
+          <div className="desktop-field-wide sm:col-span-3 space-y-1.5">
+            <Label htmlFor={`${errorPrefix}-field-remark`}>备注</Label>
+            <Input id={`${errorPrefix}-field-remark`} value={remark} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setRemark(e.target.value)} placeholder="选填" />
           </div>
         </div>
 
@@ -573,12 +577,12 @@ function FormView({ tabPath, tabKey }: { tabPath: string; tabKey: string }) {
                             max={isKit || isOrdinaryNet ? item.remainingQty : undefined}
                             disabled={!!boundSource && !isKit && !isOrdinaryNet}
                             onChange={(e: React.ChangeEvent<HTMLInputElement>) => updateItem(item._key, 'quantity', +e.target.value)}
-                            className="text-right text-sm"
+                            className="text-right text-sm tabular-nums"
                           />
                           <OrderFieldError id={errorId(quantityField)} className="mt-1">{entryErrors[quantityField]}</OrderFieldError>
                           {item.entryUnit && item.entryUnit !== item.unit && (() => {
                             const rate = Number((item.units || []).find(u => u.unitName === item.entryUnit)?.conversionRate ?? 1)
-                            return <p className="mt-1 text-right text-xs text-muted-foreground">= {(item.quantity * rate).toLocaleString()} {item.unit}</p>
+                            return <p className="mt-1 text-right text-xs text-muted-foreground tabular-nums">= {(item.quantity * rate).toLocaleString()} {item.unit}</p>
                           })()}
                         </td>
                         <td className="py-2.5">
@@ -587,7 +591,7 @@ function FormView({ tabPath, tabKey }: { tabPath: string; tabKey: string }) {
                             value={item.unitPrice}
                             disabled={!!boundSource}
                             onChange={(e: React.ChangeEvent<HTMLInputElement>) => updateItem(item._key, 'unitPrice', +e.target.value)}
-                            className="text-right text-sm"
+                            className="text-right text-sm tabular-nums"
                           />
                         </td>
                         <td className="py-2.5 text-right font-medium tabular-nums">{isKit ? '保存后估算' : isOrdinaryNet ? '提交后核定' : money(item.quantity * item.unitPrice)}</td>
@@ -597,7 +601,7 @@ function FormView({ tabPath, tabKey }: { tabPath: string; tabKey: string }) {
                       </tr>
                       {(item.originalQty != null || item.returnedQty != null) && (
                         <tr className="border-b border-border/40">
-                          <td colSpan={6} className="pb-2.5 pt-0 text-xs text-muted-foreground">
+                          <td colSpan={6} className="pb-2.5 pt-0 text-xs text-muted-foreground tabular-nums">
                             {isKit && <><SourceLabel source={item.source as ReturnSourceLabels} /><br /></>}原单数量 {Number(item.originalQty || 0).toFixed(2)}，{isKit ? '已申请' : '已退'} {Number(item.returnedQty || 0).toFixed(2)}，剩余可退 {Number(item.remainingQty || 0).toFixed(2)}
                           </td>
                         </tr>
@@ -671,7 +675,7 @@ function TaskProgressCard({ task }: { task: SaleReturn['task'] }) {
             return (
               <div key={step.status} className="flex items-center gap-1 flex-1 last:flex-none">
                 <div className={`flex items-center gap-1.5 px-2 py-1 rounded-[8px] text-xs font-medium whitespace-nowrap ${
-                  isDone ? 'bg-primary/10 text-primary'
+                  isDone ? 'bg-accent text-accent-foreground'
                     : isCurrent ? 'bg-warning/10 text-warning-ink border border-warning/30'
                     : 'bg-muted/30 text-muted-foreground'
                 }`}>
@@ -687,10 +691,10 @@ function TaskProgressCard({ task }: { task: SaleReturn['task'] }) {
         </div>
       )}
       {!!task.rejectedQty && (
-        <div className="rounded-md border border-destructive/30 bg-destructive/5 p-3 text-xs text-destructive-ink space-y-1">
-          <p className="font-medium">质检发现不合格 {task.rejectedQty} 件，已隔离为待报废库存（不计入可用库存）</p>
+        <div role="alert" className="rounded-md border border-destructive/30 bg-destructive/5 p-3 text-xs text-destructive-ink space-y-1">
+          <p className="font-medium tabular-nums">质检发现不合格 {task.rejectedQty} 件，已隔离为待报废库存（不计入可用库存）</p>
           {(task.rejectedContainers || []).map(c => (
-            <p key={c.id} className="text-muted-foreground">
+            <p key={c.id} className="text-muted-foreground tabular-nums">
               {c.barcode} · {c.productName} · {c.qty} 件
             </p>
           ))}
@@ -734,7 +738,7 @@ function ReverseTaskCard({ reverse }: { reverse: SaleReturnReverseTask }) {
             return (
               <div key={step.status} className="flex items-center gap-1 flex-1 last:flex-none">
                 <div className={`flex items-center gap-1.5 px-2 py-1 rounded-[8px] text-xs font-medium whitespace-nowrap ${
-                  isDone ? 'bg-primary/10 text-primary'
+                  isDone ? 'bg-accent text-accent-foreground'
                     : isCurrent ? 'bg-warning/10 text-warning-ink border border-warning/30'
                     : 'bg-muted/30 text-muted-foreground'
                 }`}>
@@ -751,11 +755,11 @@ function ReverseTaskCard({ reverse }: { reverse: SaleReturnReverseTask }) {
       )}
       {reverse.containers.length > 0 && (
         <div className="rounded-md border border-warning/30 bg-card p-3 text-xs space-y-1">
-          <p className="font-medium text-foreground">
+          <p className="font-medium text-foreground tabular-nums">
             待退回客户的库存条码（{reverse.containers.length} 个）
           </p>
           {reverse.containers.map(c => (
-            <p key={c.id} className="text-muted-foreground">
+            <p key={c.id} className="text-muted-foreground tabular-nums">
               {c.barcode} · {c.productName} · {c.qty} 件
             </p>
           ))}
@@ -829,7 +833,10 @@ function DetailView({ returnId }: { returnId: number; closeTab: () => void; tabP
   }
 
   if (isLoading) {
-    return <div className="flex h-40 items-center justify-center text-muted-body"><Loader2 className="mr-2 h-4 w-4 animate-spin" />加载中…</div>
+    return <div role="status" className="flex h-40 items-center justify-center text-muted-body"><Loader2 className="mr-2 h-4 w-4 motion-safe:animate-spin" />加载中…</div>
+  }
+  if (detailQuery.isError && !ret) {
+    return <QueryErrorState error={detailQuery.error} onRetry={() => void detailQuery.refetch()} title="销售退货单加载失败" />
   }
   if (!ret) {
     return <div className="flex h-40 flex-col items-center justify-center gap-3 text-muted-foreground"><p className="text-sm">销售退货单不存在或已删除</p></div>
@@ -857,15 +864,15 @@ function DetailView({ returnId }: { returnId: number; closeTab: () => void; tabP
         }
       />
 
-      {facts.error && <p role="alert" className="text-sm text-destructive-ink">{facts.error}</p>}
-      {facts.record && <div className="rounded-md border p-3 space-y-2"><p>原{facts.record.action === 'confirm' ? '确认' : '取消'}结果待核对。该操作没有可查询的原请求结果，刷新不会重新提交。</p><Button disabled={facts.busy} onClick={() => void facts.queryFacts()}>查询当前单据</Button>{facts.fact && <><p className="text-sm">{facts.fact.text}</p><Button variant="outline" disabled={!facts.fact.satisfied || facts.busy} onClick={() => void facts.acknowledge(async () => {
+      {facts.error && <p role="alert" className="rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive-ink">{facts.error}</p>}
+      {facts.record && <div role="status" className="rounded-md border border-warning/30 bg-warning/5 p-3 space-y-2 text-sm"><p>原{facts.record.action === 'confirm' ? '确认' : '取消'}结果待核对。该操作没有可查询的原请求结果，刷新不会重新提交。</p><div className="flex flex-wrap gap-2"><Button disabled={facts.busy} onClick={() => void facts.queryFacts()}>查询当前单据</Button>{facts.fact && <Button variant="outline" disabled={!facts.fact.satisfied || facts.busy} onClick={() => void facts.acknowledge(async () => {
         const result = await detailQuery.refetch()
         // React Query can resolve refetch with an error and retain stale data.
         if (!result.isSuccess || result.isError || !result.data) throw new Error('原退货单详情读取失败')
         assertKitReadOwner(detailOwner)
         if (result.data.id !== returnId) throw new Error('原退货单身份不符')
         return result.data
-      })}>已核对当前单据</Button></>}</div>}
+      })}>已核对当前单据</Button>}</div>{facts.fact && <p className="text-sm">{facts.fact.text}</p>}</div>}
 
       <OrderDetailSections type="sale-return" id={ret.id} progress={ret.task ? <TaskProgressCard task={ret.task} /> : undefined}>
       {ret.reverseTask && <ReverseTaskCard reverse={ret.reverseTask} />}
@@ -875,7 +882,7 @@ function DetailView({ returnId }: { returnId: number; closeTab: () => void; tabP
           <OrderFact label="仓库">{ret.warehouseName}</OrderFact>
           <OrderFact label="关联销售单">{ret.saleOrderNo || '—'}</OrderFact>
           <OrderFact label="经办人">{ret.operatorName}</OrderFact>
-          <OrderFact label="创建时间">{formatDisplayDateTime(ret.createdAt)}</OrderFact>
+          <OrderFact label="创建时间"><span className="tabular-nums">{formatDisplayDateTime(ret.createdAt)}</span></OrderFact>
           {ret.remark && <OrderFact label="备注" className="sm:col-span-2">{ret.remark}</OrderFact>}
         </OrderFacts>
       </SectionCard>

@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { ResizableTable } from '@/components/shared/ResizableTable'
 import { Inbox } from 'lucide-react'
 import { cn } from '@/lib/utils'
@@ -25,6 +26,13 @@ export function FinderTable<T extends Record<string, unknown>>({
   isLoading,
   emptyText = '暂无数据',
 }: FinderTableProps<T>) {
+  const [focusedKey, setFocusedKey] = useState<number | null>(null)
+  const selectedKey = selected ? getRowKey(selected) : null
+  const activeTabKey = (focusedKey != null && data.some(r => getRowKey(r) === focusedKey))
+    ? focusedKey
+    : (selectedKey != null && data.some(r => getRowKey(r) === selectedKey))
+      ? selectedKey
+      : (data[0] ? getRowKey(data[0]) : null)
 
   return (
     <ResizableTable columns={columns.map(column => ({ key: column.key, title: column.title, align: column.align, width: typeof column.width === 'number' ? column.width : typeof column.width === 'string' && /^\d+(?:\.\d+)?px$/.test(column.width) ? Number.parseFloat(column.width) : 220 }))}
@@ -33,7 +41,7 @@ export function FinderTable<T extends Record<string, unknown>>({
       {/* Rows */}
       {isLoading && data.length === 0 ? (
         <tr><td colSpan={columns.length} className="h-40 text-center text-sm text-muted-foreground">
-          <svg className="mr-2 inline-block h-4 w-4 animate-spin" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+          <svg aria-hidden="true" className="mr-2 inline-block h-4 w-4 motion-safe:animate-spin" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
             <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
             <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
           </svg>
@@ -41,20 +49,21 @@ export function FinderTable<T extends Record<string, unknown>>({
         </td></tr>
       ) : data.length === 0 ? (
         <tr><td colSpan={columns.length} className="fc-table-empty py-16 text-center text-muted-foreground">
-          <Inbox className="mx-auto mb-2 h-8 w-8 opacity-30" />
+          <Inbox aria-hidden="true" className="mx-auto mb-2 h-8 w-8 opacity-30" />
           <p className="text-sm">{emptyText}</p>
         </td></tr>
       ) : (
         data.map(row => {
           const key        = getRowKey(row)
-          const isSelected = selected ? getRowKey(selected) === key : false
+          const isSelected = selectedKey === key
           return (
             <tr
               key={key}
               role="row"
               aria-selected={isSelected}
-              tabIndex={0}
-              onClick={() => onSelect(row)}
+              tabIndex={activeTabKey === key ? 0 : -1}
+              onFocus={() => setFocusedKey(key)}
+              onClick={() => { setFocusedKey(key); onSelect(row) }}
               onDoubleClick={() => onDoubleClickRow?.(row)}
               onKeyDown={e => {
                 if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) {
@@ -64,12 +73,16 @@ export function FinderTable<T extends Record<string, unknown>>({
                   const next = e.key === 'Home' ? 0 : e.key === 'End' ? rows.length - 1 : Math.min(rows.length - 1, Math.max(0, index + (e.key === 'ArrowDown' ? 1 : -1)))
                   rows[next]?.focus()
                 }
-                if (e.key === 'Enter') onSelect(row)
-                if (e.key === ' ' && onDoubleClickRow) { e.preventDefault(); onDoubleClickRow(row) }
+                if (e.key === ' ') { e.preventDefault(); onSelect(row) }
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  if (onDoubleClickRow) onDoubleClickRow(row)
+                  else onSelect(row)
+                }
               }}
               className={cn(
                 'cursor-pointer border-b text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary',
-                isSelected ? 'bg-primary/10 text-primary' : 'hover:bg-muted/40',
+                isSelected ? 'bg-accent text-accent-foreground' : 'hover:bg-muted/40',
               )}
             >
               {columns.map(col => {

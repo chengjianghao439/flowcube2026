@@ -7,7 +7,7 @@ import { RecordIdentity } from '@/components/shared/RecordIdentity'
 import { useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { X } from 'lucide-react'
+import { QueryChips } from '@/components/shared/QueryChips'
 import { toast } from '@/lib/toast'
 import { confirmAction } from '@/lib/confirm'
 import { downloadExport } from '@/lib/exportDownload'
@@ -32,6 +32,7 @@ import { ApiClientError } from '@/api/client'
 import type { LogisticsWaybill } from '@/types/logistics'
 import type { TableColumn } from '@/types'
 import WaybillQueryDialog, { type WaybillQueryValues } from './WaybillQueryDialog'
+import { PackingListOverlay } from '@/components/print/PackingListOverlay'
 import { WAYBILL_STATUS_OPTIONS } from './constants'
 import { todayYmd } from '@/lib/dateTime'
 
@@ -51,11 +52,13 @@ export default function LogisticsPage() {
   const canView = can(PERMISSIONS.LOGISTICS_VIEW)
   const canManage = can(PERMISSIONS.LOGISTICS_MANAGE)
   const canViewCarriers = can(PERMISSIONS.CARRIER_VIEW)
+  const canViewSale = can(PERMISSIONS.SALE_ORDER_VIEW)
 
   const [applied, setApplied] = useState<{ keyword: string; status: string; carrierId: number | null; startDate: string; endDate: string }>({ keyword: '', status: 'all', carrierId: null, startDate: todayYmd(), endDate: todayYmd() })
   const [trackTarget, setTrackTarget] = useState<LogisticsWaybill | null>(null)
   const [trackingInput, setTrackingInput] = useState('')
   const [queryOpen, setQueryOpen] = useState(false)
+  const [packingListTarget, setPackingListTarget] = useState<{ orderId: number; orderNo?: string; taskId?: number | null } | null>(null)
   const filters = {
     keyword: applied.keyword || undefined,
     status: applied.status === 'all' ? undefined : applied.status,
@@ -67,7 +70,7 @@ export default function LogisticsPage() {
     Object.entries(filters).flatMap(([key, value]) => value === undefined ? [] : [[key, String(value)]]),
   )
 
-  const { data, isLoading, isError, error, refetch } = useQuery({
+  const { data, isLoading, isFetching, isError, error, refetch } = useQuery({
     queryKey: ['waybills', applied],
     enabled: canView,
     queryFn: () => getWaybillsApi({
@@ -132,14 +135,25 @@ export default function LogisticsPage() {
       render: (_, row) => {
         const direct = ['sf', 'deppon'].includes(row.platformCode || '')
         const items = []
+        if (canViewSale && row.saleOrderId && row.status !== 5) {
+          items.push({
+            label: '发货清单',
+            afterMenuClose: true,
+            onClick: () => setPackingListTarget({
+              orderId: row.saleOrderId!,
+              orderNo: row.saleOrderNo || undefined,
+              taskId: row.warehouseTaskId ?? null,
+            }),
+          })
+        }
         if (canManage && !direct && (row.status === 1 || row.status === 4)) {
-          items.push({ label: '手工录入快递单号', onClick: () => { setTrackTarget(row); setTrackingInput(row.trackingNo ?? '') } })
+          items.push({ label: '手工录入快递单号', afterMenuClose: true, onClick: () => { setTrackTarget(row); setTrackingInput(row.trackingNo ?? '') } })
         }
         if (canManage && [4, 6].includes(row.status) && row.platformCode) {
           items.push({ label: row.submittedToPlatform || row.status === 6 ? '查询原单' : '重试取号', onClick: () => retryMut.mutate(row.id) })
         }
         if (canManage && ![2, 5].includes(row.status) && !(direct && (row.submittedToPlatform || [3, 6].includes(row.status)))) {
-          items.push({ label: '作废', destructive: true, onClick: () => confirmAction({
+          items.push({ label: '作废', destructive: true, afterMenuClose: true, onClick: () => confirmAction({
             title: '作废运单本地记录', description: `确认作废运单 ${row.waybillNo} 的本地记录？此操作不代表快递官方订单已取消。`, variant: 'destructive', confirmText: '确认作废',
             onConfirm: () => voidMut.mutate(row.id),
           }) })
@@ -147,6 +161,7 @@ export default function LogisticsPage() {
         return (
           <TableActionsMenu
             primaryLabel="详情"
+            rowLabel={row.waybillNo}
             primaryVariant="outline"
             onPrimaryClick={() => nav(`/logistics/${row.id}`)}
             items={items}
@@ -175,7 +190,7 @@ export default function LogisticsPage() {
           <>
             <Button variant="outline" onClick={() => downloadExport('/export/waybills', exportParams).catch(e => toast.error((e as Error).message))}>导出 Excel</Button>
             <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
-            <Button variant="outline" onClick={() => refetch()}>刷新</Button>
+            <Button variant="outline" disabled={isFetching} onClick={() => refetch()}>刷新</Button>
           </>
         }
       />
@@ -187,15 +202,12 @@ export default function LogisticsPage() {
         </div>
         <div className="fc-filter-bar-filters" aria-label="已应用筛选">
           <AppliedDateRange label="创建日期" startDate={applied.startDate} endDate={applied.endDate} onClear={clearDateRange} />
-          {chips.map(c => (
-            <span key={c.key} className="fc-query-chip">
-              {c.label}
-              <button type="button" onClick={c.onRemove} className="text-muted-foreground/70 hover:text-foreground" aria-label={`移除「${c.label}」`}>
-                <X className="h-3 w-3" />
-              </button>
-            </span>
-          ))}
-          {(chips.length > 0 || applied.status !== 'all' || applied.startDate || applied.endDate) && <Button size="sm" variant="ghost" onClick={clearAll}>清空</Button>}
+          <QueryChips
+            inline
+            chips={chips.map(c => ({ key: c.key, text: c.label, onClear: c.onRemove }))}
+            onClearAll={clearAll}
+            showClearAll={chips.length > 0 || applied.status !== 'all' || Boolean(applied.startDate || applied.endDate)}
+          />
         </div>
       </div>
 
@@ -207,6 +219,7 @@ export default function LogisticsPage() {
             columns={columns}
             data={list}
             loading={isLoading}
+            isFetching={isFetching}
             rowKey="id"
             emptyText={chips.length || applied.status !== 'all' || applied.startDate || applied.endDate ? '没有符合条件的运单' : '暂无运单'}
           />
@@ -214,7 +227,7 @@ export default function LogisticsPage() {
         </>
       )}
 
-      <Dialog open={!!trackTarget} onOpenChange={v => { if (!v) { setTrackTarget(null); setTrackingInput('') } }}>
+      <Dialog open={!!trackTarget} onOpenChange={v => { if (!v && !trackMut.isPending) { setTrackTarget(null); setTrackingInput('') } }}>
         <DialogContent className="fc-form-dialog max-w-lg">
           <DialogHeader description={<>{<>运单 {trackTarget?.waybillNo}｜{trackTarget?.carrierName ?? '未指定承运商'}</>}</>}><DialogTitle>录入快递单号</DialogTitle></DialogHeader>
           <div className="fc-form-dialog-body space-y-4 py-3">
@@ -225,8 +238,8 @@ export default function LogisticsPage() {
             </div>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => { setTrackTarget(null); setTrackingInput('') }}>取消</Button>
-            <Button disabled={!trackingInput.trim() || trackMut.isPending} onClick={() => trackMut.mutate()}>保存</Button>
+            <Button variant="outline" disabled={trackMut.isPending} onClick={() => { setTrackTarget(null); setTrackingInput('') }}>取消</Button>
+            <Button loading={trackMut.isPending} disabled={!trackingInput.trim() || trackMut.isPending} onClick={() => trackMut.mutate()}>{trackMut.isPending ? '保存中…' : '保存'}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -239,6 +252,15 @@ export default function LogisticsPage() {
         onClose={() => setQueryOpen(false)}
         onApply={applyQuery}
       />
+
+      {packingListTarget && (
+        <PackingListOverlay
+          saleOrderId={packingListTarget.orderId}
+          orderNo={packingListTarget.orderNo}
+          initialTaskId={packingListTarget.taskId}
+          onClose={() => setPackingListTarget(null)}
+        />
+      )}
     </div>
   )
 }

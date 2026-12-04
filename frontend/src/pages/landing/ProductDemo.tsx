@@ -94,7 +94,7 @@ export default function ProductDemo() {
             <div className="lp-scene-head">
               <div>
                 <span className="lp-scene-kicker">{scene.tag}</span>
-                <h2>{scene.title}</h2>
+                <h3>{scene.title}</h3>
                 <p>{scene.description}</p>
               </div>
               <a

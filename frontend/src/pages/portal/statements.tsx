@@ -26,8 +26,9 @@ export default function PortalStatementsPage() {
   const [draftCustomer, setDraftCustomer] = useState<StatementCustomer | null>(null)
   const [queryOpen, setQueryOpen] = useState(false)
   const [finderOpen, setFinderOpen] = useState(false)
+  const [directPick, setDirectPick] = useState(false)
 
-  const { data, isLoading, isError, error, refetch } = useQuery({
+  const { data, isLoading, isFetching, isError, error, refetch } = useQuery({
     queryKey: ['portal-statements', customer?.id],
     queryFn: () => getPortalStatementsApi({ customerId: customer!.id, page: 1, pageSize: PAGE_SIZE }),
     enabled: !!customer,
@@ -41,9 +42,9 @@ export default function PortalStatementsPage() {
       const r = row as PortalStatementRow
       const start = formatDisplayDate(r.periodStart)
       const end = formatDisplayDate(r.periodEnd)
-      return `${start} ~ ${end}`
+      return <span className="tabular-nums">{start} ~ {end}</span>
     } },
-    { key: 'itemCount', title: '笔数', width: 60 },
+    { key: 'itemCount', title: '笔数', width: 72, align: 'right', render: v => <span className="tabular-nums">{v == null ? '—' : String(v)}</span> },
     { key: 'totalAmount', title: '汇总金额', width: 110, align: 'right', render: v => <span className="font-medium tabular-nums">{money(Number(v))}</span> },
     { key: 'settledAmount', title: '已结算', width: 110, align: 'right', render: v => <span className="tabular-nums">{money(Number(v))}</span> },
     { key: 'balance', title: '未结算', width: 110, align: 'right', render: v => <span className="font-semibold tabular-nums">{money(Number(v))}</span> },
@@ -52,7 +53,7 @@ export default function PortalStatementsPage() {
       const tone = r.status === 3 ? 'success' : r.status === 2 ? 'active' : 'draft'
       return <SoftStatusLabel label={r.statusName} tone={tone} />
     } },
-    { key: 'createdAt', title: '创建时间', width: 150, render: v => formatDisplayDateTime(v) },
+    { key: 'createdAt', title: '创建时间', width: 150, render: v => <span className="tabular-nums">{formatDisplayDateTime(v)}</span> },
   ]
 
   return (
@@ -70,23 +71,43 @@ export default function PortalStatementsPage() {
         onApply={() => { setCustomer(draftCustomer); setQueryOpen(false) }}>
         <QueryFormLayout>
           <PickerField className="h-9" label="对账客户" value={draftCustomer?.name ?? ''} placeholder="选择要查看的客户"
-            onOpen={() => setFinderOpen(true)} onClear={() => setDraftCustomer(null)} />
+            onOpen={() => { setDirectPick(false); setFinderOpen(true) }} onClear={() => setDraftCustomer(null)} />
         </QueryFormLayout>
       </QueryDialog>
-      <CustomerFinder open={finderOpen} onClose={() => setFinderOpen(false)}
-        onConfirm={result => setDraftCustomer({ id: result.id, name: result.name })} />
+      <CustomerFinder open={finderOpen} onClose={() => { setFinderOpen(false); setDirectPick(false) }}
+        onConfirm={result => {
+          const picked = { id: result.id, name: result.name }
+          if (directPick) {
+            setCustomer(picked)
+            setDraftCustomer(picked)
+            setDirectPick(false)
+          } else {
+            setDraftCustomer(picked)
+          }
+        }} />
 
       {customer && (isError ? <QueryErrorState error={error} onRetry={() => void refetch()} title="对账单加载失败" /> : <DataTable
         columns={columns} fluid virtualized scrollLabel="客户对账单表格" columnStorageKey="portal-statements:v1"
         data={data?.list ?? []}
         loading={isLoading}
+        isFetching={isFetching}
         emptyText="该客户暂无对账单"
       />)}
 
       {customer && data && !isLoading && !isError && <ListSummary total={total} unit="张" />}
 
-      {!customer && <EmptyState icon={<FileText className="h-8 w-8" />} title="先选择一位客户"
-        description="点击右上角「查询」选择客户，查看每期对账单的金额、已结算与未结算金额。" />}
+      {!customer && (
+        <EmptyState
+          icon={<FileText className="h-8 w-8" aria-hidden="true" />}
+          title="先选择一位客户"
+          description="选择客户后即可查看每期对账单的汇总金额、已结算与未结算余额。"
+          action={
+            <Button type="button" onClick={() => { setDirectPick(true); setFinderOpen(true) }}>
+              选择客户
+            </Button>
+          }
+        />
+      )}
     </div>
   )
 }

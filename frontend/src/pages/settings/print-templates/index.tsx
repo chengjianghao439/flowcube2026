@@ -43,7 +43,7 @@ export default function PrintTemplatesPage() {
       if (!can(PERMISSIONS.PRINT_TEMPLATE_MANAGE)) throw new Error('没有管理打印模板权限')
       return deletePrintTemplateApi(id, { skipGlobalError: true })
     },
-    onSuccess: () => { toast.success('已删除'); invalidate() },
+    onSuccess: () => { toast.success('已删除'); setDeleteTarget(null); invalidate() },
     onError: () => toast.error('删除失败'),
   })
 
@@ -66,7 +66,7 @@ export default function PrintTemplatesPage() {
     { key: 'isDefault', title: '默认', width: 80,
       render: v => v ? <SoftStatusLabel label="默认" tone="active" /> : <span className="text-muted-foreground">—</span> },
     { key: 'createdAt', title: '创建时间', width: 160,
-      render: v => formatDisplayDateTime(v) },
+      render: v => <span className="tabular-nums">{formatDisplayDateTime(v)}</span> },
     {
       key: 'id', title: '操作', width: 120,
       render: (_, row) => canManage ? (
@@ -75,7 +75,7 @@ export default function PrintTemplatesPage() {
           primaryVariant="outline"
           onPrimaryClick={() => goToEdit(row)}
           items={[
-            { label: '删除', destructive: true, onClick: () => setDeleteTarget(row) },
+            { label: '删除', destructive: true, afterMenuClose: true, onClick: () => setDeleteTarget(row) },
           ]}
         />
       ) : <Button size="sm" variant="outline" onClick={() => goToEdit(row)}>查看</Button>,
@@ -108,7 +108,8 @@ export default function PrintTemplatesPage() {
         description={`确认删除模板「${deleteTarget?.name}」？`}
         variant="destructive"
         confirmText="确认删除"
-        onConfirm={() => { deleteMut.mutate(deleteTarget!.id); setDeleteTarget(null) }}
+        loading={deleteMut.isPending}
+        onConfirm={() => { if (deleteTarget) deleteMut.mutate(deleteTarget.id) }}
         onCancel={() => setDeleteTarget(null)}
       />
     </div>

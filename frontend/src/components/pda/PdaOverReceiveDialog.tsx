@@ -9,6 +9,7 @@
  * 让「无脑连点」这条路走不通。
  */
 import { useState, useId } from 'react'
+import { Button } from '@/components/ui/button'
 import PdaDialog from './PdaDialog'
 
 const OVER_RECEIVE_REASONS = [
@@ -42,25 +43,29 @@ export default function PdaOverReceiveDialog({
 
   return (
     <PdaDialog title="确认超收" description={productName} titleClassName="text-destructive-ink" onDismiss={onCancel} footer={
-        <div className="flex gap-2">
-          <button
+        <div className="flex flex-wrap gap-2">
+          <Button
             type="button"
+            variant="outline"
+            size="pda"
             onClick={onCancel}
-            className="h-12 flex-1 rounded-xl border border-border text-base font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="flex-1 rounded-xl px-4 text-base font-medium"
           >
             取消
-          </button>
-          <button
+          </Button>
+          <Button
             type="button"
+            variant="destructive"
+            size="pda"
             disabled={!reason}
             onClick={() => reason && onConfirm(reason)}
-            className="h-12 flex-1 rounded-xl bg-destructive text-base font-semibold text-destructive-foreground disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="flex-1 rounded-xl px-4 text-base font-semibold"
           >
             确认超收登记
-          </button>
+          </Button>
         </div>
     }>
-        <div className="mt-3 rounded-xl bg-muted/50 p-3 text-sm space-y-1">
+        <div className="rounded-xl bg-muted/50 p-3 text-sm space-y-1">
           <div className="flex justify-between"><span className="text-muted-foreground">应到</span><span className="tabular-nums">{orderedQty} {unit}</span></div>
           <div className="flex justify-between"><span className="text-muted-foreground">已收</span><span className="tabular-nums">{receivedQty} {unit}</span></div>
           <div className="flex justify-between"><span className="text-muted-foreground">本次</span><span className="tabular-nums">{thisQty} {unit}</span></div>
@@ -84,7 +89,7 @@ export default function PdaOverReceiveDialog({
               onClick={() => setReason(item.code)}
               className={`min-h-11 w-full rounded-xl border px-3 py-2.5 text-left text-sm transition motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                 reason === item.code
-                  ? 'border-primary bg-primary/10 font-medium text-primary'
+                  ? 'border-primary bg-accent font-medium text-accent-foreground'
                   : 'border-border bg-background'
               }`}
             >

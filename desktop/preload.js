@@ -28,6 +28,28 @@ contextBridge.exposeInMainWorld('flowcubeDesktop', {
       ipcRenderer.removeListener('flowcube:update-state', handler)
     }
   },
+  /** 订阅主进程计算的工作区安全内边距（Windows 最大化客户区超出任务栏工作区时补偿） */
+  subscribeWorkAreaInset: (cb) => {
+    if (typeof cb !== 'function') return () => {}
+    let active = true
+    let receivedEvent = false
+    const deliver = (payload) => {
+      if (!active || !payload) return
+      try { cb(payload) } catch { /* 消费者异常不得影响 IPC */ }
+    }
+    const handler = (_event, payload) => {
+      receivedEvent = true
+      deliver(payload)
+    }
+    ipcRenderer.on('flowcube:workarea-inset', handler)
+    ipcRenderer.invoke('flowcube:get-workarea-inset').then(payload => {
+      if (!receivedEvent) deliver(payload)
+    }).catch(() => {})
+    return () => {
+      active = false
+      ipcRenderer.removeListener('flowcube:workarea-inset', handler)
+    }
+  },
   getAppVersion: () => ipcRenderer.invoke('flowcube:get-app-version'),
   isPackaged: () => ipcRenderer.invoke('flowcube:is-packaged'),
   cancelUpdateDownload: () => ipcRenderer.invoke('flowcube:cancel-update-download'),
@@ -38,6 +60,12 @@ contextBridge.exposeInMainWorld('flowcubeDesktop', {
   /** ERP 引导完成后的 API 根，供主进程触发自动更新（避免早于 localStorage 写入的竞态） */
   notifyApiOriginReady: (origin) => {
     ipcRenderer.send('flowcube:api-origin-ready', origin)
+  },
+  /** 渲染层主题偏好同步至主进程（驱动 nativeTheme 标题栏/系统框与窗口背景色防白闪） */
+  setThemePreference: (preference) => {
+    if (preference === 'light' || preference === 'dark' || preference === 'system') {
+      ipcRenderer.send('flowcube:set-theme', preference)
+    }
   },
   /** 渲染层在已自行确认后请求关闭（如将来菜单「退出」） */
   acceptClose: () => {

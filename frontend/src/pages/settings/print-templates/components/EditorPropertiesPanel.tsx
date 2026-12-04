@@ -67,7 +67,7 @@ export function PropertiesPanel({ el, multiCount, isLabel, canvasW, canvasH, onC
                 ['vmiddle', <AlignVerticalJustifyCenter className="size-3.5" />, '垂直居中'],
                 ['bottom', <AlignVerticalJustifyEnd className="size-3.5" />, '底对齐'],
               ] as [AlignDir, React.ReactNode, string][]).map(([dir, icon, title]) => (
-                <Button key={dir} size="sm" variant="outline" className="p-0" title={title} aria-label={`对齐：${title}`}
+                <Button key={dir} type="button" size="sm" variant="outline" className="p-0" title={title} aria-label={`对齐：${title}`}
                   onClick={() => onAlign(dir)}>
                   {icon}
                 </Button>
@@ -77,17 +77,17 @@ export function PropertiesPanel({ el, multiCount, isLabel, canvasW, canvasH, onC
           <div className="space-y-1.5">
             <label className="text-xs font-medium text-muted-foreground">等距分布（需 ≥3 项）</label>
             <div className="grid grid-cols-2 gap-1">
-              <Button size="sm" variant="outline" className="p-0" title="垂直等距"
+              <Button type="button" size="sm" variant="outline" className="p-0" title="垂直等距"
                 disabled={multiCount < 3} onClick={() => onDistribute('vertical')} aria-label="垂直等距分布">
                 <AlignVerticalSpaceAround className="size-3.5" />
               </Button>
-              <Button size="sm" variant="outline" className="p-0" title="水平等距"
+              <Button type="button" size="sm" variant="outline" className="p-0" title="水平等距"
                 disabled={multiCount < 3} onClick={() => onDistribute('horizontal')} aria-label="水平等距分布">
                 <AlignHorizontalSpaceAround className="size-3.5" />
               </Button>
             </div>
           </div>
-          <Button size="sm" variant="outline" className="w-full text-destructive-ink hover:text-destructive-ink"
+          <Button type="button" size="sm" variant="outline" className="w-full text-destructive-ink hover:text-destructive-ink"
             onClick={() => onDeleteMulti()}>
             删除选中项 (Delete)
           </Button>
@@ -102,7 +102,7 @@ export function PropertiesPanel({ el, multiCount, isLabel, canvasW, canvasH, onC
     <div className="flex w-60 shrink-0 flex-col overflow-hidden border-l bg-muted/20">
       <div className="flex items-center justify-between border-b px-4 py-3">
         <p className="text-sm font-medium text-foreground">属性面板</p>
-        <Button size="sm" variant="ghost" className="size-7 p-0 text-destructive-ink hover:text-destructive-ink" aria-label="删除该元素"
+        <Button type="button" size="sm" variant="ghost" className="size-7 p-0 text-destructive-ink hover:text-destructive-ink" aria-label="删除该元素"
           onClick={() => onDelete(el.id)}>
           <Trash2 className="size-3.5" />
         </Button>
@@ -110,8 +110,9 @@ export function PropertiesPanel({ el, multiCount, isLabel, canvasW, canvasH, onC
 
       <div className="flex-1 overflow-y-auto p-4 space-y-5">
         <div className="space-y-1.5">
-          <label className="text-xs font-medium text-muted-foreground">显示标签</label>
+          <label htmlFor={`${controlId}-label`} className="text-xs font-medium text-muted-foreground">显示标签</label>
           <Input
+            id={`${controlId}-label`}
             value={el.label}
             onFocus={onEndInputEdit}
             onChange={e => onChange(el.id, { label: e.target.value }, 'label')}
@@ -154,7 +155,7 @@ export function PropertiesPanel({ el, multiCount, isLabel, canvasW, canvasH, onC
               ['vmiddle', <AlignVerticalJustifyCenter className="size-3.5" />, '垂直居中'],
               ['bottom', <AlignVerticalJustifyEnd className="size-3.5" />, '底对齐'],
             ] as [AlignDir, React.ReactNode, string][]).map(([dir, icon, title]) => (
-              <Button key={dir} size="sm" variant="outline" className="flex-1 p-0" title={title}
+              <Button key={dir} type="button" size="sm" variant="outline" className="flex-1 p-0" title={title} aria-label={`对齐：${title}`}
                 onClick={() => onAlign(dir)}>
                 {icon}
               </Button>
@@ -165,12 +166,12 @@ export function PropertiesPanel({ el, multiCount, isLabel, canvasW, canvasH, onC
         {el.type === 'barcode' && (
           <div className="space-y-3">
             <div className="space-y-1.5">
-              <label className="text-xs font-medium text-muted-foreground">码制</label>
+              <label htmlFor={`${controlId}-symbology`} className="text-xs font-medium text-muted-foreground">码制</label>
               <Select
                 value={el.barcodeSymbology ?? 'code128'}
                 onValueChange={v => onChange(el.id, { barcodeSymbology: v as 'code128' | 'ean13' })}
               >
-                <SelectTrigger className="h-7 py-1 text-xs"><SelectValue /></SelectTrigger>
+                <SelectTrigger id={`${controlId}-symbology`} aria-label="码制" className="h-7 py-1 text-xs"><SelectValue /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="code128">Code 128（通用）</SelectItem>
                   <SelectItem value="ean13">EAN-13（13 位数字）</SelectItem>
@@ -212,6 +213,7 @@ export function PropertiesPanel({ el, multiCount, isLabel, canvasW, canvasH, onC
                   />
                 </div>
                 <Button
+                  type="button"
                   size="sm" variant={el.fontWeight === 'bold' ? 'default' : 'outline'}
                   className="size-7 p-0"
                   aria-label="加粗"
@@ -310,7 +312,7 @@ export function PropertiesPanel({ el, multiCount, isLabel, canvasW, canvasH, onC
                   <div key={key} className="flex items-center gap-1.5 text-xs">
                     <button
                       type="button"
-                      className="rounded p-0.5 text-muted-foreground/60 hover:text-foreground disabled:opacity-30"
+                      className="rounded p-0.5 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-30"
                       title="向左调整顺序"
                       aria-label={`上移列 ${def.label}`}
                       disabled={idx === 0}
@@ -321,11 +323,11 @@ export function PropertiesPanel({ el, multiCount, isLabel, canvasW, canvasH, onC
                         onChange(el.id, { tableColumns: next })
                       }}
                     >
-                      <ChevronUp className="size-3.5" />
+                      <ChevronUp className="size-3.5" aria-hidden="true" />
                     </button>
                     <button
                       type="button"
-                      className="rounded p-0.5 text-muted-foreground/60 hover:text-foreground disabled:opacity-30"
+                      className="rounded p-0.5 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-30"
                       title="向右调整顺序"
                       aria-label={`下移列 ${def.label}`}
                       disabled={idx === (el.tableColumns ?? []).length - 1}
@@ -336,7 +338,7 @@ export function PropertiesPanel({ el, multiCount, isLabel, canvasW, canvasH, onC
                         onChange(el.id, { tableColumns: next })
                       }}
                     >
-                      <ChevronDown className="size-3.5" />
+                      <ChevronDown className="size-3.5" aria-hidden="true" />
                     </button>
                     <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
                       <input
@@ -376,7 +378,7 @@ export function PropertiesPanel({ el, multiCount, isLabel, canvasW, canvasH, onC
                   <button
                     key={col.key}
                     type="button"
-                    className="rounded-md border border-border/60 bg-background px-2 py-1 text-xs text-muted-foreground hover:border-primary/50 hover:text-foreground"
+                    className="rounded-md border border-border/60 bg-background px-2 py-1 text-xs text-muted-foreground hover:border-primary/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     onClick={() => onChange(el.id, { tableColumns: [...(el.tableColumns ?? []), col.key] })}
                   >
                     + {col.label}
@@ -390,8 +392,9 @@ export function PropertiesPanel({ el, multiCount, isLabel, canvasW, canvasH, onC
               {customCols.map(key => (
                 <div key={key} className="flex items-center justify-between rounded-md border border-dashed px-2 py-1">
                   <span className="font-mono text-xs">{key}</span>
-                  <Button size="sm" variant="ghost" className="size-5 p-0 text-muted-foreground hover:text-destructive-ink"
+                  <Button type="button" size="sm" variant="ghost" className="size-5 p-0 text-muted-foreground hover:text-destructive-ink"
                     title="移除自定义列"
+                    aria-label={`移除自定义列 ${key}`}
                     onClick={() => {
                       const cols = el.tableColumns ?? []
                       const widths = { ...(el.tableColumnWidths ?? {}) }

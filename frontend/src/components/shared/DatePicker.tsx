@@ -43,8 +43,25 @@ interface DatePickerProps {
   disabled?: boolean
 }
 
+const WRAPPER_LAYOUT_RE = /^(?:(?:sm|md|lg|xl|2xl):)?(?:w-|min-w-|max-w-|flex(?:$|-)|basis-|grow(?:$|-)|shrink(?:$|-)|col-span-)/
+
+function splitPickerClasses(className?: string) {
+  if (!className) return { wrapper: 'w-full', input: undefined as string | undefined }
+  const wrapperTokens: string[] = []
+  const inputTokens: string[] = []
+  for (const token of className.trim().split(/\s+/)) {
+    if (!token) continue
+    if (WRAPPER_LAYOUT_RE.test(token)) wrapperTokens.push(token)
+    else inputTokens.push(token)
+  }
+  const hasWidthOrFlex = wrapperTokens.some(t => /(?:^|:)(?:w-|flex(?:$|-)|basis-)/.test(t))
+  if (!hasWidthOrFlex) wrapperTokens.unshift('w-full')
+  return { wrapper: wrapperTokens.join(' '), input: inputTokens.join(' ') || undefined }
+}
+
 /** 统一日期选择控件：可直接输入 yyyy-MM-dd，也可点击日历图标弹出选择——跨度大时打字比翻页快 */
 export function DatePicker({ id, 'aria-label': ariaLabel, 'aria-invalid': invalid, 'aria-describedby': describedBy, value, onChange, onEnter, min, max, placeholder = 'yyyy-mm-dd', className, disabled }: DatePickerProps) {
+  const { wrapper: wrapperLayoutClass, input: inputClass } = splitPickerClasses(className)
   const [open, setOpen] = React.useState(false)
   const inputRef = React.useRef<HTMLInputElement>(null)
   const errorId = React.useId()
@@ -84,6 +101,7 @@ export function DatePicker({ id, 'aria-label': ariaLabel, 'aria-invalid': invali
   }
 
   return (
+    <span className={cn('fc-date-picker-wrap block max-w-full', wrapperLayoutClass)}>
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverAnchor asChild>
         <div className="fc-date-picker relative flex items-center">
@@ -107,6 +125,11 @@ export function DatePicker({ id, 'aria-label': ariaLabel, 'aria-invalid': invali
             onBlur={commitText}
             onInvalid={() => setShowError(true)}
             onKeyDown={e => {
+              if ((e.key === 'ArrowDown' || (e.altKey && e.key === 'ArrowDown')) && !open && !disabled) {
+                e.preventDefault()
+                setOpen(true)
+                return
+              }
               if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
                 e.preventDefault()
                 if (e.currentTarget.validity.customError) {
@@ -126,7 +149,7 @@ export function DatePicker({ id, 'aria-label': ariaLabel, 'aria-invalid': invali
             className={cn(
               'h-9 w-full rounded-md border border-input bg-background py-2 pl-9 pr-3 text-sm ring-offset-background placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50',
               (invalid || showError) && 'border-destructive/60',
-              className,
+              inputClass,
             )}
           />
           {/* Input comes first so an enclosing label identifies the date,
@@ -172,14 +195,14 @@ export function DatePicker({ id, 'aria-label': ariaLabel, 'aria-invalid': invali
           <div className="fc-date-footer flex shrink-0 items-center justify-between border-t px-3 py-2">
             <button
               type="button"
-              className="text-sm text-primary hover:underline"
+              className="rounded-sm text-sm text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               onClick={() => { acceptValue(''); setOpen(false) }}
             >
               清除
             </button>
             <button
               type="button"
-              className="text-sm text-primary hover:underline"
+              className="rounded-sm text-sm text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               onClick={() => { acceptValue(format(new Date(), DATE_FMT)); setOpen(false) }}
             >
               今天
@@ -187,7 +210,8 @@ export function DatePicker({ id, 'aria-label': ariaLabel, 'aria-invalid': invali
           </div>
         </div>
       </PopoverContent>
-      {showError && <p id={errorId} role="alert" className="mt-1 text-xs text-destructive-ink">{INVALID_DATE_MESSAGE}</p>}
     </Popover>
+    {showError && <span id={errorId} role="alert" className="mt-1 block text-xs text-destructive-ink">{INVALID_DATE_MESSAGE}</span>}
+    </span>
   )
 }

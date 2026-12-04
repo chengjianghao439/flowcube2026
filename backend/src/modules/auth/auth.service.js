@@ -130,6 +130,8 @@ async function login(username, password) {
       roleId: user.role_id,
       roleName: user.role_name,
       avatar: user.avatar,
+      hasAvatar: Boolean(user.avatar_data || user.has_avatar),
+      avatarUpdatedAt: user.avatar_updated_at || null,
       permissions,
     },
   }
@@ -146,6 +148,8 @@ async function getMe(userId) {
     roleId: user.role_id,
     roleName: user.role_name,
     avatar: user.avatar,
+    hasAvatar: Boolean(user.has_avatar || user.avatar_data),
+    avatarUpdatedAt: user.avatar_updated_at || null,
     permissions,
   }
 }

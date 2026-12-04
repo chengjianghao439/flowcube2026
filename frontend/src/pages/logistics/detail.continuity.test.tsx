@@ -87,25 +87,25 @@ test.each(['fetching', 'error', 'paused'] as const)('5分钟缓存重开%s不能
 })
 test('隐藏标签不操作，激活时重读当前单且失败后保留已打开录入草稿', async () => {
   await render('/logistics/7'); await act(async () => button('手工录入快递单号')!.click())
-  const input = document.querySelector<HTMLInputElement>('#logistics-detail-tracking-number')!
+  const input = document.querySelector<HTMLInputElement>('input[id$="-tracking-number"]')!
   await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'DRAFT-7'); input.dispatchEvent(new Event('input', { bubbles: true })) })
   vi.mocked(getWaybillDetailApi).mockRejectedValue(new Error('后台读失败')); await act(async () => { await qc.invalidateQueries({ queryKey: ['waybill', 7] }) }); await settle()
-  expect(document.querySelector<HTMLInputElement>('#logistics-detail-tracking-number')?.value).toBe('DRAFT-7'); expect(button('保存')?.disabled).toBe(true); expect(setWaybillTrackingApi).not.toHaveBeenCalled()
+  expect(document.querySelector<HTMLInputElement>('input[id$="-tracking-number"]')?.value).toBe('DRAFT-7'); expect(button('保存')?.disabled).toBe(true); expect(setWaybillTrackingApi).not.toHaveBeenCalled()
   controls.active = false; await render('/logistics/7'); expect(button('SO-28')).toBeUndefined()
   controls.active = true; vi.mocked(getWaybillDetailApi).mockResolvedValue(waybill()); await render('/logistics/7'); expect(getWaybillDetailApi).toHaveBeenCalledTimes(3)
-  await render('/logistics/8'); expect(document.querySelector<HTMLInputElement>('#logistics-detail-tracking-number')?.value).toBe('DRAFT-7'); expect(button('保存')?.disabled).toBe(true)
+  await render('/logistics/8'); expect(document.querySelector<HTMLInputElement>('input[id$="-tracking-number"]')?.value).toBe('DRAFT-7'); expect(button('保存')?.disabled).toBe(true)
 })
 test('寄件资料后台失败保留输入并禁止保存，不重新下单', async () => {
   vi.mocked(getWaybillDetailApi).mockResolvedValue(waybill({ platformCode: 'deppon', freightType: 1, shipment: { sender: contact, receiver: contact, cargoName: '配件', productCode: 'DJBK', deliveryType: '3', packages: [{ id: 1 }] } }))
   await render('/logistics/7'); await act(async () => button('补充寄件资料')!.click())
-  const input = document.querySelector<HTMLInputElement>('#shipment-cargo')!
+  const input = document.querySelector<HTMLInputElement>('input[id$="-shipment-cargo"]')!
   await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, '未保存资料'); input.dispatchEvent(new Event('input', { bubbles: true })) })
   vi.mocked(getWaybillDetailApi).mockRejectedValue(new Error('后台失败')); await act(async () => { await qc.invalidateQueries({ queryKey: ['waybill', 7] }) }); await settle()
-  expect(document.querySelector<HTMLInputElement>('#shipment-cargo')?.value).toBe('未保存资料'); expect(button('保存并提交下单')?.disabled).toBe(true); expect(updateWaybillShipmentApi).not.toHaveBeenCalled()
+  expect(document.querySelector<HTMLInputElement>('input[id$="-shipment-cargo"]')?.value).toBe('未保存资料'); expect(button('保存并提交下单')?.disabled).toBe(true); expect(updateWaybillShipmentApi).not.toHaveBeenCalled()
   await render('/logistics/8?focus=source')
-  expect(document.querySelector<HTMLInputElement>('#shipment-cargo')?.value).toBe('未保存资料'); expect(button('保存并提交下单')?.disabled).toBe(true)
+  expect(document.querySelector<HTMLInputElement>('input[id$="-shipment-cargo"]')?.value).toBe('未保存资料'); expect(button('保存并提交下单')?.disabled).toBe(true)
   qc.setQueryData(['waybill', 8], waybill({ id: 9 })); await settle()
-  expect(document.querySelector<HTMLInputElement>('#shipment-cargo')?.value).toBe('未保存资料'); expect(button('保存并提交下单')?.disabled).toBe(true); expect(updateWaybillShipmentApi).not.toHaveBeenCalled()
+  expect(document.querySelector<HTMLInputElement>('input[id$="-shipment-cargo"]')?.value).toBe('未保存资料'); expect(button('保存并提交下单')?.disabled).toBe(true); expect(updateWaybillShipmentApi).not.toHaveBeenCalled()
 })
 test.each([
   [{ status: 1 }, '手工录入快递单号'], [{ status: 4 }, '手工录入快递单号'],

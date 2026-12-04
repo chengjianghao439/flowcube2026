@@ -14,7 +14,7 @@ import { confirmDirtyLeave } from '@/lib/unsavedChanges'
 import { SectionCard } from '@/components/shared/SectionCard'
 import { useContext, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Loader2, Save, ShoppingCart } from 'lucide-react'
+import { Loader2, Save, ShoppingCart, Trash2 } from 'lucide-react'
 import { ActionBar } from '@/components/shared/ActionBar'
 import { TabPathContext } from '@/components/layout/TabPathContext'
 import { Button } from '@/components/ui/button'
@@ -203,7 +203,7 @@ export default function InboundTaskCreatePage() {
             {can(PERMISSIONS.INBOUND_ORDER_CREATE) && <Button onClick={() => { void submit() }} disabled={blocked} className="gap-1.5">
               {createInbound.busy ? (
                 <>
-                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <Loader2 className="h-4 w-4 motion-safe:animate-spin" />
                   创建中…
                 </>
               ) : (
@@ -282,11 +282,11 @@ export default function InboundTaskCreatePage() {
                     <td className="text-right tabular-nums">{unitPrice(item.unitPrice)}</td>
                     <td className="text-center"><Button type="button" variant="ghost" size="sm" data-entry-field={warehouseField}
                       aria-describedby={warehouseError ? errorId(warehouseField) : undefined} className="h-8 w-8 p-0 text-muted-foreground hover:text-destructive-ink"
-                      disabled={blocked} aria-label={`删除 ${item.purchaseOrderNo} ${item.productName}`} onClick={() => removeLine(item.purchaseItemId)}>✕</Button></td>
+                      disabled={blocked} aria-label={`删除 ${item.purchaseOrderNo} ${item.productName}`} onClick={() => removeLine(item.purchaseItemId)}><Trash2 className="h-4 w-4" aria-hidden /></Button></td>
                   </tr>
                 }} />
               </div>
-              <div className="desktop-order-total border-t border-border px-3 py-2 text-sm text-muted-body">商品明细：{selectedRows.length} 行</div>
+              <div className="desktop-order-total border-t border-border px-3 py-2 text-sm tabular-nums text-muted-body">商品明细：{selectedRows.length} 行</div>
             </>
           )}
       </SectionCard>

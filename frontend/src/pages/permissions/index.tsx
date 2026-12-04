@@ -1,10 +1,12 @@
-import { useState, useEffect, useMemo, useRef } from 'react'
-import { Check, Copy, Lock, Plus, Trash2 } from 'lucide-react'
+import { useState, useEffect, useId, useMemo, useRef } from 'react'
+import { Check, Copy, Lock, Plus, Search, Trash2, X } from 'lucide-react'
 import xiaomanLogo from '@/assets/brand/xiaoman-logo.svg'
 import { toast } from '@/lib/toast'
 import PageHeader from '@/components/shared/PageHeader'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
+import { EmptyState } from '@/components/shared/EmptyState'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
+import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -22,6 +24,7 @@ import { visibleRoles } from '@/lib/visibleRoles'
 
 /** 复制角色弹窗：输入新角色编码/名称/备注，成功后角色列表自动刷新 */
 function DuplicateRoleDialog({ role, onClose }: { role: Role | null; onClose: () => void }) {
+  const idPrefix = useId()
   const [code, setCode] = useState('')
   const [name, setName] = useState('')
   const [remark, setRemark] = useState('')
@@ -51,32 +54,32 @@ function DuplicateRoleDialog({ role, onClose }: { role: Role | null; onClose: ()
   }
 
   return (
-    <Dialog open={!!role} onOpenChange={(open) => { if (!open) onClose() }}>
+    <Dialog open={!!role} onOpenChange={(open) => { if (!open && !dup.isPending) onClose() }}>
       <DialogContent className="fc-form-dialog sm:max-w-md">
-        <DialogHeader description={<>{<>复制会连同该角色的全部权限一起带入新角色，之后可在本页单独调整。</>}</>}>
+        <DialogHeader description="复制会连同该角色的全部权限一起带入新角色，之后可在本页单独调整。">
           <DialogTitle>复制角色</DialogTitle>
         </DialogHeader>
         <div className="fc-form-dialog-body space-y-3 py-2">
           <div>
-            <Label>源角色</Label>
-            <Input value={role?.name ?? ''} disabled className="mt-1 bg-muted/50" />
+            <Label htmlFor={`${idPrefix}-source`}>源角色</Label>
+            <Input id={`${idPrefix}-source`} value={role?.name ?? ''} disabled className="mt-1 bg-muted/50" />
           </div>
           <div>
-            <Label>角色编码 *</Label>
-            <Input className="mt-1" value={code} onChange={e => setCode(e.target.value)} placeholder="如 warehouse_manager_copy" maxLength={50} />
+            <Label htmlFor={`${idPrefix}-code`}>角色编码 *</Label>
+            <Input id={`${idPrefix}-code`} className="mt-1" value={code} onChange={e => setCode(e.target.value)} placeholder="如 warehouse_manager_copy" maxLength={50} />
           </div>
           <div>
-            <Label>角色名称 *</Label>
-            <Input className="mt-1" value={name} onChange={e => setName(e.target.value)} placeholder="如 仓库管理员（副本）" maxLength={50} />
+            <Label htmlFor={`${idPrefix}-name`}>角色名称 *</Label>
+            <Input id={`${idPrefix}-name`} className="mt-1" value={name} onChange={e => setName(e.target.value)} placeholder="如 仓库管理员（副本）" maxLength={50} />
           </div>
           <div>
-            <Label>备注</Label>
-            <Input className="mt-1" value={remark} onChange={e => setRemark(e.target.value)} maxLength={255} />
+            <Label htmlFor={`${idPrefix}-remark`}>备注</Label>
+            <Input id={`${idPrefix}-remark`} className="mt-1" value={remark} onChange={e => setRemark(e.target.value)} maxLength={255} />
           </div>
 
         </div>
         <DialogFooter>
-          <Button variant="outline" onClick={onClose}>取消</Button>
+          <Button variant="outline" disabled={dup.isPending} onClick={onClose}>取消</Button>
           <Button onClick={submit} disabled={dup.isPending || !code.trim() || !name.trim()}>
             {dup.isPending ? '复制中…' : '确认复制'}
           </Button>
@@ -88,6 +91,7 @@ function DuplicateRoleDialog({ role, onClose }: { role: Role | null; onClose: ()
 
 /** 新增角色弹窗：编码/名称/备注 */
 function CreateRoleDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const idPrefix = useId()
   const [code, setCode] = useState('')
   const [name, setName] = useState('')
   const [remark, setRemark] = useState('')
@@ -103,27 +107,27 @@ function CreateRoleDialog({ open, onClose }: { open: boolean; onClose: () => voi
   }
 
   return (
-    <Dialog open={open} onOpenChange={(v) => { if (!v) onClose() }}>
+    <Dialog open={open} onOpenChange={(v) => { if (!v && !createRole.isPending) onClose() }}>
       <DialogContent className="fc-form-dialog sm:max-w-md">
         <DialogHeader>
           <DialogTitle>新增角色</DialogTitle>
         </DialogHeader>
         <div className="fc-form-dialog-body space-y-3 py-2">
           <div>
-            <Label>角色编码 *</Label>
-            <Input value={code} onChange={e => setCode(e.target.value)} placeholder="如 warehouse_manager" maxLength={50} />
+            <Label htmlFor={`${idPrefix}-code`}>角色编码 *</Label>
+            <Input id={`${idPrefix}-code`} className="mt-1" value={code} onChange={e => setCode(e.target.value)} placeholder="如 warehouse_manager" maxLength={50} />
           </div>
           <div>
-            <Label>角色名称 *</Label>
-            <Input value={name} onChange={e => setName(e.target.value)} placeholder="如 仓库管理员" maxLength={50} />
+            <Label htmlFor={`${idPrefix}-name`}>角色名称 *</Label>
+            <Input id={`${idPrefix}-name`} className="mt-1" value={name} onChange={e => setName(e.target.value)} placeholder="如 仓库管理员" maxLength={50} />
           </div>
           <div>
-            <Label>备注</Label>
-            <Input value={remark} onChange={e => setRemark(e.target.value)} maxLength={255} />
+            <Label htmlFor={`${idPrefix}-remark`}>备注</Label>
+            <Input id={`${idPrefix}-remark`} className="mt-1" value={remark} onChange={e => setRemark(e.target.value)} maxLength={255} />
           </div>
         </div>
         <DialogFooter>
-          <Button variant="outline" onClick={onClose}>取消</Button>
+          <Button variant="outline" disabled={createRole.isPending} onClick={onClose}>取消</Button>
           <Button onClick={submit} disabled={createRole.isPending || !code.trim() || !name.trim()}>
             {createRole.isPending ? '保存中…' : '保存'}
           </Button>
@@ -141,15 +145,16 @@ export default function PermissionsPage() {
   const [createOpen, setCreateOpen] = useState(false)
   const [delTarget, setDelTarget] = useState<Role | null>(null)
   const [perms, setPerms] = useState<Set<string>>(new Set())
+  const [permSearch, setPermSearch] = useState('')
   /** 默认态=只读查看权限；点「编辑」才可勾选，保存成功后自动回到默认态 */
   const [editing, setEditing] = useState(false)
   /** 最新勾选（保存回执判断用）：与提交内容一致才回到默认态 */
   const permsRef = useRef(perms)
   permsRef.current = perms
 
-  const { data: roles, isError: rolesFailed } = useRoles()
+  const { data: roles, isError: rolesFailed, error: rolesError, refetch: refetchRoles } = useRoles()
   const { data: rolePerms, isLoading, isError, error, refetch } = useRolePermissions(selectedRole)
-  const { mutate: deleteRole } = useDeleteRole()
+  const { mutate: deleteRole, isPending: deletePending = false } = useDeleteRole()
 
   /** 当前角色的权限基线：用于「是否改过」判断与「取消编辑」回滚 */
   const [editBaseline, setEditBaseline] = useState<Set<string>>(() => new Set())
@@ -168,6 +173,32 @@ export default function PermissionsPage() {
     if (!ready || !editing) return
     setPerms(p => { const n = new Set(p); if (n.has(code)) n.delete(code); else n.add(code); return n })
   }
+
+  const toggleGroup = (codes: string[], selectAll: boolean) => {
+    if (!ready || !editing) return
+    setPerms(p => {
+      const n = new Set(p)
+      for (const code of codes) {
+        if (selectAll) n.add(code)
+        else n.delete(code)
+      }
+      return n
+    })
+  }
+
+  const normalizedPermQuery = permSearch.trim().toLowerCase()
+  const filteredGroups = useMemo(() => {
+    if (!normalizedPermQuery) return PERMISSION_GROUPS
+    return PERMISSION_GROUPS
+      .map(group => {
+        if (group.group.toLowerCase().includes(normalizedPermQuery)) return group
+        const matchedItems = group.items.filter(
+          item => item.label.toLowerCase().includes(normalizedPermQuery) || item.code.toLowerCase().includes(normalizedPermQuery),
+        )
+        return { ...group, items: matchedItems }
+      })
+      .filter(group => group.items.length > 0)
+  }, [normalizedPermQuery])
 
   const isDirty = editing && (
     perms.size !== baseline.size || Array.from(perms).some(c => !baseline.has(c))
@@ -232,59 +263,70 @@ export default function PermissionsPage() {
         ) : null}
       />
 
-      {changedElsewhere && <p role="alert">角色权限已更新，请取消编辑后重新核对。</p>}
+      {changedElsewhere && (
+        <p role="alert" className="rounded-lg border border-warning/30 bg-warning/10 px-4 py-3 text-sm text-warning-ink">
+          角色权限已更新，请取消编辑后重新核对。
+        </p>
+      )}
       <div className="grid items-start gap-4 lg:grid-cols-[240px_minmax(0,1fr)]">
         {/* 左栏：角色列表（选中高亮，hover 显示复制/删除） */}
         <aside className="w-full shrink-0 rounded-lg border bg-card p-3 lg:sticky lg:top-4">
           <div className="mb-2 flex items-center justify-between px-2">
             <h2 className="text-sm font-semibold text-muted-foreground">角色</h2>
             {isSuperAdmin && (
-              <button type="button" title="新增角色" onClick={() => setCreateOpen(true)}
-                className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground">
-                <Plus className="h-4 w-4" />
+              <button type="button" title="新增角色" aria-label="新增角色" onClick={() => setCreateOpen(true)}
+                className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                <Plus className="h-4 w-4" aria-hidden="true" />
               </button>
             )}
           </div>
-          <div className="space-y-1">
-            {roleList.map(r => {
-              const active = selectedRole === r.id
-              const canDelete = isSuperAdmin && r.is_system !== 1
-              return (
-                <div
-                  key={r.id}
-                  className={`group flex items-center rounded-md transition-colors ${active ? 'bg-accent' : 'hover:bg-accent/50'}`}
-                >
-                  <button
-                    onClick={() => selectRole(r.id)}
-                    aria-pressed={active}
-                    className="min-w-0 flex-1 whitespace-normal [overflow-wrap:anywhere] px-3 py-2 text-left text-sm font-medium transition-colors"
+          {rolesFailed ? (
+            <QueryErrorState compact title="角色列表加载失败" error={rolesError} onRetry={() => void refetchRoles?.()} />
+          ) : (
+            <div className="space-y-1">
+              {roleList.map(r => {
+                const active = selectedRole === r.id
+                const canDelete = isSuperAdmin && r.is_system !== 1
+                return (
+                  <div
+                    key={r.id}
+                    className={`group flex items-center rounded-md transition-colors ${active ? 'bg-accent' : 'hover:bg-accent/50'}`}
                   >
-                    <span className={active ? 'text-foreground' : 'text-muted-foreground'}>{r.name}</span>
-                  </button>
-                  {isSuperAdmin && (
                     <button
                       type="button"
-                      title={`复制「${r.name}」`}
-                      onClick={() => setDupTarget(r)}
-                      className="mr-1 rounded-md p-1 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100 hover:bg-muted hover:text-foreground"
+                      onClick={() => selectRole(r.id)}
+                      aria-pressed={active}
+                      className="min-w-0 flex-1 rounded-md whitespace-normal [overflow-wrap:anywhere] px-3 py-2 text-left text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
-                      <Copy className="h-3.5 w-3.5" />
+                      <span className={active ? 'text-foreground' : 'text-muted-foreground'}>{r.name}</span>
                     </button>
-                  )}
-                  {canDelete && (
-                    <button
-                      type="button"
-                      title={`删除「${r.name}」`}
-                      onClick={() => setDelTarget(r)}
-                      className="mr-1.5 rounded-md p-1 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100 hover:bg-muted hover:text-destructive-ink"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  )}
-                </div>
-              )
-            })}
-          </div>
+                    {isSuperAdmin && (
+                      <button
+                        type="button"
+                        title={`复制「${r.name}」`}
+                        aria-label={`复制「${r.name}」`}
+                        onClick={() => setDupTarget(r)}
+                        className="mr-1 rounded-md p-1 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100 hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      >
+                        <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    )}
+                    {canDelete && (
+                      <button
+                        type="button"
+                        title={`删除「${r.name}」`}
+                        aria-label={`删除「${r.name}」`}
+                        onClick={() => setDelTarget(r)}
+                        className="mr-1.5 rounded-md p-1 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100 hover:bg-muted hover:text-destructive-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          )}
         </aside>
 
         {/* 右栏：权限配置 */}
@@ -294,20 +336,48 @@ export default function PermissionsPage() {
           ) : isLoading ? (
             <div className="space-y-3 py-2">
               {Array.from({ length: 3 }).map((_, i) => (
-                <div key={i} className="h-24 animate-pulse rounded-lg bg-muted/40" />
+                <div key={i} className="h-24 motion-safe:animate-pulse rounded-lg bg-muted/40" />
               ))}
             </div>
           ) : (
             <div className="space-y-4">
+              {/* 权限快速搜索 */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="relative w-full sm:w-72">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
+                  <Input
+                    value={permSearch}
+                    onChange={e => setPermSearch(e.target.value)}
+                    placeholder="搜索权限名称或分组…"
+                    aria-label="搜索权限名称或分组"
+                    className="h-9 pl-8 pr-8"
+                  />
+                  {permSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setPermSearch('')}
+                      aria-label="清空权限搜索"
+                      className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+                <span className="text-xs text-muted-foreground tabular-nums">
+                  已授予 {perms.size} 项权限
+                </span>
+              </div>
+
               {/* 小满能力实时联动预览：修改上方/下方任意权限时即时同步，无第二套权限表 */}
               <div className="rounded-lg border border-primary/25 bg-primary/[0.03] p-4" data-testid="xiaoman-permission-preview">
                 <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <img src={xiaomanLogo} alt="" aria-hidden="true" className="h-5 w-5 shrink-0 object-contain" />
                     <h3 className="text-sm font-semibold text-foreground">小满能力联动预览</h3>
-                    <span className={`inline-flex items-center rounded-[6px] px-2 py-0.5 text-xs font-medium ${xiaomanPreview.entryEnabled ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200' : 'bg-muted text-muted-foreground'}`}>
-                      {xiaomanPreview.entryEnabled ? `已开通 ${enabledXiaomanCount}/${xiaomanPreview.items.length} 项能力` : '未开通「使用小满」总开关'}
-                    </span>
+                    <SoftStatusLabel
+                      tone={xiaomanPreview.entryEnabled ? 'success' : 'draft'}
+                      label={xiaomanPreview.entryEnabled ? `已开通 ${enabledXiaomanCount}/${xiaomanPreview.items.length} 项能力` : '未开通「使用小满」总开关'}
+                    />
                   </div>
                   <span className="text-xs text-muted-foreground">
                     小满自动跟随本页业务权限与账号仓库范围生效，无需单独维护第二套权限
@@ -320,7 +390,7 @@ export default function PermissionsPage() {
                       title={item.enabled ? item.description : `需勾选：${item.missingLabels.join('、')}`}
                       className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs transition-colors ${
                         item.enabled
-                          ? 'border-emerald-200 bg-emerald-50/80 font-medium text-emerald-800'
+                          ? 'border-success/30 bg-success/10 font-medium text-success-ink'
                           : 'border-border/70 bg-background/60 text-muted-foreground'
                       }`}
                     >
@@ -331,38 +401,69 @@ export default function PermissionsPage() {
                 </div>
               </div>
 
-              {PERMISSION_GROUPS.map(group => (
-                <div key={group.group} className="rounded-lg border bg-card p-4">
-                  <h3 className="mb-3 text-sm font-medium text-muted-foreground">{group.group}</h3>
-                  <div className="flex flex-wrap gap-2">
-                    {editing && isSuperAdmin ? group.items.map(p => {
-                      const active = perms.has(p.code)
-                      return (
-                        <button
-                          key={p.code}
-                          onClick={() => toggle(p.code)}
-                          disabled={!ready}
-                          aria-pressed={active}
-                          className={`inline-flex min-h-9 items-center rounded-md border px-3 py-1.5 text-left text-sm transition-colors ${active ? 'border-primary bg-primary/10 font-medium text-primary' : 'border-border text-muted-foreground hover:border-primary/40 hover:text-foreground'} ${!isSuperAdmin ? 'cursor-default' : 'cursor-pointer'}`}
-                        >
-                          {p.label}
-                        </button>
-                      )
-                    }) : (
-                      // 默认态：只读展示已授予项，与编辑态（全部可点选）明显不同
-                      group.items.filter(p => perms.has(p.code)).length
-                        ? group.items.filter(p => perms.has(p.code)).map(p => (
-                          <span key={p.code} className="inline-flex min-h-8 items-center rounded-md border border-primary/30 bg-primary/10 px-2.5 py-1 text-sm font-medium text-primary">
-                            {p.label}
-                          </span>
-                        ))
-                        : <span className="text-sm text-muted-foreground">未授予</span>
-                    )}
-                  </div>
+              {filteredGroups.length === 0 ? (
+                <div className="rounded-lg border border-dashed border-border bg-card">
+                  <EmptyState
+                    compact
+                    variant="no-result"
+                    title={`未找到包含「${permSearch.trim()}」的权限项`}
+                    description="可更换关键词或清空搜索后查看完整权限列表。"
+                  />
                 </div>
-              ))}
+              ) : filteredGroups.map(group => {
+                const grantedCount = group.items.filter(p => perms.has(p.code)).length
+                const allSelected = grantedCount === group.items.length
+                return (
+                  <div key={group.group} className="rounded-lg border border-border bg-card p-4">
+                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <h3 className="text-sm font-medium text-foreground">{group.group}</h3>
+                        <span className="rounded-md bg-muted px-1.5 py-0.5 text-xs text-muted-foreground tabular-nums">
+                          {grantedCount}/{group.items.length}
+                        </span>
+                      </div>
+                      {editing && isSuperAdmin && (
+                        <button
+                          type="button"
+                          disabled={!ready}
+                          onClick={() => toggleGroup(group.items.map(p => p.code), !allSelected)}
+                          className="rounded px-2 py-0.5 text-xs font-medium text-primary transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+                        >
+                          {allSelected ? '清空本组' : '全选本组'}
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {editing && isSuperAdmin ? group.items.map(p => {
+                        const active = perms.has(p.code)
+                        return (
+                          <button
+                            key={p.code}
+                            type="button"
+                            onClick={() => toggle(p.code)}
+                            disabled={!ready}
+                            aria-pressed={active}
+                            className={`inline-flex min-h-9 items-center rounded-md border px-3 py-1.5 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${active ? 'border-primary bg-accent font-medium text-accent-foreground' : 'border-border text-muted-foreground hover:border-primary/40 hover:text-foreground'} ${!isSuperAdmin ? 'cursor-default' : 'cursor-pointer'}`}
+                          >
+                            {p.label}
+                          </button>
+                        )
+                      }) : (
+                        // 默认态：只读展示已授予项，与编辑态（全部可点选）明显不同
+                        grantedCount > 0
+                          ? group.items.filter(p => perms.has(p.code)).map(p => (
+                            <span key={p.code} className="inline-flex min-h-8 items-center rounded-md border border-primary/30 bg-accent px-2.5 py-1 text-sm font-medium text-accent-foreground">
+                              {p.label}
+                            </span>
+                          ))
+                          : <span className="text-sm text-muted-foreground">未授予</span>
+                      )}
+                    </div>
+                  </div>
+                )
+              })}
               {!editing && (
-                <p className="text-sm text-muted-foreground">该角色共授予 {perms.size} 项权限。</p>
+                <p className="text-sm text-muted-foreground tabular-nums">该角色共授予 {perms.size} 项权限。</p>
               )}
             </div>
           )}
@@ -379,11 +480,12 @@ export default function PermissionsPage() {
         description={`确定删除角色「${delTarget?.name}」吗？有用户使用的角色无法删除。`}
         variant="destructive"
         confirmText="删除"
+        loading={deletePending}
         onConfirm={() => deleteRole(delTarget!.id, {
           onSuccess: () => { setDelTarget(null); toast.success('角色已删除') },
           onError: (e: unknown) => toast.error((e as Error).message),
         })}
-        onCancel={() => setDelTarget(null)}
+        onCancel={() => { if (!deletePending) setDelTarget(null) }}
       />
     </div>
   )

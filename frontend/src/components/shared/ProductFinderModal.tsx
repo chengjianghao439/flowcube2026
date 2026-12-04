@@ -50,12 +50,12 @@ function CategoryTree({ nodes, selectedId, onSelect, depth = 0, compact = false 
 }) {
   const [expanded, setExpanded] = useState<Set<number>>(new Set())
   return <div className="space-y-0.5">{nodes.map(node => <div key={node.id}>
-    <div className={cn('flex items-center rounded-md pr-2', selectedId === node.id ? 'bg-primary/10 text-primary' : 'text-muted-foreground hover:bg-muted/70')} style={{ paddingLeft: depth * 14 }}>
+    <div className={cn('flex items-center rounded-md pr-2', selectedId === node.id ? 'bg-accent text-accent-foreground' : 'text-muted-foreground hover:bg-muted/70')} style={{ paddingLeft: depth * 14 }}>
       {node.children?.length ? <button type="button" aria-label={`${expanded.has(node.id) ? '收起' : '展开'}${node.name}`} aria-expanded={expanded.has(node.id)} className="shrink-0 rounded p-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => setExpanded(prev => { const next = new Set(prev); if (next.has(node.id)) next.delete(node.id); else next.add(node.id); return next })}>
-        {expanded.has(node.id) ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+        {expanded.has(node.id) ? <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" /> : <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />}
       </button> : <span className="w-[26px] shrink-0" />}
       <button type="button" aria-pressed={selectedId === node.id} title={node.name} className={cn('min-w-0 flex-1 whitespace-normal [overflow-wrap:anywhere] rounded text-left text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring', compact ? 'py-1.5' : 'py-2')} onClick={() => onSelect(node.id, node.name)}>{node.name}</button>
-      {node.status === 0 && <span className="ml-1 text-[10px]">停用分类</span>}
+      {node.status === 0 && <span className="ml-1 text-xs">停用分类</span>}
     </div>
     {!!node.children?.length && expanded.has(node.id) && <CategoryTree nodes={node.children} selectedId={selectedId} onSelect={onSelect} depth={depth + 1} compact={compact} />}
   </div>)}</div>
@@ -185,17 +185,17 @@ function ProductFinderContent({ open, compact = false, context: suppliedContext,
       event.preventDefault()
       searchInput.current.focus({ preventScroll: true })
     }}
-    title={<span className="flex items-center gap-2"><PackageSearch className="h-4 w-4 text-primary" />选择商品</span>}
-    footer={<div className={cn('flex items-center gap-5', compact ? 'justify-end' : 'justify-between')}><div className="flex shrink-0 gap-2"><Button size={compact ? 'sm' : 'default'} variant="outline" onClick={close}>取消</Button><Button size={compact ? 'sm' : 'default'} disabled={!canConfirm} onClick={() => { if (selected) confirm(selected) }}>确认选择</Button></div></div>}>
+    title={<span className="flex items-center gap-2"><PackageSearch aria-hidden="true" className="h-4 w-4 text-primary" />选择商品</span>}
+    footer={<div className="flex items-center justify-end gap-5"><div className="flex shrink-0 gap-2"><Button size={compact ? 'sm' : 'default'} variant="outline" onClick={close}>取消</Button><Button size={compact ? 'sm' : 'default'} disabled={!canConfirm} onClick={() => { if (selected) confirm(selected) }}>确认选择</Button></div></div>}>
     <div className="flex h-full flex-col overflow-hidden">
       <div className={cn('flex shrink-0 items-center border-b', compact ? 'gap-3 px-4 py-2.5' : 'gap-4 px-5 py-3')}>
-        <div className="relative max-w-2xl flex-1"><Search aria-hidden="true" className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" /><Input ref={searchInput} disabled={localPaused} aria-label="搜索商品" value={keyword} onChange={e => { if (current()) { setKeyword(e.target.value); resetSelection() } }} placeholder="搜索名称、编码、条码、供应商型号、型号或颜色" className="h-9 pl-9 pr-9" />{keyword && !localPaused && <button aria-label="清空搜索" className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-muted-foreground hover:bg-muted" onClick={() => { if (current()) { setKeyword(''); resetSelection() } }}><X className="h-4 w-4" /></button>}</div>
+        <div className="relative max-w-2xl flex-1"><Search aria-hidden="true" className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" /><Input ref={searchInput} disabled={localPaused} aria-label="搜索商品" value={keyword} onChange={e => { if (current()) { setKeyword(e.target.value); resetSelection() } }} placeholder="搜索名称、编码、条码、供应商型号、型号或颜色" className="h-9 pl-9 pr-9" />{keyword && !localPaused && <button type="button" aria-label="清空搜索" className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-muted-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => { if (current()) { setKeyword(''); resetSelection() } }}><X aria-hidden="true" className="h-4 w-4" /></button>}</div>
         <span className="text-xs text-muted-foreground">{hasStock ? `库存参考：${warehouseName || '未指定仓库'}` : '启用商品'}</span>
       </div>
       {localPaused ? null : <div className="flex min-h-0 flex-1">
         <aside aria-label="商品分类" className={cn('shrink-0 overflow-y-auto border-r', compact ? 'w-32 px-2 py-2 lg:w-44' : 'w-36 px-3 py-3 lg:w-52')}>
           <p className="mb-2 px-2 text-xs font-medium text-muted-foreground">商品分类</p>
-          <button aria-pressed={!category} className={cn('mb-1 w-full rounded-md px-3 py-2 text-left text-sm font-medium', !category ? 'bg-primary/10 text-primary' : 'hover:bg-muted')} onClick={() => { if (current()) { setCategory(null); resetSelection() } }}>全部分类</button>
+          <button type="button" aria-pressed={!category} className={cn('mb-1 w-full rounded-md px-3 py-2 text-left text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring', !category ? 'bg-accent text-accent-foreground' : 'hover:bg-muted')} onClick={() => { if (current()) { setCategory(null); resetSelection() } }}>全部分类</button>
           {!categoryReadable ? <p className="px-2 py-4 text-xs text-muted-foreground">当前没有分类查看权限</p> : categories.isError ? <div className="px-2 py-4 text-xs text-muted-foreground">分类加载失败<Button size="sm" variant="ghost" onClick={() => void categories.refetch()}>重试分类</Button></div> : categories.isLoading ? <p className="px-2 py-4 text-xs text-muted-foreground">正在加载分类…</p> : <CategoryTree nodes={categories.data ?? []} selectedId={category?.id ?? null} onSelect={chooseCategory} compact={compact} />}
           {categoryReadable && !categories.isLoading && !categories.isError && !categories.data?.length && <p className="px-2 py-4 text-xs text-muted-foreground">暂无分类</p>}
         </aside>

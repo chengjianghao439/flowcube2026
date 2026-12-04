@@ -90,7 +90,7 @@ test('加载时不显示旧成功计数，小列表仍完整呈现', () => {
 test('盘点操作列默认给查看/填写按钮留出足够宽度', () => {
   fixture.query.data = { list: rows(1), pagination: { total: 1 } }
   render()
-  const action = within(host).getByRole('button', { name: '查看/填写' })
+  const action = within(host).getByRole('button', { name: '查看/填写 SC-1' })
   const cell = action.closest('td')!
   const column = [...host.querySelectorAll('col')][cell.cellIndex]
   const width = Number.parseFloat(column.style.width)

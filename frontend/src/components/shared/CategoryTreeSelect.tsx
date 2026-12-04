@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useId, useMemo, useState } from 'react'
 import { Check, ChevronDown, ChevronRight, FolderTree } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
@@ -63,36 +63,54 @@ function CategoryAccordionLevel({
         const expanded = expandedIds.has(cat.id)
         return (
           <div key={cat.id} className="fc-category-branch space-y-2">
-            <button
-              type="button"
-              aria-expanded={hasChildren ? expanded : undefined}
-              aria-pressed={!hasChildren ? selected : undefined}
-              className={cn(
-                'fc-category-row flex w-full items-center gap-2 rounded-lg border px-3 py-2.5 text-left text-sm transition-colors',
-                selected
-                  ? 'border-primary/40 bg-primary/10 text-primary'
-                  : 'border-border/70 bg-muted/20 text-foreground hover:border-primary/30 hover:bg-primary/5',
-                !selectable && 'text-muted-foreground',
-                expanded && hasChildren && 'border-primary/30 bg-primary/5',
+            <div className="flex items-stretch gap-1">
+              <button
+                type="button"
+                aria-expanded={hasChildren ? expanded : undefined}
+                aria-pressed={!hasChildren ? selected : undefined}
+                className={cn(
+                  'fc-category-row flex min-w-0 flex-1 items-center gap-2 rounded-lg border px-3 py-2.5 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                  selected
+                    ? 'border-primary/40 bg-accent text-accent-foreground'
+                    : 'border-border/70 bg-muted/20 text-foreground hover:border-primary/30 hover:bg-primary/5',
+                  !selectable && 'text-muted-foreground',
+                  expanded && hasChildren && 'border-primary/30 bg-primary/5',
+                )}
+                onClick={() => {
+                  if (hasChildren) {
+                    onToggle(cat)
+                    return
+                  }
+                  if (!selectable) return
+                  onSelect(cat)
+                }}
+              >
+                {hasChildren
+                  ? expanded
+                    ? <ChevronDown aria-hidden="true" className="h-4 w-4 shrink-0" />
+                    : <ChevronRight aria-hidden="true" className="h-4 w-4 shrink-0" />
+                  : <span className="h-4 w-4 shrink-0" />}
+                <span className={cn('min-w-0 whitespace-normal [overflow-wrap:anywhere]', selected && 'font-medium')}>{cat.name}</span>
+                {selected && <Check className="ml-auto h-4 w-4 shrink-0" aria-hidden="true" />}
+                {cat.status === 0 && <span className="ml-auto shrink-0 text-xs text-muted-foreground">停用</span>}
+              </button>
+              {hasChildren && !leafOnly && (
+                <button
+                  type="button"
+                  aria-label={`选择${cat.name}`}
+                  aria-pressed={selected}
+                  onClick={() => onSelect(cat)}
+                  className={cn(
+                    'shrink-0 rounded-lg border px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                    selected
+                      ? 'border-primary/40 bg-accent text-accent-foreground'
+                      : 'border-border/70 bg-background text-muted-foreground hover:border-primary/30 hover:bg-primary/5 hover:text-accent-foreground',
+                  )}
+                >
+                  {selected ? '已选' : '选择'}
+                </button>
               )}
-              onClick={() => {
-                if (hasChildren) {
-                  onToggle(cat)
-                  return
-                }
-                if (!selectable) return
-                onSelect(cat)
-              }}
-            >
-              {hasChildren
-                ? expanded
-                  ? <ChevronDown className="h-4 w-4 shrink-0" />
-                  : <ChevronRight className="h-4 w-4 shrink-0" />
-                : <span className="h-4 w-4 shrink-0" />}
-              <span className={cn('min-w-0 whitespace-normal [overflow-wrap:anywhere]', selected && 'font-medium')}>{cat.name}</span>
-              {selected && <Check className="ml-auto h-4 w-4 shrink-0" aria-hidden />}
-              {cat.status === 0 && <span className="ml-auto shrink-0 text-xs text-muted-foreground">停用</span>}
-            </button>
+            </div>
 
             {hasChildren && expanded && (
               <div className="fc-category-children rounded-lg border border-border/60 bg-background/80 p-2">
@@ -124,9 +142,10 @@ export default function CategoryTreeSelect({
   leafOnly = false,
   disabled = false,
 }: CategoryTreeSelectProps) {
+  const valueId = useId()
   const [open, setOpen] = useState(false)
   const active = useSectionActive()
-  const { data: categoryTree = [] } = useCategoryTree(undefined, active)
+  const { data: categoryTree = [], isLoading, isError, refetch } = useCategoryTree(undefined, active)
 
   const categoryMap = useMemo(() => flattenTree(categoryTree), [categoryTree])
   const selected = value == null ? null : categoryMap.get(value) ?? null
@@ -138,21 +157,32 @@ export default function CategoryTreeSelect({
     return findPathToCategory(categoryTree, value) ?? []
   }, [categoryTree, value])
 
+  const handleOpenChange = (nextOpen: boolean) => {
+    setOpen(nextOpen)
+    if (nextOpen && value != null) {
+      const path = findPathToCategory(categoryTree, value)
+      if (path && path.length > 1) {
+        setExpandedPath(path.slice(0, -1).map(item => item.id))
+      }
+    }
+  }
+
   return (
-    <DropdownMenu open={open} onOpenChange={setOpen}>
+    <DropdownMenu open={open} onOpenChange={handleOpenChange}>
       <DropdownMenuTrigger asChild>
         <Button
           type="button"
           variant="outline"
           className={cn('min-h-9 !h-auto w-56 py-2 justify-between border-border/80 bg-background font-normal', className)}
           disabled={disabled}
-          // 按钮文字来自 placeholder/选中项（运行时才知道），给读屏一个稳定名字
+          // 按钮文字来自 placeholder/选中项（运行时才知道），用 aria-label 保持稳定名称，并用 aria-describedby 向读屏播报当前选中项
           aria-label={placeholder}
+          aria-describedby={selected ? valueId : undefined}
         >
-          <span className={cn('min-w-0 whitespace-normal [overflow-wrap:anywhere] text-left', !selected && 'text-muted-foreground')}>
+          <span id={valueId} className={cn('min-w-0 whitespace-normal [overflow-wrap:anywhere] text-left', !selected && 'text-muted-foreground')}>
             {selected?.name ?? (value == null ? emptyLabel : placeholder)}
           </span>
-          <FolderTree className="ml-2 h-4 w-4 shrink-0 text-muted-foreground" />
+          <FolderTree aria-hidden="true" className="ml-2 h-4 w-4 shrink-0 text-muted-foreground" />
         </Button>
       </DropdownMenuTrigger>
 
@@ -166,8 +196,8 @@ export default function CategoryTreeSelect({
             type="button"
             aria-pressed={value == null}
             className={cn(
-              'fc-category-row mb-1 flex w-full items-center rounded-md border border-border/70 bg-muted/20 px-3 py-1.5 text-left text-sm transition-colors hover:border-primary/30 hover:bg-primary/5',
-              value == null && 'border-primary/40 bg-primary/10 text-primary',
+              'fc-category-row mb-1 flex w-full items-center rounded-md border border-border/70 bg-muted/20 px-3 py-1.5 text-left text-sm transition-colors hover:border-primary/30 hover:bg-primary/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+              value == null && 'border-primary/40 bg-accent text-accent-foreground',
             )}
             onClick={() => {
               onChange(null)
@@ -177,7 +207,7 @@ export default function CategoryTreeSelect({
             disabled={disabled}
           >
             {emptyLabel}
-            {value == null && <Check className="ml-auto h-4 w-4 shrink-0" aria-hidden />}
+            {value == null && <Check className="ml-auto h-4 w-4 shrink-0" aria-hidden="true" />}
           </button>
         )}
 
@@ -188,11 +218,18 @@ export default function CategoryTreeSelect({
         )}
 
         <div className="fc-category-caption mb-2 rounded-md border border-border/60 bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
-          默认显示一级分类，点击当前分类展开或收起下一级
+          {leafOnly ? '默认显示一级分类，点击分类展开下级并选择末级分类' : '点击分类展开或收起下级，可直接点击右侧「选择」选中父分类'}
         </div>
 
         <div className="fc-category-options max-h-80 overflow-y-auto">
-          {categoryTree.length === 0 ? (
+          {isLoading ? (
+            <p className="px-3 py-4 text-center text-xs text-muted-foreground">正在加载分类…</p>
+          ) : isError ? (
+            <div className="flex items-center justify-between gap-2 px-3 py-3 text-xs text-destructive-ink">
+              <span>分类加载失败</span>
+              <Button type="button" size="sm" variant="ghost" onClick={() => void refetch()}>重试</Button>
+            </div>
+          ) : categoryTree.length === 0 ? (
             <p className="px-3 py-4 text-center text-xs text-muted-foreground">暂无分类</p>
           ) : (
             <CategoryAccordionLevel

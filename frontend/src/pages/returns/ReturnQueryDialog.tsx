@@ -60,7 +60,10 @@ export default function ReturnQueryDialog({ open, type, initial, resetValues, on
 
 
 
-  useEffect(() => { if (open) setDraft(initial) }, [open, initial])
+  useEffect(() => {
+    if (open) setDraft(initial)
+    else { setPartyOpen(false); setProductOpen(false) }
+  }, [open, initial])
 
   function set<K extends keyof ReturnQueryValues>(key: K, value: ReturnQueryValues[K]) {
     setDraft(d => ({ ...d, [key]: value }))
@@ -93,7 +96,7 @@ export default function ReturnQueryDialog({ open, type, initial, resetValues, on
           <label className="flex flex-col gap-1">
             <span className="text-xs font-medium text-muted-foreground">状态</span>
             <Select value={draft.status || '__all__'} onValueChange={v => set('status', v === '__all__' ? '' : v)}>
-              <SelectTrigger className="h-9"><SelectValue placeholder="全部状态" /></SelectTrigger>
+              <SelectTrigger className="h-9" aria-label="状态"><SelectValue placeholder="全部状态" /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="__all__">全部状态</SelectItem>
                 {RETURN_STATUS_OPTIONS.map(option => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}
@@ -168,19 +171,19 @@ export default function ReturnQueryDialog({ open, type, initial, resetValues, on
 
       {type === 'purchase' ? (
         <SupplierFinder
-          open={partyOpen}
+          open={open && partyOpen}
           onClose={() => setPartyOpen(false)}
           onConfirm={r => setDraft(d => ({ ...d, partyId: r.id, partyName: r.name }))}
         />
       ) : (
         <CustomerFinder
-          open={partyOpen}
+          open={open && partyOpen}
           onClose={() => setPartyOpen(false)}
           onConfirm={r => setDraft(d => ({ ...d, partyId: r.id, partyName: r.name }))}
         />
       )}
       <ProductFinder
-        open={productOpen}
+        open={open && productOpen}
         onClose={() => setProductOpen(false)}
         onConfirm={r => setDraft(d => ({ ...d, productId: r.id, productCode: r.code ?? '', productName: r.name }))}
       />

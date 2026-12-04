@@ -71,7 +71,7 @@ export default function WaybillQueryDialog({ open, initial, carriers, resetValue
         <label className="flex flex-col gap-1">
           <span className="text-xs font-medium text-muted-foreground">状态</span>
           <Select value={draft.status || '__all__'} onValueChange={v => set('status', v === '__all__' ? '' : v)}>
-            <SelectTrigger className="h-9"><SelectValue placeholder="全部状态" /></SelectTrigger>
+            <SelectTrigger aria-label="状态" className="h-9"><SelectValue placeholder="全部状态" /></SelectTrigger>
             <SelectContent>
               <SelectItem value="__all__">全部状态</SelectItem>
               {WAYBILL_STATUS_OPTIONS.map(o => <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>)}
@@ -82,7 +82,7 @@ export default function WaybillQueryDialog({ open, initial, carriers, resetValue
         {carriers && <label className="flex flex-col gap-1">
           <span className="text-xs font-medium text-muted-foreground">承运商</span>
           <Select value={draft.carrierId ? String(draft.carrierId) : '__all__'} onValueChange={v => set('carrierId', v === '__all__' ? null : Number(v))}>
-            <SelectTrigger className="h-9"><SelectValue placeholder="全部承运商" /></SelectTrigger>
+            <SelectTrigger aria-label="承运商" className="h-9"><SelectValue placeholder="全部承运商" /></SelectTrigger>
             <SelectContent>
               <SelectItem value="__all__">全部承运商</SelectItem>
               {carriers.map(c => (

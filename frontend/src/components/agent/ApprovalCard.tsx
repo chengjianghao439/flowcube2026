@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react'
 import { AlertTriangle, CheckCircle2, Clock, Download, ExternalLink, Loader2, Pencil, RefreshCw, ShieldCheck, XCircle } from 'lucide-react'
 import { downloadProposalDraft } from '@/api/assistant'
+import { SoftStatusLabel } from '@/components/shared/StatusBadge'
+import type { StatusTone } from '@/lib/statusTone'
 import type { AgentProposal } from './types'
 
 interface ApprovalCardProps {
@@ -14,16 +16,16 @@ interface ApprovalCardProps {
   onNavigate?: (route: string) => void
 }
 
-const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
-  pending_confirm: { label: '待你确认', cls: 'bg-amber-100 text-amber-800 border-amber-200' },
-  confirmed: { label: '已确认', cls: 'bg-blue-100 text-blue-800 border-blue-200' },
-  executing: { label: '执行中…', cls: 'bg-blue-100 text-blue-800 border-blue-200' },
-  verifying: { label: '回查验证中…', cls: 'bg-blue-100 text-blue-800 border-blue-200' },
-  result_unknown: { label: '结果待核对', cls: 'bg-orange-100 text-orange-800 border-orange-200' },
-  succeeded: { label: '已保存核验', cls: 'bg-emerald-100 text-emerald-800 border-emerald-200' },
-  failed: { label: '未成功', cls: 'bg-rose-100 text-rose-800 border-rose-200' },
-  rejected: { label: '已取消', cls: 'bg-slate-100 text-slate-600 border-slate-200' },
-  expired: { label: '预览已过期', cls: 'bg-slate-100 text-slate-600 border-slate-200' },
+const STATUS_META: Record<string, { label: string; tone: StatusTone }> = {
+  pending_confirm: { label: '待你确认', tone: 'warning' },
+  confirmed: { label: '已确认', tone: 'info' },
+  executing: { label: '执行中…', tone: 'active' },
+  verifying: { label: '回查验证中…', tone: 'active' },
+  result_unknown: { label: '结果待核对', tone: 'warning' },
+  succeeded: { label: '已保存核验', tone: 'success' },
+  failed: { label: '未成功', tone: 'danger' },
+  rejected: { label: '已取消', tone: 'draft' },
+  expired: { label: '预览已过期', tone: 'draft' },
 }
 
 export default function ApprovalCard({
@@ -49,7 +51,7 @@ export default function ApprovalCard({
     return () => clearTimeout(timer)
   }, [proposal.status, expiresMs, expired, now])
 
-  const badge = STATUS_BADGE[expired ? 'expired' : proposal.status] || { label: proposal.status, cls: 'bg-slate-100 text-slate-700 border-slate-200' }
+  const badge = STATUS_META[expired ? 'expired' : proposal.status] || { label: proposal.status, tone: 'draft' as StatusTone }
   const preview = proposal.preview || { title: proposal.toolName }
 
   const handleDownload = async (format: 'xlsx' | 'pdf') => {
@@ -78,25 +80,23 @@ export default function ApprovalCard({
     || proposal.verification?.claimNo
 
   return (
-    <div className="mt-2.5 rounded-xl border border-slate-200 bg-white shadow-sm overflow-hidden">
-      <div className="px-3.5 py-2.5 bg-slate-50/90 border-b border-slate-200 flex items-center justify-between gap-2">
+    <div className="mt-2.5 rounded-xl border border-border bg-card shadow-sm overflow-hidden">
+      <div className="px-3.5 py-2.5 bg-muted/40 border-b border-border flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
-          <ShieldCheck className="w-4 h-4 text-slate-700 shrink-0" />
-          <span className="font-semibold text-[13px] text-slate-900 break-words">{preview.title}</span>
-          <span className="text-[11px] text-slate-400 shrink-0">v{proposal.revision}</span>
+          <ShieldCheck className="w-4 h-4 text-primary shrink-0" aria-hidden="true" />
+          <span className="font-semibold text-[13px] text-foreground break-words">{preview.title}</span>
+          <span className="text-xs text-muted-foreground tabular-nums shrink-0">v{proposal.revision}</span>
         </div>
-        <span className={`px-2 py-0.5 rounded-full border text-[11px] font-medium shrink-0 ${badge.cls}`}>
-          {badge.label}
-        </span>
+        <SoftStatusLabel label={badge.label} tone={badge.tone} className="shrink-0" />
       </div>
 
       <div className="p-3.5 space-y-3">
         {preview.summaryFields && preview.summaryFields.length > 0 && (
           <div className={`grid gap-2 ${compact ? 'grid-cols-2' : 'grid-cols-2 sm:grid-cols-4'}`}>
             {preview.summaryFields.map((f, idx) => (
-              <div key={idx} className="rounded-lg bg-slate-50 px-2.5 py-1.5 border border-slate-100">
-                <div className="text-[11px] text-slate-500">{f.label}</div>
-                <div className={`text-xs mt-0.5 break-words ${f.emphasis ? 'font-semibold text-slate-900 tabular-nums' : 'text-slate-800'}`}>
+              <div key={idx} className="rounded-lg bg-muted/40 px-2.5 py-1.5 border border-border/60">
+                <div className="text-xs text-muted-foreground">{f.label}</div>
+                <div className={`text-xs mt-0.5 break-words ${f.emphasis ? 'font-semibold text-foreground tabular-nums' : 'text-foreground/90'}`}>
                   {f.value || '—'}
                 </div>
               </div>
@@ -105,27 +105,28 @@ export default function ApprovalCard({
         )}
 
         {preview.table && preview.table.rows.length > 0 && (
-          <div className="overflow-x-auto rounded-lg border border-slate-200">
-            <table className="min-w-full text-xs border-collapse">
-              <thead className="bg-slate-50 text-slate-600">
+          <div className="overflow-x-auto rounded-lg border border-border">
+            <table className="fc-report-table fc-table-compact min-w-full text-xs border-collapse">
+              <thead>
                 <tr>
                   {preview.table.columns.map(col => (
                     <th
                       key={col.key}
-                      className={`px-2.5 py-1.5 font-medium border-b border-slate-200 whitespace-nowrap ${col.align === 'right' ? 'text-right' : 'text-left'}`}
+                      scope="col"
+                      className={`px-2.5 py-1.5 font-medium whitespace-nowrap ${col.align === 'right' ? 'text-right' : 'text-left'}`}
                     >
                       {col.label}
                     </th>
                   ))}
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
+              <tbody className="divide-y divide-border/60">
                 {preview.table.rows.map((row, idx) => (
                   <tr key={idx}>
                     {preview.table!.columns.map(col => (
                       <td
                         key={col.key}
-                        className={`px-2.5 py-1.5 text-slate-700 ${col.align === 'right' ? 'text-right tabular-nums' : 'text-left'}`}
+                        className={`px-2.5 py-1.5 text-foreground/90 ${col.align === 'right' ? 'text-right tabular-nums' : 'text-left'}`}
                       >
                         {row[col.key] == null ? '—' : String(row[col.key])}
                       </td>
@@ -144,11 +145,11 @@ export default function ApprovalCard({
                 key={idx}
                 className={`flex items-start gap-2 rounded-lg border px-2.5 py-2 text-xs ${
                   a.severity === 'warning'
-                    ? 'border-amber-200 bg-amber-50/80 text-amber-900'
-                    : 'border-blue-200 bg-blue-50/60 text-blue-900'
+                    ? 'border-warning/30 bg-warning/10 text-warning-ink'
+                    : 'border-info/30 bg-info/10 text-info-ink'
                 }`}
               >
-                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
                 <div>
                   <div className="font-medium">{a.title}</div>
                   {a.detail && <div className="mt-0.5 opacity-90">{a.detail}</div>}
@@ -159,41 +160,41 @@ export default function ApprovalCard({
         )}
 
         {proposal.error?.message && (
-          <div className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 text-xs text-rose-800">
-            <XCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+          <div role="alert" className="flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-2.5 py-2 text-xs text-destructive-ink">
+            <XCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
             <span>{proposal.error.message}</span>
           </div>
         )}
 
         {proposal.status === 'succeeded' && (
-          <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs text-emerald-900">
+          <div className="flex items-center justify-between gap-2 rounded-lg border border-success/30 bg-success/10 px-3 py-2 text-xs text-success-ink">
             <span className="inline-flex items-center gap-1.5 font-medium">
-              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
               <span>已通过极序事务校验并保存{verifiedNo ? `（单号：${verifiedNo}）` : ''}</span>
             </span>
             {verifiedRoute && (
               <button
                 type="button"
                 onClick={() => onNavigate?.(verifiedRoute)}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white border border-emerald-300 text-emerald-800 hover:bg-emerald-50 font-medium shrink-0"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-card border border-success/35 text-success-ink hover:bg-success/10 font-medium shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 <span>打开单据</span>
-                <ExternalLink className="w-3 h-3" />
+                <ExternalLink className="w-3 h-3" aria-hidden="true" />
               </button>
             )}
           </div>
         )}
 
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100">
-          <div className="flex items-center gap-2 text-[11px] text-slate-400">
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border/60">
+          <div className="flex items-center gap-2 text-xs text-muted-foreground">
             {proposal.status === 'pending_confirm' && !expired && (
               <span className="inline-flex items-center gap-1">
-                <Clock className="w-3 h-3" />
+                <Clock className="w-3 h-3" aria-hidden="true" />
                 <span>确认前系统将自动复核最新价格与权限</span>
               </span>
             )}
             {expired && (
-              <span className="text-amber-700 font-medium">预览已过期，点击下方确认将自动按最新数据刷新版本</span>
+              <span className="text-warning-ink font-medium">预览已过期，点击下方确认将自动按最新数据刷新版本</span>
             )}
           </div>
 
@@ -204,9 +205,9 @@ export default function ApprovalCard({
                   type="button"
                   disabled={exporting !== null}
                   onClick={() => handleDownload('xlsx')}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs text-slate-700 disabled:opacity-50"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-border bg-card hover:bg-muted/50 text-xs text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
-                  {exporting === 'xlsx' ? <Loader2 className="w-3 h-3 animate-spin" /> : <Download className="w-3 h-3" />}
+                  {exporting === 'xlsx' ? <Loader2 className="w-3 h-3 motion-safe:animate-spin" aria-hidden="true" /> : <Download className="w-3 h-3" aria-hidden="true" />}
                   <span>导出 Excel</span>
                 </button>
                 {!compact && (
@@ -214,9 +215,9 @@ export default function ApprovalCard({
                     type="button"
                     disabled={exporting !== null}
                     onClick={() => handleDownload('pdf')}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs text-slate-700 disabled:opacity-50"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-border bg-card hover:bg-muted/50 text-xs text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
-                    {exporting === 'pdf' ? <Loader2 className="w-3 h-3 animate-spin" /> : <Download className="w-3 h-3" />}
+                    {exporting === 'pdf' ? <Loader2 className="w-3 h-3 motion-safe:animate-spin" aria-hidden="true" /> : <Download className="w-3 h-3" aria-hidden="true" />}
                     <span>导出 PDF</span>
                   </button>
                 )}
@@ -228,9 +229,9 @@ export default function ApprovalCard({
                 type="button"
                 disabled={busy}
                 onClick={() => onRecover?.(proposal)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-orange-600 hover:bg-orange-700 text-white text-xs font-medium disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-warning text-warning-foreground hover:opacity-90 text-xs font-medium disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
-                {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                {busy ? <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" aria-hidden="true" /> : <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />}
                 <span>核对原执行结果（不重复提交）</span>
               </button>
             )}
@@ -242,9 +243,9 @@ export default function ApprovalCard({
                     type="button"
                     disabled={busy}
                     onClick={() => onRevise(proposal)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 disabled:opacity-50"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-border bg-card hover:bg-muted/50 text-xs font-medium text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
-                    <Pencil className="w-3 h-3" />
+                    <Pencil className="w-3 h-3" aria-hidden="true" />
                     <span>调整参数</span>
                   </button>
                 )}
@@ -252,7 +253,7 @@ export default function ApprovalCard({
                   type="button"
                   disabled={busy}
                   onClick={() => onReject?.(proposal)}
-                  className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 disabled:opacity-50"
+                  className="px-3 py-1.5 rounded-lg border border-border bg-card hover:bg-muted/50 text-xs font-medium text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   取消
                 </button>
@@ -260,9 +261,9 @@ export default function ApprovalCard({
                   type="button"
                   disabled={busy}
                   onClick={() => onApprove?.(proposal)}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-primary text-primary-foreground hover:opacity-95 text-xs font-medium disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
-                  {busy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  {busy && <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" aria-hidden="true" />}
                   <span>{expired ? '刷新并复核' : (preview.actionLabel || '确认执行')}</span>
                 </button>
               </>

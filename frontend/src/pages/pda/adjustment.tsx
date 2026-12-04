@@ -1,4 +1,5 @@
 import PdaOverviewText from '@/components/pda/PdaOverviewText'
+import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
 import PdaHandoffSummary from '@/components/pda/PdaHandoffSummary'
 /**
  * PDA 改单确认 — 销售单执行期改单，减量命中已拣/已打包实物时需要仓库物理确认
@@ -23,6 +24,7 @@ import PdaBottomBar from '@/components/pda/PdaBottomBar'
 import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaFlash from '@/components/pda/PdaFlash'
 import { PdaEmptyCard, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
+import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
 import { usePdaPendingAdjustments, usePdaAdjustmentDetail } from '@/hooks/usePdaAdjustment'
@@ -56,9 +58,11 @@ function AdjustmentListPage() {
                 <PdaOverviewText>{t.customerName ?? '未知客户'}</PdaOverviewText>
                 <p className="text-sm text-muted-foreground mt-0.5">{t.warehouseName}</p>
               </div>
-              <span className="shrink-0 rounded-[6px] bg-warning/10 text-warning-ink text-xs font-bold px-2.5 py-1">
-                待归还 {t.containerReturnsRemaining}{t.packageVoidsRemaining > 0 ? ` · 待拆箱 ${t.packageVoidsRemaining}` : ''}
-              </span>
+              <SoftStatusLabel
+                tone="warning"
+                className="shrink-0 tabular-nums"
+                label={`待归还 ${t.containerReturnsRemaining}${t.packageVoidsRemaining > 0 ? ` · 待拆箱 ${t.packageVoidsRemaining}` : ''}`}
+              />
             </div>
           </PdaCard>
         ))}
@@ -80,7 +84,13 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
 
   const { data: detail, isLoading, isError, refetch } = usePdaAdjustmentDetail(adjustmentId)
 
-  const pendingReturns = (detail?.items ?? []).flatMap(i => i.containerReturns.filter(r => r.status === 1))
+  const pendingReturns = (detail?.items ?? []).flatMap(i =>
+    i.containerReturns.filter(r => r.status === 1).map(r => ({
+      ...r,
+      productCode: i.productCode,
+      productName: i.productName,
+    })),
+  )
   const pendingVoids = (detail?.items ?? []).flatMap(i => i.packageVoids.filter(v => v.status === 1))
 
   const returnAction = useCriticalPdaAction<{ finalized: boolean }>({
@@ -293,14 +303,14 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
             <div className="space-y-2 text-sm">
               <p className="text-xs text-muted-foreground">必须放回原库位，系统仅接受下方指定库位的条码</p>
               <div className="rounded-xl bg-primary/5 border border-primary/20 p-4 text-center">
-                <p className="text-3xl font-black text-primary tracking-widest">{target.suggestedLocationCode ?? '—'}</p>
+                <p className="font-mono text-3xl font-black text-primary tracking-widest [overflow-wrap:anywhere]">{target.suggestedLocationCode ?? '—'}</p>
                 <p className="text-xs text-muted-foreground mt-1">请放回此库位</p>
               </div>
               <div className="grid grid-cols-2 gap-3">
-                <div><p className="text-xs text-muted-foreground">条码</p><p className="font-semibold min-w-0 whitespace-normal [overflow-wrap:anywhere]">{target.barcode}</p></div>
-                <div><p className="text-xs text-muted-foreground">数量</p><p className="font-bold text-primary">{target.qty}</p></div>
+                <div className="min-w-0"><p className="text-xs text-muted-foreground">条码</p><p className="font-mono font-semibold min-w-0 whitespace-normal [overflow-wrap:anywhere]">{target.barcode}</p></div>
+                <div className="min-w-0"><p className="text-xs text-muted-foreground">数量</p><p className="font-bold tabular-nums text-primary">{target.qty}</p></div>
               </div>
-              <button className="min-h-11 rounded-md px-2 text-xs text-muted-foreground hover:text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              <button type="button" className="min-h-11 rounded-md px-2 text-xs text-muted-foreground hover:text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 disabled={scanning || returnAction.submitBlocked || voidAction.submitBlocked}
                 onClick={() => { setStep('scan'); setTarget(null) }}
               >← 取消，重新扫描</button>
@@ -315,9 +325,14 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
           )}
           <div className="space-y-2">
             {pendingReturns.map(r => (
-              <div key={r.id} className="rounded-xl border border-border bg-card p-3 flex items-center justify-between">
-                <p className="font-mono text-xs text-muted-foreground min-w-0 whitespace-normal [overflow-wrap:anywhere]">{r.barcode}</p>
-                <p className="text-sm font-bold text-primary shrink-0 ml-2">{r.qty}</p>
+              <div key={r.id} className="rounded-xl border border-border bg-card p-3 flex items-center justify-between gap-2">
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  {(r.productCode || r.productName) && (
+                    <PdaProductIdentity code={r.productCode} name={r.productName} view="detail" />
+                  )}
+                  <p className="font-mono text-xs text-muted-foreground min-w-0 whitespace-normal [overflow-wrap:anywhere]">{r.barcode}</p>
+                </div>
+                <p className="text-sm font-bold tabular-nums text-primary shrink-0">{r.qty}</p>
               </div>
             ))}
           </div>
@@ -330,9 +345,9 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
             <div className="space-y-2">
               {pendingVoids.map(v => (
                 <div key={v.id} className="rounded-xl border border-border bg-card p-3">
-                  <div className="flex items-center justify-between">
-                    <p className="font-mono text-xs font-semibold text-foreground">{v.barcode}</p>
-                    <span className="text-xs text-muted-foreground">{v.otherProductsSnapshot.length > 0 ? `另有 ${v.otherProductsSnapshot.length} 种商品需重新装箱` : ''}</span>
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="font-mono text-xs font-semibold text-foreground min-w-0 [overflow-wrap:anywhere]">{v.barcode}</p>
+                    <span className="text-xs text-muted-foreground shrink-0">{v.otherProductsSnapshot.length > 0 ? `另有 ${v.otherProductsSnapshot.length} 种商品需重新装箱` : ''}</span>
                   </div>
                   {v.otherProductsSnapshot.length > 0 && (
                     <p className="text-xs text-muted-foreground min-w-0 whitespace-normal [overflow-wrap:anywhere] mt-1">

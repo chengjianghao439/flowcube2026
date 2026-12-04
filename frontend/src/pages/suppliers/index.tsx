@@ -1,6 +1,6 @@
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
-import TableActionsMenu from '@/components/shared/TableActionsMenu'
+import TableActionsMenu, { type TableActionItem } from '@/components/shared/TableActionsMenu'
 import { usePartyLedger } from '@/hooks/usePartyLedger'
 import { RecordIdentity } from '@/components/shared/RecordIdentity'
 import { useState, useRef } from 'react'
@@ -87,9 +87,9 @@ export default function SuppliersPage() {
 
   const cols:TableColumn<Supplier>[] = [
     { key:'name', title:'供应商 / 编码', width:260, render:(_,r)=><RecordIdentity title={r.name} code={r.code} /> },
-    { key:'contact', title:'联系人', width:100, render:v=>(v as string)||'-' },
-    { key:'phone', title:'电话', width:130, render:v=>(v as string)||'-' },
-    { key:'email', title:'邮箱', render:v=>(v as string)||'-' },
+    { key:'contact', title:'联系人', width:100, render:v=>(v as string)||<span className="text-muted-foreground">—</span> },
+    { key:'phone', title:'电话', width:130, render:v=>(v as string)||<span className="text-muted-foreground">—</span> },
+    { key:'email', title:'邮箱', render:v=>(v as string)||<span className="text-muted-foreground">—</span> },
     { key:'settlementType', title:'结算方式', width:110, render:(_,r)=>(
       <SoftStatusLabel
         label={r.settlementType === SETTLEMENT_TYPE.MONTHLY ? `月结 ${r.paymentTermsDays} 天` : r.settlementTypeName}
@@ -107,10 +107,15 @@ export default function SuppliersPage() {
       canEdit={can(PERMISSIONS.SUPPLIER_UPDATE)}
       canDelete={can(PERMISSIONS.SUPPLIER_DELETE)}
       columns={cols}
-      renderActions={(row, helpers) => can(PERMISSIONS.SUPPLIER_UPDATE) ? <TableActionsMenu primaryLabel="编辑" primaryVariant="outline" onPrimaryClick={() => helpers.openEdit(row)} items={[
-        ...(ledger.canView ? [{ label: '往来明细', onClick: () => ledger.open(row) }] : []),
-        ...(can(PERMISSIONS.SUPPLIER_DELETE) ? [{ label: '删除', destructive: true, onClick: () => helpers.openDelete(row) }] : []),
-       ]} /> : <div className="flex flex-wrap gap-1">{ledger.canView && <Button size="sm" variant="outline" onClick={() => ledger.open(row)}>往来明细</Button>}{can(PERMISSIONS.SUPPLIER_DELETE) && <Button size="sm" variant="outline" onClick={() => helpers.openDelete(row)}>删除</Button>}</div>}
+      renderActions={(row, helpers) => {
+        const actions: TableActionItem[] = [
+          ...(can(PERMISSIONS.SUPPLIER_UPDATE) ? [{ label: '编辑', onClick: () => helpers.openEdit(row) }] : []),
+          ...(ledger.canView ? [{ label: '往来明细', onClick: () => ledger.open(row) }] : []),
+          ...(can(PERMISSIONS.SUPPLIER_DELETE) ? [{ label: '删除', destructive: true, separatorBefore: true, onClick: () => helpers.openDelete(row) }] : []),
+        ]
+        const [primary, ...items] = actions
+        return primary ? <TableActionsMenu primaryLabel={primary.label} primaryVariant={primary.destructive ? 'destructive' : 'outline'} onPrimaryClick={primary.onClick} items={items} /> : null
+      }}
       queryKey={['suppliers', { page, pageSize: 20, keyword }]}
       listQuery={() => getSuppliersApi({ page, pageSize: 20, keyword })}
       emptyState={keyword ? (
@@ -135,6 +140,10 @@ export default function SuppliersPage() {
         <>
           {importOpen && (
             <div className="space-y-3 rounded-lg border border-border bg-card p-4">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-medium">批量导入供应商</h3>
+                <Button type="button" variant="ghost" size="sm" onClick={() => setImportOpen(false)}>收起</Button>
+              </div>
               <p className="text-sm text-muted-foreground">
                 请先下载模板，按格式填写后上传。列：供应商编码（可空，留空自动生成）、供应商名称*、联系人、电话、结算方式（现结或 1、月结或 2；留空默认月结）、账期（天，仅月结有效）、采购提前期（天）、地址。名称最多 100 字、联系人 50 字、电话 30 字、地址 200 字。电话支持数字、空格、+、(、)、-。格式无效、超限、名称或编码重复的行会跳过并显示行号和原因，不会截短资料。
               </p>
@@ -177,7 +186,7 @@ export default function SuppliersPage() {
               <FormField id="supplier-name" label="名称 *">{field => <LimitedInput maxLength={PARTY_PROFILE_LIMITS.name} lengthMode="unicode" {...field} value={form.name} onChange={(e:React.ChangeEvent<HTMLInputElement>)=>set('name',e.target.value)} placeholder="供应商名称"/>}</FormField>
               <FormField id="supplier-contact" label="联系人">{field => <LimitedInput maxLength={PARTY_PROFILE_LIMITS.contact} lengthMode="unicode" {...field} value={form.contact} onChange={(e:React.ChangeEvent<HTMLInputElement>)=>set('contact',e.target.value)}/>}</FormField>
               <FormField id="supplier-phone" label="电话">{field => <LimitedInput maxLength={PARTY_PROFILE_LIMITS.phone} lengthMode="unicode" {...field} value={form.phone} onChange={(e:React.ChangeEvent<HTMLInputElement>)=>set('phone',e.target.value)} placeholder="手机、座机或国际电话" inputMode="tel"/>}</FormField>
-              <FormField id="supplier-email" label="邮箱">{field => <Input {...field} value={form.email} onChange={(e:React.ChangeEvent<HTMLInputElement>)=>set('email',e.target.value)} placeholder="选填"/>}</FormField>
+              <FormField id="supplier-email" label="邮箱">{field => <Input type="email" {...field} value={form.email} onChange={(e:React.ChangeEvent<HTMLInputElement>)=>set('email',e.target.value)} placeholder="选填"/>}</FormField>
             </div>
             <FormField id="supplier-address" label="地址">{field => <LimitedInput maxLength={PARTY_PROFILE_LIMITS.address} lengthMode="unicode" {...field} value={form.address} onChange={(e:React.ChangeEvent<HTMLInputElement>)=>set('address',e.target.value)}/>}</FormField>
             <FormField id="supplier-remark" label="备注">{field => <LimitedInput maxLength={PARTY_PROFILE_LIMITS.remark} lengthMode="unicode" {...field} value={form.remark} onChange={(e:React.ChangeEvent<HTMLInputElement>)=>set('remark',e.target.value)}/>}</FormField>
@@ -192,7 +201,7 @@ export default function SuppliersPage() {
             <FormField id="supplier-leadTimeDays" label="采购提前期（天）">{field => <Input {...field} type="number" min="0" max="365" value={String(form.leadTimeDays)}
                 onChange={(e:React.ChangeEvent<HTMLInputElement>)=>setForm(f=>({...f, leadTimeDays: Number(e.target.value) || 0}))}
                 placeholder="下单到到货天数，用于采购计划预测" />}</FormField>
-            {isEdit && <div className="flex items-center gap-2"><input type="checkbox" id="sp-active" checked={form.isActive} onChange={(e:React.ChangeEvent<HTMLInputElement>)=>set('isActive',e.target.checked)} className="accent-primary"/><Label htmlFor="sp-active" className="cursor-pointer">启用</Label></div>}
+            {isEdit && <div className="flex items-center gap-2"><input type="checkbox" id="sp-active" checked={form.isActive} onChange={(e:React.ChangeEvent<HTMLInputElement>)=>set('isActive',e.target.checked)} className="size-4 cursor-pointer accent-primary"/><Label htmlFor="sp-active" className="cursor-pointer">启用</Label></div>}
           </div>
         )
       }}

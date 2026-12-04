@@ -31,6 +31,7 @@ import DataTable from '@/components/shared/DataTable'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { PrintPreviewOverlay } from '@/components/print/SaleOrderPrintTemplate'
+import { PackingListOverlay } from '@/components/print/PackingListOverlay'
 import { FulfillmentProgressCard } from '../form/components/FulfillmentProgressCard'
 import { SaleOrderOverview } from '../form/components/SaleOrderOverview'
 import { readSaleHandoff } from '../form/handoff'
@@ -73,6 +74,7 @@ export default function CommercialSalePage({
     [shipQuantities, setShipQuantities] = useState<Record<number, string>>({}),
     [shipOpen, setShipOpen] = useState(false),
     [printOpen, setPrintOpen] = useState(false),
+    [packingListOpen, setPackingListOpen] = useState(false),
     [confirm, setConfirm] = useState<Exclude<CommercialAction, 'create' | 'update' | 'adjust' | 'ship'> | null>(null),
     [error, setError] = useState(''),
     [reloading, setReloading] = useState(false)
@@ -239,6 +241,11 @@ export default function CommercialSalePage({
             <Button variant="outline" disabled={!ownerCurrent} onClick={() => setPrintOpen(true)}>
               打印订单
             </Button>
+            {(order.status === 4 || Boolean(order.tasks?.some(t => t.status === 7)) || (order.shippedTotalQty ?? 0) > 0) && (
+              <Button variant="outline" disabled={!ownerCurrent} onClick={() => setPackingListOpen(true)}>
+                发货清单
+              </Button>
+            )}
             {can(permission.ship) && [2, 3, 6].includes(order.status) && (
               <Button disabled={locked || returning} onClick={() => setShipOpen(true)}>
                 {order.status === 3 ? '继续发货' : '发起出库'}
@@ -265,45 +272,54 @@ export default function CommercialSalePage({
         </p>
       )}
       {write.pending && (
-        <div className="space-y-2 rounded border p-3">
+        <div role="status" className="space-y-2 rounded-md border border-warning/30 bg-warning/5 p-3 text-sm">
           <p>原操作结果待确认，原单及请求已冻结；刷新不会自动提交，刷新后仅保留查询身份，不保存表单内容。</p>
-          <Button disabled={write.busy} onClick={() => void write.queryOriginal().then(answer => {
-            if (answer?.queryOnly) toast.success('原操作结果已核实，请自行打开原单；当前草稿未修改')
-            else if (answer && write.canApplyConfirmation(answer)) void reload(false, answer)
-          })}>查询原操作结果</Button>
-          <Button
-            disabled={write.busy || !write.canRetry}
-            onClick={() =>
-              void write.retry().then((answer) => {
-                if (answer && write.canApplyConfirmation(answer)) {
-                  setShipOpen(false)
-                  setConfirm(null)
-                  if (answer.plan.operation.action === 'delete') onClose()
-                  else void reload(false, answer)
-                }
-              })
-            }
-          >
-            按原请求重试
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" size="sm" variant="outline" disabled={write.busy} onClick={() => void write.queryOriginal().then(answer => {
+              if (answer?.queryOnly) toast.success('原操作结果已核实，请自行打开原单；当前草稿未修改')
+              else if (answer && write.canApplyConfirmation(answer)) void reload(false, answer)
+            })}>查询原操作结果</Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={write.busy || !write.canRetry}
+              onClick={() =>
+                void write.retry().then((answer) => {
+                  if (answer && write.canApplyConfirmation(answer)) {
+                    setShipOpen(false)
+                    setConfirm(null)
+                    if (answer.plan.operation.action === 'delete') onClose()
+                    else void reload(false, answer)
+                  }
+                })
+              }
+            >
+              按原请求重试
+            </Button>
+          </div>
         </div>
       )}
       {write.conflict && !write.pending && (
-        <div className="space-y-2">
+        <div role="status" className="space-y-2 rounded-md border border-warning/30 bg-warning/5 p-3 text-sm">
           <p>版本已变化，请先复制原单上下文，再显式重读核对。</p>
-          <Button
-            variant="outline"
-            onClick={() => void backup.copy(JSON.stringify({ order, owner, shipQuantities, confirm, cancelReason }, null, 2))}
-          >
-            复制原单上下文
-          </Button>
-          <Button variant="outline" disabled={!backup.copied || locked} onClick={() => void reload(true)}>
-            备份后重读订单
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => void backup.copy(JSON.stringify({ order, owner, shipQuantities, confirm, cancelReason }, null, 2))}
+            >
+              复制原单上下文
+            </Button>
+            <Button type="button" size="sm" variant="outline" disabled={!backup.copied || locked} onClick={() => void reload(true)}>
+              备份后重读订单
+            </Button>
+          </div>
           {backup.text && (
             <>
               <Textarea readOnly aria-label="原单备份" value={backup.text} className="min-h-28 font-mono text-xs" />
-              <Button onClick={() => backup.acknowledge(backup.text)}>已备份草稿</Button>
+              <Button type="button" size="sm" onClick={() => backup.acknowledge(backup.text)}>已备份草稿</Button>
             </>
           )}
         </div>
@@ -331,15 +347,19 @@ export default function CommercialSalePage({
         {!!order.commercialDispatches?.length && <div data-sale-batches className="space-y-2">
           <h2 className="text-sm font-semibold">发货批次</h2>
           <DataTable virtualized rowKey="id" columns={[
-            { key: 'taskNo', title: '任务', width: 150 },
+            { key: 'taskNo', title: '任务', width: 150, render: value => <span className="text-doc-code">{String(value)}</span> },
             { key: 'productName', title: '商品', width: 260, render: value => <span className="whitespace-normal break-words">{String(value)}</span> },
-            { key: 'quantity', title: '数量', width: 100, align: 'right' },
+            { key: 'quantity', title: '数量', width: 100, align: 'right', render: value => <span className="tabular-nums">{String(value)}</span> },
             { key: 'warehouse', title: '发货仓库', width: 130 },
-            { key: 'status', title: '状态', width: 100 },
+            { key: 'status', title: '状态', width: 100, render: (value, row) => {
+              const s = (row as { taskStatus?: number }).taskStatus
+              const tone = s === 5 ? 'success' : s === 6 ? 'danger' : s === 1 ? 'draft' : 'active'
+              return <SoftStatusLabel label={String(value)} tone={tone} />
+            } },
             { key: 'result', title: '发货记录', width: 220 },
           ]} data={order.commercialDispatches.map(f => {
             const group = order.commercialGroups?.find(g => g.id === f.groupId)
-            return { id: f.dispatchGroupId, taskNo: f.taskNo, productName: group?.kitName ?? group?.components[0]?.productName ?? `原成交行 #${f.groupId}`,
+            return { id: f.dispatchGroupId, taskNo: f.taskNo, taskStatus: f.taskStatus, productName: group?.kitName ?? group?.components[0]?.productName ?? `原成交行 #${f.groupId}`,
               quantity: `${f.quantity}${commercialUnit(group)}`, warehouse: commercialWarehouseName(order, f.warehouseId),
               status: WT_STATUS_NAME[String(f.taskStatus) as keyof typeof WT_STATUS_NAME] ?? '未知状态',
               result: [f.confirmedShipped ? '已确认实发' : f.outstanding ? '待完成' : '原批次（未确认）', !f.active && '已撤销批次', f.taskDeletedAt && '任务已删除'].filter(Boolean).join(' · ') }
@@ -349,7 +369,16 @@ export default function CommercialSalePage({
 
             </div></KeepAliveSection>
       <KeepAliveSection active={detailTab === 'scan'} className="space-y-3"><p className="text-xs text-muted-foreground">订单金额以成交明细为准。</p><SaleOrderScanDetails order={order} /></KeepAliveSection>
-      <KeepAliveSection active={detailTab === 'pack'} className="space-y-3"><SaleOrderPackingDetails order={order} /></KeepAliveSection>
+      <KeepAliveSection active={detailTab === 'pack'} className="space-y-3">
+        <SaleOrderPackingDetails
+          order={order}
+          onOpenPackingList={
+            ownerCurrent && (order.status === 4 || Boolean(order.tasks?.some(t => t.status === 7)) || (order.shippedTotalQty ?? 0) > 0)
+              ? () => setPackingListOpen(true)
+              : undefined
+          }
+        />
+      </KeepAliveSection>
       <KeepAliveSection active={detailTab === 'log'} className="space-y-3"><DocumentActivityPanel type="sale" id={order.id} view="log" readOwner={owner} /></KeepAliveSection>
       <ConfirmDialog
         open={!!confirm && confirm !== 'cancel'}
@@ -403,6 +432,13 @@ export default function CommercialSalePage({
         />
       )}
       {printOpen && ownerCurrent && <PrintPreviewOverlay order={order} onClose={() => setPrintOpen(false)} />}
+      {packingListOpen && ownerCurrent && (
+        <PackingListOverlay
+          saleOrderId={order.id}
+          orderNo={order.orderNo}
+          onClose={() => setPackingListOpen(false)}
+        />
+      )}
     </div>
   )
 }

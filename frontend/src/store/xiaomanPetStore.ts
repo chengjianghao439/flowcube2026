@@ -1,6 +1,20 @@
 import { create } from 'zustand'
 import type { OrderHabitAlert } from '@/api/assistant'
 
+const PET_ENABLED_STORAGE_KEY = 'flowcube:xiaoman-pet-enabled'
+export const XIAOMAN_PET_POS_STORAGE_KEY = 'xiaoman_pet_pos_v1'
+const LEGACY_PET_POS_STORAGE_KEY = 'flowcube:xiaoman-pet-pos-v1'
+
+function readPetEnabled(): boolean {
+  if (typeof window === 'undefined') return true
+  try {
+    const raw = window.localStorage.getItem(PET_ENABLED_STORAGE_KEY)
+    return raw === '0' ? false : true
+  } catch {
+    return true
+  }
+}
+
 export function petAlertKey(alert: OrderHabitAlert): string {
   return `${alert.code}:${alert.productId ?? ''}:${alert.lineIndex ?? ''}:${alert.noteId ?? ''}:${alert.detail}`
 }
@@ -13,6 +27,8 @@ interface XiaomanPetState {
   dismissedBySource: Record<string, string[]>
   seenBySource: Record<string, string[]>
   panelOpen: boolean
+  petEnabled: boolean
+  positionResetSeq: number
   pendingSessionId: string | null
   pendingTaskId: string | null
   setSourceAlerts: (params: {
@@ -27,6 +43,8 @@ interface XiaomanPetState {
   dismissAllAlerts: () => void
   setPanelOpen: (open: boolean) => void
   togglePanel: () => void
+  setPetEnabled: (enabled: boolean) => void
+  resetPetPosition: () => void
   setPendingSessionId: (sessionId: string | null) => void
   consumePendingSessionId: () => string | null
   setPendingTaskId: (taskId: string | null) => void
@@ -41,6 +59,8 @@ export const useXiaomanPetStore = create<XiaomanPetState>((set, get) => ({
   dismissedBySource: {},
   seenBySource: {},
   panelOpen: false,
+  petEnabled: readPetEnabled(),
+  positionResetSeq: 0,
   pendingSessionId: null,
   pendingTaskId: null,
 
@@ -110,6 +130,19 @@ export const useXiaomanPetStore = create<XiaomanPetState>((set, get) => ({
 
   setPanelOpen: (open) => set({ panelOpen: open }),
   togglePanel: () => set(s => ({ panelOpen: !s.panelOpen })),
+  setPetEnabled: (enabled) => {
+    try {
+      window.localStorage.setItem(PET_ENABLED_STORAGE_KEY, enabled ? '1' : '0')
+    } catch { /* ignore */ }
+    set(s => ({ petEnabled: enabled, panelOpen: enabled ? s.panelOpen : false }))
+  },
+  resetPetPosition: () => {
+    try {
+      window.localStorage.removeItem(XIAOMAN_PET_POS_STORAGE_KEY)
+      window.localStorage.removeItem(LEGACY_PET_POS_STORAGE_KEY)
+    } catch { /* ignore */ }
+    set(s => ({ positionResetSeq: s.positionResetSeq + 1 }))
+  },
   setPendingSessionId: (sessionId) => set({ pendingSessionId: sessionId }),
   consumePendingSessionId: () => {
     const id = get().pendingSessionId

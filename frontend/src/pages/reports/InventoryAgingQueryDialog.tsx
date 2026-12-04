@@ -66,7 +66,7 @@ export default function InventoryAgingQueryDialog({ open, initial, onClose, onAp
         <label className="flex flex-col gap-1 col-span-2">
           <span className="text-xs font-medium text-muted-foreground">滞销阈值</span>
           <Select value={String(draft.staleDays)} onValueChange={v => setDraft(d => ({ ...d, staleDays: Number(v) }))}>
-            <SelectTrigger className="h-9"><SelectValue /></SelectTrigger>
+            <SelectTrigger className="h-9" aria-label="滞销阈值"><SelectValue /></SelectTrigger>
             <SelectContent>
               {[60, 90, 120].map(d => <SelectItem key={d} value={String(d)}>{d} 天</SelectItem>)}
             </SelectContent>

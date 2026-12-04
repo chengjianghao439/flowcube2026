@@ -16,17 +16,17 @@ import type { TableColumn } from '@/types'
 const columns: TableColumn<PaymentRecord>[] = [
   { key: 'orderNo', title: '关联单号', width: 170 },
   { key: 'partyName', title: '月结供应商', width: 160 },
-  { key: 'totalAmount', title: '总金额', width: 110, align: 'right', render: v => money(Number(v)) },
-  { key: 'paidAmount', title: '已付金额', width: 110, align: 'right', render: v => money(Number(v)) },
-  { key: 'balance', title: '月结欠款', width: 110, align: 'right', render: v => <span className="font-medium text-destructive-ink">{money(Number(v))}</span> },
-  { key: 'dueDate', title: '到期日', width: 120, render: v => v ? formatDisplayDate(String(v)) : '—' },
+  { key: 'totalAmount', title: '总金额', width: 110, align: 'right', render: v => <span className="tabular-nums">{money(Number(v))}</span> },
+  { key: 'paidAmount', title: '已付金额', width: 110, align: 'right', render: v => <span className="tabular-nums">{money(Number(v))}</span> },
+  { key: 'balance', title: '月结欠款', width: 110, align: 'right', render: v => <span className="font-medium tabular-nums text-destructive-ink">{money(Number(v))}</span> },
+  { key: 'dueDate', title: '到期日', width: 120, render: v => v ? <span className="tabular-nums">{formatDisplayDate(String(v))}</span> : '—' },
 ]
 
 /** 直接查看原月结应付；是否生成对账单不影响欠款可见性，不提供逐笔付款。 */
 export default function SupplierMonthlyPayables() {
   const active = useActiveWorkspaceTab()
   const { can } = usePermission()
-  const { data, isPending, isPaused, isError, error, refetch } = useVisibleQuery({
+  const { data, isPending, isFetching, isPaused, isError, error, refetch } = useVisibleQuery({
     queryKey: ['payments', 'supplier-monthly-outstanding'],
     queryFn: () => getPaymentsApi({ type: '1', settlementTypes: String(SETTLEMENT_TYPE.MONTHLY), status: 'unsettled', page: 1, pageSize: 200 }),
     enabled: active && can(PERMISSIONS.PAYMENT_VIEW),
@@ -45,9 +45,9 @@ export default function SupplierMonthlyPayables() {
       : isPending ? <p role="status" className="text-sm text-muted-foreground">正在加载月结欠款…</p>
       : data && <>
         <SummaryStrip items={[{ label: '月结未结清金额', value: money(data.summary.balance) }]} />
-        <DataTable virtualized columns={columns} data={data.list} emptyText="暂无月结欠款" />
+        <DataTable fluid scrollLabel="月结欠款表格" virtualized columns={columns} data={data.list} isFetching={isFetching} emptyText="暂无月结欠款" />
         {data.pagination.total > data.list.length
-          ? <p role="status" className="text-xs text-muted-foreground">当前显示前 {data.list.length} 笔，共 {data.pagination.total} 笔；月结未结清金额包含全部匹配账款。</p>
+          ? <p role="status" className="text-xs text-muted-foreground tabular-nums">当前显示前 {data.list.length} 笔，共 {data.pagination.total} 笔；月结未结清金额包含全部匹配账款。</p>
           : <ListSummary total={data.pagination.total} unit="笔" />}
       </>}
   </section>

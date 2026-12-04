@@ -73,8 +73,6 @@ export default function PdaLayout() {
         style={{
           WebkitTapHighlightColor: 'transparent',
           touchAction: 'manipulation',
-          paddingTop: 'var(--pda-padding-top)',
-          paddingBottom: 'var(--pda-padding-bottom)',
           paddingLeft: 'env(safe-area-inset-left)',
           paddingRight: 'env(safe-area-inset-right)',
         }}

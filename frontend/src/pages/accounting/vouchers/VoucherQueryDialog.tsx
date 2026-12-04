@@ -58,7 +58,7 @@ export default function VoucherQueryDialog({ open, initial, onClose, onApply }: 
         <label className="flex flex-col gap-1 col-span-2">
           <span className="text-xs font-medium text-muted-foreground">来源类型</span>
           <Select value={draft.sourceType || '__all__'} onValueChange={v => set('sourceType', v === '__all__' ? '' : v)}>
-            <SelectTrigger className="h-9"><SelectValue placeholder="全部来源" /></SelectTrigger>
+            <SelectTrigger className="h-9" aria-label="来源类型"><SelectValue placeholder="全部来源" /></SelectTrigger>
             <SelectContent>
               <SelectItem value="__all__">全部来源</SelectItem>
               {VOUCHER_SOURCE_OPTIONS.map(o => <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>)}
@@ -69,7 +69,7 @@ export default function VoucherQueryDialog({ open, initial, onClose, onApply }: 
         <label className="flex flex-col gap-1">
           <span className="text-xs font-medium text-muted-foreground">状态</span>
           <Select value={draft.status || '__all__'} onValueChange={v => set('status', v === '__all__' ? '' : v)}>
-            <SelectTrigger className="h-9"><SelectValue placeholder="全部状态" /></SelectTrigger>
+            <SelectTrigger className="h-9" aria-label="状态"><SelectValue placeholder="全部状态" /></SelectTrigger>
             <SelectContent>
               <SelectItem value="__all__">全部状态</SelectItem>
               {Object.entries(VOUCHER_STATUS_LABELS).map(([value, label]) => <SelectItem key={value} value={value}>{label}</SelectItem>)}

@@ -68,7 +68,7 @@ export function ElementNode({ el, selected, preview, previewData, previewItems, 
     fontSize: isLabel ? `${labelFontMm(el) * scale}px` : `${el.fontSize * scale * 0.35}px`,
     fontWeight: isLabel ? 'normal' : el.fontWeight,
     textAlign: el.textAlign,
-    border:   (!isLabel && el.border && el.type !== 'table') ? '1px solid #999' : undefined,
+    border:   (!isLabel && el.border && el.type !== 'table') ? '1px solid #a3a3a3' : undefined,
     outline:  (!preview && selected) ? '2px solid hsl(var(--primary))' : undefined,
     cursor:   preview ? 'default' : 'move',
     overflow: (!preview && selected) ? 'visible' : 'hidden',
@@ -91,20 +91,20 @@ export function ElementNode({ el, selected, preview, previewData, previewItems, 
         draggable={false}
       />
     ) : (
-      <span className="inline-flex items-center gap-1 text-muted-foreground">
+      <span className="inline-flex items-center gap-1 text-neutral-500">
         <ImageIcon className="size-3" />
         {el.label}{src ? '' : '（未上传）'}
       </span>
     )
   } else if (el.type === 'divider') {
-    content = <div className="h-px w-full bg-current" style={{ marginTop: px(el.height) / 2 - 0.5 }} />
+    content = <div className="h-px w-full bg-neutral-900" style={{ marginTop: px(el.height) / 2 - 0.5 }} />
   } else if (el.type === 'barcode') {
     const v = useRealData ? (previewData[el.fieldKey] ?? '') : ((previewData[el.fieldKey] ?? '') || el.label)
     content = showData
       ? <div style={{ width: '100%', height: '100%', padding: '1px 2px' }}>
           <BarcodePreview value={v} symbology={el.barcodeSymbology} hri={el.barcodeHRI} />
         </div>
-      : <span className="text-muted-foreground">{el.label}（{el.barcodeSymbology === 'ean13' ? 'EAN13' : '条码'}）</span>
+      : <span className="text-neutral-500">{el.label}（{el.barcodeSymbology === 'ean13' ? 'EAN13' : '条码'}）</span>
   } else if (el.type === 'table') {
     const cols = el.tableColumns ?? ['name', 'qty', 'price', 'amount']
     const showIndex = el.showIndex !== false
@@ -125,17 +125,17 @@ export function ElementNode({ el, selected, preview, previewData, previewItems, 
     }
     const wrap = el.tableRowWrap !== false
     const cellStyle: React.CSSProperties = {
-      border: '1px solid #ddd', padding: '1px 3px',
+      border: '1px solid #d4d4d4', padding: '1px 3px',
       fontSize: `${el.fontSize * scale * 0.35}px`,
       whiteSpace: wrap ? 'normal' : 'nowrap',
       wordBreak: 'break-all',
     }
     content = (
-      <table style={{ borderCollapse: 'collapse', width: '100%', tableLayout: 'fixed' }}>
+      <table className="text-neutral-900" style={{ borderCollapse: 'collapse', width: '100%', tableLayout: 'fixed' }}>
         <thead>
           <tr>
             {colDefs.map((c, ci) => (
-              <th key={c.key} style={{ ...cellStyle, position: 'relative', width: `${widthMmOf(c.key) * scale}px`, background: '#f5f5f5', fontWeight: 'bold' }}>
+              <th key={c.key} className="border-neutral-300 bg-neutral-100 text-neutral-900" style={{ ...cellStyle, position: 'relative', width: `${widthMmOf(c.key) * scale}px`, background: '#f5f5f5', fontWeight: 'bold' }}>
                 {c.label}
                 {!preview && selected && ci < colDefs.length - 1 && (
                   <span
@@ -180,22 +180,23 @@ export function ElementNode({ el, selected, preview, previewData, previewItems, 
     const isDocTitle = !isLabel && el.type === 'title'
     content = showData
       ? <span
-          className={!isLabel && el.type === 'title' ? 'font-semibold' : undefined}
+          className={!isLabel && el.type === 'title' ? 'font-semibold text-neutral-900' : 'text-neutral-900'}
           style={isLabel ? { fontFamily: "'Courier New', monospace" } : undefined}
         >
           {isLabel ? labelText(el, previewData) : isDocTitle ? (docText || el.label) : (
             <>
-              {el.label && <span style={{ color: '#888', fontSize: '0.9em' }}>{el.label}：</span>}
-              <span>{docText}</span>
+              {el.label && <span className="text-neutral-500" style={{ fontSize: '0.9em' }}>{el.label}：</span>}
+              <span className="text-neutral-900">{docText}</span>
             </>
           )}
         </span>
-      : <span className="text-muted-foreground">{el.label}</span>
+      : <span className="text-neutral-500">{el.label}</span>
   }
 
   return (
     <div
       style={style}
+      className="text-neutral-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       tabIndex={preview ? -1 : 0}
       role={preview ? undefined : 'button'}
       aria-label={preview ? undefined : `元素：${el.label || el.fieldKey}（Enter/空格选中，方向键微调，Delete 删除）`}

@@ -6,7 +6,7 @@ import DataTable from '@/components/shared/DataTable'
 import ListSummary from '@/components/shared/ListSummary'
 import { Button } from '@/components/ui/button'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
-import { QueryErrorState } from '@/components/shared/QueryErrorState'
+import { ReportQueryFeedback } from './ReportQueryFeedback'
 import { useAvgCostReconciliation, type AvgCostRow } from '@/hooks/useAvgCostReconciliation'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
@@ -20,7 +20,7 @@ import { CurrentValuationCost } from './CurrentValuationCost'
 const fmtQty = (v: unknown) => qty(v as number | null | undefined)
 
 export default function AvgCostReconciliationPage() {
-  const { data, isLoading, isError, error, refetch } = useAvgCostReconciliation()
+  const { data, isLoading, isFetching, isError, error, refetch } = useAvgCostReconciliation()
   const queryClient = useQueryClient()
   // 「校正账面」是写操作（重算 inventory_stock 与预占账），后端已改为要求 inventory.adjust；
   // 这里同步按权限隐藏按钮，避免只有报表查看权限的用户点出一个静默 403。
@@ -71,8 +71,8 @@ export default function AvgCostReconciliationPage() {
       <PageHeader
         title="成本对账"
         description={(data && data.driftedCount > 0) || (data?.truncated && typeof data.matchedRows === 'number' && data.matchedRows > data.totalRows) ? <>
-          {data && data.driftedCount > 0 && <span className="text-destructive-ink">检测到 {data.driftedCount} 项账面差异，总价值差 {money(data.totalDiffValue)}。请点击「刷新」重新比对，或联系管理员执行校正。 </span>}
-          {data?.truncated && typeof data.matchedRows === 'number' && data.matchedRows > data.totalRows && <span>当前显示 {data.totalRows} / {data.matchedRows} 行，价值差合计为已显示范围。</span>}
+          {data && data.driftedCount > 0 && <span role="alert" className="text-destructive-ink tabular-nums">检测到 {data.driftedCount} 项账面差异，总价值差 {money(data.totalDiffValue)}。请点击「刷新」重新比对，或联系管理员执行校正。 </span>}
+          {data?.truncated && typeof data.matchedRows === 'number' && data.matchedRows > data.totalRows && <span className="tabular-nums">当前显示 {data.totalRows} / {data.matchedRows} 行，价值差合计为已显示范围。</span>}
         </> : '对比实际库存与账面数量的差异，发现差异后可执行校正。'}
         actions={
           <div className="flex items-center gap-2">
@@ -87,24 +87,31 @@ export default function AvgCostReconciliationPage() {
                 {resyncMut.isPending ? '校正中…' : '校正账面'}
               </Button>
             )}
-            <Button variant="outline" onClick={() => refetch()}>刷新</Button>
+            <Button variant="outline" disabled={isFetching} onClick={() => refetch()}>{isFetching ? '刷新中…' : '刷新'}</Button>
           </div>
         }
       />
 
 
-      {isError && !data ? (
-        <QueryErrorState error={error} onRetry={() => void refetch()} title="对账加载失败" compact />
-      ) : (
+      <ReportQueryFeedback
+        title="平均成本核对"
+        hasData={!!data}
+        isError={isError}
+        isFetching={isFetching}
+        error={error}
+        onRetry={() => void refetch()}
+      />
+      {(!isError || !!data) && (
         <DataTable
           columns={columns}
           data={data?.list ?? []}
           loading={isLoading}
+          isFetching={isFetching}
           rowKey="rowKey"
           emptyText="无可对账数据"
         />
       )}
-      {data && !isLoading && !isError && <ListSummary total={data.list.length} unit="条" />}
+      {data && !isLoading && <ListSummary total={data.list.length} unit="条" />}
     </div>
   )
 }

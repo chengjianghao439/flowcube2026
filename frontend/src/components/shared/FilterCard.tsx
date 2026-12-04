@@ -60,14 +60,15 @@ export function FilterCard({
       {/* 折叠触发器 */}
       <button
         type="button"
-        className="flex w-full items-center justify-between px-4 py-3 text-sm font-medium text-foreground"
+        className="flex w-full items-center justify-between rounded-lg px-4 py-3 text-sm font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
         aria-expanded={open}
         aria-controls={contentId}
         onClick={() => setOpen(v => !v)}
       >
         <span>{label}</span>
         <ChevronDown
-          className={cn('h-4 w-4 text-muted-foreground transition-transform duration-200', open && 'rotate-180')}
+          aria-hidden="true"
+          className={cn('h-4 w-4 text-muted-foreground transition-transform duration-200 motion-reduce:transition-none', open && 'rotate-180')}
         />
       </button>
 

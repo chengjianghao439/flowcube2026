@@ -8,7 +8,7 @@ import { DatePicker } from '@/components/shared/DatePicker'
  */
 import { useMemo, useState, useEffect, useId, useCallback } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import { X } from 'lucide-react'
+import { QueryChips } from '@/components/shared/QueryChips'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -137,11 +137,11 @@ function InvoiceDialog({ open, invoiceType, edit, onClose }: { open: boolean; in
           </DialogTitle>
 
         </DialogHeader>
-        <div className="fc-form-dialog-body grid grid-cols-2 gap-4 py-1">
+        <div className="fc-form-dialog-body grid grid-cols-1 gap-4 py-1 sm:grid-cols-2">
           <div className="space-y-1.5"><Label htmlFor={`${inputId}-invoiceCode`}>发票代码</Label><Input id={`${inputId}-invoiceCode`} value={f.invoiceCode} onChange={e => setF(s => ({ ...s, invoiceCode: e.target.value }))} disabled={isPending} className="font-mono" /></div>
           <div className="space-y-1.5"><Label htmlFor={`${inputId}-invoiceNo`}>发票号码 <span className="text-destructive-ink">*</span></Label><Input id={`${inputId}-invoiceNo`} value={f.invoiceNo} onChange={e => setF(s => ({ ...s, invoiceNo: e.target.value }))} disabled={isPending} className="font-mono" /></div>
-          <div className="space-y-1.5 col-span-2"><Label htmlFor={`${inputId}-partyName`}>{invoiceType === 1 ? '供应商' : '客户'} <span className="text-destructive-ink">*</span></Label><Input id={`${inputId}-partyName`} value={f.partyName} onChange={e => setF(s => ({ ...s, partyName: e.target.value }))} disabled={isPending} /></div>
-          <div className="space-y-1.5 col-span-2"><Label htmlFor={`${inputId}-partyTaxNo`}>对方纳税人识别号</Label><Input id={`${inputId}-partyTaxNo`} value={f.partyTaxNo} onChange={e => setF(s => ({ ...s, partyTaxNo: e.target.value }))} disabled={isPending} className="font-mono" /></div>
+          <div className="space-y-1.5 sm:col-span-2"><Label htmlFor={`${inputId}-partyName`}>{invoiceType === 1 ? '供应商' : '客户'} <span className="text-destructive-ink">*</span></Label><Input id={`${inputId}-partyName`} value={f.partyName} onChange={e => setF(s => ({ ...s, partyName: e.target.value }))} disabled={isPending} /></div>
+          <div className="space-y-1.5 sm:col-span-2"><Label htmlFor={`${inputId}-partyTaxNo`}>对方纳税人识别号</Label><Input id={`${inputId}-partyTaxNo`} value={f.partyTaxNo} onChange={e => setF(s => ({ ...s, partyTaxNo: e.target.value }))} disabled={isPending} className="font-mono" /></div>
           <div className="space-y-1.5"><Label htmlFor={`${inputId}-withTax`}>价税合计 <span className="text-destructive-ink">*</span></Label><Input id={`${inputId}-withTax`} type="number" value={f.withTax} onChange={e => setF(s => ({ ...s, withTax: e.target.value }))} disabled={isPending} className="text-right tabular-nums" /></div>
           <div className="space-y-1.5">
             <Label htmlFor={`${inputId}-taxRate`}>税率</Label>
@@ -150,14 +150,14 @@ function InvoiceDialog({ open, invoiceType, edit, onClose }: { open: boolean; in
               <SelectContent>{TAX_RATES.map(r => <SelectItem key={r} value={String(r)}>{(r * 100).toFixed(0)}%</SelectItem>)}</SelectContent>
             </Select>
           </div>
-          <div className="col-span-2 flex items-center justify-around rounded-[var(--radius-button)] bg-[hsl(var(--surface-subtle))] px-3 py-2 text-sm">
+          <div className="flex flex-wrap items-center justify-around gap-2 rounded-[var(--radius-button)] bg-[hsl(var(--surface-subtle))] px-3 py-2 text-sm sm:col-span-2">
             <span>不含税 <span className="tabular-nums font-medium">{m(noTax)}</span></span>
             <span>税额 <span className="tabular-nums font-medium">{m(taxAmount)}</span></span>
             <span>价税合计 <span className="tabular-nums font-medium">{m(withTax)}</span></span>
           </div>
           <div className="space-y-1.5"><Label htmlFor={`${inputId}-invoiceDate`}>开票日期 <span className="text-destructive-ink">*</span></Label><DatePicker id={`${inputId}-invoiceDate`} value={f.invoiceDate} onChange={v => { if (draft.canEdit()) setF(s => ({ ...s, invoiceDate: v })) }} disabled={isPending} /></div>
           <div className="space-y-1.5"><Label htmlFor={`${inputId}-sourceNo`}>关联单号（选填）</Label><Input id={`${inputId}-sourceNo`} value={f.sourceNo} onChange={e => setF(s => ({ ...s, sourceNo: e.target.value }))} disabled={isPending} placeholder="采购/销售单号" /></div>
-          <div className="space-y-1.5 col-span-2"><Label htmlFor={`${inputId}-remark`}>备注</Label><Input id={`${inputId}-remark`} value={f.remark} onChange={e => setF(s => ({ ...s, remark: e.target.value }))} disabled={isPending} /></div>
+          <div className="space-y-1.5 sm:col-span-2"><Label htmlFor={`${inputId}-remark`}>备注</Label><Input id={`${inputId}-remark`} value={f.remark} onChange={e => setF(s => ({ ...s, remark: e.target.value }))} disabled={isPending} /></div>
         </div>
         <DialogFooter>
           <Button variant="outline" onClick={draft.requestClose} disabled={isPending}>取消</Button>
@@ -232,10 +232,10 @@ export default function InvoicesPage() {
     { key: 'invoiceNo', title: '发票号码', width: 210, minWidth: 210, render: (_v, r) => <span className="whitespace-nowrap font-mono text-doc-code-muted" title={r.invoiceNo ?? undefined}>{r.invoiceNo ?? '—'}</span> },
     { key: 'partyName', title: invoiceType === 1 ? '供应商' : '客户', render: (_v, r) => <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere]">{r.partyName}</span> },
     { key: 'amountNoTax', title: '不含税', width: 110, align: 'right', render: (_v, r) => <span className="tabular-nums">{m(r.amountNoTax)}</span> },
-    { key: 'taxRate', title: '税率', width: 70, align: 'right', render: (_v, r) => `${(r.taxRate * 100).toFixed(0)}%` },
+    { key: 'taxRate', title: '税率', width: 70, align: 'right', render: (_v, r) => <span className="tabular-nums">{(r.taxRate * 100).toFixed(0)}%</span> },
     { key: 'taxAmount', title: '税额', width: 100, align: 'right', render: (_v, r) => <span className="tabular-nums">{m(r.taxAmount)}</span> },
     { key: 'amountWithTax', title: '价税合计', width: 120, align: 'right', render: (_v, r) => <span className="tabular-nums font-medium">{m(r.amountWithTax)}</span> },
-    { key: 'invoiceDate', title: '开票日期', width: 122, minWidth: 122, render: (_v, r) => <span className="whitespace-nowrap">{formatDisplayDate(r.invoiceDate, '')}</span> },
+    { key: 'invoiceDate', title: '开票日期', width: 122, minWidth: 122, render: (_v, r) => <span className="whitespace-nowrap tabular-nums">{formatDisplayDate(r.invoiceDate, '')}</span> },
     { key: 'sourceNo', title: '关联单号', width: 120, render: (_v, r) => r.sourceNo || '—' },
     { key: 'status', title: '状态', width: 90, render: (_v, r) => <SoftStatusLabel label={r.statusName} tone={statusTone(r.invoiceType, r.status)} /> },
     { key: 'actions', title: '操作', width: 126, render: (_v, r) => {
@@ -270,6 +270,7 @@ export default function InvoicesPage() {
         <div className="fc-underline-tabs" role="group" aria-label="发票类型">
           {[{ v: 1, l: '进项发票' }, { v: 2, l: '销项发票' }].map(t => (
             <button key={t.v} type="button" aria-pressed={invoiceType === t.v}
+              className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
               onClick={() => { if (invoiceType !== t.v) { setInvoiceType(t.v); setStatus('') } }}>{t.l}</button>
           ))}
         </div>
@@ -279,10 +280,11 @@ export default function InvoicesPage() {
             ...Object.entries(INVOICE_STATUS_LABELS[invoiceType]).map(([value, label]) => ({ value, label })),
           ]} onChange={setStatus} />
           {chips.length > 0 && <div className="fc-filter-bar-filters">
-            {chips.map(chip => <span key={chip.key} className="fc-query-chip">
-              {chip.label}<button type="button" onClick={chip.onRemove} className="text-muted-foreground/70 hover:text-foreground" aria-label={`移除「${chip.label}」`}><X className="h-3 w-3" /></button>
-            </span>)}
-            <Button size="sm" variant="ghost" onClick={() => { setKeyword(''); setStatus('') }}>清空</Button>
+            <QueryChips
+              inline
+              chips={chips.map(chip => ({ key: chip.key, text: chip.label, onClear: chip.onRemove }))}
+              onClearAll={() => { setKeyword(''); setStatus('') }}
+            />
           </div>}
         </div>
       </div>

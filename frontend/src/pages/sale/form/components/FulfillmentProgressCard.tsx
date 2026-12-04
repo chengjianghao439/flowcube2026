@@ -21,7 +21,7 @@ export function FulfillmentProgressCard({ order, targetTaskId }: { order: SaleOr
   useEffect(() => { if (targetTaskId && targetTask) target.current?.scrollIntoView?.({ block: 'nearest' }) }, [targetTaskId, targetTask])
   const reverseNotice = <>
     {targetTaskId && !targetTask && <p role="status" className="text-sm text-muted-foreground">已重新读取，原任务已不在本单待处理范围内；可能已完成、已解除等待或不属于本单，请查看最新任务。</p>}
-    {tasks.filter(reverseActive).map(task => <div key={task.taskId} ref={task.taskId === targetTaskId ? target : undefined} data-reverse-task={task.taskId} data-handoff-target={task.taskId === targetTaskId ? 'true' : 'false'} className="rounded-md border border-warning/35 bg-warning/[0.07] px-3 py-2 text-sm">
+    {tasks.filter(reverseActive).map(task => <div key={task.taskId} role="status" ref={task.taskId === targetTaskId ? target : undefined} data-reverse-task={task.taskId} data-handoff-target={task.taskId === targetTaskId ? 'true' : 'false'} className="rounded-md border border-warning/35 bg-warning/[0.07] px-3 py-2 text-sm">
       <p className="font-medium">{task.warehouseName || `仓库#${task.warehouseId}`} · {task.taskNo}</p>
       {task.cancelRequestedAt && <p>等待实物归还：仓库需在 PDA → 拣货退回 核对任务 {task.taskNo} 并逐项扫码，完成后刷新。</p>}
       {task.adjustmentRequestedAt && <p>等待改单确认：仓库需在 PDA → 改单确认 核对任务 {task.taskNo} 并逐项扫码，完成后刷新。</p>}
@@ -122,7 +122,7 @@ export function FulfillmentProgressCard({ order, targetTaskId }: { order: SaleOr
             return (
               <div key={step.status} className="flex items-center gap-1 flex-1 last:flex-none">
                 <div className={`flex items-center gap-1.5 whitespace-nowrap rounded-[8px] border px-2.5 py-1.5 text-xs font-medium ${
-                  isDone ? 'border-primary/15 bg-primary/10 text-primary'
+                  isDone ? 'border-primary/15 bg-accent text-accent-foreground'
                     : isCurrent ? 'border-warning/35 bg-warning/[0.07] text-foreground'
                     : 'border-transparent bg-muted/30 text-muted-foreground'
                 }`}>

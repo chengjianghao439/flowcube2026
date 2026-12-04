@@ -9,6 +9,7 @@
 import { Component } from 'react'
 import type { ReactNode, ErrorInfo } from 'react'
 import { TriangleAlert } from 'lucide-react'
+import { Button } from '@/components/ui/button'
 import { reportReactRenderError } from '@/lib/errorReporting'
 
 interface Props {
@@ -54,25 +55,37 @@ export default class PdaErrorBoundary extends Component<Props, State> {
   render() {
     if (this.state.hasError) {
       return (
-        <div className="flex min-h-screen flex-col items-center justify-center bg-background px-6 text-center">
-          <TriangleAlert className="mx-auto mb-4 h-14 w-14 text-destructive-ink" />
+        <div
+          role="alert"
+          className="flex min-h-screen flex-col items-center justify-center bg-background px-6 text-center"
+          style={{
+            paddingTop: 'max(1.5rem, var(--pda-padding-top, 0px))',
+            paddingBottom: 'max(1.5rem, var(--pda-padding-bottom, 0px))',
+          }}
+        >
+          <TriangleAlert aria-hidden="true" className="mx-auto mb-4 h-14 w-14 text-destructive-ink" />
           <h2 className="text-xl font-bold text-foreground mb-2">页面出错</h2>
           <p className="text-sm text-muted-foreground mb-6 max-w-xs">
             当前操作未完成，错误已记录。请先重试；如果仍不能恢复，请返回工作台重新进入任务。
           </p>
           <div className="flex gap-3 w-full max-w-xs">
-            <button
+            <Button
+              type="button"
+              variant="outline"
+              size="pda"
               onClick={this.handleRetry}
-              className="flex-1 rounded-2xl border border-border bg-card py-3 text-sm font-semibold text-foreground motion-safe:active:scale-95"
+              className="flex-1 rounded-2xl px-4 text-sm font-semibold"
             >
               ↺ 重试
-            </button>
-            <button
+            </Button>
+            <Button
+              type="button"
+              size="pda"
               onClick={this.handleHome}
-              className="flex-1 rounded-2xl bg-primary py-3 text-sm font-bold text-primary-foreground motion-safe:active:scale-95"
+              className="flex-1 rounded-2xl px-4 text-sm font-bold"
             >
               返回工作台
-            </button>
+            </Button>
           </div>
         </div>
       )

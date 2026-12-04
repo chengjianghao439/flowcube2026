@@ -1,5 +1,6 @@
-const { exportXlsx, exportStatementXlsx, exportMultiSheetXlsx } = require('../../utils/excelExport')
+const { exportXlsx, exportStatementXlsx, exportMultiSheetXlsx, exportPackingListXlsx } = require('../../utils/excelExport')
 const exportService = require('./export.service')
+const salePackingListService = require('../sale/sale.packing-list')
 const { PERMISSIONS } = require('../../constants/permissions')
 const { getOperatorFromRequest } = require('../../utils/operator')
 
@@ -261,9 +262,20 @@ async function exportWarehouseTasks(req, res, next) {
   } catch (e) { next(e) }
 }
 
+async function exportSalePackingList(req, res, next) {
+  try {
+    const packingList = await salePackingListService.getPackingList(+req.params.id, {
+      taskId: req.query.taskId ?? null,
+      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+    })
+    await exportPackingListXlsx(res, packingList)
+  } catch (e) { next(e) }
+}
+
 module.exports = {
   exportPurchase,
   exportSale,
+  exportSalePackingList,
   exportSaleTrade,
   exportPurchaseTrade,
   exportPurchasePriceTrend,

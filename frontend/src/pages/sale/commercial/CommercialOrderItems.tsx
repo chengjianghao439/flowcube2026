@@ -40,7 +40,7 @@ export function CommercialOrderItems({ order }: { order: SaleOrder }) {
   ]
   return <SectionCard title="商品明细" compact noPadding>
     <div data-sale-detail-items>
-      <div data-workspace-scroll tabIndex={0} aria-label="销售商品明细" className={`max-h-[min(60vh,36rem)] overflow-auto [&>div]:rounded-none [&>div]:border-0 [&>div]:overflow-visible [&_[data-table-scroll]]:overflow-visible [&_thead]:sticky [&_thead]:top-0 [&_thead]:z-10 ${SALE_KIT_TABLE_CLASSES}`}>
+      <div role="region" data-workspace-scroll tabIndex={0} aria-label="销售商品明细" className={`max-h-[min(60vh,36rem)] overflow-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [&>div]:rounded-none [&>div]:border-0 [&>div]:overflow-visible [&_[data-table-scroll]]:overflow-visible [&_thead]:sticky [&_thead]:top-0 [&_thead]:z-10 ${SALE_KIT_TABLE_CLASSES}`}>
         <DataTable columns={columns} data={rows} rowKey="rowKey" virtualized emptyText="暂无商品明细" />
       </div>
       <div className="flex flex-wrap items-center justify-end gap-x-6 gap-y-2 border-t px-4 py-3 text-sm">

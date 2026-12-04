@@ -37,19 +37,19 @@ function InboundCard({ task, onTap, onPutaway }: { task:InboundTask; onTap:()=>v
             {/* 2026-09-17 验收修复（G-11）：列表接口为省流量不返回 items 明细，
                 商品种类数要取后端聚合字段 lineCount，否则整列恒显示"0 种商品"
                 （实测：IN20260917001 有 1 条明细却显示 0 种商品）。 */}
-            <p className="text-sm text-muted-foreground mt-0.5">{task.warehouseName} · {task.lineCount ?? task.items?.length ?? 0} 种商品</p>
+            <p className="text-sm text-muted-foreground mt-0.5 tabular-nums">{task.warehouseName} · {task.lineCount ?? task.items?.length ?? 0} 种商品</p>
             <p className="text-xs text-muted-foreground">采购单：{task.purchaseOrderNo ?? '—'}</p>
           </div>
-          <SoftStatusLabel label={task.receiptStatus?.label ?? task.statusName} tone={STATUS_TONE[task.status] ?? 'draft'} />
+          <SoftStatusLabel label={task.receiptStatus?.label ?? task.statusName} tone={STATUS_TONE[task.status] ?? 'draft'} className="shrink-0" />
         </div>
-        <div>
+        <div className="tabular-nums">
           <p className="text-xs text-muted-foreground">应到 {formatQty(totalOrdered)}，已收 {formatQty(totalReceived)}，未收 {formatQty(Math.max(0, roundQuantity(totalOrdered - totalReceived)))}</p>
           <p className="text-xs text-muted-foreground mt-1">打印 {task.printStatus?.label ?? '—'} · 上架 {task.putawayStatus?.label ?? '—'} · 待上架 {task.putawaySummary?.waitingQty ?? 0}</p>
           {task.exceptionFlags?.hasException && <p className="text-xs text-destructive-ink">有打印或上架异常，请查看详情；收货阶段不变</p>}
         </div>
         {task.status !== 1 && (
           <div>
-            <div className="flex justify-between text-xs text-muted-foreground mb-1"><span>收货进度</span><span>{pct}%</span></div>
+            <div className="flex justify-between text-xs text-muted-foreground mb-1"><span>收货进度</span><span className="tabular-nums">{pct}%</span></div>
             <div className="h-1.5 rounded-full bg-muted"><div className="h-1.5 rounded-full transition-all motion-reduce:transition-none" style={{width:`${pct}%`,background:'hsl(var(--primary))'}} /></div>
           </div>
         )}

@@ -19,6 +19,17 @@ export interface CategoryFinderProps {
   context?: ProductFinderReadContext
 }
 
+function findAncestorIds(nodes: Category[], targetId: number, trail: number[] = []): number[] | null {
+  for (const node of nodes) {
+    if (node.id === targetId) return trail
+    if (node.children?.length) {
+      const found = findAncestorIds(node.children, targetId, [...trail, node.id])
+      if (found) return found
+    }
+  }
+  return null
+}
+
 function CategoryTree({
   nodes,
   selectedId,
@@ -43,33 +54,53 @@ function CategoryTree({
         const expanded = expandedIds.has(cat.id)
         return (
           <div key={cat.id}>
-            <button
-              type="button"
-              className={cn(
-                'flex w-full items-center gap-2 rounded-lg border px-3 py-2.5 text-left text-sm transition-colors',
-                selected
-                  ? 'border-primary/40 bg-primary/10 text-primary'
-                  : 'border-border/70 bg-muted/20 text-foreground hover:border-primary/30 hover:bg-primary/5',
-                !selectable && 'text-muted-foreground',
-                expanded && hasChildren && 'border-primary/30 bg-primary/5',
+            <div className="flex items-stretch gap-1.5">
+              <button
+                type="button"
+                aria-expanded={hasChildren ? expanded : undefined}
+                aria-pressed={!hasChildren ? selected : undefined}
+                className={cn(
+                  'flex min-w-0 flex-1 items-center gap-2 rounded-lg border px-3 py-2.5 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                  selected
+                    ? 'border-primary/40 bg-accent text-accent-foreground'
+                    : 'border-border/70 bg-muted/20 text-foreground hover:border-primary/30 hover:bg-primary/5',
+                  !selectable && 'text-muted-foreground',
+                  expanded && hasChildren && 'border-primary/30 bg-primary/5',
+                )}
+                onClick={() => {
+                  if (hasChildren) {
+                    onToggle(cat.id)
+                    return
+                  }
+                  if (!selectable) return
+                  onSelect(cat)
+                }}
+              >
+                {hasChildren
+                  ? expanded
+                    ? <ChevronDown aria-hidden="true" className="h-4 w-4 shrink-0" />
+                    : <ChevronRight aria-hidden="true" className="h-4 w-4 shrink-0" />
+                  : <span className="h-4 w-4 shrink-0" />}
+                <span className={cn('min-w-0 break-words leading-5', selected && 'font-medium')}>{cat.name}</span>
+                {cat.status === 0 && <span className="ml-auto shrink-0 text-xs text-muted-foreground">停用</span>}
+              </button>
+              {hasChildren && !leafOnly && (
+                <button
+                  type="button"
+                  aria-label={`选择${cat.name}`}
+                  aria-pressed={selected}
+                  onClick={() => onSelect(cat)}
+                  className={cn(
+                    'shrink-0 rounded-lg border px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                    selected
+                      ? 'border-primary/40 bg-accent text-accent-foreground'
+                      : 'border-border/70 bg-background text-muted-foreground hover:border-primary/30 hover:bg-primary/5 hover:text-accent-foreground',
+                  )}
+                >
+                  {selected ? '已选' : '选择'}
+                </button>
               )}
-              onClick={() => {
-                if (hasChildren) {
-                  onToggle(cat.id)
-                  return
-                }
-                if (!selectable) return
-                onSelect(cat)
-              }}
-            >
-              {hasChildren
-                ? expanded
-                  ? <ChevronDown className="h-4 w-4 shrink-0" />
-                  : <ChevronRight className="h-4 w-4 shrink-0" />
-                : <span className="h-4 w-4 shrink-0" />}
-              <span className={cn('min-w-0 break-words leading-5', selected && 'font-medium')}>{cat.name}</span>
-              {cat.status === 0 && <span className="ml-auto shrink-0 text-xs text-muted-foreground">停用</span>}
-            </button>
+            </div>
             {hasChildren && expanded && (
               <div className="ml-5 mt-1 border-l border-border pl-3">
                 <CategoryTree
@@ -105,9 +136,10 @@ export function CategoryFinder({ open, onClose, onConfirm, value, leafOnly = tru
   useEffect(() => {
     if (open) {
       setSelectedId(value ?? null)
-      setExpandedIds(new Set())
+      const ancestors = value != null ? findAncestorIds(categoryTree, value) : null
+      setExpandedIds(new Set(ancestors ?? []))
     }
-  }, [open, value])
+  }, [open, value, categoryTree])
 
   const selectedName = useMemo(() => {
     if (selectedId == null) return ''
@@ -146,11 +178,11 @@ export function CategoryFinder({ open, onClose, onConfirm, value, leafOnly = tru
   }
 
   return (
-    <AppDialog descriptionInHeader description={context && !readable ? <span role="status">资料读取已暂停，当前草稿仍保留。</span> : context && !query.isError && query.isFetching ? <span role="status">正在加载分类…</span> : '展开分类层级并选择所需末级分类。'}
+    <AppDialog descriptionInHeader description={context && !readable ? <span role="status">资料读取已暂停，当前草稿仍保留。</span> : context && !query.isError && query.isFetching ? <span role="status">正在加载分类…</span> : leafOnly ? '展开分类层级并选择所需末级分类。' : '展开分类层级并选择所需分类。'}
       open={open}
       onOpenChange={v => { if (!v) onClose() }}
       dialogId="category-finder"
-      title={<span className="flex items-center gap-2"><FolderTree className="h-4 w-4 text-primary" />选择分类</span>}
+      title={<span className="flex items-center gap-2"><FolderTree aria-hidden="true" className="h-4 w-4 text-primary" />选择分类</span>}
       defaultWidth={640}
       defaultHeight={560}
       minWidth={320}

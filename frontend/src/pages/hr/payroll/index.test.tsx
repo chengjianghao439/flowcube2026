@@ -97,6 +97,11 @@ describe('HrPayrollPage', () => {
     await act(async () => calcBtn!.click())
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
 
+    const confirmBtn = [...document.body.querySelectorAll('button')].find(b => b.textContent?.trim() === '确认核算')
+    expect(confirmBtn).toBeTruthy()
+    await act(async () => confirmBtn!.click())
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+
     expect(hrApi.calculateHrPayrollApi).toHaveBeenCalledWith(10)
   })
 })

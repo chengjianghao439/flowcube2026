@@ -1,7 +1,9 @@
+import { PeriodPicker } from '@/components/shared/PeriodPicker'
 import { Button } from '@/components/ui/button'
 import { amount } from '@/lib/format'
 import { FilterCard } from '@/components/shared/FilterCard'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
+import { EmptyState } from '@/components/shared/EmptyState'
 import { ReportTable } from '@/components/shared/ReportTable'
 /**
  * 总账 / 试算平衡（文档 10 · Phase 2）
@@ -10,7 +12,6 @@ import { ReportTable } from '@/components/shared/ReportTable'
  */
 import { useId, useState } from 'react'
 import { Scale, FileText } from 'lucide-react'
-import { Input } from '@/components/ui/input'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import PageHeader from '@/components/shared/PageHeader'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
@@ -31,7 +32,7 @@ function LedgerDialog({ accountId, code, name, period, onClose }: { accountId: n
         <DialogHeader description={isLoading ? <span role="status">加载中…</span> : '核对科目逐笔发生额与余额。'}><DialogTitle>明细账 · {code} {name} <span className="text-sm font-normal text-muted-foreground">（{period}）</span></DialogTitle></DialogHeader>
         <div className="fc-form-dialog-body space-y-4">
           {isError ? <div role="alert"><QueryErrorState title="明细账加载失败" error={error} onRetry={() => void refetch()} compact /></div> : data && (
-            <div className="rounded-lg border border-border/60">
+            <div className="overflow-x-auto rounded-lg border border-border/60">
               <ReportTable className="w-full text-sm">
                 <thead className="sticky top-0 text-muted-foreground">
                   <tr>
@@ -50,7 +51,7 @@ function LedgerDialog({ accountId, code, name, period, onClose }: { accountId: n
                   </tr>
                   {data.list.map((e, i) => (
                     <tr key={i} className="border-t border-border/40">
-                      <td className="px-3 py-2 whitespace-nowrap">{formatDisplayDate(e.voucherDate, '')}</td>
+                      <td className="px-3 py-2 whitespace-nowrap tabular-nums">{formatDisplayDate(e.voucherDate, '')}</td>
                       <td className="px-3 py-2 font-mono text-doc-code-muted">{e.voucherNo}</td>
                       <td className="px-3 py-2">{e.summary || '—'}{e.auxName ? <span className="text-muted-foreground"> · {e.auxName}</span> : ''}</td>
                       <td className="px-3 py-2 text-right tabular-nums">{cell(e.debit)}</td>
@@ -90,9 +91,14 @@ export default function LedgerPage() {
 
       <FilterCard className="mb-4">
         <label htmlFor={periodId} className="text-sm text-muted-foreground">会计期间</label>
-        <Input id={periodId} value={period} onChange={e => setPeriod(e.target.value)} inputMode="numeric"
-          placeholder="YYYYMM" aria-invalid={!validPeriod || undefined}
-          aria-describedby={!validPeriod ? `${periodId}-error` : undefined} className="h-9 w-36 font-mono" />
+        <PeriodPicker
+          id={periodId}
+          value={period}
+          onChange={setPeriod}
+          allowRawInput
+          aria-invalid={!validPeriod || undefined}
+          aria-describedby={!validPeriod ? `${periodId}-error` : undefined}
+        />
         {!validPeriod && <p id={`${periodId}-error`} role="alert" className="text-xs text-destructive-ink">请输入六位会计期间（YYYYMM），月份为 01–12。</p>}
         {validPeriod && !isError && data && (
           <span className="ml-2 flex items-center gap-2">
@@ -125,13 +131,13 @@ export default function LedgerPage() {
           </thead>
           <tbody>
             {isLoading ? (
-              <tr><td colSpan={8} className="py-12 text-center text-sm text-muted-foreground">加载中…</td></tr>
+              <tr><td colSpan={8} role="status" className="py-12 text-center text-sm text-muted-foreground">加载中…</td></tr>
             ) : list.length === 0 ? (
-              <tr><td colSpan={8} className="py-16 text-center text-sm text-muted-foreground"><Scale className="mx-auto mb-2 h-8 w-8 opacity-30" />该期间暂无发生额，先在「记账凭证」生成本期凭证</td></tr>
+              <tr><td colSpan={8} className="p-0"><EmptyState compact icon={<Scale className="h-8 w-8" />} title="该期间暂无发生额" description="先在「记账凭证」生成本期凭证" /></td></tr>
             ) : list.map(r => (
               <tr key={r.accountId} className={`group border-b border-border/40 hover:bg-primary/5 ${r.isLeaf ? '' : 'bg-muted/15'}`}>
                 <td className="px-3 py-2">
-                  <button className="flex items-center gap-1.5 text-left hover:text-primary" onClick={() => setDetail(r)} title="查看明细账">
+                  <button type="button" className="flex items-center gap-1.5 rounded-sm text-left hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => setDetail(r)} title="查看明细账">
                     <span className="font-mono text-doc-code-muted">{r.code}</span>
                     <span className={r.isLeaf ? '' : 'font-semibold'}>{r.name}</span>
                     <FileText className="h-3 w-3 opacity-0 transition-opacity group-hover:opacity-60" />

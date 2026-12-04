@@ -8,6 +8,7 @@ import PdaBottomBar from '@/components/pda/PdaBottomBar'
 import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
 import PdaFlash from '@/components/pda/PdaFlash'
+import { PdaTaskState } from '@/components/pda/PdaTaskState'
 import { PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
@@ -125,25 +126,61 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
       onConfirm={() => void action.confirmPending()} onClear={action.clearPending} onDismissError={action.clearError} />
   })
 
-  let statusContent
-  if (isError) statusContent = <PdaQueryError onRetry={() => { void refetch() }} />
-  else if (isLoading) statusContent = <PdaLoading />
-  else if (!task) statusContent = <p>任务不存在</p>
-  else if (!task.submittedAt) statusContent = <p>请先在 ERP 提交退货单</p>
-  else if (!taskPhase) statusContent = <>
-    <p>{task.status === 4 ? '质检完成，请贴好对应标签后进入上架' : '退货任务已结束'}</p>
-    {task.status === 4 && <Button size="lg" className="px-3 w-full" disabled={actions.some(action => !!action.pendingRecord)} onClick={() => nav(`/pda/sale-return/${taskId}/putaway`)}>前往退货上架</Button>}
-  </>
-  if (statusContent || !task) return (
+  const terminalNotice = (
+    <div className="mx-auto w-full max-w-md space-y-3 px-4 pt-4">
+      {notices}
+      <ReturnLabelReceiptView receipt={labelReceipt} />
+    </div>
+  )
+
+  if (isError || isLoading) return (
     <div className="flex min-h-screen flex-col bg-background">
       <PdaHeader title={task && task.status >= 3 ? '退货质检' : '退货收货'} onBack={() => nav('/pda/sale-return')} />
       <div className="mx-auto w-full max-w-md space-y-3 p-4">
         {notices}
-        {statusContent}
+        {isError ? <PdaQueryError onRetry={() => { void refetch() }} /> : <PdaLoading className="h-40" />}
         <ReturnLabelReceiptView receipt={labelReceipt} />
       </div>
     </div>
   )
+
+  if (!task) return (
+    <PdaTaskState
+      notice={terminalNotice}
+      title="任务不存在"
+      description="未找到该退货任务，请返回退货列表重新选择。"
+      actionText="返回退货列表"
+      onAction={() => nav('/pda/sale-return')}
+    />
+  )
+
+  if (!task.submittedAt) return (
+    <PdaTaskState
+      notice={terminalNotice}
+      title="退货单未提交"
+      description="请先在 ERP 提交退货单"
+      actionText="返回退货列表"
+      onAction={() => nav('/pda/sale-return')}
+    />
+  )
+
+  if (!taskPhase) {
+    const hasPending = actions.some(action => !!action.pendingRecord)
+    return (
+      <PdaTaskState
+        notice={terminalNotice}
+        title={task.status === 4 ? '退货质检' : '退货任务已结束'}
+        description={task.status === 4 ? '质检完成，请贴好对应标签后进入上架' : '退货任务已结束'}
+        actionText={task.status === 4 && !hasPending ? '前往退货上架' : '返回退货列表'}
+        onAction={() => {
+          if (task.status === 4 && !hasPending) nav(`/pda/sale-return/${taskId}/putaway`)
+          else nav('/pda/sale-return')
+        }}
+        secondaryText={task.status === 4 && !hasPending ? '返回退货列表' : undefined}
+        onSecondary={task.status === 4 && !hasPending ? () => nav('/pda/sale-return') : undefined}
+      />
+    )
+  }
 
   const parsedBoxes = boxes.map(parseQtyDraft)
   const allBoxesValid = parsedBoxes.every(q => Number.isFinite(q))
@@ -221,7 +258,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
                 <div className="min-w-0 flex-1 text-left">
                   <PdaProductIdentity code={p.productCode} name={p.productName} view="overview" />
                 </div>
-                <div className="shrink-0 ml-2 text-right text-sm text-muted-foreground">
+                <div className="shrink-0 ml-2 text-right text-sm tabular-nums text-muted-foreground">
                   {isCheckPhase
                     ? `已收 ${p.totalReceived} / 已质检 ${p.totalChecked}`
                     : `应退 ${p.totalExpected} / 已收 ${p.totalReceived}`}
@@ -229,7 +266,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
               </div>
               {pendingLine && (
                 <div className="mt-2 h-1.5 bg-muted rounded-full overflow-hidden">
-                  <div className="h-full bg-info/100 rounded-full" style={{ width: `${pct}%` }} />
+                  <div className={`h-full rounded-full ${pct >= 100 ? 'bg-success' : 'bg-primary'}`} style={{ width: `${pct}%` }} />
                 </div>
               )}
             </PdaCard>
@@ -240,26 +277,35 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
         {step === 'qty' && selectedProduct && (
           <PdaCard>
             <div className="mb-3"><PdaProductIdentity code={selectedProduct.productCode} name={selectedProduct.productName} view="detail" /></div>
-            <div className="text-sm text-muted-foreground mb-3">可收数量：{remaining} {selectedProduct.unit}</div>
-            {boxes.map((qty, i) => (
-              <div key={i} className="flex items-center gap-2 mb-2">
-                <span className="text-sm w-10">箱{i + 1}</span>
-                <Input aria-label={`箱${i + 1}数量`} data-scanner-manual="true" disabled={locked} quantity type="number" inputMode={allowDecimal ? 'decimal' : 'numeric'} min={0} step={qtyStep(allowDecimal)} value={qty} className="min-h-11 text-lg"
-                  onChange={e => {
-                    const next = [...boxes]
-                    next[i] = e.target.value
-                    setBoxes(next)
-                  }}
-                />
-                {i === boxes.length - 1 && (
-                  <Button className="px-3" variant="outline" size="lg" disabled={locked} aria-label="添加一箱" onClick={() => setBoxes([...boxes, ''])}>+</Button>
-                )}
-                {boxes.length > 1 && (
-                  <Button className="px-3" variant="outline" size="lg" disabled={locked} aria-label={`删除箱${i + 1}`} onClick={() => setBoxes(boxes.filter((_, j) => j !== i))}>-</Button>
-                )}
-              </div>
-            ))}
-            <div className="text-right text-sm font-semibold mt-3">合计：{totalQty} {selectedProduct.unit}</div>
+            <div className="mb-3 flex items-baseline justify-between rounded-xl bg-primary/[0.06] px-3 py-2 text-sm tabular-nums">
+              <span className="text-muted-foreground">可收数量</span>
+              <span className="text-lg font-black text-primary">{remaining} <span className="text-xs font-medium">{selectedProduct.unit}</span></span>
+            </div>
+            <div className="space-y-2.5">
+              {boxes.map((qty, i) => (
+                <div key={i} className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium tabular-nums text-muted-foreground">箱{i + 1}</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Input aria-label={`箱${i + 1}数量`} data-scanner-manual="true" disabled={locked} quantity type="number" inputMode={allowDecimal ? 'decimal' : 'numeric'} min={0} step={qtyStep(allowDecimal)} value={qty} className="min-h-12 min-w-0 flex-1 font-mono text-lg tabular-nums"
+                      onChange={e => {
+                        const next = [...boxes]
+                        next[i] = e.target.value
+                        setBoxes(next)
+                      }}
+                    />
+                    {i === boxes.length - 1 && (
+                      <Button className="w-12 shrink-0 px-0" variant="outline" size="pda" disabled={locked} aria-label="添加一箱" onClick={() => setBoxes([...boxes, ''])}>+</Button>
+                    )}
+                    {boxes.length > 1 && (
+                      <Button className="w-12 shrink-0 px-0" variant="outline" size="pda" disabled={locked} aria-label={`删除箱${i + 1}`} onClick={() => setBoxes(boxes.filter((_, j) => j !== i))}>-</Button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div className="text-right text-sm font-semibold tabular-nums mt-3">合计：{totalQty} {selectedProduct.unit}</div>
           </PdaCard>
         )}
 
@@ -267,18 +313,18 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
         {step === 'check' && selectedProduct && (
           <PdaCard>
             <div className="mb-3"><PdaProductIdentity code={selectedProduct.productCode} name={selectedProduct.productName} view="detail" /></div>
-            <div className="text-sm text-muted-foreground mb-3">
-              已收货：{selectedProduct.totalReceived} {selectedProduct.unit} · 待质检：{roundQuantity(selectedProduct.totalReceived - selectedProduct.totalChecked)} {selectedProduct.unit}
+            <div className="text-sm tabular-nums text-muted-foreground mb-3">
+              已收货：{selectedProduct.totalReceived} {selectedProduct.unit} · 待质检：<span className="font-bold text-primary">{roundQuantity(selectedProduct.totalReceived - selectedProduct.totalChecked)}</span> {selectedProduct.unit}
             </div>
             <div className="mb-3">
               <span className="text-sm">质检通过数量：</span>
-              <Input aria-label="质检通过数量" data-scanner-manual="true" disabled={locked} quantity type="number" inputMode={allowDecimal ? 'decimal' : 'numeric'} min={0} step={qtyStep(allowDecimal)} value={boxes[0] ?? ''} className="min-h-11 text-lg mt-1"
+              <Input aria-label="质检通过数量" data-scanner-manual="true" disabled={locked} quantity type="number" inputMode={allowDecimal ? 'decimal' : 'numeric'} min={0} step={qtyStep(allowDecimal)} value={boxes[0] ?? ''} className="min-h-12 font-mono text-lg tabular-nums mt-1"
                 onChange={e => setBoxes([e.target.value])}
               />
             </div>
             <div className="mb-1">
               <span className="text-sm text-destructive-ink">不合格数量：</span>
-              <Input aria-label="不合格数量" data-scanner-manual="true" disabled={locked} quantity type="number" inputMode={allowDecimal ? 'decimal' : 'numeric'} min={0} step={qtyStep(allowDecimal)} value={rejectedQty} className="min-h-11 text-lg mt-1"
+              <Input aria-label="不合格数量" data-scanner-manual="true" disabled={locked} quantity type="number" inputMode={allowDecimal ? 'decimal' : 'numeric'} min={0} step={qtyStep(allowDecimal)} value={rejectedQty} className="min-h-12 font-mono text-lg tabular-nums mt-1"
                 onChange={e => setRejectedQty(e.target.value)}
               />
             </div>
@@ -286,26 +332,47 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
         )}
       </div>
 
-      {(step === 'select'
-        || (step === 'qty' && selectedProduct && totalQty > 0)
-        || (step === 'check' && selectedProduct && ((Number.isFinite(passedQtyNum) && passedQtyNum > 0) || (Number.isFinite(rejectedQtyNum) && rejectedQtyNum > 0)))) && (
+      {(step === 'select' || (step === 'qty' && selectedProduct) || (step === 'check' && selectedProduct)) && (
         <PdaBottomBar>
           {step === 'select' && (
             <PdaScanner onScan={handleScan} disabled={locked} placeholder="扫描商品条码…" />
           )}
-          {step === 'qty' && selectedProduct && totalQty > 0 && (
-            <Button size="lg" className="px-3 w-full h-12 text-lg" disabled={locked || !canReceive}
-              onClick={() => void doReceive()}
-            >
-              {`确认收货 ${totalQty} ${selectedProduct.unit}`}
-            </Button>
+          {step === 'qty' && selectedProduct && (
+            <>
+              <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
+                <span className="text-muted-foreground">
+                  本次 <strong className="font-semibold text-foreground">{boxes.length}</strong> 箱 · 合计{' '}
+                  <strong className={totalQty > remaining ? 'font-semibold text-destructive-ink' : 'font-semibold text-foreground'}>
+                    {totalQty} {selectedProduct.unit}
+                  </strong>
+                </span>
+                <span className="text-muted-foreground">可收 {remaining} {selectedProduct.unit}</span>
+              </div>
+              <Button size="pda" className="min-h-11 px-4 w-full text-base font-semibold tabular-nums" disabled={locked || !canReceive}
+                onClick={() => void doReceive()}
+              >
+                {totalQty > 0 ? `确认收货 ${totalQty} ${selectedProduct.unit}` : '请填写收货数量'}
+              </Button>
+            </>
           )}
-          {step === 'check' && selectedProduct && ((Number.isFinite(passedQtyNum) && passedQtyNum > 0) || (Number.isFinite(rejectedQtyNum) && rejectedQtyNum > 0)) && (
-            <Button size="lg" className="px-3 w-full h-12 text-lg" disabled={locked || !canCheck}
-              onClick={() => void doCheck()}
-            >
-              确认质检：合格 {Number.isFinite(passedQtyNum) ? roundQuantity(passedQtyNum) : 0}{Number.isFinite(rejectedQtyNum) && rejectedQtyNum > 0 ? `，不合格 ${roundQuantity(rejectedQtyNum)}` : ''} {selectedProduct.unit}
-            </Button>
+          {step === 'check' && selectedProduct && (
+            <>
+              <div className="flex items-center justify-between gap-2 text-xs tabular-nums text-muted-foreground">
+                <span>
+                  待质检 <strong className="font-semibold text-foreground">{roundQuantity(selectedProduct.totalReceived - selectedProduct.totalChecked)} {selectedProduct.unit}</strong>
+                </span>
+                <span>
+                  本次合计 <strong className="font-semibold text-foreground">{roundQuantity((Number.isFinite(passedQtyNum) ? passedQtyNum : 0) + (Number.isFinite(rejectedQtyNum) ? rejectedQtyNum : 0))} {selectedProduct.unit}</strong>
+                </span>
+              </div>
+              <Button size="pda" className="min-h-11 px-4 w-full text-base font-semibold tabular-nums" disabled={locked || !canCheck}
+                onClick={() => void doCheck()}
+              >
+                {((Number.isFinite(passedQtyNum) && passedQtyNum > 0) || (Number.isFinite(rejectedQtyNum) && rejectedQtyNum > 0))
+                  ? `确认质检：合格 ${Number.isFinite(passedQtyNum) ? roundQuantity(passedQtyNum) : 0}${Number.isFinite(rejectedQtyNum) && rejectedQtyNum > 0 ? `，不合格 ${roundQuantity(rejectedQtyNum)}` : ''} ${selectedProduct.unit}`
+                  : '请填写质检数量'}
+              </Button>
+            </>
           )}
         </PdaBottomBar>
       )}
@@ -328,8 +395,8 @@ function ReturnLabelReceiptView({ receipt }: { receipt: Partial<ReturnTaskAction
       <ul className="divide-y">
         {receipt.containers.map(container => (
           <li key={container.containerId} className="flex justify-between gap-3 py-2">
-            <div><p className="font-mono">{container.barcode}</p><p className="text-muted-foreground">{container.status === 5 ? '待质检' : container.status === 4 ? '待上架' : '不合格'}</p></div>
-            <span>数量 {container.qty}</span>
+            <div className="min-w-0"><p className="font-mono font-semibold [overflow-wrap:anywhere]">{container.barcode}</p><p className="text-muted-foreground">{container.status === 5 ? '待质检' : container.status === 4 ? '待上架' : '不合格'}</p></div>
+            <span className="shrink-0 font-medium tabular-nums">数量 {container.qty}</span>
           </li>
         ))}
       </ul>

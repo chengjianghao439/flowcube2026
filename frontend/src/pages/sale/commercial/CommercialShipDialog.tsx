@@ -38,14 +38,14 @@ export default function CommercialShipDialog({
         if (!open && !locked) onClose()
       }}>
       <DialogContent aria-busy={locked} onEscapeKeyDown={event => { if (locked) event.preventDefault() }} className="fc-form-dialog flex max-h-[86vh] w-[min(94vw,900px)] max-w-none flex-col overflow-hidden">
-        <DialogHeader description={<>{<>选择本次出库明细与数量</>}</>}><DialogTitle className="flex items-center gap-2"><PackageCheck className="h-5 w-5 text-primary" />发起出库</DialogTitle></DialogHeader>
+        <DialogHeader description="选择本次出库明细与数量"><DialogTitle className="flex items-center gap-2"><PackageCheck className="h-5 w-5 text-primary" />发起出库</DialogTitle></DialogHeader>
 
         <div className="fc-form-dialog-body flex flex-col gap-4">
           <div className="overflow-x-auto rounded-lg border border-border">
             <ReportTable className="w-full min-w-[700px] text-sm">
               <thead data-selection-column className="sticky top-0 data-table-header text-xs text-muted-foreground"><tr>
                 <th className="w-10 px-3 py-2"><input type="checkbox" aria-label="选择全部可出库明细" disabled={locked} checked={available.length > 0 && chosen.length === available.length} onChange={event => onChange({ ...quantities, ...Object.fromEntries(available.map(group => [group.id, event.target.checked ? quantities[group.id] && Number(quantities[group.id]) > 0 ? quantities[group.id] : String(group.dispatch!.availableQty) : '0'])) })} /></th>
-                <th className="min-w-48 px-3 py-2 text-left">商品</th><th className="min-w-20 px-3 py-3 text-left">单位</th>
+                <th className="min-w-48 px-3 py-2 text-left">商品</th><th className="min-w-20 px-3 py-2 text-left">单位</th>
                 <th className="w-40 px-3 py-2 text-left">发货仓库</th>
                 <th className="w-28 px-3 py-2 text-right">可发数量</th>
                 <th className="w-36 px-3 py-2 text-right">本次发货</th>
@@ -62,7 +62,7 @@ export default function CommercialShipDialog({
                   <td className="px-3 py-3">{commercialWarehouseName(order, g.warehouseId)}</td>
                   <td className="px-3 py-3 text-right tabular-nums">{g.dispatch!.availableQty} {commercialUnit(g)}<div><Popover>
                       <PopoverTrigger asChild><Button type="button" variant="link" size="sm" className="h-auto p-0 text-xs">发货依据</Button></PopoverTrigger>
-                      <PopoverContent align="end" className="space-y-1 p-3 text-left text-xs" aria-label="发货依据">
+                      <PopoverContent align="end" className="space-y-1 p-3 text-left text-xs tabular-nums" aria-label="发货依据">
                         <p>已确认实发 {g.dispatch!.confirmedShippedQty} {commercialUnit(g)}</p>
                         <p>待完成 {g.dispatch!.outstandingQty} {commercialUnit(g)}</p>
                       </PopoverContent>
@@ -90,7 +90,7 @@ export default function CommercialShipDialog({
             </ReportTable>
           </div>
         </div>
-        <DialogFooter className="sm:items-center sm:justify-between"><span className="mr-auto text-sm text-muted-foreground">已选择 {chosen.length} 项</span><Button variant="outline" disabled={locked} onClick={onClose}>取消</Button><Button disabled={locked || !valid} onClick={() => onConfirm(chosen.map(g => ({ groupId: g.id, qty: Number(quantities[g.id]) })))}>确认发起出库</Button></DialogFooter>
+        <DialogFooter className="sm:items-center sm:justify-between"><span className="mr-auto text-sm tabular-nums text-muted-foreground">已选择 {chosen.length} 项</span><Button type="button" variant="outline" disabled={locked} onClick={onClose}>取消</Button><Button type="button" disabled={locked || !valid} onClick={() => onConfirm(chosen.map(g => ({ groupId: g.id, qty: Number(quantities[g.id]) })))}>{locked ? '发起中…' : '确认发起出库'}</Button></DialogFooter>
       </DialogContent>
     </Dialog>
   )

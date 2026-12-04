@@ -73,14 +73,14 @@ export default function PdaCriticalActionNotice({
         <p className="text-sm font-semibold">{title}</p>
         <p className={`text-xs leading-5 ${bodyTone}`}>{body}</p>
         {pendingRecord ? (
-          <p className="text-xs text-warning-ink">记录号:{pendingRecord.requestKey.slice(-12)}（报修时提供）</p>
+          <p className="text-xs text-warning-ink [overflow-wrap:anywhere]">记录号:<span className="font-mono">{pendingRecord.requestKey.slice(-12)}</span>（报修时提供）</p>
         ) : null}
         {pendingRecord?.action.startsWith('return.putaway.') && pendingRecord.metadata?.containerId != null && (
-          <p className="text-xs leading-5">原上架：{String(pendingRecord.metadata.containerBarcode || pendingRecord.metadata.containerId)} → {String(pendingRecord.metadata.locationCode || pendingRecord.metadata.locationId)}</p>
+          <p className="text-xs leading-5 [overflow-wrap:anywhere]">原上架：<span className="font-mono">{String(pendingRecord.metadata.containerBarcode || pendingRecord.metadata.containerId)}</span> → <span className="font-mono">{String(pendingRecord.metadata.locationCode || pendingRecord.metadata.locationId)}</span></p>
         )}
-        {originalPackages && <p className="text-xs leading-5">原收货：{String(pendingRecord?.metadata?.productName || `商品 #${original?.productId}`)} · {originalPackages.length} 箱 · 每箱数量 {originalPackages.map(p => p.qty).join('、')}</p>}
-        {originalCheck && <p className="text-xs leading-5">原质检：{String(pendingRecord?.metadata?.productName || `商品 #${originalCheck.productId}`)} · 合格 {originalCheck.passedQty}、不合格 {originalCheck.rejectedQty}</p>}
-        {originalScans && <p className="text-xs leading-5 [overflow-wrap:anywhere]">原盘点：{String(pendingRecord?.metadata?.productName || '')} · {originalScans.map(s => `${s.barcode} ×${s.countedQty ?? 1}`).join('；')}</p>}
+        {originalPackages && <p className="text-xs leading-5 tabular-nums [overflow-wrap:anywhere]">原收货：{String(pendingRecord?.metadata?.productName || `商品 #${original?.productId}`)} · {originalPackages.length} 箱 · 每箱数量 {originalPackages.map(p => p.qty).join('、')}</p>}
+        {originalCheck && <p className="text-xs leading-5 tabular-nums [overflow-wrap:anywhere]">原质检：{String(pendingRecord?.metadata?.productName || `商品 #${originalCheck.productId}`)} · 合格 {originalCheck.passedQty}、不合格 {originalCheck.rejectedQty}</p>}
+        {originalScans && <p className="text-xs leading-5 tabular-nums [overflow-wrap:anywhere]">原盘点：{String(pendingRecord?.metadata?.productName || '')} · {originalScans.map(s => `${s.barcode} ×${s.countedQty ?? 1}`).join('；')}</p>}
       </div>
       {pendingRecord ? (
         <div className="flex flex-wrap gap-2">
@@ -99,7 +99,7 @@ export default function PdaCriticalActionNotice({
         </Button>
       ) : null}
       {!pendingRecord && offlineBlocked ? (
-        <p className="text-[11px] text-destructive-ink">恢复网络后需重新提交，系统不会自动补录该操作。</p>
+        <p className="text-xs text-destructive-ink">恢复网络后需重新提交，系统不会自动补录该操作。</p>
       ) : null}
     </PdaCard>
   )

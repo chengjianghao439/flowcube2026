@@ -38,13 +38,14 @@ export default function CategoryPathDisplay({ path, fallback = null, className }
     <div className={cn('min-w-0', className)}>
       <button
         type="button"
+        aria-expanded={expanded}
         className={cn(
           'flex max-w-full items-center gap-1.5 rounded-md border border-border/70 bg-muted/30 px-2 py-1 text-left text-sm text-foreground',
-          'hover:border-primary/30 hover:bg-primary/5 hover:text-primary',
+          'hover:border-primary/30 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
         )}
         onClick={() => setExpanded(v => !v)}
       >
-        {expanded ? <ChevronDown className="h-3.5 w-3.5 shrink-0" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0" />}
+        {expanded ? <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
         <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere] font-medium">{leaf}</span>
         {!expanded && parentPath && (
           <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere] text-xs text-muted-foreground">

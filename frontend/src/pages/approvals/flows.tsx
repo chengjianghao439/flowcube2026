@@ -1,6 +1,6 @@
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { useState, useId } from 'react'
-import { Plus } from 'lucide-react'
+import { ArrowDown, ArrowRight, ArrowUp, Plus } from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
 import PageHeader from '@/components/shared/PageHeader'
 import DataTable from '@/components/shared/DataTable'
@@ -57,10 +57,10 @@ const emptyFlow = (): FlowDraft => ({ bizType: 'purchase_order', name: '', minAm
 const NO_CHOICE = '__none__'
 
 export default function ApprovalFlowsPage() {
-  const { data: flows = [], isSuccess, isLoading, isError, error, refetch } = useApprovalFlows()
+  const { data: flows = [], isSuccess, isLoading, isFetching, isError, error, refetch } = useApprovalFlows()
   const { mutate: createFlow, isPending: creating } = useCreateApprovalFlow()
   const { mutate: updateFlow, isPending: updating } = useUpdateApprovalFlow()
-  const { mutate: deleteFlow } = useDeleteApprovalFlow()
+  const { mutate: deleteFlow, isPending: deleting } = useDeleteApprovalFlow()
   const { data: roles = [] } = useQuery({ queryKey: ['roles'], queryFn: () => getRolesApi().then(r => r || []) })
   const selectableRoles = visibleRoles(roles)
   const { data: departments = [] } = useDepartments()
@@ -117,6 +117,27 @@ export default function ApprovalFlowsPage() {
       return { ...f, steps }
     })
   }
+  function moveStep(index: number, delta: -1 | 1) {
+    setForm(f => {
+      const target = index + delta
+      if (target < 0 || target >= f.steps.length) return f
+      const next = f.steps.slice()
+      ;[next[index], next[target]] = [next[target], next[index]]
+      return { ...f, steps: next.map((s, i) => ({ ...s, stepOrder: i + 1 })) }
+    })
+  }
+  function describeStepTarget(step: FlowDraft['steps'][number]): string {
+    if (step.approverType === APPROVER_TYPE.ROLE) {
+      if (!step.roleId) return '未选角色'
+      return selectableRoles.find(r => String(r.id) === step.roleId)?.name ?? '隐藏角色'
+    }
+    if (step.approverType === APPROVER_TYPE.DEPT_MANAGER) {
+      if (!step.departmentId || step.departmentId === '0') return '申请人所属部门'
+      return departments.find(d => String(d.id) === step.departmentId)?.name ?? `部门 #${step.departmentId}`
+    }
+    if (!step.userId) return '未选用户'
+    return users.find(u => String(u.id) === step.userId)?.realName ?? `用户 #${step.userId}`
+  }
 
   function handleSave() {
     if (!form.name.trim()) return toast.error('请填写流程名称')
@@ -160,13 +181,15 @@ export default function ApprovalFlowsPage() {
       key: 'minAmount',
       title: '适用金额',
       width: 150,
-      render: (_, row) => `¥${row.minAmount} ~ ${row.maxAmount == null ? '不限' : `¥${row.maxAmount}`}`,
+      align: 'right',
+      render: (_, row) => <span className="tabular-nums">{`¥${row.minAmount} ~ ${row.maxAmount == null ? '不限' : `¥${row.maxAmount}`}`}</span>,
     },
     {
       key: 'stepCount',
       title: '审批级数',
       width: 90,
-      render: (v) => `${v} 级`,
+      align: 'right',
+      render: (v) => <span className="tabular-nums">{`${v} 级`}</span>,
     },
     {
       key: 'isActive',
@@ -183,7 +206,7 @@ export default function ApprovalFlowsPage() {
           primaryLabel="编辑"
           primaryVariant="outline"
           onPrimaryClick={() => openEdit(row)}
-          items={[{ label: '删除', destructive: true, separatorBefore: true, onClick: () => setDeleteTarget(row) }]}
+          items={[{ label: '删除', destructive: true, separatorBefore: true, afterMenuClose: true, onClick: () => setDeleteTarget(row) }]}
         />
       ),
     },
@@ -198,7 +221,7 @@ export default function ApprovalFlowsPage() {
       />
 
 
-      {isError ? <QueryErrorState error={error} onRetry={() => void refetch()} /> : <DataTable fluid columnStorageKey="approval-flows" scrollLabel="审批流配置表格" virtualized columns={columns} data={flows} loading={isLoading} rowKey="id" />}
+      {isError ? <QueryErrorState error={error} onRetry={() => void refetch()} /> : <DataTable fluid columnStorageKey="approval-flows" scrollLabel="审批流配置表格" virtualized columns={columns} data={flows} loading={isLoading} isFetching={isFetching} retainFocusedRow={!!(formOpen || deleteTarget)} rowKey="id" />}
       {isSuccess && <ListSummary total={flows.length} unit="个" />}
 
       <Dialog open={formOpen} onOpenChange={v => { if (!v) draft.requestClose() }}>
@@ -216,7 +239,7 @@ export default function ApprovalFlowsPage() {
           </DialogHeader>
           <div className="fc-form-dialog-body">
           <fieldset disabled={draft.locked} className="space-y-4 py-2">
-            <div className="grid grid-cols-2 gap-x-5 gap-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-5 gap-y-4">
               <div className="space-y-2">
                 <Label htmlFor={`${inputId}-bizType`}>业务类型</Label>
                 <Select value={form.bizType} onValueChange={value => setForm({ ...form, bizType: value })} disabled={!!editing || draft.locked}>
@@ -229,7 +252,7 @@ export default function ApprovalFlowsPage() {
                 <Input id={`${inputId}-name`} value={form.name} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setForm({ ...form, name: e.target.value })} placeholder="如：采购单多级审批" />
               </div>
             </div>
-            <div className="grid grid-cols-2 gap-x-5 gap-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-5 gap-y-4">
               <div className="space-y-2">
                 <Label htmlFor={`${inputId}-minAmount`}>适用金额下限（含）</Label>
                 <Input id={`${inputId}-minAmount`} type="number" min={0} value={form.minAmount} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setForm({ ...form, minAmount: e.target.value })} placeholder="0" />
@@ -242,18 +265,26 @@ export default function ApprovalFlowsPage() {
 
             <div className="space-y-3">
               <div className="flex items-center justify-between">
-                <Label>审批节点（按顺序逐级审批）</Label>
-                <Button size="sm" variant="outline" onClick={addStep}><Plus className="mr-1.5 h-3.5 w-3.5" aria-hidden />添加节点</Button>
+                <span className="text-sm font-medium leading-none">审批节点（按顺序逐级审批）</span>
+                <Button type="button" size="sm" variant="outline" onClick={addStep}><Plus className="mr-1.5 h-3.5 w-3.5" aria-hidden />添加节点</Button>
               </div>
               {form.steps.map((s, i) => (
                 <div key={i} className="fc-approval-step space-y-3">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <h3 className="text-sm font-semibold">第 {s.stepOrder} 级</h3>
                     {form.steps.length > 1 && (
-                      <Button size="sm" variant="ghost" className="text-destructive-ink hover:text-destructive-ink" onClick={() => removeStep(i)}>移除</Button>
+                      <div className="flex items-center gap-1">
+                        <Button type="button" size="sm" variant="ghost" className="h-7 px-1.5" aria-label={`上移第 ${s.stepOrder} 级`} title="上移节点" disabled={i === 0} onClick={() => moveStep(i, -1)}>
+                          <ArrowUp className="h-3.5 w-3.5" aria-hidden />
+                        </Button>
+                        <Button type="button" size="sm" variant="ghost" className="h-7 px-1.5" aria-label={`下移第 ${s.stepOrder} 级`} title="下移节点" disabled={i === form.steps.length - 1} onClick={() => moveStep(i, 1)}>
+                          <ArrowDown className="h-3.5 w-3.5" aria-hidden />
+                        </Button>
+                        <Button type="button" size="sm" variant="ghost" className="h-7 text-destructive-ink hover:text-destructive-ink" onClick={() => removeStep(i)}>移除</Button>
+                      </div>
                     )}
                   </div>
-                  <div className="grid grid-cols-2 gap-x-5 gap-y-4">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-5 gap-y-4">
                     <div className="space-y-1">
                       <Label htmlFor={`${inputId}-step-${i}-approverType`}>第 {s.stepOrder} 级审批人类型</Label>
                       <Select value={String(s.approverType)} onValueChange={value => setStep(i, { approverType: Number(value) })} disabled={draft.locked}>
@@ -307,9 +338,21 @@ export default function ApprovalFlowsPage() {
                 </div>
               ))}
               {form.steps.length > 0 && (
-                <p className="text-xs text-muted-foreground">
-                  当前节点：{form.steps.map(s => APPROVER_LABEL[s.approverType]).join(' → ')}
-                </p>
+                <div className="rounded-lg border border-border bg-muted/30 px-3 py-2.5">
+                  <p className="mb-2 text-xs font-medium text-muted-foreground">审批链预览（共 {form.steps.length} 级）</p>
+                  <ol className="flex flex-wrap items-center gap-2 text-xs">
+                    {form.steps.map((s, idx) => (
+                      <li key={idx} className="flex items-center gap-2">
+                        <span className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-2.5 py-1">
+                          <span className="font-semibold text-primary tabular-nums">{s.stepOrder}</span>
+                          <span className="font-medium text-foreground">{APPROVER_LABEL[s.approverType]}</span>
+                          <span className="text-muted-foreground">· {describeStepTarget(s)}</span>
+                        </span>
+                        {idx < form.steps.length - 1 && <ArrowRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden />}
+                      </li>
+                    ))}
+                  </ol>
+                </div>
               )}
             </div>
 
@@ -321,7 +364,7 @@ export default function ApprovalFlowsPage() {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={draft.requestClose} disabled={draft.locked}>取消</Button>
-            <Button onClick={handleSave} disabled={draft.locked}>{editing ? '保存修改' : '保存'}</Button>
+            <Button onClick={handleSave} disabled={draft.locked}>{(creating || updating) ? '保存中…' : (editing ? '保存修改' : '保存')}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -333,10 +376,11 @@ export default function ApprovalFlowsPage() {
         description={`确定删除审批流「${deleteTarget?.name}」吗？已被使用的流程不能删除，只能停用。`}
         variant="destructive"
         confirmText="删除"
+        loading={deleting}
         onConfirm={() => {
           if (deleteTarget) deleteFlow(deleteTarget.id, { onSuccess: () => { setDeleteTarget(null); toast.success('已删除') }, onError: (e: Error) => toast.error(e.message) })
         }}
-        onCancel={() => setDeleteTarget(null)}
+        onCancel={() => { if (!deleting) setDeleteTarget(null) }}
       />
     </div>
   )

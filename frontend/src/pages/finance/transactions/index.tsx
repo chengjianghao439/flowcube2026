@@ -188,7 +188,7 @@ export default function FinanceTransactionsPage() {
   if (query.keyword) queryChips.push({ key: 'kw', text: `搜索：${query.keyword}`, onClear: dropQ('keyword') })
 
   const columns: TableColumn<AccountTransaction>[] = [
-    { key: 'happenedAt', title: '日期', width: 110, render: v => formatDisplayDate(String(v)) },
+    { key: 'happenedAt', title: '日期', width: 110, render: v => <span className="tabular-nums">{formatDisplayDate(String(v))}</span> },
     { key: 'accountName', title: '账户', width: 132, render: v => (v as string) || <span className="text-muted-foreground">—</span> },
     { key: 'bizType', title: '类型', width: 100, render: (_, row) => {
       const t = row as AccountTransaction
@@ -262,12 +262,12 @@ export default function FinanceTransactionsPage() {
         <DialogContent className="fc-form-dialog"><DialogHeader><DialogTitle>供应商退款</DialogTitle></DialogHeader>
           <div className="fc-form-dialog-body space-y-4">
             {traceQuery.isError ? <QueryErrorState compact error={traceQuery.error} onRetry={() => void traceQuery.refetch()} /> : <>
-            {traceQuery.isLoading && <p>正在加载原退款单…</p>}
-            {traceCurrent && traceQuery.data && !traceData && <p>原退款单与这笔流水不符，请人工核对。</p>}
+            {traceQuery.isLoading && <p role="status" className="text-sm text-muted-foreground">正在加载原退款单…</p>}
+            {traceCurrent && traceQuery.data && !traceData && <p role="alert" className="text-sm text-destructive-ink">原退款单与这笔流水不符，请人工核对。</p>}
             {traceCurrent && traceData && <div className="space-y-2 text-sm">
-              <p>{traceData!.refund_no} / {formatDisplayDate(traceData!.refund_date)}</p>
+              <p className="tabular-nums"><span className="text-doc-code">{traceData!.refund_no}</span> / {formatDisplayDate(traceData!.refund_date)}</p>
               <p className="tabular-nums">回款 {refundCashLabel(traceData!.amount)}</p>
-              <p>{traceData!.voucher_generate_error || (typeof traceData!.voucher_id==='number'&&Number.isSafeInteger(traceData!.voucher_id)&&traceData!.voucher_id>0?'凭证已生成':'凭证待核对')}</p>
+              <p role={traceData!.voucher_generate_error ? 'alert' : undefined} className={traceData!.voucher_generate_error ? 'text-destructive-ink' : 'text-muted-foreground'}>{traceData!.voucher_generate_error || (typeof traceData!.voucher_id==='number'&&Number.isSafeInteger(traceData!.voucher_id)&&traceData!.voucher_id>0?'凭证已生成':'凭证待核对')}</p>
             </div>}
             </>}
           </div>

@@ -31,13 +31,13 @@ function Draft({ id, path }: { id: number; path: string }) {
           <Button onClick={() => { if (source.isCurrent()) setOpen(true) }}>继续填写草稿</Button>
         </>}
       />
-      {source.error && <p role="alert">{source.error}</p>}
+      {source.error && <p role="alert" className="rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive-ink">{source.error}</p>}
       <CreateDisposalDialog open={open} onClose={close} handling={{ source, write, operationUuid, requestKey, identity }} />
     </div>
   )
 }
 export default function HandlingScrapPage() {
   const tab = useContext(TabPathContext), location = useLocation(), path = tab || location.pathname + location.search, id = readHandlingSourceId(path)
-  if (typeof id !== 'number') return <div className="space-y-4"><p role="alert" className="rounded-lg border border-border bg-card p-4 text-sm text-muted-foreground">处理来源参数无效，请从来源列表打开；原参数保留</p></div>
+  if (typeof id !== 'number') return <div className="space-y-4"><p role="alert" className="rounded-lg border border-destructive/30 bg-destructive/5 p-4 text-sm text-destructive-ink">处理来源参数无效，请从来源列表打开；原参数保留</p></div>
   return <Draft key={buildWorkspaceTabRegistrationFromPath(path).key} id={id} path={path} />
 }

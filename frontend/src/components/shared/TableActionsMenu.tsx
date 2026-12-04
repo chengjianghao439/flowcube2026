@@ -83,7 +83,7 @@ export default function TableActionsMenu({
   useEffect(() => () => { afterClose.current = null }, [])
   // 主按钮样式：与下面拼接模式的主按钮保持完全一致（同高、同字号），避免有无下拉时大小不一
   const primaryClass = cn(
-    'shrink-0 whitespace-nowrap px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50',
+    'shrink-0 whitespace-nowrap px-3 py-1.5 text-xs font-medium transition-colors focus-visible:relative focus-visible:z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 disabled:pointer-events-none disabled:opacity-50',
     primaryVariant === 'outline'
       ? 'bg-transparent text-foreground hover:bg-muted'
       : primaryVariant === 'destructive'
@@ -103,13 +103,13 @@ export default function TableActionsMenu({
   }
 
   return (
-    <div ref={node => { actionRoot.current = node }} className="fc-table-actions inline-flex items-center rounded-md border border-border overflow-hidden">
+    <div ref={node => { actionRoot.current = node }} className="fc-table-actions inline-flex items-center rounded-md border border-border">
       <button
         type="button"
         disabled={primaryDisabled}
         aria-label={primaryAccessibleLabel}
         onClick={onPrimaryClick}
-        className={cn('border-r border-border/60', primaryClass)}
+        className={cn('rounded-l-[inherit] border-r border-border/60', primaryClass)}
       >
         {primaryLabel}
       </button>
@@ -133,9 +133,9 @@ export default function TableActionsMenu({
               setMenuOpen(true)
             }
           }}
-          className="px-1.5 py-1.5 text-muted-foreground hover:bg-muted transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50"
+          className="rounded-r-[inherit] px-1.5 py-1.5 text-muted-foreground hover:bg-muted transition-colors focus-visible:relative focus-visible:z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 disabled:pointer-events-none disabled:opacity-50"
         >
-          <ChevronDown className="size-3.5" />
+          <ChevronDown aria-hidden="true" className="size-3.5" />
         </button>
       ) : <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
         <DropdownMenuTrigger asChild>
@@ -144,9 +144,9 @@ export default function TableActionsMenu({
             ref={menuTrigger}
             disabled={menuDisabled || items.length === 0}
             aria-label={menuLabel}
-            className="px-1.5 py-1.5 text-muted-foreground hover:bg-muted transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50"
+            className="rounded-r-[inherit] px-1.5 py-1.5 text-muted-foreground hover:bg-muted transition-colors focus-visible:relative focus-visible:z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 disabled:pointer-events-none disabled:opacity-50"
           >
-            <ChevronDown className="size-3.5" />
+            <ChevronDown aria-hidden="true" className="size-3.5" />
           </button>
         </DropdownMenuTrigger>
         <DropdownMenuContent ref={menuContent} align="end" onCloseAutoFocus={event => {

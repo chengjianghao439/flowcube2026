@@ -2,8 +2,9 @@ import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import { useState } from 'react'
 import { useLocation } from 'react-router-dom'
-import { Eye, EyeOff, ArrowRight, ClipboardList, PackageCheck, ReceiptText, LoaderCircle, LockKeyhole, CircleAlert } from 'lucide-react'
+import { Eye, EyeOff, ArrowRight, ClipboardList, PackageCheck, ReceiptText, LoaderCircle, LockKeyhole, CircleAlert, Sun, Moon } from 'lucide-react'
 import { useLogin } from '@/hooks/useAuth'
+import { useThemeStore } from '@/store/themeStore'
 import SystemBrand from '@/components/shared/SystemBrand'
 import { applyErpApiBaseFromStorage } from '@/lib/apiOrigin'
 import { loadSavedLoginForm } from '@/lib/loginCredentials'
@@ -19,6 +20,8 @@ export default function LoginPage() {
   const [username, setUsername] = useState(() => loadSavedLoginForm().username)
   const [password, setPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
+  const resolvedTheme = useThemeStore(s => s.resolved)
+  const toggleLightDark = useThemeStore(s => s.toggleLightDark)
 
   function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault()
@@ -38,7 +41,7 @@ export default function LoginPage() {
 
         <div className="erp-login-story-content">
           <p className="erp-login-story-label">仓储与经营协同</p>
-          <h2 id="login-story-title">业务有序，<br /><span>经营有数。</span></h2>
+          <p id="login-story-title" className="erp-login-story-title">业务有序，<br /><span>经营有数。</span></p>
           <p className="erp-login-story-description">
             从一张订单开始，<br />让货物、进度与账款清晰衔接。
           </p>
@@ -56,6 +59,15 @@ export default function LoginPage() {
       </aside>
 
       <section className="erp-login-workspace" aria-labelledby="login-title">
+        <button
+          type="button"
+          onClick={toggleLightDark}
+          className="erp-login-theme-toggle"
+          aria-label={resolvedTheme === 'dark' ? '切换为浅色模式' : '切换为深色模式'}
+        >
+          {resolvedTheme === 'dark' ? <Sun className="size-3.5" aria-hidden="true" /> : <Moon className="size-3.5" aria-hidden="true" />}
+          <span>{resolvedTheme === 'dark' ? '浅色' : '深色'}</span>
+        </button>
         <div className="erp-login-mobile-brand">
           <SystemBrand variant="lockup" boxClassName="size-9 rounded-xl shadow-sm" wordmarkClassName="h-[22px]" className="gap-2.5" />
         </div>
@@ -117,7 +129,7 @@ export default function LoginPage() {
                   onClick={() => setShowPassword(v => !v)}
                   className="erp-login-password-toggle"
                 >
-                  {showPassword ? <EyeOff className="size-[18px]" /> : <Eye className="size-[18px]" />}
+                  {showPassword ? <EyeOff className="size-[18px]" aria-hidden="true" /> : <Eye className="size-[18px]" aria-hidden="true" />}
                 </button>
               </div>
             </div>

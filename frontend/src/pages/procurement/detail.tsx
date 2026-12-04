@@ -7,6 +7,7 @@ import { useProductQtyPolicies } from '@/hooks/useProductQtyPolicies'
 import { qtyStep } from '@/lib/qtyStep'
 import { ProcurementArrivalStatus } from '@/components/shared/ProcurementSupplyExplanation'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
+import { EmptyState } from '@/components/shared/EmptyState'
 import { formatDisplayDateTime } from '@/lib/dateTime'
 import { useWorkspaceTabTitle } from '@/hooks/useWorkspaceTabTitle'
 import ProcurementSupplyDetails from '@/components/shared/ProcurementSupplyDetails'
@@ -33,6 +34,16 @@ import type { StatusTone } from '@/lib/statusTone'
 const PLAN_TONE: Record<number, StatusTone> = { 1: 'draft', 2: 'active', 3: 'success', 4: 'danger' }
 const ITEM_TONE: Record<number, StatusTone> = { 1: 'draft', 2: 'success', 3: 'warning' }
 
+function isAbnormalPlanItem(it: ProcurementPlanItem): boolean {
+  if (it.status === 1 && !it.supplierId) return true
+  if (!it.currentSupply) return true
+  const s = it.currentSupply
+  if ((s.lateSupplyQty ?? 0) > 0 || (s.arrivalUnconfirmedQty ?? 0) > 0) return true
+  if (s.inTransit > 0 && (s.arrivalUnconfirmedQty == null || s.lateSupplyQty == null)) return true
+  if (it.status === 1 && it.adjustedQty !== s.suggestedQty) return true
+  return false
+}
+
 function PlanCreationFigures({ item }: { item: ProcurementPlanItem }) {
   const figures: [string, number | undefined][] = [
     ['日均', item.adu],
@@ -45,7 +56,7 @@ function PlanCreationFigures({ item }: { item: ProcurementPlanItem }) {
   ]
   return <section className="space-y-2 border-t pt-3">
     <h3 className="text-sm font-medium">生成计划时的数量{item.unit && `（${item.unit}）`}</h3>
-    <dl className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+    <dl className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3">
       {figures.map(([label, value]) => <div key={label}>
         <dt className="text-xs text-muted-foreground">{label}</dt>
         <dd className="text-sm tabular-nums">{num(value)}</dd>
@@ -69,6 +80,7 @@ export default function ProcurementPlanDetailPage() {
   const supplierFieldId = useId()
 
   const [selected, setSelected] = useState<Set<number>>(new Set())
+  const [onlyAbnormal, setOnlyAbnormal] = useState(false)
   const { data: plan, isLoading, isError, error, refetch, isFetching, dataUpdatedAt } = useQuery({ queryKey: ['procurement-plan', planId], queryFn: () => getPlanApi(planId), enabled: planId > 0 })
   useWorkspaceTabTitle(plan?.code)
 
@@ -93,6 +105,8 @@ export default function ProcurementPlanDetailPage() {
   })
 
   const items = useMemo(() => plan?.items ?? [], [plan])
+  const abnormalCount = useMemo(() => items.filter(isAbnormalPlanItem).length, [items])
+  const visibleItems = useMemo(() => (onlyAbnormal ? items.filter(isAbnormalPlanItem) : items), [items, onlyAbnormal])
   const allowDecimalOf = useProductQtyPolicies(items.map(item => item.productId))
   const pendingItems = useMemo(() => items.filter(item => item.status === 1), [items])
   const selectedItems = pendingItems.filter(item => selected.has(item.id))
@@ -108,9 +122,9 @@ export default function ProcurementPlanDetailPage() {
     setSelected(prev => pendingItems.every(item => prev.has(item.id)) ? new Set() : new Set(pendingItems.map(item => item.id)))
   }
 
-  if (isLoading) return <div className="p-8 text-center text-muted-foreground">加载中…</div>
+  if (isLoading) return <div role="status" className="p-8 text-center text-muted-foreground">加载中…</div>
   if (isError && !plan) return <QueryErrorState error={error} onRetry={() => void refetch()} title="采购计划加载失败" />
-  if (!plan) return <div className="p-8 text-center text-muted-foreground">采购计划不存在</div>
+  if (!plan) return <EmptyState variant="no-data" title="采购计划不存在" description="" />
 
   return (
     <div className="desktop-document-detail flex flex-col gap-3">
@@ -121,10 +135,10 @@ export default function ProcurementPlanDetailPage() {
         rightActions={<>
           {editable && (
             <div role="group" aria-label="采购计划作废操作" className="flex items-center gap-2 border-r border-border pr-2">
-              <Button variant="outline" className="text-destructive-ink border-destructive/30 hover:bg-destructive/5"
+              <Button variant="outline" loading={cancelPlan.isPending} className="text-destructive-ink border-destructive/30 hover:bg-destructive/5"
                 disabled={cancelPlan.isPending || conversion.blocked}
                 onClick={() => confirmAction({ title: '作废该采购计划？', description: '已转出的采购单不受影响，仅把计划头置为作废。', variant: 'destructive', onConfirm: () => cancelPlan.mutate() })}>
-                作废
+                {cancelPlan.isPending ? '作废中…' : '作废'}
               </Button>
             </div>
           )}
@@ -142,6 +156,30 @@ export default function ProcurementPlanDetailPage() {
       <ProcurementIntentRecoveryNotice recovery={conversion} onConfirmed={answer=>{if(!answer.queryOnly)setSelected(new Set());void invalidate();void qc.invalidateQueries({queryKey:['procurement-plans']});toast.success('原计划转采购已确认')}} />
       {isError && <QueryErrorState error={error} onRetry={() => void refetch()} title="刷新失败，当前显示上次读取的数据" compact />}
       <OrderDetailSections type="plan" id={plan.id}>
+      {items.length > 0 && (
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant={onlyAbnormal ? 'secondary' : 'outline'}
+              className="h-8 text-xs"
+              aria-pressed={onlyAbnormal}
+              onClick={() => setOnlyAbnormal(prev => !prev)}
+            >
+              仅看异常行（{abnormalCount}）
+            </Button>
+            {onlyAbnormal && (
+              <span className="text-xs text-muted-foreground">
+                筛选范围：缺供应商、需求不可用、到货延迟/待确认或数量与建议量不一致的行
+              </span>
+            )}
+          </div>
+          <span className="text-xs tabular-nums text-muted-foreground">
+            显示 {visibleItems.length} / {items.length} 行
+          </span>
+        </div>
+      )}
       <div className="overflow-x-auto rounded-lg border border-border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         role="region" aria-label="采购计划明细，可横向滚动" tabIndex={0} data-table-scroll>
         <ReportTable>
@@ -162,7 +200,14 @@ export default function ProcurementPlanDetailPage() {
             </tr>
           </thead>
           <tbody>
-            {items.map((it: ProcurementPlanItem) => {
+            {visibleItems.length === 0 && (
+              <tr>
+                <td colSpan={showSelection ? 10 : 9} className="px-3 py-8 text-center text-sm text-muted-foreground">
+                  {onlyAbnormal ? '当前没有异常行' : '暂无计划明细'}
+                </td>
+              </tr>
+            )}
+            {visibleItems.map((it: ProcurementPlanItem) => {
               const pending = it.status === 1
               const supplierValueId = `${supplierFieldId}-${it.id}`
               const supplierErrorId = `${supplierValueId}-error`
@@ -170,20 +215,22 @@ export default function ProcurementPlanDetailPage() {
               const activeSupplier = suppliers?.find(supplier => supplier.id === it.supplierId)
               const supplierSnapshot = it.supplierName || `供应商 #${it.supplierId}`
               const supplierLabel = !it.supplierId ? '待选供应商' : activeSupplier?.name ?? `${supplierSnapshot}${suppliers ? '（已停用）' : ''}`
+              const ignored = it.status === 3
+              const dimText = ignored ? 'text-muted-foreground' : ''
               return (
-                <tr key={it.id} className={`border-t border-border ${it.status === 3 ? 'opacity-50' : ''}`}>
+                <tr key={it.id} className={`border-t border-border ${ignored ? 'bg-muted/20' : ''}`}>
                   {showSelection && <td className="px-3 py-2 text-center">
                     {pending && <input type="checkbox" aria-label={`选择 ${it.productName} ${it.warehouseName}`} disabled={conversion.blocked} checked={selected.has(it.id)} onChange={() => toggle(it.id)} className="h-4 w-4 accent-primary" />}
                   </td>}
                   <ProductIdentityCells product={it} compact />
-                  <td className="px-3 py-2">{it.warehouseName}</td>
-                  <td className="px-3 py-2 text-right tabular-nums">{it.currentSupply ? `${num(it.currentSupply.netRequirement)} / ${num(it.currentSupply.suggestedQty)}` : '当前需求暂不可用'}</td>
-                  <td className="px-3 py-2 text-right">
+                  <td className={`px-3 py-2 ${dimText}`}>{it.warehouseName}</td>
+                  <td className={`px-3 py-2 text-right tabular-nums ${dimText}`}>{it.currentSupply ? `${num(it.currentSupply.netRequirement)} / ${num(it.currentSupply.suggestedQty)}` : '当前需求暂不可用'}</td>
+                  <td className={`px-3 py-2 text-right ${dimText}`}>
                     {editable && pending
                       ? <div className="flex items-center justify-end gap-1">
                           <Input disabled={conversion.blocked} quantity aria-label={`${it.productName} ${it.warehouseName}采购量`}
                             type="number" step={qtyStep(allowDecimalOf(it.productId))} defaultValue={it.adjustedQty} key={`${it.id}-${it.adjustedQty}`}
-                            className="ml-auto h-8 w-full min-w-0 max-w-24 text-right tabular-nums"
+                            className="ml-auto h-9 w-full min-w-0 max-w-24 text-right tabular-nums"
                             onBlur={event => {
                               if (conversion.blocked) return
                               const value = Number(event.target.value)
@@ -203,7 +250,7 @@ export default function ProcurementPlanDetailPage() {
                         onClick={() => navigate(`/purchase/${it.purchaseOrderId}`)}>采购单 #{it.purchaseOrderId}</button>}
                     </div>
                   </td>
-                  <td className="px-3 py-2">
+                  <td className={`px-3 py-2 ${dimText}`}>
                     {editable && pending
                       ? <div className="w-full min-w-0 space-y-1">
                           <Select disabled={conversion.blocked} value={String(it.supplierId || 0)} onValueChange={v => {
@@ -233,10 +280,10 @@ export default function ProcurementPlanDetailPage() {
                       <PlanCreationFigures item={it} />
                     </ProcurementSupplyDetails>
                     {editable && pending && (
-                      <button className="text-xs text-muted-foreground hover:text-danger" disabled={conversion.blocked} onClick={() => {if(!conversion.blocked)updateItem.mutate({ itemId: it.id, patch: { ignore: true } })}}>忽略</button>
+                      <button type="button" className="rounded-sm text-xs text-muted-foreground hover:text-destructive-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1" disabled={conversion.blocked} onClick={() => {if(!conversion.blocked)updateItem.mutate({ itemId: it.id, patch: { ignore: true } })}}>忽略</button>
                     )}
                     {editable && it.status === 3 && (
-                      <button className="text-xs text-primary" disabled={conversion.blocked} onClick={() => {if(!conversion.blocked)updateItem.mutate({ itemId: it.id, patch: { ignore: false } })}}>恢复</button>
+                      <button type="button" className="rounded-sm text-xs text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1" disabled={conversion.blocked} onClick={() => {if(!conversion.blocked)updateItem.mutate({ itemId: it.id, patch: { ignore: false } })}}>恢复</button>
                     )}
                   </td>
                 </tr>

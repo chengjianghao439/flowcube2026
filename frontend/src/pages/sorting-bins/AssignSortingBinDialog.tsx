@@ -76,10 +76,13 @@ export default function AssignSortingBinDialog({ open, onClose, warehouseId, tas
   const columns: TableColumn<PendingSortingBinTask>[] = [
     { key: 'taskNo', title: '任务', render: (_, task) => <div><p className="font-medium">{task.taskNo}</p><p className="text-xs text-muted-foreground">{task.statusName}</p></div> },
     { key: 'warehouseName', title: '仓库 / 客户', render: (_, task) => <div>{task.warehouseName}<p className="text-xs text-muted-foreground">{task.customerName}</p></div> },
-    { key: 'id', title: '操作', width: 100, render: (_, task) => <Button size="sm" disabled={!canAssign} onClick={() => { if (eligibleIds.current.has(task.id)) mutation.mutate(task.id) }}>补分配</Button> },
+    { key: 'id', title: '操作', width: 108, render: (_, task) => {
+      const rowPending = mutation.isPending && mutation.variables === task.id
+      return <Button size="sm" loading={rowPending} disabled={!canAssign} onClick={() => { if (eligibleIds.current.has(task.id)) mutation.mutate(task.id) }}>{rowPending ? '分配中…' : '补分配'}</Button>
+    } },
   ]
 
-  return <Dialog open={open} onOpenChange={next => { if (!next) onClose() }}>
+  return <Dialog open={open} onOpenChange={next => { if (!next && !mutation.isPending) onClose() }}>
     <DialogContent className="fc-form-dialog max-w-2xl">
       <DialogHeader description={<>
         {query.isFetching && <span role="status">正在加载待分配任务… </span>}
@@ -91,10 +94,10 @@ export default function AssignSortingBinDialog({ open, onClose, warehouseId, tas
       <div data-workspace-scroll className="fc-form-dialog-body space-y-4">
         {query.isError && <div role="alert"><QueryErrorState compact title="待分配任务读取失败" error={query.error} onRetry={() => void query.refetch()} /></div>}
         {taskId && <Button variant="outline" size="sm" disabled={query.isFetching || mutation.isPending} onClick={() => void query.refetch()}>刷新任务</Button>}
-        {pending && rows.length > 0 && <div className="rounded-md border"><DataTable columns={columns} data={rows} virtualized preserveFocus /></div>}
+        {pending && rows.length > 0 && <DataTable columns={columns} data={rows} isFetching={query.isFetching} virtualized preserveFocus />}
         {pending && !query.isFetching && !taskId && !pending.truncated && <p role="status" className="text-xs text-muted-foreground">共 {total.toLocaleString()} 条待分配任务</p>}
       </div>
-      <DialogFooter><Button type="button" variant="outline" onClick={onClose}>关闭</Button></DialogFooter>
+      <DialogFooter><Button type="button" variant="outline" disabled={mutation.isPending} onClick={onClose}>关闭</Button></DialogFooter>
     </DialogContent>
   </Dialog>
 }

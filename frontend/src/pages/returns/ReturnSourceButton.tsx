@@ -37,7 +37,7 @@ export function ReturnToSourceOrder({ kind, sourceId, sourceNo, showNumber = fal
     return useWorkspaceStore.getState().addTab({ ...registration, title: sourceNo })
   }
   if (showNumber) return (
-    <Link to={path} className="text-primary underline underline-offset-2" onClick={event => {
+    <Link to={path} className="rounded-sm text-primary underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={event => {
       if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
       if (!openSourceTab()) event.preventDefault()
     }}>

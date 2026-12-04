@@ -103,6 +103,7 @@ export function PaymentQueryDialog({
 }: Props) {
   const [v, setV] = useState<PaymentQueryValues>(initial)
   const [partyFinderOpen, setPartyFinderOpen] = useState(false)
+  const fieldId = useId()
   const rangeErrorId = useId()
   const dueErrorId = useId()
   const rangeInvalid = !singleDate && isReversedDateRange(v.startDate, v.endDate)
@@ -134,17 +135,17 @@ export function PaymentQueryDialog({
             apply()
           }
         }}>
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="space-y-1">
-              <Label className="text-xs font-medium text-muted-foreground">{labels.docLabel}</Label>
-              <Input aria-label={labels.docLabel} value={v.docNo} className="h-9" placeholder={`输入${labels.docLabel}`}
+              <Label htmlFor={`${fieldId}-doc`} className="text-xs font-medium text-muted-foreground">{labels.docLabel}</Label>
+              <Input id={`${fieldId}-doc`} aria-label={labels.docLabel} value={v.docNo} className="h-9" placeholder={`输入${labels.docLabel}`}
                 onChange={(e: React.ChangeEvent<HTMLInputElement>) => set('docNo', e.target.value)} />
             </div>
             <div className="space-y-1">
-              <Label className="text-xs font-medium text-muted-foreground">{labels.partyLabel}</Label>
+              <Label htmlFor={`${fieldId}-party`} className="text-xs font-medium text-muted-foreground">{labels.partyLabel}</Label>
               {/* 从往来方档案里选，而非手打——与销售/采购查询弹窗一致，避免同名/错字导致筛不到 */}
               <div className="flex items-center gap-1">
-                <Button type="button" variant="outline" className="h-9 flex-1 justify-start font-normal"
+                <Button id={`${fieldId}-party`} type="button" variant="outline" className="min-h-9 !h-auto flex-1 justify-start whitespace-normal break-words py-1.5 text-left font-normal"
                   disabled={!canFindParty}
                   title={canFindParty ? undefined : `需要${labels.partyLabel}查看权限`}
                   onClick={() => setPartyFinderOpen(true)}>
@@ -153,18 +154,18 @@ export function PaymentQueryDialog({
                 {v.partyName && (
                   <Button type="button" variant="ghost" size="icon" className="h-9 w-9 shrink-0"
                     onClick={() => set('partyName', '')} aria-label={`清除${labels.partyLabel}`}>
-                    <X className="h-4 w-4" />
+                    <X aria-hidden="true" className="h-4 w-4" />
                   </Button>
                 )}
               </div>
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="space-y-1">
-              <Label className="text-xs font-medium text-muted-foreground">状态</Label>
+              <Label htmlFor={`${fieldId}-status`} className="text-xs font-medium text-muted-foreground">状态</Label>
               <Select value={v.status || '__all__'} onValueChange={x => set('status', x === '__all__' ? '' : x)}>
-                <SelectTrigger aria-label="状态" className="h-9"><SelectValue placeholder="全部" /></SelectTrigger>
+                <SelectTrigger id={`${fieldId}-status`} aria-label="状态" className="h-9"><SelectValue placeholder="全部" /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="__all__">全部</SelectItem>
                   {statusOptions.map(([value, label]) => (
@@ -176,9 +177,9 @@ export function PaymentQueryDialog({
 
             {showConfirmStatus && (
               <div className="space-y-1">
-                <Label className="text-xs font-medium text-muted-foreground">结算确认</Label>
+                <Label htmlFor={`${fieldId}-confirm`} className="text-xs font-medium text-muted-foreground">结算确认</Label>
                 <Select value={v.confirmStatus || '__all__'} onValueChange={x => set('confirmStatus', x === '__all__' ? '' : x)}>
-                  <SelectTrigger aria-label="结算确认" className="h-9"><SelectValue placeholder="全部" /></SelectTrigger>
+                  <SelectTrigger id={`${fieldId}-confirm`} aria-label="结算确认" className="h-9"><SelectValue placeholder="全部" /></SelectTrigger>
                   <SelectContent>
                     <SelectItem value="__all__">全部</SelectItem>
                     <SelectItem value="0">待确认</SelectItem>

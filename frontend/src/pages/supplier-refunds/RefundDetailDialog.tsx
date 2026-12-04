@@ -33,25 +33,30 @@ function RefundAction({ kind, row, scope, ready }: {
         : kind === 'receive'
             ? `请确认银行款项实际已收到。按原单真实回款日 ${row.refund_date} 与收入账户登记 ${refundCashLabel(row.amount)}；原日期不能改为今天。业务保存与凭证核对分别显示。`
             : '仅草稿或待收退款可以取消并释放额度；已收到资金不能撤销。';
-    return <section>
-      {allowed() && <Button variant="outline" disabled={write.busy || write.blocked} onClick={() => { if (allowed()) setOpen(true); }}>{label}</Button>}
-      <Dialog open={open && scope.active} onOpenChange={value => { if (scope.current()) setOpen(value); }}>
-        <DialogContent className="fc-form-dialog sm:max-w-lg">
-          <DialogHeader description={description}><DialogTitle>{label} {row.refund_no}</DialogTitle></DialogHeader>
-          <div className="fc-form-dialog-body space-y-3">
-            <label className="block space-y-1.5 text-sm font-medium">
-              <span>说明（选填）</span>
-              <Input aria-label={`${label}说明`} disabled={write.busy || write.blocked} value={reason} maxLength={500} onChange={e => { if (scope.current()) setReason(e.target.value); }} />
-            </label>
-            {(write.pending || write.error) && <RefundRecoveryPanel write={write} />}
+    return <section className={open ? 'w-full' : undefined}>
+      {allowed() && !open && <Button type="button" variant={kind === 'cancel' ? 'outline' : 'outline'} className={kind === 'cancel' ? 'border-destructive/30 text-destructive-ink hover:bg-destructive/5' : undefined} disabled={write.busy || write.blocked} onClick={() => { if (allowed()) setOpen(true); }}>{label}</Button>}
+      {open && scope.active && (
+        <div className={`space-y-3 rounded-lg border p-4 ${kind === 'cancel' ? 'border-destructive/30 bg-destructive/5' : 'border-border bg-muted/20'}`}>
+          <div className="space-y-1">
+            <h3 className="text-sm font-semibold text-foreground">{label} <span className="text-doc-code">{row.refund_no}</span></h3>
+            <p className="text-xs leading-5 text-muted-foreground">{description}</p>
           </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => { if (scope.current()) setOpen(false); }}>关闭</Button>
-            <Button disabled={!allowed() || write.busy || write.blocked} onClick={() => void submit()}>{kind === 'receive' ? '确认实际已收到' : kind === 'confirm' ? '确认冻结退款' : '确认取消退款'}</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
- {!open && (write.pending || write.error) && <RefundRecoveryPanel write={write}/>} {write.result && <p role="status">{kind === 'receive' ? '原回款已登记；凭证状态请重新读取合法详情核对' : kind === 'confirm' ? '原退款单已确认，尚未收款' : '原退款单已取消'}</p>}</section>;
+          <label className="block space-y-1.5 text-sm font-medium">
+            <span>说明（选填）</span>
+            <Input aria-label={`${label}说明`} disabled={write.busy || write.blocked} value={reason} maxLength={500} onChange={e => { if (scope.current()) setReason(e.target.value); }} />
+          </label>
+          {(write.pending || write.error) && <RefundRecoveryPanel write={write} />}
+          <div className="flex flex-wrap justify-end gap-2">
+            <Button type="button" size="sm" variant="outline" disabled={write.busy} onClick={() => { if (scope.current()) setOpen(false); }}>收起</Button>
+            <Button type="button" size="sm" variant={kind === 'cancel' ? 'destructive' : 'default'} disabled={!allowed() || write.busy || write.blocked} onClick={() => void submit()}>
+              {write.busy ? '处理中…' : kind === 'receive' ? '确认实际已收到' : kind === 'confirm' ? '确认冻结退款' : '确认取消退款'}
+            </Button>
+          </div>
+        </div>
+      )}
+      {!open && (write.pending || write.error) && <div className="mt-2"><RefundRecoveryPanel write={write}/></div>}
+      {write.result && <p role="status" className="mt-2 rounded-md border border-success/30 bg-success/5 px-3 py-2 text-sm text-success-ink">{kind === 'receive' ? '原回款已登记；凭证状态请重新读取合法详情核对' : kind === 'confirm' ? '原退款单已确认，尚未收款' : '原退款单已取消'}</p>}
+    </section>;
 }
 export default function RefundDetailDialog({ row, ready, error, onRetry, onClose }: {
     row: SupplierRefund;
@@ -88,19 +93,22 @@ export default function RefundDetailDialog({ row, ready, error, onRetry, onClose
             <div><dt className="text-xs text-muted-foreground">仓库</dt><dd className="mt-1">{row.warehouse_name || `原仓库 #${row.warehouse_id}`}</dd></div>
             <div><dt className="text-xs text-muted-foreground">原采购退货</dt><dd className="mt-1 text-doc-code">{row.purchase_return_no || `#${row.purchase_return_id}`}</dd></div>
             <div><dt className="text-xs text-muted-foreground">原采购</dt><dd className="mt-1 text-doc-code">{row.purchase_order_no || `#${row.purchase_order_id}`}</dd></div>
-            <div><dt className="text-xs text-muted-foreground">真实银行回款日</dt><dd className="mt-1">{row.refund_date}</dd></div>
+            <div><dt className="text-xs text-muted-foreground">真实银行回款日</dt><dd className="mt-1 tabular-nums">{row.refund_date}</dd></div>
             <div><dt className="text-xs text-muted-foreground">收入账户</dt><dd className="mt-1">{row.income_account_name || `原账户 #${row.income_account_id}`}</dd></div>
             {row.remark && <div className="sm:col-span-2"><dt className="text-xs text-muted-foreground">退款事由</dt><dd className="mt-1 break-words whitespace-pre-wrap">{row.remark}</dd></div>}
           </dl>
           <section aria-label="原付款分配" className="space-y-2"><h2 className="text-sm font-semibold">原付款分配</h2><DataTable data={row.allocations || []} rowKey="entry_id" columns={[
-            { key: 'entry_id', title: '准确原分配', width: 140 },
+            { key: 'entry_id', title: '准确原分配', width: 140, render: v => <span className="font-mono tabular-nums">{String(v)}</span> },
             { key: 'receipt_id', title: '原收付款来源', render: (v, allocation) => allocation.source_no || (v === null ? '原独立付款' : `原收付款单 #${v}`) },
             { key: 'amount', title: '退款金额', align: 'right', width: 150, render: v => <span className="tabular-nums">{refundCashLabel(v)}</span> },
           ]} /></section>
           {ready && row.status === 1 && !row.confirmAllowed && <p role="status" className="text-sm text-muted-foreground">{row.confirmUnavailableReason || '暂不能确认冻结，请核对当前权限和原退款单状态。'}</p>}
           <div className="flex flex-wrap gap-2">{(['confirm', 'receive', 'cancel'] as const).map(kind => <RefundAction key={kind} kind={kind} row={row} scope={scope} ready={ready} />)}</div>
-          {row.status === 3 && <section className="space-y-2 border-t border-border pt-4 text-sm"><p>实际回款事实已保存，资金流水 #{row.fund_transaction_id}。</p><p className="leading-6 text-muted-foreground">{Number.isSafeInteger(row.voucher_id) && Number(row.voucher_id) > 0 && !row.voucher_generate_error ? '凭证已生成' : row.voucher_generate_error === '零分投影已核对/无需凭证' ? '零分投影已核对/无需分位凭证' : '回款已登记，凭证待核对'}。现金按分登记；历史不足一分的原值保留待核，凭证状态另行核对。</p>{mayRefund(P.ACCOUNTING_VOUCHER_MANAGE) && <Button variant="outline" disabled={!ready || busy || !scope.current()} onClick={() => void regenerate()}>核对退款凭证</Button>}{voucher && <p role="status">{voucher}</p>}</section>}
+          {row.status === 3 && <section className="space-y-2 border-t border-border pt-4 text-sm"><p>实际回款事实已保存，资金流水 <span className="font-mono tabular-nums">#{row.fund_transaction_id}</span>。</p><p className="leading-6 text-muted-foreground">{Number.isSafeInteger(row.voucher_id) && Number(row.voucher_id) > 0 && !row.voucher_generate_error ? '凭证已生成' : row.voucher_generate_error === '零分投影已核对/无需凭证' ? '零分投影已核对/无需分位凭证' : '回款已登记，凭证待核对'}。现金按分登记；历史不足一分的原值保留待核，凭证状态另行核对。</p>{mayRefund(P.ACCOUNTING_VOUCHER_MANAGE) && <Button type="button" variant="outline" disabled={!ready || busy || !scope.current()} onClick={() => void regenerate()}>{busy ? '核对中…' : '核对退款凭证'}</Button>}{voucher && <p role="status" className="text-sm text-muted-foreground">{voucher}</p>}</section>}
         </div>
+        <DialogFooter>
+          <Button type="button" variant="outline" onClick={() => { if (scope.current()) onClose(); }}>关闭</Button>
+        </DialogFooter>
       </DialogContent>
     </Dialog>;
 }

@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react'
 import { Badge } from '@/components/ui/badge'
 import { cn } from '@/lib/utils'
 import { STATUS_TONE_CLASS, type StatusTone } from '@/lib/statusTone'
@@ -100,7 +101,8 @@ export function StatusBadge({ type, status, className, ariaLabel }: StatusBadgeP
 }
 
 interface SoftStatusLabelProps {
-  label: string
+  label?: ReactNode
+  children?: ReactNode
   tone: StatusTone
   className?: string
   /** 悬停提示，用于补充状态之外的进度信息（如「已发 3/10」） */
@@ -111,20 +113,39 @@ interface SoftStatusLabelProps {
 /**
  * 全站状态徽章。任何需要展示「状态」的地方都用它，不要自己拼 Badge + 颜色 class。
  */
-export function SoftStatusLabel({ label, tone, className, title, onClick }: SoftStatusLabelProps) {
+export function SoftStatusLabel({ label, children, tone, className, title, onClick }: SoftStatusLabelProps) {
+  const content = label ?? children
+  const sharedClass = cn(
+    'fc-status-label inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-medium',
+    STATUS_TONE_CLASS[tone],
+    className,
+  )
+  if (onClick) {
+    return (
+      <button
+        type="button"
+        title={title}
+        onClick={onClick}
+        className={cn(
+          sharedClass,
+          'cursor-pointer transition-opacity hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1',
+        )}
+      >
+        {content}
+      </button>
+    )
+  }
   return (
     <Badge
       variant="outline"
       title={title}
-      onClick={onClick}
       className={cn(
         'fc-status-label text-xs font-medium',
         STATUS_TONE_CLASS[tone],
-        onClick && 'cursor-pointer hover:opacity-80',
         className,
       )}
     >
-      {label}
+      {content}
     </Badge>
   )
 }

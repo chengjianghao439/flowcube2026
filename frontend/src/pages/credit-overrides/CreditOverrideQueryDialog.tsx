@@ -65,16 +65,16 @@ export default function CreditOverrideQueryDialog({ open, initial, resetValues, 
           />
         </label>
 
-        <label className="flex flex-col gap-1 col-span-2">
-          <span className="text-xs font-medium text-muted-foreground">状态</span>
+        <div className="col-span-2 flex flex-col gap-1">
+          <label htmlFor="credit-override-query-status" className="text-xs font-medium text-muted-foreground">状态</label>
           <Select value={draft.status || '__all__'} onValueChange={v => set('status', v === '__all__' ? '' : v)}>
-            <SelectTrigger className="h-9"><SelectValue placeholder="全部状态" /></SelectTrigger>
+            <SelectTrigger id="credit-override-query-status" aria-label="状态" className="h-9"><SelectValue placeholder="全部状态" /></SelectTrigger>
             <SelectContent>
               <SelectItem value="__all__">全部状态</SelectItem>
               {CREDIT_OVERRIDE_STATUS_OPTIONS.map(([v, l]) => <SelectItem key={v} value={v}>{l}</SelectItem>)}
             </SelectContent>
           </Select>
-        </label>
+        </div>
 
         <label className="fc-query-date-start flex flex-col gap-1">
           <span className="text-xs font-medium text-muted-foreground">创建日期（起）</span>

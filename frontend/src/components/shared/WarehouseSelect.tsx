@@ -5,7 +5,7 @@ import { toast } from '@/lib/toast'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { useWarehousesActive } from '@/hooks/useWarehouses'
 
-interface WarehouseSelectProps extends Pick<AriaAttributes, 'aria-invalid' | 'aria-describedby'> {
+interface WarehouseSelectProps extends Pick<AriaAttributes, 'aria-invalid' | 'aria-describedby' | 'aria-label' | 'aria-required'> {
   readOwner?: KitReadOwner
   id?: string
   value: number | null
@@ -33,6 +33,8 @@ export function WarehouseSelect({
   showReadStatus = false,
   'aria-invalid': invalid,
   'aria-describedby': describedBy,
+  'aria-label': ariaLabel,
+  'aria-required': ariaRequired,
 }: WarehouseSelectProps) {
   const { data: warehouses, isLoading, isError, isPaused, refetch } = useWarehousesActive(readOwner)
   const loadFailed = showReadStatus && (isError || isPaused)
@@ -57,7 +59,7 @@ export function WarehouseSelect({
         }}
         disabled={disabled || (!warehouses?.length && (loadFailed || loading))}
       >
-        <SelectTrigger id={id} aria-invalid={invalid} aria-describedby={describedBy} className={className}>
+        <SelectTrigger id={id} aria-label={ariaLabel} aria-required={ariaRequired} aria-invalid={invalid} aria-describedby={describedBy} className={className}>
           <SelectValue placeholder={prompt} />
         </SelectTrigger>
         <SelectContent>
@@ -69,8 +71,8 @@ export function WarehouseSelect({
       </Select>
       {loadFailed && !disabled && (
         <div className="flex items-center gap-2 text-xs">
-          {value != null && <span role="status">仓库加载失败</span>}
-          <button type="button" aria-label="重试加载仓库" className="font-medium text-primary hover:underline" onClick={() => {
+          {value != null && <span role="status" className="text-destructive-ink">仓库加载失败</span>}
+          <button type="button" aria-label="重试加载仓库" className="rounded-sm font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => {
             if (readOwner) {
               try { assertKitReadOwner(readOwner) }
               catch (error) { toast.error(error instanceof Error ? error.message : '读取来源已变化'); return }

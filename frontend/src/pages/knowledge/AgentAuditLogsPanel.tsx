@@ -8,7 +8,6 @@ import {
   ShieldAlert,
   Sparkles,
   ThumbsDown,
-  X,
   XCircle,
 } from 'lucide-react'
 import {
@@ -21,16 +20,20 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { EmptyState } from '@/components/shared/EmptyState'
+import { QueryChips } from '@/components/shared/QueryChips'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
+import { ReportTable } from '@/components/shared/ReportTable'
+import { SoftStatusLabel } from '@/components/shared/StatusBadge'
+import type { StatusTone } from '@/lib/statusTone'
 import { formatDisplayDateTime } from '@/lib/dateTime'
 import { toast } from '@/lib/toast'
 
-const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
-  ok: { label: '成功', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
-  proposed: { label: '生成确认卡', cls: 'bg-blue-50 text-blue-700 border-blue-200' },
-  recovered: { label: '结果恢复', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
-  denied: { label: '权限拦截', cls: 'bg-amber-50 text-amber-800 border-amber-200' },
-  error: { label: '报错', cls: 'bg-rose-50 text-rose-700 border-rose-200' },
+const STATUS_BADGE: Record<string, { label: string; tone: StatusTone }> = {
+  ok: { label: '成功', tone: 'success' },
+  proposed: { label: '生成确认卡', tone: 'info' },
+  recovered: { label: '结果恢复', tone: 'info' },
+  denied: { label: '权限拦截', tone: 'warning' },
+  error: { label: '报错', tone: 'danger' },
 }
 
 function formatTokens(n: number): string {
@@ -117,40 +120,40 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="rounded-lg border bg-card p-3">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="rounded-lg border border-border bg-card p-3">
           <div className="text-xs text-muted-foreground">近 {days} 天工具调用 · 成功率</div>
           <div className="flex items-baseline gap-2 mt-0.5">
-            <span className="text-lg font-semibold tabular-nums">{kpi.totalCalls}</span>
-            <span className="text-xs font-medium text-emerald-700 tabular-nums">{kpi.successRate}</span>
+            <span className="text-lg font-semibold tabular-nums text-foreground">{kpi.totalCalls}</span>
+            <span className="text-xs font-medium text-success-ink tabular-nums">{kpi.successRate}</span>
           </div>
           {kpi.totalSessions > 0 && (
-            <div className="text-[11px] text-muted-foreground mt-0.5">活跃对话 {kpi.totalSessions} 个</div>
+            <div className="text-xs text-muted-foreground mt-0.5 tabular-nums">活跃对话 {kpi.totalSessions} 个</div>
           )}
         </div>
 
-        <div className="rounded-lg border bg-card p-3">
+        <div className="rounded-lg border border-border bg-card p-3">
           <div className="text-xs text-muted-foreground">工具响应耗时（均值 / P95）</div>
-          <div className="text-lg font-semibold tabular-nums mt-0.5">
+          <div className="text-lg font-semibold tabular-nums text-foreground mt-0.5">
             {kpi.avgMs} ms
             <span className="text-xs font-normal text-muted-foreground ml-1.5">/ P95 {kpi.p95Ms} ms</span>
           </div>
         </div>
 
-        <div className="rounded-lg border bg-card p-3">
+        <div className="rounded-lg border border-border bg-card p-3">
           <div className="text-xs text-muted-foreground">近 {days} 天 Token 消耗</div>
-          <div className="text-lg font-semibold tabular-nums mt-0.5">{formatTokens(kpi.totalTokens)}</div>
-          <div className="text-[11px] text-muted-foreground mt-0.5 tabular-nums">
+          <div className="text-lg font-semibold tabular-nums text-foreground mt-0.5">{formatTokens(kpi.totalTokens)}</div>
+          <div className="text-xs text-muted-foreground mt-0.5 tabular-nums">
             输入 {formatTokens(kpi.inputTokens)} · 输出 {formatTokens(kpi.outputTokens)}
           </div>
         </div>
 
-        <div className="rounded-lg border bg-card p-3">
+        <div className="rounded-lg border border-border bg-card p-3">
           <div className="text-xs text-muted-foreground">权限拦截 / 异常报错</div>
           <div className="text-lg font-semibold tabular-nums mt-0.5">
-            <span className="text-amber-700">{kpi.deniedCount}</span>
+            <span className="text-warning-ink">{kpi.deniedCount}</span>
             <span className="text-muted-foreground mx-1">/</span>
-            <span className="text-rose-700">{kpi.errorCount}</span>
+            <span className="text-destructive-ink">{kpi.errorCount}</span>
           </div>
         </div>
       </div>
@@ -165,17 +168,20 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
               <button
                 key={t.toolName}
                 type="button"
+                aria-pressed={active}
                 onClick={() => setToolFilter(active ? '' : t.toolName)}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border transition-colors ${
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                   active
-                    ? 'bg-slate-900 text-white border-slate-900'
-                    : 'bg-card hover:bg-muted/50 text-foreground border-border'
+                    ? 'bg-primary text-primary-foreground border-primary'
+                    : 'bg-card hover:bg-muted/60 text-foreground border-border'
                 }`}
               >
-                <span className="font-mono text-[11px]">{t.toolName}</span>
-                <span className="tabular-nums opacity-75">{t.calls}次 · {t.avgMs}ms</span>
+                <span className="font-mono text-xs">{t.toolName}</span>
+                <span className="tabular-nums opacity-80">{t.calls}次 · {t.avgMs}ms</span>
                 {t.errorCount > 0 && (
-                  <span className="text-rose-600 font-medium">({t.errorCount}错)</span>
+                  <span className={active ? 'text-primary-foreground underline font-medium' : 'text-destructive-ink font-medium'}>
+                    ({t.errorCount}错)
+                  </span>
                 )}
               </button>
             )
@@ -184,11 +190,18 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
       )}
 
       {/* 点踩反馈 → 轨迹排查与一键沉淀全局经验 */}
-      {pendingDownList.length > 0 && (
-        <div className="rounded-lg border border-amber-200 bg-amber-50/40 p-3 space-y-2">
+      {feedbackQuery.isError ? (
+        <QueryErrorState
+          compact
+          title="员工点踩反馈加载失败"
+          error={feedbackQuery.error}
+          onRetry={() => void feedbackQuery.refetch()}
+        />
+      ) : pendingDownList.length > 0 && (
+        <div className="rounded-lg border border-warning/30 bg-warning/10 p-3 space-y-2">
           <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-900">
-              <ThumbsDown className="h-3.5 w-3.5" />
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-warning-ink">
+              <ThumbsDown className="h-3.5 w-3.5" aria-hidden="true" />
               <span>待处理员工点踩反馈（{pendingDownList.length} 条）— 可直查对话工具轨迹或一键沉淀为全局经验</span>
             </div>
           </div>
@@ -196,20 +209,24 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
             {pendingDownList.map(fb => (
               <div
                 key={fb.id}
-                className="rounded-md border border-amber-200/80 bg-white px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+                className="rounded-md border border-warning/25 bg-card px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
               >
                 <div className="min-w-0 flex-1 space-y-0.5">
-                  <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+                  <div className="flex items-center gap-2 text-xs text-muted-foreground">
                     <span className="font-medium text-foreground">{fb.userName || `员工#${fb.userId}`}</span>
                     <span>·</span>
-                    <span>{formatDisplayDateTime(fb.createdAt)}</span>
-                    {fb.issueType && <span className="px-1.5 py-0.2 rounded bg-amber-100 text-amber-800">{fb.issueType}</span>}
+                    <span className="tabular-nums">{formatDisplayDateTime(fb.createdAt)}</span>
+                    {fb.issueType && (
+                      <SoftStatusLabel tone="warning" className="px-1.5 py-0.5 text-xs">
+                        {fb.issueType}
+                      </SoftStatusLabel>
+                    )}
                   </div>
                   <div className="text-foreground break-words" title={fb.userQuery || ''}>
                     问：{fb.userQuery || '（未记录原提问）'}
                   </div>
                   {fb.correctionNote && (
-                    <div className="text-amber-900 font-medium">纠偏：{fb.correctionNote}</div>
+                    <div className="text-warning-ink font-medium">纠偏：{fb.correctionNote}</div>
                   )}
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
@@ -218,10 +235,10 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
                       type="button"
                       size="sm"
                       variant="outline"
-                      className="h-7 text-[11px]"
+                      className="h-7 text-xs"
                       onClick={() => setSessionFilter(fb.conversationId || '')}
                     >
-                      <Filter className="h-3 w-3 mr-1" />
+                      <Filter className="h-3 w-3 mr-1" aria-hidden="true" />
                       查对话轨迹
                     </Button>
                   )}
@@ -229,7 +246,7 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
                     type="button"
                     size="sm"
                     variant="default"
-                    className="h-7 text-[11px]"
+                    className="h-7 text-xs"
                     disabled={reviewMutation.isPending}
                     onClick={() => reviewMutation.mutate({
                       id: fb.id,
@@ -237,18 +254,22 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
                       lessonContent: fb.correctionNote || undefined,
                     })}
                   >
-                    <Sparkles className="h-3 w-3 mr-1" />
-                    采纳为全局经验
+                    <Sparkles className="h-3 w-3 mr-1" aria-hidden="true" />
+                    {reviewMutation.isPending && reviewMutation.variables?.id === fb.id && reviewMutation.variables?.action === 'adopt_global'
+                      ? '采纳中…'
+                      : '采纳为全局经验'}
                   </Button>
                   <Button
                     type="button"
                     size="sm"
                     variant="ghost"
-                    className="h-7 text-[11px] text-muted-foreground"
+                    className="h-7 text-xs text-muted-foreground"
                     disabled={reviewMutation.isPending}
                     onClick={() => reviewMutation.mutate({ id: fb.id, action: 'dismiss' })}
                   >
-                    忽略
+                    {reviewMutation.isPending && reviewMutation.variables?.id === fb.id && reviewMutation.variables?.action === 'dismiss'
+                      ? '忽略中…'
+                      : '忽略'}
                   </Button>
                 </div>
               </div>
@@ -262,10 +283,11 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
           value={toolFilter}
           onChange={e => setToolFilter(e.target.value)}
           placeholder="按工具名筛选（如 sale.create_draft）"
+          aria-label="按工具名筛选"
           className="h-9 w-64"
         />
         <Select value={statusFilter} onValueChange={setStatusFilter}>
-          <SelectTrigger className="h-9 w-36">
+          <SelectTrigger className="h-9 w-36" aria-label="调用状态">
             <SelectValue placeholder="状态" />
           </SelectTrigger>
           <SelectContent>
@@ -278,7 +300,7 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
           </SelectContent>
         </Select>
         <Select value={String(days)} onValueChange={v => setDays(Number(v))}>
-          <SelectTrigger className="h-9 w-28">
+          <SelectTrigger className="h-9 w-28" aria-label="统计天数">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -287,14 +309,6 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
             <SelectItem value="30">近 30 天</SelectItem>
           </SelectContent>
         </Select>
-        {sessionFilter && (
-          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-blue-50 border border-blue-200 text-xs text-blue-800">
-            <span>对话：{sessionFilter.slice(0, 8)}…</span>
-            <button type="button" onClick={() => setSessionFilter('')} className="hover:text-blue-950">
-              <X className="h-3 w-3" />
-            </button>
-          </span>
-        )}
         <Button
           type="button"
           variant="outline"
@@ -306,51 +320,64 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
           disabled={auditQuery.isFetching}
           className="h-9"
         >
-          <RefreshCw className={`h-3.5 w-3.5 mr-1.5 ${auditQuery.isFetching ? 'animate-spin' : ''}`} />
+          <RefreshCw className={`h-3.5 w-3.5 mr-1.5 ${auditQuery.isFetching ? 'motion-safe:animate-spin' : ''}`} aria-hidden="true" />
           刷新
         </Button>
       </div>
 
+      {sessionFilter && (
+        <QueryChips
+          chips={[{ key: 'session', text: `对话：${sessionFilter.slice(0, 8)}…`, onClear: () => setSessionFilter('') }]}
+          onClearAll={() => setSessionFilter('')}
+        />
+      )}
+
       {auditQuery.isError ? (
         <QueryErrorState error={auditQuery.error} onRetry={() => void auditQuery.refetch()} />
+      ) : auditQuery.isLoading ? (
+        <div className="rounded-lg border border-border bg-card p-4 space-y-2.5">
+          {Array.from({ length: 6 }).map((_, idx) => (
+            <div key={idx} className="h-8 rounded bg-muted/60 motion-safe:animate-pulse" />
+          ))}
+        </div>
       ) : logs.length === 0 ? (
         <EmptyState
-          icon={<Activity className="h-8 w-8" />}
+          icon={<Activity className="h-8 w-8" aria-hidden="true" />}
           title="暂无小满工具调用审计记录"
           description="员工与小满对话调用业务工具后，将在此实时展示耗时、权限拦截与报错明细。"
         />
       ) : (
-        <div className="rounded-lg border bg-card overflow-x-auto">
-          <table className="min-w-full text-xs border-collapse">
-            <thead className="bg-muted/40 text-muted-foreground">
+        <div className="rounded-lg border border-border bg-card overflow-x-auto">
+          <ReportTable className="text-xs">
+            <thead>
               <tr>
-                <th className="px-3 py-2 text-left font-medium border-b">时间</th>
-                <th className="px-3 py-2 text-left font-medium border-b">员工</th>
-                <th className="px-3 py-2 text-left font-medium border-b">工具</th>
-                <th className="px-3 py-2 text-left font-medium border-b">级别</th>
-                <th className="px-3 py-2 text-left font-medium border-b">状态</th>
-                <th className="px-3 py-2 text-right font-medium border-b">耗时</th>
-                <th className="px-3 py-2 text-left font-medium border-b">错误/备注</th>
+                <th className="px-3 py-2 text-left">时间</th>
+                <th className="px-3 py-2 text-left">员工</th>
+                <th className="px-3 py-2 text-left">工具</th>
+                <th className="px-3 py-2 text-left">级别</th>
+                <th className="px-3 py-2 text-left">状态</th>
+                <th className="px-3 py-2 text-right">耗时</th>
+                <th className="px-3 py-2 text-left">错误/备注</th>
               </tr>
             </thead>
-            <tbody className="divide-y">
+            <tbody>
               {logs.map(row => {
-                const badge = STATUS_BADGE[row.status] || { label: row.status, cls: 'bg-slate-50 text-slate-700 border-slate-200' }
+                const badge = STATUS_BADGE[row.status] || { label: row.status, tone: 'draft' as StatusTone }
                 return (
-                  <tr key={row.id} className="hover:bg-muted/20">
+                  <tr key={row.id}>
                     <td className="px-3 py-2 whitespace-nowrap text-muted-foreground tabular-nums">
                       {formatDisplayDateTime(row.createdAt)}
                     </td>
-                    <td className="px-3 py-2 whitespace-nowrap">{row.userName || `#${row.userId}`}</td>
-                    <td className="px-3 py-2 font-mono text-[11px]">{row.toolName}</td>
-                    <td className="px-3 py-2">{row.riskTier}</td>
+                    <td className="px-3 py-2 whitespace-nowrap text-foreground">{row.userName || `#${row.userId}`}</td>
+                    <td className="px-3 py-2 font-mono text-xs text-foreground">{row.toolName}</td>
+                    <td className="px-3 py-2 text-foreground">{row.riskTier}</td>
                     <td className="px-3 py-2">
-                      <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] ${badge.cls}`}>
-                        {row.status === 'ok' && <CheckCircle2 className="h-3 w-3" />}
-                        {row.status === 'denied' && <ShieldAlert className="h-3 w-3" />}
-                        {row.status === 'error' && <XCircle className="h-3 w-3" />}
+                      <SoftStatusLabel tone={badge.tone} className="inline-flex items-center gap-1">
+                        {row.status === 'ok' && <CheckCircle2 className="h-3 w-3" aria-hidden="true" />}
+                        {row.status === 'denied' && <ShieldAlert className="h-3 w-3" aria-hidden="true" />}
+                        {row.status === 'error' && <XCircle className="h-3 w-3" aria-hidden="true" />}
                         {badge.label}
-                      </span>
+                      </SoftStatusLabel>
                     </td>
                     <td className="px-3 py-2 text-right tabular-nums text-muted-foreground">{row.durationMs}ms</td>
                     <td className="px-3 py-2 max-w-xs break-words text-muted-foreground" title={row.errorMessage || ''}>
@@ -360,7 +387,7 @@ export function AgentAuditLogsPanel({ enabled }: { enabled: boolean }) {
                 )
               })}
             </tbody>
-          </table>
+          </ReportTable>
         </div>
       )}
     </div>

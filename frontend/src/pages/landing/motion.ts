@@ -16,14 +16,22 @@ export function installLandingMotion(root: HTMLElement): () => void {
         if (typeof target.animate !== 'function') return
         const siblings = Array.from(target.parentElement?.children ?? [])
         const animation = target.animate(
-          [{ opacity: 0, transform: 'translateY(16px)' }, { opacity: 1, transform: 'none' }],
-          { duration: 700, delay: Math.min(Math.max(0, siblings.indexOf(target)) * 60, 300), easing: 'cubic-bezier(.22,.61,.21,1)', fill: 'backwards' },
+          [{ opacity: 0, transform: 'translateY(12px)' }, { opacity: 1, transform: 'none' }],
+          { duration: 380, delay: Math.min(Math.max(0, siblings.indexOf(target)) * 45, 180), easing: 'cubic-bezier(.22,.61,.21,1)', fill: 'backwards' },
         )
         animations.add(animation)
         animation.onfinish = () => { animations.delete(animation) }
       })
-    }, { threshold: .12 })
-    root.querySelectorAll('[data-reveal],.stat').forEach(el => observer?.observe(el))
+    }, { threshold: 0.01 })
+    const viewportHeight = window.innerHeight || document.documentElement.clientHeight || 0
+    root.querySelectorAll('[data-reveal]').forEach(el => {
+      const rect = el.getBoundingClientRect()
+      if (rect.height > 0 && rect.top < viewportHeight && rect.bottom > 0) {
+        revealed.add(el)
+        return
+      }
+      observer?.observe(el)
+    })
   }
   start(); preference.addEventListener('change', start)
   return () => { cancel(); preference.removeEventListener('change', start) }

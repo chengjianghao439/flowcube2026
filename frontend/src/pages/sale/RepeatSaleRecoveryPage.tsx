@@ -1,4 +1,5 @@
 import PageHeader from '@/components/shared/PageHeader'
+import { EmptyState } from '@/components/shared/EmptyState'
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Button } from '@/components/ui/button'
@@ -39,7 +40,7 @@ function RecoveryRecords({ records }: { records: QueryRecord[] }) {
   // 保留本上下文刚核对成功的结果入口；切账号/服务器/权限代次由父key卸载。
   const [known, setKnown] = useState(records)
   useEffect(() => { setKnown(previous => { const additions = records.filter(record => !previous.some(old => recordKey(old) === recordKey(record))); return additions.length ? [...previous, ...additions] : previous }) }, [records])
-  return known.length ? <div className="space-y-3">{known.map(record => <RecoveryItem key={recordKey(record)} record={record} />)}</div> : <p>当前账号和服务器没有待确认的重复开单请求。</p>
+  return known.length ? <div className="space-y-3">{known.map(record => <RecoveryItem key={recordKey(record)} record={record} />)}</div> : <EmptyState variant="no-data" compact title="当前账号和服务器没有待确认的重复开单请求" description="" />
 }
 
 /** 已登录的本人查询落点；不挂来源读取、选品或新建表单，也不自动POST。 */
@@ -49,6 +50,6 @@ export default function RepeatSaleRecoveryPage() {
     <PageHeader title="开单结果核对"
         description="这里只核对当前账号在原服务器发出的创建请求。重开页面没有原完整表单，不能再次提交；查询失败或未找到结果时请继续核对，勿另发保存。"  />
 
-    {error ? <p role="alert">{error}</p> : <RecoveryRecords key={reorderEpoch()} records={records} />}
+    {error ? <p role="alert" className="text-sm text-destructive-ink">{error}</p> : <RecoveryRecords key={reorderEpoch()} records={records} />}
   </div>
 }

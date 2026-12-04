@@ -1,6 +1,7 @@
 const { Router } = require('express')
 const { authMiddleware, requirePermission } = require('../../middleware/auth')
 const { PERMISSIONS } = require('../../constants/permissions')
+const { validatePositiveIntParam } = require('../../utils/route')
 const controller = require('./export.controller')
 const { companyScope } = require('../../middleware/companyScope')
 
@@ -10,6 +11,7 @@ router.use(authMiddleware)
 
 router.get('/purchase', requirePermission(PERMISSIONS.PURCHASE_ORDER_VIEW), controller.exportPurchase)
 router.get('/sale', requirePermission(PERMISSIONS.SALE_ORDER_VIEW), controller.exportSale)
+router.get('/sale/:id/packing-list', requirePermission(PERMISSIONS.SALE_ORDER_VIEW), validatePositiveIntParam('id', '销售单编号'), controller.exportSalePackingList)
 router.get('/sale-trade', requirePermission(PERMISSIONS.SALE_ORDER_VIEW), controller.exportSaleTrade)
 router.get('/purchase-trade', requirePermission(PERMISSIONS.PURCHASE_ORDER_VIEW), controller.exportPurchaseTrade)
 router.get('/reconciliation', requirePermission(PERMISSIONS.REPORT_VIEW), controller.exportReconciliation)

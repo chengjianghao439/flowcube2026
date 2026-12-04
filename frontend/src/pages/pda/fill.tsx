@@ -16,6 +16,8 @@ import { parseBarcode } from '@/utils/barcode'
 import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaHeader from '@/components/pda/PdaHeader'
 import PdaFlash from '@/components/pda/PdaFlash'
+import PdaFlowSteps from '@/components/pda/PdaFlowSteps'
+import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
 import { Button } from '@/components/ui/button'
 import { getContainerByBarcodeApi, fillPlasticBoxApi, type PlasticBoxFillResult } from '@/api/inventory'
@@ -28,9 +30,17 @@ import { formatPdaActionError, formatPdaInventoryError } from '@/utils/displayFo
 interface ScannedSource {
   containerId: number
   barcode: string
+  productCode?: string
+  productName?: string
   productHint: string
   remainingQty: number
 }
+
+const FILL_STEPS = [
+  { id: 'source', label: '扫整件来源' },
+  { id: 'target', label: '扫目标盒' },
+  { id: 'confirm', label: '确认放货' },
+] as const
 
 export default function PdaFillPage({ active = true, onBack, onWorkStateChange }: {
   active?: boolean; onBack?: () => void; onWorkStateChange?: (state: { hasInput: boolean; pending: boolean }) => void
@@ -140,6 +150,8 @@ export default function PdaFillPage({ active = true, onBack, onWorkStateChange }
       setSource({
         containerId: d.containerId,
         barcode: d.barcode,
+        productCode: d.productCode,
+        productName: d.productName,
         productHint: `${d.productName}（${d.productCode}）`,
         remainingQty: d.remainingQty,
       })
@@ -226,9 +238,10 @@ export default function PdaFillPage({ active = true, onBack, onWorkStateChange }
     <div className="flex min-h-screen flex-col bg-background">
       <PdaHeader title="塑料盒放货" subtitle="扫整件来源 → 扫目标盒 → 全部放入" onBack={onBack ?? (() => navigate('/pda'))} />
       <PdaFlash flash={contextCurrent ? flash : null} />
+      <PdaFlowSteps steps={FILL_STEPS} currentId={step} />
 
       <div className="flex-1 overflow-y-auto px-4 py-4 max-w-md mx-auto w-full space-y-4">
-        {!contextCurrent && <div className="space-y-2 rounded border border-warning/30 p-3 text-sm"><p>账号、服务器或权限已变，原来源输入已保留；请先核对原结果或重新扫码。</p><Button className="px-3" size="lg" variant="outline" onClick={reset}>重新扫码</Button></div>}
+        {!contextCurrent && <div className="space-y-2 rounded-xl border border-warning/30 bg-warning/10 p-3 text-sm text-warning-ink"><p>账号、服务器或权限已变，原来源输入已保留；请先核对原结果或重新扫码。</p><Button className="px-3" size="lg" variant="outline" onClick={reset}>重新扫码</Button></div>}
         <div hidden={!contextCurrent} className="rounded-2xl border border-border bg-card p-4 space-y-2">
           <p className="text-xs text-muted-foreground">
             当前步骤：<span className="font-semibold text-foreground">
@@ -236,14 +249,30 @@ export default function PdaFillPage({ active = true, onBack, onWorkStateChange }
             </span>
           </p>
           {source && (
-            <p className="text-sm text-foreground">
-              来源：<span className="font-mono">{source.barcode}</span> {source.productHint} · <span className="font-semibold">{source.remainingQty}</span> 件
-            </p>
+            <div className="space-y-1.5 rounded-xl bg-muted/30 p-3">
+              {(source.productCode || source.productName) && (
+                <PdaProductIdentity code={source.productCode} name={source.productName} view="detail" />
+              )}
+              <div className="flex items-baseline justify-between gap-2 tabular-nums">
+                <p className="min-w-0 text-sm text-foreground [overflow-wrap:anywhere]">
+                  来源：<span className="font-mono font-bold">{source.barcode}</span>
+                  {!(source.productCode || source.productName) ? ` ${source.productHint}` : ''}
+                </p>
+                <span className="shrink-0 text-lg font-black text-primary">{source.remainingQty} <span className="text-xs font-medium text-muted-foreground">件</span></span>
+              </div>
+            </div>
           )}
-          {box && <p className="text-sm text-foreground">目标盒：<span className="font-mono">{box.barcode}</span></p>}
+          {box && (
+            <div className="rounded-xl border border-primary/25 bg-primary/5 px-3 py-2">
+              <p className="text-xs text-muted-foreground">目标塑料盒</p>
+              <p className="mt-0.5 text-sm text-foreground">
+                目标盒：<span className="font-mono text-lg font-black text-primary [overflow-wrap:anywhere]">{box.barcode}</span>
+              </p>
+            </div>
+          )}
           {step === 'confirm' && source && (
-            <p className="text-xs text-muted-foreground">
-              将把来源的全部 {source.remainingQty} 件放入该盒（按来源整件全部，不拆分）。
+            <p className="text-xs text-muted-foreground tabular-nums">
+              将把来源的全部 <span className="font-semibold text-foreground">{source.remainingQty}</span> 件放入该盒（按来源整件全部，不拆分）。
             </p>
           )}
         </div>
@@ -251,37 +280,45 @@ export default function PdaFillPage({ active = true, onBack, onWorkStateChange }
         {/* 未确认/待确认状态：提示 + 手动确认，期间禁改目标。
             重挂后 phase 仍是初始 idle，因此**同时按 pendingRecord 显示**，否则确认按钮不出现。 */}
         {(fillAction.phaseMessage || fillAction.lastErrorMessage || fillAction.pendingRecord) && (
-          <div className="rounded-2xl border border-warning/30 bg-warning/10 p-3 text-xs text-warning-ink">
+          <div role={fillAction.lastErrorMessage ? 'alert' : 'status'} className="rounded-2xl border border-warning/30 bg-warning/10 p-3 text-xs text-warning-ink">
             {fillAction.phaseMessage || fillAction.lastErrorMessage
               || `${fillAction.pendingRecord?.label ?? '放货'}结果待确认，请核对原提交后再继续。`}
             {fillAction.pendingRecord && (
               <div className="mt-2">
-                <Button className="px-3" size="lg" variant="outline" onClick={() => { void fillAction.confirmPending() }} disabled={fillAction.confirming}>
+                <Button className="min-h-11 px-3" size="lg" variant="outline" onClick={() => { void fillAction.confirmPending() }} disabled={fillAction.confirming}>
                   {fillAction.confirming ? '核对中…' : '确认结果'}
                 </Button>
               </div>
             )}
           </div>
         )}
-
-        {contextCurrent && step === 'confirm' && (
-          <div className="flex gap-2">
-            <Button size="lg" variant="outline" className="px-3 flex-1" onClick={reset} disabled={busy}>取消</Button>
-            <Button size="lg" className="px-3 flex-1" onClick={() => { void submit() }} disabled={busy || fillAction.submitBlocked || sourceMut.isPending || boxMut.isPending}>
-              {busy ? '提交中…' : '确认放货'}
-            </Button>
-          </div>
-        )}
       </div>
 
-      {contextCurrent && step !== 'confirm' && (
+      {contextCurrent && (
         <PdaBottomBar>
-          <PdaScanner
-            onScan={handleScan}
-            placeholder={step === 'source' ? '扫描整件库存条码' : '扫描目标塑料盒条码'}
-            disabled={!active || sourceMut.isPending || boxMut.isPending || fillAction.submitBlocked}
-            busy={sourceMut.isPending || boxMut.isPending}
-          />
+          {step === 'confirm' ? (
+            <>
+              {source && box && (
+                <div className="flex items-center justify-between gap-2 text-xs tabular-nums text-muted-foreground">
+                  <span className="min-w-0 font-mono [overflow-wrap:anywhere]">{source.barcode} → {box.barcode}</span>
+                  <span className="shrink-0 font-semibold text-foreground">共 {source.remainingQty} 件</span>
+                </div>
+              )}
+              <div className="flex gap-2">
+                <Button size="lg" variant="outline" className="min-h-11 px-3 flex-1" onClick={reset} disabled={busy}>取消</Button>
+                <Button size="lg" className="min-h-11 px-3 flex-1 font-semibold" onClick={() => { void submit() }} disabled={busy || fillAction.submitBlocked || sourceMut.isPending || boxMut.isPending}>
+                  {busy ? '提交中…' : '确认放货'}
+                </Button>
+              </div>
+            </>
+          ) : (
+            <PdaScanner
+              onScan={handleScan}
+              placeholder={step === 'source' ? '扫描整件库存条码' : '扫描目标塑料盒条码'}
+              disabled={!active || sourceMut.isPending || boxMut.isPending || fillAction.submitBlocked}
+              busy={sourceMut.isPending || boxMut.isPending}
+            />
+          )}
         </PdaBottomBar>
       )}
     </div>

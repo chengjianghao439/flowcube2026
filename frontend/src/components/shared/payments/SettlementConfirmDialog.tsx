@@ -1,4 +1,6 @@
 import { ReportTable } from '@/components/shared/ReportTable'
+import { QueryErrorState } from '@/components/shared/QueryErrorState'
+import { EmptyState } from '@/components/shared/EmptyState'
 import { money } from '@/lib/format'
 import { useMutation } from '@tanstack/react-query'
 import { useVisibleQuery } from '@/hooks/useVisibleQuery'
@@ -66,40 +68,44 @@ export function SettlementConfirmDialog({ open, onClose, record }: Props) {
       }
     >
       <div className="flex h-full flex-col gap-3">
-
-        {isError && <div role="alert" className="flex items-center justify-between gap-3 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-sm text-destructive-ink">
-          <span>结算明细加载失败：{error instanceof Error ? error.message : '请检查网络后重试'}</span>
-          <Button variant="outline" size="sm" onClick={() => void refetch()}>重试</Button>
-        </div>}
-        <div className="min-h-0 flex-1 overflow-y-auto rounded-md border">
-          <ReportTable className="w-full text-sm">
-            <thead className="text-xs text-muted-foreground">
-              <tr><th className="px-2 py-1.5 text-left">收货单</th><th className="px-2 py-1.5 text-left">商品</th><th className="px-2 py-1.5 text-right">上架量</th><th className="px-2 py-1.5 text-right">采购单价</th><th className="px-2 py-1.5 text-right">金额</th></tr>
-            </thead>
-            <tbody>
-              {settlement?.lines.map((l, i) => (
-                <tr key={i} className="border-t">
-                  <td className="px-2 py-1.5 text-doc-code">{l.taskNo}</td>
-                  <td className="px-2 py-1.5">{l.productName}{l.articleNumber ? <span className="text-xs text-muted-foreground"> · {l.articleNumber}</span> : null}</td>
-                  <td className="px-2 py-1.5 text-right tabular-nums">{l.putawayQty}</td>
-                  <td className="px-2 py-1.5 text-right tabular-nums">{money(l.unitPrice)}</td>
-                  <td className="px-2 py-1.5 text-right tabular-nums">{money(l.amount)}</td>
-                </tr>
-              ))}
-              {settlement?.returns.map((r, i) => (
-                <tr key={`ret-${i}`} className="border-t text-destructive-ink">
-                  <td className="px-2 py-1.5 text-doc-code">{r.returnNo}</td>
-                  <td className="px-2 py-1.5">采购退货冲减</td>
-                  <td className="px-2 py-1.5" colSpan={2}></td>
-                  <td className="px-2 py-1.5 text-right tabular-nums">{money(r.amount)}</td>
-                </tr>
-              ))}
-              {!settlement?.lines.length && !settlement?.returns.length && (
-                <tr><td colSpan={5} className="px-2 py-4 text-center text-muted-foreground">加载中…</td></tr>
-              )}
-            </tbody>
-          </ReportTable>
-        </div>
+        {isError ? (
+          <QueryErrorState compact title="结算明细加载失败" error={error} onRetry={() => void refetch()} />
+        ) : (
+          <div className="min-h-0 flex-1 overflow-y-auto rounded-md border">
+            <ReportTable className="w-full text-sm">
+              <thead className="text-xs text-muted-foreground">
+                <tr><th className="px-2 py-1.5 text-left">收货单</th><th className="px-2 py-1.5 text-left">商品</th><th className="px-2 py-1.5 text-right">上架量</th><th className="px-2 py-1.5 text-right">采购单价</th><th className="px-2 py-1.5 text-right">金额</th></tr>
+              </thead>
+              <tbody>
+                {isPending ? (
+                  <tr><td colSpan={5} className="px-2 py-8 text-center text-muted-foreground">加载中…</td></tr>
+                ) : !settlement?.lines.length && !settlement?.returns.length ? (
+                  <tr><td colSpan={5} className="p-0"><EmptyState compact title="暂无结算明细" /></td></tr>
+                ) : (
+                  <>
+                    {settlement.lines.map((l, i) => (
+                      <tr key={i} className="border-t">
+                        <td className="px-2 py-1.5 text-doc-code">{l.taskNo}</td>
+                        <td className="px-2 py-1.5">{l.productName}{l.articleNumber ? <span className="text-xs text-muted-foreground"> · {l.articleNumber}</span> : null}</td>
+                        <td className="px-2 py-1.5 text-right tabular-nums">{l.putawayQty}</td>
+                        <td className="px-2 py-1.5 text-right tabular-nums">{money(l.unitPrice)}</td>
+                        <td className="px-2 py-1.5 text-right tabular-nums">{money(l.amount)}</td>
+                      </tr>
+                    ))}
+                    {settlement.returns.map((r, i) => (
+                      <tr key={`ret-${i}`} className="border-t text-destructive-ink">
+                        <td className="px-2 py-1.5 text-doc-code">{r.returnNo}</td>
+                        <td className="px-2 py-1.5">采购退货冲减</td>
+                        <td className="px-2 py-1.5" colSpan={2}></td>
+                        <td className="px-2 py-1.5 text-right tabular-nums">{money(r.amount)}</td>
+                      </tr>
+                    ))}
+                  </>
+                )}
+              </tbody>
+            </ReportTable>
+          </div>
+        )}
         <p className="text-right text-sm">应付合计：<span className="font-bold tabular-nums">{money(record?.totalAmount)}</span></p>
       </div>
     </AppDialog>

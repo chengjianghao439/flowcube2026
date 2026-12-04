@@ -54,8 +54,15 @@ export default function PdaConnectionGate({ children }: { children: React.ReactN
 
   if (phase === 'checking' && !onLoginConfig) {
     return (
-      <div className="flex h-[100dvh] flex-col items-center justify-center gap-3 bg-background px-6 text-center">
-        <svg className="h-8 w-8 motion-safe:animate-spin text-muted-foreground" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+      <div
+        role="status"
+        className="flex h-[100dvh] flex-col items-center justify-center gap-3 bg-background px-6 text-center"
+        style={{
+          paddingTop: 'max(1.5rem, var(--pda-padding-top, 0px))',
+          paddingBottom: 'max(1.5rem, var(--pda-padding-bottom, 0px))',
+        }}
+      >
+        <svg aria-hidden="true" className="h-8 w-8 motion-safe:animate-spin text-muted-foreground" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
           <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
           <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
         </svg>
@@ -68,9 +75,16 @@ export default function PdaConnectionGate({ children }: { children: React.ReactN
     const hasCustomOrigin = typeof localStorage !== 'undefined' && Boolean(localStorage.getItem(API_BASE_STORAGE_KEY))
     const currentOrigin = getResolvedPdaApiOrigin()
     return (
-      <div className="flex h-[100dvh] flex-col items-center justify-center gap-4 bg-background px-6 text-center">
+      <div
+        role="alert"
+        className="flex h-[100dvh] flex-col items-center justify-center gap-4 bg-background px-6 text-center"
+        style={{
+          paddingTop: 'max(1.5rem, var(--pda-padding-top, 0px))',
+          paddingBottom: 'max(1.5rem, var(--pda-padding-bottom, 0px))',
+        }}
+      >
         <p className="text-base font-medium text-destructive-ink">无法连接服务器</p>
-        <p className="text-xs text-muted-foreground max-w-sm">
+        <p className="text-xs text-muted-foreground max-w-sm [overflow-wrap:anywhere]">
           请确认 PDA 与服务器网络互通、服务器已启动。
           {currentOrigin ? `当前地址：${currentOrigin}` : '未配置有效服务器地址。'}
         </p>

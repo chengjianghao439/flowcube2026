@@ -4,6 +4,7 @@ import { useNavigate } from 'react-router-dom'
 import { getHandlingSourcesApi } from '@/api/disposal-handling'
 import { collectAllRecords } from '@/api/allRecords'
 import DataTable from '@/components/shared/DataTable'
+import { EmptyState } from '@/components/shared/EmptyState'
 import ListSummary from '@/components/shared/ListSummary'
 import { useActiveWorkspaceTab } from '@/hooks/useActiveWorkspaceTab'
 import { useDisposalHandlingOperation } from '@/hooks/useDisposalHandlingOperation'
@@ -36,21 +37,21 @@ function ReleaseDialog({ source, link, open, available, onClose }: { source: Han
     if (result && write.canApply(result)) onClose()
   }
   return (
-    <Dialog open={open && active && handlingOwnerCurrent(owner) && mayHandle(P.INVENTORY_DISPOSAL_VIEW)} onOpenChange={v => { if (!v && own()) onClose() }}>
+    <Dialog open={open && active && handlingOwnerCurrent(owner) && mayHandle(P.INVENTORY_DISPOSAL_VIEW)} onOpenChange={v => { if (!v && own() && !write.busy) onClose() }}>
       <DialogContent className="fc-form-dialog sm:max-w-lg">
         <DialogHeader description="只解除已终结目标的未执行量。服务器核对全历史出库和实物归还，不会取消目标或修改库存。">
           <DialogTitle>核对并解除</DialogTitle>
         </DialogHeader>
         <div className="fc-form-dialog-body space-y-3">
           <label className="block space-y-1.5 text-sm font-medium">
-            <span>核对说明</span>
+            <span>解除说明</span>
             <Input aria-label="解除说明" maxLength={500} value={reason} disabled={!current() || write.blocked} onChange={e => { if (current() && !write.blocked) setReason(e.target.value) }} />
           </label>
           <HandlingOperationPanel write={write} />
         </div>
         <DialogFooter>
-          <Button variant="outline" onClick={() => { if (own()) onClose() }}>关闭并保留说明</Button>
-          <Button disabled={!current() || write.blocked || !reason.trim() || link.state !== 'ACTIVE'} onClick={() => void release()}>确认核对解除</Button>
+          <Button variant="outline" disabled={write.busy} onClick={() => { if (own() && !write.busy) onClose() }}>关闭并保留说明</Button>
+          <Button loading={write.busy} disabled={!current() || write.blocked || !reason.trim() || link.state !== 'ACTIVE'} onClick={() => void release()}>{write.busy ? '核对中…' : '确认核对解除'}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -82,7 +83,7 @@ export function HandlingSourcesPanel() {
       </div>
     ) },
     { key: 'budget', title: '处理进度', width: 260, render: (_, source) => (
-      <div className="space-y-1">
+      <div className="space-y-1 tabular-nums">
         <p>{source.budget.progress} · 可关联 {qty(source.budget.availableQuantity)} {source.unit}</p>
         <p className="text-xs text-muted-foreground">
           意图 {qty(source.budget.intentionQuantity)} · 关联 {qty(source.budget.allocatedQuantity)} ·
@@ -97,7 +98,7 @@ export function HandlingSourcesPanel() {
             {link.target && <Button variant="link" size="sm" className="h-auto p-0" onClick={() => {
               if (sourceCurrent(source) && mayHandle(link.target!.type === 'sale_order' ? P.SALE_ORDER_VIEW : link.target!.type === 'purchase_return' ? P.RETURN_ORDER_VIEW : P.INVENTORY_DISPOSAL_VIEW)) openHandlingTab(link.target!.path, navigate)
             }}>{link.target.orderNo}</Button>}
-            <span className="text-xs text-muted-foreground">{link.state === 'TERMINATED' ? '已核对终结' : '已关联'} · 已执行 {link.executedQuantity == null ? '待核对' : qty(link.executedQuantity)} · 已解除 {qty(link.releasedQuantity)}</span>
+            <span className="text-xs text-muted-foreground tabular-nums">{link.state === 'TERMINATED' ? '已核对终结' : '已关联'} · 已执行 {link.executedQuantity == null ? '待核对' : qty(link.executedQuantity)} · 已解除 {qty(link.releasedQuantity)}</span>
             <Button size="sm" variant="outline" disabled={link.state !== 'ACTIVE' || !link.returnClosed || !mayHandle(source.originKind === 'legacy' ? P.INVENTORY_DISPOSAL_APPROVE : P.INVENTORY_DISPOSAL_CREATE)} onClick={() => {
               if (!sourceCurrent(source) || link.state !== 'ACTIVE') return
               const key = JSON.stringify([source.id, link.linkId, owner])
@@ -113,13 +114,13 @@ export function HandlingSourcesPanel() {
       <Button size="sm" variant="outline" disabled={source.budget.availableQuantity <= 0 || !mayHandle(source.handlingType === 1 ? P.SALE_ORDER_CREATE : source.handlingType === 2 ? P.RETURN_ORDER_CREATE : P.INVENTORY_DISPOSAL_CREATE)} onClick={() => target(source)}>创建正常目标</Button>
     ) },
   ]
-  return <section className="space-y-3"><div className="space-y-3 border rounded p-4"><h2 className="font-semibold">处理来源</h2><p className="text-sm text-muted-foreground">意图量、关联量、实际执行量和已解除量来自服务器；意图不承诺库存。金额与执行仍走原业务。</p>
+  return <section className="space-y-3"><div className="space-y-3 rounded-lg border bg-card p-4"><h2 className="font-semibold">处理来源</h2><p className="text-sm text-muted-foreground">意图量、关联量、实际执行量和已解除量来自服务器；意图不承诺库存。金额与执行仍走原业务。</p>
     {data.isError && <QueryErrorState error={data.error} title="来源读取失败" onRetry={() => { if (current() && !data.isFetching) void data.refetch() }} />}
     {current() && data.isFetching && <p role="status" className="text-sm text-muted-foreground">正在加载处理来源…</p>}
     {readable && rows.length > 0 && <DataTable columns={columns} data={rows} virtualized preserveFocus retainFocusedRow={selected !== null} />}
-    {readable && total === 0 && <p>暂无处理来源</p>}
+    {readable && total === 0 && <EmptyState variant="no-data" title="暂无处理来源" description="" compact />}
     </div>
-    {readable && (data.data.truncated ? <p role="status" className="text-sm text-muted-foreground">已读取 {rows.length.toLocaleString()} 条，匹配 {total.toLocaleString()} 条；来源未全部读取，请处理现有来源后重新读取。</p> : <ListSummary total={total} />)}
+    {readable && (data.data.truncated ? <p role="status" className="text-sm text-muted-foreground tabular-nums">已读取 {rows.length.toLocaleString()} 条，匹配 {total.toLocaleString()} 条；来源未全部读取，请处理现有来源后重新读取。</p> : <ListSummary total={total} />)}
     {Object.entries(dialogs).map(([key, draft]) => <ReleaseDialog key={key} source={draft.source} link={draft.link} open={selected === key && handlingOwnerCurrent(draft.owner)} available={rows.some(source => source.id === draft.source.id && source.revision === draft.source.revision && source.links.some(link => link.linkId === draft.link.linkId && link.state === 'ACTIVE' && link.returnClosed))} onClose={() => setSelected(null)} />)}
   </section>
 }

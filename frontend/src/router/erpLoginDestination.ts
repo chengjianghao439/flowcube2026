@@ -7,12 +7,16 @@ const ASSISTANT = '/assistant'
 const DASHBOARD = '/dashboard'
 export const ERP_NO_ACCESS_PATH = '/no-access'
 
-// 小满优先，无小满权限时回退仪表盘，其余沿现有注册顺序；对外查询放在ERP业务页面之后。
+// 小满优先，无小满权限时回退仪表盘，其余沿现有注册顺序（跳过无业务权限门槛的通用偏好页如 /settings）；对外查询放在ERP业务页面之后。
 const defaultPaths = [
   ASSISTANT,
   DASHBOARD,
-  ...routeRegistry.filter(route => !route.path.startsWith('/portal/') && route.path !== ASSISTANT && route.path !== DASHBOARD).map(route => route.path),
-  ...routeRegistry.filter(route => route.path.startsWith('/portal/')).map(route => route.path),
+  ...routeRegistry
+    .filter(route => route.permission !== undefined && !route.path.startsWith('/portal/') && route.path !== ASSISTANT && route.path !== DASHBOARD)
+    .map(route => route.path),
+  ...routeRegistry
+    .filter(route => route.permission !== undefined && route.path.startsWith('/portal/'))
+    .map(route => route.path),
 ]
 
 /** 登录来源也必须经过当前账号的路由权限，不能先跳入无权页面再由KeepAlive送到403。 */

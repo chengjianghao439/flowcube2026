@@ -29,6 +29,12 @@ const SPAN: Record<number, string> = {
   3: 'sm:col-span-2 lg:col-span-3',
   4: 'sm:col-span-2 lg:col-span-4',
 }
+const WIDTH_LABEL: Record<number, string> = {
+  1: '1/4',
+  2: '1/2',
+  3: '3/4',
+  4: '整行',
+}
 
 // 列表按内容决定高度并设置滚动上限；图表保持有界尺寸。
 function widgetHeight(id: string, editing = false) {
@@ -71,6 +77,7 @@ export default function DashboardPage() {
   const [libOpen, setLibOpen] = useState(false)
   const dragId = useRef<string | null>(null)
   const [dragging, setDragging] = useState<string | null>(null)
+  const [dragOverId, setDragOverId] = useState<string | null>(null)
   const editorGrid = useRef<HTMLDivElement>(null)
   const movedFocus = useRef<{ id: string; direction: 'up' | 'down' } | null>(null)
   const [moveAnnouncement, setMoveAnnouncement] = useState('')
@@ -200,7 +207,7 @@ export default function DashboardPage() {
             <>
               <Button variant="outline" onClick={() => setLibOpen(v => !v)}>
                 组件库
-                {addable.length > 0 && <span className="ml-1 rounded-[6px] bg-primary/10 px-1.5 text-xs text-primary">{addable.length}</span>}
+                {addable.length > 0 && <span className="ml-1 rounded-[6px] bg-accent px-1.5 text-xs text-accent-foreground tabular-nums">{addable.length}</span>}
               </Button>
               <Button variant="outline" onClick={resetDefault}>
                 载入推荐
@@ -266,10 +273,10 @@ export default function DashboardPage() {
       {isLoading && layoutMode === 'view' ? (
         <div className="space-y-8">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
-            {Array.from({ length: 4 }).map((_, i) => <div key={i} className="card-base h-36 animate-pulse bg-muted/40" />)}
+            {Array.from({ length: 4 }).map((_, i) => <div key={i} className="card-base h-36 motion-safe:animate-pulse bg-muted/40" />)}
           </div>
           <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
-            {Array.from({ length: 4 }).map((_, i) => <div key={i} className="card-base h-[340px] animate-pulse bg-muted/40" />)}
+            {Array.from({ length: 4 }).map((_, i) => <div key={i} className="card-base h-[340px] motion-safe:animate-pulse bg-muted/40" />)}
           </div>
         </div>
       ) : visible.length === 0 ? (
@@ -285,18 +292,24 @@ export default function DashboardPage() {
           {visible.map((w, index) => {
             const def = WIDGET_MAP[w.id]
             const Body = def.Component
+            const isDropTarget = dragOverId === w.id && dragging !== w.id
             return (
               <div
                 key={w.id}
                 data-widget-id={w.id}
                 data-widget-sizing={def.category === 'list' ? 'content' : undefined}
                 style={{ height: widgetHeight(w.id, true) }}
-                className={cn(SPAN[w.w] ?? SPAN[2], 'desktop-widget-editor relative flex min-w-0 flex-col', dragging === w.id && 'opacity-40')}
+                className={cn(
+                  SPAN[w.w] ?? SPAN[2],
+                  'desktop-widget-editor relative flex min-w-0 flex-col rounded-lg transition-shadow',
+                  dragging === w.id && 'opacity-40',
+                  isDropTarget && 'ring-2 ring-primary ring-offset-2',
+                )}
                 draggable
                 onDragStart={() => { dragId.current = w.id; setDragging(w.id) }}
-                onDragEnter={() => { if (dragId.current) reorder(dragId.current, w.id) }}
+                onDragEnter={() => { if (dragId.current) { setDragOverId(w.id); reorder(dragId.current, w.id) } }}
                 onDragOver={e => e.preventDefault()}
-                onDragEnd={() => { dragId.current = null; setDragging(null) }}
+                onDragEnd={() => { dragId.current = null; setDragging(null); setDragOverId(null) }}
               >
                 <div className="pointer-events-none absolute inset-0 z-10 rounded-lg border-2 border-dashed border-primary/40" />
                 <div className="desktop-widget-controls relative z-20 flex shrink-0 items-center gap-0.5 px-2 py-1">
@@ -309,7 +322,9 @@ export default function DashboardPage() {
                     className="h-7 w-7 rounded-md text-muted-foreground disabled:opacity-30" />
                   <IconButton label={`减小${def.title}宽度`} icon={Minus} onClick={() => resize(w.id, -1)} disabled={w.w <= 1}
                     className="h-7 w-7 rounded-md text-muted-foreground disabled:opacity-30" />
-                  <span className="w-4 text-center text-xs tabular-nums text-muted-foreground">{w.w}</span>
+                  <span className="min-w-8 text-center text-xs font-medium tabular-nums text-muted-foreground" title={`当前占 ${w.w}/4 栏`}>
+                    {WIDTH_LABEL[w.w] ?? `${w.w}/4`}
+                  </span>
                   <IconButton label={`增大${def.title}宽度`} icon={Plus} onClick={() => resize(w.id, 1)} disabled={w.w >= 4}
                     className="h-7 w-7 rounded-md text-muted-foreground disabled:opacity-30" />
                   <IconButton label={`隐藏${def.title}`} icon={X} onClick={() => hide(w.id)}

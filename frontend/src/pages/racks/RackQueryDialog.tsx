@@ -54,9 +54,12 @@ export default function RackQueryDialog({ open, initial, onClose, onApply }: Pro
           />
         </label>
 
-        <label className="flex flex-col gap-1 col-span-2">
-          <span className="text-xs font-medium text-muted-foreground">仓库</span>
+        <div className="col-span-2 flex flex-col gap-1">
+          <label htmlFor="rack-query-warehouse" className="text-xs font-medium text-muted-foreground">所属仓库</label>
           <WarehouseSelect
+            id="rack-query-warehouse"
+            aria-label="所属仓库"
+            showReadStatus
             value={draft.warehouseId}
             onChange={(id, name) => setDraft(d => ({ ...d, warehouseId: id, warehouseName: name }))}
             allowClear
@@ -64,7 +67,7 @@ export default function RackQueryDialog({ open, initial, onClose, onApply }: Pro
             placeholder="全部仓库"
             className="h-9"
           />
-        </label>
+        </div>
 
         <label className="flex flex-col gap-1 col-span-2">
           <span className="text-xs font-medium text-muted-foreground">区域</span>

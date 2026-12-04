@@ -98,7 +98,7 @@ export default function KpiPage() {
     { key: 'grossProfit', title: '毛利', width: 120, align: 'right', render: v => <span className={`tabular-nums ${Number(v) < 0 ? 'text-destructive-ink' : 'text-success-ink'}`}>{money(Number(v))}</span> },
     { key: 'orderCount', title: '订单数', width: 100, align: 'right', render: v => <span className="tabular-nums">{Number(v).toLocaleString('zh-CN')}</span> },
     { key: 'avgOrderValue', title: '平均客单', width: 120, align: 'right', render: v => <span className="tabular-nums">{money(Number(v))}</span> },
-    { key: 'share', title: '销售净额占比', width: 140, render: (_, r) => <span className="tabular-nums text-muted-foreground">{(totalGmv > 0 ? (r.gmv / totalGmv) * 100 : 0).toFixed(1)}%</span> },
+    { key: 'share', title: '销售净额占比', width: 140, align: 'right', render: (_, r) => <span className="tabular-nums text-muted-foreground">{(totalGmv > 0 ? (r.gmv / totalGmv) * 100 : 0).toFixed(1)}%</span> },
   ]
 
   return (
@@ -108,7 +108,7 @@ export default function KpiPage() {
         description={<>销售按已出库订单的业务日期统计，净额扣除整单折扣；回款按到账日期统计。受限仓库账号仅统计可归属且有权查看的销售单回款。分仓以订单头仓库归属，环比遇负值上期按其绝对值计算。{costBasisNote}</>}
         actions={
           <div className="flex flex-wrap items-center gap-2">
-            <span className="desktop-page-meta">与 {data?.prevPeriod ? '上期(' + data.prevPeriod + ')' : '上期'} 环比</span>
+            <span className="desktop-page-meta tabular-nums">与 {data?.prevPeriod ? '上期(' + data.prevPeriod + ')' : '上期'} 环比</span>
             <Select value={period} onValueChange={setPeriod}>
               <SelectTrigger aria-label="统计月份" className="h-9 w-36">
                 <SelectValue placeholder="选择月份" />
@@ -135,7 +135,7 @@ export default function KpiPage() {
         </div>
       )}
 
-      {isLoading && <div className="flex h-32 items-center justify-center"><div className="h-8 w-8 animate-spin rounded-full border-2 border-primary border-t-transparent" /></div>}
+      {isLoading && <div role="status" aria-label="加载中" className="flex h-32 items-center justify-center"><div className="h-8 w-8 motion-safe:animate-spin rounded-full border-2 border-primary border-t-transparent" /></div>}
 
       {!!data && (
         <>
@@ -172,6 +172,7 @@ export default function KpiPage() {
             <DataTable
               columns={warehouseColumns}
               data={data?.byWarehouse ?? []}
+              isFetching={isFetching}
               rowKey="warehouseId"
               emptyText="暂无分仓数据"
             />

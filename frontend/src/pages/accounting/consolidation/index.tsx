@@ -1,6 +1,7 @@
 import { useDirtyGuardStore } from '@/store/dirtyGuardStore'
 import { money } from '@/lib/format'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
+import { PeriodPicker } from '@/components/shared/PeriodPicker'
 import { FilterCard } from '@/components/shared/FilterCard'
 import { ReportTable } from '@/components/shared/ReportTable'
 import { ReportPanel } from '@/components/shared/ReportPanel'
@@ -130,15 +131,16 @@ export default function ConsolidationPage() {
       {/* 账套列表 */}
       {companiesQuery.isError && !companiesQuery.isFetching
         ? <div role="alert" className="card-base"><QueryErrorState error={companiesQuery.error} onRetry={() => void companiesQuery.refetch()} title="账套列表加载失败" /></div>
-        : <DataTable fluid virtualized scrollLabel="账套表格" columnStorageKey="acct-consolidation-companies" columns={companyColumns} data={companyList} rowKey="id" loading={companiesQuery.isLoading || companiesQuery.isFetching} emptyText="暂无账套" />}
+        : <DataTable fluid virtualized scrollLabel="账套表格" columnStorageKey="acct-consolidation-companies" columns={companyColumns} data={companyList} rowKey="id" loading={companiesQuery.isLoading} isFetching={companiesQuery.isFetching} emptyText="暂无账套" />}
 
       {companiesQuery.isSuccess && !companiesQuery.isFetching && <ListSummary total={companiesQuery.data.pagination?.total ?? companyList.length} unit="个" />}
 
       {/* 合并报表 */}
       <FilterCard>
-        <label className="flex items-center gap-2 text-sm font-medium">合并期间
-          <Input aria-label="合并期间" value={period} onChange={e => setPeriod(e.target.value.replace(/\D/g, '').slice(0, 6))} placeholder="YYYYMM" className="h-9 w-32 text-center" />
-        </label>
+        <div className="flex items-center gap-2 text-sm font-medium">
+          <span>合并期间</span>
+          <PeriodPicker aria-label="合并期间" value={period} onChange={setPeriod} />
+        </div>
         <div className="text-sm text-muted-foreground">
           {group ? `合并根：${group.name}` : '选择集团账套后可查看合并报表'}
         </div>
@@ -156,9 +158,9 @@ export default function ConsolidationPage() {
                   <LedgerTable title="负债" rows={bs.liabilities ?? []} total={bs.liabTotal ?? 0} />
                   <LedgerTable title="权益" rows={bs.equity ?? []} total={bs.equityTotal ?? 0} />
                   <div className="rounded-lg border border-border bg-muted/30 px-4 py-2 text-sm">
-                    资产合计 <span className="font-semibold">{money(bs.assetTotal ?? 0)}</span>
+                    资产合计 <span className="font-semibold tabular-nums">{money(bs.assetTotal ?? 0)}</span>
                     <span className="mx-2 text-muted-foreground">=</span>
-                    负债+权益 <span className="font-semibold">{money(bs.liabEquityTotal ?? 0)}</span>
+                    负债+权益 <span className="font-semibold tabular-nums">{money(bs.liabEquityTotal ?? 0)}</span>
                     <SoftStatusLabel label={bs.balanced ? '平衡' : '不平！'} tone={bs.balanced ? 'success' : 'danger'} />
                   </div>
                 </>}
@@ -172,7 +174,7 @@ export default function ConsolidationPage() {
                   <LedgerTable title="收入" rows={inc.revenue ?? []} total={inc.revenueTotal ?? 0} />
                   <LedgerTable title="费用/成本" rows={inc.expenses ?? []} total={inc.expenseTotal ?? 0} />
                   <div className="rounded-lg border border-border bg-muted/30 px-4 py-2 text-sm">
-                    净利润 <span className="font-semibold">{money(inc.netProfit ?? 0)}</span>
+                    净利润 <span className="font-semibold tabular-nums">{money(inc.netProfit ?? 0)}</span>
                     <span className="ml-2 text-xs text-muted-foreground">（{inc.companies.map(c => c.name).join(' + ')}）</span>
                   </div>
                 </>}
@@ -183,7 +185,7 @@ export default function ConsolidationPage() {
       <Dialog open={createOpen} onOpenChange={open => { if (!createInFlight.current) setCreateOpen(open) }}>
         <DialogContent className="fc-form-dialog sm:max-w-xl">
           <DialogHeader description={<>{<>填写账套编码和名称，创建期间请等待操作完成。</>} {<>新账套会自动复制主账套的预置会计科目；后续可在会计科目页维护其独立科目。</>}</>}><DialogTitle>新建账套</DialogTitle></DialogHeader>
-          <div className="fc-form-dialog-body grid grid-cols-2 gap-4">
+          <div className="fc-form-dialog-body grid grid-cols-1 sm:grid-cols-2 gap-4">
             <label className="space-y-2 text-sm">
               <span className="block">账套编码 <span aria-hidden="true" className="text-destructive-ink">*</span></span>
               <Input required disabled={createMutation.isPending} placeholder="如 SUB5" value={newCode} onChange={e => setNewCode(e.target.value)} />

@@ -65,6 +65,8 @@ test('计提本月折旧提交北京时间的月份', async () => {
     await act(async () => root.render(<QueryClientProvider client={qc}><FixedAssetsPage /></QueryClientProvider>))
     const button = [...host.querySelectorAll('button')].find(b => b.textContent === '计提本月折旧')!
     await act(async () => button.click())
+    const confirmDialog = within(within(document.body).getByRole('dialog', { name: '确认计提本月折旧' }))
+    await act(async () => confirmDialog.getByRole('button', { name: '确认计提' }).click())
     expect(api.run.mock.calls[0]?.[0]).toBe('202611')
   } finally {
     await act(async () => root.unmount())

@@ -37,7 +37,7 @@ export default function PdaEmptyState({
     >
       {/* 图标 */}
       {icon && (
-        <div className="mb-4 flex select-none items-center justify-center text-5xl text-muted-foreground">
+        <div aria-hidden="true" className="mb-4 flex select-none items-center justify-center text-5xl text-muted-foreground">
           {icon}
         </div>
       )}
@@ -52,7 +52,9 @@ export default function PdaEmptyState({
 
       {/* 操作按钮 */}
       {actionText && onAction && (
-        <Button size="lg"
+        <Button
+          type="button"
+          size="lg"
           variant="outline"
           className="px-3 mt-6 min-h-11 w-full max-w-[200px]"
           onClick={onAction}
@@ -97,8 +99,9 @@ interface PdaLoadingProps {
 
 export function PdaLoading({ size = 28, className = '' }: PdaLoadingProps) {
   return (
-    <div className={`flex items-center justify-center ${className}`}>
+    <div role="status" aria-label="正在加载" className={`flex items-center justify-center ${className}`}>
       <div
+        aria-hidden="true"
         className="motion-safe:animate-spin rounded-full border-2 border-primary border-t-transparent"
         style={{ width: size, height: size }}
       />

@@ -17,7 +17,7 @@ export default function CloseReceivingDialog({ taskId, onClose, onDone }: { task
     if (result && currentTarget.current === result.taskId) { onClose(); onDone?.(result) }
   }
   return <>
-    {action.pendingRecord && <div role="status" className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 space-y-2 text-sm">
+    {action.pendingRecord && <div role="status" className="rounded-lg border border-warning/30 bg-warning/10 px-4 py-3 space-y-2 text-sm text-warning-ink">
       <p>收货单 #{action.pendingRecord.taskId} 结束收货结果未确认。原提交保留，查询前请勿换单重新操作。</p>
       <div className="flex gap-2">
         <Button variant="outline" disabled={action.isPending} onClick={() => { void resolve(action.check) }}>查询原提交结果</Button>

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -145,7 +145,7 @@ function AllocationLines({ items }: { items?: AllocationItem[] }) {
           {a.recordId ? `账款 #${a.recordId}` : `对账单 #${a.statementId}`} · {money(a.amount)}
         </span>
       ))}
-      {items.length > 1 && <span className="text-xs text-muted-foreground">共 {items.length} 笔，合计 {amount(total)}</span>}
+      {items.length > 1 && <span className="text-xs text-muted-foreground tabular-nums">共 {items.length} 笔，合计 {amount(total)}</span>}
     </div>
   )
 }
@@ -174,14 +174,14 @@ function refundBusinessSnapshot(snap: Snapshot): RefundBusinessSnapshot | null {
 }
 function RefundBusinessFields({ snap }: { snap: Snapshot }) {
   const business = refundBusinessSnapshot(snap)
-  if (!business) return <p role="alert" className="col-span-2 text-warning-ink">原退款依据不可核对：原付款分配或原单信息缺失、损坏或不一致，请核对原始业务单据，不按当前主档补齐。</p>
+  if (!business) return <p role="alert" className="sm:col-span-2 text-warning-ink">原退款依据不可核对：原付款分配或原单信息缺失、损坏或不一致，请核对原始业务单据，不按当前主档补齐。</p>
   return <>
     <Field label="原采购单号" value={business.po.orderNo} mono />
     <Field label="原采购退货单号" value={business.pr.returnNo} mono />
-    <Field label="准确供应商身份" value={`#${business.po.supplierId}`} />
-    <Field label="准确仓库身份" value={`#${business.po.warehouseId}`} />
-    <div className="col-span-2 space-y-1"><span className="text-xs text-muted-foreground">本次原付款分配</span>{business.allocations.map(a => <p key={a.entryId}>原付款分配 {a.entryId} · 退款 {a.amount}</p>)}</div>
-    <div className="col-span-2 space-y-1"><span className="text-xs text-muted-foreground">原采购退货成交行</span>{business.pr.items.map(i => <p key={i.id}>原退货行 {i.id} · {i.quantity} {i.unit} · 原成交单价 {i.unitPrice}</p>)}</div>
+    <Field label="准确供应商身份" value={`#${business.po.supplierId}`} tabular />
+    <Field label="准确仓库身份" value={`#${business.po.warehouseId}`} tabular />
+    <div className="sm:col-span-2 space-y-1"><span className="text-xs text-muted-foreground">本次原付款分配</span>{business.allocations.map(a => <p key={a.entryId} className="tabular-nums">原付款分配 {a.entryId} · 退款 {a.amount}</p>)}</div>
+    <div className="sm:col-span-2 space-y-1"><span className="text-xs text-muted-foreground">原采购退货成交行</span>{business.pr.items.map(i => <p key={i.id} className="tabular-nums">原退货行 {i.id} · {i.quantity} {i.unit} · 原成交单价 {i.unitPrice}</p>)}</div>
   </>
 }
 
@@ -201,36 +201,36 @@ function SnapshotFields({ raw, accountName, warehouseName }: {
   }
   const b = snap.body ?? {}
   return (
-    <div className="grid grid-cols-2 gap-x-4 gap-y-2 text-sm">
+    <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2 text-sm">
       {snap.kind === 'payment' && (
         <>
           <Field label="付款账户" value={accountName(b.accountId)} />
-          <Field label="付款金额" value={money(b.amount)} />
-          <Field label="付款日期" value={b.paymentDate ? formatDisplayDate(b.paymentDate) : dash} />
+          <Field label="付款金额" value={money(b.amount)} tabular />
+          <Field label="付款日期" value={b.paymentDate ? formatDisplayDate(b.paymentDate) : dash} tabular />
           <Field label="支付方式" value={b.method || dash} />
           <Field label="原账款" value={snap.recordId ? `#${snap.recordId}` : dash} mono />
-          <div className="col-span-2"><Field label="备注" value={b.remark || dash} /></div>
+          <div className="sm:col-span-2"><Field label="备注" value={b.remark || dash} /></div>
         </>
       )}
       {snap.kind === 'receipt' && (
         <>
           <Field label="方向" value={b.type === 1 ? '付款' : b.type === 2 ? '收款' : dash} />
           <Field label="往来单位" value={b.partyName || dash} />
-          <Field label="金额" value={money(b.amount)} />
-          <Field label="日期" value={b.paymentDate ? formatDisplayDate(b.paymentDate) : dash} />
+          <Field label="金额" value={money(b.amount)} tabular />
+          <Field label="日期" value={b.paymentDate ? formatDisplayDate(b.paymentDate) : dash} tabular />
           <Field label="支付方式" value={b.method || dash} />
           <Field label={b.type === 1 ? '付款账户' : '收款账户'} value={accountName(b.accountId)} />
-          <div className="col-span-2">
+          <div className="sm:col-span-2">
             <span className="text-xs text-muted-foreground">核销明细</span>
             <AllocationLines items={b.allocations} />
           </div>
-          <div className="col-span-2"><Field label="备注" value={b.remark || dash} /></div>
+          <div className="sm:col-span-2"><Field label="备注" value={b.remark || dash} /></div>
         </>
       )}
       {snap.kind === 'receipt_settle' && (
         <>
           <Field label="收付款单" value={snap.receiptId ? `#${snap.receiptId}` : dash} mono />
-          <div className="col-span-2">
+          <div className="sm:col-span-2">
             <span className="text-xs text-muted-foreground">核销明细</span>
             <AllocationLines items={b.allocations} />
           </div>
@@ -238,9 +238,9 @@ function SnapshotFields({ raw, accountName, warehouseName }: {
       )}
       {snap.kind === 'supplier_refund' && (
         <>
-          <Field label="供应商退款单" value={snap.frozen?.refundNo || (snap.refundId ? `#${snap.refundId}` : dash)} />
-          <Field label="真实银行回款日" value={snap.frozen?.refundDate ? formatDisplayDate(snap.frozen.refundDate) : dash} />
-          <Field label="退款金额（四位）" value={snap.frozen?.amount || dash} />
+          <Field label="供应商退款单" value={snap.frozen?.refundNo || (snap.refundId ? `#${snap.refundId}` : dash)} mono />
+          <Field label="真实银行回款日" value={snap.frozen?.refundDate ? formatDisplayDate(snap.frozen.refundDate) : dash} tabular />
+          <Field label="退款金额（四位）" value={snap.frozen?.amount || dash} tabular />
           <Field label="收入账户" value={accountName(snap.frozen?.incomeAccountId)} />
           <Field label="原采购退货" value={snap.frozen?.purchaseReturnId ? `#${snap.frozen.purchaseReturnId}` : dash} mono />
           <Field label="原采购单" value={snap.frozen?.purchaseOrderId ? `#${snap.frozen.purchaseOrderId}` : dash} mono />
@@ -251,15 +251,15 @@ function SnapshotFields({ raw, accountName, warehouseName }: {
         <>
           <Field label="付款账户" value={accountName(b.accountId)} />
           <Field label="报销单" value={snap.claimId ? `#${snap.claimId}` : dash} mono />
-          <Field label="付款日期" value={b.happenedAt ? formatDisplayDate(b.happenedAt) : dash} />
-          <div className="col-span-2"><Field label="备注" value={b.remark || dash} /></div>
+          <Field label="付款日期" value={b.happenedAt ? formatDisplayDate(b.happenedAt) : dash} tabular />
+          <div className="sm:col-span-2"><Field label="备注" value={b.remark || dash} /></div>
         </>
       )}
       {snap.kind === 'refund' && (
         <>
           <Field label="退款账户" value={accountName(b.accountId)} />
-          <Field label="退款金额" value={money(b.amount)} />
-          <Field label="退款日期" value={b.refundDate ? formatDisplayDate(b.refundDate) : dash} />
+          <Field label="退款金额" value={money(b.amount)} tabular />
+          <Field label="退款日期" value={b.refundDate ? formatDisplayDate(b.refundDate) : dash} tabular />
           <Field label="客户" value={b.customerName || dash} />
           <Field label="原销售单" value={b.saleOrderNo || dash} mono />
           <Field label="退款单" value={snap.orderId ? `#${snap.orderId}` : dash} mono />
@@ -293,19 +293,21 @@ function RemarkDialog({
   onSubmit: (remark: string) => void
 }) {
   const [text, setText] = useState('')
+  const remarkId = useId()
   // 每次打开都清空：上一次的备注跟着弹窗留在输入框里，会被下一次误提交进审批留痕
   useEffect(() => { if (open) setText('') }, [open])
   const invalid = required && text.trim().length < 2
   return (
-    <Dialog open={open && visible} onOpenChange={v => { if (!v) onClose() }}>
+    <Dialog open={open && visible} onOpenChange={v => { if (!v && !loading) onClose() }}>
       <DialogContent className="fc-form-dialog sm:max-w-xl">
         <DialogHeader description={<>{description}</>}><DialogTitle>{title}</DialogTitle></DialogHeader>
         <div className="fc-form-dialog-body space-y-4">
           <div className="space-y-3 py-1">
 
             <div className="space-y-1.5">
-              <Label>{label}{required ? ' *' : '（选填）'}</Label>
+              <Label htmlFor={remarkId}>{label}{required ? ' *' : '（选填）'}</Label>
               <Input
+                id={remarkId}
                 value={text}
                 onChange={e => setText(e.target.value)}
                 placeholder={placeholder}
@@ -380,7 +382,13 @@ export default function BackfillsPage() {
 
   // 详情单独拉接口：requestSnapshot（审批要核对的原请求）只在详情里返回，列表没有
   const [detailRow, setDetailRow] = useState<BackfillTarget | null>(null)
-  const { data: rawDetail, isLoading: detailLoading } = useBackfillDetail(detailRow?.id ?? null, detailRow?.refundContext)
+  const {
+    data: rawDetail,
+    isLoading: detailLoading,
+    isError: detailError,
+    error: detailErr,
+    refetch: refetchDetail,
+  } = useBackfillDetail(detailRow?.id ?? null, detailRow?.refundContext)
   const detail = targetCurrent(detailRow) ? rawDetail : undefined
   const [approveTarget, setApproveTarget] = useState<BackfillTarget | null>(null)
   const [rejectTarget, setRejectTarget] = useState<BackfillTarget | null>(null)
@@ -420,7 +428,7 @@ export default function BackfillsPage() {
     { key: 'applicationNo', title: '申请单号', width: 160, render: (_v, r) => (
       <div className="flex flex-col">
         <span className="font-mono text-doc-code-muted">{r.applicationNo}</span>
-        <span className="text-xs text-muted-foreground">{formatDisplayDateTime(r.createdAt)}</span>
+        <span className="text-xs text-muted-foreground tabular-nums">{formatDisplayDateTime(r.createdAt)}</span>
       </div>
     ) },
     { key: 'bizTypeName', title: '业务类型', width: 110, render: (_v, r) => <SoftStatusLabel label={r.bizTypeName} tone="info" /> },
@@ -430,8 +438,8 @@ export default function BackfillsPage() {
     ) },
     { key: 'period', title: '业务期间', width: 130, render: (_v, r) => (
       <div className="flex flex-col">
-        <span className="font-mono">{r.period}</span>
-        <span className="text-xs text-muted-foreground">{formatDisplayDate(r.businessDate)}</span>
+        <span className="font-mono tabular-nums">{r.period}</span>
+        <span className="text-xs text-muted-foreground tabular-nums">{formatDisplayDate(r.businessDate)}</span>
       </div>
     ) },
     { key: 'reason', title: '申请原因', render: (_v, r) => (
@@ -451,7 +459,7 @@ export default function BackfillsPage() {
     { key: 'applicantName', title: '申请人', width: 100, render: (_v, r) => r.applicantName || '—' },
     { key: 'postingPeriod', title: '凭证落期', width: 110, render: (_v, r) => (
       r.postingPeriod
-        ? <span className="font-mono">{r.postingPeriod}</span>
+        ? <span className="font-mono tabular-nums">{r.postingPeriod}</span>
         : <span className="text-muted-foreground">—</span>
     ) },
     { key: 'actions', title: '操作', width: 144, render: (_v, r) => {
@@ -521,7 +529,7 @@ export default function BackfillsPage() {
         onApply={value => { setStatus(value.status); setBizType(value.bizType); setQueryOpen(false) }} />}
 
       {isError ? <QueryErrorState error={error} onRetry={() => { void refetch() }} /> : (
-        <DataTable fluid virtualized scrollLabel="跨期补录申请表格" preserveFocus retainFocusedRow={!!(detailRow || approveTarget || rejectTarget || cancelTarget || executeTarget || regenTarget)} columns={columns} data={list} loading={isLoading} emptyText="暂无补录申请" columnStorageKey="acct-backfills" />
+        <DataTable fluid virtualized scrollLabel="跨期补录申请表格" preserveFocus retainFocusedRow={!!(detailRow || approveTarget || rejectTarget || cancelTarget || executeTarget || regenTarget)} columns={columns} data={list} loading={isLoading} isFetching={isFetching} emptyText="暂无补录申请" columnStorageKey="acct-backfills" />
       )}
 
       {!isError && !isLoading && data && !data.truncated && <ListSummary total={total} />}
@@ -537,22 +545,27 @@ export default function BackfillsPage() {
           </DialogHeader>
           <div className="fc-form-dialog-body space-y-4">
             {detailLoading && !detail && (
-              <div className="py-6 text-center text-sm text-muted-foreground">加载详情…</div>
+              <div className="py-6 text-center text-sm text-muted-foreground" role="status">加载详情…</div>
+            )}
+            {detailError && !detail && targetCurrent(detailRow) && (
+              <div role="alert">
+                <QueryErrorState compact title="补录详情加载失败" error={detailErr} onRetry={() => void refetchDetail()} />
+              </div>
             )}
             {detail && (
               <div className="space-y-3">
-                <div className="grid grid-cols-2 gap-x-4 gap-y-2 text-sm">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2 text-sm">
                   <Field label="业务类型" value={detail.bizTypeName} />
                   <Field label="业务单号" value={detail.bizNo || '—'} mono />
-                  <Field label="补录金额" value={backfillMoney(detail)} />
-                  <Field label="业务期间" value={`${detail.period}（业务日期 ${formatDisplayDate(detail.businessDate)}）`} />
-                  <Field label="申请人" value={`${detail.applicantName || '—'}（${formatDisplayDateTime(detail.createdAt)}）`} />
-                  <Field label="凭证落期" value={detail.postingPeriod || '—'} mono />
-                  <div className="col-span-2"><Field label="申请原因" value={detail.reason} /></div>
-                  <Field label="审批人" value={detail.approverName ? `${detail.approverName}（${formatDisplayDateTime(detail.approvedAt)}）` : '—'} />
-                  <Field label="执行时间" value={detail.executedAt ? formatDisplayDateTime(detail.executedAt) : '—'} />
-                  {detail.approveRemark && <div className="col-span-2"><Field label="审批备注" value={detail.approveRemark} /></div>}
-                  {detail.voidReason && <div className="col-span-2"><Field label="作废/撤回原因" value={`${detail.voidReason}${detail.voidedByName ? `（${detail.voidedByName}）` : ''}`} /></div>}
+                  <Field label="补录金额" value={backfillMoney(detail)} tabular />
+                  <Field label="业务期间" value={`${detail.period}（业务日期 ${formatDisplayDate(detail.businessDate)}）`} tabular />
+                  <Field label="申请人" value={`${detail.applicantName || '—'}（${formatDisplayDateTime(detail.createdAt)}）`} tabular />
+                  <Field label="凭证落期" value={detail.postingPeriod || '—'} mono tabular />
+                  <div className="sm:col-span-2"><Field label="申请原因" value={detail.reason} /></div>
+                  <Field label="审批人" value={detail.approverName ? `${detail.approverName}（${formatDisplayDateTime(detail.approvedAt)}）` : '—'} tabular />
+                  <Field label="执行时间" value={detail.executedAt ? formatDisplayDateTime(detail.executedAt) : '—'} tabular />
+                  {detail.approveRemark && <div className="sm:col-span-2"><Field label="审批备注" value={detail.approveRemark} /></div>}
+                  {detail.voidReason && <div className="sm:col-span-2"><Field label="作废/撤回原因" value={`${detail.voidReason}${detail.voidedByName ? `（${detail.voidedByName}）` : ''}`} /></div>}
                 </div>
 
                 {/* 批准是按这份快照原样重放一次业务，所以审批人必须先看见钱怎么走 */}
@@ -564,7 +577,7 @@ export default function BackfillsPage() {
                 </div>
 
                 {detail.voucherPending && (
-                  <div className="rounded-md border border-destructive/30 bg-destructive/5 p-2 text-xs text-destructive-ink">
+                  <div role="alert" className="rounded-md border border-destructive/30 bg-destructive/5 p-2 text-xs text-destructive-ink">
                     这笔业务已经记账，但调整凭证没生成成功{detail.voucherGenerateError ? `：${detail.voucherGenerateError}` : ''}。
                     请关闭本窗口后在列表里点「重试生成凭证」——账上还差这一张。
                   </div>
@@ -575,7 +588,7 @@ export default function BackfillsPage() {
                   </div>
                 )}
                 {detail.pendingExecution && (
-                  <div className="rounded-md border border-warning/40 bg-warning/5 p-2 text-xs text-warning-ink">
+                  <div role="alert" className="rounded-md border border-warning/40 bg-warning/5 p-2 text-xs text-warning-ink">
                     这张单已批准，但业务没能执行成功（常见原因：业务单据已被改动或作废）。
                     可回列表重试记账；若业务本身已做不了，请作废它再按新情况重新申请。
                   </div>
@@ -691,11 +704,11 @@ export default function BackfillsPage() {
   )
 }
 
-function Field({ label, value, mono }: { label: string; value: string; mono?: boolean }) {
+function Field({ label, value, mono, tabular }: { label: string; value: string; mono?: boolean; tabular?: boolean }) {
   return (
     <div className="flex flex-col">
       <span className="text-xs text-muted-foreground">{label}</span>
-      <span className={`whitespace-normal [overflow-wrap:anywhere] ${mono ? 'font-mono' : ''}`}>{value}</span>
+      <span className={`whitespace-normal [overflow-wrap:anywhere] ${mono ? 'font-mono' : ''} ${tabular ? 'tabular-nums' : ''}`}>{value}</span>
     </div>
   )
 }

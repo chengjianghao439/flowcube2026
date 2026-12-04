@@ -46,8 +46,8 @@ export function ChartLegendContent({ payload, formatter }: DefaultLegendContentP
 }
 
 /** 独立于 SVG 的数值图例：长名称自然换行，不挤压环图绘图区。 */
-export function ChartValueLegend({ entries }: { entries: { key: string | number; label: string; value: ReactNode; color: string }[] }) {
-  return <ul className="fc-chart-value-legend" aria-label="账户余额明细">
+export function ChartValueLegend({ entries, ariaLabel = '图表数值明细' }: { entries: { key: string | number; label: string; value: ReactNode; color: string }[]; ariaLabel?: string }) {
+  return <ul className="fc-chart-value-legend" aria-label={ariaLabel}>
     {entries.map(entry => <li key={entry.key}>
       <span className="fc-chart-key" style={{ backgroundColor: entry.color }} aria-hidden />
       <span>{entry.label}</span>

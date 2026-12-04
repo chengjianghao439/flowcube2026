@@ -11,7 +11,7 @@ import { money } from '@/lib/format'
 import { ReportTable } from '@/components/shared/ReportTable'
 import { RecordIdentity } from '@/components/shared/RecordIdentity'
 import { SummaryStrip } from '@/components/shared/SummaryStrip'
-import { useState, useEffect, useRef } from 'react'
+import { useId, useState, useEffect, useRef } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import PageHeader from '@/components/shared/PageHeader'
 import DataTable from '@/components/shared/DataTable'
@@ -34,7 +34,6 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import type { StatusTone } from '@/lib/statusTone'
 import { toast } from '@/lib/toast'
-import { confirmAction } from '@/lib/confirm'
 import { downloadExport } from '@/lib/exportDownload'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
@@ -69,6 +68,7 @@ const EXPENSE_STATUS_FILTERS = [{ value: '', label: '全部报销单' }, ...STAT
 function ExpensesQueryDialog({ open, initial, onClose, onApply }: {
   open: boolean; initial: ExpQuery; onClose: () => void; onApply: (q: ExpQuery) => void
 }) {
+  const queryId = useId()
   const [v, setV] = useState<ExpQuery>(initial)
   useEffect(() => { if (open) setV(initial) }, [open, initial])
   const set = (patch: Partial<ExpQuery>) => setV(p => ({ ...p, ...patch }))
@@ -89,7 +89,7 @@ function ExpensesQueryDialog({ open, initial, onClose, onApply }: {
         <label className="flex flex-col gap-1">
           <span className="text-xs font-medium text-muted-foreground">状态</span>
           <Select value={v.status || '__all__'} onValueChange={x => set({ status: x === '__all__' ? '' : x })}>
-            <SelectTrigger className="h-9"><SelectValue placeholder="全部" /></SelectTrigger>
+            <SelectTrigger className="h-9" aria-label="状态"><SelectValue placeholder="全部" /></SelectTrigger>
             <SelectContent>
               <SelectItem value="__all__">全部</SelectItem>
               {STATUS_OPTIONS.map(([val, name]) => <SelectItem key={val} value={val}>{name}</SelectItem>)}
@@ -99,35 +99,36 @@ function ExpensesQueryDialog({ open, initial, onClose, onApply }: {
         <label className="fc-query-date-start flex flex-col gap-1">
           <span className="text-xs font-medium text-muted-foreground">创建日期（起）</span>
           <DatePicker aria-label="创建日期（起）" value={v.startDate} onChange={x => set({ startDate: x })}
-            aria-invalid={invalidDateRange} aria-describedby={invalidDateRange ? 'expense-query-date-error' : undefined}
+            aria-invalid={invalidDateRange} aria-describedby={invalidDateRange ? `${queryId}-date-error` : undefined}
             max={v.endDate || undefined} className="h-9" />
         </label>
         <label className="flex flex-col gap-1">
           <span className="text-xs font-medium text-muted-foreground">创建日期（止）</span>
           <DatePicker aria-label="创建日期（止）" value={v.endDate} onChange={x => set({ endDate: x })}
-            aria-invalid={invalidDateRange} aria-describedby={invalidDateRange ? 'expense-query-date-error' : undefined}
+            aria-invalid={invalidDateRange} aria-describedby={invalidDateRange ? `${queryId}-date-error` : undefined}
             min={v.startDate || undefined} className="h-9" />
         </label>
-        {invalidDateRange && <p id="expense-query-date-error" role="alert" className="col-span-full text-sm text-destructive-ink">起始日期不能晚于结束日期。</p>}
+        {invalidDateRange && <p id={`${queryId}-date-error`} role="alert" className="col-span-full text-sm text-destructive-ink">起始日期不能晚于结束日期。</p>}
         <label className="flex flex-col gap-1">
           <span className="text-xs font-medium text-muted-foreground">最小金额（元）</span>
           <Input type="number" min="0" step="0.01" placeholder="不限" className="h-9"
-            aria-invalid={invalidAmountRange} aria-describedby={invalidAmountRange ? 'expense-query-amount-error' : undefined}
+            aria-invalid={invalidAmountRange} aria-describedby={invalidAmountRange ? `${queryId}-amount-error` : undefined}
             value={v.minAmount} onChange={e => set({ minAmount: e.target.value })} />
         </label>
         <label className="flex flex-col gap-1">
           <span className="text-xs font-medium text-muted-foreground">最大金额（元）</span>
           <Input type="number" min="0" step="0.01" placeholder="不限" className="h-9"
-            aria-invalid={invalidAmountRange} aria-describedby={invalidAmountRange ? 'expense-query-amount-error' : undefined}
+            aria-invalid={invalidAmountRange} aria-describedby={invalidAmountRange ? `${queryId}-amount-error` : undefined}
             value={v.maxAmount} onChange={e => set({ maxAmount: e.target.value })} />
         </label>
-        {invalidAmountRange && <p id="expense-query-amount-error" role="alert" className="col-span-full text-sm text-destructive-ink">最小金额不能大于最大金额。</p>}
+        {invalidAmountRange && <p id={`${queryId}-amount-error`} role="alert" className="col-span-full text-sm text-destructive-ink">最小金额不能大于最大金额。</p>}
       </QueryFormLayout>
     </QueryDialog>
   )
 }
 
 export default function ExpenseClaimsPage() {
+  const fieldId = useId()
   const qc = useQueryClient()
   const { can } = usePermission()
   const currentPermission = useRef(can)
@@ -152,6 +153,7 @@ export default function ExpenseClaimsPage() {
   const [detailId, setDetailId] = useState<number | null>(null)
   const [payTarget, setPayTarget] = useState<ExpenseClaim | null>(null)
   const [payAccount, setPayAccount] = useState('')
+  const [payOverdraftConfirmed, setPayOverdraftConfirmed] = useState(false)
   const [rejectTarget, setRejectTarget] = useState<ExpenseClaim | null>(null)
   const rejectScope = useRef('')
   const [rejectReason, setRejectReason] = useState('')
@@ -171,7 +173,7 @@ export default function ExpenseClaimsPage() {
 
   const PAGE_SIZE = 20
   const appliedFilters = Object.fromEntries<string>(Object.entries(query).filter(([, value]) => value !== ''))
-  const { data, isLoading, isError, error, refetch } = useVisibleQuery({
+  const { data, isLoading, isFetching, isError, error, refetch } = useVisibleQuery({
     queryKey: ['expense-claims', scope.key, query],
     queryFn: () => getExpenseClaimsApi({
       page: 1,
@@ -270,6 +272,7 @@ export default function ExpenseClaimsPage() {
       guard.settle()
       closePrompt()
       setPayTarget(null)
+      setPayOverdraftConfirmed(false)
       // 202 申请单不是「付款成功」：业务一行未写、钱还没动。单号与去哪看进度必须一起说清楚，
       // 否则一句「已提交」很容易被当成钱已经付了。
       if (isBackfillApplication(res)) {
@@ -369,27 +372,27 @@ export default function ExpenseClaimsPage() {
       const c = row as ExpenseClaim
       return <SoftStatusLabel label={c.statusName} tone={c.statusTone as StatusTone} />
     }},
-    { key: 'totalAmount', title: '金额', width: 110, align: 'right', noWrap: true, render: v => <span className="font-medium">{money(v as number)}</span> },
-    { key: 'itemCount', title: '笔数', width: 80, noWrap: true, render: v => `${v ?? 0} 笔` },
-    { key: 'createdAt', title: '创建日期', width: 124, noWrap: true, render: v => formatDisplayDate(String(v)) },
+    { key: 'totalAmount', title: '金额', width: 110, align: 'right', noWrap: true, render: v => <span className="font-medium tabular-nums">{money(v as number)}</span> },
+    { key: 'itemCount', title: '笔数', width: 80, align: 'right', noWrap: true, render: v => <span className="tabular-nums">{`${v ?? 0} 笔`}</span> },
+    { key: 'createdAt', title: '创建日期', width: 124, noWrap: true, render: v => <span className="tabular-nums">{formatDisplayDate(String(v))}</span> },
     { key: 'approvedByName', title: '审批人', width: 110, render: v => (v as string) || <span className="text-muted-foreground">—</span> },
     { key: 'paidAccountName', title: '付款账户', width: 140, render: v => (v as string) || <span className="text-muted-foreground">—</span> },
     { key: 'id', title: '操作', width: 150, render: (_, row) => {
       const c = row as ExpenseClaim
       const menu: TableActionItem[] = []
       if (c.status === 1) {
-        if (canUpdate) menu.push({ label: '编辑', onClick: () => void openEdit(c), disabled: loadingEdit })
+        if (canUpdate) menu.push({ label: '编辑', afterMenuClose: true, onClick: () => void openEdit(c), disabled: loadingEdit })
         if (canCreate) menu.push({ label: '提交审批', onClick: () => void act(PERMISSIONS.FINANCE_EXPENSE_CREATE, () => submitExpenseClaimApi(c.id), '已提交审批') })
       }
       if (c.status === 2) {
         if (canCreate) menu.push({ label: '撤回', onClick: () => void act(PERMISSIONS.FINANCE_EXPENSE_CREATE, () => withdrawExpenseClaimApi(c.id), '已撤回为草稿') })
         if (canApprove && c.approvalAllowed === true) {
           menu.push({ label: '批准', onClick: () => { if (!approveMut.isPending) approveMut.mutate({ id: c.id, owner: scope.key }) } })
-          menu.push({ label: '驳回', onClick: () => openReject(c) })
+          menu.push({ label: '驳回', afterMenuClose: true, onClick: () => openReject(c) })
         }
       }
       if (c.status === 3 && canPay) {
-        menu.push({ label: '付款', onClick: () => { setPayTarget(c); setPayAccount('') } })
+        menu.push({ label: '付款', afterMenuClose: true, onClick: () => { setPayTarget(c); setPayAccount(''); setPayOverdraftConfirmed(false) } })
       }
       if (canCreate && [1, 2, 5].includes(c.status)) {
         menu.push({ label: '取消', onClick: () => void act(PERMISSIONS.FINANCE_EXPENSE_CREATE, () => cancelExpenseClaimApi(c.id), '已取消') })
@@ -434,7 +437,7 @@ export default function ExpenseClaimsPage() {
       </div>
 
       {isError ? <QueryErrorState title="费用报销加载失败" error={error} onRetry={() => void refetch()} /> :
-        <DataTable fluid virtualized columns={columns} data={data?.list || []} loading={isLoading} rowKey="id" scrollLabel="费用报销表格" columnStorageKey="finance-expenses" />}
+        <DataTable fluid virtualized columns={columns} data={data?.list || []} loading={isLoading} isFetching={isFetching} retainFocusedRow={!!(formOpen || detailId != null || payTarget || rejectTarget)} rowKey="id" scrollLabel="费用报销表格" columnStorageKey="finance-expenses" />}
 
       {!isError && !isLoading && data && <ListSummary total={total} unit="张" />}
 
@@ -454,14 +457,14 @@ export default function ExpenseClaimsPage() {
 
           </DialogHeader>
           <div className="fc-form-dialog-body space-y-4 desktop-entry-controls">
-            <div className="grid grid-cols-2 gap-x-5 gap-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-5 gap-y-4">
               <div className="space-y-1">
-                <Label htmlFor="expense-draft-title">事由</Label>
-                <Input id="expense-draft-title" value={title} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setTitle(e.target.value)} placeholder="如：7月差旅与办公" />
+                <Label htmlFor={`${fieldId}-title`}>事由</Label>
+                <Input id={`${fieldId}-title`} value={title} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setTitle(e.target.value)} placeholder="如：7月差旅与办公" />
               </div>
               <div className="space-y-1">
-                <Label htmlFor="expense-draft-remark">备注</Label>
-                <Input id="expense-draft-remark" value={remark} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setRemark(e.target.value)} />
+                <Label htmlFor={`${fieldId}-remark`}>备注</Label>
+                <Input id={`${fieldId}-remark`} value={remark} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setRemark(e.target.value)} />
               </div>
             </div>
 
@@ -473,36 +476,38 @@ export default function ExpenseClaimsPage() {
                   <Button size="sm" variant="outline" onClick={() => setItems(p => [...p, emptyItem()])}>添加一行</Button>
                 </div>
               </div>
-              <div className="space-y-2 p-3">
-                {items.map((it, idx) => (
-                  <div key={idx} className="grid grid-cols-12 items-center gap-2">
-                    <Select value={it.categoryId} onValueChange={v => setItems(p => p.map((x, i) => i === idx ? { ...x, categoryId: v } : x))}>
-                      <SelectTrigger className="col-span-3 h-9" aria-label={`第 ${idx + 1} 行费用类别`}><SelectValue placeholder="费用类别" /></SelectTrigger>
-                      <SelectContent>
-                        {(categories ?? []).map(c => <SelectItem key={c.id} value={String(c.id)}>{c.name}</SelectItem>)}
-                      </SelectContent>
-                    </Select>
-                    <Input
-                      type="number" min="0.01" step="0.01" placeholder="金额" aria-label={`第 ${idx + 1} 行金额`} className="col-span-2 h-9 text-right"
-                      value={it.amount}
-                      onChange={(e: React.ChangeEvent<HTMLInputElement>) => setItems(p => p.map((x, i) => i === idx ? { ...x, amount: e.target.value } : x))}
-                    />
-                    <div className="col-span-3">
-                      <DatePicker value={it.happenedAt} className="h-9"
-                        onChange={v => setItems(p => p.map((x, i) => i === idx ? { ...x, happenedAt: v } : x))} />
+              <div className="overflow-x-auto p-3">
+                <div className="min-w-[640px] space-y-2">
+                  {items.map((it, idx) => (
+                    <div key={idx} className="grid grid-cols-12 items-center gap-2">
+                      <Select value={it.categoryId} onValueChange={v => setItems(p => p.map((x, i) => i === idx ? { ...x, categoryId: v } : x))}>
+                        <SelectTrigger className="col-span-3 h-9" aria-label={`第 ${idx + 1} 行费用类别`}><SelectValue placeholder="费用类别" /></SelectTrigger>
+                        <SelectContent>
+                          {(categories ?? []).map(c => <SelectItem key={c.id} value={String(c.id)}>{c.name}</SelectItem>)}
+                        </SelectContent>
+                      </Select>
+                      <Input
+                        type="number" min="0.01" step="0.01" placeholder="金额" aria-label={`第 ${idx + 1} 行金额`} className="col-span-2 h-9 text-right tabular-nums"
+                        value={it.amount}
+                        onChange={(e: React.ChangeEvent<HTMLInputElement>) => setItems(p => p.map((x, i) => i === idx ? { ...x, amount: e.target.value } : x))}
+                      />
+                      <div className="col-span-3">
+                        <DatePicker aria-label={`第 ${idx + 1} 行发生日期`} value={it.happenedAt} className="h-9"
+                          onChange={v => setItems(p => p.map((x, i) => i === idx ? { ...x, happenedAt: v } : x))} />
+                      </div>
+                      <Input
+                        placeholder="说明" aria-label={`第 ${idx + 1} 行说明`} className="col-span-3 h-9"
+                        value={it.description}
+                        onChange={(e: React.ChangeEvent<HTMLInputElement>) => setItems(p => p.map((x, i) => i === idx ? { ...x, description: e.target.value } : x))}
+                      />
+                      <Button size="sm" variant="ghost" className="col-span-1"
+                        disabled={items.length === 1}
+                        onClick={() => setItems(p => p.filter((_, i) => i !== idx))}>
+                        删除
+                      </Button>
                     </div>
-                    <Input
-                      placeholder="说明" className="col-span-3 h-9"
-                      value={it.description}
-                      onChange={(e: React.ChangeEvent<HTMLInputElement>) => setItems(p => p.map((x, i) => i === idx ? { ...x, description: e.target.value } : x))}
-                    />
-                    <Button size="sm" variant="ghost" className="col-span-1"
-                      disabled={items.length === 1}
-                      onClick={() => setItems(p => p.filter((_, i) => i !== idx))}>
-                      删除
-                    </Button>
-                  </div>
-                ))}
+                  ))}
+                </div>
               </div>
             </div>
           </div>
@@ -528,38 +533,53 @@ export default function ExpenseClaimsPage() {
           </> : '核对报销明细、审批与付款进度。'}><DialogTitle>报销单 — <span className="text-doc-code-strong">{detail?.claimNo}</span></DialogTitle></DialogHeader>
           <div className="fc-form-dialog-body space-y-4">
             <OrderDetailSections type="expense" id={shownDetailId || 0}>
-
-            {detail && (
-              <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
-                <span>{detail.applicantName}</span>
-                <SoftStatusLabel label={detail.statusName} tone={detail.statusTone as StatusTone} />
-                <span>· 合计 <span className="font-medium text-foreground">{money(detail.totalAmount)}</span></span>
-                {detail.approvedByName && <span>· 审批 {detail.approvedByName}</span>}
-                {detail.paidAccountName && <span>· 付款账户 {detail.paidAccountName}</span>}
-              </div>
-            )}
-            <div className="overflow-x-auto rounded-md border">
-              <ReportTable className="w-full text-sm">
-                <thead className="text-xs text-muted-foreground">
-                  <tr>
-                    <th className="px-2 py-1.5 text-left">类别</th>
-                    <th className="px-2 py-1.5 text-left">发生日期</th>
-                    <th className="px-2 py-1.5 text-left">说明</th>
-                    <th className="px-2 py-1.5 text-right">金额</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {detail?.items?.map((i, idx) => (
-                    <tr key={idx} className="border-t">
-                      <td className="px-2 py-1.5">{i.categoryName}</td>
-                      <td className="px-2 py-1.5">{formatDisplayDate(String(i.happenedAt))}</td>
-                      <td className="px-2 py-1.5 text-muted-foreground">{i.description || '—'}</td>
-                      <td className="px-2 py-1.5 text-right tabular-nums">{money(i.amount)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </ReportTable>
-            </div>
+              {!handoff.open && manualDetail.isLoading && !detail ? (
+                <div className="py-8 text-center text-sm text-muted-foreground" role="status">正在加载报销明细…</div>
+              ) : !handoff.open && manualDetail.isError && !detail ? (
+                <div role="alert">
+                  <QueryErrorState compact title="报销明细加载失败" error={manualDetail.error} onRetry={() => void manualDetail.refetch()} />
+                </div>
+              ) : (
+                <>
+                  {!handoff.open && manualDetail.isError && detail && (
+                    <div role="alert" className="flex items-center justify-between gap-3 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-sm text-warning-ink">
+                      <span>明细刷新失败，当前显示上次读取的数据。</span>
+                      <Button size="sm" variant="outline" onClick={() => void manualDetail.refetch()}>重试</Button>
+                    </div>
+                  )}
+                  {detail && (
+                    <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+                      <span>{detail.applicantName}</span>
+                      <SoftStatusLabel label={detail.statusName} tone={detail.statusTone as StatusTone} />
+                      <span>· 合计 <span className="font-medium text-foreground tabular-nums">{money(detail.totalAmount)}</span></span>
+                      {detail.approvedByName && <span>· 审批 {detail.approvedByName}</span>}
+                      {detail.paidAccountName && <span>· 付款账户 {detail.paidAccountName}</span>}
+                    </div>
+                  )}
+                  <div className="overflow-x-auto rounded-md border">
+                    <ReportTable className="w-full text-sm">
+                      <thead className="text-xs text-muted-foreground">
+                        <tr>
+                          <th className="px-2 py-1.5 text-left">类别</th>
+                          <th className="px-2 py-1.5 text-left">发生日期</th>
+                          <th className="px-2 py-1.5 text-left">说明</th>
+                          <th className="px-2 py-1.5 text-right">金额</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {detail?.items?.map((i, idx) => (
+                          <tr key={idx} className="border-t">
+                            <td className="px-2 py-1.5">{i.categoryName}</td>
+                            <td className="px-2 py-1.5 tabular-nums">{formatDisplayDate(String(i.happenedAt))}</td>
+                            <td className="px-2 py-1.5 text-muted-foreground">{i.description || '—'}</td>
+                            <td className="px-2 py-1.5 text-right tabular-nums">{money(i.amount)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </ReportTable>
+                  </div>
+                </>
+              )}
             </OrderDetailSections>
           </div>
           <DialogFooter>
@@ -575,48 +595,59 @@ export default function ExpenseClaimsPage() {
       </Dialog>
 
       {/* 付款 */}
-      <Dialog open={!!payTarget && canPay} onOpenChange={v => !v && setPayTarget(null)}>
-        <DialogContent className="fc-form-dialog">
-          <DialogHeader description={<>{<>
-            将从所选账户支出 <span className="font-semibold text-foreground">{payTarget ? money(payTarget.totalAmount) : ''}</span>，
-            并写入该账户流水。付款后单据不可再改。
-          </>}</>}><DialogTitle>报销付款 — {payTarget?.claimNo}</DialogTitle></DialogHeader>
-          <div className="fc-form-dialog-body space-y-4 desktop-entry-controls">
-
-            <div className="space-y-1">
-              <Label htmlFor="expense-pay-account">付款账户 *</Label>
-              <Select value={payAccount} onValueChange={setPayAccount}>
-                <SelectTrigger id="expense-pay-account" className="h-9"><SelectValue placeholder="请选择账户" /></SelectTrigger>
-                <SelectContent>
-                  {(accounts ?? []).map(a => (
-                    <SelectItem key={a.id} value={String(a.id)}>{a.name}（余额 {money(a.currentBalance)}）</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setPayTarget(null)}>取消</Button>
-            <Button disabled={!payAccount || payMut.isPending} onClick={() => {
-              // 报销付款恒为账户支出，透支前二次确认（后端仍允许，属软性提示）
-              const acc = (accounts ?? []).find(a => String(a.id) === payAccount)
-              if (payTarget && acc && payTarget.totalAmount > acc.currentBalance + 1e-6) {
-                confirmAction({
-                  title: '账户余额不足',
-                  description: `账户「${acc.name}」当前余额 ${money(acc.currentBalance)}，本次付款 ${money(payTarget.totalAmount)} 将形成负余额。确认继续？`,
-                  variant: 'destructive',
-                  confirmText: '仍然付款',
-                  onConfirm: () => payMut.mutate({ id: payTarget.id }),
-                })
-                return
-              }
-              if (payTarget) payMut.mutate({ id: payTarget.id })
-            }}>
-              {payMut.isPending ? '付款中…' : '确认付款'}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {(() => {
+        const selectedPayAcc = (accounts ?? []).find(a => String(a.id) === payAccount)
+        const payWouldOverdraft = Boolean(payTarget && selectedPayAcc && payTarget.totalAmount > selectedPayAcc.currentBalance + 1e-6)
+        const closePayDialog = () => { setPayTarget(null); setPayOverdraftConfirmed(false) }
+        return (
+          <Dialog open={!!payTarget && canPay} onOpenChange={v => { if (!v && !payMut.isPending) closePayDialog() }}>
+            <DialogContent className="fc-form-dialog">
+              <DialogHeader description={<>{<>
+                将从所选账户支出 <span className="font-semibold text-foreground tabular-nums">{payTarget ? money(payTarget.totalAmount) : ''}</span>，
+                并写入该账户流水。付款后单据不可再改。
+              </>}</>}><DialogTitle>报销付款 — {payTarget?.claimNo}</DialogTitle></DialogHeader>
+              <div className="fc-form-dialog-body space-y-4 desktop-entry-controls">
+                <div className="space-y-1">
+                  <Label htmlFor={`${fieldId}-pay-account`}>付款账户 *</Label>
+                  <Select value={payAccount} disabled={payMut.isPending} onValueChange={v => { setPayAccount(v); setPayOverdraftConfirmed(false) }}>
+                    <SelectTrigger id={`${fieldId}-pay-account`} className="h-9"><SelectValue placeholder="请选择账户" /></SelectTrigger>
+                    <SelectContent>
+                      {(accounts ?? []).map(a => (
+                        <SelectItem key={a.id} value={String(a.id)}>{a.name}（余额 {money(a.currentBalance)}）</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+                {payOverdraftConfirmed && payWouldOverdraft && selectedPayAcc && payTarget && (
+                  <div role="alert" className="space-y-1 rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive-ink">
+                    <p className="font-medium">账户余额不足</p>
+                    <p className="tabular-nums">
+                      账户「{selectedPayAcc.name}」当前余额 {money(selectedPayAcc.currentBalance)}，本次付款 {money(payTarget.totalAmount)} 将形成负余额。确认继续？
+                    </p>
+                  </div>
+                )}
+              </div>
+              <DialogFooter>
+                <Button variant="outline" disabled={payMut.isPending} onClick={closePayDialog}>取消</Button>
+                <Button
+                  variant={payOverdraftConfirmed && payWouldOverdraft ? 'destructive' : 'default'}
+                  disabled={!payAccount || payMut.isPending}
+                  onClick={() => {
+                    // 报销付款恒为账户支出，透支前在弹窗内二次确认（后端仍允许，属软性提示）
+                    if (payWouldOverdraft && !payOverdraftConfirmed) {
+                      setPayOverdraftConfirmed(true)
+                      return
+                    }
+                    if (payTarget) payMut.mutate({ id: payTarget.id })
+                  }}
+                >
+                  {payMut.isPending ? '付款中…' : (payOverdraftConfirmed && payWouldOverdraft ? '仍然付款' : '确认付款')}
+                </Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
+        )
+      })()}
 
       {/* 「结果未确认」提示条：提交超时/断网时钱可能已经出账，唯一能确定成没成的办法是查回执 */}
       <UncertainSubmitNotice
@@ -646,8 +677,8 @@ export default function ExpenseClaimsPage() {
           <DialogHeader description="填写驳回原因。申请人补齐资料后需新建报销单。"><DialogTitle>驳回报销单 — {rejectTarget?.claimNo}</DialogTitle></DialogHeader>
           <div className="fc-form-dialog-body space-y-4">
             <div className="space-y-1">
-              <Label htmlFor="expense-reject-reason">驳回原因 *</Label>
-              <Textarea id="expense-reject-reason" aria-label="驳回原因" className="min-h-28" value={rejectReason} onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => setRejectReason(e.target.value)}
+              <Label htmlFor={`${fieldId}-reject-reason`}>驳回原因 *</Label>
+              <Textarea id={`${fieldId}-reject-reason`} aria-label="驳回原因" className="min-h-28" value={rejectReason} onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => setRejectReason(e.target.value)}
                 placeholder="如：缺少发票，请补齐资料后新建报销单" />
             </div>
           </div>

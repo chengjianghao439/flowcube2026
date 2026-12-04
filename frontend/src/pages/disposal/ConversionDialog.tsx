@@ -42,9 +42,10 @@ export function ConversionDialog({ id, open, onClose }: { id: number; open: bool
     if (result && write.canApply(result)) onClose()
   }
   function display(key: string, v: unknown) { return v == null ? '未记录' : key === 'status' ? DISPOSAL_STATUS_LABEL[Number(v)] ?? '状态待核对' : key === 'dispose_type' ? DISPOSE_TYPE_LABELS[Number(v) as 1 | 2 | 3] ?? '方式待核对' : key.endsWith('_at') ? formatDisplayDateTime(String(v)) : String(v) }
-  return <Dialog open={open && active && handlingOwnerCurrent(owner) && mayHandle(P.INVENTORY_DISPOSAL_VIEW)} onOpenChange={v => { if (!v && current()) onClose() }}><DialogContent className="fc-form-dialog max-w-6xl"><DialogHeader description={<>{readError && <span role="alert">{readError} </span>}{preview?.conversion && <span>该旧单已有整单签认，不可另建来源。 </span>}{preview && !eligible && <span role="alert">当前旧单不符合签认资格，请沿原流程或人工核对；完整历史预览保留。 </span>}核对完整历史批准依据。签认只保存每行处理意图（含报废行），不执行库存、资金或沿用旧批准创建新报废执行。</>}><DialogTitle>旧单整单签认</DialogTitle></DialogHeader>
+  return <Dialog open={open && active && handlingOwnerCurrent(owner) && mayHandle(P.INVENTORY_DISPOSAL_VIEW)} onOpenChange={v => { if (!v && current() && !write.busy) onClose() }}><DialogContent className="fc-form-dialog max-w-6xl"><DialogHeader description={<>{readError && <span role="alert">{readError} </span>}{preview?.conversion && <span>该旧单已有整单签认，不可另建来源。 </span>}{preview && !eligible && <span role="alert">当前旧单不符合签认资格，请沿原流程或人工核对；完整历史预览保留。 </span>}核对完整历史批准依据。签认只保存每行处理意图（含报废行），不执行库存、资金或沿用旧批准创建新报废执行。</>}><DialogTitle>旧单整单签认</DialogTitle></DialogHeader>
     <div className="fc-form-dialog-body space-y-4">
-    {preview && <><div className="grid gap-2 sm:grid-cols-3">{Object.keys(headLabels).map(key => { const value = preview.snapshot.head[key]; return <p key={key}>{headLabels[key] ?? '历史记录'}：{display(key,value)}</p> })}</div><h3 className="text-sm font-semibold">原批准证据</h3><p>{Object.entries(preview.snapshot.approval).filter(([key]) => key !== 'approved_by').map(([key,value]) => `${headLabels[key] ?? '批准记录'}：${display(key,value)}`).join(' · ')}</p><div className="overflow-x-auto rounded-md border"><ReportTable className="min-w-[720px]"><thead><tr>{Object.keys(itemLabels).map(key => <th key={key}>{itemLabels[key]}</th>)}</tr></thead><tbody>{preview.snapshot.items.map(row => <tr key={String(row.id)}>{Object.keys(itemLabels).map(key => <td key={key}>{display(key,row[key])}</td>)}</tr>)}</tbody></ReportTable></div></>}
+    {!preview && !readError && <p role="status" className="py-6 text-center text-sm text-muted-foreground">正在加载历史资料…</p>}
+    {preview && <><div className="grid gap-2 sm:grid-cols-3 text-sm">{Object.keys(headLabels).map(key => { const value = preview.snapshot.head[key]; const tabular = key === 'total_value' || key.endsWith('_at') || key === 'disposal_no'; return <p key={key} className={tabular ? 'tabular-nums' : undefined}>{headLabels[key] ?? '历史记录'}：{display(key,value)}</p> })}</div><h3 className="text-sm font-semibold">原批准证据</h3><p className="text-sm tabular-nums">{Object.entries(preview.snapshot.approval).filter(([key]) => key !== 'approved_by').map(([key,value]) => `${headLabels[key] ?? '批准记录'}：${display(key,value)}`).join(' · ')}</p><div className="overflow-x-auto rounded-md border"><ReportTable className="min-w-[720px]"><thead><tr>{Object.keys(itemLabels).map(key => <th key={key}>{itemLabels[key]}</th>)}</tr></thead><tbody>{preview.snapshot.items.map(row => <tr key={String(row.id)}>{Object.keys(itemLabels).map(key => <td key={key} className={key === 'quantity' || key === 'unit_value' ? 'tabular-nums' : undefined}>{display(key,row[key])}</td>)}</tr>)}</tbody></ReportTable></div></>}
       <label className="block space-y-1.5 text-sm font-medium">
         <span>签认说明</span>
         <Input aria-label="签认说明" maxLength={500} value={reason} disabled={!current() || write.blocked} onChange={e => { if (current() && !write.blocked) setReason(e.target.value) }} />
@@ -52,8 +53,8 @@ export function ConversionDialog({ id, open, onClose }: { id: number; open: bool
       <HandlingOperationPanel write={write} />
     </div>
     <DialogFooter>
-      <Button variant="outline" onClick={() => { if (current()) onClose() }}>关闭并保留历史资料</Button>
-      <Button disabled={!current() || write.blocked || !preview || !eligible || !reason.trim()} onClick={() => void sign()}>确认整单签认</Button>
+      <Button variant="outline" disabled={write.busy} onClick={() => { if (current() && !write.busy) onClose() }}>关闭并保留历史资料</Button>
+      <Button loading={write.busy} disabled={!current() || write.blocked || !preview || !eligible || !reason.trim()} onClick={() => void sign()}>{write.busy ? '签认中…' : '确认整单签认'}</Button>
     </DialogFooter>
   </DialogContent></Dialog>
 }

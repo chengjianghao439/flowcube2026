@@ -44,32 +44,58 @@ function CameraOverlay({ onCancel, scanning }: { onCancel: () => void; scanning:
       event.preventDefault()
       onCancel()
     }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        onCancel()
+      }
+    }
     window.addEventListener('pda:hardware-back', onHardwareBack)
-    return () => window.removeEventListener('pda:hardware-back', onHardwareBack)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('pda:hardware-back', onHardwareBack)
+      window.removeEventListener('keydown', onKeyDown)
+    }
   }, [onCancel])
 
   return (
-    <div className="fixed inset-0 z-[60] flex flex-col items-center justify-end pb-[16vh] pointer-events-none">
-      <div className="pointer-events-auto rounded-2xl border border-border bg-black/60 px-5 py-3 text-center text-white backdrop-blur-sm">
-        <div className="text-sm">
-          {scanning ? (
-            <>
-              <span className="mr-2 inline-block h-3 w-3 motion-safe:animate-spin rounded-full border-2 border-white/30 border-t-white align-middle" />
-              正在识别…
-            </>
-          ) : (
-            '将二维码对准取景框'
-          )}
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="相机扫码"
+      className="fixed inset-0 z-[60] flex flex-col items-center justify-between px-4 pt-[max(2rem,env(safe-area-inset-top))] pb-[max(16vh,calc(2rem+env(safe-area-inset-bottom)))] pointer-events-none"
+    >
+      <div aria-hidden="true" className="flex flex-1 items-center justify-center w-full">
+        <div className="relative h-56 w-56 max-h-[42vh] max-w-[70vw]">
+          <span className="absolute left-0 top-0 h-7 w-7 rounded-tl-xl border-l-[3px] border-t-[3px] border-white" />
+          <span className="absolute right-0 top-0 h-7 w-7 rounded-tr-xl border-r-[3px] border-t-[3px] border-white" />
+          <span className="absolute bottom-0 left-0 h-7 w-7 rounded-bl-xl border-b-[3px] border-l-[3px] border-white" />
+          <span className="absolute bottom-0 right-0 h-7 w-7 rounded-br-xl border-b-[3px] border-r-[3px] border-white" />
         </div>
-        <p className="mt-1 text-xs text-white/70">若相机已打开但没有画面，请检查系统相机权限</p>
       </div>
-      <button
-        type="button"
-        onClick={onCancel}
-        className="pointer-events-auto mt-4 min-h-11 rounded-[10px] bg-background/90 px-8 py-2.5 text-sm font-medium text-foreground shadow-lg motion-safe:active:scale-95"
-      >
-        取消
-      </button>
+
+      <div className="flex flex-col items-center">
+        <div className="pointer-events-auto rounded-2xl border border-white/20 bg-black/60 px-5 py-3 text-center text-white backdrop-blur-sm">
+          <div role="status" className="text-sm">
+            {scanning ? (
+              <>
+                <span aria-hidden="true" className="mr-2 inline-block h-3 w-3 motion-safe:animate-spin rounded-full border-2 border-white/30 border-t-white align-middle" />
+                正在识别…
+              </>
+            ) : (
+              '将二维码对准取景框'
+            )}
+          </div>
+          <p className="mt-1 text-xs text-white/70">若相机已打开但没有画面，请检查系统相机权限</p>
+        </div>
+        <button
+          type="button"
+          onClick={onCancel}
+          className="pointer-events-auto mt-4 min-h-11 rounded-[10px] bg-background/90 px-8 py-2.5 text-sm font-medium text-foreground shadow-lg motion-safe:active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          取消
+        </button>
+      </div>
     </div>
   )
 }
@@ -171,14 +197,14 @@ export default function PdaBindPage() {
           <PdaCard active className="space-y-2">
             <div className="text-base font-semibold">{session ? '本机已绑定' : '本机已保存设备信息'}</div>
             <div className="space-y-1 text-sm">
-              <div className="flex justify-between">
-                <span className="text-muted-foreground">设备码</span>
-                <span className="font-mono">{credential.deviceCode}</span>
+              <div className="flex items-start justify-between gap-2">
+                <span className="shrink-0 text-muted-foreground">设备码</span>
+                <span className="min-w-0 text-right font-mono [overflow-wrap:anywhere]">{credential.deviceCode}</span>
               </div>
-              <div className="flex justify-between">
-                <span className="text-muted-foreground">所属仓库</span>
+              <div className="flex items-start justify-between gap-2">
+                <span className="shrink-0 text-muted-foreground">所属仓库</span>
                 {/* 2026-09-17 验收修复：此前只显示原始仓库 ID（#1），仓库主管无法核对绑到哪个仓 */}
-                <span>
+                <span className="min-w-0 text-right [overflow-wrap:anywhere]">
                   {session?.warehouseName
                     ? session.warehouseName
                     : session?.warehouseId
@@ -188,12 +214,14 @@ export default function PdaBindPage() {
                         : '重新登录后查看'}
                 </span>
               </div>
-              <div className="flex justify-between">
-                <span className="text-muted-foreground">票据状态</span>
-                <SoftStatusLabel label={session ? '有效' : '需重新登录以获取'} tone={session ? 'success' : 'danger'} />
+              <div className="flex items-start justify-between gap-2">
+                <span className="shrink-0 text-muted-foreground">票据状态</span>
+                <span className="min-w-0 text-right [overflow-wrap:anywhere]">
+                  <SoftStatusLabel label={session ? '有效' : '需重新登录以获取'} tone={session ? 'success' : 'danger'} />
+                </span>
               </div>
             </div>
-            <Button size="lg" variant="outline" className="px-3 w-full text-destructive-ink" onClick={() => setUnbindConfirmOpen(true)} disabled={binding}>解除绑定</Button>
+            <Button type="button" size="lg" variant="outline" className="px-3 w-full text-destructive-ink" onClick={() => setUnbindConfirmOpen(true)} disabled={binding}>解除绑定</Button>
           </PdaCard>
         ) : (
           <PdaCard className="space-y-2">
@@ -231,6 +259,7 @@ export default function PdaBindPage() {
                 onChange={e => setManual(m => ({ ...m, secret: e.target.value }))}
               />
               <Button
+                type="button"
                 size="lg" className="px-3 w-full"
                 disabled={!manual.code.trim() || !manual.secret.trim() || binding}
                 onClick={() => void bind(manual.code, manual.secret)}
@@ -243,23 +272,21 @@ export default function PdaBindPage() {
       </div>
 
       <PdaBottomBar>
-        <div className="flex items-stretch gap-2">
-          <div className="flex-1">
-            <PdaScanner onScan={handleScan} placeholder="扫描绑定二维码" manualEntryLabel="输入二维码内容" busy={binding} disabled={binding} />
-          </div>
-          {Capacitor.isNativePlatform() && (
-            <button
-              type="button"
-              onClick={() => void handleCameraScan()}
-              disabled={scanning || binding}
-              className="shrink-0 rounded-2xl border border-border bg-card px-4 text-muted-foreground transition-all motion-reduce:transition-none motion-safe:active:scale-95 disabled:opacity-40"
-              aria-label="相机扫码"
-            >
-              <Camera className="mx-auto h-5 w-5" />
-              <span className="mt-0.5 block text-xs">{scanning ? '识别中…' : '相机扫码'}</span>
-            </button>
-          )}
-        </div>
+        {Capacitor.isNativePlatform() && (
+          <Button
+            type="button"
+            variant="outline"
+            size="pda"
+            onClick={() => void handleCameraScan()}
+            disabled={scanning || binding}
+            className="w-full gap-2"
+            aria-label="相机扫码"
+          >
+            <Camera className="h-4 w-4" aria-hidden="true" />
+            <span>{scanning ? '正在打开相机识别…' : '使用相机扫描绑定二维码'}</span>
+          </Button>
+        )}
+        <PdaScanner onScan={handleScan} placeholder="扫描绑定二维码" manualEntryLabel="输入二维码内容" busy={binding} disabled={binding} />
       </PdaBottomBar>
 
       {unbindConfirmOpen && (
@@ -268,11 +295,12 @@ export default function PdaBindPage() {
           description="解除后这台 PDA 将无法执行任何作业，需要重新扫描管理员提供的设备绑定二维码。"
           onDismiss={() => setUnbindConfirmOpen(false)}
           footer={
-            <div className="flex gap-2">
-              <Button variant="outline" size="lg" className="min-h-11 flex-1" onClick={() => setUnbindConfirmOpen(false)}>
+            <div className="flex flex-wrap gap-2">
+              <Button type="button" variant="outline" size="lg" className="min-h-11 flex-1" onClick={() => setUnbindConfirmOpen(false)}>
                 取消
               </Button>
               <Button
+                type="button"
                 variant="destructive"
                 size="lg"
                 className="min-h-11 flex-1"

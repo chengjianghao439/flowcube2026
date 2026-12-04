@@ -61,7 +61,7 @@ export default function BarcodePrintQueryDialog({ open, initial, onClose, onAppl
         <label className="flex flex-col gap-1 col-span-2">
             <span className="text-xs font-medium text-muted-foreground">记录状态</span>
           <Select value={draft.status} onValueChange={v => set('status', v)}>
-            <SelectTrigger className="h-9"><SelectValue placeholder="全部状态" /></SelectTrigger>
+            <SelectTrigger aria-label="记录状态" className="h-9"><SelectValue placeholder="全部状态" /></SelectTrigger>
             <SelectContent>
               {BARCODE_PRINT_STATUS_OPTIONS.map(item => (
                 <SelectItem key={item.value} value={item.value}>{item.label}</SelectItem>

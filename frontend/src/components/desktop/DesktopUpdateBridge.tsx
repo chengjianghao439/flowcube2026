@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Download, X } from 'lucide-react'
+import { AlertCircle, Download, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { DESKTOP_UPDATE_OPEN_EVENT, getElectronBridge } from '@/lib/platform'
@@ -84,7 +84,9 @@ export function DesktopUpdateBridge() {
         }}><Download aria-hidden="true" />桌面更新</Button>
       ) : (
         <aside aria-label="桌面更新提醒" className="fixed inset-x-4 bottom-4 z-40 flex flex-wrap items-center gap-2 rounded-[var(--desktop-radius-popover,14px)] border bg-popover p-3 text-popover-foreground shadow-[var(--desktop-shadow-lg,var(--shadow-popover))] sm:left-auto sm:right-5 sm:w-[29rem] sm:gap-x-3 sm:px-4">
-          <Download aria-hidden="true" className="size-4 shrink-0 text-primary" />
+          {stage === 'error'
+            ? <AlertCircle aria-hidden="true" className="size-4 shrink-0 text-destructive-ink" />
+            : <Download aria-hidden="true" className="size-4 shrink-0 text-primary" />}
           <div className="min-w-28 flex-1">
             <p className="text-sm font-medium">{UPDATE_LABELS[stage]}</p>
             <p className="mt-0.5 text-xs tabular-nums text-muted-foreground">

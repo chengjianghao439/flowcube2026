@@ -1,5 +1,6 @@
 import { useState, type ComponentProps } from 'react'
 import { Input } from '@/components/ui/input'
+import { cn } from '@/lib/utils'
 import { clampVal } from './editorUtils'
 
 type LayoutNumberInputProps = Omit<ComponentProps<typeof Input>, 'type' | 'value' | 'min' | 'max' | 'onChange' | 'onBlur' | 'onKeyDown'> & {
@@ -12,7 +13,7 @@ type LayoutNumberInputProps = Omit<ComponentProps<typeof Input>, 'type' | 'value
   onComplete: () => void
 }
 
-export function LayoutNumberInput({ value, min, max, roundOnBlur = false, onValueChange, onClear, onComplete, ...props }: LayoutNumberInputProps) {
+export function LayoutNumberInput({ value, min, max, roundOnBlur = false, onValueChange, onClear, onComplete, className, ...props }: LayoutNumberInputProps) {
   const [draft, setDraft] = useState<string | null>(null)
 
   function apply(raw: string, round: boolean) {
@@ -32,6 +33,7 @@ export function LayoutNumberInput({ value, min, max, roundOnBlur = false, onValu
 
   return <Input
     {...props}
+    className={cn('tabular-nums', className)}
     type="number" min={min} max={max}
     value={draft ?? value ?? ''}
     onFocus={onComplete}

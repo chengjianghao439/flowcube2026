@@ -62,7 +62,7 @@ export default function WavePerformancePage() {
     intervalMs: 60_000,
   })
 
-  const { data: report, isLoading, isError, error, dataUpdatedAt, refetch } = wavePerformanceQ
+  const { data: report, isLoading, isFetching, isError, error, dataUpdatedAt, refetch } = wavePerformanceQ
   const data = isError ? undefined : report
   const hasDetailRange = Boolean(applied.startDate || applied.endDate)
   // 汇总查询的起点为北京时间数据库 CURDATE() 往前 30 天，明细请求使用独立的日期条件。
@@ -103,7 +103,7 @@ export default function WavePerformancePage() {
       render: (_, w) => (
         <div>
           <p className="text-doc-code-strong">{w.waveNo}</p>
-          <p className="text-helper">{formatDisplayDateTime(w.createdAt)}</p>
+          <p className="text-helper tabular-nums">{formatDisplayDateTime(w.createdAt)}</p>
         </div>
       ),
     },
@@ -112,18 +112,18 @@ export default function WavePerformancePage() {
       render: (_, w) => <SoftStatusLabel label={w.statusName} tone={STATUS_TONE[w.status] ?? 'draft'} />,
     },
     { key: 'operatorName', title: '操作员', width: 110 },
-    { key: 'taskCount', title: '任务数', width: 90, sortable: true },
+    { key: 'taskCount', title: '任务数', width: 90, align: 'right', sortable: true, render: v => <span className="tabular-nums">{String(v ?? 0)}</span> },
     {
-      key: 'skuCount', title: 'SKU', width: 90, sortable: true,
-      render: v => <span><span className="font-semibold text-foreground">{String(v)}</span><span className="ml-1 text-xs text-muted-foreground">种</span></span>,
+      key: 'skuCount', title: 'SKU', width: 90, align: 'right', sortable: true,
+      render: v => <span className="tabular-nums"><span className="font-semibold text-foreground">{String(v)}</span><span className="ml-1 text-xs text-muted-foreground">种</span></span>,
     },
     {
-      key: 'totalPickedQty', title: '拣货量', width: 100, sortable: true,
-      render: v => <span><span className="font-semibold text-primary">{Number(v).toFixed(0)}</span><span className="ml-1 text-xs text-muted-foreground">件</span></span>,
+      key: 'totalPickedQty', title: '拣货量', width: 100, align: 'right', sortable: true,
+      render: v => <span className="tabular-nums"><span className="font-semibold text-primary">{Number(v).toFixed(0)}</span><span className="ml-1 text-xs text-muted-foreground">件</span></span>,
     },
     {
-      key: 'durationMinutes', title: '时长', width: 100, sortable: true,
-      render: v => <span>{fmtDuration(v as number | null)}</span>,
+      key: 'durationMinutes', title: '时长', width: 100, align: 'right', sortable: true,
+      render: v => <span className="tabular-nums">{fmtDuration(v as number | null)}</span>,
     },
     {
       key: 'efficiency', title: '拣货效率', width: 160,
@@ -172,12 +172,12 @@ export default function WavePerformancePage() {
 
       {summaryStart && <AppliedDateRange label="汇总范围" startDate={summaryStart} />}
       {/* 汇总卡片 */}
-      <div className="grid grid-cols-2 gap-4 md:grid-cols-5">
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-5">
         <StatTile icon={Layers} label="总批次数" value={data?.summary.totalWaves ?? '—'} />
         <StatTile
           icon={CheckCircle2}
           label="已完成批次"
-          value={data?.summary.completedWaves ?? '-'}
+          value={data?.summary.completedWaves ?? '—'}
           hint={data ? `完成率 ${data.summary.totalWaves > 0 ? Math.round(data.summary.completedWaves / data.summary.totalWaves * 100) : 0}%` : undefined}
           tone="success"
         />
@@ -188,7 +188,7 @@ export default function WavePerformancePage() {
           hint="批次平均完成时间"
         />
         <StatTile icon={Boxes} label="平均 SKU 数" value={data?.summary.avgSkuCount ?? '—'} hint="每批次平均种类" />
-        <StatTile icon={PackageOpen} label="累计拣货量" value={data?.summary.totalPickedQty.toFixed(0) ?? '-'} hint="件" />
+        <StatTile icon={PackageOpen} label="累计拣货量" value={data?.summary.totalPickedQty.toFixed(0) ?? '—'} hint="件" />
       </div>
 
       {/* 批次明细表 */}
@@ -207,13 +207,14 @@ export default function WavePerformancePage() {
         emptyDescription={hasDetailRange ? '可调整明细创建日期，或清除日期限制。' : '当前可查看的仓库还没有批次记录。'}
       >
         {isLoading ? (
-          <div className="flex h-40 items-center justify-center">
-            <div className="h-6 w-6 animate-spin rounded-full border-2 border-primary border-t-transparent" />
+          <div role="status" aria-label="加载中" className="flex h-40 items-center justify-center">
+            <div className="h-6 w-6 motion-safe:animate-spin rounded-full border-2 border-primary border-t-transparent" />
           </div>
         ) : (
           <DataTable
             columns={cols}
             data={waves}
+            isFetching={isFetching}
             rowKey="id"
             emptyText="暂无批次数据"
             sortKey={sortField}

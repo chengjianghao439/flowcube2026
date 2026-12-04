@@ -7,6 +7,7 @@ import { OrderFieldError } from '@/components/shared/OrderFieldError'
 import { OrderXiaomanGuard } from '@/components/shared/OrderXiaomanGuard'
 import { collectOrderIssues } from '@/lib/orderEntry'
 import { focusOrderEntryField } from '@/lib/orderEntryNavigation'
+import { useGridKeyboardNav } from '@/hooks/useGridKeyboardNav'
 import { OrderDetailSections } from '@/components/shared/OrderDetailSections'
 import { PurchaseProductIdentity } from './PurchaseProductIdentity'
 import { PurchaseEntryTable } from './PurchaseEntryTable'
@@ -341,7 +342,8 @@ function FormView({ closeTab, tabPath, editOrder, onSaved, paused = false }: {
     !paused && can(PERMISSIONS.PURCHASE_ORDER_VIEW) && Number(supplierId) > 0,
   )
 
-  function renderItem(item: ParsedDraftItem) {
+  const handleGridKeyDown = useGridKeyboardNav({ enter: false })
+  function renderItem(item: ParsedDraftItem, rowIndex: number) {
     const currentRate = item.units?.find(u => u.unitName === item.entryUnit)?.conversionRate
     const changedRate = item.entryUnit !== item.unit && item.conversionRate != null && currentRate != null && currentRate !== item.conversionRate
     const quantityError = Number.isNaN(item.quantity) ? (item.quantityInput.trim() ? '采购数量必须是正整数' : '请输入采购数量') : null
@@ -358,7 +360,7 @@ function FormView({ closeTab, tabPath, editOrder, onSaved, paused = false }: {
         className="max-w-full text-left font-medium text-foreground underline-offset-2 hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [overflow-wrap:anywhere]">{item.productName || '选择商品'}</button>} />
         <OrderFieldError id={productErrorId} className="mt-1">{productError}</OrderFieldError>
       </td>
-      <td><Input type="text" inputMode="numeric" data-entry-input data-entry-field={`item-${item._key}-quantity`}
+      <td><Input type="text" inputMode="numeric" data-entry-input data-entry-field={`item-${item._key}-quantity`} data-grid-row={rowIndex} data-grid-col="quantity"
         aria-label={`${item.productName}数量`} aria-invalid={!!quantityError} aria-describedby={quantityError ? quantityErrorId : undefined}
         value={item.quantityInput} onChange={e => updateItem(item._key, 'quantityInput', e.target.value)}
         className={cn(EDIT_CELL_CLASS, 'text-right tabular-nums', quantityError && 'border-destructive/60 bg-destructive/5')} />
@@ -379,7 +381,7 @@ function FormView({ closeTab, tabPath, editOrder, onSaved, paused = false }: {
           onSelect={(price) => updateItem(item._key, 'unitPrice', price)}
         />
       </td>
-      <td><Input type="number" min="0" step="0.0001" data-entry-input data-entry-field={`item-${item._key}-price`}
+      <td><Input type="number" min="0" step="0.0001" data-entry-input data-entry-field={`item-${item._key}-price`} data-grid-row={rowIndex} data-grid-col="price"
         aria-label={`${item.productName}单价`} aria-invalid={!!priceError} aria-describedby={priceError ? priceErrorId : undefined}
         value={Number.isFinite(item.unitPrice) ? item.unitPrice : ''} onChange={e => updateItem(item._key, 'unitPrice', e.target.value === '' ? Number.NaN : +e.target.value)} className={cn(EDIT_CELL_CLASS, 'text-right tabular-nums', priceError && 'border-destructive/60 bg-destructive/5')} />
         <OrderFieldError id={priceErrorId} className="mt-1">{priceError}</OrderFieldError>
@@ -406,7 +408,7 @@ function FormView({ closeTab, tabPath, editOrder, onSaved, paused = false }: {
             <Button onClick={handleSubmit} disabled={submitting || submitLocked || paused} className="gap-1.5">
               {submitting || submitLocked ? (
                 <>
-                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <Loader2 className="h-4 w-4 motion-safe:animate-spin" />
                   保存中…
                 </>
               ) : (
@@ -504,11 +506,11 @@ function FormView({ closeTab, tabPath, editOrder, onSaved, paused = false }: {
         }
       >
         {items.length === 0 ? <p className="py-6 text-center text-sm text-muted-foreground">暂无商品明细</p> : <>
-          <div className="overflow-x-auto" data-table-scroll>
+          <div className="overflow-x-auto" data-table-scroll onKeyDown={handleGridKeyDown}>
             <PurchaseEntryTable rowCount={items.length + 1} stickyHeader={items.length >= VIRTUAL_TABLE_THRESHOLD}>
               {items.length >= VIRTUAL_TABLE_THRESHOLD
                 ? <VirtualTableBody data={parsedItems} columns={7} getRowKey={rowKey} renderRow={renderItem} onScrollToIndexReady={registerScroll} />
-                : <tbody>{parsedItems.map(renderItem)}</tbody>}
+                : <tbody>{parsedItems.map((item, idx) => renderItem(item, idx))}</tbody>}
             </PurchaseEntryTable>
           </div>
           <div className="desktop-order-total flex flex-wrap items-center justify-between gap-3 border-t border-border px-3 py-2 text-sm">
@@ -572,6 +574,7 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
   }>({ open: false, title: '', description: '', variant: 'default', onConfirm: () => {} })
 
   // 审批驳回弹窗（审计 4.7）
+  const rejectReasonId = useId()
   const [rejectOpen, setRejectOpen] = useState(false)
   const [rejectReason, setRejectReason] = useState('')
 
@@ -586,8 +589,8 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
 
   if (isLoading && !order) {
     return (
-      <div className="flex h-40 items-center justify-center text-muted-body">
-        <Loader2 className="mr-2 h-4 w-4 animate-spin" />加载中…
+      <div role="status" className="flex h-40 items-center justify-center text-muted-body">
+        <Loader2 className="mr-2 h-4 w-4 motion-safe:animate-spin" />加载中…
       </div>
     )
   }
@@ -709,7 +712,7 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
             const fullyReceived = received >= ordered
             return (
               <OrderFact label="收货进度">
-                <span className={cn('font-medium', fullyReceived && 'text-success-ink')}>{qty(received)} / {qty(ordered)} {order.items![0].unit}</span>
+                <span className={cn('font-medium tabular-nums', fullyReceived && 'text-success-ink')}>{qty(received)} / {qty(ordered)} {order.items![0].unit}</span>
                 <div className="mt-1.5 h-1.5 w-full max-w-32 rounded-full bg-muted">
                   <div
                     className="h-1.5 rounded-full transition-all"
@@ -795,20 +798,22 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
       />
 
       {/* 审批驳回弹窗（审计 4.7） */}
-      <Dialog open={rejectOpen} onOpenChange={(v) => !v && setRejectOpen(false)}>
+      <Dialog open={rejectOpen} onOpenChange={(v) => { if (!v && !rejectMutate.isPending) setRejectOpen(false) }}>
         <DialogContent className="fc-form-dialog sm:max-w-md">
           <DialogHeader><DialogTitle>驳回采购单 {order.orderNo}</DialogTitle></DialogHeader>
           <div className="fc-form-dialog-body space-y-2">
-            <Label>驳回原因 *</Label>
+            <Label htmlFor={rejectReasonId}>驳回原因 *</Label>
             <Input
+              id={rejectReasonId}
               value={rejectReason}
               onChange={(e) => setRejectReason(e.target.value)}
               maxLength={300}
+              disabled={rejectMutate.isPending}
               placeholder="请填写驳回原因"
             />
           </div>
           <DialogFooter className="pt-2">
-            <Button variant="outline" onClick={() => setRejectOpen(false)}>取消</Button>
+            <Button variant="outline" disabled={rejectMutate.isPending} onClick={() => setRejectOpen(false)}>取消</Button>
             <Button
               variant="destructive"
               disabled={rejectMutate.isPending || !rejectReason.trim()}

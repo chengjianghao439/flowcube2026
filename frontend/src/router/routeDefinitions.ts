@@ -8,7 +8,7 @@ export type RouteTabIdentity =
   | { kind: 'full-url' }
   | { kind: 'query-keys'; keys: string[] }
 
-export type RouteComponentKey = 'AssistantPage' | 'KnowledgePage' | 'HrPayrollPage' | 'WarehouseShippingPage' | 'SupplierRefundPage' | 'SupplierRefundCreatePage' | 'RefundRecoveryPage' | 'HandlingScrapPage' | 'DisposalRecoveryPage' | 'RepeatSaleRecoveryPage' | 'PartyLedgerPage' | 'DashboardPage' | 'SalePage' | 'SaleFormPage' | 'PurchasePage' | 'PurchaseFormPage' | 'ProductPage' | 'KitsPage' | 'PriceChangePage' | 'ProductFormPage' | 'CategoryPage' | 'WarehouseStructurePage' | 'InventoryPage' | 'InventoryTracePage' | 'PlasticBoxesPage' | 'StockcheckPage' | 'AbcClassPage' | 'DisposalPage' | 'ProcurementPlanListPage' | 'ProcurementPlanDetailPage' | 'TransferPage' | 'TransferFormPage' | 'InboundTasksPage' | 'InboundTaskCreatePage' | 'InboundTaskEditPage' | 'InboundTaskDetailPage' | 'PickingWavesPage' | 'CustomersPage' | 'CarriersPage' | 'CarrierAccountsPage' | 'LogisticsPage' | 'LogisticsDetailPage' | 'FreightReconciliationPage' | 'SuppliersPage' | 'ReturnsPage' | 'PurchaseReturnFormPage' | 'SaleReturnFormPage' | 'PayablePage' | 'ReceivablePage' | 'UsersPage' | 'DepartmentsPage' | 'ApprovalFlowsPage' | 'ApprovalPendingPage' | 'PermissionsPage' | 'SettingsPage' | 'BarcodePrintQueryPage' | 'OplogsPage' | 'ReportsPage' | 'RoleWorkbenchPage' | 'FinanceDashboardPage' | 'FinanceAccountsPage' | 'FinanceTransactionsPage' | 'ExpenseClaimsPage' | 'ExpenseCategoriesPage' | 'AcctAccountsPage' | 'AcctVouchersPage' | 'AcctLedgerPage' | 'AcctReportsPage' | 'AcctInvoicesPage' | 'RefundsPage' | 'CreditOverridesPage' | 'AcctPeriodsPage' | 'AcctBackfillsPage' | 'AcctConsolidationPage' | 'AcctTaxPage' | 'FixedAssetsPage' | 'AvgCostReconciliationPage' | 'ReconciliationPayablePage' | 'ReconciliationReceivablePage' | 'ProfitAnalysisPage' | 'KpiPage' | 'ReplenishmentPage' | 'InventoryAgingPage' | 'WavePerformancePage' | 'PdaAnomalyPage' | 'WarehouseOpsPage' | 'PrintTemplatesPage' | 'PrintTemplateEditorPage' | 'PrintersPage' | 'PdaDevicesPage' | 'PortalStatementsPage'
+export type RouteComponentKey = 'AssistantPage' | 'KnowledgePage' | 'HrPayrollPage' | 'WarehouseShippingPage' | 'SupplierRefundPage' | 'SupplierRefundCreatePage' | 'RefundRecoveryPage' | 'HandlingScrapPage' | 'DisposalRecoveryPage' | 'RepeatSaleRecoveryPage' | 'PartyLedgerPage' | 'DashboardPage' | 'SalePage' | 'SaleFormPage' | 'PurchasePage' | 'PurchaseFormPage' | 'ProductPage' | 'KitsPage' | 'PriceChangePage' | 'ProductFormPage' | 'CategoryPage' | 'WarehouseStructurePage' | 'InventoryPage' | 'InventoryTracePage' | 'PlasticBoxesPage' | 'StockcheckPage' | 'AbcClassPage' | 'DisposalPage' | 'ProcurementPlanListPage' | 'ProcurementPlanDetailPage' | 'TransferPage' | 'TransferFormPage' | 'InboundTasksPage' | 'InboundTaskCreatePage' | 'InboundTaskEditPage' | 'InboundTaskDetailPage' | 'PickingWavesPage' | 'CustomersPage' | 'CarriersPage' | 'CarrierAccountsPage' | 'LogisticsPage' | 'LogisticsDetailPage' | 'FreightReconciliationPage' | 'SuppliersPage' | 'ReturnsPage' | 'PurchaseReturnFormPage' | 'SaleReturnFormPage' | 'PayablePage' | 'ReceivablePage' | 'UsersPage' | 'DepartmentsPage' | 'ApprovalFlowsPage' | 'ApprovalPendingPage' | 'PermissionsPage' | 'CompanyInfoPage' | 'SettingsPage' | 'BarcodePrintQueryPage' | 'OplogsPage' | 'ReportsPage' | 'RoleWorkbenchPage' | 'FinanceDashboardPage' | 'FinanceAccountsPage' | 'FinanceTransactionsPage' | 'ExpenseClaimsPage' | 'ExpenseCategoriesPage' | 'AcctAccountsPage' | 'AcctVouchersPage' | 'AcctLedgerPage' | 'AcctReportsPage' | 'AcctInvoicesPage' | 'RefundsPage' | 'CreditOverridesPage' | 'AcctPeriodsPage' | 'AcctBackfillsPage' | 'AcctConsolidationPage' | 'AcctTaxPage' | 'FixedAssetsPage' | 'AvgCostReconciliationPage' | 'ReconciliationPayablePage' | 'ReconciliationReceivablePage' | 'ProfitAnalysisPage' | 'KpiPage' | 'ReplenishmentPage' | 'InventoryAgingPage' | 'WavePerformancePage' | 'PdaAnomalyPage' | 'WarehouseOpsPage' | 'PrintTemplatesPage' | 'PrintTemplateEditorPage' | 'PrintersPage' | 'PdaDevicesPage' | 'PortalStatementsPage'
 
 type RouteNavMeta =
   | { kind: 'link'; label: string; order: number; iconKey?: string }
@@ -23,7 +23,8 @@ type RouteNavMeta =
 export interface RouteRegistryEntry {
   path: string
   title: string
-  permission: PermissionRequirement
+  /** 省略表示任意已登录用户可访问（例如纯本机偏好的系统设置页） */
+  permission?: PermissionRequirement
   componentKey: RouteComponentKey
   keepAlive: boolean
   tabIdentity: RouteTabIdentity
@@ -42,13 +43,13 @@ export interface RoutePatternEntry {
   listPath?: string
 }
 
-export type NavChildItem = { label: string; path: string; perm: PermissionRequirement; iconKey?: string }
+export type NavChildItem = { label: string; path: string; perm?: PermissionRequirement; iconKey?: string }
 
 /** 下拉菜单内的二级分段；label 为空表示无标题段（渲染在最上方） */
 export type NavMenuSection = { label?: string; items: NavChildItem[] }
 
 export type TopNavSection =
-  | { kind: 'link'; label: string; path: string; perm: PermissionRequirement; iconKey?: string }
+  | { kind: 'link'; label: string; path: string; perm?: PermissionRequirement; iconKey?: string }
   /** children 是 sections 拍平后的全量子项，供路径匹配用；渲染走 sections */
   | { kind: 'menu'; label: string; children: NavChildItem[]; sections: NavMenuSection[] }
 
@@ -781,9 +782,17 @@ export const routeRegistry: RouteRegistryEntry[] = [
     nav: { kind: 'menu', group: '系统', section: '设备与设置', order: 30 },
   },
   {
+    path: '/settings/company',
+    title: '公司信息',
+    permission: PERMISSIONS.SETTINGS_VIEW,
+    componentKey: 'CompanyInfoPage',
+    keepAlive: true,
+    tabIdentity: pathnameIdentity,
+    nav: { kind: 'menu', group: '系统', section: '设备与设置', order: 35 },
+  },
+  {
     path: '/settings',
     title: '系统设置',
-    permission: PERMISSIONS.SETTINGS_VIEW,
     componentKey: 'SettingsPage',
     keepAlive: true,
     tabIdentity: pathnameIdentity,
@@ -1053,7 +1062,7 @@ export const PATH_TITLES: Record<string, string> = [...routeRegistry, ...authent
 }, {})
 
 export const PATH_PERMS: Record<string, PermissionRequirement> = routeRegistry.reduce<Record<string, PermissionRequirement>>((acc, route) => {
-  acc[route.path] = route.permission
+  if (route.permission !== undefined) acc[route.path] = route.permission
   return acc
 }, {})
 
@@ -1064,7 +1073,7 @@ export function buildTopNavSections(can: (permission: PermissionRequirement) => 
   const groups = new Map<string, Map<string, Array<NavChildItem & { order: number }>>>()
 
   for (const route of routeRegistry) {
-    if (!route.nav || !can(route.permission)) continue
+    if (!route.nav || (route.permission !== undefined && !can(route.permission))) continue
     const mergedGroup = getMergedPageGroup(route.path)
     if (mergedGroup) {
       if (seenGroups.has(mergedGroup.key)) continue

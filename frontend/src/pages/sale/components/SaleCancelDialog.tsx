@@ -18,7 +18,7 @@ export default function SaleCancelDialog({ open, title = '取消订单', descrip
     try { await onConfirm() } finally { submitting.current = false }
   }
   function close() { if (!submitting.current && !loading && !frozen) onCancel() }
-  return <AppDialog formDialog descriptionInHeader description={<>{<>{description}</>}</>} open={open} onOpenChange={value => { if (!value) close() }} dialogId="sale-cancel"
+  return <AppDialog formDialog descriptionInHeader description={description} open={open} onOpenChange={value => { if (!value) close() }} dialogId="sale-cancel"
     title={title} defaultWidth={520} defaultHeight={340} minWidth={360} minHeight={280} resizable={false} sizeToContent
     footer={<div className="flex justify-end gap-2">
       <Button variant="outline" disabled={loading || frozen} onClick={close}>返回订单</Button>

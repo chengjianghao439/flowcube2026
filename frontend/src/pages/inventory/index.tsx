@@ -2,7 +2,7 @@ import TableActionsMenu from '@/components/shared/TableActionsMenu'
 import { ResizableTable } from '@/components/shared/ResizableTable'
 import { qty as formatQty } from '@/lib/format'
 import { VirtualTableBody, VIRTUAL_TABLE_THRESHOLD } from '@/components/shared/VirtualTableBody'
-import KeepAliveSection from '@/components/shared/KeepAliveSection'
+import { ContentTabs } from '@/components/shared/ContentTabs'
 import { TabPathContext } from '@/components/layout/TabPathContext'
 import { useActiveWorkspaceTab } from '@/hooks/useActiveWorkspaceTab'
 import { usePermission } from '@/hooks/usePermission'
@@ -15,7 +15,7 @@ import { qtyStep, quantityInputError } from '@/lib/qtyStep'
 import { ImportSteps } from '@/components/shared/ImportSteps'
 import { useEffect, useState, useRef, useContext, useId, useMemo } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
-import { X } from 'lucide-react'
+import { QueryChips } from '@/components/shared/QueryChips'
 import { downloadExport } from '@/lib/exportDownload'
 import { toast } from '@/lib/toast'
 import PageHeader from '@/components/shared/PageHeader'
@@ -64,7 +64,6 @@ const inventoryColumns: (TableColumn<object> & { headerTitle?: string })[] = [
 const inventoryRowKey = (row: InventoryOverviewItem) => row.id
 
 type Tab = 'overview' | 'logs'
-type OpType = 'outbound'
 
 const emptyOp = {
   productId: '',  productName: '',
@@ -137,7 +136,7 @@ export default function InventoryPage() {
   const importFileRef = useRef<HTMLInputElement>(null)
 
   // 出库弹窗
-  const [opOpen, setOpOpen] = useState(false); const [, setOpType] = useState<OpType>('outbound')
+  const [opOpen, setOpOpen] = useState(false)
   const [form, setForm] = useState(emptyOp)
   const outboundQuantityId = useId()
   const [outboundQuantityBadInput, setOutboundQuantityBadInput] = useState(false)
@@ -190,9 +189,8 @@ export default function InventoryPage() {
     setSearchParams(upsertSearchParams(searchParams, updates))
   }
 
-  function openOp(t: OpType) {
+  function openOp() {
     if (!can(PERMISSIONS.INVENTORY_ADJUST)) return
-    setOpType(t)
     const original = recovery?.record?.body
     setForm(original ? { ...emptyOp, productId: String(original.productId), productName: recovery.record?.display?.productName || `商品 #${original.productId}`, warehouseId: String(original.warehouseId), warehouseName: recovery.record?.display?.warehouseName || '', quantity: String(original.quantity), unitPrice: original.unitPrice == null ? '' : String(original.unitPrice), remark: original.remark || '' } : emptyOp)
     setOutboundQuantityBadInput(false)
@@ -276,16 +274,16 @@ export default function InventoryPage() {
   }
 
   const logCols: TableColumn<InventoryLog>[] = [
-    { key: 'createdAt', title: '时间', width: 154, noWrap: true, render: v => formatDisplayDateTime(v) },
+    { key: 'createdAt', title: '时间', width: 154, noWrap: true, render: v => <span className="tabular-nums">{formatDisplayDateTime(v)}</span> },
     { key: 'typeName', title: '类型', width: 76, render: (_, r) => <SoftStatusLabel label={TYPE_NAMES[r.type]} tone={TYPE_TONE[r.type] ?? 'info'} /> },
     { ...productIdentityColumns({ compact: true })[0], width: 238 },
     { key: 'warehouseName', title: '仓库', width: 136 },
     { key: 'quantity', title: '数量', width: 86, align: 'right', render: (_, r) => <span className="tabular-nums">{r.type === 2 ? `-${r.quantity}` : r.quantity}</span> },
     { key: 'beforeQty', title: '变动前', width: 86, align: 'right', render: v => <span className="tabular-nums text-muted-foreground">{v as number}</span> },
     { key: 'afterQty', title: '变动后', width: 86, align: 'right', render: v => <span className="tabular-nums">{v as number}</span> },
-    { key: 'supplierName', title: '供应商', width: 112, render: v => (v as string) || '-' },
+    { key: 'supplierName', title: '供应商', width: 112, render: v => (v as string) || '—' },
     { key: 'operatorName', title: '操作人', width: 112, minWidth: 112 },
-    { key: 'remark', title: '备注', width: 132, expandableText: true, render: v => (v as string) || '-' },
+    { key: 'remark', title: '备注', width: 132, expandableText: true, render: v => (v as string) || '—' },
   ]
 
   // 库存初始化导入：下载模板 → 填数上传 → 后端逐行建容器/落库（POST /import/stock）
@@ -330,7 +328,7 @@ export default function InventoryPage() {
       <td className="px-4 py-3 text-xs text-muted-foreground"><CategoryPathDisplay path={row.categoryPath} /></td>
       <td className="px-4 py-3 text-left text-xs text-muted-foreground"><div className="whitespace-normal [overflow-wrap:anywhere] tabular-nums" title={formatDisplayDateTime(row.updatedAt)}>{formatDisplayDateTime(row.updatedAt)}</div></td>
       <td className="px-4 py-3 text-left">
-        <TableActionsMenu primaryVariant="outline" primaryLabel="查看条码" items={[]}
+        <TableActionsMenu primaryVariant="outline" primaryLabel="查看条码" rowLabel={`${row.productName} ${row.warehouseName}`} items={[]}
           onPrimaryClick={() => { setDrawerItem(row); setDrawerOpen(true) }} />
       </td>
     </tr>
@@ -357,109 +355,114 @@ export default function InventoryPage() {
         {(can(PERMISSIONS.IMPORT_STOCK_EXECUTE) || can(PERMISSIONS.INVENTORY_ADJUST)) &&
           <div role="group" aria-label="库存录入操作" className="flex flex-wrap items-center gap-2 sm:border-l sm:border-border sm:pl-2">
             {can(PERMISSIONS.IMPORT_STOCK_EXECUTE) && <Button variant="outline" onClick={() => setImportOpen(true)} disabled={tab !== 'overview'}>导入库存</Button>}
-            {can(PERMISSIONS.INVENTORY_ADJUST) && <Button onClick={() => openOp('outbound')}>出库</Button>}
+            {can(PERMISSIONS.INVENTORY_ADJUST) && <Button onClick={() => openOp()}>出库</Button>}
           </div>}
       </>} />
 
 
       {/* 标签切换 */}
-      <div className="fc-filter-bar fc-filter-bar-underline">
-        <div className="fc-underline-tabs">
-          {(['overview', 'logs'] as Tab[]).map(t => (
-            <button key={t} type="button" aria-pressed={tab === t} onClick={() => updateParams({ tab: t })}
-              className={`min-h-10 border-b-2 px-3 py-2 text-sm transition-colors ${tab === t ? 'border-primary font-semibold text-foreground' : 'border-transparent font-normal text-muted-foreground hover:text-foreground'}`}>
-              {t === 'overview' ? '库存总览' : '出入库记录'}
-            </button>
-          ))}
-        </div>
-        {(tab === 'logs' || chips.length > 0) && (
-          <div className="fc-filter-bar-filters" aria-label="已应用筛选">
+      <ContentTabs<Tab>
+        variant="underline"
+        label="库存管理视图"
+        value={tab}
+        onValueChange={next => updateParams({ tab: next })}
+        rightSlot={(tab === 'logs' || chips.length > 0) ? (
+          <>
             {tab === 'logs' && <AppliedDateRange label="流水日期" startDate={effectiveLogStartDate} endDate={effectiveLogEndDate}
               onClear={() => updateParams({ logStartDate: null, logEndDate: null, logRange: 'all', logPage: 1 })} />}
-            {chips.map(c => (
-              <span key={c.key} className="fc-query-chip">
-                {c.label}
-                <button type="button" onClick={c.onRemove} className="text-muted-foreground/70 hover:text-foreground" aria-label={`移除「${c.label}」`}>
-                  <X className="h-3 w-3" />
-                </button>
-              </span>
-            ))}
-            {chips.length > 0 && <Button size="sm" variant="ghost" onClick={clearAll}>清空</Button>}
-          </div>
-        )}
-      </div>
+            <QueryChips
+              inline
+              chips={chips.map(c => ({ key: c.key, text: c.label, onClear: c.onRemove }))}
+              onClearAll={clearAll}
+            />
+          </>
+        ) : undefined}
+        tabs={[
+          {
+            value: 'overview',
+            label: '库存总览',
+            content: (
+              <div className="space-y-4">
+                {overviewError && <QueryErrorState error={overviewError} title="库存数量读取失败" compact onRetry={() => { if (active && tab === 'overview') void retryOverview() }} />}
+                <SummaryStrip items={[
+                  { label: '商品 SKU 数', value: overviewLoading ? '—' : (stats?.totalSkus ?? 0).toLocaleString() },
+                  { label: '在库数量', tone: 'text-primary', value: <InventoryQuantitySummary summary={quantitySummary} field="onHand" label="在库数量" readState={quantityReadState} /> },
+                  { label: '已预占', tone: 'text-warning-ink', value: <InventoryQuantitySummary summary={quantitySummary} field="reserved" label="已预占" readState={quantityReadState} /> },
+                  { label: '可用库存', tone: 'text-success-ink', value: <InventoryQuantitySummary summary={quantitySummary} field="available" label="可用库存" readState={quantityReadState} /> },
+                ]} />
 
-      <KeepAliveSection active={tab === 'overview'} className="space-y-4">
-          {overviewError && <QueryErrorState error={overviewError} title="库存数量读取失败" compact onRetry={() => { if (active && tab === 'overview') void retryOverview() }} />}
-          <SummaryStrip items={[
-            { label: '商品 SKU 数', value: overviewLoading ? '—' : (stats?.totalSkus ?? 0).toLocaleString() },
-            { label: '在库数量', tone: 'text-primary', value: <InventoryQuantitySummary summary={quantitySummary} field="onHand" label="在库数量" readState={quantityReadState} /> },
-            { label: '已预占', tone: 'text-warning-ink', value: <InventoryQuantitySummary summary={quantitySummary} field="reserved" label="已预占" readState={quantityReadState} /> },
-            { label: '可用库存', tone: 'text-success-ink', value: <InventoryQuantitySummary summary={quantitySummary} field="available" label="可用库存" readState={quantityReadState} /> },
-          ]} />
+                {/* 库存表格 */}
+                <div className="desktop-table desktop-inventory-table card-base overflow-hidden">
+                  <div className="overflow-x-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                    role="region" aria-label="库存总览表格，可横向滚动" tabIndex={0} data-table-scroll>
+                    <ResizableTable columns={inventoryColumns} columnStorageKey="inventory-overview-v2" aria-rowcount={list.length + 1}>
+                      {!overviewLoading && list.length >= VIRTUAL_TABLE_THRESHOLD ? <VirtualTableBody data={list} columns={inventoryColumns.length} getRowKey={inventoryRowKey} renderRow={renderInventoryRow} /> : <tbody>
+                        {overviewLoading ? (
+                          <tr><td colSpan={inventoryColumns.length} className="py-16 text-center text-sm text-muted-foreground"><span role="status">加载中…</span></td></tr>
+                        ) : list.length === 0 ? (
+                          <tr><td colSpan={inventoryColumns.length} className="py-16 text-center text-sm text-muted-foreground">暂无库存数据</td></tr>
+                        ) : (
+                          list.map(renderInventoryRow)
+                        )}
+                      </tbody>}
+                    </ResizableTable>
+                  </div>
+                </div>
 
-          {/* 库存表格 */}
-          <div className="desktop-table desktop-inventory-table card-base overflow-hidden">
-            <div className="overflow-x-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-              role="region" aria-label="库存总览表格，可横向滚动" tabIndex={0} data-table-scroll>
-              <ResizableTable columns={inventoryColumns} columnStorageKey="inventory-overview-v2" aria-rowcount={list.length + 1}>
-                {!overviewLoading && list.length >= VIRTUAL_TABLE_THRESHOLD ? <VirtualTableBody data={list} columns={inventoryColumns.length} getRowKey={inventoryRowKey} renderRow={renderInventoryRow} /> : <tbody>
-                  {overviewLoading ? (
-                    <tr><td colSpan={inventoryColumns.length} className="py-16 text-center text-sm text-muted-foreground">加载中…</td></tr>
-                  ) : list.length === 0 ? (
-                    <tr><td colSpan={inventoryColumns.length} className="py-16 text-center text-sm text-muted-foreground">暂无库存数据</td></tr>
-                  ) : (
-                    list.map(renderInventoryRow)
-                  )}
-                </tbody>}
-              </ResizableTable>
-            </div>
-          </div>
+                {quantityReadState === 'ready' && overview && (overview.truncated || list.length !== overviewTotal)
+                  ? <div className="px-1 py-3 text-xs text-warning-ink" role="status">已读取 {list.length.toLocaleString()} / 匹配 {overviewTotal.toLocaleString()} 条；请缩小筛选范围后核对完整数量。</div>
+                  : <ListSummary total={overviewTotal} unit="条" />}
 
-          {quantityReadState === 'ready' && overview && (overview.truncated || list.length !== overviewTotal)
-            ? <div className="px-1 py-3 text-xs text-warning-ink" role="status">已读取 {list.length.toLocaleString()} / 匹配 {overviewTotal.toLocaleString()} 条；请缩小筛选范围后核对完整数量。</div>
-            : <ListSummary total={overviewTotal} unit="条" />}
+                <ContainerDrawer open={drawerOpen} onClose={() => setDrawerOpen(false)} item={drawerItem} />
+                <ReservationDetailsDialog open={reservationItem != null} onClose={() => setReservationItem(null)} item={reservationItem} />
+              </div>
+            ),
+          },
+          {
+            value: 'logs',
+            label: '出入库记录',
+            content: (
+              <div className="space-y-4">
+                {logReadState === 'failed' ? <QueryErrorState error={logError} title="库存流水读取失败" compact onRetry={() => { if (active && tab === 'logs') void retryLogs() }} />
+                  : logReadState === 'paused' ? <div className="px-1 py-3 text-sm text-muted-foreground" role="status">网络已暂停，联网后继续读取流水。</div>
+                    : <DataTable fluid columnStorageKey="inventory-logs" virtualized columns={logCols} data={logReadState === 'ready' ? logs?.list ?? [] : []} loading={logReadState === 'loading'} emptyText="暂无流水" rowKey="id" scrollLabel="出入库记录表格" />}
 
-          <ContainerDrawer open={drawerOpen} onClose={() => setDrawerOpen(false)} item={drawerItem} />
-          <ReservationDetailsDialog open={reservationItem != null} onClose={() => setReservationItem(null)} item={reservationItem} />
-      </KeepAliveSection>
+                {logReadState === 'ready' && (logs?.truncated || logs?.list.length !== logsTotal
+                  ? <div className="px-1 py-3 text-xs text-warning-ink" role="status">流水未取齐：显示前 {logs?.list.length.toLocaleString()} 条 / 匹配 {logsTotal.toLocaleString()} 条，请缩小筛选范围。</div>
+                  : <ListSummary total={logsTotal} unit="条" />)}
+              </div>
+            ),
+          },
+        ]}
+      />
 
-      <KeepAliveSection active={tab === 'logs'} className="space-y-4">
-          {logReadState === 'failed' ? <QueryErrorState error={logError} title="库存流水读取失败" compact onRetry={() => { if (active && tab === 'logs') void retryLogs() }} />
-            : logReadState === 'paused' ? <div className="px-1 py-3 text-sm text-muted-foreground" role="status">网络已暂停，联网后继续读取流水。</div>
-              : <DataTable fluid columnStorageKey="inventory-logs" virtualized columns={logCols} data={logReadState === 'ready' ? logs?.list ?? [] : []} loading={logReadState === 'loading'} emptyText="暂无流水" rowKey="id" scrollLabel="出入库记录表格" />}
-
-          {logReadState === 'ready' && (logs?.truncated || logs?.list.length !== logsTotal
-            ? <div className="px-1 py-3 text-xs text-warning-ink" role="status">流水未取齐：显示前 {logs?.list.length.toLocaleString()} 条 / 匹配 {logsTotal.toLocaleString()} 条，请缩小筛选范围。</div>
-            : <ListSummary total={logsTotal} unit="条" />)}
-      </KeepAliveSection>
-
-      {recovery?.blocked && <div className="rounded-md border border-warning/30 bg-warning/10 p-3 text-sm space-y-2" role="status">
+      {recovery?.blocked && <div className="rounded-md border border-warning/30 bg-warning/10 p-3 text-sm text-warning-ink space-y-2" role="status">
         <p>{recovery.error || recovery.message || '上次出库结果待确认，请先核对；暂勿另发出库。'}</p>
-        {recovery.record && <p className="text-xs text-muted-foreground">{recovery.record.display?.productName || `商品 #${recovery.record.body.productId}`} · {recovery.record.display?.warehouseName || `仓库 #${recovery.record.body.warehouseId}`} · 数量 {formatQty(recovery.record.body.quantity)}{recovery.record.body.remark ? ` · ${recovery.record.body.remark}` : ''}</p>}
+        {recovery.record && <p className="text-xs text-muted-foreground tabular-nums">{recovery.record.display?.productName || `商品 #${recovery.record.body.productId}`} · {recovery.record.display?.warehouseName || `仓库 #${recovery.record.body.warehouseId}`} · 数量 {formatQty(recovery.record.body.quantity)}{recovery.record.body.remark ? ` · ${recovery.record.body.remark}` : ''}</p>}
         <div className="flex gap-2">
-          <Button size="sm" variant="outline" disabled={recovery.busy} onClick={() => { void recovery.query().then(r => { if (r?.status === 'success') setOpOpen(false) }).catch(e => toast.error(e.message)) }}>查询上次结果</Button>
-          {can(PERMISSIONS.INVENTORY_ADJUST) && recovery.record?.phase === 'pending' && <Button size="sm" variant="outline" disabled={recovery.busy || !!recovery.error} onClick={() => { if (!can(PERMISSIONS.INVENTORY_ADJUST)) return; void recovery.retry().then(r => { if (r?.status === 'success') setOpOpen(false) }).catch(e => toast.error(e.message)) }}>按原内容重试</Button>}
+          <Button size="sm" variant="outline" loading={recovery.busy} disabled={recovery.busy} onClick={() => { void recovery.query().then(r => { if (r?.status === 'success') setOpOpen(false) }).catch(e => toast.error(e.message)) }}>{recovery.busy ? '查询中…' : '查询上次结果'}</Button>
+          {can(PERMISSIONS.INVENTORY_ADJUST) && recovery.record?.phase === 'pending' && <Button size="sm" variant="outline" loading={recovery.busy} disabled={recovery.busy || !!recovery.error} onClick={() => { if (!can(PERMISSIONS.INVENTORY_ADJUST)) return; void recovery.retry().then(r => { if (r?.status === 'success') setOpOpen(false) }).catch(e => toast.error(e.message)) }}>{recovery.busy ? '重试中…' : '按原内容重试'}</Button>}
         </div>
       </div>}
 
       {/* 出库弹窗 */}
-      <Dialog open={opOpen} onOpenChange={v => !v && setOpOpen(false)}>
+      <Dialog open={opOpen} onOpenChange={v => { if (!v && !isPending) setOpOpen(false) }}>
         <DialogContent className="fc-form-dialog sm:max-w-2xl">
           <DialogHeader><DialogTitle>出库</DialogTitle></DialogHeader>
           <form onSubmit={handleOp} className="flex min-h-0 flex-1 flex-col">
             <div className="fc-form-dialog-body space-y-4">
-              <div className="space-y-2"><Label>商品 *</Label><PickerField value={form.productName} placeholder="点击选择商品…" onOpen={() => setProductFinderOpen(true)} disabled={opFrozen} /></div>
+              <div className="space-y-2"><Label htmlFor={`${outboundQuantityId}-product`}>商品 *</Label><PickerField id={`${outboundQuantityId}-product`} value={form.productName} placeholder="点击选择商品…" onOpen={() => setProductFinderOpen(true)} disabled={opFrozen} /></div>
               <div className="space-y-2">
-                <Label>仓库 *</Label>
+                <Label htmlFor={`${outboundQuantityId}-warehouse`}>仓库 *</Label>
                 <WarehouseSelect
+                  id={`${outboundQuantityId}-warehouse`}
                   value={form.warehouseId ? +form.warehouseId : null}
                   onChange={(id, name) => { if (!opFrozen) setForm(f => ({ ...f, warehouseId: id ? String(id) : '', warehouseName: name })) }}
                   placeholder="选择仓库"
                   disabled={opFrozen}
                 />
               </div>
-              <div className="grid grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="space-y-2">
                   <Label htmlFor={outboundQuantityId}>数量 <span aria-hidden="true" className="text-destructive-ink">*</span></Label>
                   {/* 在此保留用户输入，由字段错误和提交处理使用同一份数量校验。 */}
@@ -476,20 +479,20 @@ export default function InventoryPage() {
                     {outboundQuantityError && <p className="text-destructive-ink">{outboundQuantityError}</p>}
                   </div>
                 </div>
-                <div className="space-y-2"><Label>单价</Label><Input type="number" step="0.01" min="0" value={form.unitPrice} onChange={e => setF('unitPrice', e.target.value)} disabled={opFrozen} placeholder="选填" /></div>
+                <div className="space-y-2"><Label htmlFor={`${outboundQuantityId}-unit-price`}>单价</Label><Input id={`${outboundQuantityId}-unit-price`} type="number" step="0.01" min="0" value={form.unitPrice} onChange={e => setF('unitPrice', e.target.value)} disabled={opFrozen} placeholder="选填" /></div>
               </div>
-              <div className="space-y-2"><Label>备注</Label><Input value={form.remark} onChange={e => setF('remark', e.target.value)} disabled={opFrozen} placeholder="选填" /></div>
+              <div className="space-y-2"><Label htmlFor={`${outboundQuantityId}-remark`}>备注</Label><Input id={`${outboundQuantityId}-remark`} value={form.remark} onChange={e => setF('remark', e.target.value)} disabled={opFrozen} placeholder="选填" /></div>
             </div>
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => setOpOpen(false)} disabled={isPending}>取消</Button>
-              {can(PERMISSIONS.INVENTORY_ADJUST) && <Button type="submit" disabled={outboundDisabled}>{isPending ? '提交中…' : '出库'}</Button>}
+              {can(PERMISSIONS.INVENTORY_ADJUST) && <Button type="submit" loading={isPending} disabled={outboundDisabled}>{isPending ? '提交中…' : '出库'}</Button>}
             </DialogFooter>
           </form>
         </DialogContent>
       </Dialog>
 
       {/* 库存导入弹窗：下载模板 → 填数上传 → 后端逐行建容器 */}
-      <Dialog open={importOpen} onOpenChange={v => { setImportOpen(v); if (!v) setImportResult(null) }}>
+      <Dialog open={importOpen} onOpenChange={v => { if (!v && importing) return; setImportOpen(v); if (!v) setImportResult(null) }}>
         <DialogContent className="fc-form-dialog max-w-3xl">
           <DialogHeader description={<>{<>请先下载模板，按照格式填写后上传。模板用于初始化各仓库的商品期初库存。</>}</>}><DialogTitle>批量导入库存</DialogTitle></DialogHeader>
           <div className="fc-form-dialog-body space-y-4">
@@ -501,16 +504,16 @@ export default function InventoryPage() {
               </div>
               } upload={
                 <div className="space-y-1">
-                <Label>选择文件（.xlsx）</Label>
-                <input ref={importFileRef} type="file" accept=".xlsx,.xls" className="hidden"
+                <Label htmlFor={`${outboundQuantityId}-import-file`}>选择文件（.xlsx）</Label>
+                <input id={`${outboundQuantityId}-import-file`} ref={importFileRef} type="file" accept=".xlsx,.xls" className="hidden"
                   onChange={e => { const f = e.target.files?.[0]; if (f) void handleImportStock(f); e.target.value = '' }} />
-                {can(PERMISSIONS.IMPORT_STOCK_EXECUTE) && <Button variant="outline" className="w-full" onClick={() => importFileRef.current?.click()} disabled={importing}>
+                {can(PERMISSIONS.IMPORT_STOCK_EXECUTE) && <Button variant="outline" className="w-full" loading={importing} onClick={() => importFileRef.current?.click()} disabled={importing}>
                   {importing ? '导入中…' : '选择文件并上传'}
                 </Button>}
               </div>
               } />
               {importResult && (
-                <div className="rounded-lg border p-3 text-sm space-y-1">
+                <div role="status" className="rounded-lg border p-3 text-sm space-y-1 tabular-nums">
                   <p className="font-medium">批次 IMP{importResult.batchId}，已完成 {importResult.success}/{importResult.totalRows} 条</p>
                   {importResult.success < importResult.totalRows && <p>重新选择原文件将继续处理未完成的行。</p>}
                   {importResult.errors.length > 0 && (
@@ -522,6 +525,14 @@ export default function InventoryPage() {
               )}
             </div>
           </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => { setImportOpen(false); setImportResult(null) }} disabled={importing}>关闭</Button>
+            {can(PERMISSIONS.IMPORT_STOCK_EXECUTE) && (
+              <Button type="button" onClick={() => importFileRef.current?.click()} disabled={importing}>
+                {importing ? '导入中…' : importResult ? '重新选择文件' : '选择文件并上传'}
+              </Button>
+            )}
+          </DialogFooter>
         </DialogContent>
       </Dialog>
 

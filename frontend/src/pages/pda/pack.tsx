@@ -66,13 +66,9 @@ function TaskSelectStep({ onSelect }: { onSelect: (t: WarehouseTask) => void }) 
     <div className="flex min-h-screen flex-col bg-background">
       <PdaHeader
         title="选择打包任务"
+        subtitle={`${tasks.length} 个待打包`}
         onBack={() => navigate('/pda')}
-        right={
-          <div className="flex items-center gap-2">
-            <span className="text-xs text-muted-foreground">{tasks.length} 个待打包</span>
-            <PdaRefreshButton onRefresh={() => { void refetch() }} />
-          </div>
-        }
+        right={<PdaRefreshButton onRefresh={() => { void refetch() }} />}
       />
       <div className="flex-1 overflow-y-auto">
         <div className="max-w-md mx-auto px-4 py-4 space-y-3">
@@ -114,8 +110,8 @@ function PackageCard({ pkg, active, onActivate, onFinish, finishing, onPrintLabe
     <div className={`rounded-2xl border transition-all motion-reduce:transition-none ${
       active ? 'border-primary bg-primary/5' : pkg.status === 2 ? 'border-success/30 bg-success/10' : pkg.status === 3 ? 'border-border bg-muted/20 opacity-60' : 'border-border bg-card'
     }`}>
-      <button onClick={() => { setOpen(o => !o); if (!active && pkg.status !== 3) onActivate() }}
-        className="w-full flex items-center justify-between px-4 py-3 text-left">
+      <button type="button" aria-expanded={open} onClick={() => { setOpen(o => !o); if (!active && pkg.status !== 3) onActivate() }}
+        className="w-full flex items-center justify-between rounded-2xl px-4 py-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
         <div className="flex items-center gap-2">
           <span className="shrink-0">
             {pkg.status === 2
@@ -125,10 +121,10 @@ function PackageCard({ pkg, active, onActivate, onFinish, finishing, onPrintLabe
                 : <PackageIcon className={active ? 'h-4 w-4 text-primary' : 'h-4 w-4 text-muted-foreground'} />}
           </span>
           <div>
-            <p className="font-mono font-bold text-foreground text-sm">{pkg.barcode}</p>
+            <p className="font-mono font-bold text-foreground text-sm [overflow-wrap:anywhere]">{pkg.barcode}</p>
             {/* 种数按**商品**去重：装箱行按来源取货标签分行后，同一商品会有多行
                 （旧 SKU 一行 + 各取货标签各一行），不能拿行数当"种"数 */}
-            <p className="text-xs text-muted-foreground">{new Set(pkg.items.map(i => i.productId)).size} 种，{formatQty(totalQty)} 件</p>
+            <p className="text-xs tabular-nums text-muted-foreground">{new Set(pkg.items.map(i => i.productId)).size} 种，{formatQty(totalQty)} 件</p>
           </div>
         </div>
         <div className="flex items-center gap-2">
@@ -151,7 +147,7 @@ function PackageCard({ pkg, active, onActivate, onFinish, finishing, onPrintLabe
                 </p>
               </div>
               <div className="flex items-center gap-2 shrink-0 ml-2">
-                <p className="font-bold text-primary">{item.qty} <span className="text-xs font-normal text-muted-foreground">{item.unit}</span></p>
+                <p className="font-bold tabular-nums text-primary">{item.qty} <span className="text-xs font-normal text-muted-foreground">{item.unit}</span></p>
                 {editable && (
                   <Button
                     size="lg"
@@ -781,90 +777,122 @@ export default function PdaPackPage() {
     return submitAdd({ productCode: raw, qty: 1 })
   }, [activePackageId, err, anyBlockedReason, anySubmitBlocked, onlineBlocked, taskDetail, taskLoading, submitAdd])
 
-  const recoveryNotice = <>
-          <PdaCriticalActionNotice
-            blockedReason={
-              anyBlockedReason
-              || finishAction.blockedReason
-              || printAction.blockedReason
-              || finalizeAction.blockedReason
-              || (onlineBlocked ? '网络已断开，打包、打印和完成待出库都已阻断。' : null)
-            }
-            pendingRecord={frozenRecord}
-            confirming={createAction.confirming || addAction.confirming || removeAction.confirming || voidAction.confirming || finishAction.confirming || printAction.confirming || finalizeAction.confirming}
-            phase={packNoticeAction?.phase}
-            phaseMessage={packNoticeAction?.phaseMessage}
-            lastErrorMessage={packNoticeAction?.lastErrorMessage}
-            onConfirm={() => {
-              const handler = noticePendingAction ?? finalizeAction
-              void handler.confirmPending().then((status) => {
-                if (!status) return
-                if (status.status === 'pending') warn(status.message || '系统还未确认结果，请稍后再查')
-                if (status.status === 'state_unconfirmed') warn(status.message)
-                if (status.status === 'not_found') warn(status.message || '未找到上次提交记录；请先刷新箱子和任务状态后再重试')
-                if (status.status === 'failed') err(status.message || '上次操作未成功，请检查后重试')
-              })
-            }}
-            onRetry={creatingBox && createAction.canRetry ? () => { void createAction.retryPending().catch(e => err(e.message)) } : undefined}
-            onClear={() => {
-              // 人工明确清除：只清**当前待确认**的那一个 action，绝不自动清 pending
-              ;(noticePendingAction ?? finalizeAction).clearPending()
-            }}
-            onDismissError={() => packNoticeAction?.clearError()}
-          />
+  const recoveryBlockedReason =
+    anyBlockedReason
+    || finishAction.blockedReason
+    || printAction.blockedReason
+    || finalizeAction.blockedReason
+    || (onlineBlocked ? '网络已断开，打包、打印和完成待出库都已阻断。' : null)
+  const recoveryConfirming = createAction.confirming || addAction.confirming || removeAction.confirming || voidAction.confirming || finishAction.confirming || printAction.confirming || finalizeAction.confirming
+  const handleConfirmPending = () => {
+    const handler = noticePendingAction ?? finalizeAction
+    void handler.confirmPending().then((status) => {
+      if (!status) return
+      if (status.status === 'pending') warn(status.message || '系统还未确认结果，请稍后再查')
+      if (status.status === 'state_unconfirmed') warn(status.message)
+      if (status.status === 'not_found') warn(status.message || '未找到上次提交记录；请先刷新箱子和任务状态后再重试')
+      if (status.status === 'failed') err(status.message || '上次操作未成功，请检查后重试')
+    })
+  }
+  const handleRetryPending = creatingBox && createAction.canRetry
+    ? () => { void createAction.retryPending().catch(e => err(e.message)) }
+    : undefined
+  const handleClearPending = () => {
+    // 人工明确清除：只清**当前待确认**的那一个 action，绝不自动清 pending
+    ;(noticePendingAction ?? finalizeAction).clearPending()
+  }
 
-          {/* 待确认期间的**原提交定位**：取自冻结记录而不是当前界面状态——重挂后 activePackageId
-              可能已指向别的箱子，任务列表也可能换了人，不能让它们替代原目标。
-              移出/作废同样冻结**原箱与原明细**，否则恢复时无法确认「上次动的到底是哪一行」。 */}
-          {frozenRecord && (
-            <div className="rounded-xl border border-warning/30 bg-warning/10 p-3 dark:border-warning/30 dark:bg-warning/10">
-              <p className="text-xs font-semibold text-warning-ink dark:text-warning-ink">
-                {frozenRecord.action === 'package.add'
-                  ? '上次装箱提交（结果待确认）'
-                  : frozenRecord.action === 'package.remove-item'
-                    ? '上次移出提交（结果待确认）'
-                    : frozenRecord.action === 'package.void'
-                      ? '上次作废提交（结果待确认）'
-                      // 其余（完成箱子 / 箱贴打印 / 完成打包）**不得**一律写成「装箱提交」，
-                      // 按各自的 label 区分，否则现场看不出待确认的到底是哪一步。
-                      : `上次${frozenRecord.label}（结果待确认）`}
-              </p>
-              {frozenRecordTrusted ? (
-                <div className="mt-1 grid grid-cols-2 gap-2 text-xs text-warning-ink dark:text-warning-ink">
-                  <div>任务 <span className="font-mono">{String(frozenRecord.metadata?.taskNo ?? frozenRecord.metadata?.taskId ?? '—')}</span></div>
-                  {!creatingBox && (
-                    <>
-                      <div>箱子 <span className="font-mono">{String(frozenRecord.metadata?.packageBarcode ?? frozenRecord.metadata?.packageId ?? '—')}</span></div>
-                      <div className="min-w-0">
-                        条码 <span className="font-mono break-all">
-                          {String(frozenRecord.metadata?.labelBarcode ?? frozenRecord.metadata?.productCode ?? '—')}
-                        </span>
-                      </div>
-                      {/* 原货名：整行移出后原明细行会被删掉，只有冻结快照还记得这是哪件货 */}
-                      {frozenRecord.metadata?.productName != null && (
-                        <div className="min-w-0">
-                          商品 <span className="font-mono break-all">{String(frozenRecord.metadata.productName)}</span>
-                        </div>
-                      )}
-                      <div>数量 <span className="font-mono">{frozenRecord.metadata?.qty == null ? '整份' : String(frozenRecord.metadata.qty)}</span></div>
-                      {/* 移出冻结的是**某一行明细**，光有箱码定位不到是哪一行，恢复时对不上账 */}
-                      {frozenRecord.metadata?.itemId != null && (
-                        <div>明细 <span className="font-mono">#{String(frozenRecord.metadata.itemId)}</span></div>
-                      )}
-                    </>
-                  )}
+  // 待确认期间合并为一张语义化警告卡：同卡展示结果待确认状态、原提交冻结定位与核对操作，
+  // 避免两张同类黄色告警卡堆叠挤压作业区。原提交定位取自冻结记录而不是当前界面状态。
+  const recoveryNotice = frozenRecord ? (
+    <PdaCard className="border-warning/30 bg-warning/10 text-warning-ink space-y-3">
+      <div role="status" aria-atomic="true" className="space-y-1">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-sm font-semibold">
+            {frozenRecord.action === 'package.add'
+              ? '上次装箱提交（结果待确认）'
+              : frozenRecord.action === 'package.remove-item'
+                ? '上次移出提交（结果待确认）'
+                : frozenRecord.action === 'package.void'
+                  ? '上次作废提交（结果待确认）'
+                  // 其余（完成箱子 / 箱贴打印 / 完成打包）**不得**一律写成「装箱提交」，
+                  // 按各自的 label 区分，否则现场看不出待确认的到底是哪一步。
+                  : `上次${frozenRecord.label}（结果待确认）`}
+          </p>
+          <span className="font-mono text-xs text-warning-ink/80">
+            记录号:{frozenRecord.requestKey.slice(-12)}
+          </span>
+        </div>
+        <p className="text-xs leading-5 text-warning-ink">
+          {packNoticeAction?.phaseMessage || recoveryBlockedReason || '上次关键操作结果仍待确认，请先确认后再重试。'}
+        </p>
+      </div>
+
+      <div className="rounded-xl border border-warning/20 bg-background/60 p-2.5">
+        {frozenRecordTrusted ? (
+          <div className="grid grid-cols-2 gap-2 text-xs text-warning-ink">
+            <div className="min-w-0">任务 <span className="font-mono font-semibold [overflow-wrap:anywhere]">{String(frozenRecord.metadata?.taskNo ?? frozenRecord.metadata?.taskId ?? '—')}</span></div>
+            {!creatingBox && (
+              <>
+                <div className="min-w-0">箱子 <span className="font-mono font-semibold [overflow-wrap:anywhere]">{String(frozenRecord.metadata?.packageBarcode ?? frozenRecord.metadata?.packageId ?? '—')}</span></div>
+                <div className="min-w-0">
+                  条码 <span className="font-mono font-semibold break-all">
+                    {String(frozenRecord.metadata?.labelBarcode ?? frozenRecord.metadata?.productCode ?? '—')}
+                  </span>
                 </div>
-              ) : (
-                <p className="mt-1 text-xs text-warning-ink dark:text-warning-ink">
-                  这条待确认记录的<strong>归属无法确认</strong>（关键字段缺失或与任务不一致），
-                  因此不展示原内容，以免张冠李戴。已继续阻止重复提交：请人工核对实物后，
-                  用「结果未生效，清除记录」显式清除，或先点「确认上次结果」再查一次。
-                </p>
-              )}
-            </div>
-          )}
+                {/* 原货名：整行移出后原明细行会被删掉，只有冻结快照还记得这是哪件货 */}
+                {frozenRecord.metadata?.productName != null && (
+                  <div className="min-w-0">
+                    商品 <span className="font-mono break-all">{String(frozenRecord.metadata.productName)}</span>
+                  </div>
+                )}
+                <div className="tabular-nums">数量 <span className="font-mono font-semibold">{frozenRecord.metadata?.qty == null ? '整份' : String(frozenRecord.metadata.qty)}</span></div>
+                {/* 移出冻结的是**某一行明细**，光有箱码定位不到是哪一行，恢复时对不上账 */}
+                {frozenRecord.metadata?.itemId != null && (
+                  <div>明细 <span className="font-mono font-semibold">#{String(frozenRecord.metadata.itemId)}</span></div>
+                )}
+              </>
+            )}
+          </div>
+        ) : (
+          <p className="text-xs leading-5 text-warning-ink">
+            这条待确认记录的<strong>归属无法确认</strong>（关键字段缺失或与任务不一致），
+            因此不展示原内容，以免张冠李戴。已继续阻止重复提交：请人工核对实物后，
+            用「结果未生效，清除记录」显式清除，或先点「确认上次结果」再查一次。
+          </p>
+        )}
+      </div>
 
-  </>
+      <div className="flex flex-wrap gap-2">
+        <Button type="button" size="lg" className="min-h-11 px-3 flex-1" onClick={handleConfirmPending} disabled={recoveryConfirming}>
+          {recoveryConfirming ? '确认中…' : '确认上次结果'}
+        </Button>
+        {handleRetryPending && (
+          <Button type="button" size="lg" variant="outline" className="min-h-11 px-3 flex-1" onClick={handleRetryPending} disabled={recoveryConfirming || packNoticeAction?.phase === 'submitting'}>
+            按原内容重试
+          </Button>
+        )}
+        {frozenRecord.unverifiedOwner && (
+          <Button type="button" size="lg" variant="outline" className="h-auto min-h-11 flex-1 whitespace-normal px-3 py-2" onClick={handleClearPending}>
+            结果未生效，清除记录
+          </Button>
+        )}
+      </div>
+    </PdaCard>
+  ) : (
+    <PdaCriticalActionNotice
+      blockedReason={recoveryBlockedReason}
+      pendingRecord={null}
+      confirming={recoveryConfirming}
+      phase={packNoticeAction?.phase}
+      phaseMessage={packNoticeAction?.phaseMessage}
+      lastErrorMessage={packNoticeAction?.lastErrorMessage}
+      onConfirm={handleConfirmPending}
+      onRetry={handleRetryPending}
+      onClear={handleClearPending}
+      onDismissError={() => packNoticeAction?.clearError()}
+    />
+  )
 
   // ── 任务未选 ────────────────────────────────────────────────────────────
   if (!task && !routeTaskId) {
@@ -949,6 +977,7 @@ export default function PdaPackPage() {
   const totalItems = activeBoxes.reduce((s, p) => s + p.items.reduce((ss, i) => ss + i.qty, 0), 0)
   // 已完成但箱贴还没打印成功的箱子：它们正是「完成打包」被服务端拦下的原因
   const unprintedBoxes = activeBoxes.filter(p => p.status === 2 && p.printStatus?.key !== 'success')
+  const allBoxesDone = !pkgError && !pkgLoading && totalBoxes > 0 && activeBoxes.every((pkg) => pkg.status === 2)
   // ── 全部完成页 ────────────────────────────────────────────────────────────
   if (allDone) return (
     <PdaDoneView
@@ -976,7 +1005,7 @@ export default function PdaPackPage() {
         title={taskDetail.taskNo}
         subtitle={taskDetail.customerName}
         onBack={goSelectTask}
-        right={<span className="text-xs text-muted-foreground">{pkgError ? '箱子暂不可读取' : `${doneBoxes}/${totalBoxes} 箱`}</span>}
+        right={<span className="text-xs tabular-nums text-muted-foreground">{pkgError ? '箱子暂不可读取' : `${doneBoxes}/${totalBoxes} 箱`}</span>}
       />
 
       {/* Flash */}
@@ -1033,55 +1062,71 @@ export default function PdaPackPage() {
             />
           ))}
           {packages.length === 0 && !pkgLoading && !pkgError && (
-            <div className="rounded-2xl border border-dashed border-border bg-muted/20 py-10 text-center">
-              <p className="text-muted-foreground text-sm">点击下方「新建箱子」开始打包</p>
-            </div>
+            <PdaEmptyCard
+              icon={<PackageIcon className="h-12 w-12 text-muted-foreground" />}
+              title="暂无箱子"
+              description="点击下方「新建箱子」开始打包"
+            />
           )}
-          {!pkgError && !pkgLoading && totalBoxes > 0 && activeBoxes.every((pkg) => pkg.status === 2) ? (
-            <>
-              {/*
-                箱贴未打印成功时，完成打包会被系统拒绝（出库前置：箱贴必须有打印成功记录）。
-                这里把原因与出路直接摆出来，避免操作员只看到通用错误后反复无效重试。
-              */}
-              {unprintedBoxes.length > 0 && (
-                <div className="rounded-2xl border border-warning/30 bg-warning/10 px-4 py-3 text-xs text-warning-ink space-y-1">
-                  <p className="font-semibold">箱贴尚未打印完成，暂时不能进入待出库</p>
-                  <p>
-                    待处理箱：{unprintedBoxes.map(pkg => `${pkg.barcode}（${pkg.printStatus?.label ?? '未生成箱贴'}）`).join('、')}
-                  </p>
-                  <p className="text-warning-ink">
-                    处理办法：点该箱的「打印箱贴」重新入队，或在 ERP「系统 → 条码打印查询 → 出库条码」重新打印；
-                    若无出纸，请先启动绑定该打印机的极序 Flow 桌面端，客户端上线后会自动领取待派发任务。
-                  </p>
-                </div>
-              )}
-              <Button size="lg"
-                type="button"
-                className="px-3 w-full"
-                onClick={() => {
-                  if (anySubmitBlocked || finalizeAction.submitBlocked) {
-                    err(anyBlockedReason || finalizeAction.blockedReason || '上次操作结果待确认，请先确认')
-                    return
-                  }
-                  finalizeMut.mutate()
-                }}
-                disabled={finalizeMut.isPending || finalizeAction.submitBlocked || anySubmitBlocked}
-              >
-                {finalizeMut.isPending ? '处理中…' : '完成打包并进入待出库'}
-              </Button>
-            </>
+          {allBoxesDone && unprintedBoxes.length > 0 ? (
+            /*
+              箱贴未打印成功时，完成打包会被系统拒绝（出库前置：箱贴必须有打印成功记录）。
+              这里把原因与出路直接摆出来，避免操作员只看到通用错误后反复无效重试。
+            */
+            <div role="status" className="rounded-2xl border border-warning/30 bg-warning/10 px-4 py-3 text-xs text-warning-ink space-y-1">
+              <p className="font-semibold">箱贴尚未打印完成，暂时不能进入待出库</p>
+              <p>
+                待处理箱：{unprintedBoxes.map(pkg => `${pkg.barcode}（${pkg.printStatus?.label ?? '未生成箱贴'}）`).join('、')}
+              </p>
+              <p className="text-warning-ink">
+                处理办法：点该箱的「打印箱贴」重新入队，或在 ERP「系统 → 条码打印查询 → 出库条码」重新打印；
+                若无出纸，请先启动绑定该打印机的极序 Flow 桌面端，客户端上线后会自动领取待派发任务。
+              </p>
+            </div>
           ) : null}
         </div>
       </div>
 
       <PdaBottomBar>
-          {activePackageId && <PdaScanner onScan={handleScan} placeholder="扫描商品条码或取货标签" busy={addAction.phase === 'submitting'} disabled={anySubmitBlocked || onlineBlocked || pkgLoading || pkgError} onDuplicate={() => err('重复扫码，请稍候')} />}
-          <Button size="lg" variant={activePackageId ? 'outline' : 'default'} className="px-3 w-full" onClick={() => {
+        {activePackageId && <PdaScanner onScan={handleScan} placeholder="扫描商品条码或取货标签" busy={addAction.phase === 'submitting'} disabled={anySubmitBlocked || onlineBlocked || pkgLoading || pkgError} onDuplicate={() => err('重复扫码，请稍候')} />}
+        {allBoxesDone ? (
+          <div className="flex gap-2">
+            <Button
+              size="lg"
+              variant="outline"
+              className="min-h-11 shrink-0 px-3"
+              onClick={() => {
+                if (anySubmitBlocked) { err(anyBlockedReason || '上次操作结果待确认，请先确认'); return }
+                createMut.mutate()
+              }}
+              disabled={createMut.isPending || anySubmitBlocked || onlineBlocked || pkgLoading || pkgError}
+            >
+              {createMut.isPending ? '创建中…' : '＋ 新建箱子'}
+            </Button>
+            <Button
+              size="lg"
+              type="button"
+              className="h-auto min-h-11 flex-1 whitespace-normal px-3 py-2 font-semibold leading-tight"
+              onClick={() => {
+                if (anySubmitBlocked || finalizeAction.submitBlocked) {
+                  err(anyBlockedReason || finalizeAction.blockedReason || '上次操作结果待确认，请先确认')
+                  return
+                }
+                finalizeMut.mutate()
+              }}
+              disabled={finalizeMut.isPending || finalizeAction.submitBlocked || anySubmitBlocked}
+            >
+              {finalizeMut.isPending ? '处理中…' : '完成打包并进入待出库'}
+            </Button>
+          </div>
+        ) : (
+          <Button size="lg" variant={activePackageId ? 'outline' : 'default'} className="min-h-11 px-3 w-full" onClick={() => {
             if (anySubmitBlocked) { err(anyBlockedReason || '上次操作结果待确认，请先确认'); return }
             createMut.mutate()
           }} disabled={createMut.isPending || anySubmitBlocked || onlineBlocked || pkgLoading || pkgError}>
             {createMut.isPending ? '创建中…' : '＋ 新建箱子'}
           </Button>
+        )}
       </PdaBottomBar>
 
       {voidConfirmPkg && (

@@ -96,24 +96,24 @@ export function WoodenFish() {
     <WidgetShell
       title="电子木鱼" icon={Sparkles} tone="warning"
       action={
-        <button type="button" onClick={toggleSound} title={sound ? '关闭音效' : '开启音效'}
+        <button type="button" onClick={toggleSound} title={sound ? '关闭音效' : '开启音效'} aria-label={sound ? '关闭木鱼音效' : '开启木鱼音效'} aria-pressed={sound}
           className="flex h-8 w-8 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted">
-          {sound ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
+          {sound ? <Volume2 aria-hidden="true" className="h-4 w-4" /> : <VolumeX aria-hidden="true" className="h-4 w-4" />}
         </button>
       }
     >
       <div className="flex h-full flex-col items-center justify-center gap-1.5">
         <button type="button" onClick={knock} aria-label="敲木鱼，功德加一" className="relative select-none rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
           {combo >= 3 && (
-            <span className={cn('absolute -right-2 -top-1 z-20 whitespace-nowrap rounded-[6px] bg-orange-500/15 px-2 py-0.5 text-xs font-bold text-orange-500 transition-transform',
-              combo >= 8 && 'scale-110 text-red-500')}>
+            <span className={cn('absolute -right-2 -top-1 z-20 whitespace-nowrap rounded-[6px] bg-warning/15 px-2 py-0.5 text-xs font-bold text-warning-ink transition-transform',
+              combo >= 8 && 'scale-110 bg-destructive/15 text-destructive-ink')}>
               🔥 {combo} 连击
             </span>
           )}
           {floats.map(f => (
             <span key={f.id} onAnimationEnd={() => setFloats(cur => cur.filter(x => x.id !== f.id))}
               className={cn('animate-merit-float pointer-events-none absolute left-1/2 top-0 z-10 whitespace-nowrap font-bold',
-                f.combo >= 8 ? 'text-lg text-red-500' : f.combo >= 4 ? 'text-base text-orange-500' : 'text-sm text-amber-500')}>
+                f.combo >= 8 ? 'text-lg text-destructive-ink' : f.combo >= 4 ? 'text-base text-warning-ink' : 'text-sm text-warning-ink')}>
               功德 +1{f.combo >= 3 ? ` ×${f.combo}` : ''}
             </span>
           ))}
@@ -134,7 +134,7 @@ export function WoodenFish() {
           </svg>
         </button>
         <p className="text-sm text-muted-foreground">
-          功德 <span className="ml-0.5 text-lg font-bold tabular-nums text-amber-500">{merit.toLocaleString()}</span>
+          功德 <span className="ml-0.5 text-lg font-bold tabular-nums text-warning-ink">{merit.toLocaleString()}</span>
         </p>
       </div>
     </WidgetShell>
@@ -190,9 +190,9 @@ export function OffWorkCountdown() {
     <WidgetShell
       title="下班倒计时" icon={Timer} tone="primary" scrollBody
       action={
-        <button type="button" onClick={() => setEditing(e => !e)} title="设置下班时间"
+        <button type="button" onClick={() => setEditing(e => !e)} title="设置下班时间" aria-label="设置下班时间" aria-expanded={editing}
           className="flex h-8 w-8 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted">
-          <Settings2 className="h-4 w-4" />
+          <Settings2 aria-hidden="true" className="h-4 w-4" />
         </button>
       }
     >
@@ -262,9 +262,9 @@ export function HolidayCountdown() {
     <WidgetShell
       title="假期倒计时" icon={PartyPopper} tone="success" scrollBody={editing}
       action={
-        <button type="button" onClick={() => setEditing(e => !e)} title="管理假期"
+        <button type="button" onClick={() => setEditing(e => !e)} title="管理假期" aria-label="管理假期" aria-expanded={editing}
           className={cn('flex h-8 w-8 items-center justify-center rounded transition-colors hover:bg-muted', editing ? 'text-primary' : 'text-muted-foreground')}>
-          <Settings2 className="h-4 w-4" />
+          <Settings2 aria-hidden="true" className="h-4 w-4" />
         </button>
       }
     >
@@ -301,7 +301,7 @@ export function HolidayCountdown() {
             </div>
             <div className="flex flex-wrap gap-1">
               {EMOJI_CHOICES.map(e => (
-                <button key={e} type="button" onClick={() => setEmoji(e)}
+                <button key={e} type="button" aria-label={`选择图标 ${e}`} aria-pressed={emoji === e} onClick={() => setEmoji(e)}
                   className={cn('flex h-8 w-8 items-center justify-center rounded transition-colors hover:bg-muted', emoji === e && 'bg-primary/10 ring-1 ring-primary')}>
                   {e}
                 </button>
@@ -309,7 +309,7 @@ export function HolidayCountdown() {
             </div>
             <button type="submit" disabled={!name.trim() || !date}
               className="flex w-full items-center justify-center gap-1 rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-40">
-              <Plus className="h-4 w-4" /> 添加假期
+              <Plus aria-hidden="true" className="h-4 w-4" /> 添加假期
             </button>
           </form>
           <div className="space-y-1">
@@ -318,9 +318,9 @@ export function HolidayCountdown() {
                 <span>{i.emoji}</span>
                 <span className="flex-1 min-w-0 whitespace-normal [overflow-wrap:anywhere] text-foreground">{i.name}</span>
                 <span className="text-xs tabular-nums text-muted-foreground">{i.date.replace(/-/g, '/')}</span>
-                <button type="button" onClick={() => persist(items.filter(x => x.id !== i.id))} title="删除"
-                  className="flex h-6 w-6 items-center justify-center rounded text-destructive-ink hover:bg-destructive/10">
-                  <Trash2 className="h-3.5 w-3.5" />
+                <button type="button" onClick={() => persist(items.filter(x => x.id !== i.id))} title="删除" aria-label={`删除假期 ${i.name}`}
+                  className="flex h-7 w-7 items-center justify-center rounded text-destructive-ink hover:bg-destructive/10">
+                  <Trash2 aria-hidden="true" className="h-3.5 w-3.5" />
                 </button>
               </div>
             ))}
@@ -406,9 +406,9 @@ export function DailyQuote() {
     <WidgetShell
       title="每日一言" icon={Quote} tone="info"
       action={
-        <button type="button" onClick={() => setI(x => (x + 1) % QUOTES.length)} title="换一条"
+        <button type="button" onClick={() => setI(x => (x + 1) % QUOTES.length)} title="换一条" aria-label="换一条每日一言"
           className="flex h-8 w-8 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted">
-          <RefreshCw className="h-4 w-4" />
+          <RefreshCw aria-hidden="true" className="h-4 w-4" />
         </button>
       }
     >
@@ -444,9 +444,9 @@ export function SlackingCountdown() {
     <WidgetShell
       title="摸鱼倒计时" icon={Fish} tone="info" scrollBody
       action={
-        <button type="button" onClick={() => setEditing(e => !e)} title="设置发薪日"
+        <button type="button" onClick={() => setEditing(e => !e)} title="设置发薪日" aria-label="设置发薪日" aria-expanded={editing}
           className="flex h-8 w-8 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted">
-          <Settings2 className="h-4 w-4" />
+          <Settings2 aria-hidden="true" className="h-4 w-4" />
         </button>
       }
     >
@@ -535,17 +535,17 @@ export function WaterTracker() {
     <WidgetShell
       title="喝水提醒" icon={Droplet} tone="info"
       action={
-        <button type="button" onClick={() => set(0)} title="重置"
+        <button type="button" onClick={() => set(0)} title="重置" aria-label="重置今日喝水记录"
           className="flex h-8 w-8 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted">
-          <RotateCcw className="h-4 w-4" />
+          <RotateCcw aria-hidden="true" className="h-4 w-4" />
         </button>
       }
     >
       <div className="flex h-full flex-col items-center justify-center gap-3">
         <div className="flex max-w-[15rem] flex-wrap justify-center gap-1.5">
           {Array.from({ length: WATER_GOAL }).map((_, i) => (
-            <button key={i} type="button" onClick={() => set(i + 1 === cups ? i : i + 1)} aria-label={`喝到第 ${i + 1} 杯`}
-              className={cn('text-2xl transition-transform hover:scale-110', i >= cups && 'opacity-25 grayscale')}>
+            <button key={i} type="button" onClick={() => set(i + 1 === cups ? i : i + 1)} aria-label={`喝到第 ${i + 1} 杯`} aria-pressed={i < cups}
+              className={cn('rounded p-0.5 text-2xl transition-transform hover:scale-110', i >= cups && 'opacity-25 grayscale')}>
               💧
             </button>
           ))}
@@ -578,10 +578,10 @@ export function TodoNote() {
       <div className="space-y-2">
         <div className="sticky top-0 flex gap-2 bg-card pb-1">
           <input aria-label="待办内容" value={text} onChange={e => setText(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') add() }} placeholder="添加待办，回车确认…" maxLength={40}
-            className="min-w-0 flex-1 rounded-md border border-border bg-background px-2 py-1 text-sm text-foreground" />
+            className="min-w-0 flex-1 rounded-md border border-input bg-background px-2.5 py-1 text-sm text-foreground placeholder:text-muted-foreground" />
           <button aria-label="添加待办" type="button" onClick={add} disabled={!text.trim()}
             className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-primary text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-40">
-            <Plus className="h-4 w-4" />
+            <Plus aria-hidden="true" className="h-4 w-4" />
           </button>
         </div>
         {todos.length === 0 ? (
@@ -589,14 +589,15 @@ export function TodoNote() {
         ) : (
           <div className="space-y-0.5">
             {todos.map(t => (
-              <div key={t.id} className="group flex items-center gap-2 rounded-md px-2 py-1 text-sm transition-colors hover:bg-muted/50">
-                <button type="button" onClick={() => persist(todos.map(x => x.id === t.id ? { ...x, done: !x.done } : x))} aria-label={t.done ? '标记未完成' : '标记完成'}>
-                  {t.done ? <CheckCircle2 className="h-4 w-4 text-success-ink" /> : <Circle className="h-4 w-4 text-muted-foreground" />}
+              <div key={t.id} className="group flex items-center gap-1.5 rounded-md px-1.5 py-1 text-sm transition-colors hover:bg-muted/50">
+                <button type="button" aria-pressed={t.done} onClick={() => persist(todos.map(x => x.id === t.id ? { ...x, done: !x.done } : x))} aria-label={t.done ? `标记「${t.text}」未完成` : `标记「${t.text}」完成`}
+                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded hover:bg-muted">
+                  {t.done ? <CheckCircle2 aria-hidden="true" className="h-4 w-4 text-success-ink" /> : <Circle aria-hidden="true" className="h-4 w-4 text-muted-foreground" />}
                 </button>
                 <span className={cn('min-w-0 flex-1 whitespace-normal [overflow-wrap:anywhere]', t.done && 'text-muted-foreground line-through')}>{t.text}</span>
-                <button type="button" onClick={() => persist(todos.filter(x => x.id !== t.id))} title="删除"
-                  className="flex h-6 w-6 items-center justify-center rounded text-destructive-ink opacity-70 transition-opacity hover:bg-destructive/10 focus-visible:opacity-100 group-hover:opacity-100">
-                  <Trash2 className="h-3.5 w-3.5" />
+                <button type="button" onClick={() => persist(todos.filter(x => x.id !== t.id))} title="删除" aria-label={`删除待办 ${t.text}`}
+                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded text-destructive-ink opacity-70 transition-opacity hover:bg-destructive/10 focus-visible:opacity-100 group-hover:opacity-100">
+                  <Trash2 aria-hidden="true" className="h-3.5 w-3.5" />
                 </button>
               </div>
             ))}

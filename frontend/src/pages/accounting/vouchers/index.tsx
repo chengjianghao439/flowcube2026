@@ -14,8 +14,9 @@ import { ReportTable } from '@/components/shared/ReportTable'
  */
 
 import { useId, useMemo, useRef, useState } from 'react'
-import { X } from 'lucide-react'
+import { QueryChips } from '@/components/shared/QueryChips'
 import { Plus, Trash2, CheckCircle2, AlertTriangle } from 'lucide-react'
+import { PeriodPicker } from '@/components/shared/PeriodPicker'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -93,7 +94,7 @@ function ReconciliationCard() {
                 ? <CheckCircle2 className="h-4 w-4 text-success-ink" />
                 : <AlertTriangle className="h-4 w-4 text-warning-ink" />}
               <span className="tabular-nums">凭证 {amount(it.voucher)}</span>
-              <span className="text-muted-foreground">/ 业务 {amount(it.business)}</span>
+              <span className="text-muted-foreground tabular-nums">/ 业务 {amount(it.business)}</span>
               {!it.matched && <span className="text-warning-ink tabular-nums">差 {amount(it.diff)}</span>}
             </div>
           </div>
@@ -106,7 +107,7 @@ function ReconciliationCard() {
         <div className="text-muted-foreground">净已付为原正付款减已收到供应商退款；采购总额仍沿原毛额口径。{!data.supplierRefunds.matched && `有 ${data.supplierRefunds.mismatchedPaymentCount ?? '部分'} 笔账款不一致，请逐笔财务核对。`}</div>
       </div>}
       {unpostedTotal > 0 && (
-        <div className="mt-3 card-base border-warning/40 p-3">
+        <div role="alert" className="mt-3 card-base border-warning/40 p-3">
           <div className="flex items-center justify-between">
             <span className="text-xs text-muted-foreground">未入账应付（运费结算 / 手工录入）</span>
             <SoftStatusLabel label="待处理" tone="warning" />
@@ -116,13 +117,13 @@ function ReconciliationCard() {
             <div className="space-y-1">
               <div className="text-warning-ink tabular-nums">尚有 {amount(unpostedTotal)} 应付未入账</div>
               {unclassified > 0 && (
-                <div className="text-muted-foreground">
+                <div className="text-muted-foreground tabular-nums">
                   其中 {amount(unclassified)}（{unclassifiedCount} 笔）是历史记录未分类：缺借方科目，
                   系统不猜科目，需财务确认科目后走补录通道
                 </div>
               )}
               {uncovered > 0 && (
-                <div className="text-muted-foreground">
+                <div className="text-muted-foreground tabular-nums">
                   其中 {amount(uncovered)}（{uncoveredCount} 笔）已有借方科目、但凭证净额没盖住：
                   若还没生成过凭证，点上方「生成本期凭证」即入账（重复生成不会重复记账）；
                   若已生成过，则可能是被红字冲销或只记了一部分，需查凭证后补记
@@ -150,6 +151,7 @@ function ReconciliationCard() {
 
 // ─── 生成本期凭证弹窗 ─────────────────────────────────────────────────────────
 function GenerateDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const periodId = useId()
   const [period, setPeriod] = useState(beijingPeriod())
   const [allPeriods, setAllPeriods] = useState(false)
   const { mutate: gen, isPending } = useGenerateVouchers()
@@ -162,7 +164,7 @@ function GenerateDialog({ open, onClose }: { open: boolean; onClose: () => void 
     })
   }
   return (
-    <Dialog open={open} onOpenChange={v => { if (!v) onClose() }}>
+    <Dialog open={open} onOpenChange={v => { if (!v && !isPending) onClose() }}>
       <DialogContent className="fc-form-dialog sm:max-w-xl">
         <DialogHeader description={<>{<>
             从采购结算/销售收入成本/收付款/费用报销/退货/盘点/运费结算/手工应付等业务事实全量重算生成凭证。可反复执行，重复生成不会产生多余凭证。
@@ -170,9 +172,17 @@ function GenerateDialog({ open, onClose }: { open: boolean; onClose: () => void 
         <div className="fc-form-dialog-body space-y-4 py-1">
 
           <div className="space-y-1.5">
-            <Label>会计期间（YYYYMM）</Label>
-            <Input value={period} onChange={e => setPeriod(e.target.value.replace(/\D/g, '').slice(0, 6))}
-              placeholder="如 202608" disabled={isPending || allPeriods} className="font-mono" />
+            <Label htmlFor={periodId}>会计期间（YYYYMM）</Label>
+            <div>
+              <PeriodPicker
+                id={periodId}
+                value={period}
+                onChange={setPeriod}
+                placeholder="如 202608"
+                disabled={isPending || allPeriods}
+                aria-label="会计期间"
+              />
+            </div>
           </div>
           <label className="flex items-center gap-2 text-sm">
             <input type="checkbox" checked={allPeriods} onChange={e => setAllPeriods(e.target.checked)} className="accent-primary" disabled={isPending} />
@@ -207,7 +217,7 @@ function DetailDialog({ id, onClose }: { id: number | null; onClose: () => void 
           {isError ? <QueryErrorState compact error={error} onRetry={() => void refetch()} /> : isLoading || !v ? null : (
             <div className="space-y-3">
               <div className="grid grid-cols-2 gap-2 text-sm sm:grid-cols-4">
-                <div><span className="text-muted-foreground">日期：</span>{fmtDate(v.voucherDate)}</div>
+                <div className="tabular-nums"><span className="text-muted-foreground">日期：</span>{fmtDate(v.voucherDate)}</div>
                 <div title={v.sourceType}><span className="text-muted-foreground">来源：</span>{voucherSourceLabel(v)}</div>
                 <div className="col-span-2"><span className="text-muted-foreground">来源单号：</span>{v.sourceNo || '—'}</div>
                 <div className="col-span-2 sm:col-span-4"><span className="text-muted-foreground">摘要：</span>{v.summary || '—'}</div>
@@ -283,7 +293,7 @@ function ManualDialog({ open, onClose }: { open: boolean; onClose: () => void })
   }
 
   return (
-    <Dialog open={open} onOpenChange={v => { if (!v) onClose() }}>
+    <Dialog open={open} onOpenChange={v => { if (!v && !isPending) onClose() }}>
       <DialogContent className="fc-form-dialog sm:max-w-6xl" onOpenAutoFocus={event => {
         event.preventDefault()
         titleRef.current?.focus()
@@ -293,7 +303,7 @@ function ManualDialog({ open, onClose }: { open: boolean; onClose: () => void })
         </DialogHeader>
         <div className="fc-form-dialog-body space-y-4 desktop-entry-controls">
           <div className="space-y-3 py-1">
-            <div className="grid grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-1.5">
                 <Label htmlFor={`${fieldId}-date`}>记账日期 *</Label>
                 <DatePicker id={`${fieldId}-date`} value={voucherDate} onChange={setVoucherDate} disabled={isPending} />
@@ -306,9 +316,9 @@ function ManualDialog({ open, onClose }: { open: boolean; onClose: () => void })
 
             <div className="space-y-2">
               {rows.map((r, i) => (
-                <div key={i} className="flex items-center gap-2">
+                <div key={i} className="flex flex-wrap items-center gap-2 sm:flex-nowrap">
                   <Select value={r.accountId ? String(r.accountId) : ''} onValueChange={val => setRow(i, { accountId: Number(val) })} disabled={isPending}>
-                    <SelectTrigger className="h-9 flex-1" aria-label={`第 ${i + 1} 行科目`}><SelectValue placeholder="选择科目" /></SelectTrigger>
+                    <SelectTrigger className="h-9 min-w-[180px] flex-1" aria-label={`第 ${i + 1} 行科目`}><SelectValue placeholder="选择科目" /></SelectTrigger>
                     <SelectContent>
                       {accounts.map(a => <SelectItem key={a.id} value={String(a.id)}>{a.code} {a.name}</SelectItem>)}
                     </SelectContent>
@@ -366,7 +376,7 @@ export default function VouchersPage() {
     status: status ? Number(status) : undefined, keyword: keyword || undefined,
     page: 1, pageSize: PAGE_SIZE,
   }), [period, sourceType, status, keyword])
-  const { data, isLoading, isError, error, refetch } = useVouchers(query)
+  const { data, isLoading, isFetching, isError, error, refetch } = useVouchers(query)
   const list = data?.list ?? []
   const total = data?.pagination?.total ?? 0
 
@@ -403,7 +413,7 @@ export default function VouchersPage() {
 
   const columns: TableColumn<Voucher>[] = [
     { key: 'voucherNo', title: '凭证号', width: 150, render: (_v, r) => <span className="font-mono text-doc-code-muted">{r.voucherNo}</span> },
-    { key: 'voucherDate', title: '日期', width: 110, render: (_v, r) => fmtDate(r.voucherDate) },
+    { key: 'voucherDate', title: '日期', width: 110, render: (_v, r) => <span className="tabular-nums">{fmtDate(r.voucherDate)}</span> },
     { key: 'sourceTypeName', title: '来源', width: 120, render: (_v, r) => <SoftStatusLabel label={voucherSourceLabel(r)} tone={r.sourceType === 'manual' ? 'draft' : 'info'} /> },
     { key: 'summary', title: '摘要', render: (_v, r) => <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere]">{r.summary || '—'}</span> },
     { key: 'totalDebit', title: '借方', width: 120, align: 'right', render: (_v, r) => <span className="tabular-nums">{amount(r.totalDebit)}</span> },
@@ -457,20 +467,16 @@ export default function VouchersPage() {
         <div className="sample-status-strip"><OrderStatusFilter label="凭证状态分类" value={status} options={VOUCHER_STATUS_OPTIONS} onChange={setStatus} /></div>
         {chips.length > 0 && (
           <div className="fc-filter-bar-filters">
-            {chips.map(c => (
-              <span key={c.key} className="fc-query-chip">
-                {c.label}
-                <button type="button" onClick={c.onRemove} className="text-muted-foreground/70 hover:text-foreground" aria-label={`移除「${c.label}」`}>
-                  <X className="h-3 w-3" />
-                </button>
-              </span>
-            ))}
-            <Button size="sm" variant="ghost" onClick={clearAll}>清空</Button>
+            <QueryChips
+              inline
+              chips={chips.map(c => ({ key: c.key, text: c.label, onClear: c.onRemove }))}
+              onClearAll={clearAll}
+            />
           </div>
         )}
       </div>
 
-      {isError ? <QueryErrorState error={error} onRetry={() => void refetch()} /> : <DataTable fluid virtualized scrollLabel="记账凭证表格" columns={columns} data={list} loading={isLoading} emptyText="暂无凭证，点击「生成本期凭证」" columnStorageKey="acct-vouchers" />}
+      {isError ? <QueryErrorState error={error} onRetry={() => void refetch()} /> : <DataTable fluid virtualized scrollLabel="记账凭证表格" columns={columns} data={list} loading={isLoading} isFetching={isFetching} retainFocusedRow={!!(detailId || reverseTarget || deleteTarget)} emptyText="暂无凭证，点击「生成本期凭证」" columnStorageKey="acct-vouchers" />}
 
       {!isError && !isLoading && data && <ListSummary total={total} unit="张" />}
 

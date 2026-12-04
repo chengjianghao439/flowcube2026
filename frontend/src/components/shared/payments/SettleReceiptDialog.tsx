@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { money } from '@/lib/format'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { AppDialog } from '@/components/shared/AppDialog'
@@ -56,6 +56,7 @@ const balanceLabel = (value: number) => value == null || !Number.isFinite(Number
  * AppDialog 工作区外壳（可拖拽、尺寸记忆、正文区内滚动），分配区随窗口高度自适应。
  */
 export function SettleReceiptDialog({ open, onClose, type, settlementTypes, receipt, target = 'record' }: Props) {
+  const idPrefix = useId()
   const active = useActiveWorkspaceTab()
   const bodyRef = useRef<HTMLDivElement>(null)
   const byStatement = target === 'statement'
@@ -333,11 +334,12 @@ export function SettleReceiptDialog({ open, onClose, type, settlementTypes, rece
               })
             }}
           />
-          <div className="grid grid-cols-[minmax(160px,1fr)_minmax(220px,1.4fr)_1fr_1fr] gap-4">
-            <div className="space-y-1 col-span-2">
-              <Label>{partyLabel} *</Label>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-[minmax(160px,1fr)_minmax(220px,1.4fr)_1fr_1fr]">
+            <div className="space-y-1 sm:col-span-2">
+              <Label htmlFor={`${idPrefix}-party`}>{partyLabel} *</Label>
               <div className="flex items-center gap-2">
                 <Input
+                  id={`${idPrefix}-party`}
                   value={partyName}
                   onChange={(e: React.ChangeEvent<HTMLInputElement>) => { setPartyName(e.target.value); setPartyId(null); setAlloc({}) }}
                   placeholder={`输入${partyLabel}名称`}
@@ -347,34 +349,35 @@ export function SettleReceiptDialog({ open, onClose, type, settlementTypes, rece
               </div>
             </div>
             <div className="space-y-1">
-              <Label>{isContinue ? '可核销余额' : '汇款金额 *'}</Label>
+              <Label htmlFor={`${idPrefix}-amount`}>{isContinue ? '可核销余额' : '汇款金额 *'}</Label>
               <Input
+                id={`${idPrefix}-amount`}
                 type="number" min="0.01" step="0.01" value={amount}
                 onChange={(e: React.ChangeEvent<HTMLInputElement>) => setAmount(e.target.value)}
                 disabled={isContinue}
               />
             </div>
             <div className="space-y-1">
-              <Label>日期 *</Label>
-              <DatePicker value={payDate} onChange={setPayDate} />
+              <Label htmlFor={`${idPrefix}-date`}>日期 *</Label>
+              <DatePicker id={`${idPrefix}-date`} value={payDate} onChange={setPayDate} />
             </div>
           </div>
 
           {!isContinue && (
-            <div className="grid grid-cols-[minmax(160px,1fr)_minmax(220px,1.4fr)_1fr_1fr] gap-4">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-[minmax(160px,1fr)_minmax(220px,1.4fr)_1fr_1fr]">
               <div className="space-y-1">
-                <Label>方式</Label>
+                <Label htmlFor={`${idPrefix}-method`}>方式</Label>
                 <Select value={method} onValueChange={setMethod}>
-                  <SelectTrigger className="h-9 w-full"><SelectValue /></SelectTrigger>
+                  <SelectTrigger id={`${idPrefix}-method`} className="h-9 w-full"><SelectValue /></SelectTrigger>
                   <SelectContent>
                     {['转账', '现金', '支票', '网银', '其他'].map(m => <SelectItem key={m} value={m}>{m}</SelectItem>)}
                   </SelectContent>
                 </Select>
               </div>
               <div className="space-y-1">
-                <Label>{isPayableType(type) ? '付款账户' : '收款账户'} *</Label>
+                <Label htmlFor={`${idPrefix}-account`}>{isPayableType(type) ? '付款账户' : '收款账户'} *</Label>
                 <Select value={accountId} onValueChange={setAccountId} disabled={accountsQuery.isError || !accounts.length}>
-                  <SelectTrigger className="h-9 w-full"><SelectValue placeholder="请选择账户" /></SelectTrigger>
+                  <SelectTrigger id={`${idPrefix}-account`} className="h-9 w-full"><SelectValue placeholder="请选择账户" /></SelectTrigger>
                   <SelectContent>
                     {accounts.map(a => (
                       <SelectItem key={a.id} value={String(a.id)}>
@@ -392,9 +395,9 @@ export function SettleReceiptDialog({ open, onClose, type, settlementTypes, rece
                   : !accounts.length ? <p role="status" className="text-helper">暂无启用的资金账户，请在「资金工作区 → 账户管理」启用账户，或联系有权限的同事处理。</p>
                   : accountId && !accountAvailable ? <p role="alert" className="text-helper">原选账户已不可用，请重新选择。</p> : null}
               </div>
-              <div className="space-y-1 col-span-2">
-                <Label>备注</Label>
-                <Input value={remark} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setRemark(e.target.value)} />
+              <div className="space-y-1 sm:col-span-2">
+                <Label htmlFor={`${idPrefix}-remark`}>备注</Label>
+                <Input id={`${idPrefix}-remark`} value={remark} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setRemark(e.target.value)} />
               </div>
             </div>
           )}

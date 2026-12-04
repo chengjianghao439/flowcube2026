@@ -5,9 +5,9 @@ import ProcurementSupplyDetails from '@/components/shared/ProcurementSupplyDetai
 import { productIdentityColumns } from '@/components/shared/productIdentityColumns'
 import { useMemo, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { X } from 'lucide-react'
 import PageHeader from '@/components/shared/PageHeader'
 import DataTable from '@/components/shared/DataTable'
+import { QueryChips } from '@/components/shared/QueryChips'
 import { Button } from '@/components/ui/button'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { EmptyState } from '@/components/shared/EmptyState'
@@ -31,7 +31,7 @@ export default function ReplenishmentPage() {
   const canAdjustInventory = can(PERMISSIONS.INVENTORY_ADJUST)
 
   // 采纳「建议补货点」：把该行的建议补货点写回补货策略（仅更新 reorder_point，不覆盖 safety/target）
-  const { mutate: adoptReorder } = useMutation({
+  const { mutate: adoptReorder, isPending: adopting } = useMutation({
     mutationFn: ({ row }: { row: ReplenishmentItem }) => saveStockPoliciesApi([
       { productId: row.productId, warehouseId: row.warehouseId, safetyStock: row.safetyStock, targetStock: row.targetStock, reorderPoint: Math.ceil(row.suggestReorderPoint) },
     ]),
@@ -43,11 +43,12 @@ export default function ReplenishmentPage() {
   // 筛选草稿（查询弹窗）与生效值分离：改草稿不触发请求，点「查询」才生效
   const [keyword, setKeyword] = useState('')
   const [warehouseId, setWarehouseId] = useState<number | null>(null)
+  const [warehouseName, setWarehouseName] = useState('')
   const [categoryId, setCategoryId] = useState<number | null>(null)
   const [applied, setApplied] = useState<{ keyword: string; warehouseId: number | null; categoryId: number | null }>({ keyword: '', warehouseId: null, categoryId: null })
   const { data: categoryTree = [] } = useCategoryTree()
 
-  const { data, isLoading, isError, error, refetch } = useQuery({
+  const { data, isLoading, isFetching, isError, error, refetch } = useQuery({
     queryKey: ['replenishment', applied],
     queryFn: () => getReplenishmentApi({
       page: 1,
@@ -87,7 +88,7 @@ export default function ReplenishmentPage() {
       <div className="flex flex-wrap gap-1">
         <ProcurementSupplyDetails supply={r} mode="replenishment"
           menuItems={canAdjustInventory && Math.round(r.suggestReorderPoint) !== Math.round(r.reorderPoint)
-            ? [{ label: '采纳补货点', onClick: () => adoptReorder({ row: r }) }] : []}>
+            ? [{ label: adopting ? '采纳中…' : '采纳补货点', disabled: adopting, onClick: () => { if (!adopting) adoptReorder({ row: r }) } }] : []}>
           <section aria-label="补货点参考" className="space-y-2 border-t pt-4">
             <h3 className="font-medium">补货点参考</h3>
             <dl className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-2">
@@ -104,17 +105,18 @@ export default function ReplenishmentPage() {
 
   // 查询弹窗初始值
   const initialQuery = useMemo<ReplenishmentQueryValues>(() => ({
-    keyword, warehouseId, warehouseName: '', categoryId,
-  }), [keyword, warehouseId, categoryId])
+    keyword, warehouseId, warehouseName, categoryId,
+  }), [keyword, warehouseId, warehouseName, categoryId])
   function applyQuery(v: ReplenishmentQueryValues) {
     setKeyword(v.keyword)
     setWarehouseId(v.warehouseId)
+    setWarehouseName(v.warehouseId ? v.warehouseName : '')
     setCategoryId(v.categoryId)
     setApplied({ keyword: v.keyword, warehouseId: v.warehouseId, categoryId: v.categoryId })
     setQueryOpen(false)
   }
   function reset() {
-    setKeyword(''); setWarehouseId(null); setCategoryId(null)
+    setKeyword(''); setWarehouseId(null); setWarehouseName(''); setCategoryId(null)
     setApplied({ keyword: '', warehouseId: null, categoryId: null })
   }
 
@@ -131,10 +133,10 @@ export default function ReplenishmentPage() {
 
   // 当前生效筛选摘要（可逐项移除）
   const chips = [
-    applied.keyword && { key: 'keyword', label: `关键字：${applied.keyword}`, onRemove: () => { setKeyword(''); setApplied(a => ({ ...a, keyword: '' })) } },
-    applied.warehouseId && { key: 'warehouse', label: `仓库：${applied.warehouseId}`, onRemove: () => { setWarehouseId(null); setApplied(a => ({ ...a, warehouseId: null })) } },
-    applied.categoryId && { key: 'category', label: `分类：${findCatName(categoryTree, applied.categoryId) ?? applied.categoryId}`, onRemove: () => { setCategoryId(null); setApplied(a => ({ ...a, categoryId: null })) } },
-  ].filter(Boolean) as { key: string; label: string; onRemove: () => void }[]
+    applied.keyword && { key: 'keyword', text: `关键字：${applied.keyword}`, onClear: () => { setKeyword(''); setApplied(a => ({ ...a, keyword: '' })) } },
+    applied.warehouseId && { key: 'warehouse', text: `仓库：${warehouseName || `#${applied.warehouseId}`}`, onClear: () => { setWarehouseId(null); setWarehouseName(''); setApplied(a => ({ ...a, warehouseId: null })) } },
+    applied.categoryId && { key: 'category', text: `分类：${findCatName(categoryTree, applied.categoryId) ?? applied.categoryId}`, onClear: () => { setCategoryId(null); setApplied(a => ({ ...a, categoryId: null })) } },
+  ].filter(Boolean) as { key: string; text: string; onClear: () => void }[]
 
   return (
     <div className="space-y-4">
@@ -145,40 +147,31 @@ export default function ReplenishmentPage() {
           <div className="flex items-center gap-2">
             <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
 
-            <Button variant="outline" onClick={() => refetch()}>立即刷新</Button>
+            <Button variant="outline" disabled={isFetching} onClick={() => refetch()}>{isFetching ? '刷新中…' : '立即刷新'}</Button>
           </div>
         }
       />
 
 
-      {chips.length > 0 && (
-        <div className="flex flex-wrap items-center gap-2">
-          {chips.map(c => (
-            <span key={c.key} className="fc-query-chip">
-              {c.label}
-              <button type="button" onClick={c.onRemove} className="text-muted-foreground/70 hover:text-foreground" aria-label={`移除「${c.label}」`}>
-                <X className="h-3 w-3" />
-              </button>
-            </span>
-          ))}
-          <Button size="sm" variant="ghost" onClick={reset}>清空</Button>
-        </div>
-      )}
+      <QueryChips chips={chips} onClearAll={reset} />
 
       {error instanceof ApiClientError && error.status === 403 ? (
         <EmptyState variant="no-permission" description="当前账号无权查看补货建议。" />
       ) : isError ? (
-        <QueryErrorState
-          error={error}
-          onRetry={() => void refetch()}
-          title="补货建议加载失败"
-          description="补货建议数据暂时无法加载，请点击重试或稍后再试"
-        />
+        <div role="alert">
+          <QueryErrorState
+            error={error}
+            onRetry={() => void refetch()}
+            title="补货建议加载失败"
+            description="补货建议数据暂时无法加载，请点击重试或稍后再试"
+          />
+        </div>
       ) : (
         <DataTable fluid columnStorageKey="replenishment" virtualized
           columns={columns}
           data={list}
           loading={isLoading}
+          isFetching={isFetching}
           rowKey="id"
           scrollLabel="补货建议表格"
           emptyState={chips.length ? (

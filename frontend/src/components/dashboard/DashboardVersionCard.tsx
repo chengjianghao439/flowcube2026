@@ -91,7 +91,7 @@ export default function DashboardVersionCard() {
           {showDesktopUpdateButton ? <Button type="button" size="sm" onClick={openDesktopUpdateCenter}><Download />查看更新</Button> : <p className="text-xs leading-5 text-muted-foreground">请在极序 Flow 桌面客户端完成自动更新。</p>}
         </div>}
         <div>
-          <h4 className="mb-2 text-xs font-medium text-muted-foreground">更新内容</h4>
+          <h3 className="mb-2 text-xs font-medium text-muted-foreground">更新内容</h3>
           <div className="whitespace-pre-wrap break-words text-xs leading-6 text-foreground">{isLoading ? '正在加载更新内容…' : isError || !notes ? '暂无说明或获取失败，可点击检查更新重试。' : notes}</div>
         </div>
       </div>

@@ -11,6 +11,6 @@ export function PurchaseOrderOverview({ order }: { order: PurchaseOrder }) {
     { label: '商品明细', value: `${order.items?.length ?? 0} 行`, icon: PackageOpen },
     { label: '采购金额', value: money(order.totalAmount), icon: CircleDollarSign },
   ]}>
-    <div><p className="text-[11px] text-muted-foreground">采购状态</p><div className="mt-1"><StatusBadge type="purchase" status={order.status} /></div></div>
+    <div><p className="text-xs text-muted-foreground">采购状态</p><div className="mt-1"><StatusBadge type="purchase" status={order.status} /></div></div>
   </OrderOverviewStrip>
 }

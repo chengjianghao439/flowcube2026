@@ -14,6 +14,7 @@ import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { getLocationsApi, createLocationApi, updateLocationApi, deleteLocationApi, printLocationLabelApi } from '@/api/locations'
 import { getWarehousesActiveApi } from '@/api/warehouses'
+import { WarehouseSelect } from '@/components/shared/WarehouseSelect'
 import { LOCATION_STATUS_OPTIONS, type Location, type CreateLocationParams } from '@/types/locations'
 import { Button } from '@/components/ui/button'
 import TableActionsMenu from '@/components/shared/TableActionsMenu'
@@ -137,11 +138,11 @@ export default function LocationsPage() {
     { key: 'zone',    title: '库区', render: v => (v as string | null) ?? <span className="text-muted-foreground">—</span> },
     { key: 'aisle',   title: '通道', render: v => (v as string | null) ?? <span className="text-muted-foreground">—</span> },
     { key: 'rack',    title: '货架', render: v => (v as string | null) ?? <span className="text-muted-foreground">—</span> },
-    { key: 'capacity', title: '容量', width: 80 },
+    { key: 'capacity', title: '容量', width: 80, align: 'right', render: v => <span className="tabular-nums">{String(v ?? 0)}</span> },
     { key: 'status', title: '状态', width: 80,
       render: v => <SoftStatusLabel label={STATUS_LABEL[v as number]} tone={activeTone(Number(v) === 1)} /> },
-    { key: 'containerCount', title: '条码数', width: 80,
-      render: v => (v as number | null) ?? 0 },
+    { key: 'containerCount', title: '条码数', width: 80, align: 'right',
+      render: v => <span className="tabular-nums">{(v as number | null) ?? 0}</span> },
   ]
 
   return (
@@ -180,11 +181,12 @@ export default function LocationsPage() {
             primaryDisabled={printMut.isPending && printMut.variables === row.id}
             onPrimaryClick={() => printMut.mutate(row.id)}
             items={[
-              ...(can(PERMISSIONS.LOCATION_UPDATE) ? [{ label: '编辑', onClick: () => helpers.openEdit(row) }] : []),
+              ...(can(PERMISSIONS.LOCATION_UPDATE) ? [{ label: '编辑', afterMenuClose: true, onClick: () => helpers.openEdit(row) }] : []),
               ...(can(PERMISSIONS.LOCATION_DELETE) ? [{
                 label: '删除',
                 destructive: true,
                 separatorBefore: true,
+                afterMenuClose: true,
                 onClick: () => helpers.openDelete(row),
               }] : []),
             ]}
@@ -195,16 +197,16 @@ export default function LocationsPage() {
           <div className="space-y-3 py-2">
             <div>
               <Label htmlFor="location-warehouse">仓库</Label>
-              <Select disabled={locked || !!editing} value={String(form.warehouseId || '')} onValueChange={v => !locked && set('warehouseId', +v)}>
-                <SelectTrigger id="location-warehouse" className="mt-1"><SelectValue placeholder="选择仓库" /></SelectTrigger>
-                <SelectContent>
-                  {(whData ?? []).map((w: { id: number; name: string }) => (
-                    <SelectItem key={w.id} value={String(w.id)}>{w.name}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              <WarehouseSelect
+                id="location-warehouse"
+                disabled={locked || !!editing}
+                value={form.warehouseId || null}
+                onChange={id => !locked && set('warehouseId', id ?? 0)}
+                placeholder="选择仓库"
+                className="mt-1"
+              />
             </div>
-            <div className="grid grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
               <div><Label htmlFor="location-zone">库区</Label><Input id="location-zone" className="mt-1" placeholder="如 A" value={form.zone ?? ''} onChange={e => set('zone', e.target.value)} /></div>
               <div><Label htmlFor="location-aisle">通道</Label><Input id="location-aisle" className="mt-1" placeholder="如 01" value={form.aisle ?? ''} onChange={e => set('aisle', e.target.value)} /></div>
               <div><Label htmlFor="location-rack">货架</Label><Input id="location-rack" className="mt-1" placeholder="如 01" value={form.rack ?? ''} onChange={e => set('rack', e.target.value)} /></div>

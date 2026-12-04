@@ -5,7 +5,9 @@ const { recordAuthAudit, AUTH_AUDIT_EVENT } = require('./auth-audit.service')
 async function getCurrentAuthUser(userId, options = {}) {
   const { allowInactive = false } = options
   const [[user]] = await pool.query(
-    `SELECT id, username, real_name, role_id, role_name, avatar, is_active, token_version
+    `SELECT id, username, real_name, role_id, role_name, avatar, avatar_updated_at,
+            (avatar_data IS NOT NULL AND avatar_data <> '') AS has_avatar,
+            is_active, token_version
        FROM sys_users
       WHERE id = ? AND deleted_at IS NULL`,
     [userId],

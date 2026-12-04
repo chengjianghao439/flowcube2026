@@ -4,6 +4,7 @@
  * 替代各页面重复的 `rounded-2xl border border-border bg-card p-4` 结构。
  */
 import type { ReactNode } from 'react'
+import { cn } from '@/lib/utils'
 
 interface PdaCardProps {
   children: ReactNode
@@ -22,25 +23,27 @@ const PADDING = { sm: 'p-3', md: 'p-4', lg: 'p-5' }
 
 export default function PdaCard({
   children,
-  className = '',
+  className,
   active = false,
   done = false,
   onClick,
   padding = 'md',
 }: PdaCardProps) {
-  const base = 'rounded-2xl border transition-all motion-reduce:transition-none'
+  const base = 'rounded-2xl border text-card-foreground transition-all motion-reduce:transition-none'
   const state = active
     ? 'border-primary bg-primary/5'
     : done
       ? 'border-success/30 bg-success/5'
       : 'border-border bg-card'
-  const interact = onClick ? 'cursor-pointer motion-safe:active:scale-[0.98] hover:shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring' : ''
+  const interact = onClick
+    ? 'w-full text-left cursor-pointer motion-safe:active:scale-[0.98] hover:shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring'
+    : ''
 
   const Tag = onClick ? 'button' : 'div'
 
   return (
     <Tag
-      className={`${base} ${state} ${interact} ${PADDING[padding]} ${className}`}
+      className={cn(base, state, interact, PADDING[padding], className)}
       onClick={onClick}
       // 仅按钮需要 type 属性
       {...(onClick ? { type: 'button' as const } : {})}

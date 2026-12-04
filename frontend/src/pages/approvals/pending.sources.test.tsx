@@ -40,7 +40,7 @@ function answer(config: InternalAxiosRequestConfig, data = payload()) {
 test.each([P.APPROVAL_TASK_VIEW, P.PURCHASE_ORDER_APPROVE, P.INVENTORY_DISPOSAL_APPROVE, P.FINANCE_EXPENSE_APPROVE])('任一岗位%s菜单/路由/两首页卡片与hook入口一致', async permission => {
   const permissions = [permission]
   const route = getRouteByPath('/approvals/pending')!
-  expect(hasPermission(permissions, route.permission, 5)).toBe(true)
+  expect(hasPermission(permissions, route.permission!, 5)).toBe(true)
   expect(JSON.stringify(buildTopNavSections(required => hasPermission(permissions, required, 5)))).toContain('/approvals/pending')
   for (const id of ['kpi-approval-count', 'list-pending-approvals']) expect(hasPermission(permissions, WIDGETS.find(w => w.id === id)!.permission!, 5)).toBe(true)
   useAuthStore.getState().updateUser({ permissions })
@@ -53,7 +53,7 @@ test('只有VIEW没有任何原审核/引擎查看权时不读取来源，撤权
   draw(); await flush(); await flush(); expect(host.textContent).toContain('PO-A')
   act(() => useAuthStore.getState().updateUser({ permissions: [P.PURCHASE_ORDER_VIEW] })); await flush()
   expect(host.textContent).not.toContain('PO-A'); expect(transport).toHaveBeenCalledOnce()
-  expect(hasPermission([P.PURCHASE_ORDER_VIEW], getRouteByPath('/approvals/pending')!.permission, 5)).toBe(false)
+  expect(hasPermission([P.PURCHASE_ORDER_VIEW], getRouteByPath('/approvals/pending')!.permission!, 5)).toBe(false)
 })
 test.each(['page', 'brief'] as const)('%s已显示A后合法server切换无需draw，隐藏A再fresh，账号晚响应不串单', async kind => {
   let resolve!: (value: ReturnType<typeof answer>) => void

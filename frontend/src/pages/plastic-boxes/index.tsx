@@ -1,6 +1,6 @@
 import { ReportTable } from '@/components/shared/ReportTable'
 import { productIdentityColumns } from '@/components/shared/productIdentityColumns'
-import { useRef, useState, type ReactNode } from 'react'
+import { useId, useRef, useState, type ReactNode } from 'react'
 import { Input } from '@/components/ui/input'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Label } from '@/components/ui/label'
@@ -56,6 +56,7 @@ export default function PlasticBoxesPage() {
   const [product, setProduct] = useState<FinderResult | null>(null)
   const [warehouse, setWarehouse] = useState<FinderResult | null>(null)
   const [productFinderOpen, setProductFinderOpen] = useState(false)
+  const markDirtyRef = useRef<(() => void) | null>(null)
   const qc = useQueryClient()
   const { can } = usePermission()
   const canRepack = can(PERMISSIONS.INVENTORY_CONTAINER_SPLIT)
@@ -128,19 +129,19 @@ export default function PlasticBoxesPage() {
     { key: 'barcode', title: '条码', width: 140, render: v => <span className="text-doc-code">{String(v)}</span> },
     ...productIdentityColumns(),
     { key: 'warehouseName', title: '仓库', width: 140 },
-    { key: 'remainingQty', title: '当前数量', width: 80, render: v => <span className="font-semibold">{String(v)}</span> },
+    { key: 'remainingQty', title: '当前数量', width: 92, align: 'right', render: v => <span className="font-semibold tabular-nums">{String(v)}</span> },
     {
       key: 'status', title: '状态', width: 80,
       render: v => Number(v) === 1
         ? <SoftStatusLabel label="在库" tone="active" />
         : <SoftStatusLabel label="空置" tone="draft" />,
     },
-    { key: 'createdAt', title: '创建时间', width: 150, render: v => formatDisplayDateTime(v) },
+    { key: 'createdAt', title: '创建时间', width: 150, render: v => <span className="tabular-nums">{formatDisplayDateTime(v)}</span> },
   ]
 
   return (
     <>
-      {recovery.error && <div role="alert" className="mb-3 rounded-md border border-warning/30 p-3 text-sm">{recovery.error}<Button size="sm" variant="outline" onClick={recovery.reload}>重新读取恢复记录</Button></div>}
+      {recovery.error && <div role="alert" className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-warning/30 bg-warning/10 p-3 text-sm text-warning-ink"><span>{recovery.error}</span><Button size="sm" variant="outline" onClick={recovery.reload}>重新读取恢复记录</Button></div>}
       {recovery.records.map(record => <RecoveryNoticeView key={record.requestKey} record={record} recovery={recovery} canRepack={canRepack} onOpen={() => { void openOriginal(record) }} />)}
       <BaseCrudPage<PlasticBox>
         title="塑料盒管理"
@@ -175,6 +176,7 @@ export default function PlasticBoxesPage() {
         renderActions={(row, helpers) => (
           <TableActionsMenu
             primaryLabel="详情"
+            rowLabel={row.barcode}
             primaryVariant="outline"
             onPrimaryClick={() => selectDetail(row)}
             items={[
@@ -193,6 +195,7 @@ export default function PlasticBoxesPage() {
               ...(canRepack && row.remainingQty === 0 ? [{
                 label: '删除',
                 destructive: true,
+                afterMenuClose: true,
                 onClick: () => helpers.openDelete(row),
               }] : []),
             ]}
@@ -202,7 +205,7 @@ export default function PlasticBoxesPage() {
           <div className="space-y-4">
             <div className="space-y-1.5">
               <Label htmlFor="plastic-box-product">绑定商品 *</Label>
-              <PickerField id="plastic-box-product" disabled={locked} value={product?.name ?? ''} placeholder="点击选择商品…" onOpen={() => { if (!locked) setProductFinderOpen(true) }} />
+              <PickerField id="plastic-box-product" disabled={locked} value={product?.name ?? ''} placeholder="点击选择商品…" onOpen={() => { if (!locked) { markDirtyRef.current = markDirty; setProductFinderOpen(true) } }} />
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="plastic-box-warehouse">所属仓库 *</Label>
@@ -214,10 +217,10 @@ export default function PlasticBoxesPage() {
                 placeholder="选择仓库"
               />
             </div>
-            <ProductFinder open={productFinderOpen && !locked} onClose={() => setProductFinderOpen(false)} onConfirm={(p) => { if (!locked) { markDirty(); setProduct(p); setProductFinderOpen(false) } }} />
           </div>
         )}
         submitForm={() => {
+          setProductFinderOpen(false)
           if (!product) { toast.warning('请选择商品'); throw { response: { data: { message: '请选择商品' } } } }
           if (!warehouse) { toast.warning('请选择仓库'); throw { response: { data: { message: '请选择仓库' } } } }
           return createPlasticBoxApi({
@@ -230,6 +233,11 @@ export default function PlasticBoxesPage() {
           }, { skipGlobalError: true })
         }}
         formTitle={() => '新建塑料盒'}
+      />
+      <ProductFinder
+        open={productFinderOpen}
+        onClose={() => setProductFinderOpen(false)}
+        onConfirm={(p) => { markDirtyRef.current?.(); setProduct(p); setProductFinderOpen(false) }}
       />
       <DetailDialog
         key={detailTarget?.id ?? 'none'}
@@ -270,98 +278,105 @@ function DetailDialog({
   }
 
   return (
-    <Dialog open={!!box} onOpenChange={(v) => { if (!v) onClose() }}>
-      <DialogContent className="fc-form-dialog fc-order-activity max-w-5xl">
-        <DialogHeader>
-          <DialogTitle>塑料盒详情 · {box?.barcode}</DialogTitle>
-        </DialogHeader>
-        <div className="fc-form-dialog-body fc-order-activity-body min-h-0 min-w-0 space-y-4 overflow-y-auto pt-4">
-          <div className="flex items-center justify-between gap-3">
-            <div className="text-sm text-muted-foreground">
-              {box?.productName ? `绑定商品：${box.productName} (${box.productCode})` : '未绑定商品'}
-              {box?.warehouseName ? ` · ${box.warehouseName}` : ''}
-              {` · 当前数量 ${box?.remainingQty ?? 0}`}
+    <>
+      <Dialog open={!!box} onOpenChange={(v) => { if (!v && !pending) onClose() }}>
+        <DialogContent className="fc-form-dialog fc-order-activity max-w-5xl">
+          <DialogHeader>
+            <DialogTitle>塑料盒详情 · {box?.barcode}</DialogTitle>
+          </DialogHeader>
+          <div className="fc-form-dialog-body fc-order-activity-body min-h-0 min-w-0 space-y-4 overflow-y-auto pt-4">
+            <div className="flex items-center justify-between gap-3">
+              <div className="text-sm text-muted-foreground tabular-nums">
+                {box?.productName ? `绑定商品：${box.productName} (${box.productCode})` : '未绑定商品'}
+                {box?.warehouseName ? ` · ${box.warehouseName}` : ''}
+                {` · 当前数量 ${box?.remainingQty ?? 0}`}
+              </div>
+              {/* 可执行入口按权限显示：只有「库存容器拆分」权限才给还原按钮（后端守卫仍然保留） */}
+              {canRepack && (
+                <Button variant="outline" size="sm" onClick={() => setRepackOpen(true)} disabled={!(box?.remainingQty ?? 0)}>
+                  还原整件
+                </Button>
+              )}
             </div>
-            {/* 可执行入口按权限显示：只有「库存容器拆分」权限才给还原按钮（后端守卫仍然保留） */}
-            {canRepack && (
-              <Button variant="outline" size="sm" onClick={() => setRepackOpen(true)} disabled={!(box?.remainingQty ?? 0)}>
-                还原整件
-              </Button>
-            )}
-          </div>
 
-          {/* 来源贡献（批 A）：累计贡献，非当前批次余量 */}
-          <div className="fc-container-source-section border-y border-border py-3">
-            <div className="mb-2 text-xs font-medium text-muted-foreground">
-              来源贡献（累计口径，非当前余量{sourcesQuery.data?.mixedBatch ? '；本盒为混合来源' : ''}）
+            {/* 来源贡献（批 A）：累计贡献，非当前批次余量 */}
+            <div className="fc-container-source-section border-y border-border py-3">
+              <div className="mb-2 text-xs font-medium text-muted-foreground">
+                来源贡献（累计口径，非当前余量{sourcesQuery.data?.mixedBatch ? '；本盒为混合来源' : ''}）
+              </div>
+              {sourcesQuery.isError ? (
+                <QueryErrorState error={sourcesQuery.error} onRetry={() => { void sourcesQuery.refetch() }} title="来源贡献加载失败" compact />
+              ) : sourcesQuery.isLoading ? (
+                <div role="status" className="text-xs text-muted-foreground">加载中…</div>
+              ) : !sourcesQuery.data?.sources?.length ? (
+                <div className="text-xs text-muted-foreground">暂无来源记录</div>
+              ) : (
+                <div className="min-w-0 overflow-x-auto">
+                  <ReportTable className="fc-table-compact w-full">
+                    <thead>
+                      <tr className="border-b text-left text-muted-foreground">
+                        <th className="font-medium">来源条码</th>
+                        <th className="font-medium">来源批次</th>
+                        <th className="font-medium text-right">累计贡献</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {sourcesQuery.data.sources.map((s) => (
+                        <tr key={s.sourceContainerId} className="border-b last:border-0">
+                          <td className="font-mono">{s.sourceBarcode ?? `#${s.sourceContainerId}`}</td>
+                          <td className="text-muted-foreground">{s.sourceBatchNo ?? '—'}</td>
+                          <td className="text-right tabular-nums">{s.contributedQty}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </ReportTable>
+                </div>
+              )}
             </div>
-            {sourcesQuery.isError ? (
-              <QueryErrorState error={sourcesQuery.error} onRetry={() => { void sourcesQuery.refetch() }} title="来源贡献加载失败" compact />
-            ) : sourcesQuery.isLoading ? (
-              <div className="text-xs text-muted-foreground">加载中…</div>
-            ) : !sourcesQuery.data?.sources?.length ? (
-              <div className="text-xs text-muted-foreground">暂无来源记录</div>
-            ) : (
-              <ReportTable className="fc-table-compact w-full">
-                <thead>
-                  <tr className="border-b text-left text-muted-foreground">
-                    <th className="font-medium">来源条码</th>
-                    <th className="font-medium">来源批次</th>
-                    <th className="font-medium text-right">累计贡献</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {sourcesQuery.data.sources.map((s) => (
-                    <tr key={s.sourceContainerId} className="border-b last:border-0">
-                      <td className="font-mono">{s.sourceBarcode ?? `#${s.sourceContainerId}`}</td>
-                      <td className="text-muted-foreground">{s.sourceBatchNo ?? '—'}</td>
-                      <td className="text-right tabular-nums">{s.contributedQty}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </ReportTable>
-            )}
-          </div>
 
-          {recovery.records.map(original => <RecoveryNoticeView key={original.requestKey} record={original} recovery={recovery} canRepack={canRepack} />)}
+            {recovery.records.map(original => <RecoveryNoticeView key={original.requestKey} record={original} recovery={recovery} canRepack={canRepack} />)}
 
-          <h3 className="text-sm font-semibold">塑料盒流水</h3>
-          <div className="min-w-0 overflow-x-auto">
-            {isError ? (
-              <QueryErrorState error={error} onRetry={() => { void refetch() }} title="塑料盒流水加载失败" compact />
-            ) : isLoading ? (
-              <div className="py-8 text-center text-sm text-muted-foreground">加载中…</div>
-            ) : !data?.length ? (
-              <EmptyState variant="no-data" title="暂无流水" compact />
-            ) : (
-              <ReportTable className="fc-table-compact w-full">
-                <thead>
-                  <tr className="border-b text-left text-muted-foreground">
-                    <th className="font-medium">时间</th>
-                    <th className="font-medium">类型</th>
-                    <th className="font-medium text-right">数量</th>
-                    <th className="font-medium">备注</th>
-                    <th className="font-medium">操作人</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {data.map((m, i) => (
-                    <tr key={i} className="border-b last:border-0">
-                      <td className="whitespace-nowrap">{formatDisplayDateTime(m.createdAt)}</td>
-                      <td>
-                        <SoftStatusLabel label={m.moveTypeName ?? TYPE_NAMES[m.type] ?? `类型${m.type}`} tone={TYPE_TONE[m.type] ?? 'info'} />
-                      </td>
-                      <td className="text-right tabular-nums">{m.qty}</td>
-                      <td className="text-muted-foreground">{m.remark ?? '—'}</td>
-                      <td>{m.operatorName ?? '—'}</td>
+            <h3 className="text-sm font-semibold">塑料盒流水</h3>
+            <div className="min-w-0 overflow-x-auto">
+              {isError ? (
+                <QueryErrorState error={error} onRetry={() => { void refetch() }} title="塑料盒流水加载失败" compact />
+              ) : isLoading ? (
+                <div role="status" className="py-8 text-center text-sm text-muted-foreground">加载中…</div>
+              ) : !data?.length ? (
+                <EmptyState variant="no-data" title="暂无流水" compact />
+              ) : (
+                <ReportTable className="fc-table-compact w-full">
+                  <thead>
+                    <tr className="border-b text-left text-muted-foreground">
+                      <th className="font-medium">时间</th>
+                      <th className="font-medium">类型</th>
+                      <th className="font-medium text-right">数量</th>
+                      <th className="font-medium">备注</th>
+                      <th className="font-medium">操作人</th>
                     </tr>
-                  ))}
-                </tbody>
-              </ReportTable>
-            )}
+                  </thead>
+                  <tbody>
+                    {data.map((m, i) => (
+                      <tr key={i} className="border-b last:border-0">
+                        <td className="whitespace-nowrap tabular-nums">{formatDisplayDateTime(m.createdAt)}</td>
+                        <td>
+                          <SoftStatusLabel label={m.moveTypeName ?? TYPE_NAMES[m.type] ?? `类型${m.type}`} tone={TYPE_TONE[m.type] ?? 'info'} />
+                        </td>
+                        <td className="text-right tabular-nums">{m.qty}</td>
+                        <td className="text-muted-foreground">{m.remark ?? '—'}</td>
+                        <td>{m.operatorName ?? '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </ReportTable>
+              )}
+            </div>
           </div>
-        </div>
-      </DialogContent>
+          <DialogFooter>
+            <Button variant="outline" onClick={onClose}>关闭</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       {box && (
         <RepackDialog
           open={repackOpen}
@@ -373,7 +388,7 @@ function DetailDialog({
           recoveryNotice={recovery.records.map(original => <RecoveryNoticeView key={original.requestKey} record={original} recovery={recovery} canRepack={canRepack} />)}
         />
       )}
-    </Dialog>
+    </>
   )
 }
 
@@ -390,6 +405,7 @@ function RepackDialog({
   locked: boolean
   recoveryNotice: ReactNode
 }) {
+  const fieldId = useId()
   const [mode, setMode] = useState<'quick' | 'list'>('quick')
   const [perBoxQty, setPerBoxQty] = useState('1')
   const [boxCount, setBoxCount] = useState('1')
@@ -415,43 +431,44 @@ function RepackDialog({
   else if (boxTotal > 100) error = '一次最多还原 100 箱'
 
   return (
-    <Dialog open={open} onOpenChange={(v) => { if (!v) onClose() }}>
+    <Dialog open={open} onOpenChange={(v) => { if (!v && !pending) onClose() }}>
       <DialogContent className="fc-form-dialog max-w-md">
-        <DialogHeader description={<>盒内余量 {remaining}，将按填写数量生成独立整件码，余量留在盒内。</>}><DialogTitle>还原整件 · {box.barcode}</DialogTitle></DialogHeader>
+        <DialogHeader description={<>盒内余量 <span className="tabular-nums">{remaining}</span>，将按填写数量生成独立整件码，余量留在盒内。</>}><DialogTitle>还原整件 · {box.barcode}</DialogTitle></DialogHeader>
         <div className="fc-form-dialog-body space-y-3">
           {recoveryNotice}
 
           <div className="flex gap-2">
-            <button type="button" disabled={locked}
-              className={`flex-1 rounded-md border px-3 py-1.5 text-xs ${mode === 'quick' ? 'border-primary bg-primary/10 font-semibold' : 'border-border'} disabled:opacity-50`}
+            <button type="button" disabled={locked} aria-pressed={mode === 'quick'}
+              className={`flex-1 rounded-md border px-3 py-1.5 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 ${mode === 'quick' ? 'border-primary bg-primary/10 font-semibold' : 'border-border'} disabled:opacity-50`}
               onClick={() => setMode('quick')}>等量快捷</button>
-            <button type="button" disabled={locked}
-              className={`flex-1 rounded-md border px-3 py-1.5 text-xs ${mode === 'list' ? 'border-primary bg-primary/10 font-semibold' : 'border-border'} disabled:opacity-50`}
+            <button type="button" disabled={locked} aria-pressed={mode === 'list'}
+              className={`flex-1 rounded-md border px-3 py-1.5 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 ${mode === 'list' ? 'border-primary bg-primary/10 font-semibold' : 'border-border'} disabled:opacity-50`}
               onClick={() => setMode('list')}>逐箱清单</button>
           </div>
           {mode === 'quick' ? (
             <div className="flex gap-2">
               <div className="flex-1 space-y-1">
-                <Label className="text-xs text-muted-foreground">每箱数量</Label>
-                <Input type="number" inputMode="decimal" min={1} value={perBoxQty} disabled={locked} onChange={(e) => setPerBoxQty(e.target.value)} />
+                <Label htmlFor={`${fieldId}-per-box`} className="text-xs text-muted-foreground">每箱数量</Label>
+                <Input id={`${fieldId}-per-box`} type="number" inputMode="decimal" min={1} value={perBoxQty} disabled={locked} onChange={(e) => setPerBoxQty(e.target.value)} />
               </div>
               <div className="flex-1 space-y-1">
-                <Label className="text-xs text-muted-foreground">箱数</Label>
-                <Input type="number" inputMode="numeric" min={1} max={100} value={boxCount} disabled={locked} onChange={(e) => setBoxCount(e.target.value)} />
+                <Label htmlFor={`${fieldId}-box-count`} className="text-xs text-muted-foreground">箱数</Label>
+                <Input id={`${fieldId}-box-count`} type="number" inputMode="numeric" min={1} max={100} value={boxCount} disabled={locked} onChange={(e) => setBoxCount(e.target.value)} />
               </div>
             </div>
           ) : (
             <div className="space-y-1">
-              <Label className="text-xs text-muted-foreground">逐箱数量（空格或逗号分隔，每箱可不同）</Label>
-              <Input type="text" value={itemsStr} disabled={locked} onChange={(e) => setItemsStr(e.target.value)} placeholder="如 30 25 25" />
+              <Label htmlFor={`${fieldId}-items`} className="text-xs text-muted-foreground">逐箱数量（空格或逗号分隔，每箱可不同）</Label>
+              <Input id={`${fieldId}-items`} type="text" value={itemsStr} disabled={locked} onChange={(e) => setItemsStr(e.target.value)} placeholder="如 30 25 25" />
             </div>
           )}
-          <p className="text-xs text-muted-foreground">将生成 <span className="font-semibold text-foreground">{boxTotal}</span> 个整件码，合计 <span className="font-semibold text-foreground">{sum}</span>，盒内留 <span className="font-semibold text-foreground">{Math.max(0, remaining - sum)}</span></p>
-          {error && <p className="text-xs text-destructive-ink">{error}</p>}
+          <p className="text-xs text-muted-foreground tabular-nums">将生成 <span className="font-semibold text-foreground">{boxTotal}</span> 个整件码，合计 <span className="font-semibold text-foreground">{sum}</span>，盒内留 <span className="font-semibold text-foreground">{Math.max(0, remaining - sum)}</span></p>
+          {error && <p role="alert" className="text-xs text-destructive-ink">{error}</p>}
         </div>
         <DialogFooter>
             <Button variant="outline" onClick={onClose}>取消</Button>
             <Button
+              loading={pending}
               disabled={pending || !!error || locked}
               onClick={() => onSubmit(mode === 'list' ? { items: listQtys } : { perBoxQty: perNum, boxCount: cntNum })}
             >

@@ -1,4 +1,5 @@
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
+import { EmptyState } from '@/components/shared/EmptyState'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { FilterCard } from '@/components/shared/FilterCard'
 import { useState } from 'react'
@@ -38,7 +39,7 @@ function ContainerBlock({ data }: { data: Awaited<ReturnType<typeof getContainer
         </div>
       </div>
 
-      <div className="grid grid-cols-2 gap-x-8 gap-y-2 text-sm">
+      <div className="grid grid-cols-1 gap-x-8 gap-y-2 text-sm sm:grid-cols-2">
         <div className="flex items-center gap-2">
           <span className="text-muted-foreground">商品编码：</span>
           <span className="font-mono">{data.productCode}</span>
@@ -68,8 +69,8 @@ function ContainerBlock({ data }: { data: Awaited<ReturnType<typeof getContainer
 
 function ContainerKindIcon({ kind }: { kind?: 'inventory' | 'plastic_box' }) {
   return kind === 'plastic_box'
-    ? <Layers className="h-5 w-5 text-primary" />
-    : <Package className="h-5 w-5 text-primary" />
+    ? <Layers className="h-5 w-5 text-primary" aria-hidden="true" />
+    : <Package className="h-5 w-5 text-primary" aria-hidden="true" />
 }
 
 function LogRow({ item }: { item: ContainerLogItem }) {
@@ -88,7 +89,7 @@ function LogRow({ item }: { item: ContainerLogItem }) {
         <div className={`font-medium tabular-nums ${item.qty < 0 ? 'text-destructive-ink' : ''}`}>
           {item.qty > 0 ? '+' : ''}{Number(item.qty)}
         </div>
-        <div className="text-xs text-muted-foreground">{formatDisplayDateTime(item.createdAt)}</div>
+        <div className="text-xs text-muted-foreground tabular-nums">{formatDisplayDateTime(item.createdAt)}</div>
         {item.operatorName && <div className="text-xs text-muted-foreground">操作人 {item.operatorName}</div>}
       </div>
     </div>
@@ -143,9 +144,9 @@ export default function TracePage() {
             className="w-full font-mono" aria-label="库存或塑料盒条码"
           />
         </div>
-        <Button onClick={() => void handleTrace()} disabled={loading}>
-          <Search className="mr-2 h-4 w-4" />
-          {loading ? '查询中...' : '查询'}
+        <Button onClick={() => void handleTrace()} loading={loading} disabled={loading}>
+          {!loading && <Search className="mr-2 h-4 w-4" aria-hidden="true" />}
+          {loading ? '查询中…' : '查询'}
         </Button>
       </FilterCard>
 
@@ -165,11 +166,11 @@ export default function TracePage() {
           {loading && <p role="status" className="text-sm text-muted-foreground">正在加载条码流水…</p>}
           {!loading && !error && <div className="rounded-lg border bg-card">
             <div className="flex items-center gap-2 border-b px-4 py-2">
-              <History className="h-4 w-4 text-muted-foreground" />
-              <h3 className="text-sm font-medium">条码流水（{logs.length} 条）</h3>
+              <History className="h-4 w-4 text-muted-foreground" aria-hidden="true" />
+              <h3 className="text-sm font-medium tabular-nums">条码流水（{logs.length} 条）</h3>
             </div>
             {logs.length === 0 ? (
-              <div className="p-8 text-center text-muted-foreground">该条码暂无流水记录</div>
+              <EmptyState variant="no-data" title="该条码暂无流水记录" description="" compact />
             ) : (
               <div className="divide-y">
                 {logs.map((item, idx) => (
@@ -182,12 +183,11 @@ export default function TracePage() {
       )}
 
       {!container && !error && !loading && (
-        <div className="flex flex-col items-center justify-center rounded-lg border border-dashed p-12 text-center">
-          <Package className="mb-2 h-8 w-8 text-muted-foreground" />
-          <p className="text-sm text-muted-foreground">
-            输入条码开始追溯。可按扫描枪扫码，或手动输入库存条码 / 塑料盒条码。
-          </p>
-        </div>
+        <EmptyState
+          icon={<Package className="h-8 w-8" aria-hidden="true" />}
+          description="输入条码开始追溯。可按扫描枪扫码，或手动输入库存条码 / 塑料盒条码。"
+          className="rounded-lg border border-dashed bg-card"
+        />
       )}
     </div>
   )

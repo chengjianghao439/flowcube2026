@@ -120,11 +120,15 @@ export function StatementDetailDialog({ open, onClose, statementId, type }: Prop
                 <th className="px-2 py-1.5 text-right">已{isPayable ? '付' : '收'}</th>
                 <th className="px-2 py-1.5 text-right">余额</th>
                 <th className="px-2 py-1.5 text-left">到期日</th>
-                {detail?.status === 1 && can(PERMISSIONS.PAYMENT_EXECUTE) && <th className="px-2 py-1.5"></th>}
+                {detail?.status === 1 && can(PERMISSIONS.PAYMENT_EXECUTE) && <th className="px-2 py-1.5 text-right"><span className="sr-only">操作</span></th>}
               </tr>
             </thead>
             <tbody>
-              {detail?.items?.map(it => (
+              {query.isFetching && !detail ? (
+                <tr><td colSpan={6} className="px-2 py-8 text-center text-muted-foreground">正在加载对账单明细…</td></tr>
+              ) : detail && !detail.items?.length ? (
+                <tr><td colSpan={6} className="px-2 py-8 text-center text-muted-foreground">该对账单暂无明细</td></tr>
+              ) : detail?.items?.map(it => (
                 <tr key={it.recordId} className="border-t">
                   <td className="px-2 py-1.5"><FinanceOrderLink {...it} enabled={canNavigate && it.type === type} onNavigate={onClose} /></td>
                   <td className="px-2 py-1.5 text-right tabular-nums">{money(it.totalAmount)}</td>

@@ -1,12 +1,36 @@
 const { Router } = require('express')
+const multer = require('multer')
 const { z } = require('zod')
 const usersController = require('./users.controller')
 const { authMiddleware, requirePermission } = require('../../middleware/auth')
 const { PERMISSIONS } = require('../../constants/permissions')
 const { validatePositiveIntParam } = require('../../utils/route')
+const AppError = require('../../utils/AppError')
 
 const router = Router()
 const checkId = validatePositiveIntParam('id', '用户编号')
+
+const avatarUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { files: 1, fields: 0, fieldArrayIndexLimit: 0, fileSize: 2 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    const allowed = ['image/png', 'image/jpeg', 'image/webp']
+    if (allowed.includes(file.mimetype)) cb(null, true)
+    else cb(new AppError('仅支持 PNG / JPEG / WebP 图片（≤2MB）', 400, 'AVATAR_TYPE_UNSUPPORTED'))
+  },
+})
+
+function handleAvatarUpload(req, res, next) {
+  avatarUpload.single('file')(req, res, (err) => {
+    if (err) {
+      if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+        return next(new AppError('头像文件超过 2MB 上限', 400, 'AVATAR_TOO_LARGE'))
+      }
+      return next(err)
+    }
+    next()
+  })
+}
 
 function validateBody(schema) {
   return (req, res, next) => {
@@ -46,13 +70,28 @@ const resetPasswordSchema = z.object({
   newPassword: z.string().min(6, '新密码至少 6 位').max(100),
 })
 
+// 本人自助资料更新：strict() 拒绝角色/账号/部门/启用/自行审批等任何提权字段
+const updateMyProfileSchema = z.object({
+  realName: z.string().trim().min(1, '姓名不能为空').max(50, '姓名最多 50 个字符'),
+  phone: z.string().trim().max(30, '联系电话最多 30 个字符').optional().default(''),
+  email: z.string().trim().max(100, '邮箱最多 100 个字符')
+    .refine(v => !v || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v), '邮箱格式不正确')
+    .optional().default(''),
+  jobTitle: z.string().trim().max(60, '岗位/职务最多 60 个字符').optional().default(''),
+  bio: z.string().trim().max(200, '个人简介最多 200 个字符').optional().default(''),
+}).strict()
+
 router.use(authMiddleware)
 
 router.get('/',              requirePermission(PERMISSIONS.USER_VIEW), usersController.list)
 router.get('/assignable-roles', usersController.assignableRoles)
 router.get('/options',       usersController.options)
-// 登录者查看自己的信息与仓库授权，不要求其拥有管理其他用户的 user.view。
+// 登录者查看与维护自己的个人资料、头像与仓库授权，不要求其拥有管理其他用户的 user.view / user.update。
 router.get('/me',            usersController.myDetail)
+router.put('/me',            validateBody(updateMyProfileSchema), usersController.updateMyProfile)
+router.get('/me/avatar',     usersController.myAvatar)
+router.post('/me/avatar',    handleAvatarUpload, usersController.uploadMyAvatar)
+router.delete('/me/avatar',  usersController.removeMyAvatar)
 router.get('/me/warehouse-scope', usersController.myWarehouseScope)
 router.get('/:id',           requirePermission(PERMISSIONS.USER_VIEW), checkId, usersController.detail)
 router.post('/',             requirePermission(PERMISSIONS.USER_CREATE), validateBody(createSchema),        usersController.create)

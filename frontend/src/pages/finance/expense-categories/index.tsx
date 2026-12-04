@@ -21,7 +21,7 @@ export default function ExpenseCategoriesPage() {
   const columns: TableColumn<ExpenseCategory>[] = [
     { key: 'code', title: '编码', width: 120, render: v => <span className="text-doc-code">{String(v)}</span> },
     { key: 'name', title: '类别名称', width: 180 },
-    { key: 'sortOrder', title: '排序', width: 80 },
+    { key: 'sortOrder', title: '排序', width: 80, align: 'right', render: v => <span className="tabular-nums">{String(v ?? 0)}</span> },
     { key: 'isActive', title: '状态', width: 90, render: (_, row) => {
       const c = row as ExpenseCategory
       return <SoftStatusLabel label={c.isActive ? '启用' : '停用'} tone={activeTone(c.isActive)} />
@@ -54,7 +54,7 @@ export default function ExpenseCategoriesPage() {
           </div>
           <div className="space-y-1">
             <Label htmlFor="expense-category-sort">排序</Label>
-            <Input id="expense-category-sort" type="number" value={form.sortOrder} onChange={(e) => setForm(f => ({ ...f, sortOrder: e.target.value }))} />
+            <Input id="expense-category-sort" type="number" className="text-right tabular-nums" value={form.sortOrder} onChange={(e) => setForm(f => ({ ...f, sortOrder: e.target.value }))} />
           </div>
           <div className="space-y-1">
             <Label htmlFor="expense-category-remark">备注</Label>

@@ -109,12 +109,12 @@ export interface AppDialogProps {
 function ResizeHandle({ onMouseDown }: { onMouseDown: (e: React.MouseEvent) => void }) {
   return (
     <div
-      className="absolute bottom-0 right-0 flex h-6 w-6 cursor-se-resize select-none items-end justify-end pb-1.5 pr-1.5"
+      className="group absolute bottom-0 right-0 flex h-6 w-6 cursor-se-resize select-none items-end justify-end pb-1.5 pr-1.5"
       onMouseDown={onMouseDown}
       aria-hidden="true"
     >
       {/* 3 点对角排列，经典 resize 视觉 */}
-      <svg width="10" height="10" viewBox="0 0 10 10" className="text-muted-foreground/35">
+      <svg width="10" height="10" viewBox="0 0 10 10" className="text-muted-foreground/40 transition-colors group-hover:text-muted-foreground/80">
         <circle cx="9" cy="9" r="1.5" fill="currentColor" />
         <circle cx="5" cy="9" r="1.5" fill="currentColor" />
         <circle cx="9" cy="5" r="1.5" fill="currentColor" />
@@ -209,7 +209,7 @@ export function AppDialog({
             // 进入/退出动画
             'data-[state=open]:animate-in   data-[state=open]:fade-in-0   data-[state=open]:zoom-in-95',
             'data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-95',
-            'duration-200',
+            'duration-200 motion-reduce:animate-none',
           )}
           style={{
             left:   Math.min(pos.left, Math.max(0, viewport.width - width)),

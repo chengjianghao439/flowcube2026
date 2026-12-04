@@ -49,7 +49,7 @@ export function SaleOrderSummaryCard({
           <p className="flex items-baseline gap-3 pt-1.5"><span className="font-medium">订单金额</span><strong className="text-lg tabular-nums">{money(discountedTotal)}</strong></p>
         </div>
       </div>
-      {belowCost && warningText && <div className="mt-3 flex gap-2 rounded-md border border-destructive/20 bg-destructive/[0.04] px-3 py-2 text-xs leading-5 text-destructive-ink">
+      {belowCost && warningText && <div role="status" className="mt-3 flex gap-2 rounded-md border border-destructive/20 bg-destructive/[0.04] px-3 py-2 text-xs leading-5 text-destructive-ink">
         <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" /><span>{warningText}</span>
       </div>}
     </SectionCard>
@@ -57,7 +57,7 @@ export function SaleOrderSummaryCard({
 
   return (
     <SectionCard compact className="overflow-hidden" contentClassName="px-5 py-4">
-      <div className="grid grid-cols-[1.2fr_1fr_.8fr] items-center gap-8">
+      <div className="grid grid-cols-1 items-center gap-8 md:grid-cols-[1.2fr_1fr_.8fr]">
         <div className="flex items-center gap-3">
           <div className="grid flex-1 grid-cols-2 gap-3 text-sm">
             <div><p className="text-xs text-muted-foreground">商品明细</p><p className="mt-0.5 font-semibold tabular-nums">{filled.length} 行</p></div>
@@ -85,7 +85,7 @@ export function SaleOrderSummaryCard({
         </div>
 
         {belowCost && warningText && (
-          <div className={cn('flex gap-2 rounded-lg border border-destructive/20 bg-destructive/[0.04] px-3 py-2.5 text-xs leading-5 text-destructive-ink md:col-span-3')}>
+          <div role="status" className={cn('flex gap-2 rounded-lg border border-destructive/20 bg-destructive/[0.04] px-3 py-2.5 text-xs leading-5 text-destructive-ink md:col-span-3')}>
             <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
             <span>{warningText}</span>
           </div>

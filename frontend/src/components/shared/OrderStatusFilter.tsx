@@ -26,7 +26,7 @@ export function OrderStatusFilter({ label, value, options, onChange, variant = '
       onClick={() => { if (value === option.value) onChange(option.value) }}
       className={isSegmented
         ? 'fc-segmented-option h-auto rounded-[7px] border border-transparent shadow-none'
-        : 'min-h-10 border-b-2 border-transparent px-3 text-sm shadow-none data-[state=on]:border-primary data-[state=on]:bg-transparent data-[state=on]:shadow-none'}>
+        : 'min-h-10 border-b-2 border-transparent px-3 text-sm text-muted-foreground shadow-none hover:text-foreground data-[state=on]:border-primary data-[state=on]:bg-transparent data-[state=on]:font-semibold data-[state=on]:text-foreground data-[state=on]:shadow-none'}>
       {option.label}{option.count != null && <span className="ml-1.5 text-xs tabular-nums">{option.count}</span>}
     </ToggleGroupItem>)}
   </ToggleGroup>

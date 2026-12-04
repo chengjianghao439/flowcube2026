@@ -11,6 +11,8 @@ interface DataTableProps<T extends object> {
   columns: TableColumn<T>[]
   data: T[]
   loading?: boolean
+  /** 后台静默刷新中（已有数据时顶部显示细进度条，不替换行内容） */
+  isFetching?: boolean
   /** 达到 200 行时仅渲染可见行，选择和导出仍使用完整数据。 */
   virtualized?: boolean
   /** 虚拟行内有键盘操作时保留聚焦行，失焦后恢复普通可视范围。 */
@@ -49,7 +51,7 @@ interface DataTableProps<T extends object> {
 const scrollCellClass = 'overflow-x-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring'
 
 export default function DataTable<T extends object>({
-  columns, data, loading = false, virtualized = false, preserveFocus = false, retainFocusedRow = false,
+  columns, data, loading = false, isFetching = false, virtualized = false, preserveFocus = false, retainFocusedRow = false,
   rowKey = 'id' as keyof T, emptyText = '暂无数据', emptyState,
   selectable = false, selectionMode, selectedIds, onSelectChange, onSelectionChange, selectableCheck,
   onRowDoubleClick,
@@ -187,6 +189,7 @@ export default function DataTable<T extends object>({
         {orderedColumns.map((col) => {
           const rawValue = (row as Record<string, unknown>)[String(col.key)]
           const textValue = String(rawValue ?? '')
+          const titleValue = (typeof rawValue === 'string' || typeof rawValue === 'number') ? textValue : undefined
           const actionColumn = isAction(String(col.key), col.title)
           const alignClass = col.align === 'right' ? 'text-right' : col.align === 'center' ? 'text-center' : ''
           return (
@@ -200,7 +203,7 @@ export default function DataTable<T extends object>({
               // 极窄操作列在格内滚动，保留所有按钮的可达性，避免越界覆盖相邻列。
               ? <div data-table-cell-scroll className={`min-w-0 ${scrollCellClass} ${alignClass}`}>{col.render ? (col.render(rawValue, row) as ReactNode) : textValue}</div>
               : (
-                <div data-table-cell-scroll={col.noWrap || undefined} className={`min-w-0 ${col.noWrap ? `${scrollCellClass} whitespace-nowrap tabular-nums` : 'whitespace-normal [overflow-wrap:anywhere]'} ${alignClass}`} title={textValue}>
+                <div data-table-cell-scroll={col.noWrap || undefined} className={`min-w-0 ${col.noWrap ? `${scrollCellClass} whitespace-nowrap tabular-nums` : 'whitespace-normal [overflow-wrap:anywhere]'} ${alignClass}`} title={titleValue}>
                   {col.expandableText && typeof rawValue === 'string' && rawValue.trim().length > 0 ? (
                     <TableTextPreview title={col.title} value={textValue}>{col.render ? (col.render(rawValue, row) as ReactNode) : textValue}</TableTextPreview>
                   ) : col.render ? (col.render(rawValue, row) as ReactNode) : textValue}
@@ -216,7 +219,10 @@ export default function DataTable<T extends object>({
   const renderVirtual = virtualized && !loading && data.length >= VIRTUAL_TABLE_THRESHOLD
   const getRowKey = useCallback((row: T) => String(row[rowKey]), [rowKey])
   return (
-    <div className="desktop-table min-w-0 max-w-full rounded-lg border border-border bg-card overflow-hidden">
+    <div className="desktop-table relative min-w-0 max-w-full rounded-lg border border-border bg-card overflow-hidden">
+      {isFetching && !loading && (
+        <div className="pointer-events-none absolute inset-x-0 top-0 z-20 h-0.5 bg-primary/80 motion-safe:animate-pulse" aria-hidden="true" />
+      )}
       {scrollLabel && hasHorizontalOverflow && (
         <p id={scrollHintId} className="sr-only">
           可横向滚动查看其余列。聚焦表格后也可按左右方向键。
@@ -271,7 +277,7 @@ export default function DataTable<T extends object>({
                         type="button"
                         aria-label={`按${col.title}排序`}
                         onClick={() => onSortChange(String(col.key))}
-                        className={`min-w-0 flex-1 whitespace-normal [overflow-wrap:anywhere] transition-colors hover:text-foreground ${
+                        className={`min-w-0 flex-1 rounded whitespace-normal [overflow-wrap:anywhere] transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                           col.align === 'right' ? 'text-right' : col.align === 'center' ? 'text-center' : 'text-left'
                         } ${sortKey === String(col.key) ? 'text-primary' : ''}`}
                         title={col.title}
@@ -291,7 +297,7 @@ export default function DataTable<T extends object>({
                   {isSelectEnabled && <td className="min-h-12 px-4 py-2.5" />}
                   {orderedColumns.map((col) => (
                     <td key={String(col.key)} className="min-h-12 px-4 py-2.5">
-                      <div className="h-3.5 w-3/4 animate-pulse rounded bg-muted" />
+                      <div className="h-3.5 w-3/4 motion-safe:animate-pulse rounded bg-muted" />
                     </td>
                   ))}
                 </tr>

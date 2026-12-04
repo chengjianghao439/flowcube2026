@@ -8,6 +8,7 @@
 
 import { Component, type ReactNode, type ErrorInfo } from 'react'
 import { AlertTriangle, RefreshCw } from 'lucide-react'
+import { Button } from '@/components/ui/button'
 import { reportReactRenderError } from '@/lib/errorReporting'
 
 interface Props {
@@ -50,8 +51,8 @@ export default class TabErrorBoundary extends Component<Props, State> {
     if (this.state.hasError) {
       return (
         <div className="flex h-full items-center justify-center bg-background/50">
-          <div className="flex flex-col items-center gap-4 m-6 rounded-lg border border-border bg-card p-8 text-center max-w-lg">
-            <AlertTriangle className="h-10 w-10 text-warning-ink" />
+          <div role="alert" className="flex flex-col items-center gap-4 m-6 rounded-lg border border-border bg-card p-8 text-center max-w-lg">
+            <AlertTriangle aria-hidden="true" className="h-10 w-10 text-warning-ink" />
             <div>
               <h3 className="text-lg font-semibold text-foreground mb-2">
                 {this.props.scope === 'workspace' ? '工作区出错' : this.props.tabName ? `「${this.props.tabName}」页面出错` : '页面出错'}
@@ -60,13 +61,10 @@ export default class TabErrorBoundary extends Component<Props, State> {
                 {this.props.scope === 'workspace' ? '工作区暂时无法显示，可以重新加载试试。' : '这个页面出错了，其他页面不受影响。可以重新加载试试。'}
               </p>
             </div>
-            <button
-              onClick={this.handleRetry}
-              className="inline-flex items-center gap-1.5 rounded-md border border-border bg-card px-4 py-2 text-sm font-medium text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
+            <Button type="button" variant="outline" onClick={this.handleRetry}>
+              <RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />
               重新加载
-            </button>
+            </Button>
           </div>
         </div>
       )

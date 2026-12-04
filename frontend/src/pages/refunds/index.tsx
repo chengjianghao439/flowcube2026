@@ -7,7 +7,7 @@ import { OrderFieldError } from '@/components/shared/OrderFieldError'
 import { focusOrderEntryField } from '@/lib/orderEntryNavigation'
 import { quantityInputError } from '@/lib/qtyStep'
 import { DatePicker } from '@/components/shared/DatePicker'
-import { X } from 'lucide-react'
+import { QueryChips } from '@/components/shared/QueryChips'
 import { toast } from '@/lib/toast'
 import PageHeader from '@/components/shared/PageHeader'
 import TableActionsMenu from '@/components/shared/TableActionsMenu'
@@ -56,7 +56,7 @@ export default function RefundsPage() {
   const { can } = usePermission()
   const canCreate = can(PERMISSIONS.REFUND_ORDER_CREATE)
 
-  const { data, isLoading, isError, error, refetch } = useRefundList({
+  const { data, isLoading, isFetching, isError, error, refetch } = useRefundList({
     page: 1,
     pageSize: 20,
     keyword,
@@ -96,7 +96,7 @@ export default function RefundsPage() {
     },
     {
       key: 'createdAt', title: '创建时间', width: 160,
-      render: (v) => formatDisplayDateTime(v),
+      render: (v) => <span className="tabular-nums">{formatDisplayDateTime(v)}</span>,
     },
     {
       key: 'id', title: '操作', width: 100,
@@ -127,20 +127,17 @@ export default function RefundsPage() {
         <div className="fc-filter-bar-filters" aria-label="已应用筛选">
           <AppliedDateRange label="创建日期" startDate={startDate} endDate={endDate}
             onClear={() => { setStartDate(''); setEndDate('') }} />
-          {chips.map(c => (
-            <span key={c.key} className="fc-query-chip">
-              {c.label}
-              <button type="button" onClick={c.onRemove} className="text-muted-foreground/70 hover:text-foreground" aria-label={`移除「${c.label}」`}>
-                <X className="h-3 w-3" />
-              </button>
-            </span>
-          ))}
-          {(chips.length > 0 || statusFilter || startDate || endDate) && <Button size="sm" variant="ghost" onClick={clearAll}>清空</Button>}
+          <QueryChips
+            inline
+            chips={chips.map(c => ({ key: c.key, text: c.label, onClear: c.onRemove }))}
+            onClearAll={clearAll}
+            showClearAll={chips.length > 0 || Boolean(statusFilter || startDate || endDate)}
+          />
         </div>
       </div>
 
       {isError ? <QueryErrorState error={error} onRetry={() => void refetch()} /> : (
-        <DataTable fluid virtualized scrollLabel="退款单表格" columnStorageKey="refunds:v1" columns={columns} data={data?.list || []} loading={isLoading} />
+        <DataTable fluid virtualized scrollLabel="退款单表格" columnStorageKey="refunds:v1" columns={columns} data={data?.list || []} loading={isLoading} isFetching={isFetching} retainFocusedRow={!!(createOpen || detailId)} />
       )}
       {!isError && !isLoading && data && <ListSummary total={total} unit="单" />}
 
@@ -209,7 +206,7 @@ function CreateRefundDialog({ open, onClose }: { open: boolean; onClose: () => v
   }
 
   return (
-    <Dialog open={open} onOpenChange={(next) => { if (!next) { reset(); onClose() } }}>
+    <Dialog open={open} onOpenChange={(next) => { if (!next && !submitting && !create.isPending) { reset(); onClose() } }}>
       <DialogContent className="fc-form-dialog sm:max-w-2xl">
         <DialogHeader description="系统按单号反查该销售单已收金额，退款不能超过已收金额"><DialogTitle>新建退款单</DialogTitle></DialogHeader>
         <div className="fc-form-dialog-body space-y-4">
@@ -247,7 +244,7 @@ function CreateRefundDialog({ open, onClose }: { open: boolean; onClose: () => v
           </div>
         </div>
         <DialogFooter>
-          <Button type="button" variant="outline" onClick={() => { reset(); onClose() }} disabled={submitting}>取消</Button>
+          <Button type="button" variant="outline" onClick={() => { reset(); onClose() }} disabled={submitting || create.isPending}>取消</Button>
           <Button onClick={handleCreate} disabled={submitting || create.isPending}>{submitting || create.isPending ? '创建中…' : '创建退款单'}</Button>
         </DialogFooter>
       </DialogContent>

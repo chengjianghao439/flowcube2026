@@ -130,8 +130,8 @@ export function CreateStatementDialog({ open, onClose, type, onCreated }: Props)
             </div>
             <p id={`${partyInputId}-hint`} className="text-helper">按账款记录上的完整名称匹配。重名时请逐笔核对单号。</p>
           </div>
-          <div className="space-y-1"><Label>期间起</Label><DatePicker value={startDate} onChange={setStartDate} max={endDate} /></div>
-          <div className="space-y-1"><Label>期间止</Label><DatePicker value={endDate} onChange={setEndDate} min={startDate} /></div>
+          <div className="space-y-1"><Label htmlFor={`${partyInputId}-start`}>期间起</Label><DatePicker id={`${partyInputId}-start`} value={startDate} onChange={setStartDate} max={endDate} /></div>
+          <div className="space-y-1"><Label htmlFor={`${partyInputId}-end`}>期间止</Label><DatePicker id={`${partyInputId}-end`} value={endDate} onChange={setEndDate} min={startDate} /></div>
         </div>
         <Button
           size="sm"
@@ -178,8 +178,8 @@ export function CreateStatementDialog({ open, onClose, type, onCreated }: Props)
         </div>
 
         <div className="space-y-1">
-          <Label>备注</Label>
-          <Input value={remark} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setRemark(e.target.value)} placeholder="选填" />
+          <Label htmlFor={`${partyInputId}-remark`}>备注</Label>
+          <Input id={`${partyInputId}-remark`} value={remark} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setRemark(e.target.value)} placeholder="选填" />
         </div>
       </div>
     </AppDialog>

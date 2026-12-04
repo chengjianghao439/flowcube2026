@@ -43,7 +43,8 @@ export default function KitEditor({ id, source, onClose }: { id: number | 'new';
   }, [loaded, query.data, query.isFetchedAfterMount, query.isFetching, query.isError, readOwner])
   if (id === 'new') return <KitEditorContent readOwner={readOwner} onClose={onClose} />
   if (!loaded) {
-    return <AppDialog formDialog descriptionInHeader description={"核对成套配件的最新资料。"} open dialogId="kit-editor" title="成套配件" onOpenChange={v => { if (!v) onClose() }}>
+    return <AppDialog formDialog descriptionInHeader description={"核对成套配件的最新资料。"} open dialogId="kit-editor" title="成套配件" onOpenChange={v => { if (!v) onClose() }}
+      footer={<div className="flex justify-end"><Button variant="outline" onClick={onClose}>关闭</Button></div>}>
       <div>{(query.isError || sourceError) ? <QueryErrorState error={sourceError || query.error} onRetry={() => void query.refetch()} title="资料读取失败" /> : <p role="status">正在加载最新资料…</p>}</div>
     </AppDialog>
   }
@@ -159,7 +160,7 @@ function KitEditorContent({ initial, readOwner, onClose }: { initial?: KitDefini
       <div className="space-y-5">
         <div aria-live="polite">{success && <p className="rounded-md border bg-primary/5 p-3 text-sm">{success}</p>}{(localError || backup.error || (!reloaded && write.error) || readSourceError) && <p role="alert" className="rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive-ink">{localError || backup.error || write.error || readSourceError}{write.conflict && !reloaded && ' 本次输入已保留。先复制草稿内容，再显式重载核对。'}</p>}</div>
         {backup.text && <div className="space-y-2"><Textarea aria-label="完整草稿内容" readOnly value={backup.text} className="min-h-36 font-mono text-xs" /><Button variant="outline" onClick={() => backup.acknowledge(backup.text)}>已备份草稿</Button></div>}
-        {originalVersion && <dl className="flex flex-wrap gap-x-6 gap-y-2 border-b pb-3 text-xs text-muted-foreground"><div>当前版本 {originalVersion.versionNo}</div><div>资料修订 {baseline!.revision}</div><div>版本创建时间：{formatDisplayDateTime(originalVersion.createdAt)}</div><div>参考采样：{originalVersion.referenceSnapshotAt ? formatDisplayDateTime(originalVersion.referenceSnapshotAt) : '采样时间未单独保存'}</div></dl>}
+        {originalVersion && <div className="flex flex-wrap gap-x-6 gap-y-2 border-b pb-3 text-xs text-muted-foreground"><div>当前版本 {originalVersion.versionNo}</div><div>资料修订 {baseline!.revision}</div><div>版本创建时间：{formatDisplayDateTime(originalVersion.createdAt)}</div><div>参考采样：{originalVersion.referenceSnapshotAt ? formatDisplayDateTime(originalVersion.referenceSnapshotAt) : '采样时间未单独保存'}</div></div>}
         <section className="space-y-3">
           <h2 className="text-sm font-semibold">基本信息</h2>
           <fieldset disabled={!writable || locked} className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
@@ -173,13 +174,13 @@ function KitEditorContent({ initial, readOwner, onClose }: { initial?: KitDefini
             <div className="space-y-1.5"><Label htmlFor="kit-article-number">供应商型号</Label><Input id="kit-article-number" aria-label="供应商型号" maxLength={100} value={draft.articleNumber} onChange={e => change({ ...draft, articleNumber: e.target.value })} /></div>
             <div className="space-y-1.5"><Label htmlFor="kit-cost">进价 *</Label><Input id="kit-cost" aria-label="进价" type="number" min="0.0001" step="0.0001" value={draft.costPrice} onChange={e => change({ ...draft, costPrice: e.target.value })} /></div>
             <div className="space-y-1.5 sm:col-span-2"><Label htmlFor="kit-remark">备注</Label><Input id="kit-remark" aria-label="备注" maxLength={30} value={draft.remark} onChange={e => change({ ...draft, remark: e.target.value })} /></div>
-            <label className="flex items-center gap-2 self-end pb-2 text-sm"><input type="checkbox" checked={draft.isActive} onChange={e => change({ ...draft, isActive: e.target.checked })} />启用，供新订单选择</label>
+            <label className="flex cursor-pointer items-center gap-2 self-end pb-2 text-sm"><input type="checkbox" className="size-4 cursor-pointer accent-primary" checked={draft.isActive} onChange={e => change({ ...draft, isActive: e.target.checked })} />启用，供新订单选择</label>
           </fieldset>
         </section>
         <section className="space-y-3">
           <h2 className="text-sm font-semibold">销售价格</h2>
           <p className="text-xs text-muted-foreground">留空则按系统加价比例自动生成{priceRates ? `（价格A +${priceRates.A}%  B +${priceRates.B}%  C +${priceRates.C}%  D +${priceRates.D}%）` : '，以保存时的系统设置为准'}。明确填写 0 会保留为零售价。</p>
-          <fieldset disabled={!writable || locked} className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+          <fieldset disabled={!writable || locked} className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
             {PRICE_FIELDS.map(([level, field]) => {
               const cost = Number(draft.costPrice)
               const placeholder = priceRates && draft.costPrice.trim() && Number.isFinite(cost) && cost > 0 ? (cost * (1 + priceRates[level] / 100)).toFixed(2) : '留空自动生成'
@@ -191,21 +192,21 @@ function KitEditorContent({ initial, readOwner, onClose }: { initial?: KitDefini
           <div className="flex flex-wrap items-center justify-between gap-3"><h2 className="text-sm font-semibold">固定组成 · {draft.components.length} 个组件</h2>{writable && <Button size="sm" variant="outline" disabled={locked || draft.components.length >= 50} onClick={() => setFinderOpen(true)}>添加组件</Button>}</div>
           <p className="max-w-4xl text-xs leading-5 text-muted-foreground">每套量按商品基本单位填写，最多 50 个真实商品；整数组件仅可填整数。不配置套内包装或替代件。资料变更供后续新选择使用，已保存订单保留原组成和分摊。</p>
           <fieldset disabled={!writable || locked} className="flex flex-wrap gap-x-5 gap-y-2 text-sm">
-            <label className="flex items-center gap-2"><input type="radio" name="kit-weight-mode" value="product_a" checked={draft.mode === 'product_a'} onChange={() => change({ ...draft, mode: 'product_a' })} />按组件 A 价分摊</label>
-            <label className="flex items-center gap-2"><input type="radio" name="kit-weight-mode" value="explicit" checked={draft.mode === 'explicit'} onChange={() => change({ ...draft, mode: 'explicit', components: draft.components.map(c => ({ ...c, weight: '' })) })} />指定全部组件分摊比例</label>
+            <label className="flex cursor-pointer items-center gap-2"><input type="radio" className="size-4 cursor-pointer accent-primary" name="kit-weight-mode" value="product_a" checked={draft.mode === 'product_a'} onChange={() => change({ ...draft, mode: 'product_a' })} />按组件 A 价分摊</label>
+            <label className="flex cursor-pointer items-center gap-2"><input type="radio" className="size-4 cursor-pointer accent-primary" name="kit-weight-mode" value="explicit" checked={draft.mode === 'explicit'} onChange={() => change({ ...draft, mode: 'explicit', components: draft.components.map(c => ({ ...c, weight: '' })) })} />指定全部组件分摊比例</label>
           </fieldset>
           <p className="max-w-4xl text-xs leading-5 text-muted-foreground">{draft.mode === 'product_a' ? '默认按组成保存时的组件 A 价 × 每套基本量分摊。以后商品改价不追改原参考；只改套报价、名称或启停也沿用原参考。' : '为全部组件填写非负比例，例如 80 与 20 或 4 与 1；最多4位小数，个别可为零，合计须大于零。不会自动把原 A 价参考转换成手工比例。'}</p>
           {changed && baseline && <p className="text-xs text-warning-ink">组成、每套量或分摊比例已修改：保存时提交全部组成并生成新版本；默认模式将重新取商品当时 A 价。</p>}
-          <div className="overflow-x-auto rounded-md border"><ReportTable className="w-full min-w-[820px] text-sm"><thead className="text-left text-xs text-muted-foreground"><tr><th className="p-3">组件商品</th><th className="p-3">基本单位</th><th className="w-32 p-3">每套基本量</th><th className="p-3">原版本 A 价</th><th className="p-3">原分摊参考 / 来源</th>{draft.mode === 'explicit' && <th className="w-36 p-3">分摊比例</th>}{writable && <th className="w-20 p-3">操作</th>}</tr></thead>
+          <div className="overflow-x-auto rounded-md border"><ReportTable className="w-full min-w-[820px] text-sm"><thead className="text-left text-xs text-muted-foreground"><tr><th className="p-3">组件商品</th><th className="p-3">基本单位</th><th className="w-32 p-3">每套基本量</th><th className="p-3 text-right">原版本 A 价</th><th className="p-3 text-right">原分摊参考 / 来源</th>{draft.mode === 'explicit' && <th className="w-36 p-3">分摊比例</th>}{writable && <th className="w-20 p-3">操作</th>}</tr></thead>
             <tbody className="divide-y">{draft.components.map((c, index) => {
               const original = originalVersion?.components.find(old => old.productId === c.productId)
               return <tr key={c.productId} className="align-top"><td className="p-3"><div>{c.name}</div><div className="text-xs text-muted-foreground">{c.code}{!c.active && ' · 商品已停用或删除'}</div></td><td className="p-3">{c.unit}{!c.allowDecimal && <span className="block text-xs text-warning-ink">只能整数</span>}</td>
                 <td className="p-2"><Input quantity type="number" min={c.allowDecimal ? 0.01 : 1} step={qtyStep(c.allowDecimal)} aria-label={`${c.name}每套基本量`} inputMode="decimal" disabled={!writable || locked} value={c.quantity} onChange={e => change({ ...draft, components: draft.components.map((row, i) => i === index ? { ...row, quantity: e.target.value } : row) })} /></td>
-                <td className="p-3 tabular-nums">{original ? String(original.referencePrice) : '保存时采样'}</td><td className="p-3 tabular-nums"><span>{original?.amountWeight ?? '保存时生成'}</span><span className="block text-xs text-muted-foreground">{original ? original.weightSource === 'product_a' ? '当时 A 价 × 基本量' : '原显式比例' : '新组件'}</span></td>
+                <td className="p-3 text-right tabular-nums">{original ? String(original.referencePrice) : '保存时采样'}</td><td className="p-3 text-right tabular-nums"><span>{original?.amountWeight ?? '保存时生成'}</span><span className="block text-xs text-muted-foreground">{original ? original.weightSource === 'product_a' ? '当时 A 价 × 基本量' : '原显式比例' : '新组件'}</span></td>
                 {draft.mode === 'explicit' && <td className="p-2"><Input aria-label={`${c.name}分摊比例`} inputMode="decimal" placeholder="主动填写" disabled={!writable || locked} value={c.weight} onChange={e => change({ ...draft, components: draft.components.map((row, i) => i === index ? { ...row, weight: e.target.value } : row) })} /></td>}
                 {writable && <td className="p-2"><Button size="sm" variant="ghost" disabled={locked} aria-label={`移除${c.name}`} onClick={() => change({ ...draft, components: draft.components.filter((_, i) => i !== index) })}>移除</Button></td>}
               </tr>
-            })}{!draft.components.length && <tr><td colSpan={7} className="p-8 text-center text-muted-foreground">添加真实商品，填写每套使用的基本量。</td></tr>}</tbody></ReportTable></div>
+            })}{!draft.components.length && <tr><td colSpan={5 + (draft.mode === 'explicit' ? 1 : 0) + (writable ? 1 : 0)} className="p-8 text-center text-muted-foreground">添加真实商品，填写每套使用的基本量。</td></tr>}</tbody></ReportTable></div>
         </section>
       </div>
     </AppDialog>

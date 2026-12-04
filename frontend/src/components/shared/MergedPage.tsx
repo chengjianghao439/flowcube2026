@@ -56,7 +56,7 @@ function MergedPageViews({ group, ownPath }: { group: MergedPageGroup; ownPath: 
             <PageHeaderContext.Provider value={group.tabTitle === 'group'
               ? { title: group.title, navigation }
               : { title: view.label, parentTitle: group.title, navigation }}>
-              <Suspense fallback={<p className="py-12 text-center text-muted-foreground">正在加载{view.label}…</p>}>
+              <Suspense fallback={<p role="status" className="py-12 text-center text-muted-foreground">正在加载{view.label}…</p>}>
                 <Component />
               </Suspense>
             </PageHeaderContext.Provider>

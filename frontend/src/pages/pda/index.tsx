@@ -14,9 +14,10 @@ import {
   Inbox, ArrowUpFromLine, ClipboardList, Shuffle,
   ClipboardCheck, Package, Scissors, ScanSearch, Truck, ArrowLeftRight,
   Undo2, PackageX, PencilLine, Smartphone, ShieldAlert, Ban, MoreHorizontal, ChevronDown,
-  Search, LogOut, type LucideIcon,
+  Search, LogOut, Sun, Moon, type LucideIcon,
 } from 'lucide-react'
 import { useAuthStore } from '@/store/authStore'
+import { useThemeStore } from '@/store/themeStore'
 import { usePdaRole } from '@/hooks/usePdaRole'
 import { usePdaTodoCounts } from '@/hooks/usePdaTodoCounts'
 import type { PdaPerm } from '@/hooks/usePdaRole'
@@ -33,17 +34,15 @@ import { visibleAccountIdentity } from '@/lib/visibleAccountIdentity'
 import { usePdaSplitRecovery } from '@/hooks/usePdaSplitRecovery'
 import { splitEndpoint } from '@/lib/pdaSplitRecovery'
 
-type OpTone = 'blue' | 'green' | 'orange' | 'purple' | 'teal' | 'red' | 'indigo' | 'cyan'
+// 三级语义色：核心主链（入库 info / 出库 primary）、常规辅助（中性 muted）、异常/退回（warning / destructive）
+type OpTone = 'primary' | 'info' | 'neutral' | 'warning' | 'danger'
 
 const TONE_STYLES: Record<OpTone, { iconBg: string; iconColor: string }> = {
-  blue:   { iconBg: 'bg-info/10',   iconColor: 'text-info-ink' },
-  green:  { iconBg: 'bg-success/10',  iconColor: 'text-success-ink' },
-  orange: { iconBg: 'bg-warning/10', iconColor: 'text-warning-ink' },
-  purple: { iconBg: 'bg-purple-50', iconColor: 'text-purple-600' },
-  teal:   { iconBg: 'bg-teal-50',   iconColor: 'text-teal-600' },
-  red:    { iconBg: 'bg-destructive/10',    iconColor: 'text-destructive-ink' },
-  indigo: { iconBg: 'bg-indigo-50', iconColor: 'text-indigo-600' },
-  cyan:   { iconBg: 'bg-cyan-50',   iconColor: 'text-cyan-600' },
+  primary: { iconBg: 'bg-accent',         iconColor: 'text-accent-foreground' },
+  info:    { iconBg: 'bg-info/10',        iconColor: 'text-info-ink' },
+  neutral: { iconBg: 'bg-muted',          iconColor: 'text-foreground' },
+  warning: { iconBg: 'bg-warning/10',     iconColor: 'text-warning-ink' },
+  danger:  { iconBg: 'bg-destructive/10', iconColor: 'text-destructive-ink' },
 }
 
 // ── 作业入口（带权限过滤）────────────────────────────────────────────────────
@@ -64,21 +63,21 @@ const ALL_OPS: OpEntry[] = [
   // ── 常用（被下达任务，首页直点） ──
   // 按作业链路流程排序：入库（收货→上架）→ 出库（拣货→分拣→复核→打包→出库）
   // → 调拨/退货/盘点 等辅助与异常收尾
-  { icon: Inbox,           label: '收货订单', path: '/pda/inbound',       perm: PERMISSIONS.INBOUND_ORDER_VIEW, tone: 'blue' },
-  { icon: ArrowUpFromLine, label: '扫码上架', path: '/pda/putaway',       perm: PERMISSIONS.INBOUND_PUTAWAY_EXECUTE, perms: [PERMISSIONS.INBOUND_ORDER_VIEW, PERMISSIONS.INBOUND_PUTAWAY_EXECUTE], tone: 'teal' },
-  { icon: ClipboardList,   label: '拣货任务', path: '/pda/picking',       perm: PERMISSIONS.WAREHOUSE_TASK_PICK, perms: [PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_PICK], tone: 'indigo' },
-  { icon: Shuffle,         label: '订单分拣', path: '/pda/sort',          perm: PERMISSIONS.SORTING_BIN_VIEW, perms: [PERMISSIONS.SORTING_BIN_VIEW, PERMISSIONS.WAREHOUSE_TASK_SORT], tone: 'orange' },
-  { icon: ClipboardCheck,  label: '复核任务', path: '/pda/check',         perm: PERMISSIONS.WAREHOUSE_TASK_CHECK, perms: [PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_CHECK], tone: 'green' },
-  { icon: Package,         label: '打包作业', path: '/pda/pack',          perm: PERMISSIONS.WAREHOUSE_TASK_PACK, perms: [PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_PACK], tone: 'blue' },
-  { icon: Truck,           label: '出库确认', path: '/pda/ship',          perm: PERMISSIONS.WAREHOUSE_TASK_SHIP, tone: 'orange' },
-  { icon: ArrowLeftRight,  label: '调拨执行', path: '/pda/transfer',      perm: PERMISSIONS.TRANSFER_ORDER_VIEW, tone: 'purple' },
-  { icon: PackageX,        label: '销售退货', path: '/pda/sale-return',   perm: PERMISSIONS.RETURN_ORDER_VIEW, tone: 'teal' },
-  { icon: ScanSearch,      label: '扫码盘点', path: '/pda/stockcheck',    perm: PERMISSIONS.STOCKCHECK_VIEW, tone: 'cyan' },
-  { icon: Undo2,           label: '拣货退回', path: '/pda/cancel-return', perm: PERMISSIONS.WAREHOUSE_TASK_CANCEL_RETURN_VIEW, tone: 'red' },
-  { icon: PencilLine,      label: '改单确认', path: '/pda/adjustments',   perm: PERMISSIONS.WAREHOUSE_TASK_ADJUST_VIEW, tone: 'indigo' },
+  { icon: Inbox,           label: '收货订单', path: '/pda/inbound',       perm: PERMISSIONS.INBOUND_ORDER_VIEW, tone: 'info' },
+  { icon: ArrowUpFromLine, label: '扫码上架', path: '/pda/putaway',       perm: PERMISSIONS.INBOUND_PUTAWAY_EXECUTE, perms: [PERMISSIONS.INBOUND_ORDER_VIEW, PERMISSIONS.INBOUND_PUTAWAY_EXECUTE], tone: 'info' },
+  { icon: ClipboardList,   label: '拣货任务', path: '/pda/picking',       perm: PERMISSIONS.WAREHOUSE_TASK_PICK, perms: [PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_PICK], tone: 'primary' },
+  { icon: Shuffle,         label: '订单分拣', path: '/pda/sort',          perm: PERMISSIONS.SORTING_BIN_VIEW, perms: [PERMISSIONS.SORTING_BIN_VIEW, PERMISSIONS.WAREHOUSE_TASK_SORT], tone: 'primary' },
+  { icon: ClipboardCheck,  label: '复核任务', path: '/pda/check',         perm: PERMISSIONS.WAREHOUSE_TASK_CHECK, perms: [PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_CHECK], tone: 'primary' },
+  { icon: Package,         label: '打包作业', path: '/pda/pack',          perm: PERMISSIONS.WAREHOUSE_TASK_PACK, perms: [PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_PACK], tone: 'primary' },
+  { icon: Truck,           label: '出库确认', path: '/pda/ship',          perm: PERMISSIONS.WAREHOUSE_TASK_SHIP, tone: 'primary' },
+  { icon: ArrowLeftRight,  label: '调拨执行', path: '/pda/transfer',      perm: PERMISSIONS.TRANSFER_ORDER_VIEW, tone: 'neutral' },
+  { icon: PackageX,        label: '销售退货', path: '/pda/sale-return',   perm: PERMISSIONS.RETURN_ORDER_VIEW, tone: 'warning' },
+  { icon: ScanSearch,      label: '扫码盘点', path: '/pda/stockcheck',    perm: PERMISSIONS.STOCKCHECK_VIEW, tone: 'neutral' },
+  { icon: Undo2,           label: '拣货退回', path: '/pda/cancel-return', perm: PERMISSIONS.WAREHOUSE_TASK_CANCEL_RETURN_VIEW, tone: 'danger' },
+  { icon: PencilLine,      label: '改单确认', path: '/pda/adjustments',   perm: PERMISSIONS.WAREHOUSE_TASK_ADJUST_VIEW, tone: 'warning' },
   // ── 更多（自主操作，收进底部折叠区） ──
-  { icon: Scissors,        label: '塑料盒作业', path: '/pda/plastic-box',   perm: PERMISSIONS.INVENTORY_CONTAINER_SPLIT, tone: 'cyan', more: true },
-  { icon: Search,          label: '库存查询',   path: '/pda/inventory-query', perm: PERMISSIONS.INVENTORY_VIEW, tone: 'teal', more: true },
+  { icon: Scissors,        label: '塑料盒作业', path: '/pda/plastic-box',   perm: PERMISSIONS.INVENTORY_CONTAINER_SPLIT, tone: 'neutral', more: true },
+  { icon: Search,          label: '库存查询',   path: '/pda/inventory-query', perm: PERMISSIONS.INVENTORY_VIEW, tone: 'neutral', more: true },
 ]
 
 /** 作业入口 path → todo-counts 计数 key。无可数待办的作业不映射（上架/分拣/拆分等扫码执行入口） */
@@ -99,6 +98,8 @@ const OP_TODO_KEY: Partial<Record<string, keyof PdaTodoCounts>> = {
 export default function PdaWorkbench() {
   const navigate = useNavigate()
   const user     = useAuthStore(s => s.user)
+  const resolvedTheme = useThemeStore(s => s.resolved)
+  const toggleLightDark = useThemeStore(s => s.toggleLightDark)
   // 问候语按北京时间分时段（不依赖设备时区——仓库 PDA 时间被改慢/改快不影响显示）
   const hour     = beijingHour()
   const greeting = hour < 12 ? '早上好' : hour < 18 ? '下午好' : '晚上好'
@@ -135,7 +136,7 @@ export default function PdaWorkbench() {
 
   return (
     <div className="flex-1 bg-background">
-      <div className="border-b border-border bg-card px-4 pt-4 pb-4">
+      <div className="border-b border-border bg-card px-4 pt-[max(1rem,env(safe-area-inset-top))] pb-4">
         <div className="max-w-md mx-auto">
           <div className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
@@ -145,24 +146,32 @@ export default function PdaWorkbench() {
             <div className="flex shrink-0 items-center gap-1.5">
               <button
                 type="button"
+                onClick={toggleLightDark}
+                aria-label={resolvedTheme === 'dark' ? '切换为浅色模式' : '切换为深色模式'}
+                className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-[8px] border border-border px-2 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-safe:active:scale-95"
+              >
+                {resolvedTheme === 'dark' ? <Sun className="h-4 w-4" aria-hidden="true" /> : <Moon className="h-4 w-4" aria-hidden="true" />}
+              </button>
+              <button
+                type="button"
                 onClick={() => window.dispatchEvent(new Event('pda:check-update'))}
-                className="min-h-11 rounded-[8px] border border-border px-2.5 py-1 text-[11px] font-medium text-muted-foreground motion-safe:active:scale-95"
+                className="min-h-11 rounded-[8px] border border-border px-2.5 py-1 text-xs font-medium text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-safe:active:scale-95"
               >
                 检查更新
               </button>
               <button
                 type="button"
                 onClick={() => setLogoutConfirmOpen(true)}
-                className="inline-flex min-h-11 items-center gap-1 rounded-[8px] border border-border px-2.5 py-1 text-[11px] font-medium text-foreground motion-safe:active:scale-95"
+                className="inline-flex min-h-11 items-center gap-1 rounded-[8px] border border-border px-2.5 py-1 text-xs font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-safe:active:scale-95"
               >
-                <LogOut className="h-3.5 w-3.5" />
+                <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
                 换班/退出
               </button>
             </div>
           </div>
-          <div className="mt-1 flex items-center justify-between">
-            <h1 className="text-xl font-semibold text-foreground">{greeting}，{visibleAccountIdentity(user ?? {}).name}</h1>
-            <span className={`rounded-[6px] border px-2.5 py-0.5 text-xs font-semibold ${roleColor}`}>{roleLabel}</span>
+          <div className="mt-1.5 flex items-center justify-between gap-2">
+            <h1 className="min-w-0 break-words text-xl font-semibold text-foreground">{greeting}，{visibleAccountIdentity(user ?? {}).name}</h1>
+            <span className={`shrink-0 rounded-[6px] border px-2.5 py-0.5 text-xs font-semibold ${roleColor}`}>{roleLabel}</span>
           </div>
           <p className="mt-0.5 text-sm text-muted-foreground">
             {formatDisplayDateTime(new Date())}
@@ -170,8 +179,8 @@ export default function PdaWorkbench() {
         </div>
       </div>
 
-      <div className="max-w-md mx-auto px-4 py-4">
-        {hasSplitRecovery && <button type="button" className="mb-4 w-full rounded-xl border border-warning/30 bg-warning/10 p-3 text-left text-sm text-warning-ink" onClick={() => navigate('/pda/split-recovery')}>拆分结果待确认 · 核对本人原请求</button>}
+      <div className="max-w-md mx-auto px-4 pt-4 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
+        {hasSplitRecovery && <button type="button" className="mb-4 w-full rounded-xl border border-warning/30 bg-warning/10 p-3 text-left text-sm text-warning-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => navigate('/pda/split-recovery')}>拆分结果待确认 · 核对本人原请求</button>}
         {/* 设备绑定状态。设备会话是硬性要求，未绑定的机器点任何作业都会被拒，
             所以这块必须显眼且常驻——否则员工只会看到一堆点不动的按钮，
             却找不到「哪里能绑定」。 */}
@@ -179,7 +188,7 @@ export default function PdaWorkbench() {
           <button
             type="button"
             onClick={() => navigate('/pda/bind')}
-            className="mb-4 w-full rounded-2xl border border-warning/30 bg-warning/5 p-3 text-left motion-safe:active:scale-95 transition-all motion-reduce:transition-none"
+            className="mb-4 w-full rounded-2xl border border-warning/30 bg-warning/5 p-3 text-left motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <p className="text-sm font-medium text-warning-ink">设备授权将过期，请重新登录</p>
             <p className="mt-0.5 text-xs text-muted-foreground">重新登录即可自动恢复；若仍未恢复，点击此处检查绑定状态。</p>
@@ -199,7 +208,7 @@ export default function PdaWorkbench() {
                   key={op.path}
                   type="button"
                   onClick={() => navigate(op.path)}
-                  className="flex min-h-11 shrink-0 items-center gap-1.5 rounded-[8px] border border-border bg-muted/40 px-3 py-1.5 text-xs text-foreground motion-safe:active:scale-95 transition-all motion-reduce:transition-none"
+                  className="flex min-h-11 shrink-0 items-center gap-1.5 rounded-[8px] border border-border bg-muted/40 px-3 py-1.5 text-xs text-foreground motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   <span className="font-medium">{op.label}</span>
                   <span className="font-bold text-destructive-ink tabular-nums">{count > 99 ? '99+' : count}</span>
@@ -248,12 +257,12 @@ export default function PdaWorkbench() {
                   const tone = TONE_STYLES[op.tone]
                   const count = OP_TODO_KEY[op.path] ? todoCounts?.[OP_TODO_KEY[op.path] as keyof PdaTodoCounts] ?? 0 : 0
                   return (
-                    <button key={op.path} onClick={() => navigate(op.path)}
+                    <button key={op.path} type="button" onClick={() => navigate(op.path)}
                       className="flex flex-col items-center justify-center gap-2 rounded-2xl border border-border bg-card p-4 motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
                       <span className={`relative flex h-12 w-12 items-center justify-center rounded-xl ${tone.iconBg}`}>
-                        <Icon className={`h-6 w-6 ${tone.iconColor}`} />
+                        <Icon className={`h-6 w-6 ${tone.iconColor}`} aria-hidden="true" />
                         {count > 0 && (
-                          <span className="absolute -right-1.5 -top-1.5 flex h-5 min-w-5 items-center justify-center rounded-[6px] bg-destructive px-1 text-[10px] font-bold text-white tabular-nums">
+                          <span className="absolute -right-1.5 -top-1.5 flex h-5 min-w-5 items-center justify-center rounded-[6px] bg-destructive px-1 text-xs font-bold text-destructive-foreground tabular-nums">
                             {count > 99 ? '99+' : count}
                           </span>
                         )}
@@ -269,12 +278,13 @@ export default function PdaWorkbench() {
                 <div className="mt-3">
                   <button
                     type="button"
+                    aria-expanded={moreOpen}
                     onClick={() => setMoreOpen(v => !v)}
                     className="flex min-h-11 w-full items-center justify-center gap-1 rounded-xl border border-border bg-card px-3 py-2.5 text-sm text-muted-foreground motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
-                    <MoreHorizontal className="h-4 w-4" />
+                    <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
                     更多功能
-                    <ChevronDown className={`h-4 w-4 transition-transform motion-reduce:transition-none ${moreOpen ? 'rotate-180' : ''}`} />
+                    <ChevronDown className={`h-4 w-4 transition-transform motion-reduce:transition-none ${moreOpen ? 'rotate-180' : ''}`} aria-hidden="true" />
                   </button>
                   {moreOpen && (
                     <div className="mt-2 grid grid-cols-2 gap-3 min-[360px]:grid-cols-3">
@@ -283,12 +293,12 @@ export default function PdaWorkbench() {
                         const tone = TONE_STYLES[op.tone]
                         const count = OP_TODO_KEY[op.path] ? todoCounts?.[OP_TODO_KEY[op.path] as keyof PdaTodoCounts] ?? 0 : 0
                         return (
-                          <button key={op.path} onClick={() => navigate(op.path)}
+                          <button key={op.path} type="button" onClick={() => navigate(op.path)}
                             className="flex flex-col items-center justify-center gap-2 rounded-2xl border border-border bg-card p-4 motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
                             <span className={`relative flex h-12 w-12 items-center justify-center rounded-xl ${tone.iconBg}`}>
-                              <Icon className={`h-6 w-6 ${tone.iconColor}`} />
+                              <Icon className={`h-6 w-6 ${tone.iconColor}`} aria-hidden="true" />
                               {count > 0 && (
-                                <span className="absolute -right-1.5 -top-1.5 flex h-5 min-w-5 items-center justify-center rounded-[6px] bg-destructive px-1 text-[10px] font-bold text-white tabular-nums">
+                                <span className="absolute -right-1.5 -top-1.5 flex h-5 min-w-5 items-center justify-center rounded-[6px] bg-destructive px-1 text-xs font-bold text-destructive-foreground tabular-nums">
                                   {count > 99 ? '99+' : count}
                                 </span>
                               )}
@@ -308,9 +318,9 @@ export default function PdaWorkbench() {
             <button
               type="button"
               onClick={() => navigate('/pda/bind')}
-              className="mt-4 flex min-h-11 w-full items-center gap-1.5 rounded-xl border border-border bg-card px-3 py-2.5 text-left text-sm text-muted-foreground motion-safe:active:scale-95 transition-all motion-reduce:transition-none"
+              className="mt-4 flex min-h-11 w-full items-center gap-1.5 rounded-xl border border-border bg-card px-3 py-2.5 text-left text-sm text-muted-foreground motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
-              <Smartphone className="h-4 w-4" />
+              <Smartphone className="h-4 w-4" aria-hidden="true" />
               设备绑定：{deviceCode}
             </button>
           )}

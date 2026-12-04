@@ -271,7 +271,7 @@ export default function PdaSortPage() {
 
   return (
     <div className="flex min-h-screen flex-col bg-background">
-      <PdaHeader title="分拣作业" subtitle="Put Wall"
+      <PdaHeader title="分拣作业" subtitle="按格分拣"
         onBack={() => nav('/pda')}
         right={<PdaRefreshButton onRefresh={() => refetch()} />}
       />
@@ -302,7 +302,7 @@ export default function PdaSortPage() {
               {handoffTaskNo ? `交接任务 ${handoffTaskNo}` : '拣货交接任务'}
             </p>
             <p className="text-sm text-muted-foreground">有取货码时请扫本单取货码。整件拣货可扫商品码。</p>
-            <Button type="button" variant="outline" size="sm"
+            <Button type="button" variant="outline" size="lg" className="min-h-11 px-4"
               disabled={scanning || step !== 'scan-product' || sortAction.submitBlocked}
               onClick={() => {
                 const next = new URLSearchParams(params)
@@ -368,7 +368,7 @@ export default function PdaSortPage() {
                 <div><p className="text-xs text-muted-foreground">任务号</p><p className="font-mono text-xs min-w-0 whitespace-normal [overflow-wrap:anywhere]">{hint.taskNo}</p></div>
                 <div><p className="text-xs text-muted-foreground">客户</p><p className="text-xs min-w-0 whitespace-normal [overflow-wrap:anywhere]">{hint.customerName}</p></div>
               </div>
-              <button className="min-h-11 rounded-md text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+              <button type="button" className="min-h-11 rounded-md text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
                 disabled={sortAction.submitBlocked}
                 onClick={() => {
                   // 待确认期间冻结原目标：这时清掉提示会让工人误以为可以换一件重扫
@@ -416,7 +416,7 @@ export default function PdaSortPage() {
         )}
       </div>
       <PdaBottomBar>
-        {flash && <div className="[&>*]:mx-0 [&>*]:mt-0"><PdaFlash flash={flash} /></div>}
+        {flash && <div><PdaFlash flash={flash} inline /></div>}
         <PdaScanner
           onScan={step === 'scan-product' ? handleProductScan : handleBinScan}
           resolution={pendingScanKey && sortAction.phase === 'failed'

@@ -49,6 +49,7 @@ import { useState, useContext, useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { AlertTriangle, Clock, Loader2, Pencil, Save, Warehouse, X } from 'lucide-react'
 import { PrintPreviewOverlay } from '@/components/print/SaleOrderPrintTemplate'
+import { PackingListOverlay } from '@/components/print/PackingListOverlay'
 import { Button }  from '@/components/ui/button'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { UnsavedBadge } from '@/components/shared/EditModeBadge'
@@ -57,6 +58,8 @@ import { useWorkspaceStore } from '@/store/workspaceStore'
 import { useWorkspaceTabTitle } from '@/hooks/useWorkspaceTabTitle'
 import { ActionBar }      from '@/components/shared/ActionBar'
 import { ConfirmDialog }  from '@/components/shared/ConfirmDialog'
+import { EmptyState }     from '@/components/shared/EmptyState'
+import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import ShipSelectDialog from '@/pages/sale/components/ShipSelectDialog'
 import StockShortageDialog, { type StockShortageItem } from '@/pages/sale/components/StockShortageDialog'
 import ReserveAllocationDialog from '@/pages/sale/components/ReserveAllocationDialog'
@@ -143,8 +146,14 @@ function SaleModelGate({ saleId, tabPath, closeTab }: { saleId: number; tabPath:
   }, [initial, query.data, query.isFetchedAfterMount, query.isFetching, query.isError, query.readOwner])
   if (!initial) {
     if (query.isError || sourceError) return <div role="alert">
-      <p>原单读取失败，请保留当前输入后重读。</p>
-      <Button variant="outline" onClick={() => { setSourceError(''); void query.refetch() }}>重新读取原单</Button>
+      <QueryErrorState
+        compact
+        title="原单读取失败"
+        description="原单读取失败，请保留当前输入后重读。"
+        retryLabel="重新读取原单"
+        error={query.error || sourceError}
+        onRetry={() => { setSourceError(''); void query.refetch() }}
+      />
     </div>
     return <p role="status">读取原销售单…</p>
   }
@@ -254,7 +263,7 @@ function CreateView({ closeTab, tabPath, reorder, handling }: { closeTab: () => 
 
             <Button onClick={handleSubmit} disabled={createMutate.isPending || frozen || (!!reorder && !imported) || (!!handling && !imported)} className="gap-1.5">
               {createMutate.isPending
-                ? <><Loader2 className="h-4 w-4 animate-spin" />保存中…</>
+                ? <><Loader2 className="h-4 w-4 motion-safe:animate-spin" />保存中…</>
                 : <><Save className="h-4 w-4" />保存草稿</>}
             </Button>
           </>
@@ -354,7 +363,7 @@ function CreateView({ closeTab, tabPath, reorder, handling }: { closeTab: () => 
 
 function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: string; closeTab: () => void }) {
   const active = useActiveWorkspaceTab()
-  const { data: order, isLoading, isFetching, isPaused, isError, refetch } = useSaleDetail(saleId, active)
+  const { data: order, isLoading, isFetching, isPaused, isError, error, refetch } = useSaleDetail(saleId, active)
   const { can } = usePermission()
   // Once classified, this resource stays behind the owned read even if legacy bootstrap finishes later.
   const commercialResource = useRef({ saleId, identified: false })
@@ -382,6 +391,7 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
   const [cancelReason, setCancelReason] = useState('')
 
   const [printOpen, setPrintOpen] = useState(false)
+  const [packingListOpen, setPackingListOpen] = useState(false)
   const [detailTab, setDetailTab] = useState<SaleDetailTab>(() => hasHandoff ? handoff.focus : 'info')
   useEffect(() => {
     const context = readSaleHandoff(tabPath, saleId)
@@ -417,13 +427,24 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
 
   if (isLoading) {
     return (
-      <div className="flex h-40 items-center justify-center text-muted-body">
-        <Loader2 className="mr-2 h-4 w-4 animate-spin" />加载中…
+      <div role="status" className="flex h-40 items-center justify-center text-muted-body">
+        <Loader2 className="mr-2 h-4 w-4 motion-safe:animate-spin" />加载中…
       </div>
     )
   }
 
-  if (!order && isError) return <div role="alert" className="space-y-3 p-4 text-sm"><p>原单读取失败，请重新读取后查看任务。</p><Button variant="outline" onClick={() => void refetch()}>重新读取原单</Button></div>
+  if (!order && isError) return (
+    <div role="alert">
+      <QueryErrorState
+        compact
+        title="原单读取失败"
+        description="原单读取失败，请重新读取后查看任务。"
+        retryLabel="重新读取原单"
+        error={error}
+        onRetry={() => void refetch()}
+      />
+    </div>
+  )
 
   if (!order) {
     return (
@@ -483,6 +504,9 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
             )}
             {/* 打印与订单状态无关（模板只依赖订单基础信息 + 明细），每个状态都可打印，与采购单一致 */}
             <Button variant="outline" onClick={() => setPrintOpen(true)}>打印订单</Button>
+            {(order.status === 4 || Boolean(order.tasks?.some(t => t.status === 7)) || (order.shippedTotalQty ?? 0) > 0) && (
+              <Button variant="outline" onClick={() => setPackingListOpen(true)}>发货清单</Button>
+            )}
             {can(PERMISSIONS.SALE_ORDER_UPDATE) && canAdjust && (
               <Button variant={showReserve || showDispatch ? 'outline' : 'default'} disabled={isPending} onClick={() => setAdjustMode(true)}>
                 <Pencil className="h-4 w-4 mr-1" />修改订单
@@ -510,7 +534,7 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
       <SaleOrderOverview order={order} />
 
       {order.warehouseTaskAdjustmentRequestedAt && (
-        <div className="flex items-center gap-2 rounded-lg border border-warning/25 bg-warning/[0.06] px-4 py-3 text-sm text-foreground">
+        <div role="status" className="flex items-center gap-2 rounded-lg border border-warning/25 bg-warning/[0.06] px-4 py-3 text-sm text-foreground">
           <Clock className="h-4 w-4 shrink-0 text-warning-ink" />
           改单待仓库确认：有商品的归还/拆箱还未经 PDA 扫码确认，确认完成前该订单的拣货/分拣/复核/打包/出库都会被阻止，也暂时不能再次修改订单。
         </div>
@@ -539,7 +563,7 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
                     // 分仓订单：展示每行的发货仓库
                     ...(order.isMultiWarehouse ? [{
                       key: 'warehouseName' as const, title: '发货仓库', width: 120,
-                      render: (v: unknown) => <span className="text-sm">{(v as string) || order.warehouseName || '-'}</span>,
+                      render: (v: unknown) => <span className="text-sm">{(v as string) || order.warehouseName || '—'}</span>,
                     }] : []),
                     {
                       key: 'quantity', title: '数量', width: 120, align: 'right',
@@ -566,7 +590,7 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
                               : <>{money(Number(v))}</>}
                           </div>
                           {item.belowCost && item.costPrice != null && (
-                            <div className="inline-flex items-center gap-1 text-[11px] text-destructive-ink">
+                            <div className="inline-flex items-center gap-1 text-xs tabular-nums text-destructive-ink">
                               <AlertTriangle className="h-3 w-3" />
                               低于进价 {money(Number(item.costPrice))}
                             </div>
@@ -598,12 +622,21 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
               <SaleOrderPickingProgress order={order} />
             </div>
           )}
-          {!order.taskNo && !hasHandoff && <p className="py-8 text-center text-sm text-muted-foreground">尚未创建仓库任务，订单状态为 {getSaleWorkflowStatus(order).label}</p>}
+          {!order.taskNo && !hasHandoff && <EmptyState variant="no-data" compact title="尚未创建仓库任务" description={`订单状态为 ${getSaleWorkflowStatus(order).label}`} />}
         </div></KeepAliveSection>
 
       <KeepAliveSection active={detailTab === 'scan'} className="space-y-3"><SaleOrderScanDetails order={order} /></KeepAliveSection>
 
-      <KeepAliveSection active={detailTab === 'pack'} className="space-y-3"><SaleOrderPackingDetails order={order} /></KeepAliveSection>
+      <KeepAliveSection active={detailTab === 'pack'} className="space-y-3">
+        <SaleOrderPackingDetails
+          order={order}
+          onOpenPackingList={
+            order.status === 4 || Boolean(order.tasks?.some(t => t.status === 7)) || (order.shippedTotalQty ?? 0) > 0
+              ? () => setPackingListOpen(true)
+              : undefined
+          }
+        />
+      </KeepAliveSection>
 
       <KeepAliveSection active={detailTab === 'log'} className="space-y-3"><DocumentActivityPanel type="sale" id={order.id} view="log" /></KeepAliveSection>
 
@@ -640,6 +673,15 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
       {/* 打印预览全屏遮罩 */}
       {printOpen && (
         <PrintPreviewOverlay order={order} onClose={() => setPrintOpen(false)} />
+      )}
+
+      {/* 发货清单（装箱单）预览遮罩 */}
+      {packingListOpen && (
+        <PackingListOverlay
+          saleOrderId={order.id}
+          orderNo={order.orderNo}
+          onClose={() => setPackingListOpen(false)}
+        />
       )}
 
       {/* 发货选择弹窗（分批发货：可选本次发哪些行） */}

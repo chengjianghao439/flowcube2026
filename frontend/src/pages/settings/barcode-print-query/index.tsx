@@ -4,8 +4,10 @@ import { TabPathContext } from '@/components/layout/TabPathContext'
 import { useContext, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { X, PackageOpen, PackageCheck, Truck } from 'lucide-react'
+import { PackageOpen, PackageCheck, Truck } from 'lucide-react'
+import { QueryChips } from '@/components/shared/QueryChips'
 import { EmptyState } from '@/components/shared/EmptyState'
+import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { AppDialog } from '@/components/shared/AppDialog'
 import PageHeader from '@/components/shared/PageHeader'
 import DataTable from '@/components/shared/DataTable'
@@ -234,7 +236,7 @@ export default function BarcodePrintQueryPage() {
         render: (_, row) => (
           <div className="space-y-1">
             <div className="text-doc-code-strong whitespace-normal [overflow-wrap:anywhere]" title={row.barcode}>{row.barcode}</div>
-            <div className="whitespace-normal [overflow-wrap:anywhere] text-[11px] text-muted-foreground">{row.barcodeKind}</div>
+            <div className="whitespace-normal [overflow-wrap:anywhere] text-xs text-muted-foreground">{row.barcodeKind}</div>
           </div>
         ),
       },
@@ -274,7 +276,7 @@ export default function BarcodePrintQueryPage() {
             {barcodeStatusBadge(row)}
             {/* 作废原因跟着**业务状态**走（解释为什么这张条码不能再补打），不跟任务结果混在一起 */}
             {row.voidReason && (
-              <div className="whitespace-normal [overflow-wrap:anywhere] text-[11px] leading-4 text-muted-foreground" title={row.voidReason}>原因：{row.voidReason}</div>
+              <div className="whitespace-normal [overflow-wrap:anywhere] text-xs leading-4 text-muted-foreground" title={row.voidReason}>原因：{row.voidReason}</div>
             )}
           </div>
         ),
@@ -420,6 +422,7 @@ export default function BarcodePrintQueryPage() {
               type="button"
               aria-pressed={category === item.value}
               title={item.hint}
+              className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
               onClick={() => { setCategory(item.value); setRecovery(false) }}
             >
               {item.value === 'inbound' ? <PackageOpen className="h-4 w-4 shrink-0" aria-hidden /> : item.value === 'outbound' ? <PackageCheck className="h-4 w-4 shrink-0" aria-hidden /> : <Truck className="h-4 w-4 shrink-0" aria-hidden />}
@@ -429,15 +432,11 @@ export default function BarcodePrintQueryPage() {
         </div>
         {chips.length > 0 && (
           <div className="fc-filter-bar-filters">
-            {chips.map(c => (
-              <span key={c.key} className="fc-query-chip">
-                {c.label}
-                <button type="button" onClick={c.onRemove} className="text-muted-foreground/70 hover:text-foreground" aria-label={`移除「${c.label}」`}>
-                  <X className="h-3 w-3" />
-                </button>
-              </span>
-            ))}
-            <Button size="sm" variant="ghost" onClick={clearAll}>清空</Button>
+            <QueryChips
+              inline
+              chips={chips.map(c => ({ key: c.key, text: c.label, onClear: c.onRemove }))}
+              onClearAll={clearAll}
+            />
           </div>
         )}
       </div>
@@ -450,10 +449,24 @@ export default function BarcodePrintQueryPage() {
         </p>
       </div>}
 
-      {!canOperate && !awaitingRecoveryQuery && <div className="fc-list-read-state space-y-2 text-sm" role={query.isError ? 'alert' : 'status'}>
-        <p>{query.isError ? '打印记录读取失败，无法核对最新状态；旧记录暂不提供操作。' : query.isPaused ? '网络已暂停，等待恢复后重新读取打印记录。' : query.isFetching ? hasInboundHandoff ? '正在重新读取原收货单的打印记录…' : '正在重新读取打印记录，旧记录待核对，暂不提供操作。' : '最新打印记录尚待核对，暂不提供操作。'}</p>
-        {query.isError && <Button variant="outline" onClick={() => void query.refetch()}>重新读取打印记录</Button>}
-      </div>}
+      {!canOperate && !awaitingRecoveryQuery && (
+        query.isError ? (
+          <div role="alert">
+            <QueryErrorState
+              compact
+              title="打印记录读取失败"
+              description="打印记录读取失败，无法核对最新状态；旧记录暂不提供操作。"
+              error={query.error}
+              retryLabel="重新读取打印记录"
+              onRetry={() => void query.refetch()}
+            />
+          </div>
+        ) : (
+          <div className="fc-list-read-state space-y-2 text-sm" role="status">
+            <p>{query.isPaused ? '网络已暂停，等待恢复后重新读取打印记录。' : query.isFetching ? hasInboundHandoff ? '正在重新读取原收货单的打印记录…' : '正在重新读取打印记录，旧记录待核对，暂不提供操作。' : '最新打印记录尚待核对，暂不提供操作。'}</p>
+          </div>
+        )
+      )}
       {inboundContext && (
         <div className="fc-print-context space-y-3">
           <div className="flex flex-wrap items-start justify-between gap-3">
@@ -476,15 +489,15 @@ export default function BarcodePrintQueryPage() {
           <div className="fc-print-context-counts grid grid-cols-2 gap-x-6 gap-y-3 md:grid-cols-4">
             <div className="min-w-0">
               <p className="text-helper">未配置打印机</p>
-              <p className="mt-1 text-xl font-semibold tabular-nums text-foreground">{inboundContext.unassignedCount}</p>
+              <p className={`mt-1 text-xl font-semibold tabular-nums ${inboundContext.unassignedCount > 0 ? 'text-warning-ink' : 'text-foreground'}`}>{inboundContext.unassignedCount}</p>
             </div>
             <div className="min-w-0">
               <p className="text-helper">打印失败</p>
-              <p className="mt-1 text-xl font-semibold tabular-nums text-foreground">{inboundContext.failedCount}</p>
+              <p className={`mt-1 text-xl font-semibold tabular-nums ${inboundContext.failedCount > 0 ? 'text-destructive-ink' : 'text-foreground'}`}>{inboundContext.failedCount}</p>
             </div>
             <div className="min-w-0">
               <p className="text-helper">超时待确认</p>
-              <p className="mt-1 text-xl font-semibold tabular-nums text-foreground">{inboundContext.timeoutCount}</p>
+              <p className={`mt-1 text-xl font-semibold tabular-nums ${inboundContext.timeoutCount > 0 ? 'text-warning-ink' : 'text-foreground'}`}>{inboundContext.timeoutCount}</p>
             </div>
             <div className="min-w-0">
               <p className="text-helper">仍在排队 / 打印中</p>
@@ -516,15 +529,15 @@ export default function BarcodePrintQueryPage() {
           <div className="fc-print-context-counts grid grid-cols-2 gap-x-6 gap-y-3 md:grid-cols-4">
             <div className="min-w-0">
               <p className="text-helper">未配置打印机</p>
-              <p className="mt-1 text-xl font-semibold tabular-nums text-foreground">{outboundContext.unassignedCount}</p>
+              <p className={`mt-1 text-xl font-semibold tabular-nums ${outboundContext.unassignedCount > 0 ? 'text-warning-ink' : 'text-foreground'}`}>{outboundContext.unassignedCount}</p>
             </div>
             <div className="min-w-0">
               <p className="text-helper">打印失败</p>
-              <p className="mt-1 text-xl font-semibold tabular-nums text-foreground">{outboundContext.failedCount}</p>
+              <p className={`mt-1 text-xl font-semibold tabular-nums ${outboundContext.failedCount > 0 ? 'text-destructive-ink' : 'text-foreground'}`}>{outboundContext.failedCount}</p>
             </div>
             <div className="min-w-0">
               <p className="text-helper">超时待确认</p>
-              <p className="mt-1 text-xl font-semibold tabular-nums text-foreground">{outboundContext.timeoutCount}</p>
+              <p className={`mt-1 text-xl font-semibold tabular-nums ${outboundContext.timeoutCount > 0 ? 'text-warning-ink' : 'text-foreground'}`}>{outboundContext.timeoutCount}</p>
             </div>
             <div className="min-w-0">
               <p className="text-helper">仍在排队 / 打印中</p>
@@ -552,15 +565,15 @@ export default function BarcodePrintQueryPage() {
           <div className="fc-print-context-counts grid grid-cols-2 gap-x-6 gap-y-3 md:grid-cols-4">
             <div className="min-w-0">
               <p className="text-helper">未配置打印机</p>
-              <p className="mt-1 text-xl font-semibold tabular-nums text-foreground">{logisticsContext.unassignedCount}</p>
+              <p className={`mt-1 text-xl font-semibold tabular-nums ${logisticsContext.unassignedCount > 0 ? 'text-warning-ink' : 'text-foreground'}`}>{logisticsContext.unassignedCount}</p>
             </div>
             <div className="min-w-0">
               <p className="text-helper">打印失败</p>
-              <p className="mt-1 text-xl font-semibold tabular-nums text-foreground">{logisticsContext.failedCount}</p>
+              <p className={`mt-1 text-xl font-semibold tabular-nums ${logisticsContext.failedCount > 0 ? 'text-destructive-ink' : 'text-foreground'}`}>{logisticsContext.failedCount}</p>
             </div>
             <div className="min-w-0">
               <p className="text-helper">超时待确认</p>
-              <p className="mt-1 text-xl font-semibold tabular-nums text-foreground">{logisticsContext.timeoutCount}</p>
+              <p className={`mt-1 text-xl font-semibold tabular-nums ${logisticsContext.timeoutCount > 0 ? 'text-warning-ink' : 'text-foreground'}`}>{logisticsContext.timeoutCount}</p>
             </div>
             <div className="min-w-0">
               <p className="text-helper">仍在排队 / 打印中</p>
@@ -621,7 +634,7 @@ export default function BarcodePrintQueryPage() {
       </section>
       <div className="fc-list-footer">
           {canOperate ? <ListSummary total={total} unit="条" /> : <span>{awaitingRecoveryQuery ? '等待输入查询条件' : '记录数量待核对'}</span>}
-          <span>状态每 {AUTO_REFRESH_MS / 1000} 秒自动刷新</span>
+          <span className="tabular-nums">状态每 {AUTO_REFRESH_MS / 1000} 秒自动刷新</span>
       </div>
 
       <AppDialog

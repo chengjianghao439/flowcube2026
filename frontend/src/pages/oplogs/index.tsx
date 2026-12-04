@@ -3,7 +3,7 @@ import { useWorkspaceSearchParams } from '@/hooks/useWorkspaceSearchParams'
 import { useActiveWorkspaceTab } from '@/hooks/useActiveWorkspaceTab'
 import { useEffect, useMemo, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { X } from 'lucide-react'
+import { QueryChips } from '@/components/shared/QueryChips'
 import PageHeader from '@/components/shared/PageHeader'
 import TableActionsMenu from '@/components/shared/TableActionsMenu'
 import DataTable from '@/components/shared/DataTable'
@@ -12,7 +12,7 @@ import ListSummary from '@/components/shared/ListSummary'
 import { Button } from '@/components/ui/button'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import type { StatusTone } from '@/lib/statusTone'
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { getAllOpLogsApi, clearLogsApi } from '@/api/oplogs'
 import { usePermission } from '@/hooks/usePermission'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
@@ -45,6 +45,24 @@ const RESULT_TONE: Record<OperationLogStatusTone, StatusTone> = {
   warning: 'warning',
   danger: 'danger',
   neutral: 'draft',
+}
+
+function formatRequestBody(value: unknown): string | null {
+  if (value == null || value === '') return null
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!trimmed) return null
+    try {
+      return JSON.stringify(JSON.parse(trimmed), null, 2)
+    } catch {
+      return trimmed
+    }
+  }
+  try {
+    return JSON.stringify(value, null, 2)
+  } catch {
+    return String(value)
+  }
 }
 
 function RawValue({ value }: { value: unknown }) {
@@ -83,7 +101,7 @@ export default function OpLogsPage() {
   const effectiveStartDate = startDate || (rangeAll ? '' : defaultRange.start)
   const effectiveEndDate = endDate || (rangeAll ? '' : defaultRange.end)
 
-  const { data, isLoading, isError, error, refetch } = useQuery({
+  const { data, isLoading, isFetching, isError, error, refetch } = useQuery({
     queryKey: ['oplogs', { keyword, module, effectiveStartDate, effectiveEndDate }],
     queryFn: ({ signal }) => getAllOpLogsApi({ keyword, module, startDate: effectiveStartDate, endDate: effectiveEndDate }, signal),
     enabled: active,
@@ -142,7 +160,7 @@ export default function OpLogsPage() {
   ].filter(Boolean) as { key: string; label: string; onRemove: () => void }[]
 
   const columns: TableColumn<OpLog>[] = [
-    { key: 'createdAt', title: '时间', width: 160, render: (v) => formatDisplayDateTime(v) },
+    { key: 'createdAt', title: '时间', width: 160, render: (v) => <span className="tabular-nums">{formatDisplayDateTime(v)}</span> },
     { key: 'userName', title: '操作人', width: 120, render: (v) => formatOperator(v) },
     {
       key: 'method',
@@ -169,13 +187,13 @@ export default function OpLogsPage() {
         return <SoftStatusLabel label={formatOperationResult(row.path, v)} tone={RESULT_TONE[tone]} />
       },
     },
-    { key: 'ip', title: '来源 IP', width: 130, render: v => v ? String(v) : '—' },
+    { key: 'ip', title: '来源 IP', width: 130, render: v => <span className="tabular-nums">{v ? String(v) : '—'}</span> },
     {
       key: 'actions',
       title: '操作',
       width: 100,
       render: (_, row) => (
-        <TableActionsMenu primaryLabel="详情" primaryVariant="outline" onPrimaryClick={() => setDetailId(row.id)} items={[]} />
+        <TableActionsMenu primaryLabel="详情" rowLabel={`日志 #${row.id}`} primaryVariant="outline" onPrimaryClick={() => setDetailId(row.id)} items={[]} />
       ),
     },
   ]
@@ -193,18 +211,15 @@ export default function OpLogsPage() {
       <div className="flex flex-wrap items-center gap-2" aria-label="已应用筛选">
         <AppliedDateRange label="操作日期" startDate={effectiveStartDate} endDate={effectiveEndDate}
           onClear={() => updateParams({ startDate: null, endDate: null, range: 'all' })} />
-        {chips.map(c => (
-          <span key={c.key} className="fc-query-chip">
-            {c.label}
-            <button type="button" onClick={c.onRemove} className="text-muted-foreground/70 hover:text-foreground" aria-label={`移除「${c.label}」`}>
-              <X className="h-3 w-3" />
-            </button>
-          </span>
-        ))}
-        {(chips.length > 0 || effectiveStartDate || effectiveEndDate) && <Button size="sm" variant="ghost" onClick={clearAll}>清空</Button>}
+        <QueryChips
+          inline
+          chips={chips.map(c => ({ key: c.key, text: c.label, onClear: c.onRemove }))}
+          onClearAll={clearAll}
+          showClearAll={chips.length > 0 || Boolean(effectiveStartDate || effectiveEndDate)}
+        />
       </div>
       {isError ? <QueryErrorState error={error} onRetry={() => { void refetch() }} /> : <>
-        <DataTable fluid virtualized scrollLabel="操作日志表格" columnStorageKey="oplogs:v1" preserveFocus retainFocusedRow={detailId !== null} columns={columns} data={data?.list || []} loading={isLoading} />
+        <DataTable fluid virtualized scrollLabel="操作日志表格" columnStorageKey="oplogs:v1" preserveFocus retainFocusedRow={detailId !== null} columns={columns} data={data?.list || []} loading={isLoading} isFetching={isFetching} />
 
         {!isLoading && data && !data.truncated && <ListSummary total={total} unit="条" />}
       </>}
@@ -214,8 +229,9 @@ export default function OpLogsPage() {
         description="确认清理创建时间超过 30 天的操作日志？该操作不可撤销。"
         variant="destructive"
         confirmText="清理"
-        onConfirm={() => { clear.mutate(); setClearConfirm(false) }}
-        onCancel={() => setClearConfirm(false)}
+        loading={clear.isPending}
+        onConfirm={() => { clear.mutate(undefined, { onSettled: () => setClearConfirm(false) }) }}
+        onCancel={() => { if (!clear.isPending) setClearConfirm(false) }}
       />
       <Dialog open={!!detail} onOpenChange={open => { if (!open) setDetailId(null) }}>
         <DialogContent className="fc-audit-detail max-w-4xl max-h-[90vh]">
@@ -250,10 +266,44 @@ export default function OpLogsPage() {
                 <DetailRow label="用户 ID" value={detail.userId} />
                 <DetailRow label="时间" value={formatDisplayDateTime(detail.createdAt)} />
                 <DetailRow label="日志 ID" value={detail.id} />
-                <DetailRow label="请求内容" value={detail.requestBody} />
+                <div className="fc-detail-row">
+                  <dt className="text-xs text-muted-foreground">请求内容</dt>
+                  <dd className="min-w-0">
+                    {(() => {
+                      const formatted = formatRequestBody(detail.requestBody)
+                      if (!formatted) return <span className="font-mono text-xs text-muted-foreground">—</span>
+                      return (
+                        <div className="space-y-1.5">
+                          <div className="flex justify-end">
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              className="h-6 px-2 text-xs text-muted-foreground"
+                              onClick={() => {
+                                void navigator.clipboard?.writeText(formatted).then(
+                                  () => toast.success('已复制请求内容'),
+                                  () => toast.error('复制失败'),
+                                )
+                              }}
+                            >
+                              复制
+                            </Button>
+                          </div>
+                          <pre className="max-h-60 overflow-auto rounded-lg border border-border bg-muted/40 p-3 font-mono text-xs leading-5 text-foreground whitespace-pre-wrap break-all">
+                            {formatted}
+                          </pre>
+                        </div>
+                      )
+                    })()}
+                  </dd>
+                </div>
               </dl>
             </div>
           )}
+          <DialogFooter className="fc-dialog-footer">
+            <Button type="button" variant="outline" onClick={() => setDetailId(null)}>关闭</Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
 

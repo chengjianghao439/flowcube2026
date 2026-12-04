@@ -1,5 +1,5 @@
 import { money } from '@/lib/format'
-import { useRef, useState } from 'react'
+import { useId, useRef, useState } from 'react'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { useMutation } from '@tanstack/react-query'
@@ -43,6 +43,7 @@ interface Props {
  * 外壳换成可拖拽、带尺寸记忆的 AppDialog 工作区弹窗（2026-09-18 弹窗重构）。
  */
 export function RegisterPaymentDialog({ open, onClose, type, record }: Props) {
+  const idPrefix = useId()
   const { can } = usePermission()
   const canExecute = can(PERMISSIONS.PAYMENT_EXECUTE)
   const permissionRef = useRef(canExecute)
@@ -62,7 +63,7 @@ export function RegisterPaymentDialog({ open, onClose, type, record }: Props) {
   const [payAccountId, setPayAccountId] = useState('')
 
   // 收/付款账户下拉：仅在弹窗打开时拉取启用账户
-  const { data: activeAccounts } = useVisibleQuery({
+  const { data: activeAccounts, isPending: accountsPending, isError: accountsError, refetch: refetchAccounts } = useVisibleQuery({
     queryKey: ['finance-accounts', 'active'],
     queryFn: () => getActiveAccountsApi().then(r => r || []),
     enabled: open,
@@ -180,51 +181,61 @@ export function RegisterPaymentDialog({ open, onClose, type, record }: Props) {
       footer={
         <div className="flex justify-end gap-2">
           <Button type="button" variant="outline" onClick={onClose}>取消</Button>
-          {canExecute && <Button type="submit" form={FORM_ID} disabled={payMut.isPending || legacyBalance && !guard.uncertain}>确认登记</Button>}
+          {canExecute && <Button type="submit" form={FORM_ID} disabled={payMut.isPending || (legacyBalance && !guard.uncertain)}>{payMut.isPending ? '提交中…' : '确认登记'}</Button>}
         </div>
       }
     >
       <form id={FORM_ID} onSubmit={handlePay} className="min-h-full">
-        <UncertainSubmitNotice
-          visible={guard.uncertain}
-          pending={guard.checkMut.isPending}
-          what={guard.lastLabelRef.current ?? undefined}
-          onCheck={() => {
-            // 点查询这一刻给「在确认哪一笔」拍快照（继续核销那处同范式）：回调里现读 ref 会被后来的提交覆盖
-            const queriedRecordId = submittedRecordIdRef.current
-            const queriedOrderNo = submittedOrderNoRef.current
-            return guard.checkLastResult(() => {
-              invalidatePaymentViews()
-              // 成功提示必须点出被确认的是哪一笔，否则在另一笔的界面上只报「已成功」会被误读
-              toast.success(`上次提交的付款已成功，无需重复登记${queriedOrderNo ? `（账款 ${queriedOrderNo}）` : ''}`)
-              // 只有「查询指向的那一笔」正是「现在正在看的这一笔」时才关窗；
-              // 用户已切到另一笔时保留当前弹窗（否则会把另一笔的界面一起关掉）。
-              if (queriedRecordId === currentRecordIdRef.current) onClose()
-            })
-          }}
-        />
+        {guard.uncertain && (
+          <div className="mb-4">
+            <UncertainSubmitNotice
+              visible={guard.uncertain}
+              pending={guard.checkMut.isPending}
+              what={guard.lastLabelRef.current ?? undefined}
+              onCheck={() => {
+                // 点查询这一刻给「在确认哪一笔」拍快照（继续核销那处同范式）：回调里现读 ref 会被后来的提交覆盖
+                const queriedRecordId = submittedRecordIdRef.current
+                const queriedOrderNo = submittedOrderNoRef.current
+                return guard.checkLastResult(() => {
+                  invalidatePaymentViews()
+                  // 成功提示必须点出被确认的是哪一笔，否则在另一笔的界面上只报「已成功」会被误读
+                  toast.success(`上次提交的付款已成功，无需重复登记${queriedOrderNo ? `（账款 ${queriedOrderNo}）` : ''}`)
+                  // 只有「查询指向的那一笔」正是「现在正在看的这一笔」时才关窗；
+                  // 用户已切到另一笔时保留当前弹窗（否则会把另一笔的界面一起关掉）。
+                  if (queriedRecordId === currentRecordIdRef.current) onClose()
+                })
+              }}
+            />
+          </div>
+        )}
         {record && (
           <div className="mb-4 space-y-1 text-sm text-muted-foreground">
             <p>关联单号：<span className="text-doc-code-strong">{record.orderNo}</span> &nbsp;·&nbsp; {partyLabel}：{record.partyName}</p>
             <p>余额：<span className="font-medium text-destructive-ink">{legacyBalance && record.balance != null && Number.isFinite(Number(record.balance)) ? `¥${String(record.balance)}` : money(record.balance)}</span></p>
           </div>
         )}
-        <div className="grid grid-cols-2 gap-4">
-          <div className="space-y-1 col-span-2"><Label>资金账户 *</Label>
-            <Select value={payAccountId} onValueChange={setPayAccountId}>
-              <SelectTrigger className="h-9 w-full"><SelectValue placeholder={`选择${isPayable ? '付款' : '收款'}账户`} /></SelectTrigger>
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <div className="space-y-1 sm:col-span-2"><Label htmlFor={`${idPrefix}-account`}>资金账户 *</Label>
+            <Select value={payAccountId} onValueChange={setPayAccountId} disabled={accountsError}>
+              <SelectTrigger id={`${idPrefix}-account`} className="h-9 w-full"><SelectValue placeholder={accountsPending ? '正在加载资金账户…' : `选择${isPayable ? '付款' : '收款'}账户`} /></SelectTrigger>
               <SelectContent>
                 {(activeAccounts || []).map(a => (
                   <SelectItem key={a.id} value={String(a.id)}>{a.name}（{money(a.currentBalance)}）</SelectItem>
                 ))}
               </SelectContent>
             </Select>
+            {accountsError && (
+              <div className="flex flex-wrap items-center gap-2">
+                <p role="alert" className="text-xs text-destructive-ink">资金账户读取失败，请重试。</p>
+                <Button type="button" size="sm" variant="outline" onClick={() => void refetchAccounts()}>重读账户</Button>
+              </div>
+            )}
           </div>
-          <div className="space-y-1"><Label>金额 *</Label><Input type="number" min="0.01" step="0.01" value={payAmount} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setPayAmount(e.target.value)} required /></div>
-          <div className="space-y-1"><Label>日期 *</Label><DatePicker value={payDate} onChange={setPayDate} /></div>
-          <div className="space-y-1"><Label>方式</Label>
+          <div className="space-y-1"><Label htmlFor={`${idPrefix}-amount`}>金额 *</Label><Input id={`${idPrefix}-amount`} type="number" min="0.01" step="0.01" value={payAmount} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setPayAmount(e.target.value)} required /></div>
+          <div className="space-y-1"><Label htmlFor={`${idPrefix}-date`}>日期 *</Label><DatePicker id={`${idPrefix}-date`} value={payDate} onChange={setPayDate} /></div>
+          <div className="space-y-1"><Label htmlFor={`${idPrefix}-method`}>方式</Label>
             <Select value={payMethod} onValueChange={setPayMethod}>
-              <SelectTrigger className="h-9 w-full"><SelectValue /></SelectTrigger>
+              <SelectTrigger id={`${idPrefix}-method`} className="h-9 w-full"><SelectValue /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="转账">转账</SelectItem>
                 <SelectItem value="现金">现金</SelectItem>
@@ -234,7 +245,7 @@ export function RegisterPaymentDialog({ open, onClose, type, record }: Props) {
               </SelectContent>
             </Select>
           </div>
-          <div className="space-y-1"><Label>备注</Label><Input value={payRemark} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setPayRemark(e.target.value)} /></div>
+          <div className="space-y-1"><Label htmlFor={`${idPrefix}-remark`}>备注</Label><Input id={`${idPrefix}-remark`} value={payRemark} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setPayRemark(e.target.value)} /></div>
         </div>
       </form>
     </AppDialog>

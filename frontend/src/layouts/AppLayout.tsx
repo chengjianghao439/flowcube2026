@@ -23,6 +23,28 @@ export default function AppLayout() {
   const canUseGlobalTools = can(PERMISSIONS.DASHBOARD_VIEW)
 
   useEffect(() => {
+    const subscribe = window.flowcubeDesktop?.subscribeWorkAreaInset
+    if (typeof subscribe !== 'function') return
+    const root = document.documentElement
+    const apply = (inset: { top?: number; right?: number; bottom?: number; left?: number }) => {
+      const toPx = (v: unknown) => `${Number.isFinite(v) && Number(v) > 0 ? Math.ceil(Number(v)) : 0}px`
+      root.style.setProperty('--desktop-workarea-inset-top', toPx(inset?.top))
+      root.style.setProperty('--desktop-workarea-inset-right', toPx(inset?.right))
+      root.style.setProperty('--desktop-workarea-inset-bottom', toPx(inset?.bottom))
+      root.style.setProperty('--desktop-workarea-inset-left', toPx(inset?.left))
+      window.dispatchEvent(new CustomEvent('flowcube-workarea-inset-change'))
+    }
+    const unsubscribe = subscribe(apply)
+    return () => {
+      unsubscribe()
+      root.style.removeProperty('--desktop-workarea-inset-top')
+      root.style.removeProperty('--desktop-workarea-inset-right')
+      root.style.removeProperty('--desktop-workarea-inset-bottom')
+      root.style.removeProperty('--desktop-workarea-inset-left')
+    }
+  }, [])
+
+  useEffect(() => {
     const conn = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection
     if (conn?.saveData) return
     const paths = IDLE_WARMUP_PATHS.filter((path) => {
@@ -43,6 +65,12 @@ export default function AppLayout() {
 
   return (
     <div className="desktop-shell-sample flex h-screen flex-col overflow-hidden overscroll-none bg-background">
+      <a
+        href="#erp-main-workspace"
+        className="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-2 focus:z-[70] focus:rounded-md focus:bg-primary focus:px-3 focus:py-1.5 focus:text-sm focus:font-medium focus:text-primary-foreground focus:shadow-lg focus:outline-none focus:ring-2 focus:ring-ring"
+      >
+        跳到工作区内容
+      </a>
       {/*
         电脑常用窗口首行排列 Logo、菜单和工具。较窄窗口允许菜单换行。工作区标签独占末行。
       */}
@@ -73,7 +101,7 @@ export default function AppLayout() {
         <AppToast />
       </div>
 
-      <main className="desktop-workspace min-h-0 min-w-0 flex-1 overflow-hidden">
+      <main id="erp-main-workspace" tabIndex={-1} className="desktop-workspace min-h-0 min-w-0 flex-1 overflow-hidden focus:outline-none">
         <TabErrorBoundary scope="workspace">
           <KeepAliveOutlet />
         </TabErrorBoundary>

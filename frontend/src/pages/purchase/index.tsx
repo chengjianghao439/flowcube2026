@@ -2,9 +2,9 @@ import { useWorkspaceSearchParams } from '@/hooks/useWorkspaceSearchParams'
 import { money } from '@/lib/format'
 import { PURCHASE_STATUS_NAME } from '@/generated/status'
 import { OrderStatusFilter } from '@/components/shared/OrderStatusFilter'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useId, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { X } from 'lucide-react'
+import { QueryChips } from '@/components/shared/QueryChips'
 import PageHeader from '@/components/shared/PageHeader'
 import DataTable from '@/components/shared/DataTable'
 import { AppliedDateRange } from '@/components/shared/AppliedDateRange'
@@ -94,11 +94,12 @@ export default function PurchasePage() {
   }>({ open: false, title: '', description: '', onConfirm: () => {} })
 
   // 驳回弹窗（审计 4.7）：审批人驳回待审批采购单，需填写原因
+  const rejectReasonId = useId()
   const [rejectTarget, setRejectTarget] = useState<PurchaseOrder | null>(null)
   const [rejectReason, setRejectReason] = useState('')
 
   const PAGE_SIZE = 20
-  const { data, isLoading, isError, error, refetch } = usePurchaseList({
+  const { data, isLoading, isFetching, isError, error, refetch } = usePurchaseList({
     page: 1,
     pageSize: PAGE_SIZE,
     keyword,
@@ -230,15 +231,15 @@ export default function PurchasePage() {
       key: 'status', title: '状态', width: 100, minWidth: 100,
       render: (v, row) => <StatusBadge type="purchase" status={v as number} aria-label={(row as PurchaseOrder).statusName} />
     },
-    { key: 'totalAmount', title: '金额', width: 108, minWidth: 108, noWrap: true, align: 'right', render: (v) => <span className="font-medium">{money(Number(v))}</span> },
+    { key: 'totalAmount', title: '金额', width: 108, minWidth: 108, noWrap: true, align: 'right', render: (v) => <span className="font-medium tabular-nums">{money(Number(v))}</span> },
     { key: 'warehouseName', title: '仓库', width: 90, minWidth: 90 },
     { key: 'operatorName', title: '经办人', width: 90, minWidth: 90, noWrap: true },
-    { key: 'createdAt', title: '创建时间', width: 150, minWidth: 150, noWrap: true, render: (v) => formatDisplayDateTime(v) },
+    { key: 'createdAt', title: '创建时间', width: 150, minWidth: 150, noWrap: true, render: (v) => <span className="tabular-nums">{formatDisplayDateTime(v)}</span> },
     {
       key: 'remark', title: '备注', expandableText: true, width: 92, minWidth: 80,
       render: (v) => v
         ? <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere] text-muted-foreground" title={String(v)}>{String(v)}</span>
-        : <span className="text-muted-foreground/50">—</span>
+        : <span className="text-muted-foreground">—</span>
     },
     {
       key: 'id', title: '操作', width: 136, minWidth: 136, render: (_, row) => {
@@ -260,6 +261,7 @@ export default function PurchasePage() {
               }] : []),
               {
                 label: '打印',
+                afterMenuClose: true,
                 onClick: () => setPrintId(r.id),
               },
               ...((r.status === 2 || r.status === 5) && canConfirm ? [{
@@ -341,7 +343,7 @@ export default function PurchasePage() {
             <Button
               variant="outline"
               aria-pressed={overdueOnly}
-              className="aria-pressed:border-primary/40 aria-pressed:bg-primary/10 aria-pressed:text-primary"
+              className="aria-pressed:border-primary/40 aria-pressed:bg-accent aria-pressed:text-accent-foreground"
               onClick={() => setOverdueOnly(v => !v)}
             >{overdueOnly ? '仅看逾期未到' : '逾期未到'}</Button>
             {canCreate && <Button onClick={goToNew}>新建采购单</Button>}
@@ -366,15 +368,11 @@ export default function PurchasePage() {
           <AppliedDateRange label="创建日期" startDate={overdueOnly ? undefined : effectiveStartDate}
             endDate={overdueOnly ? undefined : effectiveEndDate}
             onClear={() => updateParams({ startDate: null, endDate: null, range: 'all', page: 1 })} />
-          {chips.map(c => (
-            <span key={c.key} className="fc-query-chip">
-              {c.label}
-              <button type="button" onClick={c.onRemove} className="text-muted-foreground/70 hover:text-foreground" aria-label={`移除「${c.label}」`}>
-                <X className="h-3 w-3" />
-              </button>
-            </span>
-          ))}
-          {chips.length > 0 && <Button size="sm" variant="ghost" onClick={clearAll}>清空</Button>}
+          <QueryChips
+            inline
+            chips={chips.map(c => ({ key: c.key, text: c.label, onClear: c.onRemove }))}
+            onClearAll={clearAll}
+          />
         </div>
       </div>
 
@@ -383,6 +381,8 @@ export default function PurchasePage() {
         columns={columns}
         data={data?.list || []}
         loading={isLoading}
+        isFetching={isFetching}
+        retainFocusedRow={!!(confirmState.open || rejectTarget || printId)}
         onRowDoubleClick={order => goToDetail(order)}
         virtualized
         fluid
@@ -407,7 +407,7 @@ export default function PurchasePage() {
         description={confirmState.description}
         variant={confirmState.variant ?? 'default'}
         confirmText={confirmState.confirmText ?? '确认'}
-        loading={withdrawConfirm.isPending || close.isPending || cancel.isPending}
+        loading={withdrawConfirm.isPending || approve.isPending || close.isPending || cancel.isPending}
         onConfirm={confirmState.onConfirm}
         onCancel={closeConfirm}
       />
@@ -421,20 +421,22 @@ export default function PurchasePage() {
       />
 
       {/* 驳回弹窗（审计 4.7）：审批人驳回待审批采购单 */}
-      <Dialog open={!!rejectTarget} onOpenChange={(v) => !v && setRejectTarget(null)}>
+      <Dialog open={!!rejectTarget} onOpenChange={(v) => { if (!v && !reject.isPending) setRejectTarget(null) }}>
         <DialogContent className="fc-form-dialog sm:max-w-md">
           <DialogHeader><DialogTitle>驳回采购单 {rejectTarget?.orderNo}</DialogTitle></DialogHeader>
           <div className="fc-form-dialog-body space-y-2">
-            <Label>驳回原因 *</Label>
+            <Label htmlFor={rejectReasonId}>驳回原因 *</Label>
             <Input
+              id={rejectReasonId}
               value={rejectReason}
               onChange={(e) => setRejectReason(e.target.value)}
               maxLength={300}
+              disabled={reject.isPending}
               placeholder="请填写驳回原因"
             />
           </div>
           <DialogFooter className="pt-2">
-            <Button variant="outline" onClick={() => setRejectTarget(null)}>取消</Button>
+            <Button variant="outline" disabled={reject.isPending} onClick={() => setRejectTarget(null)}>取消</Button>
             <Button
               variant="destructive"
               disabled={reject.isPending || !rejectReason.trim()}

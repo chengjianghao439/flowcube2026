@@ -97,9 +97,9 @@ export function usePaymentActions(type: 1 | 2) {
               !entries?.length ? <EmptyState variant="no-data" title="暂无流水记录" compact /> :
             <div className="space-y-2 max-h-96 overflow-y-auto">
               {entries?.map((e: PaymentEntry) => (
-                <div key={e.id} className="flex justify-between items-center border-b pb-2 text-sm">
-                  <div><p className="font-medium">{money(e.amount)}</p><p className="text-xs text-muted-foreground">{formatDisplayDate(e.paymentDate)}{e.method && ` · ${e.method}`}{e.operatorName && ` · ${e.operatorName}`}</p></div>
-                  {e.remark && <p className="text-xs text-muted-foreground max-w-32 text-left">{e.remark}</p>}
+                <div key={e.id} className="flex justify-between items-center gap-3 border-b pb-2 text-sm">
+                  <div><p className="font-medium tabular-nums">{money(e.amount)}</p><p className="text-xs text-muted-foreground">{formatDisplayDate(e.paymentDate)}{e.method && ` · ${e.method}`}{e.operatorName && ` · ${e.operatorName}`}</p></div>
+                  {e.remark && <p className="text-xs text-muted-foreground max-w-44 break-words text-left">{e.remark}</p>}
                 </div>
               ))}
             </div>}

@@ -7,7 +7,7 @@ import { RecordIdentity } from '@/components/shared/RecordIdentity'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { X } from 'lucide-react'
+import { QueryChips } from '@/components/shared/QueryChips'
 import PageHeader from '@/components/shared/PageHeader'
 import DataTable from '@/components/shared/DataTable'
 import ListSummary from '@/components/shared/ListSummary'
@@ -102,7 +102,7 @@ export default function ReturnsPage() {
   const effectiveStartDate = useDefaultRange ? defaultRange.start : startDate
   const effectiveEndDate = useDefaultRange ? defaultRange.end : endDate
 
-  const { data, isLoading, isError, error, refetch } = useQuery({
+  const { data, isLoading, isFetching, isError, error, refetch } = useQuery({
     queryKey: ['returns', type, { keyword, remark, operatorId, statusFilter, productId, partyId, warehouseId, effectiveStartDate, effectiveEndDate }],
     enabled: canView,
     queryFn: () => apiList({
@@ -135,7 +135,7 @@ export default function ReturnsPage() {
   // 取消销售退货：已有合格品入库时后端不会直接取消，而是生成返货出库单（202），
   // 货要等仓库按出库流程退回客户后这张退货单才真正取消。必须把单号告诉用户，
   // 否则用户以为已经取消、仓库那边却还挂着一张待出库任务。
-  const cancelReturn = (row: RowType) => {
+  const cancelReturn = (row: RowType, onSettled?: () => void) => {
     if (!permissionRef.current(PERMISSIONS.RETURN_ORDER_CANCEL)) return
     setPendingId(row.id)
     cancelFn(row.id)
@@ -154,7 +154,7 @@ export default function ReturnsPage() {
         return inv()
       })
       .catch(() => { /* 失败已由全局拦截器弹 toast */ })
-      .finally(() => setPendingId(null))
+      .finally(() => { setPendingId(null); onSettled?.() })
   }
 
   function updateParams(updates: Record<string, string | number | null | undefined>) {
@@ -273,7 +273,7 @@ export default function ReturnsPage() {
       key: 'remark', title: '备注', expandableText: true, width: 200,
       render: (v) => v
         ? <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere] text-muted-foreground" title={String(v)}>{String(v)}</span>
-        : <span className="text-muted-foreground/50">—</span>
+        : <span className="text-muted-foreground">—</span>
     },
     { key: 'id', title: '操作', width: 140, render: (_, row) => {
       const r = row as RowType
@@ -288,15 +288,16 @@ export default function ReturnsPage() {
               onClick: () => mut(() => confirmFn(r.id), r.id),
               disabled: pendingId === r.id,
             }] : []),
-            ...(canPrint ? [{ label: '打印', onClick: () => setPrintTarget(r) }] : []),
+            ...(canPrint ? [{ label: '打印', afterMenuClose: true, onClick: () => setPrintTarget(r) }] : []),
             ...((r.status === 1 || r.status === 2) && can(PERMISSIONS.RETURN_ORDER_CANCEL) ? [{
               label: pendingId === r.id ? '处理中…' : '取消',
+              afterMenuClose: true,
               onClick: () => openConfirm(
                 '取消退货单',
                 type === 'sale'
                   ? '确认取消此退货单？若该退货单已有合格品入库，系统不会直接取消，而是生成一张返货出库单，等仓库把这批货退回客户后自动取消。'
                   : '确认取消此退货单？',
-                () => cancelReturn(r),
+                () => cancelReturn(r, closeConfirm),
               ),
               disabled: pendingId === r.id,
               destructive: true,
@@ -343,20 +344,17 @@ export default function ReturnsPage() {
         </div>
         <div className="fc-filter-bar-filters" aria-label="已应用筛选">
           <AppliedDateRange label="创建日期" startDate={effectiveStartDate} endDate={effectiveEndDate} onClear={clearDateRange} />
-          {chips.map(c => (
-            <span key={c.key} className="fc-query-chip">
-              {c.label}
-              <button type="button" onClick={c.onRemove} className="text-muted-foreground/70 hover:text-foreground" aria-label={`移除「${c.label}」`}>
-                <X className="h-3 w-3" />
-              </button>
-            </span>
-          ))}
-          {(chips.length > 0 || statusFilter || effectiveStartDate || effectiveEndDate) && <Button size="sm" variant="ghost" onClick={clearAll}>清空</Button>}
+          <QueryChips
+            inline
+            chips={chips.map(c => ({ key: c.key, text: c.label, onClear: c.onRemove }))}
+            onClearAll={clearAll}
+            showClearAll={chips.length > 0 || Boolean(statusFilter || effectiveStartDate || effectiveEndDate)}
+          />
         </div>
       </div>
 
       {isError ? <QueryErrorState error={error} onRetry={() => void refetch()} /> : (
-        <DataTable fluid virtualized scrollLabel={type === 'purchase' ? '采购退货单表格' : '销售退货单表格'} columnStorageKey={`returns:${type}:v1`} columns={columns} data={(data?.list || []) as RowType[]} loading={isLoading} onRowDoubleClick={goToDetail}
+        <DataTable fluid virtualized scrollLabel={type === 'purchase' ? '采购退货单表格' : '销售退货单表格'} columnStorageKey={`returns:${type}:v1`} columns={columns} data={(data?.list || []) as RowType[]} loading={isLoading} isFetching={isFetching} retainFocusedRow={!!(confirmState.open || printTarget)} onRowDoubleClick={goToDetail}
           emptyText={chips.length || statusFilter || effectiveStartDate || effectiveEndDate ? '没有符合条件的退货单' : '暂无退货单'} />
       )}
 
@@ -368,8 +366,9 @@ export default function ReturnsPage() {
         description={confirmState.description}
         variant={confirmState.title.includes('取消') ? 'destructive' : 'default'}
         confirmText={confirmState.title.includes('取消') ? '确认取消' : '确认'}
-        onConfirm={() => { closeConfirm(); confirmState.onConfirm() }}
-        onCancel={closeConfirm}
+        loading={pendingId !== null}
+        onConfirm={confirmState.onConfirm}
+        onCancel={() => { if (pendingId === null) closeConfirm() }}
       />
 
       {canPrint && printTarget && (

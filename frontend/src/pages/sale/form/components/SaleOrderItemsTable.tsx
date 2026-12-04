@@ -16,6 +16,7 @@ import { useProductQtyPolicies } from '@/hooks/useProductQtyPolicies'
 import { useCustomerPriceHistory } from '../useCustomerPriceHistory'
 import { CustomerPriceHistoryHint } from './CustomerPriceHistoryHint'
 import { qtyStep } from '@/lib/qtyStep'
+import { useGridKeyboardNav } from '@/hooks/useGridKeyboardNav'
 
 function canExplainBaseQty(item: DraftItem): boolean {
   const entryUnit = item.entryUnit || item.unit
@@ -48,6 +49,7 @@ export function SaleOrderItemsTable({
 }) {
   const navigate = useNavigate()
   const fieldId = useId()
+  const handleGridKeyDown = useGridKeyboardNav({ enter: false })
   // 「只能整数」的商品把数量框的 step 切成 1（迁移 254）；真正的拦截在服务端
   const allowDecimalOf = useProductQtyPolicies(readEnabled ? items.map(item => item.productId) : [], quantityRead)
   const numericCustomerId = Number(customerId) || 0
@@ -55,8 +57,8 @@ export function SaleOrderItemsTable({
   return (
     <div className={cn('overflow-x-auto', !compact && 'rounded-lg border border-border')}>
       <TableShell compact={compact}>
-        <tbody>
-          {items.map(item => {
+        <tbody onKeyDown={handleGridKeyDown}>
+          {items.map((item, rowIndex) => {
             const quantityIssue = issues.find(issue => issue.itemKey === item._key && issue.target === `item-${item._key}-quantity`)
             const priceIssue = issues.find(issue => issue.itemKey === item._key && issue.target === `item-${item._key}-price`)
             const priceError = priceErrors[item._key]
@@ -86,7 +88,7 @@ export function SaleOrderItemsTable({
             </td>
             const quantityCell = <td className="px-3 py-3 align-top">
               <Input quantity onQuantityError={onQuantityError}
-                data-entry-input data-entry-field={`item-${item._key}-quantity`} aria-invalid={!!quantityIssue || (invalidItemKeys.has(item._key) && (!Number.isFinite(item.quantity) || item.quantity <= 0))}
+                data-entry-input data-entry-field={`item-${item._key}-quantity`} data-grid-row={rowIndex} data-grid-col="quantity" aria-invalid={!!quantityIssue || (invalidItemKeys.has(item._key) && (!Number.isFinite(item.quantity) || item.quantity <= 0))}
                 aria-describedby={quantityIssue ? quantityErrorId : undefined}
                 aria-label={`${item.productName || '商品'}数量`}
                 type="number" min="0.01" step={qtyStep(item.allowDecimalQty ?? allowDecimalOf(item.productId))} placeholder="数量"
@@ -108,7 +110,7 @@ export function SaleOrderItemsTable({
               </td>
               <td className="px-3 py-3 align-top">
                 <Input
-                  data-entry-input data-entry-field={`item-${item._key}-price`} aria-invalid={!!priceIssue || !!priceErrors[item._key] || (invalidItemKeys.has(item._key) && (!Number.isFinite(item.unitPrice) || item.unitPrice <= 0))}
+                  data-entry-input data-entry-field={`item-${item._key}-price`} data-grid-row={rowIndex} data-grid-col="price" aria-invalid={!!priceIssue || !!priceErrors[item._key] || (invalidItemKeys.has(item._key) && (!Number.isFinite(item.unitPrice) || item.unitPrice <= 0))}
                   aria-label={`${item.productName || '商品'}单价`}
                   aria-describedby={priceError || priceIssue ? priceErrorId : undefined}
                   type="number" min="0" step="0.01" placeholder="单价"
@@ -117,18 +119,18 @@ export function SaleOrderItemsTable({
                   onChange={(e: React.ChangeEvent<HTMLInputElement>) => updateItem(item._key, 'unitPrice', parsePrice(e.target.value))}
                   className="h-9 text-right text-sm tabular-nums"
                 />
-                {priceLoading[item._key] && <p role="status" className="mt-1 text-right text-[11px] text-muted-foreground">正在获取价格…</p>}
+                {priceLoading[item._key] && <p role="status" className="mt-1 text-right text-xs text-muted-foreground">正在获取价格…</p>}
                 {(priceError || showPriceIssue) && <div id={priceErrorId} className="mt-1 text-xs leading-5 text-destructive-ink">
                   <OrderFieldError>{showPriceIssue && priceIssue.message}</OrderFieldError>
                   <OrderFieldError>{priceError}</OrderFieldError>
-                  {priceError && <button type="button" className="mt-1 underline" onClick={() => updateItem(item._key, 'unitPrice', item.unitPrice)}>确认当前单价</button>}
+                  {priceError && <button type="button" className="mt-1 rounded-sm underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => updateItem(item._key, 'unitPrice', item.unitPrice)}>确认当前单价</button>}
                 </div>}
               </td>
               <td className={cn('py-2.5 text-right font-medium tabular-nums', compact && 'align-top')}>
                 <span className={cn(compact && 'block py-1.5')}>{money(item.quantity * item.unitPrice)}</span>
               </td>
               <td className={cn('py-2.5 text-center', compact && 'align-top')}>
-                <Input aria-label={`${item.productName || '商品'}备注`} maxLength={200} value={item.remark} placeholder="选填"
+                <Input data-grid-row={rowIndex} data-grid-col="remark" aria-label={`${item.productName || '商品'}备注`} maxLength={200} value={item.remark} placeholder="选填"
                   onChange={event => updateItem(item._key, 'remark', event.target.value)} className="h-9 w-full text-sm" />
               </td>
               <td className={cn('py-2.5 text-center', compact && 'align-top')}>

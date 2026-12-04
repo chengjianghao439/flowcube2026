@@ -33,7 +33,7 @@ export default function ResetPasswordDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={(v) => !v && onClose()}>
+    <Dialog open={open} onOpenChange={(v) => { if (!v && !isPending) onClose() }}>
       <DialogContent className="fc-form-dialog sm:max-w-lg">
         <DialogHeader description={<>
             正在重置账号 <span className="font-medium text-foreground">{username}</span> 的密码
@@ -57,7 +57,7 @@ export default function ResetPasswordDialog({
             </div>
 
             {error && (
-              <p className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive-ink">
+              <p role="alert" className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive-ink">
                 {error.message}
               </p>
             )}

@@ -1,6 +1,6 @@
 /** 极序 Flow 官网宣传首页：新版深蓝品牌视觉、小满业务伙伴专场与三端公开下载。 */
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import { ArrowRight, ArrowUpRight, Download, Monitor, Phone, Smartphone, Globe } from "lucide-react";
+import { ArrowRight, ArrowUpRight, Download, Menu, Monitor, Phone, Smartphone, Globe, X } from "lucide-react";
 import SystemBrand from "@/components/shared/SystemBrand";
 import { landingUpdates } from "./updates";
 import ProductDemo from "./ProductDemo";
@@ -68,6 +68,7 @@ function ReleaseList() {
           <button
             type="button"
             className="lp-btn lp-btn-outline"
+            aria-expanded={expanded}
             onClick={() => setExpanded((prev) => !prev)}
           >
             {expanded ? "收起较早版本" : "查看近期更多版本"}
@@ -96,9 +97,43 @@ function jump(event: MouseEvent<HTMLAnchorElement>, id: string) {
   scrollToSection(id);
 }
 
+const navItems = [
+  { id: "xiaoman", label: "小满伙伴" },
+  { id: "product-demo", label: "工作台体验" },
+  { id: "flow", label: "业务链路" },
+  { id: "modules", label: "核心能力" },
+  { id: "download", label: "三端下载" },
+  { id: "log", label: "版本更新" },
+] as const;
+
 export default function LandingPage() {
   const root = useRef<HTMLDivElement>(null);
+  const headerRef = useRef<HTMLElement>(null);
+  const mobileMenuBtnRef = useRef<HTMLButtonElement>(null);
   const [activeXiaoman, setActiveXiaoman] = useState(0);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+
+  useEffect(() => {
+    if (!mobileNavOpen) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setMobileNavOpen(false);
+        mobileMenuBtnRef.current?.focus();
+      }
+    }
+    function onPointerDown(event: globalThis.MouseEvent) {
+      if (headerRef.current && !headerRef.current.contains(event.target as Node)) {
+        setMobileNavOpen(false);
+      }
+    }
+    document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("mousedown", onPointerDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("mousedown", onPointerDown);
+    };
+  }, [mobileNavOpen]);
   useEffect(() => {
     const previousTitle = document.title;
     document.title = "极序 Flow — 业务有序，经营有数";
@@ -151,12 +186,22 @@ export default function LandingPage() {
 
   return (
     <div className="official-site" ref={root}>
-      <header className="lp-header">
+      <a
+        className="lp-skip-link"
+        href="#top"
+        onClick={(event) => jump(event, "top")}
+      >
+        跳到主要内容
+      </a>
+      <header className="lp-header" ref={headerRef}>
         <div className="lp-container lp-header-inner">
           <a
             className="lp-brand-link"
             href="#top"
-            onClick={(event) => jump(event, "top")}
+            onClick={(event) => {
+              setMobileNavOpen(false);
+              jump(event, "top");
+            }}
           >
             <SystemBrand
               variant="lockup"
@@ -167,24 +212,15 @@ export default function LandingPage() {
           </a>
 
           <nav className="lp-nav" aria-label="官网导航">
-            <a href="#xiaoman" onClick={(event) => jump(event, "xiaoman")}>
-              小满伙伴
-            </a>
-            <a href="#product-demo" onClick={(event) => jump(event, "product-demo")}>
-              工作台体验
-            </a>
-            <a href="#flow" onClick={(event) => jump(event, "flow")}>
-              业务链路
-            </a>
-            <a href="#modules" onClick={(event) => jump(event, "modules")}>
-              核心能力
-            </a>
-            <a href="#download" onClick={(event) => jump(event, "download")}>
-              三端下载
-            </a>
-            <a href="#log" onClick={(event) => jump(event, "log")}>
-              版本更新
-            </a>
+            {navItems.map((item) => (
+              <a
+                key={item.id}
+                href={`#${item.id}`}
+                onClick={(event) => jump(event, item.id)}
+              >
+                {item.label}
+              </a>
+            ))}
           </nav>
 
           <div className="lp-header-actions">
@@ -194,13 +230,54 @@ export default function LandingPage() {
             <a
               className="lp-btn lp-btn-light"
               href="#download"
-              onClick={(event) => jump(event, "download")}
+              onClick={(event) => {
+                setMobileNavOpen(false);
+                jump(event, "download");
+              }}
             >
               <span className="lp-header-dl-full">下载客户端</span>
               <span className="lp-header-dl-short">下载</span>
             </a>
+            <button
+              ref={mobileMenuBtnRef}
+              type="button"
+              className="lp-mobile-menu-btn"
+              aria-expanded={mobileNavOpen}
+              aria-controls="lp-mobile-nav"
+              aria-label={mobileNavOpen ? "关闭导航菜单" : "打开导航菜单"}
+              onClick={() => setMobileNavOpen((prev) => !prev)}
+            >
+              {mobileNavOpen ? (
+                <X size={20} aria-hidden="true" />
+              ) : (
+                <Menu size={20} aria-hidden="true" />
+              )}
+            </button>
           </div>
         </div>
+
+        {mobileNavOpen && (
+          <nav
+            id="lp-mobile-nav"
+            className="lp-mobile-nav"
+            aria-label="移动端官网导航"
+          >
+            <div className="lp-container lp-mobile-nav-list">
+              {navItems.map((item) => (
+                <a
+                  key={item.id}
+                  href={`#${item.id}`}
+                  onClick={(event) => {
+                    setMobileNavOpen(false);
+                    jump(event, item.id);
+                  }}
+                >
+                  {item.label}
+                </a>
+              ))}
+            </div>
+          </nav>
+        )}
       </header>
 
       <main id="top">
@@ -326,8 +403,14 @@ export default function LandingPage() {
               {compareRows.map((row) => (
                 <div className="lp-compare-row" key={row.topic}>
                   <span className="lp-compare-topic">{row.topic}</span>
-                  <span className="lp-compare-before">{row.before}</span>
-                  <span className="lp-compare-after">{row.after}</span>
+                  <span className="lp-compare-before">
+                    <span className="lp-compare-label">以往做法</span>
+                    {row.before}
+                  </span>
+                  <span className="lp-compare-after">
+                    <span className="lp-compare-label">使用极序 Flow</span>
+                    {row.after}
+                  </span>
                 </div>
               ))}
             </div>
@@ -428,7 +511,7 @@ export default function LandingPage() {
                   适合办公室日常开单、查报表与连接热敏条码打印机，支持新版本自动检测与一键升级。
                 </p>
                 <span className="lp-download-meta">
-                  <Monitor size={13} style={{ display: "inline", verticalAlign: "-2px", marginRight: 5 }} aria-hidden="true" />
+                  <Monitor size={13} className="lp-download-meta-icon" aria-hidden="true" />
                   Windows 10 及以上 · 64 位安装包
                 </span>
                 <DesktopDownload
@@ -450,7 +533,7 @@ export default function LandingPage() {
                   专为仓库扫码终端打造。收货、上架、拣货、分拣复核、调拨与盘点全程扫码完成。
                 </p>
                 <span className="lp-download-meta">
-                  <Smartphone size={13} style={{ display: "inline", verticalAlign: "-2px", marginRight: 5 }} aria-hidden="true" />
+                  <Smartphone size={13} className="lp-download-meta-icon" aria-hidden="true" />
                   适用于 Android 扫码手持设备 · 作业前绑定仓库
                 </span>
                 <a className="lp-btn lp-btn-outline" href="/api/pda/download">
@@ -468,7 +551,7 @@ export default function LandingPage() {
                   打开主流浏览器即可使用，与桌面端功能一致。管理者外出也能随时看库存、批单据、问小满。
                 </p>
                 <span className="lp-download-meta">
-                  <Globe size={13} style={{ display: "inline", verticalAlign: "-2px", marginRight: 5 }} aria-hidden="true" />
+                  <Globe size={13} className="lp-download-meta-icon" aria-hidden="true" />
                   使用已有企业账号直接登录
                 </span>
                 <a className="lp-btn lp-btn-outline" href="#/login">
@@ -552,7 +635,7 @@ export default function LandingPage() {
             </div>
 
             <div>
-              <h4>产品与下载</h4>
+              <h3>产品与下载</h3>
               <div className="lp-footer-links">
                 <a href="#download" onClick={(event) => jump(event, "download")}>
                   Windows 桌面端
@@ -571,7 +654,7 @@ export default function LandingPage() {
             </div>
 
             <div>
-              <h4>核心业务</h4>
+              <h3>核心业务</h3>
               <div className="lp-footer-links">
                 <a href="#xiaoman" onClick={(event) => jump(event, "xiaoman")}>
                   小满与知识库
@@ -592,11 +675,16 @@ export default function LandingPage() {
             </div>
 
             <div>
-              <h4>聊聊您的业务</h4>
+              <h3>聊聊您的业务</h3>
               <a className="lp-footer-tel" href="tel:15701178441">
                 157 0117 8441
               </a>
-              <p className="lp-footer-mail">邮箱 · 15701178441@139.com</p>
+              <p className="lp-footer-mail">
+                邮箱 ·{" "}
+                <a className="lp-footer-mail-link" href="mailto:15701178441@139.com">
+                  15701178441@139.com
+                </a>
+              </p>
             </div>
           </div>
 
@@ -620,6 +708,7 @@ export default function LandingPage() {
           setActiveXiaoman(index);
           scrollToSection("xiaoman");
         }}
+        onGoDownload={() => scrollToSection("download")}
       />
     </div>
   );

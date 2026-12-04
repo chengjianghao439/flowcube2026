@@ -50,7 +50,7 @@ function QuantitySummary({ summary: s }: { summary: InventoryReservationSummary 
     ['当前可拣参考', s.pickableQuantity, '未被拣货任务锁住的在库条码；不保证本单可直接发货'], ['预占记录合计', s.reservationQuantity, '当前仍有效的预占记录'], ['预计绑定合计', s.expectedBindingQuantity, '尚未释放的采购依赖，包含已占满和待核对来源'],
   ] as const
   return <div className="space-y-3">
-    <dl className="grid grid-cols-1 gap-3 sm:grid-cols-3">{cells.map(([label, value, explanation]) => <div key={label} className="rounded border p-2"><dt className="text-sm">{label}</dt><dd className="tabular-nums font-medium">{qty(value)}</dd><p className="text-xs text-muted-foreground">{explanation}</p></div>)}</dl>
-    <p className="text-xs">列表在库与实物差额：{qty(s.cacheDifference)}；已预占与有效记录差额：{qty(s.reservationDifference)}；绑定总量与当前预计范围绑定差额：{qty(s.bindingPoolDifference)}。差额保留原值，请核对，查看明细不会修正库存。</p>
+    <dl className="grid grid-cols-1 gap-3 sm:grid-cols-3">{cells.map(([label, value, explanation]) => <div key={label} className="rounded border bg-card p-2"><dt className="text-sm">{label}</dt><dd className="tabular-nums font-medium">{qty(value)}</dd><dd className="text-xs text-muted-foreground">{explanation}</dd></div>)}</dl>
+    <p className="text-xs text-muted-foreground tabular-nums">列表在库与实物差额：{qty(s.cacheDifference)}；已预占与有效记录差额：{qty(s.reservationDifference)}；绑定总量与当前预计范围绑定差额：{qty(s.bindingPoolDifference)}。差额保留原值，请核对，查看明细不会修正库存。</p>
   </div>
 }

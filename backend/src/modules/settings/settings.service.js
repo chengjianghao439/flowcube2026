@@ -1,63 +1,81 @@
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
+const { buildBeijingTimestamp } = require('../../utils/imageUpload')
 
 /**
- * 已废弃的设置键（表里仍保留行，但不对外展示、也不接受写入）。
+ * 可维护的企业信息与业务参数白名单（按展示顺序排列）。
  *
- * 2026-09-17 验收发现：系统设置页同时展示「采购单号前缀 PO」「销售单号前缀 SO」
- * 「盘点单号前缀 IC」以及真正生效的「采购单前缀 PC」「销售单前缀 SL」「盘点单前缀 SC」，
- * 管理员改前者没有任何效果，页面的「生成示例 SO20260917」也是错的。
- * 根因：迁移 230/231 已把单号前缀统一交给 code_prefix_*（codeGenerator.resolvePrefix），
- * 旧的 *_prefix 键不再被任何代码读取；编号位数 code_digits 同样无人读取
- * （主数据编码固定 6 位、单据流水固定 3 位，见 utils/codeGenerator.js）。
- *
- * 另外三个主数据前缀（code_prefix_customer/supplier/product）同样不生效：
- * generateMasterCode 刻意不接入前缀覆盖（见 utils/codeGenerator.js 注释），
- * 实测 /api/customers/next-code 返回 CUS000001、/api/suppliers/next-code 返回 SUP000001、
- * /api/products/next-code 返回 P000001，与设置页展示的 CU/SU/PR 无关。
- *
- * 处理方式：列表过滤 + 写入白名单拒绝，行本身保留（不删数据，随时可回滚）。
- * 若将来要恢复这些能力，应先把 codeGenerator 真正接上配置并处理新老编号格式分叉。
+ * 2026-12-04 架构拆分：
+ * - 单据编号前缀（code_prefix_*）与库存预警阈值、收货超时阈值、采购审批阈值等无用/内部参数
+ *   不再对外展示、也不接受通过设置页写入；
+ * - 数据库内仍保留历史行（不物理 DELETE），确保 codeGenerator.js 等后端读库逻辑继续保持
+ *   既有单号连续性且随时可回滚；
+ * - 业务参数仅保留默认仓库（default_warehouse）与 A/B/C/D 四档加价率（price_rate_a..d）。
  */
-const DEPRECATED_SETTING_KEYS = new Set([
-  'sale_prefix',
-  'purchase_prefix',
-  'stockcheck_prefix',
-  'code_digits',
-  'code_prefix_customer',
-  'code_prefix_supplier',
-  'code_prefix_product',
-])
+const MANAGED_COMPANY_KEYS = [
+  'company_name',
+  'company_short_name',
+  'company_tax_no',
+  'company_legal_person',
+  'company_contact',
+  'company_phone',
+  'company_email',
+  'company_website',
+  'company_address',
+  'company_bank_name',
+  'company_bank_account',
+  'company_intro',
+  'company_invoice_note',
+]
+
+const MANAGED_BUSINESS_KEYS = [
+  'default_warehouse',
+  'price_rate_a',
+  'price_rate_b',
+  'price_rate_c',
+  'price_rate_d',
+]
+
+const MANAGED_SPECIAL_KEYS = [
+  'company_logo',
+  'company_logo_updated_at',
+]
+
+const VISIBLE_SETTING_ORDER = [
+  ...MANAGED_COMPANY_KEYS,
+  ...MANAGED_BUSINESS_KEYS,
+  ...MANAGED_SPECIAL_KEYS,
+]
+
+const VISIBLE_SETTING_KEYS = new Set(VISIBLE_SETTING_ORDER)
+const PRICE_RATE_KEYS = new Set(['price_rate_a', 'price_rate_b', 'price_rate_c', 'price_rate_d'])
+const TEXTAREA_KEYS = new Set(['company_intro', 'company_invoice_note'])
 
 async function getAll() {
   const [rows] = await pool.query('SELECT key_name, value, label, type, remark FROM sys_settings ORDER BY id ASC')
-  const visibleRows = rows.filter(r => !DEPRECATED_SETTING_KEYS.has(r.key_name))
+  const orderIndex = new Map(VISIBLE_SETTING_ORDER.map((k, idx) => [k, idx]))
+  const visibleRows = rows
+    .filter(r => VISIBLE_SETTING_KEYS.has(r.key_name))
+    .sort((a, b) => (orderIndex.get(a.key_name) ?? 999) - (orderIndex.get(b.key_name) ?? 999))
   const map = {}
   visibleRows.forEach(r => { map[r.key_name] = { value: r.value, label: r.label, type: r.type, remark: r.remark } })
   // company_logo 的 value 是 base64 data URL（可达 ~2.8MB），不进列表响应——
   // 前端读 logo 走专门的 /settings/logo（元数据）+ /settings/logo/image（图片流），
-  // 这里把 value 置空只保留 meta，避免系统设置页一次拉动几 MB。
+  // 这里把 value 置空只保留 meta，避免页面一次拉动几 MB。
   const list = visibleRows.map(r => (r.key_name === 'company_logo' ? { ...r, value: '' } : r))
   const mapSafe = {}
   Object.entries(map).forEach(([k, v]) => { mapSafe[k] = k === 'company_logo' ? { ...v, value: '' } : v })
   return { list, map: mapSafe }
 }
+
 /**
  * 批量保存设置项。必须在事务里：这是「一个表单一次提交」的语义，
  * 逐条裸更新时中途失败会存下半套设置——用户看到的是保存失败，实际前几项已经生效了。
- *
- * 安全（2026-08-22 加固）：key 白名单——只允许更新系统声明的设置键，
- * 防持 settings.update 权限者塞任意 key_name（如把审批阈值置 0 关闭审批）。
- * 白名单 = 当前 sys_settings 表里已有的键；新增键需走迁移 seed。
- * 2026-08-25 再收紧：type='image'/'timestamp' 的键（公司 Logo）禁止走本批量接口——
- * 它们有独立的校验链路（POST /settings/logo 的魔术字节/SVG 黑名单校验），
- * 且基础参数表单一次提交会把整组键（含 logo 键的空值）打进来，不拦会误清 Logo。
  */
 async function updateMany(updates) {
-  // updates: { key_name: new_value, ... }
   const entries = Object.entries(updates || {})
   if (!entries.length) return
-  const [knownRows] = await pool.query("SELECT key_name, type FROM sys_settings")
+  const [knownRows] = await pool.query('SELECT key_name, type FROM sys_settings')
   const knownKeys = new Set(knownRows.map(r => r.key_name))
   const specialTypes = new Set(knownRows.filter(r => r.type === 'image' || r.type === 'timestamp').map(r => r.key_name))
   for (const [key] of entries) {
@@ -68,13 +86,54 @@ async function updateMany(updates) {
       throw new AppError(`设置项 ${key} 有独立上传/时间戳管理，请勿通过此处修改`, 400, 'SETTINGS_KEY_SPECIAL')
     }
   }
-  // 弃用键静默忽略而不是报错：旧版客户端表单仍会带上这些字段，
-  // 报错会让整次保存失败；忽略则「保存成功但该死键不再被写入」。
-  const writableEntries = entries.filter(([key]) => !DEPRECATED_SETTING_KEYS.has(key))
+  // 已下线/历史兼容键（如单据编号前缀等）静默忽略而不是报错，避免旧客户端提交整体失败。
+  const writableEntries = entries.filter(([key]) => VISIBLE_SETTING_KEYS.has(key) && !specialTypes.has(key))
+  if (!writableEntries.length) return
+
+  const normalizedEntries = []
+  for (const [key, rawValue] of writableEntries) {
+    const strVal = rawValue == null ? '' : String(rawValue).trim()
+    const maxLen = TEXTAREA_KEYS.has(key) ? 500 : 200
+    if (strVal.length > maxLen) {
+      throw new AppError(`设置项 ${key} 长度不能超过 ${maxLen} 个字符`, 400, 'SETTINGS_VALUE_TOO_LONG')
+    }
+    if (key === 'company_email' && strVal && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(strVal)) {
+      throw new AppError('企业联系邮箱格式不正确', 400, 'SETTINGS_EMAIL_INVALID')
+    }
+    if (PRICE_RATE_KEYS.has(key)) {
+      const num = Number(strVal)
+      if (strVal === '' || !Number.isFinite(num) || num < 0 || num > 1000) {
+        throw new AppError('加价比例需为 0 至 1000 之间的有效数字', 400, 'SETTINGS_PRICE_RATE_INVALID')
+      }
+      normalizedEntries.push([key, String(num)])
+      continue
+    }
+    if (key === 'default_warehouse') {
+      if (strVal === '') {
+        normalizedEntries.push([key, ''])
+        continue
+      }
+      const wid = Number(strVal)
+      if (!Number.isInteger(wid) || wid <= 0) {
+        throw new AppError('默认仓库无效，请重新选择', 400, 'SETTINGS_WAREHOUSE_INVALID')
+      }
+      const [whRows] = await pool.query(
+        'SELECT id FROM inventory_warehouses WHERE id = ? AND deleted_at IS NULL AND is_active = 1 LIMIT 1',
+        [wid],
+      )
+      if (!whRows.length) {
+        throw new AppError('所选默认仓库不存在或已停用', 400, 'SETTINGS_WAREHOUSE_INVALID')
+      }
+      normalizedEntries.push([key, String(wid)])
+      continue
+    }
+    normalizedEntries.push([key, strVal])
+  }
+
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    for (const [key, value] of writableEntries) {
+    for (const [key, value] of normalizedEntries) {
       await conn.query('UPDATE sys_settings SET value=? WHERE key_name=?', [value, key])
     }
     await conn.commit()
@@ -142,10 +201,7 @@ async function updateLogo(dataUrl) {
     throw new AppError('Logo 设置项不存在：请先执行数据库迁移', 500, 'LOGO_SETTING_MISSING')
   }
   const [tsRows] = await pool.query("SELECT key_name FROM sys_settings WHERE key_name='company_logo_updated_at'")
-  // 北京时间 YYYYMMDDHHMMSS（+8h 偏移 + UTC 字段，不依赖进程 TZ；仅作缓存破坏参数）
-  const tsNow = new Date(Date.now() + 8 * 3600 * 1000)
-  const tsPad = n => String(n).padStart(2, '0')
-  const timestamp = `${tsNow.getUTCFullYear()}${tsPad(tsNow.getUTCMonth() + 1)}${tsPad(tsNow.getUTCDate())}${tsPad(tsNow.getUTCHours())}${tsPad(tsNow.getUTCMinutes())}${tsPad(tsNow.getUTCSeconds())}`
+  const timestamp = buildBeijingTimestamp()
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
@@ -163,4 +219,13 @@ async function updateLogo(dataUrl) {
   }
 }
 
-module.exports = { getAll, updateMany, getLogo, getLogoImage, updateLogo }
+module.exports = {
+  getAll,
+  updateMany,
+  getLogo,
+  getLogoImage,
+  updateLogo,
+  MANAGED_COMPANY_KEYS,
+  MANAGED_BUSINESS_KEYS,
+  VISIBLE_SETTING_KEYS,
+}

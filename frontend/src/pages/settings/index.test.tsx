@@ -1,103 +1,112 @@
 // @vitest-environment jsdom
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { beforeEach, expect, test, vi } from 'vitest'
 import userEvent from '@testing-library/user-event'
-import { getByRole, getByLabelText, queryByRole } from '@testing-library/dom'
+import { getByRole, queryByRole } from '@testing-library/dom'
 import SettingsPage from './index'
-import type { SettingItem } from '@/api/settings'
+import { useThemeStore } from '@/store/themeStore'
+import { useXiaomanPetStore, XIAOMAN_PET_POS_STORAGE_KEY } from '@/store/xiaomanPetStore'
+import { PERMISSIONS } from '@/lib/permission-codes'
 
-const state = vi.hoisted(() => ({ editable: true, items: [] as SettingItem[], update: vi.fn() }))
-vi.mock('@/hooks/usePermission', () => ({ usePermission: () => ({ can: () => state.editable }) }))
-vi.mock('@/api/settings', () => ({
-  getSettingsApi: async () => ({ list: state.items, map: {} }),
-  getLogoApi: async () => ({ url: '', updatedAt: null }),
-  updateSettingsApi: (body: Record<string, string>) => state.update(body),
-  uploadLogoApi: vi.fn(),
+const state = vi.hoisted(() => ({ canViewCompany: true, canUseAssistant: true }))
+
+vi.mock('@/hooks/usePermission', () => ({
+  usePermission: () => ({
+    can: (perm: string) => {
+      if (perm === PERMISSIONS.SETTINGS_VIEW) return state.canViewCompany
+      if (perm === PERMISSIONS.ASSISTANT_USE) return state.canUseAssistant
+      return true
+    },
+  }),
 }))
+
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 
 beforeEach(() => {
-  state.editable = true
-  state.items = [
-    { key_name: 'company_name', value: '原企业', label: '企业名称', type: 'text', remark: null },
-    { key_name: 'future_rule', value: '0', label: '后续业务参数', type: 'number', remark: '来自接口的参数' },
-    { key_name: 'company_logo', value: 'image-value', label: '图片', type: 'image', remark: null },
-    { key_name: 'company_logo_updated_at', value: 'timestamp-value', label: '更新时间', type: 'timestamp', remark: null },
-  ]
-  state.update.mockReset().mockImplementation(async (body: Record<string, string>) => {
-    state.items = state.items.map(item => Object.hasOwn(body, item.key_name) ? { ...item, value: body[item.key_name] } : item)
-    return null
-  })
+  state.canViewCompany = true
+  state.canUseAssistant = true
+  useThemeStore.setState({ preference: 'light', resolved: 'light' })
+  useXiaomanPetStore.setState({ petEnabled: true, positionResetSeq: 0, panelOpen: false })
+  window.localStorage.clear()
 })
 
 async function mount() {
-  const host = document.createElement('div'); document.body.append(host)
-  const root = createRoot(host), qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
   await act(async () => {
-    root.render(<QueryClientProvider client={qc}><MemoryRouter><SettingsPage /></MemoryRouter></QueryClientProvider>)
-    await new Promise(resolve => setTimeout(resolve, 25))
+    root.render(
+      <MemoryRouter initialEntries={['/settings']}>
+        <Routes>
+          <Route path="/settings" element={<SettingsPage />} />
+          <Route path="/settings/company" element={<div>公司信息目标页</div>} />
+        </Routes>
+      </MemoryRouter>,
+    )
   })
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 15)) })
-  return { host, user: userEvent.setup(), close: () => { act(() => root.unmount()); qc.clear(); host.remove() } }
+  return {
+    host,
+    user: userEvent.setup(),
+    close: () => {
+      act(() => root.unmount())
+      host.remove()
+    },
+  }
 }
 
-test('grouped settings save the original key contract and exclude independent logo fields', async () => {
+test('系统设置可切换浅色 / 深色 / 跟随系统主题，并控制小满随行悬浮球显示与统一坐标键重置', async () => {
+  window.localStorage.setItem(XIAOMAN_PET_POS_STORAGE_KEY, JSON.stringify({ x: 10, y: 20, docked: 'left' }))
   const view = await mount()
   try {
-    await act(async () => { await view.user.click(getByRole(view.host, 'button', { name: '编辑' })) })
-    const input = getByLabelText(view.host, '后续业务参数')
-    await act(async () => { await view.user.clear(input); await view.user.type(input, '12') })
-    await act(async () => { await view.user.click(getByRole(view.host, 'button', { name: '保存修改' })) })
-    expect(state.update).toHaveBeenCalledWith({ company_name: '原企业', future_rule: '12' })
-    expect(queryByRole(view.host, 'button', { name: '保存修改' })).toBeNull()
-  } finally { view.close() }
+    const darkBtn = getByRole(view.host, 'button', { name: /深色模式/ })
+    await act(async () => {
+      await view.user.click(darkBtn)
+    })
+    expect(useThemeStore.getState().preference).toBe('dark')
+    expect(darkBtn.getAttribute('aria-pressed')).toBe('true')
+
+    const resetBtn = getByRole(view.host, 'button', { name: /恢复默认位置/ })
+    const beforeSeq = useXiaomanPetStore.getState().positionResetSeq
+    await act(async () => {
+      await view.user.click(resetBtn)
+    })
+    expect(useXiaomanPetStore.getState().positionResetSeq).toBe(beforeSeq + 1)
+    expect(window.localStorage.getItem(XIAOMAN_PET_POS_STORAGE_KEY)).toBeNull()
+
+    const petSwitch = getByRole(view.host, 'switch')
+    expect(petSwitch.getAttribute('aria-checked')).toBe('true')
+    await act(async () => {
+      await view.user.click(petSwitch)
+    })
+    expect(useXiaomanPetStore.getState().petEnabled).toBe(false)
+    expect(petSwitch.getAttribute('aria-checked')).toBe('false')
+    expect((resetBtn as HTMLButtonElement).disabled).toBe(true)
+  } finally {
+    view.close()
+  }
 })
 
-test('cancel restores original configuration, including values in dynamically added sections', async () => {
+test('无小满权限时隐藏桌宠设置区块；无公司信息权限时隐藏公司信息快捷跳转', async () => {
   const view = await mount()
   try {
-    await act(async () => { await view.user.click(getByRole(view.host, 'button', { name: '编辑' })) })
-    await act(async () => { await view.user.type(getByLabelText(view.host, '企业名称'), '未保存') })
-    await act(async () => { await view.user.click(getByRole(view.host, 'button', { name: '取消编辑' })) })
-    expect(view.host.textContent).toContain('原企业')
-    expect(view.host.textContent).not.toContain('原企业未保存')
-    expect(state.update).not.toHaveBeenCalled()
-  } finally { view.close() }
-})
+    const goBtn = getByRole(view.host, 'button', { name: /前往公司信息/ })
+    await act(async () => {
+      await view.user.click(goBtn)
+    })
+    expect(view.host.textContent).toContain('公司信息目标页')
+  } finally {
+    view.close()
+  }
 
-test('read-only users can see real dynamic settings without edit or logo-upload actions', async () => {
-  state.editable = false
-  const view = await mount()
+  state.canViewCompany = false
+  state.canUseAssistant = false
+  const viewNoPerm = await mount()
   try {
-    expect(view.host.textContent).toContain('后续业务参数')
-    expect(view.host.textContent).toContain('原企业')
-    expect(queryByRole(view.host, 'button', { name: '编辑' })).toBeNull()
-    expect(view.host.querySelector('input')).toBeNull()
-    expect(view.host.querySelector('.desktop-page-description')?.textContent).toBe('当前账号无修改权限。')
-    expect(view.host.textContent?.match(/当前账号无修改权限/g)).toHaveLength(1)
-  } finally { view.close() }
-})
-
-
-test('页头说明优先显示当前编辑提示，取消后回到用途说明且不重复', async () => {
-  const view = await mount()
-  const caption = () => view.host.querySelector('.desktop-page-description')
-  try {
-    expect(caption()?.textContent).toBe('维护企业资料与业务参数。')
-    await act(async () => { await view.user.click(getByRole(view.host, 'button', { name: '编辑' })) })
-    expect(caption()?.textContent).toBe('正在编辑全局配置，保存后立即生效并回到查看状态。')
-    expect(view.host.textContent?.match(/正在编辑全局配置/g)).toHaveLength(1)
-    expect(view.host.textContent).not.toContain('维护企业资料与业务参数。')
-    expect(view.host.querySelector('.desktop-page-business-notice')).toBeNull()
-    await act(async () => { await view.user.type(getByLabelText(view.host, '企业名称'), '未保存') })
-    expect(caption()?.textContent).toBe('有未保存的更改，关闭标签前请先保存。')
-    expect(view.host.textContent?.match(/有未保存的更改/g)).toHaveLength(1)
-    await act(async () => { await view.user.click(getByRole(view.host, 'button', { name: '取消编辑' })) })
-    expect(caption()?.textContent).toBe('维护企业资料与业务参数。')
-    expect(view.host.textContent).not.toContain('正在编辑全局配置')
-    expect(state.update).not.toHaveBeenCalled()
-  } finally { view.close() }
+    expect(queryByRole(viewNoPerm.host, 'button', { name: /前往公司信息/ })).toBeNull()
+    expect(queryByRole(viewNoPerm.host, 'switch')).toBeNull()
+  } finally {
+    viewNoPerm.close()
+  }
 })

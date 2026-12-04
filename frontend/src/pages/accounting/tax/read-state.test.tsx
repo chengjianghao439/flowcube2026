@@ -51,7 +51,7 @@ async function render() {
 }
 async function settle() { await act(async () => { await new Promise(resolve => setTimeout(resolve, 15)) }) }
 function visibleText() { return [...host.querySelectorAll('h1,h2,p,span,button,td')].filter(el => !el.closest('[hidden]')).map(el => el.textContent).join(' ') }
-function button(text: string) { return [...host.querySelectorAll<HTMLButtonElement>('button')].find(el => el.textContent === text && !el.closest('[hidden]')) }
+function button(text: string) { return [...document.querySelectorAll<HTMLButtonElement>('button')].find(el => el.textContent === text && !el.closest('[hidden]')) }
 function period(value: string) {
   const input = host.querySelector<HTMLInputElement>('input[placeholder="YYYYMM"]')!
   act(() => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value); input.dispatchEvent(new Event('input', { bubbles: true })) })
@@ -98,6 +98,7 @@ test('删除调整后列表和所属期间税额一起刷新', async () => {
   expect(visibleText()).toContain('¥1.23')
   const before = requests.filter(request => request.url.endsWith('/vat')).length
   await act(async () => button('删除')!.click()); await settle()
+  await act(async () => button('确认删除')!.click()); await settle()
   expect(requests.filter(request => request.url.endsWith('/vat')).length).toBeGreaterThan(before)
   expect(visibleText()).not.toContain('¥1.23')
   expect(visibleText()).toContain('无调整项')
@@ -108,6 +109,7 @@ test('删除挂起后切换期间，成功失效原期间并保留新期间缓�
   const nextPeriod = originalPeriod === '209912' ? '209911' : '209912'
   deferDelete = true
   await act(async () => button('删除')!.click()); await settle()
+  await act(async () => button('确认删除')!.click()); await settle()
   expect(requests.some(request => request.method === 'delete')).toBe(true)
   period(nextPeriod); await settle()
   const nextReads = requests.filter(request => request.url.endsWith('/vat') && request.period === nextPeriod).length

@@ -72,10 +72,7 @@ export default function ShipSelectDialog({ open, onClose, order, loading, recove
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!next) requestClose() }}>
       <DialogContent aria-busy={loading} onEscapeKeyDown={e => { if (submitting.current || loading) e.preventDefault() }} className="fc-form-dialog max-h-[86vh] w-[min(94vw,900px)] max-w-none">
-        <DialogHeader description={<>{<>
-          选择本次发货商品并填写数量。未发部分保留，可稍后继续发货。
-          {order.isMultiWarehouse && ' 本单将按仓库分别创建出库任务。'}
-        </>}</>}><DialogTitle className="flex items-center gap-2"><PackageCheck className="h-5 w-5 text-primary" />发起出库</DialogTitle></DialogHeader>
+        <DialogHeader description={`选择本次发货商品并填写数量。未发部分保留，可稍后继续发货。${order.isMultiWarehouse ? ' 本单将按仓库分别创建出库任务。' : ''}`}><DialogTitle className="flex items-center gap-2"><PackageCheck className="h-5 w-5 text-primary" />发起出库</DialogTitle></DialogHeader>
 
         <div className="fc-form-dialog-body space-y-4">
           <OrdinarySaleRecoveryNotice recovery={recovery} onConfirmed={onClose} />
@@ -88,7 +85,7 @@ export default function ShipSelectDialog({ open, onClose, order, loading, recove
                       ref={el => { if (el) el.indeterminate = someSelected }}
                       onChange={e => toggleAll(e.target.checked)} />
                   </th>
-                  <th className="min-w-48 px-3 py-2 text-left">商品</th><th className="min-w-20 px-3 py-3 text-left">单位</th>
+                  <th className="min-w-48 px-3 py-2 text-left">商品</th><th className="min-w-20 px-3 py-2 text-left">单位</th>
                   <th className="w-40 px-3 py-2 text-left">发货仓库</th>
                   <th className="w-28 px-3 py-2 text-right">已占未发</th>
                   <th className="w-36 px-3 py-2 text-right">本次发货</th>

@@ -24,23 +24,30 @@ export function HandlingIntentDialog({ open, onClose }: { open: boolean; onClose
   const identity = `handling-intent:${intentUuid}`
   const current = () => latest.current.open && latest.current.active && handlingOwnerCurrent(owner) && mayHandle(P.INVENTORY_DISPOSAL_CREATE, P.INVENTORY_DISPOSAL_VIEW)
   const write = useDisposalHandlingOperation(identity, open && active, current)
-  const editable = () => current() && !write.blocked
+  const [saving, setSaving] = useState(false)
+  const busy = saving || write.busy
+  const editable = () => current() && !write.blocked && !saving
   const [product, setProduct] = useState<ProductFinderResult | null>(null), [warehouseId, setWarehouseId] = useState(''), [quantity, setQuantity] = useState(''), [type, setType] = useState<1 | 2 | 3>(1), [finder, setFinder] = useState(false), [finderVisited, setFinderVisited] = useState(false)
   const warehouses = useQuery({ queryKey: ['disposal-handling', 'intent-warehouses', owner, intentUuid], enabled: open && active && editable() && mayHandle(P.WAREHOUSE_VIEW), queryFn: async () => { if (!editable() || !mayHandle(P.WAREHOUSE_VIEW)) throw Error('读取已暂停'); const value = await getWarehousesActiveApi(handlingConfig(owner)); if (!editable()) throw Error('读取归属已变化'); return value } })
   async function save() {
     if (!editable() || !product || !handlingQty(Number(quantity)) || !mayHandle(P.PRODUCT_VIEW)) return
-    const currentProduct = await getProductApi(product.id, handlingConfig(owner)).catch(() => null)
-    if (!editable() || !currentProduct || !currentProduct.isActive || currentProduct.unit !== product.unit || (currentProduct.allowDecimalQty === false && !Number.isInteger(Number(quantity))) || !warehouses.data?.some(w => w.id === Number(warehouseId))) return
-    const body = { intentUuid, operationUuid, productId: product.id, warehouseId: Number(warehouseId), unit: currentProduct.unit, handlingType: type, quantity: Number(quantity) }
-    const result = await write.submit({ kind: 'source', draftIdentity: identity, intentUuid, operationUuid, requestKey, action: 'disposal.handling.source.create', path: '/disposals/handling-sources', body })
-    if (result && write.canApply(result)) onClose()
+    setSaving(true)
+    try {
+      const currentProduct = await getProductApi(product.id, handlingConfig(owner)).catch(() => null)
+      if (!current() || write.blocked || !currentProduct || !currentProduct.isActive || currentProduct.unit !== product.unit || (currentProduct.allowDecimalQty === false && !Number.isInteger(Number(quantity))) || !warehouses.data?.some(w => w.id === Number(warehouseId))) return
+      const body = { intentUuid, operationUuid, productId: product.id, warehouseId: Number(warehouseId), unit: currentProduct.unit, handlingType: type, quantity: Number(quantity) }
+      const result = await write.submit({ kind: 'source', draftIdentity: identity, intentUuid, operationUuid, requestKey, action: 'disposal.handling.source.create', path: '/disposals/handling-sources', body })
+      if (result && write.canApply(result)) onClose()
+    } finally {
+      setSaving(false)
+    }
   }
   function newIntent() {
     if (!current() || !write.result || write.pending) return
     setProduct(null); setWarehouseId(''); setQuantity(''); setIntentUuid(crypto.randomUUID()); setOperationUuid(crypto.randomUUID()); setRequestKey(createRequestKey('handling-intent'))
   }
   return <>
-    <Dialog open={open && active && handlingOwnerCurrent(owner) && mayHandle(P.INVENTORY_DISPOSAL_VIEW)} onOpenChange={next => { if (!next && current()) onClose() }}>
+    <Dialog open={open && active && handlingOwnerCurrent(owner) && mayHandle(P.INVENTORY_DISPOSAL_VIEW)} onOpenChange={next => { if (!next && current() && !busy) onClose() }}>
       <DialogContent className="fc-form-dialog sm:max-w-lg">
         <DialogHeader description="仅保存要处理的基本量，不预占或承诺现货；正常目标仍重新核对库存与原审批。">
           <DialogTitle>保存处理意图</DialogTitle>
@@ -82,9 +89,9 @@ export function HandlingIntentDialog({ open, onClose }: { open: boolean; onClose
           <HandlingOperationPanel write={write} />
         </div>
         <DialogFooter>
-          <Button variant="outline" onClick={() => { if (current()) onClose() }}>关闭并保留输入</Button>
-          {write.result && <Button variant="outline" onClick={newIntent}>另存新意图</Button>}
-          <Button disabled={!editable() || !product || !warehouseId || !handlingQty(Number(quantity))} onClick={() => void save()}>保存处理意图</Button>
+          <Button variant="outline" disabled={busy} onClick={() => { if (current() && !busy) onClose() }}>关闭并保留输入</Button>
+          {write.result && <Button variant="outline" disabled={busy} onClick={newIntent}>另存新意图</Button>}
+          <Button loading={busy} disabled={!editable() || !product || !warehouseId || !handlingQty(Number(quantity))} onClick={() => void save()}>{busy ? '保存中…' : '保存处理意图'}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

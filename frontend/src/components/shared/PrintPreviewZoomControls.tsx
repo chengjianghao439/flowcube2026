@@ -34,7 +34,7 @@ export function PrintPreviewZoomControls({
         className,
       ].join(' ')}
     >
-      <span className={`text-muted-foreground ${compact ? 'text-[10px] px-0.5' : 'text-xs'}`}>预览</span>
+      <span className="px-0.5 text-xs text-muted-foreground">预览</span>
       <Button
         type="button"
         size="sm"
@@ -43,14 +43,11 @@ export function PrintPreviewZoomControls({
         disabled={value <= PRINT_PREVIEW_ZOOM_MIN + 1e-6}
         onClick={() => onChange(clampPrintPreviewZoom(value - PRINT_PREVIEW_ZOOM_STEP))}
         title="缩小"
+        aria-label="缩小预览"
       >
-        <ZoomOut className="size-3.5" />
+        <ZoomOut className="size-3.5" aria-hidden="true" />
       </Button>
-      <span
-        className={`min-w-[2.75rem] text-center tabular-nums text-muted-foreground ${
-          compact ? 'text-[11px]' : 'text-xs'
-        }`}
-      >
+      <span className="min-w-[2.75rem] text-center text-xs tabular-nums text-muted-foreground">
         {Math.round(value * 100)}%
       </span>
       <Button
@@ -61,16 +58,18 @@ export function PrintPreviewZoomControls({
         disabled={value >= PRINT_PREVIEW_ZOOM_MAX - 1e-6}
         onClick={() => onChange(clampPrintPreviewZoom(value + PRINT_PREVIEW_ZOOM_STEP))}
         title="放大"
+        aria-label="放大预览"
       >
-        <ZoomIn className="size-3.5" />
+        <ZoomIn className="size-3.5" aria-hidden="true" />
       </Button>
       <Button
         type="button"
         size="sm"
         variant="ghost"
-        className={compact ? 'h-7 px-1.5 text-[10px]' : 'h-8 px-2 text-xs'}
+        className={compact ? 'h-7 px-1.5 text-xs' : 'h-8 px-2 text-xs'}
         onClick={() => onChange(1)}
-        title="100%"
+        title="重置缩放至 100%"
+        aria-label="重置缩放至 100%"
       >
         重置
       </Button>

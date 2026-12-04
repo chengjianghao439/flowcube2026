@@ -105,7 +105,7 @@ export function ListPdaPerf() {
           <p className="mb-1 text-xs font-medium text-muted-foreground">操作员排行</p>
           {ops.slice(0, 5).map((op, i) => (
             <div key={op.operatorId} className="flex items-center gap-3 rounded-lg px-2 py-1.5 transition-colors hover:bg-muted/40">
-              <span className={`w-4 text-center text-xs font-bold ${i === 0 ? 'text-warning-ink' : i === 1 ? 'text-muted-foreground' : i === 2 ? 'text-orange-400' : 'text-muted-foreground'}`}>{i + 1}</span>
+              <span className={`w-4 text-center text-xs font-bold ${i === 0 ? 'text-warning-ink' : i === 1 ? 'text-muted-foreground' : i === 2 ? 'text-warning-ink' : 'text-muted-foreground'}`}>{i + 1}</span>
               <p className="min-w-0 flex-1 whitespace-normal [overflow-wrap:anywhere] text-sm font-medium text-foreground">{op.operatorName}</p>
               <span className="text-xs text-muted-foreground"><span className="font-semibold text-foreground">{op.scanCount}</span> 次 · <span className="font-semibold text-foreground">{op.pickQty.toFixed(0)}</span> 件</span>
             </div>
@@ -246,7 +246,7 @@ export function ListPendingApprovals() {
               disabled={!approvalSource(item.bizType, item.bizId, can).path}
               title={approvalSource(item.bizType, item.bizId, can).reason || undefined}
               onClick={() => { const source = approvalSource(item.bizType, item.bizId, can); if (source.path) go(approvalNavigationPath(source.path, useWorkspaceStore.getState().tabs), source.label) }}
-              className="flex w-full items-center gap-3 dashboard-row-action border-b border-border px-2 py-3 text-left"
+              className="flex w-full items-center gap-3 dashboard-row-action border-b border-border px-2 py-3 text-left disabled:cursor-not-allowed disabled:opacity-50"
             >
               <SoftStatusLabel label={approvalSource(item.bizType, item.bizId, can).label} tone="info" />
               <div className="min-w-0 flex-1">

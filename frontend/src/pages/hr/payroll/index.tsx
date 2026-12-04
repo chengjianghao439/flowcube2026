@@ -5,8 +5,14 @@ import PageHeader from '@/components/shared/PageHeader'
 import { SectionCard } from '@/components/shared/SectionCard'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { AppDialog } from '@/components/shared/AppDialog'
+import { PeriodPicker } from '@/components/shared/PeriodPicker'
+import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
+import { EmptyState } from '@/components/shared/EmptyState'
+import { QueryErrorState } from '@/components/shared/QueryErrorState'
+import { ReportTable } from '@/components/shared/ReportTable'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import { toast } from '@/lib/toast'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
@@ -45,6 +51,7 @@ export default function HrPayrollPage() {
   const [empDept, setEmpDept] = useState('')
   const [newPeriod, setNewPeriod] = useState(defaultPeriod)
   const [grossDrafts, setGrossDrafts] = useState<Record<number, string>>({})
+  const [confirmActionType, setConfirmActionType] = useState<'calc' | 'pay' | null>(null)
 
   const employeesQuery = useQuery({
     queryKey: ['hr-employees'],
@@ -126,10 +133,10 @@ export default function HrPayrollPage() {
         actions={canManage ? (
           <div className="flex items-center gap-2">
             <Button size="sm" variant="outline" className="h-9 gap-1.5" onClick={() => setEmpDialogOpen(true)}>
-              <UserPlus className="h-4 w-4" />新增员工
+              <UserPlus className="h-4 w-4" aria-hidden="true" />新增员工
             </Button>
             <Button size="sm" className="h-9 gap-1.5" onClick={() => setPayrollDialogOpen(true)}>
-              <Plus className="h-4 w-4" />新建工资单
+              <Plus className="h-4 w-4" aria-hidden="true" />新建工资单
             </Button>
           </div>
         ) : undefined}
@@ -138,8 +145,17 @@ export default function HrPayrollPage() {
       <div className="grid gap-4 lg:grid-cols-12">
         <div className="space-y-4 lg:col-span-5">
           <SectionCard title={`月度工资单（${payrolls.length}）`} compact noPadding>
-            {payrolls.length === 0 ? (
-              <p className="px-4 py-8 text-center text-sm text-muted-foreground">暂无工资单</p>
+            {payrollsQuery.isError ? (
+              <div className="p-4">
+                <QueryErrorState error={payrollsQuery.error} onRetry={() => void payrollsQuery.refetch()} title="工资单加载失败" compact />
+              </div>
+            ) : payrollsQuery.isLoading ? (
+              <div className="space-y-2.5 p-4">
+                <div className="h-12 rounded-md bg-muted motion-safe:animate-pulse" />
+                <div className="h-12 rounded-md bg-muted motion-safe:animate-pulse" />
+              </div>
+            ) : payrolls.length === 0 ? (
+              <div className="p-4"><EmptyState variant="no-data" title="暂无工资单" description="点击右上角「新建工资单」创建本月工资表。" compact /></div>
             ) : (
               <div className="divide-y divide-border/50">
                 {payrolls.map((p: HrPayroll) => {
@@ -149,12 +165,13 @@ export default function HrPayrollPage() {
                     <button
                       key={p.id}
                       type="button"
+                      aria-pressed={active}
                       onClick={() => { setSelectedPayrollId(p.id); setGrossDrafts({}) }}
-                      className={`flex w-full items-center justify-between px-4 py-3 text-left text-sm transition-colors hover:bg-muted/40 ${active ? 'bg-primary/5' : ''}`}
+                      className={`flex w-full items-center justify-between px-4 py-3 text-left text-sm transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${active ? 'bg-accent/60' : ''}`}
                     >
                       <div>
-                        <div className="font-medium text-foreground">{p.period} · {p.payrollNo}</div>
-                        <div className="mt-0.5 text-xs text-muted-foreground">
+                        <div className="font-medium text-foreground tabular-nums">{p.period} · {p.payrollNo}</div>
+                        <div className="mt-0.5 text-xs text-muted-foreground tabular-nums">
                           人数 {p.empCount} · 应发 {money(p.totalGross)} · 实发 {money(p.totalNet)}
                         </div>
                       </div>
@@ -167,15 +184,24 @@ export default function HrPayrollPage() {
           </SectionCard>
 
           <SectionCard title={`员工档案（${employees.length}）`} compact noPadding>
-            {employees.length === 0 ? (
-              <p className="px-4 py-8 text-center text-sm text-muted-foreground">暂无员工档案，请先新增员工</p>
+            {employeesQuery.isError ? (
+              <div className="p-4">
+                <QueryErrorState error={employeesQuery.error} onRetry={() => void employeesQuery.refetch()} title="员工档案加载失败" compact />
+              </div>
+            ) : employeesQuery.isLoading ? (
+              <div className="space-y-2 p-4">
+                <div className="h-9 rounded-md bg-muted motion-safe:animate-pulse" />
+                <div className="h-9 rounded-md bg-muted motion-safe:animate-pulse" />
+              </div>
+            ) : employees.length === 0 ? (
+              <div className="p-4"><EmptyState variant="no-data" title="暂无员工档案" description="请先新增员工后再新建月度工资单。" compact /></div>
             ) : (
               <div className="max-h-72 overflow-y-auto divide-y divide-border/40">
                 {employees.map(emp => (
                   <div key={emp.id} className="flex items-center justify-between px-4 py-2.5 text-sm">
                     <div>
                       <span className="font-medium">{emp.name}</span>
-                      <span className="ml-2 font-mono text-xs text-muted-foreground">{emp.empNo}</span>
+                      <span className="ml-2 font-mono text-xs text-muted-foreground tabular-nums">{emp.empNo}</span>
                     </div>
                     <span className="text-xs text-muted-foreground">{emp.departmentName || '未分部门'}</span>
                   </div>
@@ -193,45 +219,55 @@ export default function HrPayrollPage() {
             actions={detail && canManage ? (
               <div className="flex items-center gap-2">
                 {detail.status === 1 && (
-                  <Button size="sm" variant="outline" className="h-8 gap-1" disabled={calcPayroll.isPending}
-                    onClick={() => calcPayroll.mutate(detail.id)}>
-                    <Calculator className="h-3.5 w-3.5" />核算个税
+                  <Button size="sm" variant="outline" className="h-9 gap-1" disabled={calcPayroll.isPending}
+                    onClick={() => setConfirmActionType('calc')}>
+                    <Calculator className="h-3.5 w-3.5" aria-hidden="true" />{calcPayroll.isPending ? '核算中…' : '核算个税'}
                   </Button>
                 )}
                 {detail.status === 2 && (
-                  <Button size="sm" className="h-8 gap-1" disabled={payPayroll.isPending}
-                    onClick={() => payPayroll.mutate(detail.id)}>
-                    <CheckCircle2 className="h-3.5 w-3.5" />确认发放
+                  <Button size="sm" className="h-9 gap-1" disabled={payPayroll.isPending}
+                    onClick={() => setConfirmActionType('pay')}>
+                    <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />{payPayroll.isPending ? '发放中…' : '确认发放'}
                   </Button>
                 )}
               </div>
             ) : undefined}
           >
-            {!detail ? (
-              <p className="px-4 py-12 text-center text-sm text-muted-foreground">请从左侧选择一张工资单查看明细</p>
+            {selectedPayrollId == null ? (
+              <div className="p-6"><EmptyState variant="no-data" title="尚未选择工资单" description="请从左侧选择一张工资单查看或录入明细。" compact /></div>
+            ) : detailQuery.isError ? (
+              <div className="p-4"><QueryErrorState error={detailQuery.error} onRetry={() => void detailQuery.refetch()} title="工资明细加载失败" compact /></div>
+            ) : detailQuery.isLoading ? (
+              <div className="space-y-2.5 p-4">
+                <div className="h-10 rounded-md bg-muted motion-safe:animate-pulse" />
+                <div className="h-10 rounded-md bg-muted motion-safe:animate-pulse" />
+                <div className="h-10 rounded-md bg-muted motion-safe:animate-pulse" />
+              </div>
+            ) : !detail ? (
+              <div className="p-6"><EmptyState variant="no-data" title="工资明细不存在" compact /></div>
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full text-sm">
+                <ReportTable className="fc-table-compact w-full">
                   <thead>
-                    <tr className="border-b border-border/60 bg-muted/30 text-xs text-muted-foreground">
-                      <th className="px-3 py-2 text-left font-medium">员工</th>
-                      <th className="px-3 py-2 text-right font-medium">应发工资</th>
-                      <th className="px-3 py-2 text-right font-medium">个人社保</th>
-                      <th className="px-3 py-2 text-right font-medium">个税</th>
-                      <th className="px-3 py-2 text-right font-medium">实发工资</th>
-                      {detail.status === 1 && canManage && <th className="px-3 py-2 text-center font-medium">操作</th>}
+                    <tr>
+                      <th className="text-left">员工</th>
+                      <th className="text-right">应发工资</th>
+                      <th className="text-right">个人社保</th>
+                      <th className="text-right">个税</th>
+                      <th className="text-right">实发工资</th>
+                      {detail.status === 1 && canManage && <th className="text-center">操作</th>}
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-border/40">
+                  <tbody>
                     {detail.lines.map(line => {
                       const draft = grossDrafts[line.id] ?? (line.gross !== null ? String(line.gross) : '')
                       return (
                         <tr key={line.id}>
-                          <td className="px-3 py-2">
+                          <td>
                             <span className="font-medium">{line.employeeName}</span>
-                            <span className="ml-1.5 font-mono text-xs text-muted-foreground">{line.empNo}</span>
+                            <span className="ml-1.5 font-mono text-xs text-muted-foreground tabular-nums">{line.empNo}</span>
                           </td>
-                          <td className="px-3 py-2 text-right tabular-nums">
+                          <td className="text-right tabular-nums">
                             {detail.status === 1 && canManage ? (
                               <Input
                                 type="number"
@@ -245,19 +281,19 @@ export default function HrPayrollPage() {
                               />
                             ) : (line.gross !== null ? money(line.gross) : '未录入')}
                           </td>
-                          <td className="px-3 py-2 text-right tabular-nums">{money(line.socialPersonal)}</td>
-                          <td className="px-3 py-2 text-right tabular-nums">{money(line.tax)}</td>
-                          <td className="px-3 py-2 text-right font-medium tabular-nums">{money(line.net)}</td>
+                          <td className="text-right tabular-nums">{money(line.socialPersonal)}</td>
+                          <td className="text-right tabular-nums">{money(line.tax)}</td>
+                          <td className="text-right font-medium tabular-nums">{money(line.net)}</td>
                           {detail.status === 1 && canManage && (
-                            <td className="px-3 py-2 text-center">
+                            <td className="text-center">
                               <Button
                                 size="sm"
                                 variant="outline"
-                                className="h-7 px-2 text-xs"
+                                className="h-8 px-2.5 text-xs"
                                 disabled={saveLine.isPending || draft.trim() === '' || Number.isNaN(Number(draft))}
                                 onClick={() => saveLine.mutate({ payrollId: detail.id, lineId: line.id, gross: Number(draft) })}
                               >
-                                保存
+                                {saveLine.isPending && saveLine.variables?.lineId === line.id ? '保存中…' : '保存'}
                               </Button>
                             </td>
                           )}
@@ -265,46 +301,98 @@ export default function HrPayrollPage() {
                       )
                     })}
                   </tbody>
-                </table>
+                </ReportTable>
               </div>
             )}
           </SectionCard>
         </div>
       </div>
 
-      <AppDialog dialogId="hr-employee-create" open={empDialogOpen} onOpenChange={setEmpDialogOpen} title="新增员工" formDialog>
-        <div className="fc-form-dialog-body space-y-3">
-          <label className="block space-y-1">
-            <span className="text-xs font-medium text-muted-foreground">员工姓名</span>
-            <Input className="h-9" value={empName} onChange={e => setEmpName(e.target.value)} placeholder="请输入姓名" />
-          </label>
-          <label className="block space-y-1">
-            <span className="text-xs font-medium text-muted-foreground">工号（选填）</span>
-            <Input className="h-9" value={empNo} onChange={e => setEmpNo(e.target.value)} placeholder="留空自动生成" />
-          </label>
-          <label className="block space-y-1">
-            <span className="text-xs font-medium text-muted-foreground">部门（选填）</span>
-            <Input className="h-9" value={empDept} onChange={e => setEmpDept(e.target.value)} placeholder="例如：仓储部" />
-          </label>
-        </div>
-        <div className="fc-form-dialog-footer">
-          <Button variant="outline" className="h-9" onClick={() => setEmpDialogOpen(false)}>取消</Button>
-          <Button className="h-9" disabled={!empName.trim() || createEmp.isPending} onClick={() => createEmp.mutate()}>保存</Button>
+      <AppDialog
+        dialogId="hr-employee-create"
+        open={empDialogOpen}
+        onOpenChange={open => { if (!open && createEmp.isPending) return; setEmpDialogOpen(open) }}
+        title="新增员工"
+        formDialog
+        sizeToContent
+        resizable={false}
+        defaultWidth={460}
+        footer={
+          <>
+            <Button variant="outline" disabled={createEmp.isPending} onClick={() => setEmpDialogOpen(false)}>取消</Button>
+            <Button disabled={!empName.trim() || createEmp.isPending} onClick={() => createEmp.mutate()}>
+              {createEmp.isPending ? '保存中…' : '保存'}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-3">
+          <div className="space-y-1.5">
+            <Label htmlFor="hr-emp-name">员工姓名 *</Label>
+            <Input id="hr-emp-name" className="h-9" value={empName} onChange={e => setEmpName(e.target.value)} placeholder="请输入姓名" />
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="hr-emp-no">工号（选填）</Label>
+            <Input id="hr-emp-no" className="h-9" value={empNo} onChange={e => setEmpNo(e.target.value)} placeholder="留空自动生成" />
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="hr-emp-dept">部门（选填）</Label>
+            <Input id="hr-emp-dept" className="h-9" value={empDept} onChange={e => setEmpDept(e.target.value)} placeholder="例如：仓储部" />
+          </div>
         </div>
       </AppDialog>
 
-      <AppDialog dialogId="hr-payroll-create" open={payrollDialogOpen} onOpenChange={setPayrollDialogOpen} title="新建月度工资单" formDialog>
-        <div className="fc-form-dialog-body space-y-3">
-          <label className="block space-y-1">
-            <span className="text-xs font-medium text-muted-foreground">发放期间（YYYYMM）</span>
-            <Input className="h-9" value={newPeriod} onChange={e => setNewPeriod(e.target.value)} placeholder="例如 202611" />
-          </label>
-        </div>
-        <div className="fc-form-dialog-footer">
-          <Button variant="outline" className="h-9" onClick={() => setPayrollDialogOpen(false)}>取消</Button>
-          <Button className="h-9" disabled={!/^[1-9]\d{3}(0[1-9]|1[0-2])$/.test(newPeriod.trim()) || createPayroll.isPending} onClick={() => createPayroll.mutate()}>创建</Button>
+      <AppDialog
+        dialogId="hr-payroll-create"
+        open={payrollDialogOpen}
+        onOpenChange={open => { if (!open && createPayroll.isPending) return; setPayrollDialogOpen(open) }}
+        title="新建月度工资单"
+        formDialog
+        sizeToContent
+        resizable={false}
+        defaultWidth={440}
+        footer={
+          <>
+            <Button variant="outline" disabled={createPayroll.isPending} onClick={() => setPayrollDialogOpen(false)}>取消</Button>
+            <Button disabled={!/^[1-9]\d{3}(0[1-9]|1[0-2])$/.test(newPeriod.trim()) || createPayroll.isPending} onClick={() => createPayroll.mutate()}>
+              {createPayroll.isPending ? '创建中…' : '创建'}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-1.5">
+          <Label htmlFor="hr-payroll-period">发放期间（YYYYMM） *</Label>
+          <div>
+            <PeriodPicker id="hr-payroll-period" value={newPeriod} onChange={setNewPeriod} placeholder="例如 202611" />
+          </div>
         </div>
       </AppDialog>
+
+      <ConfirmDialog
+        open={confirmActionType === 'calc' && !!detail}
+        title="确认核算个税与社保"
+        description={detail ? `将按当前录入的应发工资核算 ${detail.period}（${detail.payrollNo}）社保与个税，核算后应发工资将锁定。` : ''}
+        confirmText="确认核算"
+        loading={calcPayroll.isPending}
+        onCancel={() => { if (!calcPayroll.isPending) setConfirmActionType(null) }}
+        onConfirm={() => {
+          if (!detail) return
+          calcPayroll.mutate(detail.id, { onSettled: () => setConfirmActionType(null) })
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmActionType === 'pay' && !!detail}
+        title="确认发放本月工资"
+        description={detail ? `确认发放 ${detail.period}（${detail.payrollNo}），共 ${detail.lines.length} 名员工？发放后不可撤回。` : ''}
+        confirmText="确认发放"
+        loading={payPayroll.isPending}
+        onCancel={() => { if (!payPayroll.isPending) setConfirmActionType(null) }}
+        onConfirm={() => {
+          if (!detail) return
+          payPayroll.mutate(detail.id, { onSettled: () => setConfirmActionType(null) })
+        }}
+      />
     </div>
   )
 }

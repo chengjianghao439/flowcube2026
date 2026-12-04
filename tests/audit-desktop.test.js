@@ -331,3 +331,15 @@ test('scheduled auto-recheck still runs after initial check ended in current sta
   assert.equal(h.update.getUpdateState().stage, 'ready')
   assert.equal(h.update.getUpdateState().version, '2.0.0')
 })
+
+test('preload workarea inset subscriber gets initial snapshot, receives live updates, and unsubscribes cleanly', async t => {
+  const h = harness(t)
+  const received = []
+  const unsubscribe = h.bridge.subscribeWorkAreaInset(inset => received.push({ ...inset }))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(received, [{ top: 0, right: 0, bottom: 0, left: 0 }])
+  h.win.webContents.send('flowcube:workarea-inset', { top: 0, right: 0, bottom: 40, left: 0 })
+  assert.deepEqual(received.at(-1), { top: 0, right: 0, bottom: 40, left: 0 })
+  unsubscribe()
+  assert.equal(h.listeners.get('flowcube:workarea-inset').length, 0)
+})

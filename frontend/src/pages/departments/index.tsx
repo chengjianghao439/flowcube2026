@@ -1,24 +1,26 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { ChevronDown, ChevronRight, Plus } from 'lucide-react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { Plus } from 'lucide-react'
 import PageHeader from '@/components/shared/PageHeader'
 import DataTable from '@/components/shared/DataTable'
 import ListSummary from '@/components/shared/ListSummary'
 import { KeywordQueryChips, KeywordQueryDialog } from '@/components/shared/KeywordQueryDialog'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import TableActionsMenu from '@/components/shared/TableActionsMenu'
+import { TreeTableName } from '@/components/shared/TreeTable'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
+import { useDialogDraftGuard } from '@/hooks/useDialogDraftGuard'
 import { toast } from '@/lib/toast'
 import { useDepartments, useCreateDepartment, useUpdateDepartment, useDeleteDepartment } from '@/hooks/useDepartments'
 import { useUserOptions, userOptionLabel } from '@/hooks/useUserOptions'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { formatDisplayDateTime } from '@/lib/dateTime'
-import { EditModeBadge } from '@/components/shared/EditModeBadge'
+import { EditModeBadge, UnsavedBadge } from '@/components/shared/EditModeBadge'
 import { isElectronRuntime } from '@/lib/platform'
 import type { Department } from '@/types/department'
 import type { TableColumn } from '@/types'
@@ -55,7 +57,8 @@ function collectSubtreeIds(n: DeptNode): number[] {
 }
 
 export default function DepartmentsPage() {
-  const { data: departments = [], isLoading, isError, error, refetch } = useDepartments()
+  const formId = useId()
+  const { data: departments = [], isLoading, isFetching, isError, error, refetch } = useDepartments()
   const { options: userOptions, currentUserId } = useUserOptions()
   const { can } = usePermission()
   const { mutate: createDept, isPending: createPending } = useCreateDepartment()
@@ -65,6 +68,8 @@ export default function DepartmentsPage() {
   const [formOpen, setFormOpen] = useState(false)
   const [editing, setEditing] = useState<Department | null>(null)
   const [form, setForm] = useState<DeptFormState>(emptyForm())
+  const [baseline, setBaseline] = useState<DeptFormState>(emptyForm())
+  const [draftIdentity, setDraftIdentity] = useState('create:0')
   const [errors, setErrors] = useState<FormErrors>({})
   const [saving, setSaving] = useState(false)
   const savingRef = useRef(false)
@@ -129,6 +134,14 @@ export default function DepartmentsPage() {
   const canDelete = can(PERMISSIONS.DEPARTMENT_DELETE)
   const canManageFlows = can(PERMISSIONS.APPROVAL_FLOW_MANAGE)
   const savePending = saving || createPending || updatePending
+  const dirty = JSON.stringify(form) !== JSON.stringify(baseline)
+  const draft = useDialogDraftGuard({
+    open: formOpen,
+    identity: draftIdentity,
+    dirty,
+    pending: savePending,
+    onClose: () => setFormOpen(false),
+  })
   const selectedManager = userOptions.find((u) => u.id === form.managerId)
   const managerInvalid = form.managerId != null && (
     editing?.managerId === form.managerId
@@ -137,14 +150,20 @@ export default function DepartmentsPage() {
   )
 
   function openCreate(parentId = 0) {
+    const next = { ...emptyForm(), parentId }
     setEditing(null)
-    setForm({ ...emptyForm(), parentId })
+    setDraftIdentity(`create:${parentId}`)
+    setBaseline(next)
+    setForm(next)
     setErrors({})
     setFormOpen(true)
   }
   function openEdit(d: Department) {
+    const next = { name: d.name, parentId: d.parentId, managerId: d.managerId, sortOrder: d.sortOrder, remark: d.remark ?? '' }
     setEditing(d)
-    setForm({ name: d.name, parentId: d.parentId, managerId: d.managerId, sortOrder: d.sortOrder, remark: d.remark ?? '' })
+    setDraftIdentity(`edit:${d.id}`)
+    setBaseline(next)
+    setForm(next)
     setErrors({})
     setFormOpen(true)
   }
@@ -203,34 +222,20 @@ export default function DepartmentsPage() {
       title: '部门名称',
       width: 260,
       render: (_v, row) => (
-        <div className="flex items-center gap-1" style={{ paddingLeft: row.depth * 20 }}>
-          {row.dept.children.length > 0 ? (
-            <button
-              type="button"
-              aria-label={kw ? '搜索时子部门已展开' : expanded.has(row.id) ? '收起子部门' : '展开子部门'}
-              aria-expanded={!!kw || expanded.has(row.id)}
-              disabled={!!kw}
-              title={kw ? '搜索结果自动展开匹配路径' : undefined}
-              onClick={() => toggleExpand(row.id)}
-              onKeyDown={(e) => {
-                if (e.key === 'ArrowRight' && !expanded.has(row.id)) { e.preventDefault(); toggleExpand(row.id) }
-                if (e.key === 'ArrowLeft' && expanded.has(row.id)) { e.preventDefault(); toggleExpand(row.id) }
-              }}
-              className="flex h-5 w-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-accent hover:text-foreground"
-            >
-              {kw || expanded.has(row.id) ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
-            </button>
-          ) : (
-            <span className="h-5 w-5 shrink-0" />
-          )}
-          <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere]">
-            <span className="block font-medium">{row.dept.name}</span>
-            {kw && row.depth > 0 && <span className="block text-xs text-muted-foreground">{row.path}</span>}
-            {row.dept.approvalFlowCount > 0 && (canManageFlows
-              ? <a href="#/approvals/flows" className="block text-xs text-primary underline-offset-2 hover:underline">{row.dept.approvalFlowCount} 条审批流引用</a>
-              : <span className="block text-xs text-muted-foreground">{row.dept.approvalFlowCount} 条审批流引用</span>)}
-          </span>
-        </div>
+        <TreeTableName
+          depth={row.depth}
+          expandable={row.dept.children.length > 0}
+          expanded={!!kw || expanded.has(row.id)}
+          searching={!!kw}
+          label={row.dept.name}
+          onToggle={() => toggleExpand(row.id)}
+        >
+          <span className="block">{row.dept.name}</span>
+          {kw && row.depth > 0 && <span className="block text-xs font-normal text-muted-foreground">{row.path}</span>}
+          {row.dept.approvalFlowCount > 0 && (canManageFlows
+            ? <a href="#/approvals/flows" className="block rounded-sm text-xs font-normal text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">{row.dept.approvalFlowCount} 条审批流引用</a>
+            : <span className="block text-xs font-normal text-muted-foreground">{row.dept.approvalFlowCount} 条审批流引用</span>)}
+        </TreeTableName>
       ),
     },
     {
@@ -249,16 +254,16 @@ export default function DepartmentsPage() {
       title: '直属成员',
       width: 100,
       align: 'right',
-      render: (_v, row) => `${row.dept.memberCount} 人`,
+      render: (_v, row) => <span className="tabular-nums">{row.dept.memberCount} 人</span>,
     },
     {
       key: 'sortOrder',
       title: '排序',
       width: 80,
       align: 'right',
-      render: (_v, row) => row.dept.sortOrder,
+      render: (_v, row) => <span className="tabular-nums">{row.dept.sortOrder}</span>,
     },
-    { key: 'createdAt', title: '创建时间', render: (_v, row) => formatDisplayDateTime(row.dept.createdAt) },
+    { key: 'createdAt', title: '创建时间', render: (_v, row) => <span className="tabular-nums">{formatDisplayDateTime(row.dept.createdAt)}</span> },
     {
       key: 'actions',
       title: '操作',
@@ -275,15 +280,15 @@ export default function DepartmentsPage() {
                 className="h-8 px-2 text-xs text-primary hover:text-primary"
                 onClick={() => openCreate(row.id)}
               >
-                <Plus />新增子部门
+                <Plus aria-hidden />新增子部门
               </Button>
             )}
             {(canUpdate || canDelete) && <TableActionsMenu
               primaryLabel={canUpdate ? '编辑' : '删除'}
-              primaryVariant="outline"
+              primaryVariant={canUpdate ? 'outline' : 'destructive'}
               onPrimaryClick={() => (canUpdate ? openEdit(row.dept) : setDeleteTarget(row.dept))}
-              items={canDelete
-                ? [{ label: '删除', destructive: true, separatorBefore: canUpdate, onClick: () => setDeleteTarget(row.dept) }]
+              items={canUpdate && canDelete
+                ? [{ label: '删除', destructive: true, afterMenuClose: true, onClick: () => setDeleteTarget(row.dept) }]
                 : []}
             />}
           </div>
@@ -329,6 +334,7 @@ export default function DepartmentsPage() {
           columns={columns}
           data={rows}
           loading={isLoading}
+          isFetching={isFetching}
           rowKey="id"
           emptyText={kw ? '没有匹配的部门' : '暂无部门，点击右上角「新增部门」创建第一个部门'}
         />
@@ -336,20 +342,22 @@ export default function DepartmentsPage() {
 
       {!isError && !isLoading && <ListSummary total={rows.length} unit="个可见部门" />}
 
-      <Dialog open={formOpen} onOpenChange={(v) => !v && !savePending && setFormOpen(false)}>
-        <DialogContent className="fc-form-dialog sm:max-w-2xl">
+      <Dialog open={formOpen} onOpenChange={(v) => { if (!v) draft.requestClose() }}>
+        <DialogContent ref={draft.contentRef} onFocusCapture={draft.rememberFocus} className="fc-form-dialog sm:max-w-2xl">
           <DialogHeader description={editing ? <>
                 正在编辑：<span className="font-medium text-foreground">{editing.name}</span>
-              </> : (<>{<>设置部门名称、上级部门、负责人及排序</>}</>)}>
+              </> : '设置部门名称、上级部门、负责人及排序。'}>
             {/* 编辑态与默认（新增）态一眼可分 */}
             <DialogTitle className="flex flex-wrap items-center gap-2">
               {editing ? '编辑部门' : '新增部门'}
               {editing && <EditModeBadge />}
+              <UnsavedBadge show={dirty} />
             </DialogTitle>
 
           </DialogHeader>
 
-          <div className="fc-form-dialog-body grid grid-cols-1 gap-x-5 gap-y-4 sm:grid-cols-2">
+          <form id={formId} noValidate onSubmit={(e) => { e.preventDefault(); handleSave() }} className="fc-form-dialog-body">
+            <fieldset disabled={savePending} className="grid grid-cols-1 gap-x-5 gap-y-4 sm:grid-cols-2">
             <div className="space-y-2">
               <Label htmlFor="department-name">部门名称 <span aria-hidden="true" className="text-destructive-ink">*</span></Label>
               <Input required id="department-name" value={form.name} aria-invalid={!!errors.name} aria-describedby={errors.name ? 'department-name-error' : undefined} onChange={(e: React.ChangeEvent<HTMLInputElement>) => { setForm({ ...form, name: e.target.value }); setErrors(prev => ({ ...prev, name: undefined })) }} placeholder="如：采购部" />
@@ -357,7 +365,7 @@ export default function DepartmentsPage() {
             </div>
             <div className="space-y-2">
               <Label htmlFor="department-parentId">上级部门</Label>
-              <Select value={String(form.parentId)} onValueChange={(v) => setForm({ ...form, parentId: Number(v) })}>
+              <Select disabled={savePending} value={String(form.parentId)} onValueChange={(v) => setForm({ ...form, parentId: Number(v) })}>
                 <SelectTrigger id="department-parentId" className="w-full">
                   <SelectValue placeholder="无（顶级部门）" />
                 </SelectTrigger>
@@ -371,7 +379,7 @@ export default function DepartmentsPage() {
             </div>
             <div className="space-y-2">
               <Label htmlFor="department-managerId">部门负责人</Label>
-              <Select value={form.managerId ? String(form.managerId) : '0'} onValueChange={(v) => { setForm({ ...form, managerId: v === '0' ? null : Number(v) }); setErrors(prev => ({ ...prev, managerId: undefined })) }}>
+              <Select disabled={savePending} value={form.managerId ? String(form.managerId) : '0'} onValueChange={(v) => { setForm({ ...form, managerId: v === '0' ? null : Number(v) }); setErrors(prev => ({ ...prev, managerId: undefined })) }}>
                 <SelectTrigger id="department-managerId" className="w-full" aria-invalid={!!errors.managerId} aria-describedby={errors.managerId ? 'department-managerId-error' : undefined}>
                   <SelectValue placeholder="未设置" />
                 </SelectTrigger>
@@ -396,21 +404,24 @@ export default function DepartmentsPage() {
               <Input id="department-remark" value={form.remark} aria-invalid={!!errors.remark} aria-describedby={errors.remark ? 'department-remark-error' : undefined} onChange={(e: React.ChangeEvent<HTMLInputElement>) => { setForm({ ...form, remark: e.target.value }); setErrors(prev => ({ ...prev, remark: undefined })) }} />
               {errors.remark && <p id="department-remark-error" className="text-xs text-destructive-ink">{errors.remark}</p>}
             </div>
-          </div>
+            </fieldset>
+          </form>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setFormOpen(false)} disabled={savePending}>取消</Button>
-            <Button onClick={handleSave} disabled={savePending}>{savePending ? '保存中…' : editing ? '保存修改' : '保存'}</Button>
+            <Button type="button" variant="outline" onClick={draft.requestClose} disabled={savePending}>取消</Button>
+            <Button type="submit" form={formId} disabled={savePending}>{savePending ? '保存中…' : editing ? '保存修改' : '保存'}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
 
+      <ConfirmDialog {...draft.discardProps} />
+
       <ConfirmDialog
         open={!!deleteTarget}
-        title="确认删除"
+        title={deleteTarget?.approvalFlowCount ? '无法删除' : '确认删除'}
         description={deleteTarget?.approvalFlowCount
           ? `部门「${deleteTarget.name}」被 ${deleteTarget.approvalFlowCount} 条审批流引用，请先到「审批流配置」调整后再删除。`
           : `确定删除部门「${deleteTarget?.name}」吗？部门下有子部门或用户时无法删除。`}
-        variant="destructive"
+        variant={deleteTarget?.approvalFlowCount ? 'default' : 'destructive'}
         confirmText={deleteTarget?.approvalFlowCount ? '知道了' : '删除'}
         loading={deletePending}
         onConfirm={handleDelete}

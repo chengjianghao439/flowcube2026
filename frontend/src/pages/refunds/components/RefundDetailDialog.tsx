@@ -3,7 +3,6 @@ import { OrderDetailSections } from '@/components/shared/OrderDetailSections'
 import { useEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { toast } from '@/lib/toast'
-import { confirmAction } from '@/lib/confirm'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
@@ -50,6 +49,9 @@ export default function RefundDetailDialog({ open, onClose, id }: Props) {
   const qc = useQueryClient()
   const { can } = usePermission()
   const [actionLocked, setActionLocked] = useState(false)
+  const [pendingConfirm, setPendingConfirm] = useState<{ kind: 'cancel' | 'submit' | 'execute'; generation: number } | null>(null)
+  const activeConfirm = pendingConfirm && readReady && pendingConfirm.generation === readGeneration ? pendingConfirm.kind : null
+  useEffect(() => { setPendingConfirm(null) }, [readGeneration])
   // state 只负责把按钮置灰；「能不能再提交」用 ref 判定——补录弹窗确认回调是旧渲染里存下的
   // 函数，读 state 闭包会看到过期的 false，同一笔退款可能被提交两次。
   const lockRef = useRef(false)
@@ -74,6 +76,7 @@ export default function RefundDetailDialog({ open, onClose, id }: Props) {
       lock()
       await fn()
       toast.success(successMsg)
+      setPendingConfirm(null)
       onClose()
     } catch {
       // 全局拦截器已提示
@@ -106,6 +109,7 @@ export default function RefundDetailDialog({ open, onClose, id }: Props) {
         ? `已提交补录申请 ${res.applicationNo}，审批通过后才会记账；进度见「财务 › 跨期补录审批」`
         : '退款已完成')
       closePrompt()
+      setPendingConfirm(null)
       onClose()
     } catch (e) {
       const kind = guard.classify(e)
@@ -164,53 +168,72 @@ export default function RefundDetailDialog({ open, onClose, id }: Props) {
           <OrderDetailSections type="refund" id={id || 0}>
 
           {isError ? <QueryErrorState compact error={error} onRetry={() => void refetch()} /> : <>
-          {isLoading && <p className="text-center py-8 text-muted-foreground">加载中…</p>}
-          {isFetching && !isLoading && <p className="text-sm text-muted-foreground">正在刷新退款单，请等待核验后操作。</p>}
-          {isPaused && <p className="text-sm text-muted-foreground">网络连接已暂停，请恢复连接后再操作。</p>}
+          {isLoading && <p role="status" className="text-center py-8 text-muted-foreground">加载中…</p>}
+          {isFetching && !isLoading && <p role="status" className="text-sm text-muted-foreground">正在刷新退款单，请等待核验后操作。</p>}
+          {isPaused && <p role="status" className="text-sm text-muted-foreground">网络连接已暂停，请恢复连接后再操作。</p>}
           {refund && (
             <div className="grid grid-cols-1 gap-x-8 gap-y-5 rounded-lg border border-border bg-muted/20 p-5 text-sm sm:grid-cols-2 [&>div]:break-words [&>div]:leading-6">
               <div><span className="text-muted-foreground">退款单号：</span><span className="text-doc-code-strong">{refund.refundNo}</span></div>
               <div><span className="text-muted-foreground">销售单：</span><span className="text-doc-code">{refund.saleOrderNo}</span></div>
               <div><span className="text-muted-foreground">客户：</span>{refund.customerName}</div>
               <div><span className="text-muted-foreground">退款金额：</span><span className="tabular-nums text-xl font-semibold">{money(refund.amount)}</span></div>
-              <div><span className="text-muted-foreground">退款日期：</span>{formatDisplayDate(refund.refundDate)}</div>
+              <div><span className="text-muted-foreground">退款日期：</span><span className="tabular-nums">{formatDisplayDate(refund.refundDate)}</span></div>
               <div><span className="text-muted-foreground">经办人：</span>{refund.operatorName || '—'}</div>
               {refund.confirmedByName && <div><span className="text-muted-foreground">确认人：</span>{refund.confirmedByName}</div>}
-              {refund.refundedAt && <div><span className="text-muted-foreground">退款完成：</span>{formatDisplayDateTime(refund.refundedAt)}</div>}
+              {refund.refundedAt && <div><span className="text-muted-foreground">退款完成：</span><span className="tabular-nums">{formatDisplayDateTime(refund.refundedAt)}</span></div>}
               {refund.remark && <div className="sm:col-span-2"><span className="text-muted-foreground">备注：</span>{refund.remark}</div>}
             </div>
           )}
           </>}
           </OrderDetailSections>
         </div>
-        <DialogFooter className="gap-2">
-          {canSubmit && (
-            <Button onClick={() => confirmAction({
-              title: '确认退款单',
-              description: '确认后退款单进入可执行状态。',
-              confirmText: '确认',
-              onConfirm: () => run(() => submit.mutateAsync(refund!.id), '退款单已确认'),
-            })} disabled={submit.isPending || actionLocked}>确认退款</Button>
+        <DialogFooter className="flex-wrap items-center gap-2">
+          {activeConfirm === 'cancel' ? (
+            <>
+              <span role="alert" className="mr-auto text-sm text-destructive-ink">确认取消退款单？取消后不可恢复。</span>
+              <Button type="button" variant="outline" onClick={() => setPendingConfirm(null)} disabled={actionLocked}>返回</Button>
+              <Button type="button" variant="destructive" onClick={() => run(() => cancel.mutateAsync(refund!.id), '退款单已取消')} disabled={cancel.isPending || actionLocked}>
+                {cancel.isPending ? '取消中…' : '确认取消'}
+              </Button>
+            </>
+          ) : activeConfirm === 'submit' ? (
+            <>
+              <span role="status" className="mr-auto text-sm text-foreground">确认退款单？确认后将进入可执行状态。</span>
+              <Button type="button" variant="outline" onClick={() => setPendingConfirm(null)} disabled={actionLocked}>返回</Button>
+              <Button type="button" onClick={() => run(() => submit.mutateAsync(refund!.id), '退款单已确认')} disabled={submit.isPending || actionLocked}>
+                {submit.isPending ? '确认中…' : '确认提交'}
+              </Button>
+            </>
+          ) : activeConfirm === 'execute' ? (
+            <>
+              <span role="alert" className="mr-auto text-sm text-destructive-ink tabular-nums">
+                将从退款账户出账 {money(refund?.amount)} 并冲减该销售单已收金额，此操作不可撤销。
+              </span>
+              <Button type="button" variant="outline" onClick={() => setPendingConfirm(null)} disabled={actionLocked}>返回</Button>
+              <Button type="button" variant="destructive" onClick={() => runExecute()} disabled={execute.isPending || actionLocked}>
+                {execute.isPending ? '执行中…' : '确认执行退款'}
+              </Button>
+            </>
+          ) : (
+            <>
+              {canCancel && (
+                <Button type="button" variant="ghost" className="mr-auto text-destructive-ink hover:bg-destructive/10 hover:text-destructive-ink" onClick={() => setPendingConfirm({ kind: 'cancel', generation: readGeneration })} disabled={cancel.isPending || actionLocked}>
+                  {cancel.isPending ? '取消中…' : '取消退款单'}
+                </Button>
+              )}
+              <Button type="button" variant="outline" onClick={onClose} disabled={actionLocked}>关闭</Button>
+              {canSubmit && (
+                <Button type="button" onClick={() => setPendingConfirm({ kind: 'submit', generation: readGeneration })} disabled={submit.isPending || actionLocked}>
+                  {submit.isPending ? '确认中…' : '确认退款'}
+                </Button>
+              )}
+              {canExecute && (
+                <Button type="button" variant="destructive" onClick={() => setPendingConfirm({ kind: 'execute', generation: readGeneration })} disabled={execute.isPending || actionLocked}>
+                  {execute.isPending ? '执行中…' : '执行退款'}
+                </Button>
+              )}
+            </>
           )}
-          {canExecute && (
-            <Button variant="destructive" onClick={() => confirmAction({
-              title: '执行退款',
-              description: '将从退款账户出账 ' + money(refund?.amount) + ' 并冲减该销售单已收金额，此操作不可撤销。',
-              confirmText: '执行退款',
-              variant: 'destructive',
-              onConfirm: () => runExecute(),
-            })} disabled={execute.isPending || actionLocked}>执行退款</Button>
-          )}
-          {canCancel && (
-            <Button variant="ghost" onClick={() => confirmAction({
-              title: '取消退款单',
-              description: '取消后不可恢复。',
-              confirmText: '取消',
-              variant: 'destructive',
-              onConfirm: () => run(() => cancel.mutateAsync(refund!.id), '退款单已取消'),
-            })} disabled={cancel.isPending || actionLocked}>取消退款单</Button>
-          )}
-          <Button variant="outline" onClick={onClose} disabled={actionLocked}>关闭</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

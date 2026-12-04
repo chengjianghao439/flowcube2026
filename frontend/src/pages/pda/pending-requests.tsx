@@ -10,10 +10,11 @@ import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import { CircleCheck } from 'lucide-react'
-import PdaHeader from '@/components/pda/PdaHeader'
+import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
 import PdaFlash from '@/components/pda/PdaFlash'
 import { PdaEmptyCard } from '@/components/pda/PdaEmptyState'
+import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { Button } from '@/components/ui/button'
 import { usePendingRequests, type PendingRequestRecord } from '@/hooks/usePendingRequests'
 import { usePdaSplitRecovery } from '@/hooks/usePdaSplitRecovery'
@@ -245,6 +246,7 @@ export default function PdaPendingRequestsPage() {
         title="待确认操作"
         subtitle={`共 ${totalCount} 条记录`}
         onBack={() => navigate('/pda')}
+        right={<PdaRefreshButton onRefresh={() => { void qc.invalidateQueries() }} />}
       />
       <PdaFlash flash={flash} />
 
@@ -301,9 +303,7 @@ export default function PdaPendingRequestsPage() {
                     )}
                   </div>
                   {record.unverifiedOwner && (
-                    <span className="shrink-0 rounded-md bg-warning/10 px-2 py-0.5 text-[11px] font-medium text-warning-ink">
-                      历史记录
-                    </span>
+                    <SoftStatusLabel label="历史记录" tone="warning" className="shrink-0" />
                   )}
                 </div>
 

@@ -58,8 +58,8 @@ export default function ErpDesktopConnectionGate({ children }: { children: React
 
   if (origin && phase === 'checking' && !onLogin) {
     return (
-      <div className="flex h-[100dvh] flex-col items-center justify-center gap-3 bg-background px-6 text-center">
-        <svg className="h-8 w-8 animate-spin text-muted-foreground" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+      <div role="status" className="flex h-[100dvh] flex-col items-center justify-center gap-3 bg-background px-6 text-center">
+        <svg aria-hidden="true" className="h-8 w-8 motion-safe:animate-spin text-muted-foreground" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
           <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
           <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
         </svg>
@@ -70,10 +70,10 @@ export default function ErpDesktopConnectionGate({ children }: { children: React
 
   if (phase === 'fail' && !onLogin) {
     return (
-      <div className="mx-auto flex min-h-[100dvh] max-w-xl flex-col items-center justify-center gap-5 bg-background px-8 text-center">
-        <p className="text-xl font-semibold text-foreground">
+      <div role="alert" className="mx-auto flex min-h-[100dvh] max-w-xl flex-col items-center justify-center gap-5 bg-background px-8 text-center">
+        <h1 className="text-xl font-semibold text-foreground">
           {origin ? '无法连接服务器，请检查地址与网络' : '安装包未配置服务器地址'}
-        </p>
+        </h1>
         {origin ? (
           <p className="max-w-md break-all font-mono text-xs text-muted-foreground">
             正在连接：<span className="text-foreground">{origin}</span>

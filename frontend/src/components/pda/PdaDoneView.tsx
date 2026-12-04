@@ -35,16 +35,22 @@ export default function PdaDoneView({
   children,
 }: PdaDoneViewProps) {
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-background px-6 text-center">
-      <div className="mx-auto mb-6">{icon}</div>
+    <div
+      className="flex min-h-screen flex-col items-center justify-center bg-background px-6 text-center"
+      style={{
+        paddingTop: 'max(1.5rem, var(--pda-padding-top, 0px))',
+        paddingBottom: 'max(1.5rem, var(--pda-padding-bottom, 0px))',
+      }}
+    >
+      <div aria-hidden="true" className="mx-auto mb-6">{icon}</div>
       <h2 className="text-2xl font-semibold text-foreground mb-2">{title}</h2>
       {description && <p className="text-muted-foreground mb-8">{description}</p>}
       <div className="flex w-full max-w-xs flex-col gap-3">
         {children}
         {secondaryText && onSecondary && (
-          <Button className="px-3" size="lg" variant="outline" onClick={onSecondary}>{secondaryText}</Button>
+          <Button type="button" className="px-3" size="lg" variant="outline" onClick={onSecondary}>{secondaryText}</Button>
         )}
-        <Button className="px-3" size="lg" onClick={onAction}>{actionText}</Button>
+        <Button type="button" className="px-3" size="lg" onClick={onAction}>{actionText}</Button>
       </div>
     </div>
   )

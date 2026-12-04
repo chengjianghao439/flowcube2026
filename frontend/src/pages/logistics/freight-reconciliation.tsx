@@ -101,7 +101,7 @@ export default function FreightReconciliationPage() {
   const billColumns: TableColumn<FreightBill>[] = [
     { key: 'carrierName', title: '承运商', width: 120, render: v => (v as string | null) ?? '—' },
     { key: 'trackingNo', title: '快递单号', width: 160, render: v => <span className="text-doc-code">{String(v ?? '—')}</span> },
-    { key: 'billPeriod', title: '账期', width: 90 },
+    { key: 'billPeriod', title: '账期', width: 90, render: v => <span className="tabular-nums">{String(v ?? '—')}</span> },
     { key: 'actualFreight', title: '实际运费', width: 100, align: 'right', render: v => <span className="tabular-nums">{Number(v).toFixed(2)}</span> },
     { key: 'freightType', title: '运费方式', width: 90, render: v => v === 1 ? '寄付' : v === 2 ? '到付' : v === 3 ? '第三方付款' : <span className="text-muted-foreground">—</span> },
     { key: 'reconciled', title: '状态', width: 140, render: (v, row) => {
@@ -114,7 +114,7 @@ export default function FreightReconciliationPage() {
   const settlementColumns: TableColumn<FreightSettlement>[] = [
     { key: 'settlementNo', title: '汇总单号', width: 150, render: v => <span className="text-doc-code">{String(v)}</span> },
     { key: 'carrierName', title: '承运商', width: 120, render: v => (v as string | null) ?? '—' },
-    { key: 'billPeriod', title: '账期', width: 90 },
+    { key: 'billPeriod', title: '账期', width: 90, render: v => <span className="tabular-nums">{String(v ?? '—')}</span> },
     { key: 'billCount', title: '账单数', width: 80, align: 'right', render: v => <span className="tabular-nums">{String(v)}</span> },
     { key: 'totalFreight', title: '汇总运费', width: 110, align: 'right', render: v => <span className="tabular-nums font-semibold">{Number(v).toFixed(2)}</span> },
     { key: 'status', title: '状态', width: 100, render: (_, r) => <SoftStatusLabel label={r.statusLabel} tone={r.statusTone} /> },
@@ -134,6 +134,7 @@ export default function FreightReconciliationPage() {
             录入账单
           </Button>
           <Button
+            loading={generateMut.isPending}
             disabled={!canGenerate || generateMut.isPending}
             onClick={() => confirmAction({
               title: '生成承运商应付',
@@ -142,7 +143,7 @@ export default function FreightReconciliationPage() {
               onConfirm: () => { if (readyRef.current) generateMut.mutate() },
             })}
           >
-            生成 / 重算应付
+            {generateMut.isPending ? '生成中…' : '生成 / 重算应付'}
           </Button>
         </>}
       />
@@ -175,7 +176,7 @@ export default function FreightReconciliationPage() {
 
       <section aria-label="运费账单">
         <SectionCard title="运费账单" noPadding>
-          {billsQuery.isError || billsQuery.isPaused ? <QueryErrorState error={billsQuery.error} onRetry={billsQuery.refetch} title={billsQuery.isPaused ? '正在等待网络连接' : '加载失败'} /> : <DataTable fluid virtualized columnStorageKey="freight-bills" scrollLabel="运费账单表格" columns={billColumns} data={bills?.list ?? []} loading={billsLoading} rowKey="id" emptyText="暂无运费账单（点「录入账单」添加，或对接平台回传）" />}
+          {billsQuery.isError || billsQuery.isPaused ? <QueryErrorState error={billsQuery.error} onRetry={billsQuery.refetch} title={billsQuery.isPaused ? '正在等待网络连接' : '加载失败'} /> : <DataTable fluid virtualized columnStorageKey="freight-bills" scrollLabel="运费账单表格" columns={billColumns} data={bills?.list ?? []} loading={billsLoading} isFetching={billsQuery.isFetching} rowKey="id" emptyText="暂无运费账单（点「录入账单」添加，或对接平台回传）" />}
           {billsQuery.isSuccess && !billsQuery.isPaused && bills && (
             <div className="border-t border-border px-4"><ListSummary total={bills.pagination.total} unit="张" /></div>
           )}
@@ -184,36 +185,37 @@ export default function FreightReconciliationPage() {
 
       <section aria-label="月结汇总单（应付）">
         <SectionCard title="月结汇总单（应付）" noPadding>
-          {settlementsQuery.isError || settlementsQuery.isPaused ? <QueryErrorState error={settlementsQuery.error} onRetry={settlementsQuery.refetch} title={settlementsQuery.isPaused ? '正在等待网络连接' : '加载失败'} /> : <DataTable fluid virtualized columnStorageKey="freight-settlements" scrollLabel="运费汇总表格" columns={settlementColumns} data={settlements?.list ?? []} loading={settlementsLoading} rowKey="id" emptyText="暂无汇总单（选承运商 + 账期后「生成应付」）" />}
+          {settlementsQuery.isError || settlementsQuery.isPaused ? <QueryErrorState error={settlementsQuery.error} onRetry={settlementsQuery.refetch} title={settlementsQuery.isPaused ? '正在等待网络连接' : '加载失败'} /> : <DataTable fluid virtualized columnStorageKey="freight-settlements" scrollLabel="运费汇总表格" columns={settlementColumns} data={settlements?.list ?? []} loading={settlementsLoading} isFetching={settlementsQuery.isFetching} rowKey="id" emptyText="暂无汇总单（选承运商 + 账期后「生成应付」）" />}
           {settlementsQuery.isSuccess && !settlementsQuery.isPaused && settlements && (
             <div className="border-t border-border px-4"><ListSummary total={settlements.pagination.total} unit="单" /></div>
           )}
         </SectionCard>
       </section>
 
-      <Dialog open={allowed && billDialog} onOpenChange={v => !v && setBillDialog(false)}>
+      <Dialog open={allowed && billDialog} onOpenChange={v => { if (!v && !createBillMut.isPending) setBillDialog(false) }}>
         <DialogContent className="fc-form-dialog max-w-xl">
           <DialogHeader><DialogTitle>录入运费账单</DialogTitle></DialogHeader>
           <div className="fc-form-dialog-body space-y-3 py-2">
             <div>
-              <Label>承运商</Label>
+              <Label htmlFor={`${filterId}-bill-carrier`}>承运商</Label>
               <Select value={billForm.carrierId} onValueChange={v => setBillForm(f => ({ ...f, carrierId: v }))}>
-                <SelectTrigger className="mt-1" aria-label="导入账单承运商"><SelectValue placeholder="选择承运商" /></SelectTrigger>
+                <SelectTrigger id={`${filterId}-bill-carrier`} className="mt-1" aria-label="导入账单承运商"><SelectValue placeholder="选择承运商" /></SelectTrigger>
                 <SelectContent>
                   {carrierList.map(c => <SelectItem key={c.id} value={String(c.id)}>{c.name}</SelectItem>)}
                 </SelectContent>
               </Select>
             </div>
-            <div><Label>快递单号</Label><Input className="mt-1" placeholder="快递单号（自动关联运单）" value={billForm.trackingNo} onChange={e => setBillForm(f => ({ ...f, trackingNo: e.target.value }))} /></div>
-            <div><Label>实际运费</Label><Input className="mt-1" type="number" placeholder="0.00" value={billForm.actualFreight} onChange={e => setBillForm(f => ({ ...f, actualFreight: e.target.value }))} /></div>
-            <div><Label>账期（YYYY-MM）</Label><Input className="mt-1" placeholder="2026-07" value={billForm.billPeriod} onChange={e => setBillForm(f => ({ ...f, billPeriod: e.target.value }))} /></div>
+            <div><Label htmlFor={`${filterId}-bill-tracking`}>快递单号</Label><Input id={`${filterId}-bill-tracking`} className="mt-1" placeholder="快递单号（自动关联运单）" value={billForm.trackingNo} onChange={e => setBillForm(f => ({ ...f, trackingNo: e.target.value }))} /></div>
+            <div><Label htmlFor={`${filterId}-bill-amount`}>实际运费</Label><Input id={`${filterId}-bill-amount`} className="mt-1" type="number" placeholder="0.00" value={billForm.actualFreight} onChange={e => setBillForm(f => ({ ...f, actualFreight: e.target.value }))} /></div>
+            <div><Label htmlFor={`${filterId}-bill-period`}>账期（YYYY-MM）</Label><Input id={`${filterId}-bill-period`} className="mt-1" placeholder="2026-07" value={billForm.billPeriod} onChange={e => setBillForm(f => ({ ...f, billPeriod: e.target.value }))} /></div>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setBillDialog(false)}>取消</Button>
+            <Button variant="outline" disabled={createBillMut.isPending} onClick={() => setBillDialog(false)}>取消</Button>
             <Button
+              loading={createBillMut.isPending}
               disabled={!ready || !billForm.carrierId || !billForm.trackingNo.trim() || !billForm.actualFreight || createBillMut.isPending}
               onClick={() => { if (readyRef.current) createBillMut.mutate() }}
-            >录入</Button>
+            >{createBillMut.isPending ? '录入中…' : '录入'}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

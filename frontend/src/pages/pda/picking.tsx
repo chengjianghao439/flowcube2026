@@ -22,7 +22,7 @@ import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { WT_PRIORITY_TONE, WT_STATUS_TONE } from '@/constants/warehouseTaskStatus'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
-import { PdaEmptyCard, PdaLoading } from '@/components/pda/PdaEmptyState'
+import { PdaEmptyCard, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { qty as formatQty } from '@/lib/format'
 
 // ─── 常量 ─────────────────────────────────────────────────────────────────────
@@ -53,7 +53,7 @@ function TaskCard({ task, onStart, starting }: { task: MyTask; onStart: () => vo
         <div>
           <div className="flex justify-between text-xs text-muted-foreground mb-1">
             <span>拣货进度</span>
-            <span>{formatQty(task.totalPicked)} / {formatQty(task.totalRequired)} ({pct}%)</span>
+            <span className="tabular-nums">{formatQty(task.totalPicked)} / {formatQty(task.totalRequired)} ({pct}%)</span>
           </div>
           <div className="h-1.5 rounded-full bg-muted">
             <div className="h-1.5 rounded-full transition-all motion-reduce:transition-none"
@@ -86,7 +86,7 @@ function SkuCard({ sku, tasksById, onTaskSelect, startingId }: {
     <PdaCard done={done} className="text-left">
       <button
         type="button"
-        className="block w-full text-left active:opacity-80"
+        className="block w-full rounded-xl text-left active:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         aria-label={multipleTasks ? `选择 ${sku.productCode} 的拣货任务` : `进入 ${sku.productCode} 的拣货任务`}
         aria-expanded={multipleTasks ? expanded : undefined}
         disabled={sku.taskIds.length === 0}
@@ -99,7 +99,7 @@ function SkuCard({ sku, tasksById, onTaskSelect, startingId }: {
           <div className="min-w-0 flex-1">
             <PdaProductIdentity code={sku.productCode} name={sku.productName} view="overview" />
           </div>
-          <span className={`shrink-0 rounded-lg px-2 py-1 text-right text-xs font-semibold ${done ? 'bg-success/10 text-success-ink' : 'bg-primary/10 text-primary'}`}>
+          <span className={`shrink-0 rounded-lg px-2 py-1 text-right text-xs font-semibold tabular-nums ${done ? 'bg-success/10 text-success-ink' : 'bg-accent text-accent-foreground'}`}>
             {done ? '已拣齐' : <>还需拣 {formatQty(remaining)} {sku.unit}</>}
           </span>
         </div>
@@ -111,8 +111,8 @@ function SkuCard({ sku, tasksById, onTaskSelect, startingId }: {
           </div>
         )}
         <div className="mt-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs">
-          <span className="text-foreground">已拣 {formatQty(sku.totalPicked)} / 共需 {formatQty(sku.totalRequired)} {sku.unit}</span>
-          <span className="shrink-0 text-muted-foreground">涉及 {sku.orderCount} 单</span>
+          <span className="tabular-nums text-foreground">已拣 {formatQty(sku.totalPicked)} / 共需 {formatQty(sku.totalRequired)} {sku.unit}</span>
+          <span className="shrink-0 tabular-nums text-muted-foreground">涉及 {sku.orderCount} 单</span>
         </div>
         <div className="mt-2 h-1.5 rounded-full bg-muted">
           <div className="h-1.5 rounded-full transition-all motion-reduce:transition-none"
@@ -129,7 +129,7 @@ function SkuCard({ sku, tasksById, onTaskSelect, startingId }: {
             return <button
               key={taskId}
               type="button"
-              className="flex w-full items-center justify-between gap-2 rounded-xl border border-border bg-background px-3 py-2.5 text-left active:bg-muted"
+              className="flex min-h-11 w-full items-center justify-between gap-2 rounded-xl border border-border bg-background px-3 py-2.5 text-left active:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               disabled={startingId === taskId}
               onClick={() => onTaskSelect(taskId)}
             >
@@ -244,8 +244,8 @@ export default function PdaPickingPage() {
 
       {/* 视图切换 */}
       <div className="flex gap-2 px-4 py-2 max-w-md mx-auto">
-        <Button size="lg" variant={viewMode === 'sku' ? 'default' : 'outline'} className="px-3 flex-1" onClick={() => setViewMode('sku')}>商品列表</Button>
-        <Button size="lg" variant={viewMode === 'order' ? 'default' : 'outline'} className="px-3 flex-1" onClick={() => setViewMode('order')}>订单列表</Button>
+        <Button type="button" aria-pressed={viewMode === 'sku'} size="lg" variant={viewMode === 'sku' ? 'default' : 'outline'} className="px-3 flex-1" onClick={() => setViewMode('sku')}>商品列表</Button>
+        <Button type="button" aria-pressed={viewMode === 'order'} size="lg" variant={viewMode === 'order' ? 'default' : 'outline'} className="px-3 flex-1" onClick={() => setViewMode('order')}>订单列表</Button>
       </div>
 
       <div className="max-w-md mx-auto px-4 pb-8 space-y-3">
@@ -258,10 +258,7 @@ export default function PdaPickingPage() {
 
         {/* 加载失败 */}
         {(isError || (viewMode === 'sku' && skuError)) && (
-          <div className="rounded-xl border border-destructive/30 bg-destructive/10 p-4 text-center">
-            <p className="text-sm text-destructive-ink">加载失败</p>
-            <Button variant="outline" size="pda" className="mt-2" onClick={() => { void refreshAll() }}>重试</Button>
-          </div>
+          <PdaQueryError onRetry={() => { void refreshAll() }} />
         )}
 
         {/* SKU 视图 */}

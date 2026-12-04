@@ -127,7 +127,7 @@ export function ChartSaleTrend() {
       <BarChart data={data.byMonth} margin={{top:12,right:12,left:0,bottom:4}}>
         <CartesianGrid {...chartGrid}/>
         <XAxis axisLine={false} tickLine={false} dataKey="month" padding={{ left: 12, right: 24 }} tick={axisTick} tickMargin={10}/><YAxis axisLine={false} tickLine={false} tick={axisTick} width={52} allowDecimals={!count} tickFormatter={count ? v=>String(v) : wan}/>
-        <Tooltip formatter={v=>[count ? `${Number(v)} 单` : money(Number(v)),label]} content={<ChartTooltipContent />}/>
+        <Tooltip formatter={v=>[count ? `${Number(v)} 单` : money(Number(v)),label]} content={<ChartTooltipContent />} cursor={chartBarCursor} />
         <Bar isAnimationActive={false} dataKey={metric} name={label} fill="hsl(var(--primary))" radius={[5,5,0,0]} maxBarSize={32}/>
       </BarChart>
     </ChartContainer></div>}
@@ -234,7 +234,7 @@ export function ChartAccountBalance() {
             <CartesianGrid {...chartGrid} vertical horizontal={false} />
             <XAxis type="number" tick={axisTick} tickFormatter={wan} axisLine={false} tickLine={false} />
             <YAxis type="category" dataKey="name" width={112} interval={0} tick={<WrappedCategoryTick />} axisLine={false} tickLine={false} />
-            <Tooltip formatter={v => [money(Number(v ?? 0)), '账户余额']} content={<ChartTooltipContent />} />
+            <Tooltip formatter={v => [money(Number(v ?? 0)), '账户余额']} content={<ChartTooltipContent />} cursor={chartBarCursor} />
             <Bar dataKey="balance" maxBarSize={24} radius={[0, 5, 5, 0]} isAnimationActive={false}>
               {accounts.map((account, i) => <Cell key={account.id} fill={account.id === -1 ? 'hsl(var(--muted-foreground))' : CHART_COLORS[i % CHART_COLORS.length]} />)}
             </Bar>
