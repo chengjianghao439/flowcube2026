@@ -1,5 +1,11 @@
 # 核心业务语义
 
+## 2026-12-05 销售全链路闭环优化（`codex/sale-loop-optimization`）
+
+- **销售订单授信/改单/主数据闭环**：`sale.service.js` 占库期（2/6）与执行期（3）改单增额统一通过 `assertCreditForAdjustedOrder`（锁定客户行校验信用额度与有效超额审批，防改单增额绕过信控）；重建明细后调用 `syncExpectedBindingsAfterRebuild` 保持 `sale_order_expected_bindings.sale_order_item_id` 有效关联；占库期改单若删除全部已占明细自动退回草稿(1)并保持批次写入 `VALUES ?`；`requestAdjustment` 对普通单与套单统一拒绝修改头字段（`SALE_ADJUSTMENT_HEADER_READ_ONLY`）；`releaseStock` 按 `(product_id, warehouse_id)` 升序释放防 AB-BA 死锁；`cancel` 部分发货结案同步更新 `entry_qty` 并自动取消未完结超额授信申请（`cancelPendingCreditOverrides`）；`deleteOrder` 对存在待退回/待改单确认任务的普通单与套单统一拒绝删除；`price-lists.service.js` 打通 `bindCustomer` 绑定专属价格表 `price_list_id`、更新同步客户名与防删在用价格表（`409 PRICE_LIST_IN_USE`）；`customers.service.js` 补查资金/收款/授信表引用，授信变更审计入事务，并新增 `GET /api/customers/:id/performance` 与 ERP「客户绩效」弹窗。
+- **波次/直连运单/装箱单与仓配执行修复**：`picking-waves.service.js` `cancel()` 改为解散波次（`status → 5`）释放成员任务，不再对 `sale_out` 任务调用必然 409 的 `cancelWarehouseTask`；`logistics.service.js` `voidWaybill` 对已提交顺丰/德邦直连单保留默认 409 防护，并新增受控 `confirmExternalCancel`（须填写原因，释放 `direct_batch_key` 唯一键），`logistics.direct-create.js` 跳过 `status = 5` 已作废批次解除改箱重打死锁；`logistics.worker.js` 排除已作废箱子及取消/改单挂起任务，`packages.service.js` 与 `warehouse-tasks.command.js` 作废/取消同步作废未提交运单；`sale.packing-list.js` 开放 `SHIPPING(6)`/`SHIPPED(7)` 生成装箱单、映射直连整批母子单号，且指定单批 `taskId` 时按该批任务仓校验范围；`packages.service.js` `printPackageLabel` 要求 `status = 2`，`warehouse-tasks.query.js` / `packages.service.js` / `picking-waves.service.js` 统一排除 `status = 3` 作废箱统计；`warehouse-tasks.pick.js` `startPicking` 孤立容器锁清理限定本仓并检查挂起态；`sorting-bins.service.js` `resolvePickCode` 对齐 `WT_STATUS.SORTING`，`warehouse-tasks.sort.js` 空体路径校验分拣格归属。
+- **PDA 与 ERP 销售闭环体验**：`pda/todo-counts` 与 PDA 首页新增「待分拣(`sorting`)」角标；PDA 打包页支持商品码 `+1 / 装入剩余 / 自定义小数(最多两位)` 解除小数商品打包死锁，仅对已完成箱展示「打印箱贴」；PDA 出库页按任务持久化已扫核对箱码至 `sessionStorage`，并在退货出库确认框展示逐行商品明细；ERP 销售详情新增「财务与售后闭环」卡片（应收/退货/发票/退款直达），销售退货支持多仓普通单按原发货仓选择退货、直链原销售单与退款单并在 409 时提供一键跳转客户退款单；复购面板在保留主按钮阻断契约下提供显式「仅载入有效商品（跳过异常行）」选项。
+
 ## 2026-12-04 采购全链路闭环优化（`codex/procurement-loop-optimization`）
 
 - **撤回收货防退货撕裂**：`inbound-tasks.void.js` 在撤回收货前校验关联采购单活跃/已执行采购退货（`status IN (1,2,3)`），若扣除本任务实收后剩余已收小于累计退货量，拒绝撤回并返回 `409 INBOUND_TASK_HAS_PURCHASE_RETURNS`。

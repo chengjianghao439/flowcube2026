@@ -1,5 +1,12 @@
 # 财务 / 权限 / 时间口径
 
+## 2026-12-05 销售业财闭环、结账门禁与仓配脱敏加固（`codex/sale-loop-optimization`）
+
+- **销售退货执行时间锚定与结账完整性**：迁移 `317_sale_loop_closure.sql` 为 `sale_returns` 补齐不可变 `executed_at` 并回填历史已执行退货，`syncSaleReturnCompleted` 置 `status=3` 时写入 `executed_at`；`voucher-engine.js` `buildSaleReturn` 改用 `COALESCE(sr.executed_at, sr.updated_at)` 防止事后更新引发跨期漂移；新增 `assertSaleReturnPeriodCurrent` 并接入 `accounting.period.service.js` `closePeriod()`，阻止当期有源销售退货未生成凭证或陈旧时结账。
+- **手工应收归属、客户授信敞口与对账单状态闭环**：迁移 `317` 重建 `trg_party_ledger_record_insert` 以 `ELSE NEW.party_id` 保留无单手工应收/应付的往来单位 ID；`creditExposure.js` 改用 `LEFT JOIN sale_orders` + `COALESCE(so.customer_id, pr.party_id)` 将无单手工客户应收纳入授信敞口；`payments.service.js` `findAll` 按 `partyId` 筛选同步命中 `pr.party_id`；`reconciliation-statements.service.js` 将明细全额退货归零的已确认对账单正确归口为 `ST.SETTLED(3)`。
+- **销项发票防超开、客户退款单必选账户与利润/KPI 口径对齐**：`accounting.invoice.service.js` `assertInvoiceQuota` 拒绝已取消订单（`400 INVOICE_ORDER_CANCELLED`），并区分「无账款记录（允许预开票）」与「账款已存在且总额归零（全额退货，按 0 基准拒绝 `INVOICE_OVER_QUOTA`）」；`refund-orders` 路由与服务强制必选启用中的退款资金账户（`400 REFUND_ACCOUNT_REQUIRED`，杜绝脱账退款），建单时扣减同销售单在途（草稿/已确认）退款单额度；`reports.kpi-profit.query.js` 利润分析与经营 KPI 纳入已有实发的部分发货订单（`status=3`）并扣减已执行销售退货（`status=3`）的营收与成本。
+- **权限与仓配金额隔离**：`price-change.controller.js` 修正幽灵权限为 `PERMISSIONS.APPROVAL_TASK_VIEW`；`GET /api/customers/next-code` 补 `CUSTOMER_CREATE`；`GET /api/warehouse-tasks/stats` 挂 `pdaSessionOptional()`；`warehouse-tasks.query.js` `findEvents` 先按含软删任务校验 `assertInScope` 并对无采购/销售查看权用户剥离 `totalAmount`；`warehouse-tasks.ship.js` 对 PDA 与无商业权限用户隐藏超额授信具体金额明细；`customers.controller.js` `performance` 对无 `SALE_ORDER_VIEW` 角色剥离全部金额字段。回归见 `tests/sale-full-loop-guards.test.js`。
+
 ## 2026-12-04 采购业财闭环与单价隔离加固（`codex/procurement-loop-optimization`）
 
 - **采购跨月分批入库分期凭证 & 退货结账门禁**：`voucher-purchase-periods.js` 将跨越首次应付创建月之后的新增已审上架批次按实际 `inbound_tasks.audited_at` 月份独立投影为 `(company_id, 'purchase_settle', poId, period)`，单月采购单保持原空期间根不变；`voucher-engine.js` 的消失采购来源重算与 `accounting.period-completeness.js` 的 `assertPeriodComplete` 同步按 `(source_type, source_id, source_period)` 分组并共用 `applyCrossPeriodPurchaseSpecs`，保证跨月分批采购双期间根结账完整性；`buildPurchaseReturn` 增加 `AND purchase_order_id IS NOT NULL`（与销售退货对称，无源退货不单边冲 `2202`）并优先锚定不可变 `executed_at`（迁移 315）；`closePeriod` 增加 `assertPurchaseReturnPeriodCurrent` 防止当期采购退货漏生凭证即结账。
