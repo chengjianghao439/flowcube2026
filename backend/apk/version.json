@@ -1,7 +1,7 @@
 {
-  "version": "0.15.3",
-  "versionCode": 173,
+  "version": "0.15.4",
+  "versionCode": 174,
   "filename": "app-release.apk",
-  "releaseNote": "- 全面升级小满工作台与 PDA 现场作业稳定性：小满支持粘贴或上传 Excel/CSV 表格导入明细、确认卡内直接微调参数、单轮多张草稿批量确认、标准表格与单据直达卡片展示，以及对话记录重命名与单条删除。",
-  "publishedAt": "2026-12-02T15:30:08.845Z"
+  "releaseNote": "- **全端浅色 / 深色主题切换**：网页、Windows 桌面端与 Android PDA 全面支持浅色、深色与跟随系统外观（单据与标签纸张画布保持白底黑字），顶栏用户菜单、系统设置与 PDA 工作台均可一键切换。",
+  "publishedAt": "2026-12-04T01:36:42.568Z"
 }
