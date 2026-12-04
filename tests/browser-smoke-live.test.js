@@ -52,7 +52,7 @@ const titles = {
   '/reports/reconciliation/receivable': '月结客户对账', '/payments/payable': '现结供应商账款', '/payments/receivable': '现结客户账款',
   '/reports/profit-analysis': '利润 / 库存分析', '/procurement': '采购计划', '/reports/wave-performance': '批次效率',
   '/reports/warehouse-ops': '仓库运营看板', '/reports/pda-anomaly': 'PDA 异常分析', '/reports/inventory-aging': '存放时长与滞销',
-  '/warehouses': '仓库管理', '/picking-waves': '批次拣货', '/inbound-tasks/new': '新建收货订单',
+  '/warehouses': '仓库管理', '/picking-waves': '批次拣货', '/inbound-tasks': '收货订单', '/inbound-tasks/new': '新建收货订单',
   '/inbound-tasks/1': '收货订单', '/pda/inbound': '收货订单', '/pda/picking': '拣货任务',
   '/pda/split': pdaSplitTitle, '/pda/transfer': '调拨执行', '/403': '无访问权限',
 }
@@ -85,7 +85,7 @@ async function runFixture(script, scenario = 'success') {
         if(route.startsWith('/pda')!==pda){location.hash=pda?'/pda':'/dashboard';return}
         if(redirects[route]){location.hash=redirects[route]+original.slice(route.length);return}
         if(scenario==='blocked-reconciliation'&&route==='/purchase/1'){location.hash='/403';return}
-        if(route==='/picking-waves'&&auth.state.user.username==='fixture-limited'&&scenario!=='broken-permission'){location.hash='/403';return}
+        if((route==='/picking-waves'||route==='/inbound-tasks/new')&&auth.state.user.username==='fixture-limited'&&scenario!=='broken-permission'){location.hash='/403';return}
         if(descriptions[route]){
           document.body.replaceChildren();
           const heading=document.createElement('h1');

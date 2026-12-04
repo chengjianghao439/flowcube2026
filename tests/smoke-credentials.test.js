@@ -49,7 +49,8 @@ test('两组凭据完整时使用显式值，保留受限账号的 403 与授权
   for (const [name, value] of Object.entries(credentials)) assert.equal(vm.runInContext(name, result.context), value)
   assert.match(source, /loginAs\(SMOKE_LIMITED_USERNAME, SMOKE_LIMITED_PASSWORD\)/)
   assert.match(source, /await assertForbidden\('\/picking-waves'\)/)
-  assert.match(source, /await setHashAndConfirm\('\/inbound-tasks\/new'\)/)
+  assert.match(source, /await assertForbidden\('\/inbound-tasks\/new'\)/)
+  assert.match(source, /await setHashAndConfirm\('\/inbound-tasks'\)/)
 })
 
 test('部署工作流从 Secrets 注入并无损转义、转发两组烟雾凭据', () => {

@@ -276,11 +276,13 @@ async function main() {
   // 登录本身只能进入允许的安全落地页，之后才主动访问无权页面验证403。
   await loginAs(SMOKE_LIMITED_USERNAME, SMOKE_LIMITED_PASSWORD)
   await assertForbidden('/picking-waves')
-  // 受限账号有权访问的页面不应 403（对照：inbound.order.view 授权了新建收货订单）
-  await setHashAndConfirm('/inbound-tasks/new')
+  // 新建收货订单要求 inbound.order.create，仅持查看权的受限账号同样应被 403 拦截
+  await assertForbidden('/inbound-tasks/new')
+  // 受限账号有权访问的页面不应 403（对照：inbound.order.view 授权了收货订单列表）
+  await setHashAndConfirm('/inbound-tasks')
   await waitFor(
-    `(document.body.innerText || '').includes('新建收货订单')`,
-    { label: '受限账号可访问 /inbound-tasks/new' },
+    `(document.body.innerText || '').includes('收货订单') && !(document.body.innerText || '').includes('无访问权限')`,
+    { label: '受限账号可访问 /inbound-tasks' },
   )
 
   // ── routeRegistry 覆盖提醒（2026-08-22）：路由注册与烟雾清单一致性粗检 ──
