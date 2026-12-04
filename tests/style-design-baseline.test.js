@@ -1,7 +1,7 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const golden = require('./fixtures/frontend-style-v3.json')
-const { legacyDesignBaseline: designBaseline, designBaseline: desktopBaseline } = require('../scripts/browser-smoke/style-design-baseline.cjs')
+const { baseF12Baseline, legacyDesignBaseline, designBaseline: desktopBaseline } = require('../scripts/browser-smoke/style-design-baseline.cjs')
 
 test('单行与多行限字字段共用接近上限的警告文字颜色', () => {
   const { readFileSync } = require('node:fs')
@@ -14,7 +14,7 @@ test('单行与多行限字字段共用接近上限的警告文字颜色', () =>
 })
 
 test('reviewed F12 change touches exactly nine dark text colors, leaving v3 golden immutable', () => {
-  const original = JSON.stringify(golden), updated = designBaseline(golden), changes = []
+  const original = JSON.stringify(golden), updated = baseF12Baseline(golden), changes = []
   for (const [state, controls] of Object.entries(golden)) for (const [id, props] of Object.entries(controls)) {
     for (const [prop, value] of Object.entries(props)) if (updated[state][id][prop] !== value) changes.push({ state, id, prop, value: updated[state][id][prop] })
   }
@@ -27,21 +27,24 @@ test('reviewed F12 change touches exactly nine dark text colors, leaving v3 gold
 test('missing or previously changed golden slots cannot be silently approved', () => {
   for (const value of ['rgb(200, 0, 0)', undefined]) {
     const changed = JSON.parse(JSON.stringify(golden)); changed['1280-dark'].primary.color = value
-    assert.throws(() => designBaseline(changed), /Reviewed v3 color slot changed/)
+    assert.throws(() => baseF12Baseline(changed), /Reviewed v3 color slot changed/)
+    assert.throws(() => legacyDesignBaseline(changed), /Reviewed v3 color slot changed/)
   }
 })
-test('approved desktop projection changes only its 96 exact light material slots', () => {
-  const original = JSON.stringify(golden), legacy = designBaseline(golden), updated = desktopBaseline(golden)
-  const changes = []
-  for (const [state, controls] of Object.entries(legacy)) for (const [id, props] of Object.entries(controls)) {
-    for (const [prop, value] of Object.entries(props)) if (updated[state][id][prop] !== value) changes.push({ state, id, prop })
-  }
-  assert.equal(changes.length, 96)
-  assert.ok(changes.every(({ state, prop }) => state.includes('light') && ['backgroundColor', 'color', 'borderColor', 'borderRadius', 'boxShadow'].includes(prop)))
+test('approved v0.14.0 + v0.15.4 desktop and PDA projections keep v3 golden immutable and fail loud on drift', () => {
+  const original = JSON.stringify(golden)
+  const pdaUpdated = legacyDesignBaseline(golden)
+  const desktopUpdated = desktopBaseline(golden)
   assert.equal(JSON.stringify(golden), original)
+  assert.equal(pdaUpdated['1280-dark'].primary.borderRadius, '6px', 'PDA dark primary must not inherit desktop 10px radius')
+  assert.equal(desktopUpdated['1280-dark'].primary.borderRadius, '10px', 'Desktop dark primary uses reviewed 10px radius')
+  assert.equal(desktopUpdated['1280-light-hover-primary'].primary.backgroundColor, 'rgb(34, 83, 158)', 'Desktop light primary hover restores IBM blue-80')
   const changed = structuredClone(golden)
   changed['1280-light'].primary.backgroundColor = 'rgb(200, 0, 0)'
   assert.throws(() => desktopBaseline(changed), /Reviewed desktop slot changed/)
+  const changedDark = structuredClone(golden)
+  changedDark['1280-dark'].card.backgroundColor = 'rgb(200, 0, 0)'
+  assert.throws(() => legacyDesignBaseline(changedDark), /Reviewed v0\.15\.4 PDA\/shared slot changed/)
 })
 
 test('ERP 顶栏叠菜单位于列宽调节手柄上方并低于模态遮罩', () => {

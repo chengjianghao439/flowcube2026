@@ -215,7 +215,7 @@ async function main() {
     // retired from product pages must still compile in this immutable fixture.
     // Adding all main candidates would alter historically un-emitted palette
     // utilities, so only the existing edge section adds further candidates.
-    const fixtureClasses = ['text-success text-warning text-page-title', ...[...readFileSync(fixture, 'utf8').split('<section')[1].matchAll(/className="([^"]*)"/g)].map(match => match[1])].join(' ')
+    const fixtureClasses = ['text-success text-warning text-page-title bg-slate-100 text-slate-700', ...[...readFileSync(fixture, 'utf8').split('<section')[1].matchAll(/className="([^"]*)"/g)].map(match => match[1])].join(' ')
     const source = readFileSync(path.join(frontend, 'src/index.css'), 'utf8')
       + '\n' + readFileSync(path.join(frontend, 'src/styles/desktop-page-samples.css'), 'utf8')
       + `\n@source inline("${fixtureClasses}");`
@@ -254,7 +254,7 @@ async function main() {
       scoped[mode] = capture({ primary: ['backgroundColor', 'borderRadius', 'height', 'fontSize'] }).primary
     }
     assert.deepEqual(scoped['desktop-light'], { backgroundColor: 'rgb(238, 243, 251)', borderRadius: '10px', height: '30px', fontSize: '12px' })
-    assert.deepEqual(scoped['desktop-dark'], { backgroundColor: 'rgb(75, 131, 221)', borderRadius: '6px', height: '40px', fontSize: '14px' })
+    assert.deepEqual(scoped['desktop-dark'], { backgroundColor: 'rgb(26, 41, 66)', borderRadius: '10px', height: '30px', fontSize: '12px' })
     assert.deepEqual(scoped['pda-light'], { backgroundColor: 'rgb(50, 94, 189)', borderRadius: '6px', height: '40px', fontSize: '14px' })
     assert.deepEqual(scoped['pda-login'], scoped['pda-light'])
     console.log(JSON.stringify({ desktopScope: scoped }))
