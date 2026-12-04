@@ -1,13 +1,10 @@
 import { useState } from 'react'
-import { useNavigate } from 'react-router-dom'
-import { Sun, Moon, Monitor, Sparkles, RotateCcw, Building2, ArrowRight, RefreshCw, Laptop } from 'lucide-react'
+import { Sun, Moon, Monitor, Sparkles, RotateCcw, RefreshCw, Laptop } from 'lucide-react'
 import PageHeader from '@/components/shared/PageHeader'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { useThemeStore, type ThemePreference } from '@/store/themeStore'
 import { useXiaomanPetStore } from '@/store/xiaomanPetStore'
-import { useWorkspaceStore } from '@/store/workspaceStore'
-import { buildWorkspaceTabRegistrationFromPath } from '@/router/workspaceRouteMeta'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { CURRENT_ERP_WEB_VERSION } from '@/constants/appVersion'
@@ -21,10 +18,7 @@ const THEME_PREF_OPTIONS: { value: ThemePreference; label: string; hint: string;
 ]
 
 export default function SettingsPage() {
-  const navigate = useNavigate()
   const { can } = usePermission()
-  const addTab = useWorkspaceStore(s => s.addTab)
-  const canViewCompany = can(PERMISSIONS.SETTINGS_VIEW)
   const canUseAssistant = can(PERMISSIONS.ASSISTANT_USE)
   const isDesktop = isElectronRuntime()
 
@@ -37,13 +31,6 @@ export default function SettingsPage() {
   const resetPetPosition = useXiaomanPetStore(s => s.resetPetPosition)
 
   const [checkingUpdate, setCheckingUpdate] = useState(false)
-
-  const handleOpenCompanyInfo = () => {
-    const reg = buildWorkspaceTabRegistrationFromPath('/settings/company')
-    if (addTab({ ...reg, title: '公司信息' })) {
-      navigate('/settings/company')
-    }
-  }
 
   const handleCheckDesktopUpdate = async () => {
     const fn = getElectronBridge()?.triggerUpdateCheck
@@ -200,34 +187,6 @@ export default function SettingsPage() {
             </div>
           </div>
         </section>
-
-        {/* 企业资料快捷跳转（有权限者可见） */}
-        {canViewCompany && (
-          <section className="sample-settings-card" aria-label="公司信息与业务参数">
-            <header>
-              <h2 className="inline-flex items-center gap-1.5">
-                <Building2 className="size-4 text-muted-foreground" aria-hidden="true" />
-                公司信息与业务参数
-              </h2>
-              <span className="sample-settings-count">独立专用页</span>
-            </header>
-            <div className="flex flex-col gap-3 py-5 sm:flex-row sm:items-center sm:justify-between">
-              <p className="max-w-2xl text-sm text-muted-foreground">
-                企业工商信息、开票资料、公司 Logo、默认仓库与商品加价比例已迁至独立的「公司信息」页面统一维护。
-              </p>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="shrink-0 self-start sm:self-center"
-                onClick={handleOpenCompanyInfo}
-              >
-                前往公司信息
-                <ArrowRight className="size-3.5" aria-hidden="true" />
-              </Button>
-            </div>
-          </section>
-        )}
       </div>
     </div>
   )

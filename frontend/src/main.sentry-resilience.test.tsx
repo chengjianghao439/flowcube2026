@@ -21,6 +21,7 @@ vi.mock('react-dom/client', () => ({ createRoot: createRootSpy }))
 vi.mock('@tanstack/react-query', () => ({ QueryClientProvider: ({ children }: { children: unknown }) => children }))
 vi.mock('./router', () => ({ default: () => null }))
 vi.mock('@/components/GlobalErrorBoundary', () => ({ GlobalErrorBoundary: ({ children }: { children: unknown }) => children }))
+vi.mock('@/components/ServiceMaintenanceBanner', () => ({ ServiceMaintenanceBanner: () => null }))
 vi.mock('@/lib/queryClient', () => ({ queryClient: {} }))
 vi.mock('@/router/workspaceHistoryGuard', () => ({ initializeWorkspaceHistoryGuard: vi.fn() }))
 

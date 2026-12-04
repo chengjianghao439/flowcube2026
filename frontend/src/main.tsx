@@ -74,11 +74,13 @@ void (async () => {
     reactQuery,
     routerModule,
     errorBoundaryModule,
+    maintenanceBannerModule,
   ] = await Promise.all([
     import('react-dom/client'),
     import('@tanstack/react-query'),
     import.meta.env.VITE_CAPACITOR === '1' ? import('./router/pda') : import('./router'),
     import('@/components/GlobalErrorBoundary'),
+    import('@/components/ServiceMaintenanceBanner'),
     // 仅桌面/网页端加载内置 Noto Sans SC 字体；PDA 构建（VITE_CAPACITOR=1）由 Vite 静态裁剪掉，避免 4.4MB woff2 打入 APK，
     // 同时放在 main.tsx 而非 router/index.tsx 以免 esbuild 浏览器烟雾夹具尝试解析 Vite 根路径 /src/assets/fonts/*。
     import.meta.env.VITE_CAPACITOR === '1' ? Promise.resolve() : import('./styles/fonts.css'),
@@ -88,6 +90,7 @@ void (async () => {
   const { QueryClientProvider } = reactQuery
   const AppRouter = routerModule.default
   const { GlobalErrorBoundary } = errorBoundaryModule
+  const { ServiceMaintenanceBanner } = maintenanceBannerModule
   // 单例 queryClient（lib/queryClient.ts）：登出时 performSessionLogout 需要 clear()
   // 清掉上一账号的查询缓存（2026-08-21 审计 C.1 修复）
   const { queryClient } = await import('@/lib/queryClient')
@@ -102,6 +105,7 @@ void (async () => {
     <StrictMode>
       <GlobalErrorBoundary>
         <QueryClientProvider client={queryClient}>
+          <ServiceMaintenanceBanner />
           <AppRouter />
         </QueryClientProvider>
       </GlobalErrorBoundary>

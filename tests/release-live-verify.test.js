@@ -116,3 +116,31 @@ for (const scenario of ['ok', 'corrupt', 'unavailable', 'missing-hash']) {
     else assert.ok(result.checks.some(c => !c.ok && /下载完整性/.test(c.name)))
   })
 }
+
+test('启用 Ed25519 公钥时核验 latest.json 与 /api/app-update/latest 签名，缺签或篡改判失败', () => {
+  const { generateManifestKeyPair, signManifestPayload } = require('../desktop/lib/manifestSignature')
+  const { publicKey, privateKey } = generateManifestKeyPair()
+  const info = {
+    version: '0.9.20',
+    sha256: 'f'.repeat(64),
+    filename: 'FlowCube-Setup-0.9.20.exe',
+  }
+  const signed = signManifestPayload(info, privateKey)
+  const signedPayloads = {
+    ...goodPayloads,
+    latestJson: { ...goodPayloads.latestJson, ...signed },
+    appUpdate: { success: true, data: { ...info, ...signed } },
+  }
+  const okChecks = assessLiveRelease(signedPayloads, { ...EXPECTED, manifestPublicKey: publicKey })
+  assert.equal(okChecks.filter(c => !c.ok).length, 0, JSON.stringify(okChecks.filter(c => !c.ok)))
+  assert.ok(okChecks.some(c => c.name === '桌面更新清单 Ed25519 签名' && c.ok))
+
+  const missingSig = assessLiveRelease(goodPayloads, { ...EXPECTED, manifestPublicKey: publicKey })
+  assert.ok(missingSig.some(c => c.name === '桌面更新清单 Ed25519 签名' && !c.ok))
+
+  const tampered = assessLiveRelease({
+    ...signedPayloads,
+    appUpdate: { success: true, data: { ...info, ...signed, sha256: 'e'.repeat(64) } },
+  }, { ...EXPECTED, manifestPublicKey: publicKey })
+  assert.ok(tampered.some(c => c.name === '桌面更新清单 Ed25519 签名' && !c.ok))
+})

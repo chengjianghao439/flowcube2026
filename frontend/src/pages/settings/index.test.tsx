@@ -88,19 +88,15 @@ test('系统设置可切换浅色 / 深色 / 跟随系统主题，并控制小�
   }
 })
 
-test('无小满权限时隐藏桌宠设置区块；无公司信息权限时隐藏公司信息快捷跳转', async () => {
+test('系统设置不再展示公司信息跳转卡片，且无小满权限时隐藏桌宠设置区块', async () => {
   const view = await mount()
   try {
-    const goBtn = getByRole(view.host, 'button', { name: /前往公司信息/ })
-    await act(async () => {
-      await view.user.click(goBtn)
-    })
-    expect(view.host.textContent).toContain('公司信息目标页')
+    expect(queryByRole(view.host, 'button', { name: /前往公司信息/ })).toBeNull()
+    expect(queryByRole(view.host, 'switch')).not.toBeNull()
   } finally {
     view.close()
   }
 
-  state.canViewCompany = false
   state.canUseAssistant = false
   const viewNoPerm = await mount()
   try {

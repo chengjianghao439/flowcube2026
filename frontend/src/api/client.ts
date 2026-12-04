@@ -21,6 +21,8 @@ import { getHashRouterWindowLocation } from '@/router/hashLocation'
 import { resolveApiErrorMessage } from '@/utils/displayFormatters'
 import { getDeviceBindingGeneration, getDeviceCredential, getDeviceSession, getLastKnownDeviceWarehouseId } from '@/lib/pdaDeviceBinding'
 import { queryClient } from '@/lib/queryClient'
+import { matchServiceMaintenanceError } from '@/lib/maintenance'
+import { useMaintenanceStore } from '@/store/maintenanceStore'
 import { ensureDeviceSession, renewDeviceSession } from './pda-session'
 
 /** 标记已为设备票据失效重试过一次，防止无限换票循环 */
@@ -358,6 +360,7 @@ apiClient.interceptors.response.use(
     assertCurrentAuthSession(response.config)
     assertCurrentPdaBinding(response.config)
     if (response.config._companyScopeId != null && response.config._companyScopeId !== useCompanyStore.getState().companyId) throw new axios.CanceledError('账套已切换，忽略旧结果')
+    if (useMaintenanceStore.getState().active) useMaintenanceStore.getState().clearMaintenance()
     if (!isDeviceSessionRoute(response.config.url)) maybeRenewPdaSession()
     return response
   },
@@ -517,6 +520,18 @@ apiClient.interceptors.response.use(
           code: unknown ? 'AUTH_REFRESH_OUTCOME_UNKNOWN' : 'AUTH_REFRESH_UNAVAILABLE',
         }))
       }
+    }
+
+    const maintenanceMatch = matchServiceMaintenanceError(error)
+    if (maintenanceMatch) {
+      useMaintenanceStore.getState().enterMaintenance(maintenanceMatch)
+      return Promise.reject(new ApiClientError({
+        message: maintenanceMatch.message,
+        status: status ?? 503,
+        code: 'SERVICE_MAINTENANCE',
+        data: null,
+        response: (error.response?.data as ApiErrorResponse | undefined) ?? null,
+      }))
     }
 
     // skipGlobalError: true 时由调用方自行处理，不触发全局 toast
