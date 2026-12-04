@@ -45,17 +45,19 @@
 | `flowcube-frontend` | `81804382a1654c777a586c17d19794e4f792d61d3c8d477ee40826ce23cc41b8` | `sha256:5477790f8184df51c0fd0519400680c4f37233cbf7b8333b614a9a0a49c4a931` | `56473adcf7e9ae1a8aee9b22b9ee6e965cfdaf23` |
 | `flowcube-mysql` | `0851f73a4cb6b5ac3d8e7bcd96568c2b8b3362ab1738a7b2cdc0f18fd2612308` | `sha256:6cd09145362dfe6831b14545de3d5fd6cc75c37cfd6ef8561429c1fc73518b39` | —（`mysql:8.0.46`） |
 
-- **磁盘与 IO（只读盘点实测）**：根盘 `/dev/vda3`（49G）已用 `20G`、可用 `27G`、使用率 **`43%`**；`vmstat` `wa=0%`、`iostat` `vda %util=0.10%`、`aqu-sz=0.00`，IO 状态非常健康。
-- **镜像留存与拟清理清单（当前共 11 个唯一镜像，未执行任何删除）**：
+- **磁盘与 IO（清理前后实测对比）**：
+  - 清理前：根盘 `/dev/vda3`（49G）已用 `20,469 MB`（20G）、可用 `27,297 MB`（27G）、使用率 `43%`；`vmstat wa=0%`、`iostat %util=0.00%`、`aqu-sz=0.00`。
+  - 清理后：根盘 `/dev/vda3`（49G）已用 **`19,394 MB`（19G）**、可用 **`28,372 MB`（28G）**、使用率 **`41%`**，**实测净释放 `1,075 MB`（约 1.05 GiB）**。全程单连接复用、`ionice -c3 nice -n19 docker rmi` 逐项间隔 4 秒执行，每步后 `vmstat wa=0%`，完成后 `iostat %util=0.50%`、`w_await=0.20ms`、`aqu-sz=0.00`；三个核心容器 ID、启动时间与 `restarts=0` 完全未变，本机 `/api/ready` 与公网 `/api/health`、`/api/ready` 复核全绿。
+- **镜像留存与清理执行结论（`11 → 7` 个唯一镜像）**：
   - **保留集合（7 个唯一镜像）**：
     - 当前运行：`flowcube-backend:56473ad...`（`sha256:5f8c1920...`）、`flowcube-frontend:56473ad...`（`sha256:5477790f...`）
     - 紧邻上一正式版 `v0.15.3`：`flowcube-backend:82af1ad...`（`sha256:65673a90...`）、`flowcube-frontend:82af1ad...`（`sha256:edee1cc5...`；注：本版已执行迁移 `311`–`314`，保留镜像不代表可不经核验直接回退旧代码）
     - 基础设施依赖 3 个：`mysql:8.0.46`（`sha256:6cd09145...`）、`mysql:8.0` / `flowcube-mysql-current:8.0.45`（`sha256:a123df39...`，供备份恢复演练）、`mcr.microsoft.com/playwright:v1.55.0-noble`（`sha256:8a461db0...`，发布页面门禁）
-  - **待用户确认后可低 IO 分批清理的无引用镜像（4 个唯一镜像，尚未删除）**：
-    1. `sha256:ea7b850e6f8d04a10dc9db8d09556cf3271197e398e4243dae00ceecc7b7cb29`（`flowcube-backend:6f7a0dae...`，本次失败尝试镜像，名义 666MB）
-    2. `sha256:4211ae8f3cbb97d995999be35ebfb4dfe20c2fea136b551bdc23124016ddc8d4`（`flowcube-frontend:6f7a0dae...`，本次失败尝试镜像，名义 72.6MB）
-    3. `sha256:6c7072b359c639324a33c2844166bf5ae22f880de38c24ec5269e0cd9e4b7bd0`（`flowcube-backend:51559bdd...`，两代前历史镜像，名义 666MB）
-    4. `sha256:47aa65ffd0f6af857efdc487cd706a205f79073401875124bb49a53a83aa41af`（`flowcube-frontend:51559bdd...`，两代前历史镜像，名义 72.2MB）
+  - **经用户确认已清理的无引用镜像（4 个唯一镜像，均成功移除）**：
+    1. `sha256:ea7b850e6f8d04a10dc9db8d09556cf3271197e398e4243dae00ceecc7b7cb29`（`flowcube-backend:6f7a0dae...`，本次失败尝试镜像，名义 666MB）— 已删除
+    2. `sha256:4211ae8f3cbb97d995999be35ebfb4dfe20c2fea136b551bdc23124016ddc8d4`（`flowcube-frontend:6f7a0dae...`，本次失败尝试镜像，名义 72.6MB）— 已删除
+    3. `sha256:6c7072b359c639324a33c2844166bf5ae22f880de38c24ec5269e0cd9e4b7bd0`（`flowcube-backend:51559bdd...`，两代前历史镜像，名义 666MB）— 已删除
+    4. `sha256:47aa65ffd0f6af857efdc487cd706a205f79073401875124bb49a53a83aa41af`（`flowcube-frontend:51559bdd...`，两代前历史镜像，名义 72.2MB）— 已删除
 
 ## 未验边界
 
