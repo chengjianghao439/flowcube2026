@@ -118,7 +118,7 @@ async function fixture(amount='4.0000',gross='100.0000',options={}) {
     if(sql.startsWith('SELECT COUNT(*) AS missing FROM sale_return_items sri'))return [[{missing:0}]]
     if(sql.startsWith('SELECT ic.id, ic.check_no,')){assert.match(sql,/WHERE ic.status = 2 AND ic.deleted_at IS NULL/);return [[]]}
     if(sql.startsWith('SELECT pr.id, pr.order_no, pr.party_name,')){assert.match(sql,/pr.order_id IS NULL AND pr.debit_account_code IS NOT NULL$/);return [[]]}
-    if(sql==='SELECT source_id,source_no,voucher_date FROM acct_vouchers WHERE company_id=? AND source_type=? AND source_id IS NOT NULL'){assert.equal(args[1],'purchase_settle');return [[]]}
+    if(sql==='SELECT source_id,source_period,source_no,voucher_date FROM acct_vouchers WHERE company_id=? AND source_type=? AND source_id IS NOT NULL'){assert.equal(args[1],'purchase_settle');return [[]]}
     if(sql==='SELECT period FROM acct_periods WHERE company_id=? AND status=2 FOR UPDATE')return [state.acct_periods.filter(p=>p.company_id===args[0]&&p.status===2).map(p=>({period:p.period}))]
     if(sql.startsWith('SELECT a.code, a.name, a.category, a.balance_dir,')){assert.match(sql,/a.category IN \(4, 5, 6\)/);return [[]]}
     if (sql.startsWith('SELECT v.id, v.source_hash, v.status FROM acct_vouchers root JOIN acct_vouchers v')) {
@@ -212,7 +212,7 @@ async function fixture(amount='4.0000',gross='100.0000',options={}) {
     './accounting.report-basis': require('../../backend/src/modules/accounting/accounting.report-basis'),
     './voucher-sale-money':saleMoney,'../accounting/voucher-sale-money':saleMoney,
     './voucher-sale-periods':{SALE_TYPES:['sale_revenue','sale_cogs'],loadSaleShipmentFacts:async()=>({orders:[]}),projectSaleShipments:()=>[],reconcileSalePeriods:async()=>[]},
-    './voucher-purchase-periods':{buildCrossPeriodPurchaseSpecs:async()=>({splitPoIds:new Set(),baseOverrides:new Map(),extraSpecs:[]})},
+    './voucher-purchase-periods':{buildCrossPeriodPurchaseSpecs:async()=>({splitPoIds:new Set(),baseOverrides:new Map(),extraSpecs:[]}),applyCrossPeriodPurchaseSpecs:(b)=>b},
     '../inbound-tasks/inbound-purchase-source':{assertPurchaseSettlementSources:async()=>{throw Error('unexpected old PO source in empty boundary')}},
     './voucher-sale-returns':{loadCommercialReturnVoucherAmounts:async()=>new Map()},
     './voucher-source-revisions':{reviseSourceVoucher:()=>{throw Error('unexpected old source revision')}},

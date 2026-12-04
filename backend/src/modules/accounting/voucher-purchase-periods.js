@@ -159,4 +159,28 @@ async function buildCrossPeriodPurchaseSpecs(conn, taxByPO = new Map()) {
   return { splitPoIds, baseOverrides, extraSpecs }
 }
 
-module.exports = { buildCrossPeriodPurchaseSpecs }
+function applyCrossPeriodPurchaseSpecs(basePurchaseSpecs = [], crossPeriod = null, taxByPO = new Map()) {
+  if (!crossPeriod) return basePurchaseSpecs
+  const splitPoIds = crossPeriod.splitPoIds || new Set()
+  const baseOverrides = crossPeriod.baseOverrides || new Map()
+  const extraSpecs = Array.isArray(crossPeriod.extraSpecs) ? crossPeriod.extraSpecs : []
+  const adjustedBase = basePurchaseSpecs.map(spec => {
+    const poId = Number(spec.sourceId)
+    if (!splitPoIds.has(poId)) return spec
+    const baseGross = baseOverrides.get(poId) ?? 0
+    const tax = Math.min(round2(taxByPO.get(poId) || 0), baseGross)
+    const noTax = round2(baseGross - tax)
+    const apLeg = spec.legs.find(l => l.code === '2202')
+    const legs = baseGross > 0
+      ? [
+        { code: '1405', direction: DIR.DEBIT, amount: noTax, summary: '采购入库' },
+        ...(tax > 0 ? [{ code: '222101', direction: DIR.DEBIT, amount: tax, summary: '进项税额' }] : []),
+        { code: '2202', direction: DIR.CREDIT, amount: baseGross, auxType: 1, auxId: apLeg?.auxId ?? null, auxName: apLeg?.auxName ?? null, summary: '应付账款' },
+      ]
+      : []
+    return { ...spec, legs }
+  })
+  return [...adjustedBase, ...extraSpecs]
+}
+
+module.exports = { buildCrossPeriodPurchaseSpecs, applyCrossPeriodPurchaseSpecs }

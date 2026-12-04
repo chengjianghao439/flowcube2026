@@ -252,3 +252,70 @@ test('P1-2: buildCrossPeriodPurchaseSpecs 将跨月分批上架拆分为独立�
   assert.equal(res.extraSpecs[0].voucherDate, '2026-02-05')
   assert.equal(res.extraSpecs[0].legs.find(l => l.code === '2202').amount, 300)
 })
+
+test('P1-2 结账完整性: 跨月分批采购双期间根凭证在 assertPeriodComplete 中正常通过，缺失次月期间凭证则拒绝结账', async () => {
+  const voucherEngine = require('../backend/src/modules/accounting/voucher-engine')
+  const { assertPeriodComplete } = require('../backend/src/modules/accounting/accounting.period-completeness')
+  const { applyCrossPeriodPurchaseSpecs } = require('../backend/src/modules/accounting/voucher-purchase-periods')
+  const m2Legs = [
+    { code: '1405', direction: 1, amount: 300, summary: '采购分批入库' },
+    { code: '2202', direction: 2, amount: 300, auxType: 1, auxId: 2, auxName: '甲', summary: '应付账款' },
+  ]
+  const m2Hash = voucherEngine.hashSpec('2026-02-05', m2Legs)
+  const crossPeriod = {
+    splitPoIds: new Set([1]),
+    baseOverrides: new Map([[1, 500]]),
+    extraSpecs: [{
+      sourceType: 'purchase_settle', sourceId: 1, sourcePeriod: '202602', sourceNo: 'PO001',
+      voucherDate: '2026-02-05', summary: '采购分批入库结算应付 PO001 (202602)', legs: m2Legs,
+    }],
+  }
+  const makeConn = (includeMonth2Voucher) => ({
+    async query(sql) {
+      if (sql.includes('FROM finance_account_transactions')) return [[]]
+      if (sql.includes('FROM payment_records')) {
+        return [[{ id: 50, order_id: 1, created_at: '2026-01-20', debit_account_code: null, source_order_id: 1, is_freight: 0 }]]
+      }
+      if (sql.includes('FROM acct_voucher_entries')) {
+        return [includeMonth2Voucher ? [
+          { voucher_id: 102, account_id: 14, code: '1405', direction: 1, amount: '300.00', auxType: 0, auxId: null, auxName: null },
+          { voucher_id: 102, account_id: 22, code: '2202', direction: 2, amount: '300.00', auxType: 1, auxId: 2, auxName: '甲' },
+        ] : []]
+      }
+      if (sql.includes('FROM acct_vouchers')) {
+        const rows = [
+          { id: 101, company_id: 1, source_type: 'purchase_settle', source_id: 1, source_period: '', source_root_id: null, reversed_id: null, is_reversal: 0, status: 2, period: '202601', voucher_date: '2026-01-20', source_hash: 'h1', total_debit: '500.00', total_credit: '500.00' },
+        ]
+        if (includeMonth2Voucher) {
+          rows.push({ id: 102, company_id: 1, source_type: 'purchase_settle', source_id: 1, source_period: '202602', source_root_id: null, reversed_id: null, is_reversal: 0, status: 1, period: '202602', voucher_date: '2026-02-05', source_hash: m2Hash, total_debit: '300.00', total_credit: '300.00' })
+        }
+        return [rows]
+      }
+      return [[]]
+    },
+  })
+  const engineStub = {
+    toDateStr: voucherEngine.toDateStr,
+    round2: voucherEngine.round2,
+    hashSpec: voucherEngine.hashSpec,
+    loadTaxMaps: async () => ({ taxByPO: new Map(), taxBySO: new Map() }),
+    loadAccountMap: async () => new Map([['1405', { id: 14 }], ['2202', { id: 22 }]]),
+    buildFundVouchers: async () => [],
+    buildUnbilledPayable: async () => [],
+    buildPurchaseSettle: async () => [{
+      sourceType: 'purchase_settle', sourceId: 1, sourceNo: 'PO001', voucherDate: '2026-01-20',
+      legs: [{ code: '1405', direction: 1, amount: 800 }, { code: '2202', direction: 2, amount: 800, auxType: 1, auxId: 2, auxName: '甲' }],
+    }],
+    buildCrossPeriodPurchaseSpecs: async () => crossPeriod,
+    applyCrossPeriodPurchaseSpecs,
+  }
+
+  // 1) 双期间根凭证均已生成：202602 结账通过，不误报「来源根凭证不唯一」
+  await assertPeriodComplete(makeConn(true), '202602', 1, engineStub)
+
+  // 2) 次月跨期凭证尚未生成：202602 结账被明确拦截
+  await assert.rejects(
+    () => assertPeriodComplete(makeConn(false), '202602', 1, engineStub),
+    err => err && err.statusCode === 409 && err.code === 'ACCT_BUSINESS_VOUCHER_REQUIRED',
+  )
+})

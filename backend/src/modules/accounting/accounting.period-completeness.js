@@ -7,7 +7,8 @@ const {
 } = require('../../constants/voucherSource')
 
 const TYPES = [...ORDINARY_FUND_SOURCE_TYPES, S.PURCHASE_SETTLE, S.MANUAL_PAYABLE, S.FREIGHT_SETTLE]
-const keyOf = (type, id) => JSON.stringify([type, Number(id)])
+const anchorKeyOf = (type, id) => JSON.stringify([type, Number(id)])
+const keyOf = (type, id, sourcePeriod = '') => JSON.stringify([type, Number(id), type === S.PURCHASE_SETTLE ? String(sourcePeriod || '') : ''])
 const inPeriod = (engine, date, period) => engine.toDateStr(date).replaceAll('-', '').slice(0, 6) === period
 const legKey = leg => JSON.stringify([leg.code, Number(leg.auxType || 0), leg.auxId == null ? null : Number(leg.auxId), leg.auxName || null])
 
@@ -61,7 +62,7 @@ async function assertPeriodComplete(conn, period, companyId, engine) {
   const anchors = new Map()
   const misplacedFunds = new Set()
   for (const f of funds) {
-    const key = keyOf(ORDINARY_FUND_SOURCE_BY_BIZ_TYPE[f.biz_type], f.id)
+    const key = anchorKeyOf(ORDINARY_FUND_SOURCE_BY_BIZ_TYPE[f.biz_type], f.id)
     const owner = Number(f.source_company_id ?? OPERATING_FUND_COMPANY_ID)
     if (owner !== Number(companyId)) {
       misplacedFunds.add(key)
@@ -73,14 +74,14 @@ async function assertPeriodComplete(conn, period, companyId, engine) {
         && Number(f.direction) === (Number(f.biz_type) === 1 ? 1 : 2),
     })
   }
-  for (const p of payables) anchors.set(keyOf(p.order_id != null ? S.PURCHASE_SETTLE : Number(p.is_freight) === 1 ? S.FREIGHT_SETTLE : S.MANUAL_PAYABLE,
+  for (const p of payables) anchors.set(anchorKeyOf(p.order_id != null ? S.PURCHASE_SETTLE : Number(p.is_freight) === 1 ? S.FREIGHT_SETTLE : S.MANUAL_PAYABLE,
     p.order_id == null ? p.id : p.order_id), { date: p.created_at, valid: p.order_id == null || p.source_order_id != null })
   for (const [key, a] of anchors) {
     if (!a.valid && inPeriod(engine, a.date, period)) {
       const [type, id] = JSON.parse(key); denied(period, type, id, '业务来源的资金账户或采购单缺失', true)
     }
   }
-  const headers = bookedHeaders.filter(v => v.source_id == null || !misplacedFunds.has(keyOf(v.source_type, v.source_id)))
+  const headers = bookedHeaders.filter(v => v.source_id == null || !misplacedFunds.has(anchorKeyOf(v.source_type, v.source_id)))
   const byId = new Map(headers.map(v => [Number(v.id), v]))
   const purchaseOrderIds = new Set(payables.filter(p => p.order_id != null && inPeriod(engine, p.created_at, period)).map(p => Number(p.order_id)))
   // 日期被移动的来源仍可能影响本期根/修订/人工红字，必须沿本期凭证回溯原锚点。
@@ -95,18 +96,25 @@ async function assertPeriodComplete(conn, period, companyId, engine) {
     }
   }
   const { taxByPO } = await engine.loadTaxMaps(conn, companyId)
-  const specs = [...await engine.buildFundVouchers(conn, companyId), ...await engine.buildPurchaseSettle(conn, taxByPO, { orderIds: [...purchaseOrderIds] }), ...await engine.buildUnbilledPayable(conn)]
+  const basePurchaseSpecs = await engine.buildPurchaseSettle(conn, taxByPO, { orderIds: [...purchaseOrderIds] })
+  const crossPeriod = engine.buildCrossPeriodPurchaseSpecs
+    ? await engine.buildCrossPeriodPurchaseSpecs(conn, taxByPO)
+    : null
+  const purchaseSpecs = crossPeriod && engine.applyCrossPeriodPurchaseSpecs
+    ? engine.applyCrossPeriodPurchaseSpecs(basePurchaseSpecs, crossPeriod, taxByPO)
+    : basePurchaseSpecs
+  const specs = [...await engine.buildFundVouchers(conn, companyId), ...purchaseSpecs, ...await engine.buildUnbilledPayable(conn)]
   const expected = new Map()
   for (const spec of specs) {
     if (!inPeriod(engine, spec.voucherDate, period)) continue
-    const key = keyOf(spec.sourceType, spec.sourceId)
+    const key = keyOf(spec.sourceType, spec.sourceId, spec.sourcePeriod)
     if (expected.has(key)) denied(period, spec.sourceType, spec.sourceId, '业务来源不唯一', true)
     expected.set(key, spec)
   }
   const groups = new Map(), membership = new Map()
   for (const v of headers) {
     if (!TYPES.includes(v.source_type) || v.source_id == null) continue
-    const key = keyOf(v.source_type, v.source_id)
+    const key = keyOf(v.source_type, v.source_id, v.source_period)
     if (groups.has(key)) denied(period, v.source_type, v.source_id, '来源根凭证不唯一', true)
     groups.set(key, { root: v, headers: [] }); membership.set(Number(v.id), key)
   }
@@ -141,13 +149,15 @@ async function assertPeriodComplete(conn, period, companyId, engine) {
   const accountMap = await engine.loadAccountMap(conn, companyId)
   const keys = new Set([...expected.keys(), ...[...groups].filter(([, g]) => g.headers.some(v => v.period === period)).map(([key]) => key)])
   for (const key of keys) {
-    const [type, id] = JSON.parse(key), spec = expected.get(key), group = groups.get(key), anchor = anchors.get(key)
+    const [type, id, sourcePeriod] = JSON.parse(key), spec = expected.get(key), group = groups.get(key), anchor = anchors.get(anchorKeyOf(type, id))
     // Purchase disappearance has an existing explicit zero/revision contract. Fund disappearance does not.
     if ((!anchor && type !== S.PURCHASE_SETTLE) || anchor && !anchor.valid) denied(period, type, id, '原业务来源已不存在或不完整', true)
     const booked = []
     for (const v of group?.headers || []) {
       if (v.period !== period) continue
-      if (v.source_period !== '' || ![1, 2, 3].includes(Number(v.status)) || ![0, 1].includes(Number(v.is_reversal)) || !inPeriod(engine, v.voucher_date, period)) denied(period, type, id, '凭证期间或状态不完整', true)
+      const validSourcePeriod = v.source_period === '' || (type === S.PURCHASE_SETTLE && v.source_period === period)
+      if (!validSourcePeriod || (v.source_id != null && String(v.source_period || '') !== sourcePeriod)
+        || ![1, 2, 3].includes(Number(v.status)) || ![0, 1].includes(Number(v.is_reversal)) || !inPeriod(engine, v.voucher_date, period)) denied(period, type, id, '凭证期间或状态不完整', true)
       if (Number(v.is_reversal) === 1 && !group.headers.some(r => Number(r.id) === Number(v.reversed_id))
         || Number(v.is_reversal) === 0 && v.reversed_id != null) denied(period, type, id, '红字关联不完整', true)
       const legs = byVoucher.get(Number(v.id)) || []

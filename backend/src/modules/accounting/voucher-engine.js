@@ -634,26 +634,13 @@ async function generateVouchers(conn, { period = null, createdBy = null, closedP
     companyId: cid, closedPeriods: closedPeriods || new Set(), orderIds: new Set(saleFacts.orders.map(o => Number(o.soId))),
   })
   const basePurchaseSpecs = await buildPurchaseSettle(conn, taxByPO)
-  const crossPeriodPurchase = await require('./voucher-purchase-periods').buildCrossPeriodPurchaseSpecs(conn, taxByPO)
-  const purchaseSpecs = basePurchaseSpecs.map(spec => {
-    const poId = Number(spec.sourceId)
-    if (!crossPeriodPurchase.splitPoIds.has(poId)) return spec
-    const baseGross = crossPeriodPurchase.baseOverrides.get(poId) ?? 0
-    const tax = Math.min(round2(taxByPO.get(poId) || 0), baseGross)
-    const noTax = round2(baseGross - tax)
-    const apLeg = spec.legs.find(l => l.code === '2202')
-    const legs = baseGross > 0
-      ? [
-        { code: '1405', direction: DIR.DEBIT, amount: noTax, summary: '采购入库' },
-        ...(tax > 0 ? [{ code: '222101', direction: DIR.DEBIT, amount: tax, summary: '进项税额' }] : []),
-        { code: '2202', direction: DIR.CREDIT, amount: baseGross, auxType: 1, auxId: apLeg?.auxId ?? null, auxName: apLeg?.auxName ?? null, summary: '应付账款' },
-      ]
-      : []
-    return { ...spec, legs }
-  })
+  const crossPeriodMod = require('./voucher-purchase-periods')
+  const crossPeriodPurchase = await crossPeriodMod.buildCrossPeriodPurchaseSpecs(conn, taxByPO)
+  const purchaseSpecs = crossPeriodMod.applyCrossPeriodPurchaseSpecs
+    ? crossPeriodMod.applyCrossPeriodPurchaseSpecs(basePurchaseSpecs, crossPeriodPurchase, taxByPO)
+    : [...basePurchaseSpecs, ...(crossPeriodPurchase.extraSpecs || [])]
   const specs = [
     ...purchaseSpecs,
-    ...crossPeriodPurchase.extraSpecs,
     ...saleSpecs,
     ...await buildFundVouchers(conn, cid),
     ...(await require('./voucher-supplier-refunds').loadSources(conn,{companyId:cid})).map(source=>source.spec),
@@ -662,15 +649,28 @@ async function generateVouchers(conn, { period = null, createdBy = null, closedP
     ...await buildStockCheck(conn),
     ...await buildUnbilledPayable(conn),
   ]
-  // 消失的采购来源也要进入重算。根保留唯一业务锚点，后续修订 source_id 为空。
-  const purchaseIds = new Set(specs.filter(s => s.sourceType === SOURCE_TYPES.PURCHASE_SETTLE).map(s => Number(s.sourceId)))
+  // 消失的采购来源也要进入重算（含跨期期间根）。根保留唯一业务锚点，后续修订 source_id 为空。
+  const purchaseRootKeys = new Set(
+    specs
+      .filter(s => s.sourceType === SOURCE_TYPES.PURCHASE_SETTLE)
+      .map(s => `${Number(s.sourceId)}:${String(s.sourcePeriod || '')}`),
+  )
   const [roots] = await conn.query(
-    'SELECT source_id,source_no,voucher_date FROM acct_vouchers WHERE company_id=? AND source_type=? AND source_id IS NOT NULL',
+    'SELECT source_id,source_period,source_no,voucher_date FROM acct_vouchers WHERE company_id=? AND source_type=? AND source_id IS NOT NULL',
     [cid, SOURCE_TYPES.PURCHASE_SETTLE],
   )
   for (const root of roots) {
-    if (!purchaseIds.has(Number(root.source_id))) specs.push({ sourceType: SOURCE_TYPES.PURCHASE_SETTLE,
-      sourceId: root.source_id, sourceNo: root.source_no, voucherDate: root.voucher_date, legs: [] })
+    const sp = String(root.source_period || '')
+    if (!purchaseRootKeys.has(`${Number(root.source_id)}:${sp}`)) {
+      specs.push({
+        sourceType: SOURCE_TYPES.PURCHASE_SETTLE,
+        sourceId: root.source_id,
+        ...(sp ? { sourcePeriod: sp } : {}),
+        sourceNo: root.source_no,
+        voucherDate: root.voucher_date,
+        legs: [],
+      })
+    }
   }
   const [closedRows] = await conn.query('SELECT period FROM acct_periods WHERE company_id=? AND status=2 FOR UPDATE', [cid])
   const allClosed = new Set([...(closedPeriods || []), ...closedRows.map(r => r.period)])
@@ -746,6 +746,8 @@ module.exports = {
   buildPurchaseReturn,
   // [35] 采购结算凭证的来源完整性闸门，导出供回归直接断言
   buildPurchaseSettle,
+  buildCrossPeriodPurchaseSpecs: (conn, taxByPO) => require('./voucher-purchase-periods').buildCrossPeriodPurchaseSpecs(conn, taxByPO),
+  applyCrossPeriodPurchaseSpecs: (baseSpecs, crossPeriod, taxByPO) => require('./voucher-purchase-periods').applyCrossPeriodPurchaseSpecs(baseSpecs, crossPeriod, taxByPO),
   // 期末完整性核对复用原资金/税额投影，只读，不另建金额口径。
   buildFundVouchers,
   loadTaxMaps,

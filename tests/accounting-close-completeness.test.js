@@ -25,6 +25,7 @@ function nativeEngine() {
   return compile(path.join(base, 'voucher-engine.js'), {
     crypto, '../../utils/AppError': AppError, '../../utils/logger': { info() {}, warn() {} },
     '../../constants/voucherSource': source, './voucher-sale-periods': { SALE_TYPES: [] },
+    './voucher-purchase-periods': { buildCrossPeriodPurchaseSpecs: async () => ({ splitPoIds: new Set(), baseOverrides: new Map(), extraSpecs: [] }), applyCrossPeriodPurchaseSpecs: b => b },
     './accounting.period-lock': lock, './voucher-source-revisions': {}, './voucher-sale-money': {},
     '../../utils/backendTime': { beijingTodayYmd: d => d.toISOString().slice(0, 10) },
     '../inbound-tasks/inbound-purchase-source': { assertPurchaseSettlementSources: async () => {} },
