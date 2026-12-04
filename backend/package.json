@@ -14,7 +14,7 @@
     "resync:inventory-stock": "node scripts/resync-inventory-stock.js"
   },
   "dependencies": {
-    "@napi-rs/canvas": "1.0.13",
+    "@napi-rs/canvas": "1.2.1",
     "@sentry/node": "^10.74.0",
     "bcryptjs": "^2.4.3",
     "cors": "^2.8.5",
