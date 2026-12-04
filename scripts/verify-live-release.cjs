@@ -17,11 +17,33 @@
  */
 
 const fs = require('node:fs')
+const os = require('node:os')
 const path = require('node:path')
 const { execFileSync } = require('node:child_process')
 const { createHash } = require('node:crypto')
+const { verifyManifestSignature, normalizePemKey } = require('../desktop/lib/manifestSignature')
 
 const root = path.resolve(__dirname, '..')
+
+function resolveManifestPublicKey({ env = process.env, homeDir = os.homedir() } = {}) {
+  const fromEnv = normalizePemKey(env.FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY || '')
+  if (fromEnv) return fromEnv
+  const candidates = [
+    path.join(root, 'desktop/build/update-manifest-pubkey.pem'),
+    path.join(homeDir, '.config/flowcube/desktop-manifest-ed25519.pub.pem'),
+  ]
+  for (const file of candidates) {
+    try {
+      if (fs.existsSync(file)) {
+        const pem = normalizePemKey(fs.readFileSync(file, 'utf8'))
+        if (pem) return pem
+      }
+    } catch {
+      // 忽略不可读路径，继续探测下一候选
+    }
+  }
+  return ''
+}
 
 function readJson(relative) {
   return JSON.parse(fs.readFileSync(path.join(root, relative), 'utf8'))
@@ -55,8 +77,33 @@ function assessLiveRelease({ latestJson, appUpdate, pdaVersion, health }, expect
   record('桌面安装包摘要', /^[a-f0-9]{64}$/i.test(latestJson?.sha256 || ''), `sha256=${latestJson?.sha256 ? `${latestJson.sha256.slice(0, 12)}…` : '(缺失)'}`)
   record('桌面更新说明', typeof latestJson?.notes === 'string' && latestJson.notes.includes(`v${desktopVersion}`), `notes 首行=${(latestJson?.notes || '').split('\n')[0] || '(缺失)'}`)
 
-  const updateVersion = appUpdate?.data?.version ?? appUpdate?.version
+  const updateData = appUpdate?.data ?? appUpdate ?? {}
+  const updateVersion = updateData?.version
   record('桌面更新接口版本', updateVersion === desktopVersion, `/api/app-update/latest=${updateVersion ?? '(缺失)'}，期望 ${desktopVersion}`)
+
+  const manifestPublicKey = normalizePemKey(expected.manifestPublicKey || '')
+  if (manifestPublicKey) {
+    const filename = `FlowCube-Setup-${desktopVersion}.exe`
+    const latestSigOk = verifyManifestSignature({
+      version: latestJson?.version,
+      sha256: latestJson?.sha256,
+      filename: latestJson?.filename || filename,
+      signature: latestJson?.signature,
+      signatureAlg: latestJson?.signatureAlg,
+    }, manifestPublicKey)
+    const apiSigOk = verifyManifestSignature({
+      version: updateData?.version,
+      sha256: updateData?.sha256,
+      filename: updateData?.filename || filename,
+      signature: updateData?.signature,
+      signatureAlg: updateData?.signatureAlg,
+    }, manifestPublicKey)
+    record(
+      '桌面更新清单 Ed25519 签名',
+      latestSigOk && apiSigOk,
+      `latest.json=${latestSigOk ? '验签通过' : '验签失败'}，/api/app-update/latest=${apiSigOk ? '验签通过' : '验签失败'}`,
+    )
+  }
 
   const pda = pdaVersion?.data ?? {}
   record('PDA 已发布版本', pda.version === expected.pdaVersion,
@@ -96,13 +143,19 @@ async function verifyDownload(fetchImpl, origin, downloadPath, expectedHash) {
   return `${size} 字节，SHA256 一致`
 }
 
-async function verifyLiveRelease({ origin, fetchImpl = fetch, logger = console.log, expected = {} }) {
+async function verifyLiveRelease({ origin, fetchImpl = fetch, logger = console.log, expected = {}, manifestPublicKey }) {
   const desktop = readJson('desktop/package.json')
   const pdaManifest = readJson('backend/apk/version.json')
+  const resolvedPubKey = manifestPublicKey !== undefined
+    ? manifestPublicKey
+    : (expected.manifestPublicKey !== undefined
+      ? expected.manifestPublicKey
+      : (fetchImpl === fetch ? resolveManifestPublicKey() : ''))
   const expectation = {
     desktopVersion: expected.desktopVersion || desktop.version,
     pdaVersion: expected.pdaVersion || pdaManifest.version,
     pdaVersionCode: expected.pdaVersionCode || pdaManifest.versionCode,
+    manifestPublicKey: resolvedPubKey,
   }
   const [latestJson, appUpdate, pdaVersion, health] = await Promise.all([
     fetchJson(fetchImpl, origin, '/latest.json'),
@@ -140,4 +193,4 @@ if (require.main === module) {
     })
 }
 
-module.exports = { assessLiveRelease, resolveOrigin, verifyLiveRelease }
+module.exports = { assessLiveRelease, resolveOrigin, resolveManifestPublicKey, verifyLiveRelease }

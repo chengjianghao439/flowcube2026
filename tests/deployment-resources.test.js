@@ -179,6 +179,18 @@ test('Caddy 模板与维护页为上游 502/503 提供友好维护响应，且�
   assert.match(html, /系统正在升级维护/)
 })
 
+test('Dockerfile.backend 在同一 RUN 层清理 npm 缓存与非运行态文件，并在构建期执行核心依赖自检', () => {
+  const df = fs.readFileSync(path.join(root, 'Dockerfile.backend'), 'utf8')
+  const npmRuns = df.match(/RUN npm ci[\s\S]*?(?=\n(?:COPY|ENV|RUN|EXPOSE|ENTRYPOINT|LABEL|$))/g) || []
+  assert.equal(npmRuns.length, 2, '应覆盖 backend 与 browser-smoke 两处 npm ci')
+  for (const block of npmRuns) {
+    assert.match(block, /rm -rf [^\n]*\/root\/\.npm/, '每个 npm ci RUN 层必须同层清理 /root/.npm 缓存')
+    assert.match(block, /-name '\*\.map'/, '必须清理非运行态 source map')
+  }
+  assert.match(df, /node scripts\/check-label-renderer\.cjs && node scripts\/check-runtime-deps\.cjs/)
+  assert.ok(fs.existsSync(path.join(root, 'backend/scripts/check-runtime-deps.cjs')))
+})
+
 test('部署总超时穿透内层等待，停写清理必须在强杀前执行', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flowcube-nested-timeout-'))
   const log = path.join(dir, 'events'), pids = path.join(dir, 'pids')
