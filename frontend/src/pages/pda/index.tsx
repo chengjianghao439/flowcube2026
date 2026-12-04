@@ -85,6 +85,7 @@ const ALL_OPS: OpEntry[] = [
 const OP_TODO_KEY: Partial<Record<string, keyof PdaTodoCounts>> = {
   '/pda/inbound':       'inbound',
   '/pda/picking':       'picking',
+  '/pda/sort':          'sorting',
   '/pda/check':         'checking',
   '/pda/pack':          'packing',
   '/pda/stockcheck':    'stockcheck',

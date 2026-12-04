@@ -27,7 +27,7 @@ export function TaskSelectStep({ onSelect }: { onSelect: (t: WarehouseTask) => v
     refetchInterval: isOnline ? 20_000 : false,
     queryFn: () => getTasksApi({ status: WT_STATUS.PACKING, pageSize: 200 }),
   })
-  const tasks = data?.list ?? []
+  const tasks = (data?.list ?? []).filter(t => !t.cancelRequestedAt && !t.adjustmentRequestedAt)
   return (
     <div className="flex min-h-screen flex-col bg-background">
       <PdaHeader
@@ -129,23 +129,27 @@ export function PackageCard({ pkg, active, onActivate, onFinish, finishing, onPr
               </div>
             </div>
           ))}
-          <Button
-            size="lg"
-            variant="outline"
-            className="px-3 w-full mt-2"
-            onClick={onPrintLabel}
-            disabled={printingLabel}
-          >
-            {printingLabel ? '打印中…' : '打印箱贴'}
-          </Button>
-          <p className={`mt-1 text-xs ${
-            pkg.printStatus?.key === 'success' ? 'text-success-ink'
-              : pkg.printStatus?.key === 'failed' ? 'text-destructive-ink'
-                : 'text-warning-ink'
-          }`}>
-            箱贴：{pkg.printStatus?.label ?? '未生成箱贴'}
-            {pkg.printStatus?.errorMessage ? `（${pkg.printStatus.errorMessage}）` : ''}
-          </p>
+          {pkg.status === 2 && (
+            <>
+              <Button
+                size="lg"
+                variant="outline"
+                className="px-3 w-full mt-2"
+                onClick={onPrintLabel}
+                disabled={printingLabel}
+              >
+                {printingLabel ? '打印中…' : '打印箱贴'}
+              </Button>
+              <p className={`mt-1 text-xs ${
+                pkg.printStatus?.key === 'success' ? 'text-success-ink'
+                  : pkg.printStatus?.key === 'failed' ? 'text-destructive-ink'
+                    : 'text-warning-ink'
+              }`}>
+                箱贴：{pkg.printStatus?.label ?? '未生成箱贴'}
+                {pkg.printStatus?.errorMessage ? `（${pkg.printStatus.errorMessage}）` : ''}
+              </p>
+            </>
+          )}
           {editable && pkg.items.length > 0 && (
             <Button size="lg" className="px-3 w-full mt-1" onClick={onFinish} disabled={finishing}>
               {finishing ? '处理中…' : '✓ 完成此箱'}

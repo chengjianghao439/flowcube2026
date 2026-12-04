@@ -15,10 +15,21 @@ export interface SaleReturnReverseTask {
   id:number; taskNo:string; status:number; statusName:string
   shippedAt?:string|null; createdAt:string; containers:ReverseTaskContainer[]
 }
-export interface SaleReturn extends CashMoneyProof { moneyModel?: 'ordinary-net-v1'; amountBasis?: 'estimated_net' | 'executed_net'; commercialModel?: 'kit-v1'; id:number; returnNo:string; customerId:number; customerName:string; warehouseId:number; warehouseName:string; saleOrderId?:number|null; saleOrderNo?:string; status:1|2|3|4; statusName:string; totalAmount:number; remark?:string; operatorName:string; createdAt:string; items?:ReturnItem[]; task?:ReturnLinkedTask|null; reverseTask?:SaleReturnReverseTask|null }
+export interface SaleReturnRefundOrder {
+  id: number
+  refundNo: string
+  status: number
+  statusName: string
+  amount: number
+  accountId: number | null
+  accountName: string | null
+  refundDate: string | null
+  createdAt: string
+}
+export interface SaleReturn extends CashMoneyProof { moneyModel?: 'ordinary-net-v1'; amountBasis?: 'estimated_net' | 'executed_net'; commercialModel?: 'kit-v1'; id:number; returnNo:string; customerId:number; customerName:string; warehouseId:number; warehouseName:string; saleOrderId?:number|null; saleOrderNo?:string; status:1|2|3|4; statusName:string; totalAmount:number; remark?:string; operatorName:string; executedAt?:string|null; createdAt:string; items?:ReturnItem[]; task?:ReturnLinkedTask|null; reverseTask?:SaleReturnReverseTask|null; refundOrders?:SaleReturnRefundOrder[] }
 export interface ReturnSourceOrderItem { dispatchComponentId?: number; commercialComponentId?: number; sourceQuantity?: number; sourceBudgetAmount?: number; sourceFinancialEstimate?: number; actualQualifiedQty?: number; actualRefundGross?: number; actualRefundAmount?: number; kind?: ReturnSourceLabels['kind']; kitCode?: string | null; kitName?: string | null; groupId?: number; lineKey?: string; taskId?: number; taskNo?: string | null; confirmedAt?: string | null; warehouseId?: number; warehouseName?: string | null; allowDecimalQty?: boolean | null; sourceItemId:number; productId:number; productCode:string; productName:string; articleNumber?:string|null; spec?:string|null; color?:string|null; unit:string; quantity:number; returnedQty:number; remainingQty:number; unitPrice:number; amount:number }
 export interface PurchaseReturnSourceOrder { id:number; orderNo:string; supplierId:number; supplierName:string; warehouseId:number; warehouseName:string; items:ReturnSourceOrderItem[] }
-export interface SaleReturnSourceOrder extends CashMoneyProof { moneyModel?: 'ordinary-net-v1'; netAmountStatus?: 'save_to_determine'; commercialModel?: 'kit-v1'; commercialRevision?: number; id:number; orderNo:string; customerId:number; customerName:string; warehouseId:number; warehouseName:string; items:ReturnSourceOrderItem[] }
+export interface SaleReturnSourceOrder extends CashMoneyProof { moneyModel?: 'ordinary-net-v1'; netAmountStatus?: 'save_to_determine'; commercialModel?: 'kit-v1'; commercialRevision?: number; id:number; orderNo:string; customerId:number; customerName:string; warehouseId:number; warehouseName:string; candidateWarehouses?: Array<{ warehouseId: number; warehouseName: string }>; items:ReturnSourceOrderItem[] }
 
 // ─── 退货 PDA 任务 ──────────────────────────────────────────────────
 export interface ReturnTaskItem {

@@ -40,6 +40,9 @@ export interface WarehouseTask {
   expectedShipDate: string | null
   remark: string | null
   shippedAt: string | null
+  cancelRequestedAt?: string | null
+  adjustmentRequestedAt?: string | null
+  sortingBinCode?: string | null
   createdAt: string
   updatedAt: string
   packageSummary?: {

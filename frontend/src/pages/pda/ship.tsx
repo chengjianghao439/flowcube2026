@@ -7,7 +7,7 @@ import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
 import { useState, useCallback, useEffect } from 'react'
 import { Truck, CircleCheck, Package, Ban } from 'lucide-react'
 import { useNavigate, useParams } from 'react-router-dom'
-import { useMutation, useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { parseBarcode } from '@/utils/barcode'
 import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
@@ -32,6 +32,31 @@ import { formatPdaActionError, formatPdaErrorMessage } from '@/utils/displayForm
 /** 待出库退货任务每页条数。AGENTS.md §0.2：轮询页面的分页批量不得小于 100
  *  （批量越小，自动取齐按 ceil(总数/批量) 串行请求越多）。本页 15 秒轮询，故取 100。 */
 const RETURN_OUT_PAGE_SIZE = 100
+
+function shipVerifiedStorageKey(taskId: number) {
+  return `pda:ship:verified:${taskId}`
+}
+
+function readStoredVerifiedBarcodes(taskId: number): string[] {
+  try {
+    const raw = window.sessionStorage.getItem(shipVerifiedStorageKey(taskId))
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string' && v.length > 0) : []
+  } catch {
+    return []
+  }
+}
+
+function writeStoredVerifiedBarcodes(taskId: number, barcodes: string[]) {
+  try {
+    if (barcodes.length) {
+      window.sessionStorage.setItem(shipVerifiedStorageKey(taskId), JSON.stringify(barcodes))
+    } else {
+      window.sessionStorage.removeItem(shipVerifiedStorageKey(taskId))
+    }
+  } catch { /* ignore storage quota/privacy errors */ }
+}
 
 // 这四个是只读参数的纯函数，原先定义在组件体内，于是每次渲染都是新引用，
 // handleScan（useCallback）没法把它们写进依赖。提到模块级后既不再是依赖，
@@ -75,11 +100,18 @@ export default function PdaShipPage() {
   const [lastScannedBarcode, setLastScannedBarcode] = useState<string | null>(null)
 
   const resetActiveTask = useCallback(() => {
+    if (info?.warehouseTaskId) writeStoredVerifiedBarcodes(info.warehouseTaskId, [])
     setInfo(null)
     setDoneTaskId(null)
     setVerifiedBarcodes([])
     setLastScannedBarcode(null)
-  }, [])
+  }, [info?.warehouseTaskId])
+
+  const pendingReturnDetailQuery = useQuery({
+    queryKey: ['pda-return-out-detail', pendingShipTask?.id],
+    queryFn: () => getTaskByIdApi(pendingShipTask!.id, { skipGlobalError: true }),
+    enabled: Boolean(pendingShipTask?.id),
+  })
 
   // 支持 /pda/ship/:id 路由深链：加载对应任务包裹明细，仍须逐箱扫码核对后才能确认出库
   useEffect(() => {
@@ -94,8 +126,10 @@ export default function PdaShipPage() {
         const shipInfo = await getPackageByBarcodeApi(activePkg.barcode)
         if (!cancelled && shipInfo) {
           setInfo(shipInfo)
-          setVerifiedBarcodes([])
-          setLastScannedBarcode(null)
+          const validSet = new Set(shipInfo.packages.filter(p => p.status !== 3).map(p => p.barcode))
+          const restored = readStoredVerifiedBarcodes(shipInfo.warehouseTaskId).filter(b => validSet.has(b))
+          setVerifiedBarcodes(restored)
+          setLastScannedBarcode(restored[restored.length - 1] ?? null)
         }
       })
       .catch(() => { /* 无包裹（如退货出库）时保留默认列表与扫码入口 */ })
@@ -126,6 +160,8 @@ export default function PdaShipPage() {
     requestAction: 'warehouse.ship',
     label: '出库确认',
     onConfirmed: async (data) => {
+      const confirmedTaskId = data?.taskId ?? info?.warehouseTaskId ?? null
+      if (confirmedTaskId) writeStoredVerifiedBarcodes(confirmedTaskId, [])
       setDoneTaskId(data?.taskId ?? null)
       ok('出库成功！')
       await qc.invalidateQueries({ queryKey: ['return-out-pending'] })
@@ -205,7 +241,10 @@ export default function PdaShipPage() {
         return 'rejected'
       }
 
-      const priorVerified = isSameTask ? verifiedBarcodes : []
+      const validActiveSet = new Set(activeBoxes.map(pkg => pkg.barcode))
+      const priorVerified = isSameTask
+        ? verifiedBarcodes
+        : readStoredVerifiedBarcodes(data.warehouseTaskId).filter(b => validActiveSet.has(b))
       const matchedCode = matched?.barcode ?? data.barcode ?? null
       const alreadyVerified = Boolean(matchedCode && priorVerified.includes(matchedCode))
       const nextVerified = matchedCode && !alreadyVerified
@@ -213,6 +252,7 @@ export default function PdaShipPage() {
         : priorVerified
 
       setVerifiedBarcodes(nextVerified)
+      writeStoredVerifiedBarcodes(data.warehouseTaskId, nextVerified)
       setLastScannedBarcode(matchedCode)
 
       if (activeBoxes.length === 0) {
@@ -553,9 +593,30 @@ export default function PdaShipPage() {
             </div>
           }
         >
-          <p className="text-sm text-foreground">
-            任务 <span className="font-mono font-semibold">{pendingShipTask.taskNo}</span>（{pendingShipTask.partyName || pendingShipTask.warehouseName || '—'}，共 <span className="tabular-nums font-semibold">{pendingShipTask.totalRequired}</span> 件）
-          </p>
+          <div className="space-y-2.5">
+            <p className="text-sm text-foreground">
+              任务 <span className="font-mono font-semibold">{pendingShipTask.taskNo}</span>（{pendingShipTask.partyName || pendingShipTask.warehouseName || '—'}，共 <span className="tabular-nums font-semibold">{pendingShipTask.totalRequired}</span> 件）
+            </p>
+            {pendingReturnDetailQuery.isLoading ? (
+              <div className="flex items-center gap-2 py-2 text-xs text-muted-foreground">
+                <PdaLoading size={14} />
+                <span>正在加载退货明细…</span>
+              </div>
+            ) : pendingReturnDetailQuery.data?.items?.length ? (
+              <div className="max-h-48 space-y-1.5 overflow-y-auto rounded-xl border border-border bg-muted/30 p-2.5">
+                {pendingReturnDetailQuery.data.items.map(it => (
+                  <div key={it.id} className="flex items-center justify-between gap-2 text-xs border-b border-border/40 pb-1.5 last:border-0 last:pb-0">
+                    <div className="min-w-0">
+                      <PdaProductIdentity code={it.productCode} name={it.productName} view="detail" />
+                    </div>
+                    <span className="shrink-0 font-semibold tabular-nums text-foreground">
+                      {formatQty(it.pickedQty > 0 ? it.pickedQty : it.requiredQty)}{it.unit}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </div>
         </PdaDialog>
       )}
 

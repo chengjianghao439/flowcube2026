@@ -2,6 +2,7 @@ import { money } from '@/lib/format'
 import { OrderDetailSections } from '@/components/shared/OrderDetailSections'
 import { useEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
+import { useWorkspaceStore } from '@/store/workspaceStore'
 import { toast } from '@/lib/toast'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
@@ -26,6 +27,7 @@ const STATUS_TONE: Record<number, StatusTone> = {
 
 
 export default function RefundDetailDialog({ open, onClose, id }: Props) {
+  const addTab = useWorkspaceStore(s => s.addTab)
   const { data: refund, isLoading, isFetching, isError, isPaused, error, refetch, dataUpdatedAt } = useRefundDetail(id || 0)
   const sectionActive = useSectionActive()
   const readReady = open && sectionActive && refund?.id === id && !isFetching && !isError && !isPaused
@@ -174,9 +176,27 @@ export default function RefundDetailDialog({ open, onClose, id }: Props) {
           {refund && (
             <div className="grid grid-cols-1 gap-x-8 gap-y-5 rounded-lg border border-border bg-muted/20 p-5 text-sm sm:grid-cols-2 [&>div]:break-words [&>div]:leading-6">
               <div><span className="text-muted-foreground">退款单号：</span><span className="text-doc-code-strong">{refund.refundNo}</span></div>
-              <div><span className="text-muted-foreground">销售单：</span><span className="text-doc-code">{refund.saleOrderNo}</span></div>
+              <div>
+                <span className="text-muted-foreground">销售单：</span>
+                {can(PERMISSIONS.SALE_ORDER_VIEW) && refund.saleOrderId ? (
+                  <Button
+                    size="sm"
+                    variant="link"
+                    className="h-auto p-0 text-doc-code"
+                    onClick={() => {
+                      const path = `/sale/${refund.saleOrderId}`
+                      addTab({ key: path, path, title: refund.saleOrderNo })
+                      onClose()
+                      window.location.hash = `#${path}`
+                    }}
+                  >
+                    {refund.saleOrderNo}
+                  </Button>
+                ) : <span className="text-doc-code">{refund.saleOrderNo}</span>}
+              </div>
               <div><span className="text-muted-foreground">客户：</span>{refund.customerName}</div>
               <div><span className="text-muted-foreground">退款金额：</span><span className="tabular-nums text-xl font-semibold">{money(refund.amount)}</span></div>
+              <div><span className="text-muted-foreground">退款账户：</span>{refund.accountName || (refund.accountId ? `账户 #${refund.accountId}` : '未指定')}</div>
               <div><span className="text-muted-foreground">退款日期：</span><span className="tabular-nums">{formatDisplayDate(refund.refundDate)}</span></div>
               <div><span className="text-muted-foreground">经办人：</span>{refund.operatorName || '—'}</div>
               {refund.confirmedByName && <div><span className="text-muted-foreground">确认人：</span>{refund.confirmedByName}</div>}

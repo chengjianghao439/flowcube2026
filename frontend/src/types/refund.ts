@@ -11,6 +11,7 @@ export interface RefundOrder {
   statusName: string
   paymentRecordId: number | null
   accountId: number | null
+  accountName?: string | null
   refundDate: string | null
   remark: string | null
   operatorId: number | null

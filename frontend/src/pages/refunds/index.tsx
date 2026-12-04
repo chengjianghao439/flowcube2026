@@ -2,7 +2,10 @@ import { AppliedDateRange } from '@/components/shared/AppliedDateRange'
 import { OrderStatusFilter } from '@/components/shared/OrderStatusFilter'
 import { REFUND_STATUS_OPTIONS } from './constants'
 import { money } from '@/lib/format'
-import { useId, useMemo, useRef, useState } from 'react'
+import { useContext, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useLocation, useNavigate } from 'react-router-dom'
+import { TabPathContext } from '@/components/layout/TabPathContext'
+import { useWorkspaceStore } from '@/store/workspaceStore'
 import { OrderFieldError } from '@/components/shared/OrderFieldError'
 import { focusOrderEntryField } from '@/lib/orderEntryNavigation'
 import { quantityInputError } from '@/lib/qtyStep'
@@ -46,15 +49,39 @@ const QUICK_STATUSES = [
 ]
 
 export default function RefundsPage() {
+  const location = useLocation()
+  const navigate = useNavigate()
+  const tabPath = useContext(TabPathContext)
+  const addTab = useWorkspaceStore(s => s.addTab)
+  const rawSearch = (tabPath?.includes('?') ? tabPath.slice(tabPath.indexOf('?')) : '') || location.search || ''
   const [keyword, setKeyword] = useState('')
   const [statusFilter, setStatusFilter] = useState('')
   const [startDate, setStartDate] = useState('')
   const [endDate, setEndDate] = useState('')
   const [queryOpen, setQueryOpen] = useState(false)
   const [createOpen, setCreateOpen] = useState(false)
+  const [prefillSaleOrderNo, setPrefillSaleOrderNo] = useState('')
+  const [prefillAmount, setPrefillAmount] = useState('')
   const [detailId, setDetailId] = useState<number | null>(null)
   const { can } = usePermission()
   const canCreate = can(PERMISSIONS.REFUND_ORDER_CREATE)
+  const canViewSale = can(PERMISSIONS.SALE_ORDER_VIEW)
+  const consumedSearchRef = useRef('')
+
+  useEffect(() => {
+    if (!rawSearch || consumedSearchRef.current === rawSearch) return
+    const params = new URLSearchParams(rawSearch)
+    const saleNo = (params.get('saleOrderNo') || '').trim()
+    const amt = (params.get('amount') || '').trim()
+    const openCreate = params.get('openCreate') === '1'
+    consumedSearchRef.current = rawSearch
+    if (saleNo) setKeyword(saleNo)
+    if (openCreate && canCreate) {
+      setPrefillSaleOrderNo(saleNo)
+      setPrefillAmount(amt)
+      setCreateOpen(true)
+    }
+  }, [rawSearch, canCreate])
 
   const { data, isLoading, isFetching, isError, error, refetch } = useRefundList({
     page: 1,
@@ -84,7 +111,23 @@ export default function RefundsPage() {
 
   const columns: TableColumn<RefundOrder>[] = [
     { key: 'refundNo', title: '退款单号', width: 170, render: (v) => <span className="text-doc-code">{String(v)}</span> },
-    { key: 'saleOrderNo', title: '销售单', width: 150, render: (v) => <span className="text-doc-code-muted">{String(v)}</span> },
+    {
+      key: 'saleOrderNo', title: '销售单', width: 150,
+      render: (v, row) => canViewSale && row.saleOrderId ? (
+        <Button
+          size="sm"
+          variant="link"
+          className="h-auto p-0 text-doc-code"
+          onClick={() => {
+            const path = `/sale/${row.saleOrderId}`
+            addTab({ key: path, path, title: String(v) })
+            navigate(path)
+          }}
+        >
+          {String(v)}
+        </Button>
+      ) : <span className="text-doc-code-muted">{String(v)}</span>,
+    },
     { key: 'customerName', title: '客户', width: 120 },
     {
       key: 'amount', title: '退款金额', width: 120, align: 'right',
@@ -141,7 +184,12 @@ export default function RefundsPage() {
       )}
       {!isError && !isLoading && data && <ListSummary total={total} unit="单" loaded={data.list.length} truncated={Boolean((data as { truncated?: boolean }).truncated)} />}
 
-      <CreateRefundDialog open={createOpen} onClose={() => setCreateOpen(false)} />
+      <CreateRefundDialog
+        open={createOpen}
+        initialSaleOrderNo={prefillSaleOrderNo}
+        initialAmount={prefillAmount}
+        onClose={() => { setCreateOpen(false); setPrefillSaleOrderNo(''); setPrefillAmount('') }}
+      />
       <RefundDetailDialog open={!!detailId} onClose={() => setDetailId(null)} id={detailId} />
       <RefundQueryDialog
         open={queryOpen}
@@ -155,7 +203,7 @@ export default function RefundsPage() {
 }
 
 /** 新建退款单弹窗：销售单号 → 金额 → 退款账户 → 日期 */
-function CreateRefundDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+function CreateRefundDialog({ open, initialSaleOrderNo = '', initialAmount = '', onClose }: { open: boolean; initialSaleOrderNo?: string; initialAmount?: string; onClose: () => void }) {
   const { can } = usePermission()
   const fieldId = useId()
   const formRef = useRef<HTMLDivElement>(null)
@@ -172,12 +220,21 @@ function CreateRefundDialog({ open, onClose }: { open: boolean; onClose: () => v
   const [remark, setRemark] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [validationAttempted, setValidationAttempted] = useState(false)
+
+  useEffect(() => {
+    if (!open) return
+    if (initialSaleOrderNo) setSaleOrderNo(initialSaleOrderNo)
+    if (initialAmount) setAmount(initialAmount)
+  }, [open, initialSaleOrderNo, initialAmount])
+
   const amt = Number(amount)
   const missingSale = !saleOrderNo.trim()
   const amountIssue = !Number.isFinite(amt) || amt <= 0 ? '退款金额必须大于 0'
     : quantityInputError(amount) ? '退款金额最多保留两位小数' : ''
+  const missingAccount = !accountId
   const saleError = validationAttempted && missingSale ? '请输入销售单号' : ''
   const amountError = validationAttempted ? amountIssue : ''
+  const accountError = validationAttempted && missingAccount ? '请选择退款资金账户' : ''
 
   function reset() {
     setSaleOrderNo(''); setAmount(''); setAccountId(''); setRefundDate(todayYmd()); setRemark('')
@@ -187,8 +244,8 @@ function CreateRefundDialog({ open, onClose }: { open: boolean; onClose: () => v
   async function handleCreate() {
     if (submitting || create.isPending) return
     setValidationAttempted(true)
-    if (missingSale || amountIssue) {
-      focusOrderEntryField(formRef.current, missingSale ? 'sale' : 'amount')
+    if (missingSale || amountIssue || missingAccount) {
+      focusOrderEntryField(formRef.current, missingSale ? 'sale' : amountIssue ? 'amount' : 'account')
       return
     }
     try {
@@ -196,7 +253,7 @@ function CreateRefundDialog({ open, onClose }: { open: boolean; onClose: () => v
       await create.mutateAsync({
         saleOrderNo: saleOrderNo.trim(),
         amount: amt,
-        accountId: accountId ? Number(accountId) : null,
+        accountId: Number(accountId),
         refundDate: refundDate || undefined,
         remark: remark || undefined,
       })
@@ -228,15 +285,18 @@ function CreateRefundDialog({ open, onClose }: { open: boolean; onClose: () => v
                 aria-invalid={!!amountError} aria-describedby={amountError ? `${fieldId}-amount-error` : undefined} />
               <OrderFieldError id={`${fieldId}-amount-error`}>{amountError}</OrderFieldError>
             </div>
-            <div className="space-y-1">
+            <div className="space-y-1" data-entry-field="account">
               <Label htmlFor={`${fieldId}-account`}>退款账户</Label>
               <Select value={accountId || '__none__'} onValueChange={(v) => setAccountId(v === '__none__' ? '' : v)}>
-                <SelectTrigger id={`${fieldId}-account`} className="h-9 w-full"><SelectValue placeholder="请选择（不选则不记资金账户）" /></SelectTrigger>
+                <SelectTrigger id={`${fieldId}-account`} className="h-9 w-full" aria-invalid={!!accountError} aria-describedby={accountError ? `${fieldId}-account-error` : undefined}>
+                  <SelectValue placeholder="请选择退款资金账户（必填）" />
+                </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="__none__">请选择</SelectItem>
                   {(accounts || []).map(a => <SelectItem key={a.id} value={String(a.id)}>{a.name}</SelectItem>)}
                 </SelectContent>
               </Select>
+              <OrderFieldError id={`${fieldId}-account-error`}>{accountError}</OrderFieldError>
             </div>
             <div className="space-y-1">
               <Label htmlFor={`${fieldId}-date`}>退款日期</Label>

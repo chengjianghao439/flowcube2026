@@ -19,7 +19,35 @@ export interface Customer {
   isActive: boolean
   priceLevel?: 'A' | 'B' | 'C' | 'D'
   priceLevelName?: string
+  priceListId?: number | null
+  priceListName?: string | null
   createdAt: string
+}
+
+export interface CustomerPerformanceOrder {
+  id: number
+  orderNo: string
+  orderDate: string
+  status: number
+  closedReason: string | null
+  netAmount?: number
+}
+
+export interface CustomerPerformance {
+  customerId: number
+  customerName: string
+  creditLimit: number | null
+  orderCount: number
+  completedCount: number
+  partialCloseCount: number
+  totalOrderAmount?: number
+  returnCount: number
+  returnRate: number | null
+  returnAmount?: number
+  unpaidReceivableAmount?: number
+  overdueReceivableCount: number
+  collectionRate: number | null
+  recentOrders: CustomerPerformanceOrder[]
 }
 
 /** 客户常用收货地址（地址簿） */

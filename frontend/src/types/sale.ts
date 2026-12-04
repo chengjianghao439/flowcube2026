@@ -155,6 +155,40 @@ export interface SaleOrder {
   items?: SaleOrderItem[]
   timeline?: SaleOrderTimelineEvent[]
   packages?: Package[]
+  /** 下游财务/售后闭环汇总（详情接口返回） */
+  receivableSummary?: {
+    id: number
+    totalAmount: number
+    paidAmount: number
+    balance: number
+    status: number
+    dueDate: string | null
+    settlementType: number | null
+  } | null
+  saleReturns?: Array<{
+    id: number
+    returnNo: string
+    status: number
+    totalAmount: number
+    warehouseName: string | null
+    createdAt: string
+  }>
+  invoices?: Array<{
+    id: number
+    invoiceNo: string | null
+    status: number
+    amountWithTax: number
+    taxAmount: number
+    invoiceDate: string | null
+  }>
+  refundOrders?: Array<{
+    id: number
+    refundNo: string
+    status: number
+    amount: number
+    refundDate: string | null
+    createdAt: string
+  }>
 }
 export interface CreateSaleParams {
   changeReason?: string | null

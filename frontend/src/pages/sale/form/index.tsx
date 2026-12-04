@@ -79,6 +79,7 @@ import { SaleOrderSummaryCard } from './components/SaleOrderSummaryCard'
 import { SaleOrderOverview } from './components/SaleOrderOverview'
 import { SaleOrderDetailTabs, type SaleDetailTab } from './components/SaleOrderDetailTabs'
 import { SaleOrderInfoCard } from './components/SaleOrderInfoCard'
+import { SaleOrderClosureCard } from './components/SaleOrderClosureCard'
 import { SaleOrderScanDetails, SaleOrderPackingDetails, SaleOrderPickingProgress } from './components/SaleOrderWarehouseViews'
 import { serializeSaleItems } from './validate'
 import { useSaleOrderForm } from './useSaleOrderForm'
@@ -189,10 +190,13 @@ function CreateView({ closeTab, tabPath, reorder, handling }: { closeTab: () => 
     isDirty, addItem, removeItem, updateItem,
     handleCustomerConfirm, handleFinderConfirm, initializeIdentities, initializeHandling,
   } = useSaleOrderForm(tabPath, undefined, reorder?.source.owner ?? handling?.source.owner, reorder ? () => reorder.source.isActiveCurrent() && !reorder.write.blocked && mayCreateReorder() : handling ? () => handling.source.isCurrent() && !handling.write.blocked && mayHandle(PERMISSIONS.INVENTORY_DISPOSAL_VIEW, PERMISSIONS.SALE_ORDER_CREATE) : undefined, !!handling)
-  function importSource(include: boolean) {
+  function importSource(include: boolean, skipInvalidItems = false) {
     const data = reorder?.source.data
-    if (!data?.customer || data.customerError || frozen || imported || data.items.some(i => i.error)) return
-    if (initializeIdentities(data.customer, ordinaryReorderDrafts(data, include))) setImported(true)
+    if (!data?.customer || data.customerError || frozen || imported) return
+    if (!skipInvalidItems && data.items.some(i => i.error)) return
+    const drafts = ordinaryReorderDrafts(data, include, skipInvalidItems)
+    if (!drafts.length) { toast.warning('无可载入的有效商品'); return }
+    if (initializeIdentities(data.customer, drafts)) setImported(true)
     else toast.warning('当前新单已有输入，未覆盖；请保留输入后重新打开独立来源草稿')
   }
   const confirmed = () => { if (reorder?.source.isActiveCurrent()) closeTab() }
@@ -495,7 +499,12 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
               </Button>
             )}
             </div>}
-            <ReturnSourceButton kind="sale" sourceId={order.id} sourceNo={order.orderNo} />
+            <ReturnSourceButton
+              kind="sale"
+              sourceId={order.id}
+              sourceNo={order.orderNo}
+              disabled={order.status === 5}
+            />
             <ReorderSourceButton sourceId={order.id} model="ordinary" disabled={isFetching || isError || isPaused} />
             {can(PERMISSIONS.SALE_ORDER_RELEASE) && (order.status === 2 || order.status === 6) && (
               <Button variant="outline" disabled={isPending} onClick={() => setReleaseDialogOpen(true)}>
@@ -504,7 +513,7 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
             )}
             {/* 打印与订单状态无关（模板只依赖订单基础信息 + 明细），每个状态都可打印，与采购单一致 */}
             <Button variant="outline" onClick={() => setPrintOpen(true)}>打印订单</Button>
-            {(order.status === 4 || Boolean(order.tasks?.some(t => t.status === 7)) || (order.shippedTotalQty ?? 0) > 0) && (
+            {(order.status === 4 || Boolean(order.tasks?.some(t => t.status === 6 || t.status === 7)) || (order.shippedTotalQty ?? 0) > 0) && (
               <Button variant="outline" onClick={() => setPackingListOpen(true)}>发货清单</Button>
             )}
             {can(PERMISSIONS.SALE_ORDER_UPDATE) && canAdjust && (
@@ -545,6 +554,7 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
 
       <KeepAliveSection active={detailTab === 'info'} className="space-y-3"><>
           <SaleOrderInfoCard order={order} />
+          <SaleOrderClosureCard order={order} />
 
           {/* 商品明细 */}
           <SectionCard title="商品明细" compact noPadding>
@@ -631,7 +641,7 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
         <SaleOrderPackingDetails
           order={order}
           onOpenPackingList={
-            order.status === 4 || Boolean(order.tasks?.some(t => t.status === 7)) || (order.shippedTotalQty ?? 0) > 0
+            order.status === 4 || Boolean(order.tasks?.some(t => t.status === 6 || t.status === 7)) || (order.shippedTotalQty ?? 0) > 0
               ? () => setPackingListOpen(true)
               : undefined
           }

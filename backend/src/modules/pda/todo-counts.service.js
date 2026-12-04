@@ -42,6 +42,7 @@ async function getTodoCounts(warehouseId, scopeWarehouseIds = null, user = null)
   const [taskRows] = await pool.query(
     `SELECT
        COALESCE(SUM(CASE WHEN status IN (${WT_STATUS_PICK_POOL.join(',')}) AND cancel_requested_at IS NULL AND adjustment_requested_at IS NULL THEN 1 ELSE 0 END),0) AS picking,
+       COALESCE(SUM(CASE WHEN status = 3 AND cancel_requested_at IS NULL AND adjustment_requested_at IS NULL THEN 1 ELSE 0 END),0) AS sorting,
        COALESCE(SUM(CASE WHEN status = 4 AND cancel_requested_at IS NULL AND adjustment_requested_at IS NULL THEN 1 ELSE 0 END),0) AS checking,
        COALESCE(SUM(CASE WHEN status = 5 AND cancel_requested_at IS NULL AND adjustment_requested_at IS NULL THEN 1 ELSE 0 END),0) AS packing,
        COALESCE(SUM(CASE WHEN status = 6 AND cancel_requested_at IS NULL AND adjustment_requested_at IS NULL THEN 1 ELSE 0 END),0) AS shipping,
@@ -82,6 +83,7 @@ async function getTodoCounts(warehouseId, scopeWarehouseIds = null, user = null)
   const counts = {
     inbound: Number(inboundRows[0].n),
     picking: Number(taskRows[0].picking),
+    sorting: Number(taskRows[0].sorting),
     checking: Number(taskRows[0].checking),
     packing: Number(taskRows[0].packing),
     shipping: Number(taskRows[0].shipping),
@@ -95,6 +97,7 @@ async function getTodoCounts(warehouseId, scopeWarehouseIds = null, user = null)
     const permissions = new Set(user.permissions || [])
     const required = {
       inbound: PERMISSIONS.INBOUND_ORDER_VIEW, picking: PERMISSIONS.WAREHOUSE_TASK_PICK,
+      sorting: PERMISSIONS.WAREHOUSE_TASK_SORT,
       checking: PERMISSIONS.WAREHOUSE_TASK_CHECK, packing: PERMISSIONS.WAREHOUSE_TASK_PACK,
       shipping: PERMISSIONS.WAREHOUSE_TASK_SHIP, saleReturn: PERMISSIONS.RETURN_ORDER_VIEW,
       transfer: PERMISSIONS.TRANSFER_ORDER_VIEW, stockcheck: PERMISSIONS.STOCKCHECK_VIEW,

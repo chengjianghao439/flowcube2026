@@ -4,7 +4,7 @@ import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { RecordIdentity } from '@/components/shared/RecordIdentity'
 import { useState, useRef } from 'react'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import PageHeader from '@/components/shared/PageHeader'
 import DataTable from '@/components/shared/DataTable'
 import ListSummary from '@/components/shared/ListSummary'
@@ -22,9 +22,10 @@ import { downloadExport } from '@/lib/exportDownload'
 import { payloadClient as client } from '@/api/client'
 import { useCustomers, useDeleteCustomer } from '@/hooks/useCustomers'
 import CustomerFormDialog from './components/CustomerFormDialog'
+import { CustomerPerformanceDialog } from './CustomerPerformanceDialog'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import TableActionsMenu, { type TableActionItem } from '@/components/shared/TableActionsMenu'
-import { bindCustomerApi } from '@/api/price-lists'
+import { bindCustomerApi, getPriceListsApi } from '@/api/price-lists'
 import type { Customer } from '@/types/customers'
 import type { TableColumn } from '@/types'
 
@@ -36,6 +37,7 @@ export default function CustomersPage() {
   const canUpdate = can(PERMISSIONS.CUSTOMER_UPDATE)
   const canDelete = can(PERMISSIONS.CUSTOMER_DELETE)
   const canBindPrice = can(PERMISSIONS.PRICE_LIST_UPDATE)
+  const canViewSale = can(PERMISSIONS.SALE_ORDER_VIEW)
   const ledger = usePartyLedger(2)
   const qc = useQueryClient()
   const [keyword, setKeyword] = useState('')
@@ -45,6 +47,13 @@ export default function CustomersPage() {
   const [bindOpen, setBindOpen] = useState(false)
   const [bindCustomer, setBindCustomer] = useState<Customer | null>(null)
   const [selectedPriceLevel, setSelectedPriceLevel] = useState<'A' | 'B' | 'C' | 'D'>('A')
+  const [selectedPriceListId, setSelectedPriceListId] = useState<string>('')
+  const [perfCustomer, setPerfCustomer] = useState<Customer | null>(null)
+  const { data: priceLists } = useQuery({
+    queryKey: ['price-lists-options'],
+    queryFn: () => getPriceListsApi({ skipGlobalError: true }),
+    enabled: bindOpen && canBindPrice,
+  })
   const [importOpen, setImportOpen] = useState(false)
   const [importing, setImporting] = useState(false)
   const [importResult, setImportResult] = useState<{ success: number; errors: string[] } | null>(null)
@@ -74,8 +83,13 @@ export default function CustomersPage() {
   const del = useDeleteCustomer()
   const [confirmTarget, setConfirmTarget] = useState<Customer | null>(null)
   const bindMut = useMutation({
-    mutationFn: () => bindCustomerApi(bindCustomer!.id, selectedPriceLevel, { skipGlobalError: true }),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ['customers'] }); setBindOpen(false); setBindCustomer(null); toast.success('价格等级已绑定') },
+    mutationFn: () => bindCustomerApi(
+      bindCustomer!.id,
+      selectedPriceLevel,
+      selectedPriceListId ? Number(selectedPriceListId) : null,
+      { skipGlobalError: true },
+    ),
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ['customers'] }); setBindOpen(false); setBindCustomer(null); toast.success('客户价格配置已绑定') },
     onError: (e: unknown) => toast.error((e as { response?: { data?: { message?: string } } })?.response?.data?.message ?? '绑定失败'),
   })
 
@@ -83,6 +97,7 @@ export default function CustomersPage() {
     if (!canBindPrice) return
     setBindCustomer(c)
     setSelectedPriceLevel((c.priceLevel ?? 'A') as 'A' | 'B' | 'C' | 'D')
+    setSelectedPriceListId(c.priceListId ? String(c.priceListId) : '')
     setBindOpen(true)
   }
 
@@ -92,7 +107,15 @@ export default function CustomersPage() {
     { key: 'contact', title: '联系人', width: 100, render: v => (v as string) || <span className="text-muted-foreground">—</span> },
     { key: 'phone', title: '电话', width: 130, render: v => (v as string) || <span className="text-muted-foreground">—</span> },
     { key: 'email', title: '邮箱', width: 160, render: v => (v as string) || <span className="text-muted-foreground">—</span> },
-    { key: 'priceLevelName' as keyof Customer, title: '价格等级', width: 120, render: (_, row) => <SoftStatusLabel label={`价格${row.priceLevel ?? 'A'}`} tone="info" /> },
+    {
+      key: 'priceLevelName' as keyof Customer, title: '价格方案', width: 150,
+      render: (_, row) => (
+        <div className="flex flex-wrap items-center gap-1">
+          <SoftStatusLabel label={`价格${row.priceLevel ?? 'A'}`} tone="info" />
+          {row.priceListName && <SoftStatusLabel label={row.priceListName} tone="active" />}
+        </div>
+      ),
+    },
     { key: 'settlementType', title: '结算方式', width: 110, render: (_, row) => (
       <SoftStatusLabel
         label={row.settlementType === SETTLEMENT_TYPE.MONTHLY ? `月结 ${row.paymentTermsDays} 天` : row.settlementTypeName}
@@ -106,6 +129,7 @@ export default function CustomersPage() {
     { key: 'id', title: '操作', width: 120, render:(_, row) => {
       const actions: TableActionItem[] = [
           ...(canUpdate ? [{ label: '编辑', onClick: () => { setEditing(row); setDialogOpen(true) } }] : []),
+          ...(canViewSale ? [{ label: '客户绩效', onClick: () => setPerfCustomer(row) }] : []),
           ...(ledger.canView ? [{ label: '往来明细', onClick: () => ledger.open(row) }] : []),
           ...(canBindPrice ? [{ label: '绑定价格', onClick: () => openBind(row) }] : []),
           ...(canDelete ? [{ label: '删除', onClick: () => setConfirmTarget(row), destructive: true, separatorBefore: true }] : []),
@@ -167,6 +191,7 @@ export default function CustomersPage() {
         {!isError && !isLoading && data && <ListSummary total={total} unit="位" loaded={data.list.length} truncated={Boolean((data as { truncated?: boolean }).truncated)} />}
       </section>
       <CustomerFormDialog open={dialogOpen && (editing ? canUpdate : can(PERMISSIONS.CUSTOMER_CREATE))} onClose={()=>setDialogOpen(false)} customer={editing} />
+      <CustomerPerformanceDialog customer={perfCustomer} onClose={() => setPerfCustomer(null)} />
       <ConfirmDialog
         open={!!confirmTarget && canDelete}
         title="确认删除"
@@ -178,10 +203,10 @@ export default function CustomersPage() {
         onCancel={() => { if (!del.isPending) setConfirmTarget(null) }}
       />
 
-      {/* 绑定价格等级弹窗 */}
+      {/* 绑定价格等级与专属价格表弹窗 */}
       <Dialog open={bindOpen && canBindPrice} onOpenChange={v => { if (!v && !bindMut.isPending) setBindOpen(false) }}>
         <DialogContent className="fc-form-dialog max-w-lg">
-          <DialogHeader description="选择客户默认价格等级，下销售单时会自动带入对应的 A / B / C / D 价格。"><DialogTitle>绑定价格等级</DialogTitle></DialogHeader>
+          <DialogHeader description="可为客户绑定专属价格表（优先匹配）和默认价格等级（A / B / C / D 兜底），下销售单时自动带入对应成交价。"><DialogTitle>绑定价格方案</DialogTitle></DialogHeader>
           <div className="fc-form-dialog-body space-y-4 py-2">
             <RecordIdentity title={bindCustomer?.name} code={bindCustomer?.code} />
 
@@ -194,6 +219,21 @@ export default function CustomersPage() {
                 <SelectContent>
                   {PRICE_LEVELS.map(level => (
                     <SelectItem key={level} value={level}>价格{level}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="space-y-1.5">
+              <Label htmlFor="customer-price-list">专属价格表（可选）</Label>
+              <Select disabled={bindMut.isPending} value={selectedPriceListId || '__none__'} onValueChange={v => setSelectedPriceListId(v === '__none__' ? '' : v)}>
+                <SelectTrigger id="customer-price-list" aria-label="客户专属价格表" className="h-9 w-full">
+                  <SelectValue placeholder="不绑定专属价格表（仅用价格等级）" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="__none__">不绑定专属价格表</SelectItem>
+                  {(priceLists || []).filter(pl => pl.isActive).map(pl => (
+                    <SelectItem key={pl.id} value={String(pl.id)}>{pl.name}</SelectItem>
                   ))}
                 </SelectContent>
               </Select>

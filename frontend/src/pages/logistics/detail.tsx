@@ -48,7 +48,11 @@ export default function LogisticsDetailPage() {
   const [shipmentTarget, setShipmentTarget] = useState<LogisticsWaybill | null>(null)
   const [trackTarget, setTrackTarget] = useState<LogisticsWaybill | null>(null)
   const [trackingInput, setTrackingInput] = useState('')
+  const [extVoidOpen, setExtVoidOpen] = useState(false)
+  const [extVoidConfirmed, setExtVoidConfirmed] = useState(false)
+  const [extVoidReason, setExtVoidReason] = useState('')
   const trackingInputId = `${useId()}-tracking-number`
+  const extVoidReasonId = `${useId()}-ext-void-reason`
 
   const query = useQuery({
     queryKey: ['waybill', waybillId],
@@ -102,12 +106,25 @@ export default function LogisticsDetailPage() {
     onSuccess: () => { toast.success('运单本地记录已作废'); invalidate() },
     onError: (e: unknown) => toast.error(e instanceof Error && e.message ? e.message : '操作失败'),
   })
+  const extVoidMut = useMutation({
+    mutationFn: () => {
+      if (!canOperate || !canManage || !canExternalCancelVoid || !wb || wb.id !== waybillId) throw new Error('请先重新读取原运单')
+      return voidWaybillApi(wb.id, extVoidReason.trim(), { skipGlobalError: true }, { confirmExternalCancel: true })
+    },
+    onSuccess: () => {
+      toast.success('已确认外部取消并作废原运单，现可改箱后重新打包下单')
+      setExtVoidOpen(false); setExtVoidConfirmed(false); setExtVoidReason('')
+      invalidate()
+    },
+    onError: (e: unknown) => toast.error(e instanceof Error && e.message ? e.message : '操作失败'),
+  })
 
   const direct = wb && ['sf', 'deppon'].includes(wb.platformCode || '')
   const canEditShipment = canOperate && direct && !wb.submittedToPlatform && [1, 4].includes(wb.status) && wb.shipment
   const canRecord = canOperate && wb && !direct && (wb.status === 1 || wb.status === 4)
   const canRetry = canOperate && wb && [4, 6].includes(wb.status) && wb.platformCode
   const canVoid = canOperate && wb && ![2, 5].includes(wb.status) && !(direct && (wb.submittedToPlatform || [3, 6].includes(wb.status)))
+  const canExternalCancelVoid = canOperate && wb && direct && ![2, 5].includes(wb.status) && (wb.submittedToPlatform || [3, 6].includes(wb.status))
   const saleOrderId = wb?.saleOrderId
   const safeSaleId = typeof saleOrderId === 'number' && Number.isSafeInteger(saleOrderId) && saleOrderId > 0
   const nextStep = !knownStatus ? '状态暂无法确认，请重新读取原运单后核对。'
@@ -133,6 +150,13 @@ export default function LogisticsDetailPage() {
                 title: '作废运单本地记录', description: `确认作废运单 ${wb?.waybillNo} 的本地记录？此操作不代表快递官方订单已取消。`, variant: 'destructive', confirmText: '确认作废',
                 onConfirm: () => voidMut.mutate(wb!.id),
               })}>{voidMut.isPending ? '作废中…' : '作废'}</Button>
+            </div>
+          )}
+          {canExternalCancelVoid && (
+            <div role="group" aria-label="外部取消作废操作" className="flex items-center gap-2 border-r border-border pr-2 last:border-r-0 last:pr-0">
+              <Button variant="outline" className="text-destructive-ink border-destructive/30 hover:bg-destructive/5" onClick={() => { setExtVoidConfirmed(false); setExtVoidReason(''); setExtVoidOpen(true) }}>
+                确认已外部取消并作废
+              </Button>
             </div>
           )}
           {canEditShipment && <Button variant={canRetry ? 'outline' : 'default'} onClick={() => setShipmentTarget(wb!)}>补充寄件资料</Button>}
@@ -163,8 +187,8 @@ export default function LogisticsDetailPage() {
           </OrderFacts>
           {canOperate && can(PERMISSIONS.PRINT_JOB_VIEW) && (
             <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-border pt-3">
-              <Button size="sm" variant="outline" onClick={() => openPath('/settings/barcode-print-query', '?category=logistics')}>查看物流标签记录</Button>
-              <p className="text-xs text-muted-foreground">进入物流类别查询，需按记录核对；此入口不定位本运单的原打印任务。</p>
+              <Button size="sm" variant="outline" onClick={() => openPath('/settings/barcode-print-query', `?category=logistics&keyword=${encodeURIComponent(wb?.trackingNo || wb?.waybillNo || '')}`)}>查看物流标签记录</Button>
+              <p className="text-xs text-muted-foreground">按当前运单号或快递单号定位物流打印记录，便于直接核对与补打。</p>
             </div>
           )}
           <div className="mt-4 border-t border-border pt-4">
@@ -185,6 +209,48 @@ export default function LogisticsDetailPage() {
       </OrderDetailSections>
 
       {shipmentTarget && <DirectShipmentDialog waybill={shipmentTarget} submitDisabled={!canManage || !canEditShipment || shipmentTarget.id !== waybillId} onClose={() => setShipmentTarget(null)} onSaved={invalidate} />}
+      <Dialog open={extVoidOpen} onOpenChange={v => { if (!v && !extVoidMut.isPending) setExtVoidOpen(false) }}>
+        <DialogContent className="fc-form-dialog max-w-lg">
+          <DialogHeader description="仅在您已在顺丰/德邦官方平台手工取消该快递单后使用；作废本地记录并释放分批锁后，该任务才可拆改箱子并重新打包下单。">
+            <DialogTitle>确认已外部取消并作废直连运单</DialogTitle>
+          </DialogHeader>
+          <div className="fc-form-dialog-body space-y-4 py-3">
+            <p className="text-sm text-muted-foreground">
+              运单 <span className="font-mono font-semibold text-foreground">{wb?.waybillNo}</span>
+              {wb?.trackingNo ? <> · 主单号 <span className="font-mono font-semibold text-foreground">{wb.trackingNo}</span></> : null}
+            </p>
+            <label className="flex items-start gap-2 text-sm">
+              <input
+                type="checkbox"
+                className="mt-0.5 accent-primary"
+                checked={extVoidConfirmed}
+                onChange={e => setExtVoidConfirmed(e.target.checked)}
+              />
+              <span>我已确认在快递官方后台取消了该快递订单（本操作不会自动向快递平台发起取消请求）</span>
+            </label>
+            <div className="space-y-1.5">
+              <Label htmlFor={extVoidReasonId}>作废原因 *</Label>
+              <Input
+                id={extVoidReasonId}
+                placeholder="例如：改单拆箱，已在顺丰月结后台取消原单"
+                value={extVoidReason}
+                onChange={e => setExtVoidReason(e.target.value)}
+              />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" disabled={extVoidMut.isPending} onClick={() => setExtVoidOpen(false)}>取消</Button>
+            <Button
+              variant="destructive"
+              loading={extVoidMut.isPending}
+              disabled={!extVoidConfirmed || extVoidReason.trim().length < 2 || extVoidMut.isPending}
+              onClick={() => extVoidMut.mutate()}
+            >
+              确认作废并解除打包锁
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <Dialog open={!!trackTarget} onOpenChange={v => { if (!v && !trackMut.isPending) { setTrackTarget(null); setTrackingInput('') } }}>
         <DialogContent className="fc-form-dialog max-w-lg">
           <DialogHeader description={<>{<>保留原运单草稿，核实最新状态后保存。</>} {<>运单 {trackTarget?.waybillNo}｜{trackTarget?.carrierName ?? '未指定承运商'}</>}</>}><DialogTitle>录入快递单号</DialogTitle></DialogHeader>

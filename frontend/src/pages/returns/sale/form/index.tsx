@@ -279,11 +279,16 @@ function FormView({ tabPath, tabKey }: { tabPath: string; tabKey: string }) {
       if (!source || !Number.isSafeInteger(source.id) || source.id <= 0 || source.orderNo !== trimmed || (expected && (source.id !== expected.id || source.orderNo !== expected.orderNo))) throw new Error('来源身份不符，原单号和草稿已保留，请重新核对')
       setBoundSource(source)
       setCustomer({ id: source.customerId, code: '', name: source.customerName })
-      setWarehouseId(String(source.warehouseId)); setWarehouseName(source.warehouseName)
+      const candidateList = source.candidateWarehouses ?? []
+      const defaultWhId = candidateList.find(w =>
+        source.items.some(it => it.remainingQty > 0 && (it.warehouseId ?? source.warehouseId) === w.warehouseId),
+      )?.warehouseId ?? source.warehouseId
+      const defaultWhName = candidateList.find(w => w.warehouseId === defaultWhId)?.warehouseName ?? source.warehouseName
+      setWarehouseId(String(defaultWhId)); setWarehouseName(defaultWhName)
       setEntryErrors({})
       setChoiceError(null)
       const nextItems: DraftItem[] = (source.commercialModel === 'kit-v1' ? [] : source.items)
-        .filter(item => item.remainingQty > 0)
+        .filter(item => item.remainingQty > 0 && (candidateList.length <= 1 || (item.warehouseId ?? source.warehouseId) === defaultWhId))
         .map((item, index) => ({
           _key: index + 1,
           sourceItemId: item.sourceItemId,
@@ -449,16 +454,57 @@ function FormView({ tabPath, tabKey }: { tabPath: string; tabKey: string }) {
           </div>
           <div data-entry-field="warehouse" className="space-y-1.5">
             <Label htmlFor={`${errorPrefix}-field-warehouse`}>退货仓库 *</Label>
-            <WarehouseSelect
-              id={`${errorPrefix}-field-warehouse`}
-              value={warehouseId ? +warehouseId : null}
-              onChange={(id, name) => { setWarehouseId(id ? String(id) : ''); setWarehouseName(name); setEntryError('warehouse') }}
-              placeholder="选择仓库"
-              disabled={!!boundSource}
-              aria-invalid={!!entryErrors.warehouse}
-              aria-describedby={errorId('warehouse')}
-              className={cn(entryErrors.warehouse && 'border-destructive/60 bg-destructive/5')}
-            />
+            {boundSource && !isKit && (boundSource.candidateWarehouses?.length ?? 0) > 1 ? (
+              <select
+                id={`${errorPrefix}-field-warehouse`}
+                value={warehouseId}
+                onChange={(e) => {
+                  const nextWhId = Number(e.target.value)
+                  const wh = boundSource.candidateWarehouses?.find(w => w.warehouseId === nextWhId)
+                  setWarehouseId(String(nextWhId))
+                  setWarehouseName(wh?.warehouseName ?? '')
+                  setEntryError('warehouse')
+                  const filtered: DraftItem[] = boundSource.items
+                    .filter(item => item.remainingQty > 0 && (item.warehouseId ?? boundSource.warehouseId) === nextWhId)
+                    .map((item, idx) => ({
+                      _key: idx + 1,
+                      sourceItemId: item.sourceItemId,
+                      productId: item.productId,
+                      productCode: item.productCode,
+                      productName: item.productName,
+                      articleNumber: item.articleNumber ?? null,
+                      spec: item.spec ?? null,
+                      color: item.color ?? null,
+                      unit: item.unit,
+                      quantity: item.remainingQty,
+                      unitPrice: item.unitPrice,
+                      originalQty: item.quantity,
+                      returnedQty: item.returnedQty,
+                      remainingQty: item.remainingQty,
+                    }))
+                  setCounter(filtered.length + 1)
+                  setItems(filtered)
+                }}
+                aria-invalid={!!entryErrors.warehouse}
+                aria-describedby={errorId('warehouse')}
+                className={cn('h-9 w-full rounded-md border border-input bg-background px-3 text-sm', entryErrors.warehouse && 'border-destructive/60 bg-destructive/5')}
+              >
+                {(boundSource.candidateWarehouses ?? []).map(w => (
+                  <option key={w.warehouseId} value={String(w.warehouseId)}>{w.warehouseName}</option>
+                ))}
+              </select>
+            ) : (
+              <WarehouseSelect
+                id={`${errorPrefix}-field-warehouse`}
+                value={warehouseId ? +warehouseId : null}
+                onChange={(id, name) => { setWarehouseId(id ? String(id) : ''); setWarehouseName(name); setEntryError('warehouse') }}
+                placeholder="选择仓库"
+                disabled={!!boundSource}
+                aria-invalid={!!entryErrors.warehouse}
+                aria-describedby={errorId('warehouse')}
+                className={cn(entryErrors.warehouse && 'border-destructive/60 bg-destructive/5')}
+              />
+            )}
             <OrderFieldError id={errorId('warehouse')}>{entryErrors.warehouse}</OrderFieldError>
           </div>
           <div data-entry-field="source" className="space-y-1.5">
@@ -770,13 +816,16 @@ function ReverseTaskCard({ reverse }: { reverse: SaleReturnReverseTask }) {
 }
 
 function DetailView({ returnId }: { returnId: number; closeTab: () => void; tabPath: string }) {
+  const navigate = useNavigate()
   const { can } = usePermission()
   const canConfirm = can(P.RETURN_ORDER_CONFIRM)
   const canCancel = can(P.RETURN_ORDER_CANCEL)
+  const canRefundCreate = can(P.REFUND_ORDER_CREATE) || can(P.REFUND_ORDER_VIEW)
   const active = useSectionActive()
   const qc = useQueryClient()
   const [detailOwner] = useState(captureKitReadOwner)
   const facts = useSourceReturnFacts(returnId, detailOwner)
+  const [refundGuidance, setRefundGuidance] = useState<{ saleOrderNo: string; suggestedRefundAmount?: number; message: string } | null>(null)
   const detailQuery = useQuery({
     queryKey: ['return-sale-detail', returnId, detailOwner.baseURL, detailOwner.userId, detailOwner.sessionGeneration],
     queryFn: async () => { assertKitReadOwner(detailOwner); const data = await getSaleReturnDetailApi(returnId, commercialReadConfig(detailOwner)); assertKitReadOwner(detailOwner); if (data.id !== returnId) throw new Error('原退货单身份不符'); return data },
@@ -798,6 +847,7 @@ function DetailView({ returnId }: { returnId: number; closeTab: () => void; tabP
     if (!canConfirm) return
     try {
       setPending(true)
+      setRefundGuidance(null)
       if (isKit) {
         const answer = await facts.perform('confirm')
         if (!answer) return
@@ -806,7 +856,16 @@ function DetailView({ returnId }: { returnId: number; closeTab: () => void; tabP
       await qc.invalidateQueries({ queryKey: ['return-sale-detail', returnId] })
       await qc.invalidateQueries({ queryKey: ['returns'] })
       toast.success('已确认，已派发到 PDA')
-    } catch { /* 业务失败由原全局反馈显示，保留单据。 */ } finally { setPending(false); setConfirmOpen(false) }
+    } catch (e: unknown) {
+      const resp = (e as { response?: { data?: { code?: string; message?: string; data?: { saleOrderNo?: string; suggestedRefundAmount?: number } } } })?.response?.data
+      if (resp?.code === 'SALE_RETURN_REFUND_REQUIRED') {
+        setRefundGuidance({
+          saleOrderNo: resp.data?.saleOrderNo || ret?.saleOrderNo || '',
+          suggestedRefundAmount: resp.data?.suggestedRefundAmount,
+          message: resp.message || '该销售单已收款超过退货后应收，请先办理客户退款后再确认退货。',
+        })
+      }
+    } finally { setPending(false); setConfirmOpen(false) }
   }
   async function handleCancel() {
     if (!canCancel) return
@@ -865,6 +924,28 @@ function DetailView({ returnId }: { returnId: number; closeTab: () => void; tabP
       />
 
       {facts.error && <p role="alert" className="rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive-ink">{facts.error}</p>}
+      {refundGuidance && (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-warning/40 bg-warning/10 p-3 text-sm text-warning-ink">
+          <span className="min-w-0 flex-1">{refundGuidance.message}</span>
+          {canRefundCreate && refundGuidance.saleOrderNo && (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                const params = new URLSearchParams({ saleOrderNo: refundGuidance.saleOrderNo, openCreate: '1' })
+                if (refundGuidance.suggestedRefundAmount != null && refundGuidance.suggestedRefundAmount > 0) {
+                  params.set('amount', String(refundGuidance.suggestedRefundAmount))
+                }
+                const targetPath = `/refunds?${params.toString()}`
+                useWorkspaceStore.getState().addTab({ key: '/refunds', title: '退货退款单', path: targetPath })
+                navigate(targetPath)
+              }}
+            >
+              去办理客户退款
+            </Button>
+          )}
+        </div>
+      )}
       {facts.record && <div role="status" className="rounded-md border border-warning/30 bg-warning/5 p-3 space-y-2 text-sm"><p>原{facts.record.action === 'confirm' ? '确认' : '取消'}结果待核对。该操作没有可查询的原请求结果，刷新不会重新提交。</p><div className="flex flex-wrap gap-2"><Button disabled={facts.busy} onClick={() => void facts.queryFacts()}>查询当前单据</Button>{facts.fact && <Button variant="outline" disabled={!facts.fact.satisfied || facts.busy} onClick={() => void facts.acknowledge(async () => {
         const result = await detailQuery.refetch()
         // React Query can resolve refetch with an error and retain stale data.
@@ -880,7 +961,11 @@ function DetailView({ returnId }: { returnId: number; closeTab: () => void; tabP
         <OrderFacts>
           <OrderFact label="客户">{ret.customerName}</OrderFact>
           <OrderFact label="仓库">{ret.warehouseName}</OrderFact>
-          <OrderFact label="关联销售单">{ret.saleOrderNo || '—'}</OrderFact>
+          <OrderFact label="关联销售单">
+            {ret.saleOrderId && ret.saleOrderNo ? (
+              <ReturnToSourceOrder kind="sale" sourceId={ret.saleOrderId} sourceNo={ret.saleOrderNo} showNumber />
+            ) : (ret.saleOrderNo || '—')}
+          </OrderFact>
           <OrderFact label="经办人">{ret.operatorName}</OrderFact>
           <OrderFact label="创建时间"><span className="tabular-nums">{formatDisplayDateTime(ret.createdAt)}</span></OrderFact>
           {ret.remark && <OrderFact label="备注" className="sm:col-span-2">{ret.remark}</OrderFact>}
@@ -915,6 +1000,39 @@ function DetailView({ returnId }: { returnId: number; closeTab: () => void; tabP
           {isKit && <p className="w-full text-xs text-muted-foreground">{ret.status === 3 ? '本单已完成，金额为系统按实际合格入仓结果确定的净冲减，金额以分计；来源累计金额不是本单金额。' : '保存后为预计最多冲减；已确认、待收货或质检未完成均不代表已退款，合格入仓完成后由系统确定。'} 原分摊毛预算、实际净冲减与会计凭证金额按各自业务依据核定；净冲减为零仍可能有退库成本。资金退款需走原退款出款流程。</p>}
         </div>
       </SectionCard>
+
+      {!!ret.refundOrders?.length && (
+        <SectionCard title={`关联客户退款单（${ret.refundOrders.length}）`} compact contentClassName="p-3">
+          <div className="space-y-2 text-sm">
+            {ret.refundOrders.map(rf => (
+              <div key={rf.id} className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/20 px-3 py-2 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-mono font-medium">{rf.refundNo}</span>
+                  <SoftStatusLabel label={rf.statusName} tone={rf.status === 3 ? 'success' : rf.status === 4 ? 'danger' : rf.status === 2 ? 'active' : 'draft'} />
+                  {rf.accountName && <span className="text-muted-foreground">账户：{rf.accountName}</span>}
+                </div>
+                <div className="flex items-center gap-3">
+                  <span className="font-semibold tabular-nums">{money(rf.amount)}</span>
+                  {canRefundCreate && ret.saleOrderNo && (
+                    <Button
+                      size="sm"
+                      variant="link"
+                      className="h-auto p-0 text-xs"
+                      onClick={() => {
+                        const targetPath = `/refunds?saleOrderNo=${encodeURIComponent(ret.saleOrderNo!)}`
+                        useWorkspaceStore.getState().addTab({ key: '/refunds', title: '退货退款单', path: targetPath })
+                        navigate(targetPath)
+                      }}
+                    >
+                      查看退款单
+                    </Button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </SectionCard>
+      )}
 
       </OrderDetailSections>
 

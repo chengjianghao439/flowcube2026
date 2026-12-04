@@ -9,7 +9,7 @@ export const getWaybillTrackApi  = (id: number)                          => clie
 export const updateWaybillShipmentApi = (id: number, data: UpdateShipmentParams, config?: Parameters<typeof client.put>[2]) => client.put<LogisticsWaybill>(`/logistics/${id}/shipment`, data, config)
 export const setWaybillTrackingApi = (id: number, trackingNo: string, config?: Parameters<typeof client.put>[2]) => client.put<LogisticsWaybill>(`/logistics/${id}/tracking`, { trackingNo }, config)
 export const retryWaybillApi     = (id: number, config?: Parameters<typeof client.post>[2]) => client.post<LogisticsWaybill>(`/logistics/${id}/retry`, {}, config)
-export const voidWaybillApi      = (id: number, reason?: string, config?: Parameters<typeof client.post>[2]) => client.post<LogisticsWaybill>(`/logistics/${id}/void`, { reason }, config)
+export const voidWaybillApi      = (id: number, reason?: string, config?: Parameters<typeof client.post>[2], options?: { confirmExternalCancel?: boolean }) => client.post<LogisticsWaybill>(`/logistics/${id}/void`, { reason, ...(options?.confirmExternalCancel ? { confirmExternalCancel: true } : {}) }, config)
 
 // ─── 运费对账 ─────────────────────────────────────────────────────────────────
 export const getFreightBillsApi   = (params: object)                     => client.get<PaginatedData<FreightBill>>('/logistics/freight/bills', { params, skipGlobalError: true })
