@@ -42,6 +42,7 @@ description: >-
 按顺序执行。用户明确要求发版后，可沿用本次任务已确认的范围，自行选择常规 patch 版本并整理更新内容，先向用户说明再执行；不要逐步重复索要同一授权。重大兼容性变化、范围不明或用户未授权的生产操作仍需澄清。仅咨询发版流程不构成发布授权。
 
 ### 0. 前置检查
+- **业务时段发版提醒**：正式发版含迁移或可能触发失败停写，优先避开工作日白天业务高峰（09:00–18:00）；若确需在白天执行，启动 `npm run release:prod` 前须先向用户明示可能存在短暂维护/停写窗口并确认。
 - 生产页面门禁须配置主账号 `SMOKE_USERNAME` / `SMOKE_PASSWORD` 与受限账号 `SMOKE_LIMITED_USERNAME` / `SMOKE_LIMITED_PASSWORD` 四项 Secrets。受限账号按用户 2026-09-09 授权长期保留、发布后不删除，使用随机口令及仅仪表盘/收货查看权限；不恢复源码固定测试口令，不自动恢复其他已删除账号，不跳过权限门禁。
 - 确认在项目根目录、当前在 `main`、工作区干净、本地 main 与 `origin/main` 一致。
   ```bash
@@ -112,7 +113,7 @@ git commit -m "release: 发布 v<version> — <一句话主题>"
 ```bash
 npm run release:prod
 ```
-入口核实本地 HEAD 与 GitHub main 相等并预检 CI SSH 可信主机键；**默认走纯云端直传模式**（不校验本机代理、不依赖 `flowcube-prod` SSH 别名、不启动 `local-release-relay.py`）。通过后显式触发网页和 PDA，由 GitHub Actions 通过服务器 HTTPS 直拉或 WireGuard 分片 SCP 完成全部产物交付（v0.15.1 已实测纯云端 22 分 51 秒一次全绿通过），再等待同 SHA 的 Tests、Security、Browser、PDA 和桌面验证构建，自动打 tag、等待桌面正式发布并核对线上三端 12/12。触发结果不明时保留原运行，不自动重发。代码修复本身不构成推送/发版授权。
+入口核实本地 HEAD 与 GitHub main 相等并预检 CI SSH 可信主机键；**默认走纯云端直传模式**（不校验本机代理、不依赖 `flowcube-prod` SSH 别名、不启动 `local-release-relay.py`）。通过后显式触发网页和 PDA，由 GitHub Actions 通过服务器 HTTPS 直拉（15 秒低速熔断）或 WireGuard 分片 SCP 完成全部产物交付，再等待同 SHA 的 Tests、Security、Browser、PDA 和桌面验证构建，自动打 tag、等待桌面正式发布并核对线上三端 12/12。触发结果不明时保留原运行，不自动重发。若本机中途断网或休眠中断，可通过 `npm run release:prod -- --resume --browser-run-id=<网页ID> --pda-run-id=<PDA ID>` 断点续跑（不重复触发工作流，且远端同 SHA tag 幂等跳过重推）。发版验收后可运行 `bash scripts/prod-disk-audit.sh` 单连接只读盘点镜像与磁盘基线。代码修复本身不构成推送/发版授权。
 
 **应急本地中转（按需启用）**：仅当跨境直传及 WireGuard 分片 SCP 连续故障时，才显式以 `FLOWCUBE_USE_LOCAL_RELAY=1 npm run release:prod` 启用本机代理中转（需提供 `HTTPS_PROXY`/`FLOWCUBE_RELAY_PROXY` 与 `flowcube-prod` 别名，中转期间保持本机在线并由入口自动收尾）。中转下载 GitHub 原 artifact ZIP；大分段连续失败后仅把该分段缩为 256 KiB 子区间，保留其他已成功分段，最后检查归档摘要与唯一文件，SSH 交付后由服务器再次核对 runner 的原包大小/SHA-256。保留完整门禁和停写收尾窗口，不设固定 15 分钟目标。
 

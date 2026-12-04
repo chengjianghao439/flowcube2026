@@ -944,3 +944,75 @@ test('wg-ws-relay 端到端通过 TLS + X25519 预认证转发 WireGuard 报文�
   assert.equal(dataResp[1311], dataPkt[1311] ^ 0xff)
   assert.deepEqual(dataResp.subarray(0, 1311), dataPkt.subarray(0, 1311))
 })
+
+test('deploy-browser 并行构镜像与等待 CI，且严格在等待全绿之后才建立 SSH 并部署生产', () => {
+  const wf = workflow('deploy-browser.yml')
+  const verify = steps => {
+    const names = steps.map(s => s.name)
+    const idxBuild = names.indexOf('Build application images on GitHub runner')
+    const idxStage = names.indexOf('Stage image archive for HTTPS transfer')
+    const idxWait = names.indexOf('Wait for Tests and Security Scan on this commit')
+    const idxSsh = names.indexOf('Connect SSH over WireGuard')
+    const idxDeploy = names.indexOf('Deploy backend and frontend on server')
+    assert.ok(idxBuild >= 0 && idxStage > idxBuild, '镜像构建与暂存步骤必须存在且有序')
+    assert.ok(idxWait > idxStage, '镜像构建应先于等待 CI 启动，以便与 push 触发的 Tests 并行')
+    assert.ok(idxWait < idxSsh && idxSsh < idxDeploy, 'Tests 与 Security Scan 必须严格早于 SSH 连接与生产部署')
+  }
+  verify(wf.jobs.deploy.steps)
+  // 反向验证：若把等待 CI 挪到 SSH 连接之后，守卫必须失败
+  const broken = structuredClone(wf.jobs.deploy.steps)
+  const waitIdx = broken.findIndex(s => s.name === 'Wait for Tests and Security Scan on this commit')
+  const [waitStep] = broken.splice(waitIdx, 1)
+  const sshIdx = broken.findIndex(s => s.name === 'Connect SSH over WireGuard')
+  broken.splice(sshIdx + 1, 0, waitStep)
+  assert.throws(() => verify(broken), assert.AssertionError)
+})
+
+test('release-prod.sh --resume 跳过重复触发，直接复用有效运行编号进入收尾，无效参数拒绝', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flowcube-release-resume-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const bin = path.join(dir, 'bin'), log = path.join(dir, 'commands')
+  fs.mkdirSync(bin)
+  fs.mkdirSync(path.join(dir, 'scripts'))
+  fs.copyFileSync(path.join(root, 'scripts/release-prod.sh'), path.join(dir, 'scripts/release-prod.sh'))
+  fs.writeFileSync(path.join(dir, 'scripts/check-release-ssh-trust.sh'), 'echo ssh-preflight >> "$RELEASE_TEST_LOG"\n')
+  const stub = (name, body) => fs.writeFileSync(path.join(bin, name), '#!/bin/sh\n' + body, { mode: 0o755 })
+  stub('git', 'case "$1 $2" in "rev-parse --abbrev-ref") echo main;; "rev-parse HEAD") echo "$FIXTURE_SHA";; "status --porcelain") :;; *) exit 3;; esac\n')
+  stub('node', 'case "$1" in -p) echo 1.2.3;; scripts/complete-release.js) echo "complete $BROWSER_RELEASE_RUN_ID $PDA_RELEASE_RUN_ID" >> "$RELEASE_TEST_LOG";; *) echo fixture;; esac\n')
+  stub('gh', 'case "$1 $2" in "repo view") echo fixture/repo;; "api repos/fixture/repo/git/ref/heads/main") echo "$FIXTURE_SHA";; api" "*) echo "UNEXPECTED_DISPATCH $*" >> "$RELEASE_TEST_LOG"; exit 9;; *) exit 4;; esac\n')
+  stub('caffeinate', 'exit 0\n')
+  const run = args => {
+    fs.writeFileSync(log, '')
+    return spawnSync('bash', ['scripts/release-prod.sh', ...args], {
+      cwd: dir, timeout: 5000, encoding: 'utf8',
+      env: { PATH: bin + ':' + process.env.PATH, GITHUB_TOKEN: 'fixture-token', FIXTURE_SHA: sha, RELEASE_TEST_LOG: log },
+    })
+  }
+  const ok = run(['--resume', '--browser-run-id=501', '--pda-run-id=502'])
+  assert.equal(ok.status, 0, ok.stdout + ok.stderr)
+  const commands = fs.readFileSync(log, 'utf8').trim().split('\n')
+  assert.deepEqual(commands, ['ssh-preflight', 'complete 501 502'])
+  for (const badArgs of [['--resume'], ['--resume', '--browser-run-id=501', '--pda-run-id=501'], ['--resume', '--browser-run-id=abc', '--pda-run-id=502']]) {
+    const bad = run(badArgs)
+    assert.equal(bad.status, 1, bad.stdout + bad.stderr)
+    assert.doesNotMatch(fs.readFileSync(log, 'utf8'), /UNEXPECTED_DISPATCH|complete /)
+  }
+})
+
+test('断点续跑时远端同名 tag 指向同一提交则幂等跳过推送，指向不同提交则拒绝', () => {
+  const { publishTagForCommit } = require('../scripts/complete-release')
+  const calls = []
+  const makeRunner = remoteTagOutput => (cmd, args) => {
+    calls.push([cmd, args])
+    if (cmd === 'git' && args[0] === 'rev-parse') return sha
+    if (cmd === 'git' && args[0] === 'show') return JSON.stringify({ version: '1.2.3' })
+    if (cmd === 'git' && args[0] === 'ls-remote') return remoteTagOutput
+    return ''
+  }
+  publishTagForCommit({ sha, tag: 'v1.2.3', runner: makeRunner(`${sha}\trefs/tags/v1.2.3\n`), log: () => {} })
+  assert.equal(calls.some(([cmd]) => cmd === 'bash'), false, '同 SHA 远端 tag 已存在时不应重复推送')
+  assert.throws(
+    () => publishTagForCommit({ sha, tag: 'v1.2.3', runner: makeRunner(`${'b'.repeat(40)}\trefs/tags/v1.2.3\n`), log: () => {} }),
+    /不同提交/,
+  )
+})

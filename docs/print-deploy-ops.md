@@ -24,6 +24,12 @@
 
 ## 现行业务与发布约束
 
+- **发版可靠性加固（2026-12-04，v0.15.4 27 分钟停服事故后）**：
+  - **门禁权限契约前移**：新增 `tests/smoke-pages-permission-contract.test.js`（纳入 `test:audit-tooling` 与 `test.yml`），在 PR 阶段静态核对 `scripts/smoke-pages.node.js` 的 ERP/PDA 路径注册及受限账号 `LIMITED_SMOKE_PERMISSIONS` 与 `frontend/src/router/routeDefinitions.ts` 权限声明，防止因测试脚本权限对照漂移拖到生产迁移后触发停写。
+  - **传输低速熔断与并行构镜像**：`scripts/receive-deploy-artifact.py` 的 `curl` 增加 `--speed-limit 262144 --speed-time 15` 低速熔断（连续 15 秒低于 256 KB/s 立即回退 WireGuard SCP，不再死等 150 秒）；`scripts/transfer-release-asset.sh` 对 `>= 50 MiB` 大安装包回退升级为 4 流分片并行 SCP 并继续校验字节数与 SHA-256；`.github/workflows/deploy-browser.yml` 在等待 `Tests` / `Security Scan` 之前并行完成镜像构建与 SBOM 归档，但仍严格在全量检查绿灯后才建立 SSH 并部署生产。
+  - **断点续跑与只读盘点**：`scripts/release-prod.sh` 支持 `--resume --browser-run-id=<id> --pda-run-id=<id>` 复用已触发运行继续等待/推 tag/验收，`scripts/complete-release.js` 在远端同名 tag 已指向同一提交时幂等跳过重推；新增只读脚本 `scripts/prod-disk-audit.sh` 单连接盘点容器、磁盘、IO 与无引用镜像。
+  - **Caddy 503 维护页兜底**：`docker/Caddyfile` 模板新增 `handle_errors` 拦截上游 `502`/`503`——对 `/api/*` 返回 HTTP `503` + JSON `SERVICE_MAINTENANCE`，对网页请求返回 HTTP `503` 中文维护页（不返回 200 且不复用正常标题，兼容 `monitor.sh` 与 `server-update.sh` 探针）。
+
 - **免费桌面更新清单 Ed25519 离线签名、CI 提速与 3.5 GiB 低 IO 运维加固（2026-12-03）**：
   - 桌面端更新链路新增零成本 Ed25519 离线清单签名能力（`desktop/lib/manifestSignature.js`、`desktop/lib/updateCheck.js`、`backend/src/modules/app-update/app-update.service.js`、`scripts/release-desktop.js`、`scripts/publish-desktop-workflow.sh`、`scripts/keygen-desktop-manifest.js`）。清单规范化载荷绑定 `version / sha256 / filename`；`publish-desktop-workflow.sh` 在 GitHub Actions 发布 runner 内存完成加签并仅通过 `--signature=<base64> --signature-alg=ed25519` 传给 `release-desktop.js`（私钥绝不经 SSH 传入生产机），且启用公钥验签后若缺少私钥或密钥对不匹配会在接触服务器前直接熔断，防止发出未签名清单锁死自动更新。运行 `node scripts/keygen-desktop-manifest.js` 可在本机 `~/.config/flowcube/` 免费生成 `0600` 私钥与公钥，配置 GitHub Environment Secret `RELEASE_MANIFEST_ED25519_PRIVATE_KEY`（环境 `flowcube-release-desktop`）与 Variable `FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY` 即可一键开启强制验签。
   - 桌面端正式安装包（`app.isPackaged=true`）强制 `printClientIdentity` 仅通过 `https:` 存取工作站凭据；`flowcube:show-message-box` 收口 `type` 白名单、按钮数量（≤6）与下标钳制。

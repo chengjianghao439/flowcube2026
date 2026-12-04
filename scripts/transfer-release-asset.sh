@@ -9,10 +9,13 @@ base=$(basename "$file")
 sha=$(node -e 'const fs=require("fs"),c=require("crypto"); console.log(c.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' "$file")
 bytes=$(node -e 'console.log(require("fs").statSync(process.argv[1]).size)' "$file")
 helper=""
+parts_dir=""
+local_parts=""
 opts=(-o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=6)
 cleanup() {
+  if [ -n "$local_parts" ]; then rm -rf "$local_parts" >/dev/null 2>&1 || true; fi
   timeout -k 5 30 ssh "${opts[@]}" -p "$port" "$target" \
-    "rm -f '$helper' '$destination.relay.pending' '$destination.relay.partial' '$destination.relay'" >/dev/null 2>&1 || true
+    "rm -f '$helper' '$destination.relay.pending' '$destination.relay.partial' '$destination.relay'; if [ -n '$parts_dir' ]; then rm -rf '$parts_dir'; fi" >/dev/null 2>&1 || true
 }
 make_verified_exe_readable() {
   if [[ "$base" == *.exe ]]; then
@@ -39,7 +42,25 @@ if [ -n "${DEPLOY_ARTIFACT_ID:-}" ] && timeout -k 5 30 scp "${opts[@]}" -P "$por
   fi
 fi
 echo '::warning::安装包 HTTPS/中转不可用，回退 SCP'
-timeout -k 10 1800 scp "${opts[@]}" -P "$port" "$file" "$target:$destination"
+split_threshold="${FLOWCUBE_SCP_SPLIT_THRESHOLD_BYTES:-52428800}"
+[[ "$split_threshold" =~ ^[0-9]+$ ]] || split_threshold=52428800
+split_streams="${FLOWCUBE_SCP_SPLIT_STREAMS:-4}"
+[[ "$split_streams" =~ ^[2-8]$ ]] || split_streams=4
+if [ "$bytes" -ge "$split_threshold" ] && [ "$bytes" -ge "$split_streams" ] && command -v split >/dev/null 2>&1 && command -v xargs >/dev/null 2>&1; then
+  parts_dir=$(timeout -k 5 30 ssh "${opts[@]}" -p "$port" "$target" 'umask 077; mktemp -d /tmp/flowcube-asset-parts.XXXXXXXXXX')
+  [[ "$parts_dir" =~ ^/tmp/flowcube-asset-parts\.[a-zA-Z0-9]{10}$ ]] || { echo '远端分片目录路径无效' >&2; exit 1; }
+  local_parts=$(mktemp -d "${RUNNER_TEMP:-/tmp}/flowcube-asset-parts.XXXXXXXXXX")
+  part_bytes=$(( (bytes + split_streams - 1) / split_streams ))
+  split -b "$part_bytes" -d -a 3 "$file" "$local_parts/part-"
+  echo "==> 安装包回退分片并行上传：${bytes} 字节，并行度 ${split_streams}"
+  (cd "$local_parts" && printf '%s\n' part-*) | timeout -k 20 1800 xargs -P "$split_streams" -I{} \
+    timeout -k 10 1800 scp "${opts[@]}" -o ControlPath="${local_parts}/scp-{}-%C" -P "$port" "$local_parts/{}" "$target:$parts_dir/{}"
+  printf -v merge_command 'cat %q/part-* > %q && rm -rf %q && stat -c%%s %q' "$parts_dir" "$destination" "$parts_dir" "$destination"
+  merged_bytes=$(timeout -k 10 300 ssh "${opts[@]}" -p "$port" "$target" "$merge_command")
+  [ "$merged_bytes" = "$bytes" ] || { echo "::error::安装包合并后字节数不一致（${merged_bytes} ≠ ${bytes}）" >&2; exit 1; }
+else
+  timeout -k 10 1800 scp "${opts[@]}" -P "$port" "$file" "$target:$destination"
+fi
 # SCP 也核对同一 runner 摘要，不仅依赖传输协议成功。
 printf -v verify_command "test \"\$(sha256sum %q | cut -d ' ' -f1)\" = %q" "$destination" "$sha"
 timeout -k 5 120 ssh "${opts[@]}" -p "$port" "$target" "$verify_command"

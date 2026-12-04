@@ -8,6 +8,10 @@ const SMOKE_PASSWORD = String(process.env.SMOKE_PASSWORD || '').trim()
 const SMOKE_LIMITED_USERNAME = String(process.env.SMOKE_LIMITED_USERNAME || '').trim()
 const SMOKE_LIMITED_PASSWORD = String(process.env.SMOKE_LIMITED_PASSWORD || '').trim()
 
+// ── 受限测试账号的最小权限契约（与 tests/smoke-pages-permission-contract.test.js 同源校验）──
+// 若前端路由权限收紧或调整，PR 阶段契约测试会直接失败，不再拖到生产迁移后才拦停。
+const LIMITED_SMOKE_PERMISSIONS = ['inbound.order.view', 'dashboard.view']
+
 // ── 超时参数（可用环境变量覆盖，CI 环境特别慢时可调而不改代码）──
 const PAGE_SMOKE_TIMEOUT_MS = Number(process.env.PAGE_SMOKE_TIMEOUT_MS || 20000) // 页面等待总超时
 const PAGE_SMOKE_INTERVAL_MS = Number(process.env.PAGE_SMOKE_INTERVAL_MS || 500) // 轮询间隔

@@ -57,12 +57,8 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Wait for Tests and Security Scan on this commit
-        timeout-minutes: 30
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: node scripts/wait-release-checks.js
-
+      # 构建镜像不接触生产机，提前在等待 Tests / Security Scan 期间并行完成，
+      # 避免等满 5~6 分钟后再串行花 2 分钟构镜像；SSH 与生产部署仍在全量门禁通过之后。
       - name: Build application images on GitHub runner
         timeout-minutes: 20
         env:
@@ -92,6 +88,12 @@ jobs:
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
+
+      - name: Wait for Tests and Security Scan on this commit
+        timeout-minutes: 30
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/wait-release-checks.js
 
       - name: Resolve deploy config
         id: deploy_config

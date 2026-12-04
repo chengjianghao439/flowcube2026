@@ -116,7 +116,7 @@ test('签名 URL 只从 stdin 进入 curl，不进入参数/日志，下载失�
   assert.ok(fs.existsSync(source))
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flowcube-artifact-'))
   const secret = 'https://fixture.example/file?sig=never-log-this'
-  fs.writeFileSync(path.join(dir, 'curl'), '#!/usr/bin/env python3\nimport sys\nassert "never-log-this" not in repr(sys.argv)\nassert "never-log-this" in sys.stdin.read()\nsys.exit(28)\n', { mode: 0o755 })
+  fs.writeFileSync(path.join(dir, 'curl'), '#!/usr/bin/env python3\nimport sys\nassert "never-log-this" not in repr(sys.argv)\nassert "--speed-limit" in sys.argv and "--speed-time" in sys.argv\nassert "never-log-this" in sys.stdin.read()\nsys.exit(28)\n', { mode: 0o755 })
   try {
     const r = spawnSync('python3', [source, path.join(dir, 'out.tar.gz'), 'a'.repeat(64), '100'], {
       input: secret + '\n', encoding: 'utf8', timeout: 5000, env: { ...process.env, PATH: dir + ':' + process.env.PATH },
@@ -320,3 +320,64 @@ xargs() { cat >/dev/null; echo 'SCP_FALLBACK'; [ "$SCENARIO" != fallback-failed 
     } finally { fs.rmSync(dir, { recursive: true, force: true }) }
   })
 }
+
+test('大安装包 HTTPS 回退走分片并行 SCP，合并核对字节与 SHA256 后才设 0644 并清理远端分片目录', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flowcube-split-transfer-'))
+  const artifact = path.join(dir, 'fixture.exe')
+  const staged = path.join(dir, 'staged.exe')
+  const remoteParts = path.join(dir, 'remote-parts')
+  fs.mkdirSync(remoteParts)
+  const payload = '0123456789abcdef'.repeat(4)
+  fs.writeFileSync(artifact, payload)
+  const destination = '/tmp/fixture.exe'
+  const put = (name, code) => fs.writeFileSync(path.join(dir, name), '#!/usr/bin/env bash\n' + code, { mode: 0o755 })
+  put('timeout', 'shift 3; exec "$@"\n')
+  put('node', `if [[ "$1" == scripts/deploy-artifact-url.js ]]; then printf '%s\\n' 'https://fixture/?sig=private-signed-url'; else exec ${JSON.stringify(process.execPath)} "$@"; fi\n`)
+  put('ssh', `printf '%s\\n' "$*" >> "$EVENT_LOG"
+if [[ "$*" == *"mktemp /tmp/flowcube-asset-receiver."* ]]; then echo /tmp/flowcube-asset-receiver.Abc123def0; exit 0; fi
+if [[ "$*" == *"mktemp -d /tmp/flowcube-asset-parts."* ]]; then echo /tmp/flowcube-asset-parts.Abc123def0; exit 0; fi
+if [[ "$*" == *python3* ]]; then IFS= read -r _signed; exit 1; fi
+if [[ "$*" == *"cat /tmp/flowcube-asset-parts.Abc123def0/part-*"* ]]; then
+  (umask 077; cat "$REMOTE_PARTS"/part-* > "$STAGED_FILE")
+  wc -c < "$STAGED_FILE" | tr -d ' '
+  exit 0
+fi
+if [[ "$*" == *sha256sum* ]]; then exit 0; fi
+remote="\${!#}"
+if [[ "$remote" == *chmod* ]]; then
+  bash -c "\${remote//"$DESTINATION"/"$STAGED_FILE"}"
+  exit $?
+fi
+exit 0\n`)
+  put('scp', `printf '%s\\n' "$*" >> "$EVENT_LOG"
+src=""
+dst=""
+for arg in "$@"; do src="$dst"; dst="$arg"; done
+if [[ "$dst" == *"/tmp/flowcube-asset-parts.Abc123def0/"* ]]; then
+  part_name="\${dst##*/}"
+  cp "$src" "$REMOTE_PARTS/$part_name"
+fi
+exit 0\n`)
+  try {
+    const r = spawnSync('bash', ['scripts/transfer-release-asset.sh', artifact, 'fixture', '22', destination], {
+      cwd: root, encoding: 'utf8', timeout: 10000,
+      env: {
+        ...process.env, PATH: dir + ':' + process.env.PATH,
+        EVENT_LOG: path.join(dir, 'events'), REMOTE_PARTS: remoteParts, STAGED_FILE: staged,
+        DESTINATION: destination, RUNNER_TEMP: dir,
+        GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1', DEPLOY_ARTIFACT_ID: '456',
+        FLOWCUBE_SCP_SPLIT_THRESHOLD_BYTES: '16', FLOWCUBE_SCP_SPLIT_STREAMS: '4',
+      },
+    })
+    assert.equal(r.status, 0, r.stdout + r.stderr)
+    assert.equal(fs.readFileSync(staged, 'utf8'), payload)
+    assert.equal(fs.statSync(staged).mode & 0o777, 0o644)
+    const events = fs.readFileSync(path.join(dir, 'events'), 'utf8')
+    assert.match(events, /part-000/)
+    assert.match(events, /part-003/)
+    assert.match(events, /cat \/tmp\/flowcube-asset-parts\.Abc123def0\/part-\*/)
+    assert.match(events, /sha256sum/)
+    assert.match(events, /rm -rf '\/tmp\/flowcube-asset-parts\.Abc123def0'/)
+    assert.doesNotMatch(r.stdout + r.stderr + events, /private-signed-url/)
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})

@@ -4,11 +4,25 @@ const { execFileSync } = require('node:child_process')
 const { waitForChecks } = require('./wait-release-checks')
 const { verifyLiveRelease } = require('./verify-live-release.cjs')
 
-function publishTagForCommit({ sha, tag, runner = execFileSync }) {
+function publishTagForCommit({ sha, tag, runner = execFileSync, log = console.log }) {
   const head = runner('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
   if (head !== sha) throw new Error('等待期间 HEAD 已改变，拒绝给另一发布目标打 tag')
   const pkg = JSON.parse(runner('git', ['show', `${sha}:desktop/package.json`], { encoding: 'utf8' }))
   if (`v${pkg.version}` !== tag) throw new Error('发布目标版本与 tag 不一致')
+  const remoteRaw = String(
+    runner('git', ['ls-remote', '--tags', 'origin', `refs/tags/${tag}`, `refs/tags/${tag}^{}`], { encoding: 'utf8' }) || '',
+  ).trim()
+  if (remoteRaw) {
+    const lines = remoteRaw.split('\n').map(line => line.trim()).filter(Boolean)
+    const peeled = lines.find(line => line.endsWith(`refs/tags/${tag}^{}`))
+    const direct = lines.find(line => line.endsWith(`refs/tags/${tag}`))
+    const targetSha = ((peeled || direct || '').split(/\s+/)[0] || '').trim()
+    if (targetSha === sha) {
+      log(`==> 远端已存在指向同一提交的 ${tag}（${sha}），跳过重复推送并继续等待桌面发布`)
+      return ''
+    }
+    throw new Error(`远端已存在指向不同提交的 ${tag}（${targetSha || '未知'} ≠ ${sha}），拒绝复用发布目标`)
+  }
   return runner('bash', ['scripts/release-desktop-tag.sh'], { stdio: 'inherit' })
 }
 
