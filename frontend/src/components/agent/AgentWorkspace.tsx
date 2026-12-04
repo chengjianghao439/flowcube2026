@@ -2,11 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, ty
 import { useNavigate } from 'react-router-dom'
 import {
   ArrowDown,
-  ArrowUp,
   Check,
   CheckCircle2,
   Copy,
-  FileSpreadsheet,
   MessageSquare,
   PanelLeft,
   Pencil,
@@ -15,7 +13,6 @@ import {
   Search,
   Shield,
   SlidersHorizontal,
-  Square,
   Trash2,
   X,
 } from 'lucide-react'
@@ -38,6 +35,7 @@ import ToolTracePanel from './ToolTracePanel'
 import ApprovalCard from './ApprovalCard'
 import MessageFeedbackBar from './MessageFeedbackBar'
 import HabitsDrawer from './HabitsDrawer'
+import AgentComposer from './AgentComposer'
 import { useAssistantSession } from './useAssistantSession'
 import {
   formatImportedTableBlock,
@@ -780,89 +778,20 @@ function WorkspaceInner() {
         </div>
 
         {/* 底部输入框 */}
-        <div className="px-4 sm:px-8 pb-4 pt-2 border-t border-border/60 bg-background/95 shrink-0">
-          <div className="max-w-3xl mx-auto space-y-2">
-            {attachedTable && (
-              <div className="inline-flex items-center gap-2 rounded-lg border border-primary/30 bg-accent px-3 py-1.5 text-xs text-accent-foreground">
-                <FileSpreadsheet className="w-3.5 h-3.5 text-accent-foreground shrink-0" aria-hidden="true" />
-                <span className="font-medium break-words max-w-[220px]">{attachedTable.name}</span>
-                <span className="text-muted-foreground tabular-nums">
-                  {attachedTable.rowCount} 行 × {attachedTable.colCount} 列
-                  {attachedTable.truncated ? '（已按长度截取）' : ''}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setAttachedTable(null)}
-                  className="p-0.5 rounded hover:bg-primary/15 text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  title="移除导入表格"
-                  aria-label="移除导入表格"
-                >
-                  <X className="w-3.5 h-3.5" aria-hidden="true" />
-                </button>
-              </div>
-            )}
-            <div className="rounded-2xl border border-input bg-card shadow-sm focus-within:border-primary/60 focus-within:ring-2 focus-within:ring-ring/20 transition-colors p-2 flex items-end gap-2">
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept=".xlsx,.csv,.tsv,.txt"
-                className="hidden"
-                onChange={e => void handleFileChange(e)}
-              />
-              <button
-                type="button"
-                disabled={streaming}
-                onClick={() => fileInputRef.current?.click()}
-                title="导入 Excel (.xlsx) 或 CSV 表格（也可直接从 Excel 复制粘贴）"
-                aria-label="导入表格文件"
-                className="p-2.5 rounded-xl border border-border hover:bg-muted text-muted-foreground hover:text-foreground disabled:opacity-40 transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              >
-                <FileSpreadsheet className="w-4 h-4" aria-hidden="true" />
-              </button>
-              <textarea
-                ref={inputRef}
-                rows={2}
-                aria-label="描述你的业务目标"
-                value={input}
-                onChange={e => setInput(e.target.value)}
-                onPaste={handlePaste}
-                onKeyDown={e => {
-                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
-                    e.preventDefault()
-                    void handleSubmit()
-                  } else if (e.key === 'ArrowUp' && !input.trim() && lastUserPrompt) {
-                    e.preventDefault()
-                    setInput(lastUserPrompt)
-                  }
-                }}
-                placeholder="描述你的业务目标，或直接粘贴/导入 Excel 报价单让小满核库存、建草稿…（Enter 发送，Shift+Enter 换行，空框按 ↑ 回填上句）"
-                className="fc-composite-input flex-1 resize-none border-0 bg-transparent px-2 py-1.5 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none max-h-40"
-              />
-              {streaming ? (
-                <button
-                  type="button"
-                  onClick={stopGeneration}
-                  title="停止生成"
-                  aria-label="停止生成"
-                  className="p-2.5 rounded-xl bg-destructive hover:bg-destructive/90 text-destructive-foreground transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  <Square className="w-4 h-4 fill-current" aria-hidden="true" />
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  disabled={!input.trim() && !attachedTable}
-                  onClick={() => void handleSubmit()}
-                  title="发送"
-                  aria-label="发送消息"
-                  className="p-2.5 rounded-xl bg-primary hover:bg-primary/90 disabled:bg-muted disabled:text-muted-foreground text-primary-foreground transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  <ArrowUp className="w-4 h-4" aria-hidden="true" />
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
+        <AgentComposer
+          input={input}
+          onInputChange={setInput}
+          onSubmit={() => void handleSubmit()}
+          onStop={stopGeneration}
+          onPaste={handlePaste}
+          onFileChange={e => void handleFileChange(e)}
+          streaming={streaming}
+          lastUserPrompt={lastUserPrompt}
+          attachedTable={attachedTable}
+          onClearAttachedTable={() => setAttachedTable(null)}
+          inputRef={inputRef}
+          fileInputRef={fileInputRef}
+        />
       </section>
 
       <HabitsDrawer open={habitsOpen} onClose={() => setHabitsOpen(false)} />

@@ -1,0 +1,178 @@
+import { useEffect, type ChangeEvent, type ClipboardEvent, type RefObject } from 'react'
+import { ArrowUp, FileSpreadsheet, Square, X } from 'lucide-react'
+
+export interface AttachedTableInfo {
+  name: string
+  rowCount: number
+  colCount: number
+  truncated: boolean
+}
+
+interface AgentComposerProps {
+  input: string
+  onInputChange: (value: string) => void
+  onSubmit: () => void
+  onStop: () => void
+  onPaste: (e: ClipboardEvent<HTMLTextAreaElement>) => void
+  onFileChange: (e: ChangeEvent<HTMLInputElement>) => void
+  streaming: boolean
+  lastUserPrompt: string
+  attachedTable: AttachedTableInfo | null
+  onClearAttachedTable: () => void
+  inputRef: RefObject<HTMLTextAreaElement>
+  fileInputRef: RefObject<HTMLInputElement>
+}
+
+export default function AgentComposer({
+  input,
+  onInputChange,
+  onSubmit,
+  onStop,
+  onPaste,
+  onFileChange,
+  streaming,
+  lastUserPrompt,
+  attachedTable,
+  onClearAttachedTable,
+  inputRef,
+  fileInputRef,
+}: AgentComposerProps) {
+  // 随内容自然撑高（最高约 7 行），清空后立即回到紧凑单行高度
+  useEffect(() => {
+    const el = inputRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    const nextHeight = Math.min(el.scrollHeight, 176)
+    if (nextHeight > 0) {
+      el.style.height = `${Math.max(44, nextHeight)}px`
+    }
+  }, [input, inputRef])
+
+  const canSend = Boolean(input.trim() || attachedTable)
+
+  return (
+    <div className="px-4 sm:px-8 pb-5 pt-3 bg-gradient-to-t from-background via-background/95 to-transparent shrink-0">
+      <div className="max-w-3xl mx-auto">
+        <div
+          className={[
+            'rounded-2xl border border-border/80 bg-card',
+            'shadow-[0_2px_14px_-4px_rgba(15,23,42,0.08),0_1px_2px_rgba(15,23,42,0.04)]',
+            'dark:shadow-[0_6px_24px_-6px_rgba(0,0,0,0.5)]',
+            'transition-[border-color,box-shadow] duration-150 motion-reduce:transition-none',
+            'hover:border-border',
+            'focus-within:border-primary/55 focus-within:shadow-[0_6px_24px_-6px_rgba(37,99,235,0.16),0_0_0_3px_hsl(var(--primary)/0.12)]',
+          ].join(' ')}
+        >
+          {attachedTable && (
+            <div className="px-3.5 pt-3 pb-0.5">
+              <div className="inline-flex items-center gap-2 rounded-xl border border-primary/20 bg-primary/[0.06] dark:bg-primary/15 px-2.5 py-1.5 text-xs text-accent-foreground">
+                <FileSpreadsheet className="w-3.5 h-3.5 text-primary shrink-0" aria-hidden="true" />
+                <span className="font-medium break-words max-w-[220px]">{attachedTable.name}</span>
+                <span className="text-muted-foreground tabular-nums">
+                  {attachedTable.rowCount} 行 × {attachedTable.colCount} 列
+                  {attachedTable.truncated ? '（已按长度截取）' : ''}
+                </span>
+                <button
+                  type="button"
+                  onClick={onClearAttachedTable}
+                  className="p-0.5 rounded-md hover:bg-primary/15 text-muted-foreground hover:text-foreground transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  title="移除导入表格"
+                  aria-label="移除导入表格"
+                >
+                  <X className="w-3.5 h-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          <textarea
+            ref={inputRef}
+            rows={1}
+            aria-label="描述你的业务目标"
+            value={input}
+            onChange={e => onInputChange(e.target.value)}
+            onPaste={onPaste}
+            onKeyDown={e => {
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                e.preventDefault()
+                onSubmit()
+              } else if (e.key === 'ArrowUp' && !input.trim() && lastUserPrompt) {
+                e.preventDefault()
+                onInputChange(lastUserPrompt)
+              }
+            }}
+            placeholder="描述你的业务目标，或直接粘贴 Excel 报价单让小满查库存、建草稿…"
+            className="fc-composite-input block w-full resize-none border-0 bg-transparent px-4 pt-3.5 pb-1.5 text-sm leading-relaxed text-foreground placeholder:text-muted-foreground/85 focus:outline-none min-h-[44px] max-h-44 overflow-y-auto"
+          />
+
+          <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".xlsx,.csv,.tsv,.txt"
+                className="hidden"
+                onChange={onFileChange}
+              />
+              <button
+                type="button"
+                disabled={streaming}
+                onClick={() => fileInputRef.current?.click()}
+                title="导入 Excel (.xlsx) 或 CSV 表格（也可直接从 Excel 复制粘贴）"
+                aria-label="导入表格文件"
+                className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted/80 hover:text-foreground disabled:opacity-40 transition-colors motion-reduce:transition-none shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>导入表格</span>
+              </button>
+            </div>
+
+            <div className="flex items-center gap-3 shrink-0">
+              <span className="hidden sm:inline-flex items-center gap-1.5 text-[11px] text-muted-foreground/75 select-none">
+                <span>Enter 发送</span>
+                <span aria-hidden="true">·</span>
+                <span>Shift+Enter 换行</span>
+                {!input.trim() && lastUserPrompt && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>↑ 回填上句</span>
+                  </>
+                )}
+              </span>
+
+              {streaming ? (
+                <button
+                  type="button"
+                  onClick={onStop}
+                  title="停止生成"
+                  aria-label="停止生成"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-destructive text-destructive-foreground shadow-sm hover:bg-destructive/90 active:scale-95 transition-all motion-reduce:transition-none shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <Square className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={!canSend}
+                  onClick={onSubmit}
+                  title="发送"
+                  aria-label="发送消息"
+                  className={[
+                    'inline-flex h-8 w-8 items-center justify-center rounded-full shrink-0',
+                    'transition-all duration-150 motion-reduce:transition-none',
+                    'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                    canSend
+                      ? 'bg-primary text-primary-foreground shadow-sm hover:bg-primary/90 active:scale-95'
+                      : 'bg-muted/90 text-muted-foreground/60 cursor-not-allowed',
+                  ].join(' ')}
+                >
+                  <ArrowUp className="w-4 h-4" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
