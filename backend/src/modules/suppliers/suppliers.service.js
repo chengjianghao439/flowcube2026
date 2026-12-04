@@ -3,6 +3,7 @@ const AppError = require('../../utils/AppError')
 const { generateMasterCode } = require('../../utils/codeGenerator')
 const { normalizePagination } = require('../../utils/pagination')
 const { normalizePartyProfile } = require('../../utils/partyProfile')
+const { scopeFilter } = require('../../utils/warehouseScope')
 const {
   SETTLEMENT_TYPE_NAME,
   normalizeSettlementType,
@@ -113,4 +114,132 @@ async function softDelete(id) {
   await pool.query('UPDATE supply_suppliers SET deleted_at=NOW() WHERE id=? AND deleted_at IS NULL', [id])
 }
 
-module.exports = { findAll, findAllActive, findById, create, update, softDelete }
+function diffDaysYmd(laterYmd, earlierYmd) {
+  const a = Date.parse(`${laterYmd}T00:00:00Z`)
+  const b = Date.parse(`${earlierYmd}T00:00:00Z`)
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return 0
+  return Math.round((a - b) / 86400000)
+}
+
+async function getPerformance(id, scopeWarehouseIds = null) {
+  const supplier = await findById(id)
+  if (Array.isArray(scopeWarehouseIds) && scopeWarehouseIds.length === 0) {
+    return {
+      supplierId: supplier.id,
+      supplierName: supplier.name,
+      leadTimeDays: supplier.leadTimeDays,
+      orderCount: 0,
+      completedCount: 0,
+      shortCloseCount: 0,
+      shortCloseRate: null,
+      totalOrderAmount: 0,
+      evaluatedDeliveryCount: 0,
+      onTimeCount: 0,
+      onTimeRate: null,
+      avgDelayDays: null,
+      returnCount: 0,
+      returnAmount: 0,
+      returnRate: null,
+      recentOrders: [],
+    }
+  }
+  const poScope = scopeFilter(scopeWarehouseIds, 'po.warehouse_id')
+  const prScope = scopeFilter(scopeWarehouseIds, 'pr.warehouse_id')
+  const [poRows] = await pool.query(
+    `SELECT po.id, po.order_no,
+            DATE_FORMAT(po.created_at, '%Y-%m-%d') AS order_date,
+            DATE_FORMAT(po.expected_date, '%Y-%m-%d') AS expected_date,
+            po.status, po.closed_reason, po.total_amount,
+            DATE_FORMAT(arr.first_arrival_at, '%Y-%m-%d') AS first_arrival_date
+       FROM purchase_orders po
+       LEFT JOIN (
+         SELECT iti.purchase_order_id, MIN(COALESCE(it.audited_at, it.updated_at)) AS first_arrival_at
+           FROM inbound_task_items iti
+           JOIN inbound_tasks it ON it.id = iti.task_id
+           JOIN purchase_orders po2 ON po2.id = iti.purchase_order_id
+          WHERE po2.supplier_id = ? AND po2.deleted_at IS NULL
+            AND it.deleted_at IS NULL AND it.status IN (3, 4) AND iti.received_qty > 0
+          GROUP BY iti.purchase_order_id
+       ) arr ON arr.purchase_order_id = po.id
+      WHERE po.supplier_id = ? AND po.deleted_at IS NULL AND po.status IN (2, 3)${poScope.sql}
+      ORDER BY po.created_at DESC, po.id DESC`,
+    [id, id, ...poScope.params],
+  )
+  const [[retRow]] = await pool.query(
+    `SELECT COUNT(*) AS return_count, COALESCE(SUM(pr.total_amount), 0) AS return_amount
+       FROM purchase_returns pr
+      WHERE pr.supplier_id = ? AND pr.deleted_at IS NULL AND pr.status = 3${prScope.sql}`,
+    [id, ...prScope.params],
+  )
+
+  let completedCount = 0
+  let shortCloseCount = 0
+  let totalOrderAmount = 0
+  let evaluatedDeliveryCount = 0
+  let onTimeCount = 0
+  let lateDelaySum = 0
+  let lateCount = 0
+
+  const recentOrders = []
+  for (const r of poRows) {
+    const status = Number(r.status)
+    const amt = Number(r.total_amount || 0)
+    totalOrderAmount += amt
+    if (status === 3) {
+      completedCount += 1
+      if (r.closed_reason === 'short_close') shortCloseCount += 1
+    }
+    let onTime = null
+    let delayDays = null
+    if (r.expected_date && r.first_arrival_date) {
+      evaluatedDeliveryCount += 1
+      delayDays = diffDaysYmd(r.first_arrival_date, r.expected_date)
+      onTime = delayDays <= 0
+      if (onTime) {
+        onTimeCount += 1
+      } else {
+        lateCount += 1
+        lateDelaySum += delayDays
+      }
+    }
+    if (recentOrders.length < 8) {
+      recentOrders.push({
+        id: Number(r.id),
+        orderNo: r.order_no,
+        orderDate: r.order_date,
+        expectedDate: r.expected_date || null,
+        firstArrivalDate: r.first_arrival_date || null,
+        status,
+        closedReason: r.closed_reason || null,
+        totalAmount: Math.round(amt * 100) / 100,
+        onTime,
+        delayDays,
+      })
+    }
+  }
+
+  const returnCount = Number(retRow?.return_count || 0)
+  const returnAmount = Math.round(Number(retRow?.return_amount || 0) * 100) / 100
+  totalOrderAmount = Math.round(totalOrderAmount * 100) / 100
+
+  return {
+    supplierId: supplier.id,
+    supplierName: supplier.name,
+    leadTimeDays: supplier.leadTimeDays,
+    orderCount: poRows.length,
+    completedCount,
+    shortCloseCount,
+    shortCloseRate: completedCount > 0 ? Math.round((shortCloseCount / completedCount) * 1000) / 10 : null,
+    totalOrderAmount,
+    evaluatedDeliveryCount,
+    onTimeCount,
+    onTimeRate: evaluatedDeliveryCount > 0 ? Math.round((onTimeCount / evaluatedDeliveryCount) * 1000) / 10 : null,
+    avgDelayDays: lateCount > 0 ? Math.round((lateDelaySum / lateCount) * 10) / 10 : (evaluatedDeliveryCount > 0 ? 0 : null),
+    returnCount,
+    returnAmount,
+    returnRate: totalOrderAmount > 0 ? Math.round((returnAmount / totalOrderAmount) * 1000) / 10 : null,
+    recentOrders,
+  }
+}
+
+module.exports = { findAll, findAllActive, findById, create, update, softDelete, getPerformance }

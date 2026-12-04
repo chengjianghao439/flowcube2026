@@ -7,7 +7,7 @@
 - **计划转采购单防 0 元与反向释放**：`procurement.service.js` 换供应商同步重算交期，转单自动预填参考单价（同供应商最近有效采购价优先，次选 `cost_price`）、保留供应商包装 `entryUnit` 并记录 `purchase_orders.source_plan_id`（迁移 315）；草稿取消自动释放原计划明细（`2→1`）并重算计划头状态；`purchase.service.confirm` 拦截含 0 元单价明细（`400 PURCHASE_ZERO_PRICE_NOT_ALLOWED`），防止 0 元草稿绕过采购金额审批。
 - **采购单支持 `allow_decimal_qty` 与已提交调整交期**：采购单数量校验移除硬编码 `.int()`，由 `foldEntryItems` + `assertQtyPrecision` 按商品 `allow_decimal_qty` 统一校验，打通小数商品从计划转单后的编辑补价；新增 `PATCH /api/purchase/:id/expected-date` 允许已提交(2)采购单调整预计到货日并刷新履约看板。
 - **采购历史价防错填 & 删除供应商补查**：`purchase.price-history.js` 补充返回 `baseUnitPrice`/`baseUnit`/`conversionRate`，前端展示 `¥价/单位`、点击回填自动按当前单位折算并提示，切换 `entryUnit` 同步联动单价；`priceReference.js` 按最近 3 次基本单位成交价对比并向前端透出偏差提示；`assertSupplierDeletable` 补查 `product_items`、`procurement_plan_items`、`supplier_product_purchase_policies`、`supplier_refund_orders`。
-- **补货建议一键建单 & 收货执行提效**：`inventory.procurement.js` 补货建议补充返回 `costPrice`，前端补货建议页支持多选有默认供应商的建议行按「供应商 × 仓库」批量生成采购单草稿（幂等请求键、自动保留可整除包装单位）；收货选品弹窗支持按仓筛选与同仓「一键填满未收」，新建收货页对具备提交权限的账号提供「创建并提交到 PDA」一步操作（提交失败时保留已建草稿并跳转详情页）；采购退货详情补充返回关联 `supplierRefunds`（仅在有源草稿/已确认或已有退款时展示退款入口与台账摘要）。
+- **补货建议一键建单 & 收货执行提效**：`inventory.procurement.js` 补货建议补充返回 `costPrice`，前端补货建议页支持多选按「供应商 × 仓库」批量生成采购单草稿（幂等请求键、自动保留可整除包装单位，并支持对无默认供应商商品就地临时指定供应商）；采购单详情新增「复制采购单」快捷复购；收货选品弹窗支持按仓筛选与同仓「一键填满未收」，新建收货页对具备提交权限的账号提供「创建并提交到 PDA」一步操作，收货详情对有运费单据提供「登记运费应付」联动；采购退货详情补充返回关联 `supplierRefunds`；新增 `GET /api/suppliers/:id/performance`（按用户仓库范围过滤）及供应商列表「履约绩效」弹窗统计准时交付率、短装结案率与退货率。
 
 ## 采购申请退役
 

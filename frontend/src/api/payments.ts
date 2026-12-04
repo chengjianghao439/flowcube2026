@@ -25,6 +25,7 @@ export const getDebitAccountOptionsApi = () =>
 interface CreatePaymentParams {
   type: 1 | 2
   orderNo: string
+  partyId?: number
   partyName: string
   totalAmount: number
   /** 1现结（落现结账款页）2月结（落月结对账页）；决定这笔账款出现在哪个列表 */
@@ -136,11 +137,22 @@ export const createReceiptApi = (d: {
     { ...config, headers: withRequestKeyHeaders(requestKey) },
   )
 
-/** 用某张汇款单的剩余余额继续核销（backfillReason 见 createReceiptApi） */
-export const settleReceiptApi = (id: number, allocations: ReceiptAllocation[], requestKey: string, backfillReason?: string, config?: { skipGlobalError?: boolean }) =>
+/** 用某张汇款单的剩余余额继续核销（backfillReason 见 createReceiptApi；settleDate 可用于跨月核销预付款） */
+export const settleReceiptApi = (
+  id: number,
+  allocations: ReceiptAllocation[],
+  requestKey: string,
+  backfillReason?: string,
+  config?: { skipGlobalError?: boolean },
+  settleDate?: string,
+) =>
   client.post<{ id:number; receiptNo:string; settledAmount:number; balance:number; applicationNo?:string }>(
     `/payments/receipts/${id}/settle`,
-    backfillReason ? { allocations, backfillRequest: true, backfillReason } : { allocations },
+    {
+      allocations,
+      ...(settleDate ? { settleDate } : {}),
+      ...(backfillReason ? { backfillRequest: true, backfillReason } : {}),
+    },
     { ...config, headers: withRequestKeyHeaders(requestKey) },
   )
 

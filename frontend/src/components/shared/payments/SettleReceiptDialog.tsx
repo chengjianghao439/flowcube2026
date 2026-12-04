@@ -223,7 +223,14 @@ export function SettleReceiptDialog({ open, onClose, type, settlementTypes, rece
         }))
         .filter(a => a.amount > 0)
       const cfg = { skipGlobalError: true }
-      if (isContinue && receipt) return settleReceiptApi(receipt.id, allocations, guard.keyRef.current, backfillReason, cfg)
+      if (isContinue && receipt) {
+        const origDate = formatDisplayDate(receipt.paymentDate, '')
+        if (origDate && payDate && payDate < origDate) {
+          throw Object.assign(new Error(`核销日期不能早于原汇款日期 ${origDate}`), { status: 400 })
+        }
+        const effectiveSettleDate = payDate && payDate !== origDate ? payDate : undefined
+        return settleReceiptApi(receipt.id, allocations, guard.keyRef.current, backfillReason, cfg, effectiveSettleDate)
+      }
       return createReceiptApi({
         type, ...(partyId ? { partyId } : {}), partyName: partyName.trim(), amount: totalAmount,
         paymentDate: payDate, method, accountId: Number(accountId),
@@ -270,8 +277,10 @@ export function SettleReceiptDialog({ open, onClose, type, settlementTypes, rece
     },
   })
 
+  const receiptOrigDate = isContinue && receipt ? formatDisplayDate(receipt.paymentDate, '') : ''
+  const settleDateTooEarly = Boolean(isContinue && receiptOrigDate && payDate && payDate < receiptOrigDate)
   const canSubmit = partyName.trim() && totalUnits != null && totalUnits > 0n && validAllocations && unallocatedUnits >= 0n && !mut.isPending
-    && canUseAllocations && (isContinue || (guard.uncertain ? !!accountId : accountAvailable))
+    && canUseAllocations && !settleDateTooEarly && (isContinue || (guard.uncertain ? !!accountId : accountAvailable))
 
   return (
     <>
@@ -358,8 +367,13 @@ export function SettleReceiptDialog({ open, onClose, type, settlementTypes, rece
               />
             </div>
             <div className="space-y-1">
-              <Label htmlFor={`${idPrefix}-date`}>日期 *</Label>
+              <Label htmlFor={`${idPrefix}-date`}>{isContinue ? '核销日期 *' : '日期 *'}</Label>
               <DatePicker id={`${idPrefix}-date`} value={payDate} onChange={setPayDate} />
+              {settleDateTooEarly ? (
+                <p role="alert" className="text-xs text-destructive-ink">核销日期不能早于原汇款日 {receiptOrigDate}</p>
+              ) : isContinue && receiptOrigDate && payDate && payDate !== receiptOrigDate ? (
+                <p className="text-xs text-muted-foreground">原汇款日 {receiptOrigDate}，将按所选核销日校验会计期间</p>
+              ) : null}
             </div>
           </div>
 

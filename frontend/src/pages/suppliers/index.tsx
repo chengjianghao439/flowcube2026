@@ -24,6 +24,7 @@ import { downloadExport } from '@/lib/exportDownload'
 import { toast } from '@/lib/toast'
 import { payloadClient as client } from '@/api/client'
 import { normalizePartyProfile, PARTY_PROFILE_LIMITS } from '@/lib/partyProfile'
+import { SupplierPerformanceDialog } from './SupplierPerformanceDialog'
 
 const empty = {
   name:'', contact:'', phone:'', email:'', address:'', remark:'',
@@ -38,6 +39,7 @@ export default function SuppliersPage() {
   const ledger = usePartyLedger(1)
   const [keyword, setKeyword] = useState('')
   const [queryOpen, setQueryOpen] = useState(false)
+  const [perfSupplier, setPerfSupplier] = useState<Supplier | null>(null)
   const page = 1
   const [form, setForm] = useState(empty)
   const set = (k:string, v:string|boolean) => setForm(f=>({...f,[k]:v}))
@@ -100,6 +102,7 @@ export default function SuppliersPage() {
   ]
 
   return (
+    <>
     <BaseCrudPage<Supplier>
       title="供应商管理"
       description="维护供应商资料与结算信息。"
@@ -110,6 +113,7 @@ export default function SuppliersPage() {
       renderActions={(row, helpers) => {
         const actions: TableActionItem[] = [
           ...(can(PERMISSIONS.SUPPLIER_UPDATE) ? [{ label: '编辑', onClick: () => helpers.openEdit(row) }] : []),
+          { label: '履约绩效', onClick: () => setPerfSupplier(row) },
           ...(ledger.canView ? [{ label: '往来明细', onClick: () => ledger.open(row) }] : []),
           ...(can(PERMISSIONS.SUPPLIER_DELETE) ? [{ label: '删除', destructive: true, separatorBefore: true, onClick: () => helpers.openDelete(row) }] : []),
         ]
@@ -217,5 +221,7 @@ export default function SuppliersPage() {
           : createSupplierApi(p)
       }}
     />
+    {perfSupplier && <SupplierPerformanceDialog supplier={perfSupplier} onClose={() => setPerfSupplier(null)} />}
+    </>
   )
 }

@@ -124,11 +124,30 @@ function baseQtyOf(item: ParsedDraftItem): number | null {
 const EDIT_CELL_CLASS =
   'h-9 w-full rounded-md border border-border/70 bg-background px-3 text-sm transition-colors hover:border-border focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-0'
 
+const PURCHASE_COPY_PREFIX = 'purchase-copy-draft:'
+
+function consumeCopyDraft(tabPath: string): Partial<PurchaseOrder> | undefined {
+  const qIdx = tabPath.indexOf('?')
+  if (qIdx < 0) return undefined
+  const key = new URLSearchParams(tabPath.slice(qIdx + 1)).get('copy')
+  if (!key || !key.startsWith(PURCHASE_COPY_PREFIX)) return undefined
+  try {
+    const raw = sessionStorage.getItem(key)
+    if (!raw) return undefined
+    sessionStorage.removeItem(key)
+    return JSON.parse(raw) as Partial<PurchaseOrder>
+  } catch {
+    return undefined
+  }
+}
+
 export default function PurchaseFormPage() {
   const tabPath = useContext(TabPathContext)
   const navigate = useNavigate()
-  const isNew = tabPath === '/purchase/new' || tabPath === ''
-  const purchaseId = isNew ? null : Number(tabPath.split('?')[0].split('/').pop())
+  const basePath = tabPath.split('?')[0]
+  const isNew = basePath === '/purchase/new' || tabPath === ''
+  const purchaseId = isNew ? null : Number(basePath.split('/').pop())
+  const [copyOrder] = useState<Partial<PurchaseOrder> | undefined>(() => (isNew ? consumeCopyDraft(tabPath) : undefined))
 
   function closeTab(targetPath = '/purchase') {
     const { removeTab } = useWorkspaceStore.getState()
@@ -136,14 +155,15 @@ export default function PurchaseFormPage() {
     navigate(getWorkspaceListPath(targetPath))
   }
 
-  if (isNew) return <FormView closeTab={closeTab} tabPath={tabPath} />
+  if (isNew) return <FormView closeTab={closeTab} tabPath={tabPath} copyOrder={copyOrder} />
   return <DetailView purchaseId={purchaseId!} closeTab={closeTab} tabPath={tabPath} />
 }
 
-function FormView({ closeTab, tabPath, editOrder, onSaved, paused = false }: {
+function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = false }: {
   closeTab: (targetPath?: string) => void
   tabPath: string
   editOrder?: PurchaseOrder
+  copyOrder?: Partial<PurchaseOrder>
   onSaved?: () => void
   paused?: boolean
 }) {
@@ -152,21 +172,22 @@ function FormView({ closeTab, tabPath, editOrder, onSaved, paused = false }: {
   const createMutate = useCreatePurchase()
   const updateMutate = useUpdatePurchase()
   const isEdit = !!editOrder
+  const seedOrder = editOrder ?? copyOrder
   const submitting = createMutate.isPending || updateMutate.isPending
   const formId = useId()
   const fieldId = (field: string) => `${formId}-purchase-${field}`
 
-  const [supplierId, setSupplierId] = useState(editOrder ? String(editOrder.supplierId) : '')
-  const [supplierName, setSupplierName] = useState(editOrder?.supplierName ?? '')
-  const [warehouseId, setWarehouseId] = useState(editOrder ? String(editOrder.warehouseId) : '')
-  const [warehouseName, setWarehouseName] = useState(editOrder?.warehouseName ?? '')
+  const [supplierId, setSupplierId] = useState(seedOrder?.supplierId ? String(seedOrder.supplierId) : '')
+  const [supplierName, setSupplierName] = useState(seedOrder?.supplierName ?? '')
+  const [warehouseId, setWarehouseId] = useState(seedOrder?.warehouseId ? String(seedOrder.warehouseId) : '')
+  const [warehouseName, setWarehouseName] = useState(seedOrder?.warehouseName ?? '')
   const [expectedDate, setExpectedDate] = useState(() => {
     const storedDate = editOrder?.expectedDate ?? ''
     return /^\d{4}-\d{2}-\d{2}$/.test(storedDate) ? storedDate : formatDisplayDate(storedDate, storedDate)
   })
-  const [remark, setRemark] = useState(editOrder?.remark ?? '')
+  const [remark, setRemark] = useState(seedOrder?.remark ?? '')
   const [items, setItems] = useState<DraftItem[]>(
-    (editOrder?.items ?? []).map((it, idx) => ({
+    (seedOrder?.items ?? []).map((it, idx) => ({
       _key: idx, productId: it.productId, productCode: it.productCode, productName: it.productName,
       unit: it.unit, entryUnit: it.entryUnit ?? it.unit, units: [], conversionRate: it.conversionRate,
       // 保留历史换算快照与四位录入报价；金额只有两位，不能 amount/entryQty 反推报价。
@@ -177,7 +198,7 @@ function FormView({ closeTab, tabPath, editOrder, onSaved, paused = false }: {
       articleNumber: it.articleNumber ?? null, spec: it.spec ?? null, color: it.color ?? null,
     })),
   )
-  const [counter, setCounter] = useState(editOrder?.items?.length ?? 0)
+  const [counter, setCounter] = useState(seedOrder?.items?.length ?? 0)
   const [finderOpen, setFinderOpen] = useState(false)
   const [finderItemKey, setFinderItemKey] = useState<number | null>(null)
   const [supplierFinderOpen, setSupplierFinderOpen] = useState(false)
@@ -743,6 +764,29 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
               </div>
             )}
             <ReturnSourceButton kind="purchase" sourceId={order.id} sourceNo={order.orderNo} />
+            {can(PERMISSIONS.PURCHASE_ORDER_CREATE) && (
+              <Button variant="outline" disabled={isPending} onClick={() => {
+                const key = `${PURCHASE_COPY_PREFIX}${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+                try {
+                  sessionStorage.setItem(key, JSON.stringify({
+                    supplierId: order.supplierId,
+                    supplierName: order.supplierName,
+                    warehouseId: order.warehouseId,
+                    warehouseName: order.warehouseName,
+                    remark: `复制自 ${order.orderNo}`,
+                    items: order.items ?? [],
+                  }))
+                } catch {
+                  toast.error('暂存复制数据失败，请重试')
+                  return
+                }
+                const path = `/purchase/new?copy=${encodeURIComponent(key)}`
+                useWorkspaceStore.getState().addTab({ key: path, path, title: '复制采购单' })
+                navigate(path)
+              }}>
+                复制采购单
+              </Button>
+            )}
             {canCreateInbound && (
               <Button disabled={isPending} onClick={() => { void handleQuickCreateInbound() }}>
                 {creatingInbound ? '创建中…' : '新建收货订单'}

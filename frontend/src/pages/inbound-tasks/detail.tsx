@@ -1,5 +1,6 @@
 import { isInboundDraftEditable } from './inboundDraftEditable'
 import { INBOUND_FREIGHT_LABEL } from './inboundFreight'
+import { CreateManualPayableDialog } from '@/components/shared/payments/CreateManualPayableDialog'
 import { getInboundListWorkspacePath } from '@/lib/inboundListNavigation'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { blocksInboundRead, inboundReadTitle } from './readState'
@@ -93,6 +94,7 @@ export default function InboundTaskDetailPage() {
   const [voidConfirmOpen, setVoidConfirmOpen] = useState(false)
   const [closeReceivingConfirmOpen, setCloseReceivingConfirmOpen] = useState(false)
   const [printOpen, setPrintOpen] = useState(false)
+  const [freightPayableOpen, setFreightPayableOpen] = useState(false)
 
   function closeTab() {
     const { removeTab } = useWorkspaceStore.getState()
@@ -282,7 +284,20 @@ export default function InboundTaskDetailPage() {
           <OrderFact label="经办人">{task.operatorName ?? '—'}</OrderFact>
           {task.submittedAt && <OrderFact label="提交人">{task.submittedByName?.trim() || '未记录'}</OrderFact>}
           <OrderFact label="运费方式">{task.freightType != null ? INBOUND_FREIGHT_LABEL[task.freightType] ?? '—' : '—'}</OrderFact>
-          <OrderFact label="运费金额" className="tabular-nums">{task.freightAmount != null ? money(task.freightAmount) : '—'}</OrderFact>
+          <OrderFact label="运费金额" className="tabular-nums">
+            <span className="inline-flex flex-wrap items-center gap-2">
+              <span>{task.freightAmount != null ? money(task.freightAmount) : '—'}</span>
+              {task.freightAmount != null && task.freightAmount > 0 && task.status !== 5 && can(PERMISSIONS.PAYMENT_CREATE) && (
+                <button
+                  type="button"
+                  className="text-xs text-primary underline underline-offset-2 hover:text-primary/80"
+                  onClick={() => setFreightPayableOpen(true)}
+                >
+                  登记运费应付
+                </button>
+              )}
+            </span>
+          </OrderFact>
           <OrderFact label="备注" className="sm:col-span-2 xl:col-span-6">{task.remark || '—'}</OrderFact>
         </OrderFacts>
       </SectionCard>
@@ -402,6 +417,19 @@ export default function InboundTaskDetailPage() {
           title={task.taskNo}
           {...mapInboundTaskToPrint(task)}
           onClose={() => setPrintOpen(false)}
+        />
+      )}
+      {freightPayableOpen && task && task.freightAmount != null && task.freightAmount > 0 && (
+        <CreateManualPayableDialog
+          open={freightPayableOpen}
+          onClose={() => setFreightPayableOpen(false)}
+          initialValues={{
+            orderNo: `FRT-${task.taskNo}`,
+            partyName: task.freightType === 2 ? '' : (task.supplierName ?? ''),
+            totalAmount: String(task.freightAmount),
+            debitAccountCode: '6601',
+            remark: `采购收货单 ${task.taskNo}（${task.freightType != null ? INBOUND_FREIGHT_LABEL[task.freightType] ?? '运费' : '运费'}）`,
+          }}
         />
       )}
     </div>

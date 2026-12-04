@@ -14,6 +14,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { EmptyState } from '@/components/shared/EmptyState'
 import { ApiClientError } from '@/api/client'
+import { SupplierFinder } from '@/components/finder/SupplierFinder'
 import { getReplenishmentApi, saveStockPoliciesApi, type ReplenishmentItem } from '@/api/inventory'
 import { createPurchaseApi } from '@/api/purchase'
 import { createRequestKey } from '@/lib/requestKey'
@@ -40,7 +41,7 @@ interface DraftPurchaseGroup {
 }
 
 function isSelectableForPurchase(row: ReplenishmentItem) {
-  return row.suggestQty > 0 && row.supplierId != null
+  return row.suggestQty > 0
 }
 
 function buildPurchaseItemFromReplenishment(row: ReplenishmentItem) {
@@ -73,8 +74,11 @@ export default function ReplenishmentPage() {
   const { can } = usePermission()
   const canAdjustInventory = can(PERMISSIONS.INVENTORY_ADJUST)
   const canCreatePurchase = can(PERMISSIONS.PURCHASE_ORDER_CREATE)
+  const canPickSupplier = can(PERMISSIONS.SUPPLIER_VIEW)
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
+  const [assignedSuppliers, setAssignedSuppliers] = useState<Record<number, { id: number; name: string }>>({})
+  const [assignTargetProductIds, setAssignTargetProductIds] = useState<number[] | null>(null)
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [batchKey, setBatchKey] = useState('')
   const [creatingOrders, setCreatingOrders] = useState(false)
@@ -119,17 +123,29 @@ export default function ReplenishmentPage() {
   )
   const allSelectableChecked = selectableRows.length > 0 && selectedRows.length === selectableRows.length
 
+  const unassignedSelectedProductIds = useMemo(
+    () => Array.from(new Set(
+      selectedRows
+        .filter(r => r.supplierId == null && !assignedSuppliers[r.productId])
+        .map(r => r.productId),
+    )),
+    [selectedRows, assignedSuppliers],
+  )
+
   const groupedDrafts = useMemo<DraftPurchaseGroup[]>(() => {
     const map = new Map<string, DraftPurchaseGroup>()
     for (const row of selectedRows) {
-      if (row.supplierId == null) continue
-      const key = `${row.supplierId}:${row.warehouseId}`
+      const assigned = assignedSuppliers[row.productId]
+      const effSupplierId = row.supplierId ?? assigned?.id ?? null
+      const effSupplierName = row.supplierName ?? assigned?.name ?? null
+      if (effSupplierId == null) continue
+      const key = `${effSupplierId}:${row.warehouseId}`
       let group = map.get(key)
       if (!group) {
         group = {
           key,
-          supplierId: row.supplierId,
-          supplierName: row.supplierName || `供应商#${row.supplierId}`,
+          supplierId: effSupplierId,
+          supplierName: effSupplierName || `供应商#${effSupplierId}`,
           warehouseId: row.warehouseId,
           warehouseName: row.warehouseName,
           expectedDate: row.expectedArrival || undefined,
@@ -143,7 +159,7 @@ export default function ReplenishmentPage() {
       }
     }
     return Array.from(map.values())
-  }, [selectedRows])
+  }, [selectedRows, assignedSuppliers])
 
   function toggleRow(id: string, checked: boolean) {
     setSelectedIds(prev => {
@@ -163,7 +179,7 @@ export default function ReplenishmentPage() {
   }
 
   function openCreateDraftDialog() {
-    if (!groupedDrafts.length) return
+    if (!selectedRows.length) return
     setBatchKey(createRequestKey('replenish-po'))
     setConfirmOpen(true)
   }
@@ -239,9 +255,7 @@ export default function ReplenishmentPage() {
         const selectable = isSelectableForPurchase(r)
         const title = r.suggestQty <= 0
           ? '建议采购量为 0'
-          : r.supplierId == null
-            ? '未配置默认供应商，请先在商品档案中维护默认供应商'
-            : `选择 ${r.productName}`
+          : `选择 ${r.productName}`
         return (
           <span title={title} className="inline-flex items-center justify-center">
             <input
@@ -257,14 +271,29 @@ export default function ReplenishmentPage() {
       },
     }] : []),
     { ...productIdentityColumns({ compact: true })[0], width: 250 },
-    { key: 'warehouseName', title: '仓库 / 供应商', width: 148, render: (_, r) => (
-      <div className="space-y-0.5 leading-tight">
-        <div className="truncate">{r.warehouseName}</div>
-        <div className={`truncate text-xs ${r.supplierId != null ? 'text-muted-foreground' : 'text-warning-ink'}`}>
-          {r.supplierName || '未设默认供应商'}
+    { key: 'warehouseName', title: '仓库 / 供应商', width: 164, render: (_, r) => {
+      const assigned = assignedSuppliers[r.productId]
+      const effName = r.supplierName || assigned?.name
+      return (
+        <div className="space-y-0.5 leading-tight">
+          <div className="truncate">{r.warehouseName}</div>
+          <div className="flex items-center gap-1.5 text-xs">
+            <span className={`truncate ${effName ? 'text-muted-foreground' : 'text-warning-ink'}`}>
+              {effName ? (assigned && !r.supplierName ? `${effName}（临时）` : effName) : '未设默认供应商'}
+            </span>
+            {r.supplierId == null && canCreatePurchase && canPickSupplier && (
+              <button
+                type="button"
+                className="shrink-0 text-primary underline underline-offset-2 hover:text-primary/80"
+                onClick={() => setAssignTargetProductIds([r.productId])}
+              >
+                {assigned ? '更换' : '指定'}
+              </button>
+            )}
+          </div>
         </div>
-      </div>
-    ) },
+      )
+    } },
     { key: 'confirmedDemand', title: '未发销售', width: 84, align: 'right', render: v => <span className="tabular-nums">{fmtQty(v)}</span> },
     { key: 'available', title: '可用', width: 72, align: 'right', render: v => <span className="tabular-nums">{fmtQty(v)}</span> },
     { key: 'provisionalCoverage', title: '已有覆盖', width: 112, align: 'right', render: (_, r) => (
@@ -423,6 +452,22 @@ export default function ReplenishmentPage() {
             </DialogDescription>
           </DialogHeader>
           <div className="max-h-64 space-y-2 overflow-y-auto py-1 text-sm">
+            {unassignedSelectedProductIds.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning-ink">
+                <span>有 {unassignedSelectedProductIds.length} 个商品尚未配置默认供应商，请先为它们指定本次采购供应商后再生成。</span>
+                {canPickSupplier && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-7 px-2 text-xs"
+                    onClick={() => setAssignTargetProductIds(unassignedSelectedProductIds)}
+                  >
+                    一键指定供应商
+                  </Button>
+                )}
+              </div>
+            )}
             {groupedDrafts.map(g => (
               <div key={g.key} className="rounded-md border bg-muted/30 px-3 py-2">
                 <div className="flex items-center justify-between gap-2 font-medium">
@@ -437,12 +482,27 @@ export default function ReplenishmentPage() {
           </div>
           <DialogFooter>
             <Button variant="outline" disabled={creatingOrders} onClick={() => setConfirmOpen(false)}>取消</Button>
-            <Button disabled={creatingOrders || groupedDrafts.length === 0} onClick={handleCreateDraftOrders}>
+            <Button disabled={creatingOrders || groupedDrafts.length === 0 || unassignedSelectedProductIds.length > 0} onClick={handleCreateDraftOrders}>
               {creatingOrders ? '生成中…' : `确认生成（${groupedDrafts.length} 张）`}
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {assignTargetProductIds && (
+        <SupplierFinder
+          open={true}
+          onClose={() => setAssignTargetProductIds(null)}
+          onConfirm={s => {
+            setAssignedSuppliers(prev => {
+              const next = { ...prev }
+              for (const pid of assignTargetProductIds) next[pid] = { id: s.id, name: s.name }
+              return next
+            })
+            setAssignTargetProductIds(null)
+          }}
+        />
+      )}
 
       <ReplenishmentQueryDialog
         open={queryOpen}

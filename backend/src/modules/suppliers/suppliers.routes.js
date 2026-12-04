@@ -37,6 +37,7 @@ router.get('/next-code', async (req, res, next) => {
 })
 router.get('/active', requirePermission(PERMISSIONS.SUPPLIER_VIEW), ctrl.listActive)
 router.get('/',       requirePermission(PERMISSIONS.SUPPLIER_VIEW), ctrl.list)
+router.get('/:id/performance', requirePermission(PERMISSIONS.SUPPLIER_VIEW), checkId, ctrl.performance)
 router.get('/:id',    requirePermission(PERMISSIONS.SUPPLIER_VIEW), checkId, ctrl.detail)
 router.post('/',      requirePermission(PERMISSIONS.SUPPLIER_CREATE), validateBody(base.omit({ code: true })), ctrl.create)
 router.put('/:id',    requirePermission(PERMISSIONS.SUPPLIER_UPDATE), validateBody(base.extend({ code: base.shape.code.optional(), isActive: z.boolean() })), checkId, ctrl.update)
