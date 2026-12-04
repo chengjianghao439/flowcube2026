@@ -42,6 +42,7 @@ test('imageUpload 校验常见位图魔数并拦截伪造内容与不安全 SVG'
   assert.equal(imageUpload.hasValidImageMagicBytes(validWebp, 'image/webp'), true)
   assert.equal(imageUpload.hasValidImageMagicBytes(spoofedPng, 'image/png'), false)
   assert.equal(imageUpload.hasValidImageMagicBytes(Buffer.from([0x89, 0x50]), 'image/png'), false)
+  assert.equal(imageUpload.hasValidImageMagicBytes(Buffer.from('<svg></svg>'), 'image/svg+xml'), false)
 
   assert.equal(imageUpload.hasSafeSvg(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>')), true)
   assert.equal(imageUpload.hasSafeSvg(Buffer.from('<svg><script>alert(1)</script></svg>')), false)

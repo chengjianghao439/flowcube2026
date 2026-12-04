@@ -196,3 +196,16 @@ test('页头说明随查看 / 编辑 / 未保存状态切换，无改动可直�
     view.close()
   }
 })
+
+test('Logo 上传输入框仅允许 PNG / JPEG / WebP，拒绝 SVG 防存储型 XSS', async () => {
+  const view = await mount()
+  try {
+    const fileInput = view.host.querySelector('input[type="file"]') as HTMLInputElement | null
+    expect(fileInput).not.toBeNull()
+    expect(fileInput?.accept).toBe('.png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp')
+    expect(fileInput?.accept).not.toContain('svg')
+    expect(view.host.textContent).not.toContain('SVG')
+  } finally {
+    view.close()
+  }
+})

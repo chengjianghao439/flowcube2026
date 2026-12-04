@@ -55,7 +55,7 @@ import { CURRENT_ERP_WEB_VERSION } from '@/constants/appVersion'
 import { isRemoteNewer, normalizeVersion } from '@/lib/appVersionCompare'
 import { toast } from '@/lib/toast'
 import { performSessionLogout } from '@/lib/authSession'
-import { getElectronBridge, isElectronRuntime, openDesktopUpdateCenter } from '@/lib/platform'
+import { getElectronBridge, openDesktopUpdateCenter } from '@/lib/platform'
 import { visibleAccountIdentity } from '@/lib/visibleAccountIdentity'
 import { formatDisplayDate } from '@/lib/dateTime'
 

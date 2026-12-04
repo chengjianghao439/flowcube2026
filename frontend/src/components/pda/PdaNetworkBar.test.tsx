@@ -66,8 +66,9 @@ test('仅存在当前站点的拆分待确认记录时也展示顶部黄色提�
   ]
   await renderBar()
   expect(host.textContent).toContain('有 1 个操作待确认')
-  const btn = host.querySelector('button[role="status"]') as HTMLButtonElement | null
+  const btn = host.querySelector('button') as HTMLButtonElement | null
   expect(btn).not.toBeNull()
+  expect(btn?.querySelector('[role="status"]')).not.toBeNull()
   await act(async () => { btn!.click() })
   expect(host.querySelector('[data-testid="path"]')?.textContent).toBe('/pda/pending-requests')
 })

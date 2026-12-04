@@ -23,9 +23,6 @@ function hasValidImageMagicBytes(buf, mime) {
   if (mime === 'image/webp') {
     return buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP'
   }
-  if (mime === 'image/svg+xml') {
-    return true
-  }
   return false
 }
 

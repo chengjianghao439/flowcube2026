@@ -188,17 +188,49 @@ test('未带业务码的 AppError 必须保留后端中文原因，不再兜底 
   assert.equal(withCode.body.code, 'PDA_WAREHOUSE_MISMATCH', '显式业务码必须保留')
 })
 
-test('已废弃设置键从列表隐藏且不接受写入', () => {
-  const source = read('backend/src/modules/settings/settings.service.js')
+test('已废弃设置键从列表隐藏且不接受写入', async () => {
+  const vm = require('node:vm')
+  const { createRequire } = require('node:module')
+  const filename = path.join(ROOT, 'backend/src/modules/settings/settings.service.js')
+  const localRequire = createRequire(filename)
   const deprecated = ['sale_prefix', 'purchase_prefix', 'stockcheck_prefix', 'code_digits',
     'code_prefix_customer', 'code_prefix_supplier', 'code_prefix_product']
-  for (const key of deprecated) {
-    assert.match(source, new RegExp(`'${key}'`), `废弃键 ${key} 必须登记在 DEPRECATED_SETTING_KEYS`)
+  const rows = [
+    { key_name: 'company_name', value: '极序', label: '企业全称', type: 'text', remark: null },
+    ...deprecated.map(key => ({ key_name: key, value: 'LEGACY', label: key, type: 'text', remark: null })),
+  ]
+  const writes = []
+  const query = async (sql, params) => {
+    if (sql.includes('FROM sys_settings')) return [rows]
+    if (/^\s*UPDATE sys_settings/.test(sql)) {
+      writes.push(params)
+      return [{ affectedRows: 1 }]
+    }
+    throw new Error(`Unexpected SQL: ${sql}`)
   }
-  assert.match(source, /rows\.filter\(r => !DEPRECATED_SETTING_KEYS\.has\(r\.key_name\)\)/,
-    '设置列表必须过滤废弃键')
-  assert.match(source, /entries\.filter\(\(\[key\]\) => !DEPRECATED_SETTING_KEYS\.has\(key\)\)/,
-    '批量保存必须跳过废弃键')
+  const conn = { beginTransaction: async () => {}, commit: async () => {}, rollback: async () => {}, release() {}, query }
+  const module_ = { exports: {} }
+  vm.runInNewContext(read('backend/src/modules/settings/settings.service.js'), {
+    module: module_,
+    exports: module_.exports,
+    require(id) {
+      if (id === '../../config/db') return { pool: { query, getConnection: async () => conn } }
+      return localRequire(id)
+    },
+  }, { filename })
+
+  const svc = module_.exports
+  for (const key of deprecated) {
+    assert.equal(svc.VISIBLE_SETTING_KEYS.has(key), false, `废弃键 ${key} 不得进入可见设置白名单`)
+  }
+  const { list, map } = await svc.getAll()
+  for (const key of deprecated) {
+    assert.equal(list.some(r => r.key_name === key), false, `设置列表必须过滤废弃键 ${key}`)
+    assert.equal(map[key], undefined, `设置 map 必须过滤废弃键 ${key}`)
+  }
+  const updates = Object.fromEntries(deprecated.map(key => [key, 'HACK']))
+  await svc.updateMany(updates)
+  assert.equal(writes.length, 0, '批量保存必须跳过全部废弃键，不得写入数据库')
 })
 
 test('执行期取消订单必须清零明细的已占/已派发投影', () => {

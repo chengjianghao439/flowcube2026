@@ -37,21 +37,10 @@ import {
   PackageCard,
   PackSkuProgressCard,
   TaskSelectStep,
+  UnprintedBoxesNotice,
   VoidPackageDialog,
 } from './pack/PackComponents'
-
-function readPositiveId(value: string | undefined | null): number {
-  const n = Number(value)
-  return Number.isInteger(n) && n > 0 ? n : 0
-}
-
-function packageLabelTraceMessage(job?: PackagePrintJob | null): string {
-  const hint = job?.dispatchHint ?? null
-  const clientOnline = hint?.clientOnline
-  if (clientOnline) return '箱贴已加入打印队列'
-  if (hint?.code === 'client_not_bound') return '箱贴已入队，打印机未绑定客户端'
-  return '箱贴已入队，打印客户端离线'
-}
+import { packageLabelTraceMessage, readPositiveId } from './pack/packHelpers'
 
 export default function PdaPackPage() {
   const navigate = useNavigate()
@@ -924,22 +913,7 @@ export default function PdaPackPage() {
               description="点击下方「新建箱子」开始打包"
             />
           )}
-          {allBoxesDone && unprintedBoxes.length > 0 ? (
-            /*
-              箱贴未打印成功时，完成打包会被系统拒绝（出库前置：箱贴必须有打印成功记录）。
-              这里把原因与出路直接摆出来，避免操作员只看到通用错误后反复无效重试。
-            */
-            <div role="status" className="rounded-2xl border border-warning/30 bg-warning/10 px-4 py-3 text-xs text-warning-ink space-y-1">
-              <p className="font-semibold">箱贴尚未打印完成，暂时不能进入待出库</p>
-              <p>
-                待处理箱：{unprintedBoxes.map(pkg => `${pkg.barcode}（${pkg.printStatus?.label ?? '未生成箱贴'}）`).join('、')}
-              </p>
-              <p className="text-warning-ink">
-                处理办法：点该箱的「打印箱贴」重新入队，或在 ERP「系统 → 条码打印查询 → 出库条码」重新打印；
-                若无出纸，请先启动绑定该打印机的极序 Flow 桌面端，客户端上线后会自动领取待派发任务。
-              </p>
-            </div>
-          ) : null}
+          {allBoxesDone && <UnprintedBoxesNotice boxes={unprintedBoxes} />}
         </div>
       </div>
 
