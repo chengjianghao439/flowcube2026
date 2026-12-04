@@ -28,13 +28,15 @@ import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
 import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
 import { stateConfirmedMessage, taskReachedStatus } from '@/lib/pdaCriticalState'
 import { formatPdaActionError, formatPdaErrorMessage } from '@/utils/displayFormatters'
+import { useAuthStore } from '@/store/authStore'
 
 /** 待出库退货任务每页条数。AGENTS.md §0.2：轮询页面的分页批量不得小于 100
  *  （批量越小，自动取齐按 ceil(总数/批量) 串行请求越多）。本页 15 秒轮询，故取 100。 */
 const RETURN_OUT_PAGE_SIZE = 100
 
 function shipVerifiedStorageKey(taskId: number) {
-  return `pda:ship:verified:${taskId}`
+  const uid = useAuthStore.getState().user?.id ?? 0
+  return `pda:ship:verified:${uid}:${taskId}`
 }
 
 function readStoredVerifiedBarcodes(taskId: number): string[] {
@@ -214,8 +216,8 @@ export default function PdaShipPage() {
     try {
       const res  = await getPackageByBarcodeApi(raw)
       const data = res!
-      if (warehouseStatus(data) === WT_STATUS.SHIPPED)   { err('该任务已完成出库'); return 'rejected' }
-      if (warehouseStatus(data) === WT_STATUS.CANCELLED) { err('该任务已取消'); return 'rejected' }
+      if (warehouseStatus(data) === WT_STATUS.SHIPPED)   { writeStoredVerifiedBarcodes(data.warehouseTaskId, []); err('该任务已完成出库'); return 'rejected' }
+      if (warehouseStatus(data) === WT_STATUS.CANCELLED) { writeStoredVerifiedBarcodes(data.warehouseTaskId, []); err('该任务已取消'); return 'rejected' }
 
       // 若当前已有正在逐箱核对的任务且已扫过箱子，禁止扫入其他任务的箱码造成混单漏核
       if (info && info.warehouseTaskId !== data.warehouseTaskId && verifiedBarcodes.length > 0) {
@@ -226,6 +228,7 @@ export default function PdaShipPage() {
       const isSameTask = info?.warehouseTaskId === data.warehouseTaskId
       setInfo(data)
       if (!canShip(data)) {
+        writeStoredVerifiedBarcodes(data.warehouseTaskId, [])
         setVerifiedBarcodes([])
         setLastScannedBarcode(null)
         err(shipBlockedMessage(data))

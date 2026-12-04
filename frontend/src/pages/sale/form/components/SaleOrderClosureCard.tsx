@@ -70,9 +70,15 @@ export function SaleOrderClosureCard({ order }: { order: SaleOrder }) {
               <div className="flex justify-between"><span className="text-muted-foreground">待收余额</span><span className={ar.balance > 0 ? 'font-semibold text-warning-ink' : 'text-muted-foreground'}>{money(ar.balance)}</span></div>
               {ar.dueDate && <div className="flex justify-between"><span className="text-muted-foreground">到期日</span><span>{formatDisplayDate(ar.dueDate)}</span></div>}
               {can(PERMISSIONS.PAYMENT_VIEW) && (
-                <Button size="sm" variant="link" className="h-auto p-0 pt-1 text-xs" onClick={() => openTarget('/payments/receivable', `?keyword=${encodeURIComponent(order.orderNo)}`)}>
-                  查看应收账款
-                </Button>
+                ar.settlementType === 2 ? (
+                  <Button size="sm" variant="link" className="h-auto p-0 pt-1 text-xs" onClick={() => openTarget('/reports/reconciliation/receivable', '', '月结应收对账')}>
+                    查看月结对账
+                  </Button>
+                ) : (
+                  <Button size="sm" variant="link" className="h-auto p-0 pt-1 text-xs" onClick={() => openTarget('/payments/receivable', `?docNo=${encodeURIComponent(order.orderNo)}`)}>
+                    查看应收账款
+                  </Button>
+                )
               )}
             </div>
           ) : (
@@ -128,7 +134,7 @@ export function SaleOrderClosureCard({ order }: { order: SaleOrder }) {
                 </div>
               ))}
               {can(PERMISSIONS.INVOICE_VIEW) && (
-                <Button size="sm" variant="link" className="h-auto p-0 pt-1 text-xs" onClick={() => openTarget('/accounting/invoices', `?keyword=${encodeURIComponent(order.orderNo)}`)}>
+                <Button size="sm" variant="link" className="h-auto p-0 pt-1 text-xs" onClick={() => openTarget('/accounting/invoices', `?invoiceType=2&keyword=${encodeURIComponent(order.orderNo)}`)}>
                   查看发票台账
                 </Button>
               )}

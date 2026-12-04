@@ -346,11 +346,13 @@ async function findAll({
 
   const [rows] = await conn.query(
     `SELECT s.*, (SELECT COUNT(*) FROM reconciliation_statement_items i WHERE i.statement_id = s.id) AS item_count,
+            COALESCE(agg.matched_item_count, 0) AS matched_item_count,
             COALESCE(agg.real_total, 0) AS real_total, COALESCE(agg.real_paid, 0) AS real_paid,
             COALESCE(agg.pending_payable_count, 0) AS pending_payable_count
        FROM reconciliation_statements s
        LEFT JOIN (
          SELECT i.statement_id,
+                COUNT(*) AS matched_item_count,
                 SUM(r.total_amount) AS real_total,
                 SUM(r.paid_amount)  AS real_paid,
                 SUM(CASE WHEN r.type = 1 AND r.balance > 0 AND COALESCE(r.confirm_status, 0) <> 1 THEN 1 ELSE 0 END) AS pending_payable_count
@@ -367,7 +369,7 @@ async function findAll({
   // 补应收会改下属账款 total_amount/paid_amount，但这些路径不触发 refreshSettlement，存储在
   // reconciliation_statements 上的投影会过期，导致列表总额与详情对不上、导出的对账额与系统实时值不符。
   // （minAmount/maxAmount 仍按入单时的存储额筛选，属辅助筛选，不追求与实时显示完全一致。）
-  const list = rows.map(r => fmt(realShaped(r, { total: r.real_total, paid: r.real_paid, itemCount: r.item_count })))
+  const list = rows.map(r => fmt(realShaped(r, { total: r.real_total, paid: r.real_paid, itemCount: r.matched_item_count })))
   return { list, pagination: { page: p, pageSize: ps, total } }
 }
 
@@ -413,8 +415,9 @@ async function readDetail(conn, id, trace) {
   // 会与自身明细对不上：明细显示已收 100，抬头却还写未核销）
   const realTotal = items.reduce((a, x) => a + moneyUnits(x.total_amount ?? 0), 0n)
   const realPaid = items.reduce((a, x) => a + moneyUnits(x.paid_amount ?? 0), 0n)
+  const matchedItemCount = items.filter(x => x.total_amount != null).length
   return {
-    ...fmt(realShaped(row, { total: moneyText(realTotal), paid: moneyText(realPaid), itemCount: items.length })),
+    ...fmt(realShaped(row, { total: moneyText(realTotal), paid: moneyText(realPaid), itemCount: matchedItemCount })),
     items: items.map(x => ({
       recordId: Number(x.record_id),
       orderId: x.order_id == null ? null : Number(x.order_id),

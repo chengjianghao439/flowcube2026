@@ -188,7 +188,19 @@ export default function RefundsPage() {
         open={createOpen}
         initialSaleOrderNo={prefillSaleOrderNo}
         initialAmount={prefillAmount}
-        onClose={() => { setCreateOpen(false); setPrefillSaleOrderNo(''); setPrefillAmount('') }}
+        onClose={() => {
+          setCreateOpen(false)
+          setPrefillSaleOrderNo('')
+          setPrefillAmount('')
+          consumedSearchRef.current = ''
+          if (location.search.includes('openCreate=')) {
+            const p = new URLSearchParams(location.search)
+            p.delete('openCreate')
+            p.delete('amount')
+            const next = p.toString()
+            navigate(next ? `/refunds?${next}` : '/refunds', { replace: true })
+          }
+        }}
       />
       <RefundDetailDialog open={!!detailId} onClose={() => setDetailId(null)} id={detailId} />
       <RefundQueryDialog
@@ -207,10 +219,11 @@ function CreateRefundDialog({ open, initialSaleOrderNo = '', initialAmount = '',
   const { can } = usePermission()
   const fieldId = useId()
   const formRef = useRef<HTMLDivElement>(null)
+  const canViewAccounts = can(PERMISSIONS.FINANCE_ACCOUNT_VIEW)
   const { data: accounts } = useQuery({
     queryKey: ['finance-accounts-active'],
     queryFn: getActiveAccountsApi,
-    enabled: open && can(PERMISSIONS.FINANCE_ACCOUNT_VIEW),
+    enabled: open && canViewAccounts,
   })
   const create = useCreateRefund()
   const [saleOrderNo, setSaleOrderNo] = useState('')
@@ -287,15 +300,21 @@ function CreateRefundDialog({ open, initialSaleOrderNo = '', initialAmount = '',
             </div>
             <div className="space-y-1" data-entry-field="account">
               <Label htmlFor={`${fieldId}-account`}>退款账户</Label>
-              <Select value={accountId || '__none__'} onValueChange={(v) => setAccountId(v === '__none__' ? '' : v)}>
+              <Select value={accountId || '__none__'} onValueChange={(v) => setAccountId(v === '__none__' ? '' : v)} disabled={!canViewAccounts}>
                 <SelectTrigger id={`${fieldId}-account`} className="h-9 w-full" aria-invalid={!!accountError} aria-describedby={accountError ? `${fieldId}-account-error` : undefined}>
-                  <SelectValue placeholder="请选择退款资金账户（必填）" />
+                  <SelectValue placeholder={canViewAccounts ? '请选择退款资金账户（必填）' : '缺少资金账户查看权限'} />
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="__none__">请选择</SelectItem>
                   {(accounts || []).map(a => <SelectItem key={a.id} value={String(a.id)}>{a.name}</SelectItem>)}
                 </SelectContent>
               </Select>
+              {!canViewAccounts && (
+                <p className="text-xs text-warning-ink">当前账号缺少资金账户查看权限（finance.account.view），请联系管理员授权后再创建退款单。</p>
+              )}
+              {canViewAccounts && accounts && accounts.length === 0 && (
+                <p className="text-xs text-warning-ink">暂无可用资金账户，请先在资金账户管理中启用主账套账户。</p>
+              )}
               <OrderFieldError id={`${fieldId}-account-error`}>{accountError}</OrderFieldError>
             </div>
             <div className="space-y-1">

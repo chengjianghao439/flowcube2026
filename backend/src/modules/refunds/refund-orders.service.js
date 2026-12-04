@@ -167,26 +167,26 @@ async function create(d, operator, scopeWarehouseIds = null, requestKey = null) 
     throw new AppError('请选择关联销售单', 400)
   }
   if (!Number.isFinite(amount) || amount <= 0) throw new AppError('退款金额必须大于 0', 400)
-  if (!Number.isInteger(accountId) || accountId <= 0) {
-    throw new AppError('请选择退款资金账户（退款必须落地资金流水与会计凭证）', 400, 'REFUND_ACCOUNT_REQUIRED')
-  }
 
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    // 反查并锁定销售单与应收账款（FOR UPDATE），避免并发超退或与核销竞态
+    // 严格遵守全局锁序（sale_orders → refund_orders → payment_records），与 execute() 对齐防 AB-BA 死锁；
+    // 且先做仓库范围校验再校验账户参数，防止越仓请求绕过 403 拿到参数校验提示。
     const cond = Number.isInteger(saleOrderId) && saleOrderId > 0 ? 'so.id = ?' : 'so.order_no = ?'
     const condParam = Number.isInteger(saleOrderId) && saleOrderId > 0 ? saleOrderId : saleOrderNo
     const [[sale]] = await conn.query(
-      `SELECT so.id AS sale_order_id, so.order_no, so.warehouse_id, so.customer_name, pr.id AS payment_record_id, pr.total_amount, pr.paid_amount, pr.balance
+      `SELECT so.id AS sale_order_id, so.order_no, so.warehouse_id, so.customer_name
          FROM sale_orders so
-         LEFT JOIN payment_records pr ON pr.type = 2 AND pr.order_id = so.id
         WHERE ${cond} AND so.deleted_at IS NULL
         FOR UPDATE`,
       [condParam],
     )
     if (!sale) throw new AppError('关联销售单不存在', 404)
     await assertSaleDocumentInScope(conn, scopeWarehouseIds, sale.sale_order_id, { entityName: '退款单', currentRead: true })
+    if (!Number.isInteger(accountId) || accountId <= 0) {
+      throw new AppError('请选择退款资金账户（退款必须落地资金流水与会计凭证）', 400, 'REFUND_ACCOUNT_REQUIRED')
+    }
     const requestState = requestKey
       ? await beginCreationOperationRequest(conn, {
         requestKey,
@@ -195,7 +195,7 @@ async function create(d, operator, scopeWarehouseIds = null, requestKey = null) 
         payload: {
           saleOrderId: Number(sale.sale_order_id),
           amount,
-          accountId: d.accountId ? Number(d.accountId) : null,
+          accountId,
           refundDate: d.refundDate || null,
           remark: d.remark || null,
         },
@@ -205,21 +205,34 @@ async function create(d, operator, scopeWarehouseIds = null, requestKey = null) 
       await conn.commit()
       return requestState.responseData
     }
-    if (sale.payment_record_id) for (const field of ['total_amount', 'paid_amount', 'balance']) storedCashCents(sale[field], `原账款${field}`)
-    const [[accountRow]] = await conn.query('SELECT id, is_active FROM finance_accounts WHERE id = ? AND deleted_at IS NULL', [accountId])
+    const [[accountRow]] = await conn.query('SELECT id, is_active, company_id FROM finance_accounts WHERE id = ? AND deleted_at IS NULL', [accountId])
     if (!accountRow || Number(accountRow.is_active) === 0) {
       throw new AppError('退款资金账户不存在或已停用', 400, 'REFUND_ACCOUNT_INVALID')
     }
-    const paid = Number(sale.paid_amount || 0)
-    // 扣减同销售单在途（草稿/已确认）退款单占用，避免重复开单合计超过已收金额
-    const [[pendingAgg]] = await conn.query(
-      `SELECT COALESCE(SUM(amount), 0) AS pending_amount
+    if (accountRow.company_id != null && Number(accountRow.company_id) !== 1) {
+      throw new AppError('退款仅允许使用主账套经营资金账户', 400, 'REFUND_ACCOUNT_INVALID')
+    }
+    // 先锁同销售单在途（草稿/已确认）退款单，再锁应收账款，与 execute() 保持 refund_orders → payment_records 单向锁序
+    const [pendingRows] = await conn.query(
+      `SELECT id, amount
          FROM refund_orders
         WHERE sale_order_id = ? AND status IN (1, 2) AND deleted_at IS NULL
+        ORDER BY id
         FOR UPDATE`,
       [sale.sale_order_id],
     )
-    const pendingRefund = Number(pendingAgg?.pending_amount || 0)
+    const [[prRow]] = await conn.query(
+      `SELECT id AS payment_record_id, total_amount, paid_amount, balance
+         FROM payment_records
+        WHERE type = 2 AND order_id = ?
+        FOR UPDATE`,
+      [sale.sale_order_id],
+    )
+    if (prRow?.payment_record_id) {
+      for (const field of ['total_amount', 'paid_amount', 'balance']) storedCashCents(prRow[field], `原账款${field}`)
+    }
+    const paid = Number(prRow?.paid_amount || 0)
+    const pendingRefund = pendingRows.reduce((s, r) => s + Number(r.amount || 0), 0)
     const availableRefund = Math.max(0, Math.round((paid - pendingRefund) * 100) / 100)
     if (amount > availableRefund + 1e-6) {
       throw new AppError(
@@ -238,7 +251,7 @@ async function create(d, operator, scopeWarehouseIds = null, requestKey = null) 
           payment_record_id, account_id, refund_date, remark, operator_id, operator_name)
        VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`,
       [refundNo, sale.sale_order_id, sale.order_no, sale.customer_name, amount,
-       sale.payment_record_id || null, d.accountId || null, d.refundDate || null, d.remark || null,
+       prRow?.payment_record_id || null, accountId, d.refundDate || null, d.remark || null,
        operator?.userId || null, operator?.realName || operator?.username || null],
     )
     const result = { id: r.insertId, refundNo }

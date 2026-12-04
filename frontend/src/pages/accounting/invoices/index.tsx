@@ -6,8 +6,10 @@ import { DatePicker } from '@/components/shared/DatePicker'
  * 进项/销项发票池 + 录入 + 认证/抵扣/红冲台账。发票与业务单弱关联，税额只在凭证映射时拆分。
  * 前端不算会计（税额拆分/凭证一律后端）；本页仅按税率给录入做价税辅助计算。
  */
-import { useMemo, useState, useEffect, useId, useCallback } from 'react'
+import { useMemo, useState, useEffect, useId, useCallback, useContext, useRef } from 'react'
+import { useLocation } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
+import { TabPathContext } from '@/components/layout/TabPathContext'
 import { QueryChips } from '@/components/shared/QueryChips'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -173,10 +175,23 @@ function InvoiceDialog({ open, invoiceType, edit, onClose }: { open: boolean; in
 // ─── 主页面 ───────────────────────────────────────────────────────────────────
 export default function InvoicesPage() {
   const { can } = usePermission()
+  const location = useLocation()
+  const tabPath = useContext(TabPathContext)
+  const rawSearch = (tabPath?.includes('?') ? tabPath.slice(tabPath.indexOf('?')) : '') || location.search || ''
   const canManage = can(PERMISSIONS.INVOICE_MANAGE)
   const [invoiceType, setInvoiceType] = useState(1)
   const [keyword, setKeyword] = useState('')
   const [status, setStatus] = useState('')
+  const consumedSearchRef = useRef('')
+  useEffect(() => {
+    if (!rawSearch || consumedSearchRef.current === rawSearch) return
+    const params = new URLSearchParams(rawSearch)
+    const kw = (params.get('keyword') || '').trim()
+    const tp = Number(params.get('invoiceType'))
+    consumedSearchRef.current = rawSearch
+    if (tp === 1 || tp === 2) setInvoiceType(tp)
+    if (kw) setKeyword(kw)
+  }, [rawSearch])
   const [queryOpen, setQueryOpen] = useState(false)
   const initialQuery = useMemo(() => ({ keyword, status }), [keyword, status])
   const query = useMemo(() => ({ invoiceType, keyword: keyword || undefined, status: status ? Number(status) : undefined, page: 1, pageSize: PAGE_SIZE }), [invoiceType, keyword, status])

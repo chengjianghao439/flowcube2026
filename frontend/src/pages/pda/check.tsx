@@ -58,7 +58,7 @@ function TaskSelectStep({
     queryFn: () => getTasksApi({ status: WT_STATUS.CHECKING, pageSize: 200 }),
   })
 
-  const tasks = (data?.list ?? []).filter(t => !t.cancelRequestedAt && !t.adjustmentRequestedAt)
+  const tasks = (data?.list ?? []).filter(t => !t.cancelRequestedAt && !t.adjustmentPending && !t.adjustmentRequestedAt)
 
   return (
     <div className="flex min-h-screen flex-col bg-background">

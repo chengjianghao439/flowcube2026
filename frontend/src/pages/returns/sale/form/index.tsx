@@ -845,11 +845,22 @@ function DetailView({ returnId }: { returnId: number; closeTab: () => void; tabP
 
   async function handleConfirm() {
     if (!canConfirm) return
+    const applyRefundGuidance = (code?: string, message?: string, payload?: { saleOrderNo?: string; suggestedRefundAmount?: number }) => {
+      if (code === 'SALE_RETURN_REFUND_REQUIRED') {
+        setRefundGuidance({
+          saleOrderNo: payload?.saleOrderNo || ret?.saleOrderNo || '',
+          suggestedRefundAmount: payload?.suggestedRefundAmount,
+          message: message || '该销售单已收款超过退货后应收，请先办理客户退款后再确认退货。',
+        })
+      }
+    }
     try {
       setPending(true)
       setRefundGuidance(null)
       if (isKit) {
-        const answer = await facts.perform('confirm')
+        const answer = await facts.perform('confirm', ({ code, message, data }) => {
+          applyRefundGuidance(code, message, data as { saleOrderNo?: string; suggestedRefundAmount?: number } | undefined)
+        })
         if (!answer) return
       } else await confirmSaleReturnApi(returnId)
       assertKitReadOwner(detailOwner)
@@ -857,14 +868,16 @@ function DetailView({ returnId }: { returnId: number; closeTab: () => void; tabP
       await qc.invalidateQueries({ queryKey: ['returns'] })
       toast.success('已确认，已派发到 PDA')
     } catch (e: unknown) {
-      const resp = (e as { response?: { data?: { code?: string; message?: string; data?: { saleOrderNo?: string; suggestedRefundAmount?: number } } } })?.response?.data
-      if (resp?.code === 'SALE_RETURN_REFUND_REQUIRED') {
-        setRefundGuidance({
-          saleOrderNo: resp.data?.saleOrderNo || ret?.saleOrderNo || '',
-          suggestedRefundAmount: resp.data?.suggestedRefundAmount,
-          message: resp.message || '该销售单已收款超过退货后应收，请先办理客户退款后再确认退货。',
-        })
+      const err = e as {
+        code?: string
+        message?: string
+        data?: { saleOrderNo?: string; suggestedRefundAmount?: number }
+        response?: { code?: string; message?: string; data?: { code?: string; message?: string; saleOrderNo?: string; suggestedRefundAmount?: number; data?: { saleOrderNo?: string; suggestedRefundAmount?: number } } }
       }
+      const code = err?.code ?? err?.response?.code ?? err?.response?.data?.code
+      const payload = err?.data ?? err?.response?.data?.data ?? err?.response?.data
+      const msg = err?.message ?? err?.response?.message ?? err?.response?.data?.message
+      applyRefundGuidance(code, msg, payload)
     } finally { setPending(false); setConfirmOpen(false) }
   }
   async function handleCancel() {

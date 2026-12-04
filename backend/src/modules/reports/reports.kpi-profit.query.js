@@ -42,7 +42,7 @@ async function fetchProfitAnalysisRows({ startDate = null, endDate = null, scope
   const effGrossExpr = 'CASE WHEN so.status = 4 THEN soi.amount ELSE ROUND(COALESCE(soi.shipped_qty, 0) * soi.unit_price, 2) END'
   const shippedOrderNetExpr = `CASE WHEN so.status = 4
     THEN GREATEST(0, GREATEST(0, so.total_amount) - GREATEST(0, COALESCE(so.discount_amount, 0)))
-    ELSE GREATEST(0, COALESCE(SUM(${effGrossExpr}), 0) - GREATEST(0, COALESCE(so.discount_amount, 0)) * COALESCE(SUM(${effGrossExpr}), 0) / NULLIF(GREATEST(0, so.total_amount), 0))
+    ELSE GREATEST(0, COALESCE(SUM(${effGrossExpr}), 0) - COALESCE(GREATEST(0, COALESCE(so.discount_amount, 0)) * COALESCE(SUM(${effGrossExpr}), 0) / NULLIF(GREATEST(0, so.total_amount), 0), 0))
   END`
   const orderReturnRevExpr = `COALESCE((
     SELECT SUM(sr.total_amount)
@@ -68,6 +68,7 @@ async function fetchProfitAnalysisRows({ startDate = null, endDate = null, scope
 
   const saleOrderSql = `SELECT
        so.id, so.order_no, so.customer_name, so.warehouse_name, so.created_at, so.status,
+       (${shippedOrderNetExpr}) AS shipped_net_amount,
        GREATEST(0, (${shippedOrderNetExpr}) - (${orderReturnRevExpr})) AS total_amount,
        COALESCE(SUM(${effGrossExpr}), 0) AS items_amount,
        GREATEST(0, COALESCE(SUM((${effQtyExpr}) * COALESCE(soi.cost_snapshot, NULLIF(p.cost_price, 0), 0)), 0) - (${orderReturnCostExpr})) AS cost_amount,
@@ -82,6 +83,7 @@ async function fetchProfitAnalysisRows({ startDate = null, endDate = null, scope
 
   const productEffQty = 'CASE WHEN so.status = 4 THEN soi.quantity ELSE COALESCE(soi.shipped_qty, 0) END'
   const productEffGross = 'CASE WHEN so.status = 4 THEN soi.amount ELSE ROUND(COALESCE(soi.shipped_qty, 0) * soi.unit_price, 2) END'
+  const lineRetMatchCond = `(sri.sale_item_id = soi.id OR (sri.sale_item_id IS NULL AND sri.product_id = soi.product_id AND soi.id = (SELECT MIN(soi_m.id) FROM sale_order_items soi_m WHERE soi_m.order_id = so.id AND soi_m.product_id = soi.product_id)))`
   const lineRetQtyExpr = `COALESCE((
     SELECT SUM(COALESCE(rti_agg.good_qty, sri.quantity))
     FROM sale_returns sr
@@ -93,9 +95,28 @@ async function fetchProfitAnalysisRows({ startDate = null, endDate = null, scope
       GROUP BY rti.return_item_id
     ) rti_agg ON rti_agg.return_item_id = sri.id
     WHERE sr.sale_order_id = so.id AND sr.status = 3 AND sr.deleted_at IS NULL
-      AND (sri.sale_item_id = soi.id OR (sri.sale_item_id IS NULL AND sri.product_id = soi.product_id))
+      AND ${lineRetMatchCond}
   ), 0)`
-  const productRevenue = `COALESCE(SUM(so.total_amount * (${productEffGross}) / NULLIF(so.items_amount, 0)), 0)`
+  const lineRetRevExpr = `COALESCE((
+    SELECT SUM(
+      CASE
+        WHEN rti_agg.good_qty IS NOT NULL AND sri.quantity > 0
+          THEN ROUND(sri.amount * rti_agg.good_qty / sri.quantity, 2)
+        ELSE sri.amount
+      END
+    )
+    FROM sale_returns sr
+    INNER JOIN sale_return_items sri ON sri.return_id = sr.id
+    LEFT JOIN (
+      SELECT rti.return_item_id, SUM(GREATEST(0, rti.checked_qty - rti.rejected_qty)) AS good_qty
+      FROM return_task_items rti
+      INNER JOIN return_tasks rt ON rt.id = rti.task_id AND rt.return_type = 'sale' AND rt.deleted_at IS NULL
+      GROUP BY rti.return_item_id
+    ) rti_agg ON rti_agg.return_item_id = sri.id
+    WHERE sr.sale_order_id = so.id AND sr.status = 3 AND sr.deleted_at IS NULL
+      AND ${lineRetMatchCond}
+  ), 0)`
+  const productRevenue = `COALESCE(SUM(GREATEST(0, COALESCE(so.shipped_net_amount * (${productEffGross}) / NULLIF(so.items_amount, 0), 0) - (${lineRetRevExpr}))), 0)`
   const productCost = `COALESCE(SUM(GREATEST(0, (${productEffQty}) - (${lineRetQtyExpr})) * COALESCE(soi.cost_snapshot, NULLIF(p.cost_price, 0), 0)), 0)`
 
   // 分两批有限并发（3 + 4），既显著降低响应延迟又避免单请求打满 3.5 GiB 主机连接池。
@@ -232,7 +253,7 @@ function kpiSalesQuery(start, end, scopeWarehouseIds) {
   const effGross = 'CASE WHEN so.status = 4 THEN soi.amount ELSE ROUND(COALESCE(soi.shipped_qty, 0) * soi.unit_price, 2) END'
   const shippedNet = `CASE WHEN so.status = 4
     THEN GREATEST(0, GREATEST(0, so.total_amount) - GREATEST(0, COALESCE(so.discount_amount, 0)))
-    ELSE GREATEST(0, COALESCE(SUM(${effGross}), 0) - GREATEST(0, COALESCE(so.discount_amount, 0)) * COALESCE(SUM(${effGross}), 0) / NULLIF(GREATEST(0, so.total_amount), 0))
+    ELSE GREATEST(0, COALESCE(SUM(${effGross}), 0) - COALESCE(GREATEST(0, COALESCE(so.discount_amount, 0)) * COALESCE(SUM(${effGross}), 0) / NULLIF(GREATEST(0, so.total_amount), 0), 0))
   END`
   const retRev = `COALESCE((
     SELECT SUM(sr.total_amount)

@@ -75,7 +75,7 @@ export function CustomerPerformanceDialog({ customer, onClose }: Props) {
                 <div className="mt-0.5 text-xs text-muted-foreground tabular-nums">
                   {canViewSale && data.unpaidReceivableAmount != null
                     ? `未收 ${money(data.unpaidReceivableAmount)}`
-                    : data.overdueReceivableCount > 0 ? `逾期 ${data.overdueReceivableCount} 笔` : '无逾期应收'}
+                    : (data.overdueReceivableCount ?? 0) > 0 ? `逾期 ${data.overdueReceivableCount} 笔` : '无逾期应收'}
                 </div>
               </div>
               <div className="rounded-lg border bg-muted/20 p-3">
@@ -91,7 +91,7 @@ export function CustomerPerformanceDialog({ customer, onClose }: Props) {
                 <div className="text-xs text-muted-foreground">履约完成 / 逾期</div>
                 <div className="mt-1 text-lg font-semibold tabular-nums">{data.completedCount} 单</div>
                 <div className="mt-0.5 text-xs text-muted-foreground tabular-nums">
-                  部分结案 {data.partialCloseCount} · 逾期 {data.overdueReceivableCount} 笔
+                  部分结案 {data.partialCloseCount ?? 0} · 逾期 {data.overdueReceivableCount ?? 0} 笔
                 </div>
               </div>
             </div>

@@ -35,12 +35,13 @@ import PdaNextStep from '@/components/pda/PdaNextStep'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import {
   PackageCard,
+  PackQtyModeBar,
   PackSkuProgressCard,
   TaskSelectStep,
   UnprintedBoxesNotice,
   VoidPackageDialog,
 } from './pack/PackComponents'
-import { packageLabelTraceMessage, readPositiveId } from './pack/packHelpers'
+import { packageLabelTraceMessage, readPositiveId, resolveScanPackQty, type PackQtyMode } from './pack/packHelpers'
 
 export default function PdaPackPage() {
   const navigate = useNavigate()
@@ -55,7 +56,7 @@ export default function PdaPackPage() {
   const [completedTaskId, setCompletedTaskId] = useState<number | null>(null)
   const [shipTaskId, setShipTaskId] = useState<number | null>(null)
   const [voidConfirmPkg, setVoidConfirmPkg] = useState<Package | null>(null)
-  const [packQtyMode, setPackQtyMode] = useState<'one' | 'remaining' | 'custom'>('one')
+  const [packQtyMode, setPackQtyMode] = useState<PackQtyMode>('one')
   const [customPackQty, setCustomPackQty] = useState('')
 
   // 路由切换任务或返回任务列表（routeTaskId===0）时清空上一任务的选中箱子与状态，防止跨任务串箱或返回键卡死
@@ -69,6 +70,8 @@ export default function PdaPackPage() {
     }
     setActivePackageId(null)
     setVoidConfirmPkg(null)
+    setPackQtyMode('one')
+    setCustomPackQty('')
   }, [routeTaskId])
 
   const taskId = routeTaskId || task?.id || 0
@@ -80,6 +83,8 @@ export default function PdaPackPage() {
     setActivePackageId(null)
     setCompletedTaskId(null)
     setShipTaskId(null)
+    setPackQtyMode('one')
+    setCustomPackQty('')
     navigate('/pda/pack')
   }, [navigate])
 
@@ -617,45 +622,9 @@ export default function PdaPackPage() {
     // 这里**不传 qty**——工人扫一张标签就该把这张标签的货全放进去，不是 1 件。
     if (parsed.type === 'container') return submitAdd({ labelBarcode: raw.trim() })
     if (parsed.type !== 'product' && parsed.type !== 'unknown') { err('扫描商品条码或取货标签'); return 'rejected' }
-    // 商品码路径支持 +1（默认）、装入剩余全部（适配小数/大批量）、自定义数量（最多两位小数）
-    const normalizedCode = raw.trim()
-    let qtyToAdd = 1
-    if (packQtyMode === 'remaining') {
-      const matchedItems = (taskDetail.items ?? []).filter(
-        it => (it.productCode || '').trim().toUpperCase() === normalizedCode.toUpperCase(),
-      )
-      if (!matchedItems.length) {
-        err(`本任务不含条码 ${normalizedCode} 对应的商品，请核对后重扫`)
-        return 'rejected'
-      }
-      const productId = matchedItems[0].productId
-      const targetQty = matchedItems.reduce(
-        (sum, it) => sum + (Number(it.pickedQty ?? 0) > 0 ? Number(it.pickedQty) : Number(it.requiredQty ?? 0)),
-        0,
-      )
-      const packedQty = packages
-        .filter(p => p.status !== 3)
-        .reduce((sum, p) => sum + (p.items ?? []).filter(i => i.productId === productId).reduce((s, i) => s + Number(i.qty ?? 0), 0), 0)
-      const remaining = Math.round((targetQty - packedQty) * 100) / 100
-      if (!(remaining > 0)) {
-        err('该商品待装余量为 0，请核对装箱进度')
-        return 'rejected'
-      }
-      qtyToAdd = remaining
-    } else if (packQtyMode === 'custom') {
-      const trimmed = customPackQty.trim()
-      if (!/^\d+(?:\.\d{1,2})?$/.test(trimmed)) {
-        err('请输入大于 0 且最多两位小数的自定义装箱数量')
-        return 'rejected'
-      }
-      const parsedQty = Number(trimmed)
-      if (!Number.isFinite(parsedQty) || parsedQty <= 0) {
-        err('自定义装箱数量必须大于 0')
-        return 'rejected'
-      }
-      qtyToAdd = parsedQty
-    }
-    return submitAdd({ productCode: raw, qty: qtyToAdd })
+    const qtyRes = resolveScanPackQty(raw, packQtyMode, customPackQty, taskDetail.items, packages)
+    if (!qtyRes.ok) { err(qtyRes.error); return 'rejected' }
+    return submitAdd({ productCode: raw, qty: qtyRes.qty })
   }, [activePackageId, err, anyBlockedReason, anySubmitBlocked, onlineBlocked, taskDetail, taskLoading, submitAdd, packQtyMode, customPackQty, packages])
 
   const recoveryBlockedReason =
@@ -959,40 +928,12 @@ export default function PdaPackPage() {
       <PdaBottomBar>
         {activePackageId && (
           <div className="space-y-1.5">
-            <div className="flex items-center gap-1.5 text-xs">
-              <span className="shrink-0 text-muted-foreground">商品码数量</span>
-              {([
-                ['one', '+1'],
-                ['remaining', '装入剩余'],
-                ['custom', '自定义'],
-              ] as const).map(([mode, label]) => (
-                <button
-                  key={mode}
-                  type="button"
-                  onClick={() => setPackQtyMode(mode)}
-                  className={`min-h-8 rounded-md border px-2.5 text-xs font-medium transition-colors ${
-                    packQtyMode === mode
-                      ? 'border-primary bg-primary text-primary-foreground'
-                      : 'border-border bg-card text-foreground'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-              {packQtyMode === 'custom' && (
-                <input
-                  type="number"
-                  inputMode="decimal"
-                  step="0.01"
-                  min="0.01"
-                  value={customPackQty}
-                  onChange={e => setCustomPackQty(e.target.value)}
-                  placeholder="数量"
-                  aria-label="自定义装箱数量"
-                  className="h-8 w-20 rounded-md border border-border bg-background px-2 text-xs tabular-nums text-foreground"
-                />
-              )}
-            </div>
+            <PackQtyModeBar
+              mode={packQtyMode}
+              customQty={customPackQty}
+              onModeChange={setPackQtyMode}
+              onCustomQtyChange={setCustomPackQty}
+            />
             <PdaScanner onScan={handleScan} placeholder="扫描商品条码或取货标签" busy={addAction.phase === 'submitting'} disabled={anySubmitBlocked || onlineBlocked || pkgLoading || pkgError} onDuplicate={() => err('重复扫码，请稍候')} />
           </div>
         )}

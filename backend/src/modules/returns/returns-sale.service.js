@@ -13,6 +13,7 @@ const { getRequestId } = require('../../utils/requestContext')
 const { beginCreationOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { genNo, adjustPaymentRecordForReturn, assertReturnPaymentHeadroom } = require('./returns.helpers')
 const { scopeFilter, assertInScope } = require('../../utils/warehouseScope')
+const { assertSaleDocumentInScope } = require('../../utils/saleDocumentScope')
 const { foldEntryItems } = require('../../utils/unitConversion')  // 多单位折算（文档03 Phase4a，退货按箱）
 const { normalizePagination } = require('../../utils/pagination')
 
@@ -214,7 +215,7 @@ async function findAllSR({ page=1, pageSize=20, keyword='', saleOrderNo='', stat
   }), pagination:{page,pageSize:ps,total} }
 }
 
-async function findByIdSR(id, scopeWarehouseIds = null, includeExecution = false) {
+async function findByIdSR(id, scopeWarehouseIds = null, includeExecution = false, { canViewRefunds = true } = {}) {
   const [rows]=await pool.query('SELECT sr.*, EXISTS (SELECT 1 FROM sale_ordinary_return_bases b WHERE b.order_id=sr.sale_order_id AND b.order_id=sr.ordinary_net_basis_order_id) AS has_ordinary_net_source FROM sale_returns sr WHERE sr.id=? AND sr.deleted_at IS NULL',[id])
   if(!rows[0]) throw new AppError('退货单不存在',404)
   assertInScope(scopeWarehouseIds, rows[0].warehouse_id, '销售退货单')
@@ -258,8 +259,8 @@ async function findByIdSR(id, scopeWarehouseIds = null, includeExecution = false
       ret.saleOrderNo = source?.order_no ?? null
     }
     ret.executedAmount = null
-    ret.executedAt = null
-    ret.postingBasisDate = null
+    ret.executedAt = rows[0].executed_at || null
+    ret.postingBasisDate = Number(ret.status) === 3 ? (rows[0].executed_at || rows[0].updated_at) : null
     if (Number(ret.status) === 3 && ret.task?.status === 5) {
       const [events] = await pool.query(
         `SELECT JSON_EXTRACT(payload_json, '$.taskId') AS taskId,
@@ -272,8 +273,8 @@ async function findByIdSR(id, scopeWarehouseIds = null, includeExecution = false
       const event = events[0]
       if (events.length === 1 && Number(event.taskId) === ret.task.id && /^\d+(?:\.\d{1,4})?$/.test(String(event.amount))) {
         ret.executedAmount = Number(event.amount)
-        ret.executedAt = event.created_at
-        ret.postingBasisDate = rows[0].updated_at
+        ret.executedAt = rows[0].executed_at || event.created_at
+        ret.postingBasisDate = rows[0].executed_at || rows[0].updated_at
       }
     }
   }
@@ -312,28 +313,40 @@ async function findByIdSR(id, scopeWarehouseIds = null, includeExecution = false
   } else {
     ret.reverseTask = null
   }
-  if (ret.saleOrderId) {
-    const [refundRows] = await pool.query(
-      `SELECT ro.id, ro.refund_no, ro.status, ro.amount, ro.account_id, fa.name AS account_name,
-              ro.refund_date, ro.created_at
-         FROM refund_orders ro
-         LEFT JOIN finance_accounts fa ON fa.id = ro.account_id
-        WHERE ro.sale_order_id = ? AND ro.deleted_at IS NULL
-        ORDER BY ro.id DESC`,
-      [ret.saleOrderId],
-    )
-    const RF_STATUS_NAME = { 1: '草稿', 2: '已确认', 3: '已完成', 4: '已取消' }
-    ret.refundOrders = refundRows.map(rf => ({
-      id: Number(rf.id),
-      refundNo: rf.refund_no,
-      status: Number(rf.status),
-      statusName: RF_STATUS_NAME[Number(rf.status)] || String(rf.status),
-      amount: Number(rf.amount || 0),
-      accountId: rf.account_id ? Number(rf.account_id) : null,
-      accountName: rf.account_name || null,
-      refundDate: rf.refund_date || null,
-      createdAt: rf.created_at,
-    }))
+  if (ret.saleOrderId && canViewRefunds) {
+    let saleOrderInScope = true
+    if (Array.isArray(scopeWarehouseIds)) {
+      try {
+        await assertSaleDocumentInScope(pool, scopeWarehouseIds, ret.saleOrderId, { entityName: '退款单' })
+      } catch {
+        saleOrderInScope = false
+      }
+    }
+    if (saleOrderInScope) {
+      const [refundRows] = await pool.query(
+        `SELECT ro.id, ro.refund_no, ro.status, ro.amount, ro.account_id, fa.name AS account_name,
+                ro.refund_date, ro.created_at
+           FROM refund_orders ro
+           LEFT JOIN finance_accounts fa ON fa.id = ro.account_id
+          WHERE ro.sale_order_id = ? AND ro.deleted_at IS NULL
+          ORDER BY ro.id DESC`,
+        [ret.saleOrderId],
+      )
+      const RF_STATUS_NAME = { 1: '草稿', 2: '已确认', 3: '已完成', 4: '已取消' }
+      ret.refundOrders = refundRows.map(rf => ({
+        id: Number(rf.id),
+        refundNo: rf.refund_no,
+        status: Number(rf.status),
+        statusName: RF_STATUS_NAME[Number(rf.status)] || String(rf.status),
+        amount: Number(rf.amount || 0),
+        accountId: rf.account_id ? Number(rf.account_id) : null,
+        accountName: rf.account_name || null,
+        refundDate: rf.refund_date || null,
+        createdAt: rf.created_at,
+      }))
+    } else {
+      ret.refundOrders = []
+    }
   } else {
     ret.refundOrders = []
   }
@@ -700,12 +713,22 @@ async function enterSaleReturnReverse(conn, { retRow, operator, linkedTasks }) {
   // 这些容器从未计入库存（不是 ACTIVE），作废不需要回滚任何数量。
   const taskIds = linkedTasks.map(t => Number(t.id))
   if (taskIds.length) {
-    await conn.query(
-      `UPDATE inventory_containers SET status = ?
+    const [voidContainers] = await conn.query(
+      `SELECT id FROM inventory_containers
         WHERE source_ref_type = 'sale_return' AND source_ref_id IN (?)
-          AND status IN (?, ?, ?) AND deleted_at IS NULL`,
-      [CONTAINER_STATUS.VOID, taskIds, CONTAINER_STATUS.PENDING_QA, CONTAINER_STATUS.PENDING_PUTAWAY, CONTAINER_STATUS.REJECTED],
+          AND status IN (?, ?, ?) AND deleted_at IS NULL
+        ORDER BY id FOR UPDATE`,
+      [taskIds, CONTAINER_STATUS.PENDING_QA, CONTAINER_STATUS.PENDING_PUTAWAY, CONTAINER_STATUS.REJECTED],
     )
+    if (voidContainers.length) {
+      const voidContainerIds = voidContainers.map(c => Number(c.id))
+      await conn.query(
+        'UPDATE inventory_containers SET status = ? WHERE id IN (?)',
+        [CONTAINER_STATUS.VOID, voidContainerIds],
+      )
+      const { voidPendingPrintJobsForContainers } = require('../print-jobs/print-jobs.dispatch')
+      await voidPendingPrintJobsForContainers(conn, voidContainerIds)
+    }
   }
 
   // 返货明细按「实际入库量」生成（per 退货明细行的 putaway_qty 汇总）。只取 qty>0 的行：
