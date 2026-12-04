@@ -53,7 +53,7 @@ export function SupplierPerformanceDialog({ supplier, onClose }: Props) {
               <div className="rounded-lg border bg-muted/20 p-3">
                 <div className="text-xs text-muted-foreground">累计有效采购单</div>
                 <div className="mt-1 text-lg font-semibold tabular-nums">{data.orderCount} 单</div>
-                {canViewPurchase && (
+                {canViewPurchase && data.totalOrderAmount != null && (
                   <div className="mt-0.5 text-xs text-muted-foreground tabular-nums">合计 {money(data.totalOrderAmount)}</div>
                 )}
               </div>
@@ -83,7 +83,7 @@ export function SupplierPerformanceDialog({ supplier, onClose }: Props) {
                   {data.returnRate != null ? `${data.returnRate}%` : '—'}
                 </div>
                 <div className="mt-0.5 text-xs text-muted-foreground tabular-nums">
-                  {data.returnCount} 单{canViewPurchase ? ` · ${money(data.returnAmount)}` : ''}
+                  {data.returnCount} 单{canViewPurchase && data.returnAmount != null ? ` · ${money(data.returnAmount)}` : ''}
                 </div>
               </div>
             </div>
@@ -127,7 +127,7 @@ export function SupplierPerformanceDialog({ supplier, onClose }: Props) {
                             </div>
                           </td>
                           {canViewPurchase && (
-                            <td className="px-3 py-2 text-right text-xs font-medium tabular-nums">{money(po.totalAmount)}</td>
+                            <td className="px-3 py-2 text-right text-xs font-medium tabular-nums">{po.totalAmount != null ? money(po.totalAmount) : '—'}</td>
                           )}
                         </tr>
                       ))}

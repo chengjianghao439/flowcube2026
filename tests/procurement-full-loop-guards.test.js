@@ -319,3 +319,43 @@ test('P1-2 结账完整性: 跨月分批采购双期间根凭证在 assertPeriod
     err => err && err.statusCode === 409 && err.code === 'ACCT_BUSINESS_VOUCHER_REQUIRED',
   )
 })
+
+test('供应商绩效接口: 无 PURCHASE_ORDER_VIEW 权限时服务端剥离采购与退货金额字段', async () => {
+  const file = path.resolve(__dirname, '../backend/src/modules/suppliers/suppliers.controller.js')
+  const sample = () => ({
+    supplierId: 1, supplierName: '甲', orderCount: 2, totalOrderAmount: 1200,
+    returnCount: 1, returnAmount: 100, onTimeRate: 100,
+    recentOrders: [{ id: 1, orderNo: 'PO1', totalAmount: 800 }],
+  })
+  const mod = { exports: {} }
+  vm.runInNewContext(fs.readFileSync(file, 'utf8'), {
+    module: mod,
+    require(id) {
+      if (id === './suppliers.service') return { getPerformance: async () => sample() }
+      if (id === '../../utils/response') return { successResponse: (_res, data) => data }
+      if (id === '../../middleware/auth') return { hasPermission: (req, code) => req.user?.roleId === 1 || (req.user?.permissions || []).includes(code) }
+      if (id === '../../constants/permissions') return { PERMISSIONS }
+      throw new Error('Unexpected require: ' + id)
+    },
+  }, { filename: file })
+
+  const restricted = await mod.exports.performance(
+    { params: { id: '1' }, user: { roleId: 2, permissions: [PERMISSIONS.SUPPLIER_VIEW] } },
+    {},
+    e => { throw e },
+  )
+  assert.equal(restricted.totalOrderAmount, null)
+  assert.equal(restricted.returnAmount, null)
+  assert.equal(restricted.recentOrders[0].totalAmount, null)
+  assert.equal(restricted.orderCount, 2)
+  assert.equal(restricted.onTimeRate, 100)
+
+  const allowed = await mod.exports.performance(
+    { params: { id: '1' }, user: { roleId: 3, permissions: [PERMISSIONS.SUPPLIER_VIEW, PERMISSIONS.PURCHASE_ORDER_VIEW] } },
+    {},
+    e => { throw e },
+  )
+  assert.equal(allowed.totalOrderAmount, 1200)
+  assert.equal(allowed.returnAmount, 100)
+  assert.equal(allowed.recentOrders[0].totalAmount, 800)
+})

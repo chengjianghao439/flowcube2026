@@ -218,7 +218,7 @@ async function createManual({ type, orderNo, partyId = null, partyName, totalAmo
       requestKey,
       action: 'payment.record.create',
       userId: operator?.operatorId ?? null,
-      payload: { type, orderNo, partyName, totalAmount, dueDate, remark, settlementType: sType, debitAccountCode: isPayable ? String(debitAccountCode) : null },
+      payload: { type, orderNo, partyId: resolvedPartyId, partyName: resolvedPartyName, totalAmount, dueDate, remark, settlementType: sType, debitAccountCode: isPayable ? String(debitAccountCode) : null },
     })
     if (reqState.replay) {
       await conn.commit()

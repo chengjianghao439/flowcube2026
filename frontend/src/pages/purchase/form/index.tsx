@@ -780,9 +780,10 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
                   toast.error('暂存复制数据失败，请重试')
                   return
                 }
-                const path = `/purchase/new?copy=${encodeURIComponent(key)}`
-                useWorkspaceStore.getState().addTab({ key: path, path, title: '复制采购单' })
-                navigate(path)
+                const rawPath = `/purchase/new?copy=${encodeURIComponent(key)}`
+                const reg = buildWorkspaceTabRegistrationFromPath(rawPath)
+                useWorkspaceStore.getState().addTab({ ...reg, title: '复制采购单' })
+                navigate(reg.path)
               }}>
                 复制采购单
               </Button>

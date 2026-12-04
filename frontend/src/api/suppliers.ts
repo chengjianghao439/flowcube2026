@@ -10,7 +10,7 @@ export interface SupplierPerformanceOrder {
   firstArrivalDate: string | null
   status: number
   closedReason: string | null
-  totalAmount: number
+  totalAmount: number | null
   onTime: boolean | null
   delayDays: number | null
 }
@@ -23,13 +23,13 @@ export interface SupplierPerformance {
   completedCount: number
   shortCloseCount: number
   shortCloseRate: number | null
-  totalOrderAmount: number
+  totalOrderAmount: number | null
   evaluatedDeliveryCount: number
   onTimeCount: number
   onTimeRate: number | null
   avgDelayDays: number | null
   returnCount: number
-  returnAmount: number
+  returnAmount: number | null
   returnRate: number | null
   recentOrders: SupplierPerformanceOrder[]
 }
