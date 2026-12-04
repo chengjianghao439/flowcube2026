@@ -54,7 +54,7 @@ async function getSupplyRows(options = {}, conn = pool) {
   const scope = scopeFilter(scopeWarehouseIds, 'd.warehouse_id')
   const list = []
   for (let offset = 0; ; offset += 500) {
-    const [rows] = await conn.query(`SELECT d.product_id,d.warehouse_id,p.code AS product_code,p.name AS product_name,p.unit,p.article_number,p.spec,p.color,w.name AS warehouse_name,
+    const [rows] = await conn.query(`SELECT d.product_id,d.warehouse_id,p.code AS product_code,p.name AS product_name,p.unit,p.cost_price,p.article_number,p.spec,p.color,w.name AS warehouse_name,
       COALESCE(sold.total_sold,0) AS total_sold,COALESCE(sold.recent_sold,0) AS recent_sold,
       COALESCE(demand.confirmed_demand,0) AS confirmed_demand,COALESCE(demand.draft_demand,0) AS draft_demand,demand.earliest_demand_date,
       COALESCE(sp.safety_stock,df.safety_stock,0) AS safety_stock,
@@ -96,7 +96,7 @@ async function getSupplyRows(options = {}, conn = pool) {
     }
     const pairs = rows.map(r => ({ productId: Number(r.product_id), warehouseId: Number(r.warehouse_id) }))
     const projections = await getStockProjections(conn, pairs)
-    const expected = await getExpectedStock(conn, pairs)
+    const expected = await getExpectedStock(conn, pairs, { includePendingApproval: true })
     const coverage = await getCoverage(conn, pairs, options)
     const arrivals = new Map()
     for (const item of expected.supplyItems) {
@@ -118,7 +118,7 @@ async function getSupplyRows(options = {}, conn = pool) {
       const conversionRate = Number(r.conversion_rate)
       const data = {
         id: `${r.product_id}-${r.warehouse_id}`, productId: Number(r.product_id), warehouseId: Number(r.warehouse_id), productCode: r.product_code, productName: r.product_name,
-        unit: r.unit, articleNumber: r.article_number || null, spec: r.spec || null, color: r.color || null, warehouseName: r.warehouse_name,
+        unit: r.unit, costPrice: Number(r.cost_price || 0), articleNumber: r.article_number || null, spec: r.spec || null, color: r.color || null, warehouseName: r.warehouse_name,
         supplierId: r.supplier_id == null ? null : Number(r.supplier_id), supplierName: r.supplier_name || null, earliestDemandDate: demandDate, expectedArrivals,
         arrivalUnconfirmedQty: roundQty(expectedArrivals.filter(a => !a.expectedDate).reduce((sum, a) => sum + a.quantity, 0)),
         lateSupplyQty: demandDate ? roundQty(expectedArrivals.filter(a => a.expectedDate && a.expectedDate > demandDate).reduce((sum, a) => sum + a.quantity, 0)) : 0,

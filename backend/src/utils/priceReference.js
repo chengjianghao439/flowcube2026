@@ -19,18 +19,20 @@ async function getPriceReferenceWarnings(items) {
   const productIds = [...new Set(rows.map((i) => Number(i.productId)).filter(Boolean))]
   if (!productIds.length) return []
 
-  // 同商品最近 3 次成交价（已确认 2/已完成 3 的采购单明细）
+  // 同商品最近 3 次成交价（已确认 2/已完成 3 的采购单基本单位单价）
   const [refs] = await pool.query(
     `SELECT poi.product_id,
             AVG(poi.unit_price) AS avg_price,
             COUNT(*) AS cnt
      FROM (
-       SELECT poi2.product_id, poi2.unit_price
+       SELECT poi2.product_id, poi2.unit_price,
+              ROW_NUMBER() OVER (PARTITION BY poi2.product_id ORDER BY poi2.id DESC) AS rn
        FROM purchase_order_items poi2
        INNER JOIN purchase_orders po2 ON po2.id = poi2.order_id
        WHERE poi2.product_id IN (?) AND po2.deleted_at IS NULL AND po2.status IN (2, 3)
-       ORDER BY poi2.id DESC
+         AND poi2.unit_price > 0
      ) poi
+     WHERE poi.rn <= 3
      GROUP BY poi.product_id`,
     [productIds],
   )

@@ -34,14 +34,18 @@ function fmt(row) {
 
 async function assertSupplierDeletable(id) {
   const checks = [
-    'SELECT 1 FROM purchase_orders WHERE supplier_id=? LIMIT 1',
-    'SELECT 1 FROM purchase_returns WHERE supplier_id=? LIMIT 1',
-    'SELECT 1 FROM inventory_logs WHERE supplier_id=? LIMIT 1',
+    { sql: 'SELECT 1 FROM product_items WHERE supplier_id=? AND deleted_at IS NULL LIMIT 1', label: '商品默认供应商' },
+    { sql: 'SELECT 1 FROM purchase_orders WHERE supplier_id=? LIMIT 1', label: '采购订单' },
+    { sql: 'SELECT 1 FROM purchase_returns WHERE supplier_id=? LIMIT 1', label: '采购退货单' },
+    { sql: 'SELECT 1 FROM supplier_refund_orders WHERE supplier_id=? LIMIT 1', label: '供应商退款单' },
+    { sql: 'SELECT 1 FROM procurement_plan_items WHERE supplier_id=? LIMIT 1', label: '采购计划明细' },
+    { sql: 'SELECT 1 FROM supplier_product_purchase_policies WHERE supplier_id=? LIMIT 1', label: '供应商采购包装策略' },
+    { sql: 'SELECT 1 FROM inventory_logs WHERE supplier_id=? LIMIT 1', label: '库存流水' },
   ]
-  for (const sql of checks) {
-    const [rows] = await pool.query(sql, [id])
+  for (const check of checks) {
+    const [rows] = await pool.query(check.sql, [id])
     if (rows[0]) {
-      throw new AppError('供应商已被业务单据或库存流水引用，禁止删除；请改为停用', 409)
+      throw new AppError(`供应商已被${check.label}引用，禁止删除；请改为停用`, 409)
     }
   }
 }

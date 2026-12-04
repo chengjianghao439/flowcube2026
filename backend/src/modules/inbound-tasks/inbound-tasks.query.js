@@ -368,9 +368,11 @@ async function findById(id, scopeWarehouseIds = null, conn = pool) {
   // （率由系统给定、现场不可改；配了辅助单位才有值，否则 null 走原逐件录入）。取 sort_order 最靠前的辅助单位。
   const [items] = await conn.query(
     `SELECT iti.*, poi.unit_price, poi.remark AS purchase_item_remark,
-            pu.unit_name AS box_unit, pu.conversion_rate AS box_rate
+            pu.unit_name AS box_unit, pu.conversion_rate AS box_rate,
+            p.batch_managed, p.shelf_life_days
      FROM inbound_task_items iti
      LEFT JOIN purchase_order_items poi ON poi.id = iti.purchase_item_id
+     LEFT JOIN product_items p ON p.id = iti.product_id
      LEFT JOIN product_units pu ON pu.id = (
        SELECT pu2.id FROM product_units pu2
        WHERE pu2.product_id = iti.product_id AND pu2.is_base = 0 AND pu2.is_active = 1

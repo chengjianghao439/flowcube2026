@@ -1,9 +1,11 @@
 /**
- * 销售 ATP：expected 是已提交/待审批采购的「尚未上架总量」，不是扣除绑定后的净量。
+ * 销售 ATP：expected 默认只计「已提交/已批准(2)」采购的「尚未上架总量」，不把待审批(5)纳入可对外绑定承诺
+ * （避免未批单据被销售占库反向锁死审批驳回）。采购需求预测显式传 includePendingApproval=true 以纳入待审批在途覆盖。
  * available = ACTIVE 现货 + expected - 全部有效预占，绑定不能再扣第二次。
  * 绑定只记录未兑现的采购依赖：上架转为现货预占，出库/释放按量解除，均不额外扣 reserved。
  */
 const qty = value => Math.round(Number(value) * 100) / 100
+const poStatusClause = includePendingApproval => (includePendingApproval ? 'po.status IN (2,5)' : 'po.status = 2')
 
 function pairParams(pairs) {
   return [...new Map(pairs.map(p => [`${Number(p.productId)}:${Number(p.warehouseId)}`,
@@ -11,19 +13,19 @@ function pairParams(pairs) {
 }
 
 /** 销售占库先锁全部候选采购主单，再按商品/仓库锁库存，与入库的采购→库存顺序一致。 */
-async function lockExpectedPurchaseOrders(conn, pairs) {
+async function lockExpectedPurchaseOrders(conn, pairs, { includePendingApproval = false } = {}) {
   const list = pairParams(pairs)
   if (!list.length) return
   await conn.query(
     `SELECT po.id FROM purchase_orders po JOIN purchase_order_items poi ON poi.order_id=po.id
-     WHERE po.deleted_at IS NULL AND po.status IN (2,5)
+     WHERE po.deleted_at IS NULL AND ${poStatusClause(includePendingApproval)}
        AND (poi.product_id,po.warehouse_id) IN (${list.map(() => '(?,?)').join(',')})
      ORDER BY po.id,poi.id FOR UPDATE`, list.flat(),
   )
 }
 
 /** lock=true 使用当前读，避免事务早先快照漏看刚提交的上架/销售绑定。 */
-async function getExpectedStock(conn, pairs, { lock = false } = {}) {
+async function getExpectedStock(conn, pairs, { lock = false, includePendingApproval = false } = {}) {
   const list = pairParams(pairs)
   const out = { byPair: new Map(), boundByPair: new Map(), items: [], supplyItems: [] }
   if (!list.length) return out
@@ -31,7 +33,7 @@ async function getExpectedStock(conn, pairs, { lock = false } = {}) {
     `SELECT poi.product_id,po.warehouse_id,po.id AS purchase_order_id,poi.id AS purchase_item_id,
             poi.quantity AS ordered_qty,po.expected_date
      FROM purchase_orders po JOIN purchase_order_items poi ON poi.order_id=po.id
-     WHERE po.deleted_at IS NULL AND po.status IN (2,5)
+     WHERE po.deleted_at IS NULL AND ${poStatusClause(includePendingApproval)}
        AND (poi.product_id,po.warehouse_id) IN (${list.map(() => '(?,?)').join(',')})
      ORDER BY po.expected_date IS NULL,po.expected_date,poi.id${lock ? ' FOR UPDATE' : ''}`, list.flat(),
   )

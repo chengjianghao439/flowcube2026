@@ -69,6 +69,102 @@ async function voidReceipt(taskId, operator, scopeWarehouseIds = null) {
       )
     }
 
+    // 已存在关联采购退货单（草稿/已确认/已执行）时，若撤回本任务会导致原采购行剩余已收量
+    // 小于累计退货量，将造成「已退 > 已收」、应付归零而退货凭证仍冲减 2202 的三方撕裂。
+    // 锁序：inbound_tasks(X) → purchase_returns(S)，退货流程不反向锁收货任务，无死锁风险。
+    const [taskReceiveLines] = await conn.query(
+      `SELECT purchase_order_id, purchase_item_id, product_id, COALESCE(SUM(received_qty), 0) AS received_qty
+         FROM inbound_task_items
+        WHERE task_id = ? AND purchase_order_id IS NOT NULL
+        GROUP BY purchase_order_id, purchase_item_id, product_id`,
+      [taskId],
+    )
+    const receivedPoIds = [...new Set(
+      taskReceiveLines
+        .filter(r => Math.round(Number(r.received_qty || 0) * 100) > 0)
+        .map(r => Number(r.purchase_order_id))
+        .filter(id => Number.isFinite(id) && id > 0),
+    )]
+    if (receivedPoIds.length) {
+      const [activeReturnRows] = await conn.query(
+        `SELECT pr.id AS return_id, pr.return_no, pr.purchase_order_id,
+                pri.purchase_item_id, pri.product_id, pri.quantity
+           FROM purchase_returns pr
+           JOIN purchase_return_items pri ON pri.return_id = pr.id
+          WHERE pr.purchase_order_id IN (?) AND pr.deleted_at IS NULL AND pr.status IN (1, 2, 3)
+          FOR SHARE`,
+        [receivedPoIds],
+      )
+      if (activeReturnRows.length) {
+        const [otherReceiptRows] = await conn.query(
+          `SELECT iti.purchase_order_id, iti.purchase_item_id, iti.product_id,
+                  COALESCE(SUM(iti.received_qty), 0) AS other_received_qty
+             FROM inbound_task_items iti
+             JOIN inbound_tasks it ON it.id = iti.task_id
+            WHERE iti.purchase_order_id IN (?) AND iti.task_id <> ?
+              AND it.deleted_at IS NULL AND it.status <> 5
+            GROUP BY iti.purchase_order_id, iti.purchase_item_id, iti.product_id`,
+          [receivedPoIds, taskId],
+        )
+        const otherByItem = new Map()
+        const otherByPoProduct = new Map()
+        for (const r of otherReceiptRows) {
+          const units = Math.round(Number(r.other_received_qty || 0) * 100)
+          if (r.purchase_item_id != null) {
+            const key = Number(r.purchase_item_id)
+            otherByItem.set(key, (otherByItem.get(key) || 0) + units)
+          }
+          const prodKey = `${Number(r.purchase_order_id)}:${Number(r.product_id)}`
+          otherByPoProduct.set(prodKey, (otherByPoProduct.get(prodKey) || 0) + units)
+        }
+        const returnedByItem = new Map()
+        const returnedByPoProduct = new Map()
+        const returnNosByItem = new Map()
+        const returnNosByPoProduct = new Map()
+        for (const r of activeReturnRows) {
+          const units = Math.round(Number(r.quantity || 0) * 100)
+          if (units <= 0) continue
+          if (r.purchase_item_id != null) {
+            const key = Number(r.purchase_item_id)
+            returnedByItem.set(key, (returnedByItem.get(key) || 0) + units)
+            if (!returnNosByItem.has(key)) returnNosByItem.set(key, new Set())
+            returnNosByItem.get(key).add(r.return_no)
+          }
+          const prodKey = `${Number(r.purchase_order_id)}:${Number(r.product_id)}`
+          returnedByPoProduct.set(prodKey, (returnedByPoProduct.get(prodKey) || 0) + units)
+          if (!returnNosByPoProduct.has(prodKey)) returnNosByPoProduct.set(prodKey, new Set())
+          returnNosByPoProduct.get(prodKey).add(r.return_no)
+        }
+        const conflictNos = new Set()
+        for (const line of taskReceiveLines) {
+          if (Math.round(Number(line.received_qty || 0) * 100) <= 0) continue
+          if (line.purchase_item_id != null) {
+            const itemKey = Number(line.purchase_item_id)
+            const need = returnedByItem.get(itemKey) || 0
+            if (need > 0 && (otherByItem.get(itemKey) || 0) < need) {
+              for (const no of (returnNosByItem.get(itemKey) || [])) conflictNos.add(no)
+            }
+          }
+          const prodKey = `${Number(line.purchase_order_id)}:${Number(line.product_id)}`
+          const prodNeed = returnedByPoProduct.get(prodKey) || 0
+          if (prodNeed > 0 && (otherByPoProduct.get(prodKey) || 0) < prodNeed) {
+            for (const no of (returnNosByPoProduct.get(prodKey) || [])) conflictNos.add(no)
+          }
+        }
+        if (conflictNos.size) {
+          const returnNoList = [...conflictNos]
+          throw new AppError(
+            `关联采购单已存在依赖本批实收的采购退货单（${returnNoList.join('、')}），无法撤回收货：`
+            + '撤回会导致采购单剩余已收数量小于退货数量，造成库存、应付和凭证对不平。'
+            + '未执行的退货单请先取消后再撤回；已出库执行的退货单不能通过撤回收货反冲。',
+            409,
+            'INBOUND_TASK_HAS_PURCHASE_RETURNS',
+            { returnNos: returnNoList },
+          )
+        }
+      }
+    }
+
     // 统一加锁顺序：先按 (product_id, warehouse_id) 升序对涉及维度取 inventory_stock 单行锁，
     // 再锁容器。撤回收货本质是「反向上架」（改容器状态后 syncStockFromContainers 汇总该维度
     // 全部 ACTIVE 容器），必须与 putaway 一样先取维度锁，否则两者对同一商品+仓库 ABBA 死锁

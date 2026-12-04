@@ -16,7 +16,7 @@ const itemSchema = z.object({
   articleNumber:z.string().max(50,'货号过长').optional().nullable(),
   spec:z.string().max(100,'型号过长').optional().nullable(),
   color:z.string().max(30,'颜色过长').optional().nullable(),
-  quantity:z.number().int('采购数量必须为整数').positive('数量必须大于0'),
+  quantity:z.number().finite('采购数量无效').positive('数量必须大于0'),
   unitPrice:z.number().nonnegative(),
   remark:z.string().max(200,'备注过长').optional(),
 })
@@ -33,5 +33,9 @@ router.post('/:id/withdraw-confirm', requirePermission(PERMISSIONS.PURCHASE_ORDE
 router.post('/:id/approve', requirePermission(PERMISSIONS.PURCHASE_ORDER_APPROVE), checkId, ctrl.approve)
 router.post('/:id/reject', requirePermission(PERMISSIONS.PURCHASE_ORDER_APPROVE), checkId, ctrl.reject)
 router.post('/:id/cancel',  requirePermission(PERMISSIONS.PURCHASE_ORDER_CANCEL), checkId, ctrl.cancel)
+const expectedDateSchema = z.object({
+  expectedDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, '预计到货日格式须为 YYYY-MM-DD').nullable(),
+})
+router.patch('/:id/expected-date', requirePermission(PERMISSIONS.PURCHASE_ORDER_CONFIRM), checkId, validateBody(expectedDateSchema), ctrl.updateExpectedDate)
 router.post('/:id/close',   requirePermission(PERMISSIONS.PURCHASE_ORDER_CONFIRM), checkId, ctrl.close)
 module.exports = router

@@ -2,6 +2,35 @@ const svc = require('./inbound-tasks.service')
 const { successResponse } = require('../../utils/response')
 const { extractRequestKey } = require('../../utils/requestKey')
 const { getOperatorFromRequest } = require('../../utils/operator')
+const { hasPermission } = require('../../middleware/auth')
+const { PERMISSIONS } = require('../../constants/permissions')
+
+const isPdaRequest = (req) => req.pda != null || String(req.get?.('X-Client') || '').toLowerCase() === 'pda'
+const canViewPurchasePrice = (req) => !isPdaRequest(req) && hasPermission(req, PERMISSIONS.PURCHASE_ORDER_VIEW)
+
+function sanitizeInboundTask(task, req) {
+  if (!task) return task
+  const pda = isPdaRequest(req)
+  const allowPrice = canViewPurchasePrice(req)
+  if (allowPrice && !pda) return task
+  const next = { ...task }
+  if (pda) {
+    next.freightAmount = null
+    next.freightType = null
+  }
+  if (!allowPrice && Array.isArray(next.items)) {
+    next.items = next.items.map(it => ({ ...it, unitPrice: null }))
+  }
+  return next
+}
+
+function sanitizeCandidates(data, req) {
+  if (!data || canViewPurchasePrice(req)) return data
+  const strip = item => (item ? { ...item, unitPrice: null } : item)
+  if (Array.isArray(data)) return data.map(strip)
+  if (Array.isArray(data.list)) return { ...data, list: data.list.map(strip) }
+  return data
+}
 
 const effectiveScopeOf = (req) => {
   const userScope = req.user?.warehouseIds ?? null
@@ -42,6 +71,9 @@ const list = async (req, res, next) => {
       supplierId: supplierId ? +supplierId : null,
       scopeWarehouseIds: effectiveScopeOf(req),
     })
+    if (data && Array.isArray(data.list)) {
+      data.list = data.list.map(t => sanitizeInboundTask(t, req))
+    }
     return successResponse(res, data)
   } catch (e) { next(e) }
 }
@@ -56,7 +88,7 @@ const purchaseItems = async (req, res, next) => {
       purchaseItemIds: req.query.purchaseItemIds,
       scopeWarehouseIds: req.user?.warehouseIds ?? null,
     })
-    return successResponse(res, data)
+    return successResponse(res, sanitizeCandidates(data, req))
   } catch (e) { next(e) }
 }
 
@@ -71,15 +103,23 @@ const create = async (req, res, next) => {
 }
 
 const detail = async (req, res, next) => {
-  try { return successResponse(res, await svc.findById(+req.params.id, effectiveScopeOf(req))) } catch (e) { next(e) }
+  try { return successResponse(res, sanitizeInboundTask(await svc.findById(+req.params.id, effectiveScopeOf(req)), req)) } catch (e) { next(e) }
 }
 
 const editContext = async (req, res, next) => {
-  try { return successResponse(res, await svc.getEditContext(+req.params.id, req.user?.warehouseIds ?? null)) } catch (e) { next(e) }
+  try {
+    const ctx = await svc.getEditContext(+req.params.id, req.user?.warehouseIds ?? null)
+    if (ctx) {
+      ctx.task = sanitizeInboundTask(ctx.task, req)
+      ctx.candidates = sanitizeCandidates(ctx.candidates, req)
+    }
+    return successResponse(res, ctx)
+  } catch (e) { next(e) }
 }
 const editPurchaseItems = async (req, res, next) => {
   try {
-    return successResponse(res, await svc.findEditPurchasableItems(+req.params.id, req.query, req.user?.warehouseIds ?? null))
+    const data = await svc.findEditPurchasableItems(+req.params.id, req.query, req.user?.warehouseIds ?? null)
+    return successResponse(res, sanitizeCandidates(data, req))
   } catch (e) { next(e) }
 }
 const update = async (req, res, next) => {
@@ -95,7 +135,7 @@ const update = async (req, res, next) => {
 const submit = async (req, res, next) => {
   try {
     const operator = getOperatorFromRequest(req)
-    const data = await svc.submit(+req.params.id, operator, req.user?.warehouseIds ?? null)
+    const data = sanitizeInboundTask(await svc.submit(+req.params.id, operator, req.user?.warehouseIds ?? null), req)
     return successResponse(res, data, '已提交到 PDA')
   } catch (e) { next(e) }
 }
@@ -148,7 +188,7 @@ const cancel = async (req, res, next) => {
 const voidReceipt = async (req, res, next) => {
   try {
     const operator = getOperatorFromRequest(req)
-    const data = await svc.voidReceipt(+req.params.id, operator, req.user?.warehouseIds ?? null)
+    const data = sanitizeInboundTask(await svc.voidReceipt(+req.params.id, operator, req.user?.warehouseIds ?? null), req)
     return successResponse(res, data, '已撤回收货，恢复为待收货')
   } catch (e) { next(e) }
 }
