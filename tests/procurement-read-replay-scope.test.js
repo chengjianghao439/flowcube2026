@@ -42,7 +42,7 @@ function inbound({ taskWarehouse = 8, containerWarehouse = 8, taskExists = true,
 }
 test('containers真实controller传当前用户scope，不把正文/query冒充范围', async () => {
   let received
-  const ctrl = load('modules/inbound-tasks/inbound-tasks.controller.js', { './inbound-tasks.service': { async listContainers(...args) { received = args; return {} } }, '../../utils/response': { successResponse() {} }, '../../utils/operator': {}, '../../utils/requestKey': {} })
+  const ctrl = load('modules/inbound-tasks/inbound-tasks.controller.js', { './inbound-tasks.service': { async listContainers(...args) { received = args; return {} } }, '../../utils/response': { successResponse() {} }, '../../utils/operator': {}, '../../utils/requestKey': {}, '../../middleware/auth': { hasPermission: () => true }, '../../constants/permissions': { PERMISSIONS: {} } })
   await ctrl.containers({ params: { id: '21' }, user: { warehouseIds: [] }, query: { scopeWarehouseIds: null } }, {}, e => { throw e })
   assert.equal(received[0], 21); assert.deepEqual(received[1], [])
 })

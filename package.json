@@ -234,6 +234,7 @@
     "smoke:pda-audit-log-migration-runtime": "node --test tests/pda-audit-log-migration.smoke.test.js",
     "smoke:pda-audit-log-migration-owned": "bash scripts/repair-smoke-ephemeral.sh --pda-audit-log-migration",
     "test:purchase-requisition-removal": "node --test tests/purchase-requisition-removal-constants.test.js tests/purchase-requisition-removal-backend.test.js",
-    "smoke:purchase-requisition-removal": "node --test tests/purchase-requisition-removal.smoke.test.js"
+    "smoke:purchase-requisition-removal": "node --test tests/purchase-requisition-removal.smoke.test.js",
+    "test:loop-closure-guards": "node --test tests/procurement-full-loop-guards.test.js tests/sale-full-loop-guards.test.js"
   }
 }

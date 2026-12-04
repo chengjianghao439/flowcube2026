@@ -151,6 +151,9 @@ test('计划转采购显式把同一已授权scope和事务传入复用创建核
   for (const scopeWarehouseIds of [[8, 9], null, []]) {
     const calls = [], events = [], conn = { async beginTransaction() {}, async rollback() { events.push('rollback') }, async commit() { events.push('commit') }, release() {}, async query(sql) {
       if (sql.includes('SELECT * FROM procurement_plan_items')) return [items]
+      if (sql.includes('FROM purchase_order_items')) return [[]]
+      if (sql.includes('FROM product_items')) return [items.map(i => ({ id: i.product_id, cost_price: 10, allow_decimal_qty: 1 }))]
+      if (sql.includes('FROM supplier_product_purchase_policies')) return [[]]
       if (sql.includes('SELECT COUNT(*)')) return [[{ pending: 0 }]]
       if (sql.startsWith('UPDATE procurement_plan_items')) return [{}]
       throw Error(`未 stub SQL ${sql}`)

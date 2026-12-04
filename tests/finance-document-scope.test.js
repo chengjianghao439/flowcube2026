@@ -24,7 +24,7 @@ const actor = { userId: 9, operatorId: 9, realName: '合成人员', operatorName
 function fixture({ lines = [1, 2], header = 1, replay = false, status = 1, missingSale = false, periodClosed = false, paid = 100, owner = 9, zeroQuantity = false } = {}) {
   const events = [], queries = []
   const sale = { id: 11, sale_order_id: 11, order_no: 'SO11', warehouse_id: header, customer_id: 3, customer_name: '合成客户', total_amount: 100, discount_amount: 0, credit_limit:10, paid_amount:paid, balance:100-paid, payment_record_id: 41, status: 1 }
-  const refund = { id: 21, refund_no: 'RF21', sale_order_id: 11, sale_order_no: 'SO11', warehouse_id: header, customer_name: '合成客户', status, amount: 10, payment_record_id: 41, account_id: null, refund_date: '2026-10-13' }
+  const refund = { id: 21, refund_no: 'RF21', sale_order_id: 11, sale_order_no: 'SO11', warehouse_id: header, customer_name: '合成客户', status, amount: 10, payment_record_id: 41, account_id: 1, refund_date: '2026-10-13' }
   const credit = { id: 31, override_no: 'CO31', sale_order_id: 11, sale_order_no: 'SO11', customer_id: 3, customer_name: '合成客户', status, applicant_id: owner, this_amount: 100, over_amount: 90, credit_limit: 10, used_credit: 0 }
   const db = {
     async beginTransaction() { events.push('begin') }, async commit() { events.push('commit') }, async rollback() { events.push('rollback') }, release() { events.push('release') },
@@ -34,10 +34,11 @@ function fixture({ lines = [1, 2], header = 1, replay = false, status = 1, missi
       if (/FROM sale_customers/.test(sql)) return [[{name:sale.customer_name,credit_limit:sale.credit_limit}]]
       if (/FROM sale_orders/.test(sql)) return [missingSale ? [] : [sale]]
       if (/FROM sale_order_items/.test(sql)) return [lines.map(warehouse_id => ({ warehouse_id, quantity: zeroQuantity ? 0 : 1 }))]
-      if (/SELECT.*FROM refund_orders/.test(sql)) return [[refund]]
+      if (/FROM finance_accounts/.test(sql)) return [[{ id: 1, is_active: 1, company_id: 1 }]]
+      if (/SELECT[\s\S]*FROM refund_orders/.test(sql)) return /status IN \(1, 2\)/.test(sql) ? [[]] : [[refund]]
       if (/^\s*SELECT\b/.test(sql) && /FROM sale_credit_overrides/.test(sql)) return sql.includes('status IN') ? [[]] : [[credit]]
       if (/FROM reconciliation_statement_items/.test(sql)) return [[]]
-      if (/FROM payment_records/.test(sql)) return [[{ id: 41, order_no: 'SO11', total_amount:100, paid_amount:paid, balance:100-paid }]]
+      if (/FROM payment_records/.test(sql)) return [[{ id: 41, payment_record_id: 41, order_no: 'SO11', total_amount:100, paid_amount:paid, balance:100-paid }]]
       if (/^SELECT id FROM finance_period_backfills WHERE company_id=1 AND biz_type='refund' AND biz_id=\? AND status IN \(0,1\) LIMIT 1$/.test(sql)) {
         assert.deepEqual(copy(params), [21])
         return [[]]
@@ -125,7 +126,7 @@ test('退款原期间闸门/金额上限保留，scope授权不能放开财务�
   await assert.rejects(period.refundSvc.execute(21, actor, [1], 'new-key'), e => e.code === 'FINANCE_PERIOD_CLOSED')
   noBusinessWrite(period)
   const amount = fixture({ lines: [1], paid: 5 })
-  await assert.rejects(amount.refundSvc.create({ saleOrderId: 11, amount: 10 }, actor, [1]), e => e.code === 'REFUND_EXCEED_PAID')
+  await assert.rejects(amount.refundSvc.create({ saleOrderId: 11, amount: 10, accountId: 1 }, actor, [1]), e => e.code === 'REFUND_EXCEED_PAID')
   noBusinessWrite(amount)
 })
 test('信用列表/COUNT共享SO整单谓词和参数，不先分页再裁剪；空scope拒绝全部', async () => {
@@ -166,7 +167,7 @@ test('同仓/多仓/null允许信用创建与退款草稿，NULL行沿头仓', a
   for (const scope of [[1, 2], null]) {
     const f = fixture()
     assert.equal((await f.creditSvc.create({ saleOrderId: 11 }, actor, scope)).id, 31)
-    assert.equal((await f.refundSvc.create({ saleOrderId: 11, amount: 10 }, actor, scope)).id, 21)
+    assert.equal((await f.refundSvc.create({ saleOrderId: 11, amount: 10, accountId: 1 }, actor, scope)).id, 21)
   }
   const fallback = fixture({ lines: [null, 1] })
   assert.equal((await fallback.creditSvc.findById(31, [1])).id, 31)

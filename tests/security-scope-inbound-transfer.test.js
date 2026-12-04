@@ -33,6 +33,7 @@ function inboundFixture({ warehouse = 8, transferred = false, outsideCandidates 
       if (sql.includes('sale_order_expected_bindings')) return [[{ qty: 0 }]]
       if (sql.includes('SELECT quantity FROM inventory_stock')) return [[{ quantity: 10 }]]
       if (sql.includes('SELECT DISTINCT purchase_order_id')) return [[{ purchase_order_id: 31 }]]
+      if (sql.includes('FROM inbound_task_items')) return [[]]
       if (sql.includes('SELECT status FROM purchase_orders')) return [[{ status: 2 }]]
       throw new Error(`未 stub SQL: ${sql}`)
     },

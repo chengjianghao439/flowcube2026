@@ -89,8 +89,8 @@ async function scenarioRefundExecutes(ctx, log, token) {
   log.assert('创建退款单 300 成功', create.status === 200 && Number.isInteger(refundId), `status=${create.status} msg=${create.message}`)
 
   // 2. 超收被拒：退款 900 > 已收 800
-  const over = await http.post('/api/refunds', { token, json: { saleOrderId: orderId, amount: 900 } })
-  log.assert('退款超已收被拒（900>800）', over.status === 400, `status=${over.status} msg=${over.message}`)
+  const over = await http.post('/api/refunds', { token, json: { saleOrderId: orderId, amount: 900, accountId } })
+  log.assert('退款超已收被拒（900>800）', over.status === 400 && over.data?.code === 'REFUND_EXCEED_PAID', `status=${over.status} code=${over.data?.code} msg=${over.message}`)
 
   // 3. 确认 → 执行
   const sub = await http.post(`/api/refunds/${refundId}/submit`, { token })

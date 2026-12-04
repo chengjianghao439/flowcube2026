@@ -388,6 +388,9 @@ jobs:
       - name: 2026-12-02 系统审查离线回归（小满 / 后端 / 权限 / 清理）
         run: npm run test:audit-2026-12-02
 
+      - name: 采购与销售全链路闭环离线守卫回归
+        run: npm run test:loop-closure-guards
+
       - name: ESLint — 后端
         run: npm --prefix backend run lint
 
