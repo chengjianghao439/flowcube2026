@@ -28,13 +28,13 @@ const fmtDate = (d) => {
 
 // 进项:1待认证 2已认证 3已抵扣；销项:1已开具 2已红冲
 const STATUS_NAME = {
-  1: { 1: '待认证', 2: '已认证', 3: '已抵扣' },
+  1: { 1: '待认证', 2: '已认证', 3: '已抵扣', 4: '已红冲' },
   2: { 1: '已开具', 2: '已红冲' },
 }
-// 允许的状态流转：type → { action: [from, to] }
+// 允许的状态流转：type → { action: [from | from[], to] }
 const TRANSITIONS = {
-  1: { certify: [1, 2], deduct: [2, 3] },   // 进项：认证、抵扣
-  2: { redFlush: [1, 2] },                    // 销项：红冲
+  1: { certify: [1, 2], deduct: [2, 3], redFlush: [[2, 3], 4] },   // 进项：认证、抵扣、红冲/转出
+  2: { redFlush: [1, 2] },                                         // 销项：红冲
 }
 
 function fmt(row) {
@@ -130,10 +130,11 @@ async function assertInvoiceQuota(d, excludeId = null, conn = pool) {
   //        避免历史上「只给 id 不给单号」直接绕过额度校验的缺口。
   //    同时给两者时必须互相匹配。单号查不到且也没有 id 时返回 null（保留既有「期初/无单
   //    发票可留单号快照」的行为）。
+  const partyCol = type === 2 ? 'customer_name' : 'supplier_name'
   let order = null
   if (sourceNo) {
     const [[byNo]] = await conn.query(
-      `SELECT id, order_no FROM ${table} WHERE order_no = ? AND deleted_at IS NULL FOR UPDATE`,
+      `SELECT id, order_no, ${partyCol} AS party_name FROM ${table} WHERE order_no = ? AND deleted_at IS NULL FOR UPDATE`,
       [sourceNo],
     )
     // 单号与 id 同时给出时，二者必须**互相印证**：单号查不到也算冲突，不能「按 id 兜底」
@@ -154,7 +155,7 @@ async function assertInvoiceQuota(d, excludeId = null, conn = pool) {
   }
   if (!order && sourceId != null) {
     const [[byId]] = await conn.query(
-      `SELECT id, order_no FROM ${table} WHERE id = ? AND deleted_at IS NULL FOR UPDATE`,
+      `SELECT id, order_no, ${partyCol} AS party_name FROM ${table} WHERE id = ? AND deleted_at IS NULL FOR UPDATE`,
       [sourceId],
     )
     if (!byId) {
@@ -163,6 +164,16 @@ async function assertInvoiceQuota(d, excludeId = null, conn = pool) {
     order = byId
   }
   if (!order) return null
+
+  const inputParty = String(d.partyName ?? '').trim()
+  const orderParty = String(order.party_name ?? '').trim()
+  if (inputParty && orderParty && inputParty !== orderParty) {
+    throw new AppError(
+      `发票往来方「${inputParty}」与关联${label}单 ${order.order_no} 的${type === 2 ? '客户' : '供应商'}「${orderParty}」不一致，请核对`,
+      400,
+      'INVOICE_PARTY_MISMATCH',
+    )
+  }
 
   // 2. 该单的权威应收/应付基准（payment_records 是出库/收货后重算的唯一事实源；此表无 deleted_at）
   const [[pr]] = await conn.query(
@@ -188,7 +199,7 @@ async function assertInvoiceQuota(d, excludeId = null, conn = pool) {
        FROM fin_invoices
       WHERE invoice_type = ? AND deleted_at IS NULL
         ${matchClause}
-        AND (invoice_type = 1 OR status <> 2)
+        AND NOT ((invoice_type = 2 AND status = 2) OR (invoice_type = 1 AND status = 4))
         ${excludeSql}`,
     params,
   )
@@ -470,7 +481,7 @@ async function changeStatus(id, action, operator, companyId = 1) {
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    if (action === 'certify' || action === 'deduct') await lockAccountingCompany(conn, cid)
+    if (action === 'certify' || action === 'deduct' || action === 'redFlush') await lockAccountingCompany(conn, cid)
     const [[row]] = await conn.query(
       'SELECT * FROM fin_invoices WHERE id = ? AND company_id = ? AND deleted_at IS NULL FOR UPDATE',
       [Number(id), cid],
@@ -480,15 +491,16 @@ async function changeStatus(id, action, operator, companyId = 1) {
     const rule = TRANSITIONS[cur.invoiceType]?.[action]
     if (!Array.isArray(rule)) throw new AppError('该发票不支持此操作', 400, 'INVOICE_ACTION_INVALID')
     const [from, to] = rule
-    if (cur.status !== from) throw new AppError(`当前状态「${cur.statusName}」不可执行此操作`, 400, 'INVOICE_STATUS_INVALID')
-    if (cur.invoiceType === 1) {
+    const allowedFrom = Array.isArray(from) ? from : [from]
+    if (!allowedFrom.includes(cur.status)) throw new AppError(`当前状态「${cur.statusName}」不可执行此操作`, 400, 'INVOICE_STATUS_INVALID')
+    if (cur.invoiceType === 1 && action !== 'redFlush') {
       await assertNoCodeLessInputDuplicate(conn, cid, optionalText(cur.invoiceCode), cur.invoiceNo,
         cur.partyName, optionalText(cur.partyTaxNo), cur.invoiceDate, Number(id))
     }
-    const [r] = await conn.query('UPDATE fin_invoices SET status=? WHERE id=? AND status=? AND company_id=? AND deleted_at IS NULL', [to, Number(id), from, cid])
+    const [r] = await conn.query('UPDATE fin_invoices SET status=? WHERE id=? AND status=? AND company_id=? AND deleted_at IS NULL', [to, Number(id), cur.status, cid])
     if (r.affectedRows !== 1) throw new AppError('状态已变化，请刷新重试', 409)
     await conn.commit()
-    logger.info(`发票 ${cur.invoiceNo} ${action} ${from}→${to}`, { operatorId: operator?.userId }, 'accounting')
+    logger.info(`发票 ${cur.invoiceNo} ${action} ${cur.status}→${to}`, { operatorId: operator?.userId }, 'accounting')
     return { status: to }
   } catch (e) {
     await conn.rollback()

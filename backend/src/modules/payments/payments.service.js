@@ -176,12 +176,23 @@ async function listDebitAccountOptions(companyId = 1) {
   return rows.map(r => ({ code: r.code, name: r.name, category: Number(r.category) }))
 }
 
-async function createManual({ type, orderNo, partyName, totalAmount, dueDate, remark, debitAccountCode, settlementType }, operator, requestKey) {
+async function createManual({ type, orderNo, partyId = null, partyName, totalAmount, dueDate, remark, debitAccountCode, settlementType }, operator, requestKey) {
   cashCents(totalAmount, { label: '账款总额' })
   const totalText = moneyText(moneyUnits(totalAmount))
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
+    let resolvedPartyId = null
+    let resolvedPartyName = partyName
+    if (partyId != null) {
+      const pid = Number(partyId)
+      if (!Number.isSafeInteger(pid) || pid <= 0) throw new AppError('往来单位编号无效', 400)
+      const table = Number(type) === 2 ? 'sale_customers' : 'supply_suppliers'
+      const [[partyRow]] = await conn.query(`SELECT id, name FROM ${table} WHERE id=? AND deleted_at IS NULL`, [pid])
+      if (!partyRow) throw new AppError('往来单位不存在', 404)
+      resolvedPartyId = Number(partyRow.id)
+      resolvedPartyName = partyRow.name || partyName
+    }
     // 结算方式决定这笔账款归「现结账款页」还是「月结对账页」（两页各按 settlement_type 筛选），
     // 也决定到期日怎么算。前端录入时必选，缺省与建表默认值一致（月结），不掉进任何页面可视范围之外。
     const sType = normalizeSettlementType(settlementType)
@@ -220,9 +231,9 @@ async function createManual({ type, orderNo, partyName, totalAmount, dueDate, re
     // 只有 NULL 才能容纳多条（多个 NULL 不互相冲突）。省略该列会在 STRICT 模式下直接报
     // 「doesn't have a default value」——见迁移 145。
     const [result] = await conn.query(
-      `INSERT INTO payment_records (type,order_id,order_no,party_name,total_amount,balance,confirm_status,settlement_type,due_date,remark,debit_account_code)
-       VALUES (?,NULL,?,?,?,?,1,?,${due.expr},?,?)`,
-      [type, orderNo, partyName, totalText, totalText, sType, ...due.params, remark || null, isPayable ? String(debitAccountCode) : null],
+      `INSERT INTO payment_records (type,order_id,order_no,party_name,total_amount,balance,confirm_status,settlement_type,due_date,remark,debit_account_code,party_id)
+       VALUES (?,NULL,?,?,?,?,1,?,${due.expr},?,?,?)`,
+      [type, orderNo, resolvedPartyName, totalText, totalText, sType, ...due.params, remark || null, isPayable ? String(debitAccountCode) : null, resolvedPartyId],
     )
     const created = { id: result.insertId, settlementType: sType }
     await recordPaymentEvent(conn, {
@@ -574,7 +585,8 @@ async function findEntries(recordId, includeReceipt = false) {
   const [rows] = await pool.query(
     includeReceipt
       ? `SELECT e.*, r.receipt_no FROM payment_entries e
-         LEFT JOIN payment_receipts r ON r.id=e.receipt_id AND r.type=2 AND r.deleted_at IS NULL
+         JOIN payment_records pr ON pr.id=e.record_id
+         LEFT JOIN payment_receipts r ON r.id=e.receipt_id AND r.type=pr.type AND r.deleted_at IS NULL
          WHERE e.record_id=? ORDER BY e.created_at ASC, e.id ASC`
       : 'SELECT * FROM payment_entries WHERE record_id=? ORDER BY created_at ASC',
     [recordId],

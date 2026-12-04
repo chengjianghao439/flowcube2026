@@ -181,8 +181,16 @@ async function assertReturnPaymentHeadroom(conn, { recordType, orderId = null, o
   const totalCents = storedCashCents(record.total_amount, '原账款总额')
   const paidCents = storedCashCents(record.paid_amount, '原账款已收付')
   storedCashCents(record.balance, '原账款余额')
+  const currentTotal = cashNumber(totalCents)
   const currentPaid = cashNumber(paidCents)
   const newTotal = cashNumber(totalCents - returnCents)
+  if (newTotal < 0) {
+    throw new AppError(
+      `预计退货金额 ¥${Number(amount || 0).toFixed(2)} 超出当前已上架结算账款总额 ¥${currentTotal.toFixed(2)}（可能尚有收货批次未完成上架结算），请等待收货上架结算完成后再确认退货`,
+      409,
+      'PURCHASE_RETURN_EXCEEDS_SETTLED_PAYABLE',
+    )
+  }
   if (currentPaid > newTotal) {
     const refundSource = recordType === 1 && Number.isSafeInteger(purchaseReturnId) && purchaseReturnId > 0 && Number.isSafeInteger(orderId) && orderId > 0
       ? { purchaseReturnId, purchaseOrderId: orderId } : null

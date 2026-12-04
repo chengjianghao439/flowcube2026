@@ -267,7 +267,7 @@ async function lockExpectedStatementItems(conn, row, { statement, targets, party
  * 加锁顺序：账款按 id 升序逐行 FOR UPDATE，与 payments.service.recordPayment 的单行锁
  * 共存时不会形成环路（见 docs/claude-md-archive-2026-09-04.md 第 11 节「加锁顺序统一」）。
  */
-async function applyAllocations(conn, receipt, allocations, operator, expectedTargets, expectedStatement, ledgerFingerprint, supplement) {
+async function applyAllocations(conn, receipt, allocations, operator, expectedTargets, expectedStatement, ledgerFingerprint, supplement, effectiveEntryDate = null) {
   allocations.forEach(a => cashCents(a.amount, { label: '核销金额' }))
   storedCashCents(receipt.amount, '原收付款本金')
   storedCashCents(receipt.settled_amount, '原收付款已核销金额')
@@ -394,7 +394,7 @@ async function applyAllocations(conn, receipt, allocations, operator, expectedTa
       `INSERT INTO payment_entries (record_id,receipt_id,statement_id,amount,payment_date,method,remark,operator_id,operator_name)
        VALUES (?,?,?,?,?,?,?,?,?)`,
       [
-        alloc.recordId, receipt.id, alloc.statementId || null, moneyText(allocUnits), receipt.payment_date,
+        alloc.recordId, receipt.id, alloc.statementId || null, moneyText(allocUnits), effectiveEntryDate || receipt.payment_date,
         receipt.method || null, `核销自 ${receipt.receipt_no}`,
         operator.operatorId, operator.operatorName,
       ],
@@ -597,7 +597,7 @@ async function create({ type, partyId, partyName, amount, paymentDate, method, a
 }
 
 /** 用某张收付款单的剩余余额继续核销（预收款后续冲抵订单走这里） */
-async function settle(receiptId, { allocations = [], expectedAllocation }, operator, requestKey, { backfill = null, conn: sharedConn = null } = {}) {
+async function settle(receiptId, { allocations = [], settleDate = null, expectedAllocation }, operator, requestKey, { backfill = null, conn: sharedConn = null } = {}) {
   allocations.forEach(a => cashCents(a.amount, { label: '核销金额' }))
   if (!allocations.length) throw new AppError('请至少选择一笔账款进行核销', 400)
   let expectedTargets, expectedStatement
@@ -700,7 +700,16 @@ async function settle(receiptId, { allocations = [], expectedAllocation }, opera
       [receiptId],
     )
     if (!dateRow) throw new AppError('收付款单不存在', 404)
-    await assertFinancePeriodOpen(conn, dateRow.payment_date, {
+    const rawReceiptDate = dateRow.payment_date instanceof Date
+      ? require('../../utils/backendTime').beijingTodayYmd(dateRow.payment_date)
+      : String(dateRow.payment_date).slice(0, 10)
+    if (settleDate && settleDate < rawReceiptDate) {
+      throw new AppError(`核销日期（${settleDate}）不能早于原收付款日期（${rawReceiptDate}）`, 400, 'INVALID_SETTLE_DATE')
+    }
+    // 支持显式传入核销日期 settleDate，解决「上月预付且已结账、本月到货无法核销」的阻断；
+    // 未传 settleDate 时沿用原 receipt.payment_date，完整保持既有跨期补录契约。
+    const effectiveSettleDate = settleDate || dateRow.payment_date
+    await assertFinancePeriodOpen(conn, effectiveSettleDate, {
       bizLabel: '本次核销',
       backfill: backfill?.mode === 'execute' ? backfill : null,
     })
@@ -721,7 +730,7 @@ async function settle(receiptId, { allocations = [], expectedAllocation }, opera
     if (reversalId != null && (!expectedAllocation.receiptLedgerFingerprint || !reqState.id || !operator.operatorId)) throw allocationPreviewConflict()
     const supplement = reversalId == null ? undefined : { reversalId, receiptId: reqState.id, proofVersion: expectedAllocation.reversalProofVersion }
     const result = await applyAllocations(conn, receipt, allocations, operator, expectedTargets, expectedStatement,
-      expectedAllocation?.receiptLedgerFingerprint, supplement)
+      expectedAllocation?.receiptLedgerFingerprint, supplement, settleDate || null)
     const data = {
       id: Number(receiptId),
       receiptNo: receipt.receipt_no,

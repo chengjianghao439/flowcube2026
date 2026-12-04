@@ -58,6 +58,7 @@ async function syncPurchaseReturnShipped(conn, returnId, { taskId, taskNo, opera
     fromStatus: rule.from,
     toStatus: rule.to,
     entityName: '采购退货单',
+    extraSet: { executed_at: new Date() },
   })
 
   await recordReturnEvent(conn, {

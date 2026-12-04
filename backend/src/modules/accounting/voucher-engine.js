@@ -378,12 +378,13 @@ async function buildFundVouchers(conn, companyId = OPERATING_FUND_COMPANY_ID) {
   return specs
 }
 
-/** 事件7：采购退货出库冲应付。借 应付账款2202〔供应商〕 / 贷 库存商品1405，额=退货单 total_amount */
+/** 事件7：采购退货出库冲应付。仅关联原采购单的退货冲减 2202，无源退货不改应付故不单边冲 2202（与销售退货 L435 对齐）。 */
 async function buildPurchaseReturn(conn) {
   const [rows] = await conn.query(`
-    SELECT id, return_no, supplier_id, supplier_name, total_amount, updated_at AS vdate
+    SELECT id, return_no, purchase_order_id, supplier_id, supplier_name, total_amount,
+           COALESCE(executed_at, updated_at) AS vdate
       FROM purchase_returns
-     WHERE status = 3 AND deleted_at IS NULL`)
+     WHERE status = 3 AND deleted_at IS NULL AND purchase_order_id IS NOT NULL`)
   return rows.filter(r => round2(r.total_amount) > 0).map(r => ({
     sourceType: SOURCE_TYPES.PURCHASE_RETURN,
     sourceId: r.id,
@@ -546,6 +547,45 @@ async function assertSalePeriodCurrent(conn, period, companyId = 1) {
   })
 }
 
+/** 结账只读校验当期有源采购退货凭证完整性：未生成或金额/日期已陈旧则拒绝结账。 */
+async function assertPurchaseReturnPeriodCurrent(conn, period, companyId = 1) {
+  const cid = Number(companyId) || 1
+  const specs = (await buildPurchaseReturn(conn)).filter(spec => periodOf(toDateStr(spec.voucherDate)) === period)
+  if (!specs.length) return
+  const sourceIds = specs.map(s => Number(s.sourceId))
+  const [booked] = await conn.query(
+    `SELECT id, source_id, period, status, source_hash
+       FROM acct_vouchers
+      WHERE company_id = ? AND source_type = ? AND source_id IN (?) AND source_period = ''
+      FOR UPDATE`,
+    [cid, SOURCE_TYPES.PURCHASE_RETURN, sourceIds],
+  )
+  const bySourceId = new Map(booked.map(v => [Number(v.source_id), v]))
+  for (const spec of specs) {
+    const voucher = bySourceId.get(Number(spec.sourceId))
+    const normalizedLegs = spec.legs.map(l => ({ ...l, amount: round2(l.amount) })).filter(l => l.amount > 0)
+    const expectedHash = hashSpec(toDateStr(spec.voucherDate), normalizedLegs)
+    // 人工冲销(status=3)视为会计已显式处置，不阻断结账；未生成、错期或陈旧均拒绝结账
+    if (!voucher) {
+      throw new AppError(
+        `期间 ${period} 的采购退货 ${spec.sourceNo || `#${spec.sourceId}`} 尚未生成会计凭证，请先生成本期业务凭证再结账`,
+        409,
+        'ACCT_BUSINESS_VOUCHER_REQUIRED',
+        { period, sourceType: SOURCE_TYPES.PURCHASE_RETURN, sourceId: Number(spec.sourceId), reason: '采购退货凭证未生成' },
+      )
+    }
+    if (Number(voucher.status) === 3) continue
+    if (voucher.period !== period || ![1, 2].includes(Number(voucher.status)) || voucher.source_hash !== expectedHash) {
+      throw new AppError(
+        `期间 ${period} 的采购退货 ${spec.sourceNo || `#${spec.sourceId}`} 凭证已陈旧或期间不符，请先重新生成本期业务凭证再结账`,
+        409,
+        'ACCT_BUSINESS_VOUCHER_REQUIRED',
+        { period, sourceType: SOURCE_TYPES.PURCHASE_RETURN, sourceId: Number(spec.sourceId), reason: '采购退货凭证已陈旧或期间不符' },
+      )
+    }
+  }
+}
+
 /**
  * 事件：非单据应付（承运商运费结算 / 手工录入应付）。source_id = payment_records.id。
  *
@@ -593,8 +633,27 @@ async function generateVouchers(conn, { period = null, createdBy = null, closedP
   const saleSpecs = await reconcileSalePeriods(conn, projectSaleShipments(saleFacts, taxBySO), {
     companyId: cid, closedPeriods: closedPeriods || new Set(), orderIds: new Set(saleFacts.orders.map(o => Number(o.soId))),
   })
+  const basePurchaseSpecs = await buildPurchaseSettle(conn, taxByPO)
+  const crossPeriodPurchase = await require('./voucher-purchase-periods').buildCrossPeriodPurchaseSpecs(conn, taxByPO)
+  const purchaseSpecs = basePurchaseSpecs.map(spec => {
+    const poId = Number(spec.sourceId)
+    if (!crossPeriodPurchase.splitPoIds.has(poId)) return spec
+    const baseGross = crossPeriodPurchase.baseOverrides.get(poId) ?? 0
+    const tax = Math.min(round2(taxByPO.get(poId) || 0), baseGross)
+    const noTax = round2(baseGross - tax)
+    const apLeg = spec.legs.find(l => l.code === '2202')
+    const legs = baseGross > 0
+      ? [
+        { code: '1405', direction: DIR.DEBIT, amount: noTax, summary: '采购入库' },
+        ...(tax > 0 ? [{ code: '222101', direction: DIR.DEBIT, amount: tax, summary: '进项税额' }] : []),
+        { code: '2202', direction: DIR.CREDIT, amount: baseGross, auxType: 1, auxId: apLeg?.auxId ?? null, auxName: apLeg?.auxName ?? null, summary: '应付账款' },
+      ]
+      : []
+    return { ...spec, legs }
+  })
   const specs = [
-    ...await buildPurchaseSettle(conn, taxByPO),
+    ...purchaseSpecs,
+    ...crossPeriodPurchase.extraSpecs,
     ...saleSpecs,
     ...await buildFundVouchers(conn, cid),
     ...(await require('./voucher-supplier-refunds').loadSources(conn,{companyId:cid})).map(source=>source.spec),
@@ -671,6 +730,7 @@ async function generateVouchers(conn, { period = null, createdBy = null, closedP
 module.exports = {
   generateVouchers,
   assertSalePeriodCurrent,
+  assertPurchaseReturnPeriodCurrent,
   // 导出内部件供测试、对账与期末结转复用
   loadAccountMap,
   assertBalanced,
@@ -683,6 +743,7 @@ module.exports = {
   // [36] 成本结转与销售退货冲回必须严格对称，两个构造器导出供回归直接断言
   buildSaleCogs,
   buildSaleReturn,
+  buildPurchaseReturn,
   // [35] 采购结算凭证的来源完整性闸门，导出供回归直接断言
   buildPurchaseSettle,
   // 期末完整性核对复用原资金/税额投影，只读，不另建金额口径。

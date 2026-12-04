@@ -76,6 +76,7 @@ router.post('/receipts',     requirePermission(PERMISSIONS.PAYMENT_EXECUTE), val
 })), ctrl.receiptCreate)
 router.post('/receipts/:id/settle', requirePermission(PERMISSIONS.PAYMENT_EXECUTE), vParams(idParam), validateBody(z.object({
   allocations: allocationRule,
+  settleDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, '核销日期格式须为 YYYY-MM-DD').optional(),
   expectedAllocation: expectedAllocationSchema.optional(),
   ...backfillFields,
 })), ctrl.receiptSettle)
@@ -117,6 +118,7 @@ router.get('/', requirePermission(PERMISSIONS.PAYMENT_VIEW), ctrl.list)
 router.post('/', requirePermission(PERMISSIONS.PAYMENT_CREATE), validateBody(z.object({
   type: z.number().int().min(1).max(2),
   orderNo: z.string().min(1, '单号不能为空').max(50),
+  partyId: z.number().int().positive().optional(),
   partyName: partyNameSchema('往来方不能为空'),
   totalAmount: z.number().positive('金额必须大于 0'),
   settlementType: z.number().int().min(1).max(2).optional(),

@@ -175,6 +175,21 @@ async function findByIdPR(id, scopeWarehouseIds = null) {
     [id],
   )
   ret.task = task ? { id: Number(task.id), taskNo: task.task_no, status: Number(task.status), statusName: WT_STATUS_NAME[Number(task.status)] || '未知' } : null
+  const [refundRows] = await pool.query(
+    `SELECT id, refund_no, status, amount, DATE_FORMAT(refund_date, '%Y-%m-%d') AS refund_date, created_at
+       FROM supplier_refund_orders
+      WHERE purchase_return_id = ?
+      ORDER BY id DESC`,
+    [id],
+  )
+  ret.supplierRefunds = refundRows.map(r => ({
+    id: Number(r.id),
+    refundNo: r.refund_no,
+    status: Number(r.status),
+    amount: Number(r.amount),
+    refundDate: r.refund_date ? String(r.refund_date).slice(0, 10) : null,
+    createdAt: r.created_at,
+  }))
   return ret
 }
 

@@ -2,7 +2,7 @@ const AppError = require('../../utils/AppError')
 
 async function recordParty(conn, recordId, type) {
   const [[row]] = await conn.query(
-    `SELECT CASE WHEN pr.type=2 THEN so.customer_id ELSE po.supplier_id END party_id
+    `SELECT COALESCE(pr.party_id, CASE WHEN pr.type=2 THEN so.customer_id ELSE po.supplier_id END) party_id
      FROM payment_records pr
      LEFT JOIN sale_orders so ON pr.type=2 AND so.id=pr.order_id
      LEFT JOIN purchase_orders po ON pr.type=1 AND po.id=pr.order_id
@@ -22,7 +22,7 @@ async function recordParties(conn, recordIds, type) {
   const byId = new Map()
   if (valid.length) {
     const [rows] = await conn.query(
-      `SELECT pr.id, CASE WHEN pr.type=2 THEN so.customer_id ELSE po.supplier_id END party_id
+      `SELECT pr.id, COALESCE(pr.party_id, CASE WHEN pr.type=2 THEN so.customer_id ELSE po.supplier_id END) party_id
        FROM payment_records pr
        LEFT JOIN sale_orders so ON pr.type=2 AND so.id=pr.order_id
        LEFT JOIN purchase_orders po ON pr.type=1 AND po.id=pr.order_id

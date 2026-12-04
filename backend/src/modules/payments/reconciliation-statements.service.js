@@ -125,6 +125,7 @@ async function listCandidates({ type, partyName, startDate, endDate }) {
     'pr.party_name = ?',
     'pr.settlement_type = ?',
     'pr.status <> 3',
+    'pr.balance > 0',
     'i.id IS NULL',
   ]
   const params = [Number(type), partyName, SETTLEMENT_TYPE.MONTHLY]
