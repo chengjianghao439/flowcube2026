@@ -8,7 +8,7 @@ const { resolveBackfillRequest } = require('../accounting/finance-period.guard')
 const { PERMISSIONS } = require('../../constants/permissions')
 
 const list = async(req,res,next)=>{ try{return successResponse(res,await svc.findAll(req.query),'查询成功')}catch(e){next(e)} }
-const active = async(req,res,next)=>{ try{return successResponse(res,await svc.findActive(),'查询成功')}catch(e){next(e)} }
+const active = async(req,res,next)=>{ try{return successResponse(res,await svc.findActive({companyId:req.query.companyId}),'查询成功')}catch(e){next(e)} }
 const detail = async(req,res,next)=>{ try{return successResponse(res,await svc.findById(+req.params.id),'查询成功')}catch(e){next(e)} }
 const create = async(req,res,next)=>{ try{const op=getOperatorFromRequest(req);return successResponse(res,await svc.create(req.body,op),'账户已创建',201)}catch(e){next(e)} }
 const update = async(req,res,next)=>{ try{return successResponse(res,await svc.update(+req.params.id,req.body),'保存成功')}catch(e){next(e)} }
@@ -21,6 +21,8 @@ const adjust = async (req, res, next) => {
 }
 const transactions = async(req,res,next)=>{ try{return successResponse(res,await svc.findTransactions({...req.query,accountId:req.params.id?+req.params.id:req.query.accountId}),'查询成功')}catch(e){next(e)} }
 const consistency = async(req,res,next)=>{ try{return successResponse(res,await svc.checkConsistency(),'检查完成')}catch(e){next(e)} }
+const transferCreate = async(req,res,next)=>{ try{return successResponse(res,await svc.createTransfer(req.body,getOperatorFromRequest(req),extractRequestKey(req)),'内部资金互转已完成',201)}catch(e){next(e)} }
+const otherTxnCreate = async(req,res,next)=>{ try{return successResponse(res,await svc.createOtherTransaction(req.body,getOperatorFromRequest(req),extractRequestKey(req)),'其他资金收支已记账',201)}catch(e){next(e)} }
 
 // ── 费用报销 ──────────────────────────────────────────────────────────────────
 // 报销可见范围：无 FINANCE_EXPENSE_VIEW_ALL（超管 roleId=1 恒有）时只能看自己提交的单。
@@ -66,7 +68,7 @@ const dashboard = async(req,res,next)=>{ try{return successResponse(res,await da
 
 module.exports = {
   dashboard,
-  list, active, detail, create, update, remove, adjust, transactions, consistency,
+  list, active, detail, create, update, remove, adjust, transactions, consistency, transferCreate, otherTxnCreate,
   expenseList, expenseDetail, expenseCreate, expenseUpdate, expenseSubmit, expenseWithdraw,
   expenseApprove, expenseReject, expensePay, expenseCancel,
   categoryList, categoryCreate, categoryUpdate, categoryDelete,

@@ -62,15 +62,16 @@ async function overview({ startDate, endDate } = {}) {
     [range.startDate, range.endDate],
   )
 
-  // 费用构成：只统计已付款的报销，未付的还不算真实支出
+  // 费用构成：只统计已付款的报销，按实际资金流水业务日期 happened_at 归属（与趋势/现金流口径完全一致）
   const [expenseByCategory] = await pool.query(
     `SELECT i.category_name AS categoryName,
             COALESCE(SUM(i.amount),0) AS amount,
             COUNT(DISTINCT i.claim_id) AS claimCount
        FROM expense_claim_items i
        JOIN expense_claims c ON c.id = i.claim_id
+       LEFT JOIN finance_account_transactions t ON t.biz_type = 3 AND t.biz_id = c.id
       WHERE c.deleted_at IS NULL AND c.status = 4
-        AND DATE(c.paid_at) BETWEEN ? AND ?
+        AND COALESCE(t.happened_at, DATE(c.paid_at)) BETWEEN ? AND ?
       GROUP BY i.category_name
       ORDER BY amount DESC`,
     [range.startDate, range.endDate],

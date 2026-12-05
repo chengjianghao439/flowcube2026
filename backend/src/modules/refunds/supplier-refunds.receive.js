@@ -72,7 +72,7 @@ async function receiveInTransaction(conn,refundId,raw,options) {
   const frozen=await context.frozenContext(conn,row,ctx,currentActor,true,{incomeExclusive:true,currentStatements:!replay})
   if(replay){operations.assertIdentity(replay,id);return operations.response(replay,row)}
   assertStatusAction('supplierRefund','receive',row.status)
-  if(![1,2].includes(Number(ctx.pr.status)))throw rules.fail('仅未出库的采购退货单（草稿或已确认待出库）可登记新回款，请人工核对')
+  if(![1,2,3].includes(Number(ctx.pr.status)))throw rules.fail('原采购退货已取消或状态异常，不能登记新回款，请人工核对')
   const account=frozen.incomeAccount
   if(Number(account.company_id)!==1||Number(account.is_active)!==1||account.deleted_at||![1,2,3,4,5].includes(Number(account.type)))throw rules.fail('收入账户身份或可用性已变化，请核对')
   context.assertActualCash(row,frozen)

@@ -333,6 +333,7 @@ async function confirmPR(id, operator = null, scopeWarehouseIds = null) {
         orderId: Number(retRow.purchase_order_id),
         orderNo: retRow.purchase_order_no,
         amount: Number(retRow.total_amount || 0),
+        allowExcessCredit: true,
       })
     }
     await compareAndSetStatus(conn, {

@@ -18,6 +18,7 @@ const idParam = z.object({ id: z.coerce.number().int().positive('id 必须为正
 const accountBody = z.object({
   name: z.string().min(1, '账户名称不能为空').max(80),
   type: z.number().int().min(1).max(5),
+  companyId: z.number().int().positive().optional(),
   accountNo: z.string().max(60).optional().or(z.literal('')),
   bankName: z.string().max(80).optional().or(z.literal('')),
   holder: z.string().max(80).optional().or(z.literal('')),
@@ -48,6 +49,24 @@ router.post('/accounts/:id/adjust', requirePermission(PERMISSIONS.FINANCE_ACCOUN
   remark: z.string().max(300).optional().or(z.literal('')),
 })), ctrl.adjust)
 
+// 内部资金互转 & 其他资金收支（银行手续费/利息/缴税/社保等）
+router.post('/transfers', requirePermission(PERMISSIONS.FINANCE_ACCOUNT_ADJUST), validateBody(z.object({
+  fromAccountId: z.number().int().positive('请选择转出账户'),
+  toAccountId: z.number().int().positive('请选择转入账户'),
+  amount: z.number().positive('互转金额必须大于 0'),
+  happenedAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, '日期格式须为 YYYY-MM-DD').optional(),
+  remark: z.string().max(300).optional().or(z.literal('')),
+})), ctrl.transferCreate)
+
+router.post('/other-transactions', requirePermission(PERMISSIONS.FINANCE_ACCOUNT_ADJUST), validateBody(z.object({
+  accountId: z.number().int().positive('请选择资金账户'),
+  direction: z.number().int().min(1).max(2),
+  amount: z.number().positive('金额必须大于 0'),
+  counterpartAccountCode: z.string().min(1, '请选择对方科目').max(20),
+  happenedAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, '日期格式须为 YYYY-MM-DD').optional(),
+  remark: z.string().max(300).optional().or(z.literal('')),
+})), ctrl.otherTxnCreate)
+
 
 // ── 费用报销 ──────────────────────────────────────────────────────────────────
 const itemRule = z.array(z.object({
@@ -61,11 +80,13 @@ const itemRule = z.array(z.object({
 router.get('/expense-categories', requirePermission(PERMISSIONS.FINANCE_EXPENSE_VIEW), ctrl.categoryList)
 router.post('/expense-categories', requirePermission(PERMISSIONS.FINANCE_EXPENSE_CATEGORY_MANAGE), validateBody(z.object({
   name: z.string().min(1, '类别名称不能为空').max(50),
+  accountCode: z.string().max(20).optional().nullable().or(z.literal('')),
   sortOrder: z.number().int().optional(),
   remark: z.string().max(200).optional().or(z.literal('')),
 })), ctrl.categoryCreate)
 router.put('/expense-categories/:id', requirePermission(PERMISSIONS.FINANCE_EXPENSE_CATEGORY_MANAGE), vParams(idParam), validateBody(z.object({
   name: z.string().min(1, '类别名称不能为空').max(50),
+  accountCode: z.string().max(20).optional().nullable().or(z.literal('')),
   isActive: z.boolean(),
   sortOrder: z.number().int().optional(),
   remark: z.string().max(200).optional().or(z.literal('')),

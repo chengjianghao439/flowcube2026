@@ -36,6 +36,7 @@ const { normalizePagination } = require('../../utils/pagination')
 const { saleDocumentScopeFilter, assertSaleDocumentInScope } = require('../../utils/saleDocumentScope')
 const { assertFinancePeriodOpen, recordBackfillApplication, APPLICATION_NO_SQL } = require('../accounting/finance-period.guard')
 const { lockAccountingCompanyShared } = require('../accounting/accounting.period-lock')
+const { assertNotSelfApproval } = require('../../utils/selfApprove')
 
 const STATUS = { 1: '草稿', 2: '已确认', 3: '已完成', 4: '已取消' }
 const genNo = conn => generateDailyCode(conn, 'RF', 'refund_orders', 'refund_no')
@@ -284,13 +285,16 @@ async function assertRefundInScope(conn, scopeWarehouseIds, refundId) {
   await assertSaleDocumentInScope(conn, scopeWarehouseIds, refund.sale_order_id, { entityName: '退款单', currentRead: conn !== pool })
 }
 
-/** 确认退款：草稿 → 已确认（财务认可金额后进入可执行态） */
+/** 确认退款：草稿 → 已确认（财务认可金额后进入可执行态；强制制单与确认分离） */
 async function submit(id, operator, scopeWarehouseIds = null) {
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    const row = await lockStatusRow(conn, { table: 'refund_orders', id, columns: 'id, status', entityName: '退款单' })
+    const row = await lockStatusRow(conn, { table: 'refund_orders', id, columns: 'id, status, operator_id', entityName: '退款单' })
     await assertRefundInScope(conn, scopeWarehouseIds, id)
+    if (row.operator_id != null && operator?.userId != null) {
+      await assertNotSelfApproval(row.operator_id, operator.userId, '不能确认自己创建的退款单，请由他人确认')
+    }
     const rule = assertStatusAction('refundOrder', 'submit', row.status)
     await compareAndSetStatus(conn, { table: 'refund_orders', id, fromStatus: rule.from, toStatus: rule.to, entityName: '退款单' })
     await conn.query(

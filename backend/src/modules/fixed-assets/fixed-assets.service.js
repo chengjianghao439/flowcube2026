@@ -41,6 +41,10 @@ function fmtAsset(r) {
     disposeType: r.dispose_type != null ? Number(r.dispose_type) : null,
     disposeTypeName: r.dispose_type != null ? DISPOSE_TYPE_LABEL[r.dispose_type] : null,
     disposeIncome: r.dispose_income != null ? Number(r.dispose_income) : null,
+    acquirePaymentMode: r.acquire_payment_mode || 'opening',
+    acquireAccountId: r.acquire_account_id != null ? Number(r.acquire_account_id) : null,
+    acquireVoucherId: r.acquire_voucher_id != null ? Number(r.acquire_voucher_id) : null,
+    disposeAccountId: r.dispose_account_id != null ? Number(r.dispose_account_id) : null,
     isActive: !!r.is_active,
     remark: r.remark,
     // 派生：月折旧额、已计提期数、累计折旧、账面净值
@@ -111,8 +115,8 @@ async function findAsset(id, companyId = 1) {
   return detail
 }
 
-/** 新增固定资产卡片。校验：原值>0、残值率 0-1、年限>0、购置日期有效。 */
-async function createAsset({ assetName, category, departmentId, departmentName, acquireDate, originalCost, residualRate, usefulMonths, remark }, operator, companyId = 1) {
+/** 新增固定资产卡片：支持购置付款模式（bank 银行付款写资金流水+购入凭证 / payable 挂应付 / opening 建账期初存量）。 */
+async function createAsset({ assetName, category, departmentId, departmentName, acquireDate, originalCost, residualRate, usefulMonths, remark, acquirePaymentMode = 'opening', acquireAccountId = null }, operator, companyId = 1) {
   const cost = cashText(cashCents(originalCost, {label:'资产原值'}))
   if (!String(assetName || '').trim()) throw new AppError('请填写资产名称', 400)
   if (Number(cost) <= 0) throw new AppError('原值必须大于 0', 400)
@@ -121,21 +125,123 @@ async function createAsset({ assetName, category, departmentId, departmentName, 
   const months = Number(usefulMonths)
   if (!Number.isInteger(months) || months <= 0) throw new AppError('使用年限必须为正整数（月）', 400)
   if (!String(acquireDate || '').match(/^\d{4}-\d{2}-\d{2}$/)) throw new AppError('请填写有效的购置日期', 400)
+  const mode = ['bank', 'payable', 'opening'].includes(String(acquirePaymentMode || 'opening')) ? String(acquirePaymentMode || 'opening') : 'opening'
+  if (mode === 'bank' && (!acquireAccountId || Number(acquireAccountId) <= 0)) {
+    throw new AppError('银行/现金购入固定资产必须选择付款资金账户', 400, 'ASSET_ACCOUNT_REQUIRED')
+  }
 
+  const cid = Number(companyId) || 1
+  const acqPeriod = acquireDate.slice(0, 4) + acquireDate.slice(5, 7)
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
+    if (mode !== 'opening') await assertPeriodOpen(conn, acqPeriod, cid)
     const assetNo = await generateMasterCode(conn, '固', 'fixed_assets', 'asset_no')
     const [r] = await conn.query(
       `INSERT INTO fixed_assets
-        (company_id, asset_no, asset_name, category, department_id, department_name, acquire_date, original_cost, residual_rate, useful_months, depr_method, remark, created_by, created_by_name)
-       VALUES (?,?,?,?,?,?,?,?,?,?,1,?,?,?)`,
-      [Number(companyId) || 1, assetNo, String(assetName).trim(), category || null,
+        (company_id, asset_no, asset_name, category, department_id, department_name, acquire_date, original_cost, residual_rate, useful_months, depr_method, remark, acquire_payment_mode, acquire_account_id, created_by, created_by_name)
+       VALUES (?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?)`,
+      [cid, assetNo, String(assetName).trim(), category || null,
         departmentId ? Number(departmentId) : null, departmentName || null,
-        acquireDate, cost, rate, months, remark || null, operator?.userId ?? null, operator?.realName ?? null],
+        acquireDate, cost, rate, months, remark || null, mode,
+        acquireAccountId ? Number(acquireAccountId) : null, operator?.userId ?? null, operator?.realName ?? null],
+    )
+    const assetId = r.insertId
+    let acquireVoucherId = null
+    if (mode !== 'opening') {
+      let creditCode = '2202'
+      if (mode === 'bank') {
+        const { fundAccountCode } = require('../../constants/voucherSource')
+        const [[acct]] = await conn.query('SELECT id, company_id, type, is_active FROM finance_accounts WHERE id=? AND deleted_at IS NULL FOR UPDATE', [Number(acquireAccountId)])
+        if (!acct) throw new AppError('付款资金账户不存在', 404)
+        if (Number(acct.company_id || 1) !== cid) throw new AppError('付款资金账户不属于当前会计账套', 409, 'FINANCE_ACCOUNT_COMPANY_MISMATCH')
+        if (!acct.is_active) throw new AppError('付款资金账户已停用', 400)
+        creditCode = fundAccountCode(acct.type)
+        const accountSvc = require('../finance/finance-accounts.service')
+        await accountSvc.recordTransaction(conn, {
+          accountId: Number(acquireAccountId),
+          direction: accountSvc.DIRECTION.OUT,
+          amount: Number(cost),
+          bizType: accountSvc.BIZ_TYPE.FIXED_ASSET,
+          bizId: assetId,
+          bizNo: assetNo,
+          partyName: String(assetName).trim(),
+          happenedAt: acquireDate,
+          remark: `购入固定资产 ${String(assetName).trim()}`,
+        }, operator)
+      }
+      const accountMap = await engine.loadAccountMap(conn, cid)
+      const allocSeq = await engine.makeSeqAllocator(conn, cid)
+      const vRes = await engine.upsertVoucher(conn, {
+        sourceType: SOURCE_TYPES.ASSET_ACQUIRE,
+        sourceId: assetId,
+        sourceNo: assetNo,
+        summary: `购入固定资产 ${String(assetName).trim()}`,
+        voucherDate: acquireDate,
+        legs: [
+          { code: '1601', direction: DIR.DEBIT, amount: Number(cost), summary: `购入 ${String(assetName).trim()}` },
+          { code: creditCode, direction: DIR.CREDIT, amount: Number(cost), summary: mode === 'bank' ? '支付购置款' : '应付购置款' },
+        ],
+      }, accountMap, allocSeq, operator?.userId ?? null, cid)
+      acquireVoucherId = vRes.id || null
+      if (acquireVoucherId) {
+        await conn.query('UPDATE fixed_assets SET acquire_voucher_id=? WHERE id=?', [acquireVoucherId, assetId])
+      }
+    }
+    await conn.commit()
+    return { id: assetId, assetNo, acquirePaymentMode: mode, acquireVoucherId }
+  } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
+}
+
+/** 编辑未计提折旧的在用固定资产卡片 */
+async function updateAsset(id, { assetName, category, departmentId, departmentName, residualRate, usefulMonths, remark }, operator, companyId = 1) {
+  const cid = Number(companyId) || 1
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const [[fa]] = await conn.query('SELECT * FROM fixed_assets WHERE id=? AND company_id=? AND deleted_at IS NULL FOR UPDATE', [Number(id), cid])
+    if (!fa) throw new AppError('固定资产不存在', 404)
+    if (Number(fa.status) !== STATUS.USING) throw new AppError('已提足或已处置的固定资产不可修改', 409)
+    const [[{ cnt }]] = await conn.query('SELECT COUNT(*) AS cnt FROM fixed_asset_depr WHERE asset_id=?', [fa.id])
+    if (Number(cnt) > 0) throw new AppError('已计提过折旧的固定资产禁止修改原值/残值率/使用年限', 409)
+    const nextName = assetName !== undefined ? String(assetName).trim() : fa.asset_name
+    if (!nextName) throw new AppError('资产名称不能为空', 400)
+    const nextRate = residualRate !== undefined ? Number(residualRate) : Number(fa.residual_rate)
+    if (!Number.isFinite(nextRate) || nextRate < 0 || nextRate >= 1) throw new AppError('残值率须在 [0,1) 之间', 400)
+    const nextMonths = usefulMonths !== undefined ? Number(usefulMonths) : Number(fa.useful_months)
+    if (!Number.isInteger(nextMonths) || nextMonths <= 0) throw new AppError('使用年限必须为正整数（月）', 400)
+    await conn.query(
+      `UPDATE fixed_assets SET asset_name=?, category=?, department_id=?, department_name=?, residual_rate=?, useful_months=?, remark=? WHERE id=?`,
+      [
+        nextName,
+        category !== undefined ? (category || null) : fa.category,
+        departmentId !== undefined ? (departmentId ? Number(departmentId) : null) : fa.department_id,
+        departmentName !== undefined ? (departmentName || null) : fa.department_name,
+        nextRate, nextMonths,
+        remark !== undefined ? (remark || null) : fa.remark,
+        fa.id,
+      ],
     )
     await conn.commit()
-    return { id: r.insertId, assetNo }
+    return { id: Number(id) }
+  } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
+}
+
+/** 软删未计提、未处置、无购入凭证的误录固定资产卡片 */
+async function deleteAsset(id, operator, companyId = 1) {
+  const cid = Number(companyId) || 1
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const [[fa]] = await conn.query('SELECT * FROM fixed_assets WHERE id=? AND company_id=? AND deleted_at IS NULL FOR UPDATE', [Number(id), cid])
+    if (!fa) throw new AppError('固定资产不存在', 404)
+    if (Number(fa.status) === STATUS.DISPOSED) throw new AppError('已处置资产不可删除', 409)
+    if (fa.acquire_voucher_id) throw new AppError('已生成购入凭证的资产请先冲销或走处置流程，不可直接删除', 409)
+    const [[{ cnt }]] = await conn.query('SELECT COUNT(*) AS cnt FROM fixed_asset_depr WHERE asset_id=?', [fa.id])
+    if (Number(cnt) > 0) throw new AppError('已有折旧记录的资产不可直接删除，请先撤销折旧或走处置流程', 409)
+    await conn.query('UPDATE fixed_assets SET deleted_at=NOW() WHERE id=?', [fa.id])
+    await conn.commit()
+    return { id: Number(id) }
   } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
 }
 
@@ -191,7 +297,13 @@ async function depreciateAsset(conn, fa, { period, date, isDisposal = false }, a
   return { skipped: false, accum: newAccum, monthly: actualMonthly, voucher }
 }
 
-/** 计提折旧：已生成期间幂等跳过，新期间按历史顺序追加。 */
+function periodLastDay(period) {
+  const y = Number(String(period).slice(0, 4)), m = Number(String(period).slice(4, 6))
+  const d = new Date(Date.UTC(y, m, 0)).getUTCDate()
+  return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`
+}
+
+/** 计提折旧：遵循中国企业会计准则（当月增加次月计提 DATE_FORMAT(acquire_date,'%Y%m') < ?，折旧日期落当月最后一日）。 */
 async function runDepreciation({ period, companyId = 1 }, operator) {
   const p = String(period || '')
   const cid = Number(companyId) || 1
@@ -205,14 +317,15 @@ async function runDepreciation({ period, companyId = 1 }, operator) {
     const [assets] = await conn.query(
       `SELECT * FROM fixed_assets
        WHERE company_id = ? AND status = 1 AND deleted_at IS NULL
-         AND DATE_FORMAT(acquire_date, '%Y%m') <= ?
+         AND DATE_FORMAT(acquire_date, '%Y%m') < ?
        ORDER BY id ASC FOR UPDATE`,
       [cid, p],
     )
+    const deprDate = periodLastDay(p)
     const results = { period: p, ran: 0, skipped: 0, vouchers: [] }
     for (const fa of assets) {
       const result = await depreciateAsset(conn, fa, {
-        period: p, date: `${p.slice(0, 4)}-${p.slice(4, 6)}-28`,
+        period: p, date: deprDate,
       }, accountMap, allocSeq, operator, cid)
       if (result.skipped) results.skipped += 1
       else {
@@ -225,8 +338,52 @@ async function runDepreciation({ period, companyId = 1 }, operator) {
   } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
 }
 
-/** 处置/报废：生成处置单 + 处置凭证（净值→清理→收入/费用→处置损益），并做处置当期计提。 */
-async function disposeAsset(id, { disposeType, disposeDate, income = 0, expense = 0 }, operator, companyId = 1) {
+/** 撤销某未结账期间的折旧计提（仅允许撤销最新一期非处置折旧，同步删除当期自动折旧凭证并恢复状态） */
+async function reverseDepreciation({ period, companyId = 1 }, operator) {
+  const p = String(period || '')
+  if (!/^\d{6}$/.test(p)) throw new AppError('期间格式应为 YYYYMM', 400)
+  const cid = Number(companyId) || 1
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    await assertPeriodOpen(conn, p, cid)
+    const [rows] = await conn.query(
+      'SELECT * FROM fixed_asset_depr WHERE company_id=? AND period=? AND is_disposal=0 ORDER BY id DESC FOR UPDATE',
+      [cid, p],
+    )
+    if (!rows.length) {
+      await conn.commit()
+      return { period: p, reversed: 0 }
+    }
+    const assetIds = [...new Set(rows.map(r => Number(r.asset_id)))]
+    const [later] = await conn.query(
+      'SELECT asset_id, MAX(period) AS max_period FROM fixed_asset_depr WHERE asset_id IN (?) GROUP BY asset_id',
+      [assetIds],
+    )
+    for (const l of later) {
+      if (l.max_period > p) {
+        throw new AppError(`资产 #${l.asset_id} 存在更晚期间 ${l.max_period} 的折旧，请按倒序撤销`, 409, 'ASSET_DEPRECIATION_ORDER')
+      }
+    }
+    const deprIds = rows.map(r => Number(r.id))
+    const [vouchers] = await conn.query(
+      'SELECT id FROM acct_vouchers WHERE company_id=? AND source_type=? AND source_id IN (?) FOR UPDATE',
+      [cid, SOURCE_TYPES.ASSET_DEPRECIATION, deprIds],
+    )
+    if (vouchers.length) {
+      const vIds = vouchers.map(v => Number(v.id))
+      await conn.query('DELETE FROM acct_voucher_entries WHERE voucher_id IN (?)', [vIds])
+      await conn.query('DELETE FROM acct_vouchers WHERE id IN (?)', [vIds])
+    }
+    await conn.query('DELETE FROM fixed_asset_depr WHERE id IN (?)', [deprIds])
+    await conn.query('UPDATE fixed_assets SET status = 1 WHERE id IN (?) AND status = 2', [assetIds])
+    await conn.commit()
+    return { period: p, reversed: deprIds.length, operatorId: operator?.userId ?? null }
+  } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
+}
+
+/** 处置/报废：生成处置单 + 处置凭证（净值→清理→收入/费用→处置损益），有现金收支时同事务写资金流水(biz_type=9)。 */
+async function disposeAsset(id, { disposeType, disposeDate, income = 0, expense = 0, disposeAccountId = null }, operator, companyId = 1) {
   const dDate = String(disposeDate || '')
   if (!/^\d{4}-\d{2}-\d{2}$/.test(dDate)) throw new AppError('请填写处置日期', 400)
   const cid = Number(companyId) || 1
@@ -269,18 +426,54 @@ async function disposeAsset(id, { disposeType, disposeDate, income = 0, expense 
     //   ② 收入：借 银行(收入) / 贷 固定资产清理
     //   ③ 费用：借 固定资产清理 / 贷 银行(费用)
     //   ④ 结平：清理科目余额 = 净值 − 收入 + 费用；余额>0 → 损失借 6115 / 贷 1606；<0 → 收益借 1606 / 贷 6115
+    let fundCode = '1002'
+    if (disposeAccountId != null && (inc > 0 || exp > 0)) {
+      const { fundAccountCode } = require('../../constants/voucherSource')
+      const [[acct]] = await conn.query('SELECT id, company_id, type, is_active FROM finance_accounts WHERE id=? AND deleted_at IS NULL FOR UPDATE', [Number(disposeAccountId)])
+      if (!acct) throw new AppError('处置收付款账户不存在', 404)
+      if (Number(acct.company_id || 1) !== cid) throw new AppError('处置收付款账户不属于当前会计账套', 409, 'FINANCE_ACCOUNT_COMPANY_MISMATCH')
+      if (!acct.is_active) throw new AppError('处置收付款账户已停用', 400)
+      fundCode = fundAccountCode(acct.type)
+      const accountSvc = require('../finance/finance-accounts.service')
+      if (inc > 0) {
+        await accountSvc.recordTransaction(conn, {
+          accountId: Number(disposeAccountId),
+          direction: accountSvc.DIRECTION.IN,
+          amount: inc,
+          bizType: accountSvc.BIZ_TYPE.FIXED_ASSET,
+          bizId: Number(dr.insertId),
+          bizNo: disposeNo,
+          partyName: fa.asset_name,
+          happenedAt: dDate,
+          remark: `处置固定资产收入 ${fa.asset_name}`,
+        }, operator)
+      }
+      if (exp > 0) {
+        await accountSvc.recordTransaction(conn, {
+          accountId: Number(disposeAccountId),
+          direction: accountSvc.DIRECTION.OUT,
+          amount: exp,
+          bizType: accountSvc.BIZ_TYPE.FIXED_ASSET,
+          bizId: Number(dr.insertId),
+          bizNo: disposeNo,
+          partyName: fa.asset_name,
+          happenedAt: dDate,
+          remark: `处置固定资产清理费 ${fa.asset_name}`,
+        }, operator)
+      }
+    }
     const legs = [
       { code: '1602', direction: DIR.DEBIT, amount: accum, summary: `${fa.asset_name} 累计折旧转出` },
       { code: '1606', direction: DIR.DEBIT, amount: netBook, summary: `${fa.asset_name} 账面净值转清理` },
       { code: '1601', direction: DIR.CREDIT, amount: Number(fa.original_cost), summary: `${fa.asset_name} 原值转出` },
     ]
     if (inc > 0) {
-      legs.push({ code: '1002', direction: DIR.DEBIT, amount: inc, summary: `${fa.asset_name} 处置收入` })
+      legs.push({ code: fundCode, direction: DIR.DEBIT, amount: inc, summary: `${fa.asset_name} 处置收入` })
       legs.push({ code: '1606', direction: DIR.CREDIT, amount: inc, summary: `${fa.asset_name} 处置收入冲减清理` })
     }
     if (exp > 0) {
       legs.push({ code: '1606', direction: DIR.DEBIT, amount: exp, summary: `${fa.asset_name} 清理费用` })
-      legs.push({ code: '1002', direction: DIR.CREDIT, amount: exp, summary: `${fa.asset_name} 支付清理费` })
+      legs.push({ code: fundCode, direction: DIR.CREDIT, amount: exp, summary: `${fa.asset_name} 支付清理费` })
     }
     // 清理科目余额 = 净值 − 收入 + 费用；>0 = 净损失，<0 = 净收益
     const balance = cashNumber(netBookCents - incCents + expCents)
@@ -302,8 +495,8 @@ async function disposeAsset(id, { disposeType, disposeDate, income = 0, expense 
     const r = await engine.upsertVoucher(conn, spec, accountMap, allocSeq, operator?.userId ?? null, cid)
 
     await conn.query(
-      'UPDATE fixed_assets SET status = 3, dispose_date = ?, dispose_type = ?, dispose_income = ? WHERE id = ?',
-      [dDate, Number(disposeType), inc, fa.id],
+      'UPDATE fixed_assets SET status = 3, dispose_date = ?, dispose_type = ?, dispose_income = ?, dispose_account_id = ? WHERE id = ?',
+      [dDate, Number(disposeType), inc, disposeAccountId ? Number(disposeAccountId) : null, fa.id],
     )
     await conn.commit()
     // 净损益口径：收益为正、损失为负（与「清理余额 = 净值 - 收入 + 费用」相反）
@@ -324,4 +517,4 @@ async function depreciationSummary({ period, companyId = 1 }) {
   return { period: p || null, count: Number(row.count), total: Number(row.total) }
 }
 
-module.exports = { STATUS, listAssets, findAsset, createAsset, runDepreciation, disposeAsset, depreciationSummary }
+module.exports = { STATUS, listAssets, findAsset, createAsset, updateAsset, deleteAsset, runDepreciation, reverseDepreciation, disposeAsset, depreciationSummary }

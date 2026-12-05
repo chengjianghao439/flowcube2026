@@ -498,6 +498,7 @@ async function confirmSR(id, operator = null, scopeWarehouseIds = null) {
         orderNo: retRow.sale_order_no,
         amount: plannedAmount,
         saleReturnId: Number(retRow.id),
+        allowExcessCredit: true,
       })
     }
     if(ordinaryEstimate){

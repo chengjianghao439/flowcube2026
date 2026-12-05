@@ -187,24 +187,35 @@ async function saveLayout(userId, layout) {
  * 超限客户 = 占用率 > 1；高风险 = 占用率 >= 0.9。
  */
 async function getCreditWarning(pagination = null) {
-  // 在途敞口子查询：已占库/部分占库/履约中订单的 (折后净额 − 已生成应收总额)
+  // 与 creditExposure.js 严格同口径：已用 = 未清应收(含手工应收) + 未发在途净额 − 客户未核销预收余额
   const [rows] = await pool.query(
     `SELECT c.id, c.name, c.credit_limit,
-            COALESCE(a.used_receivable, 0) + COALESCE(b.open_exposure, 0) AS used
+            GREATEST(0, COALESCE(a.used_receivable, 0) + COALESCE(b.open_exposure, 0) - COALESCE(adv.advance_credit, 0)) AS used
      FROM sale_customers c
      LEFT JOIN (
-        SELECT so.customer_id, SUM(pr.balance) AS used_receivable
-        FROM payment_records pr JOIN sale_orders so ON so.id=pr.order_id
-        WHERE pr.type=2 AND pr.status IN (1,2)
-        GROUP BY so.customer_id
+        SELECT COALESCE(so.customer_id, pr.party_id) AS customer_id, SUM(pr.balance) AS used_receivable
+        FROM payment_records pr LEFT JOIN sale_orders so ON so.id=pr.order_id
+        WHERE pr.type=2 AND pr.status IN (1,2) AND COALESCE(so.customer_id, pr.party_id) IS NOT NULL
+        GROUP BY COALESCE(so.customer_id, pr.party_id)
      ) a ON a.customer_id = c.id
      LEFT JOIN (
-        SELECT so.customer_id, SUM(GREATEST(0, (so.total_amount - COALESCE(so.discount_amount,0)) - COALESCE(pr.total_amount,0))) AS open_exposure
+        SELECT so.customer_id, SUM(
+          CASE WHEN so.total_amount > 0 THEN GREATEST(0,
+            (so.total_amount - COALESCE(so.discount_amount,0))
+            * COALESCE((SELECT SUM(GREATEST(0, soi.quantity - soi.shipped_qty) * soi.unit_price)
+                          FROM sale_order_items soi WHERE soi.order_id = so.id), 0)
+            / so.total_amount) ELSE 0 END
+        ) AS open_exposure
         FROM sale_orders so
-        LEFT JOIN payment_records pr ON pr.type=2 AND pr.order_id=so.id
         WHERE so.status IN (2,3,6) AND so.deleted_at IS NULL
         GROUP BY so.customer_id
      ) b ON b.customer_id = c.id
+     LEFT JOIN (
+        SELECT party_id AS customer_id, SUM(balance) AS advance_credit
+        FROM payment_receipts
+        WHERE type=2 AND deleted_at IS NULL AND balance > 0 AND party_id IS NOT NULL
+        GROUP BY party_id
+     ) adv ON adv.customer_id = c.id
      WHERE c.deleted_at IS NULL AND c.credit_limit IS NOT NULL AND c.credit_limit > 0
      HAVING used > 0`,
   )

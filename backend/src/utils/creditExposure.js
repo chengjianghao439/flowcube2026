@@ -19,20 +19,33 @@ async function getCustomerCreditUsed(conn, customerId, { excludeSaleOrderId = nu
        AND COALESCE(so.customer_id, pr.party_id) = ?${excludeOrderSql}`,
     params,
   )
-  // (B) 在途敞口：已占库(2)/部分占库(6)/拣货中(3)订单的 (订单总额 − 已生成应收总额)，防与(A)双算
-  //     已发货部分已进(A)，这里减掉；已占库未发货部分应收为 0，全额计入敞口
+  // (B) 在途敞口：按未发数量占比计算未发净额，避免退货冲减 pr.total_amount 后把已退金额重新算成在途敞口
   const [[b]] = await conn.query(
-    `SELECT COALESCE(SUM(GREATEST(0, (so.total_amount - COALESCE(so.discount_amount, 0)) - COALESCE(pr.total_amount, 0))), 0) AS used_open
+    `SELECT COALESCE(SUM(
+       CASE
+         WHEN so.total_amount > 0 THEN GREATEST(0,
+           (so.total_amount - COALESCE(so.discount_amount, 0))
+           * COALESCE((SELECT SUM(GREATEST(0, soi.quantity - soi.shipped_qty) * soi.unit_price)
+                         FROM sale_order_items soi WHERE soi.order_id = so.id), 0)
+           / so.total_amount)
+         ELSE 0
+       END
+     ), 0) AS used_open
      FROM sale_orders so
-     LEFT JOIN payment_records pr ON pr.type = 2 AND pr.order_id = so.id
      WHERE so.customer_id = ? AND so.status IN (2, 3, 6) AND so.deleted_at IS NULL${excludeSaleSql}`,
     params,
   )
-  return Math.round((Number(a.used) + Number(b.used_open)) * 10000) / 10000
+  // (C) 客户未核销预收款余额抵减敞口（含退货转预收的信用余额），结果下限为 0
+  const [[adv]] = await conn.query(
+    `SELECT COALESCE(SUM(balance), 0) AS advance_credit
+       FROM payment_receipts
+      WHERE type = 2 AND deleted_at IS NULL AND balance > 0 AND party_id = ?`,
+    [customerId],
+  )
+  return Math.max(0, Math.round((Number(a.used) + Number(b.used_open) - Number(adv?.advance_credit || 0)) * 10000) / 10000)
 }
 
-// Fixed-size batch for approved-request lists. Same A+B source predicates as
-// above; subtract each order's contribution before converting exact DECIMAL4.
+// Fixed-size batch for approved-request lists. Same A+B-C source predicates as above.
 async function getCustomerCreditUsedForOrders(db, orders) {
   if (!orders.length) return new Map()
   const { moneyUnits, moneyNumber } = require('./decimalMoney')
@@ -42,17 +55,29 @@ async function getCustomerCreditUsedForOrders(db, orders) {
     FROM payment_records pr LEFT JOIN sale_orders so ON so.id=pr.order_id
     WHERE pr.type=2 AND pr.status IN (1,2) AND COALESCE(so.customer_id, pr.party_id) IN (?)
     UNION ALL
-    SELECT so.customer_id,so.id,GREATEST(0,(so.total_amount-COALESCE(so.discount_amount,0))-COALESCE(pr.total_amount,0))
-    FROM sale_orders so LEFT JOIN payment_records pr ON pr.type=2 AND pr.order_id=so.id
+    SELECT so.customer_id, so.id,
+      CASE WHEN so.total_amount > 0 THEN GREATEST(0,
+        (so.total_amount - COALESCE(so.discount_amount, 0))
+        * COALESCE((SELECT SUM(GREATEST(0, soi.quantity - soi.shipped_qty) * soi.unit_price)
+                      FROM sale_order_items soi WHERE soi.order_id = so.id), 0)
+        / so.total_amount) ELSE 0 END
+    FROM sale_orders so
     WHERE so.customer_id IN (?) AND so.status IN (2,3,6) AND so.deleted_at IS NULL
-  ) credit_parts GROUP BY customer_id,order_id`, [customerIds,customerIds])
+    UNION ALL
+    SELECT r.party_id AS customer_id, 0 AS order_id, -r.balance AS amount
+    FROM payment_receipts r
+    WHERE r.type=2 AND r.deleted_at IS NULL AND r.balance > 0 AND r.party_id IN (?)
+  ) credit_parts GROUP BY customer_id,order_id`, [customerIds, customerIds, customerIds])
   const totals = new Map(), own = new Map()
   for (const r of rows) {
     const amount = moneyUnits(r.used ?? 0)
     totals.set(Number(r.customer_id),(totals.get(Number(r.customer_id)) || 0n)+amount)
     if (Number(r.order_id) > 0) own.set(Number(r.order_id),amount)
   }
-  return new Map(orders.map(o => [Number(o.id),moneyNumber((totals.get(Number(o.customer_id)) || 0n)-(own.get(Number(o.id)) || 0n))]))
+  return new Map(orders.map(o => {
+    const net = (totals.get(Number(o.customer_id)) || 0n) - (own.get(Number(o.id)) || 0n)
+    return [Number(o.id), moneyNumber(net > 0n ? net : 0n)]
+  }))
 }
 
 module.exports = { getCustomerCreditUsed, getCustomerCreditUsedForOrders }

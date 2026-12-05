@@ -15,6 +15,18 @@ const ordinaryReturnMoney = require('./sale.ordinary-return-money')
 // 复用采购应付的幂等模式（见 inbound-tasks.settle.recomputePurchasePayable）——分批出库、
 // 退货冲减任意顺序都不会重复计账。应收视为已确认（确认闸门只针对采购自动结算的应付）。
 async function recomputeSaleReceivable(conn, saleOrderId, ordinaryReturnContext=null) {
+  // 先按 statement → record 锁序锁住包含该应收的对账单（若有），以便在应收金额重算后同事务刷新对账单汇总投影
+  const [linkedStmts] = await conn.query(
+    `SELECT DISTINCT rsi.statement_id
+       FROM reconciliation_statement_items rsi
+       JOIN payment_records pr ON pr.id = rsi.record_id
+      WHERE pr.type = 2 AND pr.order_id = ?
+      ORDER BY rsi.statement_id`,
+    [saleOrderId],
+  )
+  for (const s of linkedStmts) {
+    await conn.query('SELECT id FROM reconciliation_statements WHERE id = ? FOR UPDATE', [s.statement_id])
+  }
   const [[{ amount:legacyAmount }]] = await conn.query(
     'SELECT COALESCE(SUM(shipped_qty * unit_price), 0) AS amount FROM sale_order_items WHERE order_id = ?',
     [saleOrderId],
@@ -93,6 +105,12 @@ async function recomputeSaleReceivable(conn, saleOrderId, ordinaryReturnContext=
                      WHEN paid_amount > 0 THEN 2 ELSE 1 END`,
     [saleOrderId, row.order_no, row.customer_name, total, total, settlementSnapshot, ...due.params],
   )
+  if (linkedStmts.length) {
+    const statementSvc = require('../payments/reconciliation-statements.service')
+    for (const s of linkedStmts) {
+      await statementSvc.refreshSettlement(conn, s.statement_id, { cashOnly: true })
+    }
+  }
 }
 
 // 某个仓库任务出库完成时的回调：累加该任务实发量到对应明细行 shipped_qty、重算应收、

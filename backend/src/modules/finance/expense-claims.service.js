@@ -212,7 +212,7 @@ async function assertClaimOwner(id, operator) {
 
 async function withdraw(id, operator) {
   await assertClaimOwner(id, operator)
-  return transition(id, 'withdraw', 'UPDATE expense_claims SET submitted_at=NULL WHERE id=?')
+  return transition(id, 'withdraw', 'UPDATE expense_claims SET submitted_at=NULL,approved_by=NULL,approved_by_name=NULL,approved_at=NULL WHERE id=?')
 }
 
 /**
@@ -489,24 +489,44 @@ async function listCategories({ activeOnly = false } = {}) {
   )
   return rows.map(r => ({
     id: Number(r.id), code: r.code, name: r.name,
+    accountCode: r.account_code || null,
     isActive: !!r.is_active, sortOrder: Number(r.sort_order), remark: r.remark,
   }))
 }
 
-async function createCategory({ name, sortOrder = 0, remark }) {
-  const code = await generateMasterCode(pool, 'EC', 'expense_categories')
-  const [r] = await pool.query(
-    'INSERT INTO expense_categories (code,name,sort_order,remark) VALUES (?,?,?,?)',
-    [code, String(name).trim(), Number(sortOrder) || 0, remark || null],
+async function assertExpenseAccountCode(accountCode) {
+  const code = String(accountCode || '').trim()
+  if (!code) return null
+  const [[acct]] = await pool.query(
+    'SELECT code, is_leaf, is_active FROM acct_accounts WHERE company_id=1 AND code=? AND deleted_at IS NULL',
+    [code],
   )
-  return { id: r.insertId, code }
+  if (!acct || !Number(acct.is_active) || !Number(acct.is_leaf)) {
+    throw new AppError(`费用映射科目 ${code} 不存在、已停用或非明细科目`, 400)
+  }
+  return code
 }
 
-async function updateCategory(id, { name, isActive, sortOrder, remark }) {
+async function createCategory({ name, sortOrder = 0, remark, accountCode = null }) {
+  const validCode = await assertExpenseAccountCode(accountCode)
+  const code = await generateMasterCode(pool, 'EC', 'expense_categories')
   const [r] = await pool.query(
-    'UPDATE expense_categories SET name=?,is_active=?,sort_order=?,remark=? WHERE id=? AND deleted_at IS NULL',
-    [String(name).trim(), isActive ? 1 : 0, Number(sortOrder) || 0, remark || null, id],
+    'INSERT INTO expense_categories (code,name,account_code,sort_order,remark) VALUES (?,?,?,?,?)',
+    [code, String(name).trim(), validCode, Number(sortOrder) || 0, remark || null],
   )
+  return { id: r.insertId, code, accountCode: validCode }
+}
+
+async function updateCategory(id, { name, isActive, sortOrder, remark, accountCode }) {
+  const hasAccountCode = accountCode !== undefined
+  const validCode = hasAccountCode ? await assertExpenseAccountCode(accountCode) : undefined
+  const sql = hasAccountCode
+    ? 'UPDATE expense_categories SET name=?,is_active=?,sort_order=?,remark=?,account_code=? WHERE id=? AND deleted_at IS NULL'
+    : 'UPDATE expense_categories SET name=?,is_active=?,sort_order=?,remark=? WHERE id=? AND deleted_at IS NULL'
+  const params = hasAccountCode
+    ? [String(name).trim(), isActive ? 1 : 0, Number(sortOrder) || 0, remark || null, validCode, id]
+    : [String(name).trim(), isActive ? 1 : 0, Number(sortOrder) || 0, remark || null, id]
+  const [r] = await pool.query(sql, params)
   if (!r.affectedRows) throw new AppError('费用类别不存在', 404)
   return { id: Number(id) }
 }
