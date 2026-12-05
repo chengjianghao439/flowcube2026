@@ -21,6 +21,7 @@ const SOURCE_TYPES = {
   PURCHASE_RETURN: 'purchase_return', // 采购退货出库
   SALE_RETURN:     'sale_return',     // 销售退货入库
   STOCK_CHECK:     'stock_check',     // 盘盈/盘亏
+  INVENTORY_DISPOSAL: 'inventory_disposal', // 库存报废核销（source_id = inventory_disposal_orders.id）
   // 非单据应付（2026-09-26 一致性审查 · 任务 3b）：type=1 且 order_id IS NULL，
   // source_id = payment_records.id（结算单/手工账款都是一对一，故用账款 id 而非单据 id）
   FREIGHT_SETTLE:  'freight_settle',  // 承运商运费结算应付 → 借 6601 销售费用
@@ -170,6 +171,13 @@ const ACCOUNT_MAPPING = {
     legs: [
       { code: '1405', dir: DIR.DEBIT,  aux: null }, // 库存商品
       { code: '1901', dir: DIR.CREDIT, aux: null }, // 待处理财产损溢
+    ],
+  },
+  [SOURCE_TYPES.INVENTORY_DISPOSAL]: {
+    summary: '库存报废核销',
+    legs: [
+      { code: '1901', dir: DIR.DEBIT,  aux: null }, // 借 待处理财产损溢
+      { code: '1405', dir: DIR.CREDIT, aux: null }, // 贷 库存商品
     ],
   },
   [SOURCE_TYPES.FREIGHT_SETTLE]: {

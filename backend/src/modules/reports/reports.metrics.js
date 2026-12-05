@@ -369,7 +369,7 @@ async function profitAnalysis(params = {}) {
       estimatedCostAmount: safeNum(row.estimated_cost_amount),
       missingCostLineCount: Number(row.missing_cost_line_count || 0),
       costBasis: costBasisOf(row),
-      path: '/products',
+      path: `/products/${row.id}`,
     })),
     stockValue: stockRows.map(row => ({
       id: Number(row.id),
@@ -383,7 +383,7 @@ async function profitAnalysis(params = {}) {
       warehouseName: row.warehouse_name,
       totalQty: safeNum(row.total_qty),
       totalValue: safeNum(row.total_value),
-      path: '/inventory/overview',
+      path: `/inventory/overview?keyword=${encodeURIComponent(row.code || row.name)}&warehouseId=${row.warehouse_id}&warehouseName=${encodeURIComponent(row.warehouse_name || '')}`,
     })),
     slowMoving: slowRows.map(row => ({
       id: Number(row.id),
@@ -397,7 +397,7 @@ async function profitAnalysis(params = {}) {
       stockValue: safeNum(row.stock_value),
       lastOutboundAt: row.last_outbound_at || null,
       outbound90d: safeNum(row.outbound_90d),
-      path: '/inventory/overview',
+      path: `/inventory/overview?keyword=${encodeURIComponent(row.code || row.name)}`,
     })),
   }
 }

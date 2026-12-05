@@ -12,6 +12,8 @@ const { settlePurchaseOnAudit } = require('./inbound-tasks.settle')
 const { reduceExpectedBindings } = require('../../utils/expectedStock')
 const { assertInScope } = require('../../utils/warehouseScope')
 const { buildPutawayContributions, movingAverageCost } = require('./inbound-tasks.cost')
+const { calcNetPurchaseUnitCost } = require('../../utils/costBasis')
+const { appendSaleEvent } = require('../sale/sale.events')
 
 async function tryFinishTask(conn, taskId) {
   // 调用方持有任务行锁；阶段用当前读，不能沿用等待任务锁前的 RR 快照。
@@ -198,14 +200,20 @@ async function putaway(taskId, { containerId, locationId, deviatedFromSuggestion
     const beforeQty = afterQty - qty
 
     // 原箱来源贡献同时决定上架明细、预计绑定兑现、入库单价与移动加权成本。
-    // 任务锁串行化本单明细；商品X锁已经在维度/容器锁之前取得，跨仓均价仍串行。
-    const [itemRows] = await conn.query(
-      `SELECT iti.*, poi.unit_price
+    // 统一按不含税口径入 avg_cost（含税采购单按 unit_price/(1+tax_rate) 折算）；
+    // 采购收货运费（inbound_tasks.freight_amount）严禁摊入商品成本 avg_cost。
+    const [rawItemRows] = await conn.query(
+      `SELECT iti.*, poi.unit_price, po.tax_included, po.tax_rate
        FROM inbound_task_items iti
        JOIN purchase_order_items poi ON poi.id = iti.purchase_item_id
+       JOIN purchase_orders po ON po.id = poi.order_id
        WHERE iti.task_id = ? ORDER BY iti.id`,
       [taskId],
     )
+    const itemRows = rawItemRows.map(r => ({
+      ...r,
+      unit_price: calcNetPurchaseUnitCost(r.unit_price, r.tax_included, r.tax_rate),
+    }))
     const contribution = buildPutawayContributions(c, itemRows)
     const purchasePrice = contribution.purchasePrice
     if (purchasePrice != null) {
@@ -254,11 +262,27 @@ async function putaway(taskId, { containerId, locationId, deviatedFromSuggestion
         WHERE task_id = ? AND id IN (?)`,
       [...contribution.allocations.flatMap(part => [part.itemId, part.qty]), taskId, contribution.allocations.map(part => part.itemId)])
     }
+    const fulfilledBySale = new Map()
     for (const part of contribution.allocations) {
       const row = itemRows.find(item => Number(item.id) === part.itemId)
       if (row.purchase_item_id != null) {
-        await reduceExpectedBindings(conn, { purchaseItemId: row.purchase_item_id }, part.qty)
+        const reduced = await reduceExpectedBindings(conn, { purchaseItemId: row.purchase_item_id }, part.qty)
+        for (const r of (reduced || [])) {
+          const cur = fulfilledBySale.get(r.saleOrderId) || 0
+          fulfilledBySale.set(r.saleOrderId, Math.round((cur + Number(r.qty)) * 100) / 100)
+        }
       }
+    }
+    for (const [saleOrderId, fulfilledQty] of fulfilledBySale.entries()) {
+      await appendSaleEvent(
+        conn,
+        saleOrderId,
+        'expected_fulfilled',
+        '关联采购已上架转现货',
+        `收货订单 ${c.task_no} 已上架 ${fulfilledQty} 件，在途预占已转为现货，可发起出库`,
+        operator,
+        { inboundTaskId: Number(taskId), inboundTaskNo: c.task_no, productId: Number(c.product_id), warehouseId: Number(c.warehouse_id), fulfilledQty },
+      )
     }
 
     await tryFinishTask(conn, taskId)

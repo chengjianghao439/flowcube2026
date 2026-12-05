@@ -6,6 +6,7 @@ const { beijingTodayYmd } = require('../../utils/backendTime')
 const { scopeFilter } = require('../../utils/warehouseScope')
 const { getInventoryDisplayProjectionSql } = require('../inventory/inventoryProjection')
 const { buildDateFilter } = require('./reports.helpers')
+const { effectiveCostSql } = require('../../utils/costBasis')
 
 async function fetchOne(sql, params = [], conn = pool) {
   const [rows] = await conn.query(sql, params)
@@ -38,12 +39,25 @@ async function fetchProfitAnalysisRows({ startDate = null, endDate = null, scope
   const saleWhere = `WHERE so.deleted_at IS NULL AND (so.status = 4 OR (so.status = 3 AND EXISTS (SELECT 1 FROM sale_order_items si_s WHERE si_s.order_id = so.id AND COALESCE(si_s.shipped_qty, 0) > 0)))${saleDate.sql}${soWh.sql}`
   const saleParams = [...saleDate.params, ...soWh.params]
 
+  const effCostP = effectiveCostSql('p')
+  const effCostPr = effectiveCostSql('p_r')
   const effQtyExpr = 'CASE WHEN so.status = 4 THEN soi.quantity ELSE COALESCE(soi.shipped_qty, 0) END'
   const effGrossExpr = 'CASE WHEN so.status = 4 THEN soi.amount ELSE ROUND(COALESCE(soi.shipped_qty, 0) * soi.unit_price, 2) END'
-  const shippedOrderNetExpr = `CASE WHEN so.status = 4
-    THEN GREATEST(0, GREATEST(0, so.total_amount) - GREATEST(0, COALESCE(so.discount_amount, 0)))
+  const kitConfirmedGrossExpr = `(SELECT COALESCE(SUM(dg.confirmed_gross), 0) FROM sale_dispatch_groups dg WHERE dg.order_id = so.id AND dg.confirmed_at IS NOT NULL AND dg.active = 1)`
+  const shippedOrderNetExpr = `CASE
+    WHEN so.status = 4
+      THEN GREATEST(0, GREATEST(0, so.total_amount) - GREATEST(0, COALESCE(so.discount_amount, 0)))
+    WHEN so.commercial_model = 'kit-v1'
+      THEN GREATEST(0, (${kitConfirmedGrossExpr}) - COALESCE(GREATEST(0, COALESCE(so.discount_amount, 0)) * (${kitConfirmedGrossExpr}) / NULLIF(GREATEST(0, so.total_amount), 0), 0))
     ELSE GREATEST(0, COALESCE(SUM(${effGrossExpr}), 0) - COALESCE(GREATEST(0, COALESCE(so.discount_amount, 0)) * COALESCE(SUM(${effGrossExpr}), 0) / NULLIF(GREATEST(0, so.total_amount), 0), 0))
   END`
+  // 销项税额扣减（统一不含税收入口径）：扣除已开具未红冲销项发票税额（无销项票时为 0）
+  const orderOutputTaxExpr = `COALESCE((
+    SELECT SUM(fi.tax_amount)
+    FROM fin_invoices fi
+    WHERE fi.invoice_type = 2 AND fi.source_type = 'sale_order' AND fi.source_id = so.id
+      AND fi.status = 1 AND fi.deleted_at IS NULL
+  ), 0)`
   const orderReturnRevExpr = `COALESCE((
     SELECT SUM(sr.total_amount)
     FROM sale_returns sr
@@ -51,7 +65,7 @@ async function fetchProfitAnalysisRows({ startDate = null, endDate = null, scope
   ), 0)`
   const orderReturnCostExpr = `COALESCE((
     SELECT SUM(
-      COALESCE(rti_agg.good_qty, sri.quantity) * COALESCE(soi_r.cost_snapshot, NULLIF(p_r.cost_price, 0), 0)
+      COALESCE(rti_agg.good_qty, sri.quantity) * COALESCE(soi_r.cost_snapshot, NULLIF(${effCostPr}, 0), 0)
     )
     FROM sale_returns sr
     INNER JOIN sale_return_items sri ON sri.return_id = sr.id
@@ -68,13 +82,13 @@ async function fetchProfitAnalysisRows({ startDate = null, endDate = null, scope
 
   const saleOrderSql = `SELECT
        so.id, so.order_no, so.customer_name, so.warehouse_name, so.created_at, so.status,
-       (${shippedOrderNetExpr}) AS shipped_net_amount,
-       GREATEST(0, (${shippedOrderNetExpr}) - (${orderReturnRevExpr})) AS total_amount,
+       GREATEST(0, (${shippedOrderNetExpr}) - (${orderOutputTaxExpr})) AS shipped_net_amount,
+       GREATEST(0, (${shippedOrderNetExpr}) - (${orderOutputTaxExpr}) - (${orderReturnRevExpr})) AS total_amount,
        COALESCE(SUM(${effGrossExpr}), 0) AS items_amount,
-       GREATEST(0, COALESCE(SUM((${effQtyExpr}) * COALESCE(soi.cost_snapshot, NULLIF(p.cost_price, 0), 0)), 0) - (${orderReturnCostExpr})) AS cost_amount,
-       COALESCE(SUM(CASE WHEN (${effQtyExpr}) > 0 AND soi.cost_snapshot IS NULL AND COALESCE(p.cost_price, 0) <> 0
-                         THEN (${effQtyExpr}) * p.cost_price ELSE 0 END), 0) AS estimated_cost_amount,
-       COALESCE(SUM(CASE WHEN (${effQtyExpr}) > 0 AND soi.cost_snapshot IS NULL AND COALESCE(p.cost_price, 0) = 0 THEN 1 ELSE 0 END), 0) AS missing_cost_line_count
+       GREATEST(0, COALESCE(SUM((${effQtyExpr}) * COALESCE(soi.cost_snapshot, NULLIF(${effCostP}, 0), 0)), 0) - (${orderReturnCostExpr})) AS cost_amount,
+       COALESCE(SUM(CASE WHEN (${effQtyExpr}) > 0 AND soi.cost_snapshot IS NULL AND (${effCostP}) <> 0
+                         THEN (${effQtyExpr}) * (${effCostP}) ELSE 0 END), 0) AS estimated_cost_amount,
+       COALESCE(SUM(CASE WHEN (${effQtyExpr}) > 0 AND soi.cost_snapshot IS NULL AND (${effCostP}) = 0 THEN 1 ELSE 0 END), 0) AS missing_cost_line_count
      FROM sale_orders so
      INNER JOIN sale_order_items soi ON soi.order_id = so.id
      INNER JOIN product_items p ON p.id = soi.product_id
@@ -100,6 +114,8 @@ async function fetchProfitAnalysisRows({ startDate = null, endDate = null, scope
   const lineRetRevExpr = `COALESCE((
     SELECT SUM(
       CASE
+        WHEN sri.dispatch_component_id IS NOT NULL THEN COALESCE(cri.financial_amount, sri.amount)
+        WHEN sr.cash_policy = 'ordinary-net-v1' THEN sri.amount
         WHEN rti_agg.good_qty IS NOT NULL AND sri.quantity > 0
           THEN ROUND(sri.amount * rti_agg.good_qty / sri.quantity, 2)
         ELSE sri.amount
@@ -107,6 +123,7 @@ async function fetchProfitAnalysisRows({ startDate = null, endDate = null, scope
     )
     FROM sale_returns sr
     INNER JOIN sale_return_items sri ON sri.return_id = sr.id
+    LEFT JOIN sale_commercial_refund_receipts cri ON cri.return_item_id = sri.id
     LEFT JOIN (
       SELECT rti.return_item_id, SUM(GREATEST(0, rti.checked_qty - rti.rejected_qty)) AS good_qty
       FROM return_task_items rti
@@ -117,7 +134,7 @@ async function fetchProfitAnalysisRows({ startDate = null, endDate = null, scope
       AND ${lineRetMatchCond}
   ), 0)`
   const productRevenue = `COALESCE(SUM(GREATEST(0, COALESCE(so.shipped_net_amount * (${productEffGross}) / NULLIF(so.items_amount, 0), 0) - (${lineRetRevExpr}))), 0)`
-  const productCost = `COALESCE(SUM(GREATEST(0, (${productEffQty}) - (${lineRetQtyExpr})) * COALESCE(soi.cost_snapshot, NULLIF(p.cost_price, 0), 0)), 0)`
+  const productCost = `COALESCE(SUM(GREATEST(0, (${productEffQty}) - (${lineRetQtyExpr})) * COALESCE(soi.cost_snapshot, NULLIF(${effCostP}, 0), 0)), 0)`
 
   // 分两批有限并发（3 + 4），既显著降低响应延迟又避免单请求打满 3.5 GiB 主机连接池。
   const [summaryRow, saleRows, productRows] = await Promise.all([
@@ -143,9 +160,9 @@ async function fetchProfitAnalysisRows({ startDate = null, endDate = null, scope
          ${productRevenue} AS revenue_amount,
          ${productCost} AS cost_amount,
          ${productRevenue} - ${productCost} AS gross_profit,
-         COALESCE(SUM(CASE WHEN (${productEffQty}) > 0 AND soi.cost_snapshot IS NULL AND COALESCE(p.cost_price,0) <> 0
-                           THEN (${productEffQty}) * p.cost_price ELSE 0 END), 0) AS estimated_cost_amount,
-         COALESCE(SUM(CASE WHEN (${productEffQty}) > 0 AND soi.cost_snapshot IS NULL AND COALESCE(p.cost_price,0) = 0 THEN 1 ELSE 0 END), 0) AS missing_cost_line_count
+         COALESCE(SUM(CASE WHEN (${productEffQty}) > 0 AND soi.cost_snapshot IS NULL AND (${effCostP}) <> 0
+                           THEN (${productEffQty}) * (${effCostP}) ELSE 0 END), 0) AS estimated_cost_amount,
+         COALESCE(SUM(CASE WHEN (${productEffQty}) > 0 AND soi.cost_snapshot IS NULL AND (${effCostP}) = 0 THEN 1 ELSE 0 END), 0) AS missing_cost_line_count
        FROM (${saleOrderSql}) so
        INNER JOIN sale_order_items soi ON soi.order_id = so.id
        INNER JOIN product_items p ON p.id = soi.product_id
@@ -164,7 +181,7 @@ async function fetchProfitAnalysisRows({ startDate = null, endDate = null, scope
   const slowFrom = `FROM product_items p
      INNER JOIN (
        SELECT ip.product_id, SUM(ip.quantity) AS qty,
-              SUM(ip.quantity * COALESCE(NULLIF(p.cost_price, 0), p.sale_price, 0)) AS value
+              SUM(ip.quantity * (${effCostP})) AS value
        ${stockFrom}
        GROUP BY ip.product_id
      ) st ON st.product_id = p.id
@@ -183,7 +200,7 @@ async function fetchProfitAnalysisRows({ startDate = null, endDate = null, scope
 
   const [stockSummaryRow, stockRows, slowSummaryRow, slowRows] = await Promise.all([
     fetchOne(
-      `SELECT COALESCE(SUM(ip.quantity * COALESCE(NULLIF(p.cost_price, 0), p.sale_price, 0)), 0) AS stockValue
+      `SELECT COALESCE(SUM(ip.quantity * (${effCostP})), 0) AS stockValue
        ${stockFrom}`,
       ipWh.params,
     ),
@@ -192,7 +209,7 @@ async function fetchProfitAnalysisRows({ startDate = null, endDate = null, scope
          p.id, p.code, p.name, p.unit, p.article_number, p.spec, p.color,
          w.id AS warehouse_id, w.name AS warehouse_name,
          SUM(ip.quantity) AS total_qty,
-         SUM(ip.quantity * COALESCE(NULLIF(p.cost_price, 0), p.sale_price, 0)) AS total_value
+         SUM(ip.quantity * (${effCostP})) AS total_value
        ${stockFrom}
        GROUP BY p.id, p.code, p.name, p.unit, p.article_number, p.spec, p.color, w.id, w.name
        ORDER BY total_value DESC, p.id ASC, w.id ASC
@@ -249,12 +266,24 @@ function normalizeKpiParams({ period = null, offsetPeriods = -1, months = 12, sc
 
 function kpiSalesQuery(start, end, scopeWarehouseIds) {
   const wh = saleReportScope(scopeWarehouseIds)
+  const effCostP = effectiveCostSql('p')
+  const effCostPr = effectiveCostSql('p_r')
   const effQty = 'CASE WHEN so.status = 4 THEN soi.quantity ELSE COALESCE(soi.shipped_qty, 0) END'
   const effGross = 'CASE WHEN so.status = 4 THEN soi.amount ELSE ROUND(COALESCE(soi.shipped_qty, 0) * soi.unit_price, 2) END'
-  const shippedNet = `CASE WHEN so.status = 4
-    THEN GREATEST(0, GREATEST(0, so.total_amount) - GREATEST(0, COALESCE(so.discount_amount, 0)))
+  const kitGross = `(SELECT COALESCE(SUM(dg.confirmed_gross), 0) FROM sale_dispatch_groups dg WHERE dg.order_id = so.id AND dg.confirmed_at IS NOT NULL AND dg.active = 1)`
+  const shippedNet = `CASE
+    WHEN so.status = 4
+      THEN GREATEST(0, GREATEST(0, so.total_amount) - GREATEST(0, COALESCE(so.discount_amount, 0)))
+    WHEN so.commercial_model = 'kit-v1'
+      THEN GREATEST(0, (${kitGross}) - COALESCE(GREATEST(0, COALESCE(so.discount_amount, 0)) * (${kitGross}) / NULLIF(GREATEST(0, so.total_amount), 0), 0))
     ELSE GREATEST(0, COALESCE(SUM(${effGross}), 0) - COALESCE(GREATEST(0, COALESCE(so.discount_amount, 0)) * COALESCE(SUM(${effGross}), 0) / NULLIF(GREATEST(0, so.total_amount), 0), 0))
   END`
+  const outTax = `COALESCE((
+    SELECT SUM(fi.tax_amount)
+    FROM fin_invoices fi
+    WHERE fi.invoice_type = 2 AND fi.source_type = 'sale_order' AND fi.source_id = so.id
+      AND fi.status = 1 AND fi.deleted_at IS NULL
+  ), 0)`
   const retRev = `COALESCE((
     SELECT SUM(sr.total_amount)
     FROM sale_returns sr
@@ -262,7 +291,7 @@ function kpiSalesQuery(start, end, scopeWarehouseIds) {
   ), 0)`
   const retCost = `COALESCE((
     SELECT SUM(
-      COALESCE(rti_agg.good_qty, sri.quantity) * COALESCE(soi_r.cost_snapshot, NULLIF(p_r.cost_price, 0), 0)
+      COALESCE(rti_agg.good_qty, sri.quantity) * COALESCE(soi_r.cost_snapshot, NULLIF(${effCostPr}, 0), 0)
     )
     FROM sale_returns sr
     INNER JOIN sale_return_items sri ON sri.return_id = sr.id
@@ -278,11 +307,11 @@ function kpiSalesQuery(start, end, scopeWarehouseIds) {
   ), 0)`
   return {
     sql: `SELECT so.id, so.sale_date, so.warehouse_id, so.warehouse_name,
-            GREATEST(0, (${shippedNet}) - (${retRev})) AS gmv,
-            GREATEST(0, COALESCE(SUM((${effQty}) * COALESCE(soi.cost_snapshot, NULLIF(p.cost_price, 0), 0)), 0) - (${retCost})) AS cost,
-            COALESCE(SUM(CASE WHEN (${effQty}) > 0 AND soi.cost_snapshot IS NULL AND COALESCE(p.cost_price,0) <> 0
-                              THEN (${effQty}) * p.cost_price ELSE 0 END), 0) AS estimated_cost_amount,
-            COALESCE(SUM(CASE WHEN (${effQty}) > 0 AND soi.cost_snapshot IS NULL AND COALESCE(p.cost_price,0) = 0 THEN 1 ELSE 0 END), 0) AS missing_cost_line_count
+            GREATEST(0, (${shippedNet}) - (${outTax}) - (${retRev})) AS gmv,
+            GREATEST(0, COALESCE(SUM((${effQty}) * COALESCE(soi.cost_snapshot, NULLIF(${effCostP}, 0), 0)), 0) - (${retCost})) AS cost,
+            COALESCE(SUM(CASE WHEN (${effQty}) > 0 AND soi.cost_snapshot IS NULL AND (${effCostP}) <> 0
+                              THEN (${effQty}) * (${effCostP}) ELSE 0 END), 0) AS estimated_cost_amount,
+            COALESCE(SUM(CASE WHEN (${effQty}) > 0 AND soi.cost_snapshot IS NULL AND (${effCostP}) = 0 THEN 1 ELSE 0 END), 0) AS missing_cost_line_count
           FROM sale_orders so
           INNER JOIN sale_order_items soi ON soi.order_id = so.id
           INNER JOIN product_items p ON p.id = soi.product_id

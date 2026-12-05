@@ -23,6 +23,7 @@ const SOURCE_TYPE_LABELS = {
   [SOURCE_TYPES.PURCHASE_RETURN]: '采购退货',
   [SOURCE_TYPES.SALE_RETURN]:     '销售退货',
   [SOURCE_TYPES.STOCK_CHECK]:     '盘点盈亏',
+  [SOURCE_TYPES.INVENTORY_DISPOSAL]: '库存报废',
   [SOURCE_TYPES.FREIGHT_SETTLE]:  '运费结算',
   [SOURCE_TYPES.MANUAL_PAYABLE]:  '手工应付',
   [SOURCE_TYPES.PERIOD_CLOSE]:    '期末损益结转',
@@ -390,12 +391,32 @@ async function reconciliation(companyId = 1) {
     await read.commit()
   }catch(error){await read.rollback();throw error}finally{read.release()}
 
+  // 1405 库存商品账实勾稽（总账 1405 净余额 vs 在库 ACTIVE 容器不含税存货价值）
+  const [[invV]] = await pool.query(
+    `SELECT COALESCE(SUM(CASE WHEN e.direction=1 THEN e.amount ELSE -e.amount END), 0) s
+       FROM acct_voucher_entries e JOIN acct_vouchers v ON v.id = e.voucher_id
+      WHERE v.company_id = ? AND e.account_code = '1405'
+        AND (v.source_type IN ('purchase_settle','sale_cogs','purchase_return','sale_return','stock_check','inventory_disposal')
+          OR (v.source_type='manual' AND v.is_reversal=1 AND EXISTS (
+            SELECT 1 FROM acct_vouchers origin WHERE origin.id=v.reversed_id AND origin.company_id=v.company_id
+              AND origin.is_reversal=0 AND origin.source_type IN ('purchase_settle','sale_cogs','purchase_return','sale_return','stock_check','inventory_disposal'))))`,
+    [companyId],
+  )
+  const [[invB]] = await pool.query(
+    `SELECT COALESCE(SUM(c.remaining_qty * COALESCE(NULLIF(p.avg_cost, 0), NULLIF(p.cost_price, 0), 0)), 0) s
+       FROM inventory_containers c
+       JOIN product_items p ON p.id = c.product_id
+      WHERE c.status = 1 AND c.deleted_at IS NULL AND p.deleted_at IS NULL`,
+  )
+  const inventoryReconciliation = item('库存商品 1405（总账余额 vs 在库不含税存货价值）', invV.s, invB.s)
+
   return {
     items: [
       item('资金（收付款/报销 vs 资金流水）', fundV.s, fundT.s),
       item('应付账款（凭证净额 vs 应付余额）', payableV.s, payableB.s),
       item('应收账款（凭证净额 vs 应收余额）', recvV.s, recvB.s),
     ],
+    inventoryReconciliation,
     supplierRefunds,
     unpostedLedger: {
       total: round2(unposted.total),

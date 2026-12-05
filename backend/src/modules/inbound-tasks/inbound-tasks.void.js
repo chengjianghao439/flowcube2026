@@ -176,6 +176,11 @@ async function voidReceipt(taskId, operator, scopeWarehouseIds = null) {
        ORDER BY product_id ASC, warehouse_id ASC`,
       [taskId, CONTAINER_STATUS.ACTIVE, CONTAINER_STATUS.PENDING_PUTAWAY, CONTAINER_STATUS.EMPTY],
     )
+    // 与 putaway 同序：先按 product_id 升序取商品 X 锁（用于撤回后重校 avg_cost），再锁库存维度
+    const uniqueVoidProductIds = [...new Set(dimRows.map(d => Number(d.product_id)))].sort((a, b) => a - b)
+    if (uniqueVoidProductIds.length) {
+      await conn.query('SELECT id FROM product_items WHERE id IN (?) ORDER BY id FOR UPDATE', [uniqueVoidProductIds])
+    }
     for (const d of dimRows) {
       await lockStockDimension(conn, d.product_id, d.warehouse_id)
     }
@@ -336,6 +341,54 @@ async function voidReceipt(taskId, operator, scopeWarehouseIds = null) {
     // 照常领取（领取端 claimClientJobs 不校验业务对象状态），打出指向已作废容器（qty=0）的标签。
     // 只动 PENDING；PRINTING 不宣称可撤销——标签可能已经出纸，放回可领取只会造成重复打印。
     await voidPendingPrintJobsForContainers(conn, containers.map(c => c.id))
+
+    // 撤回收货作废已上架 ACTIVE 容器后，按本单不含税采购单价反算重校 product_items.avg_cost
+    const voidedActiveByProduct = new Map()
+    for (const c of containers) {
+      if (Number(c.status) !== CONTAINER_STATUS.ACTIVE) continue
+      const pid = Number(c.product_id)
+      voidedActiveByProduct.set(pid, (voidedActiveByProduct.get(pid) || 0) + Number(c.remaining_qty || 0))
+    }
+    if (voidedActiveByProduct.size) {
+      const { calcNetPurchaseUnitCost, recalcAvgCostOnRemoval } = require('../../utils/costBasis')
+      const [taskItemPrices] = await conn.query(
+        `SELECT iti.product_id, iti.putaway_qty, poi.unit_price, po.tax_included, po.tax_rate
+           FROM inbound_task_items iti
+           JOIN purchase_order_items poi ON poi.id = iti.purchase_item_id
+           JOIN purchase_orders po ON po.id = poi.order_id
+          WHERE iti.task_id = ?`,
+        [taskId],
+      )
+      const costAgg = new Map()
+      for (const row of taskItemPrices) {
+        const pid = Number(row.product_id)
+        const q = Number(row.putaway_qty || 0)
+        if (!(q > 0)) continue
+        const netUnit = calcNetPurchaseUnitCost(row.unit_price, row.tax_included, row.tax_rate)
+        const cur = costAgg.get(pid) || { qty: 0, val: 0 }
+        cur.qty += q
+        cur.val += q * netUnit
+        costAgg.set(pid, cur)
+      }
+      for (const [pid, removedQty] of [...voidedActiveByProduct.entries()].sort((a, b) => a[0] - b[0])) {
+        if (!(removedQty > 0)) continue
+        const agg = costAgg.get(pid)
+        if (!agg || !(agg.qty > 0)) continue
+        const [[prod]] = await conn.query('SELECT avg_cost, cost_price FROM product_items WHERE id = ?', [pid])
+        if (!prod) continue
+        const [[qtyRow]] = await conn.query(
+          'SELECT COALESCE(SUM(remaining_qty), 0) AS globalQty FROM inventory_containers WHERE product_id = ? AND status = 1 AND deleted_at IS NULL',
+          [pid],
+        )
+        const nextAvg = recalcAvgCostOnRemoval({
+          totalQtyAfter: Number(qtyRow?.globalQty || 0),
+          removedQty,
+          currentAvgCost: Number(prod.avg_cost || 0) || Number(prod.cost_price || 0),
+          removedUnitCost: agg.val / agg.qty,
+        })
+        await conn.query('UPDATE product_items SET avg_cost = ? WHERE id = ?', [nextAvg, pid])
+      }
+    }
 
     await conn.query(
       'UPDATE inbound_task_items SET received_qty = 0, putaway_qty = 0 WHERE task_id = ?',

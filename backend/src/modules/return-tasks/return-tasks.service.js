@@ -225,6 +225,9 @@ async function receive(conn, taskId, { productId, packages, requestKey, userId, 
       warehouseId: Number(taskRow.warehouse_id),
       initialQty: Number(pkg.qty),
       unit: product?.unit || taskItems[0].unit,
+      batchNo: pkg.batchNo || null,
+      mfgDate: pkg.mfgDate || null,
+      expDate: pkg.expDate || null,
       sourceType: SOURCE_TYPE.RETURN,
       sourceRefType: 'sale_return',
       sourceRefId: taskId,
@@ -504,6 +507,8 @@ async function putaway(conn, taskId, { containerId, locationId, requestKey, user
   )
   if (!cRef) throw new AppError('库存条码不存在', 404)
   if (Number(cRef.warehouse_id) !== Number(taskRow.warehouse_id)) throw new AppError('库存条码和退货任务不在同一仓库', 400)
+  // 与 inbound-tasks.putaway.js 同锁序：先取商品 X 锁，再锁库存维度，避免并发重算 avg_cost 时 S-to-X 升级成环
+  await conn.query('SELECT id FROM product_items WHERE id = ? FOR UPDATE', [cRef.product_id])
   await lockStockDimension(conn, cRef.product_id, cRef.warehouse_id)
 
   // 验证容器
@@ -536,6 +541,43 @@ async function putaway(conn, taskId, { containerId, locationId, requestKey, user
   const afterQty = await syncStockFromContainers(conn, container.product_id, container.warehouse_id)
   const qty = Number(container.remaining_qty)
   const beforeQty = roundQty(Number(afterQty) - qty)
+
+  // 销售退货合格上架按原销售出库不含税成本快照（soi.cost_snapshot）回算移动加权均价 avg_cost 并落账日志单价
+  const { recalcAvgCostOnInbound } = require('../../utils/costBasis')
+  let returnUnitCost = null
+  const [[prodRow]] = await conn.query(
+    'SELECT avg_cost, cost_price FROM product_items WHERE id = ? FOR UPDATE',
+    [container.product_id],
+  )
+  const [[costRef]] = await conn.query(
+    `SELECT COALESCE(AVG(NULLIF(soi.cost_snapshot, 0)), 0) AS snap_cost
+       FROM return_task_items rti
+       JOIN sale_return_items sri ON sri.id = rti.return_item_id
+       LEFT JOIN sale_order_items soi ON soi.id = sri.sale_item_id
+      WHERE rti.task_id = ? AND rti.product_id = ?`,
+    [taskId, container.product_id],
+  )
+  const snapCost = Number(costRef?.snap_cost || 0)
+  const fallbackCost = Number(prodRow?.avg_cost || 0) || Number(prodRow?.cost_price || 0)
+  if (snapCost > 0) returnUnitCost = Math.round(snapCost * 10000) / 10000
+  else if (fallbackCost > 0) returnUnitCost = Math.round(fallbackCost * 10000) / 10000
+  if (prodRow && returnUnitCost != null && returnUnitCost > 0) {
+    const [[{ globalQty }]] = await conn.query(
+      `SELECT COALESCE(SUM(remaining_qty), 0) AS globalQty
+         FROM inventory_containers
+        WHERE product_id = ? AND status = 1 AND deleted_at IS NULL`,
+      [container.product_id],
+    )
+    const prevGlobalQty = Math.max(0, Number(globalQty || 0) - qty)
+    const nextAvg = recalcAvgCostOnInbound({
+      prevQty: prevGlobalQty,
+      oldAvgCost: Number(prodRow.avg_cost || 0) || Number(prodRow.cost_price || 0),
+      addQty: qty,
+      addUnitCost: returnUnitCost,
+    })
+    await conn.query('UPDATE product_items SET avg_cost = ? WHERE id = ?', [nextAvg, container.product_id])
+  }
+
   const { MOVE_TYPE, writeInventoryLog } = require('../../engine/inventoryEngine')
   await writeInventoryLog(conn, {
     moveType: MOVE_TYPE.SALE_RET,
@@ -546,7 +588,7 @@ async function putaway(conn, taskId, { containerId, locationId, requestKey, user
     quantity: qty,
     beforeQty,
     afterQty: Number(afterQty),
-    unitPrice: null,
+    unitPrice: returnUnitCost,
     refType: 'return_task',
     refId: taskId,
     refNo: taskRow.task_no,
@@ -580,7 +622,7 @@ async function putaway(conn, taskId, { containerId, locationId, requestKey, user
   // 全部上架完成 → 退货入仓完成（不合格部分不计入待上架量，否则任务永远无法完成）
   const finished = await tryFinishReturnTaskPutaway(conn, taskId, taskRow.task_no, taskRow.return_id,ordinaryReturnContext,commercialReturnContext)
 
-  const payload = { taskId, containerId, locationId, status: finished ? 5 : 4 }
+  const payload = { taskId, containerId, locationId, productId: Number(container.product_id), warehouseId: Number(container.warehouse_id), status: finished ? 5 : 4 }
   if (requestState.enabled) {
     await completeOperationRequest(conn, requestState, {
       data: payload,

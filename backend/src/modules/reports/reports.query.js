@@ -2,6 +2,7 @@ const { assertSqlIdentifier } = require('../../utils/sqlIdentifier')
 const { normalizePagination } = require('../../utils/pagination')
 const { pool } = require('../../config/db')
 const { buildDateFilter, buildTimestampDateFilter } = require('./reports.helpers')
+const { effectiveCostSql } = require('../../utils/costBasis')
 const { SETTLEMENT_SCOPE_COLUMN, isValidSettlementType } = require('../../constants/settlementType')
 const { getInventoryDisplayProjectionSql } = require('../inventory/inventoryProjection')
 const { saleDocumentScopeFilter } = require('../../utils/saleDocumentScope')
@@ -204,7 +205,7 @@ async function fetchInventoryStatsRows({ startDate, endDate, scopeWarehouseIds =
   const byWarehouse = await fetchMany(
     `SELECT w.name AS warehouse_name,
             SUM(ip.quantity) AS total_qty,
-            SUM(ip.quantity * COALESCE(NULLIF(p.cost_price, 0), p.sale_price, 0)) AS total_value
+            SUM(ip.quantity * (${effectiveCostSql('p')})) AS total_value
      FROM ${inventoryDisplayProjectionSql} ip
      JOIN inventory_warehouses w ON ip.warehouse_id = w.id
      JOIN product_items p ON ip.product_id = p.id
@@ -606,18 +607,17 @@ async function fetchRoleWorkbenchRows({ thresholds, scopeWarehouseIds = null, ba
        WHERE o.deleted_at IS NULL
          AND o.status != 5
          AND o.created_at >= DATE_SUB(NOW(), INTERVAL 90 DAY)
-         AND p.cost_price IS NOT NULL
-         AND p.cost_price > 0
-         AND soi.unit_price < p.cost_price${oWh.sql}`,
+         AND (${effectiveCostSql('p')}) > 0
+         AND soi.unit_price < (${effectiveCostSql('p')})${oWh.sql}`,
       oWh.params,
     ),
     fetchMany(
       `SELECT o.id,
               o.order_no AS title,
-              CONCAT(COALESCE(o.customer_name, '未知客户'), ' · 低于进价 ', COUNT(*) , ' 行') AS subtitle,
+              CONCAT(COALESCE(o.customer_name, '未知客户'), ' · 低于成本 ', COUNT(*) , ' 行') AS subtitle,
               CONCAT('/sale/', o.id) AS path,
-              '低于进价' AS badge,
-              CONCAT('潜在损失 ¥', FORMAT(SUM((p.cost_price - soi.unit_price) * soi.quantity), 2)) AS hint,
+              '低于成本' AS badge,
+              CONCAT('潜在损失 ¥', FORMAT(SUM(((${effectiveCostSql('p')}) - soi.unit_price) * soi.quantity), 2)) AS hint,
               o.created_at AS createdAt
        FROM sale_orders o
        INNER JOIN sale_order_items soi ON soi.order_id = o.id
@@ -625,11 +625,10 @@ async function fetchRoleWorkbenchRows({ thresholds, scopeWarehouseIds = null, ba
        WHERE o.deleted_at IS NULL
          AND o.status != 5
          AND o.created_at >= DATE_SUB(NOW(), INTERVAL 90 DAY)
-         AND p.cost_price IS NOT NULL
-         AND p.cost_price > 0
-         AND soi.unit_price < p.cost_price${oWh.sql}
+         AND (${effectiveCostSql('p')}) > 0
+         AND soi.unit_price < (${effectiveCostSql('p')})${oWh.sql}
        GROUP BY o.id, o.order_no, o.customer_name, o.created_at
-       ORDER BY SUM((p.cost_price - soi.unit_price) * soi.quantity) DESC,o.id DESC
+       ORDER BY SUM(((${effectiveCostSql('p')}) - soi.unit_price) * soi.quantity) DESC,o.id DESC
        LIMIT ${take} OFFSET ${offset}`,
       oWh.params,
     ),
