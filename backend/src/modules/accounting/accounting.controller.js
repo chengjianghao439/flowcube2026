@@ -7,7 +7,7 @@ const voucherSvc = require('./accounting.voucher.service')
 const ledgerSvc = require('./accounting.ledger.service')
 const invoiceSvc = require('./accounting.invoice.service')
 const periodSvc = require('./accounting.period.service')
-const { exportVouchers } = require('./accounting.export')
+const { exportVouchers, exportFinancialReport } = require('./accounting.export')
 const { successResponse } = require('../../utils/response')
 
 // 多账套隔离（2026-08-21 审计高危修复）：companyScope 中间件挂载后 req.companyId
@@ -69,6 +69,21 @@ const voucherRemove = async (req, res, next) => {
 const voucherReverse = async (req, res, next) => {
   try { return successResponse(res, await voucherSvc.reverseVoucher(+req.params.id, req.user?.userId, companyOf(req)), '冲销成功') } catch (e) { next(e) }
 }
+const voucherApprove = async (req, res, next) => {
+  try { return successResponse(res, await voucherSvc.approveVoucher(+req.params.id, req.user?.userId, companyOf(req)), '审核成功') } catch (e) { next(e) }
+}
+const voucherUnapprove = async (req, res, next) => {
+  try { return successResponse(res, await voucherSvc.unapproveVoucher(+req.params.id, req.user?.userId, companyOf(req)), '反审核成功') } catch (e) { next(e) }
+}
+const voucherRenumber = async (req, res, next) => {
+  try { return successResponse(res, await voucherSvc.renumberVouchers(req.body?.period, req.user?.userId, companyOf(req)), '整理断号完成') } catch (e) { next(e) }
+}
+const openingBalanceGet = async (req, res, next) => {
+  try { return successResponse(res, await voucherSvc.getOpeningBalances(companyOf(req)), '查询成功') } catch (e) { next(e) }
+}
+const openingBalanceSave = async (req, res, next) => {
+  try { return successResponse(res, await voucherSvc.saveOpeningBalances(req.body?.items || [], req.user?.userId, companyOf(req)), '期初余额已保存') } catch (e) { next(e) }
+}
 const voucherReconciliation = async (req, res, next) => {
   try { return successResponse(res, await voucherSvc.reconciliation(companyOf(req)), '查询成功') } catch (e) { next(e) }
 }
@@ -86,7 +101,24 @@ const ledgerTrialBalance = async (req, res, next) => {
   try { return successResponse(res, await ledgerSvc.getTrialBalance({ period: req.query.period, companyId: companyOf(req) }), '查询成功') } catch (e) { next(e) }
 }
 const ledgerAccount = async (req, res, next) => {
-  try { return successResponse(res, await ledgerSvc.getAccountLedger({ accountId: +req.params.accountId, period: req.query.period, companyId: companyOf(req) }), '查询成功') } catch (e) { next(e) }
+  try {
+    return successResponse(res, await ledgerSvc.getAccountLedger({
+      accountId: +req.params.accountId,
+      period: req.query.period,
+      companyId: companyOf(req),
+      auxId: req.query.auxId ?? null,
+      auxName: req.query.auxName ?? null,
+    }), '查询成功')
+  } catch (e) { next(e) }
+}
+const ledgerAux = async (req, res, next) => {
+  try {
+    return successResponse(res, await ledgerSvc.getAuxLedger({
+      companyId: companyOf(req),
+      accountCode: req.query.accountCode || '1122',
+      period: req.query.period,
+    }), '查询成功')
+  } catch (e) { next(e) }
 }
 const reportIncome = async (req, res, next) => {
   try { return successResponse(res, await ledgerSvc.getIncomeStatement({ period: req.query.period, companyId: companyOf(req) }), '查询成功') } catch (e) { next(e) }
@@ -96,6 +128,19 @@ const reportBalanceSheet = async (req, res, next) => {
 }
 const reportCashFlow = async (req, res, next) => {
   try { return successResponse(res, await ledgerSvc.getCashFlow({ period: req.query.period, companyId: companyOf(req) }), '查询成功') } catch (e) { next(e) }
+}
+const reportExport = async (req, res, next) => {
+  try {
+    const { buffer, filename } = await exportFinancialReport({
+      type: req.query.type || 'trial-balance',
+      period: req.query.period,
+      companyId: companyOf(req),
+      accountCode: req.query.accountCode || '1122',
+    })
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`)
+    return res.send(Buffer.from(buffer))
+  } catch (e) { next(e) }
 }
 
 // ── 发票（Phase 3） ───────────────────────────────────────────────────
@@ -118,7 +163,13 @@ const invoiceUpdate = async (req, res, next) => {
   try { await invoiceSvc.updateInvoice(+req.params.id, req.body, req.user, companyOf(req)); return successResponse(res, null, '更新成功') } catch (e) { next(e) }
 }
 const invoiceStatus = async (req, res, next) => {
-  try { return successResponse(res, await invoiceSvc.changeStatus(+req.params.id, req.body.action, req.user, companyOf(req)), '操作成功') } catch (e) { next(e) }
+  try {
+    return successResponse(
+      res,
+      await invoiceSvc.changeStatus(+req.params.id, req.body.action, req.user, companyOf(req), { certifiedAt: req.body?.certifiedAt || null }),
+      '操作成功',
+    )
+  } catch (e) { next(e) }
 }
 const invoiceRemove = async (req, res, next) => {
   try { await invoiceSvc.removeInvoice(+req.params.id, req.user, companyOf(req)); return successResponse(res, null, '删除成功') } catch (e) { next(e) }
@@ -136,6 +187,19 @@ const periodClose = async (req, res, next) => {
 }
 const periodReopen = async (req, res, next) => {
   try { return successResponse(res, await periodSvc.reopenPeriod(req.body?.period, req.user, companyOf(req)), '已反结账') } catch (e) { next(e) }
+}
+const periodChecklist = async (req, res, next) => {
+  try { return successResponse(res, await periodSvc.getPreCloseChecklist(req.params.period, companyOf(req)), '查询成功') } catch (e) { next(e) }
+}
+const periodClosePendingProperty = async (req, res, next) => {
+  try {
+    return successResponse(res, await periodSvc.closePendingProperty(req.params.period, req.body || {}, req.user?.userId, companyOf(req)), '待处理财产损溢已结转')
+  } catch (e) { next(e) }
+}
+const periodTransferVat = async (req, res, next) => {
+  try {
+    return successResponse(res, await periodSvc.transferVatToUnpaid(req.params.period, req.user?.userId, companyOf(req)), '月末增值税已结转')
+  } catch (e) { next(e) }
 }
 
 // ── 账套管理（文档10 多账套） ──────────────────────────────────────────
@@ -157,6 +221,15 @@ const consolidationBalanceSheet = async (req, res, next) => {
 }
 const consolidationIncome = async (req, res, next) => {
   try { return successResponse(res, await consolidationSvc.getConsolidatedIncomeStatement({ groupId: +req.query.groupId || +req.query.companyId || 1, period: req.query.period }), '查询成功') } catch (e) { next(e) }
+}
+const consolidationEliminationList = async (req, res, next) => {
+  try { return successResponse(res, await consolidationSvc.listEliminations({ groupId: +req.query.groupId || +req.query.companyId || 1, period: req.query.period || '' }), '查询成功') } catch (e) { next(e) }
+}
+const consolidationEliminationCreate = async (req, res, next) => {
+  try { return successResponse(res, await consolidationSvc.createElimination(req.body, req.user?.userId), '抵消分录已保存', 201) } catch (e) { next(e) }
+}
+const consolidationEliminationRemove = async (req, res, next) => {
+  try { return successResponse(res, await consolidationSvc.removeElimination(+req.params.id, req.query.groupId ? +req.query.groupId : null), '已删除') } catch (e) { next(e) }
 }
 
 // ── 替代报税数据（文档10 功能5） ──────────────────────────────────────
@@ -184,11 +257,14 @@ const taxAdjustmentRemove = async (req, res, next) => {
 module.exports = {
   accountTree, accountFlat, accountDetail, accountCreate, accountUpdate, accountRemove, accountToggle,
   voucherList, voucherDetail, voucherGenerate, voucherCreateManual, voucherRemove, voucherReverse,
+  voucherApprove, voucherUnapprove, voucherRenumber, openingBalanceGet, openingBalanceSave,
   voucherReconciliation, voucherExport,
-  ledgerTrialBalance, ledgerAccount, reportIncome, reportBalanceSheet, reportCashFlow,
+  ledgerTrialBalance, ledgerAccount, ledgerAux, reportIncome, reportBalanceSheet, reportCashFlow, reportExport,
   invoiceList, invoiceDetail, invoiceCreate, invoiceUpdate, invoiceStatus, invoiceRemove,
   periodList, periodGenerateClosing, periodClose, periodReopen,
+  periodChecklist, periodClosePendingProperty, periodTransferVat,
   companyList, companyCreate, companyUpdate,
   consolidationBalanceSheet, consolidationIncome,
+  consolidationEliminationList, consolidationEliminationCreate, consolidationEliminationRemove,
   taxVat, taxIncome, taxAdjustmentList, taxAdjustmentUpsert, taxAdjustmentRemove,
 }

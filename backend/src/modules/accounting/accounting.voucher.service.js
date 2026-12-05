@@ -26,6 +26,14 @@ const SOURCE_TYPE_LABELS = {
   [SOURCE_TYPES.INVENTORY_DISPOSAL]: '库存报废',
   [SOURCE_TYPES.FREIGHT_SETTLE]:  '运费结算',
   [SOURCE_TYPES.MANUAL_PAYABLE]:  '手工应付',
+  [SOURCE_TYPES.MANUAL_RECEIVABLE]: '手工应收',
+  [SOURCE_TYPES.INPUT_VAT_CERTIFY]: '进项认证抵扣',
+  [SOURCE_TYPES.INVOICE_TAX_ADJUST]: '跨期发票税额调整',
+  [SOURCE_TYPES.FUND_TRANSFER]:   '内部资金互转',
+  [SOURCE_TYPES.FUND_OTHER]:      '其他资金收支',
+  [SOURCE_TYPES.PAYMENT_ADJUSTMENT]: '往来调整核销',
+  [SOURCE_TYPES.VAT_TRANSFER]:    '月末增值税结转',
+  [SOURCE_TYPES.PENDING_PROPERTY_CLOSE]: '待处理损溢结转',
   [SOURCE_TYPES.PERIOD_CLOSE]:    '期末损益结转',
   [SOURCE_TYPES.PERIOD_CLOSE_Y]:  '年末利润结转',
   [SOURCE_TYPES.ASSET_ACQUIRE]:   '固定资产购入',
@@ -54,6 +62,8 @@ function fmtVoucher(row) {
     totalDebit: Number(row.total_debit),
     totalCredit: Number(row.total_credit),
     status: row.status,
+    approvedBy: row.approved_by ?? null,
+    approvedAt: row.approved_at ?? null,
     isReversal: row.is_reversal ? 1 : 0,
     reversedId: row.reversed_id ?? null,
     createdAt: row.created_at,
@@ -273,6 +283,161 @@ async function reverseVoucher(id, userId, companyId = 1) {
   }
 }
 
+/** 凭证审核：草稿/待审(status=1) → 已审核(status=2)。手工凭证遵循不相容岗位分离（禁止制单人自审）。 */
+async function approveVoucher(id, userId, companyId = 1) {
+  const cid = Number(companyId) || 1
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    await lockAccountingCompany(conn, cid)
+    const [[v]] = await conn.query('SELECT id, voucher_no, period, source_type, status, created_by FROM acct_vouchers WHERE id = ? AND company_id = ? FOR UPDATE', [Number(id), cid])
+    if (!v) throw new AppError('凭证不存在', 404)
+    if (Number(v.status) === 3) throw new AppError('已冲销凭证不可审核', 400)
+    if (Number(v.status) === 2) throw new AppError('该凭证已审核', 400)
+    if (v.source_type === SOURCE_TYPES.MANUAL && v.created_by != null && userId != null && Number(v.created_by) === Number(userId)) {
+      throw new AppError('手工凭证制单人与审核人不能为同一人', 403, 'ACCT_VOUCHER_SELF_APPROVE_FORBIDDEN')
+    }
+    await assertPeriodOpen(conn, v.period, cid)
+    await conn.query('UPDATE acct_vouchers SET status = 2, approved_by = ?, approved_at = NOW() WHERE id = ?', [userId || null, Number(id)])
+    await conn.commit()
+    logger.info(`审核凭证 ${v.voucher_no}`, { userId }, 'accounting')
+    return { id: Number(id), status: 2 }
+  } catch (e) { await conn.rollback(); throw e }
+  finally { conn.release() }
+}
+
+/** 凭证反审核：已审核(status=2) → 未审核(status=1)，须在未结账期间内操作。 */
+async function unapproveVoucher(id, userId, companyId = 1) {
+  const cid = Number(companyId) || 1
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    await lockAccountingCompany(conn, cid)
+    const [[v]] = await conn.query('SELECT id, voucher_no, period, status FROM acct_vouchers WHERE id = ? AND company_id = ? FOR UPDATE', [Number(id), cid])
+    if (!v) throw new AppError('凭证不存在', 404)
+    if (Number(v.status) !== 2) throw new AppError('仅已审核凭证可反审核', 400)
+    await assertPeriodOpen(conn, v.period, cid)
+    await conn.query('UPDATE acct_vouchers SET status = 1, approved_by = NULL, approved_at = NULL WHERE id = ?', [Number(id)])
+    await conn.commit()
+    logger.info(`反审核凭证 ${v.voucher_no}`, { userId }, 'accounting')
+    return { id: Number(id), status: 1 }
+  } catch (e) { await conn.rollback(); throw e }
+  finally { conn.release() }
+}
+
+/** 凭证断号整理：按凭证日期+ID 重新连续编号（仅未结账期间允许）。 */
+async function renumberVouchers(period, userId, companyId = 1) {
+  const cid = Number(companyId) || 1
+  const p = String(period || '').trim()
+  if (!/^\d{6}$/.test(p)) throw new AppError('会计期间格式应为 YYYYMM', 400)
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    await assertPeriodOpen(conn, p, cid)
+    const [rows] = await conn.query(
+      'SELECT id, voucher_no FROM acct_vouchers WHERE company_id = ? AND period = ? ORDER BY voucher_date ASC, id ASC FOR UPDATE',
+      [cid, p],
+    )
+    if (!rows.length) {
+      await conn.commit()
+      return { period: p, count: 0 }
+    }
+    // 两阶段改号避免 UNIQUE(company_id, voucher_no) 撞号
+    for (const r of rows) {
+      await conn.query('UPDATE acct_vouchers SET voucher_no = ? WHERE id = ?', [`TMP-${r.id}`, r.id])
+    }
+    let idx = 0
+    for (const r of rows) {
+      idx += 1
+      const no = `记-${p}-${String(idx).padStart(4, '0')}`
+      await conn.query('UPDATE acct_vouchers SET voucher_no = ? WHERE id = ?', [no, r.id])
+    }
+    await conn.commit()
+    logger.info(`凭证整理断号 period=${p} count=${rows.length}`, { userId }, 'accounting')
+    return { period: p, count: rows.length }
+  } catch (e) { await conn.rollback(); throw e }
+  finally { conn.release() }
+}
+
+/** 查询建账期初余额列表（按末级科目） */
+async function getOpeningBalances(companyId = 1) {
+  const cid = Number(companyId) || 1
+  const [rows] = await pool.query(`
+    SELECT a.id AS accountId, a.code, a.name, a.category, a.balance_dir AS balanceDir,
+           COALESCE(ob.opening_debit, 0) AS openingDebit,
+           COALESCE(ob.opening_credit, 0) AS openingCredit
+      FROM acct_accounts a
+      LEFT JOIN acct_opening_balances ob ON ob.account_id = a.id AND ob.company_id = a.company_id AND ob.fiscal_year = 0 AND ob.aux_type = 0 AND ob.aux_id = 0
+     WHERE a.company_id = ? AND a.deleted_at IS NULL AND a.is_leaf = 1 AND a.is_active = 1
+     ORDER BY a.code ASC`, [cid])
+  const list = rows.map(r => ({
+    accountId: Number(r.accountId),
+    code: r.code,
+    name: r.name,
+    category: Number(r.category),
+    balanceDir: Number(r.balanceDir),
+    openingDebit: round2(r.openingDebit),
+    openingCredit: round2(r.openingCredit),
+    remark: '',
+  }))
+  const totalDebit = round2(list.reduce((s, r) => s + r.openingDebit, 0))
+  const totalCredit = round2(list.reduce((s, r) => s + r.openingCredit, 0))
+  const [[closed]] = await pool.query('SELECT COUNT(*) AS cnt FROM acct_periods WHERE company_id = ? AND status = 2', [cid])
+  return { list, totalDebit, totalCredit, balanced: totalDebit === totalCredit, locked: Number(closed?.cnt || 0) > 0 }
+}
+
+/** 保存建账期初余额（要求试算平衡且尚未结账） */
+async function saveOpeningBalances(items = [], userId = null, companyId = 1) {
+  const cid = Number(companyId) || 1
+  if (!Array.isArray(items)) throw new AppError('期初余额列表格式无效', 400)
+  let totalDebit = 0, totalCredit = 0
+  const normalized = []
+  for (const item of items) {
+    const accountId = Number(item.accountId)
+    if (!Number.isSafeInteger(accountId) || accountId <= 0) throw new AppError('无效科目ID', 400)
+    const d = round2(item.openingDebit || 0)
+    const c = round2(item.openingCredit || 0)
+    if (d < 0 || c < 0) throw new AppError('期初借贷余额不能为负数', 400)
+    if (d > 0 && c > 0) throw new AppError('同一科目期初借方与贷方不能同时大于 0', 400)
+    totalDebit = round2(totalDebit + d)
+    totalCredit = round2(totalCredit + c)
+    normalized.push({ accountId, d, c, remark: item.remark || null })
+  }
+  if (totalDebit !== totalCredit) {
+    throw new AppError(`期初余额试算不平：借方合计 ${totalDebit} ≠ 贷方合计 ${totalCredit}`, 400, 'ACCT_OPENING_UNBALANCED')
+  }
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    await lockAccountingCompany(conn, cid)
+    const [[closed]] = await conn.query('SELECT COUNT(*) AS cnt FROM acct_periods WHERE company_id = ? AND status = 2 FOR UPDATE', [cid])
+    if (Number(closed?.cnt || 0) > 0) {
+      throw new AppError('已有已结账期间，禁止修改建账期初余额', 409, 'ACCT_OPENING_LOCKED')
+    }
+    const [validAccts] = await conn.query(
+      'SELECT id, code FROM acct_accounts WHERE company_id = ? AND deleted_at IS NULL AND is_leaf = 1',
+      [cid],
+    )
+    const validCodeById = new Map(validAccts.map(a => [Number(a.id), a.code]))
+    await conn.query('DELETE FROM acct_opening_balances WHERE company_id = ? AND fiscal_year = 0 AND aux_type = 0 AND aux_id = 0', [cid])
+    const toInsert = normalized.filter(x => x.d > 0 || x.c > 0)
+    if (toInsert.length) {
+      for (const x of toInsert) {
+        if (!validCodeById.has(x.accountId)) throw new AppError(`科目 #${x.accountId} 不属于当前账套或非明细科目`, 400)
+      }
+      const rows = toInsert.map(x => [cid, 0, x.accountId, validCodeById.get(x.accountId), 0, 0, x.d, x.c, userId || null])
+      await conn.query(
+        'INSERT INTO acct_opening_balances (company_id, fiscal_year, account_id, account_code, aux_type, aux_id, opening_debit, opening_credit, updated_by) VALUES ?',
+        [rows],
+      )
+    }
+    await conn.commit()
+    logger.info(`保存建账期初余额 company=${cid} count=${toInsert.length} total=${totalDebit}`, { userId }, 'accounting')
+    return { count: toInsert.length, totalDebit, totalCredit, balanced: true }
+  } catch (e) { await conn.rollback(); throw e }
+  finally { conn.release() }
+}
+
 // ─── 勾稽对账（凭证 vs 业务事实） ─────────────────────────────────────────────
 
 /**
@@ -321,19 +486,46 @@ async function reconciliation(companyId = 1) {
     `SELECT COALESCE(SUM(CASE WHEN direction=1 THEN amount ELSE -amount END),0) s
        FROM acct_voucher_entries e JOIN acct_vouchers v ON v.id=e.voucher_id
       WHERE v.company_id = ? AND e.account_code='1122'
-        AND (v.source_type IN ('sale_revenue','sale_return')
+        AND (v.source_type IN ('sale_revenue','sale_return','manual_receivable')
           OR (v.source_type='manual' AND v.is_reversal=1 AND EXISTS (
             SELECT 1 FROM acct_vouchers origin WHERE origin.id=v.reversed_id AND origin.company_id=v.company_id
-              AND origin.is_reversal=0 AND origin.source_type IN ('sale_revenue','sale_return'))))`,
+              AND origin.is_reversal=0 AND origin.source_type IN ('sale_revenue','sale_return','manual_receivable'))))`,
     [companyId],
   )
-  // 应收账款余额：公司级数据，payment_records 目前不支持账套过滤
+  // 应收账款余额：纳入单据应收及已分类手工应收（credit_account_code IS NOT NULL）
   const [[recvB]] = await pool.query(
-    `SELECT COALESCE(SUM(total_amount),0) s FROM payment_records WHERE type=2 AND order_id IS NOT NULL`)
+    `SELECT COALESCE(SUM(total_amount),0) s FROM payment_records WHERE type=2 AND (order_id IS NOT NULL OR credit_account_code IS NOT NULL)`)
+  // 真实资金期末余额勾稽：总账 1001+1002 净余额（含期初余额） vs 资金账户 current_balance 合计
+  const [[glFundBal]] = await pool.query(`
+    SELECT
+      COALESCE((SELECT SUM(ob.opening_debit - ob.opening_credit)
+                  FROM acct_opening_balances ob
+                  JOIN acct_accounts a ON a.id = ob.account_id
+                 WHERE ob.company_id = ? AND a.code IN ('1001','1002') AND a.deleted_at IS NULL), 0)
+      + COALESCE((SELECT SUM(IF(e.direction=1, e.amount, -e.amount))
+                    FROM acct_voucher_entries e
+                    JOIN acct_vouchers v ON v.id = e.voucher_id
+                   WHERE v.company_id = ? AND e.account_code IN ('1001','1002')), 0) AS s`,
+    [companyId, companyId],
+  )
+  const [[acctFundBal]] = await pool.query(
+    `SELECT COALESCE(SUM(current_balance), 0) s FROM finance_accounts WHERE company_id = ? AND deleted_at IS NULL`,
+    [companyId],
+  )
+  const [[adjustFundNet]] = await pool.query(
+    `SELECT COALESCE(SUM(IF(t.direction=1, t.amount, -t.amount)), 0) s
+       FROM finance_account_transactions t JOIN finance_accounts fa ON fa.id = t.account_id
+      WHERE fa.company_id = ? AND t.biz_type = 4`,
+    [companyId],
+  )
   const item = (name, voucher, business) => ({
     name, voucher: round2(voucher), business: round2(business),
     diff: round2(voucher - business), matched: round2(voucher - business) === 0,
   })
+  const fundBalanceReconciliation = {
+    ...item('资金期末余额（总账 1001+1002 vs 资金账户当前余额）', glFundBal.s, acctFundBal.s),
+    adjustNet: round2(adjustFundNet.s),
+  }
 
   // ── 未入账应付（2026-09-26 一致性审查 · 任务 3b 修订） ──────────────────────
   // 语义：type=1 且无单据的应付里，**2202 凭证净额尚未覆盖**的那部分金额。
@@ -417,6 +609,7 @@ async function reconciliation(companyId = 1) {
       item('应付账款（凭证净额 vs 应付余额）', payableV.s, payableB.s),
       item('应收账款（凭证净额 vs 应收余额）', recvV.s, recvB.s),
     ],
+    fundBalanceReconciliation,
     inventoryReconciliation,
     supplierRefunds,
     unpostedLedger: {
@@ -436,6 +629,11 @@ module.exports = {
   createManualVoucher,
   removeVoucher,
   reverseVoucher,
+  approveVoucher,
+  unapproveVoucher,
+  renumberVouchers,
+  getOpeningBalances,
+  saveOpeningBalances,
   reconciliation,
   SOURCE_TYPE_LABELS,
   fmtVoucher,

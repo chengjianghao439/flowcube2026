@@ -75,15 +75,30 @@ vouchers.get('/reconciliation', requirePermission(PERMISSIONS.ACCOUNTING_VOUCHER
 vouchers.get('/export',         requirePermission(PERMISSIONS.ACCOUNTING_VOUCHER_EXPORT), ctrl.voucherExport)
 vouchers.get('/:id',            requirePermission(PERMISSIONS.ACCOUNTING_VOUCHER_VIEW), ctrl.voucherDetail)
 vouchers.post('/generate',      requirePermission(PERMISSIONS.ACCOUNTING_VOUCHER_MANAGE), validateBody(z.object({ period: z.string().max(6).optional().nullable() })), ctrl.voucherGenerate)
+vouchers.post('/renumber',      requirePermission(PERMISSIONS.ACCOUNTING_VOUCHER_MANAGE), validateBody(z.object({ period: z.string().regex(/^\d{6}$/, '期间格式应为 YYYYMM') })), ctrl.voucherRenumber)
 vouchers.post('/',              requirePermission(PERMISSIONS.ACCOUNTING_VOUCHER_MANAGE), validateBody(manualVoucherSchema), ctrl.voucherCreateManual)
+vouchers.post('/:id/approve',   requirePermission(PERMISSIONS.ACCOUNTING_VOUCHER_MANAGE), ctrl.voucherApprove)
+vouchers.post('/:id/unapprove', requirePermission(PERMISSIONS.ACCOUNTING_VOUCHER_MANAGE), ctrl.voucherUnapprove)
 vouchers.post('/:id/reverse',   requirePermission(PERMISSIONS.ACCOUNTING_VOUCHER_MANAGE), ctrl.voucherReverse)
 vouchers.delete('/:id',         requirePermission(PERMISSIONS.ACCOUNTING_VOUCHER_MANAGE), ctrl.voucherRemove)
 
 router.use('/vouchers', vouchers)
 
+// ── 期初建账余额 /api/accounting/opening-balances ────────────────────────
+router.get('/opening-balances', requirePermission(PERMISSIONS.ACCOUNTING_LEDGER_VIEW), ctrl.openingBalanceGet)
+router.put('/opening-balances', requirePermission(PERMISSIONS.ACCOUNTING_PERIOD_MANAGE), validateBody(z.object({
+  items: z.array(z.object({
+    accountId: z.number().int().positive(),
+    openingDebit: z.number().min(0).default(0),
+    openingCredit: z.number().min(0).default(0),
+    remark: z.string().max(200).optional().nullable(),
+  })),
+})), ctrl.openingBalanceSave)
+
 // ── 总账 / 报表 /api/accounting/ledger · /reports（Phase 2，均需 ledger.view）───────
 const ledger = Router()
 ledger.get('/trial-balance',      requirePermission(PERMISSIONS.ACCOUNTING_LEDGER_VIEW), ctrl.ledgerTrialBalance)
+ledger.get('/aux',                requirePermission(PERMISSIONS.ACCOUNTING_LEDGER_VIEW), ctrl.ledgerAux)
 ledger.get('/account/:accountId', requirePermission(PERMISSIONS.ACCOUNTING_LEDGER_VIEW), ctrl.ledgerAccount)
 router.use('/ledger', ledger)
 
@@ -91,10 +106,17 @@ const reports = Router()
 reports.get('/income',        requirePermission(PERMISSIONS.ACCOUNTING_LEDGER_VIEW), ctrl.reportIncome)
 reports.get('/balance-sheet', requirePermission(PERMISSIONS.ACCOUNTING_LEDGER_VIEW), ctrl.reportBalanceSheet)
 reports.get('/cash-flow',     requirePermission(PERMISSIONS.ACCOUNTING_LEDGER_VIEW), ctrl.reportCashFlow)
+reports.get('/export',        requirePermission(PERMISSIONS.ACCOUNTING_LEDGER_VIEW), ctrl.reportExport)
 router.use('/reports', reports)
 
 // ── 发票 /api/accounting/invoices（Phase 3）────────────────────────────
 const invoices = Router()
+const invoiceAllocationItem = z.object({
+  sourceType: z.enum(['purchase_order', 'sale_order', 'expense', 'freight', 'fixed_asset']).optional(),
+  sourceId: z.number().int().positive().optional().nullable(),
+  sourceNo: z.string().max(40).optional().nullable(),
+  allocatedAmount: z.number().refine(n => n !== 0, '分摊金额不能为 0'),
+})
 const invoiceSchema = z.object({
   invoiceType:    z.number().int().min(1).max(2),
   invoiceCode:    z.string().max(20).optional().nullable(),
@@ -104,11 +126,12 @@ const invoiceSchema = z.object({
   amountNoTax:    z.number(),
   taxRate:        z.number().min(0).max(1),
   taxAmount:      z.number(),
-  amountWithTax:  z.number().positive('价税合计必须大于0'),
+  amountWithTax:  z.number().refine(n => n !== 0, '价税合计不能为 0'),
   invoiceDate:    z.string().min(8, '开票日期必填'),
-  sourceType:     z.enum(['purchase_order', 'sale_order']).optional().nullable(),
+  sourceType:     z.enum(['purchase_order', 'sale_order', 'expense', 'freight', 'fixed_asset']).optional().nullable(),
   sourceId:       z.number().int().positive().optional().nullable(),
   sourceNo:       z.string().max(40).optional().nullable(),
+  allocations:    z.array(invoiceAllocationItem).max(100).optional(),
   remark:         z.string().max(300).optional().nullable(),
   // 编辑乐观锁（迁移 263）：编辑时必须回传详情读到的 revision；创建不需要（可选）
   revision:       z.number().int().positive().optional().nullable(),
@@ -117,7 +140,10 @@ invoices.get('/',           requirePermission(PERMISSIONS.INVOICE_VIEW), ctrl.in
 invoices.get('/:id',        requirePermission(PERMISSIONS.INVOICE_VIEW), ctrl.invoiceDetail)
 invoices.post('/',          requirePermission(PERMISSIONS.INVOICE_MANAGE), validateBody(invoiceSchema), ctrl.invoiceCreate)
 invoices.put('/:id',        requirePermission(PERMISSIONS.INVOICE_MANAGE), validateBody(invoiceSchema.partial()), ctrl.invoiceUpdate)
-invoices.post('/:id/status', requirePermission(PERMISSIONS.INVOICE_MANAGE), validateBody(z.object({ action: z.enum(['certify', 'deduct', 'redFlush']) })), ctrl.invoiceStatus)
+invoices.post('/:id/status', requirePermission(PERMISSIONS.INVOICE_MANAGE), validateBody(z.object({
+  action: z.enum(['certify', 'deduct', 'redFlush']),
+  certifiedAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, '认证日期格式须为 YYYY-MM-DD').optional().nullable(),
+})), ctrl.invoiceStatus)
 invoices.delete('/:id',     requirePermission(PERMISSIONS.INVOICE_MANAGE), ctrl.invoiceRemove)
 router.use('/invoices', invoices)
 
@@ -135,8 +161,18 @@ router.use('/companies', companies)
 
 // ── 合并报表 /api/accounting/consolidation ────────────────────────────
 const consolidation = Router()
-consolidation.get('/balance-sheet', requirePermission(PERMISSIONS.ACCOUNTING_LEDGER_VIEW), ctrl.consolidationBalanceSheet)
-consolidation.get('/income',        requirePermission(PERMISSIONS.ACCOUNTING_LEDGER_VIEW), ctrl.consolidationIncome)
+consolidation.get('/balance-sheet',       requirePermission(PERMISSIONS.ACCOUNTING_LEDGER_VIEW), ctrl.consolidationBalanceSheet)
+consolidation.get('/income',              requirePermission(PERMISSIONS.ACCOUNTING_LEDGER_VIEW), ctrl.consolidationIncome)
+consolidation.get('/eliminations',        requirePermission(PERMISSIONS.ACCOUNTING_LEDGER_VIEW), ctrl.consolidationEliminationList)
+consolidation.post('/eliminations',       requirePermission(PERMISSIONS.ACCOUNTING_PERIOD_MANAGE), validateBody(z.object({
+  groupCompanyId: z.number().int().positive(),
+  period: z.string().regex(/^\d{6}$/, '期间格式应为 YYYYMM'),
+  debitAccountCode: z.string().min(1).max(20),
+  creditAccountCode: z.string().min(1).max(20),
+  amount: z.number().positive(),
+  summary: z.string().max(200).optional().nullable(),
+})), ctrl.consolidationEliminationCreate)
+consolidation.delete('/eliminations/:id', requirePermission(PERMISSIONS.ACCOUNTING_PERIOD_MANAGE), ctrl.consolidationEliminationRemove)
 router.use('/consolidation', consolidation)
 
 // ── 替代报税数据 /api/accounting/tax ──────────────────────────────────
@@ -155,10 +191,13 @@ router.use('/backfills', require('./finance-backfills.routes'))
 
 // ── 期末结转 / 期间锁定 /api/accounting/periods ────────────────────────
 const periods = Router()
-periods.get('/',                    requirePermission(PERMISSIONS.ACCOUNTING_LEDGER_VIEW),   ctrl.periodList)
-periods.post('/generate-closing',   requirePermission(PERMISSIONS.ACCOUNTING_PERIOD_MANAGE), ctrl.periodGenerateClosing)
-periods.post('/close',              requirePermission(PERMISSIONS.ACCOUNTING_PERIOD_MANAGE), ctrl.periodClose)
-periods.post('/reopen',             requirePermission(PERMISSIONS.ACCOUNTING_PERIOD_MANAGE), ctrl.periodReopen)
+periods.get('/',                             requirePermission(PERMISSIONS.ACCOUNTING_LEDGER_VIEW),   ctrl.periodList)
+periods.get('/:period/checklist',            requirePermission(PERMISSIONS.ACCOUNTING_LEDGER_VIEW),   ctrl.periodChecklist)
+periods.post('/:period/close-pending-property', requirePermission(PERMISSIONS.ACCOUNTING_PERIOD_MANAGE), ctrl.periodClosePendingProperty)
+periods.post('/:period/transfer-vat',        requirePermission(PERMISSIONS.ACCOUNTING_PERIOD_MANAGE), ctrl.periodTransferVat)
+periods.post('/generate-closing',            requirePermission(PERMISSIONS.ACCOUNTING_PERIOD_MANAGE), ctrl.periodGenerateClosing)
+periods.post('/close',                       requirePermission(PERMISSIONS.ACCOUNTING_PERIOD_MANAGE), ctrl.periodClose)
+periods.post('/reopen',                      requirePermission(PERMISSIONS.ACCOUNTING_PERIOD_MANAGE), ctrl.periodReopen)
 router.use('/periods', periods)
 
 module.exports = router

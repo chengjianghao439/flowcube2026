@@ -217,25 +217,61 @@ async function generateClosingVouchers(period, userId, companyId = 1) {
   finally { conn.release() }
 }
 
-/** 结账：结转凭证必须是最新的（或本期间无需结转），防止"结完又来新业务"的账面漂移。 */
+/** 结账：完整业务凭证校验 + 盘点/报废/固资折旧/跨期补录 + 损益结转最新性校验 */
 async function closePeriod(period, operator, companyId = 1) {
   const p = assertPeriodFormat(period)
+  const cid = Number(companyId) || 1
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    await lockAccountingCompany(conn, companyId)
-    await require('./accounting.period-completeness').assertPeriodComplete(conn, p, companyId, engine)
+    await lockAccountingCompany(conn, cid)
+    await require('./accounting.period-completeness').assertPeriodComplete(conn, p, cid, engine)
     // First ordinary business snapshot follows the company X gate; no reverse RF/PR locks.
-    await require('./voucher-supplier-refunds').assertPeriodCurrent(conn,p,companyId)
-    const [[existing]] = await conn.query('SELECT status FROM acct_periods WHERE period = ? AND company_id = ? FOR UPDATE', [p, companyId])
+    await require('./voucher-supplier-refunds').assertPeriodCurrent(conn, p, cid)
+    const [[existing]] = await conn.query('SELECT status FROM acct_periods WHERE period = ? AND company_id = ? FOR UPDATE', [p, cid])
     if (existing && Number(existing.status) === 2) throw new AppError(`会计期间 ${p} 已是结账状态`, 409)
+    // 禁止跳期结账：若有更早的已开放/已反结账期间(status=1)尚未结账，必须按期间顺序结账
+    const [earlierOpen] = await conn.query(
+      'SELECT period FROM acct_periods WHERE company_id = ? AND period < ? AND status = 1 ORDER BY period ASC LIMIT 1 FOR UPDATE',
+      [cid, p],
+    )
+    if (earlierOpen && earlierOpen.length) {
+      throw new AppError(`存在更早的未结账期间 ${earlierOpen[0].period}，请按会计期间顺序逐月结账`, 409, 'ACCT_EARLIER_PERIOD_OPEN', { earlierPeriod: earlierOpen[0].period })
+    }
     await engine.assertSalePeriodCurrent(conn, p, companyId)
     await engine.assertPurchaseReturnPeriodCurrent(conn, p, companyId)
     await engine.assertSaleReturnPeriodCurrent(conn, p, companyId)
     if (engine.assertInventoryDisposalPeriodCurrent) {
       await engine.assertInventoryDisposalPeriodCurrent(conn, p, companyId)
     }
-    const st = await closingStatus(conn, p, companyId)
+    if (engine.assertStockCheckPeriodCurrent) {
+      await engine.assertStockCheckPeriodCurrent(conn, p, companyId)
+    }
+    // 校验本期是否存在未完结的跨期补录审批单（待审批，或已批准但尚未执行/凭证生成报错）
+    const [pendingBackfills] = await conn.query(
+      `SELECT COUNT(*) AS cnt FROM finance_period_backfills
+        WHERE company_id = ?
+          AND (period = ? OR posting_period = ?)
+          AND (status = 0 OR (status = 1 AND (executed_at IS NULL OR voucher_generate_error IS NOT NULL)))`,
+      [cid, p, p],
+    )
+    if (Number(pendingBackfills?.[0]?.cnt || 0) > 0) {
+      throw new AppError(`期间 ${p} 仍有 ${pendingBackfills[0].cnt} 笔待处理跨期补录申请，请先审批或驳回后再结账`, 409, 'ACCT_PENDING_BACKFILL_EXISTS')
+    }
+    // 校验本账套是否有应提未提折旧的在用固定资产（中国准则：购入次月开始计提，即 acquire_date < 本期首日）
+    const [undepAssets] = await conn.query(
+      `SELECT COUNT(*) AS cnt FROM fixed_assets fa
+        WHERE fa.company_id = ? AND fa.status = 1 AND fa.deleted_at IS NULL
+          AND DATE_FORMAT(fa.acquire_date, '%Y%m') < ?
+          AND NOT EXISTS (
+            SELECT 1 FROM fixed_asset_depr d WHERE d.asset_id = fa.id AND d.period = ?
+          )`,
+      [cid, p, p],
+    )
+    if (Number(undepAssets?.[0]?.cnt || 0) > 0) {
+      throw new AppError(`期间 ${p} 仍有 ${undepAssets[0].cnt} 项在用固定资产尚未计提本月折旧，请先在固定资产页执行本月计提折旧`, 409, 'ACCT_ASSET_DEPRECIATION_REQUIRED')
+    }
+    const st = await closingStatus(conn, p, cid)
     const bad = []
     if (st.pl === 'missing') bad.push('损益结转凭证未生成')
     if (st.pl === 'stale') bad.push('损益结转凭证已过期（结转后又有新业务发生）')
@@ -248,7 +284,7 @@ async function closePeriod(period, operator, companyId = 1) {
       `INSERT INTO acct_periods (company_id, period, status, closed_by, closed_by_name, closed_at)
        VALUES (?, ?, 2, ?, ?, NOW())
        ON DUPLICATE KEY UPDATE status = 2, closed_by = VALUES(closed_by), closed_by_name = VALUES(closed_by_name), closed_at = NOW()`,
-      [companyId, p, operator?.userId ?? null, operator?.realName ?? null],
+      [cid, p, operator?.userId ?? null, operator?.realName ?? null],
     )
     await conn.commit()
     logger.info(`结账 period=${p}`, { userId: operator?.userId }, 'accounting')
@@ -257,19 +293,264 @@ async function closePeriod(period, operator, companyId = 1) {
   finally { conn.release() }
 }
 
-/** 反结账：重新开放期间（要改已结账期间的凭证必须先走这里；留操作日志） */
+/** 反结账：严禁跨期反结账（存在更晚已结账期间时必须从最新期倒序反结账） */
 async function reopenPeriod(period, operator, companyId = 1) {
   const p = assertPeriodFormat(period)
+  const cid = Number(companyId) || 1
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    await lockAccountingCompany(conn, companyId)
-    const [[existing]] = await conn.query('SELECT status FROM acct_periods WHERE period = ? AND company_id = ? FOR UPDATE', [p, companyId])
+    await lockAccountingCompany(conn, cid)
+    const [[existing]] = await conn.query('SELECT status FROM acct_periods WHERE period = ? AND company_id = ? FOR UPDATE', [p, cid])
     if (!existing || Number(existing.status) !== 2) throw new AppError(`会计期间 ${p} 未处于结账状态`, 409)
-    await conn.query('UPDATE acct_periods SET status = 1 WHERE period = ? AND company_id = ?', [p, companyId])
+    const [laterClosed] = await conn.query(
+      'SELECT period FROM acct_periods WHERE company_id = ? AND period > ? AND status = 2 ORDER BY period DESC LIMIT 1 FOR UPDATE',
+      [cid, p],
+    )
+    if (laterClosed && laterClosed.length) {
+      throw new AppError(`更晚期间 ${laterClosed[0].period} 已结账，请先按倒序反结账 ${laterClosed[0].period} 再操作 ${p}`, 409, 'ACCT_LATER_PERIOD_CLOSED', { laterPeriod: laterClosed[0].period })
+    }
+    await conn.query('UPDATE acct_periods SET status = 1 WHERE period = ? AND company_id = ?', [p, cid])
     await conn.commit()
     logger.info(`反结账 period=${p}`, { userId: operator?.userId }, 'accounting')
     return { period: p, status: 1 }
+  } catch (e) { await conn.rollback(); throw e }
+  finally { conn.release() }
+}
+
+/** 结账前 8 项自检清单：供「期末结账」向导页逐项展示绿/红灯与一键跳转 */
+async function getPreCloseChecklist(period, companyId = 1) {
+  const p = assertPeriodFormat(period)
+  const cid = Number(companyId) || 1
+  const { start, end } = periodRange(p)
+  const conn = await pool.getConnection()
+  try {
+    const items = []
+    // 1. 前置期间顺序检查
+    const [earlierOpen] = await conn.query(
+      'SELECT period FROM acct_periods WHERE company_id = ? AND period < ? AND status = 1 ORDER BY period ASC LIMIT 1',
+      [cid, p],
+    )
+    items.push({
+      key: 'earlier_period',
+      label: '前期已按顺序结账',
+      passed: !earlierOpen.length,
+      blocking: true,
+      detail: earlierOpen.length ? `期间 ${earlierOpen[0].period} 尚未结账` : '前期状态正常',
+    })
+
+    // 2. 业务凭证完整性（试跑只读校验）
+    let bizOk = true, bizDetail = '本期业务单据与资金流水均已生成最新凭证'
+    try {
+      await require('./accounting.period-completeness').assertPeriodComplete(conn, p, cid, engine)
+      await require('./voucher-supplier-refunds').assertPeriodCurrent(conn, p, cid)
+      await engine.assertSalePeriodCurrent(conn, p, cid)
+      await engine.assertPurchaseReturnPeriodCurrent(conn, p, cid)
+      await engine.assertSaleReturnPeriodCurrent(conn, p, cid)
+      if (engine.assertInventoryDisposalPeriodCurrent) await engine.assertInventoryDisposalPeriodCurrent(conn, p, cid)
+      if (engine.assertStockCheckPeriodCurrent) await engine.assertStockCheckPeriodCurrent(conn, p, cid)
+    } catch (e) {
+      bizOk = false
+      bizDetail = e.message || '存在未生成或已陈旧的业务凭证'
+    }
+    items.push({ key: 'business_vouchers', label: '本期业务凭证已全量生成', passed: bizOk, blocking: true, detail: bizDetail, link: '/accounting/vouchers' })
+
+    // 3. 固定资产月度折旧
+    const [[undep]] = await conn.query(
+      `SELECT COUNT(*) AS cnt FROM fixed_assets fa
+        WHERE fa.company_id = ? AND fa.status = 1 AND fa.deleted_at IS NULL
+          AND DATE_FORMAT(fa.acquire_date, '%Y%m') < ?
+          AND NOT EXISTS (SELECT 1 FROM fixed_asset_depr d WHERE d.asset_id = fa.id AND d.period = ?)`,
+      [cid, p, p],
+    )
+    items.push({
+      key: 'asset_depreciation',
+      label: '固定资产本月折旧已计提',
+      passed: Number(undep.cnt) === 0,
+      blocking: true,
+      detail: Number(undep.cnt) === 0 ? '无未计提资产' : `尚有 ${undep.cnt} 项在用资产未计提折旧`,
+      link: '/accounting/fixed-assets',
+    })
+
+    // 4. 待审跨期补录
+    const [[bf]] = await conn.query(
+      `SELECT COUNT(*) AS cnt FROM finance_period_backfills
+        WHERE company_id = ?
+          AND (period = ? OR posting_period = ?)
+          AND (status = 0 OR (status = 1 AND (executed_at IS NULL OR voucher_generate_error IS NOT NULL)))`,
+      [cid, p, p],
+    )
+    items.push({
+      key: 'pending_backfills',
+      label: '无待审批跨期补录申请',
+      passed: Number(bf.cnt) === 0,
+      blocking: true,
+      detail: Number(bf.cnt) === 0 ? '无待审批补录' : `尚有 ${bf.cnt} 笔待处理跨期补录`,
+      link: '/accounting/backfills',
+    })
+
+    // 5. 待处理财产损溢 1901 余额提醒（建议清零，非强阻断）
+    const [[prop1901]] = await conn.query(
+      `SELECT COALESCE(SUM(IF(e.direction=1, e.amount, -e.amount)), 0) AS bal
+         FROM acct_voucher_entries e
+         JOIN acct_vouchers v ON v.id = e.voucher_id
+         JOIN acct_accounts a ON a.id = e.account_id
+        WHERE v.company_id = ? AND a.code = '1901' AND v.voucher_date <= ?`,
+      [cid, end],
+    )
+    const bal1901 = engine.round2(prop1901?.bal || 0)
+    items.push({
+      key: 'pending_property_1901',
+      label: '1901 待处理财产损溢已结转',
+      passed: bal1901 === 0,
+      blocking: false,
+      detail: bal1901 === 0 ? '余额为 0' : `当前余额 ¥${bal1901}，建议在期末向导一键结转损益`,
+    })
+
+    // 6. 工资表发放检查（提示项）
+    const [[unpaidPay]] = await conn.query(
+      `SELECT COUNT(*) AS cnt FROM hr_payrolls WHERE company_id = ? AND period = ? AND status = 1`,
+      [cid, p],
+    )
+    items.push({
+      key: 'hr_payroll',
+      label: '本月工资已确认/计提',
+      passed: Number(unpaidPay?.cnt || 0) === 0,
+      blocking: false,
+      detail: Number(unpaidPay?.cnt || 0) === 0 ? '无未处理工资表' : `有 ${unpaidPay.cnt} 份工资表处于草稿/待发状态`,
+      link: '/hr/payroll',
+    })
+
+    // 7. 试算平衡（按本期借贷发生额）
+    const [[tb]] = await conn.query(
+      `SELECT COALESCE(SUM(IF(e.direction=1, e.amount, 0)), 0) AS d,
+              COALESCE(SUM(IF(e.direction=2, e.amount, 0)), 0) AS c
+         FROM acct_voucher_entries e JOIN acct_vouchers v ON v.id = e.voucher_id
+        WHERE v.company_id = ? AND v.voucher_date BETWEEN ? AND ?`,
+      [cid, start, end],
+    )
+    const td = engine.round2(tb?.d || 0), tc = engine.round2(tb?.c || 0)
+    items.push({
+      key: 'trial_balance',
+      label: '本期凭证借贷试算平衡',
+      passed: td === tc,
+      blocking: false,
+      detail: td === tc ? `本期借贷各 ¥${td}` : `借方 ¥${td} ≠ 贷方 ¥${tc}`,
+      link: '/accounting/ledger',
+    })
+
+    // 8. 损益结转与年终结转最新性
+    const st = await closingStatus(conn, p, cid)
+    const closingOk = (st.pl === 'current' || st.pl === 'not_required')
+      && (st.year === null || st.year === 'current' || st.year === 'not_required')
+    items.push({
+      key: 'closing_vouchers',
+      label: p.endsWith('12') ? '损益结转与年终结转凭证为最新' : '损益结转凭证为最新',
+      passed: closingOk,
+      blocking: true,
+      detail: closingOk ? '结转凭证已就绪' : `损益结转=${st.pl}${st.year ? ` / 年结=${st.year}` : ''}`,
+    })
+
+    return {
+      period: p,
+      companyId: cid,
+      canClose: items.filter(i => i.blocking).every(i => i.passed),
+      items,
+      closingStatus: st,
+    }
+  } finally { conn.release() }
+}
+
+/** 期末结转 1901 待处理财产损溢至营业外收支/管理费用（Phase 3 期末向导） */
+async function closePendingProperty(period, { lossAccountCode = '6711', gainAccountCode = '6301' } = {}, userId = null, companyId = 1) {
+  const p = assertPeriodFormat(period)
+  const cid = Number(companyId) || 1
+  const { end } = periodRange(p)
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    await assertPeriodOpen(conn, p, cid)
+    const [[row]] = await conn.query(
+      `SELECT COALESCE(SUM(IF(e.direction=1, e.amount, -e.amount)), 0) AS bal
+         FROM acct_voucher_entries e
+         JOIN acct_vouchers v ON v.id = e.voucher_id
+         JOIN acct_accounts a ON a.id = e.account_id
+        WHERE v.company_id = ? AND a.code = '1901' AND v.voucher_date <= ?
+          AND NOT (v.source_type = ? AND v.source_id = ?)`,
+      [cid, end, SOURCE_TYPES.PENDING_PROPERTY_CLOSE, Number(p)],
+    )
+    const bal = engine.round2(row?.bal || 0)
+    if (bal === 0) {
+      await conn.commit()
+      return { period: p, skipped: true, reason: 'zero_balance', amount: 0 }
+    }
+    const accountMap = await engine.loadAccountMap(conn, cid)
+    const allocSeq = await engine.makeSeqAllocator(conn, cid)
+    const legs = bal > 0
+      ? [
+        { code: String(lossAccountCode || '6711'), direction: 1, amount: bal, summary: '盘亏/报废净损失结转' },
+        { code: '1901', direction: 2, amount: bal, summary: '结平待处理财产损溢' },
+      ]
+      : [
+        { code: '1901', direction: 1, amount: -bal, summary: '结平待处理财产损溢' },
+        { code: String(gainAccountCode || '6301'), direction: 2, amount: -bal, summary: '盘盈净收益结转' },
+      ]
+    const r = await engine.upsertVoucher(conn, {
+      sourceType: SOURCE_TYPES.PENDING_PROPERTY_CLOSE,
+      sourceId: Number(p),
+      sourceNo: `损溢结转-${p}`,
+      voucherDate: end,
+      summary: `${p} 待处理财产损溢结转`,
+      legs,
+    }, accountMap, allocSeq, userId, cid)
+    await conn.commit()
+    return { period: p, amount: bal, ...r }
+  } catch (e) { await conn.rollback(); throw e }
+  finally { conn.release() }
+}
+
+/** 月末增值税转出未交增值税（Phase 3 期末向导：当 222102 销项 > 222101 进项时，差额转入 222103 未交增值税） */
+async function transferVatToUnpaid(period, userId = null, companyId = 1) {
+  const p = assertPeriodFormat(period)
+  const cid = Number(companyId) || 1
+  const { start, end } = periodRange(p)
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    await assertPeriodOpen(conn, p, cid)
+    const [[vat]] = await conn.query(
+      `SELECT
+         COALESCE(SUM(CASE WHEN a.code='222102' THEN IF(e.direction=2, e.amount, -e.amount) END), 0) AS outputVat,
+         COALESCE(SUM(CASE WHEN a.code='222101' THEN IF(e.direction=1, e.amount, -e.amount) END), 0) AS inputVat
+       FROM acct_voucher_entries e
+       JOIN acct_vouchers v ON v.id = e.voucher_id
+       JOIN acct_accounts a ON a.id = e.account_id
+      WHERE v.company_id = ? AND a.code IN ('222101', '222102') AND v.voucher_date <= ?
+        AND NOT (v.source_type = ? AND v.source_id = ?)`,
+      [cid, end, SOURCE_TYPES.VAT_TRANSFER, Number(p)],
+    )
+    const netPayable = engine.round2(Number(vat?.outputVat || 0) - Number(vat?.inputVat || 0))
+    if (netPayable <= 0) {
+      await conn.commit()
+      return { period: p, skipped: true, reason: 'no_vat_payable', amount: 0, carryoverInputVat: engine.round2(-netPayable) }
+    }
+    const accountMap = await engine.loadAccountMap(conn, cid)
+    const allocSeq = await engine.makeSeqAllocator(conn, cid)
+    // 借 222102 销项税额（按净应交转出） / 贷 222103 未交增值税（简化清晰，结转后 222102-222101=0，222103 挂应交余额）
+    const legs = [
+      { code: '222102', direction: 1, amount: netPayable, summary: `${p} 转出未交增值税` },
+      { code: '222103', direction: 2, amount: netPayable, summary: `${p} 应交未交增值税` },
+    ]
+    const r = await engine.upsertVoucher(conn, {
+      sourceType: SOURCE_TYPES.VAT_TRANSFER,
+      sourceId: Number(p),
+      sourceNo: `增值税结转-${p}`,
+      voucherDate: end,
+      summary: `${p} 月末转出未交增值税`,
+      legs,
+    }, accountMap, allocSeq, userId, cid)
+    await conn.commit()
+    return { period: p, start, end, amount: netPayable, ...r }
   } catch (e) { await conn.rollback(); throw e }
   finally { conn.release() }
 }
@@ -301,4 +582,14 @@ async function listPeriods(companyId = 1) {
   } finally { conn.release() }
 }
 
-module.exports = { assertPeriodOpen, listPeriods, generateClosingVouchers, closePeriod, reopenPeriod, closingStatus }
+module.exports = {
+  assertPeriodOpen,
+  listPeriods,
+  generateClosingVouchers,
+  closePeriod,
+  reopenPeriod,
+  closingStatus,
+  getPreCloseChecklist,
+  closePendingProperty,
+  transferVatToUnpaid,
+}

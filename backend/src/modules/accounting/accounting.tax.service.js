@@ -40,9 +40,42 @@ async function accountTurnover(companyId, period, code) {
   return { debit: Number(row.d), credit: Number(row.c) }
 }
 
-/** 损益净额（收入贷−借、费用借−贷），= 利润表净利润同口径 */
-async function profitAndLoss(companyId, period) {
+/** 科目截止某日前的借/贷累计（用于计算上期留抵税额） */
+async function accountPreTurnover(companyId, start, code) {
+  const [[row]] = await pool.query(
+    `SELECT
+       COALESCE(SUM(CASE WHEN e.direction=1 THEN e.amount END),0) AS d,
+       COALESCE(SUM(CASE WHEN e.direction=2 THEN e.amount END),0) AS c
+     FROM acct_voucher_entries e
+     JOIN acct_vouchers v ON v.id=e.voucher_id
+     JOIN acct_accounts a ON a.id=e.account_id
+     WHERE a.company_id=? AND a.code=? AND a.deleted_at IS NULL
+       AND v.company_id=? AND v.voucher_date < ?`,
+    [Number(companyId) || 1, code, Number(companyId) || 1, start],
+  )
+  return { debit: Number(row.d), credit: Number(row.c) }
+}
+
+/** 科目截止某日（含当日）的借/贷累计（用于待认证进项税 222104 期末余额） */
+async function accountCumulativeTurnover(companyId, end, code) {
+  const [[row]] = await pool.query(
+    `SELECT
+       COALESCE(SUM(CASE WHEN e.direction=1 THEN e.amount END),0) AS d,
+       COALESCE(SUM(CASE WHEN e.direction=2 THEN e.amount END),0) AS c
+     FROM acct_voucher_entries e
+     JOIN acct_vouchers v ON v.id=e.voucher_id
+     JOIN acct_accounts a ON a.id=e.account_id
+     WHERE a.company_id=? AND a.code=? AND a.deleted_at IS NULL
+       AND v.company_id=? AND v.voucher_date <= ?`,
+    [Number(companyId) || 1, code, Number(companyId) || 1, end],
+  )
+  return { debit: Number(row.d), credit: Number(row.c) }
+}
+
+/** 损益净额（收入贷−借、费用借−贷），= 利润表净利润同口径；ytd=true 时按本年累计（YYYY01..period） */
+async function profitAndLoss(companyId, period, { ytd = false } = {}) {
   const { start, end } = periodRange(period)
+  const rangeStart = ytd ? `${String(period).slice(0, 4)}-01-01` : start
   const [rows] = await pool.query(
     `SELECT a.category,
        COALESCE(SUM(CASE WHEN e.direction=1 THEN e.amount END),0) AS d,
@@ -54,7 +87,7 @@ async function profitAndLoss(companyId, period) {
      WHERE a.company_id=? AND a.is_leaf=1 AND a.category IN (4,5,6) AND a.deleted_at IS NULL
        AND v.company_id=? AND v.voucher_date BETWEEN ? AND ?
      GROUP BY a.category`,
-    [SOURCE_TYPES.PERIOD_CLOSE, SOURCE_TYPES.PERIOD_CLOSE_Y, Number(companyId) || 1, Number(companyId) || 1, start, end],
+    [SOURCE_TYPES.PERIOD_CLOSE, SOURCE_TYPES.PERIOD_CLOSE_Y, Number(companyId) || 1, Number(companyId) || 1, rangeStart, end],
   )
   let revenue = 0, expense = 0
   for (const r of rows) {
@@ -64,45 +97,76 @@ async function profitAndLoss(companyId, period) {
   return { revenue: round2(revenue), expense: round2(expense), profit: round2(revenue - expense) }
 }
 
-/** 增值税申报要素（简版）：销项 222102 / 进项 222101 / 应纳税额 = max(销项−进项, 0) + 调整 */
+/**
+ * 增值税申报要素（含上期留抵与期末留抵结转）：
+ *   - 销项 222102（本期贷−借）
+ *   - 进项 222101（本期借−贷，含认证转入的进项税）
+ *   - 上期留抵 priorCarryover = max(截止期初 222101 净借 − 222102 净贷, 0)
+ *     （扣除已通过 VAT_TRANSFER 结转入 222103 的金额；未做月结转时仍可准确反映留抵）
+ *   - 应纳税额 = max(销项 − 进项 − 上期留抵 + 调整, 0)
+ *   - 期末留抵 = max(-(销项 − 进项 − 上期留抵 + 调整), 0)
+ */
 async function getVatReport({ companyId = 1, period }) {
   if (!/^\d{6}$/.test(String(period || ''))) throw new AppError('请提供申报期间 YYYYMM', 400)
   const cid = Number(companyId) || 1
   const p = String(period)
-  const salesTax = await accountTurnover(cid, p, '222102')
-  const inputTax = await accountTurnover(cid, p, '222101')
-  const adjustments = await loadAdjustments(cid, p, 1)
+  const { start, end } = periodRange(p)
+  const [salesTax, inputTax, preSales, preInput, pendingInput, adjustments] = await Promise.all([
+    accountTurnover(cid, p, '222102'),
+    accountTurnover(cid, p, '222101'),
+    accountPreTurnover(cid, start, '222102'),
+    accountPreTurnover(cid, start, '222101'),
+    accountCumulativeTurnover(cid, end, '222104'),
+    loadAdjustments(cid, p, 1),
+  ])
   const adjustTotal = round2(adjustments.reduce((s, a) => s + a.amount, 0))
   const sales = round2(salesTax.credit - salesTax.debit)
   const input = round2(inputTax.debit - inputTax.credit)
-  // 先净额叠加调整项，再按 0 夹断：存在留抵税额（sales < input）时，正向调整（如进项转出）先冲减留抵再计算应纳税额
-  const taxDue = Math.max(0, round2((sales - input) + adjustTotal))
+  const preNetInput = round2((preInput.debit - preInput.credit) - (preSales.credit - preSales.debit))
+  const priorCarryover = Math.max(0, preNetInput)
+  const netBeforeClamp = round2(sales - input - priorCarryover + adjustTotal)
+  const taxDue = Math.max(0, netBeforeClamp)
+  const endingCarryover = Math.max(0, round2(-netBeforeClamp))
+  const pendingInputBalance = round2(pendingInput.debit - pendingInput.credit)
   return {
     period: p, companyId: cid,
-    salesTaxAmount: sales, inputTaxAmount: input,
-    netPayable: round2(sales - input),
+    salesTaxAmount: sales,
+    inputTaxAmount: input,
+    priorCarryover,
+    endingCarryover,
+    pendingInputVat: pendingInputBalance,
+    netPayable: round2(sales - input - priorCarryover),
     adjustments: adjustments.map(a => ({ ...a })),
     taxDue,
   }
 }
 
-/** 所得税申报要素：利润总额 + 调整 = 应纳税所得额 → 可配税率（默认 25%，支持 0 税率免税） */
+/** 所得税申报要素：按本年累计利润总额（YYYY01..period，支持年内盈亏互抵）+ 调整 = 应纳税所得额 → 可配税率（默认 25%，支持小微 5% / 高新 15% / 免税 0%） */
 async function getIncomeTaxReport({ companyId = 1, period, taxRate = 0.25 }) {
   if (!/^\d{6}$/.test(String(period || ''))) throw new AppError('请提供申报期间 YYYYMM', 400)
   const cid = Number(companyId) || 1
   const p = String(period)
+  periodRange(p)
   const rate = taxRate === undefined || taxRate === null || taxRate === '' ? 0.25 : Number(taxRate)
   if (!Number.isFinite(rate) || rate < 0 || rate > 1) {
     throw new AppError('所得税税率须在 0 到 1 之间', 400)
   }
-  const pl = await profitAndLoss(cid, p)
-  const adjustments = await loadAdjustments(cid, p, 2)
+  const [plPeriod, plYtd, adjustments] = await Promise.all([
+    profitAndLoss(cid, p, { ytd: false }),
+    profitAndLoss(cid, p, { ytd: true }),
+    loadAdjustments(cid, p, 2),
+  ])
   const adjustTotal = round2(adjustments.reduce((s, a) => s + a.amount, 0))
-  const taxableIncome = round2(Math.max(0, pl.profit + adjustTotal))
+  const taxableIncome = round2(Math.max(0, plYtd.profit + adjustTotal))
   const taxDue = round2(taxableIncome * rate)
   return {
     period: p, companyId: cid,
-    revenue: pl.revenue, expense: pl.expense, profitTotal: pl.profit,
+    revenue: plPeriod.revenue,
+    expense: plPeriod.expense,
+    profitTotal: plPeriod.profit,
+    ytdRevenue: plYtd.revenue,
+    ytdExpense: plYtd.expense,
+    ytdProfit: plYtd.profit,
     adjustments: adjustments.map(a => ({ ...a })),
     taxableIncome,
     taxRate: rate,

@@ -118,4 +118,119 @@ async function exportVouchers({ period, format = 'generic', companyId = 1 }) {
   return { buffer, filename: fname, rowCount: rows.length }
 }
 
-module.exports = { exportVouchers }
+async function exportFinancialReport({ type = 'trial-balance', period, companyId = 1, accountCode = '1122' }) {
+  const ledgerSvc = require('./accounting.ledger.service')
+  const wb = new ExcelJS.Workbook()
+  wb.creator = 'FlowCube'
+  const t = String(type || 'trial-balance')
+  let fname = `财务报表_${period || ''}.xlsx`
+  if (t === 'trial-balance') {
+    const data = await ledgerSvc.getTrialBalance({ period, companyId })
+    const ws = wb.addWorksheet('科目余额表')
+    ws.columns = [
+      { header: '科目编码', key: 'code', width: 14 },
+      { header: '科目名称', key: 'name', width: 22 },
+      { header: '类别', key: 'cat', width: 12 },
+      { header: '期初借方', key: 'od', width: 14 },
+      { header: '期初贷方', key: 'oc', width: 14 },
+      { header: '本期借方', key: 'pd', width: 14 },
+      { header: '本期贷方', key: 'pc', width: 14 },
+      { header: '期末借方', key: 'cd', width: 14 },
+      { header: '期末贷方', key: 'cc', width: 14 },
+    ]
+    styleHeader(ws.getRow(1))
+    for (const r of data.list) {
+      const row = ws.addRow({
+        code: r.code, name: r.name, cat: r.categoryName,
+        od: r.openingDebit, oc: r.openingCredit,
+        pd: r.periodDebit, pc: r.periodCredit,
+        cd: r.closingDebit, cc: r.closingCredit,
+      })
+      ;['od', 'oc', 'pd', 'pc', 'cd', 'cc'].forEach(k => { row.getCell(k).numFmt = '#,##0.00' })
+    }
+    const tot = ws.addRow({
+      code: '合计', name: '', cat: '',
+      od: data.totals.openingDebit, oc: data.totals.openingCredit,
+      pd: data.totals.periodDebit, pc: data.totals.periodCredit,
+      cd: data.totals.closingDebit, cc: data.totals.closingCredit,
+    })
+    tot.font = { bold: true }
+    fname = `科目余额表_${period}.xlsx`
+  } else if (t === 'balance-sheet') {
+    const data = await ledgerSvc.getBalanceSheet({ period, companyId })
+    const ws = wb.addWorksheet('资产负债表')
+    ws.columns = [
+      { header: '分类', key: 'side', width: 12 },
+      { header: '科目编码', key: 'code', width: 14 },
+      { header: '项目名称', key: 'name', width: 28 },
+      { header: '年初余额', key: 'ys', width: 16 },
+      { header: '期末余额', key: 'amt', width: 16 },
+    ]
+    styleHeader(ws.getRow(1))
+    const addSide = (side, arr, totAmt, totYs) => {
+      for (const r of arr) {
+        const row = ws.addRow({ side, code: r.code, name: r.name, ys: r.yearStartAmount ?? 0, amt: r.amount })
+        row.getCell('ys').numFmt = '#,##0.00'
+        row.getCell('amt').numFmt = '#,##0.00'
+      }
+      const tr = ws.addRow({ side, code: '', name: `${side}合计`, ys: totYs, amt: totAmt })
+      tr.font = { bold: true }
+    }
+    addSide('资产', data.assets, data.assetTotal, data.yearStartTotals?.assetTotal ?? 0)
+    addSide('负债', data.liabilities, data.liabTotal, data.yearStartTotals?.liabTotal ?? 0)
+    addSide('所有者权益', data.equity, data.equityTotal, data.yearStartTotals?.equityTotal ?? 0)
+    fname = `资产负债表_${period}.xlsx`
+  } else if (t === 'income') {
+    const data = await ledgerSvc.getIncomeStatement({ period, companyId })
+    const ws = wb.addWorksheet('利润表')
+    ws.columns = [
+      { header: '项目', key: 'name', width: 32 },
+      { header: '本月金额', key: 'amt', width: 16 },
+      { header: '本年累计金额', key: 'ytd', width: 16 },
+    ]
+    styleHeader(ws.getRow(1))
+    for (const r of data.rows) {
+      const row = ws.addRow({ name: r.name, amt: r.amount, ytd: r.ytdAmount ?? r.amount })
+      if (r.bold) row.font = { bold: true }
+      row.getCell('amt').numFmt = '#,##0.00'
+      row.getCell('ytd').numFmt = '#,##0.00'
+    }
+    fname = `利润表_${period}.xlsx`
+  } else if (t === 'cash-flow') {
+    const data = await ledgerSvc.getCashFlow({ period, companyId })
+    const ws = wb.addWorksheet('现金流量表')
+    ws.columns = [
+      { header: '项目', key: 'name', width: 34 },
+      { header: '本期金额', key: 'amt', width: 16 },
+    ]
+    styleHeader(ws.getRow(1))
+    for (const r of data.rows) {
+      const row = ws.addRow({ name: r.name, amt: r.amount })
+      if (r.bold) row.font = { bold: true }
+      row.getCell('amt').numFmt = '#,##0.00'
+    }
+    fname = `现金流量表_${period}.xlsx`
+  } else if (t === 'aux') {
+    const data = await ledgerSvc.getAuxLedger({ period, companyId, accountCode })
+    const ws = wb.addWorksheet('往来辅助余额表')
+    ws.columns = [
+      { header: '往来单位', key: 'auxName', width: 26 },
+      { header: '期初余额', key: 'opening', width: 14 },
+      { header: '本期借方', key: 'debit', width: 14 },
+      { header: '本期贷方', key: 'credit', width: 14 },
+      { header: '期末余额', key: 'closing', width: 14 },
+    ]
+    styleHeader(ws.getRow(1))
+    for (const r of data.list) {
+      const row = ws.addRow({
+        auxName: r.auxName, opening: r.openingBalance, debit: r.periodDebit, credit: r.periodCredit, closing: r.closingBalance,
+      })
+      ;['opening', 'debit', 'credit', 'closing'].forEach(k => { row.getCell(k).numFmt = '#,##0.00' })
+    }
+    fname = `往来辅助余额表_${accountCode}_${period}.xlsx`
+  }
+  const buffer = await wb.xlsx.writeBuffer()
+  return { buffer, filename: fname }
+}
+
+module.exports = { exportVouchers, exportFinancialReport }

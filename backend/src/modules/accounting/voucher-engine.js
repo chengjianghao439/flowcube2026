@@ -286,15 +286,24 @@ async function buildPurchaseSettle(conn, taxByPO, { orderIds = null } = {}) {
     const gross = cashGrossByPO.has(Number(r.poId)) ? cashGrossByPO.get(Number(r.poId)) : round2(r.gross)
     const invoiceTax = round2(taxByPO.get(Number(r.poId)) || 0)
     const rate = Number(r.tax_rate || 0)
-    // 明确标记含税的采购单按税率对实收毛额拆税，确保 1405 与不含税 avg_cost 精确对齐且不受分批开票进度干扰；
-    // 未标记含税的历史单据沿用已认证进项发票税额。
-    const derivedTax = Number(r.tax_included || 0) === 1 && rate > 0
+    const isTaxIncludedPo = Number(r.tax_included || 0) === 1 && rate > 0
+    // 明确标记含税的采购单按税率对实收毛额拆税：不含税入 1405，未认证税额入 222104 待认证进项税额；
+    // 进项发票认证时再由 INPUT_VAT_CERTIFY 凭证借 222101 / 贷 222104，严防未认证提前抵扣增值税。
+    // 未标记含税的历史单据沿用已认证进项发票税额直接入 222101。
+    const derivedTax = isTaxIncludedPo
       ? round2(gross - gross / (1 + rate))
       : invoiceTax
     const tax = Math.min(derivedTax, gross)
     const noTax = round2(gross - tax)
     const legs = [{ code: '1405', direction: DIR.DEBIT, amount: noTax, summary: '采购入库' }]
-    if (tax > 0) legs.push({ code: '222101', direction: DIR.DEBIT, amount: tax, summary: '进项税额' })
+    if (tax > 0) {
+      legs.push({
+        code: isTaxIncludedPo ? '222104' : '222101',
+        direction: DIR.DEBIT,
+        amount: tax,
+        summary: isTaxIncludedPo ? '待认证进项税额' : '进项税额',
+      })
+    }
     legs.push({ code: '2202', direction: DIR.CREDIT, amount: gross, auxType: 1, auxId: r.supplier_id || null, auxName: r.supplier_name || null, summary: '应付账款' })
     return { sourceType: SOURCE_TYPES.PURCHASE_SETTLE, sourceId: r.poId, sourceNo: r.order_no, voucherDate: r.vdate,
       summary: `采购入库结算应付 ${r.order_no || ''}`.trim(), legs }
@@ -327,24 +336,59 @@ async function buildSaleCogs(conn) {
  */
 async function buildFundVouchers(conn, companyId = OPERATING_FUND_COMPANY_ID) {
   const [rows] = await conn.query(`
-    SELECT t.id AS txnId, t.biz_type, t.biz_no, t.amount, t.party_name, t.happened_at AS vdate,
-           t.voucher_date_override AS vdate_override,
+    SELECT t.id AS txnId, t.biz_type, t.biz_id, t.biz_no, t.direction, t.amount, t.party_name,
+           t.happened_at AS vdate, t.voucher_date_override AS vdate_override,
+           t.counterpart_account_code, t.transfer_pair_id, t.remark,
            fa.type AS acctType
       FROM finance_account_transactions t
       JOIN finance_accounts fa ON fa.id = t.account_id
-     WHERE t.biz_type IN (1, 2, 3, 5) AND fa.company_id = ?`, [companyId])
+     WHERE t.biz_type IN (1, 2, 3, 5, 7, 10) AND fa.company_id = ?`, [companyId])
+
+  // 费用报销按费用类别映射科目（未配置 account_code 时回退 6602，保证存量兼容）
+  const expenseBizIds = [...new Set(rows.filter(r => Number(r.biz_type) === 3 && r.biz_id != null).map(r => Number(r.biz_id)))]
+  const expenseLegsByClaim = new Map()
+  if (expenseBizIds.length) {
+    const [claimRows] = await conn.query(`
+      SELECT eci.claim_id, COALESCE(NULLIF(TRIM(ec.account_code), ''), '6602') AS acct_code,
+             COALESCE(SUM(eci.amount), 0) AS amt
+        FROM expense_claim_items eci
+        LEFT JOIN expense_categories ec ON ec.id = eci.category_id
+       WHERE eci.claim_id IN (?)
+       GROUP BY eci.claim_id, COALESCE(NULLIF(TRIM(ec.account_code), ''), '6602')`,
+      [expenseBizIds],
+    )
+    for (const cr of claimRows) {
+      const cid = Number(cr.claim_id)
+      const list = expenseLegsByClaim.get(cid) || []
+      const amt = round2(cr.amt)
+      if (amt > 0) list.push({ code: String(cr.acct_code), amount: amt })
+      expenseLegsByClaim.set(cid, list)
+    }
+  }
+
+  // 内部互转（biz_type=7）：只按转出流水（direction=2）配对生成 1 张凭证，避免转入转出双计
+  const transferPairIds = [...new Set(rows.filter(r => Number(r.biz_type) === 7 && Number(r.direction) === 2 && r.transfer_pair_id != null).map(r => Number(r.transfer_pair_id)))]
+  const transferDestByPair = new Map()
+  if (transferPairIds.length) {
+    const [pairRows] = await conn.query(`
+      SELECT t.id, fa.type AS acctType, fa.name AS acctName
+        FROM finance_account_transactions t
+        JOIN finance_accounts fa ON fa.id = t.account_id
+       WHERE t.id IN (?)`,
+      [transferPairIds],
+    )
+    for (const pr of pairRows) transferDestByPair.set(Number(pr.id), pr)
+  }
+
   const specs = []
   for (const r of rows) {
     const amount = round2(r.amount)
     if (amount <= 0) continue
     const fundCode = fundAccountCode(r.acctType)
-    // 跨期补录（2026-09-26 一致性审查 · 任务 7）：业务日期落在已结账期间时不可能在原期间出凭证
-    // （上面 skippedClosed 会跳过），故由 voucher_date_override 把凭证落**补录当期**——
-    // 会计上标准的「前期差错在当期调整」。happened_at 不动：钱确实是那天动的，银行对账要看它。
-    // 摘要标注「（跨期补录）」，让会计在凭证列表一眼认出这是调整分录而不是当期新业务。
     const voucherDate = r.vdate_override || r.vdate
     const backfillTag = r.vdate_override ? '（跨期补录）' : ''
-    if (r.biz_type === 1) {
+    const bizType = Number(r.biz_type)
+    if (bizType === 1) {
       specs.push({
         sourceType: SOURCE_TYPES.RECEIPT_IN, sourceId: r.txnId, sourceNo: r.biz_no, voucherDate,
         summary: `收款核销 ${r.party_name || ''}`.trim() + backfillTag,
@@ -353,7 +397,7 @@ async function buildFundVouchers(conn, companyId = OPERATING_FUND_COMPANY_ID) {
           { code: '1122', direction: DIR.CREDIT, amount, auxType: 1, auxName: r.party_name || null, summary: '应收账款' },
         ],
       })
-    } else if (r.biz_type === 2) {
+    } else if (bizType === 2) {
       specs.push({
         sourceType: SOURCE_TYPES.PAYMENT_OUT, sourceId: r.txnId, sourceNo: r.biz_no, voucherDate,
         summary: `付款核销 ${r.party_name || ''}`.trim() + backfillTag,
@@ -362,17 +406,22 @@ async function buildFundVouchers(conn, companyId = OPERATING_FUND_COMPANY_ID) {
           { code: fundCode, direction: DIR.CREDIT, amount, summary: '付款' },
         ],
       })
-    } else if (r.biz_type === 3) {
+    } else if (bizType === 3) {
+      const catLegs = r.biz_id != null ? expenseLegsByClaim.get(Number(r.biz_id)) : null
+      const debitSum = catLegs ? round2(catLegs.reduce((s, x) => s + x.amount, 0)) : 0
+      const debitLegs = catLegs && catLegs.length && debitSum === amount
+        ? catLegs.map(x => ({ code: x.code, direction: DIR.DEBIT, amount: x.amount, summary: '费用报销' }))
+        : [{ code: '6602', direction: DIR.DEBIT, amount, summary: '管理费用' }]
       specs.push({
         sourceType: SOURCE_TYPES.EXPENSE_PAY, sourceId: r.txnId, sourceNo: r.biz_no, voucherDate,
         summary: `费用报销付款 ${r.party_name || ''}`.trim() + backfillTag,
         legs: [
-          { code: '6602', direction: DIR.DEBIT, amount, summary: '管理费用' },
+          ...debitLegs,
           { code: fundCode, direction: DIR.CREDIT, amount, summary: '付款' },
         ],
       })
-    } else if (r.biz_type === 5) {
-      // 退款出账（2026-08-21 审计修复）：钱退回客户，冲减应收账款——与收款凭证对称
+    } else if (bizType === 5) {
+      // 退款出账：钱退回客户，冲减应收账款——与收款凭证对称
       specs.push({
         sourceType: SOURCE_TYPES.REFUND_PAY, sourceId: r.txnId, sourceNo: r.biz_no, voucherDate,
         summary: `退款 ${r.party_name || ''}`.trim() + backfillTag,
@@ -380,6 +429,33 @@ async function buildFundVouchers(conn, companyId = OPERATING_FUND_COMPANY_ID) {
           { code: '1122', direction: DIR.DEBIT, amount, auxType: 1, auxName: r.party_name || null, summary: '应收账款' },
           { code: fundCode, direction: DIR.CREDIT, amount, summary: '退款' },
         ],
+      })
+    } else if (bizType === 7 && Number(r.direction) === 2) {
+      const dest = r.transfer_pair_id != null ? transferDestByPair.get(Number(r.transfer_pair_id)) : null
+      const destCode = dest ? fundAccountCode(dest.acctType) : fundCode
+      specs.push({
+        sourceType: SOURCE_TYPES.FUND_TRANSFER, sourceId: r.txnId, sourceNo: r.biz_no, voucherDate,
+        summary: `内部资金互转 ${r.remark || ''}`.trim() + backfillTag,
+        legs: [
+          { code: destCode, direction: DIR.DEBIT, amount, summary: '内部转入' },
+          { code: fundCode, direction: DIR.CREDIT, amount, summary: '内部转出' },
+        ],
+      })
+    } else if (bizType === 10 && r.counterpart_account_code) {
+      const cp = String(r.counterpart_account_code).trim()
+      const isIn = Number(r.direction) === 1
+      specs.push({
+        sourceType: SOURCE_TYPES.FUND_OTHER, sourceId: r.txnId, sourceNo: r.biz_no, voucherDate,
+        summary: `${r.remark || (isIn ? '其他资金收入' : '其他资金支出')}${backfillTag}`,
+        legs: isIn
+          ? [
+            { code: fundCode, direction: DIR.DEBIT, amount, summary: '资金收入' },
+            { code: cp, direction: DIR.CREDIT, amount, summary: r.remark || '对方科目' },
+          ]
+          : [
+            { code: cp, direction: DIR.DEBIT, amount, summary: r.remark || '对方科目' },
+            { code: fundCode, direction: DIR.CREDIT, amount, summary: '资金支出' },
+          ],
       })
     }
   }
@@ -407,12 +483,16 @@ async function buildPurchaseReturn(conn, taxByPO = new Map()) {
     const poTax = Number(taxByPO?.get?.(Number(r.purchase_order_id)) || 0)
     const poTotal = Number(r.po_total_amount || 0)
     const poRate = Number(r.po_tax_rate || 0)
-    // 与 buildPurchaseSettle 严格对称：含税单按税率拆税转出 222101，未标含税的历史单按原单进项票占比转出
-    if (Number(r.po_tax_included || 0) === 1 && poRate > 0) {
+    const isTaxIncludedPo = Number(r.po_tax_included || 0) === 1 && poRate > 0
+    // 与 buildPurchaseSettle 严格对称：含税单按税率拆税，已认证进项冲 222101，未认证冲 222104；
+    // 未标含税的历史单按原单已认证进项票占比冲 222101。
+    if (isTaxIncludedPo) {
       taxRev = Math.min(total, round2(total - total / (1 + poRate)))
     } else if (poTax > 0 && poTotal > 0) {
       taxRev = Math.min(total, round2(poTax * (total / poTotal)))
     }
+    const taxCode = isTaxIncludedPo && poTax <= 0 ? '222104' : '222101'
+    const taxSummary = taxCode === '222104' ? '待认证进项税额转出' : '进项税额转出'
     const netInventory = round2(total - taxRev)
     const legs = [
       { code: '2202', direction: DIR.DEBIT, amount: total, auxType: 1, auxId: r.supplier_id || null, auxName: r.supplier_name || null, summary: '冲减应付' },
@@ -421,7 +501,7 @@ async function buildPurchaseReturn(conn, taxByPO = new Map()) {
       legs.push({ code: '1405', direction: DIR.CREDIT, amount: netInventory, summary: '退货出库' })
     }
     if (taxRev > 0) {
-      legs.push({ code: '222101', direction: DIR.CREDIT, amount: taxRev, summary: '进项税额转出' })
+      legs.push({ code: taxCode, direction: DIR.CREDIT, amount: taxRev, summary: taxSummary })
     }
     specs.push({
       sourceType: SOURCE_TYPES.PURCHASE_RETURN,
@@ -442,35 +522,29 @@ async function buildPurchaseReturn(conn, taxByPO = new Map()) {
  * 仅关联原销售单的退货冲减应收；优先实际净额回执，旧关联单按合格量 × 退货单价。
  * 成本冲回额 = SUM((合格入库量)×原出库 cost_snapshot)（**只反转当初已确认的成本**，见下方注释）。
  */
-async function buildSaleReturn(conn) {
+async function buildSaleReturn(conn, taxBySO = new Map()) {
   const commercialAmounts=await require('./voucher-sale-returns').loadCommercialReturnVoucherAmounts(conn)
   const ordinaryAmounts=await require('../sale/sale.ordinary-return-money').voucherAmounts(conn)
   const [rows] = await conn.query(`
     SELECT sr.id, sr.sale_order_id, sr.return_no, sr.customer_id, sr.customer_name,
            COALESCE(sr.executed_at, sr.updated_at) AS vdate,
+           COALESCE(so.total_amount - COALESCE(so.discount_amount, 0), 0) AS soNetTotal,
            COALESCE(SUM(CASE WHEN sri.dispatch_component_id IS NOT NULL THEN cri.financial_amount ELSE (rti.checked_qty - rti.rejected_qty) * sri.unit_price END), 0) AS arAmount,
-           -- 成本冲回只反转「当初出库时**已确认**的成本」（sale_order_items.cost_snapshot），
-           -- **不能**回退商品主档的 avg_cost/cost_price（2026-09-18 审计 [36]）：
-           --   ① 出库凭证 buildSaleCogs 用的是 COALESCE(cost_snapshot, 0)；cost_snapshot 为空时它记 0，
-           --      退货侧若回退主档值就会记一个正数 → 1405/6401 两边不等，账被单边写歪；
-           --   ② 主档 avg_cost/cost_price 随之后的入库漂移，回退它等于按「退货时点」的成本冲销，
-           --      与 cost_snapshot「首次固化、事后不追溯」的既定语义冲突（迁移 119/136、AGENTS.md 第 8 节）；
-           --   ③ 退货侧读主档、出库侧读快照，两边本来就不对称，换成同一表达式也仍旧不对称。
            COALESCE(SUM((rti.checked_qty - rti.rejected_qty) * COALESCE(soi.cost_snapshot, 0)), 0) AS cogsBack
       FROM sale_returns sr
+      LEFT JOIN sale_orders so ON so.id = sr.sale_order_id
       JOIN return_tasks rt ON rt.return_id = sr.id AND rt.return_type = 'sale' AND rt.deleted_at IS NULL
       JOIN return_task_items rti ON rti.task_id = rt.id
       JOIN sale_return_items sri ON sri.id = rti.return_item_id
       LEFT JOIN sale_commercial_refund_receipts cri ON cri.return_item_id=sri.id
       LEFT JOIN sale_order_items soi ON soi.id = sri.sale_item_id AND soi.order_id = sr.sale_order_id
      WHERE sr.status = 3 AND sr.deleted_at IS NULL
-     GROUP BY sr.id, sr.sale_order_id, sr.return_no, sr.customer_id, sr.customer_name, COALESCE(sr.executed_at, sr.updated_at)`)
+     GROUP BY sr.id, sr.sale_order_id, sr.return_no, sr.customer_id, sr.customer_name, COALESCE(sr.executed_at, sr.updated_at), so.total_amount, so.discount_amount`)
   const [[{missing}]]=await conn.query(`SELECT COUNT(*) AS missing FROM sale_return_items sri JOIN sale_returns sr ON sr.id=sri.return_id LEFT JOIN sale_commercial_refund_receipts r ON r.return_item_id=sri.id WHERE sr.status=3 AND sr.deleted_at IS NULL AND sri.dispatch_component_id IS NOT NULL AND r.id IS NULL`)
   if(Number(missing))throw new AppError('已执行成套退货缺少来源退款记录',409,'SALE_COMMERCIAL_SOURCE_INVALID')
   const specs = []
   for (const r of rows) {
     // 无原单的退货只执行仓库业务，没有可冲回的原销售应收或出库成本。
-    // 既有凭证留给人工核对；不要从这些历史退货自动生成冲销或改账。
     if (r.sale_order_id == null) continue
     const ar = commercialAmounts.has(Number(r.id)) ? Number(commercialAmounts.get(Number(r.id)))
       : ordinaryAmounts.has(Number(r.id)) ? Number(ordinaryAmounts.get(Number(r.id))) : round2(r.arAmount)
@@ -478,7 +552,13 @@ async function buildSaleReturn(conn) {
     if (ar <= 0 && cogs <= 0) continue
     const legs = []
     if (ar > 0) {
-      legs.push({ code: '6001', direction: DIR.DEBIT, amount: ar, summary: '冲减收入' })
+      // 原销售单有未红冲销项税额时，按退货占比同步冲减 222102 销项税额，避免多缴增值税
+      const soTax = Number(taxBySO?.get?.(Number(r.sale_order_id)) || 0)
+      const soNetTotal = Number(r.soNetTotal || 0)
+      const taxRev = soTax > 0 && soNetTotal > 0 ? Math.min(ar, round2(soTax * (ar / soNetTotal))) : 0
+      const revRev = round2(ar - taxRev)
+      if (revRev > 0) legs.push({ code: '6001', direction: DIR.DEBIT, amount: revRev, summary: '冲减收入' })
+      if (taxRev > 0) legs.push({ code: '222102', direction: DIR.DEBIT, amount: taxRev, summary: '销项税额冲减' })
       legs.push({ code: '1122', direction: DIR.CREDIT, amount: ar, auxType: 1, auxId: r.customer_id || null, auxName: r.customer_name || null, summary: '冲减应收' })
     }
     if (cogs > 0) {
@@ -574,13 +654,11 @@ async function buildInventoryDisposal(conn) {
  * 加载价税分离所需的发票税额（Phase3）。进项按 PO 合计（全部非删除发票），
  * 销项按 SO 合计（排除已红冲 status=2）。无 fin_invoices 表（迁移未到）时返回空 Map，不影响生成。
  */
-async function loadTaxMaps(conn, companyId = 1) {
+async function loadTaxMaps(conn, companyId = 1, closedPeriods = null) {
   const cid = Number(companyId) || 1
-  const empty = { taxByPO: new Map(), taxBySO: new Map() }
+  const empty = { taxByPO: new Map(), taxBySO: new Map(), crossPeriodSaleInvoices: [] }
   try {
-    // 过滤当前账套的发票（迁移 225 已回填历史 NULL 发票到主账套 1；
-    // 新发票由 invoiceCreate 落 company_id）。严格 `= ?`，不加 `OR IS NULL`——
-    // 否则历史未归属发票会被每个账套重复计税（报税重复，P0-1）。
+    // 严格按 company_id 隔离，并合并单单直连（source_id）与汇总发票分摊明细（fin_invoice_allocations）
     const [poRows] = await conn.query(`
       SELECT f.source_id AS id, COALESCE(SUM(f.tax_amount),0) tax FROM fin_invoices f
        WHERE f.invoice_type=1 AND f.source_type='purchase_order' AND f.source_id IS NOT NULL
@@ -589,37 +667,213 @@ async function loadTaxMaps(conn, companyId = 1) {
        GROUP BY f.source_id`,
       [cid],
     )
-    const [soRows] = await conn.query(`
-      SELECT f.source_id AS id, COALESCE(SUM(f.tax_amount),0) tax FROM fin_invoices f
+    const taxByPO = new Map(poRows.map(r => [Number(r.id), Number(r.tax)]))
+    try {
+      const [poAlloc] = await conn.query(`
+        SELECT a.source_id AS id,
+               COALESCE(SUM(ROUND(CASE WHEN f.amount_with_tax <> 0 THEN f.tax_amount * a.allocated_amount / f.amount_with_tax ELSE 0 END, 2)), 0) AS tax
+          FROM fin_invoice_allocations a
+          JOIN fin_invoices f ON f.id = a.invoice_id
+         WHERE f.invoice_type=1 AND a.source_type='purchase_order'
+           AND f.status IN (2, 3) AND f.deleted_at IS NULL AND f.company_id = ?
+           AND NOT (f.source_type='purchase_order' AND f.source_id=a.source_id)
+         GROUP BY a.source_id`,
+        [cid],
+      )
+      for (const r of poAlloc) {
+        const id = Number(r.id)
+        taxByPO.set(id, round2((taxByPO.get(id) || 0) + Number(r.tax || 0)))
+      }
+    } catch (e) {
+      if (!e || e.code !== 'ER_NO_SUCH_TABLE') throw e
+    }
+
+    const [soInvRows] = await conn.query(`
+      SELECT f.id AS invoiceId, f.invoice_no, f.source_id AS soId, f.tax_amount AS tax,
+             f.invoice_date,
+             (SELECT DATE_FORMAT(MIN(wt.shipped_at), '%Y%m')
+                FROM warehouse_tasks wt
+               WHERE wt.sale_order_id = f.source_id AND wt.task_type = 'sale_out'
+                 AND wt.status = 7 AND wt.deleted_at IS NULL) AS firstShipPeriod
+        FROM fin_invoices f
        WHERE f.invoice_type=2 AND f.source_type='sale_order' AND f.source_id IS NOT NULL
          AND f.status<>2 AND f.deleted_at IS NULL
-         AND f.company_id = ?
-       GROUP BY f.source_id`,
+         AND f.company_id = ?`,
       [cid],
     )
-    return {
-      taxByPO: new Map(poRows.map(r => [Number(r.id), Number(r.tax)])),
-      taxBySO: new Map(soRows.map(r => [Number(r.id), r.tax])),
+    const closed = closedPeriods instanceof Set ? closedPeriods : new Set()
+    const taxBySO = new Map()
+    const crossPeriodSaleInvoices = []
+    for (const r of soInvRows) {
+      const soId = Number(r.soId)
+      const invDate = toDateStr(r.invoice_date)
+      const invPeriod = periodOf(invDate)
+      const tax = round2(r.tax)
+      // 若出库首期已结账且发票开票在后续期间，绝不回溯修改已结账月份的 SALE_REVENUE，
+      // 改为在开票当期生成独立的 INVOICE_TAX_ADJUST 税额调整凭证
+      if (r.firstShipPeriod && invPeriod > r.firstShipPeriod && closed.has(r.firstShipPeriod)) {
+        crossPeriodSaleInvoices.push({
+          invoiceId: Number(r.invoiceId),
+          invoiceNo: r.invoice_no,
+          voucherDate: invDate,
+          taxAmount: tax,
+        })
+      } else {
+        taxBySO.set(soId, round2((taxBySO.get(soId) || 0) + tax))
+      }
     }
+    try {
+      const [soAlloc] = await conn.query(`
+        SELECT a.source_id AS soId, f.id AS invoiceId, f.invoice_no, f.invoice_date,
+               ROUND(CASE WHEN f.amount_with_tax <> 0 THEN f.tax_amount * a.allocated_amount / f.amount_with_tax ELSE 0 END, 2) AS tax,
+               (SELECT DATE_FORMAT(MIN(wt.shipped_at), '%Y%m')
+                  FROM warehouse_tasks wt
+                 WHERE wt.sale_order_id = a.source_id AND wt.task_type = 'sale_out'
+                   AND wt.status = 7 AND wt.deleted_at IS NULL) AS firstShipPeriod
+          FROM fin_invoice_allocations a
+          JOIN fin_invoices f ON f.id = a.invoice_id
+         WHERE f.invoice_type=2 AND a.source_type='sale_order'
+           AND f.status<>2 AND f.deleted_at IS NULL AND f.company_id = ?
+           AND NOT (f.source_type='sale_order' AND f.source_id=a.source_id)`,
+        [cid],
+      )
+      for (const r of soAlloc) {
+        const soId = Number(r.soId)
+        const invDate = toDateStr(r.invoice_date)
+        const invPeriod = periodOf(invDate)
+        const tax = round2(r.tax)
+        if (r.firstShipPeriod && invPeriod > r.firstShipPeriod && closed.has(r.firstShipPeriod)) {
+          crossPeriodSaleInvoices.push({
+            invoiceId: Number(r.invoiceId),
+            invoiceNo: r.invoice_no,
+            voucherDate: invDate,
+            taxAmount: tax,
+          })
+        } else {
+          taxBySO.set(soId, round2((taxBySO.get(soId) || 0) + tax))
+        }
+      }
+    } catch (e) {
+      if (!e || e.code !== 'ER_NO_SUCH_TABLE') throw e
+    }
+    return { taxByPO, taxBySO, crossPeriodSaleInvoices }
   } catch (e) {
     if (e && e.code === 'ER_NO_SUCH_TABLE') return empty
     throw e
   }
 }
 
-/** 结账只读校验销售投影完整性；业务出库未使用账套锁，不能声称阻止检查后的并发出库。 */
+/**
+ * 进项发票认证转抵扣凭证（INPUT_VAT_CERTIFY）：
+ * 针对已认证/已抵扣的进项票（invoice_type=1, status IN (2,3)）：
+ * - 关联含税采购单（po.tax_included=1）：采购入库已挂 222104 待认证进项税额，
+ *   认证当期（COALESCE(certified_at, invoice_date)）借 222101 进项税额 / 贷 222104 待认证进项税额；
+ * - 关联费用/运费等独立进项票：借 222101 / 贷对应费用科目（运费 6601，其他费用 6602）。
+ * （未标含税的历史采购单已由 buildPurchaseSettle 直接入 222101，此处自动跳过不重复入账。）
+ */
+async function buildInputVatCertify(conn, companyId = 1) {
+  const cid = Number(companyId) || 1
+  try {
+    const [rows] = await conn.query(`
+      SELECT f.id, f.invoice_no, f.tax_amount, f.source_type, f.source_id,
+             COALESCE(f.certified_at, f.invoice_date) AS vdate,
+             po.tax_included AS po_tax_included, po.tax_rate AS po_tax_rate,
+             EXISTS(
+               SELECT 1 FROM fin_invoice_allocations a
+                 JOIN purchase_orders po2 ON po2.id = a.source_id
+                WHERE a.invoice_id = f.id AND a.source_type = 'purchase_order'
+                  AND po2.tax_included = 1 AND po2.tax_rate > 0
+             ) AS has_tax_included_alloc
+        FROM fin_invoices f
+        LEFT JOIN purchase_orders po ON f.source_type = 'purchase_order' AND po.id = f.source_id
+       WHERE f.company_id = ? AND f.invoice_type = 1 AND f.status IN (2, 3) AND f.deleted_at IS NULL`,
+      [cid],
+    )
+    const specs = []
+    for (const r of rows) {
+      const tax = round2(r.tax_amount)
+      if (tax === 0) continue
+      const isTaxIncludedPo = (r.source_type === 'purchase_order' && Number(r.po_tax_included || 0) === 1 && Number(r.po_tax_rate || 0) > 0)
+        || Number(r.has_tax_included_alloc || 0) === 1
+      const isNonPoExpense = r.source_type === 'expense_claim' || r.source_type === 'freight_settlement'
+      if (!isTaxIncludedPo && !isNonPoExpense) continue
+      const creditCode = isTaxIncludedPo ? '222104' : (r.source_type === 'freight_settlement' ? '6601' : '6602')
+      const absTax = Math.abs(tax)
+      const legs = tax > 0
+        ? [
+          { code: '222101', direction: DIR.DEBIT, amount: absTax, summary: '进项税额认证抵扣' },
+          { code: creditCode, direction: DIR.CREDIT, amount: absTax, summary: isTaxIncludedPo ? '结转待认证进项税额' : '进项税额抵扣冲费用' },
+        ]
+        : [
+          { code: creditCode, direction: DIR.DEBIT, amount: absTax, summary: isTaxIncludedPo ? '红字冲回待认证进项' : '红字进项调整' },
+          { code: '222101', direction: DIR.CREDIT, amount: absTax, summary: '红字进项税额转出' },
+        ]
+      specs.push({
+        sourceType: SOURCE_TYPES.INPUT_VAT_CERTIFY,
+        sourceId: Number(r.id),
+        sourceNo: r.invoice_no,
+        voucherDate: r.vdate,
+        summary: `进项发票认证转抵扣 ${r.invoice_no || ''}`.trim(),
+        legs,
+      })
+    }
+    return specs
+  } catch (e) {
+    if (e && (e.code === 'ER_NO_SUCH_TABLE' || e.code === 'ER_BAD_FIELD_ERROR')) return []
+    throw e
+  }
+}
+
+/** 跨月补开销项发票税额调整凭证（INVOICE_TAX_ADJUST）：不修改已结账月收入，在开票月借 6001 / 贷 222102 */
+function buildInvoiceTaxAdjust(crossPeriodSaleInvoices = []) {
+  const byInv = new Map()
+  for (const item of crossPeriodSaleInvoices) {
+    const id = Number(item.invoiceId)
+    const cur = byInv.get(id) || { invoiceId: id, invoiceNo: item.invoiceNo, voucherDate: item.voucherDate, taxAmount: 0 }
+    cur.taxAmount = round2(cur.taxAmount + Number(item.taxAmount || 0))
+    byInv.set(id, cur)
+  }
+  const specs = []
+  for (const inv of byInv.values()) {
+    if (inv.taxAmount === 0) continue
+    const absTax = Math.abs(inv.taxAmount)
+    specs.push({
+      sourceType: SOURCE_TYPES.INVOICE_TAX_ADJUST,
+      sourceId: inv.invoiceId,
+      sourceNo: inv.invoiceNo,
+      voucherDate: inv.voucherDate,
+      summary: `跨期销项发票税额调整 ${inv.invoiceNo || ''}`.trim(),
+      legs: inv.taxAmount > 0
+        ? [
+          { code: '6001', direction: DIR.DEBIT, amount: absTax, summary: '跨期开票价税分离调整' },
+          { code: '222102', direction: DIR.CREDIT, amount: absTax, summary: '销项税额' },
+        ]
+        : [
+          { code: '222102', direction: DIR.DEBIT, amount: absTax, summary: '红字销项税额冲减' },
+          { code: '6001', direction: DIR.CREDIT, amount: absTax, summary: '红字发票价税调整' },
+        ],
+    })
+  }
+  return specs
+}
+
+/** 结账只读校验销售投影完整性（Option A：仅经营主账套 company_id=1 拥有单租户进销存来源）。 */
 async function assertSalePeriodCurrent(conn, period, companyId = 1) {
-  await lockAccountingCompany(conn, companyId)
-  const { taxBySO } = await loadTaxMaps(conn, companyId)
+  const cid = Number(companyId) || 1
+  if (cid !== OPERATING_FUND_COMPANY_ID) return
+  await lockAccountingCompany(conn, cid)
+  const [closedRows] = await conn.query('SELECT period FROM acct_periods WHERE company_id=? AND status=2 FOR UPDATE', [cid])
+  const { taxBySO } = await loadTaxMaps(conn, cid, new Set(closedRows.map(r => r.period)))
   const facts = await loadSaleShipmentFacts(conn)
   await reconcileSalePeriods(conn, projectSaleShipments(facts, taxBySO), {
-    companyId, requireCurrentPeriod: period, orderIds: new Set(facts.orders.map(o => Number(o.soId))),
+    companyId: cid, requireCurrentPeriod: period, orderIds: new Set(facts.orders.map(o => Number(o.soId))),
   })
 }
 
 /** 结账只读校验当期有源采购退货凭证完整性：未生成或金额/日期已陈旧则拒绝结账。 */
 async function assertPurchaseReturnPeriodCurrent(conn, period, companyId = 1) {
   const cid = Number(companyId) || 1
+  if (cid !== OPERATING_FUND_COMPANY_ID) return
   const { taxByPO } = await loadTaxMaps(conn, cid)
   const specs = (await buildPurchaseReturn(conn, taxByPO)).filter(spec => periodOf(toDateStr(spec.voucherDate)) === period)
   if (!specs.length) return
@@ -660,7 +914,10 @@ async function assertPurchaseReturnPeriodCurrent(conn, period, companyId = 1) {
 /** 结账只读校验当期有源销售退货凭证完整性：未生成或金额/日期已陈旧则拒绝结账。 */
 async function assertSaleReturnPeriodCurrent(conn, period, companyId = 1) {
   const cid = Number(companyId) || 1
-  const specs = (await buildSaleReturn(conn)).filter(spec => periodOf(toDateStr(spec.voucherDate)) === period)
+  if (cid !== OPERATING_FUND_COMPANY_ID) return
+  const [closedRows] = await conn.query('SELECT period FROM acct_periods WHERE company_id=? AND status=2 FOR UPDATE', [cid])
+  const { taxBySO } = await loadTaxMaps(conn, cid, new Set(closedRows.map(r => r.period)))
+  const specs = (await buildSaleReturn(conn, taxBySO)).filter(spec => periodOf(toDateStr(spec.voucherDate)) === period)
   if (!specs.length) return
   const sourceIds = specs.map(s => Number(s.sourceId))
   const [booked] = await conn.query(
@@ -699,6 +956,7 @@ async function assertSaleReturnPeriodCurrent(conn, period, companyId = 1) {
 /** 结账只读校验当期库存报废凭证完整性：未生成或金额/日期已陈旧则拒绝结账。 */
 async function assertInventoryDisposalPeriodCurrent(conn, period, companyId = 1) {
   const cid = Number(companyId) || 1
+  if (cid !== OPERATING_FUND_COMPANY_ID) return
   const specs = (await buildInventoryDisposal(conn)).filter(spec => periodOf(toDateStr(spec.voucherDate)) === period)
   if (!specs.length) return
   const sourceIds = specs.map(s => Number(s.sourceId))
@@ -734,28 +992,56 @@ async function assertInventoryDisposalPeriodCurrent(conn, period, companyId = 1)
   }
 }
 
-/**
- * 事件：非单据应付（承运商运费结算 / 手工录入应付）。source_id = payment_records.id。
- *
- * 借方科目取自记录上的 debit_account_code：
- *   · 运费结算在物流对账时写入 6601 销售费用（业务方 2026-09-26 确认口径）；
- *   · 手工应付由财务录入时逐笔选择（录入侧已校验为启用的明细科目）。
- * 贷方恒为 2202 应付账款〔往来单位〕。金额取毛额，运费暂无税额拆分。
- *
- * 本列为 NULL 的记录（任务 3b 上线前的历史数据）**一律跳过：不猜科目、不产凭证**。
- * 「不知道记哪个科目」不能用默认值抹平——猜错会把漏账变成假账，比缺账更难发现。
- * 它们由勾稽的「未入账应付」按待处理差异报出，人工确认后走补录通道（任务 7）。
- */
+/** 结账只读校验当期盘点盈亏凭证完整性：未生成或金额/日期已陈旧则拒绝结账。 */
+async function assertStockCheckPeriodCurrent(conn, period, companyId = 1) {
+  const cid = Number(companyId) || 1
+  if (cid !== OPERATING_FUND_COMPANY_ID) return
+  const specs = (await buildStockCheck(conn)).filter(spec => periodOf(toDateStr(spec.voucherDate)) === period)
+  if (!specs.length) return
+  const sourceIds = specs.map(s => Number(s.sourceId))
+  const [booked] = await conn.query(
+    `SELECT id, source_id, period, status, source_hash
+       FROM acct_vouchers
+      WHERE company_id = ? AND source_type = ? AND source_id IN (?) AND source_period = ''
+      FOR UPDATE`,
+    [cid, SOURCE_TYPES.STOCK_CHECK, sourceIds],
+  )
+  const bySourceId = new Map(booked.map(v => [Number(v.source_id), v]))
+  for (const spec of specs) {
+    const voucher = bySourceId.get(Number(spec.sourceId))
+    const normalizedLegs = spec.legs.map(l => ({ ...l, amount: round2(l.amount) })).filter(l => l.amount > 0)
+    const expectedHash = hashSpec(toDateStr(spec.voucherDate), normalizedLegs)
+    if (!voucher) {
+      throw new AppError(
+        `期间 ${period} 的盘点单 ${spec.sourceNo || `#${spec.sourceId}`} 尚未生成会计凭证，请先生成本期业务凭证再结账`,
+        409,
+        'ACCT_BUSINESS_VOUCHER_REQUIRED',
+        { period, sourceType: SOURCE_TYPES.STOCK_CHECK, sourceId: Number(spec.sourceId), reason: '盘点盈亏凭证未生成' },
+      )
+    }
+    if (Number(voucher.status) === 3) continue
+    if (voucher.period !== period || ![1, 2].includes(Number(voucher.status)) || voucher.source_hash !== expectedHash) {
+      throw new AppError(
+        `期间 ${period} 的盘点单 ${spec.sourceNo || `#${spec.sourceId}`} 凭证已陈旧或期间不符，请先重新生成本期业务凭证再结账`,
+        409,
+        'ACCT_BUSINESS_VOUCHER_REQUIRED',
+        { period, sourceType: SOURCE_TYPES.STOCK_CHECK, sourceId: Number(spec.sourceId), reason: '盘点盈亏凭证已陈旧或期间不符' },
+      )
+    }
+  }
+}
+
 async function buildUnbilledPayable(conn) {
   const [rows] = await conn.query(`
-    SELECT pr.id, pr.order_no, pr.party_name, pr.total_amount, pr.created_at AS vdate,
+    SELECT pr.id, pr.order_no, pr.party_name, pr.total_amount,
+           COALESCE(pr.business_date, pr.created_at) AS vdate,
            pr.debit_account_code,
            EXISTS (SELECT 1 FROM logistics_freight_settlements fs WHERE fs.payment_record_id = pr.id) AS is_freight
       FROM payment_records pr
      WHERE pr.type = 1 AND pr.order_id IS NULL AND pr.debit_account_code IS NOT NULL`)
   return rows.map(r => {
     const amount = round2(r.total_amount)
-    if (amount <= 0) return null // 0/负额应付不产凭证：借贷为 0 的凭证无意义，负额应由红字冲销表达
+    if (amount <= 0) return null
     const isFreight = Number(r.is_freight) === 1
     return {
       sourceType: isFreight ? SOURCE_TYPES.FREIGHT_SETTLE : SOURCE_TYPES.MANUAL_PAYABLE,
@@ -771,58 +1057,141 @@ async function buildUnbilledPayable(conn) {
   }).filter(Boolean)
 }
 
+/** 非单据手工应收（type=2, order_id IS NULL, credit_account_code IS NOT NULL）：借 1122 / 贷 对方科目 */
+async function buildUnbilledReceivable(conn) {
+  try {
+    const [rows] = await conn.query(`
+      SELECT pr.id, pr.order_no, pr.party_name, pr.total_amount,
+             COALESCE(pr.business_date, pr.created_at) AS vdate,
+             pr.credit_account_code
+        FROM payment_records pr
+       WHERE pr.type = 2 AND pr.order_id IS NULL AND pr.credit_account_code IS NOT NULL`)
+    return rows.map(r => {
+      const amount = round2(r.total_amount)
+      if (amount <= 0) return null
+      return {
+        sourceType: SOURCE_TYPES.MANUAL_RECEIVABLE,
+        sourceId: Number(r.id),
+        sourceNo: r.order_no || null,
+        voucherDate: r.vdate,
+        summary: `手工应收 ${r.party_name || ''}`.trim(),
+        legs: [
+          { code: '1122', direction: DIR.DEBIT, amount, auxType: 1, auxName: r.party_name || null, summary: '应收账款' },
+          { code: String(r.credit_account_code), direction: DIR.CREDIT, amount, summary: '对方科目' },
+        ],
+      }
+    }).filter(Boolean)
+  } catch (e) {
+    if (e && e.code === 'ER_BAD_FIELD_ERROR') return []
+    throw e
+  }
+}
+
+/** 应收/应付调整凭证（坏账核销 6701 / 折让抹零 6603 / 营业外收入 6301 等，来源 payment_adjustments） */
+async function buildPaymentAdjustments(conn) {
+  try {
+    const [rows] = await conn.query(`
+      SELECT id, adjust_no, party_type, party_id, party_name, adjust_type, amount, account_code,
+             business_date AS vdate, reason
+        FROM payment_adjustments
+       WHERE status = 1`)
+    const specs = []
+    for (const r of rows) {
+      const amount = round2(r.amount)
+      if (amount <= 0) continue
+      const isReceivable = Number(r.party_type) === 2
+      const acctCode = String(r.account_code || (r.adjust_type === 'bad_debt' ? '6701' : '6603'))
+      const legs = isReceivable
+        ? [
+          { code: acctCode, direction: DIR.DEBIT, amount, summary: r.reason || '应收调整/核销' },
+          { code: '1122', direction: DIR.CREDIT, amount, auxType: 1, auxId: r.party_id || null, auxName: r.party_name || null, summary: '冲减应收账款' },
+        ]
+        : [
+          { code: '2202', direction: DIR.DEBIT, amount, auxType: 1, auxId: r.party_id || null, auxName: r.party_name || null, summary: '冲减应付账款' },
+          { code: acctCode, direction: DIR.CREDIT, amount, summary: r.reason || '应付调整/核销' },
+        ]
+      specs.push({
+        sourceType: SOURCE_TYPES.PAYMENT_ADJUSTMENT,
+        sourceId: Number(r.id),
+        sourceNo: r.adjust_no,
+        voucherDate: r.vdate,
+        summary: `往来调整(${r.adjust_type}) ${r.party_name || ''}`.trim(),
+        legs,
+      })
+    }
+    return specs
+  } catch (e) {
+    if (e && e.code === 'ER_NO_SUCH_TABLE') return []
+    throw e
+  }
+}
+
 async function generateVouchers(conn, { period = null, createdBy = null, closedPeriods = null, companyId = 1 } = {}) {
   const cid = Number(companyId) || 1
   await lockAccountingCompany(conn, cid)
-  const accountMap = await loadAccountMap(conn, cid)
-  const allocSeq = await makeSeqAllocator(conn, cid)
-  const { taxByPO, taxBySO } = await loadTaxMaps(conn, cid)
-  const saleFacts = await loadSaleShipmentFacts(conn)
-  const saleSpecs = await reconcileSalePeriods(conn, projectSaleShipments(saleFacts, taxBySO), {
-    companyId: cid, closedPeriods: closedPeriods || new Set(), orderIds: new Set(saleFacts.orders.map(o => Number(o.soId))),
-  })
-  const basePurchaseSpecs = await buildPurchaseSettle(conn, taxByPO)
-  const crossPeriodMod = require('./voucher-purchase-periods')
-  const crossPeriodPurchase = await crossPeriodMod.buildCrossPeriodPurchaseSpecs(conn, taxByPO)
-  const purchaseSpecs = crossPeriodMod.applyCrossPeriodPurchaseSpecs
-    ? crossPeriodMod.applyCrossPeriodPurchaseSpecs(basePurchaseSpecs, crossPeriodPurchase, taxByPO)
-    : [...basePurchaseSpecs, ...(crossPeriodPurchase.extraSpecs || [])]
-  const specs = [
-    ...purchaseSpecs,
-    ...saleSpecs,
-    ...await buildFundVouchers(conn, cid),
-    ...(await require('./voucher-supplier-refunds').loadSources(conn,{companyId:cid})).map(source=>source.spec),
-    ...await buildPurchaseReturn(conn, taxByPO),
-    ...await buildSaleReturn(conn),
-    ...await buildStockCheck(conn),
-    ...await buildInventoryDisposal(conn),
-    ...await buildUnbilledPayable(conn),
-  ]
-  // 消失的采购来源也要进入重算（含跨期期间根）。根保留唯一业务锚点，后续修订 source_id 为空。
-  const purchaseRootKeys = new Set(
-    specs
-      .filter(s => s.sourceType === SOURCE_TYPES.PURCHASE_SETTLE)
-      .map(s => `${Number(s.sourceId)}:${String(s.sourcePeriod || '')}`),
-  )
-  const [roots] = await conn.query(
-    'SELECT source_id,source_period,source_no,voucher_date FROM acct_vouchers WHERE company_id=? AND source_type=? AND source_id IS NOT NULL',
-    [cid, SOURCE_TYPES.PURCHASE_SETTLE],
-  )
-  for (const root of roots) {
-    const sp = String(root.source_period || '')
-    if (!purchaseRootKeys.has(`${Number(root.source_id)}:${sp}`)) {
-      specs.push({
-        sourceType: SOURCE_TYPES.PURCHASE_SETTLE,
-        sourceId: root.source_id,
-        ...(sp ? { sourcePeriod: sp } : {}),
-        sourceNo: root.source_no,
-        voucherDate: root.voucher_date,
-        legs: [],
-      })
-    }
-  }
   const [closedRows] = await conn.query('SELECT period FROM acct_periods WHERE company_id=? AND status=2 FOR UPDATE', [cid])
   const allClosed = new Set([...(closedPeriods || []), ...closedRows.map(r => r.period)])
+  const accountMap = await loadAccountMap(conn, cid)
+  const allocSeq = await makeSeqAllocator(conn, cid)
+  const { taxByPO, taxBySO, crossPeriodSaleInvoices } = await loadTaxMaps(conn, cid, allClosed)
+
+  const isOperatingBook = cid === OPERATING_FUND_COMPANY_ID
+  let specs = [
+    ...await buildFundVouchers(conn, cid),
+    ...(await require('./voucher-supplier-refunds').loadSources(conn, { companyId: cid })).map(source => source.spec),
+    ...await buildInputVatCertify(conn, cid),
+    ...buildInvoiceTaxAdjust(crossPeriodSaleInvoices),
+  ]
+
+  // Option A 多主体隔离：单租户采购/销售/仓储/往来业务事实仅投影至经营主账套(company_id=1)，
+  // 子账套绝不克隆主账套进销存凭证，从源头杜绝集团合并报表重复计账。
+  if (isOperatingBook) {
+    const saleFacts = await loadSaleShipmentFacts(conn)
+    const saleSpecs = await reconcileSalePeriods(conn, projectSaleShipments(saleFacts, taxBySO), {
+      companyId: cid, closedPeriods: allClosed, orderIds: new Set(saleFacts.orders.map(o => Number(o.soId))),
+    })
+    const basePurchaseSpecs = await buildPurchaseSettle(conn, taxByPO)
+    const crossPeriodMod = require('./voucher-purchase-periods')
+    const crossPeriodPurchase = await crossPeriodMod.buildCrossPeriodPurchaseSpecs(conn, taxByPO)
+    const purchaseSpecs = crossPeriodMod.applyCrossPeriodPurchaseSpecs
+      ? crossPeriodMod.applyCrossPeriodPurchaseSpecs(basePurchaseSpecs, crossPeriodPurchase, taxByPO)
+      : [...basePurchaseSpecs, ...(crossPeriodPurchase.extraSpecs || [])]
+    specs = [
+      ...purchaseSpecs,
+      ...saleSpecs,
+      ...specs,
+      ...await buildPurchaseReturn(conn, taxByPO),
+      ...await buildSaleReturn(conn, taxBySO),
+      ...await buildStockCheck(conn),
+      ...await buildInventoryDisposal(conn),
+      ...await buildUnbilledPayable(conn),
+      ...await buildUnbilledReceivable(conn),
+      ...await buildPaymentAdjustments(conn),
+    ]
+    // 消失的采购来源也要进入重算（含跨期期间根）。根保留唯一业务锚点，后续修订 source_id 为空。
+    const purchaseRootKeys = new Set(
+      specs
+        .filter(s => s.sourceType === SOURCE_TYPES.PURCHASE_SETTLE)
+        .map(s => `${Number(s.sourceId)}:${String(s.sourcePeriod || '')}`),
+    )
+    const [roots] = await conn.query(
+      'SELECT source_id,source_period,source_no,voucher_date FROM acct_vouchers WHERE company_id=? AND source_type=? AND source_id IS NOT NULL',
+      [cid, SOURCE_TYPES.PURCHASE_SETTLE],
+    )
+    for (const root of roots) {
+      const sp = String(root.source_period || '')
+      if (!purchaseRootKeys.has(`${Number(root.source_id)}:${sp}`)) {
+        specs.push({
+          sourceType: SOURCE_TYPES.PURCHASE_SETTLE,
+          sourceId: root.source_id,
+          ...(sp ? { sourcePeriod: sp } : {}),
+          sourceNo: root.source_no,
+          voucherDate: root.voucher_date,
+          legs: [],
+        })
+      }
+    }
+  }
   const stats = { created: 0, updated: 0, unchanged: 0, reversed: 0, empty: 0, skippedClosed: 0, skippedNoDate: 0, total: 0 }
   for (const spec of specs) {
     let dateStr
@@ -882,6 +1251,7 @@ module.exports = {
   assertPurchaseReturnPeriodCurrent,
   assertSaleReturnPeriodCurrent,
   assertInventoryDisposalPeriodCurrent,
+  assertStockCheckPeriodCurrent,
   // 导出内部件供测试、对账与期末结转复用
   loadAccountMap,
   assertBalanced,
@@ -903,7 +1273,11 @@ module.exports = {
   applyCrossPeriodPurchaseSpecs: (baseSpecs, crossPeriod, taxByPO) => require('./voucher-purchase-periods').applyCrossPeriodPurchaseSpecs(baseSpecs, crossPeriod, taxByPO),
   // 期末完整性核对复用原资金/税额投影，只读，不另建金额口径。
   buildFundVouchers,
+  buildInputVatCertify,
+  buildInvoiceTaxAdjust,
   loadTaxMaps,
-  // [任务3b] 非单据应付（运费/手工）凭证来源，导出供勾稽回归直接断言
+  // [任务3b] 非单据应付/应收与往来调整凭证来源
   buildUnbilledPayable,
+  buildUnbilledReceivable,
+  buildPaymentAdjustments,
 }

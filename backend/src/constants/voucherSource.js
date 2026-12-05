@@ -24,9 +24,18 @@ const SOURCE_TYPES = {
   INVENTORY_DISPOSAL: 'inventory_disposal', // 库存报废核销（source_id = inventory_disposal_orders.id）
   // 非单据应付（2026-09-26 一致性审查 · 任务 3b）：type=1 且 order_id IS NULL，
   // source_id = payment_records.id（结算单/手工账款都是一对一，故用账款 id 而非单据 id）
-  FREIGHT_SETTLE:  'freight_settle',  // 承运商运费结算应付 → 借 6601 销售费用
-  MANUAL_PAYABLE:  'manual_payable',  // 手工录入应付 → 借方由财务逐笔选择
-  PERIOD_CLOSE:    'period_close',    // 期末损益结转（source_id = 期间 YYYYMM 数字）
+  FREIGHT_SETTLE:    'freight_settle',    // 承运商运费结算应付 → 借 6601 销售费用
+  MANUAL_PAYABLE:    'manual_payable',    // 手工录入应付 → 借方由财务逐笔选择
+  MANUAL_RECEIVABLE: 'manual_receivable', // 手工录入应收 → 贷方由财务逐笔选择
+  // 税务/出纳/往来闭环扩展来源（迁移 319）
+  INPUT_VAT_CERTIFY:      'input_vat_certify',      // 进项专票认证结转：借 222101 / 贷 222104
+  INVOICE_TAX_ADJUST:     'invoice_tax_adjust',     // 跨月开票/红冲当期销项税调整
+  FUND_TRANSFER:          'fund_transfer',          // 资金账户内部互转
+  FUND_OTHER:             'fund_other',             // 其他收支/银行手续费/利息/税费社保缴纳
+  PAYMENT_ADJUSTMENT:     'payment_adjustment',     // 账款调整单（坏账核销/商业折让/抹零/尾差清零）
+  VAT_TRANSFER:           'vat_transfer',           // 月末转出未交增值税（222101/222102 → 222103）
+  PENDING_PROPERTY_CLOSE: 'pending_property_close', // 待处理财产损溢 1901 审批转损益
+  PERIOD_CLOSE:      'period_close',      // 期末损益结转（source_id = 期间 YYYYMM 数字）
   PERIOD_CLOSE_Y:  'period_close_year', // 年末本年利润转利润分配（source_id = 年份 YYYY 数字）
   MANUAL:          'manual',          // 手工凭证
   // 固定资产（文档10 完整会计准则）

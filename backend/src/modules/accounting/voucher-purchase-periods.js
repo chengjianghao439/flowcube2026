@@ -73,11 +73,20 @@ async function buildCrossPeriodPurchaseSpecs(conn, taxByPO = new Map()) {
   const extraSpecs = []
 
   const calcPeriodTax = (po, deltaGross, totalTax, taxConsumed) => {
-    // 含税采购单按每期实收毛额精确拆税（不含税入 1405，税额入 222101），避免未开票或跨月首期结账后串期污染 1405
+    // 含税采购单按每期实收毛额精确拆税（不含税入 1405，未认证税额入 222104 待认证进项税额）；
+    // 未标记含税的历史单据沿用已认证进项发票税额直接入 222101。
     if (po.taxIncluded && po.taxRate > 0) {
-      return Math.min(deltaGross, round2(deltaGross - deltaGross / (1 + po.taxRate)))
+      return {
+        tax: Math.min(deltaGross, round2(deltaGross - deltaGross / (1 + po.taxRate))),
+        taxCode: '222104',
+        taxSummary: '待认证进项税额',
+      }
     }
-    return Math.min(round2(totalTax - taxConsumed), deltaGross)
+    return {
+      tax: Math.min(round2(totalTax - taxConsumed), deltaGross),
+      taxCode: '222101',
+      taxSummary: '进项税额',
+    }
   }
 
   for (const po of byPo.values()) {
@@ -109,16 +118,16 @@ async function buildCrossPeriodPurchaseSpecs(conn, taxByPO = new Map()) {
         const nextCents = purchaseCash.cashTarget(basis.snapshot, vector)
         const deltaGross = cash.cashNumber(nextCents > prevCents ? nextCents - prevCents : 0n)
         prevCents = nextCents
-        const periodTax = calcPeriodTax(po, deltaGross, totalTax, taxConsumed)
+        const { tax: periodTax, taxCode, taxSummary } = calcPeriodTax(po, deltaGross, totalTax, taxConsumed)
         taxConsumed = round2(taxConsumed + periodTax)
         if (period === po.basePeriod) {
           baseOverrides.set(po.poId, deltaGross)
-          baseTaxOverrides.set(po.poId, periodTax)
+          baseTaxOverrides.set(po.poId, { tax: periodTax, taxCode, taxSummary })
         } else if (deltaGross > 0) {
           const latestDate = periodLines.map(l => l.settledYmd).sort().pop()
           const noTax = round2(deltaGross - periodTax)
           const legs = [{ code: '1405', direction: DIR.DEBIT, amount: noTax, summary: '采购分批入库' }]
-          if (periodTax > 0) legs.push({ code: '222101', direction: DIR.DEBIT, amount: periodTax, summary: '进项税额' })
+          if (periodTax > 0) legs.push({ code: taxCode, direction: DIR.DEBIT, amount: periodTax, summary: taxSummary })
           legs.push({
             code: '2202', direction: DIR.CREDIT, amount: deltaGross,
             auxType: 1, auxId: po.supplierId, auxName: po.supplierName, summary: '应付账款',
@@ -141,16 +150,16 @@ async function buildCrossPeriodPurchaseSpecs(conn, taxByPO = new Map()) {
           ? po.lines.filter(l => l.period <= po.basePeriod)
           : po.lines.filter(l => l.period === period)
         const deltaGross = round2(periodLines.reduce((s, l) => s + Number(l.qty) * l.unitPrice, 0))
-        const periodTax = calcPeriodTax(po, deltaGross, totalTax, taxConsumed)
+        const { tax: periodTax, taxCode, taxSummary } = calcPeriodTax(po, deltaGross, totalTax, taxConsumed)
         taxConsumed = round2(taxConsumed + periodTax)
         if (period === po.basePeriod) {
           baseOverrides.set(po.poId, deltaGross)
-          baseTaxOverrides.set(po.poId, periodTax)
+          baseTaxOverrides.set(po.poId, { tax: periodTax, taxCode, taxSummary })
         } else if (deltaGross > 0) {
           const latestDate = periodLines.map(l => l.settledYmd).sort().pop()
           const noTax = round2(deltaGross - periodTax)
           const legs = [{ code: '1405', direction: DIR.DEBIT, amount: noTax, summary: '采购分批入库' }]
-          if (periodTax > 0) legs.push({ code: '222101', direction: DIR.DEBIT, amount: periodTax, summary: '进项税额' })
+          if (periodTax > 0) legs.push({ code: taxCode, direction: DIR.DEBIT, amount: periodTax, summary: taxSummary })
           legs.push({
             code: '2202', direction: DIR.CREDIT, amount: deltaGross,
             auxType: 1, auxId: po.supplierId, auxName: po.supplierName, summary: '应付账款',
@@ -182,15 +191,17 @@ function applyCrossPeriodPurchaseSpecs(basePurchaseSpecs = [], crossPeriod = nul
     const poId = Number(spec.sourceId)
     if (!splitPoIds.has(poId)) return spec
     const baseGross = baseOverrides.get(poId) ?? 0
-    const tax = baseTaxOverrides.has(poId)
-      ? Math.min(round2(baseTaxOverrides.get(poId) || 0), baseGross)
-      : Math.min(round2(taxByPO.get(poId) || 0), baseGross)
+    const rawTaxOverride = baseTaxOverrides.get(poId)
+    const taxObj = rawTaxOverride && typeof rawTaxOverride === 'object'
+      ? rawTaxOverride
+      : { tax: rawTaxOverride ?? (taxByPO.get(poId) || 0), taxCode: '222101', taxSummary: '进项税额' }
+    const tax = Math.min(round2(taxObj.tax || 0), baseGross)
     const noTax = round2(baseGross - tax)
     const apLeg = spec.legs.find(l => l.code === '2202')
     const legs = baseGross > 0
       ? [
         { code: '1405', direction: DIR.DEBIT, amount: noTax, summary: '采购入库' },
-        ...(tax > 0 ? [{ code: '222101', direction: DIR.DEBIT, amount: tax, summary: '进项税额' }] : []),
+        ...(tax > 0 ? [{ code: taxObj.taxCode, direction: DIR.DEBIT, amount: tax, summary: taxObj.taxSummary }] : []),
         { code: '2202', direction: DIR.CREDIT, amount: baseGross, auxType: 1, auxId: apLeg?.auxId ?? null, auxName: apLeg?.auxName ?? null, summary: '应付账款' },
       ]
       : []

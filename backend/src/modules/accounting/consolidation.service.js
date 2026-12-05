@@ -67,14 +67,15 @@ async function getFundOwnershipReview(companies, end, start = null) {
   }))
 }
 
-/** 单账套资产负债表（按 company_id），供合并加总 */
+/** 单账套资产负债表（按 company_id），供合并加总（含期初余额） */
 async function balanceSheetForCompany(companyId, period) {
   const { end } = periodRange(period)
   const [rows] = await pool.query(
     `SELECT a.id, a.code, a.name, a.category, a.balance_dir,
-       COALESCE(SUM(CASE WHEN v.voucher_date <= ? AND ${fundBelongsToCompany} AND e.direction=1 THEN e.amount END),0) d,
-       COALESCE(SUM(CASE WHEN v.voucher_date <= ? AND ${fundBelongsToCompany} AND e.direction=2 THEN e.amount END),0) c
+       COALESCE(MAX(ob.opening_debit), 0) + COALESCE(SUM(CASE WHEN v.voucher_date <= ? AND ${fundBelongsToCompany} AND e.direction=1 THEN e.amount END),0) d,
+       COALESCE(MAX(ob.opening_credit), 0) + COALESCE(SUM(CASE WHEN v.voucher_date <= ? AND ${fundBelongsToCompany} AND e.direction=2 THEN e.amount END),0) c
      FROM acct_accounts a
+     LEFT JOIN acct_opening_balances ob ON ob.account_id=a.id AND ob.company_id=a.company_id
      LEFT JOIN acct_voucher_entries e ON e.account_id=a.id
      LEFT JOIN acct_vouchers v ON v.id=e.voucher_id AND v.company_id=?
      ${fundOwnershipJoins}
@@ -88,7 +89,55 @@ async function balanceSheetForCompany(companyId, period) {
   }))
 }
 
-/** 合并资产负债表：Σ子账套科目余额，内部往来抵消后返回 */
+/** 内部往来抵消分录 CRUD（acct_consolidation_eliminations） */
+async function listEliminations({ groupId, period }) {
+  const gid = Number(groupId) || 1
+  const conds = ['group_company_id = ?']
+  const params = [gid]
+  if (period) { conds.push('period = ?'); params.push(String(period)) }
+  const [rows] = await pool.query(
+    `SELECT * FROM acct_consolidation_eliminations WHERE ${conds.join(' AND ')} ORDER BY period DESC, id DESC`,
+    params,
+  )
+  return rows.map(r => ({
+    id: Number(r.id),
+    groupCompanyId: Number(r.group_company_id),
+    period: r.period,
+    debitAccountCode: r.debit_account_code,
+    creditAccountCode: r.credit_account_code,
+    amount: Number(r.amount),
+    summary: r.summary || '',
+    createdAt: r.created_at,
+  }))
+}
+
+async function createElimination({ groupCompanyId, period, debitAccountCode, creditAccountCode, amount, summary }, userId = null) {
+  const gid = Number(groupCompanyId) || 1
+  if (!/^\d{6}$/.test(String(period || ''))) throw new AppError('期间格式应为 YYYYMM', 400)
+  periodRange(period)
+  const amt = round2(amount)
+  if (!(amt > 0)) throw new AppError('抵消金额必须大于 0', 400)
+  const dCode = String(debitAccountCode || '').trim()
+  const cCode = String(creditAccountCode || '').trim()
+  if (!dCode || !cCode) throw new AppError('借方科目和贷方科目均不能为空', 400)
+  const [r] = await pool.query(
+    `INSERT INTO acct_consolidation_eliminations (group_company_id, period, debit_account_code, credit_account_code, amount, summary, created_by)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    [gid, String(period), dCode, cCode, amt, summary || null, userId || null],
+  )
+  return { id: r.insertId, groupCompanyId: gid, period: String(period), debitAccountCode: dCode, creditAccountCode: cCode, amount: amt, summary: summary || '' }
+}
+
+async function removeElimination(id, groupId = null) {
+  const params = [Number(id)]
+  let sql = 'DELETE FROM acct_consolidation_eliminations WHERE id = ?'
+  if (groupId != null) { sql += ' AND group_company_id = ?'; params.push(Number(groupId)) }
+  const [r] = await pool.query(sql, params)
+  if (!r.affectedRows) throw new AppError('抵消分录不存在', 404)
+  return { id: Number(id) }
+}
+
+/** 合并资产负债表：Σ子账套科目余额，叠加内部抵消分录后返回 */
 async function getConsolidatedBalanceSheet({ groupId, period }) {
   const companies = await getGroupCompanies(groupId)
   if (!companies.length) throw new AppError('集团账套不存在或无子账套', 404)
@@ -101,6 +150,29 @@ async function getConsolidatedBalanceSheet({ groupId, period }) {
       const cur = byCode.get(r.code) || { code: r.code, name: r.name, category: r.category, balanceDir: r.balanceDir, d: 0, c: 0 }
       cur.d = round2(cur.d + r.d); cur.c = round2(cur.c + r.c)
       byCode.set(r.code, cur)
+    }
+  }
+
+  // 仅当集团包含多个主体时加载截至本期的内部抵消分录（单主体天然无内部抵消，亦保持单测零额外查询）
+  let eliminations = []
+  if (companies.length > 1) {
+    try {
+      const [elimRows] = await pool.query(
+        'SELECT * FROM acct_consolidation_eliminations WHERE group_company_id = ? AND period <= ? ORDER BY period ASC, id ASC',
+        [Number(groupId), String(period)],
+      )
+      eliminations = elimRows.map(e => ({
+        id: Number(e.id), period: e.period, debitAccountCode: e.debit_account_code,
+        creditAccountCode: e.credit_account_code, amount: Number(e.amount), summary: e.summary || '',
+      }))
+      for (const e of eliminations) {
+        const dRow = byCode.get(e.debitAccountCode)
+        if (dRow) dRow.d = round2(dRow.d + e.amount)
+        const cRow = byCode.get(e.creditAccountCode)
+        if (cRow) cRow.c = round2(cRow.c + e.amount)
+      }
+    } catch (err) {
+      if (!err || err.code !== 'ER_NO_SUCH_TABLE') throw err
     }
   }
 
@@ -127,13 +199,14 @@ async function getConsolidatedBalanceSheet({ groupId, period }) {
     period, asOf: end, groupId: Number(groupId),
     fundOwnershipReview: await getFundOwnershipReview(companies, end),
     companies: companies.map(c => ({ id: Number(c.id), code: c.code, name: c.name })),
+    eliminations,
     assets, liabilities, equity,
     assetTotal, liabTotal, equityTotal, liabEquityTotal,
     balanced: assetTotal === liabEquityTotal,
   }
 }
 
-/** 合并利润表：与普通利润表一致，汇总各账套结转前的损益发生额。 */
+/** 合并利润表：与普通利润表一致，汇总各账套结转前的损益发生额，并叠加当期内部抵消分录。 */
 async function getConsolidatedIncomeStatement({ groupId, period }) {
   const companies = await getGroupCompanies(groupId)
   if (!companies.length) throw new AppError('集团账套不存在或无子账套', 404)
@@ -155,9 +228,31 @@ async function getConsolidatedIncomeStatement({ groupId, period }) {
      ORDER BY a.code ASC`,
     [start, end, start, end, SOURCE_TYPES.PERIOD_CLOSE, SOURCE_TYPES.PERIOD_CLOSE_Y, ...companies.map(c => c.id), ...companies.map(c => c.id)],
   )
+  const byCode = new Map(rows.map(r => [r.code, { code: r.code, name: r.name, category: Number(r.category), d: Number(r.d), c: Number(r.c) }]))
+  let eliminations = []
+  if (companies.length > 1) {
+    try {
+      const [elimRows] = await pool.query(
+        'SELECT * FROM acct_consolidation_eliminations WHERE group_company_id = ? AND period = ? ORDER BY id ASC',
+        [Number(groupId), String(period)],
+      )
+      eliminations = elimRows.map(e => ({
+        id: Number(e.id), period: e.period, debitAccountCode: e.debit_account_code,
+        creditAccountCode: e.credit_account_code, amount: Number(e.amount), summary: e.summary || '',
+      }))
+      for (const e of eliminations) {
+        const dRow = byCode.get(e.debitAccountCode)
+        if (dRow) dRow.d = round2(dRow.d + e.amount)
+        const cRow = byCode.get(e.creditAccountCode)
+        if (cRow) cRow.c = round2(cRow.c + e.amount)
+      }
+    } catch (err) {
+      if (!err || err.code !== 'ER_NO_SUCH_TABLE') throw err
+    }
+  }
   const revenue = [], expenses = []
   let revenueTotal = 0, expenseTotal = 0
-  for (const r of rows) {
+  for (const r of byCode.values()) {
     const net = round2(r.category === 5 ? (Number(r.c) - Number(r.d)) : (Number(r.d) - Number(r.c)))
     if (net === 0) continue
     if (r.category === 5) { revenue.push({ code: r.code, name: r.name, amount: net }); revenueTotal += net }
@@ -168,9 +263,16 @@ async function getConsolidatedIncomeStatement({ groupId, period }) {
     period, groupId: Number(groupId),
     fundOwnershipReview: await getFundOwnershipReview(companies, end, start),
     companies: companies.map(c => ({ id: Number(c.id), code: c.code, name: c.name })),
+    eliminations,
     revenue, expenses, revenueTotal: round2(revenueTotal), expenseTotal: round2(expenseTotal),
     netProfit,
   }
 }
 
-module.exports = { getConsolidatedBalanceSheet, getConsolidatedIncomeStatement }
+module.exports = {
+  getConsolidatedBalanceSheet,
+  getConsolidatedIncomeStatement,
+  listEliminations,
+  createElimination,
+  removeElimination,
+}
