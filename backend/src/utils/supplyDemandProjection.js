@@ -113,8 +113,14 @@ async function countLowStockWithInTransit(conn, scopeWarehouseIds = null) {
          WHERE t.deleted_at IS NULL AND t.status = 3 AND c.deleted_at IS NULL AND c.status = 4
          GROUP BY c.product_id, t.to_warehouse_id
        ) tr_it ON tr_it.product_id = s.product_id AND tr_it.warehouse_id = s.warehouse_id
+       LEFT JOIN (
+         SELECT c.product_id, c.warehouse_id, SUM(c.remaining_qty) AS ret_pending
+         FROM inventory_containers c
+         WHERE c.deleted_at IS NULL AND c.status = 4 AND c.source_ref_type = 'sale_return' AND c.transfer_order_id IS NULL
+         GROUP BY c.product_id, c.warehouse_id
+       ) ret_it ON ret_it.product_id = s.product_id AND ret_it.warehouse_id = s.warehouse_id
        WHERE COALESCE(sp_wh.reorder_point, sp_def.reorder_point, 0) > 0
-         AND (s.quantity + COALESCE(po_it.po_in_transit, 0) + COALESCE(tr_it.tr_in_transit, 0) - s.reserved)
+         AND (s.quantity + COALESCE(po_it.po_in_transit, 0) + COALESCE(tr_it.tr_in_transit, 0) + COALESCE(ret_it.ret_pending, 0) - s.reserved)
              < COALESCE(sp_wh.reorder_point, sp_def.reorder_point, 0)${stSc.sql}
      ) t`,
     stSc.params,

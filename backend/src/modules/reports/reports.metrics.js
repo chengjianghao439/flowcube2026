@@ -30,8 +30,8 @@ async function purchaseStats(params) {
   const { byMonth, bySupplier, byProduct } = await fetchPurchaseStatsRows(params)
   return {
     byMonth: byMonth.map(r => ({ month: r.month, orderCount: +r.order_count, totalAmount: +r.total_amount, receivedAmount: +r.received_amount })),
-    bySupplier: bySupplier.map(r => ({ supplierName: r.supplier_name, orderCount: +r.order_count, totalAmount: +r.total_amount, receivedAmount: +r.received_amount })),
-    byProduct: byProduct.map(r => ({ productCode: r.product_code, productName: r.product_name, articleNumber: r.article_number || null, spec: r.spec || null, color: r.color || null, totalQty: +r.total_qty, totalAmount: +r.total_amount })),
+    bySupplier: bySupplier.map(r => ({ supplierId: r.supplier_id != null ? Number(r.supplier_id) : undefined, supplierName: r.supplier_name, orderCount: +r.order_count, totalAmount: +r.total_amount, receivedAmount: +r.received_amount })),
+    byProduct: byProduct.map(r => ({ productId: r.product_id != null ? Number(r.product_id) : undefined, productCode: r.product_code, productName: r.product_name, articleNumber: r.article_number || null, spec: r.spec || null, color: r.color || null, totalQty: +r.total_qty, totalAmount: +r.total_amount })),
   }
 }
 

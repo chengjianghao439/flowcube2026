@@ -2,6 +2,8 @@ const { normalizePagination } = require('../../utils/pagination')
 const { pool } = require('../../config/db')
 const { getInventoryDisplayProjectionSql } = require('../inventory/inventoryProjection')
 const { scopeFilter } = require('../../utils/warehouseScope')
+const { saleDocumentScopeFilter } = require('../../utils/saleDocumentScope')
+const { effectiveCostSql } = require('../../utils/costBasis')
 const { beijingTodayYmd, beijingYmdAddDays } = require('../../utils/backendTime')
 
 async function getSummary(scopeWarehouseIds = null) {
@@ -21,7 +23,7 @@ async function getSummary(scopeWarehouseIds = null) {
       `SELECT
          COUNT(DISTINCT CASE WHEN ip.quantity > 0 THEN ip.product_id END) AS totalSkus,
          COALESCE(SUM(ip.quantity), 0) AS totalQty,
-         COALESCE(SUM(CASE WHEN p.id IS NOT NULL THEN ip.quantity * COALESCE(NULLIF(p.cost_price, 0), p.sale_price, 0) ELSE 0 END), 0) AS totalValue
+         COALESCE(SUM(CASE WHEN p.id IS NOT NULL THEN ip.quantity * (${effectiveCostSql('p')}) ELSE 0 END), 0) AS totalValue
        FROM ${inventoryDisplayProjectionSql} ip
        LEFT JOIN product_items p ON ip.product_id = p.id AND p.deleted_at IS NULL
        WHERE 1=1${wh.sql}`,
@@ -85,11 +87,11 @@ async function getTopStockByValue(limit = 10, scopeWarehouseIds = null) {
   const [rows] = await pool.query(
     `SELECT ip.product_id AS product_id, p.code, p.name, p.unit,
             SUM(ip.quantity) AS qty,
-            SUM(ip.quantity) * COALESCE(NULLIF(p.cost_price, 0), p.sale_price, 0) AS value
+            SUM(ip.quantity) * (${effectiveCostSql('p')}) AS value
      FROM ${inventoryDisplayProjectionSql} ip
      JOIN product_items p ON ip.product_id=p.id
      WHERE p.deleted_at IS NULL${sc.sql}
-     GROUP BY ip.product_id, p.code, p.name, p.unit, p.cost_price, p.sale_price
+     GROUP BY ip.product_id, p.code, p.name, p.unit, p.avg_cost, p.cost_price
      ORDER BY value DESC LIMIT ?`,
     [...sc.params, limit]
   )
@@ -101,7 +103,7 @@ async function getTopStockByValue(limit = 10, scopeWarehouseIds = null) {
  * 只统计仍有未收清明细的采购单（status IN 1,2 且非已取消/已完成），
  * 用 total_ordered_qty - total_received_qty 判断是否还有余量（同 purchase.service 口径）。
  */
-async function getIncomingPurchases(scopeWarehouseIds = null) {
+async function getIncomingPurchases(scopeWarehouseIds = null, { canSale = false } = {}) {
   const sc = scopeFilter(scopeWarehouseIds, 'po.warehouse_id')
   const [rows] = await pool.query(
     `SELECT po.id, po.order_no, po.supplier_name, DATE_FORMAT(po.expected_date, '%Y-%m-%d') AS expected_date,
@@ -128,14 +130,15 @@ async function getIncomingPurchases(scopeWarehouseIds = null) {
   )
   const poIds = rows.map(r => Number(r.id)).filter(Boolean)
   const waitingMap = new Map()
-  if (poIds.length) {
+  if (canSale && poIds.length) {
+    const soScope = saleDocumentScopeFilter(scopeWarehouseIds, 'so.id')
     const [wRows] = await pool.query(
       `SELECT b.purchase_order_id AS order_id, COUNT(DISTINCT b.sale_order_id) AS waiting_sale_count, COALESCE(SUM(b.qty), 0) AS waiting_sale_qty
          FROM sale_order_expected_bindings b
          JOIN sale_orders so ON so.id = b.sale_order_id AND so.deleted_at IS NULL AND so.status NOT IN (4, 5)
-        WHERE b.purchase_order_id IN (?) AND b.released_at IS NULL AND b.qty > 0
+        WHERE b.purchase_order_id IN (?) AND b.released_at IS NULL AND b.qty > 0${soScope.sql}
         GROUP BY b.purchase_order_id`,
-      [poIds],
+      [poIds, ...soScope.params],
     )
     for (const w of wRows) waitingMap.set(Number(w.order_id), { count: Number(w.waiting_sale_count || 0), qty: Number(w.waiting_sale_qty || 0) })
   }

@@ -373,7 +373,8 @@ async function voidReceipt(taskId, operator, scopeWarehouseIds = null) {
       for (const [pid, removedQty] of [...voidedActiveByProduct.entries()].sort((a, b) => a[0] - b[0])) {
         if (!(removedQty > 0)) continue
         const agg = costAgg.get(pid)
-        if (!agg || !(agg.qty > 0)) continue
+        // 0 元赠品上架时未压低 avg_cost，撤回同样跳过重算，避免拉高剩余库存均价
+        if (!agg || !(agg.qty > 0) || !(agg.val > 0)) continue
         const [[prod]] = await conn.query('SELECT avg_cost, cost_price FROM product_items WHERE id = ?', [pid])
         if (!prod) continue
         const [[qtyRow]] = await conn.query(

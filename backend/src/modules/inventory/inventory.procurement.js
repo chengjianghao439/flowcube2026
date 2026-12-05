@@ -57,7 +57,7 @@ async function getSupplyRows(options = {}, conn = pool) {
   for (let offset = 0; ; offset += 500) {
     const [rows] = await conn.query(`SELECT d.product_id,d.warehouse_id,p.code AS product_code,p.name AS product_name,p.unit,p.cost_price,p.article_number,p.spec,p.color,w.name AS warehouse_name,
       COALESCE(sold.total_sold,0) AS total_sold,COALESCE(sold.recent_sold,0) AS recent_sold,
-      COALESCE(demand.confirmed_demand,0) AS confirmed_demand,COALESCE(demand.draft_demand,0) AS draft_demand,demand.earliest_demand_date,
+      COALESCE(demand.firm_sale_demand,0) AS firm_sale_demand,COALESCE(demand.confirmed_demand,0) AS confirmed_demand,COALESCE(demand.draft_demand,0) AS draft_demand,demand.earliest_demand_date,
       COALESCE(sp.safety_stock,df.safety_stock,0) AS safety_stock,
       COALESCE(sp.reorder_point,df.reorder_point,0) AS reorder_point,
       COALESCE(sp.target_stock,df.target_stock,sp.reorder_point,df.reorder_point,0) AS target_stock,

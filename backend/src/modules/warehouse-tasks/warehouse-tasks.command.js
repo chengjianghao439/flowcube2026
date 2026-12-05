@@ -279,6 +279,13 @@ async function cancelTask(id, options, saleCancellation) {
         'SALE_ORDER_CANCEL_REQUIRED',
       )
     }
+    if (!options?.purchaseReturnId && taskRow.task_type === 'purchase_return') {
+      throw new AppError(
+        '采购退货出库任务请从采购退货单执行取消，系统会统一释放退货实物预占',
+        409,
+        'PURCHASE_RETURN_CANCEL_REQUIRED',
+      )
+    }
     const releaseOrderReservation = saleCancellation?.releaseOrderReservation
 
     // 解锁/清理前先查询所有被锁容器及其库位——用于判断分流路径，也用于归还指引

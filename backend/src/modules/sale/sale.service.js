@@ -2005,6 +2005,25 @@ async function releaseStock(id, operator, items = null, scopeWarehouseIds = null
     if (isPicking && (orderRow.commercial_model === 'kit-v1' || !Array.isArray(items) || !items.length)) {
       assertStatusAction('sale', 'release', orderRow.status)
     }
+    if (isPicking) {
+      const [pendingTasks] = await conn.query(
+        `SELECT id, task_no, cancel_requested_at, adjustment_requested_at
+           FROM warehouse_tasks
+          WHERE sale_order_id = ? AND deleted_at IS NULL AND status NOT IN (7, 8)
+            AND (cancel_requested_at IS NOT NULL OR adjustment_requested_at IS NOT NULL)
+          LIMIT 1 FOR SHARE`,
+        [id],
+      )
+      if (pendingTasks.length) {
+        const pt = pendingTasks[0]
+        throw new AppError(
+          pt.cancel_requested_at
+            ? `任务 ${pt.task_no} 正在等待逆向归还确认，暂不可释放预占`
+            : `任务 ${pt.task_no} 有改单正在等待仓库确认，暂不可释放预占`,
+          409,
+        )
+      }
+    }
     if (handlingLink) {
       const [linkedItems] = await conn.query('SELECT * FROM sale_order_items WHERE order_id=? ORDER BY id FOR SHARE', [id])
       handlingGuards.assertSaleItems(handlingLink, linkedItems, orderRow)
@@ -2043,8 +2062,8 @@ async function releaseStock(id, operator, items = null, scopeWarehouseIds = null
           const unDispatchedReserved = Math.max(0, round2(already - (Number(row.dispatched_qty) || 0)))
           const [[boundRow]] = await conn.query(
             `SELECT COALESCE(SUM(qty), 0) AS bound_qty FROM sale_order_expected_bindings
-              WHERE sale_order_id=? AND product_id=? AND warehouse_id=? AND released_at IS NULL FOR UPDATE`,
-            [id, row.product_id, whId],
+              WHERE sale_order_id=? AND sale_order_item_id=? AND product_id=? AND warehouse_id=? AND released_at IS NULL FOR UPDATE`,
+            [id, row.id, row.product_id, whId],
           )
           const activeBoundQty = round2(Number(boundRow?.bound_qty || 0))
           const maxReleasable = round2(Math.min(unDispatchedReserved, activeBoundQty))
@@ -2060,6 +2079,7 @@ async function releaseStock(id, operator, items = null, scopeWarehouseIds = null
         }
         await partialReleaseByProduct(conn, {
           refType: 'sale_order', refId: Number(orderRow.id),
+          saleOrderItemId: isPicking ? Number(row.id) : null,
           productId: row.product_id, warehouseId: whId, qty,
         })
         await conn.query(
@@ -2375,11 +2395,20 @@ async function rebindExpectedPurchase(id, {
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    const orderRow = await lockStatusRow(conn, { table: 'sale_orders', id, entityName: '销售单' })
+    const orderRow = await lockStatusRow(conn, {
+      table: 'sale_orders', id,
+      columns: 'id, order_no, status, warehouse_id, commercial_model',
+      entityName: '销售单',
+    })
+    // 复核主单及全部明细行发货仓范围（与 reserve/release/ship/cancel 一致，且须在幂等回放之前）
     assertInScope(scopeWarehouseIds, orderRow.warehouse_id, '销售单')
     assertInScope(scopeWarehouseIds, warehouseId, '销售单')
-    if (![SALE_STATUS.RESERVED, SALE_STATUS.PICKING, SALE_STATUS.PARTIAL_RESERVED].includes(Number(orderRow.status))) {
-      throw new AppError('当前销售单状态不支持改绑在途采购', 409, 'SALE_REBIND_STATUS_INVALID')
+    const [itemScopeRows] = await conn.query(
+      'SELECT warehouse_id FROM sale_order_items WHERE order_id = ? FOR SHARE',
+      [id],
+    )
+    for (const r of itemScopeRows) {
+      assertInScope(scopeWarehouseIds, r.warehouse_id ?? orderRow.warehouse_id, '销售单')
     }
     const requestState = await beginOperationRequest(conn, {
       requestKey,
@@ -2390,9 +2419,13 @@ async function rebindExpectedPurchase(id, {
       await conn.rollback()
       return requestState.responseData ?? null
     }
-    if (qty != null) {
-      await assertQtyPrecision(conn, [{ productId, qty, label: '改绑在途数量' }])
+    if (![SALE_STATUS.RESERVED, SALE_STATUS.PICKING, SALE_STATUS.PARTIAL_RESERVED].includes(Number(orderRow.status))) {
+      throw new AppError('当前销售单状态不支持改绑在途采购', 409, 'SALE_REBIND_STATUS_INVALID')
     }
+    if (orderRow.commercial_model === 'kit-v1') {
+      throw new AppError('套件单暂不支持手工改绑在途采购，请通过套件占库调整', 409, 'KIT_REBIND_NOT_SUPPORTED')
+    }
+    // 数量精度检查下沉至 rebindExpectedBindingWithinTx（锁 PO 之后），避免 product_items S-lock 先于 PO 锁导致 ABBA 死锁
     const result = await rebindExpectedBindingWithinTx(conn, {
       saleOrderId: Number(id),
       fromPurchaseOrderId,
@@ -2400,6 +2433,7 @@ async function rebindExpectedPurchase(id, {
       productId,
       warehouseId,
       qty,
+      scopeWarehouseIds,
     })
     await appendSaleEvent(
       conn, id, 'expected_rebound', '改绑在途采购',

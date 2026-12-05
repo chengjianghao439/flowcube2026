@@ -27,7 +27,7 @@ const toPeriod = ymd => ymd.replaceAll('-', '').slice(0, 6)
 async function buildCrossPeriodPurchaseSpecs(conn, taxByPO = new Map()) {
   const [rows] = await conn.query(`
     SELECT pr.order_id AS poId, pr.order_no, pr.created_at AS base_date,
-           po.supplier_id, po.supplier_name, po.cash_basis,
+           po.supplier_id, po.supplier_name, po.cash_basis, po.tax_included, po.tax_rate,
            it.id AS task_id, COALESCE(it.audited_at, it.updated_at) AS settled_at,
            iti.purchase_item_id AS item_id, iti.putaway_qty AS qty, poi.unit_price
       FROM payment_records pr
@@ -52,6 +52,8 @@ async function buildCrossPeriodPurchaseSpecs(conn, taxByPO = new Map()) {
         supplierName: r.supplier_name || null,
         basePeriod: toPeriod(toYmd(r.base_date)),
         cashBasis: r.cash_basis || null,
+        taxIncluded: Number(r.tax_included || 0) === 1,
+        taxRate: Number(r.tax_rate || 0),
         lines: [],
       })
     }
@@ -67,7 +69,16 @@ async function buildCrossPeriodPurchaseSpecs(conn, taxByPO = new Map()) {
 
   const splitPoIds = new Set()
   const baseOverrides = new Map()
+  const baseTaxOverrides = new Map()
   const extraSpecs = []
+
+  const calcPeriodTax = (po, deltaGross, totalTax, taxConsumed) => {
+    // 含税采购单按每期实收毛额精确拆税（不含税入 1405，税额入 222101），避免未开票或跨月首期结账后串期污染 1405
+    if (po.taxIncluded && po.taxRate > 0) {
+      return Math.min(deltaGross, round2(deltaGross - deltaGross / (1 + po.taxRate)))
+    }
+    return Math.min(round2(totalTax - taxConsumed), deltaGross)
+  }
 
   for (const po of byPo.values()) {
     const laterPeriods = [...new Set(po.lines.filter(l => l.period > po.basePeriod).map(l => l.period))].sort()
@@ -98,10 +109,11 @@ async function buildCrossPeriodPurchaseSpecs(conn, taxByPO = new Map()) {
         const nextCents = purchaseCash.cashTarget(basis.snapshot, vector)
         const deltaGross = cash.cashNumber(nextCents > prevCents ? nextCents - prevCents : 0n)
         prevCents = nextCents
-        const periodTax = Math.min(round2(totalTax - taxConsumed), deltaGross)
+        const periodTax = calcPeriodTax(po, deltaGross, totalTax, taxConsumed)
         taxConsumed = round2(taxConsumed + periodTax)
         if (period === po.basePeriod) {
           baseOverrides.set(po.poId, deltaGross)
+          baseTaxOverrides.set(po.poId, periodTax)
         } else if (deltaGross > 0) {
           const latestDate = periodLines.map(l => l.settledYmd).sort().pop()
           const noTax = round2(deltaGross - periodTax)
@@ -129,10 +141,11 @@ async function buildCrossPeriodPurchaseSpecs(conn, taxByPO = new Map()) {
           ? po.lines.filter(l => l.period <= po.basePeriod)
           : po.lines.filter(l => l.period === period)
         const deltaGross = round2(periodLines.reduce((s, l) => s + Number(l.qty) * l.unitPrice, 0))
-        const periodTax = Math.min(round2(totalTax - taxConsumed), deltaGross)
+        const periodTax = calcPeriodTax(po, deltaGross, totalTax, taxConsumed)
         taxConsumed = round2(taxConsumed + periodTax)
         if (period === po.basePeriod) {
           baseOverrides.set(po.poId, deltaGross)
+          baseTaxOverrides.set(po.poId, periodTax)
         } else if (deltaGross > 0) {
           const latestDate = periodLines.map(l => l.settledYmd).sort().pop()
           const noTax = round2(deltaGross - periodTax)
@@ -156,19 +169,22 @@ async function buildCrossPeriodPurchaseSpecs(conn, taxByPO = new Map()) {
     }
   }
 
-  return { splitPoIds, baseOverrides, extraSpecs }
+  return { splitPoIds, baseOverrides, baseTaxOverrides, extraSpecs }
 }
 
 function applyCrossPeriodPurchaseSpecs(basePurchaseSpecs = [], crossPeriod = null, taxByPO = new Map()) {
   if (!crossPeriod) return basePurchaseSpecs
   const splitPoIds = crossPeriod.splitPoIds || new Set()
   const baseOverrides = crossPeriod.baseOverrides || new Map()
+  const baseTaxOverrides = crossPeriod.baseTaxOverrides || new Map()
   const extraSpecs = Array.isArray(crossPeriod.extraSpecs) ? crossPeriod.extraSpecs : []
   const adjustedBase = basePurchaseSpecs.map(spec => {
     const poId = Number(spec.sourceId)
     if (!splitPoIds.has(poId)) return spec
     const baseGross = baseOverrides.get(poId) ?? 0
-    const tax = Math.min(round2(taxByPO.get(poId) || 0), baseGross)
+    const tax = baseTaxOverrides.has(poId)
+      ? Math.min(round2(baseTaxOverrides.get(poId) || 0), baseGross)
+      : Math.min(round2(taxByPO.get(poId) || 0), baseGross)
     const noTax = round2(baseGross - tax)
     const apLeg = spec.legs.find(l => l.code === '2202')
     const legs = baseGross > 0

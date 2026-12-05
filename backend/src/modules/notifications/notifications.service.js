@@ -1,6 +1,7 @@
 const { pool } = require('../../config/db')
 const { getInboundClosureThresholds } = require('../../utils/inboundThresholds')
 const { scopeFilter, transferScopeFilter } = require('../../utils/warehouseScope')
+const { saleDocumentScopeFilter } = require('../../utils/saleDocumentScope')
 const { CONTAINER_STATUS } = require('../../engine/containerEngine')
 const { PERMISSIONS: P } = require('../../constants/permissions')
 const { countLowStockWithInTransit } = require('../../utils/supplyDemandProjection')
@@ -83,6 +84,8 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null, authC
 
   const poSc = scopeFilter(scopeWarehouseIds, 'warehouse_id')
   const soSc = scopeFilter(scopeWarehouseIds, 'warehouse_id')
+  const soDocSc = saleDocumentScopeFilter(scopeWarehouseIds, 'so.id')
+  const sDocSc = saleDocumentScopeFilter(scopeWarehouseIds, 's.id')
   const trSc = transferScopeFilter(scopeWarehouseIds, 'from_warehouse_id', 'to_warehouse_id')
   const inSc = scopeFilter(scopeWarehouseIds, 'warehouse_id')
   const cSc = scopeFilter(scopeWarehouseIds, 'c.warehouse_id')
@@ -300,21 +303,22 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null, authC
             AND EXISTS (
               SELECT 1 FROM sale_order_items soi
                WHERE soi.order_id = so.id AND soi.dispatched_qty < LEAST(soi.reserved_qty, soi.quantity)
-            )${soSc.sql}`,
-        soSc.params,
+            )${soDocSc.sql}`,
+        soDocSc.params,
       )
       : zeroRow('arrivalReadySales'),
-    (canSale || canPurchase || canInbound)
+    (canSale || canPurchase || canInbound || canTransfer)
       ? pool.query(
         `SELECT COUNT(*) AS openFulfillmentIssues
            FROM order_fulfillment_issues i
           WHERE i.status <> 'resolved'
             AND (
-              (i.document_type = 'sale' AND ? = 1 AND EXISTS (SELECT 1 FROM sale_orders s WHERE s.id = i.document_id AND s.deleted_at IS NULL${soSc.sql}))
+              (i.document_type = 'sale' AND ? = 1 AND EXISTS (SELECT 1 FROM sale_orders s WHERE s.id = i.document_id AND s.deleted_at IS NULL${sDocSc.sql}))
               OR (i.document_type = 'purchase' AND ? = 1 AND EXISTS (SELECT 1 FROM purchase_orders po WHERE po.id = i.document_id AND po.deleted_at IS NULL${poSc.sql}))
               OR (i.document_type = 'inbound' AND ? = 1 AND EXISTS (SELECT 1 FROM inbound_tasks it WHERE it.id = i.document_id AND it.deleted_at IS NULL${inSc.sql}))
+              OR (i.document_type = 'transfer' AND ? = 1 AND EXISTS (SELECT 1 FROM transfer_orders t WHERE t.id = i.document_id AND t.deleted_at IS NULL${trSc.sql}))
             )`,
-        [canSale ? 1 : 0, ...soSc.params, canPurchase ? 1 : 0, ...poSc.params, canInbound ? 1 : 0, ...inSc.params],
+        [canSale ? 1 : 0, ...sDocSc.params, canPurchase ? 1 : 0, ...poSc.params, canInbound ? 1 : 0, ...inSc.params, canTransfer ? 1 : 0, ...trSc.params],
       )
       : zeroRow('openFulfillmentIssues'),
   ])

@@ -286,9 +286,11 @@ async function buildPurchaseSettle(conn, taxByPO, { orderIds = null } = {}) {
     const gross = cashGrossByPO.has(Number(r.poId)) ? cashGrossByPO.get(Number(r.poId)) : round2(r.gross)
     const invoiceTax = round2(taxByPO.get(Number(r.poId)) || 0)
     const rate = Number(r.tax_rate || 0)
-    const derivedTax = invoiceTax > 0
-      ? invoiceTax
-      : (Number(r.tax_included || 0) === 1 && rate > 0 ? round2(gross - gross / (1 + rate)) : 0)
+    // 明确标记含税的采购单按税率对实收毛额拆税，确保 1405 与不含税 avg_cost 精确对齐且不受分批开票进度干扰；
+    // 未标记含税的历史单据沿用已认证进项发票税额。
+    const derivedTax = Number(r.tax_included || 0) === 1 && rate > 0
+      ? round2(gross - gross / (1 + rate))
+      : invoiceTax
     const tax = Math.min(derivedTax, gross)
     const noTax = round2(gross - tax)
     const legs = [{ code: '1405', direction: DIR.DEBIT, amount: noTax, summary: '采购入库' }]
@@ -405,10 +407,11 @@ async function buildPurchaseReturn(conn, taxByPO = new Map()) {
     const poTax = Number(taxByPO?.get?.(Number(r.purchase_order_id)) || 0)
     const poTotal = Number(r.po_total_amount || 0)
     const poRate = Number(r.po_tax_rate || 0)
-    if (poTax > 0 && poTotal > 0) {
-      taxRev = Math.min(total, round2(poTax * (total / poTotal)))
-    } else if (Number(r.po_tax_included || 0) === 1 && poRate > 0) {
+    // 与 buildPurchaseSettle 严格对称：含税单按税率拆税转出 222101，未标含税的历史单按原单进项票占比转出
+    if (Number(r.po_tax_included || 0) === 1 && poRate > 0) {
       taxRev = Math.min(total, round2(total - total / (1 + poRate)))
+    } else if (poTax > 0 && poTotal > 0) {
+      taxRev = Math.min(total, round2(poTax * (total / poTotal)))
     }
     const netInventory = round2(total - taxRev)
     const legs = [

@@ -10,8 +10,8 @@ async function commitments(conn, type, id) {
 }
 async function loadDefaultProcessingDays(conn) {
   try {
-    const [[row]] = await conn.query("SELECT setting_value FROM sys_settings WHERE setting_key='default_delivery_processing_days' LIMIT 1")
-    const val = row?.setting_value != null ? Number(row.setting_value) : 1
+    const [[row]] = await conn.query("SELECT value FROM sys_settings WHERE key_name='default_delivery_processing_days' LIMIT 1")
+    const val = row?.value != null ? Number(row.value) : 1
     return Number.isInteger(val) && val >= 0 ? val : 1
   } catch {
     return 1

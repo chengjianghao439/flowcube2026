@@ -47,6 +47,7 @@ function createIssueReader(pool) {
     if (params.filter === 'mine') { where += ' AND i.owner_id=?'; values.push(user.userId) }
     if (params.filter === 'unassigned') where += ' AND i.owner_id IS NULL'
     if (params.filter === 'overdue') where += ' AND i.due_at<NOW()'
+    if (params.filter === 'due_soon') where += ' AND i.due_at BETWEEN NOW() AND DATE_ADD(NOW(),INTERVAL 24 HOUR)'
     const [[{ total }]] = await pool.query(`SELECT COUNT(*) AS total FROM order_fulfillment_issues i ${joins} WHERE ${where}`, values)
     const [list] = await pool.query(`SELECT i.*,${documentNo} AS documentNo,${partyName} AS partyName,${warehouseName} AS warehouseName,u.real_name AS ownerName,(i.due_at<NOW() AND i.status<>'resolved') AS overdue,
       (i.due_at BETWEEN NOW() AND DATE_ADD(NOW(),INTERVAL 24 HOUR) AND i.status<>'resolved') AS dueSoon

@@ -176,19 +176,27 @@ async function snapshotShippedCosts(conn, saleOrderId, warehouseId, items, { tas
     )
   }
   // 2. 分批出库跨成本价时，按该销售单该商品已出库任务（status=7）的实发加权均价重算 sale_order_items.cost_snapshot；
-  //    兼容 soi.warehouse_id IS NULL（通过 COALESCE(soi.warehouse_id, so.warehouse_id) = ? 匹配）。
+  //    兼容迁移 318 前已出库任务（wti.unit_cost_snapshot IS NULL）时回退已有 soi.cost_snapshot，避免第二批覆盖第一批成本。
   const productIds = [...new Set(items.map(i => Number(i.productId)).filter(Boolean))]
   for (const productId of productIds) {
     let weightedCost = null
     if (taskId != null) {
+      const [[existingSoi]] = await conn.query(
+        `SELECT MAX(soi.cost_snapshot) AS cost_snapshot
+           FROM sale_order_items soi
+           JOIN sale_orders so ON so.id = soi.order_id
+          WHERE soi.order_id = ? AND soi.product_id = ? AND COALESCE(soi.warehouse_id, so.warehouse_id) = ?`,
+        [saleOrderId, productId, warehouseId],
+      )
+      const legacyCost = existingSoi?.cost_snapshot != null ? Number(existingSoi.cost_snapshot) : null
       const [[agg]] = await conn.query(
-        `SELECT COALESCE(SUM(wti.picked_qty), 0) AS qty,
-                COALESCE(SUM(wti.picked_qty * wti.unit_cost_snapshot), 0) AS val
+        `SELECT COALESCE(SUM(CASE WHEN COALESCE(wti.unit_cost_snapshot, ?) IS NOT NULL THEN wti.picked_qty ELSE 0 END), 0) AS qty,
+                COALESCE(SUM(CASE WHEN COALESCE(wti.unit_cost_snapshot, ?) IS NOT NULL THEN wti.picked_qty * COALESCE(wti.unit_cost_snapshot, ?) ELSE 0 END), 0) AS val
            FROM warehouse_task_items wti
            JOIN warehouse_tasks wt ON wt.id = wti.task_id
-          WHERE wt.sale_order_id = ? AND wt.warehouse_id = ? AND wt.status = 7 AND wt.deleted_at IS NULL
-            AND wti.product_id = ? AND wti.unit_cost_snapshot IS NOT NULL AND wti.picked_qty > 0`,
-        [saleOrderId, warehouseId, productId],
+          WHERE wt.sale_order_id = ? AND wt.warehouse_id = ? AND wt.task_type = 'sale_out' AND wt.status = 7 AND wt.deleted_at IS NULL
+            AND wti.product_id = ? AND wti.picked_qty > 0`,
+        [legacyCost, legacyCost, legacyCost, saleOrderId, warehouseId, productId],
       )
       if (agg && Number(agg.qty) > 0) {
         weightedCost = Math.round((Number(agg.val) / Number(agg.qty)) * 10000) / 10000

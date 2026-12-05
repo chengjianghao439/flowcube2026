@@ -18,7 +18,7 @@ async function lockPurchaseReturn(conn, identity, scopeWarehouseIds = null, { ca
   let po = null
   if (identity.purchase_order_id != null) {
     if (!validId(identity.purchase_order_id)) throw invalidSource()
-    const [[row]] = await conn.query('SELECT id, order_no, supplier_id, warehouse_id, total_amount, cash_basis FROM purchase_orders WHERE id=? AND deleted_at IS NULL FOR SHARE', [identity.purchase_order_id])
+    const [[row]] = await conn.query('SELECT id, order_no, supplier_id, warehouse_id, total_amount, cash_basis, tax_included, tax_rate FROM purchase_orders WHERE id=? AND deleted_at IS NULL FOR SHARE', [identity.purchase_order_id])
     if (!row) throw invalidSource()
     po = row
     assertInScope(scopeWarehouseIds, po.warehouse_id, '原采购单')

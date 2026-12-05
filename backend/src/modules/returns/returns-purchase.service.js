@@ -346,6 +346,7 @@ async function confirmPR(id, operator = null, scopeWarehouseIds = null) {
     // 确认即预占现货（includeExpected=false），消除采购退货与销售单在 PDA 拣货阶段抢锁同一容器的死锁。
     // 按 product_id 升序预占，遵循全局「PO → PR → inventory_stock → stock_reservations」锁序。
     const { reserve } = require('../../engine/reservationEngine')
+    const { assertQtyPrecision } = require('../../utils/qtyPrecision')
     const reserveMap = new Map()
     for (const r of itemRows) {
       const pid = Number(r.product_id)
@@ -354,6 +355,12 @@ async function confirmPR(id, operator = null, scopeWarehouseIds = null) {
       reserveMap.set(pid, cur)
     }
     const sortedReserveItems = [...reserveMap.values()].sort((a, b) => a.productId - b.productId)
+    if (sortedReserveItems.length) {
+      // 遵循全局锁序：批量先锁全部商品策略(FOR SHARE)，再按 product_id 升序锁 inventory_stock 维度
+      await assertQtyPrecision(conn, sortedReserveItems.map(it => ({
+        productId: it.productId, productName: it.productName, qty: it.qty, label: '采购退货预占数量',
+      })))
+    }
     for (const it of sortedReserveItems) {
       try {
         await reserve(conn, {

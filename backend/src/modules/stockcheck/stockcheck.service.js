@@ -691,10 +691,12 @@ async function submit(id, operator, scopeWarehouseIds = null, requestKey = null)
       resourceId: Number(id),
     })
     await conn.commit()
-    const { notifyFulfillment } = require('../fulfillment/fulfillment.refresh')
-    for (const pid of lockProductIds) {
-      notifyFulfillment('stock', `${pid}:${Number(check.warehouseId)}`)
-    }
+    try {
+      const { notifyFulfillment } = require('../fulfillment/fulfillment.refresh')
+      for (const pid of lockProductIds) {
+        notifyFulfillment('stock', `${pid}:${Number(check.warehouseId)}`)
+      }
+    } catch { /* 事务已提交，履约刷新异常不回滚盘点结果 */ }
   } catch(e){ await conn.rollback(); throw e }
   finally { conn.release() }
 }

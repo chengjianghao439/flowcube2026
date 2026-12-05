@@ -83,10 +83,10 @@ async function syncPurchaseReturnShipped(conn, returnId, { taskId, taskNo, opera
       byProd.set(pid, cur)
     }
     for (const [pid, agg] of [...byProd.entries()].sort((a, b) => a[0] - b[0])) {
-      const [[prod]] = await conn.query('SELECT avg_cost, cost_price FROM product_items WHERE id = ?', [pid])
+      const [[prod]] = await conn.query('SELECT avg_cost, cost_price FROM product_items WHERE id = ? FOR UPDATE', [pid])
       if (!prod) continue
       const [[qtyRow]] = await conn.query(
-        'SELECT COALESCE(SUM(remaining_qty), 0) AS globalQty FROM inventory_containers WHERE product_id = ? AND status = 1 AND deleted_at IS NULL',
+        'SELECT COALESCE(SUM(remaining_qty), 0) AS globalQty FROM inventory_containers WHERE product_id = ? AND status = 1 AND deleted_at IS NULL FOR UPDATE',
         [pid],
       )
       const nextAvg = recalcAvgCostOnRemoval({

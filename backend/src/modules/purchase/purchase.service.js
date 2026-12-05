@@ -11,7 +11,7 @@ const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransi
 const { assertStatusAction } = require('../../constants/documentStatusRules')
 const { beginCreationOperationRequest, beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { recomputePurchasePayable } = require('../inbound-tasks/inbound-tasks.settle')
-const { foldEntryItems, roundQty } = require('../../utils/unitConversion')  // 多单位折算（文档03 · 方案A，共享util）
+const { foldEntryItems, roundQty, hasTooManyDecimals } = require('../../utils/unitConversion')  // 多单位折算（文档03 · 方案A，共享util）
 const { scopeFilter, assertInScope } = require('../../utils/warehouseScope')
 const { assertNotSelfApproval } = require('../../utils/selfApprove')
 const { normalizePagination } = require('../../utils/pagination')
@@ -204,7 +204,7 @@ async function findAll({ page=1, pageSize=20, keyword='', status=null, productId
 
 // scopeWarehouseIds 默认 null（不限仓）——内部调用方（如 createFromPoId）不传即保持原行为；
 // 只有来自 HTTP 的 controller 会把 req.user.warehouseIds 传进来，用于挡住「知道 id 就直查详情」
-async function findById(id, scopeWarehouseIds = null) {
+async function findById(id, scopeWarehouseIds = null, { canSale = false } = {}) {
   const [rows] = await pool.query(
     'SELECT * FROM purchase_orders WHERE id=? AND deleted_at IS NULL',
     [id],
@@ -304,26 +304,31 @@ async function findById(id, scopeWarehouseIds = null) {
     return { id: task.id, taskNo: task.taskNo, status: task.status, receiptStatus: withClosure.receiptStatus }
   })
 
-  // 关联触发采购的销售单溯源（procurement_demand_links），按当前仓库权限过滤
-  const soScope = scopeFilter(scopeWarehouseIds, 'so.warehouse_id')
-  const [demandSaleRows] = await pool.query(
-    `SELECT l.sale_order_id, so.order_no, so.customer_name, so.status,
-            SUM(l.demand_qty) AS demand_qty, MAX(l.plan_id) AS plan_id
-       FROM procurement_demand_links l
-       JOIN sale_orders so ON so.id = l.sale_order_id AND so.deleted_at IS NULL
-      WHERE l.purchase_order_id = ?${soScope.sql}
-      GROUP BY l.sale_order_id, so.order_no, so.customer_name, so.status
-      ORDER BY l.sale_order_id DESC`,
-    [id, ...soScope.params],
-  )
-  order.demandSales = demandSaleRows.map(r => ({
-    saleOrderId: Number(r.sale_order_id),
-    orderNo: r.order_no,
-    customerName: r.customer_name,
-    status: Number(r.status),
-    demandQty: Number(r.demand_qty || 0),
-    planId: r.plan_id != null ? Number(r.plan_id) : null,
-  }))
+  // 关联触发采购的销售单溯源（procurement_demand_links）：需具备 SALE_ORDER_VIEW 权限并按完整销售单仓库范围过滤
+  if (canSale) {
+    const { saleDocumentScopeFilter } = require('../../utils/saleDocumentScope')
+    const soScope = saleDocumentScopeFilter(scopeWarehouseIds, 'so.id')
+    const [demandSaleRows] = await pool.query(
+      `SELECT l.sale_order_id, so.order_no, so.customer_name, so.status,
+              SUM(l.demand_qty) AS demand_qty, MAX(l.plan_id) AS plan_id
+         FROM procurement_demand_links l
+         JOIN sale_orders so ON so.id = l.sale_order_id AND so.deleted_at IS NULL
+        WHERE l.purchase_order_id = ?${soScope.sql}
+        GROUP BY l.sale_order_id, so.order_no, so.customer_name, so.status
+        ORDER BY l.sale_order_id DESC`,
+      [id, ...soScope.params],
+    )
+    order.demandSales = demandSaleRows.map(r => ({
+      saleOrderId: Number(r.sale_order_id),
+      orderNo: r.order_no,
+      customerName: r.customer_name,
+      status: Number(r.status),
+      demandQty: Number(r.demand_qty || 0),
+      planId: r.plan_id != null ? Number(r.plan_id) : null,
+    }))
+  } else {
+    order.demandSales = []
+  }
 
   return order
 }
@@ -369,6 +374,31 @@ async function createWithinTransaction(conn, { supplierId, supplierName, warehou
     )
   }
   if (Array.isArray(demandLinks) && demandLinks.length) {
+    for (const l of demandLinks) {
+      if (hasTooManyDecimals(l.demandQty)) {
+        throw new AppError('关联需求数量最多保留两位小数', 400, 'QTY_PRECISION_EXCEEDED')
+      }
+      const linkWh = Number(l.warehouseId || warehouseId)
+      if (linkWh !== Number(warehouseId)) {
+        throw new AppError('关联需求溯源仓库必须与采购单入库仓库一致', 400, 'DEMAND_LINK_WAREHOUSE_MISMATCH')
+      }
+      assertInScope(scopeWarehouseIds, linkWh, '采购单')
+    }
+    const saleIds = [...new Set(demandLinks.map(l => Number(l.saleOrderId)).filter(Boolean))]
+    if (saleIds.length) {
+      const { saleDocumentScopeFilter } = require('../../utils/saleDocumentScope')
+      const soScope = saleDocumentScopeFilter(scopeWarehouseIds, 'so.id')
+      const [validSaleRows] = await conn.query(
+        `SELECT so.id FROM sale_orders so WHERE so.id IN (?) AND so.deleted_at IS NULL${soScope.sql}`,
+        [saleIds, ...soScope.params],
+      )
+      const validSaleSet = new Set(validSaleRows.map(r => Number(r.id)))
+      for (const sid of saleIds) {
+        if (!validSaleSet.has(sid)) {
+          throw new AppError(`关联销售单(${sid})不存在或超出当前仓库权限范围`, 403, 'DEMAND_LINK_SALE_FORBIDDEN')
+        }
+      }
+    }
     const linkRows = demandLinks.map(l => [
       sourcePlanId || null,
       null,
@@ -400,7 +430,7 @@ async function create({ supplierId, supplierName, warehouseId, warehouseName, ex
       requestKey,
       action: 'purchase.create',
       userId: operator?.userId ?? null,
-      payload: { supplierId, supplierName, warehouseId, warehouseName, expectedDate, taxIncluded: Boolean(taxIncluded), taxRate: Number(taxRate) || 0, remark, items },
+      payload: { supplierId, supplierName, warehouseId, warehouseName, expectedDate, taxIncluded: Boolean(taxIncluded), taxRate: Number(taxRate) || 0, remark, demandLinks: Array.isArray(demandLinks) ? demandLinks : null, items },
     })
     if (requestState.replay) {
       const [[receipt]] = await conn.query('SELECT resource_type,resource_id FROM operation_requests WHERE id=? FOR SHARE', [requestState.id])
@@ -432,7 +462,7 @@ async function update(id, { supplierId, supplierName, warehouseId, warehouseName
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    const row = await lockStatusRow(conn, { table: 'purchase_orders', id, columns: 'id, status, warehouse_id', entityName: '采购单' })
+    const row = await lockStatusRow(conn, { table: 'purchase_orders', id, columns: 'id, status, warehouse_id, tax_included, tax_rate', entityName: '采购单' })
     assertInScope(scopeWarehouseIds, row.warehouse_id, '采购单')
     // 改单同时限制目标仓：不能把单据「搬」到 scope 之外的仓库
     assertInScope(scopeWarehouseIds, warehouseId, '采购单')
@@ -458,18 +488,18 @@ async function update(id, { supplierId, supplierName, warehouseId, warehouseName
     if(financial||executed)throw new AppError('采购单已有执行财务事实，不能重冻原分预算，请核对原账',409,'PURCHASE_CASH_BASIS_REQUIRED')
     const folded=(await foldEntryItems(conn,items)).map(i=>({...i,amount:cash.cashNumber(cash.productCents(i.quantity,i.unitPrice))}))
     const total=cash.cashNumber(cash.sumCashCents(folded.map(i=>i.amount)))
-    const taxIncludedFlag = taxIncluded !== undefined ? (taxIncluded ? 1 : 0) : null
-    const normalizedTaxRate = taxIncludedFlag === 1
-      ? Math.max(0, Math.min(1, Number(taxRate) || 0))
-      : (taxIncludedFlag === 0 ? 0 : null)
+    const nextTaxIncluded = taxIncluded !== undefined ? (taxIncluded ? 1 : 0) : Number(row.tax_included ? 1 : 0)
+    const nextTaxRate = nextTaxIncluded
+      ? Math.max(0, Math.min(1, Number(taxRate !== undefined ? taxRate : row.tax_rate) || 0))
+      : 0
     await conn.query(
       `UPDATE purchase_orders
           SET supplier_id=?, supplier_name=?, warehouse_id=?, warehouse_name=?, expected_date=?,
-              tax_included=COALESCE(?, tax_included),
-              tax_rate=COALESCE(?, tax_rate),
+              tax_included=?,
+              tax_rate=?,
               total_amount=?, remark=?
         WHERE id=?`,
-      [supplierId,resolvedSupplierName,warehouseId,resolvedWarehouseName,expectedDate||null,taxIncludedFlag,normalizedTaxRate,total,remark||null,id]
+      [supplierId,resolvedSupplierName,warehouseId,resolvedWarehouseName,expectedDate||null,nextTaxIncluded,nextTaxRate,total,remark||null,id]
     )
     await conn.query('DELETE FROM purchase_order_items WHERE order_id=?', [id])
     if (folded.length) {

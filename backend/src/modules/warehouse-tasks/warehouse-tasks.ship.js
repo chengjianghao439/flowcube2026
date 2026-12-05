@@ -191,6 +191,17 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
       warehouseId = Number(taskRow.warehouse_id)
       totalAmount = saleRow ? Number(saleRow.total_amount) : items.reduce((sum, item) => sum + item.quantity * item.unitPrice, 0)
     }
+    // 采购退货出库后续需重校 product_items.avg_cost，须在任何 product_items FOR SHARE（含 assertQtyPrecision）
+    // 及 inventory_stock 锁之前按 product_id 升序取商品 X 锁，彻底避免并发采退出库 S→X 锁升级死锁。
+    if (isPurchaseReturn) {
+      const uniquePids = [...new Set([
+        ...items.map(it => Number(it.productId)),
+        ...shipmentRows.map(it => Number(it.product_id)),
+      ].filter(Boolean))].sort((a, b) => a - b)
+      if (uniquePids.length) {
+        await conn.query('SELECT id FROM product_items WHERE id IN (?) ORDER BY id FOR UPDATE', [uniquePids])
+      }
+    }
     await assertQtyPrecision(conn, shipmentRows.map(item => ({ productId: item.product_id,
       productName: item.product_name, qty: item.picked_qty, label: '实际出库数量' })))
   }
@@ -237,13 +248,7 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
 
   // 与占库侧（sale.service.reserveStock）保持同一加锁顺序：moveStock 会对
   // inventory_stock 行加 FOR UPDATE，多个任务并发出库时若商品顺序不一致会互相等待成死锁。
-  // 采购退货出库后续需重校 product_items.avg_cost，须在锁 inventory_stock 之前按 product_id 升序取商品 X 锁，
-  // 与 inbound-tasks.putaway.js（商品 → 库存维度）严格同序。
   const shipOrder = [...items].sort((a, b) => Number(a.productId) - Number(b.productId))
-  if (isPurchaseReturn && shipOrder.length) {
-    const uniquePids = [...new Set(shipOrder.map(it => Number(it.productId)))]
-    await conn.query('SELECT id FROM product_items WHERE id IN (?) ORDER BY id FOR UPDATE', [uniquePids])
-  }
   for (const item of shipOrder) {
     await moveStock(conn, {
       moveType: MOVE_TYPE.TASK_OUT,

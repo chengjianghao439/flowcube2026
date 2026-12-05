@@ -156,7 +156,7 @@ async function listPlans({ page = 1, pageSize = 20, keyword = '', status = null,
   return { list: rows.map(fmtPlan), pagination: { page: Number(page), pageSize: ps, total: Number(total) } }
 }
 
-async function getPlan(id, scopeWarehouseIds = null) {
+async function getPlan(id, scopeWarehouseIds = null, { canSale = false } = {}) {
   const [[plan]] = await pool.query('SELECT * FROM procurement_plans WHERE id = ? AND deleted_at IS NULL', [id])
   if (!plan) throw new AppError('采购计划不存在', 404)
   // 明细按数据权限过滤（跨仓计划里，限权用户只看自己仓的行）
@@ -174,14 +174,17 @@ async function getPlan(id, scopeWarehouseIds = null) {
   if (!items.length && scopeWarehouseIds !== null) throw new AppError('无权查看该采购计划', 403)
   const itemIds = items.map(i => Number(i.id))
   const demandLinksByItem = new Map()
-  if (itemIds.length) {
+  if (canSale && itemIds.length) {
+    const { saleDocumentScopeFilter } = require('../../utils/saleDocumentScope')
+    const soScope = saleDocumentScopeFilter(scopeWarehouseIds, 'so.id')
     const [linkRows] = await pool.query(
-      `SELECT l.plan_item_id, l.sale_order_id, l.demand_qty, so.order_no, so.customer_name, so.status
+      `SELECT l.plan_item_id, l.sale_order_id, SUM(l.demand_qty) AS demand_qty, so.order_no, so.customer_name, so.status
          FROM procurement_demand_links l
          JOIN sale_orders so ON so.id = l.sale_order_id AND so.deleted_at IS NULL
-        WHERE l.plan_item_id IN (?)
-        ORDER BY l.id`,
-      [itemIds],
+        WHERE l.plan_item_id IN (?)${soScope.sql}
+        GROUP BY l.plan_item_id, l.sale_order_id, so.order_no, so.customer_name, so.status
+        ORDER BY l.sale_order_id DESC`,
+      [itemIds, ...soScope.params],
     )
     for (const lr of linkRows) {
       const key = Number(lr.plan_item_id)

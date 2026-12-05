@@ -590,7 +590,7 @@ async function getSupplyOverview(id, { scopeWarehouseIds = null, canPurchase = f
         )
         : Promise.resolve([[]]),
       (canInventory || canPurchase) ? getExpectedStock(pool, pairs, { includePendingApproval: true }) : Promise.resolve({ byPair: new Map(), boundByPair: new Map() }),
-      (canInventory || canPurchase || canSale) ? getExtraSupplyDemandByPairs(pool, pairs) : Promise.resolve(extra),
+      (canInventory || canPurchase) ? getExtraSupplyDemandByPairs(pool, pairs) : Promise.resolve(extra),
     ])
     stockRows = stRes[0]
     expected = expRes
@@ -689,11 +689,11 @@ async function getSupplyOverview(id, { scopeWarehouseIds = null, canPurchase = f
     const wid = Number(w.id)
     const key = `${Number(id)}:${wid}`
     const st = stockMap.get(wid) || { onHand: 0, reserved: 0 }
-    const poInTransit = Number(expected.byPair.get(key) || 0)
-    const transferInTransit = Number(extra.transferInByPair.get(key) || 0)
-    const returnPendingPutaway = Number(extra.returnPendingByPair.get(key) || 0)
-    const saleDemand = saleDemandMap.get(wid) || 0
-    const purchaseReturnDemand = Number(extra.prDemandByPair.get(key) || 0)
+    const poInTransit = (canInventory || canPurchase) ? Number(expected.byPair.get(key) || 0) : 0
+    const transferInTransit = canInventory ? Number(extra.transferInByPair.get(key) || 0) : 0
+    const returnPendingPutaway = canInventory ? Number(extra.returnPendingByPair.get(key) || 0) : 0
+    const saleDemand = canSale ? (saleDemandMap.get(wid) || 0) : 0
+    const purchaseReturnDemand = (canInventory || canPurchase) ? Number(extra.prDemandByPair.get(key) || 0) : 0
     return {
       warehouseId: wid,
       warehouseName: w.name,

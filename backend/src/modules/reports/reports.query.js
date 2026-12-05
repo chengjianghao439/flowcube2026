@@ -57,7 +57,7 @@ async function fetchPurchaseStatsRows({ startDate, endDate, scopeWarehouseIds = 
   )
 
   const bySupplier = await fetchMany(
-    `SELECT o.supplier_name,
+    `SELECT o.supplier_id, o.supplier_name,
             COUNT(*) AS order_count,
             SUM(o.total_amount) AS total_amount,
             SUM(CASE WHEN o.status=3 THEN o.total_amount ELSE 0 END) AS received_amount
@@ -68,12 +68,12 @@ async function fetchPurchaseStatsRows({ startDate, endDate, scopeWarehouseIds = 
   )
 
   const byProduct = await fetchMany(
-    `SELECT i.product_code, i.product_name, i.article_number, i.spec, i.color,
+    `SELECT i.product_id, i.product_code, i.product_name, i.article_number, i.spec, i.color,
             SUM(i.quantity) AS total_qty, SUM(i.amount) AS total_amount
      FROM purchase_order_items i
      JOIN purchase_orders o ON i.order_id = o.id
      WHERE o.deleted_at IS NULL AND o.status = 3 ${dateCond}${wh.sql}
-     GROUP BY i.product_code, i.product_name, i.article_number, i.spec, i.color ORDER BY total_amount DESC LIMIT 20`,
+     GROUP BY i.product_id, i.product_code, i.product_name, i.article_number, i.spec, i.color ORDER BY total_amount DESC LIMIT 20`,
     [...dateParams, ...wh.params],
   )
 

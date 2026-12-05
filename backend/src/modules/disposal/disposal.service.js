@@ -488,7 +488,7 @@ async function dispose(id, operator, scopeWarehouseIds = null, requestKey = null
     const [costRows] = lockProductIds.length
       ? await conn.query(
         `SELECT id, COALESCE(NULLIF(avg_cost, 0), NULLIF(cost_price, 0), 0) AS pure_unit_cost
-           FROM product_items WHERE id IN (?)`,
+           FROM product_items WHERE id IN (?) FOR SHARE`,
         [lockProductIds],
       )
       : [[]]

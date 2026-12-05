@@ -406,7 +406,8 @@ async function reconciliation(companyId = 1) {
     `SELECT COALESCE(SUM(c.remaining_qty * COALESCE(NULLIF(p.avg_cost, 0), NULLIF(p.cost_price, 0), 0)), 0) s
        FROM inventory_containers c
        JOIN product_items p ON p.id = c.product_id
-      WHERE c.status = 1 AND c.deleted_at IS NULL AND p.deleted_at IS NULL`,
+      WHERE (c.status = 1 OR (c.status = 4 AND c.transfer_order_id IS NOT NULL))
+        AND c.deleted_at IS NULL AND p.deleted_at IS NULL`,
   )
   const inventoryReconciliation = item('库存商品 1405（总账余额 vs 在库不含税存货价值）', invV.s, invB.s)
 

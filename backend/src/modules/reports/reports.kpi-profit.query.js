@@ -51,13 +51,20 @@ async function fetchProfitAnalysisRows({ startDate = null, endDate = null, scope
       THEN GREATEST(0, (${kitConfirmedGrossExpr}) - COALESCE(GREATEST(0, COALESCE(so.discount_amount, 0)) * (${kitConfirmedGrossExpr}) / NULLIF(GREATEST(0, so.total_amount), 0), 0))
     ELSE GREATEST(0, COALESCE(SUM(${effGrossExpr}), 0) - COALESCE(GREATEST(0, COALESCE(so.discount_amount, 0)) * COALESCE(SUM(${effGrossExpr}), 0) / NULLIF(GREATEST(0, so.total_amount), 0), 0))
   END`
-  // 销项税额扣减（统一不含税收入口径）：扣除已开具未红冲销项发票税额（无销项票时为 0）
-  const orderOutputTaxExpr = `COALESCE((
+  // 销项税额扣减（统一不含税收入口径）：扣除主账套(company_id=1)已开具未红冲销项发票税额；
+  // 部分出库(status=3)按已发净额占整单折后净额比例分摊销项税，防止整单预开票把部分发货收入扣成 0。
+  const orderFullNetExpr = 'GREATEST(0, GREATEST(0, so.total_amount) - GREATEST(0, COALESCE(so.discount_amount, 0)))'
+  const rawOutputTaxExpr = `COALESCE((
     SELECT SUM(fi.tax_amount)
     FROM fin_invoices fi
-    WHERE fi.invoice_type = 2 AND fi.source_type = 'sale_order' AND fi.source_id = so.id
+    WHERE fi.company_id = 1 AND fi.invoice_type = 2 AND fi.source_type = 'sale_order' AND fi.source_id = so.id
       AND fi.status = 1 AND fi.deleted_at IS NULL
   ), 0)`
+  const orderOutputTaxExpr = `CASE
+    WHEN so.status = 4 THEN LEAST(${shippedOrderNetExpr}, ${rawOutputTaxExpr})
+    ELSE LEAST(${shippedOrderNetExpr}, ROUND(${rawOutputTaxExpr} * LEAST(1, COALESCE((${shippedOrderNetExpr}) / NULLIF(${orderFullNetExpr}, 0), 0)), 2))
+  END`
+  const orderTaxExclRatioExpr = `CASE WHEN (${shippedOrderNetExpr}) > 0 THEN GREATEST(0, (${shippedOrderNetExpr}) - (${orderOutputTaxExpr})) / (${shippedOrderNetExpr}) ELSE 1 END`
   const orderReturnRevExpr = `COALESCE((
     SELECT SUM(sr.total_amount)
     FROM sale_returns sr
@@ -83,7 +90,8 @@ async function fetchProfitAnalysisRows({ startDate = null, endDate = null, scope
   const saleOrderSql = `SELECT
        so.id, so.order_no, so.customer_name, so.warehouse_name, so.created_at, so.status,
        GREATEST(0, (${shippedOrderNetExpr}) - (${orderOutputTaxExpr})) AS shipped_net_amount,
-       GREATEST(0, (${shippedOrderNetExpr}) - (${orderOutputTaxExpr}) - (${orderReturnRevExpr})) AS total_amount,
+       (${orderTaxExclRatioExpr}) AS tax_excl_ratio,
+       GREATEST(0, (${shippedOrderNetExpr}) - (${orderOutputTaxExpr}) - ROUND((${orderReturnRevExpr}) * (${orderTaxExclRatioExpr}), 2)) AS total_amount,
        COALESCE(SUM(${effGrossExpr}), 0) AS items_amount,
        GREATEST(0, COALESCE(SUM((${effQtyExpr}) * COALESCE(soi.cost_snapshot, NULLIF(${effCostP}, 0), 0)), 0) - (${orderReturnCostExpr})) AS cost_amount,
        COALESCE(SUM(CASE WHEN (${effQtyExpr}) > 0 AND soi.cost_snapshot IS NULL AND (${effCostP}) <> 0
@@ -133,7 +141,7 @@ async function fetchProfitAnalysisRows({ startDate = null, endDate = null, scope
     WHERE sr.sale_order_id = so.id AND sr.status = 3 AND sr.deleted_at IS NULL
       AND ${lineRetMatchCond}
   ), 0)`
-  const productRevenue = `COALESCE(SUM(GREATEST(0, COALESCE(so.shipped_net_amount * (${productEffGross}) / NULLIF(so.items_amount, 0), 0) - (${lineRetRevExpr}))), 0)`
+  const productRevenue = `COALESCE(SUM(GREATEST(0, COALESCE(so.shipped_net_amount * (${productEffGross}) / NULLIF(so.items_amount, 0), 0) - ROUND((${lineRetRevExpr}) * COALESCE(so.tax_excl_ratio, 1), 2))), 0)`
   const productCost = `COALESCE(SUM(GREATEST(0, (${productEffQty}) - (${lineRetQtyExpr})) * COALESCE(soi.cost_snapshot, NULLIF(${effCostP}, 0), 0)), 0)`
 
   // 分两批有限并发（3 + 4），既显著降低响应延迟又避免单请求打满 3.5 GiB 主机连接池。
@@ -278,12 +286,18 @@ function kpiSalesQuery(start, end, scopeWarehouseIds) {
       THEN GREATEST(0, (${kitGross}) - COALESCE(GREATEST(0, COALESCE(so.discount_amount, 0)) * (${kitGross}) / NULLIF(GREATEST(0, so.total_amount), 0), 0))
     ELSE GREATEST(0, COALESCE(SUM(${effGross}), 0) - COALESCE(GREATEST(0, COALESCE(so.discount_amount, 0)) * COALESCE(SUM(${effGross}), 0) / NULLIF(GREATEST(0, so.total_amount), 0), 0))
   END`
-  const outTax = `COALESCE((
+  const fullNet = 'GREATEST(0, GREATEST(0, so.total_amount) - GREATEST(0, COALESCE(so.discount_amount, 0)))'
+  const rawOutTax = `COALESCE((
     SELECT SUM(fi.tax_amount)
     FROM fin_invoices fi
-    WHERE fi.invoice_type = 2 AND fi.source_type = 'sale_order' AND fi.source_id = so.id
+    WHERE fi.company_id = 1 AND fi.invoice_type = 2 AND fi.source_type = 'sale_order' AND fi.source_id = so.id
       AND fi.status = 1 AND fi.deleted_at IS NULL
   ), 0)`
+  const outTax = `CASE
+    WHEN so.status = 4 THEN LEAST(${shippedNet}, ${rawOutTax})
+    ELSE LEAST(${shippedNet}, ROUND(${rawOutTax} * LEAST(1, COALESCE((${shippedNet}) / NULLIF(${fullNet}, 0), 0)), 2))
+  END`
+  const kpiTaxExclRatio = `CASE WHEN (${shippedNet}) > 0 THEN GREATEST(0, (${shippedNet}) - (${outTax})) / (${shippedNet}) ELSE 1 END`
   const retRev = `COALESCE((
     SELECT SUM(sr.total_amount)
     FROM sale_returns sr
@@ -307,7 +321,7 @@ function kpiSalesQuery(start, end, scopeWarehouseIds) {
   ), 0)`
   return {
     sql: `SELECT so.id, so.sale_date, so.warehouse_id, so.warehouse_name,
-            GREATEST(0, (${shippedNet}) - (${outTax}) - (${retRev})) AS gmv,
+            GREATEST(0, (${shippedNet}) - (${outTax}) - ROUND((${retRev}) * (${kpiTaxExclRatio}), 2)) AS gmv,
             GREATEST(0, COALESCE(SUM((${effQty}) * COALESCE(soi.cost_snapshot, NULLIF(${effCostP}, 0), 0)), 0) - (${retCost})) AS cost,
             COALESCE(SUM(CASE WHEN (${effQty}) > 0 AND soi.cost_snapshot IS NULL AND (${effCostP}) <> 0
                               THEN (${effQty}) * (${effCostP}) ELSE 0 END), 0) AS estimated_cost_amount,

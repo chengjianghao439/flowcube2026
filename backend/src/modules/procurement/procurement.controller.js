@@ -1,6 +1,7 @@
 const svc = require('./procurement.service')
 const { successResponse } = require('../../utils/response')
 const { getOperatorFromRequest } = require('../../utils/operator')
+const { PERMISSIONS } = require('../../constants/permissions')
 
 const rk = req => req.headers['x-request-key'] || null
 const scope = req => req.user?.warehouseIds ?? null
@@ -25,7 +26,10 @@ async function list(req, res, next) {
   } catch (e) { next(e) }
 }
 async function detail(req, res, next) {
-  try { return successResponse(res, await svc.getPlan(+req.params.id, scope(req)), '查询成功') } catch (e) { next(e) }
+  try {
+    const perms = req.user?.permissions || []
+    return successResponse(res, await svc.getPlan(+req.params.id, scope(req), { canSale: perms.includes(PERMISSIONS.SALE_ORDER_VIEW) }), '查询成功')
+  } catch (e) { next(e) }
 }
 async function updateItem(req, res, next) {
   try {

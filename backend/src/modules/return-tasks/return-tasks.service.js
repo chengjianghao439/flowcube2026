@@ -550,7 +550,11 @@ async function putaway(conn, taskId, { containerId, locationId, requestKey, user
     [container.product_id],
   )
   const [[costRef]] = await conn.query(
-    `SELECT COALESCE(AVG(NULLIF(soi.cost_snapshot, 0)), 0) AS snap_cost
+    `SELECT COALESCE(
+              SUM(CASE WHEN soi.cost_snapshot > 0 THEN GREATEST(0, COALESCE(rti.checked_qty, sri.quantity, 1)) * soi.cost_snapshot ELSE 0 END)
+              / NULLIF(SUM(CASE WHEN soi.cost_snapshot > 0 THEN GREATEST(0, COALESCE(rti.checked_qty, sri.quantity, 1)) ELSE 0 END), 0),
+              0
+            ) AS snap_cost
        FROM return_task_items rti
        JOIN sale_return_items sri ON sri.id = rti.return_item_id
        LEFT JOIN sale_order_items soi ON soi.id = sri.sale_item_id
@@ -565,7 +569,8 @@ async function putaway(conn, taskId, { containerId, locationId, requestKey, user
     const [[{ globalQty }]] = await conn.query(
       `SELECT COALESCE(SUM(remaining_qty), 0) AS globalQty
          FROM inventory_containers
-        WHERE product_id = ? AND status = 1 AND deleted_at IS NULL`,
+        WHERE product_id = ? AND status = 1 AND deleted_at IS NULL
+        FOR UPDATE`,
       [container.product_id],
     )
     const prevGlobalQty = Math.max(0, Number(globalQty || 0) - qty)
