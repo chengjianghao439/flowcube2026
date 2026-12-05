@@ -1,7 +1,9 @@
 import { DailyWork } from '@/components/shared/DailyWork'
 import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { useNavigate, useSearchParams } from 'react-router-dom'
+import { useNavigate } from 'react-router-dom'
+import { useWorkspaceSearchParams } from '@/hooks/useWorkspaceSearchParams'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import PageHeader from '@/components/shared/PageHeader'
 import { Button } from '@/components/ui/button'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
@@ -160,11 +162,18 @@ const FULFILLMENT_DOC_LABEL: Record<FulfillmentType, string> = {
   transfer: '调拨',
 }
 
+const FULFILLMENT_WRITE_PERM = {
+  sale: PERMISSIONS.SALE_ORDER_UPDATE,
+  purchase: PERMISSIONS.PURCHASE_ORDER_CREATE,
+  inbound: PERMISSIONS.INBOUND_ORDER_SUBMIT,
+  transfer: PERMISSIONS.TRANSFER_ORDER_CREATE,
+} as const
+
 type IssueFilter = 'all' | 'unassigned' | 'overdue' | 'due_soon' | 'mine'
 
 export default function RoleWorkbenchPage() {
   const navigate = useNavigate()
-  const [searchParams] = useSearchParams()
+  const [searchParams] = useWorkspaceSearchParams()
   const queryClient = useQueryClient()
   const addTab = useWorkspaceStore(s => s.addTab)
   const isActiveTab = useActiveWorkspaceTab()
@@ -225,7 +234,11 @@ export default function RoleWorkbenchPage() {
         createRequestKey(`fulfillment.issue.claim.${issue.id}`),
       )
       toast.success('已认领该履约卡点')
-      await queryClient.invalidateQueries({ queryKey: ['workbench-fulfillment-issues'] })
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['workbench-fulfillment-issues'] }),
+        queryClient.invalidateQueries({ queryKey: ['fulfillment'] }),
+        queryClient.invalidateQueries({ queryKey: ['document-activity'] }),
+      ])
     } catch (e) {
       toast.error((e as { message?: string })?.message || '认领失败，请稍后重试')
     } finally {
@@ -323,7 +336,7 @@ export default function RoleWorkbenchPage() {
                   </p>
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
-                  {!issue.owner_id && (
+                  {!issue.owner_id && can(FULFILLMENT_WRITE_PERM[issue.document_type]) && (
                     <Button
                       type="button"
                       size="sm"
@@ -348,6 +361,11 @@ export default function RoleWorkbenchPage() {
               </li>
             ))}
           </ul>
+        )}
+        {fulfillmentIssues.data && fulfillmentIssues.data.pagination.total > issueList.length && issueList.length > 0 && (
+          <p className="border-t border-border/60 px-4 py-2 text-xs text-muted-foreground">
+            当前展示前 {issueList.length} 条（总计 {fulfillmentIssues.data.pagination.total} 条），可按单据类型或状态进一步筛选。
+          </p>
         )}
       </section>
 

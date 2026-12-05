@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
+import { useQueryClient } from '@tanstack/react-query'
 import { Loader2, ShoppingCart } from 'lucide-react'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
@@ -7,6 +8,8 @@ import { ReportTable } from '@/components/shared/ReportTable'
 import { getProductApi } from '@/api/products'
 import { createPurchaseApi } from '@/api/purchase'
 import { createRequestKey } from '@/lib/requestKey'
+import { usePermission } from '@/hooks/usePermission'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import { useWorkspaceStore } from '@/store/workspaceStore'
 import { buildWorkspaceTabRegistrationFromPath } from '@/router/workspaceRouteMeta'
 import { toast } from '@/lib/toast'
@@ -44,21 +47,44 @@ const PURCHASE_COPY_PREFIX = 'purchase-copy-draft:'
 
 export default function SaleShortagePurchaseDialog({ open, onClose, saleOrderId, saleOrderNo, items }: Props) {
   const navigate = useNavigate()
+  const qc = useQueryClient()
+  const { can } = usePermission()
+  const canViewProduct = can(PERMISSIONS.PRODUCT_VIEW)
   const [loading, setLoading] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [resolved, setResolved] = useState<ResolvedLine[]>([])
-  const [createdOrders, setCreatedOrders] = useState<{ id: number; orderNo: string; supplierName: string; warehouseName: string }[]>([])
+  const [createdOrders, setCreatedOrders] = useState<{ groupKey: string; id: number; orderNo: string; supplierName: string; warehouseName: string }[]>([])
+  const groupRequestKeysRef = useRef<Map<string, string>>(new Map())
+
+  const itemsFingerprint = useMemo(
+    () => items.map(i => `${i.saleOrderItemId ?? 0}:${i.productId}:${i.warehouseId}:${i.shortageQty}`).join('|'),
+    [items],
+  )
+  const itemsRef = useRef(items)
+  itemsRef.current = items
 
   useEffect(() => {
-    if (!open || !items.length) return
+    if (!open) return
+    const currentItems = itemsRef.current
+    setCreatedOrders([])
+    groupRequestKeysRef.current = new Map()
+    if (!currentItems.length) {
+      setResolved([])
+      setLoading(false)
+      return
+    }
+    if (!canViewProduct) {
+      setResolved(currentItems.map(it => ({ ...it, supplierId: null, supplierName: '', costPrice: 0 })))
+      setLoading(false)
+      return
+    }
     let active = true
     setLoading(true)
-    setCreatedOrders([])
-    const uniqueIds = [...new Set(items.map(i => i.productId))]
+    const uniqueIds = [...new Set(currentItems.map(i => i.productId))]
     void Promise.all(uniqueIds.map(pid => getProductApi(pid).catch(() => null))).then(products => {
       if (!active) return
       const byId = new Map(products.filter(Boolean).map(p => [Number(p!.id), p!]))
-      setResolved(items.map(it => {
+      setResolved(currentItems.map(it => {
         const p = byId.get(it.productId)
         return {
           ...it,
@@ -70,13 +96,14 @@ export default function SaleShortagePurchaseDialog({ open, onClose, saleOrderId,
       setLoading(false)
     })
     return () => { active = false }
-  }, [open, items])
+  }, [open, itemsFingerprint, canViewProduct])
 
   const groups = useMemo(() => {
-    const map = new Map<string, { supplierId: number | null; supplierName: string; warehouseId: number; warehouseName: string; lines: ResolvedLine[] }>()
+    const map = new Map<string, { key: string; supplierId: number | null; supplierName: string; warehouseId: number; warehouseName: string; lines: ResolvedLine[] }>()
     for (const line of resolved) {
       const key = `${line.supplierId ?? 'none'}:${line.warehouseId}`
       const grp = map.get(key) ?? {
+        key,
         supplierId: line.supplierId,
         supplierName: line.supplierName || '未配置默认供应商',
         warehouseId: line.warehouseId,
@@ -90,6 +117,8 @@ export default function SaleShortagePurchaseDialog({ open, onClose, saleOrderId,
   }, [resolved])
 
   const allHaveSupplier = groups.length > 0 && groups.every(g => g.supplierId != null && g.supplierId > 0)
+  const createdGroupKeys = useMemo(() => new Set(createdOrders.map(o => o.groupKey)), [createdOrders])
+  const remainingGroups = useMemo(() => groups.filter(g => !createdGroupKeys.has(g.key)), [groups, createdGroupKeys])
 
   function openPrefilledDraft(group: typeof groups[number]) {
     const key = `${PURCHASE_COPY_PREFIX}${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
@@ -137,11 +166,16 @@ export default function SaleShortagePurchaseDialog({ open, onClose, saleOrderId,
   }
 
   async function handleBatchCreate() {
-    if (!allHaveSupplier) return
+    if (!allHaveSupplier || !remainingGroups.length) return
     setSubmitting(true)
-    const created: { id: number; orderNo: string; supplierName: string; warehouseName: string }[] = []
+    const newlyCreated: { groupKey: string; id: number; orderNo: string; supplierName: string; warehouseName: string }[] = []
     try {
-      for (const grp of groups) {
+      for (const grp of remainingGroups) {
+        let reqKey = groupRequestKeysRef.current.get(grp.key)
+        if (!reqKey) {
+          reqKey = createRequestKey('sale-shortage-po')
+          groupRequestKeysRef.current.set(grp.key, reqKey)
+        }
         const res = await createPurchaseApi({
           supplierId: grp.supplierId!,
           supplierName: grp.supplierName,
@@ -167,15 +201,24 @@ export default function SaleShortagePurchaseDialog({ open, onClose, saleOrderId,
             spec: l.spec ?? null,
             color: l.color ?? null,
           })),
-        }, createRequestKey('sale-shortage-po'))
+        }, reqKey)
         if (res?.id) {
-          created.push({ id: res.id, orderNo: res.orderNo, supplierName: grp.supplierName, warehouseName: grp.warehouseName })
+          newlyCreated.push({ groupKey: grp.key, id: res.id, orderNo: res.orderNo, supplierName: grp.supplierName, warehouseName: grp.warehouseName })
         }
       }
-      setCreatedOrders(created)
-      toast.success(`已创建 ${created.length} 张采购草稿`)
+      if (newlyCreated.length) {
+        setCreatedOrders(prev => [...prev, ...newlyCreated])
+        for (const key of ['purchase', 'fulfillment', 'sale']) void qc.invalidateQueries({ queryKey: [key] })
+        toast.success(`已创建 ${newlyCreated.length} 张采购草稿`)
+      }
     } catch (err) {
-      toast.error((err as Error)?.message || '创建采购草稿失败')
+      if (newlyCreated.length) {
+        setCreatedOrders(prev => [...prev, ...newlyCreated])
+        for (const key of ['purchase', 'fulfillment', 'sale']) void qc.invalidateQueries({ queryKey: [key] })
+        toast.error(`已创建 ${newlyCreated.length} 张草稿，剩余分组创建失败：${(err as Error)?.message || '请重试剩余分组'}`)
+      } else {
+        toast.error((err as Error)?.message || '创建采购草稿失败')
+      }
     } finally {
       setSubmitting(false)
     }
@@ -192,73 +235,80 @@ export default function SaleShortagePurchaseDialog({ open, onClose, saleOrderId,
             <div className="flex items-center justify-center py-8 text-sm text-muted-foreground">
               <Loader2 className="mr-2 h-4 w-4 motion-safe:animate-spin" />正在匹配商品默认供应商与参考进价…
             </div>
-          ) : createdOrders.length > 0 ? (
-            <div className="space-y-2 rounded-md border border-border bg-muted/20 p-3 text-sm">
-              <p className="font-medium text-success-ink">采购草稿已生成，请点击打开补充单价或预计到货日后提交：</p>
-              <div className="flex flex-wrap gap-2">
-                {createdOrders.map(po => (
-                  <Button
-                    key={po.id}
-                    size="sm"
-                    variant="outline"
-                    onClick={() => {
-                      const path = `/purchase/${po.id}`
-                      useWorkspaceStore.getState().addTab({ key: path, path, title: po.orderNo })
-                      onClose()
-                      navigate(path)
-                    }}
-                  >
-                    {po.orderNo}（{po.supplierName} · {po.warehouseName}）
-                  </Button>
-                ))}
-              </div>
-            </div>
           ) : (
             <div className="space-y-3">
-              {groups.map((grp, idx) => (
-                <div key={idx} className="overflow-hidden rounded-md border border-border">
-                  <div className="flex flex-wrap items-center justify-between gap-2 bg-muted/30 px-3 py-2 text-xs">
-                    <span>
-                      供应商：<strong className={grp.supplierId ? 'text-foreground' : 'text-warning-ink'}>{grp.supplierName}</strong>
-                      {' · '}入库仓：<strong>{grp.warehouseName}</strong>
-                    </span>
-                    <Button size="sm" variant="link" className="h-auto p-0 text-xs" onClick={() => openPrefilledDraft(grp)}>
-                      打开预填采购单
-                    </Button>
+              {createdOrders.length > 0 && (
+                <div className="space-y-2 rounded-md border border-border bg-muted/20 p-3 text-sm">
+                  <p className="font-medium text-success-ink">
+                    {remainingGroups.length === 0 ? '采购草稿已全部生成，请点击打开补充单价或预计到货日后提交：' : `已生成 ${createdOrders.length} 张采购草稿（另有 ${remainingGroups.length} 组待重试）：`}
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    {createdOrders.map(po => (
+                      <Button
+                        key={po.id}
+                        size="sm"
+                        variant="outline"
+                        onClick={() => {
+                          const path = `/purchase/${po.id}`
+                          useWorkspaceStore.getState().addTab({ key: path, path, title: po.orderNo })
+                          onClose()
+                          navigate(path)
+                        }}
+                      >
+                        {po.orderNo}（{po.supplierName} · {po.warehouseName}）
+                      </Button>
+                    ))}
                   </div>
-                  <ReportTable className="w-full text-xs">
-                    <thead className="border-t bg-muted/10 text-muted-foreground">
-                      <tr>
-                        <th className="px-3 py-1.5 text-left font-medium">商品</th>
-                        <th className="px-3 py-1.5 text-right font-medium">缺口数量</th>
-                        <th className="px-3 py-1.5 text-right font-medium">参考进价</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y">
-                      {grp.lines.map((l, i) => (
-                        <tr key={`${l.productId}-${i}`}>
-                          <td className="px-3 py-2">
-                            <span className="mr-1.5 font-mono text-muted-foreground">{l.productCode}</span>{l.productName}
-                          </td>
-                          <td className="px-3 py-2 text-right font-medium tabular-nums">{qty(l.shortageQty)} {l.unit}</td>
-                          <td className="px-3 py-2 text-right tabular-nums text-muted-foreground">{l.costPrice > 0 ? `¥${l.costPrice}` : '待填'}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </ReportTable>
                 </div>
-              ))}
+              )}
+              {groups.length === 0 ? (
+                <p className="py-6 text-center text-sm text-muted-foreground">当前没有需要发起采购的缺货商品（请核对仓库现货与在途供应）。</p>
+              ) : remainingGroups.length > 0 && (
+                remainingGroups.map(grp => (
+                  <div key={grp.key} className="overflow-hidden rounded-md border border-border">
+                    <div className="flex flex-wrap items-center justify-between gap-2 bg-muted/30 px-3 py-2 text-xs">
+                      <span>
+                        供应商：<strong className={grp.supplierId ? 'text-foreground' : 'text-warning-ink'}>{grp.supplierName}</strong>
+                        {' · '}入库仓：<strong>{grp.warehouseName}</strong>
+                      </span>
+                      <Button size="sm" variant="link" className="h-auto p-0 text-xs" onClick={() => openPrefilledDraft(grp)}>
+                        打开预填采购单
+                      </Button>
+                    </div>
+                    <ReportTable className="w-full text-xs">
+                      <thead className="border-t bg-muted/10 text-muted-foreground">
+                        <tr>
+                          <th className="px-3 py-1.5 text-left font-medium">商品</th>
+                          <th className="px-3 py-1.5 text-right font-medium">缺口数量</th>
+                          <th className="px-3 py-1.5 text-right font-medium">参考进价</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y">
+                        {grp.lines.map((l, i) => (
+                          <tr key={`${l.productId}-${i}`}>
+                            <td className="px-3 py-2">
+                              <span className="mr-1.5 font-mono text-muted-foreground">{l.productCode}</span>{l.productName}
+                            </td>
+                            <td className="px-3 py-2 text-right font-medium tabular-nums">{qty(l.shortageQty)} {l.unit}</td>
+                            <td className="px-3 py-2 text-right tabular-nums text-muted-foreground">{l.costPrice > 0 ? `¥${l.costPrice}` : '待填'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </ReportTable>
+                  </div>
+                ))
+              )}
             </div>
           )}
         </div>
         <DialogFooter>
           <Button variant="outline" disabled={submitting} onClick={onClose}>关闭</Button>
-          {!loading && !createdOrders.length && groups.length === 1 && (
-            <Button onClick={() => openPrefilledDraft(groups[0])}>去填写采购单</Button>
+          {!loading && remainingGroups.length === 1 && createdOrders.length === 0 && (
+            <Button onClick={() => openPrefilledDraft(remainingGroups[0])}>去填写采购单</Button>
           )}
-          {!loading && !createdOrders.length && groups.length > 1 && allHaveSupplier && (
+          {!loading && remainingGroups.length >= 1 && (groups.length > 1 || createdOrders.length > 0) && allHaveSupplier && (
             <Button disabled={submitting} onClick={() => { void handleBatchCreate() }}>
-              {submitting ? '正在创建草稿…' : `一键生成 ${groups.length} 张采购草稿`}
+              {submitting ? '正在创建草稿…' : (createdOrders.length > 0 ? `重试剩余 ${remainingGroups.length} 张采购草稿` : `一键生成 ${remainingGroups.length} 张采购草稿`)}
             </Button>
           )}
         </DialogFooter>

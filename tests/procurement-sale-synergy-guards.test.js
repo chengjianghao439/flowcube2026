@@ -191,7 +191,40 @@ test('7. 商品 360° 供需总览与入库等待销售单强制校验仓库范�
 
   const deliverySrc = stripWholeLineComments(read('backend/src/modules/fulfillment/fulfillment.delivery.js'))
   assert.match(deliverySrc, /async function inboundWaitingSales\(/)
-  assert.match(deliverySrc, /default_delivery_processing_days/)
+  assert.match(deliverySrc, /SELECT value FROM sys_settings WHERE key_name='default_delivery_processing_days'/)
+
+  const fqSrc = stripWholeLineComments(read('backend/src/modules/fulfillment/fulfillment.query.js'))
+  assert.match(fqSrc, /params\.filter === 'due_soon'/)
+
+  const poLockSrc = stripWholeLineComments(read('backend/src/modules/returns/returns.purchase-lock.js'))
+  assert.match(poLockSrc, /tax_included,\s*tax_rate/)
+
+  const crossPeriodSrc = stripWholeLineComments(read('backend/src/modules/accounting/voucher-purchase-periods.js'))
+  assert.match(crossPeriodSrc, /po\.tax_included,\s*po\.tax_rate/)
+  assert.match(crossPeriodSrc, /baseTaxOverrides/)
+
+  const invProcSrc = stripWholeLineComments(read('backend/src/modules/inventory/inventory.procurement.js'))
+  assert.match(invProcSrc, /COALESCE\(demand\.firm_sale_demand,\s*0\)\s+AS\s+firm_sale_demand/)
+
+  const wtShipSrc = stripWholeLineComments(read('backend/src/modules/warehouse-tasks/warehouse-tasks.ship.js'))
+  const xLockIdx = wtShipSrc.indexOf('SELECT id FROM product_items WHERE id IN (?) ORDER BY id FOR UPDATE')
+  const qtyPrecIdx = wtShipSrc.indexOf('await assertQtyPrecision(conn, shipmentRows')
+  assert.ok(xLockIdx > 0 && qtyPrecIdx > xLockIdx, 'warehouse-tasks.ship.js 采退须先取 product_items FOR UPDATE 再跑 assertQtyPrecision，防止 S→X 锁升级死锁')
+
+  const wtCmdSrc = stripWholeLineComments(read('backend/src/modules/warehouse-tasks/warehouse-tasks.command.js'))
+  assert.match(wtCmdSrc, /PURCHASE_RETURN_CANCEL_REQUIRED/)
+
+  const expRebindSrc = stripWholeLineComments(read('backend/src/utils/expectedStock.js'))
+  const rebindBody2 = expRebindSrc.slice(expRebindSrc.indexOf('async function rebindExpectedBindingWithinTx('))
+  assert.doesNotMatch(rebindBody2, /getExpectedStock\(/, 'rebindExpectedBindingWithinTx 禁止在锁库存后调用全表扫描 PO 的 getExpectedStock')
+
+  const poSvcSrc = stripWholeLineComments(read('backend/src/modules/purchase/purchase.service.js'))
+  const procSvcSrc = stripWholeLineComments(read('backend/src/modules/procurement/procurement.service.js'))
+  assert.match(poSvcSrc, /if \(canSale\)/, 'purchase.service.findById 的 demandSales 必须校验 SALE_ORDER_VIEW')
+  assert.match(procSvcSrc, /if \(canSale && itemIds\.length\)/, 'procurement.service.getPlan 的 demandSales 必须校验 SALE_ORDER_VIEW')
+
+  const voucherSvc2 = stripWholeLineComments(read('backend/src/modules/accounting/accounting.voucher.service.js'))
+  assert.match(voucherSvc2, /c\.status = 4 AND c\.transfer_order_id IS NOT NULL/, '1405 存货对账须纳入调拨在途容器')
 })
 
 test('8. 迁移 318 幂等存在且涵盖含税字段、成本快照、需求溯源与默认加工天数', () => {

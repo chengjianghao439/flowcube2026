@@ -3,8 +3,9 @@ import ListSummary from '@/components/shared/ListSummary'
 import { ProcurementArrivalStatus } from '@/components/shared/ProcurementSupplyExplanation'
 import ProcurementSupplyDetails from '@/components/shared/ProcurementSupplyDetails'
 import { productIdentityColumns } from '@/components/shared/productIdentityColumns'
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
+import { useWorkspaceSearchParams } from '@/hooks/useWorkspaceSearchParams'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import PageHeader from '@/components/shared/PageHeader'
 import DataTable from '@/components/shared/DataTable'
@@ -93,13 +94,20 @@ export default function ReplenishmentPage() {
     onError: (e: Error) => toast.error(e.message),
   })
 
+  const [searchParams] = useWorkspaceSearchParams()
+  const urlKeyword = searchParams.get('keyword') ?? ''
   const [queryOpen, setQueryOpen] = useState(false)
-  // 筛选草稿（查询弹窗）与生效值分离：改草稿不触发请求，点「查询」才生效
-  const [keyword, setKeyword] = useState('')
+  // 筛选草稿（查询弹窗）与生效值分离：改草稿不触发请求，点「查询」才生效；支持从仪表盘等入口携带 ?keyword= 钻取
+  const [keyword, setKeyword] = useState(urlKeyword)
   const [warehouseId, setWarehouseId] = useState<number | null>(null)
   const [warehouseName, setWarehouseName] = useState('')
   const [categoryId, setCategoryId] = useState<number | null>(null)
-  const [applied, setApplied] = useState<{ keyword: string; warehouseId: number | null; categoryId: number | null }>({ keyword: '', warehouseId: null, categoryId: null })
+  const [applied, setApplied] = useState<{ keyword: string; warehouseId: number | null; categoryId: number | null }>({ keyword: urlKeyword, warehouseId: null, categoryId: null })
+  useEffect(() => {
+    if (!urlKeyword) return
+    setKeyword(urlKeyword)
+    setApplied(prev => (prev.keyword === urlKeyword ? prev : { ...prev, keyword: urlKeyword }))
+  }, [urlKeyword])
   const { data: categoryTree = [] } = useCategoryTree()
 
   const { data, isLoading, isFetching, isError, error, refetch } = useQuery({

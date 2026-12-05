@@ -330,19 +330,27 @@ export default function InventoryPage() {
       <td className="px-4 py-3 text-right tabular-nums"><AvailableBadge available={row.available} onHand={row.onHand} /></td>
       <td className="px-4 py-3 text-right tabular-nums">
         {(row.inTransitQty ?? 0) > 0 ? (
-          <Button
-            variant="link"
-            size="sm"
-            className="h-auto p-0 tabular-nums text-primary"
-            title={`采购在途 ${formatQty(row.poInTransitQty ?? 0)}，调拨在途 ${formatQty(row.transferInTransitQty ?? 0)}`}
-            onClick={() => {
-              const path = `/purchase?productId=${row.productId}&productCode=${encodeURIComponent(row.productCode)}&productName=${encodeURIComponent(row.productName)}&warehouseId=${row.warehouseId}&warehouseName=${encodeURIComponent(row.warehouseName)}&range=all`
-              addTab({ key: path, title: `在途采购·${row.productName}`, path })
-              navigate(path)
-            }}
-          >
-            +{formatQty(row.inTransitQty ?? 0)}
-          </Button>
+          can(PERMISSIONS.PURCHASE_ORDER_VIEW) && (row.poInTransitQty ?? 0) > 0 ? (
+            <Button
+              variant="link"
+              size="sm"
+              className="h-auto p-0 tabular-nums text-primary"
+              title={`采购在途 ${formatQty(row.poInTransitQty ?? 0)}，调拨在途 ${formatQty(row.transferInTransitQty ?? 0)}`}
+              onClick={() => {
+                const path = `/purchase?productId=${row.productId}&productCode=${encodeURIComponent(row.productCode)}&productName=${encodeURIComponent(row.productName)}&warehouseId=${row.warehouseId}&warehouseName=${encodeURIComponent(row.warehouseName)}&range=all`
+                if (addTab({ key: path, title: `在途采购·${row.productName}`, path })) navigate(path)
+              }}
+            >
+              +{formatQty(row.inTransitQty ?? 0)}
+            </Button>
+          ) : (
+            <span
+              className="tabular-nums text-muted-foreground"
+              title={`采购在途 ${formatQty(row.poInTransitQty ?? 0)}，调拨在途 ${formatQty(row.transferInTransitQty ?? 0)}`}
+            >
+              +{formatQty(row.inTransitQty ?? 0)}
+            </span>
+          )
         ) : <span className="text-muted-foreground">0</span>}
       </td>
       <td className="px-4 py-3">{row.unit || '—'}</td>

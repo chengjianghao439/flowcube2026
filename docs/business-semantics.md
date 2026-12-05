@@ -449,7 +449,7 @@ PDA 拆分、塑料盒放货与还原必须明确设备身份并有有效非空�
 ## 2026-12-05 采销联动闭环（现货闸门、采退预占、改绑与供需统一）
 
 - **普通单发货前置现货闸门**：`sale.service.ship()` 在创建仓库任务前，按 `(productId, warehouseId)` 排序调用 `assertOutboundPhysicalAvailable`，校验 `未实发已派发量 + 本批发货量 <= 本仓实物可用量`，避免绑定了在途采购的订单下发无货拣货任务；派发前不足直接返回 `409 SALE_OUTBOUND_PHYSICAL_STOCK_INSUFFICIENT`。
-- **普通单部分发货后释放未派发预计绑定与改绑在途采购**：`status = 3`（出库中）的普通销售单可通过 `releaseStock` 按行释放尚未派发的预计绑定量而不改变单头状态；已绑定在途采购的行可通过 `POST /api/sale/:id/rebind-expected` 原子改绑至同仓同商品的其他在途采购单，并保留 `sale_order_events` 轨迹与刷新履约预测。
-- **采购退货确认预占实物库存**：`returns-purchase.service.confirmPR` 按商品升序调用预占引擎写入 `ref_type = 'purchase_return'`、`includeExpected = false` 的实物预占，现货不足抛 `409 PURCHASE_RETURN_STOCK_INSUFFICIENT`；取消退货（非 `pendingCancel`）释放该预占，出库时核销对应预占。
-- **统一供需投影与需求溯源**：共享投影 `utils/supplyDemandProjection.js` 合并采购在途、调拨在途（`status = 3`）、销退待上架、已确认采购退货需求（`status = 2`）与调拨待发出需求（`status = 2`），同时服务补货建议、低库存预警、选品弹窗在途提示、库存总览在途列与商品 360° 供需总览（`GET /api/products/:id/supply-overview`）。补货计划生成与转采购单通过迁移 `318` 的 `procurement_demand_links` 留存需求来源销售单追溯。
+- **普通单部分发货后释放未派发预计绑定与改绑在途采购**：`status = 3`（拣货中）的普通销售单可通过 `releaseStock` 按行释放尚未派发的预计绑定量而不改变单头状态；已绑定在途采购的行可通过 `POST /api/sale/:id/rebind-expected` 原子改绑至同仓同商品的其他在途采购单，并保留 `sale_order_events` 轨迹与刷新履约预测。
+- **采购退货确认预占实物库存**：`returns-purchase.service.confirmPR` 按商品升序调用预占引擎写入 `ref_type = 'purchase_return'`、`includeExpected = false` 的实物预占，现货不足抛 `409 PURCHASE_RETURN_STOCK_INSUFFICIENT`；取消退货（非 `pendingCancel`）释放该预占，出库时核销对应预占；禁止直接取消采购退货出库任务（`409 PURCHASE_RETURN_CANCEL_REQUIRED`），必须从采购退货单发起取消。
+- **统一供需投影与需求溯源**：共享投影 `utils/supplyDemandProjection.js` 合并采购在途、调拨在途（`status = 3`）、销退待上架、已确认采购退货需求（`status = 2`）与调拨待发出需求（`status = 2`），服务补货建议、低库存预警、库存总览在途列与商品 360° 供需总览（`GET /api/products/:id/supply-overview`）；选品弹窗展示已批准采购单在途量与最早预计到货日。补货计划生成与转采购单通过迁移 `318` 的 `procurement_demand_links` 留存需求来源销售单追溯（读取时强制校验 `SALE_ORDER_VIEW` 与完整销售单仓库范围）。
 - **交期承诺与到货联动**：采购改预计到货日支持记录 `reason` 并同步 `order_delivery_commitments` 与履约事件；销售无显式承诺行时回落 `sys_settings.default_delivery_processing_days`（默认 1 天）；收货上架完成后自动记录销售单 `expected_fulfilled` 事件并在入库详情展示 `inboundWaitingSales` 等待销售列表。回归见 `tests/procurement-sale-synergy-guards.test.js`。

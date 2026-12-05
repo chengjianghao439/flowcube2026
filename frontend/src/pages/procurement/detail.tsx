@@ -253,21 +253,31 @@ export default function ProcurementPlanDetailPage() {
                   <td className="px-3 py-2">
                     <div className="space-y-1">
                       <SoftStatusLabel label={it.statusName} tone={ITEM_TONE[it.status] ?? 'draft'} />
-                      {it.purchaseOrderId && <button type="button" className="block max-w-full whitespace-normal [overflow-wrap:anywhere] rounded text-left font-mono text-xs text-primary underline focus-visible:outline focus-visible:outline-ring"
-                        onClick={() => {
-                          const path = `/purchase/${it.purchaseOrderId}`
-                          useWorkspaceStore.getState().addTab({ key: path, path, title: it.purchaseOrderNo || `采购单 #${it.purchaseOrderId}` })
-                          navigate(path)
-                        }}>{it.purchaseOrderNo || `采购单 #${it.purchaseOrderId}`}</button>}
+                      {it.purchaseOrderId && (
+                        can(PERMISSIONS.PURCHASE_ORDER_VIEW) ? (
+                          <button type="button" className="block max-w-full whitespace-normal [overflow-wrap:anywhere] rounded text-left font-mono text-xs text-primary underline focus-visible:outline focus-visible:outline-ring"
+                            onClick={() => {
+                              const path = `/purchase/${it.purchaseOrderId}`
+                              useWorkspaceStore.getState().addTab({ key: path, path, title: it.purchaseOrderNo || `采购单 #${it.purchaseOrderId}` })
+                              navigate(path)
+                            }}>{it.purchaseOrderNo || `采购单 #${it.purchaseOrderId}`}</button>
+                        ) : (
+                          <span className="block font-mono text-xs text-muted-foreground">{it.purchaseOrderNo || `采购单 #${it.purchaseOrderId}`}</span>
+                        )
+                      )}
                       {!!it.demandSales?.length && (
                         <div className="flex flex-wrap gap-1 pt-0.5">
                           {it.demandSales.slice(0, 3).map(ds => (
-                            <button key={ds.saleOrderId} type="button" className="rounded bg-muted/60 px-1.5 py-0.5 font-mono text-[11px] text-primary hover:underline"
-                              onClick={() => {
-                                const path = `/sale/${ds.saleOrderId}`
-                                useWorkspaceStore.getState().addTab({ key: path, path, title: ds.orderNo })
-                                navigate(path)
-                              }}>{ds.orderNo}</button>
+                            can(PERMISSIONS.SALE_ORDER_VIEW) ? (
+                              <button key={ds.saleOrderId} type="button" className="rounded bg-muted/60 px-1.5 py-0.5 font-mono text-[11px] text-primary hover:underline"
+                                onClick={() => {
+                                  const path = `/sale/${ds.saleOrderId}`
+                                  useWorkspaceStore.getState().addTab({ key: path, path, title: ds.orderNo })
+                                  navigate(path)
+                                }}>{ds.orderNo}</button>
+                            ) : (
+                              <span key={ds.saleOrderId} className="rounded bg-muted/60 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">{ds.orderNo}</span>
+                            )
                           ))}
                         </div>
                       )}

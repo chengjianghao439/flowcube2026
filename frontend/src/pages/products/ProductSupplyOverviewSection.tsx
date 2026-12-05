@@ -79,19 +79,19 @@ function ProductSupplyOverviewBody({ productId, unit }: { productId: number; uni
         </div>
         <div className="rounded-md border border-border bg-muted/20 px-3 py-2">
           <p className="text-xs text-muted-foreground">总在库</p>
-          <p className="mt-1 text-base font-semibold tabular-nums">{formatQty(totalOnHand)} {unit}</p>
+          <p className="mt-1 text-base font-semibold tabular-nums">{perms.canInventory ? `${formatQty(totalOnHand)} ${unit}` : '—'}</p>
         </div>
         <div className="rounded-md border border-border bg-muted/20 px-3 py-2">
           <p className="text-xs text-muted-foreground">总可用</p>
-          <p className="mt-1 text-base font-semibold tabular-nums text-success-ink">{formatQty(totalAvailable)} {unit}</p>
+          <p className="mt-1 text-base font-semibold tabular-nums text-success-ink">{perms.canInventory ? `${formatQty(totalAvailable)} ${unit}` : '—'}</p>
         </div>
         <div className="rounded-md border border-border bg-muted/20 px-3 py-2">
           <p className="text-xs text-muted-foreground">总在途供给</p>
-          <p className="mt-1 text-base font-semibold tabular-nums text-primary">{formatQty(totalInTransit)} {unit}</p>
+          <p className="mt-1 text-base font-semibold tabular-nums text-primary">{(perms.canInventory || perms.canPurchase) ? `${formatQty(totalInTransit)} ${unit}` : '—'}</p>
         </div>
         <div className="rounded-md border border-border bg-muted/20 px-3 py-2">
           <p className="text-xs text-muted-foreground">未发销售需求</p>
-          <p className="mt-1 text-base font-semibold tabular-nums text-warning-ink">{formatQty(totalSaleDemand)} {unit}</p>
+          <p className="mt-1 text-base font-semibold tabular-nums text-warning-ink">{perms.canSale ? `${formatQty(totalSaleDemand)} ${unit}` : '—'}</p>
         </div>
       </div>
 
@@ -126,7 +126,7 @@ function ProductSupplyOverviewBody({ productId, unit }: { productId: number; uni
                       <td className="px-3 py-2 text-right tabular-nums text-primary">{formatQty(w.poInTransit)}</td>
                       <td className="px-3 py-2 text-right tabular-nums">{formatQty(w.transferInTransit)}</td>
                       <td className="px-3 py-2 text-right tabular-nums">{formatQty(w.returnPendingPutaway)}</td>
-                      <td className="px-3 py-2 text-right tabular-nums text-warning-ink">{formatQty(w.saleDemand)}</td>
+                      <td className="px-3 py-2 text-right tabular-nums text-warning-ink">{perms.canSale ? formatQty(w.saleDemand) : '—'}</td>
                       <td className="px-3 py-2 text-right tabular-nums">{formatQty(w.purchaseReturnDemand)}</td>
                     </tr>
                   ))}
@@ -145,8 +145,8 @@ function ProductSupplyOverviewBody({ productId, unit }: { productId: number; uni
               <p className="rounded-md border border-border px-3 py-3 text-xs text-muted-foreground">暂无在途采购单。</p>
             ) : (
               <ul className="divide-y divide-border rounded-md border border-border">
-                {incomingPurchases.map(po => (
-                  <li key={po.id}>
+                {incomingPurchases.map((po, idx) => (
+                  <li key={`${po.id}-${idx}`}>
                     <button
                       type="button"
                       onClick={() => openDoc(`/purchase/${po.id}`, po.orderNo)}
@@ -176,8 +176,8 @@ function ProductSupplyOverviewBody({ productId, unit }: { productId: number; uni
               <p className="rounded-md border border-border px-3 py-3 text-xs text-muted-foreground">暂无待发销售单。</p>
             ) : (
               <ul className="divide-y divide-border rounded-md border border-border">
-                {pendingSales.map(so => (
-                  <li key={so.id}>
+                {pendingSales.map((so, idx) => (
+                  <li key={`${so.id}-${idx}`}>
                     <button
                       type="button"
                       onClick={() => openDoc(`/sale/${so.id}`, so.orderNo)}

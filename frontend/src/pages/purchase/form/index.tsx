@@ -150,7 +150,19 @@ export default function PurchaseFormPage() {
   const basePath = tabPath.split('?')[0]
   const isNew = basePath === '/purchase/new' || tabPath === ''
   const purchaseId = isNew ? null : Number(basePath.split('/').pop())
-  const [copyOrder] = useState<Partial<PurchaseOrder> | undefined>(() => (isNew ? consumeCopyDraft(tabPath) : undefined))
+  const copyParam = isNew ? (new URLSearchParams(tabPath.split('?')[1] || '').get('copy') ?? '') : ''
+  const [copySession, setCopySession] = useState<{ key: string; seq: number; order: Partial<PurchaseOrder> | undefined }>(() => ({
+    key: copyParam,
+    seq: 0,
+    order: isNew ? consumeCopyDraft(tabPath) : undefined,
+  }))
+  useEffect(() => {
+    if (!isNew || !copyParam || copyParam === copySession.key) return
+    const nextDraft = consumeCopyDraft(tabPath)
+    if (nextDraft) {
+      setCopySession(prev => ({ key: copyParam, seq: prev.seq + 1, order: nextDraft }))
+    }
+  }, [isNew, copyParam, copySession.key, tabPath])
 
   function closeTab(targetPath = '/purchase') {
     const { removeTab } = useWorkspaceStore.getState()
@@ -158,7 +170,7 @@ export default function PurchaseFormPage() {
     navigate(getWorkspaceListPath(targetPath))
   }
 
-  if (isNew) return <FormView closeTab={closeTab} tabPath={tabPath} copyOrder={copyOrder} />
+  if (isNew) return <FormView key={`new-${copySession.seq}`} closeTab={closeTab} tabPath={tabPath} copyOrder={copySession.order} />
   return <DetailView purchaseId={purchaseId!} closeTab={closeTab} tabPath={tabPath} />
 }
 
@@ -190,6 +202,7 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
   })
   const [taxIncluded, setTaxIncluded] = useState<boolean>(Boolean(seedOrder?.taxIncluded))
   const [taxRate, setTaxRate] = useState<string>(() => {
+    if (seedOrder?.taxIncluded && seedOrder.taxRate != null) return String(Number(seedOrder.taxRate))
     const rate = Number(seedOrder?.taxRate || 0)
     return rate > 0 ? String(rate) : '0.13'
   })
@@ -229,11 +242,11 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
   useEffect(() => () => { focusEpoch.current++ }, [])
   // 编辑态：初始值本就非空，"是否非空"不能代表"是否改过"；改成与编辑开始时的快照比较
   // 明细行只比对用户可改字段（units 是多计量单位投影，编辑态由接口异步回填）
-  const dirtyComparable = () => JSON.stringify({ supplierId, warehouseId, expectedDate, remark, items: dirtyItems(items.map(({ priceWarning: _warning, originalAmount: _amount, unitReadFailed: _unitError, ...item }) => item)) })
+  const dirtyComparable = () => JSON.stringify({ supplierId, warehouseId, expectedDate, taxIncluded, taxRate: taxIncluded ? taxRate : '0', remark, items: dirtyItems(items.map(({ priceWarning: _warning, originalAmount: _amount, unitReadFailed: _unitError, ...item }) => item)) })
   const editSnapshotRef = useRef(isEdit ? dirtyComparable() : null)
   const isDirty = isEdit
     ? dirtyComparable() !== editSnapshotRef.current
-    : !!(supplierId || warehouseId || expectedDate || remark || items.length)
+    : !!(supplierId || warehouseId || expectedDate || taxIncluded || remark || items.length)
   const dirtyKey = buildWorkspaceTabRegistrationFromPath(tabPath).key
   useDirtyGuard(dirtyKey, isDirty)
 
@@ -393,6 +406,12 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
       return
     }
     const parsedTaxRate = taxIncluded ? Math.max(0, Math.min(1, Number(taxRate) || 0)) : 0
+    const submittedProductIds = new Set(parsedItems.map(it => Number(it.productId)))
+    const filteredDemandLinks = (!isEdit && demandLinks?.length)
+      ? demandLinks
+        .filter(l => submittedProductIds.has(Number(l.productId)) && Number(l.warehouseId || warehouseId) === +warehouseId)
+        .map(l => ({ ...l, warehouseId: +warehouseId }))
+      : undefined
     const payload = {
       supplierId: +supplierId,
       supplierName,
@@ -402,7 +421,7 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
       taxIncluded,
       taxRate: parsedTaxRate,
       remark: remark || undefined,
-      ...(!isEdit && demandLinks?.length ? { demandLinks } : {}),
+      ...(filteredDemandLinks?.length ? { demandLinks: filteredDemandLinks } : {}),
       items: parsedItems.map(({ _key, units, priceWarning, originalAmount, unitReadFailed, conversionRate, quantityInput, allowDecimal: _allowDecimal, ...rest }) => rest),
     }
     try {
@@ -591,6 +610,9 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
                   <Select value={taxRate} onValueChange={setTaxRate}>
                     <SelectTrigger id={fieldId('tax-rate')} className="h-8 w-28"><SelectValue /></SelectTrigger>
                     <SelectContent>
+                      {!['0.13', '0.09', '0.06', '0.03', '0.01'].includes(taxRate) && (
+                        <SelectItem value={taxRate}>{Math.round(Number(taxRate) * 10000) / 100}%</SelectItem>
+                      )}
                       <SelectItem value="0.13">13%</SelectItem>
                       <SelectItem value="0.09">9%</SelectItem>
                       <SelectItem value="0.06">6%</SelectItem>
@@ -699,6 +721,7 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
   const [bindingConflict, setBindingConflict] = useState<{ message: string; bindings: { saleOrderId: number; orderNo: string; boundQty: number }[] } | null>(null)
   const { can } = usePermission()
   const [waitingImpacts, setWaitingImpacts] = useState<PurchaseFulfillmentImpact[]>([])
+  const [fulfillmentTick, setFulfillmentTick] = useState(0)
   const orderStatus = order?.status
   useEffect(() => {
     if (!isActiveTab || orderStatus == null || ![2, 5].includes(orderStatus) || !(purchaseId > 0)) {
@@ -711,7 +734,7 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
       .then(doc => { if (alive) setWaitingImpacts(Array.isArray(doc?.impacts) ? doc.impacts : []) })
       .catch(() => { if (alive) setWaitingImpacts(prev => (prev.length ? [] : prev)) })
     return () => { alive = false; controller.abort() }
-  }, [isActiveTab, orderStatus, purchaseId])
+  }, [isActiveTab, orderStatus, purchaseId, fulfillmentTick])
   function handleBindingConflictError(err: unknown) {
     const e = err as { code?: string; message?: string; data?: { bindings?: { saleOrderId: number; orderNo: string; boundQty: number }[] }; response?: { data?: { code?: string; message?: string; data?: { bindings?: { saleOrderId: number; orderNo: string; boundQty: number }[] } } } }
     const code = e?.code ?? e?.response?.data?.code
@@ -845,6 +868,8 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
                     supplierName: order.supplierName,
                     warehouseId: order.warehouseId,
                     warehouseName: order.warehouseName,
+                    taxIncluded: order.taxIncluded,
+                    taxRate: order.taxRate,
                     remark: `复制自 ${order.orderNo}`,
                     items: order.items ?? [],
                   }))
@@ -1044,19 +1069,29 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
             <OrderFact label="需求来源销售单" className="col-span-full">
               <span className="inline-flex flex-wrap items-center gap-2 align-middle">
                 {order.demandSales.map(ds => (
-                  <button
-                    key={ds.saleOrderId}
-                    type="button"
-                    onClick={() => {
-                      const path = `/sale/${ds.saleOrderId}`
-                      useWorkspaceStore.getState().addTab({ key: path, path, title: ds.orderNo })
-                      navigate(path)
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-border px-2 py-1 text-xs font-medium text-foreground transition-colors hover:border-primary hover:bg-muted/30"
-                  >
-                    <span className="font-mono">{ds.orderNo}</span>
-                    <span className="text-muted-foreground">{ds.customerName} · 需求 {ds.demandQty}</span>
-                  </button>
+                  can(PERMISSIONS.SALE_ORDER_VIEW) ? (
+                    <button
+                      key={ds.saleOrderId}
+                      type="button"
+                      onClick={() => {
+                        const path = `/sale/${ds.saleOrderId}`
+                        useWorkspaceStore.getState().addTab({ key: path, path, title: ds.orderNo })
+                        navigate(path)
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-border px-2 py-1 text-xs font-medium text-foreground transition-colors hover:border-primary hover:bg-muted/30"
+                    >
+                      <span className="font-mono">{ds.orderNo}</span>
+                      <span className="text-muted-foreground">{ds.customerName} · 需求 {ds.demandQty}</span>
+                    </button>
+                  ) : (
+                    <span
+                      key={ds.saleOrderId}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-border px-2 py-1 text-xs font-medium text-foreground"
+                    >
+                      <span className="font-mono">{ds.orderNo}</span>
+                      <span className="text-muted-foreground">需求 {ds.demandQty}</span>
+                    </span>
+                  )
                 ))}
               </span>
             </OrderFact>
@@ -1206,6 +1241,7 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
                   onSuccess: () => {
                     toast.success('预计到货日已更新')
                     setExpectedDateDialogOpen(false)
+                    setFulfillmentTick(t => t + 1)
                     void refetch()
                   },
                 },
@@ -1230,12 +1266,14 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
                   <span className="font-mono font-medium">{b.orderNo}</span>
                   <span className="ml-2 text-xs text-muted-foreground">绑定量 {b.boundQty}</span>
                 </div>
-                <Button size="sm" variant="outline" onClick={() => {
-                  const path = `/sale/${b.saleOrderId}?focus=fulfillment`
-                  useWorkspaceStore.getState().addTab({ key: `/sale/${b.saleOrderId}`, path, title: b.orderNo })
-                  setBindingConflict(null)
-                  navigate(path)
-                }}>去解绑 / 改绑</Button>
+                {can(PERMISSIONS.SALE_ORDER_VIEW) && (
+                  <Button size="sm" variant="outline" onClick={() => {
+                    const path = `/sale/${b.saleOrderId}?focus=fulfillment`
+                    useWorkspaceStore.getState().addTab({ key: `/sale/${b.saleOrderId}`, path, title: b.orderNo })
+                    setBindingConflict(null)
+                    navigate(path)
+                  }}>去解绑 / 改绑</Button>
+                )}
               </div>
             ))}
           </div>

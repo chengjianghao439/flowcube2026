@@ -57,19 +57,35 @@ export function OrderFulfillmentPanel({ type, id }: {
   const [rebindQty, setRebindQty] = useState('')
   const [rebindCandidates, setRebindCandidates] = useState<{ id: number; orderNo: string; supplierName: string; expectedDate?: string }[]>([])
   const [rebindLoading, setRebindLoading] = useState(false)
+  const rebindEpoch = useRef(0)
+  const rebindReqRef = useRef<{ signature: string; key: string }>({ signature: '', key: '' })
+  const parsedRebindQty = rebindQty.trim() ? Number(rebindQty) : NaN
+  const rebindQtyError = !rebindTarget
+    ? null
+    : (!Number.isFinite(parsedRebindQty) || parsedRebindQty <= 0)
+      ? '请输入大于 0 的改绑数量'
+      : parsedRebindQty > rebindTarget.boundQty + 1e-6
+        ? `改绑数量不能超过当前绑定量 ${rebindTarget.boundQty}`
+        : null
   const rebindMutation = useMutation({
     mutationFn: async () => {
       if (!rebindTarget || !rebindToPoId) throw new Error('请选择目标采购单')
-      const parsedQty = rebindQty.trim() ? Number(rebindQty) : undefined
-      return rebindExpectedPurchaseApi(id, {
+      if (rebindQtyError) throw new Error(rebindQtyError)
+      const payload = {
         fromPurchaseOrderId: rebindTarget.fromPurchaseOrderId,
         toPurchaseOrderId: Number(rebindToPoId),
         productId: rebindTarget.productId,
         warehouseId: rebindTarget.warehouseId,
-        ...(parsedQty != null && Number.isFinite(parsedQty) && parsedQty > 0 ? { qty: parsedQty } : {}),
-      }, createRequestKey('sale-rebind'))
+        qty: parsedRebindQty,
+      }
+      const sig = JSON.stringify({ id, payload })
+      if (sig !== rebindReqRef.current.signature) {
+        rebindReqRef.current = { signature: sig, key: createRequestKey('sale-rebind') }
+      }
+      return rebindExpectedPurchaseApi(id, payload, rebindReqRef.current.key)
     },
     onSuccess: (res) => {
+      rebindReqRef.current = { signature: '', key: '' }
       toast.success(`已改绑 ${res.movedQty}：${res.fromOrderNo} → ${res.toOrderNo}`)
       setRebindTarget(null)
       for (const key of ['fulfillment', 'sale', 'purchase', 'document-activity']) void qc.invalidateQueries({ queryKey: [key] })
@@ -77,6 +93,7 @@ export function OrderFulfillmentPanel({ type, id }: {
     onError: (err: Error) => toast.error(err.message),
   })
   async function openRebind(target: NonNullable<typeof rebindTarget>) {
+    const epoch = ++rebindEpoch.current
     setRebindTarget(target)
     setRebindToPoId('')
     setRebindQty(String(target.boundQty))
@@ -84,11 +101,12 @@ export function OrderFulfillmentPanel({ type, id }: {
     setRebindLoading(true)
     try {
       const res = await getPurchaseListApi({ status: 2, productId: target.productId, warehouseId: target.warehouseId, page: 1, pageSize: 50 })
+      if (rebindEpoch.current !== epoch) return
       setRebindCandidates((res.list || []).filter(po => Number(po.id) !== target.fromPurchaseOrderId))
     } catch {
-      setRebindCandidates([])
+      if (rebindEpoch.current === epoch) setRebindCandidates([])
     } finally {
-      setRebindLoading(false)
+      if (rebindEpoch.current === epoch) setRebindLoading(false)
     }
   }
   const mutation = useMutation({
@@ -301,11 +319,12 @@ export function OrderFulfillmentPanel({ type, id }: {
           <div className="space-y-1.5">
             <Label>改绑数量（{rebindTarget?.unit}）</Label>
             <Input type="number" step="0.01" min="0.01" max={rebindTarget?.boundQty} value={rebindQty} onChange={e => setRebindQty(e.target.value)} />
+            {rebindQtyError && <p role="alert" className="text-xs text-destructive-ink">{rebindQtyError}</p>}
           </div>
         </div>
         <DialogFooter>
           <Button variant="outline" disabled={rebindMutation.isPending} onClick={() => setRebindTarget(null)}>取消</Button>
-          <Button disabled={rebindMutation.isPending || !rebindToPoId} onClick={() => rebindMutation.mutate()}>
+          <Button disabled={rebindMutation.isPending || !rebindToPoId || !!rebindQtyError} onClick={() => rebindMutation.mutate()}>
             {rebindMutation.isPending ? '改绑中…' : '确认改绑'}
           </Button>
         </DialogFooter>

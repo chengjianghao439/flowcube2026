@@ -2,6 +2,8 @@ import { ReportTable } from '@/components/shared/ReportTable'
 import { qty as formatQty } from '@/lib/format'
 import { Fragment } from 'react'
 import type { ProcurementSupply } from '@/api/procurement-supply'
+import { usePermission } from '@/hooks/usePermission'
+import { PERMISSIONS } from '@/lib/permission-codes'
 
 // 数量统一走 lib/format 的 qty（整数不补零、小数保留有效位），这里只负责拼单位
 const qty = (value: number | undefined | null, unit = '') => {
@@ -31,6 +33,9 @@ function Values({ rows, unit }: { rows: [string, number | undefined][]; unit: st
 }
 
 export function ProcurementSupplyExplanation({ supply: r, snapshot, mode = 'plan' }: Props) {
+  const { can } = usePermission()
+  const canSale = can(PERMISSIONS.SALE_ORDER_VIEW)
+  const canPurchase = can(PERMISSIONS.PURCHASE_ORDER_VIEW)
   const bufferLabel = mode === 'replenishment' ? '目标库存（已含安全库存）' : '安全库存'
   const comparison: [string, keyof ProcurementSupply][] = [
     ['未发销售', 'confirmedDemand'], ['预测需求', 'forecastDemand'], ['实物库存', 'onHand'], ['在途采购', 'inTransit'],
@@ -63,10 +68,26 @@ export function ProcurementSupplyExplanation({ supply: r, snapshot, mode = 'plan
         ['其他待处理采购计划',r.planCoverage],['采购单草稿',r.draftCoverage],['待处理覆盖合计',r.provisionalCoverage],
       ]} /></section>
       <p className="text-xs leading-5 text-muted-foreground">净需求 = max（0，需求基数 + {mode === 'replenishment' ? '目标库存' : '安全库存'} − 实物 − 在途采购 − 待处理覆盖）。计划只计未转换部分；取消或减量后释放覆盖。{mode === 'plan' ? '当前计划待处理行不计入其他计划。' : ''}生成和转换时由后端重新核对。</p>
-      <div className="flex flex-wrap gap-3 border-t pt-2 text-xs">
-        <a className="text-primary underline underline-offset-2" href={`#/sale?productId=${r.productId}`}>查看相关销售单</a>
-        <a className="text-primary underline underline-offset-2" href={`#/purchase?productId=${r.productId}`}>查看相关采购单</a>
-      </div>
+      {(canSale || canPurchase) && (
+        <div className="flex flex-wrap gap-3 border-t pt-2 text-xs">
+          {canSale && (
+            <a
+              className="text-primary underline underline-offset-2"
+              href={`#/sale?productId=${r.productId}&warehouseId=${r.warehouseId}&range=all`}
+            >
+              查看相关销售单
+            </a>
+          )}
+          {canPurchase && (
+            <a
+              className="text-primary underline underline-offset-2"
+              href={`#/purchase?productId=${r.productId}&warehouseId=${r.warehouseId}&range=all`}
+            >
+              查看相关采购单
+            </a>
+          )}
+        </div>
+      )}
     </div></details>
   </div>
 }

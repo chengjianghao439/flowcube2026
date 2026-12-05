@@ -159,6 +159,9 @@ export default function ReportsPage() {
   const totalPurchaseCompare = compareRows.reduce((s, r) => s + r.purchaseAmount, 0)
   const totalSaleCompare = compareRows.reduce((s, r) => s + r.saleAmount, 0)
 
+  const compareHasBothData = !!purchaseQ.data && !!saleQ.data
+  const compareHasError = purchaseQ.isError || saleQ.isError
+  const compareError = purchaseQ.error ?? saleQ.error
   const activeQ = tab === 'purchase' ? purchaseQ : tab === 'sale' ? saleQ : tab === 'compare' ? (purchaseQ.isError ? purchaseQ : saleQ) : invQ
 
   return (
@@ -226,11 +229,18 @@ export default function ReportsPage() {
 
         <ReportQueryFeedback
           title="经营总览报表"
-          hasData={!!activeQ.data}
-          isError={activeQ.isError}
-          isFetching={activeQ.isFetching}
-          error={activeQ.error}
-          onRetry={() => void activeQ.refetch()}
+          hasData={tab === 'compare' ? compareHasBothData : !!activeQ.data}
+          isError={tab === 'compare' ? compareHasError : activeQ.isError}
+          isFetching={tab === 'compare' ? (purchaseQ.isFetching || saleQ.isFetching) : activeQ.isFetching}
+          error={tab === 'compare' ? compareError : activeQ.error}
+          onRetry={() => {
+            if (tab === 'compare') {
+              void purchaseQ.refetch()
+              void saleQ.refetch()
+            } else {
+              void activeQ.refetch()
+            }
+          }}
         />
 
         <KeepAliveSection active={tab === 'purchase' && (!purchaseQ.isError || !!purchaseQ.data)}>
@@ -258,7 +268,12 @@ export default function ReportsPage() {
                       rowKey="rank"
                       emptyText="暂无数据"
                       onRowDoubleClick={canOpenWorkbenchPath('/purchase', can)
-                        ? row => openDrillPath(`/purchase?keyword=${encodeURIComponent(row.supplierName)}&${buildRangeSuffix()}`, `采购·${row.supplierName}`)
+                        ? row => {
+                          const params = new URLSearchParams()
+                          if (row.supplierId) params.set('supplierId', String(row.supplierId))
+                          params.set('supplierName', row.supplierName)
+                          openDrillPath(`/purchase?${params.toString()}&${buildRangeSuffix()}`, `采购·${row.supplierName}`)
+                        }
                         : undefined}
                     />
                   </div>
@@ -277,7 +292,13 @@ export default function ReportsPage() {
                     rowKey="rank"
                     emptyText="暂无数据"
                     onRowDoubleClick={canOpenWorkbenchPath('/purchase', can)
-                      ? row => openDrillPath(`/purchase?keyword=${encodeURIComponent(row.productCode || row.productName)}&${buildRangeSuffix()}`, `采购·${row.productName}`)
+                      ? row => {
+                        const params = new URLSearchParams()
+                        if (row.productId) params.set('productId', String(row.productId))
+                        if (row.productCode) params.set('productCode', row.productCode)
+                        params.set('productName', row.productName)
+                        openDrillPath(`/purchase?${params.toString()}&${buildRangeSuffix()}`, `采购·${row.productName}`)
+                      }
                       : undefined}
                   />
                 </div>
@@ -360,7 +381,7 @@ export default function ReportsPage() {
           </div>
         </KeepAliveSection>
 
-        <KeepAliveSection active={tab === 'compare' && ((!purchaseQ.isError && !saleQ.isError) || !!(purchaseQ.data || saleQ.data))}>
+        <KeepAliveSection active={tab === 'compare' && !compareHasError && compareHasBothData}>
           <div className="space-y-4">
             {(purchaseQ.isLoading || saleQ.isLoading) && <p role="status" className="py-12 text-center text-muted-foreground">加载中…</p>}
             {!purchaseQ.isLoading && !saleQ.isLoading && (

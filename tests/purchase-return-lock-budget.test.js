@@ -121,7 +121,7 @@ function fixture({ waitBudget = false, legacy = false, orphan = false, driftPR =
     '../../constants/warehouseTaskStatus': warehouseStatus, '../../utils/requestContext': { getRequestId: () => null }, '../../utils/operationRequest': request,
     './returns.helpers': returnHelpers,
     '../../utils/warehouseScope': scope, '../../utils/unitConversion': { foldEntryItems: async (_conn, items) => items.map(i => ({ ...i, entryQty: i.quantity, conversionRate: 1 })) }, '../../utils/pagination': {},
-    './returns.purchase-lock': locks, '../warehouse-tasks/warehouse-tasks.service': taskSvc,
+    './returns.purchase-lock': locks, '../warehouse-tasks/warehouse-tasks.service': taskSvc, '../../utils/qtyPrecision': qtyPrecision,
     '../../engine/reservationEngine': { reserve: async actual => { assert.equal(actual, conn); events.push('reserve') }, releaseByRef: async actual => { assert.equal(actual, conn); events.push('release') } },
   })
   const ship = load('modules/warehouse-tasks/warehouse-tasks.ship.js', {

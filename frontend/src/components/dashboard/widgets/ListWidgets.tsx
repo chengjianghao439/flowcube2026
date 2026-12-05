@@ -1,5 +1,6 @@
 import { approvalSource, approvalNavigationPath, pendingApprovalRowKey, pendingApprovalProgress, pendingApprovalTime, pendingApprovalAmountLabel, pendingApprovalAmount } from '@/lib/approvalBusiness'
 import { usePermission } from '@/hooks/usePermission'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import { useNavigate } from 'react-router-dom'
 import {
   AlertTriangle, Truck, ScanLine, HandCoins, Wallet, ListTodo, Users, Building2, TriangleAlert, ChevronRight, ClipboardCheck,
@@ -22,35 +23,55 @@ const scroll = 'space-y-1'
 // —— 低库存预警（dashboard.view）——
 export function ListLowStock() {
   const { data, isLoading, error, refetch } = useLowStock(10)
+  const { can } = usePermission()
+  const canReplenish = can(PERMISSIONS.REPORT_VIEW)
   const navigate = useNavigate()
   const addTab = useWorkspaceStore(s => s.addTab)
   function openReplenishment(code: string, name: string) {
+    if (!canReplenish) return
     const path = `/reports/replenishment?keyword=${encodeURIComponent(code || name)}`
-    addTab({ key: path, title: '补货建议', path })
-    navigate(path)
+    if (addTab({ key: path, title: '补货建议', path })) navigate(path)
   }
   return (
     <WidgetShell loading={isLoading} error={error} onRetry={() => void refetch()} title="低库存预警" icon={AlertTriangle} tone="danger" scrollBody
       action={data && data.length > 0 ? <SoftStatusLabel label={`本卡 ${data.length} 项`} tone="danger" /> : undefined}>
       {!data?.length ? <p className={EMPTY_HINT}>暂无低库存商品</p> : (
         <div className={scroll}>
-          <p className="pb-2 text-xs leading-5 text-muted-foreground">实物库存 ≤ 10，最多展示 20 项；点击可直接进入补货建议。</p>
+          <p className="pb-2 text-xs leading-5 text-muted-foreground">
+            实物库存 ≤ 10，最多展示 20 项{canReplenish ? '；点击可直接进入补货建议。' : '。'}
+          </p>
           {data.map((item, index) => (
-            <button
-              key={`${item.id}-${item.warehouseName}-${index}`}
-              type="button"
-              onClick={() => openReplenishment(item.code, item.name)}
-              className="flex w-full flex-wrap items-center justify-between gap-2 dashboard-row-action border-b border-border px-1 py-3 text-left text-sm"
-            >
-              <div className="min-w-0 flex-1">
-                <span className="font-medium text-foreground">{item.name}</span>
-                <span className="mt-1 block text-xs text-muted-foreground">{item.code}</span>
+            canReplenish ? (
+              <button
+                key={`${item.id}-${item.warehouseName}-${index}`}
+                type="button"
+                onClick={() => openReplenishment(item.code, item.name)}
+                className="flex w-full flex-wrap items-center justify-between gap-2 dashboard-row-action border-b border-border px-1 py-3 text-left text-sm"
+              >
+                <div className="min-w-0 flex-1">
+                  <span className="font-medium text-foreground">{item.name}</span>
+                  <span className="mt-1 block text-xs text-muted-foreground">{item.code}</span>
+                </div>
+                <div className="flex shrink-0 flex-col items-end gap-1">
+                  <span className="text-xs text-muted-foreground">{item.warehouseName}</span>
+                  <SoftStatusLabel label={`${item.quantity} ${item.unit}`} tone="danger" />
+                </div>
+              </button>
+            ) : (
+              <div
+                key={`${item.id}-${item.warehouseName}-${index}`}
+                className="flex w-full flex-wrap items-center justify-between gap-2 border-b border-border px-1 py-3 text-left text-sm"
+              >
+                <div className="min-w-0 flex-1">
+                  <span className="font-medium text-foreground">{item.name}</span>
+                  <span className="mt-1 block text-xs text-muted-foreground">{item.code}</span>
+                </div>
+                <div className="flex shrink-0 flex-col items-end gap-1">
+                  <span className="text-xs text-muted-foreground">{item.warehouseName}</span>
+                  <SoftStatusLabel label={`${item.quantity} ${item.unit}`} tone="danger" />
+                </div>
               </div>
-              <div className="flex shrink-0 flex-col items-end gap-1">
-                <span className="text-xs text-muted-foreground">{item.warehouseName}</span>
-                <SoftStatusLabel label={`${item.quantity} ${item.unit}`} tone="danger" />
-              </div>
-            </button>
+            )
           ))}
         </div>
       )}
@@ -61,6 +82,8 @@ export function ListLowStock() {
 // —— 到货看板（dashboard.view）——
 export function BoardIncoming() {
   const { data, isLoading, error, refetch } = useIncomingPurchases()
+  const { can } = usePermission()
+  const canPurchase = can(PERMISSIONS.PURCHASE_ORDER_VIEW)
   const navigate = useNavigate()
   const addTab = useWorkspaceStore(s => s.addTab)
   const total = data ? data.dueToday.length + data.dueThisWeek.length + data.overdue.length : 0
@@ -70,9 +93,9 @@ export function BoardIncoming() {
     { key: 'dueThisWeek' as const, label: '本周待到货', tone: 'text-foreground' },
   ])
   function openPurchase(id: number, orderNo: string) {
+    if (!canPurchase) return
     const path = `/purchase/${id}`
-    addTab({ key: path, title: orderNo, path })
-    navigate(path)
+    if (addTab({ key: path, title: orderNo, path })) navigate(path)
   }
   return (
     <WidgetShell loading={isLoading} error={error} onRetry={() => void refetch()} title="到货看板" icon={Truck} tone="warning" scrollBody
@@ -85,23 +108,41 @@ export function BoardIncoming() {
               {!data?.[col.key].length ? <p className="text-xs text-muted-foreground">无</p> : (
                 <div className="space-y-1">
                   {data[col.key].map(po => (
-                    <button
-                      key={po.id}
-                      type="button"
-                      onClick={() => openPurchase(po.id, po.orderNo)}
-                      className="block w-full dashboard-row-action border-b border-border px-1 py-2.5 text-left text-xs"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere] font-medium text-primary">{po.orderNo}</span>
-                        <span className="shrink-0 text-muted-foreground">{formatDisplayDate(po.expectedDate)}</span>
+                    canPurchase ? (
+                      <button
+                        key={po.id}
+                        type="button"
+                        onClick={() => openPurchase(po.id, po.orderNo)}
+                        className="block w-full dashboard-row-action border-b border-border px-1 py-2.5 text-left text-xs"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere] font-medium text-primary">{po.orderNo}</span>
+                          <span className="shrink-0 text-muted-foreground">{formatDisplayDate(po.expectedDate)}</span>
+                        </div>
+                        <div className="mt-0.5 flex flex-wrap items-center justify-between gap-1.5">
+                          <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere] text-muted-foreground">{po.supplierName}</span>
+                          {(po.waitingSaleCount ?? 0) > 0 && (
+                            <SoftStatusLabel label={`影响 ${po.waitingSaleCount} 单销售`} tone="warning" />
+                          )}
+                        </div>
+                      </button>
+                    ) : (
+                      <div
+                        key={po.id}
+                        className="block w-full border-b border-border px-1 py-2.5 text-left text-xs"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere] font-medium text-foreground">{po.orderNo}</span>
+                          <span className="shrink-0 text-muted-foreground">{formatDisplayDate(po.expectedDate)}</span>
+                        </div>
+                        <div className="mt-0.5 flex flex-wrap items-center justify-between gap-1.5">
+                          <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere] text-muted-foreground">{po.supplierName}</span>
+                          {(po.waitingSaleCount ?? 0) > 0 && (
+                            <SoftStatusLabel label={`影响 ${po.waitingSaleCount} 单销售`} tone="warning" />
+                          )}
+                        </div>
                       </div>
-                      <div className="mt-0.5 flex flex-wrap items-center justify-between gap-1.5">
-                        <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere] text-muted-foreground">{po.supplierName}</span>
-                        {(po.waitingSaleCount ?? 0) > 0 && (
-                          <SoftStatusLabel label={`影响 ${po.waitingSaleCount} 单销售`} tone="warning" />
-                        )}
-                      </div>
-                    </button>
+                    )
                   ))}
                 </div>
               )}

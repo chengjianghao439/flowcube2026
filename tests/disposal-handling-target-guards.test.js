@@ -107,6 +107,7 @@ function fixture(options = {}) {
         if (sql.includes('AS remaining')) return [[{ remaining: sql.includes('COUNT') ? 0 : state.item?.reserved_qty || 0 }]]
         if (sql.includes('AS total')) return [[{ total: state.item?.amount || 0 }]]
         if (sql.includes('AS amount')) return [[{ amount: (state.item?.shipped_qty || 0) * (state.item?.unit_price || 0) }]]
+        if (sql.includes('AS cost_snapshot')) return [[{ cost_snapshot: state.item?.cost_snapshot ?? null }]]
         let rows = [...(state.item ? (options.duplicateItem ? [state.item, { ...state.item, id: 502 }] : [state.item]) : []), ...state.extraItems]
         if (sql.includes('dispatched_qty < LEAST(reserved_qty, quantity)')) rows = rows.filter(row => Number(row.dispatched_qty) < Math.min(Number(row.quantity), Number(row.reserved_qty)))
         return [rows.map(row => project(sql, row))]
@@ -136,7 +137,7 @@ function fixture(options = {}) {
       if (sql.startsWith('UPDATE sale_order_items soi JOIN product_items')) return [{ affectedRows: 1 }]
       if (sql.startsWith('UPDATE sale_order_items soi JOIN sale_orders')) return [{ affectedRows: 1 }]
       if (sql.startsWith('UPDATE warehouse_task_items wti JOIN product_items')) return [{ affectedRows: 1 }]
-      if (sql.startsWith('SELECT COALESCE(SUM(wti.picked_qty)')) return [[{ qty: 0, val: 0 }]]
+      if (sql.startsWith('SELECT COALESCE(SUM(') && sql.includes('FROM warehouse_task_items wti')) return [[{ qty: 0, val: 0 }]]
       if (sql.startsWith('SELECT id FROM sale_credit_overrides')) return [[]]
       if (sql.startsWith('SELECT wti.product_id, wt.warehouse_id')) return [[]]
       if (sql.startsWith('UPDATE sale_order_items soi SET soi.cost_snapshot')) return [{ affectedRows: 1 }]
