@@ -23,6 +23,7 @@ function load(code = fs.readFileSync(file, 'utf8'), dateHelpers = helpers, turno
     './reports.helpers': dateHelpers,
     '../../utils/saleDocumentScope': scopeModule.exports,
     '../../utils/backendTime': { beijingTodayYmd: () => '2026-11-18' },
+    '../../utils/costBasis': require('../backend/src/utils/costBasis'),
     '../inventory/inventoryProjection': projection,
     '../../utils/warehouseScope': { scopeFilter: (ids, column) => !Array.isArray(ids) ? { sql: '', params: [] } : !ids.length ? { sql: ' AND 1=0', params: [] } : { sql: ` AND ${column} IN (?)`, params: [ids] } },
   }

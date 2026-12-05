@@ -92,20 +92,19 @@ test('未操作的销售详情隐藏后不登记未保存更改', async () => {
   }
 })
 
-test('首次打开旧发货安排链接进入订单信息，不挂载退役面板', () => {
+test('首次打开供需与交期链接进入供需与交期标签', () => {
   render(buildWorkspaceTabRegistration('/sale/12', '?focus=fulfillment').path)
-  expect(tab('订单信息')?.getAttribute('aria-pressed')).toBe('true')
-  expect(retiredPanel).not.toHaveBeenCalled()
+  expect(tab('供需与交期')?.getAttribute('aria-pressed')).toBe('true')
 })
 
-test('已打开订单收到旧安排链接返回其订单信息，其他订单的链接不影响本单', () => {
+test('已打开订单收到供需与交期链接切换到供需与交期，其他订单的链接不影响本单', () => {
   window.history.replaceState({}, '', '/#/sale/13?focus=fulfillment')
   render()
   act(() => tab('作业进度').click())
   navigate(13)
   expect(tab('作业进度').getAttribute('aria-pressed')).toBe('true')
   render(buildWorkspaceTabRegistration('/sale/12', '?focus=fulfillment').path)
-  expect(tab('订单信息')?.getAttribute('aria-pressed')).toBe('true')
+  expect(tab('供需与交期')?.getAttribute('aria-pressed')).toBe('true')
 })
 
 test('隐藏另一单的全局hash不改变本标签已经选择的区域', () => {

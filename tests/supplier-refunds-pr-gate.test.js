@@ -34,7 +34,8 @@ function original(f){
   '../../utils/operationRequest':{},'./returns.helpers':{assertReturnPaymentHeadroom:async()=>f.events.push('AP:headroom')},
   '../../utils/warehouseScope':scope,'../../utils/unitConversion':{},'../../utils/pagination':{},'./returns.purchase-lock':lock,
   '../refunds/supplier-refunds.pr-gate':f.module('pr-gate'),
-  '../warehouse-tasks/warehouse-tasks.service':{createForPurchaseReturn:async()=>{f.events.push('WT:new');return{taskId:81,taskNo:'WT81'}},cancel:async()=>{throw Error('no task cancel expected')}}
+  '../warehouse-tasks/warehouse-tasks.service':{createForPurchaseReturn:async()=>{f.events.push('WT:new');return{taskId:81,taskNo:'WT81'}},cancel:async()=>{throw Error('no task cancel expected')}},
+  '../../engine/reservationEngine':{reserve:async()=>{f.events.push('reserve')},releaseByRef:async()=>{f.events.push('release')}}
  })
 }
 for(const action of ['confirmPR','cancelPR'])test('actual original '+action+' rejects reserved RF before payment/status/task/event writes',async()=>{

@@ -705,3 +705,13 @@ FIN01补正：结账完整性采购builder在来源断言前，仅取本期业�
 资产负债表和利润表按科目大类计算方向。借方的进项税额抵减负债。所得税、单体及合并利润表和月末损益结转均排除结转凭证及其同账套结转红字；年结只排除年结及其红字，保留各月转入 4103 的实际净额。增值税按销项贷减借、进项借减贷汇总。结转重算沿原来源追加反冲与新版本，归零时冲回旧版本，原追溯明细保留。人工红冲后若该来源仍需非零结转，重新生成会提示核对。
 
 发放工资须校验真实发放日及该日所属会计期间，整单为零也须通过。购置原值、处置收入和支出按分校验，固定资产清理分录用相同的分值计算。运费原单不得写入非分金额。已核对运费只允许按原值重放；月结重算用整数分汇总，禁止低于已付金额。变更已建应付按其首次记账日期检查期间。现有非单据应付在各账套读取同一来源，重算持账套共享锁并核对这些账套的封存期间。零元汇总不新建应付。
+
+## 2026-12-05 不含税统一成本、收货运费隔离、报废凭证与存货总账对账
+
+- **全部按不含税计算（已确认政策）**：库存移动加权均价（`product_items.avg_cost`）、出库/盘点/报废成本快照、利润与 KPI 经营报表及会计总账 `1405`（库存商品）统一按**不含税**口径核算。迁移 `318` 为 `purchase_orders` 新增 `tax_included`（默认 `0`）与 `tax_rate`（默认 `0.0000`）：
+  - 当采购单 `tax_included = 1` 且 `tax_rate > 0` 时，收货上架按 `unitPrice / (1 + tax_rate)`（四位小数）计入 `avg_cost`；应付账款仍按合同含税总额结算；
+  - `voucher-engine.js` 的 `buildPurchaseSettle` 与 `buildPurchaseReturn` 对称拆出 `222101`（应交税费—应交增值税，进项税额 / 进项税额转出），支持发票税额优先、无票时按合同含税率倒算；
+  - 利润分析与经营 KPI（`reports.kpi-profit.query.js`）从销售净额中扣除已开未红冲的有效销项税额（`fin_invoices.invoice_type = 2 AND status = 1`），且不再对 `ordinary-net-v1` / `kit-v1` 的净额退货二次折让，库存估值不再回退 `sale_price`。
+- **采购收货运费不计入商品成本（已确认政策）**：`inbound_tasks.freight_amount` 维持独立运费费用/应付核算，严禁资本化摊入 `product_items.avg_cost` 或 `1405` 库存商品科目。
+- **库存报废凭证与结账完整性**：新增凭证来源 `INVENTORY_DISPOSAL`（`inventory_disposal`），`buildInventoryDisposal` 按 `disposal_scrapped.unit_cost_snapshot` 生成 `借 1901 待处理财产损溢 / 贷 1405 库存商品` 分录；`accounting.period.service.closePeriod` 集成 `assertInventoryDisposalPeriodCurrent` 校验当期已执行报废单均已入账。
+- **1405 总账与存货实盘对账**：`accounting.voucher.service.reconciliation()` 保留原有 `items` 长度 3 的往来/资金对账契约，新增顶层 `inventoryReconciliation` 对比总账 `1405` 期末余额与 ACTIVE 容器按不含税均价计算的实时存货总值。回归见 `tests/procurement-sale-synergy-guards.test.js`。

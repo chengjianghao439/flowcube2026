@@ -410,3 +410,12 @@ confirmContainerReturn仍按既有维度→容器锁序，锁后复核当前容�
 
 
 盘点续扫从 ACTIVE、同仓、未锁定容器读取当前账面余量，与扫码记录中保存的实盘数量分别返回。改单拆箱与归还按具体明细保存幂等回执，归还放回库位与首次确认一致，两条回执与各自作业的事务一起提交。
+
+## 2026-12-05 四向移动加权均价闭环、采销锁序与处置日志保留期豁免
+
+- **四向 `avg_cost` 闭环与锁序**：采购收货上架（`inbound-tasks.putaway.js`）、销售退货上架（`return-tasks.service.js`）、采购退货出库（`warehouse-tasks.ship.js`）与收货任务撤回（`inbound-tasks.void.js`）统一维护 `product_items.avg_cost`（按不含税口径通过 `utils/costBasis.js` 重算，全量移出后保留原均价不归零）。所有写 `avg_cost` 的事务必须严格遵循 **`product_items FOR UPDATE`（按 `id ASC`）先于 `lockStockDimension`（`inventory_stock` → `inventory_containers`）** 的全局锁序。
+- **预计绑定改绑与采退预占锁序**：
+  - `rebindExpectedBindingWithinTx`：`sale_orders` → `purchase_orders`（`ORDER BY id ASC`）→ `lockStockDimensions` → `sale_order_expected_bindings`（`ORDER BY id ASC`）。
+  - `confirmPR`：`purchase_orders (FOR SHARE)` → `purchase_returns (FOR UPDATE)` → `inventory_stock` → `stock_reservations`（`ref_type = 'purchase_return'`）。
+- **出库与盘点/报废成本快照**：迁移 `318` 新增 `warehouse_task_items.unit_cost_snapshot`、`inventory_check_items.unit_cost_snapshot` 与 `disposal_scrapped.unit_cost_snapshot`。分批发货时 `sale_order_items.cost_snapshot` 按所有已确认出库任务（`wt.status = 7`）的实发量加权平均重算；盘点提交与报废执行各自冻结不含税纯成本快照（不以售价充当成本）。
+- **处置关联流水保留期豁免**：`scheduler.js` 清理 180 天前 `inventory_logs` 时排除被 `ACTIVE` 状态 `disposal_handling_links` 引用的流水记录，防止未终结处置单的实扣证据被提前清理。回归见 `tests/procurement-sale-synergy-guards.test.js`。

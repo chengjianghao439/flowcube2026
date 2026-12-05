@@ -160,7 +160,7 @@ test('混合详情与普通订单共用标签和基础信息布局，成交量�
     components: [{ productId: 3, productCode: 'P-LONG', productName: '长商品名称完整值', spec: '完整规格', color: '本色', articleNumber: '供应商型号', unit: '米', baseQty: 1, quantity: 1.25, amount: 28.75, allocatedAmount: 46 }]
   } as unknown as CommercialGroup
   await mount(async host => {
-    expect([...host.querySelectorAll('button[aria-pressed]')].map(button => button.textContent)).toEqual(['订单信息', '作业进度', '拣货明细', '装箱进度', '操作记录'])
+    expect([...host.querySelectorAll('button[aria-pressed]')].map(button => button.textContent)).toEqual(['订单信息', '供需与交期', '作业进度', '拣货明细', '装箱进度', '操作记录'])
     expect(host.textContent).toContain('基础信息')
     expect([...host.querySelectorAll('button')].some(b => b.textContent === '读取最新订单' || b.textContent === '刷新订单')).toBe(false)
     expect(host.textContent).toContain('收货人：验收收货人')
@@ -330,8 +330,7 @@ test('混合详情交接进入对应标签，非法交接回订单信息且不�
   await pagePaths(async (setPath, host) => {
     expect(host.querySelector('button[aria-pressed="true"]')?.textContent).toBe('作业进度')
     await setPath('/sale/80?focus=fulfillment')
-    expect(host.querySelector('button[aria-pressed="true"]')?.textContent).toBe('订单信息')
-    expect(host.textContent).not.toContain('发货安排')
+    expect(host.querySelector('button[aria-pressed="true"]')?.textContent).toBe('供需与交期')
     await setPath('/sale/80?focus=progress&taskId=90&taskId=')
     expect(host.querySelector('button[aria-pressed="true"]')?.textContent).toBe('订单信息')
     expect(host.textContent).toContain('交接参数无效')

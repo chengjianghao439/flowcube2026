@@ -333,7 +333,15 @@ async function scenarioCrossLayerPartialPicks(log, ctx, token) {
   log.assert('3件预计库存来自已提交的采购单', po.ok && confirmed.ok, JSON.stringify(confirmed.data))
   const order = await createSaleOrder(http, token, { customer: ctx.customer, warehouse, product, quantity: 18 })
   const saleId = Number(order.data?.data?.id)
-  const taskId = await shipToTask(http, token, pool, saleId)
+  const reserveRes = await http.post(`/api/sale/${saleId}/reserve`, { token, json: {} })
+  log.assert('15件现货+3件采购预计量占库18件成功', reserveRes.ok, JSON.stringify(reserveRes.data))
+  const blockedShip = await http.post(`/api/sale/${saleId}/ship`, { token, json: {} })
+  log.assert('现货不足18件时普通单发货前被409现货闸门拦截', blockedShip.status === 409, JSON.stringify(blockedShip.data))
+  await seed(3)
+  const shipRes = await http.post(`/api/sale/${saleId}/ship`, { token, json: {} })
+  log.assert('补齐现货后18件整单派发成功', shipRes.ok, JSON.stringify(shipRes.data))
+  const [shippedSaleRow] = await dbQuery(pool, 'SELECT task_id FROM sale_orders WHERE id=?', [saleId])
+  const taskId = Number(shippedSaleRow.task_id)
   const [item] = await dbQuery(pool, 'SELECT id FROM warehouse_task_items WHERE task_id=?', [taskId])
   const balances = async () => {
     const [row] = await dbQuery(pool,
@@ -428,8 +436,8 @@ async function scenarioCrossLayerPartialPicks(log, ctx, token) {
   const shipped = await http.put(`/api/warehouse-tasks/${taskId}/ship`, pda())
   const done = await balances()
   const stages = [ready, sorted, checked, pkg, added, closed, packed, shipped]
-  log.assert('改单余量完成拣货、分拣、复核、装箱和出库，实存12、有效预占及绑定归零',
-    stages.every(r => r.ok) && done.quantity === 12 && done.reserved === 0 && done.ledger === 0 && done.bound === 0,
+  log.assert('改单余量完成拣货、分拣、复核、装箱和出库，实存15、有效预占及绑定归零',
+    stages.every(r => r.ok) && done.quantity === 15 && done.reserved === 0 && done.ledger === 0 && done.bound === 0,
     JSON.stringify({ stages: stages.map(r => r.data?.message), done }))
 }
 
@@ -445,7 +453,14 @@ async function scenarioLegacyPendingReservation(log, ctx, token, extra) {
   if (!confirmedPurchase.ok) throw new Error(confirmedPurchase.data.message)
   const order = await createSaleOrder(http, token, { customer: ctx.customer, warehouse, product, quantity: 10 })
   const saleId = order.data.data.id
-  const taskId = await shipToTask(http, token, pool, saleId)
+  await http.post(`/api/sale/${saleId}/reserve`, { token, json: {} })
+  const bridgeContainer = await seedActiveContainer(pool, { product, warehouse, qty: 4, locationId: ctx.location.id })
+  const legacyShip = await http.post(`/api/sale/${saleId}/ship`, { token, json: {} })
+  if (!legacyShip.ok) throw new Error(`ship failed: ${JSON.stringify(legacyShip.data)}`)
+  await pool.query('UPDATE inventory_containers SET status=5, remaining_qty=0 WHERE id=?', [bridgeContainer.containerId])
+  await pool.query('UPDATE inventory_stock SET quantity=6 WHERE product_id=? AND warehouse_id=?', [product.id, warehouse.id])
+  const [legacySaleRow] = await dbQuery(pool, 'SELECT task_id FROM sale_orders WHERE id=?', [saleId])
+  const taskId = Number(legacySaleRow.task_id)
   const [item] = await dbQuery(pool, 'SELECT id FROM warehouse_task_items WHERE task_id=?', [taskId])
   await pickContainer(ctx, token, { taskId, itemId: item.id, container, product, qty: 6 })
   const adjustment = await requestAdjustment(ctx, token, saleId, itemsFrom(product, 4))

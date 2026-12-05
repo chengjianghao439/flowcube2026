@@ -162,7 +162,10 @@ async function fixture(amount='4.0000',gross='100.0000',options={}) {
       assert.equal(args[0],1);events.push('company:X');fail.companyGate?.(state);return [[{id:1}]]
     }
     if(sql==='SELECT status FROM acct_periods WHERE period = ? AND company_id = ? FOR SHARE'||sql==='SELECT status FROM acct_periods WHERE period = ? AND company_id = ? FOR UPDATE')return [state.acct_periods.filter(p=>p.period===args[0]&&p.company_id===args[1]).map(p=>({status:p.status}))]
-    if(sql.startsWith('SELECT id, return_no, purchase_order_id, supplier_id, supplier_name, total_amount, COALESCE(executed_at, updated_at) AS vdate FROM purchase_returns'))return [[]]
+    if(sql.includes('FROM purchase_returns pr')||sql.startsWith('SELECT id, return_no, purchase_order_id, supplier_id, supplier_name, total_amount, COALESCE(executed_at, updated_at) AS vdate FROM purchase_returns'))return [[]]
+    if(sql.includes('FROM inventory_disposal_orders'))return [[]]
+    if(sql.includes("e.account_code = '1405'"))return [[{s:0}]]
+    if(sql.includes('FROM inventory_containers c')&&sql.includes('JOIN product_items p'))return [[{s:0,active_count:0}]]
     if(sql.startsWith('SELECT sr.id, sr.sale_order_id, sr.return_no, sr.customer_id, sr.customer_name,'))return [[]]
     if(sql.startsWith('SELECT COUNT(*) AS missing FROM sale_return_items sri JOIN sale_returns sr'))return [[{missing:0}]]
     if(sql.includes('FROM sale_ordinary_return_receipts'))return [[]]

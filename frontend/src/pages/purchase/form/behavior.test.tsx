@@ -14,8 +14,9 @@ const state = vi.hoisted(() => ({ order: undefined as PurchaseOrder | undefined,
 vi.mock('@/hooks/usePurchase', () => ({
   usePurchaseDetail: () => ({ data: state.order, isLoading: false, isError: !!state.error, error: state.error, refetch: state.refetch }),
   useUpdatePurchase: () => ({ mutateAsync: state.update, isPending: false }),
-  ...Object.fromEntries(['useCreatePurchase', 'useConfirmPurchase', 'useWithdrawConfirmPurchase', 'useApprovePurchase', 'useRejectPurchase', 'useCancelPurchase'].map(k => [k, () => ({ mutate: state.write, mutateAsync: state.write, isPending: false })])),
+  ...Object.fromEntries(['useCreatePurchase', 'useConfirmPurchase', 'useWithdrawConfirmPurchase', 'useApprovePurchase', 'useRejectPurchase', 'useCancelPurchase', 'useClosePurchase', 'useUpdatePurchaseExpectedDate'].map(k => [k, () => ({ mutate: state.write, mutateAsync: state.write, isPending: false })])),
 }))
+vi.mock('@/hooks/useProductQtyPolicies', () => ({ useProductQtyPolicies: () => () => false }))
 vi.mock('@/hooks/usePermission', () => ({ usePermission: () => ({ can: (code: string) => state.allowed == null || state.allowed.has(code) }) }))
 vi.mock('@/hooks/useActiveWorkspaceTab', () => ({ useActiveWorkspaceTab: () => true }))
 vi.mock('@/api/products', () => ({ getProductApi: async () => ({ units: [] }) }))

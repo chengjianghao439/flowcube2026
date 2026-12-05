@@ -263,6 +263,7 @@ function originalPR(f){
     '../../utils/warehouseScope':scope,'../../utils/unitConversion':{},'../../utils/pagination':{},'./returns.purchase-lock':lock,
     '../refunds/supplier-refunds.pr-gate':f.module('pr-gate'),
     '../warehouse-tasks/warehouse-tasks.service':{cancel:async()=>{throw Error('no warehouse task expected')}},
+    '../../engine/reservationEngine':{reserve:async()=>{},releaseByRef:async()=>{}},
   })
 }
 test('actual original PR cancellation after received refund changes no money/AP and preserves review notice',async()=>{

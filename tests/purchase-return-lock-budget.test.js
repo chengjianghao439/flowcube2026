@@ -41,10 +41,13 @@ function fixture({ waitBudget = false, legacy = false, orphan = false, driftPR =
     commit: async () => events.push('commit'), rollback: async () => events.push('rollback'), release: () => events.push('release'),
     query: async (sql, args = []) => {
       sqls.push(sql)
-      if (sql.includes('FROM product_items') && sql.includes('allow_decimal_qty')) {
-        assert.match(sql, /ORDER BY id FOR SHARE/)
-        assert.deepEqual(Array.from(args[0]), [3])
-        return [[{ id: 3, code: 'P3', name: 'fixture', allow_decimal_qty: 0 }]]
+      if (sql.includes('FROM product_items')) {
+        if (sql.includes('allow_decimal_qty')) {
+          assert.match(sql, /ORDER BY id FOR SHARE/)
+          assert.deepEqual(Array.from(args[0]), [3])
+          return [[{ id: 3, code: 'P3', name: 'fixture', allow_decimal_qty: 0 }]]
+        }
+        return [[{ id: 3, avg_cost: 4, cost_price: 4 }]]
       }
       if (sql.includes('sale_order_expected_bindings')) return [[]]
       if (sql.startsWith('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')) { pendingRC = true; events.push('nextRC'); return [{}] }
@@ -67,6 +70,7 @@ function fixture({ waitBudget = false, legacy = false, orphan = false, driftPR =
         const rows=sql.includes('JOIN purchase_returns')?[...pri,...createdItems].filter(i=>[pr,...createdRows].find(r=>r.id===i.return_id)?.status!==4):[...pri,...createdItems].filter(i=>i.return_id===Number(args[0]))
         return [rows.map(item => ({ ...item, source_item_id: item.purchase_item_id, source_order_id: 10, source_product_id: 3 }))]
       }
+      if (sql.includes('FROM inventory_containers')) return [[{ globalQty: 0 }]]
       if (sql.includes('FROM warehouse_tasks')) {
         if (sql.includes('FOR UPDATE')) events.push('WT')
         if (sql.includes('WHERE id')) return [[{ ...wt.find(t => t.id === Number(args[0])), return_id: driftWT ? 12 : 11 }]]
@@ -107,6 +111,7 @@ function fixture({ waitBudget = false, legacy = false, orphan = false, driftPR =
     '../../utils/AppError': AppError, '../../utils/statusTransition': transition, '../../constants/documentStatusRules': status,
     '../../constants/returnTaskStatus': require('../backend/src/constants/returnTaskStatus'), '../../engine/containerEngine': {},
     '../../utils/requestContext': { getRequestId: () => null }, './return-events.service': returnEvents, './returns.helpers': returnHelpers,
+    '../../utils/costBasis': require('../backend/src/utils/costBasis'),
   })
   const returns = load('modules/returns/returns-purchase.service.js', {
     '../refunds/supplier-refunds.pr-gate': { assertNoPendingRefund: async () => ({ received: false }) },
@@ -117,6 +122,7 @@ function fixture({ waitBudget = false, legacy = false, orphan = false, driftPR =
     './returns.helpers': returnHelpers,
     '../../utils/warehouseScope': scope, '../../utils/unitConversion': { foldEntryItems: async (_conn, items) => items.map(i => ({ ...i, entryQty: i.quantity, conversionRate: 1 })) }, '../../utils/pagination': {},
     './returns.purchase-lock': locks, '../warehouse-tasks/warehouse-tasks.service': taskSvc,
+    '../../engine/reservationEngine': { reserve: async actual => { assert.equal(actual, conn); events.push('reserve') }, releaseByRef: async actual => { assert.equal(actual, conn); events.push('release') } },
   })
   const ship = load('modules/warehouse-tasks/warehouse-tasks.ship.js', {
     '../disposal/disposal.handling.target-guards': {}, // purchase_return has no SO/link; H3 exercised separately

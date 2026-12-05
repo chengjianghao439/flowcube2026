@@ -45,7 +45,7 @@ function fixture({ replay = false, savedWarehouse = 8, missingReceipt = false, w
     '../inbound-tasks/inbound-tasks.helpers': {}, '../inbound-tasks/inbound-tasks.query': {}, '../../utils/inboundThresholds': {}, '../../utils/statusTransition': {}, '../../constants/documentStatusRules': {},
     '../../utils/operationRequest': { async beginCreationOperationRequest() { events.push('request'); return { id: 21, enabled: true, replay, responseData: { id: 81, orderNo: 'PO81' } } }, async completeOperationRequest() { events.push('receipt') } },
     '../inbound-tasks/inbound-tasks.settle': {}, '../../utils/unitConversion': { round2: n => Math.round(n * 100) / 100, async foldEntryItems(actual, items) { assert.equal(actual, conn); events.push('fold'); return items.map(item => ({ ...item, entryQty: item.quantity, entryUnit: item.unit, conversionRate: 1, amount: 2.47 })) } },
-    '../../utils/warehouseScope': scope, '../../utils/selfApprove': {}, '../../utils/pagination': {}, '../../utils/priceReference': { async getPriceReferenceWarnings() { return [] } }, '../../constants/purchaseOrderStatus': {},
+    '../../utils/warehouseScope': scope, '../../utils/selfApprove': {}, '../../utils/pagination': {}, '../../utils/priceReference': { async getPriceReferenceWarnings() { return [] } }, '../../constants/purchaseOrderStatus': {}, '../../utils/backendTime': {},
     './purchase.create-receipt': load('modules/purchase/purchase.create-receipt.js', { '../../utils/AppError': AppError, '../../utils/warehouseScope': scope }),
   })
   return { service, conn, events, queries }
@@ -156,10 +156,12 @@ test('计划转采购显式把同一已授权scope和事务传入复用创建核
       if (sql.includes('FROM supplier_product_purchase_policies')) return [[]]
       if (sql.includes('SELECT COUNT(*)')) return [[{ pending: 0 }]]
       if (sql.startsWith('UPDATE procurement_plan_items')) return [{}]
+      if (sql.startsWith('UPDATE procurement_demand_links')) return [{}]
       throw Error(`未 stub SQL ${sql}`)
     } }
     const planning = load('modules/procurement/procurement.service.js', {
       '../../config/db': { pool: { async getConnection() { return conn } } }, '../../utils/AppError': AppError, '../../utils/warehouseScope': scope,
+      '../fulfillment/fulfillment.refresh': { notifyFulfillment() {} },
       '../../utils/statusTransition': { async lockStatusRow() { return { id: 21, status: 1 } }, async compareAndSetStatus() {} }, '../../constants/documentStatusRules': { assertStatusAction() {} },
       '../../utils/operationRequest': { async beginOperationRequest() { return { replay: false } }, async completeOperationRequest() {} }, '../../utils/codeGenerator': {},
       '../inventory/inventory.procurement': { async getProcurementPlan() { return { list: items.map(i => ({ id: `${i.product_id}-${i.warehouse_id}`, netRequirement: 2 })) } } },

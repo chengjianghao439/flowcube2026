@@ -25,7 +25,7 @@ test('P0-2: buildPurchaseReturn 仅纳入有原采购单的退货，过滤无源
   }
   const specs = await buildPurchaseReturn(conn)
   assert.match(queries[0], /purchase_order_id IS NOT NULL/)
-  assert.match(queries[0], /COALESCE\(executed_at,\s*updated_at\)/)
+  assert.match(queries[0], /COALESCE\(pr\.executed_at,\s*pr\.updated_at\)/)
   assert.equal(specs.length, 1)
   assert.equal(specs[0].sourceType, SOURCE_TYPES.PURCHASE_RETURN)
   assert.equal(specs[0].legs[0].code, '2202')
@@ -44,6 +44,7 @@ test('P0-2: assertPurchaseReturnPeriodCurrent 拒绝未生成或陈旧的当期�
   const missingConn = {
     async query(sql) {
       if (sql.includes('FROM purchase_returns')) return [[row]]
+      if (sql.includes('FROM fin_invoices')) return [[]]
       if (sql.includes('FROM acct_vouchers')) return [[]]
       throw new Error('Unexpected SQL: ' + sql)
     },
@@ -57,6 +58,7 @@ test('P0-2: assertPurchaseReturnPeriodCurrent 拒绝未生成或陈旧的当期�
   const staleConn = {
     async query(sql) {
       if (sql.includes('FROM purchase_returns')) return [[row]]
+      if (sql.includes('FROM fin_invoices')) return [[]]
       if (sql.includes('FROM acct_vouchers')) return [[{ id: 1, source_id: 11, period: '202612', status: 1, source_hash: 'stale' }]]
       throw new Error('Unexpected SQL: ' + sql)
     },
@@ -70,6 +72,7 @@ test('P0-2: assertPurchaseReturnPeriodCurrent 拒绝未生成或陈旧的当期�
   const okConn = {
     async query(sql) {
       if (sql.includes('FROM purchase_returns')) return [[row]]
+      if (sql.includes('FROM fin_invoices')) return [[]]
       if (sql.includes('FROM acct_vouchers')) return [[{ id: 1, source_id: 11, period: '202612', status: 1, source_hash: validHash }]]
       throw new Error('Unexpected SQL: ' + sql)
     },
