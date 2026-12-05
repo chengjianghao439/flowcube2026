@@ -95,6 +95,13 @@ const reserveSaleSchema=modelSchema(ordinaryReserveSaleSchema,ordinaryReserveSal
 const releaseSaleSchema=modelSchema(ordinaryReleaseSaleSchema,ordinaryReleaseSaleSchema.extend(commercialMarker).strict())
 const shipSaleSchema=modelSchema(ordinaryShipSaleSchema,z.object({...commercialMarker,groups:z.array(z.object({groupId:z.number().int().positive(),qty:positiveQty}).strict()).min(1).max(200)}).strict())
 const commercialActionSchema=modelSchema(z.object({changeReason:z.string().max(500).optional().nullable()}).default({}),z.object({...commercialMarker,changeReason:z.string().max(500).optional().nullable()}).strict())
+const rebindExpectedSchema = z.object({
+  fromPurchaseOrderId: z.number().int().positive('请选择原采购单'),
+  toPurchaseOrderId: z.number().int().positive('请选择目标采购单'),
+  productId: z.number().int().positive('请选择商品'),
+  warehouseId: z.number().int().positive('请选择仓库'),
+  qty: positiveQty.optional(),
+})
 
 function getNetOrderAmount(totalAmount, discountAmount) {
   const gross=roundCashCents(totalAmount||0),discount=cashCents(discountAmount||0,{label:'订单折扣'})
@@ -188,6 +195,7 @@ module.exports = {
   reserveSaleSchema,
   releaseSaleSchema,
   shipSaleSchema,
+  rebindExpectedSchema,
   getNetOrderAmount,
   assertDiscountWithinTotal,
   saleOperationAction,

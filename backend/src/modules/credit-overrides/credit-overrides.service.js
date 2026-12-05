@@ -97,6 +97,7 @@ async function create({ saleOrderId, reason, expiresAt }, operator, scopeWarehou
     if (expiresAt && (!Number.isFinite(Date.parse(expiresAt)) || Date.parse(expiresAt) <= Date.now())) throw new AppError('有效截止时间必须在将来',400)
     await conn.query('INSERT INTO sale_credit_approval_proofs (override_id,sale_order_id,basis_hash,expires_at) VALUES (?,?,?,?)', [r.insertId,order.id,basisHash,expiresAt ? new Date(expiresAt) : null])
     await conn.commit()
+    try { require('../fulfillment/fulfillment.refresh').notifyFulfillment('sale', Number(order.id)) } catch {}
     return { id: r.insertId, overrideNo, overAmount }
   } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
 }
@@ -123,6 +124,7 @@ async function submit(id, operator) {
     })
     if (!inst) throw new AppError('未匹配授信放行审批流程，请联系管理员配置后重新提交', 409, 'CREDIT_APPROVAL_FLOW_REQUIRED')
     await conn.commit()
+    try { require('../fulfillment/fulfillment.refresh').notifyFulfillment('sale', Number(order.id)) } catch {}
     return { id: Number(id), status: rule.to, overrideNo: row.override_no, multiLevel: !!inst, instanceId: inst?.instanceId ?? null }
   } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
 }
@@ -144,6 +146,7 @@ async function cancel(id, operator) {
     const rule = assertStatusAction('creditOverride', 'cancel', row.status)
     await compareAndSetStatus(conn, { table: 'sale_credit_overrides', id, fromStatus: rule.from, toStatus: rule.to, entityName: '放行申请单' })
     await conn.commit()
+    try { require('../fulfillment/fulfillment.refresh').notifyFulfillment('sale', Number(order.id)) } catch {}
     return { id: Number(id), status: rule.to }
   } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
 }

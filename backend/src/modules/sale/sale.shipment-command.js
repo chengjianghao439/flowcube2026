@@ -163,17 +163,55 @@ async function recordShippedWarehouseTask(conn, id, { taskId = null, taskNo = nu
   return { orderRow, status: Number(orderRow.status) }
 }
 
-async function snapshotShippedCosts(conn, saleOrderId, warehouseId, items) {
-  // COGS 成本快照：本任务所发物料行仅在首次 cost_snapshot 为空时固化；
-  // 已有快照保持。利润分析用原销售行快照口径，避免改进价导致历史毛利漂移。
-  for (const item of items) {
+async function snapshotShippedCosts(conn, saleOrderId, warehouseId, items, { taskId = null } = {}) {
+  // 1. 每次出库固化当次仓库任务明细的不含税单位成本快照（warehouse_task_items.unit_cost_snapshot），
+  //    使用 COALESCE(NULLIF(p.avg_cost, 0), NULLIF(p.cost_price, 0)) 防止 avg_cost=0 击穿兜底。
+  if (taskId != null) {
     await conn.query(
-      `UPDATE sale_order_items soi
-       JOIN product_items p ON p.id = soi.product_id
-       SET soi.cost_snapshot = COALESCE(p.avg_cost, NULLIF(p.cost_price, 0))
-       WHERE soi.order_id = ? AND soi.product_id = ? AND soi.warehouse_id = ? AND soi.cost_snapshot IS NULL`,
-      [saleOrderId, item.productId, warehouseId],
+      `UPDATE warehouse_task_items wti
+       JOIN product_items p ON p.id = wti.product_id
+       SET wti.unit_cost_snapshot = COALESCE(NULLIF(p.avg_cost, 0), NULLIF(p.cost_price, 0))
+       WHERE wti.task_id = ? AND wti.unit_cost_snapshot IS NULL`,
+      [taskId],
     )
+  }
+  // 2. 分批出库跨成本价时，按该销售单该商品已出库任务（status=7）的实发加权均价重算 sale_order_items.cost_snapshot；
+  //    兼容 soi.warehouse_id IS NULL（通过 COALESCE(soi.warehouse_id, so.warehouse_id) = ? 匹配）。
+  const productIds = [...new Set(items.map(i => Number(i.productId)).filter(Boolean))]
+  for (const productId of productIds) {
+    let weightedCost = null
+    if (taskId != null) {
+      const [[agg]] = await conn.query(
+        `SELECT COALESCE(SUM(wti.picked_qty), 0) AS qty,
+                COALESCE(SUM(wti.picked_qty * wti.unit_cost_snapshot), 0) AS val
+           FROM warehouse_task_items wti
+           JOIN warehouse_tasks wt ON wt.id = wti.task_id
+          WHERE wt.sale_order_id = ? AND wt.warehouse_id = ? AND wt.status = 7 AND wt.deleted_at IS NULL
+            AND wti.product_id = ? AND wti.unit_cost_snapshot IS NOT NULL AND wti.picked_qty > 0`,
+        [saleOrderId, warehouseId, productId],
+      )
+      if (agg && Number(agg.qty) > 0) {
+        weightedCost = Math.round((Number(agg.val) / Number(agg.qty)) * 10000) / 10000
+      }
+    }
+    if (weightedCost != null) {
+      await conn.query(
+        `UPDATE sale_order_items soi
+         JOIN sale_orders so ON so.id = soi.order_id
+         SET soi.cost_snapshot = ?
+         WHERE soi.order_id = ? AND soi.product_id = ? AND COALESCE(soi.warehouse_id, so.warehouse_id) = ?`,
+        [weightedCost, saleOrderId, productId, warehouseId],
+      )
+    } else {
+      await conn.query(
+        `UPDATE sale_order_items soi
+         JOIN sale_orders so ON so.id = soi.order_id
+         JOIN product_items p ON p.id = soi.product_id
+         SET soi.cost_snapshot = COALESCE(NULLIF(p.avg_cost, 0), NULLIF(p.cost_price, 0))
+         WHERE soi.order_id = ? AND soi.product_id = ? AND COALESCE(soi.warehouse_id, so.warehouse_id) = ? AND soi.cost_snapshot IS NULL`,
+        [saleOrderId, productId, warehouseId],
+      )
+    }
   }
 }
 

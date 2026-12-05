@@ -4,7 +4,7 @@ const handlingGuards = require('../disposal/disposal.handling.target-guards')
 const commercialDispatch = require('./sale.commercial-dispatch')
 const commercialStore = require('./sale.commercial-store')
 const commercialResolver = require('./sale.commercial-resolver')
-const { commitFulfillment, captureDimensions } = require('../fulfillment/fulfillment.refresh')
+const { commitFulfillment, notifyFulfillment, captureDimensions } = require('../fulfillment/fulfillment.refresh')
 const { normalizeProduct } = require('../logistics/shipping-products')
 const { snapshotItemCommitments, restoreItemCommitments } = require('../fulfillment/fulfillment.sale-items')
 const { loadSalePresentation } = require('./sale.presentation')
@@ -17,7 +17,8 @@ const { normalizePagination } = require('../../utils/pagination')
 const AppError = require('../../utils/AppError')
 const { reserve, releaseByRef, partialReleaseByProduct } = require('../../engine/reservationEngine')
 const { getStockProjection, lockStockDimensions } = require('../../engine/containerEngine')
-const { lockExpectedPurchaseOrders } = require('../../utils/expectedStock')
+const { assertOutboundPhysicalAvailable } = require('../../engine/inventoryEngine')
+const { lockExpectedPurchaseOrders, rebindExpectedBindingWithinTx } = require('../../utils/expectedStock')
 const { getAvailabilityByProducts } = require('../inventory/inventory.service')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { round2 } = require('../../utils/unitConversion')  // 金额仍保留原精度
@@ -863,7 +864,7 @@ async function syncExpectedBindingsAfterRebuild(conn, orderId) {
   // 严格遵循全局锁序：先按 (product_id, warehouse_id) 升序锁 inventory_stock 维度，再按 id 锁在途绑定
   await lockStockDimensions(conn, preview)
   const [bindings] = await conn.query(
-    'SELECT id, product_id, warehouse_id FROM sale_order_expected_bindings WHERE sale_order_id = ? AND released_at IS NULL ORDER BY id FOR UPDATE',
+    'SELECT id, product_id, warehouse_id, qty FROM sale_order_expected_bindings WHERE sale_order_id = ? AND released_at IS NULL ORDER BY id FOR UPDATE',
     [orderId],
   )
   if (!bindings.length) return
@@ -871,16 +872,35 @@ async function syncExpectedBindingsAfterRebuild(conn, orderId) {
     'SELECT id, product_id, warehouse_id FROM sale_order_items WHERE order_id = ? ORDER BY id',
     [orderId],
   )
+  const [activeReservations] = await conn.query(
+    `SELECT product_id, warehouse_id, COALESCE(SUM(qty), 0) AS qty
+       FROM stock_reservations
+      WHERE ref_type='sale_order' AND ref_id=? AND status=1
+      GROUP BY product_id, warehouse_id`,
+    [orderId],
+  )
   const itemByKey = new Map(newItems.map(r => [`${Number(r.product_id)}:${Number(r.warehouse_id)}`, Number(r.id)]))
+  const remainingResByKey = new Map(activeReservations.map(r => [`${Number(r.product_id)}:${Number(r.warehouse_id)}`, round2(Number(r.qty))]))
   for (const b of bindings) {
-    const newItemId = itemByKey.get(`${Number(b.product_id)}:${Number(b.warehouse_id)}`)
+    const key = `${Number(b.product_id)}:${Number(b.warehouse_id)}`
+    const newItemId = itemByKey.get(key)
     if (newItemId) {
       await conn.query('UPDATE sale_order_expected_bindings SET sale_order_item_id = ? WHERE id = ?', [newItemId, b.id])
     } else {
-      await conn.query(
-        'UPDATE sale_order_expected_bindings SET released_at = NOW() WHERE id = ? AND released_at IS NULL',
-        [b.id],
-      )
+      // 仅对不再受活跃预占保护（非待归还）的在途绑定释放；待 PDA 物理归还的维度保留绑定直至归还确认释放
+      const remRes = remainingResByKey.get(key) || 0
+      if (remRes <= 1e-6) {
+        await conn.query(
+          'UPDATE sale_order_expected_bindings SET released_at = NOW() WHERE id = ? AND released_at IS NULL',
+          [b.id],
+        )
+      } else {
+        const keep = round2(Math.min(Number(b.qty), remRes))
+        remainingResByKey.set(key, round2(remRes - keep))
+        if (keep < Number(b.qty) - 1e-6) {
+          await conn.query('UPDATE sale_order_expected_bindings SET qty = ? WHERE id = ?', [keep, b.id])
+        }
+      }
     }
   }
 }
@@ -1848,6 +1868,50 @@ async function ship(id, operator, { itemIds = null, items = null, scopeWarehouse
       label: `第 ${index + 1} 行发货数量`,
     })))
 
+    // 普通销售单现货硬闸门（与 kit-v1 sale.commercial-dispatch.js 对齐）：
+    // 发起出库建任务前按 (productId, warehouseId) 升序核验本单所需现货（含既有未出库已派发量 + 本批派发量），
+    // 阻断仅靠采购在途绑定的订单提前建任务抢锁他人现货容器。
+    if (!commercialBatch) {
+      const [allOrderItems] = await conn.query(
+        'SELECT product_id, warehouse_id, dispatched_qty, shipped_qty FROM sale_order_items WHERE order_id = ? ORDER BY id',
+        [id],
+      )
+      const unshippedByDim = new Map()
+      for (const row of allOrderItems) {
+        const wh = row.warehouse_id != null ? Number(row.warehouse_id) : Number(orderRow.warehouse_id)
+        const key = `${Number(row.product_id)}:${wh}`
+        const unshipped = Math.max(0, round2(Number(row.dispatched_qty || 0) - Number(row.shipped_qty || 0)))
+        unshippedByDim.set(key, round2((unshippedByDim.get(key) || 0) + unshipped))
+      }
+      const dispatchByDim = new Map()
+      for (const grp of groups.values()) {
+        for (const it of grp.items) {
+          const key = `${Number(it.productId)}:${Number(grp.warehouseId)}`
+          const cur = dispatchByDim.get(key) || {
+            productId: Number(it.productId),
+            productName: it.productName,
+            warehouseId: Number(grp.warehouseId),
+            qty: unshippedByDim.get(key) || 0,
+          }
+          cur.qty = round2(cur.qty + Number(it.quantity))
+          dispatchByDim.set(key, cur)
+        }
+      }
+      const sortedChecks = [...dispatchByDim.values()].sort(
+        (a, b) => a.productId - b.productId || a.warehouseId - b.warehouseId,
+      )
+      for (const chk of sortedChecks) {
+        await assertOutboundPhysicalAvailable(conn, {
+          productId: chk.productId,
+          productName: chk.productName,
+          warehouseId: chk.warehouseId,
+          qty: chk.qty,
+          reservationRefType: 'sale_order',
+          reservationRefId: Number(id),
+        })
+      }
+    }
+
     const { createForSaleOrder } = require('../warehouse-tasks/warehouse-tasks.sale-dispatch-command')
     const created = []
     for (const grp of groups.values()) {
@@ -1936,7 +2000,11 @@ async function releaseStock(id, operator, items = null, scopeWarehouseIds = null
       return requestState.responseData ?? null
     }
     commercialStore.assertRevision(orderRow,commercialInput)
-    const rule = assertStatusAction('sale', 'release', orderRow.status)
+    const isPicking = Number(orderRow.status) === SALE_STATUS.PICKING
+    const rule = isPicking ? null : assertStatusAction('sale', 'release', orderRow.status)
+    if (isPicking && (orderRow.commercial_model === 'kit-v1' || !Array.isArray(items) || !items.length)) {
+      assertStatusAction('sale', 'release', orderRow.status)
+    }
     if (handlingLink) {
       const [linkedItems] = await conn.query('SELECT * FROM sale_order_items WHERE order_id=? ORDER BY id FOR SHARE', [id])
       handlingGuards.assertSaleItems(handlingLink, linkedItems, orderRow)
@@ -1962,12 +2030,32 @@ async function releaseStock(id, operator, items = null, scopeWarehouseIds = null
       })))
       // 按 (product_id, warehouse_id) 升序加锁释放，与占库/改单保持统一锁序防死锁
       resolvedItems.sort((a, b) => Number(a.row.product_id) - Number(b.row.product_id) || a.whId - b.whId)
+      if (isPicking) {
+        await lockStockDimensions(conn, resolvedItems.map(r => ({ product_id: Number(r.row.product_id), warehouse_id: Number(r.whId) })))
+      }
       const released = []
       for (const { it, row, whId } of resolvedItems) {
         const qty = Number(it.qty)
         if (!(qty > 0)) continue
         const already = Number(row.reserved_qty) || 0
-        if (qty > already + 1e-6) {
+        if (isPicking) {
+          // 履约中(3)仅允许释放「未派发且仍处于在途绑定」的预占量，不影响已派发任务与已发部分，用于疏通采购短装解绑死锁
+          const unDispatchedReserved = Math.max(0, round2(already - (Number(row.dispatched_qty) || 0)))
+          const [[boundRow]] = await conn.query(
+            `SELECT COALESCE(SUM(qty), 0) AS bound_qty FROM sale_order_expected_bindings
+              WHERE sale_order_id=? AND product_id=? AND warehouse_id=? AND released_at IS NULL FOR UPDATE`,
+            [id, row.product_id, whId],
+          )
+          const activeBoundQty = round2(Number(boundRow?.bound_qty || 0))
+          const maxReleasable = round2(Math.min(unDispatchedReserved, activeBoundQty))
+          if (qty > maxReleasable + 1e-6) {
+            throw new AppError(
+              `履约中销售单仅支持释放未派发且在途绑定的预占量，商品「${row.product_name}」当前最多可释放 ${maxReleasable}`,
+              409,
+              'SALE_PICKING_RELEASE_EXCEEDS_UNBOUND',
+            )
+          }
+        } else if (qty > already + 1e-6) {
           throw new AppError(`商品「${row.product_name}」释放数量 ${qty} 超过已占量 ${already}`, 400)
         }
         await partialReleaseByProduct(conn, {
@@ -1980,19 +2068,25 @@ async function releaseStock(id, operator, items = null, scopeWarehouseIds = null
         )
         released.push({ itemId: Number(row.id), qty, warehouseId: whId, unit: row.unit })
       }
-      const [[{ remaining }]] = await conn.query(
-        'SELECT COALESCE(SUM(reserved_qty), 0) AS remaining FROM sale_order_items WHERE order_id = ?',
-        [id],
-      )
-      const toStatus = Number(remaining) === 0 ? SALE_STATUS.DRAFT : SALE_STATUS.PARTIAL_RESERVED
-      await compareAndSetStatus(conn, {
-        table: 'sale_orders', id,
-        fromStatus: rule.from, toStatus, entityName: '销售单',
-      })
-      await appendSaleEvent(conn, id, 'released',
-        toStatus === SALE_STATUS.DRAFT ? '取消占库' : '部分取消占库',
-        toStatus === SALE_STATUS.DRAFT ? `销售单 ${orderRow.order_no} 已取消占库并恢复草稿` : `销售单 ${orderRow.order_no} 已释放部分预占`,
-        operator, { released })
+      if (isPicking) {
+        await appendSaleEvent(conn, id, 'released', '释放未派发在途预占',
+          `销售单 ${orderRow.order_no} 履约中已释放部分未派发在途预占`,
+          operator, { released })
+      } else {
+        const [[{ remaining }]] = await conn.query(
+          'SELECT COALESCE(SUM(reserved_qty), 0) AS remaining FROM sale_order_items WHERE order_id = ?',
+          [id],
+        )
+        const toStatus = Number(remaining) === 0 ? SALE_STATUS.DRAFT : SALE_STATUS.PARTIAL_RESERVED
+        await compareAndSetStatus(conn, {
+          table: 'sale_orders', id,
+          fromStatus: rule.from, toStatus, entityName: '销售单',
+        })
+        await appendSaleEvent(conn, id, 'released',
+          toStatus === SALE_STATUS.DRAFT ? '取消占库' : '部分取消占库',
+          toStatus === SALE_STATUS.DRAFT ? `销售单 ${orderRow.order_no} 已取消占库并恢复草稿` : `销售单 ${orderRow.order_no} 已释放部分预占`,
+          operator, { released })
+      }
     } else {
       // 整单释放
       const [scopeRows] = await conn.query('SELECT id, warehouse_id, reserved_qty, unit FROM sale_order_items WHERE order_id = ? FOR UPDATE', [id])
@@ -2273,6 +2367,59 @@ async function commercialPreview(id,input) {
     await conn.commit();return {...result,commercialModel:'kit-v1',commercialRevision:Number(order.commercial_revision)}
   }catch(e){await conn.rollback();throw e}finally{conn.release()}
 }
+/** 受控在途改绑：在不释放客户预占的前提下，将在途采购绑定从原采购单迁移到目标已批准采购单。 */
+async function rebindExpectedPurchase(id, {
+  fromPurchaseOrderId, toPurchaseOrderId, productId, warehouseId, qty = null,
+  operator = null, scopeWarehouseIds = null, requestKey = null,
+} = {}) {
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const orderRow = await lockStatusRow(conn, { table: 'sale_orders', id, entityName: '销售单' })
+    assertInScope(scopeWarehouseIds, orderRow.warehouse_id, '销售单')
+    assertInScope(scopeWarehouseIds, warehouseId, '销售单')
+    if (![SALE_STATUS.RESERVED, SALE_STATUS.PICKING, SALE_STATUS.PARTIAL_RESERVED].includes(Number(orderRow.status))) {
+      throw new AppError('当前销售单状态不支持改绑在途采购', 409, 'SALE_REBIND_STATUS_INVALID')
+    }
+    const requestState = await beginOperationRequest(conn, {
+      requestKey,
+      action: saleOperationAction('rebind_expected', id),
+      userId: operator?.userId ?? null,
+    })
+    if (requestState.replay) {
+      await conn.rollback()
+      return requestState.responseData ?? null
+    }
+    if (qty != null) {
+      await assertQtyPrecision(conn, [{ productId, qty, label: '改绑在途数量' }])
+    }
+    const result = await rebindExpectedBindingWithinTx(conn, {
+      saleOrderId: Number(id),
+      fromPurchaseOrderId,
+      toPurchaseOrderId,
+      productId,
+      warehouseId,
+      qty,
+    })
+    await appendSaleEvent(
+      conn, id, 'expected_rebound', '改绑在途采购',
+      `在途预占 ${result.movedQty} 已从采购单 ${result.fromOrderNo} 改绑至 ${result.toOrderNo}`,
+      operator, result,
+    )
+    await completeOperationRequest(conn, requestState, {
+      data: result,
+      message: '在途采购改绑成功',
+      resourceType: 'sale_order',
+      resourceId: id,
+    })
+    await commitFulfillment(conn, 'sale', id)
+    notifyFulfillment('purchase', result.fromPurchaseOrderId)
+    notifyFulfillment('purchase', result.toPurchaseOrderId)
+    return result
+  } catch (e) { await conn.rollback(); throw e }
+  finally { conn.release() }
+}
+
 module.exports = {
   commercialPreview,
   findAll,
@@ -2282,6 +2429,7 @@ module.exports = {
   requestAdjustment,
   getReservePreview,
   reserveStock,
+  rebindExpectedPurchase,
   releaseStock,
   ship,
   cancel,

@@ -80,23 +80,142 @@ async function getExpectedForPair(conn, productId, warehouseId, options) {
   return result.byPair.get(`${Number(productId)}:${Number(warehouseId)}`) || 0
 }
 
-/** 在持有库存维度锁的事务内，将已兑现/释放的依赖按 FIFO 关闭；部分保留未兑现量。 */
+/** 在持有库存维度锁的事务内，将已兑现/释放的依赖按 FIFO 关闭；部分保留未兑现量，并返回本次扣减明细。 */
 async function reduceExpectedBindings(conn, { purchaseItemId, saleOrderId, productId, warehouseId }, amount) {
   let remaining = qty(amount)
-  if (!(remaining > 0)) return
+  if (!(remaining > 0)) return []
   const conditions = ['released_at IS NULL'], params = []
   if (purchaseItemId != null) { conditions.push('purchase_item_id=?'); params.push(purchaseItemId) }
   else { conditions.push('sale_order_id=? AND product_id=? AND warehouse_id=?'); params.push(saleOrderId, productId, warehouseId) }
   const [bindings] = await conn.query(
-    `SELECT id,qty FROM sale_order_expected_bindings WHERE ${conditions.join(' AND ')} ORDER BY id FOR UPDATE`, params,
+    `SELECT id, sale_order_id, sale_order_item_id, purchase_order_id, purchase_item_id, product_id, warehouse_id, qty
+       FROM sale_order_expected_bindings WHERE ${conditions.join(' AND ')} ORDER BY id FOR UPDATE`, params,
   )
+  const reduced = []
   for (const binding of bindings) {
     if (remaining <= 0) break
     const take = Math.min(Number(binding.qty), remaining)
     if (take >= Number(binding.qty)) await conn.query('UPDATE sale_order_expected_bindings SET released_at=NOW() WHERE id=?', [binding.id])
     else await conn.query('UPDATE sale_order_expected_bindings SET qty=qty-? WHERE id=?', [take, binding.id])
+    reduced.push({
+      bindingId: Number(binding.id),
+      saleOrderId: Number(binding.sale_order_id),
+      saleOrderItemId: Number(binding.sale_order_item_id),
+      purchaseOrderId: Number(binding.purchase_order_id),
+      purchaseItemId: Number(binding.purchase_item_id),
+      productId: Number(binding.product_id),
+      warehouseId: Number(binding.warehouse_id),
+      qty: qty(take),
+    })
     remaining = qty(remaining - take)
+  }
+  return reduced
+}
+
+/**
+ * 在已锁销售单的事务内，将在途绑定从原采购单原子改绑至目标已批准采购单。
+ * 严格遵循全局锁序：SO（调用方）→ PO（按 id 升序）→ inventory_stock → sale_order_expected_bindings。
+ */
+async function rebindExpectedBindingWithinTx(conn, {
+  saleOrderId, fromPurchaseOrderId, toPurchaseOrderId, productId, warehouseId, qty: requestedQty = null,
+}) {
+  const AppError = require('./AppError')
+  const { lockStockDimension } = require('../engine/containerEngine')
+  const fromId = Number(fromPurchaseOrderId)
+  const toId = Number(toPurchaseOrderId)
+  const pid = Number(productId)
+  const whId = Number(warehouseId)
+  if (fromId === toId) throw new AppError('目标采购单不能与原采购单相同', 400, 'REBIND_SAME_PURCHASE_ORDER')
+
+  // 全局锁序：与销售占库/入库上架一致，先按 id 升序锁原/目标采购单，再锁 inventory_stock 维度
+  const sortedPoIds = [fromId, toId].sort((a, b) => a - b)
+  const [poRows] = await conn.query(
+    'SELECT id, order_no, status, warehouse_id FROM purchase_orders WHERE id IN (?) AND deleted_at IS NULL ORDER BY id FOR UPDATE',
+    [sortedPoIds],
+  )
+  const poById = new Map(poRows.map(r => [Number(r.id), r]))
+  const fromPo = poById.get(fromId)
+  const toPo = poById.get(toId)
+  if (!fromPo) throw new AppError('原采购单不存在', 404)
+  if (!toPo) throw new AppError('目标采购单不存在', 404)
+  if (Number(toPo.status) !== 2) throw new AppError('目标采购单必须为已提交状态才可改绑', 409, 'TARGET_PO_NOT_CONFIRMED')
+  if (Number(toPo.warehouse_id) !== whId) throw new AppError('目标采购单仓库与销售明细发货仓库不一致', 409, 'TARGET_PO_WAREHOUSE_MISMATCH')
+
+  await lockStockDimension(conn, pid, whId)
+  const [fromBindings] = await conn.query(
+    `SELECT id, sale_order_item_id, purchase_item_id, qty
+       FROM sale_order_expected_bindings
+      WHERE sale_order_id=? AND purchase_order_id=? AND product_id=? AND warehouse_id=? AND released_at IS NULL
+      ORDER BY id FOR UPDATE`,
+    [Number(saleOrderId), fromId, pid, whId],
+  )
+  const totalBound = qty(fromBindings.reduce((sum, b) => sum + Number(b.qty), 0))
+  if (!(totalBound > 0)) {
+    throw new AppError('未找到可改绑的在途采购绑定记录，请刷新后核对', 409, 'EXPECTED_BINDING_NOT_FOUND')
+  }
+  const moveQty = requestedQty != null ? qty(requestedQty) : totalBound
+  if (!(moveQty > 0) || moveQty > totalBound + 1e-6) {
+    throw new AppError(`改绑数量无效，当前该采购单绑定量为 ${totalBound}`, 400, 'INVALID_REBIND_QTY')
+  }
+
+  const expected = await getExpectedStock(conn, [{ productId: pid, warehouseId: whId }], { lock: true })
+  const targetItems = expected.items.filter(it => Number(it.purchase_order_id) === toId && Number(it.burnable) > 1e-6)
+  const totalBurnable = qty(targetItems.reduce((sum, it) => sum + Number(it.burnable), 0))
+  if (totalBurnable + 1e-6 < moveQty) {
+    throw new AppError(
+      `目标采购单 ${toPo.order_no} 可用未绑定在途量不足，当前可改绑 ${totalBurnable}，需要 ${moveQty}`,
+      409,
+      'TARGET_PO_BURNABLE_INSUFFICIENT',
+    )
+  }
+
+  // 先按 FIFO 扣减原绑定，收集来源 sale_order_item_id 份额
+  let toTake = moveQty
+  const takenSlices = []
+  for (const b of fromBindings) {
+    if (toTake <= 1e-6) break
+    const take = qty(Math.min(Number(b.qty), toTake))
+    if (take >= Number(b.qty) - 1e-6) {
+      await conn.query('UPDATE sale_order_expected_bindings SET released_at=NOW() WHERE id=?', [b.id])
+    } else {
+      await conn.query('UPDATE sale_order_expected_bindings SET qty=qty-? WHERE id=?', [take, b.id])
+    }
+    takenSlices.push({ saleOrderItemId: Number(b.sale_order_item_id), qty: take })
+    toTake = qty(toTake - take)
+  }
+
+  // 再按 FIFO 写入目标采购单绑定
+  const targetCursor = targetItems.map(it => ({ purchaseItemId: Number(it.purchase_item_id), remaining: qty(it.burnable) }))
+  const inserts = []
+  for (const slice of takenSlices) {
+    let sliceRem = slice.qty
+    for (const tgt of targetCursor) {
+      if (sliceRem <= 1e-6) break
+      if (tgt.remaining <= 1e-6) continue
+      const alloc = qty(Math.min(tgt.remaining, sliceRem))
+      inserts.push([Number(saleOrderId), slice.saleOrderItemId, toId, tgt.purchaseItemId, pid, whId, alloc])
+      tgt.remaining = qty(tgt.remaining - alloc)
+      sliceRem = qty(sliceRem - alloc)
+    }
+    if (sliceRem > 1e-6) throw new AppError('目标采购单在途余额变化，请刷新后重试', 409, 'TARGET_PO_BURNABLE_INSUFFICIENT')
+  }
+  if (inserts.length) {
+    await conn.query(
+      `INSERT INTO sale_order_expected_bindings
+         (sale_order_id, sale_order_item_id, purchase_order_id, purchase_item_id, product_id, warehouse_id, qty)
+       VALUES ?`,
+      [inserts],
+    )
+  }
+  return {
+    movedQty: moveQty,
+    fromPurchaseOrderId: fromId,
+    fromOrderNo: fromPo.order_no,
+    toPurchaseOrderId: toId,
+    toOrderNo: toPo.order_no,
+    productId: pid,
+    warehouseId: whId,
   }
 }
 
-module.exports = { getExpectedStock, getExpectedForPair, lockExpectedPurchaseOrders, reduceExpectedBindings }
+module.exports = { getExpectedStock, getExpectedForPair, lockExpectedPurchaseOrders, reduceExpectedBindings, rebindExpectedBindingWithinTx }

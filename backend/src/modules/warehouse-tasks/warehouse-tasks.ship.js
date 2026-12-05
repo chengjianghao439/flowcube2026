@@ -237,8 +237,13 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
 
   // 与占库侧（sale.service.reserveStock）保持同一加锁顺序：moveStock 会对
   // inventory_stock 行加 FOR UPDATE，多个任务并发出库时若商品顺序不一致会互相等待成死锁。
-  // 明细的自然顺序取决于建单时的录入顺序，不可依赖（审计 P1-6）。
+  // 采购退货出库后续需重校 product_items.avg_cost，须在锁 inventory_stock 之前按 product_id 升序取商品 X 锁，
+  // 与 inbound-tasks.putaway.js（商品 → 库存维度）严格同序。
   const shipOrder = [...items].sort((a, b) => Number(a.productId) - Number(b.productId))
+  if (isPurchaseReturn && shipOrder.length) {
+    const uniquePids = [...new Set(shipOrder.map(it => Number(it.productId)))]
+    await conn.query('SELECT id FROM product_items WHERE id IN (?) ORDER BY id FOR UPDATE', [uniquePids])
+  }
   for (const item of shipOrder) {
     await moveStock(conn, {
       moveType: MOVE_TYPE.TASK_OUT,
@@ -250,10 +255,10 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
       refType: 'warehouse_task',
       refId: taskRow.id,
       refNo: taskRow.task_no,
-      // 两类退货出库都不携带销售预占：返货的货来自退货入库，从未占用过任何销售单的预占。
-      // 若在这里带上 reservationRefType，moveStock 会去核销别的销售单的预占（审计 P0-1 同因）。
-      reservationRefType: isReturnOut ? null : 'sale_order',
-      reservationRefId: isReturnOut ? null : saleOrderId,
+      // 销售退货返货出库不携带预占；采购退货出库核销确认时建立的 purchase_return 预占；
+      // 普通销售出库核销 sale_order 预占。
+      reservationRefType: isPurchaseReturn ? 'purchase_return' : (isSaleReturnReverse ? null : 'sale_order'),
+      reservationRefId: isPurchaseReturn ? Number(taskRow.return_id) : (isSaleReturnReverse ? null : saleOrderId),
       operatorId: operator.userId,
       operatorName: operator.realName,
       lockedByTaskId: id,
@@ -305,7 +310,7 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
   await unlockContainersByTask(conn, id)
 
   if (!isReturnOut) {
-    await require('../sale/sale.shipment-command').snapshotShippedCosts(conn, saleOrderId, warehouseId, items)
+    await require('../sale/sale.shipment-command').snapshotShippedCosts(conn, saleOrderId, warehouseId, items, { taskId: Number(id) })
   }
 
   if (commercialShipment) {

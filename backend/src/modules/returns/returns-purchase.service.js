@@ -343,6 +343,37 @@ async function confirmPR(id, operator = null, scopeWarehouseIds = null) {
       entityName: '采购退货单',
     })
 
+    // 确认即预占现货（includeExpected=false），消除采购退货与销售单在 PDA 拣货阶段抢锁同一容器的死锁。
+    // 按 product_id 升序预占，遵循全局「PO → PR → inventory_stock → stock_reservations」锁序。
+    const { reserve } = require('../../engine/reservationEngine')
+    const reserveMap = new Map()
+    for (const r of itemRows) {
+      const pid = Number(r.product_id)
+      const cur = reserveMap.get(pid) || { productId: pid, productName: r.product_name, qty: 0 }
+      cur.qty = Math.round((cur.qty + Number(r.quantity)) * 100) / 100
+      reserveMap.set(pid, cur)
+    }
+    const sortedReserveItems = [...reserveMap.values()].sort((a, b) => a.productId - b.productId)
+    for (const it of sortedReserveItems) {
+      try {
+        await reserve(conn, {
+          productId: it.productId,
+          productName: it.productName,
+          warehouseId: Number(retRow.warehouse_id),
+          qty: it.qty,
+          refType: 'purchase_return',
+          refId: Number(retRow.id),
+          refNo: retRow.return_no,
+          includeExpected: false,
+        })
+      } catch (err) {
+        if (err && err.status === 400 && !err.code && /可用库存不足/.test(String(err.message || ''))) {
+          throw new AppError(err.message, 409, 'PURCHASE_RETURN_STOCK_INSUFFICIENT')
+        }
+        throw err
+      }
+    }
+
     // 确认后自动创建仓库任务（拣货→出库）
     const taskSvc = require('../warehouse-tasks/warehouse-tasks.service')
     const { taskId, taskNo } = await taskSvc.createForPurchaseReturn({
@@ -421,9 +452,13 @@ async function cancelPR(id, operator = null, scopeWarehouseIds = null) {
     const [currentTasks] = await conn.query("SELECT id, task_no, status, cancel_requested_at FROM warehouse_tasks WHERE return_id=? AND task_type='purchase_return' ORDER BY id FOR UPDATE", [id])
     const pendingTasks = currentTasks.filter(task => Number(task.status) !== 8 || task.cancel_requested_at)
     const pendingCancel = pendingTasks.length > 0
-    if (!pendingCancel) await compareAndSetStatus(conn, {
-      table: 'purchase_returns', id, fromStatus: rule.from, toStatus: rule.to, entityName: '采购退货单',
-    })
+    if (!pendingCancel) {
+      const { releaseByRef } = require('../../engine/reservationEngine')
+      await releaseByRef(conn, 'purchase_return', Number(retRow.id))
+      await compareAndSetStatus(conn, {
+        table: 'purchase_returns', id, fromStatus: rule.from, toStatus: rule.to, entityName: '采购退货单',
+      })
+    }
 
     await recordReturnEvent(conn, {
       returnType: 'purchase',
