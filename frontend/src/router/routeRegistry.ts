@@ -81,6 +81,7 @@ const componentLoaders: Record<definitions.RouteComponentKey, RouteComponentLoad
   AcctLedgerPage: () => import('@/pages/accounting/ledger'),
   AcctReportsPage: () => import('@/pages/accounting/reports'),
   AcctInvoicesPage: () => import('@/pages/accounting/invoices'),
+  InvoiceTrackingPage: () => import('@/pages/accounting/invoices/InvoiceTrackingPage'),
   RefundsPage: () => import('@/pages/refunds'),
   CreditOverridesPage: () => import('@/pages/credit-overrides'),
   AcctPeriodsPage: () => import('@/pages/accounting/periods'),

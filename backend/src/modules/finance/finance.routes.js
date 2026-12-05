@@ -23,6 +23,7 @@ const accountBody = z.object({
   bankName: z.string().max(80).optional().or(z.literal('')),
   holder: z.string().max(80).optional().or(z.literal('')),
   openingBalance: z.number().optional(),
+  requireInvoice: z.boolean().optional(),
   sortOrder: z.number().int().optional(),
   remark: z.string().max(300).optional().or(z.literal('')),
 })

@@ -324,7 +324,7 @@ export interface Invoice {
 export interface CreateInvoiceParams {
   invoiceType: number
   invoiceCode?: string | null
-  invoiceNo: string
+  invoiceNo?: string | null
   partyName: string
   partyTaxNo?: string | null
   amountNoTax: number
@@ -339,6 +339,61 @@ export interface CreateInvoiceParams {
   remark?: string | null
   /** 编辑时的乐观锁版本（创建不需要）；缺失会被后端 400 拒绝 */
   revision?: number | null
+}
+
+export type OrderInvoiceStatus = 'unbilled' | 'partial' | 'billed' | 'exempt'
+
+export interface OrderInvoiceTrackingAccount {
+  id: number
+  code: string
+  name: string
+  type: number
+  accountNo: string | null
+}
+
+export interface OrderInvoiceTrackingRow {
+  orderId: number
+  orderNo: string
+  direction: 'sale' | 'purchase'
+  sourceType: 'sale_order' | 'purchase_order'
+  partyId: number | null
+  partyName: string
+  warehouseId: number | null
+  warehouseName: string
+  orderDate: string | null
+  lastPayDate: string | null
+  orderTotal: number
+  paidTotal: number
+  designatedPaid: number
+  accountNames: string
+  targetAmount: number
+  invoicedAmount: number
+  remainingAmount: number
+  invoiceCount: number
+  invoiceNos: string[]
+  invoiceStatus: OrderInvoiceStatus
+  invoiceExempt: boolean
+  taxIncluded: boolean
+  taxRate: number
+}
+
+export interface OrderInvoiceTrackingSummary {
+  targetTotal: number
+  invoicedTotal: number
+  remainingTotal: number
+  unbilledCount: number
+  partialCount: number
+  billedCount: number
+  exemptCount: number
+  totalCount: number
+}
+
+export interface OrderInvoiceTrackingResponse {
+  direction: 'sale' | 'purchase'
+  invoiceAccounts: OrderInvoiceTrackingAccount[]
+  summary: OrderInvoiceTrackingSummary
+  list: OrderInvoiceTrackingRow[]
+  pagination: { page: number; pageSize: number; total: number }
 }
 // 状态标签按 invoiceType 分：进项 1待认证2已认证3已抵扣4已红冲；销项 1已开具2已红冲
 export const INVOICE_STATUS_LABELS: Record<number, Record<number, string>> = {

@@ -723,3 +723,9 @@ FIN01补正：结账完整性采购builder在来源断言前，仅取本期业�
 - **采购收货运费不计入商品成本（已确认政策）**：`inbound_tasks.freight_amount` 维持独立运费费用/应付核算，严禁资本化摊入 `product_items.avg_cost` 或 `1405` 库存商品科目。
 - **库存报废凭证与结账完整性**：新增凭证来源 `INVENTORY_DISPOSAL`（`inventory_disposal`），`buildInventoryDisposal` 按 `disposal_scrapped.unit_cost_snapshot` 生成 `借 1901 待处理财产损溢 / 贷 1405 库存商品` 分录；`accounting.period.service.closePeriod` 集成 `assertInventoryDisposalPeriodCurrent` 校验当期已执行报废单均已入账。
 - **1405 总账与存货实盘对账**：`accounting.voucher.service.reconciliation()` 保留原有 `items` 长度 3 的往来/资金对账契约，新增顶层 `inventoryReconciliation` 对比总账 `1405` 期末余额与 ACTIVE 容器按不含税均价计算的实时存货总值。回归见 `tests/procurement-sale-synergy-guards.test.js`。
+
+## 2026-12-06 轻量订单开票跟踪工作台与导航精简（迁移 320）
+
+- **指定开票/收票账户自动识别（迁移 320）**：`finance_accounts.require_invoice`（默认 `0`）用于在「财务 → 账户管理」勾选需要开票/收票的资金账户（如对公基本户，支持多选）。`GET /api/accounting/invoices/order-tracking` 默认实时汇总经由 `require_invoice = 1` 账户发生收付款（含直付、月结对账核销、预收/预付核销及退款净额）的销售单与采购单，按指定账户实收/实付净额（`designatedPaid`）作为待开票基准并与有效发票（单单直挂 + `fin_invoice_allocations` 多单分摊不双计）比对，展示 `unbilled / partial / billed / exempt` 状态；支持勾选 `includeUnpaid=1` 提前给未打款订单登记开票（先票后款），支持 `POST /api/accounting/invoices/order-exempt` 标记单据级 `invoice_exempt` 无需开票/收票（校验仓库范围）。
+- **轻量登记口径**：发票号码 `invoiceNo` 改为选填（留空落 `NULL`，填号仍受唯一索引防重保护）；进项发票允许从 `status = 1` 直接红冲至 `status = 4`。
+- **导航瘦身**：顶部菜单隐藏 8 个专业会计页（科目表、记账凭证、总账与试算平衡、会计报表、会计期间与结转、报税数据、固定资产、合并报表与账套）及 `跨期补录审批`，底层路由与能力完整保留；「财务」菜单保留「发票管理」（挂载轻量 `InvoiceTrackingPage`）与「工资管理」。回归见 `tests/finance-full-loop-guards.test.js`（第 7、8 条）与 `frontend/src/pages/accounting/invoices/InvoiceTrackingPage.test.tsx`。

@@ -20,18 +20,18 @@ test('已取消页内合并 Tab，所有原合并视图均作为独立路由与�
   expect(new Set(keys).size).toBe(paths.length)
 })
 
-test('会计一级导航已开放 8 个核心总账/报表/结账/报税/固资/合并入口，发票管理保留在财务菜单下', () => {
+test('顶部导航收起专业会计与跨期补录入口，财务菜单保留发票管理与工资管理', () => {
   const sections = buildTopNavSections()
-  const accounting = sections.find(s => s.label === '会计')
-  expect(accounting?.kind).toBe('menu')
-  if (accounting?.kind !== 'menu') throw new Error('会计菜单缺失')
-  for (const p of ['/accounting/accounts', '/accounting/vouchers', '/accounting/ledger', '/accounting/reports', '/accounting/periods', '/accounting/tax', '/accounting/fixed-assets', '/accounting/consolidation']) {
-    expect(accounting.children.some(item => item.path === p)).toBe(true)
-  }
+  expect(sections.find(s => s.label === '会计')).toBeUndefined()
   const finance = sections.find(s => s.label === '财务')
   expect(finance?.kind).toBe('menu')
   if (finance?.kind !== 'menu') throw new Error('财务菜单缺失')
   expect(finance.children.some(item => item.path === '/accounting/invoices' && item.label === '发票管理')).toBe(true)
+  expect(finance.children.some(item => item.path === '/hr/payroll' && item.label === '工资管理')).toBe(true)
+  expect(finance.children.some(item => item.path === '/accounting/backfills')).toBe(false)
+  for (const p of ['/accounting/accounts', '/accounting/vouchers', '/accounting/ledger', '/accounting/reports', '/accounting/periods', '/accounting/tax', '/accounting/fixed-assets', '/accounting/consolidation']) {
+    expect(resolveRoutePermission(p)).toBeTruthy()
+  }
 })
 
 test('原菜单权限保持原样，仅持报表查看权限时展示对应独立入口', () => {

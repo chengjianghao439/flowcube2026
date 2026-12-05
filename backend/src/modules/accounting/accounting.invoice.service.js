@@ -34,8 +34,8 @@ const STATUS_NAME = {
 }
 // 允许的状态流转：type → { action: [from | from[], to] }
 const TRANSITIONS = {
-  1: { certify: [1, 2], deduct: [2, 3], redFlush: [[2, 3], 4] },   // 进项：认证、抵扣、红冲/转出
-  2: { redFlush: [1, 2] },                                         // 销项：红冲
+  1: { certify: [1, 2], deduct: [2, 3], redFlush: [[1, 2, 3], 4] }, // 进项：认证、抵扣、红冲/转出（轻量模式允许未认证直接红冲）
+  2: { redFlush: [1, 2] },                                           // 销项：红冲
 }
 
 function fmt(row) {
@@ -331,8 +331,7 @@ function validatePayload(d) {
   if (withTax > 0 && (noTax < 0 || tax < 0)) throw new AppError('蓝字发票不含税额与税额不能为负数', 400)
   if (withTax < 0 && (noTax > 0 || tax > 0)) throw new AppError('红字负数发票不含税额与税额不能为正数', 400)
   if (round2(noTax + tax) !== withTax) throw new AppError(`价税合计校验失败：不含税 ${noTax} + 税额 ${tax} ≠ 价税合计 ${withTax}`, 400, 'INVOICE_AMOUNT_MISMATCH')
-  const no = String(d.invoiceNo ?? '').trim()
-  if (!no) throw new AppError('发票号码不能为空', 400)
+  const no = optionalText(d.invoiceNo)
   const party = String(d.partyName ?? '').trim()
   if (!party) throw new AppError('对方单位不能为空', 400)
   if (!d.invoiceDate) throw new AppError('开票日期不能为空', 400)
@@ -444,7 +443,7 @@ async function createInvoice(d, operator, companyId = 1) {
 // NULL 代码不受原唯一索引保护。进项写入先锁账套，再用事务内首次一致性读
 // 检查同一票号和日期：双方均有税号时以税号为准，缺税号时用供应商名称。
 async function assertNoCodeLessInputDuplicate(conn, cid, code, no, party, taxNo, date, excludeId = 0) {
-  if (code) return
+  if (code || !no) return
   const [[duplicate]] = await conn.query(
     `SELECT id FROM fin_invoices
       WHERE company_id = ? AND invoice_type = 1 AND invoice_no = ? AND invoice_date = ?
@@ -642,4 +641,282 @@ async function removeInvoice(id, operator, companyId = 1) {
   logger.info(`删除发票 ${cur.invoiceNo}`, { operatorId: operator?.userId }, 'accounting')
 }
 
-module.exports = { listInvoices, getInvoice, createInvoice, updateInvoice, changeStatus, removeInvoice, assertInvoiceQuota }
+/**
+ * 采购/销售订单维度开票/收票跟踪工作台：
+ *   - 默认按「资金账户勾选了 require_invoice=1（如对公基本户）」自动识别需要开票/收票的订单；
+ *   - 混收混付时（如 ¥6,000 走公户 + ¥4,000 走现金），待开票基准取走指定账户的实收/实付净额（¥6,000），
+ *     同时展示订单总额供对照；
+ *   - 勾选 includeUnpaid=1（先票后款）时列出全部未取消订单，未走指定账户的按订单净额作为应开票参考基准；
+ *   - 已登记过发票的订单即使未收付款也始终留在列表中，不丢失跟踪记录。
+ */
+async function getOrderInvoiceTracking({
+  direction = 'sale',
+  status = '',
+  includeUnpaid = false,
+  accountId = null,
+  keyword = '',
+  startDate = '',
+  endDate = '',
+  page = 1,
+  pageSize = 20,
+  scopeWarehouseIds = null,
+} = {}, companyId = 1) {
+  const dir = direction === 'purchase' ? 'purchase' : 'sale'
+  const isSale = dir === 'sale'
+  const cid = Number(companyId) || 1
+  const invoiceType = isSale ? 2 : 1
+  const recordType = isSale ? 2 : 1
+  const sourceType = isSale ? 'sale_order' : 'purchase_order'
+  const p = Math.max(1, Number(page) || 1)
+  const ps = Math.min(200, Math.max(1, Number(pageSize) || 20))
+  const incUnpaid = includeUnpaid === true || includeUnpaid === '1' || includeUnpaid === 'true'
+  const filterAcctId = accountId != null && accountId !== '' && Number(accountId) > 0 ? Number(accountId) : null
+
+  const [acctRows] = await pool.query(
+    `SELECT id, code, name, type, account_no
+       FROM finance_accounts
+      WHERE deleted_at IS NULL AND is_active = 1 AND require_invoice = 1
+      ORDER BY sort_order ASC, id ASC`,
+  )
+  const invoiceAccounts = acctRows.map(a => ({
+    id: Number(a.id),
+    code: a.code,
+    name: a.name,
+    type: Number(a.type),
+    accountNo: a.account_no || null,
+  }))
+
+  const emptySummary = {
+    targetTotal: 0, invoicedTotal: 0, remainingTotal: 0,
+    unbilledCount: 0, partialCount: 0, billedCount: 0, exemptCount: 0, totalCount: 0,
+  }
+  if (Array.isArray(scopeWarehouseIds) && scopeWarehouseIds.length === 0) {
+    return { direction: dir, invoiceAccounts, summary: emptySummary, list: [], pagination: { page: p, pageSize: ps, total: 0 } }
+  }
+
+  const orderConds = ['o.deleted_at IS NULL', isSale ? 'o.status <> 5' : 'o.status <> 4']
+  const orderParams = []
+  if (Array.isArray(scopeWarehouseIds) && scopeWarehouseIds.length > 0) {
+    orderConds.push('o.warehouse_id IN (?)')
+    orderParams.push(scopeWarehouseIds)
+  }
+  if (startDate) {
+    orderConds.push('DATE(o.created_at) >= ?')
+    orderParams.push(String(startDate).slice(0, 10))
+  }
+  if (endDate) {
+    orderConds.push('DATE(o.created_at) <= ?')
+    orderParams.push(String(endDate).slice(0, 10))
+  }
+  const kw = String(keyword || '').trim()
+
+  const orderSql = isSale
+    ? `SELECT o.id, o.order_no, o.customer_id AS party_id, o.customer_name AS party_name,
+              o.warehouse_id, o.warehouse_name, o.status AS order_status,
+              GREATEST(0, COALESCE(o.total_amount, 0) - COALESCE(o.discount_amount, 0)) AS order_net_total,
+              0 AS tax_included, 0 AS tax_rate,
+              COALESCE(o.invoice_exempt, 0) AS invoice_exempt, o.created_at,
+              pr.id AS payment_record_id, pr.total_amount AS pr_total, pr.paid_amount AS pr_paid
+         FROM sale_orders o
+         LEFT JOIN payment_records pr ON pr.type = 2 AND pr.order_id = o.id
+        WHERE ${orderConds.join(' AND ')}
+        ORDER BY o.created_at DESC, o.id DESC`
+    : `SELECT o.id, o.order_no, o.supplier_id AS party_id, o.supplier_name AS party_name,
+              o.warehouse_id, o.warehouse_name, o.status AS order_status,
+              COALESCE(o.total_amount, 0) AS order_net_total,
+              COALESCE(o.tax_included, 0) AS tax_included, COALESCE(o.tax_rate, 0) AS tax_rate,
+              COALESCE(o.invoice_exempt, 0) AS invoice_exempt, o.created_at,
+              pr.id AS payment_record_id, pr.total_amount AS pr_total, pr.paid_amount AS pr_paid
+         FROM purchase_orders o
+         LEFT JOIN payment_records pr ON pr.type = 1 AND pr.order_id = o.id
+        WHERE ${orderConds.join(' AND ')}
+        ORDER BY o.created_at DESC, o.id DESC`
+
+  const [orders] = await pool.query(orderSql, orderParams)
+  if (!orders.length) {
+    return { direction: dir, invoiceAccounts, summary: emptySummary, list: [], pagination: { page: p, pageSize: ps, total: 0 } }
+  }
+
+  const orderIds = orders.map(o => Number(o.id))
+  const orderNos = orders.map(o => o.order_no).filter(Boolean)
+  const recordIds = orders.map(o => o.payment_record_id).filter(Boolean).map(Number)
+
+  // 1) 汇总每张订单经由「开票/收票指定账户」实收/实付净额（支持直付、月结核销、预收预付核销与退款冲减）
+  const payByRecord = new Map()
+  if (recordIds.length) {
+    const acctFilterSql = filterAcctId ? 'AND fa.id = ?' : ''
+    const payParams = filterAcctId ? [recordIds, filterAcctId] : [recordIds]
+    const [payRows] = await pool.query(
+      `SELECT pe.record_id,
+              COALESCE(SUM(pe.amount), 0) AS designated_net,
+              GROUP_CONCAT(DISTINCT fa.name ORDER BY fa.id SEPARATOR '、') AS account_names,
+              MAX(CASE WHEN pe.amount > 0 THEN pe.payment_date ELSE NULL END) AS last_pay_date
+         FROM payment_entries pe
+         LEFT JOIN payment_receipts rc ON rc.id = pe.receipt_id AND rc.deleted_at IS NULL
+         JOIN finance_accounts fa ON fa.id = COALESCE(pe.account_id, rc.account_id)
+          AND fa.deleted_at IS NULL AND fa.require_invoice = 1 ${acctFilterSql}
+        WHERE pe.record_id IN (?)
+        GROUP BY pe.record_id`,
+      payParams,
+    )
+    for (const r of payRows) {
+      payByRecord.set(Number(r.record_id), {
+        designatedPaid: Math.max(0, round2(r.designated_net)),
+        accountNames: r.account_names || '',
+        lastPayDate: r.last_pay_date ? fmtDate(r.last_pay_date) : null,
+      })
+    }
+  }
+
+  // 2) 汇总每张订单已登记有效发票金额与发票号（单单直挂 + 多单分摊不重复计算）
+  const invByOrderId = new Map()
+  const addInv = (oid, amt, invNo) => {
+    if (!oid) return
+    const cur = invByOrderId.get(oid) || { amount: 0, count: 0, nos: [] }
+    cur.amount = round2(cur.amount + Number(amt || 0))
+    cur.count += 1
+    if (invNo && !cur.nos.includes(invNo)) cur.nos.push(invNo)
+    invByOrderId.set(oid, cur)
+  }
+  const orderIdByNo = new Map(orders.map(o => [String(o.order_no), Number(o.id)]))
+
+  const [directInvRows] = await pool.query(
+    `SELECT fi.source_id, fi.source_no, fi.amount_with_tax, fi.invoice_no
+       FROM fin_invoices fi
+      WHERE fi.company_id = ? AND fi.invoice_type = ? AND fi.deleted_at IS NULL
+        AND NOT ((fi.invoice_type = 2 AND fi.status = 2) OR (fi.invoice_type = 1 AND fi.status = 4))
+        AND NOT EXISTS (SELECT 1 FROM fin_invoice_allocations a2 WHERE a2.invoice_id = fi.id)
+        AND (fi.source_id IN (?) OR fi.source_no IN (?))`,
+    [cid, invoiceType, orderIds, orderNos.length ? orderNos : ['__NONE__']],
+  )
+  for (const r of directInvRows) {
+    const oid = r.source_id ? Number(r.source_id) : orderIdByNo.get(String(r.source_no || ''))
+    addInv(oid, r.amount_with_tax, r.invoice_no)
+  }
+
+  const [allocInvRows] = await pool.query(
+    `SELECT a.source_id, a.source_no, a.allocated_amount, fi.invoice_no
+       FROM fin_invoice_allocations a
+       JOIN fin_invoices fi ON fi.id = a.invoice_id
+      WHERE fi.company_id = ? AND fi.invoice_type = ? AND fi.deleted_at IS NULL
+        AND NOT ((fi.invoice_type = 2 AND fi.status = 2) OR (fi.invoice_type = 1 AND fi.status = 4))
+        AND a.source_type = ?
+        AND (a.source_id IN (?) OR a.source_no IN (?))`,
+    [cid, invoiceType, sourceType, orderIds, orderNos.length ? orderNos : ['__NONE__']],
+  )
+  for (const r of allocInvRows) {
+    const oid = r.source_id ? Number(r.source_id) : orderIdByNo.get(String(r.source_no || ''))
+    addInv(oid, r.allocated_amount, r.invoice_no)
+  }
+
+  // 3) 拼装订单开票视图并按业务口径过滤
+  const kwLower = kw.toLowerCase()
+  const enriched = []
+  for (const o of orders) {
+    const oid = Number(o.id)
+    const pay = o.payment_record_id ? payByRecord.get(Number(o.payment_record_id)) : null
+    const designatedPaid = pay ? pay.designatedPaid : 0
+    const inv = invByOrderId.get(oid) || { amount: 0, count: 0, nos: [] }
+    const invoicedAmount = round2(inv.amount)
+    const orderTotal = round2(o.pr_total != null ? Number(o.pr_total) : Number(o.order_net_total))
+    const paidTotal = round2(o.pr_paid != null ? Number(o.pr_paid) : 0)
+    const exempt = Number(o.invoice_exempt) === 1
+
+    // 默认仅跟踪「走了指定开票账户的订单」及「已经登记过发票的订单」；
+    // 若用户指定具体账户则仅看走了该账户的订单；若勾选 includeUnpaid（先票后款）则全部展示。
+    if (filterAcctId) {
+      if (designatedPaid <= 0) continue
+    } else if (!incUnpaid) {
+      if (designatedPaid <= 0 && invoicedAmount <= 0) continue
+    }
+
+    // 应开/应收票金额基准：走了指定账户按指定账户实收/实付金额；未走指定账户（先票后款）按订单净总额
+    const targetAmount = designatedPaid > 0 ? designatedPaid : orderTotal
+    const remainingAmount = exempt ? 0 : Math.max(0, round2(targetAmount - invoicedAmount))
+    let invoiceStatus = 'unbilled'
+    if (exempt) invoiceStatus = 'exempt'
+    else if (invoicedAmount <= 0) invoiceStatus = 'unbilled'
+    else if (invoicedAmount + 0.005 < targetAmount) invoiceStatus = 'partial'
+    else invoiceStatus = 'billed'
+
+    const invoiceNosText = inv.nos.join('、')
+    if (kwLower) {
+      const hay = `${o.order_no || ''} ${o.party_name || ''} ${invoiceNosText} ${pay?.accountNames || ''}`.toLowerCase()
+      if (!hay.includes(kwLower)) continue
+    }
+
+    enriched.push({
+      orderId: oid,
+      orderNo: o.order_no,
+      direction: dir,
+      sourceType,
+      partyId: o.party_id != null ? Number(o.party_id) : null,
+      partyName: o.party_name || '',
+      warehouseId: o.warehouse_id != null ? Number(o.warehouse_id) : null,
+      warehouseName: o.warehouse_name || '',
+      orderDate: fmtDate(o.created_at),
+      lastPayDate: pay?.lastPayDate || null,
+      orderTotal,
+      paidTotal,
+      designatedPaid,
+      accountNames: pay?.accountNames || '',
+      targetAmount,
+      invoicedAmount,
+      remainingAmount,
+      invoiceCount: inv.count,
+      invoiceNos: inv.nos,
+      invoiceStatus,
+      invoiceExempt: exempt,
+      taxIncluded: Number(o.tax_included) === 1,
+      taxRate: Number(o.tax_rate || 0),
+    })
+  }
+
+  const summary = { ...emptySummary }
+  for (const r of enriched) {
+    summary.totalCount += 1
+    if (r.invoiceStatus === 'exempt') {
+      summary.exemptCount += 1
+      continue
+    }
+    summary.targetTotal = round2(summary.targetTotal + r.targetAmount)
+    summary.invoicedTotal = round2(summary.invoicedTotal + r.invoicedAmount)
+    summary.remainingTotal = round2(summary.remainingTotal + r.remainingAmount)
+    if (r.invoiceStatus === 'unbilled') summary.unbilledCount += 1
+    else if (r.invoiceStatus === 'partial') summary.partialCount += 1
+    else if (r.invoiceStatus === 'billed') summary.billedCount += 1
+  }
+
+  const filtered = status ? enriched.filter(r => r.invoiceStatus === status) : enriched
+  const total = filtered.length
+  const list = filtered.slice((p - 1) * ps, p * ps)
+  return {
+    direction: dir,
+    invoiceAccounts,
+    summary,
+    list,
+    pagination: { page: p, pageSize: ps, total },
+  }
+}
+
+async function setOrderInvoiceExempt({ direction, orderId, exempt, scopeWarehouseIds = null }, operator) {
+  const dir = direction === 'purchase' ? 'purchase' : 'sale'
+  const oid = Number(orderId)
+  if (!Number.isSafeInteger(oid) || oid <= 0) throw new AppError('订单 ID 无效', 400)
+  const table = dir === 'purchase' ? 'purchase_orders' : 'sale_orders'
+  const label = dir === 'purchase' ? '采购单' : '销售单'
+  const [[row]] = await pool.query(`SELECT id, order_no, warehouse_id FROM ${table} WHERE id = ? AND deleted_at IS NULL`, [oid])
+  if (!row) throw new AppError(`${label}不存在`, 404)
+  if (row.warehouse_id != null) {
+    const { assertInScope } = require('../../utils/warehouseScope')
+    assertInScope(scopeWarehouseIds, row.warehouse_id)
+  }
+  await pool.query(`UPDATE ${table} SET invoice_exempt = ? WHERE id = ?`, [exempt ? 1 : 0, oid])
+  logger.info(`${label} ${row.order_no} 开票豁免=${exempt ? 1 : 0}`, { operatorId: operator?.userId }, 'accounting')
+  return { direction: dir, orderId: oid, invoiceExempt: Boolean(exempt) }
+}
+
+module.exports = {
+  listInvoices, getInvoice, createInvoice, updateInvoice, changeStatus, removeInvoice,
+  assertInvoiceQuota, getOrderInvoiceTracking, setOrderInvoiceExempt,
+}

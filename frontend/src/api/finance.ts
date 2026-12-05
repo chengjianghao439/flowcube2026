@@ -16,6 +16,7 @@ export interface FinanceAccount {
   currentBalance: number
   companyId?: number
   isActive: boolean
+  requireInvoice?: boolean
   sortOrder: number
   remark?: string | null
   createdAt: string

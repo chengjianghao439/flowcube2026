@@ -93,7 +93,7 @@ test('6. Returns <-> Refunds decoupled, excess credit convertible, expense statu
   assert.ok(/expenseClaim[\s\S]*cancel:\s*\{\s*from:\s*\[1,\s*2,\s*5\]/.test(rules), 'expenseClaim cancel must require withdraw/reject before cancelling approved claim')
 })
 
-test('7. Period close gates & sequential reopen + all 8 core accounting pages exposed in navigation', () => {
+test('7. Period close gates & sequential reopen + slimmed finance nav (accounting hidden, invoices & payroll kept)', () => {
   const periodSvc = stripFullLineComments(read('backend/src/modules/accounting/accounting.period.service.js'))
   for (const code of ['ACCT_EARLIER_PERIOD_OPEN', 'ACCT_LATER_PERIOD_CLOSED', 'ACCT_PENDING_BACKFILL_EXISTS', 'ACCT_ASSET_DEPRECIATION_REQUIRED']) {
     assert.ok(periodSvc.includes(code), `accounting.period.service must enforce ${code}`)
@@ -101,10 +101,24 @@ test('7. Period close gates & sequential reopen + all 8 core accounting pages ex
   assert.ok(periodSvc.includes('getPreCloseChecklist') && periodSvc.includes('closePendingProperty') && periodSvc.includes('transferVatToUnpaid'))
 
   const routes = stripFullLineComments(read('frontend/src/router/routeDefinitions.ts'))
-  for (const p of ['/accounting/accounts', '/accounting/vouchers', '/accounting/ledger', '/accounting/reports', '/accounting/periods', '/accounting/tax', '/accounting/fixed-assets', '/accounting/consolidation']) {
+  assert.ok(!routes.includes("group: '会计'"), 'professional accounting group must stay hidden from top nav')
+  for (const p of ['/accounting/invoices', '/hr/payroll']) {
     const idx = routes.indexOf(`path: '${p}'`)
     assert.ok(idx >= 0, `routeDefinitions.ts must register ${p}`)
     const block = routes.slice(idx, idx + 320)
-    assert.ok(block.includes("group: '会计'"), `${p} must be exposed in top nav group '会计'`)
+    assert.ok(block.includes("group: '财务'"), `${p} must stay visible in top nav group '财务'`)
   }
+  const invIdx = routes.indexOf("path: '/accounting/invoices'")
+  assert.ok(routes.slice(invIdx, invIdx + 240).includes("componentKey: 'InvoiceTrackingPage'"), '/accounting/invoices must mount lightweight InvoiceTrackingPage')
+})
+
+test('8. Migration 320 & designated-account order invoice tracking workbench contract', () => {
+  const sql = read('backend/src/database/320_invoice_tracking_workbench.sql')
+  assert.ok(sql.includes('require_invoice') && sql.includes('finance_accounts'), 'Migration 320 must add finance_accounts.require_invoice')
+  assert.ok(sql.includes('purchase_orders') && sql.includes('sale_orders') && sql.includes('invoice_exempt'), 'Migration 320 must add invoice_exempt to purchase_orders & sale_orders')
+
+  const invSvc = stripFullLineComments(read('backend/src/modules/accounting/accounting.invoice.service.js'))
+  assert.ok(invSvc.includes('getOrderInvoiceTracking') && invSvc.includes('setOrderInvoiceExempt'), 'accounting.invoice.service must expose order tracking & exempt APIs')
+  assert.ok(invSvc.includes('fa.require_invoice = 1'), 'order invoice tracking must filter designated invoice accounts via require_invoice = 1')
+  assert.ok(invSvc.includes('assertInScope'), 'setOrderInvoiceExempt must enforce warehouse scope')
 })

@@ -174,6 +174,34 @@ const invoiceStatus = async (req, res, next) => {
 const invoiceRemove = async (req, res, next) => {
   try { await invoiceSvc.removeInvoice(+req.params.id, req.user, companyOf(req)); return successResponse(res, null, '删除成功') } catch (e) { next(e) }
 }
+const invoiceOrderTracking = async (req, res, next) => {
+  try {
+    const data = await invoiceSvc.getOrderInvoiceTracking({
+      direction: req.query.direction,
+      status: req.query.status,
+      includeUnpaid: req.query.includeUnpaid,
+      accountId: req.query.accountId,
+      keyword: req.query.keyword,
+      startDate: req.query.startDate,
+      endDate: req.query.endDate,
+      page: req.query.page,
+      pageSize: req.query.pageSize,
+      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+    }, companyOf(req))
+    return successResponse(res, data, '查询成功')
+  } catch (e) { next(e) }
+}
+const invoiceOrderExempt = async (req, res, next) => {
+  try {
+    const data = await invoiceSvc.setOrderInvoiceExempt({
+      direction: req.body.direction,
+      orderId: req.body.orderId,
+      exempt: req.body.exempt,
+      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+    }, req.user)
+    return successResponse(res, data, data.invoiceExempt ? '已标记为无需开票' : '已恢复开票跟踪')
+  } catch (e) { next(e) }
+}
 
 // ── 期末结转 / 期间锁定 ───────────────────────────────────────────────
 const periodList = async (req, res, next) => {
@@ -261,6 +289,7 @@ module.exports = {
   voucherReconciliation, voucherExport,
   ledgerTrialBalance, ledgerAccount, ledgerAux, reportIncome, reportBalanceSheet, reportCashFlow, reportExport,
   invoiceList, invoiceDetail, invoiceCreate, invoiceUpdate, invoiceStatus, invoiceRemove,
+  invoiceOrderTracking, invoiceOrderExempt,
   periodList, periodGenerateClosing, periodClose, periodReopen,
   periodChecklist, periodClosePendingProperty, periodTransferVat,
   companyList, companyCreate, companyUpdate,

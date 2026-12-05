@@ -62,6 +62,7 @@ function fmtAccount(row) {
     openingBalance: Number(row.opening_balance),
     currentBalance: Number(row.current_balance),
     isActive: !!row.is_active,
+    requireInvoice: !!row.require_invoice,
     sortOrder: Number(row.sort_order),
     remark: row.remark,
     createdAt: row.created_at,
@@ -224,7 +225,7 @@ async function findById(id) {
   return fmtAccount(row)
 }
 
-async function create({ name, type, companyId = OPERATING_FUND_COMPANY_ID, accountNo, bankName, holder, openingBalance = 0, sortOrder = 0, remark }, operator) {
+async function create({ name, type, companyId = OPERATING_FUND_COMPANY_ID, accountNo, bankName, holder, openingBalance = 0, requireInvoice = false, sortOrder = 0, remark }, operator) {
   cashCents(openingBalance, { label: '账户期初余额' })
   const cid = Number(companyId) || OPERATING_FUND_COMPANY_ID
   const conn = await pool.getConnection()
@@ -236,10 +237,10 @@ async function create({ name, type, companyId = OPERATING_FUND_COMPANY_ID, accou
     const opening = moneyText(moneyUnits(openingBalance))
     const [r] = await conn.query(
       `INSERT INTO finance_accounts
-         (company_id,code,name,type,account_no,bank_name,holder,opening_balance,current_balance,sort_order,remark,operator_id,operator_name)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+         (company_id,code,name,type,account_no,bank_name,holder,opening_balance,current_balance,require_invoice,sort_order,remark,operator_id,operator_name)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       [cid, code, String(name).trim(), Number(type) || ACCOUNT_TYPE.BANK, accountNo || null, bankName || null,
-       holder || null, opening, opening, Number(sortOrder) || 0, remark || null,
+       holder || null, opening, opening, requireInvoice ? 1 : 0, Number(sortOrder) || 0, remark || null,
        operator.operatorId, operator.operatorName],
     )
     await conn.commit()
@@ -255,7 +256,7 @@ async function create({ name, type, companyId = OPERATING_FUND_COMPANY_ID, accou
 /**
  * 编辑账户。有流水后保护期初余额与入账科目，保留原余额快照和凭证投影。
  */
-async function update(id, { name, type, accountNo, bankName, holder, openingBalance, isActive, sortOrder, remark }) {
+async function update(id, { name, type, accountNo, bankName, holder, openingBalance, isActive, requireInvoice, sortOrder, remark }) {
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
@@ -283,12 +284,13 @@ async function update(id, { name, type, accountNo, bankName, holder, openingBala
       }
     }
 
+    const nextRequireInvoice = requireInvoice !== undefined ? (requireInvoice ? 1 : 0) : (acc.require_invoice ? 1 : 0)
     await conn.query(
       `UPDATE finance_accounts
-          SET name=?,type=?,account_no=?,bank_name=?,holder=?,opening_balance=?,is_active=?,sort_order=?,remark=?
+          SET name=?,type=?,account_no=?,bank_name=?,holder=?,opening_balance=?,is_active=?,require_invoice=?,sort_order=?,remark=?
         WHERE id=? AND deleted_at IS NULL`,
       [String(name).trim(), Number(type), accountNo || null, bankName || null, holder || null,
-       nextOpening, isActive ? 1 : 0, Number(sortOrder) || 0, remark || null, id],
+       nextOpening, isActive ? 1 : 0, nextRequireInvoice, Number(sortOrder) || 0, remark || null, id],
     )
     if (openingChanged) await refreshBalance(conn, id)
     await conn.commit()

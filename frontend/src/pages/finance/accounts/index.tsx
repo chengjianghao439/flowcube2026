@@ -45,7 +45,7 @@ const TYPE_OPTIONS = [
 
 const EMPTY_FORM = {
   name: '', type: '1', accountNo: '', bankName: '', holder: '',
-  openingBalance: '0', sortOrder: '0', companyId: '1', remark: '', isActive: true,
+  openingBalance: '0', sortOrder: '0', companyId: '1', remark: '', isActive: true, requireInvoice: false,
 }
 
 const OTHER_ACCOUNT_PRESETS = [
@@ -177,8 +177,9 @@ export default function FinanceAccountsPage() {
   const invalidate = () => {
     qc.invalidateQueries({ queryKey: ['finance-accounts'] })
     qc.invalidateQueries({ queryKey: ['finance-account-transactions'] })
-    // 账户余额变化会改变看板的余额分布与收支，看板缓存一并失效
+    // 账户余额变化会改变看板的余额分布与收支，看板缓存与发票跟踪缓存一并失效
     qc.invalidateQueries({ queryKey: ['finance-dashboard'] })
+    qc.invalidateQueries({ queryKey: ['acct-invoice-order-tracking'] })
   }
 
   const saveMut = useMutation({
@@ -191,6 +192,7 @@ export default function FinanceAccountsPage() {
         bankName: form.bankName || undefined,
         holder: form.holder || undefined,
         openingBalance: Number(form.openingBalance) || 0,
+        requireInvoice: form.requireInvoice,
         sortOrder: Number(form.sortOrder) || 0,
         companyId: Number(form.companyId) || 1,
         remark: form.remark || undefined,
@@ -298,7 +300,7 @@ export default function FinanceAccountsPage() {
     setForm({
       name: a.name, type: String(a.type), accountNo: a.accountNo ?? '', bankName: a.bankName ?? '',
       holder: a.holder ?? '', openingBalance: String(a.openingBalance), sortOrder: String(a.sortOrder),
-      companyId: String(a.companyId ?? 1), remark: a.remark ?? '', isActive: a.isActive,
+      companyId: String(a.companyId ?? 1), remark: a.remark ?? '', isActive: a.isActive, requireInvoice: !!a.requireInvoice,
     })
     setFormOpen(true)
   }
@@ -306,6 +308,10 @@ export default function FinanceAccountsPage() {
   const columns: TableColumn<FinanceAccount>[] = [
     { key: 'code', title: '账户 / 编码', width: 280, render: (_, r) => <RecordIdentity title={r.name || '—'} code={r.code} /> },
     { key: 'type', title: '类型', width: 100, render: (_, row) => <SoftStatusLabel label={(row as FinanceAccount).typeName} tone="info" /> },
+    { key: 'requireInvoice', title: '开票标记', width: 100, render: (_, row) => {
+      const r = row as FinanceAccount
+      return r.requireInvoice ? <SoftStatusLabel label="开票账户" tone="active" /> : <span className="text-xs text-muted-foreground">—</span>
+    } },
     { key: 'companyId', title: '归属账套', width: 96, render: (_, row) => {
       const cid = (row as FinanceAccount).companyId ?? 1
       return <span className="text-xs text-muted-foreground">{cid === 1 ? '主账套' : `账套 #${cid}`}</span>
@@ -434,6 +440,13 @@ export default function FinanceAccountsPage() {
             <div className="space-y-1 col-span-full">
               <Label htmlFor={`${fieldId}-remark`}>备注</Label>
               <Input id={`${fieldId}-remark`} value={form.remark} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setForm(f => ({ ...f, remark: e.target.value }))} />
+            </div>
+            <div className="col-span-full flex items-center gap-2">
+              <input type="checkbox" id={`${fieldId}-require-invoice`} className="accent-primary" checked={form.requireInvoice}
+                onChange={(e: React.ChangeEvent<HTMLInputElement>) => setForm(f => ({ ...f, requireInvoice: e.target.checked }))} />
+              <Label htmlFor={`${fieldId}-require-invoice`} className="cursor-pointer">
+                需要开票/收票的指定账户（如对公基本户，走此账户收付款的采购/销售单自动进入「发票管理」跟踪）
+              </Label>
             </div>
             {editing && (
               <div className="col-span-full flex items-center gap-2">

@@ -120,7 +120,7 @@ const invoiceAllocationItem = z.object({
 const invoiceSchema = z.object({
   invoiceType:    z.number().int().min(1).max(2),
   invoiceCode:    z.string().max(20).optional().nullable(),
-  invoiceNo:      z.string().min(1, '发票号码必填').max(20),
+  invoiceNo:      z.string().max(20).optional().nullable(),
   partyName:      partyNameSchema('对方单位必填'),
   partyTaxNo:     z.string().max(30).optional().nullable(),
   amountNoTax:    z.number(),
@@ -136,6 +136,12 @@ const invoiceSchema = z.object({
   // 编辑乐观锁（迁移 263）：编辑时必须回传详情读到的 revision；创建不需要（可选）
   revision:       z.number().int().positive().optional().nullable(),
 })
+invoices.get('/order-tracking', requirePermission(PERMISSIONS.INVOICE_VIEW), ctrl.invoiceOrderTracking)
+invoices.post('/order-exempt',  requirePermission(PERMISSIONS.INVOICE_MANAGE), validateBody(z.object({
+  direction: z.enum(['sale', 'purchase']),
+  orderId: z.number().int().positive(),
+  exempt: z.boolean(),
+})), ctrl.invoiceOrderExempt)
 invoices.get('/',           requirePermission(PERMISSIONS.INVOICE_VIEW), ctrl.invoiceList)
 invoices.get('/:id',        requirePermission(PERMISSIONS.INVOICE_VIEW), ctrl.invoiceDetail)
 invoices.post('/',          requirePermission(PERMISSIONS.INVOICE_MANAGE), validateBody(invoiceSchema), ctrl.invoiceCreate)
