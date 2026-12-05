@@ -34,8 +34,6 @@ const statementSvc = require('../payments/reconciliation-statements.service')
 const accountSvc = require('../finance/finance-accounts.service')
 const { normalizePagination } = require('../../utils/pagination')
 const { saleDocumentScopeFilter, assertSaleDocumentInScope } = require('../../utils/saleDocumentScope')
-const { assertFinancePeriodOpen, recordBackfillApplication, APPLICATION_NO_SQL } = require('../accounting/finance-period.guard')
-const { lockAccountingCompanyShared } = require('../accounting/accounting.period-lock')
 const { assertNotSelfApproval } = require('../../utils/selfApprove')
 
 const STATUS = { 1: '草稿', 2: '已确认', 3: '已完成', 4: '已取消' }
@@ -117,22 +115,21 @@ async function readRefund(db, id, scopeWarehouseIds, trace) {
        JOIN sale_orders s ON s.id=i.order_id WHERE i.order_id=?`, [row.sale_order_id, row.sale_order_id],
   )
   const [funds] = await db.query(
-    'SELECT id,amount,account_id,direction,biz_no,happened_at,voucher_date_override,backfill_id FROM finance_account_transactions WHERE biz_type=? AND biz_id=? ORDER BY id',
+    'SELECT id,amount,account_id,direction,biz_no,happened_at FROM finance_account_transactions WHERE biz_type=? AND biz_id=? ORDER BY id',
     [accountSvc.BIZ_TYPE.REFUND, id],
   )
   const matching = funds.filter(fund => Number(fund.direction) === accountSvc.DIRECTION.OUT && fund.biz_no === row.refund_no
     && Number(fund.account_id) === Number(row.account_id))
   const effectiveDate = ymdOf(row.refund_date) || beijingTodayYmd()
   const businessPeriod = effectiveDate.replaceAll('-', '').slice(0, 6)
-  const [[period]] = await db.query('SELECT status FROM acct_periods WHERE company_id=1 AND period=?', [businessPeriod])
   return { ...data, trace: {
     warehouseIds: warehouses.map(item => Number(item.warehouse_id)),
-    effectiveDate, businessPeriod, periodClosed: Number(period?.status) === 2,
+    effectiveDate, businessPeriod, periodClosed: false,
     outgoing: matching.map(fund => Number(fund.amount)), fundConflict: matching.length !== funds.length,
     fundTransactions: matching.map(fund => ({
       id: Number(fund.id), businessDate: ymdOf(fund.happened_at),
-      postingDate: ymdOf(fund.voucher_date_override || fund.happened_at),
-      backfillId: fund.backfill_id == null ? null : Number(fund.backfill_id),
+      postingDate: ymdOf(fund.happened_at),
+      backfillId: null,
     })),
   } }
 }
@@ -206,12 +203,9 @@ async function create(d, operator, scopeWarehouseIds = null, requestKey = null) 
       await conn.commit()
       return requestState.responseData
     }
-    const [[accountRow]] = await conn.query('SELECT id, is_active, company_id FROM finance_accounts WHERE id = ? AND deleted_at IS NULL', [accountId])
+    const [[accountRow]] = await conn.query('SELECT id, is_active FROM finance_accounts WHERE id = ? AND deleted_at IS NULL', [accountId])
     if (!accountRow || Number(accountRow.is_active) === 0) {
       throw new AppError('退款资金账户不存在或已停用', 400, 'REFUND_ACCOUNT_INVALID')
-    }
-    if (accountRow.company_id != null && Number(accountRow.company_id) !== 1) {
-      throw new AppError('退款仅允许使用主账套经营资金账户', 400, 'REFUND_ACCOUNT_INVALID')
     }
     // 先锁同销售单在途（草稿/已确认）退款单，再锁应收账款，与 execute() 保持 refund_orders → payment_records 单向锁序
     const [pendingRows] = await conn.query(
@@ -323,112 +317,18 @@ function assertRefundPreviewIdentity(row, expected) {
     || storedCashCents(row.amount) !== BigInt(expected.amountCents))) throw refundPreviewConflict()
 }
 
-async function assertNoActiveBackfill(conn, refundId) {
-  // 只做一致性读。审批及执行先锁申请行再锁退款单，不能反过来等待申请行锁。
-  const [[active]] = await conn.query(
-    "SELECT id FROM finance_period_backfills WHERE company_id=1 AND biz_type='refund' AND biz_id=? AND status IN (0,1) LIMIT 1",
-    [refundId],
-  )
-  if (active) throw new AppError('原退款单已有补录申请，请财务核对并续办原申请', 409, 'FINANCE_BACKFILL_ALREADY_ACTIVE')
-}
+async function execute(id, operator, scopeWarehouseIds = null, requestKey = null, { expectedPreview = null } = {}) {
+  if (expectedPreview && !requestKey) throw new AppError('退款预览须使用原请求键', 400)
 
-async function queueRefundBackfill(id, scopeWarehouseIds, requestKey, backfill, expectedPreview) {
-  await assertRefundInScope(pool, scopeWarehouseIds, id)
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    const row = await lockStatusRow(conn, {
-      table: 'refund_orders', id, columns: REFUND_EXECUTION_COLUMNS, entityName: '退款单',
-    })
-    await assertRefundInScope(conn, scopeWarehouseIds, id)
-    if (requestKey) {
-      const [[previous]] = await conn.query(
-        `SELECT id, biz_id, biz_no, applicant_id, period, business_date, reason, ${APPLICATION_NO_SQL} AS application_no
-           FROM finance_period_backfills WHERE company_id=1 AND biz_type='refund' AND request_key=?`,
-        [requestKey],
-      )
-      if (previous) {
-        if (Number(previous.biz_id) !== Number(id) || previous.biz_no !== row.refund_no
-          || Number(previous.applicant_id) !== Number(backfill.applicantId) || expectedPreview && previous.reason !== backfill.reason) {
-          throw new AppError('请求键与原退款补录不符，请核对原任务', 409, 'FINANCE_BACKFILL_REQUEST_KEY_REUSED')
-        }
-        await conn.commit()
-        return { id: Number(previous.id), applicationNo: previous.application_no, period: previous.period,
-          businessDate: ymdOf(previous.business_date), reused: true }
-      }
-    }
-    await assertNoActiveBackfill(conn, id)
-    assertStatusAction('refundOrder', 'execute', row.status)
-    assertRefundPreviewIdentity(row, expectedPreview)
-    const businessDate = ymdOf(row.refund_date) || beijingTodayYmd()
-    const period = businessDate.replaceAll('-', '').slice(0, 6)
-    await lockAccountingCompanyShared(conn, 1)
-    const [[periodRow]] = await conn.query('SELECT status FROM acct_periods WHERE company_id=1 AND period=? FOR SHARE', [period])
-    if (Number(periodRow?.status) !== 2) {
-      if (expectedPreview) throw new AppError('原退款业务期间已开放，请核对原单后重新选择办理方式', 409, 'FINANCE_BACKFILL_PERIOD_OPEN')
-      await conn.commit()
-      return null
-    }
-    if (!row.account_id) {
-      throw new AppError('请先在原退款单指定出账账户再申请补录', 400, 'FINANCE_BACKFILL_NO_FUND_ACCOUNT')
-    }
-    const stmtRows = expectedPreview?.statement ? [{ statement_id: expectedPreview.statement.id }] : []
-    if (stmtRows.length) {
-      await conn.query('SELECT id FROM reconciliation_statements WHERE id=? FOR SHARE', [stmtRows[0].statement_id])
-    }
-    const [[record]] = await conn.query(
-      'SELECT order_id,order_no,type,status,total_amount,paid_amount,balance FROM payment_records WHERE id=? FOR SHARE',
-      [row.payment_record_id],
-    )
-    if (!record || record.order_no !== row.sale_order_no) {
-      throw new AppError('原退款未能核实所关联的账款，无法申请补录', 409, 'FINANCE_BACKFILL_NOT_APPLICABLE')
-    }
-    if (storedCashCents(row.amount, '原退款金额') > storedCashCents(record.paid_amount, '原账款已收金额')) {
-      throw new AppError('退款金额超过原账款当前已收金额，无法申请补录', 409, 'FINANCE_BACKFILL_NOT_APPLICABLE')
-    }
-    if (expectedPreview) await assertRefundPreviewLedger(conn, record, stmtRows, expectedPreview)
-    const applied = await recordBackfillApplication(conn, {
-      period, businessDate, bizType: 'refund', bizId: Number(id), bizNo: row.refund_no, amount: Number(row.amount),
-      reason: backfill.reason, requestKey, applicantId: backfill.applicantId, applicantName: backfill.applicantName,
-      requestSnapshot: {
-        kind: 'refund', orderId: Number(id), warehouseIds: scopeWarehouseIds,
-        body: {
-          accountId: Number(row.account_id), amount: Number(row.amount), refundDate: ymdOf(row.refund_date),
-          saleOrderNo: row.sale_order_no, customerName: row.customer_name ?? null,
-        },
-        ...(expectedPreview ? { expectedPreview } : {}),
-      },
-      fingerprintPayload: { refundOrderId: Number(id), amount: Number(row.amount) },
-    })
-    await conn.commit()
-    return { ...applied, period, businessDate }
-  } catch (error) {
-    await conn.rollback()
-    throw error
-  } finally {
-    conn.release()
-  }
-}
-
-async function execute(id, operator, scopeWarehouseIds = null, requestKey = null, { backfill = null, conn: sharedConn = null, expectedRefund = null, expectedPreview = null } = {}) {
-  if (expectedPreview && !requestKey) throw new AppError('退款预览须使用原请求键', 400)
-  if (backfill?.mode === 'apply') {
-    const applied = await queueRefundBackfill(id, scopeWarehouseIds, requestKey, backfill, expectedPreview)
-    if (applied) return { backfillApplication: applied }
-  }
-
-  // sharedConn：补录执行要在一个事务里做完「重放业务 + 回填申请单执行痕迹」（同 recordPayment）。
-  const own = !sharedConn
-  const conn = sharedConn || await pool.getConnection()
-  try {
-    if (own) await conn.beginTransaction()
     const row = await lockStatusRow(conn, {
       table: 'refund_orders', id,
       columns: REFUND_EXECUTION_COLUMNS,
       entityName: '退款单',
     })
     await assertRefundInScope(conn, scopeWarehouseIds, id)
-    // 幂等（2026-08-22 补）：执行退款是多表写事务（冲账+流水+账户出账），连点两次/断网重试会重复退钱
     const requestState = await beginResourceOperationRequest(conn, {
       requestKey,
       action: 'refund.execute',
@@ -437,93 +337,24 @@ async function execute(id, operator, scopeWarehouseIds = null, requestKey = null
       resourceId: id,
     })
     if (requestState.replay) {
-      if (own) await conn.rollback()
+      await conn.rollback()
       return requestState.responseData
     }
     const rule = assertStatusAction('refundOrder', 'execute', row.status)
-    if (backfill?.mode !== 'execute') await assertNoActiveBackfill(conn, id)
     assertRefundPreviewIdentity(row, expectedPreview)
-
-    // 补录执行：核对「审批人当时批的那笔」就是「现在要执行的这笔」。
-    // 退款单本身没有编辑接口，正常流程改不动它；但 DB 直改、以后新增的编辑功能、或别的模块
-    // 写这张表，都会让单据在申请与批准之间变样。那时按现行值执行，等于执行了一笔审批人
-    // 从未见过的退款（钱去了另一个账户、金额也可能不同）。核对不一致就停在这里：申请单
-    // 留在「已批准 · 待执行」，由人作废后按新情况重新申请，绝不静默照现行值执行。
-    if (backfill?.mode === 'execute') {
-      if (!expectedRefund) {
-        throw new AppError(
-          '这张补录申请没有留下退款的关键信息（旧版申请单），无法确认要执行的正是当初批准的那笔。'
-          + '请作废这张申请单后按新情况重新申请。',
-          409, 'FINANCE_BACKFILL_SOURCE_DRIFT',
-        )
-      }
-      const wasAccount = expectedRefund.accountId != null ? Number(expectedRefund.accountId) : null
-      const nowAccount = row.account_id != null ? Number(row.account_id) : null
-      const wasDate = ymdOf(expectedRefund.refundDate)
-      const nowDate = ymdOf(row.refund_date)
-      const drift = []
-      if (Number(row.amount) !== Number(expectedRefund.amount)) {
-        drift.push(`金额 ¥${Number(expectedRefund.amount).toFixed(2)} → ¥${Number(row.amount).toFixed(2)}`)
-      }
-      if (nowAccount !== wasAccount) {
-        drift.push(`退款账户 #${wasAccount ?? '未指定'} → #${nowAccount ?? '未指定'}`)
-      }
-      if (nowDate !== wasDate) {
-        drift.push(`退款日期 ${wasDate ?? '未填'} → ${nowDate ?? '未填'}`)
-      }
-      if ((row.sale_order_no ?? null) !== (expectedRefund.saleOrderNo ?? null)) {
-        drift.push(`原销售单 ${expectedRefund.saleOrderNo ?? '无'} → ${row.sale_order_no ?? '无'}`)
-      }
-      if ((row.customer_name ?? null) !== (expectedRefund.customerName ?? null)) {
-        drift.push(`客户 ${expectedRefund.customerName ?? '无'} → ${row.customer_name ?? '无'}`)
-      }
-      if (drift.length) {
-        throw new AppError(
-          `退款单 ${row.refund_no} 在申请之后已被改动（${drift.join('；')}），这笔补录不能按现在的内容执行。`
-          + '请作废这张申请单，按改动后的实际情况重新申请。',
-          409, 'FINANCE_BACKFILL_SOURCE_DRIFT',
-        )
-      }
-    }
 
     const amountCents = storedCashCents(row.amount, '原退款金额')
     const amount = cashNumber(amountCents)
-    // 跨期闸门（2026-09-26 一致性审查 · 任务 7）：业务日期取退款单的 refund_date（钱实际出账
-    // 的那天），未填则按今天。位置必须在下面 finance_accounts 锁之前——全局加锁顺序统一为
-    // 「业务单据 → 账套锁 → 账户锁 → 对账单锁 → 账款锁」，凭证生成路径也以账套行为最外层锁。
     const bizDate = row.refund_date || beijingTodayYmd()
-    // 补录执行与常规执行均必须指定退款账户：无账户则无法写入资金流水、凭证引擎无来源，会导致应收与总账永久失衡
     if (!row.account_id) {
-      if (backfill?.mode === 'execute') {
-        throw new AppError(
-          '这张补录退款的退款单没有指定账户，不会产生资金流水与调整凭证，不能执行。'
-          + '请驳回后重新申请并先指定退款账户。',
-          409, 'FINANCE_BACKFILL_NO_FUND_ACCOUNT',
-        )
-      }
       throw new AppError('该退款单未指定退款资金账户，无法执行退款（请取消后重新创建并选择退款账户）', 400, 'REFUND_ACCOUNT_REQUIRED')
     }
-    // 只有 mode='execute'（执行已批准的补录）才把补录授权交给闸门；申请模式（'apply'）若期间真的
-    // 已结账，早在上面就返回申请单了，走到这里说明期间未结账，闸门按未结账放行即可。
-    const periodState = await assertFinancePeriodOpen(conn, bizDate, {
-      bizLabel: `退款单 ${row.refund_no} 的出账`,
-      backfill: backfill?.mode === 'execute' ? backfill : null,
-    })
 
-    // 锁账款记录（FOR UPDATE），校验可退金额
     if (!row.payment_record_id) {
-      // 无关联账款（期初/手工）：只允许已收金额为 0 的特殊场景——实际不放行，退款必须有账款基准
       throw new AppError('该退款单未关联账款记录，无法执行退款', 400)
     }
-    // 统一加锁顺序（2026-09-18 审计 P1）：finance_accounts → reconciliation_statements → payment_records。
-    // 本函数原先先锁 payment_records，再经 recordTransaction 锁 finance_accounts、最后锁
-    // reconciliation_statements，方向与核销/直付路径（payments.service.js:208-225、
-    // payment-receipts.service.js:130-133 明文约定「账户 → 对账单 → 账款」）相反，
-    // 同一条账款并发「退款 execute」与「收款登记」会形成 record↔statement/account 的 ABBA 环。
-    // 这里把两把前置锁提到 record 之前；后面的 recordTransaction 对同一账户行是同事务重入，无副作用。
-    if (row.account_id) {
-      await conn.query('SELECT id FROM finance_accounts WHERE id=? FOR UPDATE', [row.account_id])
-    }
+    // 统一加锁顺序：finance_accounts → reconciliation_statements → payment_records
+    await conn.query('SELECT id FROM finance_accounts WHERE id=? FOR UPDATE', [row.account_id])
     if (expectedPreview) {
       const [funds] = await conn.query(
         'SELECT id FROM finance_account_transactions WHERE biz_type=? AND biz_id=? FOR SHARE', [accountSvc.BIZ_TYPE.REFUND, id],
@@ -549,7 +380,6 @@ async function execute(id, operator, scopeWarehouseIds = null, requestKey = null
       throw new AppError(`退款金额 ¥${amount.toFixed(2)} 超过该账款已收金额 ¥${paid.toFixed(2)}，无法退款`, 409, 'REFUND_EXCEED_PAID')
     }
 
-    // 冲减已收：paid_amount 减回，balance 增大，status 重算
     const newPaidCents = storedCashCents(record.paid_amount) - amountCents
     const newPaid = cashNumber(newPaidCents)
     const newBalance = cashNumber(storedCashCents(record.total_amount) - newPaidCents)
@@ -559,7 +389,6 @@ async function execute(id, operator, scopeWarehouseIds = null, requestKey = null
       [newPaid, Math.max(0, newBalance), newStatus, row.payment_record_id],
     )
 
-    // 负向 payment_entries 留痕（退款金额为负，与收款登记对称可对账）
     await conn.query(
       `INSERT INTO payment_entries (record_id, amount, payment_date, method, remark, operator_id, operator_name)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -567,29 +396,18 @@ async function execute(id, operator, scopeWarehouseIds = null, requestKey = null
        `退货退款 ${row.refund_no}`, operator?.userId || null, operator?.realName || operator?.username || null],
     )
 
-    // 资金账户出账（退款）：钱出去与单据状态同生共死
-    if (row.account_id) {
-      await accountSvc.recordTransaction(conn, {
-        accountId: row.account_id,
-        direction: accountSvc.DIRECTION.OUT,
-        amount,
-        bizType: accountSvc.BIZ_TYPE.REFUND,
-        bizId: Number(id),
-        bizNo: row.refund_no,
-        partyName: row.customer_name,
-        happenedAt: bizDate,
-        remark: `退货退款 ${row.refund_no}（销售单 ${row.sale_order_no}）`,
-        // 补录执行：资金流水仍按业务日期 happenedAt 记账（银行对账依据它，不能改成今天），
-        // 只有凭证归属日期改用补录当期，并把申请单挂上供自动核对反查
-        voucherDateOverride: periodState.voucherDateOverride,
-        backfillId: backfill?.mode === 'execute' ? backfill.approvedId : null,
-      }, { operatorId: operator?.userId, operatorName: operator?.realName || operator?.username })
-    }
+    await accountSvc.recordTransaction(conn, {
+      accountId: row.account_id,
+      direction: accountSvc.DIRECTION.OUT,
+      amount,
+      bizType: accountSvc.BIZ_TYPE.REFUND,
+      bizId: Number(id),
+      bizNo: row.refund_no,
+      partyName: row.customer_name,
+      happenedAt: bizDate,
+      remark: `退货退款 ${row.refund_no}（销售单 ${row.sale_order_no}）`,
+    }, { operatorId: operator?.userId, operatorName: operator?.realName || operator?.username })
 
-    // 对账单投影刷新（2026-08-21 审计 E.3 修复）：退款冲减 paid_amount 后，
-    // 若该账款属于某对账单，同事务刷新 settled_amount/状态——否则 unlock 用
-    // 过期存储列误拒（已核销完的账款退款后永远无法解锁回草稿）。
-    // 对账单行已在函数开头按统一加锁顺序锁住，这里只做聚合重算。
     for (const s of stmtRows) {
       await statementSvc.refreshSettlement(conn, s.statement_id, { cashOnly: true })
     }
@@ -615,13 +433,13 @@ async function execute(id, operator, scopeWarehouseIds = null, requestKey = null
       resourceType: 'refund_order',
       resourceId: Number(id),
     })
-    if (own) await conn.commit()
+    await conn.commit()
     return { id: Number(id), refundNo: row.refund_no, amount }
   } catch (e) {
-    if (own) await conn.rollback()
+    await conn.rollback()
     throw e
   } finally {
-    if (own) conn.release()
+    conn.release()
   }
 }
 
@@ -662,7 +480,6 @@ async function cancel(id, scopeWarehouseIds = null) {
     await conn.beginTransaction()
     const row = await lockStatusRow(conn, { table: 'refund_orders', id, columns: 'id, status', entityName: '退款单' })
     await assertRefundInScope(conn, scopeWarehouseIds, id)
-    await assertNoActiveBackfill(conn, id)
     const rule = assertStatusAction('refundOrder', 'cancel', row.status)
     await compareAndSetStatus(conn, { table: 'refund_orders', id, fromStatus: rule.from, toStatus: rule.to, entityName: '退款单' })
     await conn.commit()

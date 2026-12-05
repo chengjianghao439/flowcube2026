@@ -59,7 +59,6 @@ test('storage callbacks改变调用者body/key仍发持久clone，撤写权可�
     mutable.requestKey = 'different';
 } }); await probe(async (get) => { await act(async () => { await get().submit(mutable); }); expect(JSON.parse(calls[0].data)).toEqual(spec.body); }); useAuthStore.getState().updateUser({ permissions: [] }); query = async () => ({ status: 'success', resourceType: 'supplier_refund_order', resourceId: 61, data: ack }); await probe(async (get) => { await act(async () => { await get().queryOriginal(); }); expect(get().result).toEqual(ack); expect(calls.filter(c => c.method === 'post')).toHaveLength(1); }, () => false); });
 import { useWorkspaceStore } from '@/store/workspaceStore';
-import { AxiosError } from 'axios';
 test('真实workspace同步A→B→A活动bounce合并render后旧POST仍不可应用', async () => { let resolve!: (v: unknown) => void; post = () => new Promise(r => { resolve = r; }); await probe(async (get) => { let pending!: Promise<unknown>; await act(async () => { pending = get().submit(spec); await new Promise(r => setTimeout(r, 5)); }); await act(async () => { useWorkspaceStore.getState().setActive('/payments'); useWorkspaceStore.getState().setActive('/supplier-refunds'); }); await act(async () => { resolve(ack); await pending; }); expect(readRefundRecords()).toHaveLength(1); expect(get().result).toBeNull(); }); });
 test('cleanup存储钩子ownerABA恢复原confirmed字节，foreign readback字节不覆写', async () => { post = async () => ack; const set = Storage.prototype.setItem; let changed = false; vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, k, v) { set.call(this, k, v); if (k === REFUND_STORAGE && v === '[]' && !changed) {
     changed = true;
@@ -67,56 +66,6 @@ test('cleanup存储钩子ownerABA恢复原confirmed字节，foreign readback字�
 } }); await probe(async (get) => { await act(async () => { await get().submit(spec); }); expect(readRefundRecords()).toHaveLength(1); expect(readRefundRecords()[0].phase).toBe('confirmed'); expect(get().result).toBeNull(); }); vi.restoreAllMocks(); localStorage.clear(); const foreign = 'external unknown bytes'; vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, k, v) { set.call(this, k, v); if (k === REFUND_STORAGE && v.includes('pending'))
     set.call(this, k, foreign); }); await probe(async (get) => { await act(async () => { await get().submit(spec); }); expect(localStorage.getItem(REFUND_STORAGE)).toBe(foreign); expect(calls.filter(c => c.method === 'post')).toHaveLength(1); }); });
 test('invalidate失败卸载重挂confirmed仍阻断POST，重新核对只GET或已确认本地回执', async () => { query = async () => ({ status: 'success', resourceType: 'supplier_refund_order', resourceId: 61, data: ack }); await probe(async (get, _draw, qc) => { await act(async () => { await get().submit(spec); }); vi.spyOn(qc, 'invalidateQueries').mockRejectedValue(Error('refresh')); await act(async () => { await get().queryOriginal(); }); expect(readRefundRecords()[0].phase).toBe('confirmed'); }); await probe(async (get) => { expect(get().blocked).toBe(true); await act(async () => { await get().submit(spec); await get().queryOriginal(); }); expect(get().result).toEqual(ack); expect(readRefundRecords()).toEqual([]); }); expect(calls.filter(c => c.method === 'post')).toHaveLength(1); });
-test('闭期真实receive原日期不改，补录未知单独application→operation GET，固定原UUID/key/body不重新申请', async () => {
-    const receive: RefundSpec = { ...spec, kind: 'receive', draftIdentity: 'draft-PR11', refundId: 61, path: '/supplier-refunds/61/receive', action: 'supplier.refund.receive.61', body: { operationUuid: spec.operationUuid, reason: '核实原日期' } };
-    let applications = 0, applicationFound = false, executed = false;
-    const received = { id: 61, refundNo: 'RF61', status: 3, fundTransactionId: 81, amount: '0.0100', message: '回款已登记，凭证结果见详情' };
-    client.defaults.adapter = async (c) => {
-        calls.push(c);
-        if (c.method === 'post' && c.url === receive.path) {
-            const body = JSON.parse(c.data);
-            expect(c.headers.get('X-Request-Key')).toBe('fixed-key');
-            expect(c.baseURL).toBe('/a');
-            if (!body.backfillRequest)
-                throw new AxiosError('closed', 'ERR_BAD_REQUEST', c, undefined, { config: c, headers: {}, status: 409, statusText: 'Conflict', data: { success: false, message: '已结账', code: 'FINANCE_PERIOD_CLOSED' } });
-            applications++;
-            expect(body).toEqual({ ...receive.body, backfillRequest: true, backfillReason: '原真实日期已核对' });
-            throw Error('application uncertain');
-        }
-        if (c.method === 'get' && c.url === `/supplier-refunds/backfill-applications/${spec.operationUuid}`) {
-            expect(c.params).toEqual({ action: 'supplier.refund.receive.61', requestKey: 'fixed-key' });
-            return response(c, applicationFound ? { id: 5, applicationId: 5, applicationNo: 'BF-5', backfillRequested: true, reused: true, status: 1, executed, rejected: false, period: '202610', businessDate: '2026-10-01' } : { status: 'not_found' });
-        }
-        if (c.method === 'get' && c.url === `/supplier-refunds/operations/${spec.operationUuid}`)
-            return response(c, executed ? { status: 'success', resourceType: 'supplier_refund_order', resourceId: 61, data: received } : { status: 'not_found' });
-        unknown.push(`${c.method} ${c.url}`);
-        throw Error('unknown RF application endpoint');
-    };
-    await probe(async (get) => { await act(async () => { await get().submit(receive); }); expect(get().periodClosed).toBe(true); expect(readRefundRecords()[0].refundDate).toBe('2026-10-01'); await act(async () => { await get().requestBackfill('原真实日期已核对'); }); const records = readRefundRecords(); expect(records).toHaveLength(2); expect(records[0].body).toEqual(receive.body); expect(records[1].parentRequest?.body).toEqual(receive.body); expect(records[1].requestKey).toBe(records[0].requestKey); await act(async () => { await get().queryOriginal(); await get().requestBackfill('新原因不换申请'); }); expect(applications).toBe(1); expect(readRefundRecords()).toHaveLength(2); applicationFound = true; await act(async () => { await get().queryOriginal(); }); expect(get().application?.executed).toBe(false); expect(get().result).toBeNull(); expect(readRefundRecords()).toHaveLength(2); executed = true; await act(async () => { await get().queryOriginal(); }); expect(get().result).toEqual(received); expect(readRefundRecords()).toEqual([]); expect(applications).toBe(1); });
-});
-test.each(['applicationPending', 'groupClearFailure'])('原申请%s与cash ACK成功须保原operation+application完整组，重挂不POST', async (fault) => {
-    const receive: RefundSpec = { ...spec, kind: 'receive', refundId: 61, path: '/supplier-refunds/61/receive', action: 'supplier.refund.receive.61', body: { operationUuid: spec.operationUuid } }, owner = captureRefundOwner();
-    const original: RefundRecord = { ...receive, version: 1, userId: 9, baseURL: owner.baseURL, sessionGeneration: owner.sessionGeneration, epoch: owner.epoch, activeGeneration: 0, createdAt: 1, phase: 'pending', method: 'post', periodClosed: true };
-    const app: RefundRecord = { ...original, kind: 'backfill', periodClosed: undefined, body: { ...receive.body, backfillRequest: true, backfillReason: '原真实日期已核对' }, parentRequest: { action: receive.action, requestKey: receive.requestKey, operationUuid: receive.operationUuid, body: receive.body } };
-    saveRefundRecord(original);
-    saveRefundRecord(app);
-    const received = { id: 61, refundNo: 'RF61', status: 3, fundTransactionId: 81, amount: '0.0100', message: '回款已登记，凭证结果见详情' };
-    client.defaults.adapter = async (c) => { calls.push(c); expect(c.method).toBe('get'); expect(c.params).toEqual({ action: receive.action, requestKey: receive.requestKey }); if (c.url === `/supplier-refunds/backfill-applications/${spec.operationUuid}`)
-        return response(c, fault === 'applicationPending' ? { status: 'not_found' } : { id: 5, applicationId: 5, applicationNo: 'BF-5', backfillRequested: true, reused: true, status: 1, executed: true, rejected: false, period: '202610', businessDate: '2026-10-01' }); if (c.url === `/supplier-refunds/operations/${spec.operationUuid}`)
-        return response(c, { status: 'success', resourceType: 'supplier_refund_order', resourceId: 61, data: received }); unknown.push(`${c.method} ${c.url}`); throw Error('unknown original identity'); };
-    const set = Storage.prototype.setItem;
-    if (fault === 'groupClearFailure')
-        vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, k, v) { if (k === REFUND_STORAGE && v === '[]')
-            throw Error('group clear failed'); set.call(this, k, v); });
-    await probe(async (get) => { await act(async () => { await get().queryOriginal(); }); expect(readRefundRecords()).toHaveLength(2); expect(readRefundRecords().find(r => r.kind === 'receive')?.phase).toBe('confirmed'); expect(get().result).toBeNull(); });
-    vi.restoreAllMocks();
-    await probe(async (get) => { expect(get().blocked).toBe(true); await act(async () => { await get().submit(receive); await get().queryOriginal(); }); if (fault === 'applicationPending')
-        expect(readRefundRecords()).toHaveLength(2);
-    else
-        expect(get().result).toEqual(received); });
-    expect(calls.every(c => c.method === 'get')).toBe(true);
-});
-
 test.each(['newRequest','newAck','newSessionAndTime','sameRequestChangedBodySourceDate'])('等待真实invalidate后同coarse %s不能被旧finish清理或显示旧ACK',async fault=>{
  post=async()=>ack;await probe(async(get,_draw,qc)=>{
  let release!:()=>void;const wait=new Promise<void>(r=>{release=r});vi.spyOn(qc,'invalidateQueries').mockImplementation(({queryKey}={})=>queryKey?.[0]==='supplier-refunds'?wait:Promise.resolve());
@@ -126,27 +75,9 @@ test.each(['newRequest','newAck','newSessionAndTime','sameRequestChangedBodySour
  await act(async()=>{release();await pending});expect(localStorage.getItem(REFUND_STORAGE)).toBe(bytes);expect(get().blocked).toBe(true);expect(get().result).toBeNull();expect(calls.filter(c=>c.method==='post')).toHaveLength(1);expect(get().error).toContain('变化');
  })
 })
-test.each(['appSource','appParent','replaceGroup'])('原receive/app组%s必须完整父请求及等待前身份一致，换组保当前bytes零POST',async fault=>{
- const receive:RefundSpec={...spec,kind:'receive',refundId:61,path:'/supplier-refunds/61/receive',action:'supplier.refund.receive.61',body:{operationUuid:spec.operationUuid}},owner=captureRefundOwner();const received={id:61,refundNo:'RF61',status:3,fundTransactionId:81,amount:'0.0100',message:'回款已登记，凭证结果见详情'};const appAck={id:5,applicationId:5,applicationNo:'BF5',backfillRequested:true as const,reused:true,status:1,executed:true,rejected:false,period:'202610',businessDate:'2026-10-01'};
- const cash:RefundRecord={...receive,version:1,userId:9,baseURL:owner.baseURL,sessionGeneration:owner.sessionGeneration,epoch:owner.epoch,activeGeneration:0,createdAt:1,phase:'pending',method:'post',periodClosed:true};const parentBody=fault==='appParent'?{...receive.body,reason:'另一原回款'}:receive.body;
- const app:RefundRecord={...cash,kind:'backfill',phase:'confirmed',periodClosed:undefined,result:appAck,source:fault==='appSource'?{...cash.source,warehouseId:9}:cash.source,sourceFingerprint:fault==='appSource'?'other-source':cash.sourceFingerprint,body:{...parentBody,backfillRequest:true,backfillReason:'原日期已核对'},parentRequest:{action:receive.action,requestKey:receive.requestKey,operationUuid:receive.operationUuid,body:parentBody}};saveRefundRecord(cash);saveRefundRecord(app);
- client.defaults.adapter=async c=>{calls.push(c);expect(c.method).toBe('get');expect(c.params).toEqual({action:receive.action,requestKey:receive.requestKey});if(c.url===`/supplier-refunds/backfill-applications/${spec.operationUuid}`)return response(c,appAck);if(c.url===`/supplier-refunds/operations/${spec.operationUuid}`)return response(c,{status:'success',resourceType:'supplier_refund_order',resourceId:61,data:received});unknown.push(`${c.method} ${c.url}`);throw Error('unknown group identity endpoint')};
- await probe(async(get,_draw,qc)=>{
- let release!:()=>void;const wait=new Promise<void>(r=>{release=r});vi.spyOn(qc,'invalidateQueries').mockImplementation(({queryKey}={})=>fault==='replaceGroup'&&queryKey?.[0]==='supplier-refunds'?wait:Promise.resolve());let pending!:Promise<unknown>;
- await act(async()=>{pending=get().queryOriginal();await new Promise(r=>setTimeout(r,5))});expect(readRefundRecords().find(r=>r.kind==='receive')?.phase).toBe('confirmed');
- let bytes=localStorage.getItem(REFUND_STORAGE);if(fault==='replaceGroup'){await act(async()=>{const old=readRefundRecords();removeRefundRecords(old);const uuid='55555555-5555-4555-8555-555555555555',newBody={operationUuid:uuid,reason:'新原回款'};const next:RefundRecord={...old.find(r=>r.kind==='receive')!,operationUuid:uuid,requestKey:'new-cash-key',body:newBody,sourceFingerprint:'new-group-source',createdAt:2,result:{...received,fundTransactionId:82}};const nextApp:RefundRecord={...old.find(r=>r.kind==='backfill')!,operationUuid:uuid,requestKey:next.requestKey,body:{...newBody,backfillRequest:true,backfillReason:'新原申请已核对'},sourceFingerprint:next.sourceFingerprint,createdAt:2,parentRequest:{action:next.action,requestKey:next.requestKey,operationUuid:uuid,body:newBody},result:{...appAck,id:6,applicationId:6,applicationNo:'BF6'}};saveRefundRecord(next);saveRefundRecord(nextApp)});bytes=localStorage.getItem(REFUND_STORAGE);release()}
- await act(async()=>{await pending});expect(localStorage.getItem(REFUND_STORAGE)).toBe(bytes);expect(get().blocked).toBe(true);expect(get().result).toBeNull();expect(get().application).toBeNull();expect(calls.every(c=>c.method==='get')).toBe(true);expect(get().error).toContain('变化')
- })
-})
 
 test('actual单次CAS storage helper不会用旧完整snapshot清同coarse新confirmed',()=>{
  const owner=captureRefundOwner();const original:RefundRecord={...spec,version:1,userId:9,baseURL:owner.baseURL,sessionGeneration:owner.sessionGeneration,epoch:owner.epoch,activeGeneration:0,createdAt:1,phase:'confirmed',method:'post',result:ack};saveRefundRecord(original);removeRefundRecords([original]);const uuid='66666666-6666-4666-8666-666666666666';const next:RefundRecord={...original,operationUuid:uuid,requestKey:'new-original-key',body:{...original.body,operationUuid:uuid},result:{...ack,id:62,refundNo:'RF62'}};saveRefundRecord(next);const bytes=localStorage.getItem(REFUND_STORAGE);expect(()=>removeRefundRecords([original])).toThrow('禁止清理');expect(localStorage.getItem(REFUND_STORAGE)).toBe(bytes);expect(calls).toEqual([])
-})
-
-test.each(['applicationId','applicationNo'])('原app已confirmed的新ACK不得把%s变化当合法状态转移',async defect=>{
- const receive:RefundSpec={...spec,kind:'receive',refundId:61,path:'/supplier-refunds/61/receive',action:'supplier.refund.receive.61',body:{operationUuid:spec.operationUuid}},owner=captureRefundOwner();const oldAck={id:5,applicationId:5,applicationNo:'BF5',backfillRequested:true as const,reused:false,status:0,executed:false,rejected:false,period:'202610',businessDate:'2026-10-01'};const cash:RefundRecord={...receive,version:1,userId:9,baseURL:owner.baseURL,sessionGeneration:owner.sessionGeneration,epoch:owner.epoch,activeGeneration:0,createdAt:1,phase:'pending',method:'post',periodClosed:true};const app:RefundRecord={...cash,kind:'backfill',phase:'confirmed',periodClosed:undefined,result:oldAck,body:{...receive.body,backfillRequest:true,backfillReason:'原真实日期已核对'},parentRequest:{action:cash.action,requestKey:cash.requestKey,operationUuid:cash.operationUuid,body:cash.body}};saveRefundRecord(cash);saveRefundRecord(app);const bytes=localStorage.getItem(REFUND_STORAGE);const newAck={...oldAck,reused:true,status:1,executed:true,...(defect==='applicationId'?{id:6,applicationId:6}: {applicationNo:'BF-other'})};
- let applicationReads=0;client.defaults.adapter=async c=>{calls.push(c);expect(c.method).toBe('get');expect(c.params).toEqual({action:cash.action,requestKey:cash.requestKey});if(c.url===`/supplier-refunds/backfill-applications/${spec.operationUuid}`)return response(c,++applicationReads===1?oldAck:newAck);if(c.url===`/supplier-refunds/operations/${spec.operationUuid}`)return response(c,{status:'success',resourceType:'supplier_refund_order',resourceId:61,data:{id:61,refundNo:'RF61',status:3,fundTransactionId:81,amount:'0.0100',message:'回款已登记，凭证结果见详情'}});unknown.push(`${c.method} ${c.url}`);throw Error('unknown application permanent identity')};
- await probe(async get=>{await act(async()=>{await get().queryOriginal()});expect(get().application).toEqual(oldAck);expect(get().result).toBeNull();expect(localStorage.getItem(REFUND_STORAGE)).toBe(bytes);await act(async()=>{await get().queryOriginal()});expect(localStorage.getItem(REFUND_STORAGE)).toBe(bytes);expect(get().result).toBeNull();expect(get().application).toBeNull();expect(get().blocked).toBe(true);expect(get().error).toContain('变化');expect(calls).toHaveLength(2)})
 })
 
 test.each(['0.0049','0.0067','0.8999'])('new cash write gate rejects %s before durable save and POST',async value=>{
@@ -161,7 +92,7 @@ test.each(['pending','success'] as const)('immutable v10 subcent original stays 
  query=async()=>state==='success'?{status:'success',resourceType:'supplier_refund_order',resourceId:61,data:ack}:{status:'pending'}
  await probe(async get=>{expect(readRefundRecords()[0].body).toEqual(original.body);await act(async()=>{await get().submit(spec);await get().queryOriginal()});expect(calls.filter(c=>c.method==='post')).toEqual([]);expect(calls[0].params).toEqual({action:original.action,requestKey:original.requestKey});if(state==='pending')expect(localStorage.getItem(REFUND_STORAGE)).toBe(bytes);else expect(readRefundRecords()).toEqual([])})
 })
-test('legacy subcent original cannot create a new receive/backfill, while cancellation still uses the original amount and identity',async()=>{
+test('legacy subcent original cannot create a new receive, while cancellation still uses the original amount and identity',async()=>{
  const legacySource={...spec.source,amount:'0.0067'},receive:RefundSpec={...spec,source:legacySource,kind:'receive',refundId:61,path:'/supplier-refunds/61/receive',action:'supplier.refund.receive.61',body:{operationUuid:spec.operationUuid}}
  await probe(async get=>{await act(async()=>{await get().submit(receive)});expect(calls).toEqual([]);expect(get().error).toContain('不足一分')})
  const cancel:RefundSpec={...receive,kind:'cancel',path:'/supplier-refunds/61/cancel',action:'supplier.refund.cancel.61'}
@@ -169,10 +100,9 @@ test('legacy subcent original cannot create a new receive/backfill, while cancel
  await probe(async get=>{await act(async()=>{await get().submit(cancel)});expect(calls).toHaveLength(1);expect(get().result?.status).toBe(4)})
 })
 
-test('v10 fractional receive remains exact GET-only and cannot apply a new cross-period backfill',async()=>{
- const owner=captureRefundOwner(),value='0.0067',receive:RefundRecord={...spec,kind:'receive',refundId:61,path:'/supplier-refunds/61/receive',action:'supplier.refund.receive.61',source:{...spec.source,amount:value},body:{operationUuid:spec.operationUuid},version:1,userId:9,baseURL:owner.baseURL,sessionGeneration:owner.sessionGeneration,epoch:owner.epoch,activeGeneration:0,createdAt:1,phase:'pending',method:'post',periodClosed:true}
+test('v10 fractional receive remains exact GET-only',async()=>{
+ const owner=captureRefundOwner(),value='0.0067',receive:RefundRecord={...spec,kind:'receive',refundId:61,path:'/supplier-refunds/61/receive',action:'supplier.refund.receive.61',source:{...spec.source,amount:value},body:{operationUuid:spec.operationUuid},version:1,userId:9,baseURL:owner.baseURL,sessionGeneration:owner.sessionGeneration,epoch:owner.epoch,activeGeneration:0,createdAt:1,phase:'pending',method:'post'}
  const bytes=canonicalRefund([receive]);localStorage.setItem(REFUND_STORAGE,bytes)
- await probe(async get=>{await act(async()=>{await get().requestBackfill('原银行日期已核对')});expect(calls).toEqual([]);expect(localStorage.getItem(REFUND_STORAGE)).toBe(bytes);expect(get().error).toContain('不足一分')})
- client.defaults.adapter=async c=>{calls.push(c);expect(c.method).toBe('get');expect(c.params).toEqual({action:receive.action,requestKey:receive.requestKey});return response(c,{status:'success',resourceType:'supplier_refund_order',resourceId:61,data:{id:61,refundNo:'RF61',status:3,fundTransactionId:81,amount:value,message:'回款已登记，凭证结果见详情'}})}
+ client.defaults.adapter=async c=>{calls.push(c);expect(c.method).toBe('get');expect(c.params).toEqual({action:receive.action,requestKey:receive.requestKey});return response(c,{status:'success',resourceType:'supplier_refund_order',resourceId:61,data:{id:61,refundNo:'RF61',status:3,fundTransactionId:81,amount:value,message:'回款已登记'}})}
  await probe(async get=>{await act(async()=>{await get().queryOriginal()});expect(get().result).toMatchObject({amount:value,fundTransactionId:81});expect(readRefundRecords()).toEqual([]);expect(calls.filter(c=>c.method==='post')).toEqual([])})
 })

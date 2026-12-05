@@ -49,20 +49,6 @@ const expectedAllocationSchema = z.object({
   }).strict()).min(1),
 }).strict().refine(value => Boolean(value.statement) || value.targets.length <= 20, '现结核销预览最多 20 张销售单')
 
-// 跨期补录（2026-09-26 一致性审查 · 任务 7）：显式请求把业务登记进已结账的会计期间。
-// 走的是**先审批、后动账**：本次提交只落一张待审批申请单（响应 202），批准是**他人**的操作，
-// 执行时才真正写业务数据、并把调整凭证做在补录当期。
-// 必须在 schema 里声明——validateBody 用 schema.parse 的结果**整体替换** req.body，
-// 未声明的字段会被 zod 剥掉，controller 读到的 req.body.backfillRequest 恒为 undefined，
-// 申请入口形同虚设。
-// 权限不在这里用 requirePermission 卡：那是路由级的，会让没补录权限的出纳连正常付款都做不了；
-// 只有显式传 backfillRequest=true 时才在 service 侧条件校验 finance.period.backfill
-// （见 resolveBackfillRequest）。
-const backfillFields = {
-  backfillRequest: z.boolean().optional(),
-  backfillReason: z.string().max(300).optional(),
-}
-
 router.get('/receipts',      requirePermission(PERMISSIONS.PAYMENT_VIEW), ctrl.receiptList)
 router.get('/receipts/:id',  requirePermission(PERMISSIONS.PAYMENT_VIEW), vParams(idParam), ctrl.receiptDetail)
 router.post('/receipts',     requirePermission(PERMISSIONS.PAYMENT_EXECUTE), validateBody(z.object({
@@ -72,17 +58,14 @@ router.post('/receipts',     requirePermission(PERMISSIONS.PAYMENT_EXECUTE), val
   amount: z.number().positive('汇款金额必须大于 0'),
   paymentDate: z.string().min(1, '请选择汇款日期'),
   method: z.string().max(50).optional(),
-  // 新单必须指定资金账户，否则账户余额永远不准；历史单的 account_id 留空不回填
   accountId: z.number().int().positive('请选择收付款账户'),
   remark: z.string().max(300).optional(),
   allocations: allocationRule,
-  ...backfillFields,
 })), ctrl.receiptCreate)
 router.post('/receipts/:id/settle', requirePermission(PERMISSIONS.PAYMENT_EXECUTE), vParams(idParam), validateBody(z.object({
   allocations: allocationRule,
   settleDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, '核销日期格式须为 YYYY-MM-DD').optional(),
   expectedAllocation: expectedAllocationSchema.optional(),
-  ...backfillFields,
 })), ctrl.receiptSettle)
 router.post('/receipts/:id/unallocate', requirePermission(PERMISSIONS.PAYMENT_CONFIRM), vParams(idParam), validateBody(z.object({
   entryId: z.coerce.number().int().positive('请选择要反核销的明细'),
@@ -128,18 +111,10 @@ router.post('/batch-confirm', requirePermission(PERMISSIONS.PAYMENT_CONFIRM), va
   ids: z.array(z.number().int().positive()).min(1, '请至少选择一笔应付账款'),
 })), ctrl.batchConfirm)
 
-// 手工应付/应收可选科目（side=1 排除 2202，side=2 排除 1122）
-router.get('/debit-account-options', requirePermission(PERMISSIONS.PAYMENT_CREATE), ctrl.debitAccountOptions)
-router.get('/credit-account-options', requirePermission(PERMISSIONS.PAYMENT_CREATE), ctrl.creditAccountOptions)
-
 // 列表（含合计）
 router.get('/', requirePermission(PERMISSIONS.PAYMENT_VIEW), ctrl.list)
 
 // 手动创建账款（也可从采购/销售单自动创建）
-// debitAccountCode 只对 type=1（应付）有效：必须在此声明，否则 validateBody 会把它剥掉，
-// service 侧读到的恒为 undefined，「手工应付必须选择借方科目」直接变成永远报错。
-// settlementType 决定这笔账款落在「现结账款页」还是「月结对账页」（两页按 settlement_type 筛），
-// 前端必选；不声明同样会被剥掉，新建的手工应付就会一律掉进建表默认的月结范围。
 router.post('/', requirePermission(PERMISSIONS.PAYMENT_CREATE), validateBody(z.object({
   type: z.number().int().min(1).max(2),
   orderNo: z.string().min(1, '单号不能为空').max(50),
@@ -150,18 +125,15 @@ router.post('/', requirePermission(PERMISSIONS.PAYMENT_CREATE), validateBody(z.o
   dueDate: z.string().optional(),
   businessDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, '业务日期格式须为 YYYY-MM-DD').optional(),
   remark: z.string().max(300).optional(),
-  debitAccountCode: z.string().min(1).max(20).optional(),
-  creditAccountCode: z.string().min(1).max(20).optional(),
 })), ctrl.create)
 
-// 登记付款/收款（必须指定资金账户，堵死无账户绕行导致账实不平的资金漏洞）
+// 登记付款/收款（必须指定资金账户）
 router.post('/:id/pay', requirePermission(PERMISSIONS.PAYMENT_EXECUTE), vParams(idParam), validateBody(z.object({
   amount: z.number().positive('金额必须大于0'),
   paymentDate: z.string(),
   method: z.string().optional(),
   accountId: z.coerce.number().int().positive('请选择收付款资金账户'),
   remark: z.string().optional(),
-  ...backfillFields,
 })), ctrl.pay)
 
 // 账款明细（付款记录）

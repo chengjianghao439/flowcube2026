@@ -7,13 +7,11 @@ const {moneyText,moneyUnits}=require('../../utils/decimalMoney')
 const finance=require('../finance/finance-accounts.service')
 const statements=require('../payments/reconciliation-statements.service')
 const paymentEvents=require('../payments/payment-events.service')
-const {assertFinancePeriodOpen}=require('../accounting/finance-period.guard')
 const rules=require('./supplier-refunds.rules')
 const actor=require('./supplier-refunds.actor')
 const source=require('./supplier-refunds.source')
 const operations=require('./supplier-refunds.operations')
 const context=require('./supplier-refunds.context')
-const {afterReceiveCommit}=require('./supplier-refunds.postcommit')
 
 function identity(refundId,raw,options) {
   const id=rules.safeId(refundId),body={...rules.actionBody(raw),id}
@@ -36,35 +34,19 @@ async function lookupOwnedReceiveAck(refundId,raw,options,readOwn) {
 // this function never obtains a connection or controls transaction/isolation/lifecycle.
 async function receiveInTransaction(conn,refundId,raw,options) {
   const id=identity(refundId,raw,options),fixed=locatorOf(options.locator)
-  let closedPeriod=null,periodResult=null
-  if(options.backfill){
-    periodResult=await assertFinancePeriodOpen(conn,fixed.refundDate,{companyId:1,bizLabel:'供应商退款回款',backfill:options.backfill})
-  }else{
-    await context.company(conn,true)
-    if(options.periodAlreadyLocked!==true){
-      try{await assertFinancePeriodOpen(conn,fixed.refundDate,{companyId:1,bizLabel:'供应商退款回款',backfillHint:'supplier_refund'})}
-      catch(error){if(error.code!=='FINANCE_PERIOD_CLOSED')throw error;closedPeriod=error}
-    }
-  }
+  await context.company(conn,true)
   const currentActor=await actor.load(conn,id.userId)
-  if(options.backfill){
-    actor.authorize(currentActor,P.SUPPLIER_REFUND_RECEIVE)
-    if(currentActor.roleId!==1&&!currentActor.permissions.includes(P.FINANCE_PERIOD_BACKFILL))throw new AppError('原申请人的跨期补录权限已撤回',403,'SUPPLIER_REFUND_AUTH_DENIED')
-  }
   const [[po]]=await conn.query('SELECT * FROM purchase_orders WHERE id=? FOR SHARE',[fixed.purchaseOrderId])
   const [[pr]]=await conn.query('SELECT * FROM purchase_returns WHERE id=? FOR UPDATE',[fixed.purchaseReturnId])
   const row=await context.head(conn,rules.safeId(refundId),currentActor,true)
   if(!po||!pr||Number(row.purchase_order_id)!==fixed.purchaseOrderId||Number(row.purchase_return_id)!==fixed.purchaseReturnId
     ||Number(pr.purchase_order_id)!==fixed.purchaseOrderId||rules.date(row.refund_date)!==fixed.refundDate)throw operations.conflict()
-  if(options.backfillSnapshot)require('./supplier-refunds.backfill-rules').assertFrozen(options.backfillSnapshot,row)
   const [[existing]]=await conn.query('SELECT * FROM supplier_refund_operations WHERE operation_uuid=? FOR SHARE',[id.operationUuid])
   if(existing){
     operations.assertIdentity(existing,id)
     if(Number(existing.status)!==1)throw new AppError('原回款操作仍待确认，请核对原结果',409,'SUPPLIER_REFUND_OPERATION_PENDING')
   }else{
     actor.authorize(currentActor,P.SUPPLIER_REFUND_RECEIVE)
-    if(options.backfill&&currentActor.roleId!==1&&!currentActor.permissions.includes(P.FINANCE_PERIOD_BACKFILL))throw new AppError('原申请人的跨期补录权限已撤回',403,'SUPPLIER_REFUND_AUTH_DENIED')
-    if(closedPeriod)throw closedPeriod
   }
   // All following ordinary proof reads occur after both company and confirmed RF current gates.
   const ctx=await source.heads(conn,{id:fixed.purchaseReturnId,purchase_order_id:fixed.purchaseOrderId,supplier_id:pr.supplier_id,warehouse_id:pr.warehouse_id},currentActor,true)
@@ -85,7 +67,6 @@ async function receiveInTransaction(conn,refundId,raw,options) {
   const result=await finance.recordTransaction(conn,{
     accountId:Number(row.income_account_id),direction:finance.DIRECTION.IN,bizType:finance.BIZ_TYPE.SUPPLIER_REFUND,bizId:Number(row.id),bizNo:row.refund_no,
     amount:moneyText(amount),partyName:ctx.po.supplier_name||ctx.pr.supplier_name,happenedAt:fixed.refundDate,remark:row.remark,
-    ...(options.backfill?{voucherDateOverride:periodResult.voucherDateOverride,backfillId:rules.safeId(options.backfill.approvedId)}:{}),
   },{operatorId:currentActor.userId,operatorName:currentActor.realName})
   const fundId=rules.safeId(result.id)
   // 收到退款恢复应付余额后，将 confirm_status 打回待确认(0)，防止在退货出库冲减前出纳二次误付
@@ -101,14 +82,14 @@ async function receiveInTransaction(conn,refundId,raw,options) {
   ])
   await paymentEvents.record(conn,{
     paymentRecordId:Number(row.payment_record_id),orderNo:row.refund_no,eventType:'SUPPLIER_REFUND_RECEIVED',title:'供应商退款已收到',
-    description:'已登记实际回款，原付款分配保持不变；凭证结果见退款详情',operatorId:currentActor.userId,operatorName:currentActor.realName,requestId:id.operationUuid,
+    description:'已登记实际回款，原付款分配保持不变',operatorId:currentActor.userId,operatorName:currentActor.realName,requestId:id.operationUuid,
     payload:{refundId:Number(row.id),refundNo:row.refund_no,fundTransactionId:fundId,amount:moneyText(amount),operationUuid:id.operationUuid},
   })
-  const [received]=await conn.query('UPDATE supplier_refund_orders SET status=3,received_by=?,received_at=NOW(),received_account_type=?,fund_transaction_id=?,voucher_generate_error=? WHERE id=? AND status=?',[
-    currentActor.userId,Number(account.type),fundId,'凭证待生成',Number(row.id),2,
+  const [received]=await conn.query('UPDATE supplier_refund_orders SET status=3,received_by=?,received_at=NOW(),received_account_type=?,fund_transaction_id=?,voucher_generate_error=NULL WHERE id=? AND status=?',[
+    currentActor.userId,Number(account.type),fundId,Number(row.id),2,
   ])
   if(received.affectedRows!==1)throw operations.conflict()
-  const ack={id:Number(row.id),refundNo:row.refund_no,status:3,fundTransactionId:fundId,amount:moneyText(amount),message:'回款已登记，凭证结果见详情'}
+  const ack={id:Number(row.id),refundNo:row.refund_no,status:3,fundTransactionId:fundId,amount:moneyText(amount),message:'回款已登记'}
   await operations.complete(conn,id,Number(row.id),ack)
   return ack
 }
@@ -124,10 +105,9 @@ async function receive(refundId,raw,options,readOwn) {
   try{
     await conn.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
     await conn.beginTransaction()
-    ack=await receiveInTransaction(conn,refundId,raw,{...options,locator:fixed,periodAlreadyLocked:false})
+    ack=await receiveInTransaction(conn,refundId,raw,{...options,locator:fixed})
     await conn.commit()
   }catch(error){await conn.rollback();throw error}finally{conn.release()}
-  await afterReceiveCommit(ack,options.postCommit)
   return ack
 }
 module.exports={receive,receiveInTransaction}

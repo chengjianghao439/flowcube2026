@@ -7,12 +7,24 @@ const hr = require('../backend/src/modules/hr/hr.service')
 const op = { userId: 1 }
 let failures = 0
 async function test(name, fn) { try { await fn(); console.log('[PASS]', name) } catch (e) { failures++; console.error('[FAIL]', name, e.message) } }
+async function createTestCompany(code, name) {
+  const [r] = await pool.query('INSERT INTO acct_companies (code, name, is_active) VALUES (?, ?, 1)', [code, name])
+  return { id: r.insertId }
+}
+async function createTestFundAccount(companyId, code, name, openingBalance = 100000) {
+  const [r] = await pool.query(
+    'INSERT INTO finance_accounts (company_id, code, name, type, opening_balance, current_balance, is_active) VALUES (?, ?, ?, 1, ?, ?, 1)',
+    [companyId, code, name, openingBalance, openingBalance],
+  )
+  return r.insertId
+}
 async function main() {
   const ctx = await prepareSmokeContext()
   const stamp = Date.now()
-  const company = await require('../backend/src/modules/accounting/companies.service').createCompany({ code: `PHR${stamp}`, name: '工资接口独立回归账套' })
+  const company = await createTestCompany(`PHR${stamp}`, '工资接口独立回归账套')
   const companyId = company.id
   const createdCompanies = [companyId]
+  const createdAccountIds = []
   const employee = await hr.createEmployee({ name: '工资回归', empNo: `HR${stamp}` }, op, companyId)
   const payroll = await hr.createPayroll({ period: '202601' }, op, companyId)
   const [[line]] = await pool.query('SELECT id FROM hr_payroll_lines WHERE payroll_id=?', [payroll.id])
@@ -62,25 +74,26 @@ async function main() {
       assert.equal(a.totalGross, 10000.25); assert.deepEqual(a, b); assert.ok(a.totalNet > 0 && a.totalNet <= a.totalGross)
       const [[count]] = await pool.query('SELECT COUNT(*) AS n FROM hr_tax_accumulated WHERE company_id=? AND employee_id=? AND month=2', [companyId, employee.id]); assert.equal(count.n, 1)
     })
-    await test('真实账套非零社保核算发放与重复发放凭证一致', async () => {
-      const realCompany = await require('../backend/src/modules/accounting/companies.service').createCompany({ code: `HR${stamp}`, name: '工资发放回归' })
+    await test('真实账套非零社保核算发放与资金流水一致且禁止重复发放', async () => {
+      const realCompany = await createTestCompany(`HR${stamp}`, '工资发放回归')
       const cid = realCompany.id
       createdCompanies.push(cid)
+      const accountId = await createTestFundAccount(cid, `FA${stamp}`, '工资发放测试户', 100000)
+      createdAccountIds.push(accountId)
       await hr.createEmployee({ name: '发放员工', empNo: `PAY${stamp}` }, op, cid)
       await pool.query('INSERT INTO hr_social_rates(company_id,year,base_min,social_company_rate,social_personal_rate) VALUES(?,2026,5000,0.2,0.1)', [cid])
       const pay = await hr.createPayroll({ period: '202609' }, op, cid)
       const first = (await hr.getPayroll(pay.id, cid)).lines[0]
       await hr.updatePayrollLine(pay.id, first.id, { gross: 10000 }, op, cid)
       const calculated = await hr.calculatePayroll(pay.id, op, cid)
-      await hr.payPayroll(pay.id, { paidDate: '2026-09-05' }, op, cid)
-      const [vouchers] = await pool.query('SELECT source_type,total_debit,total_credit FROM acct_vouchers WHERE company_id=? AND source_id=? ORDER BY source_type', [cid, pay.id])
-      assert.equal(vouchers.length, 4)
-      assert.ok(vouchers.every(v => Number(v.total_debit) === Number(v.total_credit)))
-      assert.equal(Number(vouchers.find(v => v.source_type === 'social_personal').total_debit), 1000)
-      assert.equal(Number(vouchers.find(v => v.source_type === 'salary_payment').total_debit), calculated.totalNet + calculated.totalTax)
-      await assert.rejects(hr.payPayroll(pay.id, { paidDate: '2026-09-05' }, op, cid), /已发放/)
-      const [after] = await pool.query('SELECT source_type,total_debit,total_credit FROM acct_vouchers WHERE company_id=? AND source_id=? ORDER BY source_type', [cid, pay.id])
-      assert.deepEqual(after, vouchers)
+      await hr.payPayroll(pay.id, { paidDate: '2026-09-05', accountId }, op, cid)
+      const [txns] = await pool.query('SELECT direction, amount, biz_type, biz_id FROM finance_account_transactions WHERE account_id=? AND biz_type=8 AND biz_id=?', [accountId, pay.id])
+      assert.equal(txns.length, 1)
+      assert.equal(Number(txns[0].direction), 2)
+      assert.equal(Number(txns[0].amount), calculated.totalNet)
+      await assert.rejects(hr.payPayroll(pay.id, { paidDate: '2026-09-05', accountId }, op, cid), /已发放/)
+      const [after] = await pool.query('SELECT direction, amount, biz_type, biz_id FROM finance_account_transactions WHERE account_id=? AND biz_type=8 AND biz_id=?', [accountId, pay.id])
+      assert.deepEqual(after, txns)
       const low = await hr.createPayroll({ period: '202610' }, op, cid)
       const lowLine = (await hr.getPayroll(low.id, cid)).lines[0]
       await hr.updatePayrollLine(low.id, lowLine.id, { gross: 100 }, op, cid)
@@ -132,21 +145,25 @@ async function main() {
       await assert.rejects(hr.calculatePayroll(payroll.id, op, companyId), /状态/)
     })
     await test('旧版默认零核算单不得直接发放', async () => {
+      const zeroAcctId = await createTestFundAccount(companyId, `FAZ${stamp}`, '零核算测试户', 10000)
+      createdAccountIds.push(zeroAcctId)
       await pool.query('UPDATE hr_payroll_lines SET detail_json=NULL WHERE payroll_id=?', [payroll.id])
       await pool.query('UPDATE hr_payrolls SET status=2 WHERE id=?', [payroll.id])
-      await assert.rejects(hr.payPayroll(payroll.id, {}, op, companyId), /录入/)
+      await assert.rejects(hr.payPayroll(payroll.id, { accountId: zeroAcctId }, op, companyId), /录入/)
     })
   } finally {
+    if (createdAccountIds.length) {
+      await pool.query('DELETE FROM finance_account_transactions WHERE account_id IN (?)', [createdAccountIds])
+      await pool.query('DELETE FROM finance_accounts WHERE id IN (?)', [createdAccountIds])
+    }
     await pool.query('DELETE l FROM hr_payroll_lines l JOIN hr_payrolls p ON p.id=l.payroll_id WHERE p.company_id=?', [companyId])
     await pool.query('DELETE FROM operation_requests WHERE action LIKE ?', [`hr.line.${companyId}.%`])
     await pool.query('DELETE FROM hr_payrolls WHERE company_id=?', [companyId])
     await pool.query('DELETE FROM hr_tax_accumulated WHERE company_id=?', [companyId])
     await pool.query('DELETE FROM hr_employees WHERE company_id=?', [companyId])
     for (const cid of createdCompanies) {
-      await pool.query('DELETE e FROM acct_voucher_entries e JOIN acct_vouchers v ON v.id=e.voucher_id WHERE v.company_id=?', [cid])
-      await pool.query('DELETE FROM acct_vouchers WHERE company_id=?', [cid])
       await pool.query('DELETE l FROM hr_payroll_lines l JOIN hr_payrolls p ON p.id=l.payroll_id WHERE p.company_id=?', [cid])
-      for (const table of ['hr_payrolls', 'hr_tax_accumulated', 'hr_employees', 'hr_social_rates', 'acct_accounts', 'acct_periods']) await pool.query(`DELETE FROM ${table} WHERE company_id=?`, [cid])
+      for (const table of ['hr_payrolls', 'hr_tax_accumulated', 'hr_employees', 'hr_social_rates']) await pool.query(`DELETE FROM ${table} WHERE company_id=?`, [cid])
       await pool.query('DELETE FROM acct_companies WHERE id=?', [cid])
     }
     await ctx.close()

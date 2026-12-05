@@ -1,15 +1,13 @@
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { generateDailyCode } = require('../../utils/codeGenerator')
-const engine = require('../accounting/voucher-engine')
-const { SOURCE_TYPES, DIR, fundAccountCode } = require('../../constants/voucherSource')
 const { calcMonthlyTax, netPay } = require('./hr.tax')
 const { normalizePagination } = require('../../utils/pagination')
 const { beginOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { beijingTodayYmd } = require('../../utils/backendTime')
-const { assertPeriodOpen } = require('../accounting/accounting.period.service')
-const { lockAccountingCompany } = require('../accounting/accounting.period-lock')
 const { loadPayrollDependencies, matchesTaxSnapshot, assertTaxSnapshot, assertNoCalculatedSuccessor } = require('./hr.dependencies')
+
+const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100
 
 /**
  * 工资社保个税核算（文档10 完整会计准则 · 功能4）。
@@ -54,11 +52,10 @@ async function createEmployee({ empNo, name, idCardNo, departmentId, departmentN
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    await lockAccountingCompany(conn, cid)
     const [r] = await conn.query(
       `INSERT INTO hr_employees (company_id, emp_no, name, id_card_no, department_id, department_name, hire_date)
        VALUES (?,?,?,?,?,?,?)`,
-      [Number(companyId) || 1, no, String(name).trim(), idCardNo || null,
+      [cid, no, String(name).trim(), idCardNo || null,
         departmentId ? Number(departmentId) : null, departmentName || null, hireDate || null],
     )
     await conn.commit()
@@ -71,7 +68,6 @@ async function updateEmployee(id, { name, idCardNo, departmentId, departmentName
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    await lockAccountingCompany(conn, cid)
     const [[emp]] = await conn.query('SELECT * FROM hr_employees WHERE id=? AND company_id=? FOR UPDATE', [Number(id), cid])
     if (!emp) throw new AppError('员工不存在', 404)
     const nextName = name !== undefined ? String(name).trim() : emp.name
@@ -205,7 +201,6 @@ async function updatePayrollLine(id, lineId, { gross }, operator, companyId = 1,
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    await lockAccountingCompany(conn, cid)
     const [[payroll]] = await conn.query('SELECT * FROM hr_payrolls WHERE id=? AND company_id=? FOR UPDATE', [Number(id), cid])
     if (!payroll) throw new AppError('工资单不存在', 404)
     const requestState = await beginOperationRequest(conn, { requestKey, action: `hr.line.${cid}.${Number(id)}.${Number(lineId)}`, userId: operator?.userId ?? null })
@@ -234,7 +229,6 @@ async function createPayroll({ period }, operator, companyId = 1) {
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    await lockAccountingCompany(conn, cid)
     const [[dup]] = await conn.query('SELECT id FROM hr_payrolls WHERE company_id = ? AND period = ?', [cid, p])
     if (dup) throw new AppError(`${p} 的工资单已存在`, 409)
     await assertNoCalculatedSuccessor(conn, cid, p, { creating: true })
@@ -269,7 +263,8 @@ async function calculatePayroll(id, operator, companyId = 1) {
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    await lockAccountingCompany(conn, cid)
+    // 串行化同账套跨月工资核算，避免并发跨月依赖读取死锁与过期快照
+    await conn.query('SELECT id FROM acct_companies WHERE id = ? FOR UPDATE', [cid])
     const [[payroll]] = await conn.query(
       'SELECT * FROM hr_payrolls WHERE id = ? AND company_id = ? FOR UPDATE', [Number(id), cid],
     )
@@ -299,8 +294,8 @@ async function calculatePayroll(id, operator, companyId = 1) {
       const base = gross <= 0
         ? 0
         : Math.min(Math.max(gross, rates ? Number(rates.base_min) : 0), rates && Number(rates.base_max) > 0 ? Number(rates.base_max) : Number.POSITIVE_INFINITY)
-      const socialPersonal = engine.round2(base * socialPersonalRate)
-      const socialCompany = engine.round2(base * socialCompanyRate)
+      const socialPersonal = round2(base * socialPersonalRate)
+      const socialCompany = round2(base * socialCompanyRate)
 
       const dependency = dependencies.get(Number(line.employee_id))
       const taxR = calcMonthlyTax({
@@ -314,7 +309,7 @@ async function calculatePayroll(id, operator, companyId = 1) {
         throw new AppError(`后续月份 ${dependency.successor.period} 已核算或发放，不能改变上游工资核算；请先处理后续核算依赖，已发放结果须人工复核`, 409, 'HR_CALCULATED_SUCCESSOR')
       }
       const tax = taxR.tax
-      if (engine.round2(socialPersonal + tax) > gross) throw new AppError('个人社保及个税扣款超过应发工资，请核对工资与社保基数后重新核算', 400)
+      if (round2(socialPersonal + tax) > gross) throw new AppError('个人社保及个税扣款超过应发工资，请核对工资与社保基数后重新核算', 400)
       const net = netPay(gross, socialPersonal, tax)
 
       await conn.query(
@@ -335,10 +330,10 @@ async function calculatePayroll(id, operator, companyId = 1) {
 
     await conn.query(
       `UPDATE hr_payrolls SET total_gross=?, total_social_company=?, total_tax=?, total_net=?, status=2 WHERE id=?`,
-      [engine.round2(totalGross), engine.round2(totalSocialCompany), engine.round2(totalTax), engine.round2(totalNet), Number(id)],
+      [round2(totalGross), round2(totalSocialCompany), round2(totalTax), round2(totalNet), Number(id)],
     )
     await conn.commit()
-    return { id: Number(id), totalGross: engine.round2(totalGross), totalSocialCompany: engine.round2(totalSocialCompany), totalTax: engine.round2(totalTax), totalNet: engine.round2(totalNet) }
+    return { id: Number(id), totalGross: round2(totalGross), totalSocialCompany: round2(totalSocialCompany), totalTax: round2(totalTax), totalNet: round2(totalNet) }
   } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
 }
 
@@ -350,7 +345,6 @@ async function batchUpdatePayrollLines(id, lines = [], operator, companyId = 1) 
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    await lockAccountingCompany(conn, cid)
     const [[payroll]] = await conn.query('SELECT * FROM hr_payrolls WHERE id=? AND company_id=? FOR UPDATE', [Number(id), cid])
     if (!payroll) throw new AppError('工资单不存在', 404)
     if (Number(payroll.status) !== 1) throw new AppError('仅草稿工资单可修改应发工资', 409)
@@ -377,53 +371,28 @@ function periodEndDate(period) {
   return `${y}-${String(m).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`
 }
 
-/**
- * 月末计提工资（权责发生制：计提凭证落工资所属期 payroll.period 月末，与次月发放分离）。
- * 幂等：重复计提按同 source_id 覆盖，写入 accrued_at / accrual_voucher_id。
- */
+/** 月末计提确认（标记 accrued_at，会计总账已退役不再写凭证） */
 async function accruePayroll(id, operator, companyId = 1) {
   const cid = Number(companyId) || 1
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    await lockAccountingCompany(conn, cid)
     const [[payroll]] = await conn.query('SELECT * FROM hr_payrolls WHERE id=? AND company_id=? FOR UPDATE', [Number(id), cid])
     if (!payroll) throw new AppError('工资单不存在', 404)
     if (![2, 3].includes(Number(payroll.status))) throw new AppError('请先核算工资单再计提', 400)
     const period = payroll.period
     const accrueDate = periodEndDate(period)
-    await assertPeriodOpen(conn, period, cid)
     const [lines] = await conn.query('SELECT l.* FROM hr_payroll_lines l JOIN hr_employees e ON e.id=l.employee_id AND e.company_id=? WHERE l.payroll_id=? ORDER BY l.id FOR UPDATE', [cid, Number(id)])
-    const accountMap = await engine.loadAccountMap(conn, cid)
-    const allocSeq = await engine.makeSeqAllocator(conn, cid)
-    const summary = `${period} 工资计提`
-    const legs = (code, direction, amount, s) => ({ code, direction, amount: engine.round2(amount), summary: s })
     const gross = Number(payroll.total_gross)
-    const accrualRes = await engine.upsertVoucher(conn, {
-      sourceType: SOURCE_TYPES.SALARY_ACCRUAL, sourceId: Number(id), sourceNo: payroll.payroll_no, summary,
-      voucherDate: accrueDate, legs: [legs('660201', DIR.DEBIT, gross, `${period} 计提工资`), legs('221101', DIR.CREDIT, gross, `${period} 应付工资`)],
-    }, accountMap, allocSeq, operator?.userId ?? null, cid)
     const sc = Number(payroll.total_social_company)
-    if (sc > 0) {
-      await engine.upsertVoucher(conn, {
-        sourceType: SOURCE_TYPES.SOCIAL_COMPANY, sourceId: Number(id), sourceNo: payroll.payroll_no, summary,
-        voucherDate: accrueDate, legs: [legs('660202', DIR.DEBIT, sc, `${period} 单位社保`), legs('221102', DIR.CREDIT, sc, `${period} 应付社保`)],
-      }, accountMap, allocSeq, operator?.userId ?? null, cid)
-    }
-    const sp = engine.round2(lines.reduce((sum, line) => sum + Number(line.social_personal), 0))
-    if (sp > 0) {
-      await engine.upsertVoucher(conn, {
-        sourceType: SOURCE_TYPES.SOCIAL_PERSONAL, sourceId: Number(id), sourceNo: payroll.payroll_no, summary,
-        voucherDate: accrueDate, legs: [legs('221101', DIR.DEBIT, sp, `${period} 代扣个人社保`), legs('224102', DIR.CREDIT, sp, `${period} 应付个人社保`)],
-      }, accountMap, allocSeq, operator?.userId ?? null, cid)
-    }
-    await conn.query('UPDATE hr_payrolls SET accrued_at=NOW(), accrual_voucher_id=? WHERE id=?', [accrualRes.id || null, Number(id)])
+    const sp = round2(lines.reduce((sum, line) => sum + Number(line.social_personal), 0))
+    await conn.query('UPDATE hr_payrolls SET accrued_at=NOW() WHERE id=?', [Number(id)])
     await conn.commit()
-    return { id: Number(id), period, accrueDate, accrualVoucherId: accrualRes.id || null, gross, socialCompany: sc, socialPersonal: sp }
+    return { id: Number(id), period, accrueDate, accrualVoucherId: null, gross, socialCompany: sc, socialPersonal: sp }
   } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
 }
 
-/** 发放工资：实发金额>0 时联动资金账户流水(biz_type=8)，按账户类型贷记 1001/1002；未提前计提时自动补计提。 */
+/** 发放工资：实发金额>0 时联动资金账户流水(biz_type=8) */
 async function payPayroll(id, { paidDate, accountId = null }, operator, companyId = 1) {
   const cid = Number(companyId) || 1
   const date = paidDate ?? beijingTodayYmd()
@@ -434,7 +403,7 @@ async function payPayroll(id, { paidDate, accountId = null }, operator, companyI
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    await assertPeriodOpen(conn, date.slice(0,7).replace('-', ''), cid)
+    await conn.query('SELECT id FROM acct_companies WHERE id = ? FOR UPDATE', [cid])
     const [[payroll]] = await conn.query(
       'SELECT * FROM hr_payrolls WHERE id = ? AND company_id = ? FOR UPDATE', [Number(id), cid],
     )
@@ -444,7 +413,7 @@ async function payPayroll(id, { paidDate, accountId = null }, operator, companyI
 
     const [lines] = await conn.query('SELECT l.* FROM hr_payroll_lines l JOIN hr_employees e ON e.id=l.employee_id AND e.company_id=? WHERE l.payroll_id=? ORDER BY l.id FOR UPDATE', [cid, Number(id)])
     const [[{ count }]] = await conn.query('SELECT COUNT(*) AS count FROM hr_payroll_lines WHERE payroll_id=?', [Number(id)])
-    if (!lines.length || lines.length !== Number(count)) throw new AppError('工资单无有效员工或明细账套不一致', 400)
+    if (!lines.length || lines.length !== Number(count)) throw new AppError('工资单无有效员工或明细不一致', 400)
     lines.forEach(readPayrollInput)
     const dependencies = await loadPayrollDependencies(conn, payroll, lines, { paying: true, readInput: readPayrollInput })
     for (const line of lines) {
@@ -456,29 +425,25 @@ async function payPayroll(id, { paidDate, accountId = null }, operator, companyI
     }
 
     for (const line of lines) {
-      if (engine.round2(Number(line.social_personal) + Number(line.tax)) > Number(line.gross)
-        || engine.round2(Number(line.social_personal) + Number(line.tax) + Number(line.net)) !== Number(line.gross)) {
+      if (round2(Number(line.social_personal) + Number(line.tax)) > Number(line.gross)
+        || round2(Number(line.social_personal) + Number(line.tax) + Number(line.net)) !== Number(line.gross)) {
         throw new AppError('工资扣款超过应发或核算明细不平，请重新核对', 400)
       }
     }
     for (const [field, total] of [['gross', 'total_gross'], ['social_company', 'total_social_company'], ['tax', 'total_tax'], ['net', 'total_net']]) {
-      if (engine.round2(lines.reduce((sum, line) => sum + Number(line[field]), 0)) !== Number(payroll[total])) throw new AppError('工资明细与汇总不一致，请重新核算', 400)
+      if (round2(lines.reduce((sum, line) => sum + Number(line[field]), 0)) !== Number(payroll[total])) throw new AppError('工资明细与汇总不一致，请重新核算', 400)
     }
 
     const gross = Number(payroll.total_gross)
     const sc = Number(payroll.total_social_company)
-    const sp = engine.round2(lines.reduce((sum, line) => sum + Number(line.social_personal), 0))
+    const sp = round2(lines.reduce((sum, line) => sum + Number(line.social_personal), 0))
     const tax = Number(payroll.total_tax)
     const net = Number(payroll.total_net)
 
-    // 发放资金流水闭环：若传了 accountId 则校验归属本账套、同事务写 finance_account_transactions(biz_type=8) 并按账户科目贷记 1001/1002
-    let cashCode = '1002'
     if (accountId != null) {
-      const [[acct]] = await conn.query('SELECT id, company_id, type, is_active FROM finance_accounts WHERE id=? AND deleted_at IS NULL FOR UPDATE', [Number(accountId)])
+      const [[acct]] = await conn.query('SELECT id, type, is_active FROM finance_accounts WHERE id=? AND deleted_at IS NULL FOR UPDATE', [Number(accountId)])
       if (!acct) throw new AppError('发放资金账户不存在', 404)
-      if (Number(acct.company_id || 1) !== cid) throw new AppError('发放资金账户不属于当前会计账套', 409, 'FINANCE_ACCOUNT_COMPANY_MISMATCH')
       if (!acct.is_active) throw new AppError('发放资金账户已停用', 400)
-      cashCode = fundAccountCode(acct.type)
       if (net > 0) {
         const accountSvc = require('../finance/finance-accounts.service')
         await accountSvc.recordTransaction(conn, {
@@ -495,47 +460,9 @@ async function payPayroll(id, { paidDate, accountId = null }, operator, companyI
       }
     }
 
-    const accountMap = await engine.loadAccountMap(conn, cid)
-    const allocSeq = await engine.makeSeqAllocator(conn, cid)
-    const period = payroll.period
-    const summary = `${period} 工资发放`
-    const legs = (code, direction, amount, s) => ({ code, direction, amount: engine.round2(amount), summary: s })
-
-    // 若尚未提前按月末计提（accrued_at IS NULL），则在发放时自动补全计提三张凭证（保持一键发放兼容）
-    let accrualVoucherId = payroll.accrual_voucher_id || null
-    if (!payroll.accrued_at) {
-      const accRes = await engine.upsertVoucher(conn, {
-        sourceType: SOURCE_TYPES.SALARY_ACCRUAL, sourceId: Number(id), sourceNo: payroll.payroll_no, summary,
-        voucherDate: date, legs: [legs('660201', DIR.DEBIT, gross, `${period} 计提工资`), legs('221101', DIR.CREDIT, gross, `${period} 应付工资`)],
-      }, accountMap, allocSeq, operator?.userId ?? null, cid)
-      accrualVoucherId = accRes.id || accrualVoucherId
-      if (sc > 0) {
-        await engine.upsertVoucher(conn, {
-          sourceType: SOURCE_TYPES.SOCIAL_COMPANY, sourceId: Number(id), sourceNo: payroll.payroll_no, summary,
-          voucherDate: date, legs: [legs('660202', DIR.DEBIT, sc, `${period} 单位社保`), legs('221102', DIR.CREDIT, sc, `${period} 应付社保`)],
-        }, accountMap, allocSeq, operator?.userId ?? null, cid)
-      }
-      if (sp > 0) {
-        await engine.upsertVoucher(conn, {
-          sourceType: SOURCE_TYPES.SOCIAL_PERSONAL, sourceId: Number(id), sourceNo: payroll.payroll_no, summary,
-          voucherDate: date, legs: [legs('221101', DIR.DEBIT, sp, `${period} 代扣个人社保`), legs('224102', DIR.CREDIT, sp, `${period} 应付个人社保`)],
-        }, accountMap, allocSeq, operator?.userId ?? null, cid)
-      }
-    }
-
-    const payLegs = [legs('221101', DIR.DEBIT, net + tax, `${period} 发放工资`)]
-    if (tax > 0) payLegs.push(legs('224101', DIR.CREDIT, tax, `${period} 代扣个税`))
-    if (net > 0) payLegs.push(legs(cashCode, DIR.CREDIT, net, `${period} 实发工资`))
-    if (payLegs.length >= 2) {
-      await engine.upsertVoucher(conn, {
-        sourceType: SOURCE_TYPES.SALARY_PAYMENT, sourceId: Number(id), sourceNo: payroll.payroll_no, summary,
-        voucherDate: date, legs: payLegs,
-      }, accountMap, allocSeq, operator?.userId ?? null, cid)
-    }
-
     await conn.query(
-      'UPDATE hr_payrolls SET status = 3, accrued_at = COALESCE(accrued_at, NOW()), accrual_voucher_id = COALESCE(accrual_voucher_id, ?), paid_account_id = ? WHERE id = ?',
-      [accrualVoucherId, accountId != null ? Number(accountId) : null, Number(id)],
+      'UPDATE hr_payrolls SET status = 3, accrued_at = COALESCE(accrued_at, NOW()), paid_account_id = ? WHERE id = ?',
+      [accountId != null ? Number(accountId) : null, Number(id)],
     )
     await conn.commit()
     return { id: Number(id), gross, socialCompany: sc, socialPersonal: sp, tax, net, paidAccountId: accountId != null ? Number(accountId) : null }

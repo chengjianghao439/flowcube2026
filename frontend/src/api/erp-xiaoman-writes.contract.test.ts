@@ -129,11 +129,11 @@ test('销售缺商品、收款缺资金账户、核销缺目标时两端收到�
 
   // Deliberately simulate malformed requests; normal TypeScript callers require these fields.
   const invalidReceipt = { ...receiptBody, accountId: undefined, allocations: [] }
-  await expect(createReceiptApi(invalidReceipt as unknown as Parameters<typeof createReceiptApi>[0], 'invalid-receipt-erp', undefined, { skipGlobalError: true })).rejects.toMatchObject(serverError)
+  await expect(createReceiptApi(invalidReceipt as unknown as Parameters<typeof createReceiptApi>[0], 'invalid-receipt-erp', { skipGlobalError: true })).rejects.toMatchObject(serverError)
   await expect(paymentTool.run(agent, { payload: invalidReceipt, requestKey: 'invalid-receipt-xiaoman' })).rejects.toMatchObject(serverError)
 
   const invalidAllocation = [{ amount: 25.5 }]
-  await expect(settleReceiptApi(201, invalidAllocation as Parameters<typeof settleReceiptApi>[1], 'invalid-settle-erp', undefined, { skipGlobalError: true })).rejects.toMatchObject(serverError)
+  await expect(settleReceiptApi(201, invalidAllocation as Parameters<typeof settleReceiptApi>[1], 'invalid-settle-erp', { skipGlobalError: true })).rejects.toMatchObject(serverError)
   await expect(paymentTool.settle(agent, { receiptId: 201, allocations: invalidAllocation, requestKey: 'invalid-settle-xiaoman' })).rejects.toMatchObject(serverError)
   expect(server.mutations).toHaveLength(originalMutations)
 })

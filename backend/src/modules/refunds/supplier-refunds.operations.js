@@ -27,8 +27,11 @@ function response(row,head) {
   try{data=JSON.parse(row.response_json);payload=JSON.parse(row.payload_json)}catch{throw conflict()}
   if(rules.stableJson(data)!==row.response_json || rules.stableJson(payload)!==row.payload_json || rules.fingerprint(row.payload_json)!==row.payload_hash || payload.operationUuid!==row.operation_uuid)throw conflict()
   const status=row.action==='supplier.refund.create'?1:row.action===`supplier.refund.confirm.${head.id}`?2:row.action===`supplier.refund.cancel.${head.id}`?4:row.action===`supplier.refund.receive.${head.id}`?3:null
-  const expected=status===3?{id:Number(head.id),refundNo:head.refund_no,status:3,fundTransactionId:rules.safeId(head.fund_transaction_id),amount:rules.positiveMoney(head.amount),message:'回款已登记，凭证结果见详情'}:{id:Number(head.id),refundNo:head.refund_no,status}
-  if(!status || rules.stableJson(data)!==rules.stableJson(expected) || (status===1 ? payload.purchaseReturnId!==Number(head.purchase_return_id) : payload.id!==Number(head.id)))throw conflict()
+  const expectedBase=status===3?{id:Number(head.id),refundNo:head.refund_no,status:3,fundTransactionId:rules.safeId(head.fund_transaction_id),amount:rules.positiveMoney(head.amount)}:{id:Number(head.id),refundNo:head.refund_no,status}
+  const matchesExpected=status===3
+    ? ['回款已登记','回款已登记，凭证结果见详情'].some(message=>rules.stableJson(data)===rules.stableJson({...expectedBase,message}))
+    : rules.stableJson(data)===rules.stableJson(expectedBase)
+  if(!status || !matchesExpected || (status===1 ? payload.purchaseReturnId!==Number(head.purchase_return_id) : payload.id!==Number(head.id)))throw conflict()
   return data
 }
 module.exports={begin,complete,assertIdentity,response,conflict}

@@ -8,14 +8,6 @@ const vm = require('node:vm')
 const { createRequire } = require('node:module')
 
 const ROOT = path.resolve(__dirname, '..')
-const AppError = require('../backend/src/utils/AppError')
-const {
-  buildSaleReturn,
-  assertSaleReturnPeriodCurrent,
-  hashSpec,
-  toDateStr,
-  round2,
-} = require('../backend/src/modules/accounting/voucher-engine')
 const { addressParts } = require('../backend/src/modules/logistics/logistics.direct')
 const { getCustomerCreditUsed } = require('../backend/src/utils/creditExposure')
 
@@ -38,77 +30,10 @@ function loadCjsModule(relPath, mocks = {}) {
   return mod.exports
 }
 
-test('销售闭环-1: buildSaleReturn 使用 COALESCE(sr.executed_at, sr.updated_at) 并过滤无原单退货', async () => {
-  const executedSqls = []
-  const conn = {
-    async query(sql) {
-      executedSqls.push(sql)
-      if (sql.includes('FROM sale_commercial_refund_receipts')) return [[]]
-      if (sql.includes('FROM sale_ordinary_return_receipts') || sql.includes('sale_ordinary_return_bases')) return [[]]
-      if (sql.includes('COALESCE(sr.executed_at, sr.updated_at) AS vdate')) {
-        return [[
-          { id: 11, sale_order_id: 101, return_no: 'SR20261205001', customer_id: 5, customer_name: '甲客户', vdate: '2026-12-05 10:00:00', arAmount: 300, cogsBack: 180 },
-          { id: 12, sale_order_id: null, return_no: 'SR20261205002', customer_id: 5, customer_name: '甲客户', vdate: '2026-12-05 11:00:00', arAmount: 100, cogsBack: 60 },
-        ]]
-      }
-      if (sql.includes('SELECT COUNT(*) AS missing FROM sale_return_items')) return [[{ missing: 0 }]]
-      return [[]]
-    },
-  }
-  const specs = await buildSaleReturn(conn)
-  assert.equal(specs.length, 1, '无原销售单的退货不生成自动冲减凭证')
-  assert.equal(specs[0].sourceId, 11)
-  assert.equal(toDateStr(specs[0].voucherDate), '2026-12-05')
-  assert.ok(
-    executedSqls.some(s => s.includes('COALESCE(sr.executed_at, sr.updated_at) AS vdate')),
-    'buildSaleReturn 必须使用 COALESCE(sr.executed_at, sr.updated_at) 锁定凭证期间',
-  )
-})
-
-test('销售闭环-2: assertSaleReturnPeriodCurrent 拒绝未生成或陈旧的当期销售退货凭证，放行已生成最新凭证', async () => {
-  const baseRow = {
-    id: 21, sale_order_id: 201, return_no: 'SR20261205021',
-    customer_id: 7, customer_name: '乙客户', vdate: '2026-12-05 12:00:00',
-    arAmount: 500, cogsBack: 300,
-  }
-  const makeConn = (bookedRows) => ({
-    async query(sql) {
-      if (sql.includes('FROM sale_commercial_refund_receipts')) return [[]]
-      if (sql.includes('FROM sale_ordinary_return_receipts') || sql.includes('sale_ordinary_return_bases')) return [[]]
-      if (sql.includes('COALESCE(sr.executed_at, sr.updated_at) AS vdate')) return [[baseRow]]
-      if (sql.includes('SELECT COUNT(*) AS missing FROM sale_return_items')) return [[{ missing: 0 }]]
-      if (sql.includes('FROM acct_vouchers')) return [bookedRows]
-      return [[]]
-    },
-  })
-
-  await assert.rejects(
-    () => assertSaleReturnPeriodCurrent(makeConn([]), '202612', 1),
-    err => err.statusCode === 409 && err.code === 'ACCT_BUSINESS_VOUCHER_REQUIRED',
-  )
-
-  await assert.rejects(
-    () => assertSaleReturnPeriodCurrent(makeConn([{ id: 9, source_id: 21, period: '202612', status: 1, source_hash: 'stale-hash' }]), '202612', 1),
-    err => err.statusCode === 409 && err.code === 'ACCT_BUSINESS_VOUCHER_REQUIRED',
-  )
-
-  const [spec] = await buildSaleReturn(makeConn([]))
-  const validHash = hashSpec(
-    toDateStr(spec.voucherDate),
-    spec.legs.map(l => ({ ...l, amount: round2(l.amount) })).filter(l => l.amount > 0),
-  )
-  await assertSaleReturnPeriodCurrent(
-    makeConn([{ id: 9, source_id: 21, period: '202612', status: 1, source_hash: validHash }]),
-    '202612',
-    1,
-  )
-})
-
 test('销售闭环-3: assertInvoiceQuota 拒绝已取消订单和已全额退货归零账款单开票，保留未出库预开票身份', async () => {
   const { assertInvoiceQuota } = loadCjsModule('backend/src/modules/accounting/accounting.invoice.service.js', {
     '../../config/db': { pool: {} },
     '../../utils/logger': { info() {}, warn() {}, error() {} },
-    './accounting.period-lock': { lockAccountingCompany: async () => {} },
   })
 
   const cancelledConn = {
@@ -275,9 +200,6 @@ test('销售闭环-7: 退款单必选账户与锁序、改价权限边界、装�
   const logisticsSvcSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/logistics/logistics.service.js'), 'utf8')
   assert.match(logisticsSvcSrc, /confirmExternalCancel/)
   assert.match(logisticsSvcSrc, /WAYBILL_ALREADY_SIGNED/)
-
-  const periodSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/accounting/accounting.period.service.js'), 'utf8')
-  assert.match(periodSrc, /assertSaleReturnPeriodCurrent\(conn, p, companyId\)/)
 
   const mig317 = fs.readFileSync(path.join(ROOT, 'backend/src/database/317_sale_loop_closure.sql'), 'utf8')
   assert.match(mig317, /sale_returns/)

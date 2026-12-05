@@ -13,7 +13,6 @@ const {
   normalizeSettlementType, buildDueDateSql,
 } = require('../../constants/settlementType')
 const { normalizePagination } = require('../../utils/pagination')
-const { assertFinancePeriodOpen, tryRecordBackfillApplication } = require('../accounting/finance-period.guard')
 
 /** 状态文案按应付/应收分开：应付说「付」，应收说「收」，前端两个页面直接用不必再改写 */
 const STATUS_NAME = {
@@ -39,9 +38,6 @@ function mapPaymentRecord(row) {
     confirmedAt: row.confirmed_at || null,
     dueDate: row.due_date,
     remark: row.remark,
-    // 非单据应付的借方科目（任务 3b）：NULL=历史未分类，勾稽按待处理差异报出
-    debitAccountCode: row.debit_account_code || null,
-    creditAccountCode: row.credit_account_code || null,
     businessDate: row.business_date || null,
     excessPaidAmount: Math.max(0, Math.round((Number(row.paid_amount) - Number(row.total_amount)) * 100) / 100),
     createdAt: row.created_at,
@@ -144,65 +140,7 @@ async function findAll({
   }
 }
 
-/**
- * 手工应付的借方科目校验（任务 3b）。
- *
- * 借方科目是运行期数据（财务逐笔挑），静态映射表表达不了，故校验必须落到 acct_accounts 实际数据上：
- * 科目须存在、启用、未删除且为明细科目（is_leaf=1）——汇总科目挂分录会让科目余额表两边都错。
- * 另挡掉 2202 应付账款本身：借应付、贷应付等于没记，只会让勾稽平得莫名其妙。
- * 凭证引擎随后按同一 code 取科目，两侧同源，不各判一套。
- *
- * companyId 固定默认账套：payment_records 本身没有账套列（公司级表），凭证生成同样以账套 1 为默认，
- * 两侧必须一致，否则校验通过的科目在生成凭证时会「取不到」。多账套应付要先给 payment_records 加
- * company_id，不在本次范围。
- */
-async function assertDebitAccount(conn, code, companyId = 1) {
-  const [[row]] = await conn.query(
-    'SELECT code, name, is_leaf, is_active FROM acct_accounts WHERE code = ? AND company_id = ? AND deleted_at IS NULL',
-    [String(code), Number(companyId)],
-  )
-  if (!row) throw new AppError(`借方科目 ${code} 不存在`, 400)
-  if (!Number(row.is_active)) throw new AppError(`借方科目「${row.name}」已停用，不能用于新应付`, 400)
-  if (!Number(row.is_leaf)) throw new AppError(`借方科目「${row.name}」是汇总科目，不能直接记账，请选明细科目`, 400)
-  if (String(row.code) === '2202') throw new AppError('借方科目不能是应付账款本身', 400)
-  return row
-}
-
-async function assertCreditAccount(conn, code, companyId = 1) {
-  const [[row]] = await conn.query(
-    'SELECT code, name, is_leaf, is_active FROM acct_accounts WHERE code = ? AND company_id = ? AND deleted_at IS NULL',
-    [String(code), Number(companyId)],
-  )
-  if (!row) throw new AppError(`贷方科目 ${code} 不存在`, 400)
-  if (!Number(row.is_active)) throw new AppError(`贷方科目「${row.name}」已停用，不能用于新应收`, 400)
-  if (!Number(row.is_leaf)) throw new AppError(`贷方科目「${row.name}」是汇总科目，不能直接记账，请选明细科目`, 400)
-  if (String(row.code) === '1122') throw new AppError('贷方科目不能是应收账款本身', 400)
-  return row
-}
-
-/** 可选借方科目：默认账套下启用、可记账的明细科目（供财务手工应付录入时挑选） */
-async function listDebitAccountOptions(companyId = 1) {
-  const [rows] = await pool.query(
-    `SELECT code, name, category FROM acct_accounts
-      WHERE company_id = ? AND deleted_at IS NULL AND is_active = 1 AND is_leaf = 1 AND code <> '2202'
-      ORDER BY code`,
-    [Number(companyId)],
-  )
-  return rows.map(r => ({ code: r.code, name: r.name, category: Number(r.category) }))
-}
-
-/** 可选贷方科目：默认账套下启用、可记账的明细科目（供财务手工应收录入时挑选，排除 1122） */
-async function listCreditAccountOptions(companyId = 1) {
-  const [rows] = await pool.query(
-    `SELECT code, name, category FROM acct_accounts
-      WHERE company_id = ? AND deleted_at IS NULL AND is_active = 1 AND is_leaf = 1 AND code <> '1122'
-      ORDER BY code`,
-    [Number(companyId)],
-  )
-  return rows.map(r => ({ code: r.code, name: r.name, category: Number(r.category) }))
-}
-
-async function createManual({ type, orderNo, partyId = null, partyName, totalAmount, dueDate, businessDate = null, remark, debitAccountCode, creditAccountCode, settlementType }, operator, requestKey) {
+async function createManual({ type, orderNo, partyId = null, partyName, totalAmount, dueDate, businessDate = null, remark, settlementType }, operator, requestKey) {
   cashCents(totalAmount, { label: '账款总额' })
   const totalText = moneyText(moneyUnits(totalAmount))
   const conn = await pool.getConnection()
@@ -223,17 +161,6 @@ async function createManual({ type, orderNo, partyId = null, partyName, totalAmo
     const due = dueDate
       ? { expr: 'DATE(?)', params: [dueDate] }
       : buildDueDateSql(sType, sType === SETTLEMENT_TYPE.MONTHLY ? 30 : 0, new Date())
-    const isPayable = Number(type) === 1
-    if (isPayable) {
-      if (!debitAccountCode) throw new AppError('手工应付必须选择借方科目', 400)
-      await assertDebitAccount(conn, debitAccountCode)
-    } else {
-      if (!creditAccountCode) throw new AppError('手工应收必须选择贷方科目（如 6051 其他业务收入 / 6301 营业外收入）', 400)
-      await assertCreditAccount(conn, creditAccountCode)
-    }
-    if (businessDate) {
-      await assertFinancePeriodOpen(conn, businessDate, { bizLabel: isPayable ? '手工应付建账' : '手工应收建账' })
-    }
     const reqState = await beginCreationOperationRequest(conn, {
       requestKey,
       action: 'payment.record.create',
@@ -241,8 +168,6 @@ async function createManual({ type, orderNo, partyId = null, partyName, totalAmo
       payload: {
         type, orderNo, partyId: resolvedPartyId, partyName: resolvedPartyName, totalAmount, dueDate,
         businessDate: businessDate || null, remark, settlementType: sType,
-        debitAccountCode: isPayable ? String(debitAccountCode) : null,
-        creditAccountCode: !isPayable ? String(creditAccountCode) : null,
       },
     })
     if (reqState.replay) {
@@ -251,10 +176,9 @@ async function createManual({ type, orderNo, partyId = null, partyName, totalAmo
     }
 
     const [result] = await conn.query(
-      `INSERT INTO payment_records (type,order_id,order_no,party_name,total_amount,balance,confirm_status,settlement_type,due_date,business_date,remark,debit_account_code,credit_account_code,party_id)
-       VALUES (?,NULL,?,?,?,?,1,?,${due.expr},?,?,?,?,?)`,
-      [type, orderNo, resolvedPartyName, totalText, totalText, sType, ...due.params, businessDate || null, remark || null,
-       isPayable ? String(debitAccountCode) : null, !isPayable ? String(creditAccountCode) : null, resolvedPartyId],
+      `INSERT INTO payment_records (type,order_id,order_no,party_name,total_amount,balance,confirm_status,settlement_type,due_date,business_date,remark,party_id)
+       VALUES (?,NULL,?,?,?,?,1,?,${due.expr},?,?,?)`,
+      [type, orderNo, resolvedPartyName, totalText, totalText, sType, ...due.params, businessDate || null, remark || null, resolvedPartyId],
     )
     const created = { id: result.insertId, settlementType: sType }
     await recordPaymentEvent(conn, {
@@ -268,13 +192,12 @@ async function createManual({ type, orderNo, partyId = null, partyName, totalAmo
       requestId: getRequestId(),
       payload: {
         type,
-        partyName,
+        partyName: resolvedPartyName,
         totalAmount,
         balance: totalAmount,
         settlementType: sType,
         dueDate: dueDate || null,
         remark: remark || null,
-        debitAccountCode: isPayable ? String(debitAccountCode) : null,
       },
     })
     await completeOperationRequest(conn, reqState, { data: created })
@@ -294,96 +217,21 @@ function assertDirectPaymentAllowed(record) {
   }
 }
 
-async function recordPayment(id, { amount, paymentDate, method, remark, accountId }, operator, requestKey, { backfill = null, conn: sharedConn = null } = {}) {
+async function recordPayment(id, { amount, paymentDate, method, remark, accountId }, operator, requestKey) {
   cashCents(amount, { label: '实际收付款金额' })
   const amountUnits = moneyUnits(amount)
   if (amountUnits <= 0n) throw new AppError('付款金额必须大于 0', 400)
   if (!accountId || !Number.isSafeInteger(Number(accountId)) || Number(accountId) <= 0) {
-    throw new AppError('登记收付款必须指定资金账户，否则资金流水与总账无法勾稽', 400, 'PAYMENT_ACCOUNT_REQUIRED')
+    throw new AppError('登记收付款必须指定资金账户，否则资金流水与账款余额无法核对', 400, 'PAYMENT_ACCOUNT_REQUIRED')
   }
   const amountText = moneyText(amountUnits)
-  // 结算方式取账款快照。先拒绝月结，涵盖补录申请和历史成功键的重试；
-  // 历史回执仍可通过请求状态查询读取，不删除或改写原回执。这里不加锁，锁内再复核。
-  const [[settlementRecord]] = await (sharedConn || pool).query('SELECT settlement_type FROM payment_records WHERE id=?', [id])
+  const [[settlementRecord]] = await pool.query('SELECT settlement_type FROM payment_records WHERE id=?', [id])
   if (!settlementRecord) throw new AppError('账款记录不存在', 404)
   assertDirectPaymentAllowed(settlementRecord)
-  // 跨期补录的**申请**分支（2026-09-26 一致性审查 · 任务 7）：业务日期落在已结账期间时，
-  // 只落一张待审批申请单，业务数据一行不写——批准前这笔钱不进账。放在业务事务**之前**：
-  // 申请单必须独立提交，若与业务同事务，「业务没写成」会把申请单一起回滚，
-  // 出纳手里拿着单号、库里却没有这张单。命中即返回，根本不进下面的业务逻辑。
-  if (backfill?.mode === 'apply') {
-    // 没有资金账户就不会写 finance_account_transactions，也就没有凭证来源——批准执行后
-    // 会留下一个永远补不出调整凭证的差异（「钱动了、会计账上没有」正是补录要消灭的状态）。
-    // 预先拒绝，让出纳先选账户；比事后把单子卡在「已批准 · 待执行」上清楚得多。
-    if (!accountId) {
-      throw new AppError(
-        '这笔付款没有指定资金账户，不会产生资金流水，跨期补录也就生成不了调整凭证。'
-        + '请先选择资金账户再申请补录。',
-        400, 'FINANCE_BACKFILL_NO_FUND_ACCOUNT',
-      )
-    }
-    const [[target]] = await pool.query(
-      'SELECT order_no, status, type, confirm_status, total_amount, paid_amount, balance FROM payment_records WHERE id = ?',
-      [id],
-    )
-    if (!target) throw new AppError('账款记录不存在', 404)
-    for (const field of ['total_amount', 'paid_amount', 'balance']) storedCashCents(target[field], `原账款${field}`)
-    // 申请时的**只读**可执行性预检（2026-09-26 一致性审查 · 任务 7）：拿此刻库里的账款状态判断
-    // 这笔付款现在做不做得成。为什么必须有：审批是异步的，若申请时不看，一张明摆着付不成的单子
-    // （账款已付清、应付未确认、金额超余额）也会走完审批，最后停在「已批准 · 待执行」上——审批人
-    // 批了个注定执行不了的动作，还得人工去作废。同一张单子的申请期与执行期用同一条口径，见下面
-    // 业务事务里的三处校验（那里带行锁，才是权威判定）。
-    // 这里不加锁、不做承诺：审批期间别人先付了这笔钱仍然可能发生，那种漂移由作废/退回重提兜底
-    // （finance-backfills.service.cancel），而不是靠这里假装能保证。
-    if (Number(target.status) === 3) {
-      throw new AppError(`账款 ${target.order_no} 已付清，无需再登记付款，也不必申请跨期补录`, 400, 'FINANCE_BACKFILL_NOT_APPLICABLE')
-    }
-    if (Number(target.type) === 1 && Number(target.confirm_status) !== 1) {
-      throw new AppError(
-        `应付账款 ${target.order_no} 尚未财务确认，请先确认结算金额再申请补录付款`,
-        409, 'FINANCE_BACKFILL_NOT_APPLICABLE',
-      )
-    }
-    if (moneyUnits(target.paid_amount) + amountUnits > moneyUnits(target.total_amount)) {
-      throw new AppError(
-        `付款金额超出账款 ${target.order_no} 的余额 ¥${moneyText(moneyUnits(target.balance))}`,
-        400, 'FINANCE_BACKFILL_NOT_APPLICABLE',
-      )
-    }
-    const applied = await tryRecordBackfillApplication({
-      businessDate: paymentDate,
-      bizType: 'payment',
-      bizId: Number(id),
-      bizNo: target.order_no,
-      amount,
-      reason: backfill.reason,
-      requestKey,
-      applicantId: backfill.applicantId,
-      applicantName: backfill.applicantName,
-      // 快照 = 批准后重放这次调用所需的入参，形状由 finance-backfills.replay 约定；
-      // 指纹只覆盖影响金额与资金去向的字段，用于校验同一个键的载荷没变（见 finance-period.guard）。
-      requestSnapshot: {
-        kind: 'payment',
-        recordId: Number(id),
-        body: {
-          amount, paymentDate, method: method || null, accountId: accountId || null, remark: remark || null,
-        },
-      },
-      fingerprintPayload: { amount, paymentDate, method: method || null, accountId: accountId || null },
-    })
-    if (applied) return { backfillApplication: applied }
-  }
 
-  // sharedConn：补录执行（finance-backfills.execute）要在**一个事务**里做完「重放业务 + 回填申请单
-  // 执行痕迹」，所以把连接传进来。此时事务的开启/提交/回滚与连接释放都归调用方，
-  // 本函数只是这条事务里的一段——两者分开写就会出现「业务写成了、执行痕迹没写成」，
-  // 申请单永远停在「已批准 · 待执行」。
-  const own = !sharedConn
-  const conn = sharedConn || await pool.getConnection()
+  const conn = await pool.getConnection()
   try {
-    if (own) await conn.beginTransaction()
-    // 幂等：直接登记付款/收款也是「改钱」，连点两次/断网重试不能重复登记（与收付款核销一致）。
-    // 缺 X-Request-Key 时 beginOperationRequest 返回 enabled:false 直接放行，不影响老客户端。
+    await conn.beginTransaction()
     const reqState = await beginResourceOperationRequest(conn, {
       requestKey,
       action: 'payment.record.pay',
@@ -392,42 +240,13 @@ async function recordPayment(id, { amount, paymentDate, method, remark, accountI
       resourceId: id,
     })
     if (reqState.replay) {
-      if (own) await conn.commit()
+      await conn.commit()
       return reqState.responseData ?? { replayed: true }
     }
 
-    // 跨期闸门（2026-09-26 一致性审查 · 任务 7）：付款日期落在已结账期间时默认 409，
-    // 以免这笔钱写进 payment_entries 后 voucher-engine 因期间已封而跳过生凭证——
-    // 钱动了、资金流水动了，会计账上却没有。放在其余行锁之前：期间已封就不必再锁
-    // 账户/对账单/账款，也不占着别人的锁等待。
-    // 只有 mode='execute'（执行已批准的补录）才把补录授权交给闸门，由它放行并给出凭证归属日期；
-    // 申请模式（'apply'）若期间真的已结账，早在上面就返回申请单了，走到这里说明期间未结账，
-    // 闸门照常按未结账放行即可——授权不该递给一个用不上的分支。
-    const periodState = await assertFinancePeriodOpen(conn, paymentDate, {
-      bizLabel: '本次付款登记',
-      backfill: backfill?.mode === 'execute' ? backfill : null,
-    })
+    // 统一加锁顺序：账户 → 对账单 → 账款
+    await conn.query('SELECT id FROM finance_accounts WHERE id=? FOR UPDATE', [accountId])
 
-    // 补录执行同样必须有资金账户：没有账户就没有资金流水、没有凭证来源，执行完只会留下一个
-    // 永远补不出调整凭证的差异。申请侧已挡过一次，这里再挡是因为单子可能来自检查上线之前。
-    if (backfill?.mode === 'execute' && !accountId) {
-      throw new AppError(
-        '这笔补录付款没有资金账户，不会产生资金流水与调整凭证，不能执行。请驳回后重新申请并选择资金账户。',
-        409, 'FINANCE_BACKFILL_NO_FUND_ACCOUNT',
-      )
-    }
-
-    // 若指定资金账户：先锁账户行，保持与 receipts 核销路径「账户 → 对账单 → 账款」一致的加锁
-    // 顺序，避免与并发核销(receipts.create 先 recordTransaction 锁账户、再核销锁对账单/账款)
-    // 形成 account↔record 反向环死锁。后面的 recordTransaction 对同一账户行是同事务重入。
-    if (accountId) {
-      await conn.query('SELECT id FROM finance_accounts WHERE id=? FOR UPDATE', [accountId])
-    }
-
-    // 统一加锁顺序 statement→record：先锁该账款所属对账单行（若有，升序），再锁账款行。
-    // ① 与核销路径（expandStatementAllocation 先锁 statement 再锁 record）方向一致，避免环形等待死锁；
-    // ② 结尾 refreshSettlement 依赖的 statement 行必须在聚合重算前锁住，否则并发直付会丢失更新、
-    //    把 settled_amount 算少（对照 finance-accounts.recordTransaction 先锁账户行再 refreshBalance 的正范式）。
     const [stmtRows] = await conn.query(
       'SELECT DISTINCT statement_id FROM reconciliation_statement_items WHERE record_id = ? ORDER BY statement_id',
       [id],
@@ -441,7 +260,6 @@ async function recordPayment(id, { amount, paymentDate, method, remark, accountI
     assertDirectPaymentAllowed(record)
     for (const field of ['total_amount', 'paid_amount', 'balance']) storedCashCents(record[field], `原账款${field}`)
     if (record.status === 3) throw new AppError('该账款已付清', 400)
-    // 应付确认闸门：自动结算的应付须财务确认后才允许登记付款（分权：仓库结算、财务确认、出纳付款）
     if (Number(record.type) === 1 && Number(record.confirm_status) !== 1) {
       throw new AppError('该应付账款尚未财务确认，请先在往来页确认结算金额后再登记付款', 409)
     }
@@ -462,28 +280,19 @@ async function recordPayment(id, { amount, paymentDate, method, remark, accountI
     const [entryResult] = await conn.query(
       `INSERT INTO payment_entries (record_id,amount,payment_date,method,account_id,remark,operator_id,operator_name)
        VALUES (?,?,?,?,?,?,?,?)`,
-      [id, amountText, paymentDate, method || null, accountId || null, remark || null, operator.operatorId, operator.operatorName],
+      [id, amountText, paymentDate, method || null, accountId, remark || null, operator.operatorId, operator.operatorName],
     )
-    // 资金账户流水与账款登记同事务：钱记在哪个账户上必须与业务同生共死（与 receipts 路径对称）。
-    // 应收(type=2)钱进来 → IN/RECEIPT；应付(type=1)钱出去 → OUT/PAYMENT。未选账户不传时跳过
-    // （routes 里 accountId optional，兼容旧客户端；新前端弹窗必填）。
-    if (accountId) {
-      await accountSvc.recordTransaction(conn, {
-        accountId,
-        direction: Number(record.type) === 2 ? accountSvc.DIRECTION.IN : accountSvc.DIRECTION.OUT,
-        amount: amountText,
-        bizType: Number(record.type) === 2 ? accountSvc.BIZ_TYPE.RECEIPT : accountSvc.BIZ_TYPE.PAYMENT,
-        bizId: entryResult.insertId,
-        bizNo: record.order_no,
-        partyName: record.party_name,
-        happenedAt: paymentDate,
-        remark: remark || null,
-        // 补录执行：资金流水仍按业务日期 happenedAt 记账（银行对账依据它，不能改成今天），
-        // 只有凭证归属日期改用补录当期，并把申请单挂上供自动核对反查
-        voucherDateOverride: periodState.voucherDateOverride,
-        backfillId: backfill?.mode === 'execute' ? backfill.approvedId : null,
-      }, operator)
-    }
+    await accountSvc.recordTransaction(conn, {
+      accountId,
+      direction: Number(record.type) === 2 ? accountSvc.DIRECTION.IN : accountSvc.DIRECTION.OUT,
+      amount: amountText,
+      bizType: Number(record.type) === 2 ? accountSvc.BIZ_TYPE.RECEIPT : accountSvc.BIZ_TYPE.PAYMENT,
+      bizId: entryResult.insertId,
+      bizNo: record.order_no,
+      partyName: record.party_name,
+      happenedAt: paymentDate,
+      remark: remark || null,
+    }, operator)
     await recordPaymentEvent(conn, {
       paymentRecordId: id,
       orderNo: record.order_no,
@@ -504,27 +313,21 @@ async function recordPayment(id, { amount, paymentDate, method, remark, accountI
         status: newStatus,
       },
     })
-    // 纵深防御：若该账款属于某对账单，付款后同事务刷新对账单汇总投影。正常 UI 里月结账款只经
-    // 对账单分配核销（必刷新），但 /payments/:id/pay 直付账款是另一条入口，不刷会让对账单
-    // settled_amount/状态漂移（存疑修复 2026-07-28）。statement 行已在上面按序锁住。
     for (const s of stmtRows) {
       await statementSvc.refreshSettlement(conn, s.statement_id, { cashOnly: true })
     }
 
-    // entryId 是本次付款登记写成的分录 id：跨期补录执行时要用它回填
-    // finance_period_backfills.executed_biz_id（「这笔补录最终写成了哪条业务记录」的唯一指针）。
-    // 少了它，补录单执行成功后该列恒为 NULL，事后无法从补录单反查到业务记录。
     const result = { newPaid, newBalance, status: newStatus, entryId: entryResult.insertId }
     await completeOperationRequest(conn, reqState, {
       data: result, resourceType: 'payment_record', resourceId: Number(id),
     })
-    if (own) await conn.commit()
+    await conn.commit()
     return result
   } catch (error) {
-    if (own) await conn.rollback()
+    await conn.rollback()
     throw error
   } finally {
-    if (own) conn.release()
+    conn.release()
   }
 }
 
@@ -672,7 +475,6 @@ async function convertExcessToAdvance(id, { amount = null, convertDate = null, r
       resourceType: 'payment_record', resourceId: id,
     })
     if (reqState.replay) { await conn.commit(); return reqState.responseData }
-    await assertFinancePeriodOpen(conn, bizDate, { bizLabel: '超额款转预收/预付' })
     const [stmtRows] = await conn.query(
       'SELECT DISTINCT statement_id FROM reconciliation_statement_items WHERE record_id = ? ORDER BY statement_id',
       [id],
@@ -782,7 +584,6 @@ async function createAdjustment(id, { adjustType = 'discount', amount, accountCo
       resourceType: 'payment_record', resourceId: id,
     })
     if (reqState.replay) { await conn.commit(); return reqState.responseData }
-    await assertFinancePeriodOpen(conn, bizDate, { bizLabel: '往来账款调整核销' })
     const [stmtRows] = await conn.query(
       'SELECT DISTINCT statement_id FROM reconciliation_statement_items WHERE record_id = ? ORDER BY statement_id',
       [id],
@@ -796,15 +597,7 @@ async function createAdjustment(id, { adjustType = 'discount', amount, accountCo
     if (adjUnits > balanceUnits) {
       throw new AppError(`调整金额 ¥${moneyNumber(adjUnits).toFixed(2)} 超出账款未结余额 ¥${moneyNumber(balanceUnits).toFixed(2)}`, 400)
     }
-    const defaultCode = adjustType === 'bad_debt' ? '6701' : (adjustType === 'rounding' || Number(record.type) === 1 ? '6301' : '6603')
-    const finalCode = String(accountCode || defaultCode).trim()
-    const [[acct]] = await conn.query(
-      'SELECT code, is_leaf, is_active FROM acct_accounts WHERE company_id=1 AND code=? AND deleted_at IS NULL',
-      [finalCode],
-    )
-    if (!acct || !Number(acct.is_active) || !Number(acct.is_leaf)) {
-      throw new AppError(`对方科目 ${finalCode} 不存在、已停用或非明细科目`, 400)
-    }
+    const finalCode = String(accountCode || adjustType).trim()
     const newTotalUnits = moneyUnits(record.total_amount) - adjUnits
     const newBalanceUnits = balanceUnits - adjUnits
     const newStatus = newBalanceUnits === 0n ? 3 : moneyUnits(record.paid_amount) > 0n ? 2 : 1
@@ -921,7 +714,6 @@ async function voidManualRecord(id, operator) {
     if (inStmt) throw new AppError('该账款已加入对账单，请先移出对账单再删除', 409)
     const [[freight]] = await conn.query('SELECT id FROM logistics_freight_settlements WHERE payment_record_id = ? LIMIT 1', [id])
     if (freight) throw new AppError('运费汇总生成的应付不可直接删除', 409)
-    await assertFinancePeriodOpen(conn, record.business_date || record.created_at, { bizLabel: '作废手工账款' })
     await conn.query('DELETE FROM payment_records WHERE id = ?', [id])
     await conn.commit()
     return { id: Number(id), deletedBy: operator?.operatorName ?? null }
@@ -936,8 +728,6 @@ async function voidManualRecord(id, operator) {
 module.exports = {
   findAll,
   createManual,
-  listDebitAccountOptions,
-  listCreditAccountOptions,
   recordPayment,
   confirmRecord,
   batchConfirmRecords,

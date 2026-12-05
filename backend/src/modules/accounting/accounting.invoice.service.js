@@ -7,8 +7,6 @@
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const logger = require('../../utils/logger')
-const { lockAccountingCompany } = require('./accounting.period-lock')
-const { beijingTodayYmd } = require('../../utils/backendTime')
 
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100
 const round4 = (n) => Math.round((Number(n) || 0) * 10000) / 10000
@@ -53,7 +51,6 @@ function fmt(row) {
     taxAmount: Number(row.tax_amount),
     amountWithTax: Number(row.amount_with_tax),
     invoiceDate: row.invoice_date,
-    certifiedAt: row.certified_at ? fmtDate(row.certified_at) : null,
     status: row.status,
     statusName: (STATUS_NAME[type] && STATUS_NAME[type][row.status]) || String(row.status),
     sourceType: row.source_type ?? null,
@@ -105,20 +102,6 @@ async function getInvoice(id, companyId = 1) {
       sourceNo: a.source_no || null,
       allocatedAmount: Number(a.allocated_amount),
     })),
-  }
-}
-
-async function assertInvoicePeriodOpen(conn, companyId, ymd, label = '发票操作') {
-  const dateStr = fmtDate(ymd)
-  if (!dateStr) return
-  const period = dateStr.slice(0, 7).replace('-', '')
-  if (!/^\d{6}$/.test(period)) return
-  const [[p]] = await conn.query(
-    'SELECT status FROM acct_periods WHERE company_id = ? AND period = ?',
-    [Number(companyId) || 1, period],
-  )
-  if (p && Number(p.status) === 2) {
-    throw new AppError(`${label}归属期间 ${period} 已结账，请在开放期间操作或先反结账`, 409, 'FINANCE_PERIOD_CLOSED')
   }
 }
 
@@ -389,11 +372,7 @@ async function createInvoice(d, operator, companyId = 1) {
     // 否则会被「超配额」抢先掩盖成另一个原因（见 assertExplicitTypeMatches 注释）。
     assertExplicitTypeMatches(v.type, d.sourceType ?? null)
     if (v.type === 1) {
-      await lockAccountingCompany(conn, cid)
       await assertNoCodeLessInputDuplicate(conn, cid, code, v.no, v.party, taxNo, d.invoiceDate)
-    } else {
-      // 销项开票直接归属开票日期当期销项税（跨月开票不回改原月，只要求开票当期未结账）
-      await assertInvoicePeriodOpen(conn, cid, d.invoiceDate, '销项开票')
     }
     const resolvedAllocs = await resolveAndCheckAllocations(conn, {
       invoiceType: v.type, partyName: v.party, amountWithTax: v.withTax, allocations: d.allocations, excludeId: null,
@@ -467,7 +446,6 @@ async function updateInvoice(id, d, operator, companyId = 1) {
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    if (cur.invoiceType === 1) await lockAccountingCompany(conn, cid)
     // **锁内**读当前行，拿权威的 `status` 与 `revision`，用于判定。
     // 说明（避免夸大）：事务外的 `cur` **仍然**参与「未提供字段」的合并与载荷校验，它**不**承担
     // 并发安全——**真正的安全前提是「客户端回传的 revision 与锁内 revision 相等」**，
@@ -508,9 +486,6 @@ async function updateInvoice(id, d, operator, companyId = 1) {
       ? (String(d.sourceNo || '').trim() || null)
       : cur.sourceNo
     const nextSourceId = sourceNoProvided ? (d.sourceId ?? null) : (d.sourceId ?? cur.sourceId)
-    if (cur.invoiceType === 2) {
-      await assertInvoicePeriodOpen(conn, cid, date, '销项发票编辑')
-    }
     const hasAllocations = Array.isArray(d.allocations)
     const resolvedAllocs = hasAllocations
       ? await resolveAndCheckAllocations(conn, {
@@ -573,12 +548,11 @@ async function updateInvoice(id, d, operator, companyId = 1) {
   }
 }
 
-async function changeStatus(id, action, operator, companyId = 1, { certifiedAt = null } = {}) {
+async function changeStatus(id, action, operator, companyId = 1) {
   const cid = Number(companyId) || 1
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    if (action === 'certify' || action === 'deduct' || action === 'redFlush') await lockAccountingCompany(conn, cid)
     const [[row]] = await conn.query(
       'SELECT * FROM fin_invoices WHERE id = ? AND company_id = ? AND deleted_at IS NULL FOR UPDATE',
       [Number(id), cid],
@@ -594,28 +568,14 @@ async function changeStatus(id, action, operator, companyId = 1, { certifiedAt =
       await assertNoCodeLessInputDuplicate(conn, cid, optionalText(cur.invoiceCode), cur.invoiceNo,
         cur.partyName, optionalText(cur.partyTaxNo), cur.invoiceDate, Number(id))
     }
-    // 认证日期决定进项税转入 222101 抵扣的所属会计期间；校验该期间未结账
-    const effectiveCertDate = action === 'certify'
-      ? (fmtDate(certifiedAt) || beijingTodayYmd())
-      : (cur.certifiedAt || fmtDate(cur.invoiceDate) || beijingTodayYmd())
-    if (action === 'certify' || action === 'deduct') {
-      await assertInvoicePeriodOpen(conn, cid, effectiveCertDate, action === 'certify' ? '进项发票认证' : '进项发票抵扣')
-    } else if (action === 'redFlush') {
-      await assertInvoicePeriodOpen(conn, cid, cur.invoiceType === 2 ? cur.invoiceDate : effectiveCertDate, '发票红冲')
-    }
-    const [r] = action === 'certify'
-      ? await conn.query(
-        'UPDATE fin_invoices SET status=?, certified_at=? WHERE id=? AND status=? AND company_id=? AND deleted_at IS NULL',
-        [to, effectiveCertDate, Number(id), cur.status, cid],
-      )
-      : await conn.query(
-        'UPDATE fin_invoices SET status=? WHERE id=? AND status=? AND company_id=? AND deleted_at IS NULL',
-        [to, Number(id), cur.status, cid],
-      )
+    const [r] = await conn.query(
+      'UPDATE fin_invoices SET status=? WHERE id=? AND status=? AND company_id=? AND deleted_at IS NULL',
+      [to, Number(id), cur.status, cid],
+    )
     if (r.affectedRows !== 1) throw new AppError('状态已变化，请刷新重试', 409)
     await conn.commit()
-    logger.info(`发票 ${cur.invoiceNo} ${action} ${cur.status}→${to}`, { operatorId: operator?.userId, certifiedAt: action === 'certify' ? effectiveCertDate : undefined }, 'accounting')
-    return { status: to, ...(action === 'certify' ? { certifiedAt: effectiveCertDate } : {}) }
+    logger.info(`发票 ${cur.invoiceNo || id} ${action} ${cur.status}→${to}`, { operatorId: operator?.userId }, 'accounting')
+    return { status: to }
   } catch (e) {
     await conn.rollback()
     throw e
@@ -665,7 +625,6 @@ async function getOrderInvoiceTracking({
   const isSale = dir === 'sale'
   const cid = Number(companyId) || 1
   const invoiceType = isSale ? 2 : 1
-  const recordType = isSale ? 2 : 1
   const sourceType = isSale ? 'sale_order' : 'purchase_order'
   const p = Math.max(1, Number(page) || 1)
   const ps = Math.min(200, Math.max(1, Number(pageSize) || 20))

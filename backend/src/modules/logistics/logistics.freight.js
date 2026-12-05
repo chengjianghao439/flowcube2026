@@ -195,13 +195,6 @@ function assertBillPeriod(period) {
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(period)) throw new AppError('账期格式应为 YYYY-MM', 400)
 }
 
-// 未挂单据的运费应付在各账套按 created_at 投影。核实该日期涉及的所有已封存账套。
-async function assertFreightPostingOpen(conn, date) {
-  const period = (date instanceof Date ? beijingTodayYmd(date) : String(date)).slice(0,7).replace('-','')
-  const [[closed]] = await conn.query('SELECT company_id FROM acct_periods WHERE period=? AND status=2 LIMIT 1 FOR SHARE',[period])
-  if (closed) throw new AppError(`账套 ${closed.company_id} 的 ${period} 期间已结账，无法变更该笔运费应付`,409,'FINANCE_PERIOD_CLOSED')
-}
-
 /**
  * 生成/重算某承运商某账期的运费应付。全量重算幂等（按当前所有寄付账单 SUM 覆盖）。
  * @returns 生成的汇总单
@@ -215,8 +208,6 @@ async function generateSettlement({ carrierId, billPeriod }, { createdBy = null 
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    // 先锁住会读取共享应付来源的账套，再锁承运商、成员与应付；期间状态不可在本事务中途改变。
-    await conn.query('SELECT id FROM acct_companies ORDER BY id FOR SHARE')
     const [[carrier]] = await conn.query('SELECT id, name FROM carriers WHERE id = ? AND deleted_at IS NULL FOR UPDATE', [cid])
     if (!carrier) throw new AppError('承运商不存在', 404)
 
@@ -290,7 +281,6 @@ async function generateSettlement({ carrierId, billPeriod }, { createdBy = null 
         const paid = storedCashCents(old.paid_amount,'运费应付已付额')
         if (totalCents < paid) throw new AppError('新汇总金额低于已付运费，请先核对账款',409,'FREIGHT_TOTAL_BELOW_PAID')
         if (storedCashCents(old.total_amount,'原运费应付') !== totalCents) {
-          await assertFreightPostingOpen(conn, old.post_date)
           await conn.query(
             'UPDATE payment_records SET total_amount=?,balance=?,confirm_status=0,status=?,business_date=COALESCE(business_date,?) WHERE id=?',
             [total,cashText(totalCents-paid),paid===totalCents ? 3 : paid>0n ? 2 : 1,bizDate,paymentRecordId])
@@ -300,7 +290,6 @@ async function generateSettlement({ carrierId, billPeriod }, { createdBy = null 
       }
     }
     if (!paymentRecordId && totalCents > 0n) {
-      await assertFreightPostingOpen(conn, bizDate)
       const [ins] = await conn.query(
         `INSERT INTO payment_records
            (type, order_id, order_no, party_name, total_amount, paid_amount, balance, status, confirm_status, settlement_type, due_date, business_date, debit_account_code, created_at)

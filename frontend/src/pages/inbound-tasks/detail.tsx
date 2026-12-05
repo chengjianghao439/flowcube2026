@@ -429,7 +429,6 @@ export default function InboundTaskDetailPage() {
             orderNo: `FRT-${task.taskNo}`,
             partyName: task.freightType === 2 ? '' : (task.supplierName ?? ''),
             totalAmount: String(task.freightAmount),
-            debitAccountCode: '6601',
             remark: `采购收货单 ${task.taskNo}（${task.freightType != null ? INBOUND_FREIGHT_LABEL[task.freightType] ?? '运费' : '运费'}）`,
           }}
         />

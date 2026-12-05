@@ -67,14 +67,7 @@ function fixture({ lines = [1, 2], header = 1, replay = false, status = 1, missi
     '../payments/reconciliation-statements.service': { async refreshSettlement() {} }, '../finance/finance-accounts.service': {},
     '../../utils/pagination': { normalizePagination: ({ page = 1, pageSize = 20 }) => ({ page, pageSize, offset: (page - 1) * pageSize }) },
     '../../utils/warehouseScope': warehouseScope, '../../utils/saleDocumentScope': saleScope,
-    '../accounting/accounting.period-lock': { async lockAccountingCompanyShared(conn, companyId) {
-      assert.equal(conn, db); assert.equal(companyId, 1); events.push('lock-accounting-company')
-    } },
-    '../accounting/finance-period.guard': {
-      APPLICATION_NO_SQL: 'application_no',
-      async assertFinancePeriodOpen() { events.push('period'); if (periodClosed) throw new AppError('期间已结账', 409, 'FINANCE_PERIOD_CLOSED'); return {} },
-      async recordBackfillApplication() { events.push('backfill'); return { id: 91 } },
-    },
+    '../../utils/selfApprove': { async assertNotSelfApproval() {} },
   })
   const creditPolicy = { ...require('../backend/src/modules/credit-overrides/credit-overrides.policy'),async orderBasis(){return 'synthetic-basis'},async loadActor(){return {...actor,warehouseIds:null,permissions:[],allowSelfApprove:false}} }
   const creditActions = load('modules/credit-overrides/credit-overrides.actions.js',{'../../config/db':{pool},'../../utils/AppError':AppError,'../../engine/approvalEngine':{},'../../utils/saleDocumentScope':saleScope,'../../utils/operationRequest':{},'./credit-overrides.policy':creditPolicy})
@@ -98,13 +91,12 @@ test('退款详情按全部保存明细仓：A头+A/B明细对A范围拒绝', as
   await assert.rejects(f.refundSvc.findById(21, [1]), denied)
   noBusinessWrite(f)
 })
-test('退款创建/确认/取消/执行及补录申请拒绝外仓明细，业务和原回执不写', async () => {
-  for (const action of ['create', 'submit', 'cancel', 'execute', 'backfill']) {
-    const f = fixture({ status: action === 'execute' || action === 'backfill' ? 2 : 1 })
+test('退款创建/确认/取消/执行拒绝外仓明细，业务和原回执不写', async () => {
+  for (const action of ['create', 'submit', 'cancel', 'execute']) {
+    const f = fixture({ status: action === 'execute' ? 2 : 1 })
     const call = action === 'create' ? () => f.refundSvc.create({ saleOrderId: 11, amount: 10 }, actor, [1])
       : action === 'cancel' ? () => f.refundSvc.cancel(21, [1])
-        : action === 'backfill' ? () => f.refundSvc.execute(21, actor, [1], 'original-key', { backfill: { mode: 'apply' } })
-          : () => f.refundSvc[action](21, actor, [1], 'original-key')
+        : () => f.refundSvc[action](21, actor, [1], 'original-key')
     await assert.rejects(call(), denied)
     noBusinessWrite(f)
     assert.ok(!f.events.includes('request'), `${action}拒绝不进入原键`)
@@ -121,10 +113,7 @@ test('退款成功原键先核当前全SO范围，终态原键仍可回原结果
   await assert.rejects(revoked.refundSvc.execute(21, actor, [1], 'original-key'), denied)
   assert.ok(!revoked.events.includes('request')); noBusinessWrite(revoked)
 })
-test('退款原期间闸门/金额上限保留，scope授权不能放开财务闸门', async () => {
-  const period = fixture({ lines: [1], status: 2, periodClosed: true })
-  await assert.rejects(period.refundSvc.execute(21, actor, [1], 'new-key'), e => e.code === 'FINANCE_PERIOD_CLOSED')
-  noBusinessWrite(period)
+test('退款金额上限保留，scope授权不能放开财务闸门', async () => {
   const amount = fixture({ lines: [1], paid: 5 })
   await assert.rejects(amount.refundSvc.create({ saleOrderId: 11, amount: 10, accountId: 1 }, actor, [1]), e => e.code === 'REFUND_EXCEED_PAID')
   noBusinessWrite(amount)

@@ -147,7 +147,7 @@ export default function HrPayrollPage() {
   const accruePayroll = useMutation({
     mutationFn: (id: number) => accrueHrPayrollApi(id),
     onSuccess: () => {
-      toast.success('已完成月末工资计提并生成计提凭证')
+      toast.success('已完成月末工资计提确认')
       void qc.invalidateQueries({ queryKey: ['hr-payroll-detail', selectedPayrollId] })
       void qc.invalidateQueries({ queryKey: ['hr-payrolls'] })
     },
@@ -510,7 +510,7 @@ export default function HrPayrollPage() {
       >
         <div className="space-y-3">
           <p className="text-sm text-muted-foreground">
-            确认发放 {detail ? `${detail.period}（${detail.payrollNo}），共 ${detail.lines.length} 名员工，实发合计 ${money(detail.totalNet)}` : '当前工资单'}？发放后将扣减所选资金账户余额并生成发放凭证，不可撤销。
+            确认发放 {detail ? `${detail.period}（${detail.payrollNo}），共 ${detail.lines.length} 名员工，实发合计 ${money(detail.totalNet)}` : '当前工资单'}？发放后将扣减所选资金账户余额并写入资金流水，不可撤销。
           </p>
           <div className="space-y-1.5">
             <Label htmlFor="hr-payroll-pay-acct">发薪资金账户 *</Label>

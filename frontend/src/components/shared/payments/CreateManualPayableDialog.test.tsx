@@ -9,10 +9,6 @@ import { useAuthStore } from '@/store/authStore'
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 
 const fixture = vi.hoisted(() => ({
-  options: [
-    { code: '6602', name: '管理费用', category: 6 },
-    { code: '6601', name: '销售费用', category: 6 },
-  ],
   calls: [] as Array<{ payload: Record<string, unknown>; requestKey: string }>,
   /** 字符串＝普通业务错误；Error 实例可带 code（用于模拟超时/断网这类「结果未确认」） */
   failWith: null as string | Error | null,
@@ -70,7 +66,6 @@ function newClient() {
 }
 
 vi.mock('@/api/payments', () => ({
-  getDebitAccountOptionsApi: async () => fixture.options,
   createPaymentApi: async (payload: Record<string, unknown>, requestKey: string) => {
     fixture.calls.push({ payload, requestKey })
     if (fixture.failWith) throw fixture.failWith instanceof Error ? fixture.failWith : new Error(fixture.failWith)
@@ -111,13 +106,12 @@ const button = (host: HTMLElement, text: string) =>
   Array.from(host.querySelectorAll('button')).find(b => b.textContent?.includes(text))!
 const field = (host: HTMLElement, placeholder: string) =>
   host.querySelector<HTMLInputElement>(`input[placeholder="${placeholder}"]`)!
-/** 第一个 select 是结算方式，第二个是借方科目 */
+/** 第一个 select 是结算方式 */
 const selects = (host: HTMLElement) => host.querySelectorAll<HTMLSelectElement>('select')
 
-async function fillValid(host: HTMLElement, account = '6602') {
+async function fillValid(host: HTMLElement) {
   await setField(field(host, '输入供应商名称'), 'Smoke供应商')
   await setField(field(host, '本次应付金额'), '120.5')
-  await setField(selects(host)[1], account)
 }
 
 afterEach(() => {
@@ -212,16 +206,6 @@ it('★ 回执确认成功只报服务端事实：不得回显「当前表单」
   await act(async () => root.unmount())
 })
 
-it('未选借方科目时拦住提交：不发请求并就地说明缺什么', async () => {
-  const { host, root } = await mount()
-  await setField(field(host, '输入供应商名称'), 'Smoke供应商')
-  await setField(field(host, '本次应付金额'), '120.5')
-  await act(async () => button(host, '创建').click())
-  expect(fixture.calls).toHaveLength(0)
-  expect(host.textContent).toContain('请选择借方科目')
-  await act(async () => root.unmount())
-})
-
 it('金额为空/为零时拦住提交', async () => {
   const { host, root } = await mount()
   await fillValid(host)
@@ -232,16 +216,14 @@ it('金额为空/为零时拦住提交', async () => {
   await act(async () => root.unmount())
 })
 
-it('合法录入带上所选科目与结算方式，选中后显示科目名称', async () => {
+it('合法录入带上结算方式与供应商信息', async () => {
   const { host, root } = await mount()
-  await fillValid(host, '6601')
-  // 下拉里是 code+name，选中后要把「将生成的分录」写清楚，财务才能核对
-  expect(host.textContent).toContain('将生成分录：借 6601 销售费用 / 贷 2202 应付账款')
+  await fillValid(host)
   await act(async () => button(host, '创建').click())
   const call = fixture.calls.at(-1)!
   expect(call.payload).toMatchObject({
     type: 1, partyName: 'Smoke供应商', totalAmount: 120.5,
-    settlementType: 1, debitAccountCode: '6601',
+    settlementType: 1,
   })
   expect(fixture.toasts.at(-1)).toContain('已创建')
   expect(closeCount).toBe(1)

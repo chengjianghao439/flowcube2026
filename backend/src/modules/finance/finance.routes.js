@@ -63,7 +63,7 @@ router.post('/other-transactions', requirePermission(PERMISSIONS.FINANCE_ACCOUNT
   accountId: z.number().int().positive('请选择资金账户'),
   direction: z.number().int().min(1).max(2),
   amount: z.number().positive('金额必须大于 0'),
-  counterpartAccountCode: z.string().min(1, '请选择对方科目').max(20),
+  counterpartAccountCode: z.string().max(60).optional().or(z.literal('')),
   happenedAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, '日期格式须为 YYYY-MM-DD').optional(),
   remark: z.string().max(300).optional().or(z.literal('')),
 })), ctrl.otherTxnCreate)
@@ -81,13 +81,11 @@ const itemRule = z.array(z.object({
 router.get('/expense-categories', requirePermission(PERMISSIONS.FINANCE_EXPENSE_VIEW), ctrl.categoryList)
 router.post('/expense-categories', requirePermission(PERMISSIONS.FINANCE_EXPENSE_CATEGORY_MANAGE), validateBody(z.object({
   name: z.string().min(1, '类别名称不能为空').max(50),
-  accountCode: z.string().max(20).optional().nullable().or(z.literal('')),
   sortOrder: z.number().int().optional(),
   remark: z.string().max(200).optional().or(z.literal('')),
 })), ctrl.categoryCreate)
 router.put('/expense-categories/:id', requirePermission(PERMISSIONS.FINANCE_EXPENSE_CATEGORY_MANAGE), vParams(idParam), validateBody(z.object({
   name: z.string().min(1, '类别名称不能为空').max(50),
-  accountCode: z.string().max(20).optional().nullable().or(z.literal('')),
   isActive: z.boolean(),
   sortOrder: z.number().int().optional(),
   remark: z.string().max(200).optional().or(z.literal('')),
@@ -115,21 +113,10 @@ router.post('/expense-claims/:id/approve',  requirePermission(PERMISSIONS.FINANC
 router.post('/expense-claims/:id/reject',   requirePermission(PERMISSIONS.FINANCE_EXPENSE_APPROVE), vParams(idParam), validateBody(z.object({
   reason: z.string().min(1, '请填写驳回原因').max(300),
 })), ctrl.expenseReject)
-// 跨期补录（2026-09-26 一致性审查 · 任务 7 收口）：报销付款是三条资金入口里原先唯一没有
-// 期间闸门的，补上闸门后同样需要「先审批、后动账」的申请入口。
-// 必须在 schema 里声明 backfill 两个字段——validateBody 用 schema.parse 的结果**整体替换**
-// req.body，未声明的字段会被 zod 剥掉，controller 读到的 backfillRequest 恒为 undefined，
-// 申请入口形同虚设。权限不在这里卡：路由级 requirePermission 会让没补录权限的出纳连正常
-// 付款都做不了，只有显式传 backfillRequest=true 时才在 service 侧条件校验。
-const backfillFields = {
-  backfillRequest: z.boolean().optional(),
-  backfillReason: z.string().max(300).optional(),
-}
 router.post('/expense-claims/:id/pay',      requirePermission(PERMISSIONS.FINANCE_EXPENSE_PAY), vParams(idParam), validateBody(z.object({
   accountId: z.number().int().positive('请选择付款账户'),
   happenedAt: z.string().optional(),
   remark: z.string().max(300).optional().or(z.literal('')),
-  ...backfillFields,
 })), ctrl.expensePay)
 
 module.exports = router

@@ -86,23 +86,6 @@ async function main() {
   binsSvc.findAllWarehouses = async options => { bounded = options.exportLimit === 10001; return original(options) }
   try { await exports.getSortingBinsExportPayload() } finally { binsSvc.findAllWarehouses = original }
   log.assert('分拣格导出请求有界读取', bounded)
-  // 真实 HTTP 二进制导出：头部账套必须优先于伪造的 query companyId。
-  const company = await require('../backend/src/modules/accounting/companies.service').createCompany({ code: `FX${suffix}`, name: '导出第二账套' })
-  const marker = `第二账套资产${suffix}`
-  await q("INSERT INTO fixed_assets(company_id,asset_no,asset_name,acquire_date,original_cost,useful_months,status) VALUES(?,?,?,'2026-09-01',100,12,2)", [company.id, `FA${suffix}`, marker])
-  await require('../backend/src/modules/accounting/accounting.tax.service').upsertAdjustment({ companyId: company.id, period: '202609', taxType: 1, adjustItem: marker, amount: 23 }, user.id)
-  const period = require('../backend/src/utils/backendTime').beijingTodayYmd().slice(0,7).replace('-', '')
-  await q('INSERT INTO acct_periods(company_id,period,status,closed_by_name) VALUES(?,?,2,?)', [company.id, period, marker])
-  const ExcelJS = require('../backend/node_modules/exceljs')
-  for (const route of ['fixed-assets', 'accounting-periods', 'tax-adjustments']) {
-    const response = await ctx.http.get(`/api/export/${route}?companyId=1`, { token: admin.token, headers: { 'X-Company-Id': String(company.id) }, expectBinary: true })
-    assert.equal(response.status, 200, response.data.toString())
-    const workbook = new ExcelJS.Workbook()
-    await workbook.xlsx.load(response.data)
-    const values = JSON.stringify(workbook.worksheets[0].getSheetValues())
-    log.assert(`${route} HTTP Excel 使用请求头账套`, values.includes(marker))
-    if (route === 'fixed-assets') log.assert('资产 Excel 日期与已提足状态正确', values.includes('2026-09-01') && values.includes('已提足'))
-  }
   for (const [table, rowId, field] of [['product_items', ctx.product.id, 'is_active'], ['inventory_warehouses', wh.insertId, 'is_active'], ['warehouse_locations', ctx.location.id, 'status']]) {
     const [[row]] = await q(`SELECT ${field} AS v FROM ${table} WHERE id=?`, [rowId])
     try {

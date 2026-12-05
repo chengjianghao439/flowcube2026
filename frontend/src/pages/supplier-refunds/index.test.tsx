@@ -126,8 +126,8 @@ import { captureRefundOwner, saveRefundRecord } from '@/lib/supplierRefundRecove
 import { KeepAliveOutlet } from '@/components/layout/KeepAliveOutlet';
 import { useNavigate, type NavigateFunction } from 'react-router-dom';
 import { disposeWorkspaceHistoryGuard } from '@/router/workspaceHistoryGuard';
-test('实际详情旧正voucherId加新error仍待核对，零分只合法proof文案', async () => { status = 3; oldVoucher = 55; voucherError = '新投影未核对'; const m = await mount('/supplier-refunds?detailId=61'); try {
-    expect(document.body.textContent).toContain('回款已登记，凭证待核对');
+test('实际详情已收退款展示资金流水证明且不展示已退场凭证状态', async () => { status = 3; oldVoucher = 55; voucherError = '新投影未核对'; const m = await mount('/supplier-refunds?detailId=61'); try {
+    expect(document.body.textContent).toContain('实际回款事实已保存');
     expect(document.body.textContent).not.toContain('凭证已生成');
 }
 finally {

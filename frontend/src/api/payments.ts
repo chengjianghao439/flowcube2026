@@ -2,7 +2,7 @@ import { payloadClient as client } from './client'
 import { withRequestKeyHeaders } from '@/lib/requestKey'
 import type { Pagination } from '@/types'
 
-export interface PaymentRecord { readonly orderId?:number|null; id:number; type:1|2; typeName:string; orderNo:string; partyName:string; totalAmount:number; paidAmount:number; balance:number; excessPaidAmount?:number; status:1|2|3; statusName:string; confirmStatus?:0|1; confirmedByName?:string|null; confirmedAt?:string|null; dueDate?:string; businessDate?:string|null; debitAccountCode?:string|null; creditAccountCode?:string|null; remark?:string; createdAt:string }
+export interface PaymentRecord { readonly orderId?:number|null; id:number; type:1|2; typeName:string; orderNo:string; partyName:string; totalAmount:number; paidAmount:number; balance:number; excessPaidAmount?:number; status:1|2|3; statusName:string; confirmStatus?:0|1; confirmedByName?:string|null; confirmedAt?:string|null; dueDate?:string; businessDate?:string|null; remark?:string; createdAt:string }
 export interface PaymentEntry { id:number; amount:number; paymentDate:string; method?:string; remark?:string; operatorName:string; createdAt:string }
 interface PaymentSummary { totalAmount:number; paidAmount:number; balance:number }
 interface SettlementDetail {
@@ -12,20 +12,7 @@ interface SettlementDetail {
 }
 export const getPaymentsApi  = (p:object) => client.get<{list:PaymentRecord[];pagination:Pagination;summary:PaymentSummary}>('/payments', {params:p})
 
-// ── 手工应付（无单据应付）────────────────────────────────────────────────────
-// 手工建账款（POST /api/payments）在 2026-07-27 曾因无任何页面调用而删掉封装；2026-09-26
-// 一致性审查任务 3b 补回「新建应付账款」入口时一并恢复。手工**应付**必须逐笔指定借方科目，
-// 否则这笔负债永远入不了账、只能挂在勾稽的「未分类」里（见后端 createManual）。
-interface DebitAccountOption { code:string; name:string; category:number }
-
-/** 手工应付可选的借方科目：默认账套下启用、可记账的明细科目 */
-export const getDebitAccountOptionsApi = () =>
-  client.get<DebitAccountOption[]>('/payments/debit-account-options')
-
-/** 手工应收可选的贷方科目：默认账套下启用、可记账的明细科目（排除 1122） */
-export const getCreditAccountOptionsApi = () =>
-  client.get<DebitAccountOption[]>('/payments/credit-account-options')
-
+// ── 手工应付/应收（无单据账款）──────────────────────────────────────────────
 interface CreatePaymentParams {
   type: 1 | 2
   orderNo: string
@@ -38,10 +25,6 @@ interface CreatePaymentParams {
   dueDate?: string
   businessDate?: string
   remark?: string
-  /** 仅 type=1 有效：手工应付必填 */
-  debitAccountCode?: string
-  /** 仅 type=2 有效：手工应收必填 */
-  creditAccountCode?: string
 }
 
 /**
@@ -135,36 +118,30 @@ export const getReceiptsApi = (p: object) =>
 export const getReceiptDetailApi = (id: number) =>
   client.get<PaymentReceipt & { settlements: ReceiptSettlement[] }>(`/payments/receipts/${id}`)
 
-/**
- * 新建汇款单并同时核销；allocations 为空表示先挂账，之后再核销。
- * backfillReason 有值＝这次不是记账，而是把原请求提交成一张跨期补录申请（业务日期落在已结账期间时），
- * 必须复用**同一个 requestKey**，否则同一笔汇款会被申请两遍。返回体是申请单时含 applicationNo。
- */
+/** 新建汇款单并同时核销；allocations 为空表示先挂账，之后再核销。 */
 export const createReceiptApi = (d: {
   type: 1 | 2; partyId?: number; partyName: string; amount: number; paymentDate: string
   method?: string; accountId: number; remark?: string; allocations: ReceiptAllocation[]
-}, requestKey: string, backfillReason?: string, config?: { skipGlobalError?: boolean }) =>
-  client.post<{ id:number; receiptNo:string; settledAmount:number; balance:number; applicationNo?:string }>(
+}, requestKey: string, config?: { skipGlobalError?: boolean }) =>
+  client.post<{ id:number; receiptNo:string; settledAmount:number; balance:number }>(
     '/payments/receipts',
-    backfillReason ? { ...d, backfillRequest: true, backfillReason } : d,
+    d,
     { ...config, headers: withRequestKeyHeaders(requestKey) },
   )
 
-/** 用某张汇款单的剩余余额继续核销（backfillReason 见 createReceiptApi；settleDate 可用于跨月核销预付款） */
+/** 用某张汇款单的剩余余额继续核销（settleDate 可用于跨月核销预付款） */
 export const settleReceiptApi = (
   id: number,
   allocations: ReceiptAllocation[],
   requestKey: string,
-  backfillReason?: string,
   config?: { skipGlobalError?: boolean },
   settleDate?: string,
 ) =>
-  client.post<{ id:number; receiptNo:string; settledAmount:number; balance:number; applicationNo?:string }>(
+  client.post<{ id:number; receiptNo:string; settledAmount:number; balance:number }>(
     `/payments/receipts/${id}/settle`,
     {
       allocations,
       ...(settleDate ? { settleDate } : {}),
-      ...(backfillReason ? { backfillRequest: true, backfillReason } : {}),
     },
     { ...config, headers: withRequestKeyHeaders(requestKey) },
   )

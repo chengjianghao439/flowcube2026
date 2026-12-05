@@ -182,8 +182,6 @@ async function findById(id,userId) {
   })
 }
 async function receive(id,body,options){
-  return require('./supplier-refunds.backfill').receiveRequest(id,body,options,()=>require('./supplier-refunds.receive').receive(id,body,options,getOwnOperation))
+  return require('./supplier-refunds.receive').receive(id,body,options,getOwnOperation)
 }
-async function lookupBackfillApplication(uuid,query,userId){return require('./supplier-refunds.backfill').lookupOwn(uuid,query,userId)}
-async function regenerateVoucher(id,userId){return require('./supplier-refunds.accounting').regenerate(id,userId)}
-module.exports={create,confirm,cancel,receive,lookupBackfillApplication,regenerateVoucher,getSource,getOwnOperation,findAll,findById}
+module.exports={create,confirm,cancel,receive,getSource,getOwnOperation,findAll,findById}

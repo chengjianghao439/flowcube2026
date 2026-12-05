@@ -4,7 +4,6 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, expect, test, vi } from 'vitest'
 import { getByRole } from '@testing-library/dom'
 import RefundQueryDialog from '@/pages/refunds/RefundQueryDialog'
-import VoucherQueryDialog from '@/pages/accounting/vouchers/VoucherQueryDialog'
 import { PaymentQueryDialog } from './PaymentQueryDialog'
 import { EMPTY_PAYMENT_QUERY } from './paymentQuery'
 import { QueryDialog } from './QueryDialog'
@@ -20,10 +19,9 @@ function draw(view: React.ReactNode) {
   act(() => root.render(view)); return root
 }
 
-test.each(['refund', 'voucher'] as const)('%s查询与其他查询一致：打开直达文本条件，不自动应用', kind => {
+test('refund查询与其他查询一致：打开直达文本条件，不自动应用', () => {
   const apply = vi.fn(), close = vi.fn()
-  if (kind === 'refund') draw(<RefundQueryDialog open initial={{ keyword:'', status:'', startDate:'2026-10-18', endDate:'2026-10-24' }} onClose={close} onApply={apply} />)
-  else draw(<VoucherQueryDialog open initial={{ keyword:'', status:'', sourceType:'', period:'202610' }} onClose={close} onApply={apply} />)
+  draw(<RefundQueryDialog open initial={{ keyword:'', status:'', startDate:'2026-10-18', endDate:'2026-10-24' }} onClose={close} onApply={apply} />)
   const input = document.querySelector<HTMLInputElement>('[role="dialog"] input')!
   expect(document.activeElement).toBe(input)
   expect(apply).not.toHaveBeenCalled()

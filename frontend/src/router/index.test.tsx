@@ -66,7 +66,7 @@ async function navigate(to: string | number) {
   })
 }
 
-test.each(['/dashboard', '/sale/31', '/accounting/vouchers'])('ERP wildcard matches %s', async path => {
+test.each(['/dashboard', '/sale/31', '/accounting/invoices'])('ERP wildcard matches %s', async path => {
   await renderAt(path)
   expect(host.querySelector('[data-client="erp"]')?.textContent).toBe(path)
   expect(host.querySelector('[data-client="pda"]')).toBeNull()

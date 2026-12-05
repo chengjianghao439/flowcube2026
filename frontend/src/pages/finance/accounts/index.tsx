@@ -45,17 +45,18 @@ const TYPE_OPTIONS = [
 
 const EMPTY_FORM = {
   name: '', type: '1', accountNo: '', bankName: '', holder: '',
-  openingBalance: '0', sortOrder: '0', companyId: '1', remark: '', isActive: true, requireInvoice: false,
+  openingBalance: '0', sortOrder: '0', remark: '', isActive: true, requireInvoice: false,
 }
 
-const OTHER_ACCOUNT_PRESETS = [
-  { code: '6603', label: '6603 财务费用（银行手续费/利息）' },
-  { code: '222103', label: '222103 未交增值税（缴税）' },
-  { code: '221102', label: '221102 应付社保（缴纳社保）' },
-  { code: '224101', label: '224101 代扣公积金/社保' },
-  { code: '1221', label: '1221 其他应收款（押金/备用金）' },
-  { code: '6301', label: '6301 营业外收入' },
-  { code: '6711', label: '6711 营业外支出' },
+const OTHER_CATEGORY_PRESETS = [
+  { code: '银行手续费', label: '银行手续费' },
+  { code: '银行利息', label: '银行利息收入' },
+  { code: '税费缴纳', label: '税费缴纳' },
+  { code: '社保公积金', label: '社保/公积金缴纳' },
+  { code: '押金备用金', label: '押金/备用金收付' },
+  { code: '营业外收入', label: '营业外收入' },
+  { code: '营业外支出', label: '营业外支出' },
+  { code: '其他收支', label: '其他收支' },
 ] as const
 
 interface AcctQuery { keyword: string; type: string; isActive: string }
@@ -147,7 +148,7 @@ export default function FinanceAccountsPage() {
   const [transferOpen, setTransferOpen] = useState(false)
   const [transferForm, setTransferForm] = useState({ fromAccountId: '', toAccountId: '', amount: '', happenedAt: todayYmd(), remark: '' })
   const [otherOpen, setOtherOpen] = useState(false)
-  const [otherForm, setOtherForm] = useState({ accountId: '', direction: '2' as '1' | '2', amount: '', counterpartAccountCode: '6603', happenedAt: todayYmd(), partyName: '', remark: '' })
+  const [otherForm, setOtherForm] = useState({ accountId: '', direction: '2' as '1' | '2', amount: '', counterpartAccountCode: '银行手续费', happenedAt: todayYmd(), partyName: '', remark: '' })
   const [checkingConsistency, setCheckingConsistency] = useState(false)
   useEffect(() => {
     if (!canDelete) setDeleteTarget(null)
@@ -194,7 +195,6 @@ export default function FinanceAccountsPage() {
         openingBalance: Number(form.openingBalance) || 0,
         requireInvoice: form.requireInvoice,
         sortOrder: Number(form.sortOrder) || 0,
-        companyId: Number(form.companyId) || 1,
         remark: form.remark || undefined,
       }
       return editing
@@ -255,7 +255,7 @@ export default function FinanceAccountsPage() {
     onSuccess: (res) => {
       invalidate()
       setOtherOpen(false)
-      setOtherForm({ accountId: '', direction: '2', amount: '', counterpartAccountCode: '6603', happenedAt: todayYmd(), partyName: '', remark: '' })
+      setOtherForm({ accountId: '', direction: '2', amount: '', counterpartAccountCode: '银行手续费', happenedAt: todayYmd(), partyName: '', remark: '' })
       toast.success(`其他资金收支已登记（${res.bizNo}）`)
     },
     onError: (e: Error) => toast.error(e.message || '登记失败'),
@@ -300,7 +300,7 @@ export default function FinanceAccountsPage() {
     setForm({
       name: a.name, type: String(a.type), accountNo: a.accountNo ?? '', bankName: a.bankName ?? '',
       holder: a.holder ?? '', openingBalance: String(a.openingBalance), sortOrder: String(a.sortOrder),
-      companyId: String(a.companyId ?? 1), remark: a.remark ?? '', isActive: a.isActive, requireInvoice: !!a.requireInvoice,
+      remark: a.remark ?? '', isActive: a.isActive, requireInvoice: !!a.requireInvoice,
     })
     setFormOpen(true)
   }
@@ -311,10 +311,6 @@ export default function FinanceAccountsPage() {
     { key: 'requireInvoice', title: '开票标记', width: 100, render: (_, row) => {
       const r = row as FinanceAccount
       return r.requireInvoice ? <SoftStatusLabel label="开票账户" tone="active" /> : <span className="text-xs text-muted-foreground">—</span>
-    } },
-    { key: 'companyId', title: '归属账套', width: 96, render: (_, row) => {
-      const cid = (row as FinanceAccount).companyId ?? 1
-      return <span className="text-xs text-muted-foreground">{cid === 1 ? '主账套' : `账套 #${cid}`}</span>
     } },
     { key: 'accountNo', title: '账号', width: 180, render: (v, row) => {
       const r = row as FinanceAccount
@@ -430,12 +426,6 @@ export default function FinanceAccountsPage() {
               <Input id={`${fieldId}-opening`} type="number" step="0.01" value={form.openingBalance}
                 onChange={(e: React.ChangeEvent<HTMLInputElement>) => setForm(f => ({ ...f, openingBalance: e.target.value }))} />
               {editing && <p className="text-helper">已有流水后不可再改，需调整请用「余额调整」</p>}
-            </div>
-            <div className="space-y-1">
-              <Label htmlFor={`${fieldId}-company`}>归属账套 ID</Label>
-              <Input id={`${fieldId}-company`} type="number" min="1" step="1" value={form.companyId}
-                onChange={(e: React.ChangeEvent<HTMLInputElement>) => setForm(f => ({ ...f, companyId: e.target.value }))} />
-              <p className="text-helper">主账套为 1；子账套账户请填对应账套编号</p>
             </div>
             <div className="space-y-1 col-span-full">
               <Label htmlFor={`${fieldId}-remark`}>备注</Label>
@@ -583,7 +573,7 @@ export default function FinanceAccountsPage() {
       {/* 账户内部互转 */}
       <Dialog open={transferOpen} onOpenChange={v => { if (!v && !transferMut.isPending) setTransferOpen(false) }}>
         <DialogContent className="fc-form-dialog sm:max-w-lg">
-          <DialogHeader description="同账套内资金调拨（如银行提现/微信提现到对公户），自动生成成对互转流水与会计凭证。">
+          <DialogHeader description="账户间资金调拨（如银行提现/微信提现到对公户），自动生成成对互转流水。">
             <DialogTitle>账户内部互转</DialogTitle>
           </DialogHeader>
           <div className="fc-form-dialog-body space-y-3 py-2">
@@ -619,7 +609,7 @@ export default function FinanceAccountsPage() {
       {/* 其他收支登记（手续费/利息/缴税/社保/押金） */}
       <Dialog open={otherOpen} onOpenChange={v => { if (!v && !otherMut.isPending) setOtherOpen(false) }}>
         <DialogContent className="fc-form-dialog sm:max-w-lg">
-          <DialogHeader description="登记银行手续费、利息收入、缴纳税费、社保公积金缴纳或押金收付，凭证引擎自动生成对应总账凭证。">
+          <DialogHeader description="登记银行手续费、利息收入、缴纳税费、社保公积金缴纳或押金收付，直接写入资金账户流水。">
             <DialogTitle>其他资金收支登记</DialogTitle>
           </DialogHeader>
           <div className="fc-form-dialog-body space-y-3 py-2">
@@ -640,10 +630,10 @@ export default function FinanceAccountsPage() {
               </div>
             </div>
             <div className="space-y-1">
-              <Label>对方会计科目 *</Label>
+              <Label>收支分类</Label>
               <Select value={otherForm.counterpartAccountCode} onValueChange={v => setOtherForm(f => ({ ...f, counterpartAccountCode: v }))}>
                 <SelectTrigger className="h-9"><SelectValue /></SelectTrigger>
-                <SelectContent>{OTHER_ACCOUNT_PRESETS.map(p => <SelectItem key={p.code} value={p.code}>{p.label}</SelectItem>)}</SelectContent>
+                <SelectContent>{OTHER_CATEGORY_PRESETS.map(p => <SelectItem key={p.code} value={p.code}>{p.label}</SelectItem>)}</SelectContent>
               </Select>
             </div>
             <div className="grid grid-cols-2 gap-3">

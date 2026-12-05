@@ -28,8 +28,8 @@ function service(skipLedgerCheck = false) {
     './payment-events.service': { PAYMENT_EVENT: { PAYMENT_RECORDED: 'payment_recorded' }, record: async () => {} },
     './reconciliation-statements.service': { ST: { DRAFT: 1 }, refreshSettlement: async () => {} },
     '../finance/finance-accounts.service': {},
+    '../../utils/backendTime': { beijingTodayYmd: () => '2026-10-13' },
     '../../utils/pagination': { normalizePagination: never },
-    '../accounting/finance-period.guard': { assertFinancePeriodOpen: never, tryRecordBackfillApplication: never },
   }
   const context = { module: { exports: {} }, require: name => {
     assert.ok(Object.hasOwn(dependencies, name), `unknown require ${name}`)

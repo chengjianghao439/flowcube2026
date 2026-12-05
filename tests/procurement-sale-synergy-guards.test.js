@@ -130,30 +130,7 @@ test('4. 利润分析与 KPI 扣除有效销项税、不二次折让退货、不
   assert.match(kpiProfitSrc, /commercial_model[\s\S]*ordinary-net-v1[\s\S]*kit-v1/)
 })
 
-test('5. 会计总账：报废凭证 INVENTORY_DISPOSAL、结账完整性、采退 222101 进项转出与 1405 对账', () => {
-  const srcConst = stripWholeLineComments(read('backend/src/constants/voucherSource.js'))
-  assert.match(srcConst, /INVENTORY_DISPOSAL:\s*'inventory_disposal'/)
-
-  const veSrc = stripWholeLineComments(read('backend/src/modules/accounting/voucher-engine.js'))
-  assert.match(veSrc, /async function buildInventoryDisposal\(/)
-  assert.match(veSrc, /unit_cost_snapshot/)
-  assert.match(veSrc, /po\.tax_included/)
-  assert.match(veSrc, /po\.tax_rate/)
-  // buildPurchaseReturn 同样支持 222101 进项税额转出
-  const prBuildIdx = veSrc.indexOf('async function buildPurchaseReturn(')
-  assert.ok(prBuildIdx > 0)
-  const prBuildBody = veSrc.slice(prBuildIdx, prBuildIdx + 3600)
-  assert.match(prBuildBody, /222101/)
-
-  const periodSrc = stripWholeLineComments(read('backend/src/modules/accounting/accounting.period.service.js'))
-  assert.match(periodSrc, /assertInventoryDisposalPeriodCurrent/)
-
-  const voucherSvcSrc = stripWholeLineComments(read('backend/src/modules/accounting/accounting.voucher.service.js'))
-  assert.match(voucherSvcSrc, /inventoryReconciliation/)
-  assert.match(voucherSvcSrc, /'1405'/)
-})
-
-test('6. 共享供需投影、需求溯源、处置日志 180 天清理豁免与履约补刷', () => {
+test('5. 共享供需投影、需求溯源、处置日志 180 天清理豁免与履约补刷', () => {
   const projSrc = stripWholeLineComments(read('backend/src/utils/supplyDemandProjection.js'))
   assert.match(projSrc, /transfer_orders[\s\S]*status = 3/)
   assert.match(projSrc, /source_ref_type = 'sale_return'[\s\S]*status = 4/)
@@ -199,10 +176,6 @@ test('7. 商品 360° 供需总览与入库等待销售单强制校验仓库范�
   const poLockSrc = stripWholeLineComments(read('backend/src/modules/returns/returns.purchase-lock.js'))
   assert.match(poLockSrc, /tax_included,\s*tax_rate/)
 
-  const crossPeriodSrc = stripWholeLineComments(read('backend/src/modules/accounting/voucher-purchase-periods.js'))
-  assert.match(crossPeriodSrc, /po\.tax_included,\s*po\.tax_rate/)
-  assert.match(crossPeriodSrc, /baseTaxOverrides/)
-
   const invProcSrc = stripWholeLineComments(read('backend/src/modules/inventory/inventory.procurement.js'))
   assert.match(invProcSrc, /COALESCE\(demand\.firm_sale_demand,\s*0\)\s+AS\s+firm_sale_demand/)
 
@@ -222,9 +195,6 @@ test('7. 商品 360° 供需总览与入库等待销售单强制校验仓库范�
   const procSvcSrc = stripWholeLineComments(read('backend/src/modules/procurement/procurement.service.js'))
   assert.match(poSvcSrc, /if \(canSale\)/, 'purchase.service.findById 的 demandSales 必须校验 SALE_ORDER_VIEW')
   assert.match(procSvcSrc, /if \(canSale && itemIds\.length\)/, 'procurement.service.getPlan 的 demandSales 必须校验 SALE_ORDER_VIEW')
-
-  const voucherSvc2 = stripWholeLineComments(read('backend/src/modules/accounting/accounting.voucher.service.js'))
-  assert.match(voucherSvc2, /c\.status = 4 AND c\.transfer_order_id IS NOT NULL/, '1405 存货对账须纳入调拨在途容器')
 })
 
 test('8. 迁移 318 幂等存在且涵盖含税字段、成本快照、需求溯源与默认加工天数', () => {

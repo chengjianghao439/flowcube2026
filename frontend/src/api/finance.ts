@@ -67,7 +67,7 @@ export const checkAccountsConsistencyApi = () =>
 export const createFundTransferApi = (d: { fromAccountId: number; toAccountId: number; amount: number; happenedAt?: string; remark?: string }, requestKey: string) =>
   client.post<{ transferNo: string; amount: number }>('/finance/transfers', d, { headers: withRequestKeyHeaders(requestKey) })
 
-export const createOtherFundTransactionApi = (d: { accountId: number; direction: 1 | 2; amount: number; counterpartAccountCode: string; happenedAt?: string; partyName?: string; remark?: string }, requestKey: string) =>
+export const createOtherFundTransactionApi = (d: { accountId: number; direction: 1 | 2; amount: number; counterpartAccountCode?: string; happenedAt?: string; partyName?: string; remark?: string }, requestKey: string) =>
   client.post<{ bizNo: string; amount: number }>('/finance/other-transactions', d, { headers: withRequestKeyHeaders(requestKey) })
 
 /** 账户流水。不传 accountId = 查全部账户（资金流水页的默认形态） */
@@ -81,7 +81,6 @@ export interface ExpenseCategory {
   id: number
   code: string
   name: string
-  accountCode?: string | null
   isActive: boolean
   sortOrder: number
   remark?: string | null
@@ -123,9 +122,9 @@ export interface ExpenseClaim {
 
 export const getExpenseCategoriesApi = (activeOnly = false) =>
   client.get<ExpenseCategory[]>('/finance/expense-categories', { params: activeOnly ? { activeOnly: '1' } : {} })
-export const createExpenseCategoryApi = (d: { name: string; accountCode?: string | null; sortOrder?: number; remark?: string }) =>
+export const createExpenseCategoryApi = (d: { name: string; sortOrder?: number; remark?: string }) =>
   client.post<{ id:number; code:string }>('/finance/expense-categories', d)
-export const updateExpenseCategoryApi = (id: number, d: { name: string; accountCode?: string | null; isActive: boolean; sortOrder?: number; remark?: string }) =>
+export const updateExpenseCategoryApi = (id: number, d: { name: string; isActive: boolean; sortOrder?: number; remark?: string }) =>
   client.put<unknown>(`/finance/expense-categories/${id}`, d)
 export const deleteExpenseCategoryApi = (id: number) =>
   client.delete<unknown>(`/finance/expense-categories/${id}`)
@@ -152,22 +151,16 @@ export const rejectExpenseClaimApi   = (id: number, reason: string) =>
 /**
  * 报销付款。带 requestKey 幂等（后端 beginResourceOperationRequest，action=expense.pay.<id>）：
  * 连点/断网重试不会重复出账；缺请求键时后端放行老客户端。
- *
- * backfillReason 有值＝这次不是「付款」，而是把它**提交成一张跨期补录申请**：付款日期落在
- * 已结账期间时后端 409，业务入口据此改走审批流，用**同一个 requestKey** 重发并带上原因。
- * 此时返回体是申请单 `{ applicationNo }`（HTTP 202），不是付款结果——调用方按 applicationNo
- * 是否存在区分，不能因为 HTTP 状态拿不到就当成功。
  */
 export const payExpenseClaimApi = (
   id: number,
   d: { accountId: number; happenedAt?: string; remark?: string },
   requestKey?: string,
-  backfillReason?: string,
   config?: { skipGlobalError?: boolean },
 ) =>
-  client.post<{ id: number; status: number; amount: number; applicationNo?: string }>(
+  client.post<{ id: number; status: number; amount: number }>(
     `/finance/expense-claims/${id}/pay`,
-    backfillReason ? { ...d, backfillRequest: true, backfillReason } : d,
+    d,
     requestKey ? { ...config, headers: withRequestKeyHeaders(requestKey) } : config,
   )
 

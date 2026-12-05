@@ -15,7 +15,6 @@ import { PERMISSIONS as P } from '@/lib/permission-codes';
 import { SUPPLIER_REFUND_ACTION_RULES, SUPPLIER_REFUND_STATUS_NAME } from '@/generated/status';
 import type { SupplierRefund } from '@/types/supplier-refund';
 import { createRequestKey } from '@/lib/requestKey';
-import { regenerateRefundApi } from '@/api/supplier-refunds';
 import { RefundRecoveryPanel } from './RecoveryPanel';
 function RefundAction({ kind, row, scope, ready }: {
     kind: 'confirm' | 'receive' | 'cancel';
@@ -33,7 +32,7 @@ function RefundAction({ kind, row, scope, ready }: {
     const description = kind === 'confirm'
         ? '确认只冻结退款单与原付款分配，不登记收款，不动实物库存。'
         : kind === 'receive'
-            ? `请确认银行款项实际已收到。按原单真实回款日 ${row.refund_date} 与收入账户登记 ${refundCashLabel(row.amount)}；原日期不能改为今天。业务保存与凭证核对分别显示。`
+            ? `请确认银行款项实际已收到。按原单真实回款日 ${row.refund_date} 与收入账户登记 ${refundCashLabel(row.amount)}；原日期不能改为今天。`
             : '仅草稿或待收退款可以取消并释放额度；已收到资金不能撤销。';
     return <section className={open ? 'w-full' : undefined}>
       {allowed() && !open && <Button type="button" variant={kind === 'cancel' ? 'outline' : 'outline'} className={kind === 'cancel' ? 'border-destructive/30 text-destructive-ink hover:bg-destructive/5' : undefined} disabled={write.busy || write.blocked} onClick={() => { if (allowed()) setOpen(true); }}>{label}</Button>}
@@ -57,7 +56,7 @@ function RefundAction({ kind, row, scope, ready }: {
         </div>
       )}
       {!open && (write.pending || write.error) && <div className="mt-2"><RefundRecoveryPanel write={write}/></div>}
-      {write.result && <p role="status" className="mt-2 rounded-md border border-success/30 bg-success/5 px-3 py-2 text-sm text-success-ink">{kind === 'receive' ? '原回款已登记；凭证状态请重新读取合法详情核对' : kind === 'confirm' ? '原退款单已确认，尚未收款' : '原退款单已取消'}</p>}
+      {write.result && <p role="status" className="mt-2 rounded-md border border-success/30 bg-success/5 px-3 py-2 text-sm text-success-ink">{kind === 'receive' ? '原回款已登记' : kind === 'confirm' ? '原退款单已确认，尚未收款' : '原退款单已取消'}</p>}
     </section>;
 }
 export default function RefundDetailDialog({ row, ready, error, onRetry, onClose }: {
@@ -67,22 +66,7 @@ export default function RefundDetailDialog({ row, ready, error, onRetry, onClose
     onRetry?: () => void;
     onClose: () => void;
 }) {
-    const scope = useSupplierRefundRead(), [busy, setBusy] = useState(false), [voucher, setVoucher] = useState('');
-    async function regenerate() { if (!scope.current() || !ready || row.status !== 3 || !mayRefund(P.ACCOUNTING_VOUCHER_MANAGE) || busy)
-        return; setBusy(true); try {
-        const result = await regenerateRefundApi(row.id, scope.config);
-        if (!scope.current())
-            return;
-        setVoucher(result.status === 'generated' ? '凭证已生成' : result.status === 'notRequired' ? '零分投影已核对/无需分位凭证' : '回款已登记，凭证仍待核对');
-    }
-    catch (e) {
-        if (scope.current())
-            setVoucher(e instanceof Error ? e.message : '凭证待核对');
-    }
-    finally {
-        if (scope.current())
-            setBusy(false);
-    } }
+    const scope = useSupplierRefundRead();
     const navigate = useNavigate();
     const status = SUPPLIER_REFUND_STATUS_NAME[row.status];
     return <Dialog open={scope.active} onOpenChange={v => { if (!v && scope.current()) onClose(); }}>
@@ -107,7 +91,7 @@ export default function RefundDetailDialog({ row, ready, error, onRetry, onClose
           ]} /></section>
           {ready && row.status === 1 && !row.confirmAllowed && <p role="status" className="text-sm text-muted-foreground">{row.confirmUnavailableReason || '暂不能确认冻结，请核对当前权限和原退款单状态。'}</p>}
           <div className="flex flex-wrap gap-2">{(['confirm', 'receive', 'cancel'] as const).map(kind => <RefundAction key={kind} kind={kind} row={row} scope={scope} ready={ready} />)}</div>
-          {row.status === 3 && <section className="space-y-2 border-t border-border pt-4 text-sm"><p>实际回款事实已保存，资金流水 <span className="font-mono tabular-nums">#{row.fund_transaction_id}</span>。</p><p className="leading-6 text-muted-foreground">{Number.isSafeInteger(row.voucher_id) && Number(row.voucher_id) > 0 && !row.voucher_generate_error ? '凭证已生成' : row.voucher_generate_error === '零分投影已核对/无需凭证' ? '零分投影已核对/无需分位凭证' : '回款已登记，凭证待核对'}。现金按分登记；历史不足一分的原值保留待核，凭证状态另行核对。</p>{mayRefund(P.ACCOUNTING_VOUCHER_MANAGE) && <Button type="button" variant="outline" disabled={!ready || busy || !scope.current()} onClick={() => void regenerate()}>{busy ? '核对中…' : '核对退款凭证'}</Button>}{voucher && <p role="status" className="text-sm text-muted-foreground">{voucher}</p>}</section>}
+          {row.status === 3 && <section className="space-y-2 border-t border-border pt-4 text-sm"><p>实际回款事实已保存，资金流水 <span className="font-mono tabular-nums">#{row.fund_transaction_id}</span>。</p></section>}
         </div>
         <DialogFooter>
           <Button type="button" variant="outline" onClick={() => { if (scope.current()) onClose(); }}>关闭</Button>

@@ -308,8 +308,8 @@ jobs:
       - name: 上传单文件与字段限制回归
         run: npm run test:upload && npm run test:export
 
-      - name: 费用闭期付款与供应商退款补录整合回归
-        run: npm run test:expense-pay-backfill-integration
+      - name: 数据库会话时区回归
+        run: npm run test:db-session-timezone
 
       - name: 客户供应商资料、导入与容量迁移离线回归
         run: npm run test:party-profile
@@ -369,8 +369,7 @@ jobs:
       - name: 独立报废与本人原回执（离线 service、路由及 SQL/库存边界，无需 DB）
         run: npm run test:disposal-transition
 
-      - name: 供应商退款来源、实际收到与会计投影（离线真实函数，无需 DB）
-        # Includes supplier-refunds-backfill/approvals.test.js; strict VM, no DB/network.
+      - name: 供应商退款来源与实际收到（离线真实函数，无需 DB）
         run: npm run test:supplier-refunds
 
       - name: 处理来源、原子目标、执行事实、解除与旧整单签认（离线真实函数、路由及 schema 源码，无需 DB）
@@ -734,11 +733,8 @@ jobs:
       - name: 单元测试 — 商品选择器（审计孤儿测试接线）
         run: npm run test:product-finder
 
-      - name: 单元测试 — 会计科目映射一致性（映射↔seed↔常量，纯静态，无需 DB）
+      - name: 单元测试 — 现金分与收付款纯规则（纯静态，无需 DB）
         run: npm run test:accounting
-
-      - name: 单元测试 — 销售收入凭证整单折扣净额口径（纯函数，无需 DB）
-        run: npm run test:sale-revenue-discount
 
       - name: 单元测试 — 个税累计预扣法（纯函数，无需 DB）
         run: npm run test:hr-tax
@@ -835,9 +831,6 @@ jobs:
       - name: 用户账号修改权限与登录回归
         run: npm run smoke:user-account-management
 
-      - name: 销售跨期凭证与历史来源回归
-        run: npm run smoke:accounting-sale-period
-
       - name: 冒烟测试 — 主链路（采购入库 / 打印 / 报表 / 导入导出 / 权限）
         run: npm run smoke:mainline
 
@@ -913,12 +906,6 @@ jobs:
 
       - name: 冒烟测试 — 已收款退货退款（红冲已收+账户出账+退货守卫联动）
         run: npm run smoke:refund-orders
-
-      - name: 冒烟测试 — 会计凭证引擎（借贷平衡 / 资金勾稽 / 幂等）
-        run: npm run smoke:accounting
-
-      - name: 冒烟测试 — 会计期间结转/月结（期间锁定+结转链，2026-08-22 补入 CI）
-        run: npm run smoke:accounting-period
 
       - name: 冒烟测试 — 打印模板真实数据与权限范围
         run: npm run smoke:print-template-preview
@@ -1003,7 +990,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [prelaunch-finance, prelaunch-scope-export, prelaunch-hr, round2-transfer, round2-payroll, round2-runtime, fulfillment, procurement-planning, masterdata, masterdata-import, sorting-bin-recovery, warehouse-masterdata, warehouse-assets-waves, product-finance-period]
+        suite: [prelaunch-finance, prelaunch-scope-export, prelaunch-hr, round2-transfer, round2-payroll, round2-runtime, fulfillment, procurement-planning, masterdata, masterdata-import, sorting-bin-recovery, warehouse-masterdata, warehouse-assets-waves]
     services:
       mysql:
         image: mysql:8.0
@@ -1073,8 +1060,6 @@ jobs:
       # 2026-09-26 一致性审查确认修复的四项，同一独占库内串行执行（每项自建夹具、自洁）
       - name: 撤回收货拒绝「货已不在本仓」的容器（整箱调拨已完成）
         run: npm run smoke:inbound-void-transferred-container
-      - name: 报销付款受已结账期间闸门约束（含特权补录落期）
-        run: npm run smoke:expense-pay-period-guard
       - name: 打印统计与打印机健康遵守仓库数据权限
         run: npm run smoke:print-jobs-warehouse-scope
       - name: 作业告警真实 SQL 与终态排除

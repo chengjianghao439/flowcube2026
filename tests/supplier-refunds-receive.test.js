@@ -14,7 +14,7 @@ async function receive(f,options={}) {
   return required(f.module('service'),'receive')(61,body(),{...f.options,...options})
 }
 function funds(f){return f.data.finance_account_transactions.filter(row=>row.biz_type===6)}
-function receivedAck(f){return {id:61,refundNo:f.data.supplier_refund_orders[0].refund_no,status:3,fundTransactionId:71,amount:'4.0000',message:'回款已登记，凭证结果见详情'}}
+function receivedAck(f){return {id:61,refundNo:f.data.supplier_refund_orders[0].refund_no,status:3,fundTransactionId:71,amount:'4.0000',message:'回款已登记'}}
 
 test('F2 actual wrapper writes one IN, AP paid, ledger, event and permanent identical ACK',async()=>{
   const f=await prepared(),before=f.snapshot(),result=await receive(f)
@@ -26,7 +26,7 @@ test('F2 actual wrapper writes one IN, AP paid, ledger, event and permanent iden
   assert.equal(f.data.payment_records[0].total_amount,before.payment_records[0].total_amount)
   assert.equal(f.data.supplier_refund_allocations[0].budget_state,'received')
   assert.equal(f.data.supplier_refund_orders[0].received_account_type,1)
-  assert.equal(f.data.supplier_refund_orders[0].voucher_generate_error,'凭证待生成')
+  assert.equal(f.data.supplier_refund_orders[0].voucher_generate_error,null)
   assert.deepEqual(f.data.payment_entries,before.payment_entries);assert.deepEqual(f.data.payment_receipts,before.payment_receipts)
   assert.deepEqual(f.data.finance_account_transactions.filter(row=>row.biz_type!==6),before.finance_account_transactions)
   assert.equal(f.data.party_ledger_events.length,1)
@@ -97,21 +97,6 @@ for(const failure of ['fund','balance','ap','allocStatus','statement','ledger','
   await assert.rejects(receive(f),e=>e.message===failure+' fixture failure')
   assert.deepEqual(f.data,before);assert.equal(funds(f).length,0)
 })
-test('new closed business date refuses accurate period without suggesting fake date; old ACK remains',async()=>{
-  const f=await prepared();required(f.module('service'),'receive');f.data.acct_periods[0].status=2
-  await assert.rejects(receive(f),e=>e.code==='FINANCE_PERIOD_CLOSED'&&!e.message.includes('改用未结账的日期'))
-  assert.equal(funds(f).length,0);f.data.acct_periods[0].status=1
-  const ack=await receive(f);f.data.acct_periods[0].status=2;f.data.finance_accounts[1].is_active=0;f.data.purchase_returns[0].status=4
-  assert.deepEqual(copy(await receive(f)),copy(ack));assert.equal(funds(f).length,1)
-})
-test('postcommit generation or save failure never changes fixed successful business DTO',async()=>{
-  for(const name of ['generate','save']){
-    const f=await prepared();let calls=0
-    const result=await receive(f,{postCommit:async facts=>{calls++;assert.equal(funds(f).length,1);assert.equal(f.data.supplier_refund_orders[0].status,3);assert.equal(facts.id,61);throw Error(name+' failed')}})
-    assert.deepEqual(copy(result),receivedAck(f));assert.equal(calls,1);assert.equal(funds(f).length,1)
-    assert.equal(f.data.supplier_refund_orders[0].voucher_generate_error,'凭证待生成')
-  }
-})
 test('own permanent received ACK needs current scope, no VIEW/WRITE, and has no prices or voucher result',async()=>{
   const f=await prepared(),ack=await receive(f);f.data.sys_role_permissions=[]
   const own=await f.module('service').getOwnOperation(uuid(3),{action:'supplier.refund.receive.61',requestKey:'fixed-key'},9)
@@ -175,16 +160,6 @@ test('receipt NULL entry account and independent numeric collision retain exact 
   assert.equal(f.data.payment_entries[1].account_id,null)
   assert.equal(f.data.finance_account_transactions.filter(r=>r.biz_type===2).length,2)
 })
-test('actual borrowed postcommit boundary is explicit and never runs before caller commit',async()=>{
-  const f=await prepared(),inner=f.module('receive');required(inner,'receiveInTransaction')
-  await f.conn.beginTransaction();let calls=0
-  const ack=await inner.receiveInTransaction(f.conn,61,body(),{...f.options,locator:locator(),periodAlreadyLocked:true})
-  assert.equal(calls,0);assert.equal(f.data.supplier_refund_orders[0].status,2)
-  await f.conn.commit()
-  await required(f.module('postcommit'),'afterReceiveCommit')(ack,async dto=>{calls++;assert.equal(f.data.supplier_refund_orders[0].status,3);assert.deepEqual(copy(dto),receivedAck(f))})
-  assert.equal(calls,1)
-})
-
 for(const defect of ['amount','direction','account','date','no','duplicate','missing'])test('own received ACK denies altered exact new IN evidence '+defect,async()=>{
   const f=await prepared();await receive(f)
   const fund=funds(f)[0]

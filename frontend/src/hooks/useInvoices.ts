@@ -36,8 +36,8 @@ export function useUpdateInvoice() {
 export function useChangeInvoiceStatus() {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: ({ id, action, certifiedAt }: { id: number; action: 'certify' | 'deduct' | 'redFlush'; certifiedAt?: string | null }) =>
-      certifiedAt ? changeInvoiceStatusApi(id, action, certifiedAt) : changeInvoiceStatusApi(id, action),
+    mutationFn: ({ id, action }: { id: number; action: 'certify' | 'deduct' | 'redFlush' }) =>
+      changeInvoiceStatusApi(id, action),
     onSuccess: () => invalidate(qc),
   })
 }
