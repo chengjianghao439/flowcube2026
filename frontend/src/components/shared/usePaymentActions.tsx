@@ -2,17 +2,23 @@ import { money } from '@/lib/format'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { useState } from 'react'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { EmptyState } from './EmptyState'
 import { QueryErrorState } from './QueryErrorState'
 import { useVisibleQuery } from '@/hooks/useVisibleQuery'
 import { formatDisplayDate } from '@/lib/dateTime'
 import { Button } from '@/components/ui/button'
-import TableActionsMenu from '@/components/shared/TableActionsMenu'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import TableActionsMenu, { type TableActionItem } from '@/components/shared/TableActionsMenu'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
-import { getEntriesApi } from '@/api/payments'
+import { getEntriesApi, convertExcessToAdvanceApi, createPaymentAdjustmentApi, voidManualPaymentApi } from '@/api/payments'
 import type { PaymentRecord, PaymentEntry } from '@/api/payments'
 import { RegisterPaymentDialog } from '@/components/shared/payments/RegisterPaymentDialog'
 import { SettlementConfirmDialog } from '@/components/shared/payments/SettlementConfirmDialog'
+import { createRequestKey } from '@/lib/requestKey'
+import { toast } from '@/lib/toast'
 
 /**
  * 账款的三个写操作（登记付款/收款、应付结算确认、查看流水）。
@@ -29,11 +35,53 @@ import { SettlementConfirmDialog } from '@/components/shared/payments/Settlement
  */
 export function usePaymentActions(type: 1 | 2) {
   const { can } = usePermission()
+  const qc = useQueryClient()
   const isPayable = type === 1
   const [selected, setSelected] = useState<PaymentRecord | null>(null)
   const [payOpen, setPayOpen] = useState(false)
   const [entriesOpen, setEntriesOpen] = useState(false)
   const [confirmOpen, setConfirmOpen] = useState(false)
+  const [adjustOpen, setAdjustOpen] = useState(false)
+  const [adjustType, setAdjustType] = useState<'bad_debt' | 'discount' | 'rounding'>('discount')
+  const [adjustAmount, setAdjustAmount] = useState('')
+  const [adjustReason, setAdjustReason] = useState('')
+  const [convertOpen, setConvertOpen] = useState(false)
+  const [convertRemark, setConvertRemark] = useState('')
+
+  const invalidateAll = () => {
+    qc.invalidateQueries({ queryKey: ['payments'] })
+    qc.invalidateQueries({ queryKey: ['payment-receipts'] })
+  }
+  const convertMut = useMutation({
+    mutationFn: () => convertExcessToAdvanceApi(selected!.id, { remark: convertRemark.trim() || undefined }, createRequestKey('convert-excess')),
+    onSuccess: (res) => {
+      toast.success(`已转为${isPayable ? '供应商预付' : '客户预收'}余额 ${res.receiptNo}（${money(res.amount)}）`)
+      setConvertOpen(false)
+      setConvertRemark('')
+      invalidateAll()
+    },
+    onError: (e: Error) => toast.error(e.message || '转换失败'),
+  })
+  const adjustMut = useMutation({
+    mutationFn: () => createPaymentAdjustmentApi(selected!.id, {
+      adjustType,
+      amount: Number(adjustAmount),
+      reason: adjustReason.trim(),
+    }, createRequestKey('pay-adjust')),
+    onSuccess: (res) => {
+      toast.success(`账款调整单 ${res.adjustNo} 已生效`)
+      setAdjustOpen(false)
+      setAdjustAmount('')
+      setAdjustReason('')
+      invalidateAll()
+    },
+    onError: (e: Error) => toast.error(e.message || '调整失败'),
+  })
+  const voidMut = useMutation({
+    mutationFn: (id: number) => voidManualPaymentApi(id),
+    onSuccess: () => { toast.success('手工账款已作废'); invalidateAll() },
+    onError: (e: Error) => toast.error(e.message || '作废失败'),
+  })
 
   const actionLabel = isPayable ? '登记付款' : '登记收款'
 
@@ -43,10 +91,38 @@ export function usePaymentActions(type: 1 | 2) {
     enabled: !!selected && entriesOpen,
   })
 
+  function extraItems(r: PaymentRecord): TableActionItem[] {
+    const list: TableActionItem[] = []
+    if ((r.excessPaidAmount ?? 0) > 0 && can(PERMISSIONS.PAYMENT_EXECUTE)) {
+      list.push({
+        label: isPayable ? '超付转预付余额' : '溢收转预收余额',
+        afterMenuClose: true,
+        onClick: () => { setSelected(r); setConvertRemark(''); setConvertOpen(true) },
+      })
+    }
+    if (r.balance > 0 && can(PERMISSIONS.PAYMENT_CONFIRM)) {
+      list.push({
+        label: '坏账/折让调整',
+        afterMenuClose: true,
+        onClick: () => { setSelected(r); setAdjustType('discount'); setAdjustAmount(String(r.balance)); setAdjustReason(''); setAdjustOpen(true) },
+      })
+    }
+    if (!r.orderId && r.paidAmount === 0 && can(PERMISSIONS.PAYMENT_CONFIRM)) {
+      list.push({
+        label: '作废手工账款',
+        destructive: true,
+        afterMenuClose: true,
+        onClick: () => voidMut.mutate(r.id),
+      })
+    }
+    return list
+  }
+
   function renderActions(r: PaymentRecord) {
     const needsConfirm = isPayable && r.confirmStatus === 0
+    const extras = extraItems(r)
     if (r.status === 3 || (needsConfirm ? !can(PERMISSIONS.PAYMENT_CONFIRM) : !can(PERMISSIONS.PAYMENT_EXECUTE))) {
-      return <TableActionsMenu primaryVariant="outline" primaryLabel="流水" items={[]} onPrimaryClick={() => { setSelected(r); setEntriesOpen(true) }} />
+      return <TableActionsMenu primaryVariant="outline" primaryLabel="流水" items={extras} onPrimaryClick={() => { setSelected(r); setEntriesOpen(true) }} />
     }
     if (needsConfirm) {
       return (
@@ -54,7 +130,7 @@ export function usePaymentActions(type: 1 | 2) {
           primaryVariant="outline"
           primaryLabel="确认结算"
           onPrimaryClick={() => { setSelected(r); setConfirmOpen(true) }}
-          items={[{ label: '流水', afterMenuClose: true, onClick: () => { setSelected(r); setEntriesOpen(true) } }]}
+          items={[{ label: '流水', afterMenuClose: true, onClick: () => { setSelected(r); setEntriesOpen(true) } }, ...extras]}
         />
       )
     }
@@ -63,7 +139,7 @@ export function usePaymentActions(type: 1 | 2) {
         primaryLabel={actionLabel}
         primaryVariant="outline"
         onPrimaryClick={() => { setSelected(r); setPayOpen(true) }}
-        items={[{ label: '流水', afterMenuClose: true, onClick: () => { setSelected(r); setEntriesOpen(true) } }]}
+        items={[{ label: '流水', afterMenuClose: true, onClick: () => { setSelected(r); setEntriesOpen(true) } }, ...extras]}
       />
     )
   }
@@ -105,6 +181,62 @@ export function usePaymentActions(type: 1 | 2) {
             </div>}
           </div>
           <DialogFooter><Button variant="outline" onClick={() => setEntriesOpen(false)}>关闭</Button></DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* 退货溢收/超付转预收/预付余额 */}
+      <Dialog open={convertOpen && !!selected} onOpenChange={v => { if (!v && !convertMut.isPending) setConvertOpen(false) }}>
+        <DialogContent className="fc-form-dialog max-w-md">
+          <DialogHeader description="零现金流转换：将退货产生的多收/多付金额转为可用预收/预付单，后续可在核销页抵扣其他订单。">
+            <DialogTitle>{isPayable ? '超付转供应商预付余额' : '溢收转客户预收余额'}</DialogTitle>
+          </DialogHeader>
+          <div className="fc-form-dialog-body space-y-3 py-2 text-sm">
+            <div>单号：<span className="font-mono">{selected?.orderNo}</span>（可转信用余额 <span className="font-semibold text-primary tabular-nums">{money(selected?.excessPaidAmount ?? 0)}</span>）</div>
+            <div className="space-y-1">
+              <Label>备注</Label>
+              <Input value={convertRemark} onChange={e => setConvertRemark(e.target.value)} placeholder="选填，如：退货溢收留抵下批货款" />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" disabled={convertMut.isPending} onClick={() => setConvertOpen(false)}>取消</Button>
+            <Button disabled={convertMut.isPending} onClick={() => convertMut.mutate()}>{convertMut.isPending ? '转换中…' : '确认转换'}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* 坏账核销 / 商业折让 / 尾差清零 */}
+      <Dialog open={adjustOpen && !!selected} onOpenChange={v => { if (!v && !adjustMut.isPending) setAdjustOpen(false) }}>
+        <DialogContent className="fc-form-dialog max-w-md">
+          <DialogHeader description="非现金减免账款余额并自动生成对应总账调整凭证（6701 坏账 / 6603 折让 / 6301 尾差）。">
+            <DialogTitle>账款调整 — {selected?.orderNo}</DialogTitle>
+          </DialogHeader>
+          <div className="fc-form-dialog-body space-y-3 py-2">
+            <div className="space-y-1">
+              <Label>调整类型 *</Label>
+              <Select value={adjustType} onValueChange={v => setAdjustType(v as 'bad_debt' | 'discount' | 'rounding')}>
+                <SelectTrigger className="h-9"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="discount">商业折让/抹零（6603）</SelectItem>
+                  <SelectItem value="bad_debt">坏账核销（6701）</SelectItem>
+                  <SelectItem value="rounding">尾差清零转营业外（6301）</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-1">
+              <Label>调整金额（当前余额 {money(selected?.balance ?? 0)}）*</Label>
+              <Input type="number" step="0.01" className="text-right tabular-nums" value={adjustAmount} onChange={e => setAdjustAmount(e.target.value)} />
+            </div>
+            <div className="space-y-1">
+              <Label>调整原因 *</Label>
+              <Input value={adjustReason} onChange={e => setAdjustReason(e.target.value)} placeholder="请填写审批依据与原因" />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" disabled={adjustMut.isPending} onClick={() => setAdjustOpen(false)}>取消</Button>
+            <Button disabled={adjustMut.isPending || !(Number(adjustAmount) > 0) || !adjustReason.trim()} onClick={() => adjustMut.mutate()}>
+              {adjustMut.isPending ? '提交中…' : '确认调整'}
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
     </>

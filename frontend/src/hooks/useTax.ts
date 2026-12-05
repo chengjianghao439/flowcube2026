@@ -5,6 +5,9 @@ interface VatReport {
   period: string
   salesTaxAmount: number
   inputTaxAmount: number
+  priorCarryover?: number
+  endingCarryover?: number
+  pendingInputVat?: number
   netPayable: number
   taxDue: number
   adjustments: Array<{ item: string; amount: number }>
@@ -14,6 +17,9 @@ interface IncomeTaxReport {
   revenue: number
   expense: number
   profitTotal: number
+  ytdRevenue?: number
+  ytdExpense?: number
+  ytdProfit?: number
   taxableIncome: number
   taxRate: number
   taxDue: number
@@ -31,8 +37,8 @@ export interface TaxAdjustment {
 function getTaxVatApi(companyId: number, period: string) {
   return payloadClient.get<VatReport>('/accounting/tax/vat', { params: { companyId, period } })
 }
-function getTaxIncomeApi(companyId: number, period: string) {
-  return payloadClient.get<IncomeTaxReport>('/accounting/tax/income', { params: { companyId, period } })
+function getTaxIncomeApi(companyId: number, period: string, taxRate?: number) {
+  return payloadClient.get<IncomeTaxReport>('/accounting/tax/income', { params: { companyId, period, ...(taxRate !== undefined ? { taxRate } : {}) } })
 }
 function getTaxAdjustmentsApi(companyId: number, period: string, taxType: number) {
   return payloadClient.get<TaxAdjustment[]>('/accounting/tax/adjustments', { params: { companyId, period, taxType } })
@@ -52,10 +58,10 @@ export function useTaxVat(companyId: number, period: string, enabled: boolean) {
   })
 }
 
-export function useTaxIncome(companyId: number, period: string, enabled: boolean) {
+export function useTaxIncome(companyId: number, period: string, enabled: boolean, taxRate?: number) {
   return useQuery({
-    queryKey: ['tax-income', companyId, period],
-    queryFn: () => getTaxIncomeApi(companyId, period).then(r => r ?? null),
+    queryKey: ['tax-income', companyId, period, taxRate ?? null],
+    queryFn: () => getTaxIncomeApi(companyId, period, taxRate).then(r => r ?? null),
     enabled,
   })
 }

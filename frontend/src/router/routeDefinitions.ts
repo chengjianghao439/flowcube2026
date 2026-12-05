@@ -411,7 +411,7 @@ export const routeRegistry: RouteRegistryEntry[] = [
   {
     path: '/reports/reconciliation/payable',
     title: '供应商月结对账',
-    permission: PERMISSIONS.REPORT_VIEW,
+    permission: [PERMISSIONS.PAYMENT_VIEW, PERMISSIONS.REPORT_VIEW],
     componentKey: 'ReconciliationPayablePage',
     keepAlive: true,
     tabIdentity: pathnameIdentity,
@@ -421,7 +421,7 @@ export const routeRegistry: RouteRegistryEntry[] = [
   {
     path: '/reports/reconciliation/receivable',
     title: '客户月结对账',
-    permission: PERMISSIONS.REPORT_VIEW,
+    permission: [PERMISSIONS.PAYMENT_VIEW, PERMISSIONS.REPORT_VIEW],
     componentKey: 'ReconciliationReceivablePage',
     keepAlive: true,
     tabIdentity: pathnameIdentity,
@@ -482,7 +482,7 @@ export const routeRegistry: RouteRegistryEntry[] = [
     nav: { kind: 'menu', group: '财务', section: '费用', order: 70 },
   },
 
-  // ── 会计（按启用精简策略：仅保留发票管理入财务菜单，重型总账/结账/报税页保留路由不进主导航） ──
+  // ── 会计（全链路总账、报表、期末结账、报税、固资与合并报表导航入口） ──
   {
     path: '/accounting/accounts',
     title: '会计科目表',
@@ -490,6 +490,7 @@ export const routeRegistry: RouteRegistryEntry[] = [
     componentKey: 'AcctAccountsPage',
     keepAlive: true,
     tabIdentity: pathnameIdentity,
+    nav: { kind: 'menu', group: '会计', section: '总账与凭证', order: 10 },
   },
   {
     path: '/accounting/vouchers',
@@ -498,6 +499,7 @@ export const routeRegistry: RouteRegistryEntry[] = [
     componentKey: 'AcctVouchersPage',
     keepAlive: true,
     tabIdentity: pathnameIdentity,
+    nav: { kind: 'menu', group: '会计', section: '总账与凭证', order: 20 },
   },
   {
     path: '/accounting/ledger',
@@ -506,6 +508,7 @@ export const routeRegistry: RouteRegistryEntry[] = [
     componentKey: 'AcctLedgerPage',
     keepAlive: true,
     tabIdentity: pathnameIdentity,
+    nav: { kind: 'menu', group: '会计', section: '总账与凭证', order: 30 },
   },
   {
     path: '/accounting/reports',
@@ -514,6 +517,7 @@ export const routeRegistry: RouteRegistryEntry[] = [
     componentKey: 'AcctReportsPage',
     keepAlive: true,
     tabIdentity: pathnameIdentity,
+    nav: { kind: 'menu', group: '会计', section: '总账与凭证', order: 40 },
   },
   {
     path: '/accounting/invoices',
@@ -540,7 +544,7 @@ export const routeRegistry: RouteRegistryEntry[] = [
     componentKey: 'SupplierRefundPage',
     keepAlive: true,
     tabIdentity: pathnameIdentity,
-    nav: { kind: 'menu', group: '财务', section: '资金往来', order: 75 },
+    nav: { kind: 'menu', group: '财务', section: '往来账款', order: 26 },
   },
   {
     path: '/supplier-refunds/new',
@@ -557,8 +561,6 @@ export const routeRegistry: RouteRegistryEntry[] = [
     componentKey: 'RefundsPage',
     keepAlive: true,
     tabIdentity: pathnameIdentity,
-    // 退款单锁 payment_records/写 payment_entries/刷新对账单投影,是销售退货的钱侧配套
-    //（退货冲减账款负余额的前置）——归资金往来,不属发票税务
     nav: { kind: 'menu', group: '财务', section: '往来账款', order: 25 },
   },
   {
@@ -568,22 +570,7 @@ export const routeRegistry: RouteRegistryEntry[] = [
     componentKey: 'AcctPeriodsPage',
     keepAlive: true,
     tabIdentity: pathnameIdentity,
-  },
-  {
-    path: '/accounting/fixed-assets',
-    title: '固定资产',
-    permission: PERMISSIONS.ACCOUNTING_LEDGER_VIEW,
-    componentKey: 'FixedAssetsPage',
-    keepAlive: true,
-    tabIdentity: pathnameIdentity,
-  },
-  {
-    path: '/accounting/consolidation',
-    title: '合并报表与账套',
-    permission: PERMISSIONS.ACCOUNTING_LEDGER_VIEW,
-    componentKey: 'AcctConsolidationPage',
-    keepAlive: true,
-    tabIdentity: pathnameIdentity,
+    nav: { kind: 'menu', group: '会计', section: '期末与税务', order: 50 },
   },
   {
     path: '/accounting/tax',
@@ -592,6 +579,25 @@ export const routeRegistry: RouteRegistryEntry[] = [
     componentKey: 'AcctTaxPage',
     keepAlive: true,
     tabIdentity: pathnameIdentity,
+    nav: { kind: 'menu', group: '会计', section: '期末与税务', order: 60 },
+  },
+  {
+    path: '/accounting/fixed-assets',
+    title: '固定资产',
+    permission: PERMISSIONS.ACCOUNTING_LEDGER_VIEW,
+    componentKey: 'FixedAssetsPage',
+    keepAlive: true,
+    tabIdentity: pathnameIdentity,
+    nav: { kind: 'menu', group: '会计', section: '期末与税务', order: 70 },
+  },
+  {
+    path: '/accounting/consolidation',
+    title: '合并报表与账套',
+    permission: PERMISSIONS.ACCOUNTING_LEDGER_VIEW,
+    componentKey: 'AcctConsolidationPage',
+    keepAlive: true,
+    tabIdentity: pathnameIdentity,
+    nav: { kind: 'menu', group: '会计', section: '期末与税务', order: 80 },
   },
   {
     path: '/accounting/backfills',
@@ -600,7 +606,7 @@ export const routeRegistry: RouteRegistryEntry[] = [
     componentKey: 'AcctBackfillsPage',
     keepAlive: true,
     tabIdentity: pathnameIdentity,
-    nav: { kind: 'menu', group: '财务', section: '资金往来', order: 90 },
+    nav: { kind: 'menu', group: '财务', section: '资金', order: 59 },
   },
 
   // ── 报表 ──────────────────────────────────────────────

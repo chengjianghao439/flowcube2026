@@ -76,9 +76,11 @@ export interface Voucher {
   summary: string | null
   totalDebit: number
   totalCredit: number
-  status: number         // 1已生成 2已过账 3已冲销
+  status: number         // 1已生成 2已审核 3已冲销
   isReversal: number
   reversedId: number | null
+  approvedBy?: number | null
+  approvedAt?: string | null
   createdAt: string
   entries?: VoucherEntry[]
 }
@@ -121,6 +123,24 @@ interface UnpostedLedger {
 export interface ReconciliationResult {
   items: ReconciliationItem[]
   unpostedLedger: UnpostedLedger
+  inventoryReconciliation?: {
+    accountCode: string
+    name: string
+    voucher: number
+    business: number
+    diff: number
+    matched: boolean
+    basis?: string
+  }
+  fundBalanceReconciliation?: {
+    name: string
+    accountBalance: number
+    ledgerBalance: number
+    openingFundTotal: number
+    adjustFlowNet: number
+    diff: number
+    matched: boolean
+  }
   supplierRefunds?: { cashAmount4: string; projectedAmount2: string; roundingDifference4: string; netPaid4: string; currentPaid4: string; paidDifference4: string; balanceDifference4?: string; mismatchedPaymentCount?: number; matched: boolean }
 }
 
@@ -139,7 +159,7 @@ export interface CreateManualVoucherParams {
   entries: ManualEntryInput[]
 }
 
-export const VOUCHER_STATUS_LABELS: Record<number, string> = { 1: '已生成', 2: '已过账', 3: '已冲销' }
+export const VOUCHER_STATUS_LABELS: Record<number, string> = { 1: '已生成', 2: '已审核', 3: '已冲销' }
 
 // ── 总账 / 报表（Phase 2） ──────────────────────────────────────────────
 export interface TrialBalanceRow {
@@ -189,10 +209,40 @@ export interface AccountLedger {
   list: LedgerEntry[]
 }
 
-export interface ReportRow { name: string; amount: number; bold?: boolean }
-export interface IncomeStatement { period: string; rows: ReportRow[]; profit: number }
-export interface CashFlow { period: string; rows: ReportRow[]; net: number }
-export interface BalanceSheetItem { code: string; name: string; amount: number }
+export interface AuxLedgerRow {
+  auxId: number | null
+  auxName: string
+  opening: number
+  periodDebit: number
+  periodCredit: number
+  closing: number
+}
+export interface AuxLedger {
+  period: string
+  account: { id: number; code: string; name: string; balanceDir: number }
+  list: AuxLedgerRow[]
+  totals: { opening: number; periodDebit: number; periodCredit: number; closing: number }
+}
+
+export interface ReportRow {
+  code?: string
+  name: string
+  amount: number
+  ytdAmount?: number
+  bold?: boolean
+  section?: string
+}
+export interface IncomeStatement { period: string; rows: ReportRow[]; profit: number; ytdProfit?: number }
+export interface CashFlow {
+  period: string
+  rows: ReportRow[]
+  net: number
+  operatingNet?: number
+  investingNet?: number
+  financingNet?: number
+  cashSummary?: { opening: number; net: number; closing: number; ledgerClosing: number; matched: boolean }
+}
+export interface BalanceSheetItem { code: string; name: string; amount: number; yearStart?: number; section?: string }
 export interface BalanceSheet {
   period: string
   asOf: string
@@ -203,10 +253,48 @@ export interface BalanceSheet {
   liabTotal: number
   equityTotal: number
   liabEquityTotal: number
+  yearStartAssetTotal?: number
+  yearStartLiabEquityTotal?: number
   balanced: boolean
 }
 
+export interface OpeningBalanceItem {
+  accountId: number
+  code: string
+  name: string
+  category: number
+  balanceDir: number
+  openingDebit: number
+  openingCredit: number
+  remark: string | null
+}
+export interface OpeningBalancesResponse {
+  list: OpeningBalanceItem[]
+  totals: { debit: number; credit: number; diff: number; balanced: boolean }
+}
+
+export interface PeriodChecklistItem {
+  key: string
+  label: string
+  ok: boolean
+  blocking?: boolean
+  detail: string
+  actionHint?: string
+}
+export interface PeriodChecklist {
+  period: string
+  readyToClose: boolean
+  items: PeriodChecklistItem[]
+}
+
 // ── 发票（Phase 3） ──────────────────────────────────────────────────
+export interface InvoiceAllocation {
+  id?: number
+  sourceType?: 'purchase_order' | 'sale_order' | 'expense' | 'freight' | 'fixed_asset'
+  sourceId?: number | null
+  sourceNo?: string | null
+  allocatedAmount: number
+}
 export interface Invoice {
   id: number
   invoiceType: number       // 1进项 2销项
@@ -220,11 +308,13 @@ export interface Invoice {
   taxAmount: number
   amountWithTax: number
   invoiceDate: string
+  certifiedAt?: string | null
   status: number
   statusName: string
   sourceType: string | null
   sourceId: number | null
   sourceNo: string | null
+  allocations?: InvoiceAllocation[]
   remark: string | null
   operatorName: string | null
   createdAt: string
@@ -245,6 +335,7 @@ export interface CreateInvoiceParams {
   sourceType?: string | null
   sourceId?: number | null
   sourceNo?: string | null
+  allocations?: InvoiceAllocation[]
   remark?: string | null
   /** 编辑时的乐观锁版本（创建不需要）；缺失会被后端 400 拒绝 */
   revision?: number | null
@@ -284,6 +375,14 @@ export const VOUCHER_SOURCE_OPTIONS: Array<{ value: string; label: string }> = [
   { value: 'stock_check', label: '盘点盈亏' },
   { value: 'freight_settle', label: '运费结算' },
   { value: 'manual_payable', label: '手工应付' },
+  { value: 'manual_receivable', label: '手工应收' },
+  { value: 'input_vat_certify', label: '进项税认证结转' },
+  { value: 'invoice_tax_adjust', label: '跨期销项税调整' },
+  { value: 'fund_transfer', label: '账户内部互转' },
+  { value: 'fund_other', label: '其他资金收支' },
+  { value: 'payment_adjustment', label: '往来账款调整' },
+  { value: 'vat_transfer', label: '月末增值税结转' },
+  { value: 'pending_property_close', label: '财产损溢审批结转' },
   { value: 'asset_acquire', label: '固定资产购入' },
   { value: 'asset_depreciation', label: '固定资产折旧' },
   { value: 'asset_disposal', label: '固定资产处置' },

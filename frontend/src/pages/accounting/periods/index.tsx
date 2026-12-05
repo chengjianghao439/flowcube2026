@@ -21,7 +21,8 @@ import { confirmAction as confirm } from '@/lib/confirm'
 import { toast } from '@/lib/toast'
 import { formatDisplayDateTime } from '@/lib/dateTime'
 import { downloadExport } from '@/lib/exportDownload'
-import { getPeriodsApi, generateClosingVouchersApi, closePeriodApi, reopenPeriodApi } from '@/api/accounting'
+import { getPeriodsApi, getPeriodChecklistApi, closePendingPropertyApi, transferVatApi, generateClosingVouchersApi, closePeriodApi, reopenPeriodApi } from '@/api/accounting'
+import { CheckCircle2, AlertTriangle } from 'lucide-react'
 import { CLOSING_STATUS_LABELS } from '@/types/accounting'
 import type { AccountingPeriod } from '@/types/accounting'
 import type { TableColumn } from '@/types'
@@ -42,6 +43,21 @@ export default function AccountingPeriodsPage() {
   allowed.current = canManage && !isError && !!data
   const [generating, setGenerating] = useState<AccountingPeriod | null>(null)
   const [closing, setClosing] = useState<AccountingPeriod | null>(null)
+  const checklistQ = useQuery({
+    queryKey: useCompanyQueryKey(['accounting-period-checklist', closing?.period ?? '']),
+    queryFn: () => getPeriodChecklistApi(closing!.period),
+    enabled: !!closing,
+  })
+  const closePropMut = useMutation({
+    mutationFn: (period: string) => closePendingPropertyApi(period),
+    onSuccess: (res) => { toast.success(res.closed ? `已结转 1901 财产损溢（${res.voucherNo || ''}）` : '本期无待结转财产损溢余额'); invalidate(); checklistQ.refetch() },
+    onError: (e) => toast.error(e instanceof Error ? e.message : '结转失败'),
+  })
+  const vatMut = useMutation({
+    mutationFn: (period: string) => transferVatApi(period),
+    onSuccess: (res) => { toast.success(res.transferred ? `已结转未交增值税（${res.voucherNo || ''}）` : '本期无应交增值税余额'); invalidate(); checklistQ.refetch() },
+    onError: (e) => toast.error(e instanceof Error ? e.message : '增值税结转失败'),
+  })
 
   const invalidate = () => qc.invalidateQueries({ queryKey: ['accounting-periods'] })
 
@@ -108,7 +124,11 @@ export default function AccountingPeriodsPage() {
         }
         return <TableActionsMenu primaryLabel="生成结转" primaryVariant="outline" rowLabel={fmtPeriod(row.period)}
           onPrimaryClick={() => setGenerating(row)}
-          items={[{ label: '结账', disabled: closeMut.isPending, afterMenuClose: true, onClick: openClosing }]} />
+          items={[
+            { label: '结账', disabled: closeMut.isPending, afterMenuClose: true, onClick: openClosing },
+            { label: '月末增值税结转 (222103)', disabled: vatMut.isPending, onClick: () => vatMut.mutate(row.period) },
+            { label: '结转财产损溢 (1901)', disabled: closePropMut.isPending, onClick: () => closePropMut.mutate(row.period) },
+          ]} />
       },
     },
   ]
@@ -137,16 +157,45 @@ export default function AccountingPeriodsPage() {
         onCancel={() => setGenerating(null)}
       />
 
-      {/* 结账确认 */}
+      {/* 结账自检与确认 */}
       <Dialog open={!!closing} onOpenChange={v => !v && !closeMut.isPending && setClosing(null)}>
-        <DialogContent className="fc-form-dialog sm:max-w-xl">
-          <DialogHeader description={`确认结账 ${closing ? fmtPeriod(closing.period) : ''}？结账后该期间凭证锁定，账面视为已确认；如需调整须反结账。`}><DialogTitle>结账</DialogTitle></DialogHeader>
+        <DialogContent className="fc-form-dialog sm:max-w-2xl">
+          <DialogHeader description={`确认结账 ${closing ? fmtPeriod(closing.period) : ''}？结账后该期间凭证锁定，账面视为已确认；如需调整须反结账。`}><DialogTitle>结账前自检与确认</DialogTitle></DialogHeader>
 
-          {closeMut.isError && (
-            <div className="fc-form-dialog-body">
-              <p role="alert" className="text-sm text-destructive-ink">
-                {closeMut.error instanceof Error && closeMut.error.message ? closeMut.error.message : '结账失败，请刷新期间状态后重试。'}
-              </p>
+          {(checklistQ.data || closeMut.isError) && (
+            <div className="fc-form-dialog-body space-y-3">
+              {checklistQ.data && (
+                <div className="space-y-2 rounded-lg border border-border/60 p-3">
+                  <div className="flex items-center justify-between text-xs text-muted-foreground">
+                    <span>结账前自检清单</span>
+                    {checklistQ.data.readyToClose
+                      ? <SoftStatusLabel label="全部通过" tone="success" />
+                      : <SoftStatusLabel label="存在阻断项" tone="warning" />}
+                  </div>
+                  {checklistQ.data.items.map(item => (
+                    <div key={item.key} className="flex items-start gap-2 text-sm">
+                      {item.ok
+                        ? <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-success-ink" />
+                        : <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-warning-ink" />}
+                      <div className="min-w-0 flex-1">
+                        <span className="font-medium">{item.label}</span>
+                        <span className="ml-2 text-muted-foreground">{item.detail}</span>
+                      </div>
+                    </div>
+                  ))}
+                  {closing && (
+                    <div className="flex flex-wrap gap-2 pt-2 border-t border-border/40">
+                      <Button size="sm" variant="outline" disabled={vatMut.isPending} onClick={() => vatMut.mutate(closing.period)}>一键结转未交增值税</Button>
+                      <Button size="sm" variant="outline" disabled={closePropMut.isPending} onClick={() => closePropMut.mutate(closing.period)}>一键结转 1901 损溢</Button>
+                    </div>
+                  )}
+                </div>
+              )}
+              {closeMut.isError && (
+                <p role="alert" className="text-sm text-destructive-ink">
+                  {closeMut.error instanceof Error && closeMut.error.message ? closeMut.error.message : '结账失败，请刷新期间状态后重试。'}
+                </p>
+              )}
             </div>
           )}
           <DialogFooter>

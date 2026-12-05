@@ -14,6 +14,7 @@ export interface FinanceAccount {
   holder?: string | null
   openingBalance: number
   currentBalance: number
+  companyId?: number
   isActive: boolean
   sortOrder: number
   remark?: string | null
@@ -27,9 +28,10 @@ export interface AccountTransaction {
   direction: 1 | 2
   directionName: string
   amount: number
-  /** 1收款 2付款 3费用报销 4余额调整 5退货退款 6供应商退款（后端 BIZ_TYPE） */
-  bizType: 1 | 2 | 3 | 4 | 5 | 6
+  /** 1收款 2付款 3费用报销 4余额调整 5退货退款 6供应商退款 7账户互转 8工资发放 9固资处置 10其他收支 */
+  bizType: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10
   bizTypeName: string
+  counterpartAccountCode?: string | null
   bizId?: number | null
   bizNo?: string | null
   partyName?: string | null
@@ -58,6 +60,15 @@ export const adjustAccountApi = (id: number, d: { expectedBalance: number; targe
     automaticReplay: false,
   })
 
+export const checkAccountsConsistencyApi = () =>
+  client.get<{ healthy: boolean; accounts: Array<{ id: number; name: string; storedBalance: number; computedBalance: number; diff: number }> }>('/finance/accounts/consistency')
+
+export const createFundTransferApi = (d: { fromAccountId: number; toAccountId: number; amount: number; happenedAt?: string; remark?: string }, requestKey: string) =>
+  client.post<{ transferNo: string; amount: number }>('/finance/transfers', d, { headers: withRequestKeyHeaders(requestKey) })
+
+export const createOtherFundTransactionApi = (d: { accountId: number; direction: 1 | 2; amount: number; counterpartAccountCode: string; happenedAt?: string; partyName?: string; remark?: string }, requestKey: string) =>
+  client.post<{ bizNo: string; amount: number }>('/finance/other-transactions', d, { headers: withRequestKeyHeaders(requestKey) })
+
 /** 账户流水。不传 accountId = 查全部账户（资金流水页的默认形态） */
 export const getAccountTransactionsApi = (p: { accountId?: number; bizType?: string; direction?: string; startDate?: string; endDate?: string; keyword?: string; page?: number; pageSize?: number }, config: import('axios').AxiosRequestConfig = {}) =>
   client.get<{ list: AccountTransaction[]; summary: { inAmount:number; outAmount:number }; pagination: Pagination }>(
@@ -69,6 +80,7 @@ export interface ExpenseCategory {
   id: number
   code: string
   name: string
+  accountCode?: string | null
   isActive: boolean
   sortOrder: number
   remark?: string | null
@@ -110,9 +122,9 @@ export interface ExpenseClaim {
 
 export const getExpenseCategoriesApi = (activeOnly = false) =>
   client.get<ExpenseCategory[]>('/finance/expense-categories', { params: activeOnly ? { activeOnly: '1' } : {} })
-export const createExpenseCategoryApi = (d: { name: string; sortOrder?: number; remark?: string }) =>
+export const createExpenseCategoryApi = (d: { name: string; accountCode?: string | null; sortOrder?: number; remark?: string }) =>
   client.post<{ id:number; code:string }>('/finance/expense-categories', d)
-export const updateExpenseCategoryApi = (id: number, d: { name: string; isActive: boolean; sortOrder?: number; remark?: string }) =>
+export const updateExpenseCategoryApi = (id: number, d: { name: string; accountCode?: string | null; isActive: boolean; sortOrder?: number; remark?: string }) =>
   client.put<unknown>(`/finance/expense-categories/${id}`, d)
 export const deleteExpenseCategoryApi = (id: number) =>
   client.delete<unknown>(`/finance/expense-categories/${id}`)

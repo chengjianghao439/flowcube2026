@@ -18,6 +18,9 @@ export interface FixedAsset {
   disposeType: number | null
   disposeTypeName: string | null
   disposeIncome: number | null
+  disposeAccountId?: number | null
+  acquirePaymentMode?: string | null
+  acquireAccountId?: number | null
   isActive: boolean
   remark: string | null
   monthlyDepr: number
@@ -44,6 +47,8 @@ interface CreateFixedAssetParams {
   originalCost: number
   residualRate?: number
   usefulMonths: number
+  acquirePaymentMode?: 'bank' | 'payable' | 'opening'
+  acquireAccountId?: number | null
   remark?: string | null
 }
 
@@ -55,14 +60,23 @@ interface DeprResult {
 }
 
 export const listFixedAssetsApi = (params: Record<string, unknown>) =>
-  client.get<PaginatedData<FixedAsset>>('/fixed-assets', { params })
+  client.get<PaginatedData<FixedAsset>>('/fixed-assets', { params, listMode: 'paged' })
+export const getFixedAssetDetailApi = (id: number) =>
+  client.get<FixedAsset>(`/fixed-assets/${id}`)
 export const createFixedAssetApi = (data: CreateFixedAssetParams) => client.post<{ id: number; assetNo: string }>('/fixed-assets', data)
+export const updateFixedAssetApi = (id: number, data: Partial<CreateFixedAssetParams>) =>
+  client.put<unknown>(`/fixed-assets/${id}`, data)
+export const deleteFixedAssetApi = (id: number) =>
+  client.delete<unknown>(`/fixed-assets/${id}`)
 export const runDepreciationApi = (period?: string) => client.post<DeprResult>('/fixed-assets/depreciation/run', period ? { period } : {})
+export const reverseDepreciationApi = (period: string) =>
+  client.post<{ period: string; reversed: number }>('/fixed-assets/depreciation/reverse', { period })
 export interface DisposeFixedAssetParams {
   disposeType: number
   disposeDate: string
   income?: number
   expense?: number
+  disposeAccountId?: number | null
 }
 
 export const disposeFixedAssetApi = (id: number, data: DisposeFixedAssetParams, companyId: number) =>

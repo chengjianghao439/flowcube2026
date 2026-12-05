@@ -11,6 +11,7 @@ import PageHeader from '@/components/shared/PageHeader'
 import DataTable from '@/components/shared/DataTable'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { useCompanyStore } from '@/store/companyStore'
 import { toast } from '@/lib/toast'
 import { downloadExport } from '@/lib/exportDownload'
@@ -78,12 +79,13 @@ function TaxReport({ companyId, period, tab }: { companyId: number; period: stri
   const validPeriod = /^\d{4}(0[1-9]|1[0-2])$/.test(period)
   const [adjItem, setAdjItem] = useState('')
   const [adjAmount, setAdjAmount] = useState('')
+  const [citRate, setCitRate] = useState<string>('0.25')
   const [deleteTarget, setDeleteTarget] = useState<TaxAdjustment | null>(null)
   const draftRevision = useRef(0)
 
   const taxType = tab === 'vat' ? 1 : 2
   const vatQuery = useTaxVat(companyId, period, active && tab === 'vat' && validPeriod)
-  const incomeQuery = useTaxIncome(companyId, period, active && tab === 'income' && validPeriod)
+  const incomeQuery = useTaxIncome(companyId, period, active && tab === 'income' && validPeriod, Number(citRate))
   const adjustmentsQuery = useTaxAdjustments(companyId, period, taxType, active && validPeriod)
   const reportQuery = tab === 'vat' ? vatQuery : incomeQuery
   const { data: vat } = vatQuery
@@ -140,8 +142,11 @@ function TaxReport({ companyId, period, tab }: { companyId: number; period: stri
               <h2 className="fc-report-section-title border-b border-border px-4 py-3 text-sm font-semibold">增值税申报要素</h2>
               <div className="fc-accounting-facts space-y-1.5 px-4 py-3 text-sm">
                 <div className="flex justify-between"><span className="text-muted-foreground">销项税额（222102 贷方）</span><span className="tabular-nums">{money(vat?.salesTaxAmount ?? 0)}</span></div>
-                <div className="flex justify-between"><span className="text-muted-foreground">进项税额（222101 借方）</span><span className="tabular-nums">{money(vat?.inputTaxAmount ?? 0)}</span></div>
-                <div className="flex justify-between border-t border-border pt-2"><span>应纳税额（销项−进项+调整）</span><span className="tabular-nums font-semibold text-primary">{money(vat?.taxDue ?? 0)}</span></div>
+                <div className="flex justify-between"><span className="text-muted-foreground">本期已认证进项税额（222101 借方）</span><span className="tabular-nums">{money(vat?.inputTaxAmount ?? 0)}</span></div>
+                <div className="flex justify-between"><span className="text-muted-foreground">上期留抵税额</span><span className="tabular-nums">{money(vat?.priorCarryover ?? 0)}</span></div>
+                <div className="flex justify-between"><span className="text-muted-foreground">期末留抵税额</span><span className="tabular-nums">{money(vat?.endingCarryover ?? 0)}</span></div>
+                <div className="flex justify-between"><span className="text-muted-foreground">待认证进项税额（222104 余额，未抵扣）</span><span className="tabular-nums text-muted-foreground">{money(vat?.pendingInputVat ?? 0)}</span></div>
+                <div className="flex justify-between border-t border-border pt-2"><span>应纳税额（销项−进项−上期留抵+调整）</span><span className="tabular-nums font-semibold text-primary">{money(vat?.taxDue ?? 0)}</span></div>
               </div>
             </div>
           </div>
@@ -162,13 +167,24 @@ function TaxReport({ companyId, period, tab }: { companyId: number; period: stri
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <div className="space-y-2">
             <div className="fc-tax-panel rounded-lg border border-border bg-card">
-              <h2 className="fc-report-section-title border-b border-border px-4 py-3 text-sm font-semibold">所得税申报要素</h2>
+              <h2 className="fc-report-section-title flex items-center justify-between border-b border-border px-4 py-3 text-sm font-semibold">
+                <span>所得税申报要素（本年累计口径）</span>
+                <Select value={citRate} onValueChange={setCitRate}>
+                  <SelectTrigger className="h-7 w-32 text-xs"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="0.25">25% 标准税率</SelectItem>
+                    <SelectItem value="0.15">15% 高新/西部</SelectItem>
+                    <SelectItem value="0.05">5% 小微优惠</SelectItem>
+                    <SelectItem value="0">0% 免税</SelectItem>
+                  </SelectContent>
+                </Select>
+              </h2>
               <div className="fc-accounting-facts space-y-1.5 px-4 py-3 text-sm">
-                <div className="flex justify-between"><span className="text-muted-foreground">营业收入</span><span className="tabular-nums">{money(income?.revenue ?? 0)}</span></div>
-                <div className="flex justify-between"><span className="text-muted-foreground">成本费用</span><span className="tabular-nums">{money(income?.expense ?? 0)}</span></div>
-                <div className="flex justify-between border-t border-border pt-2"><span>利润总额</span><span className={`tabular-nums font-semibold ${(income?.profitTotal ?? 0) < 0 ? 'text-destructive-ink' : ''}`}>{money(income?.profitTotal ?? 0)}</span></div>
+                <div className="flex justify-between"><span className="text-muted-foreground">本年累计营业收入</span><span className="tabular-nums">{money(income?.ytdRevenue ?? income?.revenue ?? 0)}</span></div>
+                <div className="flex justify-between"><span className="text-muted-foreground">本年累计成本费用</span><span className="tabular-nums">{money(income?.ytdExpense ?? income?.expense ?? 0)}</span></div>
+                <div className="flex justify-between border-t border-border pt-2"><span>本年累计利润总额</span><span className={`tabular-nums font-semibold ${(income?.ytdProfit ?? income?.profitTotal ?? 0) < 0 ? 'text-destructive-ink' : ''}`}>{money(income?.ytdProfit ?? income?.profitTotal ?? 0)}</span></div>
                 <div className="flex justify-between"><span className="text-muted-foreground">应纳税所得额（+调整，取非负）</span><span className="tabular-nums">{money(income?.taxableIncome ?? 0)}</span></div>
-                <div className="flex justify-between"><span>应纳所得税额（{(income?.taxRate ?? 0.25) * 100}%）</span><span className="tabular-nums font-semibold text-primary">{money(income?.taxDue ?? 0)}</span></div>
+                <div className="flex justify-between"><span>应纳所得税额（{Math.round((income?.taxRate ?? Number(citRate)) * 100)}%）</span><span className="tabular-nums font-semibold text-primary">{money(income?.taxDue ?? 0)}</span></div>
               </div>
             </div>
           </div>

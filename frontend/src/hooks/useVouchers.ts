@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   getVouchersApi, getVoucherApi, generateVouchersApi,
   createManualVoucherApi, reverseVoucherApi, deleteVoucherApi, getReconciliationApi,
+  approveVoucherApi, unapproveVoucherApi, renumberVouchersApi,
   type VoucherQuery,
 } from '@/api/accounting'
 import type { CreateManualVoucherParams } from '@/types/accounting'
@@ -50,6 +51,30 @@ export function useDeleteVoucher() {
   const qc = useQueryClient()
   return useMutation({
     mutationFn: (id: number) => deleteVoucherApi(id),
+    onSuccess: () => invalidate(qc),
+  })
+}
+
+export function useApproveVoucher() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (id: number) => approveVoucherApi(id),
+    onSuccess: () => invalidate(qc),
+  })
+}
+
+export function useUnapproveVoucher() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (id: number) => unapproveVoucherApi(id),
+    onSuccess: () => invalidate(qc),
+  })
+}
+
+export function useRenumberVouchers() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (period: string) => renumberVouchersApi(period),
     onSuccess: () => invalidate(qc),
   })
 }

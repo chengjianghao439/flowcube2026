@@ -7,7 +7,6 @@ import { DatePicker } from '@/components/shared/DatePicker'
  * 前端不算会计（税额拆分/凭证一律后端）；本页仅按税率给录入做价税辅助计算。
  */
 import { useMemo, useState, useEffect, useId, useCallback, useContext, useRef } from 'react'
-import { useLocation } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import { TabPathContext } from '@/components/layout/TabPathContext'
 import { QueryChips } from '@/components/shared/QueryChips'
@@ -52,7 +51,7 @@ function InvoiceDialog({ open, invoiceType, edit, onClose }: { open: boolean; in
   const inputId = useId()
   const [f, setF] = useState({
     invoiceCode: '', invoiceNo: '', partyName: '', partyTaxNo: '',
-    withTax: '', taxRate: '0.13', invoiceDate: todayYmd(), sourceNo: '', remark: '',
+    withTax: '', taxRate: '0.13', invoiceDate: todayYmd(), sourceType: '', sourceNo: '', remark: '',
   })
   // 版本冲突（迁移 263）：**保留弹窗与草稿**，只做提示，由用户复制后关闭重开核对。
   const [conflict, setConflict] = useState(false)
@@ -72,8 +71,8 @@ function InvoiceDialog({ open, invoiceType, edit, onClose }: { open: boolean; in
     setConflict(false); setDuplicate(false); setInputDirty(false)
     const next = edit ? {
       invoiceCode: edit.invoiceCode ?? '', invoiceNo: edit.invoiceNo ?? '', partyName: edit.partyName, partyTaxNo: edit.partyTaxNo ?? '',
-      withTax: String(edit.amountWithTax), taxRate: String(edit.taxRate), invoiceDate: formatDisplayDate(edit.invoiceDate, ''), sourceNo: edit.sourceNo ?? '', remark: edit.remark ?? '',
-    } : { invoiceCode: '', invoiceNo: '', partyName: '', partyTaxNo: '', withTax: '', taxRate: '0.13', invoiceDate: todayYmd(), sourceNo: '', remark: '' }
+      withTax: String(edit.amountWithTax), taxRate: String(edit.taxRate), invoiceDate: formatDisplayDate(edit.invoiceDate, ''), sourceType: edit.sourceType ?? '', sourceNo: edit.sourceNo ?? '', remark: edit.remark ?? '',
+    } : { invoiceCode: '', invoiceNo: '', partyName: '', partyTaxNo: '', withTax: '', taxRate: '0.13', invoiceDate: todayYmd(), sourceType: '', sourceNo: '', remark: '' }
     setF(next); setBaseline(next)
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 打开/切换发票时建立基线，同 id 刷新不得覆盖草稿
   }, [open, edit?.id, invoiceType])
@@ -89,10 +88,9 @@ function InvoiceDialog({ open, invoiceType, edit, onClose }: { open: boolean; in
     setDuplicate(false)
     const d: CreateInvoiceParams = {
       invoiceType, invoiceCode: f.invoiceCode || null, invoiceNo: f.invoiceNo.trim(), partyName: f.partyName.trim(), partyTaxNo: f.partyTaxNo || null,
-      amountNoTax: noTax, taxRate: rate, taxAmount, amountWithTax: withTax, invoiceDate: f.invoiceDate, sourceNo: f.sourceNo || null, remark: f.remark || null,
-      // 编辑乐观锁（迁移 263）：把打开弹窗时那份的 revision 原样回传；后端发现已被他人改动即 409，
-      // 避免两次并发编辑互相静默覆盖（**实测**是金额/备注会被覆盖；来源关联走同一条 UPDATE
-      // 路径、存在同样风险，但未单独实测）。
+      amountNoTax: noTax, taxRate: rate, taxAmount, amountWithTax: withTax, invoiceDate: f.invoiceDate,
+      ...(f.sourceType ? { sourceType: f.sourceType } : {}),
+      sourceNo: f.sourceNo || null, remark: f.remark || null,
       ...(edit ? { revision: edit.revision } : {}),
     }
     if (edit) update({ id: edit.id, d }, {
@@ -144,7 +142,7 @@ function InvoiceDialog({ open, invoiceType, edit, onClose }: { open: boolean; in
           <div className="space-y-1.5"><Label htmlFor={`${inputId}-invoiceNo`}>发票号码 <span className="text-destructive-ink">*</span></Label><Input id={`${inputId}-invoiceNo`} value={f.invoiceNo} onChange={e => setF(s => ({ ...s, invoiceNo: e.target.value }))} disabled={isPending} className="font-mono" /></div>
           <div className="space-y-1.5 sm:col-span-2"><Label htmlFor={`${inputId}-partyName`}>{invoiceType === 1 ? '供应商' : '客户'} <span className="text-destructive-ink">*</span></Label><Input id={`${inputId}-partyName`} value={f.partyName} onChange={e => setF(s => ({ ...s, partyName: e.target.value }))} disabled={isPending} /></div>
           <div className="space-y-1.5 sm:col-span-2"><Label htmlFor={`${inputId}-partyTaxNo`}>对方纳税人识别号</Label><Input id={`${inputId}-partyTaxNo`} value={f.partyTaxNo} onChange={e => setF(s => ({ ...s, partyTaxNo: e.target.value }))} disabled={isPending} className="font-mono" /></div>
-          <div className="space-y-1.5"><Label htmlFor={`${inputId}-withTax`}>价税合计 <span className="text-destructive-ink">*</span></Label><Input id={`${inputId}-withTax`} type="number" value={f.withTax} onChange={e => setF(s => ({ ...s, withTax: e.target.value }))} disabled={isPending} className="text-right tabular-nums" /></div>
+          <div className="space-y-1.5"><Label htmlFor={`${inputId}-withTax`}>价税合计 <span className="text-destructive-ink">*</span></Label><Input id={`${inputId}-withTax`} type="number" placeholder="正数蓝字 / 负数红字" value={f.withTax} onChange={e => setF(s => ({ ...s, withTax: e.target.value }))} disabled={isPending} className="text-right tabular-nums" /></div>
           <div className="space-y-1.5">
             <Label htmlFor={`${inputId}-taxRate`}>税率</Label>
             <Select value={f.taxRate} onValueChange={v => { if (draft.canEdit()) setF(s => ({ ...s, taxRate: v })) }} disabled={isPending}>
@@ -158,12 +156,26 @@ function InvoiceDialog({ open, invoiceType, edit, onClose }: { open: boolean; in
             <span>价税合计 <span className="tabular-nums font-medium">{m(withTax)}</span></span>
           </div>
           <div className="space-y-1.5"><Label htmlFor={`${inputId}-invoiceDate`}>开票日期 <span className="text-destructive-ink">*</span></Label><DatePicker id={`${inputId}-invoiceDate`} value={f.invoiceDate} onChange={v => { if (draft.canEdit()) setF(s => ({ ...s, invoiceDate: v })) }} disabled={isPending} /></div>
-          <div className="space-y-1.5"><Label htmlFor={`${inputId}-sourceNo`}>关联单号（选填）</Label><Input id={`${inputId}-sourceNo`} value={f.sourceNo} onChange={e => setF(s => ({ ...s, sourceNo: e.target.value }))} disabled={isPending} placeholder="采购/销售单号" /></div>
+          <div className="space-y-1.5"><Label htmlFor={`${inputId}-sourceNo`}>关联单号（选填）</Label><Input id={`${inputId}-sourceNo`} value={f.sourceNo} onChange={e => setF(s => ({ ...s, sourceNo: e.target.value }))} disabled={isPending} placeholder={invoiceType === 1 ? '采购单/费用单/固资编号' : '销售单号'} /></div>
+          {invoiceType === 1 && (
+            <div className="space-y-1.5 sm:col-span-2">
+              <Label htmlFor={`${inputId}-sourceType`}>进项来源类型（选填，非采购单可标明费用/运费/固资）</Label>
+              <Select value={f.sourceType || 'auto'} onValueChange={v => { if (draft.canEdit()) setF(s => ({ ...s, sourceType: v === 'auto' ? '' : v })) }} disabled={isPending}>
+                <SelectTrigger id={`${inputId}-sourceType`} className="h-9"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="auto">默认（按采购单号自动匹配）</SelectItem>
+                  <SelectItem value="expense">费用报销专票</SelectItem>
+                  <SelectItem value="freight">物流运费专票</SelectItem>
+                  <SelectItem value="fixed_asset">固定资产专票</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          )}
           <div className="space-y-1.5 sm:col-span-2"><Label htmlFor={`${inputId}-remark`}>备注</Label><Input id={`${inputId}-remark`} value={f.remark} onChange={e => setF(s => ({ ...s, remark: e.target.value }))} disabled={isPending} /></div>
         </div>
         <DialogFooter>
           <Button variant="outline" onClick={draft.requestClose} disabled={isPending}>取消</Button>
-          <Button onClick={submit} disabled={isPending || !f.invoiceNo.trim() || !f.partyName.trim() || !(withTax > 0)}>{isPending ? '保存中…' : (edit ? '保存修改' : '保存')}</Button>
+          <Button onClick={submit} disabled={isPending || !f.invoiceNo.trim() || !f.partyName.trim() || withTax === 0}>{isPending ? '保存中…' : (edit ? '保存修改' : '保存')}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -175,9 +187,9 @@ function InvoiceDialog({ open, invoiceType, edit, onClose }: { open: boolean; in
 // ─── 主页面 ───────────────────────────────────────────────────────────────────
 export default function InvoicesPage() {
   const { can } = usePermission()
-  const location = useLocation()
   const tabPath = useContext(TabPathContext)
-  const rawSearch = (tabPath?.includes('?') ? tabPath.slice(tabPath.indexOf('?')) : '') || location.search || ''
+  const rawSearch = (tabPath?.includes('?') ? tabPath.slice(tabPath.indexOf('?')) : '')
+    || (typeof window !== 'undefined' ? (window.location.search || (window.location.hash.includes('?') ? window.location.hash.slice(window.location.hash.indexOf('?')) : '')) : '')
   const canManage = can(PERMISSIONS.INVOICE_MANAGE)
   const [invoiceType, setInvoiceType] = useState(1)
   const [keyword, setKeyword] = useState('')
@@ -205,7 +217,9 @@ export default function InvoicesPage() {
   const [deleteTarget, setDeleteTarget] = useState<Invoice | null>(null)
   const [deleteRefreshNotice, setDeleteRefreshNotice] = useState(false)
   const [redFlushTarget, setRedFlushTarget] = useState<Invoice | null>(null)
-  const { mutate: changeStatus } = useChangeInvoiceStatus()
+  const [certifyTarget, setCertifyTarget] = useState<Invoice | null>(null)
+  const [certifyDate, setCertifyDate] = useState(() => todayYmd())
+  const { mutate: changeStatus, isPending: changingStatus } = useChangeInvoiceStatus()
   const { mutate: redFlush, isPending: redFlushing } = useChangeInvoiceStatus()
   const { mutate: del, isPending: deleting } = useDeleteInvoice()
 
@@ -251,6 +265,7 @@ export default function InvoicesPage() {
     { key: 'taxAmount', title: '税额', width: 100, align: 'right', render: (_v, r) => <span className="tabular-nums">{m(r.taxAmount)}</span> },
     { key: 'amountWithTax', title: '价税合计', width: 120, align: 'right', render: (_v, r) => <span className="tabular-nums font-medium">{m(r.amountWithTax)}</span> },
     { key: 'invoiceDate', title: '开票日期', width: 122, minWidth: 122, render: (_v, r) => <span className="whitespace-nowrap tabular-nums">{formatDisplayDate(r.invoiceDate, '')}</span> },
+    ...(invoiceType === 1 ? [{ key: 'certifiedAt', title: '认证日期', width: 118, render: (_v: unknown, r: Invoice) => <span className="whitespace-nowrap tabular-nums text-muted-foreground">{r.certifiedAt ? formatDisplayDate(r.certifiedAt, '') : '—'}</span> }] : []),
     { key: 'sourceNo', title: '关联单号', width: 120, render: (_v, r) => r.sourceNo || '—' },
     { key: 'status', title: '状态', width: 90, render: (_v, r) => <SoftStatusLabel label={r.statusName} tone={statusTone(r.invoiceType, r.status)} /> },
     { key: 'actions', title: '操作', width: 126, render: (_v, r) => {
@@ -261,6 +276,8 @@ export default function InvoicesPage() {
             : r.invoiceType === 2 && r.status === 1 ? { label: '红冲', action: 'redFlush' as const } : null
       if (!primary) return null
       const items = r.status === 1 ? [
+        ...(r.invoiceType === 1 ? [{ label: '指定日期认证', disabled: isFetching || isError, afterMenuClose: true,
+          onClick: () => { setCertifyDate(todayYmd()); setCertifyTarget(r) } }] : []),
         { label: '编辑', disabled: isFetching || isError, afterMenuClose: true,
           onClick: () => { setEditTarget(r); setDialogOpen(true) } },
         { label: '删除', destructive: true, separatorBefore: true, disabled: isFetching || isError, afterMenuClose: true,
@@ -322,6 +339,26 @@ export default function InvoicesPage() {
       <InvoiceQueryDialog open={queryOpen} invoiceType={invoiceType} initial={initialQuery} onClose={() => setQueryOpen(false)} onApply={applyQuery} />
 
       <InvoiceDialog open={dialogOpen} invoiceType={editTarget?.invoiceType ?? invoiceType} edit={editTarget} onClose={() => { setDialogOpen(false); setEditTarget(null) }} />
+      <Dialog open={canManage && !!certifyTarget} onOpenChange={v => { if (!v && !changingStatus) setCertifyTarget(null) }}>
+        <DialogContent className="fc-form-dialog sm:max-w-md">
+          <DialogHeader description="进项专票认证后将按认证日期所属会计期间生成进项税认证结转凭证（借 222101 / 贷 222104）。">
+            <DialogTitle>进项发票认证 · {certifyTarget?.invoiceNo}</DialogTitle>
+          </DialogHeader>
+          <div className="fc-form-dialog-body space-y-2 py-2">
+            <Label htmlFor="invoice-certify-date">认证日期 *</Label>
+            <DatePicker id="invoice-certify-date" value={certifyDate} onChange={setCertifyDate} disabled={changingStatus} />
+          </div>
+          <DialogFooter>
+            <Button variant="outline" disabled={changingStatus} onClick={() => setCertifyTarget(null)}>取消</Button>
+            <Button disabled={changingStatus || !certifyDate} onClick={() => {
+              if (!certifyTarget) return
+              changeStatus({ id: certifyTarget.id, action: 'certify', certifiedAt: certifyDate }, {
+                onSuccess: () => { toast.success('进项发票已认证'); setCertifyTarget(null) },
+              })
+            }}>{changingStatus ? '认证中…' : '确认认证'}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <ConfirmDialog
         open={canManage && !!redFlushTarget}
         variant="destructive"

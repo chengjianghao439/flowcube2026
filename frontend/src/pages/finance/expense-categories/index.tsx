@@ -12,7 +12,7 @@ import {
 import type { TableColumn } from '@/types'
 import BaseCrudPage from '@/components/shared/BaseCrudPage'
 
-const EMPTY = { name: '', sortOrder: '0', remark: '', isActive: true }
+const EMPTY = { name: '', accountCode: '', sortOrder: '0', remark: '', isActive: true }
 
 export default function ExpenseCategoriesPage() {
   const { can } = usePermission()
@@ -21,6 +21,7 @@ export default function ExpenseCategoriesPage() {
   const columns: TableColumn<ExpenseCategory>[] = [
     { key: 'code', title: '编码', width: 120, render: v => <span className="text-doc-code">{String(v)}</span> },
     { key: 'name', title: '类别名称', width: 180 },
+    { key: 'accountCode', title: '对应会计科目', width: 130, render: v => v ? <span className="font-mono text-doc-code-muted">{String(v)}</span> : <span className="text-muted-foreground">默认 6602</span> },
     { key: 'sortOrder', title: '排序', width: 80, align: 'right', render: v => <span className="tabular-nums">{String(v ?? 0)}</span> },
     { key: 'isActive', title: '状态', width: 90, render: (_, row) => {
       const c = row as ExpenseCategory
@@ -44,13 +45,17 @@ export default function ExpenseCategoriesPage() {
       deleteMessage="已被报销单使用的类别不能删除，请改为停用。"
       createLabel="新建类别"
       saveSuccessMessage={(editing) => editing ? '类别已保存' : '类别已创建'}
-      onOpen={editing => setForm(editing ? { name: editing.name, sortOrder: String(editing.sortOrder), remark: editing.remark ?? '', isActive: editing.isActive } : EMPTY)}
+      onOpen={editing => setForm(editing ? { name: editing.name, accountCode: editing.accountCode ?? '', sortOrder: String(editing.sortOrder), remark: editing.remark ?? '', isActive: editing.isActive } : EMPTY)}
       canSubmit={() => !!form.name.trim()}
       renderForm={(editing) => (
         <>
           <div className="space-y-1">
             <Label htmlFor="expense-category-name">类别名称 *</Label>
             <Input id="expense-category-name" value={form.name} onChange={(e) => setForm(f => ({ ...f, name: e.target.value }))} placeholder="如：差旅费" />
+          </div>
+          <div className="space-y-1">
+            <Label htmlFor="expense-category-acct">对应会计科目编码（选填，默认 6602）</Label>
+            <Input id="expense-category-acct" className="font-mono" value={form.accountCode} onChange={(e) => setForm(f => ({ ...f, accountCode: e.target.value }))} placeholder="如：6601 / 660201 / 660202 / 6603" />
           </div>
           <div className="space-y-1">
             <Label htmlFor="expense-category-sort">排序</Label>
@@ -70,7 +75,12 @@ export default function ExpenseCategoriesPage() {
         </>
       )}
       submitForm={(editing) => {
-        const payload = { name: form.name.trim(), sortOrder: Number(form.sortOrder) || 0, remark: form.remark || undefined }
+        const payload = {
+          name: form.name.trim(),
+          accountCode: form.accountCode.trim() || null,
+          sortOrder: Number(form.sortOrder) || 0,
+          remark: form.remark || undefined,
+        }
         return editing
           ? updateExpenseCategoryApi(editing.id, { ...payload, isActive: form.isActive })
           : createExpenseCategoryApi(payload)

@@ -2,7 +2,7 @@ import { useActiveWorkspaceTab } from '@/hooks/useActiveWorkspaceTab'
 import { useCompanyQueryKey } from '@/hooks/useCompanyQueryKey'
 import { useQuery } from '@tanstack/react-query'
 import {
-  getTrialBalanceApi, getAccountLedgerApi,
+  getTrialBalanceApi, getAccountLedgerApi, getAuxLedgerApi,
   getIncomeStatementApi, getBalanceSheetApi, getCashFlowApi,
 } from '@/api/accounting'
 
@@ -15,11 +15,18 @@ export function isLedgerPeriod(period: string): boolean {
 export const useTrialBalance = (period: string) =>
   useQuery({ queryKey: useCompanyQueryKey([QK, 'trial', period]), queryFn: () => getTrialBalanceApi(period), enabled: isLedgerPeriod(period) })
 
-export const useAccountLedger = (accountId: number | null, period: string) =>
+export const useAccountLedger = (accountId: number | null, period: string, opts?: { auxId?: number | null; auxName?: string | null }) =>
   useQuery({
-    queryKey: useCompanyQueryKey([QK, 'account', accountId, period]),
-    queryFn: () => getAccountLedgerApi(accountId as number, period),
+    queryKey: useCompanyQueryKey([QK, 'account', accountId, period, opts?.auxId ?? null, opts?.auxName ?? null]),
+    queryFn: () => getAccountLedgerApi(accountId as number, period, opts),
     enabled: !!accountId && isLedgerPeriod(period),
+  })
+
+export const useAuxLedger = (period: string, accountCode: string, enabled = true) =>
+  useQuery({
+    queryKey: useCompanyQueryKey([QK, 'aux', period, accountCode]),
+    queryFn: () => getAuxLedgerApi(period, accountCode),
+    enabled: enabled && isLedgerPeriod(period) && Boolean(accountCode),
   })
 
 export const useIncomeStatement = (period: string) =>

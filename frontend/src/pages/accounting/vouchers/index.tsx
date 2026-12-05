@@ -38,7 +38,11 @@ import { useWorkspaceStore } from '@/store/workspaceStore'
 import {
   useVouchers, useVoucher, useReconciliation,
   useGenerateVouchers, useCreateManualVoucher, useReverseVoucher, useDeleteVoucher,
+  useApproveVoucher, useUnapproveVoucher, useRenumberVouchers,
 } from '@/hooks/useVouchers'
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { getOpeningBalancesApi, saveOpeningBalancesApi } from '@/api/accounting'
+import { useCompanyQueryKey } from '@/hooks/useCompanyQueryKey'
 import { useAccountFlat } from '@/hooks/useAccounts'
 import type { TableColumn } from '@/types'
 import {
@@ -100,6 +104,51 @@ function ReconciliationCard() {
           </div>
         ))}
       </div>
+      {(data?.inventoryReconciliation || data?.fundBalanceReconciliation) && (
+        <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+          {data.inventoryReconciliation && (
+            <div className={cn('card-base p-3', !data.inventoryReconciliation.matched && 'border-warning/40')}>
+              <div className="flex items-center justify-between">
+                <span className="text-xs text-muted-foreground">{data.inventoryReconciliation.name || '1405 存货总账对账'}</span>
+                {data.inventoryReconciliation.matched
+                  ? <SoftStatusLabel label="账实一致" tone="success" />
+                  : <SoftStatusLabel label="有差异" tone="warning" />}
+              </div>
+              <div className="mt-2 flex items-center gap-2 text-sm tabular-nums">
+                {data.inventoryReconciliation.matched
+                  ? <CheckCircle2 className="h-4 w-4 text-success-ink" />
+                  : <AlertTriangle className="h-4 w-4 text-warning-ink" />}
+                <span>总账 {amount(data.inventoryReconciliation.voucher)}</span>
+                <span className="text-muted-foreground">/ 存货实盘 {amount(data.inventoryReconciliation.business)}</span>
+                {!data.inventoryReconciliation.matched && <span className="text-warning-ink">差 {amount(data.inventoryReconciliation.diff)}</span>}
+              </div>
+            </div>
+          )}
+          {data.fundBalanceReconciliation && (
+            <div className={cn('card-base p-3', !data.fundBalanceReconciliation.matched && 'border-warning/40')}>
+              <div className="flex items-center justify-between">
+                <span className="text-xs text-muted-foreground">{data.fundBalanceReconciliation.name || '1001+1002 资金账户余额勾稽'}</span>
+                {data.fundBalanceReconciliation.matched
+                  ? <SoftStatusLabel label="账实一致" tone="success" />
+                  : <SoftStatusLabel label="有差异" tone="warning" />}
+              </div>
+              <div className="mt-2 flex flex-wrap items-center gap-2 text-sm tabular-nums">
+                {data.fundBalanceReconciliation.matched
+                  ? <CheckCircle2 className="h-4 w-4 text-success-ink" />
+                  : <AlertTriangle className="h-4 w-4 text-warning-ink" />}
+                <span>总账 {amount(data.fundBalanceReconciliation.ledgerBalance)}</span>
+                <span className="text-muted-foreground">/ 账户余额 {amount(data.fundBalanceReconciliation.accountBalance)}</span>
+                {!data.fundBalanceReconciliation.matched && <span className="text-warning-ink">差 {amount(data.fundBalanceReconciliation.diff)}</span>}
+              </div>
+              {!data.fundBalanceReconciliation.matched && (data.fundBalanceReconciliation.openingFundTotal !== 0 || data.fundBalanceReconciliation.adjustFlowNet !== 0) && (
+                <div className="mt-1 text-xs text-muted-foreground tabular-nums">
+                  参考拆解：资金账户期初 {amount(data.fundBalanceReconciliation.openingFundTotal)}，余额调整流水净额 {amount(data.fundBalanceReconciliation.adjustFlowNet)}（可通过「期初建账」补齐 1001/1002 期初）
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
       {data?.supplierRefunds && <div className="mt-3 card-base p-3 text-sm space-y-1">
         <div className="font-medium">供应商退款</div>
         <div className="tabular-nums">实际回款 {data.supplierRefunds.cashAmount4} / 按分计算的凭证金额 {data.supplierRefunds.projectedAmount2} / 舍入差 {data.supplierRefunds.roundingDifference4}</div>
@@ -254,15 +303,18 @@ function DetailDialog({ id, onClose }: { id: number | null; onClose: () => void 
             </div>
           )}
         </div>
-        <DialogFooter><Button variant="outline" onClick={onClose}>关闭</Button></DialogFooter>
+        <DialogFooter>
+          {v && !isError && <Button variant="outline" onClick={() => window.print()}>打印凭证</Button>}
+          <Button variant="outline" onClick={onClose}>关闭</Button>
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   )
 }
 
 // ─── 手工凭证录入弹窗 ─────────────────────────────────────────────────────────
-type Row = { accountId: number | null; direction: number; amount: string; summary: string }
-const emptyRow = (direction = 1): Row => ({ accountId: null, direction, amount: '', summary: '' })
+type Row = { accountId: number | null; direction: number; amount: string; summary: string; auxName: string }
+const emptyRow = (direction = 1): Row => ({ accountId: null, direction, amount: '', summary: '', auxName: '' })
 
 function ManualDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const titleRef = useRef<HTMLHeadingElement>(null)
@@ -284,9 +336,18 @@ function ManualDialog({ open, onClose }: { open: boolean; onClose: () => void })
   const complete = rows.every(r => r.accountId && Number(r.amount) > 0)
 
   function submit() {
-    const entries: ManualEntryInput[] = rows.map(r => ({
-      accountId: r.accountId as number, direction: r.direction, amount: Number(r.amount), summary: r.summary || null,
-    }))
+    const acctMap = new Map(accounts.map(a => [a.id, a]))
+    const entries: ManualEntryInput[] = rows.map(r => {
+      const acct = r.accountId ? acctMap.get(r.accountId) : null
+      const auxName = r.auxName.trim() || null
+      return {
+        accountId: r.accountId as number,
+        direction: r.direction,
+        amount: Number(r.amount),
+        summary: r.summary || null,
+        ...(acct?.auxType === 1 && auxName ? { auxType: 1, auxName } : {}),
+      }
+    })
     create({ voucherDate, summary: summary || null, entries }, {
       onSuccess: (res) => { toast.success(`手工凭证 ${res.voucherNo} 已创建`); reset(); onClose() },
     })
@@ -330,7 +391,11 @@ function ManualDialog({ open, onClose }: { open: boolean; onClose: () => void })
                   <Input type="number" value={r.amount} onChange={e => setRow(i, { amount: e.target.value })}
                     placeholder="金额" aria-label={`第 ${i + 1} 行金额`} className="w-32 text-right tabular-nums" disabled={isPending} />
                   <Input value={r.summary} onChange={e => setRow(i, { summary: e.target.value })}
-                    placeholder="行摘要" aria-label={`第 ${i + 1} 行摘要`} className="w-40" disabled={isPending} />
+                    placeholder="行摘要" aria-label={`第 ${i + 1} 行摘要`} className="w-36" disabled={isPending} />
+                  {accounts.find(a => a.id === r.accountId)?.auxType === 1 && (
+                    <Input value={r.auxName} onChange={e => setRow(i, { auxName: e.target.value })}
+                      placeholder="往来单位" aria-label={`第 ${i + 1} 行往来单位`} className="w-32" disabled={isPending} />
+                  )}
                   <Button variant="ghost" size="sm" className="h-9 w-9 p-0 text-muted-foreground hover:text-destructive-ink" aria-label="删除本行分录"
                     onClick={() => setRows(rs => rs.length > 2 ? rs.filter((_, idx) => idx !== i) : rs)} disabled={isPending || rows.length <= 2}>
                     <Trash2 className="h-4 w-4" />
@@ -354,6 +419,100 @@ function ManualDialog({ open, onClose }: { open: boolean; onClose: () => void })
         <DialogFooter>
           <Button variant="outline" onClick={onClose} disabled={isPending}>取消</Button>
           <Button onClick={submit} disabled={isPending || !balanced || !complete}>{isPending ? '保存中…' : '保存凭证'}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+// ─── 期初建账余额弹窗 ─────────────────────────────────────────────────────────
+function OpeningBalanceDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const qc = useQueryClient()
+  const { data, isLoading } = useQuery({
+    queryKey: useCompanyQueryKey(['acct-opening-balances']),
+    queryFn: getOpeningBalancesApi,
+    enabled: open,
+  })
+  const [edits, setEdits] = useState<Record<number, { d: string; c: string }>>({})
+  const rows = data?.list ?? []
+  const getVal = (id: number, field: 'd' | 'c', fallback: number) =>
+    edits[id]?.[field] ?? (fallback ? String(fallback) : '')
+  const setVal = (id: number, field: 'd' | 'c', v: string, row: { openingDebit: number; openingCredit: number }) =>
+    setEdits(prev => ({
+      ...prev,
+      [id]: {
+        d: field === 'd' ? v : (prev[id]?.d ?? (row.openingDebit ? String(row.openingDebit) : '')),
+        c: field === 'c' ? v : (prev[id]?.c ?? (row.openingCredit ? String(row.openingCredit) : '')),
+      },
+    }))
+  const totalDebit = rows.reduce((s, r) => s + (Number(getVal(r.accountId, 'd', r.openingDebit)) || 0), 0)
+  const totalCredit = rows.reduce((s, r) => s + (Number(getVal(r.accountId, 'c', r.openingCredit)) || 0), 0)
+  const balanced = Math.abs(totalDebit - totalCredit) < 0.005
+  const saveMut = useMutation({
+    mutationFn: () => saveOpeningBalancesApi(
+      rows
+        .map(r => ({
+          accountId: r.accountId,
+          openingDebit: Number(getVal(r.accountId, 'd', r.openingDebit)) || 0,
+          openingCredit: Number(getVal(r.accountId, 'c', r.openingCredit)) || 0,
+        }))
+        .filter(it => it.openingDebit > 0 || it.openingCredit > 0),
+    ),
+    onSuccess: () => {
+      toast.success('期初余额已保存')
+      qc.invalidateQueries({ queryKey: ['acct-opening-balances'] })
+      qc.invalidateQueries({ queryKey: ['acct-vouchers'] })
+      qc.invalidateQueries({ queryKey: ['acct-ledger'] })
+      onClose()
+    },
+    onError: (e) => toast.error(e instanceof Error ? e.message : '保存失败'),
+  })
+  return (
+    <Dialog open={open} onOpenChange={v => { if (!v && !saveMut.isPending) onClose() }}>
+      <DialogContent className="fc-form-dialog sm:max-w-4xl">
+        <DialogHeader description="录入建账期初余额（借贷必须平衡），自动联动试算平衡表与资产负债表年初数。">
+          <DialogTitle>科目期初建账</DialogTitle>
+        </DialogHeader>
+        <div className="fc-form-dialog-body space-y-3">
+          {isLoading ? <div className="py-8 text-center text-sm text-muted-foreground">加载中…</div> : (
+            <div className="max-h-[55vh] overflow-y-auto rounded-lg border border-border/60">
+              <ReportTable className="w-full text-sm">
+                <thead className="sticky top-0 bg-muted/40 text-muted-foreground">
+                  <tr>
+                    <th className="px-3 py-2 text-left">科目</th>
+                    <th className="px-3 py-2 text-right w-40">期初借方</th>
+                    <th className="px-3 py-2 text-right w-40">期初贷方</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map(r => (
+                    <tr key={r.accountId} className="border-t border-border/40">
+                      <td className="px-3 py-1.5"><span className="font-mono text-doc-code-muted">{r.code}</span> {r.name}</td>
+                      <td className="px-3 py-1.5">
+                        <Input type="number" min="0" step="0.01" className="h-8 text-right tabular-nums"
+                          value={getVal(r.accountId, 'd', r.openingDebit)}
+                          onChange={e => setVal(r.accountId, 'd', e.target.value, r)} />
+                      </td>
+                      <td className="px-3 py-1.5">
+                        <Input type="number" min="0" step="0.01" className="h-8 text-right tabular-nums"
+                          value={getVal(r.accountId, 'c', r.openingCredit)}
+                          onChange={e => setVal(r.accountId, 'c', e.target.value, r)} />
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </ReportTable>
+            </div>
+          )}
+          <div className="flex items-center justify-end gap-4 rounded-md bg-muted/30 px-3 py-2 text-sm">
+            <span>借方合计 <span className="tabular-nums font-medium">{amount(totalDebit)}</span></span>
+            <span>贷方合计 <span className="tabular-nums font-medium">{amount(totalCredit)}</span></span>
+            {balanced ? <SoftStatusLabel label="期初平衡" tone="success" /> : <SoftStatusLabel label={`差额 ${amount(totalDebit - totalCredit)}`} tone="danger" />}
+          </div>
+        </div>
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose} disabled={saveMut.isPending}>取消</Button>
+          <Button onClick={() => saveMut.mutate()} disabled={saveMut.isPending || !balanced}>{saveMut.isPending ? '保存中…' : '保存期初'}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -400,11 +559,15 @@ export default function VouchersPage() {
 
   const [genOpen, setGenOpen] = useState(false)
   const [manualOpen, setManualOpen] = useState(false)
+  const [openingOpen, setOpeningOpen] = useState(false)
   const [detailId, setDetailId] = useState<number | null>(null)
   const [reverseTarget, setReverseTarget] = useState<Voucher | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<Voucher | null>(null)
   const { mutate: reverse, isPending: reversing } = useReverseVoucher()
   const { mutate: del, isPending: deleting } = useDeleteVoucher()
+  const { mutate: approveVoucher } = useApproveVoucher()
+  const { mutate: unapproveVoucher } = useUnapproveVoucher()
+  const { mutate: renumberVouchers, isPending: renumbering } = useRenumberVouchers()
 
   function doExport(format: 'generic' | 'kingdee') {
     downloadExport('/accounting/vouchers/export', { ...(period ? { period } : {}), format })
@@ -426,10 +589,16 @@ export default function VouchersPage() {
     ) },
     { key: 'actions', title: '操作', width: 140, render: (_v, row) => {
       const items: TableActionItem[] = []
+      if (canManage && row.status === 1 && row.isReversal !== 1) {
+        items.push({ label: '审核', onClick: () => approveVoucher(row.id, { onSuccess: () => toast.success(`凭证 ${row.voucherNo} 已审核`) }) })
+      }
+      if (canManage && row.status === 2) {
+        items.push({ label: '反审核', onClick: () => unapproveVoucher(row.id, { onSuccess: () => toast.success(`凭证 ${row.voucherNo} 已反审核`) }) })
+      }
       if (canManage && row.status !== 3 && row.isReversal !== 1) {
         items.push({ label: '冲销', destructive: true, afterMenuClose: true, onClick: () => setReverseTarget(row) })
       }
-      if (canManage && row.sourceType === 'manual' && !row.isReversal && !row.reversedId && row.status !== 3) {
+      if (canManage && row.sourceType === 'manual' && !row.isReversal && !row.reversedId && row.status === 1) {
         items.push({ label: '删除这张凭证', destructive: true, afterMenuClose: true, onClick: () => setDeleteTarget(row) })
       }
       return <TableActionsMenu rowLabel={row.voucherNo} primaryVariant="outline" primaryLabel="查看" onPrimaryClick={() => setDetailId(row.id)} items={items} />
@@ -455,6 +624,15 @@ export default function VouchersPage() {
               </DropdownMenu>
             )}
             <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
+            {canManage && (
+              <Button variant="outline" onClick={() => setOpeningOpen(true)}>期初建账</Button>
+            )}
+            {canManage && (
+              <Button variant="outline" disabled={renumbering} onClick={() => {
+                const targetPeriod = period || beijingPeriod()
+                renumberVouchers(targetPeriod, { onSuccess: (r) => toast.success(`${targetPeriod} 期间断号整理完成，更新 ${r.updated} 张凭证`) })
+              }}>整理断号</Button>
+            )}
             {canManage && <Button variant="outline" onClick={() => setGenOpen(true)}>生成本期凭证</Button>}
             {canManage && <Button variant="default" onClick={() => setManualOpen(true)}>手工录入</Button>}
           </div>
@@ -482,6 +660,7 @@ export default function VouchersPage() {
 
       <GenerateDialog open={genOpen} onClose={() => setGenOpen(false)} />
       <ManualDialog open={manualOpen} onClose={() => setManualOpen(false)} />
+      <OpeningBalanceDialog open={openingOpen} onClose={() => setOpeningOpen(false)} />
       <DetailDialog id={detailId} onClose={() => setDetailId(null)} />
 
       <VoucherQueryDialog

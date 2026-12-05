@@ -397,8 +397,9 @@ export default function ExpenseClaimsPage() {
           menu.push({ label: '驳回', afterMenuClose: true, onClick: () => openReject(c) })
         }
       }
-      if (c.status === 3 && canPay) {
-        menu.push({ label: '付款', afterMenuClose: true, onClick: () => { setPayTarget(c); setPayAccount(''); setPayOverdraftConfirmed(false) } })
+      if (c.status === 3) {
+        if (canPay) menu.push({ label: '付款', afterMenuClose: true, onClick: () => { setPayTarget(c); setPayAccount(''); setPayOverdraftConfirmed(false) } })
+        if (canCreate) menu.push({ label: '撤回为草稿', onClick: () => void act(PERMISSIONS.FINANCE_EXPENSE_CREATE, () => withdrawExpenseClaimApi(c.id), '已撤回为草稿') })
       }
       if (canCreate && [1, 2, 5].includes(c.status)) {
         menu.push({ label: '取消', onClick: () => void act(PERMISSIONS.FINANCE_EXPENSE_CREATE, () => cancelExpenseClaimApi(c.id), '已取消') })

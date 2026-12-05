@@ -15,7 +15,8 @@ import { usePaymentActions } from '@/components/shared/usePaymentActions'
 import { ReceiptPanel, type ReceiptPanelHandle } from '@/components/shared/ReceiptPanel'
 import { PaymentQueryDialog, PaymentQueryBar } from '@/components/shared/PaymentQueryDialog'
 import { EMPTY_PAYMENT_QUERY, type PaymentQueryValues } from '@/components/shared/paymentQuery'
-import { getPaymentsApi } from '@/api/payments'
+import { getPaymentsApi, batchConfirmPaymentsApi } from '@/api/payments'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { PaymentRecord } from '@/api/payments'
 import { IMMEDIATE_SETTLEMENT_TYPES } from '@/generated/status'
 import type { TableColumn } from '@/types'
@@ -93,6 +94,15 @@ export default function PaymentsView({ type }: { type: PaymentType }) {
   // 手工应付（无单据应付）的录入弹窗，仅应付页有
   const [createOpen, setCreateOpen] = useState(false)
   const { can } = usePermission()
+  const qc = useQueryClient()
+  const batchConfirmMut = useMutation({
+    mutationFn: (ids: number[]) => batchConfirmPaymentsApi(ids),
+    onSuccess: (res) => {
+      toast.success(`批量确认完成：已确认 ${res.confirmed} 笔`)
+      qc.invalidateQueries({ queryKey: ['payments'] })
+    },
+    onError: (e: Error) => toast.error(e.message || '批量确认失败'),
+  })
   // 核销 tab 的动作按钮挪到本页 PageHeader（与「按单登记」tab 对齐），通过 ref 触发面板内部动作
   const receiptRef = useRef<ReceiptPanelHandle>(null)
   const [filterSlot, setFilterSlot] = useState<HTMLDivElement | null>(null)
@@ -141,6 +151,9 @@ export default function PaymentsView({ type }: { type: PaymentType }) {
         <div className="flex flex-wrap items-center gap-1.5">
           <SoftStatusLabel label={r.statusName} tone={ST_TONE[v as number] ?? 'draft'} />
           {overdue && <SoftStatusLabel label="已逾期" tone="danger" />}
+          {(r.excessPaidAmount ?? 0) > 0 && (
+            <SoftStatusLabel label={`${isPayable ? '超付' : '溢收'} ${money(r.excessPaidAmount ?? 0)}`} tone="warning" />
+          )}
         </div>
       )
     }},
@@ -176,6 +189,14 @@ export default function PaymentsView({ type }: { type: PaymentType }) {
               导出 Excel
             </Button>
             <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
+            {isPayable && can(PERMISSIONS.PAYMENT_CONFIRM) && (data?.list ?? []).some(r => r.confirmStatus === 0) && (
+              <Button variant="outline" disabled={batchConfirmMut.isPending} onClick={() => {
+                const ids = (data?.list ?? []).filter(r => r.confirmStatus === 0).map(r => r.id)
+                if (ids.length) batchConfirmMut.mutate(ids)
+              }}>
+                {batchConfirmMut.isPending ? '确认中…' : '一键确认本页应付'}
+              </Button>
+            )}
             {isPayable && can(PERMISSIONS.PAYMENT_CREATE) && (
               <Button onClick={() => setCreateOpen(true)}>新建应付账款</Button>
             )}

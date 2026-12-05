@@ -2,7 +2,7 @@ import { payloadClient as client } from './client'
 import { withRequestKeyHeaders } from '@/lib/requestKey'
 import type { Pagination } from '@/types'
 
-export interface PaymentRecord { readonly orderId?:number|null; id:number; type:1|2; typeName:string; orderNo:string; partyName:string; totalAmount:number; paidAmount:number; balance:number; status:1|2|3; statusName:string; confirmStatus?:0|1; confirmedByName?:string|null; confirmedAt?:string|null; dueDate?:string; remark?:string; createdAt:string }
+export interface PaymentRecord { readonly orderId?:number|null; id:number; type:1|2; typeName:string; orderNo:string; partyName:string; totalAmount:number; paidAmount:number; balance:number; excessPaidAmount?:number; status:1|2|3; statusName:string; confirmStatus?:0|1; confirmedByName?:string|null; confirmedAt?:string|null; dueDate?:string; businessDate?:string|null; debitAccountCode?:string|null; creditAccountCode?:string|null; remark?:string; createdAt:string }
 export interface PaymentEntry { id:number; amount:number; paymentDate:string; method?:string; remark?:string; operatorName:string; createdAt:string }
 interface PaymentSummary { totalAmount:number; paidAmount:number; balance:number }
 interface SettlementDetail {
@@ -22,6 +22,10 @@ interface DebitAccountOption { code:string; name:string; category:number }
 export const getDebitAccountOptionsApi = () =>
   client.get<DebitAccountOption[]>('/payments/debit-account-options')
 
+/** 手工应收可选的贷方科目：默认账套下启用、可记账的明细科目（排除 1122） */
+export const getCreditAccountOptionsApi = () =>
+  client.get<DebitAccountOption[]>('/payments/credit-account-options')
+
 interface CreatePaymentParams {
   type: 1 | 2
   orderNo: string
@@ -32,9 +36,12 @@ interface CreatePaymentParams {
   settlementType: 1 | 2
   /** 不传则按结算方式推算：现结=当天，月结=当天+30 天 */
   dueDate?: string
+  businessDate?: string
   remark?: string
   /** 仅 type=1 有效：手工应付必填 */
   debitAccountCode?: string
+  /** 仅 type=2 有效：手工应收必填 */
+  creditAccountCode?: string
 }
 
 /**
@@ -53,6 +60,12 @@ export const payApi          = (id:number, d:object, requestKey:string, config?:
 export const getEntriesApi   = (id:number) => client.get<PaymentEntry[]>(`/payments/${id}/entries`)
 /** 财务确认应付结算金额（确认后才可登记付款） */
 export const confirmPaymentApi = (id:number) => client.post<{id:number;confirmStatus:1}>(`/payments/${id}/confirm`)
+export const batchConfirmPaymentsApi = (ids:number[]) => client.post<{confirmed:number;skipped:number}>('/payments/batch-confirm', { ids })
+export const convertExcessToAdvanceApi = (id:number, d: { amount?: number; businessDate?: string; remark?: string }, requestKey: string) =>
+  client.post<{ receiptId: number; receiptNo: string; amount: number }>(`/payments/${id}/convert-excess-to-advance`, d, { headers: withRequestKeyHeaders(requestKey) })
+export const createPaymentAdjustmentApi = (id:number, d: { adjustType: 'bad_debt' | 'discount' | 'rounding'; amount: number; accountCode?: string; businessDate?: string; reason: string }, requestKey: string) =>
+  client.post<{ id: number; adjustNo: string; amount: number }>(`/payments/${id}/adjustments`, d, { headers: withRequestKeyHeaders(requestKey) })
+export const voidManualPaymentApi = (id:number) => client.delete<{ id: number }>(`/payments/${id}`)
 export const getSettlementDetailApi = (id:number) => client.get<SettlementDetail>(`/payments/${id}/settlement-detail`, { skipGlobalError: true })
 
 // ── 账龄分析 ──────────────────────────────────────────────────────────────────
@@ -219,7 +232,16 @@ export const createStatementApi = (d: {
   recordIds: number[]; remark?: string
 }) => client.post<{ id:number; statementNo:string }>('/payments/statements', d)
 
+export const unallocateReceiptApi = (id: number, entryId: number, reason?: string) =>
+  client.post<{ receiptId: number; entryId: number; receiptBalance: number }>(`/payments/receipts/${id}/unallocate`, { entryId, reason })
+export const refundReceiptAdvanceApi = (id: number, d: { amount: number; accountId: number; refundDate?: string; remark?: string }, requestKey: string) =>
+  client.post<{ receiptId: number; receiptNo: string; refundAmount: number; balance: number }>(`/payments/receipts/${id}/refund`, d, { headers: withRequestKeyHeaders(requestKey) })
+
 export const confirmStatementApi = (id: number) => client.post<unknown>(`/payments/statements/${id}/confirm`)
 export const unlockStatementApi  = (id: number) => client.post<unknown>(`/payments/statements/${id}/unlock`)
+export const addStatementItemsApi = (id: number, recordIds: number[]) =>
+  client.post<{ id: number; addedCount: number }>(`/payments/statements/${id}/items`, { recordIds })
 export const removeStatementItemApi = (id: number, recordId: number) =>
   client.delete<unknown>(`/payments/statements/${id}/items/${recordId}`)
+export const deleteStatementApi = (id: number) =>
+  client.delete<unknown>(`/payments/statements/${id}`)

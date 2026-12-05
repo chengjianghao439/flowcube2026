@@ -3,8 +3,8 @@ import type { PaginatedData } from '@/types'
 import type {
   Account, CreateAccountParams, UpdateAccountParams,
   Voucher, GenerateStats, ReconciliationResult, CreateManualVoucherParams,
-  TrialBalance, AccountLedger, IncomeStatement, BalanceSheet, CashFlow,
-  Invoice, CreateInvoiceParams, AccountingPeriod,
+  TrialBalance, AccountLedger, AuxLedger, IncomeStatement, BalanceSheet, CashFlow,
+  Invoice, CreateInvoiceParams, AccountingPeriod, OpeningBalancesResponse, PeriodChecklist,
   BackfillApplication, BackfillOperationResult, BackfillListQuery, BackfillListResult,
 } from '@/types/accounting'
 
@@ -21,6 +21,16 @@ export interface AcctCompany {
   isActive: boolean
   remark: string | null
 }
+export interface ConsolidationElimination {
+  id: number
+  groupCompanyId: number
+  period: string
+  debitAccountCode: string
+  creditAccountCode: string
+  amount: number
+  summary: string | null
+  createdAt: string
+}
 export interface ConsolidatedBalanceSheet {
   period: string
   asOf: string
@@ -34,6 +44,13 @@ export interface ConsolidatedBalanceSheet {
   equityTotal: number
   liabEquityTotal: number
   balanced: boolean
+  eliminationCount?: number
+  fundOwnershipReview?: {
+    hasCrossCompanyUsage: boolean
+    accountCount: number
+    transactionCount: number
+    details: Array<{ accountId: number; accountName: string; companyId: number; txCount: number }>
+  }
 }
 export interface ConsolidatedIncome {
   period: string
@@ -44,14 +61,23 @@ export interface ConsolidatedIncome {
   revenueTotal: number
   expenseTotal: number
   netProfit: number
+  eliminationCount?: number
 }
 export const listCompaniesApi = (params?: object) => apiClient.get<PaginatedData<AcctCompany>>('/accounting/companies', { params })
-export const createCompanyApi = (data: { code: string; name: string; isGroup?: boolean; parentId?: number | null }) =>
+export const createCompanyApi = (data: { code: string; name: string; taxNo?: string | null; isGroup?: boolean; parentId?: number | null; startPeriod?: string | null; remark?: string | null }) =>
   apiClient.post<{ id: number; code: string }>('/accounting/companies', data)
+export const updateCompanyApi = (id: number, data: Partial<{ name: string; taxNo: string | null; isGroup: boolean; parentId: number | null; startPeriod: string | null; remark: string | null; isActive: boolean }>) =>
+  apiClient.put<unknown>(`/accounting/companies/${id}`, data)
 export const getConsolidatedBalanceSheetApi = (groupId: number, period: string) =>
   apiClient.get<ConsolidatedBalanceSheet>('/accounting/consolidation/balance-sheet', { params: { groupId, period } })
 export const getConsolidatedIncomeApi = (groupId: number, period: string) =>
   apiClient.get<ConsolidatedIncome>('/accounting/consolidation/income', { params: { groupId, period } })
+export const listConsolidationEliminationsApi = (groupId: number, period: string) =>
+  apiClient.get<ConsolidationElimination[]>('/accounting/consolidation/eliminations', { params: { groupId, period } })
+export const createConsolidationEliminationApi = (data: { groupCompanyId: number; period: string; debitAccountCode: string; creditAccountCode: string; amount: number; summary?: string | null }) =>
+  apiClient.post<{ id: number }>('/accounting/consolidation/eliminations', data)
+export const deleteConsolidationEliminationApi = (id: number) =>
+  apiClient.delete<unknown>(`/accounting/consolidation/eliminations/${id}`)
 
 const BASE = '/accounting/accounts'
 
@@ -110,10 +136,30 @@ export const createManualVoucherApi = async (d: CreateManualVoucherParams) =>
 export const reverseVoucherApi = async (id: number) =>
   apiClient.post<{ id: number; voucherNo: string }>(`${VBASE}/${id}/reverse`, {})
 
+export const approveVoucherApi = async (id: number) =>
+  apiClient.post<{ id: number; status: number }>(`${VBASE}/${id}/approve`, {})
+
+export const unapproveVoucherApi = async (id: number) =>
+  apiClient.post<{ id: number; status: number }>(`${VBASE}/${id}/unapprove`, {})
+
+export const renumberVouchersApi = async (period: string) =>
+  apiClient.post<{ period: string; updated: number }>(`${VBASE}/renumber`, { period })
+
 export const deleteVoucherApi = async (id: number) => { await apiClient.delete(`${VBASE}/${id}`) }
+
+// ── 期初建账余额 ──────────────────────────────────────────────────────────
+export const getOpeningBalancesApi = async () =>
+  apiClient.get<OpeningBalancesResponse>('/accounting/opening-balances')
+export const saveOpeningBalancesApi = async (items: Array<{ accountId: number; openingDebit: number; openingCredit: number; remark?: string | null }>) =>
+  apiClient.put<{ saved: number; balanced: boolean }>('/accounting/opening-balances', { items })
 
 // ── 会计期间 / 期末结转 ──────────────────────────────────────────────────
 export const getPeriodsApi = async () => apiClient.get<AccountingPeriod[]>('/accounting/periods')
+export const getPeriodChecklistApi = async (period: string) => apiClient.get<PeriodChecklist>(`/accounting/periods/${period}/checklist`)
+export const closePendingPropertyApi = async (period: string) =>
+  apiClient.post<{ period: string; closed: boolean; amount: number; voucherNo?: string }>(`/accounting/periods/${period}/close-pending-property`, {})
+export const transferVatApi = async (period: string) =>
+  apiClient.post<{ period: string; transferred: boolean; payableVat: number; voucherNo?: string }>(`/accounting/periods/${period}/transfer-vat`, {})
 export const generateClosingVouchersApi = async (period: string, config?: Parameters<typeof apiClient.post>[2]) =>
   apiClient.post<{ period: string; results: Array<{ kind: string; created?: boolean; updated?: boolean }> }>('/accounting/periods/generate-closing', { period }, config)
 export const closePeriodApi = async (period: string, config?: Parameters<typeof apiClient.post>[2]) => apiClient.post<{ period: string }>('/accounting/periods/close', { period }, config)
@@ -126,8 +172,15 @@ export const getReconciliationApi = async () =>
 export const getTrialBalanceApi = async (period: string) =>
   apiClient.get<TrialBalance>(`/accounting/ledger/trial-balance?period=${period}`)
 
-export const getAccountLedgerApi = async (accountId: number, period: string) =>
-  apiClient.get<AccountLedger>(`/accounting/ledger/account/${accountId}?period=${period}`)
+export const getAccountLedgerApi = async (accountId: number, period: string, opts?: { auxId?: number | null; auxName?: string | null }) => {
+  const q = new URLSearchParams({ period })
+  if (opts?.auxId != null) q.set('auxId', String(opts.auxId))
+  if (opts?.auxName) q.set('auxName', opts.auxName)
+  return apiClient.get<AccountLedger>(`/accounting/ledger/account/${accountId}?${q.toString()}`)
+}
+
+export const getAuxLedgerApi = async (period: string, accountCode = '1122') =>
+  apiClient.get<AuxLedger>(`/accounting/ledger/aux?period=${period}&accountCode=${encodeURIComponent(accountCode)}`)
 
 export const getIncomeStatementApi = async (period: string) =>
   apiClient.get<IncomeStatement>(`/accounting/reports/income?period=${period}`)
@@ -150,8 +203,8 @@ export const getInvoicesApi = async (params: InvoiceQuery = {}) => {
 }
 export const createInvoiceApi = async (d: CreateInvoiceParams) => apiClient.post<{ id: number }>(`${IBASE}`, d)
 export const updateInvoiceApi = async (id: number, d: Partial<CreateInvoiceParams>) => { await apiClient.put(`${IBASE}/${id}`, d) }
-export const changeInvoiceStatusApi = async (id: number, action: 'certify' | 'deduct' | 'redFlush') =>
-  apiClient.post<{ status: number }>(`${IBASE}/${id}/status`, { action })
+export const changeInvoiceStatusApi = async (id: number, action: 'certify' | 'deduct' | 'redFlush', certifiedAt?: string | null) =>
+  apiClient.post<{ status: number; certifiedAt?: string }>(`${IBASE}/${id}/status`, { action, ...(certifiedAt ? { certifiedAt } : {}) })
 export const deleteInvoiceApi = async (id: number) => { await apiClient.delete(`${IBASE}/${id}`) }
 
 // ── 跨期补录审批（任务 7 第二期） ────────────────────────────────────────
