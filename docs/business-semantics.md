@@ -1,5 +1,11 @@
 # 核心业务语义
 
+## 2026-12-05 财务全链路退货解耦与入库运费去向语义（`codex/finance-full-loop`）
+
+- **退货与退款解耦（先退货、后转信用余额，自由退款或抵扣）**：销售退货与采购退货执行时允许 `paid_amount > new_total` 不再 409 硬阻断仓库收货/出库；退货按实际合格量冲减账款总额后，超出净额的已收/已付自动留痕为 `excessPaidAmount`（`balance` 夹断至 0），财务可在账款页一键「转客户预收 / 供应商预付余额（`POST /api/payments/:id/convert-excess-to-advance`，零现金流，可抵扣后续订单）」，或发起现金退款（客户退款单强制制单与确认分离，供应商退款放开 `PR status IN (1, 2, 3)` 并修复 `findById` 状态误判）。
+- **采购入库运费去向与严格不含税成本红线**：延续「`avg_cost` 与 `1405 库存商品` 严格按不含税计算、入库运费永不计入商品成本」原则；`inbound_tasks` 新增 `freight_settlement_mode`（`none`/`supplier_ap`/`carrier_pool`/`expense_claim`）与 `freight_payable_id`，选择 `supplier_ap`/`carrier_pool` 且 `freight_amount > 0` 时，上架审核结算同事务自动挂入 `6601` 费用应付，避免运费沦为备注孤岛。
+- **授信敞口与对账投影自洽**：`creditExposure.js` 在途敞口按未发商品数量占比净额计算（不再因部分退货倒涨）并扣减客户未核销预收余额 `payment_receipts.balance`；`sale.shipment-command.js` 与 `logistics.freight.js` 写 `payment_records` 时遵循「对账单→账款」锁序并同事务调用 `refreshSettlement`，消除核销/退款预览 409 死锁。
+
 ## 2026-12-05 销售全链路闭环优化（`codex/sale-loop-optimization`）
 
 - **销售订单授信/改单/主数据闭环**：`sale.service.js` 占库期（2/6）与执行期（3）改单增额统一通过 `assertCreditForAdjustedOrder`（锁定客户行校验信用额度与有效超额审批，防改单增额绕过信控）；重建明细后调用 `syncExpectedBindingsAfterRebuild` 保持 `sale_order_expected_bindings.sale_order_item_id` 有效关联；占库期改单若删除全部已占明细自动退回草稿(1)并保持批次写入 `VALUES ?`；`requestAdjustment` 对普通单与套单统一拒绝修改头字段（`SALE_ADJUSTMENT_HEADER_READ_ONLY`）；`releaseStock` 按 `(product_id, warehouse_id)` 升序释放防 AB-BA 死锁；`cancel` 部分发货结案同步更新 `entry_qty` 并自动取消未完结超额授信申请（`cancelPendingCreditOverrides`）；`deleteOrder` 对存在待退回/待改单确认任务的普通单与套单统一拒绝删除；`price-lists.service.js` 打通 `bindCustomer` 绑定专属价格表 `price_list_id`、更新同步客户名与防删在用价格表（`409 PRICE_LIST_IN_USE`）；`customers.service.js` 补查资金/收款/授信表引用，授信变更审计入事务，并新增 `GET /api/customers/:id/performance` 与 ERP「客户绩效」弹窗。

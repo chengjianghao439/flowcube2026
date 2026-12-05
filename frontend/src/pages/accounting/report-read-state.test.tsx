@@ -26,6 +26,7 @@ function failure(status = 503) { return new Response(JSON.stringify({ success: f
 function success(url: URL) {
   const period = url.searchParams.get('period')
   if (url.pathname.endsWith('/companies')) return response({ list: [company], pagination: { page: 1, pageSize: 50, total: 1 } })
+  if (url.pathname.endsWith('/eliminations')) return response([])
   if (url.pathname.endsWith('/balance-sheet')) return response({ ...balance, period, companies: [company] })
   if (url.pathname.includes('/consolidation/')) return response({ ...consolidatedIncome, period })
   return response({ period, rows: [{ name: '合成报表项目', amount: 91.23 }], profit: 91.23, net: 91.23 })
@@ -33,6 +34,9 @@ function success(url: URL) {
 const transport = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
   const request = typeof input === 'object' && 'url' in input ? input : new Request(input, init)
   const url = new URL(request.url)
+  if (request.method === 'GET' && url.pathname === '/api/accounting/consolidation/eliminations') {
+    return response([])
+  }
   if (request.method === 'GET' && /^\/api\/accounting\/(reports\/(income|balance-sheet|cash-flow)|consolidation\/(income|balance-sheet)|companies)$/.test(url.pathname)) {
     reads.push({ path: url.pathname, period: url.searchParams.get('period'), company: request.headers.get('X-Company-Id') })
     return respond(url)

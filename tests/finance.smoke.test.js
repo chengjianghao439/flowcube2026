@@ -63,6 +63,7 @@ async function seedRecord(http, token, pool, { type, partyName, amount, settleme
       // 任务 3b 起手工应付必须指定借方科目（缺科目这笔负债入不了账，只能挂在勾稽里当待处理差异）。
       // 夹具统一给管理费用 6602：本文件测的是收付款与财务确认流程，科目只影响凭证归属，不影响被测路径。
       debitAccountCode: type === 1 ? '6602' : undefined,
+      creditAccountCode: type === 2 ? '6051' : undefined,
       remark: 'finance smoke',
     },
   })
@@ -863,11 +864,13 @@ async function scenarioRecordPayment(ctx, log, token, accountId) {
   const party = randomRef('直付客户')
 
   // 浮点尾款：299.70 分两笔 199.80 + 99.90。JS 里 199.80+99.90=299.70000000000005，
-  // 严格 > 会把合法尾款误拒；容差修复(+1e-6)后应能结清。
+  // 严格 > 会把合法尾款误拒；容差修复(+1e-6)后应能结清。同时验证缺 accountId 被 400 PAYMENT_ACCOUNT_REQUIRED 拒绝。
   const rec = await seedRecord(http, token, pool, { type: 2, partyName: party, amount: 299.70 })
-  const p1 = await http.post(`/api/payments/${rec}/pay`, { token, json: { amount: 199.80, paymentDate: today() } })
+  const pNoAcct = await http.post(`/api/payments/${rec}/pay`, { token, json: { amount: 10, paymentDate: today() } })
+  log.assert('★ 缺资金账户按单收款被 400 拒绝（封堵无账户资金绕过）', pNoAcct.status === 400, `status=${pNoAcct.status}`)
+  const p1 = await http.post(`/api/payments/${rec}/pay`, { token, json: { amount: 199.80, paymentDate: today(), accountId } })
   log.assert('首笔部分收款成功', p1.ok, `status=${p1.status} ${JSON.stringify(p1.data?.message || '')}`)
-  const p2 = await http.post(`/api/payments/${rec}/pay`, { token, json: { amount: 99.90, paymentDate: today() } })
+  const p2 = await http.post(`/api/payments/${rec}/pay`, { token, json: { amount: 99.90, paymentDate: today(), accountId } })
   log.assert('★ 浮点尾款 99.90 能被接受（严格 > 会误拒）', p2.ok, `status=${p2.status} ${JSON.stringify(p2.data?.message || '')}`)
   const r0 = await getRecord(pool, rec)
   log.assert('★ 尾款付清后 status=已收清、balance=0（不卡在部分付）',
@@ -876,7 +879,7 @@ async function scenarioRecordPayment(ctx, log, token, accountId) {
   // 幂等：同一 X-Request-Key 连发两次，只登记一次
   const rec2 = await seedRecord(http, token, pool, { type: 2, partyName: party, amount: 500 })
   const key = randomRef('KEY')
-  const body = { amount: 200, paymentDate: today() }
+  const body = { amount: 200, paymentDate: today(), accountId }
   const f1 = await http.post(`/api/payments/${rec2}/pay`, { token, headers: { 'X-Request-Key': key }, json: body })
   const f2 = await http.post(`/api/payments/${rec2}/pay`, { token, headers: { 'X-Request-Key': key }, json: body })
   log.assert('首次登记成功', f1.ok, `status=${f1.status}`)
@@ -922,8 +925,8 @@ async function scenarioAging(ctx, log, token) {
   const cur_0 = bucketAmt(b0, 'current')
 
   // 逾期 100 天 1000 元 + 未到期(+10天) 500 元
-  await http.post('/api/payments', { token, json: { type: 2, orderNo: randomRef('AR'), partyName: party, totalAmount: 1000, dueDate: dateOffset(-100) } })
-  await http.post('/api/payments', { token, json: { type: 2, orderNo: randomRef('AR'), partyName: party, totalAmount: 500, dueDate: dateOffset(10) } })
+  await http.post('/api/payments', { token, json: { type: 2, orderNo: randomRef('AR'), partyName: party, totalAmount: 1000, dueDate: dateOffset(-100), creditAccountCode: '6051' } })
+  await http.post('/api/payments', { token, json: { type: 2, orderNo: randomRef('AR'), partyName: party, totalAmount: 500, dueDate: dateOffset(10), creditAccountCode: '6051' } })
 
   const after = await http.get('/api/payments/aging?topLimit=2000', { token })
   const b1 = after.data?.data?.receivable

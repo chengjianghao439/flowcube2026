@@ -70,8 +70,9 @@ function connection(f) {
       if (/SELECT pr.id,pr.order_id/.test(sql)) return [f.payables]
       if (/pr.order_id AS poId/.test(sql)) return [f.purchase]
       if (/pr.debit_account_code,/.test(sql)) return [f.manual]
-      if (/FROM fin_invoices/.test(sql)) return [[]]
-      if (/FROM inventory_disposal_orders/.test(sql)) return [[]]
+      if (/FROM fin_invoices|FROM fin_invoice_allocations/.test(sql)) return [[]]
+      if (/FROM inventory_disposal_orders|FROM inventory_checks/.test(sql)) return [[]]
+      if (/FROM finance_period_backfills|FROM fixed_assets/.test(sql)) return [[{ cnt: 0 }]]
       if (/SELECT id, code, name(?:, is_leaf)? FROM acct_accounts/.test(sql)) return [f.accounts]
       throw Error('Unexpected offline SQL: ' + sql)
     },

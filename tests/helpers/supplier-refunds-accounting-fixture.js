@@ -107,9 +107,10 @@ async function fixture(amount='4.0000',gross='100.0000',options={}) {
     }
     if(sql.startsWith('SELECT pr.id,pr.order_id,pr.created_at,pr.debit_account_code,'))return [[]]
     // Finite original domains have no rows in this accounting projection fixture.
-    if(sql.startsWith('SELECT f.source_id AS id, COALESCE(SUM(f.tax_amount),0) tax FROM fin_invoices f')){assert.match(sql,/f.company_id = \?/);assert.equal(args.length,1);return [[]]}
+    if(sql.startsWith('SELECT f.source_id AS id, COALESCE(SUM(f.tax_amount),0) tax FROM fin_invoices f')||sql.startsWith('SELECT f.id AS invoiceId, f.invoice_no, f.source_id AS soId')||sql.startsWith('SELECT f.id, f.invoice_no, f.tax_amount, f.source_type')){assert.match(sql,/f.company_id = \?/);assert.equal(args.length,1);return [[]]}
     if(sql.startsWith('SELECT pr.order_id AS poId,')){assert.match(sql,/FROM payment_records pr JOIN purchase_orders po/);return [[]]}
-    if(sql.startsWith('SELECT t.id AS txnId,')){assert.match(sql,/WHERE t.biz_type IN \(1, 2, 3, 5\) AND fa.company_id = \?$/);assert.equal(args[0],1);return [[]]}
+    if(sql.startsWith('SELECT t.id AS txnId,')){assert.match(sql,/WHERE t.biz_type IN \(1, 2, 3, 5(?:, 7, 10)?\) AND fa.company_id = \?$/);assert.equal(args[0],1);return [[]]}
+    if(sql.startsWith('SELECT id, adjust_no, party_type,'))return [[]]
     if(sql.startsWith('SELECT id, return_no, supplier_id, supplier_name, total_amount, updated_at AS vdate FROM purchase_returns')){assert.match(sql,/WHERE status = 3 AND deleted_at IS NULL/);return [[]]}
     if(sql.startsWith('SELECT sr.id, sr.sale_order_id, sr.return_no, sr.customer_id,')){assert.match(sql,/WHERE sr.status = 3 AND sr.deleted_at IS NULL/);return [[]]}
     if(sql.startsWith('SELECT sri.id FROM sale_return_items sri JOIN sale_returns sr'))return [[]]
@@ -117,7 +118,7 @@ async function fixture(amount='4.0000',gross='100.0000',options={}) {
     if(sql.startsWith('SELECT r.*,sri.return_id,sri.sale_item_id'))return [[]]
     if(sql.startsWith('SELECT COUNT(*) AS missing FROM sale_return_items sri'))return [[{missing:0}]]
     if(sql.startsWith('SELECT ic.id, ic.check_no,')){assert.match(sql,/WHERE ic.status = 2 AND ic.deleted_at IS NULL/);return [[]]}
-    if(sql.startsWith('SELECT pr.id, pr.order_no, pr.party_name,')){assert.match(sql,/pr.order_id IS NULL AND pr.debit_account_code IS NOT NULL$/);return [[]]}
+    if(sql.startsWith('SELECT pr.id, pr.order_no, pr.party_name,')){assert.match(sql,/pr.order_id IS NULL AND pr.(debit|credit)_account_code IS NOT NULL$/);return [[]]}
     if(sql==='SELECT source_id,source_period,source_no,voucher_date FROM acct_vouchers WHERE company_id=? AND source_type=? AND source_id IS NOT NULL'){assert.equal(args[1],'purchase_settle');return [[]]}
     if(sql==='SELECT period FROM acct_periods WHERE company_id=? AND status=2 FOR UPDATE')return [state.acct_periods.filter(p=>p.company_id===args[0]&&p.status===2).map(p=>({period:p.period}))]
     if(sql.startsWith('SELECT a.code, a.name, a.category, a.balance_dir,')){assert.match(sql,/a.category IN \(4, 5, 6\)/);return [[]]}
@@ -136,7 +137,7 @@ async function fixture(amount='4.0000',gross='100.0000',options={}) {
       return [[{s:'100.00'}]]
     }
     if(sql.startsWith('SELECT COALESCE(SUM(CASE WHEN direction=')){assert.ok(!sql.includes('supplier_refund_in'));return [[{s:'100.00'}]]}
-    if(sql==='SELECT COALESCE(SUM(total_amount),0) s FROM payment_records WHERE type=1'||sql==='SELECT COALESCE(SUM(total_amount),0) s FROM payment_records WHERE type=2 AND order_id IS NOT NULL')return [[{s:'100.00'}]]
+    if(sql==='SELECT COALESCE(SUM(total_amount),0) s FROM payment_records WHERE type=1'||sql==='SELECT COALESCE(SUM(total_amount),0) s FROM payment_records WHERE type=2 AND (order_id IS NOT NULL OR credit_account_code IS NOT NULL)'||sql==='SELECT COALESCE(SUM(total_amount),0) s FROM payment_records WHERE type=2 AND order_id IS NOT NULL')return [[{s:'100.00'}]]
     if(sql.startsWith('SELECT COALESCE(SUM(CASE WHEN pr.debit_account_code IS NULL'))return [[{total:0,unclassified:0,unclassified_count:0,uncovered:0,uncovered_count:0}]]
     if(sql==='SELECT * FROM finance_account_transactions WHERE backfill_id IN (?) ORDER BY id'){
       assert.equal(args.length,1)
@@ -162,9 +163,12 @@ async function fixture(amount='4.0000',gross='100.0000',options={}) {
       assert.equal(args[0],1);events.push('company:X');fail.companyGate?.(state);return [[{id:1}]]
     }
     if(sql==='SELECT status FROM acct_periods WHERE period = ? AND company_id = ? FOR SHARE'||sql==='SELECT status FROM acct_periods WHERE period = ? AND company_id = ? FOR UPDATE')return [state.acct_periods.filter(p=>p.period===args[0]&&p.company_id===args[1]).map(p=>({status:p.status}))]
+    if(sql.includes('FROM acct_periods WHERE company_id = ? AND period < ?')||sql.includes('FROM acct_periods WHERE company_id = ? AND period > ?')||sql.includes('FROM acct_periods WHERE company_id=? AND status=2'))return [[]]
     if(sql.includes('FROM purchase_returns pr')||sql.startsWith('SELECT id, return_no, purchase_order_id, supplier_id, supplier_name, total_amount, COALESCE(executed_at, updated_at) AS vdate FROM purchase_returns'))return [[]]
-    if(sql.includes('FROM inventory_disposal_orders'))return [[]]
-    if(sql.includes("e.account_code = '1405'"))return [[{s:0}]]
+    if(sql.includes('FROM inventory_disposal_orders')||sql.includes('FROM inventory_checks')||sql.includes('FROM fin_invoice_allocations'))return [[]]
+    if(sql.includes('FROM finance_period_backfills WHERE company_id')||sql.includes('FROM fixed_assets fa'))return [[{cnt:0}]]
+    if(sql.startsWith('SELECT pr.id,pr.order_id,COALESCE(pr.business_date,pr.created_at)'))return [[]]
+    if(sql.includes("e.account_code = '1405'")||sql.includes('acct_opening_balances')||sql.includes('SUM(current_balance)')||sql.includes('t.biz_type = 4'))return [[{s:0}]]
     if(sql.includes('FROM inventory_containers c')&&sql.includes('JOIN product_items p'))return [[{s:0,active_count:0}]]
     if(sql.startsWith('SELECT sr.id, sr.sale_order_id, sr.return_no, sr.customer_id, sr.customer_name,'))return [[]]
     if(sql.startsWith('SELECT COUNT(*) AS missing FROM sale_return_items sri JOIN sale_returns sr'))return [[{missing:0}]]

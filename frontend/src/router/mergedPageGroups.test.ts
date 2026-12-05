@@ -20,9 +20,14 @@ test('已取消页内合并 Tab，所有原合并视图均作为独立路由与�
   expect(new Set(keys).size).toBe(paths.length)
 })
 
-test('会计菜单已精简移除，发票管理保留在财务菜单下', () => {
+test('会计一级导航已开放 8 个核心总账/报表/结账/报税/固资/合并入口，发票管理保留在财务菜单下', () => {
   const sections = buildTopNavSections()
-  expect(sections.find(s => s.label === '会计')).toBeUndefined()
+  const accounting = sections.find(s => s.label === '会计')
+  expect(accounting?.kind).toBe('menu')
+  if (accounting?.kind !== 'menu') throw new Error('会计菜单缺失')
+  for (const p of ['/accounting/accounts', '/accounting/vouchers', '/accounting/ledger', '/accounting/reports', '/accounting/periods', '/accounting/tax', '/accounting/fixed-assets', '/accounting/consolidation']) {
+    expect(accounting.children.some(item => item.path === p)).toBe(true)
+  }
   const finance = sections.find(s => s.label === '财务')
   expect(finance?.kind).toBe('menu')
   if (finance?.kind !== 'menu') throw new Error('财务菜单缺失')

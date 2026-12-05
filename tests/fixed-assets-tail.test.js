@@ -42,7 +42,8 @@ function fixture({ cost = 100, rate = .05, months = 6, source = original, closed
         return [{ insertId: disposals.length }]
       }
       if (sql.startsWith('UPDATE fixed_assets SET status = 3')) {
-        const [date, type, income, target] = p
+        const [date, type, income] = p
+        const target = p.at(-1)
         assert.equal(target, asset.id)
         Object.assign(asset, { status: 3, dispose_date: date, dispose_type: type, dispose_income: income })
         return [{ affectedRows: 1 }]
@@ -152,7 +153,7 @@ test('账套期间闸门仍在读取/锁定资产之前，关闭期间不写资�
 })
 
 test('凭证失败仍回滚本次台账及状态，保留先前5期原值', async () => {
-  const f = fixture({ failVoucher: spec => spec.voucherDate === '2099-06-28' })
+  const f = fixture({ failVoucher: spec => spec.voucherDate === '2099-06-30' })
   for (const period of six.slice(0, 5)) await f.run(period)
   const before = f.facts()
   await assert.rejects(f.run('209906'), { code: 'FIXTURE_VOUCHER_FAILURE' })

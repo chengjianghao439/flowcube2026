@@ -24,6 +24,7 @@ function reports(byCompany = { 1: [] }, failure = null) {
       return [Object.keys(byCompany).map(id => ({ id: Number(id), code: `C${id}`, name: `合成账套${id}` }))]
     }
     if (sql.includes('AS voucher_count')) return [[]]
+    if (sql.includes('FROM acct_consolidation_eliminations')) return [[]]
     assert.match(sql, /FROM acct_accounts a/)
     assert.match(sql, /a\.company_id\s*=\s*\?/)
     assert.match(sql, /a\.is_leaf\s*=\s*1/)

@@ -9,12 +9,14 @@ const { createRequire } = require('node:module')
 const source = path.join(__dirname, '../backend/src/modules/accounting/accounting.ledger.service.js')
 const plain = value => JSON.parse(JSON.stringify(value))
 const normalized = sql => sql.replace(/\s+/g, ' ').trim()
-const expectedSql = 'SELECT biz_type, direction, COALESCE(SUM(amount),0) amt FROM finance_account_transactions WHERE happened_at BETWEEN ? AND ? GROUP BY biz_type, direction'
+const expectedSql = 'SELECT t.biz_type, t.direction, COALESCE(SUM(t.amount),0) amt FROM finance_account_transactions t JOIN finance_accounts fa ON fa.id = t.account_id WHERE fa.company_id = ? AND t.happened_at BETWEEN ? AND ? GROUP BY t.biz_type, t.direction'
 function fixture(rows = [], queryError = null) {
   const calls = []
   const pool = { query: async (sql, params) => {
-    calls.push({ sql: normalized(sql), params: plain(params) })
-    assert.equal(normalized(sql), expectedSql, 'period-only company-wide cash query must not join allocations or filter current accounts')
+    const norm = normalized(sql)
+    if (norm.includes('initialOpening')) return [[{ initialOpening: 0, preNet: 0 }]]
+    calls.push({ sql: norm, params: plain(params) })
+    assert.equal(norm, expectedSql, 'company-scoped cash flow query must filter by finance_accounts.company_id and happened_at')
     if (queryError) throw queryError
     return [plain(typeof rows === 'function' ? rows(params) : rows)]
   } }
@@ -118,15 +120,15 @@ test('negative legacy aggregate retains original Math.round tie direction withou
 for (const [period, expected] of [['202402', ['2024-02-01', '2024-02-29']], ['202502', ['2025-02-01', '2025-02-28']], ['202612', ['2026-12-01', '2026-12-31']]]) {
   test(`DATE closed window ${period} binds first and final day`, async () => {
     const f = fixture([row(6, 1, '0.0100')]); const result = await f.service.getCashFlow({ period })
-    assert.deepEqual(f.calls[0].params, expected)
+    assert.deepEqual(f.calls[0].params, [1, ...expected])
     assert.equal(result.start, expected[0]); assert.equal(result.end, expected[1]); assertNet(result, 0.01)
   })
 }
-test('current company-wide source survives company switch; no account/type/active/warehouse dimension is silently added', async () => {
+test('Option A company isolation passes exact companyId to cash flow query', async () => {
   const rows = [row(6, 1, '12.3400'), row(1, 1, '7.6600')]
   for (const companyId of [1, 2]) {
     const f = fixture(rows); const result = await f.service.getCashFlow({ period: '202610', companyId })
-    assert.deepEqual(f.calls[0].params, ['2026-10-01', '2026-10-31'])
+    assert.deepEqual(f.calls[0].params, [companyId, '2026-10-01', '2026-10-31'])
     assertNet(result, 20)
   }
 })
@@ -139,7 +141,7 @@ test('happened_at SQL parameters drive a finite period model across accounts, in
     { id: 4, accountId: 8, happenedAt: '2026-11-01', cents: 900n, voucherDate: '2026-10-31', refundStatus: 3 },
   ]
   let selected
-  const f = fixture(([start, end]) => {
+  const f = fixture(([_cid, start, end]) => {
     selected = data.filter(x => x.happenedAt >= start && x.happenedAt <= end)
     const cents = selected.reduce((sum, x) => sum + x.cents, 0n)
     return [row(6, 1, `${cents / 100n}.${String(cents % 100n).padStart(2, '0')}00`)]

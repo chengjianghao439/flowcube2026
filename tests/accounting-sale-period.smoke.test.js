@@ -13,9 +13,8 @@ async function fixture(fn, { persist = false } = {}) {
   await conn.beginTransaction()
   const insert = async (sql, args = []) => Number((await conn.query(sql, args))[0].insertId)
   try {
-    const companyId = await insert('INSERT INTO acct_companies(code,name) VALUES (?,?)', [unique(), '跨期回归账套'])
-    const [accounts] = await conn.query('SELECT * FROM acct_accounts WHERE company_id=1')
-    for (const a of accounts) await conn.query(`INSERT INTO acct_accounts(company_id,code,name,category,balance_dir,is_leaf) VALUES (?,?,?,?,?,?)`, [companyId,a.code,a.name,a.category,a.balance_dir,a.is_leaf])
+    // 多账套定位 A（单主体进销存）：销售单仅属于主经营账套 company_id=1，子账套严禁克隆主账套销售凭证
+    const companyId = 1
     const wh = await insert("INSERT INTO inventory_warehouses(code,name) VALUES (?,'跨期回归仓')", [unique()])
     const prod = await insert("INSERT INTO product_items(code,name,unit) VALUES (?,'跨期回归商品','个')", [unique()])
     const orderNo = unique()
@@ -42,13 +41,12 @@ async function fixture(fn, { persist = false } = {}) {
     await conn.rollback()
     try {
       if (persist && saved) {
-        const {companyId,orderId,prod,wh} = saved
-        await conn.query('DELETE FROM acct_closing_details WHERE company_id=?',[companyId])
-        await conn.query('DELETE FROM acct_voucher_entries WHERE voucher_id IN (SELECT id FROM acct_vouchers WHERE company_id=?)',[companyId])
-        await conn.query('DELETE FROM acct_vouchers WHERE company_id=?',[companyId])
-        await conn.query('DELETE FROM acct_periods WHERE company_id=?',[companyId])
-        await conn.query('DELETE FROM acct_accounts WHERE company_id=?',[companyId])
-        await conn.query('DELETE FROM acct_companies WHERE id=?',[companyId])
+        const {companyId,orderId,orderNo,prod,wh} = saved
+        await conn.query("DELETE FROM acct_closing_details WHERE company_id=? AND period IN ('209708','209709','209710')",[companyId])
+        await conn.query("DELETE FROM acct_voucher_entries WHERE voucher_id IN (SELECT id FROM acct_vouchers WHERE company_id=? AND (source_no=? OR period IN ('209708','209709','209710')))",[companyId,orderNo])
+        await conn.query("DELETE FROM acct_vouchers WHERE company_id=? AND (source_no=? OR period IN ('209708','209709','209710')) AND is_reversal=1",[companyId,orderNo])
+        await conn.query("DELETE FROM acct_vouchers WHERE company_id=? AND (source_no=? OR period IN ('209708','209709','209710'))",[companyId,orderNo])
+        await conn.query("DELETE FROM acct_periods WHERE company_id=? AND period IN ('209708','209709','209710')",[companyId])
         await conn.query('DELETE FROM warehouse_task_items WHERE task_id IN (SELECT id FROM warehouse_tasks WHERE sale_order_id=?)',[orderId])
         await conn.query('DELETE FROM warehouse_tasks WHERE sale_order_id=?',[orderId])
         await conn.query('DELETE FROM payment_records WHERE type=2 AND order_id=?',[orderId])
@@ -251,7 +249,7 @@ test('同账套并发全量生成：只生成一次，无重复期间来源和�
   assert.ok(rows.every(r=>Number(r.source_id)===f.orderId))
 }, { persist: true }))
 
-test('同一业务在不同账套独立生成，闭期和历史根不跨账套抵扣', () => fixture(async f => {
+test('多账套定位A：子账套严禁克隆主账套销售凭证，主账套闭期与历史根按期生效', () => fixture(async f => {
   await oldRoot(f,50)
   await oldRoot(f,15,'sale_cogs')
   await closeAugust(f)
@@ -259,12 +257,14 @@ test('同一业务在不同账套独立生成，闭期和历史根不跨账套�
   await f.conn.query(`INSERT INTO acct_accounts(company_id,code,name,category,balance_dir,is_leaf)
     SELECT ?,code,name,category,balance_dir,is_leaf FROM acct_accounts WHERE company_id=?`,[other,f.companyId])
   const stats = await engine.generateVouchers(f.conn,{companyId:other})
-  assert.ok(stats.created>=4)
+  const [[subCnt]] = await f.conn.query("SELECT COUNT(*) n FROM acct_vouchers WHERE company_id=? AND source_no=?",[other,f.orderNo])
+  assert.equal(Number(subCnt.n),0,'子账套(companyId>1)不得克隆主账套销售单凭证')
+  assert.equal(stats.created,0)
   await f.generate('209709')
   const [rows] = await f.conn.query(`SELECT v.company_id,v.period,SUM(IF(e.direction=1,e.amount,-e.amount)) amount FROM acct_vouchers v
     JOIN acct_voucher_entries e ON e.voucher_id=v.id WHERE v.company_id IN (?,?) AND v.source_no=? AND e.account_code='1122' GROUP BY v.company_id,v.period`,[f.companyId,other,f.orderNo])
-  assert.equal(rows.length,4)
-  assert.ok(rows.every(r=>Number(r.amount)===50))
+  assert.equal(rows.length,2)
+  assert.ok(rows.every(r=>Number(r.company_id)===1 && Number(r.amount)===50))
 }))
 
 test('销售退货单独冲收入和成本，不从出库期间毛额重复扣减', () => fixture(async f => {

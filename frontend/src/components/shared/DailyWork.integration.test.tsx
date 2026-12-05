@@ -95,7 +95,7 @@ afterEach(async () => {
 test.each([
   ['销售', sale, ['销售订单'], ['采购与销售']],
   ['仓库', warehouse, ['库存管理', '条码打印查询'], ['仓库作业', '物流与打印']],
-  ['财务', finance, ['客户现结账款', '供应商账款'], ['财务往来']],
+  ['财务', finance, ['客户现结账款', '供应商账款', '客户月结对账', '供应商月结对账'], ['财务往来']],
 ] as const)('%s常用工作组件沿用当前岗位的列表权限', async (_, permissions, expected, expectedGroups) => {
   login([...permissions]); await render()
   expect(labels()).toEqual(expected); expect(groups()).toEqual(expectedGroups)
@@ -126,7 +126,7 @@ test('只有仓库任务查看不代替批次拣货或收货权限，撤权实�
 test('退出及切换账号不留下旧权限入口，超级管理员退出后也为空', async () => {
   login([], 1, 1); await render(); expect(labels()).toHaveLength(candidates.length + 1)
   await act(async () => useAuthStore.getState().logout()); expect(work()).toBeNull()
-  await act(async () => login(finance, 8)); expect(labels()).toEqual(['客户现结账款', '供应商账款'])
+  await act(async () => login(finance, 8)); expect(labels()).toEqual(['客户现结账款', '供应商账款', '客户月结对账', '供应商月结对账'])
   await act(async () => login(sale, 9)); expect(labels()).toEqual(['销售订单'])
 })
 test('待办中心保留常用工作且仍保留自身REPORT_VIEW门槛', async () => {

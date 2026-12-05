@@ -55,6 +55,9 @@ beforeEach(async () => {
       const list = company === '2' ? [assetC] : [assetA, assetB]
       return reply(config, { list, pagination: { total: list.length, page: 1, pageSize: 20 } })
     }
+    if (config.method === 'get' && config.url === '/finance/accounts/active') {
+      return reply(config, [])
+    }
     if (config.method === 'post' && /^\/fixed-assets\/\d+\/dispose$/.test(config.url ?? '')) {
       requests.push(config)
       return new Promise((resolve, fail) => {

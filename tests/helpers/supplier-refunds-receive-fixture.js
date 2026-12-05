@@ -125,6 +125,10 @@ function fixture(options = {}) {
           assert.match(sql,/WHERE account_id = \? FOR UPDATE$/);assert.equal(args[0],42);events.push('finance_account_transactions:X')
           return [[{delta:money.moneyText(state.finance_account_transactions.filter(r=>r.account_id===args[0]).reduce((n,r)=>n+(r.direction===1?1n:-1n)*money.moneyUnits(r.amount),0n))}]]
         }
+        if(sql.startsWith('SELECT MAX(happened_at) AS max_date FROM finance_account_transactions')) {
+          const dates = state.finance_account_transactions.filter(r=>r.account_id===args[0]).map(r=>String(r.happened_at || '')).filter(Boolean).sort()
+          return [[{ max_date: dates.length ? dates[dates.length - 1] : null }]]
+        }
         if(sql.startsWith('SELECT r.total_amount, r.paid_amount')) {
           assert.match(sql,/WHERE i.statement_id = \? ORDER BY r.id FOR SHARE$/)
           events.push('payment_records:S');return [state.reconciliation_statement_items.filter(r=>r.statement_id===args[0]).map(r=>{const ap=state.payment_records.find(a=>a.id===r.record_id);assert.ok(ap);return {total_amount:ap.total_amount,paid_amount:ap.paid_amount,balance:ap.balance}})]
