@@ -148,7 +148,23 @@ function startScheduler() {
   )), num('SCAN_LOG_CLEAN_INTERVAL_MS', RETENTION_INTERVAL_MS), { initialDelayMs: 60_000, immediate: true })
 
   startWorker('inventory-log-cleanup', () => cleanupRetentionRows(limit => pool.query(
-    'DELETE FROM inventory_logs WHERE created_at < DATE_SUB(NOW(), INTERVAL ? DAY) ORDER BY created_at LIMIT ?',
+    `DELETE FROM inventory_logs
+      WHERE created_at < DATE_SUB(NOW(), INTERVAL ? DAY)
+        AND NOT EXISTS (
+          SELECT 1 FROM disposal_handling_links dhl
+           WHERE dhl.state = 'ACTIVE'
+             AND (
+               (dhl.target_type = 'inventory_disposal' AND inventory_logs.ref_type = 'disposal' AND inventory_logs.ref_id = dhl.target_id)
+               OR (dhl.target_type IN ('sale_order', 'purchase_return') AND inventory_logs.ref_type = 'warehouse_task'
+                   AND EXISTS (
+                     SELECT 1 FROM warehouse_tasks wt
+                      WHERE wt.id = inventory_logs.ref_id
+                        AND ((dhl.target_type = 'sale_order' AND wt.sale_order_id = dhl.target_id)
+                          OR (dhl.target_type = 'purchase_return' AND wt.task_type = 'purchase_return' AND wt.return_id = dhl.target_id))
+                   ))
+             )
+        )
+      ORDER BY created_at LIMIT ?`,
     [num('INVENTORY_LOG_TTL_DAYS', 180), limit],
   )), num('INVENTORY_LOG_CLEAN_INTERVAL_MS', RETENTION_INTERVAL_MS), { initialDelayMs: 90_000, immediate: true })
 

@@ -3,6 +3,7 @@ const { getInboundClosureThresholds } = require('../../utils/inboundThresholds')
 const { scopeFilter, transferScopeFilter } = require('../../utils/warehouseScope')
 const { CONTAINER_STATUS } = require('../../engine/containerEngine')
 const { PERMISSIONS: P } = require('../../constants/permissions')
+const { countLowStockWithInTransit } = require('../../utils/supplyDemandProjection')
 
 function pushNotification(items, seen, item) {
   const dedupeKey = item.dedupeKey || `${item.category || 'general'}:${item.text}:${item.path}`
@@ -82,7 +83,6 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null, authC
 
   const poSc = scopeFilter(scopeWarehouseIds, 'warehouse_id')
   const soSc = scopeFilter(scopeWarehouseIds, 'warehouse_id')
-  const stSc = scopeFilter(scopeWarehouseIds, 's.warehouse_id')
   const trSc = transferScopeFilter(scopeWarehouseIds, 'from_warehouse_id', 'to_warehouse_id')
   const inSc = scopeFilter(scopeWarehouseIds, 'warehouse_id')
   const cSc = scopeFilter(scopeWarehouseIds, 'c.warehouse_id')
@@ -100,7 +100,7 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null, authC
   const [
     [[{ pendingPurchase }]],
     [[{ pendingSale }]],
-    [[{ lowStockCount }]],
+    lowStockCount,
     [[{ expiringCount }]],
     staleCount,
     [[{ unpaidPayable }]],
@@ -122,6 +122,8 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null, authC
     [[staleWaveSortingTarget]],
     [[{ logisticsPrintFailures }]],
     pendingApprovals,
+    [[{ arrivalReadySales }]],
+    [[{ openFulfillmentIssues }]],
   ] = await Promise.all([
     canPurchase
       ? pool.query(`SELECT COUNT(*) AS pendingPurchase FROM purchase_orders WHERE status IN (1,2,5) AND deleted_at IS NULL${poSc.sql}`, poSc.params)
@@ -130,18 +132,8 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null, authC
       ? pool.query(`SELECT COUNT(*) AS pendingSale FROM sale_orders WHERE status IN (1,2,3,6) AND deleted_at IS NULL${soSc.sql}`, soSc.params)
       : zeroRow('pendingSale'),
     canInventory
-      ? pool.query(
-        `SELECT COUNT(*) AS lowStockCount FROM (
-           SELECT s.product_id, s.warehouse_id
-           FROM inventory_stock s
-           LEFT JOIN product_stock_policies sp_wh  ON sp_wh.product_id = s.product_id AND sp_wh.warehouse_id = s.warehouse_id
-           LEFT JOIN product_stock_policies sp_def ON sp_def.product_id = s.product_id AND sp_def.warehouse_id = 0
-           WHERE COALESCE(sp_wh.reorder_point, sp_def.reorder_point, 0) > 0
-             AND GREATEST(0, s.quantity - s.reserved) < COALESCE(sp_wh.reorder_point, sp_def.reorder_point, 0)${stSc.sql}
-         ) t`,
-        stSc.params,
-      )
-      : zeroRow('lowStockCount'),
+      ? countLowStockWithInTransit(pool, scopeWarehouseIds)
+      : Promise.resolve(0),
     canInventory
       ? pool.query(
         `SELECT COUNT(*) AS expiringCount
@@ -298,6 +290,33 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null, authC
     userId != null
       ? require('../../engine/approvalEngine').countPendingTasks(pool, { userId: Number(userId) })
       : Promise.resolve(0),
+    canSale
+      ? pool.query(
+        `SELECT COUNT(DISTINCT so.id) AS arrivalReadySales
+           FROM sale_orders so
+           JOIN sale_order_events e ON e.sale_order_id = so.id AND e.event_type = 'expected_fulfilled'
+          WHERE so.deleted_at IS NULL AND so.status IN (2, 3, 6)
+            AND e.created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)
+            AND EXISTS (
+              SELECT 1 FROM sale_order_items soi
+               WHERE soi.order_id = so.id AND soi.dispatched_qty < LEAST(soi.reserved_qty, soi.quantity)
+            )${soSc.sql}`,
+        soSc.params,
+      )
+      : zeroRow('arrivalReadySales'),
+    (canSale || canPurchase || canInbound)
+      ? pool.query(
+        `SELECT COUNT(*) AS openFulfillmentIssues
+           FROM order_fulfillment_issues i
+          WHERE i.status <> 'resolved'
+            AND (
+              (i.document_type = 'sale' AND ? = 1 AND EXISTS (SELECT 1 FROM sale_orders s WHERE s.id = i.document_id AND s.deleted_at IS NULL${soSc.sql}))
+              OR (i.document_type = 'purchase' AND ? = 1 AND EXISTS (SELECT 1 FROM purchase_orders po WHERE po.id = i.document_id AND po.deleted_at IS NULL${poSc.sql}))
+              OR (i.document_type = 'inbound' AND ? = 1 AND EXISTS (SELECT 1 FROM inbound_tasks it WHERE it.id = i.document_id AND it.deleted_at IS NULL${inSc.sql}))
+            )`,
+        [canSale ? 1 : 0, ...soSc.params, canPurchase ? 1 : 0, ...poSc.params, canInbound ? 1 : 0, ...inSc.params],
+      )
+      : zeroRow('openFulfillmentIssues'),
   ])
   const items = []
   const seen = new Set()
@@ -321,6 +340,8 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null, authC
   if (outboundPrintFailures > 0) pushNotification(items, seen, { code: 'OUTBOUND_PRINT_FAILED', category: 'operations', priority: 21, type: 'warning', icon: '📮', text: `${outboundPrintFailures} 条出库条码打印失败待补打`, path: failedOutboundTarget?.waveId ? `/picking-waves?waveId=${failedOutboundTarget.waveId}&focus=print-closure` : '/settings/barcode-print-query?category=outbound&status=failed' })
   if (logisticsPrintFailures > 0) pushNotification(items, seen, { code: 'LOGISTICS_PRINT_FAILED', category: 'operations', priority: 22, type: 'warning', icon: '🚛', text: `${logisticsPrintFailures} 条物流标签打印失败待补打`, path: '/settings/barcode-print-query?category=logistics&status=failed' })
   if (staleWavePicking > 0) pushNotification(items, seen, { code: 'WAVE_STALE_PICKING', category: 'operations', priority: 18, type: 'warning', icon: '🛒', text: `${staleWavePicking} 个波次拣货推进缓慢`, path: staleWavePickingTarget?.waveId ? `/picking-waves?waveId=${staleWavePickingTarget.waveId}&focus=wave-progress` : '/picking-waves' })
+  if (arrivalReadySales > 0) pushNotification(items, seen, { code: 'ARRIVAL_READY_SALES', category: 'operations', priority: 14, type: 'warning', icon: '📦', text: `${arrivalReadySales} 笔销售单所等采购已上架，可发起出库`, path: '/sale?focus=pending' })
+  if (openFulfillmentIssues > 0) pushNotification(items, seen, { code: 'OPEN_FULFILLMENT_ISSUES', category: 'operations', priority: 16, type: 'warning', icon: '⚡', text: `${openFulfillmentIssues} 条采销履约卡点待处理`, path: '/reports/role-workbench?tab=fulfillment' })
   if (staleWaveSorting > 0) pushNotification(items, seen, { code: 'WAVE_STALE_SORTING', category: 'operations', priority: 19, type: 'warning', icon: '📚', text: `${staleWaveSorting} 个波次分拣超时`, path: staleWaveSortingTarget?.waveId ? `/picking-waves?waveId=${staleWaveSortingTarget.waveId}&focus=wave-progress` : '/picking-waves' })
 
   items.sort((a, b) => (a.priority ?? 100) - (b.priority ?? 100))
@@ -347,6 +368,8 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null, authC
       staleWavePicking,
       staleWaveSorting,
       logisticsPrintFailures,
+      arrivalReadySales: Number(arrivalReadySales || 0),
+      openFulfillmentIssues: Number(openFulfillmentIssues || 0),
       healthAnomalies: 0, // 保留旧响应字段；巡检功能已取消，不再查询或发提醒。
     },
   }

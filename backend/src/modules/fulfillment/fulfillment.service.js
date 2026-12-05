@@ -6,7 +6,7 @@ const { event, events } = require('./fulfillment.events')
 const { createIssueReader } = require('./fulfillment.query')
 const listIssues = createIssueReader(pool)
 const { definition, authorize, eligibleOwners, can } = require('./fulfillment.access')
-const { commitments, saleDelivery, purchaseImpacts } = require('./fulfillment.delivery')
+const { commitments, saleDelivery, purchaseImpacts, inboundWaitingSales } = require('./fulfillment.delivery')
 const { detect } = require('./fulfillment.detect')
 const { dateOnly, assertIssueAction } = require('./fulfillment.rules')
 
@@ -21,7 +21,9 @@ async function getDocument(type, id, user) {
     owners: await eligibleOwners(pool, type, row), commitments: delivery?.commitments || await commitments(pool, type, id), delivery,
     expectedDate: type === 'purchase' ? dateOnly(row.expected_date) : null,
     ...(type === 'sale' ? { activeIssueKinds: active.map(issue => issue.key.split(':')[0]) } : {}),
-    impacts: type === 'purchase' ? await purchaseImpacts(pool, id, user) : [], detectedCount: active.length }
+    impacts: type === 'purchase' ? await purchaseImpacts(pool, id, user) : [],
+    waitingSales: type === 'inbound' ? await inboundWaitingSales(pool, id, user) : [],
+    detectedCount: active.length }
 }
 async function transact(type, id, user, key, action, fn) {
   if (!key || key.length > 80) throw new AppError('需要不超过 80 字符的请求键', 400)

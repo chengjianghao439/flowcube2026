@@ -126,12 +126,29 @@ async function getIncomingPurchases(scopeWarehouseIds = null) {
      ORDER BY po.expected_date ASC`,
     sc.params,
   )
+  const poIds = rows.map(r => Number(r.id)).filter(Boolean)
+  const waitingMap = new Map()
+  if (poIds.length) {
+    const [wRows] = await pool.query(
+      `SELECT b.purchase_order_id AS order_id, COUNT(DISTINCT b.sale_order_id) AS waiting_sale_count, COALESCE(SUM(b.qty), 0) AS waiting_sale_qty
+         FROM sale_order_expected_bindings b
+         JOIN sale_orders so ON so.id = b.sale_order_id AND so.deleted_at IS NULL AND so.status NOT IN (4, 5)
+        WHERE b.purchase_order_id IN (?) AND b.released_at IS NULL AND b.qty > 0
+        GROUP BY b.purchase_order_id`,
+      [poIds],
+    )
+    for (const w of wRows) waitingMap.set(Number(w.order_id), { count: Number(w.waiting_sale_count || 0), qty: Number(w.waiting_sale_qty || 0) })
+  }
   const today = beijingTodayYmd()
   const weekLater = beijingYmdAddDays(7)
-  const mapRow = r => ({
-    id: Number(r.id), orderNo: r.order_no, supplierName: r.supplier_name,
-    expectedDate: r.expected_date, totalAmount: Number(r.total_amount),
-  })
+  const mapRow = r => {
+    const w = waitingMap.get(Number(r.id))
+    return {
+      id: Number(r.id), orderNo: r.order_no, supplierName: r.supplier_name,
+      expectedDate: r.expected_date, totalAmount: Number(r.total_amount),
+      waitingSaleCount: w?.count ?? 0, waitingSaleQty: w?.qty ?? 0,
+    }
+  }
   return {
     dueToday: rows.filter(r => r.expected_date === today).map(mapRow),
     dueThisWeek: rows.filter(r => r.expected_date > today && r.expected_date <= weekLater).map(mapRow),

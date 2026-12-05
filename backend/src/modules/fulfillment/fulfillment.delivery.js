@@ -8,9 +8,20 @@ async function commitments(conn, type, id) {
   const [rows] = await conn.query('SELECT * FROM order_delivery_commitments WHERE document_type=? AND document_id=? ORDER BY item_id', [type, id])
   return rows.map(r => ({ itemId: Number(r.item_id), promisedDate: dateOnly(r.promised_date), originalDate: dateOnly(r.original_date), processingDays: r.processing_days == null ? null : Number(r.processing_days) }))
 }
+async function loadDefaultProcessingDays(conn) {
+  try {
+    const [[row]] = await conn.query("SELECT setting_value FROM sys_settings WHERE setting_key='default_delivery_processing_days' LIMIT 1")
+    const val = row?.setting_value != null ? Number(row.setting_value) : 1
+    return Number.isInteger(val) && val >= 0 ? val : 1
+  } catch {
+    return 1
+  }
+}
+
 async function saleDelivery(conn, order, user) {
   const dates = await commitments(conn, 'sale', order.id)
   const head = dates.find(d => d.itemId === 0)
+  const defaultProcessingDays = await loadDefaultProcessingDays(conn)
   const [rows] = await conn.query(`SELECT i.*,COALESCE(i.warehouse_id,?) AS delivery_warehouse_id,
     COALESCE(i.warehouse_name,?) AS delivery_warehouse_name FROM sale_order_items i WHERE i.order_id=? ORDER BY i.id`, [order.warehouse_id, order.warehouse_name, order.id])
   const pairs = [...new Map(rows.map(i => [`${i.product_id}:${i.delivery_warehouse_id}`, { productId: Number(i.product_id), warehouseId: Number(i.delivery_warehouse_id) }])).values()]
@@ -43,16 +54,32 @@ async function saleDelivery(conn, order, user) {
     const itemId = Number(row.id)
     const ownDate = dates.find(d => d.itemId === itemId)
     const promisedDate = ownDate?.promisedDate || head?.promisedDate || null
-    const processingDays = ownDate?.processingDays ?? head?.processingDays ?? null
+    const hasExplicitCommitment = Boolean(ownDate || head)
+    const processingDays = hasExplicitCommitment
+      ? (ownDate ? ownDate.processingDays : head.processingDays)
+      : defaultProcessingDays
     const remaining = [4, 5].includes(Number(order.status)) ? 0 : quantity(Number(row.quantity) - Number(row.shipped_qty || 0))
     const budget = budgets.get(`${row.product_id}:${row.delivery_warehouse_id}`)
     const bound = bindings.filter(b => Number(b.sale_order_item_id) === itemId)
     const boundQty = quantity(bound.reduce((n, b) => n + Number(b.qty), 0))
     const physical = Math.min(quantity(remaining - boundQty), budget.physical)
     budget.physical = quantity(budget.physical - physical)
-    const sources = bound.map(b => ({ quantity: Number(b.qty), date: dateOnly(b.expected_date), unconfirmed: Number(b.purchase_status) === 5,
-      orderId: canPurchase ? Number(b.purchase_order_id) : null, orderNo: canPurchase ? b.order_no : '关联采购（无查看权限）', bound: true,
-      stage: Number(b.waiting_putaway) > 0 ? '已收待上架（含该采购其他需求）' : Number(b.purchase_status) === 5 ? '采购待审批' : '待到货' }))
+    const sources = bound.map(b => {
+      const waitPutaway = Number(b.waiting_putaway || 0)
+      const stage = waitPutaway >= Number(b.qty) - 1e-6
+        ? '已到货待上架'
+        : waitPutaway > 0
+          ? '部分已到货待上架'
+          : Number(b.purchase_status) === 5
+            ? '采购待审批'
+            : '待到货'
+      return {
+        quantity: Number(b.qty), date: dateOnly(b.expected_date), unconfirmed: Number(b.purchase_status) === 5,
+        orderId: canPurchase ? Number(b.purchase_order_id) : null, orderNo: canPurchase ? b.order_no : '关联采购（无查看权限）', bound: true,
+        waitingPutaway: waitPutaway,
+        stage,
+      }
+    })
     let need = quantity(remaining - physical - boundQty)
     for (const s of budget.sources) {
       const take = Math.min(need, s.remaining)
@@ -98,4 +125,91 @@ async function purchaseImpacts(conn, id, user) {
   return rows.filter(r => !Array.isArray(user.warehouseIds) || (user.warehouseIds.includes(Number(r.warehouse_id)) && user.warehouseIds.includes(Number(r.itemWarehouseId))))
     .map(r => ({ ...r, quantity: Number(r.quantity), promisedDate: dateOnly(r.promisedDate), expectedDate: dateOnly(r.expectedDate) }))
 }
-module.exports = { commitments, saleDelivery, purchaseImpacts }
+
+/**
+ * 查询等待某张收货单上架的销售单（用于收货入库详情页「最后一公里」闭环）：
+ * 1. 已在途绑定本批收货涉及的 purchase_item_id 的销售单（relation='bound'）
+ * 2. 同仓待补占（草稿/部分占库）且包含本批商品的销售单（relation='unreserved'）
+ * 严格按 SALE_ORDER_VIEW 权限与整单仓库范围过滤，越权返回空数组。
+ */
+async function inboundWaitingSales(conn, taskId, user) {
+  if (!can(user, definitions.sale.view)) return []
+  const [[task]] = await conn.query('SELECT id, warehouse_id FROM inbound_tasks WHERE id = ? AND deleted_at IS NULL', [taskId])
+  if (!task) return []
+  const whIds = Array.isArray(user?.warehouseIds) ? user.warehouseIds.map(Number) : null
+  if (whIds && !whIds.includes(Number(task.warehouse_id))) return []
+  const [taskItems] = await conn.query(
+    'SELECT DISTINCT purchase_item_id, product_id FROM inbound_task_items WHERE task_id = ?',
+    [taskId],
+  )
+  if (!taskItems.length) return []
+  const purchaseItemIds = [...new Set(taskItems.map(r => Number(r.purchase_item_id)).filter(Boolean))]
+  const productIds = [...new Set(taskItems.map(r => Number(r.product_id)).filter(Boolean))]
+  const scopeCheckSql = whIds
+    ? 'AND NOT EXISTS(SELECT 1 FROM sale_order_items other WHERE other.order_id=s.id AND COALESCE(other.warehouse_id,s.warehouse_id) NOT IN (?))'
+    : ''
+  const scopeParams = whIds ? [whIds.length ? whIds : [-1]] : []
+
+  const results = new Map()
+  if (purchaseItemIds.length) {
+    const [boundRows] = await conn.query(
+      `SELECT b.sale_order_id AS saleId, s.order_no AS orderNo, s.customer_name AS customerName, s.status, s.warehouse_id,
+              COALESCE(SUM(b.qty), 0) AS waitingQty,
+              MIN(COALESCE(dc.promised_date, dh.promised_date)) AS promisedDate
+         FROM sale_order_expected_bindings b
+         JOIN sale_orders s ON s.id = b.sale_order_id AND s.deleted_at IS NULL AND s.status NOT IN (4, 5)
+         LEFT JOIN order_delivery_commitments dc ON dc.document_type='sale' AND dc.document_id=s.id AND dc.item_id=b.sale_order_item_id
+         LEFT JOIN order_delivery_commitments dh ON dh.document_type='sale' AND dh.document_id=s.id AND dh.item_id=0
+        WHERE b.purchase_item_id IN (?) AND b.released_at IS NULL AND b.qty > 0 ${scopeCheckSql}
+        GROUP BY b.sale_order_id, s.order_no, s.customer_name, s.status, s.warehouse_id
+        ORDER BY promisedDate IS NULL, promisedDate ASC, s.id ASC`,
+      [purchaseItemIds, ...scopeParams],
+    )
+    for (const r of boundRows) {
+      if (whIds && !whIds.includes(Number(r.warehouse_id))) continue
+      results.set(Number(r.saleId), {
+        saleId: Number(r.saleId),
+        orderNo: r.orderNo,
+        customerName: r.customerName,
+        status: Number(r.status),
+        waitingQty: Number(r.waitingQty || 0),
+        promisedDate: dateOnly(r.promisedDate),
+        relation: 'bound',
+      })
+    }
+  }
+  if (productIds.length) {
+    const [unreservedRows] = await conn.query(
+      `SELECT s.id AS saleId, s.order_no AS orderNo, s.customer_name AS customerName, s.status, s.warehouse_id,
+              COALESCE(SUM(GREATEST(0, soi.quantity - soi.reserved_qty)), 0) AS waitingQty,
+              MIN(COALESCE(dc.promised_date, dh.promised_date)) AS promisedDate
+         FROM sale_orders s
+         JOIN sale_order_items soi ON soi.order_id = s.id
+         LEFT JOIN order_delivery_commitments dc ON dc.document_type='sale' AND dc.document_id=s.id AND dc.item_id=soi.id
+         LEFT JOIN order_delivery_commitments dh ON dh.document_type='sale' AND dh.document_id=s.id AND dh.item_id=0
+        WHERE s.deleted_at IS NULL AND s.status IN (1, 6)
+          AND soi.product_id IN (?) AND COALESCE(soi.warehouse_id, s.warehouse_id) = ?
+          AND soi.quantity > soi.reserved_qty ${scopeCheckSql}
+        GROUP BY s.id, s.order_no, s.customer_name, s.status, s.warehouse_id
+        ORDER BY promisedDate IS NULL, promisedDate ASC, s.id ASC
+        LIMIT 30`,
+      [productIds, Number(task.warehouse_id), ...scopeParams],
+    )
+    for (const r of unreservedRows) {
+      if (whIds && !whIds.includes(Number(r.warehouse_id))) continue
+      if (results.has(Number(r.saleId))) continue
+      results.set(Number(r.saleId), {
+        saleId: Number(r.saleId),
+        orderNo: r.orderNo,
+        customerName: r.customerName,
+        status: Number(r.status),
+        waitingQty: Number(r.waitingQty || 0),
+        promisedDate: dateOnly(r.promisedDate),
+        relation: 'unreserved',
+      })
+    }
+  }
+  return [...results.values()]
+}
+
+module.exports = { commitments, saleDelivery, purchaseImpacts, inboundWaitingSales }

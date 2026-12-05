@@ -62,4 +62,18 @@ const printLabel = async (req,res,next) => {
   } catch (e) { next(e) }
 }
 
-module.exports = { finder, list, listActive, detail, qtyPolicies, create, update, remove, printLabel }
+const supplyOverview = async (req, res, next) => {
+  try {
+    const { hasPermission } = require('../../middleware/auth')
+    const { PERMISSIONS } = require('../../constants/permissions')
+    const data = await svc.getSupplyOverview(+req.params.id, {
+      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      canPurchase: hasPermission(req, PERMISSIONS.PURCHASE_ORDER_VIEW),
+      canSale: hasPermission(req, PERMISSIONS.SALE_ORDER_VIEW),
+      canInventory: hasPermission(req, PERMISSIONS.INVENTORY_VIEW),
+    })
+    return successResponse(res, data, '查询成功')
+  } catch (e) { next(e) }
+}
+
+module.exports = { finder, list, listActive, detail, supplyOverview, qtyPolicies, create, update, remove, printLabel }

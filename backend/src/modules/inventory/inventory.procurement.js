@@ -3,6 +3,7 @@ const { pool } = require('../../config/db')
 const { scopeFilter } = require('../../utils/warehouseScope')
 const { beijingYmdAddDays, beijingTodayYmd } = require('../../utils/backendTime')
 const { getExpectedStock } = require('../../utils/expectedStock')
+const { getExtraSupplyDemandByPairs } = require('../../utils/supplyDemandProjection')
 const { getStockProjections } = require('../../engine/containerEngine')
 const { calculateSupply, transferSurplus } = require('../procurement/procurement.planning')
 const { roundQty } = require('../../utils/unitConversion')
@@ -40,7 +41,7 @@ async function getCoverage(conn, pairs, { excludePlanItemIds = [] } = {}) {
 
 /** Shared supply netting for plan and replenishment. SQL/transport batches remain bounded. */
 async function getSupplyRows(options = {}, conn = pool) {
-  const { keyword = '', warehouseId = null, categoryId = null, scopeWarehouseIds = null, mode = 'plan', includeCovered = true } = options
+  const { keyword = '', warehouseId = null, categoryId = null, scopeWarehouseIds = null, mode = 'plan', includeCovered = true, includeDraftSales = true } = options
   const N = Math.min(365, Math.max(1, Number(options.window) || (mode === 'replenishment' ? 90 : 30)))
   const P = Math.min(365, Math.max(1, Number(options.horizon) || 30))
   const defLead = Math.min(365, Math.max(0, Number(options.defaultLeadTime ?? 7)))
@@ -73,9 +74,10 @@ async function getSupplyRows(options = {}, conn = pool) {
     ) d
     JOIN product_items p ON p.id=d.product_id JOIN inventory_warehouses w ON w.id=d.warehouse_id
     LEFT JOIN (SELECT i.product_id,COALESCE(i.warehouse_id,h.warehouse_id) AS warehouse_id,
+       SUM(CASE WHEN h.status IN (2,3,6) THEN GREATEST(0,i.quantity-i.shipped_qty) ELSE 0 END) AS firm_sale_demand,
        SUM(GREATEST(0,i.quantity-i.shipped_qty)) AS confirmed_demand,
        SUM(CASE WHEN h.status=1 THEN GREATEST(0,i.quantity-i.shipped_qty) ELSE 0 END) AS draft_demand,
-       MIN(COALESCE(dl.promised_date,dh.promised_date)) AS earliest_demand_date
+       MIN(CASE WHEN i.quantity > i.shipped_qty THEN COALESCE(dl.promised_date,dh.promised_date) ELSE NULL END) AS earliest_demand_date
        FROM sale_order_items i JOIN sale_orders h ON h.id=i.order_id
        LEFT JOIN order_delivery_commitments dl ON dl.document_type='sale' AND dl.document_id=h.id AND dl.item_id=i.id
        LEFT JOIN order_delivery_commitments dh ON dh.document_type='sale' AND dh.document_id=h.id AND dh.item_id=0
@@ -97,6 +99,7 @@ async function getSupplyRows(options = {}, conn = pool) {
     const pairs = rows.map(r => ({ productId: Number(r.product_id), warehouseId: Number(r.warehouse_id) }))
     const projections = await getStockProjections(conn, pairs)
     const expected = await getExpectedStock(conn, pairs, { includePendingApproval: true })
+    const extraSupplyDemand = await getExtraSupplyDemandByPairs(conn, pairs)
     const coverage = await getCoverage(conn, pairs, options)
     const arrivals = new Map()
     for (const item of expected.supplyItems) {
@@ -116,21 +119,32 @@ async function getSupplyRows(options = {}, conn = pool) {
       const expectedArrivals = arrivals.get(key) || []
       const demandDate = r.earliest_demand_date ? (r.earliest_demand_date instanceof Date ? beijingTodayYmd(r.earliest_demand_date) : String(r.earliest_demand_date).slice(0, 10)) : null
       const conversionRate = Number(r.conversion_rate)
+      const transferInTransit = extraSupplyDemand.transferInByPair.get(key) || 0
+      const returnPendingPutaway = extraSupplyDemand.returnPendingByPair.get(key) || 0
+      const purchaseReturnDemand = extraSupplyDemand.prDemandByPair.get(key) || 0
+      const transferOutDemand = extraSupplyDemand.transferOutDemandByPair.get(key) || 0
+      const poInTransit = expected.byPair.get(key) || 0
+      const totalInTransit = roundQty(poInTransit + transferInTransit + returnPendingPutaway)
+      const baseSaleDemand = includeDraftSales ? Number(r.confirmed_demand) : Number(r.firm_sale_demand)
+      const totalConfirmedDemand = roundQty(baseSaleDemand + purchaseReturnDemand + transferOutDemand)
       const data = {
         id: `${r.product_id}-${r.warehouse_id}`, productId: Number(r.product_id), warehouseId: Number(r.warehouse_id), productCode: r.product_code, productName: r.product_name,
         unit: r.unit, costPrice: Number(r.cost_price || 0), articleNumber: r.article_number || null, spec: r.spec || null, color: r.color || null, warehouseName: r.warehouse_name,
         supplierId: r.supplier_id == null ? null : Number(r.supplier_id), supplierName: r.supplier_name || null, earliestDemandDate: demandDate, expectedArrivals,
         arrivalUnconfirmedQty: roundQty(expectedArrivals.filter(a => !a.expectedDate).reduce((sum, a) => sum + a.quantity, 0)),
         lateSupplyQty: demandDate ? roundQty(expectedArrivals.filter(a => a.expectedDate && a.expectedDate > demandDate).reduce((sum, a) => sum + a.quantity, 0)) : 0,
-        onHand: stock.quantity, reserved: stock.reserved, available: stock.available, inTransit: expected.byPair.get(key) || 0, expectedBound: expected.boundByPair.get(key) || 0,
+        onHand: stock.quantity, reserved: stock.reserved, available: stock.available,
+        inTransit: totalInTransit, poInTransit, transferInTransit, returnPendingPutaway,
+        purchaseReturnDemand, transferOutDemand,
+        expectedBound: expected.boundByPair.get(key) || 0,
         safetyStock, reorderPoint: Number(r.reorder_point), targetStock: policyTarget, adu: roundQty(adu), leadTimeDays,
         suggestReorderPoint: roundQty(adu * leadTimeDays + safetyStock), expectedArrival: beijingYmdAddDays(leadTimeDays), draftSalesDemand: Number(r.draft_demand),
         packMultiple: roundQty(Number(r.pack_multiple) * conversionRate), minimumOrderQty: roundQty(Number(r.minimum_order_qty) * conversionRate), entryUnit, conversionRate,
         ...coverage.get(key),
       }
       // A replenishment target already includes safety stock: add target once, never target+safety.
-      const calculation = calculateSupply({ ...data, forecastDemand, confirmedDemand: Number(r.confirmed_demand), safetyStock: mode === 'replenishment' ? policyTarget : safetyStock })
-      const availableAfterDemand = stock.quantity + data.inTransit - Math.max(Number(r.confirmed_demand), stock.reserved)
+      const calculation = calculateSupply({ ...data, forecastDemand, confirmedDemand: totalConfirmedDemand, safetyStock: mode === 'replenishment' ? policyTarget : safetyStock })
+      const availableAfterDemand = stock.quantity + data.inTransit - Math.max(totalConfirmedDemand, stock.reserved)
       const triggered = mode !== 'replenishment' || availableAfterDemand < data.reorderPoint || availableAfterDemand < 0
       list.push({ ...data, ...calculation, triggered, sourceForecastDemand: roundQty(adu * (leadTimeDays + P)) })
     }
