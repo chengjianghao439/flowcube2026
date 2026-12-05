@@ -22,6 +22,7 @@ function fmt(row) {
     id: Number(row.id),
     statementNo: row.statement_no,
     type: Number(row.type),
+    partyId: row.party_id == null ? null : Number(row.party_id),
     partyName: row.party_name,
     periodStart: row.period_start,
     periodEnd: row.period_end,
@@ -157,23 +158,51 @@ async function listCandidates({ type, partyName, startDate, endDate }) {
   }))
 }
 
-async function create({ type, partyName, periodStart, periodEnd, recordIds = [], remark }, operator) {
+async function resolveStatementPartyId(conn, { type, partyId, partyName, recordIds }) {
+  if (partyId != null && Number.isSafeInteger(Number(partyId)) && Number(partyId) > 0) {
+    return Number(partyId)
+  }
+  const side = Number(type)
+  if (recordIds.length) {
+    const orderTable = side === 2 ? 'sale_orders' : 'purchase_orders'
+    const partyCol = side === 2 ? 'customer_id' : 'supplier_id'
+    const [orderParties] = await conn.query(
+      `SELECT DISTINCT o.${partyCol} AS party_id
+         FROM payment_records pr
+         JOIN ${orderTable} o ON o.id = pr.order_id
+        WHERE pr.id IN (?) AND pr.type = ? AND o.${partyCol} IS NOT NULL`,
+      [recordIds, side],
+    )
+    if (orderParties.length === 1) return Number(orderParties[0].party_id)
+  }
+  const masterTable = side === 2 ? 'sale_customers' : 'supply_suppliers'
+  const [masters] = await conn.query(
+    `SELECT id FROM ${masterTable} WHERE name = ? AND deleted_at IS NULL LIMIT 2`,
+    [partyName],
+  )
+  if (masters.length === 1) return Number(masters[0].id)
+  return null
+}
+
+async function create({ type, partyId = null, partyName, periodStart, periodEnd, recordIds = [], remark }, operator) {
   if (!recordIds.length) throw new AppError('请至少选择一笔账款', 400)
+  const sortedIds = [...new Set(recordIds.map(Number))].sort((a, b) => a - b)
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
+    const resolvedPartyId = await resolveStatementPartyId(conn, { type, partyId, partyName, recordIds: sortedIds })
     const prefix = Number(type) === 1 ? 'SP' : 'SC'
     const statementNo = await generateDailyCode(conn, prefix, 'reconciliation_statements', 'statement_no')
     const [r] = await conn.query(
       `INSERT INTO reconciliation_statements
-         (statement_no,type,party_name,period_start,period_end,status,remark,operator_id,operator_name)
-       VALUES (?,?,?,?,?,1,?,?,?)`,
-      [statementNo, Number(type), partyName, periodStart || null, periodEnd || null,
+         (statement_no,type,party_id,party_name,period_start,period_end,status,remark,operator_id,operator_name)
+       VALUES (?,?,?,?,?,?,1,?,?,?)`,
+      [statementNo, Number(type), resolvedPartyId, partyName, periodStart || null, periodEnd || null,
        remark || null, operator.operatorId, operator.operatorName],
     )
     const statementId = r.insertId
 
-    for (const recordId of [...new Set(recordIds.map(Number))].sort((a, b) => a - b)) {
+    for (const recordId of sortedIds) {
       const [[rec]] = await conn.query('SELECT * FROM payment_records WHERE id=? FOR UPDATE', [Number(recordId)])
       if (!rec) throw new AppError(`账款 ${recordId} 不存在`, 404)
       if (Number(rec.type) !== Number(type)) throw new AppError(`${rec.order_no} 与本对账单类型不符`, 400)
@@ -286,6 +315,78 @@ async function removeItem(id, recordId) {
   }
 }
 
+/** 向草稿对账单追加明细（锁序：reconciliation_statements → payment_records） */
+async function addItems(id, recordIds = []) {
+  const sortedIds = [...new Set(recordIds.map(Number).filter(n => Number.isSafeInteger(n) && n > 0))].sort((a, b) => a - b)
+  if (!sortedIds.length) throw new AppError('请至少选择一笔账款', 400)
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const [[st]] = await conn.query('SELECT * FROM reconciliation_statements WHERE id=? AND deleted_at IS NULL FOR UPDATE', [id])
+    if (!st) throw new AppError('对账单不存在', 404)
+    if (Number(st.status) !== ST.DRAFT) throw new AppError('只有草稿状态的对账单可添加明细，请先解锁', 409)
+    for (const recordId of sortedIds) {
+      const [[rec]] = await conn.query('SELECT * FROM payment_records WHERE id=? FOR UPDATE', [recordId])
+      if (!rec) throw new AppError(`账款 ${recordId} 不存在`, 404)
+      if (Number(rec.type) !== Number(st.type)) throw new AppError(`${rec.order_no} 与本对账单类型不符`, 400)
+      if (rec.party_name !== st.party_name) {
+        throw new AppError(`${rec.order_no} 属于「${rec.party_name}」，与本单往来方不一致`, 400)
+      }
+      if (Number(rec.settlement_type) !== SETTLEMENT_TYPE.MONTHLY) {
+        throw new AppError(`${rec.order_no} 不是月结账款，请在账款页逐笔处理`, 400)
+      }
+      try {
+        await conn.query(
+          `INSERT INTO reconciliation_statement_items (statement_id,record_id,order_no,total_amount)
+           VALUES (?,?,?,?)`,
+          [st.id, rec.id, rec.order_no, rec.total_amount],
+        )
+      } catch (e) {
+        if (e?.code === 'ER_DUP_ENTRY') throw new AppError(`${rec.order_no} 已在对账单中，不能重复加入`, 409)
+        throw e
+      }
+    }
+    const summary = await refreshSettlement(conn, id)
+    await conn.commit()
+    return { id: Number(id), addedCount: sortedIds.length, ...summary }
+  } catch (error) {
+    await conn.rollback()
+    throw error
+  } finally {
+    conn.release()
+  }
+}
+
+/** 删除草稿对账单（仅草稿态且无已核销金额；释放其下明细回到未对账池） */
+async function removeStatement(id) {
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const [[st]] = await conn.query('SELECT * FROM reconciliation_statements WHERE id=? AND deleted_at IS NULL FOR UPDATE', [id])
+    if (!st) throw new AppError('对账单不存在', 404)
+    if (Number(st.status) !== ST.DRAFT) throw new AppError('只有草稿状态的对账单可删除，请先解锁', 409)
+    const [[live]] = await conn.query(
+      `SELECT COALESCE(SUM(pr.paid_amount), 0) AS live_settled
+         FROM reconciliation_statement_items rsi
+         JOIN payment_records pr ON pr.id = rsi.record_id
+        WHERE rsi.statement_id = ? FOR SHARE`,
+      [id],
+    )
+    if (Number(st.settled_amount) > 1e-6 || Number(live?.live_settled || 0) > 1e-6) {
+      throw new AppError('该对账单下属明细已有核销记录，不能删除', 409)
+    }
+    await conn.query('DELETE FROM reconciliation_statement_items WHERE statement_id=?', [id])
+    await conn.query('UPDATE reconciliation_statements SET deleted_at=NOW() WHERE id=?', [id])
+    await conn.commit()
+    return { id: Number(id) }
+  } catch (error) {
+    await conn.rollback()
+    throw error
+  } finally {
+    conn.release()
+  }
+}
+
 async function findAll({
   page = 1, pageSize = 20, type = '', status = '', keyword = '',
   statementNo = '', partyName = '', customerId = null, partyId = null, recordId = null,
@@ -304,8 +405,8 @@ async function findAll({
   if (customerId != null) {
     const id = Number(customerId)
     if (!Number.isSafeInteger(id) || id <= 0) throw new AppError('客户编号无效', 400)
-    // 只认账款来源销售单的稳定客户 ID；空明细或混合/无法关联的历史单据不能猜测归属。
-    conds.push(`s.type=2 AND EXISTS (
+    // 优先使用落库的 party_id（涵盖手工应收/调整单），历史 party_id 为空时回退到来源销售单客户 ID。
+    conds.push(`s.type=2 AND (s.party_id=? OR (s.party_id IS NULL AND EXISTS (
       SELECT 1 FROM reconciliation_statement_items ci
       JOIN payment_records cp ON cp.id=ci.record_id AND cp.type=2
       JOIN sale_orders co ON co.id=cp.order_id
@@ -315,21 +416,21 @@ async function findAll({
       LEFT JOIN payment_records cp ON cp.id=ci.record_id AND cp.type=2
       LEFT JOIN sale_orders co ON co.id=cp.order_id
       WHERE ci.statement_id=s.id AND (co.customer_id IS NULL OR co.customer_id<>?)
-    )`)
-    params.push(id, id)
+    )))`)
+    params.push(id, id, id)
   }
   if (partyId != null) {
     const id = Number(partyId), side = Number(type)
     if (![1,2].includes(side) || !Number.isSafeInteger(id) || id < 1) throw new AppError('往来单位参数无效',400)
     const table = side === 2 ? 'sale_orders' : 'purchase_orders'
     const column = side === 2 ? 'customer_id' : 'supplier_id'
-    conds.push(`EXISTS(SELECT 1 FROM reconciliation_statement_items ci
+    conds.push(`(s.party_id=? OR (s.party_id IS NULL AND EXISTS(SELECT 1 FROM reconciliation_statement_items ci
       JOIN payment_records cp ON cp.id=ci.record_id AND cp.type=?
       JOIN ${table} co ON co.id=cp.order_id WHERE ci.statement_id=s.id AND co.${column}=?)
       AND NOT EXISTS(SELECT 1 FROM reconciliation_statement_items ci
       LEFT JOIN payment_records cp ON cp.id=ci.record_id AND cp.type=?
-      LEFT JOIN ${table} co ON co.id=cp.order_id WHERE ci.statement_id=s.id AND (co.${column} IS NULL OR co.${column}<>?))`)
-    params.push(side,id,side,id)
+      LEFT JOIN ${table} co ON co.id=cp.order_id WHERE ci.statement_id=s.id AND (co.${column} IS NULL OR co.${column}<>?))))`)
+    params.push(id, side, id, side, id)
   }
   if (status) { conds.push('s.status=?'); params.push(Number(status)) }
   const kw = String(keyword || '').trim()
@@ -454,4 +555,4 @@ async function findById(id, { trace = false } = {}) {
   }
 }
 
-module.exports = { listCandidates, create, confirm, unlock, removeItem, findAll, findById, refreshSettlement, ST }
+module.exports = { listCandidates, create, confirm, unlock, removeItem, addItems, removeStatement, findAll, findById, refreshSettlement, ST }

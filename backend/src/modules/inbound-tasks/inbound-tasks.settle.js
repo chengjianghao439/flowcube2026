@@ -210,6 +210,46 @@ async function tryCompletePurchase(conn, purchaseOrderId) {
  * 因此改从 inbound_task_items 按明细归属的采购单逐一结算，而非只看收货单头字段。
  * 在 audit 的同一事务内调用。
  */
+async function syncInboundFreightPayable(conn, taskId) {
+  const [[task]] = await conn.query(
+    `SELECT id, task_no, supplier_name, freight_amount, freight_settlement_mode, freight_payable_id, audit_status, status
+       FROM inbound_tasks WHERE id = ? AND deleted_at IS NULL FOR UPDATE`,
+    [taskId],
+  )
+  if (!task || Number(task.audit_status) !== 1 || Number(task.status) === 5) return
+  const amt = Number(task.freight_amount || 0)
+  const mode = task.freight_settlement_mode || 'none'
+  // 采购收货运费严禁进入商品成本 avg_cost / 1405；仅在明确选择挂应付（supplier_ap / carrier_pool）
+  // 时自动挂入 6601 销售费用-运费对应的非单据应付账款，避免沦为无人对账的孤岛备注。
+  if (!(amt > 0) || !['supplier_ap', 'carrier_pool'].includes(mode)) return
+  const { beijingTodayYmd } = require('../../utils/backendTime')
+  const orderNo = `FRT-${task.task_no}`.slice(0, 50)
+  const partyName = mode === 'carrier_pool'
+    ? `承运运费(${task.supplier_name || task.task_no})`.slice(0, 100)
+    : (task.supplier_name || '采购运费供应商').slice(0, 100)
+  const bizDate = beijingTodayYmd()
+  if (task.freight_payable_id) {
+    const [[existing]] = await conn.query('SELECT id, paid_amount FROM payment_records WHERE id = ? FOR UPDATE', [task.freight_payable_id])
+    if (existing) {
+      const paid = Number(existing.paid_amount || 0)
+      const bal = Math.max(0, Math.round((amt - paid) * 100) / 100)
+      const status = bal <= 1e-6 ? 3 : paid > 0 ? 2 : 1
+      await conn.query(
+        'UPDATE payment_records SET total_amount=?, balance=?, status=?, confirm_status=0 WHERE id=?',
+        [amt, bal, status, existing.id],
+      )
+      return
+    }
+  }
+  const [ins] = await conn.query(
+    `INSERT INTO payment_records
+       (type, order_id, order_no, party_name, total_amount, paid_amount, balance, status, confirm_status, settlement_type, debit_account_code, business_date, remark)
+     VALUES (1, NULL, ?, ?, ?, 0, ?, 1, 0, 1, '6601', ?, ?)`,
+    [orderNo, partyName, amt, amt, bizDate, `采购收货单 ${task.task_no} 入库运费（不计入商品成本，入费用 6601）`],
+  )
+  await conn.query('UPDATE inbound_tasks SET freight_payable_id = ? WHERE id = ?', [ins.insertId, task.id])
+}
+
 async function settlePurchaseOnAudit(conn, taskId) {
   const [rows] = await conn.query(
     'SELECT DISTINCT purchase_order_id FROM inbound_task_items WHERE task_id = ?',
@@ -223,6 +263,7 @@ async function settlePurchaseOnAudit(conn, taskId) {
       await tryCompletePurchase(conn, poId)
     }
   }
+  await syncInboundFreightPayable(conn, taskId)
 }
 
 module.exports = {

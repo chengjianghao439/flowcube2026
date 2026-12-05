@@ -58,7 +58,7 @@ function fmtReceipt(row) {
  * 按账款创建时间从早到晚依次填满（先清老账），最后一笔可能是部分核销。
  * 对账单必须是已确认状态——草稿单还能改明细，此时核销会让钱对不上账。
  */
-async function expandStatementAllocation(conn, statementId, amount, receipt, expected) {
+async function expandStatementAllocation(conn, statementId, amount, receipt, expected, itemAllocations = null) {
   const [[st]] = await conn.query(
     'SELECT * FROM reconciliation_statements WHERE id=? AND deleted_at IS NULL FOR UPDATE',
     [statementId],
@@ -87,6 +87,28 @@ async function expandStatementAllocation(conn, statementId, amount, receipt, exp
   if (liveBalance <= 0n) throw new AppError(`${st.statement_no} 已核销完毕`, 400)
   if (amountUnits > liveBalance) {
     throw new AppError(`核销 ¥${amount.toFixed(2)} 超出 ${st.statement_no} 未核销余额 ¥${moneyNumber(liveBalance).toFixed(2)}`, 400)
+  }
+  // 可选逐单指定核销明细（替代强制 FIFO）：校验每条 recordId 属于本对账单且金额合计等于本次核销额
+  if (Array.isArray(itemAllocations) && itemAllocations.length) {
+    const itemById = new Map(items.map(it => [Number(it.id), it]))
+    const parts = []
+    let sumUnits = 0n
+    for (const ia of itemAllocations) {
+      const rid = Number(ia.recordId)
+      const target = itemById.get(rid)
+      if (!target) throw new AppError(`指定账款 #${rid} 不属于对账单 ${st.statement_no} 或已结清`, 400)
+      cashCents(ia.amount, { label: '明细核销金额' })
+      const u = moneyUnits(ia.amount)
+      if (u <= 0n || u > moneyUnits(target.balance)) {
+        throw new AppError(`账款 #${rid} 指定核销金额超出余额`, 400)
+      }
+      sumUnits += u
+      parts.push({ recordId: rid, amount: moneyNumber(u), statementId: Number(statementId) })
+    }
+    if (sumUnits !== amountUnits) {
+      throw new AppError(`明细核销合计 ¥${moneyNumber(sumUnits).toFixed(2)} 与对账单核销总额 ¥${moneyNumber(amountUnits).toFixed(2)} 不一致`, 400)
+    }
+    return parts
   }
   const parts = []
   let left = amountUnits
@@ -294,8 +316,17 @@ async function applyAllocations(conn, receipt, allocations, operator, expectedTa
     extra.forEach(s => extraStatementIds.push(Number(s.statement_id)))
   }
   const touchedStatements = [...new Set([...explicitStatementIds, ...extraStatementIds])].sort((a, b) => a - b)
+  const stmtStatusById = new Map()
   for (const sid of touchedStatements) {
-    await conn.query('SELECT id FROM reconciliation_statements WHERE id=? FOR UPDATE', [sid])
+    const [[stRow]] = await conn.query('SELECT id, statement_no, status FROM reconciliation_statements WHERE id=? FOR UPDATE', [sid])
+    if (stRow) stmtStatusById.set(Number(stRow.id), stRow)
+  }
+  // 直核账款若已归入草稿对账单，同样禁止绕过对账单确认闸门直接核销
+  for (const sid of extraStatementIds) {
+    const stRow = stmtStatusById.get(sid)
+    if (stRow && Number(stRow.status) === statementSvc.ST.DRAFT) {
+      throw new AppError(`该账款属于草稿对账单 ${stRow.statement_no}，请先确认对账单后再核销`, 409, 'STATEMENT_DRAFT_NOT_SETTLEABLE')
+    }
   }
 
   // 对账单头已锁。将所有受刷新影响的成员与直核账款合并，按主键升序一次取得锁。
@@ -322,7 +353,7 @@ async function applyAllocations(conn, receipt, allocations, operator, expectedTa
   const flattened = []
   for (const a of allocations) {
     if (a.statementId) {
-      flattened.push(...await expandStatementAllocation(conn, Number(a.statementId), Number(a.amount), receipt, expectedStatement))
+      flattened.push(...await expandStatementAllocation(conn, Number(a.statementId), Number(a.amount), receipt, expectedStatement, a.itemAllocations || null))
     } else {
       flattened.push({ recordId: Number(a.recordId), amount: Number(a.amount), statementId: null })
     }
@@ -635,7 +666,7 @@ async function settle(receiptId, { allocations = [], settleDate = null, expected
       type: target.type, partyId: target.party_id, partyName: target.party_name,
     })
     const applied = await tryRecordBackfillApplication({
-      businessDate: target.payment_date,
+      businessDate: settleDate || target.payment_date,
       bizType: 'receipt_settle',
       bizId: Number(receiptId),
       bizNo: target.receipt_no,
@@ -644,15 +675,14 @@ async function settle(receiptId, { allocations = [], settleDate = null, expected
       requestKey,
       applicantId: backfill.applicantId,
       applicantName: backfill.applicantName,
-      // 核销不产生资金流水，因此没有会计凭证要生成（凭证在收付款单登记时就已生成）——
-      // 见 finance-backfills.service 的 NO_FUND_TXN_BIZ_TYPES。
       requestSnapshot: {
         kind: 'receipt_settle',
         receiptId: Number(receiptId),
-        body: { allocations },
+        body: { allocations, ...(settleDate ? { settleDate } : {}) },
       },
       fingerprintPayload: {
         receiptId: Number(receiptId),
+        settleDate: settleDate || null,
         allocations: allocations.map(a => ({
           recordId: a.recordId ?? null, statementId: a.statementId ?? null, amount: a.amount,
         })),
@@ -843,4 +873,170 @@ async function findById(id, { trace = false } = {}) {
   }
 }
 
-module.exports = { create, settle, findAll, findById }
+/**
+ * 反核销（仅未结账期间允许）：撤回某条 payment_entries 核销分配，
+ * 恢复原账款未结余额与收付款单剩余可核销余额，同事务刷新所属对账单投影。
+ * 严格遵循锁序：账套锁(期间闸门) → payment_receipts → reconciliation_statements → payment_records。
+ */
+async function unallocate(receiptId, { entryId, reason = null }, operator) {
+  const eid = Number(entryId)
+  if (!Number.isSafeInteger(eid) || eid <= 0) throw new AppError('请指定要反核销的明细编号', 400)
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const [[entryPeek]] = await conn.query(
+      'SELECT id, record_id, receipt_id, amount, payment_date FROM payment_entries WHERE id=? AND receipt_id=?',
+      [eid, Number(receiptId)],
+    )
+    if (!entryPeek) throw new AppError('核销明细不存在', 404)
+    const entryUnits = moneyUnits(entryPeek.amount)
+    if (entryUnits <= 0n) throw new AppError('仅正向核销明细可反核销', 400)
+    await assertFinancePeriodOpen(conn, entryPeek.payment_date, { bizLabel: '反核销操作' })
+
+    const [[receipt]] = await conn.query('SELECT * FROM payment_receipts WHERE id=? AND deleted_at IS NULL FOR UPDATE', [Number(receiptId)])
+    if (!receipt) throw new AppError('收付款单不存在', 404)
+    const [stmtRows] = await conn.query(
+      'SELECT DISTINCT statement_id FROM reconciliation_statement_items WHERE record_id = ? ORDER BY statement_id',
+      [entryPeek.record_id],
+    )
+    for (const s of stmtRows) {
+      await conn.query('SELECT id FROM reconciliation_statements WHERE id=? FOR UPDATE', [s.statement_id])
+    }
+    const [[record]] = await conn.query('SELECT * FROM payment_records WHERE id=? FOR UPDATE', [entryPeek.record_id])
+    if (!record) throw new AppError('关联账款记录不存在', 404)
+    const [[entry]] = await conn.query('SELECT * FROM payment_entries WHERE id=? AND receipt_id=? FOR UPDATE', [eid, Number(receiptId)])
+    if (!entry) throw new AppError('核销明细已被撤回', 409)
+    // 检查该明细是否已被供应商退款分配占用
+    try {
+      const [[rfUsed]] = await conn.query(
+        "SELECT id FROM supplier_refund_allocations WHERE entry_id=? AND budget_state IN ('draft','reserved','received') LIMIT 1",
+        [eid],
+      )
+      if (rfUsed) throw new AppError('该核销记录已关联供应商退款单，不可反核销', 409)
+    } catch (e) {
+      if (!e || e.code !== 'ER_NO_SUCH_TABLE') throw e
+    }
+    const newPaidUnits = moneyUnits(record.paid_amount) - entryUnits
+    if (newPaidUnits < 0n) throw new AppError('原账款已付金额不足以反核销', 409)
+    const newBalanceUnits = moneyUnits(record.total_amount) > newPaidUnits ? moneyUnits(record.total_amount) - newPaidUnits : 0n
+    const newStatus = newBalanceUnits === 0n ? 3 : newPaidUnits > 0n ? 2 : 1
+    await conn.query(
+      'UPDATE payment_records SET paid_amount=?, balance=?, status=? WHERE id=?',
+      [moneyText(newPaidUnits), moneyText(newBalanceUnits), newStatus, record.id],
+    )
+    const newSettledUnits = moneyUnits(receipt.settled_amount) - entryUnits
+    if (newSettledUnits < 0n) throw new AppError('收付款单已核销金额不足以反核销', 409)
+    const newReceiptBalUnits = moneyUnits(receipt.amount) - newSettledUnits
+    await conn.query(
+      'UPDATE payment_receipts SET settled_amount=?, balance=?, status=? WHERE id=?',
+      [moneyText(newSettledUnits), moneyText(newReceiptBalUnits), resolveReceiptStatus(moneyUnits(receipt.amount), newSettledUnits), receipt.id],
+    )
+    await conn.query('DELETE FROM payment_entries WHERE id=?', [eid])
+    for (const s of stmtRows) {
+      await statementSvc.refreshSettlement(conn, s.statement_id, { cashOnly: true })
+    }
+    await recordPaymentEvent(conn, {
+      paymentRecordId: Number(record.id),
+      orderNo: record.order_no,
+      eventType: PAYMENT_EVENT.REFUND,
+      title: '反核销',
+      description: `已撤销来自 ${receipt.receipt_no} 的核销 ¥${moneyNumber(entryUnits).toFixed(2)}${reason ? `（${reason}）` : ''}`,
+      operatorId: operator?.operatorId ?? null,
+      operatorName: operator?.operatorName ?? null,
+      requestId: getRequestId(),
+      payload: { receiptId: Number(receipt.id), entryId: eid, amount: moneyNumber(entryUnits), reason: reason || null },
+    })
+    await conn.commit()
+    return {
+      receiptId: Number(receipt.id),
+      entryId: eid,
+      recordId: Number(record.id),
+      amount: moneyNumber(entryUnits),
+      receiptBalance: moneyNumber(newReceiptBalUnits),
+    }
+  } catch (error) {
+    await conn.rollback()
+    throw error
+  } finally {
+    conn.release()
+  }
+}
+
+/**
+ * 未核销预收/预付余额直接原路退款（无需绑定单笔订单）。
+ * 锁序：账套锁(期间闸门) → finance_accounts → payment_receipts。
+ *   - 客户预收(type=2)退回：资金账户 OUT + biz_type=REFUND → 凭证 借 1122 / 贷 1002
+ *   - 供应商预付(type=1)收回：资金账户 IN + biz_type=OTHER(counterpart=2202) → 凭证 借 1002 / 贷 2202
+ */
+async function refundAdvance(receiptId, { amount, accountId, refundDate, remark = null }, operator, requestKey = null) {
+  const amtCents = cashCents(amount, { label: '退款金额' })
+  const amtNum = cashNumber(amtCents)
+  if (!Number.isFinite(amtNum) || amtNum <= 0) throw new AppError('退款金额必须大于 0', 400)
+  const amtUnits = moneyUnits(amtNum)
+  const accId = Number(accountId)
+  if (!Number.isSafeInteger(accId) || accId <= 0) throw new AppError('请选择退款资金账户', 400, 'REFUND_ACCOUNT_REQUIRED')
+  const bizDate = String(refundDate || beijingTodayYmd()).slice(0, 10)
+
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const reqState = await beginResourceOperationRequest(conn, {
+      requestKey,
+      action: 'payment.receipt.refund',
+      userId: operator?.operatorId ?? operator?.userId ?? null,
+      resourceType: 'payment_receipt',
+      resourceId: Number(receiptId),
+    })
+    if (reqState.replay) {
+      await conn.commit()
+      return reqState.responseData
+    }
+    await assertFinancePeriodOpen(conn, bizDate, { bizLabel: '预收/预付余额退款' })
+    const [[acct]] = await conn.query('SELECT id, is_active, company_id FROM finance_accounts WHERE id=? AND deleted_at IS NULL FOR UPDATE', [accId])
+    if (!acct || Number(acct.is_active) === 0) throw new AppError('退款资金账户不存在或已停用', 400, 'REFUND_ACCOUNT_INVALID')
+    if (acct.company_id != null && Number(acct.company_id) !== 1) {
+      throw new AppError('往来预收/预付退款仅允许使用主账套资金账户', 400, 'REFUND_ACCOUNT_INVALID')
+    }
+    const [[receipt]] = await conn.query('SELECT * FROM payment_receipts WHERE id=? AND deleted_at IS NULL FOR UPDATE', [Number(receiptId)])
+    if (!receipt) throw new AppError('收付款单不存在', 404)
+    const balUnits = moneyUnits(receipt.balance)
+    if (amtUnits > balUnits) {
+      throw new AppError(`退款金额 ¥${amtNum.toFixed(2)} 超过该单未核销余额 ¥${moneyNumber(balUnits).toFixed(2)}`, 400, 'RECEIPT_REFUND_EXCEED_BALANCE')
+    }
+    const isCustomer = Number(receipt.type) === 2
+    const newSettledUnits = moneyUnits(receipt.settled_amount) + amtUnits
+    const newBalUnits = balUnits - amtUnits
+    await conn.query(
+      'UPDATE payment_receipts SET settled_amount=?, balance=?, status=? WHERE id=?',
+      [moneyText(newSettledUnits), moneyText(newBalUnits), resolveReceiptStatus(moneyUnits(receipt.amount), newSettledUnits), receipt.id],
+    )
+    await accountSvc.recordTransaction(conn, {
+      accountId: accId,
+      direction: isCustomer ? accountSvc.DIRECTION.OUT : accountSvc.DIRECTION.IN,
+      amount: amtNum,
+      bizType: isCustomer ? accountSvc.BIZ_TYPE.REFUND : accountSvc.BIZ_TYPE.OTHER,
+      bizId: Number(receipt.id),
+      bizNo: `${receipt.receipt_no}-RF`,
+      partyName: receipt.party_name,
+      happenedAt: bizDate,
+      counterpartAccountCode: isCustomer ? null : '2202',
+      remark: remark || `${isCustomer ? '退回客户预收款' : '收回供应商预付款'} ${receipt.receipt_no}`,
+    }, { operatorId: operator?.operatorId ?? operator?.userId, operatorName: operator?.operatorName })
+    const result = {
+      receiptId: Number(receipt.id),
+      receiptNo: receipt.receipt_no,
+      refundAmount: amtNum,
+      balance: moneyNumber(newBalUnits),
+    }
+    await completeOperationRequest(conn, reqState, { data: result, resourceType: 'payment_receipt', resourceId: Number(receipt.id) })
+    await conn.commit()
+    return result
+  } catch (error) {
+    await conn.rollback()
+    throw error
+  } finally {
+    conn.release()
+  }
+}
+
+module.exports = { create, settle, unallocate, refundAdvance, findAll, findById }

@@ -8,6 +8,7 @@ const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const logger = require('../../utils/logger')
 const { lockAccountingCompany } = require('./accounting.period-lock')
+const { beijingTodayYmd } = require('../../utils/backendTime')
 
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100
 const round4 = (n) => Math.round((Number(n) || 0) * 10000) / 10000
@@ -52,6 +53,7 @@ function fmt(row) {
     taxAmount: Number(row.tax_amount),
     amountWithTax: Number(row.amount_with_tax),
     invoiceDate: row.invoice_date,
+    certifiedAt: row.certified_at ? fmtDate(row.certified_at) : null,
     status: row.status,
     statusName: (STATUS_NAME[type] && STATUS_NAME[type][row.status]) || String(row.status),
     sourceType: row.source_type ?? null,
@@ -90,7 +92,34 @@ async function getInvoice(id, companyId = 1) {
     [Number(id), Number(companyId) || 1],
   )
   if (!row) throw new AppError('发票不存在', 404)
-  return fmt(row)
+  const [allocs] = await pool.query(
+    'SELECT id, source_type, source_id, source_no, allocated_amount FROM fin_invoice_allocations WHERE invoice_id = ? ORDER BY id ASC',
+    [Number(id)],
+  )
+  return {
+    ...fmt(row),
+    allocations: allocs.map(a => ({
+      id: Number(a.id),
+      sourceType: a.source_type,
+      sourceId: a.source_id == null ? null : Number(a.source_id),
+      sourceNo: a.source_no || null,
+      allocatedAmount: Number(a.allocated_amount),
+    })),
+  }
+}
+
+async function assertInvoicePeriodOpen(conn, companyId, ymd, label = '发票操作') {
+  const dateStr = fmtDate(ymd)
+  if (!dateStr) return
+  const period = dateStr.slice(0, 7).replace('-', '')
+  if (!/^\d{6}$/.test(period)) return
+  const [[p]] = await conn.query(
+    'SELECT status FROM acct_periods WHERE company_id = ? AND period = ?',
+    [Number(companyId) || 1, period],
+  )
+  if (p && Number(p.status) === 2) {
+    throw new AppError(`${label}归属期间 ${period} 已结账，请在开放期间操作或先反结账`, 409, 'FINANCE_PERIOD_CLOSED')
+  }
 }
 
 /**
@@ -115,6 +144,10 @@ async function getInvoice(id, companyId = 1) {
  *   `null` = 按该单号查不到业务单；与「查到但无基准」（`base=0, quotaChecked=false`）不同。
  */
 async function assertInvoiceQuota(d, excludeId = null, conn = pool) {
+  // 非订单类进项专票（费用报销/物流运费/固定资产）不查采销订单表配额
+  if (Number(d.invoiceType) === 1 && ['expense', 'freight', 'fixed_asset'].includes(d.sourceType)) {
+    return null
+  }
   const sourceNo = String(d.sourceNo ?? '').trim()
   const sourceId = d.sourceId != null && Number(d.sourceId) > 0 ? Number(d.sourceId) : null
   if (!sourceNo && !sourceId) return null
@@ -208,12 +241,30 @@ async function assertInvoiceQuota(d, excludeId = null, conn = pool) {
       WHERE invoice_type = ? AND deleted_at IS NULL
         ${matchClause}
         AND NOT ((invoice_type = 2 AND status = 2) OR (invoice_type = 1 AND status = 4))
+        AND NOT EXISTS (SELECT 1 FROM fin_invoice_allocations a2 WHERE a2.invoice_id = fin_invoices.id)
         ${excludeSql}`,
     params,
   )
-  const issued = Number(issuedSum)
+  const allocExcludeSql = excludeId ? 'AND fi.id <> ?' : ''
+  const allocMatch = matchedNo ? 'AND (a.source_id = ? OR a.source_no = ?)' : 'AND a.source_id = ?'
+  const allocParams = matchedNo
+    ? (excludeId ? [type, SOURCE_TYPE_OF[type], order.id, matchedNo, excludeId] : [type, SOURCE_TYPE_OF[type], order.id, matchedNo])
+    : (excludeId ? [type, SOURCE_TYPE_OF[type], order.id, excludeId] : [type, SOURCE_TYPE_OF[type], order.id])
+  const [[allocRow]] = await conn.query(
+    `SELECT COALESCE(SUM(a.allocated_amount), 0) AS allocSum
+       FROM fin_invoice_allocations a
+       JOIN fin_invoices fi ON fi.id = a.invoice_id
+      WHERE fi.invoice_type = ? AND fi.deleted_at IS NULL
+        AND NOT ((fi.invoice_type = 2 AND fi.status = 2) OR (fi.invoice_type = 1 AND fi.status = 4))
+        AND a.source_type = ?
+        ${allocMatch}
+        ${allocExcludeSql}`,
+    allocParams,
+  )
+  const issued = round2(Number(issuedSum) + Number(allocRow?.allocSum || 0))
   const incoming = round2(Number(d.amountWithTax))
-  if (round2(issued + incoming) > round2(base)) {
+  // 负数红字发票冲减已开票额度，不触发超开限制（但总净额不得为负）
+  if (incoming > 0 && round2(issued + incoming) > round2(base)) {
     throw new AppError(
       `该单累计已开票 ${issued.toFixed(2)} + 本次 ${incoming.toFixed(2)} 超过${type === 2 ? '应收' : '应付'}基准 ${base.toFixed(2)}，请核对是否多开票`,
       400, 'INVOICE_OVER_QUOTA',
@@ -222,62 +273,44 @@ async function assertInvoiceQuota(d, excludeId = null, conn = pool) {
   return { base, issued, sourceId: order.id, sourceNo: order.order_no, quotaChecked: true }
 }
 
-/** 发票类型 → 关联业务的 `source_type`（迁移 182 的约定值） */
+/** 发票类型 → 关联业务的 `source_type`（迁移 182 + 迁移 319 费用/运费/固资进项扩展） */
 const SOURCE_TYPE_OF = { 1: 'purchase_order', 2: 'sale_order' }
+const ALLOWED_SOURCE_TYPES = {
+  1: ['purchase_order', 'expense', 'freight', 'fixed_asset'],
+  2: ['sale_order'],
+}
 
-/**
- * 显式 `sourceType` 与发票类型的一致性（纯输入校验，不需要反查）。
- * **单独提出来是为了能放在配额校验之前**：否则「类型传错了」会被「超配额」抢先掩盖，
- * 用户看到的原因不是真实原因。
- */
 function assertExplicitTypeMatches(invoiceType, explicitType) {
   if (explicitType == null) return
-  const expected = SOURCE_TYPE_OF[Number(invoiceType)]
-  if (!expected) throw new AppError('发票类型非法（1进项 2销项）', 400)
-  if (explicitType !== expected) {
+  const allowed = ALLOWED_SOURCE_TYPES[Number(invoiceType)]
+  if (!allowed) throw new AppError('发票类型非法（1进项 2销项）', 400)
+  if (!allowed.includes(explicitType)) {
     throw new AppError(
-      `关联业务类型与发票类型不符：${Number(invoiceType) === 2 ? '销项' : '进项'}发票只能关联 ${expected}`,
+      `关联业务类型与发票类型不符：${Number(invoiceType) === 2 ? '销项' : '进项'}发票只能关联 ${allowed.join('/')}`,
       400, 'INVOICE_SOURCE_TYPE_MISMATCH',
     )
   }
 }
 
-/**
- * 关联业务单的解析（2026-09-27 收口）。
- *
- * `source_type`/`source_id` 是**派生值**，权威输入只有两种：本次的「关联单号」或本次的「显式关联 id」。
- * 两者都由 `assertInvoiceQuota` 按发票类型限定表、加行锁反查为**同一份订单身份**
- * （可只给其一；两者同给时必须互相相符）。口径以迁移 `182_fin_invoices.sql` 的列注释为准
- * （`purchase_order`/`sale_order`，可空＝允许无单发票）。
- *
- * 显式 `sourceType`/`sourceId` 是 `invoiceSchema` 一直接受的字段，**不做无提示忽略**：
- *   · 与反查结果一致 → 通过（取值以后端反查为准，二者等价）；
- *   · 类型与发票类型不符、id 与单号不符、或显式 id 不存在 → 明确 400。
- * 落库的单号一律取**反查到的真实单号**（仅给 id 时也能得到一个可读的快照）；未反查到订单时
- * 保留单号快照，但 `source_id`/`source_type` 置 NULL。
- */
 function resolveSource(invoiceType, { quota, fallbackSourceNo = null, explicitType = null, explicitId = null }) {
   const expectedType = SOURCE_TYPE_OF[Number(invoiceType)]
   if (!expectedType) throw new AppError('发票类型非法（1进项 2销项）', 400)
   assertExplicitTypeMatches(invoiceType, explicitType)
+  if (Number(invoiceType) === 1 && ['expense', 'freight', 'fixed_asset'].includes(explicitType)) {
+    return { sourceType: explicitType, sourceId: explicitId ? Number(explicitId) : null, sourceNo: fallbackSourceNo }
+  }
   const reversedId = quota && Number.isFinite(Number(quota.sourceId)) ? Number(quota.sourceId) : null
 
   if (reversedId) {
-    // id 与单号的一致性、以及「显式 id 是否存在」已在 assertInvoiceQuota 内校验；这里再核一次
-    // explicitId，保证本函数的契约自洽（可被单独复用）。
     if (explicitId != null && Number(explicitId) !== reversedId) {
       throw new AppError(
         `传入的关联单据（${explicitId}）与反查到的单据（${reversedId}）不一致`,
         400, 'INVOICE_SOURCE_ID_CONFLICT',
       )
     }
-    // 落库的单号以**反查到的真实单号**为准：仅给 id 的路径也能落出一个可读的单号快照。
     return { sourceType: expectedType, sourceId: reversedId, sourceNo: quota.sourceNo || fallbackSourceNo }
   }
 
-  // 只给了 sourceType、既无单号也无 id：schema 接受但语义无效（建立不了任何关联）。
-  // 明确拒绝，而不是静默返回空关联——否则客户端会以为已经关联上了。
-  // （explicitId 非空却走到这里是不可能的：按 id 反查不到时 assertInvoiceQuota 已 400。）
   if (explicitType != null) {
     throw new AppError(
       '只提供了关联业务类型，但既没有「关联单号」也没有关联单据 id，无法建立关联；请补充单号或 id',
@@ -285,9 +318,6 @@ function resolveSource(invoiceType, { quota, fallbackSourceNo = null, explicitTy
     )
   }
 
-  // 未反查到订单：属「无单发票」（未填单号）或「填了查不到的单号」——保留既有的**单号快照**
-  // 语义照旧落库，但 source_id/source_type 保持 NULL（迁移 182 明确允许），
-  // 因而不影响 loadTaxMaps（它要求 source_id IS NOT NULL）。
   return { sourceType: null, sourceId: null, sourceNo: fallbackSourceNo }
 }
 
@@ -297,7 +327,9 @@ function validatePayload(d) {
   const noTax = round2(d.amountNoTax)
   const tax = round2(d.taxAmount)
   const withTax = round2(d.amountWithTax)
-  if (!(withTax > 0)) throw new AppError('价税合计必须大于 0', 400)
+  if (withTax === 0) throw new AppError('价税合计不能为 0', 400)
+  if (withTax > 0 && (noTax < 0 || tax < 0)) throw new AppError('蓝字发票不含税额与税额不能为负数', 400)
+  if (withTax < 0 && (noTax > 0 || tax > 0)) throw new AppError('红字负数发票不含税额与税额不能为正数', 400)
   if (round2(noTax + tax) !== withTax) throw new AppError(`价税合计校验失败：不含税 ${noTax} + 税额 ${tax} ≠ 价税合计 ${withTax}`, 400, 'INVOICE_AMOUNT_MISMATCH')
   const no = String(d.invoiceNo ?? '').trim()
   if (!no) throw new AppError('发票号码不能为空', 400)
@@ -305,6 +337,42 @@ function validatePayload(d) {
   if (!party) throw new AppError('对方单位不能为空', 400)
   if (!d.invoiceDate) throw new AppError('开票日期不能为空', 400)
   return { type, noTax, tax, withTax, no, party }
+}
+
+async function resolveAndCheckAllocations(conn, { invoiceType, partyName, amountWithTax, allocations, excludeId = null }) {
+  if (!Array.isArray(allocations) || !allocations.length) return []
+  const sum = round2(allocations.reduce((s, a) => s + Number(a.allocatedAmount || 0), 0))
+  if (Math.abs(sum - round2(amountWithTax)) > 0.01) {
+    throw new AppError(`多单分摊合计 ${sum.toFixed(2)} 与发票价税合计 ${round2(amountWithTax).toFixed(2)} 不一致`, 400, 'INVOICE_ALLOCATION_SUM_MISMATCH')
+  }
+  const resolved = []
+  for (const a of allocations) {
+    const st = a.sourceType || SOURCE_TYPE_OF[invoiceType]
+    assertExplicitTypeMatches(invoiceType, st)
+    const allocAmt = round2(a.allocatedAmount)
+    if (allocAmt === 0) throw new AppError('单据分摊金额不能为 0', 400)
+    if (st === 'purchase_order' || st === 'sale_order') {
+      const q = await assertInvoiceQuota(
+        { invoiceType, partyName, amountWithTax: allocAmt, sourceType: st, sourceId: a.sourceId, sourceNo: a.sourceNo },
+        excludeId,
+        conn,
+      )
+      resolved.push({
+        sourceType: st,
+        sourceId: q?.sourceId ?? (a.sourceId ? Number(a.sourceId) : null),
+        sourceNo: q?.sourceNo || (a.sourceNo ? String(a.sourceNo).trim() : null),
+        allocatedAmount: allocAmt,
+      })
+    } else {
+      resolved.push({
+        sourceType: st,
+        sourceId: a.sourceId ? Number(a.sourceId) : null,
+        sourceNo: a.sourceNo ? String(a.sourceNo).trim() : null,
+        allocatedAmount: allocAmt,
+      })
+    }
+  }
+  return resolved
 }
 
 async function createInvoice(d, operator, companyId = 1) {
@@ -324,17 +392,27 @@ async function createInvoice(d, operator, companyId = 1) {
     if (v.type === 1) {
       await lockAccountingCompany(conn, cid)
       await assertNoCodeLessInputDuplicate(conn, cid, code, v.no, v.party, taxNo, d.invoiceDate)
+    } else {
+      // 销项开票直接归属开票日期当期销项税（跨月开票不回改原月，只要求开票当期未结账）
+      await assertInvoicePeriodOpen(conn, cid, d.invoiceDate, '销项开票')
     }
-    const quota = await assertInvoiceQuota({ ...d, invoiceType: v.type, amountWithTax: v.withTax }, null, conn)
-    const source = resolveSource(v.type, {
-      quota,
-      fallbackSourceNo: d.sourceNo || null,
-      explicitType: d.sourceType ?? null,
-      explicitId: d.sourceId ?? null,
+    const resolvedAllocs = await resolveAndCheckAllocations(conn, {
+      invoiceType: v.type, partyName: v.party, amountWithTax: v.withTax, allocations: d.allocations, excludeId: null,
     })
-    // 发票归属记账账套（迁移 223 的 company_id）：发票是「先到、归属后定」，
-    // 录入时按当前账套落 company_id，配合 loadTaxMaps 的按账套过滤，实现报税按账套隔离。
-    // 若 invoiceCreate 不传 companyId（旧调用），这里 cid=1 主账套兜底。
+    let source
+    if (resolvedAllocs.length) {
+      source = resolvedAllocs.length === 1
+        ? { sourceType: resolvedAllocs[0].sourceType, sourceId: resolvedAllocs[0].sourceId, sourceNo: resolvedAllocs[0].sourceNo }
+        : { sourceType: resolvedAllocs[0].sourceType, sourceId: null, sourceNo: resolvedAllocs.map(a => a.sourceNo).filter(Boolean).join(',').slice(0, 40) || null }
+    } else {
+      const quota = await assertInvoiceQuota({ ...d, invoiceType: v.type, amountWithTax: v.withTax }, null, conn)
+      source = resolveSource(v.type, {
+        quota,
+        fallbackSourceNo: d.sourceNo || null,
+        explicitType: d.sourceType ?? null,
+        explicitId: d.sourceId ?? null,
+      })
+    }
     const [r] = await conn.query(
       `INSERT INTO fin_invoices
          (invoice_type, invoice_code, invoice_no, party_name, party_tax_no,
@@ -345,6 +423,12 @@ async function createInvoice(d, operator, companyId = 1) {
        v.noTax, round4(d.taxRate), v.tax, v.withTax, fmtDate(d.invoiceDate),
        source.sourceType, source.sourceId, source.sourceNo, d.remark || null,
        operator?.userId || null, operator?.username || null, cid])
+    if (resolvedAllocs.length) {
+      await conn.query(
+        'INSERT INTO fin_invoice_allocations (invoice_id, source_type, source_id, source_no, allocated_amount) VALUES ?',
+        [resolvedAllocs.map(a => [r.insertId, a.sourceType, a.sourceId, a.sourceNo, a.allocatedAmount])],
+      )
+    }
     await conn.commit()
     logger.info(`录入${v.type === 1 ? '进项' : '销项'}发票 ${v.no} 价税${v.withTax} 账套${cid}`, { id: r.insertId, operatorId: operator?.userId }, 'accounting')
     return { id: r.insertId }
@@ -420,45 +504,44 @@ async function updateInvoice(id, d, operator, companyId = 1) {
     if (cur.invoiceType === 1) {
       await assertNoCodeLessInputDuplicate(conn, cid, code, v.no, v.party, taxNo, date, Number(id))
     }
-    // 关联语义（2026-09-27）：source_type/source_id 是**派生值**，权威输入只有两种——
-    // 本次的「关联单号」或本次的「显式关联 id」。
-    // · 本次**未提供** sourceNo（部分更新，如只改备注）→ 单号与 id 都沿用旧值；
-    // · 本次**显式给出** sourceNo（含清空为 null/''）→ **只能用本次的 d.sourceId**。
-    //   旧 `cur.sourceId` 必须丢弃，否则两种错法：① 改成新单号时会与旧 id 冲突而误报"不一致"；
-    //   ② 清空单号时旧 id 仍会按 id 反查，把刚清掉的关联又建回来。
     const sourceNoProvided = d.sourceNo !== undefined
     const nextSourceNo = sourceNoProvided
       ? (String(d.sourceNo || '').trim() || null)
       : cur.sourceNo
     const nextSourceId = sourceNoProvided ? (d.sourceId ?? null) : (d.sourceId ?? cur.sourceId)
-    // P2-5：编辑时排除自身，防止「改大本次开票金额被自己挡住」。
-    // 必须把 conn 传进去（2026-09-18 审计 P1）：此前漏传会落到连接池的另一条连接上，
-    // assertInvoiceQuota 的 FOR UPDATE 在自动提交下取到即释放，等于没有并发保护，
-    // 同单并发编辑/开票仍可超出配额；CAS 只能挡住状态变化，挡不住配额竞争。
-    // 反查与校验都用 **cur.invoiceType**（库内真值），不用 v.type：见上面的不可变校验。
-    const quota = await assertInvoiceQuota(
-      {
-        ...cur, ...d,
-        invoiceType: cur.invoiceType,
-        amountWithTax: v.withTax,
-        // 必须用构造好的 effective 单号/ id：直接 spread `cur` 会把旧 sourceId 带进去
-        // （见上面 nextSourceId 的两条错法）。
-        sourceNo: nextSourceNo,
-        sourceId: nextSourceId,
-      },
-      id,
-      conn,
-    )
-    // 派生值由本次单号 + 反查结果**重算**（不沿用 cur）：这同时修掉历史 `invoice_order`
-    // 在「仍关联订单」时的自愈——编辑一次即回到 182 约定值，无需改写存量数据的迁移。
-    const source = resolveSource(cur.invoiceType, {
-      quota,
-      fallbackSourceNo: nextSourceNo,
-      explicitType: d.sourceType ?? null,
-      explicitId: d.sourceId ?? null,
-    })
-    // 状态 CAS（2026-08-21 审计修复）：UPDATE 带 status=1 条件 + affectedRows 校验，
-    // 防止「读到 status=1 → 并发红冲为 2 → 仍执行更新」的 TOCTOU（已红冲发票被改金额）
+    if (cur.invoiceType === 2) {
+      await assertInvoicePeriodOpen(conn, cid, date, '销项发票编辑')
+    }
+    const hasAllocations = Array.isArray(d.allocations)
+    const resolvedAllocs = hasAllocations
+      ? await resolveAndCheckAllocations(conn, {
+        invoiceType: cur.invoiceType, partyName: v.party, amountWithTax: v.withTax, allocations: d.allocations, excludeId: Number(id),
+      })
+      : null
+    let source
+    if (resolvedAllocs && resolvedAllocs.length) {
+      source = resolvedAllocs.length === 1
+        ? { sourceType: resolvedAllocs[0].sourceType, sourceId: resolvedAllocs[0].sourceId, sourceNo: resolvedAllocs[0].sourceNo }
+        : { sourceType: resolvedAllocs[0].sourceType, sourceId: null, sourceNo: resolvedAllocs.map(a => a.sourceNo).filter(Boolean).join(',').slice(0, 40) || null }
+    } else {
+      const quota = await assertInvoiceQuota(
+        {
+          ...cur, ...d,
+          invoiceType: cur.invoiceType,
+          amountWithTax: v.withTax,
+          sourceNo: nextSourceNo,
+          sourceId: nextSourceId,
+        },
+        id,
+        conn,
+      )
+      source = resolveSource(cur.invoiceType, {
+        quota,
+        fallbackSourceNo: nextSourceNo,
+        explicitType: d.sourceType ?? null,
+        explicitId: d.sourceId ?? null,
+      })
+    }
     const [r] = await conn.query(
       `UPDATE fin_invoices SET invoice_code=?, invoice_no=?, party_name=?, party_tax_no=?,
          amount_no_tax=?, tax_rate=?, tax_amount=?, amount_with_tax=?, invoice_date=?,
@@ -469,9 +552,16 @@ async function updateInvoice(id, d, operator, companyId = 1) {
        source.sourceType, source.sourceId, source.sourceNo, d.remark ?? cur.remark,
        Number(id), clientRev, cid])
     if (r.affectedRows !== 1) {
-      // 已持 `FOR UPDATE` 且比对过 revision，这一步理论不可达；留作兜底（与 products.update 同思路）：
-      // 宁可 fail-loud，也不要留下「以为改了、其实没改」。
       throw new AppError('这张发票已被其他人修改，请刷新后重新编辑', 409, 'INVOICE_CONCURRENT_MODIFIED')
+    }
+    if (hasAllocations) {
+      await conn.query('DELETE FROM fin_invoice_allocations WHERE invoice_id = ?', [Number(id)])
+      if (resolvedAllocs.length) {
+        await conn.query(
+          'INSERT INTO fin_invoice_allocations (invoice_id, source_type, source_id, source_no, allocated_amount) VALUES ?',
+          [resolvedAllocs.map(a => [Number(id), a.sourceType, a.sourceId, a.sourceNo, a.allocatedAmount])],
+        )
+      }
     }
     await conn.commit()
     logger.info(`更新发票 [id=${id}]`, { operatorId: operator?.userId }, 'accounting')
@@ -484,7 +574,7 @@ async function updateInvoice(id, d, operator, companyId = 1) {
   }
 }
 
-async function changeStatus(id, action, operator, companyId = 1) {
+async function changeStatus(id, action, operator, companyId = 1, { certifiedAt = null } = {}) {
   const cid = Number(companyId) || 1
   const conn = await pool.getConnection()
   try {
@@ -505,11 +595,28 @@ async function changeStatus(id, action, operator, companyId = 1) {
       await assertNoCodeLessInputDuplicate(conn, cid, optionalText(cur.invoiceCode), cur.invoiceNo,
         cur.partyName, optionalText(cur.partyTaxNo), cur.invoiceDate, Number(id))
     }
-    const [r] = await conn.query('UPDATE fin_invoices SET status=? WHERE id=? AND status=? AND company_id=? AND deleted_at IS NULL', [to, Number(id), cur.status, cid])
+    // 认证日期决定进项税转入 222101 抵扣的所属会计期间；校验该期间未结账
+    const effectiveCertDate = action === 'certify'
+      ? (fmtDate(certifiedAt) || beijingTodayYmd())
+      : (cur.certifiedAt || fmtDate(cur.invoiceDate) || beijingTodayYmd())
+    if (action === 'certify' || action === 'deduct') {
+      await assertInvoicePeriodOpen(conn, cid, effectiveCertDate, action === 'certify' ? '进项发票认证' : '进项发票抵扣')
+    } else if (action === 'redFlush') {
+      await assertInvoicePeriodOpen(conn, cid, cur.invoiceType === 2 ? cur.invoiceDate : effectiveCertDate, '发票红冲')
+    }
+    const [r] = action === 'certify'
+      ? await conn.query(
+        'UPDATE fin_invoices SET status=?, certified_at=? WHERE id=? AND status=? AND company_id=? AND deleted_at IS NULL',
+        [to, effectiveCertDate, Number(id), cur.status, cid],
+      )
+      : await conn.query(
+        'UPDATE fin_invoices SET status=? WHERE id=? AND status=? AND company_id=? AND deleted_at IS NULL',
+        [to, Number(id), cur.status, cid],
+      )
     if (r.affectedRows !== 1) throw new AppError('状态已变化，请刷新重试', 409)
     await conn.commit()
-    logger.info(`发票 ${cur.invoiceNo} ${action} ${cur.status}→${to}`, { operatorId: operator?.userId }, 'accounting')
-    return { status: to }
+    logger.info(`发票 ${cur.invoiceNo} ${action} ${cur.status}→${to}`, { operatorId: operator?.userId, certifiedAt: action === 'certify' ? effectiveCertDate : undefined }, 'accounting')
+    return { status: to, ...(action === 'certify' ? { certifiedAt: effectiveCertDate } : {}) }
   } catch (e) {
     await conn.rollback()
     throw e

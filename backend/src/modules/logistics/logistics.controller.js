@@ -77,6 +77,9 @@ const listBills = async (req, res, next) => {
 const createBill = async (req, res, next) => {
   try { return successResponse(res, await freight.createFreightBill(req.body), '已录入运费账单', 201) } catch (e) { next(e) }
 }
+const importBills = async (req, res, next) => {
+  try { return successResponse(res, await freight.importFreightBills(req.body), '批量导入运费账单完成', 201) } catch (e) { next(e) }
+}
 const listSettlements = async (req, res, next) => {
   try {
     return successResponse(res, await freight.listSettlements({
@@ -96,5 +99,5 @@ const generateSettlement = async (req, res, next) => {
 
 module.exports = {
   list, detail, track, updateShipment, setTracking, retry, voidOne,
-  listBills, createBill, listSettlements, generateSettlement,
+  listBills, createBill, importBills, listSettlements, generateSettlement,
 }

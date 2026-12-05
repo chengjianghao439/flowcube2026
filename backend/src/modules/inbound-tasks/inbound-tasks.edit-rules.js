@@ -36,13 +36,19 @@ function isFreightAmount(value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 999999999999.99
     && /^\d+(?:\.\d{1,2})?$/.test(String(value))
 }
+const VALID_FREIGHT_SETTLEMENT_MODES = new Set(['none', 'supplier_ap', 'carrier_pool', 'expense_claim'])
+
 function normalizeFreight(body = {}, head = {}) {
   const freightType = body.freightType === undefined ? (head.freight_type == null ? null : Number(head.freight_type)) : body.freightType
   const freightAmount = body.freightAmount === undefined ? (head.freight_amount == null ? null : Number(head.freight_amount)) : body.freightAmount
+  const freightSettlementMode = body.freightSettlementMode === undefined
+    ? (head.freight_settlement_mode ?? null)
+    : (body.freightSettlementMode || null)
   if ((freightType !== null && ![1, 2, 3].includes(freightType))
-    || (freightAmount !== null && !isFreightAmount(freightAmount))) {
+    || (freightAmount !== null && !isFreightAmount(freightAmount))
+    || (freightSettlementMode !== null && !VALID_FREIGHT_SETTLEMENT_MODES.has(freightSettlementMode))) {
     throw new AppError('运费记录格式无效：付款方式只允许寄付、到付或第三方付，金额须为非负两位小数', 400, 'INBOUND_FREIGHT_INVALID')
   }
-  return { freightType, freightAmount }
+  return { freightType, freightAmount, freightSettlementMode }
 }
 module.exports = { editFingerprint, requestFingerprint, isDraftEditable, normalizeEditItems, isFreightAmount, normalizeFreight }

@@ -14,6 +14,7 @@ const router = Router()
 const freightFields = {
   freightType: z.union([z.literal(1), z.literal(2), z.literal(3)]).nullable().optional(),
   freightAmount: z.number().finite().min(0).max(999999999999.99).refine(isFreightAmount, '运费最多保留 2 位小数').nullable().optional(),
+  freightSettlementMode: z.enum(['none', 'supplier_ap', 'carrier_pool', 'expense_claim']).nullable().optional(),
 }
 
 const editSchema = z.object({

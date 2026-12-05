@@ -17,6 +17,8 @@ function sanitizeInboundTask(task, req) {
   if (pda) {
     next.freightAmount = null
     next.freightType = null
+    next.freightSettlementMode = null
+    next.freightPayableId = null
   }
   if (!allowPrice && Array.isArray(next.items)) {
     next.items = next.items.map(it => ({ ...it, unitPrice: null }))

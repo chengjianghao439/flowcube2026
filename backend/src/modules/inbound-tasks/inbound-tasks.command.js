@@ -70,8 +70,8 @@ async function createFromPoId(purchaseOrderId, scopeWarehouseIds = null, freight
     await assertQtyPrecision(conn, remainingItems.map(i => ({ productId: i.productId, qty: i.qty, label: '应收数量' })))
     const taskNo = await genTaskNo(conn)
     const [result] = await conn.query(
-      `INSERT INTO inbound_tasks (task_no,purchase_order_id,purchase_order_no,supplier_name,warehouse_id,warehouse_name,status,freight_type,freight_amount) VALUES (?,?,?,?,?,?,1,?,?)`,
-      [taskNo, order.id, order.order_no, order.supplier_name, order.warehouse_id, order.warehouse_name, freight.freightType, freight.freightAmount],
+      `INSERT INTO inbound_tasks (task_no,purchase_order_id,purchase_order_no,supplier_name,warehouse_id,warehouse_name,status,freight_type,freight_amount,freight_settlement_mode) VALUES (?,?,?,?,?,?,1,?,?,?)`,
+      [taskNo, order.id, order.order_no, order.supplier_name, order.warehouse_id, order.warehouse_name, freight.freightType, freight.freightAmount, freight.freightSettlementMode],
     )
     const taskId = result.insertId
     await insertTaskItems(conn, taskId, remainingItems)
@@ -125,8 +125,8 @@ async function createManualTask(body, scopeWarehouseIds = null, requestOptions =
     const headerPurchaseOrderNo = purchaseOrders.length === 1 ? taskItems[0].purchaseOrderNo : `${purchaseOrders.length} 单混合`
     const taskNo = await genTaskNo(conn)
     const [result] = await conn.query(
-      `INSERT INTO inbound_tasks (task_no,purchase_order_id,purchase_order_no,supplier_name,warehouse_id,warehouse_name,status,remark,freight_type,freight_amount) VALUES (?,?,?,?,?,?,1,?,?,?)`,
-      [taskNo, headerPurchaseOrderId, headerPurchaseOrderNo, taskItems[0].supplierName, warehouseId, warehouseName, remark?.trim() || null, freight.freightType, freight.freightAmount],
+      `INSERT INTO inbound_tasks (task_no,purchase_order_id,purchase_order_no,supplier_name,warehouse_id,warehouse_name,status,remark,freight_type,freight_amount,freight_settlement_mode) VALUES (?,?,?,?,?,?,1,?,?,?,?)`,
+      [taskNo, headerPurchaseOrderId, headerPurchaseOrderNo, taskItems[0].supplierName, warehouseId, warehouseName, remark?.trim() || null, freight.freightType, freight.freightAmount, freight.freightSettlementMode],
     )
     const taskId = result.insertId
     await insertTaskItems(conn, taskId, taskItems)
