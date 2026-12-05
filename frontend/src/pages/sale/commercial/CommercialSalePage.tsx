@@ -8,6 +8,7 @@ import { commercialUnit } from '@/lib/saleCommercialDisplay'
 import { useEffect, useRef, useState } from 'react'
 import { Pencil, Warehouse, X } from 'lucide-react'
 import KeepAliveSection from '@/components/shared/KeepAliveSection'
+import { OrderFulfillmentPanel } from '@/components/shared/OrderFulfillmentPanel'
 import { SaleOrderDetailTabs, type SaleDetailTab } from '../form/components/SaleOrderDetailTabs'
 import { DocumentActivityPanel } from '@/components/shared/DocumentActivityPanel'
 import { SaleOrderScanDetails, SaleOrderPackingDetails, SaleOrderPickingProgress } from '../form/components/SaleOrderWarehouseViews'
@@ -334,6 +335,9 @@ export default function CommercialSalePage({
       <KeepAliveSection active={detailTab === 'info'} className="space-y-3">
         <SaleOrderInfoCard order={order} />
         <CommercialOrderItems order={order} />
+      </KeepAliveSection>
+      <KeepAliveSection active={detailTab === 'fulfillment'} className="space-y-3">
+        <OrderFulfillmentPanel type="sale" id={order.id} />
       </KeepAliveSection>
       <KeepAliveSection active={detailTab === 'progress'} className="space-y-3"><div className="card-base space-y-4 p-4">
         {!ownerCurrent ? (

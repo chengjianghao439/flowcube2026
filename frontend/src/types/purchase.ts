@@ -38,6 +38,14 @@ export interface PurchaseReturnLink {
   totalAmount: number
   createdAt: string
 }
+export interface PurchaseDemandSaleLink {
+  saleOrderId: number
+  orderNo: string
+  customerName: string
+  status: number
+  demandQty: number
+  planId: number | null
+}
 export interface PurchaseOrder {
   id: number
   orderNo: string
@@ -48,6 +56,11 @@ export interface PurchaseOrder {
   status: 1 | 2 | 3 | 4 | 5
   statusName: string
   expectedDate?: string
+  taxIncluded?: boolean
+  taxRate?: number
+  waitingSaleCount?: number
+  waitingSaleQty?: number
+  demandSales?: PurchaseDemandSaleLink[]
   totalAmount: number
   totalOrderedQty?: number
   totalReceivedQty?: number
@@ -77,12 +90,22 @@ export interface PurchaseOrder {
   payableSummary?: PurchasePayableSummary | null
   purchaseReturns?: PurchaseReturnLink[]
 }
+export interface CreatePurchaseDemandLinkInput {
+  saleOrderId: number
+  saleOrderItemId?: number | null
+  productId: number
+  warehouseId: number
+  demandQty: number
+}
 export interface CreatePurchaseParams {
   supplierId: number
   supplierName: string
   warehouseId: number
   warehouseName: string
   expectedDate?: string
+  taxIncluded?: boolean
+  taxRate?: number
   remark?: string
+  demandLinks?: CreatePurchaseDemandLinkInput[]
   items: Omit<PurchaseOrderItem, 'id' | 'amount'>[]
 }

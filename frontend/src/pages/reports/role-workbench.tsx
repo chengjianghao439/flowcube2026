@@ -1,6 +1,7 @@
 import { DailyWork } from '@/components/shared/DailyWork'
-import { useQuery } from '@tanstack/react-query'
-import { useNavigate } from 'react-router-dom'
+import { useEffect, useRef, useState } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import PageHeader from '@/components/shared/PageHeader'
 import { Button } from '@/components/ui/button'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
@@ -8,10 +9,13 @@ import { useWorkspaceStore } from '@/store/workspaceStore'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import type { RoleWorkbenchData, WorkbenchCard } from '@/api/reports'
 import { getNotificationsApi, type NotificationItem } from '@/api/notifications'
+import { listFulfillmentIssuesApi, runFulfillmentCommand, type FulfillmentIssue, type FulfillmentType } from '@/api/fulfillment'
 import { getNotificationCategoryLabel, getReminderNotifications } from '@/lib/notifications'
 import { useRoleWorkbench } from '@/hooks/useDashboard'
 import { useActiveWorkspaceTab } from '@/hooks/useActiveWorkspaceTab'
-import { formatDisplayDateTime } from '@/lib/dateTime'
+import { formatDisplayDate, formatDisplayDateTime } from '@/lib/dateTime'
+import { createRequestKey } from '@/lib/requestKey'
+import { toast } from '@/lib/toast'
 import { usePermission } from '@/hooks/usePermission'
 import { canOpenWorkbenchPath } from '@/lib/workbench'
 
@@ -149,18 +153,52 @@ function ReminderBlock({ items, query, onOpen }: { items: NotificationItem[]; qu
   )
 }
 
+const FULFILLMENT_DOC_LABEL: Record<FulfillmentType, string> = {
+  sale: '销售',
+  purchase: '采购',
+  inbound: '入库',
+  transfer: '调拨',
+}
+
+type IssueFilter = 'all' | 'unassigned' | 'overdue' | 'due_soon' | 'mine'
+
 export default function RoleWorkbenchPage() {
   const navigate = useNavigate()
+  const [searchParams] = useSearchParams()
+  const queryClient = useQueryClient()
   const addTab = useWorkspaceStore(s => s.addTab)
   const isActiveTab = useActiveWorkspaceTab()
   const { can } = usePermission()
   const workbench = useRoleWorkbench()
+  const [issueFilter, setIssueFilter] = useState<IssueFilter>('all')
+  const [issueDocType, setIssueDocType] = useState<FulfillmentType | ''>('')
+  const [claimingId, setClaimingId] = useState<number | null>(null)
+  const fulfillmentSectionRef = useRef<HTMLElement | null>(null)
+  const focusFulfillment = searchParams.get('tab') === 'fulfillment'
+
   const notifications = useQuery({
     queryKey: ['notifications-page'],
     queryFn: () => getNotificationsApi(),
     enabled: isActiveTab,
     refetchInterval: isActiveTab ? 60_000 : false,
   })
+  const fulfillmentIssues = useQuery({
+    queryKey: ['workbench-fulfillment-issues', issueFilter, issueDocType],
+    queryFn: ({ signal }) => listFulfillmentIssuesApi({
+      filter: issueFilter,
+      documentType: issueDocType || undefined,
+      page: 1,
+      pageSize: 20,
+    }, signal),
+    enabled: isActiveTab,
+    refetchInterval: isActiveTab ? 60_000 : false,
+  })
+
+  useEffect(() => {
+    if (focusFulfillment && fulfillmentSectionRef.current) {
+      fulfillmentSectionRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }
+  }, [focusFulfillment])
 
   const sections = [...(workbench.data?.sections ?? [])].sort((a, b) => a.priorityRank - b.priorityRank)
   const activeSections = sections
@@ -170,10 +208,29 @@ export default function RoleWorkbenchPage() {
     section.cards.filter(card => card.count === 0).map(card => ({ card, sectionTitle: section.title })),
   )
   const reminderItems = getReminderNotifications(notifications.data?.items ?? []).filter(item => canOpenWorkbenchPath(item.path, can))
-  const refreshing = workbench.isFetching || notifications.isFetching
+  const issueList = (fulfillmentIssues.data?.list ?? []).filter(item => !item.action_path || canOpenWorkbenchPath(item.action_path, can))
+  const refreshing = workbench.isFetching || notifications.isFetching || fulfillmentIssues.isFetching
 
   function openPath(path: string, title: string) {
     if (canOpenWorkbenchPath(path, can) && addTab({ key: path, title, path })) navigate(path)
+  }
+
+  async function handleClaimIssue(issue: FulfillmentIssue) {
+    setClaimingId(issue.id)
+    try {
+      await runFulfillmentCommand(
+        issue.document_type,
+        issue.document_id,
+        { action: 'issue', issueId: issue.id, operation: 'claim', version: issue.version },
+        createRequestKey(`fulfillment.issue.claim.${issue.id}`),
+      )
+      toast.success('已认领该履约卡点')
+      await queryClient.invalidateQueries({ queryKey: ['workbench-fulfillment-issues'] })
+    } catch (e) {
+      toast.error((e as { message?: string })?.message || '认领失败，请稍后重试')
+    } finally {
+      setClaimingId(null)
+    }
   }
 
   return (
@@ -181,8 +238,118 @@ export default function RoleWorkbenchPage() {
       <PageHeader
         title="待办中心"
         description="按岗位查看待办与需要关注的事项。"
-        actions={<Button type="button" disabled={!isActiveTab || refreshing} onClick={() => { void workbench.refetch(); void notifications.refetch() }}>{refreshing ? '刷新中…' : '立即刷新'}</Button>}
+        actions={<Button type="button" disabled={!isActiveTab || refreshing} onClick={() => { void workbench.refetch(); void notifications.refetch(); void fulfillmentIssues.refetch() }}>{refreshing ? '刷新中…' : '立即刷新'}</Button>}
       />
+
+      <section
+        ref={fulfillmentSectionRef}
+        aria-label="采销履约卡点池"
+        className={`${cardFrame} ${focusFulfillment ? 'ring-2 ring-primary/40' : ''}`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3">
+          <div>
+            <h2 className="text-section-title">采销履约卡点池</h2>
+            <p className="mt-0.5 text-xs text-muted-foreground">集中跟踪缺货、逾期采购、到货待上架与超期交付，支持一键认领与直达原单。</p>
+          </div>
+          {fulfillmentIssues.data && (
+            <SoftStatusLabel
+              label={`共 ${fulfillmentIssues.data.pagination.total} 条`}
+              tone={fulfillmentIssues.data.pagination.total > 0 ? 'warning' : 'success'}
+            />
+          )}
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 px-4 py-2">
+          <div className="flex flex-wrap gap-1.5" role="group" aria-label="卡点状态筛选">
+            {([
+              { key: 'all', label: '全部未处理' },
+              { key: 'unassigned', label: '待认领' },
+              { key: 'overdue', label: '已超时' },
+              { key: 'due_soon', label: '临期' },
+              { key: 'mine', label: '我负责' },
+            ] as const).map(opt => (
+              <Button
+                key={opt.key}
+                type="button"
+                size="sm"
+                variant={issueFilter === opt.key ? 'default' : 'outline'}
+                onClick={() => setIssueFilter(opt.key)}
+              >
+                {opt.label}
+              </Button>
+            ))}
+          </div>
+          <div className="flex flex-wrap gap-1.5" role="group" aria-label="单据类型筛选">
+            {([
+              { key: '', label: '全部单据' },
+              { key: 'sale', label: '销售' },
+              { key: 'purchase', label: '采购' },
+              { key: 'inbound', label: '入库' },
+              { key: 'transfer', label: '调拨' },
+            ] as const).map(opt => (
+              <Button
+                key={opt.key || 'all-doc'}
+                type="button"
+                size="sm"
+                variant={issueDocType === opt.key ? 'secondary' : 'ghost'}
+                onClick={() => setIssueDocType(opt.key)}
+              >
+                {opt.label}
+              </Button>
+            ))}
+          </div>
+        </div>
+        <ReadFeedback title="采销履约卡点" query={fulfillmentIssues} />
+        {issueList.length === 0 && !!fulfillmentIssues.data && !fulfillmentIssues.isError && !fulfillmentIssues.isFetching && (
+          <p className="px-4 py-4 text-sm text-muted-foreground">当前筛选下暂无未处理履约卡点。</p>
+        )}
+        {issueList.length > 0 && (
+          <ul className="divide-y divide-border/60 px-4">
+            {issueList.map(issue => (
+              <li key={issue.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <SoftStatusLabel label={FULFILLMENT_DOC_LABEL[issue.document_type] ?? issue.document_type} tone="info" />
+                    <span className="text-sm font-medium text-foreground">{issue.title}</span>
+                    {issue.documentNo && <span className="font-mono text-xs text-muted-foreground">{issue.documentNo}</span>}
+                    {issue.overdue === 1 && <SoftStatusLabel label="已超时" tone="danger" />}
+                    {issue.overdue !== 1 && issue.dueSoon === 1 && <SoftStatusLabel label="临期" tone="warning" />}
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    {issue.reason}
+                    {issue.partyName ? ` · ${issue.partyName}` : ''}
+                    {issue.warehouseName ? ` · ${issue.warehouseName}` : ''}
+                    {issue.ownerName ? ` · 负责人：${issue.ownerName}` : ' · 待认领'}
+                    {issue.due_at ? ` · 截止：${formatDisplayDate(issue.due_at)}` : ''}
+                  </p>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  {!issue.owner_id && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={claimingId === issue.id}
+                      onClick={() => void handleClaimIssue(issue)}
+                    >
+                      {claimingId === issue.id ? '认领中…' : '认领'}
+                    </Button>
+                  )}
+                  {issue.action_path && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => openPath(issue.action_path, issue.documentNo || issue.title)}
+                    >
+                      前往处理
+                    </Button>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
 
       <div aria-label="岗位待办" className="space-y-3">
         {(workbench.isError || workbench.isPaused || workbench.isFetching) &&

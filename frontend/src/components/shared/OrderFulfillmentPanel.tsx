@@ -6,6 +6,10 @@ import { useId, useRef, useState } from 'react'
 import { DatePicker } from './DatePicker'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { getFulfillment, runFulfillmentCommand, type FulfillmentType, type FulfillmentCommand, type FulfillmentIssue } from '@/api/fulfillment'
+import { rebindExpectedPurchaseApi } from '@/api/sale'
+import { getPurchaseListApi } from '@/api/purchase'
+import { PERMISSIONS } from '@/lib/permission-codes'
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { createRequestKey } from '@/lib/requestKey'
 import { useActiveWorkspaceTab } from '@/hooks/useActiveWorkspaceTab'
 import { formatDisplayDateTime } from '@/lib/dateTime'
@@ -20,7 +24,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Label } from '@/components/ui/label'
 const statusNames = { open: '待处理', processing: '处理中', resolved: '已处理' }
 export function OrderFulfillmentPanel({ type, id }: {
-  type: Exclude<FulfillmentType, 'sale'>; id: number
+  type: FulfillmentType; id: number
 }) {
   const active = useActiveWorkspaceTab()
   const fieldId = useId()
@@ -43,8 +47,50 @@ export function OrderFulfillmentPanel({ type, id }: {
   const [title, setTitle] = useState('')
   const [dateEditor, setDateEditor] = useState(false)
   const [date, setDate] = useState('')
+  const [processingDaysInput, setProcessingDaysInput] = useState('')
   const [reason, setReason] = useState('')
   const [showResolved, setShowResolved] = useState(false)
+  const [rebindTarget, setRebindTarget] = useState<{
+    fromPurchaseOrderId: number; fromOrderNo: string; productId: number; productName: string; warehouseId: number; boundQty: number; unit: string
+  } | null>(null)
+  const [rebindToPoId, setRebindToPoId] = useState('')
+  const [rebindQty, setRebindQty] = useState('')
+  const [rebindCandidates, setRebindCandidates] = useState<{ id: number; orderNo: string; supplierName: string; expectedDate?: string }[]>([])
+  const [rebindLoading, setRebindLoading] = useState(false)
+  const rebindMutation = useMutation({
+    mutationFn: async () => {
+      if (!rebindTarget || !rebindToPoId) throw new Error('请选择目标采购单')
+      const parsedQty = rebindQty.trim() ? Number(rebindQty) : undefined
+      return rebindExpectedPurchaseApi(id, {
+        fromPurchaseOrderId: rebindTarget.fromPurchaseOrderId,
+        toPurchaseOrderId: Number(rebindToPoId),
+        productId: rebindTarget.productId,
+        warehouseId: rebindTarget.warehouseId,
+        ...(parsedQty != null && Number.isFinite(parsedQty) && parsedQty > 0 ? { qty: parsedQty } : {}),
+      }, createRequestKey('sale-rebind'))
+    },
+    onSuccess: (res) => {
+      toast.success(`已改绑 ${res.movedQty}：${res.fromOrderNo} → ${res.toOrderNo}`)
+      setRebindTarget(null)
+      for (const key of ['fulfillment', 'sale', 'purchase', 'document-activity']) void qc.invalidateQueries({ queryKey: [key] })
+    },
+    onError: (err: Error) => toast.error(err.message),
+  })
+  async function openRebind(target: NonNullable<typeof rebindTarget>) {
+    setRebindTarget(target)
+    setRebindToPoId('')
+    setRebindQty(String(target.boundQty))
+    setRebindCandidates([])
+    setRebindLoading(true)
+    try {
+      const res = await getPurchaseListApi({ status: 2, productId: target.productId, warehouseId: target.warehouseId, page: 1, pageSize: 50 })
+      setRebindCandidates((res.list || []).filter(po => Number(po.id) !== target.fromPurchaseOrderId))
+    } catch {
+      setRebindCandidates([])
+    } finally {
+      setRebindLoading(false)
+    }
+  }
   const mutation = useMutation({
     mutationFn: async (command: FulfillmentCommand) => {
       const signature = JSON.stringify({ type, id, command })
@@ -65,7 +111,8 @@ export function OrderFulfillmentPanel({ type, id }: {
   const head = data.commitments.find(c => c.itemId === 0)
   const issues = data.issues.filter(i => showResolved || i.status !== 'resolved')
   function openDate() {
-    setDate(data.expectedDate || '')
+    setDate(type === 'sale' ? (head?.promisedDate || '') : (data.expectedDate || ''))
+    setProcessingDaysInput(head?.processingDays != null ? String(head.processingDays) : '')
     setReason('')
     setDateEditor(true)
   }
@@ -83,6 +130,59 @@ export function OrderFulfillmentPanel({ type, id }: {
   }
   return <div ref={panel} className="space-y-3" id="order-fulfillment">
     {locationNote && <p role="status" className="text-sm text-muted-foreground">{locationNote}</p>}
+    {type === 'sale' && data.delivery && <SectionCard title="销售交期承诺与供货来源" compact actions={data.canManage && <Button size="sm" variant="outline" onClick={openDate}>维护承诺交期</Button>}>
+      <div className="flex flex-wrap gap-x-8 gap-y-2 text-sm">
+        <span>承诺发货日：<strong>{head?.promisedDate || '未设置'}</strong></span>
+        <span>预计首批可发：<strong>{data.delivery.firstDate || '待确认'}</strong></span>
+        <span>预计全部可发：<strong>{data.delivery.allDate || '待确认'}</strong></span>
+      </div>
+      {dateEditor && <form className="mt-4 space-y-3 border-t pt-3" onSubmit={e => {
+        e.preventDefault()
+        const pd = processingDaysInput.trim() === '' ? null : Number(processingDaysInput)
+        mutation.mutate({ action: 'dates', itemId: 0, date: date || null, processingDays: pd != null && Number.isInteger(pd) && pd >= 0 ? pd : null, reason })
+      }}>
+        <p className="text-sm font-medium">维护销售整单承诺发货日期</p>
+        <div className="flex flex-wrap items-end gap-3">
+          <label className="space-y-1 text-sm"><span className="block">承诺发货日期</span><DatePicker value={date} onChange={setDate} /></label>
+          <label className="w-32 space-y-1 text-sm"><span className="block">仓库处理天数</span><Input type="number" min="0" step="1" placeholder="默认1天" value={processingDaysInput} onChange={e => setProcessingDaysInput(e.target.value)} /></label>
+          <label className="min-w-60 flex-1 space-y-1 text-sm"><span className="block">变更原因</span><Input required maxLength={500} value={reason} onChange={e => setReason(e.target.value)} /></label>
+        </div>
+        <div className="flex gap-2"><Button type="submit" disabled={mutation.isPending}>保存</Button><Button variant="ghost" type="button" onClick={() => setDateEditor(false)}>取消</Button></div>
+      </form>}
+      <div className="mt-4">
+        <DataTable isFetching={query.isFetching} rowKey="id" columns={[
+          { key: 'productName', title: '商品', render: (_, r) => <div><span className="mr-1.5 font-mono text-xs text-muted-foreground">{r.productCode}</span>{r.productName}</div> },
+          { key: 'warehouseName', title: '发货仓' },
+          { key: 'remaining', title: '待发', align: 'right', render: (_, r) => <span className="tabular-nums">{r.remaining} {r.unit}</span> },
+          { key: 'physical', title: '现货 / 在途 / 缺口', align: 'right', render: (_, r) => (
+            <span className="tabular-nums text-xs">
+              现货 {r.physical} · 在途 {r.boundQty}{r.shortage > 0 ? <strong className="ml-1 text-destructive-ink">缺 {r.shortage}</strong> : null}
+            </span>
+          ) },
+          { key: 'sources', title: '关联采购来源', render: (_, r) => (
+            <div className="space-y-1 text-xs">
+              {r.sources.length ? r.sources.map((s, idx) => (
+                <div key={idx} className="flex flex-wrap items-center gap-1.5">
+                  {s.orderId ? <a className="font-mono text-primary underline" href={`#/purchase/${s.orderId}`}>{s.orderNo}</a> : <span>{s.orderNo}</span>}
+                  <span className="text-muted-foreground">({s.quantity}{r.unit} · {s.stage}{s.date ? ` · 预计 ${s.date}` : ''})</span>
+                  {s.bound && s.orderId && can(PERMISSIONS.SALE_ORDER_RESERVE) && can(PERMISSIONS.PURCHASE_ORDER_VIEW) && (
+                    <button type="button" className="text-primary underline underline-offset-2" onClick={() => void openRebind({
+                      fromPurchaseOrderId: s.orderId!, fromOrderNo: s.orderNo,
+                      productId: r.productId, productName: r.productName, warehouseId: r.warehouseId, boundQty: s.quantity, unit: r.unit,
+                    })}>改绑</button>
+                  )}
+                </div>
+              )) : <span className="text-muted-foreground">{r.state}</span>}
+            </div>
+          ) },
+          { key: 'allDate', title: '预计全部可发', render: (_, r) => (
+            <span className={r.delayed ? 'font-medium text-destructive-ink tabular-nums' : 'tabular-nums'}>
+              {r.allDate || '待确认'}{r.delayed ? '（有延期风险）' : ''}
+            </span>
+          ) },
+        ]} data={data.delivery.items} />
+      </div>
+    </SectionCard>}
     {type === 'purchase' && <SectionCard title="采购到货时间与相关销售订单" compact actions={data.canManage && <Button size="sm" variant="outline" onClick={openDate}>修改到货日期</Button>}>
       <div className="flex flex-wrap gap-x-8 gap-y-2 text-sm">
         <span>预计到货日期：<strong>{data.expectedDate || '待确认'}</strong></span>
@@ -99,9 +199,24 @@ export function OrderFulfillmentPanel({ type, id }: {
       <div className="mt-4"><p className="mb-2 text-sm font-medium">正在等待这批采购的销售订单</p>
         {data.impacts.length ? <DataTable isFetching={query.isFetching} columns={[
           { key: 'orderNo', title: '销售单号', render: (_, r) => <a className="rounded-sm text-primary underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" href={`#/sale/${r.saleId}`}>{r.orderNo}</a> },
-          { key: 'productCode', title: '商品编码' }, { key: 'productName', title: '商品名称' }, { key: 'quantity', title: '等待到货数量' }, { key: 'unit', title: '单位' },
+          { key: 'productCode', title: '商品编码' }, { key: 'productName', title: '商品名称' },
+          { key: 'quantity', title: '等待到货数量', align: 'right', render: (v, r) => <span className="tabular-nums">{String(v)} {r.unit}</span> },
+          { key: 'promisedDate', title: '客户承诺交期', render: (v, r) => {
+            const pDate = (v as string | null) || null
+            const breached = Boolean(pDate && r.expectedDate && r.expectedDate > pDate)
+            return <span className={breached ? 'font-medium text-destructive-ink tabular-nums' : 'tabular-nums'}>{pDate || '未设置'}{breached ? '（将违约）' : ''}</span>
+          } },
         ]} data={data.impacts.map((r, i) => ({ ...r, id: i }))} rowKey="id" /> : <p className="text-sm text-muted-foreground">当前没有你可查看的销售订单关联这批采购。</p>}
       </div>
+    </SectionCard>}
+    {type === 'inbound' && !!data.waitingSales?.length && <SectionCard title={`等待本批货上架的销售订单（${data.waitingSales.length}）`} compact>
+      <DataTable isFetching={query.isFetching} rowKey="saleId" columns={[
+        { key: 'orderNo', title: '销售单号', render: (_, r) => <a className="rounded-sm text-primary underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" href={`#/sale/${r.saleId}`}>{r.orderNo}</a> },
+        { key: 'customerName', title: '客户' },
+        { key: 'relation', title: '关联方式', render: v => <SoftStatusLabel label={v === 'bound' ? '已绑定在途' : '同仓待补占'} tone={v === 'bound' ? 'active' : 'warning'} /> },
+        { key: 'waitingQty', title: '等待数量', align: 'right', render: v => <span className="tabular-nums">{String(v)}</span> },
+        { key: 'promisedDate', title: '承诺交期', render: v => <span className="tabular-nums">{(v as string | null) || '未设置'}</span> },
+      ]} data={data.waitingSales} />
     </SectionCard>}
     <SectionCard title="卡点与待办" compact actions={<div className="flex gap-2">{(showResolved || data.issues.some(issue => issue.status === 'resolved')) && <Button size="sm" variant="ghost" onClick={() => setShowResolved(v => !v)}>{showResolved ? '只看未处理' : '显示已处理'}</Button>}{data.canManage && <><Button size="sm" variant="outline" disabled={mutation.isPending} onClick={() => mutation.mutate({ action: 'sync' })}>重新检测</Button><Button size="sm" variant="outline" onClick={() => { setNewIssue(true); setTitle(''); setResult(''); setDue(''); setOwner('') }}>添加卡点</Button></>}</div>}>
       {!issues.length && <p className="text-sm text-muted-foreground">{data.detectedCount > 0 ? `检测到 ${data.detectedCount} 条卡点，点「重新检测」写入。` : showResolved ? '暂无记录' : '当前没有卡点'}</p>}
@@ -162,5 +277,39 @@ export function OrderFulfillmentPanel({ type, id }: {
         <div className="flex gap-2"><Button type="submit" disabled={mutation.isPending}>保存</Button><Button type="button" variant="ghost" onClick={() => { setNewIssue(false); setEditing(null) }}>取消</Button></div>
       </form>}
     </SectionCard>
+    <Dialog open={!!rebindTarget} onOpenChange={open => { if (!open && !rebindMutation.isPending) setRebindTarget(null) }}>
+      <DialogContent className="fc-form-dialog sm:max-w-md">
+        <DialogHeader description="在不释放客户预占的前提下，将本单在途采购绑定原子迁移至另一张同仓已提交采购单。">
+          <DialogTitle>改绑在途采购 · {rebindTarget?.productName}</DialogTitle>
+        </DialogHeader>
+        <div className="fc-form-dialog-body space-y-3 text-sm">
+          <div>原采购单：<strong className="font-mono">{rebindTarget?.fromOrderNo}</strong>（当前绑定 {rebindTarget?.boundQty} {rebindTarget?.unit}）</div>
+          <div className="space-y-1.5">
+            <Label>目标采购单 *</Label>
+            {rebindLoading ? <p className="text-xs text-muted-foreground">正在查询同仓可用采购单…</p>
+              : rebindCandidates.length ? (
+                <Select value={rebindToPoId} onValueChange={setRebindToPoId}>
+                  <SelectTrigger className="h-9"><SelectValue placeholder="请选择目标采购单" /></SelectTrigger>
+                  <SelectContent>
+                    {rebindCandidates.map(po => (
+                      <SelectItem key={po.id} value={String(po.id)}>{po.orderNo} · {po.supplierName}{po.expectedDate ? `（预计 ${po.expectedDate}）` : ''}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              ) : <p className="text-xs text-warning-ink">同仓暂无其它已提交采购单包含该商品，请先新建并提交采购单后再改绑。</p>}
+          </div>
+          <div className="space-y-1.5">
+            <Label>改绑数量（{rebindTarget?.unit}）</Label>
+            <Input type="number" step="0.01" min="0.01" max={rebindTarget?.boundQty} value={rebindQty} onChange={e => setRebindQty(e.target.value)} />
+          </div>
+        </div>
+        <DialogFooter>
+          <Button variant="outline" disabled={rebindMutation.isPending} onClick={() => setRebindTarget(null)}>取消</Button>
+          <Button disabled={rebindMutation.isPending || !rebindToPoId} onClick={() => rebindMutation.mutate()}>
+            {rebindMutation.isPending ? '改绑中…' : '确认改绑'}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   </div>
 }

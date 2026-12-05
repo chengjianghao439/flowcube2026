@@ -23,7 +23,7 @@ import { PERMISSIONS } from '@/lib/permission-codes'
 import { OrderPrintOverlay } from '@/components/print/OrderPrintOverlay'
 import { mapPurchaseOrderToPrint } from '@/lib/orderPrintData'
 import { downloadExport } from '@/lib/exportDownload'
-import { formatDisplayDateTime, defaultRangeYmds } from '@/lib/dateTime'
+import { formatDisplayDateTime, formatDisplayDate, todayYmd, defaultRangeYmds } from '@/lib/dateTime'
 import { useWorkspaceStore } from '@/store/workspaceStore'
 import { toast } from '@/lib/toast'
 import { readStringParam, upsertSearchParams } from '@/lib/urlSearchParams'
@@ -232,6 +232,29 @@ export default function PurchasePage() {
       render: (v, row) => <StatusBadge type="purchase" status={v as number} aria-label={(row as PurchaseOrder).statusName} />
     },
     { key: 'totalAmount', title: '金额', width: 108, minWidth: 108, noWrap: true, align: 'right', render: (v) => <span className="font-medium tabular-nums">{money(Number(v))}</span> },
+    {
+      key: 'expectedDate', title: '预计到货日', width: 104, minWidth: 104, noWrap: true,
+      render: (v, row) => {
+        const d = formatDisplayDate(v as string | null, '')
+        if (!d) return <span className="text-muted-foreground">—</span>
+        const po = row as PurchaseOrder
+        const overdue = [1, 2, 5].includes(po.status) && d < todayYmd()
+        return <span className={overdue ? 'font-medium text-destructive-ink tabular-nums' : 'tabular-nums'}>{d}</span>
+      },
+    },
+    {
+      key: 'waitingSaleCount', title: '等待销售', width: 92, minWidth: 92, noWrap: true, align: 'right',
+      render: (v, row) => {
+        const count = Number(v || 0)
+        if (!count) return <span className="text-muted-foreground">—</span>
+        const po = row as PurchaseOrder
+        return (
+          <button type="button" className="font-medium text-primary underline underline-offset-2 tabular-nums" onClick={() => goToDetail(po)}>
+            {count} 单
+          </button>
+        )
+      },
+    },
     { key: 'warehouseName', title: '仓库', width: 90, minWidth: 90 },
     { key: 'operatorName', title: '经办人', width: 90, minWidth: 90, noWrap: true },
     { key: 'createdAt', title: '创建时间', width: 150, minWidth: 150, noWrap: true, render: (v) => <span className="tabular-nums">{formatDisplayDateTime(v)}</span> },

@@ -34,6 +34,9 @@ import { buildWorkspaceTabRegistrationFromPath } from '@/router/workspaceRouteMe
 
 import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
+import { getFulfillment, type PurchaseFulfillmentImpact } from '@/api/fulfillment'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import type { CreatePurchaseDemandLinkInput } from '@/types/purchase'
 import { Loader2, Plus, Save } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { EditModeBadge, UnsavedBadge } from '@/components/shared/EditModeBadge'
@@ -185,6 +188,14 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
     const storedDate = editOrder?.expectedDate ?? ''
     return /^\d{4}-\d{2}-\d{2}$/.test(storedDate) ? storedDate : formatDisplayDate(storedDate, storedDate)
   })
+  const [taxIncluded, setTaxIncluded] = useState<boolean>(Boolean(seedOrder?.taxIncluded))
+  const [taxRate, setTaxRate] = useState<string>(() => {
+    const rate = Number(seedOrder?.taxRate || 0)
+    return rate > 0 ? String(rate) : '0.13'
+  })
+  const [demandLinks] = useState<CreatePurchaseDemandLinkInput[] | undefined>(
+    () => (copyOrder as (Partial<PurchaseOrder> & { demandLinks?: CreatePurchaseDemandLinkInput[] }) | undefined)?.demandLinks,
+  )
   const [remark, setRemark] = useState(seedOrder?.remark ?? '')
   const [items, setItems] = useState<DraftItem[]>(
     (seedOrder?.items ?? []).map((it, idx) => ({
@@ -381,13 +392,17 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
       focusField(target)
       return
     }
+    const parsedTaxRate = taxIncluded ? Math.max(0, Math.min(1, Number(taxRate) || 0)) : 0
     const payload = {
       supplierId: +supplierId,
       supplierName,
       warehouseId: +warehouseId,
       warehouseName,
       expectedDate: expectedDate || undefined,
+      taxIncluded,
+      taxRate: parsedTaxRate,
       remark: remark || undefined,
+      ...(!isEdit && demandLinks?.length ? { demandLinks } : {}),
       items: parsedItems.map(({ _key, units, priceWarning, originalAmount, unitReadFailed, conversionRate, quantityInput, allowDecimal: _allowDecimal, ...rest }) => rest),
     }
     try {
@@ -559,6 +574,39 @@ function FormView({ closeTab, tabPath, editOrder, copyOrder, onSaved, paused = f
               placeholder="选填"
             />
           </div>
+          <div className="space-y-1.5 sm:col-span-2 lg:col-span-4">
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="inline-flex cursor-pointer items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={taxIncluded}
+                  onChange={e => setTaxIncluded(e.target.checked)}
+                  className="h-4 w-4 accent-primary"
+                />
+                <span>采购报价含进项税</span>
+              </label>
+              {taxIncluded && (
+                <div className="flex items-center gap-2">
+                  <Label htmlFor={fieldId('tax-rate')} className="text-xs text-muted-foreground">税率</Label>
+                  <Select value={taxRate} onValueChange={setTaxRate}>
+                    <SelectTrigger id={fieldId('tax-rate')} className="h-8 w-28"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="0.13">13%</SelectItem>
+                      <SelectItem value="0.09">9%</SelectItem>
+                      <SelectItem value="0.06">6%</SelectItem>
+                      <SelectItem value="0.03">3%</SelectItem>
+                      <SelectItem value="0.01">1%</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
+              <span className="text-xs text-muted-foreground">
+                {taxIncluded
+                  ? '上架时自动按不含税成本入库存均价；应付账款按合同含税总额结算，采购运费不计入商品成本。'
+                  : '默认不含税报价，上架直接按单价入库存成本；采购运费不计入商品成本。'}
+              </span>
+            </div>
+          </div>
         </div>
       </SectionCard>
 
@@ -647,7 +695,31 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
   const [creatingInbound, setCreatingInbound] = useState(false)
   const [expectedDateDialogOpen, setExpectedDateDialogOpen] = useState(false)
   const [nextExpectedDate, setNextExpectedDate] = useState('')
+  const [expectedDateReason, setExpectedDateReason] = useState('')
+  const [bindingConflict, setBindingConflict] = useState<{ message: string; bindings: { saleOrderId: number; orderNo: string; boundQty: number }[] } | null>(null)
   const { can } = usePermission()
+  const [waitingImpacts, setWaitingImpacts] = useState<PurchaseFulfillmentImpact[]>([])
+  const orderStatus = order?.status
+  useEffect(() => {
+    if (!isActiveTab || orderStatus == null || ![2, 5].includes(orderStatus) || !(purchaseId > 0)) {
+      setWaitingImpacts(prev => (prev.length ? [] : prev))
+      return
+    }
+    const controller = new AbortController()
+    let alive = true
+    getFulfillment('purchase', purchaseId, controller.signal)
+      .then(doc => { if (alive) setWaitingImpacts(Array.isArray(doc?.impacts) ? doc.impacts : []) })
+      .catch(() => { if (alive) setWaitingImpacts(prev => (prev.length ? [] : prev)) })
+    return () => { alive = false; controller.abort() }
+  }, [isActiveTab, orderStatus, purchaseId])
+  function handleBindingConflictError(err: unknown) {
+    const e = err as { code?: string; message?: string; data?: { bindings?: { saleOrderId: number; orderNo: string; boundQty: number }[] }; response?: { data?: { code?: string; message?: string; data?: { bindings?: { saleOrderId: number; orderNo: string; boundQty: number }[] } } } }
+    const code = e?.code ?? e?.response?.data?.code
+    const bindings = e?.data?.bindings ?? e?.response?.data?.data?.bindings
+    if (code === 'BINDING_SALE_DEPENDENCY' && Array.isArray(bindings) && bindings.length) {
+      setBindingConflict({ message: e?.message ?? e?.response?.data?.message ?? '采购单已被销售单占用在途预计量', bindings })
+    }
+  }
   const canApprove = can(PERMISSIONS.PURCHASE_ORDER_APPROVE)
   const canEdit = can(PERMISSIONS.PURCHASE_ORDER_CREATE)
   const [editing, setEditing] = useState(false)
@@ -750,7 +822,7 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
                   <Button variant="outline" className="border-destructive/30 text-destructive-ink hover:bg-destructive/5" disabled={isPending}
                     onClick={() => ask('取消采购单', '取消后此采购单将无法恢复，请确认操作。', 'destructive', () => {
                       setConfirmState(s => ({ ...s, open: false }))
-                      cancelMutate.mutate(order.id)
+                      cancelMutate.mutate(order.id, { onError: handleBindingConflictError })
                     })}>
                     取消
                   </Button>
@@ -806,7 +878,7 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
               <Button variant="outline" disabled={isPending}
                 onClick={() => ask('撤回确认', '撤回后采购单将恢复为草稿状态，可重新编辑后再次提交。', 'default', () => {
                   setConfirmState(s => ({ ...s, open: false }))
-                  withdrawConfirmMutate.mutate(order.id)
+                  withdrawConfirmMutate.mutate(order.id, { onError: handleBindingConflictError })
                 }, '撤回确认')}>
                 撤回确认
               </Button>
@@ -864,6 +936,7 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
                   onClick={() => {
                     const stored = order.expectedDate ?? ''
                     setNextExpectedDate(/^\d{4}-\d{2}-\d{2}$/.test(stored) ? stored : formatDisplayDate(stored, ''))
+                    setExpectedDateReason('')
                     setExpectedDateDialogOpen(true)
                   }}
                 >
@@ -871,6 +944,9 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
                 </button>
               )}
             </span>
+          </OrderFact>
+          <OrderFact label="报价含税">
+            {order.taxIncluded ? `含税（${Math.round((order.taxRate ?? 0) * 100)}%，入库自动转不含税成本）` : '不含税'}
           </OrderFact>
           <OrderFact label="经办人">{order.operatorName}</OrderFact>
           <OrderFact label="创建时间">{formatDisplayDateTime(order.createdAt)}</OrderFact>
@@ -935,6 +1011,55 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
           )}
           {order.remark && (
             <OrderFact label="备注" className="col-span-full"><span className="whitespace-pre-wrap [overflow-wrap:anywhere]">{order.remark}</span></OrderFact>
+          )}
+          {waitingImpacts.length > 0 && (
+            <OrderFact label={`等待本单的销售单（${new Set(waitingImpacts.map(i => i.saleId)).size} 单）`} className="col-span-full">
+              <span className="inline-flex flex-wrap items-center gap-2 align-middle">
+                {waitingImpacts.map((imp, idx) => {
+                  const breached = Boolean(imp.promisedDate && imp.expectedDate && imp.expectedDate > imp.promisedDate)
+                  return (
+                    <button
+                      key={`${imp.saleId}-${imp.itemId}-${idx}`}
+                      type="button"
+                      onClick={() => {
+                        const path = `/sale/${imp.saleId}?focus=fulfillment`
+                        useWorkspaceStore.getState().addTab({ key: `/sale/${imp.saleId}`, path, title: imp.orderNo })
+                        navigate(path)
+                      }}
+                      className={cn(
+                        'inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs font-medium transition-colors hover:border-primary hover:bg-muted/30',
+                        breached ? 'border-destructive/40 bg-destructive/5 text-destructive-ink' : 'border-border text-foreground',
+                      )}
+                    >
+                      <span className="font-mono">{imp.orderNo}</span>
+                      <span className="text-muted-foreground">等 {imp.quantity}{imp.unit}</span>
+                      {imp.promisedDate && <span className={breached ? 'font-semibold text-destructive-ink' : 'text-muted-foreground'}>承诺 {imp.promisedDate}</span>}
+                    </button>
+                  )
+                })}
+              </span>
+            </OrderFact>
+          )}
+          {!!order.demandSales?.length && (
+            <OrderFact label="需求来源销售单" className="col-span-full">
+              <span className="inline-flex flex-wrap items-center gap-2 align-middle">
+                {order.demandSales.map(ds => (
+                  <button
+                    key={ds.saleOrderId}
+                    type="button"
+                    onClick={() => {
+                      const path = `/sale/${ds.saleOrderId}`
+                      useWorkspaceStore.getState().addTab({ key: path, path, title: ds.orderNo })
+                      navigate(path)
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-border px-2 py-1 text-xs font-medium text-foreground transition-colors hover:border-primary hover:bg-muted/30"
+                  >
+                    <span className="font-mono">{ds.orderNo}</span>
+                    <span className="text-muted-foreground">{ds.customerName} · 需求 {ds.demandQty}</span>
+                  </button>
+                ))}
+              </span>
+            </OrderFact>
           )}
           {!!order.purchaseReturns?.length && (
             <OrderFact label="关联采购退货" className="col-span-full">
@@ -1040,19 +1165,43 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
 
       {/* 调整预计到货日弹窗（仅已提交采购单） */}
       <Dialog open={expectedDateDialogOpen} onOpenChange={(v) => { if (!v && !updateExpectedDateMutate.isPending) setExpectedDateDialogOpen(false) }}>
-        <DialogContent className="fc-form-dialog sm:max-w-sm">
+        <DialogContent className="fc-form-dialog sm:max-w-md">
           <DialogHeader><DialogTitle>调整预计到货日 · {order.orderNo}</DialogTitle></DialogHeader>
-          <div className="fc-form-dialog-body space-y-2">
-            <Label>新预计到货日</Label>
-            <DatePicker value={nextExpectedDate} onChange={setNextExpectedDate} placeholder="留空表示清除预计到货日" />
-            <p className="text-xs text-muted-foreground">保存后将同步刷新采购履约看板及依赖本单的销售预计交期。</p>
+          <div className="fc-form-dialog-body space-y-3">
+            <div className="space-y-1.5">
+              <Label>新预计到货日</Label>
+              <DatePicker value={nextExpectedDate} onChange={setNextExpectedDate} placeholder="留空表示清除预计到货日" />
+            </div>
+            <div className="space-y-1.5">
+              <Label>改期原因（选填，将记入履约日志）</Label>
+              <Input maxLength={200} value={expectedDateReason} onChange={e => setExpectedDateReason(e.target.value)} placeholder="如：供应商排产延期" />
+            </div>
+            {waitingImpacts.length > 0 && (
+              <div className="space-y-1.5 rounded-md border border-border bg-muted/20 p-2.5 text-xs">
+                <p className="font-medium">受影响的在途绑定销售单（{waitingImpacts.length} 条）：</p>
+                <ul className="space-y-1">
+                  {waitingImpacts.map((imp, idx) => {
+                    const willBreach = Boolean(imp.promisedDate && nextExpectedDate && nextExpectedDate > imp.promisedDate)
+                    return (
+                      <li key={idx} className="flex items-center justify-between gap-2">
+                        <span className="font-mono">{imp.orderNo} · {imp.productName} ({imp.quantity}{imp.unit})</span>
+                        <span className={willBreach ? 'font-semibold text-destructive-ink' : 'text-muted-foreground'}>
+                          承诺 {imp.promisedDate || '未设'}{willBreach ? '（改期后将违约）' : ''}
+                        </span>
+                      </li>
+                    )
+                  })}
+                </ul>
+              </div>
+            )}
+            <p className="text-xs text-muted-foreground">保存后将同步更新交期承诺表、履约日志及下游销售预计交期。</p>
           </div>
           <DialogFooter className="pt-2">
             <Button variant="outline" disabled={updateExpectedDateMutate.isPending} onClick={() => setExpectedDateDialogOpen(false)}>取消</Button>
             <Button
               disabled={updateExpectedDateMutate.isPending}
               onClick={() => updateExpectedDateMutate.mutate(
-                { id: order.id, expectedDate: nextExpectedDate.trim() || null },
+                { id: order.id, expectedDate: nextExpectedDate.trim() || null, reason: expectedDateReason.trim() || undefined },
                 {
                   onSuccess: () => {
                     toast.success('预计到货日已更新')
@@ -1064,6 +1213,34 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
             >
               {updateExpectedDateMutate.isPending ? '保存中…' : '保存'}
             </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* 409 在途销售绑定拦截引导弹窗 */}
+      <Dialog open={!!bindingConflict} onOpenChange={(v) => { if (!v) setBindingConflict(null) }}>
+        <DialogContent className="fc-form-dialog sm:max-w-md">
+          <DialogHeader description="以下销售单正在占用本采购单的预计到货量，请先打开销售单释放或改绑在途采购后再继续操作。">
+            <DialogTitle>存在在途绑定销售单，暂不可操作</DialogTitle>
+          </DialogHeader>
+          <div className="fc-form-dialog-body space-y-2 text-sm">
+            {bindingConflict?.bindings.map(b => (
+              <div key={b.saleOrderId} className="flex items-center justify-between rounded-md border border-border px-3 py-2">
+                <div>
+                  <span className="font-mono font-medium">{b.orderNo}</span>
+                  <span className="ml-2 text-xs text-muted-foreground">绑定量 {b.boundQty}</span>
+                </div>
+                <Button size="sm" variant="outline" onClick={() => {
+                  const path = `/sale/${b.saleOrderId}?focus=fulfillment`
+                  useWorkspaceStore.getState().addTab({ key: `/sale/${b.saleOrderId}`, path, title: b.orderNo })
+                  setBindingConflict(null)
+                  navigate(path)
+                }}>去解绑 / 改绑</Button>
+              </div>
+            ))}
+          </div>
+          <DialogFooter>
+            <Button onClick={() => setBindingConflict(null)}>知道了</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

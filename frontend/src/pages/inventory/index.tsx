@@ -14,7 +14,8 @@ import { useProductQtyPolicies } from '@/hooks/useProductQtyPolicies'
 import { qtyStep, quantityInputError } from '@/lib/qtyStep'
 import { ImportSteps } from '@/components/shared/ImportSteps'
 import { useEffect, useState, useRef, useContext, useId, useMemo } from 'react'
-import { Link, useSearchParams } from 'react-router-dom'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
+import { useWorkspaceStore } from '@/store/workspaceStore'
 import { QueryChips } from '@/components/shared/QueryChips'
 import { downloadExport } from '@/lib/exportDownload'
 import { toast } from '@/lib/toast'
@@ -55,6 +56,7 @@ const inventoryColumns: (TableColumn<object> & { headerTitle?: string })[] = [
   { key: 'onHand', title: '在库数量', width: 94, align: 'right' },
   { key: 'reserved', title: '已预占', width: 88, align: 'right' },
   { key: 'available', title: '可用库存', headerTitle: '可用库存 = 在库 − 已预占', width: 94, align: 'right' },
+  { key: 'inTransitQty', title: '在途', headerTitle: '含已确认采购在途与调拨在途', width: 84, align: 'right' },
   { key: 'unit', title: '单位', width: 60 },
   { key: 'categoryPath', title: '分类路径', width: 132 },
   { key: 'updatedAt', title: '最近更新', width: 148 },
@@ -96,6 +98,8 @@ const LOG_DEFAULT_RANGE_DAYS = 7
 
 export default function InventoryPage() {
   const { can } = usePermission()
+  const navigate = useNavigate()
+  const addTab = useWorkspaceStore(s => s.addTab)
   const active = useActiveWorkspaceTab()
   const tabPath = useContext(TabPathContext)
   const [locationSearchParams, setSearchParams] = useSearchParams()
@@ -324,6 +328,23 @@ export default function InventoryPage() {
       <td className="px-4 py-3 text-right tabular-nums"><span className="font-medium">{formatQty(row.onHand)}</span></td>
       <td className="px-4 py-3 text-right tabular-nums"><Button variant="link" size="sm" className="h-auto p-0 tabular-nums" aria-label={`查看${row.productName}在${row.warehouseName}的预占明细`} onClick={() => setReservationItem(row)}>{formatQty(row.reserved)}</Button></td>
       <td className="px-4 py-3 text-right tabular-nums"><AvailableBadge available={row.available} onHand={row.onHand} /></td>
+      <td className="px-4 py-3 text-right tabular-nums">
+        {(row.inTransitQty ?? 0) > 0 ? (
+          <Button
+            variant="link"
+            size="sm"
+            className="h-auto p-0 tabular-nums text-primary"
+            title={`采购在途 ${formatQty(row.poInTransitQty ?? 0)}，调拨在途 ${formatQty(row.transferInTransitQty ?? 0)}`}
+            onClick={() => {
+              const path = `/purchase?productId=${row.productId}&productCode=${encodeURIComponent(row.productCode)}&productName=${encodeURIComponent(row.productName)}&warehouseId=${row.warehouseId}&warehouseName=${encodeURIComponent(row.warehouseName)}&range=all`
+              addTab({ key: path, title: `在途采购·${row.productName}`, path })
+              navigate(path)
+            }}
+          >
+            +{formatQty(row.inTransitQty ?? 0)}
+          </Button>
+        ) : <span className="text-muted-foreground">0</span>}
+      </td>
       <td className="px-4 py-3">{row.unit || '—'}</td>
       <td className="px-4 py-3 text-xs text-muted-foreground"><CategoryPathDisplay path={row.categoryPath} /></td>
       <td className="px-4 py-3 text-left text-xs text-muted-foreground"><div className="whitespace-normal [overflow-wrap:anywhere] tabular-nums" title={formatDisplayDateTime(row.updatedAt)}>{formatDisplayDateTime(row.updatedAt)}</div></td>

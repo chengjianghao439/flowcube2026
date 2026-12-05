@@ -22,8 +22,8 @@ export const cancelPurchaseApi  = (id: number) => client.post<null>(`/purchase/$
 export interface ClosePurchaseResult { purchaseOrderId: number; status: 3; closedReason: 'short_close' }
 export const closePurchaseApi = (id: number, requestKey: string, config?: Parameters<typeof client.post>[2]) =>
   client.post<ClosePurchaseResult>(`/purchase/${id}/close`, {}, { ...config, headers: { ...config?.headers, ...withRequestKeyHeaders(requestKey) } })
-export const updatePurchaseExpectedDateApi = (id: number, expectedDate: string | null) =>
-  client.patch<{ id: number; expectedDate: string | null }>(`/purchase/${id}/expected-date`, { expectedDate })
+export const updatePurchaseExpectedDateApi = (id: number, expectedDate: string | null, reason?: string) =>
+  client.patch<{ id: number; expectedDate: string | null }>(`/purchase/${id}/expected-date`, { expectedDate, ...(reason ? { reason } : {}) })
 
 export interface SupplierPurchasePriceHistoryItem {
   orderId: number

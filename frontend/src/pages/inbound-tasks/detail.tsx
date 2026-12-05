@@ -18,8 +18,9 @@ import { InboundProductIdentity } from './InboundProductIdentity'
  * 收货和上架仅允许通过 PDA 完成；收货结束且实收全部上架后系统自动结算应付
  * 路由：/inbound-tasks/:id（多标签）
  */
-import { useContext, useState } from 'react'
+import { useContext, useEffect, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
+import { getFulfillment, type InboundWaitingSale } from '@/api/fulfillment'
 import { ActionBar } from '@/components/shared/ActionBar'
 import { SectionCard } from '@/components/shared/SectionCard'
 import { OrderFact, OrderFacts } from '@/components/shared/OrderFacts'
@@ -275,6 +276,7 @@ export default function InboundTaskDetailPage() {
         </div>
       )}
       <OrderDetailSections type="inbound" id={task.id} compactTabs>
+      <InboundWaitingSalesCard taskId={task.id} active={isActiveTab} />
       <SectionCard title="基础信息" compact contentClassName="p-3">
         <OrderFacts>
           <OrderFact label="供应商">{task.supplierName ?? '—'}</OrderFact>
@@ -433,5 +435,53 @@ export default function InboundTaskDetailPage() {
         />
       )}
     </div>
+  )
+}
+
+function InboundWaitingSalesCard({ taskId, active }: { taskId: number; active: boolean }) {
+  const navigate = useNavigate()
+  const [waitingSales, setWaitingSales] = useState<InboundWaitingSale[]>([])
+
+  useEffect(() => {
+    if (!active || !(taskId > 0)) return
+    const controller = new AbortController()
+    let alive = true
+    getFulfillment('inbound', taskId, controller.signal)
+      .then(doc => {
+        if (alive) setWaitingSales(Array.isArray(doc?.waitingSales) ? doc.waitingSales : [])
+      })
+      .catch(() => {
+        if (alive) setWaitingSales([])
+      })
+    return () => {
+      alive = false
+      controller.abort()
+    }
+  }, [active, taskId])
+
+  if (!waitingSales.length) return null
+  return (
+    <SectionCard title={`等待本批货上架的销售订单（${waitingSales.length}）`} compact contentClassName="p-3">
+      <div className="flex flex-wrap gap-2">
+        {waitingSales.map(s => (
+          <button
+            key={s.saleId}
+            type="button"
+            onClick={() => {
+              const path = `/sale/${s.saleId}`
+              useWorkspaceStore.getState().addTab({ key: path, path, title: s.orderNo })
+              navigate(path)
+            }}
+            className="inline-flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:border-primary hover:bg-muted/30"
+          >
+            <span className="font-mono text-primary">{s.orderNo}</span>
+            <span className="text-muted-foreground">{s.customerName}</span>
+            <SoftStatusLabel label={s.relation === 'bound' ? '已绑在途' : '待补占'} tone={s.relation === 'bound' ? 'active' : 'warning'} />
+            <span className="tabular-nums text-muted-foreground">等 {s.waitingQty}</span>
+            {s.promisedDate && <span className="tabular-nums text-muted-foreground">承诺 {s.promisedDate}</span>}
+          </button>
+        ))}
+      </div>
+    </SectionCard>
   )
 }

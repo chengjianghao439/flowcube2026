@@ -1,13 +1,14 @@
 import { ChartContainer } from '@/components/shared/ChartContainer'
 import { MonthlyAmountChart } from '@/components/shared/MonthlyAmountChart'
-import { ChartTooltipContent } from '@/components/shared/ChartPresentation'
+import { ChartTooltipContent, ChartLegendContent } from '@/components/shared/ChartPresentation'
 import KeepAliveSection from '@/components/shared/KeepAliveSection'
 import { EmptyState } from '@/components/shared/EmptyState'
 import { useActiveWorkspaceTab } from '@/hooks/useActiveWorkspaceTab'
 import { productIdentityColumns } from '@/components/shared/productIdentityColumns'
-import { Fragment, useId, useReducer, useState } from 'react'
+import { Fragment, useId, useMemo, useReducer, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
-import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip } from 'recharts'
+import { BarChart, Bar, Legend, LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip } from 'recharts'
 import type { InventoryStats, TurnoverUnavailableReason } from '@/api/reports'
 import { getInventoryStatsApi, getPurchaseStatsApi, getSaleStatsApi, getPurchasePriceTrendApi } from '@/api/reports'
 import PageHeader from '@/components/shared/PageHeader'
@@ -18,6 +19,9 @@ import { DatePicker } from '@/components/shared/DatePicker'
 import ProductFinderModal from '@/components/shared/ProductFinderModal'
 import { chartGrid, CHART_TONES, axisTick, money } from '@/components/dashboard/chartTheme'
 import DataTable from '@/components/shared/DataTable'
+import { useWorkspaceStore } from '@/store/workspaceStore'
+import { usePermission } from '@/hooks/usePermission'
+import { canOpenWorkbenchPath } from '@/lib/workbench'
 import type { TableColumn } from '@/types'
 import { todayYmd } from '@/lib/dateTime'
 
@@ -32,7 +36,7 @@ function rankColumn<T extends { rank: number }>(): TableColumn<T> {
   }
 }
 
-type SummaryTab = 'purchase' | 'sale' | 'inventory'
+type SummaryTab = 'purchase' | 'sale' | 'compare' | 'inventory'
 
 const turnoverUnavailableText: Record<TurnoverUnavailableReason, string> = {
   date_range_required: '请选择完整且截至今天的日期区间。',
@@ -73,6 +77,9 @@ const turnoverColumns: TableColumn<InventoryStats['turnover'][number] & { rank: 
 
 export default function ReportsPage() {
   const active = useActiveWorkspaceTab()
+  const navigate = useNavigate()
+  const addTab = useWorkspaceStore(s => s.addTab)
+  const { can } = usePermission()
   const [tab, setTab] = useState<SummaryTab>('purchase')
   const [applied, setApplied] = useState(() => {
     const today = todayYmd()
@@ -89,8 +96,23 @@ export default function ReportsPage() {
   const summaryTabs: { key: SummaryTab; label: string }[] = [
     { key: 'purchase', label: '采购统计' },
     { key: 'sale', label: '销售统计' },
+    { key: 'compare', label: '采销对比' },
     { key: 'inventory', label: '库存周转' },
   ]
+
+  function openDrillPath(path: string, title: string) {
+    if (canOpenWorkbenchPath(path, can) && addTab({ key: path, title, path })) navigate(path)
+  }
+
+  function buildRangeSuffix() {
+    if (applied.startDate || applied.endDate) {
+      const parts = []
+      if (applied.startDate) parts.push(`startDate=${encodeURIComponent(applied.startDate)}`)
+      if (applied.endDate) parts.push(`endDate=${encodeURIComponent(applied.endDate)}`)
+      return parts.join('&')
+    }
+    return 'range=all'
+  }
 
   const appliedRange = applied.startDate && applied.endDate
     ? `${applied.startDate} 至 ${applied.endDate}`
@@ -99,12 +121,12 @@ export default function ReportsPage() {
   const purchaseQ = useQuery({
     queryKey: ['report-purchase', applied],
     queryFn: () => getPurchaseStatsApi(applied),
-    enabled: active && tab === 'purchase',
+    enabled: active && (tab === 'purchase' || tab === 'compare'),
   })
   const saleQ = useQuery({
     queryKey: ['report-sale', applied],
     queryFn: () => getSaleStatsApi(applied),
-    enabled: active && tab === 'sale',
+    enabled: active && (tab === 'sale' || tab === 'compare'),
   })
   const invQ = useQuery({
     queryKey: ['report-inv', applied],
@@ -119,7 +141,25 @@ export default function ReportsPage() {
     enabled: active && tab === 'purchase' && priceProduct != null,
   })
 
-  const activeQ = tab === 'purchase' ? purchaseQ : tab === 'sale' ? saleQ : invQ
+  const compareRows = useMemo(() => {
+    const map = new Map<string, { month: string; purchaseAmount: number; saleAmount: number }>()
+    for (const r of purchaseQ.data?.byMonth ?? []) {
+      const cur = map.get(r.month) ?? { month: r.month, purchaseAmount: 0, saleAmount: 0 }
+      cur.purchaseAmount = Number(r.totalAmount || 0)
+      map.set(r.month, cur)
+    }
+    for (const r of saleQ.data?.byMonth ?? []) {
+      const cur = map.get(r.month) ?? { month: r.month, purchaseAmount: 0, saleAmount: 0 }
+      cur.saleAmount = Number(r.totalAmount || 0)
+      map.set(r.month, cur)
+    }
+    return [...map.values()].sort((a, b) => a.month.localeCompare(b.month))
+  }, [purchaseQ.data?.byMonth, saleQ.data?.byMonth])
+
+  const totalPurchaseCompare = compareRows.reduce((s, r) => s + r.purchaseAmount, 0)
+  const totalSaleCompare = compareRows.reduce((s, r) => s + r.saleAmount, 0)
+
+  const activeQ = tab === 'purchase' ? purchaseQ : tab === 'sale' ? saleQ : tab === 'compare' ? (purchaseQ.isError ? purchaseQ : saleQ) : invQ
 
   return (
     <div className="space-y-4">
@@ -217,6 +257,9 @@ export default function ReportsPage() {
                       isFetching={purchaseQ.isFetching}
                       rowKey="rank"
                       emptyText="暂无数据"
+                      onRowDoubleClick={canOpenWorkbenchPath('/purchase', can)
+                        ? row => openDrillPath(`/purchase?keyword=${encodeURIComponent(row.supplierName)}&${buildRangeSuffix()}`, `采购·${row.supplierName}`)
+                        : undefined}
                     />
                   </div>
                 </div>
@@ -233,6 +276,9 @@ export default function ReportsPage() {
                     isFetching={purchaseQ.isFetching}
                     rowKey="rank"
                     emptyText="暂无数据"
+                    onRowDoubleClick={canOpenWorkbenchPath('/purchase', can)
+                      ? row => openDrillPath(`/purchase?keyword=${encodeURIComponent(row.productCode || row.productName)}&${buildRangeSuffix()}`, `采购·${row.productName}`)
+                      : undefined}
                   />
                 </div>
                 <div className="rounded-lg border border-border bg-card p-5">
@@ -303,8 +349,57 @@ export default function ReportsPage() {
                       isFetching={saleQ.isFetching}
                       rowKey="rank"
                       emptyText="暂无数据"
+                      onRowDoubleClick={canOpenWorkbenchPath('/sale', can)
+                        ? row => openDrillPath(`/sale?keyword=${encodeURIComponent(row.customerName)}&${buildRangeSuffix()}`, `销售·${row.customerName}`)
+                        : undefined}
                     />
                   </div>
+                </div>
+              </>
+            )}
+          </div>
+        </KeepAliveSection>
+
+        <KeepAliveSection active={tab === 'compare' && ((!purchaseQ.isError && !saleQ.isError) || !!(purchaseQ.data || saleQ.data))}>
+          <div className="space-y-4">
+            {(purchaseQ.isLoading || saleQ.isLoading) && <p role="status" className="py-12 text-center text-muted-foreground">加载中…</p>}
+            {!purchaseQ.isLoading && !saleQ.isLoading && (
+              <>
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <div className="rounded-lg border border-border bg-card px-4 py-3">
+                    <p className="text-xs text-muted-foreground">期间采购总额</p>
+                    <p className="mt-1 text-xl font-semibold tabular-nums">{money(totalPurchaseCompare)}</p>
+                  </div>
+                  <div className="rounded-lg border border-border bg-card px-4 py-3">
+                    <p className="text-xs text-muted-foreground">期间销售总额</p>
+                    <p className="mt-1 text-xl font-semibold tabular-nums text-primary">{money(totalSaleCompare)}</p>
+                  </div>
+                  <div className="rounded-lg border border-border bg-card px-4 py-3">
+                    <p className="text-xs text-muted-foreground">销采差额（销售 − 采购）</p>
+                    <p className={`mt-1 text-xl font-semibold tabular-nums ${totalSaleCompare - totalPurchaseCompare < 0 ? 'text-warning-ink' : 'text-success-ink'}`}>
+                      {money(totalSaleCompare - totalPurchaseCompare)}
+                    </p>
+                  </div>
+                </div>
+                <div className="rounded-lg border border-border bg-card p-5">
+                  <h3 className="mb-4 text-card-title">按月采销金额对比</h3>
+                  {!compareRows.length ? (
+                    <EmptyState variant="no-data" compact />
+                  ) : (
+                    <div className="h-80">
+                      <ChartContainer width="100%" height="100%">
+                        <BarChart data={compareRows} margin={{ top: 8, right: 12, left: 4, bottom: 4 }}>
+                          <CartesianGrid {...chartGrid} />
+                          <XAxis axisLine={false} tickLine={false} tickMargin={10} dataKey="month" tick={axisTick} />
+                          <YAxis axisLine={false} tickLine={false} tick={axisTick} width={64} tickFormatter={v => money(Number(v))} />
+                          <Tooltip formatter={v => money(Number(v ?? 0))} content={<ChartTooltipContent />} />
+                          <Legend content={<ChartLegendContent />} />
+                          <Bar dataKey="purchaseAmount" name="采购金额" fill={CHART_TONES.warning} radius={[4, 4, 0, 0]} maxBarSize={28} />
+                          <Bar dataKey="saleAmount" name="销售金额" fill="hsl(var(--primary))" radius={[4, 4, 0, 0]} maxBarSize={28} />
+                        </BarChart>
+                      </ChartContainer>
+                    </div>
+                  )}
                 </div>
               </>
             )}
@@ -324,6 +419,9 @@ export default function ReportsPage() {
                     isFetching={invQ.isFetching}
                     rowKey="rank"
                     emptyText="暂无数据"
+                    onRowDoubleClick={canOpenWorkbenchPath('/inventory/overview', can)
+                      ? row => openDrillPath(`/inventory/overview?keyword=${encodeURIComponent(row.code || row.name)}`, `${row.name}·库存`)
+                      : undefined}
                   />
                   <p className="mt-3 text-xs text-muted-foreground">
                     周转率 = 期内出库量 ÷ 平均库存（(期初+期末)÷2）；周转天数 = 期内天数 ÷ 周转率。

@@ -80,7 +80,7 @@ export const useCancelPurchase = () => {
 export const useUpdatePurchaseExpectedDate = () => {
   const invalidate = useInvalidate()
   return useMutation({
-    mutationFn: ({ id, expectedDate }: { id: number; expectedDate: string | null }) => updatePurchaseExpectedDateApi(id, expectedDate),
+    mutationFn: ({ id, expectedDate, reason }: { id: number; expectedDate: string | null; reason?: string }) => updatePurchaseExpectedDateApi(id, expectedDate, reason),
     onSuccess: () => invalidate('purchase_update'),
   })
 }

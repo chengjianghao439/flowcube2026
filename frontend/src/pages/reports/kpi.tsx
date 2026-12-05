@@ -1,6 +1,7 @@
 import { ChartContainer } from '@/components/shared/ChartContainer'
 import { ChartTooltipContent, ChartLegendContent } from '@/components/shared/ChartPresentation'
 import { useMemo, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { Wallet, BarChart3, ShoppingCart, HandCoins, ReceiptText } from 'lucide-react'
 import {
@@ -13,6 +14,9 @@ import { StatTile } from '@/components/dashboard/StatTile'
 import { ReportPanel } from '@/components/shared/ReportPanel'
 import { ReportQueryFeedback } from './ReportQueryFeedback'
 import { useActiveWorkspaceTab } from '@/hooks/useActiveWorkspaceTab'
+import { useWorkspaceStore } from '@/store/workspaceStore'
+import { usePermission } from '@/hooks/usePermission'
+import { canOpenWorkbenchPath } from '@/lib/workbench'
 import { todayYmd } from '@/lib/dateTime'
 import DataTable from '@/components/shared/DataTable'
 import { getKpiApi, type KpiMetric, type KpiByWarehouseRow } from '@/api/reports'
@@ -63,8 +67,22 @@ function MetricCard({ metric, isMoney, loading }: { metric: KpiMetric; isMoney: 
 
 export default function KpiPage() {
   const active = useActiveWorkspaceTab()
+  const navigate = useNavigate()
+  const addTab = useWorkspaceStore(s => s.addTab)
+  const { can } = usePermission()
   const options = useMemo(monthOptions, [])
   const [period, setPeriod] = useState(options[0] ?? '')
+
+  function openWarehouseSales(row: KpiByWarehouseRow) {
+    const [y, m] = (data?.period || period).split('-').map(Number)
+    const lastDay = y && m ? new Date(Date.UTC(y, m, 0)).getUTCDate() : 31
+    const startDate = `${data?.period || period}-01`
+    const endDate = `${data?.period || period}-${String(lastDay).padStart(2, '0')}`
+    const path = `/sale?warehouseId=${row.warehouseId}&warehouseName=${encodeURIComponent(row.warehouseName)}&startDate=${startDate}&endDate=${endDate}`
+    if (canOpenWorkbenchPath(path, can) && addTab({ key: path, title: `${row.warehouseName}·销售`, path })) {
+      navigate(path)
+    }
+  }
 
   const { data, isLoading, isFetching, isError, error, refetch } = useQuery({
     queryKey: ['reports-kpi', period],
@@ -99,6 +117,7 @@ export default function KpiPage() {
     { key: 'orderCount', title: '订单数', width: 100, align: 'right', render: v => <span className="tabular-nums">{Number(v).toLocaleString('zh-CN')}</span> },
     { key: 'avgOrderValue', title: '平均客单', width: 120, align: 'right', render: v => <span className="tabular-nums">{money(Number(v))}</span> },
     { key: 'share', title: '销售净额占比', width: 140, align: 'right', render: (_, r) => <span className="tabular-nums text-muted-foreground">{(totalGmv > 0 ? (r.gmv / totalGmv) * 100 : 0).toFixed(1)}%</span> },
+    { key: 'actions', title: '明细', width: 110, render: (_, r) => canOpenWorkbenchPath('/sale', can) && <Button size="sm" variant="outline" onClick={() => openWarehouseSales(r)}>查看销售单</Button> },
   ]
 
   return (
@@ -175,6 +194,7 @@ export default function KpiPage() {
               isFetching={isFetching}
               rowKey="warehouseId"
               emptyText="暂无分仓数据"
+              onRowDoubleClick={canOpenWorkbenchPath('/sale', can) ? openWarehouseSales : undefined}
             />
           </ReportPanel>
         </>

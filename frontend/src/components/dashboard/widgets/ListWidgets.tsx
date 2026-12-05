@@ -22,14 +22,26 @@ const scroll = 'space-y-1'
 // —— 低库存预警（dashboard.view）——
 export function ListLowStock() {
   const { data, isLoading, error, refetch } = useLowStock(10)
+  const navigate = useNavigate()
+  const addTab = useWorkspaceStore(s => s.addTab)
+  function openReplenishment(code: string, name: string) {
+    const path = `/reports/replenishment?keyword=${encodeURIComponent(code || name)}`
+    addTab({ key: path, title: '补货建议', path })
+    navigate(path)
+  }
   return (
     <WidgetShell loading={isLoading} error={error} onRetry={() => void refetch()} title="低库存预警" icon={AlertTriangle} tone="danger" scrollBody
       action={data && data.length > 0 ? <SoftStatusLabel label={`本卡 ${data.length} 项`} tone="danger" /> : undefined}>
       {!data?.length ? <p className={EMPTY_HINT}>暂无低库存商品</p> : (
         <div className={scroll}>
-          <p className="pb-2 text-xs leading-5 text-muted-foreground">实物库存 ≤ 10，最多展示 20 项；完整明细见“需要关注”。</p>
+          <p className="pb-2 text-xs leading-5 text-muted-foreground">实物库存 ≤ 10，最多展示 20 项；点击可直接进入补货建议。</p>
           {data.map((item, index) => (
-            <div key={`${item.id}-${item.warehouseName}-${index}`} className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-1 py-3 text-sm">
+            <button
+              key={`${item.id}-${item.warehouseName}-${index}`}
+              type="button"
+              onClick={() => openReplenishment(item.code, item.name)}
+              className="flex w-full flex-wrap items-center justify-between gap-2 dashboard-row-action border-b border-border px-1 py-3 text-left text-sm"
+            >
               <div className="min-w-0 flex-1">
                 <span className="font-medium text-foreground">{item.name}</span>
                 <span className="mt-1 block text-xs text-muted-foreground">{item.code}</span>
@@ -38,7 +50,7 @@ export function ListLowStock() {
                 <span className="text-xs text-muted-foreground">{item.warehouseName}</span>
                 <SoftStatusLabel label={`${item.quantity} ${item.unit}`} tone="danger" />
               </div>
-            </div>
+            </button>
           ))}
         </div>
       )}
@@ -49,12 +61,19 @@ export function ListLowStock() {
 // —— 到货看板（dashboard.view）——
 export function BoardIncoming() {
   const { data, isLoading, error, refetch } = useIncomingPurchases()
+  const navigate = useNavigate()
+  const addTab = useWorkspaceStore(s => s.addTab)
   const total = data ? data.dueToday.length + data.dueThisWeek.length + data.overdue.length : 0
   const cols = ([
     { key: 'overdue' as const, label: '已逾期未到货', tone: 'text-destructive-ink' },
     { key: 'dueToday' as const, label: '今日待到货', tone: 'text-warning-ink' },
     { key: 'dueThisWeek' as const, label: '本周待到货', tone: 'text-foreground' },
   ])
+  function openPurchase(id: number, orderNo: string) {
+    const path = `/purchase/${id}`
+    addTab({ key: path, title: orderNo, path })
+    navigate(path)
+  }
   return (
     <WidgetShell loading={isLoading} error={error} onRetry={() => void refetch()} title="到货看板" icon={Truck} tone="warning" scrollBody
       action={data && data.overdue.length > 0 ? <SoftStatusLabel label={`${data.overdue.length} 逾期`} tone="danger" /> : undefined}>
@@ -66,13 +85,23 @@ export function BoardIncoming() {
               {!data?.[col.key].length ? <p className="text-xs text-muted-foreground">无</p> : (
                 <div className="space-y-1">
                   {data[col.key].map(po => (
-                    <div key={po.id} className="border-b border-border py-2.5 text-xs">
+                    <button
+                      key={po.id}
+                      type="button"
+                      onClick={() => openPurchase(po.id, po.orderNo)}
+                      className="block w-full dashboard-row-action border-b border-border px-1 py-2.5 text-left text-xs"
+                    >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere] font-medium text-foreground">{po.orderNo}</span>
+                        <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere] font-medium text-primary">{po.orderNo}</span>
                         <span className="shrink-0 text-muted-foreground">{formatDisplayDate(po.expectedDate)}</span>
                       </div>
-                      <p className="min-w-0 whitespace-normal [overflow-wrap:anywhere] text-muted-foreground">{po.supplierName}</p>
-                    </div>
+                      <div className="mt-0.5 flex flex-wrap items-center justify-between gap-1.5">
+                        <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere] text-muted-foreground">{po.supplierName}</span>
+                        {(po.waitingSaleCount ?? 0) > 0 && (
+                          <SoftStatusLabel label={`影响 ${po.waitingSaleCount} 单销售`} tone="warning" />
+                        )}
+                      </div>
+                    </button>
                   ))}
                 </div>
               )}

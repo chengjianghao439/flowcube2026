@@ -27,6 +27,10 @@ import { money } from '@/lib/format'
 import { collectOrderIssues } from '@/lib/orderEntry'
 import { focusOrderEntryField, handleEntryKeyDown } from '@/lib/orderEntryNavigation'
 import KeepAliveSection from '@/components/shared/KeepAliveSection'
+import { useQuery } from '@tanstack/react-query'
+import { getFulfillment } from '@/api/fulfillment'
+import { OrderFulfillmentPanel } from '@/components/shared/OrderFulfillmentPanel'
+import SaleShortagePurchaseDialog, { type SaleShortagePurchaseItem } from '../components/SaleShortagePurchaseDialog'
 import { DocumentActivityPanel } from '@/components/shared/DocumentActivityPanel'
 import SaleCancelDialog from '../components/SaleCancelDialog'
 import OrdinarySaleRecoveryNotice from '../components/OrdinarySaleRecoveryNotice'
@@ -408,6 +412,20 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
   const [reserveDialogOpen, setReserveDialogOpen] = useState(false)
   const [releaseDialogOpen, setReleaseDialogOpen] = useState(false)
   const [shortageDialog, setShortageDialog] = useState<{ orderId: number; shortages: StockShortageItem[] } | null>(null)
+  const [shortagePurchaseOpen, setShortagePurchaseOpen] = useState(false)
+  const navigate = useNavigate()
+  const needsSupplyLookup = !!order && ![4, 5].includes(order.status) && (
+    detailTab === 'fulfillment'
+    || order.status === 6
+    || (order.items ?? []).some(it => Number(it.reservedQty ?? 0) < Number(it.quantity ?? 0))
+  )
+  const saleFulfillmentQuery = useQuery({
+    queryKey: ['fulfillment', 'sale', saleId],
+    queryFn: ({ signal }) => getFulfillment('sale', saleId, signal),
+    enabled: active && !needsCommercialRead && needsSupplyLookup,
+    staleTime: 30_000,
+  })
+  const deliveryByItemId = new Map((saleFulfillmentQuery.data?.delivery?.items ?? []).map(it => [Number(it.id), it]))
 
   const [confirmState, setConfirmState] = useState<{
     open: boolean; title: string; description: string; variant: 'default' | 'destructive'; confirmText: string; onConfirm: () => void
@@ -463,6 +481,25 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
     || !!order.tasks?.some(task => task.cancelRequestedAt || task.adjustmentRequestedAt)
   const mayReserve = order.status === 1 || order.status === 6 || (order.status === 3 && !!order.hasUnreservedItems)
   const showReserve = can(PERMISSIONS.SALE_ORDER_RESERVE) && mayReserve
+  const shortagePurchaseItems: SaleShortagePurchaseItem[] = (order.items ?? []).flatMap(item => {
+    const d = deliveryByItemId.get(Number(item.id))
+    const gap = d ? d.shortage : Math.max(0, Number(item.quantity) - Number(item.reservedQty ?? 0))
+    if (!(gap > 0)) return []
+    return [{
+      saleOrderItemId: Number(item.id),
+      productId: Number(item.productId),
+      productCode: item.productCode,
+      productName: item.productName,
+      unit: item.unit,
+      shortageQty: gap,
+      warehouseId: Number(item.warehouseId ?? order.warehouseId),
+      warehouseName: item.warehouseName || order.warehouseName,
+      articleNumber: item.articleNumber ?? null,
+      spec: item.spec ?? null,
+      color: item.color ?? null,
+    }]
+  })
+  const showShortagePurchase = can(PERMISSIONS.PURCHASE_ORDER_CREATE) && [1, 6].includes(order.status) && shortagePurchaseItems.length > 0
   const showDispatch = can(PERMISSIONS.SALE_ORDER_SHIP) && (order.status === 2 || order.status === 6 || (order.status === 3 && order.hasUndispatchedItems))
   const showDelete = can(PERMISSIONS.SALE_ORDER_DELETE) && order.status === 5
   const showCancel = can(PERMISSIONS.SALE_ORDER_CANCEL) && [1, 2, 3, 6].includes(order.status)
@@ -524,6 +561,11 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
             {can(PERMISSIONS.SALE_ORDER_UPDATE) && order.status === 1 && (
               <Button variant={showReserve ? 'outline' : 'default'} disabled={isPending} onClick={() => setEditing(true)}>
                 <Pencil className="h-4 w-4 mr-1" />编辑
+              </Button>
+            )}
+            {showShortagePurchase && (
+              <Button variant="outline" disabled={isPending} onClick={() => setShortagePurchaseOpen(true)}>
+                缺货发起采购
               </Button>
             )}
             {showReserve && (
@@ -590,6 +632,45 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
                         return <span className={cn('tabular-nums', done ? 'text-success-ink' : shipped > 0 ? 'text-primary' : 'text-muted-foreground')}>{shipped}/{item.quantity} {item.unit}</span>
                       },
                     }] : []),
+                    ...((![4, 5].includes(order.status) && deliveryByItemId.size > 0) ? [{
+                      key: 'reservedQty' as const, title: '已占 / 缺口', width: 118, align: 'right' as const,
+                      render: (_: unknown, item: SaleOrderItem) => {
+                        const d = deliveryByItemId.get(Number(item.id))
+                        const reserved = Number(item.reservedQty ?? 0)
+                        const shortage = d?.shortage ?? 0
+                        return (
+                          <div className="space-y-0.5 text-right text-xs tabular-nums">
+                            <div>已占 {reserved}/{item.quantity}</div>
+                            {shortage > 0 && <div className="font-medium text-destructive-ink">缺口 {shortage}</div>}
+                          </div>
+                        )
+                      },
+                    }, {
+                      key: 'id' as const, title: '供货来源 / 预计交期', width: 190,
+                      render: (_: unknown, item: SaleOrderItem) => {
+                        const d = deliveryByItemId.get(Number(item.id))
+                        if (!d) return <span className="text-xs text-muted-foreground">—</span>
+                        return (
+                          <div className="space-y-0.5 text-xs">
+                            <div className={d.delayed ? 'font-medium text-destructive-ink' : 'text-foreground'}>
+                              {d.state}{d.allDate ? ` · ${d.allDate}` : ''}
+                            </div>
+                            {d.sources.slice(0, 2).map((src, idx) => (
+                              <div key={idx} className="text-muted-foreground">
+                                {src.orderId ? (
+                                  <button type="button" className="font-mono text-primary underline" onClick={() => {
+                                    const path = `/purchase/${src.orderId}`
+                                    useWorkspaceStore.getState().addTab({ key: path, path, title: src.orderNo })
+                                    navigate(path)
+                                  }}>{src.orderNo}</button>
+                                ) : src.orderNo}
+                                {' '}({src.stage})
+                              </div>
+                            ))}
+                          </div>
+                        )
+                      },
+                    }] : []),
                     {
                       key: 'unitPrice', title: '单价', width: 130, align: 'right',
                       render: (v, item) => (
@@ -624,6 +705,10 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
             </div>
           </SectionCard>
         </></KeepAliveSection>
+
+      <KeepAliveSection active={detailTab === 'fulfillment'} className="space-y-3">
+        <OrderFulfillmentPanel type="sale" id={order.id} />
+      </KeepAliveSection>
 
       <KeepAliveSection active={detailTab === 'progress'} className="space-y-3"><div className="card-base space-y-4 p-4">
           {!handoffReady || isError ? <div className="space-y-2 text-sm" role={isError ? 'alert' : 'status'}><p>{isError ? '原单读取失败，无法核对最新任务；请重新读取后交接。' : isPaused ? '网络已暂停，等待恢复后重新读取原单任务。' : '正在重新读取原单任务…'}</p>{isError && <Button variant="outline" onClick={() => { setCheckedPath(''); void refetch().then(result => { if (!result.isError) setCheckedPath(tabPath) }) }}>重新读取原单</Button>}</div> : (
@@ -711,6 +796,7 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
         orderId={order.id}
         onClose={() => setReserveDialogOpen(false)}
         onShortage={(orderId, shortages) => { setReserveDialogOpen(false); setShortageDialog({ orderId, shortages }) }}
+        onRequestPurchase={can(PERMISSIONS.PURCHASE_ORDER_CREATE) ? () => { setReserveDialogOpen(false); setShortagePurchaseOpen(true) } : undefined}
       />
       <ReleaseAllocationDialog
         open={releaseDialogOpen}
@@ -722,6 +808,14 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
         open={!!shortageDialog}
         onClose={() => setShortageDialog(null)}
         shortages={shortageDialog?.shortages ?? []}
+        onRequestPurchase={can(PERMISSIONS.PURCHASE_ORDER_CREATE) ? () => { setShortageDialog(null); setShortagePurchaseOpen(true) } : undefined}
+      />
+      <SaleShortagePurchaseDialog
+        open={shortagePurchaseOpen}
+        onClose={() => setShortagePurchaseOpen(false)}
+        saleOrderId={order.id}
+        saleOrderNo={order.orderNo}
+        items={shortagePurchaseItems}
       />
     </div>
   )
