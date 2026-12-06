@@ -227,8 +227,6 @@ const permissionRoutes = {
   'payment.execute': { method: 'POST', path: '/api/payments/1/pay', body: { amount: 1, accountId: 1, paymentDate: '2026-10-21' } },
   'logistics.manage': { method: 'POST', path: '/api/logistics/1/retry' },
   'logistics.freight.reconcile': { path: '/api/logistics/freight/bills' },
-  'accounting.ledger.view': { path: '/api/hr/payrolls' },
-  'accounting.voucher.manage': { method: 'POST', path: '/api/hr/payrolls', body: { period: '202610' } },
   'invoice.manage': { method: 'DELETE', path: '/api/accounting/invoices/1' },
   'invoice.view': { path: '/api/accounting/invoices' },
   'audit.log.view': { path: '/api/oplogs' },
@@ -238,14 +236,15 @@ const permissionRoutes = {
 }
 
 test('每条有效撤权映射真实路由：迁移前200→迁移后403，旧直放码与已下线专业会计码无活跃接口不伪造', async () => scenario(async conn => {
-  // 历史已退役权限（旧授信直放 + 已下线专业会计路由）不再挂载于活跃中间件；
-  // accounting.ledger.view / accounting.voucher.manage 仍由工资单 /api/hr/* 活跃路由使用。
+  // 历史已退役权限（旧授信直放 + 已下线专业会计全套权限，HR 工资路由已迁至独立 hr.payroll.*）不再挂载于活跃中间件。
   const retiredPermissions = new Set([
     'sale.credit.override',
     'accounting.account.manage',
     'accounting.account.view',
+    'accounting.ledger.view',
     'accounting.period.manage',
     'accounting.voucher.export',
+    'accounting.voucher.manage',
     'accounting.voucher.view',
   ])
   const activeRemoved = removed.filter(x => !retiredPermissions.has(x.permission))
@@ -255,7 +254,7 @@ test('每条有效撤权映射真实路由：迁移前200→迁移后403，旧�
   for (const file of routeFiles) {
     const src = fs.readFileSync(file, 'utf8')
     assert.doesNotMatch(src, /requirePermission\(PERMISSIONS\.SALE_CREDIT_OVERRIDE\s*\)/)
-    assert.doesNotMatch(src, /requirePermission\(PERMISSIONS\.(ACCOUNTING_ACCOUNT_MANAGE|ACCOUNTING_ACCOUNT_VIEW|ACCOUNTING_PERIOD_MANAGE|ACCOUNTING_VOUCHER_EXPORT|ACCOUNTING_VOUCHER_VIEW)\s*\)/)
+    assert.doesNotMatch(src, /requirePermission\(PERMISSIONS\.(ACCOUNTING_ACCOUNT_MANAGE|ACCOUNTING_ACCOUNT_VIEW|ACCOUNTING_LEDGER_VIEW|ACCOUNTING_PERIOD_MANAGE|ACCOUNTING_VOUCHER_EXPORT|ACCOUNTING_VOUCHER_MANAGE|ACCOUNTING_VOUCHER_VIEW)\s*\)/)
   }
   await httpFixture(conn, roles, async ({ request }) => {
     for (const item of activeRemoved) {
@@ -275,8 +274,6 @@ test('保留财务/会计/管理员和原岗位业务读取；新增销售可申
       ['preset_finance_specialist', permissionRoutes['finance.account.view']],
       ['preset_finance_specialist', permissionRoutes['payment.execute']],
       ['preset_finance_specialist', permissionRoutes['invoice.manage']],
-      ['preset_accountant', permissionRoutes['accounting.ledger.view']],
-      ['preset_accountant', permissionRoutes['accounting.voucher.manage']],
       ['preset_accountant', permissionRoutes['invoice.view']],
       ['warehouse', { path: '/api/inventory/stock' }], ['viewer', { path: '/api/inventory/stock' }],
       ['preset_stock_controller', { path: '/api/inventory/stock' }],

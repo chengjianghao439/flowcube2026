@@ -1618,4 +1618,4 @@ Android 在打开安装界面前核对下载包哈希（清单提供时）、包
 
 ### 2026-12-06 React Query 缓存键集中工厂（Batch 3）
 
-- 新增 `frontend/src/lib/queryKeys.ts`，集中定义核心业务域的 `queryKeys` 工厂与实时库存常量 `INVENTORY_STALE_TIME = 0`；率先在 `useInventory.ts`（库存总览、容器明细、流水）、`useSale.ts`（销售列表/详情/占库分仓预览）与 `usePaymentActions.tsx` 落地，消除库存总览与占库预览沿用全局 5 分钟 `staleTime` 的陈旧读风险。
+- 新增 `frontend/src/lib/queryKeys.ts`，集中定义核心业务域的 `queryKeys` 工厂与实时库存常量 `INVENTORY_STALE_TIME = 0`；率先在 `useInventory.ts`（容器明细实时、总览列表保持 keepAlive 切回不重发契约）、`useSale.ts`（销售列表/详情及实时占库分仓预览）与 `usePaymentActions.tsx` 落地。

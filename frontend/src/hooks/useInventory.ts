@@ -22,7 +22,6 @@ export const useInventoryOverview = (p: InventoryOverviewParams, enabled = true)
     enabled,
     queryKey: queryKeys.inventory.overview(p),
     queryFn: ({ signal }) => getInventoryOverviewApi(p, signal),
-    staleTime: INVENTORY_STALE_TIME,
     placeholderData: prev => prev,
   })
 
