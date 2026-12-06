@@ -9,6 +9,7 @@ require.cache[dbPath] = { id: dbPath, filename: dbPath, loaded: true, exports: {
   calls.push({ sql, params })
   if (sql.includes('SELECT id, name, parent_id, path')) return [[{ id: 1, name: '配件', path: '' }, { id: 2, name: '连接器', path: '/1/' }]]
   if (sql === 'SELECT product_id, unit_name, conversion_rate, is_base FROM product_units\n       WHERE product_id IN (?) ORDER BY is_base DESC, sort_order ASC, id ASC') { assert.deepEqual(params,[3]); return [[]] }
+  if (sql.includes('FROM purchase_orders po JOIN purchase_order_items poi')) return [[]]
   if (!sql.includes('FROM product_items p')) { unknown.push(sql); throw new Error('unknown product query') }
   if (sql.includes('COUNT(*)')) return [[{ total: 65 }]]
   if (!/SELECT\s+p\.(id|\*)/.test(sql)) { unknown.push(sql); throw new Error('unknown product select') }
@@ -57,7 +58,7 @@ test('Finder trim六字段搜索、精确编码/条码优先，同时保留启�
   assert.match(calls[1].sql, /ORDER BY search_rank ASC, p.name ASC, p.id ASC/)
   assert.equal((calls[2].sql.match(/\?/g) || []).length, calls[2].params.length)
   await assert.rejects(() => findForFinder({ warehouseId: 8, scopeWarehouseIds: [7] }), /仓库/)
-  assert.equal(calls.length, 3)
+  assert.equal(calls.length, 4)
 })
 
 test('管理搜索新增供应商型号/型号/颜色，同时保留分类、停用、供应商及价格筛选', async () => {

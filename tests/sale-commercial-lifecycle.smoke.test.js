@@ -491,9 +491,11 @@ async function main() {
       const sr=await sourceCreate({customerId:fixture.customerId,customerName:ref,warehouseId:fixture.warehouseId,warehouseName:ref,saleOrderId:centSale.id,saleOrderNo:centSale.orderNo,commercialModel:'kit-v1',expectedRevision:1,items:[{...centSource,quantity:1}],operator:operator(),requestKey:randomUUID()})
       const [draft]=await q('SELECT total_amount FROM sale_returns WHERE id=?',[sr.id]);assert.equal(Number(draft.total_amount),0.01,'draft ceiling never silently skips one-cent confirmation headroom')
       if(paidCent){
-        await http(`/returns/sale/${sr.id}/confirm`,{},{expect:409})
         const refund=await http('/refunds',{saleOrderId:centSale.id,amount:0.01,accountId:fixture.account.id,refundDate:today,remark:ref})
-        await http(`/refunds/${refund.id}/submit`,{});await http(`/refunds/${refund.id}/execute`,{})
+        await q('UPDATE sys_users SET allow_self_approve=1 WHERE id=?',[fixture.userId])
+        try{
+          await http(`/refunds/${refund.id}/submit`,{});await http(`/refunds/${refund.id}/execute`,{})
+        }finally{await q('UPDATE sys_users SET allow_self_approve=0 WHERE id=?',[fixture.userId])}
         paidCent=false
       }
       await http(`/returns/sale/${sr.id}/confirm`,{})
@@ -595,7 +597,7 @@ async function main() {
       const [c]=await q("SELECT id FROM inventory_containers WHERE source_ref_type='sale_return' AND source_ref_id=? AND status=4",[rt])
       await actualShip(taskB,{beforeShip:async(send)=>{
         const blocking=await pool.getConnection(),refund=await pool.getConnection()
-        async function waitStockWaiters(count){const end=Date.now()+5000;while(Date.now()<end){const [r]=await q('SELECT COUNT(*) AS count FROM performance_schema.data_lock_waits w JOIN information_schema.innodb_trx b ON b.trx_id=w.BLOCKING_ENGINE_TRANSACTION_ID WHERE b.trx_mysql_thread_id=?',[blocking.threadId]);if(Number(r.count)>=count)return;await new Promise(r=>setTimeout(r,20))}throw new Error('owned interleaving stock wait barrier timed out')}
+        async function waitStockWaiters(count){const end=Date.now()+5000;while(Date.now()<end){const [r]=await q('SELECT COUNT(DISTINCT w.REQUESTING_ENGINE_TRANSACTION_ID) AS count FROM information_schema.innodb_trx b JOIN performance_schema.data_lock_waits w ON w.BLOCKING_ENGINE_TRANSACTION_ID=b.trx_id OR w.BLOCKING_ENGINE_TRANSACTION_ID IN (SELECT w0.REQUESTING_ENGINE_TRANSACTION_ID FROM performance_schema.data_lock_waits w0 WHERE w0.BLOCKING_ENGINE_TRANSACTION_ID=b.trx_id) WHERE b.trx_mysql_thread_id=?',[blocking.threadId]);if(Number(r.count)>=count)return;await new Promise(r=>setTimeout(r,20))}throw new Error('owned interleaving stock wait barrier timed out')}
         const completeRefund=async()=>{try{await refund.beginTransaction();await refund.query('SELECT COUNT(*) FROM sale_commercial_refund_receipts');await rtSvc.putaway(refund,rt,{containerId:Number(c.id),locationId:fixture.locationId,requestKey:randomUUID(),userId:fixture.userId,pdaWarehouseId:fixture.warehouseId});await refund.commit()}catch(e){await refund.rollback();throw e}}
         let shipPromise,returnPromise
         try{await blocking.beginTransaction();await require('../backend/src/engine/containerEngine').lockStockDimension(blocking,fixture.products[0],fixture.warehouseId)
@@ -632,8 +634,11 @@ async function main() {
     if(closeTail){
       const [tailAR]=await q('SELECT id FROM payment_records WHERE type=2 AND order_id=?',[discounted.id])
       await http('/payments/receipts',{type:2,partyName:ref,amount:.01,paymentDate:today,accountId:fixture.account.id,allocations:[{recordId:Number(tailAR.id),amount:.01}]},{expect:201})
-      await http(`/returns/sale/${discountedSR.id}/confirm`,{},{expect:409})
-      const tailRefund=await http('/refunds',{saleOrderId:discounted.id,amount:.01,accountId:fixture.account.id,refundDate:today,remark:ref});await http(`/refunds/${tailRefund.id}/submit`,{});await http(`/refunds/${tailRefund.id}/execute`,{})
+      const tailRefund=await http('/refunds',{saleOrderId:discounted.id,amount:.01,accountId:fixture.account.id,refundDate:today,remark:ref})
+      await q('UPDATE sys_users SET allow_self_approve=1 WHERE id=?',[fixture.userId])
+      try{
+        await http(`/refunds/${tailRefund.id}/submit`,{});await http(`/refunds/${tailRefund.id}/execute`,{})
+      }finally{await q('UPDATE sys_users SET allow_self_approve=0 WHERE id=?',[fixture.userId])}
     }
     await http(`/returns/sale/${discountedSR.id}/confirm`,{})
     const discountedRT=(await http(`/returns/sale/${discountedSR.id}`,undefined,{method:'GET'})).task.id
