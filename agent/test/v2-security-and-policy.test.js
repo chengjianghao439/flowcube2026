@@ -321,21 +321,8 @@ test('409 REQUEST_IN_PROGRESS 与回执 not_found/pending 保持 result_unknown�
   assert.equal(recFailed.status, 'failed');
 });
 
-test('跨期补录严格校验枚举、采购历史价核对单位、占库预览与漂移对齐真实后端结构、销售退货绑定 sourceItemId', async () => {
-  const backfillTool = registry.get('finance.backfill_action');
-  await assert.rejects(
-    () => backfillTool.preflight({ async get() { return { id: 1, status: 'pending' }; } }, { backfillId: 1, action: 'reject' }),
-    { code: 'INVALID_BACKFILL_ACTION' },
-  );
-  let calledPath = null;
-  const backfillClient = {
-    async get() { return { id: 9, applicationNo: 'BF009', bizType: 'receipt', businessDate: '2026-10-01', status: 'pending' }; },
-    async post(p) { calledPath = p; return { id: 9 }; },
-  };
-  const bfPre = await backfillTool.preflight(backfillClient, { backfillId: 9, action: 'approve', remark: '同意' });
-  assert.equal(bfPre.preview.actionLabel, '确认批准补录');
-  await backfillTool.execute(backfillClient, { backfillId: 9, action: 'approve' }, 'k-bf', bfPre);
-  assert.equal(calledPath, '/api/accounting/backfills/9/approve');
+test('采购历史价核对单位、占库预览与漂移对齐真实后端结构、销售退货绑定 sourceItemId', async () => {
+  assert.equal(registry.get('finance.backfill_action'), null);
 
   // 采购历史价为 100元/箱，但商品基本单位为「个」且无换算关系 → 不得直接按 100元/个 提交
   const purchaseTool = registry.get('purchase.create_draft');

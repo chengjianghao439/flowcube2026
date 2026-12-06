@@ -13,13 +13,14 @@ const { getRequestId } = require('../../utils/requestContext')
 const { beginCreationOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { genNo, adjustPaymentRecordForReturn, assertReturnPaymentHeadroom } = require('./returns.helpers')
 const { scopeFilter, assertInScope } = require('../../utils/warehouseScope')
+const { assertSaleDocumentInScope } = require('../../utils/saleDocumentScope')
 const { foldEntryItems } = require('../../utils/unitConversion')  // 多单位折算（文档03 Phase4a，退货按箱）
 const { normalizePagination } = require('../../utils/pagination')
 
 // 同 returns-purchase：3 的显示名统一为「已执行」（documentStatusRules / 迁移 146 / 前端筛选项一致）
 const SR_STATUS = { 1:'草稿', 2:'已确认', 3:'已执行', 4:'已取消' }
 
-const fmtSR = r => ({ ...(r.cash_policy===ordinaryReturnMoney.CASH_POLICY?{moneyPrecision:2,cashPolicy:r.cash_policy}:{}), ...(Number(r.has_commercial_source) === 1 ? { commercialModel: 'kit-v1' } : {}), id:r.id, returnNo:r.return_no, customerId:r.customer_id, customerName:r.customer_name, warehouseId:r.warehouse_id, warehouseName:r.warehouse_name, saleOrderId:r.sale_order_id||null, saleOrderNo:r.sale_order_no, status:r.status, statusName:SR_STATUS[r.status], totalAmount:Number(r.total_amount), remark:r.remark, operatorId:r.operator_id, operatorName:r.operator_name, createdAt:r.created_at })
+const fmtSR = r => ({ ...(r.cash_policy===ordinaryReturnMoney.CASH_POLICY?{moneyPrecision:2,cashPolicy:r.cash_policy}:{}), ...(Number(r.has_commercial_source) === 1 ? { commercialModel: 'kit-v1' } : {}), id:r.id, returnNo:r.return_no, customerId:r.customer_id, customerName:r.customer_name, warehouseId:r.warehouse_id, warehouseName:r.warehouse_name, saleOrderId:r.sale_order_id||null, saleOrderNo:r.sale_order_no, status:r.status, statusName:SR_STATUS[r.status], totalAmount:Number(r.total_amount), remark:r.remark, operatorId:r.operator_id, operatorName:r.operator_name, executedAt:r.executed_at||null, createdAt:r.created_at })
 
 async function loadSaleSourceOrderByNo(orderNo, scopeWarehouseIds = null) {
   const [rows] = await pool.query(
@@ -119,13 +120,14 @@ async function loadSaleSourceOrderByNo(orderNo, scopeWarehouseIds = null) {
   }
 }
 
-async function validateSaleReturnItems(conn, saleOrderId, items) {
+async function validateSaleReturnItems(conn, saleOrderId, items, returnWarehouseId = null) {
   if (!saleOrderId) return
   // 同 validatePurchaseReturnItems：锁住该销售单下的明细行，避免并发创建退货单读到同一份
   // 过期的"已出库-已退"余量快照而合计超退。
   await conn.query('SELECT id FROM sale_order_items WHERE order_id = ? FOR UPDATE', [saleOrderId])
   const [rows] = await conn.query(
     `SELECT soi.id, soi.product_id, soi.quantity, soi.unit_price,
+            COALESCE(soi.warehouse_id, (SELECT so2.warehouse_id FROM sale_orders so2 WHERE so2.id = soi.order_id)) AS resolved_warehouse_id,
             COALESCE((
               SELECT SUM(wti.picked_qty)
               FROM warehouse_task_items wti
@@ -165,6 +167,9 @@ async function validateSaleReturnItems(conn, saleOrderId, items) {
     if (!source) throw new AppError(`原销售明细不存在，无法创建退货单`, 404)
     if (Number(source.product_id) !== Number(item.productId)) {
       throw new AppError(`退货商品与原销售明细不一致`, 400)
+    }
+    if (returnWarehouseId != null && source.resolved_warehouse_id != null && Number(source.resolved_warehouse_id) !== Number(returnWarehouseId)) {
+      throw new AppError(`商品 ${item.productName} 的原发货仓库与当前退货入库仓库不一致，请按发货仓分单退货`, 400)
     }
     // 单价以原销售明细为准，不信任客户端传入值，理由同 validatePurchaseReturnItems。
     item.unitPrice = Number(source.unit_price)
@@ -210,7 +215,7 @@ async function findAllSR({ page=1, pageSize=20, keyword='', saleOrderNo='', stat
   }), pagination:{page,pageSize:ps,total} }
 }
 
-async function findByIdSR(id, scopeWarehouseIds = null, includeExecution = false) {
+async function findByIdSR(id, scopeWarehouseIds = null, includeExecution = false, { canViewRefunds = true } = {}) {
   const [rows]=await pool.query('SELECT sr.*, EXISTS (SELECT 1 FROM sale_ordinary_return_bases b WHERE b.order_id=sr.sale_order_id AND b.order_id=sr.ordinary_net_basis_order_id) AS has_ordinary_net_source FROM sale_returns sr WHERE sr.id=? AND sr.deleted_at IS NULL',[id])
   if(!rows[0]) throw new AppError('退货单不存在',404)
   assertInScope(scopeWarehouseIds, rows[0].warehouse_id, '销售退货单')
@@ -254,8 +259,8 @@ async function findByIdSR(id, scopeWarehouseIds = null, includeExecution = false
       ret.saleOrderNo = source?.order_no ?? null
     }
     ret.executedAmount = null
-    ret.executedAt = null
-    ret.postingBasisDate = null
+    ret.executedAt = rows[0].executed_at || null
+    ret.postingBasisDate = Number(ret.status) === 3 ? (rows[0].executed_at || rows[0].updated_at) : null
     if (Number(ret.status) === 3 && ret.task?.status === 5) {
       const [events] = await pool.query(
         `SELECT JSON_EXTRACT(payload_json, '$.taskId') AS taskId,
@@ -268,8 +273,8 @@ async function findByIdSR(id, scopeWarehouseIds = null, includeExecution = false
       const event = events[0]
       if (events.length === 1 && Number(event.taskId) === ret.task.id && /^\d+(?:\.\d{1,4})?$/.test(String(event.amount))) {
         ret.executedAmount = Number(event.amount)
-        ret.executedAt = event.created_at
-        ret.postingBasisDate = rows[0].updated_at
+        ret.executedAt = rows[0].executed_at || event.created_at
+        ret.postingBasisDate = rows[0].executed_at || rows[0].updated_at
       }
     }
   }
@@ -308,6 +313,43 @@ async function findByIdSR(id, scopeWarehouseIds = null, includeExecution = false
   } else {
     ret.reverseTask = null
   }
+  if (ret.saleOrderId && canViewRefunds) {
+    let saleOrderInScope = true
+    if (Array.isArray(scopeWarehouseIds)) {
+      try {
+        await assertSaleDocumentInScope(pool, scopeWarehouseIds, ret.saleOrderId, { entityName: '退款单' })
+      } catch {
+        saleOrderInScope = false
+      }
+    }
+    if (saleOrderInScope) {
+      const [refundRows] = await pool.query(
+        `SELECT ro.id, ro.refund_no, ro.status, ro.amount, ro.account_id, fa.name AS account_name,
+                ro.refund_date, ro.created_at
+           FROM refund_orders ro
+           LEFT JOIN finance_accounts fa ON fa.id = ro.account_id
+          WHERE ro.sale_order_id = ? AND ro.deleted_at IS NULL
+          ORDER BY ro.id DESC`,
+        [ret.saleOrderId],
+      )
+      const RF_STATUS_NAME = { 1: '草稿', 2: '已确认', 3: '已完成', 4: '已取消' }
+      ret.refundOrders = refundRows.map(rf => ({
+        id: Number(rf.id),
+        refundNo: rf.refund_no,
+        status: Number(rf.status),
+        statusName: RF_STATUS_NAME[Number(rf.status)] || String(rf.status),
+        amount: Number(rf.amount || 0),
+        accountId: rf.account_id ? Number(rf.account_id) : null,
+        accountName: rf.account_name || null,
+        refundDate: rf.refund_date || null,
+        createdAt: rf.created_at,
+      }))
+    } else {
+      ret.refundOrders = []
+    }
+  } else {
+    ret.refundOrders = []
+  }
   return ret
 }
 
@@ -337,27 +379,44 @@ async function createSR({ customerId, customerName, warehouseId, warehouseName, 
     if(modelOrder)commercialStore.assertRevision(modelOrder,{expectedRevision})
     let resolvedSaleOrderId = saleOrderId || null
     let sourceOrder = null
+    let orderWarehouseIds = null
     if (!resolvedSaleOrderId && saleOrderNo) {
       sourceOrder = await loadSaleSourceOrderByNo(saleOrderNo)
       resolvedSaleOrderId = sourceOrder.id
+      orderWarehouseIds = new Set(
+        [sourceOrder.warehouseId, ...(sourceOrder.candidateWarehouses || []).map(w => w.warehouseId)]
+          .map(Number)
+          .filter(Number.isFinite),
+      )
     } else if (resolvedSaleOrderId) {
       const [rows] = await conn.query(
-        'SELECT id, customer_id, warehouse_id FROM sale_orders WHERE id=? AND deleted_at IS NULL LIMIT 1',
+        'SELECT id, order_no, customer_id, warehouse_id FROM sale_orders WHERE id=? AND deleted_at IS NULL LIMIT 1',
         [resolvedSaleOrderId],
       )
       if (!rows[0]) throw new AppError('关联销售单不存在', 404)
+      const [itemWhRows] = await conn.query(
+        'SELECT DISTINCT COALESCE(warehouse_id, ?) AS warehouse_id FROM sale_order_items WHERE order_id=?',
+        [rows[0].warehouse_id, resolvedSaleOrderId],
+      )
       sourceOrder = {
         id: Number(rows[0].id),
+        orderNo: rows[0].order_no,
         customerId: Number(rows[0].customer_id),
         warehouseId: Number(rows[0].warehouse_id),
       }
+      orderWarehouseIds = new Set(
+        [rows[0].warehouse_id, ...itemWhRows.map(r => r.warehouse_id)]
+          .map(Number)
+          .filter(Number.isFinite),
+      )
     }
+    const resolvedSaleOrderNo = saleOrderNo || sourceOrder?.orderNo || null
     if (sourceOrder) {
       if (Number(sourceOrder.customerId) !== Number(customerId)) {
         throw new AppError('销售退货客户必须与原销售单一致', 400)
       }
-      if (modelOrder?.commercial_model !== 'kit-v1' && Number(sourceOrder.warehouseId) !== Number(warehouseId)) {
-        throw new AppError('销售退货仓库必须与原销售单一致', 400)
+      if (modelOrder?.commercial_model !== 'kit-v1' && orderWarehouseIds && !orderWarehouseIds.has(Number(warehouseId))) {
+        throw new AppError('销售退货仓库必须属于原销售单的发货仓库', 400)
       }
     }
     // 多单位折算（文档03 Phase4a）：入参 quantity/unitPrice 恒为录入单位口径，折算成基本单位后
@@ -365,12 +424,12 @@ async function createSR({ customerId, customerName, warehouseId, warehouseName, 
     // validateSaleReturnItems 用 folded（quantity 已是基本单位）比对剩余可退量、并强制覆盖 unitPrice 为源单价。
     const commercial = modelOrder?.commercial_model === 'kit-v1'
     const folded = commercial ? await commercialReturns.validate(conn,modelOrder,warehouseId,items,scopeWarehouseIds) : await foldEntryItems(conn,items)
-    if (!commercial) await validateSaleReturnItems(conn,resolvedSaleOrderId,folded)
+    if (!commercial) await validateSaleReturnItems(conn,resolvedSaleOrderId,folded,warehouseId)
     const netReturn = commercial ? null : await ordinaryReturnMoney.prepareCreate(conn,modelOrder,folded)
     if(netReturn)folded.forEach((item,index)=>{item.amount=netReturn.items[index].amount})
     const returnNo=await genNo(conn,'SR','sale_returns','return_no')
     const total=netReturn?netReturn.total:cashNumber(commercial?sumCashCents(folded.map(i=>i.amount)):folded.reduce((n,i)=>n+productCents(i.quantity,i.unitPrice),0n))
-    const [r]=await conn.query(`INSERT INTO sale_returns (return_no,customer_id,customer_name,warehouse_id,warehouse_name,sale_order_id,sale_order_no,total_amount,remark,operator_id,operator_name,ordinary_net_basis_order_id,cash_policy) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,[returnNo,customerId,customerName,warehouseId,warehouseName,resolvedSaleOrderId,saleOrderNo||null,total,remark||null,operator.userId,operator.realName,netReturn?resolvedSaleOrderId:null,netReturn||commercial?ordinaryReturnMoney.CASH_POLICY:null])
+    const [r]=await conn.query(`INSERT INTO sale_returns (return_no,customer_id,customer_name,warehouse_id,warehouse_name,sale_order_id,sale_order_no,total_amount,remark,operator_id,operator_name,ordinary_net_basis_order_id,cash_policy) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,[returnNo,customerId,customerName,warehouseId,warehouseName,resolvedSaleOrderId,resolvedSaleOrderNo,total,remark||null,operator.userId,operator.realName,netReturn?resolvedSaleOrderId:null,netReturn||commercial?ordinaryReturnMoney.CASH_POLICY:null])
     if(folded.length)await conn.query('INSERT INTO sale_return_items (return_id,sale_item_id,product_id,product_code,product_name,article_number,spec,color,unit,entry_unit,quantity,entry_qty,conversion_rate,unit_price,amount,commercial_component_id,dispatch_component_id) VALUES ?',[folded.map(item=>[r.insertId,item.sourceItemId||null,item.productId,item.productCode,item.productName,item.articleNumber||null,item.spec||null,item.color||null,item.unit,item.entryUnit,item.quantity,item.entryQty,item.conversionRate,item.unitPrice,commercial||netReturn?item.amount:cashNumber(productCents(item.quantity,item.unitPrice)),item.commercialComponentId||null,item.dispatchComponentId||null])])
     await recordReturnEvent(conn, {
       returnType: 'sale',
@@ -438,6 +497,8 @@ async function confirmSR(id, operator = null, scopeWarehouseIds = null) {
         orderId: Number(retRow.sale_order_id),
         orderNo: retRow.sale_order_no,
         amount: plannedAmount,
+        saleReturnId: Number(retRow.id),
+        allowExcessCredit: true,
       })
     }
     if(ordinaryEstimate){
@@ -653,12 +714,22 @@ async function enterSaleReturnReverse(conn, { retRow, operator, linkedTasks }) {
   // 这些容器从未计入库存（不是 ACTIVE），作废不需要回滚任何数量。
   const taskIds = linkedTasks.map(t => Number(t.id))
   if (taskIds.length) {
-    await conn.query(
-      `UPDATE inventory_containers SET status = ?
+    const [voidContainers] = await conn.query(
+      `SELECT id FROM inventory_containers
         WHERE source_ref_type = 'sale_return' AND source_ref_id IN (?)
-          AND status IN (?, ?) AND deleted_at IS NULL`,
-      [CONTAINER_STATUS.VOID, taskIds, CONTAINER_STATUS.PENDING_QA, CONTAINER_STATUS.PENDING_PUTAWAY],
+          AND status IN (?, ?, ?) AND deleted_at IS NULL
+        ORDER BY id FOR UPDATE`,
+      [taskIds, CONTAINER_STATUS.PENDING_QA, CONTAINER_STATUS.PENDING_PUTAWAY, CONTAINER_STATUS.REJECTED],
     )
+    if (voidContainers.length) {
+      const voidContainerIds = voidContainers.map(c => Number(c.id))
+      await conn.query(
+        'UPDATE inventory_containers SET status = ? WHERE id IN (?)',
+        [CONTAINER_STATUS.VOID, voidContainerIds],
+      )
+      const { voidPendingPrintJobsForContainers } = require('../print-jobs/print-jobs.dispatch')
+      await voidPendingPrintJobsForContainers(conn, voidContainerIds)
+    }
   }
 
   // 返货明细按「实际入库量」生成（per 退货明细行的 putaway_qty 汇总）。只取 qty>0 的行：
@@ -821,6 +892,7 @@ async function syncSaleReturnCompleted(conn, returnId, { taskId, taskNo,ordinary
     fromStatus: rule.from,
     toStatus: rule.to,
     entityName: '销售退货单',
+    extraSet: { executed_at: new Date() },
   })
 
   await recordReturnEvent(conn, {

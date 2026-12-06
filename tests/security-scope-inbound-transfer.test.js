@@ -23,6 +23,8 @@ function inboundFixture({ warehouse = 8, transferred = false, outsideCandidates 
       if (/^UPDATE/.test(sql.trim())) { events.push('write'); return [{ affectedRows: 1 }] }
       if (sql.includes('paid_amount')) return [[]]
       if (sql.includes('SELECT DISTINCT product_id')) return [outsideCandidates ? [] : [{ product_id: 3, warehouse_id: warehouse }]]
+      if (sql.includes('FROM product_items')) return [[{ id: 3, avg_cost: 0 }]]
+      if (sql.includes('SUM(remaining_qty)')) return [[{ total_qty: 0 }]]
       if (sql.includes('inventory_containers') && sql.includes('status IN')) return [outsideCandidates ? [] : [container]]
       if (sql.includes('SELECT id, has_transfer_history FROM inventory_containers')) return [[{ id: 11 }]]
       if (sql.includes('inventory_logs')) {
@@ -33,12 +35,14 @@ function inboundFixture({ warehouse = 8, transferred = false, outsideCandidates 
       if (sql.includes('sale_order_expected_bindings')) return [[{ qty: 0 }]]
       if (sql.includes('SELECT quantity FROM inventory_stock')) return [[{ quantity: 10 }]]
       if (sql.includes('SELECT DISTINCT purchase_order_id')) return [[{ purchase_order_id: 31 }]]
+      if (sql.includes('FROM inbound_task_items')) return [[]]
       if (sql.includes('SELECT status FROM purchase_orders')) return [[{ status: 2 }]]
       throw new Error(`未 stub SQL: ${sql}`)
     },
   }
   const service = load('modules/inbound-tasks/inbound-tasks.void.js', {
     '../../config/db': { pool: { async getConnection() { return conn } } }, '../../utils/warehouseScope': scope,
+    '../../utils/costBasis': require('../backend/src/utils/costBasis'),
     '../fulfillment/fulfillment.refresh': { async commitFulfillment() { events.push('commit') } },
     '../../engine/containerEngine': { CONTAINER_STATUS: statuses, async lockStockDimension() { events.push('dimension') }, async getStockProjection() { return { quantity: 10, reserved: 0 } }, async syncStockFromContainers() { events.push('sync'); return 0 } },
     '../../engine/inventoryEngine': { MOVE_TYPE: { RECEIPT_VOID: 9 }, async writeInventoryLog() { events.push('log') } },

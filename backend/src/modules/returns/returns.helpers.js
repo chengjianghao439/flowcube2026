@@ -100,34 +100,33 @@ async function adjustPaymentRecordForReturn(conn, {
   if (newTotal < 0) {
     throw new AppError(`退货金额超出原账款总额，无法回冲`, 409)
   }
-  if (currentPaid > newTotal) {
-    throw new AppError(
-      `当前账款已登记金额 ¥${currentPaid.toFixed(2)}，退货后将形成负余额；请先处理退款/退款凭证后再执行退货`,
-      409,
-    )
-  }
-
+  // 业务政策：先退货、后转信用余额（允许自由退款或转预收/预付抵扣后续订单）。
+  // 不再用 409 阻断仓库实物退货执行；已收/已付超出退后净额的部分形成可追溯超收/超付信用余额，
+  // balance 夹断到 0、status=3，超额金额留存在 paid_amount - total_amount 并记入事件明细。
+  const excessCredit = currentPaid > newTotal ? cashNumber(paidCents - (totalCents - returnCents)) : 0
   const { balance, status } = calcPaymentStatus(newTotal, currentPaid)
+  const clampedBalance = Math.max(0, balance)
   // 退货冲减后把 confirm_status 打回待确认(0)：金额已变，须由财务重新复核后才能再付款/核销
-  // （与 inbound settle 的「金额变化即打回确认」口径一致，业务决策 2026-07-28）。
   await conn.query(
     'UPDATE payment_records SET total_amount=?, balance=?, status=?, confirm_status=0 WHERE id=?',
-    [newTotal, balance, status, record.id],
+    [newTotal, clampedBalance, status, record.id],
   )
 
   if (nextCashProjection) await conn.query('UPDATE payment_records SET cash_projection=? WHERE id=?',[JSON.stringify(nextCashProjection),record.id])
 
-  // 对账单投影刷新（2026-08-21 审计 E.3 修复）：退货冲减 total_amount 后，
-  // 若该账款属于某对账单，同事务刷新 settled_amount/状态（对齐 recordPayment 范式）。
+  // 对账单投影刷新：退货冲减 total_amount 后，若该账款属于某对账单，同事务刷新 settled_amount/状态。
   for (const s of stmtRows) {
     await statementSvc.refreshSettlement(conn, s.statement_id, { currentRead: true, cashOnly: true })
   }
+  const excessNote = excessCredit > 0
+    ? `；形成${returnType === 'purchase' ? '多付供应商' : '多收客户'}信用余额 ¥${excessCredit.toFixed(2)}，可一键转预收/预付抵扣后续订单或发起现金退款`
+    : ''
   await recordPaymentEvent(conn, {
     paymentRecordId: Number(record.id),
     orderNo: record.order_no,
     eventType: PAYMENT_EVENT.ADJUSTED_BY_RETURN,
     title: '退货冲减账款',
-    description: `${returnType === 'purchase' ? '采购退货' : '销售退货'} ${returnNo} 已冲减账款`,
+    description: `${returnType === 'purchase' ? '采购退货' : '销售退货'} ${returnNo} 已冲减账款${excessNote}`,
     operatorId: operator.userId,
     operatorName: operator.realName,
     requestId: getRequestId(),
@@ -138,11 +137,12 @@ async function adjustPaymentRecordForReturn(conn, {
       oldTotalAmount: currentTotal,
       newTotalAmount: newTotal,
       paidAmount: currentPaid,
-      newBalance: balance,
+      newBalance: clampedBalance,
+      excessPaidAmount: excessCredit,
       status,
     },
   })
-  return { id: Number(record.id), newTotal, newBalance: balance, status }
+  return { id: Number(record.id), newTotal, newBalance: clampedBalance, excessPaidAmount: excessCredit, status }
 }
 
 /**
@@ -160,7 +160,7 @@ async function adjustPaymentRecordForReturn(conn, {
  *    不合格其实不会负余额」的单——这与「前置拦截 + 末端兜底」的定位一致，文案用「预计」；
  *  - 账款尚未生成时（如现结应付要到收货上架完成才落库）直接放行，交由末端兜底。
  */
-async function assertReturnPaymentHeadroom(conn, { recordType, orderId = null, orderNo = null, amount, purchaseReturnId = null }) {
+async function assertReturnPaymentHeadroom(conn, { recordType, orderId = null, orderNo = null, amount, purchaseReturnId = null, saleReturnId = null, allowExcessCredit = false }) {
   const returnCents = storedCashCents(amount, '退货预计冲减金额')
   const params = [recordType]
   let where = 'type=?'
@@ -181,16 +181,55 @@ async function assertReturnPaymentHeadroom(conn, { recordType, orderId = null, o
   const totalCents = storedCashCents(record.total_amount, '原账款总额')
   const paidCents = storedCashCents(record.paid_amount, '原账款已收付')
   storedCashCents(record.balance, '原账款余额')
+  const currentTotal = cashNumber(totalCents)
   const currentPaid = cashNumber(paidCents)
   const newTotal = cashNumber(totalCents - returnCents)
+  if (newTotal < 0) {
+    if (recordType === 2) {
+      throw new AppError(
+        `预计退货金额 ¥${Number(amount || 0).toFixed(2)} 超出当前已出库应收账款总额 ¥${currentTotal.toFixed(2)}，请核对原销售单发货与历史退货金额`,
+        409,
+        'SALE_RETURN_EXCEEDS_SETTLED_RECEIVABLE',
+      )
+    }
+    throw new AppError(
+      `预计退货金额 ¥${Number(amount || 0).toFixed(2)} 超出当前已上架结算账款总额 ¥${currentTotal.toFixed(2)}（可能尚有收货批次未完成上架结算），请等待收货上架结算完成后再确认退货`,
+      409,
+      'PURCHASE_RETURN_EXCEEDS_SETTLED_PAYABLE',
+    )
+  }
   if (currentPaid > newTotal) {
-    const refundSource = recordType === 1 && Number.isSafeInteger(purchaseReturnId) && purchaseReturnId > 0 && Number.isSafeInteger(orderId) && orderId > 0
-      ? { purchaseReturnId, purchaseOrderId: orderId } : null
+    // 业务政策：先退货后转信用余额（由调用方显式传 allowExcessCredit=true 放行，返回预计超额信用供界面提示）
+    if (allowExcessCredit) {
+      return { excessCredit: cashNumber(paidCents - (totalCents - returnCents)) }
+    }
+    if (recordType === 1 && Number.isSafeInteger(purchaseReturnId) && purchaseReturnId > 0 && Number.isSafeInteger(orderId) && orderId > 0) {
+      const refundSource = { purchaseReturnId, purchaseOrderId: orderId }
+      throw new AppError(
+        `该账款已登记金额 ¥${currentPaid.toFixed(2)}，预计退货 ¥${Number(amount || 0).toFixed(2)} 后将形成负余额；请先处理退款/退款凭证后再确认退货`,
+        409,
+        'PURCHASE_RETURN_REFUND_REQUIRED',
+        refundSource,
+      )
+    }
+    if (recordType === 2 && Number.isSafeInteger(saleReturnId) && saleReturnId > 0 && Number.isSafeInteger(orderId) && orderId > 0) {
+      const suggestedRefundAmount = cashNumber(paidCents - (totalCents - returnCents))
+      const saleRefundMeta = {
+        saleOrderId: orderId,
+        saleOrderNo: orderNo || null,
+        saleReturnId,
+        suggestedRefundAmount,
+      }
+      throw new AppError(
+        `该销售单已收款 ¥${currentPaid.toFixed(2)}，预计退货 ¥${Number(amount || 0).toFixed(2)} 后应收将小于已收（需先退还客户 ¥${suggestedRefundAmount.toFixed(2)}）；请先在「客户退款单」完成退款后再确认退货`,
+        409,
+        'SALE_RETURN_REFUND_REQUIRED',
+        saleRefundMeta,
+      )
+    }
     throw new AppError(
       `该账款已登记金额 ¥${currentPaid.toFixed(2)}，预计退货 ¥${Number(amount || 0).toFixed(2)} 后将形成负余额；请先处理退款/退款凭证后再确认退货`,
       409,
-      refundSource ? 'PURCHASE_RETURN_REFUND_REQUIRED' : null,
-      refundSource,
     )
   }
 }

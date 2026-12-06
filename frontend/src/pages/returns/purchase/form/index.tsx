@@ -11,6 +11,7 @@ import { HandlingOperationPanel } from '@/pages/disposal/HandlingOperationPanel'
 import { ApiClientError } from '@/api/client'
 import { captureRefundOwner, refundOwnerCurrent, refundConfig, refundActivityEpoch, subscribeRefund, refundRevision, refundId } from '@/lib/supplierRefundRecovery'
 import { SupplierRefundSourceButton } from '@/pages/supplier-refunds/SupplierRefundSourceButton'
+import { SUPPLIER_REFUND_STATUS_NAME } from '@/generated/status'
 import { money } from '@/lib/format'
 import { OrderDetailSections } from '@/components/shared/OrderDetailSections'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
@@ -693,9 +694,11 @@ function TaskProgressCard({ task }: { task: PurchaseReturn['task'] }) {
 }
 
 function DetailView({ returnId }: { returnId: number; closeTab: () => void; tabPath: string }) {
+  const navigate = useNavigate()
   const { can } = usePermission()
   const canConfirm = can(P.RETURN_ORDER_CONFIRM)
   const canCancel = can(P.RETURN_ORDER_CANCEL)
+  const canViewRefunds = can(P.SUPPLIER_REFUND_VIEW)
   useSyncExternalStore(subscribeRefund, refundRevision)
   const [confirmOwner] = useState(captureRefundOwner), active = useActiveWorkspaceTab(), confirmActive = useRef({active,generation:0})
   if (confirmActive.current.active !== active) confirmActive.current.generation++
@@ -786,9 +789,39 @@ function DetailView({ returnId }: { returnId: number; closeTab: () => void; tabP
 
       {confirmError?.current() && <section data-pr-refund-error role="alert" className="space-y-2 rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive-ink">
         <p>{confirmError.message}</p>
-        {confirmError.purchaseReturnId && ret.status === 1 && <SupplierRefundSourceButton purchaseReturnId={confirmError.purchaseReturnId} disabled={detailQuery.isFetching || detailQuery.isError || detailQuery.isPaused}/>}
+        {confirmError.purchaseReturnId && (ret.status === 1 || ret.status === 2) && <SupplierRefundSourceButton purchaseReturnId={confirmError.purchaseReturnId} disabled={detailQuery.isFetching || detailQuery.isError || detailQuery.isPaused}/>}
       </section>}
-      <section className="space-y-2 rounded-md border border-border bg-muted/30 p-3 text-sm text-muted-foreground"><p>供应商退款与实物退货分别办理。原账款已付形成负余额时，从本采购退货草稿核对准确原付款分配，先登记真实回款，再继续实物退货。</p>{ret.status===1 && ret.purchaseOrderId && <SupplierRefundSourceButton purchaseReturnId={ret.id} disabled={detailQuery.isFetching||detailQuery.isError||detailQuery.isPaused}/>}</section>
+      {ret.purchaseOrderId && (ret.status === 1 || ret.status === 2) && (
+        <section className="space-y-2 rounded-md border border-border bg-muted/30 p-3 text-sm text-muted-foreground">
+          <p>供应商退款与实物退货分别办理。若原采购应付已付并形成负余额，可从本采购退货核对原付款分配并登记供应商退款。</p>
+          <SupplierRefundSourceButton purchaseReturnId={ret.id} disabled={detailQuery.isFetching || detailQuery.isError || detailQuery.isPaused} />
+        </section>
+      )}
+      {ret.supplierRefunds && ret.supplierRefunds.length > 0 && (
+        <SectionCard title={`关联供应商退款（${ret.supplierRefunds.length}）`} compact contentClassName="p-3">
+          <div className="space-y-2">
+            {ret.supplierRefunds.map(rf => (
+              <div key={rf.id} className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/20 px-3 py-2 text-sm">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-mono text-xs text-doc-code">{rf.refundNo}</span>
+                  <SoftStatusLabel
+                    label={(SUPPLIER_REFUND_STATUS_NAME as Record<number, string>)[rf.status] || `状态 ${rf.status}`}
+                    tone={rf.status === 3 ? 'success' : rf.status === 4 ? 'danger' : rf.status === 2 ? 'active' : 'draft'}
+                  />
+                  <span className="tabular-nums font-medium">{money(rf.amount)}</span>
+                  {rf.refundDate && <span className="text-xs text-muted-foreground tabular-nums">回款日 {rf.refundDate}</span>}
+                </div>
+                {canViewRefunds && (
+                  <Button type="button" variant="link" size="sm" className="h-auto p-0 text-xs"
+                    onClick={() => navigate('/supplier-refunds')}>
+                    前往供应商退款台账
+                  </Button>
+                )}
+              </div>
+            ))}
+          </div>
+        </SectionCard>
+      )}
       <OrderDetailSections type="purchase-return" id={ret.id} progress={ret.task ? <TaskProgressCard task={ret.task} /> : undefined}>
       <SectionCard title="基础信息" compact contentClassName="p-3">
         <OrderFacts>

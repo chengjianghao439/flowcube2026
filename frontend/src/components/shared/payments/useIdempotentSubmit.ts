@@ -3,7 +3,6 @@ import { useMutation } from '@tanstack/react-query'
 import { createRequestKey } from '@/lib/requestKey'
 import { getOperationRequestStatusApi } from '@/api/operation-requests'
 import { toast } from '@/lib/toast'
-import { periodClosedError } from './backfillFlow'
 
 /**
  * 「结果未确认」与「确定失败」必须分开——这是付款/核销/退款这几个入口最容易造成重复提交的一处。
@@ -26,7 +25,7 @@ export function isUncertainError(e: unknown) {
   return typeof status === 'number' && status >= 500 && status <= 599
 }
 
-type SubmitFailure = 'period-closed' | 'uncertain' | 'rejected'
+type SubmitFailure = 'uncertain' | 'rejected'
 
 /**
  * 「查到的回执」对应的下一步动作，是这段逻辑里唯一允许换请求键的判定点。抽成纯函数以便直接测。
@@ -74,7 +73,6 @@ export function useIdempotentSubmit({ action, prefix }: { action: string; prefix
 
   /** 在 mutation 的 onError 里调用，判定这次失败的性质并据此决定是否换键 */
   const classify = (e: unknown): SubmitFailure => {
-    if (periodClosedError(e)) return 'period-closed'
     if (isUncertainError(e)) { markUncertain(true); return 'uncertain' }
     markUncertain(false)
     rotate()

@@ -49,6 +49,13 @@ function createRefreshProcessor({ pool, syncDocument, notify }) {
       for (const row of purchases) notify('purchase', row.id, true)
       return purchases.length === DEPENDENCY_BATCH ? { stage, after: purchases.at(-1).id } : { stage: 'sale', after: 0 }
     }
+    if (stage === 'inbound') {
+      const [inbounds] = await pool.query(`SELECT t.id FROM inbound_tasks t WHERE t.id>? AND t.deleted_at IS NULL AND t.status NOT IN (4,5) AND
+        (t.purchase_order_id=? OR EXISTS(SELECT 1 FROM inbound_task_items x WHERE x.task_id=t.id AND x.purchase_order_id=?))
+        ORDER BY t.id LIMIT ?`, [after, job.id, job.id, DEPENDENCY_BATCH])
+      for (const row of inbounds) notify('inbound', row.id, false)
+      return inbounds.length === DEPENDENCY_BATCH ? { stage, after: inbounds.at(-1).id } : null
+    }
     const warehouseMatch = source.warehouse ? `COALESCE(si.warehouse_id,s.warehouse_id)=${source.warehouse}` : 'COALESCE(si.warehouse_id,s.warehouse_id) IN (d.from_warehouse_id,d.to_warehouse_id)'
     const [sales] = await pool.query(`SELECT s.id FROM sale_orders s WHERE s.id>? AND s.deleted_at IS NULL AND s.status IN (1,2,3,6)
       ${job.type === 'sale' ? 'AND s.id<>?' : ''}
@@ -57,7 +64,16 @@ function createRefreshProcessor({ pool, syncDocument, notify }) {
         WHERE si.order_id=s.id AND d.id=? AND ${warehouseMatch}) ORDER BY s.id LIMIT ?`,
     [after, ...(job.type === 'sale' ? [job.id] : []), job.id, DEPENDENCY_BATCH])
     for (const row of sales) notify('sale', row.id, false)
-    return sales.length === DEPENDENCY_BATCH ? { stage: 'sale', after: sales.at(-1).id } : null
+    if (sales.length === DEPENDENCY_BATCH) return { stage: 'sale', after: sales.at(-1).id }
+    if (job.type === 'purchase') {
+      // 采购单变更后顺带级联刷新关联的未完成收货任务（有界分页）
+      const [inbounds] = await pool.query(`SELECT t.id FROM inbound_tasks t WHERE t.id>0 AND t.deleted_at IS NULL AND t.status NOT IN (4,5) AND
+        (t.purchase_order_id=? OR EXISTS(SELECT 1 FROM inbound_task_items x WHERE x.task_id=t.id AND x.purchase_order_id=?))
+        ORDER BY t.id LIMIT ?`, [job.id, job.id, DEPENDENCY_BATCH])
+      for (const row of inbounds) notify('inbound', row.id, false)
+      return inbounds.length === DEPENDENCY_BATCH ? { stage: 'inbound', after: inbounds.at(-1).id } : null
+    }
+    return null
   }
 }
 // 惰性依赖避免业务模块加载时建立新连接/循环依赖；notify 只操作内存。

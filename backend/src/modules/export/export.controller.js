@@ -121,9 +121,6 @@ async function exportStatementDetail(req, res, next) {
 async function exportWaybills(req, res, next) {
   try { await sendExport(res, await exportService.getWaybillsExportPayload({ ...req.query, scopeWarehouseIds: req.user?.warehouseIds ?? null })) } catch (e) { next(e) }
 }
-async function exportFixedAssets(req, res, next) {
-  try { await sendExport(res, await exportService.getFixedAssetsExportPayload({ ...req.query, companyId: req.companyId })) } catch (e) { next(e) }
-}
 async function exportExpenseClaims(req, res, next) {
   try {
     // 越权读防护（对齐 finance 列表口径）：无 VIEW_ALL 时强制导出自己的报销单
@@ -176,15 +173,6 @@ async function exportSuppliers(req, res, next) {
 }
 async function exportCustomers(req, res, next) {
   try { await sendExport(res, await exportService.getCustomersExportPayload(req.query)) } catch (e) { next(e) }
-}
-async function exportAccountingPeriods(req, res, next) {
-  try { await sendExport(res, await exportService.getAccountingPeriodsExportPayload({ companyId: req.companyId })) } catch (e) { next(e) }
-}
-async function exportTaxAdjustments(req, res, next) {
-  try { await sendExport(res, await exportService.getTaxAdjustmentsExportPayload({ ...req.query, companyId: req.companyId })) } catch (e) { next(e) }
-}
-async function exportCompanies(req, res, next) {
-  try { await sendExport(res, await exportService.getCompaniesExportPayload()) } catch (e) { next(e) }
 }
 
 /** 利润/库存分析导出：多 sheet（销售毛利/商品毛利/库存金额/滞销库存 + 汇总块） */
@@ -291,7 +279,6 @@ module.exports = {
   exportStatements,
   exportStatementDetail,
   exportWaybills,
-  exportFixedAssets,
   exportExpenseClaims,
   exportFinanceAccounts,
   exportFinanceTransactions,
@@ -308,9 +295,6 @@ module.exports = {
   exportSortingBins,
   exportSuppliers,
   exportCustomers,
-  exportAccountingPeriods,
-  exportTaxAdjustments,
-  exportCompanies,
   exportProfitAnalysis,
   exportAging,
   exportProducts,

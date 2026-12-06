@@ -16,7 +16,7 @@ export interface Product {
   categoryId: number | null; categoryName: string | null
   supplierId: number | null; supplierName: string | null
   unit: string; spec: string | null; color: string | null; barcode: string | null
-  costPrice: number | null; salePrice: number | null
+  costPrice: number | null; avgCost?: number | null; salePrice: number | null
   salePriceA?: number | null; salePriceB?: number | null; salePriceC?: number | null; salePriceD?: number | null
   /**
    * 标签使用的原始 `product_items.sale_price`（**只读**）。
@@ -77,8 +77,62 @@ export interface ProductFinderResult {
   salePrice: number | null; costPrice: number | null
   salePriceA?: number | null; salePriceB?: number | null; salePriceC?: number | null; salePriceD?: number | null
   stock: number                 // 当前仓库可用库存（未传 warehouseId 时为 0）
+  inTransitQty?: number         // 当前仓库在途供给（采购+调拨+销退待上架）
+  earliestExpectedDate?: string | null
   /** 迁移 254：false = 该商品只能按整数出入库 */
   allowDecimalQty?: boolean
+}
+
+export interface ProductSupplyOverview {
+  productId: number
+  productCode: string
+  productName: string
+  unit: string
+  costPrice: number | null
+  avgCost: number | null
+  permissions: { canInventory: boolean; canPurchase: boolean; canSale: boolean }
+  byWarehouse: Array<{
+    warehouseId: number
+    warehouseName: string
+    onHand: number
+    reserved: number
+    available: number
+    poInTransit: number
+    transferInTransit: number
+    returnPendingPutaway: number
+    inTransitTotal: number
+    saleDemand: number
+    purchaseReturnDemand: number
+  }>
+  incomingPurchases: Array<{
+    id: number
+    orderNo: string
+    supplierName: string
+    warehouseId: number
+    warehouseName: string
+    status: number
+    expectedDate: string | null
+    orderedQty: number
+    putawayQty: number
+    openQty: number
+    boundQty: number
+    unitPrice: number
+  }>
+  pendingSales: Array<{
+    id: number
+    orderNo: string
+    customerName: string
+    status: number
+    warehouseId: number
+    warehouseName: string
+    quantity: number
+    reservedQty: number
+    shippedQty: number
+    remainingQty: number
+    unitPrice: number
+    promisedDate: string | null
+    createdAt: string
+  }>
 }
 
 export interface ProductFinderParams {

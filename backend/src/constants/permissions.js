@@ -75,6 +75,8 @@ const PERMISSIONS = {
   INBOUND_ORDER_UPDATE: 'inbound.order.update',
   INBOUND_ORDER_SUBMIT: 'inbound.order.submit',
   INBOUND_ORDER_CANCEL: 'inbound.order.cancel',
+  // 撤回已收货/已完成收货（会作废容器、反冲库存并冲销应付），独立于普通取消草稿/结束收货
+  INBOUND_ORDER_VOID_RECEIPT: 'inbound.order.void_receipt',
   INBOUND_RECEIVE_EXECUTE: 'inbound.receive.execute',
   INBOUND_PUTAWAY_EXECUTE: 'inbound.putaway.execute',
   INBOUND_PRINT_REPRINT: 'inbound.print.reprint',

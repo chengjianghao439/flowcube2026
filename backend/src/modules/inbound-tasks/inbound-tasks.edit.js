@@ -98,9 +98,9 @@ async function updateDraft(taskId, body, { userId = null, requestKey = null, sco
     )
     const purchaseOrderIds = [...new Set(taskItems.map(i => i.purchaseOrderId))]
     const [updated] = await conn.query(
-      `UPDATE inbound_tasks SET purchase_order_id = ?, purchase_order_no = ?, remark = ?, freight_type = ?, freight_amount = ?, lock_version = lock_version + 1
+      `UPDATE inbound_tasks SET purchase_order_id = ?, purchase_order_no = ?, remark = ?, freight_type = ?, freight_amount = ?, freight_settlement_mode = ?, lock_version = lock_version + 1
        WHERE id = ? AND lock_version = ? AND status = 1 AND submitted_at IS NULL`,
-      [purchaseOrderIds.length === 1 ? taskItems[0].purchaseOrderId : null, purchaseOrderIds.length === 1 ? taskItems[0].purchaseOrderNo : `${purchaseOrderIds.length} 单混合`, body.remark === undefined ? head.remark : body.remark.trim() || null, freight.freightType, freight.freightAmount, taskId, Number(head.lock_version)],
+      [purchaseOrderIds.length === 1 ? taskItems[0].purchaseOrderId : null, purchaseOrderIds.length === 1 ? taskItems[0].purchaseOrderNo : `${purchaseOrderIds.length} 单混合`, body.remark === undefined ? head.remark : body.remark.trim() || null, freight.freightType, freight.freightAmount, freight.freightSettlementMode, taskId, Number(head.lock_version)],
     )
     if (updated.affectedRows !== 1) throw new AppError('原草稿已变化，请保留输入并核对', 409, 'INBOUND_EDIT_CONFLICT')
     const [[savedHead]] = await conn.query('SELECT * FROM inbound_tasks WHERE id = ?', [taskId])

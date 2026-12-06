@@ -667,6 +667,14 @@ async function submit(id, operator, scopeWarehouseIds = null, requestKey = null)
       toStatus: rule.to,
       entityName: '盘点单',
     })
+    // 提交时刻固化盘点行不含税单位成本快照（供会计盘盈/盘亏凭证读取，防止历史凭证随均价漂移）
+    await conn.query(
+      `UPDATE inventory_check_items ici
+       JOIN product_items p ON p.id = ici.product_id
+       SET ici.unit_cost_snapshot = COALESCE(NULLIF(p.avg_cost, 0), NULLIF(p.cost_price, 0), 0)
+       WHERE ici.check_id = ? AND ici.unit_cost_snapshot IS NULL`,
+      [id],
+    )
     // 循环盘覆盖游标：本单涉及商品刷新 last_counted_at（全盘/抽盘都写，统一游标）。同事务、不碰库存。
     for (const pid of lockProductIds) {
       await conn.query(
@@ -683,6 +691,12 @@ async function submit(id, operator, scopeWarehouseIds = null, requestKey = null)
       resourceId: Number(id),
     })
     await conn.commit()
+    try {
+      const { notifyFulfillment } = require('../fulfillment/fulfillment.refresh')
+      for (const pid of lockProductIds) {
+        notifyFulfillment('stock', `${pid}:${Number(check.warehouseId)}`)
+      }
+    } catch { /* 事务已提交，履约刷新异常不回滚盘点结果 */ }
   } catch(e){ await conn.rollback(); throw e }
   finally { conn.release() }
 }

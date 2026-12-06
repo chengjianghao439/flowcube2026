@@ -32,13 +32,3 @@ export const ownSupplierRefundApi = (uuid: string, params: {
     resourceId?: number;
     data?: RefundAck;
 }>(`/supplier-refunds/operations/${uuid}`, { ...config, params });
-export const ownRefundApplicationApi = (uuid: string, params: {
-    action: string;
-    requestKey: string;
-}, config: AxiosRequestConfig) => client.get<RefundApplicationAck | {
-    status: 'not_found';
-}>(`/supplier-refunds/backfill-applications/${uuid}`, { ...config, params });
-export const regenerateRefundApi = (id: number, config: AxiosRequestConfig) => client.post<{
-    status: 'generated' | 'notRequired' | 'pending';
-    voucherId?: number;
-}>(`/supplier-refunds/${id}/regenerate-voucher`, {}, { ...config, automaticReplay: false, _erpApiFallbackTried: true, skipGlobalError: true });

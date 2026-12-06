@@ -1,6 +1,7 @@
 const svc = require('./price-change.service')
 const { successResponse } = require('../../utils/response')
 const { getOperatorFromRequest } = require('../../utils/operator')
+const { hasPermission } = require('../../middleware/auth')
 
 const list = async (req, res, next) => {
   try {
@@ -22,7 +23,7 @@ const list = async (req, res, next) => {
 const detail = async (req, res, next) => {
   try {
     const isAdmin = Number(req.user?.roleId) === 1
-    const canApprove = isAdmin || (Array.isArray(req.user?.permissions) && req.user.permissions.includes('product.price.approve'))
+    const canApprove = isAdmin || hasPermission(req, 'product.price.approve')
     return successResponse(res, await svc.findById(+req.params.id, { userId: req.user?.userId ?? null, isAdmin, canApprove }), '查询成功')
   } catch (e) { next(e) }
 }

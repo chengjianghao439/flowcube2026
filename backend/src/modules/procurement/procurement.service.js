@@ -43,6 +43,7 @@ function fmtItem(r) {
     expectedArrival: r.expected_arrival instanceof Date ? beijingTodayYmd(r.expected_arrival) : r.expected_arrival, status: Number(r.status), statusName: ITEM_STATUS_NAME[Number(r.status)] || '',
     supplySnapshot: typeof r.supply_snapshot === 'string' ? JSON.parse(r.supply_snapshot) : (r.supply_snapshot || null),
     purchaseOrderId: r.purchase_order_id != null ? Number(r.purchase_order_id) : null,
+    purchaseOrderNo: r.purchase_order_no || null,
   }
 }
 
@@ -91,6 +92,40 @@ async function generatePlan({ window = 30, horizon = 30, warehouseId = null, nam
          VALUES ?`,
         [list.map(it => [planId, it.warehouseId, it.productId, params.forecastMethod, params.window, params.horizon, it.adu, it.forecastDemand])],
       )
+      // 采销需求溯源（procurement_demand_links）：记录触发本批计划行的在手未发销售单，转采购单后可双向溯源
+      const [insertedItems] = await conn.query(
+        'SELECT id, product_id, warehouse_id FROM procurement_plan_items WHERE plan_id = ? ORDER BY id',
+        [planId],
+      )
+      const itemMap = new Map(insertedItems.map(row => [`${Number(row.product_id)}:${Number(row.warehouse_id)}`, Number(row.id)]))
+      const dims = insertedItems.map(row => [Number(row.product_id), Number(row.warehouse_id)])
+      if (dims.length) {
+        const tuple = dims.map(() => '(?,?)').join(',')
+        const [saleDemandRows] = await conn.query(
+          `SELECT soi.order_id, soi.id AS item_id, soi.product_id, COALESCE(soi.warehouse_id, so.warehouse_id) AS warehouse_id,
+                  GREATEST(0, soi.quantity - soi.shipped_qty) AS open_qty
+             FROM sale_order_items soi
+             JOIN sale_orders so ON so.id = soi.order_id
+            WHERE so.deleted_at IS NULL AND so.status IN (1, 2, 3, 6) AND soi.quantity > soi.shipped_qty
+              AND (soi.product_id, COALESCE(soi.warehouse_id, so.warehouse_id)) IN (${tuple})`,
+          dims.flat(),
+        )
+        const demandLinkRows = saleDemandRows
+          .map(sr => {
+            const planItemId = itemMap.get(`${Number(sr.product_id)}:${Number(sr.warehouse_id)}`)
+            if (!planItemId) return null
+            return [planId, planItemId, null, Number(sr.order_id), Number(sr.item_id), Number(sr.product_id), Number(sr.warehouse_id), Number(sr.open_qty)]
+          })
+          .filter(Boolean)
+        if (demandLinkRows.length) {
+          await conn.query(
+            `INSERT INTO procurement_demand_links
+               (plan_id, plan_item_id, purchase_order_id, sale_order_id, sale_order_item_id, product_id, warehouse_id, demand_qty)
+             VALUES ?`,
+            [demandLinkRows],
+          )
+        }
+      }
     }
     const result = { id: planId, code, itemCount: list.length }
     await completeOperationRequest(conn, requestState, { data: result, message: '采购计划已生成', resourceType: 'procurement_plan', resourceId: planId })
@@ -121,28 +156,55 @@ async function listPlans({ page = 1, pageSize = 20, keyword = '', status = null,
   return { list: rows.map(fmtPlan), pagination: { page: Number(page), pageSize: ps, total: Number(total) } }
 }
 
-async function getPlan(id, scopeWarehouseIds = null) {
+async function getPlan(id, scopeWarehouseIds = null, { canSale = false } = {}) {
   const [[plan]] = await pool.query('SELECT * FROM procurement_plans WHERE id = ? AND deleted_at IS NULL', [id])
   if (!plan) throw new AppError('采购计划不存在', 404)
   // 明细按数据权限过滤（跨仓计划里，限权用户只看自己仓的行）
-  const scope = scopeFilter(scopeWarehouseIds, 'warehouse_id')
+  const scope = scopeFilter(scopeWarehouseIds, 'ppi.warehouse_id')
   const [items] = await pool.query(
-    `SELECT ppi.*, p.article_number, p.spec, p.color, pol.entry_unit AS policy_entry_unit, COALESCE(pol.pack_multiple,0) AS policy_pack, COALESCE(pol.minimum_order_qty,0) AS policy_minimum, COALESCE(CASE WHEN pol.entry_unit=p.unit THEN 1 ELSE pu.conversion_rate END,1) AS policy_rate
+    `SELECT ppi.*, po.order_no AS purchase_order_no, p.article_number, p.spec, p.color, pol.entry_unit AS policy_entry_unit, COALESCE(pol.pack_multiple,0) AS policy_pack, COALESCE(pol.minimum_order_qty,0) AS policy_minimum, COALESCE(CASE WHEN pol.entry_unit=p.unit THEN 1 ELSE pu.conversion_rate END,1) AS policy_rate
        FROM procurement_plan_items ppi
        JOIN product_items p ON p.id = ppi.product_id
+       LEFT JOIN purchase_orders po ON po.id = ppi.purchase_order_id AND po.deleted_at IS NULL
        LEFT JOIN supplier_product_purchase_policies pol ON pol.product_id=ppi.product_id AND pol.supplier_id=ppi.supplier_id
        LEFT JOIN product_units pu ON pu.product_id=ppi.product_id AND pu.unit_name=pol.entry_unit
       WHERE ppi.plan_id = ?${scope.sql} ORDER BY ppi.suggested_qty DESC, ppi.id`,
     [id, ...scope.params],
   )
   if (!items.length && scopeWarehouseIds !== null) throw new AppError('无权查看该采购计划', 403)
+  const itemIds = items.map(i => Number(i.id))
+  const demandLinksByItem = new Map()
+  if (canSale && itemIds.length) {
+    const { saleDocumentScopeFilter } = require('../../utils/saleDocumentScope')
+    const soScope = saleDocumentScopeFilter(scopeWarehouseIds, 'so.id')
+    const [linkRows] = await pool.query(
+      `SELECT l.plan_item_id, l.sale_order_id, SUM(l.demand_qty) AS demand_qty, so.order_no, so.customer_name, so.status
+         FROM procurement_demand_links l
+         JOIN sale_orders so ON so.id = l.sale_order_id AND so.deleted_at IS NULL
+        WHERE l.plan_item_id IN (?)${soScope.sql}
+        GROUP BY l.plan_item_id, l.sale_order_id, so.order_no, so.customer_name, so.status
+        ORDER BY l.sale_order_id DESC`,
+      [itemIds, ...soScope.params],
+    )
+    for (const lr of linkRows) {
+      const key = Number(lr.plan_item_id)
+      if (!demandLinksByItem.has(key)) demandLinksByItem.set(key, [])
+      demandLinksByItem.get(key).push({
+        saleOrderId: Number(lr.sale_order_id),
+        orderNo: lr.order_no,
+        customerName: lr.customer_name,
+        status: Number(lr.status),
+        demandQty: Number(lr.demand_qty),
+      })
+    }
+  }
   const { list: live } = await getProcurementPlan({ window: plan.forecast_window, horizon: plan.horizon_days, defaultLeadTime: plan.default_lead_time, forecastMethod: plan.forecast_method, scopeWarehouseIds, excludePlanItemIds: items.filter(i => Number(i.status) === 1).map(i => Number(i.id)), includeAll: true })
   const liveMap = new Map(live.map(r => [r.id, r]))
   return { ...fmtPlan(plan), items: items.map(r => {
     const current = liveMap.get(`${r.product_id}-${r.warehouse_id}`)
     const packMultiple = Number(r.policy_pack) * Number(r.policy_rate), minimumOrderQty = Number(r.policy_minimum) * Number(r.policy_rate)
     const suggestedQty = roundPurchase(current?.netRequirement || 0, packMultiple, minimumOrderQty)
-    return { ...fmtItem(r), currentSupply: current ? { ...current, supplierId: r.supplier_id, supplierName: r.supplier_name, entryUnit: r.policy_entry_unit || r.unit, conversionRate: Number(r.policy_rate), packMultiple, minimumOrderQty, suggestedQty, excessQty: Math.round((suggestedQty - current.netRequirement) * 100) / 100 } : null }
+    return { ...fmtItem(r), demandSales: demandLinksByItem.get(Number(r.id)) || [], currentSupply: current ? { ...current, supplierId: r.supplier_id, supplierName: r.supplier_name, entryUnit: r.policy_entry_unit || r.unit, conversionRate: Number(r.policy_rate), packMultiple, minimumOrderQty, suggestedQty, excessQty: Math.round((suggestedQty - current.netRequirement) * 100) / 100 } : null }
   }) }
 }
 
@@ -152,7 +214,7 @@ async function updatePlanItem(planId, itemId, { adjustedQty, supplierId, ignore 
   try {
     await conn.beginTransaction()
     await lockPlanning(conn)
-    const plan = await lockStatusRow(conn, { table: 'procurement_plans', id: planId, columns: 'id, status, forecast_window, horizon_days, forecast_method, default_lead_time', entityName: '采购计划' })
+    const plan = await lockStatusRow(conn, { table: 'procurement_plans', id: planId, columns: 'id, code, status, forecast_window, horizon_days, forecast_method, default_lead_time', entityName: '采购计划' })
     assertStatusAction('procurementPlan', 'edit', plan.status)
     const [[item]] = await conn.query('SELECT * FROM procurement_plan_items WHERE id = ? AND plan_id = ? FOR UPDATE', [itemId, planId])
     if (!item) throw new AppError('计划明细不存在', 404)
@@ -169,12 +231,22 @@ async function updatePlanItem(planId, itemId, { adjustedQty, supplierId, ignore 
       sets.push('adjusted_qty = ?'); params.push(q)
     }
     if (supplierId !== undefined) {
-      if (supplierId === null) { sets.push('supplier_id = NULL, supplier_name = NULL') }
-      else {
-        const [[sup]] = await conn.query('SELECT id, name, is_active FROM supply_suppliers WHERE id = ? AND deleted_at IS NULL', [Number(supplierId)])
+      const defaultLead = Math.max(0, Number(plan.default_lead_time || 7))
+      const addDaysYmd = (days) => {
+        const d = new Date(`${beijingTodayYmd()}T00:00:00+08:00`)
+        d.setDate(d.getDate() + days)
+        return beijingTodayYmd(d)
+      }
+      if (supplierId === null) {
+        sets.push('supplier_id = NULL, supplier_name = NULL, lead_time_days = ?, expected_arrival = ?')
+        params.push(defaultLead, addDaysYmd(defaultLead))
+      } else {
+        const [[sup]] = await conn.query('SELECT id, name, is_active, lead_time_days FROM supply_suppliers WHERE id = ? AND deleted_at IS NULL', [Number(supplierId)])
         if (!sup) throw new AppError('供应商不存在', 404)
         if (!sup.is_active) throw new AppError('该供应商已停用', 400)
-        sets.push('supplier_id = ?, supplier_name = ?'); params.push(sup.id, sup.name)
+        const nextLead = Number(sup.lead_time_days) > 0 ? Number(sup.lead_time_days) : defaultLead
+        sets.push('supplier_id = ?, supplier_name = ?, lead_time_days = ?, expected_arrival = ?')
+        params.push(sup.id, sup.name, nextLead, addDaysYmd(nextLead))
       }
     }
     if (ignore != null) { sets.push('status = ?'); params.push(ignore ? ITEM_STATUS.IGNORED : ITEM_STATUS.PENDING) }
@@ -230,7 +302,7 @@ async function convert(planId, { itemIds, target = 'purchase', operator, request
       return result
     }
 
-    const plan = await lockStatusRow(conn, { table: 'procurement_plans', id: planId, columns: 'id, status, forecast_window, horizon_days, forecast_method, default_lead_time', entityName: '采购计划' })
+    const plan = await lockStatusRow(conn, { table: 'procurement_plans', id: planId, columns: 'id, code, status, forecast_window, horizon_days, forecast_method, default_lead_time', entityName: '采购计划' })
     assertStatusAction('procurementPlan', 'convert', plan.status)
 
     const [items] = await conn.query(
@@ -259,19 +331,96 @@ async function convert(planId, { itemIds, target = 'purchase', operator, request
     for (const [key, groupItems] of groups) {
       const [supplierId, warehouseId] = key.split(':').map(Number)
       const first = groupItems[0]
-      // 复用采购创建链路：产出草稿(status=1)，单价留 0 由采购员确认时补。requestKey 加组后缀防组间撞幂等键。
+      const groupProductIds = [...new Set(groupItems.map(it => Number(it.product_id)))]
+      // 预填参考价（优先同供应商最近有效采购单基本单价，次选商品成本价）与供应商默认采购单位，
+      // 避免转出 0 元草稿误提交绕过审批，同时保留供应商包装单位体验。
+      const [historyRows] = await conn.query(
+        `SELECT poi.product_id, poi.unit_price
+           FROM (
+             SELECT poi2.product_id, poi2.unit_price,
+                    ROW_NUMBER() OVER (PARTITION BY poi2.product_id ORDER BY po2.created_at DESC, po2.id DESC, poi2.id DESC) AS rn
+               FROM purchase_order_items poi2
+               JOIN purchase_orders po2 ON po2.id = poi2.order_id
+              WHERE po2.deleted_at IS NULL AND po2.supplier_id = ? AND po2.status NOT IN (1, 4)
+                AND poi2.product_id IN (?) AND poi2.unit_price > 0
+           ) poi
+          WHERE poi.rn = 1`,
+        [supplierId, groupProductIds],
+      )
+      const [productRows] = await conn.query(
+        'SELECT id, cost_price, allow_decimal_qty FROM product_items WHERE id IN (?)',
+        [groupProductIds],
+      )
+      const [policyRows] = await conn.query(
+        `SELECT pol.product_id, pol.entry_unit, pu.conversion_rate
+           FROM supplier_product_purchase_policies pol
+           LEFT JOIN product_units pu ON pu.product_id = pol.product_id AND pu.unit_name = pol.entry_unit
+          WHERE pol.supplier_id = ? AND pol.product_id IN (?)`,
+        [supplierId, groupProductIds],
+      )
+      const histPriceMap = new Map(historyRows.map(r => [Number(r.product_id), Number(r.unit_price)]))
+      const prodMap = new Map(productRows.map(r => [Number(r.id), r]))
+      const policyMap = new Map(policyRows.map(r => [Number(r.product_id), r]))
+
+      // 同组预计到货日取最晚非空交期，避免只看首行
+      const arrivals = groupItems
+        .map(it => (it.expected_arrival instanceof Date ? beijingTodayYmd(it.expected_arrival) : it.expected_arrival))
+        .filter(Boolean)
+        .sort()
+      const expectedDate = arrivals.length ? arrivals[arrivals.length - 1] : null
+
+      const poItems = groupItems.map((it) => {
+        const pid = Number(it.product_id)
+        const prod = prodMap.get(pid)
+        const basePrice = histPriceMap.get(pid) ?? (Number(prod?.cost_price) > 0 ? Number(prod.cost_price) : 0)
+        const pol = policyMap.get(pid)
+        const baseQty = Number(it.adjusted_qty)
+        let entryUnit = it.unit
+        let qty = baseQty
+        let unitPrice = basePrice
+        if (pol?.entry_unit && pol.entry_unit !== it.unit && Number(pol.conversion_rate) > 0) {
+          const rate = Number(pol.conversion_rate)
+          const rawEntryQty = baseQty / rate
+          const roundedEntryQty = Math.round(rawEntryQty * 100) / 100
+          const allowDecimal = prod?.allow_decimal_qty == null ? false : Number(prod.allow_decimal_qty) === 1
+          const validScale = allowDecimal ? true : Number.isInteger(roundedEntryQty)
+          if (roundedEntryQty > 0 && validScale && Math.abs(roundedEntryQty * rate - baseQty) < 1e-6) {
+            entryUnit = pol.entry_unit
+            qty = roundedEntryQty
+            unitPrice = Math.round(basePrice * rate * 10000) / 10000
+          }
+        }
+        return {
+          productId: pid,
+          productCode: it.product_code,
+          productName: it.product_name,
+          unit: it.unit,
+          entryUnit,
+          articleNumber: it.article_number || null,
+          spec: it.spec || null,
+          color: it.color || null,
+          quantity: qty,
+          unitPrice,
+        }
+      })
+
       const po = await purchaseService.createWithinTransaction(conn, {
         supplierId, supplierName: first.supplier_name,
-        warehouseId, warehouseName: first.warehouse_name, expectedDate: first.expected_arrival,
-        remark: `由采购计划 ${plan.id} 转入`,
-        items: groupItems.map(it => ({
-          productId: Number(it.product_id), productCode: it.product_code, productName: it.product_name,
-          unit: it.unit, quantity: Number(it.adjusted_qty), unitPrice: 0,
-        })),
+        warehouseId, warehouseName: first.warehouse_name, expectedDate,
+        sourcePlanId: Number(plan.id),
+        remark: `由采购计划 ${plan.code || plan.id} 转入`,
+        items: poItems,
         operator, scopeWarehouseIds,
       })
       for (const it of groupItems) {
         await conn.query('UPDATE procurement_plan_items SET status = ?, purchase_order_id = ? WHERE id = ?', [ITEM_STATUS.CONVERTED, po.id, it.id])
+      }
+      const groupItemIds = groupItems.map(it => Number(it.id))
+      if (groupItemIds.length) {
+        await conn.query(
+          'UPDATE procurement_demand_links SET purchase_order_id = ? WHERE plan_item_id IN (?)',
+          [po.id, groupItemIds],
+        )
       }
       createdOrders.push({ purchaseOrderId: po.id, orderNo: po.orderNo, supplierId, warehouseId, itemCount: groupItems.length })
     }
@@ -287,6 +436,10 @@ async function convert(planId, { itemIds, target = 'purchase', operator, request
     const result = { planId, planStatus: nextStatus, createdOrders, ...(requestState.enabled ? { requestFingerprint: require('./procurement.convert-receipt').convertFingerprint(planId, ids, target) } : {}) }
     await completeOperationRequest(conn, requestState, { data: result, message: `已生成 ${createdOrders.length} 张采购单草稿`, resourceType: 'procurement_plan', resourceId: planId })
     await conn.commit()
+    try {
+      const { notifyFulfillment } = require('../fulfillment/fulfillment.refresh')
+      for (const ord of createdOrders) notifyFulfillment('purchase', ord.purchaseOrderId)
+    } catch { /* 履约刷新不阻断已提交的计划转单 */ }
     return result
   } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
 }
@@ -297,7 +450,7 @@ async function cancel(planId, scopeWarehouseIds = null) {
   try {
     await conn.beginTransaction()
     await lockPlanning(conn)
-    const plan = await lockStatusRow(conn, { table: 'procurement_plans', id: planId, columns: 'id, status, forecast_window, horizon_days, forecast_method, default_lead_time', entityName: '采购计划' })
+    const plan = await lockStatusRow(conn, { table: 'procurement_plans', id: planId, columns: 'id, code, status, forecast_window, horizon_days, forecast_method, default_lead_time', entityName: '采购计划' })
     // 作废仅需计划头级校验；明细跨仓，limited 用户能否作废由是否看得到该计划兜底（此处放行 scope=null 情形）
     if (scopeWarehouseIds) {
       const [warehouses] = await conn.query('SELECT DISTINCT warehouse_id FROM procurement_plan_items WHERE plan_id=?', [planId])

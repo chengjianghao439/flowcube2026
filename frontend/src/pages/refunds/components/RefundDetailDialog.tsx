@@ -2,6 +2,7 @@ import { money } from '@/lib/format'
 import { OrderDetailSections } from '@/components/shared/OrderDetailSections'
 import { useEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
+import { useWorkspaceStore } from '@/store/workspaceStore'
 import { toast } from '@/lib/toast'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
@@ -13,10 +14,8 @@ import { useRefundDetail, useSubmitRefund, useExecuteRefund, useCancelRefund, in
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { formatDisplayDate, formatDisplayDateTime } from '@/lib/dateTime'
-import { BackfillRequestDialog } from '@/components/shared/payments/BackfillRequestDialog'
 import { UncertainSubmitNotice } from '@/components/shared/payments/UncertainSubmitNotice'
 import { useIdempotentSubmit } from '@/components/shared/payments/useIdempotentSubmit'
-import { isBackfillApplication, useBackfillPrompt } from '@/components/shared/payments/backfillFlow'
 
 interface Props { open: boolean; onClose: () => void; id: number | null }
 
@@ -26,6 +25,7 @@ const STATUS_TONE: Record<number, StatusTone> = {
 
 
 export default function RefundDetailDialog({ open, onClose, id }: Props) {
+  const addTab = useWorkspaceStore(s => s.addTab)
   const { data: refund, isLoading, isFetching, isError, isPaused, error, refetch, dataUpdatedAt } = useRefundDetail(id || 0)
   const sectionActive = useSectionActive()
   const readReady = open && sectionActive && refund?.id === id && !isFetching && !isError && !isPaused
@@ -57,8 +57,6 @@ export default function RefundDetailDialog({ open, onClose, id }: Props) {
   const lockRef = useRef(false)
   const lock = () => { lockRef.current = true; setActionLocked(true) }
   const unlock = () => { lockRef.current = false; setActionLocked(false) }
-  const { prompt, ask, close: closePrompt } = useBackfillPrompt()
-  // 请求键轮换时机交给守卫：成功与明确被拒才换键，超时/断网与期间已结账保留
   const guard = useIdempotentSubmit({ action: 'refund.execute', prefix: 'refund-execute' })
 
   // 本次提交指向哪一张退款单（切单会换 id）。用来：① 把退款单 id 绑进「查询上次结果」的 action，
@@ -85,44 +83,23 @@ export default function RefundDetailDialog({ open, onClose, id }: Props) {
     }
   }
 
-  /**
-   * 执行退款（专用，不走 run）：退款日期落在已结账期间时不能直接执行——钱动了会计账上没有——
-   * 需要把这次请求提交成跨期补录申请。确认后 `useExecuteRefund` 会复用**同一个请求键**重发，
-   * 既不会重复退钱，也不会多出一张申请单。
-   */
-  async function runExecute(backfillReason?: string) {
+  async function runExecute() {
     if (lockRef.current || !refund || !isCurrentRead()) return
     try {
       lock()
-      // 绑本次退款单 id 到查询 action；label 补退款单号（同额同客户的两张单此前无法区分）
       submittedTargetIdRef.current = refund.id
       submittedRefundNoRef.current = refund.refundNo ?? null
       guard.remember(
         `退款 ${money(refund.amount)} · ${formatDisplayDate(refund.refundDate)} · ${refund.customerName} · ${refund.refundNo}`,
         `refund.execute.${refund.id}`,
       )
-      const res = await execute.mutateAsync({ id: refund.id, requestKey: guard.keyRef.current, backfillReason })
+      await execute.mutateAsync({ id: refund.id, requestKey: guard.keyRef.current })
       guard.settle()
-      // 申请单不是「退款已完成」：业务一行未写、钱还没出账，只有审批通过后才会记账。
-      // 单号与查看进度的地方必须一起说清楚，否则「已提交」会被当成钱已经退了。
-      toast.success(isBackfillApplication(res)
-        ? `已提交补录申请 ${res.applicationNo}，审批通过后才会记账；进度见「财务 › 跨期补录审批」`
-        : '退款已完成')
-      closePrompt()
+      toast.success('退款已完成')
       setPendingConfirm(null)
       onClose()
     } catch (e) {
       const kind = guard.classify(e)
-      if (kind === 'period-closed') {
-        ask((e as Error).message, (
-          <>
-            退款 {money(refund.amount)} · {formatDisplayDate(refund.refundDate)}
-            <br />客户：{refund.customerName} · 原销售单 <span className="text-doc-code">{refund.saleOrderNo}</span>
-          </>
-        ), runExecute)
-        return
-      }
-      // 未确认：提示条已说清「可能已成功、先查回执」，不再弹「执行失败」把人推向重复执行
       if (kind === 'uncertain') return
       toast.error(e instanceof Error ? e.message : '执行退款失败')
     } finally {
@@ -139,7 +116,7 @@ export default function RefundDetailDialog({ open, onClose, id }: Props) {
 
   return (
     <>
-    <Dialog open={open && sectionActive} onOpenChange={(next) => { if (!next && !actionLocked) { onClose(); closePrompt() } }}>
+    <Dialog open={open && sectionActive} onOpenChange={(next) => { if (!next && !actionLocked) onClose() }}>
       <DialogContent className="fc-form-dialog max-w-4xl">
         <DialogHeader>
           <DialogTitle className="flex flex-wrap items-center gap-3">
@@ -174,9 +151,27 @@ export default function RefundDetailDialog({ open, onClose, id }: Props) {
           {refund && (
             <div className="grid grid-cols-1 gap-x-8 gap-y-5 rounded-lg border border-border bg-muted/20 p-5 text-sm sm:grid-cols-2 [&>div]:break-words [&>div]:leading-6">
               <div><span className="text-muted-foreground">退款单号：</span><span className="text-doc-code-strong">{refund.refundNo}</span></div>
-              <div><span className="text-muted-foreground">销售单：</span><span className="text-doc-code">{refund.saleOrderNo}</span></div>
+              <div>
+                <span className="text-muted-foreground">销售单：</span>
+                {can(PERMISSIONS.SALE_ORDER_VIEW) && refund.saleOrderId ? (
+                  <Button
+                    size="sm"
+                    variant="link"
+                    className="h-auto p-0 text-doc-code"
+                    onClick={() => {
+                      const path = `/sale/${refund.saleOrderId}`
+                      addTab({ key: path, path, title: refund.saleOrderNo })
+                      onClose()
+                      window.location.hash = `#${path}`
+                    }}
+                  >
+                    {refund.saleOrderNo}
+                  </Button>
+                ) : <span className="text-doc-code">{refund.saleOrderNo}</span>}
+              </div>
               <div><span className="text-muted-foreground">客户：</span>{refund.customerName}</div>
               <div><span className="text-muted-foreground">退款金额：</span><span className="tabular-nums text-xl font-semibold">{money(refund.amount)}</span></div>
+              <div><span className="text-muted-foreground">退款账户：</span>{refund.accountName || (refund.accountId ? `账户 #${refund.accountId}` : '未指定')}</div>
               <div><span className="text-muted-foreground">退款日期：</span><span className="tabular-nums">{formatDisplayDate(refund.refundDate)}</span></div>
               <div><span className="text-muted-foreground">经办人：</span>{refund.operatorName || '—'}</div>
               {refund.confirmedByName && <div><span className="text-muted-foreground">确认人：</span>{refund.confirmedByName}</div>}
@@ -237,14 +232,6 @@ export default function RefundDetailDialog({ open, onClose, id }: Props) {
         </DialogFooter>
       </DialogContent>
     </Dialog>
-    <BackfillRequestDialog
-      open={!!prompt && open && sectionActive}
-      onClose={closePrompt}
-      message={prompt?.message ?? ''}
-      summary={prompt?.summary}
-      pending={execute.isPending}
-      onConfirm={reason => prompt?.onConfirm(reason)}
-    />
     </>
   )
 }

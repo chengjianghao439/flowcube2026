@@ -484,10 +484,21 @@ async function dispose(id, operator, scopeWarehouseIds = null, requestKey = null
       await lockStockDimension(conn, productId, Number(row.warehouse_id))
     }
 
+    // 读取报废执行时刻的纯不含税单位成本快照（永不回落 sale_price，专供会计 1901/1405 报废凭证使用）
+    const [costRows] = lockProductIds.length
+      ? await conn.query(
+        `SELECT id, COALESCE(NULLIF(avg_cost, 0), NULLIF(cost_price, 0), 0) AS pure_unit_cost
+           FROM product_items WHERE id IN (?) FOR SHARE`,
+        [lockProductIds],
+      )
+      : [[]]
+    const pureCostMap = new Map(costRows.map(r => [Number(r.id), Number(r.pure_unit_cost || 0)]))
+
     let disposedValue = 0
     const ledgerRows = []
     for (const item of items) {
       const { product_id, product_name, quantity, unit, unit_value, dispose_type } = item
+      const unitCostSnapshot = pureCostMap.get(Number(product_id)) ?? 0
       const beforeAfter = await adjustContainerStock(conn, {
         productId: product_id,
         productName: product_name,
@@ -502,7 +513,7 @@ async function dispose(id, operator, scopeWarehouseIds = null, requestKey = null
       })
 
       ledgerRows.push([id, row.disposal_no, product_id, item.product_code, product_name, unit,
-        quantity, unit_value, Number(row.warehouse_id), row.warehouse_name,
+        quantity, unit_value, unitCostSnapshot, Number(row.warehouse_id), row.warehouse_name,
         `${row.disposal_no} 报废`, operator.userId, operator.realName])
 
       disposedValue += Number(quantity) * Number(unit_value)
@@ -516,7 +527,7 @@ async function dispose(id, operator, scopeWarehouseIds = null, requestKey = null
         quantity: Number(quantity),
         beforeQty: beforeAfter.before,
         afterQty: beforeAfter.after,
-        unitPrice: unit_value,
+        unitPrice: unitCostSnapshot,
         refType: 'disposal',
         refId: id,
         refNo: row.disposal_no,
@@ -531,7 +542,7 @@ async function dispose(id, operator, scopeWarehouseIds = null, requestKey = null
 
     if (ledgerRows.length) await conn.query(
       `INSERT INTO disposal_scrapped
-       (disposal_id, disposal_no, product_id, product_code, product_name, unit, quantity, unit_value,
+       (disposal_id, disposal_no, product_id, product_code, product_name, unit, quantity, unit_value, unit_cost_snapshot,
         warehouse_id, warehouse_name, remark, scrapped_by, scrapped_by_name) VALUES ?`, [ledgerRows])
     await compareAndSetStatus(conn, {
       table: 'inventory_disposal_orders', id, fromStatus: rule.from, toStatus: rule.to, entityName: '处置单',
@@ -543,6 +554,12 @@ async function dispose(id, operator, scopeWarehouseIds = null, requestKey = null
     await completeOperationRequest(conn, request, { data: result, message: '报废完成', resourceType: 'inventory_disposal', resourceId: id })
     commitStarted = true
     await conn.commit()
+    try {
+      const { notifyFulfillment } = require('../fulfillment/fulfillment.refresh')
+      for (const pid of lockProductIds) {
+        notifyFulfillment('stock', `${pid}:${Number(row.warehouse_id)}`)
+      }
+    } catch { /* 履约刷新不阻断已提交的报废回执 */ }
     return result
   } catch (e) {
     let rolledBack = false

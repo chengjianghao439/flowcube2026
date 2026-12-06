@@ -91,6 +91,8 @@ for (const kind of ['customers', 'suppliers']) {
     const service = load(`backend/src/modules/${kind}/${kind}.service.js`, {
       '../../config/db': { pool }, '../../utils/codeGenerator': { generateMasterCode: async () => 'AUTOCODE' },
       '../../utils/creditExposure': { getCustomerCreditUsed: noop },
+      '../../utils/warehouseScope': { scopeFilter: () => ({ sql: '', params: [] }) },
+      '../../utils/saleDocumentScope': { saleDocumentScopeFilter: () => ({ sql: '', params: [] }) },
     })
     for (const write of [data => service.create(data), data => service.update(1, data)]) {
       await assert.rejects(write({ name: '名'.repeat(101) }), error => error.statusCode === 400 && error.message.includes('100'))

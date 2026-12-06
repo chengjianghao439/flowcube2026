@@ -4,7 +4,7 @@ const handlingGuards = require('../disposal/disposal.handling.target-guards')
 const commercialDispatch = require('./sale.commercial-dispatch')
 const commercialStore = require('./sale.commercial-store')
 const commercialResolver = require('./sale.commercial-resolver')
-const { commitFulfillment, captureDimensions } = require('../fulfillment/fulfillment.refresh')
+const { commitFulfillment, notifyFulfillment, captureDimensions } = require('../fulfillment/fulfillment.refresh')
 const { normalizeProduct } = require('../logistics/shipping-products')
 const { snapshotItemCommitments, restoreItemCommitments } = require('../fulfillment/fulfillment.sale-items')
 const { loadSalePresentation } = require('./sale.presentation')
@@ -16,8 +16,9 @@ const { scopeFilter, assertInScope } = require('../../utils/warehouseScope')
 const { normalizePagination } = require('../../utils/pagination')
 const AppError = require('../../utils/AppError')
 const { reserve, releaseByRef, partialReleaseByProduct } = require('../../engine/reservationEngine')
-const { getStockProjection } = require('../../engine/containerEngine')
-const { lockExpectedPurchaseOrders } = require('../../utils/expectedStock')
+const { getStockProjection, lockStockDimensions } = require('../../engine/containerEngine')
+const { assertOutboundPhysicalAvailable } = require('../../engine/inventoryEngine')
+const { lockExpectedPurchaseOrders, rebindExpectedBindingWithinTx } = require('../../utils/expectedStock')
 const { getAvailabilityByProducts } = require('../inventory/inventory.service')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { round2 } = require('../../utils/unitConversion')  // 金额仍保留原精度
@@ -404,8 +405,8 @@ async function findAll({ page=1, pageSize=20, keyword='', status=null, productId
     where += ' AND NOT EXISTS (SELECT 1 FROM sale_order_items soi_scope WHERE soi_scope.order_id=so.id AND soi_scope.warehouse_id NOT IN (?))'
     params.push(scopeWarehouseIds)
   }
-  const pendingTask = 'EXISTS (SELECT 1 FROM warehouse_tasks focus_task WHERE focus_task.sale_order_id=so.id AND focus_task.deleted_at IS NULL AND (focus_task.cancel_requested_at IS NOT NULL OR focus_task.adjustment_requested_at IS NOT NULL))'
-  const pendingCredit = 'EXISTS (SELECT 1 FROM sale_credit_overrides focus_credit WHERE focus_credit.sale_order_id=so.id AND focus_credit.deleted_at IS NULL AND focus_credit.status=2)'
+  const pendingTask = 'EXISTS (SELECT 1 FROM warehouse_tasks focus_task WHERE focus_task.sale_order_id=so.id AND focus_task.deleted_at IS NULL AND focus_task.status<>8 AND (focus_task.cancel_requested_at IS NOT NULL OR focus_task.adjustment_requested_at IS NOT NULL))'
+  const pendingCredit = 'EXISTS (SELECT 1 FROM sale_credit_overrides focus_credit LEFT JOIN sale_credit_approval_proofs focus_proof ON focus_proof.override_id=focus_credit.id AND focus_proof.sale_order_id=focus_credit.sale_order_id WHERE focus_credit.sale_order_id=so.id AND focus_credit.deleted_at IS NULL AND focus_credit.status=2 AND (focus_proof.expires_at IS NULL OR focus_proof.expires_at > NOW()) AND NOT EXISTS (SELECT 1 FROM sale_credit_overrides focus_newer WHERE focus_newer.sale_order_id=focus_credit.sale_order_id AND focus_newer.id>focus_credit.id))'
   if (focus === 'pending') where += ` AND (so.status IN (1,2,3,6) OR ${pendingTask})`
   const orderSql = focus === 'pending'
     ? `CASE WHEN ${pendingTask} THEN 0 WHEN ${pendingCredit} THEN 1 ELSE 2 END, so.created_at ASC,so.id ASC`
@@ -451,7 +452,7 @@ async function findAll({ page=1, pageSize=20, keyword='', status=null, productId
   return { list:rows.map(r => ({ ...fmt(r), ...presentation.get(Number(r.id)) })), statusCounts, pagination:{page, pageSize: ps, total} }
 }
 
-async function findById(id, scopeWarehouseIds = null) {
+async function findById(id, scopeWarehouseIds = null, closurePermissions = null) {
   const [rows] = await pool.query(
     `SELECT so.*, c.name AS carrier_name, ${warehouseTaskProjection}, ${itemAggProjection}, ${paymentProjection}
      FROM sale_orders so
@@ -589,6 +590,88 @@ async function findById(id, scopeWarehouseIds = null) {
   )
   order.timeline = mapTimeline(events, order, scopeWarehouseIds)
   order.releaseBatches = await releaseBatches(pool, id, events, scopeWarehouseIds)
+  const canViewPayments = closurePermissions ? closurePermissions.canViewPayments !== false : true
+  const canViewReturns = closurePermissions ? closurePermissions.canViewReturns !== false : true
+  const canViewInvoices = closurePermissions ? closurePermissions.canViewInvoices !== false : true
+  const canViewRefunds = closurePermissions ? closurePermissions.canViewRefunds !== false : true
+  if (canViewPayments) {
+    const [[arRow]] = await pool.query(
+      `SELECT id, total_amount, paid_amount, balance, status, settlement_type,
+              DATE_FORMAT(due_date, '%Y-%m-%d') AS due_date
+         FROM payment_records
+        WHERE type = 2 AND order_id = ? LIMIT 1`,
+      [id],
+    )
+    order.receivableSummary = arRow ? {
+      id: Number(arRow.id),
+      totalAmount: Number(arRow.total_amount),
+      paidAmount: Number(arRow.paid_amount),
+      balance: Number(arRow.balance),
+      status: Number(arRow.status),
+      settlementType: Number(arRow.settlement_type),
+      dueDate: arRow.due_date || null,
+    } : null
+  } else {
+    order.receivableSummary = null
+  }
+  if (canViewReturns) {
+    const srScope = scopeFilter(scopeWarehouseIds, 'warehouse_id')
+    const [returnRows] = await pool.query(
+      `SELECT id, return_no, status, total_amount, created_at
+         FROM sale_returns
+        WHERE sale_order_id = ? AND deleted_at IS NULL${srScope.sql}
+        ORDER BY id DESC`,
+      [id, ...srScope.params],
+    )
+    order.saleReturns = returnRows.map(r => ({
+      id: Number(r.id),
+      returnNo: r.return_no,
+      status: Number(r.status),
+      totalAmount: Number(r.total_amount),
+      createdAt: r.created_at,
+    }))
+  } else {
+    order.saleReturns = []
+  }
+  if (canViewInvoices) {
+    const [invoiceRows] = await pool.query(
+      `SELECT id, invoice_no, status, amount_with_tax,
+              DATE_FORMAT(invoice_date, '%Y-%m-%d') AS invoice_date
+         FROM fin_invoices
+        WHERE invoice_type = 2 AND deleted_at IS NULL
+          AND (source_type IS NULL OR source_type = 'sale_order')
+          AND (source_id = ? OR (source_id IS NULL AND source_no = ?))
+        ORDER BY id DESC`,
+      [id, order.orderNo],
+    )
+    order.invoices = invoiceRows.map(r => ({
+      id: Number(r.id),
+      invoiceNo: r.invoice_no,
+      status: Number(r.status),
+      amountWithTax: Number(r.amount_with_tax),
+      invoiceDate: r.invoice_date || null,
+    }))
+  } else {
+    order.invoices = []
+  }
+  if (canViewRefunds) {
+    const [refundRows] = await pool.query(
+      `SELECT id, refund_no, status, amount, created_at
+         FROM refund_orders
+        WHERE sale_order_id = ? AND deleted_at IS NULL
+        ORDER BY id DESC`,
+      [id],
+    )
+    order.refundOrders = refundRows.map(r => ({
+      id: Number(r.id),
+      refundNo: r.refund_no,
+      status: Number(r.status),
+      amount: Number(r.amount),
+      createdAt: r.created_at,
+    }))
+  } else {
+    order.refundOrders = []
+  }
   return order
 }
 
@@ -748,6 +831,105 @@ async function update(id, { customerId, warehouseId, remark,
 // warehouse-tasks.adjust.js 分层处理（增量直接生效补拣；减量视命中深度决定是否需要
 // PDA 物理确认）。sale_order_items 本身仍是整表删除重建（同 update() 的模式），
 // 因为这是唯一用户可见的"行"，WMS 侧只认按商品聚合后的净数量，详见方案说明。
+async function assertCreditForAdjustedOrder(conn, { orderRow, newTotal }) {
+  const id = Number(orderRow.id)
+  const oldNet = getNetOrderAmount(orderRow.total_amount, orderRow.discount_amount)
+  const newNet = getNetOrderAmount(newTotal, orderRow.discount_amount)
+  if (!(newNet > oldNet + 1e-6)) return
+  const [[cust]] = await conn.query(
+    'SELECT id, credit_limit FROM sale_customers WHERE id = ? FOR UPDATE',
+    [orderRow.customer_id],
+  )
+  if (!cust || cust.credit_limit == null) return
+  const used = await getCustomerCreditUsed(conn, orderRow.customer_id, { excludeSaleOrderId: id })
+  const limit = Number(cust.credit_limit)
+  if (used + newNet <= limit) return
+  const overBy = Math.round((used + newNet - limit) * 100) / 100
+  // 授信放行证明严格锚定已落库订单快照(basis_hash)，改单尚未落库的新金额无法复用旧放行证明，
+  // 直接给出可操作的拦截提示，避免引导去申请对旧金额恒报错的死循环。
+  throw new AppError(
+    `改单增额后超出客户授信额度（超出 ¥${overBy.toFixed(2)}），请先调高客户授信额度、回款释放额度，或释放占库回到草稿态后修改并申请超额放行`,
+    409,
+    'CREDIT_LIMIT_EXCEEDED',
+    { creditLimit: limit, used, thisOrder: newNet, overBy },
+  )
+}
+
+async function syncExpectedBindingsAfterRebuild(conn, orderId) {
+  const [preview] = await conn.query(
+    'SELECT product_id, warehouse_id FROM sale_order_expected_bindings WHERE sale_order_id = ? AND released_at IS NULL',
+    [orderId],
+  )
+  if (!preview.length) return
+  // 严格遵循全局锁序：先按 (product_id, warehouse_id) 升序锁 inventory_stock 维度，再按 id 锁在途绑定
+  await lockStockDimensions(conn, preview)
+  const [bindings] = await conn.query(
+    'SELECT id, product_id, warehouse_id, qty FROM sale_order_expected_bindings WHERE sale_order_id = ? AND released_at IS NULL ORDER BY id FOR UPDATE',
+    [orderId],
+  )
+  if (!bindings.length) return
+  const [newItems] = await conn.query(
+    'SELECT id, product_id, warehouse_id FROM sale_order_items WHERE order_id = ? ORDER BY id',
+    [orderId],
+  )
+  const [activeReservations] = await conn.query(
+    `SELECT product_id, warehouse_id, COALESCE(SUM(qty), 0) AS qty
+       FROM stock_reservations
+      WHERE ref_type='sale_order' AND ref_id=? AND status=1
+      GROUP BY product_id, warehouse_id`,
+    [orderId],
+  )
+  const itemByKey = new Map(newItems.map(r => [`${Number(r.product_id)}:${Number(r.warehouse_id)}`, Number(r.id)]))
+  const remainingResByKey = new Map(activeReservations.map(r => [`${Number(r.product_id)}:${Number(r.warehouse_id)}`, round2(Number(r.qty))]))
+  for (const b of bindings) {
+    const key = `${Number(b.product_id)}:${Number(b.warehouse_id)}`
+    const newItemId = itemByKey.get(key)
+    if (newItemId) {
+      await conn.query('UPDATE sale_order_expected_bindings SET sale_order_item_id = ? WHERE id = ?', [newItemId, b.id])
+    } else {
+      // 仅对不再受活跃预占保护（非待归还）的在途绑定释放；待 PDA 物理归还的维度保留绑定直至归还确认释放
+      const remRes = remainingResByKey.get(key) || 0
+      if (remRes <= 1e-6) {
+        await conn.query(
+          'UPDATE sale_order_expected_bindings SET released_at = NOW() WHERE id = ? AND released_at IS NULL',
+          [b.id],
+        )
+      } else {
+        const keep = round2(Math.min(Number(b.qty), remRes))
+        remainingResByKey.set(key, round2(remRes - keep))
+        if (keep < Number(b.qty) - 1e-6) {
+          await conn.query('UPDATE sale_order_expected_bindings SET qty = ? WHERE id = ?', [keep, b.id])
+        }
+      }
+    }
+  }
+}
+
+async function cancelPendingCreditOverrides(conn, saleOrderId) {
+  const [pendingOverrides] = await conn.query(
+    'SELECT id FROM sale_credit_overrides WHERE sale_order_id = ? AND status IN (1, 2) AND deleted_at IS NULL ORDER BY id FOR UPDATE',
+    [saleOrderId],
+  )
+  if (!pendingOverrides.length) return
+  const overrideIds = pendingOverrides.map(r => Number(r.id))
+  await conn.query('UPDATE sale_credit_overrides SET status = 5 WHERE id IN (?)', [overrideIds])
+  const [instances] = await conn.query(
+    "SELECT id FROM approval_instances WHERE biz_type = 'sale_credit_override' AND biz_id IN (?) AND status = 1 ORDER BY id FOR UPDATE",
+    [overrideIds],
+  )
+  if (instances.length) {
+    const instanceIds = instances.map(r => Number(r.id))
+    await conn.query(
+      "UPDATE approval_instance_tasks SET status = 3, action_at = NOW(), comment = '关联销售单取消/结案自动撤销' WHERE instance_id IN (?) AND status = 1",
+      [instanceIds],
+    )
+    await conn.query(
+      'UPDATE approval_instances SET status = 4, finished_at = NOW() WHERE id IN (?) AND status = 1',
+      [instanceIds],
+    )
+  }
+}
+
 async function requestAdjustment(id, input) {
   let { items }=input
   const {operator,requestKey,scopeWarehouseIds=null,commercialModel,commercialGroups,expectedRevision,expectedEditFingerprint,changeReason}=input
@@ -757,7 +939,7 @@ async function requestAdjustment(id, input) {
     await conn.beginTransaction()
     const orderRow = await lockStatusRow(conn, {
       table: 'sale_orders', id,
-      columns: 'id, order_no, status, task_id, task_no, warehouse_id, warehouse_name, customer_id, discount_amount, commercial_model, commercial_revision, disposal_handling_link_id, carrier_id, carrier, freight_type, shipping_product, receiver_name, receiver_phone, receiver_address, remark',
+      columns: 'id, order_no, status, task_id, task_no, warehouse_id, warehouse_name, customer_id, total_amount, discount_amount, commercial_model, commercial_revision, disposal_handling_link_id, carrier_id, carrier, freight_type, shipping_product, receiver_name, receiver_phone, receiver_address, remark',
       entityName: '销售单',
     })
     assertInScope(scopeWarehouseIds, orderRow.warehouse_id, '销售单')
@@ -780,12 +962,23 @@ async function requestAdjustment(id, input) {
     await assertEditBaseline(conn,orderRow,{commercialModel,expectedRevision,expectedEditFingerprint})
     handlingGuards.assertEditable(handlingLink)
     commercialStore.assertRevision(orderRow,{expectedRevision})
-    if(commercialModel==='kit-v1'){
-      const fixed={customerId:'customer_id',warehouseId:'warehouse_id',carrierId:'carrier_id',carrier:'carrier',freightType:'freight_type',shippingProduct:'shipping_product',receiverName:'receiver_name',receiverPhone:'receiver_phone',receiverAddress:'receiver_address',discountAmount:'discount_amount',remark:'remark'}
-      for(const [field,column] of Object.entries(fixed))if(input[field]!==undefined&&String(input[field]??'')!==String(orderRow[column]??'')){
-        if(['customerId','warehouseId','carrierId','freightType','discountAmount'].includes(field)&&Number(input[field]??0)===Number(orderRow[column]??0))continue
-        throw new AppError('改单仅能调整成交明细，客户、仓库和收货等订单信息须保持原值',400,'SALE_ADJUSTMENT_HEADER_READ_ONLY')
-      }
+    const carrierIdUnchanged = input.carrierId !== undefined && Number(input.carrierId ?? 0) === Number(orderRow.carrier_id ?? 0)
+    const fixed = {
+      customerId: 'customer_id',
+      warehouseId: 'warehouse_id',
+      carrierId: 'carrier_id',
+      ...(carrierIdUnchanged ? {} : { carrier: 'carrier' }),
+      freightType: 'freight_type',
+      shippingProduct: 'shipping_product',
+      receiverName: 'receiver_name',
+      receiverPhone: 'receiver_phone',
+      receiverAddress: 'receiver_address',
+      discountAmount: 'discount_amount',
+      ...(commercialModel === 'kit-v1' ? { remark: 'remark' } : {}),
+    }
+    for (const [field, column] of Object.entries(fixed)) if (input[field] !== undefined && String(input[field] ?? '') !== String(orderRow[column] ?? '')) {
+      if (['customerId', 'warehouseId', 'carrierId', 'freightType', 'discountAmount'].includes(field) && Number(input[field] ?? 0) === Number(orderRow[column] ?? 0)) continue
+      throw new AppError('改单仅能调整成交明细，客户、仓库和收货等订单信息须保持原值', 400, 'SALE_ADJUSTMENT_HEADER_READ_ONLY')
     }
     const before = await captureSaleSnapshot(conn, id, orderRow)
     const commercial = commercialModel === 'kit-v1' ? await commercialResolver.resolve(conn,{customerId:orderRow.customer_id,warehouseId:orderRow.warehouse_id,commercialGroups,scopeWarehouseIds},await commercialStore.loadGroups(conn,id,{lock:true})) : null
@@ -877,6 +1070,7 @@ async function requestAdjustment(id, input) {
 
     const total = commercial ? commercial.total : cashNumber(sumCashCents(folded.map(i=>i.amount)))
     assertDiscountWithinTotal(orderRow.discount_amount, total)
+    await assertCreditForAdjustedOrder(conn, { orderRow, newTotal: total, operator })
     await conn.query('UPDATE sale_orders SET total_amount=? WHERE id=?', [total, id])
     const deliverySnapshot = await snapshotItemCommitments(conn, id)
     if (commercial) await commercialStore.save(conn,id,Number(orderRow.commercial_revision)+1,commercial)
@@ -916,6 +1110,7 @@ async function requestAdjustment(id, input) {
       await commercialDispatch.replaceUnconfirmed(conn,id,Number(orderRow.task_id))
     }
     await restoreItemCommitments(conn, id, deliverySnapshot)
+    if (!commercial) await buildPricingEvents(conn, id, folded, operator)
 
     // 同样按 product_id 升序处理：applyProductDeltaWithinTransaction 内部会锁容器与
     // inventory_stock，Set 的迭代顺序取决于新旧明细的录入次序，并发改单时顺序不一致同样死锁。
@@ -957,6 +1152,7 @@ async function requestAdjustment(id, input) {
       })
       if (descriptor) descriptors.push(descriptor)
     }
+    if (!commercial) await syncExpectedBindingsAfterRebuild(conn, id)
 
     // 待归还期间实际预占尚未释放，不能提前把已占量改为目标数量。
     await conn.query(
@@ -1078,6 +1274,34 @@ async function adjustReservedWithinTransaction(conn, { orderRow, items, operator
   if (whCount > 1) {
     throw new AppError('多仓发货的销售单不支持占库期改单，如需调整请先取消占库再编辑', 400)
   }
+  const keptWhRow = oldItemRows.find(r => r.warehouse_id != null)
+  const keptWhId = keptWhRow?.warehouse_id != null
+    ? Number(keptWhRow.warehouse_id)
+    : Number(orderRow.warehouse_id)
+  const keptWhName = keptWhRow?.warehouse_name || orderRow.warehouse_name
+  const hasAnyReserved = oldItemRows.some(r => (Number(r.reserved_qty) || 0) > 0)
+  // 若单仓已占明细在异于订单头的仓库（itemOverrides），未显式指定仓的新行默认沿用原已占仓
+  const resolveLineWhId = item => {
+    if (item.warehouseId == null) return keptWhId
+    const wid = Number(item.warehouseId)
+    if (hasAnyReserved && keptWhId !== Number(orderRow.warehouse_id) && wid === Number(orderRow.warehouse_id) && oldItemRows.every(r => Number(r.warehouse_id) === keptWhId)) {
+      return keptWhId
+    }
+    return wid
+  }
+  const newWhSet = new Set(folded.map(resolveLineWhId))
+  if (newWhSet.size > 1) {
+    throw new AppError('占库期改单不支持多仓混合，如需分仓请先取消占库再编辑', 400)
+  }
+  const targetWhId = newWhSet.size === 1 ? [...newWhSet][0] : null
+  if (hasAnyReserved && targetWhId != null && targetWhId !== keptWhId) {
+    throw new AppError('已有预占的明细不允许在改单时更换发货仓库，请先释放占库后再修改', 400, 'RESERVE_WAREHOUSE_CHANGE_NOT_ALLOWED')
+  }
+
+  // 先做授信增额校验（保持 sale_orders -> sale_customers -> stock 的统一锁序）
+  const total = commercial ? commercial.total : cashNumber(sumCashCents(folded.map(i=>i.amount)))
+  assertDiscountWithinTotal(orderRow.discount_amount, total)
+  await assertCreditForAdjustedOrder(conn, { orderRow, newTotal: total, operator })
 
   // 旧已占量按 (product, warehouse) 聚合
   const oldReservedByKey = new Map()
@@ -1088,7 +1312,7 @@ async function adjustReservedWithinTransaction(conn, { orderRow, items, operator
   // 新数量按 (product, warehouse) 聚合（folded 里 warehouseId 缺省继承订单头）
   const newQtyByKey = new Map()
   for (const item of folded) {
-    const whId = item.warehouseId != null ? Number(item.warehouseId) : Number(orderRow.warehouse_id)
+    const whId = resolveLineWhId(item)
     const key = `${Number(item.productId)}:${whId}`
     newQtyByKey.set(key, (newQtyByKey.get(key) || 0) + Number(item.quantity))
   }
@@ -1110,40 +1334,54 @@ async function adjustReservedWithinTransaction(conn, { orderRow, items, operator
   }
 
   // 重建明细：每行的 reserved_qty = min(旧已占, 新数量)
-  const total = commercial ? commercial.total : cashNumber(sumCashCents(folded.map(i=>i.amount)))
-  assertDiscountWithinTotal(orderRow.discount_amount, total)
   await conn.query('UPDATE sale_orders SET total_amount=? WHERE id=?', [total, id])
   const deliverySnapshot = await snapshotItemCommitments(conn, id)
   if (commercial) {
     await commercialStore.save(conn,id,Number(orderRow.commercial_revision)+1,commercial)
     await conn.query('UPDATE sale_order_items SET reserved_qty=LEAST(reserved_qty,quantity) WHERE order_id=?',[id])
-  } else await conn.query('DELETE FROM sale_order_items WHERE order_id=?', [id])
-  for (const item of commercial ? [] : folded) {
-    const whId = item.warehouseId != null ? Number(item.warehouseId) : Number(orderRow.warehouse_id)
-    const whName = item.warehouseName || orderRow.warehouse_name
-    const key = `${Number(item.productId)}:${whId}`
-    const reservedQty = Math.min(oldReservedByKey.get(key) || 0, Number(item.quantity))
-    await conn.query(
-      `INSERT INTO sale_order_items (order_id,warehouse_id,warehouse_name,product_id,product_code,product_name,unit,entry_unit,article_number,spec,color,quantity,entry_qty,conversion_rate,unit_price,amount,remark,allow_decimal_qty_snapshot,reserved_qty,dispatched_qty) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)`,
-      [id, whId, whName, item.productId, item.productCode, item.productName, item.unit, item.entryUnit, item.articleNumber || null, item.spec || null, item.color || null, item.quantity, item.entryQty, item.conversionRate, item.unitPrice, item.amount, item.remark || null, item.allowDecimalQtySnapshot, reservedQty],
-    )
+  } else {
+    await conn.query('DELETE FROM sale_order_items WHERE order_id=?', [id])
+    const insertRows = folded.map(item => {
+      const whId = resolveLineWhId(item)
+      const whName = whId === keptWhId ? keptWhName : (item.warehouseName || orderRow.warehouse_name)
+      const key = `${Number(item.productId)}:${whId}`
+      const reservedQty = Math.min(oldReservedByKey.get(key) || 0, Number(item.quantity))
+      return [
+        id, whId, whName, item.productId, item.productCode, item.productName,
+        item.unit, item.entryUnit, item.articleNumber || null, item.spec || null, item.color || null,
+        item.quantity, item.entryQty, item.conversionRate, item.unitPrice, item.amount, item.remark || null,
+        item.allowDecimalQtySnapshot, reservedQty, 0,
+      ]
+    })
+    if (insertRows.length) {
+      await conn.query(
+        `INSERT INTO sale_order_items (order_id,warehouse_id,warehouse_name,product_id,product_code,product_name,unit,entry_unit,article_number,spec,color,quantity,entry_qty,conversion_rate,unit_price,amount,remark,allow_decimal_qty_snapshot,reserved_qty,dispatched_qty) VALUES ?`,
+        [insertRows],
+      )
+    }
+    await syncExpectedBindingsAfterRebuild(conn, id)
   }
 
   await restoreItemCommitments(conn, id, deliverySnapshot)
 
-  // 重算状态：所有行 reserved_qty >= quantity → 已占库(2)，否则部分占库(6)
-  const [[{ unfilled }]] = await conn.query(
-    'SELECT COUNT(*) AS unfilled FROM sale_order_items WHERE order_id = ? AND reserved_qty < quantity',
+  // 重算状态：总已占为 0 → 草稿(1)；所有行 reserved_qty >= quantity → 已占库(2)；否则部分占库(6)
+  const [[stat]] = await conn.query(
+    'SELECT COUNT(CASE WHEN reserved_qty < quantity THEN 1 END) AS unfilled, COALESCE(SUM(reserved_qty), 0) AS totalReserved FROM sale_order_items WHERE order_id = ?',
     [id],
   )
-  const toStatus = Number(unfilled) === 0 ? SALE_STATUS.RESERVED : SALE_STATUS.PARTIAL_RESERVED
+  const toStatus = Number(stat.totalReserved) <= 0
+    ? SALE_STATUS.DRAFT
+    : (Number(stat.unfilled) === 0 ? SALE_STATUS.RESERVED : SALE_STATUS.PARTIAL_RESERVED)
   await compareAndSetStatus(conn, {
     table: 'sale_orders', id,
     fromStatus: Number(orderRow.status), toStatus, entityName: '销售单',
   })
 
+  const statusText = toStatus === SALE_STATUS.DRAFT
+    ? '已释放全部预占，退回草稿'
+    : (toStatus === SALE_STATUS.RESERVED ? '已全部占满' : '仍有未占部分')
   const saleEventId = await appendSaleEvent(conn, id, 'adjusted', '占库期改单',
-    `改单完成，已占量按新明细对齐，当前${toStatus === SALE_STATUS.RESERVED ? '已全部占满' : '仍有未占部分'}`, operator)
+    `改单完成，已占量按新明细对齐，当前${statusText}`, operator)
   if (!commercial) await buildPricingEvents(conn, id, folded, operator)
   await recordSaleChange(conn, { orderRow, before, operator, changeReason, requestState, requestFingerprint, commercial, saleEventId, phase: 'reserved_adjustment', pending: false, adjustmentId: null, adjustmentNo: null })
 
@@ -1630,6 +1868,50 @@ async function ship(id, operator, { itemIds = null, items = null, scopeWarehouse
       label: `第 ${index + 1} 行发货数量`,
     })))
 
+    // 普通销售单现货硬闸门（与 kit-v1 sale.commercial-dispatch.js 对齐）：
+    // 发起出库建任务前按 (productId, warehouseId) 升序核验本单所需现货（含既有未出库已派发量 + 本批派发量），
+    // 阻断仅靠采购在途绑定的订单提前建任务抢锁他人现货容器。
+    if (!commercialBatch) {
+      const [allOrderItems] = await conn.query(
+        'SELECT product_id, warehouse_id, dispatched_qty, shipped_qty FROM sale_order_items WHERE order_id = ? ORDER BY id',
+        [id],
+      )
+      const unshippedByDim = new Map()
+      for (const row of allOrderItems) {
+        const wh = row.warehouse_id != null ? Number(row.warehouse_id) : Number(orderRow.warehouse_id)
+        const key = `${Number(row.product_id)}:${wh}`
+        const unshipped = Math.max(0, round2(Number(row.dispatched_qty || 0) - Number(row.shipped_qty || 0)))
+        unshippedByDim.set(key, round2((unshippedByDim.get(key) || 0) + unshipped))
+      }
+      const dispatchByDim = new Map()
+      for (const grp of groups.values()) {
+        for (const it of grp.items) {
+          const key = `${Number(it.productId)}:${Number(grp.warehouseId)}`
+          const cur = dispatchByDim.get(key) || {
+            productId: Number(it.productId),
+            productName: it.productName,
+            warehouseId: Number(grp.warehouseId),
+            qty: unshippedByDim.get(key) || 0,
+          }
+          cur.qty = round2(cur.qty + Number(it.quantity))
+          dispatchByDim.set(key, cur)
+        }
+      }
+      const sortedChecks = [...dispatchByDim.values()].sort(
+        (a, b) => a.productId - b.productId || a.warehouseId - b.warehouseId,
+      )
+      for (const chk of sortedChecks) {
+        await assertOutboundPhysicalAvailable(conn, {
+          productId: chk.productId,
+          productName: chk.productName,
+          warehouseId: chk.warehouseId,
+          qty: chk.qty,
+          reservationRefType: 'sale_order',
+          reservationRefId: Number(id),
+        })
+      }
+    }
+
     const { createForSaleOrder } = require('../warehouse-tasks/warehouse-tasks.sale-dispatch-command')
     const created = []
     for (const grp of groups.values()) {
@@ -1718,7 +2000,30 @@ async function releaseStock(id, operator, items = null, scopeWarehouseIds = null
       return requestState.responseData ?? null
     }
     commercialStore.assertRevision(orderRow,commercialInput)
-    const rule = assertStatusAction('sale', 'release', orderRow.status)
+    const isPicking = Number(orderRow.status) === SALE_STATUS.PICKING
+    const rule = isPicking ? null : assertStatusAction('sale', 'release', orderRow.status)
+    if (isPicking && (orderRow.commercial_model === 'kit-v1' || !Array.isArray(items) || !items.length)) {
+      assertStatusAction('sale', 'release', orderRow.status)
+    }
+    if (isPicking) {
+      const [pendingTasks] = await conn.query(
+        `SELECT id, task_no, cancel_requested_at, adjustment_requested_at
+           FROM warehouse_tasks
+          WHERE sale_order_id = ? AND deleted_at IS NULL AND status NOT IN (7, 8)
+            AND (cancel_requested_at IS NOT NULL OR adjustment_requested_at IS NOT NULL)
+          LIMIT 1 FOR SHARE`,
+        [id],
+      )
+      if (pendingTasks.length) {
+        const pt = pendingTasks[0]
+        throw new AppError(
+          pt.cancel_requested_at
+            ? `任务 ${pt.task_no} 正在等待逆向归还确认，暂不可释放预占`
+            : `任务 ${pt.task_no} 有改单正在等待仓库确认，暂不可释放预占`,
+          409,
+        )
+      }
+    }
     if (handlingLink) {
       const [linkedItems] = await conn.query('SELECT * FROM sale_order_items WHERE order_id=? ORDER BY id FOR SHARE', [id])
       handlingGuards.assertSaleItems(handlingLink, linkedItems, orderRow)
@@ -1731,25 +2036,50 @@ async function releaseStock(id, operator, items = null, scopeWarehouseIds = null
         assertInScope(scopeWarehouseIds, row.warehouse_id ?? orderRow.warehouse_id, '销售单')
       }
       const itemById = new Map(itemRows.map(r => [Number(r.id), r]))
-      await assertQtyPrecision(conn, items.map(it => ({
-        productId: itemById.get(Number(it.id))?.product_id,
-        qty: it.qty, label: '释放占库数量',
-      })))
       const requestedIds = new Set(items.map(item => Number(item.id)))
       if (requestedIds.size !== items.length) throw new AppError('释放占库不能重复提交同一明细行', 400)
-      const released = []
-      for (const it of items) {
+      const resolvedItems = items.map(it => {
         const row = itemById.get(Number(it.id))
         if (!row) throw new AppError(`明细行 ${it.id} 不存在`, 400)
+        return { it, row, whId: Number(row.warehouse_id ?? orderRow.warehouse_id) }
+      })
+      await assertQtyPrecision(conn, resolvedItems.map(({ it, row }) => ({
+        productId: row.product_id,
+        qty: it.qty, label: '释放占库数量',
+      })))
+      // 按 (product_id, warehouse_id) 升序加锁释放，与占库/改单保持统一锁序防死锁
+      resolvedItems.sort((a, b) => Number(a.row.product_id) - Number(b.row.product_id) || a.whId - b.whId)
+      if (isPicking) {
+        await lockStockDimensions(conn, resolvedItems.map(r => ({ product_id: Number(r.row.product_id), warehouse_id: Number(r.whId) })))
+      }
+      const released = []
+      for (const { it, row, whId } of resolvedItems) {
         const qty = Number(it.qty)
         if (!(qty > 0)) continue
         const already = Number(row.reserved_qty) || 0
-        if (qty > already + 1e-6) {
+        if (isPicking) {
+          // 履约中(3)仅允许释放「未派发且仍处于在途绑定」的预占量，不影响已派发任务与已发部分，用于疏通采购短装解绑死锁
+          const unDispatchedReserved = Math.max(0, round2(already - (Number(row.dispatched_qty) || 0)))
+          const [[boundRow]] = await conn.query(
+            `SELECT COALESCE(SUM(qty), 0) AS bound_qty FROM sale_order_expected_bindings
+              WHERE sale_order_id=? AND sale_order_item_id=? AND product_id=? AND warehouse_id=? AND released_at IS NULL FOR UPDATE`,
+            [id, row.id, row.product_id, whId],
+          )
+          const activeBoundQty = round2(Number(boundRow?.bound_qty || 0))
+          const maxReleasable = round2(Math.min(unDispatchedReserved, activeBoundQty))
+          if (qty > maxReleasable + 1e-6) {
+            throw new AppError(
+              `履约中销售单仅支持释放未派发且在途绑定的预占量，商品「${row.product_name}」当前最多可释放 ${maxReleasable}`,
+              409,
+              'SALE_PICKING_RELEASE_EXCEEDS_UNBOUND',
+            )
+          }
+        } else if (qty > already + 1e-6) {
           throw new AppError(`商品「${row.product_name}」释放数量 ${qty} 超过已占量 ${already}`, 400)
         }
-        const whId = Number(row.warehouse_id ?? orderRow.warehouse_id)
         await partialReleaseByProduct(conn, {
           refType: 'sale_order', refId: Number(orderRow.id),
+          saleOrderItemId: isPicking ? Number(row.id) : null,
           productId: row.product_id, warehouseId: whId, qty,
         })
         await conn.query(
@@ -1758,19 +2088,25 @@ async function releaseStock(id, operator, items = null, scopeWarehouseIds = null
         )
         released.push({ itemId: Number(row.id), qty, warehouseId: whId, unit: row.unit })
       }
-      const [[{ remaining }]] = await conn.query(
-        'SELECT COALESCE(SUM(reserved_qty), 0) AS remaining FROM sale_order_items WHERE order_id = ?',
-        [id],
-      )
-      const toStatus = Number(remaining) === 0 ? SALE_STATUS.DRAFT : SALE_STATUS.PARTIAL_RESERVED
-      await compareAndSetStatus(conn, {
-        table: 'sale_orders', id,
-        fromStatus: rule.from, toStatus, entityName: '销售单',
-      })
-      await appendSaleEvent(conn, id, 'released',
-        toStatus === SALE_STATUS.DRAFT ? '取消占库' : '部分取消占库',
-        toStatus === SALE_STATUS.DRAFT ? `销售单 ${orderRow.order_no} 已取消占库并恢复草稿` : `销售单 ${orderRow.order_no} 已释放部分预占`,
-        operator, { released })
+      if (isPicking) {
+        await appendSaleEvent(conn, id, 'released', '释放未派发在途预占',
+          `销售单 ${orderRow.order_no} 履约中已释放部分未派发在途预占`,
+          operator, { released })
+      } else {
+        const [[{ remaining }]] = await conn.query(
+          'SELECT COALESCE(SUM(reserved_qty), 0) AS remaining FROM sale_order_items WHERE order_id = ?',
+          [id],
+        )
+        const toStatus = Number(remaining) === 0 ? SALE_STATUS.DRAFT : SALE_STATUS.PARTIAL_RESERVED
+        await compareAndSetStatus(conn, {
+          table: 'sale_orders', id,
+          fromStatus: rule.from, toStatus, entityName: '销售单',
+        })
+        await appendSaleEvent(conn, id, 'released',
+          toStatus === SALE_STATUS.DRAFT ? '取消占库' : '部分取消占库',
+          toStatus === SALE_STATUS.DRAFT ? `销售单 ${orderRow.order_no} 已取消占库并恢复草稿` : `销售单 ${orderRow.order_no} 已释放部分预占`,
+          operator, { released })
+      }
     } else {
       // 整单释放
       const [scopeRows] = await conn.query('SELECT id, warehouse_id, reserved_qty, unit FROM sale_order_items WHERE order_id = ? FOR UPDATE', [id])
@@ -1889,6 +2225,7 @@ async function cancel(id, operator, scopeWarehouseIds = null, requestKey = null,
       if (shippedTasks.length > 0 && orderRow.commercial_model === 'kit-v1') {
         await closeCommercialRemainder(conn,orderRow)
         await require('./sale.shipment-command').recomputeSaleReceivable(conn,id)
+        await cancelPendingCreditOverrides(conn, id)
         await compareAndSetStatus(conn,{table:'sale_orders',id,fromStatus:[3],toStatus:4,entityName:'销售单'})
         const saleEventId = await appendSaleEvent(conn,id,'partial_ship_closed','关闭剩余未发','按真实商业实发结案，原快照保留',operator)
         await recordCancellation(saleEventId)
@@ -1915,8 +2252,8 @@ async function cancel(id, operator, scopeWarehouseIds = null, requestKey = null,
             removed.push({ productId: item.product_id, productName: item.product_name, quantity: qty })
           } else if (shipped < qty) {
             await conn.query(
-              'UPDATE sale_order_items SET quantity = ?, amount = ?, reserved_qty = ?, dispatched_qty = ? WHERE id = ?',
-              [shipped,closedCash?closedCash.lines.get(Number(item.id)):round2(shipped*Number(item.unit_price)),shipped,shipped,item.id],
+              'UPDATE sale_order_items SET quantity = ?, entry_qty = ROUND(? / COALESCE(NULLIF(conversion_rate, 0), 1), 2), amount = ?, reserved_qty = ?, dispatched_qty = ? WHERE id = ?',
+              [shipped, shipped, closedCash?closedCash.lines.get(Number(item.id)):round2(shipped*Number(item.unit_price)), shipped, shipped, item.id],
             )
             trimmed.push({ productId: item.product_id, productName: item.product_name, fromQuantity: qty, toQuantity: shipped })
           }
@@ -1938,6 +2275,7 @@ async function cancel(id, operator, scopeWarehouseIds = null, requestKey = null,
           [closedCash?closedCash.gross:total,closedCash?closedCash.discount:closedDiscount,id],
         )
         await require('./sale.shipment-command').recomputeSaleReceivable(conn, id,ordinaryReturnContext)
+        await cancelPendingCreditOverrides(conn, id)
 
         await compareAndSetStatus(conn, {
           table: 'sale_orders', id,
@@ -1967,6 +2305,7 @@ async function cancel(id, operator, scopeWarehouseIds = null, requestKey = null,
       else await conn.query('UPDATE sale_order_items SET dispatched_qty=0 WHERE order_id=?',[id])
     }
 
+    await cancelPendingCreditOverrides(conn, id)
     await compareAndSetStatus(conn, {
       table: 'sale_orders',
       id,
@@ -2009,10 +2348,8 @@ async function deleteOrder(id, operator, scopeWarehouseIds = null, requestKey = 
     commercialStore.assertRevision(order,commercialInput)
     if(order.deleted_at)throw new AppError('订单不存在',404)
     await handlingGuards.assertDeleteClosed(conn, order, handlingLink)
-    if(order.commercial_model==='kit-v1'){
-      const [pending]=await conn.query('SELECT id FROM warehouse_tasks WHERE sale_order_id=? AND (cancel_requested_at IS NOT NULL OR adjustment_requested_at IS NOT NULL) ORDER BY id FOR SHARE',[id])
-      if(pending.length)throw new AppError('请先完成仓库实物归还再删除销售单',409,'SALE_COMMERCIAL_PHYSICAL_RETURN_PENDING')
-    }
+    const [pending]=await conn.query('SELECT id FROM warehouse_tasks WHERE sale_order_id=? AND deleted_at IS NULL AND (cancel_requested_at IS NOT NULL OR adjustment_requested_at IS NOT NULL) ORDER BY id FOR SHARE',[id])
+    if(pending.length)throw new AppError('请先完成仓库实物归还或改单确认再删除销售单',409,order.commercial_model==='kit-v1'?'SALE_COMMERCIAL_PHYSICAL_RETURN_PENDING':'SALE_PHYSICAL_RETURN_PENDING')
     assertStatusAction('sale', 'delete', order.status)
     const [scopeRows] = await conn.query('SELECT warehouse_id FROM sale_order_items WHERE order_id = ? FOR UPDATE', [id])
     for (const row of scopeRows) assertInScope(scopeWarehouseIds, row.warehouse_id ?? order.warehouse_id, '销售单')
@@ -2050,6 +2387,73 @@ async function commercialPreview(id,input) {
     await conn.commit();return {...result,commercialModel:'kit-v1',commercialRevision:Number(order.commercial_revision)}
   }catch(e){await conn.rollback();throw e}finally{conn.release()}
 }
+/** 受控在途改绑：在不释放客户预占的前提下，将在途采购绑定从原采购单迁移到目标已批准采购单。 */
+async function rebindExpectedPurchase(id, {
+  fromPurchaseOrderId, toPurchaseOrderId, productId, warehouseId, qty = null,
+  operator = null, scopeWarehouseIds = null, requestKey = null,
+} = {}) {
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const orderRow = await lockStatusRow(conn, {
+      table: 'sale_orders', id,
+      columns: 'id, order_no, status, warehouse_id, commercial_model',
+      entityName: '销售单',
+    })
+    // 复核主单及全部明细行发货仓范围（与 reserve/release/ship/cancel 一致，且须在幂等回放之前）
+    assertInScope(scopeWarehouseIds, orderRow.warehouse_id, '销售单')
+    assertInScope(scopeWarehouseIds, warehouseId, '销售单')
+    const [itemScopeRows] = await conn.query(
+      'SELECT warehouse_id FROM sale_order_items WHERE order_id = ? FOR SHARE',
+      [id],
+    )
+    for (const r of itemScopeRows) {
+      assertInScope(scopeWarehouseIds, r.warehouse_id ?? orderRow.warehouse_id, '销售单')
+    }
+    const requestState = await beginOperationRequest(conn, {
+      requestKey,
+      action: saleOperationAction('rebind_expected', id),
+      userId: operator?.userId ?? null,
+    })
+    if (requestState.replay) {
+      await conn.rollback()
+      return requestState.responseData ?? null
+    }
+    if (![SALE_STATUS.RESERVED, SALE_STATUS.PICKING, SALE_STATUS.PARTIAL_RESERVED].includes(Number(orderRow.status))) {
+      throw new AppError('当前销售单状态不支持改绑在途采购', 409, 'SALE_REBIND_STATUS_INVALID')
+    }
+    if (orderRow.commercial_model === 'kit-v1') {
+      throw new AppError('套件单暂不支持手工改绑在途采购，请通过套件占库调整', 409, 'KIT_REBIND_NOT_SUPPORTED')
+    }
+    // 数量精度检查下沉至 rebindExpectedBindingWithinTx（锁 PO 之后），避免 product_items S-lock 先于 PO 锁导致 ABBA 死锁
+    const result = await rebindExpectedBindingWithinTx(conn, {
+      saleOrderId: Number(id),
+      fromPurchaseOrderId,
+      toPurchaseOrderId,
+      productId,
+      warehouseId,
+      qty,
+      scopeWarehouseIds,
+    })
+    await appendSaleEvent(
+      conn, id, 'expected_rebound', '改绑在途采购',
+      `在途预占 ${result.movedQty} 已从采购单 ${result.fromOrderNo} 改绑至 ${result.toOrderNo}`,
+      operator, result,
+    )
+    await completeOperationRequest(conn, requestState, {
+      data: result,
+      message: '在途采购改绑成功',
+      resourceType: 'sale_order',
+      resourceId: id,
+    })
+    await commitFulfillment(conn, 'sale', id)
+    notifyFulfillment('purchase', result.fromPurchaseOrderId)
+    notifyFulfillment('purchase', result.toPurchaseOrderId)
+    return result
+  } catch (e) { await conn.rollback(); throw e }
+  finally { conn.release() }
+}
+
 module.exports = {
   commercialPreview,
   findAll,
@@ -2059,6 +2463,7 @@ module.exports = {
   requestAdjustment,
   getReservePreview,
   reserveStock,
+  rebindExpectedPurchase,
   releaseStock,
   ship,
   cancel,

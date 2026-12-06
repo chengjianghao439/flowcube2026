@@ -40,7 +40,11 @@ function assertIssueAction(issue, action, result, active) {
   if (action === 'reopen' && issue.status !== 'resolved') throw new AppError('事项尚未关闭', 409)
 }
 function isDeliveryLate({ remaining, promisedDate, allDate, sources, today }) {
-  return remaining > 0 && !!promisedDate && (promisedDate < today || (!!allDate && allDate > promisedDate)
-    || sources.some(s => s.bound && s.quantity > 0 && s.date && s.date > promisedDate))
+  return remaining > 0 && !!promisedDate && (
+    promisedDate < today
+    || (!!allDate && allDate > promisedDate)
+    || sources.some(s => s.bound && s.quantity > 0 && (!s.date || s.date > promisedDate))
+    || sources.some(s => !s.bound && s.quantity > 0 && s.date && s.date > promisedDate)
+  )
 }
 module.exports = { dateOnly, quantity, deliveryEstimate, assertIssueAction, isDeliveryLate }

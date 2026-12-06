@@ -1,5 +1,6 @@
 import { isInboundDraftEditable } from './inboundDraftEditable'
 import { INBOUND_FREIGHT_LABEL } from './inboundFreight'
+import { CreateManualPayableDialog } from '@/components/shared/payments/CreateManualPayableDialog'
 import { getInboundListWorkspacePath } from '@/lib/inboundListNavigation'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { blocksInboundRead, inboundReadTitle } from './readState'
@@ -17,8 +18,9 @@ import { InboundProductIdentity } from './InboundProductIdentity'
  * 收货和上架仅允许通过 PDA 完成；收货结束且实收全部上架后系统自动结算应付
  * 路由：/inbound-tasks/:id（多标签）
  */
-import { useContext, useState } from 'react'
+import { useContext, useEffect, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
+import { getFulfillment, type InboundWaitingSale } from '@/api/fulfillment'
 import { ActionBar } from '@/components/shared/ActionBar'
 import { SectionCard } from '@/components/shared/SectionCard'
 import { OrderFact, OrderFacts } from '@/components/shared/OrderFacts'
@@ -93,6 +95,7 @@ export default function InboundTaskDetailPage() {
   const [voidConfirmOpen, setVoidConfirmOpen] = useState(false)
   const [closeReceivingConfirmOpen, setCloseReceivingConfirmOpen] = useState(false)
   const [printOpen, setPrintOpen] = useState(false)
+  const [freightPayableOpen, setFreightPayableOpen] = useState(false)
 
   function closeTab() {
     const { removeTab } = useWorkspaceStore.getState()
@@ -125,7 +128,7 @@ export default function InboundTaskDetailPage() {
   const canEdit = !error && isActiveTab && can(PERMISSIONS.INBOUND_ORDER_UPDATE) && isInboundDraftEditable(task)
   const canSubmit = !error && can(PERMISSIONS.INBOUND_ORDER_SUBMIT) && receiptStatus?.key === 'draft'
   const canCancel = !error && can(PERMISSIONS.INBOUND_ORDER_CANCEL) && task?.status === 1
-  const canVoidReceipt = !error && can(PERMISSIONS.INBOUND_ORDER_CANCEL) && (task?.status === 2 || task?.status === 3 || task?.status === 4)
+  const canVoidReceipt = !error && can(PERMISSIONS.INBOUND_ORDER_VOID_RECEIPT) && (task?.status === 2 || task?.status === 3 || task?.status === 4)
   const canCloseReceiving = !error && can(PERMISSIONS.INBOUND_ORDER_CANCEL) && task?.status === 2
   const canPrint = can(PERMISSIONS.PRINT_TEMPLATE_VIEW)
   const statusTone = receiptStatus?.key === 'audited'
@@ -253,8 +256,27 @@ export default function InboundTaskDetailPage() {
 
       </section>
 
-      {inboundExceptionReason(task.exceptionFlags) && <p className="text-sm text-warning-ink">{inboundExceptionReason(task.exceptionFlags)}；请核对对应状态。</p>}
+      {inboundExceptionReason(task.exceptionFlags) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-warning-ink">
+          <span>{inboundExceptionReason(task.exceptionFlags)}；请核对对应状态。</span>
+          {(task.exceptionFlags?.failedPrintJobs || task.exceptionFlags?.timeoutPrintJobs || task.exceptionFlags?.unassignedPrintJobs) ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                const path = `/settings/barcode-print-query?category=inbound&inboundTaskId=${task.id}`
+                useWorkspaceStore.getState().addTab({ key: '/settings/barcode-print-query', path, title: '条码打印查询' })
+                navigate(path)
+              }}
+            >
+              去条码打印查询补打
+            </Button>
+          ) : null}
+        </div>
+      )}
       <OrderDetailSections type="inbound" id={task.id} compactTabs>
+      <InboundWaitingSalesCard taskId={task.id} active={isActiveTab} />
       <SectionCard title="基础信息" compact contentClassName="p-3">
         <OrderFacts>
           <OrderFact label="供应商">{task.supplierName ?? '—'}</OrderFact>
@@ -264,7 +286,20 @@ export default function InboundTaskDetailPage() {
           <OrderFact label="经办人">{task.operatorName ?? '—'}</OrderFact>
           {task.submittedAt && <OrderFact label="提交人">{task.submittedByName?.trim() || '未记录'}</OrderFact>}
           <OrderFact label="运费方式">{task.freightType != null ? INBOUND_FREIGHT_LABEL[task.freightType] ?? '—' : '—'}</OrderFact>
-          <OrderFact label="运费金额" className="tabular-nums">{task.freightAmount != null ? money(task.freightAmount) : '—'}</OrderFact>
+          <OrderFact label="运费金额" className="tabular-nums">
+            <span className="inline-flex flex-wrap items-center gap-2">
+              <span>{task.freightAmount != null ? money(task.freightAmount) : '—'}</span>
+              {task.freightAmount != null && task.freightAmount > 0 && task.status !== 5 && can(PERMISSIONS.PAYMENT_CREATE) && (
+                <button
+                  type="button"
+                  className="text-xs text-primary underline underline-offset-2 hover:text-primary/80"
+                  onClick={() => setFreightPayableOpen(true)}
+                >
+                  登记运费应付
+                </button>
+              )}
+            </span>
+          </OrderFact>
           <OrderFact label="备注" className="sm:col-span-2 xl:col-span-6">{task.remark || '—'}</OrderFact>
         </OrderFacts>
       </SectionCard>
@@ -292,8 +327,10 @@ export default function InboundTaskDetailPage() {
               },
             },
             { key: 'putawayQty', title: '已上架', width: 9, minWidth: 70, align: 'right', render: v => <span className="tabular-nums">{String(v)}</span> },
-            { key: 'unitPrice', title: '单价', width: 10, minWidth: 90, align: 'right', render: v => <span className="tabular-nums">{v != null ? unitPrice(v as number) : '—'}</span> },
-            { key: 'lineAmount', title: '已上架金额', width: 9, minWidth: 98, align: 'right', render: v => <span className="font-semibold tabular-nums">{v != null ? money(v as number) : '—'}</span> },
+            ...(can(PERMISSIONS.PURCHASE_ORDER_VIEW) ? [
+              { key: 'unitPrice' as const, title: '单价', width: 10, minWidth: 90, align: 'right' as const, render: (v: unknown) => <span className="tabular-nums">{v != null ? unitPrice(v as number) : '—'}</span> },
+              { key: 'lineAmount' as const, title: '已上架金额', width: 9, minWidth: 98, align: 'right' as const, render: (v: unknown) => <span className="font-semibold tabular-nums">{v != null ? money(v as number) : '—'}</span> },
+            ] : []),
           ] satisfies TableColumn<InboundTaskItem & { lineRemain: number; lineAmount: number | null }>[]}
           data={items.map(it => ({
             ...it,
@@ -313,8 +350,10 @@ export default function InboundTaskDetailPage() {
           <div className="flex min-w-0 flex-wrap items-center gap-x-6 gap-y-2 text-muted-foreground">
             {(['orderedQty', 'receivedQty', 'putawayQty'] as const).map((field, index) => <span key={field} className="min-w-0">{(quantityGroups.length <= 3 || areInboundQuantitiesZero(quantityGroups, field)) && <span className="mr-2">{['应到', '已收', '已上架'][index]}</span>}<InboundQuantitySummary collapseZero groups={quantityGroups} field={field} label={['应到', '已收', '已上架'][index]} /></span>)}
           </div>
-          <strong className="tabular-nums"><span className="mr-2 font-normal">已上架金额合计</span>{money(items.reduce((sum, it) => sum + (it.unitPrice != null ? it.putawayQty * it.unitPrice : 0), 0))}</strong>
-          {task.status === 2 && <p className="w-full text-sm text-muted-foreground">收货尚未结束，此金额不是本次已结算应付或采购结算凭证；仍可继续收货。</p>}
+          {can(PERMISSIONS.PURCHASE_ORDER_VIEW) && (
+            <strong className="tabular-nums"><span className="mr-2 font-normal">已上架金额合计</span>{money(items.reduce((sum, it) => sum + (it.unitPrice != null ? it.putawayQty * it.unitPrice : 0), 0))}</strong>
+          )}
+          {can(PERMISSIONS.PURCHASE_ORDER_VIEW) && task.status === 2 && <p className="w-full text-sm text-muted-foreground">收货尚未结束，此金额不是本次已结算应付或采购结算凭证；仍可继续收货。</p>}
         </div>
       </SectionCard>
 
@@ -382,6 +421,66 @@ export default function InboundTaskDetailPage() {
           onClose={() => setPrintOpen(false)}
         />
       )}
+      {freightPayableOpen && task && task.freightAmount != null && task.freightAmount > 0 && (
+        <CreateManualPayableDialog
+          open={freightPayableOpen}
+          onClose={() => setFreightPayableOpen(false)}
+          initialValues={{
+            orderNo: `FRT-${task.taskNo}`,
+            partyName: task.freightType === 2 ? '' : (task.supplierName ?? ''),
+            totalAmount: String(task.freightAmount),
+            remark: `采购收货单 ${task.taskNo}（${task.freightType != null ? INBOUND_FREIGHT_LABEL[task.freightType] ?? '运费' : '运费'}）`,
+          }}
+        />
+      )}
     </div>
+  )
+}
+
+function InboundWaitingSalesCard({ taskId, active }: { taskId: number; active: boolean }) {
+  const navigate = useNavigate()
+  const [waitingSales, setWaitingSales] = useState<InboundWaitingSale[]>([])
+
+  useEffect(() => {
+    if (!active || !(taskId > 0)) return
+    const controller = new AbortController()
+    let alive = true
+    getFulfillment('inbound', taskId, controller.signal)
+      .then(doc => {
+        if (alive) setWaitingSales(Array.isArray(doc?.waitingSales) ? doc.waitingSales : [])
+      })
+      .catch(() => {
+        if (alive) setWaitingSales([])
+      })
+    return () => {
+      alive = false
+      controller.abort()
+    }
+  }, [active, taskId])
+
+  if (!waitingSales.length) return null
+  return (
+    <SectionCard title={`等待本批货上架的销售订单（${waitingSales.length}）`} compact contentClassName="p-3">
+      <div className="flex flex-wrap gap-2">
+        {waitingSales.map(s => (
+          <button
+            key={s.saleId}
+            type="button"
+            onClick={() => {
+              const path = `/sale/${s.saleId}`
+              useWorkspaceStore.getState().addTab({ key: path, path, title: s.orderNo })
+              navigate(path)
+            }}
+            className="inline-flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:border-primary hover:bg-muted/30"
+          >
+            <span className="font-mono text-primary">{s.orderNo}</span>
+            <span className="text-muted-foreground">{s.customerName}</span>
+            <SoftStatusLabel label={s.relation === 'bound' ? '已绑在途' : '待补占'} tone={s.relation === 'bound' ? 'active' : 'warning'} />
+            <span className="tabular-nums text-muted-foreground">等 {s.waitingQty}</span>
+            {s.promisedDate && <span className="tabular-nums text-muted-foreground">承诺 {s.promisedDate}</span>}
+          </button>
+        ))}
+      </div>
+    </SectionCard>
   )
 }

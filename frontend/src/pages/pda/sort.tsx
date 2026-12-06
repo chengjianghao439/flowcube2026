@@ -163,12 +163,17 @@ export default function PdaSortPage() {
       if (!result.sortingBinCode) { err(`任务 ${result.taskNo} 待分配分拣格，请联系主管补分配，刷新后重新扫商品`); return 'rejected' }
       const binCode = result.sortingBinCode
       const isPickCode = Boolean(result.isPickCode)
+      const resolvedQty = isPickCode ? Number(result.qty ?? 0) : Number(result.sortableQty ?? result.pickedQty ?? 0)
+      if (!isPickCode && !(resolvedQty > 0)) {
+        err('该商品的已拣货品均带有取货码，请改扫取货标签（I 码）进行分拣')
+        return 'rejected'
+      }
       clear()
       setHint({
         binCode, productCode: result.productCode, productName: result.productName,
         // 取货码的量是「这张取货码的有效取货量」；商品码路径只能报**未被取货标签覆盖**的
         // 剩余已拣量（sortableQty），否则会与标签份额重复计算
-        qty: isPickCode ? Number(result.qty ?? 0) : Number(result.sortableQty ?? result.pickedQty ?? 0),
+        qty: resolvedQty,
         unit: result.unit, taskNo: result.taskNo,
         customerName: result.customerName, taskId: result.taskId, itemId: result.itemId,
         isPickCode,

@@ -53,10 +53,26 @@ async function reserve(conn, { productId, productName = '该商品', warehouseId
     includeExpected,
   })
 
-  if (available < qty) {
+  // 采购退货预占仅占实物，不应被其它销售单绑定在途采购的预计预占误杀：
+  // physicalReserved = MAX(0, reserved - boundQty)，仅扣除占用现货的预占。
+  let effectiveAvailable = available
+  if (!includeExpected && refType === 'purchase_return') {
+    const [[boundRow]] = await conn.query(
+      `SELECT COALESCE(SUM(qty), 0) AS bound_qty
+         FROM sale_order_expected_bindings
+        WHERE product_id=? AND warehouse_id=? AND released_at IS NULL
+        FOR SHARE`,
+      [productId, warehouseId],
+    )
+    const boundQty = Number(boundRow?.bound_qty || 0)
+    const physicalReserved = Math.max(0, roundQty(Number(reserved) - boundQty))
+    effectiveAvailable = Math.max(0, roundQty(Number(onHand) - physicalReserved))
+  }
+
+  if (effectiveAvailable < qty) {
     throw new AppError(
       `商品「${productName}」可用库存不足，` +
-      `实际库存 ${onHand}，已预占 ${reserved}，可用 ${available}，需要 ${qty}`,
+      `实际库存 ${onHand}，已预占 ${reserved}，可用 ${effectiveAvailable}，需要 ${qty}`,
       400
     )
   }
@@ -266,7 +282,7 @@ async function markFulfilled(conn, refType, refId, productId, warehouseId, qty =
  * @param {number} params.warehouseId
  * @param {number} params.qty - 要释放的数量（正数）
  */
-async function partialReleaseByProduct(conn, { refType, refId, productId, warehouseId, qty }) {
+async function partialReleaseByProduct(conn, { refType, refId, saleOrderItemId = null, productId, warehouseId, qty }) {
   await assertQtyPrecision(conn, [{ productId, qty, label: '释放预占数量' }])
   let remaining = Number(qty)
   if (!(remaining > 0)) return
@@ -313,7 +329,7 @@ async function partialReleaseByProduct(conn, { refType, refId, productId, wareho
     throw new AppError(`商品预占记录不足，无法释放 ${qty} 中的剩余 ${remaining}`, 409)
   }
   if (refType === 'sale_order' && released > 0) {
-    await reduceExpectedBindings(conn, { saleOrderId: refId, productId, warehouseId }, released)
+    await reduceExpectedBindings(conn, { saleOrderId: refId, saleOrderItemId, productId, warehouseId }, released)
   }
 }
 

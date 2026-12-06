@@ -1,5 +1,26 @@
 # 核心业务语义
 
+## 2026-12-05 财务全链路退货解耦与入库运费去向语义（`codex/finance-full-loop`）
+
+- **退货与退款解耦（先退货、后转信用余额，自由退款或抵扣）**：销售退货与采购退货执行时允许 `paid_amount > new_total` 不再 409 硬阻断仓库收货/出库；退货按实际合格量冲减账款总额后，超出净额的已收/已付自动留痕为 `excessPaidAmount`（`balance` 夹断至 0），财务可在账款页一键「转客户预收 / 供应商预付余额（`POST /api/payments/:id/convert-excess-to-advance`，零现金流，可抵扣后续订单）」，或发起现金退款（客户退款单强制制单与确认分离，供应商退款放开 `PR status IN (1, 2, 3)` 并修复 `findById` 状态误判）。
+- **采购入库运费去向与严格不含税成本红线**：延续「`avg_cost` 与 `1405 库存商品` 严格按不含税计算、入库运费永不计入商品成本」原则；`inbound_tasks` 新增 `freight_settlement_mode`（`none`/`supplier_ap`/`carrier_pool`/`expense_claim`）与 `freight_payable_id`，选择 `supplier_ap`/`carrier_pool` 且 `freight_amount > 0` 时，上架审核结算同事务自动挂入 `6601` 费用应付，避免运费沦为备注孤岛。
+- **授信敞口与对账投影自洽**：`creditExposure.js` 在途敞口按未发商品数量占比净额计算（不再因部分退货倒涨）并扣减客户未核销预收余额 `payment_receipts.balance`；`sale.shipment-command.js` 与 `logistics.freight.js` 写 `payment_records` 时遵循「对账单→账款」锁序并同事务调用 `refreshSettlement`，消除核销/退款预览 409 死锁。
+
+## 2026-12-05 销售全链路闭环优化（`codex/sale-loop-optimization`）
+
+- **销售订单授信/改单/主数据闭环**：`sale.service.js` 占库期（2/6）与执行期（3）改单增额统一通过 `assertCreditForAdjustedOrder`（锁定客户行校验信用额度与有效超额审批，防改单增额绕过信控）；重建明细后调用 `syncExpectedBindingsAfterRebuild` 保持 `sale_order_expected_bindings.sale_order_item_id` 有效关联；占库期改单若删除全部已占明细自动退回草稿(1)并保持批次写入 `VALUES ?`；`requestAdjustment` 对普通单与套单统一拒绝修改头字段（`SALE_ADJUSTMENT_HEADER_READ_ONLY`）；`releaseStock` 按 `(product_id, warehouse_id)` 升序释放防 AB-BA 死锁；`cancel` 部分发货结案同步更新 `entry_qty` 并自动取消未完结超额授信申请（`cancelPendingCreditOverrides`）；`deleteOrder` 对存在待退回/待改单确认任务的普通单与套单统一拒绝删除；`price-lists.service.js` 打通 `bindCustomer` 绑定专属价格表 `price_list_id`、更新同步客户名与防删在用价格表（`409 PRICE_LIST_IN_USE`）；`customers.service.js` 补查资金/收款/授信表引用，授信变更审计入事务，并新增 `GET /api/customers/:id/performance` 与 ERP「客户绩效」弹窗。
+- **波次/直连运单/装箱单与仓配执行修复**：`picking-waves.service.js` `cancel()` 改为解散波次（`status → 5`）释放成员任务，不再对 `sale_out` 任务调用必然 409 的 `cancelWarehouseTask`；`logistics.service.js` `voidWaybill` 对已提交顺丰/德邦直连单保留默认 409 防护，并新增受控 `confirmExternalCancel`（须填写原因，释放 `direct_batch_key` 唯一键），`logistics.direct-create.js` 跳过 `status = 5` 已作废批次解除改箱重打死锁；`logistics.worker.js` 排除已作废箱子及取消/改单挂起任务，`packages.service.js` 与 `warehouse-tasks.command.js` 作废/取消同步作废未提交运单；`sale.packing-list.js` 开放 `SHIPPING(6)`/`SHIPPED(7)` 生成装箱单、映射直连整批母子单号，且指定单批 `taskId` 时按该批任务仓校验范围；`packages.service.js` `printPackageLabel` 要求 `status = 2`，`warehouse-tasks.query.js` / `packages.service.js` / `picking-waves.service.js` 统一排除 `status = 3` 作废箱统计；`warehouse-tasks.pick.js` `startPicking` 孤立容器锁清理限定本仓并检查挂起态；`sorting-bins.service.js` `resolvePickCode` 对齐 `WT_STATUS.SORTING`，`warehouse-tasks.sort.js` 空体路径校验分拣格归属。
+- **PDA 与 ERP 销售闭环体验**：`pda/todo-counts` 与 PDA 首页新增「待分拣(`sorting`)」角标；PDA 打包页支持商品码 `+1 / 装入剩余 / 自定义小数(最多两位)` 解除小数商品打包死锁，仅对已完成箱展示「打印箱贴」；PDA 出库页按任务持久化已扫核对箱码至 `sessionStorage`，并在退货出库确认框展示逐行商品明细；ERP 销售详情新增「财务与售后闭环」卡片（应收/退货/发票/退款直达），销售退货支持多仓普通单按原发货仓选择退货、直链原销售单与退款单并在 409 时提供一键跳转客户退款单；复购面板在保留主按钮阻断契约下提供显式「仅载入有效商品（跳过异常行）」选项。
+
+## 2026-12-04 采购全链路闭环优化（`codex/procurement-loop-optimization`）
+
+- **撤回收货防退货撕裂**：`inbound-tasks.void.js` 在撤回收货前校验关联采购单活跃/已执行采购退货（`status IN (1,2,3)`），若扣除本任务实收后剩余已收小于累计退货量，拒绝撤回并返回 `409 INBOUND_TASK_HAS_PURCHASE_RETURNS`。
+- **待审批(5)采购单退出销售可绑定 ATP**：`expectedStock.js` 默认仅将已批准下单（`status = 2`）纳入销售 ATP 可承诺与绑定集合，避免未审批采购单被销售占库反向锁死审批驳回；采购需求预测（`inventory.procurement.js`）显式传 `includePendingApproval: true` 保留待审批采购单的在途覆盖。
+- **计划转采购单防 0 元与反向释放**：`procurement.service.js` 换供应商同步重算交期，转单自动预填参考单价（同供应商最近有效采购价优先，次选 `cost_price`）、保留供应商包装 `entryUnit` 并记录 `purchase_orders.source_plan_id`（迁移 315）；草稿取消自动释放原计划明细（`2→1`）并重算计划头状态；`purchase.service.confirm` 拦截含 0 元单价明细（`400 PURCHASE_ZERO_PRICE_NOT_ALLOWED`），防止 0 元草稿绕过采购金额审批。
+- **采购单支持 `allow_decimal_qty` 与已提交调整交期**：采购单数量校验移除硬编码 `.int()`，由 `foldEntryItems` + `assertQtyPrecision` 按商品 `allow_decimal_qty` 统一校验，打通小数商品从计划转单后的编辑补价；新增 `PATCH /api/purchase/:id/expected-date` 允许已提交(2)采购单调整预计到货日并刷新履约看板。
+- **采购历史价防错填 & 删除供应商补查**：`purchase.price-history.js` 补充返回 `baseUnitPrice`/`baseUnit`/`conversionRate`，前端展示 `¥价/单位`、点击回填自动按当前单位折算并提示，切换 `entryUnit` 同步联动单价；`priceReference.js` 按最近 3 次基本单位成交价对比并向前端透出偏差提示；`assertSupplierDeletable` 补查 `product_items`、`procurement_plan_items`、`supplier_product_purchase_policies`、`supplier_refund_orders`。
+- **补货建议一键建单 & 收货执行提效**：`inventory.procurement.js` 补货建议补充返回 `costPrice`，前端补货建议页支持多选按「供应商 × 仓库」批量生成采购单草稿（幂等请求键、自动保留可整除包装单位，并支持对无默认供应商商品就地临时指定供应商）；采购单详情新增「复制采购单」快捷复购；收货选品弹窗支持按仓筛选与同仓「一键填满未收」，新建收货页对具备提交权限的账号提供「创建并提交到 PDA」一步操作，收货详情对有运费单据提供「登记运费应付」联动；采购退货详情补充返回关联 `supplierRefunds`；新增 `GET /api/suppliers/:id/performance`（按用户仓库范围过滤）及供应商列表「履约绩效」弹窗统计准时交付率、短装结案率与退货率。
+
 ## 采购申请退役
 
 该变更随 v0.14.2 发布。[版本说明](release-notes/0.14.2.md)
@@ -430,3 +451,11 @@ PDA 拆分、塑料盒放货与还原必须明确设备身份并有有效非空�
 循环抽盘必须指定非空商品集合。PDA 可盘容器数和扫码录入排除拣货占用的容器；已扫容器在提交前移出可盘范围时需要重盘。调拨已发数量全部收齐且有未发余量时，授权人员可填写原因并短发结案，保留原计划、实发和实收事实。
 
 销售询价和套单中的普通商品仅使用启用且未删除的绑定价格表。商品导入的进价必须为正，选填售价须为非负数。销售统计、待出库及低于进价卡片使用销售整单仓库范围；波次明细数量和路线步数分别求和。履约延期事项按销售行和采购单汇总绑定数量，授信待审批事项只认未过期的最新有效申请。
+
+## 2026-12-05 采销联动闭环（现货闸门、采退预占、改绑与供需统一）
+
+- **普通单发货前置现货闸门**：`sale.service.ship()` 在创建仓库任务前，按 `(productId, warehouseId)` 排序调用 `assertOutboundPhysicalAvailable`，校验 `未实发已派发量 + 本批发货量 <= 本仓实物可用量`，避免绑定了在途采购的订单下发无货拣货任务；派发前不足直接返回 `409 SALE_OUTBOUND_PHYSICAL_STOCK_INSUFFICIENT`。
+- **普通单部分发货后释放未派发预计绑定与改绑在途采购**：`status = 3`（拣货中）的普通销售单可通过 `releaseStock` 按行释放尚未派发的预计绑定量而不改变单头状态；已绑定在途采购的行可通过 `POST /api/sale/:id/rebind-expected` 原子改绑至同仓同商品的其他在途采购单，并保留 `sale_order_events` 轨迹与刷新履约预测。
+- **采购退货确认预占实物库存**：`returns-purchase.service.confirmPR` 按商品升序调用预占引擎写入 `ref_type = 'purchase_return'`、`includeExpected = false` 的实物预占，现货不足抛 `409 PURCHASE_RETURN_STOCK_INSUFFICIENT`；取消退货（非 `pendingCancel`）释放该预占，出库时核销对应预占；禁止直接取消采购退货出库任务（`409 PURCHASE_RETURN_CANCEL_REQUIRED`），必须从采购退货单发起取消。
+- **统一供需投影与需求溯源**：共享投影 `utils/supplyDemandProjection.js` 合并采购在途、调拨在途（`status = 3`）、销退待上架、已确认采购退货需求（`status = 2`）与调拨待发出需求（`status = 2`），服务补货建议、低库存预警、库存总览在途列与商品 360° 供需总览（`GET /api/products/:id/supply-overview`）；选品弹窗展示已批准采购单在途量与最早预计到货日。补货计划生成与转采购单通过迁移 `318` 的 `procurement_demand_links` 留存需求来源销售单追溯（读取时强制校验 `SALE_ORDER_VIEW` 与完整销售单仓库范围）。
+- **交期承诺与到货联动**：采购改预计到货日支持记录 `reason` 并同步 `order_delivery_commitments` 与履约事件；销售无显式承诺行时回落 `sys_settings.default_delivery_processing_days`（默认 1 天）；收货上架完成后自动记录销售单 `expected_fulfilled` 事件并在入库详情展示 `inboundWaitingSales` 等待销售列表。回归见 `tests/procurement-sale-synergy-guards.test.js`。

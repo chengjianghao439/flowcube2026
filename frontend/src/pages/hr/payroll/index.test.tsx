@@ -11,11 +11,16 @@ import * as hrApi from '@/api/hr'
 vi.mock('@/api/hr', () => ({
   getHrEmployeesApi: vi.fn(),
   createHrEmployeeApi: vi.fn(),
+  updateHrEmployeeApi: vi.fn(),
+  getHrSocialRatesApi: vi.fn(async () => []),
+  upsertHrSocialRateApi: vi.fn(),
   getHrPayrollsApi: vi.fn(),
   createHrPayrollApi: vi.fn(),
   getHrPayrollDetailApi: vi.fn(),
   updateHrPayrollLineApi: vi.fn(),
+  batchUpdateHrPayrollLinesApi: vi.fn(),
   calculateHrPayrollApi: vi.fn(),
+  accrueHrPayrollApi: vi.fn(),
   payHrPayrollApi: vi.fn(),
 }))
 

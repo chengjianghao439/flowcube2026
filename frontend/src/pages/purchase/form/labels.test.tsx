@@ -13,8 +13,9 @@ vi.mock('@/hooks/useActiveWorkspaceTab', () => ({ useActiveWorkspaceTab: () => t
 vi.mock('@/hooks/useWarehouses', () => ({ useWarehousesActive: () => ({ data: [{ id: 1, name: '验收仓' }] }) }))
 vi.mock('@/hooks/usePurchase', () => ({
   usePurchaseDetail: () => ({ data: { id: 12, orderNo: 'PO12', status: 1, supplierId: 1, supplierName: '验收供应商', warehouseId: 1, warehouseName: '验收仓', expectedDate: '2026-10-12', remark: '原备注', items: [] } }),
-  ...Object.fromEntries(['useCreatePurchase', 'useUpdatePurchase', 'useConfirmPurchase', 'useWithdrawConfirmPurchase', 'useApprovePurchase', 'useRejectPurchase', 'useCancelPurchase'].map(name => [name, () => ({ mutate: write, isPending: false })])),
+  ...Object.fromEntries(['useCreatePurchase', 'useUpdatePurchase', 'useConfirmPurchase', 'useWithdrawConfirmPurchase', 'useApprovePurchase', 'useRejectPurchase', 'useCancelPurchase', 'useClosePurchase', 'useUpdatePurchaseExpectedDate'].map(name => [name, () => ({ mutate: write, isPending: false })])),
 }))
+vi.mock('@/hooks/useProductQtyPolicies', () => ({ useProductQtyPolicies: () => () => false }))
 vi.mock('@/components/finder', () => ({ SupplierFinder: () => null, ProductFinder: () => null }))
 vi.mock('@/components/shared/OrderDetailSections', () => ({ OrderDetailSections: ({ children }: { children: React.ReactNode }) => <>{children}</> }))
 

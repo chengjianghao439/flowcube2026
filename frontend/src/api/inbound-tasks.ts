@@ -9,6 +9,7 @@ import type {
   PutawayParams,
   InboundContainersResult,
   CreateInboundTaskResult,
+  CreateInboundTaskFromPoParams,
   CreateInboundTaskParams,
   InboundPurchaseCandidate,
   InboundTaskEditContext,
@@ -32,7 +33,7 @@ export async function verifyInboundPurchaseSelection(supplierId: number, ids: nu
   return rows
 }
 
-export const createInboundTaskApi = (data: CreateInboundTaskParams, config?: Parameters<typeof client.post>[2], requestKey?: string) =>
+export const createInboundTaskApi = (data: CreateInboundTaskParams | CreateInboundTaskFromPoParams, config?: Parameters<typeof client.post>[2], requestKey?: string) =>
   client.post<CreateInboundTaskResult>('/inbound-tasks', data, { ...config, headers: requestKey ? { ...config?.headers, ...withRequestKeyHeaders(requestKey) } : config?.headers })
 
 export const getInboundTaskByIdApi = (id: number, config?: Parameters<typeof client.get>[1]) =>

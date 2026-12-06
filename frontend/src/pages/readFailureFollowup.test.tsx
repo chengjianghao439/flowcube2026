@@ -5,16 +5,13 @@ import { MemoryRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { beforeEach, expect, test, vi } from 'vitest'
 import PrintTemplatesPage from './settings/print-templates'
-import InvoicesPage from './accounting/invoices'
-const f = vi.hoisted(() => ({ templates: vi.fn(), invoices: vi.fn() }))
+const f = vi.hoisted(() => ({ templates: vi.fn() }))
 vi.mock('@/api/print-templates', async original => ({ ...await original<typeof import('@/api/print-templates')>(), getPrintTemplateListApi: f.templates }))
-vi.mock('@/api/accounting', async original => ({ ...await original<typeof import('@/api/accounting')>(), getInvoicesApi: f.invoices }))
 vi.mock('@/hooks/usePermission', () => ({ usePermission: () => ({ can: () => true }) }))
 vi.mock('@/lib/toast', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
-beforeEach(() => { Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true }); f.templates.mockReset(); f.invoices.mockReset() })
+beforeEach(() => { Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true }); f.templates.mockReset() })
 const scenarios = [
   { name: '打印模板', Component: PrintTemplatesPage, query: f.templates, prefix: 'print-templates', empty: [], cached: [{ id: 7, name: '旧缓存模板', type: 'sale_order', createdAt: '2026-10-08' }] },
-  { name: '发票', Component: InvoicesPage, query: f.invoices, prefix: 'acct-invoices', empty: { list: [], pagination: { total: 0 } }, cached: { list: [{ id: 7, invoiceType: 1, invoiceNo: '旧缓存模板', partyName: '合成单位', invoiceDate: '2026-10-08', amountNoTax: 10, taxRate: 0, taxAmount: 0, amountWithTax: 10, status: 1 }], pagination: { total: 1 } } },
 ]
 async function page(Component: typeof PrintTemplatesPage, run: (host: HTMLElement, cache: QueryClient) => Promise<void>) {
  const host = document.createElement('div'); document.body.append(host); const root = createRoot(host), cache = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })

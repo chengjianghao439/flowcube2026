@@ -5,8 +5,8 @@
  *   并展示当前收货单的待上架容器清单与进度。
  */
 import { ArrowUpFromLine, CircleCheck, Hourglass, MapPin, ScanLine } from 'lucide-react'
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { useNavigate, useParams } from 'react-router-dom'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { getInboundTaskByIdApi, getInboundTasksApi, putawayInboundApi, getInboundTaskContainersApi } from '@/api/inbound-tasks'
 import { getContainerByBarcodeApi } from '@/api/inventory'
@@ -73,7 +73,7 @@ function PutawaySelectStep() {
         return 'rejected'
       }
       ok(`已定位到收货单 #${c.inboundTaskId}`)
-      navigate(`/pda/putaway/${c.inboundTaskId}`)
+      navigate(`/pda/putaway/${c.inboundTaskId}?barcode=${encodeURIComponent(trimmed)}`)
       return 'accepted'
     } catch (e: unknown) {
       err(formatPdaInventoryError(e))
@@ -198,12 +198,26 @@ function PutawayRunner({ taskId, task }: { taskId: number; task: InboundTask }) 
     [putawayAction],
   )
 
+  const [searchParams, setSearchParams] = useSearchParams()
+  const initialBarcodeRef = useRef<string | null>(searchParams.get('barcode'))
   const initialContext = useMemo<PutawayFlowContext>(() => ({ taskId, containerId: null }), [taskId])
   const engine = usePdaFlow<PutawayFlowContext>(flowDef, initialContext, `inbound-putaway-${taskId}`)
   useLayoutEffect(() => {
     resetScanner.current = engine.reset
     return () => { resetScanner.current = null }
   }, [engine.reset])
+  // 盲扫条码直达时自动消费 ?barcode= 推进到「扫库位」步，消除二次复扫
+  useEffect(() => {
+    const code = initialBarcodeRef.current
+    if (!code || !containersData || engine.context.containerId != null) return
+    initialBarcodeRef.current = null
+    setSearchParams(prev => {
+      const next = new URLSearchParams(prev)
+      next.delete('barcode')
+      return next
+    }, { replace: true })
+    void engine.scan(code)
+  }, [containersData, engine, setSearchParams])
 
   const waitingList = containersData?.waiting ?? []
   const storedList = containersData?.stored ?? []

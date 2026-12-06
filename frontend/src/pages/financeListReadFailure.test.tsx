@@ -6,20 +6,17 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import CustomersPage from './customers'
 import FinanceTransactionsPage from './finance/transactions'
-import VouchersPage from './accounting/vouchers'
 import PaymentsView from './payments/PaymentsView'
 import { useAuthStore } from '@/store/authStore'
 
-const fixture = vi.hoisted(() => ({ list: vi.fn(), reconciliation: vi.fn(), voucher: vi.fn(), trace: vi.fn() }))
+const fixture = vi.hoisted(() => ({ list: vi.fn(), trace: vi.fn() }))
 vi.mock('@/api/customers', async original => ({ ...await original<typeof import('@/api/customers')>(), getCustomersApi: fixture.list }))
 vi.mock('@/api/finance', async original => ({ ...await original<typeof import('@/api/finance')>(), getAccountTransactionsApi: fixture.list, getActiveAccountsApi: async () => [], getSupplierRefundTraceApi: fixture.trace }))
-vi.mock('@/api/accounting', async original => ({ ...await original<typeof import('@/api/accounting')>(), getVouchersApi: fixture.list, getAccountFlatApi: async () => [], getReconciliationApi: fixture.reconciliation, getVoucherApi: fixture.voucher }))
 vi.mock('@/api/payments', async original => ({ ...await original<typeof import('@/api/payments')>(), getPaymentsApi: fixture.list }))
 
 const samples = [
   { path: '/customers', Component: CustomersPage, prefix: 'customers' },
   { path: '/finance/transactions', Component: FinanceTransactionsPage, prefix: 'finance-account-transactions' },
-  { path: '/accounting/vouchers', Component: VouchersPage, prefix: 'acct-vouchers' },
   { path: '/payments/receivable', Component: () => <PaymentsView type={2} />, prefix: 'payments' },
   { path: '/payments/payable', Component: () => <PaymentsView type={1} />, prefix: 'payments' },
 ]
@@ -28,8 +25,7 @@ const success = (rows: object[] = []) => ({ list: rows, pagination: { total: row
 const flush = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) }) }
 const button = (host: ParentNode, text: string) => [...host.querySelectorAll('button')].find(button => button.textContent?.trim() === text)
 beforeEach(() => {
-  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true }); fixture.list.mockReset(); fixture.reconciliation.mockReset(); fixture.voucher.mockReset(); fixture.trace.mockReset()
-  fixture.reconciliation.mockResolvedValue({ items: [] })
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true }); fixture.list.mockReset(); fixture.trace.mockReset()
   useAuthStore.setState({ token: 'offline-fixture', user: { id: 9, username: 'fixture', realName: 'fixture', roleId: 1, roleName: 'fixture', permissions: [] } })
 })
 afterEach(() => { useAuthStore.setState({ user: null, token: null }); localStorage.clear() })
@@ -75,33 +71,6 @@ test.each(samples)('$path 缓存刷新失败隐去旧表/汇总并提供重试',
     expect(host.textContent).not.toMatch(/共\s*1/)
     expect(host.textContent).not.toContain('期间收入')
     expect(button(host, '重试')).toBeTruthy()
-  })
-})
-
-test('凭证勾稽刷新失败不继续显示缓存的勾稽一致', async () => {
-  fixture.list.mockResolvedValue(success())
-  fixture.reconciliation.mockResolvedValue({ items: [{ name: '库存', matched: true, voucher: 99, business: 99, diff: 0 }] })
-  await page(samples[2], async (host, cache) => {
-    expect(host.textContent).toContain('勾稽一致')
-    fixture.reconciliation.mockRejectedValue(new Error('勾稽失败夹具'))
-    await act(async () => { await cache.refetchQueries({ predicate: query => query.queryKey.includes('reconciliation') }) }); await flush()
-    expect(host.textContent).toContain('勾稽失败夹具')
-    expect(host.textContent).not.toContain('勾稽一致')
-  })
-})
-
-test('凭证详情读取失败有明确错误和重试，不一直加载；重试可恢复分录', async () => {
-  fixture.list.mockResolvedValue(success([row])); fixture.voucher.mockRejectedValue(new Error('凭证详情失败夹具'))
-  await page(samples[2], async host => {
-    await act(async () => button(host, '查看')!.click()); await flush()
-    expect(document.body.textContent).toContain('凭证详情失败夹具')
-    const dialog = document.querySelector('[role="dialog"]')!
-    expect(dialog.textContent).not.toContain('加载中…')
-    expect(button(dialog, '重试')).toBeTruthy()
-    fixture.voucher.mockResolvedValue({ ...row, entries: [] })
-    await act(async () => button(dialog, '重试')!.click()); await flush()
-    expect(dialog.textContent).toContain('旧缓存单')
-    expect(dialog.textContent).toContain('合计')
   })
 })
 

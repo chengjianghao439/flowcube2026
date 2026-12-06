@@ -6,17 +6,14 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, within } from '@testing-library/dom'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { chooseSelectOption } from '@/test/chooseSelectOption'
-import PeriodsPage from './accounting/periods'
-import LedgerPage from './accounting/ledger'
 import PdaDevicesPage from './settings/pda-devices'
 import AbcPage from './stockcheck/abc'
 import CarrierAccountsPage from './carrier-accounts'
 
 const read = vi.hoisted(() => ({
-  periods: vi.fn(), trial: vi.fn(), ledger: vi.fn(), devices: vi.fn(), warehouses: vi.fn(),
+  devices: vi.fn(), warehouses: vi.fn(),
   abc: vi.fn(), rules: vi.fn(), coverage: vi.fn(), carriers: vi.fn(), binding: vi.fn(),
 }))
-vi.mock('@/api/accounting', () => ({ getPeriodsApi: read.periods, getTrialBalanceApi: read.trial, getAccountLedgerApi: read.ledger }))
 vi.mock('@/api/stockcheck', () => ({ getAbcListApi: read.abc, getCycleRulesApi: read.rules, getCoverageApi: read.coverage }))
 vi.mock('@/api/pda-devices', () => ({ listPdaDevicesApi: read.devices }))
 vi.mock('@/api/warehouses', () => ({ getWarehousesActiveApi: read.warehouses }))
@@ -57,45 +54,6 @@ async function retry(scope: HTMLElement = host) {
 async function refresh(key: string[]) {
   await act(async () => { await cache.invalidateQueries({ queryKey: key }) })
 }
-
-it('会计期间首次失败和刷新失败均可原位重试，成功后才显示条数与结账操作', async () => {
-  read.periods.mockRejectedValueOnce(failure).mockResolvedValue([{ period: '202611', closed: false, closingStatus: 'not_required' }])
-  await render(<PeriodsPage />)
-  await within(host).findByText('会计期间加载失败')
-  expect(host.textContent).not.toContain('暂无数据')
-  await retry()
-  await within(host).findByRole('button', { name: '结账 2026 年 11 月' })
-  read.periods.mockRejectedValueOnce(failure)
-  await refresh(['accounting-periods'])
-  await within(host).findByText('会计期间加载失败')
-  expect(within(host).queryByRole('button', { name: '结账 2026 年 11 月' })).toBeNull()
-  expect(host.textContent).not.toContain('共 1 个')
-  await retry()
-  await within(host).findByText('共 1 个')
-})
-
-it('试算与明细账分别重试原期间和科目，失败时不呈现空账、平衡或持续加载', async () => {
-  const row = { accountId: 7, code: '1001', name: '合成现金科目', categoryName: '资产', isLeaf: true }
-  read.trial.mockRejectedValueOnce(failure).mockResolvedValue({ list: [row], balanced: { period: true, closing: true } })
-  read.ledger.mockRejectedValueOnce(failure).mockResolvedValue({ openingBalance: 25, closingBalance: 25, list: [] })
-  await render(<LedgerPage />)
-  await within(host).findByText('试算平衡表加载失败')
-  expect(host.textContent).not.toContain('该期间暂无发生额')
-  await retry()
-  await click(await within(host).findByRole('button', { name: /合成现金科目/ }))
-  const dialog = await within(document.body).findByRole('dialog')
-  await within(dialog).findByText('明细账加载失败')
-  expect(dialog.textContent).not.toContain('加载中')
-  await retry(dialog)
-  await within(dialog).findByText('期末余额')
-  expect(read.ledger.mock.calls[1]).toEqual(read.ledger.mock.calls[0])
-  await click(within(dialog).getByText('关闭', { selector: 'button' }))
-  read.trial.mockRejectedValueOnce(failure)
-  await refresh(['acct-ledger'])
-  await within(host).findByText('试算平衡表加载失败')
-  expect(within(host).queryByText('试算平衡')).toBeNull()
-  expect(host.textContent).not.toContain(row.name)
-})
 
 it('设备列表查询保留关键词，首次失败和刷新失败不显示空态或旧设备操作', async () => {
   const device = { id: 7, deviceName: '合成手持机', deviceCode: 'PDA007', status: 'active' }

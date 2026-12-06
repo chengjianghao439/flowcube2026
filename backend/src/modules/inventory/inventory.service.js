@@ -280,6 +280,9 @@ async function changeStock({ type, productId, warehouseId, supplierId, quantity,
       resourceId: productId,
     })
     await conn.commit()
+    try {
+      require('../fulfillment/fulfillment.refresh').notifyFulfillment('stock', `${Number(productId)}:${Number(warehouseId)}`)
+    } catch { /* 履约刷新不阻断已提交库存变动 */ }
     return { beforeQty: before, afterQty: after }
   } catch (err) {
     await conn.rollback()
@@ -397,6 +400,14 @@ async function getOverview({ page=1, pageSize=20, keyword='', warehouseId=null, 
     baseParams,
   )
 
+  const pairs = rows.map(r => ({ productId: Number(r.product_id), warehouseId: Number(r.warehouse_id) }))
+  const [expected, extraSupply] = pairs.length
+    ? await Promise.all([
+      getExpectedStock(pool, pairs, { includePendingApproval: true }),
+      require('../../utils/supplyDemandProjection').getExtraSupplyDemandByPairs(pool, pairs),
+    ])
+    : [{ byPair: new Map() }, { transferInByPair: new Map() }]
+
   const totalOnHand   = Number(statsRow.total_on_hand)
   const totalReserved = Number(statsRow.total_reserved)
 
@@ -419,12 +430,18 @@ async function getOverview({ page=1, pageSize=20, keyword='', warehouseId=null, 
     list: rows.map(r => {
       const onHand   = Number(r.quantity)
       const reserved = Number(r.reserved)
+      const dimKey = `${Number(r.product_id)}:${Number(r.warehouse_id)}`
+      const poInTransit = Number(expected.byPair.get(dimKey) || 0)
+      const transferInTransit = Number(extraSupply.transferInByPair.get(dimKey) || 0)
       return {
         id:           r.id,
         productId:    r.product_id,
         productCode:  r.product_code,
         productName:  r.product_name,
         unit:         r.unit,
+        inTransitQty: Math.round((poInTransit + transferInTransit) * 100) / 100,
+        poInTransitQty: poInTransit,
+        transferInTransitQty: transferInTransit,
         articleNumber: r.article_number || null,
         spec:         r.spec || null,
         color:        r.color || null,

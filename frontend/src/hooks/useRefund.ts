@@ -35,11 +35,9 @@ export function useSubmitRefund() {
 }
 export function useExecuteRefund() {
   const qc = useQueryClient()
-  // 请求键由调用点持有（见 useIdempotentSubmit）：什么时候换键是「这笔到底做没做成」的判断，
-  // 只有调用点知道。这里只管发请求与刷新视图。
   return useMutation({
-    mutationFn: ({ id, requestKey, backfillReason }: { id: number; requestKey: string; backfillReason?: string }) =>
-      executeRefundApi(id, requestKey, backfillReason ? { reason: backfillReason } : undefined, { skipGlobalError: true }),
+    mutationFn: ({ id, requestKey }: { id: number; requestKey: string }) =>
+      executeRefundApi(id, requestKey, { skipGlobalError: true }),
     onSuccess: () => invalidateFinance(qc),
   })
 }

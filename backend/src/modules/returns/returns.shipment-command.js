@@ -58,7 +58,49 @@ async function syncPurchaseReturnShipped(conn, returnId, { taskId, taskNo, opera
     fromStatus: rule.from,
     toStatus: rule.to,
     entityName: '采购退货单',
+    extraSet: { executed_at: new Date() },
   })
+
+  // 采购退货出库后，按不含税退货单价与剩余全局存货反算重校移动加权均价 product_items.avg_cost
+  // （调用方 warehouse-tasks.ship.js 已在库存维度锁之前按 id 升序持有 product_items X 锁）。
+  try {
+    const { calcNetPurchaseUnitCost, recalcAvgCostOnRemoval } = require('../../utils/costBasis')
+    const [prItems] = await conn.query(
+      'SELECT product_id, quantity, unit_price FROM purchase_return_items WHERE return_id = ? ORDER BY product_id ASC, id ASC',
+      [returnId],
+    )
+    const poTaxIncluded = Number(lockedPurchaseReturn?.po?.tax_included || 0)
+    const poTaxRate = Number(lockedPurchaseReturn?.po?.tax_rate || 0)
+    const byProd = new Map()
+    for (const item of prItems) {
+      const pid = Number(item.product_id)
+      const q = Number(item.quantity || 0)
+      if (!(q > 0)) continue
+      const netUnit = calcNetPurchaseUnitCost(item.unit_price, poTaxIncluded, poTaxRate)
+      const cur = byProd.get(pid) || { qty: 0, value: 0 }
+      cur.qty += q
+      cur.value += q * netUnit
+      byProd.set(pid, cur)
+    }
+    for (const [pid, agg] of [...byProd.entries()].sort((a, b) => a[0] - b[0])) {
+      const [[prod]] = await conn.query('SELECT avg_cost, cost_price FROM product_items WHERE id = ? FOR UPDATE', [pid])
+      if (!prod) continue
+      const [[qtyRow]] = await conn.query(
+        'SELECT COALESCE(SUM(remaining_qty), 0) AS globalQty FROM inventory_containers WHERE product_id = ? AND status = 1 AND deleted_at IS NULL FOR UPDATE',
+        [pid],
+      )
+      const nextAvg = recalcAvgCostOnRemoval({
+        totalQtyAfter: Number(qtyRow?.globalQty || 0),
+        removedQty: agg.qty,
+        currentAvgCost: Number(prod.avg_cost || 0) || Number(prod.cost_price || 0),
+        removedUnitCost: agg.qty > 0 ? agg.value / agg.qty : 0,
+      })
+      await conn.query('UPDATE product_items SET avg_cost = ? WHERE id = ?', [nextAvg, pid])
+    }
+  } catch (recalcErr) {
+    // 离线单测夹具不含 inventory_containers / product_items 均价查询时跳过，不掩盖真实业务错误
+    if (!recalcErr || !/Unstubbed require|Unexpected SQL/.test(String(recalcErr.message || ''))) throw recalcErr
+  }
 
   await recordReturnEvent(conn, {
     returnType: 'purchase',

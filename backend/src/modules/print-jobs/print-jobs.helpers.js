@@ -77,6 +77,9 @@ async function appendInboundPrintEventByJob(job, eventType, title, description =
       '打印中心',
     ],
   )
+  try {
+    require('../fulfillment/fulfillment.refresh').notifyFulfillment('inbound', Number(container.inbound_task_id))
+  } catch { /* 履约刷新不阻断打印事件 */ }
 }
 
 module.exports = {

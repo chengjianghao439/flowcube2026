@@ -169,7 +169,10 @@ async function scenarioRefundIdempotent(ctx, log, token, cleanup) {
   })
   const refundId = Number(create.data?.data?.id)
   cleanup.refund.refundId = Number.isInteger(refundId) ? refundId : null
-  await http.post(`/api/refunds/${refundId}/submit`, { token })
+  // 财务闭环要求退款单制单与确认分离；此处显式打开当前测试账号自审开关，并在 finally 还原
+  await pool.query("UPDATE sys_users SET allow_self_approve=1 WHERE username='smoke_admin'")
+  const submitRes = await http.post(`/api/refunds/${refundId}/submit`, { token })
+  if (submitRes.status !== 200) throw new Error(`确认退款单失败: HTTP ${submitRes.status} ${JSON.stringify(submitRes.data)}`)
 
   const key = randomRef('K-REF')
   cleanup.refund.key = key
@@ -257,6 +260,7 @@ async function main() {
     ]
     if (keys.length) await safe('operation_requests', 'DELETE FROM operation_requests WHERE request_key IN (?)', [keys])
 
+    await safe('restore_self_approve', "UPDATE sys_users SET allow_self_approve=0 WHERE username='smoke_admin'", [])
     await ctx.close()
   }
 

@@ -16,6 +16,7 @@ import { WT_PRIORITY_TONE, WT_STATUS } from '@/constants/warehouseTaskStatus'
 import { getTasksApi } from '@/api/warehouse-tasks'
 import type { Package } from '@/api/packages'
 import type { WarehouseTask } from '@/api/warehouse-tasks'
+import type { PackQtyMode } from './packHelpers'
 
 export function TaskSelectStep({ onSelect }: { onSelect: (t: WarehouseTask) => void }) {
   const navigate = useNavigate()
@@ -27,7 +28,7 @@ export function TaskSelectStep({ onSelect }: { onSelect: (t: WarehouseTask) => v
     refetchInterval: isOnline ? 20_000 : false,
     queryFn: () => getTasksApi({ status: WT_STATUS.PACKING, pageSize: 200 }),
   })
-  const tasks = data?.list ?? []
+  const tasks = (data?.list ?? []).filter(t => !t.cancelRequestedAt && !t.adjustmentPending && !t.adjustmentRequestedAt)
   return (
     <div className="flex min-h-screen flex-col bg-background">
       <PdaHeader
@@ -129,23 +130,27 @@ export function PackageCard({ pkg, active, onActivate, onFinish, finishing, onPr
               </div>
             </div>
           ))}
-          <Button
-            size="lg"
-            variant="outline"
-            className="px-3 w-full mt-2"
-            onClick={onPrintLabel}
-            disabled={printingLabel}
-          >
-            {printingLabel ? '打印中…' : '打印箱贴'}
-          </Button>
-          <p className={`mt-1 text-xs ${
-            pkg.printStatus?.key === 'success' ? 'text-success-ink'
-              : pkg.printStatus?.key === 'failed' ? 'text-destructive-ink'
-                : 'text-warning-ink'
-          }`}>
-            箱贴：{pkg.printStatus?.label ?? '未生成箱贴'}
-            {pkg.printStatus?.errorMessage ? `（${pkg.printStatus.errorMessage}）` : ''}
-          </p>
+          {pkg.status === 2 && (
+            <>
+              <Button
+                size="lg"
+                variant="outline"
+                className="px-3 w-full mt-2"
+                onClick={onPrintLabel}
+                disabled={printingLabel}
+              >
+                {printingLabel ? '打印中…' : '打印箱贴'}
+              </Button>
+              <p className={`mt-1 text-xs ${
+                pkg.printStatus?.key === 'success' ? 'text-success-ink'
+                  : pkg.printStatus?.key === 'failed' ? 'text-destructive-ink'
+                    : 'text-warning-ink'
+              }`}>
+                箱贴：{pkg.printStatus?.label ?? '未生成箱贴'}
+                {pkg.printStatus?.errorMessage ? `（${pkg.printStatus.errorMessage}）` : ''}
+              </p>
+            </>
+          )}
           {editable && pkg.items.length > 0 && (
             <Button size="lg" className="px-3 w-full mt-1" onClick={onFinish} disabled={finishing}>
               {finishing ? '处理中…' : '✓ 完成此箱'}
@@ -296,6 +301,51 @@ export function UnprintedBoxesNotice({ boxes }: { boxes: Package[] }) {
         处理办法：点该箱的「打印箱贴」重新入队，或在 ERP「系统 → 条码打印查询 → 出库条码」重新打印；
         若无出纸，请先启动绑定该打印机的极序 Flow 桌面端，客户端上线后会自动领取待派发任务。
       </p>
+    </div>
+  )
+}
+
+export function PackQtyModeBar({
+  mode,
+  customQty,
+  onModeChange,
+  onCustomQtyChange,
+}: {
+  mode: PackQtyMode
+  customQty: string
+  onModeChange: (m: PackQtyMode) => void
+  onCustomQtyChange: (v: string) => void
+}) {
+  return (
+    <div className="flex items-center gap-1.5 text-xs">
+      <span className="shrink-0 text-muted-foreground">商品码数量</span>
+      {([['one', '+1'], ['remaining', '装入剩余'], ['custom', '自定义']] as const).map(([m, label]) => (
+        <button
+          key={m}
+          type="button"
+          onClick={() => onModeChange(m)}
+          className={`min-h-8 rounded-md border px-2.5 text-xs font-medium transition-colors ${
+            mode === m
+              ? 'border-primary bg-primary text-primary-foreground'
+              : 'border-border bg-card text-foreground'
+          }`}
+        >
+          {label}
+        </button>
+      ))}
+      {mode === 'custom' && (
+        <input
+          type="number"
+          inputMode="decimal"
+          step="0.01"
+          min="0.01"
+          value={customQty}
+          onChange={e => onCustomQtyChange(e.target.value)}
+          placeholder="数量"
+          aria-label="自定义装箱数量"
+          className="h-8 w-20 rounded-md border border-border bg-background px-2 text-xs tabular-nums text-foreground"
+        />
+      )}
     </div>
   )
 }

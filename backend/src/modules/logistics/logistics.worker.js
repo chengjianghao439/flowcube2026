@@ -49,7 +49,11 @@ async function runFetchWaybills() {
               c.credential_ref, c.monthly_account, c.net_site_code
        FROM logistics_waybills w
        JOIN carriers c ON c.id = w.carrier_id
+       LEFT JOIN packages p ON p.id = w.package_id
+       LEFT JOIN warehouse_tasks wt ON wt.id = w.warehouse_task_id
        WHERE c.waybill_enabled = 1 AND w.platform_code IS NOT NULL AND w.platform_code NOT IN ('sf','deppon')
+         AND (w.package_id IS NULL OR p.status = 2)
+         AND (w.warehouse_task_id IS NULL OR (wt.deleted_at IS NULL AND wt.status <> 8 AND wt.cancel_requested_at IS NULL AND wt.adjustment_requested_at IS NULL))
          AND (
            w.status = ?
            OR (w.status = ? AND w.retry_count < ? AND (w.last_tried_at IS NULL OR w.last_tried_at < NOW() - INTERVAL ? SECOND))

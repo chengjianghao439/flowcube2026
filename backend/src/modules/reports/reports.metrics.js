@@ -30,8 +30,8 @@ async function purchaseStats(params) {
   const { byMonth, bySupplier, byProduct } = await fetchPurchaseStatsRows(params)
   return {
     byMonth: byMonth.map(r => ({ month: r.month, orderCount: +r.order_count, totalAmount: +r.total_amount, receivedAmount: +r.received_amount })),
-    bySupplier: bySupplier.map(r => ({ supplierName: r.supplier_name, orderCount: +r.order_count, totalAmount: +r.total_amount, receivedAmount: +r.received_amount })),
-    byProduct: byProduct.map(r => ({ productCode: r.product_code, productName: r.product_name, articleNumber: r.article_number || null, spec: r.spec || null, color: r.color || null, totalQty: +r.total_qty, totalAmount: +r.total_amount })),
+    bySupplier: bySupplier.map(r => ({ supplierId: r.supplier_id != null ? Number(r.supplier_id) : undefined, supplierName: r.supplier_name, orderCount: +r.order_count, totalAmount: +r.total_amount, receivedAmount: +r.received_amount })),
+    byProduct: byProduct.map(r => ({ productId: r.product_id != null ? Number(r.product_id) : undefined, productCode: r.product_code, productName: r.product_name, articleNumber: r.article_number || null, spec: r.spec || null, color: r.color || null, totalQty: +r.total_qty, totalAmount: +r.total_amount })),
   }
 }
 
@@ -369,7 +369,7 @@ async function profitAnalysis(params = {}) {
       estimatedCostAmount: safeNum(row.estimated_cost_amount),
       missingCostLineCount: Number(row.missing_cost_line_count || 0),
       costBasis: costBasisOf(row),
-      path: '/products',
+      path: `/products/${row.id}`,
     })),
     stockValue: stockRows.map(row => ({
       id: Number(row.id),
@@ -383,7 +383,7 @@ async function profitAnalysis(params = {}) {
       warehouseName: row.warehouse_name,
       totalQty: safeNum(row.total_qty),
       totalValue: safeNum(row.total_value),
-      path: '/inventory/overview',
+      path: `/inventory/overview?keyword=${encodeURIComponent(row.code || row.name)}&warehouseId=${row.warehouse_id}&warehouseName=${encodeURIComponent(row.warehouse_name || '')}`,
     })),
     slowMoving: slowRows.map(row => ({
       id: Number(row.id),
@@ -397,7 +397,7 @@ async function profitAnalysis(params = {}) {
       stockValue: safeNum(row.stock_value),
       lastOutboundAt: row.last_outbound_at || null,
       outbound90d: safeNum(row.outbound_90d),
-      path: '/inventory/overview',
+      path: `/inventory/overview?keyword=${encodeURIComponent(row.code || row.name)}`,
     })),
   }
 }

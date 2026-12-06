@@ -146,6 +146,28 @@ async function createFreightBill({ carrierId, trackingNo, waybillId = null, bill
   finally { conn.release() }
 }
 
+function periodEndDate(billPeriod) {
+  const [y, m] = String(billPeriod).split('-').map(Number)
+  const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate()
+  return `${y}-${String(m).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`
+}
+
+/** 批量导入运费账单（JSON 数组，逐条幂等 upsert） */
+async function importFreightBills(bills = []) {
+  if (!Array.isArray(bills) || !bills.length) throw new AppError('请提供至少一条运费账单', 400)
+  if (bills.length > 500) throw new AppError('单次最多批量导入 500 条运费账单', 400)
+  const results = { imported: 0, errors: [] }
+  for (let i = 0; i < bills.length; i += 1) {
+    try {
+      await createFreightBill({ ...bills[i], source: bills[i].source || 'batch_import' })
+      results.imported += 1
+    } catch (err) {
+      results.errors.push({ index: i + 1, trackingNo: bills[i]?.trackingNo || '', message: err.message })
+    }
+  }
+  return results
+}
+
 // ─── 汇总生成对承运商的应付 ────────────────────────────────────────────────────
 async function listSettlements({ page = 1, pageSize = 20, carrierId = null, billPeriod = '' } = {}) {
   if (![page, pageSize].every(v => Number.isSafeInteger(Number(v)) && Number(v) > 0)) throw new AppError('分页参数无效', 400)
@@ -173,13 +195,6 @@ function assertBillPeriod(period) {
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(period)) throw new AppError('账期格式应为 YYYY-MM', 400)
 }
 
-// 未挂单据的运费应付在各账套按 created_at 投影。核实该日期涉及的所有已封存账套。
-async function assertFreightPostingOpen(conn, date) {
-  const period = (date instanceof Date ? beijingTodayYmd(date) : String(date)).slice(0,7).replace('-','')
-  const [[closed]] = await conn.query('SELECT company_id FROM acct_periods WHERE period=? AND status=2 LIMIT 1 FOR SHARE',[period])
-  if (closed) throw new AppError(`账套 ${closed.company_id} 的 ${period} 期间已结账，无法变更该笔运费应付`,409,'FINANCE_PERIOD_CLOSED')
-}
-
 /**
  * 生成/重算某承运商某账期的运费应付。全量重算幂等（按当前所有寄付账单 SUM 覆盖）。
  * @returns 生成的汇总单
@@ -193,8 +208,6 @@ async function generateSettlement({ carrierId, billPeriod }, { createdBy = null 
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    // 先锁住会读取共享应付来源的账套，再锁承运商、成员与应付；期间状态不可在本事务中途改变。
-    await conn.query('SELECT id FROM acct_companies ORDER BY id FOR SHARE')
     const [[carrier]] = await conn.query('SELECT id, name FROM carriers WHERE id = ? AND deleted_at IS NULL FOR UPDATE', [cid])
     if (!carrier) throw new AppError('承运商不存在', 404)
 
@@ -251,35 +264,45 @@ async function generateSettlement({ carrierId, billPeriod }, { createdBy = null 
     //    id 撞车、ON DUPLICATE 误改真实采购应付。手工/非单据应付一律 order_id=NULL（多个 NULL 不冲突，
     //    见 payments.service.js:130 与迁移 145），幂等改由 settlement.payment_record_id 承接（按 id 定位重算）。
     const due = buildDueDateSql(SETTLEMENT_TYPE.MONTHLY, 30, null)
+    const bizDate = periodEndDate(period)
     let paymentRecordId = settlement.payment_record_id || null
-    // 重算既有账款时**不动** debit_account_code：任务 3b 上线前的历史记录本列是 NULL，
-    // 这里顺手补 6601 就等于替财务把「历史未分类」判成了「运费」——属于被明令禁止的自动回填。
-    // 历史行保持 NULL → 勾稽按待处理差异报出，待人工确认后再走补录通道。
+    let linkedStmtIds = []
     if (paymentRecordId) {
-      const [[old]] = await conn.query('SELECT total_amount,paid_amount,created_at FROM payment_records WHERE id = ? FOR UPDATE', [paymentRecordId])
+      const [stmtRows] = await conn.query(
+        'SELECT DISTINCT statement_id FROM reconciliation_statement_items WHERE record_id = ? ORDER BY statement_id',
+        [paymentRecordId],
+      )
+      linkedStmtIds = stmtRows.map(s => Number(s.statement_id))
+      for (const sid of linkedStmtIds) {
+        await conn.query('SELECT id FROM reconciliation_statements WHERE id = ? FOR UPDATE', [sid])
+      }
+      const [[old]] = await conn.query('SELECT total_amount,paid_amount,COALESCE(business_date, created_at) AS post_date FROM payment_records WHERE id = ? FOR UPDATE', [paymentRecordId])
       if (old) {
         const paid = storedCashCents(old.paid_amount,'运费应付已付额')
         if (totalCents < paid) throw new AppError('新汇总金额低于已付运费，请先核对账款',409,'FREIGHT_TOTAL_BELOW_PAID')
         if (storedCashCents(old.total_amount,'原运费应付') !== totalCents) {
-          await assertFreightPostingOpen(conn, old.created_at)
           await conn.query(
-            'UPDATE payment_records SET total_amount=?,balance=?,confirm_status=0,status=? WHERE id=?',
-            [total,cashText(totalCents-paid),paid===totalCents ? 3 : paid>0n ? 2 : 1,paymentRecordId])
+            'UPDATE payment_records SET total_amount=?,balance=?,confirm_status=0,status=?,business_date=COALESCE(business_date,?) WHERE id=?',
+            [total,cashText(totalCents-paid),paid===totalCents ? 3 : paid>0n ? 2 : 1,bizDate,paymentRecordId])
         }
       } else {
         paymentRecordId = null // 应付记录被删，重建
       }
     }
     if (!paymentRecordId && totalCents > 0n) {
-      const createdAt = new Date()
-      await assertFreightPostingOpen(conn,createdAt)
       const [ins] = await conn.query(
         `INSERT INTO payment_records
-           (type, order_id, order_no, party_name, total_amount, paid_amount, balance, status, confirm_status, settlement_type, due_date, debit_account_code, created_at)
-         VALUES (1, NULL, ?, ?, ?, 0, ?, 1, 0, ?, ${due.expr}, ?, ?)`,
-        [settlement.settlement_no, carrier.name, total, total, SETTLEMENT_TYPE.MONTHLY, ...due.params, FREIGHT_DEBIT_ACCOUNT, createdAt],
+           (type, order_id, order_no, party_name, total_amount, paid_amount, balance, status, confirm_status, settlement_type, due_date, business_date, debit_account_code, created_at)
+         VALUES (1, NULL, ?, ?, ?, 0, ?, 1, 0, ?, ${due.expr}, ?, ?, NOW())`,
+        [settlement.settlement_no, carrier.name, total, total, SETTLEMENT_TYPE.MONTHLY, ...due.params, bizDate, FREIGHT_DEBIT_ACCOUNT],
       )
       paymentRecordId = ins.insertId
+    }
+    if (linkedStmtIds.length) {
+      const statementSvc = require('../payments/reconciliation-statements.service')
+      for (const sid of linkedStmtIds) {
+        await statementSvc.refreshSettlement(conn, sid, { cashOnly: true })
+      }
     }
 
     await conn.query(
@@ -305,6 +328,7 @@ async function generateSettlement({ carrierId, billPeriod }, { createdBy = null 
 module.exports = {
   listFreightBills,
   createFreightBill,
+  importFreightBills,
   listSettlements,
   generateSettlement,
 }

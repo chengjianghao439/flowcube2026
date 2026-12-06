@@ -123,14 +123,12 @@ test('商品导入模板列数与 importBudget 预算严格一致（13 列）', 
   assert.deepEqual(rows[0].slice(10), ['商品分类', '供应商', '条码'])
 })
 
-test('采购、销售改单与凭证分录使用判空后的批量 VALUES ? 写入', () => {
+test('采购与销售改单使用判空后的批量 VALUES ? 写入', () => {
   const purchaseSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/purchase/purchase.service.js'), 'utf8')
   const saleSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/sale/sale.service.js'), 'utf8')
-  const voucherSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/accounting/voucher-engine.js'), 'utf8')
 
   assert.match(purchaseSrc, /INSERT INTO purchase_order_items \([^)]+\) VALUES \?/)
   assert.match(saleSrc, /INSERT INTO sale_order_items \([^)]+\) VALUES \?/)
-  assert.match(voucherSrc, /INSERT INTO acct_voucher_entries[\s\S]*VALUES \?/)
 })
 
 test('导出路由已补齐 /products、/stockcheck 与 /warehouse-tasks 且带准确权限', () => {

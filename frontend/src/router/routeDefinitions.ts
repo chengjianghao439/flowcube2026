@@ -8,7 +8,7 @@ export type RouteTabIdentity =
   | { kind: 'full-url' }
   | { kind: 'query-keys'; keys: string[] }
 
-export type RouteComponentKey = 'AssistantPage' | 'KnowledgePage' | 'HrPayrollPage' | 'WarehouseShippingPage' | 'SupplierRefundPage' | 'SupplierRefundCreatePage' | 'RefundRecoveryPage' | 'HandlingScrapPage' | 'DisposalRecoveryPage' | 'RepeatSaleRecoveryPage' | 'PartyLedgerPage' | 'DashboardPage' | 'SalePage' | 'SaleFormPage' | 'PurchasePage' | 'PurchaseFormPage' | 'ProductPage' | 'KitsPage' | 'PriceChangePage' | 'ProductFormPage' | 'CategoryPage' | 'WarehouseStructurePage' | 'InventoryPage' | 'InventoryTracePage' | 'PlasticBoxesPage' | 'StockcheckPage' | 'AbcClassPage' | 'DisposalPage' | 'ProcurementPlanListPage' | 'ProcurementPlanDetailPage' | 'TransferPage' | 'TransferFormPage' | 'InboundTasksPage' | 'InboundTaskCreatePage' | 'InboundTaskEditPage' | 'InboundTaskDetailPage' | 'PickingWavesPage' | 'CustomersPage' | 'CarriersPage' | 'CarrierAccountsPage' | 'LogisticsPage' | 'LogisticsDetailPage' | 'FreightReconciliationPage' | 'SuppliersPage' | 'ReturnsPage' | 'PurchaseReturnFormPage' | 'SaleReturnFormPage' | 'PayablePage' | 'ReceivablePage' | 'UsersPage' | 'DepartmentsPage' | 'ApprovalFlowsPage' | 'ApprovalPendingPage' | 'PermissionsPage' | 'CompanyInfoPage' | 'SettingsPage' | 'BarcodePrintQueryPage' | 'OplogsPage' | 'ReportsPage' | 'RoleWorkbenchPage' | 'FinanceDashboardPage' | 'FinanceAccountsPage' | 'FinanceTransactionsPage' | 'ExpenseClaimsPage' | 'ExpenseCategoriesPage' | 'AcctAccountsPage' | 'AcctVouchersPage' | 'AcctLedgerPage' | 'AcctReportsPage' | 'AcctInvoicesPage' | 'RefundsPage' | 'CreditOverridesPage' | 'AcctPeriodsPage' | 'AcctBackfillsPage' | 'AcctConsolidationPage' | 'AcctTaxPage' | 'FixedAssetsPage' | 'AvgCostReconciliationPage' | 'ReconciliationPayablePage' | 'ReconciliationReceivablePage' | 'ProfitAnalysisPage' | 'KpiPage' | 'ReplenishmentPage' | 'InventoryAgingPage' | 'WavePerformancePage' | 'PdaAnomalyPage' | 'WarehouseOpsPage' | 'PrintTemplatesPage' | 'PrintTemplateEditorPage' | 'PrintersPage' | 'PdaDevicesPage' | 'PortalStatementsPage'
+export type RouteComponentKey = 'AssistantPage' | 'KnowledgePage' | 'HrPayrollPage' | 'WarehouseShippingPage' | 'SupplierRefundPage' | 'SupplierRefundCreatePage' | 'RefundRecoveryPage' | 'HandlingScrapPage' | 'DisposalRecoveryPage' | 'RepeatSaleRecoveryPage' | 'PartyLedgerPage' | 'DashboardPage' | 'SalePage' | 'SaleFormPage' | 'PurchasePage' | 'PurchaseFormPage' | 'ProductPage' | 'KitsPage' | 'PriceChangePage' | 'ProductFormPage' | 'CategoryPage' | 'WarehouseStructurePage' | 'InventoryPage' | 'InventoryTracePage' | 'PlasticBoxesPage' | 'StockcheckPage' | 'AbcClassPage' | 'DisposalPage' | 'ProcurementPlanListPage' | 'ProcurementPlanDetailPage' | 'TransferPage' | 'TransferFormPage' | 'InboundTasksPage' | 'InboundTaskCreatePage' | 'InboundTaskEditPage' | 'InboundTaskDetailPage' | 'PickingWavesPage' | 'CustomersPage' | 'CarriersPage' | 'CarrierAccountsPage' | 'LogisticsPage' | 'LogisticsDetailPage' | 'FreightReconciliationPage' | 'SuppliersPage' | 'ReturnsPage' | 'PurchaseReturnFormPage' | 'SaleReturnFormPage' | 'PayablePage' | 'ReceivablePage' | 'UsersPage' | 'DepartmentsPage' | 'ApprovalFlowsPage' | 'ApprovalPendingPage' | 'PermissionsPage' | 'CompanyInfoPage' | 'SettingsPage' | 'BarcodePrintQueryPage' | 'OplogsPage' | 'ReportsPage' | 'RoleWorkbenchPage' | 'FinanceDashboardPage' | 'FinanceAccountsPage' | 'FinanceTransactionsPage' | 'ExpenseClaimsPage' | 'ExpenseCategoriesPage' | 'InvoiceTrackingPage' | 'RefundsPage' | 'CreditOverridesPage' | 'AvgCostReconciliationPage' | 'ReconciliationPayablePage' | 'ReconciliationReceivablePage' | 'ProfitAnalysisPage' | 'KpiPage' | 'ReplenishmentPage' | 'InventoryAgingPage' | 'WavePerformancePage' | 'PdaAnomalyPage' | 'WarehouseOpsPage' | 'PrintTemplatesPage' | 'PrintTemplateEditorPage' | 'PrintersPage' | 'PdaDevicesPage' | 'PortalStatementsPage'
 
 type RouteNavMeta =
   | { kind: 'link'; label: string; order: number; iconKey?: string }
@@ -411,7 +411,7 @@ export const routeRegistry: RouteRegistryEntry[] = [
   {
     path: '/reports/reconciliation/payable',
     title: '供应商月结对账',
-    permission: PERMISSIONS.REPORT_VIEW,
+    permission: [PERMISSIONS.PAYMENT_VIEW, PERMISSIONS.REPORT_VIEW],
     componentKey: 'ReconciliationPayablePage',
     keepAlive: true,
     tabIdentity: pathnameIdentity,
@@ -421,7 +421,7 @@ export const routeRegistry: RouteRegistryEntry[] = [
   {
     path: '/reports/reconciliation/receivable',
     title: '客户月结对账',
-    permission: PERMISSIONS.REPORT_VIEW,
+    permission: [PERMISSIONS.PAYMENT_VIEW, PERMISSIONS.REPORT_VIEW],
     componentKey: 'ReconciliationReceivablePage',
     keepAlive: true,
     tabIdentity: pathnameIdentity,
@@ -482,44 +482,12 @@ export const routeRegistry: RouteRegistryEntry[] = [
     nav: { kind: 'menu', group: '财务', section: '费用', order: 70 },
   },
 
-  // ── 会计（按启用精简策略：仅保留发票管理入财务菜单，重型总账/结账/报税页保留路由不进主导航） ──
-  {
-    path: '/accounting/accounts',
-    title: '会计科目表',
-    permission: PERMISSIONS.ACCOUNTING_ACCOUNT_VIEW,
-    componentKey: 'AcctAccountsPage',
-    keepAlive: true,
-    tabIdentity: pathnameIdentity,
-  },
-  {
-    path: '/accounting/vouchers',
-    title: '记账凭证',
-    permission: PERMISSIONS.ACCOUNTING_VOUCHER_VIEW,
-    componentKey: 'AcctVouchersPage',
-    keepAlive: true,
-    tabIdentity: pathnameIdentity,
-  },
-  {
-    path: '/accounting/ledger',
-    title: '总账与试算平衡',
-    permission: PERMISSIONS.ACCOUNTING_LEDGER_VIEW,
-    componentKey: 'AcctLedgerPage',
-    keepAlive: true,
-    tabIdentity: pathnameIdentity,
-  },
-  {
-    path: '/accounting/reports',
-    title: '会计报表',
-    permission: PERMISSIONS.ACCOUNTING_LEDGER_VIEW,
-    componentKey: 'AcctReportsPage',
-    keepAlive: true,
-    tabIdentity: pathnameIdentity,
-  },
+  // ── 轻量发票跟踪与工资管理（原会计总账/凭证/结账/税务/固资/补录已退役） ──
   {
     path: '/accounting/invoices',
     title: '发票管理',
     permission: PERMISSIONS.INVOICE_VIEW,
-    componentKey: 'AcctInvoicesPage',
+    componentKey: 'InvoiceTrackingPage',
     keepAlive: true,
     tabIdentity: pathnameIdentity,
     nav: { kind: 'menu', group: '财务', section: '发票与工资', order: 80 },
@@ -540,7 +508,7 @@ export const routeRegistry: RouteRegistryEntry[] = [
     componentKey: 'SupplierRefundPage',
     keepAlive: true,
     tabIdentity: pathnameIdentity,
-    nav: { kind: 'menu', group: '财务', section: '资金往来', order: 75 },
+    nav: { kind: 'menu', group: '财务', section: '往来账款', order: 26 },
   },
   {
     path: '/supplier-refunds/new',
@@ -557,50 +525,7 @@ export const routeRegistry: RouteRegistryEntry[] = [
     componentKey: 'RefundsPage',
     keepAlive: true,
     tabIdentity: pathnameIdentity,
-    // 退款单锁 payment_records/写 payment_entries/刷新对账单投影,是销售退货的钱侧配套
-    //（退货冲减账款负余额的前置）——归资金往来,不属发票税务
     nav: { kind: 'menu', group: '财务', section: '往来账款', order: 25 },
-  },
-  {
-    path: '/accounting/periods',
-    title: '会计期间与结转',
-    permission: PERMISSIONS.ACCOUNTING_LEDGER_VIEW,
-    componentKey: 'AcctPeriodsPage',
-    keepAlive: true,
-    tabIdentity: pathnameIdentity,
-  },
-  {
-    path: '/accounting/fixed-assets',
-    title: '固定资产',
-    permission: PERMISSIONS.ACCOUNTING_LEDGER_VIEW,
-    componentKey: 'FixedAssetsPage',
-    keepAlive: true,
-    tabIdentity: pathnameIdentity,
-  },
-  {
-    path: '/accounting/consolidation',
-    title: '合并报表与账套',
-    permission: PERMISSIONS.ACCOUNTING_LEDGER_VIEW,
-    componentKey: 'AcctConsolidationPage',
-    keepAlive: true,
-    tabIdentity: pathnameIdentity,
-  },
-  {
-    path: '/accounting/tax',
-    title: '报税数据',
-    permission: PERMISSIONS.ACCOUNTING_LEDGER_VIEW,
-    componentKey: 'AcctTaxPage',
-    keepAlive: true,
-    tabIdentity: pathnameIdentity,
-  },
-  {
-    path: '/accounting/backfills',
-    title: '跨期补录审批',
-    permission: [PERMISSIONS.FINANCE_PERIOD_BACKFILL, PERMISSIONS.FINANCE_PERIOD_BACKFILL_APPROVE],
-    componentKey: 'AcctBackfillsPage',
-    keepAlive: true,
-    tabIdentity: pathnameIdentity,
-    nav: { kind: 'menu', group: '财务', section: '资金往来', order: 90 },
   },
 
   // ── 报表 ──────────────────────────────────────────────

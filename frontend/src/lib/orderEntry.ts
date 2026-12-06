@@ -1,6 +1,6 @@
 import { hasQuantityPrecision } from './qtyStep'
 export interface EntryIssue { target: string; message: string; itemKey?: number }
-interface EntryItem { _key: number; productId: number; productName?: string; quantity: number; unitPrice: number }
+interface EntryItem { _key: number; productId: number; productName?: string; quantity: number; unitPrice: number; allowDecimal?: boolean }
 interface EntryInput {
   kind: 'sale' | 'purchase'
   partyId: string; partyName: string; warehouseId: string; warehouseName: string
@@ -18,7 +18,8 @@ export function collectOrderIssues(input: EntryInput): EntryIssue[] {
   input.items.forEach((item, index) => {
     const add = (field: string, message: string) => issues.push({ target: `item-${item._key}-${field}`, itemKey: item._key, message: `第 ${index + 1} 行${item.productName ? `（${item.productName}）` : ''}：${message}` })
     if (!(item.productId > 0)) { if (!sale) add('product', '请选择商品'); return }
-    if (!Number.isFinite(item.quantity) || item.quantity <= 0 || (!sale && !Number.isInteger(item.quantity))) add('quantity', sale ? '数量必须大于 0' : '数量必须为大于 0 的整数')
+    const requireInteger = !sale && !item.allowDecimal
+    if (!Number.isFinite(item.quantity) || item.quantity <= 0 || (requireInteger && !Number.isInteger(item.quantity))) add('quantity', requireInteger ? '数量必须为大于 0 的整数' : '数量必须大于 0')
     else if (!hasQuantityPrecision(item.quantity)) add('quantity', '数量最多保留两位小数')
     if (!Number.isFinite(item.unitPrice) || (sale ? item.unitPrice <= 0 : item.unitPrice < 0)) add('price', sale ? '单价必须大于 0' : '单价必须为不小于 0 的有效数字')
     else if (input.priceLoading?.[item._key]) add('price', '正在查询价格，请稍候')

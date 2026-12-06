@@ -71,9 +71,6 @@ async function startContractServer() {
     '../utils/requestContext': { updateRequestContext() {} },
     '../utils/warehouseScope': { async loadUserWarehouseScope() { return [21] } },
   })
-  const normalPeriod = load('modules/accounting/finance-period.guard.js', {
-    '../../config/db': { pool }, '../../middleware/auth': auth, '../../utils/operationRequest': operations,
-  })
 
   async function write({ action, body, operator, key, resourceType, resourceId }, save) {
     assert.equal(operator.userId, 7)
@@ -90,6 +87,7 @@ async function startContractServer() {
   }
 
   const sale = load('modules/sale/sale.controller.js', {
+    '../../middleware/auth': auth,
     './sale.service': {
       create({ operator, requestKey, scopeWarehouseIds, repeatCreate, ...body }) {
         assert.deepEqual(scopeWarehouseIds, [21])
@@ -106,7 +104,6 @@ async function startContractServer() {
   })
   const payments = load('modules/payments/payments.controller.js', {
     './party-ledger.service': {}, './payments.service': {}, './reconciliation-statements.service': {}, './payment-aging.service': {},
-    '../accounting/finance-period.guard': normalPeriod,
     './payment-receipts.service': {
       create(body, operator, key) {
         return write({ action: 'payment.receipt.create', body, operator, key, resourceType: 'payment_receipt' }, () => {

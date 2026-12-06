@@ -51,7 +51,7 @@ const MODULE_MAP = {
   // 2026-08-21 审计修复：财务/会计/审批/HR 等写操作此前全记成 module='system'，
   // 审计按模块过滤失效——直接改钱的模块反而最难追溯
   '/api/finance': 'finance', '/api/refunds': 'refunds',
-  '/api/accounting': 'accounting', '/api/fixed-assets': 'fixed-assets',
+  '/api/accounting': 'accounting',
   '/api/hr': 'hr', '/api/approvals': 'approvals',
   '/api/credit-overrides': 'credit-overrides', '/api/disposals': 'disposal',
   '/api/departments': 'departments', '/api/customer-addresses': 'customer-addresses',

@@ -32,7 +32,7 @@ test('批量已用额度在扣除本单前保留精确四位金额，不因大�
   let calls=0
   const db={query:async(sql,params)=>{
     calls++;assert.match(sql,/pr.type=2 AND pr.status IN \(1,2\)/);assert.match(sql,/so.status IN \(2,3,6\) AND so.deleted_at IS NULL/)
-    assert.deepEqual(params,[[7],[7]])
+    assert.deepEqual(params,[[7],[7],[7]])
     return [[{customer_id:7,order_id:11,used:'99999999999.9999'},{customer_id:7,order_id:12,used:'0.0001'}]]
   }}
   const result=await getCustomerCreditUsedForOrders(db,[{id:11,customer_id:7},{id:12,customer_id:7}])

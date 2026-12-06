@@ -30,6 +30,15 @@ export const updateSaleApi     = ({ id, ...data }: UpdateSaleParams, requestKey?
 export const adjustSaleApi     = ({ id, ...data }: UpdateSaleParams, requestKey?: string) => client.put<AdjustSaleResult>(`/sale/${id}/adjust`, data, requestKey ? { headers: withRequestKeyHeaders(requestKey) } : undefined)
 export const reserveSaleApi    = (id: number, items?: ReserveItemOverride[], requestKey?: string, config?: Parameters<typeof client.post>[2]) =>
   client.post<null>(`/sale/${id}/reserve`, { ...(items?.length ? { items } : {}) }, { ...config, skipGlobalError: true, ...(requestKey ? { headers: withRequestKeyHeaders(requestKey, config?.headers as Record<string,string> | undefined) } : {}) })
+export interface RebindExpectedPurchaseParams {
+  fromPurchaseOrderId: number
+  toPurchaseOrderId: number
+  productId: number
+  warehouseId: number
+  qty?: number
+}
+export const rebindExpectedPurchaseApi = (id: number, data: RebindExpectedPurchaseParams, requestKey: string) =>
+  client.post<{ movedQty: number; fromOrderNo: string; toOrderNo: string }>(`/sale/${id}/rebind-expected`, data, { headers: withRequestKeyHeaders(requestKey), skipGlobalError: true })
 export const releaseSaleApi    = (id: number, items?: ReserveItemOverride[], requestKey?: string, config?: Parameters<typeof client.post>[2]) =>
   client.post<null>(`/sale/${id}/release`, items?.length ? { items } : {}, { ...config, skipGlobalError:true, ...(requestKey ? { headers: withRequestKeyHeaders(requestKey, config?.headers as Record<string,string> | undefined) } : {}) })
 // items 为空/不传 = 发全部未派发数量；传了 = 按明细及数量分批发货

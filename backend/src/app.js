@@ -116,7 +116,6 @@ app.use('/api/return-tasks', require('./modules/return-tasks/return-tasks.routes
 app.use('/api/payments',   require('./modules/payments/payments.routes'))
 app.use('/api/finance',    require('./modules/finance/finance.routes'))
 app.use('/api/accounting', require('./modules/accounting/accounting.routes'))
-app.use('/api/fixed-assets', require('./modules/fixed-assets/fixed-assets.routes'))
 app.use('/api/hr', require('./modules/hr/hr.routes'))
 app.use('/api/oplogs',         require('./modules/oplogs/oplogs.routes'))
 app.use('/api/fulfillment', require('./modules/fulfillment/fulfillment.routes'))

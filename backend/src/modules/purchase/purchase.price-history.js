@@ -58,7 +58,7 @@ async function findSupplierPriceHistory({ supplierId, productId, limit = 1, scop
   const [rows] = await executor.query(
     `SELECT po.id AS order_id, po.order_no, po.created_at,
             poi.unit_price, poi.amount, poi.quantity, poi.unit,
-            poi.entry_qty, poi.entry_unit
+            poi.entry_qty, poi.entry_unit, poi.conversion_rate
        FROM purchase_order_items poi
        JOIN purchase_orders po ON po.id = poi.order_id
       WHERE ${where.join(' AND ')}
@@ -70,14 +70,23 @@ async function findSupplierPriceHistory({ supplierId, productId, limit = 1, scop
   return rows.map((row) => {
     const entryQty = Number(row.entry_qty)
     const amount = Number(row.amount)
-    const effectivePrice = Number.isFinite(entryQty) && entryQty > 0 && Number.isFinite(amount)
-      ? Math.round((amount / entryQty) * 10000) / 10000
-      : Number(row.unit_price || 0)
+    const baseUnitPrice = Number(row.unit_price || 0)
+    const convRate = Number(row.conversion_rate)
+    const effectiveRate = Number.isFinite(convRate) && convRate > 0 ? convRate : 1
+    // 优先用高精度基本单价 × 换算率还原录入单位单价，避免 2 位金额反推 4 位单价的精度丢失
+    const effectivePrice = Number.isFinite(baseUnitPrice) && baseUnitPrice > 0
+      ? Math.round(baseUnitPrice * effectiveRate * 10000) / 10000
+      : (Number.isFinite(entryQty) && entryQty > 0 && Number.isFinite(amount)
+        ? Math.round((amount / entryQty) * 10000) / 10000
+        : 0)
     return {
       orderId: Number(row.order_id),
       orderNo: String(row.order_no || ''),
       orderDate: formatBeijingDate(row.created_at),
       unitPrice: Number.isFinite(effectivePrice) ? effectivePrice : 0,
+      baseUnitPrice: Number.isFinite(baseUnitPrice) ? baseUnitPrice : 0,
+      baseUnit: String(row.unit || ''),
+      conversionRate: effectiveRate,
       quantity: Number.isFinite(entryQty) && entryQty > 0 ? entryQty : Number(row.quantity || 0),
       unit: String(row.entry_unit || row.unit || ''),
     }

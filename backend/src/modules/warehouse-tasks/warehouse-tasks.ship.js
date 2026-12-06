@@ -29,7 +29,7 @@ const { peekPurchaseReturn, lockPurchaseReturn } = require('../returns/returns.p
  * 其它订单已用额度 + 本单折后未收敞口 > 限额时拦截（只有有效已批准申请可例外）。
  * 抽成独立函数便于单测。
  */
-async function assertCreditWithinLimit(conn, customerId, thisOrderAmount, operator, excludeSaleOrderId = null) {
+async function assertCreditWithinLimit(conn, customerId, thisOrderAmount, operator, excludeSaleOrderId = null, { hideCreditAmounts = false } = {}) {
   const [[cust]] = await conn.query(
     'SELECT id, credit_limit FROM sale_customers WHERE id = ? FOR UPDATE',
     [customerId],
@@ -51,6 +51,13 @@ async function assertCreditWithinLimit(conn, customerId, thisOrderAmount, operat
     const [[order]] = excludeSaleOrderId == null ? [[]] : await conn.query('SELECT * FROM sale_orders WHERE id=? FOR SHARE', [Number(excludeSaleOrderId)])
     const allowOverride = order && await creditOverrideSvc.hasApprovedOverride(excludeSaleOrderId, { conn, order, customerId, creditLimit: limit, thisAmount: getNetOrderAmount(order.total_amount, order.discount_amount), overAmount: overBy, explainInvalid: true })
     if (!allowOverride) {
+      if (hideCreditAmounts) {
+        throw new AppError(
+          '客户信用额度不足，无法出库。请联系销售或财务先收款或申请超额审批后重试',
+          409,
+          'CREDIT_LIMIT_EXCEEDED',
+        )
+      }
       throw new AppError(
         `客户信用额度不足，无法出库（已用 ${used} + 本单 ${thisOrder} > 限额 ${limit}，超出 ${overBy}）。请先收款或申请超额审批后重试`,
         409,
@@ -65,7 +72,7 @@ async function assertCreditWithinLimit(conn, customerId, thisOrderAmount, operat
  * 调用方持有事务。仓库扣库存和更新任务，销售与退货命令回写各自单据。
  * 仓库出库回执最后写入，仍由公开 ship 入口提交。
  */
-async function shipWithinTransaction(conn, id, operator, saleData, { requestKey, scopeWarehouseIds = null, pdaWarehouseId = null, taskIdentity, purchaseReturnIdentity } = {}) {
+async function shipWithinTransaction(conn, id, operator, saleData, { requestKey, scopeWarehouseIds = null, pdaWarehouseId = null, hideCreditAmounts = false, taskIdentity, purchaseReturnIdentity } = {}) {
   const saleOrderId = saleData?.saleOrderId ?? null
   let { warehouseId, items, totalAmount } = saleData || {}
   // The wrapper's early identity check is repeated for direct internal callers;
@@ -184,6 +191,17 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
       warehouseId = Number(taskRow.warehouse_id)
       totalAmount = saleRow ? Number(saleRow.total_amount) : items.reduce((sum, item) => sum + item.quantity * item.unitPrice, 0)
     }
+    // 采购退货出库后续需重校 product_items.avg_cost，须在任何 product_items FOR SHARE（含 assertQtyPrecision）
+    // 及 inventory_stock 锁之前按 product_id 升序取商品 X 锁，彻底避免并发采退出库 S→X 锁升级死锁。
+    if (isPurchaseReturn) {
+      const uniquePids = [...new Set([
+        ...items.map(it => Number(it.productId)),
+        ...shipmentRows.map(it => Number(it.product_id)),
+      ].filter(Boolean))].sort((a, b) => a - b)
+      if (uniquePids.length) {
+        await conn.query('SELECT id FROM product_items WHERE id IN (?) ORDER BY id FOR UPDATE', [uniquePids])
+      }
+    }
     await assertQtyPrecision(conn, shipmentRows.map(item => ({ productId: item.product_id,
       productName: item.product_name, qty: item.picked_qty, label: '实际出库数量' })))
   }
@@ -224,12 +242,12 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
       getNetOrderAmount(saleRow.total_amount, saleRow.discount_amount),
       operator,
       saleRow.id,
+      { hideCreditAmounts },
     )
   }
 
   // 与占库侧（sale.service.reserveStock）保持同一加锁顺序：moveStock 会对
   // inventory_stock 行加 FOR UPDATE，多个任务并发出库时若商品顺序不一致会互相等待成死锁。
-  // 明细的自然顺序取决于建单时的录入顺序，不可依赖（审计 P1-6）。
   const shipOrder = [...items].sort((a, b) => Number(a.productId) - Number(b.productId))
   for (const item of shipOrder) {
     await moveStock(conn, {
@@ -242,10 +260,10 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
       refType: 'warehouse_task',
       refId: taskRow.id,
       refNo: taskRow.task_no,
-      // 两类退货出库都不携带销售预占：返货的货来自退货入库，从未占用过任何销售单的预占。
-      // 若在这里带上 reservationRefType，moveStock 会去核销别的销售单的预占（审计 P0-1 同因）。
-      reservationRefType: isReturnOut ? null : 'sale_order',
-      reservationRefId: isReturnOut ? null : saleOrderId,
+      // 销售退货返货出库不携带预占；采购退货出库核销确认时建立的 purchase_return 预占；
+      // 普通销售出库核销 sale_order 预占。
+      reservationRefType: isPurchaseReturn ? 'purchase_return' : (isSaleReturnReverse ? null : 'sale_order'),
+      reservationRefId: isPurchaseReturn ? Number(taskRow.return_id) : (isSaleReturnReverse ? null : saleOrderId),
       operatorId: operator.userId,
       operatorName: operator.realName,
       lockedByTaskId: id,
@@ -297,7 +315,7 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
   await unlockContainersByTask(conn, id)
 
   if (!isReturnOut) {
-    await require('../sale/sale.shipment-command').snapshotShippedCosts(conn, saleOrderId, warehouseId, items)
+    await require('../sale/sale.shipment-command').snapshotShippedCosts(conn, saleOrderId, warehouseId, items, { taskId: Number(id) })
   }
 
   if (commercialShipment) {
@@ -334,7 +352,7 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
   return payload
 }
 
-async function ship(id, operator, saleData, { requestKey, scopeWarehouseIds = null, pdaWarehouseId = null } = {}) {
+async function ship(id, operator, saleData, { requestKey, scopeWarehouseIds = null, pdaWarehouseId = null, hideCreditAmounts = false } = {}) {
   const conn = await pool.getConnection()
   try {
     // begin前仅定位身份并早核范围；事务内WT锁前不能普通peek建立旧RR快照。
@@ -351,7 +369,7 @@ async function ship(id, operator, saleData, { requestKey, scopeWarehouseIds = nu
       throw new AppError('出库预检与任务销售来源不一致，请刷新后核对', 409, 'SALE_SHIP_SOURCE_CHANGED')
     }
     await conn.beginTransaction()
-    const payload = await shipWithinTransaction(conn, id, operator, purchaseReturnIdentity ? null : saleData, { requestKey, scopeWarehouseIds, pdaWarehouseId, taskIdentity, purchaseReturnIdentity })
+    const payload = await shipWithinTransaction(conn, id, operator, purchaseReturnIdentity ? null : saleData, { requestKey, scopeWarehouseIds, pdaWarehouseId, hideCreditAmounts, taskIdentity, purchaseReturnIdentity })
     await commitFulfillment(conn, 'warehouse', id)
     return payload
   } catch (e) { await conn.rollback(); throw e }

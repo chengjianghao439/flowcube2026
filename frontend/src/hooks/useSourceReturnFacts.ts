@@ -110,7 +110,10 @@ export function useSourceReturnFacts(id: number, owner: KitReadOwner) {
       : current.status === 4 ||
           (!!current.reverseTask?.id && current.status === 2)
   }
-  async function perform(action: FactRecord['action']) {
+  async function perform(
+    action: FactRecord['action'],
+    onError?: (err: { code?: string; message?: string; data?: Record<string, unknown> }) => void,
+  ) {
     if (busyRef.current || recordRef.current || initial.error) return null
     busyRef.current = true
     setBusy(true)
@@ -147,11 +150,14 @@ export function useSourceReturnFacts(id: number, owner: KitReadOwner) {
       const e = caught as {
         status?: number
         code?: string
-        response?: { status?: number; data?: { code?: string } }
+        data?: Record<string, unknown>
+        response?: { status?: number; code?: string; data?: Record<string, unknown> }
         message?: string
       }
       const status = e.status ?? e.response?.status
-      const code = e.code ?? e.response?.data?.code
+      const code = e.code ?? e.response?.code ?? (e.response?.data as { code?: string } | undefined)?.code
+      const payloadData = (e.data ?? (e.response?.data as { data?: Record<string, unknown> } | undefined)?.data ?? e.response?.data) as Record<string, unknown> | undefined
+      if (onError) onError({ code, message: e.message, data: payloadData })
       if (
         r &&
         recordRef.current === r &&

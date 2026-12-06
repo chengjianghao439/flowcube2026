@@ -4,6 +4,7 @@ import { payloadClient as client } from './client'
 export interface PdaTodoCounts {
   inbound: number      // 收货订单
   picking: number      // 拣货
+  sorting: number      // 待分拣
   checking: number     // 复核
   packing: number      // 打包
   shipping: number     // 待出库

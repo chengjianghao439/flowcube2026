@@ -123,20 +123,6 @@ function startScheduler() {
 
   startCleanupSweeper({ intervalMs: 60 * 1000, ttlDays: 7 })
 
-  // 跨期补录的调整凭证自动补齐（2026-09-26 一致性审查 · 任务 7）。
-  // 补录执行分两步：业务写入在业务事务内，调整凭证要全期间重算、只能在其后单独做。凭证这一步
-  // 失败会留下「钱已动、会计账上没有」的申请单——只靠审批页的重试按钮等人来点，这个状态会一直
-  // 挂着（出纳以为走完了、审批人以为批完了，没人回头看）。这里定期扫一遍让它自己收敛。
-  // 注意：期间已结账这类原因不会自愈，会持续停在错误上等人工——那是刻意的，系统不该自己
-  // 替会计决定去动一个已封的期间。间隔可用 BACKFILL_VOUCHER_RETRY_INTERVAL_MS 调整。
-  const { retryPendingVoucherGeneration } = require('./modules/accounting/finance-backfills.service')
-  startWorker('backfill-voucher-retry', async () => {
-    const r = await retryPendingVoucherGeneration()
-    if (r.succeeded || r.failed) {
-      logger.info(`[scheduler] 补录凭证自动补齐：成功 ${r.succeeded}、仍失败 ${r.failed}`, r, 'Scheduler')
-    }
-  }, num('BACKFILL_VOUCHER_RETRY_INTERVAL_MS', 10 * 60 * 1000))
-
   // 默认小批轮转，错开初次运行；保留时间与历史规则一致。
   const { clearOld: clearOpLogs } = require('./modules/oplogs/oplogs.service')
   startWorker('oplogs-cleanup', () => clearOpLogs({ scheduled: true }),
@@ -148,7 +134,23 @@ function startScheduler() {
   )), num('SCAN_LOG_CLEAN_INTERVAL_MS', RETENTION_INTERVAL_MS), { initialDelayMs: 60_000, immediate: true })
 
   startWorker('inventory-log-cleanup', () => cleanupRetentionRows(limit => pool.query(
-    'DELETE FROM inventory_logs WHERE created_at < DATE_SUB(NOW(), INTERVAL ? DAY) ORDER BY created_at LIMIT ?',
+    `DELETE FROM inventory_logs
+      WHERE created_at < DATE_SUB(NOW(), INTERVAL ? DAY)
+        AND NOT EXISTS (
+          SELECT 1 FROM disposal_handling_links dhl
+           WHERE dhl.state = 'ACTIVE'
+             AND (
+               (dhl.target_type = 'inventory_disposal' AND inventory_logs.ref_type = 'disposal' AND inventory_logs.ref_id = dhl.target_id)
+               OR (dhl.target_type IN ('sale_order', 'purchase_return') AND inventory_logs.ref_type = 'warehouse_task'
+                   AND EXISTS (
+                     SELECT 1 FROM warehouse_tasks wt
+                      WHERE wt.id = inventory_logs.ref_id
+                        AND ((dhl.target_type = 'sale_order' AND wt.sale_order_id = dhl.target_id)
+                          OR (dhl.target_type = 'purchase_return' AND wt.task_type = 'purchase_return' AND wt.return_id = dhl.target_id))
+                   ))
+             )
+        )
+      ORDER BY created_at LIMIT ?`,
     [num('INVENTORY_LOG_TTL_DAYS', 180), limit],
   )), num('INVENTORY_LOG_CLEAN_INTERVAL_MS', RETENTION_INTERVAL_MS), { initialDelayMs: 90_000, immediate: true })
 

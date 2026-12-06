@@ -22,10 +22,16 @@ async function startPicking(id, { scopeWarehouseIds = null, pdaWarehouseId = nul
     const taskRow = await lockStatusRow(conn, {
       table: 'warehouse_tasks',
       id,
-      columns: 'id, status, warehouse_id',
+      columns: 'id, status, warehouse_id, cancel_requested_at, adjustment_requested_at',
       entityName: '仓库任务',
     })
     assertTaskScope(taskRow, { scopeWarehouseIds, pdaWarehouseId })
+    if (taskRow.cancel_requested_at) {
+      throw new AppError('该任务正在拣货退回中，不可开始备货', 409)
+    }
+    if (taskRow.adjustment_requested_at) {
+      throw new AppError('该任务有改单正在等待仓库确认，请先处理完成', 409)
+    }
     assertWarehouseTaskAction('startPicking', taskRow.status)
     if (Number(taskRow.status) !== WT_STATUS.PICKING) {
       await compareAndSetStatus(conn, {
@@ -36,19 +42,15 @@ async function startPicking(id, { scopeWarehouseIds = null, pdaWarehouseId = nul
         entityName: '仓库任务',
       })
     }
-    // 清除孤立容器锁（防止历史数据清空或任务已终结后残留锁阻断拣货）。
-    //
-    // 用 LEFT JOIN 而非 `NOT IN (子查询)`：后者对每次「开始拣货」都要先物化一遍全部活跃
-    // 任务 ID，再对 inventory_containers 全表扫描比对，容器表随出库量只增不减，
-    // 多个拣货员并发开工时这里会成为锁竞争热点。JOIN 形式能走 idx_container_locked 索引，
-    // 只触碰真正带锁的行，语义完全等价：锁指向的任务不存在，或已终结（已出库/已取消）。
+    // 清除本仓孤立容器锁（限定 warehouse_id = taskRow.warehouse_id，防止跨仓无意解锁）。
     await conn.query(
       `UPDATE inventory_containers c
        LEFT JOIN warehouse_tasks wt ON wt.id = c.locked_by_task_id
        SET c.locked_by_task_id = NULL, c.locked_at = NULL
-       WHERE c.locked_by_task_id IS NOT NULL
+       WHERE c.warehouse_id = ?
+         AND c.locked_by_task_id IS NOT NULL
          AND (wt.id IS NULL OR wt.status IN (?,?))`,
-      [WT_STATUS.SHIPPED, WT_STATUS.CANCELLED],
+      [taskRow.warehouse_id, WT_STATUS.SHIPPED, WT_STATUS.CANCELLED],
     )
     await conn.commit()
   } catch (e) { await conn.rollback(); throw e }

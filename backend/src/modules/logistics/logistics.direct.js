@@ -7,12 +7,35 @@ function json(value, fallback = null) {
   if (typeof value !== 'string') return value ?? fallback
   try { return JSON.parse(value) } catch { return fallback }
 }
+const CN_PROVINCES = '河北|山西|辽宁|吉林|黑龙江|江苏|浙江|安徽|福建|江西|山东|河南|湖北|湖南|广东|海南|四川|贵州|云南|陕西|甘肃|青海|台湾'
+const CN_AUTONOMOUS = '内蒙古自治区|广西壮族自治区|西藏自治区|宁夏回族自治区|新疆维吾尔自治区|内蒙古|广西|西藏|宁夏|新疆'
+const DISTRICTLESS_CITIES = '东莞市?|中山市?|儋州市?|嘉峪关市?|三沙市?'
+// 行政区划词元：排除数字及路/街/道/镇/号/栋/工业/小区/园区/商场/超市等详细地址字符，防跨镇吞噬或路名误切
+const CITY_TOKEN = '[^\\s\\d市区县路街道号栋室镇乡村楼层商超工业小园]{1}[^\\s\\d路街道号栋室镇乡村楼层商超工业小园]{0,9}(?:市|自治州|地区|盟)'
+const COUNTY_TOKEN = '[^\\s\\d路街道号栋室镇乡村楼层商超工业小园]{1,8}(?:区|县|市|旗)'
+const PROV_PREFIX = `(?:(?:${CN_PROVINCES})(?:省)?|${CN_AUTONOMOUS}|[^\\s\\d路街道号栋室]{2,8}(?:省|自治区))`
+
 function addressParts(value) {
   const address = String(value || '').trim()
-  const municipality = address.match(/^(北京|上海|天津|重庆)(?:市)?\s*(?:市辖区)?\s*(.+?(?:区|县))\s*(.+)$/)
+  const sar = address.match(/^(香港|澳门)(?:特别行政区)?\s*(.+)$/)
+  if (sar) return { province: `${sar[1]}特别行政区`, city: `${sar[1]}特别行政区`, county: '', address: sar[2] }
+  const municipality = address.match(new RegExp(`^(北京|上海|天津|重庆)(?:市)?\\s*(?:\\1市)?\\s*(?:市辖区)?\\s*(${COUNTY_TOKEN})\\s*(.+)$`))
   if (municipality) return { province: municipality[1], city: `${municipality[1]}市`, county: municipality[2], address: municipality[3] }
-  const match = address.match(/^(.+?(?:省|自治区))\s*(.+?(?:市|自治州|地区|盟))\s*(.+?(?:区|县|市|旗))\s*(.+)$/)
+  // 优先匹配不设区的地级市（东莞、中山、儋州、嘉峪关、三沙），防止详细地址含"工业区/小区/园区"被误吞为区县
+  const dlRegex = new RegExp(`^(${PROV_PREFIX})\\s*(${DISTRICTLESS_CITIES})\\s*(.+)$`)
+  const dlMatch = address.match(dlRegex)
+  if (dlMatch) {
+    const city = dlMatch[2].endsWith('市') ? dlMatch[2] : `${dlMatch[2]}市`
+    return { province: dlMatch[1], city, county: '', address: dlMatch[3] }
+  }
+  // 标准省/自治区 + 市 + 区/县 + 详细地址（兼容省略"省"字如"广东深圳市南山区..."）
+  const provRegex = new RegExp(`^(${PROV_PREFIX})\\s*(${CITY_TOKEN})\\s*(${COUNTY_TOKEN})\\s*(.+)$`)
+  const match = address.match(provRegex)
   if (match) return { province: match[1], city: match[2], county: match[3], address: match[4] }
+  // 缺区县但有省+市
+  const cityOnlyRegex = new RegExp(`^(${PROV_PREFIX})\\s*(${CITY_TOKEN})\\s*(.+)$`)
+  const cityOnly = address.match(cityOnlyRegex)
+  if (cityOnly) return { province: cityOnly[1], city: cityOnly[2], county: '', address: cityOnly[3] }
   return { province: '', city: '', county: '', address }
 }
 function splitPackages(packages) {

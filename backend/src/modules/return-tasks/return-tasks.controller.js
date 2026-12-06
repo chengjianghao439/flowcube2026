@@ -8,12 +8,15 @@ const { getOperatorFromRequest } = require('../../utils/operator')
  * getConnection/begin/commit/rollback/release 重复 4 次；统一包装后 controller
  * 只声明 business(conn) 逻辑，事务边界一处管理。
  */
-const withTx = (business) => async (req, res, next) => {
+const withTx = (business, afterCommit = null) => async (req, res, next) => {
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
     const result = await business(conn, req)
     await conn.commit()
+    if (typeof afterCommit === 'function') {
+      try { afterCommit(result, req) } catch { /* 事务已提交，后置通知失败不回滚或覆盖响应 */ }
+    }
     return successResponse(res, result)
   } catch (e) {
     await conn.rollback()
@@ -38,7 +41,17 @@ const detail = async(req,res,next)=>{ try{const task=await svc.findById(+req.par
 const submit = async(req,res,next)=>{ try{const op=getOperatorFromRequest(req);const task=await svc.submit(+req.params.id,op, req.user?.warehouseIds??null);return successResponse(res,task,'已提交到 PDA')}catch(e){next(e)} }
 const receive = withTx(async(conn, req)=>{ const{productId,packages}=req.body;return svc.receive(conn,+req.params.id,{productId,packages,requestKey:req.headers['x-request-key'],userId:req.user?.userId??null,pdaWarehouseId:req.pda?.warehouseId??null,scopeWarehouseIds:req.user?.warehouseIds??null}) })
 const check = withTx(async(conn, req)=>{ const{productId,passedQty,rejectedQty}=req.body;return svc.check(conn,+req.params.id,{productId,passedQty,rejectedQty,requestKey:req.headers['x-request-key'],userId:req.user?.userId??null,pdaWarehouseId:req.pda?.warehouseId??null,scopeWarehouseIds:req.user?.warehouseIds??null}) })
-const putaway = withTx(async(conn, req)=>{ const{containerId,locationId}=req.body;return svc.putaway(conn,+req.params.id,{containerId,locationId,requestKey:req.headers['x-request-key'],userId:req.user?.userId??null,pdaWarehouseId:req.pda?.warehouseId??null,scopeWarehouseIds:req.user?.warehouseIds??null}) })
+const putaway = withTx(
+  async (conn, req) => {
+    const { containerId, locationId } = req.body
+    return svc.putaway(conn, +req.params.id, { containerId, locationId, requestKey: req.headers['x-request-key'], userId: req.user?.userId ?? null, pdaWarehouseId: req.pda?.warehouseId ?? null, scopeWarehouseIds: req.user?.warehouseIds ?? null })
+  },
+  (resData) => {
+    if (resData?.productId && resData?.warehouseId) {
+      require('../fulfillment/fulfillment.refresh').notifyFulfillment('stock', `${resData.productId}:${resData.warehouseId}`)
+    }
+  },
+)
 const cancel = async(req,res,next)=>{ try{const op=getOperatorFromRequest(req);await svc.cancel(+req.params.id,op,{ scopeWarehouseIds: req.user?.warehouseIds??null });return successResponse(res,null,'已取消')}catch(e){next(e)} }
 
 const putawayContainer = async (req, res, next) => {

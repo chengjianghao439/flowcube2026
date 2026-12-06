@@ -29,7 +29,7 @@ async function loadSalePresentation(conn, ids) {
   const [tasks] = await conn.query(
     `SELECT sale_order_id, MAX(adjustment_requested_at IS NOT NULL) AS adjusting,
             MAX(cancel_requested_at IS NOT NULL) AS returning
-     FROM warehouse_tasks WHERE sale_order_id IN (?) AND deleted_at IS NULL GROUP BY sale_order_id`,
+     FROM warehouse_tasks WHERE sale_order_id IN (?) AND deleted_at IS NULL AND status <> 8 GROUP BY sale_order_id`,
     [ids],
   )
   for (const r of tasks)
@@ -38,7 +38,15 @@ async function loadSalePresentation(conn, ids) {
       pendingReturn: !!Number(r.returning),
     })
   const [credit] = await conn.query(
-    'SELECT DISTINCT sale_order_id FROM sale_credit_overrides WHERE sale_order_id IN (?) AND status=2 AND deleted_at IS NULL',
+    `SELECT DISTINCT c.sale_order_id
+       FROM sale_credit_overrides c
+       LEFT JOIN sale_credit_approval_proofs p ON p.override_id = c.id AND p.sale_order_id = c.sale_order_id
+      WHERE c.sale_order_id IN (?) AND c.status = 2 AND c.deleted_at IS NULL
+        AND (p.expires_at IS NULL OR p.expires_at > NOW())
+        AND NOT EXISTS (
+          SELECT 1 FROM sale_credit_overrides newer
+           WHERE newer.sale_order_id = c.sale_order_id AND newer.id > c.id
+        )`,
     [ids],
   )
   for (const r of credit)

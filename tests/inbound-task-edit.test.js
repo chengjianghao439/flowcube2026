@@ -39,9 +39,9 @@ test('原始两位数量在舍入之前拒绝', () => {
   for (const qty of [0, -1, null, '', NaN, '1']) assert.throws(() => rules.normalizeEditItems([{ purchaseItemId: 31, qty }]))
 })
 test('运费仅接受nullable枚举和非负两位金额，空与0不同，省略沿原值', () => {
-  assert.deepEqual(rules.normalizeFreight({}, draft({ freight_type: 2, freight_amount: '4.50' })), { freightType: 2, freightAmount: 4.5 })
-  assert.deepEqual(rules.normalizeFreight({ freightType: null, freightAmount: 0 }), { freightType: null, freightAmount: 0 })
-  assert.deepEqual(rules.normalizeFreight({ freightAmount: null }), { freightType: null, freightAmount: null })
+  assert.deepEqual(rules.normalizeFreight({}, draft({ freight_type: 2, freight_amount: '4.50' })), { freightType: 2, freightAmount: 4.5, freightSettlementMode: null })
+  assert.deepEqual(rules.normalizeFreight({ freightType: null, freightAmount: 0 }), { freightType: null, freightAmount: 0, freightSettlementMode: null })
+  assert.deepEqual(rules.normalizeFreight({ freightAmount: null }), { freightType: null, freightAmount: null, freightSettlementMode: null })
   for (const body of [{ freightType: 4 }, { freightType: '1' }, { freightAmount: -1 }, { freightAmount: 1.001 }, { freightAmount: '' }, { freightAmount: Infinity }]) assert.throws(() => rules.normalizeFreight(body), { code: 'INBOUND_FREIGHT_INVALID' })
 })
 

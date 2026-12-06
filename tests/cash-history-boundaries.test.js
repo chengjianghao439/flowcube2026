@@ -40,7 +40,9 @@ function accountFixture({hasTransactions=false,type=1,companyId=1,balance='0.000
   async query(q,args) {
    sql.push({q,args})
    if(q.startsWith('SELECT * FROM finance_accounts'))return [[copy(row)]]
+   if(q.startsWith('SELECT company_id FROM finance_accounts'))return [[{company_id:row.company_id}]]
    if(q.startsWith('SELECT opening_balance FROM finance_accounts'))return [[{opening_balance:row.opening_balance}]]
+   if(q.startsWith('SELECT MAX(happened_at)'))return [[{max_date:null}]]
    if(q.startsWith('SELECT id FROM finance_account_transactions'))return [hasTransactions?[{id:31}]:[]]
    if(q.startsWith('INSERT INTO finance_account_transactions')) {
     transactions.push({direction:args[1],amount:args[2]})
@@ -62,24 +64,11 @@ function accountFixture({hasTransactions=false,type=1,companyId=1,balance='0.000
   },
   async completeOperationRequest(_conn,{key},{data}) { receipts.set(key,data) },
  }
- const svc=load('modules/finance/finance-accounts.service.js',{'../../utils/decimalMoney':money,'../../utils/cashMoney':cash,'../../config/db':{pool:{getConnection:async()=>conn}},'../../utils/AppError':AppError,'../../constants/voucherSource':require('../backend/src/constants/voucherSource'),'../../utils/backendTime':{beijingTodayYmd:()=> '2026-11-24'},'../../utils/codeGenerator':{},'../../utils/pagination':{},'../../utils/operationRequest':operationRequest})
+ const svc=load('modules/finance/finance-accounts.service.js',{'../../utils/decimalMoney':money,'../../utils/cashMoney':cash,'../../config/db':{pool:{getConnection:async()=>conn}},'../../utils/AppError':AppError,'../../utils/backendTime':{beijingTodayYmd:()=> '2026-11-24'},'../../utils/codeGenerator':{},'../../utils/pagination':{},'../../utils/operationRequest':operationRequest})
  return {svc,conn,sql,row,transactions}
 }
 test('legacy fractional account metadata edit and explicit identical amount preserve old money',async()=>{
  for(const openingBalance of [undefined,'0.0001']){const f=accountFixture();await f.svc.update(1,{name:'保留原账',type:1,isActive:false,openingBalance});assert.equal(f.sql.length,2);assert.equal(f.sql[1].args[5],'0.0001');assert.ok(!f.sql.some(s=>/SUM|current_balance=/.test(s.q))) }
-})
-test('used bank account cannot change voucher account class to cash',async()=>{
- const f=accountFixture({hasTransactions:true});await assert.rejects(f.svc.update(1,{name:'x',type:2}),e=>e.statusCode===409&&e.code==='FINANCE_ACCOUNT_POSTING_CLASS_LOCKED')
- assert.match(f.sql[0].q,/FOR UPDATE/);assert.match(f.sql[1].q,/FOR UPDATE/)
- assert.equal(f.sql.some(s=>s.q.startsWith('UPDATE')),false)
-})
-test('unused bank can become cash and used bank can change to another 1002 type',async()=>{
- for(const [hasTransactions,type] of [[false,2],[true,3]]){const f=accountFixture({hasTransactions});await f.svc.update(1,{name:'x',type});assert.equal(f.sql.at(-1).args[1],type)}
-})
-test('new ordinary funds cannot use a legacy account belonging to a book whose period was not locked',async()=>{
- const f=accountFixture({companyId:2,balance:'0.00'})
- await assert.rejects(f.svc.recordTransaction(f.conn,{accountId:1,direction:1,amount:1,bizType:1,happenedAt:'2026-11-18'}),e=>e.statusCode===409&&e.code==='FINANCE_ACCOUNT_COMPANY_MISMATCH')
- assert.equal(f.sql.length,1)
 })
 test('account real monetary edit and adjustment still reject old fractional source',async()=>{
  const f=accountFixture();await assert.rejects(f.svc.update(1,{name:'x',type:1,openingBalance:'0.01'}),e=>e.statusCode===409)
@@ -92,7 +81,7 @@ test('余额调整锁内拒绝过期预览，并保留当时的最新余额和�
   e=>e.statusCode===409&&e.code==='FINANCE_ACCOUNT_BALANCE_CHANGED'&&e.data.currentBalance===130)
  assert.equal(f.row.current_balance,'130.0000')
  assert.equal(f.transactions.length,0)
- assert.match(f.sql[0].q,/FOR UPDATE/)
+ assert.ok(f.sql.some(s=>/SELECT \* FROM finance_accounts.*FOR UPDATE/.test(s.q)))
 })
 test('重核后余额调整写入正确方向，同键提交只返回原回执', async () => {
  const f=accountFixture({balance:'130.0000'})
@@ -103,14 +92,13 @@ test('重核后余额调整写入正确方向，同键提交只返回原回执',
  assert.deepEqual(await f.svc.adjust(1,body,{operatorId:2},'reconfirmed'),result)
  assert.deepEqual(f.transactions,[{direction:2,amount:'10.0000'}])
 })
-test('customer refund backfill denies wrong warehouse before raw stored amount and application writes',async()=>{
- let applications=0
- const pool={
+test('customer refund execute denies wrong warehouse before raw stored amount',async()=>{
+ const conn={
+  beginTransaction:async()=>{},rollback:async()=>{},release(){},
   query:async()=>[[{sale_order_id:1}]],
-  async getConnection(){assert.fail('退款仓库范围拒绝后应在业务事务前停下')},
  }
- const svc=load('modules/refunds/refund-orders.service.js',{'../../utils/cashMoney':cash,'../../config/db':{pool},'../../utils/AppError':AppError,'../../utils/backendTime':{},'../../utils/codeGenerator':{},'../../utils/statusTransition':{},'../../utils/operationRequest':{},'../../constants/documentStatusRules':{assertStatusAction(){}},'../../utils/requestContext':{},'../payments/payment-events.service':{},'../payments/reconciliation-statements.service':{},'../finance/finance-accounts.service':{},'../../utils/pagination':{},'../../utils/saleDocumentScope':{async assertSaleDocumentInScope(){throw new AppError('范围拒绝',403,'WAREHOUSE_SCOPE_DENIED')}},'../accounting/finance-period.guard':{async recordBackfillApplication(){applications++}},'../accounting/accounting.period-lock':{async lockAccountingCompanyShared(){assert.fail('不应获取账套锁')}}})
- await assert.rejects(svc.execute(1,{},[2],'key',{backfill:{mode:'apply'}}),e=>e.statusCode===403&&e.code==='WAREHOUSE_SCOPE_DENIED'&&!e.data?.rawAmount);assert.equal(applications,0)
+ const svc=load('modules/refunds/refund-orders.service.js',{'../../utils/cashMoney':cash,'../../config/db':{pool:{getConnection:async()=>conn,query:conn.query}},'../../utils/AppError':AppError,'../../utils/backendTime':{},'../../utils/codeGenerator':{},'../../utils/statusTransition':{async lockStatusRow(){return {id:1,sale_order_id:1,status:2,amount:'0.0067'}}},'../../utils/operationRequest':{},'../../constants/documentStatusRules':{assertStatusAction(){}},'../../utils/requestContext':{},'../payments/payment-events.service':{},'../payments/reconciliation-statements.service':{},'../finance/finance-accounts.service':{},'../../utils/pagination':{},'../../utils/saleDocumentScope':{async assertSaleDocumentInScope(){throw new AppError('范围拒绝',403,'WAREHOUSE_SCOPE_DENIED')}},'../../utils/selfApprove':{async assertNotSelfApproval(){}}})
+ await assert.rejects(svc.execute(1,{},[2],'key'),e=>e.statusCode===403&&e.code==='WAREHOUSE_SCOPE_DENIED'&&!e.data?.rawAmount)
 })
 test('RT receive/check/putaway deny wrong scope/PDA before money proof or RT locks',async()=>{
  const scope=load('utils/warehouseScope.js',{'../config/db':{},'./AppError':AppError})

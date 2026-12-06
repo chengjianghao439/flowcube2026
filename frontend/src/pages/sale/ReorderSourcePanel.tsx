@@ -2,9 +2,10 @@ import { useState } from 'react'
 import { Button } from '@/components/ui/button'
 import type { CurrentReorderSource } from '@/types/sale-reorder'
 import { validReorderQuantity } from '@/lib/saleReorder'
-export function ReorderSourcePanel({ data, error, loading, imported, disabled, onImport, onReload }: { data: CurrentReorderSource | null; error: string; loading: boolean; imported: boolean; disabled: boolean; onImport: (includeQuantity: boolean) => void; onReload: () => void }) {
+export function ReorderSourcePanel({ data, error, loading, imported, disabled, onImport, onReload }: { data: CurrentReorderSource | null; error: string; loading: boolean; imported: boolean; disabled: boolean; onImport: (includeQuantity: boolean, skipInvalidItems?: boolean) => void; onReload: () => void }) {
   const [include, setInclude] = useState(false)
   const errors = data?.items.filter(i => i.error) ?? []
+  const validItems = data?.items.filter(i => !i.error) ?? []
   return <div className="rounded-md border p-3 space-y-2 text-sm">
     <p>这是新单，按当前资料和价格核对。仅带客户和商品或套定义；出库仓库、运输、收货信息需重新选择。</p>
     {loading && <p role="status" className="text-muted-foreground">读取原单与当前资料…</p>}
@@ -23,6 +24,11 @@ export function ReorderSourcePanel({ data, error, loading, imported, disabled, o
     {(data || error) && (
       <div className="flex flex-wrap gap-2">
         {data && <Button variant="outline" disabled={disabled || imported || !!data.customerError || !!errors.length} onClick={() => onImport(include)}>{imported ? '已载入，数量和成交价请再次核对' : '载入当前客户和商品'}</Button>}
+        {data && !imported && !data.customerError && errors.length > 0 && validItems.length > 0 && (
+          <Button variant="outline" disabled={disabled} onClick={() => onImport(include, true)}>
+            仅载入有效商品（跳过 {errors.length} 条异常行）
+          </Button>
+        )}
         {(error || data?.customerError || errors.length > 0) && <Button variant="outline" disabled={disabled} onClick={onReload}>重新核对当前资料</Button>}
       </div>
     )}

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { webcrypto } from 'node:crypto'
 import axios, { AxiosError, type AxiosAdapter, type InternalAxiosRequestConfig } from 'axios'
-import { act, type ComponentType } from 'react'
+import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { HashRouter } from 'react-router-dom'
 import { QueryClientProvider } from '@tanstack/react-query'
@@ -24,7 +24,6 @@ let transport: AxiosAdapter
 let api: typeof import('./client').default
 let useLogin: typeof import('@/hooks/useAuth').useLogin
 let performSessionLogout: typeof import('@/lib/authSession').performSessionLogout
-let ConsolidationPage: ComponentType
 let root: Root | undefined
 let login: ReturnType<typeof useLogin>
 function ok(config: InternalAxiosRequestConfig, data: unknown = 'ok') {
@@ -58,7 +57,6 @@ beforeAll(async () => {
   api = (await import('./client')).default
   useLogin = (await import('@/hooks/useAuth')).useLogin
   performSessionLogout = (await import('@/lib/authSession')).performSessionLogout
-  ConsolidationPage = (await import('@/pages/accounting/consolidation')).default
 })
 afterAll(() => {
   if (originalLocks) Object.defineProperty(navigator, 'locks', originalLocks)
@@ -147,47 +145,6 @@ test.each([false, true])('退出并重新登录后，已在途续期失败=%s �
   expect(axios.isCancel(await pending)).toBe(true)
   expect(useAuthStore.getState().token).toBe('B-access')
   expect(calls.filter(c => c.url === '/old')).toHaveLength(1)
-})
-
-test.each([false, true])('账套创建失败=%s 纳入真实 mutation，禁止重复/关闭/切换并刷新列表', async fails => {
-  const gate = deferred()
-  let created = false
-  transport = async config => {
-    if (config.url === '/accounting/companies' && config.method === 'post') { await gate.promise; if (fails) throw failure(config, 409, 'CONFLICT'); created = true; return ok(config, { id: 3, code: 'R2', name: '回归账套' }) }
-    if (config.url === '/accounting/companies') return ok(config, { list: [{ id: 1, code: 'MAIN', name: '主账套', isActive: true }, ...(created ? [{ id: 3, code: 'R2', name: '回归账套', isActive: true }] : [])] })
-    return ok(config, { companies: [] })
-  }
-  const button = (label: string) => Array.from(document.querySelectorAll('button')).find(b => b.textContent === label)!
-  await mount(<ConsolidationPage />)
-  await act(async () => { button('新建账套').click() })
-  for (const [placeholder, value] of [['如 SUB5', 'R2'], ['账套名称', '回归账套']]) {
-    const input = document.querySelector<HTMLInputElement>(`input[placeholder="${placeholder}"]`)!
-    await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value); input.dispatchEvent(new Event('input', { bubbles: true })) })
-  }
-  await act(async () => { button('创建').click(); button('创建').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
-  try {
-    await vi.waitFor(() => expect(calls.some(c => c.method === 'post' && c.url === '/accounting/companies')).toBe(true))
-    expect(queryClient.isMutating()).toBe(1)
-    expect(calls.filter(c => c.method === 'post' && c.url === '/accounting/companies')).toHaveLength(1)
-    expect(button('取消').disabled).toBe(true)
-    await act(async () => { button('取消').click(); button('关闭').click(); document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })) })
-    expect(document.querySelector('[role="dialog"]')).not.toBeNull()
-    expect(() => useCompanyStore.getState().setCompany(2, '其他账套')).toThrow('有操作正在保存')
-  } finally { await act(async () => { gate.release(); await new Promise(resolve => setTimeout(resolve, 25)) }) }
-  if (fails) {
-    expect(document.querySelector('[role="dialog"]')).not.toBeNull()
-    expect(button('创建').disabled).toBe(false)
-    expect(button('取消').disabled).toBe(false)
-    expect(document.querySelector<HTMLInputElement>('input[placeholder="如 SUB5"]')?.value).toBe('R2')
-  } else {
-    await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).toBeNull())
-    expect(document.body.textContent).toContain('回归账套')
-    const { toast } = await import('@/lib/toast')
-    expect(toast.success).toHaveBeenCalledWith('已创建账套 R2')
-    expect(toast.error).not.toHaveBeenCalled()
-  }
-  expect(queryClient.isMutating()).toBe(0)
-  expect(useCompanyStore.getState().companyId).toBe(1)
 })
 
 test('会话代次仅在真实登录/退出变化，正常续期和持久化不改变归属', () => {

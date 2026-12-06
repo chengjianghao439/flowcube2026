@@ -160,13 +160,23 @@ async function main() {
     assert.equal(runtime.getRefreshStats().merged, beforeInvalidMove.merged)
     const moveKey = code()
     const moveBody = { items: [{ ...item(productX), warehouseId: w2 }], operator: user, requestKey: moveKey }
-    await sales.requestAdjustment(mover.id, moveBody)
+    await assert.rejects(
+      sales.requestAdjustment(mover.id, moveBody),
+      err => err.code === 'RESERVE_WAREHOUSE_CHANGE_NOT_ALLOWED',
+      '已有预占的明细不允许在改单时直接更换发货仓库，必须先释放占库',
+    )
+    const replayKey = code()
+    const replayBody = { items: [{ ...item(productX), quantity: 1, warehouseId: w1 }], operator: user, requestKey: replayKey }
+    await sales.requestAdjustment(mover.id, replayBody)
     await drainRefresh()
-    assert.ok((await service.getDocument('sale', orderB.id, user)).issues.every(i => i.status === 'resolved'), '同商品改仓后，旧仓依赖销售也及时解除')
     const beforeReplay = runtime.getRefreshStats()
-    await sales.requestAdjustment(mover.id, moveBody)
+    await sales.requestAdjustment(mover.id, replayBody)
     assert.equal(runtime.getRefreshStats().pending, beforeReplay.pending, '改单重放不重新发布维度通知')
     assert.equal(runtime.getRefreshStats().merged, beforeReplay.merged)
+    await sales.releaseStock(mover.id, user, { requestKey: code() })
+    await sales.update(mover.id, { customerId: customer, warehouseId: w2, items: [{ ...item(productX), warehouseId: w2 }], operator: user })
+    await drainRefresh()
+    assert.ok((await service.getDocument('sale', orderB.id, user)).issues.every(i => i.status === 'resolved'), '释放原仓预占并改仓后，旧仓依赖销售也及时解除')
     const transferId = await insert("INSERT INTO transfer_orders(order_no,from_warehouse_id,from_warehouse_name,to_warehouse_id,to_warehouse_name,status,operator_id,operator_name) VALUES(?,?,'一仓',?,'二仓',1,?,'履约测试')", [code(), w1, w2, owner])
     await insert("INSERT INTO transfer_order_items(order_id,product_id,product_code,product_name,unit,quantity) VALUES(?,?,?,'X','件',1)", [transferId, productX, code()])
     assert.deepEqual((await runtime.captureDimensions(conn, 'transfer', transferId)).pairs, [`${productX}:${w1}`, `${productX}:${w2}`], '调拨旧维度包含两端且去重')

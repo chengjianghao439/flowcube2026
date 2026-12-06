@@ -31,6 +31,7 @@ function fixture({ total = '0.3000', paid = '0.1000', replay = false, settlement
       if (/FROM payment_records WHERE id\s*=/.test(sql)) return [[{ settlement_type: sql.includes('FOR UPDATE') ? lockedSettlementType : settlementType, id: 5, type, order_no: 'SYNTHETIC-AR5', total_amount: total, paid_amount: paid, balance: money.moneyText(money.moneyUnits(total) - money.moneyUnits(paid)), status: 1, confirm_status: 1 }]]
       if (sql.includes('statement_id FROM reconciliation_statement_items')) return [[]]
       if (sql.includes('SELECT id FROM finance_accounts')) return [[{ id: 8 }]]
+      if (sql.includes('FROM acct_accounts')) return [[{ code: params[0] || '6051', name: '其他业务收入', is_leaf: 1, is_active: 1 }]]
       if (sql.includes('FROM expense_categories')) return [[{ id: 3, name: 'SYNTHETIC-CATEGORY' }]]
       if (sql.includes('SUM(amount)')) return [[{ total: money.moneyText(items.reduce((a, b) => a + b, 0n)) }]]
       throw Error(`Unstubbed SQL: ${sql}`)
@@ -62,8 +63,8 @@ function fixture({ total = '0.3000', paid = '0.1000', replay = false, settlement
   return { payments, claims, writes, events, calls, acquired: () => acquired }
 }
 const operator = { operatorId: 7, operatorName: 'SYNTHETIC', roleId: 2 }
-const manual = amount => ({ type: 2, orderNo: 'SYNTHETIC-AR', partyName: 'SYNTHETIC', totalAmount: amount, dueDate: '2026-10-14', settlementType: 1 })
-const pay = (f, amount, accountId) => f.payments.recordPayment(5, { amount, paymentDate: '2026-10-14', accountId }, operator, 'original-key')
+const manual = amount => ({ type: 2, orderNo: 'SYNTHETIC-AR', partyName: 'SYNTHETIC', totalAmount: amount, dueDate: '2026-10-14', settlementType: 1, creditAccountCode: '6051' })
+const pay = (f, amount, accountId = 8) => f.payments.recordPayment(5, { amount, paymentDate: '2026-10-14', accountId }, operator, 'original-key')
 const claim = amounts => ({ title: 'SYNTHETIC', items: amounts.map(amount => ({ categoryId: 3, amount, happenedAt: '2026-10-14' })) })
 const invalidPrecision = e => e.statusCode === 400 && e.code === 'CASH_PRECISION_INVALID'
 test('手工账款非分有效小数在任何SQL写入/回执前400', async () => {
@@ -73,7 +74,7 @@ test('手工账款非分有效小数在任何SQL写入/回执前400', async () =
   }
 })
 test('旧直付账户有无都拒非分金额；不写账款、entry、事件、资金或回执', async () => {
-  for (const accountId of [undefined, 8]) {
+  for (const accountId of [null, 8]) {
     const f = fixture(); await assert.rejects(pay(f, 0.00004, accountId), invalidPrecision)
     assert.equal(f.writes.length, 0); assert.ok(!f.events.some(e => e.paymentEvent || e.account || e.receipt))
   }
@@ -88,21 +89,20 @@ test('直付0.1+0.2精确清零，SQL四位文本/API数值/事件与回执一�
   assert.equal(event.newPaid, result.newPaid); assert.equal(event.newBalance, result.newBalance)
 })
 test('旧四位末额拒绝为新现金，合法分也不能静默清旧fractional账', async () => {
-  for (const accountId of [undefined, 8]) {
-    const f = fixture({ total: '12.3456', paid: '12.3455' })
-    await assert.rejects(pay(f, 0.0001, accountId), invalidPrecision)
-    assert.equal(f.writes.length, 0)
-    await assert.rejects(pay(f, 0.01, accountId), e => e.statusCode === 409 && e.code === 'CASH_LEGACY_PRECISION_REVIEW_REQUIRED')
-    assert.equal(f.writes.length, 0)
-  }
+  const f = fixture({ total: '12.3456', paid: '12.3455' })
+  await assert.rejects(pay(f, 0.0001, 8), invalidPrecision)
+  assert.equal(f.writes.length, 0)
+  await assert.rejects(pay(f, 0.01, 8), e => e.statusCode === 409 && e.code === 'CASH_LEGACY_PRECISION_REVIEW_REQUIRED')
+  assert.equal(f.writes.length, 0)
 })
-test('合法分末额.01结清12.34，有/无账户同值且原资金路径保持', async () => {
-  for (const accountId of [undefined, 8]) {
-    const f = fixture({ total: '12.3400', paid: '12.3300' }), result = await pay(f, 0.01, accountId)
-    assert.equal(result.newPaid, 12.34); assert.equal(result.newBalance, 0)
-    assert.equal(f.writes.find(x => x.sql.startsWith('INSERT INTO payment_entries')).params[1], '0.0100')
-    assert.equal(f.events.filter(x => x.account).length, accountId ? 1 : 0)
-  }
+test('合法分末额.01结清12.34必须指定资金账户，无账户按 PAYMENT_ACCOUNT_REQUIRED 拒绝', async () => {
+  const fNoAcct = fixture({ total: '12.3400', paid: '12.3300' })
+  await assert.rejects(pay(fNoAcct, 0.01, null), e => e.statusCode === 400 && e.code === 'PAYMENT_ACCOUNT_REQUIRED')
+  assert.equal(fNoAcct.writes.length, 0)
+  const f = fixture({ total: '12.3400', paid: '12.3300' }), result = await pay(f, 0.01, 8)
+  assert.equal(result.newPaid, 12.34); assert.equal(result.newBalance, 0)
+  assert.equal(f.writes.find(x => x.sql.startsWith('INSERT INTO payment_entries')).params[1], '0.0100')
+  assert.equal(f.events.filter(x => x.account).length, 1)
 })
 test('合法手工金额12.34/.01保留兼容四位存储文本而实际值为分', async () => {
   for (const amount of [12.34, 0.01]) {

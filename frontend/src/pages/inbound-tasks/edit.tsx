@@ -200,7 +200,7 @@ export default function InboundTaskEditPage() {
       </div>}>
         {!rows.length ? <div className="py-6 text-center text-sm text-muted-foreground">尚未选择商品，点击右上角「选择商品」挑选本次到货明细</div> : <>
           <div className="max-h-[60vh] overflow-auto" data-workspace-scroll>
-            <InboundEntryTable data={rows} getRowKey={entry => entry.item.purchaseItemId} focusRowRef={focusRowRef} renderRow={({ item, qty, qtyInput, inboundItemId }, index) => {
+            <InboundEntryTable showPrice={can(PERMISSIONS.PURCHASE_ORDER_VIEW)} data={rows} getRowKey={entry => entry.item.purchaseItemId} focusRowRef={focusRowRef} renderRow={({ item, qty, qtyInput, inboundItemId }, index) => {
               const field = `item-${item.purchaseItemId}-quantity`
               const quantityError = !blocked ? rejectedQuantities[item.purchaseItemId] ?? (showErrors ? rowIssues[index] : null) : null
               return <tr key={item.purchaseItemId} data-inbound-item-id={inboundItemId} className="border-b border-border/40">
@@ -215,7 +215,7 @@ export default function InboundTaskEditPage() {
                   </div>
                   <OrderFieldError id={errorId(field)} className="mt-1">{quantityError}</OrderFieldError>
                 </td>
-                <td className="font-mono text-xs">{item.purchaseOrderNo}</td><td className="text-muted-foreground">{item.warehouseName}</td><td className="text-right tabular-nums">{unitPrice(item.unitPrice)}</td>
+                <td className="font-mono text-xs">{item.purchaseOrderNo}</td><td className="text-muted-foreground">{item.warehouseName}</td>{can(PERMISSIONS.PURCHASE_ORDER_VIEW) && <td className="text-right tabular-nums">{item.unitPrice != null ? unitPrice(item.unitPrice) : '—'}</td>}
                 <td className="text-center"><Button type="button" variant="ghost" size="sm" className="h-8 w-8 p-0 text-muted-foreground hover:text-destructive-ink"
                   disabled={blocked} aria-label={`删除 ${item.purchaseOrderNo} ${item.productName}`} onClick={() => {
                     const selected = { ...draft.selected }

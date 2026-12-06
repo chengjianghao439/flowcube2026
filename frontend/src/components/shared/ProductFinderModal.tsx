@@ -176,7 +176,19 @@ function ProductFinderContent({ open, compact = false, context: suppliedContext,
       {product.allowDecimalQty === false && <span className="mt-0.5 block w-fit whitespace-nowrap rounded bg-warning/10 px-1 text-xs text-warning-ink">只能整数</span>}
     </td>
     <td className="break-words px-3 py-3 text-xs leading-5 text-muted-foreground">{mode === 'purchase' ? product.supplierName || '—' : product.categoryName || '未分类'}</td>
-    {hasStock && <td className="px-3 py-3 text-right tabular-nums">{product.stock}</td>}{mode === 'sale' && <td className="px-3 py-3 text-right tabular-nums">{product.salePrice == null ? '—' : compact ? unitPrice(product.salePrice) : money(product.salePrice)}</td>}
+    {hasStock && (
+      <td className="px-3 py-3 text-right tabular-nums">
+        <div>{product.stock}</div>
+        {(product.inTransitQty ?? 0) > 0 && (
+          <div
+            className="mt-0.5 text-xs text-primary"
+            title={product.earliestExpectedDate ? `预计最早到货：${product.earliestExpectedDate}` : '含在途供给'}
+          >
+            +在途 {product.inTransitQty}
+          </div>
+        )}
+      </td>
+    )}{mode === 'sale' && <td className="px-3 py-3 text-right tabular-nums">{product.salePrice == null ? '—' : compact ? unitPrice(product.salePrice) : money(product.salePrice)}</td>}
   </tr>
 
   return <AppDialog descriptionInHeader description={localPaused ? <span role="status">{explicitContext ? permission(PERMISSIONS.PRODUCT_VIEW) ? '读取已暂停，输入已保留。请关闭后重新选择商品。' : '当前没有商品查看权限，输入已保留。' : '读取来源已变化，输入已保留。请关闭后重新选择商品。'}</span> : incomplete && !pending && !query.isError ? <span role="status">已读取 {products.length.toLocaleString()} / {total.toLocaleString()} 个匹配商品。{allowIncompleteSelection ? '请缩小搜索范围以查看其余匹配商品。' : '请缩小搜索范围后再确认选择。'}</span> : compact ? '按商品资料查找，确认所需商品。' : '双击商品确认，或用方向键浏览，空格选择后按 Enter 确认。'} captureFocusOnOpen open={readable || localPaused} onOpenChange={value => { if (!value) close() }} dialogId={dialogId ?? (compact ? 'sale-product-finder' : 'product-finder-v2')} defaultWidth={compact ? 1240 : 1200} defaultHeight={compact ? 660 : 730} minWidth={compact ? 900 : 960} minHeight={compact ? 480 : 560}

@@ -8,7 +8,7 @@ test('定向归属回归只接受明确测试文件，不扩大默认CI清单', 
   const { selectSuites, suites } = require('./helpers/changeRecordsRegressions')
   assert.equal(typeof selectSuites, 'function')
   assert.deepEqual(selectSuites(), suites)
-  const files = ['round2-transfer.smoke.test.js', 'product-finance-period.smoke.test.js', 'payments-default-scope.smoke.test.js']
+  const files = ['round2-transfer.smoke.test.js', 'finance-account-precision.smoke.test.js', 'payments-default-scope.smoke.test.js']
   assert.deepEqual(selectSuites(files.join(',')), files)
   for (const bad of ['../blocked.js', 'unknown.smoke.test.js', '', files[0]+','+files[0]]) assert.throws(() => selectSuites(bad))
 })

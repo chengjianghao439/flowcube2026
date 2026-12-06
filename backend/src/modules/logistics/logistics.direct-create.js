@@ -18,6 +18,7 @@ async function createDirectWaybillsForTaskTx(conn, taskId, createdBy) {
   const [previous] = await conn.query('SELECT id, direct_batch_key, direct_request, shipment_json, status, error_message FROM logistics_waybills WHERE warehouse_task_id = ? AND direct_batch_key IS NOT NULL FOR UPDATE', [taskId])
   const liveIds = new Set(packages.map(p => Number(p.id)))
   for (const old of previous) {
+    if (Number(old.status) === 5) continue
     if (old.direct_request && (json(old.shipment_json, {}).packages || []).some(p => !liveIds.has(Number(p.id)))) {
       throw new AppError('原打包箱子已提交快递平台，箱子变更后请先核实并处理原快递订单', 409)
     }

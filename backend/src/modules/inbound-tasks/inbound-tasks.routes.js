@@ -14,6 +14,7 @@ const router = Router()
 const freightFields = {
   freightType: z.union([z.literal(1), z.literal(2), z.literal(3)]).nullable().optional(),
   freightAmount: z.number().finite().min(0).max(999999999999.99).refine(isFreightAmount, '运费最多保留 2 位小数').nullable().optional(),
+  freightSettlementMode: z.enum(['none', 'supplier_ap', 'carrier_pool', 'expense_claim']).nullable().optional(),
 }
 
 const editSchema = z.object({
@@ -132,7 +133,7 @@ router.get('/:id/putaway-suggestion', pdaSessionOptional(), requirePermission(PE
 router.post('/:id/putaway', requirePermission(PERMISSIONS.INBOUND_PUTAWAY_EXECUTE), pdaSessionRequired(), pdaOnly, validateBody(putawaySchema), ctrl.putaway)
 // 非 PDA 现场作业，故 ERP 侧（不挂 pdaOnly），与 voidReceipt 一样属"管理动作而非扫码作业"。
 router.post('/:id/cancel',  requirePermission(PERMISSIONS.INBOUND_ORDER_CANCEL), ctrl.cancel)
-router.post('/:id/void-receipt', requirePermission(PERMISSIONS.INBOUND_ORDER_CANCEL), ctrl.voidReceipt)
+router.post('/:id/void-receipt', requirePermission(PERMISSIONS.INBOUND_ORDER_VOID_RECEIPT), ctrl.voidReceipt)
 router.post('/:id/close-receiving', requirePermission(PERMISSIONS.INBOUND_ORDER_CANCEL), ctrl.closeReceiving)
 
 module.exports = router

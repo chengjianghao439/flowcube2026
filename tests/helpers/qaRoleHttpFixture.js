@@ -57,13 +57,10 @@ async function httpFixture(conn, roles, fn) {
     '../../middleware/auth': auth,
     '../../middleware/loadRolePermissions': { loadRolePermissions },
     '../../config/db': { pool },
-    ...(moduleName === 'accounting' ? { './finance-backfills.routes': load('modules/accounting/finance-backfills.routes.js', {
-      './finance-backfills.controller': controller('finance-backfills'), '../../middleware/auth': auth,
-    }) } : {}),
   })
   const app = express()
   app.use(express.json())
-  for (const name of ['reports', 'finance', 'accounting', 'payments', 'logistics', 'oplogs', 'credit-overrides', 'sale', 'purchase', 'inventory', 'products']) {
+  for (const name of ['reports', 'finance', 'accounting', 'hr', 'payments', 'logistics', 'oplogs', 'credit-overrides', 'sale', 'purchase', 'inventory', 'products']) {
     app.use(`/api/${name}`, router(name))
   }
   app.use(load('middleware/errorHandler.js', {

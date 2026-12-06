@@ -37,7 +37,7 @@ test('本标签去query取原运单，原销售及物流打印入口使用真实
   await act(async () => button('SO-28')!.click())
   expect(controls.addTab).toHaveBeenCalledWith(expect.objectContaining({ key: '/sale/28', path: '/sale/28' }))
   await act(async () => button('查看物流标签记录')!.click())
-  expect(controls.addTab).toHaveBeenCalledWith(expect.objectContaining({ path: '/settings/barcode-print-query?category=logistics', title: '条码打印查询' }))
+  expect(controls.addTab).toHaveBeenCalledWith(expect.objectContaining({ path: '/settings/barcode-print-query?category=logistics&keyword=WB-7', title: '条码打印查询' }))
   expect(setWaybillTrackingApi).not.toHaveBeenCalled(); expect(retryWaybillApi).not.toHaveBeenCalled()
 })
 test.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])('非法销售ID %s只显示原文本', async saleOrderId => {

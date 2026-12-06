@@ -6,7 +6,9 @@ const { generateMasterCode } = require('../../utils/codeGenerator')
 const { loadPriceRates, computeTierPrices } = require('../../utils/priceLevels')
 const { getInventoryDisplayProjectionSql } = require('../inventory/inventoryProjection')
 const { normalizePagination } = require('../../utils/pagination')
-const { assertInScope } = require('../../utils/warehouseScope')
+const { assertInScope, scopeFilter } = require('../../utils/warehouseScope')
+const { getExpectedStock } = require('../../utils/expectedStock')
+const { beijingTodayYmd } = require('../../utils/backendTime')
 const { assertQtyScale, assertQtyPrecision } = require('../../utils/qtyPrecision')
 const { productSearch } = require('./productSearch')
 
@@ -198,26 +200,45 @@ async function findForFinder({ page = 1, pageSize = 20, keyword = '', categoryId
     [...stockParams, ...queryParams],
   )
 
+  let expectedMap = new Map()
+  let earliestDateMap = new Map()
+  if (warehouseId && rows.length) {
+    const exp = await getExpectedStock(pool, rows.map(r => ({ productId: Number(r.id), warehouseId: Number(warehouseId) })))
+    expectedMap = exp.byPair
+    for (const item of exp.supplyItems) {
+      if (!item.expectedDate) continue
+      const key = `${item.productId}:${item.warehouseId}`
+      const ymd = item.expectedDate instanceof Date ? beijingTodayYmd(item.expectedDate) : String(item.expectedDate).slice(0, 10)
+      const prev = earliestDateMap.get(key)
+      if (!prev || ymd < prev) earliestDateMap.set(key, ymd)
+    }
+  }
+
   return {
-    list: rows.map(r => ({
-      id: r.id, code: r.code, name: r.name, barcode: r.barcode || null,
-      ...(search.keyword ? { searchMatch: r.search_match || '' } : {}),
-      skuCode: r.sku_code || null, articleNumber: r.article_number || null,
-      categoryId:   r.category_id   || null,
-      categoryName: r.category_name || null,
-      categoryPath: buildPath(r.category_id),
-      supplierId: r.supplier_id || null, supplierName: r.supplier_name || null,
-      unit: r.unit, spec: r.spec || null, color: r.color || null,
-      salePrice: r.sale_price_a != null ? Number(r.sale_price_a) : (r.sale_price != null ? Number(r.sale_price) : null),
-      salePriceA: r.sale_price_a != null ? Number(r.sale_price_a) : (r.sale_price != null ? Number(r.sale_price) : null),
-      salePriceB: r.sale_price_b != null ? Number(r.sale_price_b) : null,
-      salePriceC: r.sale_price_c != null ? Number(r.sale_price_c) : null,
-      salePriceD: r.sale_price_d != null ? Number(r.sale_price_d) : null,
-      costPrice: r.cost_price != null ? Number(r.cost_price) : null,
-      // 商品选择器据此标出「只能整数」的商品（迁移 254）
-      allowDecimalQty: r.allow_decimal_qty == null ? true : Number(r.allow_decimal_qty) === 1,
-      stock: Number(r.stock),
-    })),
+    list: rows.map(r => {
+      const key = warehouseId ? `${Number(r.id)}:${Number(warehouseId)}` : null
+      return {
+        id: r.id, code: r.code, name: r.name, barcode: r.barcode || null,
+        ...(search.keyword ? { searchMatch: r.search_match || '' } : {}),
+        skuCode: r.sku_code || null, articleNumber: r.article_number || null,
+        categoryId:   r.category_id   || null,
+        categoryName: r.category_name || null,
+        categoryPath: buildPath(r.category_id),
+        supplierId: r.supplier_id || null, supplierName: r.supplier_name || null,
+        unit: r.unit, spec: r.spec || null, color: r.color || null,
+        salePrice: r.sale_price_a != null ? Number(r.sale_price_a) : (r.sale_price != null ? Number(r.sale_price) : null),
+        salePriceA: r.sale_price_a != null ? Number(r.sale_price_a) : (r.sale_price != null ? Number(r.sale_price) : null),
+        salePriceB: r.sale_price_b != null ? Number(r.sale_price_b) : null,
+        salePriceC: r.sale_price_c != null ? Number(r.sale_price_c) : null,
+        salePriceD: r.sale_price_d != null ? Number(r.sale_price_d) : null,
+        costPrice: r.cost_price != null ? Number(r.cost_price) : null,
+        // 商品选择器据此标出「只能整数」的商品（迁移 254）
+        allowDecimalQty: r.allow_decimal_qty == null ? true : Number(r.allow_decimal_qty) === 1,
+        stock: Number(r.stock),
+        inTransitQty: key ? Number(expectedMap.get(key) || 0) : 0,
+        earliestExpectedDate: key ? (earliestDateMap.get(key) || null) : null,
+      }
+    }),
     pagination: { page, pageSize: ps, total },
   }
 }
@@ -232,6 +253,7 @@ function fmtProduct(row) {
     supplierId: row.supplier_id || null, supplierName: row.supplier_name || null,
     unit: row.unit, spec: row.spec, color: row.color || null, barcode: row.barcode,
     costPrice: row.cost_price != null ? Number(row.cost_price) : null,
+    avgCost: row.avg_cost != null ? Number(row.avg_cost) : null,
     salePrice: row.sale_price_a != null ? Number(row.sale_price_a) : (row.sale_price != null ? Number(row.sale_price) : null),
     salePriceA: row.sale_price_a != null ? Number(row.sale_price_a) : (row.sale_price != null ? Number(row.sale_price) : null),
     salePriceB: row.sale_price_b != null ? Number(row.sale_price_b) : null,
@@ -544,9 +566,167 @@ async function enqueueLabel(id, { createdBy = null, preferClientId = null, scope
   })
 }
 
+/** 商品 360° 采销与库存总览：严格按仓库范围与各模块 VIEW 权限隔离，无权段返回空数组。 */
+async function getSupplyOverview(id, { scopeWarehouseIds = null, canPurchase = false, canSale = false, canInventory = false } = {}) {
+  const product = await findById(id)
+  const { saleDocumentScopeFilter } = require('../../utils/saleDocumentScope')
+  const { getExtraSupplyDemandByPairs } = require('../../utils/supplyDemandProjection')
+  const whScope = scopeFilter(scopeWarehouseIds, 'w.id')
+  const [whRows] = await pool.query(
+    `SELECT w.id, w.name FROM inventory_warehouses w WHERE w.deleted_at IS NULL AND w.is_active = 1${whScope.sql} ORDER BY w.id ASC`,
+    whScope.params,
+  )
+  const pairs = whRows.map(w => ({ productId: Number(id), warehouseId: Number(w.id) }))
+  let stockRows = []
+  let expected = { byPair: new Map(), boundByPair: new Map() }
+  let extra = { transferInByPair: new Map(), returnPendingByPair: new Map(), prDemandByPair: new Map(), transferOutDemandByPair: new Map() }
+  if (pairs.length && (canInventory || canPurchase || canSale)) {
+    const inventoryDisplayProjectionSql = getInventoryDisplayProjectionSql()
+    const [stRes, expRes, extraRes] = await Promise.all([
+      canInventory
+        ? pool.query(
+          `SELECT ip.warehouse_id, ip.quantity, ip.reserved FROM ${inventoryDisplayProjectionSql} ip WHERE ip.product_id = ? AND ip.warehouse_id IN (?)`,
+          [id, whRows.map(w => Number(w.id))],
+        )
+        : Promise.resolve([[]]),
+      (canInventory || canPurchase) ? getExpectedStock(pool, pairs, { includePendingApproval: true }) : Promise.resolve({ byPair: new Map(), boundByPair: new Map() }),
+      (canInventory || canPurchase) ? getExtraSupplyDemandByPairs(pool, pairs) : Promise.resolve(extra),
+    ])
+    stockRows = stRes[0]
+    expected = expRes
+    extra = extraRes
+  }
+
+  let saleDemandRows = []
+  let pendingSales = []
+  if (canSale && whRows.length) {
+    const soScope = saleDocumentScopeFilter(scopeWarehouseIds, 'so.id')
+    const whIds = whRows.map(w => Number(w.id))
+    const [[demRows], [soRows]] = await Promise.all([
+      pool.query(
+        `SELECT COALESCE(soi.warehouse_id, so.warehouse_id) AS warehouse_id,
+                COALESCE(SUM(GREATEST(0, soi.quantity - soi.shipped_qty)), 0) AS demand_qty
+           FROM sale_order_items soi
+           JOIN sale_orders so ON so.id = soi.order_id AND so.deleted_at IS NULL AND so.status IN (1, 2, 3, 6)
+          WHERE soi.product_id = ? AND COALESCE(soi.warehouse_id, so.warehouse_id) IN (?)${soScope.sql}
+          GROUP BY COALESCE(soi.warehouse_id, so.warehouse_id)`,
+        [id, whIds, ...soScope.params],
+      ),
+      pool.query(
+        `SELECT so.id, so.order_no, so.customer_name, so.status,
+                COALESCE(soi.warehouse_id, so.warehouse_id) AS warehouse_id,
+                COALESCE(soi.warehouse_name, so.warehouse_name) AS warehouse_name,
+                soi.quantity, soi.reserved_qty, soi.shipped_qty, soi.unit_price,
+                COALESCE(dc.promised_date, dh.promised_date) AS promised_date, so.created_at
+           FROM sale_order_items soi
+           JOIN sale_orders so ON so.id = soi.order_id AND so.deleted_at IS NULL AND so.status IN (1, 2, 3, 6)
+           LEFT JOIN order_delivery_commitments dc ON dc.document_type='sale' AND dc.document_id=so.id AND dc.item_id=soi.id
+           LEFT JOIN order_delivery_commitments dh ON dh.document_type='sale' AND dh.document_id=so.id AND dh.item_id=0
+          WHERE soi.product_id = ? AND soi.quantity > soi.shipped_qty AND COALESCE(soi.warehouse_id, so.warehouse_id) IN (?)${soScope.sql}
+          ORDER BY COALESCE(dc.promised_date, dh.promised_date) IS NULL, COALESCE(dc.promised_date, dh.promised_date) ASC, so.id DESC
+          LIMIT 10`,
+        [id, whIds, ...soScope.params],
+      ),
+    ])
+    saleDemandRows = demRows
+    pendingSales = soRows.map(r => ({
+      id: Number(r.id),
+      orderNo: r.order_no,
+      customerName: r.customer_name,
+      status: Number(r.status),
+      warehouseId: Number(r.warehouse_id),
+      warehouseName: r.warehouse_name,
+      quantity: Number(r.quantity),
+      reservedQty: Number(r.reserved_qty || 0),
+      shippedQty: Number(r.shipped_qty || 0),
+      remainingQty: Math.max(0, Math.round((Number(r.quantity) - Number(r.shipped_qty || 0)) * 100) / 100),
+      unitPrice: Number(r.unit_price || 0),
+      promisedDate: r.promised_date ? (r.promised_date instanceof Date ? beijingTodayYmd(r.promised_date) : String(r.promised_date).slice(0, 10)) : null,
+      createdAt: r.created_at,
+    }))
+  }
+
+  let incomingPurchases = []
+  if (canPurchase && whRows.length) {
+    const poScope = scopeFilter(scopeWarehouseIds, 'po.warehouse_id')
+    const [poRows] = await pool.query(
+      `SELECT po.id, po.order_no, po.supplier_name, po.warehouse_id, po.warehouse_name, po.status, po.expected_date,
+              poi.quantity AS ordered_qty, poi.unit_price,
+              COALESCE((
+                SELECT SUM(iti.putaway_qty) FROM inbound_task_items iti JOIN inbound_tasks it ON it.id = iti.task_id
+                 WHERE iti.purchase_item_id = poi.id AND it.deleted_at IS NULL AND it.status <> 5
+              ), 0) AS putaway_qty,
+              COALESCE((
+                SELECT SUM(b.qty) FROM sale_order_expected_bindings b WHERE b.purchase_item_id = poi.id AND b.released_at IS NULL
+              ), 0) AS bound_qty
+         FROM purchase_order_items poi
+         JOIN purchase_orders po ON po.id = poi.order_id AND po.deleted_at IS NULL AND po.status IN (2, 5)
+        WHERE poi.product_id = ?${poScope.sql}
+        HAVING ordered_qty > putaway_qty
+        ORDER BY po.expected_date IS NULL, po.expected_date ASC, po.id DESC
+        LIMIT 10`,
+      [id, ...poScope.params],
+    )
+    incomingPurchases = poRows.map(r => ({
+      id: Number(r.id),
+      orderNo: r.order_no,
+      supplierName: r.supplier_name,
+      warehouseId: Number(r.warehouse_id),
+      warehouseName: r.warehouse_name,
+      status: Number(r.status),
+      expectedDate: r.expected_date ? (r.expected_date instanceof Date ? beijingTodayYmd(r.expected_date) : String(r.expected_date).slice(0, 10)) : null,
+      orderedQty: Number(r.ordered_qty),
+      putawayQty: Number(r.putaway_qty || 0),
+      openQty: Math.max(0, Math.round((Number(r.ordered_qty) - Number(r.putaway_qty || 0)) * 100) / 100),
+      boundQty: Number(r.bound_qty || 0),
+      unitPrice: Number(r.unit_price || 0),
+    }))
+  }
+
+  const stockMap = new Map(stockRows.map(r => [Number(r.warehouse_id), { onHand: Number(r.quantity || 0), reserved: Number(r.reserved || 0) }]))
+  const saleDemandMap = new Map(saleDemandRows.map(r => [Number(r.warehouse_id), Number(r.demand_qty || 0)]))
+  const byWarehouse = whRows.map(w => {
+    const wid = Number(w.id)
+    const key = `${Number(id)}:${wid}`
+    const st = stockMap.get(wid) || { onHand: 0, reserved: 0 }
+    const poInTransit = (canInventory || canPurchase) ? Number(expected.byPair.get(key) || 0) : 0
+    const transferInTransit = canInventory ? Number(extra.transferInByPair.get(key) || 0) : 0
+    const returnPendingPutaway = canInventory ? Number(extra.returnPendingByPair.get(key) || 0) : 0
+    const saleDemand = canSale ? (saleDemandMap.get(wid) || 0) : 0
+    const purchaseReturnDemand = (canInventory || canPurchase) ? Number(extra.prDemandByPair.get(key) || 0) : 0
+    return {
+      warehouseId: wid,
+      warehouseName: w.name,
+      onHand: st.onHand,
+      reserved: st.reserved,
+      available: Math.max(0, Math.round((st.onHand - st.reserved) * 100) / 100),
+      poInTransit,
+      transferInTransit,
+      returnPendingPutaway,
+      inTransitTotal: Math.round((poInTransit + transferInTransit + returnPendingPutaway) * 100) / 100,
+      saleDemand,
+      purchaseReturnDemand,
+    }
+  }).filter(w => w.onHand > 0 || w.reserved > 0 || w.inTransitTotal > 0 || w.saleDemand > 0 || w.purchaseReturnDemand > 0)
+
+  return {
+    productId: Number(product.id),
+    productCode: product.code,
+    productName: product.name,
+    unit: product.unit,
+    costPrice: product.costPrice,
+    avgCost: product.avgCost,
+    permissions: { canInventory, canPurchase, canSale },
+    byWarehouse,
+    incomingPurchases,
+    pendingSales,
+  }
+}
+
 module.exports = {
   findQtyPolicies,
   findAll, findAllActive, findById, create, update, softDelete,
   enqueueLabel,
   findForFinder,
+  getSupplyOverview,
 }

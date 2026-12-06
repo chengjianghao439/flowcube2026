@@ -112,7 +112,7 @@ export default function ProfitAnalysisPage() {
     { key: 'costAmount', title: '成本', width: 150, align: 'right', render: costCell },
     { key: 'grossProfit', title: '毛利', width: 110, align: 'right', render: v => <span className={`font-semibold tabular-nums ${Number(v) < 0 ? 'text-destructive-ink' : 'text-success-ink'}`}>{money(Number(v))}</span> },
     { key: 'marginRate', title: '毛利率', width: 100, align: 'right', render: v => <SoftStatusLabel label={`${Number(v).toFixed(1)}%`} tone="draft" /> },
-    { key: 'path', title: '操作', width: 120, render: v => canOpen(String(v)) && <Button size="sm" variant="outline" onClick={() => openPath(String(v), '销售单详情')}>打开原单</Button> },
+    { key: 'path', title: '操作', width: 120, render: (v, row) => canOpen(String(v)) && <Button size="sm" variant="outline" onClick={() => openPath(String(v), row.orderNo)}>打开原单</Button> },
   ]
 
   const productColumns: TableColumn<ProfitProductRow>[] = [
@@ -123,7 +123,7 @@ export default function ProfitAnalysisPage() {
     { key: 'costAmount', title: '成本', width: 150, align: 'right', render: costCell },
     { key: 'grossProfit', title: '毛利', width: 110, align: 'right', render: v => <span className={`font-semibold tabular-nums ${Number(v) < 0 ? 'text-destructive-ink' : 'text-success-ink'}`}>{money(Number(v))}</span> },
     { key: 'marginRate', title: '毛利率', width: 100, align: 'right', render: v => <SoftStatusLabel label={`${Number(v).toFixed(1)}%`} tone="draft" /> },
-    { key: 'path', title: '操作', width: 120, render: v => canOpen(String(v)) && <Button size="sm" variant="outline" onClick={() => openPath(String(v), '商品管理')}>查看商品</Button> },
+    { key: 'path', title: '操作', width: 120, render: (v, row) => canOpen(String(v)) && <Button size="sm" variant="outline" onClick={() => openPath(String(v), row.name)}>商品详情</Button> },
   ]
 
   const stockColumns: TableColumn<ProfitStockValueRow>[] = [
@@ -132,7 +132,7 @@ export default function ProfitAnalysisPage() {
     { key: 'unit', title: '单位', width: 70 },
     { key: 'totalQty', title: '库存数量', width: 100, align: 'right', render: v => <span className="font-medium tabular-nums">{Number(v).toFixed(2)}</span> },
     { key: 'totalValue', title: '库存金额', width: 120, align: 'right', render: v => <span className="font-semibold tabular-nums">{money(Number(v))}</span> },
-    { key: 'path', title: '操作', width: 120, render: v => canOpen(String(v)) && <Button size="sm" variant="outline" onClick={() => openPath(String(v), '库存总览')}>查看库存</Button> },
+    { key: 'path', title: '操作', width: 120, render: (v, row) => canOpen(String(v)) && <Button size="sm" variant="outline" onClick={() => openPath(String(v), `${row.name}·库存`)}>定位库存</Button> },
   ]
 
   const slowColumns: TableColumn<ProfitSlowMovingRow>[] = [
@@ -141,7 +141,7 @@ export default function ProfitAnalysisPage() {
     { key: 'currentQty', title: '库存数量', width: 110, align: 'right', render: v => <span className="tabular-nums">{String(v)}</span> },
     { key: 'stockValue', title: '库存金额', width: 120, align: 'right', render: v => <span className="tabular-nums">{money(Number(v))}</span> },
     { key: 'lastOutboundAt', title: '最后出库', width: 160, render: v => v ? <span className="tabular-nums">{formatDisplayDateTime(String(v))}</span> : '无出库记录' },
-    { key: 'path', title: '操作', width: 120, render: v => canOpen(String(v)) && <Button size="sm" variant="outline" onClick={() => openPath(String(v), '库存总览')}>查看库存</Button> },
+    { key: 'path', title: '操作', width: 120, render: (v, row) => canOpen(String(v)) && <Button size="sm" variant="outline" onClick={() => openPath(String(v), `${row.name}·库存`)}>定位库存</Button> },
   ]
 
   return (
@@ -167,7 +167,7 @@ export default function ProfitAnalysisPage() {
 
 
       <div className="grid gap-3 sm:grid-cols-2 min-[960px]:grid-cols-4">
-        <SummaryCard label="销售毛利" value={money(summary?.grossProfit)} hint={`销售净额 ${money(summary?.saleAmount)}`} negative={(summary?.grossProfit ?? 0) < 0} />
+        <SummaryCard label="销售毛利" value={money(summary?.grossProfit)} hint={`不含税销售净额 ${money(summary?.saleAmount)}（已扣退货与已开有效销项税）`} negative={(summary?.grossProfit ?? 0) < 0} />
         <SummaryCard label="销售成本" value={money(summary?.costAmount)} hint={costBasisHint} />
         <SummaryCard label="库存金额" value={money(summary?.stockValue)} hint="当前账号可查看仓库的全部库存估值" />
         <SummaryCard label="滞销库存" value={summary ? `${summary.slowMovingCount} 种商品` : '—'} hint={`金额 ${money(summary?.slowMovingValue)} · 查看同口径明细`} onClick={() => setTab('slow')} />
@@ -219,7 +219,7 @@ export default function ProfitAnalysisPage() {
           />
         </KeepAliveSection> },
         { value: 'stock', label: '库存金额', content: <KeepAliveSection active={!isError || !!data}>
-          <p className="mb-3 text-xs text-muted-foreground">按库存金额展示前 30 条商品与仓库组合；汇总覆盖全部库存。按商品成本价估值，无成本价时参考售价，仅供经营分析。</p>
+          <p className="mb-3 text-xs text-muted-foreground">按库存金额展示前 30 条商品与仓库组合；汇总覆盖全部库存。按不含税移动均价优先估值（缺均价时回退标准进价，无成本记 0，不以售价估算）。</p>
           <DataTable
             columns={stockColumns}
             data={stockRows}
@@ -232,7 +232,14 @@ export default function ProfitAnalysisPage() {
         </KeepAliveSection> },
         { value: 'slow', label: '滞销库存', content: <KeepAliveSection active={!isError || !!data}>
           <p className="mb-3 text-xs leading-5 text-muted-foreground">在授权仓库合并计算：仍有库存，且最近 90 天无出库（含无出库记录）。按金额展示前 30 种商品，上方数量与金额覆盖全部符合条件的商品。</p>
-          <DataTable columns={slowColumns} data={data?.slowMoving ?? []} loading={isLoading} isFetching={isFetching} emptyText="暂无符合条件的滞销库存" />
+          <DataTable
+            columns={slowColumns}
+            data={data?.slowMoving ?? []}
+            loading={isLoading}
+            isFetching={isFetching}
+            emptyText="暂无符合条件的滞销库存"
+            onRowDoubleClick={canOpen('/inventory/overview') ? row => openPath(row.path, `${row.name}·库存`) : undefined}
+          />
           {canOpen('/reports/inventory-aging') && <Button className="mt-3" variant="outline" onClick={() => openPath('/reports/inventory-aging', '存放时长与滞销')}>按仓库查看存放时长与效期</Button>}
         </KeepAliveSection> },
       ]} />

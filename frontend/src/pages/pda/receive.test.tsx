@@ -162,7 +162,7 @@ test('收货页不再渲染扫码框', async () => {
 
 test('点选商品后点一次「打印并登记」即提交，不再要求二次确认', async () => {
   await mountPage()
-  const input = host.querySelector<HTMLInputElement>('input[type="number"]')
+  const input = host.querySelector<HTMLInputElement>('input[aria-label="箱 1 数量"]')
   expect(input, '应有箱数输入框').toBeTruthy()
   expect(quantityPolicyIds, '实际数量策略 API 已读取当前商品').toContain('169')
   await act(async () => { setInputValue(input!, '4') })
@@ -180,7 +180,7 @@ test('点选商品后点一次「打印并登记」即提交，不再要求二�
 
 test('应收 1 件填 2 件时直接拦截超收，禁用提交且不弹出超收确认框', async () => {
   await mountPage({ ...TASK, items: [{ ...TASK.items[0], orderedQty: 1, unit: '件' }] })
-  const input = host.querySelector<HTMLInputElement>('input[type="number"]')!
+  const input = host.querySelector<HTMLInputElement>('input[aria-label="箱 1 数量"]')!
   await act(async () => setInputValue(input, '2'))
   const summary = [...host.querySelectorAll('span')].find(span => span.textContent === '超出剩余')
   expect(summary?.parentElement?.textContent ?? '').toMatch(/^超出剩余\s*1 件$/)
@@ -196,7 +196,7 @@ test('应收 1 件填 2 件时直接拦截超收，禁用提交且不弹出超�
 test('小数数量恰好收满时显示剩余 0，不显示超收', async () => {
   allowDecimal = true
   await mountPage({ ...TASK, items: [{ ...TASK.items[0], orderedQty: 1.2, receivedQty: 1 }] })
-  const input = host.querySelector<HTMLInputElement>('input[type="number"]')!
+  const input = host.querySelector<HTMLInputElement>('input[aria-label="箱 1 数量"]')!
   await act(async () => setInputValue(input, '0.2'))
   const summary = [...host.querySelectorAll('span')].find(span => span.textContent === '提交后剩余')
   expect(summary?.parentElement?.textContent).toMatch(/^提交后剩余\s*0$/)
@@ -206,7 +206,7 @@ test('小数数量恰好收满时显示剩余 0，不显示超收', async () => 
 test('收货回执分别说明无可用打印机与打印准备失败，收货继续成功', async () => {
   api.receive.mockResolvedValue({ containers: [{ containerId: 108 }], printJobIds: [], noPrinterCount: 1, printFailedCount: 1 })
   await mountPage()
-  const input = host.querySelector<HTMLInputElement>('input[type="number"]')!
+  const input = host.querySelector<HTMLInputElement>('input[aria-label="箱 1 数量"]')!
   await act(async () => setInputValue(input, '4'))
   await act(async () => buttonByText('打印并登记').click())
   await vi.waitFor(async () => {
@@ -221,14 +221,14 @@ test('一个商品收完后自动切到下一个未收完的商品', async () =>
   await act(async () => { buttonByText('批次/效期').click() })
   await act(async () => { setInputValue(host.querySelector<HTMLInputElement>('[aria-label="批次号"]')!, 'LOT-A') })
   // 第一个商品（169）本次整单收完
-  const first = host.querySelector<HTMLInputElement>('input[type="number"]')!
+  const first = host.querySelector<HTMLInputElement>('input[aria-label="箱 1 数量"]')!
   await act(async () => { setInputValue(first, '12') })
   await act(async () => { buttonByText('打印并登记').click() })
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
   expect(api.receive.mock.calls[0][1].productId).toBe(169)
 
   // 不应停在"请点选商品"的空态：直接填数再提交，应落到下一个商品 162
-  const nextInput = host.querySelector<HTMLInputElement>('input[type="number"]')
+  const nextInput = host.querySelector<HTMLInputElement>('input[aria-label="箱 1 数量"]')
   expect(nextInput, '收完后应已切到下一个商品的编辑区').toBeTruthy()
   await act(async () => { setInputValue(nextInput!, '23') })
   await act(async () => { buttonByText('打印并登记').click() })
@@ -258,7 +258,7 @@ test('部分收货（已有待上架容器）仍能继续收剩下的商品', as
 
   // 已收满的 169 不可再选，页面应停在还没收的 162 上并且能提交
   expect(host.textContent).toContain('CLIP top BLUMOTION 底座')
-  const input = host.querySelector<HTMLInputElement>('input[type="number"]')
+  const input = host.querySelector<HTMLInputElement>('input[aria-label="箱 1 数量"]')
   expect(input, '第二个商品应可继续收货').toBeTruthy()
   await act(async () => { setInputValue(input!, '23') })
   await act(async () => { buttonByText('打印并登记').click() })

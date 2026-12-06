@@ -18,10 +18,12 @@ const idParam = z.object({ id: z.coerce.number().int().positive('id 必须为正
 const accountBody = z.object({
   name: z.string().min(1, '账户名称不能为空').max(80),
   type: z.number().int().min(1).max(5),
+  companyId: z.number().int().positive().optional(),
   accountNo: z.string().max(60).optional().or(z.literal('')),
   bankName: z.string().max(80).optional().or(z.literal('')),
   holder: z.string().max(80).optional().or(z.literal('')),
   openingBalance: z.number().optional(),
+  requireInvoice: z.boolean().optional(),
   sortOrder: z.number().int().optional(),
   remark: z.string().max(300).optional().or(z.literal('')),
 })
@@ -47,6 +49,24 @@ router.post('/accounts/:id/adjust', requirePermission(PERMISSIONS.FINANCE_ACCOUN
   happenedAt: z.string().optional(),
   remark: z.string().max(300).optional().or(z.literal('')),
 })), ctrl.adjust)
+
+// 内部资金互转 & 其他资金收支（银行手续费/利息/缴税/社保等）
+router.post('/transfers', requirePermission(PERMISSIONS.FINANCE_ACCOUNT_ADJUST), validateBody(z.object({
+  fromAccountId: z.number().int().positive('请选择转出账户'),
+  toAccountId: z.number().int().positive('请选择转入账户'),
+  amount: z.number().positive('互转金额必须大于 0'),
+  happenedAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, '日期格式须为 YYYY-MM-DD').optional(),
+  remark: z.string().max(300).optional().or(z.literal('')),
+})), ctrl.transferCreate)
+
+router.post('/other-transactions', requirePermission(PERMISSIONS.FINANCE_ACCOUNT_ADJUST), validateBody(z.object({
+  accountId: z.number().int().positive('请选择资金账户'),
+  direction: z.number().int().min(1).max(2),
+  amount: z.number().positive('金额必须大于 0'),
+  counterpartAccountCode: z.string().max(60).optional().or(z.literal('')),
+  happenedAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, '日期格式须为 YYYY-MM-DD').optional(),
+  remark: z.string().max(300).optional().or(z.literal('')),
+})), ctrl.otherTxnCreate)
 
 
 // ── 费用报销 ──────────────────────────────────────────────────────────────────
@@ -93,21 +113,10 @@ router.post('/expense-claims/:id/approve',  requirePermission(PERMISSIONS.FINANC
 router.post('/expense-claims/:id/reject',   requirePermission(PERMISSIONS.FINANCE_EXPENSE_APPROVE), vParams(idParam), validateBody(z.object({
   reason: z.string().min(1, '请填写驳回原因').max(300),
 })), ctrl.expenseReject)
-// 跨期补录（2026-09-26 一致性审查 · 任务 7 收口）：报销付款是三条资金入口里原先唯一没有
-// 期间闸门的，补上闸门后同样需要「先审批、后动账」的申请入口。
-// 必须在 schema 里声明 backfill 两个字段——validateBody 用 schema.parse 的结果**整体替换**
-// req.body，未声明的字段会被 zod 剥掉，controller 读到的 backfillRequest 恒为 undefined，
-// 申请入口形同虚设。权限不在这里卡：路由级 requirePermission 会让没补录权限的出纳连正常
-// 付款都做不了，只有显式传 backfillRequest=true 时才在 service 侧条件校验。
-const backfillFields = {
-  backfillRequest: z.boolean().optional(),
-  backfillReason: z.string().max(300).optional(),
-}
 router.post('/expense-claims/:id/pay',      requirePermission(PERMISSIONS.FINANCE_EXPENSE_PAY), vParams(idParam), validateBody(z.object({
   accountId: z.number().int().positive('请选择付款账户'),
   happenedAt: z.string().optional(),
   remark: z.string().max(300).optional().or(z.literal('')),
-  ...backfillFields,
 })), ctrl.expensePay)
 
 module.exports = router

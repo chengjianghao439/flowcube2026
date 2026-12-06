@@ -857,126 +857,6 @@ async function main() {
     assert.equal(row.code, created.code)
   })
 
-  test('★P2 销售退货的成本冲回只反转当初已确认的成本（1405/6401 必须严格对称）', async f => {
-    // 修复前：出库凭证 buildSaleCogs 用 COALESCE(cost_snapshot, 0)，而退货凭证 buildSaleReturn 用
-    // COALESCE(cost_snapshot, p.avg_cost, p.cost_price, 0)。cost_snapshot 为空时出库记 0、
-    // 退货却按商品主档均值记一笔正数 → 1405/6401 两边不等，账被单边写歪（2026-09-18 审计 [36]）。
-    // cost_snapshot 确实可能为空：warehouse-tasks.ship.js 只在能算出成本时才写入。
-    const ve = require('../backend/src/modules/accounting/voucher-engine')
-    const cust = await insert("INSERT INTO sale_customers (code,name) VALUES (?, '审计退货客户')", [unique('CUST')])
-    const pcode = unique('P')
-    // avg_cost=10 就是「回退主档」那条老路会读到的值，用来把不对称放大成可判定差异
-    const productId = await insert(
-      "INSERT INTO product_items (code,name,unit,sale_price_a,cost_price,avg_cost) VALUES (?,'审计退货商品','个',20,12,10)", [pcode])
-
-    async function shipSale({ snapshot, shipped }) {
-      const orderNo = unique('SO')
-      const saleId = await insert(`INSERT INTO sale_orders
-        (order_no,customer_id,customer_name,warehouse_id,warehouse_name,status,operator_id,operator_name)
-        VALUES (?,?,'审计退货客户',?,'审计回归仓',4,1,'测试')`, [orderNo, cust, f.wh])
-      const itemId = await insert(`INSERT INTO sale_order_items
-        (order_id,warehouse_id,warehouse_name,product_id,product_code,product_name,unit,quantity,shipped_qty,unit_price,amount,cost_snapshot)
-        VALUES (?,?,'审计回归仓',?,?,'审计退货商品','个',?,?,20,?,?)`,
-        [saleId, f.wh, productId, pcode, shipped, shipped, shipped * 20, snapshot])
-      const taskId = await insert(`INSERT INTO warehouse_tasks
-        (task_no,sale_order_id,customer_name,warehouse_id,warehouse_name,status,shipped_at)
-        VALUES (?,?,'审计退货客户',?,'审计回归仓',7,NOW())`, [unique('WT'), saleId, f.wh])
-      await insert(`INSERT INTO warehouse_task_items
-        (task_id,product_id,product_code,product_name,unit,required_qty,picked_qty)
-        VALUES (?,?,?,'审计退货商品','个',?,?)`, [taskId, productId, pcode, shipped, shipped])
-      // 出库凭证依据上述完成任务，不能使用应收创建日期代替出库日期。
-      await insert(`INSERT INTO payment_records
-        (type,order_id,order_no,party_name,total_amount,paid_amount,balance,status,confirm_status)
-        VALUES (2,?,?,'审计退货客户',?,0,?,1,1)`, [saleId, orderNo, shipped * 20, shipped * 20])
-      return { saleId, itemId, orderNo }
-    }
-    async function returnOf({ saleId, orderNo, itemId, qty }) {
-      const returnId = await insert(`INSERT INTO sale_returns
-        (return_no,sale_order_id,sale_order_no,customer_id,customer_name,warehouse_id,warehouse_name,operator_id,operator_name,status)
-        VALUES (?,?,?,?,'审计退货客户',?,'审计回归仓',1,'测试',3)`, [unique('SR'), saleId, orderNo, cust, f.wh])
-      const itemLine = await insert(`INSERT INTO sale_return_items
-        (return_id,product_id,product_code,product_name,unit,quantity,sale_item_id,unit_price)
-        VALUES (?,?,?,'审计退货商品','个',?,?,20)`, [returnId, productId, pcode, qty, itemId])
-      const taskId = await insert(`INSERT INTO return_tasks
-        (task_no,return_type,return_id,return_no,warehouse_id,status)
-        VALUES (?,'sale',?,? ,? ,5)`, [unique('RT'), returnId, 'SR', f.wh])
-      await insert(`INSERT INTO return_task_items
-        (task_id,product_id,product_code,product_name,unit,return_item_id,checked_qty,rejected_qty)
-        VALUES (?,?,?,'审计退货商品','个',?,?,0)`, [taskId, productId, pcode, itemLine, qty])
-      return returnId
-    }
-
-    // ① 成本未知（cost_snapshot IS NULL）：出库结转 0，退货冲回也必须 0 —— 不得凭主档均价记账
-    const unknown = await shipSale({ snapshot: null, shipped: 5 })
-    const cogsSpecs = await ve.buildSaleCogs(conn)
-    assert.equal(cogsSpecs.find(s => Number(s.sourceId) === unknown.saleId), undefined,
-      'cost_snapshot 为空时出库成本为 0，不应生成成本结转凭证')
-    const returnUnknown = await returnOf({ ...unknown, qty: 5 })
-    const unknownSpec = (await ve.buildSaleReturn(conn)).find(s => Number(s.sourceId) === returnUnknown)
-    const legsOf = (spec, code) => (spec?.legs || []).filter(l => l.code === code)
-    const debit1405 = legsOf(unknownSpec, '1405').reduce((a, l) => a + Number(l.amount), 0)
-    const credit6401 = legsOf(unknownSpec, '6401').reduce((a, l) => a + Number(l.amount), 0)
-    assert.equal(debit1405, 0, '成本未知时必须冲回 0（修复前会按主档 avg_cost=10 记出 5×10=50）')
-    assert.equal(credit6401, 0, '1405/6401 两边必须同时为 0，不能单边记账')
-
-    // ② 成本已知（cost_snapshot=8）：退货冲回额 = 合格量 × 原出库快照，两侧严格相等
-    const known = await shipSale({ snapshot: 8, shipped: 5 })
-    const knownCogs = (await ve.buildSaleCogs(conn)).find(s => Number(s.sourceId) === known.saleId)
-    assert.equal(legsOf(knownCogs, '6401').reduce((a, l) => a + Number(l.amount), 0), 40, '出库结转 = 5×8')
-    const returnKnown = await returnOf({ ...known, qty: 3 })
-    const knownSpec = (await ve.buildSaleReturn(conn)).find(s => Number(s.sourceId) === returnKnown)
-    const d = legsOf(knownSpec, '1405').reduce((a, l) => a + Number(l.amount), 0)
-    const c = legsOf(knownSpec, '6401').reduce((a, l) => a + Number(l.amount), 0)
-    assert.equal(d, 24, '退货冲回 = 3×8（必须用原出库快照，不是退货时点的主档均值 3×10=30）')
-    assert.equal(d, c, '1405 借方必须等于 6401 贷方')
-  })
-
-  test('★P3 采购结算凭证不得把来源错位的收货静默算成 0（会触发自动红冲）', async f => {
-    // 修复前：毛额子查询只按 `poi.id = iti.purchase_item_id` JOIN，不校验来源归属。来源错位
-    // （purchase_item_id 为空/指向别的单）时该行静默不参与求和 → 毛额 0 → 产出 0 金额凭证 →
-    // upsertVoucher 的 PURCHASE_SETTLE 分支自动红冲，账面应付被写掉而 payment_records 仍在。
-    const ve = require('../backend/src/modules/accounting/voucher-engine')
-    const poId = await insert(`INSERT INTO purchase_orders
-      (order_no,supplier_id,supplier_name,warehouse_id,warehouse_name,status,operator_id,operator_name)
-      VALUES (?,1,'审计供应商',?,'审计回归仓',2,1,'测试')`, [unique('PO'), f.wh])
-    await insert(`INSERT INTO payment_records
-      (type,order_id,order_no,party_name,total_amount,paid_amount,balance,status,confirm_status)
-      VALUES (1,?,'审计采购','审计供应商',100,0,100,1,1)`, [poId])
-    const taskId = await insert(`INSERT INTO inbound_tasks
-      (task_no,purchase_order_id,purchase_order_no,warehouse_id,warehouse_name,status,audit_status,submitted_at)
-      VALUES (?,?,'审计采购',?,'审计回归仓',4,1,NOW())`, [unique('IT'), poId, f.wh])
-    // 来源干净：purchase_item_id 指向本单的采购明细 → 毛额 = 10×10 = 100
-    const itemId = await insert(`INSERT INTO purchase_order_items
-      (order_id,product_id,product_code,product_name,unit,quantity,unit_price,amount)
-      VALUES (?,?,?,'审计回归','个',10,10,100)`, [poId, f.productId, f.code])
-    await insert(`INSERT INTO inbound_task_items
-      (task_id,purchase_order_id,purchase_item_id,product_id,product_code,product_name,unit,ordered_qty,received_qty,putaway_qty)
-      VALUES (?,?,?,?,?,'审计回归','个',10,10,10)`, [taskId, poId, itemId, f.productId, f.code])
-    const clean = (await ve.buildPurchaseSettle(conn, new Map())).find(s => Number(s.sourceId) === poId)
-    assert.ok(clean, '来源完整的采购单必须产出结算凭证规格')
-    assert.equal(clean.legs.filter(l => l.code === '2202').reduce((a, l) => a + Number(l.amount), 0), 100,
-      '毛额 = 上架 10 × 采购价 10')
-
-    // 来源错位：另一张单的收货明细把 purchase_item_id 置空（历史脏数据形态）
-    const poId2 = await insert(`INSERT INTO purchase_orders
-      (order_no,supplier_id,supplier_name,warehouse_id,warehouse_name,status,operator_id,operator_name)
-      VALUES (?,1,'审计供应商',?,'审计回归仓',2,1,'测试')`, [unique('PO'), f.wh])
-    await insert(`INSERT INTO payment_records
-      (type,order_id,order_no,party_name,total_amount,paid_amount,balance,status,confirm_status)
-      VALUES (1,?,'审计采购2','审计供应商',100,0,100,1,1)`, [poId2])
-    const taskId2 = await insert(`INSERT INTO inbound_tasks
-      (task_no,purchase_order_id,purchase_order_no,warehouse_id,warehouse_name,status,audit_status,submitted_at)
-      VALUES (?,?,'审计采购2',?,'审计回归仓',4,1,NOW())`, [unique('IT'), poId2, f.wh])
-    await insert(`INSERT INTO inbound_task_items
-      (task_id,purchase_order_id,purchase_item_id,product_id,product_code,product_name,unit,ordered_qty,received_qty,putaway_qty)
-      VALUES (?,?,NULL,?,?,'审计回归','个',10,10,10)`, [taskId2, poId2, f.productId, f.code])
-    await assert.rejects(
-      () => ve.buildPurchaseSettle(conn, new Map()),
-      e => { assert.equal(e.code, 'INBOUND_PURCHASE_SOURCE_INVALID'); assert.equal(e.statusCode, 409); return true },
-      '来源错位必须报业务错误（修复前会静默产出毛额 0 的凭证并被自动红冲）',
-    )
-  })
-
   test('★P3 盘点扫码必须写幂等回执（此前 PDA 查 stockcheck.scan 恒为 not_found）', async f => {
     // 修复前：saveItemContainerScans **完全不写 operation_requests**，而 PDA 盘点页用
     // requestAction='stockcheck.scan' 查「上次提交到底成没成」→ 必然 not_found，只能靠
@@ -1089,10 +969,6 @@ async function main() {
     // 模拟历史结算成员已出现不一致，不能把已付款隐去。
     await conn.query('UPDATE logistics_freight_bills SET actual_freight=0.09 WHERE carrier_id=? AND tracking_no=?',[carrierId,childNo])
     await assert.rejects(freightSvc.generateSettlement({carrierId,billPeriod:period}), {code:'FREIGHT_TOTAL_BELOW_PAID'})
-    await conn.query('UPDATE logistics_freight_bills SET actual_freight=0.11 WHERE carrier_id=? AND tracking_no=?',[carrierId,childNo])
-    await conn.query("UPDATE payment_records SET created_at='2098-11-15' WHERE id=?",[settlement.paymentRecordId])
-    await conn.query("INSERT INTO acct_periods(company_id,period,status) VALUES(1,'209811',2) ON DUPLICATE KEY UPDATE status=2")
-    await assert.rejects(freightSvc.generateSettlement({carrierId,billPeriod:period}),{code:'FINANCE_PERIOD_CLOSED'})
     assert.equal(Number((await readAr()).total_amount),0.3)
   })
 

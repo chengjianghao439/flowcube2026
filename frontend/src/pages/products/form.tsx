@@ -1,5 +1,6 @@
 import { getWorkspaceListPath } from '@/lib/workspaceListNavigation'
 import { ProductPriceHistory } from './ProductPriceHistory'
+import { ProductSupplyOverviewSection } from './ProductSupplyOverviewSection'
 import { SectionCard } from '@/components/shared/SectionCard'
 /**
  * ProductFormPage — 商品新建 / 编辑页面（独立路由）
@@ -419,6 +420,9 @@ export default function ProductFormPage() {
           <div className="space-y-1.5">
             <Label htmlFor={`${fieldId}-costPrice`}>进价{canSave && ' *'}</Label>
             <Input id={`${fieldId}-costPrice`} type="number" step="0.01" min="0.01" value={form.costPrice} onChange={e => set('costPrice', e.target.value)} disabled={fieldsDisabled} />
+            {isEdit && product?.avgCost != null && product.avgCost > 0 && (
+              <p className="text-xs text-muted-foreground tabular-nums">当前不含税移动均价：{Number(product.avgCost).toFixed(4)} 元</p>
+            )}
           </div>
           <div className="space-y-1.5">
             <p className="text-sm font-medium leading-none">数量规则</p>
@@ -520,6 +524,7 @@ export default function ProductFormPage() {
         </label>
       )}
       {editId && <ProductPriceHistory id={editId} />}
+      {editId && <ProductSupplyOverviewSection productId={editId} unit={form.unit || product?.unit || ''} />}
       <Section title="库存策略">
         <p className="mb-3 text-xs text-muted-foreground">{globalPolicy.allowed ? '全局默认（所有仓库）。留空不启用；按仓覆盖请到「补货建议」。' : '全局默认只读；仅不限仓管理账号可修改。'}</p>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-4">

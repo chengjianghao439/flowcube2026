@@ -21,32 +21,6 @@ function assertCleanResult(err) {
   }
 }
 
-const BACKFILL_ACTION_MAP = Object.freeze({
-  approve: {
-    routeSuffix: 'approve',
-    titlePrefix: '跨期补录批准',
-    actionLabel: '确认批准补录',
-    idempotencyPrefix: 'finance.backfill.approve',
-  },
-  execute: {
-    routeSuffix: 'execute',
-    titlePrefix: '跨期补录执行',
-    actionLabel: '确认执行补录',
-    idempotencyPrefix: 'finance.backfill.execute',
-  },
-});
-
-function resolveBackfillActionSpec(rawAction) {
-  const key = String(rawAction ?? '').trim();
-  if (!Object.prototype.hasOwnProperty.call(BACKFILL_ACTION_MAP, key)) {
-    throw Object.assign(
-      new Error('跨期补录动作仅支持 approve（批准）或 execute（执行）'),
-      { status: 400, code: 'INVALID_BACKFILL_ACTION' },
-    );
-  }
-  return { key, ...BACKFILL_ACTION_MAP[key] };
-}
-
 export function createDomainWriteTools() {
   return [
     {
@@ -1043,13 +1017,11 @@ export function createDomainWriteTools() {
       requires: 'refund.order.execute',
       idempotencyAction: args => `refund.execute.${Number(args.refundOrderId)}`,
       keywords: ['退款执行', '退款打款', '客户退款出账'],
-      description: '执行已审批通过的客户退款单出账（沿用退款单已登记的出账账户与日期；若目标日期处于已结账期间可按权限申请跨期补录）。',
+      description: '执行已审批通过的客户退款单出账（沿用退款单已登记的出账账户与日期）。',
       parameters: {
         type: 'object',
         properties: {
           refundOrderId: { type: 'integer', description: '退款单 ID' },
-          backfillRequest: { type: 'boolean', description: '可选：遇已结账期间时是否转为提交跨期补录申请' },
-          backfillReason: { type: 'string', description: '可选：跨期补录原因说明' },
         },
         required: ['refundOrderId'],
       },
@@ -1058,15 +1030,12 @@ export function createDomainWriteTools() {
         if (Number(refund?.status) !== 2) {
           throw Object.assign(new Error('仅已确认待出账状态的客户退款单可以执行出账'), { status: 400, code: 'REFUND_STATUS_INVALID' });
         }
-        const payload = {
-          ...(args.backfillRequest ? { backfillRequest: true } : {}),
-          ...(args.backfillReason ? { backfillReason: String(args.backfillReason).slice(0, 300) } : {}),
-        };
+        const payload = {};
         return {
           payload,
           preview: {
             title: `执行客户退款 · ${refund?.refundNo || `#${args.refundOrderId}`}`,
-            actionLabel: args.backfillRequest ? '确认提交退款跨期补录' : '确认执行退款出账',
+            actionLabel: '确认执行退款出账',
             summaryFields: [
               { label: '退款单号', value: refund?.refundNo || `#${args.refundOrderId}` },
               { label: '关联销售单', value: refund?.saleOrderNo || '' },
@@ -1076,7 +1045,7 @@ export function createDomainWriteTools() {
             alerts: [],
           },
           warehouseIdsSnapshot: collectWarehouseIds(refund?.warehouseId, refund?.trace?.warehouseIds),
-          preflightHash: computePreflightHash({ id: refund?.id, status: refund?.status, amount: refund?.amount, backfillRequest: Boolean(args.backfillRequest) }),
+          preflightHash: computePreflightHash({ id: refund?.id, status: refund?.status, amount: refund?.amount }),
         };
       },
       async execute(client, args, requestKey, preflightData) {
@@ -1085,105 +1054,6 @@ export function createDomainWriteTools() {
       async verify(client, _execResult, args) {
         const doc = await client.get(`/api/refunds/${Number(args.refundOrderId)}`);
         return { verified: true, id: doc?.id, refundNo: doc?.refundNo, status: doc?.status, route: '/refunds' };
-      },
-    },
-
-    {
-      name: 'finance.backfill_action',
-      label: '审批或执行已提交的跨期补录申请',
-      domain: 'accounting',
-      tier: 'extended',
-      riskTier: 'R2',
-      requires: 'finance.period.backfill.approve',
-      idempotencyAction: args => {
-        const spec = resolveBackfillActionSpec(args?.action);
-        return `${spec.idempotencyPrefix}.${Number(args?.backfillId)}`;
-      },
-      keywords: ['跨期补录', '补录审批', '补录执行'],
-      description: '对已提交的跨期补录申请单执行批准（approve）或落账执行（execute），严格遵循双人分离与确认卡审批。',
-      parameters: {
-        type: 'object',
-        properties: {
-          backfillId: { type: 'integer' },
-          action: { type: 'string', enum: ['approve', 'execute'] },
-          companyId: { type: 'integer', description: '可选账套 ID（省略时自动使用当前选中账套）' },
-          remark: { type: 'string', description: 'approve 时可选审批备注' },
-        },
-        required: ['backfillId', 'action'],
-      },
-      async preflight(client, args, actor) {
-        const spec = resolveBackfillActionSpec(args?.action);
-        const backfillId = Number(args?.backfillId);
-        if (!Number.isSafeInteger(backfillId) || backfillId <= 0) {
-          throw Object.assign(new Error('补录申请 ID 必须为正整数'), { status: 400, code: 'INVALID_BACKFILL_ID' });
-        }
-        const rawActiveCompanyId = Number(client?.companyId ?? actor?.companyId ?? 1);
-        const activeCompanyId = Number.isInteger(rawActiveCompanyId) && rawActiveCompanyId > 0 ? rawActiveCompanyId : 1;
-        const rawTargetCompanyId = args?.companyId != null ? Number(args.companyId) : activeCompanyId;
-        if (!Number.isSafeInteger(rawTargetCompanyId) || rawTargetCompanyId <= 0) {
-          throw Object.assign(new Error('账套 ID 必须为正整数'), { status: 400, code: 'INVALID_COMPANY_ID' });
-        }
-        const companyId = rawTargetCompanyId;
-        const doc = await client.get(`/api/accounting/backfills/${backfillId}`, { companyId });
-        if (doc?.companyId != null && Number(doc.companyId) !== companyId) {
-          throw Object.assign(
-            new Error(`补录申请 #${backfillId} 属于账套 #${doc.companyId}，与目标账套 #${companyId} 不一致`),
-            { status: 409, code: 'BACKFILL_COMPANY_MISMATCH' },
-          );
-        }
-        const companyLabel = doc?.companyName ? `${doc.companyName}（#${companyId}）` : `账套 #${companyId}`;
-        const alerts = [{ severity: 'warning', title: '跨期凭证提示', detail: '资金流水保留原业务日期，补录凭证将记入审批当天所属开放会计期间。' }];
-        if (args?.companyId != null && activeCompanyId !== companyId) {
-          alerts.push({
-            severity: 'warning',
-            title: '跨账套操作提示',
-            detail: `当前界面选中账套 #${activeCompanyId}，本次补录将作用于账套 #${companyId}，请核对后再确认。`,
-          });
-        }
-        const payload = spec.key === 'approve' && args.remark ? { remark: String(args.remark).slice(0, 300) } : {};
-        return {
-          actionSpec: spec,
-          companyId,
-          payload,
-          preview: {
-            title: `${spec.titlePrefix} · #${backfillId}`,
-            actionLabel: spec.actionLabel,
-            companyId,
-            summaryFields: [
-              { label: '申请编号', value: doc?.applicationNo || doc?.backfillNo || `#${backfillId}` },
-              { label: '所属账套', value: companyLabel },
-              { label: '执行动作', value: spec.key === 'approve' ? '批准申请（approve）' : '执行补录（execute）' },
-              { label: '业务类型', value: String(doc?.bizType || '') },
-              { label: '业务日期', value: String(doc?.businessDate || '') },
-              { label: '当前状态', value: String(doc?.status ?? '') },
-            ],
-            alerts,
-          },
-          warehouseIdsSnapshot: [],
-          preflightHash: computePreflightHash({
-            id: doc?.id,
-            status: doc?.status,
-            companyId,
-            activeCompanyId,
-            action: spec.key,
-            routeSuffix: spec.routeSuffix,
-          }),
-        };
-      },
-      async execute(client, args, requestKey, preflightData) {
-        const spec = preflightData?.actionSpec || resolveBackfillActionSpec(args?.action);
-        const companyId = Number(preflightData?.companyId ?? args?.companyId ?? client?.companyId ?? 1);
-        return client.post(
-          `/api/accounting/backfills/${Number(args.backfillId)}/${spec.routeSuffix}`,
-          preflightData.payload,
-          { requestKey, companyId },
-        );
-      },
-      async verify(client, _execResult, args, actor, contextData) {
-        const rawCompanyId = Number(contextData?.companyId ?? contextData?.preview?.companyId ?? args?.companyId ?? client?.companyId ?? actor?.companyId ?? 1);
-        const companyId = Number.isInteger(rawCompanyId) && rawCompanyId > 0 ? rawCompanyId : 1;
-        const doc = await client.get(`/api/accounting/backfills/${Number(args.backfillId)}`, { companyId });
-        return { verified: true, id: doc?.id, companyId, status: doc?.status, route: '/accounting/backfills' };
       },
     },
 

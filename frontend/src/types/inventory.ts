@@ -46,6 +46,9 @@ export interface InventoryOverviewItem {
   onHand:       number
   reserved:     number
   available:    number
+  inTransitQty?: number
+  poInTransitQty?: number
+  transferInTransitQty?: number
   updatedAt:    string | null
 }
 

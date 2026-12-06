@@ -41,7 +41,7 @@ function domain() {
   const scopes = load('backend/src/utils/warehouseScope.js', { '../config/db': { pool } })
   const common = { '../../config/db': { pool }, '../../utils/warehouseScope': scopes }
   const inventory = load('backend/src/modules/inventory/inventory.service.js', {
-    ...common, './manual-stock-request': {}, '../../engine/inventoryEngine': {}, '../../engine/containerEngine': {}, './inventoryProjection': {}, '../../utils/pagination': {}, '../../utils/expectedStock': {}, '../../utils/operationRequest': {},
+    ...common, './manual-stock-request': {}, '../../engine/inventoryEngine': {}, '../../engine/containerEngine': {}, './inventoryProjection': {}, '../../utils/pagination': {}, '../../utils/expectedStock': {}, '../../utils/operationRequest': {}, '../../utils/supplyDemandProjection': {}, '../fulfillment/fulfillment.refresh': { notifyFulfillment: () => {} },
   })
   const cycle = load('backend/src/modules/stockcheck/stockcheck.cycle.js', {
     ...common, '../../utils/backendTime': {}, '../../utils/logger': {},
@@ -52,7 +52,7 @@ function domain() {
     '../../utils/operationRequest': { beginOperationRequest: async () => ({ replay: true, responseData: { updated: true } }) },
     '../../utils/codeGenerator': { generateMasterCode: async () => 'SYN-NEW' },
     '../../utils/priceLevels': { loadPriceRates: async () => ({}), computeTierPrices: () => ({ salePriceA: 10, salePriceB: 10, salePriceC: 10, salePriceD: 10 }) },
-    '../inventory/inventoryProjection': {}, '../../utils/pagination': {}, './productSearch': {},
+    '../inventory/inventoryProjection': {}, '../../utils/pagination': {}, './productSearch': {}, '../../utils/expectedStock': {}, '../../utils/backendTime': {},
   })
   return { inventory, cycle, products, calls, writes, transactions }
 }

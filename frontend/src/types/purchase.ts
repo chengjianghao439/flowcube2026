@@ -16,6 +16,35 @@ export interface PurchaseOrderItem {
   unitPrice: number
   amount: number
   remark?: string
+  assignedQty?: number
+  receivedQty?: number
+  putawayQty?: number
+  remainingUnreceivedQty?: number
+}
+export interface PurchasePayableSummary {
+  id: number
+  totalAmount: number
+  paidAmount: number
+  balance: number
+  status: number
+  confirmStatus: number
+  settlementType: number
+  dueDate?: string | null
+}
+export interface PurchaseReturnLink {
+  id: number
+  returnNo: string
+  status: number
+  totalAmount: number
+  createdAt: string
+}
+export interface PurchaseDemandSaleLink {
+  saleOrderId: number
+  orderNo: string
+  customerName: string
+  status: number
+  demandQty: number
+  planId: number | null
 }
 export interface PurchaseOrder {
   id: number
@@ -27,6 +56,11 @@ export interface PurchaseOrder {
   status: 1 | 2 | 3 | 4 | 5
   statusName: string
   expectedDate?: string
+  taxIncluded?: boolean
+  taxRate?: number
+  waitingSaleCount?: number
+  waitingSaleQty?: number
+  demandSales?: PurchaseDemandSaleLink[]
   totalAmount: number
   totalOrderedQty?: number
   totalReceivedQty?: number
@@ -46,12 +80,22 @@ export interface PurchaseOrder {
   approvedByName?: string | null
   approvedAt?: string | null
   rejectReason?: string | null
+  sourcePlanId?: number | null
   remark?: string
   operatorId: number
   operatorName: string
   createdAt: string
   items?: PurchaseOrderItem[]
   inboundTasks?: { id: number; taskNo: string; status: number; receiptStatus?: InboundStatusView }[]
+  payableSummary?: PurchasePayableSummary | null
+  purchaseReturns?: PurchaseReturnLink[]
+}
+export interface CreatePurchaseDemandLinkInput {
+  saleOrderId: number
+  saleOrderItemId?: number | null
+  productId: number
+  warehouseId: number
+  demandQty: number
 }
 export interface CreatePurchaseParams {
   supplierId: number
@@ -59,6 +103,9 @@ export interface CreatePurchaseParams {
   warehouseId: number
   warehouseName: string
   expectedDate?: string
+  taxIncluded?: boolean
+  taxRate?: number
   remark?: string
+  demandLinks?: CreatePurchaseDemandLinkInput[]
   items: Omit<PurchaseOrderItem, 'id' | 'amount'>[]
 }

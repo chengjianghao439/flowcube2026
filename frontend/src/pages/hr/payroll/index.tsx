@@ -23,16 +23,25 @@ import { money } from '@/lib/format'
 import { todayYmd } from '@/lib/dateTime'
 import { createRequestKey } from '@/lib/requestKey'
 import {
+  accrueHrPayrollApi,
+  batchUpdateHrPayrollLinesApi,
   calculateHrPayrollApi,
   createHrEmployeeApi,
   createHrPayrollApi,
   getHrEmployeesApi,
   getHrPayrollDetailApi,
   getHrPayrollsApi,
+  getHrSocialRatesApi,
   payHrPayrollApi,
+  updateHrEmployeeApi,
   updateHrPayrollLineApi,
+  upsertHrSocialRateApi,
+  type HrEmployee,
   type HrPayroll,
+  type HrSocialRate,
 } from '@/api/hr'
+import { getActiveAccountsApi } from '@/api/finance'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 
 const PAYROLL_STATUS: Record<number, { label: string; tone: 'draft' | 'info' | 'success' }> = {
   1: { label: '草稿', tone: 'draft' },
@@ -50,7 +59,14 @@ export default function HrPayrollPage() {
   const [selectedPayrollId, setSelectedPayrollId] = useState<number | null>(null)
   const [confirmPayId, setConfirmPayId] = useState<number | null>(null)
   const [payDate, setPayDate] = useState(() => todayYmd())
+  const [payAccountId, setPayAccountId] = useState('')
   const [empDialogOpen, setEmpDialogOpen] = useState(false)
+  const [editingEmp, setEditingEmp] = useState<HrEmployee | null>(null)
+  const [ratesDialogOpen, setRatesDialogOpen] = useState(false)
+  const [rateDraft, setRateDraft] = useState<HrSocialRate>({
+    year: todayYmd().slice(0, 4), socialCompanyRate: 0.255, socialPersonalRate: 0.105,
+    fundCompanyRate: 0.07, fundPersonalRate: 0.07, baseMin: 4000, baseMax: 35000,
+  })
   const [payrollDialogOpen, setPayrollDialogOpen] = useState(false)
   const [empName, setEmpName] = useState('')
   const [empNo, setEmpNo] = useState('')
@@ -79,21 +95,63 @@ export default function HrPayrollPage() {
     queryFn: () => getHrPayrollDetailApi(selectedPayrollId!),
     enabled: selectedPayrollId != null,
   })
+  const accountsQuery = useQuery({
+    queryKey: ['finance-accounts-active'],
+    queryFn: () => getActiveAccountsApi(),
+    enabled: confirmPayId != null,
+  })
+  const socialRatesQuery = useQuery({
+    queryKey: ['hr-social-rates'],
+    queryFn: getHrSocialRatesApi,
+    enabled: ratesDialogOpen,
+  })
+  const activeAccounts = accountsQuery.data ?? []
 
   const createEmp = useMutation({
-    mutationFn: () => createHrEmployeeApi({
-      name: empName.trim(),
-      empNo: empNo.trim() || undefined,
-      departmentName: empDept.trim() || null,
-    }),
+    mutationFn: () => editingEmp
+      ? updateHrEmployeeApi(editingEmp.id, { name: empName.trim(), departmentName: empDept.trim() || null })
+      : createHrEmployeeApi({
+        name: empName.trim(),
+        empNo: empNo.trim() || undefined,
+        departmentName: empDept.trim() || null,
+      }),
     onSuccess: () => {
-      toast.success('员工已创建')
+      toast.success(editingEmp ? '员工资料已更新' : '员工已创建')
       setEmpDialogOpen(false)
+      setEditingEmp(null)
       setEmpName('')
       setEmpNo('')
       setEmpDept('')
       void qc.invalidateQueries({ queryKey: ['hr-employees'] })
     },
+  })
+  const toggleEmpActive = useMutation({
+    mutationFn: (emp: HrEmployee) => updateHrEmployeeApi(emp.id, { isActive: !emp.isActive, status: emp.isActive ? 2 : 1 }),
+    onSuccess: () => { toast.success('员工在职状态已更新'); void qc.invalidateQueries({ queryKey: ['hr-employees'] }) },
+  })
+  const saveRateMut = useMutation({
+    mutationFn: () => upsertHrSocialRateApi(rateDraft),
+    onSuccess: () => { toast.success('社保公积金比例已保存'); setRatesDialogOpen(false); void qc.invalidateQueries({ queryKey: ['hr-social-rates'] }) },
+    onError: (e: Error) => toast.error(e.message || '保存失败'),
+  })
+  const batchSaveMut = useMutation({
+    mutationFn: ({ payrollId, lines }: { payrollId: number; lines: Array<{ lineId: number; gross: number }> }) =>
+      batchUpdateHrPayrollLinesApi(payrollId, lines),
+    onSuccess: () => {
+      toast.success('批量保存应发工资成功')
+      setGrossDrafts({})
+      void qc.invalidateQueries({ queryKey: ['hr-payroll-detail', selectedPayrollId] })
+      void qc.invalidateQueries({ queryKey: ['hr-payrolls'] })
+    },
+  })
+  const accruePayroll = useMutation({
+    mutationFn: (id: number) => accrueHrPayrollApi(id),
+    onSuccess: () => {
+      toast.success('已完成月末工资计提确认')
+      void qc.invalidateQueries({ queryKey: ['hr-payroll-detail', selectedPayrollId] })
+      void qc.invalidateQueries({ queryKey: ['hr-payrolls'] })
+    },
+    onError: (e: Error) => toast.error(e.message || '计提失败'),
   })
 
   const createPayroll = useMutation({
@@ -126,9 +184,9 @@ export default function HrPayrollPage() {
   })
 
   const payPayroll = useMutation({
-    mutationFn: ({ id, paidDate }: { id: number; paidDate: string }) => payHrPayrollApi(id, paidDate),
+    mutationFn: ({ id, accountId, paidDate }: { id: number; accountId: number; paidDate: string }) => payHrPayrollApi(id, { accountId, paidDate }),
     onSuccess: () => {
-      toast.success('工资已发放')
+      toast.success('工资已发放并扣减资金账户')
       void qc.invalidateQueries({ queryKey: ['hr-payroll-detail'] })
       void qc.invalidateQueries({ queryKey: ['hr-payrolls'] })
     },
@@ -145,7 +203,10 @@ export default function HrPayrollPage() {
         description="维护员工档案、按月录入应发工资并完成社保个税核算与发放。"
         actions={canManage ? (
           <div className="flex items-center gap-2">
-            <Button size="sm" variant="outline" className="h-9 gap-1.5" onClick={() => setEmpDialogOpen(true)}>
+            <Button size="sm" variant="outline" className="h-9" onClick={() => setRatesDialogOpen(true)}>
+              社保比例
+            </Button>
+            <Button size="sm" variant="outline" className="h-9 gap-1.5" onClick={() => { setEditingEmp(null); setEmpName(''); setEmpNo(''); setEmpDept(''); setEmpDialogOpen(true) }}>
               <UserPlus className="h-4 w-4" aria-hidden="true" />新增员工
             </Button>
             <Button size="sm" className="h-9 gap-1.5" onClick={() => setPayrollDialogOpen(true)}>
@@ -215,8 +276,17 @@ export default function HrPayrollPage() {
                     <div>
                       <span className="font-medium">{emp.name}</span>
                       <span className="ml-2 font-mono text-xs text-muted-foreground tabular-nums">{emp.empNo}</span>
+                      {!emp.isActive && <span className="ml-1.5 text-xs text-destructive-ink">已离职</span>}
                     </div>
-                    <span className="text-xs text-muted-foreground">{emp.departmentName || '未分部门'}</span>
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs text-muted-foreground">{emp.departmentName || '未分部门'}</span>
+                      {canManage && (
+                        <>
+                          <Button size="sm" variant="ghost" className="h-6 px-1.5 text-xs" onClick={() => { setEditingEmp(emp); setEmpName(emp.name); setEmpNo(emp.empNo); setEmpDept(emp.departmentName || ''); setEmpDialogOpen(true) }}>编辑</Button>
+                          <Button size="sm" variant="ghost" className="h-6 px-1.5 text-xs text-muted-foreground" onClick={() => toggleEmpActive.mutate(emp)}>{emp.isActive ? '离职' : '复职'}</Button>
+                        </>
+                      )}
+                    </div>
                   </div>
                 ))}
               </div>
@@ -230,7 +300,15 @@ export default function HrPayrollPage() {
             compact
             noPadding
             actions={detail && canManage ? (
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {detail.status === 1 && Object.keys(grossDrafts).length > 0 && (
+                  <Button size="sm" variant="outline" className="h-9" disabled={batchSaveMut.isPending} onClick={() => {
+                    const lines = Object.entries(grossDrafts)
+                      .filter(([, v]) => v.trim() !== '' && !Number.isNaN(Number(v)))
+                      .map(([k, v]) => ({ lineId: Number(k), gross: Number(v) }))
+                    if (lines.length) batchSaveMut.mutate({ payrollId: detail.id, lines })
+                  }}>批量保存</Button>
+                )}
                 {(detail.status === 1 || detail.status === 2) && (
                   <Button size="sm" variant="outline" className="h-9 gap-1" disabled={calcPayroll.isPending}
                     onClick={() => setConfirmCalcOpen(true)}>
@@ -238,9 +316,16 @@ export default function HrPayrollPage() {
                     {calcPayroll.isPending ? '核算中…' : (detail.status === 1 ? '核算个税' : '重新核算')}
                   </Button>
                 )}
+                {detail.status === 2 && !detail.accruedAt && (
+                  <Button size="sm" variant="outline" className="h-9" disabled={accruePayroll.isPending}
+                    onClick={() => accruePayroll.mutate(detail.id)}>
+                    {accruePayroll.isPending ? '计提中…' : '月末计提'}
+                  </Button>
+                )}
+                {detail.accruedAt && <SoftStatusLabel label="已计提" tone="info" />}
                 {detail.status === 2 && (
                   <Button size="sm" className="h-9 gap-1" disabled={payPayroll.isPending}
-                    onClick={() => { setPayDate(todayYmd()); setConfirmPayId(detail.id) }}>
+                    onClick={() => { setPayDate(todayYmd()); setPayAccountId(''); setConfirmPayId(detail.id) }}>
                     <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
                     {payPayroll.isPending ? '发放中…' : '确认发放'}
                   </Button>
@@ -326,8 +411,8 @@ export default function HrPayrollPage() {
       <AppDialog
         dialogId="hr-employee-create"
         open={empDialogOpen}
-        onOpenChange={open => { if (!open && createEmp.isPending) return; setEmpDialogOpen(open) }}
-        title="新增员工"
+        onOpenChange={open => { if (!open && createEmp.isPending) return; setEmpDialogOpen(open); if (!open) setEditingEmp(null) }}
+        title={editingEmp ? `编辑员工 · ${editingEmp.empNo}` : '新增员工'}
         formDialog
         sizeToContent
         resizable={false}
@@ -410,11 +495,11 @@ export default function HrPayrollPage() {
             <Button variant="outline" disabled={payPayroll.isPending} onClick={() => setConfirmPayId(null)}>取消</Button>
             <Button
               variant="destructive"
-              disabled={!payDate || payPayroll.isPending}
+              disabled={!payDate || !payAccountId || payPayroll.isPending}
               onClick={() => {
                 const targetId = confirmPayId
-                if (targetId != null) {
-                  payPayroll.mutate({ id: targetId, paidDate: payDate }, { onSettled: () => setConfirmPayId(null) })
+                if (targetId != null && payAccountId) {
+                  payPayroll.mutate({ id: targetId, accountId: Number(payAccountId), paidDate: payDate }, { onSettled: () => setConfirmPayId(null) })
                 }
               }}
             >
@@ -425,13 +510,58 @@ export default function HrPayrollPage() {
       >
         <div className="space-y-3">
           <p className="text-sm text-muted-foreground">
-            确认发放 {detail ? `${detail.period}（${detail.payrollNo}），共 ${detail.lines.length} 名员工` : '当前工资单'}？发放后将锁定明细并生成工资计提与发放凭证，不可撤销。
+            确认发放 {detail ? `${detail.period}（${detail.payrollNo}），共 ${detail.lines.length} 名员工，实发合计 ${money(detail.totalNet)}` : '当前工资单'}？发放后将扣减所选资金账户余额并写入资金流水，不可撤销。
           </p>
+          <div className="space-y-1.5">
+            <Label htmlFor="hr-payroll-pay-acct">发薪资金账户 *</Label>
+            <Select value={payAccountId} onValueChange={setPayAccountId}>
+              <SelectTrigger id="hr-payroll-pay-acct" className="h-9"><SelectValue placeholder="请选择发薪账户" /></SelectTrigger>
+              <SelectContent>
+                {activeAccounts.map(a => <SelectItem key={a.id} value={String(a.id)}>{a.name}（余额 {money(a.currentBalance)}）</SelectItem>)}
+              </SelectContent>
+            </Select>
+          </div>
           <div className="space-y-1.5">
             <Label htmlFor="hr-payroll-pay-date">发放日期</Label>
             <div>
               <DatePicker id="hr-payroll-pay-date" value={payDate} onChange={setPayDate} />
             </div>
+          </div>
+        </div>
+      </AppDialog>
+
+      <AppDialog
+        dialogId="hr-social-rates"
+        open={ratesDialogOpen}
+        onOpenChange={open => { if (!open && saveRateMut.isPending) return; setRatesDialogOpen(open) }}
+        title="社保公积金比例配置"
+        formDialog
+        sizeToContent
+        resizable={false}
+        defaultWidth={520}
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setRatesDialogOpen(false)}>取消</Button>
+            <Button disabled={saveRateMut.isPending || !/^\d{4}$/.test(rateDraft.year.trim())} onClick={() => saveRateMut.mutate()}>
+              {saveRateMut.isPending ? '保存中…' : '保存比例'}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-3 text-sm">
+          {socialRatesQuery.data && socialRatesQuery.data.length > 0 && (
+            <div className="text-xs text-muted-foreground">
+              当前已配置：{socialRatesQuery.data.map(r => `${r.year}年(单位社保${(r.socialCompanyRate * 100).toFixed(1)}%/个人${(r.socialPersonalRate * 100).toFixed(1)}%/公积金${(r.fundCompanyRate * 100).toFixed(1)}%)`).join('；')}
+            </div>
+          )}
+          <div className="grid grid-cols-2 gap-3">
+            <label className="space-y-1 col-span-2"><span>适用年度（YYYY）</span><Input className="h-8" value={rateDraft.year} onChange={e => setRateDraft(r => ({ ...r, year: e.target.value.replace(/\D/g, '').slice(0, 4) }))} /></label>
+            <label className="space-y-1"><span>单位社保总比例</span><Input className="h-8 text-right" type="number" step="0.001" value={rateDraft.socialCompanyRate} onChange={e => setRateDraft(r => ({ ...r, socialCompanyRate: Number(e.target.value) }))} /></label>
+            <label className="space-y-1"><span>个人社保总比例</span><Input className="h-8 text-right" type="number" step="0.001" value={rateDraft.socialPersonalRate} onChange={e => setRateDraft(r => ({ ...r, socialPersonalRate: Number(e.target.value) }))} /></label>
+            <label className="space-y-1"><span>单位公积金比例</span><Input className="h-8 text-right" type="number" step="0.001" value={rateDraft.fundCompanyRate} onChange={e => setRateDraft(r => ({ ...r, fundCompanyRate: Number(e.target.value) }))} /></label>
+            <label className="space-y-1"><span>个人公积金比例</span><Input className="h-8 text-right" type="number" step="0.001" value={rateDraft.fundPersonalRate} onChange={e => setRateDraft(r => ({ ...r, fundPersonalRate: Number(e.target.value) }))} /></label>
+            <label className="space-y-1"><span>基数下限</span><Input className="h-8 text-right" type="number" value={rateDraft.baseMin} onChange={e => setRateDraft(r => ({ ...r, baseMin: Number(e.target.value) }))} /></label>
+            <label className="space-y-1"><span>基数上限</span><Input className="h-8 text-right" type="number" value={rateDraft.baseMax} onChange={e => setRateDraft(r => ({ ...r, baseMax: Number(e.target.value) }))} /></label>
           </div>
         </div>
       </AppDialog>

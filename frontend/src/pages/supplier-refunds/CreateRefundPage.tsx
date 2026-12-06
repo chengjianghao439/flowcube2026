@@ -22,6 +22,7 @@ import { PERMISSIONS as P } from '@/lib/permission-codes';
 import { createRequestKey } from '@/lib/requestKey';
 import { buildWorkspaceTabRegistrationFromPath } from '@/router/workspaceRouteMeta';
 import { MAX_WORKSPACE_TABS, useWorkspaceStore } from '@/store/workspaceStore';
+import { useDirtyGuard } from '@/hooks/useDirtyGuard';
 import { RefundRecoveryPanel } from './RecoveryPanel';
 // 原价沿 DECIMAL(18,8) 的十位整数与来源四/八位文本展示，不参与现金或回执解析。
 function sourceUnitPriceLabel(value: unknown): string {
@@ -38,6 +39,9 @@ function CreateRefundDraft({ purchaseReturnId, identity }: {
     const scope = useSupplierRefundRead(), navigate = useNavigate(), [operationUuid] = useState(() => crypto.randomUUID()), [requestKey] = useState(() => createRequestKey('supplier-refund'));
     const write = useSupplierRefundOperation(identity, scope.active, () => scope.current() && mayRefund(P.SUPPLIER_REFUND_CREATE, P.FINANCE_ACCOUNT_VIEW));
     const [date, setDate] = useState(''), [account, setAccount] = useState(''), [remark, setRemark] = useState(''), [amounts, setAmounts] = useState<Record<number, string>>({}), [error, setError] = useState('');
+    const tabPath = useContext(TabPathContext);
+    const hasDraftInput = !write.result && !!(date || account || remark || Object.values(amounts).some(v => v.trim() !== ''));
+    useDirtyGuard(buildWorkspaceTabRegistrationFromPath(tabPath || `/supplier-refunds/new?purchaseReturnId=${purchaseReturnId}`).key, hasDraftInput);
     const source = useRefundReadQuery('supplier-refund-source', purchaseReturnId, scope, async () => { const r = await supplierRefundSourceApi(purchaseReturnId, scope.config); if (r.purchaseReturnId !== purchaseReturnId)
         throw Error('原采购退货身份不一致'); return r; }, !write.pending && !write.blocked);
     const accountRight = mayRefund(P.FINANCE_ACCOUNT_VIEW);
@@ -100,8 +104,8 @@ function CreateRefundDraft({ purchaseReturnId, identity }: {
       {displaySource && <section aria-label="准确退款来源">
         <SectionCard title="退款来源" compact contentClassName="space-y-3">
         <div className="flex flex-wrap items-baseline gap-x-6 gap-y-1 text-sm">
-          <p>原采购退货 <span className="text-doc-code">{displaySource.returnNo}</span></p>
-          <p>原采购 <span className="text-doc-code">{displaySource.orderNo}</span></p>
+          <p>原采购退货 <button type="button" className="text-doc-code text-primary underline underline-offset-2" onClick={() => { const p = `/returns/purchase/${displaySource.purchaseReturnId}`; useWorkspaceStore.getState().addTab({ key: p, path: p, title: displaySource.returnNo }); navigate(p); }}>{displaySource.returnNo}</button></p>
+          <p>原采购 <button type="button" className="text-doc-code text-primary underline underline-offset-2" onClick={() => { const p = `/purchase/${displaySource.purchaseOrderId}`; useWorkspaceStore.getState().addTab({ key: p, path: p, title: displaySource.orderNo }); navigate(p); }}>{displaySource.orderNo}</button></p>
         </div>
         <dl className="grid grid-cols-1 gap-4 sm:grid-cols-3">
           <div><dt className="text-xs text-muted-foreground">退货原价总额</dt><dd className="mt-1 text-base font-semibold tabular-nums">{refundCashLabel(displaySource.grossAmount)}</dd></div>

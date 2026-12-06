@@ -38,7 +38,7 @@ test('manual建单供应商/仓库快照取可信采购来源，运输空与0均
   await f.svc.createManualTask({ supplierId: 5, supplierName: '伪客户端名', freightType: 2, freightAmount: 0, items: [{ purchaseItemId: 31, qty: 1 }, { purchaseItemId: 32, qty: 1 }] }, [2])
   const head = f.writes.find(w => /INSERT INTO inbound_tasks/.test(w.sql))
   assert.equal(head.params[3], '可信供应商'); assert.equal(head.params[4], 2)
-  assert.deepEqual(Array.from(head.params).slice(-2), [2, 0])
+  assert.deepEqual(Array.from(head.params).slice(-3), [2, 0, null])
   assert.match(f.writes[1].sql, /VALUES \?/); assert.equal(f.writes[1].params[0].length, 2)
   const locks = f.calls.find(c => c.sql === 'sources').params
   assert.equal(locks.forUpdate, true); assert.deepEqual(Array.from(locks.scopeWarehouseIds), [2])
@@ -50,12 +50,12 @@ test('poId旧客户端省略transport保持NULL且头字段全部来自同事务
   assert.match(f.calls[2].sql, /purchase_orders.*FOR UPDATE/)
   assert.match(f.calls[3].sql, /purchase_order_items.*ORDER BY id FOR UPDATE/)
   const head = f.writes.find(w => /INSERT INTO inbound_tasks/.test(w.sql))
-  assert.deepEqual(Array.from(head.params).slice(1), [3, '可信PO', '可信供应商', 2, '可信仓', null, null])
+  assert.deepEqual(Array.from(head.params).slice(1), [3, '可信PO', '可信供应商', 2, '可信仓', null, null, null])
 })
 test('poId可选transport字段持久，并继续商品整数规则', async () => {
   const f = fixture()
   await f.svc.createFromPoId(3, [2], { freightType: 3, freightAmount: 4.5 })
-  assert.deepEqual(Array.from(f.writes[0].params).slice(-2), [3, 4.5])
+  assert.deepEqual(Array.from(f.writes[0].params).slice(-3), [3, 4.5, null])
   const fail = fixture({ integer: true }); fail.candidates[0].remainingQty = 1.5
   await assert.rejects(fail.svc.createFromPoId(3, [2]), { code: 'QTY_INTEGER_REQUIRED' })
   assert.equal(fail.writes.length, 0)

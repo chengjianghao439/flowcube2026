@@ -116,7 +116,10 @@ async function assertOutboundPhysicalAvailable(conn, { productId,productName,war
   const ownPhysicalReserved = Math.max(0, ownReserved - ownBound)
   const physicalAvailable = Math.max(0, before - physicalReserved) + ownPhysicalReserved
   if (Number(qty) > physicalAvailable + 1e-6) {
-    throw new AppError(`商品「${productName}」现货不足以履行本单预占，请等待采购上架后再出库`, 409)
+    const msg = reservationRefType === 'purchase_return'
+      ? `商品「${productName}」可用现货不足，无法完成采购退货出库`
+      : `商品「${productName}」现货不足以履行本单预占，请等待采购上架后再出库`
+    throw new AppError(msg, 409)
   }
 
   return { projection, physicalAvailable }

@@ -4,11 +4,10 @@ const dashboardSvc = require('./finance-dashboard.service')
 const { successResponse } = require('../../utils/response')
 const { getOperatorFromRequest } = require('../../utils/operator')
 const { extractRequestKey } = require('../../utils/requestKey')
-const { resolveBackfillRequest } = require('../accounting/finance-period.guard')
 const { PERMISSIONS } = require('../../constants/permissions')
 
 const list = async(req,res,next)=>{ try{return successResponse(res,await svc.findAll(req.query),'查询成功')}catch(e){next(e)} }
-const active = async(req,res,next)=>{ try{return successResponse(res,await svc.findActive(),'查询成功')}catch(e){next(e)} }
+const active = async(req,res,next)=>{ try{return successResponse(res,await svc.findActive({companyId:req.query.companyId}),'查询成功')}catch(e){next(e)} }
 const detail = async(req,res,next)=>{ try{return successResponse(res,await svc.findById(+req.params.id),'查询成功')}catch(e){next(e)} }
 const create = async(req,res,next)=>{ try{const op=getOperatorFromRequest(req);return successResponse(res,await svc.create(req.body,op),'账户已创建',201)}catch(e){next(e)} }
 const update = async(req,res,next)=>{ try{return successResponse(res,await svc.update(+req.params.id,req.body),'保存成功')}catch(e){next(e)} }
@@ -21,6 +20,8 @@ const adjust = async (req, res, next) => {
 }
 const transactions = async(req,res,next)=>{ try{return successResponse(res,await svc.findTransactions({...req.query,accountId:req.params.id?+req.params.id:req.query.accountId}),'查询成功')}catch(e){next(e)} }
 const consistency = async(req,res,next)=>{ try{return successResponse(res,await svc.checkConsistency(),'检查完成')}catch(e){next(e)} }
+const transferCreate = async(req,res,next)=>{ try{return successResponse(res,await svc.createTransfer(req.body,getOperatorFromRequest(req),extractRequestKey(req)),'内部资金互转已完成',201)}catch(e){next(e)} }
+const otherTxnCreate = async(req,res,next)=>{ try{return successResponse(res,await svc.createOtherTransaction(req.body,getOperatorFromRequest(req),extractRequestKey(req)),'其他资金收支已记账',201)}catch(e){next(e)} }
 
 // ── 费用报销 ──────────────────────────────────────────────────────────────────
 // 报销可见范围：无 FINANCE_EXPENSE_VIEW_ALL（超管 roleId=1 恒有）时只能看自己提交的单。
@@ -45,16 +46,7 @@ const expenseSubmit = async(req,res,next)=>{ try{const op=getOperatorFromRequest
 const expenseWithdraw = async(req,res,next)=>{ try{const op=getOperatorFromRequest(req);return successResponse(res,await expenseSvc.withdraw(+req.params.id,op),'已撤回为草稿')}catch(e){next(e)} }
 const expenseApprove = async(req,res,next)=>{ try{const op=getOperatorFromRequest(req);return successResponse(res,await expenseSvc.approve(+req.params.id,op),'已批准，可付款')}catch(e){next(e)} }
 const expenseReject = async(req,res,next)=>{ try{const op=getOperatorFromRequest(req);return successResponse(res,await expenseSvc.reject(+req.params.id,req.body,op),'已驳回')}catch(e){next(e)} }
-// 跨期补录**申请**：把请求意图解析成 service 的 backfill 入参（权限是条件校验，见
-// finance-period.guard.resolveBackfillRequest）。返回申请单时响应必须是 **202**——
-// 这不是「付款成功」，是「已提交待审批」，业务一行未写、钱还没动。
-const backfillOf = (req) => {
-  const r = resolveBackfillRequest(req)
-  return r ? { mode: 'apply', ...r } : null
-}
-const BACKFILL_APPLIED_MSG = '已提交跨期补录申请，审批通过后才会记账'
-
-const expensePay = async(req,res,next)=>{ try{const op=getOperatorFromRequest(req);const data=await expenseSvc.pay(+req.params.id,req.body,op,extractRequestKey(req),{backfill:backfillOf(req)});return data?.backfillApplication?successResponse(res,data.backfillApplication,BACKFILL_APPLIED_MSG,202):successResponse(res,data,'付款完成，已记入账户流水')}catch(e){next(e)} }
+const expensePay = async(req,res,next)=>{ try{const op=getOperatorFromRequest(req);const data=await expenseSvc.pay(+req.params.id,req.body,op,extractRequestKey(req));return successResponse(res,data,'付款完成，已记入账户流水')}catch(e){next(e)} }
 const expenseCancel = async(req,res,next)=>{ try{const op=getOperatorFromRequest(req);return successResponse(res,await expenseSvc.cancel(+req.params.id,op),'已取消')}catch(e){next(e)} }
 
 const categoryList = async(req,res,next)=>{ try{return successResponse(res,await expenseSvc.listCategories({activeOnly:req.query.activeOnly==='1'}),'查询成功')}catch(e){next(e)} }
@@ -66,7 +58,7 @@ const dashboard = async(req,res,next)=>{ try{return successResponse(res,await da
 
 module.exports = {
   dashboard,
-  list, active, detail, create, update, remove, adjust, transactions, consistency,
+  list, active, detail, create, update, remove, adjust, transactions, consistency, transferCreate, otherTxnCreate,
   expenseList, expenseDetail, expenseCreate, expenseUpdate, expenseSubmit, expenseWithdraw,
   expenseApprove, expenseReject, expensePay, expenseCancel,
   categoryList, categoryCreate, categoryUpdate, categoryDelete,

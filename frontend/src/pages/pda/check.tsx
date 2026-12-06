@@ -58,7 +58,7 @@ function TaskSelectStep({
     queryFn: () => getTasksApi({ status: WT_STATUS.CHECKING, pageSize: 200 }),
   })
 
-  const tasks = data?.list ?? []
+  const tasks = (data?.list ?? []).filter(t => !t.cancelRequestedAt && !t.adjustmentPending && !t.adjustmentRequestedAt)
 
   return (
     <div className="flex min-h-screen flex-col bg-background">
@@ -77,27 +77,16 @@ function TaskSelectStep({
             <PdaEmptyCard icon={<CircleCheck className="h-12 w-12 text-muted-foreground" />} title="暂无待复核任务" description="分拣完成后自动出现在这里" />
           )}
 
-          {!isError && tasks.map(task => {
-            const total   = task.items?.reduce((s, i) => s + i.requiredQty, 0) ?? 0
-            const checked = task.items?.reduce((s, i) => s + ((i as CheckItem).checkedQty ?? 0), 0) ?? 0
-            const pct = total > 0 ? Math.round(checked / total * 100) : 0
-            return (
-              <PdaCard key={task.id} onClick={() => onSelect(task)} className="w-full text-left space-y-2">
-                <div className="flex items-center justify-between">
-                  <p className="font-mono text-sm font-semibold text-foreground">{task.taskNo}</p>
-                  <SoftStatusLabel label={task.priorityName} tone={WT_PRIORITY_TONE[task.priority] ?? 'draft'} />
-                </div>
-                <PdaOverviewText>{task.customerName || '未知客户'}</PdaOverviewText>
-                <p className="text-xs text-muted-foreground">{task.warehouseName}</p>
-                {pct > 0 && (
-                  <div>
-                    <div className="flex justify-between text-xs text-muted-foreground mb-1"><span>已复核</span><span>{pct}%</span></div>
-                    <div className="h-1 rounded-full bg-muted"><div className="h-1 rounded-full bg-primary transition-all motion-reduce:transition-none" style={{ width: `${pct}%` }} /></div>
-                  </div>
-                )}
-              </PdaCard>
-            )
-          })}
+          {!isError && tasks.map(task => (
+            <PdaCard key={task.id} onClick={() => onSelect(task)} className="w-full text-left space-y-1.5">
+              <div className="flex items-center justify-between">
+                <p className="font-mono text-sm font-semibold text-foreground">{task.taskNo}</p>
+                <SoftStatusLabel label={task.priorityName} tone={WT_PRIORITY_TONE[task.priority] ?? 'draft'} />
+              </div>
+              <PdaOverviewText>{task.customerName || '未知客户'}</PdaOverviewText>
+              <p className="text-xs text-muted-foreground">{task.warehouseName}{task.sortingBinCode ? ` · 分拣格 ${task.sortingBinCode}` : ''}</p>
+            </PdaCard>
+          ))}
         </div>
       </div>
     </div>

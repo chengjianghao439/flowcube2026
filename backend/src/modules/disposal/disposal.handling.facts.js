@@ -166,16 +166,36 @@ async function read(conn, sources, links, { contexts = null } = {}) {
   if (tasks.length || scrapIds.length) {
     ;[logs] = await conn.query("SELECT * FROM inventory_logs WHERE (ref_type='warehouse_task' AND ref_id IN (?)) OR (log_source_type='sale_task' AND log_source_ref_id IN (?)) OR ref_no IN (?) OR (ref_type='disposal' AND ref_id IN (?)) OR (log_source_type='disposal' AND log_source_ref_id IN (?)) OR ref_no IN (?) ORDER BY id", [tasks.length ? tasks : [0], tasks.length ? tasks : [0], taskNos.length ? taskNos : [''], scrapIds.length ? scrapIds : [0], scrapIds.length ? scrapIds : [0], scrapNos.length ? scrapNos : ['']])
   }
+  const saleIds = uniq(links.filter(l => l.target_type === 'sale_order').map(l => Number(l.target_id)))
+  const saleReturnQtyByLink = new Map()
+  if (saleIds.length) {
+    try {
+      const srRows = (await selected(conn, 'sale_returns', 'sale_order_id', saleIds))
+        .filter(r => Number(r.status) === 3 && r.deleted_at == null)
+      const srIds = uniq(srRows.map(r => Number(r.id)))
+      const srOrderMap = new Map(srRows.map(r => [Number(r.id), Number(r.sale_order_id)]))
+      const sriRows = srIds.length ? await selected(conn, 'sale_return_items', 'return_id', srIds) : []
+      for (const link of links) {
+        if (link.target_type !== 'sale_order') continue
+        const qty = sriRows
+          .filter(r => srOrderMap.get(Number(r.return_id)) === Number(link.target_id)
+            && (Number(r.sale_item_id) === Number(link.target_line_id) || (!r.sale_item_id && Number(r.product_id) === Number(link.product_id))))
+          .reduce((s, r) => s + Number(r.quantity || 0), 0)
+        if (qty > 0) saleReturnQtyByLink.set(Number(link.id), Math.round(qty * 100) / 100)
+      }
+    } catch { /* 离线单测夹具无 sale_returns 时跳过退货提示 */ }
+  }
   const results = new Map()
   for (const link of links) {
     const context = contexts.get(Number(link.id))
+    const returnedQty = saleReturnQtyByLink.get(Number(link.id)) || 0
     try {
       const taskIds = context.tasks.map(t => Number(t.id))
       const result = link.state === 'TERMINATED' ? frozen(context.source, link) : evaluate({ ...context, taskItems: taskItems.filter(r => taskIds.includes(Number(r.task_id))), logs: logs.filter(r => context.tasks.some(t => logCandidate(r, t, link.target_type, context.head)) || link.target_type === 'inventory_disposal' && logCandidate(r, null, link.target_type, context.head)), containers: containers.filter(r => taskIds.includes(Number(r.locked_by_task_id))), packages: packages.filter(r => taskIds.includes(Number(r.warehouse_task_id))), scrapped: scrapped.filter(r => Number(r.disposal_id) === Number(link.target_id)), purchaseItems })
-      results.set(Number(link.id), { ...result, context })
+      results.set(Number(link.id), { ...result, ...(returnedQty > 0 ? { saleReturnedQty: returnedQty } : {}), context })
     } catch (error) {
       if (error.code !== 'DISPOSAL_HANDLING_FACTS_INVALID' && error.code !== 'DISPOSAL_HANDLING_DATA_INVALID') throw error
-      results.set(Number(link.id), { executedQuantity: null, terminal: false, returnClosed: false, pendingReason: { code: 'EXECUTION_UNVERIFIED', message: '原执行证据缺失或不一致，请保留记录人工核对' }, evidence: null, context })
+      results.set(Number(link.id), { executedQuantity: null, terminal: false, returnClosed: false, pendingReason: { code: 'EXECUTION_UNVERIFIED', message: '原执行证据缺失或不一致，请保留记录人工核对' }, evidence: null, ...(returnedQty > 0 ? { saleReturnedQty: returnedQty } : {}), context })
     }
   }
   return results

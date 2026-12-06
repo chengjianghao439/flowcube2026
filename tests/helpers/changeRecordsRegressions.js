@@ -17,7 +17,7 @@ const suites = [
   'print-queue.smoke.test.js', 'print-jobs-warehouse-scope.smoke.test.js',
   'print-barcode-void-receipt.smoke.test.js', 'print-template-preview.smoke.test.js', 'label-render-degrade.smoke.test.js', 'print-jobs-purge.test.js',
   'warehouse-scope.smoke.test.js', 'pda-device-session.smoke.test.js',
-  'accounting.smoke.test.js', 'accounting-period.smoke.test.js', 'finance.smoke.test.js',
+  'finance.smoke.test.js',
 ]
 
 async function runRegressions({ proveOwnership, runSuite, files = suites, collectFailures = false }) {
@@ -37,7 +37,7 @@ function selectSuites(requested) {
   if (requested === undefined) return suites
   assert.ok(typeof requested === 'string' && requested.length > 0, '定向回归须提供明确文件')
   const files = requested.split(',')
-  const allowed = new Set([...suites, 'round2-transfer.smoke.test.js', 'product-finance-period.smoke.test.js', 'payments-default-scope.smoke.test.js', 'finance-account-precision.smoke.test.js', 'audit-inventory.smoke.test.js', 'audit-2026-09-18.smoke.test.js', 'audit-finance-security.smoke.test.js'])
+  const allowed = new Set([...suites, 'round2-transfer.smoke.test.js', 'payments-default-scope.smoke.test.js', 'finance-account-precision.smoke.test.js', 'audit-inventory.smoke.test.js', 'audit-2026-09-18.smoke.test.js', 'audit-finance-security.smoke.test.js'])
   assert.ok(files.every(file => allowed.has(file)) && new Set(files).size === files.length, '定向回归仅接受唯一的登记文件')
   return files
 }

@@ -15,6 +15,18 @@ const ordinaryReturnMoney = require('./sale.ordinary-return-money')
 // 复用采购应付的幂等模式（见 inbound-tasks.settle.recomputePurchasePayable）——分批出库、
 // 退货冲减任意顺序都不会重复计账。应收视为已确认（确认闸门只针对采购自动结算的应付）。
 async function recomputeSaleReceivable(conn, saleOrderId, ordinaryReturnContext=null) {
+  // 先按 statement → record 锁序锁住包含该应收的对账单（若有），以便在应收金额重算后同事务刷新对账单汇总投影
+  const [linkedStmts] = await conn.query(
+    `SELECT DISTINCT rsi.statement_id
+       FROM reconciliation_statement_items rsi
+       JOIN payment_records pr ON pr.id = rsi.record_id
+      WHERE pr.type = 2 AND pr.order_id = ?
+      ORDER BY rsi.statement_id`,
+    [saleOrderId],
+  )
+  for (const s of linkedStmts) {
+    await conn.query('SELECT id FROM reconciliation_statements WHERE id = ? FOR UPDATE', [s.statement_id])
+  }
   const [[{ amount:legacyAmount }]] = await conn.query(
     'SELECT COALESCE(SUM(shipped_qty * unit_price), 0) AS amount FROM sale_order_items WHERE order_id = ?',
     [saleOrderId],
@@ -93,6 +105,12 @@ async function recomputeSaleReceivable(conn, saleOrderId, ordinaryReturnContext=
                      WHEN paid_amount > 0 THEN 2 ELSE 1 END`,
     [saleOrderId, row.order_no, row.customer_name, total, total, settlementSnapshot, ...due.params],
   )
+  if (linkedStmts.length) {
+    const statementSvc = require('../payments/reconciliation-statements.service')
+    for (const s of linkedStmts) {
+      await statementSvc.refreshSettlement(conn, s.statement_id, { cashOnly: true })
+    }
+  }
 }
 
 // 某个仓库任务出库完成时的回调：累加该任务实发量到对应明细行 shipped_qty、重算应收、
@@ -163,17 +181,63 @@ async function recordShippedWarehouseTask(conn, id, { taskId = null, taskNo = nu
   return { orderRow, status: Number(orderRow.status) }
 }
 
-async function snapshotShippedCosts(conn, saleOrderId, warehouseId, items) {
-  // COGS 成本快照：本任务所发物料行仅在首次 cost_snapshot 为空时固化；
-  // 已有快照保持。利润分析用原销售行快照口径，避免改进价导致历史毛利漂移。
-  for (const item of items) {
+async function snapshotShippedCosts(conn, saleOrderId, warehouseId, items, { taskId = null } = {}) {
+  // 1. 每次出库固化当次仓库任务明细的不含税单位成本快照（warehouse_task_items.unit_cost_snapshot），
+  //    使用 COALESCE(NULLIF(p.avg_cost, 0), NULLIF(p.cost_price, 0)) 防止 avg_cost=0 击穿兜底。
+  if (taskId != null) {
     await conn.query(
-      `UPDATE sale_order_items soi
-       JOIN product_items p ON p.id = soi.product_id
-       SET soi.cost_snapshot = COALESCE(p.avg_cost, NULLIF(p.cost_price, 0))
-       WHERE soi.order_id = ? AND soi.product_id = ? AND soi.warehouse_id = ? AND soi.cost_snapshot IS NULL`,
-      [saleOrderId, item.productId, warehouseId],
+      `UPDATE warehouse_task_items wti
+       JOIN product_items p ON p.id = wti.product_id
+       SET wti.unit_cost_snapshot = COALESCE(NULLIF(p.avg_cost, 0), NULLIF(p.cost_price, 0))
+       WHERE wti.task_id = ? AND wti.unit_cost_snapshot IS NULL`,
+      [taskId],
     )
+  }
+  // 2. 分批出库跨成本价时，按该销售单该商品已出库任务（status=7）的实发加权均价重算 sale_order_items.cost_snapshot；
+  //    兼容迁移 318 前已出库任务（wti.unit_cost_snapshot IS NULL）时回退已有 soi.cost_snapshot，避免第二批覆盖第一批成本。
+  const productIds = [...new Set(items.map(i => Number(i.productId)).filter(Boolean))]
+  for (const productId of productIds) {
+    let weightedCost = null
+    if (taskId != null) {
+      const [[existingSoi]] = await conn.query(
+        `SELECT MAX(soi.cost_snapshot) AS cost_snapshot
+           FROM sale_order_items soi
+           JOIN sale_orders so ON so.id = soi.order_id
+          WHERE soi.order_id = ? AND soi.product_id = ? AND COALESCE(soi.warehouse_id, so.warehouse_id) = ?`,
+        [saleOrderId, productId, warehouseId],
+      )
+      const legacyCost = existingSoi?.cost_snapshot != null ? Number(existingSoi.cost_snapshot) : null
+      const [[agg]] = await conn.query(
+        `SELECT COALESCE(SUM(CASE WHEN COALESCE(wti.unit_cost_snapshot, ?) IS NOT NULL THEN wti.picked_qty ELSE 0 END), 0) AS qty,
+                COALESCE(SUM(CASE WHEN COALESCE(wti.unit_cost_snapshot, ?) IS NOT NULL THEN wti.picked_qty * COALESCE(wti.unit_cost_snapshot, ?) ELSE 0 END), 0) AS val
+           FROM warehouse_task_items wti
+           JOIN warehouse_tasks wt ON wt.id = wti.task_id
+          WHERE wt.sale_order_id = ? AND wt.warehouse_id = ? AND wt.task_type = 'sale_out' AND wt.status = 7 AND wt.deleted_at IS NULL
+            AND wti.product_id = ? AND wti.picked_qty > 0`,
+        [legacyCost, legacyCost, legacyCost, saleOrderId, warehouseId, productId],
+      )
+      if (agg && Number(agg.qty) > 0) {
+        weightedCost = Math.round((Number(agg.val) / Number(agg.qty)) * 10000) / 10000
+      }
+    }
+    if (weightedCost != null) {
+      await conn.query(
+        `UPDATE sale_order_items soi
+         JOIN sale_orders so ON so.id = soi.order_id
+         SET soi.cost_snapshot = ?
+         WHERE soi.order_id = ? AND soi.product_id = ? AND COALESCE(soi.warehouse_id, so.warehouse_id) = ?`,
+        [weightedCost, saleOrderId, productId, warehouseId],
+      )
+    } else {
+      await conn.query(
+        `UPDATE sale_order_items soi
+         JOIN sale_orders so ON so.id = soi.order_id
+         JOIN product_items p ON p.id = soi.product_id
+         SET soi.cost_snapshot = COALESCE(NULLIF(p.avg_cost, 0), NULLIF(p.cost_price, 0))
+         WHERE soi.order_id = ? AND soi.product_id = ? AND COALESCE(soi.warehouse_id, so.warehouse_id) = ? AND soi.cost_snapshot IS NULL`,
+        [saleOrderId, productId, warehouseId],
+      )
+    }
   }
 }
 

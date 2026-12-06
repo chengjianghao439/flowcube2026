@@ -412,6 +412,9 @@ async function retry(id, scopeWarehouseIds = null) {
     )
     const result = await findById(id, scopeWarehouseIds, conn)
     await conn.commit()
+    if (ref.ref_type === 'inventory_container' && source?.inbound_task_id) {
+      try { require('../fulfillment/fulfillment.refresh').notifyFulfillment('inbound', Number(source.inbound_task_id)) } catch {}
+    }
     return result
   } catch (error) {
     await conn.rollback()

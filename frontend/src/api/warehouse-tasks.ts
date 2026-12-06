@@ -19,6 +19,7 @@ export interface WarehouseTaskItem {
   requiredQty: number
   allowDecimalQty?: boolean
   pickedQty: number
+  checkedQty?: number
 }
 
 export interface WarehouseTask {
@@ -40,6 +41,10 @@ export interface WarehouseTask {
   expectedShipDate: string | null
   remark: string | null
   shippedAt: string | null
+  cancelRequestedAt?: string | null
+  adjustmentPending?: boolean
+  adjustmentRequestedAt?: string | null
+  sortingBinCode?: string | null
   createdAt: string
   updatedAt: string
   packageSummary?: {

@@ -85,11 +85,17 @@ test('return refresh uses current complete member rows after locks rather than o
   assert.equal(projections.length, 2)
   for (const args of projections) { assert.equal(args[0], 130); assert.equal(args[1], 30); assert.equal(args[2], 100) }
 })
-test('paid80 / total100 / return30 still fails before money or projection writes', async () => {
+test('paid80 / total100 / return30 decouples return from refund and records excessPaidAmount=10', async () => {
   const f = fixture({ paid: 80 })
-  await assert.rejects(f.helpers.adjustPaymentRecordForReturn(f.conn, { ...input, amount: 30 }), e => e.statusCode === 409)
-  assert.equal(f.updates.length, 0)
+  const res = await f.helpers.adjustPaymentRecordForReturn(f.conn, { ...input, amount: 30 })
+  assert.equal(res.newTotal, 70)
+  assert.equal(res.newBalance, 0)
+  assert.equal(res.excessPaidAmount, 10)
+  assert.ok(f.updates.length >= 1)
+  // Default strict headroom check still rejects 409 when allowExcessCredit is not set,
+  // while allowExcessCredit=true permits return execution without blocking warehouse logistics.
   await assert.rejects(f.helpers.assertReturnPaymentHeadroom(f.conn, { ...input, amount: 30 }), e => e.statusCode === 409)
+  await assert.doesNotReject(f.helpers.assertReturnPaymentHeadroom(f.conn, { ...input, amount: 30, allowExcessCredit: true }))
 })
 test('other statement refresh callers retain their original aggregate/default read contract', async () => {
   const f = fixture()

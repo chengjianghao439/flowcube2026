@@ -99,8 +99,8 @@ async function resolvePickCode(code, scopeWarehouseIds = null, handoffTaskId = n
   if (row.adjustment_requested_at) {
     throw new AppError('该取货码所属任务有改单正在等待仓库确认，请先处理完成', 409, 'PICK_CODE_TASK_ADJUSTING')
   }
-  if (![WT_STATUS.PICKING, WT_STATUS.SORTING].includes(Number(row.status))) {
-    throw new AppError('该取货码所属任务不在分拣阶段（仅拣货中/待分拣可扫取货码）', 409, 'PICK_CODE_TASK_NOT_SORTING')
+  if (Number(row.status) !== WT_STATUS.SORTING) {
+    throw new AppError('该取货码所属任务尚未进入「待分拣」阶段，请先完成拣货后再分拣', 409, 'PICK_CODE_TASK_NOT_SORTING')
   }
   const [sortedDup] = await pool.query(
     'SELECT 1 FROM sorting_bin_items WHERE task_id = ? AND container_id = ? LIMIT 1',

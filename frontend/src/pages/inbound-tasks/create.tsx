@@ -14,7 +14,9 @@ import { confirmDirtyLeave } from '@/lib/unsavedChanges'
 import { SectionCard } from '@/components/shared/SectionCard'
 import { useContext, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Loader2, Save, ShoppingCart, Trash2 } from 'lucide-react'
+import { Loader2, Save, Send, ShoppingCart, Trash2 } from 'lucide-react'
+import { useQueryClient } from '@tanstack/react-query'
+import { submitInboundTaskApi } from '@/api/inbound-tasks'
 import { ActionBar } from '@/components/shared/ActionBar'
 import { TabPathContext } from '@/components/layout/TabPathContext'
 import { Button } from '@/components/ui/button'
@@ -38,6 +40,10 @@ export default function InboundTaskCreatePage() {
   const [validationAttempted, setValidationAttempted] = useState(false)
   const [rejectedQuantities, setRejectedQuantities] = useState<Record<number, string | undefined>>({})
   const { can } = usePermission()
+  const qc = useQueryClient()
+  const showPrice = can(PERMISSIONS.PURCHASE_ORDER_VIEW)
+  const canSubmitToPda = can(PERMISSIONS.INBOUND_ORDER_SUBMIT)
+  const [submittingToPda, setSubmittingToPda] = useState(false)
   const tabPath = useContext(TabPathContext)
   const navigate = useNavigate()
   const addTab = useWorkspaceStore(s => s.addTab)
@@ -88,8 +94,8 @@ export default function InboundTaskCreatePage() {
   const blocked = createInbound.blocked || !can(PERMISSIONS.INBOUND_ORDER_CREATE)
   const selectedRows = useMemo(() => Object.values(selectedMap), [selectedMap])
   const warehouseId = selectedRows[0]?.item.warehouseId
-  const rowIssues = selectedRows.map(({ item, qty }) => ({
-    quantity: rejectedQuantities[item.purchaseItemId] ?? inboundDraftQuantityError(String(qty), item.remainingQty),
+  const rowIssues = selectedRows.map(({ item, qty, qtyInput }) => ({
+    quantity: rejectedQuantities[item.purchaseItemId] ?? inboundDraftQuantityError(qtyInput ?? String(qty), item.remainingQty),
     warehouse: !warehouseId || item.warehouseId !== warehouseId ? '同一张收货单仅支持同仓到货' : null,
   }))
   const freight = validateInboundFreightAmount(freightAmount)
@@ -140,19 +146,18 @@ export default function InboundTaskCreatePage() {
     if (!entry) return
     const value = raw.trim()
     if (!value) {
-      setSelectedMap(prev => {
-        const next = { ...prev }
-        delete next[purchaseItemId]
-        return next
-      })
+      reportQuantityError(purchaseItemId, null)
+      setSelectedMap(prev => ({ ...prev, [purchaseItemId]: { ...entry, qty: 0, qtyInput: raw } }))
       return
     }
     const qty = Number(value.replace(/,/g, ''))
     if (!Number.isFinite(qty) || qty < 0 || qty > remainingQty) {
       reportQuantityError(purchaseItemId, inboundDraftQuantityError(value, remainingQty))
+      setSelectedMap(prev => ({ ...prev, [purchaseItemId]: { ...entry, qtyInput: raw } }))
       return
     }
-    setSelectedMap(prev => ({ ...prev, [purchaseItemId]: { ...entry, qty } }))
+    reportQuantityError(purchaseItemId, null)
+    setSelectedMap(prev => ({ ...prev, [purchaseItemId]: { ...entry, qty, qtyInput: raw } }))
   }
 
   function removeLine(purchaseItemId: number) {
@@ -165,8 +170,8 @@ export default function InboundTaskCreatePage() {
     })
   }
 
-  async function submit() {
-    if (!active || blocked) return
+  async function submit(andSubmitToPda = false) {
+    if (!active || blocked || submittingToPda) return
     setValidationAttempted(true)
     const headerField = supplierError ? 'supplier' : remarkError ? 'remark' : freight.error ? 'freight' : addError ? 'add' : null
     if (headerField) {
@@ -181,8 +186,26 @@ export default function InboundTaskCreatePage() {
       return
     }
     if (!supplier || !warehouseId) return
-    confirmed(await createInbound.submit({ freightType, freightAmount: freight.amount, supplierId: supplier.id, supplierName: supplier.name,
-      remark: remark.trim() || undefined, items: selectedRows.map(entry => ({ purchaseItemId: entry.item.purchaseItemId, qty: entry.qty })) }, warehouseId, selectedRows))
+    const data = await createInbound.submit({ freightType, freightAmount: freight.amount, supplierId: supplier.id, supplierName: supplier.name,
+      remark: remark.trim() || undefined, items: selectedRows.map(entry => ({ purchaseItemId: entry.item.purchaseItemId, qty: entry.qty })) }, warehouseId, selectedRows)
+    if (!data) return
+    if (!andSubmitToPda) {
+      confirmed(data)
+      return
+    }
+    setSubmittingToPda(true)
+    try {
+      await submitInboundTaskApi(data.taskId)
+      qc.invalidateQueries({ queryKey: ['inbound-tasks'] })
+      toast.success(`收货订单 ${data.taskNo} 已创建并提交到 PDA`)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '提交失败'
+      toast.warning(`收货订单 ${data.taskNo} 已创建，但提交到 PDA 失败（${msg}），请在详情页手动提交`)
+    } finally {
+      setSubmittingToPda(false)
+    }
+    const path = `/inbound-tasks/${data.taskId}`
+    addTab({ key: path, title: data.taskNo, path }); closeTab(); navigate(path)
   }
   function confirmed(data: CreateInboundTaskResult | null) {
     if (!data) return
@@ -200,19 +223,38 @@ export default function InboundTaskCreatePage() {
           <>
 
             <Button variant="outline" onClick={() => confirmDirtyLeave({ dirtyKeys: [tabPath || '/inbound-tasks/new'], willNavigate: true, proceed: closeTab })}>取消新建</Button>
-            {can(PERMISSIONS.INBOUND_ORDER_CREATE) && <Button onClick={() => { void submit() }} disabled={blocked} className="gap-1.5">
-              {createInbound.busy ? (
-                <>
-                  <Loader2 className="h-4 w-4 motion-safe:animate-spin" />
-                  创建中…
-                </>
-              ) : (
-                <>
-                  <Save className="h-4 w-4" />
-                  创建收货订单
-                </>
-              )}
-            </Button>}
+            {can(PERMISSIONS.INBOUND_ORDER_CREATE) && (
+              <>
+                <Button variant={canSubmitToPda ? 'outline' : 'default'} onClick={() => { void submit(false) }} disabled={blocked || submittingToPda} className="gap-1.5">
+                  {createInbound.busy && !submittingToPda ? (
+                    <>
+                      <Loader2 className="h-4 w-4 motion-safe:animate-spin" />
+                      创建中…
+                    </>
+                  ) : (
+                    <>
+                      <Save className="h-4 w-4" />
+                      创建收货订单
+                    </>
+                  )}
+                </Button>
+                {canSubmitToPda && (
+                  <Button onClick={() => { void submit(true) }} disabled={blocked || submittingToPda} className="gap-1.5">
+                    {createInbound.busy || submittingToPda ? (
+                      <>
+                        <Loader2 className="h-4 w-4 motion-safe:animate-spin" />
+                        提交中…
+                      </>
+                    ) : (
+                      <>
+                        <Send className="h-4 w-4" />
+                        创建并提交到 PDA
+                      </>
+                    )}
+                  </Button>
+                )}
+              </>
+            )}
           </>
         }
       />
@@ -259,7 +301,7 @@ export default function InboundTaskCreatePage() {
           {selectedRows.length > 0 && (
             <>
               <div className="max-h-[60vh] overflow-auto" data-workspace-scroll>
-                <InboundEntryTable data={selectedRows} getRowKey={entry => entry.item.purchaseItemId} focusRowRef={focusRowRef} renderRow={({ item, qty }, index) => {
+                <InboundEntryTable showPrice={showPrice} data={selectedRows} getRowKey={entry => entry.item.purchaseItemId} focusRowRef={focusRowRef} renderRow={({ item, qty, qtyInput }, index) => {
                   const quantityField = `item-${item.purchaseItemId}-quantity`
                   const warehouseField = `item-${item.purchaseItemId}-warehouse`
                   const quantityError = !blocked ? rejectedQuantities[item.purchaseItemId] ?? (showErrors ? rowIssues[index].quantity : null) : null
@@ -269,7 +311,7 @@ export default function InboundTaskCreatePage() {
                     <td data-entry-field={quantityField}>
                       <div className="flex min-w-0 flex-wrap items-center justify-end gap-x-2 gap-y-1">
                         <Input quantity inputMode="decimal" className="h-9 min-w-12 max-w-24 flex-1 text-right tabular-nums" placeholder="0" disabled={blocked}
-                          value={String(qty)} data-purchase-item-id={item.purchaseItemId} aria-label={`${item.purchaseOrderNo} ${item.productName}本次到货数量`}
+                          value={qtyInput ?? String(qty)} data-purchase-item-id={item.purchaseItemId} aria-label={`${item.purchaseOrderNo} ${item.productName}本次到货数量`}
                           aria-invalid={!!quantityError} aria-describedby={quantityError ? errorId(quantityField) : undefined}
                           onQuantityError={error => reportQuantityError(item.purchaseItemId, error)}
                           onChange={event => setLineQty(item.purchaseItemId, item.remainingQty, event.target.value)} />
@@ -278,8 +320,8 @@ export default function InboundTaskCreatePage() {
                       <OrderFieldError id={errorId(quantityField)} className="mt-1">{quantityError}</OrderFieldError>
                     </td>
                     <td className="font-mono text-xs">{item.purchaseOrderNo}</td>
-                    <td className="text-muted-foreground">{item.warehouseName}<OrderFieldError id={errorId(warehouseField)} className="mt-1">{warehouseError}</OrderFieldError></td>
-                    <td className="text-right tabular-nums">{unitPrice(item.unitPrice)}</td>
+                    <td className="text-muted-foreground">{item.warehouseName}<OrderFieldError id={warehouseError ? errorId(warehouseField) : undefined} className="mt-1">{warehouseError}</OrderFieldError></td>
+                    {showPrice && <td className="text-right tabular-nums">{item.unitPrice != null ? unitPrice(item.unitPrice) : '—'}</td>}
                     <td className="text-center"><Button type="button" variant="ghost" size="sm" data-entry-field={warehouseField}
                       aria-describedby={warehouseError ? errorId(warehouseField) : undefined} className="h-8 w-8 p-0 text-muted-foreground hover:text-destructive-ink"
                       disabled={blocked} aria-label={`删除 ${item.purchaseOrderNo} ${item.productName}`} onClick={() => removeLine(item.purchaseItemId)}><Trash2 className="h-4 w-4" aria-hidden /></Button></td>

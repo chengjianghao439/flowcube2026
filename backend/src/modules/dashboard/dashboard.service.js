@@ -2,6 +2,8 @@ const { normalizePagination } = require('../../utils/pagination')
 const { pool } = require('../../config/db')
 const { getInventoryDisplayProjectionSql } = require('../inventory/inventoryProjection')
 const { scopeFilter } = require('../../utils/warehouseScope')
+const { saleDocumentScopeFilter } = require('../../utils/saleDocumentScope')
+const { effectiveCostSql } = require('../../utils/costBasis')
 const { beijingTodayYmd, beijingYmdAddDays } = require('../../utils/backendTime')
 
 async function getSummary(scopeWarehouseIds = null) {
@@ -21,7 +23,7 @@ async function getSummary(scopeWarehouseIds = null) {
       `SELECT
          COUNT(DISTINCT CASE WHEN ip.quantity > 0 THEN ip.product_id END) AS totalSkus,
          COALESCE(SUM(ip.quantity), 0) AS totalQty,
-         COALESCE(SUM(CASE WHEN p.id IS NOT NULL THEN ip.quantity * COALESCE(NULLIF(p.cost_price, 0), p.sale_price, 0) ELSE 0 END), 0) AS totalValue
+         COALESCE(SUM(CASE WHEN p.id IS NOT NULL THEN ip.quantity * (${effectiveCostSql('p')}) ELSE 0 END), 0) AS totalValue
        FROM ${inventoryDisplayProjectionSql} ip
        LEFT JOIN product_items p ON ip.product_id = p.id AND p.deleted_at IS NULL
        WHERE 1=1${wh.sql}`,
@@ -85,11 +87,11 @@ async function getTopStockByValue(limit = 10, scopeWarehouseIds = null) {
   const [rows] = await pool.query(
     `SELECT ip.product_id AS product_id, p.code, p.name, p.unit,
             SUM(ip.quantity) AS qty,
-            SUM(ip.quantity) * COALESCE(NULLIF(p.cost_price, 0), p.sale_price, 0) AS value
+            SUM(ip.quantity) * (${effectiveCostSql('p')}) AS value
      FROM ${inventoryDisplayProjectionSql} ip
      JOIN product_items p ON ip.product_id=p.id
      WHERE p.deleted_at IS NULL${sc.sql}
-     GROUP BY ip.product_id, p.code, p.name, p.unit, p.cost_price, p.sale_price
+     GROUP BY ip.product_id, p.code, p.name, p.unit, p.avg_cost, p.cost_price
      ORDER BY value DESC LIMIT ?`,
     [...sc.params, limit]
   )
@@ -101,7 +103,7 @@ async function getTopStockByValue(limit = 10, scopeWarehouseIds = null) {
  * 只统计仍有未收清明细的采购单（status IN 1,2 且非已取消/已完成），
  * 用 total_ordered_qty - total_received_qty 判断是否还有余量（同 purchase.service 口径）。
  */
-async function getIncomingPurchases(scopeWarehouseIds = null) {
+async function getIncomingPurchases(scopeWarehouseIds = null, { canSale = false } = {}) {
   const sc = scopeFilter(scopeWarehouseIds, 'po.warehouse_id')
   const [rows] = await pool.query(
     `SELECT po.id, po.order_no, po.supplier_name, DATE_FORMAT(po.expected_date, '%Y-%m-%d') AS expected_date,
@@ -126,12 +128,30 @@ async function getIncomingPurchases(scopeWarehouseIds = null) {
      ORDER BY po.expected_date ASC`,
     sc.params,
   )
+  const poIds = rows.map(r => Number(r.id)).filter(Boolean)
+  const waitingMap = new Map()
+  if (canSale && poIds.length) {
+    const soScope = saleDocumentScopeFilter(scopeWarehouseIds, 'so.id')
+    const [wRows] = await pool.query(
+      `SELECT b.purchase_order_id AS order_id, COUNT(DISTINCT b.sale_order_id) AS waiting_sale_count, COALESCE(SUM(b.qty), 0) AS waiting_sale_qty
+         FROM sale_order_expected_bindings b
+         JOIN sale_orders so ON so.id = b.sale_order_id AND so.deleted_at IS NULL AND so.status NOT IN (4, 5)
+        WHERE b.purchase_order_id IN (?) AND b.released_at IS NULL AND b.qty > 0${soScope.sql}
+        GROUP BY b.purchase_order_id`,
+      [poIds, ...soScope.params],
+    )
+    for (const w of wRows) waitingMap.set(Number(w.order_id), { count: Number(w.waiting_sale_count || 0), qty: Number(w.waiting_sale_qty || 0) })
+  }
   const today = beijingTodayYmd()
   const weekLater = beijingYmdAddDays(7)
-  const mapRow = r => ({
-    id: Number(r.id), orderNo: r.order_no, supplierName: r.supplier_name,
-    expectedDate: r.expected_date, totalAmount: Number(r.total_amount),
-  })
+  const mapRow = r => {
+    const w = waitingMap.get(Number(r.id))
+    return {
+      id: Number(r.id), orderNo: r.order_no, supplierName: r.supplier_name,
+      expectedDate: r.expected_date, totalAmount: Number(r.total_amount),
+      waitingSaleCount: w?.count ?? 0, waitingSaleQty: w?.qty ?? 0,
+    }
+  }
   return {
     dueToday: rows.filter(r => r.expected_date === today).map(mapRow),
     dueThisWeek: rows.filter(r => r.expected_date > today && r.expected_date <= weekLater).map(mapRow),
@@ -167,24 +187,35 @@ async function saveLayout(userId, layout) {
  * 超限客户 = 占用率 > 1；高风险 = 占用率 >= 0.9。
  */
 async function getCreditWarning(pagination = null) {
-  // 在途敞口子查询：已占库/部分占库/履约中订单的 (折后净额 − 已生成应收总额)
+  // 与 creditExposure.js 严格同口径：已用 = 未清应收(含手工应收) + 未发在途净额 − 客户未核销预收余额
   const [rows] = await pool.query(
     `SELECT c.id, c.name, c.credit_limit,
-            COALESCE(a.used_receivable, 0) + COALESCE(b.open_exposure, 0) AS used
+            GREATEST(0, COALESCE(a.used_receivable, 0) + COALESCE(b.open_exposure, 0) - COALESCE(adv.advance_credit, 0)) AS used
      FROM sale_customers c
      LEFT JOIN (
-        SELECT so.customer_id, SUM(pr.balance) AS used_receivable
-        FROM payment_records pr JOIN sale_orders so ON so.id=pr.order_id
-        WHERE pr.type=2 AND pr.status IN (1,2)
-        GROUP BY so.customer_id
+        SELECT COALESCE(so.customer_id, pr.party_id) AS customer_id, SUM(pr.balance) AS used_receivable
+        FROM payment_records pr LEFT JOIN sale_orders so ON so.id=pr.order_id
+        WHERE pr.type=2 AND pr.status IN (1,2) AND COALESCE(so.customer_id, pr.party_id) IS NOT NULL
+        GROUP BY COALESCE(so.customer_id, pr.party_id)
      ) a ON a.customer_id = c.id
      LEFT JOIN (
-        SELECT so.customer_id, SUM(GREATEST(0, (so.total_amount - COALESCE(so.discount_amount,0)) - COALESCE(pr.total_amount,0))) AS open_exposure
+        SELECT so.customer_id, SUM(
+          CASE WHEN so.total_amount > 0 THEN GREATEST(0,
+            (so.total_amount - COALESCE(so.discount_amount,0))
+            * COALESCE((SELECT SUM(GREATEST(0, soi.quantity - soi.shipped_qty) * soi.unit_price)
+                          FROM sale_order_items soi WHERE soi.order_id = so.id), 0)
+            / so.total_amount) ELSE 0 END
+        ) AS open_exposure
         FROM sale_orders so
-        LEFT JOIN payment_records pr ON pr.type=2 AND pr.order_id=so.id
         WHERE so.status IN (2,3,6) AND so.deleted_at IS NULL
         GROUP BY so.customer_id
      ) b ON b.customer_id = c.id
+     LEFT JOIN (
+        SELECT party_id AS customer_id, SUM(balance) AS advance_credit
+        FROM payment_receipts
+        WHERE type=2 AND deleted_at IS NULL AND balance > 0 AND party_id IS NOT NULL
+        GROUP BY party_id
+     ) adv ON adv.customer_id = c.id
      WHERE c.deleted_at IS NULL AND c.credit_limit IS NOT NULL AND c.credit_limit > 0
      HAVING used > 0`,
   )

@@ -198,13 +198,13 @@ test('登录回调等待设备同步期间，游客守卫不先跳进403', async
 test('同机管理员旧标签经persist恢复后换业务员，清空缓存且不落403', async () => {
   useAuthStore.getState().login('synthetic-admin', null, userOf('admin'))
   useWorkspaceStore.getState().syncFromLocation('/reports/role-workbench')
-  useWorkspaceStore.getState().syncFromLocation('/accounting/vouchers')
+  useWorkspaceStore.getState().syncFromLocation('/accounting/invoices')
   const saved = localStorage.getItem('flowcube-workspace')!
   useAuthStore.setState({ user: null, token: null, isAuthenticated: false })
   localStorage.setItem('flowcube-workspace', saved)
   await useWorkspaceStore.persist.rehydrate()
   expect(useWorkspaceStore.getState().activeKey).toBe(HOME_TAB.key)
-  expect(useWorkspaceStore.getState().tabs.some(tab => tab.path === '/accounting/vouchers')).toBe(true)
+  expect(useWorkspaceStore.getState().tabs.some(tab => tab.path === '/accounting/invoices')).toBe(true)
   await renderAt('/reports/role-workbench'); await submit(); await at('/dashboard')
   expect(useWorkspaceStore.getState().tabs).toEqual([HOME_TAB])
 })

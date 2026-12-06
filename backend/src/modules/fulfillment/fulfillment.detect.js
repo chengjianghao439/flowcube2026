@@ -22,11 +22,21 @@ async function detect(conn, type, row) {
     for (const credit of credits) add(`credit:${credit.id}`, '授信申请待审批', `超额放行申请 #${credit.id} 尚未处理`, '/credit-overrides')
     const delivery = await saleDelivery(conn, row, { roleId: 1 })
     for (const item of delivery.items) {
-      if (item.shortage > 0) add(`shortage:${item.id}`, '销售供应未覆盖', `${item.productCode} · ${item.warehouseName} 尚缺 ${item.shortage} ${item.unit}`, `${path}?focus=fulfillment`, item.promisedDate || today)
+      const unconfirmedGap = quantity(item.remaining - item.physical - item.boundQty)
+      const hasCandidateOnlyGap = item.shortage === 0 && unconfirmedGap > 0 && item.sources.some(s => !s.bound)
+      if (item.shortage > 0 || hasCandidateOnlyGap) {
+        const gapQty = item.shortage > 0 ? item.shortage : unconfirmedGap
+        const gapDesc = item.shortage > 0
+          ? `${item.productCode} · ${item.warehouseName} 尚缺 ${gapQty} ${item.unit}`
+          : `${item.productCode} · ${item.warehouseName} 有 ${gapQty} ${item.unit} 仅由候选采购覆盖，尚未占库绑定`
+        add(`shortage:${item.id}`, '销售供应未覆盖', gapDesc, `${path}?focus=fulfillment`, item.promisedDate || today)
+      }
       if (item.delayed) add(`delay:${item.id}`, '承诺发货日期有风险', `${item.productCode} 承诺 ${item.promisedDate}，预计全部可发 ${item.allDate || '待确认'}`, `${path}?focus=fulfillment`, item.promisedDate)
       const overdue = new Map()
       for (const source of item.sources) {
+        // 已到货待上架的绑定采购（waitingPutaway >= source.quantity）不再在销售侧误报采购延期
         if (!source.bound || !source.date || source.date >= today) continue
+        if (Number(source.waitingPutaway || 0) >= Number(source.quantity) - 1e-6) continue
         const previous = overdue.get(source.orderId)
         overdue.set(source.orderId, {
           orderId: source.orderId,

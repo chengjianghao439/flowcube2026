@@ -26,7 +26,7 @@ const findItems = async (listId) => {
 
 const findCustomerPrice = async (customerId, productId) => {
   const [[cust]] = await pool.query(
-    'SELECT price_level, price_list_id, price_list_name FROM sale_customers WHERE id=?',
+    'SELECT price_level, price_list_id, price_list_name FROM sale_customers WHERE id=? AND deleted_at IS NULL',
     [customerId],
   )
   // 客户绑定了价格表（price_lists 落地，2026-08-22）：优先查价格表明细，未覆盖再回退等级价
@@ -75,7 +75,7 @@ const updateItems = async (listId, items, { operator = null, changeReason = null
     if (requestState.replay) { if (operator) operator.changeAuditHandled = true; await conn.rollback(); return requestState.responseData }
     const [before] = await conn.query('SELECT * FROM price_list_items WHERE list_id=? ORDER BY id FOR UPDATE', [listId])
     if (!Array.isArray(items)) throw new AppError('价格表明细格式无效', 400)
-    const validItems = []
+    const byProductId = new Map()
     for (const item of items) {
       if (!item || typeof item !== 'object') throw new AppError('价格表明细项格式无效', 400)
       const productId = Number(item.productId)
@@ -85,7 +85,22 @@ const updateItems = async (listId, items, { operator = null, changeReason = null
       if (!Number.isFinite(salePrice) || salePrice < 0) {
         throw new AppError('价格表售价必须为大于等于 0 的有效数字', 400)
       }
-      validItems.push({ ...item, productId, salePrice })
+      byProductId.set(productId, { ...item, productId, salePrice })
+    }
+    const validItems = Array.from(byProductId.values())
+    if (validItems.length) {
+      const [prodRows] = await conn.query(
+        'SELECT id, code, name, unit FROM product_items WHERE id IN (?) AND deleted_at IS NULL',
+        [validItems.map(i => i.productId)],
+      )
+      const prodMap = new Map(prodRows.map(p => [Number(p.id), p]))
+      for (const item of validItems) {
+        const prod = prodMap.get(item.productId)
+        if (!prod) throw new AppError(`商品 #${item.productId} 不存在或已删除`, 400)
+        item.productCode = prod.code
+        item.productName = prod.name
+        item.unit = prod.unit
+      }
     }
     await conn.query('DELETE FROM price_list_items WHERE list_id=?', [listId])
     if (validItems.length) await conn.query(
@@ -102,22 +117,82 @@ const updateItems = async (listId, items, { operator = null, changeReason = null
 
 const update = async (id, fields) => {
   const sets = []; const params = []
-  if (fields.name !== undefined) { sets.push('name=?'); params.push(fields.name) }
+  let trimmedName
+  if (fields.name !== undefined) {
+    trimmedName = String(fields.name || '').trim()
+    if (!trimmedName) throw new AppError('价格表名称不能为空', 400)
+    sets.push('name=?'); params.push(trimmedName)
+  }
   if (fields.remark !== undefined) { sets.push('remark=?'); params.push(fields.remark) }
   if (fields.isActive !== undefined) { sets.push('is_active=?'); params.push(fields.isActive ? 1 : 0) }
-  if (sets.length) await pool.query(`UPDATE price_lists SET ${sets.join(',')} WHERE id=?`, [...params, id])
+  if (!sets.length) return
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const [[existing]] = await conn.query('SELECT id FROM price_lists WHERE id=? AND deleted_at IS NULL FOR UPDATE', [id])
+    if (!existing) throw new AppError('价格表不存在', 404)
+    await conn.query(`UPDATE price_lists SET ${sets.join(',')} WHERE id=? AND deleted_at IS NULL`, [...params, id])
+    if (trimmedName !== undefined) {
+      await conn.query('UPDATE sale_customers SET price_list_name=? WHERE price_list_id=? AND deleted_at IS NULL', [trimmedName, id])
+    }
+    await conn.commit()
+  } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
 }
 
 const remove = async (id) => {
-  await pool.query('UPDATE price_lists SET deleted_at=NOW() WHERE id=?', [id])
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const [[existing]] = await conn.query('SELECT id FROM price_lists WHERE id=? AND deleted_at IS NULL FOR UPDATE', [id])
+    if (!existing) throw new AppError('价格表不存在', 404)
+    const [[bound]] = await conn.query(
+      'SELECT COUNT(*) AS cnt FROM sale_customers WHERE price_list_id=? AND deleted_at IS NULL FOR UPDATE',
+      [id],
+    )
+    if (Number(bound?.cnt || 0) > 0) {
+      throw new AppError(`该价格表已被 ${bound.cnt} 个客户绑定，请先解绑后再删除`, 409, 'PRICE_LIST_IN_USE')
+    }
+    await conn.query('UPDATE price_lists SET deleted_at=NOW() WHERE id=? AND deleted_at IS NULL', [id])
+    await conn.commit()
+  } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
 }
 
-const bindCustomer = async (customerId, priceLevel) => {
-  const normalized = String(priceLevel || 'A').toUpperCase()
-  if (!['A', 'B', 'C', 'D'].includes(normalized)) throw new AppError('价格等级无效', 400)
-  await pool.query(
-    'UPDATE sale_customers SET price_level=?, price_list_id=NULL, price_list_name=NULL WHERE id=?',
-    [normalized, customerId])
+const bindCustomer = async (customerId, priceLevel, priceListId = null) => {
+  const hasLevel = priceLevel !== undefined && priceLevel !== null && String(priceLevel).trim() !== ''
+  const normalized = hasLevel ? String(priceLevel).trim().toUpperCase() : null
+  if (normalized && !['A', 'B', 'C', 'D'].includes(normalized)) throw new AppError('价格等级无效', 400)
+  let lid = null
+  if (priceListId != null && priceListId !== '') {
+    lid = Number(priceListId)
+    if (!Number.isInteger(lid) || lid <= 0) throw new AppError('价格表 ID 无效', 400)
+  }
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    let resolvedListId = null
+    let resolvedListName = null
+    if (lid !== null) {
+      const [[pl]] = await conn.query(
+        'SELECT id, name, is_active FROM price_lists WHERE id=? AND deleted_at IS NULL FOR SHARE',
+        [lid],
+      )
+      if (!pl) throw new AppError('价格表不存在', 404)
+      if (!Number(pl.is_active)) throw new AppError('该价格表已停用，无法绑定', 400)
+      resolvedListId = Number(pl.id)
+      resolvedListName = pl.name
+    }
+    const [[cust]] = await conn.query(
+      'SELECT id, price_level FROM sale_customers WHERE id=? AND deleted_at IS NULL FOR UPDATE',
+      [customerId],
+    )
+    if (!cust) throw new AppError('客户不存在', 404)
+    const finalLevel = normalized || cust.price_level || 'A'
+    await conn.query(
+      'UPDATE sale_customers SET price_level=?, price_list_id=?, price_list_name=? WHERE id=? AND deleted_at IS NULL',
+      [finalLevel, resolvedListId, resolvedListName, customerId],
+    )
+    await conn.commit()
+  } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
 }
 
 module.exports = { findById, findAll, findItems, findCustomerPrice, create, updateItems, update, remove, bindCustomer }

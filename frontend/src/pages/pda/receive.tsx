@@ -36,6 +36,8 @@ interface ProductSummary {
   /** 多单位（文档03 Phase4b）：主辅助单位名 + 率，配了才有值。按箱快捷录入用，率由系统给定不可改 */
   boxUnit: string | null
   boxRate: number | null
+  batchManaged: boolean
+  shelfLifeDays: number | null
 }
 
 /** 该商品「按箱收货」的每箱预填件数：仅当配了整数率 > 1 的辅助单位；否则空串（逐件录入） */
@@ -67,6 +69,8 @@ function groupProducts(task: InboundTask): ProductSummary[] {
       purchaseRefs: [purchaseRef],
       boxUnit: item.boxUnit ?? null,
       boxRate: item.boxRate ?? null,
+      batchManaged: !!item.batchManaged,
+      shelfLifeDays: item.shelfLifeDays ?? null,
     })
   }
   return [...map.values()]
@@ -114,6 +118,7 @@ function ReceiveEditor({
   submitting,
   onChangeBox,
   onAddBox,
+  onBatchBoxes,
   onRemoveBox,
 }: {
   product: ProductSummary
@@ -122,8 +127,11 @@ function ReceiveEditor({
   submitting: boolean
   onChangeBox: (index: number, value: string) => void
   onAddBox: () => void
+  onBatchBoxes: (count: number, perBox: string) => void
   onRemoveBox: (index: number) => void
 }) {
+  const [batchCount, setBatchCount] = useState('')
+  const [batchPerBox, setBatchPerBox] = useState(() => boxFill(product))
   const parsedBoxes = boxes.map(parseQty).filter(q => Number.isFinite(q) && q > 0)
   const totalQty = roundQuantity(parsedBoxes.reduce((sum, q) => sum + q, 0))
   const remainingAfter = roundQuantity(product.remainingQty - totalQty)
@@ -150,6 +158,52 @@ function ReceiveEditor({
         <div className="flex items-center justify-between">
           <p className="text-sm font-medium text-foreground">逐箱数量</p>
           <Button className="min-h-11 px-3" type="button" size="lg" variant="outline" onClick={onAddBox} disabled={submitting}>+ 增加一箱</Button>
+        </div>
+
+        <div className="flex items-center gap-1.5 rounded-lg border border-border/70 bg-muted/20 p-2">
+          <Input
+            type="number"
+            inputMode="numeric"
+            min="1"
+            max="200"
+            data-scanner-manual="true"
+            aria-label="快捷批量箱数"
+            placeholder="箱数"
+            value={batchCount}
+            disabled={submitting}
+            onChange={e => setBatchCount(e.target.value)}
+            className="min-h-10 w-16 px-2 text-center font-mono tabular-nums"
+          />
+          <span className="text-xs text-muted-foreground">箱 ×</span>
+          <Input
+            type="number"
+            inputMode={allowDecimal ? 'decimal' : 'numeric'}
+            min="0"
+            step={qtyStep(allowDecimal)}
+            data-scanner-manual="true"
+            aria-label="快捷每箱件数"
+            placeholder="每箱数"
+            value={batchPerBox}
+            disabled={submitting}
+            onChange={e => setBatchPerBox(e.target.value)}
+            className="min-h-10 min-w-0 flex-1 px-2 text-right font-mono tabular-nums"
+          />
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="min-h-10 shrink-0 px-2.5"
+            disabled={submitting}
+            onClick={() => {
+              const count = Math.floor(Number(batchCount))
+              const perBoxQty = parseQty(batchPerBox)
+              if (!Number.isInteger(count) || count < 1 || count > 200 || !Number.isFinite(perBoxQty) || perBoxQty <= 0) return
+              onBatchBoxes(count, batchPerBox.trim())
+              setBatchCount('')
+            }}
+          >
+            批量填入
+          </Button>
         </div>
 
         <div className="space-y-2">
@@ -226,8 +280,8 @@ function ReceiveRunner({ task, readError, onRetry }: { task: InboundTask; readEr
   // DUPLICATE_SCAN_CONFIRM_REQUIRED，这里进入待确认状态，再点一次带 confirmDuplicate 放行。
   // 本地无法自行判断（前端每次提交都是新的 requestKey，看不到别人/上一次的提交），必须由后端发起。
   const [duplicateArmed, setDuplicateArmed] = useState<{ productId: number; qty: number } | null>(null)
-  // 批次/效期采集（选填折叠区）：批次管理商品后端强制校验，未填会明确报错引导补录
-  const [batchOpen, setBatchOpen] = useState(false)
+  // 批次/效期采集：批次管理商品自动展开并标明必填，避免先提交被打回再展开
+  const [batchOpen, setBatchOpen] = useState(() => !!selectableProducts[0]?.batchManaged)
   const [summaryOpen, setSummaryOpen] = useState(() => products.length === 0)
   const [batchNo, setBatchNo] = useState('')
   const [mfgDate, setMfgDate] = useState('')
@@ -277,10 +331,11 @@ function ReceiveRunner({ task, readError, onRetry }: { task: InboundTask; readEr
 
   function selectProduct(productId: number | null) {
     setSelectedProductId(productId)
+    const nextProduct = selectableProducts.find(x => x.productId === productId) ?? null
     // 按箱收货：切到配了辅助单位的商品时，第一箱预填箱规（每箱件数），率由系统给定不可改（文档03 Phase4b）
-    resetBoxes(1, boxFill(selectableProducts.find(x => x.productId === productId) ?? null))
-    // 切换商品即重置批次录入
-    setBatchNo(''); setMfgDate(''); setExpDate(''); setBatchOpen(false)
+    resetBoxes(1, boxFill(nextProduct))
+    // 切换商品即重置批次录入；批次管理商品自动展开引导必填
+    setBatchNo(''); setMfgDate(''); setExpDate(''); setBatchOpen(!!nextProduct?.batchManaged)
   }
 
   function submitReceive() {
@@ -390,7 +445,11 @@ function ReceiveRunner({ task, readError, onRetry }: { task: InboundTask; readEr
         subtitle={task.supplierName ?? undefined}
         backLabel="← 收货订单"
         onBack={() => navigate('/pda/inbound')}
-        right={<span className="text-xs text-muted-foreground">收货</span>}
+        right={(task.putawaySummary?.waitingContainers ?? 0) > 0 ? (
+          <Button type="button" size="sm" variant="outline" onClick={() => navigate(`/pda/putaway/${task.id}`)}>
+            去上架 ({task.putawaySummary?.waitingContainers})
+          </Button>
+        ) : <span className="text-xs text-muted-foreground">收货</span>}
       />
       <PdaFlash flash={flash} />
 
@@ -491,7 +550,8 @@ function ReceiveRunner({ task, readError, onRetry }: { task: InboundTask; readEr
           <PdaCard>
             <button type="button" aria-expanded={batchOpen} className="min-h-11 rounded-md text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               onClick={() => setBatchOpen(o => !o)}>
-              {batchOpen ? '▲ 收起批次/效期' : '▼ 批次/效期（批次管理商品必填）'}
+              {batchOpen ? '▲ 收起批次/效期' : '▼ 批次/效期'}
+              {activeProduct.batchManaged ? <span className="ml-1 font-medium text-destructive-ink">（该商品必填）</span> : '（批次管理商品必填）'}
             </button>
             {batchOpen && (
               <div className="mt-2 grid grid-cols-1 gap-2">
@@ -515,6 +575,7 @@ function ReceiveRunner({ task, readError, onRetry }: { task: InboundTask; readEr
 
         {activeProduct ? (
           <ReceiveEditor
+            key={activeProduct.productId}
             product={activeProduct}
             allowDecimal={activeAllowDecimal}
             boxes={boxes}
@@ -523,6 +584,7 @@ function ReceiveRunner({ task, readError, onRetry }: { task: InboundTask; readEr
               setBoxes(prev => prev.map((item, idx) => idx === index ? value : item))
             }}
             onAddBox={() => setBoxes(prev => [...prev, boxFill(activeProduct)])}
+            onBatchBoxes={(count, perBox) => setBoxes(Array.from({ length: count }, () => perBox))}
             onRemoveBox={(index) => {
               setBoxes(prev => prev.filter((_, idx) => idx !== index))
             }}

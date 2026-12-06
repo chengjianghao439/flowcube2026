@@ -3,6 +3,7 @@ import { payloadClient as client } from './client'
 
 /** 已有统计接口的商品身份字段，与 reports.metrics.js 投影保持一致。 */
 interface ProductStatsRow {
+  productId?: number
   productCode: string
   productName: string
   articleNumber: string | null
@@ -14,7 +15,7 @@ interface ProductStatsRow {
 
 interface PurchaseStats {
   byMonth: { month: string; orderCount: number; totalAmount: number; receivedAmount: number }[]
-  bySupplier: { supplierName: string; orderCount: number; totalAmount: number; receivedAmount: number }[]
+  bySupplier: { supplierId?: number; supplierName: string; orderCount: number; totalAmount: number; receivedAmount: number }[]
   byProduct: ProductStatsRow[]
 }
 interface SaleStats {

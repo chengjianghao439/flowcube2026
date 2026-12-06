@@ -27,14 +27,15 @@ function original(f){
  const wt=load('constants/warehouseTaskStatus.js',{'../utils/AppError':AppError})
  const lock=load('modules/returns/returns.purchase-lock.js',{'../purchase/purchase.cash-money':require('../backend/src/modules/purchase/purchase.cash-money'),'../../utils/cashMoney':require('../backend/src/utils/cashMoney'),'../../utils/AppError':AppError,'../../utils/warehouseScope':scope,'../../utils/statusTransition':transition})
  return load('modules/returns/returns-purchase.service.js',{
-  '../../config/db':{pool:{getConnection:async()=>f.conn}},'../purchase/purchase.cash-money':require('../backend/src/modules/purchase/purchase.cash-money'),'../../utils/cashMoney':require('../backend/src/utils/cashMoney'),'../../utils/AppError':AppError,
+  '../../config/db':{pool:{getConnection:async()=>f.conn}},'../purchase/purchase.cash-money':require('../backend/src/modules/purchase/purchase.cash-money'),'../../utils/cashMoney':require('../backend/src/utils/cashMoney'),'../../utils/AppError':AppError,'../../utils/qtyPrecision':{assertQtyPrecision:async()=>{}},
   '../../utils/statusTransition':transition,'../../constants/documentStatusRules':status,
   './return-events.service':{RETURN_EVENT:{CONFIRMED:'confirmed',CANCELLED:'cancelled',CANCEL_REQUESTED:'cancelRequested'},record:async(_conn,event)=>{f.returnEvents.push(copy(event));f.events.push('return:event')}},
   '../../constants/warehouseTaskStatus':wt,'../../utils/requestContext':{getRequestId:()=>null},
   '../../utils/operationRequest':{},'./returns.helpers':{assertReturnPaymentHeadroom:async()=>f.events.push('AP:headroom')},
   '../../utils/warehouseScope':scope,'../../utils/unitConversion':{},'../../utils/pagination':{},'./returns.purchase-lock':lock,
   '../refunds/supplier-refunds.pr-gate':f.module('pr-gate'),
-  '../warehouse-tasks/warehouse-tasks.service':{createForPurchaseReturn:async()=>{f.events.push('WT:new');return{taskId:81,taskNo:'WT81'}},cancel:async()=>{throw Error('no task cancel expected')}}
+  '../warehouse-tasks/warehouse-tasks.service':{createForPurchaseReturn:async()=>{f.events.push('WT:new');return{taskId:81,taskNo:'WT81'}},cancel:async()=>{throw Error('no task cancel expected')}},
+  '../../engine/reservationEngine':{reserve:async()=>{f.events.push('reserve')},releaseByRef:async()=>{f.events.push('release')}}
  })
 }
 for(const action of ['confirmPR','cancelPR'])test('actual original '+action+' rejects reserved RF before payment/status/task/event writes',async()=>{

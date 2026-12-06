@@ -45,7 +45,7 @@ function fixture({ replay = false, savedWarehouse = 8, missingReceipt = false, w
     '../inbound-tasks/inbound-tasks.helpers': {}, '../inbound-tasks/inbound-tasks.query': {}, '../../utils/inboundThresholds': {}, '../../utils/statusTransition': {}, '../../constants/documentStatusRules': {},
     '../../utils/operationRequest': { async beginCreationOperationRequest() { events.push('request'); return { id: 21, enabled: true, replay, responseData: { id: 81, orderNo: 'PO81' } } }, async completeOperationRequest() { events.push('receipt') } },
     '../inbound-tasks/inbound-tasks.settle': {}, '../../utils/unitConversion': { round2: n => Math.round(n * 100) / 100, async foldEntryItems(actual, items) { assert.equal(actual, conn); events.push('fold'); return items.map(item => ({ ...item, entryQty: item.quantity, entryUnit: item.unit, conversionRate: 1, amount: 2.47 })) } },
-    '../../utils/warehouseScope': scope, '../../utils/selfApprove': {}, '../../utils/pagination': {}, '../../utils/priceReference': { async getPriceReferenceWarnings() { return [] } }, '../../constants/purchaseOrderStatus': {},
+    '../../utils/warehouseScope': scope, '../../utils/selfApprove': {}, '../../utils/pagination': {}, '../../utils/priceReference': { async getPriceReferenceWarnings() { return [] } }, '../../constants/purchaseOrderStatus': {}, '../../utils/backendTime': {},
     './purchase.create-receipt': load('modules/purchase/purchase.create-receipt.js', { '../../utils/AppError': AppError, '../../utils/warehouseScope': scope }),
   })
   return { service, conn, events, queries }
@@ -55,7 +55,7 @@ function noWrite(f) {
 }
 test('controller 传实际用户范围覆盖正文伪造范围，保留原键和操作人', async () => {
   let actual
-  const controller = load('modules/purchase/purchase.controller.js', { './purchase.service': { async create(input) { actual = input; return { id: 81 } } }, './purchase.price-history': { async findSupplierPriceHistory() { return [] } }, '../../utils/response': { successResponse() {} }, '../../utils/operator': { getOperatorFromRequest: () => body.operator }, '../../utils/requestKey': { extractRequestKey: () => 'actual-key' } })
+  const controller = load('modules/purchase/purchase.controller.js', { './purchase.service': { async create(input) { actual = input; return { id: 81 } } }, './purchase.price-history': { async findSupplierPriceHistory() { return [] } }, '../../utils/response': { successResponse() {} }, '../../utils/operator': { getOperatorFromRequest: () => body.operator }, '../../utils/requestKey': { extractRequestKey: () => 'actual-key' }, '../../constants/permissions': require('../backend/src/constants/permissions') })
   for (const warehouseIds of [[8], [], null]) {
     await controller.create({ body: { ...body, scopeWarehouseIds: null }, user: { warehouseIds } }, {}, e => { throw e })
     assert.deepEqual(actual.scopeWarehouseIds, warehouseIds)
@@ -151,12 +151,17 @@ test('计划转采购显式把同一已授权scope和事务传入复用创建核
   for (const scopeWarehouseIds of [[8, 9], null, []]) {
     const calls = [], events = [], conn = { async beginTransaction() {}, async rollback() { events.push('rollback') }, async commit() { events.push('commit') }, release() {}, async query(sql) {
       if (sql.includes('SELECT * FROM procurement_plan_items')) return [items]
+      if (sql.includes('FROM purchase_order_items')) return [[]]
+      if (sql.includes('FROM product_items')) return [items.map(i => ({ id: i.product_id, cost_price: 10, allow_decimal_qty: 1 }))]
+      if (sql.includes('FROM supplier_product_purchase_policies')) return [[]]
       if (sql.includes('SELECT COUNT(*)')) return [[{ pending: 0 }]]
       if (sql.startsWith('UPDATE procurement_plan_items')) return [{}]
+      if (sql.startsWith('UPDATE procurement_demand_links')) return [{}]
       throw Error(`未 stub SQL ${sql}`)
     } }
     const planning = load('modules/procurement/procurement.service.js', {
       '../../config/db': { pool: { async getConnection() { return conn } } }, '../../utils/AppError': AppError, '../../utils/warehouseScope': scope,
+      '../fulfillment/fulfillment.refresh': { notifyFulfillment() {} },
       '../../utils/statusTransition': { async lockStatusRow() { return { id: 21, status: 1 } }, async compareAndSetStatus() {} }, '../../constants/documentStatusRules': { assertStatusAction() {} },
       '../../utils/operationRequest': { async beginOperationRequest() { return { replay: false } }, async completeOperationRequest() {} }, '../../utils/codeGenerator': {},
       '../inventory/inventory.procurement': { async getProcurementPlan() { return { list: items.map(i => ({ id: `${i.product_id}-${i.warehouse_id}`, netRequirement: 2 })) } } },

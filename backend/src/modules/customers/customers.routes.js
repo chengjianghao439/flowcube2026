@@ -25,7 +25,7 @@ const base = partyProfileSchema('客户').extend({
 const { generateMasterCode } = require('../../utils/codeGenerator')
 const { successResponse } = require('../../utils/response')
 router.use(authMiddleware)
-router.get('/next-code', async (req, res, next) => {
+router.get('/next-code', requirePermission(PERMISSIONS.CUSTOMER_CREATE), async (req, res, next) => {
   try {
     const code = await generateMasterCode(pool, 'CUS', 'sale_customers')
     return successResponse(res, { code }, '生成成功')
@@ -35,6 +35,7 @@ router.get('/active', requirePermission(PERMISSIONS.CUSTOMER_VIEW), ctrl.listAct
 router.get('/',       requirePermission(PERMISSIONS.CUSTOMER_VIEW), ctrl.list)
 router.get('/:id',    requirePermission(PERMISSIONS.CUSTOMER_VIEW), checkId, ctrl.detail)
 router.get('/:id/credit', requirePermission(PERMISSIONS.SALE_CREDIT_VIEW), checkId, ctrl.credit)
+router.get('/:id/performance', requirePermission(PERMISSIONS.CUSTOMER_VIEW), checkId, ctrl.performance)
 router.post('/',      requirePermission(PERMISSIONS.CUSTOMER_CREATE), validateBody(base.omit({ code: true })), ctrl.create)
 router.put('/:id',    requirePermission(PERMISSIONS.CUSTOMER_UPDATE), validateBody(base.omit({ code:true }).extend({ isActive:z.boolean() })), checkId, ctrl.update)
 router.delete('/:id', requirePermission(PERMISSIONS.CUSTOMER_DELETE), checkId, ctrl.remove)

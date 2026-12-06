@@ -20,10 +20,8 @@ import { getActiveAccountsApi } from '@/api/finance'
 import { toast } from '@/lib/toast'
 import { confirmAction } from '@/lib/confirm'
 import { formatDisplayDate, todayYmd } from '@/lib/dateTime'
-import { BackfillRequestDialog } from './BackfillRequestDialog'
 import { UncertainSubmitNotice } from './UncertainSubmitNotice'
 import { useIdempotentSubmit } from './useIdempotentSubmit'
-import { isBackfillApplication, useBackfillPrompt } from './backfillFlow'
 import { cashCents, cashText } from './cashCent'
 
 interface Props {
@@ -199,15 +197,12 @@ export function SettleReceiptDialog({ open, onClose, type, settlementTypes, rece
       : `账款已全部分配完，仍有 ${money(Number(left) / 100)} 未分配，将留作预${actionLabel}`)
   }
 
-  const { prompt, ask, close: closePrompt } = useBackfillPrompt()
-
   const mut = useMutation({
-    mutationFn: async ({ backfillReason }: { backfillReason?: string } = {}) => {
+    mutationFn: async () => {
       if (!permissionRef.current) throw new Error('没有登记核销权限')
       if (!isContinue && !guard.uncertain && !accountAvailable) throw Object.assign(new Error('请选择启用的资金账户'), { status: 400 })
       if (!canUseAllocations) throw Object.assign(new Error('请先重新读取待核销明细'), { status: 400 })
       if (totalUnits == null || totalUnits <= 0n || !validAllocations || unallocatedUnits < 0n) throw Object.assign(Error('金额与核销金额须按分填写且不能超过余额'), { status: 400 })
-      // 继续核销：把本次的 receiptId 绑进查询 action（并在提示条上带单号，便于区分同名的两张单）
       const settleTargetId = isContinue && receipt ? receipt.id : null
       submittedReceiptIdRef.current = settleTargetId
       submittedReceiptNoRef.current = settleTargetId != null && receipt ? receipt.receiptNo : null
@@ -223,28 +218,25 @@ export function SettleReceiptDialog({ open, onClose, type, settlementTypes, rece
         }))
         .filter(a => a.amount > 0)
       const cfg = { skipGlobalError: true }
-      if (isContinue && receipt) return settleReceiptApi(receipt.id, allocations, guard.keyRef.current, backfillReason, cfg)
+      if (isContinue && receipt) {
+        const origDate = formatDisplayDate(receipt.paymentDate, '')
+        if (origDate && payDate && payDate < origDate) {
+          throw Object.assign(new Error(`核销日期不能早于原汇款日期 ${origDate}`), { status: 400 })
+        }
+        const effectiveSettleDate = payDate && payDate !== origDate ? payDate : undefined
+        return settleReceiptApi(receipt.id, allocations, guard.keyRef.current, cfg, effectiveSettleDate)
+      }
       return createReceiptApi({
         type, ...(partyId ? { partyId } : {}), partyName: partyName.trim(), amount: totalAmount,
         paymentDate: payDate, method, accountId: Number(accountId),
         remark: remark || undefined, allocations,
-      }, guard.keyRef.current, backfillReason, cfg)
+      }, guard.keyRef.current, cfg)
     },
     onSuccess: (res) => {
       guard.settle()
-      // 202 申请单：业务一行未写、账户没动，只有审批通过后才会记账，所以这些视图都不必失效；
-      // 必须把单号与查看进度的地方说清楚，否则「已提交」很容易被当成钱已经收/付了
-      if (isBackfillApplication(res)) {
-        closePrompt()
-        onClose()
-        toast.success(`已提交补录申请 ${res.applicationNo}，审批通过后才会记账；进度见「财务 › 跨期补录审批」`)
-        return
-      }
       qc.invalidateQueries({ queryKey: ['payments'] })
       qc.invalidateQueries({ queryKey: ['reconciliation'] })
       qc.invalidateQueries({ queryKey: ['payment-receipts'] })
-      // 核销必经资金账户进出钱（写账户流水并重算余额），账户页/看板是 keepAlive 常驻，
-      // 不失效会看到旧余额；账龄敞口也随账款余额变化，一并刷新。
       qc.invalidateQueries({ queryKey: ['finance-accounts'] })
       qc.invalidateQueries({ queryKey: ['finance-dashboard'] })
       const left = Number(res?.balance ?? 0)
@@ -253,32 +245,22 @@ export function SettleReceiptDialog({ open, onClose, type, settlementTypes, rece
     },
     onError: (e) => {
       const kind = guard.classify(e)
-      // 业务日期落在已结账期间：日期是事实不能改，改走补录申请（确认后复用同一个请求键重发）
-      if (kind === 'period-closed') {
-        ask((e as Error).message, (
-          <>
-            {actionLabel} {money(totalAmount)} · {payDate}
-            {!isContinue && <> · 账户「{(accounts ?? []).find(a => String(a.id) === accountId)?.name ?? '—'}」</>}
-            <br />{partyLabel}：{partyName.trim()}{isContinue && receipt ? ` · 汇款单 ${receipt.receiptNo}` : ''}
-          </>
-        ), reason => mut.mutate({ backfillReason: reason }))
-        return
-      }
-      // 未确认：提示条已说清「可能已成功、先查回执」，不再弹「提交失败」把人推向重复提交
       if (kind === 'uncertain') return
       toast.error(e instanceof Error ? e.message : '提交失败')
     },
   })
 
+  const receiptOrigDate = isContinue && receipt ? formatDisplayDate(receipt.paymentDate, '') : ''
+  const settleDateTooEarly = Boolean(isContinue && receiptOrigDate && payDate && payDate < receiptOrigDate)
   const canSubmit = partyName.trim() && totalUnits != null && totalUnits > 0n && validAllocations && unallocatedUnits >= 0n && !mut.isPending
-    && canUseAllocations && (isContinue || (guard.uncertain ? !!accountId : accountAvailable))
+    && canUseAllocations && !settleDateTooEarly && (isContinue || (guard.uncertain ? !!accountId : accountAvailable))
 
   return (
     <>
       <AppDialog formDialog descriptionInHeader
         description={isContinue && totalUnits == null ? <span className="text-warning-ink">原余额 ¥{String(receipt?.balance)}，含不足一分的尾差，请先核对</span> : "核对收付款信息并选择本次核销账款。"}
         open={open}
-        onOpenChange={v => { if (!v) { onClose(); closePrompt() } }}
+        onOpenChange={v => { if (!v) onClose() }}
         dialogId="payment-receipt-settle"
         title={isContinue ? `继续核销 — ${receipt?.receiptNo}` : `登记${actionLabel}并核销`}
         defaultWidth={1120}
@@ -299,11 +281,11 @@ export function SettleReceiptDialog({ open, onClose, type, settlementTypes, rece
                   description: `账户「${acc.name}」当前余额 ${money(acc.currentBalance)}，本次付款 ${money(totalAmount)} 将形成负余额。确认继续？`,
                   variant: 'destructive',
                   confirmText: '仍然付款',
-                  onConfirm: () => mut.mutate({}),
+                  onConfirm: () => mut.mutate(),
                 })
                 return
               }
-              mut.mutate({})
+              mut.mutate()
             }}>
               {mut.isPending ? '提交中…' : (allocatedTotal > 0 ? `确认核销 ${money(allocatedTotal)}` : '仅登记不核销')}
             </Button>}
@@ -358,8 +340,13 @@ export function SettleReceiptDialog({ open, onClose, type, settlementTypes, rece
               />
             </div>
             <div className="space-y-1">
-              <Label htmlFor={`${idPrefix}-date`}>日期 *</Label>
+              <Label htmlFor={`${idPrefix}-date`}>{isContinue ? '核销日期 *' : '日期 *'}</Label>
               <DatePicker id={`${idPrefix}-date`} value={payDate} onChange={setPayDate} />
+              {settleDateTooEarly ? (
+                <p role="alert" className="text-xs text-destructive-ink">核销日期不能早于原汇款日 {receiptOrigDate}</p>
+              ) : isContinue && receiptOrigDate && payDate && payDate !== receiptOrigDate ? (
+                <p className="text-xs text-muted-foreground">原汇款日 {receiptOrigDate}，将按所选日期记录本次核销</p>
+              ) : null}
             </div>
           </div>
 
@@ -473,15 +460,6 @@ export function SettleReceiptDialog({ open, onClose, type, settlementTypes, rece
       {finderOpen && can(type === 2 ? PERMISSIONS.CUSTOMER_VIEW : PERMISSIONS.SUPPLIER_VIEW) && (type === 2
         ? <CustomerFinder open={finderOpen} onClose={() => setFinderOpen(false)} onConfirm={party => { setPartyId(party.id); setPartyName(party.name); setAlloc({}); setFinderOpen(false) }} />
         : <SupplierFinder open={finderOpen} onClose={() => setFinderOpen(false)} onConfirm={party => { setPartyId(party.id); setPartyName(party.name); setAlloc({}); setFinderOpen(false) }} />)}
-
-      <BackfillRequestDialog
-        open={!!prompt}
-        onClose={closePrompt}
-        message={prompt?.message ?? ''}
-        summary={prompt?.summary}
-        pending={mut.isPending}
-        onConfirm={reason => prompt?.onConfirm(reason)}
-      />
     </>
   )
 }

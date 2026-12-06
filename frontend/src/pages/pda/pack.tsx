@@ -35,12 +35,13 @@ import PdaNextStep from '@/components/pda/PdaNextStep'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import {
   PackageCard,
+  PackQtyModeBar,
   PackSkuProgressCard,
   TaskSelectStep,
   UnprintedBoxesNotice,
   VoidPackageDialog,
 } from './pack/PackComponents'
-import { packageLabelTraceMessage, readPositiveId } from './pack/packHelpers'
+import { packageLabelTraceMessage, readPositiveId, resolveScanPackQty, type PackQtyMode } from './pack/packHelpers'
 
 export default function PdaPackPage() {
   const navigate = useNavigate()
@@ -55,6 +56,8 @@ export default function PdaPackPage() {
   const [completedTaskId, setCompletedTaskId] = useState<number | null>(null)
   const [shipTaskId, setShipTaskId] = useState<number | null>(null)
   const [voidConfirmPkg, setVoidConfirmPkg] = useState<Package | null>(null)
+  const [packQtyMode, setPackQtyMode] = useState<PackQtyMode>('one')
+  const [customPackQty, setCustomPackQty] = useState('')
 
   // 路由切换任务或返回任务列表（routeTaskId===0）时清空上一任务的选中箱子与状态，防止跨任务串箱或返回键卡死
   useEffect(() => {
@@ -67,6 +70,8 @@ export default function PdaPackPage() {
     }
     setActivePackageId(null)
     setVoidConfirmPkg(null)
+    setPackQtyMode('one')
+    setCustomPackQty('')
   }, [routeTaskId])
 
   const taskId = routeTaskId || task?.id || 0
@@ -78,6 +83,8 @@ export default function PdaPackPage() {
     setActivePackageId(null)
     setCompletedTaskId(null)
     setShipTaskId(null)
+    setPackQtyMode('one')
+    setCustomPackQty('')
     navigate('/pda/pack')
   }, [navigate])
 
@@ -615,9 +622,10 @@ export default function PdaPackPage() {
     // 这里**不传 qty**——工人扫一张标签就该把这张标签的货全放进去，不是 1 件。
     if (parsed.type === 'container') return submitAdd({ labelBarcode: raw.trim() })
     if (parsed.type !== 'product' && parsed.type !== 'unknown') { err('扫描商品条码或取货标签'); return 'rejected' }
-    // 商品码路径保持原语义：扫码即直接装箱（默认数量 1），无需额外确认
-    return submitAdd({ productCode: raw, qty: 1 })
-  }, [activePackageId, err, anyBlockedReason, anySubmitBlocked, onlineBlocked, taskDetail, taskLoading, submitAdd])
+    const qtyRes = resolveScanPackQty(raw, packQtyMode, customPackQty, taskDetail.items, packages)
+    if (!qtyRes.ok) { err(qtyRes.error); return 'rejected' }
+    return submitAdd({ productCode: raw, qty: qtyRes.qty })
+  }, [activePackageId, err, anyBlockedReason, anySubmitBlocked, onlineBlocked, taskDetail, taskLoading, submitAdd, packQtyMode, customPackQty, packages])
 
   const recoveryBlockedReason =
     anyBlockedReason
@@ -918,7 +926,17 @@ export default function PdaPackPage() {
       </div>
 
       <PdaBottomBar>
-        {activePackageId && <PdaScanner onScan={handleScan} placeholder="扫描商品条码或取货标签" busy={addAction.phase === 'submitting'} disabled={anySubmitBlocked || onlineBlocked || pkgLoading || pkgError} onDuplicate={() => err('重复扫码，请稍候')} />}
+        {activePackageId && (
+          <div className="space-y-1.5">
+            <PackQtyModeBar
+              mode={packQtyMode}
+              customQty={customPackQty}
+              onModeChange={setPackQtyMode}
+              onCustomQtyChange={setCustomPackQty}
+            />
+            <PdaScanner onScan={handleScan} placeholder="扫描商品条码或取货标签" busy={addAction.phase === 'submitting'} disabled={anySubmitBlocked || onlineBlocked || pkgLoading || pkgError} onDuplicate={() => err('重复扫码，请稍候')} />
+          </div>
+        )}
         {allBoxesDone ? (
           <div className="flex gap-2">
             <Button

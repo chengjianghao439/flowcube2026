@@ -24,7 +24,20 @@ export interface HrPayroll {
   totalNet: number
   status: number
   empCount: number
+  accruedAt?: string | null
+  paidAccountId?: number | null
   createdAt: string
+}
+
+export interface HrSocialRate {
+  id?: number
+  year: string
+  socialCompanyRate: number
+  socialPersonalRate: number
+  fundCompanyRate: number
+  fundPersonalRate: number
+  baseMin: number
+  baseMax: number
 }
 
 export interface HrPayrollLine {
@@ -55,6 +68,18 @@ export const createHrEmployeeApi = (body: {
   hireDate?: string | null
 }) => client.post<{ id: number; empNo: string }>('/hr/employees', body)
 
+export const updateHrEmployeeApi = (id: number, body: Partial<{
+  name: string
+  idCardNo: string | null
+  departmentName: string | null
+  hireDate: string | null
+  status: number
+  isActive: boolean
+}>) => client.put<unknown>(`/hr/employees/${id}`, body)
+
+export const getHrSocialRatesApi = () => client.get<HrSocialRate[]>('/hr/social-rates')
+export const upsertHrSocialRateApi = (body: HrSocialRate) => client.put<{ id: number }>('/hr/social-rates', body)
+
 export const getHrPayrollsApi = (params?: { page?: number; pageSize?: number; period?: string }) =>
   client.get<PaginatedData<HrPayroll>>('/hr/payrolls', { params })
 
@@ -67,8 +92,14 @@ export const getHrPayrollDetailApi = (id: number) =>
 export const updateHrPayrollLineApi = (id: number, lineId: number, gross: number, requestKey: string) =>
   client.patch<unknown>(`/hr/payrolls/${id}/lines/${lineId}`, { gross }, { headers: withRequestKeyHeaders(requestKey) })
 
+export const batchUpdateHrPayrollLinesApi = (id: number, lines: Array<{ lineId: number; gross: number }>) =>
+  client.put<unknown>(`/hr/payrolls/${id}/lines`, { lines })
+
 export const calculateHrPayrollApi = (id: number) =>
   client.post<unknown>(`/hr/payrolls/${id}/calculate`)
 
-export const payHrPayrollApi = (id: number, paidDate?: string) =>
-  client.post<unknown>(`/hr/payrolls/${id}/pay`, paidDate ? { paidDate } : {})
+export const accrueHrPayrollApi = (id: number) =>
+  client.post<{ id: number; accruedAt: string }>(`/hr/payrolls/${id}/accrue`)
+
+export const payHrPayrollApi = (id: number, body: { accountId: number; paidDate?: string }) =>
+  client.post<unknown>(`/hr/payrolls/${id}/pay`, body)

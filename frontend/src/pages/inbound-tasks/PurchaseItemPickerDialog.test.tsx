@@ -28,6 +28,7 @@ async function setup(initialSelection: Record<number, PickedPurchaseItem> = {}, 
   return { host, confirm, cancel, draw, click, fill }
 }
 test('跨搜索确认包含完整稳定采购明细身份；替换/零数量不重复，同商品不同来源不合并', async () => {
+  useAuthStore.getState().login('t', null, { id: 1, username: 'buyer', realName: '采购员', roleId: 3, roleName: '采购员', permissions: [PERMISSIONS.INBOUND_ORDER_VIEW, PERMISSIONS.PURCHASE_ORDER_VIEW] } as User)
   const ui = await setup()
   await ui.fill('input[data-purchase-item-id="1"]', '2'); await ui.fill('[aria-label="搜索采购单或商品"]', '2'); await ui.click('搜索')
   await ui.fill('input[data-purchase-item-id="2"]', '3'); expect(ui.host.textContent).toContain('已选 2 项'); await ui.click('确定')
@@ -35,6 +36,18 @@ test('跨搜索确认包含完整稳定采购明细身份；替换/零数量不�
   await ui.click('清空'); await ui.fill('input[data-purchase-item-id="1"]', '4'); await ui.fill('input[data-purchase-item-id="2"]', '0'); await ui.click('确定')
   expect(ui.confirm.mock.calls[1][0].map((entry: PickedPurchaseItem) => [entry.item.purchaseItemId, entry.qty])).toEqual([[1, 4]])
   expect(ui.host.textContent).toContain('¥3.4567')
+})
+test('无采购查看权限时选品弹窗隐藏采购单价列', async () => {
+  useAuthStore.getState().login('t', null, { id: 2, username: 'wh', realName: '仓管员', roleId: 2, roleName: '仓管员', permissions: [PERMISSIONS.INBOUND_ORDER_VIEW] } as User)
+  const ui = await setup()
+  expect(ui.host.textContent).not.toContain('¥3.4567')
+})
+test('一键填满未收按当前同仓全部填入剩余可建单量', async () => {
+  const ui = await setup()
+  await ui.click('一键填满未收')
+  expect(ui.host.textContent).toContain('已选 2 项')
+  await ui.click('确定')
+  expect(ui.confirm.mock.calls[0][0].map((entry: PickedPurchaseItem) => [entry.item.purchaseItemId, entry.qty])).toEqual([[1, 10], [2, 10]])
 })
 test('取消与重开恢复原表单；读取失败/在途刷新不能确认，重试恢复', async () => {
   const ui = await setup({ 1: { item: row(1), qty: 1 } })

@@ -42,6 +42,7 @@ test('带仓库范围查询排除草稿与已取消采购单，并按最近采�
           unit: '个',
           entry_qty: 100,
           entry_unit: '个',
+          conversion_rate: 1,
         },
       ]]
     },
@@ -61,6 +62,9 @@ test('带仓库范围查询排除草稿与已取消采购单，并按最近采�
     orderNo: 'PO20261128001',
     orderDate: '2026-11-28',
     unitPrice: 18.5,
+    baseUnitPrice: 18.5,
+    baseUnit: '个',
+    conversionRate: 1,
     quantity: 100,
     unit: '个',
   }])

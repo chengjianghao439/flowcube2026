@@ -71,6 +71,7 @@ async function act(id, action, { expectedTaskId, reason, requestKey } = {}, oper
     const data = { id: Number(id), status, multiLevel: true, approvalStatus: result.status, processedTaskId: Number(task.id), requestFingerprint: fingerprint }
     await completeOperationRequest(conn, state, { data, resourceType: 'credit_override', resourceId: id })
     await conn.commit()
+    try { require('../fulfillment/fulfillment.refresh').notifyFulfillment('sale', Number(order.id)) } catch {}
     return data
   } catch (error) { await conn.rollback(); throw error } finally { conn.release() }
 }

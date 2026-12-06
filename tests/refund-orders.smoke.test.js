@@ -89,12 +89,15 @@ async function scenarioRefundExecutes(ctx, log, token) {
   log.assert('创建退款单 300 成功', create.status === 200 && Number.isInteger(refundId), `status=${create.status} msg=${create.message}`)
 
   // 2. 超收被拒：退款 900 > 已收 800
-  const over = await http.post('/api/refunds', { token, json: { saleOrderId: orderId, amount: 900 } })
-  log.assert('退款超已收被拒（900>800）', over.status === 400, `status=${over.status} msg=${over.message}`)
+  const over = await http.post('/api/refunds', { token, json: { saleOrderId: orderId, amount: 900, accountId } })
+  log.assert('退款超已收被拒（900>800）', over.status === 400 && over.data?.code === 'REFUND_EXCEED_PAID', `status=${over.status} code=${over.data?.code} msg=${over.message}`)
 
-  // 3. 确认 → 执行
+  // 3. 内控：默认禁止制单人自行确认（403 SELF_APPROVAL_DENIED），授权自批后确认 → 执行
+  const selfSub = await http.post(`/api/refunds/${refundId}/submit`, { token })
+  log.assert('内控：默认禁止制单人自行确认退款单（403）', selfSub.status === 403 && selfSub.data?.code === 'SELF_APPROVAL_DENIED', `status=${selfSub.status} code=${selfSub.data?.code}`)
+  await pool.query("UPDATE sys_users SET allow_self_approve=1 WHERE username='smoke_admin'")
   const sub = await http.post(`/api/refunds/${refundId}/submit`, { token })
-  log.assert('确认退款 200', sub.status === 200, `status=${sub.status}`)
+  log.assert('开启自批授权后确认退款 200', sub.status === 200, `status=${sub.status}`)
   const detail = await http.get(`/api/refunds/${refundId}?trace=1`, { token })
   const expectations = { refundNo: create.data.data.refundNo, saleOrderNo: orderNo, saleOrderId: orderId, paymentRecordId,
     accountId, amountCents: 30000, effectiveDate: detail.data.data.trace.effectiveDate, totalCents: 100000, paidCents: 80000,
@@ -191,6 +194,7 @@ async function main() {
   const log = createLogger()
   const ctx = await prepareSmokeContext()
   try {
+    await ctx.pool.query("UPDATE sys_users SET allow_self_approve=0 WHERE username='smoke_admin'")
     const { token } = await login(ctx.http, 'smoke_admin', 'SmokeAdmin123!')
     if (!token) throw new Error('登录失败，无法执行退款单回归')
 
@@ -198,6 +202,7 @@ async function main() {
     await scenarioRefundThenReturnPasses(ctx, log, token)
     await scenarioRefundListScope(ctx, log)
   } finally {
+    await ctx.pool.query("UPDATE sys_users SET allow_self_approve=0 WHERE username='smoke_admin'").catch(() => {})
     await ctx.close()
   }
   const counts = log.summary()

@@ -1,13 +1,12 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
-import { useVisibleQuery } from '@/hooks/useVisibleQuery'
 import { AppDialog } from '@/components/shared/AppDialog'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { DatePicker } from '@/components/shared/DatePicker'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import { createPaymentApi, getDebitAccountOptionsApi } from '@/api/payments'
+import { createPaymentApi } from '@/api/payments'
 import { getOperationRequestStatusApi } from '@/api/operation-requests'
 import { isUncertainError, receiptDecision } from './useIdempotentSubmit'
 import { UncertainSubmitNotice } from './UncertainSubmitNotice'
@@ -17,6 +16,7 @@ import { toast } from '@/lib/toast'
 import { usePaymentViewInvalidation } from './usePaymentViewInvalidation'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
+import { SupplierFinder } from '@/components/finder/SupplierFinder'
 
 const FORM_ID = 'manual-payable-create-form'
 /** 与后端 payments.service.createManual 的 beginCreationOperationRequest action 一致（回执查询用） */
@@ -53,9 +53,18 @@ function defaultOrderNo() {
 // 建账款没有业务唯一约束兜底（手工账款 order_id 恒 NULL，UNIQUE(type, order_id) 对多个 NULL 不生效），
 // 防重复**完全**依赖请求键。传输层失败时服务器可能已经建好了，换键再录一次就会落两条同金额应付。
 
+export interface ManualPayableInitialValues {
+  orderNo?: string
+  partyId?: number | null
+  partyName?: string
+  totalAmount?: string
+  remark?: string
+}
+
 interface Props {
   open: boolean
   onClose: () => void
+  initialValues?: ManualPayableInitialValues | null
 }
 
 /**
@@ -69,49 +78,44 @@ interface Props {
  *   · **稳定请求键**——建账款是改钱路径且不受单号唯一约束（手工账款 order_id 恒 NULL），
  *     键在弹窗打开时生成一次、成功后换新，连点两次/断网重试不会落两条。
  */
-export function CreateManualPayableDialog({ open, onClose }: Props) {
+export function CreateManualPayableDialog({ open, onClose, initialValues }: Props) {
   const idPrefix = useId()
   const { can } = usePermission()
   const canCreate = can(PERMISSIONS.PAYMENT_CREATE)
+  const canPickSupplier = can(PERMISSIONS.SUPPLIER_VIEW)
   const invalidatePaymentViews = usePaymentViewInvalidation()
   const [orderNo, setOrderNo] = useState(defaultOrderNo)
+  const [partyId, setPartyId] = useState<number | null>(null)
   const [partyName, setPartyName] = useState('')
+  const [supplierFinderOpen, setSupplierFinderOpen] = useState(false)
   const [totalAmount, setTotalAmount] = useState('')
   const [settlementType, setSettlementType] = useState<number>(SETTLE_CASH)
   const [dueDate, setDueDate] = useState(() => defaultDueDate(SETTLE_CASH))
   // 到期日被手工改过之后，切换结算方式不再覆盖它（否则用户的输入被静默丢弃）
   const [dueTouched, setDueTouched] = useState(false)
-  const [debitAccountCode, setDebitAccountCode] = useState('')
   const [remark, setRemark] = useState('')
   const [requestKey, setRequestKey] = useState(() => createRequestKey('payable'))
   const [error, setError] = useState('')
-  // 上次提交结果未确认（传输层失败）。state 管渲染，ref 供 reset 判定——
-  // reset 在 open 变化的 effect 里调用，读 state 会引入依赖，这里只需要当前值。
+  const initialValuesRef = useRef(initialValues)
+  initialValuesRef.current = initialValues
   const [uncertain, setUncertain] = useState(false)
   const uncertainRef = useRef(false)
   const markUncertain = (v: boolean) => { uncertainRef.current = v; setUncertain(v) }
 
-  // 借方科目下拉：只在弹窗打开时拉取；科目停用/汇总都由后端拒绝，这里只提供合法候选
-  const { data: options, isPending: optionsPending, isError: optionsError, refetch: refetchOptions } = useVisibleQuery({
-    queryKey: ['debit-account-options'],
-    queryFn: () => getDebitAccountOptionsApi().then(r => r || []),
-    enabled: open,
-  })
-
   function reset() {
-    // 上次提交结果未确认时**不重置**：换新请求键等于把「可能已经建好的那一笔」当成新账再录一次，
-    // 而手工账款没有业务唯一约束兜底。表单与单号一并保留，用户可原样重试（同键被后端认作同一笔）。
     if (uncertainRef.current) return
-    setOrderNo(defaultOrderNo()); setPartyName(''); setTotalAmount('')
+    const init = initialValuesRef.current
+    setOrderNo(init?.orderNo || defaultOrderNo())
+    setPartyId(init?.partyId ?? null)
+    setPartyName(init?.partyName || '')
+    setSupplierFinderOpen(false)
+    setTotalAmount(init?.totalAmount || '')
     setSettlementType(SETTLE_CASH); setDueDate(defaultDueDate(SETTLE_CASH)); setDueTouched(false)
-    setDebitAccountCode(''); setRemark(''); setError('')
+    setRemark(init?.remark || ''); setError('')
     setRequestKey(createRequestKey('payable'))
   }
 
-  // 依赖刻意只认 open：每次打开都是一张干净表单，但填写途中（如 open 未变的重渲染）不重置
   useEffect(() => { if (open) reset() }, [open])
-
-  const selectedAccount = (options || []).find(a => a.code === debitAccountCode)
 
   const mut = useMutation({
     mutationFn: () => {
@@ -119,19 +123,18 @@ export function CreateManualPayableDialog({ open, onClose }: Props) {
       return createPaymentApi({
         type: 1,
         orderNo: orderNo.trim(),
+        ...(partyId ? { partyId } : {}),
         partyName: partyName.trim(),
         totalAmount: Number(totalAmount),
         settlementType: settlementType === SETTLE_MONTHLY ? SETTLE_MONTHLY : SETTLE_CASH,
         dueDate: dueDate || undefined,
-        debitAccountCode,
         remark: remark || undefined,
       }, requestKey)
     },
     onSuccess: () => {
       markUncertain(false)
-      // 列表由失效缓存自动刷新（现结进「现结供应商账款」页、月结进「月结供应商对账」页）
       invalidatePaymentViews()
-      toast.success(`应付账款 ${orderNo.trim()} 已创建，会计生成凭证后即计入账上`)
+      toast.success(`应付账款 ${orderNo.trim()} 已创建`)
       onClose()
     },
     // 校验错误（科目非法、单号为空等）留在弹窗里显示，而不是一闪而过的 toast——
@@ -194,15 +197,12 @@ export function CreateManualPayableDialog({ open, onClose }: Props) {
     if (!orderNo.trim()) { setError('请填写单号'); return }
     if (!partyName.trim()) { setError('请填写供应商名称'); return }
     if (!(Number(totalAmount) > 0)) { setError('金额必须大于 0'); return }
-    if (!debitAccountCode) { setError('请选择借方科目：缺了它这笔应付无法入账'); return }
     mut.mutate()
   }
 
   return (
-    <AppDialog formDialog descriptionInHeader description={<>{<>
-          没有采购单/运费单可挂的应付（零星费用、押金、线下结算的采购）在这里录入。
-          创建后不会自动记账：需在「凭证」页点「生成本期凭证」入账。
-        </>}</>}
+    <>
+    <AppDialog formDialog descriptionInHeader description="没有采购单/运费单可挂的应付（零星费用、押金、线下结算的采购）在这里录入。"
       open={open}
       onOpenChange={v => { if (!v) onClose() }}
       dialogId="manual-payable-create"
@@ -239,7 +239,22 @@ export function CreateManualPayableDialog({ open, onClose }: Props) {
           </div>
           <div className="space-y-1">
             <Label htmlFor={`${idPrefix}-party`}>供应商 *</Label>
-            <Input id={`${idPrefix}-party`} value={partyName} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setPartyName(e.target.value)} placeholder="输入供应商名称" />
+            <div className="flex items-center gap-2">
+              <Input
+                id={`${idPrefix}-party`}
+                value={partyName}
+                onChange={(e: React.ChangeEvent<HTMLInputElement>) => { setPartyName(e.target.value); setPartyId(null) }}
+                placeholder="输入供应商名称"
+              />
+              {canPickSupplier && (
+                <Button type="button" size="sm" variant="outline" onClick={() => setSupplierFinderOpen(true)}>
+                  选择供应商
+                </Button>
+              )}
+            </div>
+            {partyId ? (
+              <p className="text-xs text-muted-foreground">已关联供应商档案（ID #{partyId}），可进入往来明细账与月结对账</p>
+            ) : null}
           </div>
           <div className="space-y-1">
             <Label htmlFor={`${idPrefix}-amount`}>金额 *</Label>
@@ -267,31 +282,6 @@ export function CreateManualPayableDialog({ open, onClose }: Props) {
             <Label htmlFor={`${idPrefix}-due-date`}>到期日</Label>
             <DatePicker id={`${idPrefix}-due-date`} value={dueDate} onChange={v => { setDueDate(v); setDueTouched(true) }} />
           </div>
-          <div className="space-y-1">
-            <Label htmlFor={`${idPrefix}-debit-account`}>借方科目 *</Label>
-            <Select value={debitAccountCode} onValueChange={setDebitAccountCode} disabled={optionsError}>
-              <SelectTrigger id={`${idPrefix}-debit-account`} className="h-9 w-full">
-                <SelectValue placeholder={optionsPending ? '正在加载借方科目…' : '选择这笔应付计入的费用/资产科目'} />
-              </SelectTrigger>
-              <SelectContent>
-                {(options || []).map(a => (
-                  <SelectItem key={a.code} value={a.code}>{a.code} {a.name}</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-            {optionsError && (
-              <div className="flex flex-wrap items-center gap-2">
-                <p role="alert" className="text-xs text-destructive-ink">借方科目读取失败，请重试。</p>
-                <Button type="button" size="sm" variant="outline" onClick={() => void refetchOptions()}>重读科目</Button>
-              </div>
-            )}
-            {/* 下拉里只显示 code+name，选中后把这笔将生成的分录写清楚，财务能一眼核对 */}
-            {selectedAccount && (
-              <p className="text-xs text-muted-foreground">
-                将生成分录：借 {selectedAccount.code} {selectedAccount.name} / 贷 2202 应付账款
-              </p>
-            )}
-          </div>
           <div className="space-y-1 sm:col-span-2">
             <Label htmlFor={`${idPrefix}-remark`}>备注</Label>
             <Input id={`${idPrefix}-remark`} value={remark} onChange={(e: React.ChangeEvent<HTMLInputElement>) => setRemark(e.target.value)} placeholder="选填：为什么没有单据、对应哪笔业务" />
@@ -300,5 +290,13 @@ export function CreateManualPayableDialog({ open, onClose }: Props) {
         {error && !uncertain && <p role="alert" className="mt-4 text-sm text-destructive-ink">{error}</p>}
       </form>
     </AppDialog>
+    {supplierFinderOpen && (
+      <SupplierFinder
+        open={supplierFinderOpen}
+        onClose={() => setSupplierFinderOpen(false)}
+        onConfirm={s => { setPartyId(s.id); setPartyName(s.name); setSupplierFinderOpen(false) }}
+      />
+    )}
+    </>
   )
 }

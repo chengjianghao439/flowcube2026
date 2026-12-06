@@ -121,10 +121,12 @@ export default function CommercialEditor({
   interaction.current = { locked, warehouseId: h.warehouseId }
   const renderGeneration = activity.current.generation
   const mayInteract = () => activeRef.current && sourceCurrent() && !interaction.current.locked
-  function importSource(include: boolean) {
+  function importSource(include: boolean, skipInvalidItems = false) {
     const data = reorder?.source.data
-    if (locked || imported || rows.length || !data?.customer || data.customerError || data.items.some(i => i.error)) return
-    const fresh = commercialReorderDrafts(data, include)
+    if (locked || imported || rows.length || !data?.customer || data.customerError) return
+    if (!skipInvalidItems && data.items.some(i => i.error)) return
+    const fresh = commercialReorderDrafts(data, include, skipInvalidItems)
+    if (!fresh.length) { toast.warning('无可载入的有效商品'); return }
     if (h.initializeIdentities(data.customer, [])) { setRows(fresh); setImported(true) }
     else toast.warning('当前新单已有输入，未覆盖；请保留输入后重新打开独立来源草稿')
   }

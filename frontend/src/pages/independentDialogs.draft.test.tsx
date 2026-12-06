@@ -6,18 +6,16 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import CustomerFormDialog from './customers/components/CustomerFormDialog'
 import UserFormDialog from './users/components/UserFormDialog'
-import InvoicesPage from './accounting/invoices'
 import ApprovalFlowsPage from './approvals/flows'
 import PdaDevicesPage from './settings/pda-devices'
 import FinanceTransactionsPage from './finance/transactions'
 import { SectionVisibilityContext } from '@/components/layout/SectionVisibilityContext'
-const f = vi.hoisted(() => ({ customer: vi.fn(), user: vi.fn(), invoice: vi.fn(), flow: vi.fn(), selector: null as null | ((next: { settlementType: 1 | 2; paymentTermsDays: number }) => void) }))
+const f = vi.hoisted(() => ({ customer: vi.fn(), user: vi.fn(), flow: vi.fn(), selector: null as null | ((next: { settlementType: 1 | 2; paymentTermsDays: number }) => void) }))
 vi.mock('@/components/shared/SettlementTypeField', () => ({ SettlementTypeField: ({ onChange, paymentTermsDays }: { onChange: typeof f.selector; paymentTermsDays: number }) => { f.selector = onChange; return <output data-testid="terms">{paymentTermsDays}</output> } }))
 vi.mock('@/hooks/useCustomers', () => ({ useCreateCustomer: () => ({ mutateAsync: f.customer, isPending: false }), useUpdateCustomer: () => ({ mutateAsync: f.customer, isPending: false }) }))
 vi.mock('@/hooks/useUsers', () => ({ useCreateUser: () => ({ mutate: f.user, isPending: false }), useUpdateUser: () => ({ mutate: f.user, isPending: false }), useAssignableRoles: () => ({ data: [{ id: 2, code: 'staff', name: '员工' }], isLoading: false, isError: false }), useUsers: () => ({ data: { list: [{ id: 1, realName: '验收用户' }] } }) }))
 vi.mock('@/hooks/useDepartments', () => ({ useDepartmentOptions: () => ({ data: [], isError: false }), useDepartments: () => ({ data: [] }) }))
 vi.mock('@/hooks/usePermission', () => ({ usePermission: () => ({ roleId: 1, can: () => true }) }))
-vi.mock('@/hooks/useInvoices', () => ({ useInvoices: () => ({ data: { list: [], pagination: { total: 0 } } }), useCreateInvoice: () => ({ mutate: f.invoice, isPending: false }), useUpdateInvoice: () => ({ mutate: f.invoice, isPending: false }), useChangeInvoiceStatus: () => ({ mutate: vi.fn() }), useDeleteInvoice: () => ({ mutate: vi.fn() }) }))
 vi.mock('@/hooks/useApprovals', () => ({ useApprovalFlows: () => ({ data: [] }), useCreateApprovalFlow: () => ({ mutate: f.flow, isPending: false }), useUpdateApprovalFlow: () => ({ mutate: f.flow, isPending: false }), useDeleteApprovalFlow: () => ({ mutate: vi.fn() }) }))
 vi.mock('@/api/settings', () => ({ getRolesApi: async () => [{ id: 2, code: 'staff', name: '员工' }] }))
 vi.mock('@/api/pda-devices', async original => ({ ...await original<typeof import('@/api/pda-devices')>(), listPdaDevicesApi: async () => ({ list: [{ id: 1, deviceName: '验收设备', deviceCode: 'TEST', warehouseId: 1, status: 'active' }], pagination: { total: 1 } }) }))
@@ -27,7 +25,7 @@ vi.mock('@/lib/toast', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 const customer = { id: 7, code: 'TEST7', name: '验收客户', isActive: true, createdAt: '', settlementType: 2 as const, settlementTypeName: '月结', paymentTermsDays: 30, creditLimit: null }
 const user = { id: 7, username: 'test7', realName: '验收用户', roleId: 2, roleName: '员工', isActive: true, createdAt: '', departmentId: null, departmentName: null, allowSelfApprove: false }
 let host: HTMLDivElement, root: ReturnType<typeof createRoot>, cache: QueryClient
-beforeEach(() => { Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true }); f.customer.mockReset().mockResolvedValue({}); f.user.mockReset(); f.invoice.mockReset(); f.flow.mockReset(); host = document.createElement('div'); document.body.append(host); root = createRoot(host); cache = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } }) })
+beforeEach(() => { Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true }); f.customer.mockReset().mockResolvedValue({}); f.user.mockReset(); f.flow.mockReset(); host = document.createElement('div'); document.body.append(host); root = createRoot(host); cache = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } }) })
 afterEach(async () => { await act(async () => root.unmount()); cache.clear(); host.remove() })
 async function mount(node: React.ReactNode, active = true) { await act(async () => root.render(<QueryClientProvider client={cache}><MemoryRouter><SectionVisibilityContext.Provider value={active}>{node}</SectionVisibilityContext.Provider></MemoryRouter></QueryClientProvider>)); await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) }) }
 const button = (text: string) => [...document.querySelectorAll('button')].find(b => b.textContent?.trim() === text)!
@@ -51,13 +49,12 @@ test('用户提交中锁住 selector；隐藏后迟到成功/失败不能关闭�
 })
 const labelCases = [
  { name: '资金流水查询', Component: FinanceTransactionsPage, action: '查询', labels: ['资金账户', '关键字', '业务类型', '收支方向', '发生日期（起）', '发生日期（止）'] },
- { name: '录入发票', Component: InvoicesPage, action: '录入进项发票', labels: ['发票代码', '发票号码 *', '供应商 *', '对方纳税人识别号', '价税合计 *', '税率', '开票日期 *', '关联单号（选填）', '备注'] },
  { name: '审批流新增', Component: ApprovalFlowsPage, action: '新增审批流', labels: ['业务类型', '流程名称', '适用金额下限（含）', '适用金额上限（含，留空=不限）', '第 1 级审批人类型', '第 1 级角色'] },
  { name: '设备登记', Component: PdaDevicesPage, action: '登记新设备', labels: ['设备名称', '所属仓库'] },
  { name: '设备编辑', Component: PdaDevicesPage, action: '编辑', labels: ['设备名称', '所属仓库'] },
 ]
 test.each(labelCases)('$name 字段标签关联实际控件', async sample => { await mount(<sample.Component />); await click(sample.action); for (const text of sample.labels) { const label = [...document.querySelectorAll('label')].find(label => label.textContent?.trim() === text); expect(label, text).toBeTruthy(); expect(label!.htmlFor, text).not.toBe(''); expect(document.getElementById(label!.htmlFor)?.matches('input,select,button,textarea'), text).toBe(true) } })
-test.each([{ name: '发票', Component: InvoicesPage, action: '录入进项发票' }, { name: '审批流', Component: ApprovalFlowsPage, action: '新增审批流' }])('$name 输入后 Escape 保留草稿，放弃才关闭', async sample => { await mount(<sample.Component />); await click(sample.action); const field = document.querySelector('[role="dialog"] input') as HTMLInputElement; await type(field, '未保存草稿'); await escape(); expect(button('继续编辑')).toBeTruthy(); await click('继续编辑'); expect(field.value).toBe('未保存草稿'); await click('取消'); await click('放弃修改'); expect(document.querySelector('[role="dialog"]')).toBeNull() })
+test.each([{ name: '审批流', Component: ApprovalFlowsPage, action: '新增审批流' }])('$name 输入后 Escape 保留草稿，放弃才关闭', async sample => { await mount(<sample.Component />); await click(sample.action); const field = document.querySelector('[role="dialog"] input') as HTMLInputElement; await type(field, '未保存草稿'); await escape(); expect(button('继续编辑')).toBeTruthy(); await click('继续编辑'); expect(field.value).toBe('未保存草稿'); await click('取消'); await click('放弃修改'); expect(document.querySelector('[role="dialog"]')).toBeNull() })
 
 test('客户程序 selector 回填也触发未保存保护', async () => {
   const close = vi.fn(); await mount(<CustomerFormDialog open onClose={close} customer={customer} />)
@@ -70,13 +67,4 @@ test('提交之前捕获的 selector 回填不能修改提交中的客户草稿'
   const fill = f.selector!; await click('保存修改'); await act(async () => fill({ settlementType: 2, paymentTermsDays: 90 }))
   expect(document.querySelector('[data-testid="terms"]')?.textContent).toBe('30')
   expect(f.customer).toHaveBeenCalledOnce()
-})
-
-test('发票日期手输尚未 blur 的文本也不能被 Escape 静默丢弃', async () => {
-  await mount(<InvoicesPage />); await click('录入进项发票')
-  const date = document.querySelector<HTMLInputElement>('input[id$="-invoiceDate"]')!
-  // 不打开日历：只断言输入事件尚未 blur 时外层关闭保护，日历焦点/Escape 由共享专项覆盖。
-  await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(date, '2031-01-02'); date.dispatchEvent(new Event('input', { bubbles: true })) }); await escape()
-  expect(button('继续编辑')).toBeTruthy()
-  expect(date.value).toBe('2031-01-02')
 })

@@ -19,7 +19,7 @@ router.get('/my', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_
 
 router.get('/my-sku-summary', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ctrl.myTaskSkuSummary)
 
-router.get('/stats', requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ctrl.stats)
+router.get('/stats', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ctrl.stats)
 
 // GET /api/warehouse-tasks/sorting-bin-pending — 主管查看可补分配的本仓任务
 const handoffId = z.string().regex(/^[1-9]\d*$/, '任务与仓库编号必须为正整数').transform(Number).pipe(z.number().int().positive().safe())

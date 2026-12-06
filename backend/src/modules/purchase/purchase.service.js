@@ -11,7 +11,7 @@ const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransi
 const { assertStatusAction } = require('../../constants/documentStatusRules')
 const { beginCreationOperationRequest, beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { recomputePurchasePayable } = require('../inbound-tasks/inbound-tasks.settle')
-const { foldEntryItems, roundQty } = require('../../utils/unitConversion')  // 多单位折算（文档03 · 方案A，共享util）
+const { foldEntryItems, roundQty, hasTooManyDecimals } = require('../../utils/unitConversion')  // 多单位折算（文档03 · 方案A，共享util）
 const { scopeFilter, assertInScope } = require('../../utils/warehouseScope')
 const { assertNotSelfApproval } = require('../../utils/selfApprove')
 const { normalizePagination } = require('../../utils/pagination')
@@ -45,6 +45,8 @@ function fmtOrder(row) {
     status: row.status,
     statusName: STATUS[row.status],
     expectedDate: row.expected_date,
+    taxIncluded: Number(row.tax_included || 0) === 1,
+    taxRate: Number(row.tax_rate || 0),
     totalAmount: Number(row.total_amount),
     ...receiptQuantityFields(row),
     // 与 closeRemaining() 的两条硬性前提保持完全一致（相关收货订单均已上架完成 + 已有实收数量），
@@ -61,15 +63,16 @@ function fmtOrder(row) {
     approvedByName: row.approved_by_name || null,
     approvedAt: row.approved_at || null,
     rejectReason: row.reject_reason || null,
+    sourcePlanId: row.source_plan_id != null ? Number(row.source_plan_id) : null,
     createdAt: row.created_at,
   }
 }
 
 /** 显式列清单（勿用 po.*，避免返回无关字段） */
 const PO_COLUMNS = `po.id, po.order_no, po.supplier_id, po.supplier_name, po.warehouse_id, po.warehouse_name,
-  po.status, po.expected_date, po.total_amount, po.remark, po.operator_id, po.operator_name,
+  po.status, po.expected_date, po.tax_included, po.tax_rate, po.total_amount, po.remark, po.operator_id, po.operator_name,
   po.created_at, po.updated_at, po.deleted_at, po.need_approval, po.approved_by, po.approved_by_name,
-  po.approved_at, po.reject_reason, po.closed_reason`
+  po.approved_at, po.reject_reason, po.closed_reason, po.source_plan_id`
 
 const genOrderNo = conn => generateDailyCode(conn, 'PO', 'purchase_orders', 'order_no')
 
@@ -142,8 +145,9 @@ async function findAll({ page=1, pageSize=20, keyword='', status=null, productId
   const pageIds = pageRows.map(r => Number(r.id)).filter(Boolean)
   const orderedMap = new Map()
   const inboundMap = new Map()
+  const waitingSaleMap = new Map()
   if (pageIds.length) {
-    const [[orderedRows], [inboundRows]] = await Promise.all([
+    const [[orderedRows], [inboundRows], [waitingRows]] = await Promise.all([
       pool.query(
         'SELECT order_id, COALESCE(SUM(quantity), 0) AS total_ordered_qty FROM purchase_order_items WHERE order_id IN (?) GROUP BY order_id',
         [pageIds],
@@ -162,14 +166,24 @@ async function findAll({ page=1, pageSize=20, keyword='', status=null, productId
          GROUP BY iti.purchase_order_id`,
         [pageIds],
       ),
+      pool.query(
+        `SELECT b.purchase_order_id AS order_id, COUNT(DISTINCT b.sale_order_id) AS waiting_sale_count, COALESCE(SUM(b.qty), 0) AS waiting_sale_qty
+           FROM sale_order_expected_bindings b
+           JOIN sale_orders so ON so.id = b.sale_order_id AND so.deleted_at IS NULL AND so.status NOT IN (4, 5)
+          WHERE b.purchase_order_id IN (?) AND b.released_at IS NULL AND b.qty > 0
+          GROUP BY b.purchase_order_id`,
+        [pageIds],
+      ),
     ])
     for (const r of orderedRows) orderedMap.set(Number(r.order_id), r.total_ordered_qty)
     for (const r of inboundRows) inboundMap.set(Number(r.order_id), r)
+    for (const r of waitingRows) waitingSaleMap.set(Number(r.order_id), { count: Number(r.waiting_sale_count || 0), qty: Number(r.waiting_sale_qty || 0) })
   }
 
   const rows = pageRows.map(r => {
     const oid = Number(r.id)
     const inb = inboundMap.get(oid)
+    const wait = waitingSaleMap.get(oid)
     return {
       ...r,
       total_ordered_qty: orderedMap.get(oid) ?? 0,
@@ -178,14 +192,19 @@ async function findAll({ page=1, pageSize=20, keyword='', status=null, productId
       total_received_qty: inb?.total_received_qty ?? 0,
       pending_inbound_count: inb?.pending_inbound_count ?? 0,
       putaway_received_qty: inb?.putaway_received_qty ?? 0,
+      waiting_sale_count: wait?.count ?? 0,
+      waiting_sale_qty: wait?.qty ?? 0,
     }
   })
-  return { list: rows.map(fmtOrder), pagination: { page, pageSize: ps, total } }
+  return {
+    list: rows.map(r => ({ ...fmtOrder(r), waitingSaleCount: Number(r.waiting_sale_count || 0), waitingSaleQty: Number(r.waiting_sale_qty || 0) })),
+    pagination: { page, pageSize: ps, total },
+  }
 }
 
 // scopeWarehouseIds 默认 null（不限仓）——内部调用方（如 createFromPoId）不传即保持原行为；
 // 只有来自 HTTP 的 controller 会把 req.user.warehouseIds 传进来，用于挡住「知道 id 就直查详情」
-async function findById(id, scopeWarehouseIds = null) {
+async function findById(id, scopeWarehouseIds = null, { canSale = false } = {}) {
   const [rows] = await pool.query(
     'SELECT * FROM purchase_orders WHERE id=? AND deleted_at IS NULL',
     [id],
@@ -194,18 +213,78 @@ async function findById(id, scopeWarehouseIds = null) {
   assertInScope(scopeWarehouseIds, rows[0].warehouse_id, '采购单')
   const order = fmtOrder(rows[0])
   const [items] = await pool.query('SELECT * FROM purchase_order_items WHERE order_id=?',[id])
-  order.items = items.map(r=>({ id:r.id, productId:r.product_id, productCode:r.product_code, productName:r.product_name, unit:r.unit, articleNumber:r.article_number, spec:r.spec, color:r.color, quantity:Number(r.quantity), unitPrice:Number(r.unit_price), amount:Number(r.amount), entryUnit:r.entry_unit||r.unit, entryQty:r.entry_qty!=null?Number(r.entry_qty):Number(r.quantity), conversionRate:Number(r.conversion_rate), remark:r.remark }))
+  const [lineProgressRows] = await pool.query(
+    `SELECT iti.purchase_item_id,
+            COALESCE(SUM(${EFFECTIVE_ASSIGNED_QTY_SQL}), 0) AS assigned_qty,
+            COALESCE(SUM(iti.received_qty), 0) AS received_qty,
+            COALESCE(SUM(iti.putaway_qty), 0) AS putaway_qty
+       FROM inbound_task_items iti JOIN inbound_tasks it ON it.id = iti.task_id
+      WHERE iti.purchase_order_id = ? AND it.deleted_at IS NULL AND it.status <> 5
+      GROUP BY iti.purchase_item_id`,
+    [id],
+  )
+  const progressByItem = new Map(lineProgressRows.map(r => [Number(r.purchase_item_id), r]))
+  order.items = items.map(r => {
+    const p = progressByItem.get(Number(r.id))
+    const ordered = Number(r.quantity)
+    const received = Number(p?.received_qty || 0)
+    const assigned = Number(p?.assigned_qty || 0)
+    const putaway = Number(p?.putaway_qty || 0)
+    return {
+      id: r.id, productId: r.product_id, productCode: r.product_code, productName: r.product_name,
+      unit: r.unit, articleNumber: r.article_number, spec: r.spec, color: r.color,
+      quantity: ordered, unitPrice: Number(r.unit_price), amount: Number(r.amount),
+      entryUnit: r.entry_unit || r.unit, entryQty: r.entry_qty != null ? Number(r.entry_qty) : ordered,
+      conversionRate: Number(r.conversion_rate), remark: r.remark,
+      assignedQty: assigned, receivedQty: received, putawayQty: putaway,
+      remainingUnreceivedQty: Math.max(0, roundQty(ordered - received)),
+    }
+  })
 
   const [[qty]] = await pool.query(
     `SELECT COALESCE(SUM(${EFFECTIVE_ASSIGNED_QTY_SQL}),0) AS total_assigned_qty,
             COALESCE(SUM(iti.received_qty),0) AS total_received_qty,
-            COALESCE(SUM(iti.putaway_qty),0) AS total_putaway_qty
+            COALESCE(SUM(iti.putaway_qty),0) AS total_putaway_qty,
+            COUNT(DISTINCT CASE WHEN it.audit_status <> 1 THEN it.id END) AS pending_inbound_count,
+            COALESCE(SUM(CASE WHEN it.audit_status = 1 THEN iti.putaway_qty ELSE 0 END), 0) AS putaway_received_qty
      FROM inbound_task_items iti JOIN inbound_tasks it ON it.id = iti.task_id
      WHERE iti.purchase_order_id = ? AND it.deleted_at IS NULL AND it.status<>5`,
     [id],
   )
   Object.assign(order, receiptQuantityFields({ ...rows[0], ...qty,
     total_ordered_qty: roundQty(items.reduce((sum, item) => sum + Number(item.quantity), 0)) }))
+  order.canCloseRemaining = Number(qty?.pending_inbound_count || 0) === 0 && Number(qty?.putaway_received_qty || 0) > 0
+
+  const [[payableRow]] = await pool.query(
+    `SELECT id, total_amount, paid_amount, balance, status, confirm_status, settlement_type, due_date
+       FROM payment_records WHERE type = 1 AND order_id = ? LIMIT 1`,
+    [id],
+  )
+  order.payableSummary = payableRow ? {
+    id: Number(payableRow.id),
+    totalAmount: Number(payableRow.total_amount),
+    paidAmount: Number(payableRow.paid_amount),
+    balance: Number(payableRow.balance),
+    status: Number(payableRow.status),
+    confirmStatus: Number(payableRow.confirm_status || 0),
+    settlementType: Number(payableRow.settlement_type || 2),
+    dueDate: payableRow.due_date || null,
+  } : null
+
+  const [returnRows] = await pool.query(
+    `SELECT id, return_no, status, total_amount, created_at
+       FROM purchase_returns
+      WHERE purchase_order_id = ? AND deleted_at IS NULL
+      ORDER BY id DESC`,
+    [id],
+  )
+  order.purchaseReturns = returnRows.map(r => ({
+    id: Number(r.id),
+    returnNo: r.return_no,
+    status: Number(r.status),
+    totalAmount: Number(r.total_amount),
+    createdAt: r.created_at,
+  }))
 
   // 混合采购单收货单的 inbound_tasks.purchase_order_id 头字段为空，须按明细行关联查找
   const [taskRows] = await pool.query(
@@ -225,12 +304,38 @@ async function findById(id, scopeWarehouseIds = null) {
     return { id: task.id, taskNo: task.taskNo, status: task.status, receiptStatus: withClosure.receiptStatus }
   })
 
+  // 关联触发采购的销售单溯源（procurement_demand_links）：需具备 SALE_ORDER_VIEW 权限并按完整销售单仓库范围过滤
+  if (canSale) {
+    const { saleDocumentScopeFilter } = require('../../utils/saleDocumentScope')
+    const soScope = saleDocumentScopeFilter(scopeWarehouseIds, 'so.id')
+    const [demandSaleRows] = await pool.query(
+      `SELECT l.sale_order_id, so.order_no, so.customer_name, so.status,
+              SUM(l.demand_qty) AS demand_qty, MAX(l.plan_id) AS plan_id
+         FROM procurement_demand_links l
+         JOIN sale_orders so ON so.id = l.sale_order_id AND so.deleted_at IS NULL
+        WHERE l.purchase_order_id = ?${soScope.sql}
+        GROUP BY l.sale_order_id, so.order_no, so.customer_name, so.status
+        ORDER BY l.sale_order_id DESC`,
+      [id, ...soScope.params],
+    )
+    order.demandSales = demandSaleRows.map(r => ({
+      saleOrderId: Number(r.sale_order_id),
+      orderNo: r.order_no,
+      customerName: r.customer_name,
+      status: Number(r.status),
+      demandQty: Number(r.demand_qty || 0),
+      planId: r.plan_id != null ? Number(r.plan_id) : null,
+    }))
+  } else {
+    order.demandSales = []
+  }
+
   return order
 }
 
 // 事务内建单核心：供应商校验 + 建采购单草稿(status=1) + 明细。承接调用方 conn，不自管事务、不做幂等
 // （幂等由外层 create 的 operationRequest 负责）。供采购计划转采购(procurement.service.convert)在同一事务复用。
-async function createWithinTransaction(conn, { supplierId, supplierName, warehouseId, warehouseName, expectedDate, remark, items, operator, scopeWarehouseIds = null }) {
+async function createWithinTransaction(conn, { supplierId, supplierName, warehouseId, warehouseName, expectedDate, taxIncluded = false, taxRate = 0, remark, sourcePlanId = null, demandLinks = null, items, operator, scopeWarehouseIds = null }) {
   assertInScope(scopeWarehouseIds, warehouseId, '采购单')
   const [[warehouseRow]] = await conn.query(
     'SELECT id,name,is_active FROM inventory_warehouses WHERE id=? AND deleted_at IS NULL FOR SHARE',
@@ -250,9 +355,11 @@ async function createWithinTransaction(conn, { supplierId, supplierName, warehou
   const orderNo = await genOrderNo(conn)
   const folded=(await foldEntryItems(conn,items)).map(i=>({...i,amount:cash.cashNumber(cash.productCents(i.quantity,i.unitPrice))}))
   const total=cash.cashNumber(cash.sumCashCents(folded.map(i=>i.amount)))
+  const taxIncludedFlag = taxIncluded ? 1 : 0
+  const normalizedTaxRate = taxIncludedFlag ? Math.max(0, Math.min(1, Number(taxRate) || 0)) : 0
   const [r] = await conn.query(
-    `INSERT INTO purchase_orders (order_no,supplier_id,supplier_name,warehouse_id,warehouse_name,expected_date,total_amount,remark,operator_id,operator_name) VALUES (?,?,?,?,?,?,?,?,?,?)`,
-    [orderNo,supplierId,resolvedSupplierName,warehouseId,resolvedWarehouseName,expectedDate||null,total,remark||null,operator.userId,operator.realName]
+    `INSERT INTO purchase_orders (order_no,supplier_id,supplier_name,warehouse_id,warehouse_name,expected_date,total_amount,tax_included,tax_rate,remark,operator_id,operator_name,source_plan_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    [orderNo,supplierId,resolvedSupplierName,warehouseId,resolvedWarehouseName,expectedDate||null,total,taxIncludedFlag,normalizedTaxRate,remark||null,operator.userId,operator.realName,sourcePlanId||null]
   )
   const orderId = r.insertId
   if (folded.length) {
@@ -266,13 +373,54 @@ async function createWithinTransaction(conn, { supplierId, supplierName, warehou
       [itemRows],
     )
   }
+  if (Array.isArray(demandLinks) && demandLinks.length) {
+    for (const l of demandLinks) {
+      if (hasTooManyDecimals(l.demandQty)) {
+        throw new AppError('关联需求数量最多保留两位小数', 400, 'QTY_PRECISION_EXCEEDED')
+      }
+      const linkWh = Number(l.warehouseId || warehouseId)
+      if (linkWh !== Number(warehouseId)) {
+        throw new AppError('关联需求溯源仓库必须与采购单入库仓库一致', 400, 'DEMAND_LINK_WAREHOUSE_MISMATCH')
+      }
+      assertInScope(scopeWarehouseIds, linkWh, '采购单')
+    }
+    const saleIds = [...new Set(demandLinks.map(l => Number(l.saleOrderId)).filter(Boolean))]
+    if (saleIds.length) {
+      const { saleDocumentScopeFilter } = require('../../utils/saleDocumentScope')
+      const soScope = saleDocumentScopeFilter(scopeWarehouseIds, 'so.id')
+      const [validSaleRows] = await conn.query(
+        `SELECT so.id FROM sale_orders so WHERE so.id IN (?) AND so.deleted_at IS NULL${soScope.sql}`,
+        [saleIds, ...soScope.params],
+      )
+      const validSaleSet = new Set(validSaleRows.map(r => Number(r.id)))
+      for (const sid of saleIds) {
+        if (!validSaleSet.has(sid)) {
+          throw new AppError(`关联销售单(${sid})不存在或超出当前仓库权限范围`, 403, 'DEMAND_LINK_SALE_FORBIDDEN')
+        }
+      }
+    }
+    const linkRows = demandLinks.map(l => [
+      sourcePlanId || null,
+      null,
+      orderId,
+      Number(l.saleOrderId),
+      l.saleOrderItemId ? Number(l.saleOrderItemId) : null,
+      Number(l.productId),
+      Number(l.warehouseId || warehouseId),
+      roundQty(l.demandQty),
+    ])
+    await conn.query(
+      `INSERT INTO procurement_demand_links (plan_id, plan_item_id, purchase_order_id, sale_order_id, sale_order_item_id, product_id, warehouse_id, demand_qty) VALUES ?`,
+      [linkRows],
+    )
+  }
   const [cashRows]=await conn.query('SELECT id,product_id,unit,quantity,unit_price,amount FROM purchase_order_items WHERE order_id=? ORDER BY id',[orderId])
   const basis=purchaseCash.freezeBasis({id:orderId,supplier_id:supplierId,warehouse_id:warehouseId,total_amount:total},cashRows)
   await conn.query('UPDATE purchase_orders SET cash_basis=? WHERE id=?',[JSON.stringify(basis),orderId])
   return { id:orderId, orderNo }
 }
 
-async function create({ supplierId, supplierName, warehouseId, warehouseName, expectedDate, remark, items, operator, requestKey, scopeWarehouseIds = null }) {
+async function create({ supplierId, supplierName, warehouseId, warehouseName, expectedDate, taxIncluded = false, taxRate = 0, remark, demandLinks = null, items, operator, requestKey, scopeWarehouseIds = null }) {
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
@@ -282,7 +430,7 @@ async function create({ supplierId, supplierName, warehouseId, warehouseName, ex
       requestKey,
       action: 'purchase.create',
       userId: operator?.userId ?? null,
-      payload: { supplierId, supplierName, warehouseId, warehouseName, expectedDate, remark, items },
+      payload: { supplierId, supplierName, warehouseId, warehouseName, expectedDate, taxIncluded: Boolean(taxIncluded), taxRate: Number(taxRate) || 0, remark, demandLinks: Array.isArray(demandLinks) ? demandLinks : null, items },
     })
     if (requestState.replay) {
       const [[receipt]] = await conn.query('SELECT resource_type,resource_id FROM operation_requests WHERE id=? FOR SHARE', [requestState.id])
@@ -290,9 +438,13 @@ async function create({ supplierId, supplierName, warehouseId, warehouseName, ex
       await conn.rollback()
       return requestState.responseData
     }
-    const result = await createWithinTransaction(conn, { supplierId, supplierName, warehouseId, warehouseName, expectedDate, remark, items, operator, scopeWarehouseIds })
-    // 采购价格参考（P2-3）：建单后给出最近成交价偏差预警（纯提示不阻断）
-    const priceWarnings = await getPriceReferenceWarnings(items)
+    const result = await createWithinTransaction(conn, { supplierId, supplierName, warehouseId, warehouseName, expectedDate, taxIncluded, taxRate, remark, demandLinks, items, operator, scopeWarehouseIds })
+    // 采购价格参考（P2-3）：以折算后基本单位单价对比历史均价（避免多单位录入价错位预警）
+    const [savedItems] = await conn.query(
+      'SELECT product_id AS productId, product_name AS productName, unit_price AS unitPrice FROM purchase_order_items WHERE order_id = ?',
+      [result.id],
+    )
+    const priceWarnings = await getPriceReferenceWarnings(savedItems)
     if (priceWarnings.length) result.priceWarnings = priceWarnings
     await completeOperationRequest(conn, requestState, {
       data: result,
@@ -306,11 +458,11 @@ async function create({ supplierId, supplierName, warehouseId, warehouseName, ex
   finally { conn.release() }
 }
 
-async function update(id, { supplierId, supplierName, warehouseId, warehouseName, expectedDate, remark, items, scopeWarehouseIds = null }) {
+async function update(id, { supplierId, supplierName, warehouseId, warehouseName, expectedDate, taxIncluded, taxRate, remark, items, scopeWarehouseIds = null }) {
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    const row = await lockStatusRow(conn, { table: 'purchase_orders', id, columns: 'id, status, warehouse_id', entityName: '采购单' })
+    const row = await lockStatusRow(conn, { table: 'purchase_orders', id, columns: 'id, status, warehouse_id, tax_included, tax_rate', entityName: '采购单' })
     assertInScope(scopeWarehouseIds, row.warehouse_id, '采购单')
     // 改单同时限制目标仓：不能把单据「搬」到 scope 之外的仓库
     assertInScope(scopeWarehouseIds, warehouseId, '采购单')
@@ -336,9 +488,18 @@ async function update(id, { supplierId, supplierName, warehouseId, warehouseName
     if(financial||executed)throw new AppError('采购单已有执行财务事实，不能重冻原分预算，请核对原账',409,'PURCHASE_CASH_BASIS_REQUIRED')
     const folded=(await foldEntryItems(conn,items)).map(i=>({...i,amount:cash.cashNumber(cash.productCents(i.quantity,i.unitPrice))}))
     const total=cash.cashNumber(cash.sumCashCents(folded.map(i=>i.amount)))
+    const nextTaxIncluded = taxIncluded !== undefined ? (taxIncluded ? 1 : 0) : Number(row.tax_included ? 1 : 0)
+    const nextTaxRate = nextTaxIncluded
+      ? Math.max(0, Math.min(1, Number(taxRate !== undefined ? taxRate : row.tax_rate) || 0))
+      : 0
     await conn.query(
-      `UPDATE purchase_orders SET supplier_id=?, supplier_name=?, warehouse_id=?, warehouse_name=?, expected_date=?, total_amount=?, remark=? WHERE id=?`,
-      [supplierId,resolvedSupplierName,warehouseId,resolvedWarehouseName,expectedDate||null,total,remark||null,id]
+      `UPDATE purchase_orders
+          SET supplier_id=?, supplier_name=?, warehouse_id=?, warehouse_name=?, expected_date=?,
+              tax_included=?,
+              tax_rate=?,
+              total_amount=?, remark=?
+        WHERE id=?`,
+      [supplierId,resolvedSupplierName,warehouseId,resolvedWarehouseName,expectedDate||null,nextTaxIncluded,nextTaxRate,total,remark||null,id]
     )
     await conn.query('DELETE FROM purchase_order_items WHERE order_id=?', [id])
     if (folded.length) {
@@ -359,8 +520,8 @@ async function update(id, { supplierId, supplierName, warehouseId, warehouseName
   } catch(e){ await conn.rollback(); throw e }
   finally { conn.release() }
   const saved = await findById(id)
-  // 采购价格参考（P2-3）：改单后给出最近成交价偏差预警（纯提示不阻断）
-  const priceWarnings = await getPriceReferenceWarnings(items)
+  // 采购价格参考（P2-3）：以折算后基本单位单价对比历史均价
+  const priceWarnings = await getPriceReferenceWarnings(saved.items)
   if (priceWarnings.length) saved.priceWarnings = priceWarnings
   return saved
 }
@@ -449,6 +610,20 @@ async function confirm(id, operator, scopeWarehouseIds = null) {
     const orderRow = await lockStatusRow(conn, { table: 'purchase_orders', id, columns: 'id, status, warehouse_id, total_amount, operator_id', entityName: '采购单' })
     assertInScope(scopeWarehouseIds, orderRow.warehouse_id, '采购单')
     const rule = assertStatusAction('purchase', 'confirm', orderRow.status)
+    const [itemPrices] = await conn.query(
+      'SELECT product_name, unit_price FROM purchase_order_items WHERE order_id = ?',
+      [id],
+    )
+    if (!itemPrices.length) throw new AppError('采购单无明细，无法提交', 400)
+    const zeroItems = itemPrices.filter(i => !(Number(i.unit_price) > 0))
+    if (zeroItems.length) {
+      const names = zeroItems.slice(0, 3).map(i => i.product_name).join('、')
+      throw new AppError(
+        `存在单价为 0 的明细（${names}${zeroItems.length > 3 ? ` 等 ${zeroItems.length} 项` : ''}），请先补填采购单价后再提交，避免 0 元入账或绕过采购审批`,
+        400,
+        'PURCHASE_ZERO_PRICE_NOT_ALLOWED',
+      )
+    }
     // 审计 4.7：提交时按审批阈值计算是否需审批。超阈值单 → 状态 5 待审批
     // （审批通过后才回 2 可建收货）；未超阈值 → 原流程直接进 2。
     const threshold = await getApprovalThreshold()
@@ -688,6 +863,34 @@ async function cancel(id, operator, scopeWarehouseIds = null) {
       toStatus: cancelRule.to,
       entityName: '采购单',
     })
+
+    // 若草稿采购单由采购计划转入，取消后自动释放原计划明细（2→1 待处理），使采购员可重新转单
+    if (Number(orderRow.status) === 1) {
+      const [planItems] = await conn.query(
+        'SELECT id, plan_id FROM procurement_plan_items WHERE purchase_order_id = ? FOR UPDATE',
+        [id],
+      )
+      if (planItems.length) {
+        const planIds = [...new Set(planItems.map(i => Number(i.plan_id)))]
+        await conn.query(
+          'UPDATE procurement_plan_items SET status = 1, purchase_order_id = NULL WHERE purchase_order_id = ?',
+          [id],
+        )
+        for (const planId of planIds) {
+          const [[planRow]] = await conn.query('SELECT id, status FROM procurement_plans WHERE id = ? FOR UPDATE', [planId])
+          if (!planRow || Number(planRow.status) === 4) continue
+          const [[cnt]] = await conn.query(
+            'SELECT SUM(CASE WHEN status = 2 THEN 1 ELSE 0 END) AS converted_cnt FROM procurement_plan_items WHERE plan_id = ?',
+            [planId],
+          )
+          const nextPlanStatus = Number(cnt?.converted_cnt || 0) > 0 ? 2 : 1
+          if (nextPlanStatus !== Number(planRow.status)) {
+            await conn.query('UPDATE procurement_plans SET status = ? WHERE id = ?', [nextPlanStatus, planId])
+          }
+        }
+      }
+    }
+
     await commitFulfillment(conn, 'purchase', id)
   } catch (e) {
     await conn.rollback()
@@ -697,4 +900,46 @@ async function cancel(id, operator, scopeWarehouseIds = null) {
   }
 }
 
-module.exports = { findAll, findById, create, createWithinTransaction, update, confirm, withdrawConfirm, approve, reject, cancel, closeRemaining }
+/** 非财务事实变更：允许已提交(2)采购单更新预计到货日，统一同步交期承诺表与履约日志，闭合延期提醒并刷新下游销售预计交期。 */
+async function updateExpectedDate(id, expectedDate, operator, scopeWarehouseIds = null, { reason = '' } = {}) {
+  const { dateOnly } = require('../fulfillment/fulfillment.rules')
+  const { event: recordFulfillmentEvent } = require('../fulfillment/fulfillment.events')
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const row = await lockStatusRow(conn, { table: 'purchase_orders', id, columns: 'id, status, warehouse_id, expected_date', entityName: '采购单' })
+    assertInScope(scopeWarehouseIds, row.warehouse_id, '采购单')
+    if (Number(row.status) !== 2) {
+      throw new AppError('只有已提交状态的采购单支持直接调整预计到货日', 400)
+    }
+    const date = dateOnly(expectedDate)
+    const [[previous]] = await conn.query(
+      "SELECT promised_date, original_date, processing_days FROM order_delivery_commitments WHERE document_type='purchase' AND document_id=? AND item_id=0 FOR UPDATE",
+      [id],
+    )
+    const before = dateOnly(row.expected_date)
+    const original = dateOnly(previous?.original_date) || before || date
+    await conn.query(
+      `INSERT INTO order_delivery_commitments(document_type,document_id,item_id,promised_date,original_date,processing_days)
+       VALUES('purchase',?,0,?,?,?)
+       ON DUPLICATE KEY UPDATE promised_date=VALUES(promised_date),original_date=COALESCE(original_date,VALUES(original_date))`,
+      [id, date, original, previous?.processing_days ?? null],
+    )
+    await conn.query('UPDATE purchase_orders SET expected_date = ? WHERE id = ?', [date, id])
+    const reasonText = String(reason || '').trim()
+    await recordFulfillmentEvent(
+      conn, 'purchase', id, '更新采购预计到货日期',
+      `整单：${before || '未设置'} → ${date || '未设置'}${reasonText ? `；${reasonText}` : ''}`,
+      operator,
+    )
+    await commitFulfillment(conn, 'purchase', id)
+    return { id: Number(id), expectedDate: date }
+  } catch (e) {
+    await conn.rollback()
+    throw e
+  } finally {
+    conn.release()
+  }
+}
+
+module.exports = { findAll, findById, create, createWithinTransaction, update, confirm, withdrawConfirm, approve, reject, cancel, closeRemaining, updateExpectedDate }

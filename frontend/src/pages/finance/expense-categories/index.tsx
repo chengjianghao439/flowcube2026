@@ -70,7 +70,11 @@ export default function ExpenseCategoriesPage() {
         </>
       )}
       submitForm={(editing) => {
-        const payload = { name: form.name.trim(), sortOrder: Number(form.sortOrder) || 0, remark: form.remark || undefined }
+        const payload = {
+          name: form.name.trim(),
+          sortOrder: Number(form.sortOrder) || 0,
+          remark: form.remark || undefined,
+        }
         return editing
           ? updateExpenseCategoryApi(editing.id, { ...payload, isActive: form.isActive })
           : createExpenseCategoryApi(payload)

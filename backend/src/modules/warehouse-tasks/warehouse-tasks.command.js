@@ -279,6 +279,13 @@ async function cancelTask(id, options, saleCancellation) {
         'SALE_ORDER_CANCEL_REQUIRED',
       )
     }
+    if (!options?.purchaseReturnId && taskRow.task_type === 'purchase_return') {
+      throw new AppError(
+        '采购退货出库任务请从采购退货单执行取消，系统会统一释放退货实物预占',
+        409,
+        'PURCHASE_RETURN_CANCEL_REQUIRED',
+      )
+    }
     const releaseOrderReservation = saleCancellation?.releaseOrderReservation
 
     // 解锁/清理前先查询所有被锁容器及其库位——用于判断分流路径，也用于归还指引
@@ -334,6 +341,12 @@ async function cancelTask(id, options, saleCancellation) {
       // （package_items 与 inventory_containers 无关联），作废箱子不需要任何数量回滚。
       await conn.query(
         `UPDATE packages SET status = 3 WHERE warehouse_task_id = ? AND status = 1`,
+        [id],
+      )
+      // 同步作废该任务下尚未提交快递平台的物流运单，避免取消挂起期间 worker 仍自动取号
+      await conn.query(
+        `UPDATE logistics_waybills SET status = 5, error_message = '仓库任务取消挂起'
+         WHERE warehouse_task_id = ? AND status IN (1, 4) AND direct_request IS NULL`,
         [id],
       )
       const [sealedPackages] = await conn.query(
@@ -397,6 +410,12 @@ async function cancelTask(id, options, saleCancellation) {
         [id],
       )
     }
+    // 同步作废该任务下尚未提交快递平台的物流运单
+    await conn.query(
+      `UPDATE logistics_waybills SET status = 5, error_message = '仓库任务已取消'
+       WHERE warehouse_task_id = ? AND status IN (1, 4) AND direct_request IS NULL`,
+      [id],
+    )
 
     try {
       await recordEvent(conn, {

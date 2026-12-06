@@ -2,6 +2,7 @@
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import Page from './create'
 import { TabPathContext } from '@/components/layout/TabPathContext'
@@ -14,10 +15,10 @@ vi.mock('@/hooks/useInboundTasks', () => ({ useCreateInboundTask: () => ({ submi
 vi.mock('@/components/finder', () => ({ SupplierFinder: ({ open, onConfirm }: { open: boolean; onConfirm: (s: object) => void }) => open ? <button onClick={() => onConfirm({ id: 1, name: '供应商' })}>确定供应商</button> : null }))
 vi.mock('./PurchaseItemPickerDialog', () => ({ PurchaseItemPickerDialog: ({ open, onConfirm }: { open: boolean; onConfirm: (rows: object[]) => void }) => open ? <button onClick={() => onConfirm([{ item: { purchaseItemId: 41, purchaseOrderNo: 'PO41', productName: '商品', warehouseId: 2, warehouseName: '仓库', remainingQty: 10, unit: '个', unitPrice: 3.4567 } as InboundPurchaseCandidate, qty: 2 }])}>确定来源</button> : null }))
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
-let host: HTMLDivElement, root: ReturnType<typeof createRoot>
-beforeEach(() => { state.can = true; state.pending = null; state.context = 'original-account-server'; state.save.mockReset(); host = document.createElement('div'); document.body.append(host); root = createRoot(host); vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} unobserve() {} }) })
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); useDirtyGuardStore.setState({ dirtyTabs: {}, pendingConfirm: null }); vi.unstubAllGlobals() })
-const render = () => act(async () => root.render(<MemoryRouter initialEntries={['/inbound-tasks/new']}><TabPathContext.Provider value="/inbound-tasks/new"><Page /></TabPathContext.Provider></MemoryRouter>))
+let host: HTMLDivElement, root: ReturnType<typeof createRoot>, qc: QueryClient
+beforeEach(() => { state.can = true; state.pending = null; state.context = 'original-account-server'; state.save.mockReset(); host = document.createElement('div'); document.body.append(host); root = createRoot(host); qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } }); vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} unobserve() {} }) })
+afterEach(async () => { await act(async () => root.unmount()); host.remove(); qc.clear(); useDirtyGuardStore.setState({ dirtyTabs: {}, pendingConfirm: null }); vi.unstubAllGlobals() })
+const render = () => act(async () => root.render(<QueryClientProvider client={qc}><MemoryRouter initialEntries={['/inbound-tasks/new']}><TabPathContext.Provider value="/inbound-tasks/new"><Page /></TabPathContext.Provider></MemoryRouter></QueryClientProvider>))
 const input = (name: string) => { const label = [...host.querySelectorAll('label')].find(l => l.textContent === name)!; return document.getElementById(label.htmlFor) as HTMLInputElement }
 const fill = async (name: string, value: string) => act(async () => { const el = input(name); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value); el.dispatchEvent(new Event('input', { bubbles: true })) })
 const click = async (name: string) => act(async () => [...document.querySelectorAll('button')].find(b => b.textContent?.trim() === name)!.click())

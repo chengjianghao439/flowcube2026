@@ -81,9 +81,9 @@ function fixture(options = {}) {
         assert.ok(!state.party_ledger_events.some(e=>e.baseline_key===row.baseline_key));state.party_ledger_events.push(row);events.push('ledger:insert');return [{affectedRows:1}]
       }
       if(sql.startsWith('UPDATE supplier_refund_orders SET status=3')) {
-        if(fail.received)throw Error('received fixture failure');const [actor,type,fund,pending,id,from]=args;assert.equal(actor,9);assert.ok(state.finance_account_transactions.some(t=>t.id===fund&&t.biz_type===6&&t.biz_id===id));assert.ok(type>=1&&type<=5);assert.equal(pending,'凭证待生成')
+        if(fail.received)throw Error('received fixture failure');const [actor,type,fund,id,from]=args;assert.equal(actor,9);assert.ok(state.finance_account_transactions.some(t=>t.id===fund&&t.biz_type===6&&t.biz_id===id));assert.ok(type>=1&&type<=5)
         const row=state.supplier_refund_orders.find(r=>r.id===id&&r.status===from);if(!row)return [{affectedRows:0}]
-        Object.assign(row,{status:3,received_by:actor,received_account_type:type,fund_transaction_id:fund,received_at:'2026-10-05',voucher_generate_error:pending});events.push('head:received');return [{affectedRows:1}]
+        Object.assign(row,{status:3,received_by:actor,received_account_type:type,fund_transaction_id:fund,received_at:'2026-10-05',voucher_generate_error:null});events.push('head:received');return [{affectedRows:1}]
       }
       if(sql.startsWith('INSERT INTO supplier_refund_operations')){
         const [op,action,actor,key,hash,payload]=args;assert.ok(Number.isSafeInteger(actor)&&state.sys_users.some(user=>user.id===actor),'accurate actor FK parent')
@@ -124,6 +124,10 @@ function fixture(options = {}) {
         if(sql.startsWith('SELECT COALESCE(SUM(CASE WHEN direction')) {
           assert.match(sql,/WHERE account_id = \? FOR UPDATE$/);assert.equal(args[0],42);events.push('finance_account_transactions:X')
           return [[{delta:money.moneyText(state.finance_account_transactions.filter(r=>r.account_id===args[0]).reduce((n,r)=>n+(r.direction===1?1n:-1n)*money.moneyUnits(r.amount),0n))}]]
+        }
+        if(sql.startsWith('SELECT MAX(happened_at) AS max_date FROM finance_account_transactions')) {
+          const dates = state.finance_account_transactions.filter(r=>r.account_id===args[0]).map(r=>String(r.happened_at || '')).filter(Boolean).sort()
+          return [[{ max_date: dates.length ? dates[dates.length - 1] : null }]]
         }
         if(sql.startsWith('SELECT r.total_amount, r.paid_amount')) {
           assert.match(sql,/WHERE i.statement_id = \? ORDER BY r.id FOR SHARE$/)
@@ -178,20 +182,15 @@ function fixture(options = {}) {
   }
   const cache={}
   const pure={'../purchase/purchase.cash-money':require('../../backend/src/modules/purchase/purchase.cash-money'),'../accounting/voucher-sale-money':require('../../backend/src/modules/accounting/voucher-sale-money'),'../../utils/cashMoney':require('../../backend/src/utils/cashMoney'), '../../utils/backendTime':require('../../backend/src/utils/backendTime'),'../../utils/AppError':AppError,'../../utils/decimalMoney':money,'../../utils/sqlIdentifier':ids,'../../constants/permissions':{PERMISSIONS},'node:crypto':crypto,'../../config/db':{pool:{getConnection:async()=>{events.push('pool:get');return conn},query:(sql,args)=>{events.push('pool:query');return conn.query(sql,args)}}},'../../constants/documentStatusRules':require('../../backend/src/constants/documentStatusRules') }
-  const domain=['rules','actor','source','operations','service','pr-gate','context','receive','postcommit','backfill-rules']
+  const domain=['rules','actor','source','operations','service','pr-gate','context','receive']
   const externalFiles={
     '../finance/finance-accounts.service':'modules/finance/finance-accounts.service.js',
     '../payments/reconciliation-statements.service':'modules/payments/reconciliation-statements.service.js',
     '../payments/payment-events.service':'modules/payments/payment-events.service.js',
-    '../accounting/finance-period.guard':'modules/accounting/finance-period.guard.js',
-    './accounting.period-lock':'modules/accounting/accounting.period-lock.js',
   }
   Object.assign(pure,{
-    './supplier-refunds.backfill':{receiveRequest:async(_id,_body,_options,normal)=>normal(),lookupOwn:()=>{throw Error('unexpected backfill read in original RF boundary')}},
-    './supplier-refunds.accounting':{settleReceivedVoucher:async()=>({status:'pending'})},
     '../../utils/codeGenerator':{generateDailyCode:()=>{throw Error('unexpected generator')},generateMasterCode:()=>{throw Error('unexpected mastercode')}},
     '../../utils/pagination':require('../../backend/src/utils/pagination'),
-    '../../constants/voucherSource':require('../../backend/src/constants/voucherSource'),
     '../../constants/settlementType':require('../../backend/src/constants/settlementType'),
     '../../utils/logger':{info:(message,meta)=>assert.equal(typeof meta,'object')},
     '../../middleware/auth':{hasPermission:()=>{throw Error('unexpected frontend auth')}},

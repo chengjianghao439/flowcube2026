@@ -101,15 +101,12 @@ async function createPackage(taskId, remark = null, scopeWarehouseIds = null, pd
   try {
     await conn.beginTransaction()
     const [[task]] = await conn.query(
-      'SELECT id, status, warehouse_id, cancel_requested_at FROM warehouse_tasks WHERE id=? AND deleted_at IS NULL FOR UPDATE',
+      'SELECT id, status, warehouse_id, cancel_requested_at, adjustment_requested_at FROM warehouse_tasks WHERE id=? AND deleted_at IS NULL FOR UPDATE',
       [taskId],
     )
     if (!task) throw new AppError('任务不存在', 404)
     if (pdaWarehouseId == null) throw new AppError('设备尚未绑定仓库，无法创建箱子', 403, 'PDA_WAREHOUSE_REQUIRED')
     assertTaskScope(task, { scopeWarehouseIds, pdaWarehouseId })
-    if (task.cancel_requested_at) {
-      throw new AppError('该任务正在拣货退回中，禁止继续打包操作', 409)
-    }
     const requestState = requestKey ? await beginResourceOperationRequest(conn, {
       requestKey, action: CREATE_PACKAGE_ACTION, userId,
       resourceType: 'warehouse_task', resourceId: taskId,
@@ -117,6 +114,12 @@ async function createPackage(taskId, remark = null, scopeWarehouseIds = null, pd
     if (requestState?.replay) {
       await conn.commit()
       return requestState.responseData
+    }
+    if (task.cancel_requested_at) {
+      throw new AppError('该任务正在拣货退回中，禁止继续打包操作', 409)
+    }
+    if (task.adjustment_requested_at) {
+      throw new AppError('该任务有改单正在等待仓库确认，请先处理完成再继续打包', 409)
     }
     if (Number(task.status) !== WT_STATUS.PACKING) {
       throw new AppError('仅「待打包」任务可创建装箱', 400)
@@ -683,6 +686,12 @@ async function voidCompletedPackage(conn, packageId, { operator, reason = '改�
      WHERE ref_type = 'package' AND ref_id = ? AND status IN (0, 1)`,
     [reason, packageId],
   )
+  // 同步作废该箱尚未向快递平台提交的物流运单，避免后台 worker 继续为已作废箱子取号
+  await conn.query(
+    `UPDATE logistics_waybills SET status = 5, error_message = ?
+     WHERE package_id = ? AND status IN (1, 4) AND direct_request IS NULL`,
+    [`箱子已作废：${reason}`, packageId],
+  )
 
   return {
     id: Number(packageId),
@@ -953,9 +962,10 @@ async function getByBarcode(barcode, scopeWarehouseIds = null) {
   assertBoundWarehouseInScope(scopeWarehouseIds, pkg.warehouse_id, '仓库任务')
   const inboundThresholds = await getInboundClosureThresholds()
 
-  // 返回该任务下所有箱子的明细（方便一次展示全订单）
+  // 返回该任务下所有箱子的明细（方便一次展示全订单）；打印汇总排除已作废箱子（status=3）
   const allPkgs = await listByTask(pkg.warehouse_task_id, scopeWarehouseIds)
-  const allPkgIds = allPkgs.map(p => Number(p.id)).filter(n => Number.isFinite(n) && n > 0)
+  const activePkgs = allPkgs.filter(p => Number(p.status) !== 3)
+  const allPkgIds = activePkgs.map(p => Number(p.id)).filter(n => Number.isFinite(n) && n > 0)
   const [printRows] = allPkgIds.length
     ? await pool.query(
         `SELECT
@@ -977,11 +987,11 @@ async function getByBarcode(barcode, scopeWarehouseIds = null) {
            ) latest ON latest.max_id = j1.id
          ) j ON j.ref_id = p.id AND j.ref_type = 'package'
          LEFT JOIN printers pr ON pr.id = j.printer_id
-         WHERE p.warehouse_task_id = ?`,
+         WHERE p.warehouse_task_id = ? AND p.status <> 3`,
         [...allPkgIds, pkg.warehouse_task_id],
       )
     : [[]]
-  const printSummary = buildPackagePrintSummary(printRows, allPkgs.length, {
+  const printSummary = buildPackagePrintSummary(printRows, activePkgs.length, {
     timeoutMinutes: inboundThresholds.printTimeoutMinutes,
   })
 
@@ -1040,7 +1050,7 @@ async function printPackageLabel(packageId, { requestKey, userId, scopeWarehouse
     if (!taskRow) throw new AppError('箱子所属任务不存在', 404, 'PACKAGE_TASK_NOT_FOUND')
     assertTaskScope(taskRow, { scopeWarehouseIds, pdaWarehouseId })
 
-    const [[pkgRow]] = await conn.query('SELECT warehouse_task_id FROM packages WHERE id=? FOR UPDATE', [packageId])
+    const [[pkgRow]] = await conn.query('SELECT warehouse_task_id, status FROM packages WHERE id=? FOR UPDATE', [packageId])
     if (!pkgRow) throw new AppError('箱子不存在', 404, 'PACKAGE_NOT_FOUND')
     if (Number(pkgRow.warehouse_task_id) !== Number(taskRow.id)) {
       throw new AppError('箱子所属任务已变化，请刷新后重试', 409, 'PACKAGE_TASK_CHANGED')
@@ -1064,6 +1074,13 @@ async function printPackageLabel(packageId, { requestKey, userId, scopeWarehouse
       })
       await conn.rollback()
       return { replay: true, data: requestState.responseData, message: requestState.responseMessage }
+    }
+    if (Number(pkgRow.status) !== 2) {
+      throw new AppError(
+        Number(pkgRow.status) === 3 ? '已作废的箱子不能打印箱贴' : '箱子尚未完成封箱，请先完成装箱后再打印箱贴',
+        400,
+        'PACKAGE_NOT_FINISHED',
+      )
     }
 
     const job = await printJobs.enqueuePackageLabelJob({

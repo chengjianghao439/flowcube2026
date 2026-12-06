@@ -148,7 +148,7 @@ test('multiple scrap items lock all dimensions ascending before containers and b
   const f = fixture({ items: [item(3, 9), item(3, 3)] })
   const result = await f.service.dispose(11, operator, [8], 'original'); assert.equal(result.disposedValue, 20)
   const firstStock = f.events.indexOf('stock'); assert.ok(f.events.indexOf('dimension:3') < f.events.indexOf('dimension:9')); assert.ok(f.events.indexOf('dimension:9') < firstStock)
-  const ledger = f.sqls.filter(q => q.sql.includes('INSERT INTO disposal_scrapped')); assert.equal(ledger.length, 1); assert.match(ledger[0].sql, /VALUES \?/); assert.equal(ledger[0].params[0].length, 2); assert.equal(ledger[0].params[0][0].length, 13)
+  const ledger = f.sqls.filter(q => q.sql.includes('INSERT INTO disposal_scrapped')); assert.equal(ledger.length, 1); assert.match(ledger[0].sql, /VALUES \?/); assert.equal(ledger[0].params[0].length, 2); assert.equal(ledger[0].params[0][0].length, 14)
 })
 
 test('converted old head new dispose refuses before stock, while original successful ACK skips conversion gate', async () => {

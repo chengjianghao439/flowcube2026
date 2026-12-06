@@ -77,6 +77,7 @@ router.get('/active', requirePermission(PERMISSIONS.PRODUCT_VIEW), ctrl.listActi
 router.get('/qty-policies', requireQtyPolicyPermission, ctrl.qtyPolicies)
 router.get('/',       requirePermission(PERMISSIONS.PRODUCT_VIEW), ctrl.list)
 router.post('/:id/print-label', requirePermission(PERMISSIONS.PRODUCT_PRINT_LABEL), checkId, ctrl.printLabel)
+router.get('/:id/supply-overview', requirePermission(PERMISSIONS.PRODUCT_VIEW), checkId, ctrl.supplyOverview)
 router.get('/:id',    requirePermission(PERMISSIONS.PRODUCT_VIEW), checkId, ctrl.detail)
 router.post('/',      requirePermission(PERMISSIONS.PRODUCT_CREATE), validateBody(productBase), ctrl.create)
 router.put('/:id',    requirePermission(PERMISSIONS.PRODUCT_UPDATE), validateBody(productBase.extend({ isActive: z.boolean(), changeReason: z.string().max(500).optional().nullable() })), checkId, ctrl.update)

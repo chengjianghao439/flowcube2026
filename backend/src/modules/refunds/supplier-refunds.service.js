@@ -42,7 +42,7 @@ async function create(raw,options) {
     }
     source.assertReturnCash(ctx)
     await income(conn,body.incomeAccountId,true,true)
-    if(Number(ctx.pr.status)!==1)throw rules.fail('仅准确采购退货草稿可新建供应商退款')
+    if(![1,2,3].includes(Number(ctx.pr.status)))throw rules.fail('仅有效采购退货单（草稿/待出库/已退货）可新建供应商退款')
     const payment=await paymentContext(conn,ctx,true,body.allocations.map(a=>a.entryId))
     const budget=await source.budget(conn,payment);source.assertBudget(payment,budget,body.amount,body.allocations)
     const snapshot=rules.stableJson(source.freeze(payment,body.allocations))
@@ -78,7 +78,7 @@ async function change(action,refundId,raw,options) {
     if(action==='confirm'){
       require('./supplier-refunds.context').assertActualCash(row,frozen)
       if(Number(row.created_by)===currentActor.userId && !currentActor.allowSelfApprove)throw new AppError('不允许审批自己创建的退款单',403,'SELF_APPROVAL_FORBIDDEN')
-      if(Number(ctx.pr.status)!==1)throw rules.fail('采购退货已不在草稿状态，请先核对')
+      if(![1,2,3].includes(Number(ctx.pr.status)))throw rules.fail('原采购退货已取消或状态异常，不能确认退款单，请先核对')
       // Income is already held S in frozenContext; no late account lock is introduced.
       await income(conn,Number(row.income_account_id),false,true)
       source.assertBudget(frozen.payment,await source.budget(conn,frozen.payment),row.amount,frozen.body.allocations,Number(row.id))
@@ -99,7 +99,7 @@ async function getSource(id,userId) {
   return transaction(true,async conn=>{
     const currentActor=await actor.load(conn,userId,false);actor.authorize(currentActor)
     const ctx=await context(conn,rules.safeId(id),currentActor,false)
-    if(Number(ctx.pr.status)!==1)throw rules.fail('仅准确采购退货草稿可选择退款来源')
+    if(![1,2,3].includes(Number(ctx.pr.status)))throw rules.fail('仅有效采购退货单（草稿/待出库/已退货）可选择退款来源')
     const payment=await paymentContext(conn,ctx,false),budget=await source.budget(conn,payment,false)
     return{purchaseReturnId:Number(ctx.pr.id),returnNo:ctx.pr.return_no,purchaseOrderId:Number(ctx.po.id),orderNo:ctx.po.order_no,supplierId:Number(ctx.po.supplier_id),warehouseId:Number(ctx.pr.warehouse_id),grossAmount:moneyText(ctx.gross),availableAmount:moneyText(budget.free),paymentRecordId:Number(payment.ap.id),currentPaidAmount:moneyText(moneyUnits(payment.ap.paid_amount)),items:ctx.identity.pr.items,itemLabels:ctx.itemLabels,entries:budget.entries}
   })
@@ -164,8 +164,8 @@ async function findById(id,userId) {
         confirmUnavailableReason = '请由有供应商退款确认权限的同事确认冻结。'
       } else if (Number(row.created_by) === currentActor.userId && !currentActor.allowSelfApprove) {
         confirmUnavailableReason = '请由其他有权限的同事确认冻结。'
-      } else if (Number(ctx.pr.status) !== 1) {
-        confirmUnavailableReason = '原采购退货已不在草稿状态，请先核对原退货单。'
+      } else if (![1, 2, 3].includes(Number(ctx.pr.status))) {
+        confirmUnavailableReason = '原采购退货已取消或状态异常，请先核对原退货单。'
       } else if (Number(frozen.incomeAccount.is_active) !== 1 || frozen.incomeAccount.deleted_at) {
         confirmUnavailableReason = '原收入账户不可用，请联系资金账户管理员核对。'
       }
@@ -182,8 +182,6 @@ async function findById(id,userId) {
   })
 }
 async function receive(id,body,options){
-  return require('./supplier-refunds.backfill').receiveRequest(id,body,options,()=>require('./supplier-refunds.receive').receive(id,body,options,getOwnOperation))
+  return require('./supplier-refunds.receive').receive(id,body,options,getOwnOperation)
 }
-async function lookupBackfillApplication(uuid,query,userId){return require('./supplier-refunds.backfill').lookupOwn(uuid,query,userId)}
-async function regenerateVoucher(id,userId){return require('./supplier-refunds.accounting').regenerate(id,userId)}
-module.exports={create,confirm,cancel,receive,lookupBackfillApplication,regenerateVoucher,getSource,getOwnOperation,findAll,findById}
+module.exports={create,confirm,cancel,receive,getSource,getOwnOperation,findAll,findById}

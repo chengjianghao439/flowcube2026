@@ -254,6 +254,21 @@ async function sortTaskWithinTransaction(conn, id, sortedItems = null, { request
     throw new AppError('分拣明细格式无效', 400)
   }
 
+  const assertLockedSortingBinOwned = async () => {
+    const [[binRow]] = await conn.query(
+      'SELECT id, warehouse_id, status, current_task_id FROM sorting_bins WHERE id = ? FOR UPDATE',
+      [taskRow.sorting_bin_id],
+    )
+    if (
+      !binRow
+      || Number(binRow.status) !== 2
+      || Number(binRow.current_task_id) !== Number(id)
+      || Number(binRow.warehouse_id) !== Number(taskRow.warehouse_id)
+    ) {
+      throw new AppError('分拣格归属与当前任务不一致，请刷新后重新核对分拣格', 409, 'SORTING_BIN_MISMATCH')
+    }
+  }
+
   if (Array.isArray(sortedItems)) {
     if (!sortedItems.length) throw new AppError('分拣明细不能为空', 400)
     if (sortedItems.length > 50) throw new AppError('分拣明细数量超出单次上限', 400)
@@ -263,6 +278,9 @@ async function sortTaskWithinTransaction(conn, id, sortedItems = null, { request
     const pickCodeEntryCount = sortedItems.filter(e => e && e.containerId != null).length
     if (pickCodeEntryCount > 1) {
       throw new AppError('一次只能提交一张取货码，请逐张分拣', 400, 'PICK_CODE_MULTIPLE_NOT_SUPPORTED')
+    }
+    if (sortedItems.some(e => !e || e.containerId == null)) {
+      await assertLockedSortingBinOwned()
     }
     const [taskItems] = await conn.query(
       'SELECT id, product_id, picked_qty, sorted_qty, allow_decimal_qty_snapshot FROM warehouse_task_items WHERE task_id=? FOR UPDATE',
@@ -323,10 +341,8 @@ async function sortTaskWithinTransaction(conn, id, sortedItems = null, { request
     }
     await flushSortedQty(conn, id, pendingSortedQty)
   } else {
-    // 整任务完成同样按份额写：旧商品码份额 = picked - A（未标签部分全部由旧码标完），
-    // 再加**已确认**标签份额 C。**不**用无条件 `SET sorted_qty = picked_qty`——那会把
-    // 「已拣、但取货标签还没扫」的量一并算作已分拣，任务会在标签未扫时分拣完成。
-    // 注意不是恒等式：未扫任何标签时结果只有 picked - A，任务不会因此推进。
+    // 整任务完成同样按份额写：先校验该任务所绑分拣格归属仍然有效，再按份额写回。
+    await assertLockedSortingBinOwned()
     const [allItems] = await conn.query(
       'SELECT id, product_id, picked_qty FROM warehouse_task_items WHERE task_id=? FOR UPDATE',
       [id],

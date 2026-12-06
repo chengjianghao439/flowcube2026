@@ -17,10 +17,8 @@ import { todayYmd } from '@/lib/dateTime'
 import { toast } from '@/lib/toast'
 import { confirmAction } from '@/lib/confirm'
 import { usePaymentViewInvalidation } from './usePaymentViewInvalidation'
-import { BackfillRequestDialog } from './BackfillRequestDialog'
 import { UncertainSubmitNotice } from './UncertainSubmitNotice'
 import { useIdempotentSubmit } from './useIdempotentSubmit'
-import { isBackfillApplication, useBackfillPrompt } from './backfillFlow'
 
 import { cashCents } from './cashCent'
 
@@ -68,9 +66,6 @@ export function RegisterPaymentDialog({ open, onClose, type, record }: Props) {
     queryFn: () => getActiveAccountsApi().then(r => r || []),
     enabled: open,
   })
-  const { prompt, ask, close: closePrompt } = useBackfillPrompt()
-  // 请求键的轮换时机交给守卫：成功与「明确被拒」才换键，超时/断网与期间已结账一律保留——
-  // 早先是「打开就换键」，响应超时后用户关窗重开再提交会重复付款。
   const guard = useIdempotentSubmit({ action: 'payment.record.pay', prefix: 'payment-pay' })
 
   // 本次提交指向哪一笔账款（切行会换 record）。用来：① 把 recordId 绑进「查询上次结果」的
@@ -87,54 +82,28 @@ export function RegisterPaymentDialog({ open, onClose, type, record }: Props) {
   })
 
   const payMut = useMutation({
-    mutationFn: ({ id, d, backfillReason, orderNo, amountText, dateText }: {
-      id: number; d: object; backfillReason?: string
-      /** 提交时快照：切到别的账款后这些不能再用当前表单值 */
+    mutationFn: ({ id, d, orderNo, amountText, dateText }: {
+      id: number; d: object
       orderNo?: string; amountText?: string; dateText?: string
     }) => {
       if (!permissionRef.current) throw new Error('没有登记收付款权限')
-      // 幂等身份必须绑定**本次实际写入的那一笔**（mutation 参数 id），不是当前 record：
-      // 「余额不足确认」与「跨期补录重发」的回调可能持有更早那次提交的 id，两者可能不同。
-      // 单号/金额/日期同样取提交时快照，避免切到 B 后把 A 的提交记成 B。
       submittedRecordIdRef.current = id
       submittedOrderNoRef.current = orderNo ?? null
       guard.remember(
         `${actionLabel} ${money(+(amountText ?? '0'))} · ${dateText ?? ''} · ${orderNo ?? ''}`,
         `payment.record.pay.${id}`,
       )
-      return payApi(id, backfillReason ? { ...d, backfillRequest: true, backfillReason } : d, guard.keyRef.current, { skipGlobalError: true })
+      return payApi(id, d, guard.keyRef.current, { skipGlobalError: true })
     },
-    onSuccess: (res) => {
+    onSuccess: () => {
       guard.settle()
-      closePrompt()
       onClose()
       setPayAmount(''); setPayRemark(''); setPayAccountId('')
-      // 202 申请单不是「登记成功」：业务一行未写、钱还没动。必须把单号和去哪看进度一起说清楚，
-      // 否则一句「已提交」很容易被当成钱已经付了。
-      if (isBackfillApplication(res)) {
-        toast.success(`已提交补录申请 ${res.applicationNo}，审批通过后才会记账；进度见「财务 › 跨期补录审批」`)
-        return
-      }
       invalidatePaymentViews()
       toast.success(`${actionLabel}成功`)
     },
     onError: (e) => {
       const kind = guard.classify(e)
-      // 期间已结账：不改业务日期（那是事实），改走补录申请；确认后用**同一个请求键**重发
-      if (kind === 'period-closed' && record) {
-        const rid = record.id
-        ask((e as Error).message, (
-          <>
-            付款 {money(Number(payAmount))} · {payDate} · 账户「{(activeAccounts || []).find(a => String(a.id) === payAccountId)?.name ?? '—'}」
-            <br />账款 <span className="text-doc-code">{record.orderNo}</span> · {record.partyName}
-          </>
-        ), reason => payMut.mutate({
-          id: rid, d: buildBody(), backfillReason: reason,
-          orderNo: record.orderNo, amountText: payAmount, dateText: payDate,
-        }))
-        return
-      }
-      // 未确认：提示条已经说清「可能已成功、先查回执」，再弹一句「登记失败」会把人推向重复提交
       if (kind === 'uncertain') return
       toast.error(e instanceof Error ? e.message : '登记失败')
     },
@@ -171,7 +140,7 @@ export function RegisterPaymentDialog({ open, onClose, type, record }: Props) {
     <AppDialog formDialog descriptionInHeader
       description={legacyBalance ? <span className="text-warning-ink">历史余额含不足一分的尾差，请先核对</span> : "核对原账款、资金账户、实际日期与金额。"}
       open={open}
-      onOpenChange={v => { if (!v) { onClose(); closePrompt() } }}
+      onOpenChange={v => { if (!v) onClose() }}
       dialogId="payment-register"
       title={actionLabel}
       defaultWidth={640}
@@ -249,14 +218,6 @@ export function RegisterPaymentDialog({ open, onClose, type, record }: Props) {
         </div>
       </form>
     </AppDialog>
-    <BackfillRequestDialog
-      open={!!prompt}
-      onClose={closePrompt}
-      message={prompt?.message ?? ''}
-      summary={prompt?.summary}
-      pending={payMut.isPending}
-      onConfirm={reason => prompt?.onConfirm(reason)}
-    />
     </>
   )
 }

@@ -26,6 +26,7 @@ interface Props {
   onClose: () => void
   /** 提交时后端仍判定库存不足（并发占用）：交给调用方复用现有 StockShortageDialog 展示 */
   onShortage: (orderId: number, shortages: StockShortageItem[]) => void
+  onRequestPurchase?: () => void
 }
 
 type RowState = { checked: boolean; warehouseId: number; qty: number; qtyEdited?: boolean; qtyError?: string }
@@ -51,7 +52,7 @@ function initialRow(item: PreviewItem): RowState {
  * - 草稿/部分占库及执行中有未占原需求时可打开，累计已占量不因实发归零。
  * - 提交只把「勾选且 qty>0」的行传给后端 reserve。
  */
-export default function ReserveAllocationDialog({ open, orderId, onClose, onShortage }: Props) {
+export default function ReserveAllocationDialog({ open, orderId, onClose, onShortage, onRequestPurchase }: Props) {
   const { data: preview, isLoading, isFetching, isError, error, refetch } = useSaleReservePreview(orderId ?? 0, open)
   const reserve = useReserveSale(orderId)
   const frozen = reserve.isPending || !!reserve.recovery?.blocked
@@ -271,6 +272,13 @@ export default function ReserveAllocationDialog({ open, orderId, onClose, onShor
               </> : '未选占库明细'}
           </div>}
           <div className="flex gap-2">
+            {onRequestPurchase && items.some(item => {
+              const r = rows[item.itemId] ?? initialRow(item)
+              const wh = item.warehouses.find(w => w.warehouseId === r.warehouseId)
+              return item.remainToReserve > (wh?.available ?? 0)
+            }) && (
+              <Button variant="outline" disabled={reserve.isPending} onClick={onRequestPurchase}>缺货发起采购</Button>
+            )}
             <Button variant="outline" disabled={reserve.isPending} onClick={requestClose}>取消</Button>
             <Button disabled={readUnavailable || isFetching || frozen || !selectedRows.length || shortRows.length > 0} onClick={handleConfirm}>
               {reserve.isPending ? '占用中…' : '确认占用'}

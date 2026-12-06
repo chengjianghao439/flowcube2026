@@ -25,6 +25,8 @@ export interface ProcurementPlanItem {
   status: 1 | 2 | 3          // 1待处理 2已转采购 3已忽略
   statusName: string
   purchaseOrderId: number | null
+  purchaseOrderNo?: string | null
+  demandSales?: { saleOrderId: number; orderNo: string; customerName: string; status: number; demandQty: number }[]
   supplySnapshot: ProcurementSupply | null
   currentSupply: ProcurementSupply | null
 }

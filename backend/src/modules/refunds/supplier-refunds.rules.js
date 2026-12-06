@@ -64,12 +64,7 @@ function actionBody(body) {
   return {operationUuid:uuid(body.operationUuid),...(body.reason!==undefined?{reason:body.reason}:{})}
 }
 function receiveBody(body) {
-  exactBody(body,['operationUuid'],['reason','backfillRequest','backfillReason'])
-  const {backfillRequest,backfillReason,...action}=body
-  const parsed=actionBody(action)
-  if(backfillRequest===undefined&&backfillReason===undefined)return parsed
-  if(backfillRequest!==true||typeof backfillReason!=='string'||backfillReason.trim().length<4||backfillReason.trim().length>300)throw new AppError('请填写4至300字的跨期补录申请原因',400,'SUPPLIER_REFUND_INPUT_INVALID')
-  return {...parsed,backfillRequest:true,backfillReason:backfillReason.trim()}
+  return actionBody(body)
 }
 function identity(action,payload,userId,key) {
   const payloadJson=stableJson(payload)
