@@ -175,7 +175,10 @@ test('真实引擎拒绝目标为来源自身，拒绝前没有任何库存写�
   const conn = { async query(sql, params) {
     if (sql.includes('SUM(remaining_qty)')) return [[{ total: 30 }]]
     if (sql.includes('SELECT quantity FROM inventory_stock')) return [[{ quantity: 30 }]]
-    if (/^SELECT/.test(sql.trim())) return [[params[0] === 12 ? target : source]]
+    if (/^SELECT/.test(sql.trim())) {
+      if (sql.includes('id IN (?, ?)')) return [params.map(id => (id === 12 ? target : source))]
+      return [[params[0] === 12 ? target : source]]
+    }
     writes.push({ sql, params }); return [{ affectedRows: 1, insertId: 22 }]
   } }
   const engine = load('engine/containerEngine.js', { '../utils/logger': {}, '../utils/codeGenerator': {}, '../utils/expectedStock': {}, '../utils/qtyPrecision': { assertQtyScale: () => {}, assertQtyPrecision: async () => {} }, './inventoryEngine': { MOVE_TYPE: { CONTAINER_SPLIT: 9 } } })
