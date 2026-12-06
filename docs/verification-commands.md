@@ -31,6 +31,7 @@
 - `smoke:*`/`test:*` 脚本必须 CI 可达；smoke 测试服务须 `app.listen(0, '127.0.0.1')`；部署预算须覆盖上传/合并/等锁/故障停写，PDA 等待不得提前超时；PDA 工作流「等部署」与「持组」不同 job；桌面发布清理服务器中转目录（`EXIT` trap）；部署磁盘预检失败必须打印余量；SSH `known_hosts` 必须使用独立核对的可信公钥，禁止在线盲信扫描；只读诊断 workflow 必须只读 → `node --test tests/deployment-resources.test.js`
 - 三端发布和只读探针必须复用同一套 WireGuard SSH 接线与对应的受保护环境，保留原 SSH 主机键核验 → `node --test tests/release-orchestration.test.js`
 - 恢复演练临时卷必须具名 + 启动前幂等清理；`dingtalk_send` 失败必须非 0 → `node --test tests/ops-monitor-restore.test.js`
+- 仓库新增迁移禁止引入 `CREATE/ALTER TRIGGER|FUNCTION`（冻结 `238/239/240/241/301` 历史白名单），且 `monitor.sh` 仅在活跃部署锁未超宽限上限时跳过防发版误报 → `node --test tests/migration-preflight.test.js tests/ops-alert-notifications.test.js`
 - 备份导入前只把触发器残留分号移出可执行注释 → `node --test tests/restore-trigger-normalize.test.js`
 - 迁移逐条执行、触发器函数体不得残留结尾分号 → `node --test tests/migration-trigger-bodies.test.js`
 - 前端命名与呈现结构：菜单名 = 工作区标签 = 页面标题、标签 ≤7 汉字、带日期的查询弹窗必须能重置回本页默认口径、纯图标按钮必须有可读名称 → `npm run test:frontend-conventions`

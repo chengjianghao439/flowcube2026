@@ -17,6 +17,7 @@ else
 fi
 trap 'DEPLOY_EXIT_CODE=$?; flock -u 9; exit "$DEPLOY_EXIT_CODE"' EXIT
 echo "==> 获得部署锁，开始部署（PID $$）"
+touch "$LOCK_FILE" 2>/dev/null || true
 . "$SCRIPT_DIR/lib/ops-common.sh"
 
 DOCKER_DEPLOY=0
