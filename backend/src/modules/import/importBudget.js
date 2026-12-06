@@ -8,8 +8,9 @@ function budgetError() { return new AppError('导入文件超过安全预算，�
 function invalidFile() { return new AppError('导入文件格式无效或已损坏', 400, 'IMPORT_FILE_INVALID') }
 
 // Read only the bounded central directory; do not inflate in the API process.
-function preflightZip(buffer) {
-  if (buffer.length > LIMITS.uploadBytes) throw budgetError()
+function preflightZip(buffer, limits = LIMITS) {
+  const lim = { ...LIMITS, ...(limits || {}) }
+  if (buffer.length > lim.uploadBytes) throw budgetError()
   let end = -1
   for (let i = buffer.length - 22; i >= Math.max(0, buffer.length - 65557); i--) {
     if (buffer.readUInt32LE(i) === 0x06054b50 && i + 22 + buffer.readUInt16LE(i + 20) === buffer.length) { end = i; break }
@@ -17,7 +18,7 @@ function preflightZip(buffer) {
   if (end < 0) throw invalidFile()
   const count = buffer.readUInt16LE(end + 10), size = buffer.readUInt32LE(end + 12), start = buffer.readUInt32LE(end + 16)
   if (buffer.readUInt16LE(end + 4) || buffer.readUInt16LE(end + 6) || count !== buffer.readUInt16LE(end + 8)) throw invalidFile()
-  if (count > LIMITS.zipEntries || count === 65535 || size === 0xffffffff || start === 0xffffffff) throw budgetError()
+  if (count > lim.zipEntries || count === 65535 || size === 0xffffffff || start === 0xffffffff) throw budgetError()
   if (start + size !== end) throw invalidFile()
   const entries = [], names = new Set(), ranges = []
   let offset = start, total = 0, compressedTotal = 0
@@ -31,9 +32,9 @@ function preflightZip(buffer) {
     const name = buffer.subarray(offset + 46, offset + 46 + nameLength).toString('utf8')
     if (names.has(name) || name.includes('\0') || name.includes('\\') || name.startsWith('/') || name.split('/').some(p => p === '..' || p === '.')) throw invalidFile()
     names.add(name)
-    if (expanded > LIMITS.entryBytes || expanded / Math.max(compressed, 1) > LIMITS.compressionRatio) throw budgetError()
+    if (expanded > lim.entryBytes || expanded / Math.max(compressed, 1) > lim.compressionRatio) throw budgetError()
     total += expanded; compressedTotal += compressed
-    if (total > LIMITS.expandedBytes || total / Math.max(compressedTotal, 1) > LIMITS.compressionRatio) throw budgetError()
+    if (total > lim.expandedBytes || total / Math.max(compressedTotal, 1) > lim.compressionRatio) throw budgetError()
     if (local + 30 > start || buffer.readUInt32LE(local) !== 0x04034b50 || buffer.readUInt16LE(local + 6) !== flags || buffer.readUInt16LE(local + 8) !== method) throw invalidFile()
     const localNameLength = buffer.readUInt16LE(local + 26), localExtraLength = buffer.readUInt16LE(local + 28)
     const dataStart = local + 30 + localNameLength + localExtraLength

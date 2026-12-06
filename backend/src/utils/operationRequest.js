@@ -331,20 +331,38 @@ async function findScopedOperationRequests({ requestKey, baseAction, userId }) {
 
 /**
  * 清理超过 TTL 的 operation_requests 记录，防止表无限增长。
- * 默认保留 7 天。
+ * 默认保留 7 天；采用分批限流循环删除（遵守生产云盘低 IO 约束），避免单次大事务锁表，
+ * 同时消除“每 6 小时仅删 500 行（日上限 2000 行）”在高频写入下的积压风险。
  */
-async function cleanupExpiredRequests({ ttlDays = 7 } = {}) {
+async function cleanupExpiredRequests({ ttlDays = 7, batchSize = 500, maxBatches = 40, pauseMs = 100 } = {}) {
+  const safeBatch = Math.max(1, Math.min(Number(batchSize) || 500, 1000))
+  const safeMaxBatches = Math.max(1, Math.min(Number(maxBatches) || 40, 200))
+  const safePauseMs = Math.max(0, Math.min(Number(pauseMs) || 0, 5000))
+  let totalDeleted = 0
   try {
-    const [{ affectedRows }] = await pool.query(
-      'DELETE FROM operation_requests WHERE created_at < DATE_SUB(NOW(), INTERVAL ? DAY) ORDER BY created_at LIMIT ?',
-      [ttlDays, 500],
-    )
-    return affectedRows
+    for (let batch = 0; batch < safeMaxBatches; batch++) {
+      if (lifecycle.isDraining?.()) break
+      const [{ affectedRows }] = await pool.query(
+        'DELETE FROM operation_requests WHERE created_at < DATE_SUB(NOW(), INTERVAL ? DAY) ORDER BY created_at LIMIT ?',
+        [ttlDays, safeBatch],
+      )
+      const deleted = Number(affectedRows) || 0
+      totalDeleted += deleted
+      if (deleted < safeBatch) break
+      if (safePauseMs > 0 && batch + 1 < safeMaxBatches && !lifecycle.isDraining?.()) {
+        await new Promise(resolve => setTimeout(resolve, safePauseMs))
+      }
+    }
+    if (totalDeleted >= safeBatch * safeMaxBatches) {
+      console.warn(`[OperationRequests] TTL 清理达到单轮上限（已删 ${totalDeleted} 行），下轮将继续清理`)
+    }
+    return totalDeleted
   } catch (e) {
     // 表可能不存在，静默忽略
     if (e.code !== 'ER_NO_SUCH_TABLE') {
       console.error('[OperationRequests] TTL 清理失败:', e.message)
     }
+    return totalDeleted
   }
 }
 

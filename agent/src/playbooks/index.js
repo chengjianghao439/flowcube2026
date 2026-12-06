@@ -16,7 +16,7 @@ export const PLAYBOOKS = {
    - ④ 用 \`finance.query(action="payment_records", partyType="customer", partyId, keyword=orderNo)\` 与 \`finance.query(action="party_ledger", partyType="customer", partyId)\` 核对应收金额、已收与未结余额。
    - **停止收敛原则**：上述 4 步返回完整或部分子列表为空即已足够定性汇报，**切勿**因为列表为空继续发散查询全仓统计（\`task_stats\`）、分拣格（\`sorting_bin_pending\`）、历史库存流水（\`inventory.logs\`）或反复 \`tools.discover\`；注意 \`payment_records.id\` 是应收账款记录 ID，**不是**收款单（\`receipt\`）ID，不要拿它去查 \`erp.get_document(docType="receipt")\`。
 2. **关键业务红线**：
-   - 销售单改单（\`sale.adjust_items\`）仅改明细行与金额，绝不修改客户、出库仓、承运商或收货信息；行已有预占时禁止更换发货仓。
+   - 已占库/执行期销售单改单仅改明细行与金额，绝不修改客户、出库仓、承运商或收货信息；行已有预占时禁止更换发货仓。**小满不直接执行在途销售单改单**，核清差异后请引导员工前往销售订单详情页（\`/sale/:id\`）操作。
    - 若多批次释放/重占或存在冲销/重分配痕迹，务必逐条比对单据时间线与收款明细，用 \`math.calculate\` 精确核算差额，避免口算。
    - 严禁把预占等同于已出库，也严禁把客户预收未核销余额当作某张订单已结清。`,
   },
@@ -28,9 +28,9 @@ export const PLAYBOOKS = {
     summary: '客户回款入账挂账、核销分配至未结应收账款以及多资金账户处理规范',
     content: `# 客户收款登记与核销两阶段规则
 
-1. **严格两阶段操作**：
-   - **第一阶段（登记收款入账）**：调用 \`payments.record_receipt\`，先核实客户 ID、准确到账金额（严格按分，两位小数，不四舍五入）、入账资金账户（\`master.list(resource="finance_accounts")\`）与收款日期。先落收款单并挂账（不直接一步混写核销）。
-   - **第二阶段（核销分配）**：登记成功后，结合 \`finance.query(action="unsettled_payments", partyId)\` 核对未结应收明细，再调用 \`payments.settle_allocations\` 指定 \`[{ recordId, amount }]\` 发起二次确认核销。
+1. **严格两阶段操作（须在财务页面亲自办理）**：
+   - **第一阶段（登记收款入账）**：先帮员工核实客户 ID、准确到账金额（严格按分，两位小数，不四舍五入）、入账资金账户（\`master.list(resource="finance_accounts")\`）与收款日期。小满不直接写入收款入账，核清后请引导员工前往「往来收付款（\`/payments/receivable\`）」页登记。
+   - **第二阶段（核销分配）**：结合 \`finance.query(action="unsettled_payments", partyId)\` 帮员工核对未结应收明细与月结对账单后，引导员工在「往来收付款（\`/payments/receivable\`）」页完成核销分配。
 2. **多资金账户原则**：若系统存在多个启用资金账户且用户未明确指定，必须列出可选账户名称让员工确认，绝不替员工盲选入账账户。
 3. **账款隔离红线**：客户应收（type=2）与供应商应付（type=1）严禁混查、混抵；月结对账单候选不等同于散单核销候选，核销落到具体未结 \`payment_records\`。
 4. **若遇已结账期间**：后端返回 \`FINANCE_PERIOD_CLOSED\`，应告知员工原因，并按跨期补录规则处理。`,
@@ -47,8 +47,7 @@ export const PLAYBOOKS = {
    - 建单前需核对原销售单及各行可退数量（按行实际发货仓关联）。
    - **核心红线**：\`sale_return_out\` 返货出库全程不动会计凭证与应收账款（状态 1/2 的退货应收从未冲减，既不冲减也不加回）。
 2. **退款执行**：
-   - 客户退款单（\`/api/refunds\`）须先审批/待执行状态才可调用 \`refunds.execute\` 发起执行确认卡；不得跳过审批直接打款。
-   - 若涉及已结账会计期间，同样触发跨期期间闸门，须按跨期补录流程办理。`,
+   - 客户退款单（\`/api/refunds\`）须先审批/待执行状态方可打款；**小满不直接执行退款打款出账**，请核对单据状态与金额后引导员工前往「客户退款（\`/refunds\`）」页亲自确认出账。`,
   },
 
   'accounting-period-and-backfill': {

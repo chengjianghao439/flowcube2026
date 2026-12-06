@@ -61,7 +61,6 @@ const ROLE_PREVIEW_CAPABILITIES: RolePreviewCapability[] = [
   { id: 'warehouse_ops', label: '仓储调拨与盘点核查', description: '查调拨在途、盘点差异与仓储作业', allOf: [PERMISSIONS.TRANSFER_ORDER_VIEW] },
   { id: 'returns', label: '退货进度查询', description: '查销售退货与采购退货状态', allOf: [PERMISSIONS.RETURN_ORDER_VIEW] },
   { id: 'finance_read', label: '往来账款与账龄核对', description: '查应收应付台账、月结对账单与逾期账龄', allOf: [PERMISSIONS.PAYMENT_VIEW] },
-  { id: 'finance_write', label: '收款登记与核销提案', description: '分两步确认登记客户收款与应收核销', allOf: [PERMISSIONS.PAYMENT_EXECUTE] },
   { id: 'analytics', label: '利润/滞销/补货分析', description: '跨模块经营分析、滞销与补货建议', allOf: [PERMISSIONS.REPORT_VIEW] },
   { id: 'accounting', label: '会计凭证与财务报表', description: '只读查凭证、试算平衡与三大报表', allOf: [PERMISSIONS.ACCOUNTING_LEDGER_VIEW] },
   { id: 'approvals', label: '待审批队列查看', description: '只读查看待办审批任务', allOf: [PERMISSIONS.APPROVAL_TASK_VIEW] },

@@ -139,22 +139,23 @@ async function fetchUpdateManifest(origin) {
     throw new Error('更新清单缺少有效版本、下载地址或 SHA-256 校验值，请联系管理员重新发布')
   }
   const publicKey = await loadManifestPublicKey()
-  if (publicKey) {
-    const rawFilename = typeof payload.filename === 'string' && payload.filename.trim()
-      ? payload.filename.trim()
-      : (typeof payload.fileName === 'string' && payload.fileName.trim()
-        ? payload.fileName.trim()
-        : decodeURIComponent(path.basename(new URL(downloadUrl).pathname)))
-    const verified = verifyManifestSignature({
-      version,
-      sha256,
-      filename: rawFilename,
-      signature: payload.signature,
-      signatureAlg: payload.signatureAlg,
-    }, publicKey)
-    if (!verified) {
-      throw new Error('更新清单离线签名校验失败，已拒绝下载安装')
-    }
+  if (!publicKey) {
+    throw new Error('安装包缺少可信更新清单公钥，已拒绝下载安装')
+  }
+  const rawFilename = typeof payload.filename === 'string' && payload.filename.trim()
+    ? payload.filename.trim()
+    : (typeof payload.fileName === 'string' && payload.fileName.trim()
+      ? payload.fileName.trim()
+      : decodeURIComponent(path.basename(new URL(downloadUrl).pathname)))
+  const verified = verifyManifestSignature({
+    version,
+    sha256,
+    filename: rawFilename,
+    signature: payload.signature,
+    signatureAlg: payload.signatureAlg,
+  }, publicKey)
+  if (!verified) {
+    throw new Error('更新清单离线签名校验失败，已拒绝下载安装')
   }
   return { version, sha256, downloadUrl, notes: typeof payload.notes === 'string' ? payload.notes : '' }
 }

@@ -10,6 +10,7 @@ const crypto = require('node:crypto')
 const { EventEmitter } = require('node:events')
 const { Readable } = require('node:stream')
 const { createRequire } = require('node:module')
+const { generateManifestKeyPair, signManifestPayload } = require('../desktop/lib/manifestSignature')
 const root = path.resolve(__dirname, '..')
 const quiet = { log() {}, info() {}, warn() {}, error() {}, initialize() {}, transports: { file: {}, console: {} } }
 function load(rel, mocks, extra = {}) {
@@ -25,11 +26,15 @@ function load(rel, mocks, extra = {}) {
   }, { filename })
   return module.exports
 }
-function harness(t, { hash, content = 'installer', stream, redirect, installerError = false, platform = 'win32', packaged = true } = {}) {
+function harness(t, { hash, content = 'installer', stream, redirect, installerError = false, platform = 'win32', packaged = true, omitPublicKey = false, omitSignature = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flowcube-update-test-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   fs.mkdirSync(path.join(dir, 'renderer'))
   fs.writeFileSync(path.join(dir, 'renderer', 'native-update-origin.txt'), 'https://updates.example.test')
+  const { publicKey, privateKey } = generateManifestKeyPair()
+  if (!omitPublicKey) {
+    fs.writeFileSync(path.join(dir, 'renderer', 'update-manifest-pubkey.pem'), publicKey, 'utf8')
+  }
   const url = 'https://updates.example.test/current/flowcube-2.0.0.exe'
   const manifest = { version: '2.0.0', notes: '更新说明', url,
     sha256: hash === undefined ? crypto.createHash('sha256').update(content).digest('hex') : hash }
@@ -57,7 +62,14 @@ function harness(t, { hash, content = 'installer', stream, redirect, installerEr
     net: {
       fetch: async (input, options) => {
         calls.push({ url: input, options })
-        return Response.json({ success: true, data: manifest })
+        let payload = manifest
+        if (!omitSignature && !manifest.signature && manifest.version && manifest.sha256 && manifest.url) {
+          try {
+            const filename = manifest.filename || decodeURIComponent(path.basename(new URL(manifest.url).pathname))
+            payload = { ...manifest, ...signManifestPayload({ version: manifest.version, sha256: manifest.sha256, filename }, privateKey) }
+          } catch { /* 故意传入非法字段测试拒绝路径 */ }
+        }
+        return Response.json({ success: true, data: payload })
       },
       request: ({ url: input, ...options }) => {
         calls.push({ url: input, options })
@@ -342,4 +354,12 @@ test('preload workarea inset subscriber gets initial snapshot, receives live upd
   assert.deepEqual(received.at(-1), { top: 0, right: 0, bottom: 40, left: 0 })
   unsubscribe()
   assert.equal(h.listeners.get('flowcube:workarea-inset').length, 0)
+})
+
+test('update manifest verification is fail-closed when bundled public key is missing', async t => {
+  const h = harness(t, { omitPublicKey: true })
+  await h.update.checkAppUpdate(h.app, h.win, { manual: true })
+  assert.equal(h.update.getUpdateState().stage, 'error')
+  assert.match(h.update.getUpdateState().message, /缺少可信更新清单公钥/)
+  assert.equal(h.opened.length, 0)
 })

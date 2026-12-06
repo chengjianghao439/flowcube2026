@@ -224,6 +224,10 @@ const PERMISSIONS = {
   INVOICE_VIEW: 'invoice.view',
   INVOICE_MANAGE: 'invoice.manage',
 
+  // 轻量工资管理（员工名册、社保公积金费率、工资核算/计提/发放），独立于已下线的专业会计权限。
+  HR_PAYROLL_VIEW: 'hr.payroll.view',
+  HR_PAYROLL_MANAGE: 'hr.payroll.manage',
+
   USER_VIEW: 'user.view',
   USER_CREATE: 'user.create',
   USER_UPDATE: 'user.update',

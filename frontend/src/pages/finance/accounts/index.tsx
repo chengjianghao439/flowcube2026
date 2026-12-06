@@ -29,6 +29,7 @@ import { useAuthStore } from '@/store/authStore'
 import { EditModeBadge } from '@/components/shared/EditModeBadge'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { createRequestKey } from '@/lib/requestKey'
+import { useIdempotentSubmit } from '@/components/shared/payments/useIdempotentSubmit'
 import { ApiClientError } from '@/api/client'
 import {
   getAccountsApi, createAccountApi, updateAccountApi, deleteAccountApi,
@@ -226,6 +227,8 @@ export default function FinanceAccountsPage() {
     },
     onSuccess: () => { invalidate(); setDeleteTarget(null); toast.success('账户已删除') },
   })
+  const transferSubmit = useIdempotentSubmit({ action: 'finance.fund.transfer', prefix: 'fund-transfer' })
+  const otherSubmit = useIdempotentSubmit({ action: 'finance.fund.other', prefix: 'fund-other' })
   const transferMut = useMutation({
     mutationFn: () => createFundTransferApi({
       fromAccountId: Number(transferForm.fromAccountId),
@@ -233,14 +236,18 @@ export default function FinanceAccountsPage() {
       amount: Number(transferForm.amount),
       happenedAt: transferForm.happenedAt || undefined,
       remark: transferForm.remark.trim() || undefined,
-    }, createRequestKey('fund-transfer')),
+    }, transferSubmit.keyRef.current),
     onSuccess: (res) => {
+      transferSubmit.settle()
       invalidate()
       setTransferOpen(false)
       setTransferForm({ fromAccountId: '', toAccountId: '', amount: '', happenedAt: todayYmd(), remark: '' })
       toast.success(`账户内部互转成功（${res.transferNo}）`)
     },
-    onError: (e: Error) => toast.error(e.message || '互转失败'),
+    onError: (e: Error) => {
+      const outcome = transferSubmit.classify(e)
+      toast.error(outcome === 'uncertain' ? '网络超时或响应异常，原请求键已保留，重试将自动幂等防重' : (e.message || '互转失败'))
+    },
   })
   const otherMut = useMutation({
     mutationFn: () => createOtherFundTransactionApi({
@@ -251,14 +258,18 @@ export default function FinanceAccountsPage() {
       happenedAt: otherForm.happenedAt || undefined,
       partyName: otherForm.partyName.trim() || undefined,
       remark: otherForm.remark.trim() || undefined,
-    }, createRequestKey('fund-other')),
+    }, otherSubmit.keyRef.current),
     onSuccess: (res) => {
+      otherSubmit.settle()
       invalidate()
       setOtherOpen(false)
       setOtherForm({ accountId: '', direction: '2', amount: '', counterpartAccountCode: '银行手续费', happenedAt: todayYmd(), partyName: '', remark: '' })
       toast.success(`其他资金收支已登记（${res.bizNo}）`)
     },
-    onError: (e: Error) => toast.error(e.message || '登记失败'),
+    onError: (e: Error) => {
+      const outcome = otherSubmit.classify(e)
+      toast.error(outcome === 'uncertain' ? '网络超时或响应异常，原请求键已保留，重试将自动幂等防重' : (e.message || '登记失败'))
+    },
   })
   async function runConsistencyCheck() {
     setCheckingConsistency(true)

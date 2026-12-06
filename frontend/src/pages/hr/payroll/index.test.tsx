@@ -38,7 +38,7 @@ describe('HrPayrollPage', () => {
       realName: '财务',
       roleId: 5,
       roleName: '财务',
-      permissions: [PERMISSIONS.ACCOUNTING_LEDGER_VIEW, PERMISSIONS.ACCOUNTING_VOUCHER_MANAGE],
+      permissions: [PERMISSIONS.HR_PAYROLL_VIEW, PERMISSIONS.HR_PAYROLL_MANAGE],
     })
     vi.mocked(hrApi.getHrEmployeesApi).mockResolvedValue({
       list: [{ id: 1, empNo: 'E001', name: '张三', idCardNo: null, departmentId: 1, departmentName: '仓储部', status: 1, isActive: true, hireDate: '2026-01-01' }],

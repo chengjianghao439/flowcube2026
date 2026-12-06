@@ -77,12 +77,15 @@ test('真实新库CLI走001—295及新SQL后正常执行严格296，最终13角
   const state = await projection(conn)
   assert.deepEqual(state.roles.map(r => ({ ...r, id: Number(r.id), is_system: Number(r.is_system) })), approved.map(({ id, code, name, remark, is_system }) => ({ id, code, name, remark, is_system })))
   // 296 之后的 307_seed_assistant_use_permission.sql 按既有业务权限向非 smoke_limited 角色幂等追加 assistant.use / knowledge.view；
-  // 316_seed_inbound_void_receipt_permission.sql 向持有 inbound.order.cancel 的角色平滑补授 inbound.order.void_receipt。
+  // 316_seed_inbound_void_receipt_permission.sql 向持有 inbound.order.cancel 的角色平滑补授 inbound.order.void_receipt；
+  // 320_seed_hr_payroll_permissions.sql 向非 smoke_limited 的既有财务/会计角色平滑补授 hr.payroll.view / hr.payroll.manage。
   const expectedPerms = approved.flatMap(r => {
     const perms = new Set(r.after)
     if (r.code !== 'smoke_limited') {
       if (perms.has('dashboard.view') || perms.has('report.view')) perms.add('assistant.use')
       if (perms.has('product.view') || perms.has('sale.order.view') || perms.has('purchase.order.view') || perms.has('inventory.view')) perms.add('knowledge.view')
+      if (perms.has('accounting.ledger.view')) perms.add('hr.payroll.view')
+      if (perms.has('accounting.voucher.manage')) perms.add('hr.payroll.manage')
     }
     if (perms.has('inbound.order.cancel')) perms.add('inbound.order.void_receipt')
     return [...perms].map(p => `${r.id}:${p}`)

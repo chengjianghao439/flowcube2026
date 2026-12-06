@@ -495,7 +495,7 @@ export const routeRegistry: RouteRegistryEntry[] = [
   {
     path: '/hr/payroll',
     title: '工资管理',
-    permission: PERMISSIONS.ACCOUNTING_LEDGER_VIEW,
+    permission: PERMISSIONS.HR_PAYROLL_VIEW,
     componentKey: 'HrPayrollPage',
     keepAlive: true,
     tabIdentity: pathnameIdentity,

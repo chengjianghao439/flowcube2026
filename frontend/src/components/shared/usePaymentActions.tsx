@@ -17,7 +17,8 @@ import { getEntriesApi, convertExcessToAdvanceApi, createPaymentAdjustmentApi, v
 import type { PaymentRecord, PaymentEntry } from '@/api/payments'
 import { RegisterPaymentDialog } from '@/components/shared/payments/RegisterPaymentDialog'
 import { SettlementConfirmDialog } from '@/components/shared/payments/SettlementConfirmDialog'
-import { createRequestKey } from '@/lib/requestKey'
+import { useIdempotentSubmit } from '@/components/shared/payments/useIdempotentSubmit'
+import { queryKeys } from '@/lib/queryKeys'
 import { toast } from '@/lib/toast'
 
 /**
@@ -48,34 +49,45 @@ export function usePaymentActions(type: 1 | 2) {
   const [convertOpen, setConvertOpen] = useState(false)
   const [convertRemark, setConvertRemark] = useState('')
 
+  const convertSubmit = useIdempotentSubmit({ action: 'payment.excess.convert', prefix: 'convert-excess' })
+  const adjustSubmit = useIdempotentSubmit({ action: 'payment.adjust', prefix: 'pay-adjust' })
+
   const invalidateAll = () => {
-    qc.invalidateQueries({ queryKey: ['payments'] })
-    qc.invalidateQueries({ queryKey: ['payment-receipts'] })
+    qc.invalidateQueries({ queryKey: queryKeys.payments.all })
+    qc.invalidateQueries({ queryKey: queryKeys.payments.receipts })
   }
   const convertMut = useMutation({
-    mutationFn: () => convertExcessToAdvanceApi(selected!.id, { remark: convertRemark.trim() || undefined }, createRequestKey('convert-excess')),
+    mutationFn: () => convertExcessToAdvanceApi(selected!.id, { remark: convertRemark.trim() || undefined }, convertSubmit.keyRef.current),
     onSuccess: (res) => {
+      convertSubmit.settle()
       toast.success(`已转为${isPayable ? '供应商预付' : '客户预收'}余额 ${res.receiptNo}（${money(res.amount)}）`)
       setConvertOpen(false)
       setConvertRemark('')
       invalidateAll()
     },
-    onError: (e: Error) => toast.error(e.message || '转换失败'),
+    onError: (e: Error) => {
+      const outcome = convertSubmit.classify(e)
+      toast.error(outcome === 'uncertain' ? '网络超时或响应异常，原请求键已保留，重试将自动幂等防重' : (e.message || '转换失败'))
+    },
   })
   const adjustMut = useMutation({
     mutationFn: () => createPaymentAdjustmentApi(selected!.id, {
       adjustType,
       amount: Number(adjustAmount),
       reason: adjustReason.trim(),
-    }, createRequestKey('pay-adjust')),
+    }, adjustSubmit.keyRef.current),
     onSuccess: (res) => {
+      adjustSubmit.settle()
       toast.success(`账款调整单 ${res.adjustNo} 已生效`)
       setAdjustOpen(false)
       setAdjustAmount('')
       setAdjustReason('')
       invalidateAll()
     },
-    onError: (e: Error) => toast.error(e.message || '调整失败'),
+    onError: (e: Error) => {
+      const outcome = adjustSubmit.classify(e)
+      toast.error(outcome === 'uncertain' ? '网络超时或响应异常，原请求键已保留，重试将自动幂等防重' : (e.message || '调整失败'))
+    },
   })
   const voidMut = useMutation({
     mutationFn: (id: number) => voidManualPaymentApi(id),
@@ -86,7 +98,7 @@ export function usePaymentActions(type: 1 | 2) {
   const actionLabel = isPayable ? '登记付款' : '登记收款'
 
   const { data: entries, isPending, isPaused, isError, error, refetch } = useVisibleQuery({
-    queryKey: ['payment-entries', selected?.id],
+    queryKey: queryKeys.payments.entries(selected?.id),
     queryFn: () => getEntriesApi(selected!.id).then(r => r || []),
     enabled: !!selected && entriesOpen,
   })
@@ -97,14 +109,20 @@ export function usePaymentActions(type: 1 | 2) {
       list.push({
         label: isPayable ? '超付转预付余额' : '溢收转预收余额',
         afterMenuClose: true,
-        onClick: () => { setSelected(r); setConvertRemark(''); setConvertOpen(true) },
+        onClick: () => {
+          if (selected?.id !== r.id && !convertSubmit.isUncertain()) convertSubmit.settle()
+          setSelected(r); setConvertRemark(''); setConvertOpen(true)
+        },
       })
     }
     if (r.balance > 0 && can(PERMISSIONS.PAYMENT_CONFIRM)) {
       list.push({
         label: '坏账/折让调整',
         afterMenuClose: true,
-        onClick: () => { setSelected(r); setAdjustType('discount'); setAdjustAmount(String(r.balance)); setAdjustReason(''); setAdjustOpen(true) },
+        onClick: () => {
+          if (selected?.id !== r.id && !adjustSubmit.isUncertain()) adjustSubmit.settle()
+          setSelected(r); setAdjustType('discount'); setAdjustAmount(String(r.balance)); setAdjustReason(''); setAdjustOpen(true)
+        },
       })
     }
     if (!r.orderId && r.paidAmount === 0 && can(PERMISSIONS.PAYMENT_CONFIRM)) {

@@ -94,7 +94,20 @@ function syncManifestPublicKeyToDist() {
   }
   if (fs.existsSync(bundledPath)) {
     fs.copyFileSync(bundledPath, targetPath)
+    return
   }
+  if (process.env.ALLOW_UNSIGNED_UPDATE_MANIFEST === '1') {
+    console.warn('[build-frontend-bundle] ALLOW_UNSIGNED_UPDATE_MANIFEST=1 已开启，跳过注入更新清单公钥（仅限本机临时测试）')
+    return
+  }
+  console.error(
+    [
+      '[build-frontend-bundle] Electron 安装包构建必须注入更新清单 Ed25519 公钥，禁止构建无验签能力的正式包。',
+      '请配置环境变量 FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY（PEM 或 Base64 PEM），或放置 desktop/build/update-manifest-pubkey.pem。',
+      '仅本机临时测试可设置 ALLOW_UNSIGNED_UPDATE_MANIFEST=1 跳过此检查。',
+    ].join('\n'),
+  )
+  process.exit(1)
 }
 
 if (target === 'electron' && process.env.FLOWCUBE_SKIP_RENDERER_BUILD === '1') {

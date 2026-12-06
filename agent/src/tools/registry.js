@@ -7,6 +7,8 @@ export const R3_FORBIDDEN_CAPABILITIES = [
   { key: 'accounting_period_close_reopen', label: '会计期末结账 / 反结账', reason: '核心财务关账控制，须由财务负责人在会计核算页亲自操作' },
   { key: 'final_business_approval', label: '代为点击高危业务最终审批（如采购审批、授信特批、报废审批）', reason: '审批决策需有权人本人于审批中心完成，确认卡不等于业务审批' },
   { key: 'direct_warehouse_ship_or_pda_scan', label: '直接发货出库、PDA 扫码拣货/复核/调拨出入库', reason: '仓库现场实物作业需在 PDA 或发货台现场核验执行' },
+  { key: 'cash_settlement_and_refund', label: '资金收付款登记、应收核销与退款出账', reason: '涉及真实资金入账、账款核销与退款打款，须在财务收付款或退款页核对完整上下文后亲自操作' },
+  { key: 'in_flight_sale_adjustment', label: '已占库/执行期销售单在线改单', reason: '涉及在途拣货与预占联动，须在销售订单详情页核对履约状态后改单' },
 ];
 
 export const safeFnName = name => String(name).replace(/\./g, '__');

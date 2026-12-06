@@ -131,34 +131,10 @@ const R2_CONTRACT_CASES = [
     invalidBody: { expectedReserveFingerprint: 'not-a-64-hex-sha256' },
   },
   {
-    toolName: 'sale.adjust_items',
-    routerKey: 'sale', method: 'PUT', routePath: '/:id/adjust',
-    args: { saleOrderId: 501, items: [{ productId: 101, quantity: 12, unitPrice: 12.5 }], remark: '客户增购 2 个' },
-    invalidBody: {},
-  },
-  {
     toolName: 'purchase.create_draft',
     routerKey: 'purchase', method: 'POST', routePath: '/',
     args: { supplierId: 31, warehouseId: 1, items: [{ productId: 101, qty: 50, unitPrice: 7.2 }], remark: '契约测试' },
     invalidBody: {},
-  },
-  {
-    toolName: 'payments.record_receipt',
-    routerKey: 'payments', method: 'POST', routePath: '/receipts',
-    args: { customerId: 18, amount: 500, accountId: 1, paymentDate: '2026-11-30', remark: '货款' },
-    invalidBody: {},
-  },
-  {
-    toolName: 'payments.settle_allocations',
-    routerKey: 'payments', method: 'POST', routePath: '/receipts/:id/settle',
-    args: { receiptId: 601, allocations: [{ recordId: 901, amount: 500 }] },
-    invalidBody: { allocations: 'not-an-array' },
-  },
-  {
-    toolName: 'refunds.execute',
-    routerKey: 'refunds', method: 'POST', routePath: '/:id/execute',
-    args: { refundOrderId: 701 },
-    invalidBody: { expectedPreview: 'not-an-object' },
   },
   {
     toolName: 'returns.sale_create_draft',
@@ -190,6 +166,9 @@ test('全部已注册 R2 写工具必须 100% 纳入后端 Zod 契约守卫（�
   const registeredR2 = registry.listAll().filter(t => t.riskTier === 'R2').map(t => t.name).sort();
   const covered = R2_CONTRACT_CASES.map(c => c.toolName).sort();
   assert.deepEqual(covered, registeredR2);
+  for (const retired of ['sale.adjust_items', 'payments.record_receipt', 'payments.settle_allocations', 'refunds.execute']) {
+    assert.equal(registry.get(retired), null, `已下线的高危写工具 ${retired} 不得注册`);
+  }
 });
 
 for (const c of R2_CONTRACT_CASES) {
