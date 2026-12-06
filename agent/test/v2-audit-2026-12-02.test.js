@@ -349,10 +349,10 @@ test('F10: 内存会话存储的待核计数与删除保护与 proposalStatus �
 });
 
 // ─── F12 ──────────────────────────────────────────────────────────────────────
-test('F12: 小满人事工具使用正式权限 accounting.ledger.view 且工资单走复数路由 /api/hr/payrolls', async () => {
+test('F12: 小满人事工具使用独立权限 hr.payroll.view 且工资单走复数路由 /api/hr/payrolls', async () => {
   const tool = registry.get('operations.extended_query');
   const actor = makeActor({
-    permissions: ['assistant.use', 'accounting.ledger.view'], // 不含未登记的 hr.employee.view / hr.payroll.view
+    permissions: ['assistant.use', 'hr.payroll.view'],
   });
   const paths = [];
   const client = {
@@ -498,7 +498,7 @@ test('R1: GET /sessions、PATCH /sessions/:id/title 与 loop done 均脱敏旧�
 
 // ─── R2: accounting.query & operations.extended_query 账套回标一致 ─────────────
 test('R2: accounting.query 与账套级 operations.extended_query 省略 companyId 时按请求账套返回且显式参数一致', async () => {
-  const actor = makeActor({ companyId: 2, permissions: ['assistant.use', 'accounting.ledger.view'] });
+  const actor = makeActor({ companyId: 2, permissions: ['assistant.use', 'accounting.ledger.view', 'hr.payroll.view'] });
   const calls = [];
   const client = {
     companyId: 2,

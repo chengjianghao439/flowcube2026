@@ -7,17 +7,84 @@
  */
 
 const crypto = require('node:crypto')
+const { fork } = require('node:child_process')
 const path = require('node:path')
 const ExcelJS = require('exceljs')
-const mammoth = require('mammoth')
-const { PDFParse } = require('pdf-parse')
 const AppError = require('../../utils/AppError')
+const { preflightZip } = require('../import/importBudget')
 
 const ALLOWED_EXTS = new Set(['md', 'txt', 'csv', 'xlsx', 'docx', 'pdf'])
 const MAX_CHUNK_CHARS = 750
 const OVERLAP_CHARS = 80
 const MAX_SPREADSHEET_ROWS = 5000
 const MAX_STRUCTURED_CHUNKS = 500
+const KB_PARSE_LIMITS = Object.freeze({
+  uploadBytes: 20 * 1024 * 1024,
+  zipEntries: 512,
+  expandedBytes: 60 * 1024 * 1024,
+  entryBytes: 20 * 1024 * 1024,
+  compressionRatio: 100,
+  parseMs: 15000,
+  heapMb: 160,
+  maxExtractedChars: 500000,
+  maxSpreadsheetRows: MAX_SPREADSHEET_ROWS,
+  maxStructuredChunks: MAX_STRUCTURED_CHUNKS,
+  maxChunkChars: MAX_CHUNK_CHARS,
+})
+
+function kbBudgetError() {
+  return new AppError('知识文档超过安全解析预算（解压体积、条目数、正文长度或解析耗时超限），请拆分后再上传', 400, 'KB_FILE_BUDGET_EXCEEDED')
+}
+
+function kbInvalidFileError() {
+  return new AppError('知识文档格式无效或已损坏，无法解析', 400, 'KB_FILE_INVALID')
+}
+
+function preflightKnowledgeZip(buffer) {
+  try {
+    return preflightZip(buffer, KB_PARSE_LIMITS)
+  } catch (err) {
+    if (err?.code === 'IMPORT_BUDGET_EXCEEDED') throw kbBudgetError()
+    throw kbInvalidFileError()
+  }
+}
+
+async function runKnowledgeParseWorker(mode, buffer, { entries = null, timeoutMs = KB_PARSE_LIMITS.parseMs } = {}) {
+  return new Promise((resolve, reject) => {
+    const worker = fork(path.join(__dirname, 'knowledgeParseWorker.js'), [], {
+      execArgv: [`--max-old-space-size=${KB_PARSE_LIMITS.heapMb}`],
+      env: { NODE_ENV: process.env.NODE_ENV || 'development' },
+      stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+      serialization: 'advanced',
+    })
+    let result
+    let error
+    let settled = false
+    const timer = setTimeout(() => {
+      error = kbBudgetError()
+      worker.kill('SIGKILL')
+    }, Math.max(100, Math.min(Number(timeoutMs) || KB_PARSE_LIMITS.parseMs, KB_PARSE_LIMITS.parseMs)))
+    const finish = (exitCode) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (error) reject(error)
+      else if (!result || exitCode !== 0) reject(kbBudgetError())
+      else if (!result.ok) reject(result.error === 'KB_FILE_BUDGET_EXCEEDED' ? kbBudgetError() : kbInvalidFileError())
+      else resolve(result.payload)
+    }
+    worker.once('message', (msg) => { result = msg })
+    worker.once('error', () => { error = kbInvalidFileError(); worker.kill('SIGKILL') })
+    worker.once('exit', finish)
+    worker.once('close', finish)
+    worker.send({ mode, buffer, entries, limits: KB_PARSE_LIMITS }, (sendErr) => {
+      if (sendErr) {
+        error ||= kbInvalidFileError()
+        worker.kill('SIGKILL')
+      }
+    })
+  })
+}
 
 function detectExtension(filename) {
   const ext = path.extname(String(filename || '')).replace(/^\./, '').toLowerCase()
@@ -42,16 +109,6 @@ function assertFileMagic(ext, buffer) {
       throw new AppError(`文件内容与 .${ext} 格式不符`, 400, 'KB_FILE_MAGIC_INVALID')
     }
   }
-}
-
-function normalizeCellValue(val) {
-  if (val == null) return ''
-  if (typeof val === 'object') {
-    if (val.text != null) return String(val.text).trim()
-    if (Array.isArray(val.richText)) return val.richText.map(r => r.text || '').join('').trim()
-    if (val.result != null) return String(val.result).trim()
-  }
-  return String(val).trim()
 }
 
 function parseCsvText(rawText) {
@@ -115,49 +172,8 @@ async function extractTextFromSpreadsheet(ext, buffer) {
     return { markdown: mdLines.join('\n'), structuredChunks }
   }
 
-  const wb = new ExcelJS.Workbook()
-  await wb.xlsx.load(buffer)
-  const mdSections = []
-  const structuredChunks = []
-  wb.eachSheet(ws => {
-    const rows = []
-    ws.eachRow(row => {
-      const vals = []
-      row.eachCell({ includeEmpty: true }, (cell, colNumber) => {
-        vals[colNumber - 1] = normalizeCellValue(cell.value)
-      })
-      if (vals.some(v => v !== '')) rows.push(vals)
-    })
-    if (!rows.length) return
-    const headers = rows[0]
-    mdSections.push(`## ${ws.name}`)
-    let batchLines = []
-    let batchMeta = []
-    const flushBatch = (partIndex) => {
-      if (!batchLines.length) return
-      structuredChunks.push({
-        heading: `${ws.name}${partIndex > 1 ? `（第 ${partIndex} 段）` : ''}`,
-        content: batchLines.join('\n'),
-        meta: { sheetName: ws.name, headers, rowCount: batchLines.length, sample: batchMeta[0] || null },
-      })
-      batchLines = []
-      batchMeta = []
-    }
-    let part = 1
-    rows.slice(1).forEach(cells => {
-      const pairs = headers.map((h, i) => [h || `列${i + 1}`, cells[i] || '']).filter(([, v]) => v !== '')
-      if (!pairs.length) return
-      const lineText = pairs.map(([k, v]) => `${k}：${v}`).join('；')
-      mdSections.push(`- ${lineText}`)
-      if (batchLines.join('\n').length + lineText.length > MAX_CHUNK_CHARS && batchLines.length > 0) {
-        flushBatch(part++)
-      }
-      batchLines.push(lineText)
-      batchMeta.push(Object.fromEntries(pairs))
-    })
-    flushBatch(part)
-  })
-  return { markdown: mdSections.join('\n'), structuredChunks }
+  const entries = preflightKnowledgeZip(buffer)
+  return runKnowledgeParseWorker('xlsx', buffer, { entries })
 }
 
 /**
@@ -260,8 +276,8 @@ async function parseUploadedFile(filename, buffer) {
   }
 
   if (ext === 'docx') {
-    const result = await mammoth.extractRawText({ buffer })
-    const markdown = String(result?.value || '').trim()
+    const entries = preflightKnowledgeZip(buffer)
+    const { markdown } = await runKnowledgeParseWorker('docx', buffer, { entries })
     if (!markdown) {
       return { ext, fileSha256: digest, markdown: '', chunks: [], parseStatus: 'failed', parseError: 'Word 文档未提取到有效文字内容' }
     }
@@ -269,24 +285,18 @@ async function parseUploadedFile(filename, buffer) {
   }
 
   if (ext === 'pdf') {
-    const parser = new PDFParse({ data: buffer })
-    try {
-      const result = await parser.getText()
-      const markdown = String(result?.text || '').trim()
-      if (!markdown) {
-        return {
-          ext,
-          fileSha256: digest,
-          markdown: '',
-          chunks: [],
-          parseStatus: 'failed',
-          parseError: '未能从 PDF 中提取到文字（可能是纯图片扫描件），请先转为文字版 PDF、Word 或 Excel 后再导入',
-        }
+    const { markdown } = await runKnowledgeParseWorker('pdf', buffer)
+    if (!markdown) {
+      return {
+        ext,
+        fileSha256: digest,
+        markdown: '',
+        chunks: [],
+        parseStatus: 'failed',
+        parseError: '未能从 PDF 中提取到文字（可能是纯图片扫描件），请先转为文字版 PDF、Word 或 Excel 后再导入',
       }
-      return { ext, fileSha256: digest, markdown, chunks: chunkMarkdownText(markdown, path.basename(filename, '.pdf')), parseStatus: 'ready', parseError: null }
-    } finally {
-      if (typeof parser.destroy === 'function') await parser.destroy().catch(() => {})
     }
+    return { ext, fileSha256: digest, markdown, chunks: chunkMarkdownText(markdown, path.basename(filename, '.pdf')), parseStatus: 'ready', parseError: null }
   }
 
   throw new AppError('不支持的文件格式', 400, 'KB_FILE_TYPE_INVALID')
@@ -367,17 +377,10 @@ async function parseCategoryImportWorkbook(filename, buffer, categories) {
   if (ext === 'csv') {
     rawRows = parseCsvText(buffer.toString('utf8'))
   } else {
-    const wb = new ExcelJS.Workbook()
-    await wb.xlsx.load(buffer)
-    const ws = wb.worksheets[0]
-    if (!ws) throw new AppError('表格中缺少工作表', 400, 'KB_IMPORT_EMPTY')
-    ws.eachRow(row => {
-      const vals = []
-      row.eachCell({ includeEmpty: true }, (cell, colNumber) => {
-        vals[colNumber - 1] = normalizeCellValue(cell.value)
-      })
-      if (vals.some(v => v !== '')) rawRows.push(vals)
-    })
+    const entries = preflightKnowledgeZip(buffer)
+    const parsed = await runKnowledgeParseWorker('category-import-xlsx', buffer, { entries })
+    if (parsed.missingSheet) throw new AppError('表格中缺少工作表', 400, 'KB_IMPORT_EMPTY')
+    rawRows = parsed.rawRows
   }
 
   if (rawRows.length < 2) {
@@ -497,6 +500,7 @@ async function buildCategoryImportTemplateBuffer(categories = []) {
 
 module.exports = {
   ALLOWED_EXTS,
+  KB_PARSE_LIMITS,
   detectExtension,
   chunkMarkdownText,
   parseUploadedFile,

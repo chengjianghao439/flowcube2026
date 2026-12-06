@@ -446,6 +446,21 @@ test('Wave3: 桌面更新清单免费 Ed25519 离线签名、release-desktop 签
     updateMod.fetchUpdateManifest('https://erp.example.test'),
     /更新清单离线签名校验失败/,
   )
+
+  // 缺失内置公钥时也必须 fail-closed 拒绝更新，绝不静默跳过验签
+  fs.unlinkSync(path.join(resDir, 'renderer', 'update-manifest-pubkey.pem'))
+  nextManifest = {
+    version: '2.3.4',
+    sha256: exeSha,
+    filename: 'FlowCube-Setup-2.3.4.exe',
+    url: 'https://erp.example.test/versions/v2.3.4/FlowCube-Setup-2.3.4.exe',
+    signature: latest1.signature,
+    signatureAlg: latest1.signatureAlg,
+  }
+  await assert.rejects(
+    updateMod.fetchUpdateManifest('https://erp.example.test'),
+    /缺少可信更新清单公钥/,
+  )
 })
 
 test('Wave3: 正式包打印凭据强制 HTTPS，show-message-box 严格校验白名单与边界', () => {
@@ -897,4 +912,31 @@ test('Round2-PR3: 迁移312/对账解锁/0应发社保/PDA与桌面原生守卫'
   const updJava = fs.readFileSync(path.join(ROOT, 'frontend/android/app/src/main/java/com/flowcube/pda/PdaAppUpdatePlugin.java'), 'utf8')
   assert.match(updJava, /public void getStatus\(PluginCall call\)/)
   assert.match(updJava, /public void cancelDownload\(PluginCall call\)/)
+})
+
+test('Batch1: operation_requests 过期清理按批循环删除并遵守低 IO 限流与停机排空', async () => {
+  const calls = []
+  let draining = false
+  const batches = [500, 500, 120]
+  const opReq = loadModuleInVm('backend/src/utils/operationRequest.js', {
+    './runtimeLifecycle': { lifecycle: { isDraining: () => draining, startTask() {} } },
+    '../config/db': {
+      pool: {
+        query: async (_sql, params) => {
+          calls.push(params)
+          return [{ affectedRows: batches.shift() ?? 0 }]
+        },
+      },
+    },
+    './AppError': class AppError extends Error {},
+  })
+  const deleted = await opReq.cleanupExpiredRequests({ ttlDays: 7, batchSize: 500, maxBatches: 10, pauseMs: 1 })
+  assert.equal(deleted, 1120)
+  assert.equal(calls.length, 3, '满批时持续循环，不足一批即停止')
+
+  draining = true
+  calls.length = 0
+  const stopped = await opReq.cleanupExpiredRequests({ ttlDays: 7, batchSize: 500, maxBatches: 10, pauseMs: 1 })
+  assert.equal(stopped, 0)
+  assert.equal(calls.length, 0)
 })

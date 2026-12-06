@@ -21,6 +21,7 @@ import { groupPurchaseQuantities, purchaseDraftLineAmount, restorePurchaseEntryP
 import { usePurchaseEditEntry } from './usePurchaseEditEntry'
 import { VirtualTableBody, VIRTUAL_TABLE_THRESHOLD } from '@/components/shared/VirtualTableBody'
 import { buildWorkspaceTabRegistrationFromPath } from '@/router/workspaceRouteMeta'
+import { isUncertainError } from '@/components/shared/payments/useIdempotentSubmit'
 /**
  * PurchaseFormPage — 采购单新建 / 查看页面（独立路由）
  *
@@ -761,6 +762,7 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
   const rejectReasonId = useId()
   const [rejectOpen, setRejectOpen] = useState(false)
   const [rejectReason, setRejectReason] = useState('')
+  const inboundReqRef = useRef<{ poId: number; key: string } | null>(null)
 
   function ask(
     title: string, description: string,
@@ -806,13 +808,19 @@ function DetailView({ purchaseId, closeTab, tabPath }: { purchaseId: number; clo
   async function handleQuickCreateInbound() {
     if (!order || creatingInbound) return
     setCreatingInbound(true)
+    const requestKey = inboundReqRef.current?.poId === order.id
+      ? inboundReqRef.current.key
+      : createRequestKey('inbound-from-po')
+    inboundReqRef.current = { poId: order.id, key: requestKey }
     try {
-      const res = await createInboundTaskApi({ poId: order.id }, undefined, createRequestKey('inbound-from-po'))
+      const res = await createInboundTaskApi({ poId: order.id }, undefined, requestKey)
+      inboundReqRef.current = null
       toast.success(`已创建收货订单 ${res.taskNo}`)
       const path = `/inbound-tasks/${res.taskId}`
       useWorkspaceStore.getState().addTab({ key: path, path, title: res.taskNo })
       navigate(path)
-    } catch {
+    } catch (err) {
+      if (!isUncertainError(err)) inboundReqRef.current = null
       // 全局拦截器已提示原因（如已有未完结任务），引导用户按需手动合单建单
     } finally {
       setCreatingInbound(false)

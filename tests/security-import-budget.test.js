@@ -116,3 +116,23 @@ test('HTTP admission rejects before allocation and releases both completed and a
     releases[1](); releases[2](); assert.equal((await second).status, 200); assert.equal((await third).status, 200)
   } finally { for (const release of releases) release(); await new Promise(resolve => server.close(resolve)) }
 })
+
+test('knowledge parser parses valid XLSX in isolated worker and rejects high-ratio ZIP bombs before inflation', async () => {
+  const kbParser = require('../backend/src/modules/knowledge/knowledge.parser')
+  const categories = [{ id: 1, name: '百隆', level: 1, path: '', status: 1 }]
+  const templateBuf = await kbParser.buildCategoryImportTemplateBuffer(categories)
+  const parsedUpload = await kbParser.parseUploadedFile('kb-template.xlsx', templateBuf)
+  assert.equal(parsedUpload.parseStatus, 'ready')
+  assert.ok(parsedUpload.chunks.length >= 1)
+
+  const parsedImport = await kbParser.parseCategoryImportWorkbook('kb-template.xlsx', templateBuf, categories)
+  assert.equal(parsedImport.errors.length, 0)
+  assert.equal(parsedImport.validEntries.length, 1)
+
+  const bombZip = new JSZip()
+  bombZip.file('word/document.xml', 'A'.repeat(2 * 1024 * 1024))
+  const bombBuf = await bombZip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE', compressionOptions: { level: 9 } })
+  await assert.rejects(kbParser.parseUploadedFile('bomb.docx', bombBuf), e => e.code === 'KB_FILE_BUDGET_EXCEEDED')
+  await assert.rejects(kbParser.parseUploadedFile('bomb.xlsx', bombBuf), e => e.code === 'KB_FILE_BUDGET_EXCEEDED')
+  await assert.rejects(kbParser.parseCategoryImportWorkbook('bomb.xlsx', bombBuf, categories), e => e.code === 'KB_FILE_BUDGET_EXCEEDED')
+})

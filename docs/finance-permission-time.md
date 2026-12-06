@@ -735,3 +735,9 @@ FIN01补正：结账完整性采购builder在来源断言前，仅取本期业�
   - **HR 工资管理（`/hr/payroll`）**：保留员工档案、社保比例、工资单建单/录入/个税累计预扣核算/月末计提标记（`accrued_at`）/工资发放（强制选定资金账户并写入 `finance_account_transactions biz_type=8`）；`calculatePayroll` 与 `payPayroll` 事务头行锁 `acct_companies` 保持同账套跨月核算串行、避免死锁。
   - **轻量订单开票跟踪工作台（`/accounting/invoices` & `/api/accounting/invoices/*`）**：`finance_accounts.require_invoice`（默认 `0`）用于在「财务 → 账户管理」勾选需要开票/收票的资金账户（如对公基本户，支持多选）。`GET /api/accounting/invoices/order-tracking` 实时汇总经由 `require_invoice = 1` 账户发生收付款的销售单与采购单，按指定账户实收/实付净额（`designatedPaid`）作为待开票基准并与有效发票（单单直挂 + `fin_invoice_allocations` 多单分摊不双计）比对，展示 `unbilled / partial / billed / exempt` 状态；支持勾选 `includeUnpaid=1` 提前给未打款订单登记开票（先票后款），支持 `POST /api/accounting/invoices/order-exempt` 标记单据级 `invoice_exempt`（校验仓库范围）。发票号码 `invoiceNo` 选填（留空落 `NULL`，填号仍受唯一索引防重保护）；进项发票允许从 `status = 1` 直接红冲至 `status = 4`。
 - **导航与回归**：顶部菜单移除「会计」分组与全部退场页面，「财务」菜单保留日常财务页、「发票管理」（挂载轻量 `InvoiceTrackingPage`）与「工资管理」。回归见 `tests/finance-full-loop-guards.test.js`、`tests/prelaunch-hr.smoke.test.js`、`tests/round2-payroll.smoke.test.js`、`tests/invoice-quota.smoke.test.js` 与 `frontend/src/pages/accounting/invoices/InvoiceTrackingPage.test.tsx`。
+
+
+### 2026-12-06 轻量工资权限与小满写操作边界收口
+
+- **HR 工资权限脱钩旧会计**：新增独立权限码 `hr.payroll.view` / `hr.payroll.manage`（`backend/src/constants/permissions.js`、`frontend/src/lib/permission-codes.ts`），HR 路由（`hr.routes.js`）、前端工资页及小满人事查询统一切换至该组权限；迁移 `320_seed_hr_payroll_permissions.sql` 幂等继承既有角色的 `accounting.ledger.view` / `accounting.voucher.manage` 授权（排除 `smoke_limited`）。
+- **小满写操作按方案 B 收口**：下线 `payments.record_receipt`、`payments.settle_allocations`、`refunds.execute` 与 `sale.adjust_items`，保留只读查询、6 项草稿制单与 `sale.reserve` 占库，真实资金入账/核销/退款出账与在途销售改单纳入 `R3_FORBIDDEN_CAPABILITIES` 并引导至正式页面办理。

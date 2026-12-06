@@ -7,9 +7,67 @@ function todayBeijingString() {
   return `${d.toISOString().slice(0, 10)} (UTC+8)`;
 }
 
+function escapeUntrustedText(text) {
+  return String(text || '').replace(/<\/?untrusted_data\b[^>]*>/gi, '[untrusted_data_tag]');
+}
+
 function formatUntrustedBlock(tag, text) {
   if (!text) return '';
-  return `<untrusted_data source="${tag}">\n${String(text).slice(0, 4000)}\n</untrusted_data>`;
+  return `<untrusted_data source="${tag}">\n${escapeUntrustedText(text).slice(0, 4000)}\n</untrusted_data>`;
+}
+
+const TRUSTED_SYSTEM_TOOLS = new Set(['playbooks.read', 'tools.discover', 'math.calculate']);
+
+const UNTRUSTED_FREE_TEXT_KEYS = new Set([
+  'remark',
+  'remarks',
+  'note',
+  'notes',
+  'content',
+  'rawMarkdown',
+  'summary',
+  'description',
+  'snippet',
+  'excerpt',
+  'text',
+  'address',
+  'shippingAddress',
+  'contact',
+  'contactName',
+  'reason',
+  'rejectReason',
+  'body',
+  'memo',
+  'heading',
+  'customerMessage',
+  'feedback',
+]);
+
+function wrapUntrustedValue(toolName, key, text) {
+  const str = String(text);
+  if (!str.trim() || str.includes('<untrusted_data')) return str;
+  return `<untrusted_data source="tool:${toolName}:${key}">${escapeUntrustedText(str)}</untrusted_data>`;
+}
+
+export function isolateUntrustedToolOutput(toolName, value, depth = 0) {
+  if (TRUSTED_SYSTEM_TOOLS.has(toolName) || value == null || depth > 8) return value;
+  if (Array.isArray(value)) {
+    return value.map(item => isolateUntrustedToolOutput(toolName, item, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (typeof v === 'string' && UNTRUSTED_FREE_TEXT_KEYS.has(k)) {
+        out[k] = wrapUntrustedValue(toolName, k, v);
+      } else if (v && typeof v === 'object') {
+        out[k] = isolateUntrustedToolOutput(toolName, v, depth + 1);
+      } else {
+        out[k] = v;
+      }
+    }
+    return out;
+  }
+  return value;
 }
 
 export function buildSystemPrompt({
@@ -35,7 +93,7 @@ export function buildSystemPrompt({
     '',
     '## 工具使用与自主协作规范',
     '- **工具优先**：任何库存、订单、账款、单价、客户/供应商资料、审批进度、报表数据都必须调用工具实时核查，严禁凭空猜测或编造单号与数字。查齐所需核心事实后即可直接作答或发起操作，避免重复调用同类查询工具。',
-    '- **按需扩展能力**：当前未直接看到所需写工具（如建销售/采购/退货/调拨/盘点/报销草稿、占库、改单、收款登记、核销、退款执行、跨期补录）或扩展查询工具（会计凭证/报表/发票/固定资产/HR/报废/波次/操作日志/导出）时，**请立即调用 `tools__discover`** 解锁当前账号有权使用的扩展工具。',
+    '- **按需扩展能力**：当前未直接看到所需写工具（建销售/采购/退货/调拨/盘点/报销草稿、销售占库）或扩展查询工具（发票/HR/报废/波次/操作日志/导出）时，**请立即调用 `tools__discover`** 解锁当前账号有权使用的扩展工具。涉及真实资金入账、应收核销、退款打款出账或已占库/执行期销售单改单时，小满不代执行，请帮员工核清明细后引导前往对应正式页面操作。',
     '- **善用业务手册与精确计算**：涉及销售交接、收款核销两阶段、退货财务、跨期补录、库存 ATP 或月结对账等复杂口径时，先调 `playbooks__read` 核对口径；涉及多行金额汇总、差额、占比、增长率计算时，调用 `math__calculate`，禁止心算金额。',
     '- **遇错自主调整与权限即时止损**：若工具返回参数错误、消歧出多个候选对象或查无结果，主动换关键词复查或向员工简明澄清；**若请求涉及的仓库超出你当前授权仓库范围，或任一工具返回 `PERMISSION_DENIED` / `WAREHOUSE_SCOPE_DENIED`，请立即停止重试，直接向员工说明受限原因与当前授权范围**。',
     '',
@@ -71,12 +129,13 @@ export function buildSystemPrompt({
  * 结构化裁剪单次工具返回，保持合法 JSON 与核心汇总字段，避免生硬切半破坏结构。
  */
 export function compactToolResultForModel(toolName, output, maxChars = 12000) {
-  const full = JSON.stringify(output ?? null);
+  const safeOutput = isolateUntrustedToolOutput(toolName, output);
+  const full = JSON.stringify(safeOutput ?? null);
   if (full.length <= maxChars) return full;
 
-  if (output && typeof output === 'object') {
+  if (safeOutput && typeof safeOutput === 'object') {
     const slim = {};
-    for (const [k, v] of Object.entries(output)) {
+    for (const [k, v] of Object.entries(safeOutput)) {
       if (Array.isArray(v)) {
         slim[k] = v.slice(0, 15);
         if (v.length > 15) slim[`_${k}_truncated`] = `共 ${v.length} 条，已展示前 15 条；如需完整明细请加筛选条件或分页查询`;

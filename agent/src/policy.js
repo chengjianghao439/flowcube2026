@@ -155,7 +155,13 @@ function validateProposalForApproval(proposal, { actor, revision, registry }) {
   if (proposal.status === 'rejected' || proposal.status === 'failed') {
     throw failure(409, 'PROPOSAL_ALREADY_CLOSED', `该操作已处于 ${proposal.status} 状态，无法再次确认`);
   }
-  if (revision != null && Number(revision) !== Number(proposal.revision)) {
+  const parsedRevision = Number(revision);
+  if (revision == null || revision === '' || !Number.isInteger(parsedRevision) || parsedRevision < 1) {
+    throw failure(400, 'PREVIEW_REVISION_REQUIRED', '确认执行必须携带当前预览版本号（revision），请刷新确认卡后再提交', {
+      proposal: sanitizeProposalForClient(proposal),
+    });
+  }
+  if (parsedRevision !== Number(proposal.revision)) {
     throw failure(409, 'PREVIEW_REVISION_CONFLICT', '预览已更新，请先核对最新版本后再确认', { proposal: sanitizeProposalForClient(proposal) });
   }
   return { ready: true, proposal, tool };
@@ -189,7 +195,7 @@ export async function approveProposal({ store, client, actor, proposalId, revisi
   assertActorWarehouseSnapshot(actor, fresh.warehouseIdsSnapshot);
 
   // 第三阶段（短事务行锁 CAS，零外部 HTTP）：复核期间未被并发确认/改版/删会话，再置为 executing 或刷新预览
-  const expectedRevision = revision != null ? Number(revision) : Number(precheck.proposal.revision);
+  const expectedRevision = Number(revision);
   const gateOutcome = await store.withProposalLock(proposalId, actor.id, async (proposal, update) => {
     const recheck = validateProposalForApproval(proposal, { actor, revision: expectedRevision, registry });
     if (recheck.shortCircuit || recheck.needsRecovery) return recheck;

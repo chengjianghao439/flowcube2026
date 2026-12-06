@@ -29,6 +29,9 @@ function fixture(t) {
   for (const [, ref] of instructions.matchAll(/(?:^|[\s`(])(docs\/[A-Za-z0-9._/-]+\.md)/g)) {
     write(ref, '主题说明')
   }
+  for (const [, ref] of instructions.matchAll(/`([A-Za-z0-9_./-]+\.(?:js|cjs|mjs|ts|tsx|sh|sql|yml))`/g)) {
+    if (!ref.startsWith('/')) write(ref, '')
+  }
   write('docs/verification-commands.md', '# 验证\n\n## 仓库守卫索引\n\n- `npm run test:agents-md-guard`\n')
   write('docs/project-working-guide.md', '# 工作指南\n\n[根规则](../AGENTS.md)\n')
   write('backend/src/example.js', '')
@@ -100,4 +103,14 @@ test('共享交接指南的相对链接必须能在仓库内读到', t => {
   const { status, output } = run()
   assert.equal(status, 1, output)
   assert.match(output, /docs\/project-working-guide\.md.*local-only\.md/)
+})
+
+test('AGENTS.md 引用已删除的源码、测试路径或不存在的 npm 脚本时守卫必须失败', t => {
+  const { run, write } = fixture(t)
+  write('AGENTS.md', `${instructions}\n- 已下线模块（\`deleted-voucher-engine.js\`、` + '`tests/retired.smoke.test.js`' + '、`smoke:retired-missing`）\n')
+  const { status, output } = run()
+  assert.equal(status, 1, output)
+  assert.match(output, /deleted-voucher-engine\.js/)
+  assert.match(output, /tests\/retired\.smoke\.test\.js/)
+  assert.match(output, /smoke:retired-missing/)
 })

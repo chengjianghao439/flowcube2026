@@ -368,3 +368,9 @@ Windows RAW 打印直接运行安装包 `app.asar.unpacked/lib/print-zpl-raw.ps1
 
 - **Windows ZPL 多份单进程批打**：`desktop/lib/print-zpl-raw.ps1` 支持 `-Copies` 参数，在同一 PowerShell 进程内只编译一次 `Add-Type` P/Invoke 并在循环中提交全部份数；`desktop/lib/localPrint.js` 标记 `printZpl.supportsBatchCopies = os.platform() === 'win32'`，`desktop/lib/printBudget.js` 在此模式下单次传入全部 `copies`（非 Windows 与无标记回调保持逐份调用兼容）。物理出纸效果须在 Windows 真机验收。
 - **窗口状态记忆与定期查更新**：`desktop/main.js` 与 `desktop/lib/windowState.js` 将窗口坐标、尺寸与最大化状态持久化至 `userData/window-state.json`，无论首次启动还是恢复历史坐标均按 `workArea`（扣除任务栏/Dock）钳制尺寸、坐标及 `minWidth/minHeight`（防止小屏或 125%/150%/175% 缩放下 `minHeight: 640` 顶穿任务栏）；`ready-to-show` 先 `win.show()` 再按需 `win.maximize()`，并在 Windows 最大化后持续比对 `getContentBounds()` 与 `workArea`，若系统/DPI 导致客户区仍溢出任务栏则通过 `flowcube:workarea-inset` 向壳层注入精确安全内边距；安装包模式在首次延迟检查外追加每 4 小时定期复查更新（`.unref()` 不阻止退出）。回归见 `tests/wave4-desktop-and-batch.test.js`、`tests/audit-desktop.test.js`。
+
+
+### 2026-12-06 安全与门禁加固（Batch 1）
+
+- **桌面更新清单验签 fail-closed**：`desktop/lib/updateCheck.js` 在未加载到内置/环境 Ed25519 公钥时直接拒绝更新，不再静默跳过验签；`scripts/build-frontend-bundle.js` 构建 Electron 包时强制要求 `FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY`（或随包公钥文件），仅本机临时测试可用 `ALLOW_UNSIGNED_UPDATE_MANIFEST=1` 跳过。回归见 `tests/audit-desktop.test.js`、`tests/wave1-hardening-guards.test.js`。
+- **PR CI 补齐前端生产构建门禁**：`.github/workflows/test.yml` 的 `static` 作业在 `tsc -p frontend/tsconfig.app.json --noEmit` 后新增 `npm --prefix frontend run build`。

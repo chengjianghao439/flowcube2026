@@ -43,20 +43,20 @@ const socialRatesSchema = z.object({
 router.use(authMiddleware)
 router.use(companyScope)
 // 员工
-router.get('/employees',       requirePermission(PERMISSIONS.ACCOUNTING_LEDGER_VIEW), ctrl.employeeList)
-router.post('/employees',      requirePermission(PERMISSIONS.ACCOUNTING_VOUCHER_MANAGE), validateBody(employeeSchema), ctrl.employeeCreate)
-router.put('/employees/:id',   requirePermission(PERMISSIONS.ACCOUNTING_VOUCHER_MANAGE), validateParams(idSchema), validateBody(employeeSchema.partial().extend({ status: z.number().int().min(1).max(2).optional(), isActive: z.boolean().optional() })), ctrl.employeeUpdate)
+router.get('/employees',       requirePermission(PERMISSIONS.HR_PAYROLL_VIEW), ctrl.employeeList)
+router.post('/employees',      requirePermission(PERMISSIONS.HR_PAYROLL_MANAGE), validateBody(employeeSchema), ctrl.employeeCreate)
+router.put('/employees/:id',   requirePermission(PERMISSIONS.HR_PAYROLL_MANAGE), validateParams(idSchema), validateBody(employeeSchema.partial().extend({ status: z.number().int().min(1).max(2).optional(), isActive: z.boolean().optional() })), ctrl.employeeUpdate)
 // 社保公积金费率配置
-router.get('/social-rates',    requirePermission(PERMISSIONS.ACCOUNTING_LEDGER_VIEW), ctrl.socialRatesGet)
-router.put('/social-rates',    requirePermission(PERMISSIONS.ACCOUNTING_VOUCHER_MANAGE), validateBody(socialRatesSchema), ctrl.socialRatesSave)
+router.get('/social-rates',    requirePermission(PERMISSIONS.HR_PAYROLL_VIEW), ctrl.socialRatesGet)
+router.put('/social-rates',    requirePermission(PERMISSIONS.HR_PAYROLL_MANAGE), validateBody(socialRatesSchema), ctrl.socialRatesSave)
 // 工资单
-router.get('/payrolls',        requirePermission(PERMISSIONS.ACCOUNTING_LEDGER_VIEW), ctrl.payrollList)
-router.post('/payrolls',       requirePermission(PERMISSIONS.ACCOUNTING_VOUCHER_MANAGE), validateBody(payrollSchema), ctrl.payrollCreate)
-router.get('/payrolls/:id', requirePermission(PERMISSIONS.ACCOUNTING_LEDGER_VIEW), validateParams(idSchema), ctrl.payrollGet)
-router.patch('/payrolls/:id/lines/:lineId', requirePermission(PERMISSIONS.ACCOUNTING_VOUCHER_MANAGE), validateParams(lineIdSchema), validateBody(lineSchema), ctrl.payrollLineUpdate)
-router.put('/payrolls/:id/lines', requirePermission(PERMISSIONS.ACCOUNTING_VOUCHER_MANAGE), validateParams(idSchema), validateBody(batchLinesSchema), ctrl.payrollLinesBatchUpdate)
-router.post('/payrolls/:id/calculate', requirePermission(PERMISSIONS.ACCOUNTING_VOUCHER_MANAGE), validateParams(idSchema), ctrl.payrollCalculate)
-router.post('/payrolls/:id/accrue', requirePermission(PERMISSIONS.ACCOUNTING_VOUCHER_MANAGE), validateParams(idSchema), ctrl.payrollAccrue)
-router.post('/payrolls/:id/pay', requirePermission(PERMISSIONS.ACCOUNTING_VOUCHER_MANAGE), validateParams(idSchema), validateBody(paySchema), ctrl.payrollPay)
+router.get('/payrolls',        requirePermission(PERMISSIONS.HR_PAYROLL_VIEW), ctrl.payrollList)
+router.post('/payrolls',       requirePermission(PERMISSIONS.HR_PAYROLL_MANAGE), validateBody(payrollSchema), ctrl.payrollCreate)
+router.get('/payrolls/:id', requirePermission(PERMISSIONS.HR_PAYROLL_VIEW), validateParams(idSchema), ctrl.payrollGet)
+router.patch('/payrolls/:id/lines/:lineId', requirePermission(PERMISSIONS.HR_PAYROLL_MANAGE), validateParams(lineIdSchema), validateBody(lineSchema), ctrl.payrollLineUpdate)
+router.put('/payrolls/:id/lines', requirePermission(PERMISSIONS.HR_PAYROLL_MANAGE), validateParams(idSchema), validateBody(batchLinesSchema), ctrl.payrollLinesBatchUpdate)
+router.post('/payrolls/:id/calculate', requirePermission(PERMISSIONS.HR_PAYROLL_MANAGE), validateParams(idSchema), ctrl.payrollCalculate)
+router.post('/payrolls/:id/accrue', requirePermission(PERMISSIONS.HR_PAYROLL_MANAGE), validateParams(idSchema), ctrl.payrollAccrue)
+router.post('/payrolls/:id/pay', requirePermission(PERMISSIONS.HR_PAYROLL_MANAGE), validateParams(idSchema), validateBody(paySchema), ctrl.payrollPay)
 
 module.exports = router

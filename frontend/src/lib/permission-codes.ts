@@ -203,6 +203,8 @@ export const PERMISSIONS = {
   ACCOUNTING_LEDGER_VIEW: 'accounting.ledger.view',
   INVOICE_VIEW: 'invoice.view',
   INVOICE_MANAGE: 'invoice.manage',
+  HR_PAYROLL_VIEW: 'hr.payroll.view',
+  HR_PAYROLL_MANAGE: 'hr.payroll.manage',
 
   USER_VIEW: 'user.view',
   USER_CREATE: 'user.create',
@@ -418,6 +420,8 @@ export const PERMISSION_GROUPS: Array<{ group: string; items: Array<{ code: Perm
       { code: PERMISSIONS.FINANCE_EXPENSE_APPROVE, label: '审批费用报销' },
       { code: PERMISSIONS.FINANCE_EXPENSE_PAY, label: '报销付款' },
       { code: PERMISSIONS.FINANCE_EXPENSE_CATEGORY_MANAGE, label: '管理报销分类' },
+      { code: PERMISSIONS.HR_PAYROLL_VIEW, label: '查看员工与工资单' },
+      { code: PERMISSIONS.HR_PAYROLL_MANAGE, label: '维护员工/社保费率与发薪' },
       { code: PERMISSIONS.FINANCE_EXPENSE_VIEW_ALL, label: '查看全部报销' },
       { code: PERMISSIONS.FINANCE_PERIOD_BACKFILL, label: '申请跨期补录' },
       { code: PERMISSIONS.FINANCE_PERIOD_BACKFILL_APPROVE, label: '审批跨期补录' },

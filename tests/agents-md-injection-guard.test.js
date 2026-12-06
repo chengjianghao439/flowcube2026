@@ -42,14 +42,18 @@ const REQUIRED_RED_LINES = [
 
 // 只遍历 Git 项目文件所在目录及其父级。直接检查这些目录的规则文件，
 // 因此被忽略的本机 override 仍会被发现，第三方依赖和构建产物不会被扫入。
-function projectDirectories() {
+function projectFiles() {
   const files = execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard', '-z'], {
     cwd: ROOT,
     encoding: 'utf8',
     maxBuffer: 16 * 1024 * 1024,
   })
+  return files.split('\0').filter(Boolean)
+}
+
+function projectDirectories(files) {
   const directories = new Set(['.'])
-  for (const file of files.split('\0').filter(Boolean)) {
+  for (const file of files) {
     const parts = file.split('/').slice(0, -1)
     let parent = '.'
     for (const part of parts) {
@@ -58,6 +62,29 @@ function projectDirectories() {
     }
   }
   return directories
+}
+
+function checkAgentsCodeAndScriptRefs(text, files, scripts, problems) {
+  const fileSet = new Set(files)
+  const codeRefs = new Set()
+  for (const match of text.matchAll(/`([A-Za-z0-9_./-]+\.(?:js|cjs|mjs|ts|tsx|sh|sql|yml))`/g)) {
+    const ref = match[1]
+    if (ref.startsWith('/')) continue
+    codeRefs.add(ref)
+    const exists = fs.existsSync(path.join(ROOT, ref))
+      || fileSet.has(ref)
+      || files.some(f => f.endsWith(`/${ref}`))
+    if (!exists) {
+      problems.push(`AGENTS.md 引用的源码/测试路径不存在：${ref}`)
+    }
+  }
+  for (const match of text.matchAll(/`((?:smoke|test):[A-Za-z0-9:_-]+)`/g)) {
+    const script = match[1]
+    if (!scripts.has(script)) {
+      problems.push(`AGENTS.md 引用了不存在的 npm 脚本：${script}`)
+    }
+  }
+  return codeRefs
 }
 
 function checkInstructionChains(directories, problems) {
@@ -113,7 +140,8 @@ function main() {
     if (!text.includes(required)) problems.push(`AGENTS.md 缺少必备内容：${required}`)
   }
 
-  const directories = projectDirectories()
+  const files = projectFiles()
+  const directories = projectDirectories(files)
   checkInstructionChains(directories, problems)
 
   const refs = new Set()
@@ -128,6 +156,7 @@ function main() {
 
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'))
   const scripts = new Set(Object.keys(pkg.scripts || {}))
+  const codeRefs = checkAgentsCodeAndScriptRefs(text, files, scripts, problems)
   const runRefs = new Set()
   for (const [source, content] of [['AGENTS.md', text], [VERIFY_GUIDE, readGuardIndex(problems)]]) {
     for (const [, script] of content.matchAll(/npm run ([A-Za-z0-9:_-]+)/g)) {
@@ -139,7 +168,7 @@ function main() {
   for (const problem of problems) console.log(`  [FAIL] ${problem}`)
   console.log(
     `agents-md-injection-guard: 项目目录 ${directories.size} 个、docs 引用 ${refs.size} 个、` +
-      `npm 脚本引用 ${runRefs.size} 个、根规则 ${Buffer.byteLength(text, 'utf8')} 字节、失败 ${problems.length}`,
+      `源码/测试引用 ${codeRefs.size} 个、npm 脚本引用 ${runRefs.size} 个、根规则 ${Buffer.byteLength(text, 'utf8')} 字节、失败 ${problems.length}`,
   )
   if (problems.length) {
     process.exitCode = 1

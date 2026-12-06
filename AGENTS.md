@@ -21,8 +21,7 @@
 - **撤回收货拒绝调拨在途、已离开任务仓或曾参与过调拨的容器**。在途看 `transfer_order_id`，已离开任务仓返回 `409 INBOUND_TASK_CONTAINER_MOVED_AWAY`。曾调拨按同一收货任务下**全部未删除容器**共享读，覆盖异常了结后的 VOID 容器。迁移 285 的 `has_transfer_history` 是永久标记，真实调出、调入及在途异常了结同事务置 1。历史调拨流水仍是兼容证据，标记或流水命中即返回 `409 INBOUND_TASK_CONTAINER_TRANSFERRED`。覆盖往返本仓、流水清理和异常了结，普通无调拨事实的作废仍可撤回。回归见 `docs/inventory-transaction-invariants.md` 的「保留期与曾调拨事实」。
 - **盘点扫码账面查询必须带 `locked_by_task_id IS NULL`**，action 用 `stockcheck.scan.<盘点单ID>` + 幂等回执（`stockcheck.service.js`、PDA `stockcheck.tsx`）
 - **行已有预占时禁止更换发货仓库**：400 `RESERVE_WAREHOUSE_CHANGE_NOT_ALLOWED`（`sale.service.js`）
-- **销售收入凭证**按已发原值占比净额化折扣、税额夹到折后净额；退货冲回成本用 `COALESCE(soi.cost_snapshot,0)` 且去掉 `product_items` JOIN，兜底留给 `reports.query.js`（`voucher-engine.js`）
-- **采购结算毛额子查询必须按 `(order_id, product_id)` 关联并先跑来源断言**，脏单抛 `INBOUND_PURCHASE_SOURCE_INVALID` / `PURCHASE_LEGACY_RECEIPT_UNRECONCILED`（`voucher-engine.js`）
+- **采购收货来源必须按 `(order_id, product_id)` 关联并先跑来源断言**，脏单抛 `INBOUND_PURCHASE_SOURCE_INVALID` / `PURCHASE_LEGACY_RECEIPT_UNRECONCILED`（`inbound-purchase-source.js`）
 - **移库/拆分必须 `assertInScope`**（移库还须目标库位同仓），且**幂等回放前必须先复核当前范围**（回执带着新盒条码等真实库存信息，范围被撤销后同键重放也要 403 `WAREHOUSE_SCOPE_DENIED`）；`resync-stock` 是写操作，走 `inventory.adjust`（`inventory.controller.js`、`inventory.service.js`）
 - **仓库范围写路由必须行锁、禁止自我提权，限仓创建账号继承范围、代授权不得超出自身范围**：`USER_SCOPE_SELF_FORBIDDEN`（`PUT /users/:id/warehouse-scope`）
 - **范围校验必须覆盖读写路径**：`scan-logs` 四条写路径、`POST /admin/putaway`、`findMyTasks`/`findMyTaskSkuSummary`/`getTaskStats`（空范围返回空）
@@ -37,7 +36,7 @@
 - **销售退货可退量按 `wt.warehouse_id = COALESCE(soi.warehouse_id, 销售单头仓)` 关联**（`returns-sale.service.js`）
 - **容器拆分与改单归还先 `lockStockDimension` 再锁容器；整单释放先锁全部商品策略、再锁预占及预计绑定涉及的库存维度。** 回归 `test:inventory-lock-order`、`smoke:audit-inventory`（详见 `docs/inventory-transaction-invariants.md`）。
 - **月结对账导出透传全部筛选并取 `EXPORT_MAX_ROWS`、超限即拒**；年结排除自身凭证（`export.service.js`）
-- **占库期与执行期改单共用 `assertNoDuplicateSaleItemLines`**（在 `hydrateSaleInput` 之后）；改单挂起期间拣货/复核扫码补 `adjustment_requested_at` 并 409（措辞同 `check.js`）
+- **占库期与执行期改单共用 `assertNoDuplicateSaleItemLines`**（在 `hydrateSaleInput` 之后）；改单挂起期间拣货/复核扫码补 `adjustment_requested_at` 并 409（措辞同 `warehouse-tasks.check.js`）
 - **改单只写商品明细与订单金额**（状态机 `adjust.from=[2,3,6]`）：订单客户/出库仓库/承运商/运费/收货信息**不被更新**，前端改单视图必须给 `SaleOrderHeaderFields` 传 `headerReadOnly`——否则界面可编辑、`PUT /sale/:id/adjust` 返回 200 却**静默丢弃**，其中改客户还会按新客户价格重算单价并写回金额（`docs/business-semantics.md`）
 - **采购退货出库按 `pri.id = wti.purchase_return_item_id` 关联**，仅商品在本单内唯一才回退 `product_id`，否则 `PURCHASE_RETURN_ITEM_LINK_MISSING`（`warehouse-tasks.ship.js`、迁移 `247`）
 - **对账单 `findAll`/`findById` 共用金额整形、状态推导与 `refreshSettlement`**
@@ -61,10 +60,7 @@
 - **停止数据库容器前核实际数据目录及其挂载方式**。tmpfs 停止即丢数据，先有可验证备份，或就不可恢复删除取得逐次明确确认。核查项见 `docs/local-preview-acceptance.md`「数据库停启与数据保全」。
 - **服务器 SSH 访问必须复用连接**（`-o ControlMaster=auto -o ControlPath=… -o ControlPersist=…`），并把多条只读查询合并进一次会话；反复新建短连接会被 sshd 限流（2026-09-19 实测：本机 IP 被限流数十分钟，同期 HTTPS 仍正常）
 - **改共用函数或路由契约后，发版前统一跑全量套件**（调用点补 `X-Client-Id`）；调试故障所需的最小验证可提前跑
-- **普通资金登记用共享锁、补录与结账用排他锁**：`lockAccountingCompanyShared`（`FOR SHARE`）vs `lockAccountingCompany`（`FOR UPDATE`）；**全排他就会让并发登记排队、全共享就会让结账挡不住写入**——两侧别"顺手统一"。加锁顺序固定「账套→账户→对账单→账款」。`acct_periods` 主键是 `(company_id, period)`、**没有 `id` 列**（`accounting.period-lock.js`；回归 `tests/finance-period-lock-order.smoke.test.js`，已接 CI）
-- **资金期间闸门与跨期补录**：业务日期落在已结账期间的收付款登记/核销/退款出账/报销付款默认 409 `FINANCE_PERIOD_CLOSED`；特权补录 `finance.period.backfill` 落痕 `finance_period_backfills`，补录凭证落**审批当天所属期间**（资金流水 `happened_at` 保持业务日期），生成是「业务提交后**立即** + 逐笔核对」，核对不过才留 `voucher_generate_error`（`finance-period.guard.js`、`finance-backfills.service.js`；回归 `tests/expense-pay-period-guard.smoke.test.js`；详见 `docs/finance-permission-time.md`）
-- **返货出库全程不动会计**：`sale_return_out` 跳过复核/打包、走独立待出库列表、重复取消**幂等不 409**；状态 1/2 的退货应收**从未冲减**，故**既不冲减也不加回**（加回＝多收客户、再冲减＝少收客户）（详见 `docs/business-semantics.md`）
-- **非单据应付只认有借方科目的行**：`buildUnbilledPayable` 按 `payment_records.debit_account_code` 取科目，**NULL = 历史未分类，跳过不猜科目**（`voucher-engine.js`、迁移 `259`）
+- **返货出库全程不动应收账款**：`sale_return_out` 跳过复核/打包、走独立待出库列表、重复取消**幂等不 409**；状态 1/2 的退货应收**从未冲减**，故**既不冲减也不加回**（加回＝多收客户、再冲减＝少收客户）（详见 `docs/business-semantics.md`）
 
 ## 0.2 有守卫的规则
 
@@ -123,7 +119,7 @@
 |---|---|
 | 库存、状态、并发主链路 | `smoke:mainline`、`smoke:concurrency-guards`、`smoke:p0-regression`、`smoke:p1-regression`、`smoke:fulfillment-credit`、`test:integration` |
 | 销售改单、预计库存 | `smoke:sale-adjustment`、`smoke:atp` |
-| 财务、会计 | `smoke:finance`、`smoke:accounting`、`smoke:accounting-period`、`test:accounting` |
+| 财务、发票 | `smoke:finance`、`test:accounting`、`test:loop-closure-guards` |
 | 退款、处置、授信 | `smoke:refund-orders`、`smoke:disposal`、`smoke:credit-outbound` |
 | 权限、设备 | `test:permissions`、`smoke:warehouse-scope`、`smoke:pda-device-session` |
 | 打印、标签 | `test:label`、`test:print`、`test:print-purge`、`smoke:print-queue`、`smoke:print-template-preview` |

@@ -51,7 +51,7 @@ const PAYROLL_STATUS: Record<number, { label: string; tone: 'draft' | 'info' | '
 
 export default function HrPayrollPage() {
   const { can } = usePermission()
-  const canManage = can(PERMISSIONS.ACCOUNTING_VOUCHER_MANAGE)
+  const canManage = can(PERMISSIONS.HR_PAYROLL_MANAGE)
   const qc = useQueryClient()
 
   const companyId = useCompanyStore(s => s.companyId)

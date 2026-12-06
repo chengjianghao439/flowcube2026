@@ -402,6 +402,9 @@ jobs:
       - name: TypeScript — 前端类型检查
         run: ./frontend/node_modules/.bin/tsc -p frontend/tsconfig.app.json --noEmit
 
+      - name: Vite — 前端生产构建门禁
+        run: npm --prefix frontend run build
+
       # 前端专项组件门禁保留在静态检查内，全量 455 文件 Vitest 拆至下方 4 分片并行 job
       - name: 供应商退款页面、持久原回执与补录呈现（严格 Axios adapter，无真实网络）
         run: npm run test:supplier-refund-ui
