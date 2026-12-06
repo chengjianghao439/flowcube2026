@@ -323,8 +323,8 @@ async function main() {
   })
   for (const action of ['withdrawConfirm', 'reject']) {
     test(`F04 ${action} 拦截有效销售绑定`, async f => {
-      if (action === 'reject') await conn.query('UPDATE purchase_orders SET status=5 WHERE id=?', [f.poId])
       await f.reserve(await f.sale(5), 5)
+      if (action === 'reject') await conn.query('UPDATE purchase_orders SET status=5 WHERE id=?', [f.poId])
       const call = () => action === 'reject' ? purchase.reject(f.poId, { reason: '测试驳回' }, operator) : purchase.withdrawConfirm(f.poId, operator)
       await assert.rejects(call(), error => error.code === 'BINDING_SALE_DEPENDENCY')
     }, action === 'withdrawConfirm' ? 'READ COMMITTED' : 'REPEATABLE READ')
