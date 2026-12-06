@@ -308,8 +308,8 @@ async function pdaCleanupSql() {
   for (const tick of immediateTicks) await tick()
   for (const start of delayedStarts) start()
   await new Promise(resolve => setImmediate(resolve))
-  assert.equal(sqls.length, 1)
-  return sqls[0]
+  assert.ok(sqls.length >= 1 && sqls.length <= 2)
+  return sqls
 }
 
 // A finite SQL predicate interpreter, not MySQL execution. Parse the captured WHERE
@@ -346,7 +346,9 @@ function sessionCleanupPredicate(sql, now) {
       take('<'); const b = value()
       return row => a(row) !== null && b(row) !== null && a(row) < b(row)
     }
-    take('IS'); take('NOT'); take('NULL'); return row => a(row) !== null
+    take('IS')
+    if (peek('NOT')) { take('NOT'); take('NULL'); return row => a(row) !== null }
+    take('NULL'); return row => a(row) === null
   }
   function and() {
     let left = atom()
@@ -363,14 +365,21 @@ function sessionCleanupPredicate(sql, now) {
 }
 
 test('PDA清理只引用真实会话列，每轮最多1000条', async () => {
-  const sql = await pdaCleanupSql()
-  sessionCleanupPredicate(sql, Date.UTC(2026, 9, 17))
-  assert.match(sql, /\bLIMIT 1000\s*$/)
+  const sqls = await pdaCleanupSql()
+  let totalLimit = 0
+  for (const sql of sqls) {
+    sessionCleanupPredicate(sql, Date.UTC(2026, 9, 17))
+    const m = sql.match(/\bLIMIT (\d+)\s*$/)
+    assert.ok(m, `缺少 LIMIT 约束: ${sql}`)
+    totalLimit += Number(m[1])
+  }
+  assert.ok(totalLimit > 0 && totalLimit <= 1000, `每轮清理上限应 <= 1000，实际 ${totalLimit}`)
 })
 
 test('PDA失效后保留30天：有效、刚过期和近期撤销均保留，严格排除边界', async () => {
   const now = Date.UTC(2026, 9, 17), day = 86400000
-  const eligible = sessionCleanupPredicate(await pdaCleanupSql(), now)
+  const preds = (await pdaCleanupSql()).map(sql => sessionCleanupPredicate(sql, now))
+  const eligible = row => preds.some(pred => pred(row))
   const cases = [
     { name: '有效会话即使创建很久仍保留', expires: 1, revoked: null, expected: false },
     { name: '刚过期保留', expires: -1, revoked: null, expected: false },

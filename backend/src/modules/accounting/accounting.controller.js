@@ -3,10 +3,10 @@
  */
 const invoiceSvc = require('./accounting.invoice.service')
 const { successResponse } = require('../../utils/response')
-const { getRequestKeyFromHeaders } = require('../../utils/operationRequest')
 
 const companyOf = (req) => req.companyId ?? 1
 const scopeOf = (req) => req.user?.warehouseIds ?? null
+const requestKeyOf = (req) => req.headers?.['x-request-key'] || req.headers?.['idempotency-key'] || null
 
 const invoiceList = async (req, res, next) => {
   try {
@@ -33,7 +33,7 @@ const invoiceCreate = async (req, res, next) => {
       res,
       await invoiceSvc.createInvoice(req.body, req.user, companyOf(req), {
         scopeWarehouseIds: scopeOf(req),
-        requestKey: getRequestKeyFromHeaders(req),
+        requestKey: requestKeyOf(req),
       }),
       '创建成功',
       201,
@@ -54,7 +54,7 @@ const invoiceStatus = async (req, res, next) => {
       res,
       await invoiceSvc.changeStatus(+req.params.id, req.body.action, req.user, companyOf(req), {
         scopeWarehouseIds: scopeOf(req),
-        requestKey: getRequestKeyFromHeaders(req),
+        requestKey: requestKeyOf(req),
       }),
       '操作成功',
     )
