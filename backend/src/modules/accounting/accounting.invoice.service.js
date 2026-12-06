@@ -7,12 +7,9 @@
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const logger = require('../../utils/logger')
-const { assertInScope } = require('../../utils/warehouseScope')
-const {
-  beginCreationOperationRequest,
-  beginResourceOperationRequest,
-  completeOperationRequest,
-} = require('../../utils/operationRequest')
+
+const getWarehouseScope = () => require('../../utils/warehouseScope')
+const getOperationRequest = () => require('../../utils/operationRequest')
 
 async function assertValidCompanyAndLock(conn, cid) {
   const [[comp]] = await conn.query('SELECT id FROM acct_companies WHERE id = ? FOR UPDATE', [cid])
@@ -25,7 +22,7 @@ async function assertOrderInScope(conn, sourceType, sourceId, scopeWarehouseIds)
   const allowed = new Set(scopeWarehouseIds.map(Number))
   if (sourceType === 'purchase_order') {
     const [[po]] = await conn.query('SELECT warehouse_id FROM purchase_orders WHERE id = ? AND deleted_at IS NULL', [Number(sourceId)])
-    if (po && po.warehouse_id != null) assertInScope(scopeWarehouseIds, po.warehouse_id, '采购单发票')
+    if (po && po.warehouse_id != null) getWarehouseScope().assertInScope(scopeWarehouseIds, po.warehouse_id, '采购单发票')
   } else if (sourceType === 'sale_order') {
     const [[so]] = await conn.query('SELECT warehouse_id FROM sale_orders WHERE id = ? AND deleted_at IS NULL', [Number(sourceId)])
     if (!so) return
@@ -459,7 +456,8 @@ async function createInvoice(d, operator, companyId = 1, { scopeWarehouseIds = n
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    const op = await beginCreationOperationRequest(conn, {
+    const opReq = getOperationRequest()
+    const op = await opReq.beginCreationOperationRequest(conn, {
       requestKey,
       action: 'invoice.create',
       userId: operator?.userId ?? null,
@@ -522,7 +520,7 @@ async function createInvoice(d, operator, companyId = 1, { scopeWarehouseIds = n
       )
     }
     const result = { id: r.insertId }
-    await completeOperationRequest(conn, op, {
+    await opReq.completeOperationRequest(conn, op, {
       data: result,
       resourceType: 'fin_invoice',
       resourceId: r.insertId,
@@ -676,7 +674,8 @@ async function changeStatus(id, action, operator, companyId = 1, { scopeWarehous
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    const op = await beginResourceOperationRequest(conn, {
+    const opReq = getOperationRequest()
+    const op = await opReq.beginResourceOperationRequest(conn, {
       requestKey,
       action: 'invoice.status',
       resourceId: Number(id),
@@ -713,7 +712,7 @@ async function changeStatus(id, action, operator, companyId = 1, { scopeWarehous
     )
     if (r.affectedRows !== 1) throw new AppError('状态已变化，请刷新重试', 409)
     const result = { status: to }
-    await completeOperationRequest(conn, op, {
+    await opReq.completeOperationRequest(conn, op, {
       data: result,
       resourceType: 'fin_invoice',
       resourceId: Number(id),
