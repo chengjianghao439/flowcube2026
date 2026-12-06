@@ -363,3 +363,14 @@ test('update manifest verification is fail-closed when bundled public key is mis
   assert.match(h.update.getUpdateState().message, /缺少可信更新清单公钥/)
   assert.equal(h.opened.length, 0)
 })
+
+test('packaged app ignores FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY env override', async t => {
+  const h = harness(t, { omitPublicKey: true })
+  const attackerKey = generateManifestKeyPair().publicKey
+  process.env.FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY = attackerKey
+  t.after(() => { delete process.env.FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY })
+  await h.update.checkAppUpdate(h.app, h.win, { manual: true })
+  assert.equal(h.update.getUpdateState().stage, 'error')
+  assert.match(h.update.getUpdateState().message, /缺少可信更新清单公钥/)
+  assert.equal(h.opened.length, 0)
+})

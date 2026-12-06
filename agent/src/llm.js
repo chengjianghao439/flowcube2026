@@ -227,6 +227,7 @@ export async function streamModelCompletion({
     model: cfg.model,
     messages,
     temperature,
+    max_tokens: Number(process.env.AGENT_MAX_OUTPUT_TOKENS) || 4096,
     stream: true,
     stream_options: { include_usage: true },
     ...(tools.length ? { tools, tool_choice: 'auto' } : {}),
@@ -280,6 +281,7 @@ export async function callFastModel({ messages, temperature = 0.1, signal, baseU
         model: cfg.model,
         messages,
         temperature,
+        max_tokens: Number(process.env.AGENT_FAST_MAX_OUTPUT_TOKENS) || 1024,
         stream: false,
       }),
     });

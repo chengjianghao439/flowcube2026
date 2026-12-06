@@ -224,15 +224,24 @@ export default function RoleWorkbenchPage() {
     if (canOpenWorkbenchPath(path, can) && addTab({ key: path, title, path })) navigate(path)
   }
 
+  const claimKeysRef = useRef<Map<string, string>>(new Map())
+
   async function handleClaimIssue(issue: FulfillmentIssue) {
+    const slot = `${issue.id}:${issue.version}`
+    let reqKey = claimKeysRef.current.get(slot)
+    if (!reqKey) {
+      reqKey = createRequestKey(`fulfillment.issue.claim.${issue.id}`)
+      claimKeysRef.current.set(slot, reqKey)
+    }
     setClaimingId(issue.id)
     try {
       await runFulfillmentCommand(
         issue.document_type,
         issue.document_id,
         { action: 'issue', issueId: issue.id, operation: 'claim', version: issue.version },
-        createRequestKey(`fulfillment.issue.claim.${issue.id}`),
+        reqKey,
       )
+      claimKeysRef.current.delete(slot)
       toast.success('已认领该履约卡点')
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['workbench-fulfillment-issues'] }),

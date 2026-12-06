@@ -398,6 +398,22 @@ async function requestAdjustment(id, input, helpers) {
 
     const allProductIds = [...new Set([...oldQtyByProduct.keys(), ...newQtyByProduct.keys()])]
       .sort((a, b) => Number(a) - Number(b))
+    // 严格遵守全局锁序（stock_dimension -> container）：在循环锁定容器前，一次性按升序锁定
+    // 本单全部受影响商品及现有在途绑定涉及的库存维度，消除执行期改单中 container -> stock_dimension 倒置。
+    const [bindingDims] = !commercial
+      ? await conn.query(
+        'SELECT product_id, warehouse_id FROM sale_order_expected_bindings WHERE sale_order_id = ? AND released_at IS NULL',
+        [id],
+      )
+      : [[]]
+    const preLockDims = [
+      ...allProductIds.map(pid => ({ product_id: pid, warehouse_id: Number(keptWarehouseId) })),
+      ...(bindingDims || []),
+    ]
+    if (preLockDims.length) {
+      recordLockAcquisition(conn, 'inventory', 'stock_dimension')
+      await lockStockDimensions(conn, preLockDims)
+    }
     const descriptors = []
     for (const pid of allProductIds) {
       const oldQty = oldQtyByProduct.get(pid) || 0

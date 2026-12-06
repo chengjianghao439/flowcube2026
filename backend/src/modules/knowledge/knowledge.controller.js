@@ -49,6 +49,9 @@ const createMarkdown = async (req, res, next) => {
 }
 
 const uploadFile = async (req, res, next) => {
+  const ac = new AbortController()
+  const onClose = () => { if (!res.writableEnded) ac.abort() }
+  res.once('close', onClose)
   try {
     const op = getOperatorFromRequest(req)
     const data = await svc.uploadDocumentFile({
@@ -59,9 +62,12 @@ const uploadFile = async (req, res, next) => {
       categoryIds: parseJsonArrayField(req.body?.categoryIds),
       summary: req.body?.summary || '',
       tags: parseJsonArrayField(req.body?.tags),
+      signal: ac.signal,
     }, op)
     return successResponse(res, data, data.parseStatus === 'ready' ? '上传并解析成功' : '已保存，但解析未提取到文字', 201)
-  } catch (e) { next(e) }
+  } catch (e) { next(e) } finally {
+    res.removeListener('close', onClose)
+  }
 }
 
 const update = async (req, res, next) => {
@@ -99,11 +105,16 @@ const downloadTemplate = async (_req, res, next) => {
 }
 
 const importCategories = async (req, res, next) => {
+  const ac = new AbortController()
+  const onClose = () => { if (!res.writableEnded) ac.abort() }
+  res.once('close', onClose)
   try {
     const op = getOperatorFromRequest(req)
-    const data = await svc.importByCategories(req.file, op)
+    const data = await svc.importByCategories(req.file, op, { signal: ac.signal })
     return successResponse(res, data, `已导入 ${data.importedCount} 条知识${data.errorCount ? `，${data.errorCount} 行校验未通过` : ''}`)
-  } catch (e) { next(e) }
+  } catch (e) { next(e) } finally {
+    res.removeListener('close', onClose)
+  }
 }
 
 const listAliases = async (req, res, next) => {

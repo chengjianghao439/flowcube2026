@@ -235,6 +235,7 @@ export default function PdaPackPage() {
       // 「本任务已打包完成」只对**回执里那个任务**说：可能是在别的任务页面上确认回原任务的回执，
       // 那时把当前页切成「打包完成！」就是在骗人。
       const origTaskId = Number(data?.taskId)
+      void Promise.all([qc.invalidateQueries({ queryKey: ['pda-pack-tasks'] }), qc.invalidateQueries({ queryKey: ['return-out-pending'] }), ...(Number.isInteger(origTaskId) && origTaskId > 0 ? [qc.invalidateQueries({ queryKey: ['pda-pack-task', origTaskId] })] : [])])
       if (Number.isInteger(origTaskId) && origTaskId === Number(taskId)) {
         if (currentTaskId.current !== taskId) return
         setCompletedTaskId(origTaskId)

@@ -741,3 +741,7 @@ FIN01补正：结账完整性采购builder在来源断言前，仅取本期业�
 
 - **HR 工资权限脱钩旧会计**：新增独立权限码 `hr.payroll.view` / `hr.payroll.manage`（`backend/src/constants/permissions.js`、`frontend/src/lib/permission-codes.ts`），HR 路由（`hr.routes.js`）、前端工资页及小满人事查询统一切换至该组权限；迁移 `320_seed_hr_payroll_permissions.sql` 幂等继承既有角色的 `accounting.ledger.view` / `accounting.voucher.manage` 授权（排除 `smoke_limited`）。
 - **小满写操作按方案 B 收口**：下线 `payments.record_receipt`、`payments.settle_allocations`、`refunds.execute` 与 `sale.adjust_items`，保留只读查询、6 项草稿制单与 `sale.reserve` 占库，真实资金入账/核销/退款出账与在途销售改单纳入 `R3_FORBIDDEN_CAPABILITIES` 并引导至正式页面办理。
+
+### 2026-12-07 发票模块并发/锁序/仓库范围与幂等收口
+
+- **发票读写全链路范围与并发加固**：`accounting.controller.js` 将 `req.user.warehouseIds` 与 `X-Request-Key` 透传至 `accounting.invoice.service.js` 全部读写入口；`createInvoice`、`updateInvoice`、`changeStatus` 均按全局锁序先锁并校验 `acct_companies`（阻断伪造 `X-Company-Id` 写入孤儿发票并串行化无代码进项查重）；`resolveAndCheckAllocations` 按 `(sourceType, sourceId, sourceNo)` 确定性排序加锁消除多单分摊 AB-BA 死锁；`createInvoice` / `changeStatus` 接入 `operationRequest` 幂等；移除服务层残留的 `'fixed_asset'` 来源白名单；`getOrderInvoiceTracking` 与 `setOrderInvoiceExempt` 销售单范围校验对齐多仓明细行，日期筛选改为索引友好区间条件。

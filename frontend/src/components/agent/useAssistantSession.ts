@@ -1,6 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useAuthStore } from '@/store/authStore'
 import { useCompanyStore } from '@/store/companyStore'
+import { queryClient } from '@/lib/queryClient'
+
+const XIAOMAN_ERP_QUERY_KEYS = [
+  ['sale'],
+  ['purchase'],
+  ['inventory-overview'],
+  ['inventory-containers'],
+  ['sale-returns'],
+  ['purchase-returns'],
+  ['transfer'],
+  ['stockcheck'],
+  ['expense-claims'],
+] as const
+
+function invalidateXiaomanErpQueries() {
+  for (const key of XIAOMAN_ERP_QUERY_KEYS) {
+    void queryClient.invalidateQueries({ queryKey: [...key] })
+  }
+}
 import {
   AssistantRequestError,
   deleteAssistantSessionApi,
@@ -297,6 +316,7 @@ export function useAssistantSession() {
       )
       if (contextEpochRef.current !== epoch) return
       if (res?.proposal) upsertProposal(res.proposal)
+      invalidateXiaomanErpQueries()
       const sid = proposal.sessionId || activeSessionId
       if (sid) {
         const detail = await getAssistantSessionDetailApi(sid)
@@ -358,6 +378,7 @@ export function useAssistantSession() {
       for (const item of res?.results || []) {
         if (item?.proposal) upsertProposal(item.proposal)
       }
+      invalidateXiaomanErpQueries()
       const sid = pending[0].sessionId || activeSessionId
       if (sid) {
         const detail = await getAssistantSessionDetailApi(sid)
@@ -399,6 +420,7 @@ export function useAssistantSession() {
       )
       if (contextEpochRef.current !== epoch) return
       if (res?.proposal) upsertProposal(res.proposal)
+      invalidateXiaomanErpQueries()
       const sid = proposal.sessionId || activeSessionId
       if (sid) {
         const detail = await getAssistantSessionDetailApi(sid)

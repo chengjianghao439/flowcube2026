@@ -1217,15 +1217,36 @@ async function splitContainer(conn, { containerId, qty, remark = null, targetCon
   if (!dim) throw new AppError('库存条码不存在', 404)
   await lockStockDimension(conn, dim.product_id, dim.warehouse_id)
 
-  const [[row]] = await conn.query(
-    `SELECT id, barcode, product_id, warehouse_id, location_id, remaining_qty, status,
-            locked_by_task_id, batch_no, mfg_date, exp_date, unit,
-            container_type, initial_qty, is_mixed_batch
-     FROM inventory_containers
-     WHERE id = ? AND deleted_at IS NULL
-     FOR UPDATE`,
-    [cid],
-  )
+  // 当需要并入已有目标塑料盒时，按 id 升序一次锁定两行容器，彻底消除交叉并盒（A→B 与 B→A）的 AB-BA 死锁。
+  let row = null
+  let lockedTarget = null
+  if (tid) {
+    const sortedIds = [cid, tid].sort((a, b) => a - b)
+    const [lockedRows] = await conn.query(
+      `SELECT id, barcode, product_id, warehouse_id, location_id, remaining_qty, status,
+              locked_by_task_id, batch_no, mfg_date, exp_date, unit,
+              container_type, initial_qty, is_mixed_batch
+       FROM inventory_containers
+       WHERE id IN (?, ?) AND deleted_at IS NULL
+       ORDER BY id ASC
+       FOR UPDATE`,
+      sortedIds,
+    )
+    row = lockedRows.find(r => Number(r.id) === cid) || null
+    const rawTarget = lockedRows.find(r => Number(r.id) === tid) || null
+    lockedTarget = rawTarget && String(rawTarget.barcode || '').startsWith('B') ? rawTarget : null
+  } else {
+    const [[singleRow]] = await conn.query(
+      `SELECT id, barcode, product_id, warehouse_id, location_id, remaining_qty, status,
+              locked_by_task_id, batch_no, mfg_date, exp_date, unit,
+              container_type, initial_qty, is_mixed_batch
+       FROM inventory_containers
+       WHERE id = ? AND deleted_at IS NULL
+       FOR UPDATE`,
+      [cid],
+    )
+    row = singleRow || null
+  }
   if (!row) throw new AppError('库存条码不存在', 404)
   if (Number(row.product_id) !== Number(dim.product_id) || Number(row.warehouse_id) !== Number(dim.warehouse_id)) {
     throw new AppError('库存条码所属商品或仓库已变化，请刷新后重试', 409)
@@ -1266,16 +1287,9 @@ async function splitContainer(conn, { containerId, qty, remark = null, targetCon
   const rem = Number(row.remaining_qty)
   if (q > rem) throw new AppError('拆分数量不能超过剩余数量', 400)
 
-  // 转入已有塑料盒
+  // 转入已有塑料盒（已在上方按 id 升序同批加锁）
   if (tid) {
-    const [[target]] = await conn.query(
-      `SELECT id, barcode, product_id, warehouse_id, remaining_qty, status, locked_by_task_id,
-              batch_no, mfg_date, exp_date, is_mixed_batch
-       FROM inventory_containers
-       WHERE id = ? AND barcode LIKE 'B%' AND deleted_at IS NULL
-       FOR UPDATE`,
-      [tid],
-    )
+    const target = lockedTarget
     if (!target) throw new AppError('目标塑料盒不存在', 404)
     const targetStatus = Number(target.status)
     if (targetStatus !== CONTAINER_STATUS.ACTIVE

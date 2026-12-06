@@ -3,38 +3,70 @@
  */
 const invoiceSvc = require('./accounting.invoice.service')
 const { successResponse } = require('../../utils/response')
+const { getRequestKeyFromHeaders } = require('../../utils/operationRequest')
 
 const companyOf = (req) => req.companyId ?? 1
+const scopeOf = (req) => req.user?.warehouseIds ?? null
 
 const invoiceList = async (req, res, next) => {
   try {
     const { list, pagination } = await invoiceSvc.listInvoices({
       invoiceType: req.query.invoiceType, status: req.query.status, keyword: req.query.keyword,
       page: req.query.page, pageSize: req.query.pageSize,
+      scopeWarehouseIds: scopeOf(req),
     }, companyOf(req))
     return successResponse(res, { list, pagination }, '查询成功')
   } catch (e) { next(e) }
 }
 const invoiceDetail = async (req, res, next) => {
-  try { return successResponse(res, await invoiceSvc.getInvoice(+req.params.id, companyOf(req)), '查询成功') } catch (e) { next(e) }
+  try {
+    return successResponse(
+      res,
+      await invoiceSvc.getInvoice(+req.params.id, companyOf(req), { scopeWarehouseIds: scopeOf(req) }),
+      '查询成功',
+    )
+  } catch (e) { next(e) }
 }
 const invoiceCreate = async (req, res, next) => {
-  try { return successResponse(res, await invoiceSvc.createInvoice(req.body, req.user, companyOf(req)), '创建成功', 201) } catch (e) { next(e) }
+  try {
+    return successResponse(
+      res,
+      await invoiceSvc.createInvoice(req.body, req.user, companyOf(req), {
+        scopeWarehouseIds: scopeOf(req),
+        requestKey: getRequestKeyFromHeaders(req),
+      }),
+      '创建成功',
+      201,
+    )
+  } catch (e) { next(e) }
 }
 const invoiceUpdate = async (req, res, next) => {
-  try { await invoiceSvc.updateInvoice(+req.params.id, req.body, req.user, companyOf(req)); return successResponse(res, null, '更新成功') } catch (e) { next(e) }
+  try {
+    await invoiceSvc.updateInvoice(+req.params.id, req.body, req.user, companyOf(req), {
+      scopeWarehouseIds: scopeOf(req),
+    })
+    return successResponse(res, null, '更新成功')
+  } catch (e) { next(e) }
 }
 const invoiceStatus = async (req, res, next) => {
   try {
     return successResponse(
       res,
-      await invoiceSvc.changeStatus(+req.params.id, req.body.action, req.user, companyOf(req)),
+      await invoiceSvc.changeStatus(+req.params.id, req.body.action, req.user, companyOf(req), {
+        scopeWarehouseIds: scopeOf(req),
+        requestKey: getRequestKeyFromHeaders(req),
+      }),
       '操作成功',
     )
   } catch (e) { next(e) }
 }
 const invoiceRemove = async (req, res, next) => {
-  try { await invoiceSvc.removeInvoice(+req.params.id, req.user, companyOf(req)); return successResponse(res, null, '删除成功') } catch (e) { next(e) }
+  try {
+    await invoiceSvc.removeInvoice(+req.params.id, req.user, companyOf(req), {
+      scopeWarehouseIds: scopeOf(req),
+    })
+    return successResponse(res, null, '删除成功')
+  } catch (e) { next(e) }
 }
 const invoiceOrderTracking = async (req, res, next) => {
   try {

@@ -83,8 +83,12 @@ export const upsertHrSocialRateApi = (body: HrSocialRate) => client.put<{ id: nu
 export const getHrPayrollsApi = (params?: { page?: number; pageSize?: number; period?: string }) =>
   client.get<PaginatedData<HrPayroll>>('/hr/payrolls', { params })
 
-export const createHrPayrollApi = (period: string) =>
-  client.post<{ id: number; payrollNo: string }>('/hr/payrolls', { period })
+export const createHrPayrollApi = (period: string, requestKey?: string) =>
+  client.post<{ id: number; payrollNo: string }>(
+    '/hr/payrolls',
+    { period },
+    requestKey ? { headers: withRequestKeyHeaders(requestKey) } : undefined,
+  )
 
 export const getHrPayrollDetailApi = (id: number) =>
   client.get<HrPayrollDetail>(`/hr/payrolls/${id}`)
@@ -92,14 +96,26 @@ export const getHrPayrollDetailApi = (id: number) =>
 export const updateHrPayrollLineApi = (id: number, lineId: number, gross: number, requestKey: string) =>
   client.patch<unknown>(`/hr/payrolls/${id}/lines/${lineId}`, { gross }, { headers: withRequestKeyHeaders(requestKey) })
 
-export const batchUpdateHrPayrollLinesApi = (id: number, lines: Array<{ lineId: number; gross: number }>) =>
-  client.put<unknown>(`/hr/payrolls/${id}/lines`, { lines })
+export const batchUpdateHrPayrollLinesApi = (id: number, lines: Array<{ lineId: number; gross: number }>, requestKey?: string) =>
+  client.put<unknown>(
+    `/hr/payrolls/${id}/lines`,
+    { lines },
+    requestKey ? { headers: withRequestKeyHeaders(requestKey) } : undefined,
+  )
 
 export const calculateHrPayrollApi = (id: number) =>
   client.post<unknown>(`/hr/payrolls/${id}/calculate`)
 
-export const accrueHrPayrollApi = (id: number) =>
-  client.post<{ id: number; accruedAt: string }>(`/hr/payrolls/${id}/accrue`)
+export const accrueHrPayrollApi = (id: number, requestKey?: string) =>
+  client.post<{ id: number; accruedAt: string }>(
+    `/hr/payrolls/${id}/accrue`,
+    undefined,
+    requestKey ? { headers: withRequestKeyHeaders(requestKey) } : undefined,
+  )
 
-export const payHrPayrollApi = (id: number, body: { accountId: number; paidDate?: string }) =>
-  client.post<unknown>(`/hr/payrolls/${id}/pay`, body)
+export const payHrPayrollApi = (id: number, body: { accountId: number; paidDate?: string }, requestKey?: string) =>
+  client.post<unknown>(
+    `/hr/payrolls/${id}/pay`,
+    body,
+    requestKey ? { headers: withRequestKeyHeaders(requestKey) } : undefined,
+  )

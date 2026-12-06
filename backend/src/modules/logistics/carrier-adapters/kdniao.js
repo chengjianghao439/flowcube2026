@@ -43,6 +43,7 @@ async function postForm(apiBase, form, timeoutMs = 10000) {
     const body = new URLSearchParams(form).toString()
     const resp = await fetch(apiBase, {
       method: 'POST',
+      redirect: 'error',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=utf-8' },
       body,
       signal: controller.signal,
@@ -51,6 +52,28 @@ async function postForm(apiBase, form, timeoutMs = 10000) {
       const err = new Error(`快递鸟网关 HTTP ${resp.status}`)
       err.code = 'WAYBILL_HTTP_ERROR'
       throw err
+    }
+    if (resp.body && typeof resp.body.getReader === 'function') {
+      const reader = resp.body.getReader()
+      const chunks = []
+      let length = 0
+      try {
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          length += value.byteLength
+          if (length > 1024 * 1024) {
+            await reader.cancel()
+            const err = new Error('快递鸟响应体超出上限')
+            err.code = 'WAYBILL_RESPONSE_TOO_LARGE'
+            throw err
+          }
+          chunks.push(Buffer.from(value))
+        }
+      } finally {
+        reader.releaseLock()
+      }
+      return JSON.parse(Buffer.concat(chunks).toString('utf8'))
     }
     return await resp.json()
   } finally {

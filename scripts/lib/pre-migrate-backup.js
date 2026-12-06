@@ -156,7 +156,7 @@ async function main() {
   process.once('SIGTERM', onSignal)
   process.once('SIGINT', onSignal)
   process.once('SIGHUP', onSignal)
-  const timer = setTimeout(() => interrupt('超过本次备份时限'), operation === 'create' ? 240000 : 20000)
+  const timer = setTimeout(() => interrupt('超过本次备份时限'), operation === 'create' ? 210000 : 80000)
   try {
     requireProof(['create', 'verify'].includes(operation) && /^[a-f0-9]{40}$/.test(sha) && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(container), '备份参数无效')
     const stat = fs.lstatSync(dir)

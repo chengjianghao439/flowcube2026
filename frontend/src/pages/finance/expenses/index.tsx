@@ -219,8 +219,10 @@ export default function ExpenseClaimsPage() {
     qc.invalidateQueries({ queryKey: ['approval-pending'] })
     qc.invalidateQueries({ queryKey: ['dash-pending-approvals'] })
     qc.invalidateQueries({ queryKey: ['finance-accounts'] })
+    qc.invalidateQueries({ queryKey: ['finance-account-transactions'] })
     // 报销付款从账户出账，改变看板收支与费用构成，看板缓存一并失效
     qc.invalidateQueries({ queryKey: ['finance-dashboard'] })
+    qc.invalidateQueries({ queryKey: ['dash-finance'] })
   }
   const act = (permission: Parameters<typeof can>[0], fn: () => Promise<unknown>, msg: string) => {
     if (!currentPermission.current(permission)) return Promise.resolve()

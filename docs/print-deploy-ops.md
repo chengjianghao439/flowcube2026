@@ -374,3 +374,10 @@ Windows RAW 打印直接运行安装包 `app.asar.unpacked/lib/print-zpl-raw.ps1
 
 - **桌面更新清单验签 fail-closed**：`desktop/lib/updateCheck.js` 在未加载到内置/环境 Ed25519 公钥时直接拒绝更新，不再静默跳过验签；`scripts/build-frontend-bundle.js` 构建 Electron 包时强制要求 `FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY`（或随包公钥文件），仅本机临时测试可用 `ALLOW_UNSIGNED_UPDATE_MANIFEST=1` 跳过。回归见 `tests/audit-desktop.test.js`、`tests/wave1-hardening-guards.test.js`。
 - **PR CI 补齐前端生产构建门禁**：`.github/workflows/test.yml` 的 `static` 作业在 `tsc -p frontend/tsconfig.app.json --noEmit` 后新增 `npm --prefix frontend run build`。
+
+### 2026-12-07 生产韧性与 CI/供应链二轮加固
+
+- **桌面端打包公钥与下载上限**：`desktop/lib/updateCheck.js` 在 `app.isPackaged` 打包态下禁止由 `FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY` 环境变量覆盖内置验签公钥（防 Windows `perMachine` 安装提权面），并为安装包下载增加 512 MiB 硬上限；回归见 `tests/audit-desktop.test.js`。
+- **MySQL binlog、迁移前备份与 cron 日志**：`docker/mysql/my.cnf` 显式配置 `binlog_expire_logs_seconds = 259200`（3 天），收口单机云盘 binlog 膨胀；`scripts/lib/pre-migrate-backup.js` 将 `verify` 超时由 20s 调整为 80s（`create` 210s + `verify` 80s 保持在 300s 外层预算内）；`scripts/backup-db.sh` 新增低 IO 清理超 14 天的历史 `pre-migrate-*` 目录（至少保留最近 3 份）并对超 5 MiB 的 5 个宿主机 cron 日志自动截尾。
+- **发布隧道与 Nginx 安全细节**：`scripts/wg-ws-relay.js` 热路径刷新 peer 改为非阻塞异步 `execFile`（3s 超时）并在 `SIGTERM` 增加 5s 强退兜底，`deploy/systemd/flowcube-wg-ws.service` 补齐 `MemoryMax=256M` / `TasksMax=64` / `TimeoutStopSec=10`；`docker/nginx.conf` 为 `/versions/` 补齐安全响应头、为 `/api/` 设 `proxy_read_timeout 120s`、为 `/api/assistant/chat-stream` 设 `client_max_body_size 2m`。
+- **CI 供应链与效率收口**：`.github/workflows/security-scan.yml` 固定 `github/codeql-action/upload-sarif` 至 commit SHA、收紧顶层 `permissions` 为 `contents: read` 并为全部 job 补齐 `timeout-minutes`；`.github/workflows/test.yml` 为第 5 个 MySQL 容器（`consistency-audit-20260926`）补齐 tmpfs 与 5s 健康检查，并为两个工作流启用 PR 级 `concurrency` 自动取消。

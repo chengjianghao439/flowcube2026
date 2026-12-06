@@ -12,6 +12,7 @@ const { verifyManifestSignature, normalizePemKey } = require('./manifestSignatur
 
 const HEAD_TIMEOUT_MS = 12_000
 const DOWNLOAD_TIMEOUT_MS = 30 * 60 * 1000
+const MAX_INSTALLER_BYTES = 512 * 1024 * 1024
 const MAX_REDIRECTS = 5
 const MANAGED_CACHE_NAME = /^[a-f0-9]{64}(?:\.exe|-[a-f0-9-]{36}\.part)$/
 const DOWNLOAD_REQUEST_HEADERS = {
@@ -106,9 +107,12 @@ async function trustedUpdateOrigin() {
   return value
 }
 
-async function loadManifestPublicKey() {
-  const envKey = normalizePemKey(process.env.FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY || '')
-  if (envKey) return envKey
+async function loadManifestPublicKey(isPackaged = true) {
+  // 打包态严禁由用户级环境变量覆盖内置验签公钥（防止 Windows perMachine 安装下的提权面）
+  if (!isPackaged) {
+    const envKey = normalizePemKey(process.env.FLOWCUBE_UPDATE_MANIFEST_PUBLIC_KEY || '')
+    if (envKey) return envKey
+  }
   if (!process.resourcesPath) return ''
   try {
     const fileKey = await fs.readFile(path.join(process.resourcesPath, 'renderer', 'update-manifest-pubkey.pem'), 'utf8')
@@ -119,7 +123,7 @@ async function loadManifestPublicKey() {
 }
 
 /** 主进程从已配置的 HTTPS API 读取清单；不接收渲染层提供的摘要。 */
-async function fetchUpdateManifest(origin) {
+async function fetchUpdateManifest(origin, { isPackaged = true } = {}) {
   if (!isValidDownloadUrl(origin)) throw new Error('更新清单需要有效的 HTTPS 服务器地址')
   const base = new URL(origin).origin
   const res = await net.fetch(`${base}/api/app-update/latest`, {
@@ -138,7 +142,7 @@ async function fetchUpdateManifest(origin) {
   if (!version || !/^[a-f0-9]{64}$/.test(sha256) || !isValidDownloadUrl(downloadUrl)) {
     throw new Error('更新清单缺少有效版本、下载地址或 SHA-256 校验值，请联系管理员重新发布')
   }
-  const publicKey = await loadManifestPublicKey()
+  const publicKey = await loadManifestPublicKey(isPackaged)
   if (!publicKey) {
     throw new Error('安装包缺少可信更新清单公钥，已拒绝下载安装')
   }
@@ -201,12 +205,19 @@ async function downloadInstaller(url, file, signal, progress) {
   const response = await fetchInstaller(url, signal)
   const length = Number(response.headers['content-length'])
   const total = Number.isSafeInteger(length) && length > 0 ? length : 0
+  if (total > MAX_INSTALLER_BYTES) {
+    throw new Error('更新安装包体积超过安全上限，已中止下载')
+  }
   let received = 0
   let lastPercent
   let lastReport = 0
   const meter = new Transform({
     transform(chunk, _encoding, callback) {
       received += chunk.length
+      if (received > MAX_INSTALLER_BYTES) {
+        callback(new Error('更新安装包体积超过安全上限，已中止下载'))
+        return
+      }
       const percent = total ? Math.min(100, Math.floor(received * 100 / total)) : undefined
       const now = Date.now()
       if (percent !== lastPercent || now - lastReport >= 250) {
@@ -257,7 +268,7 @@ async function checkAppUpdate(app, win, { manual = false } = {}) {
   publish(win, { stage: 'checking', ...info })
   try {
     const origin = await trustedUpdateOrigin()
-    const manifest = await fetchUpdateManifest(origin)
+    const manifest = await fetchUpdateManifest(origin, { isPackaged: app.isPackaged })
     info = versionInfo(app, manifest)
     if (process.env.FLOWCUBE_UPDATE_DIAG === '1') console.info('[FlowCube] 更新检查', info.current, '→', info.version)
     if (!isNewer(info.current, info.version)) {

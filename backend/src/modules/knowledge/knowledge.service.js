@@ -327,13 +327,13 @@ async function createMarkdownDocument({ title, docType = 'product_knowledge', sc
   }
 }
 
-async function uploadDocumentFile({ file, title, docType = 'product_knowledge', scopeType = 'category', categoryIds = [], summary = '', tags = [] }, operator) {
+async function uploadDocumentFile({ file, title, docType = 'product_knowledge', scopeType = 'category', categoryIds = [], summary = '', tags = [], signal = null }, operator) {
   if (!file || !file.buffer) throw new AppError('请先选择要上传的文件', 400)
   if (!VALID_DOC_TYPES.has(docType)) throw new AppError('知识类型无效', 400)
   if (!VALID_SCOPE_TYPES.has(scopeType)) throw new AppError('适用范围无效', 400)
 
   const originalName = Buffer.from(file.originalname || 'document', 'latin1').toString('utf8')
-  const parsed = await parseUploadedFile(originalName, file.buffer)
+  const parsed = await parseUploadedFile(originalName, file.buffer, { signal })
   const cleanTitle = String(title || originalName.replace(/\.[^.]+$/, '')).trim() || '未命名资料'
 
   const conn = await pool.getConnection()
@@ -473,11 +473,11 @@ async function downloadCategoryImportTemplate() {
   return buildCategoryImportTemplateBuffer(categories)
 }
 
-async function importByCategories(file, operator) {
+async function importByCategories(file, operator, { signal = null } = {}) {
   if (!file || !file.buffer) throw new AppError('请上传按大/小分类填写的 Excel 或 CSV 文件', 400)
   const originalName = Buffer.from(file.originalname || 'import.xlsx', 'latin1').toString('utf8')
   const categories = await loadAllCategories()
-  const { validEntries, errors } = await parseCategoryImportWorkbook(originalName, file.buffer, categories)
+  const { validEntries, errors } = await parseCategoryImportWorkbook(originalName, file.buffer, categories, { signal })
 
   if (!validEntries.length) {
     return { importedCount: 0, errorCount: errors.length, errors }

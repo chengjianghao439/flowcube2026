@@ -123,7 +123,17 @@ async function main() {
     { unique: Number(r.nonUnique) === 0, columns: String(r.cols || '').split(',') },
   ]))
   const requiredUniques = [...REQUIRED_ACTIVE_UNIQUES]
+  if (executedSet.has('269_kit_definitions.sql')) {
+    requiredUniques.push({ table: 'kit_definitions', index: 'uk_kit_code_active', columns: ['code', 'active_unique_guard'] })
+  }
   if (executedSet.has('302_rack_active_code.sql')) requiredUniques.push({ table: 'warehouse_racks', index: 'uk_rack_code', columns: ['warehouse_id','code','active_unique_guard'] })
+  if (executedSet.has('319_finance_full_loop_closure.sql')) {
+    requiredUniques.push({
+      table: 'fin_invoices',
+      index: 'uk_fin_invoices_company_no',
+      columns: ['company_id', 'invoice_type', 'invoice_code', 'invoice_no', 'active_unique_guard'],
+    })
+  }
   if (executedSet.has('064_create_operation_requests.sql')) requiredUniques.push(OPERATION_REQUEST_IDENTITY)
   if (executedSet.has('298_stock_import_receipts.sql')) {
     requiredUniques.push(

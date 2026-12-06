@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Calculator, CheckCircle2, Plus, UserPlus } from 'lucide-react'
 import PageHeader from '@/components/shared/PageHeader'
@@ -22,6 +22,7 @@ import { PERMISSIONS } from '@/lib/permission-codes'
 import { money } from '@/lib/format'
 import { todayYmd } from '@/lib/dateTime'
 import { createRequestKey } from '@/lib/requestKey'
+import { useIdempotentSubmit } from '@/components/shared/payments/useIdempotentSubmit'
 import {
   accrueHrPayrollApi,
   batchUpdateHrPayrollLinesApi,
@@ -154,6 +155,9 @@ export default function HrPayrollPage() {
     onError: (e: Error) => toast.error(e.message || '计提失败'),
   })
 
+  const saveLineKeysRef = useRef<Map<string, string>>(new Map())
+  const paySubmit = useIdempotentSubmit({ action: 'hr.payroll.pay', prefix: 'hr-pay' })
+
   const createPayroll = useMutation({
     mutationFn: () => createHrPayrollApi(newPeriod.trim()),
     onSuccess: (res) => {
@@ -165,9 +169,17 @@ export default function HrPayrollPage() {
   })
 
   const saveLine = useMutation({
-    mutationFn: ({ payrollId, lineId, gross }: { payrollId: number; lineId: number; gross: number }) =>
-      updateHrPayrollLineApi(payrollId, lineId, gross, createRequestKey()),
-    onSuccess: () => {
+    mutationFn: ({ payrollId, lineId, gross }: { payrollId: number; lineId: number; gross: number }) => {
+      const slot = `${payrollId}:${lineId}:${gross}`
+      let key = saveLineKeysRef.current.get(slot)
+      if (!key) {
+        key = createRequestKey('hr-payroll-line')
+        saveLineKeysRef.current.set(slot, key)
+      }
+      return updateHrPayrollLineApi(payrollId, lineId, gross, key)
+    },
+    onSuccess: (_res, vars) => {
+      saveLineKeysRef.current.delete(`${vars.payrollId}:${vars.lineId}:${vars.gross}`)
       toast.success('应发工资已保存')
       void qc.invalidateQueries({ queryKey: ['hr-payroll-detail', selectedPayrollId] })
       void qc.invalidateQueries({ queryKey: ['hr-payrolls'] })
@@ -184,11 +196,23 @@ export default function HrPayrollPage() {
   })
 
   const payPayroll = useMutation({
-    mutationFn: ({ id, accountId, paidDate }: { id: number; accountId: number; paidDate: string }) => payHrPayrollApi(id, { accountId, paidDate }),
+    mutationFn: ({ id, accountId, paidDate }: { id: number; accountId: number; paidDate: string }) =>
+      payHrPayrollApi(id, { accountId, paidDate }, paySubmit.keyRef.current),
     onSuccess: () => {
+      paySubmit.settle()
       toast.success('工资已发放并扣减资金账户')
       void qc.invalidateQueries({ queryKey: ['hr-payroll-detail'] })
       void qc.invalidateQueries({ queryKey: ['hr-payrolls'] })
+      void qc.invalidateQueries({ queryKey: ['finance-accounts'] })
+      void qc.invalidateQueries({ queryKey: ['finance-account-transactions'] })
+      void qc.invalidateQueries({ queryKey: ['finance-dashboard'] })
+      void qc.invalidateQueries({ queryKey: ['dash-finance'] })
+    },
+    onError: (e: Error) => {
+      const outcome = paySubmit.classify(e)
+      if (outcome === 'uncertain') {
+        toast.error('网络超时或响应异常，已保留原请求标识，重试将自动防重')
+      }
     },
   })
 

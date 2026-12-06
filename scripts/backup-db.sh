@@ -160,3 +160,29 @@ echo "[$(ts)] [OK] 已保存数据库与小满成对回执（不同快照时间�
 # Apply the same retention to the companion and receipt directories.
 find "$BACKUP_DIR/assistant" -maxdepth 1 -type f -name 'flowcube_*.json.gz' -mtime "+${KEEP_DAYS}" -delete 2>/dev/null || true
 find "$BACKUP_DIR/paired" -maxdepth 1 -type f -name 'flowcube_*.json' -mtime "+${KEEP_DAYS}" -delete 2>/dev/null || true
+
+# 受控清理历史迁移前备份目录（始终保留最近 3 次 pre-migrate-*，仅低 IO 删除超过 14 天的更早目录）
+PRE_MIGRATE_DIRS=$(find "$BACKUP_DIR" -maxdepth 1 -mindepth 1 -type d -name 'pre-migrate-*' -printf '%T@ %p\n' 2>/dev/null | sort -rn | tail -n +4 | awk '{print $2}' || true)
+if [ -n "$PRE_MIGRATE_DIRS" ]; then
+  while IFS= read -r old_dir; do
+    [ -n "$old_dir" ] || continue
+    if [ -n "$(find "$old_dir" -maxdepth 0 -mtime +14 2>/dev/null)" ]; then
+      run_low_io rm -rf "$old_dir" 2>/dev/null || true
+    fi
+  done <<< "$PRE_MIGRATE_DIRS"
+fi
+
+# 防止宿主机 cron 追加日志无限增长：单文件超过 5 MiB 时原地截断保留末尾 5000 行
+for log_name in backup.log monitor.log daily-report.log rotate-slowlog.log restore-check.log; do
+  log_path="$BACKUP_DIR/$log_name"
+  if [ -f "$log_path" ]; then
+    log_bytes=$(wc -c < "$log_path" 2>/dev/null || echo 0)
+    if [ "${log_bytes:-0}" -gt 5242880 ]; then
+      tmp_log="${log_path}.trim.$$"
+      if run_low_io tail -n 5000 "$log_path" > "$tmp_log" 2>/dev/null; then
+        cat "$tmp_log" > "$log_path" 2>/dev/null || true
+      fi
+      rm -f "$tmp_log" 2>/dev/null || true
+    fi
+  fi
+done

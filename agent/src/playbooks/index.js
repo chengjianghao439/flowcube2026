@@ -45,24 +45,9 @@ export const PLAYBOOKS = {
 
 1. **销售退货**：
    - 建单前需核对原销售单及各行可退数量（按行实际发货仓关联）。
-   - **核心红线**：\`sale_return_out\` 返货出库全程不动会计凭证与应收账款（状态 1/2 的退货应收从未冲减，既不冲减也不加回）。
+   - **核心红线**：\`sale_return_out\` 返货出库全程不动应收账款（状态 1/2 的退货应收从未冲减，既不冲减也不加回）。
 2. **退款执行**：
    - 客户退款单（\`/api/refunds\`）须先审批/待执行状态方可打款；**小满不直接执行退款打款出账**，请核对单据状态与金额后引导员工前往「客户退款（\`/refunds\`）」页亲自确认出账。`,
-  },
-
-  'accounting-period-and-backfill': {
-    id: 'accounting-period-and-backfill',
-    title: '会计期间锁定、跨期补录与多账套规范',
-    domain: 'accounting',
-    summary: '已结账期间资金写入拦截、双人分离跨期补录审批及多账套 X-Company-Id 切换规则',
-    content: `# 会计期间锁定、跨期补录与多账套规范
-
-1. **已结账期间闸门**：业务日期落在已结账期间（\`acct_periods.status = 2\`）的收付款登记、核销、退款出账、报销付款会被后端拦截并返回 \`409 FINANCE_PERIOD_CLOSED\`。
-2. **跨期补录双人分离**：
-   - 发起申请需 \`finance.period.backfill\`，审批并执行需**另一名**持有 \`finance.period.backfill.approve\` 的员工；不可自审。
-   - 补录落库后资金流水保持真实业务日期，调整凭证落审批当天所属开放期间。
-   - 会计结账/反结账属于高危 R3 操作，小满永不代执行，请引导员工到会计核算页面办理。
-3. **多账套查询**：调用 \`accounting.query\` 时，若公司启用了多个账套，先查 \`action="companies"\` 确认目标 \`companyId\` 再透传，防止账套串数。`,
   },
 
   'inventory-atp-and-containers': {

@@ -20,7 +20,7 @@ const https = require('node:https')
 const net = require('node:net')
 const path = require('node:path')
 const tls = require('node:tls')
-const { execFileSync } = require('node:child_process')
+const { execFile, execFileSync } = require('node:child_process')
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 const PKCS8_X25519_PREFIX = Buffer.from('302e020100300506032b656e04220420', 'hex')
@@ -319,7 +319,7 @@ function startServer(opts) {
     const next = new Map()
     const list = opts['allowed-peers']
       ? opts['allowed-peers'].split(',').map(s => s.trim()).filter(Boolean)
-      : execFileSync('wg', ['show', wgInterface, 'peers'], { encoding: 'utf8' })
+      : execFileSync('wg', ['show', wgInterface, 'peers'], { encoding: 'utf8', timeout: 3000 })
         .split(/\s+/)
         .map(s => s.trim())
         .filter(Boolean)
@@ -328,6 +328,25 @@ function startServer(opts) {
     }
     peerAuthKeys = next
     lastPeerRefreshAt = Date.now()
+  }
+  let peerRefreshInFlight = false
+  function refreshPeersAsync() {
+    if (peerRefreshInFlight || opts['allowed-peers']) return
+    peerRefreshInFlight = true
+    lastPeerRefreshAt = Date.now()
+    execFile('wg', ['show', wgInterface, 'peers'], { encoding: 'utf8', timeout: 3000 }, (err, stdout) => {
+      peerRefreshInFlight = false
+      if (err) return
+      try {
+        const next = new Map()
+        for (const pub of String(stdout || '').split(/\s+/).map(s => s.trim()).filter(Boolean)) {
+          next.set(pub, derivePeerAuthKey(serverPrivObj, pub))
+        }
+        peerAuthKeys = next
+      } catch {
+        // 保留既有已加载集合
+      }
+    })
   }
   loadPeers()
 
@@ -409,12 +428,8 @@ function startServer(opts) {
 
     let authKey = peerAuthKeys.get(peerPub)
     if (!authKey && !opts['allowed-peers'] && Date.now() - lastPeerRefreshAt > 30000) {
-      try {
-        loadPeers()
-      } catch {
-        // 保留既有已加载集合
-      }
-      authKey = peerAuthKeys.get(peerPub)
+      // 异步刷新 peer 集合，严禁在升级请求热路径用 execFileSync 阻塞单线程事件循环
+      refreshPeersAsync()
     }
     if (!authKey) {
       rejectHttp404(socket)
@@ -519,6 +534,8 @@ function startServer(opts) {
 
   const shutdown = () => {
     for (const close of [...activeSessions]) close()
+    const forceExit = setTimeout(() => process.exit(0), 5000)
+    forceExit.unref()
     server.close(() => process.exit(0))
   }
   process.on('SIGTERM', shutdown)
