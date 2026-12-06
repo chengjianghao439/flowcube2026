@@ -24,6 +24,7 @@ function fixture({ task = {}, container = {}, location = {}, deleteBeforeLock = 
     calls.push({ sql, params })
     if (sql.includes('FROM return_tasks')) return [[taskRow]]
     if (sql.includes('FROM return_task_items')) return [[]]
+    if (sql.includes('FROM product_items')) return [[{ id: params?.[0] ?? 1, avg_cost: 0, cost_price: 0 }]]
     if (sql.includes('c.source_ref_type')) return [[containerRow].filter(r => r.source_ref_id === params[0] && r.status === params[1])]
 
     if (sql.includes('FROM inventory_containers') && deleteBeforeLock && sql.includes('FOR UPDATE')) containerRow.deleted_at = '2026-09-04 12:00:00'

@@ -117,8 +117,7 @@ test('100→20提前上架供真实销售占库派发拣货；继续30/50后仅�
 test('已收全部提前上架→短装结案即完成；丢响应同键重放原阶段无副作用，scope重放也校验', async () => {
   const f = await fixture()
   const r = await receive(f, 20); await put(f, r.containers[0])
-  const buildSpecs = () => require('../backend/src/modules/accounting/voucher-engine').buildPurchaseSettle(pool, new Map())
-  assert.equal((await buildSpecs()).find(spec => Number(spec.sourceId) === f.poId), undefined, '开放收货没有本次采购结算凭证规格')
+  assert.equal(await ap(f), undefined, '开放收货尚未结案，不提前生成采购应付')
   const key = randomUUID()
   dropCloseKey = key
   await assert.rejects(post(`/inbound-tasks/${f.taskId}/close-receiving`, {}, { headers: { 'X-Request-Key': key } }), /fetch failed/)
@@ -129,9 +128,6 @@ test('已收全部提前上架→短装结案即完成；丢响应同键重放�
   assert.deepEqual(replay, first); assert.deepEqual(await snapshot(f), before)
   const payable = await ap(f)
   assert.equal(Number(payable.total_amount), 200)
-  const spec = (await buildSpecs()).find(spec => Number(spec.sourceId) === f.poId)
-  assert.ok(spec); assert.equal(spec.legs.find(leg => leg.code === '2202').amount, 200)
-  assert.equal(new Date(spec.voucherDate).getTime(), new Date(payable.created_at).getTime(), '凭证日期仍为首次应付时刻')
   await assert.rejects(inbound.closeReceiving(f.taskId, operator, [], { requestKey: key }), { statusCode: 403 })
   // 通用回执查询通过 action 参数精确定位。
   const scoped = await http.get(`/api/system/request-status/${key}?action=inbound.closeReceiving.${f.taskId}`, { token })

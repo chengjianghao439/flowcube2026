@@ -197,7 +197,7 @@ export default function RoleWorkbenchPage() {
       filter: issueFilter,
       documentType: issueDocType || undefined,
       page: 1,
-      pageSize: 20,
+      pageSize: 100,
     }, signal),
     enabled: isActiveTab,
     refetchInterval: isActiveTab ? 60_000 : false,

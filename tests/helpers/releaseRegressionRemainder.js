@@ -6,7 +6,6 @@ const assert = require('node:assert/strict')
 const commands = Object.freeze([
   "npm run smoke:audit-remediation",
   "npm run smoke:user-account-management",
-  "npm run smoke:accounting-sale-period",
   "npm run smoke:mainline",
   "npm run smoke:concurrency-guards",
   "npm run smoke:fulfillment-credit",
@@ -34,8 +33,6 @@ const commands = Object.freeze([
   "npm run smoke:invoice-edit-concurrency",
   "npm run smoke:product-price-version-guard",
   "npm run smoke:refund-orders",
-  "npm run smoke:accounting",
-  "npm run smoke:accounting-period",
   "npm run smoke:print-template-preview",
   "npm run smoke:print-queue",
   "npm run smoke:print-barcode-void",

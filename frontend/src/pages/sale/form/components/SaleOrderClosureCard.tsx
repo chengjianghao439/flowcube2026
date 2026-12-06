@@ -126,7 +126,7 @@ export function SaleOrderClosureCard({ order }: { order: SaleOrder }) {
             <div className="space-y-1 text-xs">
               {invoices.slice(0, 4).map(inv => (
                 <div key={inv.id} className="flex items-center justify-between gap-1">
-                  <span className="font-mono truncate">{inv.invoiceNo || `#${inv.id}`}</span>
+                  <span className="font-mono break-all">{inv.invoiceNo || `#${inv.id}`}</span>
                   <div className="flex items-center gap-1 shrink-0">
                     <span className="tabular-nums">{money(inv.amountWithTax)}</span>
                     <SoftStatusLabel label={inv.status === 2 ? '已红冲' : '已开具'} tone={inv.status === 2 ? 'danger' : 'success'} />

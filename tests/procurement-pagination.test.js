@@ -24,6 +24,7 @@ function fixture({ sourceRows, stocks = new Map() } = {}) {
     '../../utils/warehouseScope': { scopeFilter: () => ({ sql: '', params: [] }) },
     '../../engine/containerEngine': { getStockProjections: async (_conn, pairs) => new Map(pairs.map(p => [`${p.productId}:${p.warehouseId}`, stocks.get(`${p.productId}:${p.warehouseId}`) || { quantity: 0, reserved: 0, available: 0 }])) },
     '../../utils/expectedStock': { getExpectedStock: async () => ({ supplyItems: [], byPair: new Map(), boundByPair: new Map() }) },
+    '../../utils/supplyDemandProjection': { getExtraSupplyDemandByPairs: async () => ({ transferInByPair: new Map(), returnPendingByPair: new Map(), prDemandByPair: new Map(), transferOutDemandByPair: new Map() }) },
   })
   const controller = load('../backend/src/modules/inventory/inventory.controller.js', {
     './inventory.service': {}, './inventory.aging': {}, './inventory.procurement': procurement,

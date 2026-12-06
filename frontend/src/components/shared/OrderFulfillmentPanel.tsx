@@ -100,7 +100,7 @@ export function OrderFulfillmentPanel({ type, id }: {
     setRebindCandidates([])
     setRebindLoading(true)
     try {
-      const res = await getPurchaseListApi({ status: 2, productId: target.productId, warehouseId: target.warehouseId, page: 1, pageSize: 50 })
+      const res = await getPurchaseListApi({ status: 2, productId: target.productId, warehouseId: target.warehouseId, page: 1, pageSize: 100 })
       if (rebindEpoch.current !== epoch) return
       setRebindCandidates((res.list || []).filter(po => Number(po.id) !== target.fromPurchaseOrderId))
     } catch {

@@ -67,7 +67,7 @@ test('调拨通知按任一端授权计数，空范围不泄漏，不限仓保�
     await t.test(label, async () => {
       let transferQueries = 0
       const queryMock = t.mock.method(pool, 'query', async (sql, params) => {
-        if (!/FROM transfer_orders\b/i.test(sql)) return [[{ count: 0 }]]
+        if (!/AS pendingTransfer FROM transfer_orders\b/i.test(sql)) return [[{ count: 0 }]]
         transferQueries += 1
         assert.doesNotMatch(sql, /\bwarehouse_id\b/, '调拨表没有单仓 warehouse_id 列')
         assert.match(sql, /WHERE status IN \(1,2\) AND deleted_at IS NULL/)

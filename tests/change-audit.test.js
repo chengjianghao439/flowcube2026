@@ -63,6 +63,7 @@ function fixture({ failAudit = false } = {}) {
       queries.push({ sql, params })
       if (sql.includes('FROM price_lists')) return [[{ id: 3, name: '合成价格表' }]]
       if (sql.includes('FROM price_list_items')) return [finalRows]
+      if (sql.includes('FROM product_items')) return [[{ id: 7, code: 'SYN-7', name: '合成商品', unit: '件' }]]
       if (sql.includes('INSERT INTO price_list_items')) { finalRows = params[0].map(r => ({ product_id:r[1],product_code:r[2],product_name:r[3],unit:r[4],sale_price:Number(r[5]).toFixed(4) })); return [{ affectedRows:1 }] }
       if (sql.includes('DELETE FROM price_list_items')) { finalRows=[]; return [{ affectedRows:1 }] }
       if (sql.includes('FROM operation_requests')) return [[]]

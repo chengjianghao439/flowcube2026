@@ -2,6 +2,7 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter, Routes, Route } from 'react-router-dom'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { webcrypto } from 'node:crypto'
 import { TextEncoder } from 'node:util'
 import { beforeEach, afterEach, expect, test, vi } from 'vitest'
@@ -27,7 +28,8 @@ const windows: { host: HTMLDivElement; root: Root }[] = []
 const record = () => JSON.parse(localStorage.getItem(Object.keys(localStorage).find(k => k.startsWith('flowcube-inbound-create-v1:request:'))!)!)
 async function mount() {
  const host = document.createElement('div'); document.body.append(host); const root = createRoot(host), w = {host, root}; windows.push(w)
- await act(async () => root.render(<MemoryRouter initialEntries={['/inbound-tasks/new']}><Routes><Route path="/inbound-tasks/new" element={<TabPathContext.Provider value="/inbound-tasks/new"><Page /></TabPathContext.Provider>} /><Route path="/inbound-tasks/:id" element={<p>原单详情</p>} /></Routes></MemoryRouter>));return w
+ const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
+ await act(async () => root.render(<QueryClientProvider client={qc}><MemoryRouter initialEntries={['/inbound-tasks/new']}><Routes><Route path="/inbound-tasks/new" element={<TabPathContext.Provider value="/inbound-tasks/new"><Page /></TabPathContext.Provider>} /><Route path="/inbound-tasks/:id" element={<p>原单详情</p>} /></Routes></MemoryRouter></QueryClientProvider>));return w
 }
 const field = (w: typeof windows[number], name: string) => { const label = [...w.host.querySelectorAll('label')].find(l => l.textContent === name)!; return [...w.host.querySelectorAll('[id]')].find(el => el.id === label.htmlFor) as HTMLInputElement }
 const button = (w: typeof windows[number], name: string) => [...w.host.querySelectorAll('button')].find(b => b.textContent?.trim() === name)!

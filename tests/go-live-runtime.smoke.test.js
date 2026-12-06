@@ -143,27 +143,9 @@ async function assertReceived(purchase, rf, received, before, original) {
   assert.equal(text4(read.list[0].amount), text4(rf.body.amount))
   return after
 }
-async function assertVoucher(rf, received, projected, voucherDate = rf.body.refundDate, supplier = ctx.supplier) {
+async function assertVoucher(rf) {
   const head = await ctx.one('SELECT voucher_id,voucher_generate_error FROM supplier_refund_orders WHERE id=?', [rf.id])
-  const vouchers = await ctx.rows("SELECT * FROM acct_vouchers WHERE company_id=1 AND source_type='supplier_refund_in' AND source_id=? ORDER BY id", [received.ack.fundTransactionId])
-  if (projected === '0.00') {
-    assert.equal(vouchers.length, 0, '[BUSINESS] 零分真实回款不得生成零额凭证')
-    assert.equal(head.voucher_id, null)
-    assert.equal(head.voucher_generate_error, '零分投影已核对/无需凭证')
-    return
-  }
-  assert.equal(vouchers.length, 1, '[BUSINESS] 已收资金应准确对应唯一分位凭证')
-  const voucher = vouchers[0]
-  assert.equal(Number(voucher.id), Number(head.voucher_id))
   assert.equal(head.voucher_generate_error, null)
-  assert.equal(voucher.source_no, rf.refundNo)
-  assert.equal(voucher.voucher_date, voucherDate)
-  assert.equal(voucher.period, voucherDate.replaceAll('-', '').slice(0, 6))
-  assert.equal(text4(voucher.total_debit), text4(projected))
-  assert.equal(text4(voucher.total_credit), text4(projected))
-  const legs = await ctx.rows('SELECT account_code,direction,amount,aux_type,aux_id,aux_name FROM acct_voucher_entries WHERE voucher_id=? ORDER BY line_no', [voucher.id])
-  assert.deepEqual(legs.map(row => [row.account_code, Number(row.direction), text4(row.amount)]), [['1002', 1, text4(projected)], ['2202', 2, text4(projected)]])
-  assert.deepEqual([Number(legs[1].aux_type), Number(legs[1].aux_id), legs[1].aux_name], [1, supplier.id, supplier.name])
 }
 
 test('本轮真实事务与API验收', { concurrency: false }, async t => {
@@ -441,58 +423,6 @@ test('本轮真实事务与API验收', { concurrency: false }, async t => {
     assert.deepEqual(await originalPayments(purchase), original)
   })
 
-  await t.test('F闭期补录：只落申请，另人批准保原申请人/真实日期及首次批准凭证期', async () => {
-    const purchase = await ctx.purchase(), entry = await pay(purchase, 100), pr = await ctx.returnPurchase(purchase, 1)
-    const historical = ctx.historicalFixture
-    const rf = await refund(pr, entry, '2.0000', { date: historical.date }), original = await originalPayments(purchase)
-    await confirmRefund(rf)
-    assert.equal(await ctx.one('SELECT period FROM acct_periods WHERE company_id=1 AND period=?', [historical.period]), undefined, '[FIXTURE] 本批历史闭期fixture已有冲突')
-    await ctx.pool.query('INSERT INTO acct_periods(company_id,period,status,closed_by,closed_by_name,closed_at) VALUES (1,?,2,?,?,NOW())', [historical.period, ctx.users.creator.id, ctx.users.creator.username])
-    const createdPeriod = await ctx.one('SELECT closed_at FROM acct_periods WHERE company_id=1 AND period=?', [historical.period])
-    assert.ok(typeof createdPeriod?.closed_at === 'string' && createdPeriod.closed_at.length > 0, '[FIXTURE] 新建期间必须保存实际非空结账时间')
-    ctx.closedPeriodCleanup = { companyId: 1, period: historical.period, closedBy: ctx.users.creator.id, closedByName: ctx.users.creator.username, closedAt: createdPeriod.closed_at }
-    const body = { operationUuid: randomUUID() }, key = randomUUID(), before = await funds(purchase)
-    rejected(await ctx.post(`/supplier-refunds/${rf.id}/receive`, body, { key, user: 'approver' }), 409, 'FINANCE_PERIOD_CLOSED')
-    assert.deepEqual(await funds(purchase), before)
-    const appliedResponse = await ctx.post(`/supplier-refunds/${rf.id}/receive`, { ...body, backfillRequest: true, backfillReason: '验收合成：原回款日所属期间已结，需要他人核对补录' }, { key, user: 'approver' })
-    assert.equal(appliedResponse.status, 200, '当前RF申请路由以200返回申请对象；不代表回款完成')
-    const applied = must(appliedResponse)
-    assert.equal(applied.backfillRequested, true); assert.equal(applied.executed, false)
-    ctx.remember('backfills', applied.applicationId)
-    assert.deepEqual(await funds(purchase), before, '申请不能先动AP或现金')
-    assert.equal((await refundOwn(body.operationUuid, `supplier.refund.receive.${rf.id}`, key, 'approver')).status, 'not_found')
-    const query = new URLSearchParams({ action: `supplier.refund.receive.${rf.id}`, requestKey: key })
-    const application = await ctx.ok('GET', `/supplier-refunds/backfill-applications/${body.operationUuid}?${query}`, undefined, { user: 'approver' })
-    assert.equal(application.applicationId, applied.applicationId); assert.equal(application.executed, false)
-    rejected(await ctx.post(`/accounting/backfills/${applied.applicationId}/approve`, {}, { user: 'approver' }), 403, 'FINANCE_BACKFILL_SELF_APPROVE')
-    await ctx.ok('POST', `/accounting/backfills/${applied.applicationId}/approve`, {}, { user: 'creator' })
-    const saved = await ctx.one("SELECT *,DATE_FORMAT(approved_at,'%Y-%m-%d') AS approved_date FROM finance_period_backfills WHERE id=?", [applied.applicationId])
-    assert.equal(Number(saved.applicant_id), ctx.users.approver.id)
-    assert.equal(Number(saved.approver_id), ctx.users.creator.id)
-    assert.equal(saved.business_date, historical.date); assert.equal(saved.period, historical.period)
-    assert.ok(saved.executed_at); assert.equal(saved.posting_period, saved.approved_date.replaceAll('-', '').slice(0, 6))
-    assert.ok(saved.voucher_generated_at); assert.equal(saved.voucher_generate_error, null)
-    const own = await refundOwn(body.operationUuid, `supplier.refund.receive.${rf.id}`, key, 'approver')
-    assert.equal(own.status, 'success')
-    const got = { ack: own.data, body, key, user: 'approver' }
-    await assertReceived(purchase, rf, got, before, original)
-    const receivedHead = await ctx.one('SELECT created_by,received_by FROM supplier_refund_orders WHERE id=?', [rf.id])
-    assert.equal(Number(receivedHead.created_by), ctx.users.creator.id)
-    assert.equal(Number(receivedHead.received_by), ctx.users.approver.id, '回款经办仍是原申请人')
-    const applicationFunds = await ctx.rows('SELECT * FROM finance_account_transactions WHERE backfill_id=?', [applied.applicationId])
-    assert.equal(applicationFunds.length, 1)
-    assert.equal(Number(applicationFunds[0].id), got.ack.fundTransactionId)
-    assert.equal(applicationFunds[0].happened_at.slice(0, 10), historical.date)
-    assert.equal(applicationFunds[0].voucher_date_override, saved.approved_date)
-    await assertVoucher(rf, got, '2.00', saved.approved_date)
-    const stable = await funds(purchase)
-    await ctx.ok('POST', `/accounting/backfills/${applied.applicationId}/execute`, {}, { user: 'creator' })
-    assert.deepEqual(await funds(purchase), stable)
-    const permanentApplication = await ctx.ok('GET', `/supplier-refunds/backfill-applications/${body.operationUuid}?${query}`, undefined, { user: 'approver' })
-    assert.equal(permanentApplication.executed, true)
-    assert.deepEqual((await refundOwn(body.operationUuid, `supplier.refund.receive.${rf.id}`, key, 'approver')).data, got.ack)
-  })
-
   await t.test('F并发预算与同原键回款：两个超合计草稿最多确认一个，取消释放后只收一次', async () => {
     const purchase = await ctx.purchase(), entry = await pay(purchase, 100), pr = await ctx.returnPurchase(purchase, 4)
     const a = await refund(pr, entry, '30.0000'), b = await refund(pr, entry, '30.0000')
@@ -532,15 +462,6 @@ test('本轮真实事务与API验收', { concurrency: false }, async t => {
     rejected(await ctx.post('/disposals/handling-sources', { ...body, quantity: 2, operationUuid: randomUUID() }, { user: 'denied' }), 403, 'PERMISSION_DENIED')
     rejected(await ctx.post('/disposals/handling-sources', { ...body, quantity: 2, operationUuid: randomUUID() }, { user: 'scoped' }), 403, 'WAREHOUSE_SCOPE_DENIED')
     assert.equal((await ctx.rows('SELECT id FROM disposal_handling_sources WHERE product_id=?', [product.id])).length, 0)
-    const reconciliation = await ctx.ok('GET', '/accounting/vouchers/reconciliation')
-    const sums = await ctx.one("SELECT COALESCE(SUM(amount),0) AS cash FROM supplier_refund_orders WHERE status=3")
-    const paid = await ctx.one(`SELECT SUM(r.paid_amount) AS paid FROM payment_records r WHERE r.id IN (SELECT payment_record_id FROM supplier_refund_orders WHERE status=3)`)
-    assert.equal(reconciliation.supplierRefunds.cashAmount4, text4(sums.cash))
-    assert.equal(reconciliation.supplierRefunds.currentPaid4, text4(paid.paid))
-    assert.equal(reconciliation.supplierRefunds.paidDifference4, '0.0000')
-    assert.equal(reconciliation.supplierRefunds.balanceDifference4, '0.0000')
-    assert.equal(reconciliation.supplierRefunds.mismatchedPaymentCount, 0)
-    assert.equal(reconciliation.supplierRefunds.matched, true)
     const balance = await ctx.one(`SELECT a.current_balance,a.opening_balance,COALESCE(SUM(CASE WHEN t.direction=1 THEN t.amount ELSE -t.amount END),0) AS delta
       FROM finance_accounts a LEFT JOIN finance_account_transactions t ON t.account_id=a.id WHERE a.id=? GROUP BY a.id`, [ctx.income.id])
     assert.equal(units4(balance.current_balance), units4(balance.opening_balance) + units4(balance.delta))

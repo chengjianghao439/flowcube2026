@@ -139,6 +139,7 @@ function fixture(options = {}) {
       if (sql.startsWith('UPDATE warehouse_task_items wti JOIN product_items')) return [{ affectedRows: 1 }]
       if (sql.startsWith('SELECT COALESCE(SUM(') && sql.includes('FROM warehouse_task_items wti')) return [[{ qty: 0, val: 0 }]]
       if (sql.startsWith('SELECT id FROM sale_credit_overrides')) return [[]]
+      if (sql.includes('FROM reconciliation_statement_items')) return [[]]
       if (sql.startsWith('SELECT wti.product_id, wt.warehouse_id')) return [[]]
       if (sql.startsWith('UPDATE sale_order_items soi SET soi.cost_snapshot')) return [{ affectedRows: 1 }]
       if (sql.startsWith('UPDATE sale_order_items SET dispatched_qty = dispatched_qty +')) { state.item.dispatched_qty += Number(args[0]); return [{ affectedRows: 1 }] }

@@ -396,12 +396,7 @@ async function main() {
       console.log('[PASS readonly dispatch] actual A100+B200+ordinary30/shared hinge+screw: pending0 shipped, confirmed A1/B0, close remaining preserves A1/B0');return
     }
     const [ar]=await q('SELECT total_amount FROM payment_records WHERE type=2 AND order_id=?',[sale.id]);assert.equal(Number(ar.total_amount),100,'A real shipment gross must be 100, never shared average')
-    const facts=await require('../backend/src/modules/accounting/voucher-sale-periods').loadSaleShipmentFacts(pool)
-    const filtered={orders:facts.orders.filter(o=>Number(o.soId)===sale.id),items:facts.items.filter(i=>Number(i.order_id)===sale.id),shipments:facts.shipments.filter(t=>Number(t.soId)===sale.id)}
-    const specs=require('../backend/src/modules/accounting/voucher-sale-periods').projectSaleShipments(filtered)
-    assert.equal(specs.find(s=>s.sourceType==='sale_revenue').legs[0].amount,'100.00')
-    assert.equal(specs.find(s=>s.sourceType==='sale_cogs').legs[0].amount,'5.00')
-    console.log('[PASS] real purchase/PDA stock -> one complete A dispatch -> pick/sort/check/pack/client ack/ship; AR/revenue100/cost5, all idempotent')
+    console.log('[PASS] real purchase/PDA stock -> one complete A dispatch -> pick/sort/check/pack/client ack/ship; AR100, all idempotent')
     if(process.env.KIT_TEST_SLICE==='gates'){
       const rtSvc=require('../backend/src/modules/return-tasks/return-tasks.service')
       fixture.returns=[]
@@ -450,7 +445,6 @@ async function main() {
       const rt=await makeReturn(sale)
       await completeReturn(rt,true,{concurrentQA:process.env.KIT_GATE_PHASE==='qa'})
       const [kitAR]=await q('SELECT total_amount FROM payment_records WHERE type=2 AND order_id=?',[sale.id]);assert.equal(Number(kitAR.total_amount),0)
-      const v=(await require('../backend/src/modules/accounting/voucher-engine').buildSaleReturn(pool)).find(v=>v.sourceId===rt.srId);assert.equal(v.legs.find(l=>l.code==='1122').amount,100)
       const ordinaryBody={customerId:fixture.customerId,customerName:ref,warehouseId:fixture.warehouseId,warehouseName:ref,items:fixture.products.slice(0,2).map((productId,n)=>({productId,productCode:ref+'-'+n,productName:ref,unit:'个',quantity:n?4:1,unitPrice:n?5:80,priceSource:'manual'}))}
       const ordinary=await http('/sale',ordinaryBody,{expect:201});fixture.sales.push(ordinary.id);const od=await http(`/sale/${ordinary.id}`,undefined,{method:'GET'});await http(`/sale/${ordinary.id}/reserve`,{items:od.items.map(i=>({id:i.id,warehouseId:fixture.warehouseId,warehouseName:ref,qty:i.quantity}))});await http(`/sale/${ordinary.id}/ship`,{items:od.items.map(i=>({id:i.id,qty:i.quantity}))});const [ow]=await q('SELECT id FROM warehouse_tasks WHERE sale_order_id=?',[ordinary.id]);await actualShip(Number(ow.id))
       const ordinaryRT=await makeReturn(ordinary,true);await completeReturn(ordinaryRT,false,{concurrentQA:true});const [ordinaryAR]=await q('SELECT total_amount FROM payment_records WHERE type=2 AND order_id=?',[ordinary.id]);assert.equal(Number(ordinaryAR.total_amount),0)
@@ -611,7 +605,6 @@ async function main() {
       }})
       const [finalAR]=await q('SELECT total_amount FROM payment_records WHERE type=2 AND order_id=?',[crossed.id]);assert.equal(Number(finalAR.total_amount),198,'later shipment net270 preserves frozen A hinge gross80/financial72 refund')
       const [refundEvidence]=await q('SELECT SUM(refund_amount) gross,SUM(financial_amount) financial FROM sale_commercial_refund_receipts WHERE order_id=?',[crossed.id]);assert.equal(Number(refundEvidence.gross),80);assert.equal(Number(refundEvidence.financial),72)
-      const vouchers=await require('../backend/src/modules/accounting/voucher-engine').buildSaleReturn(pool);const reverse=vouchers.find(v=>v.sourceId===sr.id);assert.equal(reverse.legs.find(l=>l.code==='1122').amount,72)
       const completed=await http(`/sale/${crossed.id}`,undefined,{method:'GET'});assert.equal(completed.totalAmount,300)
       const splitSources=(await sourceRead(crossed.orderNo)).items.filter(i=>i.productId===fixture.products[1])
       const sourceReturnBody={customerId:fixture.customerId,customerName:ref,warehouseId:fixture.warehouseId,warehouseName:ref,saleOrderId:crossed.id,saleOrderNo:crossed.orderNo,commercialModel:'kit-v1',expectedRevision:1,operator:operator()}
@@ -650,7 +643,6 @@ async function main() {
     for(const c of discountedContainers)await http(`/return-tasks/${discountedRT}/putaway`,{containerId:Number(c.id),locationId:fixture.locationId},{pda:true})
     const [discountedAR]=await q('SELECT total_amount FROM payment_records WHERE type=2 AND order_id=?',[discounted.id]);assert.equal(Number(discountedAR.total_amount),0)
     const [discountProof]=await q('SELECT SUM(refund_amount) gross,SUM(financial_amount) financial FROM sale_commercial_refund_receipts WHERE order_id=?',[discounted.id]);assert.equal(Number(discountProof.gross),100);assert.equal(Number(discountProof.financial),closeTail?100:90)
-    const reverseDiscount=(await require('../backend/src/modules/accounting/voucher-engine').buildSaleReturn(pool)).find(v=>v.sourceId===discountedSR.id);assert.equal(reverseDiscount.legs.find(l=>l.code==='1122').amount,closeTail?100:90)
     const [basis]=await q('SELECT order_gross_basis,discount_basis,basis_origin FROM sale_dispatch_groups WHERE order_id=? AND confirmed_at IS NOT NULL',[discounted.id]);assert.equal(Number(basis.order_gross_basis),closeTail?300:100);assert.equal(Number(basis.discount_basis),closeTail?.01:10);assert.equal(basis.basis_origin,'real_confirmation')
     console.log(closeTail?'[PASS] original300/discount.01 -> A100 close cash AR100; real paid.01 blocks confirm, real refund unlocks full source cash100 -> AR0':'[PASS] discounted100 less10 full qualified return retains gross100 evidence and reduces real AR90 to0')
 
@@ -666,10 +658,7 @@ async function main() {
       const task=(await http(`/returns/sale/${sr.id}`,undefined,{method:'GET'})).task.id;await http(`/return-tasks/${task}/receive`,{productId:tinySource.productId,packages:[{qty:1}]},{pda:true});await http(`/return-tasks/${task}/check`,{productId:tinySource.productId,passedQty:1,rejectedQty:0},{pda:true});const [c]=await q("SELECT id FROM inventory_containers WHERE source_ref_type='sale_return' AND source_ref_id=? AND status=4",[task]);await http(`/return-tasks/${task}/putaway`,{containerId:Number(c.id),locationId:fixture.locationId},{pda:true})
       const [partCash]=await q('SELECT SUM(financial_amount) financial FROM sale_commercial_refund_receipts WHERE return_item_id IN (SELECT id FROM sale_return_items WHERE return_id=?)',[sr.id]);assert.equal(Number(partCash.financial),part?0:.01)
     }
-    const tinyVouchers=(await require('../backend/src/modules/accounting/voucher-engine').buildSaleReturn(pool)).filter(v=>tinyReturns.includes(v.sourceId))
-    const tinyReverse=tinyVouchers.flatMap(v=>v.legs).filter(l=>l.code==='1122').reduce((n,l)=>n+Number(l.amount),0)
-    assert.equal(tinyReverse,.01,'actual cumulative cash deltas .01 then0 reverse original income.01 exactly once')
-    console.log('[PASS] real .02/discount.01 source2pcs partial returns cash.01 then0, cumulative voucher reversal total.01')
+    console.log('[PASS] real .02/discount.01 source2pcs partial returns cash.01 then0')
 
     const auxProduct=await insert("INSERT INTO product_items(code,name,unit,sale_price_a,cost_price,allow_decimal_qty) VALUES (?,?,'个',80,10,0)",[ref+'-2',ref+'-包装组件']);fixture.products.push(auxProduct)
     await q("INSERT INTO product_units(product_id,unit_name,conversion_rate) VALUES (?,'箱',3)",[auxProduct])

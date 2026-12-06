@@ -72,7 +72,9 @@ function overviewFixture({ scope = [8], groups, count = 2, failGroups = false, d
     '../../config/db': { pool }, '../../utils/warehouseScope': scopeModule.exports,
     './inventoryProjection': serviceRequire('./inventoryProjection'), '../../utils/pagination': serviceRequire('../../utils/pagination'),
     '../../utils/AppError': serviceRequire('../../utils/AppError'), './manual-stock-request': {},
-    '../../engine/inventoryEngine': {}, '../../engine/containerEngine': {}, '../../utils/expectedStock': {},
+    '../../engine/inventoryEngine': {}, '../../engine/containerEngine': {},
+    '../../utils/expectedStock': { getExpectedStock: async () => ({ byPair: new Map(), boundByPair: new Map(), supplyItems: [] }) },
+    '../../utils/supplyDemandProjection': { getExtraSupplyDemandByPairs: async () => ({ transferInByPair: new Map(), returnPendingByPair: new Map(), prDemandByPair: new Map(), transferOutDemandByPair: new Map() }) },
     '../../utils/operationRequest': {}, '../../utils/qtyPrecision': {},
   }
   vm.runInNewContext(fs.readFileSync(serviceFile, 'utf8'), { module: serviceModule, Buffer, require: id => { if (!(id in serviceStubs)) throw new Error('Unexpected dependency '+id); return serviceStubs[id] } }, { filename: serviceFile })

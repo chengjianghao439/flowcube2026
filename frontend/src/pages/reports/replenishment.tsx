@@ -284,9 +284,9 @@ export default function ReplenishmentPage() {
       const effName = r.supplierName || assigned?.name
       return (
         <div className="space-y-0.5 leading-tight">
-          <div className="truncate">{r.warehouseName}</div>
+          <div className="break-words">{r.warehouseName}</div>
           <div className="flex items-center gap-1.5 text-xs">
-            <span className={`truncate ${effName ? 'text-muted-foreground' : 'text-warning-ink'}`}>
+            <span className={`break-words ${effName ? 'text-muted-foreground' : 'text-warning-ink'}`}>
               {effName ? (assigned && !r.supplierName ? `${effName}（临时）` : effName) : '未设默认供应商'}
             </span>
             {r.supplierId == null && canCreatePurchase && canPickSupplier && (
@@ -479,7 +479,7 @@ export default function ReplenishmentPage() {
             {groupedDrafts.map(g => (
               <div key={g.key} className="rounded-md border bg-muted/30 px-3 py-2">
                 <div className="flex items-center justify-between gap-2 font-medium">
-                  <span className="truncate">{g.supplierName} → {g.warehouseName}</span>
+                  <span className="break-words">{g.supplierName} → {g.warehouseName}</span>
                   <span className="shrink-0 text-xs text-muted-foreground">{g.rows.length} 个商品</span>
                 </div>
                 <div className="mt-1 text-xs text-muted-foreground">
