@@ -53,8 +53,9 @@ if [ "$bytes" -ge "$split_threshold" ] && [ "$bytes" -ge "$split_streams" ] && c
   part_bytes=$(( (bytes + split_streams - 1) / split_streams ))
   split -b "$part_bytes" -d -a 3 "$file" "$local_parts/part-"
   echo "==> 安装包回退分片并行上传：${bytes} 字节，并行度 ${split_streams}"
+  # 每个分片使用独立 TCP 连接且禁用 ControlMaster 复用（不创建 UNIX socket，避免 RUNNER_TEMP 路径超过 108 字节 SUN_LEN 限制）
   (cd "$local_parts" && printf '%s\n' part-*) | timeout -k 20 1800 xargs -P "$split_streams" -I{} \
-    timeout -k 10 1800 scp "${opts[@]}" -o ControlPath="${local_parts}/scp-{}-%C" -P "$port" "$local_parts/{}" "$target:$parts_dir/{}"
+    timeout -k 10 1800 scp "${opts[@]}" -o ControlMaster=no -o ControlPath=none -P "$port" "$local_parts/{}" "$target:$parts_dir/{}"
   printf -v merge_command 'cat %q/part-* > %q && rm -rf %q && stat -c%%s %q' "$parts_dir" "$destination" "$parts_dir" "$destination"
   merged_bytes=$(timeout -k 10 300 ssh "${opts[@]}" -p "$port" "$target" "$merge_command")
   [ "$merged_bytes" = "$bytes" ] || { echo "::error::安装包合并后字节数不一致（${merged_bytes} ≠ ${bytes}）" >&2; exit 1; }
