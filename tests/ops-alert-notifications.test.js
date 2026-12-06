@@ -32,7 +32,10 @@ if(cmd==='curl'){
  console.log(s.publicDown && a.at(-1).startsWith('https:') ? '503' : '200'); process.exit(0);
 }
 if(cmd==='df'){console.log('Filesystem 1024-blocks Used Available Capacity Mounted on\\nfixture 10000 1000 9000 '+(s.disk||10)+'% /'); process.exit(0);}
-if(cmd==='flock') process.exit(0);
+if(cmd==='flock'){
+ if(a.includes('7')) process.exit(s.deployLockHeld ? 1 : 0);
+ process.exit(0);
+}
 if(cmd==='timeout'){
  let i=0; while(a[i]?.startsWith('-')) i+=a[i]==='-k'?2:1; i++;
  const r=cp.spawnSync(a[i],a.slice(i+1),{stdio:'inherit'}); process.exit(r.status??1);
@@ -53,17 +56,20 @@ process.exit(0);
     fs.writeFileSync(path.join(dir, 'bin', cmd), mock, { mode: 0o755 })
   }
   const stateFile = path.join(dir, 'backups/.monitor.state')
+  const deployLockFile = path.join(dir, 'deploy.lock')
   const env = { ...process.env, PATH: path.join(dir, 'bin') + ':' + process.env.PATH,
     PROJECT_DIR: dir, BACKUP_DIR: path.join(dir, 'backups'), STATE_FILE: stateFile,
+    DEPLOY_LOCK_FILE: deployLockFile,
     DINGTALK_WEBHOOK: 'https://example.invalid/offline-only',
     DINGTALK_SECRET: '', DINGTALK_KEYWORD: '',
     ALERT_CAPTURE: commands, TZ: 'Asia/Shanghai' }
   return {
-    dir, stateFile,
+    dir, stateFile, deployLockFile,
     run(script, scenario = {}, expectedStatus = 0) {
       const before = fs.existsSync(commands) ? fs.readFileSync(commands, 'utf8').trim().split('\n').length : 0
       const result = spawnSync('bash', [path.join(dir, 'scripts', script)], {
-        cwd: dir, env: { ...env, ALERT_SCENARIO: JSON.stringify(scenario), OFFSITE_BACKUP_REQUIRED: scenario.offsiteRequired ? '1' : '0' },
+        cwd: dir, env: { ...env, ALERT_SCENARIO: JSON.stringify(scenario), OFFSITE_BACKUP_REQUIRED: scenario.offsiteRequired ? '1' : '0',
+          ...(scenario.deployLockMaxAgeSeconds !== undefined ? { DEPLOY_LOCK_MAX_AGE_SECONDS: String(scenario.deployLockMaxAgeSeconds) } : {}) },
         encoding: 'utf8', timeout: 20000,
       })
       assert.equal(result.status, expectedStatus, result.stdout + result.stderr)
@@ -518,4 +524,42 @@ test('启用异地监控后回执缺失告警，恢复时仅在心跳和成对�
   fs.writeFileSync(path.join(state, 'state'), `passed ${now} ${now - 60}\n`)
   f.run('monitor.sh', { offsiteRequired: true })
   assert.equal(JSON.parse(fs.readFileSync(f.stateFile)).observed['offsite-backup'], undefined)
+})
+
+test('正常发版持有部署锁且未超宽限上限时跳过监控防误报，解锁或超时后恢复告警', t => {
+  const f = fixture(t)
+  fs.writeFileSync(f.deployLockFile, '')
+  const nowSec = Math.floor(Date.now() / 1000)
+
+  // 1. 部署锁正被持有且在宽限窗口内（60s <= 1800s）：即使公网短暂 503 也不发钉钉、不污染监控状态
+  fs.utimesSync(f.deployLockFile, nowSec - 60, nowSec - 60)
+  const duringDeploy = f.run('monitor.sh', { deployLockHeld: true, publicDown: true, deployLockMaxAgeSeconds: 1800 })
+  assert.equal(duringDeploy.messages.length, 0)
+  assert.match(duringDeploy.stdout, /检测到部署锁持有中.*跳过本轮监控/)
+  assert.equal(fs.existsSync(f.stateFile), false)
+
+  // 2. 部署锁卡死超过宽限上限（2400s > 1800s）：不得屏蔽，必须继续巡检并报警
+  fs.utimesSync(f.deployLockFile, nowSec - 2400, nowSec - 2400)
+  const stuckDeploy = f.run('monitor.sh', { deployLockHeld: true, publicDown: true, deployLockMaxAgeSeconds: 1800 })
+  assert.equal(stuckDeploy.messages.length, 1)
+  assert.match(stuckDeploy.stdout, /超过宽限上限/)
+  assert.match(stuckDeploy.text, /公网探测 HTTP 503/)
+
+  // 恢复到正常状态，清理已通知记录，继续验证后续分支
+  assert.match(f.run('monitor.sh', { deployLockHeld: false }).text, /服务已恢复正常/)
+
+  // 3. 部署锁文件时间戳异常（指向未来）：按 fail-safe 不跳过，正常告警
+  fs.utimesSync(f.deployLockFile, nowSec + 300, nowSec + 300)
+  const futureMtime = f.run('monitor.sh', { deployLockHeld: true, publicDown: true, deployLockMaxAgeSeconds: 1800 })
+  assert.equal(futureMtime.messages.length, 1)
+  assert.match(futureMtime.text, /公网探测 HTTP 503/)
+
+  // 恢复到正常状态
+  assert.match(f.run('monitor.sh', { deployLockHeld: false }).text, /服务已恢复正常/)
+
+  // 4. 部署结束后遗留的空锁文件（未被持有）：正常告警，不因文件存在而误判正在部署
+  fs.utimesSync(f.deployLockFile, nowSec - 10, nowSec - 10)
+  const afterDeploy = f.run('monitor.sh', { deployLockHeld: false, publicDown: true, deployLockMaxAgeSeconds: 1800 })
+  assert.equal(afterDeploy.messages.length, 1)
+  assert.match(afterDeploy.text, /公网探测 HTTP 503/)
 })

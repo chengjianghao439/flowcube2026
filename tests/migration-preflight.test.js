@@ -1,6 +1,8 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
-const { checkMigrationConditions } = require('../backend/scripts/migration-preflight')
+const fs = require('node:fs')
+const path = require('node:path')
+const { checkMigrationConditions, findSensitiveMigrationDdl } = require('../backend/scripts/migration-preflight')
 function fixture({ applied = [], flags = { binlog: 1, trusted: 0 }, grants = ['GRANT ALL PRIVILEGES ON `app`.* TO account'], fail = false } = {}) {
   const calls = []
   const conn = { query: async sql => {
@@ -81,4 +83,52 @@ test('binlog1/trust0即使SUPER也必须有可证明函数声明', async () => {
 
 test('MySQL可执行注释中的敏感DDL不能绕过预检', async () => {
   await assert.rejects(checkMigrationConditions(fixture({grants:[]}).conn,{files:['exec.sql'],read:()=> '/*!50003 CREATE*/ /*!50003 TRIGGER t AFTER INSERT ON sample FOR EACH ROW SET @v=1 */'}),/迁移条件不足/)
+})
+
+// 2026-12-06 v0.16.0：生产 MySQL 开启 binlog 且未放开 log_bin_trust_function_creators，
+// 新增含 CREATE TRIGGER 的 317 迁移在 PR 阶段未拦住，合入后在生产预检失败并触发钉钉部署告警。
+// 冻结历史已执行迁移白名单，禁止任何新迁移再引入 TRIGGER/FUNCTION，改由应用层同事务保证。
+const LEGACY_SENSITIVE_MIGRATIONS = new Set([
+  '238_party_ledger.sql',
+  '239_party_ledger_receipt_identity.sql',
+  '240_party_ledger_explicit_identity.sql',
+  '241_normalize_party_ledger_trigger_bodies.sql',
+  '301_batch_receipt_proof_revision.sql',
+])
+
+function assertNoNewSensitiveMigrations(files, read) {
+  const forbidden = files.filter(filename => {
+    if (LEGACY_SENSITIVE_MIGRATIONS.has(filename)) return false
+    return findSensitiveMigrationDdl(read(filename)).definitions.length > 0
+  })
+  assert.deepEqual(
+    forbidden,
+    [],
+    `禁止新增包含 CREATE/ALTER TRIGGER 或 FUNCTION 的迁移（生产 binlog 预检会阻断部署，请改用后端同事务实现）：${forbidden.join(', ')}`
+  )
+}
+
+test('仓库新增迁移禁止引入 TRIGGER/FUNCTION（PR 阶段拦截，不拖到生产部署报错）', () => {
+  const migrationsDir = path.resolve(__dirname, '../backend/src/database')
+  const files = fs.readdirSync(migrationsDir).filter(file => file.endsWith('.sql')).sort()
+  assertNoNewSensitiveMigrations(files, filename => fs.readFileSync(path.join(migrationsDir, filename), 'utf8'))
+
+  // 反向验证：任意新迁移夹带触发器/函数（含 MySQL 可执行注释或动态拼接）都必须失败
+  for (const [filename, sql] of [
+    ['320_bad_trigger.sql', 'CREATE TRIGGER trg_bad AFTER INSERT ON sale_orders FOR EACH ROW SET @x=1;'],
+    ['321_bad_function.sql', 'CREATE FUNCTION fn_bad() RETURNS INT DETERMINISTIC RETURN 1;'],
+    ['322_bad_exec_comment.sql', '/*!50003 CREATE TRIGGER trg_hidden AFTER INSERT ON sale_orders FOR EACH ROW SET @x=1 */'],
+    ['323_bad_dynamic.sql', "SET @sql='CREATE TRIGGER trg_dyn AFTER INSERT ON sale_orders FOR EACH ROW SET @x=1';"],
+  ]) {
+    assert.throws(
+      () => assertNoNewSensitiveMigrations([filename], () => sql),
+      /禁止新增包含 CREATE\/ALTER TRIGGER 或 FUNCTION 的迁移/,
+      `反向验证失败：${filename} 未被拦截`
+    )
+  }
+
+  // 仅注释提及不应误杀
+  assert.doesNotThrow(() =>
+    assertNoNewSensitiveMigrations(['324_comment_only.sql'], () => '-- 原方案用 CREATE TRIGGER，现改为应用层同事务\nSELECT 1;')
+  )
 })

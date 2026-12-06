@@ -1,6 +1,16 @@
 'use strict'
 
 // Read-only deployment preflight: never run migrations, start the app, or change grants/config.
+function findSensitiveMigrationDdl(rawSql) {
+  const sql = String(rawSql || '')
+    .replace(/\/\*!\d*\s*([\s\S]*?)\*\//g, ' $1 ')
+    .replace(/^\s*(?:--[^\n]*|#[^\n]*)$/gm, '')
+    .replace(/\/\*(?!!)[\s\S]*?\*\//g, ' ')
+  const normalized = sql.replace(/['"`,+]/g, ' ')
+  const definitions = [...normalized.matchAll(/\b(CREATE|ALTER)\s+(?:DEFINER\s*=[\s\S]*?\s+)?(TRIGGER|FUNCTION)\b/gi)]
+  return { sql, definitions }
+}
+
 async function checkMigrationConditions(conn, { files, read }) {
   const [[table]] = await conn.query("SELECT COUNT(*) AS present FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='db_migrations'")
   if (![0, 1].includes(Number(table?.present))) throw Error('迁移记录状态未知')
@@ -11,9 +21,7 @@ async function checkMigrationConditions(conn, { files, read }) {
   const required = new Set()
   let unsafeFunctionDeclaration = false
   const sensitive = pending.filter(filename => {
-    const sql = read(filename).replace(/\/\*!\d*\s*([\s\S]*?)\*\//g, ' $1 ').replace(/^\s*(?:--[^\n]*|#[^\n]*)$/gm, '').replace(/\/\*(?!!)[\s\S]*?\*\//g, ' ')
-    const normalized = sql.replace(/['"`,+]/g, ' ')
-    const definitions = [...normalized.matchAll(/\b(CREATE|ALTER)\s+(?:DEFINER\s*=[\s\S]*?\s+)?(TRIGGER|FUNCTION)\b/gi)]
+    const { sql, definitions } = findSensitiveMigrationDdl(read(filename))
     for (const match of definitions) {
       if (/\bDEFINER\s*=/i.test(match[0])) throw Error('数据库迁移条件未知：显式DEFINER身份未证明')
       required.add(match[2].toUpperCase() === 'TRIGGER' ? 'TRIGGER' : match[1].toUpperCase() === 'ALTER' ? 'ALTER ROUTINE' : 'CREATE ROUTINE')
@@ -69,4 +77,4 @@ async function main() {
   }
 }
 if (require.main === module) main()
-module.exports = { checkMigrationConditions }
+module.exports = { checkMigrationConditions, findSensitiveMigrationDdl }

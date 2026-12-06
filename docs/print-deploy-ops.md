@@ -24,6 +24,10 @@
 
 ## 现行业务与发布约束
 
+- **发版钉钉误报与迁移触发器前置拦截（2026-12-06，v0.16.0 发版复盘）**：
+  - **PR 阶段禁止新增触发器/函数迁移**：生产 MySQL 开启 binlog 且 `log_bin_trust_function_creators=0`，新增含 `CREATE/ALTER TRIGGER` 或 `FUNCTION` 的迁移会在生产 `migration-preflight.js` 阻断并触发部署失败钉钉告警。`backend/scripts/migration-preflight.js` 抽离 `findSensitiveMigrationDdl`，`tests/migration-preflight.test.js`（已接入 `npm run test:audit-tooling` 与 CI）冻结历史已执行迁移白名单（`238/239/240/241/301`），拦截所有新增含触发器/函数的迁移（含可执行注释与动态字符串），要求改由后端同事务实现。
+  - **`monitor.sh` 避开活跃部署锁（有界宽限）**：`scripts/monitor.sh` 在探测前对 `DEPLOY_LOCK_FILE`（默认 `/tmp/flowcube-deploy.lock`）做只读非阻塞 `flock -s -n 7` 检测；仅当部署锁正被活跃持有且持续时间处于 `0 <= age <= DEPLOY_LOCK_MAX_AGE_SECONDS`（默认 1800 秒）时跳过本轮巡检并记录日志，避免正常发版切流撞上 5 分钟 cron 刻度误报钉钉。部署失败退出会自动释放锁，`server-update.sh` 获锁后刷新锁文件 mtime；若部署锁超时卡死、已解锁或时间戳异常，监控继续全量执行并正常报警。回归见 `tests/ops-alert-notifications.test.js`。
+
 - **发版可靠性加固（2026-12-04，v0.15.4 27 分钟停服事故后）**：
   - **门禁权限契约前移**：新增 `tests/smoke-pages-permission-contract.test.js`（纳入 `test:audit-tooling` 与 `test.yml`），在 PR 阶段静态核对 `scripts/smoke-pages.node.js` 的 ERP/PDA 路径注册及受限账号 `LIMITED_SMOKE_PERMISSIONS` 与 `frontend/src/router/routeDefinitions.ts` 权限声明，防止因测试脚本权限对照漂移拖到生产迁移后触发停写。
   - **传输低速熔断与并行构镜像**：`scripts/receive-deploy-artifact.py` 的 `curl` 增加 `--speed-limit 262144 --speed-time 15` 低速熔断（连续 15 秒低于 256 KB/s 立即回退 WireGuard SCP，不再死等 150 秒）；`scripts/transfer-release-asset.sh` 对 `>= 50 MiB` 大安装包回退升级为 4 流分片并行 SCP 并继续校验字节数与 SHA-256；`.github/workflows/deploy-browser.yml` 在等待 `Tests` / `Security Scan` 之前并行完成镜像构建与 SBOM 归档，但仍严格在全量检查绿灯后才建立 SSH 并部署生产。

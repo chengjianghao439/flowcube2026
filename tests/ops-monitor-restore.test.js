@@ -96,7 +96,8 @@ process.exit(0);
   const log = path.join(dir, 'commands.jsonl')
   const state = path.join(dir, 'backups/.monitor.state')
   const env = { ...process.env, PATH: bin + ':' + process.env.PATH, PROJECT_DIR: dir,
-    BACKUP_DIR: path.join(dir, 'backups'), STATE_FILE: state, DINGTALK_WEBHOOK: '',
+    BACKUP_DIR: path.join(dir, 'backups'), STATE_FILE: state, DEPLOY_LOCK_FILE: path.join(dir, 'deploy.lock'),
+    DINGTALK_WEBHOOK: '',
     MIN_TABLES: '130', MIN_ROWS: '1', MIN_BYTES: '1', BACKUP_MAX_AGE_HOURS: '48',
     OPS_TEST_SCENARIO: scenario, OPS_TEST_LOG: log, OPS_TEST_SLOW_LOG: slowLog, OPS_TEST_VOLUME_STATE: volumeState }
   if (previousMonitorState) fs.writeFileSync(state, previousMonitorState)

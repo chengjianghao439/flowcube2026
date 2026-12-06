@@ -39,6 +39,8 @@ CERT_DAYS_WARN="${CERT_DAYS_WARN:-14}"
 RESTART_WARN="${RESTART_WARN:-3}"
 STATE_FILE="${STATE_FILE:-/opt/flowcube/backups/.monitor.state}"
 BACKUP_DIR="${BACKUP_DIR:-$PROJECT_DIR/backups}"
+DEPLOY_LOCK_FILE="${DEPLOY_LOCK_FILE:-/tmp/flowcube-deploy.lock}"
+DEPLOY_LOCK_MAX_AGE_SECONDS="${DEPLOY_LOCK_MAX_AGE_SECONDS:-1800}"
 # cron 每 5 分钟启动一次；上一轮卡住时不得重复派生 Docker/TLS 探针。
 exec 8>"${MONITOR_LOCK_FILE:-${STATE_FILE}.lock}" || { echo '!! 无法创建监控锁' >&2; exit 1; }
 flock -n 8 || { echo '上一轮监控仍在运行，跳过本轮'; exit 0; }
@@ -50,6 +52,31 @@ REMIND_HOURS="${REMIND_HOURS:-24}"
 DINGTALK_WEBHOOK="$(read_dingtalk_webhook "$PROJECT_DIR")"
 
 ts() { date '+%Y-%m-%d %H:%M:%S'; }
+
+# 正常发版期间 server-update.sh 会短暂停写、迁移并重建容器；若 5 分钟定时巡检恰好撞上，
+# 仅在部署锁正被活跃持有且持续时间未超宽限上限时跳过本轮，避免发版切流误报。
+# 部署失败退出会自动释放锁，卡死超过上限也不会被屏蔽，真实故障仍会告警。
+if [ -e "$DEPLOY_LOCK_FILE" ]; then
+  if exec 7<"$DEPLOY_LOCK_FILE" 2>/dev/null; then
+    if ! flock -s -n 7; then
+      exec 7<&-
+      deploy_lock_mtime=$(stat -c %Y "$DEPLOY_LOCK_FILE" 2>/dev/null || stat -f %m "$DEPLOY_LOCK_FILE" 2>/dev/null || true)
+      deploy_now_epoch=$(date +%s)
+      if [[ "${deploy_lock_mtime:-}" =~ ^[0-9]+$ ]] && [[ "${DEPLOY_LOCK_MAX_AGE_SECONDS:-}" =~ ^[0-9]+$ ]]; then
+        deploy_lock_age=$(( deploy_now_epoch - deploy_lock_mtime ))
+        if [ "$deploy_lock_age" -ge 0 ] && [ "$deploy_lock_age" -le "$DEPLOY_LOCK_MAX_AGE_SECONDS" ]; then
+          echo "[$(ts)] 检测到部署锁持有中（已持续 ${deploy_lock_age}s，上限 ${DEPLOY_LOCK_MAX_AGE_SECONDS}s），跳过本轮监控避免发版切流误报"
+          exit 0
+        fi
+        echo "[$(ts)] [WARN] 部署锁持续 ${deploy_lock_age}s 超过宽限上限 ${DEPLOY_LOCK_MAX_AGE_SECONDS}s，继续执行健康监控"
+      else
+        echo "[$(ts)] [WARN] 部署锁时间戳无法核验，继续执行健康监控"
+      fi
+    else
+      exec 7<&-
+    fi
+  fi
+fi
 
 cd "$PROJECT_DIR" 2>/dev/null || true
 alert_rows=()
