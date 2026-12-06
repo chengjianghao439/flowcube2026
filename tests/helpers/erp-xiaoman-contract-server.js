@@ -87,6 +87,7 @@ async function startContractServer() {
   }
 
   const sale = load('modules/sale/sale.controller.js', {
+    '../../middleware/auth': auth,
     './sale.service': {
       create({ operator, requestKey, scopeWarehouseIds, repeatCreate, ...body }) {
         assert.deepEqual(scopeWarehouseIds, [21])

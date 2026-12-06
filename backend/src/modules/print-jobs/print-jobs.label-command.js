@@ -796,7 +796,7 @@ async function reprintLogisticsBarcode(recordId, { createdBy, scopeWarehouseIds 
   let dispatchReason = 'manual_reprint'
   if (job.printerId) {
     const [[existingPrinter]] = await conn.query(
-      'SELECT id, warehouse_id, status FROM printers WHERE id = ? AND deleted_at IS NULL',
+      'SELECT id, warehouse_id, status FROM printers WHERE id = ?',
       [job.printerId],
     )
     const inScope = existingPrinter && (!Array.isArray(scopeWarehouseIds) || (existingPrinter.warehouse_id != null && scopeWarehouseIds.includes(Number(existingPrinter.warehouse_id))))
@@ -815,7 +815,7 @@ async function reprintLogisticsBarcode(recordId, { createdBy, scopeWarehouseIds 
     }).catch(() => null)
     if (resolved?.printerId) {
       const [[resolvedPrinter]] = await conn.query(
-        'SELECT id, warehouse_id, status FROM printers WHERE id = ? AND deleted_at IS NULL',
+        'SELECT id, warehouse_id, status FROM printers WHERE id = ?',
         [resolved.printerId],
       )
       if (resolvedPrinter && Number(resolvedPrinter.status) === 1) {

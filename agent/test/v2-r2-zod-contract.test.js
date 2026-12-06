@@ -21,7 +21,6 @@ const ROUTER_MAP = {
   purchase: () => require('../../backend/src/modules/purchase/purchase.routes.js'),
   payments: () => require('../../backend/src/modules/payments/payments.routes.js'),
   refunds: () => require('../../backend/src/modules/refunds/refund-orders.routes.js'),
-  backfills: () => require('../../backend/src/modules/accounting/finance-backfills.routes.js'),
   returns: () => require('../../backend/src/modules/returns/returns.routes.js'),
   transfer: () => require('../../backend/src/modules/transfer/transfer.routes.js'),
   stockcheck: () => require('../../backend/src/modules/stockcheck/stockcheck.routes.js'),
@@ -159,13 +158,7 @@ const R2_CONTRACT_CASES = [
     toolName: 'refunds.execute',
     routerKey: 'refunds', method: 'POST', routePath: '/:id/execute',
     args: { refundOrderId: 701 },
-    invalidBody: { backfillRequest: 'not-a-boolean' },
-  },
-  {
-    toolName: 'finance.backfill_action',
-    routerKey: 'backfills', method: 'POST', routePath: '/:id/approve',
-    args: { backfillId: 801, action: 'approve', remark: '核对无误' },
-    invalidBody: { expected: 'not-an-object' },
+    invalidBody: { expectedPreview: 'not-an-object' },
   },
   {
     toolName: 'returns.sale_create_draft',

@@ -316,63 +316,8 @@ test('F04 & F05: 销售退货拦截同商品多来源行歧义与商品不匹配
 });
 
 // ─── F07 ──────────────────────────────────────────────────────────────────────
-test('F07: 跨期补录在两套账套下保持一致 X-Company-Id，切换账套时触发重新核对', async () => {
-  const store = createMemorySessionStore();
-  const financeRead = registry.get('finance.query');
-  const backfillTool = registry.get('finance.backfill_action');
-  const seenCalls = [];
-  const makeCompanyClient = companyId => ({
-    companyId,
-    async get(path, opts = {}) {
-      const cid = opts.companyId ?? companyId;
-      seenCalls.push({ method: 'GET', path, companyId: cid });
-      if (path.startsWith('/api/accounting/backfills?')) {
-        return { list: [{ id: 800 + cid, companyId: cid, status: 0 }] };
-      }
-      if (path === '/api/accounting/backfills/802') {
-        if (cid !== 2) throw Object.assign(new Error('补录申请不存在'), { status: 404 });
-        return { id: 802, companyId: 2, companyName: '二号账套', applicationNo: 'BF-C2-802', bizType: 'expense_pay', businessDate: '2026-10-01', status: 0 };
-      }
-      return {};
-    },
-    async post(path, body, opts = {}) {
-      const cid = opts.companyId ?? companyId;
-      seenCalls.push({ method: 'POST', path, companyId: cid, body });
-      return { id: 802, companyId: cid, status: 1 };
-    },
-  });
-
-  const actorC2 = makeActor({ companyId: 2 });
-  const clientC2 = makeCompanyClient(2);
-  const listRes = await financeRead.run(clientC2, { action: 'backfills' }, actorC2);
-  assert.equal(listRes.companyId, 2);
-  assert.equal(listRes.data.list[0].id, 802);
-
-  const session = await store.createSession({ userId: actorC2.id });
-  const proposal = await createR2Proposal({
-    store, client: clientC2, actor: actorC2, sessionId: session.id, tool: backfillTool,
-    args: { backfillId: 802, action: 'approve', companyId: 2 },
-  });
-  assert.equal(proposal.preview.companyId, 2);
-  assert.ok(proposal.preview.summaryFields.some(f => f.label === '所属账套' && f.value.includes('#2')));
-
-  // 员工切换界面到账套 1 后直接确认原提案 → preflightHash 变化触发 refreshed 重新核对，绝不静默提交
-  const actorC1 = makeActor({ companyId: 1 });
-  const clientC1 = makeCompanyClient(1);
-  const switchedOutcome = await approveProposal({
-    store, client: clientC1, actor: actorC1, proposalId: proposal.id, revision: proposal.revision, registry,
-  });
-  assert.equal(switchedOutcome.status, 'refreshed', '切换账套后必须触发重新核对');
-  assert.ok(!seenCalls.some(c => c.method === 'POST'), '切账套漂移刷新阶段不得执行写提交');
-
-  // 核对新版本后继续在已确认账套 2 提交并回查，全部步骤使用 companyId=2
-  const approved = await approveProposal({
-    store, client: clientC1, actor: actorC1, proposalId: proposal.id, revision: switchedOutcome.proposal.revision, registry,
-  });
-  assert.equal(approved.status, 'succeeded');
-  const postCall = seenCalls.find(c => c.method === 'POST' && c.path === '/api/accounting/backfills/802/approve');
-  assert.equal(postCall?.companyId, 2);
-  assert.equal(approved.proposal.verification.companyId, 2);
+test('F07: 跨期补录写工具已随专业会计下线退役，不再注册到工具表', () => {
+  assert.equal(registry.get('finance.backfill_action'), null);
 });
 
 // ─── F10 ──────────────────────────────────────────────────────────────────────

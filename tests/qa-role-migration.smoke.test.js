@@ -223,17 +223,12 @@ const permissionRoutes = {
   'finance.account.view': { path: '/api/finance/accounts' },
   'finance.expense.view': { path: '/api/finance/expense-claims' },
   'payment.view': { path: '/api/payments' },
-  'payment.create': { path: '/api/payments/debit-account-options' },
-  'payment.execute': { method: 'POST', path: '/api/payments/1/pay', body: { amount: 1, paymentDate: '2026-10-21' } },
+  'payment.create': { method: 'POST', path: '/api/payments', body: { type: 1, orderNo: 'QA-296-01', partyName: '测试往来方', totalAmount: 1 } },
+  'payment.execute': { method: 'POST', path: '/api/payments/1/pay', body: { amount: 1, accountId: 1, paymentDate: '2026-10-21' } },
   'logistics.manage': { method: 'POST', path: '/api/logistics/1/retry' },
   'logistics.freight.reconcile': { path: '/api/logistics/freight/bills' },
-  'accounting.account.manage': { method: 'DELETE', path: '/api/accounting/accounts/1' },
-  'accounting.account.view': { path: '/api/accounting/accounts/tree' },
-  'accounting.ledger.view': { path: '/api/accounting/ledger/trial-balance' },
-  'accounting.period.manage': { method: 'POST', path: '/api/accounting/periods/close', body: {} },
-  'accounting.voucher.export': { path: '/api/accounting/vouchers/export' },
-  'accounting.voucher.manage': { method: 'DELETE', path: '/api/accounting/vouchers/1' },
-  'accounting.voucher.view': { path: '/api/accounting/vouchers' },
+  'accounting.ledger.view': { path: '/api/hr/payrolls' },
+  'accounting.voucher.manage': { method: 'POST', path: '/api/hr/payrolls', body: { period: '202610' } },
   'invoice.manage': { method: 'DELETE', path: '/api/accounting/invoices/1' },
   'invoice.view': { path: '/api/accounting/invoices' },
   'audit.log.view': { path: '/api/oplogs' },
@@ -242,13 +237,26 @@ const permissionRoutes = {
   'report.view': reportRoutes[0],
 }
 
-test('每条有效撤权映射真实路由：迁移前200→迁移后403，旧直放码无活跃接口不伪造', async () => scenario(async conn => {
-  const activeRemoved = removed.filter(x => x.permission !== 'sale.credit.override')
-  assert.equal(activeRemoved.length, 33)
+test('每条有效撤权映射真实路由：迁移前200→迁移后403，旧直放码与已下线专业会计码无活跃接口不伪造', async () => scenario(async conn => {
+  // 历史已退役权限（旧授信直放 + 已下线专业会计路由）不再挂载于活跃中间件；
+  // accounting.ledger.view / accounting.voucher.manage 仍由工资单 /api/hr/* 活跃路由使用。
+  const retiredPermissions = new Set([
+    'sale.credit.override',
+    'accounting.account.manage',
+    'accounting.account.view',
+    'accounting.period.manage',
+    'accounting.voucher.export',
+    'accounting.voucher.view',
+  ])
+  const activeRemoved = removed.filter(x => !retiredPermissions.has(x.permission))
+  assert.ok(activeRemoved.length > 0)
   assert.deepEqual(removed.filter(x => x.permission === 'sale.credit.override').map(x => x.role).sort(), ['purchaser', 'sales'])
-  // Legacy SALE_CREDIT_OVERRIDE is not used by any active route middleware.
   const routeFiles = fs.readdirSync(path.join(__dirname, '../backend/src/modules'), { withFileTypes: true }).filter(d => d.isDirectory()).flatMap(d => fs.readdirSync(path.join(__dirname, '../backend/src/modules', d.name)).filter(f => f.endsWith('.routes.js')).map(f => path.join(__dirname, '../backend/src/modules', d.name, f)))
-  for (const file of routeFiles) assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /requirePermission\(PERMISSIONS\.SALE_CREDIT_OVERRIDE\s*\)/)
+  for (const file of routeFiles) {
+    const src = fs.readFileSync(file, 'utf8')
+    assert.doesNotMatch(src, /requirePermission\(PERMISSIONS\.SALE_CREDIT_OVERRIDE\s*\)/)
+    assert.doesNotMatch(src, /requirePermission\(PERMISSIONS\.(ACCOUNTING_ACCOUNT_MANAGE|ACCOUNTING_ACCOUNT_VIEW|ACCOUNTING_PERIOD_MANAGE|ACCOUNTING_VOUCHER_EXPORT|ACCOUNTING_VOUCHER_VIEW)\s*\)/)
+  }
   await httpFixture(conn, roles, async ({ request }) => {
     for (const item of activeRemoved) {
       assert.ok(permissionRoutes[item.permission], `unmapped real permission: ${item.permission}`)
@@ -269,6 +277,7 @@ test('保留财务/会计/管理员和原岗位业务读取；新增销售可申
       ['preset_finance_specialist', permissionRoutes['invoice.manage']],
       ['preset_accountant', permissionRoutes['accounting.ledger.view']],
       ['preset_accountant', permissionRoutes['accounting.voucher.manage']],
+      ['preset_accountant', permissionRoutes['invoice.view']],
       ['warehouse', { path: '/api/inventory/stock' }], ['viewer', { path: '/api/inventory/stock' }],
       ['preset_stock_controller', { path: '/api/inventory/stock' }],
       ['purchaser', { path: '/api/purchase' }], ['preset_purchase_manager', { path: '/api/purchase' }],

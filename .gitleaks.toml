@@ -26,4 +26,6 @@ regexes = [
   '''^supplier\-refund\-1791286960486\-kcjx21wc$''',
   '''^supplier\-receive\-1791288233724\-40tjv93h$''',
   '''^6b6e51ec\-split\-A$''',
+  # 历史提交中已下线期末结账自检项的英文枚举键（非密钥，generic-api-key 因 key: + 数字误报）。
+  '''^pending_property_1901$''',
 ]

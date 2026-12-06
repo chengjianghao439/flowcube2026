@@ -148,7 +148,7 @@ async function main() {
   const log = createLogger()
   const ctx = await prepareSmokeContext({ supplierSettlementType: 1 })
   const { pool, http, warehouse, location, supplier } = ctx
-  const cleanup = { productIds: [], poIds: [] }
+  const cleanup = { productIds: [], poIds: [], accountId: null }
   let step = 'init'
 
   try {
@@ -175,11 +175,20 @@ async function main() {
     if (!A.payable) throw new Error('未生成应付记录，无法继续')
 
     step = 'A:confirm-and-pay'
+    const accResp = await http.post('/api/finance/accounts', {
+      token,
+      json: { name: `PVG付款账户-${Date.now().toString(36)}`.slice(0, 30), type: 2, openingBalance: 10000 },
+    })
+    const accountId = Number(accResp.data?.data?.id)
+    if (!Number.isInteger(accountId) || accountId <= 0) {
+      throw new Error(`创建付款资金账户失败: ${JSON.stringify(accResp.data)}`)
+    }
+    cleanup.accountId = accountId
     const confirmResp = await http.post(`/api/payments/${A.payable.id}/confirm`, { token })
     log.assert('前置成立：财务确认成功', confirmResp.ok, JSON.stringify(confirmResp.data).slice(0, 160))
     const payResp = await http.post(`/api/payments/${A.payable.id}/pay`, {
       token,
-      json: { amount: PAY_AMOUNT, paymentDate: '2026-09-26', method: '转账', remark: '回归测试付款' },
+      json: { amount: PAY_AMOUNT, accountId, paymentDate: '2026-09-26', method: '转账', remark: '回归测试付款' },
     })
     log.assert('前置成立：登记付款成功', payResp.ok, JSON.stringify(payResp.data).slice(0, 200))
 
@@ -357,10 +366,16 @@ async function main() {
       const recs = await dbQuery(pool, 'SELECT id FROM payment_records WHERE type=1 AND order_id=?', [poId])
       for (const r of recs) {
         await safe('payment_entries', 'DELETE FROM payment_entries WHERE record_id=?', [r.id])
+        await safe('party_ledger_events', 'DELETE FROM party_ledger_events WHERE record_id=?', [r.id])
+        await safe('payment_record_events', 'DELETE FROM payment_record_events WHERE payment_record_id=?', [r.id])
         await safe('payment_records', 'DELETE FROM payment_records WHERE id=?', [r.id])
       }
       await safe('purchase_order_items', 'DELETE FROM purchase_order_items WHERE order_id=?', [poId])
       await safe('purchase_orders', 'DELETE FROM purchase_orders WHERE id=?', [poId])
+    }
+    if (cleanup.accountId) {
+      await safe('finance_account_transactions', 'DELETE FROM finance_account_transactions WHERE account_id=?', [cleanup.accountId])
+      await safe('finance_accounts', 'DELETE FROM finance_accounts WHERE id=?', [cleanup.accountId])
     }
     for (const pid of cleanup.productIds) {
       await safe('inventory_stock', 'DELETE FROM inventory_stock WHERE product_id=?', [pid])

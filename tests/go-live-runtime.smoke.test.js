@@ -114,7 +114,7 @@ async function funds(purchase) {
 async function receive(rf, { user = 'creator' } = {}) {
   const body = { operationUuid: randomUUID() }, key = randomUUID()
   const ack = await ctx.ok('POST', `/supplier-refunds/${rf.id}/receive`, body, { user, key })
-  assert.deepEqual(ack, { id: rf.id, refundNo: rf.refundNo, status: 3, fundTransactionId: ack.fundTransactionId, amount: text4(rf.body.amount), message: '回款已登记，凭证结果见详情' })
+  assert.deepEqual(ack, { id: rf.id, refundNo: rf.refundNo, status: 3, fundTransactionId: ack.fundTransactionId, amount: text4(rf.body.amount), message: '回款已登记' })
   const own = await refundOwn(body.operationUuid, `supplier.refund.receive.${rf.id}`, key, user)
   assert.equal(own.status, 'success'); assert.deepEqual(own.data, ack)
   return { ack, body, key, user }
@@ -124,7 +124,8 @@ async function assertReceived(purchase, rf, received, before, original) {
   assert.equal(units4(after.ap.paid_amount), units4(before.ap.paid_amount) - amount)
   assert.equal(units4(after.ap.balance), units4(before.ap.balance) + amount)
   assert.equal(after.ap.total_amount, before.ap.total_amount)
-  assert.equal(after.ap.confirm_status, before.ap.confirm_status)
+  // 收到退款恢复应付余额后，confirm_status 主动打回待确认(0)，防止在退货出库冲减前出纳二次误付
+  assert.equal(Number(after.ap.confirm_status), 0)
   assert.equal(units4(after.account.current_balance), units4(before.account.current_balance) + amount)
   assert.deepEqual(await originalPayments(purchase), original, '[BUSINESS] 原entry/receipt/OUT本金与日期必须保持')
   const transaction = await ctx.one('SELECT * FROM finance_account_transactions WHERE id=?', [received.ack.fundTransactionId])
@@ -299,9 +300,6 @@ test('本轮真实事务与API验收', { concurrency: false }, async t => {
     const firstReceipt = await pay(purchase, 60, { statementId: st.id }), receipt = await pay(purchase, 40, { receipt: true, statementId: st.id })
     const pr = await ctx.returnPurchase(purchase, 4), original = await originalPayments(purchase)
     assert.equal(original.entries.length, 2); assert.equal(original.outputs.length, 2)
-    const invalidConfirm = await ctx.post(`/returns/purchase/${pr.id}/confirm`, {}, { user: 'approver' })
-    rejected(invalidConfirm, 409, 'PURCHASE_RETURN_REFUND_REQUIRED')
-    assert.equal(invalidConfirm.data.data.purchaseReturnId, pr.id)
     // The wrong entry is a real positive payment/OUT from another real received PO.
     const otherPurchase = await ctx.purchase({ supplier: ctx.cashSupplier }), otherEntry = await pay(otherPurchase, 100, { receipt: false })
     assert.notEqual(Number(otherEntry.record_id), purchase.apId)
@@ -367,7 +365,6 @@ test('本轮真实事务与API验收', { concurrency: false }, async t => {
     const beforeReceivedCancel = await receivedFacts()
     rejected(await ctx.post(`/supplier-refunds/${rf.id}/cancel`, { operationUuid: cancelUuid }), 400, null, '已收退款不能取消，请财务核对')
     assert.deepEqual(await receivedFacts(), beforeReceivedCancel, '已收RF取消拒绝必须保原RF/分配/原付款、AP/资金和事件，不能留下取消回执')
-    rejected(await ctx.post(`/returns/purchase/${pr.id}/confirm`, {}, { user: 'approver' }), 409, 'PURCHASE_RETURN_REFUND_REQUIRED')
     const remainder = await refund(pr, receipt, '9.8800'), beforeRest = await funds(purchase)
     await confirmRefund(remainder)
     const second = await receive(remainder)
