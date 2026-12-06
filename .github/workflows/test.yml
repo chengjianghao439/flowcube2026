@@ -390,6 +390,9 @@ jobs:
       - name: 采购与销售全链路闭环离线守卫回归
         run: npm run test:loop-closure-guards
 
+      - name: 统一事务封装、运行时锁序与迁移精度政策守卫
+        run: npm run test:tx-lock-order && npm run test:schema-decimal-policy
+
       - name: ESLint — 后端
         run: npm --prefix backend run lint
 
@@ -466,10 +469,11 @@ jobs:
         ports:
           - 3307:3306
         options: >-
+          --tmpfs /var/lib/mysql:rw,noexec,nosuid,size=1024m
           --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot --silent"
-          --health-interval=10s
+          --health-interval=5s
           --health-timeout=5s
-          --health-retries=15
+          --health-retries=20
 
     env:
       NODE_ENV: test
@@ -556,10 +560,11 @@ jobs:
         ports:
           - 3306:3306
         options: >-
+          --tmpfs /var/lib/mysql:rw,noexec,nosuid,size=1024m
           --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot --silent"
-          --health-interval=10s
+          --health-interval=5s
           --health-timeout=5s
-          --health-retries=15
+          --health-retries=20
     env:
       NODE_ENV: test
       DB_HOST: 127.0.0.1
@@ -600,10 +605,11 @@ jobs:
         ports:
           - 3306:3306
         options: >-
+          --tmpfs /var/lib/mysql:rw,noexec,nosuid,size=1024m
           --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot --silent"
-          --health-interval=10s
+          --health-interval=5s
           --health-timeout=5s
-          --health-retries=15
+          --health-retries=20
 
     env:
       NODE_ENV: test
@@ -1002,8 +1008,9 @@ jobs:
           MYSQL_DATABASE: flowcube_prelaunch_test
         ports: ["3306:3306"]
         options: >-
+          --tmpfs /var/lib/mysql:rw,noexec,nosuid,size=1024m
           --health-cmd="mysqladmin ping -h 127.0.0.1 --silent"
-          --health-interval=10s --health-timeout=5s --health-retries=15
+          --health-interval=5s --health-timeout=5s --health-retries=20
     env:
       NODE_ENV: test
       DB_HOST: 127.0.0.1

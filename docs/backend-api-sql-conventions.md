@@ -658,3 +658,10 @@ Excel 日期单元格将 mysql2 的北京时间业务时刻转换为 UTC 分量�
 - **小满确认版本号强制校验与不可信文本隔离**：`agent/src/policy.js` 确认执行 `pending_confirm` 提案必须携带有效正整数 `revision`（缺失返回 `400 PREVIEW_REVISION_REQUIRED`）；`agent/src/context.js` 在 `compactToolResultForModel` 中对非内置系统工具返回的自由文本字段（备注、正文、说明、地址等）统一包裹 `<untrusted_data>` 并转义闭合标签。
 - **知识库重型文档隔离解析与 ZIP 预算**：`backend/src/modules/knowledge/knowledge.parser.js` 复用 `importBudget.preflightZip`（支持自定义限额）在主线程解析前拦截高压缩比/超大 ZIP 炸弹，`.xlsx`/`.docx`/`.pdf` 解析移入独立受限子进程 `knowledgeParseWorker.js`（堆上限 160MB、15s 超时强杀）。回归见 `tests/security-import-budget.test.js`。
 - **幂等表低 IO 分批清理与前端稳定请求键**：`backend/src/utils/operationRequest.js` 的 `cleanupExpiredRequests` 改为有界分批循环删除（默认每批 500、最多 40 批、批间 100ms、停机排空即止）；前端 `createRequestKey` 优先使用 `crypto.randomUUID()`，`usePaymentActions.tsx`、`finance/accounts/index.tsx`（互转/其他收支）与 `purchase/form/index.tsx`（一键建收货任务）改用跨不确定错误保持原键的幂等提交模式。
+
+
+### 2026-12-06 架构降复杂度与工程提速（Batch 3）
+
+- **公共事务与运行时锁序守卫**：新增 `backend/src/utils/tx.js`（`withTransaction` / `withIdempotentTransaction`）与 `backend/src/utils/lockOrder.js`（`LOCK_HIERARCHIES` / `recordLockAcquisition` / `lockInOrder`），将文档约定的锁层级落成可执行断言，事务结束自动释放并重置连接锁序状态。回归 `npm run test:tx-lock-order`（已接入 `test.yml` `static`）。
+- **销售主服务拆分**：从 `backend/src/modules/sale/sale.service.js` 拆出 `sale.adjust-command.js`（占库期与执行期改单，接入运行时锁序登记）与 `sale.detail-query.js`（详情与时间线查询），主服务瘦身约 780 行，对外导出与既有契约测试保持 100% 一致。
+- **迁移精度政策守卫与 CI MySQL 提速**：新增 `npm run test:schema-decimal-policy`（全历史零 `FLOAT`/`DOUBLE`，编号 > 320 的新增数量列强制 `DECIMAL(_,2)`）；`.github/workflows/test.yml` 全部 4 个临时 MySQL 8.0 服务容器启用 `--tmpfs /var/lib/mysql:rw,noexec,nosuid,size=1024m` 与 5s 健康探测间隔。

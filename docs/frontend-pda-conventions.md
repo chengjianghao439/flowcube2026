@@ -1614,3 +1614,8 @@ Android 在打开安装界面前核对下载包哈希（清单提供时）、包
 - **依赖版本对齐与 PDA 瘦身**：`frontend/package.json` 对齐 `react-is@^18.3.1` 与 `@capacitor/cli@8.4.3`（移入 `devDependencies`），移除未使用的 `core-js`、`regenerator-runtime` 与 `@vitejs/plugin-legacy`，PDA 构建目标提升至 `es2020`；`styles/fonts.css` 从全局 `index.css` 迁至 `main.tsx` 按非 Capacitor（`VITE_CAPACITOR !== '1'`）条件动态加载，PDA 产物不再打入 4.4MB 桌面字体与 ES5 legacy 分包，同时保持 `esbuild` 浏览器烟雾夹具兼容。
 - **首屏与遥测瘦身**：通过 `frontend/src/lib/sentrySdk.ts` 窄导出移除未配置的 `Sentry.replayIntegration()`；`AppLayout.tsx` 按 `assistant.use` 权限懒加载 `XiaomanDesktopPet` 并以独立错误边界隔离。回归见 `tests/wave1-hardening-guards.test.js` 与 `agent/test/v2-wave1-hardening.test.js`。
 - **Wave 2 PDA 弱网抗抖动与轮询门控**：`useNetworkStatus` 引入心跳首次失败 1.5s 快速复探确认（避免仓库 AP 切换单次丢包锁死扫码 10s）并导出 `recheckNetworkStatus()` 供 `PdaNetworkBar` 手动重试；全部 13 处 PDA 轮询点位（含 `usePdaAdjustment`、`usePdaCancelReturn`、`usePdaTodoCounts` 与各作业页）均接入在线态门控，离线时自动暂停后台轮询；`PdaErrorBoundary` 接入路由 `resetKey` 实现返回自动复位。
+
+
+### 2026-12-06 React Query 缓存键集中工厂（Batch 3）
+
+- 新增 `frontend/src/lib/queryKeys.ts`，集中定义核心业务域的 `queryKeys` 工厂与实时库存常量 `INVENTORY_STALE_TIME = 0`；率先在 `useInventory.ts`（库存总览、容器明细、流水）、`useSale.ts`（销售列表/详情/占库分仓预览）与 `usePaymentActions.tsx` 落地，消除库存总览与占库预览沿用全局 5 分钟 `staleTime` 的陈旧读风险。

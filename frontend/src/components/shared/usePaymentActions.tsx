@@ -18,6 +18,7 @@ import type { PaymentRecord, PaymentEntry } from '@/api/payments'
 import { RegisterPaymentDialog } from '@/components/shared/payments/RegisterPaymentDialog'
 import { SettlementConfirmDialog } from '@/components/shared/payments/SettlementConfirmDialog'
 import { useIdempotentSubmit } from '@/components/shared/payments/useIdempotentSubmit'
+import { queryKeys } from '@/lib/queryKeys'
 import { toast } from '@/lib/toast'
 
 /**
@@ -52,8 +53,8 @@ export function usePaymentActions(type: 1 | 2) {
   const adjustSubmit = useIdempotentSubmit({ action: 'payment.adjust', prefix: 'pay-adjust' })
 
   const invalidateAll = () => {
-    qc.invalidateQueries({ queryKey: ['payments'] })
-    qc.invalidateQueries({ queryKey: ['payment-receipts'] })
+    qc.invalidateQueries({ queryKey: queryKeys.payments.all })
+    qc.invalidateQueries({ queryKey: queryKeys.payments.receipts })
   }
   const convertMut = useMutation({
     mutationFn: () => convertExcessToAdvanceApi(selected!.id, { remark: convertRemark.trim() || undefined }, convertSubmit.keyRef.current),
@@ -97,7 +98,7 @@ export function usePaymentActions(type: 1 | 2) {
   const actionLabel = isPayable ? '登记付款' : '登记收款'
 
   const { data: entries, isPending, isPaused, isError, error, refetch } = useVisibleQuery({
-    queryKey: ['payment-entries', selected?.id],
+    queryKey: queryKeys.payments.entries(selected?.id),
     queryFn: () => getEntriesApi(selected!.id).then(r => r || []),
     enabled: !!selected && entriesOpen,
   })

@@ -7,6 +7,7 @@ import { useInvalidate } from '@/hooks/useInvalidate'
 import { toast } from '@/lib/toast'
 import { ApiClientError } from '@/api/client'
 import { createRequestKey } from '@/lib/requestKey'
+import { INVENTORY_STALE_TIME, queryKeys } from '@/lib/queryKeys'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import type { CreateSaleParams, ReserveItemOverride, ShipItemRequest } from '@/types/sale'
 import { captureKitReadOwner } from './useKits'
@@ -17,11 +18,11 @@ import { useAuthStore } from '@/store/authStore'
 import { hasPermission } from '@/lib/permissions'
 import { useOrdinarySaleOperation, type OrdinarySaleBody, type OrdinarySaleKind } from './useOrdinarySaleOperation'
 
-export const useSaleList   = (params: object, summary = false) => useVisibleQuery({ queryKey: ['sale', params, summary], queryFn: ({ signal }) => getSaleListApi(params, summary, signal) })
-export const useSaleDetail = (id: number, visible = true) => useWarehouseHandoffQuery({ queryKey: ['sale', id], queryFn: () => getSaleDetailApi(id), enabled: !!id }, visible)
-// 占库分仓弹窗打开时才拉取，避免为每个草稿行都请求一次
+export const useSaleList   = (params: object, summary = false) => useVisibleQuery({ queryKey: queryKeys.sale.list(params, summary), queryFn: ({ signal }) => getSaleListApi(params, summary, signal) })
+export const useSaleDetail = (id: number, visible = true) => useWarehouseHandoffQuery({ queryKey: queryKeys.sale.detail(id), queryFn: () => getSaleDetailApi(id), enabled: !!id }, visible)
+// 占库分仓弹窗打开时才拉取，避免为每个草稿行都请求一次；ATP/可用量属强实时数据，staleTime 固定 0
 export const useSaleReservePreview = (id: number, enabled: boolean) =>
-  useQuery({ queryKey: ['sale-reserve-preview', id], queryFn: () => getSaleReservePreviewApi(id), enabled: enabled && !!id })
+  useQuery({ queryKey: queryKeys.sale.reservePreview(id), queryFn: () => getSaleReservePreviewApi(id), enabled: enabled && !!id, staleTime: INVENTORY_STALE_TIME })
 
 export const useCreateSale = () => {
   const invalidate = useInvalidate()

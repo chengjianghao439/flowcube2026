@@ -303,18 +303,24 @@ test('迁移文件存在且默认值为 1（存量商品行为零变化）', () 
   assert.match(sql, /information_schema\.COLUMNS/, '迁移必须幂等：先查 information_schema 再决定是否 ALTER')
 })
 
-function assertFixedSalesCoverage(src, rel) {
+function assertFixedSalesCoverage(src, rel, owners) {
   const calls = callsInSource(src, rel)
-  for (const owner of ['create', 'update', 'requestAdjustment', 'adjustReservedWithinTransaction']) {
-    assert.ok(calls.some(call => call.owner === owner && call.name === 'normalizeFixedSaleItems'), `${owner} 缺少固定单位与数量校验`)
+  for (const owner of owners) {
+    assert.ok(calls.some(call => call.owner === owner && call.name === 'normalizeFixedSaleItems'), `${rel}:${owner} 缺少固定单位与数量校验`)
   }
   assert.ok(!calls.some(call => /^foldEntryItem/.test(call.name)), '新销售不得恢复单位换算')
 }
 test('新销售全部写入口必须走固定单位校验，恢复换算或删除校验均失败', () => {
-  const rel = 'backend/src/modules/sale/sale.service.js', source = read(rel)
-  assertFixedSalesCoverage(source, rel)
-  for (const call of callsInSource(source, rel).filter(call => call.name === 'normalizeFixedSaleItems')) {
-    const mutated = source.slice(0, call.start) + 'foldEntryItems' + source.slice(call.end)
-    assert.throws(() => assertFixedSalesCoverage(mutated, rel), /固定单位|单位换算/)
+  const targets = [
+    ['backend/src/modules/sale/sale.service.js', ['create', 'update']],
+    ['backend/src/modules/sale/sale.adjust-command.js', ['requestAdjustment', 'adjustReservedWithinTransaction']],
+  ]
+  for (const [rel, owners] of targets) {
+    const source = read(rel)
+    assertFixedSalesCoverage(source, rel, owners)
+    for (const call of callsInSource(source, rel).filter(call => call.name === 'normalizeFixedSaleItems')) {
+      const mutated = source.slice(0, call.start) + 'foldEntryItems' + source.slice(call.end)
+      assert.throws(() => assertFixedSalesCoverage(mutated, rel, owners), /固定单位|单位换算/)
+    }
   }
 })

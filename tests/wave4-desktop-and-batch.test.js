@@ -125,10 +125,10 @@ test('商品导入模板列数与 importBudget 预算严格一致（13 列）', 
 
 test('采购与销售改单使用判空后的批量 VALUES ? 写入', () => {
   const purchaseSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/purchase/purchase.service.js'), 'utf8')
-  const saleSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/sale/sale.service.js'), 'utf8')
+  const saleAdjustSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/sale/sale.adjust-command.js'), 'utf8')
 
   assert.match(purchaseSrc, /INSERT INTO purchase_order_items \([^)]+\) VALUES \?/)
-  assert.match(saleSrc, /INSERT INTO sale_order_items \([^)]+\) VALUES \?/)
+  assert.match(saleAdjustSrc, /INSERT INTO sale_order_items \([^)]+\) VALUES \?/)
 })
 
 test('导出路由已补齐 /products、/stockcheck 与 /warehouse-tasks 且带准确权限', () => {
