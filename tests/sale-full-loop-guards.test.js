@@ -204,8 +204,10 @@ test('销售闭环-7: 退款单必选账户与锁序、改价权限边界、装�
   const mig317 = fs.readFileSync(path.join(ROOT, 'backend/src/database/317_sale_loop_closure.sql'), 'utf8')
   assert.match(mig317, /sale_returns/)
   assert.match(mig317, /executed_at/)
-  assert.match(mig317, /trg_party_ledger_record_insert/)
-  assert.match(mig317, /ELSE NEW\.party_id/)
+  assert.match(mig317, /UPDATE `party_ledger_events`/)
+  assert.doesNotMatch(mig317, /\bCREATE\s+TRIGGER\b/i, '317 迁移不得新建/重建触发器，确保生产 binlog+trust=0 预检通过')
+  const paymentsSvcSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/payments/payments.service.js'), 'utf8')
+  assert.match(paymentsSvcSrc, /UPDATE party_ledger_events SET party_id = \? WHERE record_id = \? AND party_id IS NULL/)
 
   // 装箱单：直连运单 shipment_json 为 mysql2 已解析的 JS Object 时不得抛 500，且单箱运单不得污染同任务无单箱
   const warehouseScope = loadCjsModule('backend/src/utils/warehouseScope.js', { '../config/db': {} })

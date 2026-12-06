@@ -180,6 +180,14 @@ async function createManual({ type, orderNo, partyId = null, partyName, totalAmo
        VALUES (?,NULL,?,?,?,?,1,?,${due.expr},?,?,?)`,
       [type, orderNo, resolvedPartyName, totalText, totalText, sType, ...due.params, businessDate || null, remark || null, resolvedPartyId],
     )
+    if (resolvedPartyId != null) {
+      // 生产库开启 binlog 且关闭 log_bin_trust_function_creators，避免迁移重建触发器；
+      // 同事务回填手工账款对应的 party_ledger_events.party_id，保证原子落入客户/供应商往来明细账。
+      await conn.query(
+        'UPDATE party_ledger_events SET party_id = ? WHERE record_id = ? AND party_id IS NULL',
+        [resolvedPartyId, result.insertId],
+      )
+    }
     const created = { id: result.insertId, settlementType: sType }
     await recordPaymentEvent(conn, {
       paymentRecordId: result.insertId,
