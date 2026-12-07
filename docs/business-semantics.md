@@ -1,5 +1,10 @@
 # 核心业务语义
 
+## 2026-12-07 批次 4：出库与拣货执行策略化重构（`codex/fulfillment-batch1-credit-waybill`）
+
+- **策略适配器收敛**：新增 `backend/src/modules/warehouse-tasks/strategies/ship-strategies.js` 与 `pick-strategies.js`，分别将 `warehouse-tasks.ship.js` 的 4 类出库模式（`ordinary_sale_out` / `kit_sale_out` / `purchase_return` / `sale_return_out`）和 `scan-logs.service.js` 的 4 类拣货模式（`extract_plastic_box` / `extract_partial_container` / `lock_whole_container` / `sale_return_reverse`）从交织的多重条件分支收敛为统一策略分发与身份核验，外部契约、锁序、事件与错误码零变更。
+- **废弃状态收口**：`warehouse-tasks.pick.js` `startPicking` 明确仅兼容历史残存的 `WT_STATUS.PENDING(1)` 记录，现行新建任务直接以 `PICKING(2)` 启动。回归接入 `npm run test:sale-order-contract`、`test:disposal-handling`、`test:purchase-return-lock-budget`、`test:accounting`、`test:qty-precision-coverage` 与 `test:loop-closure-guards`。
+
 ## 2026-12-07 批次 3：未出库收货物流变更、单任务改单与 PDA 拣货报缺（`codex/fulfillment-batch1-credit-waybill`）
 
 - **未出库独立修改收货与物流信息（`PUT /api/sale/:id/delivery-info`）**：`sale.delivery-info.js` 允许状态 `1/2/3/6` 销售单在不改动客户、仓库、商品明细、单价与库存预占的前提下独立更新收货人/电话/地址、承运商、运费方式与快递产品；锁关联非作废 `logistics_waybills` 同步核对——已提交直连平台或取号中的运单返回 `409 DELIVERY_INFO_WAYBILL_SUBMITTED` 要求先在物流页作废，未提交运单同事务刷新快照（切为非直连时自动作废原未提交直连运单）。ERP 销售详情页新增「改收货/物流」弹窗，原明细改单继续保持 `headerReadOnly`。

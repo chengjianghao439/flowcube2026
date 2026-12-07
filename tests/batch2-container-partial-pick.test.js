@@ -189,8 +189,10 @@ test('塑料盒取货包装函数（extractFromPlasticBoxToTask）支持整盒�
 
 test('契约守卫：扫码拣货与取货标签补打同时覆盖 plastic_box_pick 和 container_partial_pick', () => {
   const scanSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/scan-logs/scan-logs.service.js'), 'utf8')
+  const pickStrategySrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/warehouse-tasks/strategies/pick-strategies.js'), 'utf8')
   assert.ok(scanSrc.includes('extractContainerToTask('), 'scan-logs.service.js 应调用泛化取货函数 extractContainerToTask')
-  assert.ok(scanSrc.includes("container_partial_pick"), 'scan-logs.service.js 应为普通大箱散拣写入 container_partial_pick')
+  assert.ok(scanSrc.includes('resolvePickStrategy('), 'scan-logs.service.js 应委托 resolvePickStrategy 决策拣货模式')
+  assert.ok(pickStrategySrc.includes('container_partial_pick'), 'pick-strategies.js 应为普通大箱散拣写入 container_partial_pick')
   assert.ok(scanSrc.includes('CONTAINER_EXTRACT_LOCK_RETRY'), '锁后发现余量变化且未持维度锁时必须 409 重试，严禁逆序加锁')
 
   const labelVarsSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/print-jobs/labelVariables.js'), 'utf8')

@@ -11,6 +11,7 @@ const { WT_EVENT, record: recordEvent } = require('./warehouse-task-events.servi
 const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { assertCreditWithinLimit } = require('../sale/sale.credit')
 const { assertTaskDirectWaybillClosure } = require('../logistics/logistics.direct-closure')
+const { resolveShipStrategy, assertShipSourceIdentity } = require('./strategies/ship-strategies')
 const {
   logSideEffectFailure,
   assertTaskPickScanClosure,
@@ -61,21 +62,7 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
   })
   // 出库是最重的库存动作：限仓用户只能出本仓任务；PDA 设备绑定仓库必须与任务仓库一致
   assertTaskScope(taskRow, { scopeWarehouseIds, pdaWarehouseId })
-  if (taskIdentity && (taskRow.task_type !== taskIdentity.task_type
-    || Number(taskRow.return_id || 0) !== Number(taskIdentity.return_id || 0)
-    || Number(taskRow.sale_order_id || 0) !== Number(taskIdentity.sale_order_id || 0)
-    || Number(taskRow.warehouse_id) !== Number(taskIdentity.warehouse_id))) {
-    throw new AppError('出库任务来源已变化，请刷新后核对', 409, 'PURCHASE_RETURN_SOURCE_CHANGED')
-  }
-  if (taskRow.task_type === 'purchase_return' && (!lockedPurchaseReturn
-    || Number(taskRow.return_id) !== Number(lockedPurchaseReturn.row.id)
-    || Number(taskRow.warehouse_id) !== Number(lockedPurchaseReturn.row.warehouse_id)
-    || taskRow.sale_order_id != null)) {
-    throw new AppError('采购退货出库来源不一致，请核对', 409, 'PURCHASE_RETURN_SOURCE_CHANGED')
-  }
-  if (taskRow.task_type === 'sale_out' && (!saleRow || Number(taskRow.sale_order_id) !== Number(saleRow.id))) {
-    throw new AppError('销售出库任务归属已变化，请刷新后核对', 409, 'SALE_SHIP_SOURCE_CHANGED')
-  }
+  assertShipSourceIdentity({ taskRow, taskIdentity, saleRow, lockedPurchaseReturn })
   const handlingLink = saleRow ? await handlingGuards.readLink(conn, saleRow, 'sale_order', scopeWarehouseIds) : null
   if (handlingLink) handlingGuards.assertWarehouse(handlingLink, taskRow.warehouse_id)
   if (taskRow.cancel_requested_at) {
@@ -100,6 +87,7 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
 
   const rule = assertWarehouseTaskAction('ship', taskRow.status)
   if (!isValidTransition(taskRow.status, rule.toStatus)) throw new AppError(`非法状态迁移：${taskRow.status} → ${rule.toStatus}`, 400)
+  const strategy = resolveShipStrategy(taskRow, saleRow)
   if (handlingLink) {
     const current = await handlingGuards.saleShipContext(conn, saleRow, taskRow, handlingLink)
     warehouseId = current.warehouseId
@@ -107,47 +95,30 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
     totalAmount = current.totalAmount
   }
   let commercialShipment = null
-  if (saleRow?.commercial_model === 'kit-v1') {
+  if (strategy.isCommercialKit) {
     if (Number(taskRow.sale_order_id)!==Number(saleRow.id)) throw new AppError('商业出库任务归属不符',409,'SALE_COMMERCIAL_SOURCE_INVALID')
     commercialShipment = await require('../sale/sale.commercial-money').prepareShipment(conn,taskRow,saleRow)
     items = commercialShipment.items
     warehouseId = Number(taskRow.warehouse_id)
   }
 
-  const isPurchaseReturn = taskRow.task_type === 'purchase_return'
-  if (isPurchaseReturn) {
+  if (strategy.isPurchaseReturn) {
     const context = await getLockedPurchaseReturnShipContext(conn, taskRow, lockedPurchaseReturn)
     warehouseId = context.warehouseId
     items = context.items
     totalAmount = context.totalAmount
   }
-  // 销售退货返货出库（任务 1 第二期）：把已入库的那批退货货品退回客户。
-  // 与销售出库的本质差异是**会计上什么都不做**——这批货所属的退货单此刻还是状态 2，
-  // 应收从未冲减、退货凭证从未生成（凭证引擎取数条件是 sr.status = 3），所以返货不能去
-  // 重算应收、更不能写 payment_records。能取消的退货单只到状态 2，这是硬事实。
-  const isSaleReturnReverse = taskRow.task_type === 'sale_return_out'
-  if (isSaleReturnReverse && taskRow.sale_order_id != null) {
-    // 带了销售单就会走进应收重算：那是把「从未冲减过的应收」凭空重算出来，客户被多收一次钱。
-    // 建单侧恒为 NULL，这里出现非空说明有人手改了数据或程序错了，直接暴露而不是静默按销售出库处理。
-    throw new AppError(
-      '返货出库任务不应关联销售单（销售退货返货不涉及销售单与应收账款），请联系管理员核查',
-      500,
-      'SALE_RETURN_REVERSE_SALE_ORDER_FORBIDDEN',
-    )
-  }
-  // 两类「退货出库」的共同口径：都不经过分拣/复核/打包/打印，也不携带销售预占
-  const isReturnOut = isPurchaseReturn || isSaleReturnReverse
 
   {
     const [shipmentRows] = await conn.query('SELECT id,product_id,product_name,picked_qty,sale_return_item_id,allow_decimal_qty_snapshot FROM warehouse_task_items WHERE task_id=? ORDER BY id FOR UPDATE', [id])
-    if (!isPurchaseReturn && !commercialShipment && !handlingLink) {
+    if (!strategy.isPurchaseReturn && !commercialShipment && !handlingLink) {
       items = await getLockedSaleShipItems(conn, taskRow, shipmentRows)
       warehouseId = Number(taskRow.warehouse_id)
       totalAmount = saleRow ? Number(saleRow.total_amount) : items.reduce((sum, item) => sum + item.quantity * item.unitPrice, 0)
     }
     // 采购退货出库后续需重校 product_items.avg_cost，须在任何 product_items FOR SHARE（含 assertQtyPrecision）
     // 及 inventory_stock 锁之前按 product_id 升序取商品 X 锁，彻底避免并发采退出库 S→X 锁升级死锁。
-    if (isPurchaseReturn) {
+    if (strategy.needsProductXLockBeforePrecision) {
       const uniquePids = [...new Set([
         ...items.map(it => Number(it.productId)),
         ...shipmentRows.map(it => Number(it.product_id)),
@@ -160,11 +131,10 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
       productName: item.product_name, qty: item.picked_qty, label: '实际出库数量' })))
   }
   await assertTaskPickScanClosure(conn, id)
-  // 返货要求「整批退回客户」：预锁容器里有多少就必须扫多少（见 assertSaleReturnReverseClosure）
-  if (isSaleReturnReverse) {
+  if (strategy.requiresSaleReturnReverseClosure) {
     await assertSaleReturnReverseClosure(conn, id)
   }
-  if (!isReturnOut) {
+  if (strategy.requiresCheckPackPrintWaybillClosure) {
     await assertTaskCheckScanClosure(conn, id)
     await assertTaskPackagingClosure(conn, id)
     await assertTaskPackagePrintClosure(conn, id)
@@ -183,7 +153,7 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
   }
 
   // Ordinary net basis/source lock must precede every stock/container lock.
-  const ordinaryReturnContext = saleRow && saleRow.commercial_model !== 'kit-v1'
+  const ordinaryReturnContext = saleRow && !strategy.isCommercialKit
     ? await require('../sale/sale.ordinary-return-money').prepareShipment(conn, saleRow) : null
 
   // 授信硬拦截已前移至「销售单发送库房（sale.service.ship）」之前执行；
@@ -203,17 +173,15 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
       refType: 'warehouse_task',
       refId: taskRow.id,
       refNo: taskRow.task_no,
-      // 销售退货返货出库不携带预占；采购退货出库核销确认时建立的 purchase_return 预占；
-      // 普通销售出库核销 sale_order 预占。
-      reservationRefType: isPurchaseReturn ? 'purchase_return' : (isSaleReturnReverse ? null : 'sale_order'),
-      reservationRefId: isPurchaseReturn ? Number(taskRow.return_id) : (isSaleReturnReverse ? null : saleOrderId),
+      reservationRefType: strategy.reservationRefType,
+      reservationRefId: strategy.reservationRefId,
       operatorId: operator.userId,
       operatorName: operator.realName,
       lockedByTaskId: id,
     })
   }
 
-  if (!isReturnOut && saleOrderId && !commercialShipment) {
+  if (!strategy.isReturnOut && saleOrderId && !commercialShipment) {
     const { recordShippedWarehouseTask } = require('../sale/sale.shipment-command')
     await recordShippedWarehouseTask(conn, saleOrderId, {
       taskId: Number(id),
@@ -223,7 +191,7 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
   }
 
   // 采购退货出库完成：同步退货单状态 + 冲减应付账款
-  if (isPurchaseReturn && taskRow.return_id) {
+  if (strategy.isPurchaseReturn && taskRow.return_id) {
     const { syncPurchaseReturnShipped } = require('../returns/returns.shipment-command')
     await syncPurchaseReturnShipped(conn, Number(taskRow.return_id), {
       taskId: Number(id),
@@ -233,9 +201,8 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
     })
   }
 
-  // 销售退货返货出库完成：把退货任务收口、必要时把退货单转为已取消。
-  // 注意这里**不动任何账款**——见函数头注释与设计文档 §一。
-  if (isSaleReturnReverse && taskRow.return_id) {
+  // 销售退货返货出库完成：把退货任务收口、必要时把退货单转为已取消（零应收改动）。
+  if (strategy.isSaleReturnReverse && taskRow.return_id) {
     const { syncSaleReturnReversedWithinTransaction } = require('../returns/returns.shipment-command')
     await syncSaleReturnReversedWithinTransaction(conn, Number(taskRow.return_id), {
       taskId: Number(id),
@@ -257,7 +224,7 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
 
   await unlockContainersByTask(conn, id)
 
-  if (!isReturnOut) {
+  if (strategy.shouldUpdateSaleCostSnapshot) {
     await require('../sale/sale.shipment-command').snapshotShippedCosts(conn, saleOrderId, warehouseId, items, { taskId: Number(id) })
   }
 
@@ -274,7 +241,13 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
       toStatus: rule.toStatus,
       operatorId: operator.userId,
       operatorName: operator.realName,
-      detail: { saleOrderId, totalAmount, itemCount: items.length, isPurchaseReturn, isSaleReturnReverse },
+      detail: {
+        saleOrderId,
+        totalAmount,
+        itemCount: items.length,
+        isPurchaseReturn: strategy.isPurchaseReturn,
+        isSaleReturnReverse: strategy.isSaleReturnReverse,
+      },
     })
   } catch (eventErr) {
     logSideEffectFailure('仓库任务事件写入失败：出库完成事件', eventErr, {

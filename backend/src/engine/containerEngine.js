@@ -1082,6 +1082,7 @@ async function extractFromPlasticBoxToTask(conn, {
   taskId, boxContainerId, productId, warehouseId, qty,
   operatorId = null, operatorName = null,
 }) {
+  await assertQtyPrecision(conn, [{ productId, qty, label: '取货数量' }])
   return extractContainerToTask(conn, {
     taskId,
     sourceContainerId: boxContainerId,

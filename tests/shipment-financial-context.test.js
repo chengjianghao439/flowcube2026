@@ -28,6 +28,7 @@ for (const reverse of [false, true]) test('锁后按最新数量和单价出库 
     '../../constants/warehouseTaskStatus':{assertWarehouseTaskAction:()=>({toStatus:7}),isValidTransition:()=>true},
     '../../utils/operationRequest':{beginResourceOperationRequest:async()=>({})},
     './warehouse-tasks.helpers':Object.fromEntries(['assertTaskScope','assertTaskPickScanClosure','assertSaleReturnReverseClosure','assertTaskCheckScanClosure','assertTaskPackagingClosure','assertTaskPackagePrintClosure'].map(k=>[k,()=>{}])),
+    '../logistics/logistics.direct-closure': { assertTaskDirectWaybillClosure: async () => ({ ready: true }) },
     '../sale/sale.ordinary-return-money': {prepareShipment:async()=>({})},
     '../disposal/disposal.handling.target-guards': {readLink:async()=>null},
   })

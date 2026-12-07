@@ -126,6 +126,9 @@ function fixture({ waitBudget = false, legacy = false, orphan = false, driftPR =
   })
   const ship = load('modules/warehouse-tasks/warehouse-tasks.ship.js', {
     '../disposal/disposal.handling.target-guards': {}, // purchase_return has no SO/link; H3 exercised separately
+    '../sale/sale.credit': { assertCreditWithinLimit: async () => null },
+    '../logistics/logistics.direct-closure': { assertTaskDirectWaybillClosure: async () => ({ ready: true }) },
+    './strategies/ship-strategies': require('../backend/src/modules/warehouse-tasks/strategies/ship-strategies'),
     '../../utils/qtyPrecision': qtyPrecision,
 
     '../fulfillment/fulfillment.refresh': { commitFulfillment }, '../../config/db': { pool: { getConnection: async () => conn } }, '../../utils/AppError': AppError,
