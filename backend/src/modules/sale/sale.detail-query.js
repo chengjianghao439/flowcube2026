@@ -112,7 +112,7 @@ async function findSaleById(id, scopeWarehouseIds = null, closurePermissions = n
   if (orderTaskIds.length) {
     const [scanRows] = await pool.query(
       `SELECT task_id, item_id, product_id, barcode, qty, operator_name, scanned_at
-       FROM scan_logs WHERE task_id IN (?) ORDER BY scanned_at ASC`,
+       FROM scan_logs WHERE task_id IN (?) AND COALESCE(scan_purpose, 1) = 1 ORDER BY scanned_at ASC`,
       [orderTaskIds],
     )
     scans = scanRows

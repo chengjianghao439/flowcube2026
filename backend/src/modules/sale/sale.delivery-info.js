@@ -214,20 +214,24 @@ async function updateDeliveryInfo(id, input) {
       },
     )
 
-    const after = await captureSaleSnapshot(conn, id)
+    const after = await captureSaleSnapshot(conn, id, orderRow)
     await appendChangeAudit(conn, {
-      bizType: 'sale_order',
-      bizId: id,
-      bizNo: orderRow.order_no,
-      actionType: 'update',
+      documentType: 'sale',
+      documentId: id,
+      title: '修改收货与物流信息',
       operator,
       reason: normalizedReason || '修改收货与物流信息',
-      beforeSnapshot: before,
-      afterSnapshot: after,
-      requestKey,
-      operationRequestId: requestState.id || null,
-      requestFingerprint,
-      extraMeta: { phase: 'delivery_info_update', saleEventId, syncedWaybillCount, voidedWaybillCount },
+      before,
+      after,
+      requestState,
+      context: {
+        phase: 'delivery_info_update',
+        requestFingerprint,
+        saleEventId,
+        warehouseId: orderRow.warehouse_id,
+        syncedWaybillCount,
+        voidedWaybillCount,
+      },
     })
     if (operator) operator.changeAuditHandled = true
 
