@@ -37,6 +37,7 @@ function createFixture(query) {
     '../../engine/containerEngine': {}, '../../constants/warehouseTaskStatus': {},
     '../warehouse-tasks/warehouse-tasks.service': {}, '../warehouse-tasks/warehouse-task-events.service': {},
     '../warehouse-tasks/warehouse-tasks.helpers': {}, '../../utils/operationRequest': {}, '../../utils/logger': logger,
+    '../warehouse-tasks/strategies/pick-strategies': require('../../backend/src/modules/warehouse-tasks/strategies/pick-strategies'),
   })
   const controller = load('backend/src/modules/scan-logs/scan-logs.controller.js', {
     './scan-logs.service': service, '../../utils/response': require('../../backend/src/utils/response'),
