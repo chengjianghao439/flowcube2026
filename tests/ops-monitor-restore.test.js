@@ -11,7 +11,7 @@ const { spawnSync } = require('node:child_process')
 const root = path.resolve(__dirname, '..')
 
 // 只替换外部 Docker/网络进程；运行真实运维脚本、gzip、文件时间与状态逻辑。
-function runOps(script, scenario, { ageHours = 0, explicit = false, corrupt = false, slowHours = [], previousMonitorState } = {}) {
+function runOps(script, scenario, { ageHours = 0, explicit = false, corrupt = false, slowHours = [], previousMonitorState, extraEnv = {} } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flowcube-ops-test-'))
   const bin = path.join(dir, 'bin')
   fs.mkdirSync(bin)
@@ -63,8 +63,22 @@ if (cmd === 'docker') {
      if (!fs.existsSync(state)) fs.writeFileSync(state, JSON.stringify(args.filter(a => a.startsWith('io.flowcube.')).map(a => a.split('=')[1]).join(' ')));
    } else if (args[1] === 'rm' && fs.existsSync(state)) fs.unlinkSync(state);
  }
- else if (args[0] === 'run') console.log('a'.repeat(64));
- else if (args[0] === 'inspect') console.log(a.includes('.Image') ? 'sha256:' + 'b'.repeat(64) : a.includes('.Name') ? '/' + args.at(-1) : a.includes('RestartCount') ? '0' : 'running');
+ else if (args[0] === 'run') {
+   if (s === 'run-fails') {
+     console.error("Unable to find image 'mysql:8.0@sha256:dead' locally");
+     console.error('docker: Error response from daemon: Get "https://registry-1.docker.io/v2/": context deadline exceeded \\\\');
+     process.exit(125);
+   }
+   console.log('a'.repeat(64));
+ }
+ else if (args[0] === 'image' && args[1] === 'inspect') {
+   if (s === 'no-source-fallback-local-tag') process.exit(args[2] === 'mysql:8.0' ? 0 : 1);
+   process.exit(1);
+ }
+ else if (args[0] === 'inspect') {
+   if (s === 'no-source-fallback-local-tag' && args.at(-1) === 'flowcube-mysql') process.exit(1);
+   console.log(a.includes('.Image') ? 'sha256:' + 'b'.repeat(64) : a.includes('.Name') ? '/' + args.at(-1) : a.includes('RestartCount') ? '0' : 'running');
+ }
  else if (args[0] === 'exec') {
    if (args.includes('-i')) { fs.readFileSync(0); process.exit(s === 'import-fails' ? 1 : 0); }
    if (a.includes('Threads_connected')) {
@@ -99,7 +113,8 @@ process.exit(0);
     BACKUP_DIR: path.join(dir, 'backups'), STATE_FILE: state, DEPLOY_LOCK_FILE: path.join(dir, 'deploy.lock'),
     DINGTALK_WEBHOOK: '',
     MIN_TABLES: '130', MIN_ROWS: '1', MIN_BYTES: '1', BACKUP_MAX_AGE_HOURS: '48',
-    OPS_TEST_SCENARIO: scenario, OPS_TEST_LOG: log, OPS_TEST_SLOW_LOG: slowLog, OPS_TEST_VOLUME_STATE: volumeState }
+    OPS_TEST_SCENARIO: scenario, OPS_TEST_LOG: log, OPS_TEST_SLOW_LOG: slowLog, OPS_TEST_VOLUME_STATE: volumeState,
+    ...extraEnv }
   if (previousMonitorState) fs.writeFileSync(state, previousMonitorState)
   try {
     const result = spawnSync('bash', [path.join(dir, 'scripts', script), ...(explicit ? [backup] : [])],
@@ -242,6 +257,41 @@ test('恢复演练遇到同一个具名卷的运行锁时退出，避免改动�
   assert.equal(result.status, 1, result.stdout + result.stderr)
   assert.match(result.stderr, /演练.*进行/)
   assert.ok(!result.commands.some(c => c[0] === 'docker'))
+})
+
+test('恢复演练默认复用本机源 MySQL 镜像 ID，避免生产离线拉取 Docker Hub 失败', () => {
+  const result = runOps('restore-check.sh', 'idle', { explicit: true })
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  const runCmd = result.commands.find(c => c[0] === 'docker' && c[1] === 'run')
+  assert.ok(runCmd, '应启动临时 MySQL 容器')
+  assert.ok(runCmd.includes('sha256:' + 'b'.repeat(64)), '应把本机 flowcube-mysql 镜像 ID 传给 docker run')
+})
+
+test('恢复演练无运行源 MySQL 容器时依次回退本机已有 mysql:8.0 镜像', () => {
+  const result = runOps('restore-check.sh', 'no-source-fallback-local-tag', { explicit: true })
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  const runCmd = result.commands.find(c => c[0] === 'docker' && c[1] === 'run')
+  assert.ok(runCmd, '应启动临时 MySQL 容器')
+  assert.ok(runCmd.includes('mysql:8.0'), '应回退到本地已有的 mysql:8.0 镜像')
+})
+
+test('显式指定 RESTORE_IMAGE 时严格使用指定镜像，不被本机源容器覆盖', () => {
+  const result = runOps('restore-check.sh', 'idle', {
+    explicit: true,
+    extraEnv: { RESTORE_IMAGE: 'mysql:8.0-explicit-fixture' },
+  })
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  const runCmd = result.commands.find(c => c[0] === 'docker' && c[1] === 'run')
+  assert.ok(runCmd.includes('mysql:8.0-explicit-fixture'))
+  assert.ok(!result.commands.some(c => c[0] === 'docker' && c[1] === 'inspect' && c.at(-1) === 'flowcube-mysql'))
+})
+
+test('临时 MySQL 容器启动失败时透出净化后的 stderr 原因并标记演练失败', () => {
+  const result = runOps('restore-check.sh', 'run-fails')
+  assert.equal(result.status, 1, result.stdout + result.stderr)
+  assert.equal(result.restoreStatus.status, 'failed')
+  assert.match(result.stderr, /无法启动临时 MySQL 容器.*context deadline exceeded/)
+  assert.doesNotMatch(result.stderr, /无法启动临时 MySQL 容器.*"/)
 })
 
 test('小满归档保留整个持久目录，并可在新目标核对原任务归属和回执', t => {
