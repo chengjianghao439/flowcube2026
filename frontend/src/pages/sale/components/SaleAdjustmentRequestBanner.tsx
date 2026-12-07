@@ -89,7 +89,7 @@ export function SaleAdjustmentRequestBanner({
             {diffItems.map(item => (
               <span
                 key={item.productId}
-                className="inline-flex items-center gap-1 rounded bg-background/90 px-2 py-0.5 border border-border text-foreground tabular-nums"
+                className="inline-flex items-center gap-1 rounded bg-card px-2 py-0.5 border border-border text-foreground tabular-nums"
               >
                 <span className="font-medium">{item.productName}</span>
                 <span className="text-muted-foreground">{item.oldQty} → {item.newQty} {item.unit}</span>

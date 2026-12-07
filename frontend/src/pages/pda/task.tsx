@@ -21,6 +21,8 @@ import { getContainerByBarcodeApi } from '@/api/inventory'
 import type { PickSuggestionItem, PickSuggestionContainer } from '@/api/warehouse-tasks'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import PdaHeader from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
@@ -534,7 +536,7 @@ export default function PdaTaskPage() {
         <div className="max-w-md mx-auto px-4 py-4 space-y-3">
           {recoveryNotice}
           {wholeCaseSplitHint && (
-            <div role="alert" className="rounded-xl border border-danger/30 bg-danger/10 px-3.5 py-3 text-xs leading-5 text-danger-ink space-y-2">
+            <div role="alert" className="rounded-xl border border-destructive/30 bg-destructive/10 px-3.5 py-3 text-xs leading-5 text-destructive-ink space-y-2">
               <div className="font-semibold">普通大箱不可直接散拣（条码 {wholeCaseSplitHint.barcode}）</div>
               <div>{wholeCaseSplitHint.message}</div>
               <div className="flex flex-wrap gap-2 pt-0.5">
@@ -646,44 +648,65 @@ export default function PdaTaskPage() {
           }
         >
           <div className="space-y-3 text-sm">
-            <label className="block space-y-1">
-              <span className="text-xs text-muted-foreground">异常类型</span>
-              <select
-                className="h-11 w-full rounded-xl border border-input bg-background px-3 text-sm"
-                value={shortageReason}
-                onChange={(e) => setShortageReason(e.target.value as 'missing' | 'damaged' | 'not_found')}
-                disabled={shortageSubmitting}
-              >
-                <option value="missing">实物短缺</option>
-                <option value="damaged">商品破损</option>
-                <option value="not_found">库位无货</option>
-              </select>
-            </label>
-            <label className="block space-y-1">
-              <span className="text-xs text-muted-foreground">缺口数量（{shortageItem.unit}）</span>
-              <input
+            <div className="space-y-1.5">
+              <span className="block text-xs font-medium text-muted-foreground">异常类型</span>
+              <div className="grid grid-cols-3 gap-2" role="group" aria-label="异常类型">
+                {([
+                  ['missing', '实物短缺'],
+                  ['damaged', '商品破损'],
+                  ['not_found', '库位无货'],
+                ] as const).map(([value, label]) => {
+                  const active = shortageReason === value
+                  return (
+                    <button
+                      key={value}
+                      type="button"
+                      aria-pressed={active}
+                      disabled={shortageSubmitting}
+                      onClick={() => setShortageReason(value)}
+                      className={`min-h-11 rounded-xl border px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 ${
+                        active
+                          ? 'border-primary bg-primary/10 text-primary'
+                          : 'border-border bg-card text-foreground active:bg-muted'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="pda-shortage-qty" className="text-xs text-muted-foreground">
+                缺口数量（{shortageItem.unit}）
+              </Label>
+              <Input
+                id="pda-shortage-qty"
                 type="number"
                 step="any"
                 min="0.01"
                 max={shortageItem.remaining}
-                className="h-11 w-full rounded-xl border border-input bg-background px-3 text-sm tabular-nums"
+                className="h-11 rounded-xl px-3 text-sm tabular-nums"
                 value={shortageQtyInput}
                 onChange={(e) => setShortageQtyInput(e.target.value)}
                 disabled={shortageSubmitting}
               />
-            </label>
-            <label className="block space-y-1">
-              <span className="text-xs text-muted-foreground">现场备注（选填）</span>
-              <input
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="pda-shortage-remark" className="text-xs text-muted-foreground">
+                现场备注（选填）
+              </Label>
+              <Input
+                id="pda-shortage-remark"
                 type="text"
                 maxLength={200}
-                className="h-11 w-full rounded-xl border border-input bg-background px-3 text-sm"
+                className="h-11 rounded-xl px-3 text-sm"
                 placeholder="如：货架仅剩 2 件，其余外箱破损"
                 value={shortageRemark}
                 onChange={(e) => setShortageRemark(e.target.value)}
                 disabled={shortageSubmitting}
               />
-            </label>
+            </div>
           </div>
         </PdaDialog>
       )}

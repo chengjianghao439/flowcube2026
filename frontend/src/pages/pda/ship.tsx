@@ -501,7 +501,7 @@ export default function PdaShipPage() {
                         ) : null}
                         {currentWaybillMessage ? (
                           <p role="status" className={`text-xs leading-5 ${
-                            dw.status === 'failed' || dw.status === 'missing' ? 'text-destructive' : 'text-warning-ink'
+                            dw.status === 'failed' || dw.status === 'missing' ? 'text-destructive-ink' : 'text-warning-ink'
                           }`}>
                             {currentWaybillMessage}
                           </p>

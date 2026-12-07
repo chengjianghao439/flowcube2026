@@ -29,6 +29,7 @@ import PdaDialog from '@/components/pda/PdaDialog'
 import { PdaEmptyCard, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { Button } from '@/components/ui/button'
+import { Textarea } from '@/components/ui/textarea'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
 import { usePdaPendingAdjustments, usePdaPendingAdjustmentRequests, usePdaAdjustmentDetail } from '@/hooks/usePdaAdjustment'
@@ -277,26 +278,26 @@ function AdjustmentListPage() {
           }
         >
           <div className="space-y-3">
-            <div className="flex flex-wrap gap-1.5">
+            <div className="flex flex-wrap gap-2">
               {REJECT_QUICK_REASONS.map(text => (
                 <button
                   key={text}
                   type="button"
                   onClick={() => setRejectRemark(text)}
-                  className="rounded-full border border-border bg-muted/50 px-2.5 py-1 text-xs text-foreground active:bg-muted"
+                  className="min-h-9 rounded-full border border-border bg-muted/50 px-3 py-1.5 text-xs text-foreground active:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   {text}
                 </button>
               ))}
             </div>
-            <textarea
+            <Textarea
               aria-label="拒绝原因"
               rows={3}
               maxLength={255}
               value={rejectRemark}
               onChange={(e) => setRejectRemark(e.target.value)}
               placeholder="请输入拒绝原因（必填）"
-              className="w-full rounded-lg border border-input bg-background px-3 py-2 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-ring"
+              className="rounded-xl"
             />
           </div>
         </PdaDialog>

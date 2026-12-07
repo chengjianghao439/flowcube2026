@@ -50,14 +50,14 @@ export default function SaleTaskShortageBanner({ saleOrderId, enabled, canResolv
   if (!list.length) return null
 
   return (
-    <div role="status" className="rounded-lg border border-warning/40 bg-warning/10 p-3 space-y-2 text-sm">
+    <div role="status" className="rounded-lg border border-warning/30 bg-warning/[0.06] px-4 py-3 space-y-2 text-sm">
       <div className="flex items-center gap-2 font-medium text-warning-ink">
         <AlertTriangle className="h-4 w-4 shrink-0" />
         <span>仓库现场报缺/破损待处置（{list.length} 条）</span>
       </div>
       <div className="space-y-2">
         {list.map((s) => (
-          <div key={s.id} className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-warning/25 bg-background/80 px-3 py-2 text-xs">
+          <div key={s.id} className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-card px-3 py-2 text-xs">
             <div className="min-w-0 space-y-0.5">
               <p className="font-medium text-foreground">
                 任务 <span className="font-mono">{s.taskNo}</span> · {s.productName || s.productCode}（{s.reasonLabel}，缺口 <b className="tabular-nums">{formatQty(s.shortageQty)}</b> {s.unit || ''}）
