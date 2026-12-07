@@ -603,14 +603,38 @@ async function cancelPendingCreditOverrides(conn, saleOrderId) {
   }
 }
 
-async function requestAdjustment(id, input) {
-  return require('./sale.adjust-command').requestAdjustment(id, input, {
+function adjustmentHelpers() {
+  return {
     hydrateSaleInput,
     assertNoDuplicateSaleItemLines,
     recordSaleChange,
     buildPricingEvents,
     operationAction,
-  })
+  }
+}
+
+async function requestAdjustment(id, input) {
+  return require('./sale.adjust-command').requestAdjustment(id, input, adjustmentHelpers())
+}
+
+async function submitAdjustmentRequest(id, input) {
+  return require('./sale.adjustment-requests').submitAdjustmentRequest(id, input, adjustmentHelpers())
+}
+
+async function listAdjustmentRequests(id, scopeWarehouseIds = null) {
+  return require('./sale.adjustment-requests').listAdjustmentRequestsBySale(id, scopeWarehouseIds)
+}
+
+async function cancelAdjustmentRequest(id, requestId, options) {
+  return require('./sale.adjustment-requests').cancelAdjustmentRequest(id, requestId, options)
+}
+
+async function approveAdjustmentRequest(requestId, options) {
+  return require('./sale.adjustment-requests').approveAdjustmentRequest(requestId, options, adjustmentHelpers())
+}
+
+async function rejectAdjustmentRequest(requestId, options) {
+  return require('./sale.adjustment-requests').rejectAdjustmentRequest(requestId, options)
 }
 
 // 占库前的分仓预览：按明细行的产品，列出各仓库当前可用量，供占库弹窗逐行选仓库。
@@ -1705,6 +1729,11 @@ module.exports = {
   create,
   update,
   requestAdjustment,
+  submitAdjustmentRequest,
+  listAdjustmentRequests,
+  cancelAdjustmentRequest,
+  approveAdjustmentRequest,
+  rejectAdjustmentRequest,
   getReservePreview,
   reserveStock,
   rebindExpectedPurchase,

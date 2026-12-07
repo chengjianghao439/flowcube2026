@@ -562,3 +562,52 @@ export const confirmAdjustmentContainerReturnApi = (returnId: number, targetLoca
       },
     },
   )
+
+export interface ApproveAdjustmentRequestResult {
+  id: number
+  requestNo: string
+  saleOrderId: number
+  warehouseTaskId: number
+  status: number
+  adjustmentId: number | null
+  adjustmentNo: string | null
+  pending: boolean
+}
+
+export interface RejectAdjustmentRequestResult {
+  id: number
+  requestNo: string
+  saleOrderId: number
+  warehouseTaskId: number
+  status: number
+  reviewRemark: string
+}
+
+export const getPendingAdjustmentRequestsApi = () =>
+  client.get<import('./sale').SaleAdjustmentRequest[]>('/warehouse-tasks/adjustment-requests/pending')
+
+export const approveAdjustmentRequestApi = (requestId: number, remark?: string | null, requestKey?: string) =>
+  client.post<ApproveAdjustmentRequestResult>(
+    `/warehouse-tasks/adjustment-requests/${requestId}/approve`,
+    remark ? { remark } : {},
+    {
+      skipGlobalError: true,
+      headers: {
+        'X-Client': 'pda',
+        ...(requestKey ? withRequestKeyHeaders(requestKey) : {}),
+      },
+    },
+  )
+
+export const rejectAdjustmentRequestApi = (requestId: number, remark: string, requestKey?: string) =>
+  client.post<RejectAdjustmentRequestResult>(
+    `/warehouse-tasks/adjustment-requests/${requestId}/reject`,
+    { remark },
+    {
+      skipGlobalError: true,
+      headers: {
+        'X-Client': 'pda',
+        ...(requestKey ? withRequestKeyHeaders(requestKey) : {}),
+      },
+    },
+  )

@@ -237,7 +237,7 @@ async function adjustReservedWithinTransaction(conn, {
 }
 
 async function adjustSingleTaskWithinTransaction(conn, {
-  orderRow, targetTaskId, items, operator, requestState, previousDimensions, before, changeReason, requestFingerprint, scopeWarehouseIds = null,
+  orderRow, targetTaskId, items, operator, requestState, previousDimensions, before, changeReason, requestFingerprint, scopeWarehouseIds = null, ownsTransaction = true,
 }, helpers) {
   const { recordSaleChange, buildPricingEvents } = helpers
   const id = Number(orderRow.id)
@@ -485,8 +485,11 @@ async function adjustSingleTaskWithinTransaction(conn, {
     await completeOperationRequest(conn, requestState, {
       data: result, message: '修改成功', resourceType: 'sale_order', resourceId: id,
     })
-    await commitFulfillment(conn, 'sale', id, previousDimensions)
-    return result
+    if (ownsTransaction) {
+      await commitFulfillment(conn, 'sale', id, previousDimensions)
+      return result
+    }
+    return { ...result, _previousDimensions: previousDimensions }
   }
 
   await adjustSvc.finalizeTaskStatusAfterAdjustment(conn, {
@@ -561,328 +564,353 @@ async function adjustSingleTaskWithinTransaction(conn, {
     resourceType: 'sale_order',
     resourceId: id,
   })
-  await commitFulfillment(conn, 'sale', id, previousDimensions)
-  return result
+  if (ownsTransaction) {
+    await commitFulfillment(conn, 'sale', id, previousDimensions)
+    return result
+  }
+  return { ...result, _previousDimensions: previousDimensions }
 }
 
-async function requestAdjustment(id, input, helpers) {
+async function executeAdjustmentWithConn(conn, id, input, helpers, { ownsTransaction = false } = {}) {
   const { hydrateSaleInput, assertNoDuplicateSaleItemLines, recordSaleChange, buildPricingEvents, operationAction } = helpers
   let { items } = input
-  const { operator, requestKey, scopeWarehouseIds = null, commercialModel, commercialGroups, expectedRevision, expectedEditFingerprint, changeReason, targetTaskId = null } = input
+  const {
+    operator, requestKey, scopeWarehouseIds = null, commercialModel, commercialGroups,
+    expectedRevision, expectedEditFingerprint, changeReason, targetTaskId = null,
+    approvedByPdaRequest = false,
+  } = input
   normalizeReason(changeReason)
-  const conn = await pool.getConnection()
-  try {
-    await conn.beginTransaction()
-    const orderRow = await lockStatusRow(conn, {
-      table: 'sale_orders', id,
-      columns: 'id, order_no, status, task_id, task_no, warehouse_id, warehouse_name, customer_id, total_amount, discount_amount, commercial_model, commercial_revision, disposal_handling_link_id, carrier_id, carrier, freight_type, shipping_product, receiver_name, receiver_phone, receiver_address, remark',
-      entityName: '销售单',
-    })
-    assertInScope(scopeWarehouseIds, orderRow.warehouse_id, '销售单')
-    const handlingLink = await handlingGuards.readLink(conn, orderRow, 'sale_order', scopeWarehouseIds)
-    commercialStore.assertModel(orderRow, { commercialModel, expectedRevision, expectedEditFingerprint }, { allowEdit: true })
-    commercialStore.assertRequestKey(commercialModel || orderRow.commercial_model, requestKey)
-    const [authRows] = await conn.query('SELECT warehouse_id FROM sale_order_items WHERE order_id=?', [id])
-    for (const r of authRows) assertInScope(scopeWarehouseIds, r.warehouse_id ?? orderRow.warehouse_id, '销售单')
-    const action = operationAction('adjust', id, { ...orderRow, commercial_model: commercialModel || orderRow.commercial_model })
-    const { operator: _operator, requestKey: _requestKey, scopeWarehouseIds: _scope, ...intent } = input
-    const requestFingerprint = await assertChangeRequest(conn, { requestKey, action, userId: operator?.userId, payload: intent })
-    const requestState = await beginOperationRequest(conn, { requestKey, action, userId: operator?.userId ?? null })
-    await bindChangeRequest(conn, requestState, requestFingerprint)
-    if (requestState.replay) {
-      if (operator) operator.changeAuditHandled = true
-      await conn.rollback()
-      return requestState.responseData
-    }
+  const orderRow = await lockStatusRow(conn, {
+    table: 'sale_orders', id,
+    columns: 'id, order_no, status, task_id, task_no, warehouse_id, warehouse_name, customer_id, total_amount, discount_amount, commercial_model, commercial_revision, disposal_handling_link_id, carrier_id, carrier, freight_type, shipping_product, receiver_name, receiver_phone, receiver_address, remark',
+    entityName: '销售单',
+  })
+  assertInScope(scopeWarehouseIds, orderRow.warehouse_id, '销售单')
+  const handlingLink = await handlingGuards.readLink(conn, orderRow, 'sale_order', scopeWarehouseIds)
+  commercialStore.assertModel(orderRow, { commercialModel, expectedRevision, expectedEditFingerprint }, { allowEdit: true })
+  commercialStore.assertRequestKey(commercialModel || orderRow.commercial_model, requestKey)
+  const [authRows] = await conn.query('SELECT warehouse_id FROM sale_order_items WHERE order_id=?', [id])
+  for (const r of authRows) assertInScope(scopeWarehouseIds, r.warehouse_id ?? orderRow.warehouse_id, '销售单')
+  const action = operationAction('adjust', id, { ...orderRow, commercial_model: commercialModel || orderRow.commercial_model })
+  const { operator: _operator, requestKey: _requestKey, scopeWarehouseIds: _scope, approvedByPdaRequest: _approvedFlag, ...intent } = input
+  const requestFingerprint = await assertChangeRequest(conn, { requestKey, action, userId: operator?.userId, payload: intent })
+  const requestState = await beginOperationRequest(conn, { requestKey, action, userId: operator?.userId ?? null })
+  await bindChangeRequest(conn, requestState, requestFingerprint)
+  if (requestState.replay) {
+    if (operator) operator.changeAuditHandled = true
+    if (ownsTransaction) await conn.rollback()
+    return requestState.responseData
+  }
 
-    await assertEditBaseline(conn, orderRow, { commercialModel, expectedRevision, expectedEditFingerprint })
-    handlingGuards.assertEditable(handlingLink)
-    commercialStore.assertRevision(orderRow, { expectedRevision })
-    const carrierIdUnchanged = input.carrierId !== undefined && Number(input.carrierId ?? 0) === Number(orderRow.carrier_id ?? 0)
-    const fixed = {
-      customerId: 'customer_id',
-      warehouseId: 'warehouse_id',
-      carrierId: 'carrier_id',
-      ...(carrierIdUnchanged ? {} : { carrier: 'carrier' }),
-      freightType: 'freight_type',
-      shippingProduct: 'shipping_product',
-      receiverName: 'receiver_name',
-      receiverPhone: 'receiver_phone',
-      receiverAddress: 'receiver_address',
-      discountAmount: 'discount_amount',
-      ...(commercialModel === 'kit-v1' ? { remark: 'remark' } : {}),
-    }
-    for (const [field, column] of Object.entries(fixed)) if (input[field] !== undefined && String(input[field] ?? '') !== String(orderRow[column] ?? '')) {
-      if (['customerId', 'warehouseId', 'carrierId', 'freightType', 'discountAmount'].includes(field) && Number(input[field] ?? 0) === Number(orderRow[column] ?? 0)) continue
-      throw new AppError('改单仅能调整成交明细，客户、仓库和收货等订单信息须保持原值', 400, 'SALE_ADJUSTMENT_HEADER_READ_ONLY')
-    }
-    const before = await captureSaleSnapshot(conn, id, orderRow)
-    const commercial = commercialModel === 'kit-v1' ? await commercialResolver.resolve(conn, { customerId: orderRow.customer_id, warehouseId: orderRow.warehouse_id, commercialGroups, scopeWarehouseIds }, await commercialStore.loadGroups(conn, id, { lock: true })) : null
-    if (commercial) items = commercial.items
-    const previousDimensions = await captureDimensions(conn, 'sale', id)
-    assertStatusAction('sale', 'adjust', orderRow.status)
-    const hydrated = await hydrateSaleInput(conn, {
-      customerId: orderRow.customer_id,
-      warehouseId: orderRow.warehouse_id,
+  await assertEditBaseline(conn, orderRow, { commercialModel, expectedRevision, expectedEditFingerprint })
+  handlingGuards.assertEditable(handlingLink)
+  commercialStore.assertRevision(orderRow, { expectedRevision })
+  const carrierIdUnchanged = input.carrierId !== undefined && Number(input.carrierId ?? 0) === Number(orderRow.carrier_id ?? 0)
+  const fixed = {
+    customerId: 'customer_id',
+    warehouseId: 'warehouse_id',
+    carrierId: 'carrier_id',
+    ...(carrierIdUnchanged ? {} : { carrier: 'carrier' }),
+    freightType: 'freight_type',
+    shippingProduct: 'shipping_product',
+    receiverName: 'receiver_name',
+    receiverPhone: 'receiver_phone',
+    receiverAddress: 'receiver_address',
+    discountAmount: 'discount_amount',
+    ...(commercialModel === 'kit-v1' ? { remark: 'remark' } : {}),
+  }
+  for (const [field, column] of Object.entries(fixed)) if (input[field] !== undefined && String(input[field] ?? '') !== String(orderRow[column] ?? '')) {
+    if (['customerId', 'warehouseId', 'carrierId', 'freightType', 'discountAmount'].includes(field) && Number(input[field] ?? 0) === Number(orderRow[column] ?? 0)) continue
+    throw new AppError('改单仅能调整成交明细，客户、仓库和收货等订单信息须保持原值', 400, 'SALE_ADJUSTMENT_HEADER_READ_ONLY')
+  }
+  const before = await captureSaleSnapshot(conn, id, orderRow)
+  const commercial = commercialModel === 'kit-v1' ? await commercialResolver.resolve(conn, { customerId: orderRow.customer_id, warehouseId: orderRow.warehouse_id, commercialGroups, scopeWarehouseIds }, await commercialStore.loadGroups(conn, id, { lock: true })) : null
+  if (commercial) items = commercial.items
+  const previousDimensions = await captureDimensions(conn, 'sale', id)
+  assertStatusAction('sale', 'adjust', orderRow.status)
+  // 已发送到库房（执行期）的销售单严禁绕过 PDA 审批直接修改商品明细
+  const isExecutionPhase = Number(orderRow.status) === SALE_STATUS.PICKING || Boolean(orderRow.task_id) || targetTaskId != null
+  if (isExecutionPhase && approvedByPdaRequest !== true) {
+    throw new AppError(
+      '订单已发送库房，修改商品需先提交改单申请并经 PDA 仓库同意后才可生效',
+      409,
+      'SALE_ADJUSTMENT_APPROVAL_REQUIRED',
+    )
+  }
+  const hydrated = await hydrateSaleInput(conn, {
+    customerId: orderRow.customer_id,
+    warehouseId: orderRow.warehouse_id,
+    items,
+    scopeWarehouseIds,
+  })
+  items = hydrated.items
+  assertNoDuplicateSaleItemLines(items, orderRow.warehouse_id)
+  if (targetTaskId != null && !commercial) {
+    return await adjustSingleTaskWithinTransaction(conn, {
+      orderRow,
+      targetTaskId: Number(targetTaskId),
       items,
+      operator,
+      requestState,
+      previousDimensions,
+      before,
+      changeReason,
+      requestFingerprint,
       scopeWarehouseIds,
-    })
-    items = hydrated.items
-    assertNoDuplicateSaleItemLines(items, orderRow.warehouse_id)
-    if (targetTaskId != null && !commercial) {
-      return await adjustSingleTaskWithinTransaction(conn, {
-        orderRow,
-        targetTaskId: Number(targetTaskId),
-        items,
-        operator,
-        requestState,
-        previousDimensions,
-        before,
-        changeReason,
-        requestFingerprint,
-        scopeWarehouseIds,
-      }, helpers)
-    }
-    const [[adjGuard]] = await conn.query(
-      `SELECT COUNT(DISTINCT warehouse_id) AS whCount,
-              COALESCE(SUM(CASE WHEN shipped_qty > 0 THEN 1 ELSE 0 END), 0) AS shippedAny
-       FROM sale_order_items WHERE order_id = ?`,
-      [id],
-    )
-    if (Number(adjGuard.whCount) > 1) {
-      throw new AppError('多仓发货的销售单不支持执行期改单，如需调整请用「取消剩余未发」', 400)
-    }
-    if (Number(adjGuard.shippedAny) > 0) {
-      throw new AppError('销售单已部分发货，明细已锁定，只能继续发剩余或取消剩余', 400)
-    }
-    if (!orderRow.task_id) {
-      return await adjustReservedWithinTransaction(conn, { orderRow, items, operator, requestState, previousDimensions, commercial, before, changeReason, requestFingerprint }, helpers)
-    }
+      ownsTransaction,
+    }, helpers)
+  }
+  const [[adjGuard]] = await conn.query(
+    `SELECT COUNT(DISTINCT warehouse_id) AS whCount,
+            COALESCE(SUM(CASE WHEN shipped_qty > 0 THEN 1 ELSE 0 END), 0) AS shippedAny
+     FROM sale_order_items WHERE order_id = ?`,
+    [id],
+  )
+  if (Number(adjGuard.whCount) > 1) {
+    throw new AppError('多仓发货的销售单不支持执行期改单，如需调整请用「取消剩余未发」', 400)
+  }
+  if (Number(adjGuard.shippedAny) > 0) {
+    throw new AppError('销售单已部分发货，明细已锁定，只能继续发剩余或取消剩余', 400)
+  }
+  if (!orderRow.task_id) {
+    return await adjustReservedWithinTransaction(conn, { orderRow, items, operator, requestState, previousDimensions, commercial, before, changeReason, requestFingerprint }, helpers)
+  }
 
-    const [executionTasks] = await conn.query(
-      'SELECT id FROM warehouse_tasks WHERE sale_order_id=? AND deleted_at IS NULL ORDER BY id FOR UPDATE', [id],
-    )
-    const [[dispatchGuard]] = await conn.query(
-      'SELECT COUNT(*) AS incomplete FROM sale_order_items WHERE order_id=? AND (dispatched_qty <> quantity OR reserved_qty <> quantity)', [id],
-    )
-    if (executionTasks.length !== 1 || Number(executionTasks[0].id) !== Number(orderRow.task_id) || Number(dispatchGuard.incomplete) > 0) {
-      throw new AppError('分批派发或多任务订单暂不支持改单，请继续发货或取消剩余未发', 409, 'SALE_ADJUSTMENT_SPLIT_UNSUPPORTED')
-    }
-    const taskRow = await lockStatusRow(conn, {
-      table: 'warehouse_tasks', id: orderRow.task_id,
-      columns: 'id, task_no, status, cancel_requested_at, adjustment_requested_at',
-      entityName: '仓库任务',
-    })
-    if (taskRow.cancel_requested_at) throw new AppError('该任务正在拣货退回中，暂不能改单', 409)
-    if (taskRow.adjustment_requested_at) throw new AppError('该任务已有改单在等待仓库确认，请先处理完成', 409)
-    if (!WT_STATUS_ACTIVE.includes(Number(taskRow.status))) {
-      throw new AppError('当前仓库任务状态不支持改单', 400)
-    }
+  const [executionTasks] = await conn.query(
+    'SELECT id FROM warehouse_tasks WHERE sale_order_id=? AND deleted_at IS NULL ORDER BY id FOR UPDATE', [id],
+  )
+  const [[dispatchGuard]] = await conn.query(
+    'SELECT COUNT(*) AS incomplete FROM sale_order_items WHERE order_id=? AND (dispatched_qty <> quantity OR reserved_qty <> quantity)', [id],
+  )
+  if (executionTasks.length !== 1 || Number(executionTasks[0].id) !== Number(orderRow.task_id) || Number(dispatchGuard.incomplete) > 0) {
+    throw new AppError('分批派发或多任务订单暂不支持改单，请继续发货或取消剩余未发', 409, 'SALE_ADJUSTMENT_SPLIT_UNSUPPORTED')
+  }
+  const taskRow = await lockStatusRow(conn, {
+    table: 'warehouse_tasks', id: orderRow.task_id,
+    columns: 'id, task_no, status, cancel_requested_at, adjustment_requested_at',
+    entityName: '仓库任务',
+  })
+  if (taskRow.cancel_requested_at) throw new AppError('该任务正在拣货退回中，暂不能改单', 409)
+  if (taskRow.adjustment_requested_at) throw new AppError('该任务已有改单在等待仓库确认，请先处理完成', 409)
+  if (!WT_STATUS_ACTIVE.includes(Number(taskRow.status))) {
+    throw new AppError('当前仓库任务状态不支持改单', 400)
+  }
 
-    if (!items || !items.length) throw new AppError('至少需要一条商品明细', 400)
+  if (!items || !items.length) throw new AppError('至少需要一条商品明细', 400)
 
-    const folded = commercial ? commercial.items : normalizeFixedSaleItems(items, await originalSaleItems(conn, id))
+  const folded = commercial ? commercial.items : normalizeFixedSaleItems(items, await originalSaleItems(conn, id))
 
-    const [oldItemRows] = await conn.query(
-      'SELECT product_id, quantity, warehouse_id, warehouse_name FROM sale_order_items WHERE order_id=?',
-      [id],
-    )
-    const oldQtyByProduct = new Map()
-    for (const r of oldItemRows) {
-      const pid = Number(r.product_id)
-      oldQtyByProduct.set(pid, (oldQtyByProduct.get(pid) || 0) + Number(r.quantity))
-    }
-    const executionWarehouseId = Number(oldItemRows.find(r => r.warehouse_id != null)?.warehouse_id ?? orderRow.warehouse_id)
-    if (commercial && folded.some(item => Number(item.warehouseId) !== executionWarehouseId)) throw new AppError('执行期改单须保持原发货仓库', 400, 'SALE_ADJUSTMENT_WAREHOUSE_READ_ONLY')
-    const newQtyByProduct = new Map()
-    const productMeta = new Map()
-    for (const item of folded) {
-      const pid = Number(item.productId)
-      newQtyByProduct.set(pid, (newQtyByProduct.get(pid) || 0) + Number(item.quantity))
-      if (!productMeta.has(pid)) {
-        productMeta.set(pid, {
-          productCode: item.productCode, productName: item.productName, unit: item.unit,
-          articleNumber: item.articleNumber || null, spec: item.spec || null, color: item.color || null,
-        })
-      }
-    }
-
-    const total = commercial ? commercial.total : cashNumber(sumCashCents(folded.map(i => i.amount)))
-    assertDiscountWithinTotal(orderRow.discount_amount, total)
-    await assertCreditForAdjustedOrder(conn, { orderRow, newTotal: total, operator })
-    await conn.query('UPDATE sale_orders SET total_amount=? WHERE id=?', [total, id])
-    const deliverySnapshot = await snapshotItemCommitments(conn, id)
-    if (commercial) await commercialStore.save(conn, id, Number(orderRow.commercial_revision) + 1, commercial)
-    else await conn.query('DELETE FROM sale_order_items WHERE order_id=?', [id])
-    const keptWarehouseId = oldItemRows.find(r => r.warehouse_id != null)?.warehouse_id
-      ?? Number(orderRow.warehouse_id)
-    const keptWarehouseName = oldItemRows.find(r => r.warehouse_name != null)?.warehouse_name
-      ?? orderRow.warehouse_name
-    const nonCommercialItems = commercial ? [] : folded
-    if (nonCommercialItems.length) {
-      const itemRows = nonCommercialItems.map(item => [
-        id, keptWarehouseId, keptWarehouseName, item.productId, item.productCode, item.productName,
-        item.unit, item.entryUnit, item.articleNumber || null, item.spec || null, item.color || null,
-        item.quantity, item.entryQty, item.conversionRate, item.unitPrice, item.amount, item.remark || null,
-        item.allowDecimalQtySnapshot, 1, item.quantity, item.quantity,
-      ])
-      await conn.query(
-        'INSERT INTO sale_order_items (order_id,warehouse_id,warehouse_name,product_id,product_code,product_name,unit,entry_unit,article_number,spec,color,quantity,entry_qty,conversion_rate,unit_price,amount,remark,allow_decimal_qty_snapshot,dispatched,reserved_qty,dispatched_qty) VALUES ?',
-        [itemRows],
-      )
-    }
-
-    if (commercial) {
-      await conn.query('UPDATE sale_order_items SET dispatched_qty=quantity,dispatched=(quantity>0) WHERE order_id=?', [id])
-      await commercialDispatch.replaceUnconfirmed(conn, id, Number(orderRow.task_id))
-    }
-    await restoreItemCommitments(conn, id, deliverySnapshot)
-    if (!commercial) await buildPricingEvents(conn, id, folded, operator)
-
-    const allProductIds = [...new Set([...oldQtyByProduct.keys(), ...newQtyByProduct.keys()])]
-      .sort((a, b) => Number(a) - Number(b))
-    // 严格遵守全局锁序（stock_dimension -> container）：在循环锁定容器前，一次性按升序锁定
-    // 本单全部受影响商品及现有在途绑定涉及的库存维度，消除执行期改单中 container -> stock_dimension 倒置。
-    const [bindingDims] = !commercial
-      ? await conn.query(
-        'SELECT product_id, warehouse_id FROM sale_order_expected_bindings WHERE sale_order_id = ? AND released_at IS NULL',
-        [id],
-      )
-      : [[]]
-    const preLockDims = [
-      ...allProductIds.map(pid => ({ product_id: pid, warehouse_id: Number(keptWarehouseId) })),
-      ...(bindingDims || []),
-    ]
-    if (preLockDims.length) {
-      recordLockAcquisition(conn, 'inventory', 'stock_dimension')
-      await lockStockDimensions(conn, preLockDims)
-    }
-    const descriptors = []
-    for (const pid of allProductIds) {
-      const oldQty = oldQtyByProduct.get(pid) || 0
-      const newQty = newQtyByProduct.get(pid) || 0
-      if (Math.abs(newQty - oldQty) < 1e-6) continue
-      let meta = productMeta.get(pid)
-      if (!meta) {
-        const [[ti]] = await conn.query(
-          'SELECT product_code, product_name, unit, article_number, spec, color FROM warehouse_task_items WHERE task_id=? AND product_id=?',
-          [orderRow.task_id, pid],
-        )
-        meta = ti
-          ? { productCode: ti.product_code, productName: ti.product_name, unit: ti.unit, articleNumber: ti.article_number, spec: ti.spec, color: ti.color }
-          : { productCode: '', productName: `商品#${pid}`, unit: '', articleNumber: null, spec: null, color: null }
-      }
-      const descriptor = await adjustSvc.applyProductDeltaWithinTransaction(conn, {
-        taskId: Number(orderRow.task_id),
-        warehouseId: Number(keptWarehouseId),
-        saleOrderId: id,
-        saleOrderNo: orderRow.order_no,
-        productId: pid,
-        productCode: meta.productCode,
-        productName: meta.productName,
-        unit: meta.unit,
-        articleNumber: meta.articleNumber || null,
-        spec: meta.spec || null,
-        color: meta.color || null,
-        oldRequiredQty: oldQty,
-        newRequiredQty: newQty,
+  const [oldItemRows] = await conn.query(
+    'SELECT product_id, quantity, warehouse_id, warehouse_name FROM sale_order_items WHERE order_id=?',
+    [id],
+  )
+  const oldQtyByProduct = new Map()
+  for (const r of oldItemRows) {
+    const pid = Number(r.product_id)
+    oldQtyByProduct.set(pid, (oldQtyByProduct.get(pid) || 0) + Number(r.quantity))
+  }
+  const executionWarehouseId = Number(oldItemRows.find(r => r.warehouse_id != null)?.warehouse_id ?? orderRow.warehouse_id)
+  if (commercial && folded.some(item => Number(item.warehouseId) !== executionWarehouseId)) throw new AppError('执行期改单须保持原发货仓库', 400, 'SALE_ADJUSTMENT_WAREHOUSE_READ_ONLY')
+  const newQtyByProduct = new Map()
+  const productMeta = new Map()
+  for (const item of folded) {
+    const pid = Number(item.productId)
+    newQtyByProduct.set(pid, (newQtyByProduct.get(pid) || 0) + Number(item.quantity))
+    if (!productMeta.has(pid)) {
+      productMeta.set(pid, {
+        productCode: item.productCode, productName: item.productName, unit: item.unit,
+        articleNumber: item.articleNumber || null, spec: item.spec || null, color: item.color || null,
       })
-      if (descriptor) descriptors.push(descriptor)
     }
-    if (!commercial) await syncExpectedBindingsAfterRebuild(conn, id)
+  }
 
+  const total = commercial ? commercial.total : cashNumber(sumCashCents(folded.map(i => i.amount)))
+  assertDiscountWithinTotal(orderRow.discount_amount, total)
+  await assertCreditForAdjustedOrder(conn, { orderRow, newTotal: total, operator })
+  await conn.query('UPDATE sale_orders SET total_amount=? WHERE id=?', [total, id])
+  const deliverySnapshot = await snapshotItemCommitments(conn, id)
+  if (commercial) await commercialStore.save(conn, id, Number(orderRow.commercial_revision) + 1, commercial)
+  else await conn.query('DELETE FROM sale_order_items WHERE order_id=?', [id])
+  const keptWarehouseId = oldItemRows.find(r => r.warehouse_id != null)?.warehouse_id
+    ?? Number(orderRow.warehouse_id)
+  const keptWarehouseName = oldItemRows.find(r => r.warehouse_name != null)?.warehouse_name
+    ?? orderRow.warehouse_name
+  const nonCommercialItems = commercial ? [] : folded
+  if (nonCommercialItems.length) {
+    const itemRows = nonCommercialItems.map(item => [
+      id, keptWarehouseId, keptWarehouseName, item.productId, item.productCode, item.productName,
+      item.unit, item.entryUnit, item.articleNumber || null, item.spec || null, item.color || null,
+      item.quantity, item.entryQty, item.conversionRate, item.unitPrice, item.amount, item.remark || null,
+      item.allowDecimalQtySnapshot, 1, item.quantity, item.quantity,
+    ])
     await conn.query(
-      `UPDATE sale_order_items soi SET reserved_qty = (
-         SELECT COALESCE(SUM(sr.qty), 0) FROM stock_reservations sr
-         WHERE sr.ref_type='sale_order' AND sr.ref_id=soi.order_id
-           AND sr.product_id=soi.product_id AND sr.warehouse_id=soi.warehouse_id AND sr.status=1
-       ) WHERE soi.order_id=?`, [id],
+      'INSERT INTO sale_order_items (order_id,warehouse_id,warehouse_name,product_id,product_code,product_name,unit,entry_unit,article_number,spec,color,quantity,entry_qty,conversion_rate,unit_price,amount,remark,allow_decimal_qty_snapshot,dispatched,reserved_qty,dispatched_qty) VALUES ?',
+      [itemRows],
     )
-    if (!descriptors.length) {
-      const saleEventId = await appendSaleEvent(conn, id, 'adjusted', '修改明细', '本次修改未涉及数量变化', operator)
-      await recordSaleChange(conn, { orderRow, before, operator, changeReason, requestState, requestFingerprint, commercial, saleEventId, phase: 'execution_adjustment', pending: false, adjustmentId: null, adjustmentNo: null })
-      const result = { adjustmentId: null, adjustmentNo: null, pending: false }
-      await completeOperationRequest(conn, requestState, {
-        data: result, message: '修改成功', resourceType: 'sale_order', resourceId: id,
-      })
+  }
+
+  if (commercial) {
+    await conn.query('UPDATE sale_order_items SET dispatched_qty=quantity,dispatched=(quantity>0) WHERE order_id=?', [id])
+    await commercialDispatch.replaceUnconfirmed(conn, id, Number(orderRow.task_id))
+  }
+  await restoreItemCommitments(conn, id, deliverySnapshot)
+  if (!commercial) await buildPricingEvents(conn, id, folded, operator)
+
+  const allProductIds = [...new Set([...oldQtyByProduct.keys(), ...newQtyByProduct.keys()])]
+    .sort((a, b) => Number(a) - Number(b))
+  const [bindingDims] = !commercial
+    ? await conn.query(
+      'SELECT product_id, warehouse_id FROM sale_order_expected_bindings WHERE sale_order_id = ? AND released_at IS NULL',
+      [id],
+    )
+    : [[]]
+  const preLockDims = [
+    ...allProductIds.map(pid => ({ product_id: pid, warehouse_id: Number(keptWarehouseId) })),
+    ...(bindingDims || []),
+  ]
+  if (preLockDims.length) {
+    recordLockAcquisition(conn, 'inventory', 'stock_dimension')
+    await lockStockDimensions(conn, preLockDims)
+  }
+  const descriptors = []
+  for (const pid of allProductIds) {
+    const oldQty = oldQtyByProduct.get(pid) || 0
+    const newQty = newQtyByProduct.get(pid) || 0
+    if (Math.abs(newQty - oldQty) < 1e-6) continue
+    let meta = productMeta.get(pid)
+    if (!meta) {
+      const [[ti]] = await conn.query(
+        'SELECT product_code, product_name, unit, article_number, spec, color FROM warehouse_task_items WHERE task_id=? AND product_id=?',
+        [orderRow.task_id, pid],
+      )
+      meta = ti
+        ? { productCode: ti.product_code, productName: ti.product_name, unit: ti.unit, articleNumber: ti.article_number, spec: ti.spec, color: ti.color }
+        : { productCode: '', productName: `商品#${pid}`, unit: '', articleNumber: null, spec: null, color: null }
+    }
+    const descriptor = await adjustSvc.applyProductDeltaWithinTransaction(conn, {
+      taskId: Number(orderRow.task_id),
+      warehouseId: Number(keptWarehouseId),
+      saleOrderId: id,
+      saleOrderNo: orderRow.order_no,
+      productId: pid,
+      productCode: meta.productCode,
+      productName: meta.productName,
+      unit: meta.unit,
+      articleNumber: meta.articleNumber || null,
+      spec: meta.spec || null,
+      color: meta.color || null,
+      oldRequiredQty: oldQty,
+      newRequiredQty: newQty,
+    })
+    if (descriptor) descriptors.push(descriptor)
+  }
+  if (!commercial) await syncExpectedBindingsAfterRebuild(conn, id)
+
+  await conn.query(
+    `UPDATE sale_order_items soi SET reserved_qty = (
+       SELECT COALESCE(SUM(sr.qty), 0) FROM stock_reservations sr
+       WHERE sr.ref_type='sale_order' AND sr.ref_id=soi.order_id
+         AND sr.product_id=soi.product_id AND sr.warehouse_id=soi.warehouse_id AND sr.status=1
+     ) WHERE soi.order_id=?`, [id],
+  )
+  if (!descriptors.length) {
+    const saleEventId = await appendSaleEvent(conn, id, 'adjusted', '修改明细', '本次修改未涉及数量变化', operator)
+    await recordSaleChange(conn, { orderRow, before, operator, changeReason, requestState, requestFingerprint, commercial, saleEventId, phase: 'execution_adjustment', pending: false, adjustmentId: null, adjustmentNo: null })
+    const result = { adjustmentId: null, adjustmentNo: null, pending: false }
+    await completeOperationRequest(conn, requestState, {
+      data: result, message: '修改成功', resourceType: 'sale_order', resourceId: id,
+    })
+    if (ownsTransaction) {
       await commitFulfillment(conn, 'sale', id, previousDimensions)
       return result
     }
+    return { ...result, _previousDimensions: previousDimensions }
+  }
 
-    await adjustSvc.finalizeTaskStatusAfterAdjustment(conn, {
-      taskId: Number(orderRow.task_id), taskNo: orderRow.task_no, descriptors,
-    })
+  await adjustSvc.finalizeTaskStatusAfterAdjustment(conn, {
+    taskId: Number(orderRow.task_id), taskNo: orderRow.task_no, descriptors,
+  })
 
-    const needsPending = descriptors.some(d => d.pendingReturnQty > 0 || d.packageVoids.length || d.containerReturns.length)
-    let adjustmentId = null
-    let adjustmentNo = null
-    if (needsPending) {
-      adjustmentNo = await generateDailyCode(conn, 'ADJ', 'sale_order_adjustments', 'adjustment_no')
-      const [adjRes] = await conn.query(
-        `INSERT INTO sale_order_adjustments (sale_order_id, warehouse_task_id, adjustment_no, status, requested_by, requested_by_name)
-         VALUES (?,?,?,1,?,?)`,
-        [id, orderRow.task_id, adjustmentNo, operator?.userId ?? null, operator?.realName ?? null],
+  const needsPending = descriptors.some(d => d.pendingReturnQty > 0 || d.packageVoids.length || d.containerReturns.length)
+  let adjustmentId = null
+  let adjustmentNo = null
+  if (needsPending) {
+    adjustmentNo = await generateDailyCode(conn, 'ADJ', 'sale_order_adjustments', 'adjustment_no')
+    const [adjRes] = await conn.query(
+      `INSERT INTO sale_order_adjustments (sale_order_id, warehouse_task_id, adjustment_no, status, requested_by, requested_by_name)
+       VALUES (?,?,?,1,?,?)`,
+      [id, orderRow.task_id, adjustmentNo, operator?.userId ?? null, operator?.realName ?? null],
+    )
+    adjustmentId = adjRes.insertId
+    for (const d of descriptors) {
+      const hasPending = d.pendingReturnQty > 0 || d.packageVoids.length > 0 || d.containerReturns.length > 0
+      const [itemRes] = await conn.query(
+        `INSERT INTO sale_order_adjustment_items
+           (adjustment_id, product_id, product_code, product_name, old_required_qty, new_required_qty, pending_return_qty, pending_pick_qty, status)
+         VALUES (?,?,?,?,?,?,?,?,?)`,
+        [adjustmentId, d.productId, d.productCode, d.productName, d.oldRequiredQty, d.newRequiredQty,
+          d.pendingReturnQty, d.pendingPickQty, hasPending ? 1 : 3],
       )
-      adjustmentId = adjRes.insertId
-      for (const d of descriptors) {
-        const hasPending = d.pendingReturnQty > 0 || d.packageVoids.length > 0 || d.containerReturns.length > 0
-        const [itemRes] = await conn.query(
-          `INSERT INTO sale_order_adjustment_items
-             (adjustment_id, product_id, product_code, product_name, old_required_qty, new_required_qty, pending_return_qty, pending_pick_qty, status)
-           VALUES (?,?,?,?,?,?,?,?,?)`,
-          [adjustmentId, d.productId, d.productCode, d.productName, d.oldRequiredQty, d.newRequiredQty,
-            d.pendingReturnQty, d.pendingPickQty, hasPending ? 1 : 3],
+      const itemId = itemRes.insertId
+      for (const v of d.packageVoids) {
+        await conn.query(
+          `INSERT INTO sale_order_adjustment_package_voids (adjustment_item_id, package_id, barcode, other_products_snapshot)
+           VALUES (?,?,?,?)`,
+          [itemId, v.packageId, v.barcode, JSON.stringify(v.otherProducts || [])],
         )
-        const itemId = itemRes.insertId
-        for (const v of d.packageVoids) {
-          await conn.query(
-            `INSERT INTO sale_order_adjustment_package_voids (adjustment_item_id, package_id, barcode, other_products_snapshot)
-             VALUES (?,?,?,?)`,
-            [itemId, v.packageId, v.barcode, JSON.stringify(v.otherProducts || [])],
-          )
-        }
-        for (const c of d.containerReturns) {
-          await conn.query(
-            `INSERT INTO sale_order_adjustment_container_returns (adjustment_item_id, source_container_id, original_container_id, qty)
-             VALUES (?,?,?,?)`,
-            [itemId, c.containerId, c.originalContainerId ?? c.containerId, c.qty],
-          )
-        }
       }
-      await conn.query('UPDATE warehouse_tasks SET adjustment_requested_at=NOW() WHERE id=?', [orderRow.task_id])
-      try {
-        await recordWtEvent(conn, {
-          taskId: Number(orderRow.task_id), taskNo: orderRow.task_no,
-          eventType: WT_EVENT.ADJUSTMENT_REQUESTED,
-          operatorId: operator?.userId ?? null, operatorName: operator?.realName ?? null,
-          detail: { adjustmentId, adjustmentNo, saleOrderId: id, productCount: descriptors.length },
-        })
-      } catch (eventErr) {
-        require('../warehouse-tasks/warehouse-tasks.helpers').logSideEffectFailure(
-          '仓库任务事件写入失败：改单发起事件', eventErr, { taskId: orderRow.task_id, adjustmentId },
+      for (const c of d.containerReturns) {
+        await conn.query(
+          `INSERT INTO sale_order_adjustment_container_returns (adjustment_item_id, source_container_id, original_container_id, qty)
+           VALUES (?,?,?,?)`,
+          [itemId, c.containerId, c.originalContainerId ?? c.containerId, c.qty],
         )
       }
     }
+    await conn.query('UPDATE warehouse_tasks SET adjustment_requested_at=NOW() WHERE id=?', [orderRow.task_id])
+    try {
+      await recordWtEvent(conn, {
+        taskId: Number(orderRow.task_id), taskNo: orderRow.task_no,
+        eventType: WT_EVENT.ADJUSTMENT_REQUESTED,
+        operatorId: operator?.userId ?? null, operatorName: operator?.realName ?? null,
+        detail: { adjustmentId, adjustmentNo, saleOrderId: id, productCount: descriptors.length },
+      })
+    } catch (eventErr) {
+      require('../warehouse-tasks/warehouse-tasks.helpers').logSideEffectFailure(
+        '仓库任务事件写入失败：改单发起事件', eventErr, { taskId: orderRow.task_id, adjustmentId },
+      )
+    }
+  }
 
-    const saleEventId = await appendSaleEvent(
-      conn, id, 'adjusted', '修改明细',
-      needsPending
-        ? `已提交改单 ${adjustmentNo}，等待仓库确认后生效`
-        : '已修改明细，变更已直接生效',
-      operator,
-      { adjustmentId, adjustmentNo, productCount: descriptors.length, pending: needsPending },
-    )
+  const saleEventId = await appendSaleEvent(
+    conn, id, 'adjusted', '修改明细',
+    needsPending
+      ? `已提交改单 ${adjustmentNo}，等待仓库确认后生效`
+      : '已修改明细，变更已直接生效',
+    operator,
+    { adjustmentId, adjustmentNo, productCount: descriptors.length, pending: needsPending },
+  )
 
-    await recordSaleChange(conn, { orderRow, before, operator, changeReason, requestState, requestFingerprint, commercial, saleEventId, phase: 'execution_adjustment', adjustmentId, adjustmentNo, pending: needsPending })
-    const result = { adjustmentId, adjustmentNo, pending: needsPending }
-    await completeOperationRequest(conn, requestState, {
-      data: result,
-      message: needsPending ? '改单已提交，等待仓库确认' : '修改成功',
-      resourceType: 'sale_order',
-      resourceId: id,
-    })
+  await recordSaleChange(conn, { orderRow, before, operator, changeReason, requestState, requestFingerprint, commercial, saleEventId, phase: 'execution_adjustment', adjustmentId, adjustmentNo, pending: needsPending })
+  const result = { adjustmentId, adjustmentNo, pending: needsPending }
+  await completeOperationRequest(conn, requestState, {
+    data: result,
+    message: needsPending ? '改单已提交，等待仓库确认' : '修改成功',
+    resourceType: 'sale_order',
+    resourceId: id,
+  })
+  if (ownsTransaction) {
     await commitFulfillment(conn, 'sale', id, previousDimensions)
     return result
+  }
+  return { ...result, _previousDimensions: previousDimensions }
+}
+
+async function requestAdjustment(id, input, helpers) {
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    return await executeAdjustmentWithConn(conn, id, { ...input, approvedByPdaRequest: false }, helpers, { ownsTransaction: true })
   } catch (e) {
     await conn.rollback()
     throw e
@@ -896,5 +924,6 @@ module.exports = {
   assertCreditForAdjustedOrder,
   syncExpectedBindingsAfterRebuild,
   adjustReservedWithinTransaction,
+  executeAdjustmentWithConn,
   requestAdjustment,
 }

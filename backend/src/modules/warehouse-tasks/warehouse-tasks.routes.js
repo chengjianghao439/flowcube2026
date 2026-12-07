@@ -46,6 +46,19 @@ router.post('/adjustments/package-voids/:voidId/confirm', requirePermission(PERM
 // POST /api/warehouse-tasks/adjustments/container-returns/:returnId/confirm — PDA 扫码确认归还库位
 router.post('/adjustments/container-returns/:returnId/confirm', requirePermission(PERMISSIONS.WAREHOUSE_TASK_ADJUST), pdaOnly, pdaSessionRequired(), validateBody(z.object({ targetLocationId: z.number().int().positive().optional().nullable() })), ctrl.confirmAdjustmentContainerReturn)
 
+// GET /api/warehouse-tasks/adjustment-requests/pending — PDA 待审批的销售改单申请列表（必须在 /:id 之前注册）
+router.get('/adjustment-requests/pending', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_ADJUST_VIEW), ctrl.pendingAdjustmentRequests)
+
+// POST /api/warehouse-tasks/adjustment-requests/:requestId/approve — PDA 同意改单申请并直接生效
+router.post('/adjustment-requests/:requestId/approve', requirePermission(PERMISSIONS.WAREHOUSE_TASK_ADJUST), pdaOnly, pdaSessionRequired(), validateBody(z.object({
+  remark: z.string().max(255).optional().nullable(),
+})), ctrl.approveAdjustmentRequest)
+
+// POST /api/warehouse-tasks/adjustment-requests/:requestId/reject — PDA 拒绝改单申请并恢复原任务作业
+router.post('/adjustment-requests/:requestId/reject', requirePermission(PERMISSIONS.WAREHOUSE_TASK_ADJUST), pdaOnly, pdaSessionRequired(), validateBody(z.object({
+  remark: z.string().trim().min(1, '请填写拒绝原因').max(255),
+})), ctrl.rejectAdjustmentRequest)
+
 // GET /api/warehouse-tasks/shortages/pending — 待处理的拣货现场报缺列表（必须在 /:id 之前注册）
 router.get('/shortages/pending', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ctrl.pendingShortages)
 

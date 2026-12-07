@@ -1,5 +1,9 @@
 # 库存 / 事务 / 幂等不变量
 
+### 2026-12-08 执行期改单申请与 PDA 审批锁序及原子性
+
+- `sale.adjustment-requests.js` `submitAdjustmentRequest` 严格按 `sale_orders X → warehouse_tasks X → sale_order_adjustment_requests X → sale_customers X（增额预检）` 锁序写入申请单并置 `warehouse_tasks.adjustment_requested_at = NOW()`；`approveAdjustmentRequest` 在同一事务内按 `sale_orders X → warehouse_tasks X → sale_order_adjustment_requests X` 加锁后临时清挂起并调用 `executeAdjustmentWithConn(..., { approvedByPdaRequest: true })` 复用既有改单引擎与锁序，任一步失败（含库存/授信/状态变化）整笔回滚，保持申请待审批与任务挂起；若需物理拆箱/归还则在同事务内重新置回 `adjustment_requested_at`。
+
 ### 2026-12-07 批次 3：单任务改单与报缺短发的锁序及批量写约定
 
 - `sale.adjust-command.js` `adjustSingleTaskWithinTransaction` 保持 `sale_orders X → warehouse_tasks X → warehouse_task_items X → sale_order_items X → sale_customers X（增额时）→ stock_dimension（升序）` 锁序，销售明细回写使用单条批量 `CASE id` UPDATE，不引入循环内单行写。

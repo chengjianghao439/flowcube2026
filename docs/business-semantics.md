@@ -1,5 +1,10 @@
 # 核心业务语义
 
+## 2026-12-08 执行期修改订单商品须先申请并经 PDA 仓库同意（`codex/fulfillment-batch1-credit-waybill`）
+
+- **执行期防绕过审批闭环**：迁移 `322_sale_order_adjustment_requests.sql` 新增 `sale_order_adjustment_requests` 表；草稿（`1`）与未发库房的占库期（`2/6`）订单仍允许销售直接修改，已发送到库房（状态 `3` 或存在活跃仓库任务）的订单禁止直调 `PUT /api/sale/:id/adjust`（外部请求一律 `409 SALE_ADJUSTMENT_APPROVAL_REQUIRED`）。
+- **申请挂起 + PDA 同意/拒绝/撤回**：销售通过 `POST /api/sale/:id/adjustment-requests` 提交带改前/改后商品明细差异快照的改单申请，立即给目标 `warehouse_tasks` 置 `adjustment_requested_at = NOW()` 暂停仓库作业并点亮 PDA「改单确认」待办角标；PDA 在 `/pda/adjustments` 查看明细差异并点击「同意修改」（`POST /api/warehouse-tasks/adjustment-requests/:requestId/approve`，同事务执行改单生效，若减量命中已拣/已打包实物无缝转入拆箱/扫码归还库位）或「拒绝」（`POST /api/warehouse-tasks/adjustment-requests/:requestId/reject`，填原因并立刻清挂起恢复作业）；销售亦可在审批前主动撤回（`POST /api/sale/:id/adjustment-requests/:requestId/cancel`）。回归接入 `npm run test:sale-order-contract`、`npm run smoke:sale-adjustment` 与 `frontend/src/pages/pda/adjustment.test.tsx`。
+
 ## 2026-12-07 批次 4：出库与拣货执行策略化重构（`codex/fulfillment-batch1-credit-waybill`）
 
 - **策略适配器收敛**：新增 `backend/src/modules/warehouse-tasks/strategies/ship-strategies.js` 与 `pick-strategies.js`，分别将 `warehouse-tasks.ship.js` 的 4 类出库模式（`ordinary_sale_out` / `kit_sale_out` / `purchase_return` / `sale_return_out`）和 `scan-logs.service.js` 的 4 类拣货模式（`extract_plastic_box` / `forbid_whole_case_partial` / `lock_whole_container` / `sale_return_reverse`）从交织的多重条件分支收敛为统一策略分发与身份核验，外部契约、锁序、事件与错误码清晰一致。

@@ -82,21 +82,33 @@ async function pickContainer(ctx, token, { taskId, itemId, container, product, q
   return resp
 }
 
-// 提交改单：整表替换明细，沿用现有订单的客户/仓库信息 + 新的 items 数组
+// 提交改单：占库期(2/6)直调 PUT /sale/:id/adjust；执行期(3)必须走「提交改单申请 → PDA 仓库同意」两步正式链路
 async function requestAdjustment(ctx, token, saleId, newItems, extraHeaders = {}) {
   const detail = await ctx.http.get(`/api/sale/${saleId}`, { token })
   const order = detail.data.data
-  return ctx.http.put(`/api/sale/${saleId}/adjust`, {
+  const body = {
+    customerId: order.customerId,
+    customerName: order.customerName,
+    warehouseId: order.warehouseId,
+    warehouseName: order.warehouseName,
+    remark: order.remark || '',
+    items: newItems,
+  }
+  if (Number(order.status) !== 3 && !order.taskId) {
+    return ctx.http.put(`/api/sale/${saleId}/adjust`, { token, headers: extraHeaders, json: body })
+  }
+  const reqRes = await ctx.http.post(`/api/sale/${saleId}/adjustment-requests`, {
     token,
     headers: extraHeaders,
-    json: {
-      customerId: order.customerId,
-      customerName: order.customerName,
-      warehouseId: order.warehouseId,
-      warehouseName: order.warehouseName,
-      remark: order.remark || '',
-      items: newItems,
-    },
+    json: body,
+  })
+  if (!reqRes.ok) return reqRes
+  const reqId = Number(reqRes.data?.data?.id)
+  const approveKey = extraHeaders['X-Request-Key'] ? `approve-${extraHeaders['X-Request-Key']}` : randomRef('smoke-adr-approve')
+  return ctx.http.post(`/api/warehouse-tasks/adjustment-requests/${reqId}/approve`, {
+    token,
+    headers: ctx.pdaHeaders({ 'X-Request-Key': approveKey }),
+    json: {},
   })
 }
 
@@ -920,6 +932,79 @@ async function scenarioIntegrity(log, ctx, token) {
   }
 }
 
+// ── 场景 0：执行期改单必须经 PDA 仓库同意（防绕过 + 挂起 + 拒绝恢复 + 撤回恢复） ──
+async function scenarioAdjustmentPdaApprovalWorkflow(log, ctx, token) {
+  log.section('Scenario: 执行期改单申请 → PDA 审批同意/拒绝/撤回闭环')
+  await seedActiveContainer(ctx.pool, { product: ctx.product, warehouse: ctx.warehouse, qty: 10, locationId: ctx.location.id })
+  const saleCreate = await createSaleOrder(ctx.http, token, { customer: ctx.customer, warehouse: ctx.warehouse, product: ctx.product, quantity: 3 })
+  const saleId = Number(saleCreate.data?.data?.id)
+  const taskId = await shipToTask(ctx.http, token, ctx.pool, saleId)
+  const detail = await ctx.http.get(`/api/sale/${saleId}`, { token })
+  const order = detail.data.data
+  const body = {
+    customerId: order.customerId,
+    customerName: order.customerName,
+    warehouseId: order.warehouseId,
+    warehouseName: order.warehouseName,
+    remark: order.remark || '',
+    changeReason: '客户临时调增 2 件',
+    items: itemsFrom(ctx.product, 5),
+  }
+
+  // 1. 直接绕过申请调 PUT /sale/:id/adjust 必须返回 409 SALE_ADJUSTMENT_APPROVAL_REQUIRED
+  const bypass = await ctx.http.put(`/api/sale/${saleId}/adjust`, { token, json: body })
+  log.assert('执行期直调 PUT /sale/:id/adjust 被 409 SALE_ADJUSTMENT_APPROVAL_REQUIRED 拦死',
+    bypass.status === 409 && bypass.data?.code === 'SALE_ADJUSTMENT_APPROVAL_REQUIRED',
+    `status=${bypass.status} body=${JSON.stringify(bypass.data)}`)
+
+  // 2. 提交改单申请后立即挂起仓库任务，PDA 列表可见对比且 todo-counts.adjustments >= 1
+  const submitRes = await ctx.http.post(`/api/sale/${saleId}/adjustment-requests`, {
+    token,
+    headers: { 'X-Request-Key': randomRef('adr-submit-reject') },
+    json: body,
+  })
+  const reqId1 = Number(submitRes.data?.data?.id)
+  log.assert('销售提交改单申请成功并生成 diffSnapshot',
+    submitRes.status === 201 && reqId1 > 0 && submitRes.data?.data?.diffSnapshot?.items?.[0]?.delta === 2,
+    JSON.stringify(submitRes.data))
+  const [wtSuspended] = await dbQuery(ctx.pool, 'SELECT adjustment_requested_at FROM warehouse_tasks WHERE id=?', [taskId])
+  log.assert('提交申请后立即给仓库任务置 adjustment_requested_at 挂起', Boolean(wtSuspended?.adjustment_requested_at))
+  const pendingList = await ctx.http.get('/api/warehouse-tasks/adjustment-requests/pending', { token, headers: ctx.pdaHeaders() })
+  log.assert('PDA 待审批改单申请列表可见该申请',
+    pendingList.ok && pendingList.data?.data?.some(r => Number(r.id) === reqId1),
+    JSON.stringify(pendingList.data))
+
+  // 3. PDA 拒绝后立即清除挂起恢复原任务作业
+  const rejectRes = await ctx.http.post(`/api/warehouse-tasks/adjustment-requests/${reqId1}/reject`, {
+    token,
+    headers: ctx.pdaHeaders({ 'X-Request-Key': randomRef('adr-reject') }),
+    json: { remark: '已打包不便拆箱' },
+  })
+  log.assert('PDA 拒绝改单申请成功', rejectRes.ok && Number(rejectRes.data?.data?.status) === 3, JSON.stringify(rejectRes.data))
+  const [wtAfterReject] = await dbQuery(ctx.pool, 'SELECT adjustment_requested_at FROM warehouse_tasks WHERE id=?', [taskId])
+  log.assert('PDA 拒绝后立刻解除任务挂起，订单原数量保持 3 件不变', wtAfterReject?.adjustment_requested_at == null)
+
+  // 4. 再次提交申请后，销售主动撤回同样立刻解除挂起
+  const submitRes2 = await ctx.http.post(`/api/sale/${saleId}/adjustment-requests`, {
+    token,
+    headers: { 'X-Request-Key': randomRef('adr-submit-cancel') },
+    json: body,
+  })
+  const reqId2 = Number(submitRes2.data?.data?.id)
+  const cancelReqRes = await ctx.http.post(`/api/sale/${saleId}/adjustment-requests/${reqId2}/cancel`, {
+    token,
+    headers: { 'X-Request-Key': randomRef('adr-cancel') },
+    json: {},
+  })
+  const [wtAfterCancel] = await dbQuery(ctx.pool, 'SELECT adjustment_requested_at FROM warehouse_tasks WHERE id=?', [taskId])
+  log.assert('销售主动撤回改单申请后状态转 4 且解除任务挂起',
+    cancelReqRes.ok && Number(cancelReqRes.data?.data?.status) === 4 && wtAfterCancel?.adjustment_requested_at == null,
+    JSON.stringify({ cancelReqRes: cancelReqRes.data, wtAfterCancel }))
+
+  // 清理本场景订单（取消未拣订单释放预占）
+  await ctx.http.post(`/api/sale/${saleId}/cancel`, { token, json: { changeReason: 'smoke cleanup' } })
+}
+
 async function main() {
   const log = createLogger()
   const ctx = await prepareSmokeContext()
@@ -936,6 +1021,7 @@ async function main() {
     )
     sortingBinIds = await seedSortingBins(ctx.pool, ctx.warehouse.id)
 
+    await scenarioAdjustmentPdaApprovalWorkflow(log, ctx, token)
     await scenarioIncrease(log, ctx, token)
     await scenarioWaveFinishLockOrder(log, ctx, token)
     await scenarioDecreaseImmediate(log, ctx, token)

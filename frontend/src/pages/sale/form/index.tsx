@@ -66,6 +66,7 @@ import { EmptyState }     from '@/components/shared/EmptyState'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import DeliveryInfoDialog from '@/pages/sale/components/DeliveryInfoDialog'
 import SaleTaskShortageBanner from '@/pages/sale/components/SaleTaskShortageBanner'
+import { SaleAdjustmentRequestBanner } from '@/pages/sale/components/SaleAdjustmentRequestBanner'
 import ShipSelectDialog from '@/pages/sale/components/ShipSelectDialog'
 import StockShortageDialog, { type StockShortageItem } from '@/pages/sale/components/StockShortageDialog'
 import ReserveAllocationDialog from '@/pages/sale/components/ReserveAllocationDialog'
@@ -516,6 +517,11 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
         enabled={order.status === 3}
         canResolve={can(PERMISSIONS.SALE_ORDER_UPDATE)}
       />
+      <SaleAdjustmentRequestBanner
+        saleOrderId={order.id}
+        enabled={order.status === 3}
+        canCancel={can(PERMISSIONS.SALE_ORDER_UPDATE)}
+      />
       {handoff === 'invalid' && <p role="alert" className="text-sm text-destructive-ink">交接参数无效，请从原事项重新打开；当前只显示本单信息。</p>}
       <ActionBar
         title={order.orderNo}
@@ -569,7 +575,7 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
             )}
             {can(PERMISSIONS.SALE_ORDER_UPDATE) && canAdjust && (
               <Button variant={showReserve || showDispatch ? 'outline' : 'default'} disabled={isPending} onClick={() => setAdjustMode(true)}>
-                <Pencil className="h-4 w-4 mr-1" />修改订单
+                <Pencil className="h-4 w-4 mr-1" />{order.status === 3 ? '申请改单' : '修改订单'}
               </Button>
             )}
             {can(PERMISSIONS.SALE_ORDER_UPDATE) && order.status === 1 && (
