@@ -8,17 +8,22 @@ name: Security Scan
       - main
   schedule:
     - cron: 0 22 * * 0
+concurrency:
+  group: security-scan-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
-  security-events: write
-  pull-requests: write
-  actions: read
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
 jobs:
   gitleaks:
     name: Gitleaks — 敏感信息扫描
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -50,7 +55,7 @@ jobs:
       - name: Upload Gitleaks SARIF
         if: always()
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3
         with:
           sarif_file: ${{ steps.license.outputs.enabled == 'true' && 'gitleaks-report.sarif' || format('{0}/gitleaks-output/gitleaks-report.sarif', runner.temp) }}
           category: gitleaks
@@ -70,6 +75,7 @@ jobs:
   npm-audit:
     name: npm audit — 依赖漏洞扫描
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       matrix:
         target:
@@ -101,6 +107,7 @@ jobs:
   sensitive-files:
     name: 敏感文件检查
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -124,6 +131,7 @@ jobs:
   pr-gate:
     name: Security Scan PR Gate
     if: ${{ always() && github.event_name == 'pull_request' }}
+    timeout-minutes: 10
     needs:
       - gitleaks
       - npm-audit

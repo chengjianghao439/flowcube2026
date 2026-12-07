@@ -8,6 +8,52 @@ const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const logger = require('../../utils/logger')
 
+const getWarehouseScope = () => require('../../utils/warehouseScope')
+const getOperationRequest = () => require('../../utils/operationRequest')
+
+async function assertValidCompanyAndLock(conn, cid) {
+  const [[comp]] = await conn.query('SELECT id FROM acct_companies WHERE id = ? FOR UPDATE', [cid])
+  if (!comp) throw new AppError('所选账套不存在', 400, 'COMPANY_NOT_FOUND')
+}
+
+async function assertOrderInScope(conn, sourceType, sourceId, scopeWarehouseIds) {
+  if (!Array.isArray(scopeWarehouseIds) || !sourceId) return
+  if (!scopeWarehouseIds.length) throw new AppError('无权访问其他仓库的发票单据', 403, 'WAREHOUSE_SCOPE_DENIED')
+  const allowed = new Set(scopeWarehouseIds.map(Number))
+  if (sourceType === 'purchase_order') {
+    const [[po]] = await conn.query('SELECT warehouse_id FROM purchase_orders WHERE id = ? AND deleted_at IS NULL', [Number(sourceId)])
+    if (po && po.warehouse_id != null) getWarehouseScope().assertInScope(scopeWarehouseIds, po.warehouse_id, '采购单发票')
+  } else if (sourceType === 'sale_order') {
+    const [[so]] = await conn.query('SELECT warehouse_id FROM sale_orders WHERE id = ? AND deleted_at IS NULL', [Number(sourceId)])
+    if (!so) return
+    const [items] = await conn.query('SELECT DISTINCT warehouse_id FROM sale_order_items WHERE order_id = ? AND warehouse_id IS NOT NULL', [Number(sourceId)])
+    const whIds = []
+    if (so.warehouse_id != null) whIds.push(Number(so.warehouse_id))
+    for (const it of items) whIds.push(Number(it.warehouse_id))
+    if (whIds.length > 0 && !whIds.some(w => allowed.has(w))) {
+      throw new AppError('无权访问其他仓库的销售单发票', 403, 'WAREHOUSE_SCOPE_DENIED')
+    }
+  }
+}
+
+async function assertInvoiceRecordInScope(conn, invoiceRow, allocRows, scopeWarehouseIds) {
+  if (!Array.isArray(scopeWarehouseIds)) return
+  if (!scopeWarehouseIds.length) throw new AppError('无权访问其他仓库的发票', 403, 'WAREHOUSE_SCOPE_DENIED')
+  if (Array.isArray(allocRows) && allocRows.length > 0) {
+    for (const a of allocRows) {
+      if ((a.source_type === 'sale_order' || a.source_type === 'purchase_order') && a.source_id) {
+        await assertOrderInScope(conn, a.source_type, a.source_id, scopeWarehouseIds)
+      }
+    }
+    return
+  }
+  const st = invoiceRow.source_type ?? invoiceRow.sourceType
+  const sid = invoiceRow.source_id ?? invoiceRow.sourceId
+  if ((st === 'sale_order' || st === 'purchase_order') && sid) {
+    await assertOrderInScope(conn, st, sid, scopeWarehouseIds)
+  }
+}
+
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100
 const round4 = (n) => Math.round((Number(n) || 0) * 10000) / 10000
 const optionalText = (value) => String(value ?? '').trim() || null
@@ -64,17 +110,48 @@ function fmt(row) {
   }
 }
 
-async function listInvoices({ invoiceType, status, keyword, page = 1, pageSize = 20 } = {}, companyId = 1) {
+async function listInvoices({ invoiceType, status, keyword, page = 1, pageSize = 20, scopeWarehouseIds = null } = {}, companyId = 1) {
   // 账套过滤（2026-09-18 审计 P1）：写入端与税额汇总(loadTaxMaps)都严格按 company_id 过滤，
   // 查询/编辑/红冲/删除此前却完全不过滤 —— 属单边过滤：A 账套能看到并改写 B 账套的发票。
+  const p = Math.max(1, Number(page) || 1)
+  const ps = Math.min(200, Math.max(1, Number(pageSize) || 20))
+  if (Array.isArray(scopeWarehouseIds) && scopeWarehouseIds.length === 0) {
+    return { list: [], pagination: { page: p, pageSize: ps, total: 0 } }
+  }
   const where = ['deleted_at IS NULL', 'company_id = ?']
   const params = [Number(companyId) || 1]
   if (invoiceType) { where.push('invoice_type = ?'); params.push(Number(invoiceType)) }
   if (status)      { where.push('status = ?'); params.push(Number(status)) }
   if (keyword)     { where.push('(invoice_no LIKE ? OR party_name LIKE ? OR source_no LIKE ?)'); const k = `%${keyword}%`; params.push(k, k, k) }
+  if (Array.isArray(scopeWarehouseIds) && scopeWarehouseIds.length > 0) {
+    where.push(`(
+      (source_type IS NULL OR source_type NOT IN ('purchase_order', 'sale_order') OR source_id IS NULL)
+      OR (source_type = 'purchase_order' AND EXISTS (
+        SELECT 1 FROM purchase_orders po WHERE po.id = fin_invoices.source_id AND (po.warehouse_id IS NULL OR po.warehouse_id IN (?))
+      ))
+      OR (source_type = 'sale_order' AND EXISTS (
+        SELECT 1 FROM sale_orders so WHERE so.id = fin_invoices.source_id AND (
+          so.warehouse_id IN (?) OR EXISTS (SELECT 1 FROM sale_order_items soi WHERE soi.order_id = so.id AND soi.warehouse_id IN (?))
+        )
+      ))
+    )`)
+    params.push(scopeWarehouseIds, scopeWarehouseIds, scopeWarehouseIds)
+    where.push(`NOT EXISTS (
+      SELECT 1 FROM fin_invoice_allocations fia
+      WHERE fia.invoice_id = fin_invoices.id AND fia.source_id IS NOT NULL AND (
+        (fia.source_type = 'purchase_order' AND EXISTS (
+          SELECT 1 FROM purchase_orders po WHERE po.id = fia.source_id AND po.warehouse_id IS NOT NULL AND po.warehouse_id NOT IN (?)
+        ))
+        OR (fia.source_type = 'sale_order' AND EXISTS (
+          SELECT 1 FROM sale_orders so WHERE so.id = fia.source_id
+            AND (so.warehouse_id IS NOT NULL AND so.warehouse_id NOT IN (?))
+            AND NOT EXISTS (SELECT 1 FROM sale_order_items soi WHERE soi.order_id = so.id AND soi.warehouse_id IN (?))
+        ))
+      )
+    )`)
+    params.push(scopeWarehouseIds, scopeWarehouseIds, scopeWarehouseIds)
+  }
   const whereSql = where.join(' AND ')
-  const p = Math.max(1, Number(page) || 1)
-  const ps = Math.min(200, Math.max(1, Number(pageSize) || 20))
   const [[{ total }]] = await pool.query(`SELECT COUNT(*) total FROM fin_invoices WHERE ${whereSql}`, params)
   const [rows] = await pool.query(
     `SELECT * FROM fin_invoices WHERE ${whereSql} ORDER BY invoice_date DESC, id DESC LIMIT ? OFFSET ?`,
@@ -82,7 +159,7 @@ async function listInvoices({ invoiceType, status, keyword, page = 1, pageSize =
   return { list: rows.map(fmt), pagination: { page: p, pageSize: ps, total: Number(total) } }
 }
 
-async function getInvoice(id, companyId = 1) {
+async function getInvoice(id, companyId = 1, { scopeWarehouseIds = null } = {}) {
   // 账套不符统一按 404：不要把「存在但属于别的账套」泄露成 403/400
   const [[row]] = await pool.query(
     'SELECT * FROM fin_invoices WHERE id = ? AND company_id = ? AND deleted_at IS NULL',
@@ -93,6 +170,7 @@ async function getInvoice(id, companyId = 1) {
     'SELECT id, source_type, source_id, source_no, allocated_amount FROM fin_invoice_allocations WHERE invoice_id = ? ORDER BY id ASC',
     [Number(id)],
   )
+  await assertInvoiceRecordInScope(pool, row, allocs, scopeWarehouseIds)
   return {
     ...fmt(row),
     allocations: allocs.map(a => ({
@@ -126,9 +204,9 @@ async function getInvoice(id, companyId = 1) {
  * @returns {Promise<{base: number, issued: number, sourceId: number, quotaChecked: boolean}|null>}
  *   `null` = 按该单号查不到业务单；与「查到但无基准」（`base=0, quotaChecked=false`）不同。
  */
-async function assertInvoiceQuota(d, excludeId = null, conn = pool) {
-  // 非订单类进项专票（费用报销/物流运费/固定资产）不查采销订单表配额
-  if (Number(d.invoiceType) === 1 && ['expense', 'freight', 'fixed_asset'].includes(d.sourceType)) {
+async function assertInvoiceQuota(d, excludeId = null, conn = pool, { scopeWarehouseIds = null } = {}) {
+  // 非订单类进项专票（费用报销/物流运费）不查采销订单表配额
+  if (Number(d.invoiceType) === 1 && ['expense', 'freight'].includes(d.sourceType)) {
     return null
   }
   const sourceNo = String(d.sourceNo ?? '').trim()
@@ -180,6 +258,10 @@ async function assertInvoiceQuota(d, excludeId = null, conn = pool) {
     order = byId
   }
   if (!order) return null
+
+  if (Array.isArray(scopeWarehouseIds)) {
+    await assertOrderInScope(conn, SOURCE_TYPE_OF[type], order.id, scopeWarehouseIds)
+  }
 
   const cancelledStatus = type === 2 ? 5 : 4
   if (Number(order.status) === cancelledStatus) {
@@ -256,10 +338,10 @@ async function assertInvoiceQuota(d, excludeId = null, conn = pool) {
   return { base, issued, sourceId: order.id, sourceNo: order.order_no, quotaChecked: true }
 }
 
-/** 发票类型 → 关联业务的 `source_type`（迁移 182 + 迁移 319 费用/运费/固资进项扩展） */
+/** 发票类型 → 关联业务的 `source_type`（迁移 182 + 迁移 319 费用/运费进项扩展） */
 const SOURCE_TYPE_OF = { 1: 'purchase_order', 2: 'sale_order' }
 const ALLOWED_SOURCE_TYPES = {
-  1: ['purchase_order', 'expense', 'freight', 'fixed_asset'],
+  1: ['purchase_order', 'expense', 'freight'],
   2: ['sale_order'],
 }
 
@@ -279,7 +361,7 @@ function resolveSource(invoiceType, { quota, fallbackSourceNo = null, explicitTy
   const expectedType = SOURCE_TYPE_OF[Number(invoiceType)]
   if (!expectedType) throw new AppError('发票类型非法（1进项 2销项）', 400)
   assertExplicitTypeMatches(invoiceType, explicitType)
-  if (Number(invoiceType) === 1 && ['expense', 'freight', 'fixed_asset'].includes(explicitType)) {
+  if (Number(invoiceType) === 1 && ['expense', 'freight'].includes(explicitType)) {
     return { sourceType: explicitType, sourceId: explicitId ? Number(explicitId) : null, sourceNo: fallbackSourceNo }
   }
   const reversedId = quota && Number.isFinite(Number(quota.sourceId)) ? Number(quota.sourceId) : null
@@ -321,15 +403,23 @@ function validatePayload(d) {
   return { type, noTax, tax, withTax, no, party }
 }
 
-async function resolveAndCheckAllocations(conn, { invoiceType, partyName, amountWithTax, allocations, excludeId = null }) {
+async function resolveAndCheckAllocations(conn, { invoiceType, partyName, amountWithTax, allocations, excludeId = null, scopeWarehouseIds = null }) {
   if (!Array.isArray(allocations) || !allocations.length) return []
   const sum = round2(allocations.reduce((s, a) => s + Number(a.allocatedAmount || 0), 0))
   if (Math.abs(sum - round2(amountWithTax)) > 0.01) {
     throw new AppError(`多单分摊合计 ${sum.toFixed(2)} 与发票价税合计 ${round2(amountWithTax).toFixed(2)} 不一致`, 400, 'INVOICE_ALLOCATION_SUM_MISMATCH')
   }
-  const resolved = []
-  for (const a of allocations) {
-    const st = a.sourceType || SOURCE_TYPE_OF[invoiceType]
+  // 按确定性顺序 (sourceType, sourceId, sourceNo) 排序加锁，防止多单分摊并发交叉顺序触发 AB-BA 死锁
+  const ordered = allocations
+    .map((a, idx) => ({ a, idx, st: a.sourceType || SOURCE_TYPE_OF[invoiceType] }))
+    .sort((x, y) => (
+      String(x.st || '').localeCompare(String(y.st || ''))
+      || (Number(x.a.sourceId || 0) - Number(y.a.sourceId || 0))
+      || String(x.a.sourceNo || '').localeCompare(String(y.a.sourceNo || ''))
+      || (x.idx - y.idx)
+    ))
+  const resolved = new Array(allocations.length)
+  for (const { a, idx, st } of ordered) {
     assertExplicitTypeMatches(invoiceType, st)
     const allocAmt = round2(a.allocatedAmount)
     if (allocAmt === 0) throw new AppError('单据分摊金额不能为 0', 400)
@@ -338,26 +428,27 @@ async function resolveAndCheckAllocations(conn, { invoiceType, partyName, amount
         { invoiceType, partyName, amountWithTax: allocAmt, sourceType: st, sourceId: a.sourceId, sourceNo: a.sourceNo },
         excludeId,
         conn,
+        { scopeWarehouseIds },
       )
-      resolved.push({
+      resolved[idx] = {
         sourceType: st,
         sourceId: q?.sourceId ?? (a.sourceId ? Number(a.sourceId) : null),
         sourceNo: q?.sourceNo || (a.sourceNo ? String(a.sourceNo).trim() : null),
         allocatedAmount: allocAmt,
-      })
+      }
     } else {
-      resolved.push({
+      resolved[idx] = {
         sourceType: st,
         sourceId: a.sourceId ? Number(a.sourceId) : null,
         sourceNo: a.sourceNo ? String(a.sourceNo).trim() : null,
         allocatedAmount: allocAmt,
-      })
+      }
     }
   }
   return resolved
 }
 
-async function createInvoice(d, operator, companyId = 1) {
+async function createInvoice(d, operator, companyId = 1, { scopeWarehouseIds = null, requestKey = null } = {}) {
   const v = validatePayload(d)
   const cid = Number(companyId) || 1
   const code = optionalText(d.invoiceCode)
@@ -365,6 +456,27 @@ async function createInvoice(d, operator, companyId = 1) {
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
+    const opReq = getOperationRequest()
+    const op = await opReq.beginCreationOperationRequest(conn, {
+      requestKey,
+      action: 'invoice.create',
+      userId: operator?.userId ?? null,
+      payload: {
+        cid,
+        invoiceType: v.type,
+        invoiceCode: code,
+        invoiceNo: v.no,
+        partyName: v.party,
+        amountWithTax: v.withTax,
+        invoiceDate: fmtDate(d.invoiceDate),
+      },
+    })
+    if (op.replay) {
+      await conn.commit()
+      return op.responseData
+    }
+    // 先校验并锁主账套行：既阻止伪造 X-Company-Id 写入孤儿发票，又串行化无代码进项重复校验
+    await assertValidCompanyAndLock(conn, cid)
     // 并发防超开票（2026-08-21 审计 E.4 修复）：锁单据行 FOR UPDATE 让并发
     // 开票串行化——否则两个请求同时读到 issued=100 各自放行，累计突破上限。
     // assertInvoiceQuota 内先锁目标单据行再读累计，与 INSERT 同一事务。
@@ -375,7 +487,7 @@ async function createInvoice(d, operator, companyId = 1) {
       await assertNoCodeLessInputDuplicate(conn, cid, code, v.no, v.party, taxNo, d.invoiceDate)
     }
     const resolvedAllocs = await resolveAndCheckAllocations(conn, {
-      invoiceType: v.type, partyName: v.party, amountWithTax: v.withTax, allocations: d.allocations, excludeId: null,
+      invoiceType: v.type, partyName: v.party, amountWithTax: v.withTax, allocations: d.allocations, excludeId: null, scopeWarehouseIds,
     })
     let source
     if (resolvedAllocs.length) {
@@ -383,7 +495,7 @@ async function createInvoice(d, operator, companyId = 1) {
         ? { sourceType: resolvedAllocs[0].sourceType, sourceId: resolvedAllocs[0].sourceId, sourceNo: resolvedAllocs[0].sourceNo }
         : { sourceType: resolvedAllocs[0].sourceType, sourceId: null, sourceNo: resolvedAllocs.map(a => a.sourceNo).filter(Boolean).join(',').slice(0, 40) || null }
     } else {
-      const quota = await assertInvoiceQuota({ ...d, invoiceType: v.type, amountWithTax: v.withTax }, null, conn)
+      const quota = await assertInvoiceQuota({ ...d, invoiceType: v.type, amountWithTax: v.withTax }, null, conn, { scopeWarehouseIds })
       source = resolveSource(v.type, {
         quota,
         fallbackSourceNo: d.sourceNo || null,
@@ -407,9 +519,15 @@ async function createInvoice(d, operator, companyId = 1) {
         [resolvedAllocs.map(a => [r.insertId, a.sourceType, a.sourceId, a.sourceNo, a.allocatedAmount])],
       )
     }
+    const result = { id: r.insertId }
+    await opReq.completeOperationRequest(conn, op, {
+      data: result,
+      resourceType: 'fin_invoice',
+      resourceId: r.insertId,
+    })
     await conn.commit()
     logger.info(`录入${v.type === 1 ? '进项' : '销项'}发票 ${v.no} 价税${v.withTax} 账套${cid}`, { id: r.insertId, operatorId: operator?.userId }, 'accounting')
-    return { id: r.insertId }
+    return result
   } catch (e) {
     await conn.rollback()
     if (e.code === 'ER_DUP_ENTRY') throw new AppError(`发票 ${d.invoiceCode || ''} ${v.no} 已存在`, 400, 'INVOICE_DUP')
@@ -435,10 +553,10 @@ async function assertNoCodeLessInputDuplicate(conn, cid, code, no, party, taxNo,
   if (duplicate) throw new AppError('同一供应商、开票日期和票号的无代码进项发票已存在，请核对原票', 400, 'INVOICE_DUP')
 }
 
-async function updateInvoice(id, d, operator, companyId = 1) {
+async function updateInvoice(id, d, operator, companyId = 1, { scopeWarehouseIds = null } = {}) {
   const cid = Number(companyId) || 1
   // 事务外读只用于「未提供字段」的合并与载荷校验；**状态与版本一律以锁内读到的为准**（见下）。
-  const cur = await getInvoice(id, cid)
+  const cur = await getInvoice(id, cid, { scopeWarehouseIds })
   const v = validatePayload({ ...cur, ...d })
   const code = optionalText(d.invoiceCode === undefined ? cur.invoiceCode : d.invoiceCode)
   const taxNo = optionalText(d.partyTaxNo === undefined ? cur.partyTaxNo : d.partyTaxNo)
@@ -446,6 +564,8 @@ async function updateInvoice(id, d, operator, companyId = 1) {
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
+    // 遵循全局锁序：acct_companies -> fin_invoices -> sale_orders/purchase_orders
+    await assertValidCompanyAndLock(conn, cid)
     // **锁内**读当前行，拿权威的 `status` 与 `revision`，用于判定。
     // 说明（避免夸大）：事务外的 `cur` **仍然**参与「未提供字段」的合并与载荷校验，它**不**承担
     // 并发安全——**真正的安全前提是「客户端回传的 revision 与锁内 revision 相等」**，
@@ -489,7 +609,7 @@ async function updateInvoice(id, d, operator, companyId = 1) {
     const hasAllocations = Array.isArray(d.allocations)
     const resolvedAllocs = hasAllocations
       ? await resolveAndCheckAllocations(conn, {
-        invoiceType: cur.invoiceType, partyName: v.party, amountWithTax: v.withTax, allocations: d.allocations, excludeId: Number(id),
+        invoiceType: cur.invoiceType, partyName: v.party, amountWithTax: v.withTax, allocations: d.allocations, excludeId: Number(id), scopeWarehouseIds,
       })
       : null
     let source
@@ -508,6 +628,7 @@ async function updateInvoice(id, d, operator, companyId = 1) {
         },
         id,
         conn,
+        { scopeWarehouseIds },
       )
       source = resolveSource(cur.invoiceType, {
         quota,
@@ -548,16 +669,33 @@ async function updateInvoice(id, d, operator, companyId = 1) {
   }
 }
 
-async function changeStatus(id, action, operator, companyId = 1) {
+async function changeStatus(id, action, operator, companyId = 1, { scopeWarehouseIds = null, requestKey = null } = {}) {
   const cid = Number(companyId) || 1
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
+    const opReq = getOperationRequest()
+    const op = await opReq.beginResourceOperationRequest(conn, {
+      requestKey,
+      action: 'invoice.status',
+      resourceId: Number(id),
+      userId: operator?.userId ?? null,
+    })
+    if (op.replay) {
+      await conn.commit()
+      return op.responseData
+    }
+    await assertValidCompanyAndLock(conn, cid)
     const [[row]] = await conn.query(
       'SELECT * FROM fin_invoices WHERE id = ? AND company_id = ? AND deleted_at IS NULL FOR UPDATE',
       [Number(id), cid],
     )
     if (!row) throw new AppError('发票不存在', 404)
+    const [allocs] = await conn.query(
+      'SELECT source_type, source_id FROM fin_invoice_allocations WHERE invoice_id = ?',
+      [Number(id)],
+    )
+    await assertInvoiceRecordInScope(conn, row, allocs, scopeWarehouseIds)
     const cur = fmt(row)
     const rule = TRANSITIONS[cur.invoiceType]?.[action]
     if (!Array.isArray(rule)) throw new AppError('该发票不支持此操作', 400, 'INVOICE_ACTION_INVALID')
@@ -573,9 +711,15 @@ async function changeStatus(id, action, operator, companyId = 1) {
       [to, Number(id), cur.status, cid],
     )
     if (r.affectedRows !== 1) throw new AppError('状态已变化，请刷新重试', 409)
+    const result = { status: to }
+    await opReq.completeOperationRequest(conn, op, {
+      data: result,
+      resourceType: 'fin_invoice',
+      resourceId: Number(id),
+    })
     await conn.commit()
     logger.info(`发票 ${cur.invoiceNo || id} ${action} ${cur.status}→${to}`, { operatorId: operator?.userId }, 'accounting')
-    return { status: to }
+    return result
   } catch (e) {
     await conn.rollback()
     throw e
@@ -584,9 +728,9 @@ async function changeStatus(id, action, operator, companyId = 1) {
   }
 }
 
-async function removeInvoice(id, operator, companyId = 1) {
+async function removeInvoice(id, operator, companyId = 1, { scopeWarehouseIds = null } = {}) {
   const cid = Number(companyId) || 1
-  const cur = await getInvoice(id, cid)
+  const cur = await getInvoice(id, cid, { scopeWarehouseIds })
   // 状态校验（2026-08-21 审计修复）：已抵扣/已红冲的发票禁止删除——
   // 它们已影响凭证/税额，软删会让历史账目追溯断裂
   if (cur.status !== 1) {
@@ -656,15 +800,20 @@ async function getOrderInvoiceTracking({
   const orderConds = ['o.deleted_at IS NULL', isSale ? 'o.status <> 5' : 'o.status <> 4']
   const orderParams = []
   if (Array.isArray(scopeWarehouseIds) && scopeWarehouseIds.length > 0) {
-    orderConds.push('o.warehouse_id IN (?)')
-    orderParams.push(scopeWarehouseIds)
+    if (isSale) {
+      orderConds.push('(o.warehouse_id IN (?) OR EXISTS (SELECT 1 FROM sale_order_items soi WHERE soi.order_id = o.id AND soi.warehouse_id IN (?)))')
+      orderParams.push(scopeWarehouseIds, scopeWarehouseIds)
+    } else {
+      orderConds.push('o.warehouse_id IN (?)')
+      orderParams.push(scopeWarehouseIds)
+    }
   }
   if (startDate) {
-    orderConds.push('DATE(o.created_at) >= ?')
-    orderParams.push(String(startDate).slice(0, 10))
+    orderConds.push('o.created_at >= ?')
+    orderParams.push(`${String(startDate).slice(0, 10)} 00:00:00`)
   }
   if (endDate) {
-    orderConds.push('DATE(o.created_at) <= ?')
+    orderConds.push('o.created_at < DATE_ADD(?, INTERVAL 1 DAY)')
     orderParams.push(String(endDate).slice(0, 10))
   }
   const kw = String(keyword || '').trim()
@@ -866,9 +1015,8 @@ async function setOrderInvoiceExempt({ direction, orderId, exempt, scopeWarehous
   const label = dir === 'purchase' ? '采购单' : '销售单'
   const [[row]] = await pool.query(`SELECT id, order_no, warehouse_id FROM ${table} WHERE id = ? AND deleted_at IS NULL`, [oid])
   if (!row) throw new AppError(`${label}不存在`, 404)
-  if (row.warehouse_id != null) {
-    const { assertInScope } = require('../../utils/warehouseScope')
-    assertInScope(scopeWarehouseIds, row.warehouse_id)
+  if (Array.isArray(scopeWarehouseIds)) {
+    await assertOrderInScope(pool, dir === 'purchase' ? 'purchase_order' : 'sale_order', oid, scopeWarehouseIds)
   }
   await pool.query(`UPDATE ${table} SET invoice_exempt = ? WHERE id = ?`, [exempt ? 1 : 0, oid])
   logger.info(`${label} ${row.order_no} 开票豁免=${exempt ? 1 : 0}`, { operatorId: operator?.userId }, 'accounting')

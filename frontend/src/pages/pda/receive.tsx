@@ -292,6 +292,7 @@ function ReceiveRunner({ task, readError, onRetry }: { task: InboundTask; readEr
     onConfirmed: async (data, ctx) => {
       await qc.invalidateQueries({ queryKey: ['pda-inbound-task', task.id] })
       await qc.invalidateQueries({ queryKey: ['pda-inbound-tasks'] })
+      await qc.invalidateQueries({ queryKey: ['pda-putaway-tasks'] })
       if (ctx.recovered) {
         resetBoxes(1)
         setDuplicateArmed(null)

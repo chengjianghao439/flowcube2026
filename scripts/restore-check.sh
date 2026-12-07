@@ -14,7 +14,10 @@
 #   bash scripts/restore-check.sh <file.sql.gz> # 校验指定备份
 #
 # 环境变量：
-#   RESTORE_IMAGE   临时 MySQL 镜像（默认 mysql:8.0；复盘时指定已验证的 digest 或镜像 ID）
+#   RESTORE_IMAGE   临时 MySQL 镜像（默认自动复用本机 SOURCE_MYSQL_CONTAINER 的镜像 ID，
+#                   无源容器时依次回退本地固定 digest / 本地 mysql:8.0 / 固定 digest；
+#                   复盘时可显式指定已验证的 digest 或镜像 ID）
+#   SOURCE_MYSQL_CONTAINER 源 MySQL 容器名（默认 flowcube-mysql，用于读取同源本地镜像 ID）
 #   RESTORE_VOLUME  临时演练卷（默认 flowcube_restore_check_tmp；拒绝非演练归属）
 #   RESTORE_DB      校验用库名（默认 flowcube_restore_check，用完即删）
 #   RESTORE_TIMEOUT_SECONDS 整个演练时限（默认 900 秒，超时清理容器）
@@ -47,7 +50,9 @@ export FLOWCUBE_TIMEOUT_GROUP=1
 
 PROJECT_DIR="${PROJECT_DIR:-/opt/flowcube}"
 BACKUP_DIR="${BACKUP_DIR:-/opt/flowcube/backups}"
-RESTORE_IMAGE="${RESTORE_IMAGE:-mysql:8.0@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b}"
+PINNED_RESTORE_IMAGE='mysql:8.0@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b'
+SOURCE_MYSQL_CONTAINER="${SOURCE_MYSQL_CONTAINER:-flowcube-mysql}"
+RESTORE_IMAGE="${RESTORE_IMAGE:-}"
 RESTORE_DB="${RESTORE_DB:-flowcube_restore_check}"
 # 具名演练卷用于回收上次 SIGKILL / 机器重启等留下的本脚本残留。
 # 已存在而无归属标签的卷需要人工核对，避免回收源卷或另建的切换候选卷。
@@ -56,6 +61,7 @@ RESTORE_MEMORY="${RESTORE_MEMORY:-768m}"
 RESTORE_CPUS="${RESTORE_CPUS:-1}"
 RESTORE_PIDS="${RESTORE_PIDS:-256}"
 MIN_TABLES="${MIN_TABLES:-}"
+[[ "$SOURCE_MYSQL_CONTAINER" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]+$ ]] || { echo 'SOURCE_MYSQL_CONTAINER 格式不合法' >&2; exit 1; }
 [[ "$RESTORE_VOLUME" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]+$ ]] || { echo 'RESTORE_VOLUME 格式不合法' >&2; exit 1; }
 [[ "$RESTORE_DB" =~ ^[A-Za-z0-9_]+$ ]] || { echo 'RESTORE_DB 只能包含字母、数字和下划线' >&2; exit 1; }
 [[ "$RESTORE_MEMORY" =~ ^[1-9][0-9]*[mMgG]$ ]] || { echo 'RESTORE_MEMORY 必须带 m/g 容量单位' >&2; exit 1; }
@@ -162,6 +168,7 @@ cleanup() {
       cleanup_error=1
     fi
   fi
+  if [ -n "${RUN_LOG:-}" ]; then rm -f "$RUN_LOG" || cleanup_error=1; fi
   if [ -n "${IMPORT_LOG:-}" ]; then rm -f "$IMPORT_LOG" || cleanup_error=1; fi
   if [ "$cleanup_error" = 1 ] && [ "$rc" = 0 ]; then fail "恢复演练资源清理失败"; fi
   if [ "$rc" != 0 ]; then exit "$rc"; fi
@@ -187,14 +194,56 @@ docker volume create --label io.flowcube.purpose=restore-check \
 [ "$(volume_owner)" = "$OWNED_TAG" ] || fail "无法核对新卷归属，保留 $RESTORE_VOLUME"
 OWNED_VOLUME=1
 
-echo "[$(ts)] [INFO] 启动临时 MySQL 容器 $CONTAINER ..."
-CONTAINER_ID=$(docker run -d --name "$CONTAINER" \
+# 解析演练镜像：默认优先复用本机正在运行的源 MySQL 容器镜像 ID，避免生产环境
+# 离线/无法直连 Docker Hub 时因为拉取未预置的新 digest 而失败（2026-12-07 事故），
+# 同时保证演练所用的 MySQL 版本与生产完全一致。
+resolve_restore_image() {
+  if [ -n "$RESTORE_IMAGE" ]; then
+    return 0
+  fi
+  local live_image=''
+  live_image="$(DOCKER_COMMAND_TIMEOUT=5 docker inspect --format '{{.Image}}' "$SOURCE_MYSQL_CONTAINER" 2>/dev/null || true)"
+  if [[ "$live_image" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+    RESTORE_IMAGE="$live_image"
+    echo "[$(ts)] [INFO] 复用本机 ${SOURCE_MYSQL_CONTAINER} 镜像进行离线演练：${RESTORE_IMAGE}"
+    return 0
+  fi
+  if DOCKER_COMMAND_TIMEOUT=5 docker image inspect "$PINNED_RESTORE_IMAGE" >/dev/null 2>&1; then
+    RESTORE_IMAGE="$PINNED_RESTORE_IMAGE"
+    return 0
+  fi
+  if DOCKER_COMMAND_TIMEOUT=5 docker image inspect 'mysql:8.0' >/dev/null 2>&1; then
+    RESTORE_IMAGE='mysql:8.0'
+    return 0
+  fi
+  RESTORE_IMAGE="$PINNED_RESTORE_IMAGE"
+}
+
+resolve_restore_image
+echo "[$(ts)] [INFO] 启动临时 MySQL 容器 $CONTAINER（镜像 ${RESTORE_IMAGE}）..."
+RUN_LOG="$(mktemp)"
+trap - ERR
+set +e
+CONTAINER_ID="$(docker run -d --name "$CONTAINER" \
   --network none --memory "$RESTORE_MEMORY" --memory-swap "$RESTORE_MEMORY" \
   --cpus "$RESTORE_CPUS" --pids-limit "$RESTORE_PIDS" \
   -v "$RESTORE_VOLUME:/var/lib/mysql" \
   -e MYSQL_ROOT_PASSWORD=restore_check_pw \
   -e MYSQL_DATABASE="$RESTORE_DB" \
-  "$RESTORE_IMAGE" --innodb-buffer-pool-size=128M) || fail "无法启动临时 MySQL 容器 $CONTAINER"
+  "$RESTORE_IMAGE" --innodb-buffer-pool-size=128M 2>"$RUN_LOG")"
+RUN_RC=$?
+set -e
+trap 'fail "恢复演练在第 ${LINENO} 行失败（退出码 $?）"' ERR
+if [ "$RUN_RC" -ne 0 ]; then
+  RUN_DETAIL="$(grep -v '^[[:space:]]*$' "$RUN_LOG" 2>/dev/null | tail -n 1 || true)"
+  [ -n "$RUN_DETAIL" ] && echo "[$(ts)] [ERROR] 启动临时 MySQL 失败详情：$RUN_DETAIL" >&2
+  IMAGE_ALERT="$(printf '%s' "$RESTORE_IMAGE" | tr '\n\r\t' '   ' | sed 's/["\\]//g' | cut -c1-120)"
+  RUN_ALERT="$(printf '%s' "$RUN_DETAIL" | tr '\n\r\t' '   ' | sed 's/["\\]//g' | cut -c1-200)"
+  if [ -n "$RUN_ALERT" ]; then
+    fail "无法启动临时 MySQL 容器 $CONTAINER（镜像 ${IMAGE_ALERT}）：${RUN_ALERT}"
+  fi
+  fail "无法启动临时 MySQL 容器 $CONTAINER（镜像 ${IMAGE_ALERT}）"
+fi
 [[ "$CONTAINER_ID" =~ ^[a-f0-9]{64}$ ]] || fail "临时 MySQL 容器身份无效"
 IMAGE_ID=$(docker inspect --format '{{.Image}}' "$CONTAINER_ID") || fail "无法核对临时 MySQL 镜像"
 [[ "$IMAGE_ID" =~ ^sha256:[a-f0-9]{64}$ ]] || fail "临时 MySQL 镜像身份无效"

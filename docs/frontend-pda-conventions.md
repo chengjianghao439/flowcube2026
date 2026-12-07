@@ -1619,3 +1619,8 @@ Android 在打开安装界面前核对下载包哈希（清单提供时）、包
 ### 2026-12-06 React Query 缓存键集中工厂（Batch 3）
 
 - 新增 `frontend/src/lib/queryKeys.ts`，集中定义核心业务域的 `queryKeys` 工厂与实时库存常量 `INVENTORY_STALE_TIME = 0`；率先在 `useInventory.ts`（容器明细实时、总览列表保持 keepAlive 切回不重发契约）、`useSale.ts`（销售列表/详情及实时占库分仓预览）与 `usePaymentActions.tsx` 落地。
+
+### 2026-12-07 二轮全系统审查前端/PDA/小满加固
+
+- **前端幂等键与发薪/审批/打印防重**：`api/hr.ts`、`api/credit-overrides.ts`、`api/accounting.ts` 补齐 `X-Request-Key` 透传；`hr/payroll/index.tsx` 工资发放改用 `useIdempotentSubmit`、明细保存与 `role-workbench.tsx` 认领卡点改为按业务槽位稳定复用请求键；`pdaRuntime.ts` 为 `window.printLabel` 增加在途并发锁，`pda/move.tsx` 补齐同步 `inFlightRef` 防连击锁。
+- **跨页缓存失效与小满桌宠上下文隔离**：`XiaomanDesktopPet.tsx` 的 `sendMessage` 补齐 `contextEpochRef` 守卫防切账号/账套串写，与 `useAssistantSession.ts` 在提案确认成功后同步失效核心 ERP 查询键；收付款/核销/退款/报销/发薪补齐 `finance-account-transactions`、`payment-statements`、`party-ledger`、`dash-finance` 失效；PDA 收货/拣货/复核/打包补齐下游队列键失效，`useInvalidate.ts` 修正死键 `warehouse-task-adjustments` 为 `pda-adjustments-pending` / `pda-adjustment-detail`；`xiaomanPermissions.ts` 将已退役会计项替换为现役发票查看能力。

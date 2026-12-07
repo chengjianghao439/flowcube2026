@@ -8,7 +8,7 @@
  *    仅调整库位，不改变库存数量；权限由 INVENTORY_CONTAINER_MOVE 与后端仓库范围守卫。
  */
 import { ArrowRight, MapPin } from 'lucide-react'
-import { useCallback, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import PdaHeader from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
@@ -94,13 +94,15 @@ export default function PdaMovePage() {
     }
   }, [busy, err, ok])
 
+  const inFlightRef = useRef(false)
   const handleScanLocation = useCallback(async (raw: string): Promise<PdaScanOutcome> => {
     const trimmed = raw.trim()
-    if (!trimmed || busy || !selected) return 'ignored'
+    if (!trimmed || busy || inFlightRef.current || !selected) return 'ignored'
     if (networkStatus !== 'online') {
       warn('网络中断，请恢复网络后再提交移库')
       return 'rejected'
     }
+    inFlightRef.current = true
     setBusy(true)
     try {
       const loc = await getLocationByCodeApi(trimmed).catch((error: unknown) => {
@@ -130,6 +132,7 @@ export default function PdaMovePage() {
       err(formatPdaActionError(e, '移库失败，请检查库位后重试'))
       return 'rejected'
     } finally {
+      inFlightRef.current = false
       setBusy(false)
     }
   }, [busy, err, networkStatus, ok, selected, warn])

@@ -121,7 +121,7 @@ function startScheduler() {
   const { runFulfillmentRefresh } = require('./modules/fulfillment/fulfillment.refresh')
   startWorker('order-fulfillment-refresh', runFulfillmentRefresh, 1000)
 
-  startCleanupSweeper({ intervalMs: 60 * 1000, ttlDays: 7 })
+  startCleanupSweeper({ intervalMs: num('OP_REQ_CLEAN_INTERVAL_MS', 15 * 60 * 1000), ttlDays: 7 })
 
   // 默认小批轮转，错开初次运行；保留时间与历史规则一致。
   const { clearOld: clearOpLogs } = require('./modules/oplogs/oplogs.service')
@@ -171,18 +171,28 @@ function startScheduler() {
   // 已撤销从撤销时刻、未撤销从过期时刻保留 30 天；未到期的有效会话不清理。
   // 每轮最多 1000 条，不引用会话表不存在的 updated_at，也不以创建/心跳时间代替失效时间。
   startWorker('pda-session-cleanup', async () => {
+    // 拆为两条索引友好 DELETE（分别命中 revoked_at / expires_at 索引），避免 OR + COALESCE 全表扫描
     await pool.query(
-      'DELETE FROM pda_device_sessions WHERE (expires_at < NOW() OR revoked_at IS NOT NULL) AND COALESCE(revoked_at, expires_at) < DATE_SUB(NOW(), INTERVAL 30 DAY) LIMIT 1000',
+      'DELETE FROM pda_device_sessions WHERE revoked_at IS NOT NULL AND revoked_at < DATE_SUB(NOW(), INTERVAL 30 DAY) LIMIT 500',
+    )
+    await pool.query(
+      'DELETE FROM pda_device_sessions WHERE revoked_at IS NULL AND expires_at < DATE_SUB(NOW(), INTERVAL 30 DAY) LIMIT 500',
     )
   }, num('PDA_SESSION_CLEAN_INTERVAL_MS', 24 * 60 * 60 * 1000), { initialDelayMs: 180_000, immediate: true })
 
   // refresh token 会话清理（迁移 221，一次性轮换配套）：作废/过期的 jti 记录不再需要，
   // 只保留「已作废且 7 天前」或「已过期且 7 天前」的，避免表随登录次数无界增长。
-  // 保留 7 天兜底期：以实际失效时间 COALESCE(revoked_at, expires_at) 起算，避免刚登出/刚过期的长生命周期令牌被立即清理。
+  // 拆为两条独立查询以充分利用 expires_at 索引，避免 OR + COALESCE 退化为全表扫描。
   startWorker('refresh-session-cleanup', async () => {
-    for (let batch = 0; batch < 4; batch++) {
+    for (let batch = 0; batch < 2; batch++) {
       const [res] = await pool.query(
-        'DELETE FROM refresh_token_sessions WHERE (revoked_at IS NOT NULL OR expires_at < NOW()) AND COALESCE(revoked_at, expires_at) < DATE_SUB(NOW(), INTERVAL 7 DAY) LIMIT 500',
+        'DELETE FROM refresh_token_sessions WHERE revoked_at IS NULL AND expires_at < DATE_SUB(NOW(), INTERVAL 7 DAY) LIMIT 500',
+      )
+      if ((res?.affectedRows ?? 0) < 500) break
+    }
+    for (let batch = 0; batch < 2; batch++) {
+      const [res] = await pool.query(
+        'DELETE FROM refresh_token_sessions WHERE revoked_at IS NOT NULL AND revoked_at < DATE_SUB(NOW(), INTERVAL 7 DAY) LIMIT 500',
       )
       if ((res?.affectedRows ?? 0) < 500) break
     }

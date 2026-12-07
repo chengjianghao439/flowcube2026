@@ -55,6 +55,14 @@ export function usePaymentActions(type: 1 | 2) {
   const invalidateAll = () => {
     qc.invalidateQueries({ queryKey: queryKeys.payments.all })
     qc.invalidateQueries({ queryKey: queryKeys.payments.receipts })
+    qc.invalidateQueries({ queryKey: ['reconciliation'] })
+    qc.invalidateQueries({ queryKey: ['payment-statements'] })
+    qc.invalidateQueries({ queryKey: ['payment-statement-detail'] })
+    qc.invalidateQueries({ queryKey: ['party-ledger'] })
+    qc.invalidateQueries({ queryKey: ['finance-dashboard'] })
+    qc.invalidateQueries({ queryKey: ['dash-finance'] })
+    qc.invalidateQueries({ queryKey: ['finance-accounts'] })
+    qc.invalidateQueries({ queryKey: ['finance-account-transactions'] })
   }
   const convertMut = useMutation({
     mutationFn: () => convertExcessToAdvanceApi(selected!.id, { remark: convertRemark.trim() || undefined }, convertSubmit.keyRef.current),

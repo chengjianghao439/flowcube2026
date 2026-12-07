@@ -91,7 +91,7 @@ test('lockOrder 严格拦截跨层级反向加锁，lockInOrder 按领域层级�
   assert.deepEqual(order, [...LOCK_HIERARCHIES.finance_settlement])
 })
 
-test('withIdempotentTransaction 在同键重放时直接返回原回执且不重复执行业务函数', async () => {
+test('withIdempotentTransaction 与真实 operationRequest 签名一致，同键重放直接返回原回执', async () => {
   let executed = 0
   let completed = null
   const mockOp = {
@@ -99,7 +99,17 @@ test('withIdempotentTransaction 在同键重放时直接返回原回执且不重
       if (requestKey === 'dup-key') return { replay: true, responseData: { id: 99, replayed: true } }
       return { enabled: true, id: 7, replay: false }
     },
-    async completeOperationRequest(_conn, id, data) { completed = { id, data } },
+    async beginResourceOperationRequest(_conn, { requestKey, resourceId }) {
+      return { enabled: true, id: 8, replay: false, resourceId, requestKey }
+    },
+    async completeOperationRequest(_conn, requestState, opts = {}) {
+      // 严格校验与真实 backend/src/utils/operationRequest.js:100 签名一致：
+      // 第二参必须是 requestState 对象（含 enabled 与 id），第三参必须是 { data, message, resourceType, resourceId }
+      assert.equal(typeof requestState, 'object')
+      assert.equal(requestState.enabled, true)
+      assert.ok(requestState.id > 0)
+      completed = { id: requestState.id, opts }
+    },
   }
   const first = makeMockPool()
   const res1 = await withIdempotentTransaction({ action: 'demo.op', requestKey: 'fresh-key', pool: first.pool, operationRequest: mockOp }, async () => {
@@ -108,7 +118,10 @@ test('withIdempotentTransaction 在同键重放时直接返回原回执且不重
   })
   assert.deepEqual(res1, { id: 99 })
   assert.equal(executed, 1)
-  assert.deepEqual(completed, { id: 7, data: { id: 99 } })
+  assert.deepEqual(completed, {
+    id: 7,
+    opts: { data: { id: 99 }, message: null, resourceType: null, resourceId: null },
+  })
 
   const second = makeMockPool()
   const res2 = await withIdempotentTransaction({ action: 'demo.op', requestKey: 'dup-key', pool: second.pool, operationRequest: mockOp }, async () => {
@@ -117,4 +130,19 @@ test('withIdempotentTransaction 在同键重放时直接返回原回执且不重
   })
   assert.deepEqual(res2, { id: 99, replayed: true })
   assert.equal(executed, 1, '重放必须直接返回原回执，不得重复执行写逻辑')
+
+  // 资源级幂等路径也应正确传递 resourceId 与 requestState
+  const third = makeMockPool()
+  await withIdempotentTransaction({
+    action: 'demo.res',
+    resourceId: 42,
+    requestKey: 'res-key',
+    pool: third.pool,
+    operationRequest: mockOp,
+    getCompletionMeta: () => ({ resourceType: 'invoice', message: '完成' }),
+  }, async () => ({ ok: true }))
+  assert.deepEqual(completed, {
+    id: 8,
+    opts: { data: { ok: true }, message: '完成', resourceType: 'invoice', resourceId: 42 },
+  })
 })

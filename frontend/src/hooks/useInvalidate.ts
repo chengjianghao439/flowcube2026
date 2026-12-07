@@ -111,7 +111,8 @@ const INVALIDATION_MAP = {
     ['inventory-stock'],
     ['inventory-overview'],
     ['inventory-containers'],
-    ['warehouse-task-adjustments'],
+    ['pda-adjustments-pending'],
+    ['pda-adjustment-detail'],
   ],
 
   // ── 采购 ──────────────────────────────────────────────────────────────────

@@ -25,6 +25,10 @@
 # ============================================================
 name: Tests
 
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 on:
   push:
     branches: [main]
@@ -1044,8 +1048,9 @@ jobs:
           MYSQL_DATABASE: flowcube_payable_test
         ports: ["3306:3306"]
         options: >-
+          --tmpfs /var/lib/mysql:rw,noexec,nosuid,size=1024m
           --health-cmd="mysqladmin ping -h 127.0.0.1 --silent"
-          --health-interval=10s --health-timeout=5s --health-retries=15
+          --health-interval=5s --health-timeout=5s --health-retries=20
     env:
       NODE_ENV: test
       DB_HOST: 127.0.0.1
@@ -1080,6 +1085,7 @@ jobs:
   pr-gate:
     name: Tests PR Gate
     if: ${{ always() && github.event_name == 'pull_request' }}
+    timeout-minutes: 10
     needs:
       - compose-227-preflight
       - pda-audit-log-api-owned

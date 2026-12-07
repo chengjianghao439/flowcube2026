@@ -15,6 +15,11 @@ test('同一账套重复无代码进项发票在写入前被拒绝', async t => 
     commit: async () => { trace.push('commit') },
     release: () => {},
     async query(sql, args) {
+      if (sql.includes('FROM acct_companies')) {
+        trace.push('company lock')
+        assert.equal(args[0], 2)
+        return [[{ id: 2 }]]
+      }
       if (sql.includes('FROM fin_invoices')) {
         trace.push('duplicate lookup')
         assert.equal(args[0], 2)
@@ -29,7 +34,7 @@ test('同一账套重复无代码进项发票在写入前被拒绝', async t => 
     invoiceType: 1, invoiceNo: 'QA-001', invoiceCode: ' ', partyName: '合成供应商',
     amountNoTax: 10, taxRate: 0.1, taxAmount: 1, amountWithTax: 11, invoiceDate: '2026-11-12',
   }, null, 2), { code: 'INVOICE_DUP' })
-  assert.deepEqual(trace, ['duplicate lookup', 'rollback'])
+  assert.deepEqual(trace, ['company lock', 'duplicate lookup', 'rollback'])
 })
 
 test('没有同承运商寄付证据的账单不得创建应付', async t => {

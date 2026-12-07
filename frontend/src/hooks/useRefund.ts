@@ -21,8 +21,13 @@ export function invalidateFinance(qc: ReturnType<typeof useQueryClient>) {
   qc.invalidateQueries({ queryKey: [QK] })
   qc.invalidateQueries({ queryKey: ['payments'] })
   qc.invalidateQueries({ queryKey: ['reconciliation'] })
+  qc.invalidateQueries({ queryKey: ['payment-statements'] })
+  qc.invalidateQueries({ queryKey: ['payment-statement-detail'] })
+  qc.invalidateQueries({ queryKey: ['party-ledger'] })
   qc.invalidateQueries({ queryKey: ['finance-accounts'] })
+  qc.invalidateQueries({ queryKey: ['finance-account-transactions'] })
   qc.invalidateQueries({ queryKey: ['finance-dashboard'] })
+  qc.invalidateQueries({ queryKey: ['dash-finance'] })
 }
 
 export function useCreateRefund() {

@@ -49,25 +49,38 @@ async function withIdempotentTransaction(
     action,
     requestKey = null,
     userId = null,
+    resourceId = null,
     payload = undefined,
     creation = false,
     pool = null,
     conn = null,
     operationRequest = null,
+    getCompletionMeta = null,
   } = {},
   fn,
 ) {
   const opReq = operationRequest || getOperationRequest()
   return withTransaction(async (txConn) => {
-    const op = creation
-      ? await opReq.beginCreationOperationRequest(txConn, { requestKey, action, userId, payload })
-      : await opReq.beginOperationRequest(txConn, { requestKey, action, userId })
+    let op
+    if (creation) {
+      op = await opReq.beginCreationOperationRequest(txConn, { requestKey, action, userId, payload })
+    } else if (resourceId != null && typeof opReq.beginResourceOperationRequest === 'function') {
+      op = await opReq.beginResourceOperationRequest(txConn, { requestKey, action, resourceId, userId })
+    } else {
+      op = await opReq.beginOperationRequest(txConn, { requestKey, action, userId })
+    }
     if (op.replay) {
       return op.responseData
     }
     const result = await fn(txConn, op)
     if (op.enabled && op.id) {
-      await opReq.completeOperationRequest(txConn, op.id, result)
+      const meta = typeof getCompletionMeta === 'function' ? (getCompletionMeta(result, op) || {}) : {}
+      await opReq.completeOperationRequest(txConn, op, {
+        data: result,
+        message: meta.message ?? null,
+        resourceType: meta.resourceType ?? null,
+        resourceId: meta.resourceId ?? (resourceId != null ? Number(resourceId) : null),
+      })
     }
     return result
   }, { pool, conn })

@@ -6,7 +6,6 @@ import { approveProposal, createR2Proposal } from '../src/policy.js';
 import { createMemorySessionStore } from '../src/store.js';
 import { registry } from '../src/tools.js';
 import {
-  BACKFILL_ACTION_PERMS,
   EXTENDED_RESOURCE_PERMS,
   MASTER_RESOURCE_PERMS,
   evaluateToolActionAuthorization,
@@ -194,7 +193,7 @@ test('Wave1: sale.create_draft / purchase.create_draft / order.habit_check 均�
 });
 
 test('Wave1: action-permissions 与 core-read 路由/权限/历史脱敏严格对齐后端', async () => {
-  assert.equal(BACKFILL_ACTION_PERMS.execute, 'finance.period.backfill.approve');
+  assert.equal(evaluateToolActionAuthorization(makeActor(), 'finance.backfill_action', { action: 'execute' }).allowed, false);
   assert.equal(MASTER_RESOURCE_PERMS.categories, 'category.view');
   assert.equal(MASTER_RESOURCE_PERMS.carriers, 'carrier.view');
   assert.equal(EXTENDED_RESOURCE_PERMS.price_changes, 'product.view');

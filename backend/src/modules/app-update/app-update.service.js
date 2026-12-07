@@ -66,14 +66,9 @@ function absolutizeUpdateAssetUrl(req, url, filename) {
   // Electron net.fetch 沿用系统证书校验；下载源必须提供匹配域名的可信证书，不能降级 HTTP。
   const envBase = env.APP_PUBLIC_URL
   if (envBase) return `${envBase}${pathPart}`
-  const host = req.get('x-forwarded-host') || req.get('host') || '127.0.0.1:3000'
-  let proto = 'http'
-  const xfProto = req.get('x-forwarded-proto')
-  if (xfProto) {
-    proto = xfProto.split(',')[0].trim()
-  } else if (req.protocol) {
-    proto = String(req.protocol).replace(/:?$/, '')
-  }
+  // 信任 Express 的 trust proxy 配置（req.protocol 与 req.get('host')），不再直接拼接未校验的 x-forwarded-* 头。
+  const host = req.get('host') || '127.0.0.1:3000'
+  const proto = String(req.protocol || 'http').replace(/:?$/, '')
   return `${proto}://${host}${pathPart}`
 }
 

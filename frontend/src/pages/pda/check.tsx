@@ -183,6 +183,7 @@ export default function PdaCheckPage() {
     onConfirmed: async (payload) => {
       await qc.invalidateQueries({ queryKey: ['pda-check-task', taskId] })
       await qc.invalidateQueries({ queryKey: ['pda-check-tasks'] })
+      await qc.invalidateQueries({ queryKey: ['pda-pack-tasks'] })
       if (payload.allChecked) {
         if (currentTaskId.current !== taskId) return
         setConfirmedTaskId(taskId)

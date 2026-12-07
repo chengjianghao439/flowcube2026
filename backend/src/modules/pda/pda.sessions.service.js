@@ -38,6 +38,15 @@ function normalizeScopes(value) {
   return []
 }
 
+const { assertBoundWarehouseInScope } = require('../../utils/warehouseScope')
+
+function timingSafeEqualHex(a, b) {
+  const bufA = Buffer.from(String(a || ''), 'utf8')
+  const bufB = Buffer.from(String(b || ''), 'utf8')
+  if (bufA.length !== bufB.length) return false
+  return crypto.timingSafeEqual(bufA, bufB)
+}
+
 async function compareDeviceSecret(secret, secretHash) {
   const rawSecret = String(secret || '')
   const stored = String(secretHash || '')
@@ -45,16 +54,32 @@ async function compareDeviceSecret(secret, secretHash) {
   try {
     if (await bcrypt.compare(rawSecret, stored)) return true
   } catch {
-    // 兼容非 bcrypt 历史导入，继续尝试 sha256 等值比较。
+    // 兼容非 bcrypt 历史导入，继续尝试 sha256 常量时间比较。
   }
-  return hashToken(rawSecret) === stored
+  return timingSafeEqualHex(hashToken(rawSecret), stored)
 }
 
-async function createSession({ deviceCode, deviceSecret, userId }) {
+async function createSession({ deviceCode, deviceSecret, userId, warehouseIds = null }) {
   const code = String(deviceCode || '').trim()
   const secret = String(deviceSecret || '')
   if (!code) throw new AppError('device_code 必填', 400, 'PDA_DEVICE_CODE_REQUIRED')
   if (!secret) throw new AppError('device_secret 必填', 400, 'PDA_DEVICE_SECRET_REQUIRED')
+
+  // 先在事务外做非锁定读取 + 耗时 bcrypt 校验 + 仓库范围核验，避免在行锁内做慢哈希放大锁竞争
+  const [[preDevice]] = await pool.query(
+    `SELECT d.id, d.device_code, d.warehouse_id, d.status, d.secret_hash
+       FROM pda_devices d
+      WHERE d.device_code = ?`,
+    [code],
+  )
+  if (!preDevice) throw new AppError('PDA 设备不存在或未登记', 404, 'PDA_DEVICE_NOT_FOUND')
+  if (String(preDevice.status) !== 'active') {
+    throw new AppError('PDA 设备未启用', 403, 'PDA_DEVICE_NOT_ACTIVE')
+  }
+  assertBoundWarehouseInScope(warehouseIds, preDevice.warehouse_id, 'PDA 设备')
+  if (!await compareDeviceSecret(secret, preDevice.secret_hash)) {
+    throw new AppError('PDA 设备密钥错误', 401, 'PDA_DEVICE_SECRET_INVALID')
+  }
 
   const conn = await pool.getConnection()
   try {
@@ -71,7 +96,9 @@ async function createSession({ deviceCode, deviceSecret, userId }) {
     if (String(device.status) !== 'active') {
       throw new AppError('PDA 设备未启用', 403, 'PDA_DEVICE_NOT_ACTIVE')
     }
-    if (!await compareDeviceSecret(secret, device.secret_hash)) {
+    assertBoundWarehouseInScope(warehouseIds, device.warehouse_id, 'PDA 设备')
+    // 若并发期间密钥被轮换，锁内复核避免用旧密钥创建新票据
+    if (device.secret_hash !== preDevice.secret_hash && !await compareDeviceSecret(secret, device.secret_hash)) {
       throw new AppError('PDA 设备密钥错误', 401, 'PDA_DEVICE_SECRET_INVALID')
     }
 

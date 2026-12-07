@@ -25,6 +25,12 @@ const ENTITY_VIEW_PERM = {
   product: 'product.view',
 }
 
+const ENTITY_MANAGE_PERM = {
+  customer: 'customer.update',
+  supplier: 'supplier.update',
+  product: 'product.update',
+}
+
 function getPool() {
   return require('../../config/db').pool
 }
@@ -33,6 +39,14 @@ function hasEntityPermission(actor, entityType) {
   if (actor?.isSuper) return true
   const req = ENTITY_VIEW_PERM[entityType]
   return Boolean(req && Array.isArray(actor?.permissions) && actor.permissions.includes(req))
+}
+
+function hasEntityWritePermission(actor, entityType) {
+  if (actor?.isSuper) return true
+  if (!Array.isArray(actor?.permissions)) return false
+  if (actor.permissions.includes('knowledge.manage')) return true
+  const req = ENTITY_MANAGE_PERM[entityType]
+  return Boolean(req && actor.permissions.includes(req))
 }
 
 async function resolveEntityMeta(entityType, entityId) {
@@ -123,7 +137,7 @@ async function listEntityNotes({ entityType, entityId, keyword, includeDisabled 
 
 async function createEntityNote({ entityType, entityId, category = 'general', content, structuredValue = null, source = 'manual' } = {}, actor) {
   if (!VALID_ENTITY_TYPES.has(entityType)) throw new AppError('对象类型仅支持 customer / supplier / product', 400, 'INVALID_ENTITY_TYPE')
-  if (!hasEntityPermission(actor, entityType)) throw new AppError('当前账号无权维护该类型的往来习惯', 403, 'FORBIDDEN')
+  if (!hasEntityWritePermission(actor, entityType)) throw new AppError('当前账号无权维护该类型的往来习惯', 403, 'FORBIDDEN')
 
   const cleanContent = redactSensitiveText(content, 500)
   if (!cleanContent || cleanContent.startsWith('[已过滤')) {
@@ -162,7 +176,7 @@ async function updateEntityNote(id, { content, category, isActive } = {}, actor)
   const pool = getPool()
   const [[existing]] = await pool.query('SELECT * FROM ai_entity_notes WHERE id = ? AND deleted_at IS NULL LIMIT 1', [id])
   if (!existing) throw new AppError('该往来习惯备注不存在', 404, 'NOT_FOUND')
-  if (!hasEntityPermission(actor, existing.entity_type)) throw new AppError('当前账号无权修改该往来习惯', 403, 'FORBIDDEN')
+  if (!hasEntityWritePermission(actor, existing.entity_type)) throw new AppError('当前账号无权修改该往来习惯', 403, 'FORBIDDEN')
 
   const nextContent = content !== undefined ? redactSensitiveText(content, 500) : existing.content
   if (!nextContent || nextContent.startsWith('[已过滤')) {
@@ -189,7 +203,7 @@ async function deleteEntityNote(id, actor) {
   const pool = getPool()
   const [[existing]] = await pool.query('SELECT id, entity_type, entity_id FROM ai_entity_notes WHERE id = ? AND deleted_at IS NULL LIMIT 1', [id])
   if (!existing) throw new AppError('该往来习惯备注不存在', 404, 'NOT_FOUND')
-  if (!hasEntityPermission(actor, existing.entity_type)) throw new AppError('当前账号无权删除该往来习惯', 403, 'FORBIDDEN')
+  if (!hasEntityWritePermission(actor, existing.entity_type)) throw new AppError('当前账号无权删除该往来习惯', 403, 'FORBIDDEN')
   await pool.query('UPDATE ai_entity_notes SET deleted_at = NOW(), updated_by = ?, updated_by_name = ? WHERE id = ?', [actor.id, actor.name || '', id])
   try { require('./order-check.service').invalidateOrderCheckCache(existing.entity_type, existing.entity_id) } catch { /* 忽略测试环境 */ }
   return { id: Number(id) }

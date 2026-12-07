@@ -1,4 +1,5 @@
 import { payloadClient as apiClient } from './client'
+import { withRequestKeyHeaders } from '@/lib/requestKey'
 import type {
   Invoice, CreateInvoiceParams, OrderInvoiceTrackingResponse,
 } from '@/types/accounting'
@@ -20,15 +21,23 @@ export const getInvoicesApi = async (params: InvoiceQuery = {}) => {
   return apiClient.get<{ list: Invoice[]; pagination: { page: number; pageSize: number; total: number } }>(`${IBASE}${qs ? `?${qs}` : ''}`)
 }
 
-export const createInvoiceApi = async (d: CreateInvoiceParams) =>
-  apiClient.post<{ id: number }>(`${IBASE}`, d)
+export const createInvoiceApi = async (d: CreateInvoiceParams, requestKey?: string) =>
+  apiClient.post<{ id: number }>(
+    `${IBASE}`,
+    d,
+    requestKey ? { headers: withRequestKeyHeaders(requestKey) } : undefined,
+  )
 
 export const updateInvoiceApi = async (id: number, d: Partial<CreateInvoiceParams>) => {
   await apiClient.put(`${IBASE}/${id}`, d)
 }
 
-export const changeInvoiceStatusApi = async (id: number, action: 'certify' | 'deduct' | 'redFlush') =>
-  apiClient.post<{ status: number }>(`${IBASE}/${id}/status`, { action })
+export const changeInvoiceStatusApi = async (id: number, action: 'certify' | 'deduct' | 'redFlush', requestKey?: string) =>
+  apiClient.post<{ status: number }>(
+    `${IBASE}/${id}/status`,
+    { action },
+    requestKey ? { headers: withRequestKeyHeaders(requestKey) } : undefined,
+  )
 
 export interface OrderInvoiceTrackingQuery {
   direction?: 'sale' | 'purchase'

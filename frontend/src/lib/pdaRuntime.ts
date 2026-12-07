@@ -230,6 +230,8 @@ async function waitPrintJobTerminal(jobId: number): Promise<{ ok: boolean; detai
   return { ok: false, detail: '等待打印结果超时，请检查打印客户端与网络' }
 }
 
+let pdaPrintInFlight = false
+
 /** 挂载 window.printLabel(zpl) → POST /print-jobs（ZPL 由后端队列 + 打印客户端执行） */
 export function installPdaGlobals(): void {
   window.printLabel = async (zpl: string) => {
@@ -242,12 +244,17 @@ export function installPdaGlobals(): void {
       toast.error('请先登录后再打印')
       return
     }
-    const pid = readStoredPdaPrinterId() ?? await syncPdaLabelPrinterBinding()
-    if (!pid) {
-      toast.error('未找到库存条码标签打印机绑定，请先在后台打印机管理中配置')
+    if (pdaPrintInFlight) {
+      toast.warning('上一条标签正在打印中，请稍候')
       return
     }
+    pdaPrintInFlight = true
     try {
+      const pid = readStoredPdaPrinterId() ?? await syncPdaLabelPrinterBinding()
+      if (!pid) {
+        toast.error('未找到库存条码标签打印机绑定，请先在后台打印机管理中配置')
+        return
+      }
       const res = await payloadClient.post<{ id: number }>(
         '/print-jobs',
         {
@@ -277,6 +284,8 @@ export function installPdaGlobals(): void {
         (e instanceof Error ? e.message : '打印任务发送失败')
       toast.error(msg)
       throw e
+    } finally {
+      pdaPrintInFlight = false
     }
   }
 }

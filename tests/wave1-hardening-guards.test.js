@@ -174,7 +174,7 @@ test('Wave1 P0-7: docker/nginx.conf /api/ 显式配置 >=20m client_max_body_siz
     assert.ok(mb >= 20, `location /api/ client_max_body_size 必须 >= 20m 以覆盖知识库/导入上传，实际 ${sizeMatch[0]}`)
   }
   assertApiBodySize(nginxConf)
-  assert.throws(() => assertApiBodySize(nginxConf.replace(/client_max_body_size[^;]+;/, '')))
+  assert.throws(() => assertApiBodySize(nginxConf.replace(/client_max_body_size[^;]+;/g, '')))
 })
 
 test('Wave1 P0-8/P0-9: 前端依赖版本对齐且 PDA 排除 plugin-legacy、未用 polyfill 与 4.4MB 桌面字体', () => {
@@ -834,7 +834,8 @@ test('Round2-PR2: 调度清理/物流游标/退货上架留痕/权限与通知�
 
   // 3) 调度与物流游标守卫
   const schedSrc = fs.readFileSync(path.join(ROOT, 'backend/src/scheduler.js'), 'utf8')
-  assert.match(schedSrc, /COALESCE\(revoked_at,\s*expires_at\)\s*<\s*DATE_SUB\(NOW\(\),\s*INTERVAL 7 DAY\)/)
+  assert.match(schedSrc, /revoked_at IS NULL AND expires_at < DATE_SUB\(NOW\(\), INTERVAL 7 DAY\)/)
+  assert.match(schedSrc, /revoked_at IS NOT NULL AND revoked_at < DATE_SUB\(NOW\(\), INTERVAL 7 DAY\)/)
   assert.match(schedSrc, /PDA_ANOMALY_LOG_TTL_DAYS/)
   assert.match(schedSrc, /lastDriftAlertKey/)
   const logWorkerSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/logistics/logistics.worker.js'), 'utf8')

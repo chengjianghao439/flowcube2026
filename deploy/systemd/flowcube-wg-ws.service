@@ -12,6 +12,9 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
+MemoryMax=256M
+TasksMax=64
+TimeoutStopSec=10
 
 [Install]
 WantedBy=multi-user.target

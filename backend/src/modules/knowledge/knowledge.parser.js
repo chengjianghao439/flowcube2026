@@ -49,7 +49,17 @@ function preflightKnowledgeZip(buffer) {
   }
 }
 
-async function runKnowledgeParseWorker(mode, buffer, { entries = null, timeoutMs = KB_PARSE_LIMITS.parseMs } = {}) {
+const KB_WORKER_MAX_CONCURRENT = 2
+let activeKbWorkers = 0
+
+async function runKnowledgeParseWorker(mode, buffer, { entries = null, timeoutMs = KB_PARSE_LIMITS.parseMs, signal = null } = {}) {
+  if (signal?.aborted) {
+    throw new AppError('请求已取消，解析终止', 499, 'KB_PARSE_ABORTED')
+  }
+  if (activeKbWorkers >= KB_WORKER_MAX_CONCURRENT) {
+    throw new AppError('当前正在解析其他知识文档，请稍后再试', 429, 'KB_PARSE_BUSY')
+  }
+  activeKbWorkers += 1
   return new Promise((resolve, reject) => {
     const worker = fork(path.join(__dirname, 'knowledgeParseWorker.js'), [], {
       execArgv: [`--max-old-space-size=${KB_PARSE_LIMITS.heapMb}`],
@@ -60,6 +70,11 @@ async function runKnowledgeParseWorker(mode, buffer, { entries = null, timeoutMs
     let result
     let error
     let settled = false
+    const onAbort = () => {
+      error ||= new AppError('请求已取消，解析终止', 499, 'KB_PARSE_ABORTED')
+      worker.kill('SIGKILL')
+    }
+    if (signal) signal.addEventListener('abort', onAbort, { once: true })
     const timer = setTimeout(() => {
       error = kbBudgetError()
       worker.kill('SIGKILL')
@@ -68,6 +83,8 @@ async function runKnowledgeParseWorker(mode, buffer, { entries = null, timeoutMs
       if (settled) return
       settled = true
       clearTimeout(timer)
+      if (signal) signal.removeEventListener('abort', onAbort)
+      activeKbWorkers = Math.max(0, activeKbWorkers - 1)
       if (error) reject(error)
       else if (!result || exitCode !== 0) reject(kbBudgetError())
       else if (!result.ok) reject(result.error === 'KB_FILE_BUDGET_EXCEEDED' ? kbBudgetError() : kbInvalidFileError())
@@ -134,9 +151,11 @@ function parseCsvText(rawText) {
   })
 }
 
-async function extractTextFromSpreadsheet(ext, buffer) {
+async function extractTextFromSpreadsheet(ext, buffer, { signal = null } = {}) {
   if (ext === 'csv') {
-    const rows = parseCsvText(buffer.toString('utf8'))
+    const rawCsv = buffer.toString('utf8')
+    if (rawCsv.length > KB_PARSE_LIMITS.maxExtractedChars) throw kbBudgetError()
+    const rows = parseCsvText(rawCsv)
     if (!rows.length) return { markdown: '', structuredChunks: [] }
     const headers = rows[0]
     const structuredChunks = []
@@ -169,11 +188,13 @@ async function extractTextFromSpreadsheet(ext, buffer) {
       }
     })
     flushBatch()
-    return { markdown: mdLines.join('\n'), structuredChunks }
+    const markdown = mdLines.join('\n')
+    if (markdown.length > KB_PARSE_LIMITS.maxExtractedChars) throw kbBudgetError()
+    return { markdown, structuredChunks }
   }
 
   const entries = preflightKnowledgeZip(buffer)
-  return runKnowledgeParseWorker('xlsx', buffer, { entries })
+  return runKnowledgeParseWorker('xlsx', buffer, { entries, signal })
 }
 
 /**
@@ -248,7 +269,7 @@ function chunkMarkdownText(markdown, fallbackHeading = '正文') {
 /**
  * 解析上传文件，输出规范 Markdown + 分块数组 + 解析状态。
  */
-async function parseUploadedFile(filename, buffer) {
+async function parseUploadedFile(filename, buffer, { signal = null } = {}) {
   const ext = detectExtension(filename)
   if (!ALLOWED_EXTS.has(ext)) {
     throw new AppError('仅支持上传 PDF、Word(.docx)、Excel(.xlsx)、CSV、Markdown(.md) 或纯文本(.txt) 文件', 400, 'KB_FILE_TYPE_INVALID')
@@ -258,6 +279,7 @@ async function parseUploadedFile(filename, buffer) {
 
   if (ext === 'md' || ext === 'txt') {
     const markdown = buffer.toString('utf8').replace(/^\uFEFF/, '').trim()
+    if (markdown.length > KB_PARSE_LIMITS.maxExtractedChars) throw kbBudgetError()
     if (!markdown) {
       return { ext, fileSha256: digest, markdown: '', chunks: [], parseStatus: 'failed', parseError: '文档正文为空' }
     }
@@ -265,7 +287,7 @@ async function parseUploadedFile(filename, buffer) {
   }
 
   if (ext === 'xlsx' || ext === 'csv') {
-    const { markdown, structuredChunks } = await extractTextFromSpreadsheet(ext, buffer)
+    const { markdown, structuredChunks } = await extractTextFromSpreadsheet(ext, buffer, { signal })
     if (!markdown.trim()) {
       return { ext, fileSha256: digest, markdown: '', chunks: [], parseStatus: 'failed', parseError: '表格中未检测到有效内容行' }
     }
@@ -277,7 +299,7 @@ async function parseUploadedFile(filename, buffer) {
 
   if (ext === 'docx') {
     const entries = preflightKnowledgeZip(buffer)
-    const { markdown } = await runKnowledgeParseWorker('docx', buffer, { entries })
+    const { markdown } = await runKnowledgeParseWorker('docx', buffer, { entries, signal })
     if (!markdown) {
       return { ext, fileSha256: digest, markdown: '', chunks: [], parseStatus: 'failed', parseError: 'Word 文档未提取到有效文字内容' }
     }
@@ -285,7 +307,7 @@ async function parseUploadedFile(filename, buffer) {
   }
 
   if (ext === 'pdf') {
-    const { markdown } = await runKnowledgeParseWorker('pdf', buffer)
+    const { markdown } = await runKnowledgeParseWorker('pdf', buffer, { signal })
     if (!markdown) {
       return {
         ext,
@@ -366,7 +388,7 @@ const DOC_TYPE_MAP = {
 /**
  * 解析「按大分类 / 小分类批量导入知识」Excel/CSV 文件。
  */
-async function parseCategoryImportWorkbook(filename, buffer, categories) {
+async function parseCategoryImportWorkbook(filename, buffer, categories, { signal = null } = {}) {
   const ext = detectExtension(filename)
   if (!['xlsx', 'csv'].includes(ext)) {
     throw new AppError('按分类批量导入仅支持 Excel (.xlsx) 或 CSV 文件', 400, 'KB_IMPORT_FILE_INVALID')
@@ -375,10 +397,12 @@ async function parseCategoryImportWorkbook(filename, buffer, categories) {
 
   let rawRows = []
   if (ext === 'csv') {
-    rawRows = parseCsvText(buffer.toString('utf8'))
+    const rawCsv = buffer.toString('utf8')
+    if (rawCsv.length > KB_PARSE_LIMITS.maxExtractedChars) throw kbBudgetError()
+    rawRows = parseCsvText(rawCsv)
   } else {
     const entries = preflightKnowledgeZip(buffer)
-    const parsed = await runKnowledgeParseWorker('category-import-xlsx', buffer, { entries })
+    const parsed = await runKnowledgeParseWorker('category-import-xlsx', buffer, { entries, signal })
     if (parsed.missingSheet) throw new AppError('表格中缺少工作表', 400, 'KB_IMPORT_EMPTY')
     rawRows = parsed.rawRows
   }

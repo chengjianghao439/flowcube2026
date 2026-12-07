@@ -3,6 +3,7 @@ const { z } = require('zod')
 const { successResponse } = require('../../utils/response')
 const { asyncRoute, validateBody } = require('../../utils/route')
 const { authMiddleware } = require('../../middleware/auth')
+const { loginLimiter } = require('../../middleware/apiIngress')
 const { pdaSessionRequired } = require('../../middleware/pdaSession')
 const { pdaOnly } = require('../../middleware/pdaOnly')
 const pdaSessions = require('./pda.sessions.service')
@@ -20,11 +21,12 @@ const createSessionSchema = z.object({
  * POST /api/pda/sessions
  * 第一阶段设备会话能力：要求用户已登录，但不影响既有 PDA 作业路径。
  */
-router.post('/sessions', authMiddleware, validateBody(createSessionSchema), asyncRoute(async (req, res) => {
+router.post('/sessions', authMiddleware, loginLimiter, validateBody(createSessionSchema), asyncRoute(async (req, res) => {
   const data = await pdaSessions.createSession({
     deviceCode: req.body.device_code,
     deviceSecret: req.body.device_secret,
     userId: req.user.userId,
+    warehouseIds: req.user.warehouseIds ?? null,
   })
   return successResponse(res, {
     session_token: data.sessionToken,

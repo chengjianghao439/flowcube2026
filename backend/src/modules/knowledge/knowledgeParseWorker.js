@@ -150,11 +150,17 @@ async function handle({ mode, buffer, entries, limits }) {
 process.once('message', async (data) => {
   try {
     const payload = await handle(data)
-    process.send({ ok: true, payload }, () => { process.disconnect() })
+    process.send({ ok: true, payload }, () => {
+      process.disconnect()
+      process.exit(0)
+    })
   } catch (e) {
     const code = e.code === 'KB_FILE_BUDGET_EXCEEDED' || e.code === 'ERR_BUFFER_TOO_LARGE'
       ? 'KB_FILE_BUDGET_EXCEEDED'
       : 'KB_FILE_INVALID'
-    process.send({ ok: false, error: code }, () => { process.disconnect() })
+    process.send({ ok: false, error: code }, () => {
+      process.disconnect()
+      process.exit(0)
+    })
   }
 })

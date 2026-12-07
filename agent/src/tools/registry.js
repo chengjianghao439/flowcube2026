@@ -4,7 +4,6 @@ import { checkToolAuthorization } from '../perms.js';
 export const R3_FORBIDDEN_CAPABILITIES = [
   { key: 'physical_delete', label: '物理删除业务单据或批量清理数据', reason: '不可逆破坏性操作，须在正式页面按内控流程执行' },
   { key: 'rbac_and_scope_mutation', label: '修改用户角色、权限或仓库授权范围', reason: '权限边界变更禁止由 AI 代办' },
-  { key: 'accounting_period_close_reopen', label: '会计期末结账 / 反结账', reason: '核心财务关账控制，须由财务负责人在会计核算页亲自操作' },
   { key: 'final_business_approval', label: '代为点击高危业务最终审批（如采购审批、授信特批、报废审批）', reason: '审批决策需有权人本人于审批中心完成，确认卡不等于业务审批' },
   { key: 'direct_warehouse_ship_or_pda_scan', label: '直接发货出库、PDA 扫码拣货/复核/调拨出入库', reason: '仓库现场实物作业需在 PDA 或发货台现场核验执行' },
   { key: 'cash_settlement_and_refund', label: '资金收付款登记、应收核销与退款出账', reason: '涉及真实资金入账、账款核销与退款打款，须在财务收付款或退款页核对完整上下文后亲自操作' },

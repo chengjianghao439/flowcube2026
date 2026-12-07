@@ -9,7 +9,7 @@ export const DOMAIN_LABELS: Record<string, string> = {
   purchase: '采购管理',
   warehouse: '仓储作业',
   finance: '往来与资金',
-  accounting: '会计核算',
+  accounting: '发票与开票跟踪',
   returns: '退货管理',
   analytics: '经营分析与画像',
   approvals: '审批查询',
@@ -41,7 +41,7 @@ const PERM_LABEL_MAP: Record<string, string> = {
   [PERMISSIONS.PAYMENT_VIEW]: '收付款查看',
   [PERMISSIONS.PAYMENT_EXECUTE]: '收付款执行',
   [PERMISSIONS.REPORT_VIEW]: '经营报表查看',
-  [PERMISSIONS.ACCOUNTING_LEDGER_VIEW]: '会计总账与报表查看',
+  [PERMISSIONS.INVOICE_VIEW]: '发票查看',
   [PERMISSIONS.APPROVAL_TASK_VIEW]: '待审批查看',
 }
 
@@ -62,7 +62,7 @@ const ROLE_PREVIEW_CAPABILITIES: RolePreviewCapability[] = [
   { id: 'returns', label: '退货进度查询', description: '查销售退货与采购退货状态', allOf: [PERMISSIONS.RETURN_ORDER_VIEW] },
   { id: 'finance_read', label: '往来账款与账龄核对', description: '查应收应付台账、月结对账单与逾期账龄', allOf: [PERMISSIONS.PAYMENT_VIEW] },
   { id: 'analytics', label: '利润/滞销/补货分析', description: '跨模块经营分析、滞销与补货建议', allOf: [PERMISSIONS.REPORT_VIEW] },
-  { id: 'accounting', label: '会计凭证与财务报表', description: '只读查凭证、试算平衡与三大报表', allOf: [PERMISSIONS.ACCOUNTING_LEDGER_VIEW] },
+  { id: 'accounting', label: '发票与开票台账', description: '只读查进项/销项发票与开票记录', allOf: [PERMISSIONS.INVOICE_VIEW] },
   { id: 'approvals', label: '待审批队列查看', description: '只读查看待办审批任务', allOf: [PERMISSIONS.APPROVAL_TASK_VIEW] },
   { id: 'knowledge', label: '产品与规则知识库', description: '按商品分类树检索技术参数与业务规则', allOf: [PERMISSIONS.KNOWLEDGE_VIEW] },
 ]

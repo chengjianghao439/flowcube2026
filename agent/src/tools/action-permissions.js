@@ -15,7 +15,6 @@ export const DOC_ENDPOINT_MAP = {
   refund: { path: id => `/api/refunds/${id}`, perm: 'refund.order.view', route: () => '/refunds' },
   supplier_refund: { path: id => `/api/supplier-refunds/${id}`, perm: 'supplier.refund.view', route: () => '/supplier-refunds' },
   expense_claim: { path: id => `/api/finance/expense-claims/${id}`, perm: 'finance.expense.view', route: () => '/finance/expenses' },
-  backfill: { path: id => `/api/accounting/backfills/${id}`, permAny: ['finance.period.backfill', 'finance.period.backfill.approve'], route: () => '/accounting/backfills' },
   inbound_task: { path: id => `/api/inbound-tasks/${id}`, perm: 'inbound.order.view', route: id => `/inbound-tasks/${id}` },
   warehouse_task: { path: id => `/api/warehouse-tasks/${id}`, perm: 'warehouse.task.view', route: () => '/picking-waves' },
   disposal: { path: id => `/api/disposals/${id}`, perm: 'inventory.disposal.view', route: () => '/disposals' },
@@ -67,7 +66,6 @@ export const FINANCE_ACTION_PERMS = {
   refunds: { any: ['refund.order.view'] },
   supplier_refunds: { any: ['supplier.refund.view'] },
   expense_claims: { any: ['finance.expense.view'] },
-  backfills: { any: ['finance.period.backfill', 'finance.period.backfill.approve'] },
 };
 
 export const ANALYTICS_ACTION_PERMS = {
@@ -212,31 +210,13 @@ export const HABIT_CHECK_PERMS = {
   purchase: { any: ['purchase.order.view', 'purchase.order.create'] },
 };
 
-export const BACKFILL_ACTION_PERMS = {
-  approve: 'finance.period.backfill.approve',
-  execute: 'finance.period.backfill.approve',
-};
-
 export const ACCOUNTING_ACTION_PERMS = {
-  companies: { any: ['accounting.ledger.view'] },
-  accounts: { any: ['accounting.account.view'] },
-  vouchers: { any: ['accounting.voucher.view'] },
-  voucher_reconciliation: { any: ['accounting.voucher.view'] },
-  trial_balance: { any: ['accounting.ledger.view'] },
-  account_ledger: { any: ['accounting.ledger.view'] },
-  income_statement: { any: ['accounting.ledger.view'] },
-  balance_sheet: { any: ['accounting.ledger.view'] },
-  cash_flow: { any: ['accounting.ledger.view'] },
-  periods: { any: ['accounting.ledger.view'] },
   invoices: { any: ['invoice.view'] },
-  tax_vat: { any: ['accounting.ledger.view'] },
-  tax_income: { any: ['accounting.ledger.view'] },
 };
 
 export const EXTENDED_RESOURCE_PERMS = {
   disposals: 'inventory.disposal.view',
   picking_waves: 'picking.wave.view',
-  fixed_assets: 'accounting.ledger.view',
   hr_employees: 'hr.payroll.view',
   hr_payroll: 'hr.payroll.view',
   oplogs: 'audit.log.view',
@@ -390,11 +370,13 @@ export const MULTI_ACTION_TOOL_AUTH_RESOLVERS = {
   },
   'accounting.query': (argsObj, contentObj) => {
     const action = argsObj?.action ?? contentObj?.data?.action ?? contentObj?.action;
-    return action ? ACCOUNTING_ACTION_PERMS[String(action)] || null : null;
+    if (!action) return null;
+    return ACCOUNTING_ACTION_PERMS[String(action)] || { deny: true, message: `会计查询动作 ${action} 已下线` };
   },
   'operations.extended_query': (argsObj, contentObj) => {
     const resource = argsObj?.resource ?? contentObj?.data?.resource ?? contentObj?.resource;
-    return resource ? EXTENDED_RESOURCE_PERMS[String(resource)] || null : null;
+    if (!resource) return null;
+    return EXTENDED_RESOURCE_PERMS[String(resource)] || { deny: true, message: `扩展资源 ${resource} 已下线` };
   },
   'export.build_link': (argsObj, contentObj) => {
     const exportType = argsObj?.exportType ?? contentObj?.data?.exportType ?? contentObj?.exportType;
@@ -404,10 +386,7 @@ export const MULTI_ACTION_TOOL_AUTH_RESOLVERS = {
     const orderType = argsObj?.orderType ?? contentObj?.data?.orderType ?? contentObj?.orderType;
     return orderType ? HABIT_CHECK_PERMS[String(orderType)] || null : null;
   },
-  'finance.backfill_action': (argsObj, contentObj) => {
-    const action = argsObj?.action ?? contentObj?.data?.action ?? contentObj?.action;
-    return action ? BACKFILL_ACTION_PERMS[String(action)] || null : null;
-  },
+  'finance.backfill_action': () => ({ deny: true, message: '跨期补录模块已下线' }),
   'memory.manage': () => ({ any: ['assistant.use'] }),
 };
 

@@ -476,6 +476,16 @@ export function createAgentRuntime({
 
       // ─── 管理员工具审计观测与 7 天聚合指标 ───────────────────────────────────────
       if (method === 'GET' && pathname === '/audit-logs') {
+        const canAudit = Boolean(
+          actor?.isSuper
+          || (Array.isArray(actor?.permissions) && (
+            actor.permissions.includes('knowledge.manage')
+            || actor.permissions.includes('audit.log.view')
+          )),
+        );
+        if (!canAudit) {
+          throw failure(403, 'PERMISSION_DENIED', '缺少查看 AI 工具审计日志的权限');
+        }
         const [logs, summary] = await Promise.all([
           store.listToolAuditLogs({
             userId: query.userId != null ? Number(query.userId) : null,

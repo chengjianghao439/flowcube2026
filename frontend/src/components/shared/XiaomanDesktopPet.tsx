@@ -32,6 +32,25 @@ import { buildWorkspaceTabRegistrationFromPath } from '@/router/workspaceRouteMe
 import { resolveRouteTitle } from '@/router/routeDefinitions'
 import { petAlertKey, useXiaomanPetStore, XIAOMAN_PET_POS_STORAGE_KEY } from '@/store/xiaomanPetStore'
 import { UserAvatar } from '@/components/shared/UserAvatar'
+import { queryClient } from '@/lib/queryClient'
+
+const XIAOMAN_ERP_QUERY_KEYS = [
+  ['sale'],
+  ['purchase'],
+  ['inventory-overview'],
+  ['inventory-containers'],
+  ['sale-returns'],
+  ['purchase-returns'],
+  ['transfer'],
+  ['stockcheck'],
+  ['expense-claims'],
+] as const
+
+function invalidateXiaomanErpQueries() {
+  for (const key of XIAOMAN_ERP_QUERY_KEYS) {
+    void queryClient.invalidateQueries({ queryKey: [...key] })
+  }
+}
 
 interface PetMessage {
   id: string
@@ -290,6 +309,7 @@ export function XiaomanDesktopPet() {
   const sendMessage = useCallback(async (rawText?: string) => {
     const text = (rawText ?? input).trim()
     if (!text || busy) return
+    const epoch = contextEpochRef.current
     if (rawText === undefined) setInput('')
     setError(null)
     setBusy(true)
@@ -308,22 +328,29 @@ export function XiaomanDesktopPet() {
       const res = await streamAgentTurn(
         { sessionId, message: text, activeContext: buildPageContext() },
         {
-          onStepStatus: label => setStepStatus(label),
-          onTextDelta: delta => { setStepStatus(null); setStreamText(prev => prev + delta) },
+          onStepStatus: label => { if (contextEpochRef.current === epoch) setStepStatus(label) },
+          onTextDelta: delta => {
+            if (contextEpochRef.current !== epoch) return
+            setStepStatus(null)
+            setStreamText(prev => prev + delta)
+          },
           onToolStart: t => {
+            if (contextEpochRef.current !== epoch) return
             finalTraces = [...finalTraces, t]
             setStreamTraces(finalTraces)
           },
           onToolResult: t => {
+            if (contextEpochRef.current !== epoch) return
             finalTraces = finalTraces.map(x => (x.toolCallId === t.toolCallId ? { ...x, ...t } : x))
             setStreamTraces(finalTraces)
           },
-          onUiBlock: b => { finalBlocks = [...finalBlocks, b] },
-          onProposalCreated: p => upsertProposal(p),
-          onProposalUpdated: p => upsertProposal(p),
+          onUiBlock: b => { if (contextEpochRef.current === epoch) finalBlocks = [...finalBlocks, b] },
+          onProposalCreated: p => { if (contextEpochRef.current === epoch) upsertProposal(p) },
+          onProposalUpdated: p => { if (contextEpochRef.current === epoch) upsertProposal(p) },
         },
         ctrl.signal,
       )
+      if (contextEpochRef.current !== epoch) return
       if (res.session?.id) setSessionId(res.session.id)
       const returnedProposals = res.proposals?.length ? res.proposals : (res.proposal ? [res.proposal] : [])
       for (const p of returnedProposals) upsertProposal(p)
@@ -337,15 +364,17 @@ export function XiaomanDesktopPet() {
         }])
       }
     } catch (err) {
-      if ((err as Error)?.name !== 'AbortError') {
+      if (contextEpochRef.current === epoch && (err as Error)?.name !== 'AbortError') {
         setError(err instanceof Error ? err.message : '发送失败，请重试')
       }
     } finally {
-      setBusy(false)
-      setStepStatus(null)
-      setStreamText('')
-      setStreamTraces([])
-      abortRef.current = null
+      if (contextEpochRef.current === epoch) {
+        setBusy(false)
+        setStepStatus(null)
+        setStreamText('')
+        setStreamTraces([])
+      }
+      if (abortRef.current === ctrl) abortRef.current = null
     }
   }, [buildPageContext, busy, input, sessionId, upsertProposal])
 
@@ -363,6 +392,7 @@ export function XiaomanDesktopPet() {
         const res = await recoverProposalApi(prop.id, ctrl.signal)
         if (contextEpochRef.current !== epoch) return
         if (res.proposal) upsertProposal(res.proposal)
+        invalidateXiaomanErpQueries()
       } else if (action === 'approve') {
         const res = await streamApproveProposal(prop.id, { revision: prop.revision, resume: true }, {
           onProposalUpdated: p => { if (contextEpochRef.current === epoch) upsertProposal(p) },
@@ -370,6 +400,7 @@ export function XiaomanDesktopPet() {
         }, ctrl.signal)
         if (contextEpochRef.current !== epoch) return
         if (res.proposal) upsertProposal(res.proposal)
+        invalidateXiaomanErpQueries()
         if (res.continued?.message?.content) {
           setMessages(prev => [...prev, {
             id: `a-${Date.now()}`,
@@ -385,6 +416,7 @@ export function XiaomanDesktopPet() {
         }, ctrl.signal)
         if (contextEpochRef.current !== epoch) return
         if (res.proposal) upsertProposal(res.proposal)
+        invalidateXiaomanErpQueries()
         if (res.continued?.message?.content) {
           setMessages(prev => [...prev, {
             id: `a-${Date.now()}`,
@@ -430,6 +462,7 @@ export function XiaomanDesktopPet() {
       for (const item of res?.results || []) {
         if (item?.proposal) upsertProposal(item.proposal)
       }
+      invalidateXiaomanErpQueries()
       if (res?.continued?.message?.content) {
         setMessages(prev => [...prev, {
           id: `a-${Date.now()}`,

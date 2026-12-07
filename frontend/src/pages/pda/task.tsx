@@ -206,6 +206,8 @@ export default function PdaTaskPage() {
       // 列表仍显示待拣 0/2」的矛盾数据（2026-09-17 验收 ISSUE-001）。
       await qc.invalidateQueries({ queryKey: ['pda-my-tasks'] })
       await qc.invalidateQueries({ queryKey: ['pda-my-task-sku-summary'] })
+      await qc.invalidateQueries({ queryKey: ['pda-check-tasks'] })
+      await qc.invalidateQueries({ queryKey: ['pda-pack-tasks'] })
       let latest: WarehouseTask | undefined
       try {
         latest = await qc.fetchQuery({
@@ -245,6 +247,8 @@ export default function PdaTaskPage() {
       await qc.invalidateQueries({ queryKey: ['pda-suggestions', taskId] })
       await qc.invalidateQueries({ queryKey: ['pda-my-tasks'] })
       await qc.invalidateQueries({ queryKey: ['pda-my-task-sku-summary'] })
+      await qc.invalidateQueries({ queryKey: ['pda-check-tasks'] })
+      await qc.invalidateQueries({ queryKey: ['pda-pack-tasks'] })
       try {
         const latest = await getTaskByIdApi(taskId, { skipGlobalError: true })
         if (currentTaskId.current === taskId && latest.id === taskId) setHandoffTask(latest)

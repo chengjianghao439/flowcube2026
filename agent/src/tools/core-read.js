@@ -100,7 +100,7 @@ export function createCoreReadTools(registry) {
       tier: 'core',
       riskTier: 'R0',
       internalOnly: true,
-      description: '查阅极序内置业务 SOP 与口径指南（销售交接与欠款、收款核销两阶段、退货与返货不动账、会计期间与跨期补录、库存 ACTIVE 容器与 ATP、月结对账）。不传 id 时列出所有手册目录。',
+      description: '查阅极序内置业务 SOP 与口径指南（销售交接与欠款、收款核销两阶段、退货与返货不动账、库存 ACTIVE 容器与 ATP、月结对账）。不传 id 时列出所有手册目录。',
       parameters: {
         type: 'object',
         properties: {
@@ -110,7 +110,6 @@ export function createCoreReadTools(registry) {
               'sale-handoff-and-ar',
               'receipt-and-settlement',
               'returns-and-refunds',
-              'accounting-period-and-backfill',
               'inventory-atp-and-containers',
               'monthly-reconciliation',
             ],
@@ -543,24 +542,23 @@ export function createCoreReadTools(registry) {
 
     {
       name: 'finance.query',
-      label: '往来账款、收款、对账单、退款与跨期补录查询',
+      label: '往来账款、收款、对账单、退款与报销查询',
       domain: 'finance',
       tier: 'core',
       riskTier: 'R0',
-      description: '查询财务资金与往来：party_ledger（往来台账，严格区分 customer 应收 vs supplier 应付）、unsettled_payments（未结应收/应付明细）、payment_records（账款记录列表）、receipts（收款单列表）、statements（月结对账单列表）、statement_candidates（月结候选账款）、aging（应收/应付账龄与逾期排行）、refunds（客户退款单）、supplier_refunds（供应商退款单）、expense_claims（报销单）、backfills（跨期补录申请单）。',
+      description: '查询财务资金与往来：party_ledger（往来台账，严格区分 customer 应收 vs supplier 应付）、unsettled_payments（未结应收/应付明细）、payment_records（账款记录列表）、receipts（收款单列表）、statements（月结对账单列表）、statement_candidates（月结候选账款）、aging（应收/应付账龄与逾期排行）、refunds（客户退款单）、supplier_refunds（供应商退款单）、expense_claims（报销单）。',
       parameters: {
         type: 'object',
         properties: {
           action: {
             type: 'string',
-            enum: ['party_ledger', 'unsettled_payments', 'payment_records', 'receipts', 'statements', 'statement_candidates', 'aging', 'refunds', 'supplier_refunds', 'expense_claims', 'backfills'],
+            enum: ['party_ledger', 'unsettled_payments', 'payment_records', 'receipts', 'statements', 'statement_candidates', 'aging', 'refunds', 'supplier_refunds', 'expense_claims'],
           },
           partyType: { type: 'string', enum: ['customer', 'supplier'], description: 'customer=客户应收(type=2), supplier=供应商应付(type=1)' },
           partyId: { type: 'integer' },
           partyName: { type: 'string', description: 'statement_candidates 可传往来方名称（缺省时若提供 partyId+partyType 会自动查询）' },
           keyword: { type: 'string' },
           status: { type: 'string' },
-          companyId: { type: 'integer', description: '可选账套 ID（跨期补录查询默认采用当前选中账套）' },
           startDate: { type: 'string' },
           endDate: { type: 'string' },
           topLimit: { type: 'integer' },
@@ -624,12 +622,6 @@ export function createCoreReadTools(registry) {
           const data = await client.get(`/api/finance/expense-claims?${qs({ keyword, status, startDate, endDate, page, pageSize })}`);
           return { action, data, asOf: new Date().toISOString() };
         }
-        if (action === 'backfills') {
-          const rawCompanyId = Number(args.companyId ?? client?.companyId ?? actor?.companyId ?? 1);
-          const companyId = Number.isInteger(rawCompanyId) && rawCompanyId > 0 ? rawCompanyId : 1;
-          const data = await client.get(`/api/accounting/backfills?${qs({ status, page, pageSize })}`, { companyId });
-          return { action, companyId, data, asOf: new Date().toISOString() };
-        }
         throw new Error(`不支持的财务查询：${action}`);
       },
       toUiBlocks(result) {
@@ -644,7 +636,6 @@ export function createCoreReadTools(registry) {
           refunds: { label: '打开客户退款单', route: '/refunds', permission: 'refund.order.view' },
           supplier_refunds: { label: '打开供应商退款', route: '/supplier-refunds', permission: 'supplier.refund.view' },
           expense_claims: { label: '打开费用报销', route: '/finance/expenses', permission: 'finance.expense.view' },
-          backfills: { label: '打开跨期补录管理', route: '/accounting/backfills' },
         };
         const item = map[result.action];
         return item ? [{ type: 'entity_links', items: [item] }] : [];
@@ -851,21 +842,21 @@ export function createCoreReadTools(registry) {
 
     {
       name: 'memory.manage',
-      label: '读写个人习惯记忆与共享往来备注',
+      label: '读写个人习惯记忆与查阅往来备注',
       domain: 'knowledge',
       tier: 'core',
       riskTier: 'R1',
-      description: '仅当员工明确要求“记住某习惯/别名/默认仓库/客户或供应商备注”或查看/删除已存习惯时调用。所有文本自动过滤敏感口令/手机号。',
+      description: '仅当员工明确要求“记住某个人习惯/别名/默认仓库”或查看/删除已存个人习惯、查看往来备注时调用（全公司共享往来备注请在客户/供应商/商品详情页由有权人员维护，不经免确认 R1 自动写入）。所有文本自动过滤敏感口令/手机号。',
       parameters: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['list_memories', 'save_memory', 'delete_memory', 'list_entity_notes', 'save_entity_note'] },
+          action: { type: 'string', enum: ['list_memories', 'save_memory', 'delete_memory', 'list_entity_notes'] },
           memoryId: { type: 'integer', description: 'delete_memory 时必填（先通过 list_memories 查出 id）' },
-          category: { type: 'string', description: '记忆分类（default_warehouse/customer_alias/product_alias/output_style/workflow_habit）或备注分类' },
+          category: { type: 'string', description: '记忆分类（default_warehouse/customer_alias/product_alias/output_style/workflow_habit）' },
           memoryKey: { type: 'string', description: 'save_memory 唯一键，如 default_warehouse 或 alias:大客户A' },
           content: { type: 'string', description: '要记住的内容' },
           structuredValue: { type: 'object', description: '可选结构化数据，如 { warehouseId, warehouseName }' },
-          entityType: { type: 'string', enum: ['customer', 'supplier', 'product'], description: 'save_entity_note / list_entity_notes 用' },
+          entityType: { type: 'string', enum: ['customer', 'supplier', 'product'], description: 'list_entity_notes 用' },
           entityId: { type: 'integer' },
         },
         required: ['action'],
@@ -889,15 +880,6 @@ export function createCoreReadTools(registry) {
         }
         if (action === 'list_entity_notes') {
           return client.get(`/api/assistant/entity-notes?${qs({ entityType: args.entityType, entityId: args.entityId })}`);
-        }
-        if (action === 'save_entity_note') {
-          return client.post('/api/assistant/entity-notes', {
-            entityType: args.entityType,
-            entityId: Number(args.entityId),
-            category: args.category || 'general',
-            content: redactSensitiveText(String(args.content || '').trim()),
-            source: 'explicit',
-          });
         }
         throw new Error(`不支持的记忆操作：${action}`);
       },

@@ -329,14 +329,18 @@ async function findScopedOperationRequests({ requestKey, baseAction, userId }) {
   return rows
 }
 
+let cleanupInFlight = false
+
 /**
  * 清理超过 TTL 的 operation_requests 记录，防止表无限增长。
  * 默认保留 7 天；采用分批限流循环删除（遵守生产云盘低 IO 约束），避免单次大事务锁表，
- * 同时消除“每 6 小时仅删 500 行（日上限 2000 行）”在高频写入下的积压风险。
+ * 并用单实例防重入锁避免上一轮未结束时叠加高 IO 写入。
  */
-async function cleanupExpiredRequests({ ttlDays = 7, batchSize = 500, maxBatches = 40, pauseMs = 100 } = {}) {
+async function cleanupExpiredRequests({ ttlDays = 7, batchSize = 500, maxBatches = 10, pauseMs = 100 } = {}) {
+  if (cleanupInFlight) return 0
+  cleanupInFlight = true
   const safeBatch = Math.max(1, Math.min(Number(batchSize) || 500, 1000))
-  const safeMaxBatches = Math.max(1, Math.min(Number(maxBatches) || 40, 200))
+  const safeMaxBatches = Math.max(1, Math.min(Number(maxBatches) || 10, 40))
   const safePauseMs = Math.max(0, Math.min(Number(pauseMs) || 0, 5000))
   let totalDeleted = 0
   try {
@@ -363,6 +367,8 @@ async function cleanupExpiredRequests({ ttlDays = 7, batchSize = 500, maxBatches
       console.error('[OperationRequests] TTL 清理失败:', e.message)
     }
     return totalDeleted
+  } finally {
+    cleanupInFlight = false
   }
 }
 
