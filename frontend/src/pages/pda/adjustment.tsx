@@ -166,7 +166,7 @@ function AdjustmentListPage() {
                     </div>
                     {diffItems.map(item => (
                       <div key={item.productId} className="flex items-center justify-between gap-2 text-foreground">
-                        <span className="truncate font-medium">{item.productName}</span>
+                        <span className="min-w-0 font-medium break-words">{item.productName}</span>
                         <span className="shrink-0 tabular-nums">
                           {item.oldQty} → {item.newQty} {item.unit}{' '}
                           <strong className={item.delta > 0 ? 'text-primary' : (item.delta < 0 ? 'text-warning-ink' : 'text-muted-foreground')}>

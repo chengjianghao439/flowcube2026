@@ -273,7 +273,7 @@ test('塑料盒散拣返回新取货码与盒余量时，提示展示取货码�
   })
   await gunScan('I000123')
   expect(api.ok).toHaveBeenCalledWith(expect.stringContaining('取货码 I202612070001'))
-  expect(api.ok).toHaveBeenCalledWith(expect.stringContaining('原容器余 97'))
+  expect(api.ok).toHaveBeenCalledWith(expect.stringContaining('原盒余 97'))
   expect(api.ok).toHaveBeenCalledWith(expect.stringContaining('取货标签已排队'))
 })
 

@@ -209,7 +209,7 @@ export default function PdaTaskPage() {
     const num = Number(qty)
     const amount = Number.isFinite(num) && num > 0 ? num : picked.qty
     const remainTip = picked.source_remaining_after != null && Number.isFinite(Number(picked.source_remaining_after))
-      ? `（原容器余 ${formatQty(Number(picked.source_remaining_after))}）`
+      ? `（原盒余 ${formatQty(Number(picked.source_remaining_after))}）`
       : ''
     let tip = ''
     let printLabel = ''
@@ -540,7 +540,7 @@ export default function PdaTaskPage() {
             </span>
           </div>
           {lastPickedReceipt.productName && (
-            <p className="text-xs text-muted-foreground truncate">{lastPickedReceipt.productName}</p>
+            <p className="text-xs text-muted-foreground break-words">{lastPickedReceipt.productName}</p>
           )}
         </div>
       )}

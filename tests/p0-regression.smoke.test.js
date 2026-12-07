@@ -303,10 +303,10 @@ async function scenarioAdjustKeepsWarehouse(ctx, log, token) {
   const shipResp = await http.post(`/api/sale/${saleId}/ship`, { token })
   log.assert('发起出库成功', shipResp.ok, JSON.stringify(shipResp.data).slice(0, 200))
 
-  // 客户加量：5 → 8。
-  // 注意：/adjust 复用 createSchema 校验，必须带齐建单字段（服务端只取 items，
+  // 客户加量：5 → 8（执行期改单须先提交申请并经 PDA 仓库同意生效）。
+  // 注意：/adjustment-requests 复用 createSchema 校验，必须带齐建单字段（服务端只取 items，
   // 仓库仍以原明细行为准——这正是本用例要守住的行为）。
-  const adjResp = await http.put(`/api/sale/${saleId}/adjust`, {
+  const reqResp = await http.post(`/api/sale/${saleId}/adjustment-requests`, {
     token,
     json: {
       customerId: Number(customer.id), customerName: customer.name,
@@ -316,6 +316,13 @@ async function scenarioAdjustKeepsWarehouse(ctx, log, token) {
         unit: product.unit, quantity: 8, unitPrice: 10,
       }],
     },
+  })
+  const reqId = Number(reqResp.data?.data?.id)
+  log.assert('执行期改单申请提交成功', reqResp.ok && !!reqId, JSON.stringify(reqResp.data).slice(0, 300))
+  const adjResp = await http.post(`/api/warehouse-tasks/adjustment-requests/${reqId}/approve`, {
+    token,
+    headers: ctx.pdaHeaders(),
+    json: {},
   })
   log.assert('改单成功', adjResp.ok, JSON.stringify(adjResp.data).slice(0, 300))
 

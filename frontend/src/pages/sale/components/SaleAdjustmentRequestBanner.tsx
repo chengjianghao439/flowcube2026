@@ -126,7 +126,7 @@ export function SaleAdjustmentRequestBanner({
       <div role="status" className="flex items-center justify-between gap-3 rounded-lg border border-destructive/25 bg-destructive/[0.05] px-4 py-2.5 text-sm">
         <div className="flex items-center gap-2 min-w-0 text-foreground">
           <XCircle className="h-4 w-4 shrink-0 text-destructive-ink" />
-          <span className="truncate">
+          <span className="break-words">
             改单申请 <span className="font-mono text-xs">{latestRejected.requestNo}</span> 已被仓库拒绝（{latestRejected.reviewedByName || '仓库作业员'}：{latestRejected.reviewRemark || '未填写原因'}），原单未改动
           </span>
         </div>

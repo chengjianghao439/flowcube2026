@@ -234,7 +234,9 @@ async function main() {
     await test('执行期改单交接：同原因、挂起守卫、先拆箱后归还及真实确认人', async () => {
       const sample = await packedSale('HANDOFF')
       c.guiHandoffSaleId = sample.orderId
-      const result = success(await edit(sample.orderId, [item(sample.product, 1)], '合成仓库交接', {}, '/adjust'))
+      const detailBefore = await c.ok('GET', `/sale/${sample.orderId}`)
+      const adr = await c.ok('POST', `/sale/${sample.orderId}/adjustment-requests`, { ...body([item(sample.product, 1)]), expectedEditFingerprint: detailBefore.editFingerprint, changeReason: '合成仓库交接' })
+      const result = await c.ok('POST', `/warehouse-tasks/adjustment-requests/${adr.id}/approve`, {}, { headers: c.a.headers })
       assert.equal(result.pending, true)
       c.guiAdjustmentId = result.adjustmentId
       const before = await c.ok('GET', `/warehouse-tasks/adjustments/${result.adjustmentId}`)

@@ -313,7 +313,7 @@ function assertFixedSalesCoverage(src, rel, owners) {
 test('新销售全部写入口必须走固定单位校验，恢复换算或删除校验均失败', () => {
   const targets = [
     ['backend/src/modules/sale/sale.service.js', ['create', 'update']],
-    ['backend/src/modules/sale/sale.adjust-command.js', ['requestAdjustment', 'adjustReservedWithinTransaction']],
+    ['backend/src/modules/sale/sale.adjust-command.js', ['executeAdjustmentWithConn', 'adjustSingleTaskWithinTransaction', 'adjustReservedWithinTransaction']],
   ]
   for (const [rel, owners] of targets) {
     const source = read(rel)

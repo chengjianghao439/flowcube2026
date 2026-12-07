@@ -185,7 +185,7 @@ async function planPickCodeSortItem(conn, { taskRow, taskId, entry, itemMap, see
   // 超量**拒绝**而不是截断到 picked：截掉会让「多出来的量去哪了」无从追查
   if (nextSortedQty > Number(item.picked_qty)) {
     throw new AppError(
-      `该取货码分拣后将超过已拣数量（已拣 ${Number(item.picked_qty)}，已确认容器 ${confirmed.total}，本次 ${thisQty}），请核对实物`,
+      `该取货码分拣后将超过已拣数量（已拣 ${Number(item.picked_qty)}，已确认取货标签/整箱 ${confirmed.total}，本次 ${thisQty}），请核对实物`,
       409,
       'PICK_CODE_EXCEEDS_PICKED',
     )

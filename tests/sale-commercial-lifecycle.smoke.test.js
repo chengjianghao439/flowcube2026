@@ -16,7 +16,16 @@ const payload=input=>Object.fromEntries(Object.entries(input).filter(([k])=>!['o
 const svc={
  create:input=>http('/sale',payload(input),{expect:201,key:input.requestKey}),
  update:(id,input)=>http(`/sale/${id}`,payload(input),{method:'PUT',key:input.requestKey}),
- requestAdjustment:(id,input)=>http(`/sale/${id}/adjust`,{customerId:fixture.customerId,warehouseId:fixture.warehouseId,...payload(input)},{method:'PUT',key:input.requestKey}),
+ requestAdjustment: async (id, input) => {
+   const reqBody = { customerId: fixture.customerId, warehouseId: fixture.warehouseId, ...payload(input) }
+   const detail = await http(`/sale/${id}`, undefined, { method: 'GET' })
+   if (Number(detail.status) === 3 || detail.taskId || (detail.tasks && detail.tasks.length > 0)) {
+     const reqKey = input.requestKey || randomUUID()
+     const req = await http(`/sale/${id}/adjustment-requests`, reqBody, { method: 'POST', key: reqKey, expect: 201 })
+     return http(`/warehouse-tasks/adjustment-requests/${req.id}/approve`, {}, { method: 'POST', key: `${reqKey}:approve`, pda: true })
+   }
+   return http(`/sale/${id}/adjust`, reqBody, { method: 'PUT', key: input.requestKey })
+ },
  reserveStock:(id,op,items,options)=>http(`/sale/${id}/reserve`,{...payload(options),items:items.map(i=>({...i,warehouseName:ref}))},{key:options.requestKey}),
  ship:(id,op,input)=>http(`/sale/${id}/ship`,payload(input),{key:input.requestKey}),
  cancel:(id,op,scope,key,input)=>http(`/sale/${id}/cancel`,input,{key}),
@@ -123,9 +132,19 @@ async function main() {
           {kind:'kit',lineKey:'added-kit',kitVersionId:fixture.kits[0].currentVersionId,warehouseId:fixture.warehouseId,quantity:1,priceSource:'kit_default',remark:'added kit remark'}]}
         const preview=await http(`/sale/${created.id}/commercial-preview`,input)
         assert.equal(preview.amount,120.25)
-        const key=randomUUID(),path=`/sale/${created.id}${stage==='draft'?'':'/adjust'}`
-        const result=await http(path,input,{method:'PUT',key})
-        assert.deepEqual(await http(path,input,{method:'PUT',key}),result,'first unified save replays with original identity')
+        const key=randomUUID()
+        let result
+        if (stage === 'executing') {
+          const req = await http(`/sale/${created.id}/adjustment-requests`, input, { method: 'POST', key, expect: 201 })
+          assert.deepEqual(await http(`/sale/${created.id}/adjustment-requests`, input, { method: 'POST', key, expect: 201 }), req, 'first unified adjustment request replays with original identity')
+          const approveKey = `${key}:approve`
+          result = await http(`/warehouse-tasks/adjustment-requests/${req.id}/approve`, {}, { method: 'POST', key: approveKey, pda: true })
+          assert.deepEqual(await http(`/warehouse-tasks/adjustment-requests/${req.id}/approve`, {}, { method: 'POST', key: approveKey, pda: true }), result, 'first unified approval replays with original identity')
+        } else {
+          const path=`/sale/${created.id}${stage==='draft'?'':'/adjust'}`
+          result=await http(path,input,{method:'PUT',key})
+          assert.deepEqual(await http(path,input,{method:'PUT',key}),result,'first unified save replays with original identity')
+        }
         const after=await http(`/sale/${created.id}`,undefined,{method:'GET'})
         assert.equal(after.orderNo,before.orderNo);assert.equal(after.commercialRevision,1);assert.equal(after.totalAmount,120.25)
         assert.equal(after.items.find(item=>item.productId===fixture.products[0]).id,before.items[0].id)
@@ -138,8 +157,11 @@ async function main() {
           assert.equal(after.commercialDispatches.length,2)
           const task=await http(`/warehouse-tasks/${after.tasks[0].taskId}`,undefined,{method:'GET'})
           assert.deepEqual(task.items.map(item=>[item.productId,item.requiredQty]).sort((a,b)=>a[0]-b[0]),[[fixture.products[0],3],[fixture.products[1],4]])
+          await assert.rejects(http(`/sale/${created.id}/adjustment-requests`,input,{method:'POST',key:randomUUID(),expect:201}),error=>error.code==='SALE_COMMERCIAL_REVISION_CONFLICT')
+        } else {
+          const path=`/sale/${created.id}${stage==='draft'?'':'/adjust'}`
+          await assert.rejects(http(path,input,{method:'PUT',key:randomUUID()}),error=>error.code==='SALE_COMMERCIAL_REVISION_CONFLICT')
         }
-        await assert.rejects(http(path,input,{method:'PUT',key:randomUUID()}),error=>error.code==='SALE_COMMERCIAL_REVISION_CONFLICT')
         await http(`/sale/${created.id}/cancel`,{commercialModel:'kit-v1',expectedRevision:1},{key:randomUUID()})
       }
       console.log('[PASS] one editor adds kits to draft/reserved/partial/executing ordinary orders; saved prices, notes, physical IDs, reservations, same task and original replay remain consistent')
