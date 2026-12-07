@@ -1,5 +1,11 @@
 # 前端与 PDA 约定
 
+## 2026-12-08 销售履约弹窗、执行期改单横幅与 PDA 出库交互收口（`v0.17.0`）
+
+- **占库与取消占库弹窗精简**：`ReserveAllocationDialog.tsx` 与 `ReleaseAllocationDialog.tsx` 保持宽敞桌面 `fc-form-dialog` 布局（`1220px` / `1120px`），去除顶部冗余统计卡片与行内进度条；占库弹窗新增「占后可用」实时列（低于 0 红色警示、刚好占清琥珀色提示）并保留 `本仓可用` 库存构成悬浮参考，取消占库弹窗直观展示「释后保留 / 释放货值」与逐行 `全释` 快捷按钮。
+- **修改收货/物流弹窗与详情状态横幅对齐全站基调**：`DeliveryInfoDialog.tsx` 统一采用 `fc-form-dialog` + `fc-form-dialog-body` + 共用 Radix `<Select>`（`__none__` 哨兵值）与 `<Label>`；`SaleAdjustmentRequestBanner.tsx` 与 `SaleTaskShortageBanner.tsx` 在销售详情页互斥/分阶段呈现并统一 `px-4 py-3` 与语义透明底/内部 `bg-card` 材质。
+- **PDA 现场扫码与触控细节收口**：`pda/task.tsx` 修复大箱散拣拦截卡语义色（`destructive` / `destructive-ink`）并清除通用失败框避免多层红框堆叠，报缺弹窗改用 3 格 `min-h-11` 触控分段按钮 + 共用 `<Input>`，最后一扫塑料盒自动进入完成页时保留「本次塑料盒取货码」摘要卡；`pda/adjustment.tsx` 拒绝原因改用共用 `<Textarea>` 并放大快捷原因热区；`pda/sort.tsx` / `check.tsx` / `pack.tsx` 统一扫码引导提示支持整箱码与取货码 `I…` 一码到底；`pda/ship.tsx` 补齐浅底 `text-destructive-ink` 与列表底部留白（`pb-10`）。
+
 小满确认卡在执行中、回查验证中和结果待核对时均提供“核对原执行结果”。重新打开会话后仍可沿原提案查询。在途保护期内提示稍后再查，旧版误记失败的待核对卡片显示更正后的状态和提示。
 
 ## 2026-12-04 小满左右气泡、设置拆分与个人资料自助编辑

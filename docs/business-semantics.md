@@ -1,5 +1,10 @@
 # 核心业务语义
 
+## 2026-12-08 普通整箱一码到底分拣装箱与销售详情取货口径修正（`codex/fulfillment-batch1-credit-waybill`）
+
+- **普通整箱「一码到底」分拣与打包**：`sorting-bins.service.js`、`warehouse-tasks.sort.js` 与 `packages.service.js` 放开本任务已拣的普通整箱容器（`scan_purpose=1`、`source_container_id IS NULL`）按容器条码 `I…` 直接执行分拣入格与复核后整份装箱，并继续向后兼容旧商品码路径。普通整箱与旧商品码共享「非塑料盒取货标签」配额池（分拣上限 `picked - 标签总额 - 已扫整箱`，打包上限 `checked - 标签复核量`），任一路径占满后另一路径立即 `409` 拒绝，绝不超量、绝不侵占塑料盒取货标签份额；标签补打（`print-jobs.label-command.js`）继续只认 `source_container_id IS NOT NULL` 的塑料盒取货标签。回归接入 `npm run smoke:pick-code-downstream`（`B3a-S15`）、`npm run smoke:pack-quota`（`B3b-S8`）与 `npm run smoke:pick-label-reprint-lifecycle`。
+- **销售单详情取货数量只统计拣货扫码**：`sale.detail-query.js` 查询 `scan_logs` 增加 `AND COALESCE(scan_purpose, 1) = 1`，避免复核扫码（`scan_purpose=2`）混入销售单「作业进度 → 取货数量」与「拣货明细」导致数量翻倍。
+
 ## 2026-12-08 执行期修改订单商品须先申请并经 PDA 仓库同意（`codex/fulfillment-batch1-credit-waybill`）
 
 - **执行期防绕过审批闭环**：迁移 `322_sale_order_adjustment_requests.sql` 新增 `sale_order_adjustment_requests` 表；草稿（`1`）与未发库房的占库期（`2/6`）订单仍允许销售直接修改，已发送到库房（状态 `3` 或存在活跃仓库任务）的订单禁止直调 `PUT /api/sale/:id/adjust`（外部请求一律 `409 SALE_ADJUSTMENT_APPROVAL_REQUIRED`）。
