@@ -55,22 +55,22 @@ async function resolvePickCode(code, scopeWarehouseIds = null, handoffTaskId = n
     )
   }
 
-  // scan_purpose=1 为取货扫码；source_container_id 非空 ⇒ 这条货是**从塑料盒取出来的**，
-  // 而不是该容器被当普通整件直接拣走（后者没有取货标签语义，不许按取货码分拣）。
+  // scan_purpose=1 为有效拣货记录：既支持塑料盒拆零生成的取货标签（source_container_id 非空），
+  // 也支持本任务直接整箱拣走的库存容器（source_container_id 为空），统一允许现场扫 I 码分拣。
   const [picks] = await pool.query(
-    `SELECT item_id, COALESCE(SUM(qty), 0) AS pick_qty
+    `SELECT item_id, COALESCE(SUM(qty), 0) AS pick_qty,
+            MAX(CASE WHEN source_container_id IS NOT NULL THEN 1 ELSE 0 END) AS is_pick_label
      FROM scan_logs
      WHERE task_id = ? AND container_id = ?
        AND COALESCE(scan_purpose, 1) = 1
-       AND source_container_id IS NOT NULL
      GROUP BY item_id`,
     [c.locked_by_task_id, c.id],
   )
   if (!picks.length) {
-    throw new AppError('该取货码在本任务下没有有效的盒取货记录，无法分拣', 409, 'PICK_CODE_NO_PICK_RECORD')
+    throw new AppError('该库存条码在本任务下没有有效的拣货记录，无法分拣', 409, 'PICK_CODE_NO_PICK_RECORD')
   }
   if (picks.length > 1) {
-    throw new AppError('该取货码在本任务下对应多条明细，无法确定分拣归属，请联系主管', 409, 'PICK_CODE_AMBIGUOUS')
+    throw new AppError('该库存条码在本任务下对应多条明细，无法确定分拣归属，请联系主管', 409, 'PICK_CODE_AMBIGUOUS')
   }
 
   const [rows] = await pool.query(
@@ -78,7 +78,7 @@ async function resolvePickCode(code, scopeWarehouseIds = null, handoffTaskId = n
             wt.sorting_bin_id, wt.sorting_bin_code,
             wt.cancel_requested_at, wt.adjustment_requested_at,
             wti.id AS item_id, wti.product_id, wti.product_code, wti.product_name, wti.unit,
-            wti.required_qty, wti.picked_qty
+            wti.required_qty, wti.picked_qty, wti.sorted_qty
      FROM warehouse_tasks wt
      JOIN warehouse_task_items wti ON wti.id = ? AND wti.task_id = wt.id
      WHERE wt.id = ? AND wt.deleted_at IS NULL`,
@@ -107,7 +107,40 @@ async function resolvePickCode(code, scopeWarehouseIds = null, handoffTaskId = n
     [row.task_id, c.id],
   )
   if (sortedDup.length) {
-    throw new AppError(`取货码 ${c.barcode} 已经分拣过，请勿重复扫描`, 409, 'PICK_CODE_ALREADY_SORTED')
+    throw new AppError(`条码 ${c.barcode} 已经分拣过，请勿重复扫描`, 409, 'PICK_CODE_ALREADY_SORTED')
+  }
+
+  // 普通整箱（无盒取货来源）若已通过旧商品码报完对应份额，禁止再按整箱码重复分拣。
+  if (!Number(picks[0].is_pick_label)) {
+    const [[labelRow]] = await pool.query(
+      `SELECT COALESCE(SUM(sl.qty), 0) AS total
+       FROM scan_logs sl
+       JOIN warehouse_task_items wti ON wti.id = sl.item_id AND wti.task_id = sl.task_id
+       WHERE sl.task_id = ? AND wti.product_id = ?
+         AND COALESCE(sl.scan_purpose, 1) = 1 AND sl.source_container_id IS NOT NULL`,
+      [row.task_id, row.product_id],
+    )
+    const [[sbiRow]] = await pool.query(
+      `SELECT
+         COALESCE(SUM(LEAST(sbi.qty, pc.pick_qty)), 0) AS total_confirmed,
+         COALESCE(SUM(CASE WHEN pc.is_pick_label = 0 THEN LEAST(sbi.qty, pc.pick_qty) ELSE 0 END), 0) AS whole_confirmed
+       FROM sorting_bin_items sbi
+       INNER JOIN (
+         SELECT sl.container_id, COALESCE(SUM(sl.qty), 0) AS pick_qty,
+                MAX(CASE WHEN sl.source_container_id IS NOT NULL THEN 1 ELSE 0 END) AS is_pick_label
+         FROM scan_logs sl
+         INNER JOIN warehouse_task_items wti ON wti.id = sl.item_id AND wti.task_id = sl.task_id
+         WHERE sl.task_id = ? AND wti.product_id = ? AND COALESCE(sl.scan_purpose, 1) = 1
+         GROUP BY sl.container_id
+       ) pc ON pc.container_id = sbi.container_id
+       WHERE sbi.task_id = ? AND sbi.product_id = ?`,
+      [row.task_id, row.product_id, row.task_id, row.product_id],
+    )
+    const legacyPortion = Math.max(0, Number(row.sorted_qty || 0) - Number(sbiRow?.total_confirmed || 0))
+    const wholeCapacity = Math.max(0, Number(row.picked_qty || 0) - Number(labelRow?.total || 0))
+    if (legacyPortion + Number(sbiRow?.whole_confirmed || 0) + Number(picks[0].pick_qty) > wholeCapacity + 1e-6) {
+      throw new AppError(`整箱 ${c.barcode} 对应的商品份额已通过商品码分拣完成，请勿重复扫描`, 409, 'PICK_CODE_EXCEEDS_PICKED')
+    }
   }
 
   const [[{ itemCount }]] = await pool.query(
@@ -189,10 +222,11 @@ async function scanProduct(code, scopeWarehouseIds = null, handoffTaskId = null)
     items.push(...fuzzy)
   }
 
-  // 一次批量查出所有候选任务的盒取货份额（零 N+1），优先命中仍有商品码可分拣份额的任务；
-  // 若全部被盒取货标签占满，则保留首条返回 sortableQty=0 以提示改扫取货码。
+  // 一次批量查出所有候选任务的盒取货份额与已扫整箱份额（零 N+1），优先命中仍有商品码可分拣份额的任务；
+  // 若全部被盒取货标签/已扫整箱占满，则保留首条返回 sortableQty=0 以提示改扫取货码。
   const candidateTaskIds = [...new Set(items.map(c => Number(c.task_id)).filter(n => Number.isFinite(n) && n > 0))]
   const labelTotalMap = new Map()
+  const wholeConfirmedMap = new Map()
   if (candidateTaskIds.length) {
     const [labelRows] = await pool.query(
       `SELECT sl.task_id, wti.product_id, COALESCE(SUM(sl.qty), 0) AS labelTotal
@@ -209,14 +243,36 @@ async function scanProduct(code, scopeWarehouseIds = null, handoffTaskId = null)
         labelTotalMap.set(`${Number(r.task_id)}:${Number(r.product_id)}`, Number(r.labelTotal || 0))
       }
     }
+    const [wholeRows] = await pool.query(
+      `SELECT sbi.task_id, sbi.product_id, COALESCE(SUM(LEAST(sbi.qty, pc.pick_qty)), 0) AS wholeConfirmed
+       FROM sorting_bin_items sbi
+       INNER JOIN (
+         SELECT sl.task_id, sl.container_id, wti.product_id, COALESCE(SUM(sl.qty), 0) AS pick_qty,
+                MAX(CASE WHEN sl.source_container_id IS NOT NULL THEN 1 ELSE 0 END) AS is_pick_label
+         FROM scan_logs sl
+         INNER JOIN warehouse_task_items wti ON wti.id = sl.item_id AND wti.task_id = sl.task_id
+         WHERE sl.task_id IN (?) AND COALESCE(sl.scan_purpose, 1) = 1
+         GROUP BY sl.task_id, sl.container_id, wti.product_id
+       ) pc ON pc.task_id = sbi.task_id AND pc.container_id = sbi.container_id AND pc.product_id = sbi.product_id
+       WHERE sbi.task_id IN (?) AND pc.is_pick_label = 0
+       GROUP BY sbi.task_id, sbi.product_id`,
+      [candidateTaskIds, candidateTaskIds],
+    )
+    for (const r of wholeRows) {
+      if (r.task_id != null && r.product_id != null) {
+        wholeConfirmedMap.set(`${Number(r.task_id)}:${Number(r.product_id)}`, Number(r.wholeConfirmed || 0))
+      }
+    }
   }
 
   let chosen = null
   let fallback = null
   for (const candidate of items) {
     const pickedQty = Number(candidate.picked_qty)
-    const labelTotalQty = labelTotalMap.get(`${Number(candidate.task_id)}:${Number(candidate.product_id)}`) ?? 0
-    const sortableQty = Math.max(0, pickedQty - labelTotalQty)
+    const mapKey = `${Number(candidate.task_id)}:${Number(candidate.product_id)}`
+    const labelTotalQty = labelTotalMap.get(mapKey) ?? 0
+    const wholeConfirmedQty = wholeConfirmedMap.get(mapKey) ?? 0
+    const sortableQty = Math.max(0, pickedQty - labelTotalQty - wholeConfirmedQty)
     if (!fallback) fallback = { item: candidate, labelTotalQty, sortableQty }
     if (sortableQty > 0) {
       chosen = { item: candidate, labelTotalQty, sortableQty }

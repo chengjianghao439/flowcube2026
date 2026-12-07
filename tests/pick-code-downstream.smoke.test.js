@@ -216,7 +216,7 @@ async function main() {
     assert.equal(picks.length, 2, '前置：应有两张取货码')
     assert.ok((await readyApi(sale.taskId)).ok, '前置：ready 失败')
     const [tk] = await dbQuery(pool, 'SELECT sorting_bin_code FROM warehouse_tasks WHERE id=?', [sale.taskId])
-    return { sale, picks, binCode: tk.sorting_bin_code }
+    return { sale, picks, whole, wholeBarcode, binCode: tk.sorting_bin_code }
   }
 
   try {
@@ -620,6 +620,27 @@ async function main() {
       assert.equal(await sortedOf(), 0, '被拒不得产生任何进度')
       const sbi = await dbQuery(pool, 'SELECT COUNT(*) c FROM sorting_bin_items WHERE task_id=?', [t.sale.taskId])
       assert.equal(Number(sbi[0].c), 0, '被拒不得落任何作业记录')
+    })
+    // ── B3a-S15 普通整箱 I 码一码到底分拣：扫整箱 I 码直接分拣且扣减旧商品码份额 ──
+    await check('普通整箱 I 码可直接扫码分拣，分拣后旧商品码与重复扫整箱均被拒绝', async () => {
+      const t = await mixedTaskFixture()
+      const scanWhole = await http.get(`/api/sorting-bins/scan?code=${encodeURIComponent(t.wholeBarcode)}`, { token })
+      assert.ok(scanWhole.ok, `扫普通整箱应能解析归属：${scanWhole.status} ${JSON.stringify(scanWhole.data).slice(0, 220)}`)
+      assert.equal(Number(scanWhole.data?.data?.containerId), Number(t.whole), '应返回普通整箱容器 ID')
+      assert.equal(Number(scanWhole.data?.data?.qty), 50, '普通整箱分拣份额应为 50')
+
+      const sortWhole = await sortDoneRaw(t.sale.taskId, [{ containerId: Number(t.whole), binCode: t.binCode }], key('sort-whole'))
+      assert.ok(sortWhole.ok, `普通整箱按容器码分拣应成功：${sortWhole.status} ${JSON.stringify(sortWhole.data).slice(0, 220)}`)
+
+      // 整箱 50 已扫完 ⇒ 再用旧商品码报 50 必须被拒（不能重复占份额）
+      const dupLegacy = await sortDoneRaw(t.sale.taskId, [{ itemId: t.sale.itemId, sortedQty: 50 }], key('sort-whole-dup-legacy'))
+      assert.ok(!dupLegacy.ok, `整箱已按容器码分拣完，再用旧商品码重报必须拒绝，实际 ${dupLegacy.status}`)
+
+      // 扫完两张取货标签（60+90）后整单推进到待复核(4)
+      assert.ok((await sortDoneRaw(t.sale.taskId, [{ containerId: Number(t.picks[0].id), binCode: t.binCode }], key('sw-p1'))).ok, '标签 60 分拣失败')
+      assert.ok((await sortDoneRaw(t.sale.taskId, [{ containerId: Number(t.picks[1].id), binCode: t.binCode }], key('sw-p2'))).ok, '标签 90 分拣失败')
+      const [st] = await dbQuery(pool, 'SELECT status FROM warehouse_tasks WHERE id=?', [t.sale.taskId])
+      assert.equal(Number(st.status), 4, '整箱+两张标签全部扫 I 码分拣完应推进到待复核(4)')
     })
   } finally {
     // 按**自建 ID** 逐笔合法取消 + 归还：**每个响应都检查**，任何失败计入 `failed`

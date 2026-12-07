@@ -622,7 +622,7 @@ export default function PdaPackPage() {
     // 取货标签（整件 I 码）：整份装入该标签的未装余量，数量由服务端在锁内决定，
     // 这里**不传 qty**——工人扫一张标签就该把这张标签的货全放进去，不是 1 件。
     if (parsed.type === 'container') return submitAdd({ labelBarcode: raw.trim() })
-    if (parsed.type !== 'product' && parsed.type !== 'unknown') { err('扫描商品条码或取货标签'); return 'rejected' }
+    if (parsed.type !== 'product' && parsed.type !== 'unknown') { err('扫描整箱条码、取货标签或商品条码'); return 'rejected' }
     const qtyRes = resolveScanPackQty(raw, packQtyMode, customPackQty, taskDetail.items, packages)
     if (!qtyRes.ok) { err(qtyRes.error); return 'rejected' }
     return submitAdd({ productCode: raw, qty: qtyRes.qty })
@@ -935,7 +935,7 @@ export default function PdaPackPage() {
               onModeChange={setPackQtyMode}
               onCustomQtyChange={setCustomPackQty}
             />
-            <PdaScanner onScan={handleScan} placeholder="扫描商品条码或取货标签" busy={addAction.phase === 'submitting'} disabled={anySubmitBlocked || onlineBlocked || pkgLoading || pkgError} onDuplicate={() => err('重复扫码，请稍候')} />
+            <PdaScanner onScan={handleScan} placeholder="扫描整箱条码、取货标签或商品条码" busy={addAction.phase === 'submitting'} disabled={anySubmitBlocked || onlineBlocked || pkgLoading || pkgError} onDuplicate={() => err('重复扫码，请稍候')} />
           </div>
         )}
         {allBoxesDone ? (

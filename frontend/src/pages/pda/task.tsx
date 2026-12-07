@@ -184,6 +184,13 @@ export default function PdaTaskPage() {
   const [shortageRemark, setShortageRemark] = useState('')
   const [shortageSubmitting, setShortageSubmitting] = useState(false)
   const [wholeCaseSplitHint, setWholeCaseSplitHint] = useState<{ barcode: string; message: string } | null>(null)
+  const [lastPickedReceipt, setLastPickedReceipt] = useState<{
+    barcode: string
+    qty: number
+    productName?: string
+    sourceRemainingAfter?: number
+    printTip?: string
+  } | null>(null)
   const shortageKeyRef = useRef(createRequestKey('shortage'))
   const [scanResolution, setScanResolution] = useState<PdaScanResolution | null>(null)
   const [pendingScan, setPendingScan] = useState<{ requestKey: string; action: 'pick' | 'ready' } | null>(null)
@@ -205,9 +212,11 @@ export default function PdaTaskPage() {
       ? `（原容器余 ${formatQty(Number(picked.source_remaining_after))}）`
       : ''
     let tip = ''
+    let printLabel = ''
     if (picked.print) {
       if (picked.print.queued) {
         tip = '，取货标签已排队'
+        printLabel = '取货标签已排队'
       } else if (picked.print.unprintable) {
         // 按 **reason** 分流；**未知原因不得一律说成「无可用打印机」**
         const rawReason = String(picked.print.reason || '')
@@ -215,8 +224,18 @@ export default function PdaTaskPage() {
           ? '标签渲染失败'
           : (/pick_label source missing/i.test(rawReason) ? '取货记录缺失' : '无可用打印机')
         tip = `；${why}，标签未打印（可在打印记录页补打）`
+        printLabel = `${why}，标签未打印`
       }
     }
+    setLastPickedReceipt({
+      barcode: picked.barcode,
+      qty: amount,
+      productName: name,
+      sourceRemainingAfter: picked.source_remaining_after != null && Number.isFinite(Number(picked.source_remaining_after))
+        ? Number(picked.source_remaining_after)
+        : undefined,
+      printTip: printLabel || undefined,
+    })
     ok(`✓ 已取 ${who}×${amount}，取货码 ${picked.barcode}${remainTip}${tip}`)
   }
 
@@ -426,6 +445,8 @@ export default function PdaTaskPage() {
       const errCode = errObj?.response?.data?.code || errObj?.code || ''
       if (errCode === 'WHOLE_CASE_PARTIAL_PICK_FORBIDDEN' || rawMsg.includes('普通大箱不可直接散拣')) {
         setWholeCaseSplitHint({ barcode: b, message: rawMsg })
+        // 专属引导卡已完整呈现原因与操作按钮，清除通用失败条避免同一提示重复堆叠
+        pickAction.clearError()
       }
       err(rawMsg)
       logError({ taskId, barcode: b, reason: rawMsg })
@@ -505,6 +526,24 @@ export default function PdaTaskPage() {
       onAction={() => navigate('/pda/picking')}
     >
       {recoveryNotice}
+      {lastPickedReceipt && (
+        <div className="w-full rounded-2xl border border-primary/30 bg-primary/5 p-3.5 text-left space-y-1">
+          <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+            <span>本次塑料盒取货码</span>
+            {lastPickedReceipt.printTip && <span className="text-primary">{lastPickedReceipt.printTip}</span>}
+          </div>
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="font-mono text-lg font-bold text-foreground">{lastPickedReceipt.barcode}</span>
+            <span className="text-xs font-medium tabular-nums text-foreground">
+              已取 {formatQty(lastPickedReceipt.qty)}
+              {lastPickedReceipt.sourceRemainingAfter != null ? ` · 原盒余 ${formatQty(lastPickedReceipt.sourceRemainingAfter)}` : ''}
+            </span>
+          </div>
+          {lastPickedReceipt.productName && (
+            <p className="text-xs text-muted-foreground truncate">{lastPickedReceipt.productName}</p>
+          )}
+        </div>
+      )}
       <PdaNextStep
         enabled={canHandoff && nextStatus === WT_STATUS.SORTING}
         required={[PERMISSIONS.SORTING_BIN_VIEW, PERMISSIONS.WAREHOUSE_TASK_SORT]}

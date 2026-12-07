@@ -42,31 +42,36 @@ async function pickLabelTotalQty(conn, taskId, productId) {
  *（见函数内的说明）。有效取货量用**按容器聚合的子查询**而不是直接 JOIN `scan_logs`：
  * 同一容器多条 PICK 行时，直接 JOIN 会让 `sbi` 被重复累计、把 C 放大。
  */
-async function confirmedPickLabelQty(conn, taskId, productId) {
-  // 作业记录 `sbi.qty` 是**历史**值，不会随改单减量收缩（也不该被收缩）。因此这里取
-  // **「该容器历史作业量」与「该容器在本任务的当前有效取货量」的较小者**：
-  // 减量把 PICK 从 150 压到 100 后，`LEAST(150, 100) = 100`，不会拿历史份额去挤后续补拣；
-  // 反过来，正常场景下两者相等，结果与旧口径一致。
-  //
-  // 有效取货量必须**先按容器聚合再 JOIN**（子查询），否则同一容器多条 PICK 行会让
-  // `sbi` 被重复累计、C 被放大。口径与 A（`pickLabelTotalQty`）一致：只认
-  // `scan_purpose=1` 且 `source_container_id` 非空——不认容器历史 `source_ref_type`。
+/**
+ * 已通过容器条码（塑料盒取货标签 + 直接扫整箱 I 码）确认分拣的份额汇总。
+ * - total: 全部容器码已确认分拣份额（塑料盒取货码 + 整箱码）
+ * - label: 其中塑料盒取货码份额（source_container_id 非空）
+ * - whole: 其中普通整箱码份额（source_container_id 为空）
+ */
+async function confirmedContainerSortSummary(conn, taskId, productId) {
   const [rows] = await conn.query(
-    `SELECT COALESCE(SUM(LEAST(sbi.qty, pc.pick_qty)), 0) AS total
+    `SELECT
+       COALESCE(SUM(LEAST(sbi.qty, pc.pick_qty)), 0) AS total,
+       COALESCE(SUM(CASE WHEN pc.is_pick_label = 1 THEN LEAST(sbi.qty, pc.pick_qty) ELSE 0 END), 0) AS label_total,
+       COALESCE(SUM(CASE WHEN pc.is_pick_label = 0 THEN LEAST(sbi.qty, pc.pick_qty) ELSE 0 END), 0) AS whole_total
      FROM sorting_bin_items sbi
      INNER JOIN (
-       SELECT sl.container_id, COALESCE(SUM(sl.qty), 0) AS pick_qty
+       SELECT sl.container_id, COALESCE(SUM(sl.qty), 0) AS pick_qty,
+              MAX(CASE WHEN sl.source_container_id IS NOT NULL THEN 1 ELSE 0 END) AS is_pick_label
        FROM scan_logs sl
        INNER JOIN warehouse_task_items wti ON wti.id = sl.item_id AND wti.task_id = sl.task_id
        WHERE sl.task_id = ? AND wti.product_id = ?
          AND COALESCE(sl.scan_purpose, 1) = 1
-         AND sl.source_container_id IS NOT NULL
        GROUP BY sl.container_id
      ) pc ON pc.container_id = sbi.container_id
      WHERE sbi.task_id = ? AND sbi.product_id = ?`,
     [taskId, productId, taskId, productId],
   )
-  return roundQty(Number(rows[0].total))
+  return {
+    total: roundQty(Number(rows[0]?.total || 0)),
+    label: roundQty(Number(rows[0]?.label_total || 0)),
+    whole: roundQty(Number(rows[0]?.whole_total || 0)),
+  }
 }
 
 /**
@@ -139,22 +144,23 @@ async function planPickCodeSortItem(conn, { taskRow, taskId, entry, itemMap, see
   }
 
   const [picks] = await conn.query(
-    `SELECT item_id, COALESCE(SUM(qty), 0) AS pick_qty
+    `SELECT item_id, COALESCE(SUM(qty), 0) AS pick_qty,
+            MAX(CASE WHEN source_container_id IS NOT NULL THEN 1 ELSE 0 END) AS is_pick_label
      FROM scan_logs
      WHERE task_id = ? AND container_id = ?
        AND COALESCE(scan_purpose, 1) = 1
-       AND source_container_id IS NOT NULL
      GROUP BY item_id`,
     [taskId, containerId],
   )
   if (!picks.length) {
-    throw new AppError(`库存条码 ${c.barcode} 在本任务没有有效的盒取货记录，不能作为取货码分拣`, 409, 'PICK_CODE_NO_PICK_RECORD')
+    throw new AppError(`库存条码 ${c.barcode} 在本任务没有有效的拣货记录，不能作为取货码分拣`, 409, 'PICK_CODE_NO_PICK_RECORD')
   }
   if (picks.length > 1) {
     throw new AppError('该取货码在本任务对应多条明细，无法确定分拣归属', 409, 'PICK_CODE_AMBIGUOUS')
   }
 
   const itemId = Number(picks[0].item_id)
+  const isPickLabel = Boolean(Number(picks[0].is_pick_label))
   const item = itemMap.get(itemId)
   if (!item) throw new AppError('取货码对应的任务明细不属于当前任务', 409, 'PICK_CODE_ITEM_NOT_IN_TASK')
   if (Number(item.product_id) !== Number(c.product_id)) {
@@ -162,13 +168,24 @@ async function planPickCodeSortItem(conn, { taskRow, taskId, entry, itemMap, see
   }
 
   const thisQty = roundQty(Number(picks[0].pick_qty))
-  const existingLabelQty = await confirmedPickLabelQty(conn, taskId, Number(item.product_id))
-  const legacyPortion = roundQty(Math.max(0, Number(item.sorted_qty) - existingLabelQty))
-  const nextSortedQty = roundQty(legacyPortion + existingLabelQty + thisQty)
+  const confirmed = await confirmedContainerSortSummary(conn, taskId, Number(item.product_id))
+  const legacyPortion = roundQty(Math.max(0, Number(item.sorted_qty) - confirmed.total))
+  if (!isPickLabel) {
+    const labelTotalQty = await pickLabelTotalQty(conn, taskId, Number(item.product_id))
+    const wholeCapacity = roundQty(Math.max(0, Number(item.picked_qty) - labelTotalQty))
+    if (roundQty(legacyPortion + confirmed.whole + thisQty) > wholeCapacity) {
+      throw new AppError(
+        `整箱 ${c.barcode} 对应的商品份额已通过商品码分拣（可用整箱份额 ${wholeCapacity}，已按商品码报 ${legacyPortion}，已扫整箱 ${confirmed.whole}，本次 ${thisQty}），请勿重复扫描`,
+        409,
+        'PICK_CODE_EXCEEDS_PICKED',
+      )
+    }
+  }
+  const nextSortedQty = roundQty(legacyPortion + confirmed.total + thisQty)
   // 超量**拒绝**而不是截断到 picked：截掉会让「多出来的量去哪了」无从追查
   if (nextSortedQty > Number(item.picked_qty)) {
     throw new AppError(
-      `该取货码分拣后将超过已拣数量（已拣 ${Number(item.picked_qty)}，已确认取货标签 ${existingLabelQty}，本次 ${thisQty}），请核对实物`,
+      `该取货码分拣后将超过已拣数量（已拣 ${Number(item.picked_qty)}，已确认容器 ${confirmed.total}，本次 ${thisQty}），请核对实物`,
       409,
       'PICK_CODE_EXCEEDS_PICKED',
     )
@@ -323,19 +340,19 @@ async function sortTaskWithinTransaction(conn, id, sortedItems = null, { request
       // 精度校验**原始输入**（最多两位小数 + 整数商品的整数约束），不能先 round 再校验——
       // 那样会把用户填的三位小数静默舍入掉，账面与实际就此分叉。
       await assertQtyPrecision(conn, [{ productId: Number(item.product_id), qty: normalizedSortedQty, label: '分拣数量' }])
-      // 旧商品码只能标**未被盒取货标签占走**的那部分已拣量：上限 = picked - A（A 含尚未分拣的标签）。
+      // 旧商品码只能标**未被盒取货标签及已扫整箱占走**的那部分已拣量：上限 = picked - A - confirmedWhole。
       // 超限直接拒绝，不用 Math.min 静默夹成满量——夹掉会把「标签份额被旧码吞掉」这件事掩盖过去。
       const labelTotalQty = await pickLabelTotalQty(conn, id, Number(item.product_id))
-      const legacyLimitQty = roundQty(pickedQty - labelTotalQty)
+      const confirmed = await confirmedContainerSortSummary(conn, id, Number(item.product_id))
+      const legacyLimitQty = roundQty(Math.max(0, pickedQty - labelTotalQty - confirmed.whole))
       if (normalizedSortedQty > legacyLimitQty) {
         throw new AppError(
-          `分拣数量超过旧商品码可标的份额（已拣 ${pickedQty}，取货标签已占 ${labelTotalQty}，最多可报 ${legacyLimitQty}）`,
+          `分拣数量超过旧商品码可标的份额（已拣 ${pickedQty}，取货标签已占 ${labelTotalQty}${confirmed.whole > 0 ? `，整箱已扫 ${confirmed.whole}` : ''}，最多可报 ${legacyLimitQty}）`,
           400,
         )
       }
-      // 绝对累计量 = 旧码份额 + **已确认**标签份额 C ⇒ 两种来源互不覆盖
-      const confirmedLabelQty = await confirmedPickLabelQty(conn, id, Number(item.product_id))
-      const nextSortedQty = roundQty(normalizedSortedQty + confirmedLabelQty)
+      // 绝对累计量 = 旧码份额 + 已确认容器份额（塑料盒取货码 + 已扫整箱码）⇒ 互不覆盖
+      const nextSortedQty = roundQty(normalizedSortedQty + confirmed.total)
       item.sorted_qty = nextSortedQty
       pendingSortedQty.set(normalizedItemId, nextSortedQty)
     }
@@ -350,9 +367,9 @@ async function sortTaskWithinTransaction(conn, id, sortedItems = null, { request
     const pendingSortedQty = new Map()
     for (const item of allItems) {
       const labelTotalQty = await pickLabelTotalQty(conn, id, Number(item.product_id))
-      const confirmedLabelQty = await confirmedPickLabelQty(conn, id, Number(item.product_id))
-      const legacyPortion = roundQty(Math.max(0, Number(item.picked_qty) - labelTotalQty))
-      pendingSortedQty.set(Number(item.id), roundQty(legacyPortion + confirmedLabelQty))
+      const confirmed = await confirmedContainerSortSummary(conn, id, Number(item.product_id))
+      const legacyPortion = roundQty(Math.max(0, Number(item.picked_qty) - labelTotalQty - confirmed.whole))
+      pendingSortedQty.set(Number(item.id), roundQty(legacyPortion + confirmed.total))
     }
     // 一次批量写回（空集时 flushSortedQty 直接跳过），不再逐行 UPDATE
     await flushSortedQty(conn, id, pendingSortedQty)

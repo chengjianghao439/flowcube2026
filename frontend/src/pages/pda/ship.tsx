@@ -397,7 +397,7 @@ export default function PdaShipPage() {
       <PdaFlash flash={flash} />
 
       <div className="flex-1 overflow-y-auto">
-        <div className="max-w-md mx-auto px-4 py-5 space-y-4">
+        <div className="max-w-md mx-auto px-4 pt-5 pb-10 space-y-4">
           {recoveryNotice}
           {/* 扫码区移至底栏，此处保留加载状态 */}
           {loading && <div className="flex items-center justify-center gap-2 py-1"><PdaLoading size={16} /><span className="text-xs text-muted-foreground">查询中…</span></div>}

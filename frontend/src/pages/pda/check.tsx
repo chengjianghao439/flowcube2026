@@ -256,7 +256,7 @@ export default function PdaCheckPage() {
       return 'rejected'
     }
     if (parseBarcode(b).type !== 'container') {
-      err('扫描库存条码')
+      err('请扫描库存条码或取货码（I…）')
       return 'rejected'
     }
     try {
@@ -420,7 +420,7 @@ export default function PdaCheckPage() {
       </div>
 
       <PdaBottomBar>
-        <PdaScanner onScan={handleScan} placeholder="扫描库存条码" busy={scanMut.isPending} disabled={scanMut.isPending || checkAction.submitBlocked} onDuplicate={() => err('重复扫码，请稍候')} />
+        <PdaScanner onScan={handleScan} placeholder="扫描库存条码或取货码（I…）" busy={scanMut.isPending} disabled={scanMut.isPending || checkAction.submitBlocked} onDuplicate={() => err('重复扫码，请稍候')} />
       </PdaBottomBar>
 
     </div>
