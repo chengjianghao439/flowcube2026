@@ -213,3 +213,55 @@ test('当前包裹不得用其它任务的成功回执显示完成页', async ()
   await act(async () => { await new Promise(r => setTimeout(r, 10)) })
   expect(host.textContent).not.toContain('本任务出库完成')
 })
+
+test('直连电子面单未取号时禁用确认出库，点击刷新变为已取号后展示单号并允许出库', async () => {
+  const singleBoxPending = {
+    ...twoBoxShipInfo('L000001'),
+    packages: [twoBoxShipInfo('L000001').packages[0]],
+    directWaybillSummary: {
+      isDirectCarrier: true,
+      waybillEnabled: true,
+      requiresClosure: true,
+      carrierName: '顺丰直连',
+      platformCode: 'sf',
+      ready: false,
+      status: 'pending' as const,
+      totalCount: 1,
+      fetchedCount: 0,
+      pendingCount: 1,
+      failedCount: 0,
+      trackingNos: [],
+      errorMessage: null,
+      waybills: [],
+    },
+  }
+  const singleBoxReady = {
+    ...singleBoxPending,
+    directWaybillSummary: {
+      ...singleBoxPending.directWaybillSummary,
+      ready: true,
+      status: 'ready' as const,
+      fetchedCount: 1,
+      pendingCount: 0,
+      trackingNos: ['SF88888888'],
+    },
+  }
+  api.pkg
+    .mockResolvedValueOnce(singleBoxPending)
+    .mockResolvedValueOnce(singleBoxReady)
+
+  await scanBox('L000001')
+  expect(host.textContent).toContain('直连电子面单 · 顺丰直连')
+  expect(host.textContent).toContain('仍在取号中')
+  const blockedBtn = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('直连面单未就绪')) as HTMLButtonElement | undefined
+  expect(blockedBtn?.disabled).toBe(true)
+
+  const refreshBtn = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('刷新运单状态')) as HTMLButtonElement | undefined
+  expect(refreshBtn).toBeDefined()
+  await act(async () => { refreshBtn!.click() })
+  await act(async () => { await new Promise(r => setTimeout(r, 10)) })
+
+  expect(host.textContent).toContain('SF88888888')
+  const confirmBtn = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('确认本任务出库')) as HTMLButtonElement | undefined
+  expect(confirmBtn?.disabled).toBe(false)
+})

@@ -46,7 +46,7 @@
     "smoke:print-barcode-void-receipt": "node tests/print-barcode-void-receipt.smoke.test.js",
     "smoke:print-template-preview": "node tests/print-template-preview.smoke.test.js",
     "test:oplog": "node tests/oplogger.test.js",
-    "test:direct-express": "node --test tests/direct-express.test.js tests/direct-express-worker.test.js tests/carrier-account-binding.test.js tests/direct-express-config.test.js",
+    "test:direct-express": "node --test tests/direct-express.test.js tests/direct-express-worker.test.js tests/carrier-account-binding.test.js tests/direct-express-config.test.js tests/batch1-credit-dispatch-and-waybill-closure.test.js",
     "smoke:direct-express": "node tests/direct-express.smoke.test.js",
     "check:direct-express": "node scripts/check-direct-express.cjs",
     "test:document-activity": "node --test tests/document-activity.test.js",

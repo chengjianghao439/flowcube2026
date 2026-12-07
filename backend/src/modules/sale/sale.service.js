@@ -27,6 +27,7 @@ const { assertQtyPrecision, loadQtyPolicies } = require('../../utils/qtyPrecisio
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
 const { getCustomerCreditUsed } = require('../../utils/creditExposure')
 const creditOverrideSvc = require('../credit-overrides/credit-overrides.service')
+const { assertCreditWithinLimit } = require('./sale.credit')
 const { assertStatusAction } = require('../../constants/documentStatusRules')
 const { SALE_STATUS, SALE_STATUS_NAME } = require('../../constants/saleOrderStatus')
 const { SETTLEMENT_TYPE } = require('../../constants/settlementType')
@@ -1016,7 +1017,9 @@ async function ship(id, operator, { itemIds = null, items = null, scopeWarehouse
     const commercialInput = {commercialModel,expectedRevision}
     commercialStore.assertModel(orderRow,commercialInput)
     commercialStore.assertRequestKey(orderRow.commercial_model,requestKey)
-    const [authRows] = await conn.query('SELECT warehouse_id FROM sale_order_items WHERE order_id=?',[id])
+    // 范围仍在重放前校验，且使用当前读 + order_id 索引：避免在客户行锁前建立旧 RR 快照，
+    // 确保并发授信校验读到已提交敞口，并与占库保持一致的锁序与索引策略。
+    const [authRows] = await conn.query('SELECT warehouse_id FROM sale_order_items FORCE INDEX (idx_order_id) WHERE order_id=? FOR SHARE',[id])
     for (const r of authRows) assertInScope(scopeWarehouseIds,r.warehouse_id ?? orderRow.warehouse_id,'销售单')
     const requestState = await beginOperationRequest(conn, {
       requestKey,
@@ -1040,6 +1043,28 @@ async function ship(id, operator, { itemIds = null, items = null, scopeWarehouse
         [id],
       )
       if (pendingTasks.length) throw new AppError('请先完成仓库取消或改单确认，再发起出库', 409, 'SALE_DISPATCH_EXECUTION_PENDING')
+    }
+
+    // 授信硬闸门（发送库房前最终拦截）：锁客户行串行化并发敞口校验，
+    // 未通过授信或有效超额审批的单据禁止建仓库任务；单据进入库房后出库不再因授信卡月台。
+    if (orderRow.customer_id != null) {
+      const creditOverrideResult = await assertCreditWithinLimit(
+        conn,
+        orderRow.customer_id,
+        getNetOrderAmount(orderRow.total_amount, orderRow.discount_amount),
+        operator,
+        Number(orderRow.id),
+        { orderRow, actionLabel: '发送库房出库' },
+      )
+      if (creditOverrideResult?.approvedOverrideId != null) {
+        const { approvedOverrideId, creditLimit, used, thisOrder, overBy } = creditOverrideResult
+        await appendSaleEvent(
+          conn, id, 'credit_override', '派发超额授信放行',
+          `额度 ${creditLimit}，已用 ${used}，本单 ${thisOrder}，超出 ${overBy}，已批准放行申请单 CO#${approvedOverrideId} 放行`,
+          operator,
+          { creditLimit, used, thisOrder, overBy, via: 'approved_override', approvedOverrideId },
+        )
+      }
     }
 
     const commercialBatch = orderRow.commercial_model === 'kit-v1' ? await commercialDispatch.select(conn,orderRow,commercialGroups,scopeWarehouseIds) : null
@@ -1685,6 +1710,7 @@ module.exports = {
   rebindExpectedPurchase,
   releaseStock,
   ship,
+  assertCreditWithinLimit,
   cancel,
   deleteOrder,
   syncPickingByWarehouseTaskWithinTransaction,

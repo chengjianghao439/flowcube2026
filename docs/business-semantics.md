@@ -1,5 +1,10 @@
 # 核心业务语义
 
+## 2026-12-07 订单派发授信前移与直连快递出库强闭合（`codex/fulfillment-batch1-credit-waybill`）
+
+- **授信硬闸门前移至发送库房前（出库确认不再拦授信）**：`sale.credit.js` 抽出共用 `assertCreditWithinLimit`；`sale.service.js` `ship()` 在 `sale_orders` 锁、物料仓 `FORCE INDEX (idx_order_id) FOR SHARE` 当前读与挂起态核对之后、现货硬闸门与建仓库任务之前强制校验客户授信额度与有效超额审批，未通过直接 `409 CREDIT_LIMIT_EXCEEDED` 阻止下发库房（避免超额单白走拣货/打包/直连打单流程）。单据通过授信进入库房后，PDA 出库确认（`warehouse-tasks.ship.js` `shipWithinTransaction`）不再拦截授信、不再锁 `sale_customers`，避免打包贴单后卡死出库月台。
+- **直连快递电子面单出库强闭合与 PDA 展示**：`logistics.direct-closure.js` 新增 `queryTaskDirectWaybillSummary` 与 `assertTaskDirectWaybillClosure`。对启用直连电子面单（`platform_code IN ('sf','deppon')` 且 `waybill_enabled = 1`）的 `sale_out` 任务，PDA 扫箱码（`packages.service.getByBarcode`）与任务详情（`warehouse-tasks.query.findById`）透出 `directWaybillSummary`，出库确认前强校验全部非作废直连运单已取号成功（`status = 3` 且 `tracking_no` 非空），否则返回 `409 DIRECT_WAYBILL_PENDING` / `DIRECT_WAYBILL_FAILED` / `DIRECT_WAYBILL_MISSING`；PDA 出库页（`pda/ship.tsx`）直观展示运单状态、单号并提供刷新入口。非直连或已暂停直连承运商、以及退货出库任务不受拦截。回归接入 `npm run test:direct-express`、`npm run test:approval-list-batches` 与 `frontend/src/pages/pda/ship.test.tsx`。
+
 ## 2026-12-05 财务全链路退货解耦与入库运费去向语义（`codex/finance-full-loop`）
 
 - **退货与退款解耦（先退货、后转信用余额，自由退款或抵扣）**：销售退货与采购退货执行时允许 `paid_amount > new_total` 不再 409 硬阻断仓库收货/出库；退货按实际合格量冲减账款总额后，超出净额的已收/已付自动留痕为 `excessPaidAmount`（`balance` 夹断至 0），财务可在账款页一键「转客户预收 / 供应商预付余额（`POST /api/payments/:id/convert-excess-to-advance`，零现金流，可抵扣后续订单）」，或发起现金退款（客户退款单强制制单与确认分离，供应商退款放开 `PR status IN (1, 2, 3)` 并修复 `findById` 状态误判）。

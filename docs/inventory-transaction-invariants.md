@@ -1,5 +1,10 @@
 # 库存 / 事务 / 幂等不变量
 
+### 2026-12-07 批次 1：派发授信锁序与出库直连运单当前读
+
+- `sale.service.js` `ship()` 校验物料仓范围改为 `SELECT warehouse_id FROM sale_order_items FORCE INDEX (idx_order_id) WHERE order_id=? FOR SHARE`，与 `reserveStock` 保持完全一致的锁序与索引策略（`sale_orders X → disposal_handling_links S → sale_order_items(idx_order_id) S → operation_requests → warehouse_tasks S → sale_customers X → inventory_stock`），避免在客户行锁之前建立旧 RR 快照导致并发双放行或覆盖索引 gap 锁死锁。
+- `warehouse-tasks.ship.js` `shipWithinTransaction()` 移除 `sale_customers FOR UPDATE` 与出库授信拦截，消除同客户多单并发出库的客户行锁争用；在 `!isReturnOut` 分支的 `assertTaskPackagePrintClosure` 之后增加 `assertTaskDirectWaybillClosure(conn, id)`（已持任务 X 锁后对 `logistics_waybills` 执行 `FOR SHARE` 当前读，遵循既有 `warehouse_tasks → logistics_waybills` 锁序）。
+
 授信待审过期不产生占库授权，也不自动取消原申请或释放既有预占。重申与审批沿销售单锁串行，证明锁及商业明细锁取得后再按数据库当前时间判断截止；等待锁跨过截止时间不能沿用SQL开始时的NOW。旧申请实例、节点和审计保持，较新申请成为永久替代事实，后续取消不复活旧节点。占库弹窗只使用本单预览已经按整单仓范围核过的逐商品仓库选项，不额外读取需要warehouse.view的全局目录；实际占库仍由原服务端权限与库存事务独立判定。
 
 > **来源**：本文件由 `AGENTS.md` 的 §6 迁出（2026-09-19 文档体系重构，原文见 `docs/agents-md-archive-2026-09-19.md`），内容为无损搬运。

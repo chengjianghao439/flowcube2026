@@ -6,12 +6,11 @@ const AppError = require('../../utils/AppError')
 const { moveStock, MOVE_TYPE } = require('../../engine/inventoryEngine')
 const { unlockContainersByTask } = require('../../engine/containerEngine')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
-const { getCustomerCreditUsed } = require('../../utils/creditExposure')
 const { isValidTransition, assertWarehouseTaskAction } = require('../../constants/warehouseTaskStatus')
 const { WT_EVENT, record: recordEvent } = require('./warehouse-task-events.service')
 const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
-const creditOverrideSvc = require('../credit-overrides/credit-overrides.service')
-const { getNetOrderAmount, getOutstandingOrderAmount } = require('../sale/sale.contracts')
+const { assertCreditWithinLimit } = require('../sale/sale.credit')
+const { assertTaskDirectWaybillClosure } = require('../logistics/logistics.direct-closure')
 const {
   logSideEffectFailure,
   assertTaskPickScanClosure,
@@ -25,54 +24,10 @@ const { findById } = require('./warehouse-tasks.query')
 const { peekPurchaseReturn, lockPurchaseReturn } = require('../returns/returns.purchase-lock')
 
 /**
- * 出库信用复查（审计 4.8）。客户行 FOR UPDATE 锁住，防止同客户并发出库都读到旧已用值。
- * 其它订单已用额度 + 本单折后未收敞口 > 限额时拦截（只有有效已批准申请可例外）。
- * 抽成独立函数便于单测。
- */
-async function assertCreditWithinLimit(conn, customerId, thisOrderAmount, operator, excludeSaleOrderId = null, { hideCreditAmounts = false } = {}) {
-  const [[cust]] = await conn.query(
-    'SELECT id, credit_limit FROM sale_customers WHERE id = ? FOR UPDATE',
-    [customerId],
-  )
-  if (!cust || cust.credit_limit == null) return // 无信用额度限制则放行
-  const used = await getCustomerCreditUsed(conn, customerId, { excludeSaleOrderId })
-  let paidAmount = 0
-  if (excludeSaleOrderId != null) {
-    const [[receivable]] = await conn.query(
-      'SELECT paid_amount FROM payment_records WHERE type = 2 AND order_id = ? LIMIT 1',
-      [Number(excludeSaleOrderId)],
-    )
-    paidAmount = Number(receivable?.paid_amount) || 0
-  }
-  const thisOrder = getOutstandingOrderAmount(thisOrderAmount, 0, paidAmount)
-  const limit = Number(cust.credit_limit)
-  if (used + thisOrder > limit) {
-    const overBy = Math.round((used + thisOrder - limit) * 100) / 100
-    const [[order]] = excludeSaleOrderId == null ? [[]] : await conn.query('SELECT * FROM sale_orders WHERE id=? FOR SHARE', [Number(excludeSaleOrderId)])
-    const allowOverride = order && await creditOverrideSvc.hasApprovedOverride(excludeSaleOrderId, { conn, order, customerId, creditLimit: limit, thisAmount: getNetOrderAmount(order.total_amount, order.discount_amount), overAmount: overBy, explainInvalid: true })
-    if (!allowOverride) {
-      if (hideCreditAmounts) {
-        throw new AppError(
-          '客户信用额度不足，无法出库。请联系销售或财务先收款或申请超额审批后重试',
-          409,
-          'CREDIT_LIMIT_EXCEEDED',
-        )
-      }
-      throw new AppError(
-        `客户信用额度不足，无法出库（已用 ${used} + 本单 ${thisOrder} > 限额 ${limit}，超出 ${overBy}）。请先收款或申请超额审批后重试`,
-        409,
-        'CREDIT_LIMIT_EXCEEDED',
-        { creditLimit: limit, used, thisOrder, overBy },
-      )
-    }
-  }
-}
-
-/**
  * 调用方持有事务。仓库扣库存和更新任务，销售与退货命令回写各自单据。
  * 仓库出库回执最后写入，仍由公开 ship 入口提交。
  */
-async function shipWithinTransaction(conn, id, operator, saleData, { requestKey, scopeWarehouseIds = null, pdaWarehouseId = null, hideCreditAmounts = false, taskIdentity, purchaseReturnIdentity } = {}) {
+async function shipWithinTransaction(conn, id, operator, saleData, { requestKey, scopeWarehouseIds = null, pdaWarehouseId = null, taskIdentity, purchaseReturnIdentity } = {}) {
   const saleOrderId = saleData?.saleOrderId ?? null
   let { warehouseId, items, totalAmount } = saleData || {}
   // The wrapper's early identity check is repeated for direct internal callers;
@@ -93,10 +48,6 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
       columns: 'id, status, order_no, customer_id, total_amount, discount_amount, cash_policy, commercial_model, commercial_revision, warehouse_id, disposal_handling_link_id',
       entityName: '销售单',
     })
-    // Establish the customer serialization gate before any RR consistent read.
-    // Otherwise a waiting shipment could retain exposure from before another
-    // order committed its reservation. No stock or other order row is locked here.
-    if (saleRow.customer_id != null) await conn.query('SELECT id, credit_limit FROM sale_customers WHERE id=? FOR UPDATE',[saleRow.customer_id])
   }
 
   const taskRow = await lockStatusRow(conn, {
@@ -214,6 +165,7 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
     await assertTaskCheckScanClosure(conn, id)
     await assertTaskPackagingClosure(conn, id)
     await assertTaskPackagePrintClosure(conn, id)
+    await assertTaskDirectWaybillClosure(conn, id)
   }
 
   // SO 状态校验：放在任务级前置校验之后，保持「拣货退回中/改单中」优先报错的既有契约；
@@ -231,20 +183,8 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
   const ordinaryReturnContext = saleRow && saleRow.commercial_model !== 'kit-v1'
     ? await require('../sale/sale.ordinary-return-money').prepareShipment(conn, saleRow) : null
 
-  // 出库环节信用复查（审计 4.8）：占库时校验过一次，但占库到出库之间
-  // 客户可能又开了新单、或未清应收变多，额度可能已经超限——出库确认是货物
-  // 真正离开仓库的时点，此时复查比占库时更贴近「钱能不能收回来」。
-  // 口径与占库一致；排除本单后再加回本单折后未收敞口，避免分批出库重复计算。
-  if (saleRow && saleRow.customer_id != null) {
-    await assertCreditWithinLimit(
-      conn,
-      saleRow.customer_id,
-      getNetOrderAmount(saleRow.total_amount, saleRow.discount_amount),
-      operator,
-      saleRow.id,
-      { hideCreditAmounts },
-    )
-  }
+  // 授信硬拦截已前移至「销售单发送库房（sale.service.ship）」之前执行；
+  // 订单进入库房并完成拣货、打包、贴单后，PDA 出库确认不再因授信卡死月台。
 
   // 与占库侧（sale.service.reserveStock）保持同一加锁顺序：moveStock 会对
   // inventory_stock 行加 FOR UPDATE，多个任务并发出库时若商品顺序不一致会互相等待成死锁。

@@ -100,7 +100,8 @@ const WT_STATUS_TERMINAL = [WT_STATUS.SHIPPED, WT_STATUS.CANCELLED]
  * │              │ [内] 清空 sorting_bin_id / sorting_bin_code                   │
  * ├──────────────┼──────────────────────────────────────────────────────────────┤
  * │ SHIPPED(7)   │ 由 warehouse-tasks.ship.js 执行，实际时序（已对代码逐条核对）： │
- * │              │ [前] 1. 信用额度校验 assertCreditWithinLimit                   │
+ * │              │ [前] 1. 直连快递电子面单闭合 assertTaskDirectWaybillClosure   │
+ * │              │         （授信已前移至发送库房 sale.ship 前，出库不再拦截）   │
  * │              │ [前] 2. FIFO 扣减库存（moveStock，按 productId 升序避免死锁）  │
  * │              │ [前] 3. 销售单发货同步 + 应收全量重算                          │
  * │              │        （syncShippedByWarehouseTaskWithinTransaction，含       │
@@ -135,8 +136,8 @@ const WT_ON_ENTER_ACTIONS = Object.freeze({
   [WT_STATUS.CHECKING]:  ['updateSortedQty'],
   [WT_STATUS.PACKING]:   [],
   [WT_STATUS.SHIPPING]:  ['autoTriggerByPackDone', 'releaseSortingBin'],  // [前] 推进；sorting_bin 字段在 CAS 内清空
-  // [前] 校验/扣减/重算 → [内] shipped_at → [后] 解锁容器 + 固化 cost_snapshot + 事件
-  [WT_STATUS.SHIPPED]:   ['assertCreditWithinLimit', 'syncSaleOrderStatus:4', 'recomputeReceivable', 'unlockContainers', 'snapshotCost', 'recordShipDoneEvent'],
+  // [前] 运单闭合/扣减/重算 → [内] shipped_at → [后] 解锁容器 + 固化 cost_snapshot + 事件
+  [WT_STATUS.SHIPPED]:   ['syncSaleOrderStatus:4', 'recomputeReceivable', 'unlockContainers', 'snapshotCost', 'recordShipDoneEvent'],
   [WT_STATUS.CANCELLED]: ['releaseSortingBin', 'unlockContainers', 'releaseReservation', 'cancelPackages', 'cancelPackagePrintJobs'],
 })
 
@@ -188,7 +189,7 @@ const WT_ON_EXIT_ACTIONS = Object.freeze({
   [WT_STATUS.SORTING]:   ['validateSortedQty'],           // 不满足则中止推进
   [WT_STATUS.CHECKING]:  ['updateCheckedQty', 'validateCheckedQty'],  // 不满足则中止推进
   [WT_STATUS.PACKING]:   ['validatePackageHasItems', 'validateAllPackagesDone'],  // 不满足则中止推进
-  [WT_STATUS.SHIPPING]:  ['deductStock'],                 // [前] 同事务内 CAS 之前的前置扣减，失败则整笔回滚
+  [WT_STATUS.SHIPPING]:  ['assertTaskDirectWaybillClosure', 'deductStock'], // [前] 同事务内 CAS 之前的前置校验与扣减，失败则整笔回滚
   [WT_STATUS.SHIPPED]:   [],
   [WT_STATUS.CANCELLED]: [],
 })

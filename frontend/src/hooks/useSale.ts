@@ -63,7 +63,13 @@ export const useReserveSale = (saleId?:number | null) => useOrdinaryMutation<Res
   toast.error(e instanceof Error?e.message:'占库结果待确认，请查询原操作')
 })
 export const useReleaseSale = (saleId?:number | null) => useOrdinaryMutation<ReleaseVariables>(saleId,'release',v=>v.items?.length?{items:v.items}:{})
-export const useShipSale = (saleId?:number | null) => useOrdinaryMutation<ShipVariables>(saleId,'ship',v=>v.items?.length?{items:v.items}:{})
+export const useShipSale = (saleId?:number | null) => useOrdinaryMutation<ShipVariables>(saleId,'ship',v=>v.items?.length?{items:v.items}:{},e=>{
+  if(e instanceof ApiClientError && e.code==='CREDIT_LIMIT_EXCEEDED'){
+    toast.error(e.message || '客户授信额度不足，无法发送库房。请先收款或在超额放行申请中提交审批，批准后再发送库房')
+    return
+  }
+  toast.error(e instanceof Error?e.message:'发起出库结果待确认，请查询原操作')
+})
 
 export const useCancelSale = (scope?: string) => {
   const invalidate = useInvalidate()

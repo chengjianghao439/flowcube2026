@@ -185,6 +185,34 @@ export const printPackageLabelApi = (packageId: number, requestKey?: string, con
     },
   })
 
+export interface DirectWaybillItem {
+  id: number
+  waybillNo: string
+  status: number
+  statusLabel: string
+  statusTone?: 'draft' | 'active' | 'warning' | 'success' | 'danger' | 'info'
+  trackingNo: string | null
+  trackingNumbers: string[]
+  errorMessage: string | null
+}
+
+export interface DirectWaybillSummary {
+  isDirectCarrier: boolean
+  waybillEnabled: boolean
+  requiresClosure: boolean
+  carrierName: string | null
+  platformCode: string | null
+  ready: boolean
+  status: 'not_applicable' | 'ready' | 'pending' | 'failed' | 'missing'
+  totalCount: number
+  fetchedCount: number
+  pendingCount: number
+  failedCount: number
+  trackingNos: string[]
+  errorMessage: string | null
+  waybills: DirectWaybillItem[]
+}
+
 export interface PackageShipInfo {
   packageId: number
   barcode: string
@@ -211,6 +239,7 @@ export interface PackageShipInfo {
     recentError: string | null
     recentPrinter: string | null
   }
+  directWaybillSummary?: DirectWaybillSummary
   packages: Package[]
 }
 

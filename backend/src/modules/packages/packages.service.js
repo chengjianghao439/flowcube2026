@@ -15,6 +15,7 @@ const { WT_EVENT, record: recordEvent } = require('../warehouse-tasks/warehouse-
 const { getInboundClosureThresholds } = require('../../utils/inboundThresholds')
 const { buildPackagePrintSummary } = require('../../utils/printSummary')
 const logisticsSvc = require('../logistics/logistics.service')
+const { queryTaskDirectWaybillSummary } = require('../logistics/logistics.direct-closure')
 
 // ─── 查询任务下所有箱子（含明细）────────────────────────────────────────────
 async function listByTask(taskId, scopeWarehouseIds = null) {
@@ -994,6 +995,7 @@ async function getByBarcode(barcode, scopeWarehouseIds = null) {
   const printSummary = buildPackagePrintSummary(printRows, activePkgs.length, {
     timeoutMinutes: inboundThresholds.printTimeoutMinutes,
   })
+  const directWaybillSummary = await queryTaskDirectWaybillSummary(pool, pkg.warehouse_task_id)
 
   return {
     packageId:        pkg.id,
@@ -1009,6 +1011,7 @@ async function getByBarcode(barcode, scopeWarehouseIds = null) {
     taskStatus:       pkg.task_status,
     taskStatusName:   WT_STATUS_NAME[Number(pkg.task_status)] ?? null,
     printSummary,
+    directWaybillSummary,
     packages:         allPkgs,
   }
 }

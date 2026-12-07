@@ -2,12 +2,12 @@
 'use strict'
 
 /**
- * 出库环节信用复查回归测试（审计 4.8）。
+ * 销售发送库房前信用复查回归测试（审计 4.8，批次 1 前移至 sale.ship 派发前）。
  *   node tests/credit-outbound.smoke.test.js
  *
- * 占库时校验过信用，但占库→出库之间客户可能又开新单/未清应收变多，额度可能已超限。
- * 出库确认是货物真正离仓的时点，此时复查比占库更贴近「钱能不能收回来」。
- * 本测试直接调 ship 的 assertCreditWithinLimit（抽出的独立函数）：
+ * 占库时校验过信用，但占库→派发库房之间客户可能又开新单/未清应收变多，额度可能已超限。
+ * 发送库房前（sale.service.ship）硬拦截授信，单据入库打包贴单后 PDA 出库确认不再因授信卡月台。
+ * 本测试直接调 sale.credit 的 assertCreditWithinLimit（抽出的独立函数）：
  *
  *   1. 客户有信用额度且未超限 → 放行
  *   2. 客户信用超限且操作者无 override 权限 → 拦（CREDIT_LIMIT_EXCEEDED）
@@ -21,7 +21,7 @@ const {
   prepareSmokeContext,
   randomRef,
 } = require('./helpers/smokeTestKit')
-const { assertCreditWithinLimit } = require('../backend/src/modules/warehouse-tasks/warehouse-tasks.ship')
+const { assertCreditWithinLimit } = require('../backend/src/modules/sale/sale.credit')
 
 async function main() {
   const log = createLogger()
