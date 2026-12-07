@@ -1,5 +1,10 @@
 # 核心业务语义
 
+## 2026-12-07 批次 2：普通大箱散拣即时扣原箱拆码（方案 A，`codex/fulfillment-batch1-credit-waybill`）
+
+- **大箱散拣即时扣减原箱且不锁原箱**：普通销售出库（`sale_out`）对普通库存大箱（`container_type = 1`）做**部分取货（`qty < remaining_qty`）**时，与塑料盒取货统一走 `containerEngine.extractContainerToTask`：同事务扣减原大箱 `remaining_qty`（保持 `ACTIVE` 且 `locked_by_task_id = NULL`，其余现货立即可供其他订单拣货，根治热点 SKU 独占锁堵车），拆出锁定给本任务的新 `I` 取货码（`source_ref_type = 'container_partial_pick'`，继承真实批次/效期或混批标记），经 `syncStockFromContainers` 保持总库存守恒，写入 `scan_logs`（`source_container_id = 原大箱 ID`）并入队打印 `pick_label`（type 11）。**整箱全量取货（`qty === remaining_qty`）**保持原 `lockContainer` 直接锁原箱路径，不多打冗余标签；采购退货与销售退货返货保持原路径。
+- **下游全链路闭环**：分拣、复核、装箱配额及取消/改单归还均按 `scan_logs.source_container_id IS NOT NULL` 判定取货标签，天然闭环；`labelVariables.js` 与 `print-jobs.label-command.js` 补打分流同步覆盖 `plastic_box_pick` 与 `container_partial_pick`；PDA 拣货页（`pda/task.tsx`）回显新取货码、原容器余量及取货标签排队状态。回归接入 `npm run test:inventory-lock-order`、`tests/concurrency-guards.smoke.test.js` 与 `frontend/src/pages/pda/task.test.tsx`。
+
 ## 2026-12-07 订单派发授信前移与直连快递出库强闭合（`codex/fulfillment-batch1-credit-waybill`）
 
 - **授信硬闸门前移至发送库房前（出库确认不再拦授信）**：`sale.credit.js` 抽出共用 `assertCreditWithinLimit`；`sale.service.js` `ship()` 在 `sale_orders` 锁、物料仓 `FORCE INDEX (idx_order_id) FOR SHARE` 当前读与挂起态核对之后、现货硬闸门与建仓库任务之前强制校验客户授信额度与有效超额审批，未通过直接 `409 CREDIT_LIMIT_EXCEEDED` 阻止下发库房（避免超额单白走拣货/打包/直连打单流程）。单据通过授信进入库房后，PDA 出库确认（`warehouse-tasks.ship.js` `shipWithinTransaction`）不再拦截授信、不再锁 `sale_customers`，避免打包贴单后卡死出库月台。

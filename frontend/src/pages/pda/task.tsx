@@ -37,14 +37,15 @@ import { stateConfirmedMessage, taskReachedStatus } from '@/lib/pdaCriticalState
 import { formatPdaActionError, formatPdaErrorMessage, PDA_INVENTORY_NOT_FOUND } from '@/utils/displayFormatters'
 
 /**
- * 拣货扫码回执（批 B1/B2）：`picked` 仅在「扫盒取货」分支出现——新取货码 + 数量 + 打印状态。
- * 旧「扫整件 I」路径没有该字段，前端据此保持原提示不变（窄改，不改公共 PDA 语义）。
+ * 拣货扫码回执：`picked` 在拆零取货（扫塑料盒 / 普通大箱散拣）分支出现——新取货码 + 数量 + 原容器余量 + 打印状态。
+ * 整箱拿走（qty === remaining_qty）仍直接锁原容器，没有该字段，前端保持原提示不变。
  */
 interface PickScanResult {
   id: number
   picked?: {
     barcode: string
     qty: number
+    source_remaining_after?: number
     print: { queued: boolean; unprintable: boolean; reason: string | null } | null
   }
 }
@@ -171,13 +172,16 @@ export default function PdaTaskPage() {
    * 不能拿任务状态去推断某张取货标签是否已排队；缺设备与渲染失败按 **reason** 分开说。
    */
   function notifyPickResult(
-    picked: { barcode: string; qty: number; print: { queued: boolean; unprintable: boolean; reason: string | null } | null },
+    picked: { barcode: string; qty: number; source_remaining_after?: number; print: { queued: boolean; unprintable: boolean; reason: string | null } | null },
     name?: string,
     qty?: number,
   ) {
     const who = name ? `${name} ` : ''
     const num = Number(qty)
     const amount = Number.isFinite(num) && num > 0 ? num : picked.qty
+    const remainTip = picked.source_remaining_after != null && Number.isFinite(Number(picked.source_remaining_after))
+      ? `（原容器余 ${formatQty(Number(picked.source_remaining_after))}）`
+      : ''
     let tip = ''
     if (picked.print) {
       if (picked.print.queued) {
@@ -191,7 +195,7 @@ export default function PdaTaskPage() {
         tip = `；${why}，标签未打印（可在打印记录页补打）`
       }
     }
-    ok(`✓ 已取 ${who}×${amount}，取货码 ${picked.barcode}${tip}`)
+    ok(`✓ 已取 ${who}×${amount}，取货码 ${picked.barcode}${remainTip}${tip}`)
   }
 
   const pickAction = useCriticalPdaAction<PickScanResult>({
@@ -316,9 +320,9 @@ export default function PdaTaskPage() {
     // 成功提示要回显「商品 + 数量」，工人才能自查是否扫对（2026-09-19 文案审计）
     let pickedName = b
     let pickedQty = 0
-    // 扫盒取货（批 B1/B2）的额外回执：新取货码 + 数量 + 打印状态；
-    // 旧「扫整件 I」路径没有该字段（picked 为 undefined），保持原提示不变。
-    let pickedBox: { barcode: string; qty: number; print: { queued: boolean; unprintable: boolean; reason: string | null } | null } | null = null
+    // 拆零取货（塑料盒 / 普通大箱散拣）的额外回执：新取货码 + 数量 + 原容器余量 + 打印状态；
+    // 整箱拿走路径没有该字段（picked 为 undefined），保持原提示不变。
+    let pickedBox: { barcode: string; qty: number; source_remaining_after?: number; print: { queued: boolean; unprintable: boolean; reason: string | null } | null } | null = null
     try {
       // 从推荐数据里找 item
       const items = sugData?.items ?? []
@@ -346,7 +350,7 @@ export default function PdaTaskPage() {
         }
         if (scanResult.kind === 'success' && scanResult.data?.picked) {
           const p = scanResult.data.picked
-          pickedBox = { barcode: p.barcode, qty: p.qty, print: p.print ?? null }
+          pickedBox = { barcode: p.barcode, qty: p.qty, source_remaining_after: p.source_remaining_after, print: p.print ?? null }
         }
         await qc.invalidateQueries({ queryKey: ['pda-task', taskId] })
       } else {
@@ -368,7 +372,7 @@ export default function PdaTaskPage() {
         }
         if (scanResult.kind === 'success' && scanResult.data?.picked) {
           const p = scanResult.data.picked
-          pickedBox = { barcode: p.barcode, qty: p.qty, print: p.print ?? null }
+          pickedBox = { barcode: p.barcode, qty: p.qty, source_remaining_after: p.source_remaining_after, print: p.print ?? null }
         }
         await qc.invalidateQueries({ queryKey: ['pda-task', taskId] })
       }

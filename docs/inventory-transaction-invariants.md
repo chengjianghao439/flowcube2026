@@ -1,5 +1,10 @@
 # 库存 / 事务 / 幂等不变量
 
+### 2026-12-07 批次 2：大箱散拣拆零取货锁序与守恒
+
+- `containerEngine.extractContainerToTask` 统一承接塑料盒（`container_type=2`）全量/部分取货与普通大箱（`container_type=1`）部分取货（`qty < remaining_qty`），锁序严格为 **任务 X → `lockStockDimension(productId, warehouseId)` → 来源容器 X**（已纳入 `tests/inventory-lock-order-contract.test.js` 机械守卫）。`scan-logs.service.js` 在无锁 peek 阶段对大箱散拣预取维度锁，锁容器后若余量变化导致需拆取但未持维度锁，显式返回 `409 CONTAINER_EXTRACT_LOCK_RETRY`，严禁在持容器锁后逆序加维度锁。
+- 拆零取货只改变「货在哪个容器」（原箱减量不加锁、新 `I` 码锁定于本任务），同事务调用 `syncStockFromContainers` 保证 `inventory_stock.quantity` 恒不变；真正总库存扣减与应收/COGS 结算仍在 PDA 扫箱码出库确认时完成。
+
 ### 2026-12-07 批次 1：派发授信锁序与出库直连运单当前读
 
 - `sale.service.js` `ship()` 校验物料仓范围改为 `SELECT warehouse_id FROM sale_order_items FORCE INDEX (idx_order_id) WHERE order_id=? FOR SHARE`，与 `reserveStock` 保持完全一致的锁序与索引策略（`sale_orders X → disposal_handling_links S → sale_order_items(idx_order_id) S → operation_requests → warehouse_tasks S → sale_customers X → inventory_stock`），避免在客户行锁之前建立旧 RR 快照导致并发双放行或覆盖索引 gap 锁死锁。

@@ -30,6 +30,10 @@ const PATHS = [
   },
   {
     file: 'backend/src/engine/containerEngine.js',
+    fn: 'extractContainerToTask（塑料盒与大箱散拣拆零取货）',
+  },
+  {
+    file: 'backend/src/engine/containerEngine.js',
     fn: 'splitContainer（同仓容器拆分）',
   },
   {

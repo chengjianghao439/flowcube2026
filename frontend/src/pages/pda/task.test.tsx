@@ -258,3 +258,19 @@ test('扫码回执已确认后读取任务失败仍能接收回执', async () =>
   await act(async () => { await api.pickConfirmed({}, {recovered:true, requestKey:'original'}) })
   expect(api.warn).toHaveBeenCalledWith(expect.stringContaining('已确认'))
 })
+
+test('大箱散拣返回新取货码与原容器余量时，提示展示取货码、原容器余量及取货标签状态', async () => {
+  api.submitScan.mockResolvedValueOnce({
+    id: 801,
+    picked: {
+      barcode: 'I202612070001',
+      qty: 3,
+      source_remaining_after: 97,
+      print: { queued: true, unprintable: false, reason: null },
+    },
+  })
+  await gunScan('I000123')
+  expect(api.ok).toHaveBeenCalledWith(expect.stringContaining('取货码 I202612070001'))
+  expect(api.ok).toHaveBeenCalledWith(expect.stringContaining('原容器余 97'))
+  expect(api.ok).toHaveBeenCalledWith(expect.stringContaining('取货标签已排队'))
+})

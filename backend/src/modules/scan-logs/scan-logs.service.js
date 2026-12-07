@@ -5,7 +5,7 @@ const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { scopeFilter, assertInScope } = require('../../utils/warehouseScope')
 const { assertSqlIdentifier } = require('../../utils/sqlIdentifier')
-const { lockContainer, lockStockDimension, extractFromPlasticBoxToTask, CONTAINER_STATUS } = require('../../engine/containerEngine')
+const { lockContainer, lockStockDimension, extractContainerToTask, CONTAINER_STATUS } = require('../../engine/containerEngine')
 const { WT_STATUS } = require('../../constants/warehouseTaskStatus')
 const { checkDoneWithinTransaction, checkCancelReturnClearedAndFinalize } = require('../warehouse-tasks/warehouse-tasks.service')
 const { WT_EVENT, record: recordEvent } = require('../warehouse-tasks/warehouse-task-events.service')
@@ -128,18 +128,26 @@ async function createScanLog({
     const isNormalSaleOut = taskRow.task_type === 'sale_out' || taskRow.task_type == null
 
     // 锁序：**第一把容器锁之前**先按需取「商品+仓库」维度锁（任务 → 维度 → 容器）。
-    // 此处只能**无锁**探一次容器类型来决定是否需要维度锁；锁到容器行后会**再复查**真实类型，
-    // 以无锁探测结果为准做后续分支判断是不可接受的（探测与锁定之间类型可能被改）。
-    let peekContainerType = null
+    // 无锁探测用于决定是否预取维度锁：塑料盒（type=2）全走拆取；普通整件大箱（type=1）在
+    // 散件取货（qty < remaining_qty）时走即时扣原箱拆出新 I 码。锁到容器行后以真实值复查。
+    let didLockDimension = false
     if (isNormalSaleOut) {
       const [[peek]] = await conn.query(
-        'SELECT container_type FROM inventory_containers WHERE id = ? AND deleted_at IS NULL',
+        'SELECT container_type, remaining_qty FROM inventory_containers WHERE id = ? AND deleted_at IS NULL',
         [containerId],
       )
-      peekContainerType = peek ? Number(peek.container_type) : null
+      if (peek) {
+        const peekType = Number(peek.container_type)
+        const peekRemain = Number(peek.remaining_qty)
+        if (peekType === 2 || (peekType === 1 && qty < peekRemain)) {
+          await lockStockDimension(conn, itemRow.product_id, taskRow.warehouse_id)
+          didLockDimension = true
+        }
+      }
     }
-    if (isSaleReturnReverse || (isNormalSaleOut && peekContainerType === 2)) {
+    if (isSaleReturnReverse && !didLockDimension) {
       await lockStockDimension(conn, itemRow.product_id, taskRow.warehouse_id)
+      didLockDimension = true
     }
 
     const [[containerRow]] = await conn.query(
@@ -194,20 +202,25 @@ async function createScanLog({
         )
       }
     }
-    // ── 扫盒取货（批 B1）：**普通销售出库**任务扫到 `container_type=2` 的塑料盒 ──────
-    // 位置刻意放在「旧 I 的累计 SUM / 5 秒去重 / 整件去重 / lockContainer」**之前**：
-    // 盒不锁给任务、也不进 `scan_logs.container_id`，那几条旧规则对盒都不适用；
-    // 若排在它们之后，合法第二次取货会被历史 SUM 或 5 秒去重误挡。
-    // 类型以**锁定后复读**的 `containerRow.container_type` 为准（无锁探测只用于决定要不要先取维度锁）。
-    if (isNormalSaleOut && Number(containerRow.container_type) === 2) {
-      // 数量判据：**当前盒余量**（extract 内校验）+ **未拣需求**（上方 needRemain 已校验）。
-      // 盒取**任意合法正数**都支持——散件模式同属合法（GUI 取 1 个也走这里），不做整件限制。
-      const ex = await extractFromPlasticBoxToTask(conn, {
+    // ── 拆零取货（塑料盒全路径 + 普通大箱散件取货 qty < remaining_qty）──────────────
+    // 原容器即时扣减余量且**不加任务锁**，同事务拆出锁定给本任务的新 I 取货码并入队取货标签，
+    // 彻底解决热点 SKU 大箱散拣锁整箱导致其他订单并发堵车的问题；整箱拿走（qty === remaining_qty）
+    // 仍沿用下方直接锁原容器路径，不多打冗余标签。
+    const containerType = Number(containerRow.container_type)
+    const isPlasticBoxPick = isNormalSaleOut && containerType === 2
+    const isPartialContainerPick = isNormalSaleOut && containerType === 1 && qty < Number(containerRow.remaining_qty)
+    if (isPlasticBoxPick || isPartialContainerPick) {
+      if (!didLockDimension) {
+        throw new AppError('库存条码余量或类型刚发生变化，请重新扫描', 409, 'CONTAINER_EXTRACT_LOCK_RETRY')
+      }
+      const ex = await extractContainerToTask(conn, {
         taskId,
-        boxContainerId: containerId,
+        sourceContainerId: containerId,
         productId: itemRow.product_id,
         warehouseId: taskRow.warehouse_id,
         qty,
+        allowedContainerTypes: [containerType],
+        sourceRefType: isPlasticBoxPick ? 'plastic_box_pick' : 'container_partial_pick',
         operatorId,
         operatorName,
       })
@@ -218,7 +231,7 @@ async function createScanLog({
             qty, scan_mode, scan_purpose, operator_id, operator_name, location_code, source_container_id)
          VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
         [taskId, itemId, ex.containerId, ex.barcode, itemRow.product_id,
-          qty, scanMode, SCAN_PURPOSE.PICK, operatorId || null, operatorName || null, locationCode || null, ex.boxId],
+          qty, scanMode, SCAN_PURPOSE.PICK, operatorId || null, operatorName || null, locationCode || null, ex.sourceId],
       )
       const [updB] = await conn.query(
         `UPDATE warehouse_task_items
@@ -230,11 +243,9 @@ async function createScanLog({
         throw new AppError('更新已拣数量失败（可能超出需求或并发冲突）', 409)
       }
 
-      // 取货标签（批 B2）：**不做 broad catch 兜底**。
+      // 取货标签：**不做 broad catch 兜底**。
       // 预期内的问题（无可用打印机 / 取值缺失 / 渲染失败）由 `enqueuePickLabelJob` 内部落
-      // 真实 FAILED 记录，调用方照常提交；而「打印记录存储本身失败」是真错误——在此吞掉会
-      // 变成「没有标签记录、补打中心也查不到」的假成功（且日志里那句"业务已提交"此时甚至尚未 commit）。
-      // 因此让异常冒泡，由本事务整体回滚。
+      // 真实 FAILED 记录，调用方照常提交；打印记录存储本身失败则冒泡回滚整笔事务。
       const { enqueuePickLabelJob } = require('../print-jobs/print-jobs.service')
       const labelJob = await enqueuePickLabelJob({
         conn,
@@ -254,9 +265,10 @@ async function createScanLog({
       const payload = {
         id: ins.insertId,
         picked: {
-          source_container_id: ex.boxId,
-          source_barcode: ex.boxBarcode,
-          source_remaining_after: ex.boxRemainingAfter,
+          source_container_id: ex.sourceId,
+          source_barcode: ex.sourceBarcode,
+          source_remaining_after: ex.sourceRemainingAfter,
+          source_ref_type: ex.sourceRefType,
           container_id: ex.containerId,
           barcode: ex.barcode,
           qty,
