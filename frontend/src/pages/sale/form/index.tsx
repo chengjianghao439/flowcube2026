@@ -819,6 +819,8 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
       <ReserveAllocationDialog
         open={reserveDialogOpen}
         orderId={order.id}
+        orderNo={order.orderNo}
+        customerName={order.customerName}
         onClose={() => setReserveDialogOpen(false)}
         onShortage={(orderId, shortages) => { setReserveDialogOpen(false); setShortageDialog({ orderId, shortages }) }}
         onRequestPurchase={can(PERMISSIONS.PURCHASE_ORDER_CREATE) ? () => { setReserveDialogOpen(false); setShortagePurchaseOpen(true) } : undefined}
@@ -826,6 +828,8 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
       <ReleaseAllocationDialog
         open={releaseDialogOpen}
         orderId={order.id}
+        orderNo={order.orderNo}
+        customerName={order.customerName}
         items={order.items ?? []}
         onClose={() => setReleaseDialogOpen(false)}
       />
