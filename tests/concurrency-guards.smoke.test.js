@@ -578,18 +578,36 @@ async function scenarioLockedContainerPickVisibility(log, ctx, token) {
   log.assert('A 派发拣货任务成功', dispatchedA.ok, `status=${dispatchedA.status}`)
   const [[a]] = await ctx.pool.query('SELECT task_id FROM sale_orders WHERE id=?', [saleA])
   const [[itemA]] = await ctx.pool.query('SELECT id FROM warehouse_task_items WHERE task_id=?', [a.task_id])
-  const scanA = await ctx.http.post('/api/scan-logs', {
-    token, headers: ctx.pdaHeaders({ 'X-Request-Key': randomRef('pick-lock-a') }),
+  const scanAForbidden = await ctx.http.post('/api/scan-logs', {
+    token, headers: ctx.pdaHeaders({ 'X-Request-Key': randomRef('pick-lock-a-forbid') }),
     json: {
       taskId: Number(a.task_id), itemId: Number(itemA.id), containerId: container.containerId,
       barcode: container.barcode, productId: Number(product.id), qty: 3, scanMode: '散件',
     },
   })
-  log.assert('A 从 5 件大箱散拣 3 件成功并即时拆出取货码', scanA.ok && Boolean(scanA.data?.data?.picked?.container_id), `status=${scanA.status}`)
-  const pickedContainerIdA = Number(scanA.data?.data?.picked?.container_id)
-  const pickedBarcodeA = String(scanA.data?.data?.picked?.barcode || '')
-  const [[origAfterA]] = await ctx.pool.query('SELECT remaining_qty, locked_by_task_id FROM inventory_containers WHERE id=?', [container.containerId])
-  log.assert('原大箱余量即时扣成 2 且不加任务锁', Number(origAfterA.remaining_qty) === 2 && origAfterA.locked_by_task_id == null, JSON.stringify(origAfterA))
+  log.assert('普通大箱严禁直接散拣：5 件大箱直扫 3 件返回 400 WHOLE_CASE_PARTIAL_PICK_FORBIDDEN',
+    scanAForbidden.status === 400 && scanAForbidden.data?.code === 'WHOLE_CASE_PARTIAL_PICK_FORBIDDEN',
+    `status=${scanAForbidden.status} body=${JSON.stringify(scanAForbidden.data)}`)
+  const [[origAfterReject]] = await ctx.pool.query('SELECT remaining_qty, locked_by_task_id FROM inventory_containers WHERE id=?', [container.containerId])
+  log.assert('拦截后原大箱保持 5 件且不被锁定', Number(origAfterReject.remaining_qty) === 5 && origAfterReject.locked_by_task_id == null, JSON.stringify(origAfterReject))
+
+  // 按仓库规则先拆分大箱（5 → 原箱 2 + 新小箱 3），拆出后两单各自整箱拿走互不阻塞
+  const splitRes = await ctx.http.post(`/api/inventory/containers/${container.containerId}/split`, {
+    token, headers: ctx.pdaHeaders({ 'X-Request-Key': randomRef('pick-lock-split') }),
+    json: { qty: 3, printLabel: false },
+  })
+  log.assert('先拆分大箱出 3 件小箱成功', splitRes.ok && Number(splitRes.data?.data?.newContainer?.containerId || splitRes.data?.data?.containerId) > 0, JSON.stringify(splitRes.data))
+  const splitContainerId = Number(splitRes.data?.data?.newContainer?.containerId || splitRes.data?.data?.containerId)
+  const splitBarcode = String(splitRes.data?.data?.newContainer?.barcode || splitRes.data?.data?.barcode || '')
+
+  const scanA = await ctx.http.post('/api/scan-logs', {
+    token, headers: ctx.pdaHeaders({ 'X-Request-Key': randomRef('pick-lock-a') }),
+    json: {
+      taskId: Number(a.task_id), itemId: Number(itemA.id), containerId: splitContainerId,
+      barcode: splitBarcode, productId: Number(product.id), qty: 3, scanMode: '整件',
+    },
+  })
+  log.assert('A 整箱扫走拆出的 3 件小箱成功', scanA.ok, `status=${scanA.status}`)
 
   const previewB = await ctx.http.get(`/api/sale/${saleB}/reserve-preview`, { token })
   const warehouseRow = previewB.data?.data?.items?.[0]?.warehouses?.find(
@@ -605,7 +623,7 @@ async function scenarioLockedContainerPickVisibility(log, ctx, token) {
   const [[b]] = await ctx.pool.query('SELECT task_id FROM sale_orders WHERE id=?', [saleB])
   const suggestions = await ctx.http.get(`/api/warehouse-tasks/${b.task_id}/pick-suggestions`, { token })
   const pickItem = suggestions.data?.data?.items?.[0]
-  log.assert('B 无需等 A 出库即可在推荐中看到原大箱剩余 2 件',
+  log.assert('B 无需等 A 出库即可在推荐中看到原箱剩余 2 件',
     suggestions.ok
       && pickItem?.suggestions?.some(s => Number(s.containerId) === Number(container.containerId) && Number(s.remainingQty) === 2)
       && (pickItem?.blockedByTasks || []).length === 0,
@@ -614,7 +632,7 @@ async function scenarioLockedContainerPickVisibility(log, ctx, token) {
     'SELECT quantity, reserved FROM inventory_stock WHERE product_id=? AND warehouse_id=?',
     [product.id, ctx.warehouse.id],
   )
-  log.assert('大箱散拣拆码保持总库存与预占账守恒', Number(stock.quantity) === 5 && Number(stock.reserved) === 5,
+  log.assert('拆箱与整箱拣货保持总库存与预占账守恒', Number(stock.quantity) === 5 && Number(stock.reserved) === 5,
     JSON.stringify(stock))
 
   // B 直接整箱拿走原大箱剩余的 2 件（无需等 A）
@@ -626,19 +644,19 @@ async function scenarioLockedContainerPickVisibility(log, ctx, token) {
       barcode: container.barcode, productId: Number(product.id), qty: 2, scanMode: '整件',
     },
   })
-  log.assert('B 在 A 未出库前即可直接拣走原大箱剩余 2 件', scanB.ok, `status=${scanB.status}`)
+  log.assert('B 在 A 未出库前即可直接拣走原箱剩余 2 件', scanB.ok, `status=${scanB.status}`)
 
-  // A 取消后归还其拆出的新取货码（不影响原大箱和 B）
+  // A 取消后归还其锁定的 3 件小箱（不影响原箱和 B）
   const cancelA = await ctx.http.post(`/api/sale/${saleA}/cancel`, { token })
   log.assert('A 取消后等待逐箱逆向归还', cancelA.ok, `status=${cancelA.status}`)
   const returnA = await ctx.http.post('/api/scan-logs/cancel-return', {
     token, headers: ctx.pdaHeaders({ 'X-Request-Key': randomRef('pick-lock-return') }),
     json: {
-      taskId: Number(a.task_id), containerId: pickedContainerIdA,
-      barcode: pickedBarcodeA, locationId: Number(ctx.location.id),
+      taskId: Number(a.task_id), containerId: splitContainerId,
+      barcode: splitBarcode, locationId: Number(ctx.location.id),
     },
   })
-  log.assert('A 扫回原库位后拆出的取货码解锁', returnA.ok && returnA.data?.data?.finalized === true,
+  log.assert('A 扫回原库位后拆出的小箱解锁', returnA.ok && returnA.data?.data?.finalized === true,
     JSON.stringify(returnA.data?.data))
 }
 

@@ -2,7 +2,7 @@
 
 ## 2026-12-07 批次 4：出库与拣货执行策略化重构（`codex/fulfillment-batch1-credit-waybill`）
 
-- **策略适配器收敛**：新增 `backend/src/modules/warehouse-tasks/strategies/ship-strategies.js` 与 `pick-strategies.js`，分别将 `warehouse-tasks.ship.js` 的 4 类出库模式（`ordinary_sale_out` / `kit_sale_out` / `purchase_return` / `sale_return_out`）和 `scan-logs.service.js` 的 4 类拣货模式（`extract_plastic_box` / `extract_partial_container` / `lock_whole_container` / `sale_return_reverse`）从交织的多重条件分支收敛为统一策略分发与身份核验，外部契约、锁序、事件与错误码零变更。
+- **策略适配器收敛**：新增 `backend/src/modules/warehouse-tasks/strategies/ship-strategies.js` 与 `pick-strategies.js`，分别将 `warehouse-tasks.ship.js` 的 4 类出库模式（`ordinary_sale_out` / `kit_sale_out` / `purchase_return` / `sale_return_out`）和 `scan-logs.service.js` 的 4 类拣货模式（`extract_plastic_box` / `forbid_whole_case_partial` / `lock_whole_container` / `sale_return_reverse`）从交织的多重条件分支收敛为统一策略分发与身份核验，外部契约、锁序、事件与错误码清晰一致。
 - **废弃状态收口**：`warehouse-tasks.pick.js` `startPicking` 明确仅兼容历史残存的 `WT_STATUS.PENDING(1)` 记录，现行新建任务直接以 `PICKING(2)` 启动。回归接入 `npm run test:sale-order-contract`、`test:disposal-handling`、`test:purchase-return-lock-budget`、`test:accounting`、`test:qty-precision-coverage` 与 `test:loop-closure-guards`。
 
 ## 2026-12-07 批次 3：未出库收货物流变更、单任务改单与 PDA 拣货报缺（`codex/fulfillment-batch1-credit-waybill`）
@@ -11,10 +11,10 @@
 - **多仓/分批订单单任务级执行期改单**：`PUT /api/sale/:id/adjust` 支持普通销售单传 `targetTaskId`，在不影响其他仓库或已出库任务的前提下，对指定活跃仓库任务做同仓增/减量调整（严禁削减已出库量 `SALE_ADJUSTMENT_BELOW_SHIPPED`），沿用三层吸收（未拣→拆箱→归还库位）与增额授信校验，仅挂起目标任务。
 - **PDA 拣货现场报缺/破损异常上报与处置闭环**：迁移 `321_warehouse_task_shortage_reports.sql` 新增 `warehouse_task_shortages` 表与 `warehouse_tasks.shortage_reported_at`；PDA 拣货页（`pda/task.tsx`）可上报实物短缺/破损/库位无货并挂起任务（阻断 `ready` / `ship` 推进，返回 `409 WAREHOUSE_TASK_SHORTAGE_PENDING`）及推送站内通知；销售/主管在 ERP 销售详情处置条一键「已补货恢复拣货（`resume`）」或「同意按实拣短发（`short_ship`，同步减量并精准释放缺口预占）」。回归接入 `npm run test:sale-order-contract` 与 `frontend/src/pages/pda/task.test.tsx`。
 
-## 2026-12-07 批次 2：普通大箱散拣即时扣原箱拆码（方案 A，`codex/fulfillment-batch1-credit-waybill`）
+## 2026-12-07 批次 2：严禁普通大箱直接散拣，散货统一经拆箱/塑料盒拣取（`codex/fulfillment-batch1-credit-waybill`）
 
-- **大箱散拣即时扣减原箱且不锁原箱**：普通销售出库（`sale_out`）对普通库存大箱（`container_type = 1`）做**部分取货（`qty < remaining_qty`）**时，与塑料盒取货统一走 `containerEngine.extractContainerToTask`：同事务扣减原大箱 `remaining_qty`（保持 `ACTIVE` 且 `locked_by_task_id = NULL`，其余现货立即可供其他订单拣货，根治热点 SKU 独占锁堵车），拆出锁定给本任务的新 `I` 取货码（`source_ref_type = 'container_partial_pick'`，继承真实批次/效期或混批标记），经 `syncStockFromContainers` 保持总库存守恒，写入 `scan_logs`（`source_container_id = 原大箱 ID`）并入队打印 `pick_label`（type 11）。**整箱全量取货（`qty === remaining_qty`）**保持原 `lockContainer` 直接锁原箱路径，不多打冗余标签；采购退货与销售退货返货保持原路径。
-- **下游全链路闭环**：分拣、复核、装箱配额及取消/改单归还均按 `scan_logs.source_container_id IS NOT NULL` 判定取货标签，天然闭环；`labelVariables.js` 与 `print-jobs.label-command.js` 补打分流同步覆盖 `plastic_box_pick` 与 `container_partial_pick`；PDA 拣货页（`pda/task.tsx`）回显新取货码、原容器余量及取货标签排队状态。回归接入 `npm run test:inventory-lock-order`、`tests/concurrency-guards.smoke.test.js` 与 `frontend/src/pages/pda/task.test.tsx`。
+- **普通大箱只允许整箱拿走，严禁直接开大箱散拣**：普通销售出库（`sale_out`）扫普通库存大箱（`container_type = 1`）时，仅允许整箱全量取货（`qty === remaining_qty`）直接锁定带走；若扫码数量小于箱内余量（`qty < remaining_qty`），`scan-logs.service.js` 通过 `pick-strategies.js` 直接返回 `400 WHOLE_CASE_PARTIAL_PICK_FORBIDDEN`（不锁原大箱、不扣库存、不产生半箱与整箱独占堵车），明确引导先通过「容器拆分（`/pda/split`）」或「补货入塑料盒（`/pda/fill`）」转为散件后再从塑料盒扫码取货。
+- **塑料盒拆零与 PDA 现场引导**：塑料盒（`container_type = 2`）继续走 `containerEngine.extractFromPlasticBoxToTask` 即时扣盒拆出独立取货码（`source_ref_type = 'plastic_box_pick'`）并打印 `pick_label`；PDA 拣货页（`pda/task.tsx`）在触发 `WHOLE_CASE_PARTIAL_PICK_FORBIDDEN` 时展示醒目提醒并提供「去拆箱」「去补塑料盒」一键跳转按钮。采购退货与销售退货返货保持原路径。回归接入 `npm run test:inventory-lock-order`、`tests/concurrency-guards.smoke.test.js` 与 `frontend/src/pages/pda/task.test.tsx`。
 
 ## 2026-12-07 订单派发授信前移与直连快递出库强闭合（`codex/fulfillment-batch1-credit-waybill`）
 

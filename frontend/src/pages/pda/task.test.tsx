@@ -261,7 +261,7 @@ test('扫码回执已确认后读取任务失败仍能接收回执', async () =>
   expect(api.warn).toHaveBeenCalledWith(expect.stringContaining('已确认'))
 })
 
-test('大箱散拣返回新取货码与原容器余量时，提示展示取货码、原容器余量及取货标签状态', async () => {
+test('塑料盒散拣返回新取货码与盒余量时，提示展示取货码、原容器余量及取货标签状态', async () => {
   api.submitScan.mockResolvedValueOnce({
     id: 801,
     picked: {
@@ -275,6 +275,19 @@ test('大箱散拣返回新取货码与原容器余量时，提示展示取货�
   expect(api.ok).toHaveBeenCalledWith(expect.stringContaining('取货码 I202612070001'))
   expect(api.ok).toHaveBeenCalledWith(expect.stringContaining('原容器余 97'))
   expect(api.ok).toHaveBeenCalledWith(expect.stringContaining('取货标签已排队'))
+})
+
+test('扫普通大箱散拣被 WHOLE_CASE_PARTIAL_PICK_FORBIDDEN 拦截时，展示去拆箱与去补塑料盒快捷引导', async () => {
+  const forbiddenErr = Object.assign(
+    new Error('普通大箱不可直接散拣（箱内余量 100，本次需拣 10），请先拆分大箱或补货入塑料盒后再扫码取散货'),
+    { code: 'WHOLE_CASE_PARTIAL_PICK_FORBIDDEN' },
+  )
+  api.submitScan.mockRejectedValueOnce(forbiddenErr)
+  await gunScan('I000123')
+  expect(api.err).toHaveBeenCalledWith(expect.stringContaining('普通大箱不可直接散拣'))
+  expect(host.textContent).toContain('普通大箱不可直接散拣（条码 I000123）')
+  expect(host.textContent).toContain('去拆箱')
+  expect(host.textContent).toContain('去补塑料盒')
 })
 
 test('未拣齐商品支持点击「报缺/破损」打开弹窗并提交现场报缺', async () => {

@@ -6,10 +6,10 @@
 - `warehouse-tasks.shortage.js` `resolveShortage(action='short_ship')` 保持 `sale_orders X → warehouse_tasks X → warehouse_task_shortages X → warehouse_task_items X → sale_order_items X → stock_dimension X` 锁序，经 `partialReleaseByProduct` 精准释放缺口预占并同步 `reserved_qty`。
 - `sale.delivery-info.js` `updateDeliveryInfo` 保持 `sale_orders X → logistics_waybills X` 锁序，写单据变更审计与幂等回执。
 
-### 2026-12-07 批次 2：大箱散拣拆零取货锁序与守恒
+### 2026-12-07 批次 2：严禁普通大箱直接散拣与塑料盒拆零锁序守恒
 
-- `containerEngine.extractContainerToTask` 统一承接塑料盒（`container_type=2`）全量/部分取货与普通大箱（`container_type=1`）部分取货（`qty < remaining_qty`），锁序严格为 **任务 X → `lockStockDimension(productId, warehouseId)` → 来源容器 X**（已纳入 `tests/inventory-lock-order-contract.test.js` 机械守卫）。`scan-logs.service.js` 在无锁 peek 阶段对大箱散拣预取维度锁，锁容器后若余量变化导致需拆取但未持维度锁，显式返回 `409 CONTAINER_EXTRACT_LOCK_RETRY`，严禁在持容器锁后逆序加维度锁。
-- 拆零取货只改变「货在哪个容器」（原箱减量不加锁、新 `I` 码锁定于本任务），同事务调用 `syncStockFromContainers` 保证 `inventory_stock.quantity` 恒不变；真正总库存扣减与应收/COGS 结算仍在 PDA 扫箱码出库确认时完成。
+- 普通销售出库扫普通库存大箱（`container_type = 1`）且 `qty < remaining_qty` 时，在 `scan-logs.service.js` 经 `pick-strategies.js` 直接抛出 `400 WHOLE_CASE_PARTIAL_PICK_FORBIDDEN`（不加容器锁、不修改库存，从源头杜绝普通大箱半箱独占锁阻塞并发拣货），要求先拆分大箱或补货入塑料盒再拣散货。
+- 塑料盒（`container_type = 2`）拆零取货继续由 `containerEngine.extractFromPlasticBoxToTask` 独占承接，锁序严格为 **任务 X → `lockStockDimension(productId, warehouseId)` → 塑料盒 X**（已纳入 `tests/inventory-lock-order-contract.test.js` 机械守卫），拆取前后经 `syncStockFromContainers` 保持 `inventory_stock.quantity` 守恒。
 
 ### 2026-12-07 批次 1：派发授信锁序与出库直连运单当前读
 

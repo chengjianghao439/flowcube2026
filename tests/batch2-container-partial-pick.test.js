@@ -1,203 +1,188 @@
 'use strict'
 
-const { test } = require('node:test')
+const test = require('node:test')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
+
 const AppError = require('../backend/src/utils/AppError')
 const unitConversion = require('../backend/src/utils/unitConversion')
+const qtyPrecision = require('../backend/src/utils/qtyPrecision')
+const {
+  PICK_STRATEGY,
+  peekRequiresDimensionLock,
+  resolvePickStrategy,
+  assertWholeCaseNotPartialPick,
+} = require('../backend/src/modules/warehouse-tasks/strategies/pick-strategies')
 
 const ROOT = path.resolve(__dirname, '..')
 
-function loadContainerEngine({ allowDecimal = true } = {}) {
-  const sandbox = {
-    module: { exports: {} },
-    exports: {},
-    console,
-    Date,
-    Number,
-    String,
-    Array,
-    Map,
-    Set,
-    Math,
-    JSON,
-    Object,
-    Promise,
-    Error,
-    require(name) {
-      if (name === '../utils/AppError') return AppError
-      if (name === '../utils/unitConversion') return unitConversion
-      if (name === '../utils/qtyPrecision') {
-        return {
-          assertQtyPrecision: async (_conn, rows) => {
-            for (const r of rows) {
-              if (!allowDecimal && !Number.isInteger(Number(r.qty))) {
-                throw new AppError('必须为整数', 400, 'QTY_INTEGER_REQUIRED')
-              }
-            }
-          },
-          assertQtyScale: () => {},
-        }
-      }
-      if (name === '../utils/codeGenerator') {
-        return {
-          generateDailyCode: async (_conn, prefix) => `${prefix}202612070001`,
-          generateContainerCode: async (_conn, prefix) => `${prefix}202612070001`,
-          generateCode: async (_conn, prefix) => `${prefix}202612070001`,
-        }
-      }
-      if (name === '../utils/backendTime') {
-        return { beijingTodayYmd: () => '2026-12-07' }
-      }
-      if (name === './inventoryEngine') {
-        return { MOVE_TYPE: { CONTAINER_SPLIT: 'CONTAINER_SPLIT' } }
-      }
-      return {}
+function loadContainerEngine() {
+  const filename = path.join(ROOT, 'backend/src/engine/containerEngine.js')
+  const src = fs.readFileSync(filename, 'utf8')
+  const mod = { exports: {} }
+  const fakeInventoryEngine = { MOVE_TYPE: { CONTAINER_SPLIT: 11 } }
+  const mocks = {
+    '../utils/AppError': AppError,
+    '../utils/qtyPrecision': qtyPrecision,
+    '../utils/unitConversion': unitConversion,
+    '../utils/logger': { warn: () => {}, info: () => {}, error: () => {} },
+    '../utils/expectedStock': { getExpectedForPair: async () => 0, lockExpectedPurchaseOrders: async () => [] },
+    '../utils/codeGenerator': {
+      generateContainerCode: async (_conn, prefix = 'I') => `${prefix}202612079999`,
+      generateContainerCodes: async (_conn, prefix = 'I', count = 1) => Array.from({ length: count }, (_, i) => `${prefix}20261207999${i}`),
     },
+    './inventoryEngine': fakeInventoryEngine,
   }
-  sandbox.exports = sandbox.module.exports
-  const src = fs.readFileSync(path.join(ROOT, 'backend/src/engine/containerEngine.js'), 'utf8')
-  vm.runInNewContext(src, sandbox)
-  return sandbox.module.exports
+  vm.runInNewContext(
+    src,
+    {
+      module: mod,
+      exports: mod.exports,
+      require: (id) => {
+        if (!Object.hasOwn(mocks, id)) throw new Error(`Unstubbed require: ${id}`)
+        return mocks[id]
+      },
+      console,
+      Date,
+      Math,
+      Number,
+      String,
+      Boolean,
+      Array,
+      Object,
+      Set,
+      Map,
+      Error,
+      Promise,
+    },
+    { filename },
+  )
+  return mod.exports
 }
 
-function makeMockConn(sourceRow, { stockAfter = 100 } = {}) {
+function buildMockConn(sourceRow) {
   const calls = []
-  let nextInsertId = 500
-  const conn = {
+  let activeTotal = Number(sourceRow.remaining_qty)
+  let nextInsertId = 9001
+
+  return {
     calls,
     async query(sql, params = []) {
-      calls.push({ sql: sql.replace(/\s+/g, ' ').trim(), params })
-      if (sql.includes('INSERT IGNORE INTO inventory_stock')) return [{ affectedRows: 1 }]
-      if (sql.includes('FROM inventory_stock') && sql.includes('FOR UPDATE')) return [[{ id: 1, quantity: stockAfter }]]
-      if (sql.includes('FROM inventory_containers') && sql.includes('FOR UPDATE')) {
-        return [sourceRow ? [{ ...sourceRow }] : []]
+      const normalized = sql.replace(/\s+/g, ' ').trim()
+      calls.push({ sql: normalized, params: Array.from(params) })
+
+      if (normalized.includes('FROM product_items') && normalized.includes('allow_decimal_qty')) {
+        return [[{ id: sourceRow.product_id, name: '热销商品A', allow_decimal_qty: 0 }]]
       }
-      if (sql.includes('INSERT INTO inventory_containers')) {
-        nextInsertId += 1
-        return [{ insertId: nextInsertId }]
+      if (normalized.startsWith('INSERT INTO inventory_stock')) {
+        return [{ affectedRows: 1 }]
       }
-      if (sql.includes('SUM(remaining_qty)')) return [[{ total: stockAfter }]]
-      if (sql.includes('UPDATE inventory_stock SET quantity')) return [{ affectedRows: 1 }]
-      if (sql.includes('UPDATE inventory_containers')) return [{ affectedRows: 1 }]
-      if (sql.includes('INSERT INTO inventory_logs')) return [{ insertId: 900 }]
-      return [[]]
+      if (normalized.includes('FROM inventory_stock') && normalized.includes('FOR UPDATE')) {
+        return [[{ product_id: sourceRow.product_id, warehouse_id: sourceRow.warehouse_id, quantity: activeTotal }]]
+      }
+      if (normalized.includes('SUM(remaining_qty)') && normalized.includes('FROM inventory_containers')) {
+        return [[{ total: activeTotal }]]
+      }
+      if (normalized.includes('FROM inventory_containers') && normalized.includes('FOR UPDATE')) {
+        return [[{ ...sourceRow }]]
+      }
+      if (normalized.startsWith('INSERT INTO inventory_containers')) {
+        const insertId = nextInsertId++
+        return [{ insertId, affectedRows: 1 }]
+      }
+      if (normalized.startsWith('UPDATE inventory_containers SET remaining_qty = ?, status = ? WHERE id = ?')) {
+        sourceRow.remaining_qty = Number(params[0])
+        sourceRow.status = Number(params[1])
+        return [{ affectedRows: 1 }]
+      }
+      if (normalized.startsWith('UPDATE inventory_containers SET locked_by_task_id = ?, locked_at = NOW() WHERE id = ?')) {
+        return [{ affectedRows: 1 }]
+      }
+      if (normalized.includes('SUM(remaining_qty)') && normalized.includes('FROM inventory_containers')) {
+        return [[{ total_qty: activeTotal, total: activeTotal }]]
+      }
+      if (normalized.startsWith('UPDATE inventory_stock') && normalized.includes('quantity')) {
+        return [{ affectedRows: 1 }]
+      }
+      if (normalized.startsWith('INSERT INTO inventory_logs')) {
+        return [{ insertId: 7001, affectedRows: 1 }]
+      }
+      throw new Error(`Unexpected SQL: ${normalized}`)
     },
   }
-  return conn
 }
 
-test('普通大箱散拣（container_type=1 且 qty < remaining_qty）：即时扣原箱且不锁原箱，拆出锁定给本任务的新 I 码并守恒总库存', async () => {
-  const engine = loadContainerEngine()
-  const conn = makeMockConn({
-    id: 101,
-    barcode: 'I-BIG-100',
-    container_type: 1,
-    remaining_qty: 100,
-    status: 1,
-    unit: '个',
-    is_mixed_batch: 0,
-    batch_no: 'B2026',
-    mfg_date: '2026-01-01',
-    exp_date: '2027-01-01',
-    product_id: 10,
-    warehouse_id: 2,
-    locked_by_task_id: null,
-  }, { stockAfter: 100 })
+test('仓库规则：普通大箱严禁直接散拣，必须拦截并引导先拆箱或补入塑料盒', () => {
+  const saleTask = { task_type: 'sale_out' }
+  const wholeCase = { id: 101, barcode: 'I202612070001', container_type: 1, remaining_qty: 100 }
 
-  const res = await engine.extractContainerToTask(conn, {
-    taskId: 88,
-    sourceContainerId: 101,
-    productId: 10,
-    warehouseId: 2,
-    qty: 3,
-    allowedContainerTypes: [1],
-    sourceRefType: 'container_partial_pick',
-    operatorId: 7,
-    operatorName: '拣货员',
-  })
-
-  assert.equal(res.sourceId, 101)
-  assert.equal(res.sourceBarcode, 'I-BIG-100')
-  assert.equal(res.sourceRemainingAfter, 97)
-  assert.equal(res.sourceRefType, 'container_partial_pick')
-  assert.equal(res.containerId, 501)
-  assert.match(res.barcode, /^I/)
-
-  // 锁序：维度锁（inventory_stock FOR UPDATE）先于容器锁（inventory_containers FOR UPDATE）
-  const dimIdx = conn.calls.findIndex((c) => c.sql.includes('FROM inventory_stock') && c.sql.includes('FOR UPDATE'))
-  const containerIdx = conn.calls.findIndex((c) => c.sql.includes('FROM inventory_containers') && c.sql.includes('FOR UPDATE'))
-  assert.ok(dimIdx >= 0 && containerIdx > dimIdx, '必须先取库存维度锁再锁来源容器')
-
-  // 原大箱扣减为 97、保持 ACTIVE(1)，且从未对原大箱设置 locked_by_task_id
-  const updateSrc = conn.calls.find((c) => c.sql.startsWith('UPDATE inventory_containers SET remaining_qty = ?, status = ? WHERE id = ?'))
-  assert.deepEqual(Array.from(updateSrc.params), [97, 1, 101])
-  const lockNew = conn.calls.find((c) => c.sql.startsWith('UPDATE inventory_containers SET locked_by_task_id = ?'))
-  assert.deepEqual(Array.from(lockNew.params), [88, 501], '只能锁定拆出的新取货码，不得锁定原大箱')
-
-  // 刷新了库存缓存并写了双边拆分日志
-  assert.ok(conn.calls.some((c) => c.sql.includes('SUM(remaining_qty)')))
-  assert.ok(conn.calls.some((c) => c.sql.includes('inventory_stock') && c.sql.includes('quantity')))
-  assert.equal(conn.calls.filter((c) => c.sql.includes('INSERT INTO inventory_logs')).length, 2)
-})
-
-test('普通大箱已锁定或整箱全量取货：分别拒绝拆码，保持既有规则边界', async () => {
-  const engine = loadContainerEngine()
-
-  const lockedConn = makeMockConn({
-    id: 102, barcode: 'I-LOCKED', container_type: 1, remaining_qty: 50, status: 1,
-    unit: '个', is_mixed_batch: 0, product_id: 10, warehouse_id: 2, locked_by_task_id: 99,
-  })
-  await assert.rejects(
-    engine.extractContainerToTask(lockedConn, {
-      taskId: 88, sourceContainerId: 102, productId: 10, warehouseId: 2, qty: 3,
-    }),
-    (e) => e.statusCode === 409 && e.message.includes('已被任务锁定'),
+  // 散拣（qty < remaining_qty）：严禁直接扫普通大箱
+  const partial = resolvePickStrategy({ taskRow: saleTask, containerRow: wholeCase, qty: 2 })
+  assert.equal(partial.kind, PICK_STRATEGY.FORBID_WHOLE_CASE_PARTIAL)
+  assert.equal(partial.isForbidden, true)
+  assert.equal(partial.isExtract, false)
+  assert.throws(
+    () => assertWholeCaseNotPartialPick(wholeCase, 2),
+    (e) => e.statusCode === 400
+      && e.code === 'WHOLE_CASE_PARTIAL_PICK_FORBIDDEN'
+      && e.message.includes('普通大箱不可直接散拣')
+      && e.message.includes('塑料盒'),
   )
 
-  const fullConn = makeMockConn({
-    id: 103, barcode: 'I-FULL', container_type: 1, remaining_qty: 10, status: 1,
-    unit: '个', is_mixed_batch: 0, product_id: 10, warehouse_id: 2, locked_by_task_id: null,
-  })
-  await assert.rejects(
-    engine.extractContainerToTask(fullConn, {
-      taskId: 88, sourceContainerId: 103, productId: 10, warehouseId: 2, qty: 10,
-    }),
-    (e) => e.statusCode === 400 && e.code === 'WHOLE_CONTAINER_EXTRACT_NOT_NEEDED',
-  )
+  // 整箱拿走（qty === remaining_qty）：正常走整箱锁定
+  const full = resolvePickStrategy({ taskRow: saleTask, containerRow: wholeCase, qty: 100 })
+  assert.equal(full.kind, PICK_STRATEGY.LOCK_WHOLE_CONTAINER)
+  assert.equal(full.isForbidden, false)
+
+  // 普通大箱不再触发拆零维度锁预取；仅塑料盒与返货出库需要
+  assert.equal(peekRequiresDimensionLock({ taskRow: saleTask, peekRow: { container_type: 1 } }), false)
+  assert.equal(peekRequiresDimensionLock({ taskRow: saleTask, peekRow: { container_type: 2 } }), true)
 })
 
-test('塑料盒取货包装函数（extractFromPlasticBoxToTask）支持整盒取空转 EMPTY 且保持 plastic_box_pick 来源', async () => {
+test('塑料盒（container_type=2）照常支持即时扣盒拆出取货码且拒绝普通大箱混入', async () => {
   const engine = loadContainerEngine()
-  const conn = makeMockConn({
-    id: 201, barcode: 'B00001', container_type: 2, remaining_qty: 5, status: 1,
-    unit: '个', is_mixed_batch: 1, batch_no: 'OLD', exp_date: '2027-01-01',
+
+  // 普通大箱试图调用塑料盒拆取函数必须被拒绝
+  const wholeCaseConn = buildMockConn({
+    id: 101, barcode: 'I001', container_type: 1, remaining_qty: 100,
+    status: 1, unit: '个', is_mixed_batch: 0, batch_no: 'B1', mfg_date: null, exp_date: null,
     product_id: 10, warehouse_id: 2, locked_by_task_id: null,
-  }, { stockAfter: 5 })
+  })
+  await assert.rejects(
+    engine.extractFromPlasticBoxToTask(wholeCaseConn, {
+      taskId: 77, boxContainerId: 101, productId: 10, warehouseId: 2, qty: 2,
+    }),
+    (e) => e.statusCode === 404 && e.message.includes('塑料盒不存在'),
+  )
 
+  // 塑料盒部分/全量取货照常可用，且保持塑料盒不锁定、总库存守恒
+  const boxRow = {
+    id: 201, barcode: 'B202612070001', container_type: 2, remaining_qty: 5,
+    status: 1, unit: '个', is_mixed_batch: 1, batch_no: null, mfg_date: null, exp_date: null,
+    product_id: 10, warehouse_id: 2, locked_by_task_id: null,
+  }
+  const conn = buildMockConn(boxRow)
   const res = await engine.extractFromPlasticBoxToTask(conn, {
     taskId: 77, boxContainerId: 201, productId: 10, warehouseId: 2, qty: 5,
   })
   assert.equal(res.boxRemainingAfter, 0)
-  assert.equal(res.sourceRefType, 'plastic_box_pick')
   assert.equal(res.mixedBatch, true)
   const updateBox = conn.calls.find((c) => c.sql.startsWith('UPDATE inventory_containers SET remaining_qty = ?, status = ? WHERE id = ?'))
   assert.deepEqual(Array.from(updateBox.params), [0, 2, 201])
 })
 
-test('契约守卫：扫码拣货与取货标签补打同时覆盖 plastic_box_pick 和 container_partial_pick', () => {
+test('契约守卫：严禁普通大箱直接散拣，仅塑料盒走拆零取货与取货标签补打', () => {
   const scanSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/scan-logs/scan-logs.service.js'), 'utf8')
   const pickStrategySrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/warehouse-tasks/strategies/pick-strategies.js'), 'utf8')
-  assert.ok(scanSrc.includes('extractContainerToTask('), 'scan-logs.service.js 应调用泛化取货函数 extractContainerToTask')
-  assert.ok(scanSrc.includes('resolvePickStrategy('), 'scan-logs.service.js 应委托 resolvePickStrategy 决策拣货模式')
-  assert.ok(pickStrategySrc.includes('container_partial_pick'), 'pick-strategies.js 应为普通大箱散拣写入 container_partial_pick')
-  assert.ok(scanSrc.includes('CONTAINER_EXTRACT_LOCK_RETRY'), '锁后发现余量变化且未持维度锁时必须 409 重试，严禁逆序加锁')
+  assert.ok(scanSrc.includes('extractFromPlasticBoxToTask('), 'scan-logs.service.js 应仅对塑料盒调用 extractFromPlasticBoxToTask')
+  assert.ok(scanSrc.includes('FORBID_WHOLE_CASE_PARTIAL'), 'scan-logs.service.js 必须拦下普通大箱直接散拣')
+  assert.ok(pickStrategySrc.includes('WHOLE_CASE_PARTIAL_PICK_FORBIDDEN'), 'pick-strategies.js 必须显式抛出 WHOLE_CASE_PARTIAL_PICK_FORBIDDEN')
 
   const labelVarsSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/print-jobs/labelVariables.js'), 'utf8')
-  assert.ok(labelVarsSrc.includes("'container_partial_pick'"), 'labelVariables.js 取货标签变量读取须同时覆盖 container_partial_pick')
+  assert.ok(labelVarsSrc.includes("d.source_ref_type = 'plastic_box_pick'"), 'labelVariables.js 取货标签来源应严格为 plastic_box_pick')
 
   const labelCmdSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/print-jobs/print-jobs.label-command.js'), 'utf8')
-  assert.ok(labelCmdSrc.includes("'container_partial_pick'"), 'print-jobs.label-command.js 补打分流须同时覆盖 container_partial_pick')
+  assert.ok(labelCmdSrc.includes("=== 'plastic_box_pick'"), 'print-jobs.label-command.js 补打分流应严格识别 plastic_box_pick')
 })

@@ -971,94 +971,76 @@ function isIndividualContainer(c) {
  * （空盒可以合法承接带真实到期日的单批来源，无需任何保质期管理）。
  */
 /**
- * 拆零取货生成独立取货码的合法 source_ref_type 集合：
- * - plastic_box_pick：从塑料盒（container_type=2）取货
- * - container_partial_pick：从普通库存大箱（container_type=1）散件取货（qty < remaining_qty）
- */
-const PICK_EXTRACT_SOURCE_TYPES = Object.freeze(['plastic_box_pick', 'container_partial_pick'])
-
-/**
- * 通用拆零取货（支持塑料盒 container_type=2 全量/部分取货，以及普通大箱 container_type=1 部分取货）：
- * 即时扣减来源容器余量且**不锁来源容器**，同事务拆出锁定给本任务的新 I 取货码，
+ * 从塑料盒（container_type=2）拆零取货：
+ * 即时扣减塑料盒余量且**不锁塑料盒**，同事务拆出锁定给本任务的新 I 取货码（source_ref_type='plastic_box_pick'），
  * 并调用 syncStockFromContainers 保持总库存守恒。
+ * 普通大箱（container_type=1）严禁直接散拣，必须先拆箱或补货入塑料盒后再取散货。
  *
- * 锁序：lockStockDimension(productId, warehouseId) → 来源容器 FOR UPDATE。
+ * 锁序：lockStockDimension(productId, warehouseId) → 塑料盒 FOR UPDATE。
  */
-async function extractContainerToTask(conn, {
-  taskId, sourceContainerId, productId, warehouseId, qty,
-  allowedContainerTypes = [1, 2],
-  sourceRefType = null,
+async function extractFromPlasticBoxToTask(conn, {
+  taskId, boxContainerId, productId, warehouseId, qty,
   operatorId = null, operatorName = null,
 }) {
   const { roundQty } = require('../utils/unitConversion')
   await assertQtyPrecision(conn, [{ productId, qty, label: '取货数量' }])
   await lockStockDimension(conn, productId, warehouseId)
-  const [[src]] = await conn.query(
+  const [[box]] = await conn.query(
     `SELECT id, barcode, container_type, remaining_qty, status, unit, is_mixed_batch, batch_no, mfg_date, exp_date,
             product_id, warehouse_id, locked_by_task_id
        FROM inventory_containers
       WHERE id = ? AND deleted_at IS NULL
       FOR UPDATE`,
-    [sourceContainerId],
+    [boxContainerId],
   )
-  const isBoxOnly = allowedContainerTypes.length === 1 && allowedContainerTypes[0] === 2
-  const label = isBoxOnly ? '塑料盒' : '库存条码'
-  if (!src || !allowedContainerTypes.includes(Number(src.container_type))) {
-    throw new AppError(`${label}不存在`, 404)
+  if (!box || Number(box.container_type) !== 2) {
+    throw new AppError('塑料盒不存在', 404)
   }
-  const srcType = Number(src.container_type)
-  const srcLabel = srcType === 2 ? '塑料盒' : '库存条码'
-  if (Number(src.product_id) !== Number(productId)) throw new AppError(`${srcLabel}绑定商品与任务明细不一致`, 400)
-  if (Number(src.warehouse_id) !== Number(warehouseId)) throw new AppError(`${srcLabel}与任务不在同一仓库`, 400)
-  if (Number(src.status) !== CONTAINER_STATUS.ACTIVE) throw new AppError(`该${srcLabel}当前状态不可取货`, 400)
-  // 任何**非 null** 的锁定都拒绝——包括已锁给本任务或其它任务的容器，防止拆走后与锁定集合不一致。
-  if (src.locked_by_task_id != null) {
-    throw new AppError(`该${srcLabel}已被任务锁定，不能再从中拆取`, 409)
+  if (Number(box.product_id) !== Number(productId)) throw new AppError('塑料盒绑定商品与任务明细不一致', 400)
+  if (Number(box.warehouse_id) !== Number(warehouseId)) throw new AppError('塑料盒与任务不在同一仓库', 400)
+  if (Number(box.status) !== CONTAINER_STATUS.ACTIVE) throw new AppError('该塑料盒当前状态不可取货', 400)
+  if (box.locked_by_task_id != null) {
+    throw new AppError('该塑料盒已被任务锁定，不能再从中拆取', 409)
   }
   const take = roundQty(qty)
   if (!(take > 0)) throw new AppError('取货数量必须大于 0', 400)
-  await assertQtyPrecision(conn, [{ productId, qty: src.remaining_qty, label: `来源${srcLabel}实存数量` }])
-  const srcRemain = Number(src.remaining_qty)
-  if (take > srcRemain) {
-    throw new AppError(`取货数量超过${srcType === 2 ? '盒内' : '条码'}实存（剩余 ${srcRemain}）`, 400)
-  }
-  if (srcType === 1 && take >= srcRemain) {
-    throw new AppError('整件全量取货请直接锁定原容器，无需拆码', 400, 'WHOLE_CONTAINER_EXTRACT_NOT_NEEDED')
+  await assertQtyPrecision(conn, [{ productId, qty: box.remaining_qty, label: '来源塑料盒实存数量' }])
+  const boxRemain = Number(box.remaining_qty)
+  if (take > boxRemain) {
+    throw new AppError(`取货数量超过盒内实存（剩余 ${boxRemain}）`, 400)
   }
 
-  const effectiveSourceRefType = sourceRefType || (srcType === 2 ? 'plastic_box_pick' : 'container_partial_pick')
-  const isMixed = Number(src.is_mixed_batch) === 1
+  const isMixed = Number(box.is_mixed_batch) === 1
   const created = await createContainer(conn, {
     productId,
     warehouseId,
     initialQty: take,
-    unit: src.unit,
-    batchNo: isMixed ? null : src.batch_no,
-    mfgDate: isMixed ? null : src.mfg_date,
-    expDate: isMixed ? null : src.exp_date,
+    unit: box.unit,
+    batchNo: isMixed ? null : box.batch_no,
+    mfgDate: isMixed ? null : box.mfg_date,
+    expDate: isMixed ? null : box.exp_date,
     sourceType: SOURCE_TYPE.CONTAINER_SPLIT,
-    sourceRefType: effectiveSourceRefType,
-    sourceRefId: src.id,
+    sourceRefType: 'plastic_box_pick',
+    sourceRefId: box.id,
     barcodePrefix: 'I',
     containerStatus: CONTAINER_STATUS.ACTIVE,
     isMixedBatch: isMixed ? 1 : 0,
   })
 
-  const sourceRemainingAfter = roundQty(srcRemain - take)
+  const boxRemainingAfter = roundQty(boxRemain - take)
   await conn.query(
     'UPDATE inventory_containers SET remaining_qty = ?, status = ? WHERE id = ?',
-    [sourceRemainingAfter, sourceRemainingAfter === 0 ? CONTAINER_STATUS.EMPTY : CONTAINER_STATUS.ACTIVE, src.id],
+    [boxRemainingAfter, boxRemainingAfter === 0 ? CONTAINER_STATUS.EMPTY : CONTAINER_STATUS.ACTIVE, box.id],
   )
   await conn.query(
     'UPDATE inventory_containers SET locked_by_task_id = ?, locked_at = NOW() WHERE id = ?',
     [taskId, created.containerId],
   )
 
-  // 库存日志写**真实库存快照**：取 syncStockFromContainers 的返回值（同时完成缓存刷新）。
   const stockQtyAfter = await syncStockFromContainers(conn, productId, warehouseId)
   await logContainerSplit(conn, {
     productId, warehouseId, qty: take, stockQty: stockQtyAfter,
-    sourceContainerId: src.id, sourceBarcode: src.barcode,
+    sourceContainerId: box.id, sourceBarcode: box.barcode,
     targetContainerId: created.containerId, targetBarcode: created.barcode,
     operatorId, operatorName,
   })
@@ -1066,34 +1048,11 @@ async function extractContainerToTask(conn, {
   return {
     containerId: created.containerId,
     barcode: created.barcode,
-    sourceId: src.id,
-    sourceBarcode: src.barcode,
-    sourceRemainingAfter,
-    sourceRefType: effectiveSourceRefType,
-    // 兼容既有塑料盒调用方字段名
-    boxId: src.id,
-    boxBarcode: src.barcode,
-    boxRemainingAfter: sourceRemainingAfter,
+    boxId: box.id,
+    boxBarcode: box.barcode,
+    boxRemainingAfter,
     mixedBatch: isMixed,
   }
-}
-
-async function extractFromPlasticBoxToTask(conn, {
-  taskId, boxContainerId, productId, warehouseId, qty,
-  operatorId = null, operatorName = null,
-}) {
-  await assertQtyPrecision(conn, [{ productId, qty, label: '取货数量' }])
-  return extractContainerToTask(conn, {
-    taskId,
-    sourceContainerId: boxContainerId,
-    productId,
-    warehouseId,
-    qty,
-    allowedContainerTypes: [2],
-    sourceRefType: 'plastic_box_pick',
-    operatorId,
-    operatorName,
-  })
 }
 
 async function logContainerSplit(conn, {
@@ -1703,9 +1662,7 @@ module.exports = {
   unlockAndRelocateContainer,
   unlockContainersByTask,
   splitContainer,
-  extractContainerToTask,
   extractFromPlasticBoxToTask,
-  PICK_EXTRACT_SOURCE_TYPES,
   logContainerSplitBatch,
   CONTAINER_STATUS,
   SOURCE_TYPE,

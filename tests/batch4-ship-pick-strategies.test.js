@@ -65,26 +65,26 @@ test('出库来源身份核对：来源变化或归属不一致均返回 409', (
   )
 })
 
-test('拣货策略分发：精准区分塑料盒拆取、大箱部分拆取、整箱锁定与返货白名单', () => {
+test('拣货策略分发：精准区分塑料盒拆取、普通大箱禁散拣拦截、整箱锁定与返货白名单', () => {
   const saleTask = { task_type: 'sale_out' }
-  assert.equal(peekRequiresDimensionLock({ taskRow: saleTask, peekRow: { container_type: 2, remaining_qty: 10 }, qty: 10 }), true)
-  assert.equal(peekRequiresDimensionLock({ taskRow: saleTask, peekRow: { container_type: 1, remaining_qty: 10 }, qty: 3 }), true)
-  assert.equal(peekRequiresDimensionLock({ taskRow: saleTask, peekRow: { container_type: 1, remaining_qty: 10 }, qty: 10 }), false)
+  assert.equal(peekRequiresDimensionLock({ taskRow: saleTask, peekRow: { container_type: 2 } }), true)
+  assert.equal(peekRequiresDimensionLock({ taskRow: saleTask, peekRow: { container_type: 1 } }), false)
+  assert.equal(peekRequiresDimensionLock({ taskRow: { task_type: 'sale_return_out' }, peekRow: { container_type: 1 } }), true)
 
   assert.deepEqual(
     resolvePickStrategy({ taskRow: saleTask, containerRow: { container_type: 2, remaining_qty: 10 }, qty: 10 }),
-    { kind: PICK_STRATEGY.EXTRACT_PLASTIC_BOX, isExtract: true, sourceRefType: 'plastic_box_pick' },
+    { kind: PICK_STRATEGY.EXTRACT_PLASTIC_BOX, isExtract: true, isForbidden: false, sourceRefType: 'plastic_box_pick' },
   )
   assert.deepEqual(
     resolvePickStrategy({ taskRow: saleTask, containerRow: { container_type: 1, remaining_qty: 10 }, qty: 3 }),
-    { kind: PICK_STRATEGY.EXTRACT_PARTIAL_CONTAINER, isExtract: true, sourceRefType: 'container_partial_pick' },
+    { kind: PICK_STRATEGY.FORBID_WHOLE_CASE_PARTIAL, isExtract: false, isForbidden: true, sourceRefType: null },
   )
   assert.deepEqual(
     resolvePickStrategy({ taskRow: saleTask, containerRow: { container_type: 1, remaining_qty: 10 }, qty: 10 }),
-    { kind: PICK_STRATEGY.LOCK_WHOLE_CONTAINER, isExtract: false, sourceRefType: null },
+    { kind: PICK_STRATEGY.LOCK_WHOLE_CONTAINER, isExtract: false, isForbidden: false, sourceRefType: null },
   )
   assert.deepEqual(
     resolvePickStrategy({ taskRow: { task_type: 'sale_return_out' }, containerRow: { container_type: 1, remaining_qty: 10 }, qty: 3 }),
-    { kind: PICK_STRATEGY.SALE_RETURN_REVERSE, isExtract: false, sourceRefType: null },
+    { kind: PICK_STRATEGY.SALE_RETURN_REVERSE, isExtract: false, isForbidden: false, sourceRefType: null },
   )
 })

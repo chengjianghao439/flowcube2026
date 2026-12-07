@@ -181,6 +181,7 @@ export default function PdaTaskPage() {
   const [shortageReason, setShortageReason] = useState<'missing' | 'damaged' | 'not_found'>('missing')
   const [shortageRemark, setShortageRemark] = useState('')
   const [shortageSubmitting, setShortageSubmitting] = useState(false)
+  const [wholeCaseSplitHint, setWholeCaseSplitHint] = useState<{ barcode: string; message: string } | null>(null)
   const shortageKeyRef = useRef(createRequestKey('shortage'))
   const [scanResolution, setScanResolution] = useState<PdaScanResolution | null>(null)
   const [pendingScan, setPendingScan] = useState<{ requestKey: string; action: 'pick' | 'ready' } | null>(null)
@@ -339,7 +340,7 @@ export default function PdaTaskPage() {
     // 成功提示要回显「商品 + 数量」，工人才能自查是否扫对（2026-09-19 文案审计）
     let pickedName = b
     let pickedQty = 0
-    // 拆零取货（塑料盒 / 普通大箱散拣）的额外回执：新取货码 + 数量 + 原容器余量 + 打印状态；
+    // 塑料盒拆零取货的额外回执：新取货码 + 数量 + 原盒余量 + 打印状态；
     // 整箱拿走路径没有该字段（picked 为 undefined），保持原提示不变。
     let pickedBox: { barcode: string; qty: number; source_remaining_after?: number; print: { queued: boolean; unprintable: boolean; reason: string | null } | null } | null = null
     try {
@@ -395,6 +396,7 @@ export default function PdaTaskPage() {
         }
         await qc.invalidateQueries({ queryKey: ['pda-task', taskId] })
       }
+      setWholeCaseSplitHint(null)
       if (pickedBox) {
         notifyPickResult(pickedBox, pickedName, pickedQty)
       } else {
@@ -418,6 +420,11 @@ export default function PdaTaskPage() {
       return 'accepted'
     } catch (e: unknown) {
       const rawMsg = formatPdaActionError(e, '扫码失败，请检查条码或任务状态')
+      const errObj = e as { code?: string; response?: { data?: { code?: string } } } | null
+      const errCode = errObj?.response?.data?.code || errObj?.code || ''
+      if (errCode === 'WHOLE_CASE_PARTIAL_PICK_FORBIDDEN' || rawMsg.includes('普通大箱不可直接散拣')) {
+        setWholeCaseSplitHint({ barcode: b, message: rawMsg })
+      }
       err(rawMsg)
       logError({ taskId, barcode: b, reason: rawMsg })
       return 'rejected'
@@ -526,6 +533,17 @@ export default function PdaTaskPage() {
       <div className="flex-1 overflow-y-auto">
         <div className="max-w-md mx-auto px-4 py-4 space-y-3">
           {recoveryNotice}
+          {wholeCaseSplitHint && (
+            <div role="alert" className="rounded-xl border border-danger/30 bg-danger/10 px-3.5 py-3 text-xs leading-5 text-danger-ink space-y-2">
+              <div className="font-semibold">普通大箱不可直接散拣（条码 {wholeCaseSplitHint.barcode}）</div>
+              <div>{wholeCaseSplitHint.message}</div>
+              <div className="flex flex-wrap gap-2 pt-0.5">
+                <Button size="sm" variant="outline" onClick={() => navigate('/pda/split')}>去拆箱</Button>
+                <Button size="sm" variant="outline" onClick={() => navigate('/pda/fill')}>去补塑料盒</Button>
+                <Button size="sm" variant="ghost" onClick={() => setWholeCaseSplitHint(null)}>知道了</Button>
+              </div>
+            </div>
+          )}
           {task?.shortagePending && (
             <div role="status" className="rounded-xl border border-warning/40 bg-warning/10 px-3.5 py-2.5 text-xs leading-5 text-warning-ink">
               当前任务已上报现场缺货/破损异常并挂起，请等待销售或主管处置（按实拣短发或补货恢复）后再推进。

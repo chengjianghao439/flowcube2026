@@ -5,7 +5,7 @@ const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { scopeFilter, assertInScope } = require('../../utils/warehouseScope')
 const { assertSqlIdentifier } = require('../../utils/sqlIdentifier')
-const { lockContainer, lockStockDimension, extractContainerToTask, CONTAINER_STATUS } = require('../../engine/containerEngine')
+const { lockContainer, lockStockDimension, extractFromPlasticBoxToTask, CONTAINER_STATUS } = require('../../engine/containerEngine')
 const { WT_STATUS } = require('../../constants/warehouseTaskStatus')
 const { checkDoneWithinTransaction, checkCancelReturnClearedAndFinalize } = require('../warehouse-tasks/warehouse-tasks.service')
 const { WT_EVENT, record: recordEvent } = require('../warehouse-tasks/warehouse-task-events.service')
@@ -15,6 +15,7 @@ const {
   isNormalSaleOutTask,
   peekRequiresDimensionLock,
   resolvePickStrategy,
+  assertWholeCaseNotPartialPick,
   assertSaleReturnReverseContainerOwned,
 } = require('../warehouse-tasks/strategies/pick-strategies')
 const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
@@ -134,12 +135,12 @@ async function createScanLog({
     let peekRow = null
     if (isNormalSaleOutTask(taskRow)) {
       const [[peek]] = await conn.query(
-        'SELECT container_type, remaining_qty FROM inventory_containers WHERE id = ? AND deleted_at IS NULL',
+        'SELECT container_type FROM inventory_containers WHERE id = ? AND deleted_at IS NULL',
         [containerId],
       )
       peekRow = peek || null
     }
-    if (peekRequiresDimensionLock({ taskRow, peekRow, qty })) {
+    if (peekRequiresDimensionLock({ taskRow, peekRow })) {
       await lockStockDimension(conn, itemRow.product_id, taskRow.warehouse_id)
       didLockDimension = true
     }
@@ -168,19 +169,20 @@ async function createScanLog({
     if (pickStrategy.kind === PICK_STRATEGY.SALE_RETURN_REVERSE) {
       await assertSaleReturnReverseContainerOwned(conn, { taskId, taskRow, containerId, containerRow })
     }
-    // ── 拆零取货（塑料盒全路径 + 普通大箱散件取货 qty < remaining_qty）──────────────
+    if (pickStrategy.kind === PICK_STRATEGY.FORBID_WHOLE_CASE_PARTIAL) {
+      assertWholeCaseNotPartialPick(containerRow, qty)
+    }
+    // ── 塑料盒拆零取货（container_type = 2）────────────────────────────────────
     if (pickStrategy.isExtract) {
       if (!didLockDimension) {
-        throw new AppError('库存条码余量或类型刚发生变化，请重新扫描', 409, 'CONTAINER_EXTRACT_LOCK_RETRY')
+        throw new AppError('库存条码类型刚发生变化，请重新扫描', 409, 'CONTAINER_EXTRACT_LOCK_RETRY')
       }
-      const ex = await extractContainerToTask(conn, {
+      const ex = await extractFromPlasticBoxToTask(conn, {
         taskId,
-        sourceContainerId: containerId,
+        boxContainerId: containerId,
         productId: itemRow.product_id,
         warehouseId: taskRow.warehouse_id,
         qty,
-        allowedContainerTypes: [Number(containerRow.container_type)],
-        sourceRefType: pickStrategy.sourceRefType,
         operatorId,
         operatorName,
       })
@@ -191,7 +193,7 @@ async function createScanLog({
             qty, scan_mode, scan_purpose, operator_id, operator_name, location_code, source_container_id)
          VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
         [taskId, itemId, ex.containerId, ex.barcode, itemRow.product_id,
-          qty, scanMode, SCAN_PURPOSE.PICK, operatorId || null, operatorName || null, locationCode || null, ex.sourceId],
+          qty, scanMode, SCAN_PURPOSE.PICK, operatorId || null, operatorName || null, locationCode || null, ex.boxId],
       )
       const [updB] = await conn.query(
         `UPDATE warehouse_task_items
@@ -225,10 +227,10 @@ async function createScanLog({
       const payload = {
         id: ins.insertId,
         picked: {
-          source_container_id: ex.sourceId,
-          source_barcode: ex.sourceBarcode,
-          source_remaining_after: ex.sourceRemainingAfter,
-          source_ref_type: ex.sourceRefType,
+          source_container_id: ex.boxId,
+          source_barcode: ex.boxBarcode,
+          source_remaining_after: ex.boxRemainingAfter,
+          source_ref_type: 'plastic_box_pick',
           container_id: ex.containerId,
           barcode: ex.barcode,
           qty,
