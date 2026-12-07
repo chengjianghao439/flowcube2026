@@ -51,7 +51,7 @@ import { OrderXiaomanGuard } from '@/components/shared/OrderXiaomanGuard'
 
 import { useState, useContext, useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { AlertTriangle, Clock, Loader2, Pencil, Save, Truck, Warehouse, X } from 'lucide-react'
+import { AlertTriangle, Loader2, Pencil, Save, Truck, Warehouse, X } from 'lucide-react'
 import { PrintPreviewOverlay } from '@/components/print/SaleOrderPrintTemplate'
 import { PackingListOverlay } from '@/components/print/PackingListOverlay'
 import { Button }  from '@/components/ui/button'
@@ -512,16 +512,6 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
   return (
     <div className="flex flex-col gap-2.5">
       <OrdinarySaleRecoveryNotice recovery={shipMutate.recovery} onConfirmed={()=>{setShipDialogOpen(false);setReserveDialogOpen(false);setReleaseDialogOpen(false)}} />
-      <SaleTaskShortageBanner
-        saleOrderId={order.id}
-        enabled={order.status === 3}
-        canResolve={can(PERMISSIONS.SALE_ORDER_UPDATE)}
-      />
-      <SaleAdjustmentRequestBanner
-        saleOrderId={order.id}
-        enabled={order.status === 3}
-        canCancel={can(PERMISSIONS.SALE_ORDER_UPDATE)}
-      />
       {handoff === 'invalid' && <p role="alert" className="text-sm text-destructive-ink">交接参数无效，请从原事项重新打开；当前只显示本单信息。</p>}
       <ActionBar
         title={order.orderNo}
@@ -604,12 +594,17 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
 
       <SaleOrderOverview order={order} />
 
-      {order.warehouseTaskAdjustmentRequestedAt && (
-        <div role="status" className="flex items-center gap-2 rounded-lg border border-warning/25 bg-warning/[0.06] px-4 py-3 text-sm text-foreground">
-          <Clock className="h-4 w-4 shrink-0 text-warning-ink" />
-          改单待仓库确认：有商品的归还/拆箱还未经 PDA 扫码确认，确认完成前该订单的拣货/分拣/复核/打包/出库都会被阻止，也暂时不能再次修改订单。
-        </div>
-      )}
+      <SaleTaskShortageBanner
+        saleOrderId={order.id}
+        enabled={order.status === 3}
+        canResolve={can(PERMISSIONS.SALE_ORDER_UPDATE)}
+      />
+      <SaleAdjustmentRequestBanner
+        saleOrderId={order.id}
+        enabled={order.status === 3}
+        canCancel={can(PERMISSIONS.SALE_ORDER_UPDATE)}
+        hasTaskAdjustmentPending={Boolean(order.warehouseTaskAdjustmentRequestedAt)}
+      />
 
       {cancelMutate.recovery?.storageBlocked && <SaleCancelRecoveryNotice recovery={cancelMutate.recovery} onConfirmed={()=>{setCancelOpen(false);setCancelReason('')}} />}
       <SaleOrderDetailTabs value={detailTab} onChange={setDetailTab} />

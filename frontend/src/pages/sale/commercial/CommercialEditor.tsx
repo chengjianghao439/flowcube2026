@@ -559,8 +559,8 @@ export default function CommercialEditor({
   return (
     <div ref={entryRef} data-order-entry onKeyDown={navigateEntry} className="sample-order-editor flex flex-col gap-4">
       <ActionBar
-        title={order ? `${order.orderNo} · ${isExecutionAdjustmentRequest ? '申请修改订单' : (adjust ? '修改订单' : '编辑')}` : '新建销售单'}
-        description={isExecutionAdjustmentRequest ? '订单已发往库房，提交后将暂停对应仓库任务，经 PDA 仓库同意后才生效。' : '核对客户、商品及收货信息。'}
+        title={order ? `${order.orderNo} · ${isExecutionAdjustmentRequest ? '申请改单' : (adjust ? '修改订单' : '编辑')}` : '新建销售单'}
+        description={isExecutionAdjustmentRequest ? '提交后将暂停对应仓库任务，经 PDA 仓库同意后生效。' : '核对客户、商品及收货信息。'}
         subtitle={<UnsavedBadge show={snapshot !== original.current} />}
         rightActions={
           <>
@@ -582,11 +582,6 @@ export default function CommercialEditor({
           </>
         }
       />
-      {isExecutionAdjustmentRequest && (
-        <div role="status" className="rounded-lg border border-info/30 bg-info/[0.06] px-4 py-2.5 text-sm text-foreground">
-          该订单已发送库房执行。本次提交为<strong>改单申请</strong>：提交后对应仓库任务将立即暂停作业并通知 PDA，须仓库人员在 PDA 端点击「同意」后修改才会生效。
-        </div>
-      )}
       {reorder && <><ReorderSourcePanel data={reorder.source.data} error={reorder.source.error} loading={reorder.source.loading} imported={imported} disabled={locked} onImport={importSource} onReload={reorder.source.reload} /><RepeatCreateRecoveryPanel write={reorder.write} active={reorder.source.active} onConfirmed={a => { if (activity.current.generation === renderGeneration && reorder.source.isActiveCurrent()) onDone(a.id) }} /></>}
       {(error || write.error || (bodyResult.body && preview.error) || ((!!order || validationAttempted) && !visibleIssues.length && !rowIssues.length && bodyResult.error && bodyResult.error !== '联系电话格式不正确' && bodyResult.error !== '折扣金额须为非负数') || backup.error) && (
         <p role="alert" className="text-sm text-destructive-ink">

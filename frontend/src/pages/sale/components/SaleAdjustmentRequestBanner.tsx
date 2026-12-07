@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Clock, RotateCcw, XCircle } from 'lucide-react'
+import { Clock, RotateCcw, X, XCircle } from 'lucide-react'
 import {
   cancelSaleAdjustmentRequestApi,
   getSaleAdjustmentRequestsApi,
@@ -14,28 +14,30 @@ interface SaleAdjustmentRequestBannerProps {
   saleOrderId: number
   enabled: boolean
   canCancel: boolean
+  /** 仓库任务当前是否处于改单挂起态（涵盖「待 PDA 同意」与「已同意待拆箱/归还」两阶段） */
+  hasTaskAdjustmentPending?: boolean
 }
 
 export function SaleAdjustmentRequestBanner({
   saleOrderId,
   enabled,
   canCancel,
+  hasTaskAdjustmentPending = false,
 }: SaleAdjustmentRequestBannerProps) {
   const qc = useQueryClient()
   const [cancellingId, setCancellingId] = useState<number | null>(null)
+  const [dismissedRejectedId, setDismissedRejectedId] = useState<number | null>(null)
 
-  const { data: requests = [] } = useQuery<SaleAdjustmentRequest[]>({
+  const { data: requests = [], isSuccess } = useQuery<SaleAdjustmentRequest[]>({
     queryKey: ['sale-adjustment-requests', saleOrderId],
     queryFn: () => getSaleAdjustmentRequestsApi(saleOrderId),
     enabled: enabled && saleOrderId > 0,
     refetchOnWindowFocus: false,
   })
 
-  if (!enabled || !requests.length) return null
+  if (!enabled) return null
 
   const pendingReq = requests.find(r => r.status === 1) ?? null
-  const latestRejected = !pendingReq && requests[0]?.status === 3 ? requests[0] : null
-  if (!pendingReq && !latestRejected) return null
 
   async function handleCancel(req: SaleAdjustmentRequest) {
     setCancellingId(req.id)
@@ -56,15 +58,18 @@ export function SaleAdjustmentRequestBanner({
     }
   }
 
+  // 阶段 1：存在待 PDA 审批的改单申请 → 只显示这一条，绝不叠加旧的拆箱/归还提示
   if (pendingReq) {
     const diffItems = pendingReq.diffSnapshot?.items ?? []
     return (
-      <div role="status" className="rounded-lg border border-info/30 bg-info/[0.06] px-4 py-3 space-y-2 text-sm">
+      <div role="status" className="rounded-lg border border-info/30 bg-info/[0.06] px-4 py-3 text-sm space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 font-medium text-foreground">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-foreground">
             <Clock className="h-4 w-4 shrink-0 text-info-ink" />
-            <span>
-              改单申请 <span className="font-mono">{pendingReq.requestNo}</span> 等待仓库 PDA 同意（任务 {pendingReq.taskNo || `#${pendingReq.warehouseTaskId}`} 已暂停）
+            <span className="font-medium">改单申请待 PDA 同意</span>
+            <span className="font-mono text-xs text-muted-foreground">{pendingReq.requestNo}</span>
+            <span className="text-xs text-muted-foreground">
+              任务 {pendingReq.taskNo || `#${pendingReq.warehouseTaskId}`} 已暂停作业
             </span>
           </div>
           {canCancel && (
@@ -79,43 +84,61 @@ export function SaleAdjustmentRequestBanner({
             </Button>
           )}
         </div>
-        <div className="text-xs text-muted-foreground space-y-1">
-          {pendingReq.reason && <div>申请原因：{pendingReq.reason}</div>}
-          {diffItems.length > 0 && (
-            <div className="flex flex-wrap gap-2 pt-0.5">
-              {diffItems.map(item => (
-                <span
-                  key={item.productId}
-                  className="inline-flex items-center gap-1 rounded bg-background/80 px-2 py-0.5 border border-border text-foreground tabular-nums"
-                >
-                  <span>{item.productName}</span>
-                  <span className="text-muted-foreground">
-                    {item.oldQty} → {item.newQty} {item.unit}
-                  </span>
-                  <span className={item.delta > 0 ? 'text-primary font-medium' : (item.delta < 0 ? 'text-warning-ink font-medium' : 'text-muted-foreground')}>
-                    ({item.delta > 0 ? `+${item.delta}` : item.delta})
-                  </span>
+        {(pendingReq.reason || diffItems.length > 0) && (
+          <div className="flex flex-wrap items-center gap-2 pl-6 text-xs">
+            {diffItems.map(item => (
+              <span
+                key={item.productId}
+                className="inline-flex items-center gap-1 rounded bg-background/90 px-2 py-0.5 border border-border text-foreground tabular-nums"
+              >
+                <span className="font-medium">{item.productName}</span>
+                <span className="text-muted-foreground">{item.oldQty} → {item.newQty} {item.unit}</span>
+                <span className={item.delta > 0 ? 'text-primary font-semibold' : (item.delta < 0 ? 'text-warning-ink font-semibold' : 'text-muted-foreground')}>
+                  {item.delta > 0 ? `+${item.delta}` : item.delta}
                 </span>
-              ))}
-            </div>
-          )}
-        </div>
+              </span>
+            ))}
+            {pendingReq.reason && (
+              <span className="text-muted-foreground">原因：{pendingReq.reason}</span>
+            )}
+          </div>
+        )}
       </div>
     )
   }
 
-  if (latestRejected) {
+  // 阶段 2：无待审批申请，但仓库任务仍挂起（说明 PDA 已同意，正在等仓库扫码拆箱/归还库位）
+  if (hasTaskAdjustmentPending && isSuccess) {
     return (
-      <div role="status" className="rounded-lg border border-destructive/25 bg-destructive/[0.05] px-4 py-2.5 text-sm flex items-start gap-2">
-        <XCircle className="h-4 w-4 shrink-0 text-destructive-ink mt-0.5" />
-        <div className="space-y-0.5">
-          <div className="font-medium text-foreground">
-            最近一次改单申请（<span className="font-mono">{latestRejected.requestNo}</span>）已被仓库 PDA 拒绝，原任务已恢复正常作业
-          </div>
-          <div className="text-xs text-muted-foreground">
-            审核人：{latestRejected.reviewedByName || '仓库作业员'} · 拒绝原因：{latestRejected.reviewRemark || '未填写'}
-          </div>
+      <div role="status" className="flex items-center gap-2 rounded-lg border border-warning/30 bg-warning/[0.06] px-4 py-3 text-sm text-foreground">
+        <Clock className="h-4 w-4 shrink-0 text-warning-ink" />
+        <span>
+          <strong className="font-medium">改单待 PDA 拆箱/归还</strong>：仓库已同意改单，尚有已拣/已打包商品待在 PDA「改单确认」扫码归还库位，完成后自动恢复作业。
+        </span>
+      </div>
+    )
+  }
+
+  // 阶段 3：最近一次申请被 PDA 拒绝，且当前无挂起（可手动关闭）
+  const latestRejected = requests[0]?.status === 3 ? requests[0] : null
+  if (latestRejected && dismissedRejectedId !== latestRejected.id) {
+    return (
+      <div role="status" className="flex items-center justify-between gap-3 rounded-lg border border-destructive/25 bg-destructive/[0.05] px-4 py-2.5 text-sm">
+        <div className="flex items-center gap-2 min-w-0 text-foreground">
+          <XCircle className="h-4 w-4 shrink-0 text-destructive-ink" />
+          <span className="truncate">
+            改单申请 <span className="font-mono text-xs">{latestRejected.requestNo}</span> 已被仓库拒绝（{latestRejected.reviewedByName || '仓库作业员'}：{latestRejected.reviewRemark || '未填写原因'}），原单未改动
+          </span>
         </div>
+        <Button
+          size="sm"
+          variant="ghost"
+          aria-label="关闭拒绝提示"
+          className="h-7 w-7 p-0 shrink-0 text-muted-foreground"
+          onClick={() => setDismissedRejectedId(latestRejected.id)}
+        >
+          <X className="h-3.5 w-3.5" />
+        </Button>
       </div>
     )
   }
