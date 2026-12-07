@@ -95,11 +95,10 @@ async function readLabelVariables(type, { id = null, scopeWarehouseIds = null, c
     // 已单独拒绝 VOID」之外的第三道防线——任何走这条路的调用方都取不到已作废容器的数据。
     if (type === 6 || type === 9) where.push(`d.status <> ${CONTAINER_STATUS.VOID}`)
   }
-  // 取货标签（type 11）只认「扫盒取货」写下的 PICK 行：
+  // 取货标签（type 11）只认塑料盒拆零取货写下的 PICK 行：
   //   · `scan_purpose` 为 PICK（值 1；历史行可能为 NULL，与 scan-logs 同口径用 COALESCE 兜底）
-  //   · 来源必须是本功能写入的 `plastic_box_pick` 容器——**排除普通整件 I 的拣货扫码**
+  //   · 来源必须是塑料盒取货写入的 `plastic_box_pick` 容器——排除普通整箱锁定
   //   · 排除 VOID 容器
-  // 少了这层筛选，latest 取样会拿 CHECK 扫码 / 普通 I 扫码当「取货标签」样例。
   if (type === 11) {
     where.push(
       'COALESCE(sl.scan_purpose, 1) = 1',

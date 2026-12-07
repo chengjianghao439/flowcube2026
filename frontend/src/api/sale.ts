@@ -47,4 +47,92 @@ export const shipSaleApi       = (id: number, items?: ShipItemRequest[], request
 export const cancelSaleApi = (id: number, requestKey?: string, changeReason?: string, config?: Parameters<typeof client.post>[2]) =>
   client.post<null>(`/sale/${id}/cancel`, changeReason ? { changeReason } : {}, { ...config, skipGlobalError:true,
     ...(requestKey ? { headers:withRequestKeyHeaders(requestKey, config?.headers as Record<string,string> | undefined) } : {}) })
+export interface UpdateSaleDeliveryInfoParams {
+  carrierId?: number | null
+  shippingProduct?: string | null
+  freightType?: number | null
+  receiverName?: string
+  receiverPhone?: string
+  receiverAddress?: string
+  changeReason?: string
+}
+export interface UpdateSaleDeliveryInfoResult {
+  id: number
+  carrierId: number | null
+  carrier: string | null
+  shippingProduct: string | null
+  freightType: number | null
+  receiverName: string | null
+  receiverPhone: string | null
+  receiverAddress: string | null
+  syncedWaybillCount: number
+  voidedWaybillCount: number
+}
+export const updateSaleDeliveryInfoApi = (id: number, data: UpdateSaleDeliveryInfoParams, requestKey?: string) =>
+  client.put<UpdateSaleDeliveryInfoResult>(`/sale/${id}/delivery-info`, data, {
+    skipGlobalError: true,
+    ...(requestKey ? { headers: withRequestKeyHeaders(requestKey) } : {}),
+  })
+export interface SaleAdjustmentDiffItem {
+  productId: number
+  productCode: string
+  productName: string
+  unit: string
+  oldQty: number
+  newQty: number
+  delta: number
+  oldPrice: number | null
+  newPrice: number | null
+  changeType: 'add' | 'remove' | 'increase' | 'decrease' | 'price'
+}
+
+export interface SaleAdjustmentRequest {
+  id: number
+  requestNo: string
+  saleOrderId: number
+  saleOrderNo: string
+  warehouseTaskId: number
+  taskNo: string | null
+  taskStatus: number | null
+  warehouseId: number
+  warehouseName: string | null
+  customerName: string | null
+  status: number
+  statusName: string
+  diffSnapshot: {
+    items: SaleAdjustmentDiffItem[]
+    oldTotal: number
+    newTotal: number
+  }
+  reason: string | null
+  requestedBy: number | null
+  requestedByName: string | null
+  requestedAt: string | null
+  reviewedBy: number | null
+  reviewedByName: string | null
+  reviewedAt: string | null
+  reviewRemark: string | null
+  adjustmentId: number | null
+  adjustmentNo: string | null
+}
+
+export const getSaleAdjustmentRequestsApi = (saleOrderId: number) =>
+  client.get<SaleAdjustmentRequest[]>(`/sale/${saleOrderId}/adjustment-requests`, { skipGlobalError: true })
+
+export const submitSaleAdjustmentRequestApi = (saleOrderId: number, data: Omit<UpdateSaleParams, 'id'> | CommercialBody, requestKey?: string) =>
+  client.post<SaleAdjustmentRequest>(`/sale/${saleOrderId}/adjustment-requests`, data, {
+    skipGlobalError: true,
+    ...(requestKey ? { headers: withRequestKeyHeaders(requestKey) } : {}),
+  })
+
+export const cancelSaleAdjustmentRequestApi = (saleOrderId: number, requestId: number, requestKey?: string) =>
+  client.post<{ id: number; requestNo: string; status: number; warehouseTaskId: number }>(
+    `/sale/${saleOrderId}/adjustment-requests/${requestId}/cancel`,
+    {},
+    {
+      skipGlobalError: true,
+      ...(requestKey ? { headers: withRequestKeyHeaders(requestKey) } : {}),
+    },
+  )
+
 export const deleteSaleApi     = (id: number, requestKey?: string) => client.delete<null>(`/sale/${id}`, requestKey ? { headers: withRequestKeyHeaders(requestKey) } : undefined)

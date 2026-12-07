@@ -88,6 +88,31 @@ function shipBlockedMessage(data: PackageShipInfo) {
   return `当前「${statusName}」，不能出库`
 }
 
+function isDirectWaybillBlocked(data: PackageShipInfo) {
+  const dw = data.directWaybillSummary
+  return Boolean(dw?.requiresClosure && !dw.ready)
+}
+
+function directWaybillStatusLabel(status: NonNullable<PackageShipInfo['directWaybillSummary']>['status']) {
+  if (status === 'ready') return { label: '已取号', tone: 'success' as const }
+  if (status === 'failed') return { label: '取号失败', tone: 'danger' as const }
+  if (status === 'missing') return { label: '缺少运单', tone: 'danger' as const }
+  if (status === 'pending') return { label: '取号中', tone: 'active' as const }
+  return { label: '无需直连', tone: 'draft' as const }
+}
+
+function directWaybillBlockedMessage(data: PackageShipInfo) {
+  const dw = data.directWaybillSummary
+  if (!dw?.requiresClosure || dw.ready) return null
+  if (dw.status === 'missing') {
+    return `直连快递（${dw.carrierName || dw.platformCode || '快递'}）缺少有效电子面单，无法出库；请先在物流管理页核查或重新生成`
+  }
+  if (dw.status === 'failed') {
+    return `直连快递取号失败${dw.errorMessage ? `（${dw.errorMessage}）` : ''}，无法出库；请先在物流管理页修正后重试`
+  }
+  return `直连快递电子面单仍在取号中（已取号 ${dw.fetchedCount}/${dw.totalCount} 批），请稍候刷新确认后再出库`
+}
+
 export default function PdaShipPage() {
   const navigate = useNavigate()
   const { id: routeIdParam } = useParams<{ id?: string }>()
@@ -108,6 +133,29 @@ export default function PdaShipPage() {
     setVerifiedBarcodes([])
     setLastScannedBarcode(null)
   }, [info?.warehouseTaskId])
+
+  const refreshActiveTask = useCallback(async () => {
+    if (!info?.barcode) return
+    setLoading(true)
+    try {
+      const latest = await getPackageByBarcodeApi(info.barcode)
+      if (!latest) return
+      setInfo(latest)
+      const validSet = new Set(latest.packages.filter(pkg => pkg.status !== 3).map(pkg => pkg.barcode))
+      setVerifiedBarcodes(prev => {
+        const filtered = prev.filter(b => validSet.has(b))
+        writeStoredVerifiedBarcodes(latest.warehouseTaskId, filtered)
+        return filtered
+      })
+      if (latest.directWaybillSummary?.requiresClosure && latest.directWaybillSummary.ready) {
+        ok('直连电子面单已取号，可确认出库')
+      }
+    } catch (e: unknown) {
+      err(formatPdaActionError(e, '刷新任务状态失败，请稍后重试'))
+    } finally {
+      setLoading(false)
+    }
+  }, [err, info?.barcode, ok])
 
   const pendingReturnDetailQuery = useQuery({
     queryKey: ['pda-return-out-detail', pendingShipTask?.id],
@@ -329,6 +377,8 @@ export default function PdaShipPage() {
     ? WT_STATUS_TONE[String(warehouseStatus(info)) as keyof typeof WT_STATUS_TONE] ?? 'draft'
     : 'draft'
   const currentCanShip = info ? canShip(info) : false
+  const currentWaybillBlocked = info ? isDirectWaybillBlocked(info) : false
+  const currentWaybillMessage = info ? directWaybillBlockedMessage(info) : null
   const allBoxesVerified = currentCanShip && (totalBoxes === 0 || verifiedCount >= totalBoxes)
   const lastScannedPkg = lastScannedBarcode
     ? info?.packages.find(pkg => pkg.barcode === lastScannedBarcode) ?? null
@@ -339,13 +389,15 @@ export default function PdaShipPage() {
       <PdaHeader
         title="出库确认"
         onBack={() => navigate('/pda')}
-        right={!info ? <PdaRefreshButton onRefresh={() => { void returnOutQuery.refetch() }} /> : undefined}
+        right={!info
+          ? <PdaRefreshButton onRefresh={() => { void returnOutQuery.refetch() }} />
+          : <PdaRefreshButton onRefresh={() => { void refreshActiveTask() }} />}
       />
 
       <PdaFlash flash={flash} />
 
       <div className="flex-1 overflow-y-auto">
-        <div className="max-w-md mx-auto px-4 py-5 space-y-4">
+        <div className="max-w-md mx-auto px-4 pt-5 pb-10 space-y-4">
           {recoveryNotice}
           {/* 扫码区移至底栏，此处保留加载状态 */}
           {loading && <div className="flex items-center justify-center gap-2 py-1"><PdaLoading size={16} /><span className="text-xs text-muted-foreground">查询中…</span></div>}
@@ -425,6 +477,50 @@ export default function PdaShipPage() {
                       <dt className="text-muted-foreground">{label}</dt><dd className="min-w-0 font-medium tabular-nums [overflow-wrap:anywhere]">{value || '—'}</dd>
                     </div>)}
                   </dl>
+                  {info.directWaybillSummary?.isDirectCarrier ? (() => {
+                    const dw = info.directWaybillSummary
+                    const badge = directWaybillStatusLabel(dw.status)
+                    return (
+                      <div className={`rounded-xl border px-3 py-2.5 space-y-2 ${
+                        currentWaybillBlocked
+                          ? dw.status === 'failed' || dw.status === 'missing'
+                            ? 'border-destructive/30 bg-destructive/10'
+                            : 'border-warning/30 bg-warning/10'
+                          : 'border-success/30 bg-success/5'
+                      }`}>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-foreground">
+                            直连电子面单{dw.carrierName ? ` · ${dw.carrierName}` : ''}
+                          </span>
+                          <SoftStatusLabel label={badge.label} tone={badge.tone} />
+                        </div>
+                        {dw.trackingNos.length > 0 ? (
+                          <p className="font-mono text-xs text-foreground break-all">
+                            运单号：{dw.trackingNos.join('、')}
+                          </p>
+                        ) : null}
+                        {currentWaybillMessage ? (
+                          <p role="status" className={`text-xs leading-5 ${
+                            dw.status === 'failed' || dw.status === 'missing' ? 'text-destructive-ink' : 'text-warning-ink'
+                          }`}>
+                            {currentWaybillMessage}
+                          </p>
+                        ) : null}
+                        {currentWaybillBlocked ? (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="h-8 text-xs"
+                            disabled={loading || shipMut.isPending}
+                            onClick={() => { void refreshActiveTask() }}
+                          >
+                            刷新运单状态
+                          </Button>
+                        ) : null}
+                      </div>
+                    )
+                  })() : null}
                 </div>
               </PdaSection>
 
@@ -556,16 +652,18 @@ export default function PdaShipPage() {
           <Button
             size="pda"
             className="w-full"
-            disabled={!allBoxesVerified || loading || shipMut.isPending || shipAction.submitBlocked}
+            disabled={!allBoxesVerified || currentWaybillBlocked || loading || shipMut.isPending || shipAction.submitBlocked}
             onClick={() => shipMut.mutate({ taskId: info.warehouseTaskId })}
           >
             {shipMut.isPending
               ? '出库中…'
-              : !allBoxesVerified
-                ? `请先逐箱扫码核对（已核对 ${verifiedCount}/${totalBoxes} 箱）`
-                : totalBoxes > 0
-                  ? `全部 ${totalBoxes} 箱已核对 · 确认本任务出库`
-                  : '确认本任务出库'}
+              : currentWaybillBlocked
+                ? '直连面单未就绪，暂不可出库'
+                : !allBoxesVerified
+                  ? `请先逐箱扫码核对（已核对 ${verifiedCount}/${totalBoxes} 箱）`
+                  : totalBoxes > 0
+                    ? `全部 ${totalBoxes} 箱已核对 · 确认本任务出库`
+                    : '确认本任务出库'}
           </Button>
         ) : null}
         <p className="pb-1 text-xs text-muted-foreground">请逐箱扫描本任务全部物流码或箱码，核对每箱所装商品后再确认出库</p>

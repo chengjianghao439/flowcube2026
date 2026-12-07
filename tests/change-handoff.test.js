@@ -47,6 +47,7 @@ test('分拣交接的普通商品查询只在当前仓库范围及交接任务�
     if (sql.includes('FROM inventory_containers')) return [[]]
     if (sql.includes('AS itemCount')) return [[{ itemCount: 1 }]]
     if (sql.includes('AS labelTotal')) return [[{ labelTotal: 0 }]]
+    if (sql.includes('AS wholeConfirmed')) return [[]]
     assert.match(sql, /wt\.warehouse_id IN \(\?\)/)
     const fuzzy = sql.includes('wti.product_code LIKE')
     const [code, warehouseIds, taskId] = fuzzy ? params.slice(1) : params

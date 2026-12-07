@@ -133,7 +133,7 @@ async function ordinaryScenario({ concurrentFirstPick = false } = {}){
  const name = concurrentFirstPick ? 'ordinary-concurrent-first-pick' : 'ordinary'
  const sku = ref + (concurrentFirstPick ? '-pick-race' : '-ordinary')
  const productId=await ins("INSERT INTO product_items(code,name,unit,sale_price_a,cost_price,allow_decimal_qty) VALUES (?,?,'个',10,1,0)",[sku,sku]);f.products.push(productId)
- const [container]=await supply(productId,[10])
+ const [container]=await supply(productId,[1,9])
  const sale=await http('/sale',{customerId:f.customerId,customerName:ref,warehouseId:f.warehouseId,warehouseName:ref,items:[{productId,productCode:sku,productName:ref,unit:'个',quantity:5,unitPrice:10,priceSource:'manual'}]},{expect:201});f.sales.push(sale.id)
  await http('/sale/'+sale.id+'/reserve',{})
  await http('/sale/'+sale.id+'/ship',{})
@@ -203,16 +203,16 @@ async function ordinaryScenario({ concurrentFirstPick = false } = {}){
  await http('/scan-logs', pickBody, { expect:409, device:true })
  assert.deepEqual(await cancelState(), pending, 'repeated cancel and later picks cannot change the pending return')
 
- const dto=await http('/warehouse-tasks/'+taskId+'/cancel-return-detail',undefined,{method:'GET'});assert.equal(dto.containers[0].qty,10);assert.equal(Object.hasOwn(dto.containers[0],'taskReturnQty'),false);assert.equal(Object.hasOwn(await http('/sale/'+sale.id,undefined,{method:'GET'}),'commercialGroups'),false);assert.equal(await reserveQty(sale.id),0,'ordinary cancellation retains original immediate release policy')
+ const dto=await http('/warehouse-tasks/'+taskId+'/cancel-return-detail',undefined,{method:'GET'});assert.equal(dto.containers[0].qty,1);assert.equal(Object.hasOwn(dto.containers[0],'taskReturnQty'),false);assert.equal(Object.hasOwn(await http('/sale/'+sale.id,undefined,{method:'GET'}),'commercialGroups'),false);assert.equal(await reserveQty(sale.id),0,'ordinary cancellation retains original immediate release policy')
  const body={taskId,containerId:Number(container.id),barcode:container.barcode,locationId:f.locationId},key=randomUUID(),result=await http('/scan-logs/cancel-return',body,{expect:201,device:true,key});assert.deepEqual(await http('/scan-logs/cancel-return',body,{expect:201,device:true,key}),result)
- const [wt]=await q('SELECT status FROM warehouse_tasks WHERE id=?',[taskId]),[c]=await q('SELECT locked_by_task_id,remaining_qty FROM inventory_containers WHERE id=?',[container.id]),[scan]=await q('SELECT COUNT(*) count,SUM(qty) qty FROM scan_logs WHERE task_id=? AND scan_purpose=3',[taskId]);assert.equal(Number(wt.status),8);assert.equal(c.locked_by_task_id,null);assert.equal(Number(c.remaining_qty),10);assert.equal(Number(scan.count),1);assert.equal(Number(scan.qty),10,'ordinary return scan keeps original container remainder quantity')
+ const [wt]=await q('SELECT status FROM warehouse_tasks WHERE id=?',[taskId]),[c]=await q('SELECT locked_by_task_id,remaining_qty FROM inventory_containers WHERE id=?',[container.id]),[scan]=await q('SELECT COUNT(*) count,SUM(qty) qty FROM scan_logs WHERE task_id=? AND scan_purpose=3',[taskId]);assert.equal(Number(wt.status),8);assert.equal(c.locked_by_task_id,null);assert.equal(Number(c.remaining_qty),1);assert.equal(Number(scan.count),1);assert.equal(Number(scan.qty),1,'ordinary return scan keeps original container remainder quantity')
  f.cases.push({name,saleId:sale.id,taskId,containers:[container],afterCancelReserved:0,finalStatus:8})
- console.log(`[PASS ${name}] first PICK saved, container held until PDA return, cancellation replayed once, reservation released, return scan10, WT8/lock0/stock10`)
+ console.log(`[PASS ${name}] first PICK saved, container held until PDA return, cancellation replayed once, reservation released, return scan1, WT8/lock0/stock10`)
 }
 async function scopeScenario(){
  f.headWarehouseId=await ins('INSERT INTO inventory_warehouses(code,name) VALUES (?,?)',[ref+'-head',ref+'-head'])
  const productId=await ins("INSERT INTO product_items(code,name,unit,sale_price_a,cost_price,allow_decimal_qty) VALUES (?,?,'个',10,1,0)",[ref+'-scope',ref+'-scope']);f.products.push(productId)
- const kit=await http('/kits',{code:ref+'-scope',name:ref+'-scope',referenceUnitPrice:10,components:[{productId,baseQty:1}]},{expect:201}),[container]=await supply(productId,[10])
+ const kit=await http('/kits',{code:ref+'-scope',name:ref+'-scope',referenceUnitPrice:10,components:[{productId,baseQty:1}]},{expect:201}),[container]=await supply(productId,[1,9])
  const sale=await http('/sale',{customerId:f.customerId,warehouseId:f.headWarehouseId,commercialModel:'kit-v1',commercialGroups:[{kind:'kit',lineKey:'A',warehouseId:f.warehouseId,kitVersionId:kit.currentVersionId,quantity:5,priceSource:'kit_default'}]},{expect:201});f.sales.push(sale.id)
  const detail=await http('/sale/'+sale.id,undefined,{method:'GET'}),marker={commercialModel:'kit-v1',expectedRevision:1}
  await http('/sale/'+sale.id+'/reserve',{...marker,items:[{id:detail.items[0].id,warehouseId:f.warehouseId,warehouseName:ref,qty:5}]})
@@ -237,7 +237,7 @@ async function scopeScenario(){
  await scope([f.warehouseId,f.headWarehouseId])
  const wrongKey=randomUUID();evidence.wrongDeviceKey=wrongKey;await http('/scan-logs/cancel-return',{...body,pdaWarehouseId:f.warehouseId},{...opts,key:wrongKey,deviceHeaders:wrong,expect:403})
  const [locked]=await q('SELECT locked_by_task_id FROM inventory_containers WHERE id=?',[container.id]),[missing]=await q('SELECT COUNT(*) count FROM operation_requests WHERE request_key=?',[wrongKey]);assert.equal(Number(locked.locked_by_task_id),taskId);assert.equal(Number(missing.count),0);assert.equal(await reserveQty(sale.id),100);assert.equal(await reserveQty(other.id),100)
- await scope([f.warehouseId]);const precise=await http('/warehouse-tasks/'+taskId+'/cancel-return-detail',undefined,{method:'GET',auth});if(precise.containers[0].taskReturnQty!==1||precise.containers[0].remainingQty!==10)violations.push('task-only scope detail exact PICK1/remainder10');const returned=await http('/scan-logs/cancel-return',body,opts);assert.deepEqual(await http('/scan-logs/cancel-return',body,opts),returned)
+ await scope([f.warehouseId]);const precise=await http('/warehouse-tasks/'+taskId+'/cancel-return-detail',undefined,{method:'GET',auth});if(precise.containers[0].taskReturnQty!==1||precise.containers[0].remainingQty!==1)violations.push('task-only scope detail exact PICK1/remainder1');const returned=await http('/scan-logs/cancel-return',body,opts);assert.deepEqual(await http('/scan-logs/cancel-return',body,opts),returned)
  await scope([f.headWarehouseId]);await http('/scan-logs/cancel-return',body,{...opts,expect:403})
  await scope([f.warehouseId,f.headWarehouseId]);await http('/scan-logs/cancel-return',body,{...opts,deviceHeaders:wrong,expect:403})
  await scope([f.warehouseId]);assert.deepEqual(await http('/scan-logs/cancel-return',body,opts),returned);await http('/sale/'+sale.id,undefined,{method:'GET',auth,expect:403})
@@ -281,9 +281,9 @@ async function main(){
  if (process.env.KIT_CANCEL_SLICE !== 'scope') {
   await ordinaryScenario({ concurrentFirstPick: true })
   await ordinaryScenario()
-  await scenario('single',5,1,[10],[1],1)
-  await scenario('multiple',2,1,[2,3],[1,1],1)
-  await scenario('decimal',3,.1,[1,2],[.1,.2],.1)
+  await scenario('single',5,1,[1,9],[1],1)
+  await scenario('multiple',2,1,[1,1,3],[1,1],1)
+  await scenario('decimal',3,.1,[.1,.2,2.7],[.1,.2],.1)
   await scenario('equal',2,1,[2,1],[2],1)
  }
  await scopeScenario()

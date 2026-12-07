@@ -9,6 +9,7 @@ const { WT_STATUS } = require('../backend/src/constants/warehouseTaskStatus')
 const AppError = require('../backend/src/utils/AppError')
 const qtyPrecision = require('../backend/src/utils/qtyPrecision')
 const unitConversion = require('../backend/src/utils/unitConversion')
+const pickStrategies = require('../backend/src/modules/warehouse-tasks/strategies/pick-strategies')
 const noop = () => {}
 
 function fixture({ mode = 'pick', required = 0.3, picked = 0.1, checked = 0, remaining = 0.3, scanned = 0.1, pickSum = 0.2, checkSum = 0 } = {}) {
@@ -41,6 +42,7 @@ function fixture({ mode = 'pick', required = 0.3, picked = 0.1, checked = 0, rem
     // warehouse-tasks.helpers 引入 `assertTaskScope`（另有副作用日志函数）。夹具同步补上，
     // 否则 require 返回 {} 会让 `assertTaskScope is not a function` 直接打断用例。
     '../warehouse-tasks/warehouse-tasks.helpers': { assertTaskScope: noop, logSideEffectFailure: noop },
+    '../warehouse-tasks/strategies/pick-strategies': pickStrategies,
     '../../engine/containerEngine': { lockContainer: async () => {}, CONTAINER_STATUS: { ACTIVE: 1 } },
     '../../constants/warehouseTaskStatus': { WT_STATUS },
     '../../utils/operationRequest': { beginResourceOperationRequest: async () => ({}), completeOperationRequest: async () => {} },

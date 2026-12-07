@@ -415,14 +415,16 @@ async function main() {
     )
     const product = { id: pr.insertId, code, name: '退货取消守卫测试商品', unit: '个' }
     cleanup.productIds.push(product.id)
-    const seed = await seedActiveContainer(pool, { product, warehouse, qty: SEED_QTY, locationId: location.id })
+    const seedA = await seedActiveContainer(pool, { product, warehouse, qty: SALE_QTY, locationId: location.id })
+    const seedC = await seedActiveContainer(pool, { product, warehouse, qty: 1, locationId: location.id })
+    await seedActiveContainer(pool, { product, warehouse, qty: SEED_QTY - SALE_QTY - 1, locationId: location.id })
 
     // ══════════════════════════════════════════════════════════
     // §A 部分明细已上架 → 取消必须被拒（本任务的核心守卫）
     // ══════════════════════════════════════════════════════════
     log.section('§A 部分上架后取消退货单 → 必须 409，且库存/应收/状态不变')
     step = 'A:ship'
-    const saleA = await shipSale(ctx, token, { product, seed, qty: SALE_QTY })
+    const saleA = await shipSale(ctx, token, { product, seed: seedA, qty: SALE_QTY })
     cleanup.saleIds.push(saleA.saleId)
     cleanup.taskIds.push(saleA.taskId)
 
@@ -626,7 +628,7 @@ async function main() {
     // ══════════════════════════════════════════════════════════
     log.section('§C 完全未收货的退货单 → 取消必须成功')
     step = 'C:ship'
-    const saleC = await shipSale(ctx, token, { product, seed, qty: 1 })
+    const saleC = await shipSale(ctx, token, { product, seed: seedC, qty: 1 })
     cleanup.saleIds.push(saleC.saleId)
     cleanup.taskIds.push(saleC.taskId)
 

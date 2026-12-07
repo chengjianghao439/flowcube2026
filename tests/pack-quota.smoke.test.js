@@ -456,6 +456,25 @@ async function main() {
       assert.ok(!r.ok, `已取消任务不得装箱，实际 ${r.status} ${JSON.stringify(r.data).slice(0, 220)}`)
       assert.equal((await pkgItems(pkgId)).length, 0, '被拒不得落行')
     })
+    // ── B3b-S8 普通整箱 I 码直接扫码装箱，与旧商品码共享非标签配额不超装 ─────
+    await check('普通整箱 I 码可直接按 labelBarcode 整份入箱，装完后再扫商品码被拒', async () => {
+      const t = await taskAtPacking()
+      const pkgId = Number((await createPackageApi(t.taskId)).data.data.id)
+
+      const rWhole = await addByLabel(pkgId, t.wholeBarcode, key('whole-1'))
+      assert.ok(rWhole.ok, `普通整箱扫 I 码入箱应成功：${rWhole.status} ${JSON.stringify(rWhole.data).slice(0, 250)}`)
+      assert.equal(Number(rWhole.data.data.qty), 50, '普通整箱不传数量时应整份装入 50')
+
+      // 非标签配额（50）已由整箱占满 ⇒ 再扫旧商品码装 1 件必须被拒
+      const dupSku = await addByCode(pkgId, product.code, 1, key('whole-dup-sku'))
+      assert.ok(!dupSku.ok, `整箱份额已装满，再按商品码装箱必须拒绝，实际 ${dupSku.status} ${JSON.stringify(dupSku.data).slice(0, 200)}`)
+
+      // 两张塑料盒取货标签（60 / 90）各自独立额度仍可正常整份入箱
+      assert.ok((await addByLabel(pkgId, t.picks[0].barcode, key('whole-p1'))).ok, '标签 60 入箱失败')
+      assert.ok((await addByLabel(pkgId, t.picks[1].barcode, key('whole-p2'))).ok, '标签 90 入箱失败')
+      const rows = await pkgItems(pkgId)
+      assert.equal(rows.reduce((s, r) => s + Number(r.qty), 0), 200, '整箱 50 + 标签 60 + 标签 90 合计应为 200')
+    })
   } finally {
     let cleaned = 0
     for (const { saleId, taskId } of createdSales) {

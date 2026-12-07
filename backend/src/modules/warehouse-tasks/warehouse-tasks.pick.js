@@ -12,8 +12,7 @@ const { logSideEffectFailure, assertTaskPickScanClosure, assertTaskScope } = req
 const { findById } = require('./warehouse-tasks.query')
 
 /**
- * 开始拣货（2 拣货中，已是默认状态，保留此接口供 PDA 兼容调用）
- * 同时清除孤立容器锁
+ * 清理本仓孤立容器锁（历史兼容入口：新任务已直接以 PICKING(2) 创建，跳过废弃的 PENDING(1) 态）
  */
 async function startPicking(id, { scopeWarehouseIds = null, pdaWarehouseId = null } = {}) {
   const conn = await pool.getConnection()
@@ -33,11 +32,12 @@ async function startPicking(id, { scopeWarehouseIds = null, pdaWarehouseId = nul
       throw new AppError('该任务有改单正在等待仓库确认，请先处理完成', 409)
     }
     assertWarehouseTaskAction('startPicking', taskRow.status)
-    if (Number(taskRow.status) !== WT_STATUS.PICKING) {
+    // 兼容历史库中可能残存的 PENDING(1) 记录：推进至 PICKING(2)；现行所有新任务创建即为 PICKING(2)。
+    if (Number(taskRow.status) === WT_STATUS.PENDING) {
       await compareAndSetStatus(conn, {
         table: 'warehouse_tasks',
         id,
-        fromStatus: taskRow.status,
+        fromStatus: WT_STATUS.PENDING,
         toStatus: WT_STATUS.PICKING,
         entityName: '仓库任务',
       })
@@ -80,7 +80,7 @@ async function readyToShipWithinTransaction(conn, id, { requestKey, userId, scop
   const taskRow = await lockStatusRow(conn, {
     table: 'warehouse_tasks',
     id,
-    columns: 'id, task_no, task_type, status, sale_order_id, cancel_requested_at, adjustment_requested_at, warehouse_id',
+    columns: 'id, task_no, task_type, status, sale_order_id, cancel_requested_at, adjustment_requested_at, shortage_reported_at, warehouse_id',
     entityName: '仓库任务',
   })
   assertTaskScope(taskRow, { scopeWarehouseIds, pdaWarehouseId })
@@ -92,6 +92,9 @@ async function readyToShipWithinTransaction(conn, id, { requestKey, userId, scop
   }
   if (taskRow.adjustment_requested_at) {
     throw new AppError('该任务有改单正在等待仓库确认，请先处理完成', 409)
+  }
+  if (taskRow.shortage_reported_at) {
+    throw new AppError('该任务有待处理的现场报缺/破损异常，请先由销售或主管处置后再推进', 409, 'WAREHOUSE_TASK_SHORTAGE_PENDING')
   }
   // 两类退货出库（采购退货、销售退货返货）都不走分拣/复核/打包：货要退回给供应商/客户，
   // 不是销售发货，装箱打印那套在这里没有对应物

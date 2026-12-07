@@ -1,0 +1,874 @@
+'use strict'
+
+/**
+ * 销售单执行期改单申请与 PDA 审批服务：
+ * - 已发送到库房（存在活跃未出库仓库任务）的销售单修改商品明细时，
+ *   必须先由销售提交改单申请（立即挂起目标仓库任务 adjustment_requested_at = NOW()），
+ *   经仓库在 PDA 端点击「同意」后才在同一事务内真正执行改单生效；
+ *   若 PDA 端点击「拒绝」或销售主动「撤回」，立即解除任务挂起恢复原状作业。
+ */
+
+const { pool } = require('../../config/db')
+const AppError = require('../../utils/AppError')
+const { assertInScope, scopeFilter } = require('../../utils/warehouseScope')
+const { lockStatusRow } = require('../../utils/statusTransition')
+const { generateDailyCode } = require('../../utils/codeGenerator')
+const { roundQty } = require('../../utils/unitConversion')
+const { cashNumber, sumCashCents } = require('../../utils/cashMoney')
+const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
+const { resetLockOrder } = require('../../utils/lockOrder')
+const { assertStatusAction } = require('../../constants/documentStatusRules')
+const { WT_STATUS_ACTIVE } = require('../../constants/warehouseTaskStatus')
+const { SALE_STATUS } = require('../../constants/saleOrderStatus')
+const { normalizeFixedSaleItems, originalSaleItems } = require('./sale.shipping-quantity')
+const { assertDiscountWithinTotal } = require('./sale.contracts')
+const { assertEditBaseline } = require('./sale.edit-baseline')
+const { appendSaleEvent } = require('./sale.events')
+const { assertCreditForAdjustedOrder, executeAdjustmentWithConn } = require('./sale.adjust-command')
+const commercialStore = require('./sale.commercial-store')
+const commercialResolver = require('./sale.commercial-resolver')
+const handlingGuards = require('../disposal/disposal.handling.target-guards')
+const { WT_EVENT, record: recordWtEvent } = require('../warehouse-tasks/warehouse-task-events.service')
+const { assertTaskScope, logSideEffectFailure } = require('../warehouse-tasks/warehouse-tasks.helpers')
+const { commitFulfillment } = require('../fulfillment/fulfillment.refresh')
+
+const ADJUSTMENT_REQUEST_STATUS = Object.freeze({
+  PENDING: 1,
+  APPROVED: 2,
+  REJECTED: 3,
+  CANCELLED: 4,
+})
+
+const STATUS_LABEL = Object.freeze({
+  1: '待PDA审批',
+  2: '已同意执行',
+  3: '已拒绝',
+  4: '已撤回',
+})
+
+function safeParseJson(raw, fallback) {
+  if (raw == null) return fallback
+  if (typeof raw === 'object') return raw
+  try { return JSON.parse(raw) } catch { return fallback }
+}
+
+function fmtRequest(row) {
+  if (!row) return null
+  return {
+    id: Number(row.id),
+    requestNo: row.request_no,
+    saleOrderId: Number(row.sale_order_id),
+    saleOrderNo: row.sale_order_no,
+    warehouseTaskId: Number(row.warehouse_task_id),
+    taskNo: row.task_no || null,
+    taskStatus: row.task_status != null ? Number(row.task_status) : null,
+    warehouseId: Number(row.warehouse_id),
+    warehouseName: row.warehouse_name || null,
+    customerName: row.customer_name || null,
+    status: Number(row.status),
+    statusName: STATUS_LABEL[Number(row.status)] || '未知',
+    diffSnapshot: safeParseJson(row.diff_snapshot_json, { items: [], oldTotal: 0, newTotal: 0 }),
+    reason: row.reason || null,
+    requestedBy: row.requested_by != null ? Number(row.requested_by) : null,
+    requestedByName: row.requested_by_name || null,
+    requestedAt: row.requested_at || null,
+    reviewedBy: row.reviewed_by != null ? Number(row.reviewed_by) : null,
+    reviewedByName: row.reviewed_by_name || null,
+    reviewedAt: row.reviewed_at || null,
+    reviewRemark: row.review_remark || null,
+    adjustmentId: row.adjustment_id != null ? Number(row.adjustment_id) : null,
+    adjustmentNo: row.adjustment_no || null,
+  }
+}
+
+/**
+ * 构造改前 vs 改后逐商品差异快照，供 ERP 状态条与 PDA 审批弹窗直观展示。
+ */
+function buildDiffSnapshot(oldItemRows, newFoldedItems, { oldTotal, newTotal, targetWarehouseId = null }) {
+  const oldByPid = new Map()
+  for (const r of oldItemRows) {
+    const wid = Number(r.warehouse_id ?? targetWarehouseId ?? 0)
+    if (targetWarehouseId != null && wid !== Number(targetWarehouseId)) continue
+    const pid = Number(r.product_id)
+    const prev = oldByPid.get(pid)
+    if (prev) {
+      prev.oldQty = roundQty(prev.oldQty + Number(r.quantity))
+    } else {
+      oldByPid.set(pid, {
+        productId: pid,
+        productCode: r.product_code || '',
+        productName: r.product_name || `商品#${pid}`,
+        unit: r.unit || '',
+        oldQty: roundQty(Number(r.quantity)),
+        oldPrice: r.unit_price != null ? Number(r.unit_price) : null,
+      })
+    }
+  }
+
+  const newByPid = new Map()
+  for (const it of newFoldedItems) {
+    const pid = Number(it.productId)
+    const prev = newByPid.get(pid)
+    if (prev) {
+      prev.newQty = roundQty(prev.newQty + Number(it.quantity))
+    } else {
+      newByPid.set(pid, {
+        productId: pid,
+        productCode: it.productCode || '',
+        productName: it.productName || `商品#${pid}`,
+        unit: it.unit || '',
+        newQty: roundQty(Number(it.quantity)),
+        newPrice: it.unitPrice != null ? Number(it.unitPrice) : null,
+      })
+    }
+  }
+
+  const allPids = [...new Set([...oldByPid.keys(), ...newByPid.keys()])].sort((a, b) => a - b)
+  const items = []
+  for (const pid of allPids) {
+    const o = oldByPid.get(pid)
+    const n = newByPid.get(pid)
+    const oldQty = o ? o.oldQty : 0
+    const newQty = n ? n.newQty : 0
+    const delta = roundQty(newQty - oldQty)
+    const oldPrice = o?.oldPrice ?? null
+    const newPrice = n?.newPrice ?? null
+    const priceChanged = oldPrice != null && newPrice != null && Math.abs(newPrice - oldPrice) > 1e-6
+    if (Math.abs(delta) < 1e-6 && !priceChanged && o && n) continue
+    items.push({
+      productId: pid,
+      productCode: n?.productCode || o?.productCode || '',
+      productName: n?.productName || o?.productName || `商品#${pid}`,
+      unit: n?.unit || o?.unit || '',
+      oldQty,
+      newQty,
+      delta,
+      oldPrice,
+      newPrice,
+      changeType: !o ? 'add' : (!n || newQty <= 0 ? 'remove' : (delta > 0 ? 'increase' : (delta < 0 ? 'decrease' : 'price'))),
+    })
+  }
+  return {
+    items,
+    oldTotal: Number(oldTotal) || 0,
+    newTotal: Number(newTotal) || 0,
+  }
+}
+
+/**
+ * 校验单头只读（与 sale.adjust-command.js 同口径）。
+ */
+function assertHeaderReadOnly(orderRow, input, commercialModel) {
+  const carrierIdUnchanged = input.carrierId !== undefined && Number(input.carrierId ?? 0) === Number(orderRow.carrier_id ?? 0)
+  const fixed = {
+    customerId: 'customer_id',
+    warehouseId: 'warehouse_id',
+    carrierId: 'carrier_id',
+    ...(carrierIdUnchanged ? {} : { carrier: 'carrier' }),
+    freightType: 'freight_type',
+    shippingProduct: 'shipping_product',
+    receiverName: 'receiver_name',
+    receiverPhone: 'receiver_phone',
+    receiverAddress: 'receiver_address',
+    discountAmount: 'discount_amount',
+    ...(commercialModel === 'kit-v1' ? { remark: 'remark' } : {}),
+  }
+  for (const [field, column] of Object.entries(fixed)) {
+    if (input[field] !== undefined && String(input[field] ?? '') !== String(orderRow[column] ?? '')) {
+      if (['customerId', 'warehouseId', 'carrierId', 'freightType', 'discountAmount'].includes(field)
+        && Number(input[field] ?? 0) === Number(orderRow[column] ?? 0)) continue
+      throw new AppError('改单仅能调整成交明细，客户、仓库和收货等订单信息须保持原值', 400, 'SALE_ADJUSTMENT_HEADER_READ_ONLY')
+    }
+  }
+}
+
+/**
+ * 销售端：为已发送到库房（执行期）的销售单提交改单申请，立即挂起对应仓库任务等待 PDA 同意。
+ */
+async function submitAdjustmentRequest(saleOrderId, input, helpers) {
+  const id = Number(saleOrderId)
+  const { hydrateSaleInput, assertNoDuplicateSaleItemLines } = helpers
+  const {
+    operator,
+    requestKey = null,
+    scopeWarehouseIds = null,
+    commercialModel,
+    commercialGroups,
+    expectedRevision,
+    expectedEditFingerprint,
+    changeReason = null,
+    targetTaskId = null,
+  } = input
+  const trimmedReason = typeof changeReason === 'string' && changeReason.trim() ? changeReason.trim().slice(0, 255) : null
+
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const orderRow = await lockStatusRow(conn, {
+      table: 'sale_orders',
+      id,
+      columns: 'id, order_no, status, task_id, task_no, warehouse_id, warehouse_name, customer_id, customer_name, total_amount, discount_amount, commercial_model, commercial_revision, disposal_handling_link_id, carrier_id, carrier, freight_type, shipping_product, receiver_name, receiver_phone, receiver_address, remark',
+      entityName: '销售单',
+    })
+    assertInScope(scopeWarehouseIds, orderRow.warehouse_id, '销售单')
+    const handlingLink = await handlingGuards.readLink(conn, orderRow, 'sale_order', scopeWarehouseIds)
+    commercialStore.assertModel(orderRow, { commercialModel, expectedRevision, expectedEditFingerprint }, { allowEdit: true })
+    const [authRows] = await conn.query('SELECT warehouse_id FROM sale_order_items WHERE order_id=?', [id])
+    for (const r of authRows) assertInScope(scopeWarehouseIds, r.warehouse_id ?? orderRow.warehouse_id, '销售单')
+
+    const requestState = await beginResourceOperationRequest(conn, {
+      requestKey,
+      action: 'sale.adjustment-request.create',
+      userId: operator?.userId ?? null,
+      resourceType: 'sale_order',
+      resourceId: id,
+    })
+    if (requestState.replay) {
+      await conn.rollback()
+      return requestState.responseData
+    }
+
+    assertStatusAction('sale', 'adjust', orderRow.status)
+    if (Number(orderRow.status) !== SALE_STATUS.PICKING || (!orderRow.task_id && targetTaskId == null)) {
+      throw new AppError('仅已发送到库房（拣货/执行中）的销售单需要提交改单申请，未派发订单请直接修改', 400, 'SALE_ADJUSTMENT_REQUEST_NOT_EXECUTION')
+    }
+    await assertEditBaseline(conn, orderRow, { commercialModel, expectedRevision, expectedEditFingerprint })
+    handlingGuards.assertEditable(handlingLink)
+    commercialStore.assertRevision(orderRow, { expectedRevision })
+    assertHeaderReadOnly(orderRow, input, commercialModel)
+
+    // 定位目标仓库任务并加锁
+    let resolvedTaskId = targetTaskId != null ? Number(targetTaskId) : Number(orderRow.task_id)
+    if (targetTaskId == null) {
+      const [executionTasks] = await conn.query(
+        'SELECT id FROM warehouse_tasks WHERE sale_order_id=? AND deleted_at IS NULL ORDER BY id FOR UPDATE',
+        [id],
+      )
+      const [[dispatchGuard]] = await conn.query(
+        'SELECT COUNT(*) AS incomplete FROM sale_order_items WHERE order_id=? AND (dispatched_qty <> quantity OR reserved_qty <> quantity)',
+        [id],
+      )
+      if (executionTasks.length !== 1 || Number(executionTasks[0].id) !== Number(orderRow.task_id) || Number(dispatchGuard.incomplete) > 0) {
+        throw new AppError('分批派发或多任务订单请指定目标仓库任务后再提交改单申请', 409, 'SALE_ADJUSTMENT_SPLIT_UNSUPPORTED')
+      }
+      resolvedTaskId = Number(executionTasks[0].id)
+    }
+
+    const taskRow = await lockStatusRow(conn, {
+      table: 'warehouse_tasks',
+      id: resolvedTaskId,
+      columns: 'id, task_no, sale_order_id, warehouse_id, status, cancel_requested_at, adjustment_requested_at, shortage_reported_at',
+      entityName: '仓库任务',
+    })
+    if (Number(taskRow.sale_order_id) !== id) {
+      throw new AppError('目标仓库任务不属于当前销售单', 400, 'SALE_ADJUSTMENT_TASK_MISMATCH')
+    }
+    assertInScope(scopeWarehouseIds, taskRow.warehouse_id, '仓库任务')
+    if (!WT_STATUS_ACTIVE.includes(Number(taskRow.status))) {
+      throw new AppError('目标仓库任务已出库或已取消，不支持申请改单', 409, 'SALE_ADJUSTMENT_TASK_NOT_ACTIVE')
+    }
+    if (taskRow.cancel_requested_at) throw new AppError('该任务正在拣货退回中，暂不能申请改单', 409)
+    if (taskRow.adjustment_requested_at) throw new AppError('该任务已有改单申请或实物归还在等待仓库处理，请先完成或撤回原申请', 409, 'SALE_ADJUSTMENT_REQUEST_PENDING')
+    if (taskRow.shortage_reported_at) throw new AppError('该任务有待处理的现场报缺异常，请先处置后再申请改单', 409, 'WAREHOUSE_TASK_SHORTAGE_PENDING')
+
+    const [[existingPending]] = await conn.query(
+      'SELECT id, request_no FROM sale_order_adjustment_requests WHERE warehouse_task_id = ? AND status = 1 LIMIT 1 FOR UPDATE',
+      [resolvedTaskId],
+    )
+    if (existingPending) {
+      throw new AppError(`该任务已有待审批的改单申请（${existingPending.request_no}），请等待 PDA 审批或先撤回`, 409, 'SALE_ADJUSTMENT_REQUEST_PENDING')
+    }
+
+    // 校验拟改商品明细合法性、单价、折扣及增额授信
+    let items = input.items
+    const commercial = commercialModel === 'kit-v1'
+      ? await commercialResolver.resolve(
+        conn,
+        { customerId: orderRow.customer_id, warehouseId: orderRow.warehouse_id, commercialGroups, scopeWarehouseIds },
+        await commercialStore.loadGroups(conn, id, { lock: true }),
+      )
+      : null
+    if (commercial) items = commercial.items
+    if (!Array.isArray(items) || !items.length) throw new AppError('至少需要一条商品明细', 400)
+
+    const hydrated = await hydrateSaleInput(conn, {
+      customerId: orderRow.customer_id,
+      warehouseId: orderRow.warehouse_id,
+      items,
+      scopeWarehouseIds,
+    })
+    items = hydrated.items
+    assertNoDuplicateSaleItemLines(items, orderRow.warehouse_id)
+    const folded = commercial ? commercial.items : normalizeFixedSaleItems(items, await originalSaleItems(conn, id))
+
+    const [oldItemRows] = await conn.query(
+      'SELECT id, product_id, product_code, product_name, unit, quantity, shipped_qty, unit_price, amount, warehouse_id FROM sale_order_items WHERE order_id = ? FOR SHARE',
+      [id],
+    )
+
+    if (targetTaskId == null) {
+      const whSet = new Set(oldItemRows.map(r => Number(r.warehouse_id ?? orderRow.warehouse_id)))
+      if (whSet.size > 1) throw new AppError('多仓发货的销售单请指定目标仓库任务后再提交改单申请', 400)
+      if (oldItemRows.some(r => Number(r.shipped_qty || 0) > 0)) {
+        throw new AppError('销售单已部分发货，请指定未出库任务提交单任务改单申请', 400)
+      }
+    } else {
+      const targetWhId = Number(taskRow.warehouse_id)
+      const [taskItems] = await conn.query(
+        'SELECT product_id, required_qty FROM warehouse_task_items WHERE task_id = ? FOR SHARE',
+        [resolvedTaskId],
+      )
+      const oldTaskMap = new Map(taskItems.map(r => [Number(r.product_id), Number(r.required_qty)]))
+      const newTaskMap = new Map()
+      for (const it of folded) {
+        if (Number(it.warehouseId ?? targetWhId) !== targetWhId) continue
+        newTaskMap.set(Number(it.productId), roundQty((newTaskMap.get(Number(it.productId)) || 0) + Number(it.quantity)))
+      }
+      for (const oldRow of oldItemRows) {
+        if (Number(oldRow.warehouse_id ?? orderRow.warehouse_id) !== targetWhId) continue
+        const pid = Number(oldRow.product_id)
+        const delta = roundQty((newTaskMap.get(pid) || 0) - (oldTaskMap.get(pid) || 0))
+        const newLineQty = roundQty(Number(oldRow.quantity) + delta)
+        if (newLineQty < Number(oldRow.shipped_qty || 0) - 1e-6) {
+          throw new AppError(
+            `商品「${oldRow.product_name}」已出库 ${Number(oldRow.shipped_qty)}，不能缩减至 ${newLineQty}`,
+            400,
+            'SALE_ADJUSTMENT_BELOW_SHIPPED',
+          )
+        }
+      }
+    }
+
+    const newTotal = commercial ? commercial.total : cashNumber(sumCashCents(folded.map(i => i.amount)))
+    assertDiscountWithinTotal(orderRow.discount_amount, newTotal)
+    await assertCreditForAdjustedOrder(conn, { orderRow, newTotal, operator })
+
+    const diffSnapshot = buildDiffSnapshot(oldItemRows, folded, {
+      oldTotal: Number(orderRow.total_amount),
+      newTotal,
+      targetWarehouseId: targetTaskId != null ? Number(taskRow.warehouse_id) : null,
+    })
+    if (!diffSnapshot.items.length) {
+      throw new AppError('商品明细未发生任何数量或价格变化，无需提交改单申请', 400, 'SALE_ADJUSTMENT_NO_CHANGES')
+    }
+
+    // 剥离内部敏感上下文，仅保留合法改单请求体用于 PDA 同意后权威重放执行
+    const {
+      operator: _op,
+      requestKey: _rk,
+      scopeWarehouseIds: _scope,
+      approvedByPdaRequest: _internalFlag,
+      ...storedPayload
+    } = input
+    storedPayload.changeReason = trimmedReason
+    if (targetTaskId != null) storedPayload.targetTaskId = resolvedTaskId
+
+    const requestNo = await generateDailyCode(conn, 'ADR', 'sale_order_adjustment_requests', 'request_no')
+    const [ins] = await conn.query(
+      `INSERT INTO sale_order_adjustment_requests
+         (request_no, sale_order_id, sale_order_no, warehouse_task_id, warehouse_id, status,
+          payload_json, diff_snapshot_json, reason, requested_by, requested_by_name)
+       VALUES (?,?,?,?,?,1,?,?,?,?,?)`,
+      [
+        requestNo,
+        id,
+        orderRow.order_no,
+        resolvedTaskId,
+        Number(taskRow.warehouse_id),
+        JSON.stringify(storedPayload),
+        JSON.stringify(diffSnapshot),
+        trimmedReason,
+        operator?.userId ?? null,
+        operator?.realName ?? null,
+      ],
+    )
+
+    // 立即挂起对应仓库任务，阻止审批空窗期继续拣货/分拣/复核/打包/出库，并点亮 PDA「改单确认」角标
+    await conn.query('UPDATE warehouse_tasks SET adjustment_requested_at = NOW() WHERE id = ?', [resolvedTaskId])
+
+    await appendSaleEvent(
+      conn,
+      id,
+      'adjustment_request_submitted',
+      '提交改单申请',
+      `已提交改单申请 ${requestNo}（任务 ${taskRow.task_no} 已暂停，等待仓库 PDA 同意）${trimmedReason ? `；原因：${trimmedReason}` : ''}`,
+      operator,
+      { requestId: ins.insertId, requestNo, warehouseTaskId: resolvedTaskId, diffCount: diffSnapshot.items.length },
+    )
+    try {
+      await recordWtEvent(conn, {
+        taskId: resolvedTaskId,
+        taskNo: taskRow.task_no,
+        eventType: WT_EVENT.ADJUSTMENT_REQUESTED,
+        operatorId: operator?.userId ?? null,
+        operatorName: operator?.realName ?? null,
+        detail: { requestId: ins.insertId, requestNo, saleOrderId: id, awaitingPdaApproval: true, reason: trimmedReason },
+      })
+    } catch (eventErr) {
+      logSideEffectFailure('仓库任务事件写入失败：改单申请提交事件', eventErr, { taskId: resolvedTaskId, requestId: ins.insertId })
+    }
+
+    const [[created]] = await conn.query(
+      `SELECT r.*, wt.task_no, wt.status AS task_status, w.name AS warehouse_name, so.customer_name
+         FROM sale_order_adjustment_requests r
+         JOIN warehouse_tasks wt ON wt.id = r.warehouse_task_id
+         JOIN sale_orders so ON so.id = r.sale_order_id
+         LEFT JOIN inventory_warehouses w ON w.id = r.warehouse_id
+        WHERE r.id = ?`,
+      [ins.insertId],
+    )
+    const payload = fmtRequest(created)
+    await completeOperationRequest(conn, requestState, {
+      data: payload,
+      message: '改单申请已提交，等待仓库 PDA 同意',
+      resourceType: 'sale_order',
+      resourceId: id,
+    })
+    await conn.commit()
+    return payload
+  } catch (e) {
+    await conn.rollback()
+    throw e
+  } finally {
+    resetLockOrder(conn)
+    conn.release()
+  }
+}
+
+/**
+ * 销售端：查询指定销售单的改单申请记录（最新在前）。
+ */
+async function listAdjustmentRequestsBySale(saleOrderId, scopeWarehouseIds = null) {
+  const id = Number(saleOrderId)
+  const [[so]] = await pool.query('SELECT id, warehouse_id FROM sale_orders WHERE id = ? AND deleted_at IS NULL', [id])
+  if (!so) throw new AppError('销售单不存在', 404)
+  assertInScope(scopeWarehouseIds, so.warehouse_id, '销售单')
+  const [rows] = await pool.query(
+    `SELECT r.*, wt.task_no, wt.status AS task_status, w.name AS warehouse_name, so.customer_name
+       FROM sale_order_adjustment_requests r
+       JOIN warehouse_tasks wt ON wt.id = r.warehouse_task_id
+       JOIN sale_orders so ON so.id = r.sale_order_id
+       LEFT JOIN inventory_warehouses w ON w.id = r.warehouse_id
+      WHERE r.sale_order_id = ?
+      ORDER BY r.id DESC`,
+    [id],
+  )
+  return rows.map(fmtRequest)
+}
+
+/**
+ * 销售端：撤回待审批的改单申请，立即解除仓库任务挂起恢复原状作业。
+ */
+async function cancelAdjustmentRequest(saleOrderId, requestId, { operator = null, requestKey = null, scopeWarehouseIds = null } = {}) {
+  const id = Number(saleOrderId)
+  const reqId = Number(requestId)
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const orderRow = await lockStatusRow(conn, {
+      table: 'sale_orders',
+      id,
+      columns: 'id, order_no, warehouse_id',
+      entityName: '销售单',
+    })
+    assertInScope(scopeWarehouseIds, orderRow.warehouse_id, '销售单')
+
+    const requestState = await beginResourceOperationRequest(conn, {
+      requestKey,
+      action: 'sale.adjustment-request.cancel',
+      userId: operator?.userId ?? null,
+      resourceType: 'sale_order_adjustment_request',
+      resourceId: reqId,
+    })
+    if (requestState.replay) {
+      await conn.rollback()
+      return requestState.responseData
+    }
+
+    const [[peek]] = await conn.query(
+      'SELECT id, sale_order_id, warehouse_task_id FROM sale_order_adjustment_requests WHERE id = ?',
+      [reqId],
+    )
+    if (!peek || Number(peek.sale_order_id) !== id) {
+      throw new AppError('改单申请不存在', 404)
+    }
+
+    const taskRow = await lockStatusRow(conn, {
+      table: 'warehouse_tasks',
+      id: Number(peek.warehouse_task_id),
+      columns: 'id, task_no, warehouse_id, adjustment_requested_at',
+      entityName: '仓库任务',
+    })
+    assertInScope(scopeWarehouseIds, taskRow.warehouse_id, '仓库任务')
+
+    const [[reqRow]] = await conn.query(
+      'SELECT * FROM sale_order_adjustment_requests WHERE id = ? FOR UPDATE',
+      [reqId],
+    )
+    if (!reqRow || Number(reqRow.status) !== ADJUSTMENT_REQUEST_STATUS.PENDING) {
+      throw new AppError('该改单申请已处理或已撤回，无法再次撤回', 409, 'ADJUSTMENT_REQUEST_ALREADY_HANDLED')
+    }
+
+    await conn.query(
+      `UPDATE sale_order_adjustment_requests
+          SET status = ?, reviewed_by = ?, reviewed_by_name = ?, reviewed_at = NOW(), review_remark = '申请人主动撤回'
+        WHERE id = ?`,
+      [ADJUSTMENT_REQUEST_STATUS.CANCELLED, operator?.userId ?? null, operator?.realName ?? null, reqId],
+    )
+    await conn.query('UPDATE warehouse_tasks SET adjustment_requested_at = NULL WHERE id = ?', [taskRow.id])
+
+    await appendSaleEvent(
+      conn,
+      id,
+      'adjustment_request_cancelled',
+      '撤回改单申请',
+      `已撤回改单申请 ${reqRow.request_no}，仓库任务 ${taskRow.task_no} 已恢复作业`,
+      operator,
+      { requestId: reqId, requestNo: reqRow.request_no, warehouseTaskId: taskRow.id },
+    )
+
+    const result = { id: reqId, requestNo: reqRow.request_no, status: ADJUSTMENT_REQUEST_STATUS.CANCELLED, warehouseTaskId: taskRow.id }
+    await completeOperationRequest(conn, requestState, {
+      data: result,
+      message: '已撤回改单申请，仓库任务已恢复作业',
+      resourceType: 'sale_order_adjustment_request',
+      resourceId: reqId,
+    })
+    await conn.commit()
+    return result
+  } catch (e) {
+    await conn.rollback()
+    throw e
+  } finally {
+    resetLockOrder(conn)
+    conn.release()
+  }
+}
+
+/**
+ * PDA 端：查询待审批的改单申请列表（按用户仓库范围与 PDA 设备仓过滤）。
+ */
+async function listPendingAdjustmentRequests(warehouseId = null, scopeWarehouseIds = null) {
+  const wh = warehouseId ? Number(warehouseId) : null
+  const effectiveScope = wh
+    ? (Array.isArray(scopeWarehouseIds) && !scopeWarehouseIds.map(Number).includes(wh) ? [] : [wh])
+    : scopeWarehouseIds
+  const scope = scopeFilter(effectiveScope, 'r.warehouse_id')
+  const [rows] = await pool.query(
+    `SELECT r.*, wt.task_no, wt.status AS task_status, w.name AS warehouse_name, so.customer_name
+       FROM sale_order_adjustment_requests r
+       JOIN warehouse_tasks wt ON wt.id = r.warehouse_task_id AND wt.deleted_at IS NULL
+       JOIN sale_orders so ON so.id = r.sale_order_id AND so.deleted_at IS NULL
+       LEFT JOIN inventory_warehouses w ON w.id = r.warehouse_id
+      WHERE r.status = 1 ${scope.sql}
+      ORDER BY r.id ASC`,
+    scope.params,
+  )
+  return rows.map(fmtRequest)
+}
+
+/**
+ * PDA 端：同意改单申请，在同一事务内正式执行销售单改单生效。
+ */
+async function approveAdjustmentRequest(requestId, {
+  operator = null,
+  remark = null,
+  requestKey = null,
+  scopeWarehouseIds = null,
+  pdaWarehouseId = null,
+} = {}, helpers) {
+  const reqId = Number(requestId)
+  const trimmedRemark = typeof remark === 'string' && remark.trim() ? remark.trim().slice(0, 255) : null
+
+  const [[peek]] = await pool.query(
+    'SELECT id, sale_order_id, warehouse_task_id, warehouse_id FROM sale_order_adjustment_requests WHERE id = ?',
+    [reqId],
+  )
+  if (!peek) throw new AppError('改单申请不存在', 404)
+  assertTaskScope({ warehouse_id: peek.warehouse_id }, { scopeWarehouseIds, pdaWarehouseId })
+
+  const conn = await pool.getConnection()
+  let notifyInfo = null
+  let previousDimensions = null
+  try {
+    await conn.beginTransaction()
+    // 严格遵守全局锁序：sale_orders X → warehouse_tasks X → sale_order_adjustment_requests X
+    const orderRow = await lockStatusRow(conn, {
+      table: 'sale_orders',
+      id: Number(peek.sale_order_id),
+      columns: 'id, order_no, warehouse_id, status',
+      entityName: '销售单',
+    })
+    const taskRow = await lockStatusRow(conn, {
+      table: 'warehouse_tasks',
+      id: Number(peek.warehouse_task_id),
+      columns: 'id, task_no, sale_order_id, warehouse_id, status, cancel_requested_at, adjustment_requested_at, shortage_reported_at',
+      entityName: '仓库任务',
+    })
+    assertTaskScope(taskRow, { scopeWarehouseIds, pdaWarehouseId })
+
+    const requestState = await beginResourceOperationRequest(conn, {
+      requestKey,
+      action: 'warehouse.adjustment-request.approve',
+      userId: operator?.userId ?? null,
+      resourceType: 'sale_order_adjustment_request',
+      resourceId: reqId,
+    })
+    if (requestState.replay) {
+      await conn.rollback()
+      return requestState.responseData
+    }
+
+    const [[reqRow]] = await conn.query(
+      'SELECT * FROM sale_order_adjustment_requests WHERE id = ? FOR UPDATE',
+      [reqId],
+    )
+    if (!reqRow) throw new AppError('改单申请不存在', 404)
+    if (Number(reqRow.status) !== ADJUSTMENT_REQUEST_STATUS.PENDING) {
+      throw new AppError('该改单申请已处理，请勿重复审批', 409, 'ADJUSTMENT_REQUEST_ALREADY_HANDLED')
+    }
+    if (taskRow.cancel_requested_at) throw new AppError('该任务正在拣货退回中，不能同意改单', 409)
+    if (taskRow.shortage_reported_at) throw new AppError('该任务有待处理的现场报缺异常，请先处置后再审批改单', 409, 'WAREHOUSE_TASK_SHORTAGE_PENDING')
+    if (!WT_STATUS_ACTIVE.includes(Number(taskRow.status))) {
+      throw new AppError('目标仓库任务已出库或已取消，无法同意改单', 409, 'SALE_ADJUSTMENT_TASK_NOT_ACTIVE')
+    }
+
+    // 临时解除申请挂起标记，把控制权交给权威改单引擎（若需拆箱/归还会在同事务内重新置回 adjustment_requested_at）
+    await conn.query('UPDATE warehouse_tasks SET adjustment_requested_at = NULL WHERE id = ?', [taskRow.id])
+
+    const storedPayload = safeParseJson(reqRow.payload_json, null)
+    if (!storedPayload || typeof storedPayload !== 'object') {
+      throw new AppError('改单申请载荷已损坏，无法执行', 500, 'ADJUSTMENT_REQUEST_PAYLOAD_INVALID')
+    }
+    // 审批时仓库员的 scope 可能只含本仓，销售单自身已由申请提交时校验过仓库权限；这里沿用当前操作员 scope
+    const adjustResult = await executeAdjustmentWithConn(
+      conn,
+      Number(orderRow.id),
+      {
+        ...storedPayload,
+        operator,
+        requestKey: `adr-exec-${reqId}`,
+        scopeWarehouseIds,
+        approvedByPdaRequest: true,
+      },
+      helpers,
+    )
+    previousDimensions = adjustResult._previousDimensions || null
+
+    await conn.query(
+      `UPDATE sale_order_adjustment_requests
+          SET status = ?, reviewed_by = ?, reviewed_by_name = ?, reviewed_at = NOW(), review_remark = ?,
+              adjustment_id = ?, adjustment_no = ?
+        WHERE id = ?`,
+      [
+        ADJUSTMENT_REQUEST_STATUS.APPROVED,
+        operator?.userId ?? null,
+        operator?.realName ?? null,
+        trimmedRemark,
+        adjustResult.adjustmentId ?? null,
+        adjustResult.adjustmentNo ?? null,
+        reqId,
+      ],
+    )
+
+    await appendSaleEvent(
+      conn,
+      Number(orderRow.id),
+      'adjustment_request_approved',
+      'PDA 同意改单申请',
+      `仓库 PDA（${operator?.realName || '作业员'}）已同意改单申请 ${reqRow.request_no}${adjustResult.pending ? `，待完成拆箱/归还确认（${adjustResult.adjustmentNo}）` : '，新明细已立即生效'}${trimmedRemark ? `；备注：${trimmedRemark}` : ''}`,
+      operator,
+      {
+        requestId: reqId,
+        requestNo: reqRow.request_no,
+        adjustmentId: adjustResult.adjustmentId ?? null,
+        adjustmentNo: adjustResult.adjustmentNo ?? null,
+        pending: Boolean(adjustResult.pending),
+      },
+    )
+
+    const payload = {
+      id: reqId,
+      requestNo: reqRow.request_no,
+      saleOrderId: Number(orderRow.id),
+      warehouseTaskId: Number(taskRow.id),
+      status: ADJUSTMENT_REQUEST_STATUS.APPROVED,
+      adjustmentId: adjustResult.adjustmentId ?? null,
+      adjustmentNo: adjustResult.adjustmentNo ?? null,
+      pending: Boolean(adjustResult.pending),
+    }
+    await completeOperationRequest(conn, requestState, {
+      data: payload,
+      message: adjustResult.pending ? '已同意改单，请继续完成拆箱/归还确认' : '已同意改单，变更已生效',
+      resourceType: 'sale_order_adjustment_request',
+      resourceId: reqId,
+    })
+
+    notifyInfo = {
+      userId: reqRow.requested_by ? Number(reqRow.requested_by) : null,
+      orderNo: orderRow.order_no,
+      requestNo: reqRow.request_no,
+      approved: true,
+      pending: Boolean(adjustResult.pending),
+      remark: trimmedRemark,
+    }
+    await commitFulfillment(conn, 'sale', Number(orderRow.id), previousDimensions)
+    return payload
+  } catch (e) {
+    await conn.rollback()
+    throw e
+  } finally {
+    resetLockOrder(conn)
+    conn.release()
+    if (notifyInfo?.userId) {
+      try {
+        const notifSvc = require('../notifications/notifications.service')
+        if (typeof notifSvc.create === 'function') {
+          await notifSvc.create({
+            userId: notifyInfo.userId,
+            title: `改单申请已同意：${notifyInfo.orderNo}`,
+            content: `仓库 PDA 已同意改单申请 ${notifyInfo.requestNo}${notifyInfo.pending ? '，正在进行拆箱/归还库位确认' : '，订单修改已生效'}。`,
+            type: 'sale_adjustment',
+          })
+        }
+      } catch (notifyErr) {
+        logSideEffectFailure('改单审批站内通知发送失败', notifyErr, { requestId: reqId })
+      }
+    }
+  }
+}
+
+/**
+ * PDA 端：拒绝改单申请，立即解除仓库任务挂起恢复原状作业，并通知销售申请人。
+ */
+async function rejectAdjustmentRequest(requestId, {
+  operator = null,
+  remark = null,
+  requestKey = null,
+  scopeWarehouseIds = null,
+  pdaWarehouseId = null,
+} = {}) {
+  const reqId = Number(requestId)
+  const trimmedRemark = typeof remark === 'string' && remark.trim() ? remark.trim().slice(0, 255) : '仓库现场拒绝改单'
+
+  const [[peek]] = await pool.query(
+    'SELECT id, sale_order_id, warehouse_task_id, warehouse_id FROM sale_order_adjustment_requests WHERE id = ?',
+    [reqId],
+  )
+  if (!peek) throw new AppError('改单申请不存在', 404)
+  assertTaskScope({ warehouse_id: peek.warehouse_id }, { scopeWarehouseIds, pdaWarehouseId })
+
+  const conn = await pool.getConnection()
+  let notifyInfo = null
+  try {
+    await conn.beginTransaction()
+    const orderRow = await lockStatusRow(conn, {
+      table: 'sale_orders',
+      id: Number(peek.sale_order_id),
+      columns: 'id, order_no, warehouse_id',
+      entityName: '销售单',
+    })
+    const taskRow = await lockStatusRow(conn, {
+      table: 'warehouse_tasks',
+      id: Number(peek.warehouse_task_id),
+      columns: 'id, task_no, warehouse_id, adjustment_requested_at',
+      entityName: '仓库任务',
+    })
+    assertTaskScope(taskRow, { scopeWarehouseIds, pdaWarehouseId })
+
+    const requestState = await beginResourceOperationRequest(conn, {
+      requestKey,
+      action: 'warehouse.adjustment-request.reject',
+      userId: operator?.userId ?? null,
+      resourceType: 'sale_order_adjustment_request',
+      resourceId: reqId,
+    })
+    if (requestState.replay) {
+      await conn.rollback()
+      return requestState.responseData
+    }
+
+    const [[reqRow]] = await conn.query(
+      'SELECT * FROM sale_order_adjustment_requests WHERE id = ? FOR UPDATE',
+      [reqId],
+    )
+    if (!reqRow || Number(reqRow.status) !== ADJUSTMENT_REQUEST_STATUS.PENDING) {
+      throw new AppError('该改单申请已处理，请勿重复操作', 409, 'ADJUSTMENT_REQUEST_ALREADY_HANDLED')
+    }
+
+    await conn.query(
+      `UPDATE sale_order_adjustment_requests
+          SET status = ?, reviewed_by = ?, reviewed_by_name = ?, reviewed_at = NOW(), review_remark = ?
+        WHERE id = ?`,
+      [ADJUSTMENT_REQUEST_STATUS.REJECTED, operator?.userId ?? null, operator?.realName ?? null, trimmedRemark, reqId],
+    )
+    // 立即解除任务挂起，恢复仓库继续原单作业
+    await conn.query('UPDATE warehouse_tasks SET adjustment_requested_at = NULL WHERE id = ?', [taskRow.id])
+
+    await appendSaleEvent(
+      conn,
+      Number(orderRow.id),
+      'adjustment_request_rejected',
+      'PDA 拒绝改单申请',
+      `仓库 PDA（${operator?.realName || '作业员'}）拒绝了改单申请 ${reqRow.request_no}（原因：${trimmedRemark}），任务 ${taskRow.task_no} 已恢复原单作业`,
+      operator,
+      { requestId: reqId, requestNo: reqRow.request_no, remark: trimmedRemark },
+    )
+
+    const payload = {
+      id: reqId,
+      requestNo: reqRow.request_no,
+      saleOrderId: Number(orderRow.id),
+      warehouseTaskId: Number(taskRow.id),
+      status: ADJUSTMENT_REQUEST_STATUS.REJECTED,
+      reviewRemark: trimmedRemark,
+    }
+    await completeOperationRequest(conn, requestState, {
+      data: payload,
+      message: '已拒绝改单申请，原任务已恢复正常作业',
+      resourceType: 'sale_order_adjustment_request',
+      resourceId: reqId,
+    })
+
+    notifyInfo = {
+      userId: reqRow.requested_by ? Number(reqRow.requested_by) : null,
+      orderNo: orderRow.order_no,
+      requestNo: reqRow.request_no,
+      remark: trimmedRemark,
+    }
+    await conn.commit()
+    return payload
+  } catch (e) {
+    await conn.rollback()
+    throw e
+  } finally {
+    resetLockOrder(conn)
+    conn.release()
+    if (notifyInfo?.userId) {
+      try {
+        const notifSvc = require('../notifications/notifications.service')
+        if (typeof notifSvc.create === 'function') {
+          await notifSvc.create({
+            userId: notifyInfo.userId,
+            title: `改单申请已拒绝：${notifyInfo.orderNo}`,
+            content: `仓库 PDA 拒绝了改单申请 ${notifyInfo.requestNo}（原因：${notifyInfo.remark}），仓库任务已恢复原状作业。`,
+            type: 'sale_adjustment',
+          })
+        }
+      } catch (notifyErr) {
+        logSideEffectFailure('改单拒绝站内通知发送失败', notifyErr, { requestId: reqId })
+      }
+    }
+  }
+}
+
+module.exports = {
+  ADJUSTMENT_REQUEST_STATUS,
+  buildDiffSnapshot,
+  submitAdjustmentRequest,
+  listAdjustmentRequestsBySale,
+  cancelAdjustmentRequest,
+  listPendingAdjustmentRequests,
+  approveAdjustmentRequest,
+  rejectAdjustmentRequest,
+}

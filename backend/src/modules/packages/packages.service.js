@@ -15,6 +15,7 @@ const { WT_EVENT, record: recordEvent } = require('../warehouse-tasks/warehouse-
 const { getInboundClosureThresholds } = require('../../utils/inboundThresholds')
 const { buildPackagePrintSummary } = require('../../utils/printSummary')
 const logisticsSvc = require('../logistics/logistics.service')
+const { queryTaskDirectWaybillSummary } = require('../logistics/logistics.direct-closure')
 
 // ─── 查询任务下所有箱子（含明细）────────────────────────────────────────────
 async function listByTask(taskId, scopeWarehouseIds = null) {
@@ -249,6 +250,8 @@ async function addItem(packageId, { productCode, labelBarcode, qty }, { requestK
     let product
     let targetLabelId = null
     let labelBarcodeForResult = null
+    let isPickLabelContainer = false
+    let labelRemainingForAuto = null
     let qtyUnits
 
     if (hasLabel) {
@@ -256,10 +259,10 @@ async function addItem(packageId, { productCode, labelBarcode, qty }, { requestK
         'SELECT id, barcode, container_type, product_id, locked_by_task_id, warehouse_id FROM inventory_containers WHERE barcode=? AND deleted_at IS NULL',
         [String(labelBarcode).trim()],
       )
-      if (!c) throw new AppError('取货标签不存在', 404, 'PACK_LABEL_NOT_FOUND')
-      // 只有整件码（container_type=1）能当取货标签；塑料盒条码扫错了要明确拒绝
+      if (!c) throw new AppError('库存条码或取货标签不存在', 404, 'PACK_LABEL_NOT_FOUND')
+      // 只有整件码（container_type=1）能按容器条码入箱；塑料盒条码扫错了要明确拒绝
       if (Number(c.container_type) !== 1) {
-        throw new AppError('该条码是塑料盒条码，不是取货码；请扫取货码或商品条码', 400, 'PACK_LABEL_NOT_INDIVIDUAL')
+        throw new AppError('该条码是塑料盒条码，不是取货码；请扫取货码、整箱码或商品条码', 400, 'PACK_LABEL_NOT_INDIVIDUAL')
       }
       targetLabelId = Number(c.id)
       if (Number(c.locked_by_task_id) !== Number(task.id)) {
@@ -269,24 +272,25 @@ async function addItem(packageId, { productCode, labelBarcode, qty }, { requestK
         throw new AppError('取货标签所属仓库与任务不一致，无法装箱', 409, 'PACK_LABEL_WAREHOUSE_MISMATCH')
       }
 
-      // **真实盒取货记录**：`source_container_id` 非空才算「这张码是从塑料盒取出来的」。
-      // 不能只看容器历史上的 `source_ref_type`——容器被取消/归还后可合法作为普通整件
-      // 再给下一个任务拣，那时它仍是历史取货来源，却不是本任务的取货标签。
+      // 既支持塑料盒取货标签（source_container_id 非空），也支持本任务直接拣货的普通整箱（source_container_id 为空），
+      // 统一允许现场全程扫 I 码入箱；两类份额在下方分别受各自配额池约束，不会互吞。
       const [picks] = await conn.query(
-        `SELECT sl.item_id, wti.product_id
+        `SELECT sl.item_id, wti.product_id,
+                MAX(CASE WHEN sl.source_container_id IS NOT NULL THEN 1 ELSE 0 END) AS is_pick_label
          FROM scan_logs sl
          JOIN warehouse_task_items wti ON wti.id = sl.item_id AND wti.task_id = sl.task_id
          WHERE sl.task_id = ? AND sl.container_id = ?
-           AND COALESCE(sl.scan_purpose, 1) = 1 AND sl.source_container_id IS NOT NULL
+           AND COALESCE(sl.scan_purpose, 1) = 1
          GROUP BY sl.item_id, wti.product_id`,
         [task.id, targetLabelId],
       )
       if (picks.length !== 1) {
-        throw new AppError('该取货标签在本任务下没有唯一的有效盒取货记录，无法装箱', 409, 'PACK_LABEL_NO_PICK')
+        throw new AppError('该条码在本任务下没有唯一的有效拣货记录，无法装箱', 409, 'PACK_LABEL_NO_PICK')
       }
       if (Number(picks[0].product_id) !== Number(c.product_id)) {
-        throw new AppError('取货标签上的商品与该任务明细不一致', 409, 'PACK_LABEL_PRODUCT_MISMATCH')
+        throw new AppError('条码上的商品与该任务明细不一致', 409, 'PACK_LABEL_PRODUCT_MISMATCH')
       }
+      isPickLabelContainer = Boolean(Number(picks[0].is_pick_label))
 
       const [[p]] = await conn.query(
         'SELECT id, code, name, unit, article_number, spec, color FROM product_items WHERE id=? AND deleted_at IS NULL',
@@ -303,10 +307,10 @@ async function addItem(packageId, { productCode, labelBarcode, qty }, { requestK
       )
       const checkedLabelQty = roundQty(Number(chk.s))
       if (checkedLabelQty <= 0) {
-        throw new AppError('该取货标签尚未完成复核扫码，不能装箱', 409, 'PACK_LABEL_NOT_CHECKED')
+        throw new AppError('该条码尚未完成复核扫码，不能装箱', 409, 'PACK_LABEL_NOT_CHECKED')
       }
 
-      // 该标签**已装箱**的量（作废箱不计）
+      // 该容器**已装箱**的量（作废箱不计）
       const [[packedLabel]] = await conn.query(
         `SELECT COALESCE(SUM(pi.qty), 0) AS s
          FROM package_items pi INNER JOIN packages p ON p.id = pi.package_id
@@ -314,11 +318,12 @@ async function addItem(packageId, { productCode, labelBarcode, qty }, { requestK
         [task.id, targetLabelId],
       )
       const labelRemaining = roundQty(checkedLabelQty - Number(packedLabel.s))
+      labelRemainingForAuto = labelRemaining
 
-      // 默认**整份**（该标签的未装余量），不是 1；显式给量则不得超
+      // 默认**整份**（该容器的未装余量），不是 1；显式给量则不得超
       if (qty == null && labelRemaining <= 0) {
         throw new AppError(
-          `该取货标签已无未装箱余量（已复核 ${checkedLabelQty}，已装 ${Number(packedLabel.s)}）`,
+          `该条码已无未装箱余量（已复核 ${checkedLabelQty}，已装 ${Number(packedLabel.s)}）`,
           409, 'PACK_LABEL_NO_REMAINING',
         )
       }
@@ -328,7 +333,7 @@ async function addItem(packageId, { productCode, labelBarcode, qty }, { requestK
       await assertTaskShipmentQuantity(conn, task.id, product.id, fromQtyUnits(qtyUnits), '装箱数量')
       if (qtyUnits > toQtyUnits(labelRemaining)) {
         throw new AppError(
-          `装箱数量超过该取货标签的未装余量（已复核 ${checkedLabelQty}，已装 ${Number(packedLabel.s)}，最多可装 ${labelRemaining}）`,
+          `装箱数量超过该条码的未装余量（已复核 ${checkedLabelQty}，已装 ${Number(packedLabel.s)}，最多可装 ${labelRemaining}）`,
           409, 'PACK_LABEL_OVER_REMAINING',
         )
       }
@@ -358,10 +363,10 @@ async function addItem(packageId, { productCode, labelBarcode, qty }, { requestK
     const checkedUnits = taskItems.reduce((sum, item) => sum + toQtyUnits(item.checked_qty ?? 0), 0)
     const limitUnits = Math.min(requiredUnits, checkedUnits)
 
-    // 旧商品码路径的**份额上限**：已复核量里**不属于任何取货标签**的那部分。
-    // 依据是标签的**真实复核量**（尚未装箱的标签货也已占住份额），不能用「已装箱的标签量」，
-    // 否则未装的标签货会被旧 SKU 吞掉。
-    if (!hasLabel) {
+    // 非取货标签池（旧商品码 + 直接扫普通整箱 I 码共用）的**份额上限**：
+    // 已复核量里**不属于任何塑料盒取货标签**的那部分。两种入口互计占用，既支持整箱扫 I 码、
+    // 也兼容旧商品码，同时确保未装的塑料盒取货标签份额绝不被吞、同一整箱绝不被双重装箱。
+    if (!hasLabel || !isPickLabelContainer) {
       const [[labelChecked]] = await conn.query(
         `SELECT COALESCE(SUM(sl.qty), 0) AS s
          FROM scan_logs sl
@@ -375,13 +380,31 @@ async function addItem(packageId, { productCode, labelBarcode, qty }, { requestK
         [task.id, product.id, task.id],
       )
       const legacyLimitUnits = Math.max(0, checkedUnits - toQtyUnits(labelChecked.s))
-      const [[packedLegacy]] = await conn.query(
+      const [[packedNonLabel]] = await conn.query(
         `SELECT COALESCE(SUM(pi.qty), 0) AS s
          FROM package_items pi INNER JOIN packages p ON p.id = pi.package_id
-         WHERE p.warehouse_task_id = ? AND pi.product_id = ? AND pi.label_container_id IS NULL AND p.status != 3`,
-        [task.id, product.id],
+         WHERE p.warehouse_task_id = ? AND pi.product_id = ? AND p.status != 3
+           AND (
+             pi.label_container_id IS NULL
+             OR pi.label_container_id NOT IN (
+               SELECT DISTINCT container_id FROM scan_logs
+               WHERE task_id = ? AND COALESCE(scan_purpose,1) = 1 AND source_container_id IS NOT NULL
+             )
+           )`,
+        [task.id, product.id, task.id],
       )
-      if (toQtyUnits(packedLegacy.s) + qtyUnits > legacyLimitUnits) {
+      const nonLabelRemainingUnits = Math.max(0, legacyLimitUnits - toQtyUnits(packedNonLabel.s))
+      // 普通整箱默认整份扫入时，若部分份额已先通过旧商品码装入，自动夹到非标签剩余份额（为 0 则拒）
+      if (hasLabel && !isPickLabelContainer && qty == null && labelRemainingForAuto != null) {
+        if (nonLabelRemainingUnits <= 0) {
+          throw new AppError(
+            `${product.name} 的整箱份额已全部装箱，请勿重复扫描`,
+            409, 'PACK_LABEL_NO_REMAINING',
+          )
+        }
+        qtyUnits = Math.min(qtyUnits, nonLabelRemainingUnits)
+      }
+      if (toQtyUnits(packedNonLabel.s) + qtyUnits > legacyLimitUnits) {
         throw new AppError(
           `${product.name} 超出旧商品码可装箱份额（已复核 ${fromQtyUnits(checkedUnits)}，取货标签已占 ${fromQtyUnits(toQtyUnits(labelChecked.s))}，最多可装 ${fromQtyUnits(legacyLimitUnits)}）`,
           409, 'PACKAGE_LEGACY_OVER_LIMIT',
@@ -994,6 +1017,7 @@ async function getByBarcode(barcode, scopeWarehouseIds = null) {
   const printSummary = buildPackagePrintSummary(printRows, activePkgs.length, {
     timeoutMinutes: inboundThresholds.printTimeoutMinutes,
   })
+  const directWaybillSummary = await queryTaskDirectWaybillSummary(pool, pkg.warehouse_task_id)
 
   return {
     packageId:        pkg.id,
@@ -1009,6 +1033,7 @@ async function getByBarcode(barcode, scopeWarehouseIds = null) {
     taskStatus:       pkg.task_status,
     taskStatusName:   WT_STATUS_NAME[Number(pkg.task_status)] ?? null,
     printSummary,
+    directWaybillSummary,
     packages:         allPkgs,
   }
 }

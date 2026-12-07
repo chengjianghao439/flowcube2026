@@ -257,9 +257,11 @@ async function main() {
       assert.ok(sd.ok, `前置：分拣 150 失败：${JSON.stringify(sd.data).slice(0, 220)}`)
       console.log(`[INFO] 分拣后 PICK=${await pickQtyOf(t.taskId, t.newI.id)} sbi=${await sbiQtyOf(t.taskId)}`)
 
-      // ① 改单：整单替换为 100 ⇒ 任务挂起，等待仓库确认
+      // ① 改单：整单替换为 100 ⇒ 先提交改单申请并经 PDA 同意生效，任务因减量命中实物挂起等待归还
       const adjustBody = { ...lastSaleBody, items: [{ ...lastSaleBody.items[0], quantity: 100 }] }
-      const adj = await http.put(`/api/sale/${t.saleId}/adjust`, { token, json: adjustBody })
+      const adjReq = await http.post(`/api/sale/${t.saleId}/adjustment-requests`, { token, json: adjustBody })
+      assert.ok(adjReq.ok, `改单申请失败：${adjReq.status} ${JSON.stringify(adjReq.data).slice(0, 250)}`)
+      const adj = await http.post(`/api/warehouse-tasks/adjustment-requests/${adjReq.data.data.id}/approve`, { token, headers: pdaHeaders(), json: {} })
       assert.ok(adj.ok, `改单失败：${adj.status} ${JSON.stringify(adj.data).slice(0, 250)}`)
 
       const [tkAdj] = await dbQuery(pool, 'SELECT status, adjustment_requested_at FROM warehouse_tasks WHERE id=?', [t.taskId])
@@ -301,9 +303,11 @@ async function main() {
       const [tkAfter] = await dbQuery(pool, 'SELECT status FROM warehouse_tasks WHERE id=?', [t.taskId])
       console.log(`[INFO] 减量后 required=${Number(item.required_qty)} picked=${Number(item.picked_qty)} sorted=${Number(item.sorted_qty)} checked=${Number(item.checked_qty)} taskStatus=${Number(tkAfter.status)}`)
 
-      // ⑤ 增量回 150（改单整单替换）——增量路径通常会回退到「拣货中」等待补拣
+      // ⑤ 增量回 150（执行期改单申请 + PDA 同意）——增量路径通常会回退到「拣货中」等待补拣
       const incBody = { ...lastSaleBody, items: [{ ...lastSaleBody.items[0], quantity: 150 }] }
-      const inc = await http.put(`/api/sale/${t.saleId}/adjust`, { token, json: incBody })
+      const incReq = await http.post(`/api/sale/${t.saleId}/adjustment-requests`, { token, json: incBody })
+      assert.ok(incReq.ok, `增量改单申请失败：${incReq.status} ${JSON.stringify(incReq.data).slice(0, 250)}`)
+      const inc = await http.post(`/api/warehouse-tasks/adjustment-requests/${incReq.data.data.id}/approve`, { token, headers: pdaHeaders(), json: {} })
       assert.ok(inc.ok, `增量改单失败：${inc.status} ${JSON.stringify(inc.data).slice(0, 250)}`)
 
       // 增量可能也产生待归还/待处理项：若有就逐条走确认
@@ -413,8 +417,8 @@ async function main() {
       assert.equal(Number(vars?.qty), 100, '补打标签数量应取当前有效 100，而非历史 150')
     })
 
-    // ── B4-S3 取消归还后的码被下一任务当**普通整件**再拣 ⇒ 不得当本任务盒取货标签 ──
-    await check('取消归还后的整件码在下一任务按普通整件拣：source_container_id 为空 ⇒ 取货码形态分拣被拒', async () => {
+    // ── B4-S3 取消归还后的码被下一任务当**普通整件**再拣 ⇒ 支持一码到底分拣/装箱，但不得认旧取货标签补打 ──
+    await check('取消归还后的整件码在下一任务按普通整件拣：可按整箱码分拣与复核装箱，且不认旧取货标签补打', async () => {
       // ① 任务 A 造新 I(150) 并取消归还 ⇒ I 变 free ACTIVE
       const a = await taskWithPickLabel(150)
       assert.ok((await http.post(`/api/sale/${a.saleId}/cancel`, { token })).ok, '前置：取消失败')
@@ -436,19 +440,20 @@ async function main() {
       assert.equal(bPick.length, 1, '前置：应有拣货行')
       assert.equal(bPick[0].source_container_id, null, '整件拣货的 source_container_id 应为空（不是盒取货）')
 
-      // ③ 该码在任务 B **不是**盒取货标签 ⇒ 取货码形态分拣必须被拒
+      // ③ 普通整件在任务 B **不可**补打旧任务的塑料盒取货标签（source_container_id 为空）
+      const repOld = await http.post('/api/print-jobs/barcodes/reprint', {
+        token, headers: { 'X-Request-Key': `reprint-v2-${Date.now()}-${key('reprint-reuse')}` },
+        json: { category: 'inbound', recordId: Number(a.newI.id) },
+      })
+      assert.ok(!repOld.ok, `普通整件复用后不得补打旧取货标签，实际 ${repOld.status} ${JSON.stringify(repOld.data).slice(0, 220)}`)
+
+      // ④ 一码到底闭环：该码在任务 B 可直接按整箱码分拣（推进至待复核）→ 真实复核 → 按商品码或整箱码装箱。
       assert.ok((await readyApi(b.taskId)).ok, '前置：ready 失败')
       const [btk] = await dbQuery(pool, 'SELECT sorting_bin_code FROM warehouse_tasks WHERE id=?', [b.taskId])
       const r = await sortDoneRaw(b.taskId, [{ containerId: Number(a.newI.id), binCode: btk.sorting_bin_code }], key('sort-b'))
-      assert.ok(!r.ok, `非盒取货的整件码不得按取货码分拣，实际 ${r.status} ${JSON.stringify(r.data).slice(0, 220)}`)
-      assert.match(String(r.data?.message || ''), /取货|盒/, '拒绝理由应指向缺少真实的盒取货记录')
-
-      // ④ **复用闭环继续**：该码在任务 B 走**普通整件**全链 —— 商品码分拣 → 真实复核 → 商品码装箱。
-      //    只验「取货码形态被拒」不等于复用闭环完成，必须证明合法路径仍能走完。
-      const sdLegacy = await sortDoneRaw(b.taskId, [{ itemId: b.itemId, sortedQty: 150 }], key('sort-legacy'))
-      assert.ok(sdLegacy.ok, `商品码分拣失败：${sdLegacy.status} ${JSON.stringify(sdLegacy.data).slice(0, 250)}`)
+      assert.ok(r.ok, `普通整件按容器码一码到底分拣应成功，实际 ${r.status} ${JSON.stringify(r.data).slice(0, 220)}`)
       const [bItem] = await dbQuery(pool, 'SELECT picked_qty, sorted_qty FROM warehouse_task_items WHERE id=?', [b.itemId])
-      assert.equal(Number(bItem.sorted_qty), Number(bItem.picked_qty), '商品码分拣后 sorted 应等于 picked（150）')
+      assert.equal(Number(bItem.sorted_qty), Number(bItem.picked_qty), '整箱码分拣后 sorted 应等于 picked（150）')
 
       const bLocked = await dbQuery(pool, 'SELECT barcode FROM inventory_containers WHERE locked_by_task_id=?', [b.taskId])
       for (const c of bLocked) {
@@ -537,9 +542,11 @@ async function main() {
       const [pkgAfter] = await dbQuery(pool, 'SELECT status FROM packages WHERE id=?', [pkgId])
       assert.equal(Number(pkgAfter.status), 2, 'finish 后箱应为已完成')
 
-      // ⑤ 合法减量 150 → 100 ⇒ 应产生 packageVoids（作废已完成箱腾容量）+ 归还需
+      // ⑤ 合法减量 150 → 100 ⇒ 申请 + PDA 同意后产生 packageVoids（作废已完成箱腾容量）+ 归还需
       const adjBody = { ...lastSaleBody, items: [{ ...lastSaleBody.items[0], quantity: 100 }] }
-      const adj = await http.put(`/api/sale/${t.saleId}/adjust`, { token, json: adjBody })
+      const adjReq2 = await http.post(`/api/sale/${t.saleId}/adjustment-requests`, { token, json: adjBody })
+      assert.ok(adjReq2.ok, `减量改单申请失败：${adjReq2.status} ${JSON.stringify(adjReq2.data).slice(0, 250)}`)
+      const adj = await http.post(`/api/warehouse-tasks/adjustment-requests/${adjReq2.data.data.id}/approve`, { token, headers: pdaHeaders(), json: {} })
       assert.ok(adj.ok, `减量改单失败：${adj.status} ${JSON.stringify(adj.data).slice(0, 250)}`)
 
       const pending = await http.get('/api/warehouse-tasks/adjustments/pending', { token })

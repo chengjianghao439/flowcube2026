@@ -1,5 +1,25 @@
 # 库存 / 事务 / 幂等不变量
 
+### 2026-12-08 执行期改单申请与 PDA 审批锁序及原子性
+
+- `sale.adjustment-requests.js` `submitAdjustmentRequest` 严格按 `sale_orders X → warehouse_tasks X → sale_order_adjustment_requests X → sale_customers X（增额预检）` 锁序写入申请单并置 `warehouse_tasks.adjustment_requested_at = NOW()`；`approveAdjustmentRequest` 在同一事务内按 `sale_orders X → warehouse_tasks X → sale_order_adjustment_requests X` 加锁后临时清挂起并调用 `executeAdjustmentWithConn(..., { approvedByPdaRequest: true })` 复用既有改单引擎与锁序，任一步失败（含库存/授信/状态变化）整笔回滚，保持申请待审批与任务挂起；若需物理拆箱/归还则在同事务内重新置回 `adjustment_requested_at`。
+
+### 2026-12-07 批次 3：单任务改单与报缺短发的锁序及批量写约定
+
+- `sale.adjust-command.js` `adjustSingleTaskWithinTransaction` 保持 `sale_orders X → warehouse_tasks X → warehouse_task_items X → sale_order_items X → sale_customers X（增额时）→ stock_dimension（升序）` 锁序，销售明细回写使用单条批量 `CASE id` UPDATE，不引入循环内单行写。
+- `warehouse-tasks.shortage.js` `resolveShortage(action='short_ship')` 保持 `sale_orders X → warehouse_tasks X → warehouse_task_shortages X → warehouse_task_items X → sale_order_items X → stock_dimension X` 锁序，经 `partialReleaseByProduct` 精准释放缺口预占并同步 `reserved_qty`。
+- `sale.delivery-info.js` `updateDeliveryInfo` 保持 `sale_orders X → logistics_waybills X` 锁序，写单据变更审计与幂等回执。
+
+### 2026-12-07 批次 2：严禁普通大箱直接散拣与塑料盒拆零锁序守恒
+
+- 普通销售出库扫普通库存大箱（`container_type = 1`）且 `qty < remaining_qty` 时，在 `scan-logs.service.js` 经 `pick-strategies.js` 直接抛出 `400 WHOLE_CASE_PARTIAL_PICK_FORBIDDEN`（不加容器锁、不修改库存，从源头杜绝普通大箱半箱独占锁阻塞并发拣货），要求先拆分大箱或补货入塑料盒再拣散货。
+- 塑料盒（`container_type = 2`）拆零取货继续由 `containerEngine.extractFromPlasticBoxToTask` 独占承接，锁序严格为 **任务 X → `lockStockDimension(productId, warehouseId)` → 塑料盒 X**（已纳入 `tests/inventory-lock-order-contract.test.js` 机械守卫），拆取前后经 `syncStockFromContainers` 保持 `inventory_stock.quantity` 守恒。
+
+### 2026-12-07 批次 1：派发授信锁序与出库直连运单当前读
+
+- `sale.service.js` `ship()` 校验物料仓范围改为 `SELECT warehouse_id FROM sale_order_items FORCE INDEX (idx_order_id) WHERE order_id=? FOR SHARE`，与 `reserveStock` 保持完全一致的锁序与索引策略（`sale_orders X → disposal_handling_links S → sale_order_items(idx_order_id) S → operation_requests → warehouse_tasks S → sale_customers X → inventory_stock`），避免在客户行锁之前建立旧 RR 快照导致并发双放行或覆盖索引 gap 锁死锁。
+- `warehouse-tasks.ship.js` `shipWithinTransaction()` 移除 `sale_customers FOR UPDATE` 与出库授信拦截，消除同客户多单并发出库的客户行锁争用；在 `!isReturnOut` 分支的 `assertTaskPackagePrintClosure` 之后增加 `assertTaskDirectWaybillClosure(conn, id)`（已持任务 X 锁后对 `logistics_waybills` 执行 `FOR SHARE` 当前读，遵循既有 `warehouse_tasks → logistics_waybills` 锁序）。
+
 授信待审过期不产生占库授权，也不自动取消原申请或释放既有预占。重申与审批沿销售单锁串行，证明锁及商业明细锁取得后再按数据库当前时间判断截止；等待锁跨过截止时间不能沿用SQL开始时的NOW。旧申请实例、节点和审计保持，较新申请成为永久替代事实，后续取消不复活旧节点。占库弹窗只使用本单预览已经按整单仓范围核过的逐商品仓库选项，不额外读取需要warehouse.view的全局目录；实际占库仍由原服务端权限与库存事务独立判定。
 
 > **来源**：本文件由 `AGENTS.md` 的 §6 迁出（2026-09-19 文档体系重构，原文见 `docs/agents-md-archive-2026-09-19.md`），内容为无损搬运。

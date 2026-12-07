@@ -9,6 +9,9 @@ import type { SaleOrder } from '@/types/sale'
 import type { CommercialBody, CommercialComponent, CommercialWriteConfirmation } from '@/types/sale-commercial'
 import type { KitReadOwner } from '@/api/kits'
 import { assertKitReadOwner, useKitBackup } from '@/hooks/useKits'
+import { useQueryClient } from '@tanstack/react-query'
+import { submitSaleAdjustmentRequestApi } from '@/api/sale'
+import { createRequestKey } from '@/lib/requestKey'
 import { useCommercialPreview, useCommercialWrite, readCommercialSaleOwned } from '@/hooks/useCommercialSale'
 import { useDirtyGuard } from '@/hooks/useDirtyGuard'
 import { usePermission } from '@/hooks/usePermission'
@@ -72,6 +75,10 @@ export default function CommercialEditor({
   reorder?: { source: ReturnType<typeof useSaleReorderSource>; write: RepeatSaleCreate }
 }) {
   const navigate = useNavigate()
+  const qc = useQueryClient()
+  const [submittingRequest, setSubmittingRequest] = useState(false)
+  const isExecutionAdjustmentRequest = Boolean(order && adjust && order.status === 3)
+  const requestKeyRef = useRef(createRequestKey('sale-adr'))
   // Header reuse without entering the legacy physical item initialization/pricing path.
   const headerOrder = useMemo(() => (order ? { ...order, items: [] } : undefined), [order])
   const h = useSaleOrderForm('', headerOrder, owner, reorder?.source.isActiveCurrent)
@@ -375,6 +382,27 @@ export default function CommercialEditor({
         if (answer && activity.current.generation === generation && reorder.write.canApply(answer) && reorder.source.isActiveCurrent()) onDone(answer.id)
         return
       }
+      if (order && isExecutionAdjustmentRequest) {
+        setSubmittingRequest(true)
+        try {
+          const req = await submitSaleAdjustmentRequestApi(order.id, body, requestKeyRef.current)
+          requestKeyRef.current = createRequestKey('sale-adr')
+          toast.success(`改单申请 ${req.requestNo} 已提交，对应仓库任务已暂停并推送至 PDA 等待同意`)
+          await Promise.all([
+            qc.invalidateQueries({ queryKey: ['sale', order.id] }),
+            qc.invalidateQueries({ queryKey: ['sale-adjustment-requests', order.id] }),
+            qc.invalidateQueries({ queryKey: ['sales'] }),
+          ])
+          if (activeRef.current && activity.current.generation === generation) onDone(order.id)
+        } catch (err) {
+          const msg = (err as { response?: { data?: { message?: string } }; message?: string } | null)?.response?.data?.message
+            || (err instanceof Error ? err.message : '提交改单申请失败')
+          setError(msg)
+        } finally {
+          setSubmittingRequest(false)
+        }
+        return
+      }
       const answer = await write.submit(order
         ? { action: adjust ? 'adjust' : 'update', id: order.id, body }
         : { action: 'create', body })
@@ -531,14 +559,14 @@ export default function CommercialEditor({
   return (
     <div ref={entryRef} data-order-entry onKeyDown={navigateEntry} className="sample-order-editor flex flex-col gap-4">
       <ActionBar
-        title={order ? `${order.orderNo} · ${adjust ? '修改订单' : '编辑'}` : '新建销售单'}
-        description="核对客户、商品及收货信息。"
+        title={order ? `${order.orderNo} · ${isExecutionAdjustmentRequest ? '申请改单' : (adjust ? '修改订单' : '编辑')}` : '新建销售单'}
+        description={isExecutionAdjustmentRequest ? '提交后将暂停对应仓库任务，经 PDA 仓库同意后生效。' : '核对客户、商品及收货信息。'}
         subtitle={<UnsavedBadge show={snapshot !== original.current} />}
         rightActions={
           <>
             <Button
               variant="outline"
-              disabled={locked}
+              disabled={locked || submittingRequest}
               onClick={() => {
                 if (snapshot !== original.current) setDiscardOpen(true)
                 else onDone()
@@ -547,8 +575,8 @@ export default function CommercialEditor({
               {order ? (adjust ? '取消' : '取消编辑') : '取消'}
             </Button>
             {can(permission) && (
-              <Button disabled={locked || (!ordinaryOnlySave && !valid && !canShowCreateErrors) || preview.loading || (!!reorder && !imported)} onClick={() => void save()}>
-                <Save className="mr-1.5 h-4 w-4" />{order ? (adjust ? '提交改单' : '保存修改') : '保存草稿'}
+              <Button disabled={locked || submittingRequest || (!ordinaryOnlySave && !valid && !canShowCreateErrors) || preview.loading || (!!reorder && !imported)} onClick={() => void save()}>
+                <Save className="mr-1.5 h-4 w-4" />{submittingRequest ? '提交申请中…' : (order ? (isExecutionAdjustmentRequest ? '提交改单申请' : (adjust ? '提交改单' : '保存修改')) : '保存草稿')}
               </Button>
             )}
           </>

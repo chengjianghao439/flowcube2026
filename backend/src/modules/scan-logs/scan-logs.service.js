@@ -10,6 +10,14 @@ const { WT_STATUS } = require('../../constants/warehouseTaskStatus')
 const { checkDoneWithinTransaction, checkCancelReturnClearedAndFinalize } = require('../warehouse-tasks/warehouse-tasks.service')
 const { WT_EVENT, record: recordEvent } = require('../warehouse-tasks/warehouse-task-events.service')
 const { logSideEffectFailure: logWtSideEffectFailure, assertTaskScope } = require('../warehouse-tasks/warehouse-tasks.helpers')
+const {
+  PICK_STRATEGY,
+  isNormalSaleOutTask,
+  peekRequiresDimensionLock,
+  resolvePickStrategy,
+  assertWholeCaseNotPartialPick,
+  assertSaleReturnReverseContainerOwned,
+} = require('../warehouse-tasks/strategies/pick-strategies')
 const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const logger = require('../../utils/logger')
 
@@ -122,24 +130,19 @@ async function createScanLog({
       throw new AppError(`扫码数量超过待拣数量（剩余 ${needRemain}）`, 400)
     }
 
-    const isSaleReturnReverse = taskRow.task_type === 'sale_return_out'
-    // 扫盒取货**只作用于普通销售出库任务**（`sale_out`，兼容历史记录里 task_type 为 NULL 的旧任务）；
-    // `sale_return_out` / `purchase_return` 等一律**保持原白名单与预锁路径**，不受本分支影响。
-    const isNormalSaleOut = taskRow.task_type === 'sale_out' || taskRow.task_type == null
-
     // 锁序：**第一把容器锁之前**先按需取「商品+仓库」维度锁（任务 → 维度 → 容器）。
-    // 此处只能**无锁**探一次容器类型来决定是否需要维度锁；锁到容器行后会**再复查**真实类型，
-    // 以无锁探测结果为准做后续分支判断是不可接受的（探测与锁定之间类型可能被改）。
-    let peekContainerType = null
-    if (isNormalSaleOut) {
+    let didLockDimension = false
+    let peekRow = null
+    if (isNormalSaleOutTask(taskRow)) {
       const [[peek]] = await conn.query(
         'SELECT container_type FROM inventory_containers WHERE id = ? AND deleted_at IS NULL',
         [containerId],
       )
-      peekContainerType = peek ? Number(peek.container_type) : null
+      peekRow = peek || null
     }
-    if (isSaleReturnReverse || (isNormalSaleOut && peekContainerType === 2)) {
+    if (peekRequiresDimensionLock({ taskRow, peekRow })) {
       await lockStockDimension(conn, itemRow.product_id, taskRow.warehouse_id)
+      didLockDimension = true
     }
 
     const [[containerRow]] = await conn.query(
@@ -162,46 +165,18 @@ async function createScanLog({
     if (Number(containerRow.status) !== CONTAINER_STATUS.ACTIVE) {
       throw new AppError('该库存条码当前状态不可拣货', 400)
     }
-    // 返货出库任务的容器白名单（2026-09-26 一致性审查 · 任务 1 第二期）：
-    // 只允许扫「这张退货单已入库的那批容器」，且必须已被建单时预锁给本任务。
-    //
-    // 少了这一层，同商品另一批（别的退货单的、或采购入库的）容器也能扫进来——lockContainer
-    // 只校验商品/仓库/状态，扫进来就把别批锁给本任务，出库时按 locked_by_task_id 扣走的正是
-    // 那别批实物：库存总数对得上，退回给客户的却是另一批货，原批次还留在库里。
-    // 归属只认 source_ref（建容器时写死，扫码改不了）；锁定字段只能证明"已被预定"，不能证明
-    // "来自这张退货单"，所以两个条件都要。
-    if (isSaleReturnReverse) {
-      const [[owned]] = await conn.query(
-        `SELECT 1 AS ok FROM inventory_containers c
-           JOIN return_tasks rt ON rt.id = c.source_ref_id AND rt.return_type = 'sale'
-          WHERE c.id = ? AND c.source_ref_type = 'sale_return'
-            AND rt.return_id = ? AND rt.deleted_at IS NULL
-          LIMIT 1`,
-        [containerId, taskRow.return_id],
-      )
-      if (!owned) {
-        throw new AppError(
-          '该库存条码不是这张退货单退回来的货，不能用于返货出库；返货只能退回原退货单已入库的那批货',
-          409,
-          'SALE_RETURN_REVERSE_CONTAINER_NOT_OWNED',
-        )
-      }
-      if (containerRow.locked_by_task_id == null || Number(containerRow.locked_by_task_id) !== Number(taskId)) {
-        throw new AppError(
-          '该库存条码不在本返货出库单预定的返货范围内（未随返货任务一起锁定），无法扫码；若确信有误请联系管理员核查',
-          409,
-          'SALE_RETURN_REVERSE_CONTAINER_NOT_RESERVED',
-        )
-      }
+    const pickStrategy = resolvePickStrategy({ taskRow, containerRow, qty })
+    if (pickStrategy.kind === PICK_STRATEGY.SALE_RETURN_REVERSE) {
+      await assertSaleReturnReverseContainerOwned(conn, { taskId, taskRow, containerId, containerRow })
     }
-    // ── 扫盒取货（批 B1）：**普通销售出库**任务扫到 `container_type=2` 的塑料盒 ──────
-    // 位置刻意放在「旧 I 的累计 SUM / 5 秒去重 / 整件去重 / lockContainer」**之前**：
-    // 盒不锁给任务、也不进 `scan_logs.container_id`，那几条旧规则对盒都不适用；
-    // 若排在它们之后，合法第二次取货会被历史 SUM 或 5 秒去重误挡。
-    // 类型以**锁定后复读**的 `containerRow.container_type` 为准（无锁探测只用于决定要不要先取维度锁）。
-    if (isNormalSaleOut && Number(containerRow.container_type) === 2) {
-      // 数量判据：**当前盒余量**（extract 内校验）+ **未拣需求**（上方 needRemain 已校验）。
-      // 盒取**任意合法正数**都支持——散件模式同属合法（GUI 取 1 个也走这里），不做整件限制。
+    if (pickStrategy.kind === PICK_STRATEGY.FORBID_WHOLE_CASE_PARTIAL) {
+      assertWholeCaseNotPartialPick(containerRow, qty)
+    }
+    // ── 塑料盒拆零取货（container_type = 2）────────────────────────────────────
+    if (pickStrategy.isExtract) {
+      if (!didLockDimension) {
+        throw new AppError('库存条码类型刚发生变化，请重新扫描', 409, 'CONTAINER_EXTRACT_LOCK_RETRY')
+      }
       const ex = await extractFromPlasticBoxToTask(conn, {
         taskId,
         boxContainerId: containerId,
@@ -230,11 +205,9 @@ async function createScanLog({
         throw new AppError('更新已拣数量失败（可能超出需求或并发冲突）', 409)
       }
 
-      // 取货标签（批 B2）：**不做 broad catch 兜底**。
+      // 取货标签：**不做 broad catch 兜底**。
       // 预期内的问题（无可用打印机 / 取值缺失 / 渲染失败）由 `enqueuePickLabelJob` 内部落
-      // 真实 FAILED 记录，调用方照常提交；而「打印记录存储本身失败」是真错误——在此吞掉会
-      // 变成「没有标签记录、补打中心也查不到」的假成功（且日志里那句"业务已提交"此时甚至尚未 commit）。
-      // 因此让异常冒泡，由本事务整体回滚。
+      // 真实 FAILED 记录，调用方照常提交；打印记录存储本身失败则冒泡回滚整笔事务。
       const { enqueuePickLabelJob } = require('../print-jobs/print-jobs.service')
       const labelJob = await enqueuePickLabelJob({
         conn,
@@ -257,6 +230,7 @@ async function createScanLog({
           source_container_id: ex.boxId,
           source_barcode: ex.boxBarcode,
           source_remaining_after: ex.boxRemainingAfter,
+          source_ref_type: 'plastic_box_pick',
           container_id: ex.containerId,
           barcode: ex.barcode,
           qty,

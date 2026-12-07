@@ -133,6 +133,7 @@ async function readAuditReport(filters = {}) {
     '../../engine/containerEngine': {}, '../../constants/warehouseTaskStatus': {},
     '../warehouse-tasks/warehouse-tasks.service': {}, '../warehouse-tasks/warehouse-task-events.service': {},
     '../warehouse-tasks/warehouse-tasks.helpers': {}, '../../utils/operationRequest': {},
+    '../warehouse-tasks/strategies/pick-strategies': require('../backend/src/modules/warehouse-tasks/strategies/pick-strategies'),
     '../../utils/logger': { warn(...args) { warnings.push(args) } },
   }
   const file = path.join(root, 'backend/src/modules/scan-logs/scan-logs.service.js')

@@ -689,7 +689,7 @@ async function reprintInboundBarcode(recordId, { createdBy = null, scopeWarehous
     if (Number(row.container_status) === CONTAINER_STATUS.VOID) {
       throw new AppError('该库存条码已作废，不能再补打（货已撤回，重新收货会生成新条码）', 400, 'PRINT_BARCODE_CONTAINER_VOID')
     }
-    // 按**来源用途**分派：扫盒取货生成的取货码必须补打**取货标签（pick_label / type 11）**，
+    // 按**来源用途**分派：塑料盒取货生成的取货码必须补打**取货标签（pick_label / type 11）**，
     // 不能落回容器标签 `container_label`/type 6——那会把取货码打成库存标签，语义与版面都不对。
     if (String(row.source_ref_type || '') === 'plastic_box_pick') {
       // by-id 契约与入队**保持一致**：都按 **PICK 行 id** 取变量（数量取自真实 PICK 行，

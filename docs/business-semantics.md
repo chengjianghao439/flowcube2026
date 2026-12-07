@@ -1,5 +1,36 @@
 # 核心业务语义
 
+## 2026-12-08 普通整箱一码到底分拣装箱与销售详情取货口径修正（`codex/fulfillment-batch1-credit-waybill`）
+
+- **普通整箱「一码到底」分拣与打包**：`sorting-bins.service.js`、`warehouse-tasks.sort.js` 与 `packages.service.js` 放开本任务已拣的普通整箱容器（`scan_purpose=1`、`source_container_id IS NULL`）按容器条码 `I…` 直接执行分拣入格与复核后整份装箱，并继续向后兼容旧商品码路径。普通整箱与旧商品码共享「非塑料盒取货标签」配额池（分拣上限 `picked - 标签总额 - 已扫整箱`，打包上限 `checked - 标签复核量`），任一路径占满后另一路径立即 `409` 拒绝，绝不超量、绝不侵占塑料盒取货标签份额；标签补打（`print-jobs.label-command.js`）继续只认 `source_container_id IS NOT NULL` 的塑料盒取货标签。回归接入 `npm run smoke:pick-code-downstream`（`B3a-S15`）、`npm run smoke:pack-quota`（`B3b-S8`）与 `npm run smoke:pick-label-reprint-lifecycle`。
+- **销售单详情取货数量只统计拣货扫码**：`sale.detail-query.js` 查询 `scan_logs` 增加 `AND COALESCE(scan_purpose, 1) = 1`，避免复核扫码（`scan_purpose=2`）混入销售单「作业进度 → 取货数量」与「拣货明细」导致数量翻倍。
+
+## 2026-12-08 执行期修改订单商品须先申请并经 PDA 仓库同意（`codex/fulfillment-batch1-credit-waybill`）
+
+- **执行期防绕过审批闭环**：迁移 `322_sale_order_adjustment_requests.sql` 新增 `sale_order_adjustment_requests` 表；草稿（`1`）与未发库房的占库期（`2/6`）订单仍允许销售直接修改，已发送到库房（状态 `3` 或存在活跃仓库任务）的订单禁止直调 `PUT /api/sale/:id/adjust`（外部请求一律 `409 SALE_ADJUSTMENT_APPROVAL_REQUIRED`）。
+- **申请挂起 + PDA 同意/拒绝/撤回**：销售通过 `POST /api/sale/:id/adjustment-requests` 提交带改前/改后商品明细差异快照的改单申请，立即给目标 `warehouse_tasks` 置 `adjustment_requested_at = NOW()` 暂停仓库作业并点亮 PDA「改单确认」待办角标；PDA 在 `/pda/adjustments` 查看明细差异并点击「同意修改」（`POST /api/warehouse-tasks/adjustment-requests/:requestId/approve`，同事务执行改单生效，若减量命中已拣/已打包实物无缝转入拆箱/扫码归还库位）或「拒绝」（`POST /api/warehouse-tasks/adjustment-requests/:requestId/reject`，填原因并立刻清挂起恢复作业）；销售亦可在审批前主动撤回（`POST /api/sale/:id/adjustment-requests/:requestId/cancel`）。回归接入 `npm run test:sale-order-contract`、`npm run smoke:sale-adjustment` 与 `frontend/src/pages/pda/adjustment.test.tsx`。
+
+## 2026-12-07 批次 4：出库与拣货执行策略化重构（`codex/fulfillment-batch1-credit-waybill`）
+
+- **策略适配器收敛**：新增 `backend/src/modules/warehouse-tasks/strategies/ship-strategies.js` 与 `pick-strategies.js`，分别将 `warehouse-tasks.ship.js` 的 4 类出库模式（`ordinary_sale_out` / `kit_sale_out` / `purchase_return` / `sale_return_out`）和 `scan-logs.service.js` 的 4 类拣货模式（`extract_plastic_box` / `forbid_whole_case_partial` / `lock_whole_container` / `sale_return_reverse`）从交织的多重条件分支收敛为统一策略分发与身份核验，外部契约、锁序、事件与错误码清晰一致。
+- **废弃状态收口**：`warehouse-tasks.pick.js` `startPicking` 明确仅兼容历史残存的 `WT_STATUS.PENDING(1)` 记录，现行新建任务直接以 `PICKING(2)` 启动。回归接入 `npm run test:sale-order-contract`、`test:disposal-handling`、`test:purchase-return-lock-budget`、`test:accounting`、`test:qty-precision-coverage` 与 `test:loop-closure-guards`。
+
+## 2026-12-07 批次 3：未出库收货物流变更、单任务改单与 PDA 拣货报缺（`codex/fulfillment-batch1-credit-waybill`）
+
+- **未出库独立修改收货与物流信息（`PUT /api/sale/:id/delivery-info`）**：`sale.delivery-info.js` 允许状态 `1/2/3/6` 销售单在不改动客户、仓库、商品明细、单价与库存预占的前提下独立更新收货人/电话/地址、承运商、运费方式与快递产品；锁关联非作废 `logistics_waybills` 同步核对——已提交直连平台或取号中的运单返回 `409 DELIVERY_INFO_WAYBILL_SUBMITTED` 要求先在物流页作废，未提交运单同事务刷新快照（切为非直连时自动作废原未提交直连运单）。ERP 销售详情页新增「改收货/物流」弹窗，原明细改单继续保持 `headerReadOnly`。
+- **多仓/分批订单单任务级执行期改单**：`PUT /api/sale/:id/adjust` 支持普通销售单传 `targetTaskId`，在不影响其他仓库或已出库任务的前提下，对指定活跃仓库任务做同仓增/减量调整（严禁削减已出库量 `SALE_ADJUSTMENT_BELOW_SHIPPED`），沿用三层吸收（未拣→拆箱→归还库位）与增额授信校验，仅挂起目标任务。
+- **PDA 拣货现场报缺/破损异常上报与处置闭环**：迁移 `321_warehouse_task_shortage_reports.sql` 新增 `warehouse_task_shortages` 表与 `warehouse_tasks.shortage_reported_at`；PDA 拣货页（`pda/task.tsx`）可上报实物短缺/破损/库位无货并挂起任务（阻断 `ready` / `ship` 推进，返回 `409 WAREHOUSE_TASK_SHORTAGE_PENDING`）及推送站内通知；销售/主管在 ERP 销售详情处置条一键「已补货恢复拣货（`resume`）」或「同意按实拣短发（`short_ship`，同步减量并精准释放缺口预占）」。回归接入 `npm run test:sale-order-contract` 与 `frontend/src/pages/pda/task.test.tsx`。
+
+## 2026-12-07 批次 2：严禁普通大箱直接散拣，散货统一经拆箱/塑料盒拣取（`codex/fulfillment-batch1-credit-waybill`）
+
+- **普通大箱只允许整箱拿走，严禁直接开大箱散拣**：普通销售出库（`sale_out`）扫普通库存大箱（`container_type = 1`）时，仅允许整箱全量取货（`qty === remaining_qty`）直接锁定带走；若扫码数量小于箱内余量（`qty < remaining_qty`），`scan-logs.service.js` 通过 `pick-strategies.js` 直接返回 `400 WHOLE_CASE_PARTIAL_PICK_FORBIDDEN`（不锁原大箱、不扣库存、不产生半箱与整箱独占堵车），明确引导先通过「容器拆分（`/pda/split`）」或「补货入塑料盒（`/pda/fill`）」转为散件后再从塑料盒扫码取货。
+- **塑料盒拆零与 PDA 现场引导**：塑料盒（`container_type = 2`）继续走 `containerEngine.extractFromPlasticBoxToTask` 即时扣盒拆出独立取货码（`source_ref_type = 'plastic_box_pick'`）并打印 `pick_label`；PDA 拣货页（`pda/task.tsx`）在触发 `WHOLE_CASE_PARTIAL_PICK_FORBIDDEN` 时展示醒目提醒并提供「去拆箱」「去补塑料盒」一键跳转按钮。采购退货与销售退货返货保持原路径。回归接入 `npm run test:inventory-lock-order`、`tests/concurrency-guards.smoke.test.js` 与 `frontend/src/pages/pda/task.test.tsx`。
+
+## 2026-12-07 订单派发授信前移与直连快递出库强闭合（`codex/fulfillment-batch1-credit-waybill`）
+
+- **授信硬闸门前移至发送库房前（出库确认不再拦授信）**：`sale.credit.js` 抽出共用 `assertCreditWithinLimit`；`sale.service.js` `ship()` 在 `sale_orders` 锁、物料仓 `FORCE INDEX (idx_order_id) FOR SHARE` 当前读与挂起态核对之后、现货硬闸门与建仓库任务之前强制校验客户授信额度与有效超额审批，未通过直接 `409 CREDIT_LIMIT_EXCEEDED` 阻止下发库房（避免超额单白走拣货/打包/直连打单流程）。单据通过授信进入库房后，PDA 出库确认（`warehouse-tasks.ship.js` `shipWithinTransaction`）不再拦截授信、不再锁 `sale_customers`，避免打包贴单后卡死出库月台。
+- **直连快递电子面单出库强闭合与 PDA 展示**：`logistics.direct-closure.js` 新增 `queryTaskDirectWaybillSummary` 与 `assertTaskDirectWaybillClosure`。对启用直连电子面单（`platform_code IN ('sf','deppon')` 且 `waybill_enabled = 1`）的 `sale_out` 任务，PDA 扫箱码（`packages.service.getByBarcode`）与任务详情（`warehouse-tasks.query.findById`）透出 `directWaybillSummary`，出库确认前强校验全部非作废直连运单已取号成功（`status = 3` 且 `tracking_no` 非空），否则返回 `409 DIRECT_WAYBILL_PENDING` / `DIRECT_WAYBILL_FAILED` / `DIRECT_WAYBILL_MISSING`；PDA 出库页（`pda/ship.tsx`）直观展示运单状态、单号并提供刷新入口。非直连或已暂停直连承运商、以及退货出库任务不受拦截。回归接入 `npm run test:direct-express`、`npm run test:approval-list-batches` 与 `frontend/src/pages/pda/ship.test.tsx`。
+
 ## 2026-12-05 财务全链路退货解耦与入库运费去向语义（`codex/finance-full-loop`）
 
 - **退货与退款解耦（先退货、后转信用余额，自由退款或抵扣）**：销售退货与采购退货执行时允许 `paid_amount > new_total` 不再 409 硬阻断仓库收货/出库；退货按实际合格量冲减账款总额后，超出净额的已收/已付自动留痕为 `excessPaidAmount`（`balance` 夹断至 0），财务可在账款页一键「转客户预收 / 供应商预付余额（`POST /api/payments/:id/convert-excess-to-advance`，零现金流，可抵扣后续订单）」，或发起现金退款（客户退款单强制制单与确认分离，供应商退款放开 `PR status IN (1, 2, 3)` 并修复 `findById` 状态误判）。

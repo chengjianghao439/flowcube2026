@@ -9,64 +9,299 @@ import PdaHandoffSummary from '@/components/pda/PdaHandoffSummary'
  * 箱子在改单发起时已由系统作废（决策已在ERP侧做完），这里只是procedural确认物理已拆箱；
  * 容器归还需要额外扫目标库位条码，确认放回后才真正解锁容器、降低已拣数量。
  */
-import { useState } from 'react'
-import {PencilLine, CircleCheck, Loader2} from 'lucide-react'
+import { useRef, useState } from 'react'
+import { PencilLine, CircleCheck, Loader2, Check, X } from 'lucide-react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import {
   confirmAdjustmentPackageVoidApi, confirmAdjustmentContainerReturnApi,
+  approveAdjustmentRequestApi, rejectAdjustmentRequestApi,
   type AdjustmentPackageVoid, type AdjustmentContainerReturn,
 } from '@/api/warehouse-tasks'
+import type { SaleAdjustmentRequest } from '@/api/sale'
 import { getLocationByCodeApi } from '@/api/locations'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
 import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaFlash from '@/components/pda/PdaFlash'
+import PdaDialog from '@/components/pda/PdaDialog'
 import { PdaEmptyCard, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
+import { Button } from '@/components/ui/button'
+import { Textarea } from '@/components/ui/textarea'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
-import { usePdaPendingAdjustments, usePdaAdjustmentDetail } from '@/hooks/usePdaAdjustment'
+import { usePdaPendingAdjustments, usePdaPendingAdjustmentRequests, usePdaAdjustmentDetail } from '@/hooks/usePdaAdjustment'
+import { usePermission } from '@/hooks/usePermission'
+import { PERMISSIONS } from '@/lib/permission-codes'
+import { createRequestKey } from '@/lib/requestKey'
+import { WT_STATUS_NAME } from '@/generated/status'
 import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
 import { formatPdaErrorMessage } from '@/utils/displayFormatters'
 import { parseBarcode } from '@/utils/barcode'
 
-// ── 列表：待处理的改单确认任务池 ──────────────────────────────────────────────
+const REJECT_QUICK_REASONS = ['已打包封箱不便拆箱', '已装车即将发走', '实物数量核对不符']
+
+// ── 列表：待审批改单申请 + 待拆箱/归还任务池 ───────────────────────────────────
 function AdjustmentListPage() {
   const navigate = useNavigate()
+  const qc = useQueryClient()
+  const { can } = usePermission()
+  const { flash, ok, err } = usePdaFeedback()
+  const canAdjust = can(PERMISSIONS.WAREHOUSE_TASK_ADJUST)
+
+  const reqQuery = usePdaPendingAdjustmentRequests()
   const { data, isLoading, isFetching, isError, refetch } = usePdaPendingAdjustments()
+  const requests = reqQuery.data ?? []
   const tasks = data ?? []
-  const checkingEmpty = isLoading || (isFetching && !tasks.length)
+  const loadingAll = (isLoading || reqQuery.isLoading) || ((isFetching || reqQuery.isFetching) && !tasks.length && !requests.length)
+  const hasError = isError && reqQuery.isError
+
+  const [approveTarget, setApproveTarget] = useState<SaleAdjustmentRequest | null>(null)
+  const [rejectTarget, setRejectTarget] = useState<SaleAdjustmentRequest | null>(null)
+  const [rejectRemark, setRejectRemark] = useState('')
+  const [submitting, setSubmitting] = useState(false)
+  const actionKeyRef = useRef(createRequestKey('pda-adr'))
+
+  async function refreshAll() {
+    await Promise.all([
+      refetch(),
+      reqQuery.refetch(),
+      qc.invalidateQueries({ queryKey: ['pda-todo-counts'] }),
+      qc.invalidateQueries({ queryKey: ['pda-my-tasks'] }),
+      qc.invalidateQueries({ queryKey: ['pda-check-tasks'] }),
+      qc.invalidateQueries({ queryKey: ['pda-pack-tasks'] }),
+    ])
+  }
+
+  async function handleConfirmApprove() {
+    if (!approveTarget || submitting) return
+    setSubmitting(true)
+    try {
+      const res = await approveAdjustmentRequestApi(approveTarget.id, null, actionKeyRef.current)
+      actionKeyRef.current = createRequestKey('pda-adr')
+      setApproveTarget(null)
+      await refreshAll()
+      if (res.pending && res.adjustmentId) {
+        ok('已同意改单，请继续完成拆箱/归还库位确认')
+        navigate(`/pda/adjustments/${res.adjustmentId}`)
+      } else {
+        ok(`已同意改单申请 ${res.requestNo}，变更已生效并恢复作业`)
+      }
+    } catch (e: unknown) {
+      err(formatPdaErrorMessage(e, '同意改单失败，请核对任务状态后重试'))
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  async function handleConfirmReject() {
+    if (!rejectTarget || submitting) return
+    const remark = rejectRemark.trim()
+    if (!remark) {
+      err('请填写拒绝原因')
+      return
+    }
+    setSubmitting(true)
+    try {
+      const res = await rejectAdjustmentRequestApi(rejectTarget.id, remark, actionKeyRef.current)
+      actionKeyRef.current = createRequestKey('pda-adr')
+      setRejectTarget(null)
+      setRejectRemark('')
+      await refreshAll()
+      ok(`已拒绝改单申请 ${res.requestNo}，原任务已恢复正常作业`)
+    } catch (e: unknown) {
+      err(formatPdaErrorMessage(e, '拒绝改单失败，请稍后重试'))
+    } finally {
+      setSubmitting(false)
+    }
+  }
 
   return (
     <div className="min-h-screen bg-background">
-      <PdaHeader title="改单确认" subtitle="拆箱 / 归还库位确认" onBack={() => navigate('/pda')}
-        right={<PdaRefreshButton onRefresh={() => refetch()} />} />
+      <PdaHeader title="改单确认" subtitle="改单审批 / 拆箱归还确认" onBack={() => navigate('/pda')}
+        right={<PdaRefreshButton onRefresh={() => void refreshAll()} />} />
+      <PdaFlash flash={flash} />
       <div className="max-w-md mx-auto px-4 py-5 space-y-4">
-        {!checkingEmpty && !isError && <p className="text-xs text-muted-foreground">{tasks.length} 个任务待处理</p>}
-        {checkingEmpty && <PdaLoading className="h-32" />}
-        {isError && <PdaQueryError onRetry={() => { void refetch() }} />}
-        {!checkingEmpty && !isError && tasks.length === 0 && (
-          <PdaEmptyCard icon={<PencilLine className="h-12 w-12 text-muted-foreground" />} title="暂无待确认改单" description="没有因订单修改而需要归还/拆箱的任务" />
+        {!loadingAll && !hasError && (
+          <p className="text-xs text-muted-foreground">
+            待审批申请 {requests.length} 笔 · 待拆箱/归还 {tasks.length} 笔
+          </p>
         )}
-        {!isError && tasks.map(t => (
-          <PdaCard key={t.adjustmentId} className="w-full" onClick={() => navigate(`/pda/adjustments/${t.adjustmentId}`)}>
-            <div className="flex items-start justify-between gap-3">
-              <div className="min-w-0">
-                <p className="font-mono font-semibold text-foreground whitespace-normal [overflow-wrap:anywhere]">{t.taskNo}</p>
-                <PdaOverviewText>{t.customerName ?? '未知客户'}</PdaOverviewText>
-                <p className="text-sm text-muted-foreground mt-0.5">{t.warehouseName}</p>
-              </div>
-              <SoftStatusLabel
-                tone="warning"
-                className="shrink-0 tabular-nums"
-                label={`待归还 ${t.containerReturnsRemaining}${t.packageVoidsRemaining > 0 ? ` · 待拆箱 ${t.packageVoidsRemaining}` : ''}`}
-              />
-            </div>
-          </PdaCard>
-        ))}
+        {loadingAll && <PdaLoading className="h-32" />}
+        {hasError && <PdaQueryError onRetry={() => void refreshAll()} />}
+        {!loadingAll && !hasError && requests.length === 0 && tasks.length === 0 && (
+          <PdaEmptyCard icon={<PencilLine className="h-12 w-12 text-muted-foreground" />} title="暂无待处理改单" description="没有待审批的改单申请，也没有需要拆箱或归还库位的任务" />
+        )}
+
+        {!hasError && requests.length > 0 && (
+          <div className="space-y-3">
+            <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">待审批改单申请（同意后生效）</p>
+            {requests.map(req => {
+              const statusText = req.taskStatus != null ? WT_STATUS_NAME[String(req.taskStatus) as keyof typeof WT_STATUS_NAME] ?? null : null
+              const diffItems = req.diffSnapshot?.items ?? []
+              return (
+                <PdaCard key={req.id} className="w-full space-y-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="font-mono font-semibold text-foreground whitespace-normal [overflow-wrap:anywhere]">
+                        {req.taskNo || `任务 #${req.warehouseTaskId}`}
+                      </p>
+                      <p className="text-xs text-muted-foreground font-mono mt-0.5">
+                        {req.saleOrderNo} · {req.requestNo}
+                      </p>
+                      <PdaOverviewText>{req.customerName ?? '未知客户'}</PdaOverviewText>
+                    </div>
+                    <SoftStatusLabel
+                      tone="info"
+                      className="shrink-0"
+                      label={statusText ? `待同意 · ${statusText}` : '待同意'}
+                    />
+                  </div>
+
+                  <div className="rounded-lg bg-muted/50 px-3 py-2 space-y-1.5 text-xs">
+                    <div className="text-muted-foreground">
+                      申请人：{req.requestedByName || '销售员'}{req.reason ? ` · 原因：${req.reason}` : ''}
+                    </div>
+                    {diffItems.map(item => (
+                      <div key={item.productId} className="flex items-center justify-between gap-2 text-foreground">
+                        <span className="min-w-0 font-medium break-words">{item.productName}</span>
+                        <span className="shrink-0 tabular-nums">
+                          {item.oldQty} → {item.newQty} {item.unit}{' '}
+                          <strong className={item.delta > 0 ? 'text-primary' : (item.delta < 0 ? 'text-warning-ink' : 'text-muted-foreground')}>
+                            ({item.delta > 0 ? `+${item.delta}` : item.delta})
+                          </strong>
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+
+                  {canAdjust && (
+                    <div className="flex gap-2 pt-0.5">
+                      <Button
+                        size="pda"
+                        variant="outline"
+                        className="flex-1 border-destructive/40 text-destructive-ink"
+                        disabled={submitting}
+                        onClick={() => {
+                          actionKeyRef.current = createRequestKey('pda-adr-reject')
+                          setRejectRemark('')
+                          setRejectTarget(req)
+                        }}
+                      >
+                        <X className="h-4 w-4 mr-1" />拒绝
+                      </Button>
+                      <Button
+                        size="pda"
+                        className="flex-1"
+                        disabled={submitting}
+                        onClick={() => {
+                          actionKeyRef.current = createRequestKey('pda-adr-approve')
+                          setApproveTarget(req)
+                        }}
+                      >
+                        <Check className="h-4 w-4 mr-1" />同意修改
+                      </Button>
+                    </div>
+                  )}
+                </PdaCard>
+              )
+            })}
+          </div>
+        )}
+
+        {!hasError && tasks.length > 0 && (
+          <div className="space-y-3">
+            {requests.length > 0 && (
+              <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">待拆箱 / 归还库位确认</p>
+            )}
+            {tasks.map(t => (
+              <PdaCard key={t.adjustmentId} className="w-full" onClick={() => navigate(`/pda/adjustments/${t.adjustmentId}`)}>
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="font-mono font-semibold text-foreground whitespace-normal [overflow-wrap:anywhere]">{t.taskNo}</p>
+                    <PdaOverviewText>{t.customerName ?? '未知客户'}</PdaOverviewText>
+                    <p className="text-sm text-muted-foreground mt-0.5">{t.warehouseName}</p>
+                  </div>
+                  <SoftStatusLabel
+                    tone="warning"
+                    className="shrink-0 tabular-nums"
+                    label={`待归还 ${t.containerReturnsRemaining}${t.packageVoidsRemaining > 0 ? ` · 待拆箱 ${t.packageVoidsRemaining}` : ''}`}
+                  />
+                </div>
+              </PdaCard>
+            ))}
+          </div>
+        )}
       </div>
+
+      {approveTarget && (
+        <PdaDialog
+          title="确认同意改单申请？"
+          description={`申请单 ${approveTarget.requestNo}（任务 ${approveTarget.taskNo || `#${approveTarget.warehouseTaskId}`}）。同意后新商品明细立即生效；若减少到已拣/已打包商品，将继续引导扫码拆箱与归还库位。`}
+          onDismiss={() => { if (!submitting) setApproveTarget(null) }}
+          footer={
+            <div className="flex gap-2">
+              <Button variant="outline" size="pda" className="flex-1" disabled={submitting} onClick={() => setApproveTarget(null)}>取消</Button>
+              <Button size="pda" className="flex-1" disabled={submitting} onClick={() => void handleConfirmApprove()}>
+                {submitting ? '处理中…' : '确认同意'}
+              </Button>
+            </div>
+          }
+        >
+          <div className="space-y-1.5 text-xs">
+            {(approveTarget.diffSnapshot?.items ?? []).map(item => (
+              <div key={item.productId} className="flex items-center justify-between gap-2 rounded bg-muted/60 px-2.5 py-1.5">
+                <span className="font-medium text-foreground">{item.productName}</span>
+                <span className="tabular-nums">
+                  {item.oldQty} → {item.newQty} {item.unit} ({item.delta > 0 ? `+${item.delta}` : item.delta})
+                </span>
+              </div>
+            ))}
+          </div>
+        </PdaDialog>
+      )}
+
+      {rejectTarget && (
+        <PdaDialog
+          title="拒绝改单申请"
+          description={`拒绝 ${rejectTarget.requestNo} 后，任务 ${rejectTarget.taskNo || `#${rejectTarget.warehouseTaskId}`} 将立即解除暂停并恢复原单作业。`}
+          onDismiss={() => { if (!submitting) setRejectTarget(null) }}
+          footer={
+            <div className="flex gap-2">
+              <Button variant="outline" size="pda" className="flex-1" disabled={submitting} onClick={() => setRejectTarget(null)}>取消</Button>
+              <Button size="pda" variant="destructive" className="flex-1" disabled={submitting} onClick={() => void handleConfirmReject()}>
+                {submitting ? '提交中…' : '确认拒绝'}
+              </Button>
+            </div>
+          }
+        >
+          <div className="space-y-3">
+            <div className="flex flex-wrap gap-2">
+              {REJECT_QUICK_REASONS.map(text => (
+                <button
+                  key={text}
+                  type="button"
+                  onClick={() => setRejectRemark(text)}
+                  className="min-h-9 rounded-full border border-border bg-muted/50 px-3 py-1.5 text-xs text-foreground active:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  {text}
+                </button>
+              ))}
+            </div>
+            <Textarea
+              aria-label="拒绝原因"
+              rows={3}
+              maxLength={255}
+              value={rejectRemark}
+              onChange={(e) => setRejectRemark(e.target.value)}
+              placeholder="请输入拒绝原因（必填）"
+              className="rounded-xl"
+            />
+          </div>
+        </PdaDialog>
+      )}
     </div>
   )
 }

@@ -3,6 +3,15 @@ const crypto = require('node:crypto')
 const { failure } = require('./carrier-adapters/direct-common')
 
 const isDirect = code => ['sf', 'deppon'].includes(code)
+const WB_STATUS = Object.freeze({ PENDING: 1, FETCHING: 2, FETCHED: 3, FAILED: 4, VOID: 5, UNKNOWN: 6 })
+const WB_STATUS_META = Object.freeze({
+  1: { label: '待取号', tone: 'active' },
+  2: { label: '取号中', tone: 'warning' },
+  3: { label: '已取号', tone: 'success' },
+  4: { label: '取号失败', tone: 'danger' },
+  5: { label: '已作废', tone: 'draft' },
+  6: { label: '下单待核实', tone: 'warning' },
+})
 function json(value, fallback = null) {
   if (typeof value !== 'string') return value ?? fallback
   try { return JSON.parse(value) } catch { return fallback }
@@ -133,4 +142,4 @@ function createDirectWorker({ pool, getAdapter, getCredential }) {
   }
   return { process, run }
 }
-module.exports = { isDirect, json, addressParts, splitPackages, createDirectWorker }
+module.exports = { isDirect, WB_STATUS, WB_STATUS_META, json, addressParts, splitPackages, createDirectWorker }

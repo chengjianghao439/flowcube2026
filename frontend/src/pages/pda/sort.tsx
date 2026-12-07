@@ -297,7 +297,7 @@ export default function PdaSortPage() {
             <p className="text-sm font-semibold text-foreground">
               {handoffTaskNo ? `交接任务 ${handoffTaskNo}` : '拣货交接任务'}
             </p>
-            <p className="text-sm text-muted-foreground">有取货码时请扫本单取货码。整件拣货可扫商品码。</p>
+            <p className="text-sm text-muted-foreground">整箱箱码、取货码（I 码）或商品条码均可直接扫描分拣。</p>
             <Button type="button" variant="outline" size="lg" className="min-h-11 px-4"
               disabled={scanning || step !== 'scan-product' || sortAction.submitBlocked}
               onClick={() => {
@@ -418,7 +418,7 @@ export default function PdaSortPage() {
           resolution={pendingScanKey && sortAction.phase === 'failed'
             ? { requestKey: pendingScanKey, outcome: 'rejected' } : scanResolution}
           placeholder={step === 'scan-product'
-            ? (handoffTaskId === null ? '扫描商品条码' : '扫描本单取货码或商品条码')
+            ? (handoffTaskId === null ? '扫描整箱码、取货码或商品条码' : '扫描本单整箱码、取货码或商品条码')
             : '扫描分拣格条码'}
           disabled={scanning || sortAction.submitBlocked || isError}
           busy={scanning}

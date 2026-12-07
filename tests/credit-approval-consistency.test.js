@@ -11,11 +11,11 @@ function shipping(approved = null) {
   const sandbox = { module: { exports: {} }, require: name => {
     if (name === '../../utils/AppError') return AppError
     if (name === '../../utils/creditExposure') return { getCustomerCreditUsed: async () => 0, hasCreditOverridePermission: async () => true }
-    if (name === '../sale/sale.contracts') return contracts
+    if (name === './sale.contracts') return contracts
     if (name === '../credit-overrides/credit-overrides.service') return { hasApprovedOverride: async () => approved }
     return {}
   } }
-  vm.runInNewContext(fs.readFileSync(path.join(root, 'backend/src/modules/warehouse-tasks/warehouse-tasks.ship.js'), 'utf8'), sandbox)
+  vm.runInNewContext(fs.readFileSync(path.join(root, 'backend/src/modules/sale/sale.credit.js'), 'utf8'), sandbox)
   return sandbox.module.exports.assertCreditWithinLimit
 }
 const db = { query: async sql => {

@@ -6,12 +6,12 @@ const AppError = require('../../utils/AppError')
 const { moveStock, MOVE_TYPE } = require('../../engine/inventoryEngine')
 const { unlockContainersByTask } = require('../../engine/containerEngine')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
-const { getCustomerCreditUsed } = require('../../utils/creditExposure')
 const { isValidTransition, assertWarehouseTaskAction } = require('../../constants/warehouseTaskStatus')
 const { WT_EVENT, record: recordEvent } = require('./warehouse-task-events.service')
 const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
-const creditOverrideSvc = require('../credit-overrides/credit-overrides.service')
-const { getNetOrderAmount, getOutstandingOrderAmount } = require('../sale/sale.contracts')
+const { assertCreditWithinLimit } = require('../sale/sale.credit')
+const { assertTaskDirectWaybillClosure } = require('../logistics/logistics.direct-closure')
+const { resolveShipStrategy, assertShipSourceIdentity } = require('./strategies/ship-strategies')
 const {
   logSideEffectFailure,
   assertTaskPickScanClosure,
@@ -25,54 +25,10 @@ const { findById } = require('./warehouse-tasks.query')
 const { peekPurchaseReturn, lockPurchaseReturn } = require('../returns/returns.purchase-lock')
 
 /**
- * 出库信用复查（审计 4.8）。客户行 FOR UPDATE 锁住，防止同客户并发出库都读到旧已用值。
- * 其它订单已用额度 + 本单折后未收敞口 > 限额时拦截（只有有效已批准申请可例外）。
- * 抽成独立函数便于单测。
- */
-async function assertCreditWithinLimit(conn, customerId, thisOrderAmount, operator, excludeSaleOrderId = null, { hideCreditAmounts = false } = {}) {
-  const [[cust]] = await conn.query(
-    'SELECT id, credit_limit FROM sale_customers WHERE id = ? FOR UPDATE',
-    [customerId],
-  )
-  if (!cust || cust.credit_limit == null) return // 无信用额度限制则放行
-  const used = await getCustomerCreditUsed(conn, customerId, { excludeSaleOrderId })
-  let paidAmount = 0
-  if (excludeSaleOrderId != null) {
-    const [[receivable]] = await conn.query(
-      'SELECT paid_amount FROM payment_records WHERE type = 2 AND order_id = ? LIMIT 1',
-      [Number(excludeSaleOrderId)],
-    )
-    paidAmount = Number(receivable?.paid_amount) || 0
-  }
-  const thisOrder = getOutstandingOrderAmount(thisOrderAmount, 0, paidAmount)
-  const limit = Number(cust.credit_limit)
-  if (used + thisOrder > limit) {
-    const overBy = Math.round((used + thisOrder - limit) * 100) / 100
-    const [[order]] = excludeSaleOrderId == null ? [[]] : await conn.query('SELECT * FROM sale_orders WHERE id=? FOR SHARE', [Number(excludeSaleOrderId)])
-    const allowOverride = order && await creditOverrideSvc.hasApprovedOverride(excludeSaleOrderId, { conn, order, customerId, creditLimit: limit, thisAmount: getNetOrderAmount(order.total_amount, order.discount_amount), overAmount: overBy, explainInvalid: true })
-    if (!allowOverride) {
-      if (hideCreditAmounts) {
-        throw new AppError(
-          '客户信用额度不足，无法出库。请联系销售或财务先收款或申请超额审批后重试',
-          409,
-          'CREDIT_LIMIT_EXCEEDED',
-        )
-      }
-      throw new AppError(
-        `客户信用额度不足，无法出库（已用 ${used} + 本单 ${thisOrder} > 限额 ${limit}，超出 ${overBy}）。请先收款或申请超额审批后重试`,
-        409,
-        'CREDIT_LIMIT_EXCEEDED',
-        { creditLimit: limit, used, thisOrder, overBy },
-      )
-    }
-  }
-}
-
-/**
  * 调用方持有事务。仓库扣库存和更新任务，销售与退货命令回写各自单据。
  * 仓库出库回执最后写入，仍由公开 ship 入口提交。
  */
-async function shipWithinTransaction(conn, id, operator, saleData, { requestKey, scopeWarehouseIds = null, pdaWarehouseId = null, hideCreditAmounts = false, taskIdentity, purchaseReturnIdentity } = {}) {
+async function shipWithinTransaction(conn, id, operator, saleData, { requestKey, scopeWarehouseIds = null, pdaWarehouseId = null, taskIdentity, purchaseReturnIdentity } = {}) {
   const saleOrderId = saleData?.saleOrderId ?? null
   let { warehouseId, items, totalAmount } = saleData || {}
   // The wrapper's early identity check is repeated for direct internal callers;
@@ -93,10 +49,6 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
       columns: 'id, status, order_no, customer_id, total_amount, discount_amount, cash_policy, commercial_model, commercial_revision, warehouse_id, disposal_handling_link_id',
       entityName: '销售单',
     })
-    // Establish the customer serialization gate before any RR consistent read.
-    // Otherwise a waiting shipment could retain exposure from before another
-    // order committed its reservation. No stock or other order row is locked here.
-    if (saleRow.customer_id != null) await conn.query('SELECT id, credit_limit FROM sale_customers WHERE id=? FOR UPDATE',[saleRow.customer_id])
   }
 
   const taskRow = await lockStatusRow(conn, {
@@ -105,26 +57,12 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
     // sale_order_id 必须取出来：下面的返货出库守卫靠它判断"任务是否被挂上了销售单"。
     // 少了这一列时值是 undefined，而 `undefined != null` 为 false，守卫会**静默失效**——
     // 一旦有人手改了数据，返货就会掉进销售出库分支重算应收（客户被多收一次钱）。
-    columns: 'id, task_no, task_type, status, return_id, sale_order_id, cancel_requested_at, adjustment_requested_at, warehouse_id',
+    columns: 'id, task_no, task_type, status, return_id, sale_order_id, cancel_requested_at, adjustment_requested_at, shortage_reported_at, warehouse_id',
     entityName: '仓库任务',
   })
   // 出库是最重的库存动作：限仓用户只能出本仓任务；PDA 设备绑定仓库必须与任务仓库一致
   assertTaskScope(taskRow, { scopeWarehouseIds, pdaWarehouseId })
-  if (taskIdentity && (taskRow.task_type !== taskIdentity.task_type
-    || Number(taskRow.return_id || 0) !== Number(taskIdentity.return_id || 0)
-    || Number(taskRow.sale_order_id || 0) !== Number(taskIdentity.sale_order_id || 0)
-    || Number(taskRow.warehouse_id) !== Number(taskIdentity.warehouse_id))) {
-    throw new AppError('出库任务来源已变化，请刷新后核对', 409, 'PURCHASE_RETURN_SOURCE_CHANGED')
-  }
-  if (taskRow.task_type === 'purchase_return' && (!lockedPurchaseReturn
-    || Number(taskRow.return_id) !== Number(lockedPurchaseReturn.row.id)
-    || Number(taskRow.warehouse_id) !== Number(lockedPurchaseReturn.row.warehouse_id)
-    || taskRow.sale_order_id != null)) {
-    throw new AppError('采购退货出库来源不一致，请核对', 409, 'PURCHASE_RETURN_SOURCE_CHANGED')
-  }
-  if (taskRow.task_type === 'sale_out' && (!saleRow || Number(taskRow.sale_order_id) !== Number(saleRow.id))) {
-    throw new AppError('销售出库任务归属已变化，请刷新后核对', 409, 'SALE_SHIP_SOURCE_CHANGED')
-  }
+  assertShipSourceIdentity({ taskRow, taskIdentity, saleRow, lockedPurchaseReturn })
   const handlingLink = saleRow ? await handlingGuards.readLink(conn, saleRow, 'sale_order', scopeWarehouseIds) : null
   if (handlingLink) handlingGuards.assertWarehouse(handlingLink, taskRow.warehouse_id)
   if (taskRow.cancel_requested_at) {
@@ -132,6 +70,9 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
   }
   if (taskRow.adjustment_requested_at) {
     throw new AppError('该任务有改单正在等待仓库确认，请先处理完成', 409)
+  }
+  if (taskRow.shortage_reported_at) {
+    throw new AppError('该任务有待处理的现场报缺/破损异常，请先处置完成后再出库', 409, 'WAREHOUSE_TASK_SHORTAGE_PENDING')
   }
   const requestState = await beginResourceOperationRequest(conn, {
     requestKey,
@@ -146,6 +87,7 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
 
   const rule = assertWarehouseTaskAction('ship', taskRow.status)
   if (!isValidTransition(taskRow.status, rule.toStatus)) throw new AppError(`非法状态迁移：${taskRow.status} → ${rule.toStatus}`, 400)
+  const strategy = resolveShipStrategy(taskRow, saleRow)
   if (handlingLink) {
     const current = await handlingGuards.saleShipContext(conn, saleRow, taskRow, handlingLink)
     warehouseId = current.warehouseId
@@ -153,47 +95,30 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
     totalAmount = current.totalAmount
   }
   let commercialShipment = null
-  if (saleRow?.commercial_model === 'kit-v1') {
+  if (strategy.isCommercialKit) {
     if (Number(taskRow.sale_order_id)!==Number(saleRow.id)) throw new AppError('商业出库任务归属不符',409,'SALE_COMMERCIAL_SOURCE_INVALID')
     commercialShipment = await require('../sale/sale.commercial-money').prepareShipment(conn,taskRow,saleRow)
     items = commercialShipment.items
     warehouseId = Number(taskRow.warehouse_id)
   }
 
-  const isPurchaseReturn = taskRow.task_type === 'purchase_return'
-  if (isPurchaseReturn) {
+  if (strategy.isPurchaseReturn) {
     const context = await getLockedPurchaseReturnShipContext(conn, taskRow, lockedPurchaseReturn)
     warehouseId = context.warehouseId
     items = context.items
     totalAmount = context.totalAmount
   }
-  // 销售退货返货出库（任务 1 第二期）：把已入库的那批退货货品退回客户。
-  // 与销售出库的本质差异是**会计上什么都不做**——这批货所属的退货单此刻还是状态 2，
-  // 应收从未冲减、退货凭证从未生成（凭证引擎取数条件是 sr.status = 3），所以返货不能去
-  // 重算应收、更不能写 payment_records。能取消的退货单只到状态 2，这是硬事实。
-  const isSaleReturnReverse = taskRow.task_type === 'sale_return_out'
-  if (isSaleReturnReverse && taskRow.sale_order_id != null) {
-    // 带了销售单就会走进应收重算：那是把「从未冲减过的应收」凭空重算出来，客户被多收一次钱。
-    // 建单侧恒为 NULL，这里出现非空说明有人手改了数据或程序错了，直接暴露而不是静默按销售出库处理。
-    throw new AppError(
-      '返货出库任务不应关联销售单（销售退货返货不涉及销售单与应收账款），请联系管理员核查',
-      500,
-      'SALE_RETURN_REVERSE_SALE_ORDER_FORBIDDEN',
-    )
-  }
-  // 两类「退货出库」的共同口径：都不经过分拣/复核/打包/打印，也不携带销售预占
-  const isReturnOut = isPurchaseReturn || isSaleReturnReverse
 
   {
     const [shipmentRows] = await conn.query('SELECT id,product_id,product_name,picked_qty,sale_return_item_id,allow_decimal_qty_snapshot FROM warehouse_task_items WHERE task_id=? ORDER BY id FOR UPDATE', [id])
-    if (!isPurchaseReturn && !commercialShipment && !handlingLink) {
+    if (!strategy.isPurchaseReturn && !commercialShipment && !handlingLink) {
       items = await getLockedSaleShipItems(conn, taskRow, shipmentRows)
       warehouseId = Number(taskRow.warehouse_id)
       totalAmount = saleRow ? Number(saleRow.total_amount) : items.reduce((sum, item) => sum + item.quantity * item.unitPrice, 0)
     }
     // 采购退货出库后续需重校 product_items.avg_cost，须在任何 product_items FOR SHARE（含 assertQtyPrecision）
     // 及 inventory_stock 锁之前按 product_id 升序取商品 X 锁，彻底避免并发采退出库 S→X 锁升级死锁。
-    if (isPurchaseReturn) {
+    if (strategy.needsProductXLockBeforePrecision) {
       const uniquePids = [...new Set([
         ...items.map(it => Number(it.productId)),
         ...shipmentRows.map(it => Number(it.product_id)),
@@ -206,14 +131,14 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
       productName: item.product_name, qty: item.picked_qty, label: '实际出库数量' })))
   }
   await assertTaskPickScanClosure(conn, id)
-  // 返货要求「整批退回客户」：预锁容器里有多少就必须扫多少（见 assertSaleReturnReverseClosure）
-  if (isSaleReturnReverse) {
+  if (strategy.requiresSaleReturnReverseClosure) {
     await assertSaleReturnReverseClosure(conn, id)
   }
-  if (!isReturnOut) {
+  if (strategy.requiresCheckPackPrintWaybillClosure) {
     await assertTaskCheckScanClosure(conn, id)
     await assertTaskPackagingClosure(conn, id)
     await assertTaskPackagePrintClosure(conn, id)
+    await assertTaskDirectWaybillClosure(conn, id)
   }
 
   // SO 状态校验：放在任务级前置校验之后，保持「拣货退回中/改单中」优先报错的既有契约；
@@ -228,23 +153,11 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
   }
 
   // Ordinary net basis/source lock must precede every stock/container lock.
-  const ordinaryReturnContext = saleRow && saleRow.commercial_model !== 'kit-v1'
+  const ordinaryReturnContext = saleRow && !strategy.isCommercialKit
     ? await require('../sale/sale.ordinary-return-money').prepareShipment(conn, saleRow) : null
 
-  // 出库环节信用复查（审计 4.8）：占库时校验过一次，但占库到出库之间
-  // 客户可能又开了新单、或未清应收变多，额度可能已经超限——出库确认是货物
-  // 真正离开仓库的时点，此时复查比占库时更贴近「钱能不能收回来」。
-  // 口径与占库一致；排除本单后再加回本单折后未收敞口，避免分批出库重复计算。
-  if (saleRow && saleRow.customer_id != null) {
-    await assertCreditWithinLimit(
-      conn,
-      saleRow.customer_id,
-      getNetOrderAmount(saleRow.total_amount, saleRow.discount_amount),
-      operator,
-      saleRow.id,
-      { hideCreditAmounts },
-    )
-  }
+  // 授信硬拦截已前移至「销售单发送库房（sale.service.ship）」之前执行；
+  // 订单进入库房并完成拣货、打包、贴单后，PDA 出库确认不再因授信卡死月台。
 
   // 与占库侧（sale.service.reserveStock）保持同一加锁顺序：moveStock 会对
   // inventory_stock 行加 FOR UPDATE，多个任务并发出库时若商品顺序不一致会互相等待成死锁。
@@ -260,17 +173,15 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
       refType: 'warehouse_task',
       refId: taskRow.id,
       refNo: taskRow.task_no,
-      // 销售退货返货出库不携带预占；采购退货出库核销确认时建立的 purchase_return 预占；
-      // 普通销售出库核销 sale_order 预占。
-      reservationRefType: isPurchaseReturn ? 'purchase_return' : (isSaleReturnReverse ? null : 'sale_order'),
-      reservationRefId: isPurchaseReturn ? Number(taskRow.return_id) : (isSaleReturnReverse ? null : saleOrderId),
+      reservationRefType: strategy.reservationRefType,
+      reservationRefId: strategy.reservationRefId,
       operatorId: operator.userId,
       operatorName: operator.realName,
       lockedByTaskId: id,
     })
   }
 
-  if (!isReturnOut && saleOrderId && !commercialShipment) {
+  if (!strategy.isReturnOut && saleOrderId && !commercialShipment) {
     const { recordShippedWarehouseTask } = require('../sale/sale.shipment-command')
     await recordShippedWarehouseTask(conn, saleOrderId, {
       taskId: Number(id),
@@ -280,7 +191,7 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
   }
 
   // 采购退货出库完成：同步退货单状态 + 冲减应付账款
-  if (isPurchaseReturn && taskRow.return_id) {
+  if (strategy.isPurchaseReturn && taskRow.return_id) {
     const { syncPurchaseReturnShipped } = require('../returns/returns.shipment-command')
     await syncPurchaseReturnShipped(conn, Number(taskRow.return_id), {
       taskId: Number(id),
@@ -290,9 +201,8 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
     })
   }
 
-  // 销售退货返货出库完成：把退货任务收口、必要时把退货单转为已取消。
-  // 注意这里**不动任何账款**——见函数头注释与设计文档 §一。
-  if (isSaleReturnReverse && taskRow.return_id) {
+  // 销售退货返货出库完成：把退货任务收口、必要时把退货单转为已取消（零应收改动）。
+  if (strategy.isSaleReturnReverse && taskRow.return_id) {
     const { syncSaleReturnReversedWithinTransaction } = require('../returns/returns.shipment-command')
     await syncSaleReturnReversedWithinTransaction(conn, Number(taskRow.return_id), {
       taskId: Number(id),
@@ -314,7 +224,7 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
 
   await unlockContainersByTask(conn, id)
 
-  if (!isReturnOut) {
+  if (strategy.shouldUpdateSaleCostSnapshot) {
     await require('../sale/sale.shipment-command').snapshotShippedCosts(conn, saleOrderId, warehouseId, items, { taskId: Number(id) })
   }
 
@@ -331,7 +241,13 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
       toStatus: rule.toStatus,
       operatorId: operator.userId,
       operatorName: operator.realName,
-      detail: { saleOrderId, totalAmount, itemCount: items.length, isPurchaseReturn, isSaleReturnReverse },
+      detail: {
+        saleOrderId,
+        totalAmount,
+        itemCount: items.length,
+        isPurchaseReturn: strategy.isPurchaseReturn,
+        isSaleReturnReverse: strategy.isSaleReturnReverse,
+      },
     })
   } catch (eventErr) {
     logSideEffectFailure('仓库任务事件写入失败：出库完成事件', eventErr, {

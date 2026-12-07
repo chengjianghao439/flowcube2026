@@ -91,6 +91,16 @@ const commercialMarker={commercialModel:z.literal('kit-v1'),expectedRevision:z.n
 // Inspect the raw marker before an ordinary object schema can strip it.
 function modelSchema(ordinary,commercial){return z.any().transform((raw,ctx)=>{if(raw?.commercialModel===undefined&&(raw?.commercialGroups!==undefined||raw?.groups!==undefined)){ctx.addIssue({code:z.ZodIssueCode.custom,message:'当前客户端暂不能处理套单，请先保留输入并更新客户端'});return z.NEVER}const schema=raw?.commercialModel===undefined?ordinary:commercial;const parsed=schema.safeParse(raw);if(!parsed.success){for(const e of parsed.error.issues)ctx.addIssue(e);return z.NEVER}return parsed.data})}
 const createSaleSchema=modelSchema(ordinaryCreateSaleSchema.extend({disposalSource:require('../disposal/disposal.handling.contracts').disposalSourceSchema.optional()}),commercialCreateSaleSchema)
+const adjustSaleSchema=modelSchema(ordinaryCreateSaleSchema.extend({targetTaskId:z.number().int().positive('目标仓库任务无效').optional()}),commercialCreateSaleSchema)
+const updateDeliveryInfoSchema = z.object({
+  carrierId: z.number().int().positive().optional().nullable(),
+  shippingProduct: z.string().max(32).optional().nullable(),
+  freightType: z.number().int().min(1).max(3).optional().nullable(),
+  receiverName: z.string().max(30, '收货人最多 30 个字符').optional(),
+  receiverPhone: salePhoneRule,
+  receiverAddress: z.string().max(200, '收货地址最多 200 个字符').optional(),
+  changeReason: z.string().max(500).optional().nullable(),
+})
 const reserveSaleSchema=modelSchema(ordinaryReserveSaleSchema,ordinaryReserveSaleSchema.extend(commercialMarker).strict())
 const releaseSaleSchema=modelSchema(ordinaryReleaseSaleSchema,ordinaryReleaseSaleSchema.extend(commercialMarker).strict())
 const shipSaleSchema=modelSchema(ordinaryShipSaleSchema,z.object({...commercialMarker,groups:z.array(z.object({groupId:z.number().int().positive(),qty:positiveQty}).strict()).min(1).max(200)}).strict())
@@ -192,6 +202,8 @@ module.exports = {
   commercialPreviewSchema,
   saleItemSchema,
   createSaleSchema,
+  adjustSaleSchema,
+  updateDeliveryInfoSchema,
   reserveSaleSchema,
   releaseSaleSchema,
   shipSaleSchema,

@@ -281,6 +281,8 @@ const fmt = r => ({
   sortingBinCode: r.sorting_bin_code || null,
   cancelRequestedAt: r.cancel_requested_at || null,
   adjustmentPending: Boolean(r.adjustment_requested_at),
+  shortageReportedAt: r.shortage_reported_at || null,
+  shortagePending: Boolean(r.shortage_reported_at),
   shippedAt: r.shipped_at,
   createdAt: r.created_at,
   updatedAt: r.updated_at,

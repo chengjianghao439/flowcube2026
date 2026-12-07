@@ -2,7 +2,7 @@ import { useVisibleQuery } from './useVisibleQuery'
 import { useWarehouseHandoffQuery } from './useWarehouseHandoffQuery'
 import { useId, useRef, useState } from 'react'
 import { useQuery, useMutation } from '@tanstack/react-query'
-import { getSaleListApi, getSaleDetailApi, getSaleReservePreviewApi, createSaleApi, cancelSaleApi, deleteSaleApi } from '@/api/sale'
+import { getSaleListApi, getSaleDetailApi, getSaleReservePreviewApi, createSaleApi, cancelSaleApi, deleteSaleApi, updateSaleDeliveryInfoApi, type UpdateSaleDeliveryInfoParams } from '@/api/sale'
 import { useInvalidate } from '@/hooks/useInvalidate'
 import { toast } from '@/lib/toast'
 import { ApiClientError } from '@/api/client'
@@ -63,7 +63,13 @@ export const useReserveSale = (saleId?:number | null) => useOrdinaryMutation<Res
   toast.error(e instanceof Error?e.message:'占库结果待确认，请查询原操作')
 })
 export const useReleaseSale = (saleId?:number | null) => useOrdinaryMutation<ReleaseVariables>(saleId,'release',v=>v.items?.length?{items:v.items}:{})
-export const useShipSale = (saleId?:number | null) => useOrdinaryMutation<ShipVariables>(saleId,'ship',v=>v.items?.length?{items:v.items}:{})
+export const useShipSale = (saleId?:number | null) => useOrdinaryMutation<ShipVariables>(saleId,'ship',v=>v.items?.length?{items:v.items}:{},e=>{
+  if(e instanceof ApiClientError && e.code==='CREDIT_LIMIT_EXCEEDED'){
+    toast.error(e.message || '客户授信额度不足，无法发送库房。请先收款或在超额放行申请中提交审批，批准后再发送库房')
+    return
+  }
+  toast.error(e instanceof Error?e.message:'发起出库结果待确认，请查询原操作')
+})
 
 export const useCancelSale = (scope?: string) => {
   const invalidate = useInvalidate()
@@ -95,6 +101,28 @@ export const useCancelSale = (scope?: string) => {
     confirmed();return true
   }
   return {...mutation,recovery:{...write,queryOriginal:()=>recover(false),retry:()=>recover(true)}}
+}
+
+export const useUpdateSaleDeliveryInfo = (saleId?: number | null) => {
+  const invalidate = useInvalidate()
+  const keyRef = useRef(createRequestKey('sale-delivery'))
+  return useMutation({
+    mutationFn: (data: UpdateSaleDeliveryInfoParams) => {
+      if (!saleId) throw new Error('销售单无效')
+      return updateSaleDeliveryInfoApi(saleId, data, keyRef.current)
+    },
+    onSuccess: (res) => {
+      invalidate('sale_update')
+      const extra = res?.syncedWaybillCount
+        ? `（已同步 ${res.syncedWaybillCount} 条未提交运单）`
+        : (res?.voidedWaybillCount ? `（已自动作废 ${res.voidedWaybillCount} 条未提交直连运单）` : '')
+      toast.success(`收货与物流信息已更新${extra}`)
+      keyRef.current = createRequestKey('sale-delivery')
+    },
+    onError: (e: unknown) => {
+      toast.error(e instanceof Error ? e.message : '更新收货与物流信息失败')
+    },
+  })
 }
 
 export const useDeleteSale = () => {

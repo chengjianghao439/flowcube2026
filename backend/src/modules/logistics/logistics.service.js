@@ -3,18 +3,9 @@ const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { scopeFilter, assertInScope } = require('../../utils/warehouseScope')
-const { isDirect, json } = require('./logistics.direct')
+const { isDirect, WB_STATUS, WB_STATUS_META, json } = require('./logistics.direct')
 
-// ─── 内联状态机（不进 documentStatusRules.js，像 return_tasks）────────────────
-const WB_STATUS = { PENDING: 1, FETCHING: 2, FETCHED: 3, FAILED: 4, VOID: 5, UNKNOWN: 6 }
-const WB_STATUS_META = {
-  1: { label: '待取号', tone: 'active' },
-  2: { label: '取号中', tone: 'warning' },
-  3: { label: '已取号', tone: 'success' },
-  4: { label: '取号失败', tone: 'danger' },
-  5: { label: '已作废', tone: 'draft' },
-  6: { label: '下单待核实', tone: 'warning' },
-}
+// ─── 内联状态机（常量定义已集中到 logistics.direct.js，便于离线与闭包复用）────
 const FREIGHT_TYPE_LABEL = { 1: '寄付', 2: '到付', 3: '第三方付' }
 
 /**
@@ -317,6 +308,7 @@ async function voidWaybill(id, { reason = null, confirmExternalCancel = false, o
 
 module.exports = {
   WB_STATUS,
+  WB_STATUS_META,
   trackStatusLabel,
   fmt,
   listWaybills,

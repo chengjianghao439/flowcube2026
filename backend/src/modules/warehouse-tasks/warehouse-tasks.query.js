@@ -5,6 +5,7 @@ const { getInboundClosureThresholds } = require('../../utils/inboundThresholds')
 const { normalizePagination } = require('../../utils/pagination')
 const { WT_STATUS, WT_STATUS_NAME, WT_STATUS_PICK_POOL } = require('../../constants/warehouseTaskStatus')
 const { buildPackagePrintSummary } = require('../../utils/printSummary')
+const { queryTaskDirectWaybillSummary } = require('../logistics/logistics.direct-closure')
 const { fmt, optionalTaskDetailQuery } = require('./warehouse-tasks.helpers')
 
 async function findAll({ page=1, pageSize=20, keyword='', status=null, warehouseId=null, scopeWarehouseIds=null }) {
@@ -102,6 +103,7 @@ async function findById(id, scopeWarehouseIds = null) {
   task.printSummary = buildPackagePrintSummary(printRows, packageRows.length, {
     timeoutMinutes: inboundThresholds.printTimeoutMinutes,
   })
+  task.directWaybillSummary = await queryTaskDirectWaybillSummary(pool, id)
   return task
 }
 
