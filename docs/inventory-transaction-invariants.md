@@ -1,5 +1,11 @@
 # 库存 / 事务 / 幂等不变量
 
+### 2026-12-07 批次 3：单任务改单与报缺短发的锁序及批量写约定
+
+- `sale.adjust-command.js` `adjustSingleTaskWithinTransaction` 保持 `sale_orders X → warehouse_tasks X → warehouse_task_items X → sale_order_items X → sale_customers X（增额时）→ stock_dimension（升序）` 锁序，销售明细回写使用单条批量 `CASE id` UPDATE，不引入循环内单行写。
+- `warehouse-tasks.shortage.js` `resolveShortage(action='short_ship')` 保持 `sale_orders X → warehouse_tasks X → warehouse_task_shortages X → warehouse_task_items X → sale_order_items X → stock_dimension X` 锁序，经 `partialReleaseByProduct` 精准释放缺口预占并同步 `reserved_qty`。
+- `sale.delivery-info.js` `updateDeliveryInfo` 保持 `sale_orders X → logistics_waybills X` 锁序，写单据变更审计与幂等回执。
+
 ### 2026-12-07 批次 2：大箱散拣拆零取货锁序与守恒
 
 - `containerEngine.extractContainerToTask` 统一承接塑料盒（`container_type=2`）全量/部分取货与普通大箱（`container_type=1`）部分取货（`qty < remaining_qty`），锁序严格为 **任务 X → `lockStockDimension(productId, warehouseId)` → 来源容器 X**（已纳入 `tests/inventory-lock-order-contract.test.js` 机械守卫）。`scan-logs.service.js` 在无锁 peek 阶段对大箱散拣预取维度锁，锁容器后若余量变化导致需拆取但未持维度锁，显式返回 `409 CONTAINER_EXTRACT_LOCK_RETRY`，严禁在持容器锁后逆序加维度锁。

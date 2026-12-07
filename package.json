@@ -101,7 +101,7 @@
     "test:agents-md-guard": "node --test tests/agents-md-injection-guard.test.js tests/agents-md-guard-regression.test.js tests/project-onboarding.test.js",
     "test:frontend-session-contract": "node tests/frontend-session-contract.test.js",
     "test:frontend-polling-contract": "node tests/frontend-polling-contract.test.js",
-    "test:sale-order-contract": "node tests/sale-order-contract.test.js && node --test tests/sale-reservation-continuation.test.js",
+    "test:sale-order-contract": "node tests/sale-order-contract.test.js && node --test tests/sale-reservation-continuation.test.js tests/batch3-delivery-adjust-shortage.test.js",
     "test:search-all-dates": "node tests/search-all-dates.test.js",
     "test:approval-list-batches": "node tests/approval-list-batches.test.js && node --test tests/credit-approval-consistency.test.js tests/credit-approval-validity.test.js",
     "test:product-finder": "node tests/product-finder.test.js",

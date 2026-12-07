@@ -46,6 +46,15 @@ router.post('/adjustments/package-voids/:voidId/confirm', requirePermission(PERM
 // POST /api/warehouse-tasks/adjustments/container-returns/:returnId/confirm — PDA 扫码确认归还库位
 router.post('/adjustments/container-returns/:returnId/confirm', requirePermission(PERMISSIONS.WAREHOUSE_TASK_ADJUST), pdaOnly, pdaSessionRequired(), validateBody(z.object({ targetLocationId: z.number().int().positive().optional().nullable() })), ctrl.confirmAdjustmentContainerReturn)
 
+// GET /api/warehouse-tasks/shortages/pending — 待处理的拣货现场报缺列表（必须在 /:id 之前注册）
+router.get('/shortages/pending', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ctrl.pendingShortages)
+
+// POST /api/warehouse-tasks/shortages/:shortageId/resolve — 销售/主管处置现场报缺（恢复继续拣 / 同意按实拣短发）
+router.post('/shortages/:shortageId/resolve', requirePermission(PERMISSIONS.SALE_ORDER_UPDATE), validateBody(z.object({
+  action: z.enum(['resume', 'short_ship']),
+  remark: z.string().max(200).optional().nullable(),
+})), ctrl.resolveShortage)
+
 // GET /api/warehouse-tasks/:id/pick-suggestions
 router.get('/:id/pick-suggestions', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_PICK), ctrl.pickSuggestions)
 
@@ -54,6 +63,17 @@ router.get('/:id/pick-route', pdaSessionOptional(), requirePermission(PERMISSION
 
 // GET /api/warehouse-tasks/:id/cancel-return-detail — 取消逆向归还详情
 router.get('/:id/cancel-return-detail', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_CANCEL_RETURN_VIEW), ctrl.cancelReturnDetail)
+
+// GET /api/warehouse-tasks/:id/shortages — 查询单任务报缺记录
+router.get('/:id/shortages', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ctrl.taskShortages)
+
+// POST /api/warehouse-tasks/:id/shortage-report — PDA 拣货现场上报实物短缺/破损
+router.post('/:id/shortage-report', requirePermission(PERMISSIONS.WAREHOUSE_TASK_PICK), pdaOnly, pdaSessionRequired(), validateBody(z.object({
+  itemId: z.number().int().positive('请选择受影响商品明细'),
+  shortageQty: z.number().positive('报缺数量必须大于 0'),
+  reasonType: z.enum(['missing', 'damaged', 'not_found']).default('missing'),
+  remark: z.string().max(200).optional().nullable(),
+})), ctrl.reportShortage)
 
 // GET /api/warehouse-tasks/:id — 详情
 router.get('/:id', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ctrl.detail)

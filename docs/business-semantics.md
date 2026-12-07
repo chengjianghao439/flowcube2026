@@ -1,5 +1,11 @@
 # 核心业务语义
 
+## 2026-12-07 批次 3：未出库收货物流变更、单任务改单与 PDA 拣货报缺（`codex/fulfillment-batch1-credit-waybill`）
+
+- **未出库独立修改收货与物流信息（`PUT /api/sale/:id/delivery-info`）**：`sale.delivery-info.js` 允许状态 `1/2/3/6` 销售单在不改动客户、仓库、商品明细、单价与库存预占的前提下独立更新收货人/电话/地址、承运商、运费方式与快递产品；锁关联非作废 `logistics_waybills` 同步核对——已提交直连平台或取号中的运单返回 `409 DELIVERY_INFO_WAYBILL_SUBMITTED` 要求先在物流页作废，未提交运单同事务刷新快照（切为非直连时自动作废原未提交直连运单）。ERP 销售详情页新增「改收货/物流」弹窗，原明细改单继续保持 `headerReadOnly`。
+- **多仓/分批订单单任务级执行期改单**：`PUT /api/sale/:id/adjust` 支持普通销售单传 `targetTaskId`，在不影响其他仓库或已出库任务的前提下，对指定活跃仓库任务做同仓增/减量调整（严禁削减已出库量 `SALE_ADJUSTMENT_BELOW_SHIPPED`），沿用三层吸收（未拣→拆箱→归还库位）与增额授信校验，仅挂起目标任务。
+- **PDA 拣货现场报缺/破损异常上报与处置闭环**：迁移 `321_warehouse_task_shortage_reports.sql` 新增 `warehouse_task_shortages` 表与 `warehouse_tasks.shortage_reported_at`；PDA 拣货页（`pda/task.tsx`）可上报实物短缺/破损/库位无货并挂起任务（阻断 `ready` / `ship` 推进，返回 `409 WAREHOUSE_TASK_SHORTAGE_PENDING`）及推送站内通知；销售/主管在 ERP 销售详情处置条一键「已补货恢复拣货（`resume`）」或「同意按实拣短发（`short_ship`，同步减量并精准释放缺口预占）」。回归接入 `npm run test:sale-order-contract` 与 `frontend/src/pages/pda/task.test.tsx`。
+
 ## 2026-12-07 批次 2：普通大箱散拣即时扣原箱拆码（方案 A，`codex/fulfillment-batch1-credit-waybill`）
 
 - **大箱散拣即时扣减原箱且不锁原箱**：普通销售出库（`sale_out`）对普通库存大箱（`container_type = 1`）做**部分取货（`qty < remaining_qty`）**时，与塑料盒取货统一走 `containerEngine.extractContainerToTask`：同事务扣减原大箱 `remaining_qty`（保持 `ACTIVE` 且 `locked_by_task_id = NULL`，其余现货立即可供其他订单拣货，根治热点 SKU 独占锁堵车），拆出锁定给本任务的新 `I` 取货码（`source_ref_type = 'container_partial_pick'`，继承真实批次/效期或混批标记），经 `syncStockFromContainers` 保持总库存守恒，写入 `scan_logs`（`source_container_id = 原大箱 ID`）并入队打印 `pick_label`（type 11）。**整箱全量取货（`qty === remaining_qty`）**保持原 `lockContainer` 直接锁原箱路径，不多打冗余标签；采购退货与销售退货返货保持原路径。

@@ -51,7 +51,7 @@ import { OrderXiaomanGuard } from '@/components/shared/OrderXiaomanGuard'
 
 import { useState, useContext, useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { AlertTriangle, Clock, Loader2, Pencil, Save, Warehouse, X } from 'lucide-react'
+import { AlertTriangle, Clock, Loader2, Pencil, Save, Truck, Warehouse, X } from 'lucide-react'
 import { PrintPreviewOverlay } from '@/components/print/SaleOrderPrintTemplate'
 import { PackingListOverlay } from '@/components/print/PackingListOverlay'
 import { Button }  from '@/components/ui/button'
@@ -64,13 +64,15 @@ import { ActionBar }      from '@/components/shared/ActionBar'
 import { ConfirmDialog }  from '@/components/shared/ConfirmDialog'
 import { EmptyState }     from '@/components/shared/EmptyState'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
+import DeliveryInfoDialog from '@/pages/sale/components/DeliveryInfoDialog'
+import SaleTaskShortageBanner from '@/pages/sale/components/SaleTaskShortageBanner'
 import ShipSelectDialog from '@/pages/sale/components/ShipSelectDialog'
 import StockShortageDialog, { type StockShortageItem } from '@/pages/sale/components/StockShortageDialog'
 import ReserveAllocationDialog from '@/pages/sale/components/ReserveAllocationDialog'
 import ReleaseAllocationDialog from '@/pages/sale/components/ReleaseAllocationDialog'
 import { SectionCard }    from '@/components/shared/SectionCard'
 import { CustomerFinder, ProductFinder } from '@/components/finder'
-import { useCreateSale, useSaleDetail, useShipSale, useCancelSale, useDeleteSale } from '@/hooks/useSale'
+import { useCreateSale, useSaleDetail, useShipSale, useCancelSale, useDeleteSale, useUpdateSaleDeliveryInfo } from '@/hooks/useSale'
 import { canStartSaleAdjustment, getSaleWorkflowStatus } from '@/lib/saleWorkflowStatus'
 import DataTable from '@/components/shared/DataTable'
 import type { TableColumn } from '@/types'
@@ -393,6 +395,7 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
   // 用户认不出是哪张单）；数据到位后换成真实单号，与「从列表点进来」保持一致。
   useWorkspaceTabTitle(needsCommercialRead ? undefined : order?.orderNo)
   const shipMutate     = useShipSale(saleId)
+  const deliveryMutate = useUpdateSaleDeliveryInfo(saleId)
   const deleteMutate   = useDeleteSale()
   const cancelMutate   = useCancelSale(`ordinary-sale-cancel:${saleId}`)
   const [cancelOpen, setCancelOpen] = useState(false)
@@ -409,6 +412,7 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
   const [adjustMode, setAdjustMode] = useState(false)
   const [editing, setEditing] = useState(false)
   const [shipDialogOpen, setShipDialogOpen] = useState(false)
+  const [deliveryDialogOpen, setDeliveryDialogOpen] = useState(false)
   const [reserveDialogOpen, setReserveDialogOpen] = useState(false)
   const [releaseDialogOpen, setReleaseDialogOpen] = useState(false)
   const [shortageDialog, setShortageDialog] = useState<{ orderId: number; shortages: StockShortageItem[] } | null>(null)
@@ -507,6 +511,11 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
   return (
     <div className="flex flex-col gap-2.5">
       <OrdinarySaleRecoveryNotice recovery={shipMutate.recovery} onConfirmed={()=>{setShipDialogOpen(false);setReserveDialogOpen(false);setReleaseDialogOpen(false)}} />
+      <SaleTaskShortageBanner
+        saleOrderId={order.id}
+        enabled={order.status === 3}
+        canResolve={can(PERMISSIONS.SALE_ORDER_UPDATE)}
+      />
       {handoff === 'invalid' && <p role="alert" className="text-sm text-destructive-ink">交接参数无效，请从原事项重新打开；当前只显示本单信息。</p>}
       <ActionBar
         title={order.orderNo}
@@ -552,6 +561,11 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
             <Button variant="outline" onClick={() => setPrintOpen(true)}>打印订单</Button>
             {(order.status === 4 || Boolean(order.tasks?.some(t => t.status === 6 || t.status === 7)) || (order.shippedTotalQty ?? 0) > 0) && (
               <Button variant="outline" onClick={() => setPackingListOpen(true)}>发货清单</Button>
+            )}
+            {can(PERMISSIONS.SALE_ORDER_UPDATE) && [1, 2, 3, 6].includes(order.status) && (
+              <Button variant="outline" disabled={isPending || deliveryMutate.isPending} onClick={() => setDeliveryDialogOpen(true)}>
+                <Truck className="h-4 w-4 mr-1" />改收货/物流
+              </Button>
             )}
             {can(PERMISSIONS.SALE_ORDER_UPDATE) && canAdjust && (
               <Button variant={showReserve || showDispatch ? 'outline' : 'default'} disabled={isPending} onClick={() => setAdjustMode(true)}>
@@ -778,6 +792,16 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
           onClose={() => setPackingListOpen(false)}
         />
       )}
+
+      <DeliveryInfoDialog
+        open={deliveryDialogOpen}
+        order={order}
+        loading={deliveryMutate.isPending}
+        onClose={() => setDeliveryDialogOpen(false)}
+        onConfirm={(payload) => {
+          deliveryMutate.mutate(payload, { onSuccess: () => setDeliveryDialogOpen(false) })
+        }}
+      />
 
       {/* 发货选择弹窗（分批发货：可选本次发哪些行） */}
       <ShipSelectDialog

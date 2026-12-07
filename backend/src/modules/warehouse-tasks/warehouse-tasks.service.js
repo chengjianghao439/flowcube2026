@@ -9,6 +9,7 @@ const closures = require('./warehouse-tasks.helpers')
 const cancelReturn = require('./warehouse-tasks.cancel-return')
 const adjust = require('./warehouse-tasks.adjust')
 const sortingBin = require('./warehouse-tasks.sorting-bin')
+const shortage = require('./warehouse-tasks.shortage')
 
 module.exports = {
   findAll: query.findAll,
@@ -66,4 +67,8 @@ module.exports = {
   getAdjustmentDetail: adjust.getAdjustmentDetail,
   confirmPackageVoid: adjust.confirmPackageVoid,
   confirmContainerReturn: adjust.confirmContainerReturn,
+
+  reportShortage: shortage.reportShortage,
+  listShortages: shortage.listShortages,
+  resolveShortage: shortage.resolveShortage,
 }

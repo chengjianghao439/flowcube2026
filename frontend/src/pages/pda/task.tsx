@@ -12,9 +12,11 @@ import { useNavigate, useParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   getTaskByIdApi, getPickSuggestionsApi,
-  readyToShipApi,
+  readyToShipApi, reportTaskShortageApi,
   type TaskStatus, type WarehouseTask,
 } from '@/api/warehouse-tasks'
+import { createRequestKey } from '@/lib/requestKey'
+import PdaDialog from '@/components/pda/PdaDialog'
 import { getContainerByBarcodeApi } from '@/api/inventory'
 import type { PickSuggestionItem, PickSuggestionContainer } from '@/api/warehouse-tasks'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
@@ -87,9 +89,10 @@ function SuggestionRow({ c, onTap, disabled }: {
   )
 }
 
-function ProductCard({ item, onScan, scanning }: {
+function ProductCard({ item, onScan, onReportShortage, scanning }: {
   item: PickSuggestionItem
   onScan: (barcode: string, container: PickSuggestionContainer) => void
+  onReportShortage: (item: PickSuggestionItem) => void
   scanning: boolean
 }) {
   const done = item.remaining <= 0
@@ -130,7 +133,17 @@ function ProductCard({ item, onScan, scanning }: {
           </div>
         </div>
         {!done && (
-          <button type="button" aria-expanded={open} onClick={()=>setOpen(o=>!o)} className="min-h-11 rounded-md px-2 text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">{open?'▲ 收起推荐':'▼ 查看推荐库位'}</button>
+          <div className="flex items-center justify-between gap-2">
+            <button type="button" aria-expanded={open} onClick={()=>setOpen(o=>!o)} className="min-h-11 rounded-md px-2 text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">{open?'▲ 收起推荐':'▼ 查看推荐库位'}</button>
+            <button
+              type="button"
+              disabled={scanning}
+              onClick={() => onReportShortage(item)}
+              className="min-h-11 rounded-md px-2 text-xs font-medium text-warning-ink hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+            >
+              报缺/破损
+            </button>
+          </div>
         )}
         {open && !done && (
           item.suggestions.length===0
@@ -163,6 +176,12 @@ export default function PdaTaskPage() {
   const [scanning, setScanning]   = useState(false)
   const [finished, setFinished] = useState<{ id: number; status?: TaskStatus } | null>(null)
   const [handoffTask, setHandoffTask] = useState<WarehouseTask | null>(null)
+  const [shortageItem, setShortageItem] = useState<PickSuggestionItem | null>(null)
+  const [shortageQtyInput, setShortageQtyInput] = useState('')
+  const [shortageReason, setShortageReason] = useState<'missing' | 'damaged' | 'not_found'>('missing')
+  const [shortageRemark, setShortageRemark] = useState('')
+  const [shortageSubmitting, setShortageSubmitting] = useState(false)
+  const shortageKeyRef = useRef(createRequestKey('shortage'))
   const [scanResolution, setScanResolution] = useState<PdaScanResolution | null>(null)
   const [pendingScan, setPendingScan] = useState<{ requestKey: string; action: 'pick' | 'ready' } | null>(null)
   const currentTaskId = useRef(taskId)
@@ -507,11 +526,27 @@ export default function PdaTaskPage() {
       <div className="flex-1 overflow-y-auto">
         <div className="max-w-md mx-auto px-4 py-4 space-y-3">
           {recoveryNotice}
+          {task?.shortagePending && (
+            <div role="status" className="rounded-xl border border-warning/40 bg-warning/10 px-3.5 py-2.5 text-xs leading-5 text-warning-ink">
+              当前任务已上报现场缺货/破损异常并挂起，请等待销售或主管处置（按实拣短发或补货恢复）后再推进。
+            </div>
+          )}
           {isLoading && <PdaLoading className="h-32" />}
           {(taskError || suggestionError) && <PdaQueryError onRetry={() => { void refetchTask(); void refetchSug() }} />}
           {!taskError && !suggestionError && items.map(item => (
-            <ProductCard key={item.id} item={item} scanning={scanning || pickAction.submitBlocked || readyAction.submitBlocked}
-              onScan={(b) => handleScan(b)} />
+            <ProductCard
+              key={item.id}
+              item={item}
+              scanning={scanning || pickAction.submitBlocked || readyAction.submitBlocked}
+              onScan={(b) => handleScan(b)}
+              onReportShortage={(target) => {
+                shortageKeyRef.current = createRequestKey('shortage')
+                setShortageItem(target)
+                setShortageQtyInput(String(target.remaining))
+                setShortageReason('missing')
+                setShortageRemark('')
+              }}
+            />
           ))}
           {!isLoading && !taskError && !suggestionError && items.length===0 && task?.status!==2 && (
             <PdaEmptyCard title={`任务状态：${task?.statusName ?? '…'}`} />
@@ -528,10 +563,10 @@ export default function PdaTaskPage() {
           <Button
             size="pda"
             className="w-full"
-            disabled={isLoading || taskError || suggestionError || scanning || pickAction.submitBlocked || readyAction.submitBlocked}
+            disabled={isLoading || taskError || suggestionError || scanning || Boolean(task?.shortagePending) || pickAction.submitBlocked || readyAction.submitBlocked}
             onClick={() => { void handleManualReady() }}
           >
-            {scanning ? '提交中…' : '完成拣货'}
+            {task?.shortagePending ? '已报缺挂起，等待处置' : (scanning ? '提交中…' : '完成拣货')}
           </Button>
         )}
         <PdaScanner
@@ -546,6 +581,94 @@ export default function PdaTaskPage() {
       </PdaBottomBar>
 
 
+      {shortageItem && (
+        <PdaDialog
+          title="上报拣货短缺/破损"
+          description={`商品：${shortageItem.productName}（当前未拣余量 ${formatQty(shortageItem.remaining)} ${shortageItem.unit}）。上报后任务将挂起并通知销售处置。`}
+          onDismiss={() => { if (!shortageSubmitting) setShortageItem(null) }}
+          footer={
+            <div className="flex gap-2">
+              <Button variant="outline" size="pda" className="flex-1" disabled={shortageSubmitting} onClick={() => setShortageItem(null)}>取消</Button>
+              <Button
+                size="pda"
+                className="flex-1"
+                disabled={shortageSubmitting}
+                onClick={async () => {
+                  const qtyNum = Number(shortageQtyInput)
+                  if (!Number.isFinite(qtyNum) || qtyNum <= 0 || qtyNum > shortageItem.remaining + 1e-6) {
+                    err(`请输入大于 0 且不超过 ${formatQty(shortageItem.remaining)} 的缺口数量`)
+                    return
+                  }
+                  setShortageSubmitting(true)
+                  try {
+                    await reportTaskShortageApi(
+                      taskId,
+                      {
+                        itemId: shortageItem.id,
+                        shortageQty: qtyNum,
+                        reasonType: shortageReason,
+                        ...(shortageRemark.trim() ? { remark: shortageRemark.trim() } : {}),
+                      },
+                      shortageKeyRef.current,
+                    )
+                    shortageKeyRef.current = createRequestKey('shortage')
+                    setShortageItem(null)
+                    ok('已上报现场缺货/破损，任务已挂起并通知销售处置')
+                    await qc.invalidateQueries({ queryKey: ['pda-task', taskId] })
+                  } catch (e: unknown) {
+                    err(formatPdaActionError(e, '上报失败，请重试'))
+                  } finally {
+                    setShortageSubmitting(false)
+                  }
+                }}
+              >
+                {shortageSubmitting ? '上报中…' : '确认上报'}
+              </Button>
+            </div>
+          }
+        >
+          <div className="space-y-3 text-sm">
+            <label className="block space-y-1">
+              <span className="text-xs text-muted-foreground">异常类型</span>
+              <select
+                className="h-11 w-full rounded-xl border border-input bg-background px-3 text-sm"
+                value={shortageReason}
+                onChange={(e) => setShortageReason(e.target.value as 'missing' | 'damaged' | 'not_found')}
+                disabled={shortageSubmitting}
+              >
+                <option value="missing">实物短缺</option>
+                <option value="damaged">商品破损</option>
+                <option value="not_found">库位无货</option>
+              </select>
+            </label>
+            <label className="block space-y-1">
+              <span className="text-xs text-muted-foreground">缺口数量（{shortageItem.unit}）</span>
+              <input
+                type="number"
+                step="any"
+                min="0.01"
+                max={shortageItem.remaining}
+                className="h-11 w-full rounded-xl border border-input bg-background px-3 text-sm tabular-nums"
+                value={shortageQtyInput}
+                onChange={(e) => setShortageQtyInput(e.target.value)}
+                disabled={shortageSubmitting}
+              />
+            </label>
+            <label className="block space-y-1">
+              <span className="text-xs text-muted-foreground">现场备注（选填）</span>
+              <input
+                type="text"
+                maxLength={200}
+                className="h-11 w-full rounded-xl border border-input bg-background px-3 text-sm"
+                placeholder="如：货架仅剩 2 件，其余外箱破损"
+                value={shortageRemark}
+                onChange={(e) => setShortageRemark(e.target.value)}
+                disabled={shortageSubmitting}
+              />
+            </label>
+          </div>
+        </PdaDialog>
+      )}
     </div>
   )
 }

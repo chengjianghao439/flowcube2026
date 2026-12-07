@@ -212,6 +212,7 @@ export interface CreateSaleParams {
 }
 export interface UpdateSaleParams extends CreateSaleParams {
   id: number
+  targetTaskId?: number
 }
 export interface AdjustSaleResult {
   adjustmentId: number | null

@@ -44,6 +44,8 @@ export interface WarehouseTask {
   cancelRequestedAt?: string | null
   adjustmentPending?: boolean
   adjustmentRequestedAt?: string | null
+  shortageReportedAt?: string | null
+  shortagePending?: boolean
   sortingBinCode?: string | null
   createdAt: string
   updatedAt: string
@@ -143,6 +145,67 @@ export const getReturnOutPendingApi = (params?: { page?: number; pageSize?: numb
 export type TaskListParams = {
   page?: number; pageSize?: number; keyword?: string; status?: number; warehouseId?: number
 }
+
+export interface WarehouseTaskShortage {
+  id: number
+  taskId: number
+  taskNo: string
+  saleOrderId: number | null
+  taskItemId: number
+  warehouseId: number
+  productId: number
+  productCode: string | null
+  productName: string | null
+  unit: string | null
+  requiredQty: number
+  pickedQty: number
+  shortageQty: number
+  reasonType: 'missing' | 'damaged' | 'not_found'
+  reasonLabel: string
+  remark: string | null
+  status: 1 | 2 | 3
+  statusLabel: string
+  reportedBy: number | null
+  reportedByName: string | null
+  resolvedBy: number | null
+  resolvedByName: string | null
+  resolvedAt: string | null
+  resolutionRemark: string | null
+  createdAt: string
+}
+
+export const getPendingTaskShortagesApi = (saleOrderId?: number | null) =>
+  client.get<WarehouseTaskShortage[]>('/warehouse-tasks/shortages/pending', {
+    params: saleOrderId ? { saleOrderId } : undefined,
+    skipGlobalError: true,
+  })
+
+export const getTaskShortagesApi = (taskId: number) =>
+  client.get<WarehouseTaskShortage[]>(`/warehouse-tasks/${taskId}/shortages`, { skipGlobalError: true })
+
+export const reportTaskShortageApi = (
+  taskId: number,
+  payload: { itemId: number; shortageQty: number; reasonType: 'missing' | 'damaged' | 'not_found'; remark?: string },
+  requestKey: string,
+) =>
+  client.post<WarehouseTaskShortage>(`/warehouse-tasks/${taskId}/shortage-report`, payload, {
+    skipGlobalError: true,
+    headers: withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' }),
+  })
+
+export const resolveTaskShortageApi = (
+  shortageId: number,
+  payload: { action: 'resume' | 'short_ship'; remark?: string },
+  requestKey: string,
+) =>
+  client.post<WarehouseTaskShortage & { taskShortageCleared: boolean }>(
+    `/warehouse-tasks/shortages/${shortageId}/resolve`,
+    payload,
+    {
+      skipGlobalError: true,
+      headers: withRequestKeyHeaders(requestKey),
+    },
+  )
 
 export const getTasksApi = (params: TaskListParams) =>
   client.get<PaginatedData<WarehouseTask>>('/warehouse-tasks', { params })

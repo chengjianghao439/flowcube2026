@@ -56,7 +56,7 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
     // sale_order_id 必须取出来：下面的返货出库守卫靠它判断"任务是否被挂上了销售单"。
     // 少了这一列时值是 undefined，而 `undefined != null` 为 false，守卫会**静默失效**——
     // 一旦有人手改了数据，返货就会掉进销售出库分支重算应收（客户被多收一次钱）。
-    columns: 'id, task_no, task_type, status, return_id, sale_order_id, cancel_requested_at, adjustment_requested_at, warehouse_id',
+    columns: 'id, task_no, task_type, status, return_id, sale_order_id, cancel_requested_at, adjustment_requested_at, shortage_reported_at, warehouse_id',
     entityName: '仓库任务',
   })
   // 出库是最重的库存动作：限仓用户只能出本仓任务；PDA 设备绑定仓库必须与任务仓库一致
@@ -83,6 +83,9 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
   }
   if (taskRow.adjustment_requested_at) {
     throw new AppError('该任务有改单正在等待仓库确认，请先处理完成', 409)
+  }
+  if (taskRow.shortage_reported_at) {
+    throw new AppError('该任务有待处理的现场报缺/破损异常，请先处置完成后再出库', 409, 'WAREHOUSE_TASK_SHORTAGE_PENDING')
   }
   const requestState = await beginResourceOperationRequest(conn, {
     requestKey,

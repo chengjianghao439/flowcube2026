@@ -47,4 +47,30 @@ export const shipSaleApi       = (id: number, items?: ShipItemRequest[], request
 export const cancelSaleApi = (id: number, requestKey?: string, changeReason?: string, config?: Parameters<typeof client.post>[2]) =>
   client.post<null>(`/sale/${id}/cancel`, changeReason ? { changeReason } : {}, { ...config, skipGlobalError:true,
     ...(requestKey ? { headers:withRequestKeyHeaders(requestKey, config?.headers as Record<string,string> | undefined) } : {}) })
+export interface UpdateSaleDeliveryInfoParams {
+  carrierId?: number | null
+  shippingProduct?: string | null
+  freightType?: number | null
+  receiverName?: string
+  receiverPhone?: string
+  receiverAddress?: string
+  changeReason?: string
+}
+export interface UpdateSaleDeliveryInfoResult {
+  id: number
+  carrierId: number | null
+  carrier: string | null
+  shippingProduct: string | null
+  freightType: number | null
+  receiverName: string | null
+  receiverPhone: string | null
+  receiverAddress: string | null
+  syncedWaybillCount: number
+  voidedWaybillCount: number
+}
+export const updateSaleDeliveryInfoApi = (id: number, data: UpdateSaleDeliveryInfoParams, requestKey?: string) =>
+  client.put<UpdateSaleDeliveryInfoResult>(`/sale/${id}/delivery-info`, data, {
+    skipGlobalError: true,
+    ...(requestKey ? { headers: withRequestKeyHeaders(requestKey) } : {}),
+  })
 export const deleteSaleApi     = (id: number, requestKey?: string) => client.delete<null>(`/sale/${id}`, requestKey ? { headers: withRequestKeyHeaders(requestKey) } : undefined)

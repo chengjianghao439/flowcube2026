@@ -80,7 +80,7 @@ async function readyToShipWithinTransaction(conn, id, { requestKey, userId, scop
   const taskRow = await lockStatusRow(conn, {
     table: 'warehouse_tasks',
     id,
-    columns: 'id, task_no, task_type, status, sale_order_id, cancel_requested_at, adjustment_requested_at, warehouse_id',
+    columns: 'id, task_no, task_type, status, sale_order_id, cancel_requested_at, adjustment_requested_at, shortage_reported_at, warehouse_id',
     entityName: '仓库任务',
   })
   assertTaskScope(taskRow, { scopeWarehouseIds, pdaWarehouseId })
@@ -92,6 +92,9 @@ async function readyToShipWithinTransaction(conn, id, { requestKey, userId, scop
   }
   if (taskRow.adjustment_requested_at) {
     throw new AppError('该任务有改单正在等待仓库确认，请先处理完成', 409)
+  }
+  if (taskRow.shortage_reported_at) {
+    throw new AppError('该任务有待处理的现场报缺/破损异常，请先由销售或主管处置后再推进', 409, 'WAREHOUSE_TASK_SHORTAGE_PENDING')
   }
   // 两类退货出库（采购退货、销售退货返货）都不走分拣/复核/打包：货要退回给供应商/客户，
   // 不是销售发货，装箱打印那套在这里没有对应物

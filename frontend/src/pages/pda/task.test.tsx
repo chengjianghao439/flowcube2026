@@ -18,6 +18,7 @@ const api = vi.hoisted(() => ({
   task: vi.fn(),
   sug: vi.fn(),
   ready: vi.fn(),
+  reportShortage: vi.fn(),
   container: vi.fn(),
   submitScan: vi.fn(),
   logError: vi.fn(),
@@ -33,6 +34,7 @@ vi.mock('@/api/warehouse-tasks', () => ({
   getTaskByIdApi: api.task,
   getPickSuggestionsApi: api.sug,
   readyToShipApi: api.ready,
+  reportTaskShortageApi: api.reportShortage,
 }))
 vi.mock('@/api/inventory', () => ({ getContainerByBarcodeApi: api.container }))
 vi.mock('@/hooks/useOfflineScan', () => ({
@@ -273,4 +275,21 @@ test('大箱散拣返回新取货码与原容器余量时，提示展示取货�
   expect(api.ok).toHaveBeenCalledWith(expect.stringContaining('取货码 I202612070001'))
   expect(api.ok).toHaveBeenCalledWith(expect.stringContaining('原容器余 97'))
   expect(api.ok).toHaveBeenCalledWith(expect.stringContaining('取货标签已排队'))
+})
+
+test('未拣齐商品支持点击「报缺/破损」打开弹窗并提交现场报缺', async () => {
+  api.reportShortage.mockResolvedValueOnce({ id: 1, taskId: 42, status: 1 })
+  await act(async () => { buttonByText('报缺/破损').click() })
+  await settle()
+  expect(document.body.textContent).toContain('上报拣货短缺/破损')
+  const submitBtn = [...document.querySelectorAll('button')].find(b => b.textContent?.includes('确认上报')) as HTMLButtonElement | undefined
+  expect(submitBtn).toBeDefined()
+  await act(async () => { submitBtn!.click() })
+  await settle()
+  expect(api.reportShortage).toHaveBeenCalledWith(
+    42,
+    expect.objectContaining({ itemId: 501, shortageQty: 10, reasonType: 'missing' }),
+    expect.any(String),
+  )
+  expect(api.ok).toHaveBeenCalledWith(expect.stringContaining('已上报现场缺货/破损'))
 })
