@@ -783,7 +783,7 @@ style-compat用真实共享React组件和原Tailwind3浏览器计算值；不可
 
 样式兼容真实浏览器脚本在初次启动显式设置 Chromium primaryHoverType=2，统一桌面 hover 测试前提（Linux无鼠标的headless默认能力可能不同）。仍通过实际鼠标移动和元素:hover/媒体能力双断言验真，2070项旧引擎golden不变；后段触摸为现代Chromium模拟，不能证明PDA真机。失败复现与CI轮次见 `docs/release-v0.12.0-result.md`。
 
-`npm run test:style-compat` 也在 1024 × 576 的 Chromium 中验证桌面输入、日期和选择器的 36 px 对齐、明细紧凑输入的 32 px 高度，以及长弹窗滚动正文时标题与操作栏保持可达。同一门禁检查标准弹窗的底栏与内边缘齐平、普通弹窗底栏透明，以及单行和多行限字字段的警告文字配色。读取失败与原地重试的回归见 `frontend/src/pages/management-query-errors.test.tsx`。
+`npm run test:style-compat` 也在 1024 × 576 的 Chromium 中验证桌面输入、日期和选择器的 36 px 对齐、明细紧凑输入的 32 px 高度，以及长弹窗滚动正文时标题与操作栏保持可达。同一门禁检查标准弹窗的底栏与内边缘齐平、普通弹窗底栏透明，以及单行和多行限字字段的警告文字配色，并经 `tests/pda-color-mix-fallback.test.js` 守卫旧版 Android WebView（`< Chromium 111`）下所有透明度类均具备非 `color-mix()` 半透明回退（含移除插件后的反向失败验证）。读取失败与原地重试的回归见 `frontend/src/pages/management-query-errors.test.tsx`。
 
 
 ### R2 库存预占离线回归（2026-10-04）

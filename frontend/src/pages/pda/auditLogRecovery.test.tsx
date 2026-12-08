@@ -85,7 +85,7 @@ for (const kind of ['error', 'undo']) for (const status of [400, 500]) {
     expect(calls.filter(config => config.url === `/scan-logs/${kind}`)).toHaveLength(1)
     await gunScan('I000123')
     expect(calls.filter(config => config.url === '/scan-logs')).toHaveLength(1)
-    expect(host.textContent).toContain('✓ 已拣 合成商品 ×3')
+    expect(host.textContent).toContain('已拣 合成商品 ×3')
     expect(host.querySelector('input')).toBeNull()
   })
 }
@@ -101,5 +101,5 @@ test('an unresolved optional error log does not keep picking busy; a later failu
   // A different barcode exercises the next real keyboard scan without changing duplicate-scan policy.
   await gunScan('I000124')
   expect(calls.filter(config => config.url === '/scan-logs')).toHaveLength(2)
-  expect(host.textContent).toContain('✓ 已拣 合成商品 ×3')
+  expect(host.textContent).toContain('已拣 合成商品 ×3')
 })

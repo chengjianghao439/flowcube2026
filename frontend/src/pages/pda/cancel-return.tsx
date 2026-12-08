@@ -24,7 +24,7 @@ import PdaCard from '@/components/pda/PdaCard'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
 import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaFlash from '@/components/pda/PdaFlash'
-import { PdaEmptyCard, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
+import { PdaEmptyCard, PdaListSkeleton, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
 import { useKitOperation } from '@/hooks/useKitOperation'
 import { captureKitReadOwner, assertKitReadOwner } from '@/hooks/useKits'
@@ -40,16 +40,18 @@ import { parseBarcode } from '@/utils/barcode'
 // ── 列表：待处理的拣货退回任务池 ──────────────────────────────────────────────
 function CancelReturnListPage() {
   const navigate = useNavigate()
-  const { data, isLoading, isError, refetch } = usePdaPendingCancelReturns()
+  const { data, isLoading, isFetching, isError, refetch } = usePdaPendingCancelReturns()
   const tasks = data ?? []
 
   return (
     <div className="min-h-screen bg-background">
       <PdaHeader title="拣货退回" subtitle="逆向归还已拣库存条码" onBack={() => navigate('/pda')}
-        right={<PdaRefreshButton onRefresh={() => refetch()} />} />
-      <div className="max-w-md mx-auto px-4 py-5 space-y-4">
-        {!isError && <p className="text-xs text-muted-foreground">{tasks.length} 个任务待归还</p>}
-        {isLoading && <PdaLoading className="h-32" />}
+        right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />} />
+      <div className="max-w-md mx-auto px-4 py-4 pb-[max(1.5rem,var(--pda-padding-bottom,0px))] space-y-3">
+        {!isLoading && !isError && tasks.length > 0 && (
+          <p className="text-xs text-muted-foreground tabular-nums">{tasks.length} 个任务待归还</p>
+        )}
+        {isLoading && <PdaListSkeleton />}
         {isError && <PdaQueryError onRetry={() => { void refetch() }} />}
         {!isLoading && !isError && tasks.length === 0 && (
           <PdaEmptyCard icon={<PackageX className="h-12 w-12 text-muted-foreground" />} title="暂无待归还任务" description="没有因订单取消而需要归还货物的任务" />
@@ -145,12 +147,12 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
       if (!boxAction.canApply(submitted)) return 'ignored'
       const result = submitted.data
       if (result.finalized) {
-        ok(`✓ 已确认拆箱 ${found.barcode}，任务全部处理完成，已取消`)
+        ok(`已确认拆箱 ${found.barcode}，任务全部处理完成，已取消`)
         await qc.invalidateQueries({ queryKey: ['pda-cancel-returns-pending'] })
         navigate('/pda/cancel-return')
         return 'accepted'
       }
-      ok(`✓ 已确认拆箱 ${found.barcode}，剩余 ${result.containersRemaining} 个库存条码 / ${result.packagesRemaining} 个箱子待处理`)
+      ok(`已确认拆箱 ${found.barcode}，剩余 ${result.containersRemaining} 个库存条码 / ${result.packagesRemaining} 个箱子待处理`)
       await refetch()
       return 'accepted'
     } catch (error: unknown) {
@@ -198,14 +200,14 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
       }
       const result = submitted.data
       if (result.finalized) {
-        ok(`✓ 已归还到 ${loc.code}，任务全部归还完成，已取消`)
+        ok(`已归还到 ${loc.code}，任务全部归还完成，已取消`)
         setStep('scan-container')
         setTarget(null)
         await qc.invalidateQueries({ queryKey: ['pda-cancel-returns-pending'] })
         navigate('/pda/cancel-return')
         return 'accepted'
       }
-      ok(`✓ 已归还到 ${loc.code}，剩余 ${result.remaining} 个库存条码待归还`)
+      ok(`已归还到 ${loc.code}，剩余 ${result.remaining} 个库存条码待归还`)
       setStep('scan-container')
       setTarget(null)
       await refetch()

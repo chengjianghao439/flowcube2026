@@ -12,6 +12,7 @@ import { useCallback, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import PdaHeader from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
+import { PdaEmptyCard } from '@/components/pda/PdaEmptyState'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
 import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaFlash from '@/components/pda/PdaFlash'
@@ -165,7 +166,7 @@ export default function PdaMovePage() {
                 <p className="text-sm font-medium text-foreground mt-0.5 [overflow-wrap:anywhere]">{selected.productName}</p>
                 <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{selected.productCode}</p>
               </div>
-              <span className="shrink-0 rounded bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
+              <span className="shrink-0 rounded-md bg-muted px-2 py-0.5 text-xs text-muted-foreground">
                 {selected.containerKind === 'plastic_box' ? '塑料盒' : '库存'}
               </span>
             </div>
@@ -186,15 +187,11 @@ export default function PdaMovePage() {
             </Button>
           </PdaCard>
         ) : (
-          <PdaCard className="space-y-1.5">
-            <div className="flex items-center gap-2 text-sm font-medium text-foreground">
-              <MapPin className="h-4 w-4 text-primary shrink-0" />
-              <span>同仓库位调整</span>
-            </div>
-            <p className="text-xs text-muted-foreground">
-              先扫描已上架的库存条码（I…）或塑料盒条码（B…），再扫描目标库位条码或手动输入库位编码即可完成移库。
-            </p>
-          </PdaCard>
+          <PdaEmptyCard
+            icon={<MapPin className="h-12 w-12 text-muted-foreground" />}
+            title="扫描在库条码开始移库"
+            description="先扫描已上架的库存条码（I…）或塑料盒条码（B…），再扫目标库位条码或输入库位编码即可完成同仓移库"
+          />
         )}
 
         {lastMove && (

@@ -13,6 +13,7 @@ import { Search } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import PdaHeader from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
+import PdaSegmentedControl from '@/components/pda/PdaSegmentedControl'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
 import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaFlash from '@/components/pda/PdaFlash'
@@ -178,30 +179,19 @@ export default function PdaInventoryQueryPage() {
       />
       <PdaFlash flash={flash} />
 
-      <div className="max-w-md mx-auto w-full px-3 pt-3">
-        <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-muted p-1">
-          <button
-            type="button"
-            onClick={() => setMode('barcode')}
-            className={`min-h-10 rounded-lg text-xs font-medium transition-colors ${
-              mode === 'barcode' ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground'
-            }`}
-          >
-            扫条码
-          </button>
-          <button
-            type="button"
-            onClick={() => setMode('product')}
-            className={`min-h-10 rounded-lg text-xs font-medium transition-colors ${
-              mode === 'product' ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground'
-            }`}
-          >
-            按商品查库位
-          </button>
-        </div>
+      <div className="max-w-md mx-auto w-full px-4 pt-3">
+        <PdaSegmentedControl
+          value={mode}
+          onChange={setMode}
+          ariaLabel="库存查询模式"
+          options={[
+            { value: 'barcode', label: '扫条码' },
+            { value: 'product', label: '按商品查库位' },
+          ]}
+        />
       </div>
 
-      <div className="max-w-md mx-auto flex-1 space-y-3 overflow-y-auto p-3 w-full">
+      <div className="max-w-md mx-auto flex-1 space-y-3 overflow-y-auto px-4 py-3 w-full">
         {mode === 'barcode' ? (
           results === null ? (
             <PdaEmptyCard

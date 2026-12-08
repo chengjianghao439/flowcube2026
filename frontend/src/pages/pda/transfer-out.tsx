@@ -35,7 +35,7 @@ export default function PdaTransferOutPage() {
   const currentOrder = useCallback((originalId: number) => mounted.current && currentTransferId.current === originalId
     && currentOrderId.current === originalId && inboundEditOwnerCurrent(scanOwner), [scanOwner])
 
-  const { data: order, isLoading, isError, refetch } = useQuery({
+  const { data: order, isLoading, isFetching, isError, refetch } = useQuery({
     queryKey: ['pda-transfer', transferId],
     queryFn: () => getTransferDetailApi(transferId),
     enabled: transferId > 0,
@@ -72,7 +72,7 @@ export default function PdaTransferOutPage() {
     onSuccess: (result, { originalId }) => {
       if (!currentOrder(originalId)) return
       if (result.kind === 'pending') { warn('网络中断，出库结果待确认。请先确认结果，避免重复扫码。'); return }
-      ok(`✓ 已出库 ${result.data.productName ?? ''} ×${result.data.qty}`)
+      ok(`已出库 ${result.data.productName ?? ''} ×${result.data.qty}`)
     },
     onError: (e: unknown, { originalId }) => { if (currentOrder(originalId)) err((e as { message?: string })?.message ?? '出库失败') },
   })
@@ -159,17 +159,15 @@ export default function PdaTransferOutPage() {
         title="调出仓扫码出库"
         subtitle={`${order.orderNo} · ${order.fromWarehouseName} → ${order.toWarehouseName}`}
         onBack={() => navigate('/pda/transfer')}
-        right={
-          <div className="flex items-center gap-1.5">
-            <SoftStatusLabel label={`调出仓：${order.fromWarehouseName}`} tone="info" />
-            <PdaRefreshButton onRefresh={() => { void refetch() }} />
-          </div>
-        }
+        right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />}
       />
       <PdaFlash flash={flash} />
 
       <div className="flex-1 overflow-y-auto">
         <div className="max-w-md mx-auto px-4 py-4 space-y-3">
+          <div className="flex items-center">
+            <SoftStatusLabel label={`调出仓：${order.fromWarehouseName}`} tone="info" />
+          </div>
           {isError && <PdaQueryError onRetry={() => { void refetch() }} />}
           {recoveryNotice}
 

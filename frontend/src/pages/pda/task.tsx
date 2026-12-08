@@ -78,8 +78,8 @@ function SuggestionRow({ c, onTap, disabled }: {
         </div>
         <div className="mt-1 flex flex-wrap items-center gap-1.5">
           <p className="font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">{c.barcode}</p>
-          <span className={`rounded-[6px] px-1.5 py-0.5 text-xs font-medium ${c.containerKind === 'plastic_box' ? 'bg-warning/10 text-warning-ink' : 'bg-muted text-muted-foreground'}`}>{kindLabel}</span>
-          {c.expDate && <span className="rounded-[6px] bg-warning/10 px-1.5 py-0.5 text-xs font-medium text-warning-ink">效期 {String(c.expDate).slice(0, 10)}</span>}
+          <span className={`rounded-md px-1.5 py-0.5 text-xs font-medium ${c.containerKind === 'plastic_box' ? 'bg-warning/10 text-warning-ink' : 'bg-muted text-muted-foreground'}`}>{kindLabel}</span>
+          {c.expDate && <span className="rounded-md bg-warning/10 px-1.5 py-0.5 text-xs font-medium text-warning-ink">效期 {String(c.expDate).slice(0, 10)}</span>}
         </div>
       </div>
       <div className="shrink-0 text-right tabular-nums">
@@ -114,7 +114,7 @@ function ProductCard({ item, onScan, onReportShortage, scanning }: {
             )}
           </div>
           {done ? (
-            <SoftStatusLabel label="✓ 完成" tone="success" className="shrink-0" />
+            <SoftStatusLabel label="完成" tone="success" className="shrink-0" />
           ) : (
             <div className="shrink-0 rounded-xl bg-primary/10 px-2.5 py-1 text-right tabular-nums">
               <p className="text-xs font-medium text-primary/80">剩余待拣</p>
@@ -130,8 +130,8 @@ function ProductCard({ item, onScan, onReportShortage, scanning }: {
             <span>已拣 {formatQty(item.pickedQty)}</span><span>共需 {formatQty(item.requiredQty)}</span>
           </div>
           <div className="h-1.5 rounded-full bg-muted">
-            <div className="h-1.5 rounded-full transition-all motion-reduce:transition-none"
-              style={{width:`${pct}%`,background:done?'hsl(var(--success))':'hsl(var(--primary))'}} />
+            <div className={`h-1.5 rounded-full transition-all motion-reduce:transition-none ${done ? 'bg-success' : 'bg-primary'}`}
+              style={{ width: `${pct}%` }} />
           </div>
         </div>
         {!done && (
@@ -236,7 +236,7 @@ export default function PdaTaskPage() {
         : undefined,
       printTip: printLabel || undefined,
     })
-    ok(`✓ 已取 ${who}×${amount}，取货码 ${picked.barcode}${remainTip}${tip}`)
+    ok(`已取 ${who}×${amount}，取货码 ${picked.barcode}${remainTip}${tip}`)
   }
 
   const pickAction = useCriticalPdaAction<PickScanResult>({
@@ -421,7 +421,7 @@ export default function PdaTaskPage() {
       if (pickedBox) {
         notifyPickResult(pickedBox, pickedName, pickedQty)
       } else {
-        ok(pickedQty > 1 ? `✓ 已拣 ${pickedName} ×${pickedQty}` : `✓ 已拣 ${pickedName}`)
+        ok(pickedQty > 1 ? `已拣 ${pickedName} ×${pickedQty}` : `已拣 ${pickedName}`)
       }
       // 用 refetch 返回的最新数据判断是否全部完成
       const refetchResult = await refetchSug()
@@ -703,7 +703,7 @@ export default function PdaTaskPage() {
                       aria-pressed={active}
                       disabled={shortageSubmitting}
                       onClick={() => setShortageReason(value)}
-                      className={`min-h-11 rounded-xl border px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 ${
+                      className={`min-h-11 rounded-xl border px-2 text-xs font-medium transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 ${
                         active
                           ? 'border-primary bg-primary/10 text-primary'
                           : 'border-border bg-card text-foreground active:bg-muted'

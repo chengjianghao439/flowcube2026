@@ -761,7 +761,7 @@ test('未选择任务时仍能核对旧箱回执', async () => {
   expect(container.textContent).toContain('确认上次结果')
   expect(container.textContent).toContain('L000007')
   const back = container.querySelector('header button') as HTMLButtonElement
-  expect(back?.textContent).toContain('返回工作台')
+  expect(back?.textContent).toContain('← 工作台')
   await act(async () => back.click())
   expect(container.textContent).toBe('我的工作台')
 })

@@ -26,7 +26,7 @@ import PdaBottomBar from '@/components/pda/PdaBottomBar'
 import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaFlash from '@/components/pda/PdaFlash'
 import PdaDialog from '@/components/pda/PdaDialog'
-import { PdaEmptyCard, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
+import { PdaEmptyCard, PdaListSkeleton, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
@@ -121,15 +121,15 @@ function AdjustmentListPage() {
   return (
     <div className="min-h-screen bg-background">
       <PdaHeader title="改单确认" subtitle="改单审批 / 拆箱归还确认" onBack={() => navigate('/pda')}
-        right={<PdaRefreshButton onRefresh={() => void refreshAll()} />} />
+        right={<PdaRefreshButton loading={isFetching || reqQuery.isFetching} onRefresh={() => refreshAll()} />} />
       <PdaFlash flash={flash} />
-      <div className="max-w-md mx-auto px-4 py-5 space-y-4">
-        {!loadingAll && !hasError && (
-          <p className="text-xs text-muted-foreground">
+      <div className="max-w-md mx-auto px-4 py-4 pb-[max(1.5rem,var(--pda-padding-bottom,0px))] space-y-3">
+        {!loadingAll && !hasError && (requests.length > 0 || tasks.length > 0) && (
+          <p className="text-xs text-muted-foreground tabular-nums">
             待审批申请 {requests.length} 笔 · 待拆箱/归还 {tasks.length} 笔
           </p>
         )}
-        {loadingAll && <PdaLoading className="h-32" />}
+        {loadingAll && <PdaListSkeleton />}
         {hasError && <PdaQueryError onRetry={() => void refreshAll()} />}
         {!loadingAll && !hasError && requests.length === 0 && tasks.length === 0 && (
           <PdaEmptyCard icon={<PencilLine className="h-12 w-12 text-muted-foreground" />} title="暂无待处理改单" description="没有待审批的改单申请，也没有需要拆箱或归还库位的任务" />
@@ -372,12 +372,12 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
         return 'accepted'
       }
       if (submitted.data.finalized) {
-        ok(`✓ 已确认拆箱 ${found.barcode}，该笔改单已全部处理完成`)
+        ok(`已确认拆箱 ${found.barcode}，该笔改单已全部处理完成`)
         await qc.invalidateQueries({ queryKey: ['pda-adjustments-pending'] })
         navigate('/pda/adjustments')
         return 'accepted'
       }
-      ok(`✓ 已确认拆箱 ${found.barcode}`)
+      ok(`已确认拆箱 ${found.barcode}`)
       await refetch()
       return 'accepted'
     } catch (error: unknown) {
@@ -422,14 +422,14 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
         return 'accepted'
       }
       if (submitted.data.finalized) {
-        ok(`✓ 已归还到 ${loc.code}，该笔改单已全部处理完成`)
+        ok(`已归还到 ${loc.code}，该笔改单已全部处理完成`)
         setStep('scan')
         setTarget(null)
         await qc.invalidateQueries({ queryKey: ['pda-adjustments-pending'] })
         navigate('/pda/adjustments')
         return 'accepted'
       }
-      ok(`✓ 已归还到 ${loc.code}`)
+      ok(`已归还到 ${loc.code}`)
       setStep('scan')
       setTarget(null)
       await refetch()

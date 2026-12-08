@@ -14,18 +14,15 @@ import {
   Inbox, ArrowUpFromLine, ClipboardList, Shuffle,
   ClipboardCheck, Package, Scissors, ScanSearch, Truck, ArrowLeftRight,
   Undo2, PackageX, PencilLine, Smartphone, ShieldAlert, Ban, MoreHorizontal, ChevronDown,
-  Search, LogOut, Sun, Moon, MapPin, type LucideIcon,
+  Search, Settings, MapPin, Warehouse, type LucideIcon,
 } from 'lucide-react'
 import { useAuthStore } from '@/store/authStore'
-import { useThemeStore } from '@/store/themeStore'
 import { usePdaRole } from '@/hooks/usePdaRole'
 import { usePdaTodoCounts } from '@/hooks/usePdaTodoCounts'
 import type { PdaPerm } from '@/hooks/usePdaRole'
 import type { PdaTodoCounts } from '@/api/pda'
 import { PdaEmptyCard } from '@/components/pda/PdaEmptyState'
-import PdaDialog from '@/components/pda/PdaDialog'
 import SystemBrand from '@/components/shared/SystemBrand'
-import { Button } from '@/components/ui/button'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { performSessionLogout } from '@/lib/authSession'
 import { formatDisplayDateTime, beijingHour } from '@/lib/dateTime'
@@ -38,7 +35,7 @@ import { splitEndpoint } from '@/lib/pdaSplitRecovery'
 type OpTone = 'primary' | 'info' | 'neutral' | 'warning' | 'danger'
 
 const TONE_STYLES: Record<OpTone, { iconBg: string; iconColor: string }> = {
-  primary: { iconBg: 'bg-accent',         iconColor: 'text-accent-foreground' },
+  primary: { iconBg: 'bg-primary/10',     iconColor: 'text-primary' },
   info:    { iconBg: 'bg-info/10',        iconColor: 'text-info-ink' },
   neutral: { iconBg: 'bg-muted',          iconColor: 'text-foreground' },
   warning: { iconBg: 'bg-warning/10',     iconColor: 'text-warning-ink' },
@@ -81,6 +78,14 @@ const ALL_OPS: OpEntry[] = [
   { icon: Search,          label: '库存查询',   path: '/pda/inventory-query', perm: PERMISSIONS.INVENTORY_VIEW, tone: 'neutral', more: true },
 ]
 
+/** 系统设置不设业务权限门槛，统一收纳进「更多功能」，不在工作台外部重复展示设置内各项 */
+const SETTINGS_ENTRY: Pick<OpEntry, 'icon' | 'label' | 'path' | 'tone'> = {
+  icon: Settings,
+  label: '系统设置',
+  path: '/pda/settings',
+  tone: 'neutral',
+}
+
 /** 作业入口 path → todo-counts 计数 key。无可数待办的作业不映射（上架/分拣/拆分等扫码执行入口） */
 const OP_TODO_KEY: Partial<Record<string, keyof PdaTodoCounts>> = {
   '/pda/inbound':       'inbound',
@@ -100,8 +105,6 @@ const OP_TODO_KEY: Partial<Record<string, keyof PdaTodoCounts>> = {
 export default function PdaWorkbench() {
   const navigate = useNavigate()
   const user     = useAuthStore(s => s.user)
-  const resolvedTheme = useThemeStore(s => s.resolved)
-  const toggleLightDark = useThemeStore(s => s.toggleLightDark)
   // 问候语按北京时间分时段（不依赖设备时区——仓库 PDA 时间被改慢/改快不影响显示）
   const hour     = beijingHour()
   const greeting = hour < 12 ? '早上好' : hour < 18 ? '下午好' : '晚上好'
@@ -109,7 +112,7 @@ export default function PdaWorkbench() {
   const splitRecovery = usePdaSplitRecovery({ active: false })
   const hasSplitRecovery = splitRecovery.records.some(r => r.endpoint === splitEndpoint())
   const [moreOpen, setMoreOpen] = useState(false)
-  const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false)
+  const [now, setNow] = useState(() => new Date())
   // 订阅设备绑定与票据变化事件：登录后异步换票完成时立即刷新提示条，避免停在「设备授权将过期」
   const [, setBindingTick] = useState(0)
   useEffect(() => {
@@ -117,16 +120,24 @@ export default function PdaWorkbench() {
     window.addEventListener('pda:device-binding-change', onChange)
     return () => window.removeEventListener('pda:device-binding-change', onChange)
   }, [])
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(new Date()), 30_000)
+    return () => window.clearInterval(id)
+  }, [])
   const deviceCredential = getDeviceCredential()
   const deviceBound = !!deviceCredential
-  const deviceCode = deviceCredential?.deviceCode ?? ''
-  const sessionReady = !!getDeviceSession()
+  const deviceSession = getDeviceSession()
+  const sessionReady = !!deviceSession
   // 未绑定不查计数；禁用query仍可能保留缓存，展示也须使用同一绑定门。
   const { data: todoCounts } = usePdaTodoCounts(deviceBound)
 
   const allowedOps = ALL_OPS.filter(op => op.perms ? canAll(op.perms) : can(op.perm))
   const commonOps = allowedOps.filter(op => !op.more)
   const moreOps = allowedOps.filter(op => op.more)
+  const moreEntries: ReadonlyArray<Pick<OpEntry, 'icon' | 'label' | 'path' | 'tone'>> = [
+    ...(deviceBound && !permissionsMissing ? moreOps : []),
+    SETTINGS_ENTRY,
+  ]
 
   // 有权限且可数的作业待办列表（供顶部汇总条展示）
   const todoItems = allowedOps
@@ -140,44 +151,25 @@ export default function PdaWorkbench() {
     <div className="flex-1 bg-background">
       <div className="border-b border-border bg-card px-4 pt-[max(1rem,env(safe-area-inset-top))] pb-4">
         <div className="max-w-md mx-auto">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-2">
-              {/* 系统品牌（极序，产品门面恒为系统 Logo，不受公司 Logo 影响） */}
-              <SystemBrand variant="lockup" boxClassName="h-7 w-7 rounded-lg" wordmarkClassName="h-4" />
-            </div>
-            <div className="flex shrink-0 items-center gap-1.5">
-              <button
-                type="button"
-                onClick={toggleLightDark}
-                aria-label={resolvedTheme === 'dark' ? '切换为浅色模式' : '切换为深色模式'}
-                className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-[8px] border border-border px-2 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-safe:active:scale-95"
-              >
-                {resolvedTheme === 'dark' ? <Sun className="h-4 w-4" aria-hidden="true" /> : <Moon className="h-4 w-4" aria-hidden="true" />}
-              </button>
-              <button
-                type="button"
-                onClick={() => window.dispatchEvent(new Event('pda:check-update'))}
-                className="min-h-11 rounded-[8px] border border-border px-2.5 py-1 text-xs font-medium text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-safe:active:scale-95"
-              >
-                检查更新
-              </button>
-              <button
-                type="button"
-                onClick={() => setLogoutConfirmOpen(true)}
-                className="inline-flex min-h-11 items-center gap-1 rounded-[8px] border border-border px-2.5 py-1 text-xs font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-safe:active:scale-95"
-              >
-                <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-                换班/退出
-              </button>
-            </div>
+          <div className="flex items-center">
+            {/* 系统品牌（极序，产品门面恒为系统 Logo，不受公司 Logo 影响） */}
+            <SystemBrand variant="lockup" boxClassName="h-7 w-7 rounded-lg" wordmarkClassName="h-4" />
           </div>
           <div className="mt-1.5 flex items-center justify-between gap-2">
             <h1 className="min-w-0 break-words text-xl font-semibold text-foreground">{greeting}，{visibleAccountIdentity(user ?? {}).name}</h1>
-            <span className={`shrink-0 rounded-[6px] border px-2.5 py-0.5 text-xs font-semibold ${roleColor}`}>{roleLabel}</span>
+            <span className={`shrink-0 rounded-md border px-2.5 py-0.5 text-xs font-semibold ${roleColor}`}>{roleLabel}</span>
           </div>
-          <p className="mt-0.5 text-sm text-muted-foreground">
-            {formatDisplayDateTime(new Date())}
-          </p>
+          <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+            <p className="text-sm text-muted-foreground tabular-nums">
+              {formatDisplayDateTime(now)}
+            </p>
+            {deviceBound && deviceSession?.warehouseName && (
+              <span className="inline-flex max-w-[10rem] items-center gap-1 rounded-md bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground">
+                <Warehouse className="h-3 w-3 shrink-0" aria-hidden="true" />
+                <span className="truncate">{deviceSession.warehouseName}</span>
+              </span>
+            )}
+          </div>
         </div>
       </div>
 
@@ -210,7 +202,7 @@ export default function PdaWorkbench() {
                   key={op.path}
                   type="button"
                   onClick={() => navigate(op.path)}
-                  className="flex min-h-11 shrink-0 items-center gap-1.5 rounded-[8px] border border-border bg-muted/40 px-3 py-1.5 text-xs text-foreground motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="flex min-h-11 shrink-0 items-center gap-1.5 rounded-xl border border-border bg-muted/40 px-3 py-1.5 text-xs text-foreground motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   <span className="font-medium">{op.label}</span>
                   <span className="font-bold text-destructive-ink tabular-nums">{count > 99 ? '99+' : count}</span>
@@ -264,7 +256,7 @@ export default function PdaWorkbench() {
                       <span className={`relative flex h-12 w-12 items-center justify-center rounded-xl ${tone.iconBg}`}>
                         <Icon className={`h-6 w-6 ${tone.iconColor}`} aria-hidden="true" />
                         {count > 0 && (
-                          <span className="absolute -right-1.5 -top-1.5 flex h-5 min-w-5 items-center justify-center rounded-[6px] bg-destructive px-1 text-xs font-bold text-destructive-foreground tabular-nums">
+                          <span className="absolute -right-1.5 -top-1.5 flex h-5 min-w-5 items-center justify-center rounded-md bg-destructive px-1 text-xs font-bold text-destructive-foreground tabular-nums">
                             {count > 99 ? '99+' : count}
                           </span>
                         )}
@@ -274,90 +266,47 @@ export default function PdaWorkbench() {
                   )
                 })}
               </div>
-
-              {/* 更多（自主操作）：收进折叠区 */}
-              {moreOps.length > 0 && (
-                <div className="mt-3">
-                  <button
-                    type="button"
-                    aria-expanded={moreOpen}
-                    onClick={() => setMoreOpen(v => !v)}
-                    className="flex min-h-11 w-full items-center justify-center gap-1 rounded-xl border border-border bg-card px-3 py-2.5 text-sm text-muted-foreground motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  >
-                    <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
-                    更多功能
-                    <ChevronDown className={`h-4 w-4 transition-transform motion-reduce:transition-none ${moreOpen ? 'rotate-180' : ''}`} aria-hidden="true" />
-                  </button>
-                  {moreOpen && (
-                    <div className="mt-2 grid grid-cols-2 gap-3 min-[360px]:grid-cols-3">
-                      {moreOps.map(op => {
-                        const Icon = op.icon
-                        const tone = TONE_STYLES[op.tone]
-                        const count = OP_TODO_KEY[op.path] ? todoCounts?.[OP_TODO_KEY[op.path] as keyof PdaTodoCounts] ?? 0 : 0
-                        return (
-                          <button key={op.path} type="button" onClick={() => navigate(op.path)}
-                            className="flex flex-col items-center justify-center gap-2 rounded-2xl border border-border bg-card p-4 motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-                            <span className={`relative flex h-12 w-12 items-center justify-center rounded-xl ${tone.iconBg}`}>
-                              <Icon className={`h-6 w-6 ${tone.iconColor}`} aria-hidden="true" />
-                              {count > 0 && (
-                                <span className="absolute -right-1.5 -top-1.5 flex h-5 min-w-5 items-center justify-center rounded-[6px] bg-destructive px-1 text-xs font-bold text-destructive-foreground tabular-nums">
-                                  {count > 99 ? '99+' : count}
-                                </span>
-                              )}
-                            </span>
-                            <p className="text-sm font-medium text-foreground text-center leading-tight">{op.label}</p>
-                          </button>
-                        )
-                      })}
-                    </div>
-                  )}
-                </div>
-              )}
             </>
           )}
-          {/* 已绑定时入口收到底部：日常不打扰，换机/解绑时还找得到 */}
-          {deviceBound && (
+
+          {/* 更多功能（含自主操作与系统设置）：统一收纳至折叠区，外观/设备绑定/检查更新/换班退出均在系统设置内 */}
+          <div className="mt-3">
             <button
               type="button"
-              onClick={() => navigate('/pda/bind')}
-              className="mt-4 flex min-h-11 w-full items-center gap-1.5 rounded-xl border border-border bg-card px-3 py-2.5 text-left text-sm text-muted-foreground motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              aria-expanded={moreOpen}
+              onClick={() => setMoreOpen(v => !v)}
+              className="flex min-h-11 w-full items-center justify-center gap-1 rounded-xl border border-border bg-card px-3 py-2.5 text-sm text-muted-foreground motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
-              <Smartphone className="h-4 w-4" aria-hidden="true" />
-              设备绑定：{deviceCode}
+              <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
+              更多功能
+              <ChevronDown className={`h-4 w-4 transition-transform motion-reduce:transition-none ${moreOpen ? 'rotate-180' : ''}`} aria-hidden="true" />
             </button>
-          )}
+            {moreOpen && (
+              <div className="pda-collapse-enter mt-2 grid grid-cols-2 gap-3 min-[360px]:grid-cols-3">
+                {moreEntries.map(op => {
+                  const Icon = op.icon
+                  const tone = TONE_STYLES[op.tone]
+                  const count = OP_TODO_KEY[op.path] ? todoCounts?.[OP_TODO_KEY[op.path] as keyof PdaTodoCounts] ?? 0 : 0
+                  return (
+                    <button key={op.path} type="button" onClick={() => navigate(op.path)}
+                      className="flex flex-col items-center justify-center gap-2 rounded-2xl border border-border bg-card p-4 motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                      <span className={`relative flex h-12 w-12 items-center justify-center rounded-xl ${tone.iconBg}`}>
+                        <Icon className={`h-6 w-6 ${tone.iconColor}`} aria-hidden="true" />
+                        {count > 0 && (
+                          <span className="absolute -right-1.5 -top-1.5 flex h-5 min-w-5 items-center justify-center rounded-md bg-destructive px-1 text-xs font-bold text-destructive-foreground tabular-nums">
+                            {count > 99 ? '99+' : count}
+                          </span>
+                        )}
+                      </span>
+                      <p className="text-sm font-medium text-foreground text-center leading-tight">{op.label}</p>
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+          </div>
         </div>
       </div>
-
-      {logoutConfirmOpen && (
-        <PdaDialog
-          title="退出当前账号"
-          description="退出后将返回操作员登录页，下一位同事可直接登录作业。"
-          onDismiss={() => setLogoutConfirmOpen(false)}
-          footer={
-            <div className="flex gap-2">
-              <Button variant="outline" size="lg" className="min-h-11 flex-1" onClick={() => setLogoutConfirmOpen(false)}>
-                取消
-              </Button>
-              <Button
-                variant="destructive"
-                size="lg"
-                className="min-h-11 flex-1"
-                onClick={() => {
-                  setLogoutConfirmOpen(false)
-                  performSessionLogout()
-                }}
-              >
-                确认退出
-              </Button>
-            </div>
-          }
-        >
-          <p className="text-sm text-foreground">
-            当前操作员：<span className="font-semibold">{visibleAccountIdentity(user ?? {}).name}</span>
-          </p>
-        </PdaDialog>
-      )}
     </div>
   )
 }

@@ -323,7 +323,7 @@ export default function PdaPackPage() {
     // 之前的写法让 submitAdd 在 kind=success 也发一次，第三条路径会**双提示**
     //（hook 先 recovered:true 回调、run 再返回 success）——所以收敛到这一个回调里发。
     onConfirmed: async (data) => {
-      if (data) ok(`✓ 本次装箱 ${data.addedQty ?? data.qty} ${data.unit}（该来源累计 ${data.qty} ${data.unit}）`)
+      if (data) ok(`本次装箱 ${data.addedQty ?? data.qty} ${data.unit}（该来源累计 ${data.qty} ${data.unit}）`)
       refetch()
     },
     resolveServerState: async ({ record }) => {
@@ -749,7 +749,7 @@ export default function PdaPackPage() {
   if (!task && !routeTaskId) {
     if (noticePendingAction) return (
       <div className="min-h-screen bg-background">
-        <PdaHeader title="打包作业" backLabel="返回工作台" onBack={() => navigate('/pda')} />
+        <PdaHeader title="打包作业" backLabel="← 工作台" onBack={() => navigate('/pda')} />
         <div className="mx-auto max-w-md space-y-3 p-4">{recoveryNotice}</div>
       </div>
     )

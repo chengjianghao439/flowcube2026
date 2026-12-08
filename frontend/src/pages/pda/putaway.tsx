@@ -16,7 +16,7 @@ import PdaCard from '@/components/pda/PdaCard'
 import PdaOverviewText from '@/components/pda/PdaOverviewText'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
 import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
-import PdaEmptyState, { PdaEmptyCard, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
+import PdaEmptyState, { PdaEmptyCard, PdaListSkeleton, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { usePdaFlow } from '@/hooks/usePdaFlow'
 import PdaFlowSteps from '@/components/pda/PdaFlowSteps'
@@ -39,7 +39,7 @@ function PutawaySelectStep() {
   const { flash, ok, err } = usePdaFeedback()
   const [scanning, setScanning] = useState(false)
 
-  const { data, isLoading, isError, refetch } = useQuery({
+  const { data, isLoading, isFetching, isError, refetch } = useQuery({
     queryKey: ['pda-putaway-tasks'],
     refetchOnMount: 'always',
     queryFn: () => getInboundTasksApi({ page: 1, pageSize: 200, status: [2, 3] }).then(r => r?.list ?? []),
@@ -89,13 +89,13 @@ function PutawaySelectStep() {
         title="扫码上架"
         subtitle={tasks.length > 0 ? `${tasks.length} 单待上架 · 扫条码直达或选单` : '扫待上架条码直达，或选单进入'}
         onBack={() => navigate('/pda')}
-        right={<PdaRefreshButton onRefresh={() => { void refetch() }} />}
+        right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />}
       />
       <PdaFlash flash={flash} />
 
       <div className="flex-1 overflow-y-auto">
-        <div className="max-w-md mx-auto px-4 py-4 space-y-3">
-          {isLoading && <PdaLoading className="h-32" />}
+        <div className="max-w-md mx-auto px-4 py-4 pb-[max(1.5rem,var(--pda-padding-bottom,0px))] space-y-3">
+          {isLoading && <PdaListSkeleton />}
           {isError && <PdaQueryError onRetry={() => { void refetch() }} />}
           {!isLoading && !isError && tasks.length === 0 && (
             <PdaEmptyCard
@@ -284,7 +284,7 @@ function PutawayRunner({ taskId, task }: { taskId: number; task: InboundTask }) 
                   <span>已上架 {storedContainers} / 共 {totalContainers} 箱 ({progressPct}%)</span>
                 </div>
                 <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
-                  <div className="h-full rounded-full bg-primary transition-all motion-reduce:transition-none" style={{ width: `${progressPct}%` }} />
+                  <div className={`h-full rounded-full transition-all motion-reduce:transition-none ${progressPct >= 100 ? 'bg-success' : 'bg-primary'}`} style={{ width: `${progressPct}%` }} />
                 </div>
               </div>
             )}
@@ -322,7 +322,7 @@ function PutawayRunner({ taskId, task }: { taskId: number; task: InboundTask }) 
           ) : (
             <PdaCard className="space-y-2.5">
               <div className="flex items-start gap-2.5">
-                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-accent text-accent-foreground">
+                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary">
                   <ScanLine className="h-4 w-4" />
                 </span>
                 <div className="min-w-0">

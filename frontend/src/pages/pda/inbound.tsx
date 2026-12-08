@@ -14,7 +14,7 @@ import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import type { StatusTone } from '@/lib/statusTone'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
-import { PdaEmptyCard, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
+import { PdaEmptyCard, PdaListSkeleton, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { qty as formatQty } from '@/lib/format'
 import { roundQuantity } from '@/lib/qtyStep'
 /** 1待收货 2收货中 3待上架 4已完成 5已取消 */
@@ -51,7 +51,7 @@ function InboundCard({ task, onTap, onPutaway }: { task:InboundTask; onTap:()=>v
         {task.status !== 1 && (
           <div>
             <div className="flex justify-between text-xs text-muted-foreground mb-1"><span>收货进度</span><span className="tabular-nums">{pct}%</span></div>
-            <div className="h-1.5 rounded-full bg-muted"><div className="h-1.5 rounded-full transition-all motion-reduce:transition-none" style={{width:`${pct}%`,background:'hsl(var(--primary))'}} /></div>
+            <div className="h-1.5 rounded-full bg-muted"><div className={`h-1.5 rounded-full transition-all motion-reduce:transition-none ${pct >= 100 ? 'bg-success' : 'bg-primary'}`} style={{ width: `${pct}%` }} /></div>
           </div>
         )}
         <Button size="pda" className="w-full" variant={isReady ? 'outline' : 'default'} onClick={onTap}>
@@ -68,7 +68,7 @@ function InboundCard({ task, onTap, onPutaway }: { task:InboundTask; onTap:()=>v
 export default function PdaInboundPage() {
   const navigate = useNavigate()
   const isOnline = useNetworkStatus() === 'online'
-  const { data, isLoading, isError, refetch } = useQuery({
+  const { data, isLoading, isFetching, isError, refetch } = useQuery({
     queryKey: ['pda-inbound-tasks'],
     // 重进列表必须立刻取最新数据（2026-09-17 验收 ISSUE-017：新派发单据长时间看不到）
     refetchOnMount: 'always',
@@ -80,13 +80,19 @@ export default function PdaInboundPage() {
 
   return (
     <div className="min-h-screen bg-background">
-      <PdaHeader title="收货订单" onBack={() => navigate('/pda')} right={<PdaRefreshButton onRefresh={() => refetch()} />} />
-      <div className="max-w-md mx-auto px-4 py-5 space-y-4">
-        {!isError && <p className="text-xs text-muted-foreground">{tasks.length} 个待处理任务</p>}
-        {isLoading && <PdaLoading className="h-32" />}
+      <PdaHeader title="收货订单" onBack={() => navigate('/pda')} right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />} />
+      <div className="max-w-md mx-auto px-4 py-4 pb-[max(1.5rem,var(--pda-padding-bottom,0px))] space-y-3">
+        {!isLoading && !isError && tasks.length > 0 && (
+          <p className="text-xs text-muted-foreground tabular-nums">{tasks.length} 个待处理任务</p>
+        )}
+        {isLoading && <PdaListSkeleton />}
         {isError && <PdaQueryError onRetry={() => { void refetch() }} />}
         {!isLoading && !isError && tasks.length===0 && (
-          <PdaEmptyCard icon={<Inbox className="h-12 w-12 text-muted-foreground" />} title="暂无收货任务" />
+          <PdaEmptyCard
+            icon={<Inbox className="h-12 w-12 text-muted-foreground" />}
+            title="暂无收货任务"
+            description="请在 ERP 端下发收货订单并提交到 PDA"
+          />
         )}
         {!isError && tasks.map((t:InboundTask) => (
           <InboundCard key={t.id} task={t}

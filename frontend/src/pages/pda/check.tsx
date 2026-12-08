@@ -17,7 +17,7 @@ import PdaCard from '@/components/pda/PdaCard'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
 import PdaFlash from '@/components/pda/PdaFlash'
 import PdaDoneView from '@/components/pda/PdaDoneView'
-import { PdaEmptyCard, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
+import { PdaEmptyCard, PdaListSkeleton, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { Button } from '@/components/ui/button'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { getTasksApi, getTaskByIdApi, submitCheckScanApi } from '@/api/warehouse-tasks'
@@ -50,7 +50,7 @@ function TaskSelectStep({
 }) {
   const navigate = useNavigate()
   const isOnline = useNetworkStatus() === 'online'
-  const { data, isLoading, isError, refetch } = useQuery({
+  const { data, isLoading, isFetching, isError, refetch } = useQuery({
     queryKey: ['pda-check-tasks'],
     // 重进列表必须立刻取最新数据（2026-09-17 验收 ISSUE-017：新派发单据长时间看不到）
     refetchOnMount: 'always',
@@ -66,12 +66,12 @@ function TaskSelectStep({
         title="选择复核任务"
         subtitle={`${tasks.length} 个待复核`}
         onBack={() => navigate('/pda')}
-        right={<PdaRefreshButton onRefresh={() => { void refetch() }} />}
+        right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />}
       />
       <div className="flex-1 overflow-y-auto">
-        <div className="max-w-md mx-auto px-4 py-4 space-y-3">
+        <div className="max-w-md mx-auto px-4 py-4 pb-[max(1.5rem,var(--pda-padding-bottom,0px))] space-y-3">
 
-          {isLoading && <PdaLoading className="h-40" />}
+          {isLoading && <PdaListSkeleton />}
           {isError && <PdaQueryError onRetry={() => { void refetch() }} />}
           {!isLoading && !isError && tasks.length === 0 && (
             <PdaEmptyCard icon={<CircleCheck className="h-12 w-12 text-muted-foreground" />} title="暂无待复核任务" description="分拣完成后自动出现在这里" />
@@ -107,7 +107,7 @@ function CheckItemRow({ item }: { item: CheckItem }) {
           <PdaProductIdentity code={item.productCode} name={item.productName} view="detail" />
         </div>
         {done
-          ? <SoftStatusLabel label="✓ 已核齐" tone="success" className="ml-2 shrink-0" />
+          ? <SoftStatusLabel label="已核齐" tone="success" className="ml-2 shrink-0" />
           : null}
       </div>
 
@@ -190,14 +190,14 @@ export default function PdaCheckPage() {
         setPackTaskId(null)
         setAllChecked(true)
         setStep('done')
-        ok('✓ 复核完成')
+        ok('复核完成')
         // 回执确认与目标阶段读取各自独立；读取失败不能从离线缓存提供交接。
         try {
           const latest = await getTaskByIdApi(taskId, { skipGlobalError: true })
           if (currentTaskId.current === taskId && latest.id === taskId && latest.status === WT_STATUS.PACKING) setPackTaskId(taskId)
         } catch { /* 原复核结果保持，下一步等待服务端重新核对。 */ }
       } else {
-        ok('✓ 已复核，继续扫下一件')
+        ok('已复核，继续扫下一件')
       }
     },
     resolveServerState: async () => {
@@ -406,7 +406,7 @@ export default function PdaCheckPage() {
       <PdaFlash flash={flash} />
 
       <div className="flex-1 overflow-y-auto">
-        <div className="max-w-md mx-auto px-4 py-4 space-y-3">
+        <div className="max-w-md mx-auto px-4 py-4 pb-[max(1.5rem,var(--pda-padding-bottom,0px))] space-y-3">
           {recoveryNotice}
 
           {taskLoading && <PdaLoading className="h-40" />}
@@ -414,7 +414,7 @@ export default function PdaCheckPage() {
             <CheckItemRow key={item.id} item={item} />
           ))}
           {!taskLoading && items.length > 0 && linesDone && (
-            <p className="text-center text-xs text-success-ink font-medium">✓ 各明细实核数量与拣货数量一致</p>
+            <p className="text-center text-xs text-success-ink font-medium">各明细实核数量与拣货数量一致</p>
           )}
         </div>
       </div>

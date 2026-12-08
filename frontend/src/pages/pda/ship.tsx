@@ -16,7 +16,7 @@ import PdaSection from '@/components/pda/PdaSection'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
 import PdaDialog from '@/components/pda/PdaDialog'
 import PdaFlash from '@/components/pda/PdaFlash'
-import { PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
+import { PdaEmptyCard, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { Button } from '@/components/ui/button'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { getPackageByBarcodeApi, getPackagesApi } from '@/api/packages'
@@ -351,7 +351,7 @@ export default function PdaShipPage() {
   )
 
   if (info && doneTaskId === info.warehouseTaskId) return (
-    <div className="flex min-h-dvh flex-col items-center justify-center bg-background px-6 pt-[max(1.5rem,env(safe-area-inset-top))] pb-[max(1.5rem,env(safe-area-inset-bottom))] text-center">
+    <div className="pda-min-h-viewport flex flex-col items-center justify-center bg-background px-6 pt-[max(1.5rem,env(safe-area-inset-top))] pb-[max(1.5rem,env(safe-area-inset-bottom))] text-center">
       {recoveryNotice}
       <Truck className="h-16 w-16 text-primary mb-6" aria-hidden="true" />
       <h2 className="text-2xl font-bold text-foreground">本任务出库完成！</h2>
@@ -390,8 +390,8 @@ export default function PdaShipPage() {
         title="出库确认"
         onBack={() => navigate('/pda')}
         right={!info
-          ? <PdaRefreshButton onRefresh={() => { void returnOutQuery.refetch() }} />
-          : <PdaRefreshButton onRefresh={() => { void refreshActiveTask() }} />}
+          ? <PdaRefreshButton loading={returnOutQuery.isFetching} onRefresh={() => returnOutQuery.refetch()} />
+          : <PdaRefreshButton loading={loading} onRefresh={() => refreshActiveTask()} />}
       />
 
       <PdaFlash flash={flash} />
@@ -404,6 +404,20 @@ export default function PdaShipPage() {
 
           {!info && returnOutQuery.isError && (
             <PdaQueryError onRetry={() => { void returnOutQuery.refetch() }} />
+          )}
+
+          {!info && !loading && !returnOutQuery.isLoading && !returnOutQuery.isError && returnOutTasks.length === 0 && (
+            <PdaEmptyCard
+              icon={<Truck className="h-12 w-12 text-muted-foreground" />}
+              title="扫描物流码或箱码出库"
+              description="请逐箱扫描本任务全部物流码或箱码，核对每箱所装商品后再确认出库；退货出库任务会自动显示在这里"
+            />
+          )}
+
+          {!info && returnOutTasks.length > 0 && (
+            <p className="px-0.5 text-xs leading-5 text-muted-foreground">
+              请逐箱扫描本任务全部物流码或箱码，核对每箱所装商品后再确认出库
+            </p>
           )}
 
           {/* 待出库的退货任务：没有包裹/物流箱码，只能从这里出库。扫到箱码后让位给单据详情。 */}
@@ -511,7 +525,7 @@ export default function PdaShipPage() {
                             type="button"
                             size="sm"
                             variant="outline"
-                            className="h-8 text-xs"
+                            className="min-h-11 px-3 text-xs"
                             disabled={loading || shipMut.isPending}
                             onClick={() => { void refreshActiveTask() }}
                           >
@@ -553,7 +567,7 @@ export default function PdaShipPage() {
                             <div key={`${lastScannedPkg.id}-cur-${item.id}-${item.labelBarcode ?? ''}`} className="flex items-center justify-between text-xs border-b border-border/40 pb-1.5 last:border-0 last:pb-0">
                               <div className="min-w-0">
                                 <PdaProductIdentity code={item.productCode} name={item.productName} view="detail" />
-                                {item.labelBarcode && <p className="font-mono text-[11px] text-muted-foreground">标签：{item.labelBarcode}</p>}
+                                {item.labelBarcode && <p className="font-mono text-xs text-muted-foreground">标签：{item.labelBarcode}</p>}
                               </div>
                               <span className="font-bold tabular-nums text-primary shrink-0 ml-2">{formatQty(item.qty)}{item.unit}</span>
                             </div>
@@ -613,7 +627,7 @@ export default function PdaShipPage() {
                               <div key={`${pkg.id}-${item.id}-${item.labelBarcode ?? ''}`} className="flex items-center justify-between text-xs">
                                 <div className="min-w-0">
                                   <PdaProductIdentity code={item.productCode} name={item.productName} view="detail" />
-                                  {item.labelBarcode && <p className="font-mono text-[11px] text-muted-foreground">标签：{item.labelBarcode}</p>}
+                                  {item.labelBarcode && <p className="font-mono text-xs text-muted-foreground">标签：{item.labelBarcode}</p>}
                                 </div>
                                 <span className="font-semibold text-foreground shrink-0 ml-2">
                                   {formatQty(item.qty)}<span className="text-muted-foreground ml-0.5">{item.unit}</span>
@@ -666,7 +680,6 @@ export default function PdaShipPage() {
                     : '确认本任务出库'}
           </Button>
         ) : null}
-        <p className="pb-1 text-xs text-muted-foreground">请逐箱扫描本任务全部物流码或箱码，核对每箱所装商品后再确认出库</p>
         <PdaScanner onScan={handleScan} placeholder="扫描物流码或箱码" busy={loading || shipMut.isPending} disabled={loading || shipMut.isPending || shipAction.submitBlocked} />
         {shipMut.isPending && <div className="flex items-center justify-center gap-2 py-1"><PdaLoading size={16} /><span className="text-xs text-muted-foreground">出库中…</span></div>}
       </PdaBottomBar>

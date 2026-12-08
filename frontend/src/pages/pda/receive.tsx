@@ -98,7 +98,7 @@ function ProductCard({
           <div className="min-w-0">
             <PdaProductIdentity code={product.productCode} name={product.productName} view="overview" />
           </div>
-          <span className={`shrink-0 rounded-[6px] px-2 py-0.5 text-xs font-semibold tabular-nums ${product.remainingQty > 0 ? 'bg-accent text-accent-foreground' : 'bg-success/10 text-success-ink'}`}>
+          <span className={`shrink-0 rounded-md px-2 py-0.5 text-xs font-semibold tabular-nums ${product.remainingQty > 0 ? 'bg-primary/10 text-primary' : 'bg-success/10 text-success-ink'}`}>
             剩余 {product.remainingQty}
           </span>
         </div>
@@ -447,7 +447,7 @@ function ReceiveRunner({ task, readError, onRetry }: { task: InboundTask; readEr
         backLabel="← 收货订单"
         onBack={() => navigate('/pda/inbound')}
         right={(task.putawaySummary?.waitingContainers ?? 0) > 0 ? (
-          <Button type="button" size="sm" variant="outline" onClick={() => navigate(`/pda/putaway/${task.id}`)}>
+          <Button type="button" size="sm" variant="outline" className="whitespace-nowrap px-2.5" onClick={() => navigate(`/pda/putaway/${task.id}`)}>
             去上架 ({task.putawaySummary?.waitingContainers})
           </Button>
         ) : <span className="text-xs text-muted-foreground">收货</span>}
@@ -560,12 +560,12 @@ function ReceiveRunner({ task, readError, onRetry }: { task: InboundTask; readEr
                   value={batchNo} onChange={e => setBatchNo(e.target.value)} maxLength={50} />
                 <div className="flex items-center gap-2">
                   <span className="w-16 shrink-0 text-xs text-muted-foreground">生产日期</span>
-                  <input data-scanner-manual="true" type="date" className="min-h-11 flex-1 rounded-md border border-input bg-background px-3 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  <input data-scanner-manual="true" type="date" className="min-h-11 min-w-0 flex-1 rounded-xl border border-input bg-background px-3 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     aria-label="生产日期" value={mfgDate} onChange={e => setMfgDate(e.target.value)} />
                 </div>
                 <div className="flex items-center gap-2">
                   <span className="w-16 shrink-0 text-xs text-muted-foreground">效期至</span>
-                  <input data-scanner-manual="true" type="date" className="min-h-11 flex-1 rounded-md border border-input bg-background px-3 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  <input data-scanner-manual="true" type="date" className="min-h-11 min-w-0 flex-1 rounded-xl border border-input bg-background px-3 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     aria-label="效期至" value={expDate} onChange={e => setExpDate(e.target.value)} />
                 </div>
                 <p className="text-xs text-muted-foreground">商品维护了保质期天数时，只填生产日期即可自动算效期</p>
@@ -669,12 +669,12 @@ export default function PdaReceivePage() {
   }
 
   const recoveryNotice = <PdaInboundReceiptNotice taskId={taskId} operation="receive" />
-  if (isError && !task) return <div className="min-h-screen bg-background"><PdaHeader title="收货" onBack={() => navigate('/pda/inbound')} />{recoveryNotice}<div className="mx-auto max-w-md p-4"><PdaQueryError onRetry={() => { void refetch() }} /></div></div>
+  if (isError && !task) return <div className="min-h-screen bg-background"><PdaHeader title="收货登记" onBack={() => navigate('/pda/inbound')} />{recoveryNotice}<div className="mx-auto max-w-md p-4"><PdaQueryError onRetry={() => { void refetch() }} /></div></div>
 
   if (isLoading || !task) {
     return (
       <div className="min-h-screen bg-background">
-        <PdaHeader title="收货" onBack={() => navigate('/pda/inbound')} />{recoveryNotice}
+        <PdaHeader title="收货登记" onBack={() => navigate('/pda/inbound')} />{recoveryNotice}
         <PdaLoading className="h-40 mt-8" />
       </div>
     )

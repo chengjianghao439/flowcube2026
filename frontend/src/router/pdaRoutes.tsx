@@ -20,6 +20,7 @@ import {
   PdaPlasticBoxPage,
   PdaSplitRecoveryPage,
   PdaBindPage,
+  PdaSettingsPage,
   PdaShipPage,
   PdaSortPage,
   PdaSaleReturnListPage,
@@ -70,9 +71,9 @@ export function pdaRoutes() {
               <Route path="fill" element={<PdaRoutePermission title="塑料盒放货" required={[PERMISSIONS.INVENTORY_CONTAINER_SPLIT]}><PdaFillPage /></PdaRoutePermission>} />
               <Route path="stockcheck/:id" element={<PdaRoutePermission title="扫码盘点" required={[PERMISSIONS.STOCKCHECK_VIEW]}><PdaStockcheckPage /></PdaRoutePermission>} />
               <Route path="stockcheck" element={<PdaRoutePermission title="扫码盘点" required={[PERMISSIONS.STOCKCHECK_VIEW]}><PdaStockcheckPage /></PdaRoutePermission>} />
-              {/* 设备绑定不挂业务权限：任何能登录 PDA 的操作员都要能绑定，
-                  否则会陷入「没绑定 → 请求被拒 → 绑不了」的死结 */}
+              {/* 设备绑定与系统设置不挂业务权限：任何能登录 PDA 的操作员都要能绑定和调整本机设置 */}
               <Route path="bind" element={<PdaBindPage />} />
+              <Route path="settings" element={<PdaSettingsPage />} />
               <Route path="pending-requests" element={<PdaRoutePermission title="待确认操作" required={[]}><PdaPendingRequestsPage /></PdaRoutePermission>} />
               <Route path="ship/:id" element={<PdaRoutePermission title="出库确认" required={[PERMISSIONS.WAREHOUSE_TASK_SHIP]}><PdaShipPage /></PdaRoutePermission>} />
               <Route path="ship" element={<PdaRoutePermission title="出库确认" required={[PERMISSIONS.WAREHOUSE_TASK_SHIP]}><PdaShipPage /></PdaRoutePermission>} />

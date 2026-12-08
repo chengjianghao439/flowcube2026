@@ -23,7 +23,8 @@ import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { WT_PRIORITY_TONE, WT_STATUS_TONE } from '@/constants/warehouseTaskStatus'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
-import { PdaEmptyCard, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
+import PdaSegmentedControl from '@/components/pda/PdaSegmentedControl'
+import { PdaEmptyCard, PdaListSkeleton, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { qty as formatQty } from '@/lib/format'
 
 // ─── 常量 ─────────────────────────────────────────────────────────────────────
@@ -57,8 +58,8 @@ function TaskCard({ task, onStart, starting }: { task: MyTask; onStart: () => vo
             <span className="tabular-nums">{formatQty(task.totalPicked)} / {formatQty(task.totalRequired)} ({pct}%)</span>
           </div>
           <div className="h-1.5 rounded-full bg-muted">
-            <div className="h-1.5 rounded-full transition-all motion-reduce:transition-none"
-              style={{ width: `${pct}%`, background: pct >= 100 ? 'hsl(var(--success))' : 'hsl(var(--primary))' }} />
+            <div className={`h-1.5 rounded-full transition-all motion-reduce:transition-none ${pct >= 100 ? 'bg-success' : 'bg-primary'}`}
+              style={{ width: `${pct}%` }} />
           </div>
         </div>
         <Button size="pda" className="w-full" disabled={starting} onClick={onStart}>
@@ -100,7 +101,7 @@ function SkuCard({ sku, tasksById, onTaskSelect, startingId }: {
           <div className="min-w-0 flex-1">
             <PdaProductIdentity code={sku.productCode} name={sku.productName} view="overview" />
           </div>
-          <span className={`shrink-0 rounded-lg px-2 py-1 text-right text-xs font-semibold tabular-nums ${done ? 'bg-success/10 text-success-ink' : 'bg-accent text-accent-foreground'}`}>
+          <span className={`shrink-0 rounded-md px-2 py-1 text-right text-xs font-semibold tabular-nums ${done ? 'bg-success/10 text-success-ink' : 'bg-primary/10 text-primary'}`}>
             {done ? '已拣齐' : <>还需拣 {formatQty(remaining)} {sku.unit}</>}
           </span>
         </div>
@@ -116,8 +117,8 @@ function SkuCard({ sku, tasksById, onTaskSelect, startingId }: {
           <span className="shrink-0 tabular-nums text-muted-foreground">涉及 {sku.orderCount} 单</span>
         </div>
         <div className="mt-2 h-1.5 rounded-full bg-muted">
-          <div className="h-1.5 rounded-full transition-all motion-reduce:transition-none"
-            style={{ width: `${pct}%`, background: done ? 'hsl(var(--success))' : 'hsl(var(--primary))' }} />
+          <div className={`h-1.5 rounded-full transition-all motion-reduce:transition-none ${done ? 'bg-success' : 'bg-primary'}`}
+            style={{ width: `${pct}%` }} />
         </div>
         <p className="mt-2 text-right text-xs font-medium text-primary">
           {sku.taskIds.length === 0 ? '暂无关联任务' : multipleTasks ? (expanded ? '收起任务' : '选择任务') : '进入拣货'}
@@ -162,7 +163,7 @@ export default function PdaPickingPage() {
   const isOnline = useNetworkStatus() === 'online'
 
   // ── 任务列表 ────────────────────────────────────────────────────────────────
-  const { data, isLoading, isError, refetch } = useQuery({
+  const { data, isLoading, isFetching, isError, refetch } = useQuery({
     queryKey: ['pda-my-tasks'],
     queryFn: () => getMyTasksApi().then(r => r ?? []),
     // 按当前视图与在线态按需轮询，避免离线空转与 sku 视图并发双轮询
@@ -176,7 +177,7 @@ export default function PdaPickingPage() {
   const tasks = data ?? []
   const tasksById = new Map(tasks.map(task => [task.id, task]))
 
-  const { data: skuData, isLoading: skuLoading, isError: skuError } = useQuery({
+  const { data: skuData, isLoading: skuLoading, isFetching: skuFetching, isError: skuError } = useQuery({
     queryKey: ['pda-my-task-sku-summary'],
     queryFn: () => getMyTaskSkuSummaryApi().then(r => r ?? []),
     enabled: viewMode === 'sku',
@@ -240,23 +241,33 @@ export default function PdaPickingPage() {
     <div className="min-h-screen bg-background">
       <PdaHeader title="拣货任务"
         onBack={() => navigate('/pda')}
-        right={<PdaRefreshButton onRefresh={() => { void refreshAll() }} />}
+        right={<PdaRefreshButton loading={isFetching || skuFetching} onRefresh={() => refreshAll()} />}
       />
       <PdaFlash flash={flash} />
 
       {/* 视图切换 */}
-      <div className="flex gap-2 px-4 py-2 max-w-md mx-auto">
-        <Button type="button" aria-pressed={viewMode === 'sku'} size="lg" variant={viewMode === 'sku' ? 'default' : 'outline'} className="px-3 flex-1" onClick={() => setViewMode('sku')}>商品列表</Button>
-        <Button type="button" aria-pressed={viewMode === 'order'} size="lg" variant={viewMode === 'order' ? 'default' : 'outline'} className="px-3 flex-1" onClick={() => setViewMode('order')}>订单列表</Button>
+      <div className="px-4 pt-3 pb-2 max-w-md mx-auto">
+        <PdaSegmentedControl
+          value={viewMode}
+          onChange={setViewMode}
+          ariaLabel="拣货任务视图"
+          options={[
+            { value: 'sku', label: '商品列表' },
+            { value: 'order', label: '订单列表' },
+          ]}
+        />
       </div>
 
-      <div className="max-w-md mx-auto px-4 pb-8 space-y-3">
-        <p className="text-xs text-muted-foreground">
-          {viewMode === 'sku' ? `${skuList.length} 个 SKU` : `${tasks.length} 个任务`}
-        </p>
+      <div className="max-w-md mx-auto px-4 pt-1 pb-[max(1.5rem,var(--pda-padding-bottom,0px))] space-y-3">
+        {!isLoading && !(viewMode === 'sku' && skuLoading) && !isError && !(viewMode === 'sku' && skuError)
+          && (viewMode === 'sku' ? skuList.length > 0 : tasks.length > 0) && (
+          <p className="text-xs text-muted-foreground tabular-nums">
+            {viewMode === 'sku' ? `${skuList.length} 个 SKU` : `${tasks.length} 个任务`}
+          </p>
+        )}
 
         {/* 加载中 */}
-        {(isLoading || (viewMode === 'sku' && skuLoading)) && <PdaLoading className="h-32" />}
+        {(isLoading || (viewMode === 'sku' && skuLoading)) && <PdaListSkeleton />}
 
         {/* 加载失败 */}
         {(isError || (viewMode === 'sku' && skuError)) && (

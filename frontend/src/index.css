@@ -191,6 +191,7 @@
 :where(:root) body:not(:has(:where(.pda-root,#pda-username))) .fc-button.bg-primary { background-color:hsl(var(--primary-action)); }
 :where(:root) body:not(:has(:where(.pda-root,#pda-username))) .fc-button.bg-primary:is(:hover,:active):not(:disabled) { background-color:hsl(var(--primary-hover)); }
 :where(:root) body:not(:has(:where(.pda-root,#pda-username))) .fc-button.bg-destructive:is(:hover,:active):not(:disabled) {
+  background-color:hsl(var(--destructive));
   background-color:color-mix(in srgb,hsl(var(--destructive)) 86%,black);
 }
 :where(:root) body:not(:has(:where(.pda-root,#pda-username))) :is(.fc-dialog,.fc-app-dialog) { border-radius:var(--radius-dialog); box-shadow:var(--shadow-popover); }
@@ -198,6 +199,7 @@
 /* 共用表格与普通明细表头使用相同的不透明底色。 */
 .data-table-header-surface,
 .data-table-header {
+  background-color: hsl(var(--muted));
   background-color: color-mix(in srgb, hsl(var(--muted)) 30%, hsl(var(--card)) 70%);
 }
 
@@ -376,8 +378,195 @@
   animation: pda-flash-in 150ms ease-out;
 }
 
+/* PDA 全局页面进入/退出平滑过渡（仅使用 GPU 合成属性 transform + opacity，兼容旧版 WebView） */
+@keyframes pda-page-enter-forward {
+  from {
+    opacity: 0;
+    transform: translate3d(28px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes pda-page-exit-forward {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(-20px, 0, 0);
+  }
+}
+
+@keyframes pda-page-enter-back {
+  from {
+    opacity: 0;
+    transform: translate3d(-20px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes pda-page-exit-back {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(28px, 0, 0);
+  }
+}
+
+@keyframes pda-page-enter-fade {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes pda-page-exit-fade {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+
+@keyframes pda-dialog-overlay-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes pda-dialog-panel-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.pda-page-transition-host {
+  position: relative;
+}
+
+/* 仅在过渡动画的 220ms 窗口内裁切横向溢出，避免旧 WebView (<90) 出现横向滚动条，
+   动画结束后立即移除该类以保证内部 PdaHeader / PdaBottomBar 的 position: sticky 正常工作 */
+.pda-page-transitioning {
+  overflow-x: hidden;
+}
+
+/* 使用 animation-fill-mode: backwards，动画结束后不残留 transform，不破坏内部 sticky/fixed 定位 */
+.pda-page-enter-forward {
+  animation: pda-page-enter-forward 220ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+.pda-page-enter-back {
+  animation: pda-page-enter-back 210ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+.pda-page-enter-fade {
+  animation: pda-page-enter-fade 200ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+.pda-page-exit-layer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  overflow: hidden;
+  pointer-events: none;
+  background: hsl(var(--background));
+}
+
+.pda-page-exit-forward {
+  z-index: 0;
+  animation: pda-page-exit-forward 180ms cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+
+.pda-page-exit-back {
+  z-index: 25;
+  animation: pda-page-exit-back 180ms cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+
+.pda-page-exit-fade {
+  z-index: 0;
+  animation: pda-page-exit-fade 150ms ease-out forwards;
+}
+
+.pda-dialog-overlay-enter {
+  animation: pda-dialog-overlay-in 160ms ease-out backwards;
+}
+
+.pda-dialog-panel-enter {
+  animation: pda-dialog-panel-in 200ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+@keyframes pda-collapse-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.pda-collapse-enter {
+  animation: pda-collapse-enter 180ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+@keyframes pda-scan-pulse-ok {
+  0% {
+    border-color: hsl(var(--success));
+    box-shadow: 0 0 0 0 hsl(var(--success) / 0.42);
+  }
+  100% {
+    box-shadow: 0 0 0 7px hsl(var(--success) / 0);
+  }
+}
+
+@keyframes pda-scan-pulse-err {
+  0% {
+    border-color: hsl(var(--destructive));
+    box-shadow: 0 0 0 0 hsl(var(--destructive) / 0.45);
+  }
+  100% {
+    box-shadow: 0 0 0 7px hsl(var(--destructive) / 0);
+  }
+}
+
+.pda-scan-pulse-ok {
+  animation: pda-scan-pulse-ok 380ms ease-out;
+}
+
+.pda-scan-pulse-err {
+  animation: pda-scan-pulse-err 420ms ease-out;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .pda-flash-enter {
+  .pda-flash-enter,
+  .pda-page-enter-forward,
+  .pda-page-enter-back,
+  .pda-page-enter-fade,
+  .pda-page-exit-forward,
+  .pda-page-exit-back,
+  .pda-page-exit-fade,
+  .pda-dialog-overlay-enter,
+  .pda-dialog-panel-enter,
+  .pda-collapse-enter,
+  .pda-scan-pulse-ok,
+  .pda-scan-pulse-err {
     animation: none !important;
   }
 }
@@ -400,9 +589,30 @@ body:has(:where(.pda-root,#pda-username)) .fc-select-trigger {
 }
 
 /* 顶部/底部安全区已下沉到吸顶 PdaHeader 与吸底 PdaBottomBar 自身，min-h-screen 直接占满一屏即可。 */
-.pda-root .min-h-screen {
+.pda-root .min-h-screen,
+.pda-min-h-viewport {
   min-height: 100vh;
   min-height: 100dvh;
+}
+
+/* 旧版 Android PDA WebView（< Chromium 108）不支持 dvh，统一先落 100vh 再渐进增强至 100dvh。 */
+.pda-h-viewport {
+  height: 100vh;
+  height: 100dvh;
+}
+
+.pda-dialog-max-h {
+  max-height: calc(100vh - 2rem - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  max-height: calc(100dvh - 2rem - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+}
+
+/* 桌面端 PDA 预览按 360×720 真机画框呈现时，页面最小高度贴合外框而非整块显示器，保证吸顶/吸底栏对齐。 */
+@media (min-width: 640px) {
+  .pda-desktop-frame .min-h-screen,
+  .pda-desktop-frame .min-h-dvh,
+  .pda-desktop-frame .pda-min-h-viewport {
+    min-height: 100%;
+  }
 }
 
 /* 禁止长按弹出系统菜单（复制/粘贴等），避免误触 */

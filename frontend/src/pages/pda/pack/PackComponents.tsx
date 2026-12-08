@@ -9,7 +9,7 @@ import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
 import PdaDialog from '@/components/pda/PdaDialog'
-import { PdaEmptyCard, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
+import { PdaEmptyCard, PdaListSkeleton, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { Button } from '@/components/ui/button'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { WT_PRIORITY_TONE, WT_STATUS } from '@/constants/warehouseTaskStatus'
@@ -21,7 +21,7 @@ import type { PackQtyMode } from './packHelpers'
 export function TaskSelectStep({ onSelect }: { onSelect: (t: WarehouseTask) => void }) {
   const navigate = useNavigate()
   const isOnline = useNetworkStatus() === 'online'
-  const { data, isLoading, isError, refetch } = useQuery({
+  const { data, isLoading, isFetching, isError, refetch } = useQuery({
     queryKey: ['pda-pack-tasks'],
     // 重进列表必须立刻取最新数据（2026-09-17 验收 ISSUE-017：新派发单据长时间看不到）
     refetchOnMount: 'always',
@@ -34,19 +34,21 @@ export function TaskSelectStep({ onSelect }: { onSelect: (t: WarehouseTask) => v
       <PdaHeader
         title="选择打包任务"
         onBack={() => navigate('/pda')}
-        right={
-          <div className="flex items-center gap-2">
-            <span className="text-xs text-muted-foreground">{tasks.length} 个待打包</span>
-            <PdaRefreshButton onRefresh={() => { void refetch() }} />
-          </div>
-        }
+        right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />}
       />
       <div className="flex-1 overflow-y-auto">
-        <div className="max-w-md mx-auto px-4 py-4 space-y-3">
-          {isLoading && <PdaLoading className="h-40" />}
+        <div className="max-w-md mx-auto px-4 py-4 pb-[max(1.5rem,var(--pda-padding-bottom,0px))] space-y-3">
+          {!isLoading && !isError && tasks.length > 0 && (
+            <p className="text-xs text-muted-foreground tabular-nums">{tasks.length} 个待打包</p>
+          )}
+          {isLoading && <PdaListSkeleton />}
           {isError && <PdaQueryError onRetry={() => { void refetch() }} />}
           {!isLoading && !isError && tasks.length === 0 && (
-            <PdaEmptyCard icon={<PackageIcon className="h-12 w-12 text-muted-foreground" />} title="暂无待打包任务" />
+            <PdaEmptyCard
+              icon={<PackageIcon className="h-12 w-12 text-muted-foreground" />}
+              title="暂无待打包任务"
+              description="复核完成后自动出现在这里"
+            />
           )}
           {!isError && tasks.map(task => (
             <PdaCard key={task.id} onClick={() => onSelect(task)} className="w-full text-left space-y-1.5">
@@ -153,7 +155,7 @@ export function PackageCard({ pkg, active, onActivate, onFinish, finishing, onPr
           )}
           {editable && pkg.items.length > 0 && (
             <Button size="lg" className="px-3 w-full mt-1" onClick={onFinish} disabled={finishing}>
-              {finishing ? '处理中…' : '✓ 完成此箱'}
+              {finishing ? '处理中…' : '完成此箱'}
             </Button>
           )}
           {editable && (
@@ -180,13 +182,13 @@ export function VoidPackageDialog({ pkg, disabled, onCancel, onConfirm }: {
       onDismiss={onCancel}
       footer={
         <div className="flex gap-2">
-          <Button variant="outline" size="lg" className="min-h-11 flex-1" onClick={onCancel}>
+          <Button variant="outline" size="pda" className="flex-1 px-3" onClick={onCancel}>
             取消
           </Button>
           <Button
             variant="destructive"
-            size="lg"
-            className="min-h-11 flex-1"
+            size="pda"
+            className="flex-1 px-3"
             disabled={disabled}
             onClick={() => onConfirm(pkg)}
           >
@@ -317,14 +319,14 @@ export function PackQtyModeBar({
   onCustomQtyChange: (v: string) => void
 }) {
   return (
-    <div className="flex items-center gap-1.5 text-xs">
+    <div className="flex flex-wrap items-center gap-1.5 text-xs">
       <span className="shrink-0 text-muted-foreground">商品码数量</span>
       {([['one', '+1'], ['remaining', '装入剩余'], ['custom', '自定义']] as const).map(([m, label]) => (
         <button
           key={m}
           type="button"
           onClick={() => onModeChange(m)}
-          className={`min-h-8 rounded-md border px-2.5 text-xs font-medium transition-colors ${
+          className={`min-h-11 rounded-xl border px-3 text-xs font-medium transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
             mode === m
               ? 'border-primary bg-primary text-primary-foreground'
               : 'border-border bg-card text-foreground'
@@ -343,7 +345,7 @@ export function PackQtyModeBar({
           onChange={e => onCustomQtyChange(e.target.value)}
           placeholder="数量"
           aria-label="自定义装箱数量"
-          className="h-8 w-20 rounded-md border border-border bg-background px-2 text-xs tabular-nums text-foreground"
+          className="h-11 w-24 rounded-xl border border-input bg-background px-3 text-sm tabular-nums text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
         />
       )}
     </div>

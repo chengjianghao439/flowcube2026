@@ -10,7 +10,7 @@ export default function PdaRouter() {
     <HashRouter>
       <PdaHardwareBack />
       <PdaConnectionGate>
-        <Suspense fallback={<div role="status" className="flex min-h-dvh items-center justify-center bg-background text-sm text-muted-foreground">加载中…</div>}>
+        <Suspense fallback={<div role="status" className="flex pda-min-h-viewport items-center justify-center bg-background text-sm text-muted-foreground">加载中…</div>}>
           <Routes>
             {pdaRoutes()}
             <Route path="*" element={<Navigate to="/pda" replace />} />

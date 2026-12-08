@@ -9,7 +9,7 @@
  * 机器丢了也能在 ERP 里一键停用、立即吊销它手上的票据。
  */
 import { useState, useId, useRef, useEffect } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useLocation, useNavigate } from 'react-router-dom'
 import { Camera } from 'lucide-react'
 import PdaHeader from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
@@ -91,7 +91,7 @@ function CameraOverlay({ onCancel, scanning }: { onCancel: () => void; scanning:
         <button
           type="button"
           onClick={onCancel}
-          className="pointer-events-auto mt-4 min-h-11 rounded-[10px] bg-background/90 px-8 py-2.5 text-sm font-medium text-foreground shadow-lg motion-safe:active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="pointer-events-auto mt-4 min-h-11 rounded-xl bg-background/90 px-8 py-2.5 text-sm font-medium text-foreground shadow-lg motion-safe:active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           取消
         </button>
@@ -103,6 +103,10 @@ function CameraOverlay({ onCancel, scanning }: { onCancel: () => void; scanning:
 export default function PdaBindPage() {
   const fieldId = useId()
   const nav = useNavigate()
+  const location = useLocation()
+  const fromSettings =
+    new URLSearchParams(location.search).get('from') === 'settings' ||
+    (location.state as { from?: string } | null)?.from === '/pda/settings'
   const { flash, ok, err, warn } = usePdaFeedback()
   const { scan, close, scanning, open } = useCameraScanner()
   const [credential, setCredential] = useState(() => getDeviceCredential())
@@ -111,6 +115,17 @@ export default function PdaBindPage() {
   const [manualOpen, setManualOpen] = useState(false)
   const [binding, setBinding] = useState(false)
   const [unbindConfirmOpen, setUnbindConfirmOpen] = useState(false)
+
+  // 从系统设置进入设备绑定时，按 PDA 实体返回键回到系统设置（相机浮层或弹窗打开时让位给它们）
+  useEffect(() => {
+    if (!fromSettings || open || unbindConfirmOpen) return
+    const onHardwareBack = (event: Event) => {
+      event.preventDefault()
+      nav('/pda/settings', { state: { pdaTransition: 'back' } })
+    }
+    window.addEventListener('pda:hardware-back', onHardwareBack)
+    return () => window.removeEventListener('pda:hardware-back', onHardwareBack)
+  }, [fromSettings, open, unbindConfirmOpen, nav])
 
   const bindingInProgress = useRef(false)
 
@@ -214,7 +229,11 @@ export default function PdaBindPage() {
 
   return (
     <div className="flex min-h-screen flex-col bg-background">
-      <PdaHeader title="设备绑定" backLabel="← 工作台" onBack={() => nav('/pda')} />
+      <PdaHeader
+        title="设备绑定"
+        backLabel={fromSettings ? '← 系统设置' : '← 工作台'}
+        onBack={() => nav(fromSettings ? '/pda/settings' : '/pda', { state: { pdaTransition: 'back' } })}
+      />
       <PdaFlash flash={flash} />
 
       <div className="flex-1 overflow-y-auto px-4 py-4 max-w-md mx-auto w-full space-y-3">
@@ -328,14 +347,14 @@ export default function PdaBindPage() {
           onDismiss={() => setUnbindConfirmOpen(false)}
           footer={
             <div className="flex flex-wrap gap-2">
-              <Button type="button" variant="outline" size="lg" className="min-h-11 flex-1" onClick={() => setUnbindConfirmOpen(false)}>
+              <Button type="button" variant="outline" size="pda" className="flex-1 px-3" onClick={() => setUnbindConfirmOpen(false)}>
                 取消
               </Button>
               <Button
                 type="button"
                 variant="destructive"
-                size="lg"
-                className="min-h-11 flex-1"
+                size="pda"
+                className="flex-1 px-3"
                 disabled={binding}
                 onClick={() => {
                   setUnbindConfirmOpen(false)

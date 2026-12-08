@@ -6,7 +6,7 @@ import PdaOverviewText from '@/components/pda/PdaOverviewText'
  * 两段：待出库（status=2，或 status=3 且仍有未出完明细） / 待入库（status=3）。
  * 库存变动全部经 PDA 扫码，ERP 端不再直接执行调拨。
  */
-import { ArrowUpFromLine, ArrowDownToLine } from 'lucide-react'
+import { ArrowUpFromLine, ArrowDownToLine, ArrowLeftRight } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
@@ -16,7 +16,7 @@ import { Button } from '@/components/ui/button'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
-import { PdaEmptyCard, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
+import { PdaEmptyCard, PdaListSkeleton, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { qty as formatQty } from '@/lib/format'
 import { roundQuantity } from '@/lib/qtyStep'
 import { getDeviceSession } from '@/lib/pdaDeviceBinding'
@@ -51,7 +51,7 @@ function TransferCard({ order, phase, onTap }: { order: TransferOrder; phase: 'o
 export default function PdaTransferPage() {
   const navigate = useNavigate()
   const isOnline = useNetworkStatus() === 'online'
-  const { data, isLoading, isError, refetch } = useQuery({
+  const { data, isLoading, isFetching, isError, refetch } = useQuery({
     queryKey: ['pda-transfers'],
     // 重进列表必须立刻取最新数据（2026-09-17 验收 ISSUE-017：新派发单据长时间看不到）
     refetchOnMount: 'always',
@@ -72,25 +72,33 @@ export default function PdaTransferPage() {
 
   return (
     <div className="min-h-screen bg-background">
-      <PdaHeader title="调拨执行" onBack={() => navigate('/pda')} right={<PdaRefreshButton onRefresh={() => refetch()} />} />
-      <div className="max-w-md mx-auto px-4 py-5 space-y-5">
-        {isLoading && <PdaLoading className="h-32" />}
+      <PdaHeader title="调拨执行" onBack={() => navigate('/pda')} right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />} />
+      <div className="max-w-md mx-auto px-4 py-4 pb-[max(1.5rem,var(--pda-padding-bottom,0px))] space-y-4">
+        {isLoading && <PdaListSkeleton />}
         {isError && <PdaQueryError onRetry={() => { void refetch() }} />}
 
-        {!isLoading && !isError && (
+        {!isLoading && !isError && outbound.length === 0 && inbound.length === 0 && (
+          <PdaEmptyCard
+            icon={<ArrowLeftRight className="h-12 w-12 text-muted-foreground" />}
+            title="暂无待执行调拨"
+            description="ERP 派发调拨单后，待出库和待入库任务会自动出现在这里"
+          />
+        )}
+
+        {!isLoading && !isError && (outbound.length > 0 || inbound.length > 0) && (
           <section className="space-y-3">
-            <p className="text-xs font-medium text-muted-foreground">待出库（调出仓扫码）· {outbound.length}</p>
+            <p className="text-xs font-medium text-muted-foreground tabular-nums">待出库（调出仓扫码）· {outbound.length}</p>
             {outbound.length === 0
-              ? <PdaEmptyCard icon={<ArrowUpFromLine className="h-12 w-12 text-muted-foreground" />} title="暂无待出库调拨" />
+              ? <PdaEmptyCard compact icon={<ArrowUpFromLine className="h-12 w-12 text-muted-foreground" />} title="暂无待出库调拨" />
               : outbound.map(o => <TransferCard key={o.id} order={o} phase="out" onTap={() => navigate(`/pda/transfer-out/${o.id}`)} />)}
           </section>
         )}
 
-        {!isLoading && !isError && (
+        {!isLoading && !isError && (outbound.length > 0 || inbound.length > 0) && (
           <section className="space-y-3">
-            <p className="text-xs font-medium text-muted-foreground">待入库（调入仓扫码）· {inbound.length}</p>
+            <p className="text-xs font-medium text-muted-foreground tabular-nums">待入库（调入仓扫码）· {inbound.length}</p>
             {inbound.length === 0
-              ? <PdaEmptyCard icon={<ArrowDownToLine className="h-12 w-12 text-muted-foreground" />} title="暂无待入库调拨" />
+              ? <PdaEmptyCard compact icon={<ArrowDownToLine className="h-12 w-12 text-muted-foreground" />} title="暂无待入库调拨" />
               : inbound.map(o => <TransferCard key={o.id} order={o} phase="in" onTap={() => navigate(`/pda/transfer-in/${o.id}`)} />)}
           </section>
         )}

@@ -53,7 +53,7 @@ export default function PdaTransferInPage() {
     && inboundEditOwnerCurrent(scanOwner), [scanOwner])
   const resetContainer = useCallback(() => { lookupId.current++; pendingScan.current = null; setPendingContainer(null) }, [])
 
-  const { data: order, isLoading, isError, refetch } = usePdaTransferInDetail(transferId)
+  const { data: order, isLoading, isFetching, isError, refetch } = usePdaTransferInDetail(transferId)
   currentOrderId.current = order?.id ?? null
   const currentContainer = pendingScan.current?.transferId === transferId ? pendingContainer : null
 
@@ -95,7 +95,7 @@ export default function PdaTransferInPage() {
       resetContainer()
       if (result.kind === 'pending') { warn('网络中断，入库结果待确认。请先确认结果，避免重复扫码。'); return }
       if (result.data.completed) ok('调拨完成，全部入库')
-      else ok(`✓ 已入库 ${result.data.productName ?? ''} ×${result.data.qty}`)
+      else ok(`已入库 ${result.data.productName ?? ''} ×${result.data.qty}`)
     },
     onError: (e: unknown, intent) => { if (currentIntent(intent)) err((e as { message?: string })?.message ?? '入库失败') },
   })
@@ -209,18 +209,16 @@ export default function PdaTransferInPage() {
         title="调入仓扫码入库"
         subtitle={`${order.orderNo} · ${order.fromWarehouseName} → ${order.toWarehouseName}`}
         onBack={() => navigate('/pda/transfer')}
-        right={
-          <div className="flex items-center gap-1.5">
-            <SoftStatusLabel label={`调入仓：${order.toWarehouseName}`} tone="info" />
-            <PdaRefreshButton onRefresh={() => { void refetch() }} />
-          </div>
-        }
+        right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />}
       />
       <PdaFlash flash={flash} />
       <PdaFlowSteps steps={TRANSFER_IN_STEPS} currentId={currentContainer ? 'location' : 'container'} />
 
       <div className="flex-1 overflow-y-auto">
         <div className="max-w-md mx-auto px-4 py-4 space-y-3">
+          <div className="flex items-center">
+            <SoftStatusLabel label={`调入仓：${order.toWarehouseName}`} tone="info" />
+          </div>
           {isError && <PdaQueryError onRetry={() => { void refetch() }} />}
           {recoveryNotice}
 
@@ -272,7 +270,7 @@ export default function PdaTransferInPage() {
                       <span className="font-medium text-success-ink">已入库 {formatQty(received)}</span>
                     </div>
                   </div>
-                  <div className={`shrink-0 rounded-xl px-2.5 py-1 text-right tabular-nums ${itemDone ? 'bg-success/10 text-success-ink' : 'bg-accent text-accent-foreground'}`}>
+                  <div className={`shrink-0 rounded-xl px-2.5 py-1 text-right tabular-nums ${itemDone ? 'bg-success/10 text-success-ink' : 'bg-primary/10 text-primary'}`}>
                     <p className="text-xs font-medium opacity-80">{itemDone ? '已入库完' : '待入库'}</p>
                     <p className="text-xl font-black leading-tight">
                       {formatQty(remainingIn)}

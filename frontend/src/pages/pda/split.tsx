@@ -9,13 +9,16 @@
  * 服务器和完整载荷。未决结果只能主动核对或经新鲜未找到结果按原键原内容重试。
  */
 import { useId, useCallback, useEffect, useMemo, useState } from 'react'
+import { Scissors } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import { useMutation } from '@tanstack/react-query'
 import { parseBarcode } from '@/utils/barcode'
 import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaHeader from '@/components/pda/PdaHeader'
 import PdaFlash from '@/components/pda/PdaFlash'
+import { PdaEmptyCard } from '@/components/pda/PdaEmptyState'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
+import PdaSegmentedControl from '@/components/pda/PdaSegmentedControl'
 import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -317,9 +320,11 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
 
       <div className="flex-1 overflow-y-auto px-4 py-4 max-w-md mx-auto w-full space-y-4">
         {step === 'scan' && (
-          <div className="rounded-2xl border border-border bg-card p-4 space-y-2">
-            <p className="text-sm text-muted-foreground">{fixedMode === 'repack' ? '扫描塑料盒B码，填写各整件数量' : fixedMode === 'split' ? '扫描整件库存I码，填写拆出散件数量' : '扫描塑料盒条码（还原整件）或库存条码（拆出散件盒）'}</p>
-          </div>
+          <PdaEmptyCard
+            icon={<Scissors className="h-12 w-12 text-muted-foreground" />}
+            title={fixedMode === 'repack' ? '扫描塑料盒条码还原整件' : fixedMode === 'split' ? '扫描整件库存条码拆出散件' : '扫描容器条码开始作业'}
+            description={fixedMode === 'repack' ? '扫描塑料盒 B 码，填写各整件数量生成整件库存码' : fixedMode === 'split' ? '扫描整件库存 I 码，填写拆出散件数量生成塑料盒' : '扫描塑料盒条码（还原整件）或库存条码（拆出散件盒）'}
+          />
         )}
 
         {!contextCurrent && <div role="alert" className="space-y-2 rounded border border-warning/30 bg-warning/10 p-3 text-sm text-warning-ink"><p>账号、服务器或权限已变，原输入已保留但不能用于当前作业；请核对原结果或重新扫码。</p><Button className="px-3" size="lg" variant="outline" onClick={resetToScan}>重新扫码</Button></div>}
@@ -346,14 +351,16 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
 
             {mode === 'repack' ? (
               <>
-                <div className="flex gap-2">
-                  <button type="button" disabled={repackLocked} aria-pressed={repackMode === 'quick'}
-                    className={`min-h-11 flex-1 rounded-md border px-3 py-2 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${repackMode === 'quick' ? 'border-primary bg-primary/10 font-semibold' : 'border-border'} disabled:opacity-50`}
-                    onClick={() => setRepackMode('quick')}>等量快捷</button>
-                  <button type="button" disabled={repackLocked} aria-pressed={repackMode === 'list'}
-                    className={`min-h-11 flex-1 rounded-md border px-3 py-2 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${repackMode === 'list' ? 'border-primary bg-primary/10 font-semibold' : 'border-border'} disabled:opacity-50`}
-                    onClick={() => setRepackMode('list')}>逐箱清单</button>
-                </div>
+                <PdaSegmentedControl
+                  value={repackMode}
+                  onChange={setRepackMode}
+                  disabled={repackLocked}
+                  ariaLabel="还原整件录入方式"
+                  options={[
+                    { value: 'quick', label: '等量快捷' },
+                    { value: 'list', label: '逐箱清单' },
+                  ]}
+                />
 
                 {repackMode === 'quick' ? (
                   <>

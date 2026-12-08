@@ -16,7 +16,7 @@ vi.mock('@/lib/pdaSplitRecovery', () => ({ splitEndpoint: () => '/api' }))
 vi.mock('@/lib/pdaDeviceBinding', () => ({
   getDeviceCredential: () => ({ deviceCode: 'PDA-TEST' }),
   getDeviceBindingGeneration: () => 0,
-  getDeviceSession: () => ({ token: 'test' }),
+  getDeviceSession: () => ({ token: 'test', warehouseName: '预览主仓' }),
 }))
 vi.mock('@/lib/authSession', () => ({ performSessionLogout: vi.fn() }))
 vi.mock('@/components/shared/SystemBrand', () => ({ default: () => <span>极序 Flow</span> }))
@@ -39,4 +39,20 @@ test('工作台只显示路由真正允许进入的作业，并展示当前岗�
   expect(host.textContent).not.toContain('拣货任务')
   expect(host.textContent).toContain('仓库作业员')
   expect(host.textContent).not.toContain('拣货员')
+})
+
+test('系统设置收纳在更多功能中，工作台外部不再重复展示明暗切换、检查更新、换班退出与已绑定设备条', async () => {
+  await act(async () => root.render(<MemoryRouter><PdaWorkbench /></MemoryRouter>))
+  const headerBar = host.querySelector('.border-b.border-border.bg-card')
+  expect(headerBar?.textContent).not.toContain('设置')
+  expect(headerBar?.textContent).not.toContain('换班/退出')
+  expect(headerBar?.textContent).not.toContain('检查更新')
+  expect(host.textContent).not.toContain('设备绑定：PDA-TEST')
+  expect(headerBar?.textContent).toContain('预览主仓')
+  expect(host.querySelector('button[aria-label*="深色模式"], button[aria-label*="浅色模式"]')).toBeNull()
+
+  const moreBtn = Array.from(host.querySelectorAll('button')).find(b => b.textContent?.includes('更多功能'))
+  expect(moreBtn).toBeTruthy()
+  await act(async () => { moreBtn?.click() })
+  expect(host.textContent).toContain('系统设置')
 })

@@ -12,6 +12,7 @@ import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
  * 提交为**整行替换语义**：一次提交该商品扫到的全部容器，天然幂等，断网重来直接重扫覆盖。
  */
 import { useState, useCallback, useMemo } from 'react'
+import { ScanSearch } from 'lucide-react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
@@ -21,7 +22,7 @@ import PdaDialog from '@/components/pda/PdaDialog'
 import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaFlash from '@/components/pda/PdaFlash'
 import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
-import { PdaEmptyCard, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
+import { PdaEmptyCard, PdaListSkeleton, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { PdaTaskState } from '@/components/pda/PdaTaskState'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
@@ -47,7 +48,7 @@ interface ScannedContainer {
 function CheckList() {
   const navigate = useNavigate()
   const isOnline = useNetworkStatus() === 'online'
-  const { data, isLoading, isError, refetch } = useQuery({
+  const { data, isLoading, isFetching, isError, refetch } = useQuery({
     queryKey: ['pda-stockcheck-pending'],
     // 重进列表必须立刻取最新数据（2026-09-17 验收 ISSUE-017：新派发单据长时间看不到）
     refetchOnMount: 'always',
@@ -61,12 +62,18 @@ function CheckList() {
         title="扫码盘点"
         subtitle="逐商品扫描在架库存条码"
         onBack={() => navigate('/pda')}
-        right={<PdaRefreshButton onRefresh={() => { void refetch() }} />}
+        right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />}
       />
-      <div className="max-w-md mx-auto flex-1 space-y-2 overflow-y-auto p-3 w-full">
-        {isLoading && <PdaLoading className="h-40" />}
+      <div className="max-w-md mx-auto flex-1 space-y-3 overflow-y-auto px-4 py-4 pb-[max(1.5rem,var(--pda-padding-bottom,0px))] w-full">
+        {isLoading && <PdaListSkeleton />}
         {isError && <PdaQueryError onRetry={() => { void refetch() }} />}
-        {!isLoading && !isError && list.length === 0 && <PdaEmptyCard title="暂无进行中的盘点单" description="请在 ERP 下发盘点单后再回来扫码。" />}
+        {!isLoading && !isError && list.length === 0 && (
+          <PdaEmptyCard
+            icon={<ScanSearch className="h-12 w-12 text-muted-foreground" />}
+            title="暂无进行中的盘点单"
+            description="请在 ERP 下发盘点单后再回来扫码。"
+          />
+        )}
         {!isLoading && !isError && list.map(c => (
           <button key={c.id} type="button" className="w-full rounded-2xl text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => navigate(`/pda/stockcheck/${c.id}`)}>
             <PdaCard>
@@ -223,7 +230,7 @@ function CheckWork({ checkId }: { checkId: number }) {
             setScanned([])
           }} />
         <PdaFlash flash={flash} />
-        <div className="max-w-md mx-auto flex-1 space-y-3 overflow-y-auto p-3 w-full">
+        <div className="max-w-md mx-auto flex-1 space-y-3 overflow-y-auto px-4 py-3 w-full">
           {recoveryNotice}
           <PdaCard>
             <div className="mb-3"><PdaProductIdentity code={activeItem.productCode} name={activeItem.productName} view="detail" /></div>
@@ -333,7 +340,7 @@ function CheckWork({ checkId }: { checkId: number }) {
         right={<PdaRefreshButton onRefresh={() => { void refetch() }} />}
       />
       <PdaFlash flash={flash} />
-      <div className="max-w-md mx-auto flex-1 space-y-2 overflow-y-auto p-3 w-full">
+      <div className="max-w-md mx-auto flex-1 space-y-3 overflow-y-auto px-4 py-4 pb-[max(1.5rem,var(--pda-padding-bottom,0px))] w-full">
         {recoveryNotice}
         {detail.items.length === 0 && <PdaCard><p className="py-8 text-center text-sm text-muted-foreground">该盘点单没有明细</p></PdaCard>}
         {detail.items.map(it => {
@@ -355,7 +362,7 @@ function CheckWork({ checkId }: { checkId: number }) {
                   <div className="shrink-0 text-right text-sm">
                     {done
                       ? <span className={diff === 0 ? 'text-success-ink' : 'text-warning-ink'}>
-                          已扫 {it.scannedContainerCount} 个{diff !== 0 ? `（${diff > 0 ? '+' : ''}${diff}）` : ' ✓'}
+                          已扫 {it.scannedContainerCount} 个{diff !== 0 ? `（${diff > 0 ? '+' : ''}${diff}）` : '（账实一致）'}
                         </span>
                       : <span className="text-muted-foreground">待盘</span>}
                   </div>

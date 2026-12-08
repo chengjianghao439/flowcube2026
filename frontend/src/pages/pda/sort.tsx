@@ -126,7 +126,7 @@ export default function PdaSortPage() {
     },
   })
 
-  const { data: bins, isLoading, isError, refetch } = useQuery({
+  const { data: bins, isLoading, isFetching, isError, refetch } = useQuery({
     queryKey: ['sorting-bins-occupied'],
     queryFn: () => getSortingBinsApi().then(r => r ?? []),
     staleTime: 0,
@@ -240,9 +240,9 @@ export default function PdaSortPage() {
         } else if (result?.allSorted) {
           warn(`分拣请求已返回完成，但系统里的任务状态仍为「${latest.statusName ?? latest.status}」。请稍后刷新确认，暂勿重复扫码。`)
         } else if (result?.warning) {
-          warn(`✓ 已放入 ${hint.binCode}（${result?.progress ?? '?'}）· ${result.warning}`)
+          warn(`已放入 ${hint.binCode}（${result?.progress ?? '?'}）· ${result.warning}`)
         } else {
-          ok(`✓ 已放入 ${hint.binCode}（${result?.progress ?? '?'}）`)
+          ok(`已放入 ${hint.binCode}（${result?.progress ?? '?'}）`)
         }
       } catch (error) {
         if (scanGeneration.current !== generation) return 'ignored'
@@ -268,7 +268,7 @@ export default function PdaSortPage() {
     <div className="flex min-h-screen flex-col bg-background">
       <PdaHeader title="分拣作业" subtitle="按格分拣"
         onBack={() => nav('/pda')}
-        right={<PdaRefreshButton onRefresh={() => refetch()} />}
+        right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />}
       />
       <div className="max-w-md mx-auto flex-1 px-4 pb-8 space-y-4 py-4 w-full">
         <PdaCriticalActionNotice
@@ -383,32 +383,33 @@ export default function PdaSortPage() {
           <p className="text-xs text-muted-foreground">分拣格总览尚未显示当前分配，请按上方格号扫码确认。</p>
         )}
         {!isLoading && !isError && !assignedBinMissing && (
-          <>
-            <div className="flex items-center justify-between">
-              <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">分拣格状态</p>
-              <div className="flex gap-3 text-xs">
-                <span className="text-success-ink">空闲 {freeBins.length}</span>
-                <span className="text-warning-ink">占用 {occupiedBins.length}</span>
-              </div>
-            </div>
-            {(bins ?? []).length === 0 && (
-              <PdaEmptyCard icon={<ClipboardList className="h-12 w-12 text-muted-foreground" />} title="暂无分拣格" description="请在仓库管理后台创建分拣格" />
-            )}
-            <div className="grid grid-cols-3 gap-2">
-              {(bins ?? []).map((bin: SortingBin) => (
-                <div key={bin.id} className={`min-w-0 rounded-xl border p-3 text-center ${
-                  bin.status===2 ? 'border-warning/30 bg-warning/10' : 'border-border bg-card'
-                }`}>
-                  <p className={`font-mono text-lg font-black [overflow-wrap:anywhere] ${
-                    bin.status===2 ? 'text-warning-ink' : 'text-muted-foreground'
-                  }`}>{bin.code}</p>
-                  <PdaOverviewText className="mt-0.5">
-                    {bin.status===2 ? (bin.customerName ?? bin.currentTaskNo ?? '占用中') : '空闲'}
-                  </PdaOverviewText>
+          (bins ?? []).length === 0 ? (
+            <PdaEmptyCard icon={<ClipboardList className="h-12 w-12 text-muted-foreground" />} title="暂无分拣格" description="请在仓库管理后台创建分拣格" />
+          ) : (
+            <>
+              <div className="flex items-center justify-between">
+                <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">分拣格状态</p>
+                <div className="flex gap-3 text-xs tabular-nums">
+                  <span className="text-success-ink">空闲 {freeBins.length}</span>
+                  <span className="text-warning-ink">占用 {occupiedBins.length}</span>
                 </div>
-              ))}
-            </div>
-          </>
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                {(bins ?? []).map((bin: SortingBin) => (
+                  <div key={bin.id} className={`min-w-0 rounded-xl border p-3 text-center ${
+                    bin.status===2 ? 'border-warning/30 bg-warning/10' : 'border-border bg-card'
+                  }`}>
+                    <p className={`font-mono text-lg font-black [overflow-wrap:anywhere] ${
+                      bin.status===2 ? 'text-warning-ink' : 'text-muted-foreground'
+                    }`}>{bin.code}</p>
+                    <PdaOverviewText className="mt-0.5">
+                      {bin.status===2 ? (bin.customerName ?? bin.currentTaskNo ?? '占用中') : '空闲'}
+                    </PdaOverviewText>
+                  </div>
+                ))}
+              </div>
+            </>
+          )
         )}
       </div>
       <PdaBottomBar>

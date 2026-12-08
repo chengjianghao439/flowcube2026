@@ -279,7 +279,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
               </div>
               {pendingLine && (
                 <div className="mt-2 h-1.5 bg-muted rounded-full overflow-hidden">
-                  <div className={`h-full rounded-full ${pct >= 100 ? 'bg-success' : 'bg-primary'}`} style={{ width: `${pct}%` }} />
+                  <div className={`h-full rounded-full transition-all motion-reduce:transition-none ${pct >= 100 ? 'bg-success' : 'bg-primary'}`} style={{ width: `${pct}%` }} />
                 </div>
               )}
             </PdaCard>

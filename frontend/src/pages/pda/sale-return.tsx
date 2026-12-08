@@ -4,7 +4,7 @@ import { useQuery } from '@tanstack/react-query'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
-import { PdaLoading, PdaEmptyCard, PdaQueryError } from '@/components/pda/PdaEmptyState'
+import { PdaListSkeleton, PdaEmptyCard, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import type { StatusTone } from '@/lib/statusTone'
 import { getPdaReturnTasksApi, type ReturnTask } from '@/api/returns'
@@ -40,7 +40,7 @@ function TaskCard({ task }: { task: ReturnTask }) {
 export default function PdaSaleReturnListPage() {
   const nav = useNavigate()
   const isOnline = useNetworkStatus() === 'online'
-  const { data: tasks, isLoading, isError, refetch } = useQuery({
+  const { data: tasks, isLoading, isFetching, isError, refetch } = useQuery({
     queryKey: ['pda-return-tasks'],
     // 重进列表必须立刻取最新数据（2026-09-17 验收 ISSUE-017）
     refetchOnMount: 'always',
@@ -54,10 +54,10 @@ export default function PdaSaleReturnListPage() {
         title="销售退货"
         subtitle="退货收货/质检/上架"
         onBack={() => nav('/pda')}
-        right={<PdaRefreshButton onRefresh={() => { void refetch() }} />}
+        right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />}
       />
-      <div className="flex-1 overflow-y-auto px-4 py-4 max-w-md mx-auto w-full space-y-3">
-        {isLoading && <PdaLoading />}
+      <div className="flex-1 overflow-y-auto px-4 py-4 pb-[max(1.5rem,var(--pda-padding-bottom,0px))] max-w-md mx-auto w-full space-y-3">
+        {isLoading && <PdaListSkeleton />}
         {isError && <PdaQueryError onRetry={() => { void refetch() }} />}
         {!isLoading && !isError && (!tasks || tasks.length === 0) && (
           <PdaEmptyCard icon={<ArrowDownToLine className="h-12 w-12 text-muted-foreground" />} title="暂无退货任务" description="请在 ERP 端确认退货单并提交到 PDA" />

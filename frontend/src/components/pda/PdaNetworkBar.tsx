@@ -60,7 +60,7 @@ export default function PdaNetworkBar() {
           type="button"
           onClick={() => void handleRecheck()}
           disabled={rechecking}
-          className="shrink-0 rounded-md border border-destructive-ink/30 bg-background/80 px-2 py-0.5 text-[11px] font-medium text-destructive-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+          className="min-h-11 shrink-0 rounded-xl border border-destructive-ink/30 bg-background/80 px-3 text-xs font-medium text-destructive-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
         >
           {rechecking ? '检测中…' : '重试连接'}
         </button>

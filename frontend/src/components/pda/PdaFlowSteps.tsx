@@ -29,7 +29,7 @@ export default function PdaFlowSteps({ steps, currentId }: Props) {
             aria-current={state === 'active' ? 'step' : undefined}
             className={`flex items-center gap-2 min-w-0 ${isLast ? 'flex-none' : 'flex-1'}`}
           >
-            <div className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-xs font-bold tabular-nums transition-all motion-reduce:transition-none ${
+            <div className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-xs font-bold tabular-nums transition-all motion-reduce:transition-none ${
               state === 'done'   ? 'bg-success/15 text-success-ink border border-success/40' :
               state === 'active' ? 'bg-primary text-primary-foreground' :
                                    'bg-muted text-muted-foreground'
