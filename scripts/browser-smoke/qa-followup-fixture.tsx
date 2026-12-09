@@ -54,6 +54,7 @@ api.defaults.adapter = async config => {
   }
   else if (config.url === '/warehouse-tasks/7/pick-suggestions') data = { items: [{ id: 9, productId: 3, productCode: 'P003', productName: '合成测试商品', unit: '个', requiredQty: 2, pickedQty: 0, remaining: 2, suggestions: [] }] }
   else if (config.url === '/sorting-bins') data = []
+  else if (config.url === '/inventory/query-by-location') return reject(config)
   else if (config.url === '/inventory/query-by-barcode') data = config.params?.barcode === 'I000011'
     ? [{ containerId: 11, barcode: 'I000011', productId: 3, productName: '合成测试商品', warehouseName: '合成仓', remainingQty: 2, containerStatus: 'stored', containerKind: 'inventory', unit: '个' }]
     : []
