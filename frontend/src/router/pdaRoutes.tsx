@@ -74,7 +74,7 @@ export function pdaRoutes() {
               <Route path="pack/:id" element={<PdaRoutePermission title="打包作业" required={[PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_PACK]}><PdaPackPage /></PdaRoutePermission>} />
               <Route path="pack" element={<PdaRoutePermission title="打包作业" required={[PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_PACK]}><PdaPackPage /></PdaRoutePermission>} />
               {/* 散件盒作业：扫 B 还原整件（主语义）；旧 I→散件盒方向保留为同页另一分支 */}
-              <Route path="split" element={<PdaRoutePermission title="散件盒作业" required={[PERMISSIONS.INVENTORY_CONTAINER_SPLIT]}><PdaSplitPage /></PdaRoutePermission>} />
+              <Route path="split" element={<PdaRoutePermission title="拆箱与散件盒作业" required={[PERMISSIONS.INVENTORY_CONTAINER_SPLIT]}><PdaSplitPage /></PdaRoutePermission>} />
               <Route path="plastic-box" element={<PdaRoutePermission title="拆合与散件盒" required={[PERMISSIONS.INVENTORY_CONTAINER_SPLIT]}><PdaPlasticBoxPage /></PdaRoutePermission>} />
               {/* 本人原拆分查询沿request-status契约；设备仍必需，重试在页面和handler守原SPLIT。 */}
               <Route path="split-recovery" element={<PdaRoutePermission title="拆分结果核对" required={[]}><PdaSplitRecoveryPage /></PdaRoutePermission>} />
