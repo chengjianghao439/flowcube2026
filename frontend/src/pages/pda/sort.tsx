@@ -323,7 +323,7 @@ export default function PdaSortPage() {
             ariaLabel="分拣复核工作模式"
             options={[
               { value: 'sort', label: '分拣入格' },
-              { value: 'check', label: checkingBinsCount > 0 ? `复核确认 (${checkingBinsCount})` : '复核确认' },
+              { value: 'check', label: checkingBinsCount > 0 ? `复核确认 (${checkingBinsCount}格)` : '复核确认' },
             ]}
           />
         </div>

@@ -32,6 +32,7 @@ import { parseBarcode } from '@/utils/barcode'
 import { useProductQtyPolicies } from '@/hooks/useProductQtyPolicies'
 import { qty as formatQty } from '@/lib/format'
 import { qtyStep, quantityInputError, roundQuantity } from '@/lib/qtyStep'
+import { validateBatchSplitInput } from '@/lib/batchSplitInput'
 
 export default function PdaSaleReturnReceivePage() {
   const { id } = useParams<{ id: string }>()
@@ -359,16 +360,14 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
     && totalCheckQty > 0
     && !overChecked
 
-  // 批量等量分箱计算
-  const parsedBatchCount = Math.floor(Number(batchCount))
-  const parsedBatchPerBox = parseQtyDraft(batchPerBox)
-  const batchValid =
-    Number.isInteger(parsedBatchCount) &&
-    parsedBatchCount >= 1 &&
-    parsedBatchCount <= 100 &&
-    Number.isFinite(parsedBatchPerBox) &&
-    parsedBatchPerBox > 0
-  const batchPreviewTotal = batchValid ? roundQuantity(parsedBatchCount * parsedBatchPerBox) : 0
+  // 批量等量分箱计算（禁止 Math.floor 静默截断小数箱数）
+  const batchCheck = validateBatchSplitInput(batchCount, batchPerBox, {
+    maxBoxes: 100,
+    allowDecimalPerBox: allowDecimal,
+  })
+  const parsedBatchCount = batchCheck.boxCount ?? 0
+  const batchValid = batchCheck.valid
+  const batchPreviewTotal = batchCheck.previewTotal
   const batchOverAvailable = batchValid && batchPreviewTotal > availableForPass
 
   const taskTotals = productList.reduce(
@@ -802,14 +801,21 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
                               onChange={e => setBatchPerBox(e.target.value)}
                               className="w-full min-w-0 bg-transparent font-mono text-lg font-semibold tabular-nums text-foreground placeholder:text-muted-foreground/45 focus:outline-none disabled:opacity-50"
                             />
-                            <span className="shrink-0 text-xs text-muted-foreground">{selectedProduct.unit || '件'}</span>
+                            {selectedProduct.unit ? <span className="shrink-0 text-xs text-muted-foreground">{selectedProduct.unit}</span> : null}
                           </div>
                         </label>
                       </div>
 
                       <div className="flex items-center justify-between gap-2 border-t border-border/60 bg-muted/30 px-3 py-2">
-                        <p className={`min-w-0 text-xs tabular-nums [overflow-wrap:anywhere] ${batchOverAvailable ? 'font-medium text-destructive-ink' : 'text-muted-foreground'}`}>
-                          {batchValid ? (
+                        <p
+                          role={batchCheck.error ? 'alert' : undefined}
+                          className={`min-w-0 text-xs tabular-nums [overflow-wrap:anywhere] ${
+                            batchCheck.error || batchOverAvailable ? 'font-medium text-destructive-ink' : 'text-muted-foreground'
+                          }`}
+                        >
+                          {batchCheck.error ? (
+                            batchCheck.error
+                          ) : batchValid ? (
                             batchOverAvailable
                               ? `共 ${formatQty(batchPreviewTotal)}${selectedProduct.unit ? ` ${selectedProduct.unit}` : ''}，超出可合格数 +${formatQty(roundQuantity(batchPreviewTotal - availableForPass))}`
                               : `将生成 ${parsedBatchCount} 箱 · 共 ${formatQty(batchPreviewTotal)}${selectedProduct.unit ? ` ${selectedProduct.unit}` : ''}`

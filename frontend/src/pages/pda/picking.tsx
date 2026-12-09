@@ -8,16 +8,17 @@ import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
  *  - order 订单列表         — 原有逻辑
  */
 import { Package, ClipboardList } from 'lucide-react'
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useInfiniteQuery, useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { getMyTasksApi, getMyTaskSkuSummaryApi, startPickingApi } from '@/api/warehouse-tasks'
-import type { MyTask, PdaTaskSkuSummary } from '@/api/warehouse-tasks'
+import type { MyTask, MyTaskPagedList, PdaTaskSkuSummary } from '@/api/warehouse-tasks'
 import PdaFlash from '@/components/pda/PdaFlash'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { formatPdaActionError } from '@/utils/displayFormatters'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
+import { Button } from '@/components/ui/button'
 import { WT_PRIORITY_TONE, WT_STATUS_TONE } from '@/constants/warehouseTaskStatus'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
@@ -26,6 +27,8 @@ import PdaSegmentedControl from '@/components/pda/PdaSegmentedControl'
 import { PdaEmptyCard, PdaListSkeleton, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { qty as formatQty } from '@/lib/format'
 import { roundQuantity } from '@/lib/qtyStep'
+
+const MY_TASKS_PAGE_SIZE = 100
 
 // ─── 订单卡片 ─────────────────────────────────────────────────────────────────
 
@@ -47,7 +50,7 @@ function TaskCard({ task, onStart, starting }: { task: MyTask; onStart: () => vo
           )}
         </>
       }
-      actionLabel={starting ? '处理中…' : '开始拣货 →'}
+      actionLabel={starting ? '处理中…' : task.status === 2 ? '继续拣货 →' : '开始拣货 →'}
       title={task.customerName || '未知客户'}
       meta={[task.warehouseName, task.saleOrderNo ? `销售单 ${task.saleOrderNo}` : null].filter(Boolean).join(' · ')}
       remark={task.remark}
@@ -129,10 +132,34 @@ export default function PdaPickingPage() {
   const { flash, err } = usePdaFeedback()
   const isOnline = useNetworkStatus() === 'online'
 
-  // ── 任务列表 ────────────────────────────────────────────────────────────────
-  const { data, isLoading, isFetching, isError, refetch } = useQuery({
+  // ── 任务列表（真分页，防止超过 50 条被静默截断） ─────────────────────────────
+  const {
+    data,
+    isLoading,
+    isFetching,
+    isFetchingNextPage,
+    isError,
+    isFetchNextPageError,
+    hasNextPage,
+    fetchNextPage,
+    refetch,
+  } = useInfiniteQuery<MyTaskPagedList>({
     queryKey: ['pda-my-tasks'],
-    queryFn: () => getMyTasksApi().then(r => r ?? []),
+    initialPageParam: 1,
+    queryFn: async ({ pageParam }) => {
+      const res = await getMyTasksApi({ page: Number(pageParam), pageSize: MY_TASKS_PAGE_SIZE }) as MyTaskPagedList | MyTask[] | null | undefined
+      if (Array.isArray(res)) {
+        return { list: res, total: res.length, page: 1, pageSize: res.length || MY_TASKS_PAGE_SIZE }
+      }
+      return res ?? { list: [], total: 0, page: Number(pageParam), pageSize: MY_TASKS_PAGE_SIZE }
+    },
+    getNextPageParam: (lastPage, allPages) => {
+      const total = Number(lastPage?.total ?? 0)
+      const loaded = allPages.reduce((sum, p) => sum + (p?.list?.length ?? 0), 0)
+      const lastLen = lastPage?.list?.length ?? 0
+      if (lastLen === 0 || loaded >= total) return undefined
+      return allPages.length + 1
+    },
     // 按当前视图与在线态按需轮询，避免离线空转与 sku 视图并发双轮询
     refetchInterval: isOnline && viewMode === 'order' ? 30_000 : false,
     // 重进列表（keep-alive 下组件仍在挂载）必须立刻取一次最新状态，
@@ -141,7 +168,28 @@ export default function PdaPickingPage() {
     refetchOnMount: 'always',
     retry: 1,
   })
-  const tasks = data ?? []
+  const tasks = useMemo(() => {
+    const seen = new Set<number>()
+    const out: MyTask[] = []
+    for (const page of data?.pages ?? []) {
+      for (const item of page?.list ?? []) {
+        if (seen.has(item.id)) continue
+        seen.add(item.id)
+        out.push(item)
+      }
+    }
+    return out
+  }, [data?.pages])
+  const tasksTotal = useMemo(() => {
+    const serverTotal = data?.pages?.[0]?.total
+    if (typeof serverTotal === 'number' && Number.isFinite(serverTotal) && serverTotal >= tasks.length) {
+      return serverTotal
+    }
+    return tasks.length
+  }, [data?.pages, tasks.length])
+  const orderInitialError = isError && tasks.length === 0
+  const orderNextPageError = isFetchNextPageError && tasks.length > 0
+  const orderRefetchError = isError && !isFetchNextPageError && tasks.length > 0
 
   const { data: skuData, isLoading: skuLoading, isFetching: skuFetching, isError: skuError } = useQuery({
     queryKey: ['pda-my-task-sku-summary'],
@@ -192,7 +240,7 @@ export default function PdaPickingPage() {
     <div className="min-h-screen bg-background">
       <PdaHeader title="拣货任务"
         onBack={() => navigate('/pda')}
-        right={<PdaRefreshButton loading={isFetching || skuFetching} onRefresh={() => refreshAll()} />}
+        right={<PdaRefreshButton loading={(isFetching && !isFetchingNextPage) || skuFetching} onRefresh={() => refreshAll()} />}
       />
       <PdaFlash flash={flash} />
 
@@ -210,10 +258,15 @@ export default function PdaPickingPage() {
       </div>
 
       <div className="max-w-md mx-auto px-4 pt-1 pb-[max(1.5rem,var(--pda-padding-bottom,0px))] space-y-3">
-        {!isLoading && !(viewMode === 'sku' && skuLoading) && !isError && !(viewMode === 'sku' && skuError)
+        {!isLoading && !(viewMode === 'sku' && skuLoading)
+          && !(viewMode === 'sku' ? skuError : orderInitialError)
           && (viewMode === 'sku' ? skuList.length > 0 : tasks.length > 0) && (
           <p className="text-xs text-muted-foreground tabular-nums">
-            {viewMode === 'sku' ? `${skuList.length} 个 SKU` : `${tasks.length} 个任务`}
+            {viewMode === 'sku'
+              ? `${skuList.length} 个 SKU`
+              : hasNextPage
+                ? `已显示 ${tasks.length} / 共 ${tasksTotal} 个任务`
+                : `${tasksTotal} 个任务`}
           </p>
         )}
 
@@ -221,12 +274,12 @@ export default function PdaPickingPage() {
         {(isLoading || (viewMode === 'sku' && skuLoading)) && <PdaListSkeleton />}
 
         {/* 加载失败 */}
-        {(isError || (viewMode === 'sku' && skuError)) && (
+        {(viewMode === 'sku' ? skuError : orderInitialError) && (
           <PdaQueryError onRetry={() => { void refreshAll() }} />
         )}
 
         {/* SKU 视图 */}
-        {viewMode === 'sku' && !isLoading && !skuLoading && !isError && !skuError && (
+        {viewMode === 'sku' && !isLoading && !skuLoading && !skuError && (
           skuList.length === 0
             ? <PdaEmptyCard icon={<Package className="h-12 w-12 text-muted-foreground" />} title="暂无待拣商品" description="订单确认后会自动显示在这里" />
             : <div className="flex flex-col gap-3">
@@ -241,17 +294,61 @@ export default function PdaPickingPage() {
         )}
 
         {/* 订单视图 */}
-        {viewMode === 'order' && !isLoading && !isError && (
+        {viewMode === 'order' && !isLoading && !orderInitialError && (
           tasks.length === 0
             ? <PdaEmptyCard icon={<ClipboardList className="h-12 w-12 text-muted-foreground" />} title="暂无拣货任务" description="订单确认后会自动显示在这里" />
-            : tasks.map(t => (
-                <TaskCard
-                  key={t.id}
-                  task={t}
-                  onStart={() => handleTaskStart(t)}
-                  starting={startingId !== null && (startingId === t.id || startMut.isPending)}
-                />
-              ))
+            : (
+              <>
+                {orderRefetchError && (
+                  <div role="alert" className="rounded-2xl border border-destructive/35 bg-destructive/10 px-3.5 py-3 flex items-center justify-between gap-3 text-xs text-destructive-ink">
+                    <span className="min-w-0">刷新失败，已保留当前 {tasks.length} 个任务</span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={isFetching && !isFetchingNextPage}
+                      onClick={() => { void refreshAll() }}
+                    >
+                      {isFetching && !isFetchingNextPage ? '刷新中…' : '重新刷新'}
+                    </Button>
+                  </div>
+                )}
+                {tasks.map(t => (
+                  <TaskCard
+                    key={t.id}
+                    task={t}
+                    onStart={() => handleTaskStart(t)}
+                    starting={startingId !== null && (startingId === t.id || startMut.isPending)}
+                  />
+                ))}
+                {orderNextPageError && (
+                  <div role="alert" className="rounded-2xl border border-destructive/35 bg-destructive/10 px-3.5 py-3 flex items-center justify-between gap-3 text-xs text-destructive-ink">
+                    <span className="min-w-0">下一页加载失败，已保留当前 {tasks.length} 个任务</span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={isFetchingNextPage}
+                      onClick={() => { void fetchNextPage() }}
+                    >
+                      {isFetchingNextPage ? '加载中…' : '重试下一页'}
+                    </Button>
+                  </div>
+                )}
+                {!orderNextPageError && hasNextPage && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="pda"
+                    className="w-full"
+                    disabled={isFetchingNextPage}
+                    onClick={() => { void fetchNextPage() }}
+                  >
+                    {isFetchingNextPage ? '加载中…' : `加载更多（已显示 ${tasks.length} / 共 ${tasksTotal}）`}
+                  </Button>
+                )}
+              </>
+            )
         )}
       </div>
     </div>

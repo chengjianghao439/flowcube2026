@@ -15,7 +15,18 @@ import { PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
-import { getReturnTaskByIdApi, getReturnPutawayContainerApi, getReturnPutawayLocationApi, getReturnPutawaySuggestionApi, putawayReturnApi, type ReturnPutawaySuggestion } from '@/api/returns'
+import {
+  getReturnTaskByIdApi,
+  getReturnPutawayContainerApi,
+  getReturnPutawayLocationApi,
+  getReturnPutawaySuggestionApi,
+  putawayReturnApi,
+  type ReturnPutawaySuggestion,
+} from '@/api/returns'
+import {
+  CONTAINER_STATUS_PENDING_PUTAWAY,
+  RETURN_TASK_STATUS,
+} from '@/constants/pdaDocumentStatus'
 import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
 import { parseBarcode } from '@/utils/barcode'
 
@@ -84,7 +95,7 @@ export default function PdaSaleReturnPutawayPage() {
 
   const handleScan = useCallback(async (raw: string): Promise<PdaScanOutcome> => {
     if (scanInFlight.current || putawayAction.submitBlocked || !task) return 'ignored'
-    if (task.status !== 4) { err('只有待上架状态可以执行上架'); return 'rejected' }
+    if (task.status !== RETURN_TASK_STATUS.WAITING_PUTAWAY) { err('只有待上架状态可以执行上架'); return 'rejected' }
     const barcode = raw.trim()
     const parsed = parseBarcode(barcode)
     if (step === 'container') {
@@ -103,7 +114,7 @@ export default function PdaSaleReturnPutawayPage() {
       if (step === 'container') {
         const container = await getReturnPutawayContainerApi(taskId, barcode)
         if (generation !== scanGeneration.current) return 'ignored'
-        if (!Number.isSafeInteger(container.containerId) || container.containerId <= 0 || container.taskId !== taskId || container.warehouseId !== task.warehouseId || container.status !== 4) {
+        if (!Number.isSafeInteger(container.containerId) || container.containerId <= 0 || container.taskId !== taskId || container.warehouseId !== task.warehouseId || container.status !== CONTAINER_STATUS_PENDING_PUTAWAY) {
           throw new Error('该条码不是本退货单的待上架库存条码')
         }
         setContainerId(container.containerId)
@@ -198,7 +209,7 @@ export default function PdaSaleReturnPutawayPage() {
     : null
   const scannedProductMeta = scannedContainer ? itemByProductId.get(scannedContainer.productId) : undefined
 
-  if (task.status === 5) return (
+  if (task.status === RETURN_TASK_STATUS.COMPLETED) return (
     <PdaTaskState
       notice={recoveryNotice}
       title="退货入仓已完成"
@@ -207,7 +218,7 @@ export default function PdaSaleReturnPutawayPage() {
       onAction={() => nav('/pda/sale-return')}
     />
   )
-  if (task.status !== 4) return (
+  if (task.status !== RETURN_TASK_STATUS.WAITING_PUTAWAY) return (
     <PdaTaskState
       notice={recoveryNotice}
       title="退货上架"
@@ -405,7 +416,7 @@ export default function PdaSaleReturnPutawayPage() {
         <PdaScanner
           onScan={handleScan}
           allowIntentionalRepeat={step === 'location' && Boolean(deviationArmedCode)}
-          disabled={scanning || putawayAction.submitBlocked || task.status !== 4}
+          disabled={scanning || putawayAction.submitBlocked || task.status !== RETURN_TASK_STATUS.WAITING_PUTAWAY}
           placeholder={step === 'container' ? '扫描库存条码…' : '扫描库位条码或输入库位编码…'}
         />
       </PdaBottomBar>

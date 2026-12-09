@@ -310,3 +310,290 @@ test('存在空散件盒或低水位散件盒时展示待补提醒并可一键�
   await click('整件放入盒')
   expect(host.textContent).toContain('扫整件来源')
 })
+
+test('补盒提醒接口报错时显示失败提示与重试，不再静默隐藏入口', async () => {
+  let failOnce = true
+  const prevAdapter = api.defaults.adapter as (config: InternalAxiosRequestConfig) => Promise<AxiosResponse>
+  api.defaults.adapter = async (config) => {
+    if (config.url === '/plastic-boxes/replenish-alerts') {
+      if (failOnce) {
+        failOnce = false
+        throw Object.assign(new Error('500 Internal Server Error'), { response: { status: 500, data: { message: '查询失败' } } })
+      }
+      return {
+        data: {
+          success: true,
+          data: {
+            lowThreshold: 5,
+            total: 1,
+            emptyCount: 0,
+            lowCount: 1,
+            items: [{
+              warehouseId: 8, warehouseName: '测试仓', productId: 3, productCode: 'P3', productName: '补盒重试商品',
+              articleNumber: null, spec: null, color: null, unit: '米', alertType: 'low_box', looseBoxQty: 2,
+              emptyBoxes: [], activeLooseBoxes: [{ containerId: 12, barcode: 'B12', remainingQty: 2, locationCode: 'A01' }],
+              wholeCaseCount: 1, wholeCaseTotalQty: 12, wholeCaseLocations: ['A02'],
+            }],
+          },
+        },
+        status: 200, statusText: 'OK', headers: {}, config,
+      }
+    }
+    return prevAdapter(config)
+  }
+  await draw()
+  await act(async () => { await new Promise((r) => setTimeout(r, 15)) })
+  expect(host.textContent).toContain('待补散件盒提醒加载失败')
+  const retryBtn = [...host.querySelectorAll('button')].find(b => visible(b) && b.textContent === '重试')
+  expect(retryBtn).toBeTruthy()
+  await act(async () => { retryBtn!.click(); await new Promise((r) => setTimeout(r, 15)) })
+  expect(host.textContent).toContain('待补散件盒提醒（1 项）')
+})
+
+test('全仓待确认新条码超过首页时显示总数 201，且可直接扫描第 201 个清单外有效新码确认', async () => {
+  const prevAdapter = api.defaults.adapter as (config: InternalAxiosRequestConfig) => Promise<AxiosResponse>
+  api.defaults.adapter = async (config) => {
+    if (config.url === '/inventory/containers/pending-confirm') {
+      return {
+        data: {
+          success: true,
+          data: {
+            list: [{
+              containerId: 501, barcode: 'I000501', containerKind: 'inventory', productId: 3,
+              productCode: 'P3', productName: '导轨', unit: '米', qty: 5, warehouseId: 8,
+              warehouseName: '测试仓', locationId: 21, locationCode: 'A01', sourceRefType: 'container_split',
+              parentBarcode: 'I000100', latestPrintJobId: null, latestPrintStatus: null, createdAt: '2026-12-09T00:00:00Z',
+            }],
+            total: 201,
+            page: 1,
+            pageSize: 100,
+          },
+        },
+        status: 200, statusText: 'OK', headers: {}, config,
+      }
+    }
+    return prevAdapter(config)
+  }
+  await draw()
+  await act(async () => { await new Promise((r) => setTimeout(r, 15)) })
+  expect(host.textContent).toContain('有 201 个拆合新条码待扫码确认')
+  await click('有 201 个拆合新条码待扫码确认')
+  expect(host.textContent).toContain('加载更多（已显示 1 / 共 201）')
+  await scan('I000103')
+  const confirmReq = requests.find(r => r.url === '/inventory/containers/confirm-barcode')
+  expect(confirmReq).toBeTruthy()
+  expect(JSON.parse(confirmReq!.data)).toEqual({ barcode: 'I000103' })
+  expect(host.textContent).toContain('已确认 I000103')
+  expect(host.textContent).not.toContain('不在本次待确认的新条码清单中')
+})
+
+test('全仓新码重复扫描返回 alreadyConfirmed 时提示此前已确认未新增，且分页打印标明已加载范围与全仓总数', async () => {
+  let confirmCalls = 0
+  const prevAdapter = api.defaults.adapter as (config: InternalAxiosRequestConfig) => Promise<AxiosResponse>
+  api.defaults.adapter = async (config) => {
+    if (config.url === '/inventory/containers/pending-confirm') {
+      return {
+        data: {
+          success: true,
+          data: {
+            list: [{
+              containerId: 601, barcode: 'I000601', containerKind: 'inventory', productId: 3,
+              productCode: 'P3', productName: '导轨', unit: '米', qty: 1, warehouseId: 8,
+              warehouseName: '测试仓', locationId: 21, locationCode: 'A01', sourceRefType: 'container_split',
+              parentBarcode: 'I000100', latestPrintJobId: 901, latestPrintStatus: 4, createdAt: '2026-12-09T00:00:00Z',
+            }],
+            total: 200,
+            awaitingPrintTotal: 200,
+            page: 1,
+            pageSize: 100,
+          },
+        },
+        status: 200, statusText: 'OK', headers: {}, config,
+      }
+    }
+    if (config.url === '/inventory/containers/confirm-barcode') {
+      confirmCalls += 1
+      const payload = typeof config.data === 'string' ? JSON.parse(config.data) : config.data
+      return {
+        data: {
+          success: true,
+          data: {
+            alreadyConfirmed: confirmCalls > 1,
+            containerId: 602,
+            barcode: payload.barcode,
+            qty: 1,
+            unit: '米',
+            productId: 3,
+            warehouseId: 8,
+            locationId: 21,
+            locationCode: 'A01',
+            stockAfter: 1,
+          },
+        },
+        status: 200, statusText: 'OK', headers: {}, config,
+      }
+    }
+    return prevAdapter(config)
+  }
+  await draw()
+  await act(async () => { await new Promise((r) => setTimeout(r, 15)) })
+  await click('有 200 个拆合新条码待扫码确认')
+  expect(host.textContent).toContain('打印已加载的未打新条码（1 张）')
+  expect(host.textContent).toContain('全仓待打共 200 张')
+
+  await scan('I000103')
+  expect(host.textContent).toContain('已确认 I000103')
+  expect(host.textContent).toContain('本次 +1')
+
+  // 本次重复扫同码（本地命中）与跨会话服务端返回 alreadyConfirmed 均提示此前已确认未新增
+  await scan('I000103')
+  expect(host.textContent).toContain('此前已确认，本次未新增')
+
+  await scan('I000999')
+  expect(host.textContent).toContain('条码 I000999 此前已确认，本次未新增')
+  expect(host.textContent).toContain('本次 +1')
+})
+
+test('全仓待确认扫码后首页补位（首尾 ID 同时变化）仍保留本次 +1 计数与绿色确认提示', async () => {
+  let pendingFetches = 0
+  const prevAdapter = api.defaults.adapter as (config: InternalAxiosRequestConfig) => Promise<AxiosResponse>
+  api.defaults.adapter = async (config) => {
+    if (config.url === '/inventory/containers/pending-confirm') {
+      pendingFetches += 1
+      const item = pendingFetches === 1
+        ? {
+            containerId: 701, barcode: 'I000701', containerKind: 'inventory', productId: 3,
+            productCode: 'P3', productName: '导轨', unit: '米', qty: 1, warehouseId: 8,
+            warehouseName: '测试仓', locationId: 21, locationCode: 'A01', sourceRefType: 'container_split',
+            parentBarcode: 'I000100', latestPrintJobId: 911, latestPrintStatus: 4, createdAt: '2026-12-09T00:00:00Z',
+          }
+        : {
+            // 模拟扫完 I000701 后第 101 条 I000801 顶进第 1 页，新旧 ID 集合互不为子集
+            containerId: 801, barcode: 'I000801', containerKind: 'inventory', productId: 3,
+            productCode: 'P3', productName: '导轨', unit: '米', qty: 1, warehouseId: 8,
+            warehouseName: '测试仓', locationId: 21, locationCode: 'A01', sourceRefType: 'container_split',
+            parentBarcode: 'I000100', latestPrintJobId: 912, latestPrintStatus: 4, createdAt: '2026-12-09T00:01:00Z',
+          }
+      return {
+        data: {
+          success: true,
+          data: {
+            list: [item],
+            total: pendingFetches === 1 ? 200 : 199,
+            awaitingPrintTotal: pendingFetches === 1 ? 200 : 199,
+            page: 1,
+            pageSize: 100,
+          },
+        },
+        status: 200, statusText: 'OK', headers: {}, config,
+      }
+    }
+    if (config.url === '/inventory/containers/confirm-barcode') {
+      const payload = typeof config.data === 'string' ? JSON.parse(config.data) : config.data
+      return {
+        data: {
+          success: true,
+          data: {
+            alreadyConfirmed: false,
+            containerId: 701,
+            barcode: payload.barcode,
+            qty: 1,
+            unit: '米',
+            productId: 3,
+            warehouseId: 8,
+            locationId: 21,
+            locationCode: 'A01',
+            stockAfter: 1,
+          },
+        },
+        status: 200, statusText: 'OK', headers: {}, config,
+      }
+    }
+    return prevAdapter(config)
+  }
+  await draw()
+  await act(async () => { await new Promise((r) => setTimeout(r, 15)) })
+  await click('有 200 个拆合新条码待扫码确认')
+  expect(host.textContent).toContain('I000701')
+
+  await scan('I000701')
+  await act(async () => { await new Promise((r) => setTimeout(r, 25)) })
+  expect(host.textContent).toContain('I000801')
+  expect(host.textContent).toContain('本次 +1 · 剩余 199')
+  expect(host.textContent).toContain('已确认 I000701')
+})
+
+test('单笔拆箱回执页遇到丢包重扫返回 alreadyConfirmed=true 时计入本批确认，不卡在 1/2', async () => {
+  postResult = async () => ({
+    sourceContainerId: 11,
+    sourceBarcode: 'I11',
+    sourceRemainingAfter: 0,
+    created: [
+      { containerId: 201, barcode: 'I201', qty: 5 },
+      { containerId: 202, barcode: 'I202', qty: 5 },
+    ],
+    productId: 3,
+    warehouseId: 8,
+    printJobIds: [901, 902],
+    noPrinterCount: 0,
+    renderFailedCount: 0,
+  })
+  const prevAdapter = api.defaults.adapter as (config: InternalAxiosRequestConfig) => Promise<AxiosResponse>
+  api.defaults.adapter = async (config) => {
+    if (config.url === '/inventory/containers/confirm-barcode') {
+      const payload = typeof config.data === 'string' ? JSON.parse(config.data) : config.data
+      const isAlready = payload.barcode === 'I201'
+      return {
+        data: {
+          success: true,
+          data: {
+            alreadyConfirmed: isAlready,
+            containerId: isAlready ? 201 : 202,
+            barcode: payload.barcode,
+            qty: 5,
+            unit: '盒',
+            productId: 3,
+            warehouseId: 8,
+            locationId: 21,
+            locationCode: 'A01-01',
+            stockAfter: 10,
+          },
+        },
+        status: 200, statusText: 'OK', headers: {}, config,
+      }
+    }
+    return prevAdapter(config)
+  }
+  await draw()
+  await click('整件拆成多小箱')
+  await scan('I11')
+  const numInputs = [...host.querySelectorAll<HTMLInputElement>('input[type="number"]')].filter(visible)
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(numInputs[0], '5')
+    numInputs[0].dispatchEvent(new Event('input', { bubbles: true }))
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(numInputs[1], '2')
+    numInputs[1].dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await click('确认拆箱')
+  await act(async () => { await new Promise((r) => setTimeout(r, 20)) })
+  expect(host.textContent).toContain('0 / 2')
+
+  await scan('I201')
+  expect(host.textContent).toContain('1 / 2')
+  expect(host.textContent).toContain('此前已确认并已生效')
+
+  await scan('I202')
+  expect(host.textContent).toContain('2 / 2')
+  expect(host.textContent).toContain('全部新条码已扫码确认生效')
+  expect([...host.querySelectorAll('button')].some(b => visible(b) && b.textContent?.includes('完成并继续下一笔'))).toBe(true)
+})
+
+test('散件盒放货保留来源商品计量单位，不写死“件”', async () => {
+  await draw(<PdaFillPage />)
+  await scan('I11')
+  expect(host.textContent).toContain('10 盒')
+  expect(host.textContent).not.toContain('10 件')
+  await scan('B12')
+  expect(host.textContent).toContain('共 10 盒')
+  expect(host.textContent).not.toContain('共 10 件')
+})

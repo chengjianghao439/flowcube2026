@@ -8,6 +8,10 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 const mocks = vi.hoisted(() => ({
   pendingRequests: vi.fn(),
   pendingAdjustments: vi.fn(),
+  reqError: false,
+  adjError: false,
+  reqRefetch: vi.fn().mockResolvedValue(undefined),
+  adjRefetch: vi.fn().mockResolvedValue(undefined),
   approveRequest: vi.fn(),
   rejectRequest: vi.fn(),
   ok: vi.fn(),
@@ -35,18 +39,18 @@ vi.mock('@/hooks/useNetworkStatus', () => ({
 
 vi.mock('@/hooks/usePdaAdjustment', () => ({
   usePdaPendingAdjustmentRequests: () => ({
-    data: mocks.pendingRequests(),
+    data: mocks.reqError ? undefined : mocks.pendingRequests(),
     isLoading: false,
     isFetching: false,
-    isError: false,
-    refetch: vi.fn().mockResolvedValue(undefined),
+    isError: mocks.reqError,
+    refetch: mocks.reqRefetch,
   }),
   usePdaPendingAdjustments: () => ({
-    data: mocks.pendingAdjustments(),
+    data: mocks.adjError ? undefined : mocks.pendingAdjustments(),
     isLoading: false,
     isFetching: false,
-    isError: false,
-    refetch: vi.fn().mockResolvedValue(undefined),
+    isError: mocks.adjError,
+    refetch: mocks.adjRefetch,
   }),
   usePdaAdjustmentDetail: () => ({ data: null, isLoading: false, isError: false, refetch: vi.fn() }),
 }))
@@ -191,5 +195,47 @@ describe('PDA 改单确认 — 待审批改单申请审批交互', () => {
 
     expect(mocks.rejectRequest).toHaveBeenCalledWith(88, '已装车即将发走', expect.any(String))
     expect(mocks.ok).toHaveBeenCalledWith(expect.stringContaining('原任务已恢复正常作业'))
+  })
+
+  test('仅实物归还任务读取失败而审批返回空时，提示部分任务未加载并提供重试，不显示暂无待处理改单', async () => {
+    mocks.pendingRequests.mockReturnValue([])
+    mocks.reqError = false
+    mocks.adjError = true
+    mocks.adjRefetch.mockClear()
+    await renderPage()
+
+    expect(host.textContent).toContain('部分任务未加载')
+    expect(host.textContent).toContain('待拆箱/归还任务读取失败')
+    expect(host.textContent).not.toContain('暂无待处理改单')
+    await act(async () => { findButton('重试加载待拆箱/归还任务').click() })
+    expect(mocks.adjRefetch).toHaveBeenCalledOnce()
+    mocks.adjError = false
+  })
+
+  test('仅审批列表失败时仍正常展示可用归还任务，并提示审批来源读取失败', async () => {
+    mocks.reqError = true
+    mocks.adjError = false
+    mocks.pendingAdjustments.mockReturnValue([{
+      adjustmentId: 501,
+      adjustmentNo: 'ADJ001',
+      taskId: 201,
+      taskNo: 'WT-QA-adjust',
+      saleOrderNo: 'SO001',
+      customerName: '验收客户',
+      warehouseName: '验收一仓',
+      containerReturnsRemaining: 1,
+      containerReturnsTotal: 1,
+      packageVoidsRemaining: 0,
+      packageVoidsTotal: 0,
+      itemCount: 1,
+      remark: null,
+      createdAt: '2026-12-09T00:00:00Z',
+    }])
+    await renderPage()
+
+    expect(host.textContent).toContain('部分任务未加载')
+    expect(host.textContent).toContain('待审批改单申请读取失败')
+    expect(host.textContent).toContain('WT-QA-adjust')
+    mocks.reqError = false
   })
 })

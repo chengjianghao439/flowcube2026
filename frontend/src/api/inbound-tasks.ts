@@ -17,7 +17,7 @@ import type {
   UpdateInboundTaskResult,
 } from '@/types/inbound-tasks'
 
-export const getInboundTasksApi = (params: QueryParams & { status?: number | number[]; productId?: number; supplierId?: number }, config?: Parameters<typeof client.get>[1]) =>
+export const getInboundTasksApi = (params: QueryParams & { status?: number | number[]; productId?: number; supplierId?: number; submittedOnly?: boolean | 1 }, config?: Parameters<typeof client.get>[1]) =>
   client.get<PaginatedData<InboundTask>>('/inbound-tasks', { ...config, params })
 
 export const getInboundPurchaseCandidatesApi = (params: { supplierId: number; keyword?: string }, config?: Parameters<typeof client.get>[1]) =>

@@ -174,7 +174,7 @@ export default function PlasticBoxesPage() {
         createLabel="新建散件盒"
         headerActions={<>
           <Button variant="outline" onClick={() => setReplenishOpen(true)}>
-            待补盒提醒{replenishTotal > 0 ? `（${replenishTotal}）` : ''}
+            待补盒提醒{replenishQuery.isError ? '（加载失败）' : replenishTotal > 0 ? `（${replenishTotal}）` : ''}
           </Button>
           <Button variant="outline" onClick={() => downloadExport('/export/plastic-boxes', {
             ...(keyword ? { keyword } : {}),
@@ -292,7 +292,17 @@ export default function PlasticBoxesPage() {
             </div>
           </div>
           <div className="flex-1 overflow-y-auto mt-2">
-            {(replenishQuery.data?.items ?? []).length === 0 ? (
+            {replenishQuery.isLoading ? (
+              <div className="py-10 text-center text-sm text-muted-foreground">正在加载待补散件盒…</div>
+            ) : replenishQuery.isError ? (
+              <QueryErrorState
+                error={replenishQuery.error}
+                title="待补散件盒加载失败"
+                description="无法读取散件盒低水位提醒，请稍后重试。"
+                onRetry={() => { void replenishQuery.refetch() }}
+                compact
+              />
+            ) : (replenishQuery.data?.items ?? []).length === 0 ? (
               <EmptyState variant="no-data" title="当前无待补散件盒" description="所有有整件库存的商品散件盒余量均高于阈值。" compact />
             ) : (
               <div className="space-y-2">

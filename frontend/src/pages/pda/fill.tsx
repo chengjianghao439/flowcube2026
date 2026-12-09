@@ -26,6 +26,7 @@ import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
 import { usePendingRequests } from '@/hooks/usePendingRequests'
 import { plasticReadContext, usePdaPlasticReadGuard } from '@/hooks/usePdaPlasticReadGuard'
 import { formatPdaActionError, formatPdaInventoryError } from '@/utils/displayFormatters'
+import { formatQtyWithUnit } from '@/lib/unitSummary'
 
 interface ScannedSource {
   containerId: number
@@ -34,6 +35,7 @@ interface ScannedSource {
   productName?: string
   productHint: string
   remainingQty: number
+  unit?: string | null
   productId?: number
   warehouseId?: number
 }
@@ -169,11 +171,12 @@ export default function PdaFillPage({ active = true, onBack, onWorkStateChange }
         productName: d.productName,
         productHint: `${d.productName}（${d.productCode}）`,
         remainingQty: d.remainingQty,
+        unit: d.unit ?? null,
         productId: d.productId,
         warehouseId: d.warehouseId,
       })
       setStep('target')
-      ok(`来源 ${d.barcode}：${d.remainingQty} 件，请扫目标散件盒`)
+      ok(`来源 ${d.barcode}：${formatQtyWithUnit(d.remainingQty, d.unit)}，请扫目标散件盒`)
     },
     onError: (e: unknown, { owner }) => { if (owner.current()) err(formatPdaInventoryError(e, '查询来源失败')) },
   })
@@ -287,7 +290,10 @@ export default function PdaFillPage({ active = true, onBack, onWorkStateChange }
                   来源：<span className="font-mono font-bold">{source.barcode}</span>
                   {!(source.productCode || source.productName) ? ` ${source.productHint}` : ''}
                 </p>
-                <span className="shrink-0 text-lg font-black text-primary">{source.remainingQty} <span className="text-xs font-medium text-muted-foreground">件</span></span>
+                <span className="shrink-0 text-lg font-black text-primary">
+                  {source.remainingQty}
+                  {source.unit ? <> <span className="text-xs font-medium text-muted-foreground">{source.unit}</span></> : null}
+                </span>
               </div>
             </div>
           )}
@@ -301,7 +307,7 @@ export default function PdaFillPage({ active = true, onBack, onWorkStateChange }
           )}
           {step === 'confirm' && source && (
             <p className="text-xs text-muted-foreground tabular-nums">
-              将把来源的全部 <span className="font-semibold text-foreground">{source.remainingQty}</span> 件放入该盒（按来源整件全部，不拆分）。
+              将把来源的全部 <span className="font-semibold text-foreground">{formatQtyWithUnit(source.remainingQty, source.unit)}</span> 放入该盒（按来源整件全部，不拆分）。
             </p>
           )}
         </div>
@@ -335,7 +341,7 @@ export default function PdaFillPage({ active = true, onBack, onWorkStateChange }
               {source && box && (
                 <div className="flex items-center justify-between gap-2 text-xs tabular-nums text-muted-foreground">
                   <span className="min-w-0 font-mono [overflow-wrap:anywhere]">{source.barcode} → {box.barcode}</span>
-                  <span className="shrink-0 font-semibold text-foreground">共 {source.remainingQty} 件</span>
+                  <span className="shrink-0 font-semibold text-foreground">共 {formatQtyWithUnit(source.remainingQty, source.unit)}</span>
                 </div>
               )}
               <div className="flex gap-2">

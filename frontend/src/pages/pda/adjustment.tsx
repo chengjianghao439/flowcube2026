@@ -58,7 +58,9 @@ function AdjustmentListPage() {
   const requests = reqQuery.data ?? []
   const tasks = data ?? []
   const loadingAll = (isLoading || reqQuery.isLoading) || ((isFetching || reqQuery.isFetching) && !tasks.length && !requests.length)
-  const hasError = isError && reqQuery.isError
+  const allError = isError && reqQuery.isError
+  const partialError = (isError || reqQuery.isError) && !allError
+  const failedSourceLabel = reqQuery.isError ? '待审批改单申请' : '待拆箱/归还任务'
 
   const [approveTarget, setApproveTarget] = useState<SaleAdjustmentRequest | null>(null)
   const [rejectTarget, setRejectTarget] = useState<SaleAdjustmentRequest | null>(null)
@@ -128,18 +130,36 @@ function AdjustmentListPage() {
         right={<PdaRefreshButton loading={isFetching || reqQuery.isFetching} onRefresh={() => refreshAll()} />} />
       <PdaFlash flash={flash} />
       <div className="max-w-md mx-auto px-4 py-4 pb-[max(1.5rem,var(--pda-padding-bottom,0px))] space-y-3">
-        {!loadingAll && !hasError && (requests.length > 0 || tasks.length > 0) && (
+        {!loadingAll && !allError && (requests.length > 0 || tasks.length > 0) && (
           <p className="text-xs text-muted-foreground tabular-nums">
-            待审批申请 {requests.length} 笔 · 待拆箱/归还 {tasks.length} 笔
+            待审批申请 {reqQuery.isError ? '加载失败' : `${requests.length} 笔`} · 待拆箱/归还 {isError ? '加载失败' : `${tasks.length} 笔`}
           </p>
         )}
         {loadingAll && <PdaListSkeleton />}
-        {hasError && <PdaQueryError onRetry={() => void refreshAll()} />}
-        {!loadingAll && !hasError && requests.length === 0 && tasks.length === 0 && (
+        {allError && <PdaQueryError onRetry={() => void refreshAll()} />}
+        {!loadingAll && partialError && (
+          <div role="alert" className="rounded-2xl border border-destructive/35 bg-destructive/10 px-3.5 py-3 space-y-2">
+            <p className="text-xs font-semibold text-destructive-ink">
+              部分任务未加载：{failedSourceLabel}读取失败
+            </p>
+            <p className="text-xs text-destructive-ink/80">
+              另一路已成功加载的任务仍可正常处理；请重试恢复未加载的数据源。
+            </p>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => { void (reqQuery.isError ? reqQuery.refetch() : refetch()) }}
+            >
+              重试加载{failedSourceLabel}
+            </Button>
+          </div>
+        )}
+        {!loadingAll && !allError && !partialError && requests.length === 0 && tasks.length === 0 && (
           <PdaEmptyCard icon={<PencilLine className="h-12 w-12 text-muted-foreground" />} title="暂无待处理改单" description="没有待审批的改单申请，也没有需要拆箱或归还库位的任务" />
         )}
 
-        {!hasError && requests.length > 0 && (
+        {!allError && !reqQuery.isError && requests.length > 0 && (
           <div className="space-y-3">
             <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">待审批改单申请（同意后生效）</p>
             {requests.map(req => {
@@ -215,7 +235,7 @@ function AdjustmentListPage() {
           </div>
         )}
 
-        {!hasError && tasks.length > 0 && (
+        {!allError && !isError && tasks.length > 0 && (
           <div className="space-y-3">
             {requests.length > 0 && (
               <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">待拆箱 / 归还库位确认</p>

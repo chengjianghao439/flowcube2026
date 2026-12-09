@@ -29,7 +29,7 @@ const path = require('node:path')
 
 const ROOT = path.resolve(__dirname, '..')
 const SRC = path.join(ROOT, 'frontend/src')
-const DECL_RE = /use(?:Visible)?Query\s*\(\s*\{/g
+const DECL_RE = /use(?:Visible|Infinite)?Query(?:<[^>()]+>)?\s*\(\s*\{/g
 
 /** 文档里点名的七类 PDA 列表，必须各自仍有列表查询被扫到（防止守卫因删页面而静默失效）。 */
 const REQUIRED_LIST_KEYS = [

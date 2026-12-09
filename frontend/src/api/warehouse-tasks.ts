@@ -70,6 +70,7 @@ export interface WarehouseTask {
   totalRequired?: number
   totalPicked?: number
   totalChecked?: number
+  unitTotals?: Array<{ unit: string; qty: number }>
   createdAt: string
   updatedAt: string
   packageSummary?: {
@@ -93,6 +94,7 @@ export interface WarehouseTask {
   checkBarcodes?: WarehouseTaskCheckBarcode[]
   awaitingPickPrintJobIds?: number[]
   shipPhotos?: WarehouseTaskShipPhoto[]
+  lockedBarcodes?: string[]
 }
 
 export interface WarehouseTaskShipPhoto {
@@ -144,8 +146,21 @@ export interface PdaTaskSkuSummary {
   taskOptions: (Pick<MyTask, 'id' | 'taskNo' | 'saleOrderNo' | 'customerName' | 'warehouseName' | 'status' | 'statusName'> & { priority?: TaskPriority })[]
 }
 
-export const getMyTasksApi = () =>
-  client.get<MyTask[]>('/warehouse-tasks/my')
+export interface MyTaskPagedList {
+  list: MyTask[]
+  total: number
+  page: number
+  pageSize: number
+}
+
+export function getMyTasksApi(): Promise<MyTask[]>
+export function getMyTasksApi(params: { page?: number; pageSize?: number }): Promise<MyTaskPagedList>
+export function getMyTasksApi(params?: { page?: number; pageSize?: number }) {
+  if (params && (params.page !== undefined || params.pageSize !== undefined)) {
+    return client.get<MyTaskPagedList>('/warehouse-tasks/my', { params, listMode: 'paged' })
+  }
+  return client.get<MyTask[]>('/warehouse-tasks/my')
+}
 
 export interface PdaSkuPickLine {
   taskId: number
@@ -205,6 +220,7 @@ export interface ReturnOutPendingTask {
   priority: number
   itemCount: number
   totalRequired: number
+  unitTotals?: Array<{ unit: string; qty: number }>
   lockedBarcodes?: string[]
   shipPhotoCount?: number
   createdAt: string

@@ -11,13 +11,13 @@
  */
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import Page from './ship'
 
 const api = vi.hoisted(() => ({
-  confirm: vi.fn(), pending: vi.fn(), ship: vi.fn(), task: vi.fn(), pkg: vi.fn(),
+  confirm: vi.fn(), pending: vi.fn(), ship: vi.fn(), task: vi.fn(), pkg: vi.fn(), pkgs: vi.fn(),
   getPhotos: vi.fn(), uploadPhoto: vi.fn(), deletePhoto: vi.fn(), fetchPhotoBlob: vi.fn(),
   ok: vi.fn(), err: vi.fn(), warn: vi.fn(),
 }))
@@ -47,6 +47,7 @@ vi.mock('@/api/warehouse-tasks', () => ({
 }))
 vi.mock('@/api/packages', () => ({
   getPackageByBarcodeApi: api.pkg,
+  getPackagesApi: api.pkgs,
   verifyPackageShipApi: vi.fn().mockResolvedValue({ verifiedCount: 1, totalActiveCount: 1, allVerified: true }),
 }))
 vi.mock('@/hooks/usePdaFeedback', () => ({
@@ -320,4 +321,195 @@ test('直连电子面单未取号时禁用确认出库，点击刷新变为已�
   expect(host.textContent).toContain('SF88888888')
   const confirmBtn = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('确认本任务出库')) as HTMLButtonElement | undefined
   expect(confirmBtn?.disabled).toBe(false)
+})
+
+test('按米管理的包裹出库与退货出库均沿用实际商品单位，不写死“件”', async () => {
+  const meterShipInfo = {
+    ...twoBoxShipInfo('L000901'),
+    packages: [{
+      id: 901,
+      barcode: 'L000901',
+      status: 2,
+      items: [{ id: 1, productId: 10, productCode: 'P-M', productName: '铝型材导轨', qty: 12.5, unit: '米' }],
+    }],
+  }
+  api.pkg.mockResolvedValueOnce(meterShipInfo)
+  await scanBox('L000901')
+  expect(host.textContent).toContain('1箱 / 12.5 米')
+  expect(host.textContent).toContain('共 12.5 米')
+  expect(host.textContent).not.toContain('12.5件')
+  expect(host.textContent).not.toContain('12.5 件')
+})
+
+test('深链 /pda/ship/:id 读取包裹失败时停留在目标单号并提供重试，不串台展示其他退货任务', async () => {
+  await act(async () => { root.unmount() })
+  api.pkgs
+    .mockRejectedValueOnce(new Error('服务暂时不可用 503'))
+    .mockResolvedValueOnce([{ id: 501, barcode: 'L000501', status: 2 }])
+  api.pkg.mockResolvedValueOnce({
+    ...twoBoxShipInfo('L000501'),
+    warehouseTaskId: 101,
+    taskNo: 'WT-QA-ship',
+    packages: [{
+      id: 501,
+      barcode: 'L000501',
+      status: 2,
+      items: [{ id: 1, productId: 10, productCode: 'P-M', productName: '导轨', qty: 12.5, unit: '米' }],
+    }],
+  })
+  root = createRoot(host)
+  await act(async () => {
+    root.render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={['/pda/ship/101']}>
+          <Routes>
+            <Route path="/pda/ship/:id" element={<Page />} />
+            <Route path="/pda/ship" element={<Page />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+  })
+  await act(async () => { await new Promise(r => setTimeout(r, 20)) })
+  expect(host.textContent).toContain('出库任务 #101 加载失败')
+  expect(host.textContent).not.toContain('WT-RET-A')
+  expect(host.textContent).not.toContain('待出库的退货任务')
+
+  const retryBtn = [...host.querySelectorAll('button')].find(b => b.textContent === '重试')!
+  expect(retryBtn).toBeTruthy()
+  await act(async () => { retryBtn.click(); await new Promise(r => setTimeout(r, 20)) })
+  expect(host.textContent).toContain('WT-QA-ship')
+  expect(host.textContent).toContain('L000501')
+})
+
+test('指定退货任务深链 /pda/ship/:id 强制核对锁定实物条码，并与队列保持一致', async () => {
+  await act(async () => { root.unmount() })
+  api.pkgs.mockResolvedValueOnce([])
+  api.task.mockResolvedValue({
+    id: 301,
+    taskNo: 'WT-QA-returnout',
+    taskType: 'sale_return_out',
+    status: 6,
+    statusName: '待出库',
+    customerName: '样例门店',
+    warehouseName: '验收一仓',
+    priority: 2,
+    itemCount: 1,
+    totalRequired: 12.5,
+    lockedBarcodes: ['I000208'],
+    shipPhotos: [samplePhoto(301, 701)],
+    items: [{ id: 1, productId: 10, productCode: 'QA-AL-08', productName: '铝合金导轨', unit: '米', requiredQty: 12.5, pickedQty: 12.5 }],
+  })
+  root = createRoot(host)
+  await act(async () => {
+    root.render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={['/pda/ship/301']}>
+          <Routes>
+            <Route path="/pda/ship/:id" element={<Page />} />
+            <Route path="/pda/ship" element={<Page />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+  })
+  await act(async () => { await new Promise(r => setTimeout(r, 20)) })
+  expect(host.textContent).toContain('WT-QA-returnout')
+  const openBtn = [...host.querySelectorAll('button')].find(b => b.textContent === '确认出库')!
+  expect(openBtn).toBeTruthy()
+  await act(async () => { openBtn.click() })
+  await act(async () => { await new Promise(r => setTimeout(r, 20)) })
+
+  const dialog = document.querySelector('[role="dialog"]')!
+  expect(dialog.textContent).toContain('I000208')
+  const submitBtn = [...dialog.querySelectorAll('button')].find(b => b.textContent?.includes('请先核对实物条码')) as HTMLButtonElement
+  expect(submitBtn).toBeTruthy()
+  expect(submitBtn.disabled).toBe(true)
+
+  const input = dialog.querySelector('input[data-scanner-manual="true"]') as HTMLInputElement
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
+  await act(async () => {
+    setter.call(input, 'I000208')
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const verifyBtn = [...dialog.querySelectorAll('button')].find(b => b.textContent === '核对')!
+  await act(async () => { verifyBtn.click(); await new Promise(r => setTimeout(r, 10)) })
+  expect(dialog.textContent).toContain('已核对实物条码 I000208')
+  const readySubmit = [...dialog.querySelectorAll('button')].find(b => b.textContent === '确认出库') as HTMLButtonElement
+  expect(readySubmit.disabled).toBe(false)
+})
+
+test('已出库状态的指定退货深链不显示确认出库按钮，而是展示实际状态', async () => {
+  await act(async () => { root.unmount() })
+  api.pkgs.mockResolvedValueOnce([])
+  api.task.mockResolvedValueOnce({
+    id: 302,
+    taskNo: 'WT-QA-shipped-ret',
+    taskType: 'sale_return_out',
+    status: 7,
+    statusName: '已出库',
+    customerName: '样例门店',
+    warehouseName: '验收一仓',
+    priority: 2,
+    itemCount: 1,
+    totalRequired: 12.5,
+    lockedBarcodes: [],
+    shipPhotos: [],
+    items: [{ id: 1, productId: 10, productCode: 'QA-AL-08', productName: '铝合金导轨', unit: '米', requiredQty: 12.5, pickedQty: 12.5 }],
+  })
+  root = createRoot(host)
+  await act(async () => {
+    root.render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={['/pda/ship/302']}>
+          <Routes>
+            <Route path="/pda/ship/:id" element={<Page />} />
+            <Route path="/pda/ship" element={<Page />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+  })
+  await act(async () => { await new Promise(r => setTimeout(r, 20)) })
+  expect(host.textContent).toContain('WT-QA-shipped-ret')
+  expect(host.textContent).toContain('已完成出库')
+  expect([...host.querySelectorAll('button')].some(b => b.textContent === '确认出库')).toBe(false)
+})
+
+test('改单挂起（真实后端字段 adjustmentPending=true）的指定退货深链隐藏确认出库按钮', async () => {
+  await act(async () => { root.unmount() })
+  api.pkgs.mockResolvedValueOnce([])
+  api.task.mockResolvedValueOnce({
+    id: 303,
+    taskNo: 'WT-QA-adj-ret',
+    taskType: 'sale_return_out',
+    status: 6,
+    statusName: '待出库',
+    adjustmentPending: true,
+    customerName: '样例门店',
+    warehouseName: '验收一仓',
+    priority: 2,
+    itemCount: 1,
+    totalRequired: 12.5,
+    lockedBarcodes: ['I000208'],
+    shipPhotos: [],
+    items: [{ id: 1, productId: 10, productCode: 'QA-AL-08', productName: '铝合金导轨', unit: '米', requiredQty: 12.5, pickedQty: 12.5 }],
+  })
+  root = createRoot(host)
+  await act(async () => {
+    root.render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={['/pda/ship/303']}>
+          <Routes>
+            <Route path="/pda/ship/:id" element={<Page />} />
+            <Route path="/pda/ship" element={<Page />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+  })
+  await act(async () => { await new Promise(r => setTimeout(r, 20)) })
+  expect(host.textContent).toContain('WT-QA-adj-ret')
+  expect(host.textContent).toContain('改单挂起中')
+  expect([...host.querySelectorAll('button')].some(b => b.textContent === '确认出库')).toBe(false)
 })

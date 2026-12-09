@@ -381,12 +381,42 @@ export interface ConfirmSplitBarcodeResult {
   stockAfter?: number
 }
 
+export interface PendingConfirmContainerPage {
+  list: PendingConfirmContainer[]
+  total: number
+  awaitingPrintTotal?: number
+  page: number
+  pageSize: number
+}
+
 /** 查询当前仓库范围内所有待扫码确认的拆合/还原新条码 */
 export const getPendingConfirmContainersApi = async (config?: AxiosRequestConfig) =>
   apiClient.get<PendingConfirmContainer[]>('/inventory/containers/pending-confirm', {
     ...config,
     skipGlobalError: true,
   })
+
+/** 分页查询当前仓库范围内待扫码确认的拆合/还原新条码（兼容旧端裸数组返回） */
+export const getPendingConfirmContainersPagedApi = async (
+  params?: { page?: number; pageSize?: number },
+  config?: AxiosRequestConfig,
+): Promise<PendingConfirmContainerPage> => {
+  const page = params?.page ?? 1
+  const pageSize = params?.pageSize ?? 100
+  const res = await apiClient.get<PendingConfirmContainerPage | PendingConfirmContainer[]>(
+    '/inventory/containers/pending-confirm',
+    {
+      ...config,
+      params: { page, pageSize },
+      listMode: 'paged',
+      skipGlobalError: true,
+    },
+  )
+  if (Array.isArray(res)) {
+    return { list: res, total: res.length, page: 1, pageSize: res.length || pageSize }
+  }
+  return res ?? { list: [], total: 0, page, pageSize }
+}
 
 /** 扫码确认拆合/还原生成的新条码（待确认 → 正式生效在库） */
 export const confirmSplitBarcodeApi = async (

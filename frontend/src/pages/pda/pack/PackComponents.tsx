@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { ArrowLeft, CircleCheck, Package as PackageIcon, Printer, Trash2 } from 'lucide-react'
 import { qty as formatQty } from '@/lib/format'
 import { roundQuantity } from '@/lib/qtyStep'
+import { formatUnitTotalsSummary } from '@/lib/unitSummary'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
@@ -58,6 +59,12 @@ export function TaskSelectStep({ onSelect }: { onSelect: (t: WarehouseTask) => v
               {tasks.map(task => {
                 const totalReq = roundQuantity(task.totalRequired ?? 0)
                 const itemCount = task.itemCount ?? 0
+                const qtySummary = formatUnitTotalsSummary(task.unitTotals, totalReq)
+                const footerText = itemCount > 0 && qtySummary
+                  ? `${itemCount} 种商品 · ${qtySummary}`
+                  : itemCount > 0
+                    ? `${itemCount} 种商品`
+                    : qtySummary || undefined
                 return (
                   <PdaTaskListCard
                     key={task.id}
@@ -79,11 +86,7 @@ export function TaskSelectStep({ onSelect }: { onSelect: (t: WarehouseTask) => v
                     title={task.customerName || '未知客户'}
                     meta={[task.warehouseName, task.saleOrderNo ? `销售单 ${task.saleOrderNo}` : null].filter(Boolean).join(' · ')}
                     remark={task.remark}
-                    footerLeft={
-                      itemCount > 0 || totalReq > 0
-                        ? `${itemCount} 种商品 · 共 ${formatQty(totalReq)} 件`
-                        : undefined
-                    }
+                    footerLeft={footerText}
                     time={task.createdAt}
                     onClick={() => onSelect(task)}
                   />

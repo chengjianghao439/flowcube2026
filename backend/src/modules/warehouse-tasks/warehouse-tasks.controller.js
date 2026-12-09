@@ -23,7 +23,7 @@ const effectiveScopeOf = (req) => {
 }
 
 const list = async(req,res,next)=>{ try{const{page=1,pageSize=20,keyword='',status,warehouseId}=req.query;const data=await svc.findAll({page:+page,pageSize:+pageSize,keyword,status:status?+status:null,warehouseId:warehouseId?+warehouseId:null,scopeWarehouseIds:effectiveScopeOf(req)});return successResponse(res,data,'查询成功')}catch(e){next(e)} }
-const myTasks = async(req,res,next)=>{ try{return successResponse(res,await svc.findMyTasks(effectiveScopeOf(req)),'查询成功')}catch(e){next(e)} }
+const myTasks = async(req,res,next)=>{ try{const hasPaging=req.query.page!==undefined||req.query.pageSize!==undefined;const options=hasPaging?{page:req.query.page?+req.query.page:1,pageSize:req.query.pageSize?+req.query.pageSize:undefined}:null;return successResponse(res,await svc.findMyTasks(effectiveScopeOf(req),options),'查询成功')}catch(e){next(e)} }
 const myTaskSkuSummary = async(req,res,next)=>{ try{return successResponse(res,await svc.findMyTaskSkuSummary(effectiveScopeOf(req)),'查询成功')}catch(e){next(e)} }
 const mySkuPickDetail = async(req,res,next)=>{ try{return successResponse(res,await svc.getMySkuPickDetail(+req.params.productId, effectiveScopeOf(req)),'查询成功')}catch(e){next(e)} }
 const stats = async(req,res,next)=>{ try{return successResponse(res,await svc.getTaskStats(effectiveScopeOf(req), req.query?.warehouseId ?? null),'查询成功')}catch(e){next(e)} }

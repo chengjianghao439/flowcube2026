@@ -541,7 +541,8 @@ async function findReplenishAlerts({ warehouseId = null, lowThreshold = 5, scope
     'c.status = 1',
     'c.remaining_qty > 0',
     'c.locked_by_task_id IS NULL',
-    'COALESCE(c.barcode_confirmed, 1) = 1',
+    'c.transfer_order_id IS NULL',
+    '(c.is_legacy = 0 OR c.is_legacy IS NULL)',
   ]
   const whParams = []
   if (warehouseId != null) {
@@ -582,7 +583,8 @@ async function findReplenishAlerts({ warehouseId = null, lowThreshold = 5, scope
     "c.container_type = 2",
     "c.barcode LIKE 'B%'",
     'c.status IN (1, 2)',
-    'COALESCE(c.barcode_confirmed, 1) = 1',
+    'c.transfer_order_id IS NULL',
+    '(c.is_legacy = 0 OR c.is_legacy IS NULL)',
   ]
   const boxParams = []
   if (warehouseId != null) {

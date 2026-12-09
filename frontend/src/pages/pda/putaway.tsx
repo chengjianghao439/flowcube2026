@@ -42,7 +42,7 @@ function PutawaySelectStep() {
   const { data, isLoading, isFetching, isError, refetch } = useQuery({
     queryKey: ['pda-putaway-tasks'],
     refetchOnMount: 'always',
-    queryFn: () => getInboundTasksApi({ page: 1, pageSize: 200, status: [2, 3] }).then(r => r?.list ?? []),
+    queryFn: () => getInboundTasksApi({ page: 1, pageSize: 200, status: [2, 3], submittedOnly: 1 }).then(r => r?.list ?? []),
     refetchInterval: isOnline ? 30_000 : false,
   })
 

@@ -35,6 +35,7 @@ import { useProductQtyPolicies } from '@/hooks/useProductQtyPolicies'
 import { parseBarcode } from '@/utils/barcode'
 import { qty } from '@/lib/format'
 import { qtyStep, quantityInputError, roundQuantity } from '@/lib/qtyStep'
+import { validateBatchSplitInput } from '@/lib/batchSplitInput'
 import type { StatusTone } from '@/lib/statusTone'
 import PdaInboundReceiptNotice from '@/components/pda/PdaInboundReceiptNotice'
 import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
@@ -190,15 +191,13 @@ function ReceiveEditor({
   const [batchOpen, setBatchOpen] = useState(() => Boolean(product.boxRate && product.boxRate > 1))
   const [batchCount, setBatchCount] = useState('')
   const [batchPerBox, setBatchPerBox] = useState(() => boxFill(product))
-  const parsedBatchCount = Math.floor(Number(batchCount))
-  const parsedBatchPerBox = parseQty(batchPerBox)
-  const batchValid =
-    Number.isInteger(parsedBatchCount) &&
-    parsedBatchCount >= 1 &&
-    parsedBatchCount <= 100 &&
-    Number.isFinite(parsedBatchPerBox) &&
-    parsedBatchPerBox > 0
-  const batchPreviewTotal = batchValid ? roundQuantity(parsedBatchCount * parsedBatchPerBox) : 0
+  const batchCheck = validateBatchSplitInput(batchCount, batchPerBox, {
+    maxBoxes: 100,
+    allowDecimalPerBox: allowDecimal,
+  })
+  const parsedBatchCount = batchCheck.boxCount ?? 0
+  const batchValid = batchCheck.valid
+  const batchPreviewTotal = batchCheck.previewTotal
   const batchOverRemaining = batchValid && batchPreviewTotal > product.remainingQty
   const parsedBoxes = boxes.map(parseQty).filter(q => Number.isFinite(q) && q > 0)
   const totalQty = roundQuantity(parsedBoxes.reduce((sum, q) => sum + q, 0))
@@ -316,14 +315,21 @@ function ReceiveEditor({
                     onChange={e => setBatchPerBox(e.target.value)}
                     className="w-full min-w-0 bg-transparent font-mono text-lg font-semibold tabular-nums text-foreground placeholder:text-muted-foreground/45 focus:outline-none disabled:opacity-50"
                   />
-                  <span className="shrink-0 text-xs text-muted-foreground">{product.unit || '件'}</span>
+                  {product.unit ? <span className="shrink-0 text-xs text-muted-foreground">{product.unit}</span> : null}
                 </div>
               </label>
             </div>
 
             <div className="flex items-center justify-between gap-2 border-t border-border/60 bg-muted/30 px-3 py-2">
-              <p className={`min-w-0 text-xs tabular-nums [overflow-wrap:anywhere] ${batchOverRemaining ? 'font-medium text-destructive-ink' : 'text-muted-foreground'}`}>
-                {batchValid ? (
+              <p
+                role={batchCheck.error ? 'alert' : undefined}
+                className={`min-w-0 text-xs tabular-nums [overflow-wrap:anywhere] ${
+                  batchCheck.error || batchOverRemaining ? 'font-medium text-destructive-ink' : 'text-muted-foreground'
+                }`}
+              >
+                {batchCheck.error ? (
+                  batchCheck.error
+                ) : batchValid ? (
                   batchOverRemaining
                     ? `共 ${qty(batchPreviewTotal)}${product.unit ? ` ${product.unit}` : ''}，超出待收 +${qty(roundQuantity(batchPreviewTotal - product.remainingQty))}`
                     : `将生成 ${parsedBatchCount} 箱 · 共 ${qty(batchPreviewTotal)}${product.unit ? ` ${product.unit}` : ''}`

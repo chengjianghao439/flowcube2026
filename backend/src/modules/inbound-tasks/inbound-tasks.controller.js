@@ -60,7 +60,7 @@ function normalizeStatusParam(raw) {
 
 const list = async (req, res, next) => {
   try {
-    const { page = 1, pageSize = 20, keyword = '', status, productId, warehouseId, operatorId, startDate, endDate, remark, supplierId } = req.query
+    const { page = 1, pageSize = 20, keyword = '', status, productId, warehouseId, operatorId, startDate, endDate, remark, supplierId, submittedOnly } = req.query
     const data = await svc.findAll({
       page: +page, pageSize: +pageSize, keyword,
       status: normalizeStatusParam(status),
@@ -71,6 +71,7 @@ const list = async (req, res, next) => {
       endDate: endDate || null,
       remark: remark || null,
       supplierId: supplierId ? +supplierId : null,
+      submittedOnly: submittedOnly === '1' || submittedOnly === 'true',
       scopeWarehouseIds: effectiveScopeOf(req),
     })
     if (data && Array.isArray(data.list)) {

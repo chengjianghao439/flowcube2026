@@ -307,8 +307,13 @@ async function mergeContainersToCases(req, res, next) {
 
 async function pendingConfirmContainers(req, res, next) {
   try {
+    const hasPaging = req.query.page !== undefined || req.query.pageSize !== undefined
     const list = await svc.listPendingConfirmContainersOp(req.user?.warehouseIds ?? null, {
       pdaWarehouseId: req.pda?.warehouseId ?? null,
+      ...(hasPaging ? {
+        page: req.query.page != null ? +req.query.page : 1,
+        pageSize: req.query.pageSize != null ? +req.query.pageSize : 100,
+      } : {}),
     })
     return successResponse(res, list)
   } catch (e) { next(e) }

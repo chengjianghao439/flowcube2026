@@ -11,6 +11,7 @@ import { useNavigate, useParams } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { parseBarcode } from '@/utils/barcode'
 import { scanInTransferApi, type TransferScanResult } from '@/api/transfer'
+import { TRANSFER_ORDER_STATUS } from '@/constants/pdaDocumentStatus'
 import { getContainerByBarcodeApi } from '@/api/inventory'
 import { getLocationByCodeApi } from '@/api/locations'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
@@ -106,7 +107,7 @@ export default function PdaTransferInPage() {
     if (!mounted.current || !inboundEditOwnerCurrent(scanOwner)) { err('原扫码来源已变化，请返回调拨执行重新打开'); return 'rejected' }
     if (!order) { err('调拨单加载中，请稍后扫码'); return 'rejected' }
     if (order.id !== transferId) { err('调拨单读取结果不一致，请返回重新打开'); return 'rejected' }
-    if (order.status !== 3) { err(`当前状态「${order.statusName}」不能扫码入库`); return 'rejected' }
+    if (order.status !== TRANSFER_ORDER_STATUS.IN_TRANSIT) { err(`当前状态「${order.statusName}」不能扫码入库`); return 'rejected' }
     const parsed = parseBarcode(b)
     if (!currentContainer) {
       // 第一步：扫在途库存条码并即时向服务端核验归属本调拨单且处于在途状态，非本单/已失效当场拒绝
@@ -211,12 +212,12 @@ export default function PdaTransferInPage() {
       </div>
     )
   }
-  if (!isError && order.status !== 3) {
+  if (!isError && order.status !== TRANSFER_ORDER_STATUS.IN_TRANSIT) {
     const forceClosed = order.closedReason === 'force_close'
-    const completed = order.status === 4 && !forceClosed
+    const completed = order.status === TRANSFER_ORDER_STATUS.COMPLETED && !forceClosed
     const description = forceClosed ? '调拨已异常了结，未入库货物已按运输损耗核销。'
       : completed ? '调拨完成，货物已入库。'
-        : order.status === 5 ? '该调拨单已取消。' : '尚未出库，请先由调出仓扫码出库。'
+        : order.status === TRANSFER_ORDER_STATUS.CANCELLED ? '该调拨单已取消。' : '尚未出库，请先由调出仓扫码出库。'
     return (
       <div className="min-h-screen bg-background">
         <PdaHeader title="调拨入库" onBack={() => navigate('/pda/transfer')} />

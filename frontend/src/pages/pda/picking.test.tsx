@@ -108,15 +108,36 @@ test('商品列表自动过滤已全部拣齐的商品，不再在底部堆积',
   expect(host.textContent).not.toContain('已拣齐商品')
 })
 
-test('订单列表的数量保留两位以内有效小数，且可按订单启动/进入拣货', async () => {
+test('订单列表的数量保留两位以内有效小数，待拣货与拣货中区分文案且可进入拣货', async () => {
   await mount()
   await act(async () => { [...host.querySelectorAll('button')].find(button => button.textContent === '订单列表')!.click() })
   expect(host.textContent).toContain('1.25 / 3.5')
   const startBtns = [...host.querySelectorAll('button')].filter(button => button.textContent?.includes('开始拣货'))
-  expect(startBtns).toHaveLength(2)
-  await act(async () => { startBtns[1].click(); await Promise.resolve() })
+  const continueBtns = [...host.querySelectorAll('button')].filter(button => button.textContent?.includes('继续拣货'))
+  expect(startBtns).toHaveLength(1)
+  expect(continueBtns).toHaveLength(1)
+  await act(async () => { continueBtns[0].click(); await Promise.resolve() })
   expect(host.textContent).toContain('当前路径：/pda/task/2')
   expect(api.start).not.toHaveBeenCalled()
+})
+
+test('订单列表支持真分页并显示全量总数，超过 50 个任务可加载后续页', async () => {
+  const firstPage = Array.from({ length: 100 }, (_, i) => task(i + 1, 1, `SO${i + 1}`))
+  const secondPage = [task(101, 2, 'SO101')]
+  api.tasks
+    .mockResolvedValueOnce({ list: firstPage, total: 101, page: 1, pageSize: 100 })
+    .mockResolvedValueOnce({ list: secondPage, total: 101, page: 2, pageSize: 100 })
+  await mount()
+  await act(async () => { [...host.querySelectorAll('button')].find(button => button.textContent === '订单列表')!.click() })
+  await act(async () => { await new Promise(r => setTimeout(r, 10)) })
+  expect(api.tasks).toHaveBeenCalledWith({ page: 1, pageSize: 100 })
+  expect(host.textContent).toContain('已显示 100 / 共 101 个任务')
+  const loadMoreBtn = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('加载更多'))
+  expect(loadMoreBtn).toBeTruthy()
+  await act(async () => { loadMoreBtn!.click(); await new Promise(r => setTimeout(r, 10)) })
+  expect(api.tasks).toHaveBeenCalledWith({ page: 2, pageSize: 100 })
+  expect(host.textContent).toContain('WT101')
+  expect(host.textContent).toContain('101 个任务')
 })
 
 test('订单列表启动待分配任务失败时在页面显示具体原因', async () => {
