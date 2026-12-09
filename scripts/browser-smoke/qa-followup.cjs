@@ -83,7 +83,7 @@ async function main() {
     evaluate('window.__qaReleaseLookup()'); state = retained('I123456')
     results.push({ check: '拣货异步不存在/双回车一次查询', ...state, screenshot: screenshot('pick-not-found') })
     open('sort', '/pda/sort')
-    cli('wait', '--text', '分拣作业'); cli('find', 'role', 'button', 'click', '--name', '手动输入', '--exact')
+    cli('wait', '--text', '分拣复核'); cli('find', 'role', 'button', 'click', '--name', '手动输入', '--exact')
     cli('fill', '[data-scanner-manual]', 'UITEST123'); cli('press', 'Enter'); cli('press', 'Enter')
     state = inspect(); assert.equal(state.input.readOnly, true)
     assert.equal(state.calls.filter(call => call.url === '/sorting-bins/scan').length, 1)
