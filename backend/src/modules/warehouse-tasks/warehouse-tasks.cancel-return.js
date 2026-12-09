@@ -15,11 +15,15 @@ async function listPendingCancelReturns(warehouseId, scopeWarehouseIds = null) {
   // 与主列表 findAll 同口径接入用户仓库数据范围：受限用户只看授权仓库的待归还任务
   const scope = scopeFilter(scopeWarehouseIds, 'wt.warehouse_id')
   const [rows] = await pool.query(
-    `SELECT wt.id, wt.task_no, wt.customer_name, wt.warehouse_id, wt.warehouse_name,
+    `SELECT wt.id, wt.task_no, wt.sale_order_no, wt.customer_name, wt.warehouse_id, wt.warehouse_name,
             wt.status, wt.cancel_requested_at,
+            COALESCE(NULLIF(wt.remark, ''), so.remark) AS remark,
+            (SELECT COUNT(*) FROM warehouse_task_items wti WHERE wti.task_id = wt.id) AS itemCount,
             (SELECT COUNT(*) FROM inventory_containers c WHERE c.locked_by_task_id = wt.id) AS containersRemaining,
+            (SELECT COUNT(*) FROM scan_logs sl WHERE sl.task_id = wt.id AND sl.scan_purpose = 3) AS containersReturned,
             (SELECT COUNT(*) FROM packages p WHERE p.warehouse_task_id = wt.id AND p.status = 2) AS packagesRemaining
        FROM warehouse_tasks wt
+       LEFT JOIN sale_orders so ON so.id = wt.sale_order_id
       WHERE wt.cancel_requested_at IS NOT NULL
         AND wt.deleted_at IS NULL
         ${warehouseId ? 'AND wt.warehouse_id = ?' : ''}${scope.sql}
@@ -29,12 +33,16 @@ async function listPendingCancelReturns(warehouseId, scopeWarehouseIds = null) {
   return rows.map(r => ({
     id: Number(r.id),
     taskNo: r.task_no,
+    saleOrderNo: r.sale_order_no || null,
     customerName: r.customer_name,
     warehouseId: Number(r.warehouse_id),
     warehouseName: r.warehouse_name,
     status: Number(r.status),
+    remark: r.remark || null,
     cancelRequestedAt: r.cancel_requested_at,
+    itemCount: Number(r.itemCount || 0),
     containersRemaining: Number(r.containersRemaining),
+    containersReturned: Number(r.containersReturned || 0),
     packagesRemaining: Number(r.packagesRemaining),
   }))
 }

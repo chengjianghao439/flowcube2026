@@ -257,8 +257,7 @@ async function detectDuplicateScan(conn, { taskId, productId, totalQty, packageC
 }
 
 async function receive(taskId, payload, { userId, requestKey, pdaWarehouseId, scopeWarehouseIds = null } = {}) {
-  const { productId, qty, packages: rawPackages, confirmDuplicate, scannedBarcode, batchNo, mfgDate } = payload
-  let { expDate } = payload
+  const { productId, qty, packages: rawPackages, confirmDuplicate, scannedBarcode } = payload
   const productIdN = Number(productId)
   const packages = Array.isArray(rawPackages) && rawPackages.length
     ? rawPackages
@@ -274,7 +273,7 @@ async function receive(taskId, payload, { userId, requestKey, pdaWarehouseId, sc
   if (normalizedPackages.some(pkg => !Number.isFinite(pkg.qty) || pkg.qty <= 0)) throw new AppError('箱数量必须大于 0', 400)
 
   const [[productRow]] = await pool.query(
-    'SELECT barcode, code, name, batch_managed, shelf_life_days, allow_decimal_qty FROM product_items WHERE id=? AND deleted_at IS NULL',
+    'SELECT barcode, code, name, allow_decimal_qty FROM product_items WHERE id=? AND deleted_at IS NULL',
     [productIdN],
   )
   if (!productRow) throw new AppError('商品不存在', 404)
@@ -292,19 +291,6 @@ async function receive(taskId, payload, { userId, requestKey, pdaWarehouseId, sc
     if (candidates.length && !candidates.includes(scanned)) {
       throw new AppError('扫描的商品条码与所选商品不符，请核对实物后重试', 400)
     }
-  }
-
-  // 批次管理商品：强制录入批次；效期缺省由 生产日期 + 保质期天数 推算（迁移 121）
-  if (Number(productRow.batch_managed) === 1) {
-    if (!batchNo || !String(batchNo).trim()) throw new AppError('该商品启用了批次管理，收货必须录入批次号', 400)
-    if (!expDate && mfgDate && Number(productRow.shelf_life_days) > 0) {
-      const d = new Date(`${mfgDate}T00:00:00`)
-      d.setDate(d.getDate() + Number(productRow.shelf_life_days))
-      // 直接透传 Date 对象：连接池 timezone=+08:00 会把本地午夜序列化为当天日期。
-      // 此前 toISOString().slice(0,10) 先转 UTC，+08 下效期回退一天（同 containerEngine.fmtSqlDate 的坑）。
-      expDate = d
-    }
-    if (!expDate) throw new AppError('该商品启用了批次管理，请录入效期（或录入生产日期并在商品资料维护保质期天数）', 400)
   }
 
   const conn = await pool.getConnection()
@@ -429,9 +415,6 @@ async function receive(taskId, payload, { userId, requestKey, pdaWarehouseId, sc
         warehouseId,
         initialQty: pkg.qty,
         unit,
-        batchNo: batchNo ? String(batchNo).trim() : null,
-        mfgDate: mfgDate || null,
-        expDate: expDate || null,
         locationId: null,
         inboundTaskId: taskId,
         inboundTaskItemId: ownerItemId,
@@ -516,6 +499,7 @@ async function receive(taskId, payload, { userId, requestKey, pdaWarehouseId, sc
         createdBy: userId ?? null,
         requestPurpose: 'initial',
         jobUniqueKey: `inbound_receive:${taskId}:container:${container.containerId}`,
+        manualHold: true,
       })
       if (!job?.id || (job.unprintable && job.errorMessage === EXPIRE_MESSAGE)) {
         noPrinterCount += 1
@@ -530,13 +514,14 @@ async function receive(taskId, payload, { userId, requestKey, pdaWarehouseId, sc
     result.printJobId = result.printJobIds[0] ?? null
     result.noPrinterCount = noPrinterCount
     result.printFailedCount = printFailedCount
+    result.awaitingPrint = result.printJobIds.length > 0
     if (result.printJobIds.length > 0) {
       await appendInboundEvent(
         conn,
         taskId,
         'print_queued',
-        '打印提交',
-        `${productName} 已提交 ${result.printJobIds.length} 条库存条码打印任务`,
+        '待手动打印',
+        `${productName} 已登记 ${result.printJobIds.length} 条库存条码（待手动点击打印）`,
         { userId, realName: null },
         {
           printJobIds: result.printJobIds,

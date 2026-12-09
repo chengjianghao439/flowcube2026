@@ -5,7 +5,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { expect, test, vi } from 'vitest'
 import Adjustment from './adjustment'
-import Check from './check'
+import SortCheckPanel from './SortCheckPanel'
 import Putaway from './putaway'
 import Receive from './receive'
 import ReturnPutaway from './sale-return-putaway'
@@ -26,9 +26,11 @@ vi.mock('@/hooks/useCriticalPdaAction', () => ({
   }),
 }))
 
+const CheckPanelFixture = () => <SortCheckPanel selectedTaskId={24} onSelectTask={() => {}} />
+
 const pages: [string, ComponentType, string][] = [
   ['adjustment', Adjustment, 'warehouse.adjustment-return.24'],
-  ['check', Check, 'warehouse.check-scan.24'],
+  ['check', CheckPanelFixture, 'warehouse.check-scan.24'],
   ['putaway', Putaway, 'inbound.putaway.24'],
   ['receive', Receive, 'inbound.receive.24'],
   ['return-putaway', ReturnPutaway, 'return.putaway.24'],

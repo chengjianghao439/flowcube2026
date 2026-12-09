@@ -45,7 +45,7 @@ function makeProduct(over: AnyProduct = {}): AnyProduct {
     supplierId: 62, supplierName: '供应商Y', unit: '个', spec: 'S1', color: '黑',
     costPrice: 100, salePriceA: 150, salePriceB: 200, salePriceC: null, salePriceD: null,
     salePrice: 150, labelSalePrice: 150, remark: '', articleNumber: '', isActive: true,
-    batchManaged: false, allowDecimalQty: true, shelfLifeDays: null, safetyStock: null,
+    allowDecimalQty: true, safetyStock: null,
     reorderPoint: null, units: [], revision: 1,
     ...over,
   }

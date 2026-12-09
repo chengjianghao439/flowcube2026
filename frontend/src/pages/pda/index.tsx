@@ -11,7 +11,7 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
-  Inbox, ArrowUpFromLine, ClipboardList, Shuffle,
+  Inbox, ArrowUpFromLine, ClipboardList,
   ClipboardCheck, Package, Scissors, ScanSearch, Truck, ArrowLeftRight,
   Undo2, PackageX, PencilLine, Smartphone, ShieldAlert, Ban, MoreHorizontal, ChevronDown,
   Search, Settings, MapPin, Warehouse, type LucideIcon,
@@ -44,7 +44,8 @@ const TONE_STYLES: Record<OpTone, { iconBg: string; iconColor: string }> = {
 
 // ── 作业入口（带权限过滤）────────────────────────────────────────────────────
 // perms：可空数组。有值 = 需同时具备（canAll，与路由树 required 的 AND 语义一致）；
-// 无值 = 单个 perm 判断。分拣作业实际权限是 SORTING_BIN_VIEW + WAREHOUSE_TASK_SORT。
+// anyPerms：多组权限满足任一组即可（用于合并入口，如分拣复核）；
+// 无值 = 单个 perm 判断。
 // more: true 表示收进底部「更多功能」（自主操作类）。
 interface OpEntry {
   icon: LucideIcon
@@ -52,19 +53,19 @@ interface OpEntry {
   path: string
   perm: PdaPerm
   perms?: PdaPerm[]
+  anyPerms?: PdaPerm[][]
   tone: OpTone
   more?: boolean
 }
 
 const ALL_OPS: OpEntry[] = [
   // ── 常用（被下达任务，首页直点） ──
-  // 按作业链路流程排序：入库（收货→上架）→ 出库（拣货→分拣→复核→打包→出库）
+  // 按作业链路流程排序：入库（收货→上架）→ 出库（拣货→分拣复核→打包→出库）
   // → 调拨/退货/盘点 等辅助与异常收尾
   { icon: Inbox,           label: '收货订单', path: '/pda/inbound',       perm: PERMISSIONS.INBOUND_ORDER_VIEW, tone: 'info' },
   { icon: ArrowUpFromLine, label: '扫码上架', path: '/pda/putaway',       perm: PERMISSIONS.INBOUND_PUTAWAY_EXECUTE, perms: [PERMISSIONS.INBOUND_ORDER_VIEW, PERMISSIONS.INBOUND_PUTAWAY_EXECUTE], tone: 'info' },
   { icon: ClipboardList,   label: '拣货任务', path: '/pda/picking',       perm: PERMISSIONS.WAREHOUSE_TASK_PICK, perms: [PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_PICK], tone: 'primary' },
-  { icon: Shuffle,         label: '订单分拣', path: '/pda/sort',          perm: PERMISSIONS.SORTING_BIN_VIEW, perms: [PERMISSIONS.SORTING_BIN_VIEW, PERMISSIONS.WAREHOUSE_TASK_SORT], tone: 'primary' },
-  { icon: ClipboardCheck,  label: '复核任务', path: '/pda/check',         perm: PERMISSIONS.WAREHOUSE_TASK_CHECK, perms: [PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_CHECK], tone: 'primary' },
+  { icon: ClipboardCheck,  label: '分拣复核', path: '/pda/sort',          perm: PERMISSIONS.SORTING_BIN_VIEW, anyPerms: [[PERMISSIONS.SORTING_BIN_VIEW, PERMISSIONS.WAREHOUSE_TASK_SORT], [PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_CHECK]], tone: 'primary' },
   { icon: Package,         label: '打包作业', path: '/pda/pack',          perm: PERMISSIONS.WAREHOUSE_TASK_PACK, perms: [PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_PACK], tone: 'primary' },
   { icon: Truck,           label: '出库确认', path: '/pda/ship',          perm: PERMISSIONS.WAREHOUSE_TASK_SHIP, tone: 'primary' },
   { icon: ArrowLeftRight,  label: '调拨执行', path: '/pda/transfer',      perm: PERMISSIONS.TRANSFER_ORDER_VIEW, tone: 'neutral' },
@@ -73,7 +74,7 @@ const ALL_OPS: OpEntry[] = [
   { icon: Undo2,           label: '拣货退回', path: '/pda/cancel-return', perm: PERMISSIONS.WAREHOUSE_TASK_CANCEL_RETURN_VIEW, tone: 'danger' },
   { icon: PencilLine,      label: '改单确认', path: '/pda/adjustments',   perm: PERMISSIONS.WAREHOUSE_TASK_ADJUST_VIEW, tone: 'warning' },
   // ── 更多（自主操作，收进底部折叠区） ──
-  { icon: Scissors,        label: '塑料盒作业', path: '/pda/plastic-box',     perm: PERMISSIONS.INVENTORY_CONTAINER_SPLIT, tone: 'neutral', more: true },
+  { icon: Scissors,        label: '拆合与散件盒', path: '/pda/plastic-box',     perm: PERMISSIONS.INVENTORY_CONTAINER_SPLIT, tone: 'neutral', more: true },
   { icon: MapPin,          label: '库内移库',   path: '/pda/move',            perm: PERMISSIONS.INVENTORY_CONTAINER_MOVE, tone: 'neutral', more: true },
   { icon: Search,          label: '库存查询',   path: '/pda/inventory-query', perm: PERMISSIONS.INVENTORY_VIEW, tone: 'neutral', more: true },
 ]
@@ -86,9 +87,10 @@ const SETTINGS_ENTRY: Pick<OpEntry, 'icon' | 'label' | 'path' | 'tone'> = {
   tone: 'neutral',
 }
 
-/** 作业入口 path → todo-counts 计数 key。无可数待办的作业不映射（上架/分拣/拆分等扫码执行入口） */
+/** 作业入口 path → todo-counts 计数 key。无可数待办的作业不映射（拆分/移库等自主操作入口） */
 const OP_TODO_KEY: Partial<Record<string, keyof PdaTodoCounts>> = {
   '/pda/inbound':       'inbound',
+  '/pda/putaway':       'putaway',
   '/pda/picking':       'picking',
   '/pda/sort':          'sorting',
   '/pda/check':         'checking',
@@ -99,6 +101,7 @@ const OP_TODO_KEY: Partial<Record<string, keyof PdaTodoCounts>> = {
   '/pda/sale-return':   'saleReturn',
   '/pda/cancel-return': 'cancelReturn',
   '/pda/adjustments':   'adjustments',
+  '/pda/plastic-box':   'pendingConfirm',
 }
 
 // ── 主组件 ────────────────────────────────────────────────────────────────────
@@ -131,7 +134,11 @@ export default function PdaWorkbench() {
   // 未绑定不查计数；禁用query仍可能保留缓存，展示也须使用同一绑定门。
   const { data: todoCounts } = usePdaTodoCounts(deviceBound)
 
-  const allowedOps = ALL_OPS.filter(op => op.perms ? canAll(op.perms) : can(op.perm))
+  const allowedOps = ALL_OPS.filter(op =>
+    op.anyPerms
+      ? op.anyPerms.some(group => canAll(group))
+      : op.perms ? canAll(op.perms) : can(op.perm),
+  )
   const commonOps = allowedOps.filter(op => !op.more)
   const moreOps = allowedOps.filter(op => op.more)
   const moreEntries: ReadonlyArray<Pick<OpEntry, 'icon' | 'label' | 'path' | 'tone'>> = [
@@ -143,7 +150,12 @@ export default function PdaWorkbench() {
   const todoItems = allowedOps
     .map(op => ({ op, key: OP_TODO_KEY[op.path] as keyof PdaTodoCounts | undefined }))
     .filter((x): x is { op: (typeof allowedOps)[number]; key: keyof PdaTodoCounts } => !!x.key)
-    .map(x => ({ ...x, count: todoCounts?.[x.key] ?? 0 }))
+    .map(x => ({
+      ...x,
+      count: x.op.path === '/pda/sort'
+        ? (todoCounts?.sorting ?? 0) + (todoCounts?.checking ?? 0)
+        : (todoCounts?.[x.key] ?? 0),
+    }))
     .filter(x => x.count > 0)
   const totalTodo = todoItems.reduce((s, i) => s + i.count, 0)
 
@@ -164,9 +176,9 @@ export default function PdaWorkbench() {
               {formatDisplayDateTime(now)}
             </p>
             {deviceBound && deviceSession?.warehouseName && (
-              <span className="inline-flex max-w-[10rem] items-center gap-1 rounded-md bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground">
+              <span className="inline-flex max-w-full items-center gap-1 rounded-md bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground">
                 <Warehouse className="h-3 w-3 shrink-0" aria-hidden="true" />
-                <span className="truncate">{deviceSession.warehouseName}</span>
+                <span className="[overflow-wrap:anywhere]">{deviceSession.warehouseName}</span>
               </span>
             )}
           </div>
@@ -175,6 +187,20 @@ export default function PdaWorkbench() {
 
       <div className="max-w-md mx-auto px-4 pt-4 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
         {hasSplitRecovery && <button type="button" className="mb-4 w-full rounded-xl border border-warning/30 bg-warning/10 p-3 text-left text-sm text-warning-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => navigate('/pda/split-recovery')}>拆分结果待确认 · 核对本人原请求</button>}
+        {deviceBound && !permissionsMissing && can(PERMISSIONS.INVENTORY_CONTAINER_SPLIT) && (todoCounts?.pendingConfirm ?? 0) > 0 && (
+          <button
+            type="button"
+            onClick={() => navigate('/pda/plastic-box?action=confirm')}
+            className="mb-4 w-full rounded-2xl border border-warning/40 bg-warning/10 p-3 text-left transition-all motion-safe:active:scale-95 motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <p className="text-sm font-semibold text-warning-ink">
+              有 {todoCounts?.pendingConfirm} 个拆合新条码待扫码确认
+            </p>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              未扫码确认前不可拣货，点此立即打印并逐一扫码生效。
+            </p>
+          </button>
+        )}
         {/* 设备绑定状态。设备会话是硬性要求，未绑定的机器点任何作业都会被拒，
             所以这块必须显眼且常驻——否则员工只会看到一堆点不动的按钮，
             却找不到「哪里能绑定」。 */}
@@ -249,7 +275,9 @@ export default function PdaWorkbench() {
                 {commonOps.map(op => {
                   const Icon = op.icon
                   const tone = TONE_STYLES[op.tone]
-                  const count = OP_TODO_KEY[op.path] ? todoCounts?.[OP_TODO_KEY[op.path] as keyof PdaTodoCounts] ?? 0 : 0
+                  const count = op.path === '/pda/sort'
+                    ? (todoCounts?.sorting ?? 0) + (todoCounts?.checking ?? 0)
+                    : (OP_TODO_KEY[op.path] ? todoCounts?.[OP_TODO_KEY[op.path] as keyof PdaTodoCounts] ?? 0 : 0)
                   return (
                     <button key={op.path} type="button" onClick={() => navigate(op.path)}
                       className="flex flex-col items-center justify-center gap-2 rounded-2xl border border-border bg-card p-4 motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
@@ -286,7 +314,9 @@ export default function PdaWorkbench() {
                 {moreEntries.map(op => {
                   const Icon = op.icon
                   const tone = TONE_STYLES[op.tone]
-                  const count = OP_TODO_KEY[op.path] ? todoCounts?.[OP_TODO_KEY[op.path] as keyof PdaTodoCounts] ?? 0 : 0
+                  const count = op.path === '/pda/sort'
+                    ? (todoCounts?.sorting ?? 0) + (todoCounts?.checking ?? 0)
+                    : (OP_TODO_KEY[op.path] ? todoCounts?.[OP_TODO_KEY[op.path] as keyof PdaTodoCounts] ?? 0 : 0)
                   return (
                     <button key={op.path} type="button" onClick={() => navigate(op.path)}
                       className="flex flex-col items-center justify-center gap-2 rounded-2xl border border-border bg-card p-4 motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">

@@ -1,4 +1,3 @@
-import PdaOverviewText from '@/components/pda/PdaOverviewText'
 /**
  * PDA 调拨任务列表
  * 路由：/pda/transfer
@@ -12,10 +11,9 @@ import { useQuery } from '@tanstack/react-query'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { getTransferListApi } from '@/api/transfer'
 import type { TransferOrder } from '@/api/transfer'
-import { Button } from '@/components/ui/button'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
-import PdaCard from '@/components/pda/PdaCard'
+import PdaTaskListCard from '@/components/pda/PdaTaskListCard'
 import { PdaEmptyCard, PdaListSkeleton, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { qty as formatQty } from '@/lib/format'
 import { roundQuantity } from '@/lib/qtyStep'
@@ -23,28 +21,43 @@ import { getDeviceSession } from '@/lib/pdaDeviceBinding'
 
 function TransferCard({ order, phase, onTap }: { order: TransferOrder; phase: 'out' | 'in'; onTap: () => void }) {
   const lineCount = order.items?.length ?? 0
-  const planned  = roundQuantity(order.items?.reduce((s, i) => s + (i.quantity ?? 0), 0) ?? 0)
+  const planned = roundQuantity(order.items?.reduce((s, i) => s + (i.quantity ?? 0), 0) ?? 0)
   const deducted = roundQuantity(order.items?.reduce((s, i) => s + (i.deductedQty ?? 0), 0) ?? 0)
   const received = roundQuantity(order.items?.reduce((s, i) => s + (i.receivedQty ?? 0), 0) ?? 0)
+  const remainingOut = Math.max(0, roundQuantity(planned - deducted))
+  const remainingIn = Math.max(0, roundQuantity(deducted - received))
+  const pctOut = planned > 0 ? Math.min(100, Math.round((deducted / planned) * 100)) : 0
+  const pctIn = deducted > 0 ? Math.min(100, Math.round((received / deducted) * 100)) : 0
+
   return (
-    <PdaCard>
-      <div className="space-y-3">
-        <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0">
-            <p className="font-mono font-semibold text-foreground whitespace-normal [overflow-wrap:anywhere]">{order.orderNo}</p>
-            <PdaOverviewText>{`${order.fromWarehouseName} → ${order.toWarehouseName}`}</PdaOverviewText>
-            <p className="text-sm text-muted-foreground mt-0.5 tabular-nums">{lineCount} 种商品 · 计划 {formatQty(planned)}</p>
-          </div>
-          <SoftStatusLabel label={phase === 'out' ? '待出库' : '在途'} tone={phase === 'out' ? 'active' : 'warning'} className="shrink-0" />
-        </div>
-        {phase === 'out'
-          ? <p className="text-xs tabular-nums text-muted-foreground">已出库 {formatQty(deducted)}</p>
-          : <p className="text-xs tabular-nums text-muted-foreground">已出库 {formatQty(deducted)} · 已入库 {formatQty(received)}</p>}
-        <Button size="pda" className="w-full" variant={phase === 'out' ? 'default' : 'outline'} onClick={onTap}>
-          {phase === 'out' ? '调出仓扫码出库' : '调入仓扫码入库'}
-        </Button>
-      </div>
-    </PdaCard>
+    <PdaTaskListCard
+      code={order.orderNo}
+      badges={
+        <SoftStatusLabel
+          label={phase === 'out' ? '待出库' : '在途待入'}
+          tone={phase === 'out' ? 'active' : 'warning'}
+          className="shrink-0"
+        />
+      }
+      actionLabel={phase === 'out' ? '去出库 →' : '去入库 →'}
+      title={`${order.fromWarehouseName} → ${order.toWarehouseName}`}
+      meta={order.operatorName ? `经办人 ${order.operatorName}` : undefined}
+      remark={order.remark}
+      progress={phase === 'out' ? {
+        summary: `已出库 ${formatQty(deducted)} / 计划 ${formatQty(planned)}`,
+        trailing: `待出 ${formatQty(remainingOut)}`,
+        trailingTone: remainingOut > 0 ? 'primary' : 'success',
+        pct: pctOut,
+      } : {
+        summary: `已入库 ${formatQty(received)} / 已出库 ${formatQty(deducted)}`,
+        trailing: `待入 ${formatQty(remainingIn)}`,
+        trailingTone: remainingIn > 0 ? 'primary' : 'success',
+        pct: pctIn,
+      }}
+      footerLeft={lineCount > 0 ? `${lineCount} 种商品 · 计划 ${formatQty(planned)}` : undefined}
+      time={order.submittedAt || order.createdAt}
+      onClick={onTap}
+    />
   )
 }
 

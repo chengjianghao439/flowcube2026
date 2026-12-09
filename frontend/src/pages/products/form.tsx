@@ -41,7 +41,7 @@ import type { FinderResult } from '@/types/finder'
 
 const DEFAULT_RATES = { A: 10, B: 20, C: 30, D: 40 }
 type AuxUnit = { unitName: string; conversionRate: string }
-const EMPTY_FORM = { name: '', categoryId: null as number | null, supplierId: null as number | null, unit: '', spec: '', color: '', costPrice: '' as string, salePriceA: '' as string, salePriceB: '' as string, salePriceC: '' as string, salePriceD: '' as string, remark: '', articleNumber: '', batchManaged: false, allowDecimalQty: false, shelfLifeDays: '' as string, safetyStock: '' as string, reorderPoint: '' as string, isActive: true, units: [] as AuxUnit[] }
+const EMPTY_FORM = { name: '', categoryId: null as number | null, supplierId: null as number | null, unit: '', spec: '', color: '', costPrice: '' as string, salePriceA: '' as string, salePriceB: '' as string, salePriceC: '' as string, salePriceD: '' as string, remark: '', articleNumber: '', allowDecimalQty: false, safetyStock: '' as string, reorderPoint: '' as string, isActive: true, units: [] as AuxUnit[] }
 
 function profitRate(cost: number, sale: number): number | null {
   if (sale <= 0 || !Number.isFinite(cost) || !Number.isFinite(sale)) return null
@@ -122,9 +122,7 @@ export default function ProductFormPage() {
       spec: product.spec ?? '',
       color: product.color ?? '',
       costPrice: product.costPrice != null ? String(product.costPrice) : '',
-      batchManaged: !!product.batchManaged,
       allowDecimalQty: product.allowDecimalQty !== false,
-      shelfLifeDays: product.shelfLifeDays != null ? String(product.shelfLifeDays) : '',
       safetyStock: product.safetyStock != null ? String(product.safetyStock) : '',
       reorderPoint: product.reorderPoint != null ? String(product.reorderPoint) : '',
       salePriceA: product.salePriceA != null ? String(product.salePriceA) : '',
@@ -206,9 +204,7 @@ export default function ProductFormPage() {
       spec: form.spec,
       color: form.color,
       costPrice: Number(form.costPrice),
-      batchManaged: form.batchManaged,
       allowDecimalQty: form.allowDecimalQty,
-      shelfLifeDays: form.shelfLifeDays !== '' ? Number(form.shelfLifeDays) : null,
       ...(globalPolicy.isAllowed() ? {
         safetyStock: form.safetyStock !== '' ? Number(form.safetyStock) : null,
         reorderPoint: form.reorderPoint !== '' ? Number(form.reorderPoint) : null,
@@ -432,23 +428,6 @@ export default function ProductFormPage() {
               <span>允许小数数量</span>
             </label>
           </div>
-          <div className="space-y-1.5">
-            <Label id={`${fieldId}-batch-label`} htmlFor={`${fieldId}-batch`}>批次管理</Label>
-            <label className="flex min-h-9 items-center gap-2 text-sm">
-              <input id={`${fieldId}-batch`} type="checkbox" className="h-4 w-4 accent-primary" checked={form.batchManaged}
-                aria-labelledby={`${fieldId}-batch-label`} aria-describedby={`${fieldId}-batch-hint`}
-                onChange={e => set('batchManaged', e.target.checked)} disabled={fieldsDisabled} />
-              <span id={`${fieldId}-batch-hint`} className="text-muted-foreground">收货强制录入批次/效期，出库先到期先出</span>
-            </label>
-          </div>
-          {form.batchManaged && (
-            <div className="space-y-1.5">
-              <Label htmlFor={`${fieldId}-shelfLifeDays`}>保质期天数</Label>
-              <Input id={`${fieldId}-shelfLifeDays`} type="number" min="1" max="3650" value={form.shelfLifeDays}
-                onChange={e => set('shelfLifeDays', e.target.value)} disabled={fieldsDisabled}
-                placeholder={canSave ? '效期=生产日期+保质期，留空则收货须直接录效期' : undefined} />
-            </div>
-          )}
         </div>
       </Section>
 

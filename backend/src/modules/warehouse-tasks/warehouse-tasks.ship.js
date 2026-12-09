@@ -19,6 +19,7 @@ const {
   assertTaskCheckScanClosure,
   assertTaskPackagingClosure,
   assertTaskPackagePrintClosure,
+  assertTaskShipPhotoClosure,
   assertTaskScope,
 } = require('./warehouse-tasks.helpers')
 const { findById } = require('./warehouse-tasks.query')
@@ -70,9 +71,6 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
   }
   if (taskRow.adjustment_requested_at) {
     throw new AppError('该任务有改单正在等待仓库确认，请先处理完成', 409)
-  }
-  if (taskRow.shortage_reported_at) {
-    throw new AppError('该任务有待处理的现场报缺/破损异常，请先处置完成后再出库', 409, 'WAREHOUSE_TASK_SHORTAGE_PENDING')
   }
   const requestState = await beginResourceOperationRequest(conn, {
     requestKey,
@@ -136,9 +134,12 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
   }
   if (strategy.requiresCheckPackPrintWaybillClosure) {
     await assertTaskCheckScanClosure(conn, id)
-    await assertTaskPackagingClosure(conn, id)
+    await assertTaskPackagingClosure(conn, id, { requireShipVerified: true })
     await assertTaskPackagePrintClosure(conn, id)
     await assertTaskDirectWaybillClosure(conn, id)
+  }
+  if (typeof assertTaskShipPhotoClosure === 'function') {
+    await assertTaskShipPhotoClosure(conn, id)
   }
 
   // SO 状态校验：放在任务级前置校验之后，保持「拣货退回中/改单中」优先报错的既有契约；

@@ -54,6 +54,13 @@ const st = vi.hoisted(() => ({
   finalizeSubmitting: false,
   finalizeResolve: null as null | ((c: unknown) => Promise<{ effective: boolean; data?: unknown } | null | undefined>),
   finalizeOnConfirmed: null as null | ((d: unknown, c: { recovered: boolean }) => Promise<void>),
+  /** 扩展测试夹具：可覆写箱列表与任务明细，覆盖双页签与已装箱调整 */
+  customPackages: null as null | Record<string, unknown>[],
+  customTaskItems: null as null | Record<string, unknown>[],
+  addCalls: [] as { pkgId: number; payload: unknown }[],
+  removeCalls: [] as { pkgId: number; itemId: number }[],
+  voidCalls: [] as number[],
+  createCalls: 0,
 }))
 
 vi.mock('@/hooks/useCriticalPdaAction', () => ({
@@ -170,14 +177,24 @@ vi.mock('@/hooks/usePdaFeedback', () => ({
 
 vi.mock('@/api/packages', () => ({
   // 有一个打包中的箱子：页面会自动把它设为 activePackageId，扫码条才会渲染出来
-  getPackagesApi: async () => ([{
-    id: 8, barcode: 'L000008', status: st.pkgStatus, statusName: '打包中', createdAt: '2026-09-29T00:00:00Z',
-    items: [], printStatus: { key: st.pkgPrintKey, label: st.pkgPrintKey === 'success' ? '已打印' : '未生成箱贴' },
+  getPackagesApi: async () => (st.customPackages ?? [{
+    id: 8, barcode: 'L000008', status: st.pkgStatus, statusName: st.pkgStatus === 2 ? '已完成' : '打包中', createdAt: '2026-09-29T00:00:00Z',
+    items: st.pkgStatus === 2 ? [{ id: 1, productId: 1, productCode: 'P001', productName: '测试商品', unit: '个', qty: 1 }] : [],
+    printStatus: { key: st.pkgPrintKey, label: st.pkgPrintKey === 'success' ? '已打印' : '未生成箱贴' },
   }]),
-  createPackageApi: async () => ({ id: 1, barcode: 'L000001' }),
-  addPackageItemApi: async () => ({ id: 1, addedQty: 20, qty: 60, unit: '个', productName: '测试商品' }),
-  removePackageItemApi: async () => ({}),
-  voidPackageApi: async () => ({}),
+  createPackageApi: async () => { st.createCalls += 1; return { id: 1, barcode: 'L000001', warehouseTaskId: 42 } },
+  addPackageItemApi: async (pkgId: number, payload: unknown) => {
+    st.addCalls.push({ pkgId, payload })
+    return { id: 1, addedQty: 20, qty: 60, unit: '个', productName: '测试商品' }
+  },
+  removePackageItemApi: async (pkgId: number, itemId: number) => {
+    st.removeCalls.push({ pkgId, itemId })
+    return { itemId, productId: 1, productCode: 'P001', productName: '测试商品', unit: '个', removed: true, qty: 0 }
+  },
+  voidPackageApi: async (pkgId: number) => {
+    st.voidCalls.push(pkgId)
+    return { id: pkgId, warehouseTaskId: 42, status: 3, statusName: '已取消' }
+  },
   finishPackageApi: async () => ({}),
   printPackageLabelApi: async () => ({}),
 }))
@@ -186,6 +203,7 @@ vi.mock('@/api/warehouse-tasks', () => ({
     id: 42, taskNo: 'WT042', status: st.taskStatus,
     statusName: st.taskStatus === 5 ? '待打包' : '待出库',
     warehouseId: 1, warehouseName: '主仓',
+    ...(st.customTaskItems ? { items: st.customTaskItems } : {}),
   }),
 }))
 vi.mock('@/api/operation-requests', () => ({
@@ -259,6 +277,12 @@ beforeEach(() => {
   st.finalizeSubmitting = false
   st.finalizeResolve = null
   st.finalizeOnConfirmed = null
+  st.customPackages = null
+  st.customTaskItems = null
+  st.addCalls = []
+  st.removeCalls = []
+  st.voidCalls = []
+  st.createCalls = 0
 })
 
 afterEach(() => {
@@ -764,4 +788,69 @@ test('未选择任务时仍能核对旧箱回执', async () => {
   expect(back?.textContent).toContain('← 工作台')
   await act(async () => back.click())
   expect(container.textContent).toBe('我的工作台')
+})
+
+test('双页签装箱页：无进行中箱且有未装明细时自动新建一箱，并同时展示已装/未装明细', async () => {
+  st.customPackages = []
+  st.customTaskItems = [
+    { id: 1, productId: 101, productCode: 'P000005', productName: '重型透明封箱胶带', unit: '箱', requiredQty: 4, pickedQty: 4, checkedQty: 4 },
+  ]
+  mount()
+  await flush()
+  // 验证顶部双页签存在且触发了默认新建箱
+  const text = container.textContent ?? ''
+  expect(text).toContain('装箱')
+  expect(text).toContain('已装箱 (0)')
+  expect(text).toContain('未装明细')
+  expect(text).toContain('P000005')
+  expect(text).toContain('待装 4 箱')
+})
+
+test('已装箱页可点进完成箱查看明细、扫码补装、删除明细或作废本箱', async () => {
+  st.customTaskItems = [
+    { id: 1, productId: 101, productCode: 'P000005', productName: '重型透明封箱胶带', unit: '箱', requiredQty: 4, pickedQty: 4, checkedQty: 4 },
+  ]
+  st.customPackages = [
+    {
+      id: 10, barcode: 'L000010', status: 2, statusName: '已完成', createdAt: '2026-12-08T00:00:00Z',
+      items: [
+        { id: 501, productId: 101, productCode: 'P000005', productName: '重型透明封箱胶带', unit: '箱', qty: 2, labelBarcode: 'I000010' },
+      ],
+      printStatus: { key: 'success', label: '已打印' },
+    },
+    {
+      id: 11, barcode: 'L000011', status: 1, statusName: '打包中', createdAt: '2026-12-08T00:01:00Z',
+      items: [],
+      printStatus: { key: 'no_job', label: '未生成箱贴' },
+    },
+  ]
+  mount()
+  await flush()
+
+  // 切换到「已装箱 (1)」
+  const doneTab = Array.from(container.querySelectorAll('button[aria-pressed]'))
+    .find(b => (b.textContent ?? '').includes('已装箱')) as HTMLButtonElement
+  expect(doneTab).toBeTruthy()
+  await act(async () => { doneTab.click() })
+  await flush()
+
+  expect(container.textContent).toContain('第 1 箱')
+  expect(container.textContent).toContain('L000010')
+  expect(container.textContent).toContain('查看明细 →')
+
+  // 点进已装箱详情
+  const boxCard = Array.from(container.querySelectorAll('button'))
+    .find(b => (b.textContent ?? '').includes('L000010')) as HTMLButtonElement
+  await act(async () => { boxCard.click() })
+  await flush()
+
+  expect(container.textContent).toContain('返回箱列表')
+  expect(container.textContent).toContain('I000010')
+  expect(container.textContent).toContain('作废本箱')
+  expect(st.scannerOnScan).toBeTruthy()
+
+  // 在已装箱详情直接扫码补装 → 目标必须是该已完成箱 id=10
+  await act(async () => { st.scannerOnScan!('I000012') })
+  await flush()
+  expect(st.addCalls).toContainEqual({ pkgId: 10, payload: { labelBarcode: 'I000012' } })
 })

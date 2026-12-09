@@ -7,14 +7,14 @@ function plasticAction(action) {
 const isPlasticBoxAction = action => Boolean(plasticAction(action))
 const validId = value => Number.isSafeInteger(value) && value > 0
 const validBarcode = value => typeof value === 'string' && Boolean(value.trim()) && [...value].length <= 64
-const invalid = () => { throw new AppError('塑料盒原操作结果身份不完整或与原流水不一致，请保留原请求并人工核对', 409, 'PLASTIC_BOX_RECEIPT_INVALID') }
+const invalid = () => { throw new AppError('散件盒原操作结果身份不完整或与原流水不一致，请保留原请求并人工核对', 409, 'PLASTIC_BOX_RECEIPT_INVALID') }
 
 /** 本人查询核原操作流水仓；之后调拨、清空或软删不改写历史授权依据。 */
 async function assertPlasticBoxReceipt(conn, receipt, scopeWarehouseIds, context = {}) {
   const matched = plasticAction(context.matchedAction), requested = plasticAction(context.requestedAction)
   if (!matched && !requested) return
   if (context.isPda && (context.pdaWarehouseId == null || !validId(Number(context.pdaWarehouseId)))) {
-    throw new AppError('设备尚未绑定有效仓库，无法核对塑料盒原操作', 403, 'PDA_WAREHOUSE_REQUIRED')
+    throw new AppError('设备尚未绑定有效仓库，无法核对散件盒原操作', 403, 'PDA_WAREHOUSE_REQUIRED')
   }
   if (receipt.status !== 'success') return
   const boxId = receipt.resourceId, data = receipt.data
@@ -78,9 +78,9 @@ async function assertPlasticBoxReceipt(conn, receipt, scopeWarehouseIds, context
   if (warehouses.size !== 1 || products.size !== 1) invalid()
   const warehouseId = [...warehouses][0]
   const { assertInScope } = require('../../utils/warehouseScope')
-  assertInScope(scopeWarehouseIds, warehouseId, '原塑料盒操作仓库')
+  assertInScope(scopeWarehouseIds, warehouseId, '原散件盒操作仓库')
   if (context.pdaWarehouseId != null && Number(context.pdaWarehouseId) !== warehouseId) {
-    throw new AppError('原塑料盒操作不属于当前PDA绑定仓库', 403, 'PDA_WAREHOUSE_MISMATCH')
+    throw new AppError('原散件盒操作不属于当前PDA绑定仓库', 403, 'PDA_WAREHOUSE_MISMATCH')
   }
 }
 

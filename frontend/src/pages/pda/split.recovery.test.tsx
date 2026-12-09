@@ -56,7 +56,7 @@ test('真实PDA拆分5xx保留原账号/服务器/源码/完整body/key，重挂
   const submitted = requests.find(r => r.method === 'post')!
   expect(submitted.headers.get('X-Request-Key')).toBeTruthy(); expect(submitted.headers.get('X-Client')).toBe('pda')
   const [stored] = storedNew()
-  expect(stored).toMatchObject({ accountId: owner, endpoint: 'https://split-a.invalid/api', sourceContainerId: 11, sourceBarcode: 'I11', body: { qty: 3, printLabel: false } })
+  expect(stored).toMatchObject({ accountId: owner, endpoint: 'https://split-a.invalid/api', sourceContainerId: 11, sourceBarcode: 'I11', body: { qty: 3, printLabel: true } })
   expect(stored.requestKey).toBe(submitted.headers.get('X-Request-Key'))
   expect(host.querySelector<HTMLInputElement>('input[type="number"]')?.disabled).toBe(true)
   act(() => root!.unmount()); root = null; const count = requests.length; await mount(); await act(flush)

@@ -9,10 +9,10 @@ import { getPdaAnomalyApi } from '@/api/reports'
 import ProfitAnalysisPage from './profit-analysis'
 import InventoryAgingPage from './inventory-aging'
 import { getProfitAnalysisApi } from '@/api/reports'
-import { getInventoryAgingApi, getExpiryAlertsApi } from '@/api/inventory'
+import { getInventoryAgingApi } from '@/api/inventory'
 
 vi.mock('@/api/reports', () => ({ getPdaAnomalyApi: vi.fn(), getProfitAnalysisApi: vi.fn() }))
-vi.mock('@/api/inventory', () => ({ getInventoryAgingApi: vi.fn(), getExpiryAlertsApi: vi.fn() }))
+vi.mock('@/api/inventory', () => ({ getInventoryAgingApi: vi.fn() }))
 vi.mock('./InventoryAgingQueryDialog', () => ({ default: () => null }))
 vi.mock('@/hooks/useActiveWorkspaceTab', () => ({ useActiveWorkspaceTab: () => true }))
 
@@ -75,22 +75,13 @@ it('滞销卡片是键盘可操作按钮，打开本页同口径明细', async (
   expect(visibleText()).toContain('滞销测试商品')
   expect(host.textContent).toContain('前 30')
 })
-it('库龄首次失败不能显示暂无库存，刷新不请求未打开的效期预警', async () => {
+it('库龄首次失败不能显示暂无库存，刷新可重试查询', async () => {
   vi.mocked(getInventoryAgingApi).mockRejectedValue(new Error('测试库龄失败'))
   await render(<InventoryAgingPage />)
   expect(host.textContent).toContain('存放明细加载失败')
   expect(visibleText()).not.toContain('暂无库存数据')
   await click('刷新')
-  expect(getExpiryAlertsApi).not.toHaveBeenCalled()
-})
-it('效期失败单独提示，缓存库龄汇总仍可见', async () => {
-  vi.mocked(getInventoryAgingApi).mockResolvedValue({ buckets: [{ bucket: '90+', skuCount: 1, totalQty: 2, totalValue: 400 }], list: [], pagination: { page: 1, pageSize: 500, total: 0 }, staleDays: 90 })
-  vi.mocked(getExpiryAlertsApi).mockRejectedValue(new Error('测试效期失败'))
-  await render(<InventoryAgingPage />)
-  await click('效期预警')
-  expect(host.textContent).toContain('效期预警加载失败')
-  expect(host.textContent).toContain('¥400.00')
-  expect(visibleText()).not.toContain('暂无临期 / 过期批次')
+  expect(getInventoryAgingApi).toHaveBeenCalledTimes(2)
 })
 
 

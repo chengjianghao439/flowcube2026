@@ -183,6 +183,17 @@ async function queryByBarcode(req, res, next) {
   } catch (e) { next(e) }
 }
 
+async function queryByLocation(req, res, next) {
+  try {
+    const code = String(req.query.code || '').trim()
+    if (!code) return res.status(400).json({ success: false, message: '缺少库位条码或编码参数', data: null })
+    const result = await svc.queryByLocation(code, {
+      scopeWarehouseIds: effectiveScopeOf(req),
+    })
+    return successResponse(res, result, '查询成功')
+  } catch (e) { next(e) }
+}
+
 async function queryByProduct(req, res, next) {
   try {
     const productId = req.query.productId ? +req.query.productId : null
@@ -216,6 +227,27 @@ async function assignContainerLocation(req, res, next) {
   } catch (e) { next(e) }
 }
 
+async function productByBarcode(req, res, next) {
+  try {
+    const result = await svc.getProductByBarcode(req.params.bc)
+    return successResponse(res, result, '查询成功')
+  } catch (e) { next(e) }
+}
+
+async function batchMoveContainers(req, res, next) {
+  try {
+    const { containerIds, locationId, productId } = req.body
+    const result = await svc.assignContainersLocationBatch(containerIds, locationId, {
+      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      pdaWarehouseId: req.pda?.warehouseId ?? null,
+      productId: productId != null ? Number(productId) : null,
+      requestKey: extractRequestKey(req),
+      userId: req.user?.userId ?? null,
+    })
+    return successResponse(res, result, '移库成功')
+  } catch (e) { next(e) }
+}
+
 async function splitContainer(req, res, next) {
   try {
     const id = +req.params.id
@@ -232,6 +264,66 @@ async function splitContainer(req, res, next) {
       pdaWarehouseId: req.pda?.warehouseId ?? null,
     }, req.user?.warehouseIds ?? null)
     return successResponse(res, result, '拆分成功')
+  } catch (e) { next(e) }
+}
+
+async function splitContainerToCases(req, res, next) {
+  try {
+    const id = +req.params.id
+    const { perBoxQty, boxCount, items, remark, printLabel } = req.body
+    const result = await svc.splitContainerToCasesOp(id, {
+      perBoxQty,
+      boxCount,
+      items,
+      remark,
+      printLabel: printLabel !== false,
+      userId:     req.user.userId,
+      userName:   req.user.realName || req.user.username || null,
+      requestKey: extractRequestKey(req),
+      isPda: Boolean(req.pda),
+      pdaWarehouseId: req.pda?.warehouseId ?? null,
+    }, req.user?.warehouseIds ?? null)
+    return successResponse(res, result, '拆箱成功')
+  } catch (e) { next(e) }
+}
+
+async function mergeContainersToCases(req, res, next) {
+  try {
+    const { sourceContainerIds, locationId, remark, printLabel } = req.body
+    const result = await svc.mergeContainersToCasesOp({
+      sourceContainerIds,
+      locationId: locationId ?? null,
+      remark,
+      printLabel: printLabel !== false,
+      userId:     req.user.userId,
+      userName:   req.user.realName || req.user.username || null,
+      requestKey: extractRequestKey(req),
+      isPda: Boolean(req.pda),
+      pdaWarehouseId: req.pda?.warehouseId ?? null,
+    }, req.user?.warehouseIds ?? null)
+    return successResponse(res, result, '合并成功')
+  } catch (e) { next(e) }
+}
+
+async function pendingConfirmContainers(req, res, next) {
+  try {
+    const list = await svc.listPendingConfirmContainersOp(req.user?.warehouseIds ?? null, {
+      pdaWarehouseId: req.pda?.warehouseId ?? null,
+    })
+    return successResponse(res, list)
+  } catch (e) { next(e) }
+}
+
+async function confirmSplitBarcode(req, res, next) {
+  try {
+    const { barcode, locationId } = req.body
+    const result = await svc.confirmSplitContainerOp({
+      barcode,
+      locationId: locationId ?? null,
+      isPda: Boolean(req.pda),
+      pdaWarehouseId: req.pda?.warehouseId ?? null,
+    }, req.user?.warehouseIds ?? null)
+    return successResponse(res, result, result.alreadyConfirmed ? '该条码此前已确认在库' : '新条码已扫码确认生效')
   } catch (e) { next(e) }
 }
 
@@ -279,17 +371,6 @@ async function inventoryAging(req, res, next) {
   } catch (e) { next(e) }
 }
 
-async function expiryAlerts(req, res, next) {
-  try {
-    const result = await aging.getExpiryAlerts({
-      warehouseId: req.query.warehouseId ? +req.query.warehouseId : null,
-      warnDays: req.query.warnDays ? +req.query.warnDays : 30,
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
-    })
-    return successResponse(res, result, '查询成功')
-  } catch (e) { next(e) }
-}
-
 async function procurementPlan(req, res, next) {
   try {
     const result = await procurement.getProcurementPlanPage({
@@ -315,7 +396,6 @@ module.exports = {
   stockPolicies,
   saveStockPolicies,
   inventoryAging,
-  expiryAlerts,
   procurementPlan,
   checkConsistency,
   resyncStock,
@@ -328,8 +408,15 @@ module.exports = {
   containers,
   containerLogs,
   containerByBarcode,
+  productByBarcode,
   queryByBarcode,
+  queryByLocation,
   queryByProduct,
   assignContainerLocation,
+  batchMoveContainers,
   splitContainer,
+  splitContainerToCases,
+  mergeContainersToCases,
+  pendingConfirmContainers,
+  confirmSplitBarcode,
 }

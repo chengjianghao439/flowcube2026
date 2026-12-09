@@ -1,7 +1,7 @@
 /**
- * PDA 放货 /pda/fill（批 A · 塑料盒作业流）
+ * PDA 放货 /pda/fill（批 A · 散件盒作业流）
  *
- * 扫整件来源码 → 扫指定塑料盒 → 按来源**全部实存**倒入（不设可选数量，
+ * 扫整件来源码 → 扫指定散件盒 → 按来源**全部实存**倒入（不设可选数量，
  * 避免「全量倒入」被误做成部分拆分）。
  *
  * 提交走 `useCriticalPdaAction`：请求键由它在提交时生成并随 pending 记录持久化，
@@ -60,7 +60,7 @@ export default function PdaFillPage({ active = true, onBack, onWorkStateChange }
   const fillAction = useCriticalPdaAction<PlasticBoxFillResult>({
     active,
     action: `plastic_box.fill.${box?.containerId ?? 'none'}`,
-    label: '塑料盒放货',
+    label: '散件盒放货',
     retryExecutor: (record, key, config) => {
       const body = record.metadata?.requestBody as { boxId?: number; sourceContainerId?: number; expectedSourceQty?: number } | undefined
       if (!body?.boxId || !body.sourceContainerId || !body.expectedSourceQty) {
@@ -147,14 +147,14 @@ export default function PdaFillPage({ active = true, onBack, onWorkStateChange }
   }
 
 
-  /** 扫来源：必须是整件库存条码（塑料盒不能作为放货来源） */
+  /** 扫来源：必须是整件库存条码（散件盒不能作为放货来源） */
   const sourceMut = useMutation({
     mutationFn: async ({ bc, owner }: { bc: string; owner: ReturnType<typeof captureRead> }) => {
       const d = await getContainerByBarcodeApi(bc, owner.config)
       if (!owner.current()) return null
-      if (d.containerKind === 'plastic_box') throw new Error('塑料盒不能作为放货来源，请扫整件库存条码')
+      if (d.containerKind === 'plastic_box') throw new Error('散件盒不能作为放货来源，请扫整件库存条码')
       if (d.containerStatus !== 'stored') throw new Error('来源须为「在库」状态的整件库存条码')
-      if (d.individual) throw new Error('一件一码不可放入塑料盒，请扫描其他整件库存条码')
+      if (d.individual) throw new Error('一件一码不可放入散件盒，请扫描其他整件库存条码')
       if (d.lockedByTaskId) throw new Error('该来源已被拣货任务锁定，不能放货')
       if (!(d.remainingQty > 0)) throw new Error('该来源已无余量')
       return d
@@ -173,23 +173,24 @@ export default function PdaFillPage({ active = true, onBack, onWorkStateChange }
         warehouseId: d.warehouseId,
       })
       setStep('target')
-      ok(`来源 ${d.barcode}：${d.remainingQty} 件，请扫目标塑料盒`)
+      ok(`来源 ${d.barcode}：${d.remainingQty} 件，请扫目标散件盒`)
     },
     onError: (e: unknown, { owner }) => { if (owner.current()) err(formatPdaInventoryError(e, '查询来源失败')) },
   })
 
-  /** 扫目标盒：必须是塑料盒（同商品同仓库由后端把关；设备仓由后端 PDA 分支把关） */
+  /** 扫目标盒：必须是散件盒（同商品同仓库由后端把关；设备仓由后端 PDA 分支把关） */
   const boxMut = useMutation({
     mutationFn: async ({ bc, owner }: { bc: string; owner: ReturnType<typeof captureRead> }) => {
       const d = await getContainerByBarcodeApi(bc, owner.config)
       if (!owner.current()) return null
-      if (d.containerKind !== 'plastic_box') throw new Error('目标必须是塑料盒条码（B 开头）')
-      if (d.lockedByTaskId) throw new Error('该塑料盒已被拣货任务锁定，不能放货')
+      if (d.containerKind !== 'plastic_box') throw new Error('目标必须是散件盒条码（B 开头）')
+      if (d.containerStatus === 'waiting_putaway') throw new Error('该新散件盒尚未扫码确认生效，请先到「待确认新条码」确认')
+      if (d.lockedByTaskId) throw new Error('该散件盒已被拣货任务锁定，不能放货')
       if (source?.productId != null && d.productId != null && Number(d.productId) !== Number(source.productId)) {
-        throw new Error('目标塑料盒商品与来源整件不一致，请核对条码')
+        throw new Error('目标散件盒商品与来源整件不一致，请核对条码')
       }
       if (source?.warehouseId != null && d.warehouseId != null && Number(d.warehouseId) !== Number(source.warehouseId)) {
-        throw new Error('目标塑料盒与来源整件不在同一仓库，不能跨仓放货')
+        throw new Error('目标散件盒与来源整件不在同一仓库，不能跨仓放货')
       }
       return d
     },
@@ -200,7 +201,7 @@ export default function PdaFillPage({ active = true, onBack, onWorkStateChange }
       setStep('confirm')
       ok(`目标盒 ${d.barcode}`)
     },
-    onError: (e: unknown, { owner }) => { if (owner.current()) err(formatPdaInventoryError(e, '查询塑料盒失败')) },
+    onError: (e: unknown, { owner }) => { if (owner.current()) err(formatPdaInventoryError(e, '查询散件盒失败')) },
   })
 
   const submit = useCallback(async () => {
@@ -243,7 +244,7 @@ export default function PdaFillPage({ active = true, onBack, onWorkStateChange }
     if (!active || !contextCurrent) return 'ignored'
     const parsed = parseBarcode(raw)
     if (parsed.type !== 'container' && parsed.type !== 'unknown') {
-      err('请扫描库存条码或塑料盒条码')
+      err('请扫描库存条码或散件盒条码')
       return 'rejected'
     }
     if (fillAction.submitBlocked) {
@@ -263,8 +264,8 @@ export default function PdaFillPage({ active = true, onBack, onWorkStateChange }
   useEffect(() => { onWorkStateChange?.({ hasInput: !!source || !!box, pending }) }, [source, box, pending, onWorkStateChange])
 
   return (
-    <div className="flex min-h-screen flex-col bg-background">
-      <PdaHeader title="塑料盒放货" subtitle="扫整件来源 → 扫目标盒 → 全部放入" onBack={onBack ?? (() => navigate('/pda'))} />
+    <div className="flex min-h-screen flex-1 flex-col bg-background">
+      <PdaHeader title="散件盒放货" onBack={onBack ?? (() => navigate('/pda'))} />
       <PdaFlash flash={contextCurrent ? flash : null} />
       <PdaFlowSteps steps={FILL_STEPS} currentId={step} />
 
@@ -273,7 +274,7 @@ export default function PdaFillPage({ active = true, onBack, onWorkStateChange }
         <div hidden={!contextCurrent} className="rounded-2xl border border-border bg-card p-4 space-y-2">
           <p className="text-xs text-muted-foreground">
             当前步骤：<span className="font-semibold text-foreground">
-              {step === 'source' ? '① 扫整件来源' : step === 'target' ? '② 扫目标塑料盒' : '③ 确认放货'}
+              {step === 'source' ? '① 扫整件来源' : step === 'target' ? '② 扫目标散件盒' : '③ 确认放货'}
             </span>
           </p>
           {source && (
@@ -292,7 +293,7 @@ export default function PdaFillPage({ active = true, onBack, onWorkStateChange }
           )}
           {box && (
             <div className="rounded-xl border border-primary/25 bg-primary/5 px-3 py-2">
-              <p className="text-xs text-muted-foreground">目标塑料盒</p>
+              <p className="text-xs text-muted-foreground">目标散件盒</p>
               <p className="mt-0.5 text-sm text-foreground">
                 目标盒：<span className="font-mono text-lg font-black text-primary [overflow-wrap:anywhere]">{box.barcode}</span>
               </p>
@@ -347,7 +348,7 @@ export default function PdaFillPage({ active = true, onBack, onWorkStateChange }
           ) : (
             <PdaScanner
               onScan={handleScan}
-              placeholder={step === 'source' ? '扫描整件库存条码' : '扫描目标塑料盒条码'}
+              placeholder={step === 'source' ? '扫描整件库存条码' : '扫描目标散件盒条码'}
               disabled={!active || sourceMut.isPending || boxMut.isPending || fillAction.submitBlocked}
               busy={sourceMut.isPending || boxMut.isPending}
             />

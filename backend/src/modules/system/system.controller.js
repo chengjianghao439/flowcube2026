@@ -62,6 +62,9 @@ const requestStatus = async (req, res, next) => {
         data, receiptContext.matchedAction, { scopeWarehouseIds: req.user?.warehouseIds ?? null, pdaWarehouseId: req.pda?.warehouseId ?? null })
     }
     await require('../inventory/inventory.split-receipt').assertSplitReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, { ...receiptContext, isPda: Boolean(req.pda), pdaWarehouseId: req.pda?.warehouseId ?? null })
+    if (/^inventory\.batch-move(?:\.[1-9]\d*)?$/.test(String(receiptContext.matchedAction ?? '')) && data?.data?.warehouseId != null) {
+      require('../../utils/warehouseScope').assertInScope(req.user?.warehouseIds ?? null, data.data.warehouseId, '库内移库')
+    }
     if ([receiptContext.requestedAction, receiptContext.matchedAction].some(action => /^plastic_box\.(fill|repack)(?:\.[1-9]\d*)?$/.test(String(action ?? '')))) {
       await require('../plastic-boxes/plastic-boxes.receipt').assertPlasticBoxReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, { ...receiptContext, isPda: Boolean(req.pda), pdaWarehouseId: req.pda?.warehouseId ?? null })
     }

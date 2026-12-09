@@ -169,10 +169,12 @@ const DOCUMENT_STATUS_RULES = Object.freeze({
   stockcheck: {
     entityName: '盘点单',
     actions: {
+      confirm: { from: [0], to: 1, message: '只有草稿状态的盘点单才能确认下发' },
+      removeDraftItem: { from: [0], message: '只有草稿状态的盘点单才能移除商品明细' },
       edit: { from: [1], message: '只有进行中的盘点单才能修改明细' },
       submit: { from: [1], to: 2, message: '只有进行中的盘点单才能提交' },
       cancel: {
-        from: [1],
+        from: [0, 1],
         to: 3,
         message: '当前状态的盘点单不能取消',
         blocked: {

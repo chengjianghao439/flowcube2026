@@ -38,6 +38,7 @@ module.exports = {
   lockPickingSales: pick.lockPickingSales,
   getPickSuggestions: pick.getPickSuggestions,
   getPickRoute: pick.getPickRoute,
+  getMySkuPickDetail: pick.getMySkuPickDetail,
 
   sortTask: sort.sortTask,
   sortTaskWithinTransaction: sort.sortTaskWithinTransaction,
@@ -70,5 +71,8 @@ module.exports = {
 
   reportShortage: shortage.reportShortage,
   listShortages: shortage.listShortages,
-  resolveShortage: shortage.resolveShortage,
+  listShortagesPaged: shortage.listShortagesPaged,
+  getShortageDetail: shortage.getShortageDetail,
+  convertShortagesToStockcheckDraft: shortage.convertShortagesToStockcheckDraft,
+  dismissShortage: shortage.dismissShortage,
 }

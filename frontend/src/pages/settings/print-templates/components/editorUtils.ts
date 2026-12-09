@@ -52,7 +52,7 @@ export const TEMPLATE_TYPES: { value: TemplateType; label: string }[] = [
   { value: 6, label: '库存条码标签 (画布)' },
   { value: 7, label: '物流条码标签 (画布)' },
   { value: 8, label: '产品条码标签 (画布)' },
-  { value: 9, label: '塑料盒标签 (画布)' },
+  { value: 9, label: '散件盒标签 (画布)' },
   { value: 10, label: '库位条码标签 (画布)' },
   { value: 11, label: '取货标签 (画布)' },
 ]

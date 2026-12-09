@@ -13,7 +13,7 @@ export default function PdaSplitRecoveryPage() {
   const { flash, ok, err } = usePdaFeedback()
   const recovery = usePdaSplitRecovery({ onConfirmed: result => ok(`原拆分已确认：${result.sourceBarcode} → ${result.newBarcode}；原码余 ${result.sourceRemainingAfter}`) })
   return <div className="min-h-screen space-y-4 bg-background">
-    <PdaHeader title="拆分结果核对" subtitle="只核对本人原拆分，不新建作业" onBack={() => navigate('/pda')} />
+    <PdaHeader title="拆分结果核对" onBack={() => navigate('/pda')} />
     <PdaFlash flash={flash} />
     <PdaSplitRecoveryPanel recovery={recovery} onError={err} />
     {!recovery.records.length && !recovery.error && (
@@ -21,6 +21,6 @@ export default function PdaSplitRecoveryPage() {
         <PdaEmptyCard icon={<CircleCheck className="h-12 w-12 text-success-ink" />} title="当前没有本人拆分结果待确认。" />
       </div>
     )}
-    <div className="px-4"><PdaNextStep enabled={!recovery.blocked} required={[PERMISSIONS.INVENTORY_CONTAINER_SPLIT]} to="/pda/plastic-box" label="返回塑料盒作业" /></div>
+    <div className="px-4"><PdaNextStep enabled={!recovery.blocked} required={[PERMISSIONS.INVENTORY_CONTAINER_SPLIT]} to="/pda/plastic-box" label="返回散件盒作业" /></div>
   </div>
 }

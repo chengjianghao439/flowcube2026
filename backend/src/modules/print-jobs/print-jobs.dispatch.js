@@ -150,6 +150,9 @@ async function getDispatchHintForJob(printerCode, jobId, exec = pool) {
       0,
     )
   }
+  if (st === STATUS.AWAITING_PRINT) {
+    return withClients('awaiting_print', '已登记待手动打印，点击打印按钮即可出纸', 0)
+  }
   if (st !== STATUS.PENDING) return withClients('unknown', '', 0)
 
   // 同一 conn：调用方已经持着事务连接时不要再借 pool 的第二条连接，避免自阻塞与读到旧快照。
@@ -238,8 +241,8 @@ async function voidPendingPrintJobsForContainers(conn, containerIds) {
      SET status = ?, error_message = ?, ack_token = NULL
      WHERE ref_type = 'inventory_container'
        AND ref_id IN (?)
-       AND status = ?`,
-    [STATUS.FAILED, CONTAINER_VOID_MESSAGE, ids, STATUS.PENDING],
+       AND status IN (?, ?)`,
+    [STATUS.FAILED, CONTAINER_VOID_MESSAGE, ids, STATUS.PENDING, STATUS.AWAITING_PRINT],
   )
   return result.affectedRows ?? 0
 }

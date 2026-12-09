@@ -1,7 +1,7 @@
 // Synthetic, isolated HTTP/MySQL regression. No historical database or cleanup.
 const assert = require('node:assert/strict')
 const crypto = require('node:crypto')
-const { prepareSmokeContext, login } = require('./helpers/smokeTestKit')
+const { prepareSmokeContext, login, uploadSmokeShipPhoto, verifySmokeTaskPackages } = require('./helpers/smokeTestKit')
 const bcrypt = require('../backend/node_modules/bcryptjs')
 
 async function main() {
@@ -228,6 +228,8 @@ async function main() {
       // Synthetic print acknowledgement, no physical printer evidence.
       await pool.query("UPDATE print_jobs SET status=2 WHERE ref_type='package' AND ref_id=?",[packageId])
       expectStatus(await http.put(`/api/warehouse-tasks/${taskId}/pack-done`,{token:worker.token,headers}),200)
+      for(const vr of await verifySmokeTaskPackages(http,pool,taskId,{token:worker.token,headers})) expectStatus(vr,200)
+      expectStatus(await uploadSmokeShipPhoto(http,taskId,{token:worker.token,headers}),200)
       const ship=()=>http.put(`/api/warehouse-tasks/${taskId}/ship`,{token:worker.token,headers})
       expectStatus(await ship(),200);expectStatus(await ship(),200)
       const [[stock]]=await pool.query('SELECT quantity,reserved FROM inventory_stock WHERE product_id=? AND warehouse_id=?',[product.insertId,ctx.warehouse.id])

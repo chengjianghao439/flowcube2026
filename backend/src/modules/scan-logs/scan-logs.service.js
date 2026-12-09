@@ -12,7 +12,6 @@ const { WT_EVENT, record: recordEvent } = require('../warehouse-tasks/warehouse-
 const { logSideEffectFailure: logWtSideEffectFailure, assertTaskScope } = require('../warehouse-tasks/warehouse-tasks.helpers')
 const {
   PICK_STRATEGY,
-  isNormalSaleOutTask,
   peekRequiresDimensionLock,
   resolvePickStrategy,
   assertWholeCaseNotPartialPick,
@@ -133,7 +132,7 @@ async function createScanLog({
     // 锁序：**第一把容器锁之前**先按需取「商品+仓库」维度锁（任务 → 维度 → 容器）。
     let didLockDimension = false
     let peekRow = null
-    if (isNormalSaleOutTask(taskRow)) {
+    if (taskRow.task_type !== 'sale_return_out') {
       const [[peek]] = await conn.query(
         'SELECT container_type FROM inventory_containers WHERE id = ? AND deleted_at IS NULL',
         [containerId],
@@ -172,7 +171,7 @@ async function createScanLog({
     if (pickStrategy.kind === PICK_STRATEGY.FORBID_WHOLE_CASE_PARTIAL) {
       assertWholeCaseNotPartialPick(containerRow, qty)
     }
-    // ── 塑料盒拆零取货（container_type = 2）────────────────────────────────────
+    // ── 散件盒拆零取货（container_type = 2）────────────────────────────────────
     if (pickStrategy.isExtract) {
       if (!didLockDimension) {
         throw new AppError('库存条码类型刚发生变化，请重新扫描', 409, 'CONTAINER_EXTRACT_LOCK_RETRY')
@@ -217,12 +216,15 @@ async function createScanLog({
         warehouseId: taskRow.warehouse_id,
         createdBy: operatorId || null,
         data: { container_code: ex.barcode },
+        manualHold: true,
       })
       const printInfo = labelJob
-        ? (labelJob.unprintable
-          ? { queued: false, unprintable: true, jobId: Number(labelJob.id) || null, reason: labelJob.errorMessage || null }
-          : { queued: true, unprintable: false, jobId: Number(labelJob.id) || null, reason: null })
-        : { queued: false, unprintable: false, jobId: null, reason: null }
+        ? (labelJob.awaitingPrint || Number(labelJob.status) === 4
+          ? { queued: false, awaitingPrint: true, unprintable: false, jobId: Number(labelJob.id) || null, reason: null }
+          : labelJob.unprintable
+            ? { queued: false, awaitingPrint: false, unprintable: true, jobId: Number(labelJob.id) || null, reason: labelJob.errorMessage || null }
+            : { queued: true, awaitingPrint: false, unprintable: false, jobId: Number(labelJob.id) || null, reason: null })
+        : { queued: false, awaitingPrint: false, unprintable: false, jobId: null, reason: null }
 
       const payload = {
         id: ins.insertId,
@@ -234,7 +236,6 @@ async function createScanLog({
           container_id: ex.containerId,
           barcode: ex.barcode,
           qty,
-          mixed_batch: ex.mixedBatch,
           print: printInfo,
         },
       }
@@ -255,9 +256,7 @@ async function createScanLog({
     if (qty > remainingQty) {
       throw new AppError(`扫码数量超过库存条码可用数量（剩余 ${remainingQty}）`, 400)
     }
-    // 累计校验：散件模式允许对同一容器分次扫码，单次校验挡不住「多次累加超过容器实存」。
-    // lockContainer 只锁定不递减 remaining_qty，真实扣减要到出库；若 picked_qty 虚高于容器
-    // 实存，出库时 deductFromTaskLockedContainers 会因本任务锁定容器不足而永久卡在待出库。
+    // 累计防御校验：普通箱仅允许整箱拿走；返货出库等路径若存在同容器多次扫码，同样不得累计超过容器实存。
     const [[{ scanned }]] = await conn.query(
       `SELECT COALESCE(SUM(qty), 0) AS scanned FROM scan_logs
        WHERE task_id = ? AND container_id = ? AND COALESCE(scan_purpose, ${SCAN_PURPOSE.PICK}) = ${SCAN_PURPOSE.PICK}`,
@@ -380,14 +379,15 @@ async function createCheckScanLog({
       throw new AppError('该任务有改单正在等待仓库确认，请先处理完成', 409)
     }
 
+    const { isInvalidatedOldContainer, UNRECOGNIZED_BARCODE_MESSAGE } = require('../../engine/containerEngine')
     const [[c]] = await conn.query(
-      `SELECT id, product_id, locked_by_task_id, warehouse_id
+      `SELECT id, barcode, status, container_type, product_id, locked_by_task_id, warehouse_id
        FROM inventory_containers
        WHERE barcode = ? AND warehouse_id = ? AND deleted_at IS NULL
        FOR UPDATE`,
       [barcode, taskRow.warehouse_id],
     )
-    if (!c) throw new AppError('库存条码不存在或不属于本仓', 404)
+    if (!c || (typeof isInvalidatedOldContainer === 'function' && isInvalidatedOldContainer(c))) throw new AppError(UNRECOGNIZED_BARCODE_MESSAGE || '该条码无法识别（已拆箱、已出库或已作废），请核对并扫描最新有效条码', 404, 'BARCODE_UNRECOGNIZED')
     if (Number(c.locked_by_task_id) !== Number(taskId)) {
       throw new AppError('该库存条码未锁定于当前任务，无法复核', 400)
     }
@@ -683,8 +683,8 @@ async function createCancelReturnBoxScanLog({
 
     await conn.query('UPDATE packages SET status = 3 WHERE id = ?', [pkg.id])
     await conn.query(
-      `UPDATE print_jobs SET status = 3, error_message = '仓库任务拣货退回：箱子已拆箱作废'
-       WHERE ref_type = 'package' AND ref_id = ? AND status IN (0, 1)`,
+      `UPDATE print_jobs SET status = 3, error_message = '仓库任务拣货退回：箱子已拆箱作废', ack_token = NULL
+       WHERE ref_type = 'package' AND ref_id = ? AND status IN (0, 1, 4)`,
       [pkg.id],
     )
 

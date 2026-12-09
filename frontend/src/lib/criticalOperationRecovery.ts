@@ -1,6 +1,6 @@
 import { createRequestKey } from '@/lib/requestKey'
 
-// 此版本只服务 PC 塑料盒还原；不接受通用表单、认证或自由文本。
+// 此版本只服务 PC 散件盒还原；不接受通用表单、认证或自由文本。
 export type RepackBody = { perBoxQty: number; boxCount: number; items?: never } | { items: number[]; perBoxQty?: never; boxCount?: never }
 export interface RepackRecoveryRecord {
   accountId: number

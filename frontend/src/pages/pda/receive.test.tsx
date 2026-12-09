@@ -154,20 +154,33 @@ afterEach(async () => {
   expect(unexpectedRequests).toEqual([])
 })
 
-test('收货页不再渲染扫码框', async () => {
+test('收货页底部提供可选商品扫码核对栏', async () => {
   await mountPage()
-  expect(host.textContent).not.toContain('扫描商品条码')
-  expect(host.textContent).not.toContain('手动输入')
+  expect(host.textContent).toContain('扫商品条码/货号快速切换并核对（可选）')
+  expect(host.textContent).toContain('确认收货登记')
 })
 
-test('点选商品后点一次「打印并登记」即提交，不再要求二次确认', async () => {
+test('点选商品后点一次「确认收货登记」即提交，并展示手动打印标签按钮（不自动出纸）', async () => {
+  const releasedBodies: unknown[] = []
+  const origAdapter = apiClient.defaults.adapter
+  apiClient.defaults.adapter = (async (config) => {
+    if (String(config.url || '').includes('/print-jobs/release')) {
+      releasedBodies.push(typeof config.data === 'string' ? JSON.parse(config.data) : config.data)
+      return {
+        data: { success: true, data: { releasedIds: [198], alreadyQueuedIds: [], failedIds: [], voidedIds: [], noPrinterCount: 0, renderFailedCount: 0 } },
+        status: 200, statusText: 'OK', headers: {}, config,
+      }
+    }
+    return (origAdapter as AxiosAdapter)(config)
+  }) as AxiosAdapter
+
   await mountPage()
   const input = host.querySelector<HTMLInputElement>('input[aria-label="箱 1 数量"]')
   expect(input, '应有箱数输入框').toBeTruthy()
   expect(quantityPolicyIds, '实际数量策略 API 已读取当前商品').toContain('169')
   await act(async () => { setInputValue(input!, '4') })
 
-  await act(async () => { buttonByText('打印并登记').click() })
+  await act(async () => { buttonByText('确认收货登记').click() })
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
 
   expect(api.receive).toHaveBeenCalledTimes(1)
@@ -176,6 +189,13 @@ test('点选商品后点一次「打印并登记」即提交，不再要求二�
   expect(payload.productId).toBe(169)
   expect(payload.packages).toEqual([{ qty: 4 }])
   expect(payload.scannedBarcode).toBeUndefined()
+  expect(releasedBodies).toHaveLength(0)
+
+  // 点击手动打印按钮后才真正释放打印任务
+  await act(async () => { buttonByText('打印收货标签（1 张）').click() })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+  expect(releasedBodies).toEqual([{ jobIds: [198] }])
+  expect(host.textContent).toContain('已提交打印（1 张）')
 })
 
 test('应收 1 件填 2 件时直接拦截超收，禁用提交且不弹出超收确认框', async () => {
@@ -185,7 +205,7 @@ test('应收 1 件填 2 件时直接拦截超收，禁用提交且不弹出超�
   const summary = [...host.querySelectorAll('span')].find(span => span.textContent === '超出剩余')
   expect(summary?.parentElement?.textContent ?? '').toMatch(/^超出剩余\s*1 件$/)
   expect(host.textContent).toContain('系统不允许超收')
-  const submitBtn = buttonByText('打印并登记')
+  const submitBtn = buttonByText('确认收货登记')
   expect(submitBtn.disabled).toBe(true)
 
   await act(async () => { submitBtn.click() })
@@ -208,7 +228,7 @@ test('收货回执分别说明无可用打印机与打印准备失败，收货�
   await mountPage()
   const input = host.querySelector<HTMLInputElement>('input[aria-label="箱 1 数量"]')!
   await act(async () => setInputValue(input, '4'))
-  await act(async () => buttonByText('打印并登记').click())
+  await act(async () => buttonByText('确认收货登记').click())
   await vi.waitFor(async () => {
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
     expect(api.warn).toHaveBeenCalledWith('1 个条码无可用打印机，1 个条码打印准备失败，请到「打印记录」补打')
@@ -218,12 +238,10 @@ test('收货回执分别说明无可用打印机与打印准备失败，收货�
 
 test('一个商品收完后自动切到下一个未收完的商品', async () => {
   await mountPage()
-  await act(async () => { buttonByText('批次/效期').click() })
-  await act(async () => { setInputValue(host.querySelector<HTMLInputElement>('[aria-label="批次号"]')!, 'LOT-A') })
   // 第一个商品（169）本次整单收完
   const first = host.querySelector<HTMLInputElement>('input[aria-label="箱 1 数量"]')!
   await act(async () => { setInputValue(first, '12') })
-  await act(async () => { buttonByText('打印并登记').click() })
+  await act(async () => { buttonByText('确认收货登记').click() })
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
   expect(api.receive.mock.calls[0][1].productId).toBe(169)
 
@@ -231,13 +249,11 @@ test('一个商品收完后自动切到下一个未收完的商品', async () =>
   const nextInput = host.querySelector<HTMLInputElement>('input[aria-label="箱 1 数量"]')
   expect(nextInput, '收完后应已切到下一个商品的编辑区').toBeTruthy()
   await act(async () => { setInputValue(nextInput!, '23') })
-  await act(async () => { buttonByText('打印并登记').click() })
+  await act(async () => { buttonByText('确认收货登记').click() })
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
 
   expect(api.receive).toHaveBeenCalledTimes(2)
   expect(api.receive.mock.calls[1][1].productId).toBe(162)
-  expect(api.receive.mock.calls[0][1].batchNo).toBe('LOT-A')
-  expect(api.receive.mock.calls[1][1].batchNo).toBeUndefined()
 })
 
 test('部分收货（已有待上架容器）仍能继续收剩下的商品', async () => {
@@ -261,7 +277,7 @@ test('部分收货（已有待上架容器）仍能继续收剩下的商品', as
   const input = host.querySelector<HTMLInputElement>('input[aria-label="箱 1 数量"]')
   expect(input, '第二个商品应可继续收货').toBeTruthy()
   await act(async () => { setInputValue(input!, '23') })
-  await act(async () => { buttonByText('打印并登记').click() })
+  await act(async () => { buttonByText('确认收货登记').click() })
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
 
   expect(api.receive).toHaveBeenCalledTimes(1)

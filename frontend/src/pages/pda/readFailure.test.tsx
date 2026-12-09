@@ -131,7 +131,7 @@ test('收货后台读取失败保留当前数量输入且暂停登记', async ()
   await until(() => expect(host.textContent).toContain('加载失败'))
   expect(host.textContent).toContain('加载失败')
   expect(input.value).toBe('1')
-  const submit = [...host.querySelectorAll('button')].find(button => button.textContent?.includes('打印并登记'))!
+  const submit = [...host.querySelectorAll('button')].find(button => button.textContent?.includes('确认收货登记'))!
   expect(submit.disabled).toBe(true)
   expect(host.textContent).not.toContain('提交中…')
 })

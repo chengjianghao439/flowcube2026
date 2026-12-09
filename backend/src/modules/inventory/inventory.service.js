@@ -7,7 +7,7 @@ const { adjustContainerStock, SOURCE_TYPE } = require('../../engine/containerEng
 const { getInventoryDisplayProjectionSql } = require('./inventoryProjection')
 const { normalizePagination } = require('../../utils/pagination')
 const { getExpectedStock } = require('../../utils/expectedStock')
-const { completeOperationRequest } = require('../../utils/operationRequest')
+const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { assertQtyPrecisionWith } = require('../../utils/qtyPrecision')  // 商品级数量精度开关（迁移 254）
 
 // ─── 库存查询 ─────────────────────────────────────────────────────────────────
@@ -241,7 +241,7 @@ async function changeStock({ type, productId, warehouseId, supplierId, quantity,
 
     // 手动出库：FIFO 扣减容器（不足则抛出）
     const moveType = MOVE_TYPE.MANUAL_OUT
-    const { before, after, primaryDeductContainerId } = await adjustContainerStock(conn, {
+    const { before, after, primaryDeductContainerId, deducted } = await adjustContainerStock(conn, {
       productId, productName: product.name, warehouseId,
       qty: -quantity, unit: product.unit,
       sourceType: SOURCE_TYPE.MANUAL,
@@ -250,6 +250,25 @@ async function changeStock({ type, productId, warehouseId, supplierId, quantity,
       sourceRefNo: `OP${operator.userId}`,
       remark: remark || '手动出库',
     })
+    if (Array.isArray(deducted) && deducted.some((d) => Number(d.remainingAfter) > 0)) {
+      const { enqueueQtyChangedContainerLabels } = require('../print-jobs/print-jobs.service')
+      await enqueueQtyChangedContainerLabels({
+        conn,
+        warehouseId,
+        createdBy: operator?.userId ?? null,
+        containers: deducted
+          .filter((d) => Number(d.remainingAfter) > 0)
+          .map((d) => ({
+            containerId: d.containerId,
+            barcode: d.barcode,
+            containerType: d.containerType,
+            qty: d.remainingAfter,
+            productName: product.name,
+            requestPurpose: 'reprint',
+            jobUniqueKey: `manual_out_${requestState?.id || Date.now()}_${d.containerId}_${d.remainingAfter}`,
+          })),
+      })
+    }
 
     // 写库存变动日志
     await writeInventoryLog(conn, {
@@ -482,12 +501,12 @@ async function getContainers({ productId, warehouseId, includeLegacy = false, sc
 
   const [rows] = await pool.query(
     `SELECT
-       c.id, c.barcode, c.batch_no,
+       c.id, c.barcode,
        c.container_type, c.initial_qty, c.remaining_qty,
        c.source_type, c.source_ref_id,
        c.source_ref_type, c.source_ref_no,
        c.is_legacy,
-       c.mfg_date, c.exp_date, c.unit, c.remark,
+       c.unit, c.remark,
        c.created_at,
        w.name AS warehouse_name,
        loc.code AS location_code
@@ -502,7 +521,6 @@ async function getContainers({ productId, warehouseId, includeLegacy = false, sc
   return rows.map(r => ({
     id:           r.id,
     barcode:      r.barcode,
-    batchNo:      r.batch_no      || null,
     initialQty:   Number(r.initial_qty),
     remainingQty: Number(r.remaining_qty),
     // 一件一码的个体容器（设计文档 13 §2.1）：库存容器且入库数量就是 1，条码即这件货的唯一身份
@@ -512,8 +530,6 @@ async function getContainers({ productId, warehouseId, includeLegacy = false, sc
     sourceRefType: r.source_ref_type || null,
     sourceRefNo:  r.source_ref_no  || null,
     isLegacy:     !!Number(r.is_legacy),
-    mfgDate:      r.mfg_date       || null,
-    expDate:      r.exp_date       || null,
     unit:         r.unit           || null,
     remark:       r.remark         || null,
     warehouseName: r.warehouse_name,
@@ -524,7 +540,7 @@ async function getContainers({ productId, warehouseId, includeLegacy = false, sc
 
 /**
  * 单容器流水（只读）：容器从建到今的全部库存动作，按时间倒序。
- * 库存条码（I…）与塑料盒（B…）通用——个体容器的追溯能力（原序列号追溯页，设计文档 13）
+ * 库存条码（I…）与散件盒（B…）通用——个体容器的追溯能力（原序列号追溯页，设计文档 13）
  * 就由这条时间线承接。
  */
 async function getContainerLogs(containerId, scopeWarehouseIds = null) {
@@ -688,7 +704,7 @@ async function traceByProductId(productId, {
     `SELECT c.id AS containerId, c.barcode, c.source_type AS sourceType, c.source_ref_id AS sourceRefId,
             c.source_ref_no AS sourceRefNo, c.source_ref_type AS sourceRefType,
             c.warehouse_id AS warehouseId, w.name AS warehouseName,
-            c.remaining_qty AS remainingQty, c.batch_no AS batchNo, c.created_at AS createdAt,
+            c.remaining_qty AS remainingQty, c.created_at AS createdAt,
             c.is_legacy AS isLegacy
      FROM inventory_containers c
      INNER JOIN inventory_warehouses w ON w.id = c.warehouse_id AND w.deleted_at IS NULL
@@ -732,7 +748,6 @@ async function traceByProductId(productId, {
         containerId: r.containerId,
         barcode: r.barcode,
         remainingQty: Number(r.remainingQty),
-        batchNo: r.batchNo,
         createdAt: r.createdAt,
         warehouseId: r.warehouseId,
         warehouseName: r.warehouseName,
@@ -769,7 +784,6 @@ async function traceByProductId(productId, {
       warehouseId: r.warehouseId,
       warehouseName: r.warehouseName,
       remainingQty: Number(r.remainingQty),
-      batchNo: r.batchNo,
       createdAt: r.createdAt,
       isLegacy: !!Number(r.isLegacy),
     })),
@@ -921,10 +935,10 @@ async function resyncStock({ scopeWarehouseIds = null } = {}) {
 async function getContainerByBarcode(barcode, scopeWarehouseIds = null) {
   const [[row]] = await pool.query(
     `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
-            c.remaining_qty, c.initial_qty, c.unit, c.status, c.inbound_task_id,
+            c.remaining_qty, c.initial_qty, c.unit, c.status, c.inbound_task_id, c.transfer_order_id,
             c.source_type, c.source_ref_id, c.is_legacy,
             c.locked_by_task_id,
-            p.code AS product_code, p.name AS product_name, p.article_number, p.spec, p.color,
+            p.code AS product_code, p.name AS product_name, p.barcode AS product_barcode, p.article_number, p.spec, p.color,
             w.name AS warehouse_name,
             loc.code AS location_code,
             lt.task_no AS locked_task_no
@@ -933,10 +947,11 @@ async function getContainerByBarcode(barcode, scopeWarehouseIds = null) {
      LEFT JOIN inventory_warehouses w ON w.id = c.warehouse_id
      LEFT JOIN warehouse_locations loc ON loc.id = c.location_id
      LEFT JOIN warehouse_tasks lt ON lt.id = c.locked_by_task_id
-     WHERE c.barcode = ? AND c.deleted_at IS NULL AND c.status IN (1, 4)`,
+     WHERE c.barcode = ? AND c.deleted_at IS NULL
+       AND (c.status IN (1, 4) OR (c.status = 2 AND (c.container_type = 2 OR c.barcode LIKE 'B%')))`,
     [barcode],
   )
-  if (!row) throw new AppError('库存条码不存在或已失效', 404)
+  if (!row) throw new AppError('该条码无法识别（已拆箱、已出库或已作废），请核对并扫描最新有效条码', 404, 'BARCODE_UNRECOGNIZED')
   assertInScope(scopeWarehouseIds, row.warehouse_id, '库存条码')
   return {
     containerId:   row.id,
@@ -944,6 +959,7 @@ async function getContainerByBarcode(barcode, scopeWarehouseIds = null) {
     productId:     row.product_id,
     productCode:   row.product_code,
     productName:   row.product_name,
+    productBarcode: row.product_barcode || null,
     articleNumber: row.article_number || null,
     spec:          row.spec || null,
     color:         row.color || null,
@@ -954,7 +970,7 @@ async function getContainerByBarcode(barcode, scopeWarehouseIds = null) {
     remainingQty:  Number(row.remaining_qty),
     unit:          row.unit,
     containerKind: Number(row.container_type) === 2 || /^B/i.test(String(row.barcode || '')) ? 'plastic_box' : 'inventory',
-    containerStatus: Number(row.status) === 4 ? 'waiting_putaway' : 'stored',
+    containerStatus: Number(row.status) === 4 ? 'waiting_putaway' : Number(row.status) === 2 ? 'empty' : 'stored',
     // 一件一码的个体（库存容器且入库数量就是 1）：不可拆分/并货，PDA 拆分页扫码即拦
     individual:    Number(row.container_type) === 1 && Number(row.initial_qty) === 1,
     // 拣货锁定信息：供 PDA 拆分页在「扫码那一刻」就拦下已锁定容器（拆分须在拣货前完成，
@@ -962,6 +978,7 @@ async function getContainerByBarcode(barcode, scopeWarehouseIds = null) {
     lockedByTaskId: row.locked_by_task_id != null ? Number(row.locked_by_task_id) : null,
     lockedByTaskNo: row.locked_task_no || null,
     inboundTaskId: row.inbound_task_id || null,
+    transferOrderId: row.transfer_order_id != null ? Number(row.transfer_order_id) : null,
     sourceType:    row.source_type || null,
     sourceRefId:   row.source_ref_id != null ? Number(row.source_ref_id) : null,
     isLegacy:      !!Number(row.is_legacy),
@@ -969,7 +986,7 @@ async function getContainerByBarcode(barcode, scopeWarehouseIds = null) {
 }
 
 /**
- * PDA 只读库存查询（按条码）：命中容器则返回容器详情（含商品/仓库/库位/批次/效期/剩余量）。
+ * PDA 只读库存查询（按条码）：命中容器则返回容器详情（含商品/仓库/库位/剩余量）。
  * 仅查 ACTIVE(1) 与待上架(4) 容器；按 scopeFilter 做仓库数据权限过滤，未命中抛 404。
  * 只读接口，不产生任何库存副作用。
  */
@@ -980,10 +997,10 @@ async function queryByBarcode(barcode, { scopeWarehouseIds = null } = {}) {
   const [rows] = await pool.query(
     `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
             c.remaining_qty, c.initial_qty, c.unit, c.status, c.inbound_task_id,
-            c.batch_no, c.mfg_date, c.exp_date, c.remark,
+            c.remark,
             c.source_type, c.source_ref_id, c.is_legacy,
             c.locked_by_task_id,
-            p.code AS product_code, p.name AS product_name, p.article_number, p.spec, p.color,
+            p.code AS product_code, p.name AS product_name, p.barcode AS product_barcode, p.article_number, p.spec, p.color,
             w.name AS warehouse_name,
             loc.code AS location_code,
             lt.task_no AS locked_task_no
@@ -992,12 +1009,13 @@ async function queryByBarcode(barcode, { scopeWarehouseIds = null } = {}) {
      LEFT JOIN inventory_warehouses w ON w.id = c.warehouse_id
      LEFT JOIN warehouse_locations loc ON loc.id = c.location_id
      LEFT JOIN warehouse_tasks lt ON lt.id = c.locked_by_task_id
-     WHERE c.barcode = ? AND c.deleted_at IS NULL AND c.status IN (1, 4)
+     WHERE c.barcode = ? AND c.deleted_at IS NULL
+       AND (c.status IN (1, 4) OR (c.status = 2 AND (c.container_type = 2 OR c.barcode LIKE 'B%')))
        ${scope.sql}
      LIMIT 10`,
     [bc, ...scope.params],
   )
-  if (!rows.length) throw new AppError('未找到该条码对应的库存条码', 404, 'INVENTORY_BARCODE_NOT_FOUND')
+  if (!rows.length) throw new AppError('该条码无法识别（已拆箱、已出库或已作废），请核对并扫描最新有效条码', 404, 'INVENTORY_BARCODE_NOT_FOUND')
   return rows.map(r => ({
     containerId:   r.id,
     barcode:       r.barcode,
@@ -1008,19 +1026,84 @@ async function queryByBarcode(barcode, { scopeWarehouseIds = null } = {}) {
     warehouseName: r.warehouse_name,
     locationId:    r.location_id  || null,
     locationCode:  r.location_code || null,
-    batchNo:       r.batch_no     || null,
-    mfgDate:       r.mfg_date     || null,
-    expDate:       r.exp_date     || null,
     remainingQty:  Number(r.remaining_qty),
     unit:          r.unit,
     containerKind: Number(r.container_type) === 2 || /^B/i.test(String(r.barcode || '')) ? 'plastic_box' : 'inventory',
-    containerStatus: Number(r.status) === 4 ? 'waiting_putaway' : 'stored',
+    containerStatus: Number(r.status) === 4 ? 'waiting_putaway' : Number(r.status) === 2 ? 'empty' : 'stored',
     individual:    Number(r.container_type) === 1 && Number(r.initial_qty) === 1,
     lockedByTaskId: r.locked_by_task_id != null ? Number(r.locked_by_task_id) : null,
     lockedByTaskNo: r.locked_task_no || null,
     isLegacy:      !!Number(r.is_legacy),
     remark:        r.remark || null,
   }))
+}
+
+/**
+ * PDA 只读库位查货：扫描库位条码（R…）或库位编码，列出该库位全部在库 ACTIVE 库存条码与散件盒。
+ * 受 scopeWarehouseIds（用户范围 ∩ 设备仓）约束，无副作用。
+ */
+async function queryByLocation(code, { scopeWarehouseIds = null } = {}) {
+  const cleanCode = String(code || '').trim()
+  if (!cleanCode) throw new AppError('库位条码或编码不能为空', 400)
+  const { findByCode } = require('../locations/locations.service')
+  const loc = await findByCode(cleanCode, scopeWarehouseIds)
+  const [rows] = await pool.query(
+    `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
+            c.remaining_qty, c.initial_qty, c.unit, c.status, c.remark, c.is_legacy,
+            c.locked_by_task_id,
+            p.code AS product_code, p.name AS product_name, p.article_number, p.spec, p.color,
+            w.name AS warehouse_name,
+            lt.task_no AS locked_task_no
+       FROM inventory_containers c
+       LEFT JOIN product_items p ON p.id = c.product_id
+       LEFT JOIN inventory_warehouses w ON w.id = c.warehouse_id
+       LEFT JOIN warehouse_tasks lt ON lt.id = c.locked_by_task_id
+      WHERE c.location_id = ? AND c.warehouse_id = ?
+        AND c.status = 1 AND c.remaining_qty > 0 AND c.deleted_at IS NULL
+      ORDER BY c.container_type DESC, p.code ASC, c.id ASC`,
+    [loc.id, loc.warehouseId],
+  )
+  const containers = rows.map(r => ({
+    containerId: r.id,
+    barcode: r.barcode,
+    productId: r.product_id,
+    productCode: r.product_code,
+    productName: r.product_name,
+    articleNumber: r.article_number || null,
+    spec: r.spec || null,
+    color: r.color || null,
+    warehouseId: r.warehouse_id,
+    warehouseName: r.warehouse_name || loc.warehouseName || '',
+    locationId: loc.id,
+    locationCode: loc.code,
+    remainingQty: Number(r.remaining_qty),
+    unit: r.unit,
+    containerKind: Number(r.container_type) === 2 || /^B/i.test(String(r.barcode || '')) ? 'plastic_box' : 'inventory',
+    containerStatus: 'stored',
+    individual: Number(r.container_type) === 1 && Number(r.initial_qty) === 1,
+    lockedByTaskId: r.locked_by_task_id != null ? Number(r.locked_by_task_id) : null,
+    lockedByTaskNo: r.locked_task_no || null,
+    isLegacy: !!Number(r.is_legacy),
+    remark: r.remark || null,
+  }))
+  const skuSet = new Set(containers.map(c => c.productId))
+  const totalQty = Math.round(containers.reduce((s, c) => s + Number(c.remainingQty || 0), 0) * 100) / 100
+  return {
+    location: {
+      id: loc.id,
+      code: loc.code,
+      barcode: loc.barcode || null,
+      warehouseId: loc.warehouseId,
+      warehouseName: loc.warehouseName || '',
+      status: loc.status,
+    },
+    summary: {
+      containerCount: containers.length,
+      skuCount: skuSet.size,
+      totalQty,
+    },
+    containers,
+  }
 }
 
 /**
@@ -1037,10 +1120,9 @@ async function queryByProduct({ productId, warehouseId, scopeWarehouseIds = null
   const [rows] = await pool.query(
     `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
             c.remaining_qty, c.initial_qty, c.unit,
-            c.batch_no, c.mfg_date, c.exp_date,
             c.source_type, c.source_ref_id,
             c.locked_by_task_id,
-            p.code AS product_code, p.name AS product_name, p.article_number, p.spec, p.color,
+            p.code AS product_code, p.name AS product_name, p.barcode AS product_barcode, p.article_number, p.spec, p.color,
             w.name AS warehouse_name,
             loc.code AS location_code,
             lt.task_no AS locked_task_no
@@ -1072,9 +1154,6 @@ async function queryByProduct({ productId, warehouseId, scopeWarehouseIds = null
       warehouseId:   r.warehouse_id,
       warehouseName: r.warehouse_name,
       locationCode:  r.location_code || null,
-      batchNo:       r.batch_no     || null,
-      mfgDate:       r.mfg_date     || null,
-      expDate:       r.exp_date     || null,
       remainingQty:  Number(r.remaining_qty),
       containerKind: Number(r.container_type) === 2 || /^B/i.test(String(r.barcode || '')) ? 'plastic_box' : 'inventory',
       individual:    Number(r.container_type) === 1 && Number(r.initial_qty) === 1,
@@ -1097,13 +1176,12 @@ async function queryByProductKeyword({ keyword, warehouseId = null, scopeWarehou
   const wh = warehouseId ? Number(warehouseId) : null
   const whCond = wh ? 'AND c.warehouse_id = ?' : ''
   const like = `%${kw}%`
-  const params = wh ? [like, like, like, wh, ...scope.params] : [like, like, like, ...scope.params]
+  const params = wh ? [like, like, like, like, wh, ...scope.params] : [like, like, like, like, ...scope.params]
   const [rows] = await pool.query(
     `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
             c.remaining_qty, c.initial_qty, c.unit,
-            c.batch_no, c.mfg_date, c.exp_date,
             c.locked_by_task_id,
-            p.code AS product_code, p.name AS product_name, p.article_number, p.spec, p.color,
+            p.code AS product_code, p.name AS product_name, p.barcode AS product_barcode, p.article_number, p.spec, p.color,
             w.name AS warehouse_name,
             loc.code AS location_code,
             lt.task_no AS locked_task_no
@@ -1114,7 +1192,7 @@ async function queryByProductKeyword({ keyword, warehouseId = null, scopeWarehou
      LEFT JOIN warehouse_tasks lt ON lt.id = c.locked_by_task_id
      WHERE c.status = 1 AND c.deleted_at IS NULL
        AND (c.is_legacy = 0 OR c.is_legacy IS NULL)
-       AND (p.code LIKE ? OR p.name LIKE ? OR p.article_number LIKE ?)
+       AND (p.code LIKE ? OR p.name LIKE ? OR p.article_number LIKE ? OR p.barcode LIKE ?)
        ${whCond}
        ${scope.sql}
      ORDER BY p.code ASC, c.warehouse_id ASC, loc.code ASC, c.id ASC
@@ -1147,9 +1225,6 @@ async function queryByProductKeyword({ keyword, warehouseId = null, scopeWarehou
       warehouseId:    r.warehouse_id,
       warehouseName:  r.warehouse_name,
       locationCode:   r.location_code || null,
-      batchNo:        r.batch_no     || null,
-      mfgDate:        r.mfg_date     || null,
-      expDate:        r.exp_date     || null,
       remainingQty:   qty,
       containerKind:  Number(r.container_type) === 2 || /^B/i.test(String(r.barcode || '')) ? 'plastic_box' : 'inventory',
       individual:     Number(r.container_type) === 1 && Number(r.initial_qty) === 1,
@@ -1226,10 +1301,182 @@ async function assignContainerLocation(containerId, locationId, scopeWarehouseId
 }
 
 /**
- * 同仓容器拆分（散件）：单容器扣减并生成新塑料盒条码（B），可选打印新标签
+ * PDA 按商品条码或商品编码查找商品（供移库双扫核验商品条码使用）
+ */
+async function getProductByBarcode(barcode) {
+  const code = String(barcode || '').trim()
+  if (!code) throw new AppError('请扫描商品条码', 400)
+  let [[row]] = await pool.query(
+    `SELECT id, code, name, barcode, unit, article_number, spec, color
+       FROM product_items
+      WHERE deleted_at IS NULL AND (barcode = ? OR code = ?)
+      LIMIT 1`,
+    [code, code],
+  )
+  if (!row) {
+    const m = /^(?:P|PRD)(\d+)$/i.exec(code)
+    if (m) {
+      ;[[row]] = await pool.query(
+        `SELECT id, code, name, barcode, unit, article_number, spec, color
+           FROM product_items
+          WHERE deleted_at IS NULL AND id = ?
+          LIMIT 1`,
+        [Number(m[1])],
+      )
+    }
+  }
+  if (!row) {
+    throw new AppError('未找到对应的商品条码，请核对商品标签后重试', 404, 'PRODUCT_BARCODE_NOT_FOUND')
+  }
+  return {
+    productId: Number(row.id),
+    productCode: row.code,
+    productName: row.name,
+    productBarcode: row.barcode || null,
+    unit: row.unit || '',
+    articleNumber: row.article_number || null,
+    spec: row.spec || null,
+    color: row.color || null,
+  }
+}
+
+/**
+ * PDA 批量同仓移库：单事务内按 id 升序锁齐全部在库条码，统一校验仓库范围、商品一致与目标库位同仓后一次更新。
+ * 仅调整 location_id，不改变库存数量。
+ */
+async function assignContainersLocationBatch(
+  containerIds,
+  locationId,
+  { scopeWarehouseIds = null, pdaWarehouseId = null, productId = null, requestKey = null, userId = null } = {},
+) {
+  const uniqueIds = [...new Set((Array.isArray(containerIds) ? containerIds : []).map(Number).filter(n => Number.isInteger(n) && n > 0))]
+    .sort((a, b) => a - b)
+  if (!uniqueIds.length) throw new AppError('请至少扫描 1 个库存条码', 400)
+
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const [rows] = await conn.query(
+      `SELECT id, barcode, product_id, status, warehouse_id, locked_by_task_id, location_id
+         FROM inventory_containers
+        WHERE id IN (?) AND deleted_at IS NULL
+        ORDER BY id ASC
+        FOR UPDATE`,
+      [uniqueIds],
+    )
+    if (rows.length !== uniqueIds.length) {
+      throw new AppError('存在未识别或已删除的库存条码，请刷新后重试', 404, 'BARCODE_UNRECOGNIZED')
+    }
+
+    const warehouseIds = new Set()
+    for (const c of rows) {
+      assertInScope(scopeWarehouseIds, c.warehouse_id, '库存条码')
+      if (pdaWarehouseId != null && Number(c.warehouse_id) !== Number(pdaWarehouseId)) {
+        throw new AppError('设备绑定仓库与库存条码所在仓库不一致，无法移动库位', 403, 'PDA_WAREHOUSE_MISMATCH')
+      }
+      warehouseIds.add(Number(c.warehouse_id))
+    }
+    if (warehouseIds.size !== 1) {
+      throw new AppError('跨仓库的库存条码不可合并到同一次移库', 400, 'MOVE_WAREHOUSE_MISMATCH')
+    }
+    const [warehouseId] = warehouseIds
+
+    // 幂等回放前已完成仓库范围与设备仓复核，避免范围撤销后同键重放泄露库存回执
+    const reqState = await beginResourceOperationRequest(conn, {
+      requestKey,
+      action: 'inventory.batch-move',
+      resourceId: Number(locationId),
+      userId,
+    })
+    if (reqState.replay) {
+      await conn.rollback()
+      return reqState.responseData
+    }
+
+    for (const c of rows) {
+      if (Number(c.status) === 4) {
+        throw new AppError(`库存条码 ${c.barcode} 尚未上架，请使用「扫码上架」绑定库位`, 400)
+      }
+      if (Number(c.status) !== 1) {
+        throw new AppError(`库存条码 ${c.barcode} 已清空或作废，无法移动库位`, 400)
+      }
+      if (c.locked_by_task_id != null) {
+        throw new AppError(`库存条码 ${c.barcode} 已被拣货任务锁定，无法移动库位`, 400, 'CONTAINER_LOCKED')
+      }
+      if (productId != null && Number(c.product_id) !== Number(productId)) {
+        throw new AppError(`库存条码 ${c.barcode} 与已核验商品不一致，无法同批移库`, 400, 'MOVE_PRODUCT_MISMATCH')
+      }
+    }
+
+    const [[location]] = await conn.query(
+      'SELECT id, code, warehouse_id, status FROM warehouse_locations WHERE id=? AND deleted_at IS NULL FOR SHARE',
+      [locationId],
+    )
+    if (!location) throw new AppError('目标库位不存在', 404)
+    if (Number(location.status) !== 1) throw new AppError(`库位 ${location.code} 已停用，无法移入`, 400)
+    if (Number(location.warehouse_id) !== Number(warehouseId)) {
+      throw new AppError('目标库位不属于库存条码所在仓库，无法移动库位', 400)
+    }
+
+    await conn.query(
+      'UPDATE inventory_containers SET location_id = ? WHERE id IN (?)',
+      [locationId, uniqueIds],
+    )
+    const result = {
+      warehouseId: Number(warehouseId),
+      locationId: Number(location.id),
+      locationCode: location.code,
+      movedCount: rows.length,
+      containers: rows.map(c => ({
+        containerId: Number(c.id),
+        barcode: c.barcode,
+        fromLocationId: c.location_id != null ? Number(c.location_id) : null,
+      })),
+    }
+    await completeOperationRequest(conn, reqState, {
+      data: result,
+      message: '移库成功',
+      resourceType: 'location',
+      resourceId: Number(location.id),
+    })
+    await conn.commit()
+
+    return result
+  } catch (e) {
+    await conn.rollback()
+    throw e
+  } finally {
+    conn.release()
+  }
+}
+
+/**
+ * 同仓容器拆分（散件）：单容器扣减并生成新散件盒条码（B），可选打印新标签
  */
 async function splitContainerOp(...args) {
   return require('./inventory.split').splitContainerOp(...args)
+}
+
+/**
+ * 同仓一大箱拆成多个小/中箱（I → 多 I，不依赖散件盒）
+ */
+async function splitContainerToCasesOp(...args) {
+  return require('./inventory.split').splitContainerToCasesOp(...args)
+}
+
+/**
+ * 同仓多箱合并整件（多 I → 1 I，不依赖散件盒）
+ */
+async function mergeContainersToCasesOp(...args) {
+  return require('./inventory.split').mergeContainersToCasesOp(...args)
+}
+
+async function listPendingConfirmContainersOp(...args) {
+  return require('./inventory.split').listPendingConfirmContainersOp(...args)
+}
+
+async function confirmSplitContainerOp(...args) {
+  return require('./inventory.split').confirmSplitContainerOp(...args)
 }
 
 // ─── 补货策略与补货建议（文档 01）──────────────────────────────────────────────
@@ -1349,9 +1596,16 @@ module.exports = {
   findStockDrift,
   resyncStock,
   getContainerByBarcode,
+  getProductByBarcode,
   queryByBarcode,
+  queryByLocation,
   queryByProduct,
   queryByProductKeyword,
   assignContainerLocation,
+  assignContainersLocationBatch,
   splitContainerOp,
+  splitContainerToCasesOp,
+  mergeContainersToCasesOp,
+  listPendingConfirmContainersOp,
+  confirmSplitContainerOp,
 }

@@ -4,10 +4,8 @@ export interface ProductUnit { unitName: string; conversionRate: number; isBase:
 export interface Product {
   /** 本次关键词命中字段，由数据库比较返回，仅供搜索结果展示。 */
   searchMatch?: string
-  batchManaged?: boolean
   /** 迁移 254：false = 该商品数量只能是整数（不允许小数出货） */
   allowDecimalQty?: boolean
-  shelfLifeDays?: number | null
   safetyStock?: number | null
   reorderPoint?: number | null
   units?: ProductUnit[]
@@ -37,7 +35,7 @@ export interface CreateProductParams {
   name: string; categoryId?: number | null; supplierId: number
   unit: string; spec: string; color: string
   costPrice?: number | null; remark?: string
-  batchManaged?: boolean; allowDecimalQty?: boolean; shelfLifeDays?: number | null
+  allowDecimalQty?: boolean
   safetyStock?: number | null; reorderPoint?: number | null
   units?: { unitName: string; conversionRate: number }[]
   skuCode?: string; articleNumber?: string
@@ -48,7 +46,7 @@ export interface UpdateProductParams {
   name: string; categoryId?: number | null; supplierId: number
   unit: string; spec: string; color: string
   costPrice?: number | null; remark?: string; isActive: boolean
-  batchManaged?: boolean; allowDecimalQty?: boolean; shelfLifeDays?: number | null
+  allowDecimalQty?: boolean
   safetyStock?: number | null; reorderPoint?: number | null
   units?: { unitName: string; conversionRate: number }[]
   articleNumber?: string

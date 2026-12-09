@@ -39,6 +39,7 @@ function buildTaskWithClosure(task, items = [], summary = {}, timeline = [], rec
   const lineCount = items.length > 0 ? items.length : Number(summary.lineCount || 0)
   const printSummary = {
     total: Number(summary.totalContainers || 0),
+    awaitingPrint: Number(summary.awaitingPrintJobs || 0),
     queued: Number(summary.queuedPrintJobs || 0),
     printing: Number(summary.printingPrintJobs || 0),
     success: Number(summary.successPrintJobs || 0),
@@ -144,6 +145,7 @@ async function loadInboundTaskClosureSummary(taskIds, thresholds = DEFAULT_INBOU
   const [printRows] = await conn.query(
     `SELECT
         task_id,
+        SUM(job_state = 'awaiting_print') AS awaiting_print_jobs,
         SUM(job_state = 'queued') AS queued_jobs,
         SUM(job_state = 'printing') AS printing_jobs,
         SUM(job_state = 'success') AS success_jobs,
@@ -153,6 +155,7 @@ async function loadInboundTaskClosureSummary(taskIds, thresholds = DEFAULT_INBOU
      FROM (
        SELECT c.inbound_task_id AS task_id,
          CASE
+           WHEN latest.status = 4 THEN 'awaiting_print'
            WHEN latest.status = 3 AND latest.printer_id IS NULL AND latest.error_message = ? THEN 'unassigned'
            WHEN latest.status IN (0,1) AND TIMESTAMPDIFF(MINUTE, latest.updated_at, NOW()) >= ? THEN 'timeout'
            WHEN latest.status = 3 AND latest.error_message IN (?, ?) THEN 'timeout'
@@ -188,6 +191,7 @@ async function loadInboundTaskClosureSummary(taskIds, thresholds = DEFAULT_INBOU
     storedQty: 0,
     overdueContainers: 0,
     totalContainers: 0,
+    awaitingPrintJobs: 0,
     queuedPrintJobs: 0,
     printingPrintJobs: 0,
     successPrintJobs: 0,
@@ -223,6 +227,7 @@ async function loadInboundTaskClosureSummary(taskIds, thresholds = DEFAULT_INBOU
   for (const row of printRows) {
     map.set(Number(row.task_id), {
       ...(map.get(Number(row.task_id)) || {}),
+      awaitingPrintJobs: Number(row.awaiting_print_jobs || 0),
       queuedPrintJobs: Number(row.queued_jobs || 0),
       printingPrintJobs: Number(row.printing_jobs || 0),
       successPrintJobs: Number(row.success_jobs || 0),
@@ -367,12 +372,11 @@ async function findById(id, scopeWarehouseIds = null, conn = pool) {
   // 多单位（文档03 Phase4b）：带出该商品的主辅助单位 + 换算率，供 PDA 收货「按箱快捷录入」
   // （率由系统给定、现场不可改；配了辅助单位才有值，否则 null 走原逐件录入）。取 sort_order 最靠前的辅助单位。
   const [items] = await conn.query(
-    `SELECT iti.*, poi.unit_price, poi.remark AS purchase_item_remark,
-            pu.unit_name AS box_unit, pu.conversion_rate AS box_rate,
-            p.batch_managed, p.shelf_life_days
+    `SELECT iti.*, p.barcode AS product_barcode, poi.unit_price, poi.remark AS purchase_item_remark,
+            pu.unit_name AS box_unit, pu.conversion_rate AS box_rate
      FROM inbound_task_items iti
-     LEFT JOIN purchase_order_items poi ON poi.id = iti.purchase_item_id
      LEFT JOIN product_items p ON p.id = iti.product_id
+     LEFT JOIN purchase_order_items poi ON poi.id = iti.purchase_item_id
      LEFT JOIN product_units pu ON pu.id = (
        SELECT pu2.id FROM product_units pu2
        WHERE pu2.product_id = iti.product_id AND pu2.is_base = 0 AND pu2.is_active = 1
@@ -385,7 +389,21 @@ async function findById(id, scopeWarehouseIds = null, conn = pool) {
   const summaryMap = await loadInboundTaskClosureSummary([id], thresholds, conn)
   const timeline = await loadInboundTimeline(id, conn)
   const recentPrintJobs = await loadInboundRecentPrintJobs(id, thresholds, conn)
-  return buildTaskWithClosure(task, formattedItems, summaryMap.get(id), timeline, recentPrintJobs, thresholds)
+  const [awaitingRows] = await conn.query(
+    `SELECT j.id
+       FROM print_jobs j
+       INNER JOIN inventory_containers c
+         ON j.ref_type = 'inventory_container'
+        AND j.ref_id = c.id
+      WHERE c.inbound_task_id = ?
+        AND c.deleted_at IS NULL
+        AND j.status = 4
+      ORDER BY j.id ASC`,
+    [id],
+  )
+  const taskWithClosure = buildTaskWithClosure(task, formattedItems, summaryMap.get(id), timeline, recentPrintJobs, thresholds)
+  taskWithClosure.awaitingPrintJobIds = awaitingRows.map(r => Number(r.id))
+  return taskWithClosure
 }
 
 /** 先锁真实采购头，再按稳定 ID 锁采购明细。聚合 SELECT 不提供来源互斥。

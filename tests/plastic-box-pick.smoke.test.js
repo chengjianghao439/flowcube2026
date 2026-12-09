@@ -70,14 +70,14 @@ async function main() {
 
   const key = (p) => `${p}-${randomRef('K')}`
   const containerOf = async (id) =>
-    (await dbQuery(pool, 'SELECT remaining_qty, status, is_mixed_batch, batch_no, exp_date, locked_by_task_id FROM inventory_containers WHERE id=?', [id]))[0]
+    (await dbQuery(pool, 'SELECT remaining_qty, status, locked_by_task_id FROM inventory_containers WHERE id=?', [id]))[0]
   const stockQty = async () => {
     const rows = await dbQuery(pool, 'SELECT quantity FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [product.id, warehouse.id])
     return rows.length ? Number(rows[0].quantity) : 0
   }
 
   /** 真实链造整件（采购→收货→上架） */
-  async function makeWholeContainer(qty, opts = {}) {
+  async function makeWholeContainer(qty) {
     const po = await createPurchaseOrder(http, token, { supplier, warehouse, product, quantity: qty })
     assert.equal(po.status, 201, `采购单创建失败：${JSON.stringify(po.data).slice(0, 200)}`)
     const poId = po.data.data.id
@@ -87,8 +87,6 @@ async function main() {
     const taskId = it.data.data.taskId ?? it.data.data.id
     assert.equal((await http.post(`/api/inbound-tasks/${taskId}/submit`, { token })).status, 200, '入库提交失败')
     const body = { productId: product.id, qty }
-    if (opts.batchNo) body.batchNo = opts.batchNo
-    if (opts.expDate) body.expDate = opts.expDate
     const recv = await http.post(`/api/inbound-tasks/${taskId}/receive`, { token, headers: pdaHeaders(), json: body })
     assert.equal(recv.status, 200, `收货失败：${JSON.stringify(recv.data).slice(0, 200)}`)
     const cid = recv.data.data.containerId
@@ -399,37 +397,22 @@ async function main() {
       assert.equal(cnt, 2, '两次取货应各生成一个新 I')
     })
 
-    // ── B1-S10 批次/日期继承：单批继承真实值；混合则全空 ──────────────────────
-    await check('新取货码的批次/日期继承：单批继承真实 batch_no/exp_date，混合则全空', async () => {
-      // 单批且带**真实到期日**（验证「空盒可合法承接带真实到期日的单批来源」）
-      const dated = await makeWholeContainer(50, { batchNo: 'PBD1', expDate: '2027-06-30' })
-      const box1 = await createEmptyBox()
-      assert.equal((await fillReq(box1, dated, key('fill'))).status, 200, '前置：放货失败')
-      const bb1 = (await dbQuery(pool, 'SELECT barcode FROM inventory_containers WHERE id=?', [box1]))[0].barcode
-      const sale1 = await saleToTask(50)
-      assert.ok((await pickScan(sale1.taskId, sale1.itemId, box1, bb1, 50, key('p1'))).ok, '单批取货失败')
-      const [ni1] = await dbQuery(pool,
-        "SELECT batch_no, exp_date, is_mixed_batch FROM inventory_containers WHERE source_ref_type='plastic_box_pick' AND source_ref_id=? ORDER BY id DESC LIMIT 1",
-        [box1])
-      assert.equal(ni1.batch_no, 'PBD1', '单批新码应继承真实批次号')
-      assert.ok(ni1.exp_date != null, '单批新码应继承真实到期日')
-      assert.equal(Number(ni1.is_mixed_batch), 0, '单批新码不应是混合')
-
-      // 混合来源（两个不同批次、均无有效期）
-      const m1 = await makeWholeContainer(10, { batchNo: 'PBM1' })
-      const m2 = await makeWholeContainer(10, { batchNo: 'PBM2' })
+    // ── B1-S10 多来源并盒后取货：不再写入已退役的批次/效期历史列 ───────────────
+    await check('多来源并盒后扫盒取货：新取货码历史批次/效期列保持为空', async () => {
+      const m1 = await makeWholeContainer(10)
+      const m2 = await makeWholeContainer(10)
       const mixBox = await createEmptyBox()
-      assert.equal((await fillReq(mixBox, m1, key('fill'))).status, 200, '混合放货 1 失败')
-      assert.equal((await fillReq(mixBox, m2, key('fill'))).status, 200, '混合放货 2 失败')
+      assert.equal((await fillReq(mixBox, m1, key('fill'))).status, 200, '放货 1 失败')
+      assert.equal((await fillReq(mixBox, m2, key('fill'))).status, 200, '放货 2 失败')
       const mb = (await dbQuery(pool, 'SELECT barcode FROM inventory_containers WHERE id=?', [mixBox]))[0].barcode
       const sale2 = await saleToTask(20)
-      assert.ok((await pickScan(sale2.taskId, sale2.itemId, mixBox, mb, 20, key('p2'))).ok, '混合取货失败')
+      assert.ok((await pickScan(sale2.taskId, sale2.itemId, mixBox, mb, 20, key('p2'))).ok, '取货失败')
       const [ni2] = await dbQuery(pool,
         "SELECT batch_no, exp_date, is_mixed_batch FROM inventory_containers WHERE source_ref_type='plastic_box_pick' AND source_ref_id=? ORDER BY id DESC LIMIT 1",
         [mixBox])
-      assert.equal(Number(ni2.is_mixed_batch), 1, '混合来源新码应置混合')
-      assert.equal(ni2.batch_no, null, '混合新码不得挂单一批次')
-      assert.equal(ni2.exp_date, null, '混合新码无单批到期日')
+      assert.equal(Number(ni2.is_mixed_batch), 0, '已退役混批标记应保持默认 0')
+      assert.equal(ni2.batch_no, null, '新取货码不应写入批次号')
+      assert.equal(ni2.exp_date, null, '新取货码不应写入到期日')
     })
 
     // ── B2-S2 补打：真实走补打 API，用途仍 pick_label、容器/量/scan 数不变 ─────

@@ -249,7 +249,7 @@ async function scanHint({ warehouseId, rackCode, scanRaw, excludeRackId = null }
     const [[c]] = await pool.query(
       `SELECT c.barcode, wl.rack FROM inventory_containers c
        LEFT JOIN warehouse_locations wl ON wl.id = c.location_id AND wl.deleted_at IS NULL
-       WHERE c.warehouse_id = ? AND UPPER(c.barcode) = ? AND c.deleted_at IS NULL`,
+       WHERE c.warehouse_id = ? AND UPPER(c.barcode) = ? AND c.deleted_at IS NULL AND c.status IN (1, 4)`,
       [wid, up],
     )
     if (c && c.rack != null && String(c.rack).trim() === code) {

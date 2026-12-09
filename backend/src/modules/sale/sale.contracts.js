@@ -41,6 +41,7 @@ const ordinaryCreateSaleSchema = z.object({
   warehouseId: z.number().int().positive('请选择仓库'),
   warehouseName: z.string(),
   discountAmount: z.number().nonnegative('折扣金额不能为负').optional(),
+  isUrgent: z.boolean().optional(),
   remark: z.string().max(200).optional(),
   changeReason: z.string().max(500).optional().nullable(),
   carrierId: z.number().int().positive().optional().nullable(),
@@ -100,6 +101,9 @@ const updateDeliveryInfoSchema = z.object({
   receiverPhone: salePhoneRule,
   receiverAddress: z.string().max(200, '收货地址最多 200 个字符').optional(),
   changeReason: z.string().max(500).optional().nullable(),
+})
+const updateUrgentSchema = z.object({
+  isUrgent: z.boolean(),
 })
 const reserveSaleSchema=modelSchema(ordinaryReserveSaleSchema,ordinaryReserveSaleSchema.extend(commercialMarker).strict())
 const releaseSaleSchema=modelSchema(ordinaryReleaseSaleSchema,ordinaryReleaseSaleSchema.extend(commercialMarker).strict())
@@ -204,6 +208,7 @@ module.exports = {
   createSaleSchema,
   adjustSaleSchema,
   updateDeliveryInfoSchema,
+  updateUrgentSchema,
   reserveSaleSchema,
   releaseSaleSchema,
   shipSaleSchema,

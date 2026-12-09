@@ -56,6 +56,7 @@ interface PrintHistorySelection {
 /** 「最近一次打印任务自身的结果」。注意它**不包含**条码的业务状态（见 barcodeStatusBadge）。 */
 function jobStatusBadge(job: BarcodePrintRecord['latestJob']) {
   if (!job || job.statusKey === 'no_job') return <SoftStatusLabel label="无打印任务" tone="draft" />
+  if (job.statusKey === 'awaiting_print') return <SoftStatusLabel label="待手动打印" tone="warning" />
   if (job.statusKey === 'unassigned') return <SoftStatusLabel label="未配置打印机" tone="warning" />
   if (job.statusKey === 'success')    return <SoftStatusLabel label="已打印"     tone="success" />
   if (job.statusKey === 'timeout')    return <SoftStatusLabel label="超时待确认" tone="warning" />
@@ -334,7 +335,7 @@ export default function BarcodePrintQueryPage() {
           return (
             <TableActionsMenu
               onUnavailableFocus={focusQuery}
-              primaryLabel={isReprinting ? '处理中…' : intent ? '核对原补打' : row.canRecover ? '恢复标签' : '重新打印'}
+              primaryLabel={isReprinting ? '处理中…' : intent ? '核对原补打' : row.canRecover ? '恢复标签' : row.latestJob?.statusKey === 'awaiting_print' ? '立即打印' : '重新打印'}
               primaryVariant="outline"
               primaryDisabled={!canOperate || !canReprint || !safeId(row.recordId) || !row.canReprint || isReprinting}
               onPrimaryClick={() => {

@@ -172,13 +172,13 @@ async function findBarcodeRecords({ category, keyword = '', status, page = 1, pa
  * 不出现在这里——它们的打印入口在业务单据本身（如收货订单详情的「整单 / 明细 / 条码补打」）。
  *
  * 「唯一」的含义（2026-09-14 用户规则）：条码指向一个唯一对象才值得留打印记录，丢了能按记录补打。
- * 因此排除可复用的固定码——塑料盒自身的码（`source_ref_type='plastic_box_create'`，同一个盒子
- * 反复装不同货）不进本页，它在「塑料盒」功能里随时重复打印；货架/库位标签同理（本就不在本页取数）。
+ * 因此排除可复用的固定码——散件盒自身的码（`source_ref_type='plastic_box_create'`，同一个盒子
+ * 反复装不同货）不进本页，它在「散件盒」功能里随时重复打印；货架/库位标签同理（本就不在本页取数）。
  * 拆分产生的散货容器（`container_split` / `sale_order_adjustment_return`）虽然也是 `B` 码，
  * 但每次新建、指向唯一一批货，**照常记录**。
  *
  * 这样「补打」才真的等于重打：点下去为该对象新建一条任务，而不是给一个从没打过标签的
- * 对象凭空造任务（2026-09-14 生产误操作：从未打印过的塑料盒 B000001 被从补打中心打了出去）。
+ * 对象凭空造任务（2026-09-14 生产误操作：从未打印过的散件盒 B000001 被从补打中心打了出去）。
  */
 /**
  * 作废容器（撤回收货等）在列表里单独成「已作废」一类，**不能混进任何一种打印状态筛选**：
@@ -198,6 +198,9 @@ function inboundStatusClause(status, thresholdMinutes) {
   }
   if (status === 'no_job') {
     return { sql: `${nv} AND IFNULL(t.status, 0) <> 5 AND pj.id IS NULL`, params: [] }
+  }
+  if (status === 'awaiting_print') {
+    return { sql: `${nv} AND IFNULL(t.status, 0) <> 5 AND pj.status = ?`, params: [STATUS.AWAITING_PRINT] }
   }
   if (status === 'unassigned') {
     return { sql: `${nv} AND IFNULL(t.status, 0) <> 5 AND pj.status = ? AND pj.printer_id IS NULL AND IFNULL(pj.error_message, '') = ?`, params: [STATUS.FAILED, EXPIRE_MESSAGE] }
@@ -245,6 +248,7 @@ function inboundStatusClause(status, thresholdMinutes) {
 function genericStatusClause(status, alias = 'j') {
   if (!status) return { sql: '', params: [] }
   if (status === 'no_job') return { sql: `AND ${alias}.id IS NULL`, params: [] }
+  if (status === 'awaiting_print') return { sql: `AND ${alias}.status = ?`, params: [STATUS.AWAITING_PRINT] }
   if (status === 'unassigned') return { sql: `AND ${alias}.status = ? AND ${alias}.printer_id IS NULL AND IFNULL(${alias}.error_message, '') = ?`, params: [STATUS.FAILED, EXPIRE_MESSAGE] }
   if (status === 'timeout') return { sql: `AND ${alias}.status = ? AND ((${alias}.printer_id IS NOT NULL AND IFNULL(${alias}.error_message, '') = ?) OR IFNULL(${alias}.error_message, '') = ?)`, params: [STATUS.FAILED, EXPIRE_MESSAGE, CLIENT_OFFLINE_MESSAGE] }
   if (status === 'success') return { sql: `AND ${alias}.status = ?`, params: [STATUS.DONE] }
@@ -389,7 +393,7 @@ async function findInboundBarcodeRecords({ keyword = '', status, page = 1, pageS
       inboundTaskItemId: row.inbound_task_item_id != null ? Number(row.inbound_task_item_id) : null,
       barcode: row.barcode,
       barcodeLabel: '入库条码',
-      barcodeKind: row.container_kind === 'plastic_box' ? '塑料盒条码' : '库存条码',
+      barcodeKind: row.container_kind === 'plastic_box' ? '散件盒条码' : '库存条码',
       bizNo: row.inbound_task_no || null,
       title: row.product_name || row.barcode,
       subtitle: row.product_code ? `${row.product_code}${row.unit ? ` / ${row.unit}` : ''}` : (row.unit || null),

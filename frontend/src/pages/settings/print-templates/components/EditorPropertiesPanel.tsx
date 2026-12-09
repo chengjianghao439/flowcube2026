@@ -419,7 +419,7 @@ export function PropertiesPanel({ el, multiCount, isLabel, canvasW, canvasH, onC
                 <Input
                   value={customColKey}
                   onChange={e => setCustomColKey(e.target.value)}
-                  placeholder="如 batch_no"
+                  placeholder="如 location_code"
                   className="h-7 flex-1 font-mono text-xs"
                 />
                 <Button type="submit" size="sm" variant="outline" className="h-7 px-2 text-xs">添加</Button>

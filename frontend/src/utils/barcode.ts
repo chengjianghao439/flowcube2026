@@ -4,7 +4,7 @@
  * 条码规则：
  *   Pxxxxxx / PRDxxxxxx      → type: 'product'    产品条码
  *   Ixxxxxx / CNTxxxxxx      → type: 'container'  库存条码
- *   Bxxxxxx                  → type: 'container'  塑料盒条码（预留兼容）
+ *   Bxxxxxx                  → type: 'container'  散件盒条码（预留兼容）
  *   Rxxxxxx / LOC-xxx...     → type: 'location'   货架条码
  *   Hxxxxxx / RCKxxxxxx      → type: 'rack'       货架条码
  *   Lxxxxxx / BOXxxxxxx      → type: 'box'        物流条码
@@ -45,7 +45,7 @@ export function parseBarcode(raw: string): ParsedBarcode {
   if (cnt) return { raw: s, type: 'container', label: '库存条码',  id: parseInt(cnt[1],   10), code: s }
 
   const boxBin = /^B(\d+)$/i.exec(s)
-  if (boxBin) return { raw: s, type: 'container', label: '塑料盒条码', id: parseInt(boxBin[1], 10), code: s }
+  if (boxBin) return { raw: s, type: 'container', label: '散件盒条码', id: parseInt(boxBin[1], 10), code: s }
 
   const loc = /^R(\d+)$/i.exec(s)
   if (loc) return { raw: s, type: 'location',  label: '货架条码', id: parseInt(loc[1], 10), code: s }

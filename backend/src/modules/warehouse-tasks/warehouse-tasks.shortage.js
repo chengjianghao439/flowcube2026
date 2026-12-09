@@ -4,23 +4,29 @@ const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { lockStatusRow } = require('../../utils/statusTransition')
 const { scopeFilter, assertInScope } = require('../../utils/warehouseScope')
+const { normalizePagination } = require('../../utils/pagination')
 const { assertQtyPrecision } = require('../../utils/qtyPrecision')
-const { roundQty, round2 } = require('../../utils/unitConversion')
-const { cashNumber, roundCashCents, sumCashCents } = require('../../utils/cashMoney')
+const { roundQty } = require('../../utils/unitConversion')
 const { WT_STATUS } = require('../../constants/warehouseTaskStatus')
-const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
-const { partialReleaseByProduct } = require('../../engine/reservationEngine')
-const { lockStockDimension } = require('../../engine/containerEngine')
-const { commitFulfillment } = require('../fulfillment/fulfillment.refresh')
-const { appendSaleEvent } = require('../sale/sale.events')
-const { assertDiscountWithinTotal } = require('../sale/sale.contracts')
+const {
+  beginCreationOperationRequest,
+  beginResourceOperationRequest,
+  completeOperationRequest,
+} = require('../../utils/operationRequest')
+const stockcheckSvc = require('../stockcheck/stockcheck.service')
 const { WT_EVENT, record: recordEvent } = require('./warehouse-task-events.service')
 const { assertTaskScope, logSideEffectFailure } = require('./warehouse-tasks.helpers')
 
 const SHORTAGE_STATUS = Object.freeze({
   PENDING: 1,
-  RESOLVED_SHORT_SHIP: 2,
-  RESOLVED_RESUME: 3,
+  CONVERTED: 2,
+  DISMISSED: 3,
+})
+
+const STATUS_LABEL = Object.freeze({
+  1: '待审查',
+  2: '已转盘点',
+  3: '已关闭',
 })
 
 const REASON_LABEL = Object.freeze({
@@ -29,17 +35,40 @@ const REASON_LABEL = Object.freeze({
   not_found: '库位无货',
 })
 
+const STOCKCHECK_STATUS_LABEL = Object.freeze({
+  0: '草稿',
+  1: '进行中',
+  2: '已完成',
+  3: '已取消',
+})
+
+function narrowWarehouseScope(scopeWarehouseIds, requestedWarehouseId) {
+  if (requestedWarehouseId == null || requestedWarehouseId === '') return scopeWarehouseIds
+  const id = Number(requestedWarehouseId)
+  if (!Number.isSafeInteger(id) || id <= 0) return []
+  if (scopeWarehouseIds === null || scopeWarehouseIds === undefined) return [id]
+  if (Array.isArray(scopeWarehouseIds)) return scopeWarehouseIds.map(Number).includes(id) ? [id] : []
+  return []
+}
+
 function fmtShortage(r) {
+  const status = Number(r.status)
+  const scStatus = r.stockcheck_status != null ? Number(r.stockcheck_status) : null
   return {
     id: Number(r.id),
     taskId: Number(r.task_id),
     taskNo: r.task_no,
     saleOrderId: r.sale_order_id != null ? Number(r.sale_order_id) : null,
+    saleOrderNo: r.sale_order_no || null,
     taskItemId: Number(r.task_item_id),
     warehouseId: Number(r.warehouse_id),
+    warehouseName: r.warehouse_name || null,
     productId: Number(r.product_id),
     productCode: r.product_code || null,
     productName: r.product_name || null,
+    articleNumber: r.article_number || null,
+    spec: r.spec || null,
+    color: r.color || null,
     unit: r.unit || null,
     requiredQty: Number(r.required_qty),
     pickedQty: Number(r.picked_qty),
@@ -47,24 +76,42 @@ function fmtShortage(r) {
     reasonType: r.reason_type || 'missing',
     reasonLabel: REASON_LABEL[r.reason_type] || '实物短缺',
     remark: r.remark || null,
-    status: Number(r.status),
-    statusLabel: Number(r.status) === 2 ? '已按实拣短发' : (Number(r.status) === 3 ? '已补货恢复' : '待处理'),
+    status,
+    statusLabel: STATUS_LABEL[status] || '待审查',
     reportedBy: r.reported_by != null ? Number(r.reported_by) : null,
     reportedByName: r.reported_by_name || null,
     resolvedBy: r.resolved_by != null ? Number(r.resolved_by) : null,
     resolvedByName: r.resolved_by_name || null,
     resolvedAt: r.resolved_at || null,
     resolutionRemark: r.resolution_remark || null,
+    stockcheckId: r.stockcheck_id != null ? Number(r.stockcheck_id) : null,
+    stockcheckNo: r.stockcheck_no || null,
+    stockcheckStatus: scStatus,
+    stockcheckStatusName: scStatus != null ? (STOCKCHECK_STATUS_LABEL[scStatus] || null) : null,
     createdAt: r.created_at,
   }
 }
 
+const BASE_SELECT = `
+  SELECT s.*,
+         w.name AS warehouse_name,
+         so.order_no AS sale_order_no,
+         p.article_number, p.spec, p.color,
+         ic.status AS stockcheck_status
+    FROM warehouse_task_shortages s
+    LEFT JOIN inventory_warehouses w ON w.id = s.warehouse_id
+    LEFT JOIN sale_orders so ON so.id = s.sale_order_id
+    LEFT JOIN product_items p ON p.id = s.product_id
+    LEFT JOIN inventory_checks ic ON ic.id = s.stockcheck_id AND ic.deleted_at IS NULL
+`
+
 /**
- * PDA 拣货现场上报实物短缺/破损，挂起任务等待销售或主管处置。
+ * PDA 拣货现场登记实物短缺/破损异常：
+ * 只落一条待审查记录供仓库负责人核查并转为盘点草稿，不挂起任务、不影响销售单流转。
  */
 async function reportShortage(taskId, {
   itemId,
-  shortageQty,
+  shortageQty = null,
   reasonType = 'missing',
   remark = null,
   requestKey = null,
@@ -73,14 +120,12 @@ async function reportShortage(taskId, {
   pdaWarehouseId = null,
 } = {}) {
   const conn = await pool.getConnection()
-  let saleOrderIdForNotify = null
-  let notifyMeta = null
   try {
     await conn.beginTransaction()
     const taskRow = await lockStatusRow(conn, {
       table: 'warehouse_tasks',
       id: Number(taskId),
-      columns: 'id, task_no, task_type, sale_order_id, warehouse_id, status, cancel_requested_at, adjustment_requested_at, shortage_reported_at',
+      columns: 'id, task_no, task_type, sale_order_id, warehouse_id, status, cancel_requested_at, adjustment_requested_at',
       entityName: '仓库任务',
     })
     assertTaskScope(taskRow, { scopeWarehouseIds, pdaWarehouseId })
@@ -97,25 +142,29 @@ async function reportShortage(taskId, {
       return requestState.responseData
     }
 
-    if (taskRow.cancel_requested_at) throw new AppError('该任务正在拣货退回中，不可报缺', 409)
+    if (taskRow.cancel_requested_at) throw new AppError('该任务正在拣货退回中，不可登记异常', 409)
     if (taskRow.adjustment_requested_at) throw new AppError('该任务有改单正在等待仓库确认，请先处理完成', 409)
     if (Number(taskRow.status) !== WT_STATUS.PICKING) {
-      throw new AppError('仅「拣货中」任务支持现场报缺/破损上报', 400)
+      throw new AppError('仅「拣货中」任务支持现场异常上报', 400)
     }
 
     const [[itemRow]] = await conn.query(
       `SELECT id, product_id, product_code, product_name, unit, required_qty, picked_qty
          FROM warehouse_task_items
         WHERE id = ? AND task_id = ? FOR UPDATE`,
-      [Number(itemId), Number(taskId)],
+      [Number(itemId), Number(taskRow.id)],
     )
     if (!itemRow) throw new AppError('任务明细不存在', 404)
 
-    await assertQtyPrecision(conn, [{ productId: itemRow.product_id, qty: shortageQty, label: '报缺数量' }])
-    const qty = roundQty(shortageQty)
     const remaining = roundQty(Number(itemRow.required_qty) - Number(itemRow.picked_qty))
+    if (!(remaining > 0)) {
+      throw new AppError('该商品已拣齐，无需登记短缺异常', 400, 'SHORTAGE_QTY_INVALID')
+    }
+    const effectiveQty = shortageQty != null ? Number(shortageQty) : remaining
+    await assertQtyPrecision(conn, [{ productId: itemRow.product_id, qty: effectiveQty, label: '未拣数量' }])
+    const qty = roundQty(effectiveQty)
     if (!(qty > 0) || qty > remaining + 1e-6) {
-      throw new AppError(`报缺数量须大于 0 且不超过当前未拣余量 ${remaining}`, 400, 'SHORTAGE_QTY_INVALID')
+      throw new AppError(`异常数量须大于 0 且不超过当前未拣余量 ${remaining}`, 400, 'SHORTAGE_QTY_INVALID')
     }
 
     const normalizedReason = Object.prototype.hasOwnProperty.call(REASON_LABEL, reasonType) ? reasonType : 'missing'
@@ -136,11 +185,6 @@ async function reportShortage(taskId, {
       ],
     )
 
-    await conn.query(
-      'UPDATE warehouse_tasks SET shortage_reported_at = COALESCE(shortage_reported_at, NOW()) WHERE id = ?',
-      [Number(taskRow.id)],
-    )
-
     try {
       await recordEvent(conn, {
         taskId: Number(taskRow.id),
@@ -158,20 +202,18 @@ async function reportShortage(taskId, {
         },
       })
     } catch (eventErr) {
-      logSideEffectFailure('仓库任务事件写入失败：拣货报缺事件', eventErr, { taskId: taskRow.id, shortageId: ins.insertId })
+      logSideEffectFailure('仓库任务事件写入失败：拣货异常上报事件', eventErr, { taskId: taskRow.id, shortageId: ins.insertId })
     }
 
-    const [[createdRow]] = await conn.query('SELECT * FROM warehouse_task_shortages WHERE id = ?', [ins.insertId])
+    const [[createdRow]] = await conn.query(`${BASE_SELECT} WHERE s.id = ?`, [ins.insertId])
     const payload = fmtShortage(createdRow)
     await completeOperationRequest(conn, requestState, {
       data: payload,
-      message: '已上报现场缺货/破损，任务已挂起等待销售处置',
+      message: '已登记现场异常，等待负责人审查',
       resourceType: 'warehouse_task',
       resourceId: Number(taskRow.id),
     })
 
-    saleOrderIdForNotify = taskRow.sale_order_id != null ? Number(taskRow.sale_order_id) : null
-    notifyMeta = { taskNo: taskRow.task_no, productName: itemRow.product_name, qty, reasonLabel: REASON_LABEL[normalizedReason] }
     await conn.commit()
     return payload
   } catch (e) {
@@ -179,25 +221,6 @@ async function reportShortage(taskId, {
     throw e
   } finally {
     conn.release()
-    if (saleOrderIdForNotify && notifyMeta) {
-      try {
-        const [[so]] = await pool.query('SELECT order_no, operator_id FROM sale_orders WHERE id = ?', [saleOrderIdForNotify])
-        if (so?.operator_id) {
-          const notifSvc = require('../notifications/notifications.service')
-          if (typeof notifSvc.create === 'function') {
-            await notifSvc.create({
-              userId: Number(so.operator_id),
-              title: `拣货报缺提醒：${notifyMeta.taskNo}`,
-              content: `销售单 ${so.order_no} 任务 ${notifyMeta.taskNo} 上报「${notifyMeta.reasonLabel}」：${notifyMeta.productName} 缺口 ${notifyMeta.qty}，请及时处理（按实拣短发或补货恢复）。`,
-              bizType: 'sale_order',
-              bizId: saleOrderIdForNotify,
-            })
-          }
-        }
-      } catch (notifyErr) {
-        logSideEffectFailure('拣货报缺站内通知发送失败', notifyErr, { saleOrderId: saleOrderIdForNotify })
-      }
-    }
   }
 }
 
@@ -210,66 +233,287 @@ async function listShortages({ taskId = null, saleOrderId = null, status = null,
   const scope = scopeFilter(scopeWarehouseIds, 's.warehouse_id')
   const where = conds.length ? `WHERE ${conds.join(' AND ')}${scope.sql}` : (scope.sql ? `WHERE 1=1${scope.sql}` : '')
   const [rows] = await pool.query(
-    `SELECT s.* FROM warehouse_task_shortages s ${where} ORDER BY s.status ASC, s.created_at DESC, s.id DESC LIMIT 200`,
+    `${BASE_SELECT} ${where} ORDER BY s.status ASC, s.created_at DESC, s.id DESC LIMIT 200`,
     [...params, ...scope.params],
   )
   return rows.map(fmtShortage)
 }
 
+async function listShortagesPaged({
+  page = 1,
+  pageSize = 20,
+  status = null,
+  reasonType = null,
+  warehouseId = null,
+  keyword = '',
+  scopeWarehouseIds = null,
+} = {}) {
+  const { page: p, pageSize: ps, offset } = normalizePagination({ page, pageSize })
+  const effectiveScope = narrowWarehouseScope(scopeWarehouseIds, warehouseId)
+  const scope = scopeFilter(effectiveScope, 's.warehouse_id')
+
+  const conds = ['1=1']
+  const params = []
+  if (scope.sql) {
+    conds.push(scope.sql.replace(/^\s*AND\s+/i, ''))
+    params.push(...scope.params)
+  }
+  if (status != null && status !== '' && Number.isFinite(Number(status))) {
+    conds.push('s.status = ?')
+    params.push(Number(status))
+  }
+  if (reasonType && Object.prototype.hasOwnProperty.call(REASON_LABEL, reasonType)) {
+    conds.push('s.reason_type = ?')
+    params.push(reasonType)
+  }
+  const kw = String(keyword || '').trim()
+  if (kw) {
+    const like = `%${kw}%`
+    conds.push('(s.task_no LIKE ? OR so.order_no LIKE ? OR s.product_code LIKE ? OR s.product_name LIKE ? OR s.remark LIKE ? OR s.reported_by_name LIKE ? OR s.stockcheck_no LIKE ?)')
+    params.push(like, like, like, like, like, like, like)
+  }
+  const whereSql = `WHERE ${conds.join(' AND ')}`
+
+  const [rows] = await pool.query(
+    `${BASE_SELECT} ${whereSql} ORDER BY s.status ASC, s.created_at DESC, s.id DESC LIMIT ? OFFSET ?`,
+    [...params, ps, offset],
+  )
+  const [[{ total }]] = await pool.query(
+    `SELECT COUNT(*) AS total
+       FROM warehouse_task_shortages s
+       LEFT JOIN sale_orders so ON so.id = s.sale_order_id
+       ${whereSql}`,
+    params,
+  )
+
+  // 状态分栏统计（只按仓库范围过滤，不受当前 status 页签影响）
+  const baseScope = scopeFilter(scopeWarehouseIds, 's.warehouse_id')
+  const countWhere = baseScope.sql ? `WHERE 1=1${baseScope.sql}` : ''
+  const [countRows] = await pool.query(
+    `SELECT s.status, COUNT(*) AS cnt FROM warehouse_task_shortages s ${countWhere} GROUP BY s.status`,
+    baseScope.params,
+  )
+  const counts = { pending: 0, converted: 0, dismissed: 0, total: 0 }
+  for (const r of countRows) {
+    const c = Number(r.cnt || 0)
+    counts.total += c
+    if (Number(r.status) === SHORTAGE_STATUS.PENDING) counts.pending = c
+    else if (Number(r.status) === SHORTAGE_STATUS.CONVERTED) counts.converted = c
+    else if (Number(r.status) === SHORTAGE_STATUS.DISMISSED) counts.dismissed = c
+  }
+
+  return {
+    list: rows.map(fmtShortage),
+    pagination: { page: p, pageSize: ps, total: Number(total || 0) },
+    counts,
+  }
+}
+
+async function getShortageDetail(shortageId, scopeWarehouseIds = null) {
+  const [[row]] = await pool.query(`${BASE_SELECT} WHERE s.id = ?`, [Number(shortageId)])
+  if (!row) throw new AppError('异常记录不存在', 404)
+  assertInScope(scopeWarehouseIds, row.warehouse_id, '拣货异常')
+
+  // 本仓该商品当前在库容器只读快照，辅助负责人判断是否需要发起盘点
+  const [containers] = await pool.query(
+    `SELECT c.id, c.barcode, c.container_type, c.remaining_qty, c.locked_by_task_id,
+            l.code AS location_code, wt.task_no AS locked_task_no
+       FROM inventory_containers c
+       LEFT JOIN warehouse_locations l ON l.id = c.location_id
+       LEFT JOIN warehouse_tasks wt ON wt.id = c.locked_by_task_id
+      WHERE c.warehouse_id = ? AND c.product_id = ? AND c.status = 1 AND c.deleted_at IS NULL
+      ORDER BY (c.locked_by_task_id IS NOT NULL) ASC, l.code ASC, c.id ASC
+      LIMIT 100`,
+    [Number(row.warehouse_id), Number(row.product_id)],
+  )
+  const bookQty = roundQty(containers.reduce((sum, c) => sum + Number(c.remaining_qty || 0), 0))
+  const unlockedQty = roundQty(
+    containers.filter(c => c.locked_by_task_id == null).reduce((sum, c) => sum + Number(c.remaining_qty || 0), 0),
+  )
+
+  return {
+    ...fmtShortage(row),
+    stockSnapshot: {
+      bookQty,
+      unlockedQty,
+      containerCount: containers.length,
+      containers: containers.map(c => ({
+        id: Number(c.id),
+        barcode: c.barcode,
+        containerType: Number(c.container_type || 1),
+        remainingQty: Number(c.remaining_qty || 0),
+        locationCode: c.location_code || null,
+        lockedByTaskId: c.locked_by_task_id != null ? Number(c.locked_by_task_id) : null,
+        lockedTaskNo: c.locked_task_no || null,
+      })),
+    },
+  }
+}
+
 /**
- * ERP 处置现场报缺：
- * - action = 'resume'：线下已补货/移库，解除挂起恢复继续拣货；
- * - action = 'short_ship'：普通销售单同意按实拣短发，精准扣减任务需求与销售行数量并释放缺口预占。
+ * 负责人审查后一键转为盘点任务草稿（支持单条或同仓多条批量合并，按商品去重）。
+ * 全程不触碰原销售单与仓库任务。
  */
-async function resolveShortage(shortageId, {
-  action = 'resume',
+async function convertShortagesToStockcheckDraft({
+  shortageIds,
   remark = null,
   requestKey = null,
   operator = null,
   scopeWarehouseIds = null,
 } = {}) {
-  if (!['resume', 'short_ship'].includes(action)) {
-    throw new AppError('处置动作无效，仅支持 resume 或 short_ship', 400)
+  const uniqueIds = [...new Set((Array.isArray(shortageIds) ? shortageIds : []).map(Number).filter(n => Number.isSafeInteger(n) && n > 0))].sort((a, b) => a - b)
+  if (!uniqueIds.length) throw new AppError('请至少选择一条待审查的异常记录', 400)
+
+  const conn = await pool.getConnection()
+  try {
+    await conn.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
+    await conn.beginTransaction()
+
+    const [rows] = await conn.query(
+      `SELECT s.*, w.name AS warehouse_name
+         FROM warehouse_task_shortages s
+         LEFT JOIN inventory_warehouses w ON w.id = s.warehouse_id
+        WHERE s.id IN (${uniqueIds.map(() => '?').join(',')})
+        ORDER BY s.id ASC
+        FOR UPDATE`,
+      uniqueIds,
+    )
+    if (rows.length !== uniqueIds.length) {
+      throw new AppError('部分异常记录不存在，请刷新后重试', 404)
+    }
+
+    const warehouseIds = [...new Set(rows.map(r => Number(r.warehouse_id)))]
+    if (warehouseIds.length !== 1) {
+      throw new AppError('一次只能合并同一仓库的异常记录转为盘点草稿，请按仓库分别操作', 400, 'SHORTAGE_MULTI_WAREHOUSE')
+    }
+    const warehouseId = warehouseIds[0]
+    const warehouseName = rows[0].warehouse_name || ''
+    assertInScope(scopeWarehouseIds, warehouseId, '盘点单')
+
+    const requestState = requestKey ? await beginCreationOperationRequest(conn, {
+      requestKey,
+      action: 'shortage.to-stockcheck-draft',
+      userId: operator?.userId ?? null,
+      payload: {
+        shortageIds: uniqueIds,
+        warehouseId,
+        remark: remark ? String(remark).trim() : null,
+      },
+    }) : null
+    if (requestState?.replay) {
+      await conn.rollback()
+      return requestState.responseData
+    }
+
+    const nonPending = rows.find(r => Number(r.status) !== SHORTAGE_STATUS.PENDING)
+    if (nonPending) {
+      throw new AppError(
+        nonPending.stockcheck_no
+          ? `异常 #${nonPending.id} 已转为盘点单 ${nonPending.stockcheck_no}，请勿重复转单`
+          : `异常 #${nonPending.id} 已处理，不能重复转为盘点草稿`,
+        409,
+        'SHORTAGE_ALREADY_HANDLED',
+      )
+    }
+
+    const productIds = [...new Set(rows.map(r => Number(r.product_id)).filter(n => n > 0))]
+    const trimmedRemark = remark ? String(remark).trim().slice(0, 200) : ''
+    const sourceRefs = [...new Set(rows.map(r => r.task_no).filter(Boolean))].slice(0, 5).join('、')
+    const draftRemark = trimmedRemark || `拣货异常转入（${rows.length} 条，来源：${sourceRefs || '现场上报'}）`
+
+    const created = await stockcheckSvc.create({
+      warehouseId,
+      warehouseName,
+      remark: draftRemark,
+      operator,
+      scopeWarehouseIds,
+      checkType: 2,
+      scopeType: 'manual',
+      scopeValue: '异常审查',
+      productIds,
+      status: 0,
+      sourceType: 'shortage_review',
+      requestKey: null,
+    }, conn)
+
+    const resolutionRemark = trimmedRemark || `已转为盘点草稿 ${created.checkNo}`
+    await conn.query(
+      `UPDATE warehouse_task_shortages
+          SET status = ?,
+              stockcheck_id = ?,
+              stockcheck_no = ?,
+              resolved_by = ?,
+              resolved_by_name = ?,
+              resolved_at = NOW(),
+              resolution_remark = ?
+        WHERE id IN (${uniqueIds.map(() => '?').join(',')})`,
+      [
+        SHORTAGE_STATUS.CONVERTED,
+        created.id,
+        created.checkNo,
+        operator?.userId ?? null,
+        operator?.realName ?? null,
+        resolutionRemark,
+        ...uniqueIds,
+      ],
+    )
+
+    const result = {
+      stockcheckId: created.id,
+      checkNo: created.checkNo,
+      warehouseId,
+      warehouseName,
+      shortageCount: rows.length,
+      productCount: productIds.length,
+    }
+    if (requestState) {
+      await completeOperationRequest(conn, requestState, {
+        data: result,
+        message: `已生成盘点任务草稿 ${created.checkNo}`,
+        resourceType: 'stockcheck',
+        resourceId: created.id,
+      })
+    }
+
+    await conn.commit()
+    return result
+  } catch (e) {
+    await conn.rollback()
+    throw e
+  } finally {
+    conn.release()
   }
+}
+
+/**
+ * 负责人核实后关闭异常（无需盘点）。不修改任何订单或库存。
+ */
+async function dismissShortage(shortageId, {
+  remark = null,
+  requestKey = null,
+  operator = null,
+  scopeWarehouseIds = null,
+} = {}) {
   const conn = await pool.getConnection()
   try {
     const [[peek]] = await conn.query(
-      'SELECT id, task_id, sale_order_id, warehouse_id FROM warehouse_task_shortages WHERE id = ?',
+      'SELECT id, warehouse_id FROM warehouse_task_shortages WHERE id = ?',
       [Number(shortageId)],
     )
-    if (!peek) throw new AppError('报缺记录不存在', 404)
-    assertInScope(scopeWarehouseIds, peek.warehouse_id, '仓库任务')
+    if (!peek) throw new AppError('异常记录不存在', 404)
+    assertInScope(scopeWarehouseIds, peek.warehouse_id, '拣货异常')
 
     await conn.beginTransaction()
-    // 严格遵守全局锁序：先 sale_orders（short_ship 时），再 warehouse_tasks，再报缺与明细行，再库存维度。
-    let saleRow = null
-    if (action === 'short_ship') {
-      if (!peek.sale_order_id) {
-        throw new AppError('非销售出库任务不支持按实拣短发，请选择恢复拣货或取消任务', 400)
-      }
-      saleRow = await lockStatusRow(conn, {
-        table: 'sale_orders',
-        id: Number(peek.sale_order_id),
-        columns: 'id, order_no, status, warehouse_id, total_amount, discount_amount, commercial_model',
-        entityName: '销售单',
-      })
-      assertInScope(scopeWarehouseIds, saleRow.warehouse_id, '销售单')
-      if (saleRow.commercial_model === 'kit-v1') {
-        throw new AppError('成套配件订单暂不支持按实拣短发，请使用补货恢复或取消剩余', 400, 'KIT_SHORT_SHIP_UNSUPPORTED')
-      }
-    }
-
-    const taskRow = await lockStatusRow(conn, {
-      table: 'warehouse_tasks',
-      id: Number(peek.task_id),
-      columns: 'id, task_no, task_type, sale_order_id, warehouse_id, status, cancel_requested_at, adjustment_requested_at, shortage_reported_at',
-      entityName: '仓库任务',
-    })
-    assertInScope(scopeWarehouseIds, taskRow.warehouse_id, '仓库任务')
+    const [[row]] = await conn.query(
+      'SELECT * FROM warehouse_task_shortages WHERE id = ? FOR UPDATE',
+      [Number(shortageId)],
+    )
+    if (!row) throw new AppError('异常记录不存在', 404)
+    assertInScope(scopeWarehouseIds, row.warehouse_id, '拣货异常')
 
     const requestState = await beginResourceOperationRequest(conn, {
       requestKey,
-      action: 'warehouse.shortage-resolve',
+      action: 'warehouse.shortage-dismiss',
       userId: operator?.userId ?? null,
       resourceType: 'warehouse_task_shortage',
       resourceId: Number(shortageId),
@@ -279,135 +523,32 @@ async function resolveShortage(shortageId, {
       return requestState.responseData
     }
 
-    const [[shortageRow]] = await conn.query(
-      'SELECT * FROM warehouse_task_shortages WHERE id = ? AND task_id = ? FOR UPDATE',
-      [Number(shortageId), Number(taskRow.id)],
-    )
-    if (!shortageRow) throw new AppError('报缺记录归属已变化，请刷新后重试', 409)
-    if (Number(shortageRow.status) !== SHORTAGE_STATUS.PENDING) {
-      throw new AppError('该报缺记录已处理，请勿重复操作', 409, 'SHORTAGE_ALREADY_RESOLVED')
+    if (Number(row.status) !== SHORTAGE_STATUS.PENDING) {
+      throw new AppError('该异常记录已处理，请勿重复操作', 409, 'SHORTAGE_ALREADY_HANDLED')
     }
 
-    const trimmedRemark = remark ? String(remark).trim().slice(0, 200) : null
-    const nextStatus = action === 'short_ship' ? SHORTAGE_STATUS.RESOLVED_SHORT_SHIP : SHORTAGE_STATUS.RESOLVED_RESUME
-
-    if (action === 'short_ship') {
-      if (Number(taskRow.status) !== WT_STATUS.PICKING) {
-        throw new AppError('任务已不在拣货中，无法执行按实拣短发', 409)
-      }
-      if (taskRow.cancel_requested_at || taskRow.adjustment_requested_at) {
-        throw new AppError('任务存在取消或改单挂起，请先处理完成后再处置报缺', 409)
-      }
-      const [[wtItem]] = await conn.query(
-        'SELECT id, product_id, product_name, required_qty, picked_qty FROM warehouse_task_items WHERE id = ? AND task_id = ? FOR UPDATE',
-        [Number(shortageRow.task_item_id), Number(taskRow.id)],
-      )
-      if (!wtItem) throw new AppError('任务明细不存在', 404)
-      const reduceQty = roundQty(shortageRow.shortage_qty)
-      const newRequired = roundQty(Number(wtItem.required_qty) - reduceQty)
-      if (newRequired < Number(wtItem.picked_qty) - 1e-6) {
-        throw new AppError('该明细已拣数量超过短发后目标量，请核对后选择恢复或走改单归还', 409)
-      }
-      if (newRequired <= 1e-6) {
-        throw new AppError('短发后该任务明细数量将归零，请从销售单发起取消订单', 400, 'SHORT_SHIP_ZERO_USE_CANCEL')
-      }
-
-      const [saleItems] = await conn.query(
-        'SELECT * FROM sale_order_items WHERE order_id = ? ORDER BY id ASC FOR UPDATE',
-        [saleRow.id],
-      )
-      const targetSaleItem = saleItems.find(
-        (r) => Number(r.product_id) === Number(wtItem.product_id)
-          && Number(r.warehouse_id ?? saleRow.warehouse_id) === Number(taskRow.warehouse_id),
-      )
-      if (!targetSaleItem) throw new AppError('未找到对应销售单明细行', 409)
-      const nextSaleQty = round2(Number(targetSaleItem.quantity) - reduceQty)
-      const nextDispatched = round2(Number(targetSaleItem.dispatched_qty) - reduceQty)
-      if (nextSaleQty < Number(targetSaleItem.shipped_qty || 0) - 1e-6 || nextSaleQty <= 1e-6) {
-        throw new AppError('调减后销售数量不能低于已出库量或归零，请使用取消订单流程', 400)
-      }
-      const convRate = Number(targetSaleItem.conversion_rate || 1) || 1
-      const nextEntryQty = round2(nextSaleQty / convRate)
-      const nextLineAmount = cashNumber(roundCashCents(nextSaleQty * Number(targetSaleItem.unit_price)))
-      const nextTotal = cashNumber(sumCashCents(
-        saleItems.map((r) => (Number(r.id) === Number(targetSaleItem.id) ? nextLineAmount : Number(r.amount || 0))),
-      ))
-      assertDiscountWithinTotal(saleRow.discount_amount, nextTotal)
-
-      await lockStockDimension(conn, Number(wtItem.product_id), Number(taskRow.warehouse_id))
-      await partialReleaseByProduct(conn, {
-        refType: 'sale_order',
-        refId: Number(saleRow.id),
-        productId: Number(wtItem.product_id),
-        warehouseId: Number(taskRow.warehouse_id),
-        qty: reduceQty,
-      })
-
-      await conn.query('UPDATE warehouse_task_items SET required_qty = ? WHERE id = ?', [newRequired, wtItem.id])
-      await conn.query(
-        `UPDATE sale_order_items
-            SET quantity = ?, entry_qty = ?, amount = ?, dispatched_qty = ?,
-                reserved_qty = GREATEST(0, reserved_qty - ?)
-          WHERE id = ?`,
-        [nextSaleQty, nextEntryQty, nextLineAmount, Math.max(0, nextDispatched), reduceQty, targetSaleItem.id],
-      )
-      await conn.query('UPDATE sale_orders SET total_amount = ? WHERE id = ?', [nextTotal, saleRow.id])
-      await appendSaleEvent(
-        conn,
-        saleRow.id,
-        'shortage_short_ship',
-        '报缺按实拣短发',
-        `任务 ${taskRow.task_no} 商品「${wtItem.product_name}」同意短发 ${reduceQty}，已同步减量并释放预占${trimmedRemark ? `（${trimmedRemark}）` : ''}`,
-        operator,
-        { shortageId: Number(shortageRow.id), taskId: Number(taskRow.id), productId: Number(wtItem.product_id), reduceQty },
-      )
-    }
-
+    const trimmedRemark = remark ? String(remark).trim().slice(0, 200) : '核实无误，无需盘点'
     await conn.query(
       `UPDATE warehouse_task_shortages
-          SET status = ?, resolved_by = ?, resolved_by_name = ?, resolved_at = NOW(), resolution_remark = ?
+          SET status = ?,
+              resolved_by = ?,
+              resolved_by_name = ?,
+              resolved_at = NOW(),
+              resolution_remark = ?
         WHERE id = ?`,
-      [nextStatus, operator?.userId ?? null, operator?.realName ?? null, trimmedRemark, shortageRow.id],
+      [SHORTAGE_STATUS.DISMISSED, operator?.userId ?? null, operator?.realName ?? null, trimmedRemark, row.id],
     )
 
-    const [[{ remainPending }]] = await conn.query(
-      'SELECT COUNT(*) AS remainPending FROM warehouse_task_shortages WHERE task_id = ? AND status = 1',
-      [taskRow.id],
-    )
-    if (Number(remainPending) === 0) {
-      await conn.query('UPDATE warehouse_tasks SET shortage_reported_at = NULL WHERE id = ?', [taskRow.id])
-    }
-
-    try {
-      await recordEvent(conn, {
-        taskId: Number(taskRow.id),
-        taskNo: taskRow.task_no,
-        eventType: WT_EVENT.SHORTAGE_RESOLVED,
-        operatorId: operator?.userId ?? null,
-        operatorName: operator?.realName ?? null,
-        detail: { shortageId: Number(shortageRow.id), action, remark: trimmedRemark, cleared: Number(remainPending) === 0 },
-      })
-    } catch (eventErr) {
-      logSideEffectFailure('仓库任务事件写入失败：报缺处置事件', eventErr, { taskId: taskRow.id, shortageId: shortageRow.id })
-    }
-
-    const [[updatedRow]] = await conn.query('SELECT * FROM warehouse_task_shortages WHERE id = ?', [shortageRow.id])
-    const payload = {
-      ...fmtShortage(updatedRow),
-      taskShortageCleared: Number(remainPending) === 0,
-    }
+    const [[updatedRow]] = await conn.query(`${BASE_SELECT} WHERE s.id = ?`, [row.id])
+    const payload = fmtShortage(updatedRow)
     await completeOperationRequest(conn, requestState, {
       data: payload,
-      message: action === 'short_ship' ? '已同意按实拣短发并释放缺口预占' : '已解除报缺挂起，仓库可继续拣货',
+      message: '已关闭该异常记录',
       resourceType: 'warehouse_task_shortage',
       resourceId: Number(shortageId),
     })
 
-    if (action === 'short_ship' && saleRow) {
-      await commitFulfillment(conn, 'sale', Number(saleRow.id))
-    } else {
-      await conn.commit()
-    }
+    await conn.commit()
     return payload
   } catch (e) {
     await conn.rollback()
@@ -420,8 +561,10 @@ async function resolveShortage(shortageId, {
 module.exports = {
   SHORTAGE_STATUS,
   REASON_LABEL,
-  fmtShortage,
   reportShortage,
   listShortages,
-  resolveShortage,
+  listShortagesPaged,
+  getShortageDetail,
+  convertShortagesToStockcheckDraft,
+  dismissShortage,
 }

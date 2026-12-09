@@ -119,7 +119,12 @@ function printFixture() {
         const row = [...state.operations.values()].find(r => r.id === params[5]); assert.ok(row)
         Object.assign(row, { status: params[0], response_json: params[1], response_message: params[2], resource_type: params[3], resource_id: params[4] }); return [{ affectedRows: 1 }]
       }
-      if (/SELECT id FROM print_jobs\s+WHERE job_unique_key\s*=/.test(sql)) return [[...state.jobs.values()].filter(j => j.job_unique_key === params[0] && [0, 1, 2].includes(j.status) && j.warehouse_id === params[4] && j.job_type === params[5]).map(j => ({ id: j.id }))]
+      if (/SELECT id FROM print_jobs\s+WHERE job_unique_key\s*=/.test(sql)) {
+        const activeStatuses = params.slice(1, -2)
+        const whId = params[params.length - 2]
+        const jType = params[params.length - 1]
+        return [[...state.jobs.values()].filter(j => j.job_unique_key === params[0] && activeStatuses.includes(j.status) && j.warehouse_id === whId && j.job_type === jType).map(j => ({ id: j.id }))]
+      }
       if (/SELECT id FROM print_jobs WHERE job_unique_key LIKE/.test(sql)) return [[...state.jobs.values()].filter(j => j.job_unique_key?.startsWith(params[0].slice(0, -1)) && j.created_by === params[1]).sort((a,b) => b.id-a.id).slice(0,1).map(j => ({ id: j.id }))]
       if (/WHERE j.id=\?/.test(sql)) return [[state.jobs.get(Number(params[0]))].filter(Boolean)]
       if (/INSERT INTO print_jobs/.test(sql)) {

@@ -71,6 +71,9 @@ router.post('/:id/void', pdaOnly, pdaSessionRequired(), requirePermission(PERMIS
 // PUT  /api/packages/:id/finish      — 完成打包
 router.put('/:id/finish', pdaOnly, pdaSessionRequired(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_PACK), ctrl.finish)
 
+// POST /api/packages/:id/verify-ship — PDA 出库逐箱扫码核对落库
+router.post('/:id/verify-ship', pdaOnly, pdaSessionRequired(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_SHIP), ctrl.verifyShip)
+
 // POST /api/packages/:id/print-label — 补打箱贴
 // 补打是打印动作，ERP 端也该能发起 → 用 pdaSessionOptional：纯 PC 请求（无 PDA 标记）走
 // 权限 + 仓库数据范围；**一旦带了** X-Client: pda 或 X-PDA-Session，就按 PDA 口径完整校验设备，

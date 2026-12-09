@@ -308,7 +308,7 @@ export default function PdaSettingsPage() {
                 </span>
                 <div className="min-w-0 flex-1">
                   <p className="text-sm font-medium text-foreground">外观与显示</p>
-                  <p className="mt-0.5 truncate text-xs text-muted-foreground">
+                  <p className="mt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">
                     {selectedThemeOption.label}（当前{resolvedTheme === 'dark' ? '深色' : '浅色'}）
                   </p>
                 </div>
@@ -327,7 +327,7 @@ export default function PdaSettingsPage() {
                 </span>
                 <div className="min-w-0 flex-1">
                   <p className="text-sm font-medium text-foreground">扫码提示音与震动</p>
-                  <p className="mt-0.5 truncate text-xs text-muted-foreground">{soundSummary}</p>
+                  <p className="mt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">{soundSummary}</p>
                 </div>
               </div>
               <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
@@ -344,7 +344,7 @@ export default function PdaSettingsPage() {
                 </span>
                 <div className="min-w-0 flex-1">
                   <p className="text-sm font-medium text-foreground">设备绑定</p>
-                  <p className="mt-0.5 truncate font-mono text-xs text-muted-foreground">
+                  <p className="mt-0.5 font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">
                     {deviceSubtitle}
                   </p>
                 </div>

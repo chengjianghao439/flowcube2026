@@ -67,7 +67,8 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null, authC
   const canInbound = can(P.INBOUND_TASK_VIEW)
   const canPrint = can(P.PRINT_JOB_VIEW)
   const canWave = can(P.PICKING_WAVE_VIEW)
-  const permMask = [canPurchase, canSale, canInventory, canPayment, canTransfer, canInbound, canPrint, canWave]
+  const canShortageReview = can(P.STOCKCHECK_VIEW) || can(P.WAREHOUSE_TASK_VIEW)
+  const permMask = [canPurchase, canSale, canInventory, canPayment, canTransfer, canInbound, canPrint, canWave, canShortageReview]
     .map(v => (v ? '1' : '0'))
     .join('')
 
@@ -92,7 +93,6 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null, authC
   const printSc = scopeFilter(scopeWarehouseIds, 'j.warehouse_id')
   const warehouseSc = scopeFilter(scopeWarehouseIds, 'warehouse_id')
 
-  const EXPIRY_WINDOW_DAYS = Number(process.env.EXPIRY_WARNING_DAYS || 30)
   const STALE_DAYS = Number(process.env.STALE_WARNING_DAYS || 90)
   const printFailureCond = '(j.status = 3 OR (j.status IN (0,1) AND j.updated_at <= DATE_SUB(NOW(), INTERVAL ? MINUTE)))'
   const noNewerSuccessPrintCond = '(j.ref_type IS NULL OR j.ref_id IS NULL OR NOT EXISTS (SELECT 1 FROM print_jobs newer WHERE newer.ref_type = j.ref_type AND newer.ref_id = j.ref_id AND newer.id > j.id AND newer.status = 2))'
@@ -104,7 +104,6 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null, authC
     [[{ pendingPurchase }]],
     [[{ pendingSale }]],
     lowStockCount,
-    [[{ expiringCount }]],
     staleCount,
     [[{ unpaidPayable }]],
     [[{ unpaidReceivable }]],
@@ -127,6 +126,7 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null, authC
     pendingApprovals,
     [[{ arrivalReadySales }]],
     [[{ openFulfillmentIssues }]],
+    [[{ pendingShortages }]],
   ] = await Promise.all([
     canPurchase
       ? pool.query(`SELECT COUNT(*) AS pendingPurchase FROM purchase_orders WHERE status IN (1,2,5) AND deleted_at IS NULL${poSc.sql}`, poSc.params)
@@ -137,17 +137,6 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null, authC
     canInventory
       ? countLowStockWithInTransit(pool, scopeWarehouseIds)
       : Promise.resolve(0),
-    canInventory
-      ? pool.query(
-        `SELECT COUNT(*) AS expiringCount
-         FROM inventory_containers c
-         INNER JOIN product_items p ON p.id = c.product_id AND p.batch_managed = 1
-         WHERE c.status = 1 AND c.deleted_at IS NULL
-           AND c.exp_date IS NOT NULL
-           AND c.exp_date BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL ? DAY)${cSc.sql}`,
-        [EXPIRY_WINDOW_DAYS, ...cSc.params],
-      )
-      : zeroRow('expiringCount'),
     canInventory ? queryStaleCount(cSc, STALE_DAYS, useCache) : Promise.resolve(0),
     canPayment ? pool.query(`SELECT COUNT(*) AS unpaidPayable FROM payment_records WHERE type=1 AND status IN (1,2)`) : zeroRow('unpaidPayable'),
     canPayment ? pool.query(`SELECT COUNT(*) AS unpaidReceivable FROM payment_records WHERE type=2 AND status IN (1,2)`) : zeroRow('unpaidReceivable'),
@@ -321,6 +310,12 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null, authC
         [canSale ? 1 : 0, ...sDocSc.params, canPurchase ? 1 : 0, ...poSc.params, canInbound ? 1 : 0, ...inSc.params, canTransfer ? 1 : 0, ...trSc.params],
       )
       : zeroRow('openFulfillmentIssues'),
+    canShortageReview
+      ? pool.query(
+        `SELECT COUNT(*) AS pendingShortages FROM warehouse_task_shortages WHERE status = 1${warehouseSc.sql}`,
+        warehouseSc.params,
+      )
+      : zeroRow('pendingShortages'),
   ])
   const items = []
   const seen = new Set()
@@ -328,7 +323,6 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null, authC
   if (overduePayable > 0) pushNotification(items, seen, { code: 'OVERDUE_PAYABLE', category: 'finance', priority: 10, type: 'danger', icon: '🚨', text: `${overduePayable} 笔应付账款已逾期`, path: '/payments/payable' })
   if (overdueReceivable > 0) pushNotification(items, seen, { code: 'OVERDUE_RECEIVABLE', category: 'finance', priority: 10, type: 'danger', icon: '🚨', text: `${overdueReceivable} 笔应收账款已逾期`, path: '/payments/receivable' })
   if (lowStockCount > 0) pushNotification(items, seen, { code: 'LOW_STOCK', category: 'inventory', priority: 20, type: 'warning', icon: '⚠️', text: `${lowStockCount} 项库存低于补货点`, path: '/reports/replenishment' })
-  if (expiringCount > 0) pushNotification(items, seen, { code: 'EXPIRING_STOCK', category: 'inventory', priority: 18, type: 'warning', icon: '⏳', text: `${expiringCount} 个批次库存 ${EXPIRY_WINDOW_DAYS} 天内到期，请尽快处理`, path: '/inventory?tab=containers' })
   if (staleCount > 0) pushNotification(items, seen, { code: 'STALE_STOCK', category: 'inventory', priority: 17, type: 'warning', icon: '🏚️', text: `${staleCount} 项在库商品从未出库，或距最近一次出库超过 ${STALE_DAYS} 天（按仓计数）`, path: '/reports/inventory-aging' })
   if (pendingPurchase > 0) pushNotification(items, seen, { code: 'PENDING_PURCHASE', category: 'operations', priority: 30, type: 'info', icon: '📦', text: `${pendingPurchase} 笔采购单待处理`, path: '/purchase' })
   if (pendingSale > 0) pushNotification(items, seen, { code: 'PENDING_SALE', category: 'operations', priority: 30, type: 'info', icon: '🚚', text: `${pendingSale} 笔销售单待处理`, path: '/sale' })
@@ -347,6 +341,7 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null, authC
   if (arrivalReadySales > 0) pushNotification(items, seen, { code: 'ARRIVAL_READY_SALES', category: 'operations', priority: 14, type: 'warning', icon: '📦', text: `${arrivalReadySales} 笔销售单所等采购已上架，可发起出库`, path: '/sale?focus=pending' })
   if (openFulfillmentIssues > 0) pushNotification(items, seen, { code: 'OPEN_FULFILLMENT_ISSUES', category: 'operations', priority: 16, type: 'warning', icon: '⚡', text: `${openFulfillmentIssues} 条采销履约卡点待处理`, path: '/reports/role-workbench?tab=fulfillment' })
   if (staleWaveSorting > 0) pushNotification(items, seen, { code: 'WAVE_STALE_SORTING', category: 'operations', priority: 19, type: 'warning', icon: '📚', text: `${staleWaveSorting} 个波次分拣超时`, path: staleWaveSortingTarget?.waveId ? `/picking-waves?waveId=${staleWaveSortingTarget.waveId}&focus=wave-progress` : '/picking-waves' })
+  if (pendingShortages > 0) pushNotification(items, seen, { code: 'PENDING_PICK_SHORTAGES', category: 'inventory', priority: 16, type: 'warning', icon: '📋', text: `${pendingShortages} 条拣货异常待审查（可转盘点草稿）`, path: '/stockcheck/shortages' })
 
   items.sort((a, b) => (a.priority ?? 100) - (b.priority ?? 100))
 
@@ -363,7 +358,6 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null, authC
       overduePayable,
       overdueReceivable,
       pendingInbound,
-      expiringCount,
       staleCount,
       failedPrintJobs,
       inboundPrintFailures,
@@ -374,6 +368,7 @@ async function buildNotifications(scopeWarehouseIds = null, userId = null, authC
       logisticsPrintFailures,
       arrivalReadySales: Number(arrivalReadySales || 0),
       openFulfillmentIssues: Number(openFulfillmentIssues || 0),
+      pendingShortages: Number(pendingShortages || 0),
       healthAnomalies: 0, // 保留旧响应字段；巡检功能已取消，不再查询或发提醒。
     },
   }

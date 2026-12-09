@@ -22,7 +22,12 @@ interface PutawaySuggestion {
 
 export interface PutawayFlowContext {
   taskId: number
+  warehouseId?: number | null
   containerId: number | null
+  barcode?: string | null
+  productName?: string | null
+  qty?: number | null
+  unit?: string | null
   suggestedLocations?: Array<{ locationId: number; locationCode: string }> | null
   deviationArmedCode?: string | null
   [key: string]: unknown
@@ -86,7 +91,15 @@ export function makePutawayFlow(
             ok:         true,
             message:    `✓ ${d.productName ?? '商品'}，${hint}`,
             nextStep:   'scan-location',
-            context:    { containerId: d.containerId, suggestedLocations: suggested, deviationArmedCode: null },
+            context:    {
+              containerId: d.containerId,
+              barcode: d.barcode,
+              productName: d.productName ?? null,
+              qty: d.remainingQty ?? null,
+              unit: d.unit ?? null,
+              suggestedLocations: suggested,
+              deviationArmedCode: null,
+            },
           }
         },
       },
@@ -103,11 +116,17 @@ export function makePutawayFlow(
           // `R000123` 这样的条码，也可能是库位编码（如 `SH-A01`、`SMK-396842`），
           // 前端再用 R/LOC 前缀卡格式会把历史库位全部挡死（2026-09-17 验收 ISSUE-018）。
           // 归属仓/库状态/范围仍由服务端校验。
-          const loc = await getLocationByCodeApi(trimmed).catch((error: unknown) => {
+          const loc = await getLocationByCodeApi(
+            trimmed,
+            ctx.warehouseId ? { params: { warehouseId: ctx.warehouseId } } : undefined,
+          ).catch((error: unknown) => {
             if (error instanceof ApiClientError && error.status === 404) return null
             throw error
           })
           if (!loc?.id) return { ok: false, message: '未找到库位，请扫描本仓库位条码（如 R000123）或输入库位编码' }
+          if (ctx.warehouseId != null && loc.warehouseId != null && Number(loc.warehouseId) !== Number(ctx.warehouseId)) {
+            return { ok: false, message: `库位 ${loc.code} 不属于当前收货单仓库，请扫描本仓库位` }
+          }
 
           // 偏离推荐库位：同一库位需连扫两次确认（第一次提示，第二次放行并留痕）
           const suggestions = ctx.suggestedLocations ?? null
@@ -141,7 +160,15 @@ export function makePutawayFlow(
             ok:         true,
             message:    `✓ 已上架到库位 ${loc.code}`,
             nextStep:   'scan-container',
-            context:    { containerId: null, suggestedLocations: null, deviationArmedCode: null },
+            context:    {
+              containerId: null,
+              barcode: null,
+              productName: null,
+              qty: null,
+              unit: null,
+              suggestedLocations: null,
+              deviationArmedCode: null,
+            },
           }
         },
       },

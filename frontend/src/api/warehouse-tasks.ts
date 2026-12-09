@@ -6,6 +6,7 @@ import { type WtStatus } from '@/constants/warehouseTaskStatus'
 
 export type TaskStatus = WtStatus
 export type TaskPriority = 1 | 2 | 3
+export type WarehouseTaskType = 'sale_out' | 'purchase_return' | 'sale_return_out'
 
 export interface WarehouseTaskItem {
   id: number
@@ -22,10 +23,28 @@ export interface WarehouseTaskItem {
   checkedQty?: number
 }
 
+export interface WarehouseTaskCheckBarcode {
+  containerId: number
+  barcode: string
+  itemId: number
+  productId: number
+  productCode: string
+  productName: string
+  unit: string
+  articleNumber?: string | null
+  spec?: string | null
+  color?: string | null
+  isPickLabel: boolean
+  qty: number
+  confirmed: boolean
+  checkerName?: string | null
+  checkedAt?: string | null
+}
+
 export interface WarehouseTask {
   id: number
   taskNo: string
-  taskType?: 'sale_out' | 'purchase_return' | 'sale_return_out'
+  taskType?: WarehouseTaskType
   saleOrderId: number
   saleOrderNo: string
   customerId: number
@@ -47,6 +66,10 @@ export interface WarehouseTask {
   shortageReportedAt?: string | null
   shortagePending?: boolean
   sortingBinCode?: string | null
+  itemCount?: number
+  totalRequired?: number
+  totalPicked?: number
+  totalChecked?: number
   createdAt: string
   updatedAt: string
   packageSummary?: {
@@ -67,6 +90,23 @@ export interface WarehouseTask {
     recentPrinter: string | null
   }
   items?: WarehouseTaskItem[]
+  checkBarcodes?: WarehouseTaskCheckBarcode[]
+  awaitingPickPrintJobIds?: number[]
+  shipPhotos?: WarehouseTaskShipPhoto[]
+}
+
+export interface WarehouseTaskShipPhoto {
+  id: number
+  taskId: number
+  saleOrderId: number | null
+  warehouseId: number
+  mimeType: string
+  byteSize: number
+  sha256: string
+  remark: string | null
+  uploadedBy: number | null
+  uploadedByName: string | null
+  createdAt: string
 }
 
 export interface MyTask {
@@ -84,6 +124,7 @@ export interface MyTask {
   itemCount: number
   totalRequired: number
   totalPicked: number
+  remark?: string | null
   createdAt: string
 }
 
@@ -97,16 +138,59 @@ export interface PdaTaskSkuSummary {
   unit: string
   totalRequired: number
   totalPicked: number
+  hasUrgent?: boolean
   orderCount: number
   taskIds: number[]
-  taskOptions: Pick<MyTask, 'id' | 'taskNo' | 'saleOrderNo' | 'customerName' | 'warehouseName' | 'status' | 'statusName'>[]
+  taskOptions: (Pick<MyTask, 'id' | 'taskNo' | 'saleOrderNo' | 'customerName' | 'warehouseName' | 'status' | 'statusName'> & { priority?: TaskPriority })[]
 }
 
 export const getMyTasksApi = () =>
   client.get<MyTask[]>('/warehouse-tasks/my')
 
+export interface PdaSkuPickLine {
+  taskId: number
+  taskNo: string
+  taskType: WarehouseTaskType
+  saleOrderNo: string | null
+  customerName: string | null
+  warehouseId: number
+  warehouseName: string | null
+  status: TaskStatus
+  statusName: string
+  priority: TaskPriority
+  shortagePending: boolean
+  itemId: number
+  requiredQty: number
+  pickedQty: number
+  remaining: number
+  allowDecimalQty: boolean
+  taskTotalRequired: number
+  taskTotalPicked: number
+  suggestions: PickSuggestionContainer[]
+  blockedByTasks: Array<{ taskId: number; taskNo: string; containerCount: number; quantity: number }>
+  pickPlanSummary?: PickPlanSummary
+  locationSummaries?: PickLocationSummary[]
+}
+
+export interface PdaSkuPickDetail {
+  productId: number
+  productCode: string
+  productName: string
+  articleNumber: string | null
+  spec: string | null
+  color: string | null
+  unit: string
+  totalRequired: number
+  totalPicked: number
+  totalRemaining: number
+  lines: PdaSkuPickLine[]
+}
+
 export const getMyTaskSkuSummaryApi = () =>
   client.get<PdaTaskSkuSummary[]>('/warehouse-tasks/my-sku-summary')
+
+export const getMySkuPickDetailApi = (productId: number, config?: AxiosRequestConfig) =>
+  client.get<PdaSkuPickDetail>(`/warehouse-tasks/my-sku/${productId}`, config)
 
 /** 待出库的退货任务（采购退货 / 销售退货返货）：跳过打包、没有包裹与物流箱码，
  *  PDA 出库页扫不到它们，只能从这个列表点着出库。 */
@@ -121,6 +205,8 @@ export interface ReturnOutPendingTask {
   priority: number
   itemCount: number
   totalRequired: number
+  lockedBarcodes?: string[]
+  shipPhotoCount?: number
   createdAt: string
 }
 
@@ -151,11 +237,16 @@ export interface WarehouseTaskShortage {
   taskId: number
   taskNo: string
   saleOrderId: number | null
+  saleOrderNo: string | null
   taskItemId: number
   warehouseId: number
+  warehouseName: string | null
   productId: number
   productCode: string | null
   productName: string | null
+  articleNumber: string | null
+  spec: string | null
+  color: string | null
   unit: string | null
   requiredQty: number
   pickedQty: number
@@ -171,8 +262,53 @@ export interface WarehouseTaskShortage {
   resolvedByName: string | null
   resolvedAt: string | null
   resolutionRemark: string | null
+  stockcheckId: number | null
+  stockcheckNo: string | null
+  stockcheckStatus: number | null
+  stockcheckStatusName: string | null
   createdAt: string
 }
+
+export interface ShortageStockContainer {
+  id: number
+  barcode: string
+  containerType: number
+  remainingQty: number
+  locationCode: string | null
+  lockedByTaskId: number | null
+  lockedTaskNo: string | null
+}
+
+export interface WarehouseTaskShortageDetail extends WarehouseTaskShortage {
+  stockSnapshot: {
+    bookQty: number
+    unlockedQty: number
+    containerCount: number
+    containers: ShortageStockContainer[]
+  }
+}
+
+export interface ShortageListResult {
+  list: WarehouseTaskShortage[]
+  pagination: { page: number; pageSize: number; total: number }
+  counts: { pending: number; converted: number; dismissed: number; total: number }
+}
+
+export const getShortagesListApi = (params: {
+  page?: number
+  pageSize?: number
+  status?: number | ''
+  reasonType?: string
+  warehouseId?: number | null
+  keyword?: string
+} = {}) =>
+  client.get<ShortageListResult>('/warehouse-tasks/shortages', {
+    params,
+    listMode: 'paged',
+  })
+
+export const getShortageDetailApi = (shortageId: number) =>
+  client.get<WarehouseTaskShortageDetail>(`/warehouse-tasks/shortages/${shortageId}`)
 
 export const getPendingTaskShortagesApi = (saleOrderId?: number | null) =>
   client.get<WarehouseTaskShortage[]>('/warehouse-tasks/shortages/pending', {
@@ -185,7 +321,7 @@ export const getTaskShortagesApi = (taskId: number) =>
 
 export const reportTaskShortageApi = (
   taskId: number,
-  payload: { itemId: number; shortageQty: number; reasonType: 'missing' | 'damaged' | 'not_found'; remark?: string },
+  payload: { itemId: number; shortageQty?: number; reasonType: 'missing' | 'damaged' | 'not_found'; remark?: string },
   requestKey: string,
 ) =>
   client.post<WarehouseTaskShortage>(`/warehouse-tasks/${taskId}/shortage-report`, payload, {
@@ -193,19 +329,31 @@ export const reportTaskShortageApi = (
     headers: withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' }),
   })
 
-export const resolveTaskShortageApi = (
-  shortageId: number,
-  payload: { action: 'resume' | 'short_ship'; remark?: string },
+export const convertShortagesToStockcheckDraftApi = (
+  payload: { shortageIds: number[]; remark?: string },
   requestKey: string,
 ) =>
-  client.post<WarehouseTaskShortage & { taskShortageCleared: boolean }>(
-    `/warehouse-tasks/shortages/${shortageId}/resolve`,
-    payload,
-    {
-      skipGlobalError: true,
-      headers: withRequestKeyHeaders(requestKey),
-    },
-  )
+  client.post<{
+    stockcheckId: number
+    checkNo: string
+    warehouseId: number
+    warehouseName: string
+    shortageCount: number
+    productCount: number
+  }>('/warehouse-tasks/shortages/to-stockcheck-draft', payload, {
+    skipGlobalError: true,
+    headers: withRequestKeyHeaders(requestKey),
+  })
+
+export const dismissShortageApi = (
+  shortageId: number,
+  payload: { remark?: string },
+  requestKey: string,
+) =>
+  client.post<WarehouseTaskShortage>(`/warehouse-tasks/shortages/${shortageId}/dismiss`, payload, {
+    skipGlobalError: true,
+    headers: withRequestKeyHeaders(requestKey),
+  })
 
 export const getTasksApi = (params: TaskListParams) =>
   client.get<PaginatedData<WarehouseTask>>('/warehouse-tasks', { params })
@@ -248,9 +396,9 @@ export const readyToShipApi = (id: number, requestKey?: string, config?: AxiosRe
     },
   })
 
-/** 分拣明细项：商品码路径给 `{ itemId, sortedQty }`；取货码路径给 `{ containerId, binCode }` */
+/** 分拣明细项：商品码路径给 `{ itemId, sortedQty, binCode }`；取货码路径给 `{ containerId, binCode }` */
 export type SortDoneItem =
-  | { itemId: number; sortedQty: number }
+  | { itemId: number; sortedQty: number; binCode?: string }
   | { containerId: number; binCode: string }
 
 export const sortDoneApi = (id: number, items?: SortDoneItem[], requestKey?: string, config?: AxiosRequestConfig) =>
@@ -295,7 +443,61 @@ export const shipTaskApi = (
       },
     })
 
+// ── 出库前拍照留证 ───────────────────────────────────────────────────────────
+
+export const getTaskShipPhotosApi = (taskId: number, config?: AxiosRequestConfig) =>
+  client.get<WarehouseTaskShipPhoto[]>(`/warehouse-tasks/${taskId}/ship-photos`, {
+    skipGlobalError: true,
+    ...config,
+  })
+
+export const uploadTaskShipPhotoApi = (taskId: number, file: File, remark?: string) => {
+  const form = new FormData()
+  form.append('file', file)
+  if (remark && remark.trim()) form.append('remark', remark.trim())
+  return client.post<WarehouseTaskShipPhoto>(`/warehouse-tasks/${taskId}/ship-photos`, form, {
+    headers: { 'Content-Type': 'multipart/form-data', 'X-Client': 'pda' },
+    timeout: 60_000,
+    skipGlobalError: true,
+  })
+}
+
+export const deleteTaskShipPhotoApi = (taskId: number, photoId: number) =>
+  client.delete<{ deleted: boolean; id: number }>(`/warehouse-tasks/${taskId}/ship-photos/${photoId}`, {
+    headers: { 'X-Client': 'pda' },
+    skipGlobalError: true,
+  })
+
+export const fetchTaskShipPhotoBlobApi = (taskId: number, photoId: number, signal?: AbortSignal) =>
+  client.get<Blob>(`/warehouse-tasks/${taskId}/ship-photos/${photoId}/image`, {
+    responseType: 'blob',
+    skipGlobalError: true,
+    signal,
+  })
+
 // ── 推荐拣货容器 ─────────────────────────────────────────────────────────────
+
+export interface PickPlanSummary {
+  unmatchedQty: number
+  oversizedCaseCount: number
+  minOversizedCaseQty: number | null
+}
+
+export interface PickLocationWholeCaseGroup {
+  qtyPerCase: number
+  caseCount: number
+  fitForPick: boolean
+}
+
+export interface PickLocationSummary {
+  locationCode: string | null
+  recommended: boolean
+  plasticBoxCount: number
+  plasticBoxQty: number
+  wholeCaseCount: number
+  wholeCaseQty: number
+  wholeCaseGroups: PickLocationWholeCaseGroup[]
+}
 
 export interface PickSuggestionContainer {
   containerId: number
@@ -303,15 +505,17 @@ export interface PickSuggestionContainer {
   containerKind?: 'inventory' | 'plastic_box'
   locationCode: string | null
   remainingQty: number
-  batchNo?: string | null
-  expDate?: string | null
   locked: boolean
+  recommended?: boolean
+  suggestedPickQty?: number
 }
 
 export interface PickSuggestionItem extends WarehouseTaskItem {
   remaining: number
   suggestions: PickSuggestionContainer[]
   blockedByTasks?: Array<{ taskId: number; taskNo: string; containerCount: number; quantity: number }>
+  pickPlanSummary?: PickPlanSummary
+  locationSummaries?: PickLocationSummary[]
 }
 
 export interface PickSuggestionsData {
@@ -347,12 +551,16 @@ export const submitCheckScanApi = (taskId: number, barcode: string, requestKey?:
 export interface PendingCancelReturnTask {
   id: number
   taskNo: string
+  saleOrderNo?: string | null
   customerName: string | null
   warehouseId: number
   warehouseName: string
   status: number
+  remark?: string | null
   cancelRequestedAt: string
+  itemCount?: number
   containersRemaining: number
+  containersReturned?: number
   packagesRemaining: number
 }
 
@@ -462,14 +670,19 @@ export const submitCancelReturnBoxScanApi = (
 export interface PendingAdjustmentTask {
   id: number
   taskNo: string
+  saleOrderNo?: string | null
   customerName: string | null
   warehouseId: number
   warehouseName: string
   status: number
+  remark?: string | null
   adjustmentRequestedAt: string
   adjustmentId: number
   adjustmentNo: string
+  itemCount?: number
+  containerReturnsTotal?: number
   containerReturnsRemaining: number
+  packageVoidsTotal?: number
   packageVoidsRemaining: number
 }
 
@@ -524,6 +737,7 @@ export interface AdjustmentDetail {
   customerName: string | null
   items: AdjustmentItem[]
   handoff?: WarehouseHandoff
+  awaitingPrintJobIds?: number[]
 }
 
 export const getAdjustmentDetailApi = (adjustmentId: number) =>

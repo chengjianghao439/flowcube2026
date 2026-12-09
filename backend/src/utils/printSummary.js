@@ -2,6 +2,7 @@ function createPackagePrintSummary(totalPackages = 0) {
   return {
     totalPackages: Number(totalPackages || 0),
     noJobCount: 0,
+    awaitingPrintCount: 0,
     pendingCount: 0,
     processingCount: 0,
     successCount: 0,
@@ -25,6 +26,7 @@ function addLatestPrintJobToSummary(summary, row, { timeoutMinutes } = {}) {
 
   if (status === 2) summary.successCount += 1
   else if (status === 3) summary.failedCount += 1
+  else if (status === 4) summary.awaitingPrintCount += 1
   else if (timedOut) summary.timeoutCount += 1
   else if (status === 0) summary.pendingCount += 1
   else if (status === 1) summary.processingCount += 1

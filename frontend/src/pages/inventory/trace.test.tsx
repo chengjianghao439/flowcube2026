@@ -23,7 +23,7 @@ test('流水读取失败保留容器并重试原条码，不把失败显示为�
   const root = createRoot(host)
   try {
     await act(async () => root.render(<TracePage />))
-    const input = getByRole(host, 'textbox', { name: '库存或塑料盒条码' }) as HTMLInputElement
+    const input = getByRole(host, 'textbox', { name: '库存或散件盒条码' }) as HTMLInputElement
     await act(async () => { fireEvent.input(input, { target: { value: 'I-ORIGINAL' } }) })
     await act(async () => getByRole(host, 'button', { name: '查询' }).click())
     expect(host.textContent).toContain('合成商品')

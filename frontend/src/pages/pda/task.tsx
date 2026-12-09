@@ -5,7 +5,7 @@ import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
  * PDA 扫码执行页 — 商品视角拣货
  * 路由：/pda/task/:id  (独立全屏，不走 AppLayout)
  */
-import { MapPin, CircleCheck } from 'lucide-react'
+import { CircleCheck } from 'lucide-react'
 import { useState, useRef, useCallback } from 'react'
 import { parseBarcode } from '@/utils/barcode'
 import { useNavigate, useParams } from 'react-router-dom'
@@ -16,18 +16,18 @@ import {
   type TaskStatus, type WarehouseTask,
 } from '@/api/warehouse-tasks'
 import { createRequestKey } from '@/lib/requestKey'
-import PdaDialog from '@/components/pda/PdaDialog'
+import PdaLocationSuggestions from '@/components/pda/PdaLocationSuggestions'
+import PdaShortageDialog from '@/components/pda/PdaShortageDialog'
 import { getContainerByBarcodeApi } from '@/api/inventory'
-import type { PickSuggestionItem, PickSuggestionContainer } from '@/api/warehouse-tasks'
+import type { PickSuggestionItem } from '@/api/warehouse-tasks'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
 import PdaHeader from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
 import PdaScanner, { type PdaScanOutcome, type PdaScanResolution } from '@/components/pda/PdaScanner'
 import PdaFlash from '@/components/pda/PdaFlash'
+import PdaManualPrintButton from '@/components/pda/PdaManualPrintButton'
 import { PdaEmptyCard, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { useOfflineScan } from '@/hooks/useOfflineScan'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
@@ -41,8 +41,8 @@ import { stateConfirmedMessage, taskReachedStatus } from '@/lib/pdaCriticalState
 import { formatPdaActionError, formatPdaErrorMessage, PDA_INVENTORY_NOT_FOUND } from '@/utils/displayFormatters'
 
 /**
- * 拣货扫码回执：`picked` 在拆零取货（扫塑料盒 / 普通大箱散拣）分支出现——新取货码 + 数量 + 原容器余量 + 打印状态。
- * 整箱拿走（qty === remaining_qty）仍直接锁原容器，没有该字段，前端保持原提示不变。
+ * 拣货扫码回执：`picked` 在散件盒拆零取货分支出现——新取货码 + 数量 + 原盒余量 + 打印状态。
+ * 普通整箱（仅允许整箱拿走，qty === remaining_qty）直接锁原箱，没有该字段。
  */
 interface PickScanResult {
   id: number
@@ -50,8 +50,19 @@ interface PickScanResult {
     barcode: string
     qty: number
     source_remaining_after?: number
-    print: { queued: boolean; unprintable: boolean; reason: string | null } | null
+    print: { queued: boolean; awaitingPrint?: boolean; unprintable: boolean; jobId?: number | null; reason: string | null } | null
   }
+}
+
+function extractAwaitingPrintJobIds(e: unknown): number[] {
+  const errObj = e as {
+    data?: { awaitingPrintJobIds?: unknown }
+    response?: { data?: { data?: { awaitingPrintJobIds?: unknown }; awaitingPrintJobIds?: unknown } }
+  } | null
+  const raw = errObj?.data?.awaitingPrintJobIds
+    ?? errObj?.response?.data?.data?.awaitingPrintJobIds
+    ?? errObj?.response?.data?.awaitingPrintJobIds
+  return Array.isArray(raw) ? raw.map(Number).filter(n => Number.isSafeInteger(n) && n > 0) : []
 }
 
 function reachedPostPickStatus(task: WarehouseTask) {
@@ -60,46 +71,14 @@ function reachedPostPickStatus(task: WarehouseTask) {
 }
 
 // ─── 子组件：商品拣货卡片 ──────────────────────────────────────────────────────
-function SuggestionRow({ c, onTap, disabled }: {
-  c: PickSuggestionContainer; onTap: () => void; disabled: boolean
-}) {
-  const kindLabel = c.containerKind === 'plastic_box' ? '塑料盒' : '库存'
-  return (
-    <button type="button" onClick={onTap} disabled={disabled||c.locked}
-      className={`mt-2 flex min-h-11 w-full items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-all motion-reduce:transition-none motion-safe:active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring
-        ${c.locked ? 'border-border bg-muted opacity-50' : 'border-primary/25 bg-primary/5 hover:bg-primary/10'}`}
-    >
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-1.5">
-          <MapPin className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
-          <p className="font-mono text-2xl font-black leading-tight text-foreground [overflow-wrap:anywhere]">
-            {c.locationCode || '无库位'}
-          </p>
-        </div>
-        <div className="mt-1 flex flex-wrap items-center gap-1.5">
-          <p className="font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">{c.barcode}</p>
-          <span className={`rounded-md px-1.5 py-0.5 text-xs font-medium ${c.containerKind === 'plastic_box' ? 'bg-warning/10 text-warning-ink' : 'bg-muted text-muted-foreground'}`}>{kindLabel}</span>
-          {c.expDate && <span className="rounded-md bg-warning/10 px-1.5 py-0.5 text-xs font-medium text-warning-ink">效期 {String(c.expDate).slice(0, 10)}</span>}
-        </div>
-      </div>
-      <div className="shrink-0 text-right tabular-nums">
-        <p className="text-xs text-muted-foreground">箱内余量</p>
-        <p className="text-xl font-black leading-tight text-primary">{formatQty(c.remainingQty)}</p>
-        {c.locked && <p className="text-xs font-medium text-warning-ink">锁定</p>}
-      </div>
-    </button>
-  )
-}
-
-function ProductCard({ item, onScan, onReportShortage, scanning }: {
+function ProductCard({ item, onReportShortage, onNavigate, scanning }: {
   item: PickSuggestionItem
-  onScan: (barcode: string, container: PickSuggestionContainer) => void
   onReportShortage: (item: PickSuggestionItem) => void
+  onNavigate: (to: string) => void
   scanning: boolean
 }) {
   const done = item.remaining <= 0
   const pct  = item.requiredQty > 0 ? Math.min(100, Math.round(item.pickedQty / item.requiredQty * 100)) : 0
-  const [open, setOpen] = useState(!done)
 
   return (
     <PdaCard done={done}>
@@ -136,7 +115,7 @@ function ProductCard({ item, onScan, onReportShortage, scanning }: {
         </div>
         {!done && (
           <div className="flex items-center justify-between gap-2">
-            <button type="button" aria-expanded={open} onClick={()=>setOpen(o=>!o)} className="min-h-11 rounded-md px-2 text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">{open?'▲ 收起推荐':'▼ 查看推荐库位'}</button>
+            <span className="text-xs font-medium text-muted-foreground">取货信息</span>
             <button
               type="button"
               disabled={scanning}
@@ -147,17 +126,31 @@ function ProductCard({ item, onScan, onReportShortage, scanning }: {
             </button>
           </div>
         )}
-        {open && !done && (
-          item.suggestions.length===0
-            ? (item.blockedByTasks?.length
-              ? <div role="status" className="rounded-md border border-warning/40 bg-warning/5 px-3 py-2 text-xs text-foreground">
-                  <p className="font-medium">当前无可拣库存条码：同仓库存正由 {item.blockedByTasks.map(task => task.taskNo).join('、')} 占用。</p>
-                  <p className="mt-1">请等待对应任务完成或逆向归还后刷新推荐，勿重复扫码同箱。</p>
-                </div>
-              : <p className="text-xs text-muted-foreground">暂无推荐库存单元，请核对库位和库存状态后刷新</p>)
-            : item.suggestions.map(c => (
-                <SuggestionRow key={c.containerId} c={c} disabled={scanning} onTap={()=>onScan(c.barcode,c)} />
-              ))
+        {!done && item.suggestions.length === 0 && Boolean(item.blockedByTasks?.length) && (
+          <div role="status" className="rounded-md border border-warning/40 bg-warning/5 px-3 py-2 text-xs text-foreground">
+            <p className="font-medium">当前无可拣库存条码：同仓库存正由 {item.blockedByTasks!.map(task => task.taskNo).join('、')} 占用。</p>
+            <p className="mt-1">请等待对应任务完成或逆向归还后刷新推荐，勿重复扫码同箱。</p>
+          </div>
+        )}
+        {!done && item.pickPlanSummary && item.pickPlanSummary.unmatchedQty > 0 && item.pickPlanSummary.oversizedCaseCount > 0 && (
+          <div role="status" className="rounded-xl border border-warning/40 bg-warning/5 px-3 py-2.5 text-xs text-foreground space-y-2">
+            <p className="font-medium">
+              还差 {formatQty(item.pickPlanSummary.unmatchedQty)} {item.unit} 暂无可直拣小箱或散件盒（同仓有 {item.pickPlanSummary.oversizedCaseCount} 个更大整箱{item.pickPlanSummary.minOversizedCaseQty != null ? `，最小余量 ${formatQty(item.pickPlanSummary.minOversizedCaseQty)}` : ''}）。
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" variant="outline" onClick={() => onNavigate('/pda/split?target=cases')}>去拆箱</Button>
+              <Button size="sm" variant="outline" onClick={() => onNavigate('/pda/fill')}>去补散件盒</Button>
+            </div>
+          </div>
+        )}
+        {!done && (
+          <PdaLocationSuggestions
+            locationSummaries={item.locationSummaries}
+            suggestions={item.suggestions}
+            remaining={item.remaining}
+            unit={item.unit}
+            hideEmptyHint={Boolean(item.blockedByTasks?.length)}
+          />
         )}
       </div>
     </PdaCard>
@@ -179,7 +172,6 @@ export default function PdaTaskPage() {
   const [finished, setFinished] = useState<{ id: number; status?: TaskStatus } | null>(null)
   const [handoffTask, setHandoffTask] = useState<WarehouseTask | null>(null)
   const [shortageItem, setShortageItem] = useState<PickSuggestionItem | null>(null)
-  const [shortageQtyInput, setShortageQtyInput] = useState('')
   const [shortageReason, setShortageReason] = useState<'missing' | 'damaged' | 'not_found'>('missing')
   const [shortageRemark, setShortageRemark] = useState('')
   const [shortageSubmitting, setShortageSubmitting] = useState(false)
@@ -190,7 +182,18 @@ export default function PdaTaskPage() {
     productName?: string
     sourceRemainingAfter?: number
     printTip?: string
+    printJobId?: number | null
   } | null>(null)
+  const [pendingPrintJobs, setPendingPrintJobs] = useState<Array<{ jobId: number; barcode?: string; qty?: number }>>([])
+  const mergePendingPrintJobIds = useCallback((ids: number[], meta?: { barcode?: string; qty?: number }) => {
+    const valid = ids.map(Number).filter(n => Number.isSafeInteger(n) && n > 0)
+    if (!valid.length) return
+    setPendingPrintJobs(prev => {
+      const seen = new Set(prev.map(p => p.jobId))
+      const additions = valid.filter(id => !seen.has(id)).map(jobId => ({ jobId, barcode: meta?.barcode, qty: meta?.qty }))
+      return additions.length ? [...prev, ...additions] : prev
+    })
+  }, [])
   const shortageKeyRef = useRef(createRequestKey('shortage'))
   const [scanResolution, setScanResolution] = useState<PdaScanResolution | null>(null)
   const [pendingScan, setPendingScan] = useState<{ requestKey: string; action: 'pick' | 'ready' } | null>(null)
@@ -201,7 +204,7 @@ export default function PdaTaskPage() {
    * 不能拿任务状态去推断某张取货标签是否已排队；缺设备与渲染失败按 **reason** 分开说。
    */
   function notifyPickResult(
-    picked: { barcode: string; qty: number; source_remaining_after?: number; print: { queued: boolean; unprintable: boolean; reason: string | null } | null },
+    picked: { barcode: string; qty: number; source_remaining_after?: number; print: { queued: boolean; awaitingPrint?: boolean; unprintable: boolean; jobId?: number | null; reason: string | null } | null },
     name?: string,
     qty?: number,
   ) {
@@ -214,7 +217,10 @@ export default function PdaTaskPage() {
     let tip = ''
     let printLabel = ''
     if (picked.print) {
-      if (picked.print.queued) {
+      if (picked.print.awaitingPrint) {
+        tip = '，请点击下方「打印取货标」出纸'
+        printLabel = '待手动打印'
+      } else if (picked.print.queued) {
         tip = '，取货标签已排队'
         printLabel = '取货标签已排队'
       } else if (picked.print.unprintable) {
@@ -227,6 +233,9 @@ export default function PdaTaskPage() {
         printLabel = `${why}，标签未打印`
       }
     }
+    if (picked.print?.jobId && picked.print.awaitingPrint) {
+      mergePendingPrintJobIds([picked.print.jobId], { barcode: picked.barcode, qty: amount })
+    }
     setLastPickedReceipt({
       barcode: picked.barcode,
       qty: amount,
@@ -235,6 +244,7 @@ export default function PdaTaskPage() {
         ? Number(picked.source_remaining_after)
         : undefined,
       printTip: printLabel || undefined,
+      printJobId: picked.print?.jobId ?? null,
     })
     ok(`已取 ${who}×${amount}，取货码 ${picked.barcode}${remainTip}${tip}`)
   }
@@ -361,9 +371,9 @@ export default function PdaTaskPage() {
     // 成功提示要回显「商品 + 数量」，工人才能自查是否扫对（2026-09-19 文案审计）
     let pickedName = b
     let pickedQty = 0
-    // 塑料盒拆零取货的额外回执：新取货码 + 数量 + 原盒余量 + 打印状态；
+    // 散件盒拆零取货的额外回执：新取货码 + 数量 + 原盒余量 + 打印状态；
     // 整箱拿走路径没有该字段（picked 为 undefined），保持原提示不变。
-    let pickedBox: { barcode: string; qty: number; source_remaining_after?: number; print: { queued: boolean; unprintable: boolean; reason: string | null } | null } | null = null
+    let pickedBox: { barcode: string; qty: number; source_remaining_after?: number; print: { queued: boolean; awaitingPrint?: boolean; unprintable: boolean; jobId?: number | null; reason: string | null } | null } | null = null
     try {
       // 从推荐数据里找 item
       const items = sugData?.items ?? []
@@ -374,15 +384,26 @@ export default function PdaTaskPage() {
         const c = await getContainerByBarcodeApi(b, { skipGlobalError: true })
         const item = task.items.find(i => i.productId === c.productId)
         if (!item) { err(formatPdaErrorMessage('该商品不属于当前任务')); return 'rejected' }
-        if (item.pickedQty >= item.requiredQty) { err('该商品已全部拣完'); return 'rejected' }
-        const addQty = roundQuantity(Math.min(c.remainingQty || 1, item.requiredQty - item.pickedQty))
+        const itemRemain = roundQuantity(item.requiredQty - item.pickedQty)
+        if (itemRemain <= 0) { err('该商品已全部拣完'); return 'rejected' }
+        const isPlasticBox = c.containerKind === 'plastic_box' || /^B/i.test(b)
+        if (task.taskType !== 'sale_return_out' && !isPlasticBox && c.remainingQty > itemRemain) {
+          const msg = `普通大箱不可直接散拣（箱内余量 ${formatQty(c.remainingQty)}，本次需拣 ${formatQty(itemRemain)}），请先拆成小箱或补货入散件盒后再扫码拣货`
+          setWholeCaseSplitHint({ barcode: b, message: msg })
+          pickAction.clearError()
+          err(msg)
+          logError({ taskId, barcode: b, reason: msg })
+          return 'rejected'
+        }
+        const addQty = roundQuantity(Math.min(c.remainingQty || 1, itemRemain))
         if (item.allowDecimalQty === false && !Number.isSafeInteger(addQty)) { err('原出货任务要求整数数量，请核对库存条码'); return 'rejected' }
         pickedName = item.productName || b
         pickedQty = addQty
+        const mode = isPlasticBox && addQty < (c.remainingQty || 0) ? '散件' : '整件'
         const scanResult = await pickAction.run((requestKey, config) =>
           config
-            ? submitScan<PickScanResult>({ taskId, itemId: item.id, containerId: c.containerId, barcode: b, productId: c.productId, qty: addQty, scanMode: addQty > 1 ? '整件' : '散件', locationCode: c.locationCode ?? undefined }, requestKey, config)
-            : submitScan<PickScanResult>({ taskId, itemId: item.id, containerId: c.containerId, barcode: b, productId: c.productId, qty: addQty, scanMode: addQty > 1 ? '整件' : '散件', locationCode: c.locationCode ?? undefined }, requestKey),
+            ? submitScan<PickScanResult>({ taskId, itemId: item.id, containerId: c.containerId, barcode: b, productId: c.productId, qty: addQty, scanMode: mode, locationCode: c.locationCode ?? undefined }, requestKey, config)
+            : submitScan<PickScanResult>({ taskId, itemId: item.id, containerId: c.containerId, barcode: b, productId: c.productId, qty: addQty, scanMode: mode, locationCode: c.locationCode ?? undefined }, requestKey),
         )
         if (scanResult.kind === 'pending') {
           setPendingScan({ requestKey: scanResult.requestKey, action: 'pick' })
@@ -396,15 +417,25 @@ export default function PdaTaskPage() {
         await qc.invalidateQueries({ queryKey: ['pda-task', taskId] })
       } else {
         if (match.remaining <= 0) { err('该商品已全部拣完'); return 'rejected' }
+        const isPlasticBox = container.containerKind === 'plastic_box' || /^B/i.test(b)
+        if (task.taskType !== 'sale_return_out' && !isPlasticBox && container.remainingQty > match.remaining) {
+          const msg = `普通大箱不可直接散拣（箱内余量 ${formatQty(container.remainingQty)}，本次需拣 ${formatQty(match.remaining)}），请先拆成小箱或补货入散件盒后再扫码拣货`
+          setWholeCaseSplitHint({ barcode: b, message: msg })
+          pickAction.clearError()
+          err(msg)
+          logError({ taskId, barcode: b, reason: msg })
+          return 'rejected'
+        }
         const addQty = roundQuantity(Math.min(container.remainingQty || 1, match.remaining))
         const sourceItem = task.items.find(item => item.id === match.id)
         if (sourceItem?.allowDecimalQty === false && !Number.isSafeInteger(addQty)) { err('原出货任务要求整数数量，请核对库存条码'); return 'rejected' }
         pickedName = match.productName || b
         pickedQty = addQty
+        const mode = isPlasticBox && addQty < (container.remainingQty || 0) ? '散件' : '整件'
         const scanResult = await pickAction.run((requestKey, config) =>
           config
-            ? submitScan<PickScanResult>({ taskId, itemId: match.id, containerId: container.containerId, barcode: b, productId: match.productId, qty: addQty, scanMode: addQty > 1 ? '整件' : '散件', locationCode: container.locationCode ?? undefined }, requestKey, config)
-            : submitScan<PickScanResult>({ taskId, itemId: match.id, containerId: container.containerId, barcode: b, productId: match.productId, qty: addQty, scanMode: addQty > 1 ? '整件' : '散件', locationCode: container.locationCode ?? undefined }, requestKey),
+            ? submitScan<PickScanResult>({ taskId, itemId: match.id, containerId: container.containerId, barcode: b, productId: match.productId, qty: addQty, scanMode: mode, locationCode: container.locationCode ?? undefined }, requestKey, config)
+            : submitScan<PickScanResult>({ taskId, itemId: match.id, containerId: container.containerId, barcode: b, productId: match.productId, qty: addQty, scanMode: mode, locationCode: container.locationCode ?? undefined }, requestKey),
         )
         if (scanResult.kind === 'pending') {
           setPendingScan({ requestKey: scanResult.requestKey, action: 'pick' })
@@ -443,6 +474,14 @@ export default function PdaTaskPage() {
       const rawMsg = formatPdaActionError(e, '扫码失败，请检查条码或任务状态')
       const errObj = e as { code?: string; response?: { data?: { code?: string } } } | null
       const errCode = errObj?.response?.data?.code || errObj?.code || ''
+      if (errCode === 'PICK_LABELS_AWAITING_PRINT') {
+        const ids = extractAwaitingPrintJobIds(e)
+        if (ids.length) mergePendingPrintJobIds(ids)
+        readyAction.clearError()
+        void refetchTask()
+        warn('尚有散件取货标签未打印，请先点击上方「打印全部取货标」出纸，再点击下方「完成拣货」')
+        return 'accepted'
+      }
       if (errCode === 'WHOLE_CASE_PARTIAL_PICK_FORBIDDEN' || rawMsg.includes('普通大箱不可直接散拣')) {
         setWholeCaseSplitHint({ barcode: b, message: rawMsg })
         // 专属引导卡已完整呈现原因与操作按钮，清除通用失败条避免同一提示重复堆叠
@@ -473,12 +512,29 @@ export default function PdaTaskPage() {
         warn('网络中断，完成拣货的结果待确认。请先核对原任务状态。')
       }
     } catch (e: unknown) {
+      const errObj = e as { code?: string; response?: { data?: { code?: string } } } | null
+      const errCode = errObj?.response?.data?.code || errObj?.code || ''
+      if (errCode === 'PICK_LABELS_AWAITING_PRINT') {
+        const ids = extractAwaitingPrintJobIds(e)
+        if (ids.length) mergePendingPrintJobIds(ids)
+        readyAction.clearError()
+        void refetchTask()
+        warn('尚有散件取货标签未打印，请先点击上方「打印全部取货标」出纸，再点「完成拣货」')
+        return
+      }
       err(formatPdaActionError(e, '完成拣货失败，请重试'))
     } finally {
       scanInFlight.current = false
       setScanning(false)
     }
-  }, [err, pickAction.submitBlocked, readyAction, taskId, warn])
+  }, [err, mergePendingPrintJobIds, pickAction.submitBlocked, readyAction, refetchTask, taskId, warn])
+
+  const allAwaitingPickJobIds = [
+    ...new Set([
+      ...(task?.awaitingPickPrintJobIds ?? []),
+      ...pendingPrintJobs.map(p => p.jobId),
+    ].map(Number).filter(n => Number.isSafeInteger(n) && n > 0)),
+  ]
 
   const currentHandoff = handoffTask?.id === taskId ? handoffTask : null
   const nextStatus = currentHandoff?.status ?? (finished?.id === taskId ? finished.status : undefined)
@@ -529,7 +585,7 @@ export default function PdaTaskPage() {
       {lastPickedReceipt && (
         <div className="w-full rounded-2xl border border-primary/30 bg-primary/5 p-3.5 text-left space-y-1">
           <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-            <span>本次塑料盒取货码</span>
+            <span>本次散件盒取货码</span>
             {lastPickedReceipt.printTip && <span className="text-primary">{lastPickedReceipt.printTip}</span>}
           </div>
           <div className="flex items-baseline justify-between gap-2">
@@ -542,12 +598,34 @@ export default function PdaTaskPage() {
           {lastPickedReceipt.productName && (
             <p className="text-xs text-muted-foreground break-words">{lastPickedReceipt.productName}</p>
           )}
+          {allAwaitingPickJobIds.length > 0 ? (
+            <PdaManualPrintButton
+              compact
+              jobIds={allAwaitingPickJobIds}
+              label="打印全部取货标"
+              className="pt-1"
+              onPrinted={() => {
+                setPendingPrintJobs([])
+                void refetchTask()
+              }}
+            />
+          ) : null}
         </div>
       )}
       <PdaNextStep
         enabled={canHandoff && nextStatus === WT_STATUS.SORTING}
         required={[PERMISSIONS.SORTING_BIN_VIEW, PERMISSIONS.WAREHOUSE_TASK_SORT]}
-        to={`/pda/sort?taskId=${taskId}`} label="去分拣" hint="先扫本单取货码或整件商品码，再扫分拣格码确认。"
+        to={`/pda/sort?taskId=${taskId}`} label="去分拣复核" hint="先扫本单整箱码或取货码放入分拣格，放齐后再在复核确认中逐件扫码核对。"
+      />
+      <PdaNextStep
+        enabled={canHandoff && nextStatus === WT_STATUS.CHECKING}
+        required={[PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_CHECK]}
+        to={`/pda/sort?mode=check&taskId=${taskId}`} label="去复核" hint="请在分拣复核页逐件扫描库存条码核对数量。"
+      />
+      <PdaNextStep
+        enabled={canHandoff && nextStatus === WT_STATUS.PACKING}
+        required={[PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_PACK]}
+        to={`/pda/pack/${taskId}`} label="去打包" hint="本单已分拣复核完成，可直接装箱打包。"
       />
       <PdaNextStep
         enabled={canHandoff && nextStatus === WT_STATUS.SHIPPING && (currentHandoff.taskType === 'purchase_return' || currentHandoff.taskType === 'sale_return_out')}
@@ -564,6 +642,7 @@ export default function PdaTaskPage() {
         subtitle={task?.customerName}
         backLabel="← 拣货列表"
         onBack={() => navigate('/pda/picking')}
+        right={task?.priority === 1 ? <SoftStatusLabel label="加急" tone="danger" /> : undefined}
         progress={{ current: totalPick, total: totalReq, label: '拣货进度' }}
       />
 
@@ -574,20 +653,34 @@ export default function PdaTaskPage() {
       <div className="flex-1 overflow-y-auto">
         <div className="max-w-md mx-auto px-4 py-4 space-y-3">
           {recoveryNotice}
+          {allAwaitingPickJobIds.length > 0 ? (
+            <div className="rounded-2xl border border-primary/30 bg-primary/5 p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-foreground">
+                  待打印取货标（共 {allAwaitingPickJobIds.length} 张）
+                  {lastPickedReceipt ? ` · 最新 ${lastPickedReceipt.barcode}（×${formatQty(lastPickedReceipt.qty)}）` : ''}
+                </span>
+              </div>
+              <PdaManualPrintButton
+                compact
+                jobIds={allAwaitingPickJobIds}
+                label="打印全部取货标"
+                onPrinted={() => {
+                  setPendingPrintJobs([])
+                  void refetchTask()
+                }}
+              />
+            </div>
+          ) : null}
           {wholeCaseSplitHint && (
             <div role="alert" className="rounded-xl border border-destructive/30 bg-destructive/10 px-3.5 py-3 text-xs leading-5 text-destructive-ink space-y-2">
               <div className="font-semibold">普通大箱不可直接散拣（条码 {wholeCaseSplitHint.barcode}）</div>
               <div>{wholeCaseSplitHint.message}</div>
               <div className="flex flex-wrap gap-2 pt-0.5">
-                <Button size="sm" variant="outline" onClick={() => navigate('/pda/split')}>去拆箱</Button>
-                <Button size="sm" variant="outline" onClick={() => navigate('/pda/fill')}>去补塑料盒</Button>
+                <Button size="sm" variant="outline" onClick={() => navigate('/pda/split?target=cases')}>去拆箱</Button>
+                <Button size="sm" variant="outline" onClick={() => navigate('/pda/fill')}>去补散件盒</Button>
                 <Button size="sm" variant="ghost" onClick={() => setWholeCaseSplitHint(null)}>知道了</Button>
               </div>
-            </div>
-          )}
-          {task?.shortagePending && (
-            <div role="status" className="rounded-xl border border-warning/40 bg-warning/10 px-3.5 py-2.5 text-xs leading-5 text-warning-ink">
-              当前任务已上报现场缺货/破损异常并挂起，请等待销售或主管处置（按实拣短发或补货恢复）后再推进。
             </div>
           )}
           {isLoading && <PdaLoading className="h-32" />}
@@ -597,11 +690,10 @@ export default function PdaTaskPage() {
               key={item.id}
               item={item}
               scanning={scanning || pickAction.submitBlocked || readyAction.submitBlocked}
-              onScan={(b) => handleScan(b)}
+              onNavigate={(to) => navigate(to)}
               onReportShortage={(target) => {
                 shortageKeyRef.current = createRequestKey('shortage')
                 setShortageItem(target)
-                setShortageQtyInput(String(target.remaining))
                 setShortageReason('missing')
                 setShortageRemark('')
               }}
@@ -622,10 +714,10 @@ export default function PdaTaskPage() {
           <Button
             size="pda"
             className="w-full"
-            disabled={isLoading || taskError || suggestionError || scanning || Boolean(task?.shortagePending) || pickAction.submitBlocked || readyAction.submitBlocked}
+            disabled={isLoading || taskError || suggestionError || scanning || pickAction.submitBlocked || readyAction.submitBlocked}
             onClick={() => { void handleManualReady() }}
           >
-            {task?.shortagePending ? '已报缺挂起，等待处置' : (scanning ? '提交中…' : '完成拣货')}
+            {scanning ? '提交中…' : '完成拣货'}
           </Button>
         )}
         <PdaScanner
@@ -641,113 +733,47 @@ export default function PdaTaskPage() {
 
 
       {shortageItem && (
-        <PdaDialog
-          title="上报拣货短缺/破损"
-          description={`商品：${shortageItem.productName}（当前未拣余量 ${formatQty(shortageItem.remaining)} ${shortageItem.unit}）。上报后任务将挂起并通知销售处置。`}
-          onDismiss={() => { if (!shortageSubmitting) setShortageItem(null) }}
-          footer={
-            <div className="flex gap-2">
-              <Button variant="outline" size="pda" className="flex-1" disabled={shortageSubmitting} onClick={() => setShortageItem(null)}>取消</Button>
-              <Button
-                size="pda"
-                className="flex-1"
-                disabled={shortageSubmitting}
-                onClick={async () => {
-                  const qtyNum = Number(shortageQtyInput)
-                  if (!Number.isFinite(qtyNum) || qtyNum <= 0 || qtyNum > shortageItem.remaining + 1e-6) {
-                    err(`请输入大于 0 且不超过 ${formatQty(shortageItem.remaining)} 的缺口数量`)
-                    return
-                  }
-                  setShortageSubmitting(true)
-                  try {
-                    await reportTaskShortageApi(
-                      taskId,
-                      {
-                        itemId: shortageItem.id,
-                        shortageQty: qtyNum,
-                        reasonType: shortageReason,
-                        ...(shortageRemark.trim() ? { remark: shortageRemark.trim() } : {}),
-                      },
-                      shortageKeyRef.current,
-                    )
-                    shortageKeyRef.current = createRequestKey('shortage')
-                    setShortageItem(null)
-                    ok('已上报现场缺货/破损，任务已挂起并通知销售处置')
-                    await qc.invalidateQueries({ queryKey: ['pda-task', taskId] })
-                  } catch (e: unknown) {
-                    err(formatPdaActionError(e, '上报失败，请重试'))
-                  } finally {
-                    setShortageSubmitting(false)
-                  }
-                }}
-              >
-                {shortageSubmitting ? '上报中…' : '确认上报'}
-              </Button>
-            </div>
-          }
-        >
-          <div className="space-y-3 text-sm">
-            <div className="space-y-1.5">
-              <span className="block text-xs font-medium text-muted-foreground">异常类型</span>
-              <div className="grid grid-cols-3 gap-2" role="group" aria-label="异常类型">
-                {([
-                  ['missing', '实物短缺'],
-                  ['damaged', '商品破损'],
-                  ['not_found', '库位无货'],
-                ] as const).map(([value, label]) => {
-                  const active = shortageReason === value
-                  return (
-                    <button
-                      key={value}
-                      type="button"
-                      aria-pressed={active}
-                      disabled={shortageSubmitting}
-                      onClick={() => setShortageReason(value)}
-                      className={`min-h-11 rounded-xl border px-2 text-xs font-medium transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 ${
-                        active
-                          ? 'border-primary bg-primary/10 text-primary'
-                          : 'border-border bg-card text-foreground active:bg-muted'
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  )
-                })}
-              </div>
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="pda-shortage-qty" className="text-xs text-muted-foreground">
-                缺口数量（{shortageItem.unit}）
-              </Label>
-              <Input
-                id="pda-shortage-qty"
-                type="number"
-                step="any"
-                min="0.01"
-                max={shortageItem.remaining}
-                className="h-11 rounded-xl px-3 text-sm tabular-nums"
-                value={shortageQtyInput}
-                onChange={(e) => setShortageQtyInput(e.target.value)}
-                disabled={shortageSubmitting}
-              />
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="pda-shortage-remark" className="text-xs text-muted-foreground">
-                现场备注（选填）
-              </Label>
-              <Input
-                id="pda-shortage-remark"
-                type="text"
-                maxLength={200}
-                className="h-11 rounded-xl px-3 text-sm"
-                placeholder="如：货架仅剩 2 件，其余外箱破损"
-                value={shortageRemark}
-                onChange={(e) => setShortageRemark(e.target.value)}
-                disabled={shortageSubmitting}
-              />
-            </div>
-          </div>
-        </PdaDialog>
+        <PdaShortageDialog
+          idPrefix="pda-shortage"
+          orderNo={task?.saleOrderNo || task?.taskNo}
+          productName={shortageItem.productName}
+          unit={shortageItem.unit}
+          remaining={shortageItem.remaining}
+          reason={shortageReason}
+          onReasonChange={setShortageReason}
+          remark={shortageRemark}
+          onRemarkChange={setShortageRemark}
+          submitting={shortageSubmitting}
+          onDismiss={() => setShortageItem(null)}
+          onSubmit={async () => {
+            const qtyNum = Number(shortageItem.remaining)
+            if (!Number.isFinite(qtyNum) || qtyNum <= 0) {
+              err('当前商品已拣齐，无需上报短缺')
+              return
+            }
+            setShortageSubmitting(true)
+            try {
+              await reportTaskShortageApi(
+                taskId,
+                {
+                  itemId: shortageItem.id,
+                  shortageQty: qtyNum,
+                  reasonType: shortageReason,
+                  ...(shortageRemark.trim() ? { remark: shortageRemark.trim() } : {}),
+                },
+                shortageKeyRef.current,
+              )
+              shortageKeyRef.current = createRequestKey('shortage')
+              setShortageItem(null)
+              ok('已登记现场异常，等待负责人审查（不影响当前订单）')
+              await qc.invalidateQueries({ queryKey: ['pda-task', taskId] })
+            } catch (e: unknown) {
+              err(formatPdaActionError(e, '上报失败，请重试'))
+            } finally {
+              setShortageSubmitting(false)
+            }
+          }}
+        />
       )}
     </div>
   )

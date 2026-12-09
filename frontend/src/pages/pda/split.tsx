@@ -1,8 +1,8 @@
 /**
- * PDA 塑料盒作业 /pda/split
+ * PDA 散件盒作业 /pda/split
  *
- * 批 A 语义纠正：**扫塑料盒 B → 人工逐箱 qty → 生成整件库存码 I**（还原整件），
- * 余量留在盒内。旧方向「从整件 I 拆出散件塑料盒 B」保留为另一分支（扫到 I 时走原
+ * 批 A 语义纠正：**扫散件盒 B → 人工逐箱 qty → 生成整件库存码 I**（还原整件），
+ * 余量留在盒内。旧方向「从整件 I 拆出散件散件盒 B」保留为另一分支（扫到 I 时走原
  * splitContainerApi），后端能力不变——本页不再只有一个反方向入口。
  *
  * 还原整件沿原盒资源回执；I→B 普通拆分按来源ID绑定稳定键，并冻结原账号、
@@ -10,7 +10,7 @@
  */
 import { useId, useCallback, useEffect, useMemo, useState } from 'react'
 import { Scissors } from 'lucide-react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useMutation } from '@tanstack/react-query'
 import { parseBarcode } from '@/utils/barcode'
 import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
@@ -20,9 +20,20 @@ import { PdaEmptyCard } from '@/components/pda/PdaEmptyState'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
 import PdaSegmentedControl from '@/components/pda/PdaSegmentedControl'
 import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
+import PdaNewBarcodeConfirmCard, {
+  PdaNewBarcodeConfirmBottomBar,
+} from '@/components/pda/PdaNewBarcodeConfirmCard'
+import { useNewBarcodeConfirm, type NewBarcodeConfirmItem } from '@/hooks/useNewBarcodeConfirm'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { getContainerByBarcodeApi, repackPlasticBoxApi, type PlasticBoxRepackResult } from '@/api/inventory'
+import {
+  getContainerByBarcodeApi,
+  repackPlasticBoxApi,
+  splitContainerToCasesApi,
+  type PlasticBoxRepackResult,
+  type SplitContainerCasesBody,
+  type SplitContainerCasesResult,
+} from '@/api/inventory'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
 import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
@@ -36,14 +47,16 @@ import { usePdaSplitRecovery } from '@/hooks/usePdaSplitRecovery'
 import { formatPdaActionError, formatPdaInventoryError } from '@/utils/displayFormatters'
 import { quantityInputError, roundQuantity } from '@/lib/qtyStep'
 
-type Mode = 'repack' | 'split'
-const LEGACY_PAGE_TITLE = '塑料盒作业'
+type Mode = 'repack' | 'split' | 'cases'
+const LEGACY_PAGE_TITLE = '拆箱与散件盒作业'
 
 export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkStateChange }: {
   fixedMode?: Mode; active?: boolean; onBack?: () => void; onWorkStateChange?: (state: { hasInput: boolean; pending: boolean }) => void
 } = {}) {
   const fieldId = useId()
   const navigate = useNavigate()
+  const [searchParams] = useSearchParams()
+  const preferCases = fixedMode === 'cases' || (!fixedMode && searchParams.get('target') === 'cases')
   const { flash, ok, err } = usePdaFeedback()
   const { can } = usePdaRole()
   const canExecute = can(PERMISSIONS.INVENTORY_CONTAINER_SPLIT)
@@ -51,7 +64,7 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
   const [formContext, setFormContext] = useState<string | null>(null)
   const contextCurrent = formContext === null || formContext === plasticReadContext()
   const [step, setStep] = useState<'scan' | 'form'>('scan')
-  const [mode, setMode] = useState<Mode>(fixedMode ?? 'repack')
+  const [mode, setMode] = useState<Mode>(fixedMode ?? (preferCases ? 'cases' : 'repack'))
   const [boxId, setBoxId] = useState<number | null>(null)
   const [barcode, setBarcode] = useState<string | null>(null)
   const [productCode, setProductCode] = useState<string | null>(null)
@@ -64,13 +77,90 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
   // 逐箱清单：人工按每箱不同数量填（空格/逗号分隔），与「等量快捷」二选一
   const [repackMode, setRepackMode] = useState<'quick' | 'list'>('quick')
   const [itemsStr, setItemsStr] = useState('')
-  const [printLabel, setPrintLabel] = useState(false)
+  const [printLabel, setPrintLabel] = useState(true)
   const [dimension, setDimension] = useState<{ productId: number; warehouseId: number } | null>(null)
+  const [lastConfirmBatch, setLastConfirmBatch] = useState<{
+    title: string
+    subtitle: string
+    oldBarcodes: string[]
+    items: NewBarcodeConfirmItem[]
+    jobIds: number[]
+  } | null>(null)
   const splitAction = usePdaSplitRecovery({ active, onConfirmed: (res, recovered) => {
-    ok(`${recovered ? '已核对：' : ''}拆分成功：新塑料盒条码 ${res.newBarcode}；原码余量 ${res.sourceRemainingAfter}`)
-    if (Number(res.noPrinterCount) + Number(res.renderFailedCount) > 0) err('标签未打印，请在打印记录中核对并补打')
+    const jobIds = res.printJobIds ?? []
+    const items: NewBarcodeConfirmItem[] = (res.pendingConfirmContainers && res.pendingConfirmContainers.length > 0)
+      ? res.pendingConfirmContainers.map((c) => ({
+          containerId: c.containerId,
+          barcode: c.barcode,
+          qty: c.qty,
+          label: c.isRemainder ? '原箱余量新码' : '新散件盒',
+          isRemainder: c.isRemainder,
+        }))
+      : [
+          { containerId: res.newContainerId, barcode: res.newBarcode, qty: Number(qtyStr) || 0, label: '新散件盒' },
+          ...(res.remainderContainerId && res.remainderBarcode
+            ? [{ containerId: res.remainderContainerId, barcode: res.remainderBarcode, qty: Number(res.remainderQty || 0), label: '原箱余量新码', isRemainder: true }]
+            : []),
+        ]
+    const oldBarcodes = res.sourceRemainingAfter === 0 && res.sourceBarcode && !/^B/i.test(res.sourceBarcode)
+      ? [res.sourceBarcode]
+      : []
+    setLastConfirmBatch({
+      title: '拆出散件盒完成 · 请打印并扫码确认',
+      subtitle: res.remainderBarcode
+        ? `新散件盒 ${res.newBarcode}，原箱余量已生成新码 ${res.remainderBarcode}`
+        : `新散件盒 ${res.newBarcode}；原码余量 ${res.sourceRemainingAfter}`,
+      oldBarcodes,
+      items,
+      jobIds,
+    })
+    ok(`${recovered ? '已核对：' : ''}拆分成功：新散件盒条码 ${res.newBarcode}${res.remainderBarcode ? `；余量新码 ${res.remainderBarcode}` : `；原码余量 ${res.sourceRemainingAfter}`}`)
+    if (Number(res.noPrinterCount) + Number(res.renderFailedCount) > 0) err('有标签未打印，请在打印记录中核对并补打')
     finishReset()
   } })
+
+  // 一大箱拆成多个小/中箱（I → 多 I，不依赖散件盒）
+  const splitCasesAction = useCriticalPdaAction<SplitContainerCasesResult>({
+    active,
+    action: `inventory.container.split-cases.${boxId ?? 'none'}`,
+    requestAction: 'inventory.container.split-cases',
+    label: '拆成多个小箱',
+    retryExecutor: (record, key, config) => {
+      const body = record.metadata?.requestBody as {
+        containerId?: number
+        payload?: SplitContainerCasesBody
+      } | undefined
+      if (!body?.containerId || !body.payload) {
+        throw Error('原拆箱参数不完整，请只查询原结果')
+      }
+      return splitContainerToCasesApi(body.containerId, body.payload, key, 'pda', config)
+    },
+    onConfirmed: (res, ctx) => {
+      const codes = res.created.map((c) => `${c.barcode}(${c.qty})`).join('、')
+      setLastConfirmBatch({
+        title: '整件拆成多小箱完成 · 请打印并扫码确认',
+        subtitle: `共生成 ${res.created.length} 个新条码${res.remainderContainer ? `（含原箱余量新码 ${res.remainderContainer.barcode}）` : ''}`,
+        oldBarcodes: [res.sourceBarcode],
+        items: res.created.map((c) => ({
+          containerId: c.containerId,
+          barcode: c.barcode,
+          qty: c.qty,
+          label: c.isRemainder ? '原箱余量新码' : '新小箱',
+          isRemainder: c.isRemainder,
+        })),
+        jobIds: res.printJobIds ?? [],
+      })
+      ok(`${ctx.recovered ? '已核对：' : ''}拆箱成功：已生成 ${res.created.length} 个新条码：${codes}，请打印并逐一扫码确认`)
+      const failed = Number(res.noPrinterCount || 0) + Number(res.renderFailedCount || 0)
+      if (failed > 0) {
+        const parts = []
+        if (Number(res.noPrinterCount || 0) > 0) parts.push(`${res.noPrinterCount} 个无可用打印机`)
+        if (Number(res.renderFailedCount || 0) > 0) parts.push(`${res.renderFailedCount} 个标签渲染失败`)
+        err(`${failed} 个标签未打印（${parts.join('，')}），可在打印记录页补打`)
+      }
+      finishReset()
+    },
+  })
 
   // 还原整件走 useCriticalPdaAction：请求键随 pending 记录持久化，resource action 精确绑定盒，
   // 未确认期间不允许取消/改目标，也不按当前显示数量猜本次成功。
@@ -90,7 +180,19 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
     },
     onConfirmed: (res, ctx) => {
       const codes = res.created.map((c) => `${c.barcode}(${c.qty})`).join('、')
-      ok(`${ctx.recovered ? '已核对：' : ''}已生成 ${res.created.length} 个整件码：${codes}；盒内余 ${res.boxRemainingAfter}`)
+      setLastConfirmBatch({
+        title: '盒还原整件完成 · 请打印并扫码确认',
+        subtitle: `已生成 ${res.created.length} 个新整件码；散件盒余 ${res.boxRemainingAfter}`,
+        oldBarcodes: [],
+        items: res.created.map((c) => ({
+          containerId: c.containerId,
+          barcode: c.barcode,
+          qty: c.qty,
+          label: '新整件',
+        })),
+        jobIds: res.printJobIds ?? [],
+      })
+      ok(`${ctx.recovered ? '已核对：' : ''}已生成 ${res.created.length} 个整件码：${codes}；盒内余 ${res.boxRemainingAfter}，请打印并逐一扫码确认`)
       const failed = Number(res.noPrinterCount || 0) + Number(res.renderFailedCount || 0)
       if (failed > 0) {
         const parts = []
@@ -110,15 +212,16 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
       if (d.containerStatus === 'waiting_putaway') throw new Error('待上架库存条码不能操作')
       if (d.lockedByTaskId) throw new Error(`该条码已被拣货任务 ${d.lockedByTaskNo ?? `#${d.lockedByTaskId}`} 锁定，不能操作`)
       const isBox = d.containerKind === 'plastic_box'
-      if (fixedMode && (fixedMode === 'repack') !== isBox) throw new Error(fixedMode === 'repack' ? '本动作须扫塑料盒B码，不能扫整件库存码' : '本动作须扫整件库存I码，不能扫塑料盒')
+      if (fixedMode && (fixedMode === 'repack') !== isBox) throw new Error(fixedMode === 'repack' ? '本动作须扫散件盒B码，不能扫整件库存码' : '本动作须扫整件库存I码，不能扫散件盒')
       return d
     },
     onSuccess: (d, { owner }) => {
       if (!d || !owner.current()) return
       setFormContext(owner.contextKey)
       const isBox = d.containerKind === 'plastic_box'
+      const nextMode: Mode = isBox ? 'repack' : (preferCases ? 'cases' : 'split')
       setDimension({ productId: d.productId, warehouseId: d.warehouseId })
-      setMode(isBox ? 'repack' : 'split')
+      setMode(nextMode)
       setBoxId(d.containerId)
       setBarcode(d.barcode)
       setProductCode(d.productCode)
@@ -127,10 +230,10 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
       setRemaining(d.remainingQty)
       setQtyStr('1')
       setPerBoxQty('1')
-      setBoxCount('1')
+      setBoxCount(nextMode === 'cases' ? '2' : '1')
       setItemsStr('')
       setStep('form')
-      ok(`已识别 ${d.barcode}：${isBox ? '还原整件' : '拆出散件盒'}`)
+      ok(`已识别 ${d.barcode}：${isBox ? '还原整件' : nextMode === 'cases' ? '拆成多个小箱' : '拆出散件盒'}`)
     },
     onError: (e: unknown, { owner }) => { if (owner.current()) err(formatPdaInventoryError(e, '查询失败')) },
   })
@@ -143,11 +246,15 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
     () => records.filter((r) => !r.unverifiedOwner && r.action.startsWith('plastic_box.repack.')),
     [records],
   )
+  const myCasesPendings = useMemo(
+    () => records.filter((r) => !r.unverifiedOwner && r.action.startsWith('inventory.container.split-cases.')),
+    [records],
+  )
   const [restored, setRestored] = useState(false)
   // 是否为「从待确认快照恢复」的界面（用于把余量标注成历史快照，避免被当成当前库存）
   const [restoredSnapshot, setRestoredSnapshot] = useState(false)
   useEffect(() => {
-    if (restored || boxId || fixedMode === 'split' || splitAction.records.length) return
+    if (restored || boxId || (fixedMode && fixedMode !== 'repack') || splitAction.records.length) return
     const rec = myPendings.find((r) => {
       const m = r.metadata as { boxId?: number } | undefined
       return m?.boxId != null && Number(m.boxId) > 0 && r.action === `plastic_box.repack.${Number(m.boxId)}`
@@ -175,6 +282,36 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
     setStep('form')
     setRestored(true)
   }, [myPendings, restored, boxId, fixedMode, splitAction.records.length])
+
+  // 整件拆成多小箱（I → 多 I）关页重挂恢复：按前缀匹配原 pending 记录并还原资源 ID 与快照
+  useEffect(() => {
+    if (restored || boxId || (fixedMode && fixedMode !== 'cases') || splitAction.records.length) return
+    const rec = myCasesPendings.find((r) => {
+      const m = r.metadata as { containerId?: number } | undefined
+      return m?.containerId != null && Number(m.containerId) > 0 && r.action === `inventory.container.split-cases.${Number(m.containerId)}`
+    })
+    if (!rec) return
+    const m = rec.metadata as {
+      containerId: number; barcode?: string; mode?: 'quick' | 'list'
+      items?: number[]; perBoxQty?: number; boxCount?: number; remaining?: number
+    }
+    setFormContext(plasticReadContext())
+    setBoxId(Number(m.containerId))
+    setBarcode(m.barcode ?? `#${m.containerId}`)
+    if (Number.isFinite(Number(m.remaining))) setRemaining(Number(m.remaining))
+    setRestoredSnapshot(true)
+    setMode('cases')
+    if (m.mode === 'list' && Array.isArray(m.items)) {
+      setRepackMode('list')
+      setItemsStr(m.items.join(' '))
+    } else {
+      setRepackMode('quick')
+      setPerBoxQty(String(m.perBoxQty ?? 1))
+      setBoxCount(String(m.boxCount ?? 2))
+    }
+    setStep('form')
+    setRestored(true)
+  }, [myCasesPendings, restored, boxId, fixedMode, splitAction.records.length])
 
   const submitRepack = useCallback(async () => {
     if (!active || !contextCurrent || !canExecute || !boxId) return
@@ -219,10 +356,53 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
     }
   }, [active, contextCurrent, canExecute, boxId, barcode, repackMode, itemsStr, perBoxQty, boxCount, remaining, repackAction, err])
 
+  const submitSplitCases = useCallback(async () => {
+    if (!active || !contextCurrent || !canExecute || !boxId) return
+    let body: SplitContainerCasesBody
+    if (repackMode === 'list') {
+      const tokens = itemsStr.split(/[\s,，]+/).filter(Boolean)
+      if (!tokens.length) { err('请填写逐箱数量'); return }
+      for (const token of tokens) {
+        const tokenErr = quantityInputError(token)
+        if (tokenErr) { err(`逐箱数量「${token}」${tokenErr}`); return }
+      }
+      const list = tokens.map(Number)
+      if (list.some((v) => !Number.isFinite(v) || v <= 0)) { err('逐箱数量必须是大于 0 的数字'); return }
+      const sum = roundQuantity(list.reduce((a, b) => a + b, 0))
+      if (sum > remaining) { err(`各箱合计 ${sum} 超过原箱余量 ${remaining}`); return }
+      if (sum === remaining && list.length === 1) { err('单箱全量拆出与原箱一致，请拆成至少 2 箱'); return }
+      body = { items: list, printLabel: true }
+    } else {
+      const perErr = quantityInputError(perBoxQty)
+      if (perErr) { err(`每箱数量${perErr}`); return }
+      const per = Number(perBoxQty)
+      const cnt = Number(boxCount)
+      if (!Number.isFinite(per) || per <= 0) { err('每箱数量无效'); return }
+      if (!Number.isInteger(cnt) || cnt <= 0) { err('箱数无效'); return }
+      const total = roundQuantity(per * cnt)
+      if (total > remaining) { err(`各箱合计 ${total} 超过原箱余量 ${remaining}`); return }
+      if (total === remaining && cnt === 1) { err('单箱全量拆出与原箱一致，请拆成至少 2 箱'); return }
+      body = { perBoxQty: per, boxCount: cnt, printLabel: true }
+    }
+    try {
+      const res = await splitCasesAction.run(
+        (requestKey, config) => config
+          ? splitContainerToCasesApi(boxId, body, requestKey, 'pda', config)
+          : splitContainerToCasesApi(boxId, body, requestKey, 'pda'),
+        { containerId: boxId, barcode, mode: repackMode, remaining, ...body, requestBody: { containerId: boxId, payload: body } },
+      )
+      if (res.kind === 'pending') {
+        err('拆箱结果未确认，请点「确认上次结果」核对原提交，暂勿重复提交')
+      }
+    } catch (e) {
+      err(formatPdaActionError(e, '拆箱未提交成功'))
+    }
+  }, [active, contextCurrent, canExecute, boxId, barcode, repackMode, itemsStr, perBoxQty, boxCount, remaining, splitCasesAction, err])
+
   // 原拆分快照恢复不取当前库存、不自动POST。残缺快照只提供查询入口。
   useEffect(() => {
     const rec = splitAction.records.find(r => r.endpoint === splitEndpoint())
-    if (!rec || boxId || fixedMode === 'repack') return
+    if (!rec || boxId || (fixedMode && fixedMode !== 'split')) return
     setFormContext(plasticReadContext())
     setMode('split'); setBoxId(rec.sourceContainerId); setBarcode(rec.sourceBarcode ?? `#${rec.sourceContainerId}`)
     setProductHint('原提交数据，请先核对结果'); setRemaining(rec.remaining ?? 0)
@@ -266,7 +446,9 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
   /** 用户主动取消/重新扫码：仍带 guard（待确认时不能把记录藏起来） */
   const resetToScan = () => {
     if (splitAction.blocked || repackAction.phase === 'submitting' || repackAction.phase === 'pending'
-        || repackAction.phase === 'confirming' || repackAction.pendingRecord) {
+        || repackAction.phase === 'confirming' || repackAction.pendingRecord
+        || splitCasesAction.phase === 'submitting' || splitCasesAction.phase === 'pending'
+        || splitCasesAction.phase === 'confirming' || splitCasesAction.pendingRecord) {
       err('有原作业结果待确认，请先核对，暂勿重新扫码或切换目标')
       return
     }
@@ -274,10 +456,10 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
   }
 
   const handleScan = useCallback(async (raw: string): Promise<PdaScanOutcome> => {
-    if (!active || !canExecute || splitAction.blocked || repackAction.submitBlocked) return 'ignored'
+    if (!active || !canExecute || splitAction.blocked || repackAction.submitBlocked || splitCasesAction.submitBlocked) return 'ignored'
     const parsed = parseBarcode(raw)
     if (parsed.type !== 'container' && parsed.type !== 'unknown') {
-      err('扫描库存条码或塑料盒条码')
+      err('扫描库存条码或散件盒条码')
       return 'rejected'
     }
     const owner = captureRead()
@@ -285,15 +467,25 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
       const data = await loadMut.mutateAsync({ bc: raw.trim(), owner })
       return data && owner.current() ? 'accepted' : 'ignored'
     } catch { return owner.current() ? 'rejected' : 'ignored' }
-  }, [err, loadMut, active, canExecute, captureRead, splitAction.blocked, repackAction.submitBlocked])
+  }, [err, loadMut, active, canExecute, captureRead, splitAction.blocked, repackAction.submitBlocked, splitCasesAction.submitBlocked])
 
   // 未确认期间锁住输入与模式：不能一边等回执一边改目标/改数量（防止「按当前输入猜成功」）
   const repackLocked = repackAction.phase === 'submitting'
     || repackAction.phase === 'pending'
     || repackAction.phase === 'confirming'
     || Boolean(repackAction.pendingRecord)
+  const casesLocked = splitCasesAction.phase === 'submitting'
+    || splitCasesAction.phase === 'pending'
+    || splitCasesAction.phase === 'confirming'
+    || Boolean(splitCasesAction.pendingRecord)
 
-  const pending = fixedMode === 'repack' ? repackLocked : fixedMode === 'split' ? splitAction.blocked : splitAction.blocked || repackLocked
+  const pending = fixedMode === 'repack'
+    ? repackLocked
+    : fixedMode === 'cases'
+      ? casesLocked
+      : fixedMode === 'split'
+        ? splitAction.blocked
+        : splitAction.blocked || repackLocked || casesLocked
   useEffect(() => { onWorkStateChange?.({ hasInput: step !== 'scan', pending }) }, [step, pending, onWorkStateChange])
   const perNum = Number(perBoxQty)
   const cntNum = Number(boxCount)
@@ -302,28 +494,57 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
   const listCount = listQtys.length
   const listSum = Math.round(listQtys.reduce((a, b) => a + b, 0) * 100) / 100
 
+  const showConfirm = step === 'scan' && Boolean(lastConfirmBatch)
+  const confirmItems = useMemo(
+    () => (showConfirm && lastConfirmBatch ? lastConfirmBatch.items : []),
+    [showConfirm, lastConfirmBatch],
+  )
+  const confirmOldBarcodes = useMemo(
+    () => (showConfirm && lastConfirmBatch ? lastConfirmBatch.oldBarcodes : []),
+    [showConfirm, lastConfirmBatch],
+  )
+  const barcodeConfirm = useNewBarcodeConfirm({
+    items: confirmItems,
+    oldBarcodes: confirmOldBarcodes,
+    active: active && showConfirm,
+  })
+
   return (
-    <div className="flex min-h-screen flex-col bg-background">
+    <div className="flex min-h-screen flex-1 flex-col bg-background">
       <PdaHeader
-        title={fixedMode === 'split' ? '拆出散件盒' : fixedMode === 'repack' ? '盒还原整件' : LEGACY_PAGE_TITLE}
-        subtitle={mode === 'repack' ? '扫盒 → 各箱数量 → 生成整件码' : '扫整件 → 拆出散件盒'}
+        title={fixedMode === 'cases' ? '整件拆成多小箱' : fixedMode === 'split' ? '拆出散件盒' : fixedMode === 'repack' ? '盒还原整件' : LEGACY_PAGE_TITLE}
         onBack={onBack ?? (() => navigate('/pda'))}
       />
       <PdaFlash flash={contextCurrent ? flash : null} />
       {!canExecute && <p className="px-4 py-2 text-sm text-warning-ink">当前无拆分执行权限，仍可核对本人原拆分结果。</p>}
-      {fixedMode !== 'split' && <PdaCriticalActionNotice {...repackAction}
+      {fixedMode !== 'split' && fixedMode !== 'cases' && <PdaCriticalActionNotice {...repackAction}
         onConfirm={() => void repackAction.confirmPending()}
         onRetry={repackAction.canRetry ? () => { void repackAction.retryPending() } : undefined}
         onClear={repackAction.clearPending}
         onDismissError={repackAction.clearError} />}
-      <PdaSplitRecoveryPanel recovery={splitAction} onError={err} />
+      {fixedMode !== 'repack' && fixedMode !== 'split' && <PdaCriticalActionNotice {...splitCasesAction}
+        onConfirm={() => void splitCasesAction.confirmPending()}
+        onRetry={splitCasesAction.canRetry ? () => { void splitCasesAction.retryPending() } : undefined}
+        onClear={splitCasesAction.clearPending}
+        onDismissError={splitCasesAction.clearError} />}
+      {fixedMode !== 'cases' && <PdaSplitRecoveryPanel recovery={splitAction} onError={err} />}
 
       <div className="flex-1 overflow-y-auto px-4 py-4 max-w-md mx-auto w-full space-y-4">
-        {step === 'scan' && (
+        {showConfirm && lastConfirmBatch && (
+          <PdaNewBarcodeConfirmCard
+            title={lastConfirmBatch.title}
+            subtitle={lastConfirmBatch.subtitle}
+            oldBarcodes={confirmOldBarcodes}
+            printJobIds={lastConfirmBatch.jobIds}
+            printLabel="打印全部新条码"
+            confirm={barcodeConfirm}
+          />
+        )}
+        {step === 'scan' && !lastConfirmBatch && (
           <PdaEmptyCard
             icon={<Scissors className="h-12 w-12 text-muted-foreground" />}
-            title={fixedMode === 'repack' ? '扫描塑料盒条码还原整件' : fixedMode === 'split' ? '扫描整件库存条码拆出散件' : '扫描容器条码开始作业'}
-            description={fixedMode === 'repack' ? '扫描塑料盒 B 码，填写各整件数量生成整件库存码' : fixedMode === 'split' ? '扫描整件库存 I 码，填写拆出散件数量生成塑料盒' : '扫描塑料盒条码（还原整件）或库存条码（拆出散件盒）'}
+            title={fixedMode === 'repack' ? '扫描散件盒条码还原整件' : fixedMode === 'cases' ? '扫描大箱库存条码拆成多小箱' : fixedMode === 'split' ? '扫描整件库存条码拆出散件' : '扫描库存条码或散件盒开始作业'}
+            description={fixedMode === 'repack' ? '扫描散件盒 B 码，填写各整件数量生成整件库存码' : fixedMode === 'cases' ? '扫描整件库存 I 码，按等量或逐箱拆分生成多个小/中箱 I 码' : fixedMode === 'split' ? '扫描整件库存 I 码，填写拆出散件数量生成散件盒' : '扫描整件库存条码（拆成多小箱/拆出散件盒）或散件盒条码（还原整件）'}
           />
         )}
 
@@ -343,19 +564,31 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
               </div>
             </div>
             <p className="text-xs text-muted-foreground">
-              作业方向：<span className="font-semibold text-foreground">{mode === 'repack' ? '还原整件（盒 → 整件码）' : '拆出散件盒（整件 → 盒）'}</span>
+              作业方向：<span className="font-semibold text-foreground">{mode === 'repack' ? '还原整件（盒 → 整件码）' : mode === 'cases' ? '拆成多个小箱（大箱 → 多小箱 I 码）' : '拆出散件盒（整件 → 盒）'}</span>
             </p>
+            {!fixedMode && mode !== 'repack' && (
+              <PdaSegmentedControl
+                value={mode}
+                onChange={(v) => setMode(v)}
+                disabled={splitAction.blocked || casesLocked}
+                ariaLabel="整件拆分目标"
+                options={[
+                  { value: 'split', label: '拆出散件盒' },
+                  { value: 'cases', label: '拆成多个小箱' },
+                ]}
+              />
+            )}
             <p className="sr-only">
               {restoredSnapshot ? '盒内余量（原提交时数据）' : '当前余量'}：{remaining}
             </p>
 
-            {mode === 'repack' ? (
+            {mode === 'repack' || mode === 'cases' ? (
               <>
                 <PdaSegmentedControl
                   value={repackMode}
                   onChange={setRepackMode}
-                  disabled={repackLocked}
-                  ariaLabel="还原整件录入方式"
+                  disabled={mode === 'repack' ? repackLocked : casesLocked}
+                  ariaLabel={mode === 'repack' ? '还原整件录入方式' : '拆成小箱录入方式'}
                   options={[
                     { value: 'quick', label: '等量快捷' },
                     { value: 'list', label: '逐箱清单' },
@@ -367,18 +600,18 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
                     <div className="flex gap-2">
                       <div className="flex-1 space-y-1">
                         <label htmlFor={`${fieldId}-per-box`} className="text-xs text-muted-foreground">每箱数量</label>
-                        <Input id={`${fieldId}-per-box`} data-scanner-manual="true" quantity type="number" inputMode="decimal" min={0.01} value={perBoxQty} disabled={repackLocked}
+                        <Input id={`${fieldId}-per-box`} data-scanner-manual="true" quantity type="number" inputMode="decimal" min={0.01} value={perBoxQty} disabled={mode === 'repack' ? repackLocked : casesLocked}
                           onChange={e => setPerBoxQty(e.target.value)} className="min-h-11 font-mono text-lg tabular-nums" />
                       </div>
                       <div className="flex-1 space-y-1">
                         <label htmlFor={`${fieldId}-box-count`} className="text-xs text-muted-foreground">箱数</label>
-                        <Input id={`${fieldId}-box-count`} data-scanner-manual="true" quantity type="number" inputMode="numeric" min={1} max={100} step={1} value={boxCount} disabled={repackLocked}
+                        <Input id={`${fieldId}-box-count`} data-scanner-manual="true" quantity type="number" inputMode="numeric" min={1} max={100} step={1} value={boxCount} disabled={mode === 'repack' ? repackLocked : casesLocked}
                           onChange={e => setBoxCount(e.target.value)} className="min-h-11 font-mono text-lg tabular-nums" />
                       </div>
                     </div>
                     <p className="text-xs text-muted-foreground tabular-nums">
-                      将生成 <span className="font-semibold text-foreground">{estTotal > 0 ? Math.floor(cntNum) : 0}</span> 个整件码，合计
-                      <span className="font-semibold text-foreground"> {estTotal}</span>，盒内留
+                      将生成 <span className="font-semibold text-foreground">{estTotal > 0 ? Math.floor(cntNum) : 0}</span> 个{mode === 'cases' ? '小箱整件码' : '整件码'}，合计
+                      <span className="font-semibold text-foreground"> {estTotal}</span>，{mode === 'cases' ? '原箱留' : '盒内留'}
                       <span className="font-semibold text-foreground"> {Math.max(0, Math.round((remaining - estTotal) * 100) / 100)}</span>
                     </p>
                   </>
@@ -386,15 +619,20 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
                   <>
                     <div className="space-y-1">
                       <label htmlFor={`${fieldId}-box-list`} className="text-xs text-muted-foreground">逐箱数量（空格或逗号分隔，每箱可不同）</label>
-                      <Input id={`${fieldId}-box-list`} data-scanner-manual="true" type="text" inputMode="text" value={itemsStr} disabled={repackLocked}
-                        onChange={e => setItemsStr(e.target.value)} placeholder="如 30 25 25" className="min-h-11 font-mono text-lg tabular-nums" />
+                      <Input id={`${fieldId}-box-list`} data-scanner-manual="true" type="text" inputMode="text" value={itemsStr} disabled={mode === 'repack' ? repackLocked : casesLocked}
+                        onChange={e => setItemsStr(e.target.value)} placeholder="如 25 25 25 25" className="min-h-11 font-mono text-lg tabular-nums" />
                     </div>
                     <p className="text-xs text-muted-foreground tabular-nums">
                       共 <span className="font-semibold text-foreground">{listCount}</span> 箱，合计
-                      <span className="font-semibold text-foreground"> {listSum}</span>，盒内留
+                      <span className="font-semibold text-foreground"> {listSum}</span>，{mode === 'cases' ? '原箱留' : '盒内留'}
                       <span className="font-semibold text-foreground"> {Math.max(0, Math.round((remaining - listSum) * 100) / 100)}</span>
                     </p>
                   </>
+                )}
+                {mode === 'cases' && (
+                  <p className="rounded-lg bg-muted/50 px-3 py-2 text-xs text-muted-foreground">
+                    确认后原旧条码立即失效（无识别），若有余量将同步生成全新整件码；打印贴标后逐一扫码确认即可生效在库。
+                  </p>
                 )}
               </>
             ) : (
@@ -407,17 +645,27 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
                 <label className="flex min-h-11 items-center gap-2 text-sm">
                   <input type="checkbox" checked={printLabel} disabled={splitAction.blocked} onChange={e => setPrintLabel(e.target.checked)}
                     className="h-4 w-4 rounded border-border" />
-                  打印新塑料盒条码
+                  同时准备新散件盒条码标签
                 </label>
+                <p className="rounded-lg bg-muted/50 px-3 py-2 text-xs text-muted-foreground">
+                  提交后原旧整件条码立即失效（无识别），余量会生成全新整件码；打印贴标后逐一扫码确认生效。
+                </p>
               </>
             )}
           </div>
         )}
       </div>
 
-      {step === 'scan' && (
+      {showConfirm && (
+        <PdaNewBarcodeConfirmBottomBar
+          confirm={barcodeConfirm}
+          onDismiss={() => setLastConfirmBatch(null)}
+        />
+      )}
+
+      {step === 'scan' && !lastConfirmBatch && (
         <PdaBottomBar>
-          <PdaScanner onScan={handleScan} placeholder="扫描塑料盒或库存条码" busy={loadMut.isPending} disabled={!active || !canExecute || loadMut.isPending || splitAction.blocked || repackAction.submitBlocked} />
+          <PdaScanner onScan={handleScan} placeholder="扫描散件盒或库存条码" busy={loadMut.isPending} disabled={!active || !canExecute || loadMut.isPending || splitAction.blocked || repackAction.submitBlocked || splitCasesAction.submitBlocked} />
         </PdaBottomBar>
       )}
 
@@ -426,25 +674,27 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
           <div className="flex items-center justify-between gap-2 text-xs tabular-nums text-muted-foreground">
             <span className="min-w-0 font-mono [overflow-wrap:anywhere]">{barcode}</span>
             <span className="shrink-0">
-              {mode === 'repack'
+              {mode === 'repack' || mode === 'cases'
                 ? <>本次合计 <strong className="font-semibold text-foreground">{repackMode === 'quick' ? estTotal : listSum}</strong></>
                 : <>拆出 <strong className="font-semibold text-foreground">{Number.isFinite(Number(qtyStr)) && Number(qtyStr) > 0 ? Number(qtyStr) : 0}</strong> / 余 <strong className="font-semibold text-foreground">{remaining}</strong></>}
             </span>
           </div>
           <div className="flex gap-2">
             <Button size="lg" variant="outline" className="min-h-11 px-3 flex-1"
-              onClick={() => { if (repackAction.phase === 'submitting') { err('提交中，暂勿取消'); return } resetToScan() }}
-              disabled={repackAction.phase === 'submitting'}>
+              onClick={() => { if (repackAction.phase === 'submitting' || splitCasesAction.phase === 'submitting') { err('提交中，暂勿取消'); return } resetToScan() }}
+              disabled={repackAction.phase === 'submitting' || splitCasesAction.phase === 'submitting'}>
               重新扫码
             </Button>
             <Button size="lg"
               className="min-h-11 px-3 flex-1 font-semibold"
-              onClick={() => { if (mode === 'repack') void submitRepack(); else void submitSplit() }}
-              disabled={!active || !canExecute || (mode === 'repack' ? repackAction.phase === 'submitting' || repackAction.submitBlocked : splitAction.blocked)}
+              onClick={() => { if (mode === 'repack') void submitRepack(); else if (mode === 'cases') void submitSplitCases(); else void submitSplit() }}
+              disabled={!active || !canExecute || (mode === 'repack' ? repackAction.phase === 'submitting' || repackAction.submitBlocked : mode === 'cases' ? splitCasesAction.phase === 'submitting' || splitCasesAction.submitBlocked : splitAction.blocked)}
             >
               {mode === 'repack'
                 ? (repackAction.phase === 'submitting' ? '提交中…' : '确认还原')
-                : '确认拆分'}
+                : mode === 'cases'
+                  ? (splitCasesAction.phase === 'submitting' ? '提交中…' : '确认拆箱')
+                  : '确认拆分'}
             </Button>
           </div>
         </PdaBottomBar>

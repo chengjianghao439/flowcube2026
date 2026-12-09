@@ -1,9 +1,10 @@
 const { Router } = require('express')
 const { z } = require('zod')
 const ctrl = require('./warehouse-tasks.controller')
+const shipPhotos = require('./warehouse-tasks.ship-photos')
 const { authMiddleware, requirePermission, requireAnyPermission } = require('../../middleware/auth')
 const { PERMISSIONS } = require('../../constants/permissions')
-const { validateBody, validateQuery } = require('../../utils/route')
+const { validateBody, validateQuery, validatePositiveIntParam } = require('../../utils/route')
 const { pdaSessionRequired, pdaSessionOptional } = require('../../middleware/pdaSession')
 const { pdaOnly } = require('../../middleware/pdaOnly')
 const AppError = require('../../utils/AppError')
@@ -18,6 +19,8 @@ router.get('/', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TA
 router.get('/my', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ctrl.myTasks)
 
 router.get('/my-sku-summary', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ctrl.myTaskSkuSummary)
+
+router.get('/my-sku/:productId', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_PICK), validatePositiveIntParam('productId', '商品编号'), ctrl.mySkuPickDetail)
 
 router.get('/stats', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ctrl.stats)
 
@@ -59,14 +62,25 @@ router.post('/adjustment-requests/:requestId/reject', requirePermission(PERMISSI
   remark: z.string().trim().min(1, '请填写拒绝原因').max(255),
 })), ctrl.rejectAdjustmentRequest)
 
-// GET /api/warehouse-tasks/shortages/pending — 待处理的拣货现场报缺列表（必须在 /:id 之前注册）
-router.get('/shortages/pending', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ctrl.pendingShortages)
+// GET /api/warehouse-tasks/shortages — 拣货异常审查专用页列表（必须在 /:id 之前注册）
+router.get('/shortages', requireAnyPermission([PERMISSIONS.STOCKCHECK_VIEW, PERMISSIONS.WAREHOUSE_TASK_VIEW]), ctrl.listShortages)
 
-// POST /api/warehouse-tasks/shortages/:shortageId/resolve — 销售/主管处置现场报缺（恢复继续拣 / 同意按实拣短发）
-router.post('/shortages/:shortageId/resolve', requirePermission(PERMISSIONS.SALE_ORDER_UPDATE), validateBody(z.object({
-  action: z.enum(['resume', 'short_ship']),
+// GET /api/warehouse-tasks/shortages/pending — 待审查的拣货现场异常（必须在 /:id 之前注册）
+router.get('/shortages/pending', pdaSessionOptional(), requireAnyPermission([PERMISSIONS.STOCKCHECK_VIEW, PERMISSIONS.WAREHOUSE_TASK_VIEW]), ctrl.pendingShortages)
+
+// POST /api/warehouse-tasks/shortages/to-stockcheck-draft — 负责人审查后一键转为盘点任务草稿
+router.post('/shortages/to-stockcheck-draft', requirePermission(PERMISSIONS.STOCKCHECK_CREATE), validateBody(z.object({
+  shortageIds: z.array(z.number().int().positive()).min(1, '请至少选择一条待审查的异常记录').max(200),
   remark: z.string().max(200).optional().nullable(),
-})), ctrl.resolveShortage)
+})), ctrl.convertShortagesToStockcheckDraft)
+
+// GET /api/warehouse-tasks/shortages/:shortageId — 异常详情 + 本仓在库容器快照
+router.get('/shortages/:shortageId', requireAnyPermission([PERMISSIONS.STOCKCHECK_VIEW, PERMISSIONS.WAREHOUSE_TASK_VIEW]), validatePositiveIntParam('shortageId', '异常编号'), ctrl.shortageDetail)
+
+// POST /api/warehouse-tasks/shortages/:shortageId/dismiss — 负责人核实后关闭异常（无需盘点）
+router.post('/shortages/:shortageId/dismiss', requireAnyPermission([PERMISSIONS.STOCKCHECK_CREATE, PERMISSIONS.STOCKCHECK_UPDATE]), validatePositiveIntParam('shortageId', '异常编号'), validateBody(z.object({
+  remark: z.string().max(200).optional().nullable(),
+})), ctrl.dismissShortage)
 
 // GET /api/warehouse-tasks/:id/pick-suggestions
 router.get('/:id/pick-suggestions', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_PICK), ctrl.pickSuggestions)
@@ -80,10 +94,10 @@ router.get('/:id/cancel-return-detail', pdaSessionOptional(), requirePermission(
 // GET /api/warehouse-tasks/:id/shortages — 查询单任务报缺记录
 router.get('/:id/shortages', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ctrl.taskShortages)
 
-// POST /api/warehouse-tasks/:id/shortage-report — PDA 拣货现场上报实物短缺/破损
+// POST /api/warehouse-tasks/:id/shortage-report — PDA 拣货现场登记实物短缺/破损异常（纯记录，不挂起订单）
 router.post('/:id/shortage-report', requirePermission(PERMISSIONS.WAREHOUSE_TASK_PICK), pdaOnly, pdaSessionRequired(), validateBody(z.object({
   itemId: z.number().int().positive('请选择受影响商品明细'),
-  shortageQty: z.number().positive('报缺数量必须大于 0'),
+  shortageQty: z.number().positive('异常数量必须大于 0').optional(),
   reasonType: z.enum(['missing', 'damaged', 'not_found']).default('missing'),
   remark: z.string().max(200).optional().nullable(),
 })), ctrl.reportShortage)
@@ -125,6 +139,12 @@ router.put('/:id/pack-done', requirePermission(PERMISSIONS.WAREHOUSE_TASK_PACK_D
 
 // PUT /api/warehouse-tasks/:id/ship — 执行出库（6→7）
 router.put('/:id/ship', requirePermission(PERMISSIONS.WAREHOUSE_TASK_SHIP), pdaOnly, pdaSessionRequired(), ctrl.ship)
+
+// 出库前拍照留证（所有出库订单出库前必传至少 1 张，出库后永久锁定不可删）
+router.get('/:id/ship-photos', pdaSessionOptional(), requireAnyPermission([PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_SHIP, PERMISSIONS.SALE_ORDER_VIEW, PERMISSIONS.RETURN_ORDER_VIEW]), validatePositiveIntParam('id', '任务编号'), shipPhotos.listShipPhotosHandler)
+router.post('/:id/ship-photos', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_SHIP), validatePositiveIntParam('id', '任务编号'), shipPhotos.handleShipPhotoUpload, shipPhotos.uploadShipPhotoHandler)
+router.get('/:id/ship-photos/:photoId/image', pdaSessionOptional(), requireAnyPermission([PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_SHIP, PERMISSIONS.SALE_ORDER_VIEW, PERMISSIONS.RETURN_ORDER_VIEW]), validatePositiveIntParam('id', '任务编号'), validatePositiveIntParam('photoId', '照片编号'), shipPhotos.getShipPhotoImageHandler)
+router.delete('/:id/ship-photos/:photoId', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_SHIP), validatePositiveIntParam('id', '任务编号'), validatePositiveIntParam('photoId', '照片编号'), shipPhotos.deleteShipPhotoHandler)
 
 // PUT /api/warehouse-tasks/:id/check — 已关闭手动复核（handler 直接返回 410）
 // 同 picked-qty：补 requirePermission 保持约定统一，防破窗。

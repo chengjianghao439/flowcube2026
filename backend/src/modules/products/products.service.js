@@ -259,10 +259,8 @@ function fmtProduct(row) {
     salePriceB: row.sale_price_b != null ? Number(row.sale_price_b) : null,
     salePriceC: row.sale_price_c != null ? Number(row.sale_price_c) : null,
     salePriceD: row.sale_price_d != null ? Number(row.sale_price_d) : null,
-    batchManaged: Number(row.batch_managed) === 1,
     // 迁移 254：默认允许小数；只有显式关掉开关的商品才要求整数数量
     allowDecimalQty: row.allow_decimal_qty == null ? true : Number(row.allow_decimal_qty) === 1,
-    shelfLifeDays: row.shelf_life_days != null ? Number(row.shelf_life_days) : null,
     safetyStock: row.safety_stock != null ? Number(row.safety_stock) : null,
     reorderPoint: row.reorder_point != null ? Number(row.reorder_point) : null,
     remark: row.remark, isActive: !!row.is_active, createdAt: row.created_at,
@@ -391,7 +389,7 @@ async function findById(id) {
   return product
 }
 
-async function create({ name, categoryId, supplierId, unit, spec, color, barcode, costPrice, remark, skuCode, articleNumber, salePriceA, salePriceB, salePriceC, salePriceD, batchManaged, shelfLifeDays, safetyStock, reorderPoint, units, allowDecimalQty }, { scopeWarehouseIds } = {}) {
+async function create({ name, categoryId, supplierId, unit, spec, color, barcode, costPrice, remark, skuCode, articleNumber, salePriceA, salePriceB, salePriceC, salePriceD, safetyStock, reorderPoint, units, allowDecimalQty }, { scopeWarehouseIds } = {}) {
   assertDefaultStockPolicyWriteScope({ safetyStock, reorderPoint }, scopeWarehouseIds)
   const { normalizedBarcode, normalizedCost } = await validateProductPayload({ name, categoryId, barcode, costPrice })
   const normalizedUnits = validateUnits(unit, units)   // 纯校验，任何非法输入在建单前就抛错
@@ -420,9 +418,9 @@ async function create({ name, categoryId, supplierId, unit, spec, color, barcode
       generatedBarcode = normalizedBarcode || await generateMasterCode(conn, 'BC', 'product_items', 'barcode')
       try {
         const [r] = await conn.query(
-          `INSERT INTO product_items (code,sku_code,article_number,name,category_id,supplier_id,unit,spec,color,barcode,cost_price,sale_price,sale_price_a,sale_price_b,sale_price_c,sale_price_d,remark,batch_managed,shelf_life_days,allow_decimal_qty)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-          [code, generatedSku, generatedArticle, String(name).trim(), categoryId||null, supplierId, unit, spec, color, generatedBarcode, normalizedCost, sp, spA, spB, spC, spD, remark||null, batchManaged?1:0, shelfLifeDays||null, allowDecimalQty === true ? 1 : 0],
+          `INSERT INTO product_items (code,sku_code,article_number,name,category_id,supplier_id,unit,spec,color,barcode,cost_price,sale_price,sale_price_a,sale_price_b,sale_price_c,sale_price_d,remark,allow_decimal_qty)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          [code, generatedSku, generatedArticle, String(name).trim(), categoryId||null, supplierId, unit, spec, color, generatedBarcode, normalizedCost, sp, spA, spB, spC, spD, remark||null, allowDecimalQty === true ? 1 : 0],
         )
         insertId = r.insertId
       } catch (e) {
@@ -438,7 +436,7 @@ async function create({ name, categoryId, supplierId, unit, spec, color, barcode
   } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
 }
 
-async function update(id, { name, categoryId, supplierId, unit, spec, color, barcode, costPrice, remark, isActive, articleNumber, salePriceA, salePriceB, salePriceC, salePriceD, batchManaged, shelfLifeDays, safetyStock, reorderPoint, units, allowDecimalQty, revision, changeReason }, operator = null, requestKey = null, { scopeWarehouseIds } = {}) {
+async function update(id, { name, categoryId, supplierId, unit, spec, color, barcode, costPrice, remark, isActive, articleNumber, salePriceA, salePriceB, salePriceC, salePriceD, safetyStock, reorderPoint, units, allowDecimalQty, revision, changeReason }, operator = null, requestKey = null, { scopeWarehouseIds } = {}) {
   assertDefaultStockPolicyWriteScope({ safetyStock, reorderPoint }, scopeWarehouseIds)
   normalizeReason(changeReason)
   const intent = arguments[1]
@@ -502,9 +500,9 @@ async function update(id, { name, categoryId, supplierId, unit, spec, color, bar
       await require('./products.quantity-policy').assertCanDisableDecimals(conn, Number(id), { safetyStock, reorderPoint })
     }
     const [upd] = await conn.query(
-      `UPDATE product_items SET name=?,category_id=?,supplier_id=?,unit=?,spec=?,color=?,barcode=?,cost_price=?,sale_price_a=?,sale_price_b=?,sale_price_c=?,sale_price_d=?,remark=?,is_active=?,article_number=?,batch_managed=?,shelf_life_days=?,allow_decimal_qty=?, revision = revision + 1
+      `UPDATE product_items SET name=?,category_id=?,supplier_id=?,unit=?,spec=?,color=?,barcode=?,cost_price=?,sale_price_a=?,sale_price_b=?,sale_price_c=?,sale_price_d=?,remark=?,is_active=?,article_number=?,allow_decimal_qty=?, revision = revision + 1
        WHERE id=? AND revision=? AND deleted_at IS NULL`,
-      [String(name).trim(), categoryId||null, supplierId, unit, spec, color, normalizedBarcode, normalizedCost, spA, spB, spC, spD, remark||null, isActive?1:0, articleNumber||null, batchManaged?1:0, shelfLifeDays||null, allowDecimalFlag, id, clientRev],
+      [String(name).trim(), categoryId||null, supplierId, unit, spec, color, normalizedBarcode, normalizedCost, spA, spB, spC, spD, remark||null, isActive?1:0, articleNumber||null, allowDecimalFlag, id, clientRev],
     )
     // **affectedRows 是 CAS 的落地检查**：UPDATE 带 `AND revision = ?`，行锁 + 上面的 JS 预检之后
     // 版本不符**理论上不可达**，但 SQL 才是真正防线（前端预检只是给出更友好的 409）。

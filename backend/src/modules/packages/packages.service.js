@@ -23,7 +23,7 @@ async function listByTask(taskId, scopeWarehouseIds = null) {
   if (!task) throw new AppError('任务不存在', 404)
   assertBoundWarehouseInScope(scopeWarehouseIds, task.warehouse_id, '仓库任务')
   const [pkgs] = await pool.query(
-    `SELECT p.id, p.barcode, p.status, p.remark, p.created_at
+    `SELECT p.id, p.barcode, p.status, p.remark, p.created_at, p.ship_verified_at
      FROM packages p
      WHERE p.warehouse_task_id = ?
      ORDER BY p.created_at ASC`,
@@ -64,7 +64,7 @@ async function listByTask(taskId, scopeWarehouseIds = null) {
   // （2026-09-17 验收 ISSUE-003）。
   const { statusKey, printStateLabel } = require('../print-jobs/print-jobs.status')
   const [jobs] = await pool.query(
-    `SELECT j.ref_id, j.status, j.error_message
+    `SELECT j.id AS job_id, j.ref_id, j.status, j.error_message
        FROM print_jobs j
        INNER JOIN (
          SELECT ref_id, MAX(id) AS max_id
@@ -77,6 +77,7 @@ async function listByTask(taskId, scopeWarehouseIds = null) {
   const jobMap = {}
   jobs.forEach(j => {
     jobMap[j.ref_id] = {
+      jobId: Number(j.job_id),
       key: statusKey(j.status),
       label: printStateLabel(j.status),
       errorMessage: j.error_message || null,
@@ -90,6 +91,7 @@ async function listByTask(taskId, scopeWarehouseIds = null) {
     statusName: p.status === 3 ? '已取消' : p.status === 2 ? '已完成' : '打包中',
     remark:    p.remark  || null,
     createdAt: p.created_at,
+    shipVerifiedAt: p.ship_verified_at || null,
     items:     itemMap[p.id] || [],
     // 没有打印任务 = 还没生成箱贴任务（例如刚装箱、还没点「打印箱贴」）
     printStatus: jobMap[p.id] || { key: 'no_job', label: '未生成箱贴', errorMessage: null },
@@ -244,7 +246,6 @@ async function addItem(packageId, { productCode, labelBarcode, qty }, { requestK
       throw new AppError('任务不在待打包状态，禁止装箱', 400)
     }
 
-    if (Number(pkg.status) === 2) throw new AppError('该箱已完成，无法继续添加商品', 400)
     if (Number(pkg.status) === 3) throw new AppError('该箱已作废，无法继续添加商品', 400)
 
     let product
@@ -255,14 +256,15 @@ async function addItem(packageId, { productCode, labelBarcode, qty }, { requestK
     let qtyUnits
 
     if (hasLabel) {
+      const { isInvalidatedOldContainer, UNRECOGNIZED_BARCODE_MESSAGE } = require('../../engine/containerEngine')
       const [[c]] = await conn.query(
-        'SELECT id, barcode, container_type, product_id, locked_by_task_id, warehouse_id FROM inventory_containers WHERE barcode=? AND deleted_at IS NULL',
+        'SELECT id, barcode, status, container_type, product_id, locked_by_task_id, warehouse_id FROM inventory_containers WHERE barcode=? AND deleted_at IS NULL',
         [String(labelBarcode).trim()],
       )
-      if (!c) throw new AppError('库存条码或取货标签不存在', 404, 'PACK_LABEL_NOT_FOUND')
-      // 只有整件码（container_type=1）能按容器条码入箱；塑料盒条码扫错了要明确拒绝
+      if (!c || (typeof isInvalidatedOldContainer === 'function' && isInvalidatedOldContainer(c))) throw new AppError(UNRECOGNIZED_BARCODE_MESSAGE || '该条码无法识别（已拆箱、已出库或已作废），请核对并扫描最新有效条码', 404, 'BARCODE_UNRECOGNIZED')
+      // 只有整件码（container_type=1）能按容器条码入箱；散件盒条码扫错了要明确拒绝
       if (Number(c.container_type) !== 1) {
-        throw new AppError('该条码是塑料盒条码，不是取货码；请扫取货码、整箱码或商品条码', 400, 'PACK_LABEL_NOT_INDIVIDUAL')
+        throw new AppError('该条码是散件盒条码，不是取货码；请扫取货码、整箱码或商品条码', 400, 'PACK_LABEL_NOT_INDIVIDUAL')
       }
       targetLabelId = Number(c.id)
       if (Number(c.locked_by_task_id) !== Number(task.id)) {
@@ -272,7 +274,7 @@ async function addItem(packageId, { productCode, labelBarcode, qty }, { requestK
         throw new AppError('取货标签所属仓库与任务不一致，无法装箱', 409, 'PACK_LABEL_WAREHOUSE_MISMATCH')
       }
 
-      // 既支持塑料盒取货标签（source_container_id 非空），也支持本任务直接拣货的普通整箱（source_container_id 为空），
+      // 既支持散件盒取货标签（source_container_id 非空），也支持本任务直接拣货的普通整箱（source_container_id 为空），
       // 统一允许现场全程扫 I 码入箱；两类份额在下方分别受各自配额池约束，不会互吞。
       const [picks] = await conn.query(
         `SELECT sl.item_id, wti.product_id,
@@ -364,8 +366,8 @@ async function addItem(packageId, { productCode, labelBarcode, qty }, { requestK
     const limitUnits = Math.min(requiredUnits, checkedUnits)
 
     // 非取货标签池（旧商品码 + 直接扫普通整箱 I 码共用）的**份额上限**：
-    // 已复核量里**不属于任何塑料盒取货标签**的那部分。两种入口互计占用，既支持整箱扫 I 码、
-    // 也兼容旧商品码，同时确保未装的塑料盒取货标签份额绝不被吞、同一整箱绝不被双重装箱。
+    // 已复核量里**不属于任何散件盒取货标签**的那部分。两种入口互计占用，既支持整箱扫 I 码、
+    // 也兼容旧商品码，同时确保未装的散件盒取货标签份额绝不被吞、同一整箱绝不被双重装箱。
     if (!hasLabel || !isPickLabelContainer) {
       const [[labelChecked]] = await conn.query(
         `SELECT COALESCE(SUM(sl.qty), 0) AS s
@@ -433,6 +435,18 @@ async function addItem(packageId, { productCode, labelBarcode, qty }, { requestK
       })
     }
 
+    // 已封箱的箱子补装明细：同事务退回「打包中(1)」并作废原箱贴（避免旧件数/清单箱贴直接出库）
+    let reopened = false
+    if (Number(pkg.status) === 2) {
+      reopened = true
+      await conn.query('UPDATE packages SET status=1, finished_at=NULL, ship_verified_at=NULL, ship_verified_by=NULL WHERE id=?', [packageId])
+      await conn.query(
+        `UPDATE print_jobs SET status = 3, error_message = ?, ack_token = NULL
+         WHERE ref_type = 'package' AND ref_id = ? AND status IN (0, 1, 2, 4)`,
+        ['箱内明细已变更，原箱贴已作废，请重新封箱并打印新箱贴', packageId],
+      )
+    }
+
     // 同箱同商品**同来源**才累加：旧 SKU 与各取货标签各自成行，互不覆盖。
     const labelCond = targetLabelId == null ? 'label_container_id IS NULL' : 'label_container_id = ?'
     const labelParams = targetLabelId == null ? [] : [targetLabelId]
@@ -453,6 +467,7 @@ async function addItem(packageId, { productCode, labelBarcode, qty }, { requestK
         productName: product.name,
         unit:        product.unit,
         qty:         newQty,
+        reopened,
         // 本次**增量**：`qty` 是该行的累计量，界面提示要区分「本次装了多少」与「累计多少」
         addedQty:    fromQtyUnits(qtyUnits),
         labelContainerId: targetLabelId,
@@ -473,6 +488,7 @@ async function addItem(packageId, { productCode, labelBarcode, qty }, { requestK
         productName: product.name,
         unit:        product.unit,
         qty:         fromQtyUnits(qtyUnits),
+        reopened,
         addedQty:    fromQtyUnits(qtyUnits),
         labelContainerId: targetLabelId,
         labelBarcode: labelBarcodeForResult,
@@ -536,7 +552,7 @@ async function removeItem(packageId, { itemId, qty }, { requestKey, userId, scop
       return requestState.responseData
     }
 
-    if (Number(pkg.status) !== 1) throw new AppError('该箱已完成或已作废，无法移除商品', 400)
+    if (Number(pkg.status) === 3) throw new AppError('该箱已作废，无法移除商品', 400)
     if (task.cancel_requested_at) {
       throw new AppError('该任务正在拣货退回中，禁止继续打包操作', 409)
     }
@@ -559,6 +575,18 @@ async function removeItem(packageId, { itemId, qty }, { requestKey, userId, scop
     if (!Number.isFinite(removeUnits) || removeUnits <= 0) throw new AppError('移除数量必须大于 0', 400)
     if (removeUnits > currentUnits) throw new AppError('移除数量不能超过箱内现有数量', 400)
 
+    // 已封箱的箱子移出明细：同事务退回「打包中(1)」并作废原箱贴，强制重新封箱打印新箱贴
+    let reopened = false
+    if (Number(pkg.status) === 2) {
+      reopened = true
+      await conn.query('UPDATE packages SET status=1, finished_at=NULL, ship_verified_at=NULL, ship_verified_by=NULL WHERE id=?', [packageId])
+      await conn.query(
+        `UPDATE print_jobs SET status = 3, error_message = ?, ack_token = NULL
+         WHERE ref_type = 'package' AND ref_id = ? AND status IN (0, 1, 2, 4)`,
+        ['箱内明细已变更，原箱贴已作废，请重新封箱并打印新箱贴', packageId],
+      )
+    }
+
     let result
     if (removeUnits >= currentUnits) {
       await conn.query('DELETE FROM package_items WHERE id=?', [item.id])
@@ -566,6 +594,7 @@ async function removeItem(packageId, { itemId, qty }, { requestKey, userId, scop
         itemId: item.id, productId: item.product_id, productCode: item.product_code,
         productName: item.product_name, unit: item.unit, removed: true, qty: 0,
         labelContainerId: item.label_container_id != null ? Number(item.label_container_id) : null,
+        reopened,
       }
     } else {
       const newQty = fromQtyUnits(currentUnits - removeUnits)
@@ -574,6 +603,7 @@ async function removeItem(packageId, { itemId, qty }, { requestKey, userId, scop
         itemId: item.id, productId: item.product_id, productCode: item.product_code,
         productName: item.product_name, unit: item.unit, removed: false, qty: newQty,
         labelContainerId: item.label_container_id != null ? Number(item.label_container_id) : null,
+        reopened,
       }
     }
 
@@ -635,7 +665,6 @@ async function voidPackage(packageId, { requestKey, userId, scopeWarehouseIds = 
     }
 
     if (Number(pkg.status) === 3) throw new AppError('该箱已作废，无需重复操作', 400)
-    if (Number(pkg.status) === 2) throw new AppError('该箱已完成，无法作废', 400)
     if (task.cancel_requested_at) {
       throw new AppError('该任务正在拣货退回中，请通过「拣货退回」流程处理该箱子', 409)
     }
@@ -647,6 +676,18 @@ async function voidPackage(packageId, { requestKey, userId, scopeWarehouseIds = 
     }
 
     await conn.query('UPDATE packages SET status=3 WHERE id=?', [packageId])
+    if (Number(pkg.status) === 2) {
+      await conn.query(
+        `UPDATE print_jobs SET status = 3, error_message = ?, ack_token = NULL
+         WHERE ref_type = 'package' AND ref_id = ? AND status IN (0, 1, 4)`,
+        ['箱子已作废', packageId],
+      )
+      await conn.query(
+        `UPDATE logistics_waybills SET status = 5, error_message = ?
+         WHERE package_id = ? AND status IN (1, 4) AND direct_request IS NULL`,
+        ['箱子已作废', packageId],
+      )
+    }
 
     const result = { id: packageId, warehouseTaskId: Number(pkg.warehouse_task_id), status: 3, statusName: '已取消' }
     await completeOperationRequest(conn, requestState, {
@@ -705,8 +746,8 @@ async function voidCompletedPackage(conn, packageId, { operator, reason = '改�
   // 已完成箱子大概率已经进入打印链，参照 warehouse-tasks.command.js 取消流程里的既有处理：
   // 未完成/未确认的打印任务作废，已完成的打印记录保留作审计，不回滚。
   await conn.query(
-    `UPDATE print_jobs SET status = 3, error_message = ?
-     WHERE ref_type = 'package' AND ref_id = ? AND status IN (0, 1)`,
+    `UPDATE print_jobs SET status = 3, error_message = ?, ack_token = NULL
+     WHERE ref_type = 'package' AND ref_id = ? AND status IN (0, 1, 4)`,
     [reason, packageId],
   )
   // 同步作废该箱尚未向快递平台提交的物流运单，避免后台 worker 继续为已作废箱子取号
@@ -741,7 +782,7 @@ async function findActivePackageLabelJob(exec, packageId) {
   const [[job]] = await exec.query(
     `SELECT id, status
      FROM print_jobs
-     WHERE job_unique_key=? AND status IN (0, 1, 2)
+     WHERE job_unique_key=? AND status IN (0, 1, 2, 4)
      ORDER BY id DESC LIMIT 1`,
     [packageLabelJobKey(packageId)],
   )
@@ -757,13 +798,15 @@ async function buildFinishedPackagePrintResult(exec, packageId, warehouseTaskId,
   const dispatchHint = job?.id && !job.unprintable
     ? await printJobs.getDispatchHintForJob(job.printerCode, Number(job.id), exec)
     : null
+  const isAwaiting = Number(job.status) === 4
   return {
     id: Number(packageId),
     warehouseTaskId: Number(warehouseTaskId),
     status: 2,
     statusName: '已完成',
     allPackagesDone: Number(remaining) === 0,
-    printQueued: true,
+    printQueued: !isAwaiting,
+    awaitingPrint: isAwaiting,
     printJobId: Number(job.id),
     printJobStatus: Number(job.status),
     printJob: {
@@ -917,13 +960,6 @@ async function finishPackage(packageId, { requestKey, userId, createdBy, scopeWa
       }
     }
 
-    await printJobs.assertQueueReady({
-      warehouseId: Number(taskRow.warehouse_id),
-      jobType: 'package_label',
-      contentType: 'zpl',
-      requireClientOnline: false,
-    })
-
     const result = await markPackageFinishedWithinTransaction(conn, packageId)
 
     const job = await printJobs.enqueuePackageLabelJob({
@@ -932,10 +968,11 @@ async function finishPackage(packageId, { requestKey, userId, createdBy, scopeWa
       createdBy: createdBy ?? null,
       requestPurpose: 'initial',
       jobUniqueKey: packageLabelJobKey(packageId),
+      manualHold: true,
     })
     if (!job) {
       throw new AppError(
-        '箱贴未进入打印链，请先检查 package_label 打印机绑定和用途配置',
+        '箱贴待打印记录创建失败，请检查箱子信息后重试',
         409,
         'PACKAGE_LABEL_JOB_NOT_QUEUED',
       )
@@ -973,9 +1010,10 @@ async function finishPackage(packageId, { requestKey, userId, createdBy, scopeWa
 // ─── 按条码查询箱子（含任务信息 + 所有箱的明细）────────────────────────────────
 async function getByBarcode(barcode, scopeWarehouseIds = null) {
   const [[pkg]] = await pool.query(
-    `SELECT p.id, p.barcode, p.status, p.warehouse_task_id,
+    `SELECT p.id, p.barcode, p.status, p.warehouse_task_id, p.ship_verified_at,
             wt.task_no, wt.customer_name, wt.warehouse_name, wt.warehouse_id,
-            wt.status AS task_status
+            wt.status AS task_status, wt.priority AS task_priority,
+            wt.cancel_requested_at, wt.adjustment_requested_at
      FROM packages p
      JOIN warehouse_tasks wt ON wt.id = p.warehouse_task_id
      WHERE p.barcode = ? AND wt.deleted_at IS NULL`,
@@ -1019,22 +1057,114 @@ async function getByBarcode(barcode, scopeWarehouseIds = null) {
   })
   const directWaybillSummary = await queryTaskDirectWaybillSummary(pool, pkg.warehouse_task_id)
 
+  // 查询本任务关联的非直连/手动待打印电子面单（status=4），便于 PDA 出库页一键出纸
+  let waybillPrintJobIds = []
+  if (allPkgIds.length) {
+    const [wbJobs] = await pool.query(
+      `SELECT j.id
+         FROM print_jobs j
+         LEFT JOIN logistics_waybills lw ON j.ref_type = 'waybill' AND lw.id = j.ref_id
+        WHERE j.status = 4
+          AND (
+            (j.ref_type = 'waybill' AND lw.package_id IN (?))
+            OR (j.job_type = 'waybill' AND j.ref_type = 'package' AND j.ref_id IN (?))
+          )
+        ORDER BY j.id ASC`,
+      [allPkgIds, allPkgIds],
+    )
+    waybillPrintJobIds = wbJobs.map(r => Number(r.id)).filter(n => Number.isSafeInteger(n) && n > 0)
+  }
+
+  const { listShipPhotosByTask } = require('../warehouse-tasks/warehouse-tasks.ship-photos')
+  const shipPhotos = await listShipPhotosByTask(pool, pkg.warehouse_task_id)
+
   return {
     packageId:        pkg.id,
     barcode:          pkg.barcode,
     packageStatus:    pkg.status,
     packageStatusName: pkg.status === 3 ? '已取消' : pkg.status === 2 ? '已完成' : '打包中',
+    shipVerifiedAt:   pkg.ship_verified_at || null,
     warehouseTaskId:  pkg.warehouse_task_id,
     taskNo:           pkg.task_no,
+    priority:         Number(pkg.task_priority || 2),
     customerName:     pkg.customer_name,
     warehouseName:    pkg.warehouse_name,
     warehouseTaskStatus:     pkg.task_status,
     warehouseTaskStatusName: WT_STATUS_NAME[Number(pkg.task_status)] ?? null,
     taskStatus:       pkg.task_status,
     taskStatusName:   WT_STATUS_NAME[Number(pkg.task_status)] ?? null,
+    cancelRequestedAt: pkg.cancel_requested_at || null,
+    adjustmentPending: Boolean(pkg.adjustment_requested_at),
     printSummary,
     directWaybillSummary,
+    waybillPrintJobIds,
+    shipPhotos,
     packages:         allPkgs,
+  }
+}
+
+// ─── PDA 出库逐箱扫码核对落库（跨设备/刷新续扫 + 后端出库强门控）─────────────────
+async function verifyShipPackage(packageId, { userId = null, scopeWarehouseIds = null, pdaWarehouseId = null } = {}) {
+  const pid = Number(packageId)
+  if (!Number.isInteger(pid) || pid <= 0) throw new AppError('箱子 ID 非法', 400)
+  const conn = await pool.getConnection()
+  try {
+    const [[peek]] = await conn.query('SELECT warehouse_task_id FROM packages WHERE id = ?', [pid])
+    if (!peek) throw new AppError('箱子不存在', 404, 'PACKAGE_NOT_FOUND')
+    await conn.beginTransaction()
+    const [[taskRow]] = await conn.query(
+      'SELECT id, status, warehouse_id, cancel_requested_at, adjustment_requested_at FROM warehouse_tasks WHERE id = ? AND deleted_at IS NULL FOR UPDATE',
+      [peek.warehouse_task_id],
+    )
+    if (!taskRow) throw new AppError('任务不存在', 404)
+    assertTaskScope(taskRow, { scopeWarehouseIds, pdaWarehouseId })
+    if (taskRow.cancel_requested_at) throw new AppError('该任务正在拣货退回中，禁止出库核对', 409)
+    if (taskRow.adjustment_requested_at) throw new AppError('该任务有改单正在等待仓库确认，请先处理完成', 409)
+    if (Number(taskRow.status) !== WT_STATUS.SHIPPING) {
+      throw new AppError(`任务当前状态为「${WT_STATUS_NAME[Number(taskRow.status)] || taskRow.status}」，暂不能出库核对`, 400)
+    }
+    const [[pkg]] = await conn.query(
+      'SELECT id, barcode, status, warehouse_task_id, ship_verified_at FROM packages WHERE id = ? FOR UPDATE',
+      [pid],
+    )
+    if (!pkg) throw new AppError('箱子不存在', 404, 'PACKAGE_NOT_FOUND')
+    if (Number(pkg.warehouse_task_id) !== Number(taskRow.id)) {
+      throw new AppError('箱子所属任务已变化，请刷新后重试', 409, 'PACKAGE_TASK_CHANGED')
+    }
+    if (Number(pkg.status) !== 2) {
+      throw new AppError(Number(pkg.status) === 3 ? '该箱已作废，无法出库核对' : '该箱尚未封箱，无法出库核对', 400)
+    }
+    const now = pkg.ship_verified_at ? new Date(pkg.ship_verified_at) : new Date()
+    if (!pkg.ship_verified_at) {
+      await conn.query(
+        'UPDATE packages SET ship_verified_at = ?, ship_verified_by = ? WHERE id = ?',
+        [now, userId ?? null, pid],
+      )
+    }
+    const [[counts]] = await conn.query(
+      `SELECT COUNT(*) AS total_active,
+              SUM(CASE WHEN ship_verified_at IS NOT NULL THEN 1 ELSE 0 END) AS verified_count
+         FROM packages
+        WHERE warehouse_task_id = ? AND status = 2`,
+      [taskRow.id],
+    )
+    await conn.commit()
+    const totalActiveCount = Number(counts?.total_active || 0)
+    const verifiedCount = Number(counts?.verified_count || 0)
+    return {
+      packageId: pid,
+      barcode: pkg.barcode,
+      warehouseTaskId: Number(taskRow.id),
+      shipVerifiedAt: now.toISOString(),
+      verifiedCount,
+      totalActiveCount,
+      allVerified: totalActiveCount > 0 && verifiedCount >= totalActiveCount,
+    }
+  } catch (e) {
+    await conn.rollback()
+    throw e
+  } finally {
+    conn.release()
   }
 }
 
@@ -1108,17 +1238,50 @@ async function printPackageLabel(packageId, { requestKey, userId, scopeWarehouse
       )
     }
 
-    const job = await printJobs.enqueuePackageLabelJob({
-      conn,
-      packageId,
-      createdBy: userId ?? null,
-      // 幂等键绑「资源 ID + **完整** requestKey」：只带 key 时，同一 key 用到另一只箱上会命中
-      // 前一只箱的活跃 job（createRecord 见同 key + 同仓 + 同 jobType 即原样返回），
-      // 后一只箱根本没进队、调用方却拿到「已加入打印队列」和**别人的** job。
-      // 不做截断——截断会引入隐式碰撞；确实超长时由 createRecord 明确 400 拒绝，事务整体回滚。
-      requestPurpose: 'reprint',
-      jobUniqueKey: requestKey ? `package_label:${packageId}:${requestKey}` : null,
-    })
+    // 若同箱已存在待手动打印（status=4）的箱贴任务，直接原地释放为 status=0，避免生成重复孤儿单。
+    const [[heldJob]] = await conn.query(
+      `SELECT j.id, j.job_type, j.ref_type, j.ref_id, j.ref_code, j.printer_id, j.content_type, j.content,
+              pr.code AS printer_code, pr.name AS printer_name
+         FROM print_jobs j
+         LEFT JOIN printers pr ON pr.id = j.printer_id
+        WHERE j.ref_type = 'package' AND j.ref_id = ? AND j.status = 4
+        ORDER BY j.id DESC LIMIT 1 FOR UPDATE`,
+      [packageId],
+    )
+    let job
+    if (heldJob && heldJob.printer_id != null && heldJob.content) {
+      await conn.query(
+        'UPDATE print_jobs SET status = 0, error_message = NULL, updated_at = NOW() WHERE id = ? AND status = 4',
+        [heldJob.id],
+      )
+      job = {
+        id: Number(heldJob.id),
+        jobType: heldJob.job_type,
+        refType: heldJob.ref_type,
+        refId: Number(heldJob.ref_id),
+        refCode: heldJob.ref_code,
+        status: 0,
+        statusKey: 'pending',
+        printerId: Number(heldJob.printer_id),
+        printerCode: heldJob.printer_code ?? null,
+        printerName: heldJob.printer_name ?? null,
+        contentType: heldJob.content_type,
+        content: heldJob.content,
+        unprintable: false,
+      }
+    } else {
+      job = await printJobs.enqueuePackageLabelJob({
+        conn,
+        packageId,
+        createdBy: userId ?? null,
+        // 幂等键绑「资源 ID + **完整** requestKey」：只带 key 时，同一 key 用到另一只箱上会命中
+        // 前一只箱的活跃 job（createRecord 见同 key + 同仓 + 同 jobType 即原样返回），
+        // 后一只箱根本没进队、调用方却拿到「已加入打印队列」和**别人的** job。
+        // 不做截断——截断会引入隐式碰撞；确实超长时由 createRecord 明确 400 拒绝，事务整体回滚。
+        requestPurpose: 'reprint',
+        jobUniqueKey: requestKey ? `package_label:${packageId}:${requestKey}` : null,
+      })
+    }
     if (!job) throw new AppError('箱贴未进入打印链，请检查打印配置后重试', 409, 'PACKAGE_LABEL_NOT_ENQUEUED')
 
     if (job.unprintable) {
@@ -1164,5 +1327,6 @@ module.exports = {
   finishPackage,
   printPackageLabel,
   getByBarcode,
+  verifyShipPackage,
   cancelByTaskId,
 }

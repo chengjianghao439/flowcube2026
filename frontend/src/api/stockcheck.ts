@@ -2,7 +2,7 @@ import apiClient, { getApiClientBaseRevision, payloadClient as client } from './
 import { getOperationRequestStatusApi } from './operation-requests'
 import { useAuthStore } from '@/store/authStore'
 import type { PaginatedData } from '@/types'
-import type { StockCheck, CreateCheckParams, AbcClassRow, CycleCandidate, CycleRulesResult, CoverageRow, PendingScanCheck, ScanCheckDetail } from '@/types/stockcheck'
+import type { StockCheck, CreateCheckParams, AbcClassRow, CycleCandidate, CycleRulesResult, CoverageRow, PendingScanCheck, ScanCheckDetail, SaveLocationScansResult } from '@/types/stockcheck'
 import { withRequestKeyHeaders } from '@/lib/requestKey'
 export const getCheckListApi   = (params: object) => client.get<PaginatedData<StockCheck>>('/stockcheck', { params })
 export const getCheckDetailApi = (id: number) => client.get<StockCheck>(`/stockcheck/${id}`)
@@ -36,6 +36,8 @@ export async function submitCheckApi(id: number) {
   }
 }
 export const refreshCheckItemApi = (id: number, itemId: number) => client.post<{ itemId: number; productName: string; bookQty: number }>(`/stockcheck/${id}/items/${itemId}/refresh`, undefined, { skipGlobalError: true })
+export const confirmCheckDraftApi = (id: number) => client.post<null>(`/stockcheck/${id}/confirm`, undefined, { skipGlobalError: true })
+export const removeCheckDraftItemApi = (id: number, itemId: number) => client.delete<null>(`/stockcheck/${id}/items/${itemId}`, { skipGlobalError: true })
 export const cancelCheckApi    = (id: number) => client.post<null>(`/stockcheck/${id}/cancel`, undefined, { skipGlobalError: true })
 
 // PDA 扫码盘点（文档13 §4.3）：一律扫容器码——个体扫到即计 1，数量容器扫码后填实盘数
@@ -43,10 +45,18 @@ export const cancelCheckApi    = (id: number) => client.post<null>(`/stockcheck/
 export const getPendingScanChecksApi = () => client.get<PendingScanCheck[]>('/stockcheck/scan/pending')
 /** PDA 作业页：该盘点单的明细行（含账面/已扫容器数与已扫明细） */
 export const getScanCheckItemsApi = (id: number) => client.get<ScanCheckDetail>(`/stockcheck/${id}/scan-items`)
-/** 提交某行现场扫到的全部容器（整行替换语义，天然幂等；实盘数由各行实盘之和派生） */
-export const saveCheckItemScansApi = (id: number, itemId: number, scans: { barcode: string; countedQty?: number }[], requestKey?: string, config?: Parameters<typeof client.post>[2]) =>
+/** 提交某行现场扫到的全部条码（整行替换语义，天然幂等；实盘数由各行实盘之和派生） */
+export const saveCheckItemScansApi = (id: number, itemId: number, scans: { barcode: string; countedQty?: number; scannedLocationId?: number | null }[], requestKey?: string, config?: Parameters<typeof client.post>[2]) =>
   client.post<{ itemId: number; scannedContainers: number; actualQty: number; bookQty: number; diffQty: number }>(
     `/stockcheck/${id}/items/${itemId}/scan`,
+    { scans },
+    { ...config, skipGlobalError: true, headers: { ...config?.headers, 'X-Client': 'pda', ...(requestKey ? withRequestKeyHeaders(requestKey) : {}) } },
+  )
+
+/** 按库位提交本货架扫到的全部条码（按库位替换语义，自动识别串位货并回写对应盘点行） */
+export const saveCheckLocationScansApi = (id: number, locationId: number, scans: { barcode: string; countedQty?: number }[], requestKey?: string, config?: Parameters<typeof client.post>[2]) =>
+  client.post<SaveLocationScansResult>(
+    `/stockcheck/${id}/locations/${locationId}/scan`,
     { scans },
     { ...config, skipGlobalError: true, headers: { ...config?.headers, 'X-Client': 'pda', ...(requestKey ? withRequestKeyHeaders(requestKey) : {}) } },
   )

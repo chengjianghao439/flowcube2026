@@ -25,6 +25,7 @@ assert.equal(Number(process.env.DB_PORT), 3307, '必须走本机 3307')
 const {
   prepareSmokeContext, login, dbQuery, randomRef,
   createPurchaseOrder, confirmPurchaseOrder, createInboundTaskFromPurchase,
+  releaseSmokeTaskPickLabels, releaseSmokePrintJobs, verifySmokeTaskPackages, uploadSmokeShipPhoto,
 } = require('./helpers/smokeTestKit')
 const { acquireOwnPackageLabelPrinter, releaseOwnPackageLabelPrinter } = require('./helpers/ownedPrintFixture')
 
@@ -146,7 +147,10 @@ async function main() {
     return { id, code, status: 1 }
   }
 
-  const readyApi = (taskId) => http.put(`/api/warehouse-tasks/${taskId}/ready`, { token, headers: pdaHeaders() })
+  const readyApi = async (taskId) => {
+    await releaseSmokeTaskPickLabels(http, pool, taskId, { token, headers: pdaHeaders() })
+    return http.put(`/api/warehouse-tasks/${taskId}/ready`, { token, headers: pdaHeaders() })
+  }
   const sortDoneRaw = (taskId, items, k) =>
     http.put(`/api/warehouse-tasks/${taskId}/sort-done`, {
       token, headers: { ...pdaHeaders(), ...(k ? { 'X-Request-Key': k } : {}) }, json: { items },
@@ -218,6 +222,7 @@ async function main() {
       assert.ok(fin.ok, `前置：finish 失败：${fin.status} ${JSON.stringify(fin.data).slice(0, 250)}`)
       const printJobId = Number(fin.data?.data?.printJobId)
       assert.ok(printJobId > 0, '前置：finish 应产生箱贴打印任务')
+      assert.ok((await releaseSmokePrintJobs(http, [printJobId], { token, headers: pdaHeaders() })).ok, '前置：手动释放箱贴打印任务失败')
 
       // ② 收口箱贴打印任务：**真实** `claim-client` → `complete-client`，用**本套自建**的打印机与
       //    工作站（`ownPrint.clientId`）—— 不用 smokeTestKit 的 SMOKE-PRN，避免领取/结算到别的套件
@@ -238,6 +243,11 @@ async function main() {
       const pd = await http.put(`/api/warehouse-tasks/${t.taskId}/pack-done`, { token, headers: pdaHeaders() })
       assert.ok(pd.ok, `前置：pack-done 失败：${pd.status} ${JSON.stringify(pd.data).slice(0, 220)}`)
       assert.equal(Number((await taskOf(t.taskId)).status), 6, '前置：应进入待出库(6)')
+
+      const verified = await verifySmokeTaskPackages(http, pool, t.taskId, { token, headers: pdaHeaders() })
+      assert.ok(verified.every(r => r.ok), `前置：出库逐箱核对失败：${JSON.stringify(verified.map(r => r.data))}`)
+      const photo = await uploadSmokeShipPhoto(http, t.taskId, { token, headers: pdaHeaders() })
+      assert.ok(photo.ok, `前置：出库留证拍照失败：${JSON.stringify(photo.data)}`)
 
       const shp = await http.put(`/api/warehouse-tasks/${t.taskId}/ship`, { token, headers: pdaHeaders() })
       console.log(`[INFO] 任务出库=${shp.status} ${JSON.stringify(shp.data).slice(0, 200)}`)

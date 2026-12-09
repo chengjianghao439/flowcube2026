@@ -36,6 +36,7 @@ const componentLoaders: Record<definitions.RouteComponentKey, RouteComponentLoad
   InventoryTracePage: () => import('@/pages/inventory/trace'),
   PlasticBoxesPage: () => import('@/pages/plastic-boxes'),
   StockcheckPage: () => import('@/pages/stockcheck'),
+  PickShortagesPage: () => import('@/pages/stockcheck/shortages'),
   AbcClassPage: () => import('@/pages/stockcheck/abc'),
   DisposalPage: () => import('@/pages/disposal'),
   ProcurementPlanListPage: () => import('@/pages/procurement'),

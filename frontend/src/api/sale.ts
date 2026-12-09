@@ -73,6 +73,13 @@ export const updateSaleDeliveryInfoApi = (id: number, data: UpdateSaleDeliveryIn
     skipGlobalError: true,
     ...(requestKey ? { headers: withRequestKeyHeaders(requestKey) } : {}),
   })
+export interface UpdateSaleUrgentResult {
+  id: number
+  isUrgent: boolean
+  syncedTaskCount: number
+}
+export const updateSaleUrgentApi = (id: number, isUrgent: boolean) =>
+  client.put<UpdateSaleUrgentResult>(`/sale/${id}/urgent`, { isUrgent }, { skipGlobalError: true })
 export interface SaleAdjustmentDiffItem {
   productId: number
   productCode: string

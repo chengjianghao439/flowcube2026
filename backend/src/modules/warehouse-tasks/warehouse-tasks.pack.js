@@ -48,6 +48,14 @@ async function packDoneWithinTransaction(conn, id, { requestKey, userId, scopeWa
   await assertTaskCheckScanClosure(conn, id)
   await assertTaskPackagingClosure(conn, id)
   await assertTaskPackagePrintClosure(conn, id)
+  // 清理默认预建但未装任何商品的空草稿箱，避免进入待出库后残留 status=1 空箱
+  await conn.query(
+    `UPDATE packages p
+     SET p.status = 3
+     WHERE p.warehouse_task_id = ? AND p.status = 1
+       AND NOT EXISTS (SELECT 1 FROM package_items pi WHERE pi.package_id = p.id)`,
+    [id],
+  )
   await compareAndSetStatus(conn, {
     table: 'warehouse_tasks',
     id,

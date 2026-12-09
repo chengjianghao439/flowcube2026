@@ -69,10 +69,13 @@ function harness({ replay = false, status = 1, fault = null, empty = false, inpu
     '../../utils/qtyPrecision': qty, '../../utils/statusTransition': statusHelpers,
     '../../utils/codeGenerator': { generateDailyCode: async () => 'SC-TX' },
     '../../engine/containerEngine': {
-      CONTAINER_STATUS: { ACTIVE: 1 }, SOURCE_TYPE: {},
+      CONTAINER_STATUS: { ACTIVE: 1, EMPTY: 2, VOID: 3, PENDING_PUTAWAY: 4, REJECTED: 6 },
+      SOURCE_TYPE: {},
       lockStockDimension: async () => { calls.push('stock-lock') },
+      isInvalidatedOldContainer: () => false,
     },
     '../../engine/inventoryEngine': { MOVE_TYPE: {} },
+    '../print-jobs/print-jobs.service': { enqueueQtyChangedContainerLabels: async () => [] },
     '../../utils/logger': {},
     '../../utils/operationRequest': {
       beginCreationOperationRequest: async (_conn, opts) => {
@@ -156,6 +159,16 @@ test('scan body is not reapplied on same-key replay, and device scope still prec
   await assert.rejects(invoke(denied, 'saveItemContainerScans', { pdaWarehouseId: 99 }), { code: 'PDA_WAREHOUSE_MISMATCH' })
   assert.equal(denied.calls.includes('receipt'), false)
   assert.deepEqual(denied.calls.slice(-2), ['rollback', 'release'])
+})
+
+test('散件盒盘点缺少实盘数量时后端显式拒绝（LOOSE_BOX_COUNT_REQUIRED）', async () => {
+  const h = harness()
+  await assert.rejects(
+    invoke(h, 'saveItemContainerScans', { scans: [{ barcode: 'TX-I' }] }),
+    e => e instanceof AppError && e.statusCode === 400 && e.code === 'LOOSE_BOX_COUNT_REQUIRED',
+  )
+  assert.equal(h.calls.includes('commit'), false)
+  assert.deepEqual(h.calls.slice(-2), ['rollback', 'release'])
 })
 
 test('scan SQL failure ends the transaction and leaves no staged changes', async () => {

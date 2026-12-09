@@ -1,6 +1,7 @@
 import { payloadClient as client } from './client'
 import type { AxiosRequestConfig } from 'axios'
 import { desktopLocalPrintRequestHeaders } from '@/lib/desktopLocalPrint'
+import type { WarehouseTaskShipPhoto } from './warehouse-tasks'
 
 import { withRequestKeyHeaders } from '@/lib/requestKey'
 
@@ -16,6 +17,8 @@ export interface PackageItem {
   labelBarcode?: string | null
   /** **本次增量**：`qty` 是该行累计量，提示要区分「本次装了多少」与「累计多少」 */
   addedQty?: number
+  /** 修改已封箱明细时，后端同事务退回开箱态并作废原箱贴 */
+  reopened?: boolean
 }
 
 export interface Package {
@@ -26,9 +29,10 @@ export interface Package {
   statusName: string
   remark: string | null
   createdAt: string
+  shipVerifiedAt?: string | null
   items: PackageItem[]
   /** 箱贴（L 条码）打印状态；未生成打印任务时为 no_job。完成打包要求 success */
-  printStatus?: { key: string; label: string; errorMessage?: string | null }
+  printStatus?: { jobId?: number | null; key: string; label: string; errorMessage?: string | null }
 }
 
 export const getPackagesApi = (taskId: number, config?: Parameters<typeof client.get>[1]) =>
@@ -80,6 +84,8 @@ export interface RemovePackageItemResult {
   removed: boolean
   qty: number
   labelContainerId?: number | null
+  /** 修改已封箱明细时，后端同事务退回开箱态并作废原箱贴 */
+  reopened?: boolean
 }
 
 export const removePackageItemApi = (
@@ -154,6 +160,7 @@ export const finishPackageApi = (packageId: number, requestKey?: string, config?
     statusName: string
     allPackagesDone?: boolean
     printQueued?: boolean
+    awaitingPrint?: boolean
     printJobId?: number | null
     printJobStatus?: number | null
     printJob?: PackagePrintJob
@@ -218,8 +225,10 @@ export interface PackageShipInfo {
   barcode: string
   packageStatus: 1 | 2
   packageStatusName: string
+  shipVerifiedAt?: string | null
   warehouseTaskId: number
   taskNo: string
+  priority?: number
   customerName: string
   warehouseName: string
   warehouseTaskStatus?: number
@@ -228,9 +237,12 @@ export interface PackageShipInfo {
   taskStatus: number
   /** @deprecated Use warehouseTaskStatusName. Kept for older backend payloads. */
   taskStatusName?: string | null
+  cancelRequestedAt?: string | null
+  adjustmentPending?: boolean
   printSummary?: {
     totalPackages: number
     noJobCount?: number
+    awaitingPrintCount?: number
     pendingCount?: number
     successCount: number
     failedCount: number
@@ -240,8 +252,26 @@ export interface PackageShipInfo {
     recentPrinter: string | null
   }
   directWaybillSummary?: DirectWaybillSummary
+  waybillPrintJobIds?: number[]
+  shipPhotos?: WarehouseTaskShipPhoto[]
   packages: Package[]
 }
 
 export const getPackageByBarcodeApi = (barcode: string) =>
   client.get<PackageShipInfo>(`/packages/barcode/${encodeURIComponent(barcode)}`, { skipGlobalError: true })
+
+export interface VerifyPackageShipResult {
+  packageId: number
+  barcode: string
+  warehouseTaskId: number
+  shipVerifiedAt: string
+  verifiedCount: number
+  totalActiveCount: number
+  allVerified: boolean
+}
+
+export const verifyPackageShipApi = (packageId: number) =>
+  client.post<VerifyPackageShipResult>(`/packages/${packageId}/verify-ship`, undefined, {
+    headers: { 'X-Client': 'pda' },
+    skipGlobalError: true,
+  })

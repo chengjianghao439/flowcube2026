@@ -17,6 +17,7 @@ import type { SortingBin } from '@/api/sorting-bins'
 import { getTaskByIdApi, sortDoneApi } from '@/api/warehouse-tasks'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
+import PdaFlowSteps from '@/components/pda/PdaFlowSteps'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
 import PdaScanner, { type PdaScanOutcome, type PdaScanResolution } from '@/components/pda/PdaScanner'
 import PdaFlash from '@/components/pda/PdaFlash'
@@ -28,8 +29,12 @@ import { WT_STATUS } from '@/constants/warehouseTaskStatus'
 import { stateConfirmedMessage, taskReachedStatus } from '@/lib/pdaCriticalState'
 import { formatPdaActionError, formatPdaErrorMessage } from '@/utils/displayFormatters'
 import PdaNextStep from '@/components/pda/PdaNextStep'
+import PdaSegmentedControl from '@/components/pda/PdaSegmentedControl'
+import SortCheckPanel from './SortCheckPanel'
 import { Button } from '@/components/ui/button'
+import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { PERMISSIONS } from '@/lib/permission-codes'
+import { usePdaRole } from '@/hooks/usePdaRole'
 
 type Step = 'scan-product' | 'confirm-bin'
 
@@ -40,6 +45,7 @@ interface BinHint {
   qty: number
   unit: string
   taskNo: string
+  priority?: number
   customerName: string
   taskId: number
   itemId: number
@@ -53,8 +59,17 @@ interface BinHint {
 export default function PdaSortPage() {
   const nav = useNavigate()
   const [params, setParams] = useSearchParams()
+  const { canAll } = usePdaRole()
+  const canSort = canAll([PERMISSIONS.SORTING_BIN_VIEW, PERMISSIONS.WAREHOUSE_TASK_SORT])
+  const canCheck = canAll([PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_CHECK])
+  const requestedMode = params.get('mode') === 'check' ? 'check' : 'sort'
+  const workMode: 'sort' | 'check' = requestedMode === 'check'
+    ? (canCheck ? 'check' : 'sort')
+    : (!canSort && canCheck ? 'check' : 'sort')
   const requestedTaskId = Number(params.get('taskId'))
-  const handoffTaskId = Number.isSafeInteger(requestedTaskId) && requestedTaskId > 0 ? requestedTaskId : null
+  const validTaskParam = Number.isSafeInteger(requestedTaskId) && requestedTaskId > 0 ? requestedTaskId : null
+  const handoffTaskId = workMode === 'sort' ? validTaskParam : null
+  const checkTaskId = workMode === 'check' ? validTaskParam : null
   const { data: handoffTask } = useQuery({
     queryKey: ['pda-sort-handoff-task', handoffTaskId],
     queryFn: handoffTaskId === null ? skipToken : () => getTaskByIdApi(handoffTaskId, { skipGlobalError: true }),
@@ -64,7 +79,7 @@ export default function PdaSortPage() {
   const [step, setStep]     = useState<Step>('scan-product')
   const [hint, setHint]     = useState<BinHint | null>(null)
   const [scanning, setScanning] = useState(false)
-  const [checkTask, setCheckTask] = useState<{ id: number; taskNo: string } | null>(null)
+  const [nextTask, setNextTask] = useState<{ id: number; taskNo: string; status: number } | null>(null)
   const [pendingScanKey, setPendingScanKey] = useState<string | null>(null)
   const [scanResolution, setScanResolution] = useState<PdaScanResolution | null>(null)
   const scanGeneration = useRef(0)
@@ -75,10 +90,10 @@ export default function PdaSortPage() {
     unverifiedOwner?: boolean
   } | null>(null)
   const { flash, ok, err, warn, clear }  = usePdaFeedback()
-  const sortAction = useCriticalPdaAction<{ allSorted: boolean; progress?: string; warning?: string | null }>({
+  const sortAction = useCriticalPdaAction<{ allSorted: boolean; status?: number; statusName?: string; progress?: string; warning?: string | null }>({
     action: 'warehouse.sort',
     requestAction: 'warehouse.sort',
-    label: '分拣确认',
+    label: '分拣复核确认',
     retryExecutor: (record, key, config) => {
       const body = record.metadata?.requestBody as {
         taskId?: number
@@ -88,7 +103,7 @@ export default function PdaSortPage() {
         throw Error('原分拣数据不完整，请刷新任务核对')
       }
       return sortDoneApi(body.taskId, body.items, key, config)
-        .then((res) => res as { allSorted: boolean; progress?: string; warning?: string | null })
+        .then((res) => res as { allSorted: boolean; status?: number; statusName?: string; progress?: string; warning?: string | null })
     },
     onConfirmed: async (data, ctx) => {
       // 只有「查回执」的恢复路径在这里提示；正常提交的提示由 handleBinScan 按任务真实状态给出，
@@ -100,14 +115,14 @@ export default function PdaSortPage() {
       const submission = submittedSort.current?.requestKey === ctx.requestKey ? submittedSort.current : null
       const generation = submission?.generation ?? scanGeneration.current
       if (scanGeneration.current === generation) {
-        setCheckTask(null)
+        setNextTask(null)
         // 先执行既有恢复收尾；随后只读核对不能迟到清掉员工新扫出的提示。
         setStep('scan-product')
         setHint(null)
       }
       void refetch()
       if (data?.allSorted) {
-        ok('分拣已成功，任务已进入待复核')
+        ok(data.status === WT_STATUS.PACKING ? '分拣复核已成功，任务已进入待打包' : '分拣已成功，任务已进入待复核')
         // 只读交接使用本次原回执的冻结定位；当前 hint 可能属于另一任务。
         const record = sortAction.pendingRecord?.requestKey === ctx.requestKey ? sortAction.pendingRecord : submission
         const meta = record?.metadata
@@ -117,8 +132,10 @@ export default function PdaSortPage() {
         if (record && record.requestKey === ctx.requestKey && !record.unverifiedOwner && Number.isSafeInteger(taskId) && taskId > 0 && Number.isSafeInteger(itemId) && itemId > 0 && binCode) {
           try {
             const latest = await getTaskByIdApi(taskId, { skipGlobalError: true })
-            if (scanGeneration.current === generation && latest.id === taskId && latest.status === WT_STATUS.CHECKING) setCheckTask(latest)
-          } catch { /* 恢复提示保持；服务端读取失败时不给复核入口。 */ }
+            if (scanGeneration.current === generation && latest.id === taskId && (latest.status === WT_STATUS.PACKING || latest.status === WT_STATUS.CHECKING)) {
+              setNextTask({ id: latest.id, taskNo: latest.taskNo, status: latest.status })
+            }
+          } catch { /* 恢复提示保持；服务端读取失败时不给交接入口。 */ }
         }
       } else {
         warn(`本次分拣已确认（${data?.progress ?? '部分进度'}），任务尚未全部分拣完成，请继续扫其余商品`)
@@ -144,7 +161,7 @@ export default function PdaSortPage() {
     setPendingScanKey(null)
     setScanResolution(null)
     scanGeneration.current += 1
-    setCheckTask(null)
+    setNextTask(null)
     setScanning(true)
     try {
       const res = await scanProductForSortApi(code, handoffTaskId ?? undefined)
@@ -174,7 +191,7 @@ export default function PdaSortPage() {
         // 取货码的量是「这张取货码的有效取货量」；商品码路径只能报**未被取货标签覆盖**的
         // 剩余已拣量（sortableQty），否则会与标签份额重复计算
         qty: resolvedQty,
-        unit: result.unit, taskNo: result.taskNo,
+        unit: result.unit, taskNo: result.taskNo, priority: result.priority,
         customerName: result.customerName, taskId: result.taskId, itemId: result.itemId,
         isPickCode,
         containerId: isPickCode && result.containerId ? Number(result.containerId) : undefined,
@@ -208,7 +225,7 @@ export default function PdaSortPage() {
       // 商品码保持原 `{ itemId, sortedQty }`。两条路都走同一个 sort-done，不新增平行接口。
       const items = hint.isPickCode && hint.containerId
         ? [{ containerId: hint.containerId, binCode: hint.binCode }]
-        : [{ itemId: hint.itemId, sortedQty: hint.qty }]
+        : [{ itemId: hint.itemId, sortedQty: hint.qty, binCode: hint.binCode }]
       // 同一快照用于原持久记录与 mounted 提交定位；恢复不能读取当前 hint 猜原任务。
       const metadata = {
         taskId: hint.taskId,
@@ -234,9 +251,11 @@ export default function PdaSortPage() {
       try {
         const latest = await getTaskByIdApi(metadata.taskId, { skipGlobalError: true })
         if (scanGeneration.current !== generation) return 'ignored'
-        if (latest.id === metadata.taskId && latest.status === WT_STATUS.CHECKING) setCheckTask(latest)
+        if (latest.id === metadata.taskId && (latest.status === WT_STATUS.PACKING || latest.status === WT_STATUS.CHECKING)) {
+          setNextTask({ id: latest.id, taskNo: latest.taskNo, status: latest.status })
+        }
         if (taskReachedStatus(latest, WT_STATUS.CHECKING)) {
-          ok(stateConfirmedMessage(`任务 ${latest.taskNo} 分拣`, latest.statusName))
+          ok(stateConfirmedMessage(`任务 ${latest.taskNo} 分拣复核`, latest.statusName))
         } else if (result?.allSorted) {
           warn(`分拣请求已返回完成，但系统里的任务状态仍为「${latest.statusName ?? latest.status}」。请稍后刷新确认，暂勿重复扫码。`)
         } else if (result?.warning) {
@@ -262,13 +281,68 @@ export default function PdaSortPage() {
 
   const occupiedBins = (bins ?? []).filter(b => b.status === 2)
   const freeBins     = (bins ?? []).filter(b => b.status === 1)
+  const doneBinsCount = occupiedBins.filter(b => b.pickStage === 'done').length
+  const partialBinsCount = occupiedBins.filter(b => !b.pickStage || b.pickStage === 'partial').length
+  const notStartedBinsCount = occupiedBins.filter(b => b.pickStage === 'not_started').length
+  const checkingBinsCount = occupiedBins.filter(b => b.taskStatus === WT_STATUS.CHECKING).length
   const assignedBinMissing = hint && !bins?.some(bin => bin.currentTaskId === hint.taskId && bin.code.toUpperCase() === hint.binCode.toUpperCase())
+
+  const switchWorkMode = (nextMode: 'sort' | 'check', taskId?: number | null) => {
+    if (nextMode === 'check' && sortAction.submitBlocked) {
+      err(sortAction.blockedReason || '上次分拣结果待确认，请先确认后再切换')
+      return
+    }
+    const next = new URLSearchParams(params)
+    if (nextMode === 'check') next.set('mode', 'check')
+    else next.delete('mode')
+    if (taskId != null && taskId > 0) next.set('taskId', String(taskId))
+    else next.delete('taskId')
+    clear()
+    setParams(next, { replace: true })
+  }
 
   return (
     <div className="flex min-h-screen flex-col bg-background">
-      <PdaHeader title="分拣作业" subtitle="按格分拣"
-        onBack={() => nav('/pda')}
-        right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />}
+      <PdaHeader
+        title="分拣复核"
+        onBack={() => {
+          if (workMode === 'check' && checkTaskId !== null) {
+            switchWorkMode('check', null)
+            return
+          }
+          nav('/pda')
+        }}
+        right={<PdaRefreshButton loading={isFetching} onRefresh={() => { void refetch() }} />}
+      />
+      {(canSort && canCheck) && (
+        <div className="max-w-md mx-auto w-full px-4 pt-3 pb-1">
+          <PdaSegmentedControl
+            value={workMode}
+            onChange={(m) => switchWorkMode(m)}
+            disabled={sortAction.submitBlocked}
+            ariaLabel="分拣复核工作模式"
+            options={[
+              { value: 'sort', label: '分拣入格' },
+              { value: 'check', label: checkingBinsCount > 0 ? `复核确认 (${checkingBinsCount})` : '复核确认' },
+            ]}
+          />
+        </div>
+      )}
+
+      {workMode === 'check' ? (
+        <SortCheckPanel
+          selectedTaskId={checkTaskId}
+          onSelectTask={(tid) => switchWorkMode('check', tid)}
+          onAfterCheckMutation={() => { void refetch() }}
+        />
+      ) : (
+      <>
+      <PdaFlowSteps
+        steps={[
+          { id: 'scan-product', label: handoffTaskId === null ? '扫描商品条码' : '扫描本单条码' },
+          { id: 'confirm-bin', label: '扫描分拣格条码' },
+        ]}
+        currentId={step}
       />
       <div className="max-w-md mx-auto flex-1 px-4 pb-8 space-y-4 py-4 w-full">
         <PdaCriticalActionNotice
@@ -310,14 +384,27 @@ export default function PdaSortPage() {
           </div>
         </PdaCard>}
 
-        {checkTask && <PdaCard>
-          <p className="font-mono text-sm font-semibold text-foreground mb-3">任务 {checkTask.taskNo} 已进入待复核</p>
-          <PdaNextStep
-            enabled={!scanning && !sortAction.submitBlocked && sortAction.networkStatus === 'online'}
-            required={[PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_CHECK]}
-            to={`/pda/check/${checkTask.id}`} label="去复核"
-            hint={handoffTaskId === null ? '也可留在本页继续扫描其他商品。' : '处理其他任务时，可先退出本单分拣。'}
-          />
+        {nextTask && <PdaCard>
+          <p className="font-mono text-sm font-semibold text-foreground mb-3">
+            {nextTask.status === WT_STATUS.PACKING
+              ? `任务 ${nextTask.taskNo} 已分拣复核完成，进入待打包`
+              : `任务 ${nextTask.taskNo} 已进入待复核`}
+          </p>
+          {nextTask.status === WT_STATUS.PACKING ? (
+            <PdaNextStep
+              enabled={!scanning && !sortAction.submitBlocked && sortAction.networkStatus === 'online'}
+              required={[PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_PACK]}
+              to={`/pda/pack/${nextTask.id}`} label="去打包"
+              hint={handoffTaskId === null ? '也可留在本页继续扫描其他商品。' : '处理其他任务时，可先退出本单分拣。'}
+            />
+          ) : (
+            <PdaNextStep
+              enabled={!scanning && !sortAction.submitBlocked && sortAction.networkStatus === 'online'}
+              required={[PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_CHECK]}
+              to={`/pda/sort?mode=check&taskId=${nextTask.id}`} label="去复核"
+              hint={handoffTaskId === null ? '也可留在本页继续扫描其他商品。' : '处理其他任务时，可先退出本单分拣。'}
+            />
+          )}
         </PdaCard>}
 
         {/* 待确认期间的**原提交定位**：取自冻结记录而非当前 hint——页面重挂后 hint 已为 null，
@@ -336,24 +423,14 @@ export default function PdaSortPage() {
           </PdaCard>
         )}
 
-        {/* 步骤进度 */}
-        <div className="flex items-center gap-3">
-          <div className={`flex h-7 w-7 items-center justify-center rounded-[7px] text-xs font-bold ${
-            step==='scan-product' ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground'
-          }`}>1</div>
-          <p className={`text-sm ${step==='scan-product' ? 'font-semibold text-foreground' : 'text-muted-foreground'}`}>{handoffTaskId === null ? '扫商品条码' : '扫本单条码'}</p>
-          <div className="flex-1 h-px bg-border" />
-          <div className={`flex h-7 w-7 items-center justify-center rounded-[7px] text-xs font-bold ${
-            step==='confirm-bin' ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground'
-          }`}>2</div>
-          <p className={`text-sm ${step==='confirm-bin' ? 'font-semibold text-foreground' : 'text-muted-foreground'}`}>扫分拣格确认</p>
-        </div>
-
         {/* 分拣提示卡 */}
         {hint && step==='confirm-bin' && (
           <PdaCard>
             <div className="space-y-3">
-              <p className="text-xs text-muted-foreground">请将以下商品放入指定分拣格</p>
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs text-muted-foreground">请将以下商品放入指定分拣格</p>
+                {hint.priority === 1 && <SoftStatusLabel label="加急" tone="danger" />}
+              </div>
               <div className="rounded-xl bg-primary/5 border border-primary/20 p-4 text-center">
                 <p className="font-mono text-4xl font-black text-primary [overflow-wrap:anywhere]">{hint.binCode}</p>
                 <p className="text-xs text-muted-foreground mt-1">分拣格编号</p>
@@ -387,26 +464,70 @@ export default function PdaSortPage() {
             <PdaEmptyCard icon={<ClipboardList className="h-12 w-12 text-muted-foreground" />} title="暂无分拣格" description="请在仓库管理后台创建分拣格" />
           ) : (
             <>
-              <div className="flex items-center justify-between">
-                <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">分拣格状态</p>
-                <div className="flex gap-3 text-xs tabular-nums">
-                  <span className="text-success-ink">空闲 {freeBins.length}</span>
-                  <span className="text-warning-ink">占用 {occupiedBins.length}</span>
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">分拣格状态 · 点占用格看明细</p>
+                  <span className="text-xs tabular-nums text-muted-foreground">空闲 {freeBins.length}</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs tabular-nums">
+                  <span className="inline-flex items-center gap-1 text-success-ink">
+                    <span className="h-2 w-2 rounded-full bg-success" aria-hidden="true" />
+                    已拣齐 {doneBinsCount}
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-warning-ink">
+                    <span className="h-2 w-2 rounded-full bg-warning" aria-hidden="true" />
+                    拣货中 {partialBinsCount}
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-destructive-ink">
+                    <span className="h-2 w-2 rounded-full bg-destructive" aria-hidden="true" />
+                    未开始 {notStartedBinsCount}
+                  </span>
                 </div>
               </div>
               <div className="grid grid-cols-3 gap-2">
-                {(bins ?? []).map((bin: SortingBin) => (
-                  <div key={bin.id} className={`min-w-0 rounded-xl border p-3 text-center ${
-                    bin.status===2 ? 'border-warning/30 bg-warning/10' : 'border-border bg-card'
-                  }`}>
-                    <p className={`font-mono text-lg font-black [overflow-wrap:anywhere] ${
-                      bin.status===2 ? 'text-warning-ink' : 'text-muted-foreground'
-                    }`}>{bin.code}</p>
-                    <PdaOverviewText className="mt-0.5">
-                      {bin.status===2 ? (bin.customerName ?? bin.currentTaskNo ?? '占用中') : '空闲'}
-                    </PdaOverviewText>
-                  </div>
-                ))}
+                {(bins ?? []).map((bin: SortingBin) => {
+                  if (bin.status !== 2) {
+                    return (
+                      <div key={bin.id} className="min-w-0 rounded-xl border border-border bg-card p-3 text-center">
+                        <p className="font-mono text-lg font-black text-muted-foreground [overflow-wrap:anywhere]">{bin.code}</p>
+                        <PdaOverviewText className="mt-0.5">空闲</PdaOverviewText>
+                      </div>
+                    )
+                  }
+                  const stage = bin.pickStage ?? 'partial'
+                  const tileTone = stage === 'done'
+                    ? 'border-success/35 bg-success/10 hover:border-success/60 hover:bg-success/15'
+                    : stage === 'not_started'
+                      ? 'border-destructive/30 bg-destructive/10 hover:border-destructive/55 hover:bg-destructive/15'
+                      : 'border-warning/35 bg-warning/10 hover:border-warning/60 hover:bg-warning/15'
+                  const codeTone = stage === 'done'
+                    ? 'text-success-ink'
+                    : stage === 'not_started'
+                      ? 'text-destructive-ink'
+                      : 'text-warning-ink'
+                  const isUrgent = bin.currentTaskPriority === 1
+                  return (
+                    <button
+                      key={bin.id}
+                      type="button"
+                      data-pick-stage={stage}
+                      data-urgent={isUrgent ? 'true' : undefined}
+                      aria-label={`查看分拣格 ${bin.code} 明细`}
+                      onClick={() => nav(`/pda/sort/bin/${bin.id}`)}
+                      className={`relative min-w-0 rounded-xl border p-3 text-center transition-all motion-reduce:transition-none motion-safe:active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${tileTone}`}
+                    >
+                      {isUrgent && (
+                        <span className="absolute right-1.5 top-1.5 rounded bg-destructive px-1 py-0.5 text-xs font-bold leading-none text-destructive-foreground">
+                          急
+                        </span>
+                      )}
+                      <p className={`font-mono text-lg font-black [overflow-wrap:anywhere] ${codeTone}`}>{bin.code}</p>
+                      <PdaOverviewText className="mt-0.5">
+                        {bin.customerName ?? bin.currentTaskNo ?? '占用中'}
+                      </PdaOverviewText>
+                    </button>
+                  )
+                })}
               </div>
             </>
           )
@@ -426,6 +547,8 @@ export default function PdaSortPage() {
           onDuplicate={() => err('重复扫码，请稍候')}
         />
       </PdaBottomBar>
+      </>
+      )}
     </div>
   )
 }

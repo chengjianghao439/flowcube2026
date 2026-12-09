@@ -1,4 +1,4 @@
-import { Route } from 'react-router-dom'
+import { Navigate, Route, useParams } from 'react-router-dom'
 import { PdaProtectedRoute, PdaGuestRoute } from './PdaAuthRoutes'
 import PdaLayout from '@/layouts/PdaLayout'
 import PdaRoutePermission from '@/components/pda/PdaRoutePermission'
@@ -8,11 +8,11 @@ import {
   PdaLoginPage,
   PdaIndexPage,
   PdaPickingPage,
+  PdaPickingSkuPage,
   PdaTaskPage,
   PdaInboundPage,
   PdaReceivePage,
   PdaPutawayPage,
-  PdaCheckPage,
   PdaPackPage,
   PdaStockcheckPage,
   PdaSplitPage,
@@ -23,6 +23,7 @@ import {
   PdaSettingsPage,
   PdaShipPage,
   PdaSortPage,
+  PdaSortBinDetailPage,
   PdaSaleReturnListPage,
   PdaSaleReturnReceivePage,
   PdaSaleReturnPutawayPage,
@@ -35,6 +36,15 @@ import {
   PdaMovePage,
   PdaPendingRequestsPage,
 } from './pdaPages'
+
+function PdaCheckRedirect() {
+  const { id } = useParams<{ id?: string }>()
+  const taskId = Number(id)
+  const target = Number.isSafeInteger(taskId) && taskId > 0
+    ? `/pda/sort?mode=check&taskId=${taskId}`
+    : '/pda/sort?mode=check'
+  return <Navigate to={target} replace />
+}
 
 // ERP 浏览器与独立 PDA 构建共用同一份路由、认证及权限定义。
 export function pdaRoutes() {
@@ -57,18 +67,19 @@ export function pdaRoutes() {
               <Route path="putaway/:id" element={<PdaRoutePermission title="扫码上架" required={[PERMISSIONS.INBOUND_ORDER_VIEW, PERMISSIONS.INBOUND_PUTAWAY_EXECUTE]}><PdaPutawayPage /></PdaRoutePermission>} />
               <Route path="putaway" element={<PdaRoutePermission title="扫码上架" required={[PERMISSIONS.INBOUND_ORDER_VIEW, PERMISSIONS.INBOUND_PUTAWAY_EXECUTE]}><PdaPutawayPage /></PdaRoutePermission>} />
               <Route path="picking" element={<PdaRoutePermission title="拣货任务" required={[PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_PICK]}><PdaPickingPage /></PdaRoutePermission>} />
+              <Route path="picking/sku/:productId" element={<PdaRoutePermission title="按商品拣货" required={[PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_PICK]}><PdaPickingSkuPage /></PdaRoutePermission>} />
               <Route path="task/:id" element={<PdaRoutePermission title="扫码拣货" required={[PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_PICK]}><PdaTaskPage /></PdaRoutePermission>} />
-              <Route path="check/:id" element={<PdaRoutePermission title="复核作业" required={[PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_CHECK]}><PdaCheckPage /></PdaRoutePermission>} />
-              <Route path="check" element={<PdaRoutePermission title="复核作业" required={[PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_CHECK]}><PdaCheckPage /></PdaRoutePermission>} />
+              <Route path="check/:id" element={<PdaRoutePermission title="复核作业" required={[PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_CHECK]}><PdaCheckRedirect /></PdaRoutePermission>} />
+              <Route path="check" element={<PdaRoutePermission title="复核作业" required={[PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_CHECK]}><PdaCheckRedirect /></PdaRoutePermission>} />
               <Route path="pack/:id" element={<PdaRoutePermission title="打包作业" required={[PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_PACK]}><PdaPackPage /></PdaRoutePermission>} />
               <Route path="pack" element={<PdaRoutePermission title="打包作业" required={[PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_PACK]}><PdaPackPage /></PdaRoutePermission>} />
-              {/* 塑料盒作业：扫 B 还原整件（主语义）；旧 I→散件盒方向保留为同页另一分支 */}
-              <Route path="split" element={<PdaRoutePermission title="塑料盒作业" required={[PERMISSIONS.INVENTORY_CONTAINER_SPLIT]}><PdaSplitPage /></PdaRoutePermission>} />
-              <Route path="plastic-box" element={<PdaRoutePermission title="塑料盒作业" required={[PERMISSIONS.INVENTORY_CONTAINER_SPLIT]}><PdaPlasticBoxPage /></PdaRoutePermission>} />
+              {/* 散件盒作业：扫 B 还原整件（主语义）；旧 I→散件盒方向保留为同页另一分支 */}
+              <Route path="split" element={<PdaRoutePermission title="散件盒作业" required={[PERMISSIONS.INVENTORY_CONTAINER_SPLIT]}><PdaSplitPage /></PdaRoutePermission>} />
+              <Route path="plastic-box" element={<PdaRoutePermission title="拆合与散件盒" required={[PERMISSIONS.INVENTORY_CONTAINER_SPLIT]}><PdaPlasticBoxPage /></PdaRoutePermission>} />
               {/* 本人原拆分查询沿request-status契约；设备仍必需，重试在页面和handler守原SPLIT。 */}
               <Route path="split-recovery" element={<PdaRoutePermission title="拆分结果核对" required={[]}><PdaSplitRecoveryPage /></PdaRoutePermission>} />
               {/* 放货：扫整件来源 → 扫目标盒 → 全部放入 */}
-              <Route path="fill" element={<PdaRoutePermission title="塑料盒放货" required={[PERMISSIONS.INVENTORY_CONTAINER_SPLIT]}><PdaFillPage /></PdaRoutePermission>} />
+              <Route path="fill" element={<PdaRoutePermission title="散件盒放货" required={[PERMISSIONS.INVENTORY_CONTAINER_SPLIT]}><PdaFillPage /></PdaRoutePermission>} />
               <Route path="stockcheck/:id" element={<PdaRoutePermission title="扫码盘点" required={[PERMISSIONS.STOCKCHECK_VIEW]}><PdaStockcheckPage /></PdaRoutePermission>} />
               <Route path="stockcheck" element={<PdaRoutePermission title="扫码盘点" required={[PERMISSIONS.STOCKCHECK_VIEW]}><PdaStockcheckPage /></PdaRoutePermission>} />
               {/* 设备绑定与系统设置不挂业务权限：任何能登录 PDA 的操作员都要能绑定和调整本机设置 */}
@@ -77,7 +88,8 @@ export function pdaRoutes() {
               <Route path="pending-requests" element={<PdaRoutePermission title="待确认操作" required={[]}><PdaPendingRequestsPage /></PdaRoutePermission>} />
               <Route path="ship/:id" element={<PdaRoutePermission title="出库确认" required={[PERMISSIONS.WAREHOUSE_TASK_SHIP]}><PdaShipPage /></PdaRoutePermission>} />
               <Route path="ship" element={<PdaRoutePermission title="出库确认" required={[PERMISSIONS.WAREHOUSE_TASK_SHIP]}><PdaShipPage /></PdaRoutePermission>} />
-              <Route path="sort" element={<PdaRoutePermission title="分拣作业" required={[PERMISSIONS.SORTING_BIN_VIEW, PERMISSIONS.WAREHOUSE_TASK_SORT]}><PdaSortPage /></PdaRoutePermission>} />
+              <Route path="sort" element={<PdaRoutePermission title="分拣复核" mode="any" required={[PERMISSIONS.WAREHOUSE_TASK_SORT, PERMISSIONS.WAREHOUSE_TASK_CHECK]}><PdaSortPage /></PdaRoutePermission>} />
+              <Route path="sort/bin/:binId" element={<PdaRoutePermission title="分拣格明细" required={[PERMISSIONS.SORTING_BIN_VIEW]}><PdaSortBinDetailPage /></PdaRoutePermission>} />
               <Route path="cancel-return" element={<PdaRoutePermission title="拣货退回" required={[PERMISSIONS.WAREHOUSE_TASK_CANCEL_RETURN_VIEW]}><PdaCancelReturnPage /></PdaRoutePermission>} />
               <Route path="cancel-return/:id" element={<PdaRoutePermission title="拣货退回确认" required={[PERMISSIONS.WAREHOUSE_TASK_CANCEL_RETURN_VIEW, PERMISSIONS.WAREHOUSE_TASK_CANCEL_RETURN]}><PdaCancelReturnPage /></PdaRoutePermission>} />
               <Route path="adjustments" element={<PdaRoutePermission title="改单确认" required={[PERMISSIONS.WAREHOUSE_TASK_ADJUST_VIEW]}><PdaAdjustmentPage /></PdaRoutePermission>} />

@@ -12,6 +12,7 @@ export interface InboundTaskItem {
   purchaseItemId: number | null
   productId: number
   productCode: string | null
+  productBarcode?: string | null
   productName: string
   articleNumber: string | null
   spec: string | null
@@ -22,8 +23,6 @@ export interface InboundTaskItem {
   putawayQty: number
   boxUnit?: string | null    // 主辅助单位名（如"箱"），供 PDA 收货按箱快捷录入（文档03 Phase4b）
   boxRate?: number | null    // 1 辅助单位 = N 基本单位（率由系统给定，现场不可改）
-  batchManaged?: boolean
-  shelfLifeDays?: number | null
   unitPrice: number | null
   /** 行备注：收货明细无快照列，详情联表查询时从来源采购明细现查；手动建单为 null */
   remark?: string | null
@@ -42,6 +41,7 @@ interface InboundPrintSummary {
   failed: number
   timeout: number
   unassigned?: number
+  awaitingPrint?: number
 }
 
 interface InboundPutawaySummary {
@@ -66,7 +66,7 @@ interface InboundTimelineEvent {
 interface InboundRecentPrintJob {
   id: number
   status: number
-  statusKey: 'queued' | 'printing' | 'success' | 'failed' | 'timeout' | 'unassigned' | 'cancelled'
+  statusKey: 'queued' | 'printing' | 'success' | 'failed' | 'timeout' | 'unassigned' | 'awaiting_print' | 'cancelled'
   statusLabel: string
   printerCode: string | null
   printerName: string | null
@@ -87,7 +87,7 @@ interface InboundPrintBatch {
   title: string
   dispatchReason: string | null
   dispatchReasonLabel: string
-  statusKey: 'queued' | 'printing' | 'success' | 'failed' | 'timeout' | 'unassigned' | 'cancelled'
+  statusKey: 'queued' | 'printing' | 'success' | 'failed' | 'timeout' | 'unassigned' | 'awaiting_print' | 'cancelled'
   statusLabel: string
   total: number
   queued: number
@@ -167,6 +167,7 @@ export interface InboundTask {
   timeline?: InboundTimelineEvent[]
   recentPrintJobs?: InboundRecentPrintJob[]
   printBatches?: InboundPrintBatch[]
+  awaitingPrintJobIds?: number[]
   exceptionFlags?: InboundExceptionFlags
   createdAt: string
   updatedAt: string
@@ -184,10 +185,6 @@ export interface ReceiveParams {
   confirmDuplicate?: boolean
   /** 错货防护：扫码核对通过时带上原始扫码值，后端兜底比对商品条码/编码 */
   scannedBarcode?: string
-  /** 批次/效期（batch_managed 商品后端强制；效期可由生产日期+保质期推算） */
-  batchNo?: string
-  mfgDate?: string
-  expDate?: string
 }
 
 export interface ReceivePackageResult {
@@ -222,6 +219,7 @@ interface InboundContainerRow {
   taskId: number | null
   productId: number
   productCode: string | null
+  productBarcode?: string | null
   productName: string | null
   qty: number
   unit: string | null

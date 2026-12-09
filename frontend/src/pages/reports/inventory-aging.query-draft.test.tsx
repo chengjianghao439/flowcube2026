@@ -32,13 +32,12 @@ const oldAdapter = apiClient.defaults.adapter, oldEnv = apiClient.defaults.env
 const transport = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
   const method = (typeof input === 'object' && 'method' in input ? input.method : init?.method) || 'GET'
-  if (url.origin !== 'http://query-draft-06.fixture.invalid' || method !== 'GET' || ![apiPath, '/api/warehouses/active', '/api/inventory/aging/expiry'].includes(url.pathname)) {
+  if (url.origin !== 'http://query-draft-06.fixture.invalid' || method !== 'GET' || ![apiPath, '/api/warehouses/active'].includes(url.pathname)) {
     unexpected.push(`${method} ${url.origin}${url.pathname}`); return response({ success: false, message: '禁止未声明请求' }, 403)
   }
   requests.push(url)
   if (url.pathname === apiPath) return respondList(url)
-  if (url.pathname === '/api/warehouses/active') return response({ success: true, data: warehouses })
-  return response({ success: true, data: { list: [], warnDays: 30 } })
+  return response({ success: true, data: warehouses })
 })
 function response(body: unknown, status = 200) { return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } }) }
 function row(revision = 1, warehouseName = '合成仓B') { return { id: 'SYN'+revision, productId: 42, productCode: `R-SYN${revision}`, productName: `合成报表商品${revision}`, unit: '个', warehouseId: 9, warehouseName, qty0_30: 1, qty30_60: 0, qty60_90: 0, qty90p: 0, totalQty: 1, totalValue: 1, avgAgeDays: 10, maxAgeDays: 10, lastOutboundAt: null, daysSinceOutbound: null, isStale: false } }
@@ -148,13 +147,6 @@ test('AGING-Q07 回车应用当前全部草稿', async () => {
   await ready(); await openQuery(); await edit(); await act(async () => keyword().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
   await wait(() => expect(listRequests().at(-1)?.searchParams.get('keyword')).toBe(draft.keyword))
   expect(document.querySelector('[role="dialog"]')).toBeNull(); expect(Object.fromEntries(listRequests().at(-1)!.searchParams)).toEqual({ keyword: draft.keyword, warehouseId: '9', staleDays: '120', page: '1', pageSize: '200' })
-})
-test('AGING-Q08 切换效期预警再返回保留已应用查询与原阈值', async () => {
-  await ready(); await openQuery(); await edit(); await click('查询', dialog()); await wait(() => expect(listRequests().at(-1)?.searchParams.get('staleDays')).toBe('120'))
-  await click('效期预警'); await wait(() => expect(requests.some(url => url.pathname === '/api/inventory/aging/expiry')).toBe(true))
-  const expiry = requests.find(url => url.pathname === '/api/inventory/aging/expiry')!
-  expect(Object.fromEntries(expiry.searchParams)).toEqual({ warehouseId: '9', warnDays: '30' })
-  await click('存放明细'); await click('查询'); await wait(() => expect(fields()).toEqual(draft))
 })
 
 test('明确从未出库的记录也进入滞销口径，库龄单独从本仓起算', async () => {

@@ -51,8 +51,8 @@ vi.mock('@/api/sorting-bins', () => ({ getSortingBinsApi: async () => [], scanPr
   taskId: 42, taskNo: 'WT042', itemId: 9, sortingBinCode: 'A01', productCode: 'P1', productName: '商品', sortableQty: 1, unit: '个',
 }) }))
 
-import Check from './check'
 import Sort from './sort'
+import SortCheckPanel from './SortCheckPanel'
 import Task from './task'
 import Pack from './pack'
 
@@ -61,15 +61,17 @@ let host: HTMLDivElement
 let root: Root
 let client: QueryClient
 let rerender: () => void
-function Location() { const loc = useLocation(); state.nav = useNavigate(); return <output>{loc.pathname}</output> }
-const pages = { check: Check, sort: Sort, task: Task, pack: Pack }
+function Location() { const loc = useLocation(); state.nav = useNavigate(); return <output>{loc.pathname}{loc.search}</output> }
+const pages = { check: Sort, sort: Sort, task: Task, pack: Pack }
 async function mount(page: keyof typeof pages) {
   const Page = pages[page]
   host = document.createElement('div'); document.body.appendChild(host)
   root = createRoot(host)
   client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
-  rerender = () => root.render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[`/pda/${page}${page === 'sort' ? '' : '/42'}`]}>
-    <Location /><Routes><Route path={`/pda/${page}${page === 'sort' ? '' : '/:id'}`} element={<Page />} /><Route path="*" element={<div>目标页</div>} /></Routes>
+  const initialEntry = page === 'check' ? '/pda/sort?mode=check&taskId=42' : `/pda/${page}${page === 'sort' ? '' : '/42'}`
+  const routePath = page === 'check' ? '/pda/sort' : `/pda/${page}${page === 'sort' ? '' : '/:id'}`
+  rerender = () => root.render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[initialEntry]}>
+    <Location /><Routes><Route path={routePath} element={<Page />} /><Route path="*" element={<div>目标页</div>} /></Routes>
   </MemoryRouter></QueryClientProvider>)
   await act(async () => { rerender() })
   await settle()
@@ -92,36 +94,54 @@ beforeEach(() => {
 })
 afterEach(async () => { await act(async () => { root?.unmount(); client?.clear() }); host?.remove(); vi.clearAllMocks() })
 
-test('复核完成入口携带原任务 ID，选择任务与返回入口保留', async () => {
+test('复核完成入口携带原任务 ID，继续复核下一单入口保留', async () => {
   state.taskStatus = 4; await mount('check'); state.taskStatus = 5
-  await confirmed('warehouse.check-scan.42', { allChecked: true })
-  expect(host.textContent).toContain('WT042'); expect(button('选择任务')).toBeTruthy()
-  await click('去打包'); expect(host.querySelector('output')?.textContent).toBe('/pda/pack/42')
+  await confirmed('warehouse.check-scan.42', { allChecked: true }, true)
+  expect(host.textContent).toContain('WT042'); expect(button('继续复核下一单')).toBeTruthy()
+  await click('去打包装箱'); expect(host.querySelector('output')?.textContent).toBe('/pda/pack/42')
 })
 test.each([[P.WAREHOUSE_TASK_PACK], [P.WAREHOUSE_TASK_VIEW]])('复核目标同时要求 VIEW 与 PACK，只有 %s 时不给入口', async permission => {
-  state.permissions = [permission]; state.taskStatus = 4; await mount('check'); state.taskStatus = 5
-  await confirmed('warehouse.check-scan.42', { allChecked: true }); expect(button('去打包')).toBeUndefined()
+  state.permissions = [permission]; state.taskStatus = 4
+  host = document.createElement('div'); document.body.appendChild(host)
+  root = createRoot(host)
+  client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
+  await act(async () => {
+    root.render(<QueryClientProvider client={client}><MemoryRouter initialEntries={['/pda/sort?mode=check&taskId=42']}>
+      <Location /><SortCheckPanel selectedTaskId={42} onSelectTask={() => {}} />
+    </MemoryRouter></QueryClientProvider>)
+  })
+  await settle()
+  state.taskStatus = 5
+  await confirmed('warehouse.check-scan.42', { allChecked: true }, true)
+  expect(button('去打包装箱')).toBeUndefined()
 })
 test('未确认的复核不能进入下一步，换任务后旧完成结果也不放行', async () => {
   state.taskStatus = 4; state.pending = { action: 'warehouse.check-scan.42', requestKey: 'key' }; await mount('check')
-  expect(button('去打包')).toBeUndefined()
-  state.pending = null; state.taskStatus = 5; await confirmed('warehouse.check-scan.42', { allChecked: true })
-  await act(async () => { state.nav?.('/pda/check/43') }); await settle()
-  expect(button('去打包')).toBeUndefined()
+  expect(button('去打包装箱')).toBeUndefined()
+  state.pending = null; state.taskStatus = 5; await confirmed('warehouse.check-scan.42', { allChecked: true }, true)
+  await act(async () => { state.nav?.('/pda/sort?mode=check&taskId=43') }); await settle()
+  expect(button('去打包装箱')).toBeUndefined()
 })
-test('拣货完成展示任务号并进入全局分拣，提示仍需扫码货码格码', async () => {
+test('拣货完成展示任务号并进入分拣复核，提示仍需扫码货码格码', async () => {
   state.taskStatus = 2; await mount('task'); state.taskStatus = 3
   await confirmed('warehouse.ready.42', { taskId: 42 })
   expect(host.textContent).toContain('WT042'); expect(host.textContent).toContain('分拣格')
-  expect(button('返回任务列表')).toBeTruthy(); await click('去分拣')
-  expect(host.querySelector('output')?.textContent).toBe('/pda/sort')
+  expect(button('返回任务列表')).toBeTruthy(); await click('去分拣复核')
+  expect(host.querySelector('output')?.textContent).toBe('/pda/sort?taskId=42')
 })
 test('分拣确认真实任务后可进入该任务复核，继续扫码保持原模式', async () => {
   state.taskStatus = 4; await mount('sort')
   await act(async () => { state.scan?.('P1') }); await act(async () => { state.scan?.('A01') }); await settle()
-  expect(state.sort).toHaveBeenCalledWith(42, [{ itemId: 9, sortedQty: 1 }], 'key')
+  expect(state.sort).toHaveBeenCalledWith(42, [{ itemId: 9, sortedQty: 1, binCode: 'A01' }], 'key')
   expect(host.textContent).toContain('WT042'); await click('去复核')
-  expect(host.querySelector('output')?.textContent).toBe('/pda/check/42')
+  expect(host.querySelector('output')?.textContent).toBe('/pda/sort?mode=check&taskId=42')
+})
+test('分拣复核合并进入待打包(5)后直接展示去打包交接入口', async () => {
+  state.taskStatus = 5; await mount('sort')
+  await act(async () => { state.scan?.('P1') }); await act(async () => { state.scan?.('A01') }); await settle()
+  expect(host.textContent).toContain('WT042'); expect(host.textContent).toContain('待打包')
+  await click('去打包')
+  expect(host.querySelector('output')?.textContent).toBe('/pda/pack/42')
 })
 test('分拣恢复入口只能使用冻结记录原任务，即使当前提示属于另一任务', async () => {
   state.taskStatus = 4; await mount('sort'); await act(async () => { state.scan?.('P1') })
@@ -131,7 +151,7 @@ test('分拣恢复入口只能使用冻结记录原任务，即使当前提示�
   await confirmed('warehouse.sort', { allSorted: true }, true)
   state.pending = null; await act(async () => { rerender() }); await settle()
   expect(state.getTask).toHaveBeenCalledWith(73, { skipGlobalError: true })
-  await click('去复核'); expect(host.querySelector('output')?.textContent).toBe('/pda/check/73')
+  await click('去复核'); expect(host.querySelector('output')?.textContent).toBe('/pda/sort?mode=check&taskId=73')
 })
 test('旧分拣回执缺定位仍保留恢复兼容文案但没有下一步入口', async () => {
   state.taskStatus = 4; state.pending = { action: 'warehouse.sort', requestKey: 'key' }; await mount('sort')

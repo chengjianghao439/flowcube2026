@@ -78,9 +78,6 @@ export const LABEL_FIELD_DEFS_BY_TYPE: Record<number, PrintFieldDef[]> = {
     { key: 'warehouse_name', label: '仓库名称', type: 'text', defaultW: 72, defaultH: 7 },
     { key: 'warehouse_code', label: '仓库编码', type: 'text', defaultW: 72, defaultH: 7 },
     { key: 'location_code', label: '库位编码', type: 'text', defaultW: 72, defaultH: 7 },
-    { key: 'batch_no', label: '批次号', type: 'text', defaultW: 72, defaultH: 7 },
-    { key: 'mfg_date', label: '生产日期', type: 'text', defaultW: 72, defaultH: 7 },
-    { key: 'exp_date', label: '到期日期', type: 'text', defaultW: 72, defaultH: 7 },
   ],
   7: [
     { key: 'box_code', label: '物流条码', type: 'barcode', defaultW: 72, defaultH: 12 },
@@ -106,7 +103,7 @@ export const LABEL_FIELD_DEFS_BY_TYPE: Record<number, PrintFieldDef[]> = {
     { key: 'color', label: '颜色', type: 'text', defaultW: 72, defaultH: 7 },
   ],
   9: [
-    { key: 'container_code', label: '塑料盒条码', type: 'barcode', defaultW: 72, defaultH: 16 },
+    { key: 'container_code', label: '散件盒条码', type: 'barcode', defaultW: 72, defaultH: 16 },
     { key: 'product_name', label: '品名', type: 'text', defaultW: 72, defaultH: 12 },
     { key: 'qty', label: '数量', type: 'text', defaultW: 72, defaultH: 7 },
     { key: 'product_code', label: '商品编码', type: 'text', defaultW: 72, defaultH: 7 },
@@ -117,9 +114,6 @@ export const LABEL_FIELD_DEFS_BY_TYPE: Record<number, PrintFieldDef[]> = {
     { key: 'warehouse_name', label: '仓库名称', type: 'text', defaultW: 72, defaultH: 7 },
     { key: 'warehouse_code', label: '仓库编码', type: 'text', defaultW: 72, defaultH: 7 },
     { key: 'location_code', label: '库位编码', type: 'text', defaultW: 72, defaultH: 7 },
-    { key: 'batch_no', label: '批次号', type: 'text', defaultW: 72, defaultH: 7 },
-    { key: 'mfg_date', label: '生产日期', type: 'text', defaultW: 72, defaultH: 7 },
-    { key: 'exp_date', label: '到期日期', type: 'text', defaultW: 72, defaultH: 7 },
   ],
   10: [
     { key: 'location_barcode', label: '库位条码', type: 'barcode', defaultW: 72, defaultH: 14 },
@@ -198,7 +192,7 @@ export const DEFAULT_LABEL_ELEMENTS: Record<number, TemplateElement[]> = {
     { id: 'lb8_sp', type: 'text', fieldKey: 'spec', label: '型号', x: 2, y: 26, width: 71, height: 6, fontSize: 9, fontWeight: 'normal', textAlign: 'left', border: false },
   ],
   9: [
-    { id: 'lb9_bc', type: 'barcode', fieldKey: 'container_code', label: '塑料盒条码', x: 2, y: 2, width: 71, height: 12, fontSize: 10, fontWeight: 'normal', textAlign: 'left', border: false },
+    { id: 'lb9_bc', type: 'barcode', fieldKey: 'container_code', label: '散件盒条码', x: 2, y: 2, width: 71, height: 12, fontSize: 10, fontWeight: 'normal', textAlign: 'left', border: false },
     { id: 'lb9_pn', type: 'text', fieldKey: 'product_name', label: '品名', x: 2, y: 16, width: 71, height: 10, fontSize: 10, fontWeight: 'normal', textAlign: 'left', border: false },
   ],
   10: [
@@ -219,10 +213,10 @@ export const DEFAULT_LABEL_ELEMENTS: Record<number, TemplateElement[]> = {
 /** 标签画布预览示例数据（与打印变量一致，字段面板收敛后自动跟随） */
 export const LABEL_PREVIEW_SAMPLE: Record<number, Record<string, string>> = {
   5: { rack_barcode: 'H000001', rack_code: 'A-01-02', zone: 'A区', name: '主通道货架', warehouse_name: '主仓库', warehouse_code: 'WH001', max_levels: '5', max_positions: '10', remark: '主通道' },
-  6: { container_code: 'I000123', product_name: '示例商品', qty: '12', product_code: 'SP0001', article_number: 'JH-1001', spec: '500g', color: '蓝色', unit: '件', warehouse_name: '主仓库', warehouse_code: 'WH001', location_code: 'A01-01-0101', batch_no: 'BATCH-20260901', mfg_date: '2026-09-01', exp_date: '2027-09-01' },
+  6: { container_code: 'I000123', product_name: '示例商品', qty: '12', product_code: 'SP0001', article_number: 'JH-1001', spec: '500g', color: '蓝色', unit: '件', warehouse_name: '主仓库', warehouse_code: 'WH001', location_code: 'A01-01-0101' },
   7: { box_code: 'L000001', task_no: 'WT202403010001', customer_name: '某某客户', carrier_name: '顺丰速运', freight_type_name: '寄付', piece_count: '3 件', summary: '2 行 / 3 件', item_list: '商品A×2, 商品B×1', sale_order_no: 'SO202609010001', warehouse_name: '主仓库', warehouse_code: 'WH001', remark: '轻拿轻放' },
   8: { product_code: 'SP0001', product_name: '示例 SKU', spec: '500g', unit: '件', price: '12.50', article_number: 'JH-1001', color: '蓝色' },
-  9: { container_code: 'B000456', product_name: '零散商品', qty: '12', product_code: 'SP0001', article_number: 'JH-1001', spec: '500g', color: '蓝色', unit: '件', warehouse_name: '主仓库', warehouse_code: 'WH001', location_code: 'A01-01-0101', batch_no: 'BATCH-20260901', mfg_date: '2026-09-01', exp_date: '2027-09-01' },
+  9: { container_code: 'B000456', product_name: '零散商品', qty: '12', product_code: 'SP0001', article_number: 'JH-1001', spec: '500g', color: '蓝色', unit: '件', warehouse_name: '主仓库', warehouse_code: 'WH001', location_code: 'A01-01-0101' },
   10: { location_barcode: 'R000001', location_code: 'A01-01-0101', zone: 'A区', name: '主通道货架-1', warehouse_name: '主仓库', warehouse_code: 'WH001', aisle: '01', rack: '01', level: '1', position: '1', remark: '靠近入口' },
   11: { container_code: 'I000789', product_name: '零散商品', qty: '150', sale_order_no: 'SO202609010001', customer_name: '某某客户', product_code: 'SP0001', unit: '件' },
 }

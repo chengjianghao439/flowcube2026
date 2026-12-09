@@ -3,6 +3,8 @@ const AppError = require('../../utils/AppError')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
 const {
   WT_STATUS,
+  WT_STATUS_NAME,
+  WT_STATUS_PICK_POOL,
   isValidTransition,
   assertWarehouseTaskAction,
 } = require('../../constants/warehouseTaskStatus')
@@ -10,6 +12,7 @@ const { WT_EVENT, record: recordEvent } = require('./warehouse-task-events.servi
 const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { logSideEffectFailure, assertTaskPickScanClosure, assertTaskScope } = require('./warehouse-tasks.helpers')
 const { findById } = require('./warehouse-tasks.query')
+const { planPickSuggestions } = require('./pick-suggestions')
 
 /**
  * 清理本仓孤立容器锁（历史兼容入口：新任务已直接以 PICKING(2) 创建，跳过废弃的 PENDING(1) 态）
@@ -93,9 +96,6 @@ async function readyToShipWithinTransaction(conn, id, { requestKey, userId, scop
   if (taskRow.adjustment_requested_at) {
     throw new AppError('该任务有改单正在等待仓库确认，请先处理完成', 409)
   }
-  if (taskRow.shortage_reported_at) {
-    throw new AppError('该任务有待处理的现场报缺/破损异常，请先由销售或主管处置后再推进', 409, 'WAREHOUSE_TASK_SHORTAGE_PENDING')
-  }
   // 两类退货出库（采购退货、销售退货返货）都不走分拣/复核/打包：货要退回给供应商/客户，
   // 不是销售发货，装箱打印那套在这里没有对应物
   const isReturnOut = taskRow.task_type === 'purchase_return' || taskRow.task_type === 'sale_return_out'
@@ -115,7 +115,6 @@ async function readyToShipWithinTransaction(conn, id, { requestKey, userId, scop
   }
 
   // 同键重放取原结果。新请求才按当前阶段判断能否推进。
-  const targetStatus = isReturnOut ? WT_STATUS.SHIPPING : WT_STATUS.SORTING
   if (isReturnOut) {
     if (Number(taskRow.status) !== WT_STATUS.PICKING) {
       throw new AppError('退货出库任务已不在拣货中，请核对原操作结果', 409, 'RETURN_READY_STATUS_CHANGED')
@@ -128,6 +127,48 @@ async function readyToShipWithinTransaction(conn, id, { requestKey, userId, scop
   }
 
   await assertTaskPickScanClosure(conn, id)
+
+  // 散件盒拆零取货生成的取货标签（status=4 待手动打印）必须先点击打印释放，
+  // 否则下游分拣/复核/打包强制扫描该 I 码时现场无纸标签可扫导致卡死。
+  if (!isReturnOut) {
+    const [unprintedPickLabels] = await conn.query(
+      `SELECT DISTINCT j.id
+         FROM print_jobs j
+         INNER JOIN scan_logs sl
+           ON sl.container_id = j.ref_id
+          AND sl.task_id = ?
+          AND COALESCE(sl.scan_purpose, 1) = 1
+          AND sl.source_container_id IS NOT NULL
+        WHERE j.ref_type = 'inventory_container'
+          AND j.status = 4
+        ORDER BY j.id ASC`,
+      [id],
+    )
+    if (unprintedPickLabels.length > 0) {
+      const awaitingPrintJobIds = unprintedPickLabels.map(r => Number(r.id))
+      throw new AppError(
+        `本任务还有 ${awaitingPrintJobIds.length} 张散件盒取货标签尚未打印，请先点击打印贴标后再完成拣货`,
+        409,
+        'PICK_LABELS_AWAITING_PRINT',
+        { awaitingPrintJobIds },
+      )
+    }
+  }
+
+  // 若在「拣货中」已边拣边把全部货品扫入分拣格，拣货完成后直接进入「待复核(4)」，等待复核员扫码确认
+  let targetStatus = isReturnOut ? WT_STATUS.SHIPPING : WT_STATUS.SORTING
+  if (!isReturnOut) {
+    const [sortCheckRows] = await conn.query(
+      'SELECT required_qty, sorted_qty FROM warehouse_task_items WHERE task_id = ?',
+      [id],
+    )
+    const allAlreadySorted = sortCheckRows.length > 0
+      && sortCheckRows.every(i => Number(i.sorted_qty) >= Number(i.required_qty))
+    if (allAlreadySorted && isValidTransition(taskRow.status, WT_STATUS.CHECKING)) {
+      targetStatus = WT_STATUS.CHECKING
+    }
+  }
+
   await compareAndSetStatus(conn, {
     table: 'warehouse_tasks',
     id,
@@ -163,7 +204,11 @@ async function readyToShipWithinTransaction(conn, id, { requestKey, userId, scop
   if (requestState.enabled) {
     await completeOperationRequest(conn, requestState, {
       data: payload,
-      message: isReturnOut ? '已标记为待出库' : '已标记为待分拣',
+      message: isReturnOut
+        ? '已标记为待出库'
+        : targetStatus === WT_STATUS.CHECKING
+          ? '拣货与入格已完成，已进入待复核'
+          : '已标记为待分拣',
       resourceType: 'warehouse_task',
       resourceId: id,
     })
@@ -218,7 +263,6 @@ async function _fetchContainersForProducts(productIds, warehouseId, taskId, opts
   const [containers] = await pool.query(
     `SELECT c.id AS containerId, c.barcode, c.container_type AS containerType, c.remaining_qty AS remainingQty,
             c.product_id AS productId,
-            c.batch_no AS batchNo, c.exp_date AS expDate,
             c.locked_by_task_id AS lockedByTaskId,
             loc.code AS locationCode,
             loc.zone, loc.aisle, loc.rack, loc.level, loc.position
@@ -231,9 +275,8 @@ async function _fetchContainersForProducts(productIds, warehouseId, taskId, opts
        AND c.deleted_at IS NULL
        ${lockClause}
      ORDER BY
-       (c.exp_date IS NULL) ASC, c.exp_date ASC,
        loc.zone ASC, loc.aisle ASC, loc.rack ASC, loc.level ASC, loc.position ASC,
-       c.created_at ASC`,
+       c.created_at ASC, c.id ASC`,
     [productIds, warehouseId, taskId],
   )
   const grouped = {}
@@ -286,32 +329,47 @@ async function getPickSuggestions(taskId, scopeWarehouseIds = null) {
   const productIds   = pendingItems.map(i => i.productId)
   const grouped      = await _fetchContainersForProducts(productIds, task.warehouseId, taskId,
     { onlyLockedByTask: isSaleReturnReverse })
-  const blockedProductIds = [...new Set(productIds.filter(productId => !(grouped[productId] || []).length))]
+
+  const plansByItemId = new Map()
+  const emptySuggestionProductIds = []
+  for (const item of pendingItems) {
+    const remaining = Math.max(0, Math.round((item.requiredQty - item.pickedQty) * 100) / 100)
+    const plan = planPickSuggestions({
+      containers: grouped[item.productId] || [],
+      remaining,
+      taskId,
+      isSaleReturnReverse,
+    })
+    plansByItemId.set(item.id, plan)
+    if (!plan.suggestions.length) emptySuggestionProductIds.push(item.productId)
+  }
+  const blockedProductIds = [...new Set(emptySuggestionProductIds)]
   const blockedByProduct = await _fetchBlockingTasks(blockedProductIds, task.warehouseId, taskId)
 
   const items = task.items.map(item => {
-    const remaining = item.requiredQty - item.pickedQty
-    if (remaining <= 0) return { ...item, remaining: 0, suggestions: [], blockedByTasks: [] }
-    // 返货出库的预锁容器是**整批白名单**（出库要逐个容器数量闭合），不能只给前 10 个：
-    // 少显示的那几个操作员在推荐里点不到，只能去手工翻库位扫码。
-    const containers = isSaleReturnReverse ? (grouped[item.productId] || []) : (grouped[item.productId] || []).slice(0, 10)
+    const remaining = Math.max(0, Math.round((item.requiredQty - item.pickedQty) * 100) / 100)
+    if (remaining <= 0) {
+      return {
+        ...item,
+        remaining: 0,
+        suggestions: [],
+        blockedByTasks: [],
+        pickPlanSummary: { unmatchedQty: 0, oversizedCaseCount: 0, minOversizedCaseQty: null },
+        locationSummaries: [],
+      }
+    }
+    const plan = plansByItemId.get(item.id) || {
+      suggestions: [],
+      pickPlanSummary: { unmatchedQty: remaining, oversizedCaseCount: 0, minOversizedCaseQty: null },
+      locationSummaries: [],
+    }
     return {
       ...item,
       remaining,
       blockedByTasks: blockedByProduct[item.productId] || [],
-      suggestions: containers.map(c => ({
-        containerId:  c.containerId,
-        barcode:      c.barcode,
-        containerKind: Number(c.containerType) === 2 || /^B/i.test(String(c.barcode || '')) ? 'plastic_box' : 'inventory',
-        locationCode: c.locationCode || null,
-        remainingQty: Number(c.remainingQty),
-        batchNo:      c.batchNo || null,
-        expDate:      c.expDate || null,
-        // 前端 SuggestionRow 把 locked 当作「不可点」。对普通任务，本任务已锁的容器代表
-        // 「这次拣货已经扫过它」，禁用是对的；但返货出库的预锁容器恰恰是分配给本任务的
-        // 待拣目标，标成锁定会让正确批次全部点不了（2026-09-26 PDA 实测）。
-        locked:       isSaleReturnReverse ? false : c.lockedByTaskId === taskId,
-      })),
+      suggestions: plan.suggestions,
+      pickPlanSummary: plan.pickPlanSummary,
+      locationSummaries: plan.locationSummaries || [],
     }
   })
 
@@ -336,29 +394,34 @@ async function getPickRoute(taskId, scopeWarehouseIds = null) {
 
   const allSteps = []
   for (const item of pendingItems) {
-    let need = item.requiredQty - item.pickedQty
-    for (const c of (grouped[item.productId] || [])) {
-      if (need <= 0) break
-      const qty = Math.min(Number(c.remainingQty), need)
+    const remaining = Math.max(0, Math.round((item.requiredQty - item.pickedQty) * 100) / 100)
+    const rawList = grouped[item.productId] || []
+    const rawById = new Map(rawList.map(c => [Number(c.containerId), c]))
+    const plan = planPickSuggestions({
+      containers: rawList,
+      remaining,
+      taskId,
+      isSaleReturnReverse,
+    })
+    for (const s of plan.suggestions.filter(entry => entry.recommended)) {
+      const raw = rawById.get(Number(s.containerId))
       allSteps.push({
         itemId:       item.id,
         productId:    item.productId,
         productCode:  item.productCode,
         productName:  item.productName,
         unit:         item.unit,
-        containerId:  c.containerId,
-        barcode:      c.barcode,
-        locationCode: c.locationCode || null,
-        zone:     c.zone     || '',
-        aisle:    c.aisle    || '',
-        rack:     c.rack     || '',
-        level:    c.level    || '',
-        position: c.position || '',
-        qty,
-        // 同 getPickSuggestions：返货出库的预锁容器是待拣目标，不是「已占用」，不标锁定
-        locked: isSaleReturnReverse ? false : c.lockedByTaskId === taskId,
+        containerId:  s.containerId,
+        barcode:      s.barcode,
+        locationCode: s.locationCode || null,
+        zone:         raw?.zone     || '',
+        aisle:        raw?.aisle    || '',
+        rack:         raw?.rack     || '',
+        level:        raw?.level    || '',
+        position:     raw?.position || '',
+        qty:          s.suggestedPickQty,
+        locked:       s.locked,
       })
-      need -= qty
     }
   }
 
@@ -389,6 +452,160 @@ async function getPickRoute(taskId, scopeWarehouseIds = null) {
   }
 }
 
+/**
+ * 按商品（SKU）聚合当前待拣任务明细与推荐库位：
+ * 用于 PDA「商品列表」直接进入按商品拣货视图，无需先跳入单个订单任务页。
+ */
+async function getMySkuPickDetail(productId, scopeWarehouseIds = null) {
+  const pid = Number(productId)
+  if (!Number.isSafeInteger(pid) || pid <= 0) {
+    throw new AppError('商品编号无效', 400, 'INVALID_ID')
+  }
+  const params = [pid]
+  let scopeSql = ''
+  if (Array.isArray(scopeWarehouseIds)) {
+    if (scopeWarehouseIds.length) { scopeSql = ' AND wt.warehouse_id IN (?)'; params.push(scopeWarehouseIds) }
+    else scopeSql = ' AND 1=0'
+  }
+  const [rows] = await pool.query(
+    `SELECT
+       wt.id AS taskId, wt.task_no AS taskNo, wt.task_type AS taskType,
+       wt.sale_order_no AS saleOrderNo, wt.customer_name AS customerName,
+       wt.warehouse_id AS warehouseId, wt.warehouse_name AS warehouseName,
+       wt.status, wt.priority, wt.shortage_reported_at AS shortageReportedAt,
+       wti.id AS itemId, wti.product_id AS productId,
+       wti.product_code AS productCode, wti.product_name AS productName,
+       wti.article_number AS articleNumber, wti.spec, wti.color, wti.unit,
+       wti.required_qty AS requiredQty, wti.picked_qty AS pickedQty,
+       wti.allow_decimal_qty_snapshot AS allowDecimalQtySnapshot
+     FROM warehouse_task_items wti
+     INNER JOIN warehouse_tasks wt ON wt.id = wti.task_id
+     WHERE wti.product_id = ?
+       AND wt.status IN (${WT_STATUS_PICK_POOL.join(',')})
+       AND wt.deleted_at IS NULL
+       AND wt.cancel_requested_at IS NULL
+       AND wt.adjustment_requested_at IS NULL${scopeSql}
+     ORDER BY
+       CASE WHEN wti.picked_qty >= wti.required_qty THEN 1 ELSE 0 END ASC,
+       wt.priority ASC,
+       wt.id ASC,
+       wti.id ASC`,
+    params,
+  )
+
+  if (!rows.length) {
+    const [[prod]] = await pool.query(
+      'SELECT id, code, name, article_number, spec, color, unit FROM product_items WHERE id = ? AND deleted_at IS NULL',
+      [pid],
+    )
+    if (!prod) throw new AppError('商品不存在', 404)
+    return {
+      productId: Number(prod.id),
+      productCode: prod.code,
+      productName: prod.name,
+      articleNumber: prod.article_number || null,
+      spec: prod.spec || null,
+      color: prod.color || null,
+      unit: prod.unit || '',
+      totalRequired: 0,
+      totalPicked: 0,
+      totalRemaining: 0,
+      lines: [],
+    }
+  }
+
+  const taskIds = [...new Set(rows.map(r => Number(r.taskId)))]
+  const [taskTotals] = await pool.query(
+    `SELECT task_id AS taskId,
+            COALESCE(SUM(required_qty), 0) AS totalRequired,
+            COALESCE(SUM(picked_qty), 0) AS totalPicked
+     FROM warehouse_task_items
+     WHERE task_id IN (?)
+     GROUP BY task_id`,
+    [taskIds],
+  )
+  const taskTotalById = new Map(taskTotals.map(t => [Number(t.taskId), {
+    totalRequired: Number(t.totalRequired),
+    totalPicked: Number(t.totalPicked),
+  }]))
+
+  const lines = await Promise.all(rows.map(async (r) => {
+    const taskId = Number(r.taskId)
+    const warehouseId = Number(r.warehouseId)
+    const requiredQty = Number(r.requiredQty)
+    const pickedQty = Number(r.pickedQty)
+    const remaining = Math.max(0, Math.round((requiredQty - pickedQty) * 100) / 100)
+    const isSaleReturnReverse = r.taskType === 'sale_return_out'
+    let suggestions = []
+    let blockedByTasks = []
+    let pickPlanSummary = { unmatchedQty: 0, oversizedCaseCount: 0, minOversizedCaseQty: null }
+    let locationSummaries = []
+    if (remaining > 0) {
+      const grouped = await _fetchContainersForProducts([pid], warehouseId, taskId, {
+        onlyLockedByTask: isSaleReturnReverse,
+      })
+      const rawContainers = grouped[pid] || []
+      const plan = planPickSuggestions({
+        containers: rawContainers,
+        remaining,
+        taskId,
+        isSaleReturnReverse,
+      })
+      suggestions = plan.suggestions
+      pickPlanSummary = plan.pickPlanSummary
+      locationSummaries = plan.locationSummaries || []
+      if (!suggestions.length) {
+        const blocked = await _fetchBlockingTasks([pid], warehouseId, taskId)
+        blockedByTasks = blocked[pid] || []
+      }
+    }
+    const totals = taskTotalById.get(taskId) || { totalRequired: requiredQty, totalPicked: pickedQty }
+    return {
+      taskId,
+      taskNo: r.taskNo,
+      taskType: r.taskType || 'sale_out',
+      saleOrderNo: r.saleOrderNo || null,
+      customerName: r.customerName || null,
+      warehouseId,
+      warehouseName: r.warehouseName || null,
+      status: Number(r.status),
+      statusName: WT_STATUS_NAME[r.status] ?? String(r.status),
+      priority: Number(r.priority || 2),
+      shortagePending: Boolean(r.shortageReportedAt),
+      itemId: Number(r.itemId),
+      requiredQty,
+      pickedQty,
+      remaining,
+      allowDecimalQty: r.allowDecimalQtySnapshot == null ? true : Number(r.allowDecimalQtySnapshot) === 1,
+      taskTotalRequired: totals.totalRequired,
+      taskTotalPicked: totals.totalPicked,
+      suggestions,
+      blockedByTasks,
+      pickPlanSummary,
+      locationSummaries,
+    }
+  }))
+
+  const first = rows[0]
+  const totalRequired = Math.round(lines.reduce((s, l) => s + l.requiredQty, 0) * 100) / 100
+  const totalPicked = Math.round(lines.reduce((s, l) => s + l.pickedQty, 0) * 100) / 100
+  const totalRemaining = Math.max(0, Math.round((totalRequired - totalPicked) * 100) / 100)
+
+  return {
+    productId: pid,
+    productCode: first.productCode,
+    productName: first.productName,
+    articleNumber: first.articleNumber || null,
+    spec: first.spec || null,
+    color: first.color || null,
+    unit: first.unit || '',
+    totalRequired,
+    totalPicked,
+    totalRemaining,
+    lines,
+  }
+}
+
 module.exports = {
   startPicking,
   updatePickedQty,
@@ -398,4 +615,5 @@ module.exports = {
   lockPickingSales,
   getPickSuggestions,
   getPickRoute,
+  getMySkuPickDetail,
 }

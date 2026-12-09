@@ -58,7 +58,13 @@ async function remove(req, res, next) {
 
 async function findByCode(req, res, next) {
   try {
-    const data = await locationsService.findByCode(req.params.code, effectiveScopeOf(req))
+    const rawWh = req.query?.warehouseId
+    const warehouseId = rawWh != null && String(rawWh).trim() !== '' ? parseInt(rawWh, 10) : null
+    const data = await locationsService.findByCode(
+      req.params.code,
+      effectiveScopeOf(req),
+      Number.isInteger(warehouseId) && warehouseId > 0 ? warehouseId : null,
+    )
     return successResponse(res, data, '查询成功')
   } catch (err) { next(err) }
 }

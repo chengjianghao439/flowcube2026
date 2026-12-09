@@ -4,7 +4,7 @@ const { DEFAULT_INBOUND_THRESHOLDS } = require('../../utils/inboundThresholds')
 // 副本一旦分叉就会出现「显示为作废、筛选却当有效」这类无声错位。
 const { CONTAINER_STATUS } = require('../../engine/containerEngine')
 
-const STATUS = { PENDING: 0, PRINTING: 1, DONE: 2, FAILED: 3 }
+const STATUS = { PENDING: 0, PRINTING: 1, DONE: 2, FAILED: 3, AWAITING_PRINT: 4 }
 const MAX_RETRY = 3
 const EXPIRE_MESSAGE = 'no printer available'
 /** 领取任务的桌面客户端失联，任务被回收（区别于 TTL 到期，便于排障时分辨两种停滞原因） */
@@ -12,11 +12,9 @@ const CLIENT_OFFLINE_MESSAGE = 'print client went offline'
 /**
  * 容器被作废（撤回收货等）后，其**尚未被领取**的打印任务被终结时写入的文本。
  * 与上面两条同族的「停滞原因」，排障时可据此分辨「为什么这张标签没打出来」。
- * 刻意不新增终态：print_jobs.status 只有 PENDING/PRINTING/DONE/FAILED，全仓也没有
- * 「取消打印任务」的路径，加状态会牵动状态机、前端显示与过期扫描多处。
  */
 const CONTAINER_VOID_MESSAGE = 'container voided'
-const STATUS_KEY = ['pending', 'printing', 'success', 'failed']
+const STATUS_KEY = ['pending', 'printing', 'success', 'failed', 'awaiting_print']
 
 function ttlMinutes() {
   const n = Number(process.env.PRINT_JOB_TTL_MINUTES)
@@ -46,6 +44,7 @@ function printStateLabel(n) {
     case STATUS.PRINTING: return '打印中'
     case STATUS.DONE: return '已打印'
     case STATUS.FAILED: return '打印失败'
+    case STATUS.AWAITING_PRINT: return '待手动打印'
     default: return '未知'
   }
 }
@@ -65,6 +64,7 @@ function parseListStatus(raw) {
     success: STATUS.DONE,
     done: STATUS.DONE,
     failed: STATUS.FAILED,
+    awaiting_print: STATUS.AWAITING_PRINT,
   }
   const key = String(raw).toLowerCase()
   if (map[key] !== undefined) return map[key]
@@ -79,7 +79,7 @@ function normalizeBarcodeQueryKeyword(raw) {
 function normalizeBarcodeRecordStatus(raw) {
   if (raw === undefined || raw === null || raw === '') return undefined
   const value = String(raw).trim().toLowerCase()
-  if (['no_job', 'unassigned', 'pending', 'queued', 'printing', 'success', 'failed', 'timeout', 'cancelled', 'voided'].includes(value)) {
+  if (['no_job', 'awaiting_print', 'unassigned', 'pending', 'queued', 'printing', 'success', 'failed', 'timeout', 'cancelled', 'voided'].includes(value)) {
     return value === 'pending' ? 'queued' : value
   }
   return undefined
@@ -109,9 +109,11 @@ function deriveInboundPrintJobResult(row, thresholds = DEFAULT_INBOUND_THRESHOLD
 
   // 因容器作废被撤回终结的任务：**不是「打印失败」，而是根本没出纸**，措辞必须说清；
   // 也不能沿用「可尝试补打」的失败文案——补打入口对作废容器是明确拒绝的。
+  if (rawStatus === STATUS.AWAITING_PRINT) return { statusKey: 'awaiting_print', printStateLabel: '待手动打印' }
   if (rawStatus === STATUS.FAILED && String(row.error_message || '') === CONTAINER_VOID_MESSAGE) {
     return { statusKey: 'voided_job', printStateLabel: '未出纸（库存条码已作废）' }
   }
+  if (rawStatus === STATUS.AWAITING_PRINT) return { statusKey: 'awaiting_print', printStateLabel: '待手动打印' }
   if (isUnassignedBarcodeJob(row, rawStatus)) return { statusKey: 'unassigned', printStateLabel: '未配置打印机' }
   if (timeoutByAge || timeoutByError) return { statusKey: 'timeout', printStateLabel: '超时待确认' }
   if (rawStatus === STATUS.DONE) return { statusKey: 'success', printStateLabel: '已打印' }
@@ -149,6 +151,7 @@ function deriveGenericBarcodeStatus(row) {
   // 两者都为空必须落到 no_job —— 不能让 Number(null)===0 把「没有打印任务」误显示为「待派发」。
   const source = row.print_status != null ? row.print_status : row.status
   const rawStatus = source != null ? Number(source) : NaN
+  if (rawStatus === STATUS.AWAITING_PRINT) return { statusKey: 'awaiting_print', printStateLabel: '待手动打印' }
   if (isUnassignedBarcodeJob(row, rawStatus)) return { statusKey: 'unassigned', printStateLabel: '未配置打印机' }
   if (rawStatus === STATUS.FAILED && isStalledErrorMessage(row.error_message)) {
     return { statusKey: 'timeout', printStateLabel: '超时待确认' }

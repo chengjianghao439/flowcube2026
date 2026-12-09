@@ -171,13 +171,44 @@ async function assertTaskCheckScanClosure(conn, taskId) {
 }
 
 /** 打包闭环：全部箱子已完成，且存在装箱明细 */
-async function assertTaskPackagingClosure(conn, taskId) {
+async function assertTaskPackagingClosure(conn, taskId, { requireShipVerified = false } = {}) {
+  // 有商品却尚未点击「装完」的进行中箱子必须先封箱；空的草稿箱（默认新建后未装入任何商品）
+  // 不阻断整单收口，由 packDoneWithinTransaction 自动置为已作废。
   const [[{ open }]] = await conn.query(
-    `SELECT COUNT(*) AS open FROM packages WHERE warehouse_task_id=? AND status = 1`,
+    `SELECT COUNT(*) AS open
+     FROM packages p
+     WHERE p.warehouse_task_id = ? AND p.status = 1
+       AND EXISTS (SELECT 1 FROM package_items pi WHERE pi.package_id = p.id)`,
     [taskId],
   )
   if (Number(open) > 0) {
     throw new AppError('存在未完成的装箱，请先完成全部箱子打包', 400)
+  }
+  const [[emptyFinished]] = await conn.query(
+    `SELECT p.barcode
+     FROM packages p
+     WHERE p.warehouse_task_id = ? AND p.status = 2
+       AND NOT EXISTS (SELECT 1 FROM package_items pi WHERE pi.package_id = p.id)
+     ORDER BY p.id ASC LIMIT 1`,
+    [taskId],
+  )
+  if (emptyFinished) {
+    throw new AppError(`存在空箱（${emptyFinished.barcode}），请补装商品或作废该箱后再进入待出库`, 400)
+  }
+  if (requireShipVerified) {
+    const [unverified] = await conn.query(
+      `SELECT barcode FROM packages
+        WHERE warehouse_task_id = ? AND status = 2 AND ship_verified_at IS NULL
+        ORDER BY id ASC LIMIT 5`,
+      [taskId],
+    )
+    if (unverified.length) {
+      throw new AppError(
+        `尚有箱子未完成出库扫码核对（${unverified.map(r => r.barcode).join('、')}），请逐箱扫描核对后再确认出库`,
+        409,
+        'PACKAGES_SHIP_UNVERIFIED',
+      )
+    }
   }
   const [[{ cnt }]] = await conn.query(
     `SELECT COUNT(*) AS cnt FROM package_items pi
@@ -254,6 +285,9 @@ async function assertTaskPackagePrintClosure(conn, taskId) {
   }
   const pending = rows.find((row) => Number(row.status) !== 2)
   if (pending) {
+    if (Number(pending.status) === 4) {
+      throw new AppError(`箱贴尚未打印：箱号 ${pending.barcode} 处于待手动打印，请先点击打印箱贴`, 409)
+    }
     throw new AppError(`箱贴仍待确认：箱号 ${pending.barcode} 尚未打印完成，请先收口打印任务`, 409)
   }
 }
@@ -288,6 +322,16 @@ const fmt = r => ({
   updatedAt: r.updated_at,
 })
 
+async function assertTaskShipPhotoClosure(conn, taskId) {
+  const [[{ cnt }]] = await conn.query(
+    'SELECT COUNT(*) AS cnt FROM warehouse_task_ship_photos WHERE task_id = ? FOR SHARE',
+    [taskId],
+  )
+  if (Number(cnt || 0) <= 0) {
+    throw new AppError('出库前请先拍照上传至少 1 张出库留证照片', 409, 'SHIP_PHOTO_REQUIRED')
+  }
+}
+
 const genTaskNo = conn => generateDailyCode(conn, 'WT', 'warehouse_tasks', 'task_no')
 
 module.exports = {
@@ -300,5 +344,6 @@ module.exports = {
   assertTaskCheckScanClosure,
   assertTaskPackagingClosure,
   assertTaskPackagePrintClosure,
+  assertTaskShipPhotoClosure,
   assertTaskScope,
 }

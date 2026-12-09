@@ -28,7 +28,7 @@
 
 const path = require('path')
 const {
-  createLogger, prepareSmokeContext, dbQuery, login, randomRef,
+  createLogger, prepareSmokeContext, dbQuery, login, randomRef, confirmSmokeSplitBarcodes,
 } = require('./helpers/smokeTestKit')
 const { CONTAINER_STATUS } = require('../backend/src/engine/containerEngine')
 const { PERMISSIONS } = require('../backend/src/constants/permissions')
@@ -202,9 +202,9 @@ async function main() {
       `回执 ${newBarcodeA} / 库 ${kidsA[0]?.barcode}`,
     )
     log.assert(
-      '★ 拆分不改变库存总量（10 → 10，货只是换了容器）',
-      stockA === SRC_QTY,
-      `库存总量 ${stockA}（期望 ${SRC_QTY}）`,
+      '★ 新盒待扫码确认前在库总量先扣出待确认份（10 → 6），确认后恢复总量 10',
+      stockA === SRC_QTY - 4,
+      `库存总量 ${stockA}（期望 ${SRC_QTY - 4}）`,
     )
 
     const logsAfterA = await logCountOf(pool, [srcId, ...kidsA.map(k => k.id)])
@@ -241,10 +241,12 @@ async function main() {
       `子盒 ${kidsB.length} 个（期望 1）`,
     )
     log.assert(
-      '★ 库存总量仍然不变（重复拆分不得凭空增加库存）',
-      stockB === SRC_QTY,
-      `库存总量 ${stockB}（期望 ${SRC_QTY}）`,
+      '★ 重放后在库总量不变（重复拆分不得凭空增加或扣减库存）',
+      stockB === SRC_QTY - 4,
+      `库存总量 ${stockB}（期望 ${SRC_QTY - 4}）`,
     )
+    const confirmA = await confirmSmokeSplitBarcodes(http, [newBarcodeA], { token: admin.token, headers: ctx.pdaHeaders() })
+    log.assert('★ 扫码确认新盒后生效在库，总库存守恒为 10', confirmA.every(r => r.ok) && (await stockQtyOf(pool, product.id, warehouse.id)) === SRC_QTY)
     log.assert(
       '★ 没有重复写库存流水（审计痕不被重放污染）',
       logsAfterB === logsAfterA,
@@ -260,14 +262,15 @@ async function main() {
     step = 'C:read'
     const srcC = await containerOf(pool, srcId)
     const kidsC = await childrenOf(pool, srcId)
+    const confirmC = await confirmSmokeSplitBarcodes(http, [second.data?.data?.newBarcode], { token: admin.token, headers: ctx.pdaHeaders() })
     const stockC = await stockQtyOf(pool, product.id, warehouse.id)
     console.log(`[换键再拆] HTTP ${second.status} 源容器 ${srcC.remaining_qty} 子盒 ${kidsC.length} 个 库存总量 ${stockC}`)
     log.assert(
       '★ 新请求键下拆分确实执行了（源容器 6 → 4、子盒 2 个）',
-      second.ok && Number(srcC.remaining_qty) === SRC_QTY - 6 && kidsC.length === 2,
+      second.ok && confirmC.every(r => r.ok) && Number(srcC.remaining_qty) === SRC_QTY - 6 && kidsC.length === 2,
       `HTTP ${second.status} remaining=${srcC.remaining_qty} 子盒=${kidsC.length}`,
     )
-    log.assert('★ 库存总量仍为 10', stockC === SRC_QTY, `库存总量 ${stockC}`)
+    log.assert('★ 扫码确认后库存总量仍为 10', stockC === SRC_QTY, `库存总量 ${stockC}`)
 
     // ── §D 不带请求键：老客户端兼容 ──
     log.section('§D 不带请求键 → 老客户端照常放行')

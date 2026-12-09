@@ -93,8 +93,10 @@ test('an unresolved optional error log does not keep picking busy; a later failu
   failureStatus = 0; failPick = true
   await gunScan('I000123')
   expect(releaseLog).toBeTypeOf('function')
-  const pickButton = [...host.querySelectorAll('button')].find(button => button.textContent?.includes('I000123')) as HTMLButtonElement
-  expect(pickButton.disabled).toBe(false)
+  const manualBtn = [...host.querySelectorAll('button')].find(button => button.textContent?.includes('手动输入')) as HTMLButtonElement
+  expect(manualBtn).toBeTruthy()
+  expect(manualBtn.disabled).toBe(false)
+  expect(host.textContent).not.toContain('正在处理扫码结果')
   await act(async () => { releaseLog?.(); releaseLog = undefined }); await settle()
   expect(document.querySelectorAll('.fc-toast')).toHaveLength(0)
   failPick = false

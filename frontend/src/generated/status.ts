@@ -61,6 +61,7 @@ export const WT_TRANSITIONS = {
   ],
   "2": [
     3,
+    4,
     8
   ],
   "3": [
@@ -166,9 +167,10 @@ export const WT_ACTION_RULES = {
   },
   "sortTask": {
     "allowed": [
+      2,
       3
     ],
-    "message": "只有\"待分拣\"状态可以完成分拣",
+    "message": "只有\"拣货中\"或\"待分拣\"状态可以执行分拣",
     "toStatus": 4
   },
   "startPicking": {

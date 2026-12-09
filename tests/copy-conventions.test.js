@@ -45,10 +45,11 @@ const SRC = path.join(ROOT, 'frontend/src')
  *
  * 判断标准：这个词是**实现/内部概念**，业务用户读到它要么看不懂，要么被误导。
  * 不收录业内在用、且已写进 `docs/frontend-pda-conventions.md` 的作业词
- * （占库、复核、批次、塑料盒、箱贴、上架、拣货 等一律放行）。
+ * （占库、复核、批次、散件盒、箱贴、上架、拣货 等一律放行）。
  */
 const BANNED_IN_UI_COPY = new Map([
-  ['容器', '界面一律说「库存条码」或「塑料盒」（内部术语不外露）'],
+  ['容器', '界面一律说「库存条码」或「散件盒」（内部术语不外露）'],
+  ['塑料盒', 'ERP 与 PDA 界面统一改称「散件盒」'],
   ['波次', '拣货批量单统一叫「批次」'],
   ['主链', '后端链路词，用户只关心「进度」'],
   ['缓存漂移', '改说「账面差异」'],
@@ -73,6 +74,7 @@ const BANNED_IN_UI_COPY = new Map([
 const ALLOWLIST = new Map([
   // 官网「版本更新」是历史发布记录，如实保留当时的措辞，不按今天的口径回改
   ['frontend/src/pages/landing/updates.ts:服务端', '历史版本更新记录，如实保留当时措辞'],
+  ['frontend/src/pages/landing/updates.ts:塑料盒', '历史版本更新记录，如实保留当时措辞'],
 ])
 
 function walk(dir, out = []) {

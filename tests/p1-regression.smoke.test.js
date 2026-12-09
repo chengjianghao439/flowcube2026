@@ -140,15 +140,21 @@ async function scenarioCannotMergeIntoLockedBox(ctx, log) {
   const product = await createTestProduct(pool, 'merge')
   const sourceId = await seedContainer(pool, product.id, warehouse.id, 100)
 
-  // 先正常拆出一只塑料盒（B 条码）
+  // 先正常拆出一只塑料盒（B 条码）；整件拆分后新盒与余量 I 码默认待扫码确认，先确认生效再测锁定合并
   let box = null
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
     box = await containerEngine.splitContainer(conn, { containerId: sourceId, qty: 10 })
+    if (box?.newBarcode) {
+      await containerEngine.confirmSplitContainer(conn, { barcode: box.newBarcode, warehouseId: warehouse.id })
+    }
+    if (box?.remainderBarcode) {
+      await containerEngine.confirmSplitContainer(conn, { barcode: box.remainderBarcode, warehouseId: warehouse.id })
+    }
     await conn.commit()
   } finally { conn.release() }
-  log.assert('前置：成功拆出一只塑料盒', !!box?.newContainerId, JSON.stringify(box || {}))
+  log.assert('前置：成功拆出一只塑料盒', !!box?.newContainerId && !!box?.remainderContainerId, JSON.stringify(box || {}))
 
   // 把这只盒子锁给一个仓库任务
   const [taskRes] = await pool.query(
@@ -167,7 +173,7 @@ async function scenarioCannotMergeIntoLockedBox(ctx, log) {
   try {
     await conn2.beginTransaction()
     await containerEngine.splitContainer(conn2, {
-      containerId: sourceId, qty: 5, targetContainerId: box.newContainerId,
+      containerId: box.remainderContainerId, qty: 5, targetContainerId: box.newContainerId,
     })
     await conn2.commit()
   } catch (e) {

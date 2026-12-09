@@ -130,6 +130,7 @@ async function fetchOne(row) {
           content: res.printData.content,
           title: `面单 ${res.trackingNo}`,
           refCode: res.trackingNo,
+          manualHold: true,
         })
       } catch (e) {
         logger.warn(`[logistics] 面单入队失败 waybill=${row.id}: ${e.message}`, {}, 'Logistics')

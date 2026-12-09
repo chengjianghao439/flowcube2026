@@ -8,6 +8,7 @@ import { useNavigate } from 'react-router-dom'
 import { Input }  from '@/components/ui/input'
 import { MapPin, MessageSquareText, UserRound } from 'lucide-react'
 import { Label }  from '@/components/ui/label'
+import { Switch } from '@/components/ui/switch'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { toast } from '@/lib/toast'
 import { PickerField } from '@/components/shared/PickerField'
@@ -28,7 +29,7 @@ export function SaleOrderHeaderFields({
   receiverName, setReceiverName,
   receiverPhone, setReceiverPhone,
   receiverAddress, setReceiverAddress,
-  remark, setRemark, headerReadOnly = false, compact = false, phoneError,
+  remark, setRemark, isUrgent = false, setIsUrgent, headerReadOnly = false, compact = false, phoneError,
 }: {
   readOwner?: KitReadOwner
   warehouseReadOnly?: boolean
@@ -47,6 +48,7 @@ export function SaleOrderHeaderFields({
   receiverPhone: string; setReceiverPhone: (v: string) => void
   receiverAddress: string; setReceiverAddress: (v: string) => void
   remark: string; setRemark: (v: string) => void
+  isUrgent?: boolean; setIsUrgent?: (v: boolean) => void
   /** 改单（占库期/执行期）只修改商品明细：表头字段全部只读，避免「看起来能改、提交后被丢弃」 */
   headerReadOnly?: boolean
   /** 销售开单样板局部密度，不改变其他单据表头。 */
@@ -71,7 +73,24 @@ export function SaleOrderHeaderFields({
   }
   return (
     <SectionVisibilityContext.Provider value={sectionActive && mayInteract()}>
-    <SectionCard title="订单信息" compact contentClassName={cn('px-4 py-3', compact && '[&_input]:h-9 [&_button[id]]:min-h-9 [&_button[id]]:py-1.5 [&_label]:font-medium [&_label]:text-foreground')}>
+    <SectionCard
+      title="订单信息"
+      compact
+      actions={setIsUrgent ? (
+        <label htmlFor={`${fieldId}-urgent`} className="inline-flex cursor-pointer items-center gap-2 select-none">
+          <Switch
+            id={`${fieldId}-urgent`}
+            checked={isUrgent}
+            disabled={headerReadOnly}
+            onCheckedChange={checked => apply(() => setIsUrgent(checked))}
+          />
+          <span className={cn('text-xs font-medium', isUrgent ? 'text-destructive-ink' : 'text-muted-foreground')}>
+            {isUrgent ? '加急订单' : '设为加急'}
+          </span>
+        </label>
+      ) : undefined}
+      contentClassName={cn('px-4 py-3', compact && '[&_input]:h-9 [&_button[id]]:min-h-9 [&_button[id]]:py-1.5 [&_label]:font-medium [&_label]:text-foreground')}
+    >
       {!compact && <div className="mb-3 flex items-center gap-2 text-xs font-medium text-muted-foreground">
         <UserRound className="h-3.5 w-3.5 text-primary" />客户与履约
       </div>}

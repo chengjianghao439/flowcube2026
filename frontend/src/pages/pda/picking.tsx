@@ -1,4 +1,3 @@
-import PdaOverviewText from '@/components/pda/PdaOverviewText'
 import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
 /**
  * PDA 拣货任务列表
@@ -12,9 +11,8 @@ import { Package, ClipboardList } from 'lucide-react'
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { getMyTasksApi, getMyTaskSkuSummaryApi, getTaskByIdApi, startPickingApi } from '@/api/warehouse-tasks'
+import { getMyTasksApi, getMyTaskSkuSummaryApi, startPickingApi } from '@/api/warehouse-tasks'
 import type { MyTask, PdaTaskSkuSummary } from '@/api/warehouse-tasks'
-import { Button } from '@/components/ui/button'
 import PdaFlash from '@/components/pda/PdaFlash'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
@@ -23,87 +21,80 @@ import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { WT_PRIORITY_TONE, WT_STATUS_TONE } from '@/constants/warehouseTaskStatus'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
+import PdaTaskListCard from '@/components/pda/PdaTaskListCard'
 import PdaSegmentedControl from '@/components/pda/PdaSegmentedControl'
 import { PdaEmptyCard, PdaListSkeleton, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { qty as formatQty } from '@/lib/format'
-
-// ─── 常量 ─────────────────────────────────────────────────────────────────────
-
-const PRIORITY_LABEL: Record<number, string> = { 1:'紧急', 2:'普通', 3:'低' }
+import { roundQuantity } from '@/lib/qtyStep'
 
 // ─── 订单卡片 ─────────────────────────────────────────────────────────────────
 
 function TaskCard({ task, onStart, starting }: { task: MyTask; onStart: () => void; starting: boolean }) {
   const pct = task.totalRequired > 0 ? Math.min(100, Math.round(task.totalPicked / task.totalRequired * 100)) : 0
+  const remaining = Math.max(0, roundQuantity(task.totalRequired - task.totalPicked))
   return (
-    <PdaCard>
-      <div className="space-y-3">
-        <div className="flex items-start justify-between">
-          <div className="min-w-0 flex-1">
-            <p className="font-mono text-sm font-semibold text-foreground">{task.taskNo}</p>
-            <PdaOverviewText>{task.customerName || '未知客户'}</PdaOverviewText>
-            <p className="text-sm text-muted-foreground">{task.warehouseName} · {task.itemCount} 种商品</p>
-          </div>
-          <div className="flex flex-col items-end gap-1 shrink-0 ml-2">
-            <SoftStatusLabel
-              label={task.statusName}
-              tone={WT_STATUS_TONE[String(task.status) as keyof typeof WT_STATUS_TONE] ?? 'draft'}
-            />
-            <SoftStatusLabel label={PRIORITY_LABEL[task.priority]} tone={WT_PRIORITY_TONE[task.priority] ?? 'draft'} />
-          </div>
-        </div>
-        <div>
-          <div className="flex justify-between text-xs text-muted-foreground mb-1">
-            <span>拣货进度</span>
-            <span className="tabular-nums">{formatQty(task.totalPicked)} / {formatQty(task.totalRequired)} ({pct}%)</span>
-          </div>
-          <div className="h-1.5 rounded-full bg-muted">
-            <div className={`h-1.5 rounded-full transition-all motion-reduce:transition-none ${pct >= 100 ? 'bg-success' : 'bg-primary'}`}
-              style={{ width: `${pct}%` }} />
-          </div>
-        </div>
-        <Button size="pda" className="w-full" disabled={starting} onClick={onStart}>
-          {starting ? '处理中…' : '开始拣货 →'}
-        </Button>
-      </div>
-    </PdaCard>
+    <PdaTaskListCard
+      code={task.taskNo}
+      badges={
+        <>
+          <SoftStatusLabel
+            label={task.statusName}
+            tone={WT_STATUS_TONE[String(task.status) as keyof typeof WT_STATUS_TONE] ?? 'draft'}
+            className="shrink-0"
+          />
+          {task.priority === 1 && (
+            <SoftStatusLabel label="加急" tone={WT_PRIORITY_TONE[1] ?? 'danger'} className="shrink-0" />
+          )}
+        </>
+      }
+      actionLabel={starting ? '处理中…' : '开始拣货 →'}
+      title={task.customerName || '未知客户'}
+      meta={[task.warehouseName, task.saleOrderNo ? `销售单 ${task.saleOrderNo}` : null].filter(Boolean).join(' · ')}
+      remark={task.remark}
+      progress={{
+        summary: `已拣 ${formatQty(task.totalPicked)} / ${formatQty(task.totalRequired)}`,
+        trailing: `余 ${formatQty(remaining)}`,
+        trailingTone: remaining > 0 ? 'primary' : 'success',
+        pct,
+      }}
+      footerLeft={task.itemCount > 0 ? `${task.itemCount} 种商品` : undefined}
+      time={task.createdAt}
+      disabled={starting}
+      onClick={onStart}
+    />
   )
 }
 
 // ─── SKU 卡片 ─────────────────────────────────────────────────────────────────
 
-function SkuCard({ sku, tasksById, onTaskSelect, startingId }: {
+function SkuCard({ sku, onSelect }: {
   sku: PdaTaskSkuSummary
-  tasksById: Map<number, MyTask>
-  onTaskSelect: (taskId: number) => void
-  startingId: number | null
+  onSelect: (productId: number) => void
 }) {
-  const [expanded, setExpanded] = useState(false)
   const pct = sku.totalRequired > 0 ? Math.min(100, Math.round(sku.totalPicked / sku.totalRequired * 100)) : 0
   const remaining = Math.max(0, Math.round((sku.totalRequired - sku.totalPicked) * 100) / 100)
   const done = remaining === 0
-  const multipleTasks = sku.taskIds.length > 1
-  const taskOptionsById = new Map(sku.taskOptions?.map(task => [task.id, task]) ?? [])
   return (
     <PdaCard done={done} className="text-left">
       <button
         type="button"
         className="block w-full rounded-xl text-left active:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        aria-label={multipleTasks ? `选择 ${sku.productCode} 的拣货任务` : `进入 ${sku.productCode} 的拣货任务`}
-        aria-expanded={multipleTasks ? expanded : undefined}
+        aria-label={`进入 ${sku.productCode} 按商品拣货`}
         disabled={sku.taskIds.length === 0}
-        onClick={() => {
-          if (multipleTasks) setExpanded(value => !value)
-          else if (sku.taskIds[0]) onTaskSelect(sku.taskIds[0])
-        }}
+        onClick={() => onSelect(sku.productId)}
       >
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0 flex-1">
             <PdaProductIdentity code={sku.productCode} name={sku.productName} view="overview" />
           </div>
-          <span className={`shrink-0 rounded-md px-2 py-1 text-right text-xs font-semibold tabular-nums ${done ? 'bg-success/10 text-success-ink' : 'bg-primary/10 text-primary'}`}>
-            {done ? '已拣齐' : <>还需拣 {formatQty(remaining)} {sku.unit}</>}
-          </span>
+          <div className="flex shrink-0 flex-col items-end gap-1">
+            <span className={`rounded-md px-2 py-1 text-right text-xs font-semibold tabular-nums ${done ? 'bg-success/10 text-success-ink' : 'bg-primary/10 text-primary'}`}>
+              {done ? '已拣齐' : <>还需拣 {formatQty(remaining)} {sku.unit}</>}
+            </span>
+            {(sku.hasUrgent || (sku.taskOptions ?? []).some(t => t.priority === 1)) && !done && (
+              <SoftStatusLabel label="加急" tone="danger" />
+            )}
+          </div>
         </div>
         {(sku.spec || sku.color || sku.articleNumber) && (
           <div className="mt-2 space-y-0.5 text-xs leading-5 text-muted-foreground">
@@ -121,33 +112,9 @@ function SkuCard({ sku, tasksById, onTaskSelect, startingId }: {
             style={{ width: `${pct}%` }} />
         </div>
         <p className="mt-2 text-right text-xs font-medium text-primary">
-          {sku.taskIds.length === 0 ? '暂无关联任务' : multipleTasks ? (expanded ? '收起任务' : '选择任务') : '进入拣货'}
+          {sku.taskIds.length === 0 ? '暂无关联任务' : '按商品拣货 →'}
         </p>
       </button>
-      {expanded && multipleTasks && (
-        <div className="mt-3 max-h-64 space-y-2 overflow-y-auto border-t border-border pt-3">
-          {sku.taskIds.map(taskId => {
-            const task = taskOptionsById.get(taskId) ?? tasksById.get(taskId)
-            return <button
-              key={taskId}
-              type="button"
-              className="flex min-h-11 w-full items-center justify-between gap-2 rounded-xl border border-border bg-background px-3 py-2.5 text-left active:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              disabled={startingId === taskId}
-              onClick={() => onTaskSelect(taskId)}
-            >
-              <span className="min-w-0">
-                <span className="block font-mono text-sm font-semibold text-foreground whitespace-normal [overflow-wrap:anywhere]">
-                  {task?.saleOrderNo ? `销售单 ${task.saleOrderNo}` : `任务 #${taskId}`}
-                </span>
-                <span className="block text-xs text-muted-foreground whitespace-normal [overflow-wrap:anywhere]">
-                  {task ? `${task.taskNo} · ${task.customerName} · ${task.warehouseName}` : '点此读取任务信息'}
-                </span>
-              </span>
-              {task && <SoftStatusLabel label={task.statusName} tone={WT_STATUS_TONE[String(task.status) as keyof typeof WT_STATUS_TONE] ?? 'draft'} className="shrink-0" />}
-            </button>
-          })}
-        </div>
-      )}
     </PdaCard>
   )
 }
@@ -175,7 +142,6 @@ export default function PdaPickingPage() {
     retry: 1,
   })
   const tasks = data ?? []
-  const tasksById = new Map(tasks.map(task => [task.id, task]))
 
   const { data: skuData, isLoading: skuLoading, isFetching: skuFetching, isError: skuError } = useQuery({
     queryKey: ['pda-my-task-sku-summary'],
@@ -185,7 +151,7 @@ export default function PdaPickingPage() {
     refetchOnMount: 'always',
     retry: 1,
   })
-  const skuList = skuData ?? []
+  const skuList = (skuData ?? []).filter(s => Math.max(0, Math.round((s.totalRequired - s.totalPicked) * 100) / 100) > 0)
 
   // 「刷新」必须同时刷新订单列表与商品汇总：只刷一个就会出现两个视图数据打架
   //（2026-09-17 验收 ISSUE-001）。
@@ -219,21 +185,6 @@ export default function PdaPickingPage() {
     // status=2（备货中）直接跳转
     if (t.status === 2) navigate(`/pda/task/${t.id}`)
     else startMut.mutate(t.id)
-  }
-
-  async function handleTaskStartById(taskId: number) {
-    if (startMut.isPending || startingId !== null) return
-    const knownTask = tasksById.get(taskId)
-    if (knownTask) { handleTaskStart(knownTask); return }
-    setStartingId(taskId)
-    try {
-      const detail = await getTaskByIdApi(taskId, { skipGlobalError: true })
-      handleTaskStart(detail)
-    } catch (error) {
-      err(formatPdaActionError(error, '任务已更新，请刷新后重试'))
-      setStartingId(null)
-      await refreshAll()
-    }
   }
 
   // ── 渲染 ──────────────────────────────────────────────────────────────────
@@ -283,9 +234,7 @@ export default function PdaPickingPage() {
                   <SkuCard
                     key={`${sku.productId}|${sku.productCode}|${sku.productName}|${sku.unit}|${sku.articleNumber ?? ''}|${sku.spec ?? ''}|${sku.color ?? ''}`}
                     sku={sku}
-                    tasksById={tasksById}
-                    onTaskSelect={(taskId) => { void handleTaskStartById(taskId) }}
-                    startingId={startingId}
+                    onSelect={(productId) => navigate(`/pda/picking/sku/${productId}`)}
                   />
                 ))}
               </div>

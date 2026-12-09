@@ -50,7 +50,7 @@ const MOVE_TYPE = {
   RECEIPT_VOID: 11,  // → inbound-tasks.void.js（撤回收货，容器引擎）
   // 容器拆分/并货：库存总量不变，只是货在容器之间转移，所以写 type=3（调整）而非 1/2。
   // 全站按 type 统计的地方（dashboard:49、reports.query:124/806、inventory.aging:73）都只看
-  // type=1/2，不会被这类记录污染；而按 container_id 查流水的地方（塑料盒详情、库存流水页）
+  // type=1/2，不会被这类记录污染；而按 container_id 查流水的地方（散件盒详情、库存流水页）
   // 正需要它们——在此之前拆分与并货完全没有留痕，追溯到容器这一层就断了。
   CONTAINER_SPLIT: 12, // → containerEngine.splitContainer
   DISPOSAL:        13, // → disposal.service.dispose()（呆滞处置出库，adjustContainerStock）
@@ -193,6 +193,27 @@ async function moveStock(conn, {
         productId, productName, warehouseId, qty: shipQty, taskId: lockedByTaskId,
       })
       : await deductFromContainers(conn, { productId, productName, warehouseId, qty: shipQty })
+
+    // 规则：非散件盒出库扣减后若仍有余量，自动重打最新数量标签（整箱出库 remainingAfter=0 不触发）。
+    if (Array.isArray(deducted) && deducted.some((d) => Number(d.remainingAfter) > 0)) {
+      const { enqueueQtyChangedContainerLabels } = require('../modules/print-jobs/print-jobs.service')
+      await enqueueQtyChangedContainerLabels({
+        conn,
+        warehouseId,
+        createdBy: operatorId ?? null,
+        containers: deducted
+          .filter((d) => Number(d.remainingAfter) > 0)
+          .map((d) => ({
+            containerId: d.containerId,
+            barcode: d.barcode,
+            containerType: d.containerType,
+            qty: d.remainingAfter,
+            productName,
+            requestPurpose: 'reprint',
+            jobUniqueKey: `move_out_${refType || 'op'}_${refId || 0}_${d.containerId}_${d.remainingAfter}`,
+          })),
+      })
+    }
 
     // 3. 汇总容器 → 刷新 inventory_stock 缓存
     const after = await syncStockFromContainers(conn, productId, warehouseId)

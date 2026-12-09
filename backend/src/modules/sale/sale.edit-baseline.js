@@ -1,7 +1,7 @@
 'use strict'
 const { createHash } = require('node:crypto')
 const AppError = require('../../utils/AppError')
-const headFields = ['id','status','customer_id','warehouse_id','total_amount','discount_amount','remark','carrier_id','carrier','freight_type','shipping_product','receiver_name','receiver_phone','receiver_address','disposal_handling_link_id']
+const headFields = ['id','status','is_urgent','customer_id','warehouse_id','total_amount','discount_amount','remark','carrier_id','carrier','freight_type','shipping_product','receiver_name','receiver_phone','receiver_address','disposal_handling_link_id']
 const itemFields = ['id','product_id','warehouse_id','product_code','product_name','unit','entry_unit','quantity','entry_qty','conversion_rate','unit_price','amount','remark','reserved_qty','dispatched_qty','shipped_qty']
 function values(row, fields) { return fields.map(field => row[field] == null ? null : String(row[field])) }
 function editFingerprint(head, items) {

@@ -12,14 +12,15 @@ const { genTaskNo, logSideEffectFailure } = require('./warehouse-tasks.helpers')
  * 创建后自动为任务分配一个空闲分拣格
  * status=2 拣货中（跳过待拣货，直接可拣）
  */
-async function createForSaleOrder({ saleOrderId, saleOrderNo, customerId, customerName, warehouseId, warehouseName, items, conn: extConn }) {
+async function createForSaleOrder({ saleOrderId, saleOrderNo, customerId, customerName, warehouseId, warehouseName, items, priority = 2, conn: extConn }) {
   if (!extConn) throw new AppError('销售出库任务须在原单事务中生成',500,'WAREHOUSE_TASK_TRANSACTION_REQUIRED')
   const useConn = extConn
   await assertQtyPrecision(useConn, items.map(item => ({productId:item.productId,qty:item.quantity,label:'仓库任务数量'})))
   const taskNo = await genTaskNo(useConn)
+  const taskPriority = [1, 2, 3].includes(Number(priority)) ? Number(priority) : 2
   const [r] = await useConn.query(
-    `INSERT INTO warehouse_tasks (task_no,sale_order_id,sale_order_no,customer_id,customer_name,warehouse_id,warehouse_name,status,priority) VALUES (?,?,?,?,?,?,?,${WT_STATUS.PICKING},2)`,
-    [taskNo, saleOrderId, saleOrderNo, customerId, customerName, warehouseId, warehouseName]
+    `INSERT INTO warehouse_tasks (task_no,sale_order_id,sale_order_no,customer_id,customer_name,warehouse_id,warehouse_name,status,priority) VALUES (?,?,?,?,?,?,?,${WT_STATUS.PICKING},?)`,
+    [taskNo, saleOrderId, saleOrderNo, customerId, customerName, warehouseId, warehouseName, taskPriority]
   )
   const taskId = r.insertId
   for (const item of items) {

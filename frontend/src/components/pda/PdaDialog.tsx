@@ -32,7 +32,7 @@ function registerDialogBack(handler: () => void): () => void {
 export default function PdaDialog({ title, description, children, footer, onDismiss, titleClassName = '' }: {
   title: string
   description: string
-  children: ReactNode
+  children?: ReactNode
   footer: ReactNode
   onDismiss: () => void
   titleClassName?: string
@@ -58,7 +58,7 @@ export default function PdaDialog({ title, description, children, footer, onDism
           <Dialog.Title className={`text-lg font-semibold ${titleClassName}`}>{title}</Dialog.Title>
           <Dialog.Description className="mt-1 text-sm leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">{description}</Dialog.Description>
         </div>
-        <div className="min-h-0 flex-1 overflow-y-auto p-4">{children}</div>
+        {children != null && <div className="min-h-0 flex-1 overflow-y-auto p-4">{children}</div>}
         <div className="shrink-0 border-t border-border p-4">{footer}</div>
       </Dialog.Content>
     </Dialog.Portal>

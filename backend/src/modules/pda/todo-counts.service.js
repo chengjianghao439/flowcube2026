@@ -5,16 +5,16 @@
  * 供工作台顶部汇总条 + 图标角标展示。设备未绑仓库时仍受登录用户仓库范围与作业权限限制。
  *
  * 口径说明（与各作业列表页保持一致）：
- * - inbound      收货订单：status 1待收货 2收货中 3待上架，且已提交到 PDA（submitted_at 非空）
- *                 —— 计数口径与 PDA 列表页一致：列表前端 filter 掉未提交的，计数也要同样排除，
- *                    否则 ERP 建单未提交的收货会显示「有任务」但列表为空（2026-09 生产事故）。
+ * - inbound      收货订单：status IN (1待收货, 2收货中)，且已提交到 PDA（submitted_at 非空）
+ *                 —— 收完货进入 3(待上架) 后立即转入 putaway 计数，不在收货列表停留。
+ * - putaway      扫码上架：status = 3(待上架) 或「status = 2(收货中) 且有待上架容器」，且已提交到 PDA
  * - picking      拣货：warehouse_tasks status IN (1待拣货, 2拣货中) 且未在拣货退回
  * - checking     复核：warehouse_tasks status = 4 待复核
  * - packing      打包：warehouse_tasks status = 5 待打包
  * - shipping     待出库：warehouse_tasks status = 6
  * - saleReturn   销售退货：return_tasks status IN (1,2,3,4) 且已提交
  * - transfer     调拨：transfer_orders status IN (2待出库, 3在途)，设备仓库在 from/to 任一
- * - stockcheck   盘点：inventory_checks status = 1 进行中
+ * - stockcheck   盘点：inventory_checks status = 1 进行中且仍有未扫明细（或历史无明细空单）
  * - cancelReturn 拣货退回：warehouse_tasks cancel_requested_at 非空（逆向归还中）
  * - adjustments  改单确认：warehouse_tasks adjustment_requested_at 非空
  */
@@ -30,13 +30,33 @@ async function getTodoCounts(warehouseId, scopeWarehouseIds = null, user = null)
   const scope = scopeFilter(effectiveScope, 'warehouse_id')
   const whCond = scope.sql
   const whParams = scope.params
+  const itScope = scopeFilter(effectiveScope, 'it.warehouse_id')
+  const icScope = scopeFilter(effectiveScope, 'ic.warehouse_id')
   const fromScope = scopeFilter(effectiveScope, 'from_warehouse_id')
   const toScope = scopeFilter(effectiveScope, 'to_warehouse_id')
 
   const [inboundRows] = await pool.query(
     `SELECT COUNT(*) AS n FROM inbound_tasks
-     WHERE status IN (1,2,3) AND deleted_at IS NULL AND submitted_at IS NOT NULL ${whCond}`,
+     WHERE status IN (1,2) AND deleted_at IS NULL AND submitted_at IS NOT NULL ${whCond}`,
     whParams,
+  )
+
+  const [putawayRows] = await pool.query(
+    `SELECT COUNT(*) AS n FROM inbound_tasks it
+     WHERE it.deleted_at IS NULL AND it.submitted_at IS NOT NULL
+       AND (
+         it.status = 3
+         OR (
+           it.status = 2
+           AND EXISTS (
+             SELECT 1 FROM inventory_containers c
+             WHERE c.inbound_task_id = it.id
+               AND c.status = 4
+               AND c.deleted_at IS NULL
+           )
+         )
+       ) ${itScope.sql}`,
+    itScope.params,
   )
 
   const [taskRows] = await pool.query(
@@ -59,14 +79,14 @@ async function getTodoCounts(warehouseId, scopeWarehouseIds = null, user = null)
     whParams,
   )
 
-  // 调拨按方向匹配：待出库(2)只计调出仓、在途待入库(3)只计调入仓，与 /pda/transfer 列表页口径一致
+  // 调拨按方向匹配：待出库(2)计调出仓；在途(3)计调入仓，且若仍有未出完明细也计调出仓
   const transferCond = effectiveScope === null
     ? 'status IN (2,3)'
     : effectiveScope.length === 0
       ? '1 = 0'
-      : `((status = 2 ${fromScope.sql}) OR (status = 3 ${toScope.sql}))`
+      : `((status = 2 ${fromScope.sql}) OR (status = 3 ${toScope.sql}) OR (status = 3 ${fromScope.sql} AND EXISTS (SELECT 1 FROM transfer_order_items toi WHERE toi.order_id = transfer_orders.id AND toi.deducted_qty < toi.quantity)))`
   const transferParams = effectiveScope && effectiveScope.length > 0
-    ? [...fromScope.params, ...toScope.params]
+    ? [...fromScope.params, ...toScope.params, ...fromScope.params]
     : []
   const [transferRows] = await pool.query(
     `SELECT COUNT(*) AS n FROM transfer_orders
@@ -74,14 +94,32 @@ async function getTodoCounts(warehouseId, scopeWarehouseIds = null, user = null)
     transferParams,
   )
 
-  const [checkRows] = await pool.query(
-    `SELECT COUNT(*) AS n FROM inventory_checks
-     WHERE status = 1 AND deleted_at IS NULL ${whCond}`,
+  const [pendingConfirmRows] = await pool.query(
+    `SELECT COUNT(*) AS n FROM inventory_containers
+     WHERE status = 4 AND source_type = 'container_split'
+       AND transfer_order_id IS NULL AND deleted_at IS NULL ${whCond}`,
     whParams,
+  )
+
+  const [checkRows] = await pool.query(
+    `SELECT COUNT(*) AS n FROM inventory_checks ic
+     WHERE ic.status = 1 AND ic.deleted_at IS NULL
+       AND (
+         EXISTS (
+           SELECT 1 FROM inventory_check_items ici
+           WHERE ici.check_id = ic.id AND ici.actual_qty IS NULL
+         )
+         OR NOT EXISTS (
+           SELECT 1 FROM inventory_check_items ici
+           WHERE ici.check_id = ic.id
+         )
+       ) ${icScope.sql}`,
+    icScope.params,
   )
 
   const counts = {
     inbound: Number(inboundRows[0].n),
+    putaway: Number(putawayRows[0].n),
     picking: Number(taskRows[0].picking),
     sorting: Number(taskRows[0].sorting),
     checking: Number(taskRows[0].checking),
@@ -92,16 +130,19 @@ async function getTodoCounts(warehouseId, scopeWarehouseIds = null, user = null)
     stockcheck: Number(checkRows[0].n),
     cancelReturn: Number(taskRows[0].cancel_return),
     adjustments: Number(taskRows[0].adjustments),
+    pendingConfirm: Number(pendingConfirmRows[0].n),
   }
   if (user && Number(user.roleId) !== 1) {
     const permissions = new Set(user.permissions || [])
     const required = {
-      inbound: PERMISSIONS.INBOUND_ORDER_VIEW, picking: PERMISSIONS.WAREHOUSE_TASK_PICK,
+      inbound: PERMISSIONS.INBOUND_ORDER_VIEW, putaway: PERMISSIONS.INBOUND_PUTAWAY_EXECUTE,
+      picking: PERMISSIONS.WAREHOUSE_TASK_PICK,
       sorting: PERMISSIONS.WAREHOUSE_TASK_SORT,
       checking: PERMISSIONS.WAREHOUSE_TASK_CHECK, packing: PERMISSIONS.WAREHOUSE_TASK_PACK,
       shipping: PERMISSIONS.WAREHOUSE_TASK_SHIP, saleReturn: PERMISSIONS.RETURN_ORDER_VIEW,
       transfer: PERMISSIONS.TRANSFER_ORDER_VIEW, stockcheck: PERMISSIONS.STOCKCHECK_VIEW,
       cancelReturn: PERMISSIONS.WAREHOUSE_TASK_CANCEL_RETURN_VIEW, adjustments: PERMISSIONS.WAREHOUSE_TASK_ADJUST_VIEW,
+      pendingConfirm: PERMISSIONS.INVENTORY_CONTAINER_SPLIT,
     }
     for (const [key, permission] of Object.entries(required)) if (!permissions.has(permission)) counts[key] = 0
   }

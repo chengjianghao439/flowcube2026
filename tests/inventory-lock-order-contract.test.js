@@ -30,11 +30,23 @@ const PATHS = [
   },
   {
     file: 'backend/src/engine/containerEngine.js',
-    fn: 'extractFromPlasticBoxToTask（塑料盒拆零取货）',
+    fn: 'extractFromPlasticBoxToTask（散件盒拆零取货）',
   },
   {
     file: 'backend/src/engine/containerEngine.js',
     fn: 'splitContainer（同仓容器拆分）',
+  },
+  {
+    file: 'backend/src/engine/containerEngine.js',
+    fn: 'splitContainerToCases（同仓一大箱拆多小箱）',
+  },
+  {
+    file: 'backend/src/engine/containerEngine.js',
+    fn: 'mergeContainersToCase（同仓多箱合并整件）',
+  },
+  {
+    file: 'backend/src/engine/containerEngine.js',
+    fn: 'confirmSplitContainer（拆合新条码扫码确认生效）',
   },
   {
     file: 'backend/src/engine/containerEngine.js',

@@ -7,6 +7,7 @@ import type { TableColumn } from '@/types'
 import type { SaleOrder, SaleOrderItem } from '@/types/sale'
 import type { ScanRow } from '../validate'
 import { PackageCheck } from 'lucide-react'
+import ShipPhotosGallery from '@/components/shared/ShipPhotosGallery'
 
 export function SaleOrderScanDetails({ order }: { order: SaleOrder }) {
   const hasTask = !!(order.taskNo || order.tasks?.length || order.commercialDispatches?.length)
@@ -122,6 +123,21 @@ export function SaleOrderPackingDetails({
               ) : (
                 <EmptyState variant="no-data" title="暂无装箱记录" compact />
               )}
+              {(() => {
+                const taskList = order.tasks?.length
+                  ? order.tasks
+                  : order.taskId
+                    ? [{ taskId: order.taskId, taskNo: order.taskNo ?? null, warehouseName: order.warehouseName ?? null }]
+                    : []
+                return taskList.map((t) => (
+                  <ShipPhotosGallery
+                    key={t.taskId}
+                    taskId={t.taskId}
+                    taskNo={t.taskNo}
+                    warehouseName={t.warehouseName}
+                  />
+                ))
+              })()}
             </div>
           ) : (
             <EmptyState variant="no-data" title="尚未创建仓库任务" description="" compact />

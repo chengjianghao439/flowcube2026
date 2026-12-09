@@ -222,7 +222,7 @@ test.each(['H000001', 'WRONG-CODE'])('库位查询拒绝 %s 后说明支持的�
   expect(api.putaway).not.toHaveBeenCalled()
 
   await scan('LOC-A01')
-  expect(api.location).toHaveBeenLastCalledWith('LOC-A01')
+  expect(api.location).toHaveBeenLastCalledWith('LOC-A01', { params: { warehouseId: 1 } })
   expect(api.putaway).toHaveBeenCalledExactlyOnceWith(1979, expect.objectContaining({ containerId: 917, locationId: 804 }), 'scan-test-key')
 })
 

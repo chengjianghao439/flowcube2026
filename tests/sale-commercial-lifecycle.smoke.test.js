@@ -103,7 +103,10 @@ async function main() {
       const [[tk]]=await pool.query('SELECT sorting_bin_code FROM warehouse_tasks WHERE id=?',[taskId])
       await http(`/warehouse-tasks/${taskId}/sort-done`,{items:task.items.map(i=>({itemId:i.id,sortedQty:i.requiredQty,binCode:tk.sorting_bin_code}))},{method:'PUT',pda:true})
       for(const c of locked)await http('/scan-logs/check',{taskId,barcode:c.barcode},{pda:true,expect:201})
-      for(const item of task.items){const pkg=await http('/packages',{warehouseTaskId:taskId},{pda:true});await http(`/packages/${pkg.id}/add-item`,{productCode:item.productCode,qty:item.requiredQty},{pda:true});await http(`/packages/${pkg.id}/finish`,{},{method:'PUT',pda:true})}
+      const createdPkgIds=[]
+      for(const item of task.items){const pkg=await http('/packages',{warehouseTaskId:taskId},{pda:true});createdPkgIds.push(pkg.id);await http(`/packages/${pkg.id}/add-item`,{productCode:item.productCode,qty:item.requiredQty},{pda:true});await http(`/packages/${pkg.id}/finish`,{},{method:'PUT',pda:true})}
+      const awaitingPkgJobs=await q("SELECT id FROM print_jobs WHERE ref_type='package' AND ref_id IN (?) AND status=4",[createdPkgIds])
+      if(awaitingPkgJobs.length) await http('/print-jobs/release',{jobIds:awaitingPkgJobs.map(j=>Number(j.id))},{pda:true})
       for(let batch=0;batch<30;batch++){
         const claimed=await http('/print-jobs/claim-client',{limit:100},{headers:ownPrint.headers})
         const jobs=Array.isArray(claimed)?claimed:claimed.jobs
@@ -112,6 +115,11 @@ async function main() {
         for(const job of jobs)await http(`/print-jobs/${job.id}/complete-client`,{clientId:ownPrint.clientId,ackToken:job.ackToken},{headers:ownPrint.headers})
       }
       await http(`/warehouse-tasks/${taskId}/pack-done`,{},{method:'PUT',pda:true})
+      for(const pkgId of createdPkgIds) await http(`/packages/${pkgId}/verify-ship`,{},{pda:true})
+      const photoForm=new FormData()
+      photoForm.append('file',new Blob([require('./helpers/smokeTestKit').SMOKE_JPEG_BUFFER],{type:'image/jpeg'}),'ship.jpg')
+      const photoRes=await fetch(`http://127.0.0.1:${server.address().port}/api/warehouse-tasks/${taskId}/ship-photos`,{method:'POST',headers:{Authorization:`Bearer ${token}`,...pdaHeaders},body:photoForm,signal:AbortSignal.timeout(20000)})
+      assert.ok(photoRes.ok,`upload ship photo before ship: ${photoRes.status}`)
       const shipKey=randomUUID(),send=()=>http(`/warehouse-tasks/${taskId}/ship`,{},{method:'PUT',pda:true,key:shipKey})
       const shipped=beforeShip?await beforeShip(send):await send()
       assert.deepEqual(await http(`/warehouse-tasks/${taskId}/ship`,{},{method:'PUT',pda:true,key:shipKey}),shipped,'same-key real shipment replay')

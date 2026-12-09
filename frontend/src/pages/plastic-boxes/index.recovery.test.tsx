@@ -65,7 +65,7 @@ test('查看原盒走最新单盒 GET，不全拉列表；详情拒绝保持恢�
   await click('查看原盒', host)
   expect(api.getBox).toHaveBeenCalledWith(4, expect.objectContaining({ baseURL: original.endpoint, _erpApiFallbackTried: true }))
   expect(host.textContent).toContain('盒 #4'); expect(document.querySelector('[role="dialog"]')).toBeNull()
-  await click('查看原盒', host); expect(document.querySelector('[role="dialog"]')?.textContent).toContain('塑料盒详情 · B4')
+  await click('查看原盒', host); expect(document.querySelector('[role="dialog"]')?.textContent).toContain('散件盒详情 · B4')
 })
 test('无执行权限仍可查询自身回执，failed 如实提示且不允许 retry', async () => {
   seed(); act(() => useAuthStore.getState().updateUser({ roleId: 5, permissions: [] })); await mount()

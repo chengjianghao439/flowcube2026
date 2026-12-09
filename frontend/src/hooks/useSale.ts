@@ -2,7 +2,7 @@ import { useVisibleQuery } from './useVisibleQuery'
 import { useWarehouseHandoffQuery } from './useWarehouseHandoffQuery'
 import { useId, useRef, useState } from 'react'
 import { useQuery, useMutation } from '@tanstack/react-query'
-import { getSaleListApi, getSaleDetailApi, getSaleReservePreviewApi, createSaleApi, cancelSaleApi, deleteSaleApi, updateSaleDeliveryInfoApi, type UpdateSaleDeliveryInfoParams } from '@/api/sale'
+import { getSaleListApi, getSaleDetailApi, getSaleReservePreviewApi, createSaleApi, cancelSaleApi, deleteSaleApi, updateSaleDeliveryInfoApi, updateSaleUrgentApi, type UpdateSaleDeliveryInfoParams } from '@/api/sale'
 import { useInvalidate } from '@/hooks/useInvalidate'
 import { toast } from '@/lib/toast'
 import { ApiClientError } from '@/api/client'
@@ -121,6 +121,24 @@ export const useUpdateSaleDeliveryInfo = (saleId?: number | null) => {
     },
     onError: (e: unknown) => {
       toast.error(e instanceof Error ? e.message : '更新收货与物流信息失败')
+    },
+  })
+}
+
+export const useUpdateSaleUrgent = (saleId?: number | null) => {
+  const invalidate = useInvalidate()
+  return useMutation({
+    mutationFn: (isUrgent: boolean) => {
+      if (!saleId) throw new Error('销售单无效')
+      return updateSaleUrgentApi(saleId, isUrgent)
+    },
+    onSuccess: (res) => {
+      invalidate('sale_update')
+      const suffix = res?.syncedTaskCount ? `（已同步 ${res.syncedTaskCount} 个进行中仓库任务）` : ''
+      toast.success(`${res?.isUrgent ? '已设为加急订单' : '已取消加急'}${suffix}`)
+    },
+    onError: (e: unknown) => {
+      toast.error(e instanceof Error ? e.message : '修改加急状态失败')
     },
   })
 }

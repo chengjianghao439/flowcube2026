@@ -406,7 +406,7 @@ async function cancelTask(id, options, saleCancellation) {
         `UPDATE print_jobs SET status = 3, error_message = '仓库任务已取消'
          WHERE ref_type = 'package'
            AND ref_id IN (SELECT id FROM packages WHERE warehouse_task_id = ?)
-           AND status IN (0, 1)`,
+           AND status IN (0, 1, 4)`,
         [id],
       )
     }

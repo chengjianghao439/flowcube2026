@@ -8,7 +8,7 @@ const ctrl = require('./sorting-bins.controller')
 const { authMiddleware, requirePermission } = require('../../middleware/auth')
 const { pdaSessionOptional } = require('../../middleware/pdaSession')
 const { PERMISSIONS } = require('../../constants/permissions')
-const { validateBody } = require('../../utils/route')
+const { validateBody, validatePositiveIntParam } = require('../../utils/route')
 
 const router = Router()
 router.use(authMiddleware)
@@ -21,6 +21,9 @@ router.get('/', pdaSessionOptional(), requirePermission(PERMISSIONS.SORTING_BIN_
 
 // GET /api/sorting-bins/warehouse/:warehouseId
 router.get('/warehouse/:warehouseId', pdaSessionOptional(), requirePermission(PERMISSIONS.SORTING_BIN_VIEW), ctrl.listByWarehouse)
+
+// GET /api/sorting-bins/:id/detail
+router.get('/:id/detail', pdaSessionOptional(), requirePermission(PERMISSIONS.SORTING_BIN_VIEW), validatePositiveIntParam('id', '分拣格编号'), ctrl.detail)
 
 // POST /api/sorting-bins
 router.post('/',

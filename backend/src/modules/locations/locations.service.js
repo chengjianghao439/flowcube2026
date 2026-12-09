@@ -225,8 +225,15 @@ async function softDelete(id, scopeWarehouseIds = null) {
  * @param {string} params.position   - 位，如 "03" 或 "3"
  * @returns {number} location_id
  */
-async function findByCode(code, scopeWarehouseIds = null) {
-  const scope = scopeFilter(scopeWarehouseIds, 'warehouse_id')
+async function findByCode(code, scopeWarehouseIds = null, warehouseId = null) {
+  let effectiveScope = scopeWarehouseIds
+  if (warehouseId != null) {
+    const wid = Number(warehouseId)
+    if (!Number.isInteger(wid) || wid <= 0) throw new AppError('仓库 ID 无效', 400)
+    assertInScope(scopeWarehouseIds, wid, '库位')
+    effectiveScope = [wid]
+  }
+  const scope = scopeFilter(effectiveScope, 'warehouse_id')
   let rows
   let hasBarcodeCol = true
   try {

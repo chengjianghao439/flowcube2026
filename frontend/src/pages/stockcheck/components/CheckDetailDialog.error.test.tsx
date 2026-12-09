@@ -25,6 +25,8 @@ vi.mock('@/hooks/useStockCheck', () => ({
   useUpdateCheckItems: () => ({ mutateAsync: f.save, isPending: false }),
   useSubmitCheck: () => ({ mutateAsync: f.submit, isPending: false }),
   useRefreshCheckItem: () => ({ mutateAsync: f.refresh, isPending: false }),
+  useConfirmCheckDraft: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  useRemoveCheckDraftItem: () => ({ mutateAsync: vi.fn(), isPending: false }),
   useCancelCheck: () => ({ mutateAsync: f.cancel, isPending: false }),
 }))
 vi.mock('@/hooks/useProductQtyPolicies', () => ({ useProductQtyPolicies: () => () => false }))

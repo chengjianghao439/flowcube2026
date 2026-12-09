@@ -10,6 +10,8 @@ const {
   dbQuery,
   login,
   randomRef,
+  uploadSmokeShipPhoto,
+  verifySmokeTaskPackages,
 } = require('./helpers/smokeTestKit')
 
 const { reserve } = require('../backend/src/engine/reservationEngine')
@@ -446,9 +448,11 @@ async function scenarioCrossLayerPartialPicks(log, ctx, token) {
   const closed = await http.put(`/api/packages/${packageId}/finish`, pda())
   await pool.query("UPDATE print_jobs SET status=2 WHERE ref_type='package' AND ref_id=?", [packageId])
   const packed = await http.put(`/api/warehouse-tasks/${taskId}/pack-done`, pda())
+  const verified = await verifySmokeTaskPackages(http, pool, taskId, pda())
+  const photo = await uploadSmokeShipPhoto(http, taskId, pda())
   const shipped = await http.put(`/api/warehouse-tasks/${taskId}/ship`, pda())
   const done = await balances()
-  const stages = [ready, sorted, checked, pkg, added, closed, packed, shipped]
+  const stages = [ready, sorted, checked, pkg, added, closed, packed, ...verified, photo, shipped]
   log.assert('改单余量完成拣货、分拣、复核、装箱和出库，实存15、有效预占及绑定归零',
     stages.every(r => r.ok) && done.quantity === 15 && done.reserved === 0 && done.ledger === 0 && done.bound === 0,
     JSON.stringify({ stages: stages.map(r => r.data?.message), done }))
@@ -798,6 +802,10 @@ async function scenarioSaleReturnQualifiedQty(log, ctx, token) {
   await pool.query("UPDATE print_jobs SET status=2 WHERE ref_type='package' AND ref_id=?", [pkgId])
   const packDone = await http.put(`/api/warehouse-tasks/${taskId}/pack-done`, { token, headers: ctx.pdaHeaders() })
   log.assert('装满并跨过箱贴打印后进入待出库(6)', packDone.ok, `status=${packDone.status} ${JSON.stringify(packDone.data?.message || '')}`)
+  const verified = await verifySmokeTaskPackages(http, pool, taskId, { token, headers: ctx.pdaHeaders() })
+  log.assert('出库逐箱扫码核对成功', verified.every(r => r.ok), JSON.stringify(verified.map(r => r.data)))
+  const photoResp = await uploadSmokeShipPhoto(http, taskId, { token, headers: ctx.pdaHeaders() })
+  log.assert('出库前留证照片上传成功', photoResp.ok, JSON.stringify(photoResp.data))
   const shipResp = await http.put(`/api/warehouse-tasks/${taskId}/ship`, { token, headers: ctx.pdaHeaders() })
   log.assert('出库成功进入已出库(7)', shipResp.ok, `status=${shipResp.status} ${JSON.stringify(shipResp.data?.message || '')}`)
 
@@ -822,8 +830,9 @@ async function scenarioSaleReturnQualifiedQty(log, ctx, token) {
   const [srTask] = await dbQuery(pool, "SELECT id FROM return_tasks WHERE return_id=? AND return_type='sale' ORDER BY id DESC LIMIT 1", [srId])
   const srTaskId = srTask.id
   const recv = await http.post(`/api/return-tasks/${srTaskId}/receive`, { token, headers: ctx.pdaHeaders(), json: { productId: Number(ctx.product.id), packages: [{ qty: 4 }] } })
-  const srContainerId = recv.data?.data?.containers?.[0]?.containerId
-  await http.post(`/api/return-tasks/${srTaskId}/check`, { token, headers: ctx.pdaHeaders(), json: { productId: Number(ctx.product.id), passedQty: 3, rejectedQty: 1 } })
+  const chk = await http.post(`/api/return-tasks/${srTaskId}/check`, { token, headers: ctx.pdaHeaders(), json: { productId: Number(ctx.product.id), passedQty: 3, rejectedQty: 1 } })
+  const srContainerId = (chk.data?.data?.containers || []).find(c => Number(c.status) === 4)?.containerId
+    || recv.data?.data?.containers?.[0]?.containerId
   await http.post(`/api/return-tasks/${srTaskId}/putaway`, { token, headers: ctx.pdaHeaders(), json: { containerId: srContainerId, locationId: Number(ctx.location.id) } })
 
   const [ar1] = await dbQuery(pool, 'SELECT total_amount, confirm_status FROM payment_records WHERE id=?', [ar0.id])
