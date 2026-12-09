@@ -51,7 +51,7 @@ import { OrderXiaomanGuard } from '@/components/shared/OrderXiaomanGuard'
 
 import { useState, useContext, useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { AlertTriangle, Loader2, Pencil, Save, Truck, Warehouse, X } from 'lucide-react'
+import { AlertTriangle, Flame, Loader2, Pencil, Save, Truck, Warehouse, X } from 'lucide-react'
 import { PrintPreviewOverlay } from '@/components/print/SaleOrderPrintTemplate'
 import { PackingListOverlay } from '@/components/print/PackingListOverlay'
 import { Button }  from '@/components/ui/button'
@@ -65,7 +65,6 @@ import { ConfirmDialog }  from '@/components/shared/ConfirmDialog'
 import { EmptyState }     from '@/components/shared/EmptyState'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import DeliveryInfoDialog from '@/pages/sale/components/DeliveryInfoDialog'
-import SaleTaskShortageBanner from '@/pages/sale/components/SaleTaskShortageBanner'
 import { SaleAdjustmentRequestBanner } from '@/pages/sale/components/SaleAdjustmentRequestBanner'
 import ShipSelectDialog from '@/pages/sale/components/ShipSelectDialog'
 import StockShortageDialog, { type StockShortageItem } from '@/pages/sale/components/StockShortageDialog'
@@ -73,7 +72,7 @@ import ReserveAllocationDialog from '@/pages/sale/components/ReserveAllocationDi
 import ReleaseAllocationDialog from '@/pages/sale/components/ReleaseAllocationDialog'
 import { SectionCard }    from '@/components/shared/SectionCard'
 import { CustomerFinder, ProductFinder } from '@/components/finder'
-import { useCreateSale, useSaleDetail, useShipSale, useCancelSale, useDeleteSale, useUpdateSaleDeliveryInfo } from '@/hooks/useSale'
+import { useCreateSale, useSaleDetail, useShipSale, useCancelSale, useDeleteSale, useUpdateSaleDeliveryInfo, useUpdateSaleUrgent } from '@/hooks/useSale'
 import { canStartSaleAdjustment, getSaleWorkflowStatus } from '@/lib/saleWorkflowStatus'
 import DataTable from '@/components/shared/DataTable'
 import type { TableColumn } from '@/types'
@@ -188,7 +187,7 @@ function CreateView({ closeTab, tabPath, reorder, handling }: { closeTab: () => 
     warehouseId, setWarehouseId, warehouseName, setWarehouseName,
     remark, setRemark, carrierId, setCarrierId, shippingProduct, setShippingProduct, freightType, setFreightType,
     receiverName, setReceiverName, receiverPhone, setReceiverPhone, receiverAddress, setReceiverAddress,
-    discountAmount, setDiscountAmount, total, discount, discountedTotal,
+    discountAmount, setDiscountAmount, isUrgent, setIsUrgent, total, discount, discountedTotal,
     quantityRefs, carrierOptions, carrierLoading, carrierError, retryCarriers,
     items, priceLoading, priceErrors,
     finderOpen, setFinderOpen, setFinderItemKey,
@@ -243,6 +242,7 @@ function CreateView({ closeTab, tabPath, reorder, handling }: { closeTab: () => 
         warehouseId: +warehouseId, warehouseName,
         remark: remark || undefined,
         discountAmount: Number(discountAmount) || 0,
+        ...(isUrgent ? { isUrgent: true } : {}),
         shippingProduct: shippingProduct || null,
         carrierId: carrierId ? +carrierId : null,
         freightType: freightType ? +freightType : null,
@@ -303,6 +303,7 @@ function CreateView({ closeTab, tabPath, reorder, handling }: { closeTab: () => 
         receiverPhone={receiverPhone} setReceiverPhone={setReceiverPhone} phoneError={fieldError('phone')}
         receiverAddress={receiverAddress} setReceiverAddress={setReceiverAddress}
         remark={remark} setRemark={setRemark}
+        isUrgent={isUrgent} setIsUrgent={setIsUrgent}
       />
 
       <OrderXiaomanGuard
@@ -397,6 +398,7 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
   useWorkspaceTabTitle(needsCommercialRead ? undefined : order?.orderNo)
   const shipMutate     = useShipSale(saleId)
   const deliveryMutate = useUpdateSaleDeliveryInfo(saleId)
+  const urgentMutate   = useUpdateSaleUrgent(saleId)
   const deleteMutate   = useDeleteSale()
   const cancelMutate   = useCancelSale(`ordinary-sale-cancel:${saleId}`)
   const [cancelOpen, setCancelOpen] = useState(false)
@@ -517,7 +519,10 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
         title={order.orderNo}
         description="查看销售明细、回款与仓库作业进度。"
         subtitle={
-          <SoftStatusLabel label={ws.label} tone={ws.tone} title={ws.detail} />
+          <div className="flex flex-wrap items-center gap-1.5">
+            <SoftStatusLabel label={ws.label} tone={ws.tone} title={ws.detail} />
+            {order.isUrgent && <SoftStatusLabel label="加急" tone="danger" />}
+          </div>
         }
         rightActions={
           <>
@@ -559,6 +564,16 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
               <Button variant="outline" onClick={() => setPackingListOpen(true)}>发货清单</Button>
             )}
             {can(PERMISSIONS.SALE_ORDER_UPDATE) && [1, 2, 3, 6].includes(order.status) && (
+              <Button
+                variant="outline"
+                className={order.isUrgent ? 'text-destructive-ink border-destructive/30 hover:bg-destructive/5' : undefined}
+                disabled={isPending || urgentMutate.isPending}
+                onClick={() => urgentMutate.mutate(!order.isUrgent)}
+              >
+                <Flame className="h-4 w-4 mr-1" />{order.isUrgent ? '取消加急' : '设为加急'}
+              </Button>
+            )}
+            {can(PERMISSIONS.SALE_ORDER_UPDATE) && [1, 2, 3, 6].includes(order.status) && (
               <Button variant="outline" disabled={isPending || deliveryMutate.isPending} onClick={() => setDeliveryDialogOpen(true)}>
                 <Truck className="h-4 w-4 mr-1" />改收货/物流
               </Button>
@@ -594,11 +609,6 @@ function DetailView({ saleId, closeTab, tabPath }: { saleId: number; tabPath: st
 
       <SaleOrderOverview order={order} />
 
-      <SaleTaskShortageBanner
-        saleOrderId={order.id}
-        enabled={order.status === 3}
-        canResolve={can(PERMISSIONS.SALE_ORDER_UPDATE)}
-      />
       <SaleAdjustmentRequestBanner
         saleOrderId={order.id}
         enabled={order.status === 3}

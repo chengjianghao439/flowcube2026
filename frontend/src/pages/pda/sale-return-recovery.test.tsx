@@ -57,7 +57,7 @@ async function mount(PageComponent = Page) {
   await pause()
 }
 async function click(name: string | RegExp) {
-  const button = getByRole(host, 'button', { name })
+  const button = await vi.waitFor(() => getByRole(host, 'button', { name }))
   await act(async () => button.click()); await pause()
 }
 function qty(name: string, value: string) {
@@ -67,21 +67,21 @@ async function refetch() {
   await act(async () => { await cache.refetchQueries({ queryKey: ['pda-return-task', 31] }) }); await pause()
 }
 
-test('同一商品两条退货明细按两箱提交，保留原键和正文；终态和读取失败仍可核对且不会重复写入', async () => {
+test('同一商品两条退货明细按总实收数量提交，保留原键和正文；终态和读取失败仍可核对且不会重复写入', async () => {
   await mount(); await click(/SKU7/)
-  qty('箱1数量', '2'); await click('添加一箱'); qty('箱2数量', '3')
+  qty('本次收货数量', '5')
   await click('确认收货 5 件')
   expect(posts()).toHaveLength(1)
   const post = posts()[0]
   expect(post.url).toBe('/return-tasks/31/receive')
   expect(post.headers.get('X-Client')).toBe('pda')
-  const body = { productId: 7, packages: [{ qty: 2 }, { qty: 3 }] }
+  const body = { productId: 7, qty: 5 }
   expect(JSON.parse(post.data)).toEqual(body)
   const key = post.headers.get('X-Request-Key')
   expect(readOwnedCriticalPending(1)).toEqual([expect.objectContaining({ requestKey: key, metadata: expect.objectContaining({ taskId: 31, requestBody: body }) })])
-  expect(host.textContent).toContain('每箱数量 2、3')
+  expect(host.textContent).toContain('实收数量 5')
   expect(host.textContent).not.toContain('清除记录')
-  expect((getByRole(host, 'spinbutton', { name: '箱1数量' }) as HTMLInputElement).disabled).toBe(true)
+  expect((getByRole(host, 'spinbutton', { name: '本次收货数量' }) as HTMLInputElement).disabled).toBe(true)
   status = 4; await refetch()
   await click('确认上次结果')
   detailFailed = true; await refetch()
@@ -89,32 +89,37 @@ test('同一商品两条退货明细按两箱提交，保留原键和正文；�
   expect(queries().length).toBeGreaterThan(1)
   expect(queries().every(r => r.url?.endsWith('/' + key))).toBe(true)
   expect(readOwnedCriticalPending(1)).toHaveLength(1)
-  receipt = { status: 'success', resourceType: 'return_task', resourceId: 31, data: { taskId: 31, status: 3, containers: [{ containerId: 42, barcode: 'I000042', qty: 2, status: 5 }] } }
+  receipt = { status: 'success', resourceType: 'return_task', resourceId: 31, data: { taskId: 31, status: 3, receivedQty: 5, containers: [{ containerId: 42, barcode: 'I000042', qty: 5, status: 5 }], printJobIds: [], noPrinterCount: 0 } }
   await click('确认上次结果')
   expect(readOwnedCriticalPending(1)).toHaveLength(0)
   detailFailed = false; await refetch()
-  expect(host.textContent).toContain('I000042')
   expect(posts()).toHaveLength(1)
 })
 
-test('质检按同商品各行实际收货量显示；推进状态后能按质检原键查询', async () => {
+test('质检按同商品各行实际收货量显示并支持合格品多箱录入打印；推进状态后能按质检原键查询', async () => {
   status = 3; await mount(); await click(/SKU7/)
   expect(host.textContent).toContain('已收货：3 件')
-  qty('质检通过数量', '2'); qty('不合格数量', '1'); await click(/确认质检/)
+  qty('箱 1 数量', '1'); await click('增加一箱'); qty('箱 2 数量', '1')
+  qty('不合格数量', '1'); await click(/确认质检并生成 2 张待打标签/)
   expect(posts()).toHaveLength(1)
   expect(posts()[0].url).toBe('/return-tasks/31/check')
-  expect(JSON.parse(posts()[0].data)).toEqual({ productId: 7, passedQty: 2, rejectedQty: 1 })
+  expect(JSON.parse(posts()[0].data)).toEqual({
+    productId: 7,
+    passedQty: 2,
+    passedPackages: [{ qty: 1 }, { qty: 1 }],
+    rejectedQty: 1,
+  })
   status = 4; await refetch(); await click('确认上次结果')
-  expect(host.textContent).toContain('合格 2、不合格 1')
+  expect(host.textContent).toContain('合格 2（2 箱：1、1）、不合格 1')
   expect(queries().at(-1)?.url).toContain(String(posts()[0].headers.get('X-Request-Key')))
   expect(posts()).toHaveLength(1)
 })
 
-test('轮询将收货任务推进到质检后，之前录入的箱数不能作为另一阶段的提交', async () => {
-  await mount(); await click(/SKU7/); qty('箱1数量', '2')
+test('轮询将收货任务推进到质检后，之前录入的收货数量不能作为另一阶段的提交', async () => {
+  await mount(); await click(/SKU7/); qty('本次收货数量', '2')
   status = 3; await refetch()
   expect(host.textContent).not.toContain('确认收货 2 件')
-  expect(host.textContent).not.toContain('确认质检：合格 2')
+  expect(host.textContent).not.toContain('确认质检并打印')
   await click(/SKU7/)
   expect(host.textContent).toContain('已收货：3 件')
   expect(posts()).toHaveLength(0)
@@ -136,14 +141,15 @@ test('旧版待确认操作重开时只查原单；未知及错单结果保留�
   expect(posts()).toHaveLength(0)
 })
 
-test('添加一箱后可撤掉末尾空箱，保留先前录入的箱数', async () => {
+test('质检添加一箱后可撤掉末尾空箱，保留先前录入的箱数', async () => {
+  status = 3
   await mount(); await click(/SKU7/)
-  qty('箱1数量', '2'); await click('添加一箱')
-  expect((getByRole(host, 'button', { name: '确认收货 2 件' }) as HTMLButtonElement).disabled).toBe(true)
-  await click('删除箱2')
-  expect((getByRole(host, 'spinbutton', { name: '箱1数量' }) as HTMLInputElement).value).toBe('2')
-  await click('确认收货 2 件')
-  expect(JSON.parse(posts()[0].data).packages).toEqual([{ qty: 2 }])
+  qty('箱 1 数量', '2'); await click('增加一箱')
+  expect((getByRole(host, 'button', { name: '确认质检并生成 1 张待打标签' }) as HTMLButtonElement).disabled).toBe(true)
+  await click('删除箱 2')
+  expect((getByRole(host, 'spinbutton', { name: '箱 1 数量' }) as HTMLInputElement).value).toBe('2')
+  await click('确认质检并生成 1 张待打标签')
+  expect(JSON.parse(posts()[0].data).passedPackages).toEqual([{ qty: 2 }])
 })
 
 test('退货上架固定写入端点，按原任务核对归属后解除阻断', async () => {

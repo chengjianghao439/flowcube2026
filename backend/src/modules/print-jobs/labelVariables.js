@@ -14,8 +14,7 @@ const SOURCES = {
   6: {
     select: `d.id, d.barcode, d.remaining_qty, d.warehouse_id, p.name AS product_name,
       p.code AS product_code, p.article_number, p.spec, p.color, COALESCE(NULLIF(d.unit, ''), p.unit) AS unit, ${WAREHOUSE_SELECT},
-      l.code AS location_code, d.batch_no,
-      DATE_FORMAT(d.mfg_date, '%Y-%m-%d') AS mfg_date, DATE_FORMAT(d.exp_date, '%Y-%m-%d') AS exp_date`,
+      l.code AS location_code`,
     from: `inventory_containers d LEFT JOIN product_items p ON p.id=d.product_id
       ${WAREHOUSE_JOIN} LEFT JOIN warehouse_locations l ON l.id=d.location_id AND l.warehouse_id=d.warehouse_id`,
   },
@@ -61,7 +60,7 @@ function pick(row, keys) {
 function containerLabelVariables(row = {}) {
   return { container_code: row.barcode ?? '', qty: row.remaining_qty ?? '',
     ...pick(row, ['product_name', 'product_code', 'article_number', 'spec', 'color', 'unit',
-      'warehouse_name', 'warehouse_code', 'location_code', 'batch_no', 'mfg_date', 'exp_date']) }
+      'warehouse_name', 'warehouse_code', 'location_code']) }
 }
 
 /**
@@ -95,9 +94,9 @@ async function readLabelVariables(type, { id = null, scopeWarehouseIds = null, c
     // 已单独拒绝 VOID」之外的第三道防线——任何走这条路的调用方都取不到已作废容器的数据。
     if (type === 6 || type === 9) where.push(`d.status <> ${CONTAINER_STATUS.VOID}`)
   }
-  // 取货标签（type 11）只认塑料盒拆零取货写下的 PICK 行：
+  // 取货标签（type 11）只认散件盒拆零取货写下的 PICK 行：
   //   · `scan_purpose` 为 PICK（值 1；历史行可能为 NULL，与 scan-logs 同口径用 COALESCE 兜底）
-  //   · 来源必须是塑料盒取货写入的 `plastic_box_pick` 容器——排除普通整箱锁定
+  //   · 来源必须是散件盒取货写入的 `plastic_box_pick` 容器——排除普通整箱锁定
   //   · 排除 VOID 容器
   if (type === 11) {
     where.push(

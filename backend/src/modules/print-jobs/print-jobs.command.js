@@ -21,10 +21,10 @@ async function findExistingActiveJob(exec, { jobUniqueKey, warehouseId, jobType 
   if (!jobUniqueKey) return null
   const [[dup]] = await exec.query(
     `SELECT id FROM print_jobs
-     WHERE job_unique_key=? AND status IN (?,?,?)
+     WHERE job_unique_key=? AND status IN (?,?,?,?)
        AND (warehouse_id <=> ?) AND (job_type <=> ?)
      ORDER BY id DESC LIMIT 1`,
-    [jobUniqueKey, STATUS.PENDING, STATUS.PRINTING, STATUS.DONE, warehouseId, jobType],
+    [jobUniqueKey, STATUS.PENDING, STATUS.PRINTING, STATUS.DONE, STATUS.AWAITING_PRINT, warehouseId, jobType],
   )
   if (!dup?.id) return null
   return findByIdWithExecutor(exec, Number(dup.id))
@@ -72,12 +72,15 @@ async function createRecord(exec, {
   // 2026-09-14：没有可用打印机时也要留一条打印记录（用户规则：「只要发出打印任务都要记录」）。
   // 这类记录不绑定打印机、直接置为失败并标注原因，对象因此出现在打印记录页，打印机就绪后补打。
   unprintableReason = null,
+  // 2026-12-09：手动打印模式（status=4 AWAITING_PRINT）。业务动作只留待手动打印记录，
+  // 桌面打印端不会自动领取，需用户点击打印按钮释放（或忘记点击时在补打中心补打）。
+  manualHold = false,
 }) {
-  if (!content && !unprintableReason) throw new AppError('打印内容不能为空', 400, 'PRINT_CONTENT_REQUIRED')
+  if (!content && !unprintableReason && !manualHold) throw new AppError('打印内容不能为空', 400, 'PRINT_CONTENT_REQUIRED')
   if (!title) throw new AppError('任务标题不能为空', 400, 'PRINT_TITLE_REQUIRED')
   // 桌面客户端物理打印目前只认 ZPL RAW（含 content_type 默认值 html 在内），
   // 其它格式一律在入队前直接拒绝，避免任务静默排队到 TTL 超时才发现根本打不通。
-  if (!unprintableReason && String(contentType || '').trim().toLowerCase() !== 'zpl') {
+  if (!unprintableReason && !manualHold && String(contentType || '').trim().toLowerCase() !== 'zpl') {
     throw new AppError(
       '打印任务队列当前仅支持 ZPL（热敏标签直连打印），不支持 html/pdf 队列打印；如需打印单据请使用页面内浏览器打印或导出功能',
       400,
@@ -95,7 +98,7 @@ async function createRecord(exec, {
   if (typeof copies !== 'number' || !Number.isInteger(copies) || copies < 1 || copies > 100) {
     throw new AppError('打印份数必须为 1–100 的整数', 400, 'PRINT_COPIES_INVALID')
   }
-  if (!unprintableReason) assertPrintBudget(content, copies)
+  if (!unprintableReason && content) assertPrintBudget(content, copies)
 
   const jobUniqueKey = jobUniqueKeyRaw != null ? String(jobUniqueKeyRaw).trim() || null : null
   if (jobUniqueKey && jobUniqueKey.length > 160) {
@@ -138,6 +141,9 @@ async function createRecord(exec, {
   if (unprintableReason) {
     resolvedId = null
     dispatchReason = 'no_printer'
+  } else if (manualHold && !explicitPrinter) {
+    resolvedId = null
+    dispatchReason = 'manual_hold'
   } else if (!explicitPrinter) {
     const r = await resolvePrinterForJob({
       warehouseId: warehouseId ?? undefined,
@@ -149,11 +155,11 @@ async function createRecord(exec, {
   }
   if (dispatchReasonIn) dispatchReason = String(dispatchReasonIn)
 
-  if (!unprintableReason && !resolvedId) {
+  if (!unprintableReason && !manualHold && !resolvedId) {
     throw new AppError('无法分配打印机：请指定 printerId，或传入 warehouseId 并配置打印机用途绑定', 400, 'PRINT_PRINTER_ASSIGNMENT_REQUIRED')
   }
 
-  if (!unprintableReason) {
+  if (resolvedId) {
     const [[printer]] = await exec.query('SELECT id, code, status, warehouse_id FROM printers WHERE id=?', [resolvedId])
     if (!printer) throw new AppError('打印机不存在', 404, 'PRINT_PRINTER_NOT_FOUND')
     assertBoundWarehouseInScope(scopeWarehouseIds, printer.warehouse_id, '打印机')
@@ -161,21 +167,21 @@ async function createRecord(exec, {
       throw new AppError('设备绑定仓库与打印机所在仓库不一致', 403, 'PDA_WAREHOUSE_MISMATCH')
     }
   }
-  const jobStatus = unprintableReason ? 3 : 0
-  const jobError = unprintableReason ? String(unprintableReason).slice(0, 500) : null
+  const jobStatus = manualHold ? STATUS.AWAITING_PRINT : (unprintableReason ? STATUS.FAILED : STATUS.PENDING)
+  const jobError = manualHold ? null : (unprintableReason ? String(unprintableReason).slice(0, 500) : null)
 
   const ttl = ttlMinutes()
   let r
   try {
     ;[r] = await exec.query(
       `INSERT INTO print_jobs (printer_id, template_id, title, content_type, content, copies, priority, job_type, warehouse_id, job_unique_key, dispatch_reason, ref_type, ref_id, ref_code, created_by, request_purpose, created_by_name, source_print_job_id, status, error_message, expires_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT u.real_name FROM sys_users u WHERE u.id=?),?,?,?,DATE_ADD(NOW(), INTERVAL ? MINUTE))`,
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT u.real_name FROM sys_users u WHERE u.id=?),?,?,?,${manualHold ? 'NULL' : 'DATE_ADD(NOW(), INTERVAL ? MINUTE)'})`,
       [
         resolvedId,
         templateId || null,
         title,
         contentType,
-        content,
+        content || '',
         copies,
         priority,
         jobTypeNorm,
@@ -191,7 +197,7 @@ async function createRecord(exec, {
         sourcePrintJobId,
         jobStatus,
         jobError,
-        ttl,
+        ...(manualHold ? [] : [ttl]),
       ],
     )
   } catch (err) {

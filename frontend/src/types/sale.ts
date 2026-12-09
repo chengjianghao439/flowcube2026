@@ -51,6 +51,7 @@ export interface SaleOrderTask {
   warehouseName: string | null
   status: number
   statusName: string | null
+  priority?: number
   sortingBinId?: number | null
   sortingBinCode?: string | null
   cancelRequestedAt?: string | null
@@ -105,6 +106,7 @@ export interface SaleOrder {
   warehouseName: string
   status: 1 | 2 | 3 | 4 | 5 | 6
   statusName: string
+  isUrgent?: boolean
   warehouseTaskStatus?: number | null
   warehouseTaskStatusName?: string | null
   /** 非空表示仓库任务正在「拣货退回中」，已拣容器还没逐个扫码归还完，不算真正完成取消 */
@@ -201,6 +203,7 @@ export interface CreateSaleParams {
   remark?: string
   /** 整单折扣金额（P2-4） */
   discountAmount?: number
+  isUrgent?: boolean
   shippingProduct?: string | null
   carrierId?: number | null
   carrier?: string

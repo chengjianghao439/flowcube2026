@@ -511,6 +511,25 @@ async function dispose(id, operator, scopeWarehouseIds = null, requestKey = null
         sourceRefNo: row.disposal_no,
         remark: `${DISPOSE_TYPE_LABEL[dispose_type]} ${row.disposal_no}`,
       })
+      if (Array.isArray(beforeAfter.deducted) && beforeAfter.deducted.some((d) => Number(d.remainingAfter) > 0)) {
+        const { enqueueQtyChangedContainerLabels } = require('../print-jobs/print-jobs.service')
+        await enqueueQtyChangedContainerLabels({
+          conn,
+          warehouseId: Number(row.warehouse_id),
+          createdBy: operator?.userId ?? null,
+          containers: beforeAfter.deducted
+            .filter((d) => Number(d.remainingAfter) > 0)
+            .map((d) => ({
+              containerId: d.containerId,
+              barcode: d.barcode,
+              containerType: d.containerType,
+              qty: d.remainingAfter,
+              productName: product_name,
+              requestPurpose: 'reprint',
+              jobUniqueKey: `disposal_deduct_${id}_${d.containerId}`,
+            })),
+        })
+      }
 
       ledgerRows.push([id, row.disposal_no, product_id, item.product_code, product_name, unit,
         quantity, unit_value, unitCostSnapshot, Number(row.warehouse_id), row.warehouse_name,

@@ -15,7 +15,7 @@ const {
   MM_TO_DOT,
 } = require('./labelZpl')
 
-/** 与 print_templates.type 一致：5 货架 6 库存容器 7 物流箱贴 8 商品 9 塑料盒 10 库位 */
+/** 与 print_templates.type 一致：5 货架 6 库存容器 7 物流箱贴 8 商品 9 散件盒 10 库位 */
 const LABEL_TEMPLATE_TYPES = [5, 6, 7, 8, 9, 10, 11]
 
 /**

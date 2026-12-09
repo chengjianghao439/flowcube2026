@@ -37,7 +37,7 @@ const KNOWN_STATES = {
   purchaseReturn: [1, 2, 3, 4],
   saleReturn: [1, 2, 3, 4],
   expenseClaim: [1, 2, 3, 4, 5, 6],
-  stockcheck: [1, 2, 3],
+  stockcheck: [0, 1, 2, 3], // 0=草稿（待确认下发） 1=进行中 2=已完成 3=已取消
   refundOrder: [1, 2, 3, 4],
   supplierRefund: [1, 2, 3, 4],
   inventoryDisposal: [1, 2, 3, 4, 5, 6],

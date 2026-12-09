@@ -227,6 +227,10 @@ function makeGoLiveRuntimeFixture() {
       const pkg = await ctx.ok('POST', '/packages', { warehouseTaskId: taskId }, { pda: true })
       await ctx.ok('POST', `/packages/${pkg.id}/add-item`, { productCode: item.productCode, qty: Number(item.requiredQty) }, { pda: true })
       await ctx.ok('PUT', `/packages/${pkg.id}/finish`, {}, { pda: true })
+      const awaitingPkgJobs = await ctx.rows("SELECT id FROM print_jobs WHERE ref_type='package' AND ref_id=? AND status=4", [pkg.id])
+      if (awaitingPkgJobs.length) {
+        await ctx.ok('POST', '/print-jobs/release', { jobIds: awaitingPkgJobs.map(j => Number(j.id)) }, { pda: true })
+      }
       // Automated workstation ACK proves the API gate only, never physical paper output.
       for (let attempt = 0; attempt < 5; attempt++) {
         const claimed = await ctx.ok('POST', '/print-jobs/claim-client', { limit: 100 }, { headers: ctx.print.headers })
@@ -240,7 +244,17 @@ function makeGoLiveRuntimeFixture() {
         }
       }
       await ctx.ok('PUT', `/warehouse-tasks/${taskId}/pack-done`, {}, { pda: true })
+      await ctx.ok('POST', `/packages/${pkg.id}/verify-ship`, {}, { pda: true })
     }
+    const photoForm = new FormData()
+    photoForm.append('file', new Blob([require('./smokeTestKit').SMOKE_JPEG_BUFFER], { type: 'image/jpeg' }), 'ship.jpg')
+    const photoResp = await fetch(`http://127.0.0.1:${ctx.server.address().port}/api/warehouse-tasks/${taskId}/ship-photos`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ctx.users.creator.token}`, 'X-Client-Id': ctx.clientId, ...ctx.pdaHeaders },
+      body: photoForm,
+      signal: AbortSignal.timeout(45000),
+    })
+    assert.ok(photoResp.ok, `[BUSINESS] 出库前上传留证照片必须成功: HTTP ${photoResp.status}`)
     const key = randomUUID()
     const ack = await ctx.ok('PUT', `/warehouse-tasks/${taskId}/ship`, {}, { pda: true, key })
     assert.deepEqual(await ctx.ok('PUT', `/warehouse-tasks/${taskId}/ship`, {}, { pda: true, key }), ack, '[BUSINESS] 出库原键回执变化')

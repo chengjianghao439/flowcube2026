@@ -251,6 +251,15 @@ async function main() {
           productId: Number(product.id), qty, scanMode: '整件',
         },
       }), '扫盒取货')
+      const awaitingPickJobs = await q(
+        `SELECT DISTINCT j.id FROM print_jobs j
+         INNER JOIN scan_logs sl ON sl.container_id = j.ref_id AND sl.task_id = ? AND COALESCE(sl.scan_purpose,1)=1 AND sl.source_container_id IS NOT NULL
+         WHERE j.ref_type = 'inventory_container' AND j.status = 4 ORDER BY j.id ASC`,
+        [taskId],
+      )
+      if (awaitingPickJobs.length) {
+        must(await http.post('/api/print-jobs/release', { token, headers: pdaHeaders(), json: { jobIds: awaitingPickJobs.map(r => Number(r.id)) } }), '释放取货标签打印')
+      }
       must(await http.put(`/api/warehouse-tasks/${taskId}/ready`, { token, headers: pdaHeaders() }), 'ready')
 
       const [newI] = await q(
@@ -285,6 +294,7 @@ async function main() {
 
     /** 用**本批独立打印机/客户端**走真实 claim → complete 核销箱贴（不碰任何他人 job） */
     async function consumePackageLabelJob(jobId) {
+      must(await http.post('/api/print-jobs/release', { token, headers: pdaHeaders(), json: { jobIds: [Number(jobId)] } }), '释放箱贴打印任务')
       const claimed = must(await http.post('/api/print-jobs/claim-client', { token, headers: printClient.headers, json: { limit: 10 } }), '领取打印任务')
       const mine = claimed.find((j) => Number(j.id) === Number(jobId))
       assert.ok(mine, `本批客户端应领到本批箱贴任务 ${jobId}，实得 ${JSON.stringify(claimed.map((j) => j.id))}`)
@@ -516,6 +526,7 @@ async function main() {
     // 原 key 在故障消除后可直接重试（且重试后只有**一个** job）。
     await check('PF1 回执写入失败应整体回滚：队列无残留、原键可重试', async () => {
       const t = await packedTask(40)
+      await consumePackageLabelJob(t.printJobId)
       const k = key('plabel-fault')
       const before = Number((await q(
         "SELECT COUNT(*) c FROM print_jobs WHERE ref_type='package' AND ref_id=?", [t.pkgId]))[0].c)

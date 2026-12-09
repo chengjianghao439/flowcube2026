@@ -51,17 +51,41 @@ function isValidTransition(from, to) {
 async function findPdaTasks(warehouseId, scopeWarehouseIds = null) {
   assertPdaWarehouse(warehouseId, warehouseId)
   assertInScope(scopeWarehouseIds, warehouseId, '退货任务')
-  const conds = ['deleted_at IS NULL', 'submitted_at IS NOT NULL', 'status IN (1, 2, 3, 4)']
+  const conds = ['rt.deleted_at IS NULL', 'rt.submitted_at IS NOT NULL', 'rt.status IN (1, 2, 3, 4)']
   const params = []
   if (warehouseId) {
-    conds.push('warehouse_id = ?')
+    conds.push('rt.warehouse_id = ?')
     params.push(warehouseId)
   }
   const [rows] = await pool.query(
-    `SELECT * FROM return_tasks WHERE ${conds.join(' AND ')} ORDER BY created_at DESC`,
+    `SELECT rt.*,
+            MAX(sr.remark) AS return_remark,
+            COUNT(rti.id) AS item_count,
+            MIN(rti.product_name) AS first_product_name,
+            COALESCE(SUM(rti.expected_qty), 0) AS total_expected,
+            COALESCE(SUM(rti.received_qty), 0) AS total_received,
+            COALESCE(SUM(rti.checked_qty), 0) AS total_checked,
+            COALESCE(SUM(rti.rejected_qty), 0) AS total_rejected,
+            COALESCE(SUM(rti.putaway_qty), 0) AS total_putaway
+       FROM return_tasks rt
+       LEFT JOIN sale_returns sr ON sr.id = rt.return_id AND rt.return_type = 'sale'
+       LEFT JOIN return_task_items rti ON rti.task_id = rt.id
+      WHERE ${conds.join(' AND ')}
+      GROUP BY rt.id
+      ORDER BY rt.created_at DESC`,
     params,
   )
-  return rows.map(fmt)
+  return rows.map((row) => ({
+    ...fmt(row),
+    remark: row.return_remark || null,
+    itemCount: Number(row.item_count || 0),
+    firstProductName: row.first_product_name || null,
+    totalExpected: roundQty(Number(row.total_expected || 0)),
+    totalReceived: roundQty(Number(row.total_received || 0)),
+    totalChecked: roundQty(Number(row.total_checked || 0)),
+    totalRejected: roundQty(Number(row.total_rejected || 0)),
+    totalPutaway: roundQty(Number(row.total_putaway || 0)),
+  }))
 }
 
 async function findById(id, scopeWarehouseIds = null) {
@@ -72,9 +96,14 @@ async function findById(id, scopeWarehouseIds = null) {
   if (!row) throw new AppError('退货任务不存在', 404)
   assertInScope(scopeWarehouseIds, row.warehouse_id, '退货任务')
   const [items] = await pool.query(
-    `SELECT rti.*, p.article_number, p.spec, p.color
+    `SELECT rti.*, p.barcode AS product_barcode, p.article_number, p.spec, p.color,
+            pu.unit_name AS box_unit, pu.conversion_rate AS box_rate
        FROM return_task_items rti
        JOIN product_items p ON p.id = rti.product_id
+       LEFT JOIN product_units pu ON pu.id = (
+         SELECT pu2.id FROM product_units pu2
+          WHERE pu2.product_id = rti.product_id AND pu2.is_base = 0 AND pu2.is_active = 1
+          ORDER BY pu2.sort_order, pu2.id LIMIT 1)
       WHERE rti.task_id = ? ORDER BY rti.id`,
     [id],
   )
@@ -95,9 +124,23 @@ async function findById(id, scopeWarehouseIds = null) {
      ORDER BY c.id`,
     [id, CONTAINER_STATUS.PENDING_PUTAWAY],
   )
+  const [awaitingPrintRows] = await pool.query(
+    `SELECT j.id
+       FROM print_jobs j
+       INNER JOIN inventory_containers c
+         ON j.ref_type = 'inventory_container'
+        AND j.ref_id = c.id
+      WHERE c.source_ref_type = 'sale_return'
+        AND c.source_ref_id = ?
+        AND c.deleted_at IS NULL
+        AND j.status = 4
+      ORDER BY j.id ASC`,
+    [id],
+  )
   return {
     ...fmt(row),
     items: items.map(fmtItem),
+    awaitingPrintJobIds: awaitingPrintRows.map(r => Number(r.id)),
     pendingPutawayContainers: pendingPutawayContainers.map(r => ({
       id: Number(r.id), barcode: r.barcode, qty: Number(r.remaining_qty),
       productId: Number(r.product_id), productName: r.product_name,
@@ -159,8 +202,38 @@ async function submit(id, operator, scopeWarehouseIds = null) {
   return findById(id)
 }
 
-// ─── PDA 收货 ────────────────────────────────────────────────────────
-async function receive(conn, taskId, { productId, packages, requestKey, userId, pdaWarehouseId = null, scopeWarehouseIds = null }) {
+// 30 秒内同退货单、同商品、同合格/不合格分布与箱数重复提交防护（同采购收货）
+async function detectDuplicateReturnSubmit(conn, { taskId, productId, statuses, passedQty = 0, passedCount = 0, rejectedQty = 0, rejectedCount = 0 }) {
+  const [recent] = await conn.query(
+    `SELECT status, initial_qty, TIMESTAMPDIFF(SECOND, created_at, NOW()) AS seconds_ago, created_at
+       FROM inventory_containers
+      WHERE source_ref_type = 'sale_return' AND source_ref_id = ? AND product_id = ?
+        AND status IN (?) AND deleted_at IS NULL
+        AND created_at >= DATE_SUB(NOW(), INTERVAL 30 SECOND)
+      ORDER BY created_at DESC, id DESC`,
+    [taskId, productId, statuses],
+  )
+  if (!recent.length) return null
+  // 按最近同一时间戳聚合为上一次提交批次
+  const latestTs = new Date(recent[0].created_at).getTime()
+  const batch = recent.filter(r => Math.abs(new Date(r.created_at).getTime() - latestTs) <= 1000)
+  const batchPassed = batch.filter(r => Number(r.status) === CONTAINER_STATUS.PENDING_PUTAWAY)
+  const batchRejected = batch.filter(r => Number(r.status) === REJECTED)
+  const prevPassedQty = roundQty(batchPassed.reduce((s, r) => s + Number(r.initial_qty || 0), 0))
+  const prevRejectedQty = roundQty(batchRejected.reduce((s, r) => s + Number(r.initial_qty || 0), 0))
+  if (
+    batchPassed.length === passedCount
+    && batchRejected.length === rejectedCount
+    && Math.abs(prevPassedQty - roundQty(passedQty)) <= 1e-6
+    && Math.abs(prevRejectedQty - roundQty(rejectedQty)) <= 1e-6
+  ) {
+    return { secondsAgo: Math.max(1, Number(recent[0].seconds_ago || 1)), packages: batch.length }
+  }
+  return null
+}
+
+// ─── PDA 收货（仅点收实收数量，不提前打印标签；待质检合格分箱时再统一打标）────────
+async function receive(conn, taskId, { productId, qty = null, packages = null, confirmDuplicate = false, requestKey, userId, pdaWarehouseId = null, scopeWarehouseIds = null }) {
   await assertTaskMoneyScope(conn,taskId,scopeWarehouseIds,pdaWarehouseId)
   await require('../sale/sale.ordinary-return-money').lockReturn(conn,{taskId})
   const taskRow = await lockStatusRow(conn, {
@@ -182,21 +255,47 @@ async function receive(conn, taskId, { productId, packages, requestKey, userId, 
     throw new AppError('当前状态不允许收货', 400)
   }
 
-
   const [taskItems] = await conn.query(
     'SELECT * FROM return_task_items WHERE task_id = ? AND product_id = ? ORDER BY id FOR UPDATE',
     [taskId, productId],
   )
   if (!taskItems.length) throw new AppError('该商品不在退货任务中', 400)
 
-  await assertQtyPrecision(conn, packages.map((pkg, i) => ({ productId, qty: pkg.qty, label: `第 ${i + 1} 箱退货收货数量` })))
+  const effectivePackages = Array.isArray(packages) && packages.length > 0
+    ? packages
+    : (qty != null ? [{ qty }] : [])
+  if (!effectivePackages.length) throw new AppError('请填写收货数量', 400)
+
+  await assertQtyPrecision(conn, effectivePackages.map((pkg, i) => ({
+    productId,
+    qty: pkg.qty,
+    label: effectivePackages.length > 1 ? `第 ${i + 1} 箱退货收货数量` : '退货收货数量',
+  })))
   if (Number(taskRow.status) === 1) {
     await compareAndSetStatus(conn, {
       table: 'return_tasks', id: taskId,
       fromStatus: 1, toStatus: 2, entityName: '退货任务',
     })
   }
-  const totalQty = packages.reduce((s, p) => roundQty(s + Number(p.qty)), 0)
+  const totalQty = effectivePackages.reduce((s, p) => roundQty(s + Number(p.qty)), 0)
+  if (!(totalQty > 0)) throw new AppError('收货数量必须大于 0', 400)
+  if (!confirmDuplicate) {
+    const dup = await detectDuplicateReturnSubmit(conn, {
+      taskId,
+      productId,
+      statuses: [PENDING_QA],
+      totalQty,
+      packageCount: effectivePackages.length,
+    })
+    if (dup) {
+      throw new AppError(
+        `${dup.secondsAgo} 秒前刚登记过相同的退货收货（共 ${totalQty}），疑似重复提交；若确实是另一批实物，请再次提交确认`,
+        409,
+        'DUPLICATE_SCAN_CONFIRM_REQUIRED',
+        { productId, totalQty, packages: dup.packages, secondsAgo: dup.secondsAgo },
+      )
+    }
+  }
   let remaining = totalQty
   const containers = []
 
@@ -213,21 +312,18 @@ async function receive(conn, taskId, { productId, packages, requestKey, userId, 
   }
   if (remaining > 0) throw new AppError(`收货数量超出应退数量，超出 ${Number(remaining.toFixed(2))}`, 409)
 
-  // 创建容器（状态=PENDING_QA）
+  // 记录待质检池（status=PENDING_QA），供质检守恒扣减与取消作废使用；此阶段不打印标签
   const [[product]] = await conn.query(
     'SELECT code, name, unit FROM product_items WHERE id = ? AND deleted_at IS NULL',
     [productId],
   )
-  for (const pkg of packages) {
+  for (const pkg of effectivePackages) {
     const { containerId: createdContainerId, barcode: newBarcode } = await createContainer(conn, {
       productId,
       productName: product?.name || taskItems[0].product_name,
       warehouseId: Number(taskRow.warehouse_id),
       initialQty: Number(pkg.qty),
       unit: product?.unit || taskItems[0].unit,
-      batchNo: pkg.batchNo || null,
-      mfgDate: pkg.mfgDate || null,
-      expDate: pkg.expDate || null,
       sourceType: SOURCE_TYPE.RETURN,
       sourceRefType: 'sale_return',
       sourceRefId: taskId,
@@ -252,13 +348,18 @@ async function receive(conn, taskId, { productId, packages, requestKey, userId, 
     })
   }
 
-  const printing = await queueReturnLabels(conn, { taskId, warehouseId: Number(taskRow.warehouse_id),
-    productName: product?.name || taskItems[0].product_name, containers, userId, phase: 'receive' })
-  const payload = { taskId, containers, ...printing, status: Number(stillRemaining) <= 0 ? 3 : 2 }
+  const payload = {
+    taskId,
+    receivedQty: totalQty,
+    containers,
+    printJobIds: [],
+    noPrinterCount: 0,
+    status: Number(stillRemaining) <= 0 ? 3 : 2,
+  }
   if (requestState.enabled) {
     await completeOperationRequest(conn, requestState, {
       data: payload,
-      message: `已收货 ${totalQty}，生成 ${containers.length} 个容器`,
+      message: `已收货 ${totalQty}`,
       resourceType: 'return_task',
       resourceId: taskId,
     })
@@ -266,82 +367,110 @@ async function receive(conn, taskId, { productId, packages, requestKey, userId, 
   return payload
 }
 
-// ─── PDA 质检确认 ────────────────────────────────────────────────────
+// ─── PDA 质检确认（按合格品分箱建码并打印最终上架标签）──────────────────────
 /**
- * 按 productId 把该退货任务下的 PENDING_QA 容器分配为「合格→待上架」/「不合格→REJECTED」。
- * 部分质检保留未检分量；跨合格/不合格/未检边界时拆分容器，始终保持数量守恒。
+ * 按 productId 从该退货任务下的 PENDING_QA 待质检池扣减本次质检总量（passed + rejected），
+ * 再严格按 passedPackages 逐箱生成「待上架(PENDING_PUTAWAY)」容器（每箱 1 个新 I 码），
+ * 不合格量单独生成 1 个「不合格(REJECTED)」容器；未检余量继续留在 PENDING_QA，始终守恒。
  */
-async function allocateQaContainers(conn, { taskId, taskNo, productId, passedQty, rejectedQty }) {
-  let passRemaining = Number(passedQty)
-  let rejRemaining = Number(rejectedQty)
-  if (passRemaining <= 0 && rejRemaining <= 0) return []
-  const changed = []
+async function allocateQaContainers(conn, { taskId, taskNo, productId, passedQty, passedPackages = null, rejectedQty }) {
+  const passed = roundQty(Number(passedQty) || 0)
+  const rejected = roundQty(Number(rejectedQty) || 0)
+  const consumeTotal = roundQty(passed + rejected)
+  if (consumeTotal <= 0) return { containers: [], printableContainers: [] }
 
-  const [containers] = await conn.query(
+  const effectivePassedPackages = Array.isArray(passedPackages) && passedPackages.length > 0
+    ? passedPackages.map(p => ({ qty: roundQty(Number(p.qty)) }))
+    : (passed > 0 ? [{ qty: passed }] : [])
+
+  const [qaContainers] = await conn.query(
     `SELECT id, barcode, product_id, warehouse_id, location_id, unit,
-            batch_no, mfg_date, exp_date, remaining_qty
+            remaining_qty
      FROM inventory_containers
      WHERE source_ref_type = 'sale_return' AND source_ref_id = ? AND status = ? AND product_id = ?
+       AND deleted_at IS NULL AND remaining_qty > 0
      ORDER BY id
      FOR UPDATE`,
     [taskId, PENDING_QA, productId],
   )
 
-  for (const c of containers) {
-    if (passRemaining <= 0 && rejRemaining <= 0) break
-    const rem = Number(c.remaining_qty)
-    if (rem <= 0) continue
-    const passTake = Math.min(passRemaining, rem)
-    const rejTake = Math.min(rejRemaining, rem - passTake)
-
-    // 每次只处理本次质检量。未检量保留原条码；合格/拒收各自独立容器，三者总和不变。
-    const unchecked = Number((rem - passTake - rejTake).toFixed(2))
-    const parts = [
-      { qty: unchecked, status: PENDING_QA, label: '待质检' },
-      { qty: passTake, status: CONTAINER_STATUS.PENDING_PUTAWAY, label: '合格' },
-      { qty: rejTake, status: REJECTED, label: '不合格' },
-    ].filter(part => part.qty > 0)
-    const [original, ...splits] = parts
-    await conn.query(
-      'UPDATE inventory_containers SET remaining_qty = ?, status = ? WHERE id = ?',
-      [original.qty, original.status, c.id],
-    )
-    changed.push({ containerId: Number(c.id), barcode: c.barcode, qty: original.qty, status: original.status })
-    for (const part of splits) {
-      const created = await createContainer(conn, {
-        productId: c.product_id,
-        warehouseId: c.warehouse_id,
-        initialQty: part.qty,
-        unit: c.unit,
-        batchNo: c.batch_no,
-        mfgDate: fmtSqlDate(c.mfg_date),
-        expDate: fmtSqlDate(c.exp_date),
-        sourceType: SOURCE_TYPE.RETURN,
-        sourceRefType: 'sale_return',
-        sourceRefId: taskId,
-        sourceRefNo: taskNo,
-        containerStatus: part.status,
-        barcodePrefix: 'I',
-        remark: `退货质检${part.label}，自 ${c.barcode} 拆分`,
-      })
-      changed.push({ containerId: Number(created.containerId), barcode: created.barcode, qty: part.qty, status: part.status })
-    }
-    passRemaining = Number((passRemaining - passTake).toFixed(2))
-    rejRemaining = Number((rejRemaining - rejTake).toFixed(2))
-  }
-  if (passRemaining > 0 || rejRemaining > 0) {
+  const totalQaCents = qaContainers.reduce((s, c) => s + Math.round(Number(c.remaining_qty) * 100), 0)
+  if (totalQaCents < Math.round(consumeTotal * 100)) {
     throw new AppError('质检数量超出待质检库存条码的可用数量', 409)
   }
-  return changed
-}
 
-function fmtSqlDate(d) {
-  if (!d) return null
-  // Date 对象直接透传：连接池 timezone=+08:00 会把本地午夜序列化为当天的日期字符串，
-  // 写进 DATE 列不错位（同 containerEngine.fmtSqlDate 的结论）。
-  // 此前 toISOString().slice(0,10) 先转 UTC，+08 下日期回退一天。
-  if (d instanceof Date) return d
-  return String(d).slice(0, 10)
+  let toConsume = consumeTotal
+  const baseRef = qaContainers[0]
+  for (const c of qaContainers) {
+    if (toConsume <= 0) break
+    const rem = roundQty(Number(c.remaining_qty))
+    if (rem <= 0) continue
+    const take = Math.min(toConsume, rem)
+    const left = roundQty(rem - take)
+    if (left <= 0) {
+      await conn.query(
+        'UPDATE inventory_containers SET remaining_qty = 0, status = ? WHERE id = ?',
+        [CONTAINER_STATUS.VOID, c.id],
+      )
+    } else {
+      await conn.query(
+        'UPDATE inventory_containers SET remaining_qty = ?, status = ? WHERE id = ?',
+        [left, PENDING_QA, c.id],
+      )
+    }
+    toConsume = roundQty(toConsume - take)
+  }
+
+  const putawayContainers = []
+  for (const pkg of effectivePassedPackages) {
+    const created = await createContainer(conn, {
+      productId: baseRef.product_id,
+      warehouseId: baseRef.warehouse_id,
+      initialQty: pkg.qty,
+      unit: baseRef.unit,
+      sourceType: SOURCE_TYPE.RETURN,
+      sourceRefType: 'sale_return',
+      sourceRefId: taskId,
+      sourceRefNo: taskNo,
+      containerStatus: CONTAINER_STATUS.PENDING_PUTAWAY,
+      barcodePrefix: 'I',
+      remark: `退货质检合格分箱 ${taskNo}`,
+    })
+    putawayContainers.push({
+      containerId: Number(created.containerId),
+      barcode: created.barcode,
+      qty: pkg.qty,
+      status: CONTAINER_STATUS.PENDING_PUTAWAY,
+    })
+  }
+
+  const rejectedContainers = []
+  if (rejected > 0) {
+    const created = await createContainer(conn, {
+      productId: baseRef.product_id,
+      warehouseId: baseRef.warehouse_id,
+      initialQty: rejected,
+      unit: baseRef.unit,
+      sourceType: SOURCE_TYPE.RETURN,
+      sourceRefType: 'sale_return',
+      sourceRefId: taskId,
+      sourceRefNo: taskNo,
+      containerStatus: REJECTED,
+      barcodePrefix: 'I',
+      remark: `退货质检不合格 ${taskNo}`,
+    })
+    rejectedContainers.push({
+      containerId: Number(created.containerId),
+      barcode: created.barcode,
+      qty: rejected,
+      status: REJECTED,
+    })
+  }
+
+  return {
+    containers: [...putawayContainers, ...rejectedContainers],
+    printableContainers: putawayContainers,
+  }
 }
 
 /**
@@ -377,7 +506,7 @@ async function assertTaskMoneyScope(conn,taskId,scope,pda){
   assertPdaWarehouse(pda,task.warehouse_id)
 }
 
-async function check(conn, taskId, { productId, passedQty, rejectedQty = 0, requestKey, userId, pdaWarehouseId = null, scopeWarehouseIds = null }) {
+async function check(conn, taskId, { productId, passedQty = null, passedPackages = null, rejectedQty = 0, confirmDuplicate = false, requestKey, userId, pdaWarehouseId = null, scopeWarehouseIds = null }) {
   await assertTaskMoneyScope(conn,taskId,scopeWarehouseIds,pdaWarehouseId)
   const ordinaryReturnContext=await require('../sale/sale.ordinary-return-money').lockReturn(conn,{taskId})
   const commercialReturnContext=await require('../sale/sale.commercial-returns').lockExecution(conn,taskId)
@@ -403,25 +532,59 @@ async function check(conn, taskId, { productId, passedQty, rejectedQty = 0, requ
     throw new AppError('只有待质检状态可以质检确认', 400)
   }
 
-  await assertQtyPrecision(conn, [
-    { productId, qty: passedQty, label: '合格数量' },
-    { productId, qty: rejectedQty, label: '不合格数量' },
-  ])
-  const passed = Number(passedQty) || 0
-  const rejected = Number(rejectedQty) || 0
+  const hasPassedPackages = Array.isArray(passedPackages) && passedPackages.length > 0
+  let passed = 0
+  if (hasPassedPackages) {
+    await assertQtyPrecision(conn, [
+      ...passedPackages.map((pkg, i) => ({ productId, qty: pkg.qty, label: `第 ${i + 1} 箱合格数量` })),
+      { productId, qty: rejectedQty, label: '不合格数量' },
+    ])
+    passed = passedPackages.reduce((sum, pkg) => roundQty(sum + Number(pkg.qty)), 0)
+    if (passedQty != null && Math.abs(roundQty(Number(passedQty)) - passed) > 1e-6) {
+      throw new AppError('合格数量与分箱合计不一致', 400)
+    }
+  } else {
+    await assertQtyPrecision(conn, [
+      { productId, qty: passedQty ?? 0, label: '合格数量' },
+      { productId, qty: rejectedQty, label: '不合格数量' },
+    ])
+    passed = roundQty(Number(passedQty) || 0)
+  }
+  const rejected = roundQty(Number(rejectedQty) || 0)
   if (passed < 0 || rejected < 0) throw new AppError('质检数量不能为负数', 400)
   if (passed <= 0 && rejected <= 0) throw new AppError('质检数量必须大于 0', 400)
+  if (!confirmDuplicate) {
+    const passedCount = hasPassedPackages ? passedPackages.length : (passed > 0 ? 1 : 0)
+    const rejectedCount = rejected > 0 ? 1 : 0
+    const dup = await detectDuplicateReturnSubmit(conn, {
+      taskId,
+      productId,
+      statuses: [CONTAINER_STATUS.PENDING_PUTAWAY, REJECTED],
+      passedQty: passed,
+      passedCount,
+      rejectedQty: rejected,
+      rejectedCount,
+    })
+    if (dup) {
+      throw new AppError(
+        `${dup.secondsAgo} 秒前刚提交过相同的退货质检（共 ${roundQty(passed + rejected)}），疑似重复提交；若确实是另一批实物，请再次提交确认`,
+        409,
+        'DUPLICATE_SCAN_CONFIRM_REQUIRED',
+        { productId, totalQty: roundQty(passed + rejected), packages: dup.packages, secondsAgo: dup.secondsAgo },
+      )
+    }
+  }
 
   // 按 FIFO 分配质检数量到明细行：checked_qty = 已质检处理量（合格+不合格），rejected_qty 单独记录不合格量
   const [items] = await conn.query(
     'SELECT * FROM return_task_items WHERE task_id = ? AND product_id = ? ORDER BY id FOR UPDATE',
     [taskId, productId],
   )
-  let remaining = passed + rejected
+  let remaining = roundQty(passed + rejected)
   let rejRemaining = rejected
   for (const item of items) {
     if (remaining <= 0) break
-    const cap = Number(item.received_qty) - Number(item.checked_qty)
+    const cap = roundQty(Number(item.received_qty) - Number(item.checked_qty))
     if (cap <= 0) continue
     const take = Math.min(remaining, cap)
     const rejTake = Math.min(rejRemaining, take)
@@ -429,13 +592,20 @@ async function check(conn, taskId, { productId, passedQty, rejectedQty = 0, requ
       'UPDATE return_task_items SET checked_qty = checked_qty + ?, rejected_qty = rejected_qty + ? WHERE id = ?',
       [take, rejTake, item.id],
     )
-    remaining = Number((remaining - take).toFixed(2))
-    rejRemaining = Number((rejRemaining - rejTake).toFixed(2))
+    remaining = roundQty(remaining - take)
+    rejRemaining = roundQty(rejRemaining - rejTake)
   }
   if (remaining > 0) throw new AppError('质检数量超出已收货数量', 409)
 
-  // 质检确认 → 容器按合格/不合格分别转 PENDING_PUTAWAY / REJECTED
-  const containers = await allocateQaContainers(conn, { taskId, taskNo: taskRow.task_no, productId, passedQty: passed, rejectedQty: rejected })
+  // 质检确认 → 按合格分箱生成待上架容器，不合格单独归档；仅对合格上架箱入队打印标签
+  const { containers, printableContainers } = await allocateQaContainers(conn, {
+    taskId,
+    taskNo: taskRow.task_no,
+    productId,
+    passedQty: passed,
+    passedPackages: hasPassedPackages ? passedPackages : null,
+    rejectedQty: rejected,
+  })
 
   // 全部质检完成 → 待上架
   const [currentChecked] = await conn.query(
@@ -455,8 +625,16 @@ async function check(conn, taskId, { productId, passedQty, rejectedQty = 0, requ
     if (finished) finalStatus = 5
   }
 
-  const printing = await queueReturnLabels(conn, { taskId, warehouseId: Number(taskRow.warehouse_id),
-    productName: items[0]?.product_name || '退货商品', containers, userId, phase: 'check' })
+  const printing = printableContainers.length > 0
+    ? await queueReturnLabels(conn, {
+      taskId,
+      warehouseId: Number(taskRow.warehouse_id),
+      productName: items[0]?.product_name || '退货商品',
+      containers: printableContainers,
+      userId,
+      phase: 'check',
+    })
+    : { printJobIds: [], noPrinterCount: 0 }
   const payload = { taskId, status: finalStatus, containers, ...printing }
   if (requestState.enabled) {
     await completeOperationRequest(conn, requestState, {
@@ -470,7 +648,7 @@ async function check(conn, taskId, { productId, passedQty, rejectedQty = 0, requ
 }
 
 // ─── PDA 上架 ────────────────────────────────────────────────────────
-async function putaway(conn, taskId, { containerId, locationId, requestKey, userId, pdaWarehouseId = null, scopeWarehouseIds = null }) {
+async function putaway(conn, taskId, { containerId, locationId, deviatedFromSuggestion = false, suggestedLocationCode = null, requestKey, userId, pdaWarehouseId = null, scopeWarehouseIds = null }) {
   await assertTaskMoneyScope(conn,taskId,scopeWarehouseIds,pdaWarehouseId)
   const ordinaryReturnContext=await require('../sale/sale.ordinary-return-money').lockReturn(conn,{taskId})
   const commercialReturnContext=await require('../sale/sale.commercial-returns').lockExecution(conn,taskId)
@@ -600,7 +778,7 @@ async function putaway(conn, taskId, { containerId, locationId, requestKey, user
     containerId,
     sourceType: SOURCE_TYPE.RETURN,
     sourceRefId: taskId,
-    remark: `退货上架 ${taskRow.task_no} 容器#${container.barcode}`,
+    remark: `退货上架 ${taskRow.task_no} 条码#${container.barcode}${deviatedFromSuggestion && suggestedLocationCode ? `（偏离推荐库位 ${suggestedLocationCode} → ${location.code}）` : ''}`,
     operatorId: userId || null,
     operatorName: null,
   })
@@ -724,11 +902,14 @@ function fmtItem(row) {
     id: Number(row.id),
     productId: Number(row.product_id),
     productCode: row.product_code,
+    productBarcode: row.product_barcode || null,
     productName: row.product_name,
     unit: row.unit,
     articleNumber: row.article_number || null,
     spec: row.spec || null,
     color: row.color || null,
+    boxUnit: row.box_unit || null,
+    boxRate: row.box_rate != null ? Number(row.box_rate) : null,
     expectedQty: Number(row.expected_qty),
     receivedQty: Number(row.received_qty),
     checkedQty: Number(row.checked_qty),
@@ -752,12 +933,17 @@ async function findPutawayTask(taskId, { pdaWarehouseId = null, scopeWarehouseId
 }
 
 async function findPutawayContainer(taskId, barcode, access = {}) {
+  const { isInvalidatedOldContainer, UNRECOGNIZED_BARCODE_MESSAGE } = require('../../engine/containerEngine')
+  const isInvalidOld = typeof isInvalidatedOldContainer === 'function' ? isInvalidatedOldContainer : () => false
+  const unrecognizedMsg = UNRECOGNIZED_BARCODE_MESSAGE || '该条码无法识别（已拆箱、已出库或已作废），请核对并扫描最新有效条码'
   const task = await findPutawayTask(taskId, access)
   const [[container]] = await pool.query(
-    'SELECT id, barcode, warehouse_id, status, source_ref_type, source_ref_id FROM inventory_containers WHERE UPPER(barcode) = UPPER(?) AND deleted_at IS NULL LIMIT 1',
+    'SELECT id, barcode, container_type, warehouse_id, status, source_ref_type, source_ref_id FROM inventory_containers WHERE UPPER(barcode) = UPPER(?) AND deleted_at IS NULL LIMIT 1',
     [String(barcode).trim()],
   )
-  if (!container) throw new AppError('库存条码不存在', 404)
+  if (!container || isInvalidOld(container)) {
+    throw new AppError(unrecognizedMsg, 404, 'BARCODE_UNRECOGNIZED')
+  }
   if (container.source_ref_type !== 'sale_return' || Number(container.source_ref_id) !== Number(task.id)) {
     throw new AppError('库存条码不属于当前退货任务', 400)
   }
@@ -774,8 +960,78 @@ async function findPutawayLocation(taskId, barcode, access = {}) {
   return { id: Number(location.id), code: location.code, warehouseId: Number(location.warehouseId), status: Number(location.status) }
 }
 
+/** 退货上架推荐库位（同品聚集优先，无在库同品时推荐本仓空库位） */
+async function getPutawaySuggestion(taskId, containerId, access = {}) {
+  const cid = Number(containerId)
+  if (!Number.isSafeInteger(cid) || cid <= 0) throw new AppError('库存条码无效', 400)
+  const [[task]] = await pool.query(
+    'SELECT id, status, warehouse_id FROM return_tasks WHERE id = ? AND deleted_at IS NULL',
+    [taskId],
+  )
+  if (!task) throw new AppError('退货任务不存在', 404)
+  assertInScope(access.scopeWarehouseIds, task.warehouse_id, '退货任务')
+  if (access.pdaWarehouseId != null) assertPdaWarehouse(access.pdaWarehouseId, task.warehouse_id)
+
+  const [[container]] = await pool.query(
+    `SELECT id, product_id, warehouse_id, status, source_ref_type, source_ref_id
+       FROM inventory_containers
+      WHERE id = ? AND deleted_at IS NULL`,
+    [cid],
+  )
+  if (!container) throw new AppError('库存条码不存在', 404)
+  if (container.source_ref_type !== 'sale_return' || Number(container.source_ref_id) !== Number(task.id)) {
+    throw new AppError('库存条码不属于当前退货任务', 400)
+  }
+  if (Number(container.warehouse_id) !== Number(task.warehouse_id)) {
+    throw new AppError('库存条码和退货任务不在同一仓库', 400)
+  }
+
+  const SUGGEST_LIMIT = 5
+  const [sameProductLocs] = await pool.query(
+    `SELECT l.id AS locationId, l.code AS locationCode, COUNT(c.id) AS containerCount
+       FROM inventory_containers c
+       JOIN warehouse_locations l ON l.id = c.location_id AND l.deleted_at IS NULL AND l.status = 1
+      WHERE c.product_id = ? AND c.warehouse_id = ? AND c.status = ? AND c.deleted_at IS NULL
+        AND c.location_id IS NOT NULL AND c.remaining_qty > 0
+      GROUP BY l.id, l.code
+      ORDER BY containerCount DESC, l.code ASC
+      LIMIT ?`,
+    [container.product_id, container.warehouse_id, CONTAINER_STATUS.ACTIVE, SUGGEST_LIMIT],
+  )
+  if (sameProductLocs.length) {
+    return {
+      strategy: 'same_product',
+      suggestions: sameProductLocs.map(r => ({
+        locationId: Number(r.locationId),
+        locationCode: r.locationCode,
+        containerCount: Number(r.containerCount),
+      })),
+    }
+  }
+  const [emptyLocs] = await pool.query(
+    `SELECT l.id AS locationId, l.code AS locationCode
+       FROM warehouse_locations l
+      WHERE l.warehouse_id = ? AND l.deleted_at IS NULL AND l.status = 1
+        AND NOT EXISTS (
+          SELECT 1 FROM inventory_containers c
+           WHERE c.location_id = l.id AND c.status = ? AND c.deleted_at IS NULL AND c.remaining_qty > 0
+        )
+      ORDER BY l.code ASC
+      LIMIT ?`,
+    [container.warehouse_id, CONTAINER_STATUS.ACTIVE, SUGGEST_LIMIT],
+  )
+  return {
+    strategy: 'empty_location',
+    suggestions: emptyLocs.map(r => ({
+      locationId: Number(r.locationId),
+      locationCode: r.locationCode,
+      containerCount: 0,
+    })),
+  }
+}
+
 module.exports = {
   RT_STATUS, RT_STATUS_NAME, isValidTransition,
-  findPutawayContainer, findPutawayLocation,
+  findPutawayContainer, findPutawayLocation, getPutawaySuggestion,
   findPdaTasks, findById, create, submit, submitWithinTransaction, receive, check, putaway, cancel,
 }

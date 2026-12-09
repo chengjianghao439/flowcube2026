@@ -146,7 +146,7 @@ async function generateDailyCode(conn, prefix, table, codeField) {
  * 避免和历史数据的 barcode 唯一键冲突；之后只走原子 UPDATE，不再扫描大表。
  *
  * @param {object} conn  - mysql2 连接或连接池
- * @param {'I'|'B'} [prefix='I'] - I=库存条码，B=塑料盒条码
+ * @param {'I'|'B'} [prefix='I'] - I=库存条码，B=散件盒条码
  * @returns {Promise<string>}  - 如 'I000001' / 'B000001'
  */
 async function generateContainerCode(conn, prefix = 'I') {

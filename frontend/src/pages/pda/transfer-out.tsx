@@ -6,7 +6,7 @@ import { roundQuantity } from '@/lib/qtyStep'
  * 扫调出仓容器条码 → POST /transfer/:id/scan-out（整容器移到调入仓，标记在途）。
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ArrowUpFromLine, CircleCheck, Hourglass } from 'lucide-react'
+import { ArrowRight, ArrowUpFromLine, CircleCheck, Hourglass } from 'lucide-react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { getTransferDetailApi, scanOutTransferApi, type TransferScanResult } from '@/api/transfer'
@@ -16,7 +16,6 @@ import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaCard from '@/components/pda/PdaCard'
 import PdaFlash from '@/components/pda/PdaFlash'
 import PdaEmptyState, { PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
-import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
 import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
@@ -35,7 +34,7 @@ export default function PdaTransferOutPage() {
   const currentOrder = useCallback((originalId: number) => mounted.current && currentTransferId.current === originalId
     && currentOrderId.current === originalId && inboundEditOwnerCurrent(scanOwner), [scanOwner])
 
-  const { data: order, isLoading, isError, refetch } = useQuery({
+  const { data: order, isLoading, isFetching, isError, refetch } = useQuery({
     queryKey: ['pda-transfer', transferId],
     queryFn: () => getTransferDetailApi(transferId),
     enabled: transferId > 0,
@@ -72,7 +71,7 @@ export default function PdaTransferOutPage() {
     onSuccess: (result, { originalId }) => {
       if (!currentOrder(originalId)) return
       if (result.kind === 'pending') { warn('网络中断，出库结果待确认。请先确认结果，避免重复扫码。'); return }
-      ok(`✓ 已出库 ${result.data.productName ?? ''} ×${result.data.qty}`)
+      ok(`已出库 ${result.data.productName ?? ''} ×${result.data.qty}`)
     },
     onError: (e: unknown, { originalId }) => { if (currentOrder(originalId)) err((e as { message?: string })?.message ?? '出库失败') },
   })
@@ -116,17 +115,17 @@ export default function PdaTransferOutPage() {
   if (!transferId) {
     return (
       <div className="min-h-screen bg-background">
-        <PdaHeader title="调出仓扫码出库" onBack={() => navigate('/pda/transfer')} />
+        <PdaHeader title="调拨出库" onBack={() => navigate('/pda/transfer')} />
         <PdaEmptyState icon={<ArrowUpFromLine className="h-12 w-12 text-muted-foreground" />} title="请选择调拨单" description="请从调拨执行列表进入待出库调拨。" actionText="返回调拨执行" onAction={() => navigate('/pda/transfer')} />
       </div>
     )
   }
-  if (isError && !order) return <div className="min-h-screen bg-background"><PdaHeader title="调出仓扫码出库" onBack={() => navigate('/pda/transfer')} /><div className="mx-auto max-w-md p-4"><PdaQueryError onRetry={() => { void refetch() }} />{recoveryNotice}</div></div>
+  if (isError && !order) return <div className="min-h-screen bg-background"><PdaHeader title="调拨出库" onBack={() => navigate('/pda/transfer')} /><div className="mx-auto max-w-md p-4"><PdaQueryError onRetry={() => { void refetch() }} />{recoveryNotice}</div></div>
 
   if (isLoading) {
     return (
       <div className="min-h-screen bg-background">
-        <PdaHeader title="调出仓扫码出库" onBack={() => navigate('/pda/transfer')} />
+        <PdaHeader title="调拨出库" onBack={() => navigate('/pda/transfer')} />
         <div className="mx-auto max-w-md px-4 pt-4">{recoveryNotice}</div>
         <PdaLoading className="h-40 mt-8" />
       </div>
@@ -135,7 +134,7 @@ export default function PdaTransferOutPage() {
   if (!order) {
     return (
       <div className="min-h-screen bg-background">
-        <PdaHeader title="调出仓扫码出库" onBack={() => navigate('/pda/transfer')} />
+        <PdaHeader title="调拨出库" onBack={() => navigate('/pda/transfer')} />
         <div className="mx-auto max-w-md px-4 pt-4">{recoveryNotice}</div>
         <PdaEmptyState title="未读取到调拨单" description="请重试读取，或返回调拨执行重新选择。" actionText="重试" onAction={() => { void refetch() }} />
       </div>
@@ -144,7 +143,7 @@ export default function PdaTransferOutPage() {
   if (!isError && order.status !== 2 && order.status !== 3) {
     return (
       <div className="min-h-screen bg-background">
-        <PdaHeader title="调出仓扫码出库" onBack={() => navigate('/pda/transfer')} />
+        <PdaHeader title="调拨出库" onBack={() => navigate('/pda/transfer')} />
         <div className="mx-auto max-w-md px-4 pt-4">{recoveryNotice}</div>
         <PdaEmptyState icon={order.status >= 4 ? <CircleCheck className="h-12 w-12 text-success-ink" /> : <Hourglass className="h-12 w-12 text-muted-foreground" />} title={order.statusName}
           description={order.status === 1 ? '调拨单尚未派发，请先在 ERP 确认派发。' : '该调拨单不在待出库状态。'}
@@ -153,47 +152,76 @@ export default function PdaTransferOutPage() {
     )
   }
 
+  const items = order.items ?? []
+  const totalPlanned = roundQuantity(items.reduce((sum, item) => sum + Number(item.quantity || 0), 0))
+  const totalDeducted = roundQuantity(items.reduce((sum, item) => sum + Number(item.deductedQty ?? 0), 0))
+
   return (
     <div className="flex min-h-screen flex-col bg-background">
       <PdaHeader
-        title="调出仓扫码出库"
-        subtitle={`${order.orderNo} · ${order.fromWarehouseName} → ${order.toWarehouseName}`}
+        title="调拨出库"
+        subtitle={order.orderNo}
         onBack={() => navigate('/pda/transfer')}
-        right={
-          <div className="flex items-center gap-1.5">
-            <SoftStatusLabel label={`调出仓：${order.fromWarehouseName}`} tone="info" />
-            <PdaRefreshButton onRefresh={() => { void refetch() }} />
-          </div>
-        }
+        right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />}
       />
       <PdaFlash flash={flash} />
 
+      <div className="w-full border-b border-border bg-muted/40">
+        <div className="mx-auto flex max-w-md flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <span className="rounded-md bg-primary/10 px-2 py-0.5 font-semibold text-primary">
+              调出 {order.fromWarehouseName}
+            </span>
+            <ArrowRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+            <span className="font-medium text-muted-foreground">{order.toWarehouseName}</span>
+          </div>
+          <span className="shrink-0 font-medium tabular-nums text-muted-foreground">
+            已出 {formatQty(totalDeducted)} / {formatQty(totalPlanned)}
+          </span>
+        </div>
+      </div>
+
       <div className="flex-1 overflow-y-auto">
-        <div className="max-w-md mx-auto px-4 py-4 space-y-3">
+        <div className="max-w-md mx-auto px-4 py-3.5 space-y-3">
           {isError && <PdaQueryError onRetry={() => { void refetch() }} />}
           {recoveryNotice}
 
           {/*
             整容器调拨要求「容器数量 ≤ 该商品剩余可调量」，扫到更大的容器会被系统拒绝。
-            页面直接把剩余可调量摆出来，避免现场拿 5 件/100 件的整箱去凑 1 件的计划
+            页面直接把待出库余量作为主数字摆出来，避免现场拿大箱去凑小计划
             （2026-09-17 验收 ISSUE-016）。
           */}
-          <p className="text-xs text-muted-foreground">扫描调出仓库存条码，按整条码调拨出库（数量需不超过剩余可调量）</p>
-          {(order.items ?? []).map(item => {
-            const remaining = Math.max(0, roundQuantity(Number(item.quantity || 0) - Number(item.deductedQty ?? 0)))
+          <div className="flex items-center justify-between gap-2 px-0.5">
+            <p className="text-xs font-semibold text-muted-foreground">待出库商品</p>
+            <span className="text-xs tabular-nums text-muted-foreground">{items.length} 种 · 按整条码出库</span>
+          </div>
+
+          {items.map(item => {
+            const planned = Number(item.quantity || 0)
+            const deducted = Number(item.deductedQty ?? 0)
+            const remaining = Math.max(0, roundQuantity(planned - deducted))
+            const itemDone = planned > 0 && remaining <= 0
             return (
-            <PdaCard key={item.id}>
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <PdaProductIdentity code={item.productCode} name={item.productName} view="detail" />
+              <PdaCard key={item.id} done={itemDone}>
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <PdaProductIdentity code={item.productCode} name={item.productName} view="detail" />
+                    <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs tabular-nums text-muted-foreground">
+                      <span>计划 {formatQty(planned)}</span>
+                      <span className={deducted > 0 ? 'font-medium text-success-ink' : ''}>
+                        已出库 {formatQty(deducted)}
+                      </span>
+                    </div>
+                  </div>
+                  <div className={`shrink-0 rounded-xl px-2.5 py-1.5 text-right tabular-nums ${itemDone ? 'bg-success/10 text-success-ink' : 'bg-primary/10 text-primary'}`}>
+                    <p className="text-xs font-medium opacity-80">{itemDone ? '已出完' : '待出库'}</p>
+                    <p className="text-lg font-bold leading-tight">
+                      {formatQty(remaining)}
+                      {item.unit ? <span className="ml-0.5 text-xs font-semibold">{item.unit}</span> : null}
+                    </p>
+                  </div>
                 </div>
-                <div className="text-right shrink-0 tabular-nums">
-                  <p className="text-xs text-muted-foreground">计划 {formatQty(item.quantity)}</p>
-                  <p className="text-sm font-semibold text-warning-ink">已出库 {formatQty(item.deductedQty ?? 0)}</p>
-                  <p className="text-xs text-muted-foreground">剩余可调 {formatQty(remaining)}</p>
-                </div>
-              </div>
-            </PdaCard>
+              </PdaCard>
             )
           })}
         </div>

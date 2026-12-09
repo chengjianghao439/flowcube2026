@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { getByLabelText, getByRole, queryByLabelText } from '@testing-library/dom'
 import userEvent from '@testing-library/user-event'
 import { expect, test, vi } from 'vitest'
@@ -60,6 +60,65 @@ test('换绑取票未完成时显示已保存的新设备信息，不继续显�
   } finally {
     await act(async () => root.unmount())
     await clearDeviceBinding()
+    host.remove()
+  }
+})
+
+test('从系统设置进入设备绑定时返回按钮和实体返回键均回到系统设置，直接进入则回工作台', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  const host = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(host)
+  const user = userEvent.setup()
+  try {
+    // 从系统设置进入
+    await act(async () => {
+      root.render(
+        <MemoryRouter key="from-settings-btn" initialEntries={['/pda/bind?from=settings']}>
+          <Routes>
+            <Route path="/pda/bind" element={<PdaBindPage />} />
+            <Route path="/pda/settings" element={<div>SETTINGS_PAGE</div>} />
+            <Route path="/pda" element={<div>WORKBENCH_PAGE</div>} />
+          </Routes>
+        </MemoryRouter>,
+      )
+    })
+    const backToSettings = getByRole(host, 'button', { name: '← 系统设置' })
+    await act(async () => { await user.click(backToSettings) })
+    expect(host.textContent).toContain('SETTINGS_PAGE')
+
+    // 实体返回键在从系统设置进入时也回到系统设置
+    await act(async () => {
+      root.render(
+        <MemoryRouter key="from-settings-hw" initialEntries={['/pda/bind?from=settings']}>
+          <Routes>
+            <Route path="/pda/bind" element={<PdaBindPage />} />
+            <Route path="/pda/settings" element={<div>SETTINGS_PAGE</div>} />
+          </Routes>
+        </MemoryRouter>,
+      )
+    })
+    const hardwareBack = new CustomEvent('pda:hardware-back', { cancelable: true })
+    await act(async () => { window.dispatchEvent(hardwareBack) })
+    expect(hardwareBack.defaultPrevented).toBe(true)
+    expect(host.textContent).toContain('SETTINGS_PAGE')
+
+    // 直接从工作台或拦截页进入时返回工作台
+    await act(async () => {
+      root.render(
+        <MemoryRouter key="from-workbench" initialEntries={['/pda/bind']}>
+          <Routes>
+            <Route path="/pda/bind" element={<PdaBindPage />} />
+            <Route path="/pda/settings" element={<div>SETTINGS_PAGE</div>} />
+            <Route path="/pda" element={<div>WORKBENCH_PAGE</div>} />
+          </Routes>
+        </MemoryRouter>,
+      )
+    })
+    const backToWorkbench = getByRole(host, 'button', { name: '← 工作台' })
+    await act(async () => { await user.click(backToWorkbench) })
+    expect(host.textContent).toContain('WORKBENCH_PAGE')
+  } finally {
+    await act(async () => root.unmount())
     host.remove()
   }
 })

@@ -1,6 +1,5 @@
 import { ReportQueryFeedback } from './ReportQueryFeedback'
 import { money, qty } from '@/lib/format'
-import { ContentTabs } from '@/components/shared/ContentTabs'
 import KeepAliveSection from '@/components/shared/KeepAliveSection'
 import { useActiveWorkspaceTab } from '@/hooks/useActiveWorkspaceTab'
 import { SummaryStrip } from '@/components/shared/SummaryStrip'
@@ -13,7 +12,7 @@ import { QueryChips } from '@/components/shared/QueryChips'
 import { Button } from '@/components/ui/button'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { formatDisplayDateTime } from '@/lib/dateTime'
-import { getInventoryAgingApi, getExpiryAlertsApi, type AgingItem, type ExpiryAlert } from '@/api/inventory'
+import { getInventoryAgingApi, type AgingItem } from '@/api/inventory'
 import InventoryAgingQueryDialog, { type InventoryAgingQueryValues } from './InventoryAgingQueryDialog'
 import type { TableColumn } from '@/types'
 
@@ -26,7 +25,6 @@ export default function InventoryAgingPage() {
   const [warehouseName, setWarehouseName] = useState('')
   const [keyword, setKeyword] = useState('')
   const [staleDays, setStaleDays] = useState(90)
-  const [tab, setTab] = useState<'aging' | 'expiry'>('aging')
   const [queryOpen, setQueryOpen] = useState(false)
 
   const agingQ = useQuery({
@@ -34,15 +32,9 @@ export default function InventoryAgingPage() {
     queryKey: ['inventory-aging', keyword, warehouseId, staleDays],
     queryFn: () => getInventoryAgingApi({ page: 1, pageSize: 500, keyword: keyword || undefined, warehouseId: warehouseId ?? undefined, staleDays }),
   })
-  const expiryQ = useQuery({
-    queryKey: ['expiry-alerts', warehouseId],
-    queryFn: () => getExpiryAlertsApi({ warehouseId: warehouseId ?? undefined, warnDays: 30 }),
-    enabled: active && tab === 'expiry',
-  })
 
   const buckets = agingQ.data?.buckets ?? []
   const list = agingQ.data?.list ?? []
-  const expiryList = expiryQ.data?.list ?? []
 
   const initialQuery = useMemo<InventoryAgingQueryValues>(() => ({
     keyword, warehouseId, warehouseName, staleDays,
@@ -85,16 +77,6 @@ export default function InventoryAgingPage() {
     ) },
   ]
 
-  const expiryCols: TableColumn<ExpiryAlert>[] = [
-    { ...productIdentityColumns({ compact: true })[0], width: 248 },
-    { key: 'warehouseName', title: '仓库', width: 136 },
-    { key: 'batchNo', title: '批次', width: 130, render: v => (v as string) || '—' },
-    { key: 'expDate', title: '到期日', width: 110, render: v => v ? <span className="tabular-nums">{String(v).slice(0, 10)}</span> : '—' },
-    { key: 'daysToExpiry', title: '距到期', width: 90, align: 'right', render: v => <span className="tabular-nums">{Number(v)} 天</span> },
-    { key: 'remainingQty', title: '库存', width: 90, align: 'right', render: v => <span className="tabular-nums">{fmtQty(v)}</span> },
-    { key: 'expiryState', title: '状态', width: 90, render: (_, r) => r.expiryState === 'expired' ? <SoftStatusLabel label="已过期" tone="danger" /> : <SoftStatusLabel label="临期" tone="warning" /> },
-  ]
-
   return (
     <div className="space-y-4">
       <PageHeader
@@ -103,7 +85,7 @@ export default function InventoryAgingPage() {
         actions={
           <div className="flex items-center gap-2">
             <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
-            <Button disabled={tab === 'aging' ? agingQ.isFetching : expiryQ.isFetching} onClick={() => void (tab === 'aging' ? agingQ.refetch() : expiryQ.refetch())}>{(tab === 'aging' ? agingQ.isFetching : expiryQ.isFetching) ? '正在刷新…' : '刷新'}</Button>
+            <Button disabled={agingQ.isFetching} onClick={() => void agingQ.refetch()}>{agingQ.isFetching ? '正在刷新…' : '刷新'}</Button>
           </div>
         }
       />
@@ -119,17 +101,10 @@ export default function InventoryAgingPage() {
         </>,
       }))} />}
 
-      <ContentTabs variant="underline" value={tab} onValueChange={setTab} label="库存存放与效期"
-        rightSlot={chips.length > 0 ? <QueryChips chips={chips} onClearAll={clearAll} /> : undefined}
-        tabs={[
-        { value: 'aging', label: '存放明细', content: <KeepAliveSection active={!agingQ.isError || !!agingQ.data}>
-          <DataTable columns={agingCols} data={list} loading={agingQ.isLoading} isFetching={agingQ.isFetching} rowKey="id" scrollLabel="存放明细表格" emptyText="暂无库存数据" />
-        </KeepAliveSection> },
-        { value: 'expiry', label: '效期预警', content: <>
-          <ReportQueryFeedback title="效期预警" hasData={!!expiryQ.data} isError={expiryQ.isError} isFetching={expiryQ.isFetching} error={expiryQ.error} onRetry={() => void expiryQ.refetch()} />
-          {(!expiryQ.isError || !!expiryQ.data) && <DataTable columns={expiryCols} data={expiryList} loading={expiryQ.isLoading} isFetching={expiryQ.isFetching} rowKey="id" scrollLabel="效期预警表格" emptyText="暂无临期 / 过期批次（仅批次管理商品参与效期预警）" />}
-        </> },
-      ]} />
+      {chips.length > 0 && <QueryChips chips={chips} onClearAll={clearAll} />}
+      <KeepAliveSection active={!agingQ.isError || !!agingQ.data}>
+        <DataTable columns={agingCols} data={list} loading={agingQ.isLoading} isFetching={agingQ.isFetching} rowKey="id" scrollLabel="存放明细表格" emptyText="暂无库存数据" />
+      </KeepAliveSection>
 
       <InventoryAgingQueryDialog
         open={queryOpen}

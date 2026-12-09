@@ -1,5 +1,6 @@
 import { SectionCard } from '@/components/shared/SectionCard'
 import { OrderFact, OrderFacts } from '@/components/shared/OrderFacts'
+import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { formatDisplayDateTime } from '@/lib/dateTime'
 import type { SaleOrder } from '@/types/sale'
 
@@ -8,6 +9,7 @@ export function SaleOrderInfoCard({ order }: { order: SaleOrder }) {
     <OrderFacts>
       <OrderFact label="客户">{order.customerName}</OrderFact>
       <OrderFact label="仓库">{order.warehouseName}</OrderFact>
+      <OrderFact label="优先级">{order.isUrgent ? <SoftStatusLabel label="加急" tone="danger" /> : '普通'}</OrderFact>
       <OrderFact label="时间"><span className="tabular-nums">{formatDisplayDateTime(order.createdAt)}</span></OrderFact>
       <OrderFact label="经办人">{order.operatorName}</OrderFact>
       <OrderFact label="承运商">{order.carrier || '—'}</OrderFact>

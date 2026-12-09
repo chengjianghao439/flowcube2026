@@ -350,6 +350,60 @@ async function prepareSmokeContext(options = {}) {
   return { pool, http, baseUrl, warehouse, location, product, supplier, customer, printer, pdaSessionToken, pdaHeaders, close }
 }
 
+const SMOKE_JPEG_BUFFER = Buffer.from([
+  0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01,
+  0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xd9,
+])
+
+async function uploadSmokeShipPhoto(http, taskId, { token, headers = {} } = {}) {
+  const formData = new FormData()
+  formData.append('file', new Blob([SMOKE_JPEG_BUFFER], { type: 'image/jpeg' }), 'smoke-ship.jpg')
+  return http.post(`/api/warehouse-tasks/${taskId}/ship-photos`, { token, headers, formData })
+}
+
+async function verifySmokeTaskPackages(http, pool, taskId, { token, headers = {} } = {}) {
+  const [pkgs] = await pool.query(
+    'SELECT id FROM packages WHERE warehouse_task_id = ? AND status = 2 AND ship_verified_at IS NULL ORDER BY id ASC',
+    [taskId],
+  )
+  const results = []
+  for (const pkg of pkgs) {
+    results.push(await http.post(`/api/packages/${pkg.id}/verify-ship`, { token, headers, json: {} }))
+  }
+  return results
+}
+
+async function confirmSmokeSplitBarcodes(http, barcodes, { token, headers = {} } = {}) {
+  const results = []
+  for (const barcode of (barcodes || []).filter(Boolean)) {
+    results.push(await http.post('/api/inventory/containers/confirm-barcode', { token, headers, json: { barcode } }))
+  }
+  return results
+}
+
+async function releaseSmokePrintJobs(http, jobIds, { token, headers = {} } = {}) {
+  const ids = (jobIds || []).map(Number).filter(n => Number.isFinite(n) && n > 0)
+  if (!ids.length) return { ok: true, status: 200, data: { data: { releasedCount: 0 } } }
+  return http.post('/api/print-jobs/release', { token, headers, json: { jobIds: ids } })
+}
+
+async function releaseSmokeTaskPickLabels(http, pool, taskId, { token, headers = {} } = {}) {
+  const [rows] = await pool.query(
+    `SELECT DISTINCT j.id
+       FROM print_jobs j
+       INNER JOIN scan_logs sl
+         ON sl.container_id = j.ref_id
+        AND sl.task_id = ?
+        AND COALESCE(sl.scan_purpose, 1) = 1
+        AND sl.source_container_id IS NOT NULL
+      WHERE j.ref_type = 'inventory_container'
+        AND j.status = 4
+      ORDER BY j.id ASC`,
+    [taskId],
+  )
+  return releaseSmokePrintJobs(http, rows.map(r => Number(r.id)), { token, headers })
+}
+
 module.exports = {
   createLogger,
   prepareSmokeContext,
@@ -360,4 +414,10 @@ module.exports = {
   createInboundTaskFromPurchase,
   randomRef,
   PERMISSIONS,
+  SMOKE_JPEG_BUFFER,
+  uploadSmokeShipPhoto,
+  verifySmokeTaskPackages,
+  confirmSmokeSplitBarcodes,
+  releaseSmokePrintJobs,
+  releaseSmokeTaskPickLabels,
 }

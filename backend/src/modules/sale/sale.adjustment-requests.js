@@ -269,7 +269,6 @@ async function submitAdjustmentRequest(saleOrderId, input, helpers) {
     }
     if (taskRow.cancel_requested_at) throw new AppError('该任务正在拣货退回中，暂不能申请改单', 409)
     if (taskRow.adjustment_requested_at) throw new AppError('该任务已有改单申请或实物归还在等待仓库处理，请先完成或撤回原申请', 409, 'SALE_ADJUSTMENT_REQUEST_PENDING')
-    if (taskRow.shortage_reported_at) throw new AppError('该任务有待处理的现场报缺异常，请先处置后再申请改单', 409, 'WAREHOUSE_TASK_SHORTAGE_PENDING')
 
     const [[existingPending]] = await conn.query(
       'SELECT id, request_no FROM sale_order_adjustment_requests WHERE warehouse_task_id = ? AND status = 1 LIMIT 1 FOR UPDATE',
@@ -628,7 +627,6 @@ async function approveAdjustmentRequest(requestId, {
       throw new AppError('该改单申请已处理，请勿重复审批', 409, 'ADJUSTMENT_REQUEST_ALREADY_HANDLED')
     }
     if (taskRow.cancel_requested_at) throw new AppError('该任务正在拣货退回中，不能同意改单', 409)
-    if (taskRow.shortage_reported_at) throw new AppError('该任务有待处理的现场报缺异常，请先处置后再审批改单', 409, 'WAREHOUSE_TASK_SHORTAGE_PENDING')
     if (!WT_STATUS_ACTIVE.includes(Number(taskRow.status))) {
       throw new AppError('目标仓库任务已出库或已取消，无法同意改单', 409, 'SALE_ADJUSTMENT_TASK_NOT_ACTIVE')
     }

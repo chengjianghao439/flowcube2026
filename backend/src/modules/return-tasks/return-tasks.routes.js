@@ -12,18 +12,28 @@ router.use(authMiddleware)
 
 const zReceive = z.object({
   productId: z.number().int().positive('productId 必填'),
+  qty: z.number().positive('收货数量必须大于 0').optional(),
   packages: z.array(z.object({
     qty: z.number().positive('数量必须大于 0'),
-  }).passthrough()).nonempty('至少一箱'),
+  }).passthrough()).nonempty('至少一箱').max(100, '单次最多录入 100 箱').optional(),
+  confirmDuplicate: z.boolean().optional(),
+}).refine(v => v.qty != null || (Array.isArray(v.packages) && v.packages.length > 0), {
+  message: '请填写收货数量',
 })
 const zCheck = z.object({
   productId: z.number().int().positive('productId 必填'),
-  passedQty: z.number().nonnegative('合格数量不能为负'),
+  passedQty: z.number().nonnegative('合格数量不能为负').optional(),
+  passedPackages: z.array(z.object({
+    qty: z.number().positive('每箱数量必须大于 0'),
+  }).passthrough()).max(100, '单次最多录入 100 箱').optional(),
   rejectedQty: z.number().nonnegative('不合格数量不能为负').optional(),
+  confirmDuplicate: z.boolean().optional(),
 })
 const zPutaway = z.object({
   containerId: z.number().int().positive('containerId 必填'),
   locationId: z.number().int().positive('locationId 必填'),
+  deviatedFromSuggestion: z.boolean().optional(),
+  suggestedLocationCode: z.string().trim().max(64).optional(),
 })
 
 // PDA 列表
@@ -82,6 +92,13 @@ router.get('/:id/putaway-location',
   validateParams(zLookupParams),
   validateQuery(zLookupQuery),
   ctrl.putawayLocation,
+)
+router.get('/:id/putaway-suggestion',
+  pdaSessionOptional(),
+  requirePermission(PERMISSIONS.RETURN_ORDER_EXECUTE),
+  validateParams(zLookupParams),
+  validateQuery(z.object({ containerId: z.coerce.number().int().positive() })),
+  ctrl.putawaySuggestion,
 )
 
 // PDA 上架

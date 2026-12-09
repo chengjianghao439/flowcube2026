@@ -1,27 +1,27 @@
-import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
-import { Ban, CircleCheck, Package as PackageIcon } from 'lucide-react'
+import { ArrowLeft, CircleCheck, Package as PackageIcon, Printer, Trash2 } from 'lucide-react'
 import { qty as formatQty } from '@/lib/format'
+import { roundQuantity } from '@/lib/qtyStep'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
-import PdaOverviewText from '@/components/pda/PdaOverviewText'
 import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
-import PdaCard from '@/components/pda/PdaCard'
+import PdaTaskListCard from '@/components/pda/PdaTaskListCard'
 import PdaDialog from '@/components/pda/PdaDialog'
-import { PdaEmptyCard, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
+import PdaManualPrintButton from '@/components/pda/PdaManualPrintButton'
+import { PdaEmptyCard, PdaListSkeleton, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { Button } from '@/components/ui/button'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { WT_PRIORITY_TONE, WT_STATUS } from '@/constants/warehouseTaskStatus'
 import { getTasksApi } from '@/api/warehouse-tasks'
-import type { Package } from '@/api/packages'
+import type { Package, PackageItem } from '@/api/packages'
 import type { WarehouseTask } from '@/api/warehouse-tasks'
-import type { PackQtyMode } from './packHelpers'
+import type { SkuPackProgressRow } from './packHelpers'
 
 export function TaskSelectStep({ onSelect }: { onSelect: (t: WarehouseTask) => void }) {
   const navigate = useNavigate()
   const isOnline = useNetworkStatus() === 'online'
-  const { data, isLoading, isError, refetch } = useQuery({
+  const { data, isLoading, isFetching, isError, refetch } = useQuery({
     queryKey: ['pda-pack-tasks'],
     // 重进列表必须立刻取最新数据（2026-09-17 验收 ISSUE-017：新派发单据长时间看不到）
     refetchOnMount: 'always',
@@ -32,137 +32,408 @@ export function TaskSelectStep({ onSelect }: { onSelect: (t: WarehouseTask) => v
   return (
     <div className="flex min-h-screen flex-col bg-background">
       <PdaHeader
-        title="选择打包任务"
+        title="打包作业"
         onBack={() => navigate('/pda')}
-        right={
-          <div className="flex items-center gap-2">
-            <span className="text-xs text-muted-foreground">{tasks.length} 个待打包</span>
-            <PdaRefreshButton onRefresh={() => { void refetch() }} />
-          </div>
-        }
+        right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />}
       />
       <div className="flex-1 overflow-y-auto">
-        <div className="max-w-md mx-auto px-4 py-4 space-y-3">
-          {isLoading && <PdaLoading className="h-40" />}
+        <div className="max-w-md mx-auto px-4 py-3 pb-[max(1.5rem,var(--pda-padding-bottom,0px))] space-y-3">
+          {!isLoading && !isError && tasks.length > 0 && (
+            <div className="flex items-center justify-between px-0.5">
+              <p className="text-xs font-semibold text-muted-foreground">待打包订单</p>
+              <span className="text-xs tabular-nums text-muted-foreground">{tasks.length} 单</span>
+            </div>
+          )}
+          {isLoading && <PdaListSkeleton />}
           {isError && <PdaQueryError onRetry={() => { void refetch() }} />}
           {!isLoading && !isError && tasks.length === 0 && (
-            <PdaEmptyCard icon={<PackageIcon className="h-12 w-12 text-muted-foreground" />} title="暂无待打包任务" />
+            <PdaEmptyCard
+              icon={<PackageIcon className="h-12 w-12 text-muted-foreground" />}
+              title="暂无待打包任务"
+              description="复核完成后自动出现在这里"
+            />
           )}
-          {!isError && tasks.map(task => (
-            <PdaCard key={task.id} onClick={() => onSelect(task)} className="w-full text-left space-y-1.5">
-              <div className="flex items-center justify-between">
-                <p className="font-mono text-sm font-semibold text-foreground">{task.taskNo}</p>
-                <SoftStatusLabel label={task.priorityName} tone={WT_PRIORITY_TONE[task.priority] ?? 'draft'} />
-              </div>
-              <PdaOverviewText>{task.customerName || '未知客户'}</PdaOverviewText>
-              <p className="text-xs text-muted-foreground">{task.warehouseName}</p>
-            </PdaCard>
-          ))}
+          {!isError && tasks.length > 0 && (
+            <div className="space-y-2.5">
+              {tasks.map(task => {
+                const totalReq = roundQuantity(task.totalRequired ?? 0)
+                const itemCount = task.itemCount ?? 0
+                return (
+                  <PdaTaskListCard
+                    key={task.id}
+                    prefixBadge={task.sortingBinCode ? (
+                      <span className="rounded-md bg-success/15 px-2 py-0.5 font-mono text-xs font-bold text-success-ink">
+                        {task.sortingBinCode}
+                      </span>
+                    ) : undefined}
+                    code={task.taskNo}
+                    badges={
+                      <>
+                        <SoftStatusLabel label="待打包" tone="active" className="shrink-0" />
+                        {task.priority === 1 && (
+                          <SoftStatusLabel label="加急" tone={WT_PRIORITY_TONE[task.priority] ?? 'danger'} className="shrink-0" />
+                        )}
+                      </>
+                    }
+                    actionLabel="去打包 →"
+                    title={task.customerName || '未知客户'}
+                    meta={[task.warehouseName, task.saleOrderNo ? `销售单 ${task.saleOrderNo}` : null].filter(Boolean).join(' · ')}
+                    remark={task.remark}
+                    footerLeft={
+                      itemCount > 0 || totalReq > 0
+                        ? `${itemCount} 种商品 · 共 ${formatQty(totalReq)} 件`
+                        : undefined
+                    }
+                    time={task.createdAt}
+                    onClick={() => onSelect(task)}
+                  />
+                )
+              })}
+            </div>
+          )}
         </div>
       </div>
     </div>
   )
 }
 
-export function PackageCard({ pkg, active, onActivate, onFinish, finishing, onPrintLabel, printingLabel, onRemoveItem, removingItemId, onVoid, voiding }: {
-  pkg: Package; active: boolean
-  onActivate: () => void; onFinish: () => void; finishing: boolean
-  onPrintLabel: () => void; printingLabel: boolean
-  onRemoveItem: (itemId: number) => void; removingItemId: number | null
-  onVoid: () => void; voiding: boolean
+function printTone(key?: string): 'success' | 'danger' | 'warning' {
+  if (key === 'success') return 'success'
+  if (key === 'failed') return 'danger'
+  return 'warning'
+}
+
+export function BoxItemRows({
+  items,
+  emptyText,
+  canEdit,
+  removingItemId,
+  onRemoveItem,
+}: {
+  items: PackageItem[]
+  emptyText: string
+  canEdit: boolean
+  removingItemId: number | null
+  onRemoveItem: (item: PackageItem) => void
 }) {
-  const [open, setOpen] = useState(active)
-  useEffect(() => {
-    if (active) setOpen(true)
-  }, [active])
-  const totalQty = pkg.items.reduce((s, i) => s + i.qty, 0)
-  const editable = active && pkg.status === 1
+  if (items.length === 0) {
+    return (
+      <p className="rounded-xl bg-muted/40 px-3 py-5 text-center text-xs text-muted-foreground">
+        {emptyText}
+      </p>
+    )
+  }
   return (
-    <div className={`rounded-2xl border transition-all motion-reduce:transition-none ${
-      active ? 'border-primary bg-primary/5' : pkg.status === 2 ? 'border-success/30 bg-success/10' : pkg.status === 3 ? 'border-border bg-muted/20 opacity-60' : 'border-border bg-card'
-    }`}>
-      <button onClick={() => { setOpen(o => !o); if (!active && pkg.status !== 3) onActivate() }}
-        className="w-full flex items-center justify-between px-4 py-3 text-left">
-        <div className="flex items-center gap-2">
-          <span className="shrink-0">
-            {pkg.status === 2
-              ? <CircleCheck className="h-4 w-4 text-success-ink" />
-              : pkg.status === 3
-                ? <Ban className="h-4 w-4 text-muted-foreground" />
-                : <PackageIcon className={active ? 'h-4 w-4 text-primary' : 'h-4 w-4 text-muted-foreground'} />}
-          </span>
-          <div>
-            <p className="font-mono font-bold text-foreground text-sm">{pkg.barcode}</p>
-            <p className="text-xs text-muted-foreground">{new Set(pkg.items.map(i => i.productId)).size} 种，{formatQty(totalQty)} 件</p>
+    <div className="divide-y divide-border/60">
+      {items.map(item => (
+        <div key={item.id} className="flex items-start justify-between gap-2 py-2.5 first:pt-0 last:pb-0">
+          <div className="min-w-0 flex-1">
+            <PdaProductIdentity code={item.productCode} name={item.productName} view="detail" />
+            <p className="mt-0.5 font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">
+              {item.labelBarcode ? `条码 ${item.labelBarcode}` : '按商品码装箱'}
+            </p>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <span className="rounded-md bg-primary/10 px-2 py-0.5 text-xs font-bold tabular-nums text-primary">
+              {formatQty(item.qty)} {item.unit}
+            </span>
+            {canEdit && (
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-9 px-2 text-xs text-destructive-ink hover:bg-destructive/10 hover:text-destructive-ink"
+                onClick={() => onRemoveItem(item)}
+                disabled={removingItemId === item.id}
+              >
+                {removingItemId === item.id ? '删除中…' : '删除'}
+              </Button>
+            )}
           </div>
         </div>
-        <div className="flex items-center gap-2">
-          {active && pkg.status === 1 && <SoftStatusLabel label="装箱中" tone="active" />}
-          {pkg.status === 2 && <SoftStatusLabel label="已完成" tone="success" />}
-          {pkg.status === 3 && <SoftStatusLabel label="已作废" tone="draft" />}
-          <span className="text-muted-foreground text-xs">{open ? '▲' : '▼'}</span>
-        </div>
-      </button>
-      {open && (
-        <div className="border-t border-border px-4 pb-4 pt-3 space-y-2">
-          {pkg.items.length === 0 && <p className="text-sm text-muted-foreground text-center py-3">尚未添加商品</p>}
-          {pkg.items.map(item => (
-            <div key={item.id} className="flex items-center justify-between text-sm py-1.5 border-b border-border/50 last:border-0">
-              <div className="min-w-0">
-                <PdaProductIdentity code={item.productCode} name={item.productName} view="detail" />
-                <p className="text-xs text-muted-foreground mt-0.5">
-                  {item.labelBarcode ? `取货码 ${item.labelBarcode}` : '按商品码装箱'}
-                </p>
-              </div>
-              <div className="flex items-center gap-2 shrink-0 ml-2">
-                <p className="font-bold text-primary">{item.qty} <span className="text-xs font-normal text-muted-foreground">{item.unit}</span></p>
-                {editable && (
-                  <Button
-                    size="lg"
-                    variant="ghost"
-                    className="px-3 text-xs text-destructive-ink hover:text-destructive-ink"
-                    onClick={() => onRemoveItem(item.id)}
-                    disabled={removingItemId === item.id}
-                  >
-                    {removingItemId === item.id ? '移出中…' : '移出'}
-                  </Button>
-                )}
-              </div>
+      ))}
+    </div>
+  )
+}
+
+export function PackedInBoxCard({
+  pkg,
+  boxIndex,
+  canEdit,
+  removingItemId,
+  onRemoveItem,
+  onVoid,
+  voiding,
+}: {
+  pkg: Package
+  boxIndex: number
+  canEdit: boolean
+  removingItemId: number | null
+  onRemoveItem: (item: PackageItem) => void
+  onVoid: () => void
+  voiding: boolean
+}) {
+  const totalQty = pkg.items.reduce((s, i) => s + i.qty, 0)
+  return (
+    <section className="overflow-hidden rounded-2xl border border-primary/40 bg-card">
+      <div className="flex items-center justify-between gap-2 border-b border-border/70 bg-primary/5 px-3.5 py-2.5">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-primary/15 text-primary">
+            <PackageIcon className="h-4 w-4" aria-hidden="true" />
+          </span>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-xs font-semibold text-foreground">已装明细</span>
+              <span className="font-mono text-xs font-bold text-primary [overflow-wrap:anywhere]">
+                第 {boxIndex} 箱 · {pkg.barcode}
+              </span>
             </div>
-          ))}
-          {pkg.status === 2 && (
-            <>
-              <Button
-                size="lg"
-                variant="outline"
-                className="px-3 w-full mt-2"
-                onClick={onPrintLabel}
-                disabled={printingLabel}
-              >
-                {printingLabel ? '打印中…' : '打印箱贴'}
-              </Button>
-              <p className={`mt-1 text-xs ${
-                pkg.printStatus?.key === 'success' ? 'text-success-ink'
-                  : pkg.printStatus?.key === 'failed' ? 'text-destructive-ink'
-                    : 'text-warning-ink'
-              }`}>
-                箱贴：{pkg.printStatus?.label ?? '未生成箱贴'}
-                {pkg.printStatus?.errorMessage ? `（${pkg.printStatus.errorMessage}）` : ''}
-              </p>
-            </>
-          )}
-          {editable && pkg.items.length > 0 && (
-            <Button size="lg" className="px-3 w-full mt-1" onClick={onFinish} disabled={finishing}>
-              {finishing ? '处理中…' : '✓ 完成此箱'}
-            </Button>
-          )}
-          {editable && (
-            <Button size="lg" variant="outline" className="px-3 w-full mt-3 text-destructive-ink hover:text-destructive-ink" onClick={onVoid} disabled={voiding}>
-              {voiding ? '作废中…' : '作废本箱（装错重来）'}
-            </Button>
-          )}
+            <p className="text-xs tabular-nums text-muted-foreground">
+              已装 {pkg.items.length} 条 · 共 {formatQty(totalQty)}
+            </p>
+          </div>
         </div>
-      )}
+        {canEdit && (
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-8 shrink-0 gap-1 px-2 text-xs text-destructive-ink hover:bg-destructive/10 hover:text-destructive-ink"
+            onClick={onVoid}
+            disabled={voiding}
+          >
+            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+            {voiding ? '作废中…' : '作废'}
+          </Button>
+        )}
+      </div>
+      <div className="px-3.5 py-3">
+        <BoxItemRows
+          items={pkg.items}
+          emptyText="扫描下方条码装入本箱"
+          canEdit={canEdit}
+          removingItemId={removingItemId}
+          onRemoveItem={onRemoveItem}
+        />
+      </div>
+    </section>
+  )
+}
+
+export function PackSkuProgressCard({
+  unpackedRows,
+  hasTaskItems,
+}: {
+  unpackedRows: SkuPackProgressRow[]
+  hasTaskItems: boolean
+}) {
+  if (!hasTaskItems) return null
+  return (
+    <section aria-label="待装商品进度" className="overflow-hidden rounded-2xl border border-border bg-card">
+      <div className="flex items-center justify-between gap-2 border-b border-border/70 px-3.5 py-2.5">
+        <span className="text-xs font-semibold text-foreground">未装明细（待装商品进度）</span>
+        <span className={`rounded-md px-2 py-0.5 text-xs font-semibold tabular-nums ${
+          unpackedRows.length > 0 ? 'bg-warning/10 text-warning-ink' : 'bg-success/10 text-success-ink'
+        }`}>
+          {unpackedRows.length > 0 ? `还剩 ${unpackedRows.length} 种` : '已全部装入'}
+        </span>
+      </div>
+      <div className="px-3.5 py-3">
+        {unpackedRows.length === 0 ? (
+          <p className="rounded-xl bg-success/10 px-3 py-3 text-center text-xs font-medium text-success-ink">
+            订单商品已全部装入，可点下方「装完」封箱
+          </p>
+        ) : (
+          <div className="divide-y divide-border/60">
+            {unpackedRows.map(row => (
+              <div key={row.productId} className="flex items-start justify-between gap-2 py-2.5 first:pt-0 last:pb-0">
+                <div className="min-w-0 flex-1">
+                  <PdaProductIdentity code={row.productCode} name={row.productName} view="detail" />
+                  <p className="mt-0.5 text-xs tabular-nums text-muted-foreground">
+                    已装 {formatQty(row.packedQty)} / 共需 {formatQty(row.targetQty)} {row.unit}
+                  </p>
+                </div>
+                <span className="shrink-0 rounded-md bg-warning/10 px-2 py-0.5 text-xs font-semibold tabular-nums text-warning-ink">
+                  待装 {formatQty(row.remainingQty)} {row.unit}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </section>
+  )
+}
+
+export const UnpackedItemsCard = PackSkuProgressCard
+
+export function DoneBoxList({
+  boxes,
+  onSelect,
+}: {
+  boxes: Package[]
+  onSelect: (pkg: Package) => void
+}) {
+  if (boxes.length === 0) {
+    return (
+      <PdaEmptyCard
+        icon={<PackageIcon className="h-12 w-12 text-muted-foreground" />}
+        title="暂无已装完的箱子"
+        description="在「装箱」页扫入商品并点「装完」后，箱子会归入这里"
+      />
+    )
+  }
+  return (
+    <div className="space-y-2.5">
+      {boxes.map((pkg, idx) => {
+        const totalQty = pkg.items.reduce((s, i) => s + i.qty, 0)
+        const skuCount = new Set(pkg.items.map(i => i.productId)).size
+        const isEmpty = pkg.items.length === 0
+        return (
+          <button
+            key={pkg.id}
+            type="button"
+            onClick={() => onSelect(pkg)}
+            className={`block w-full rounded-2xl border bg-card p-3.5 text-left transition-all motion-reduce:transition-none hover:border-primary/40 motion-safe:active:scale-[0.99] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+              isEmpty ? 'border-warning/40' : 'border-border'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2.5">
+              <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                <span className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
+                  isEmpty ? 'bg-warning/15 text-warning-ink' : 'bg-success/15 text-success-ink'
+                }`}>
+                  <CircleCheck className="h-4.5 w-4.5" aria-hidden="true" />
+                </span>
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-sm font-semibold text-foreground">第 {idx + 1} 箱</span>
+                    <span className="font-mono text-xs font-semibold text-muted-foreground [overflow-wrap:anywhere]">
+                      {pkg.barcode}
+                    </span>
+                    {isEmpty ? (
+                      <SoftStatusLabel label="空箱" tone="warning" />
+                    ) : (
+                      <SoftStatusLabel
+                        label={pkg.printStatus?.label ?? '未生成箱贴'}
+                        tone={printTone(pkg.printStatus?.key)}
+                      />
+                    )}
+                  </div>
+                  <p className="text-xs tabular-nums text-muted-foreground">
+                    {skuCount} 种 · {pkg.items.length} 条 · 共 {formatQty(totalQty)}
+                  </p>
+                </div>
+              </div>
+              <span className="shrink-0 text-xs font-semibold text-primary">
+                查看明细 →
+              </span>
+            </div>
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
+export function DoneBoxDetail({
+  pkg,
+  boxIndex,
+  canEdit,
+  removingItemId,
+  onBack,
+  onRemoveItem,
+  onPrintLabel,
+  printingLabel,
+  onVoid,
+  voiding,
+}: {
+  pkg: Package
+  boxIndex: number
+  canEdit: boolean
+  removingItemId: number | null
+  onBack: () => void
+  onRemoveItem: (item: PackageItem) => void
+  onPrintLabel: () => void
+  printingLabel: boolean
+  onVoid: () => void
+  voiding: boolean
+}) {
+  const totalQty = pkg.items.reduce((s, i) => s + i.qty, 0)
+  return (
+    <div className="space-y-3">
+      <div className="flex items-center justify-between gap-2">
+        <button
+          type="button"
+          onClick={onBack}
+          className="inline-flex min-h-9 items-center gap-1 rounded-xl px-2 text-xs font-semibold text-primary transition-colors motion-reduce:transition-none hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+          返回箱列表
+        </button>
+        <SoftStatusLabel
+          label={pkg.printStatus?.label ?? '未生成箱贴'}
+          tone={printTone(pkg.printStatus?.key)}
+        />
+      </div>
+
+      <section className="overflow-hidden rounded-2xl border border-border bg-card">
+        <div className="flex items-center justify-between gap-2 border-b border-border/70 bg-success/5 px-3.5 py-2.5">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-success/15 text-success-ink">
+              <CircleCheck className="h-4 w-4" aria-hidden="true" />
+            </span>
+            <div className="min-w-0">
+              <p className="text-sm font-semibold text-foreground [overflow-wrap:anywhere]">
+                第 {boxIndex} 箱 · <span className="font-mono">{pkg.barcode}</span>
+              </p>
+              <p className="text-xs tabular-nums text-muted-foreground">
+                {pkg.items.length} 条明细 · 共 {formatQty(totalQty)}
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div className="space-y-3 px-3.5 py-3">
+          <BoxItemRows
+            items={pkg.items}
+            emptyText="箱内已无商品，可扫描下方条码补装，或作废本箱"
+            canEdit={canEdit}
+            removingItemId={removingItemId}
+            onRemoveItem={onRemoveItem}
+          />
+
+          <div className="space-y-2 border-t border-border/60 pt-3">
+            {pkg.printStatus?.errorMessage && (
+              <p className="rounded-xl bg-destructive/10 px-3 py-2 text-xs text-destructive-ink [overflow-wrap:anywhere]">
+                箱贴异常：{pkg.printStatus.errorMessage}
+              </p>
+            )}
+            <Button
+              size="pda"
+              variant="outline"
+              className="w-full"
+              onClick={onPrintLabel}
+              disabled={printingLabel}
+            >
+              <Printer className="h-4 w-4" aria-hidden="true" />
+              {printingLabel ? '打印中…' : '打印箱贴'}
+            </Button>
+            {canEdit && (
+              <div className="flex justify-center">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="min-h-10 gap-1.5 px-3 text-xs font-medium text-destructive-ink hover:bg-destructive/10 hover:text-destructive-ink"
+                  onClick={onVoid}
+                  disabled={voiding}
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  {voiding ? '作废中…' : '作废本箱'}
+                </Button>
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
     </div>
   )
 }
@@ -176,17 +447,17 @@ export function VoidPackageDialog({ pkg, disabled, onCancel, onConfirm }: {
   return (
     <PdaDialog
       title="确认作废本箱"
-      description="作废后箱内已装商品将退回待装箱状态，该箱条码不可再继续使用。"
+      description="作废后箱内已装商品将退回「装箱」页的未装明细，该箱条码不可再继续使用。"
       onDismiss={onCancel}
       footer={
         <div className="flex gap-2">
-          <Button variant="outline" size="lg" className="min-h-11 flex-1" onClick={onCancel}>
+          <Button variant="outline" size="pda" className="flex-1 px-3" onClick={onCancel}>
             取消
           </Button>
           <Button
             variant="destructive"
-            size="lg"
-            className="min-h-11 flex-1"
+            size="pda"
+            className="flex-1 px-3"
             disabled={disabled}
             onClick={() => onConfirm(pkg)}
           >
@@ -196,156 +467,72 @@ export function VoidPackageDialog({ pkg, disabled, onCancel, onConfirm }: {
       }
     >
       <p className="text-sm text-foreground">
-        待作废箱号：<span className="font-mono font-semibold">{pkg.barcode}</span>（已装 {formatQty(pkg.items.reduce((s, i) => s + i.qty, 0))} 件）
+        待作废箱号：<span className="font-mono font-semibold">{pkg.barcode}</span>（已装 {formatQty(pkg.items.reduce((s, i) => s + i.qty, 0))}）
       </p>
     </PdaDialog>
   )
 }
 
-export function PackSkuProgressCard({
-  taskItems,
-  activeBoxes,
+export function LastFinishedPrintCard({
+  packageId,
+  printJobId,
+  onDismiss,
+  onPrinted,
 }: {
-  taskItems?: WarehouseTask['items']
-  activeBoxes: Package[]
+  packageId: number
+  printJobId: number
+  onDismiss: () => void
+  onPrinted: () => void
 }) {
-  const skuProgressMap = new Map<number, { productId: number; productCode: string; productName: string; unit: string; targetQty: number; packedQty: number }>()
-  for (const item of taskItems ?? []) {
-    const target = Number(item.pickedQty ?? 0) > 0 ? Number(item.pickedQty) : Number(item.requiredQty ?? 0)
-    const prev = skuProgressMap.get(item.productId)
-    if (prev) {
-      prev.targetQty = Math.round((prev.targetQty + target) * 100) / 100
-    } else {
-      skuProgressMap.set(item.productId, {
-        productId: item.productId,
-        productCode: item.productCode ?? '',
-        productName: item.productName,
-        unit: item.unit ?? '',
-        targetQty: Math.round(target * 100) / 100,
-        packedQty: 0,
-      })
-    }
-  }
-  for (const box of activeBoxes) {
-    for (const bi of box.items ?? []) {
-      const prev = skuProgressMap.get(bi.productId)
-      if (prev) {
-        prev.packedQty = Math.round((prev.packedQty + Number(bi.qty ?? 0)) * 100) / 100
-      } else {
-        skuProgressMap.set(bi.productId, {
-          productId: bi.productId,
-          productCode: bi.productCode ?? '',
-          productName: bi.productName,
-          unit: bi.unit ?? '',
-          targetQty: 0,
-          packedQty: Math.round(Number(bi.qty ?? 0) * 100) / 100,
-        })
-      }
-    }
-  }
-  const skuProgress = [...skuProgressMap.values()]
-  if (skuProgress.length === 0) return null
-  const remainingTotalQty = Math.round(
-    skuProgress.reduce((s, row) => s + Math.max(0, row.targetQty - row.packedQty), 0) * 100,
-  ) / 100
-  const doneCount = skuProgress.filter(r => r.packedQty >= r.targetQty && r.targetQty > 0).length
-
   return (
-    <details
-      open={remainingTotalQty > 0 && skuProgress.length <= 5}
-      className="rounded-2xl border border-border bg-card px-4 py-3"
-    >
-      <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-foreground">
-        <span>待装商品进度（{doneCount}/{skuProgress.length} 种已齐）</span>
-        <span className={`shrink-0 tabular-nums ${remainingTotalQty > 0 ? 'text-warning-ink' : 'text-success-ink'}`}>
-          {remainingTotalQty > 0 ? `还剩 ${formatQty(remainingTotalQty)} 件` : '已全部装箱'}
+    <div className="rounded-2xl border border-primary/30 bg-primary/5 p-3.5 space-y-2">
+      <div className="flex items-center justify-between gap-2 text-xs">
+        <span className="font-semibold text-foreground">
+          箱子 #{packageId} 已封箱，待手动打印箱贴
         </span>
-      </summary>
-      <div className="mt-2.5 divide-y divide-border/60 border-t border-border/60">
-        {skuProgress.map(row => {
-          const remain = Math.max(0, Math.round((row.targetQty - row.packedQty) * 100) / 100)
-          const done = row.targetQty > 0 && remain === 0
-          return (
-            <div key={row.productId} className="flex items-start justify-between gap-2 py-2 last:pb-0 text-xs">
-              <div className="min-w-0">
-                <p className="font-medium text-foreground [overflow-wrap:anywhere]">{row.productName}</p>
-                {row.productCode && (
-                  <p className="font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">{row.productCode}</p>
-                )}
-              </div>
-              <div className="shrink-0 text-right tabular-nums">
-                <p className={done ? 'font-semibold text-success-ink' : 'font-semibold text-foreground'}>
-                  {formatQty(row.packedQty)} / {formatQty(row.targetQty)} {row.unit}
-                </p>
-                <p className={`text-xs ${done ? 'text-success-ink' : 'text-warning-ink'}`}>
-                  {done ? '已装齐' : `差 ${formatQty(remain)}`}
-                </p>
-              </div>
-            </div>
-          )
-        })}
+        <button
+          type="button"
+          onClick={onDismiss}
+          className="text-muted-foreground hover:text-foreground"
+        >
+          收起
+        </button>
       </div>
-    </details>
-  )
-}
-
-export function UnprintedBoxesNotice({ boxes }: { boxes: Package[] }) {
-  if (boxes.length === 0) return null
-  return (
-    <div role="status" className="rounded-2xl border border-warning/30 bg-warning/10 px-4 py-3 text-xs text-warning-ink space-y-1">
-      <p className="font-semibold">箱贴尚未打印完成，暂时不能进入待出库</p>
-      <p>
-        待处理箱：{boxes.map(pkg => `${pkg.barcode}（${pkg.printStatus?.label ?? '未生成箱贴'}）`).join('、')}
-      </p>
-      <p className="text-warning-ink">
-        处理办法：点该箱的「打印箱贴」重新入队，或在 ERP「系统 → 条码打印查询 → 出库条码」重新打印；
-        若无出纸，请先启动绑定该打印机的极序 Flow 桌面端，客户端上线后会自动领取待派发任务。
-      </p>
+      <PdaManualPrintButton compact jobIds={[printJobId]} label="打印箱贴" onPrinted={onPrinted} />
     </div>
   )
 }
 
-export function PackQtyModeBar({
-  mode,
-  customQty,
-  onModeChange,
-  onCustomQtyChange,
+export function UnprintedBoxesNotice({
+  boxes,
+  awaitingJobIds = [],
+  onPrinted,
 }: {
-  mode: PackQtyMode
-  customQty: string
-  onModeChange: (m: PackQtyMode) => void
-  onCustomQtyChange: (v: string) => void
+  boxes: Package[]
+  awaitingJobIds?: number[]
+  onPrinted?: () => void
 }) {
+  if (boxes.length === 0) return null
   return (
-    <div className="flex items-center gap-1.5 text-xs">
-      <span className="shrink-0 text-muted-foreground">商品码数量</span>
-      {([['one', '+1'], ['remaining', '装入剩余'], ['custom', '自定义']] as const).map(([m, label]) => (
-        <button
-          key={m}
-          type="button"
-          onClick={() => onModeChange(m)}
-          className={`min-h-8 rounded-md border px-2.5 text-xs font-medium transition-colors ${
-            mode === m
-              ? 'border-primary bg-primary text-primary-foreground'
-              : 'border-border bg-card text-foreground'
-          }`}
-        >
-          {label}
-        </button>
-      ))}
-      {mode === 'custom' && (
-        <input
-          type="number"
-          inputMode="decimal"
-          step="0.01"
-          min="0.01"
-          value={customQty}
-          onChange={e => onCustomQtyChange(e.target.value)}
-          placeholder="数量"
-          aria-label="自定义装箱数量"
-          className="h-8 w-20 rounded-md border border-border bg-background px-2 text-xs tabular-nums text-foreground"
+    <div role="status" className="rounded-2xl border border-warning/30 bg-warning/10 px-4 py-3 text-xs text-warning-ink space-y-2">
+      <div className="space-y-1">
+        <p className="font-semibold">箱贴尚未打印完成，暂时不能进入待出库</p>
+        <p>
+          待处理箱：{boxes.map(pkg => `${pkg.barcode}（${pkg.printStatus?.label ?? '未生成箱贴'}）`).join('、')}
+        </p>
+      </div>
+      {awaitingJobIds.length > 0 && (
+        <PdaManualPrintButton
+          compact
+          jobIds={awaitingJobIds}
+          label="一键打印全部待打箱贴"
+          onPrinted={onPrinted}
         />
       )}
+      <p className="text-warning-ink">
+        处理办法：点上方打印按钮或点进该箱点击「打印箱贴」入队，或在 ERP「系统 → 条码打印查询 → 出库条码」补打；
+        若无出纸，请先启动绑定该打印机的极序 Flow 桌面端，客户端上线后会自动领取待派发任务。
+      </p>
     </div>
   )
 }

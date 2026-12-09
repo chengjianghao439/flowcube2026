@@ -25,9 +25,49 @@ async function findAll({ page=1, pageSize=20, keyword='', status=null, warehouse
   }
   const where = conds.join(' AND ')
 
-  const [rows] = await pool.query(`SELECT * FROM warehouse_tasks WHERE ${where} ORDER BY priority ASC, created_at DESC, id DESC LIMIT ? OFFSET ?`, [...params, ps, offset])
+  const [rows] = await pool.query(
+    `SELECT wt.*, COALESCE(NULLIF(wt.remark, ''), so.remark) AS effective_remark
+       FROM warehouse_tasks wt
+       LEFT JOIN sale_orders so ON so.id = wt.sale_order_id
+      WHERE ${where.replace(/\b(deleted_at|task_no|customer_name|sale_order_no|status|warehouse_id)\b/g, 'wt.$1')}
+      ORDER BY wt.priority ASC, wt.created_at DESC, wt.id DESC LIMIT ? OFFSET ?`,
+    [...params, ps, offset],
+  )
   const [[{ total }]] = await pool.query(`SELECT COUNT(*) AS total FROM warehouse_tasks WHERE ${where}`, params)
-  return { list: rows.map(fmt), pagination: { page, pageSize: ps, total } }
+  const aggByTaskId = new Map()
+  if (rows.length) {
+    const taskIds = rows.map(r => Number(r.id))
+    const [aggRows] = await pool.query(
+      `SELECT task_id,
+              COUNT(id) AS item_count,
+              COALESCE(SUM(required_qty), 0) AS total_required,
+              COALESCE(SUM(picked_qty), 0) AS total_picked,
+              COALESCE(SUM(COALESCE(checked_qty, 0)), 0) AS total_checked
+         FROM warehouse_task_items
+        WHERE task_id IN (?)
+        GROUP BY task_id`,
+      [taskIds],
+    )
+    for (const a of aggRows) {
+      aggByTaskId.set(Number(a.task_id), {
+        itemCount: Number(a.item_count || 0),
+        totalRequired: Number(a.total_required || 0),
+        totalPicked: Number(a.total_picked || 0),
+        totalChecked: Number(a.total_checked || 0),
+      })
+    }
+  }
+  return {
+    list: rows.map(r => {
+      const agg = aggByTaskId.get(Number(r.id)) || { itemCount: 0, totalRequired: 0, totalPicked: 0, totalChecked: 0 }
+      return {
+        ...fmt(r),
+        remark: r.effective_remark || r.remark || null,
+        ...agg,
+      }
+    }),
+    pagination: { page, pageSize: ps, total },
+  }
 }
 
 async function findById(id, scopeWarehouseIds = null) {
@@ -103,7 +143,86 @@ async function findById(id, scopeWarehouseIds = null) {
   task.printSummary = buildPackagePrintSummary(printRows, packageRows.length, {
     timeoutMinutes: inboundThresholds.printTimeoutMinutes,
   })
+  const [checkBarcodeRows] = await pool.query(
+    `SELECT
+        ic.id AS container_id,
+        ic.barcode,
+        sl.item_id,
+        wti.product_id,
+        wti.product_code,
+        wti.product_name,
+        wti.unit,
+        wti.article_number,
+        wti.spec,
+        wti.color,
+        MAX(CASE WHEN COALESCE(sl.scan_purpose, 1) = 1 AND sl.source_container_id IS NOT NULL THEN 1 ELSE 0 END) AS is_pick_label,
+        COALESCE(SUM(CASE WHEN COALESCE(sl.scan_purpose, 1) = 1 THEN sl.qty ELSE 0 END), 0) AS qty,
+        COALESCE(SUM(CASE WHEN sl.scan_purpose = 2 THEN sl.qty ELSE 0 END), 0) AS checked_qty,
+        MAX(CASE WHEN sl.scan_purpose = 2 THEN sl.operator_name ELSE NULL END) AS checker_name,
+        MAX(CASE WHEN sl.scan_purpose = 2 THEN sl.scanned_at ELSE NULL END) AS checked_at
+     FROM scan_logs sl
+     INNER JOIN inventory_containers ic
+       ON ic.id = sl.container_id
+       AND ic.locked_by_task_id = sl.task_id
+       AND ic.deleted_at IS NULL
+     INNER JOIN warehouse_task_items wti
+       ON wti.id = sl.item_id
+       AND wti.task_id = sl.task_id
+     WHERE sl.task_id = ?
+       AND COALESCE(sl.scan_purpose, 1) IN (1, 2)
+     GROUP BY
+       ic.id, ic.barcode, sl.item_id,
+       wti.product_id, wti.product_code, wti.product_name, wti.unit,
+       wti.article_number, wti.spec, wti.color
+     HAVING COALESCE(SUM(CASE WHEN COALESCE(sl.scan_purpose, 1) = 1 THEN sl.qty ELSE 0 END), 0) > 0
+     ORDER BY
+       CASE
+         WHEN COALESCE(SUM(CASE WHEN sl.scan_purpose = 2 THEN sl.qty ELSE 0 END), 0)
+              >= COALESCE(SUM(CASE WHEN COALESCE(sl.scan_purpose, 1) = 1 THEN sl.qty ELSE 0 END), 0)
+         THEN 1 ELSE 0
+       END ASC,
+       ic.id ASC`,
+    [id],
+  )
+  task.checkBarcodes = checkBarcodeRows.map(r => {
+    const qty = Number(r.qty || 0)
+    const checkedQty = Number(r.checked_qty || 0)
+    return {
+      containerId: Number(r.container_id),
+      barcode: r.barcode,
+      itemId: Number(r.item_id),
+      productId: Number(r.product_id),
+      productCode: r.product_code,
+      productName: r.product_name,
+      unit: r.unit,
+      articleNumber: r.article_number || null,
+      spec: r.spec || null,
+      color: r.color || null,
+      isPickLabel: Number(r.is_pick_label) === 1,
+      qty,
+      confirmed: qty > 0 && checkedQty + 1e-6 >= qty,
+      checkerName: r.checker_name || null,
+      checkedAt: r.checked_at || null,
+    }
+  })
+
+  const [awaitingPickRows] = await pool.query(
+    `SELECT DISTINCT j.id
+       FROM print_jobs j
+       INNER JOIN scan_logs sl
+         ON sl.container_id = j.ref_id
+        AND sl.task_id = ?
+        AND COALESCE(sl.scan_purpose, 1) = 1
+        AND sl.source_container_id IS NOT NULL
+      WHERE j.ref_type = 'inventory_container'
+        AND j.status = 4
+      ORDER BY j.id ASC`,
+    [id],
+  )
+  task.awaitingPickPrintJobIds = awaitingPickRows.map(r => Number(r.id))
   task.directWaybillSummary = await queryTaskDirectWaybillSummary(pool, id)
+  const { listShipPhotosByTask } = require('./warehouse-tasks.ship-photos')
+  task.shipPhotos = await listShipPhotosByTask(pool, id)
   return task
 }
 
@@ -123,10 +242,12 @@ async function findMyTasks(scopeWarehouseIds = null) {
   }
   const [rows] = await pool.query(`
     SELECT wt.*,
+      COALESCE(NULLIF(wt.remark, ''), so.remark) AS effective_remark,
       COUNT(wti.id)                     AS item_count,
       COALESCE(SUM(wti.required_qty),0) AS total_required,
       COALESCE(SUM(wti.picked_qty),0)   AS total_picked
     FROM warehouse_tasks wt
+    LEFT JOIN sale_orders so ON so.id = wt.sale_order_id
     LEFT JOIN warehouse_task_items wti ON wti.task_id = wt.id
     WHERE wt.status IN (${WT_STATUS_PICK_POOL.join(',')}) AND wt.deleted_at IS NULL
       AND wt.cancel_requested_at IS NULL AND wt.adjustment_requested_at IS NULL${scopeSql}
@@ -136,6 +257,7 @@ async function findMyTasks(scopeWarehouseIds = null) {
   `, params)
   return rows.map(r => ({
     ...fmt(r),
+    remark: r.effective_remark || r.remark || null,
     itemCount:     Number(r.item_count),
     totalRequired: Number(r.total_required),
     totalPicked:   Number(r.total_picked),
@@ -185,7 +307,8 @@ async function listReturnOutPending({ scopeWarehouseIds = null, warehouseId = nu
       LEFT JOIN warehouse_task_items wti ON wti.task_id = wt.id
      WHERE wt.task_type IN ('purchase_return','sale_return_out')
        AND wt.status = ? AND wt.deleted_at IS NULL
-       AND wt.cancel_requested_at IS NULL${whereSql}
+       AND wt.cancel_requested_at IS NULL
+       AND wt.adjustment_requested_at IS NULL${whereSql}
      GROUP BY wt.id
      ORDER BY wt.priority ASC, wt.created_at ASC, wt.id ASC
      LIMIT ? OFFSET ?
@@ -196,8 +319,38 @@ async function listReturnOutPending({ scopeWarehouseIds = null, warehouseId = nu
       FROM warehouse_tasks wt
      WHERE wt.task_type IN ('purchase_return','sale_return_out')
        AND wt.status = ? AND wt.deleted_at IS NULL
-       AND wt.cancel_requested_at IS NULL${whereSql}
+       AND wt.cancel_requested_at IS NULL
+       AND wt.adjustment_requested_at IS NULL${whereSql}
   `, [WT_STATUS.SHIPPING, ...params])
+
+  const taskIds = rows.map(r => Number(r.id)).filter(n => Number.isSafeInteger(n) && n > 0)
+  const lockedBarcodesByTask = new Map()
+  const shipPhotoCountByTask = new Map()
+  if (taskIds.length) {
+    const [lockedRows] = await pool.query(
+      `SELECT locked_by_task_id, barcode
+         FROM inventory_containers
+        WHERE locked_by_task_id IN (?) AND deleted_at IS NULL
+        ORDER BY id ASC`,
+      [taskIds],
+    )
+    for (const r of lockedRows) {
+      const tid = Number(r.locked_by_task_id)
+      const listForTask = lockedBarcodesByTask.get(tid) || []
+      if (r.barcode) listForTask.push(String(r.barcode))
+      lockedBarcodesByTask.set(tid, listForTask)
+    }
+    const [photoRows] = await pool.query(
+      `SELECT task_id, COUNT(*) AS cnt
+         FROM warehouse_task_ship_photos
+        WHERE task_id IN (?)
+        GROUP BY task_id`,
+      [taskIds],
+    )
+    for (const r of photoRows) {
+      shipPhotoCountByTask.set(Number(r.task_id), Number(r.cnt || 0))
+    }
+  }
 
   const list = rows.map(r => ({
     id: Number(r.id),
@@ -211,6 +364,8 @@ async function listReturnOutPending({ scopeWarehouseIds = null, warehouseId = nu
     priority: Number(r.priority),
     itemCount: Number(r.item_count),
     totalRequired: Number(r.total_required),
+    lockedBarcodes: lockedBarcodesByTask.get(Number(r.id)) || [],
+    shipPhotoCount: shipPhotoCountByTask.get(Number(r.id)) || 0,
     createdAt: r.created_at,
   }))
   return { list, total: Number(total), page: current, pageSize: size }
@@ -234,6 +389,7 @@ async function findMyTaskSkuSummary(scopeWarehouseIds = null) {
       wti.color AS color,
       COALESCE(SUM(wti.required_qty),0) AS total_required,
       COALESCE(SUM(wti.picked_qty),0) AS total_picked,
+      MAX(CASE WHEN wt.priority = 1 THEN 1 ELSE 0 END) AS has_urgent,
       COUNT(DISTINCT COALESCE(
         CONCAT('sale:', NULLIF(wt.sale_order_id, 0)),
         CONCAT('return:', wt.task_type, ':', NULLIF(wt.return_id, 0)),
@@ -245,10 +401,12 @@ async function findMyTaskSkuSummary(scopeWarehouseIds = null) {
     WHERE wt.status IN (${WT_STATUS_PICK_POOL.join(',')})
       AND wt.deleted_at IS NULL
       AND wt.cancel_requested_at IS NULL
-      AND wt.adjustment_requested_at IS NULL${scopeSql}
+      AND wt.adjustment_requested_at IS NULL
+      AND wti.picked_qty < wti.required_qty${scopeSql}
     GROUP BY wti.product_id, wti.product_code, wti.product_name, wti.unit, wti.article_number, wti.spec, wti.color
+    HAVING COALESCE(SUM(wti.picked_qty),0) < COALESCE(SUM(wti.required_qty),0)
     ORDER BY
-      CASE WHEN COALESCE(SUM(wti.picked_qty),0) >= COALESCE(SUM(wti.required_qty),0) THEN 1 ELSE 0 END ASC,
+      CASE WHEN MAX(CASE WHEN wt.priority = 1 THEN 1 ELSE 0 END) = 1 THEN 0 ELSE 1 END ASC,
       wti.product_name ASC,
       wti.product_code ASC
   `, params)
@@ -262,6 +420,7 @@ async function findMyTaskSkuSummary(scopeWarehouseIds = null) {
     color: row.color || null,
     totalRequired: Number(row.total_required),
     totalPicked: Number(row.total_picked),
+    hasUrgent: Number(row.has_urgent) === 1,
     orderCount: Number(row.order_count),
     taskIds: [...new Set((Array.isArray(row.task_ids) ? row.task_ids : JSON.parse(row.task_ids || '[]'))
       .map((v) => Number(v))
@@ -270,7 +429,7 @@ async function findMyTaskSkuSummary(scopeWarehouseIds = null) {
   const taskIds = [...new Set(summaries.flatMap((summary) => summary.taskIds))]
   if (!taskIds.length) return summaries.map((summary) => ({ ...summary, taskOptions: [] }))
   const [taskRows] = await pool.query(`
-    SELECT wt.id, wt.task_no, wt.sale_order_no, wt.customer_name, wt.warehouse_name, wt.status
+    SELECT wt.id, wt.task_no, wt.sale_order_no, wt.customer_name, wt.warehouse_name, wt.status, wt.priority
     FROM warehouse_tasks wt
     WHERE wt.id IN (?) AND wt.deleted_at IS NULL
       AND wt.status IN (${WT_STATUS_PICK_POOL.join(',')})
@@ -284,6 +443,7 @@ async function findMyTaskSkuSummary(scopeWarehouseIds = null) {
     warehouseName: task.warehouse_name,
     status: Number(task.status),
     statusName: WT_STATUS_NAME[task.status] ?? String(task.status),
+    priority: Number(task.priority || 2),
   }]))
   return summaries.map((summary) => ({
     ...summary,

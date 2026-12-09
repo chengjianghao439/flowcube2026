@@ -736,10 +736,11 @@ test('Stage2-PR-B: PDA 盲扫上架与待上架清单、库内移库、按商品
   assert.match(networkBar, /usePdaSplitRecovery/)
   assert.match(networkBar, /totalPending/)
 
-  // 5) PDA 复核列表自动轮询与刷新按钮 + 打包待装商品进度 + 上架页待上架容器清单
-  const pdaCheck = fs.readFileSync(path.join(ROOT, 'frontend/src/pages/pda/check.tsx'), 'utf8')
-  assert.match(pdaCheck, /PdaRefreshButton/)
-  assert.match(pdaCheck, /refetchInterval/)
+  // 5) PDA 复核列表自动轮询与刷新按钮（已统一收口至分拣复核页 SortCheckPanel + sort.tsx） + 打包待装商品进度 + 上架页待上架容器清单
+  const pdaCheckPanel = fs.readFileSync(path.join(ROOT, 'frontend/src/pages/pda/SortCheckPanel.tsx'), 'utf8')
+  const pdaSort = fs.readFileSync(path.join(ROOT, 'frontend/src/pages/pda/sort.tsx'), 'utf8')
+  assert.match(pdaSort, /PdaRefreshButton/)
+  assert.match(pdaCheckPanel, /refetchInterval/)
   const pdaPack = fs.readFileSync(path.join(ROOT, 'frontend/src/pages/pda/pack.tsx'), 'utf8')
   assert.match(pdaPack, /PackSkuProgressCard/)
   const pdaPackComponents = fs.readFileSync(path.join(ROOT, 'frontend/src/pages/pda/pack/PackComponents.tsx'), 'utf8')
@@ -896,7 +897,7 @@ test('Round2-PR3: 迁移312/对账解锁/0应发社保/PDA与桌面原生守卫'
   // 3) PDA 待办与调拨方向隔离、塑料盒硬件返回、桌面打印 UTF-8/GB18030 解码、Android 插件加固
   const todoSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/pda/todo-counts.service.js'), 'utf8')
   assert.match(todoSrc, /cancel_requested_at IS NULL AND adjustment_requested_at IS NULL/)
-  assert.match(todoSrc, /\(\(status = 2 \$\{fromScope\.sql\}\) OR \(status = 3 \$\{toScope\.sql\}\)\)/)
+  assert.match(todoSrc, /\(\(status = 2 \$\{fromScope\.sql\}\) OR \(status = 3 \$\{toScope\.sql\}\)/)
   const plasticSrc = fs.readFileSync(path.join(ROOT, 'frontend/src/pages/pda/plastic-box.tsx'), 'utf8')
   assert.match(plasticSrc, /pda:hardware-back/)
   const ps1Src = fs.readFileSync(path.join(ROOT, 'desktop/lib/print-zpl-raw.ps1'), 'utf8')

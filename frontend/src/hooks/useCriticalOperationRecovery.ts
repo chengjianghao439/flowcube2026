@@ -36,7 +36,7 @@ interface Options {
   onFailed?: (record: RepackRecoveryRecord) => void
   onConfirmed?: (record: RepackRecoveryRecord, result: PlasticBoxRepackResult | null) => void
 }
-/** 首个 PC 试点：只接受塑料盒还原的原数字参数，恢复不会自动发 POST。 */
+/** 首个 PC 试点：只接受散件盒还原的原数字参数，恢复不会自动发 POST。 */
 export function useCriticalOperationRecovery(options: Options) {
   const accountId = useAuthStore(s => s.user?.id ?? null)
   const sessionGeneration = useAuthStore(s => s.sessionGeneration)
@@ -135,8 +135,8 @@ export function useCriticalOperationRecovery(options: Options) {
     try {
       const receipt = await getOperationRequestStatusApi(record.requestKey, record.action, captured.config)
       if (!captured.current()) return
-      if (receipt.resourceType != null && receipt.resourceType !== 'inventory_container') { noticeRecovery(record, { busy: false, message: '原操作结果对应的记录类型与原塑料盒不一致，结果仍待确认，请核对原操作' }); return }
-      if (receipt.resourceId != null && receipt.resourceId !== record.boxId) { noticeRecovery(record, { busy: false, message: '原操作结果对应的塑料盒与原盒不一致，请核对原操作' }); return }
+      if (receipt.resourceType != null && receipt.resourceType !== 'inventory_container') { noticeRecovery(record, { busy: false, message: '原操作结果对应的记录类型与原散件盒不一致，结果仍待确认，请核对原操作' }); return }
+      if (receipt.resourceId != null && receipt.resourceId !== record.boxId) { noticeRecovery(record, { busy: false, message: '原操作结果对应的散件盒与原盒不一致，请核对原操作' }); return }
       if (receipt.status === 'success' || receipt.status === 'failed') return finish(record, receipt.status, receipt.data)
       noticeRecovery(record, { busy: false, message: receipt.status === 'pending' ? '原操作仍在服务器处理中，请稍后查询' : '暂时查不到原提交，可能仍在处理或未送达；保留原身份' })
     } catch {

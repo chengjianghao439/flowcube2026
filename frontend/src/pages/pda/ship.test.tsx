@@ -18,15 +18,37 @@ import Page from './ship'
 
 const api = vi.hoisted(() => ({
   confirm: vi.fn(), pending: vi.fn(), ship: vi.fn(), task: vi.fn(), pkg: vi.fn(),
+  getPhotos: vi.fn(), uploadPhoto: vi.fn(), deletePhoto: vi.fn(), fetchPhotoBlob: vi.fn(),
   ok: vi.fn(), err: vi.fn(), warn: vi.fn(),
 }))
+
+const samplePhoto = (taskId = 21, id = 901) => ({
+  id,
+  taskId,
+  saleOrderId: null,
+  warehouseId: 1,
+  mimeType: 'image/jpeg',
+  byteSize: 12345,
+  sha256: `sha-${taskId}-${id}`,
+  remark: null,
+  uploadedBy: 1,
+  uploadedByName: '仓库员',
+  createdAt: '2026-12-09T00:00:00.000Z',
+})
 
 vi.mock('@/api/warehouse-tasks', () => ({
   getReturnOutPendingApi: api.pending,
   shipTaskApi: api.ship,
   getTaskByIdApi: api.task,
+  getTaskShipPhotosApi: api.getPhotos,
+  uploadTaskShipPhotoApi: api.uploadPhoto,
+  deleteTaskShipPhotoApi: api.deletePhoto,
+  fetchTaskShipPhotoBlobApi: api.fetchPhotoBlob,
 }))
-vi.mock('@/api/packages', () => ({ getPackageByBarcodeApi: api.pkg }))
+vi.mock('@/api/packages', () => ({
+  getPackageByBarcodeApi: api.pkg,
+  verifyPackageShipApi: vi.fn().mockResolvedValue({ verifiedCount: 1, totalActiveCount: 1, allVerified: true }),
+}))
 vi.mock('@/hooks/usePdaFeedback', () => ({
   usePdaFeedback: () => ({ flash: null, ok: api.ok, err: api.err, warn: api.warn }),
 }))
@@ -61,7 +83,11 @@ beforeEach(async () => {
     .mockResolvedValueOnce({ list: [task(1, 'WT-RET-A'), task(2, 'WT-RET-B')], total: 2, page: 1, pageSize: 100 })
     .mockResolvedValue({ list: [task(2, 'WT-RET-B')], total: 1, page: 1, pageSize: 100 })
   api.ship.mockImplementation(async (taskId: number) => ({ taskId }))
-  api.task.mockResolvedValue({ id: 1, status: 7, statusName: '已出库' })
+  api.task.mockResolvedValue({ id: 1, status: 6, statusName: '待出库', shipPhotos: [samplePhoto(1, 501)] })
+  api.getPhotos.mockResolvedValue([])
+  api.uploadPhoto.mockImplementation(async (taskId: number) => samplePhoto(taskId, 999))
+  api.deletePhoto.mockResolvedValue({ deleted: true, id: 901 })
+  api.fetchPhotoBlob.mockResolvedValue(new Blob(['img'], { type: 'image/jpeg' }))
   qc = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
   host = document.createElement('div')
   document.body.appendChild(host)
@@ -86,8 +112,9 @@ test('列表点「确认出库」后，待出库列表被重新拉取且 total �
   expect(shipButtons).toHaveLength(2)
 
   await act(async () => { (shipButtons[0] as HTMLButtonElement).click() })
-  // 点击后先弹出二次确认弹窗，未确认前不得直接出库
+  // 点击后先弹出二次确认弹窗，等待退货明细加载完成前不得直接出库
   expect(api.ship).not.toHaveBeenCalled()
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
   const dialog = document.querySelector('[role="dialog"]')
   expect(dialog).not.toBeNull()
   const confirmBtn = [...dialog!.querySelectorAll('button')].find(b => b.textContent?.includes('确认出库'))!
@@ -125,6 +152,7 @@ const twoBoxShipInfo = (scannedBarcode: string) => ({
   warehouseName: '第二仓',
   warehouseTaskStatus: 6,
   taskStatus: 6,
+  shipPhotos: [samplePhoto(21, 901)],
   packages: [
     {
       id: 101,
@@ -205,13 +233,41 @@ test('核对旧任务出库后再扫待打包的新任务仍显示待打包', as
 
 test('当前包裹不得用其它任务的成功回执显示完成页', async () => {
   api.ship.mockResolvedValue({taskId:199})
-  api.pkg.mockResolvedValue({warehouseTaskId:21,taskNo:'WT21',customerName:'测试',warehouseTaskStatus:6,packages:[]})
+  api.pkg.mockResolvedValue({warehouseTaskId:21,taskNo:'WT21',customerName:'测试',warehouseTaskStatus:6,packages:[],shipPhotos:[samplePhoto(21,901)]})
   await scanBox()
   const confirmBtn = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('确认本任务出库')) as HTMLButtonElement | undefined
   expect(confirmBtn?.disabled).toBe(false)
   await act(async () => { confirmBtn!.click() })
   await act(async () => { await new Promise(r => setTimeout(r, 10)) })
   expect(host.textContent).not.toContain('本任务出库完成')
+})
+
+test('未上传出库留证照片时禁止确认出库，上传照片后解锁确认按钮', async () => {
+  const noPhotoInfo = {
+    ...twoBoxShipInfo('L000001'),
+    packages: [twoBoxShipInfo('L000001').packages[0]],
+    shipPhotos: [],
+  }
+  api.pkg.mockResolvedValueOnce(noPhotoInfo)
+  await scanBox('L000001')
+
+  expect(host.textContent).toContain('必拍 · 至少 1 张')
+  const blockedBtn = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('请先拍照上传出库留证')) as HTMLButtonElement | undefined
+  expect(blockedBtn).toBeDefined()
+  expect(blockedBtn?.disabled).toBe(true)
+
+  const cameraInput = host.querySelector<HTMLInputElement>('[data-testid="ship-photo-camera-input"]')!
+  const fakeFile = new File([new Uint8Array([0xff, 0xd8, 0xff, 0xe0])], 'proof.jpg', { type: 'image/jpeg' })
+  Object.defineProperty(cameraInput, 'files', { value: [fakeFile], configurable: true })
+  await act(async () => {
+    cameraInput.dispatchEvent(new Event('change', { bubbles: true }))
+    await new Promise(r => setTimeout(r, 20))
+  })
+
+  expect(api.uploadPhoto).toHaveBeenCalledTimes(1)
+  const readyBtn = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('确认本任务出库')) as HTMLButtonElement | undefined
+  expect(readyBtn).toBeDefined()
+  expect(readyBtn?.disabled).toBe(false)
 })
 
 test('直连电子面单未取号时禁用确认出库，点击刷新变为已取号后展示单号并允许出库', async () => {

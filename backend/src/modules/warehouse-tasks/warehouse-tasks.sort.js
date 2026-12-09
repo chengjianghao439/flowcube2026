@@ -2,7 +2,7 @@ const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
 const sortingBinSvc = require('../sorting-bins/sorting-bins.service')
-const { isValidTransition, assertWarehouseTaskAction } = require('../../constants/warehouseTaskStatus')
+const { WT_STATUS, WT_STATUS_NAME, isValidTransition, assertWarehouseTaskAction } = require('../../constants/warehouseTaskStatus')
 const { WT_EVENT, record: recordEvent } = require('./warehouse-task-events.service')
 const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { logSideEffectFailure, assertTaskPickScanClosure, assertTaskScope } = require('./warehouse-tasks.helpers')
@@ -12,7 +12,7 @@ const { assertQtyPrecision } = require('../../utils/qtyPrecision')
 /**
  * A —— 该明细的**全部有效盒取货量**（含尚未扫标签分拣的那部分）。
  *
- * 口径：`scan_purpose=1`（取货扫码）且 `source_container_id` 非空（这批货确实是从塑料盒里
+ * 口径：`scan_purpose=1`（取货扫码）且 `source_container_id` 非空（这批货确实是从散件盒里
  * 取出来的）。归属绑定**当前任务**，不认容器上的历史 `source_ref_type`——容器被取消/归还后
  * 可合法作为普通整件再给下一个任务拣，那时它仍是历史取货来源，但已不是新任务的取货标签。
  *
@@ -43,9 +43,9 @@ async function pickLabelTotalQty(conn, taskId, productId) {
  * 同一容器多条 PICK 行时，直接 JOIN 会让 `sbi` 被重复累计、把 C 放大。
  */
 /**
- * 已通过容器条码（塑料盒取货标签 + 直接扫整箱 I 码）确认分拣的份额汇总。
- * - total: 全部容器码已确认分拣份额（塑料盒取货码 + 整箱码）
- * - label: 其中塑料盒取货码份额（source_container_id 非空）
+ * 已通过容器条码（散件盒取货标签 + 直接扫整箱 I 码）确认分拣的份额汇总。
+ * - total: 全部容器码已确认分拣份额（散件盒取货码 + 整箱码）
+ * - label: 其中散件盒取货码份额（source_container_id 非空）
  * - whole: 其中普通整箱码份额（source_container_id 为空）
  */
 async function confirmedContainerSortSummary(conn, taskId, productId) {
@@ -211,7 +211,7 @@ async function planPickCodeSortItem(conn, { taskRow, taskId, entry, itemMap, see
 
 /**
  * 一次批量写回 `sorted_qty`：按最终数量拼 `CASE id WHEN ? THEN ? ... END`，循环内**不**逐行 UPDATE
- *（批量写约束，见 AGENTS）。传空表示本次没有任何明细需要改——直接跳过，不发 `IN ()` 那种怪语句。
+ *（批量写约束，见 AGENTS）。传空表示本次没有任何明细需要改——直接跳过。
  */
 async function flushSortedQty(conn, taskId, qtyByItemId) {
   if (!qtyByItemId.size) return
@@ -226,16 +226,18 @@ async function flushSortedQty(conn, taskId, qtyByItemId) {
 }
 
 /**
- * 分拣完成，自动推进到「待复核」（3→4）
- * 接收已分拣的 item 列表，后端校验全部完成后自动推进
+ * 分拣入格与分拣完成（支持「边拣边分拣」）：
+ * - PICKING(2) 期间允许逐件把已拣货品扫入分拣格；仅当全部明细既已拣齐又已入格且无报缺挂起时，
+ *   完成拣货闭合并直接推进至「待复核(4)」。
+ * - SORTING(3) 期间沿用原逻辑，全部分拣入格后推进至「待复核(4)」。
  * @param {number} id - 任务ID
- * @param {Array<{itemId: number, sortedQty: number}>} [sortedItems] - 可选，逐件上报时传入；不传则视为整任务完成
+ * @param {Array<{itemId: number, sortedQty: number}>} [sortedItems] - 逐件上报时传入；不传仅限 SORTING(3) 整任务完成
  */
-async function sortTaskWithinTransaction(conn, id, sortedItems = null, { requestKey, userId, operatorName = null, scopeWarehouseIds = null, pdaWarehouseId = null } = {}) {
+async function sortTaskWithinTransaction(conn, id, sortedItems = null, { requestKey, userId, operatorName = null, scopeWarehouseIds = null, pdaWarehouseId = null, lockedSaleId = null } = {}) {
   const taskRow = await lockStatusRow(conn, {
     table: 'warehouse_tasks',
     id,
-    columns: 'id, task_no, task_type, status, sorting_bin_id, sorting_bin_code, cancel_requested_at, adjustment_requested_at, warehouse_id',
+    columns: 'id, task_no, task_type, sale_order_id, status, sorting_bin_id, sorting_bin_code, cancel_requested_at, adjustment_requested_at, shortage_reported_at, warehouse_id',
     entityName: '仓库任务',
   })
   assertTaskScope(taskRow, { scopeWarehouseIds, pdaWarehouseId })
@@ -246,7 +248,7 @@ async function sortTaskWithinTransaction(conn, id, sortedItems = null, { request
     throw new AppError('该任务有改单正在等待仓库确认，请先处理完成', 409)
   }
   // 幂等 begin/replay **必须先于状态规则**：分拣完成会把状态 CAS 成「待复核」，而
-  // assertWarehouseTaskAction('sortTask') 只允许「待分拣」——原键重放若被状态规则拦在前面，
+  // assertWarehouseTaskAction('sortTask') 只允许「拣货中/待分拣」——原键重放若被状态规则拦在前面，
   // PDA 丢响应后就永远查不回原回执，只能靠换新键重试（那反而有重复推进风险）。
   // 范围/设备仓、取消闸、改单闸仍在其之前，所以被拒路径拿不到任何回执、也不会留下记录。
   const requestState = await beginResourceOperationRequest(conn, {
@@ -265,15 +267,20 @@ async function sortTaskWithinTransaction(conn, id, sortedItems = null, { request
     throw new AppError('该任务尚未分配分拣格，请联系主管补分配，刷新后重新扫码', 409, 'SORTING_BIN_REQUIRED')
   }
 
-  await assertTaskPickScanClosure(conn, id)
+  const isPickingStage = Number(taskRow.status) === WT_STATUS.PICKING
+  if (!isPickingStage) {
+    await assertTaskPickScanClosure(conn, id)
+  } else if (sortedItems == null) {
+    throw new AppError('任务仍在拣货中，请逐件扫描已拣货品入格，不能直接整单完成分拣', 400)
+  }
 
   if (sortedItems != null && !Array.isArray(sortedItems)) {
     throw new AppError('分拣明细格式无效', 400)
   }
 
-  const assertLockedSortingBinOwned = async () => {
+  const assertLockedSortingBinOwned = async (expectedBinCode = null) => {
     const [[binRow]] = await conn.query(
-      'SELECT id, warehouse_id, status, current_task_id FROM sorting_bins WHERE id = ? FOR UPDATE',
+      'SELECT id, code, warehouse_id, status, current_task_id FROM sorting_bins WHERE id = ? FOR UPDATE',
       [taskRow.sorting_bin_id],
     )
     if (
@@ -282,8 +289,13 @@ async function sortTaskWithinTransaction(conn, id, sortedItems = null, { request
       || Number(binRow.current_task_id) !== Number(id)
       || Number(binRow.warehouse_id) !== Number(taskRow.warehouse_id)
     ) {
-      throw new AppError('分拣格归属与当前任务不一致，请刷新后重新核对分拣格', 409, 'SORTING_BIN_MISMATCH')
+      throw new AppError('分拣格归属与当前任务不一致，请刷新后重试', 409, 'SORTING_BIN_MISMATCH')
     }
+    const cleanBin = expectedBinCode == null ? '' : String(expectedBinCode).trim()
+    if (cleanBin && String(binRow.code).toUpperCase() !== cleanBin.toUpperCase()) {
+      throw new AppError(`放错格：本任务占用分拣格 ${binRow.code}，实扫 ${cleanBin}`, 409, 'SORTING_BIN_MISMATCH')
+    }
+    return binRow
   }
 
   if (Array.isArray(sortedItems)) {
@@ -296,9 +308,9 @@ async function sortTaskWithinTransaction(conn, id, sortedItems = null, { request
     if (pickCodeEntryCount > 1) {
       throw new AppError('一次只能提交一张取货码，请逐张分拣', 400, 'PICK_CODE_MULTIPLE_NOT_SUPPORTED')
     }
-    if (sortedItems.some(e => !e || e.containerId == null)) {
-      await assertLockedSortingBinOwned()
-    }
+    const lockedProductBin = sortedItems.some(e => !e || e.containerId == null)
+      ? await assertLockedSortingBinOwned()
+      : null
     const [taskItems] = await conn.query(
       'SELECT id, product_id, picked_qty, sorted_qty, allow_decimal_qty_snapshot FROM warehouse_task_items WHERE task_id=? FOR UPDATE',
       [id],
@@ -308,7 +320,7 @@ async function sortTaskWithinTransaction(conn, id, sortedItems = null, { request
     const seenItemIds = new Set()
     const seenContainerIds = new Set()
     for (const entry of sortedItems) {
-      // 取货码项：`{ containerId, binCode }`——服务端在同一事务内解析归属与份额
+      // 取货码/整箱码项：`{ containerId, binCode }`——服务端在同一事务内解析归属并登记入格
       if (entry && entry.containerId != null) {
         const planned = await planPickCodeSortItem(conn, {
           taskRow, taskId: id, entry, itemMap, seenContainerIds,
@@ -319,6 +331,10 @@ async function sortTaskWithinTransaction(conn, id, sortedItems = null, { request
       }
       const normalizedItemId = Number(entry?.itemId)
       const normalizedSortedQty = Number(entry?.sortedQty)
+      const entryBinCode = entry?.binCode == null ? '' : String(entry.binCode).trim()
+      if (entryBinCode && lockedProductBin && String(lockedProductBin.code).toUpperCase() !== entryBinCode.toUpperCase()) {
+        throw new AppError(`放错格：本任务占用分拣格 ${lockedProductBin.code}，实扫 ${entryBinCode}`, 409, 'SORTING_BIN_MISMATCH')
+      }
       if (!Number.isInteger(normalizedItemId) || normalizedItemId <= 0) {
         throw new AppError('分拣明细无效', 400)
       }
@@ -351,8 +367,15 @@ async function sortTaskWithinTransaction(conn, id, sortedItems = null, { request
           400,
         )
       }
-      // 绝对累计量 = 旧码份额 + 已确认容器份额（塑料盒取货码 + 已扫整箱码）⇒ 互不覆盖
+      // 绝对累计量 = 旧码份额 + 已确认容器份额（散件盒取货码 + 已扫整箱码）⇒ 互不覆盖
       const nextSortedQty = roundQty(normalizedSortedQty + confirmed.total)
+      if (nextSortedQty < Number(item.sorted_qty)) {
+        throw new AppError(
+          `该商品分拣进度已更新（当前已入格 ${Number(item.sorted_qty)}），请刷新后重扫，不能回退覆盖`,
+          409,
+          'SORT_QTY_REGRESSION',
+        )
+      }
       item.sorted_qty = nextSortedQty
       pendingSortedQty.set(normalizedItemId, nextSortedQty)
     }
@@ -376,12 +399,19 @@ async function sortTaskWithinTransaction(conn, id, sortedItems = null, { request
   }
 
   const [updatedItems] = await conn.query(
-    'SELECT picked_qty, sorted_qty FROM warehouse_task_items WHERE task_id=?',
+    'SELECT required_qty, picked_qty, sorted_qty FROM warehouse_task_items WHERE task_id=?',
     [id],
   )
-  const allSorted = updatedItems.every(i => Number(i.sorted_qty) >= Number(i.picked_qty))
+  const allPicked = updatedItems.length > 0 && updatedItems.every(i => Number(i.picked_qty) >= Number(i.required_qty))
+  const allSorted = isPickingStage
+    ? (allPicked && updatedItems.every(i => Number(i.sorted_qty) >= Number(i.required_qty)))
+    : updatedItems.every(i => Number(i.sorted_qty) >= Number(i.picked_qty))
   if (!allSorted) {
-    const done = updatedItems.filter(i => Number(i.sorted_qty) >= Number(i.picked_qty)).length
+    const done = updatedItems.filter(i =>
+      isPickingStage
+        ? (Number(i.required_qty) > 0 && Number(i.sorted_qty) >= Number(i.required_qty))
+        : Number(i.sorted_qty) >= Number(i.picked_qty),
+    ).length
     try {
       await recordEvent(conn, {
         taskId: id, taskNo: taskRow.task_no,
@@ -406,23 +436,49 @@ async function sortTaskWithinTransaction(conn, id, sortedItems = null, { request
     return payload
   }
 
+  if (isPickingStage) {
+    const { getPickingSaleId } = require('./warehouse-tasks.pick')
+    if (getPickingSaleId(taskRow) !== lockedSaleId) {
+      throw new AppError('拣货任务关联的销售单已变化，请刷新后核对', 409, 'WAREHOUSE_PICK_SALE_CHANGED')
+    }
+    await assertTaskPickScanClosure(conn, id)
+  }
+
+  // 分拣入格完成后进入「待复核(4)」：须由复核员逐件扫码确认商品无误后才能进入「待打包(5)」装箱。
+  const nextStatus = rule.toStatus
+
   await compareAndSetStatus(conn, {
     table: 'warehouse_tasks',
     id,
     fromStatus: taskRow.status,
-    toStatus: rule.toStatus,
+    toStatus: nextStatus,
     entityName: '仓库任务',
   })
 
+  if (isPickingStage && lockedSaleId != null) {
+    const saleSvc = require('../sale/sale.service')
+    await saleSvc.syncPickingByWarehouseTaskWithinTransaction(conn, lockedSaleId, {
+      taskId: Number(taskRow.id),
+      taskNo: taskRow.task_no,
+    })
+  }
+
   // 分拣格在此不释放：货物未装箱前会一直放在分拣格里，要到打包完成
-  // （packDoneWithinTransaction）才真正离开分拣格。这里提前释放会导致分拣格
-  // 在"分拣完成→打包完成"这段窗口期被系统当作空闲重新分配给别的任务，造成混货。
+  // （packDoneWithinTransaction）才真正离开分拣格。
   try {
+    if (isPickingStage) {
+      await recordEvent(conn, {
+        taskId: id, taskNo: taskRow.task_no,
+        eventType: WT_EVENT.PICKING_DONE,
+        fromStatus: taskRow.status,
+        toStatus: nextStatus,
+      })
+    }
     await recordEvent(conn, {
       taskId: id, taskNo: taskRow.task_no,
       eventType: WT_EVENT.SORT_DONE,
       fromStatus: taskRow.status,
-      toStatus: rule.toStatus,
+      toStatus: nextStatus,
       detail: { itemCount: updatedItems.length },
     })
   } catch (eventErr) {
@@ -433,7 +489,7 @@ async function sortTaskWithinTransaction(conn, id, sortedItems = null, { request
     })
   }
 
-  const payload = { allSorted: true }
+  const payload = { allSorted: true, status: nextStatus, statusName: WT_STATUS_NAME[nextStatus] }
   await completeOperationRequest(conn, requestState, {
     data: payload,
     message: '分拣完成，已进入待复核',
@@ -446,8 +502,20 @@ async function sortTaskWithinTransaction(conn, id, sortedItems = null, { request
 async function sortTask(id, sortedItems = null, { requestKey, userId, operatorName = null, scopeWarehouseIds = null, pdaWarehouseId = null } = {}) {
   const conn = await pool.getConnection()
   try {
+    const { getPickingSaleId, lockPickingSales } = require('./warehouse-tasks.pick')
+    const [[identity]] = await conn.query(
+      'SELECT task_type, sale_order_id, status, warehouse_id FROM warehouse_tasks WHERE id=? AND deleted_at IS NULL',
+      [id],
+    )
+    if (!identity) throw new AppError('仓库任务不存在', 404)
+    assertTaskScope(identity, { scopeWarehouseIds, pdaWarehouseId })
+    const lockedSaleId = Number(identity.status) === WT_STATUS.PICKING ? getPickingSaleId(identity) : null
     await conn.beginTransaction()
-    const payload = await sortTaskWithinTransaction(conn, id, sortedItems, { requestKey, userId, operatorName, scopeWarehouseIds, pdaWarehouseId })
+    // 边拣边分拣可能直达待复核并同步销售单：沿用全仓统一的「销售单 → 仓库任务」锁序
+    if (lockedSaleId != null) {
+      await lockPickingSales(conn, [lockedSaleId])
+    }
+    const payload = await sortTaskWithinTransaction(conn, id, sortedItems, { requestKey, userId, operatorName, scopeWarehouseIds, pdaWarehouseId, lockedSaleId })
     await conn.commit()
     return payload
   } catch (e) { await conn.rollback(); throw e }

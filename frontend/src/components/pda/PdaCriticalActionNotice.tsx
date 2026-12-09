@@ -31,8 +31,18 @@ export default function PdaCriticalActionNotice({
   const submitting = phase === 'submitting'
   const confirmingState = phase === 'confirming'
   const failed = Boolean(lastErrorMessage)
-  const original = pendingRecord?.metadata?.requestBody as { productId?: number; passedQty?: number; rejectedQty?: number; packages?: Array<{ qty: number }>; scans?: Array<{ barcode: string; countedQty?: number }> } | undefined
+  const original = pendingRecord?.metadata?.requestBody as {
+    productId?: number
+    qty?: number
+    passedQty?: number
+    passedPackages?: Array<{ qty: number }>
+    rejectedQty?: number
+    packages?: Array<{ qty: number }>
+    scans?: Array<{ barcode: string; countedQty?: number }>
+  } | undefined
   const originalPackages = Array.isArray(original?.packages) && original.packages.every(p => p && typeof p.qty === 'number' && Number.isFinite(p.qty)) ? original.packages : null
+  const originalReceiveQty = pendingRecord?.action.startsWith('return.receive.') && !originalPackages && original && typeof original.qty === 'number' && Number.isFinite(original.qty) ? original.qty : null
+  const originalPassedPackages = Array.isArray(original?.passedPackages) && original.passedPackages.every(p => p && typeof p.qty === 'number' && Number.isFinite(p.qty)) ? original.passedPackages : null
   const originalCheck = pendingRecord?.action.startsWith('return.check.') && original &&
     typeof original.passedQty === 'number' && Number.isFinite(original.passedQty) &&
     typeof original.rejectedQty === 'number' && Number.isFinite(original.rejectedQty) ? original : null
@@ -79,7 +89,14 @@ export default function PdaCriticalActionNotice({
           <p className="text-xs leading-5 [overflow-wrap:anywhere]">原上架：<span className="font-mono">{String(pendingRecord.metadata.containerBarcode || pendingRecord.metadata.containerId)}</span> → <span className="font-mono">{String(pendingRecord.metadata.locationCode || pendingRecord.metadata.locationId)}</span></p>
         )}
         {originalPackages && <p className="text-xs leading-5 tabular-nums [overflow-wrap:anywhere]">原收货：{String(pendingRecord?.metadata?.productName || `商品 #${original?.productId}`)} · {originalPackages.length} 箱 · 每箱数量 {originalPackages.map(p => p.qty).join('、')}</p>}
-        {originalCheck && <p className="text-xs leading-5 tabular-nums [overflow-wrap:anywhere]">原质检：{String(pendingRecord?.metadata?.productName || `商品 #${originalCheck.productId}`)} · 合格 {originalCheck.passedQty}、不合格 {originalCheck.rejectedQty}</p>}
+        {originalReceiveQty != null && <p className="text-xs leading-5 tabular-nums [overflow-wrap:anywhere]">原收货：{String(pendingRecord?.metadata?.productName || `商品 #${original?.productId}`)} · 实收数量 {originalReceiveQty}</p>}
+        {originalCheck && (
+          <p className="text-xs leading-5 tabular-nums [overflow-wrap:anywhere]">
+            原质检：{String(pendingRecord?.metadata?.productName || `商品 #${originalCheck.productId}`)} · 合格 {originalCheck.passedQty}
+            {originalPassedPackages ? `（${originalPassedPackages.length} 箱：${originalPassedPackages.map(p => p.qty).join('、')}）` : ''}
+            、不合格 {originalCheck.rejectedQty}
+          </p>
+        )}
         {originalScans && <p className="text-xs leading-5 tabular-nums [overflow-wrap:anywhere]">原盘点：{String(pendingRecord?.metadata?.productName || '')} · {originalScans.map(s => `${s.barcode} ×${s.countedQty ?? 1}`).join('；')}</p>}
       </div>
       {pendingRecord ? (

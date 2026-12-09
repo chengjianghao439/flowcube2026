@@ -85,7 +85,7 @@ for (const kind of ['error', 'undo']) for (const status of [400, 500]) {
     expect(calls.filter(config => config.url === `/scan-logs/${kind}`)).toHaveLength(1)
     await gunScan('I000123')
     expect(calls.filter(config => config.url === '/scan-logs')).toHaveLength(1)
-    expect(host.textContent).toContain('✓ 已拣 合成商品 ×3')
+    expect(host.textContent).toContain('已拣 合成商品 ×3')
     expect(host.querySelector('input')).toBeNull()
   })
 }
@@ -93,13 +93,15 @@ test('an unresolved optional error log does not keep picking busy; a later failu
   failureStatus = 0; failPick = true
   await gunScan('I000123')
   expect(releaseLog).toBeTypeOf('function')
-  const pickButton = [...host.querySelectorAll('button')].find(button => button.textContent?.includes('I000123')) as HTMLButtonElement
-  expect(pickButton.disabled).toBe(false)
+  const manualBtn = [...host.querySelectorAll('button')].find(button => button.textContent?.includes('手动输入')) as HTMLButtonElement
+  expect(manualBtn).toBeTruthy()
+  expect(manualBtn.disabled).toBe(false)
+  expect(host.textContent).not.toContain('正在处理扫码结果')
   await act(async () => { releaseLog?.(); releaseLog = undefined }); await settle()
   expect(document.querySelectorAll('.fc-toast')).toHaveLength(0)
   failPick = false
   // A different barcode exercises the next real keyboard scan without changing duplicate-scan policy.
   await gunScan('I000124')
   expect(calls.filter(config => config.url === '/scan-logs')).toHaveLength(2)
-  expect(host.textContent).toContain('✓ 已拣 合成商品 ×3')
+  expect(host.textContent).toContain('已拣 合成商品 ×3')
 })

@@ -70,8 +70,8 @@ async function renderList(order: TransferOrder) {
   qc.setQueryData(['pda-transfers'], state.list)
   await act(async () => root.render(<QueryClientProvider client={qc}><MemoryRouter initialEntries={['/pda/transfer']}><TransferList /><LocationProbe /></MemoryRouter></QueryClientProvider>))
 }
-const outboundButtons = () => Array.from(host.querySelectorAll('button')).filter(b => b.textContent === '调出仓扫码出库')
-const inboundButtons = () => Array.from(host.querySelectorAll('button')).filter(b => b.textContent === '调入仓扫码入库')
+const outboundButtons = () => Array.from(host.querySelectorAll('button')).filter(b => b.textContent?.includes('去出库'))
+const inboundButtons = () => Array.from(host.querySelectorAll('button')).filter(b => b.textContent?.includes('去入库'))
 
 test.each([
   ['普通部分出库', [[10, 5]]],

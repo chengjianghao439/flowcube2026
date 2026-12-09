@@ -58,6 +58,7 @@ export default function PdaScanner({
   const [processing, setProcessing] = useState(false)
   const [pendingKey, setPendingKey] = useState<string | null>(null)
   const [focusRequest, setFocusRequest] = useState(0)
+  const [scanPulse, setScanPulse] = useState<'ok' | 'err' | null>(null)
   const current = useRef({ disabled, resolution })
   current.current = { disabled, resolution }
   const mounted = useRef(true)
@@ -66,18 +67,37 @@ export default function PdaScanner({
   const manualEpoch = useRef(0)
   const manualOpen = useRef(false)
   const focusTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pulseTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const pending = useRef<{ requestKey: string; epoch: number; manual: boolean } | null>(null)
   const paused = disabled || processing || pendingKey !== null
+
+  const triggerScanPulse = useCallback((type: 'ok' | 'err') => {
+    if (!mounted.current) return
+    if (pulseTimer.current) clearTimeout(pulseTimer.current)
+    setScanPulse(type)
+    pulseTimer.current = setTimeout(() => {
+      if (mounted.current) setScanPulse(null)
+    }, type === 'err' ? 420 : 380)
+  }, [])
 
   useEffect(() => {
     const epochRef = manualEpoch
     mounted.current = true
+    const onFeedback = (event: Event) => {
+      const detail = (event as CustomEvent<{ type?: string }>).detail
+      if (detail?.type === 'ok' || detail?.type === 'err') {
+        triggerScanPulse(detail.type)
+      }
+    }
+    window.addEventListener('pda:scan-feedback', onFeedback)
     return () => {
       mounted.current = false
       epochRef.current++
+      window.removeEventListener('pda:scan-feedback', onFeedback)
       if (focusTimer.current) clearTimeout(focusTimer.current)
+      if (pulseTimer.current) clearTimeout(pulseTimer.current)
     }
-  }, [])
+  }, [triggerScanPulse])
 
   const closeManual = useCallback(() => {
     manualEpoch.current++
@@ -101,9 +121,14 @@ export default function PdaScanner({
     if (!result || !original || result.requestKey !== original.requestKey || original.epoch !== manualEpoch.current) return
     pending.current = null
     setPendingKey(null)
-    if (result.outcome === 'accepted') closeManual()
-    else if (original.manual) setFocusRequest(n => n + 1)
-  }, [closeManual])
+    if (result.outcome === 'accepted') {
+      triggerScanPulse('ok')
+      closeManual()
+    } else {
+      triggerScanPulse('err')
+      if (original.manual) setFocusRequest(n => n + 1)
+    }
+  }, [closeManual, triggerScanPulse])
 
   useEffect(() => { resolveManual(resolution) }, [resolution, resolveManual])
   useEffect(() => {
@@ -137,10 +162,14 @@ export default function PdaScanner({
       manualInputRef.current?.blur()
       resolveManual(current.current.resolution)
     } else if (result === 'rejected') {
+      triggerScanPulse('err')
       // 只有员工主动打开并提交的手输失败才重新聚焦；硬件失败不弹软键盘。
       if (source === 'manual') setFocusRequest(n => n + 1)
-    } else closeManual()
-  }, [onScan, closeManual, resolveManual])
+    } else {
+      if (result === 'accepted') triggerScanPulse('ok')
+      closeManual()
+    }
+  }, [onScan, closeManual, resolveManual, triggerScanPulse])
 
   // 手输框中的键盘事件由 hook 忽略；原生广播仍可完成扫码并退出手输模式。
   usePdaScanner({
@@ -182,32 +211,38 @@ export default function PdaScanner({
     <div>
       <div
         data-testid="pda-scan-area"
-        className={`flex items-center gap-2.5 rounded-2xl border px-3.5 py-2.5 shadow-sm transition-all motion-reduce:transition-none ${
-        paused
-          ? 'border-border bg-muted/50 opacity-80'
-          : manualMode
-            ? 'border-warning/50 bg-warning/[0.06]'
-            : 'border-primary/45 bg-primary/[0.04]'
-      }`}>
-        <span
-          aria-hidden="true"
-          className={`h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
-            manualMode && !paused ? 'hidden min-[400px]:flex' : 'flex'
-          } ${
-            paused
-              ? 'bg-muted text-muted-foreground'
-              : manualMode
-                ? 'bg-warning/15 text-warning-ink'
-                : 'bg-accent text-accent-foreground'
-          }`}
-        >
-          {paused
-            ? busy || processing ? <Loader2 className="h-5 w-5 motion-safe:animate-spin text-muted-foreground" /> : <PauseCircle className="h-5 w-5 text-muted-foreground" />
+        data-scan-pulse={scanPulse ?? undefined}
+        className={`flex min-h-[48px] items-center gap-2.5 rounded-xl border px-3 py-1 transition-all motion-reduce:transition-none ${
+          scanPulse === 'ok'
+            ? 'pda-scan-pulse-ok '
+            : scanPulse === 'err'
+              ? 'pda-scan-pulse-err '
+              : ''
+        }${
+          paused
+            ? 'border-border/70 bg-muted/60 opacity-80'
             : manualMode
-              ? <Keyboard className="h-5 w-5 text-warning-ink" />
-              : <ScanLine className="h-5 w-5 text-primary" />}
+              ? 'border-primary bg-background ring-2 ring-primary/15'
+              : 'border-border bg-muted/45 dark:bg-muted/35'
+        }`}
+      >
+        {/* 左侧状态图标（无嵌套方块底框；扫码就绪时右上角附带实时绿点） */}
+        <span aria-hidden="true" className="relative flex h-5 w-5 shrink-0 items-center justify-center">
+          {paused ? (
+            busy || processing
+              ? <Loader2 className="h-4 w-4 motion-safe:animate-spin text-primary" />
+              : <PauseCircle className="h-4 w-4 text-muted-foreground" />
+          ) : manualMode ? (
+            <Keyboard className="h-4 w-4 text-primary" />
+          ) : (
+            <>
+              <ScanLine className="h-5 w-5 text-primary" />
+              <span className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-success ring-2 ring-card" />
+            </>
+          )}
         </span>
 
+        {/* 中间主区：默认单行扫码提示 / 手输等宽输入框 / 暂停态文案 */}
         <div className="min-w-0 flex-1">
           {manualMode ? (
             <input
@@ -223,29 +258,22 @@ export default function PdaScanner({
                 if (e.key === 'Escape') exitManualMode()
               }}
               placeholder={manualEntryLabel ?? '输入条码后按回车'}
-              className="min-h-11 w-full rounded-sm bg-transparent text-sm text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring placeholder:text-muted-foreground"
+              className="min-h-11 w-full bg-transparent font-mono text-sm text-foreground outline-none placeholder:font-sans placeholder:text-muted-foreground"
               autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}
             />
           ) : paused ? (
-            <p role="status" className="break-words text-sm leading-5 text-muted-foreground">
+            <p role="status" className="break-words text-xs font-medium leading-5 text-muted-foreground">
               {busy || processing ? '正在处理扫码结果…' : disabledReason}
             </p>
           ) : (
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5">
-                <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full bg-success" />
-                <p className="break-words text-sm font-medium leading-5 text-foreground">
-                  {placeholder}
-                </p>
-              </div>
-              <p className="mt-0.5 text-xs leading-4 text-muted-foreground">
-                扫码枪就绪，直接扫描即可
-              </p>
-            </div>
+            <p className="break-words text-sm font-medium leading-5 text-foreground">
+              {placeholder}
+            </p>
           )}
         </div>
 
-        <div className="ml-auto flex shrink-0 items-center gap-2">
+        {/* 右侧操作：去嵌套边框，改用细分割线 + 紧凑操作按钮 */}
+        <div className="flex shrink-0 items-center gap-1">
           {manualMode ? (
             <>
               {manualValue.trim() && (
@@ -253,27 +281,36 @@ export default function PdaScanner({
                   type="button"
                   onClick={commitManual}
                   disabled={paused}
-                  className="min-h-11 min-w-11 rounded-xl bg-primary px-3 py-2 text-xs font-semibold text-primary-foreground motion-safe:active:scale-95 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="min-h-9 rounded-lg bg-primary px-3 py-1.5 text-xs font-semibold text-primary-foreground motion-safe:active:scale-95 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >确认</button>
               )}
               <button
                 type="button"
                 onClick={exitManualMode}
                 disabled={paused}
-                className="min-h-11 min-w-11 rounded-xl border border-border bg-background px-3 py-2 text-xs text-muted-foreground motion-safe:active:scale-95 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="min-h-11 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:text-foreground active:bg-muted/60 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >取消</button>
             </>
           ) : allowManualEntry ? (
-            <button
-              type="button"
-              onClick={enterManualMode}
-              disabled={paused}
-              className="min-h-11 rounded-xl border border-border bg-background px-3 py-2 text-xs font-medium text-muted-foreground motion-safe:active:scale-95 disabled:opacity-40 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >{manualEntryLabel ?? '手动输入'}</button>
+            <>
+              <span aria-hidden="true" className="h-5 w-px bg-border" />
+              <button
+                type="button"
+                onClick={enterManualMode}
+                disabled={paused}
+                className="inline-flex min-h-11 items-center gap-1 rounded-lg px-2 text-xs font-medium text-primary hover:bg-primary/10 active:bg-primary/15 transition-colors motion-reduce:transition-none disabled:opacity-40 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <Keyboard className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>{manualEntryLabel ?? '手动输入'}</span>
+              </button>
+            </>
           ) : (
-            <span className="inline-flex shrink-0 items-center rounded-full border border-border/80 bg-muted/70 px-2.5 py-1 text-xs font-medium text-muted-foreground whitespace-nowrap">
-              仅支持扫码枪
-            </span>
+            <>
+              <span aria-hidden="true" className="h-5 w-px bg-border" />
+              <span className="shrink-0 pl-1.5 text-xs text-muted-foreground whitespace-nowrap">
+                仅支持扫码枪
+              </span>
+            </>
           )}
         </div>
       </div>

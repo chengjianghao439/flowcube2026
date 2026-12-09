@@ -227,7 +227,7 @@ async function getCarriersExportPayload(query = {}) {
   })
 }
 
-/** 塑料盒 */
+/** 散件盒 */
 async function getPlasticBoxesExportPayload(query = {}) {
   const { list } = await collectExportRows(plasticBoxesService.findAll, { keyword: query.keyword || '', warehouseId: query.warehouseId, scopeWarehouseIds: query.scopeWarehouseIds })
   const rows = list.map(b => ({
@@ -242,8 +242,8 @@ async function getPlasticBoxesExportPayload(query = {}) {
     created_at: normalizeExportDateTime(b.createdAt),
   }))
   return buildExportPayload({
-    filenamePrefix: '塑料盒列表',
-    sheetName: '塑料盒',
+    filenamePrefix: '散件盒列表',
+    sheetName: '散件盒',
     columns: [
       { header: '盒条码', key: 'barcode', width: 18 },
       { header: '商品', key: 'product_name', width: 24 },

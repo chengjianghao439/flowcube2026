@@ -29,6 +29,7 @@ assert.equal(Number(process.env.DB_PORT), 3307, '必须走本机 3307')
 const {
   prepareSmokeContext, login, dbQuery, randomRef,
   createPurchaseOrder, confirmPurchaseOrder, createInboundTaskFromPurchase,
+  releaseSmokeTaskPickLabels,
 } = require('./helpers/smokeTestKit')
 const { acquireOwnPackageLabelPrinter, releaseOwnPackageLabelPrinter } = require('./helpers/ownedPrintFixture')
 
@@ -161,6 +162,7 @@ async function main() {
       [box])
     assert.ok(newI, '前置：应生成新 I')
 
+    await releaseSmokeTaskPickLabels(http, pool, sale.taskId, { token, headers: pdaHeaders() })
     assert.ok((await http.put(`/api/warehouse-tasks/${sale.taskId}/ready`, { token, headers: pdaHeaders() })).ok, '前置：ready 失败')
     const [tk] = await dbQuery(pool, 'SELECT sorting_bin_code FROM warehouse_tasks WHERE id=?', [sale.taskId])
     const sd = await http.put(`/api/warehouse-tasks/${sale.taskId}/sort-done`, {

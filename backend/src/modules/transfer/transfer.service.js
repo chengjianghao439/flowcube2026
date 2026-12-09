@@ -317,18 +317,28 @@ async function scanOut(id, { containerBarcode }, operator, requestKey, scopeWare
     // 先无锁读出容器所属商品，用于在锁容器前先取源仓维度锁——保证 stock→容器 的统一加锁
     // 顺序（与 putaway/出库一致），否则后面的 getAvailableStockForDecision(lock) 会先锁 stock、
     // 而此处已先锁了容器，与并发上架/出库 ABBA 死锁。
+    const { isInvalidatedOldContainer, UNRECOGNIZED_BARCODE_MESSAGE } = require('../../engine/containerEngine')
+    const isOldInvalid = (row) => typeof isInvalidatedOldContainer === 'function' && isInvalidatedOldContainer(row)
+    const unrecognizedMsg = UNRECOGNIZED_BARCODE_MESSAGE || '条码无法识别（已拆箱、已出库或已作废），请核实实物'
     const [[cPeek]] = await conn.query(
-      'SELECT product_id FROM inventory_containers WHERE barcode = ? AND deleted_at IS NULL',
+      'SELECT product_id, barcode, status, container_type FROM inventory_containers WHERE barcode = ? AND deleted_at IS NULL',
       [barcode],
     )
-    if (!cPeek) throw new AppError('库存条码不存在', 404)
+    if (!cPeek || isOldInvalid(cPeek)) throw new AppError(unrecognizedMsg, 404, 'BARCODE_UNRECOGNIZED')
     await lockStockDimension(conn, cPeek.product_id, fromWh)
 
     const [[c]] = await conn.query(
       'SELECT * FROM inventory_containers WHERE barcode = ? AND deleted_at IS NULL FOR UPDATE',
       [barcode],
     )
-    if (!c) throw new AppError('库存条码不存在', 404)
+    if (!c || isOldInvalid(c)) throw new AppError(unrecognizedMsg, 404, 'BARCODE_UNRECOGNIZED')
+    if (Number(c.container_type) === 2 || /^B/i.test(String(c.barcode || ''))) {
+      throw new AppError(
+        '散件盒不可直接跨仓调拨，请先在「拆合与散件盒 → 盒还原整件」还原为整件条码后再调拨',
+        400,
+        'TRANSFER_PLASTIC_BOX_FORBIDDEN',
+      )
+    }
     if (Number(c.warehouse_id) !== fromWh) throw new AppError('该库存条码不在本调拨单的调出仓库', 400)
     if (Number(c.status) !== CONTAINER_STATUS.ACTIVE) throw new AppError('该库存条码不是「在库」状态，无法调拨出库', 400)
     if (c.locked_by_task_id) throw new AppError('该库存条码已被其他任务锁定', 409)
@@ -429,18 +439,21 @@ async function scanIn(id, { containerBarcode, locationId }, operator, requestKey
     // 后单容器）。此前这里先锁容器、再在 syncStockFromContainers 里汇总锁 ACTIVE 范围，与上架的
     // 「先 stock 后容器」相反，且 scanIn 把 status 4→1 迁移会触发插入意向锁与间隙锁冲突，成环死锁
     // （审计 2026-08-30）。product_id/warehouse_id 是容器不可变字段，无锁预读安全。
+    const { isInvalidatedOldContainer, UNRECOGNIZED_BARCODE_MESSAGE } = require('../../engine/containerEngine')
+    const isOldInvalid = (row) => typeof isInvalidatedOldContainer === 'function' && isInvalidatedOldContainer(row)
+    const unrecognizedMsg = UNRECOGNIZED_BARCODE_MESSAGE || '条码无法识别（已拆箱、已出库或已作废），请核实实物'
     const [[cRef]] = await conn.query(
-      'SELECT product_id, warehouse_id FROM inventory_containers WHERE barcode = ? AND deleted_at IS NULL',
+      'SELECT product_id, warehouse_id, barcode, status, container_type FROM inventory_containers WHERE barcode = ? AND deleted_at IS NULL',
       [String(containerBarcode || '').trim()],
     )
-    if (!cRef) throw new AppError('库存条码不存在', 404)
+    if (!cRef || isOldInvalid(cRef)) throw new AppError(unrecognizedMsg, 404, 'BARCODE_UNRECOGNIZED')
     await lockStockDimension(conn, cRef.product_id, toWh)
 
     const [[c]] = await conn.query(
       'SELECT * FROM inventory_containers WHERE barcode = ? AND deleted_at IS NULL FOR UPDATE',
       [String(containerBarcode || '').trim()],
     )
-    if (!c) throw new AppError('库存条码不存在', 404)
+    if (!c || isOldInvalid(c)) throw new AppError(unrecognizedMsg, 404, 'BARCODE_UNRECOGNIZED')
     if (Number(c.transfer_order_id) !== Number(id) || Number(c.status) !== CONTAINER_STATUS.PENDING_PUTAWAY) {
       throw new AppError('该库存条码不是本调拨单的在途库存条码', 400)
     }

@@ -1,7 +1,7 @@
 const { Router } = require('express')
 const { z } = require('zod')
 const ctrl = require('./inventory.controller')
-const { authMiddleware, requirePermission } = require('../../middleware/auth')
+const { authMiddleware, requirePermission, requireAnyPermission } = require('../../middleware/auth')
 const { pdaSessionOptional } = require('../../middleware/pdaSession')
 const { PERMISSIONS } = require('../../constants/permissions')
 const { validateBody } = require('../../utils/route')
@@ -46,12 +46,21 @@ router.get('/replenishment',           requirePermission(PERMISSIONS.REPORT_VIEW
 router.get('/stock-policies',          requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.stockPolicies)
 router.put('/stock-policies',          requirePermission(PERMISSIONS.INVENTORY_ADJUST), validateBody(policiesSchema), ctrl.saveStockPolicies)
 router.get('/aging',                   requirePermission(PERMISSIONS.REPORT_VIEW), ctrl.inventoryAging)
-router.get('/aging/expiry',            requirePermission(PERMISSIONS.REPORT_VIEW), ctrl.expiryAlerts)
 router.get('/procurement-plan',        requirePermission(PERMISSIONS.REPORT_VIEW), ctrl.procurementPlan)
 router.get('/containers',              requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.containers)
-router.get('/containers/barcode/:bc',  pdaSessionOptional(), requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.containerByBarcode)
+router.get('/containers/barcode/:bc',  pdaSessionOptional(), requireAnyPermission([
+  PERMISSIONS.INVENTORY_VIEW,
+  PERMISSIONS.INVENTORY_CONTAINER_MOVE,
+  PERMISSIONS.INVENTORY_CONTAINER_SPLIT,
+  PERMISSIONS.STOCKCHECK_VIEW,
+  PERMISSIONS.INBOUND_PUTAWAY_EXECUTE,
+  PERMISSIONS.WAREHOUSE_TASK_PICK,
+  PERMISSIONS.TRANSFER_ORDER_EXECUTE,
+]), ctrl.containerByBarcode)
+router.get('/product-by-barcode/:bc',  pdaSessionOptional(), requireAnyPermission([PERMISSIONS.INVENTORY_VIEW, PERMISSIONS.INVENTORY_CONTAINER_MOVE]), ctrl.productByBarcode)
 // PDA 只读库存查询（按条码 / 按商品×仓库），复用 INVENTORY_VIEW，经 scopeFilter 做仓库数据权限过滤
 router.get('/query-by-barcode',        pdaSessionOptional(), requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.queryByBarcode)
+router.get('/query-by-location',       pdaSessionOptional(), requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.queryByLocation)
 router.get('/query-by-product',        pdaSessionOptional(), requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.queryByProduct)
 router.get('/containers/:id/logs',     requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.containerLogs)
 router.get('/stock',                   requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.stock)
@@ -65,6 +74,16 @@ router.put('/containers/:containerId/location',
   validateBody(z.object({ locationId: z.number().int().positive('locationId 必须为正整数') })),
   ctrl.assignContainerLocation
 )
+router.post('/containers/batch-move',
+  pdaSessionOptional(),
+  requirePermission(PERMISSIONS.INVENTORY_CONTAINER_MOVE),
+  validateBody(z.object({
+    containerIds: z.array(z.number().int().positive('库存条码 ID 须为正整数')).min(1, '请至少扫描 1 个库存条码').max(100, '单次最多移动 100 箱'),
+    locationId: z.number().int().positive('目标库位 ID 须为正整数'),
+    productId: z.number().int().positive('商品 ID 须为正整数').optional(),
+  })),
+  ctrl.batchMoveContainers,
+)
 router.post('/containers/:id/split',
   pdaSessionOptional(),
   requirePermission(PERMISSIONS.INVENTORY_CONTAINER_SPLIT),
@@ -75,6 +94,46 @@ router.post('/containers/:id/split',
     targetContainerId: z.number().int().positive().optional(),
   })),
   ctrl.splitContainer,
+)
+router.post('/containers/:id/split-cases',
+  pdaSessionOptional(),
+  requirePermission(PERMISSIONS.INVENTORY_CONTAINER_SPLIT),
+  validateBody(z.object({
+    perBoxQty: z.number().positive('每箱数量须大于 0').optional(),
+    boxCount: z.number().int().min(1, '箱数须为正整数').max(100, '单次最多拆 100 箱').optional(),
+    items: z.array(z.number().positive('每箱数量须大于 0')).min(1, '请填写至少 1 箱').max(100, '单次最多拆 100 箱').optional(),
+    remark: z.string().max(500).optional(),
+    printLabel: z.boolean().optional(),
+  }).refine(
+    (d) => (Array.isArray(d.items) && d.items.length > 0) || (d.perBoxQty != null && d.boxCount != null),
+    { message: '请填写每箱数量与箱数，或填写逐箱数量清单' },
+  )),
+  ctrl.splitContainerToCases,
+)
+router.post('/containers/merge-cases',
+  pdaSessionOptional(),
+  requirePermission(PERMISSIONS.INVENTORY_CONTAINER_SPLIT),
+  validateBody(z.object({
+    sourceContainerIds: z.array(z.number().int().positive('库存条码 ID 须为正整数')).min(2, '请至少扫描 2 个待合并的整件条码').max(50, '单次最多合并 50 箱'),
+    locationId: z.number().int().positive('库位 ID 须为正整数').nullable().optional(),
+    remark: z.string().max(500).optional(),
+    printLabel: z.boolean().optional(),
+  })),
+  ctrl.mergeContainersToCases,
+)
+router.get('/containers/pending-confirm',
+  pdaSessionOptional(),
+  requireAnyPermission([PERMISSIONS.INVENTORY_CONTAINER_SPLIT, PERMISSIONS.INVENTORY_VIEW]),
+  ctrl.pendingConfirmContainers,
+)
+router.post('/containers/confirm-barcode',
+  pdaSessionOptional(),
+  requirePermission(PERMISSIONS.INVENTORY_CONTAINER_SPLIT),
+  validateBody(z.object({
+    barcode: z.string().trim().min(1, '请扫描新条码').max(100),
+    locationId: z.number().int().positive('库位 ID 须为正整数').nullable().optional(),
+  })),
+  ctrl.confirmSplitBarcode,
 )
 
 module.exports = router

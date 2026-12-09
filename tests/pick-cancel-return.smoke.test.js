@@ -24,6 +24,7 @@ assert.equal(process.env.DB_HOST, '127.0.0.1', '必须走本机回环')
 const {
   prepareSmokeContext, login, dbQuery, randomRef,
   createPurchaseOrder, confirmPurchaseOrder, createInboundTaskFromPurchase,
+  releaseSmokeTaskPickLabels,
 } = require('./helpers/smokeTestKit')
 const { acquireOwnPackageLabelPrinter, releaseOwnPackageLabelPrinter } = require('./helpers/ownedPrintFixture')
 
@@ -163,7 +164,10 @@ async function main() {
     return { id, code, status: 1 }
   }
 
-  const readyApi = (taskId) => http.put(`/api/warehouse-tasks/${taskId}/ready`, { token, headers: pdaHeaders() })
+  const readyApi = async (taskId) => {
+    await releaseSmokeTaskPickLabels(http, pool, taskId, { token, headers: pdaHeaders() })
+    return http.put(`/api/warehouse-tasks/${taskId}/ready`, { token, headers: pdaHeaders() })
+  }
   const sortDoneRaw = (taskId, items, k) =>
     http.put(`/api/warehouse-tasks/${taskId}/sort-done`, {
       token, headers: { ...pdaHeaders(), ...(k ? { 'X-Request-Key': k } : {}) }, json: { items },

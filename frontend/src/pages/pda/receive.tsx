@@ -1,43 +1,66 @@
-import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
 /**
- * PDA 收货 — 支持按产品逐箱录入并批量打印库存条码
+ * PDA 收货 — 按商品逐箱录入并批量打印库存条码
  */
 import { useMemo, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Layers,
+  Package,
+  Plus,
+  Trash2,
+  Warehouse,
+} from 'lucide-react'
 import { getInboundTaskByIdApi, receiveInboundApi } from '@/api/inbound-tasks'
 import type { InboundTask, ReceivePackageResult, ReceiveParams } from '@/types/inbound-tasks'
-import PdaHeader from '@/components/pda/PdaHeader'
+import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
+import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaCard from '@/components/pda/PdaCard'
 import PdaFlash from '@/components/pda/PdaFlash'
+import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
+import PdaManualPrintButton from '@/components/pda/PdaManualPrintButton'
+import PdaDialog from '@/components/pda/PdaDialog'
 import { PdaTaskState } from '@/components/pda/PdaTaskState'
 import { PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
+import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
 import { useProductQtyPolicies } from '@/hooks/useProductQtyPolicies'
+import { parseBarcode } from '@/utils/barcode'
 import { qty } from '@/lib/format'
 import { qtyStep, quantityInputError, roundQuantity } from '@/lib/qtyStep'
-
+import type { StatusTone } from '@/lib/statusTone'
 import PdaInboundReceiptNotice from '@/components/pda/PdaInboundReceiptNotice'
 import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
+
+const RECEIPT_TONE: Record<number, StatusTone> = {
+  1: 'draft',
+  2: 'active',
+  3: 'active',
+  4: 'success',
+  5: 'danger',
+}
 
 interface ProductSummary {
   productId: number
   productCode: string | null
+  productBarcode: string | null
+  articleNumber: string | null
   productName: string
   unit: string | null
   orderedQty: number
   receivedQty: number
   remainingQty: number
   purchaseRefs: string[]
-  /** 多单位（文档03 Phase4b）：主辅助单位名 + 率，配了才有值。按箱快捷录入用，率由系统给定不可改 */
+  /** 多单位：主辅助单位名 + 换算率，配了才有值。按箱快捷录入用，率由系统给定不可改 */
   boxUnit: string | null
   boxRate: number | null
-  batchManaged: boolean
-  shelfLifeDays: number | null
 }
 
 /** 该商品「按箱收货」的每箱预填件数：仅当配了整数率 > 1 的辅助单位；否则空串（逐件录入） */
@@ -61,6 +84,8 @@ function groupProducts(task: InboundTask): ProductSummary[] {
     map.set(item.productId, {
       productId: item.productId,
       productCode: item.productCode,
+      productBarcode: item.productBarcode ?? null,
+      articleNumber: item.articleNumber ?? null,
       productName: item.productName,
       unit: item.unit,
       orderedQty: roundQuantity(item.orderedQty),
@@ -69,8 +94,6 @@ function groupProducts(task: InboundTask): ProductSummary[] {
       purchaseRefs: [purchaseRef],
       boxUnit: item.boxUnit ?? null,
       boxRate: item.boxRate ?? null,
-      batchManaged: !!item.batchManaged,
-      shelfLifeDays: item.shelfLifeDays ?? null,
     })
   }
   return [...map.values()]
@@ -82,7 +105,7 @@ function parseQty(value: string): number {
   return Number(value.trim().replace(/,/g, ''))
 }
 
-function ProductCard({
+function ProductRow({
   product,
   active,
   onClick,
@@ -91,23 +114,55 @@ function ProductCard({
   active: boolean
   onClick: () => void
 }) {
+  const done = product.remainingQty <= 0
   return (
-    <PdaCard active={active} onClick={onClick} className="w-full text-left">
-      <div className="space-y-2">
-        <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0">
-            <PdaProductIdentity code={product.productCode} name={product.productName} view="overview" />
-          </div>
-          <span className={`shrink-0 rounded-[6px] px-2 py-0.5 text-xs font-semibold tabular-nums ${product.remainingQty > 0 ? 'bg-accent text-accent-foreground' : 'bg-success/10 text-success-ink'}`}>
-            剩余 {product.remainingQty}
-          </span>
-        </div>
-        <div className="flex items-center justify-between text-xs tabular-nums text-muted-foreground">
-          <span>应到 {product.orderedQty}</span>
-          <span>已收 {product.receivedQty}</span>
+    <button
+      type="button"
+      onClick={onClick}
+      aria-pressed={active}
+      className={`flex min-h-[56px] w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${
+        active
+          ? 'bg-primary/5'
+          : done
+            ? 'bg-muted/20 opacity-75'
+            : 'bg-card hover:bg-muted/30 active:bg-muted/50'
+      }`}
+    >
+      <div className="flex min-w-0 flex-1 items-start gap-2.5">
+        <span className="mt-1 shrink-0" aria-hidden="true">
+          {done ? (
+            <CheckCircle2 className="h-4 w-4 text-success-ink" />
+          ) : active ? (
+            <span className="flex h-4 w-4 items-center justify-center rounded-full bg-primary/15">
+              <span className="h-2 w-2 rounded-full bg-primary" />
+            </span>
+          ) : (
+            <span className="block h-4 w-4 rounded-full border border-border bg-background" />
+          )}
+        </span>
+        <div className="min-w-0 flex-1">
+          <PdaProductIdentity code={product.productCode} name={product.productName} view="overview" />
         </div>
       </div>
-    </PdaCard>
+
+      <div className="shrink-0 text-right tabular-nums">
+        <span
+          className={`inline-block rounded-md px-2 py-0.5 text-xs font-semibold ${
+            done
+              ? 'bg-success/10 text-success-ink'
+              : active
+                ? 'bg-primary text-primary-foreground'
+                : 'bg-primary/10 text-primary'
+          }`}
+        >
+          {done ? '已收满' : `余 ${qty(product.remainingQty)}`}
+        </span>
+        <p className="mt-0.5 text-[11px] text-muted-foreground">
+          {qty(product.receivedQty)} / {qty(product.orderedQty)}
+          {product.unit ? ` ${product.unit}` : ''}
+        </p>
+      </div>
+    </button>
   )
 }
 
@@ -118,6 +173,7 @@ function ReceiveEditor({
   submitting,
   onChangeBox,
   onAddBox,
+  onFillRemaining,
   onBatchBoxes,
   onRemoveBox,
 }: {
@@ -127,138 +183,250 @@ function ReceiveEditor({
   submitting: boolean
   onChangeBox: (index: number, value: string) => void
   onAddBox: () => void
+  onFillRemaining: () => void
   onBatchBoxes: (count: number, perBox: string) => void
   onRemoveBox: (index: number) => void
 }) {
+  const [batchOpen, setBatchOpen] = useState(() => Boolean(product.boxRate && product.boxRate > 1))
   const [batchCount, setBatchCount] = useState('')
   const [batchPerBox, setBatchPerBox] = useState(() => boxFill(product))
+  const parsedBatchCount = Math.floor(Number(batchCount))
+  const parsedBatchPerBox = parseQty(batchPerBox)
+  const batchValid =
+    Number.isInteger(parsedBatchCount) &&
+    parsedBatchCount >= 1 &&
+    parsedBatchCount <= 100 &&
+    Number.isFinite(parsedBatchPerBox) &&
+    parsedBatchPerBox > 0
+  const batchPreviewTotal = batchValid ? roundQuantity(parsedBatchCount * parsedBatchPerBox) : 0
+  const batchOverRemaining = batchValid && batchPreviewTotal > product.remainingQty
   const parsedBoxes = boxes.map(parseQty).filter(q => Number.isFinite(q) && q > 0)
   const totalQty = roundQuantity(parsedBoxes.reduce((sum, q) => sum + q, 0))
   const remainingAfter = roundQuantity(product.remainingQty - totalQty)
   const overReceived = remainingAfter < 0
+  const isSingleFull = boxes.length === 1 && parsedBoxes.length === 1 && totalQty === product.remainingQty
 
   return (
-    <PdaCard active className="space-y-4">
-      <div>
-        <PdaProductIdentity code={product.productCode} name={product.productName} view="detail" />
-        <div className="mt-2 flex flex-wrap gap-3 text-xs tabular-nums text-muted-foreground">
-          <span>应到 {product.orderedQty}</span>
-          <span>已收 {product.receivedQty}</span>
-          <span className="font-semibold text-primary">剩余 {product.remainingQty}</span>
+    <PdaCard className="space-y-3.5">
+      {/* 当前商品身份 + 剩余待收 */}
+      <div className="border-b border-border/60 pb-3">
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0 flex-1">
+            <PdaProductIdentity code={product.productCode} name={product.productName} view="detail" />
+          </div>
+          <div className="shrink-0 text-right tabular-nums">
+            <p className="text-[11px] text-muted-foreground">待收数量</p>
+            <p className="text-xl font-bold leading-tight text-primary">
+              {qty(product.remainingQty)}
+              {product.unit ? <span className="ml-0.5 text-xs font-medium text-muted-foreground">{product.unit}</span> : null}
+            </p>
+          </div>
         </div>
-        <p className="mt-2 text-xs text-muted-foreground">来源采购单：{product.purchaseRefs.join('、')}</p>
+
+        <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs tabular-nums text-muted-foreground">
+          <span>应到 {qty(product.orderedQty)}</span>
+          <span>已收 {qty(product.receivedQty)}</span>
+          <span className="min-w-0 [overflow-wrap:anywhere]">采购单 {product.purchaseRefs.join('、')}</span>
+        </div>
+
         {product.boxRate && product.boxRate > 1 && (
-          <div className="mt-2 rounded-md bg-primary/5 px-2.5 py-1.5 text-xs text-primary">
-            按{product.boxUnit}收货：1 {product.boxUnit} = {product.boxRate} {product.unit}；每箱已预填 {product.boxRate}，实收不足可改本箱件数（箱规由系统设定，现场不可改）
+          <div className="mt-2.5 flex items-start gap-2 rounded-xl bg-primary/5 px-3 py-2 text-xs text-primary">
+            <Package className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span className="leading-relaxed">
+              1 {product.boxUnit} = {product.boxRate} {product.unit}，每箱已预填 {product.boxRate}，实收不足可直接修改本箱件数
+            </span>
           </div>
         )}
       </div>
 
-      <div className="space-y-2">
-        <div className="flex items-center justify-between">
-          <p className="text-sm font-medium text-foreground">逐箱数量</p>
-          <Button className="min-h-11 px-3" type="button" size="lg" variant="outline" onClick={onAddBox} disabled={submitting}>+ 增加一箱</Button>
+      {/* 逐箱数量区 */}
+      <div className="space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-xs font-semibold text-muted-foreground">逐箱数量</p>
+          <div className="flex items-center gap-1.5">
+            {!isSingleFull && product.remainingQty > 0 && (
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={onFillRemaining}
+                className="inline-flex min-h-8 items-center rounded-lg border border-primary/30 bg-primary/5 px-2.5 text-xs font-medium text-primary transition-colors motion-reduce:transition-none hover:bg-primary/10 active:bg-primary/15 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                一箱收完 ({qty(product.remainingQty)})
+              </button>
+            )}
+            <button
+              type="button"
+              aria-expanded={batchOpen}
+              disabled={submitting}
+              onClick={() => setBatchOpen(o => !o)}
+              className={`inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition-colors motion-reduce:transition-none disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                batchOpen
+                  ? 'border-primary/30 bg-primary/5 text-primary'
+                  : 'border-border bg-muted/40 text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              <Layers className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>等量批量</span>
+              {batchOpen ? <ChevronUp className="h-3 w-3" aria-hidden="true" /> : <ChevronDown className="h-3 w-3" aria-hidden="true" />}
+            </button>
+          </div>
         </div>
 
-        <div className="flex items-center gap-1.5 rounded-lg border border-border/70 bg-muted/20 p-2">
-          <Input
-            type="number"
-            inputMode="numeric"
-            min="1"
-            max="200"
-            data-scanner-manual="true"
-            aria-label="快捷批量箱数"
-            placeholder="箱数"
-            value={batchCount}
-            disabled={submitting}
-            onChange={e => setBatchCount(e.target.value)}
-            className="min-h-10 w-16 px-2 text-center font-mono tabular-nums"
-          />
-          <span className="text-xs text-muted-foreground">箱 ×</span>
-          <Input
-            type="number"
-            inputMode={allowDecimal ? 'decimal' : 'numeric'}
-            min="0"
-            step={qtyStep(allowDecimal)}
-            data-scanner-manual="true"
-            aria-label="快捷每箱件数"
-            placeholder="每箱数"
-            value={batchPerBox}
-            disabled={submitting}
-            onChange={e => setBatchPerBox(e.target.value)}
-            className="min-h-10 min-w-0 flex-1 px-2 text-right font-mono tabular-nums"
-          />
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="min-h-10 shrink-0 px-2.5"
-            disabled={submitting}
-            onClick={() => {
-              const count = Math.floor(Number(batchCount))
-              const perBoxQty = parseQty(batchPerBox)
-              if (!Number.isInteger(count) || count < 1 || count > 200 || !Number.isFinite(perBoxQty) || perBoxQty <= 0) return
-              onBatchBoxes(count, batchPerBox.trim())
-              setBatchCount('')
-            }}
-          >
-            批量填入
-          </Button>
-        </div>
+        {/* 可折叠的一体式等量批量公式框 */}
+        {batchOpen && (
+          <div className="overflow-hidden rounded-xl border border-border bg-background/70">
+            <div className="grid grid-cols-[1fr_auto_1fr] items-stretch">
+              <label className="flex cursor-text flex-col justify-between px-3 py-2 transition-colors motion-reduce:transition-none focus-within:bg-primary/5">
+                <span className="text-[11px] font-medium text-muted-foreground">箱数</span>
+                <div className="mt-1 flex items-baseline gap-1">
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    min="1"
+                    max="100"
+                    data-scanner-manual="true"
+                    aria-label="快捷批量箱数"
+                    placeholder="0"
+                    value={batchCount}
+                    disabled={submitting}
+                    onChange={e => setBatchCount(e.target.value)}
+                    className="w-full min-w-0 bg-transparent font-mono text-lg font-semibold tabular-nums text-foreground placeholder:text-muted-foreground/45 focus:outline-none disabled:opacity-50"
+                  />
+                  <span className="shrink-0 text-xs text-muted-foreground">箱</span>
+                </div>
+              </label>
 
+              <div className="flex items-center justify-center border-x border-border/60 bg-muted/30 px-2.5 text-sm font-medium text-muted-foreground select-none" aria-hidden="true">
+                ×
+              </div>
+
+              <label className="flex cursor-text flex-col justify-between px-3 py-2 transition-colors motion-reduce:transition-none focus-within:bg-primary/5">
+                <span className="text-[11px] font-medium text-muted-foreground">每箱数量</span>
+                <div className="mt-1 flex items-baseline gap-1">
+                  <input
+                    type="number"
+                    inputMode={allowDecimal ? 'decimal' : 'numeric'}
+                    min="0"
+                    step={qtyStep(allowDecimal)}
+                    data-scanner-manual="true"
+                    aria-label="快捷每箱件数"
+                    placeholder="0"
+                    value={batchPerBox}
+                    disabled={submitting}
+                    onChange={e => setBatchPerBox(e.target.value)}
+                    className="w-full min-w-0 bg-transparent font-mono text-lg font-semibold tabular-nums text-foreground placeholder:text-muted-foreground/45 focus:outline-none disabled:opacity-50"
+                  />
+                  <span className="shrink-0 text-xs text-muted-foreground">{product.unit || '件'}</span>
+                </div>
+              </label>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 border-t border-border/60 bg-muted/30 px-3 py-2">
+              <p className={`min-w-0 text-xs tabular-nums [overflow-wrap:anywhere] ${batchOverRemaining ? 'font-medium text-destructive-ink' : 'text-muted-foreground'}`}>
+                {batchValid ? (
+                  batchOverRemaining
+                    ? `共 ${qty(batchPreviewTotal)}${product.unit ? ` ${product.unit}` : ''}，超出待收 +${qty(roundQuantity(batchPreviewTotal - product.remainingQty))}`
+                    : `将生成 ${parsedBatchCount} 箱 · 共 ${qty(batchPreviewTotal)}${product.unit ? ` ${product.unit}` : ''}`
+                ) : (
+                  '输入箱数与每箱数后一键填入'
+                )}
+              </p>
+              <Button
+                type="button"
+                size="sm"
+                className="min-h-8 shrink-0 px-3.5 text-xs font-semibold"
+                disabled={submitting || !batchValid}
+                onClick={() => {
+                  if (!batchValid) return
+                  onBatchBoxes(parsedBatchCount, batchPerBox.trim())
+                  setBatchCount('')
+                  setBatchOpen(false)
+                }}
+              >
+                填入
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {/* 逐箱输入列表 */}
         <div className="space-y-2">
           {boxes.map((value, index) => (
             <div key={index} className="flex items-center gap-2">
-              <div className="w-12 shrink-0 text-xs tabular-nums text-muted-foreground">箱 {index + 1}</div>
-              <Input quantity aria-label={`箱 ${index + 1} 数量`} data-scanner-manual="true"
-                type="number"
-                inputMode={allowDecimal ? 'decimal' : 'numeric'}
-                min="0"
-                step={qtyStep(allowDecimal)}
-                value={value}
-                disabled={submitting}
-                onChange={e => onChangeBox(index, e.target.value)}
-                placeholder="输入本箱数量"
-                className="min-h-11 min-w-0 flex-1 font-mono tabular-nums"
-              />
-              <Button className="min-h-11 shrink-0 px-3"
-                type="button"
-                variant="ghost"
-                size="lg"
-                onClick={() => onRemoveBox(index)}
-                disabled={submitting || boxes.length === 1}
-              >
-                删除
-              </Button>
+              <span className="flex min-h-11 w-12 shrink-0 items-center justify-center rounded-xl bg-muted/50 text-xs font-medium tabular-nums text-muted-foreground">
+                箱 {index + 1}
+              </span>
+              <div className="relative min-w-0 flex-1">
+                <Input
+                  quantity
+                  aria-label={`箱 ${index + 1} 数量`}
+                  data-scanner-manual="true"
+                  type="number"
+                  inputMode={allowDecimal ? 'decimal' : 'numeric'}
+                  min="0"
+                  step={qtyStep(allowDecimal)}
+                  value={value}
+                  disabled={submitting}
+                  onChange={e => onChangeBox(index, e.target.value)}
+                  placeholder="输入本箱数量"
+                  className={`min-h-11 w-full font-mono text-base font-semibold tabular-nums ${product.unit ? 'pr-10' : ''}`}
+                />
+                {product.unit && (
+                  <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">
+                    {product.unit}
+                  </span>
+                )}
+              </div>
+              {boxes.length > 1 && (
+                <button
+                  type="button"
+                  aria-label={`删除箱 ${index + 1}`}
+                  onClick={() => onRemoveBox(index)}
+                  disabled={submitting}
+                  className="flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-xl text-muted-foreground transition-colors motion-reduce:transition-none hover:bg-destructive/10 hover:text-destructive-ink active:bg-destructive/15 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <Trash2 className="h-4 w-4" aria-hidden="true" />
+                </button>
+              )}
             </div>
           ))}
         </div>
+
+        <button
+          type="button"
+          onClick={onAddBox}
+          disabled={submitting}
+          className="flex min-h-10 w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-border bg-transparent text-xs font-medium text-muted-foreground transition-colors motion-reduce:transition-none hover:border-primary/40 hover:bg-primary/5 hover:text-primary active:bg-primary/10 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>增加一箱</span>
+        </button>
       </div>
 
-      <div className="rounded-xl border border-border bg-muted/20 px-3 py-3 text-sm tabular-nums">
-        <div className="flex items-center justify-between">
-          <span className="text-muted-foreground">本次打印箱数</span>
-          <span className="font-semibold text-foreground">{parsedBoxes.length}</span>
-        </div>
-        <div className="mt-1 flex items-center justify-between">
-          <span className="text-muted-foreground">本次收货数量</span>
-          <span className="font-semibold text-foreground">
-            {totalQty}{product.unit ? ` ${product.unit}` : ''}
+      {/* 紧凑核算底栏（无嵌套卡片） */}
+      <div className="border-t border-border/60 pt-3 space-y-2 text-xs tabular-nums">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-muted-foreground">
+            本次 <strong className="font-semibold text-foreground">{parsedBoxes.length}</strong> 箱 · 共{' '}
+            <strong className="font-semibold text-foreground">
+              {totalQty}{product.unit ? ` ${product.unit}` : ''}
+            </strong>
             {product.boxRate && product.boxRate > 1 && totalQty > 0 && (
-              <span className="ml-1 text-xs font-normal text-muted-foreground">
+              <span className="ml-1 font-normal text-muted-foreground">
                 （{totalQty % product.boxRate === 0 ? `${totalQty / product.boxRate} ${product.boxUnit}` : `≈${(totalQty / product.boxRate).toFixed(2)} ${product.boxUnit}`}）
               </span>
             )}
           </span>
+          <div className="flex items-center gap-1.5">
+            <span className="text-muted-foreground">{overReceived ? '超出剩余' : '提交后剩余'}</span>
+            <span className={`font-semibold ${overReceived ? 'text-destructive-ink' : remainingAfter === 0 && totalQty > 0 ? 'text-success-ink' : 'text-foreground'}`}>
+              {qty(Math.abs(remainingAfter))}{overReceived ? ` ${product.unit || '件'}` : ''}
+            </span>
+          </div>
         </div>
-        <div className="mt-1 flex items-center justify-between">
-          <span className="text-muted-foreground">{overReceived ? '超出剩余' : '提交后剩余'}</span>
-          <span className={`font-semibold ${overReceived ? 'text-destructive-ink' : 'text-foreground'}`}>
-            {qty(Math.abs(remainingAfter))}{overReceived ? ` ${product.unit || '件'}` : ''}
-          </span>
-        </div>
+
         {overReceived && (
-          <p className="mt-2 rounded-lg bg-destructive/10 px-2.5 py-1.5 text-xs font-medium text-destructive-ink">
+          <p className="rounded-xl border border-destructive/25 bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive-ink">
             本次数量已超出剩余应收（剩余 {qty(product.remainingQty)}），系统不允许超收，请修改箱数后再登记。
           </p>
         )}
@@ -267,25 +435,67 @@ function ReceiveEditor({
   )
 }
 
-function ReceiveRunner({ task, readError, onRetry }: { task: InboundTask; readError: boolean; onRetry: () => void }) {
+interface ReceiveReceiptBanner {
+  productName: string
+  barcodes: Array<{ barcode: string; qty: number }>
+  printJobIds: number[]
+}
+
+function ReceiveRunner({
+  task,
+  readError,
+  refreshing,
+  onRetry,
+  lastReceipt,
+  onReceipt,
+}: {
+  task: InboundTask
+  readError: boolean
+  refreshing: boolean
+  onRetry: () => void
+  lastReceipt: ReceiveReceiptBanner | null
+  onReceipt: (receipt: ReceiveReceiptBanner | null) => void
+}) {
   const navigate = useNavigate()
   const qc = useQueryClient()
   const { flash, ok, err, warn } = usePdaFeedback()
   const products = useMemo(() => groupProducts(task), [task])
   const selectableProducts = useMemo(() => products.filter(product => product.remainingQty > 0), [products])
+  const totalOrdered = useMemo(
+    () => roundQuantity(products.reduce((s, p) => s + p.orderedQty, 0)),
+    [products],
+  )
+  const totalReceived = useMemo(
+    () => roundQuantity(products.reduce((s, p) => s + p.receivedQty, 0)),
+    [products],
+  )
   const [selectedProductId, setSelectedProductId] = useState<number | null>(selectableProducts[0]?.productId ?? null)
   const [boxes, setBoxes] = useState<string[]>([boxFill(selectableProducts[0] ?? null)])
   const [submitting, setSubmitting] = useState(false)
   // 重复扫码防护：后端在 30 秒时间窗里发现同商品、同箱数、同总量的重复提交会返回 409
   // DUPLICATE_SCAN_CONFIRM_REQUIRED，这里进入待确认状态，再点一次带 confirmDuplicate 放行。
-  // 本地无法自行判断（前端每次提交都是新的 requestKey，看不到别人/上一次的提交），必须由后端发起。
   const [duplicateArmed, setDuplicateArmed] = useState<{ productId: number; qty: number } | null>(null)
-  // 批次/效期采集：批次管理商品自动展开并标明必填，避免先提交被打回再展开
-  const [batchOpen, setBatchOpen] = useState(() => !!selectableProducts[0]?.batchManaged)
+  const [scannedBarcodes, setScannedBarcodes] = useState<Record<number, string>>({})
+  const [clearConfirmOpen, setClearConfirmOpen] = useState(false)
   const [summaryOpen, setSummaryOpen] = useState(() => products.length === 0)
-  const [batchNo, setBatchNo] = useState('')
-  const [mfgDate, setMfgDate] = useState('')
-  const [expDate, setExpDate] = useState('')
+  const [putawayWarnOpen, setPutawayWarnOpen] = useState(false)
+  const [printedJobIds, setPrintedJobIds] = useState<Set<number>>(() => new Set())
+  const pendingPrintJobIds = useMemo(
+    () => [...new Set([...(task.awaitingPrintJobIds ?? []), ...(lastReceipt?.printJobIds ?? [])].map(Number).filter(n => Number.isSafeInteger(n) && n > 0))],
+    [task.awaitingPrintJobIds, lastReceipt],
+  )
+  const unprintedJobIds = useMemo(
+    () => pendingPrintJobIds.filter(id => !printedJobIds.has(id)),
+    [pendingPrintJobIds, printedJobIds],
+  )
+  const markJobsPrinted = (ids: number[]) => {
+    if (!ids.length) return
+    setPrintedJobIds(prev => {
+      const next = new Set(prev)
+      for (const id of ids) next.add(id)
+      return next
+    })
+  }
   const receiveAction = useCriticalPdaAction<ReceivePackageResult>({
     action: `inbound.receive.${task.id}`,
     label: `收货单 ${task.taskNo}`,
@@ -293,16 +503,25 @@ function ReceiveRunner({ task, readError, onRetry }: { task: InboundTask; readEr
       await qc.invalidateQueries({ queryKey: ['pda-inbound-task', task.id] })
       await qc.invalidateQueries({ queryKey: ['pda-inbound-tasks'] })
       await qc.invalidateQueries({ queryKey: ['pda-putaway-tasks'] })
+      const printIds = Array.isArray(data?.printJobIds) ? data.printJobIds : []
+      if (printIds.length > 0 || (data?.containers?.length ?? 0) > 0) {
+        onReceipt({
+          productName: data?.productName || activeProduct?.productName || '收货条码',
+          barcodes: (data?.containers ?? []).map((c) => ({
+            barcode: c.containerCode || `#${c.containerId}`,
+            qty: Number(c.qty ?? 0),
+          })),
+          printJobIds: printIds,
+        })
+      }
       if (ctx.recovered) {
         resetBoxes(1)
         setDuplicateArmed(null)
-        // 断网重连后自动核实出来的成功，没有原始响应里的容器/打印数量，不编造具体数字
-        ok('收货已确认成功，任务状态已更新。')
+        ok(printIds.length > 0 ? '收货已确认成功，请点击下方「打印收货标签」出纸。' : '收货已确认成功，任务状态已更新。')
         return
       }
       const count = data.containers?.length ?? 0
-      const printCount = data.printJobIds?.length ?? 0
-      ok(`已生成 ${count} 个条码${printCount > 0 ? `，${printCount} 条已提交打印` : ''}`)
+      ok(`已登记 ${count} 个条码${printIds.length > 0 ? '，请点击下方「打印收货标签」出纸' : ''}`)
       const printIssues = [
         data.noPrinterCount ? `${data.noPrinterCount} 个条码${data.printFailedCount === undefined ? '未打印' : '无可用打印机'}` : '',
         data.printFailedCount ? `${data.printFailedCount} 个条码打印准备失败` : '',
@@ -317,7 +536,6 @@ function ReceiveRunner({ task, readError, onRetry }: { task: InboundTask; readEr
   })
 
   const activeProduct = selectableProducts.find(product => product.productId === selectedProductId) ?? null
-  // 「只能整数」的商品把收货数量框的 step 切成 1（迁移 254）；服务端同样会拦
   const allowDecimalOf = useProductQtyPolicies(activeProduct ? [activeProduct.productId] : [])
   const activeAllowDecimal = activeProduct ? allowDecimalOf(activeProduct.productId) : true
   const liveParsedBoxes = useMemo(() => boxes.map(parseQty).filter(q => Number.isFinite(q) && q > 0), [boxes])
@@ -327,16 +545,42 @@ function ReceiveRunner({ task, readError, onRetry }: { task: InboundTask; readEr
   const submitDisabled = submitting || receiveAction.submitBlocked || readError || liveOverReceived
 
   function resetBoxes(defaultCount = 1, fill = '') {
+    setDuplicateArmed(null)
     setBoxes(Array.from({ length: defaultCount }, () => fill))
   }
 
-  function selectProduct(productId: number | null) {
+  function selectProduct(productId: number | null, opts?: { blankBoxes?: boolean }) {
+    setDuplicateArmed(null)
     setSelectedProductId(productId)
     const nextProduct = selectableProducts.find(x => x.productId === productId) ?? null
-    // 按箱收货：切到配了辅助单位的商品时，第一箱预填箱规（每箱件数），率由系统给定不可改（文档03 Phase4b）
-    resetBoxes(1, boxFill(nextProduct))
-    // 切换商品即重置批次录入；批次管理商品自动展开引导必填
-    setBatchNo(''); setMfgDate(''); setExpDate(''); setBatchOpen(!!nextProduct?.batchManaged)
+    resetBoxes(1, opts?.blankBoxes ? '' : boxFill(nextProduct))
+  }
+
+  function handleScanProduct(raw: string): PdaScanOutcome {
+    const trimmed = raw.trim()
+    if (!trimmed || submitting || receiveAction.submitBlocked || readError) return 'ignored'
+    const upper = trimmed.toUpperCase()
+    const parsed = parseBarcode(trimmed)
+    const matched = products.find(p =>
+      (p.productBarcode && p.productBarcode.trim().toUpperCase() === upper)
+      || (p.productCode && p.productCode.trim().toUpperCase() === upper)
+      || (p.articleNumber && p.articleNumber.trim().toUpperCase() === upper)
+      || (parsed.type === 'product' && p.productId === Number(parsed.id)),
+    )
+    if (!matched) {
+      err('该商品不在本收货单中，请核对实物与单据')
+      return 'rejected'
+    }
+    if (matched.remainingQty <= 0) {
+      warn(`${matched.productName} 已完成收货，无需重复登记`)
+      return 'rejected'
+    }
+    setScannedBarcodes(prev => ({ ...prev, [matched.productId]: trimmed }))
+    if (matched.productId !== selectedProductId) {
+      selectProduct(matched.productId)
+    }
+    ok(`已核对商品：${matched.productName}`)
+    return 'accepted'
   }
 
   function submitReceive() {
@@ -346,8 +590,6 @@ function ReceiveRunner({ task, readError, onRetry }: { task: InboundTask; readEr
       return
     }
 
-    // 先按原始输入逐箱校验：非空但解析不出合法正数或小数位超限时，明确提示是哪一箱有问题，
-    // 不要静默丢弃——否则用户会以为提交了 3 箱，实际只提交了 2 箱。
     const parsedBoxes = boxes.map((value, index) => ({ index, raw: value.trim(), qty: parseQty(value) }))
     for (const box of parsedBoxes) {
       if (box.raw === '') continue
@@ -365,6 +607,14 @@ function ReceiveRunner({ task, readError, onRetry }: { task: InboundTask; readEr
     const normalizedBoxes = parsedBoxes.filter(box => Number.isFinite(box.qty) && box.qty > 0)
     if (normalizedBoxes.length === 0) {
       err('请至少填写一箱数量')
+      return
+    }
+    if (parsedBoxes.some(box => box.raw === '')) {
+      err('存在未填写数量的空白箱，请填完或删除空箱后再登记')
+      return
+    }
+    if (normalizedBoxes.length > 100) {
+      err('单次最多录入 100 箱，请分批登记')
       return
     }
 
@@ -399,8 +649,8 @@ function ReceiveRunner({ task, readError, onRetry }: { task: InboundTask; readEr
     setSubmitting(true)
     const requestBody: ReceiveParams = {
       productId: product.productId, packages: pkgs.map(box => ({ qty: box.qty })),
-      confirmDuplicate: confirmDuplicate || undefined, batchNo: batchNo.trim() || undefined,
-      mfgDate: mfgDate || undefined, expDate: expDate || undefined,
+      confirmDuplicate: confirmDuplicate || undefined,
+      scannedBarcode: scannedBarcodes[product.productId] || undefined,
     }
     void receiveAction.run(
       (requestKey, config, metadata) => receiveInboundApi(task.id, metadata!.requestBody as ReceiveParams, requestKey, config),
@@ -409,18 +659,17 @@ function ReceiveRunner({ task, readError, onRetry }: { task: InboundTask; readEr
       setDuplicateArmed(null)
       if (result.kind === 'success') {
         if (roundQuantity(product.remainingQty - totalQty) > 0) {
-          resetBoxes(1, boxFill(product))   // 继续收同商品：预填箱规（文档03 Phase4b）
+          resetBoxes(1, boxFill(product))
         } else {
-          // 本商品收完：收货页已无扫码框，自动切到下一个还没收完的商品，免去现场再点一次卡片。
-          // 用 selectableProducts 的旧快照挑选，必须排除刚收完的这个（它的 remainingQty 还没刷新）；
-          // 全部收完时退回空态，文案提示可继续上架。
           const next = selectableProducts.find(
             item => item.productId !== product.productId && item.remainingQty > 0,
           ) ?? null
-          selectProduct(next?.productId ?? null)
+          selectProduct(next?.productId ?? null, { blankBoxes: true })
+          if (next) {
+            warn(`已收满上一商品，已自动切换至「${next.productName}」，请核对实物后再登记`)
+          }
         }
       } else {
-        // 原输入与原请求一起冻结，不清空或换键。
         warn('网络中断，收货结果待确认。请先确认刚才那次是否成功，再决定是否重试。')
       }
     }).catch((error: unknown) => {
@@ -429,7 +678,7 @@ function ReceiveRunner({ task, readError, onRetry }: { task: InboundTask; readEr
       if (code === 'DUPLICATE_SCAN_CONFIRM_REQUIRED') {
         receiveAction.clearError()
         setDuplicateArmed({ productId: product.productId, qty: totalQty })
-        warn(`${message}——再次点击"打印并登记"确认提交`)
+        warn(`${message}——再次点击「确认收货登记」确认提交`)
         return
       }
       setDuplicateArmed(null)
@@ -439,6 +688,8 @@ function ReceiveRunner({ task, readError, onRetry }: { task: InboundTask; readEr
     })
   }
 
+  const waitingCount = task.putawaySummary?.waitingContainers ?? 0
+
   return (
     <div className="flex min-h-screen flex-col bg-background">
       <PdaHeader
@@ -446,16 +697,67 @@ function ReceiveRunner({ task, readError, onRetry }: { task: InboundTask; readEr
         subtitle={task.supplierName ?? undefined}
         backLabel="← 收货订单"
         onBack={() => navigate('/pda/inbound')}
-        right={(task.putawaySummary?.waitingContainers ?? 0) > 0 ? (
-          <Button type="button" size="sm" variant="outline" onClick={() => navigate(`/pda/putaway/${task.id}`)}>
-            去上架 ({task.putawaySummary?.waitingContainers})
-          </Button>
-        ) : <span className="text-xs text-muted-foreground">收货</span>}
+        progress={totalOrdered > 0 ? { current: totalReceived, total: totalOrdered, label: '整单收货进度' } : undefined}
+        right={(
+          <div className="flex items-center gap-1.5">
+            {waitingCount > 0 && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="whitespace-nowrap px-2.5"
+                onClick={() => {
+                  if (unprintedJobIds.length > 0) {
+                    setPutawayWarnOpen(true)
+                  } else {
+                    navigate(`/pda/putaway/${task.id}`)
+                  }
+                }}
+              >
+                去上架 ({waitingCount})
+              </Button>
+            )}
+            <PdaRefreshButton loading={refreshing} onRefresh={onRetry} />
+          </div>
+        )}
       />
       <PdaFlash flash={flash} />
 
-      <div className="flex-1 overflow-y-auto px-4 py-4 max-w-md mx-auto w-full space-y-4">
+      <div className="mx-auto w-full max-w-md flex-1 overflow-y-auto px-4 py-3.5 space-y-3.5">
         {readError && <PdaQueryError onRetry={onRetry} />}
+        {pendingPrintJobIds.length > 0 && (
+          <PdaCard className="border-success/35 bg-success/10 space-y-2.5">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-success-ink">
+                  {lastReceipt ? `收货已登记 · ${lastReceipt.productName}` : `本单还有 ${pendingPrintJobIds.length} 张收货标签待打印`}
+                </p>
+                {lastReceipt && lastReceipt.barcodes.length > 0 && (
+                  <p className="mt-0.5 text-xs text-muted-foreground tabular-nums">
+                    {lastReceipt.barcodes.map(b => `${b.barcode}（${qty(b.qty)}）`).join('、')}
+                  </p>
+                )}
+              </div>
+              {lastReceipt && (
+                <button
+                  type="button"
+                  onClick={() => onReceipt(null)}
+                  className="shrink-0 text-xs text-muted-foreground hover:text-foreground"
+                >
+                  清除提示
+                </button>
+              )}
+            </div>
+            <PdaManualPrintButton
+              jobIds={pendingPrintJobIds}
+              label="打印收货标签"
+              onPrinted={(res) => {
+                markJobsPrinted([...(res.releasedIds ?? []), ...(res.alreadyQueuedIds ?? [])])
+                onRetry()
+              }}
+            />
+          </PdaCard>
+        )}
         <PdaCriticalActionNotice
           blockedReason={receiveAction.blockedReason}
           pendingRecord={receiveAction.pendingRecord}
@@ -476,62 +778,75 @@ function ReceiveRunner({ task, readError, onRetry }: { task: InboundTask; readEr
           onClear={() => receiveAction.clearPending()}
           onDismissError={() => receiveAction.clearError()}
         />
-        <PdaCard className="p-0 overflow-hidden">
+
+        {/* 紧凑单据摘要条 */}
+        <PdaCard padding="sm" className="p-0 overflow-hidden">
           <button
             type="button"
             aria-expanded={summaryOpen}
             onClick={() => setSummaryOpen(o => !o)}
-            className="flex min-h-11 w-full items-center justify-between gap-2 px-4 py-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="flex min-h-11 w-full items-center justify-between gap-2 px-3.5 py-2 text-left transition-colors motion-reduce:transition-none hover:bg-muted/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
-                <span className="min-w-0 font-medium text-foreground break-words">{task.warehouseName ?? '—'}</span>
-                <span className="text-muted-foreground">{task.receiptStatus?.label ?? task.statusName}</span>
-              </div>
-              <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs tabular-nums text-muted-foreground">
-                <span>已打印 <strong className="font-semibold text-foreground">{task.printSummary?.success ?? 0}</strong></span>
-                <span>待上架 <strong className="font-semibold text-foreground">{task.putawaySummary?.waitingContainers ?? 0}</strong></span>
-                <span>已上架 <strong className="font-semibold text-foreground">{task.putawaySummary?.storedContainers ?? 0}</strong></span>
-              </div>
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+              <span className="inline-flex min-w-0 items-center gap-1 font-medium text-foreground [overflow-wrap:anywhere]">
+                <Warehouse className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                <span>{task.warehouseName ?? '—'}</span>
+              </span>
+              <SoftStatusLabel
+                label={task.receiptStatus?.label ?? task.statusName}
+                tone={RECEIPT_TONE[task.status] ?? 'draft'}
+              />
             </div>
-            <span className="shrink-0 text-xs font-medium text-muted-foreground whitespace-nowrap">
-              {summaryOpen ? '▲ 收起' : '▼ 详情'}
+            <span className="inline-flex shrink-0 items-center gap-1 text-xs text-muted-foreground tabular-nums">
+              {(task.printSummary?.awaitingPrint ?? 0) > 0 && (
+                <>
+                  <span className="font-semibold text-warning-ink">待打 {task.printSummary?.awaitingPrint}</span>
+                  <span>·</span>
+                </>
+              )}
+              <span>打印 {task.printSummary?.success ?? 0}</span>
+              <span>·</span>
+              <span>待上架 {waitingCount}</span>
+              {summaryOpen
+                ? <ChevronUp className="ml-0.5 h-3.5 w-3.5" aria-hidden="true" />
+                : <ChevronDown className="ml-0.5 h-3.5 w-3.5" aria-hidden="true" />}
             </span>
           </button>
           {summaryOpen && (
-            <div className="border-t border-border px-4 pb-3.5 pt-3 space-y-3">
-              <div className="space-y-1.5 text-xs">
-                <p className="text-muted-foreground">仓库：{task.warehouseName ?? '—'}</p>
-                <p className="text-muted-foreground">关联采购：{task.purchaseOrderNo ?? '混合采购单'}</p>
-                <p className="text-muted-foreground">收货状态：{task.receiptStatus?.label ?? task.statusName}</p>
-                <p className="text-muted-foreground">打印 {task.printStatus?.label ?? '—'} · 上架 {task.putawayStatus?.label ?? '—'}</p>
+            <div className="border-t border-border/60 px-3.5 pb-3 pt-2.5 space-y-2.5">
+              <div className="grid grid-cols-3 divide-x divide-border/60 py-1 text-center tabular-nums">
+                <div>
+                  <p className="text-[11px] text-muted-foreground">已打印</p>
+                  <p className="mt-0.5 text-sm font-semibold text-foreground">{task.printSummary?.success ?? 0}</p>
+                </div>
+                <div>
+                  <p className="text-[11px] text-muted-foreground">待上架</p>
+                  <p className="mt-0.5 text-sm font-semibold text-foreground">{waitingCount}</p>
+                </div>
+                <div>
+                  <p className="text-[11px] text-muted-foreground">已上架</p>
+                  <p className="mt-0.5 text-sm font-semibold text-foreground">{task.putawaySummary?.storedContainers ?? 0}</p>
+                </div>
               </div>
-              <div className="grid grid-cols-3 gap-2 rounded-xl bg-muted/30 p-2.5 text-center tabular-nums">
-                <div>
-                  <p className="text-xs text-muted-foreground">已打印</p>
-                  <p className="mt-0.5 text-base font-semibold text-foreground">{task.printSummary?.success ?? 0}</p>
-                </div>
-                <div>
-                  <p className="text-xs text-muted-foreground">待上架</p>
-                  <p className="mt-0.5 text-base font-semibold text-foreground">{task.putawaySummary?.waitingContainers ?? 0}</p>
-                </div>
-                <div>
-                  <p className="text-xs text-muted-foreground">已上架</p>
-                  <p className="mt-0.5 text-base font-semibold text-foreground">{task.putawaySummary?.storedContainers ?? 0}</p>
-                </div>
+              <div className="border-t border-border/60 pt-2 space-y-1 text-xs text-muted-foreground">
+                <p className="[overflow-wrap:anywhere]">关联采购：{task.purchaseOrderNo ?? '混合采购单'}</p>
+                <p>打印 {task.printStatus?.label ?? '—'} · 上架 {task.putawayStatus?.label ?? '—'}</p>
               </div>
             </div>
           )}
         </PdaCard>
 
-        <div className="space-y-2">
-          <div className="flex items-center justify-between">
-            <p className="text-sm font-medium text-foreground">待收商品</p>
-            <span className="text-xs tabular-nums text-muted-foreground">{selectableProducts.length} 个待收 SKU</span>
+        {/* 待收商品：单列表卡片，选中轻底高亮，不与下方录入卡形成双蓝框 */}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between px-1">
+            <p className="text-xs font-semibold text-muted-foreground">待收商品</p>
+            <span className="text-xs tabular-nums text-muted-foreground">
+              {selectableProducts.length} / {products.length} 种待收
+            </span>
           </div>
-          <div className="space-y-2">
+          <div className="overflow-hidden rounded-2xl border border-border bg-card divide-y divide-border/60">
             {products.map(product => (
-              <ProductCard
+              <ProductRow
                 key={product.productId}
                 product={product}
                 active={product.productId === selectedProductId}
@@ -547,33 +862,7 @@ function ReceiveRunner({ task, readError, onRetry }: { task: InboundTask; readEr
           </div>
         </div>
 
-        {activeProduct && (
-          <PdaCard>
-            <button type="button" aria-expanded={batchOpen} className="min-h-11 rounded-md text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              onClick={() => setBatchOpen(o => !o)}>
-              {batchOpen ? '▲ 收起批次/效期' : '▼ 批次/效期'}
-              {activeProduct.batchManaged ? <span className="ml-1 font-medium text-destructive-ink">（该商品必填）</span> : '（批次管理商品必填）'}
-            </button>
-            {batchOpen && (
-              <div className="mt-2 grid grid-cols-1 gap-2">
-                <input data-scanner-manual="true" className="min-h-11 rounded-md border border-input bg-background px-3 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" aria-label="批次号" placeholder="批次号"
-                  value={batchNo} onChange={e => setBatchNo(e.target.value)} maxLength={50} />
-                <div className="flex items-center gap-2">
-                  <span className="w-16 shrink-0 text-xs text-muted-foreground">生产日期</span>
-                  <input data-scanner-manual="true" type="date" className="min-h-11 flex-1 rounded-md border border-input bg-background px-3 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    aria-label="生产日期" value={mfgDate} onChange={e => setMfgDate(e.target.value)} />
-                </div>
-                <div className="flex items-center gap-2">
-                  <span className="w-16 shrink-0 text-xs text-muted-foreground">效期至</span>
-                  <input data-scanner-manual="true" type="date" className="min-h-11 flex-1 rounded-md border border-input bg-background px-3 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    aria-label="效期至" value={expDate} onChange={e => setExpDate(e.target.value)} />
-                </div>
-                <p className="text-xs text-muted-foreground">商品维护了保质期天数时，只填生产日期即可自动算效期</p>
-              </div>
-            )}
-          </PdaCard>
-        )}
-
+        {/* 当前商品收货录入区 */}
         {activeProduct ? (
           <ReceiveEditor
             key={activeProduct.productId}
@@ -582,17 +871,19 @@ function ReceiveRunner({ task, readError, onRetry }: { task: InboundTask; readEr
             boxes={boxes}
             submitting={submitting || receiveAction.submitBlocked}
             onChangeBox={(index, value) => {
+              setDuplicateArmed(null)
               setBoxes(prev => prev.map((item, idx) => idx === index ? value : item))
             }}
-            onAddBox={() => setBoxes(prev => [...prev, boxFill(activeProduct)])}
-            onBatchBoxes={(count, perBox) => setBoxes(Array.from({ length: count }, () => perBox))}
+            onAddBox={() => { setDuplicateArmed(null); setBoxes(prev => [...prev, boxFill(activeProduct)]) }}
+            onFillRemaining={() => { setDuplicateArmed(null); setBoxes([String(activeProduct.remainingQty)]) }}
+            onBatchBoxes={(count, perBox) => { setDuplicateArmed(null); setBoxes(Array.from({ length: count }, () => perBox)) }}
             onRemoveBox={(index) => {
+              setDuplicateArmed(null)
               setBoxes(prev => prev.filter((_, idx) => idx !== index))
             }}
           />
         ) : (
           <PdaCard>
-            {/* 商品没有可扫的码（来货无条码、商品资料也不再维护），只能点选商品卡片 */}
             <p className="text-sm text-muted-foreground">
               {selectableProducts.length === 0
                 ? '本单商品已全部收货完成，可继续上架。'
@@ -602,45 +893,124 @@ function ReceiveRunner({ task, readError, onRetry }: { task: InboundTask; readEr
         )}
       </div>
 
-      {activeProduct && (
+      {(activeProduct || selectableProducts.length > 0) && (
         <PdaBottomBar>
-          <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
-            <span className="text-muted-foreground">
-              本次 <strong className="font-semibold text-foreground">{liveParsedBoxes.length}</strong> 箱 · 共{' '}
-              <strong className="font-semibold text-foreground">{liveTotalQty}{activeProduct.unit ? ` ${activeProduct.unit}` : ''}</strong>
-            </span>
-            {liveOverReceived ? (
-              <span className="font-semibold text-destructive-ink">
-                超出 +{qty(Math.abs(liveRemainingAfter))}{activeProduct.unit ? ` ${activeProduct.unit}` : ''}
-              </span>
-            ) : (
-              <span className="text-muted-foreground">
-                余 {qty(Math.abs(liveRemainingAfter))}
-              </span>
-            )}
-          </div>
-          <div className="flex gap-2">
-            <Button
-              size="lg"
-              type="button"
-              variant="outline"
-              className="min-h-11 px-3 shrink-0"
-              onClick={() => resetBoxes(1, boxFill(activeProduct))}
-              disabled={submitting || receiveAction.submitBlocked}
-            >
-              清空箱数
-            </Button>
-            <Button
-              size="lg"
-              type="button"
-              className="min-h-11 px-3 flex-1 font-semibold"
-              onClick={submitReceive}
-              disabled={submitDisabled}
-            >
-              {submitting ? '提交中…' : '打印并登记'}
-            </Button>
-          </div>
+          {activeProduct && (
+            <>
+              <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
+                <span className="text-muted-foreground">
+                  将生成 <strong className="font-semibold text-foreground">{liveParsedBoxes.length}</strong> 张标签 · 共{' '}
+                  <strong className="font-semibold text-foreground">{liveTotalQty}{activeProduct.unit ? ` ${activeProduct.unit}` : ''}</strong>
+                </span>
+                {liveOverReceived ? (
+                  <span className="font-semibold text-destructive-ink">
+                    超收 +{qty(Math.abs(liveRemainingAfter))}{activeProduct.unit ? ` ${activeProduct.unit}` : ''}
+                  </span>
+                ) : liveTotalQty > 0 && liveRemainingAfter === 0 ? (
+                  <span className="font-semibold text-success-ink">正好收满</span>
+                ) : (
+                  <span className="text-muted-foreground">
+                    余 {qty(Math.abs(liveRemainingAfter))}
+                  </span>
+                )}
+              </div>
+              <div className="flex gap-2">
+                <Button
+                  size="lg"
+                  type="button"
+                  variant="outline"
+                  className="min-h-11 px-3.5 shrink-0"
+                  onClick={() => {
+                    if (boxes.some(b => b.trim() !== '')) {
+                      setClearConfirmOpen(true)
+                    } else {
+                      resetBoxes(1, boxFill(activeProduct))
+                    }
+                  }}
+                  disabled={submitting || receiveAction.submitBlocked}
+                >
+                  清空
+                </Button>
+                <Button
+                  size="lg"
+                  type="button"
+                  className="min-h-11 px-3 flex-1 font-semibold"
+                  onClick={submitReceive}
+                  disabled={submitDisabled}
+                >
+                  <CheckCircle2 className="mr-1.5 h-4 w-4" aria-hidden="true" />
+                  {submitting ? '提交中…' : '确认收货登记'}
+                </Button>
+              </div>
+            </>
+          )}
+          <PdaScanner
+            onScan={handleScanProduct}
+            placeholder="扫商品条码/货号快速切换并核对（可选）"
+            disabled={submitting || receiveAction.submitBlocked || readError}
+          />
         </PdaBottomBar>
+      )}
+      {clearConfirmOpen && activeProduct && (
+        <PdaDialog
+          title="确认清空当前录入？"
+          description={`将清空「${activeProduct.productName}」已填写的 ${boxes.filter(b => b.trim() !== '').length} 箱数量，清空后需重新录入。`}
+          onDismiss={() => setClearConfirmOpen(false)}
+          footer={(
+            <div className="flex gap-2">
+              <Button type="button" variant="outline" className="min-h-11 flex-1" onClick={() => setClearConfirmOpen(false)}>
+                取消
+              </Button>
+              <Button
+                type="button"
+                variant="destructive"
+                className="min-h-11 flex-1"
+                onClick={() => {
+                  setClearConfirmOpen(false)
+                  resetBoxes(1, boxFill(activeProduct))
+                }}
+              >
+                确认清空
+              </Button>
+            </div>
+          )}
+        />
+      )}
+      {putawayWarnOpen && (
+        <PdaDialog
+          title="还有收货标签未打印"
+          description={`本单尚有 ${unprintedJobIds.length} 张收货标签未点击打印，建议先出纸贴标再上架。`}
+          onDismiss={() => setPutawayWarnOpen(false)}
+          footer={(
+            <div className="space-y-2">
+              <PdaManualPrintButton
+                jobIds={unprintedJobIds}
+                label="立即打印收货标签"
+                onPrinted={(res) => {
+                  markJobsPrinted([...(res.releasedIds ?? []), ...(res.alreadyQueuedIds ?? [])])
+                  onRetry()
+                  setPutawayWarnOpen(false)
+                }}
+              />
+              <div className="flex gap-2">
+                <Button type="button" variant="outline" className="min-h-11 flex-1" onClick={() => setPutawayWarnOpen(false)}>
+                  稍后再说
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="min-h-11 flex-1"
+                  onClick={() => {
+                    setPutawayWarnOpen(false)
+                    navigate(`/pda/putaway/${task.id}`)
+                  }}
+                >
+                  仍去上架
+                </Button>
+              </div>
+            </div>
+          )}
+        />
       )}
     </div>
   )
@@ -650,8 +1020,10 @@ export default function PdaReceivePage() {
   const navigate = useNavigate()
   const { id } = useParams<{ id: string }>()
   const taskId = Number(id) || 0
+  const [lastReceipt, setLastReceipt] = useState<ReceiveReceiptBanner | null>(null)
+  const [terminalPutawayWarn, setTerminalPutawayWarn] = useState(false)
 
-  const { data: task, isLoading, isError, refetch } = useQuery({
+  const { data: task, isLoading, isFetching, isError, refetch } = useQuery({
     queryKey: ['pda-inbound-task', taskId],
     queryFn: () => getInboundTaskByIdApi(taskId),
     enabled: taskId > 0,
@@ -669,12 +1041,12 @@ export default function PdaReceivePage() {
   }
 
   const recoveryNotice = <PdaInboundReceiptNotice taskId={taskId} operation="receive" />
-  if (isError && !task) return <div className="min-h-screen bg-background"><PdaHeader title="收货" onBack={() => navigate('/pda/inbound')} />{recoveryNotice}<div className="mx-auto max-w-md p-4"><PdaQueryError onRetry={() => { void refetch() }} /></div></div>
+  if (isError && !task) return <div className="min-h-screen bg-background"><PdaHeader title="收货登记" onBack={() => navigate('/pda/inbound')} />{recoveryNotice}<div className="mx-auto max-w-md p-4"><PdaQueryError onRetry={() => { void refetch() }} /></div></div>
 
   if (isLoading || !task) {
     return (
       <div className="min-h-screen bg-background">
-        <PdaHeader title="收货" onBack={() => navigate('/pda/inbound')} />{recoveryNotice}
+        <PdaHeader title="收货登记" onBack={() => navigate('/pda/inbound')} />{recoveryNotice}
         <PdaLoading className="h-40 mt-8" />
       </div>
     )
@@ -695,22 +1067,98 @@ export default function PdaReceivePage() {
   // 能否继续收货只看任务状态：后端只有全部明细行收满才把任务推进到 3 待上架，
   // status 3/4/5 时再收会被服务端拒绝，这里提前拦住并给出下一步。
   if (task.status >= 3) {
+    const terminalPrintIds = [...new Set([...(task.awaitingPrintJobIds ?? []), ...(lastReceipt?.printJobIds ?? [])].map(Number).filter(n => Number.isSafeInteger(n) && n > 0))]
     return (
-      <PdaTaskState
-        title={task.status === 3 ? '本单已全部收货' : task.status === 4 ? '该收货订单已完成' : '该收货订单已取消'}
-        description={task.status === 3
-          ? '本单已全部收货。扫码上架时，先扫库存条码，再扫本仓库位条码或输入库位编码。'
-          : task.status === 4
-            ? '该收货订单已完成。'
-            : '该收货订单已取消。'}
-        notice={recoveryNotice}
-        actionText={task.status === 3 ? '扫码上架' : '返回列表'}
-        onAction={() => navigate(task.status === 3 ? `/pda/putaway/${task.id}` : '/pda/inbound')}
-        secondaryText={task.status === 3 ? '返回列表' : undefined}
-        onSecondary={task.status === 3 ? () => navigate('/pda/inbound') : undefined}
-      />
+      <>
+        <PdaTaskState
+          title={task.status === 3 ? '本单已全部收货' : task.status === 4 ? '该收货订单已完成' : '该收货订单已取消'}
+          description={task.status === 3
+            ? '本单已全部收货。请先点击下方打印本次收货标签，贴标后进入扫码上架。'
+            : task.status === 4
+              ? '该收货订单已完成。'
+              : '该收货订单已取消。'}
+          notice={(
+            <>
+              {recoveryNotice}
+              {terminalPrintIds.length > 0 && (
+                <PdaCard className="border-success/35 bg-success/10 space-y-2 text-left">
+                  <p className="text-xs font-semibold text-success-ink">
+                    {lastReceipt
+                      ? `最后一次收货 · ${lastReceipt.productName}（${lastReceipt.barcodes.map(b => `${b.barcode}×${qty(b.qty)}`).join('、')}）`
+                      : `本单还有 ${terminalPrintIds.length} 张收货标签待打印`}
+                  </p>
+                  <PdaManualPrintButton
+                    jobIds={terminalPrintIds}
+                    label="打印收货标签"
+                    onPrinted={() => {
+                      setLastReceipt(null)
+                      void refetch()
+                    }}
+                  />
+                </PdaCard>
+              )}
+            </>
+          )}
+          actionText={task.status === 3 ? '扫码上架' : '返回列表'}
+          onAction={() => {
+            if (task.status === 3 && terminalPrintIds.length > 0) {
+              setTerminalPutawayWarn(true)
+            } else {
+              navigate(task.status === 3 ? `/pda/putaway/${task.id}` : '/pda/inbound')
+            }
+          }}
+          secondaryText={task.status === 3 ? '返回列表' : undefined}
+          onSecondary={task.status === 3 ? () => navigate('/pda/inbound') : undefined}
+        />
+        {terminalPutawayWarn && (
+          <PdaDialog
+            title="还有收货标签未打印"
+            description={`本单尚有 ${terminalPrintIds.length} 张收货标签未点击打印，建议先出纸贴标再上架。`}
+            onDismiss={() => setTerminalPutawayWarn(false)}
+            footer={(
+              <div className="space-y-2">
+                <PdaManualPrintButton
+                  jobIds={terminalPrintIds}
+                  label="立即打印收货标签"
+                  onPrinted={() => {
+                    setLastReceipt(null)
+                    void refetch()
+                    setTerminalPutawayWarn(false)
+                  }}
+                />
+                <div className="flex gap-2">
+                  <Button type="button" variant="outline" className="min-h-11 flex-1" onClick={() => setTerminalPutawayWarn(false)}>
+                    稍后再说
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="min-h-11 flex-1"
+                    onClick={() => {
+                      setTerminalPutawayWarn(false)
+                      navigate(`/pda/putaway/${task.id}`)
+                    }}
+                  >
+                    仍去上架
+                  </Button>
+                </div>
+              </div>
+            )}
+          />
+        )}
+      </>
     )
   }
 
-  return <ReceiveRunner key={task.id} task={task} readError={isError} onRetry={() => { void refetch() }} />
+  return (
+    <ReceiveRunner
+      key={task.id}
+      task={task}
+      readError={isError}
+      refreshing={isFetching}
+      onRetry={() => { void refetch() }}
+      lastReceipt={lastReceipt}
+      onReceipt={setLastReceipt}
+    />
+  )
 }

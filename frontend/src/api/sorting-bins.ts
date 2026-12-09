@@ -1,5 +1,7 @@
 import { payloadClient as client } from './client'
 
+export type SortingBinPickStage = 'done' | 'partial' | 'not_started'
+
 export interface SortingBin {
   id: number
   code: string
@@ -9,7 +11,13 @@ export interface SortingBin {
   statusName: string
   currentTaskId: number | null
   currentTaskNo: string | null
+  currentTaskPriority?: number | null
   customerName: string | null
+  taskStatus?: number | null
+  totalRequired?: number
+  totalPicked?: number
+  totalSorted?: number
+  pickStage?: SortingBinPickStage | null
   remark: string | null
   capacity: number | null
   createdAt: string
@@ -25,6 +33,7 @@ interface SortScanResult {
   itemId: number
   taskId: number
   taskNo: string
+  priority?: number
   customerName: string
   warehouseId: number
   sortingBinId: number | null
@@ -42,8 +51,97 @@ interface SortScanResult {
 export const scanProductForSortApi = (code: string, taskId?: number) =>
   client.get<SortScanResult | null>('/sorting-bins/scan', { params: { code, taskId }, skipGlobalError: true })
 
+export interface SortingBinOrderItem {
+  itemId: number
+  productId: number
+  productCode: string
+  productName: string
+  unit: string
+  articleNumber: string | null
+  spec: string | null
+  color: string | null
+  requiredQty: number
+  pickedQty: number
+  sortedQty: number
+  checkedQty: number
+  unpickedQty: number
+  pendingSortQty: number
+}
+
+export interface SortingBinSortedRecord {
+  id: number
+  containerId: number | null
+  barcode: string | null
+  productId: number
+  productCode: string
+  productName: string
+  unit: string
+  articleNumber: string | null
+  spec: string | null
+  color: string | null
+  qty: number
+  isPickLabel: boolean
+  isLegacyProductSort: boolean
+  sorterId: number | null
+  sorterName: string | null
+  pickerName: string | null
+  sortedAt: string | null
+  pickedAt: string | null
+}
+
+export interface SortingBinPendingSortRecord {
+  itemId: number
+  containerId: number | null
+  barcode: string | null
+  productId: number
+  productCode: string
+  productName: string
+  unit: string
+  articleNumber: string | null
+  spec: string | null
+  color: string | null
+  qty: number
+  isPickLabel: boolean
+  locationCode: string | null
+  pickerId: number | null
+  pickerName: string
+  pickedAt: string | null
+}
+
+export interface SortingBinDetail {
+  bin: SortingBin
+  task: {
+    id: number
+    taskNo: string
+    taskType: string
+    saleOrderId: number | null
+    saleOrderNo: string | null
+    customerName: string | null
+    warehouseId: number
+    warehouseName: string | null
+    status: number
+    statusName: string
+    priority: number
+    remark: string | null
+    createdAt: string
+  } | null
+  summary: {
+    totalRequired: number
+    totalPicked: number
+    totalSorted: number
+    totalPendingSort: number
+    totalUnpicked: number
+  }
+  orderItems: SortingBinOrderItem[]
+  sortedRecords: SortingBinSortedRecord[]
+  pendingSortRecords: SortingBinPendingSortRecord[]
+}
+
 export const getSortingBinsApi = (params?: { keyword?: string; status?: number; warehouseId?: number }) =>
   client.get<SortingBin[]>('/sorting-bins', { params })
+
+export const getSortingBinDetailApi = (binId: number) =>
+  client.get<SortingBinDetail>(`/sorting-bins/${binId}/detail`)
 
 export const createSortingBinApi = (data: { code: string; warehouseId: number; remark?: string }) =>
   client.post<{ id: number; code: string }>('/sorting-bins', data)

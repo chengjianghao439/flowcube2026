@@ -1,5 +1,27 @@
 # 核心业务语义
 
+## 2026-12-09 PDA 闭环加固：出库服务端逐箱核验、退货防重、调拨禁扫散件盒与单次百箱封顶
+
+- **出库逐箱扫码核验服务端落库（迁移 `326`）**：`POST /api/packages/:id/verify-ship` 在事务内校验任务处于 `SHIPPING(6)`、无取消/改单挂起、箱态为 `status=2` 后记录 `packages.ship_verified_at` 与 `ship_verified_by`，跨刷新/换机保留已扫进度；`warehouse-tasks.ship.js` 确认出库时经 `assertTaskPackagingClosure(..., { requireShipVerified: true })` 强校验所有非作废已完成箱均已核验（`409 PACKAGES_SHIP_UNVERIFIED`），对已完成箱执行 `addItem`/`removeItem` 会自动重开箱态并清空核验记录。退货待出库列表（`listReturnOutPending`）排除 `adjustment_requested_at IS NOT NULL` 挂起单并附带 `lockedBarcodes` 供 PDA 扫码解锁。
+- **拣货/分拣/退货/调拨强门禁**：`warehouse-tasks.pick.js` `readyToShipWithinTransaction` 检查本任务若存在未释放的 `status=4` 取货标打印任务，返回 `409 PICK_LABELS_AWAITING_PRINT`；`sorting-bins.service.js` 禁用商品码 `LIKE %code%` 模糊匹配并改为精确匹配 `barcode`/`article_number`，且返回准确未分拣增量 `remainingSortableQty`；`transfer.service.js` `scanOut` 禁止扫散件盒（`container_type=2` 或 `B…`，返回 `400 TRANSFER_PLASTIC_BOX_FORBIDDEN`）；`return-tasks.service.js` 的 `receive` / `check` 对标采购收货增加 30 秒同单同商品重复提交检测（`409 DUPLICATE_SCAN_CONFIRM_REQUIRED`，二次带 `confirmDuplicate: true` 放行）；采购收货与退货质检分箱单次封顶 `<= 100` 箱；`todo-counts.service.js` 新增 `pendingConfirm` 统计并将调拨角标覆盖至 `status=3` 仍有未出库明细的调出仓。
+
+## 2026-12-09 分拣与复核同页协同（边拣边入格 + 复核员逐件再扫码确认后方可装箱）
+
+- **「分拣 + 复核」同页协同，与「打包」保持独立**：
+  - 放开 `WT_STATUS.PICKING(2)` 边拣边分拣：`sorting-bins.service.js`（`resolvePickCode` / `scanProduct`）与 `warehouse-tasks.sort.js`（`sortTaskWithinTransaction`）均支持 `PICKING(2)` 与 `SORTING(3)` 阶段扫已拣整箱 `I` 码或塑料盒取货码 `I` 码放入分拣格。
+  - 拣货员放入分拣格只记分拣入格事实（`sorting_bin_items`、`sorted_qty`），**不自动跳过复核**；整单所有明细拣齐且全部放入分拣格后，任务严格推进至 **`WT_STATUS.CHECKING(4)`（「待复核」）**（包括 `readyToShipWithinTransaction` 中已全量边拣边分拣的任务直接 `PICKING(2) → CHECKING(4)`）。
+  - 复核员在「分拣复核（`/pda/sort`）」内切换到「复核确认」模式（或扫描分拣格码/从分拣格明细页点击「去复核确认」），核对格内实物无误后逐件再次扫描整箱码 / 取货码（`POST /api/scan-logs/check`）；全部商品扫描确认（`checked_qty === picked_qty` 且通过容器复核闭合校验）后，才推进至 **`WT_STATUS.PACKING(5)`（「待打包」）** 允许进行装箱打包。打包与出库保持独立环节。
+- **销售单加急与仓库任务优先级联动**：迁移 `323_sale_orders_is_urgent.sql` 为 `sale_orders` 增加 `is_urgent` 字段；销售新建/编辑草稿可直接勾选「加急订单」，派发仓库任务（`createForSaleOrder`）自动写入 `warehouse_tasks.priority = 1`；未终态销售单（状态 `1/2/3/6`）亦可通过 `PUT /api/sale/:id/urgent` 一键切换加急并同事务同步更新该单全部进行中仓库任务的 `priority`（同步记录销售单时间线事件），PDA 出库全链路实时置顶并展示红色「加急」标识。
+- **PDA 打包双页签（装箱 / 已装箱）与待打包期内已封箱调整**：`/pda/pack/:id` 拆分为「装箱」与「已装箱」两页。进入「装箱」页时若存在未装商品且无进行中箱，自动新建一个箱；上半部分显示当前箱「已装明细」，下半部分显示订单「未装明细」，点击「装完此箱」后归入「已装箱」页。任务尚处于 `WT_STATUS.PACKING(5)` 期间，允许在「已装箱」页点进任意已封箱（`status = 2`）查看明细、扫码补装（`addItem`）、删除明细（`removeItem`，退回「装箱」页未装明细）或整箱作废（`voidPackage`，同事务取消未完成的 `print_jobs` 与未提交的 `logistics_waybills`）；`packDone`（`5→6`）校验仍禁止未封箱的非空箱与被清空的已完成空箱进入待出库，并自动清理未装任何商品的空草稿箱。
+- **PDA 拣货异常纯记录 + 专用审查页一键转盘点草稿**：迁移 `324_shortage_review_and_stockcheck_draft.sql` 为 `warehouse_task_shortages` 增加 `stockcheck_id`/`stockcheck_no`、为 `inventory_checks` 增加 `source_type` 并清理历史 `shortage_reported_at` 挂起位。PDA 上报「实物短缺 / 商品破损 / 库位无货」无需手填缺口数量，且**仅做登记、不挂起任务、不影响销售单流转**（取消原「按实拣短发」与销售单报缺横幅；如实物不够发由拣货员线下联系客服走正常改单/部分发货）。所有异常汇总至 ERP 专用页面「库存 → 库存作业 → 拣货异常记录（`/stockcheck/shortages`）」，负责人查看本仓当前在库容器快照后，可单条或同仓批量一键转为**盘点任务草稿（`inventory_checks.status = 0`）**，草稿不下发 PDA，核对/移除明细并点「确认下发（`0 → 1`）」后才进入 PDA 扫码盘点池。回归接入 `tests/batch3-delivery-adjust-shortage.test.js` 与 `frontend/src/pages/stockcheck/shortages.test.tsx`。
+- **销售退货改为「收货点收（不打标）→ 质检按合格品分箱打标 → 扫码上架」**：`POST /api/return-tasks/:id/receive` 改为支持 `{ productId, qty }`（向后兼容旧 `packages`），仅登记实收并维护内部 `PENDING_QA` 待检池、**不再提前入队打印标签**；`POST /api/return-tasks/:id/check` 新增 `passedPackages: [{ qty }]` 参数（向后兼容旧 `passedQty`），在 `allocateQaContainers` 内按 FIFO 扣减/作废已耗尽的 `PENDING_QA` 池，严格按用户录入的每箱数量生成独立 `PENDING_PUTAWAY` 容器并**仅对合格上架箱入队打印 ZPL 标签**（不合格量单独生成 `REJECTED` 容器但不打上架标）；PDA `sale-return-receive.tsx` 在质检阶段提供与采购收货同款的「逐箱录入 / 一箱装完 / 等量批量」编辑器，确认并打印后进入 `sale-return-putaway.tsx` 扫码上架。
+
+## 2026-12-08 推荐库位整零搭配、彻底移除大箱散拣与一大箱拆多小箱（`codex/fix-pda-webview-color-mix-fallback`）
+
+- **彻底移除拣货环节大箱散拣**：`pick-strategies.js` 与 `scan-logs.service.js` 在全部非返货拣货场景（销售出库 `sale_out` 与采购退货 `purchase_return`）下均严格禁止普通大箱（`container_type = 1`）部分拣货（`qty < remaining_qty` 一律 `400 WHOLE_CASE_PARTIAL_PICK_FORBIDDEN`），仅允许整箱拿走（`qty === remaining_qty`）或塑料盒（`container_type = 2`）拆零取货；PDA 拣货页（`pda/task.tsx`、`pda/picking-sku.tsx`）扫码前同步拦截超大普通箱，不再提交非法散拣请求。
+- **推荐库位整箱优先凑整 + 零头配塑料盒**：新增 `backend/src/modules/warehouse-tasks/pick-suggestions.js`，在 `getPickSuggestions`、`getPickRoute` 与 `getMySkuPickDetail` 中统一按「普通箱余量 ≤ 待拣量由大到小凑整（同余量按库位与 FIFO）→ 零头优先匹配塑料盒（单盒够取优先）」规划组合并返回 `recommended` / `suggestedPickQty` 与 `pickPlanSummary`；余量大于待拣量的超大普通箱不再混入可扫推荐，存在未凑齐零头缺口时直接展示拆箱/补塑料盒快捷引导。
+- **拆箱支持一大箱拆多个小/中箱（I → 多 I，不依赖塑料盒）**：`containerEngine.js` 新增 `splitContainerToCases`、`inventory.split.js` 新增 `splitContainerToCasesOp` 与接口 `POST /api/inventory/containers/:id/split-cases`，支持等量（如 100 拆 4×25）或逐箱清单拆分生成多个普通整件 `I` 码（支持全量拆完清空原箱或保留余量，同事务锁序 `lockStockDimension → 容器 FOR UPDATE`、幂等回执与批量打标）；PDA `/pda/plastic-box` 新增「整件拆成多小箱」入口，`/pda/split` 支持在「拆出散件盒」与「拆成多个小箱」间切换。回归接入 `npm run test:inventory-lock-order`（`tests/pick-suggestions-and-no-whole-case-partial.test.js`）。
+
 ## 2026-12-08 普通整箱一码到底分拣装箱与销售详情取货口径修正（`codex/fulfillment-batch1-credit-waybill`）
 
 - **普通整箱「一码到底」分拣与打包**：`sorting-bins.service.js`、`warehouse-tasks.sort.js` 与 `packages.service.js` 放开本任务已拣的普通整箱容器（`scan_purpose=1`、`source_container_id IS NULL`）按容器条码 `I…` 直接执行分拣入格与复核后整份装箱，并继续向后兼容旧商品码路径。普通整箱与旧商品码共享「非塑料盒取货标签」配额池（分拣上限 `picked - 标签总额 - 已扫整箱`，打包上限 `checked - 标签复核量`），任一路径占满后另一路径立即 `409` 拒绝，绝不超量、绝不侵占塑料盒取货标签份额；标签补打（`print-jobs.label-command.js`）继续只认 `source_container_id IS NOT NULL` 的塑料盒取货标签。回归接入 `npm run smoke:pick-code-downstream`（`B3a-S15`）、`npm run smoke:pack-quota`（`B3b-S8`）与 `npm run smoke:pick-label-reprint-lifecycle`。
@@ -147,8 +169,8 @@
 
 ### 塑料盒作业流（批 A，2026-09-29 本地实施、未发布）
 
-- 一个塑料盒固定一种商品；**同商品不同批次可混放**，放行判定只认**真实到期日 `exp_date`**，不看 `batch_no` / `mfg_date`；**本范围不管理保质期**（正式规则，见设计文档 §1）。
-- 混合盒/混合码置 `is_mixed_batch=1` 并清掉不再代表整盒的批次与日期；对外提供**来源贡献（累计口径）**与可追溯来源码，**不声称取出件的确切批次**。
+- 一个塑料盒固定一种商品；**库存批次与有效期管理已于 2026-12-08 彻底退役**，同商品多来源整件可直接并入同一塑料盒，无混批或效期拦截；对外提供**来源贡献（累计口径）**与可追溯来源码。
+- 数据库历史列（`product_items.batch_managed`、`shelf_life_days` 与 `inventory_containers.batch_no`、`mfg_date`、`exp_date`、`is_mixed_batch`）按「不删列、不改已执行迁移」红线保留，运行时不再读写；扣减与拣货推荐统一按 **FIFO**（`created_at ASC, id ASC`），不再提供效期预警接口（`GET /api/inventory/aging/expiry` 已移除）、临期通知或打印标签批次/效期字段。
 - 两条作业入口：**放货**（扫整件来源 → 扫目标盒，按来源**全部实存**放入，不按订单量只放一部分）与**还原整件**（扫盒 → 人工逐箱数量或等量快捷 → 生成独立整件码，余量留盒）。
 - 事实源不变：`inventory_containers.remaining_qty` 是唯一量；两条作业只改变「货在哪只容器」，库存汇总恒不变。两条入口都按**目标容器**做资源级幂等，同键重放返回原回执（不重复建码/建任务）。
 - 打印：每箱各入队一条标签；无打印机 / 渲染失败**只降级为可补打失败记录，不回滚库存**——但**两类原因的分开计数目前只有「还原整件」实现了**，其它调用点仍合并计数，见 `docs/print-deploy-ops.md`。
@@ -244,7 +266,7 @@ C 规格复核进一步固定：未核对的携带来源不能靠编辑单号改
 
 ### 塑料盒动作入口与普通拆分（2026-10-04，R7/R8）
 
-三动作分别是整件全量放入盒、盒按各箱数量还原整件、整件部分量拆出散件盒；不合并为通用拆装，也不等同箱件单位换算或成套配件。原 PC 合法全量拆分保持，PDA I→B 保留小于来源余量限制。原个体/任务锁/效期/混批及库存事实不改变，来源与目标同容器明确拒绝。普通拆分仅补原来源资源幂等及完整历史回执，不新增库存账、不迁移历史；核对按原操作仓流水和原快照，之后调拨/耗空不能用来猜原请求成败。
+三动作分别是整件全量放入盒、盒按各箱数量还原整件、整件部分量拆出散件盒；不合并为通用拆装，也不等同箱件单位换算或成套配件。原 PC 合法全量拆分保持，PDA I→B 保留小于来源余量限制。原个体/任务锁及库存事实不改变（批次与效期拦截已于 2026-12-08 退役），来源与目标同容器明确拒绝。普通拆分仅补原来源资源幂等及完整历史回执，不新增库存账、不迁移历史；核对按原操作仓流水和原快照，之后调拨/耗空不能用来猜原请求成败。
 
 ### 最小重复销售开单（2026-10-04，R9）
 
@@ -490,3 +512,10 @@ PDA 拆分、塑料盒放货与还原必须明确设备身份并有有效非空�
 - **采购退货确认预占实物库存**：`returns-purchase.service.confirmPR` 按商品升序调用预占引擎写入 `ref_type = 'purchase_return'`、`includeExpected = false` 的实物预占，现货不足抛 `409 PURCHASE_RETURN_STOCK_INSUFFICIENT`；取消退货（非 `pendingCancel`）释放该预占，出库时核销对应预占；禁止直接取消采购退货出库任务（`409 PURCHASE_RETURN_CANCEL_REQUIRED`），必须从采购退货单发起取消。
 - **统一供需投影与需求溯源**：共享投影 `utils/supplyDemandProjection.js` 合并采购在途、调拨在途（`status = 3`）、销退待上架、已确认采购退货需求（`status = 2`）与调拨待发出需求（`status = 2`），服务补货建议、低库存预警、库存总览在途列与商品 360° 供需总览（`GET /api/products/:id/supply-overview`）；选品弹窗展示已批准采购单在途量与最早预计到货日。补货计划生成与转采购单通过迁移 `318` 的 `procurement_demand_links` 留存需求来源销售单追溯（读取时强制校验 `SALE_ORDER_VIEW` 与完整销售单仓库范围）。
 - **交期承诺与到货联动**：采购改预计到货日支持记录 `reason` 并同步 `order_delivery_commitments` 与履约事件；销售无显式承诺行时回落 `sys_settings.default_delivery_processing_days`（默认 1 天）；收货上架完成后自动记录销售单 `expected_fulfilled` 事件并在入库详情展示 `inboundWaitingSales` 等待销售列表。回归见 `tests/procurement-sale-synergy-guards.test.js`。
+
+## 2026-12-09 PDA 出库拍照留证、库位盘点串位追溯与补盒提醒
+
+- **全类型出库强制拍照留证**：所有出库任务（`sale_out`、`purchase_return`、`sale_return_out`）在 `warehouse-tasks.ship.js` 执行出库事务前统一经过 `assertTaskShipPhotoClosure` 校验，至少存在 1 张有效留证照片（最多 6 张），否则拒绝出库并返回 `409 SHIP_PHOTO_REQUIRED`；任务进入已出库（`status >= 7`）后照片永久锁定，禁止继续上传（`409 SHIP_PHOTO_TASK_CLOSED`）或删除（`409 SHIP_PHOTO_LOCKED_AFTER_SHIP`）。
+- **按库位抽盘与串位识别**：`POST /api/stockcheck` 支持 `checkType=2, scopeType='location'` 与 `locationIds`（1–200 个同仓启用库位），自动拉取所选库位当前在库商品作为盘点明细并保留目标库位快照（`scope_location_ids_json`）；`POST /api/stockcheck/:id/locations/:locationId/scan` 按库位替换该库位扫码记录、比对条码系统库位与实扫库位（写 `scanned_location_id` / `expected_location_id` / `location_mismatch`）并按同一盘点单下全部已扫条码重算各商品行 `actual_qty` / `diff_qty`，发现非本盘点单商品串放时一并在响应 `outOfScopeContainers` 中提醒。
+- **散件盒低水位/空盒主动补盒**：`GET /api/plastic-boxes/replenish-alerts` 仅统计同仓内存在可用未锁定整件库存（`container_type=1, status=1, remaining_qty>0, locked_by_task_id IS NULL`）且散件盒已空或余量 `<= lowThreshold` 的商品，用于提前补盒而不改动任何库存事实。
+- **退货上架库位推荐**：`GET /api/return-tasks/:id/putaway-suggestion` 按「同仓同商品已有在库库位 Top 5 → 同仓启用空库位 Top 5」推荐上架位，偏离推荐库位上架时在库位作业备注留痕。

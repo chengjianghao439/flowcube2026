@@ -54,9 +54,10 @@ function resolveTargetRoute(record: PendingRequestRecord): string | null {
 
   const mPick = /^warehouse\.(?:pick-scan|pick|ready)\.(\d+)$/.exec(action)
   if (mPick) return `/pda/task/${mPick[1]}`
+  if (action === 'warehouse.ready') return taskId > 0 ? `/pda/task/${taskId}` : '/pda/picking'
 
   const mCheck = /^warehouse\.check-scan\.(\d+)$/.exec(action)
-  if (mCheck) return `/pda/check/${mCheck[1]}`
+  if (mCheck) return `/pda/sort?mode=check&taskId=${mCheck[1]}`
 
   if (action === 'warehouse.sort' || action === 'warehouse.sort-done') {
     return taskId > 0 ? `/pda/sort?taskId=${taskId}` : '/pda/sort'
@@ -86,7 +87,8 @@ function resolveTargetRoute(record: PendingRequestRecord): string | null {
   const mCancel = /^(?:scan-log|warehouse)\.cancel-return(?:-box)?\.(\d+)$/.exec(action)
   if (mCancel) return `/pda/cancel-return/${mCancel[1]}`
 
-  if (action.startsWith('plastic_box.')) return '/pda/plastic-box'
+  if (action === 'inventory.batch-move' || action.startsWith('inventory.batch-move.')) return '/pda/move'
+  if (action.startsWith('plastic_box.') || action.startsWith('inventory.container.')) return '/pda/plastic-box'
   return null
 }
 
@@ -255,13 +257,15 @@ export default function PdaPendingRequestsPage() {
     <div className="flex min-h-screen flex-col bg-background">
       <PdaHeader
         title="待确认操作"
-        subtitle={`共 ${totalCount} 条记录`}
         onBack={() => navigate('/pda')}
         right={<PdaRefreshButton onRefresh={() => { void qc.invalidateQueries() }} />}
       />
       <PdaFlash flash={flash} />
 
       <div className="mx-auto w-full max-w-md flex-1 space-y-3 px-4 py-4">
+        {totalCount > 0 && (
+          <p className="text-xs text-muted-foreground tabular-nums">共 {totalCount} 条待确认</p>
+        )}
         {storageError && (
           <div role="alert" className="rounded-xl border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive-ink">
             {storageError}

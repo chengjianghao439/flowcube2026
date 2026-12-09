@@ -4,7 +4,8 @@
  * 规格：min-height 56px · bg-white · border-bottom · sticky top
  * 布局：[ ← 返回 ]  [ 页面标题 / 副标题 ]  [ right? ]
  */
-import type { ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { ChevronLeft, RefreshCw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { qty } from '@/lib/format'
 
@@ -40,6 +41,8 @@ export default function PdaHeader({
   const pct = progress
     ? Math.min(100, progress.total > 0 ? Math.round((progress.current / progress.total) * 100) : 0)
     : 0
+  const hasArrowPrefix = /^←\s*/.test(backLabel)
+  const displayBackText = backLabel.replace(/^←\s*/, '')
 
   return (
     <header
@@ -49,15 +52,17 @@ export default function PdaHeader({
     >
       <div className="max-w-md mx-auto px-4 py-2 flex items-center" style={{ minHeight: 56 }}>
 
-        {/* 左：返回按钮（最小宽度保证标题尽量居中且不截断文案） */}
+        {/* 左：返回按钮（使用矢量 ChevronLeft 图标，视觉对齐更佳并保留原可读名称） */}
         <div className="min-w-[4.5rem] shrink-0">
           {onBack && (
             <button
               type="button"
               onClick={onBack}
-              className="flex min-h-11 min-w-11 items-center rounded-md text-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring transition-colors motion-reduce:transition-none whitespace-nowrap"
+              className="-ml-1.5 flex min-h-11 min-w-11 items-center gap-0.5 rounded-lg pl-1 pr-2 text-sm font-medium text-muted-foreground hover:text-foreground active:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring transition-colors motion-reduce:transition-none whitespace-nowrap"
             >
-              {backLabel}
+              <ChevronLeft className="h-4 w-4 shrink-0" aria-hidden="true" />
+              {hasArrowPrefix && <span className="sr-only">← </span>}
+              <span>{displayBackText}</span>
             </button>
           )}
         </div>
@@ -93,13 +98,10 @@ export default function PdaHeader({
             className="h-1.5 rounded-full bg-muted"
           >
             <div
-              className="h-1.5 rounded-full transition-all motion-reduce:transition-none"
-              style={{
-                width: `${pct}%`,
-                background: pct >= 100
-                  ? 'hsl(var(--success, 142 71% 45%))'
-                  : 'hsl(var(--primary))',
-              }}
+              className={`h-1.5 rounded-full transition-all motion-reduce:transition-none ${
+                pct >= 100 ? 'bg-success' : 'bg-primary'
+              }`}
+              style={{ width: `${pct}%` }}
             />
           </div>
         </div>
@@ -108,7 +110,60 @@ export default function PdaHeader({
   )
 }
 
-/** 刷新按钮快捷帮助器（常用 right 插槽） */
-export function PdaRefreshButton({ onRefresh }: { onRefresh: () => void }) {
-  return <Button type="button" variant="outline" size="lg" className="min-h-11 min-w-11 px-3" onClick={onRefresh}>刷新</Button>
+/** 刷新按钮快捷帮助器（常用 right 插槽，支持受控 loading 或点击瞬时旋转反馈） */
+export function PdaRefreshButton({
+  onRefresh,
+  loading = false,
+}: {
+  onRefresh: () => void | Promise<unknown>
+  loading?: boolean
+}) {
+  const [bursting, setBursting] = useState(false)
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (timerRef.current) clearTimeout(timerRef.current)
+    }
+  }, [])
+
+  const spinning = loading || bursting
+
+  const handleClick = () => {
+    if (timerRef.current) clearTimeout(timerRef.current)
+    setBursting(true)
+    const result = onRefresh()
+    if (result && typeof (result as Promise<unknown>).finally === 'function') {
+      void (result as Promise<unknown>).finally(() => {
+        if (!mountedRef.current) return
+        timerRef.current = setTimeout(() => {
+          if (mountedRef.current) setBursting(false)
+        }, 180)
+      })
+    } else {
+      timerRef.current = setTimeout(() => {
+        if (mountedRef.current) setBursting(false)
+      }, 360)
+    }
+  }
+
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      size="lg"
+      aria-busy={spinning}
+      className="min-h-11 min-w-11 gap-1.5 px-2.5"
+      onClick={handleClick}
+    >
+      <RefreshCw
+        aria-hidden="true"
+        className={`h-3.5 w-3.5 shrink-0 ${spinning ? 'motion-safe:animate-spin' : ''}`}
+      />
+      <span>刷新</span>
+    </Button>
+  )
 }

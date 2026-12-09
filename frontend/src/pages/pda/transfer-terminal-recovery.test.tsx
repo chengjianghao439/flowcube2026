@@ -51,6 +51,12 @@ beforeEach(() => {
       if (config.method === 'get' && /^\/transfer\/(31|32)$/.test(config.url || '')) return reply(config, await detail())
       if (config.method === 'get' && config.url?.startsWith('/system/request-status/')) return reply(config, await receipt())
       if (config.method === 'get' && config.url?.startsWith('/locations/code/')) return reply(config, await location())
+      if (config.method === 'get' && config.url?.startsWith('/inventory/containers/barcode/')) {
+        const bc = decodeURIComponent(config.url.replace('/inventory/containers/barcode/', ''))
+        const lastOrderReq = [...requests].reverse().find(r => r.method === 'get' && /^\/transfer\/(31|32)$/.test(r.url || ''))
+        const orderId = lastOrderReq?.url === '/transfer/32' ? 32 : 31
+        return reply(config, { containerId: orderId, barcode: bc, containerStatus: 'waiting_putaway', transferOrderId: orderId, warehouseId: 2, productId: 7, productName: '铰链', remainingQty: 1 })
+      }
       if (config.method === 'post' && /^\/transfer\/(31|32)\/scan-(in|out)$/.test(config.url || '')) rejection(503)
       throw Error(`unexpected ${config.method} ${config.url}`)
     } catch (e) {

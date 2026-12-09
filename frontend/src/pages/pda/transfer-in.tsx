@@ -5,12 +5,13 @@ import { qty as formatQty } from '@/lib/format'
  * 两步：扫在途库存条码 → 扫目标库位 → POST /transfer/:id/scan-in（容器落库位、翻在库）。
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ArrowDownToLine, CircleAlert, CircleCheck, Hourglass, MapPin } from 'lucide-react'
+import { ArrowDownToLine, ArrowRight, CircleAlert, CircleCheck, Hourglass, MapPin } from 'lucide-react'
 import { roundQuantity } from '@/lib/qtyStep'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { parseBarcode } from '@/utils/barcode'
 import { scanInTransferApi, type TransferScanResult } from '@/api/transfer'
+import { getContainerByBarcodeApi } from '@/api/inventory'
 import { getLocationByCodeApi } from '@/api/locations'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
@@ -19,7 +20,6 @@ import PdaCard from '@/components/pda/PdaCard'
 import PdaFlash from '@/components/pda/PdaFlash'
 import PdaFlowSteps from '@/components/pda/PdaFlowSteps'
 import PdaEmptyState, { PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
-import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
 import { usePdaTransferInDetail } from '@/hooks/usePdaTransferIn'
@@ -53,7 +53,7 @@ export default function PdaTransferInPage() {
     && inboundEditOwnerCurrent(scanOwner), [scanOwner])
   const resetContainer = useCallback(() => { lookupId.current++; pendingScan.current = null; setPendingContainer(null) }, [])
 
-  const { data: order, isLoading, isError, refetch } = usePdaTransferInDetail(transferId)
+  const { data: order, isLoading, isFetching, isError, refetch } = usePdaTransferInDetail(transferId)
   currentOrderId.current = order?.id ?? null
   const currentContainer = pendingScan.current?.transferId === transferId ? pendingContainer : null
 
@@ -95,7 +95,7 @@ export default function PdaTransferInPage() {
       resetContainer()
       if (result.kind === 'pending') { warn('网络中断，入库结果待确认。请先确认结果，避免重复扫码。'); return }
       if (result.data.completed) ok('调拨完成，全部入库')
-      else ok(`✓ 已入库 ${result.data.productName ?? ''} ×${result.data.qty}`)
+      else ok(`已入库 ${result.data.productName ?? ''} ×${result.data.qty}`)
     },
     onError: (e: unknown, intent) => { if (currentIntent(intent)) err((e as { message?: string })?.message ?? '入库失败') },
   })
@@ -109,12 +109,37 @@ export default function PdaTransferInPage() {
     if (order.status !== 3) { err(`当前状态「${order.statusName}」不能扫码入库`); return 'rejected' }
     const parsed = parseBarcode(b)
     if (!currentContainer) {
-      // 第一步：扫容器
+      // 第一步：扫在途库存条码并即时向服务端核验归属本调拨单且处于在途状态，非本单/已失效当场拒绝
       if (parsed.type !== 'container') { err('请先扫描在途库存条码'); return 'rejected' }
+      const checkLookupId = ++lookupId.current
+      try {
+        const container = await getContainerByBarcodeApi(b, { ...inboundEditConfig(scanOwner), skipGlobalError: true })
+        if (!mounted.current || currentTransferId.current !== transferId || lookupId.current !== checkLookupId || !inboundEditOwnerCurrent(scanOwner)) {
+          return 'ignored'
+        }
+        if (container.containerStatus !== 'waiting_putaway' || Number(container.transferOrderId) !== transferId) {
+          err(container.transferOrderId && Number(container.transferOrderId) !== transferId
+            ? `该条码属于其他调拨单，非本单（${order.orderNo}）在途货`
+            : container.containerStatus === 'stored'
+              ? '该条码已在库，不是本调拨单在途货'
+              : `该条码不是本调拨单（${order.orderNo}）的在途库存条码`)
+          return 'rejected'
+        }
+        if (Number(container.warehouseId) !== Number(order.toWarehouseId)) {
+          err(`该条码不属于目标仓库「${order.toWarehouseName}」`)
+          return 'rejected'
+        }
+      } catch (e) {
+        if (!mounted.current || currentTransferId.current !== transferId || lookupId.current !== checkLookupId || !inboundEditOwnerCurrent(scanOwner)) {
+          return 'ignored'
+        }
+        err((e as { message?: string })?.message ?? '该条码无法识别或不属于本调拨单')
+        return 'rejected'
+      }
       pendingScan.current = { transferId, barcode: b }
       lookupId.current++
       setPendingContainer(b)
-      ok('已扫条码，请扫目标库位')
+      ok('已核验在途条码，请扫目标库位')
       return 'accepted'
     }
     // 第二步：扫库位
@@ -161,17 +186,17 @@ export default function PdaTransferInPage() {
   if (!transferId) {
     return (
       <div className="min-h-screen bg-background">
-        <PdaHeader title="调入仓扫码入库" onBack={() => navigate('/pda/transfer')} />
+        <PdaHeader title="调拨入库" onBack={() => navigate('/pda/transfer')} />
         <PdaEmptyState icon={<ArrowDownToLine className="h-12 w-12 text-muted-foreground" />} title="请选择调拨单" description="请从调拨执行列表进入待入库调拨。" actionText="返回调拨执行" onAction={() => navigate('/pda/transfer')} />
       </div>
     )
   }
-  if (isError && !order) return <div className="min-h-screen bg-background"><PdaHeader title="调入仓扫码入库" onBack={() => navigate('/pda/transfer')} /><div className="mx-auto max-w-md p-4"><PdaQueryError onRetry={() => { void refetch() }} />{recoveryNotice}</div></div>
+  if (isError && !order) return <div className="min-h-screen bg-background"><PdaHeader title="调拨入库" onBack={() => navigate('/pda/transfer')} /><div className="mx-auto max-w-md p-4"><PdaQueryError onRetry={() => { void refetch() }} />{recoveryNotice}</div></div>
 
   if (isLoading) {
     return (
       <div className="min-h-screen bg-background">
-        <PdaHeader title="调入仓扫码入库" onBack={() => navigate('/pda/transfer')} />
+        <PdaHeader title="调拨入库" onBack={() => navigate('/pda/transfer')} />
         <div className="mx-auto max-w-md px-4 pt-4">{recoveryNotice}</div>
         <PdaLoading className="h-40 mt-8" />
       </div>
@@ -180,7 +205,7 @@ export default function PdaTransferInPage() {
   if (!order) {
     return (
       <div className="min-h-screen bg-background">
-        <PdaHeader title="调入仓扫码入库" onBack={() => navigate('/pda/transfer')} />
+        <PdaHeader title="调拨入库" onBack={() => navigate('/pda/transfer')} />
         <div className="mx-auto max-w-md px-4 pt-4">{recoveryNotice}</div>
         <PdaEmptyState title="未读取到调拨单" description="请重试读取，或返回调拨执行重新选择。" actionText="重试" onAction={() => { void refetch() }} />
       </div>
@@ -194,7 +219,7 @@ export default function PdaTransferInPage() {
         : order.status === 5 ? '该调拨单已取消。' : '尚未出库，请先由调出仓扫码出库。'
     return (
       <div className="min-h-screen bg-background">
-        <PdaHeader title="调入仓扫码入库" onBack={() => navigate('/pda/transfer')} />
+        <PdaHeader title="调拨入库" onBack={() => navigate('/pda/transfer')} />
         <div className="mx-auto max-w-md px-4 pt-4">{recoveryNotice}</div>
         <PdaEmptyState icon={completed ? <CircleCheck className="h-12 w-12 text-success-ink" /> : forceClosed ? <CircleAlert className="h-12 w-12 text-warning-ink" /> : <Hourglass className="h-12 w-12 text-muted-foreground" />} title={forceClosed ? '异常了结' : order.statusName}
           description={description}
@@ -203,36 +228,51 @@ export default function PdaTransferInPage() {
     )
   }
 
+  const items = order.items ?? []
+  const totalDeducted = roundQuantity(items.reduce((sum, item) => sum + Number(item.deductedQty ?? 0), 0))
+  const totalReceived = roundQuantity(items.reduce((sum, item) => sum + Number(item.receivedQty ?? 0), 0))
+
   return (
     <div className="flex min-h-screen flex-col bg-background">
       <PdaHeader
-        title="调入仓扫码入库"
-        subtitle={`${order.orderNo} · ${order.fromWarehouseName} → ${order.toWarehouseName}`}
+        title="调拨入库"
+        subtitle={order.orderNo}
         onBack={() => navigate('/pda/transfer')}
-        right={
-          <div className="flex items-center gap-1.5">
-            <SoftStatusLabel label={`调入仓：${order.toWarehouseName}`} tone="info" />
-            <PdaRefreshButton onRefresh={() => { void refetch() }} />
-          </div>
-        }
+        right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />}
       />
       <PdaFlash flash={flash} />
+
+      <div className="w-full border-b border-border bg-muted/40">
+        <div className="mx-auto flex max-w-md flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <span className="font-medium text-muted-foreground">{order.fromWarehouseName}</span>
+            <ArrowRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+            <span className="rounded-md bg-primary/10 px-2 py-0.5 font-semibold text-primary">
+              调入 {order.toWarehouseName}
+            </span>
+          </div>
+          <span className="shrink-0 font-medium tabular-nums text-muted-foreground">
+            已入 {formatQty(totalReceived)} / {formatQty(totalDeducted)}
+          </span>
+        </div>
+      </div>
+
       <PdaFlowSteps steps={TRANSFER_IN_STEPS} currentId={currentContainer ? 'location' : 'container'} />
 
       <div className="flex-1 overflow-y-auto">
-        <div className="max-w-md mx-auto px-4 py-4 space-y-3">
+        <div className="max-w-md mx-auto px-4 py-3.5 space-y-3">
           {isError && <PdaQueryError onRetry={() => { void refetch() }} />}
           {recoveryNotice}
 
-          <div className={`rounded-2xl border px-4 py-3 ${currentContainer ? 'border-primary/40 bg-primary/5' : 'border-border bg-card'}`}>
-            {currentContainer ? (
+          {currentContainer && (
+            <div className="rounded-2xl border border-primary/40 bg-primary/5 px-4 py-3">
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex items-center gap-1.5 text-xs font-medium text-primary">
-                    <MapPin className="h-3.5 w-3.5 shrink-0" />
+                    <MapPin className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                     <span>已扫在途条码 · 请扫目标库位</span>
                   </div>
-                  <p className="font-mono text-2xl font-black leading-tight text-primary [overflow-wrap:anywhere]">
+                  <p className="font-mono text-2xl font-bold leading-tight text-primary [overflow-wrap:anywhere]">
                     {currentContainer}
                   </p>
                   <p className="text-xs text-muted-foreground">
@@ -246,17 +286,15 @@ export default function PdaTransferInPage() {
                   onClick={resetContainer}
                 >重扫</button>
               </div>
-            ) : (
-              <div className="space-y-1">
-                <p className="text-sm font-medium text-foreground">第一步：扫描在途库存条码</p>
-                <p className="text-xs text-muted-foreground">
-                  扫完在途条码后，再扫 <span className="font-medium text-foreground">{order.toWarehouseName}</span> 目标库位完成入库。
-                </p>
-              </div>
-            )}
+            </div>
+          )}
+
+          <div className="flex items-center justify-between gap-2 px-0.5">
+            <p className="text-xs font-semibold text-muted-foreground">待入库商品</p>
+            <span className="text-xs tabular-nums text-muted-foreground">{items.length} 种</span>
           </div>
 
-          {(order.items ?? []).map(item => {
+          {items.map(item => {
             const deducted = item.deductedQty ?? 0
             const received = item.receivedQty ?? 0
             const remainingIn = Math.max(0, roundQuantity(deducted - received))
@@ -269,12 +307,14 @@ export default function PdaTransferInPage() {
                     <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs tabular-nums text-muted-foreground">
                       <span>计划 {formatQty(item.quantity)}</span>
                       <span>已出库 {formatQty(deducted)}</span>
-                      <span className="font-medium text-success-ink">已入库 {formatQty(received)}</span>
+                      <span className={received > 0 ? 'font-medium text-success-ink' : ''}>
+                        已入库 {formatQty(received)}
+                      </span>
                     </div>
                   </div>
-                  <div className={`shrink-0 rounded-xl px-2.5 py-1 text-right tabular-nums ${itemDone ? 'bg-success/10 text-success-ink' : 'bg-accent text-accent-foreground'}`}>
-                    <p className="text-xs font-medium opacity-80">{itemDone ? '已入库完' : '待入库'}</p>
-                    <p className="text-xl font-black leading-tight">
+                  <div className={`shrink-0 rounded-xl px-2.5 py-1.5 text-right tabular-nums ${itemDone ? 'bg-success/10 text-success-ink' : 'bg-primary/10 text-primary'}`}>
+                    <p className="text-xs font-medium opacity-80">{itemDone ? '已入完' : '待入库'}</p>
+                    <p className="text-lg font-bold leading-tight">
                       {formatQty(remainingIn)}
                       {item.unit ? <span className="ml-0.5 text-xs font-semibold">{item.unit}</span> : null}
                     </p>

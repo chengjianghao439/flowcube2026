@@ -33,7 +33,10 @@ function fixture() {
         return [{ insertId: row.id }]
       }
       if (/SELECT id FROM print_jobs\s+WHERE job_unique_key/.test(sql)) {
-        return [[...state.jobs.values()].filter(j => j.job_unique_key === params[0] && [0, 1, 2].includes(j.status) && j.warehouse_id === params[4] && j.job_type === params[5]).map(j => ({ id: j.id }))]
+        const activeStatuses = params.slice(1, -2)
+        const warehouseId = params[params.length - 2]
+        const jobType = params[params.length - 1]
+        return [[...state.jobs.values()].filter(j => j.job_unique_key === params[0] && activeStatuses.includes(j.status) && j.warehouse_id === warehouseId && j.job_type === jobType).map(j => ({ id: j.id }))]
       }
       if (/WHERE j.id=\?/.test(sql)) return [[state.jobs.get(Number(params[0]))].filter(Boolean)]
       if (/SELECT id, warehouse_id FROM print_jobs WHERE id=\?/.test(sql)) return [[state.jobs.get(Number(params[0]))].filter(Boolean)]

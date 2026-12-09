@@ -1,6 +1,4 @@
 import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
-import PdaOverviewText from '@/components/pda/PdaOverviewText'
-import PdaHandoffSummary from '@/components/pda/PdaHandoffSummary'
 /**
  * PDA 拣货退回 — 销售单在拣货中/待分拣被取消后，已拣容器的逆向归还
  * 路由：/pda/cancel-return（任务池列表）、/pda/cancel-return/:id（逐容器扫码归还）
@@ -9,7 +7,7 @@ import PdaHandoffSummary from '@/components/pda/PdaHandoffSummary'
  * 而不是后台批量解锁——避免货物已经拿出货架、但系统"看起来"还在原位的账实不符。
  */
 import { useState } from 'react'
-import {PackageX, CircleCheck, Loader2} from 'lucide-react'
+import { PackageX, CircleCheck, MapPin } from 'lucide-react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
@@ -21,10 +19,12 @@ import {
 import { getLocationByCodeApi } from '@/api/locations'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
+import PdaFlowSteps from '@/components/pda/PdaFlowSteps'
+import PdaTaskListCard from '@/components/pda/PdaTaskListCard'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
 import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaFlash from '@/components/pda/PdaFlash'
-import { PdaEmptyCard, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
+import { PdaEmptyCard, PdaListSkeleton, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
 import { useKitOperation } from '@/hooks/useKitOperation'
 import { captureKitReadOwner, assertKitReadOwner } from '@/hooks/useKits'
@@ -40,36 +40,49 @@ import { parseBarcode } from '@/utils/barcode'
 // ── 列表：待处理的拣货退回任务池 ──────────────────────────────────────────────
 function CancelReturnListPage() {
   const navigate = useNavigate()
-  const { data, isLoading, isError, refetch } = usePdaPendingCancelReturns()
+  const { data, isLoading, isFetching, isError, refetch } = usePdaPendingCancelReturns()
   const tasks = data ?? []
 
   return (
     <div className="min-h-screen bg-background">
-      <PdaHeader title="拣货退回" subtitle="逆向归还已拣库存条码" onBack={() => navigate('/pda')}
-        right={<PdaRefreshButton onRefresh={() => refetch()} />} />
-      <div className="max-w-md mx-auto px-4 py-5 space-y-4">
-        {!isError && <p className="text-xs text-muted-foreground">{tasks.length} 个任务待归还</p>}
-        {isLoading && <PdaLoading className="h-32" />}
+      <PdaHeader title="拣货退回" onBack={() => navigate('/pda')}
+        right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />} />
+      <div className="max-w-md mx-auto px-4 py-4 pb-[max(1.5rem,var(--pda-padding-bottom,0px))] space-y-3">
+        {!isLoading && !isError && tasks.length > 0 && (
+          <p className="text-xs text-muted-foreground tabular-nums">{tasks.length} 个任务待归还</p>
+        )}
+        {isLoading && <PdaListSkeleton />}
         {isError && <PdaQueryError onRetry={() => { void refetch() }} />}
         {!isLoading && !isError && tasks.length === 0 && (
           <PdaEmptyCard icon={<PackageX className="h-12 w-12 text-muted-foreground" />} title="暂无待归还任务" description="没有因订单取消而需要归还货物的任务" />
         )}
-        {!isError && tasks.map(t => (
-          <PdaCard key={t.id} className="w-full" onClick={() => navigate(`/pda/cancel-return/${t.id}`)}>
-            <div className="space-y-2">
-              <div className="flex items-start justify-between gap-3">
-                <p className="font-mono font-semibold text-foreground whitespace-normal [overflow-wrap:anywhere]">{t.taskNo}</p>
-                <SoftStatusLabel
-                  label={`待归还 ${t.containersRemaining}${t.packagesRemaining > 0 ? ` · 待拆箱 ${t.packagesRemaining}` : ''}`}
-                  tone="warning"
-                  className="shrink-0"
-                />
-              </div>
-              <PdaOverviewText>{t.customerName ?? '未知客户'}</PdaOverviewText>
-              <p className="text-sm text-muted-foreground">{t.warehouseName}</p>
-            </div>
-          </PdaCard>
-        ))}
+        {!isError && tasks.map(t => {
+          const returned = t.containersReturned ?? 0
+          const totalContainers = Math.max(t.containersRemaining, returned + t.containersRemaining)
+          const totalSteps = totalContainers + t.packagesRemaining
+          const pct = totalSteps > 0 ? Math.min(100, Math.round((returned / totalSteps) * 100)) : 0
+          const itemCount = t.itemCount ?? 0
+          return (
+            <PdaTaskListCard
+              key={t.id}
+              code={t.taskNo}
+              badges={<SoftStatusLabel label="待归还" tone="warning" className="shrink-0" />}
+              actionLabel="去归还 →"
+              title={t.customerName ?? '未知客户'}
+              meta={[t.warehouseName, t.saleOrderNo ? `销售单 ${t.saleOrderNo}` : null].filter(Boolean).join(' · ')}
+              remark={t.remark}
+              progress={totalSteps > 0 ? {
+                summary: `已归还 ${returned} / 共 ${totalContainers} 个条码${t.packagesRemaining > 0 ? ` · 待拆箱 ${t.packagesRemaining}` : ''}`,
+                trailing: `待归还 ${t.containersRemaining}`,
+                trailingTone: 'warning',
+                pct,
+              } : null}
+              footerLeft={itemCount > 0 ? `${itemCount} 种商品` : undefined}
+              time={t.cancelRequestedAt}
+              onClick={() => navigate(`/pda/cancel-return/${t.id}`)}
+            />
+          )
+        })}
       </div>
     </div>
   )
@@ -77,6 +90,11 @@ function CancelReturnListPage() {
 
 // ── 详情：逐容器扫码归还 ──────────────────────────────────────────────────────
 type Step = 'scan-container' | 'scan-location'
+
+const CANCEL_RETURN_STEPS = [
+  { id: 'scan-container', label: '扫描库存条码' },
+  { id: 'scan-location', label: '扫描库位条码' },
+] as const
 
 function CancelReturnDetailPage({ taskId }: { taskId: number }) {
   const navigate = useNavigate()
@@ -87,7 +105,7 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
   const { flash, ok, err } = usePdaFeedback()
 
   const [owner] = useState(captureKitReadOwner)
-  const { data: detail, isLoading, isError, refetch } = usePdaCancelReturnDetail(taskId, owner)
+  const { data: detail, isLoading, isFetching, isError, refetch } = usePdaCancelReturnDetail(taskId, owner)
   const network = useNetworkStatus()
   const legacy = usePendingRequests().records.find(r => r.action === `warehouse.cancel-return.${taskId}` || r.action === `warehouse.cancel-return-box.${taskId}`)
   type RowBody = { taskId: number; containerId: number; barcode: string; locationId: number }
@@ -145,12 +163,12 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
       if (!boxAction.canApply(submitted)) return 'ignored'
       const result = submitted.data
       if (result.finalized) {
-        ok(`✓ 已确认拆箱 ${found.barcode}，任务全部处理完成，已取消`)
+        ok(`已确认拆箱 ${found.barcode}，任务全部处理完成，已取消`)
         await qc.invalidateQueries({ queryKey: ['pda-cancel-returns-pending'] })
         navigate('/pda/cancel-return')
         return 'accepted'
       }
-      ok(`✓ 已确认拆箱 ${found.barcode}，剩余 ${result.containersRemaining} 个库存条码 / ${result.packagesRemaining} 个箱子待处理`)
+      ok(`已确认拆箱 ${found.barcode}，剩余 ${result.containersRemaining} 个库存条码 / ${result.packagesRemaining} 个箱子待处理`)
       await refetch()
       return 'accepted'
     } catch (error: unknown) {
@@ -198,14 +216,14 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
       }
       const result = submitted.data
       if (result.finalized) {
-        ok(`✓ 已归还到 ${loc.code}，任务全部归还完成，已取消`)
+        ok(`已归还到 ${loc.code}，任务全部归还完成，已取消`)
         setStep('scan-container')
         setTarget(null)
         await qc.invalidateQueries({ queryKey: ['pda-cancel-returns-pending'] })
         navigate('/pda/cancel-return')
         return 'accepted'
       }
-      ok(`✓ 已归还到 ${loc.code}，剩余 ${result.remaining} 个库存条码待归还`)
+      ok(`已归还到 ${loc.code}，剩余 ${result.remaining} 个库存条码待归还`)
       setStep('scan-container')
       setTarget(null)
       await refetch()
@@ -227,7 +245,6 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
 
   // Receipt ownership is independent of detail VIEW permission and loading.
   const recoveryUI = <>
-        <PdaFlash flash={flash} />
         {legacy && (
           <PdaCard className="border-destructive/30 bg-destructive/10 text-destructive-ink space-y-1">
             <p className="text-sm font-semibold">历史归还记录缺少原服务器与登录身份，不能认作当前操作；请人工核对原任务，暂勿重复扫码。</p>
@@ -278,6 +295,7 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
   if (isError || (!isLoading && !detail)) {
     return <div className="min-h-screen bg-background">
       <PdaHeader title="拣货退回确认" onBack={() => navigate('/pda/cancel-return')} />
+      <PdaFlash flash={flash} />
       <div className="max-w-md mx-auto px-4 pt-6 space-y-4">{recoveryUI}<PdaQueryError onRetry={() => { void refetch() }} /></div>
     </div>
   }
@@ -286,6 +304,7 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
     return (
       <div className="min-h-screen bg-background">
         <PdaHeader title="拣货退回确认" onBack={() => navigate('/pda/cancel-return')} />
+        <PdaFlash flash={flash} />
         <div className="max-w-md mx-auto px-4 pt-6 space-y-4">{recoveryUI}<PdaLoading className="h-40 mt-8" /></div>
       </div>
     )
@@ -293,91 +312,177 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
 
   return (
     <div className="flex min-h-screen flex-col bg-background">
-      <PdaHeader title="拣货退回确认" subtitle={detail.taskNo}
-        backLabel="← 拣货退回" onBack={() => navigate('/pda/cancel-return')}
-        right={<PdaRefreshButton onRefresh={() => refetch()} />} />
+      <PdaHeader
+        title="拣货退回确认"
+        subtitle={detail.taskNo}
+        backLabel="← 拣货退回"
+        onBack={() => navigate('/pda/cancel-return')}
+        right={<PdaRefreshButton loading={isFetching} onRefresh={() => { void refetch() }} />}
+      />
+      <PdaFlash flash={flash} />
 
-      <div className="max-w-md mx-auto flex-1 px-4 pb-8 space-y-4 py-4 w-full">
-        <PdaHandoffSummary handoff={detail.handoff} confirmations={detail.confirmations} />
+      <div className="w-full border-b border-border bg-muted/40">
+        <div className="mx-auto flex max-w-md flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            {detail.warehouseName && (
+              <span className="rounded-md bg-primary/10 px-2 py-0.5 font-semibold text-primary">
+                {detail.warehouseName}
+              </span>
+            )}
+            <span className="font-medium text-foreground [overflow-wrap:anywhere]">
+              {detail.customerName || detail.taskNo}
+            </span>
+          </div>
+          <span className="shrink-0 font-medium tabular-nums text-muted-foreground">
+            待归还 {detail.containers.length}{detail.packages.length > 0 ? ` · 待拆箱 ${detail.packages.length}` : ''}
+          </span>
+        </div>
+      </div>
+
+      <PdaFlowSteps steps={CANCEL_RETURN_STEPS} currentId={step} />
+
+      <div className="max-w-md mx-auto flex-1 px-4 py-3.5 pb-6 space-y-3 w-full overflow-y-auto">
         {recoveryUI}
 
-        <div className={`rounded-2xl border-2 px-4 py-3 text-center transition-all motion-reduce:transition-none ${
-          scanning ? 'border-warning/30 bg-warning/10' :
-          step === 'scan-container' ? 'border-primary/30 bg-primary/5' : 'border-success/30 bg-success/10'
-        }`}>
-          <p className="text-sm font-semibold text-foreground">
-            {scanning ? <span className="inline-flex items-center gap-1"><Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" />处理中…</span> :
-             step === 'scan-container' ? '扫描待归还库存条码，或待拆箱箱子条码' :
-             target?.suggestedLocationCode
-               ? `扫描原库位条码确认放回：${target.suggestedLocationCode}`
-               : '原库位缺失，请扫描本仓可用库位条码确认放回'}
-          </p>
-        </div>
-
         {target && step === 'scan-location' && (
-          <PdaCard>
-            <div className="space-y-2 text-sm">
-              <p className="text-xs text-muted-foreground">
-                {target.suggestedLocationCode
-                  ? '必须放回原库位，系统仅接受下方指定库位的条码'
-                  : '原库位记录缺失，请扫描本仓任意可用库位条码放回'}
-              </p>
-              <div className="rounded-xl bg-primary/5 border border-primary/20 p-4 text-center">
-                <p className="font-mono text-3xl font-black text-primary tracking-widest [overflow-wrap:anywhere]">{target.suggestedLocationCode ?? '本仓可用库位'}</p>
-                <p className="text-xs text-muted-foreground mt-1">{target.suggestedLocationCode ? '请放回此库位' : '扫描目标库位条码确认'}</p>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <p className="text-xs text-muted-foreground">商品</p>
-                  <PdaProductIdentity code={target.barcode} name={target.productName} view="detail" />
+          <div className="rounded-2xl border border-primary/40 bg-primary/5 px-4 py-3 space-y-3">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex items-center gap-1.5 text-xs font-medium text-primary">
+                  <MapPin className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>{target.suggestedLocationCode ? '已扫库存条码 · 请扫原库位放回' : '已扫库存条码 · 请扫本仓可用库位'}</span>
                 </div>
-                <div className="shrink-0 text-right tabular-nums">
-                  {target.quantitySource === 'active_pick' ? <><p className="font-bold text-primary">本任务应归还 {target.taskReturnQty}</p><p className="text-xs text-muted-foreground">条码账面 {target.remainingQty}</p></> : <><p className="text-xs text-muted-foreground">数量</p><p className="font-bold text-primary">{target.qty}</p></>}
-                </div>
+                <p className="font-mono text-xl font-bold leading-tight text-primary [overflow-wrap:anywhere]">
+                  {target.barcode}
+                </p>
+                {target.productName && (
+                  <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{target.productName}</p>
+                )}
               </div>
-              <button type="button" className="min-h-11 rounded-md px-2 text-xs text-muted-foreground hover:text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              <button
+                type="button"
+                className="inline-flex min-h-11 shrink-0 items-center rounded-xl border border-primary/30 bg-background px-3 text-xs font-medium text-primary disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 disabled={scanning || blocked}
                 onClick={() => { setStep('scan-container'); setTarget(null) }}
-              >← 取消，重新扫条码</button>
+              >
+                取消重扫
+              </button>
             </div>
-          </PdaCard>
+            <div className="rounded-xl border border-primary/25 bg-card px-3 py-3 text-center">
+              <p className="font-mono text-2xl font-black tracking-wider text-primary [overflow-wrap:anywhere]">
+                {target.suggestedLocationCode ?? '本仓可用库位'}
+              </p>
+              <p className="mt-1 text-xs text-muted-foreground">
+                {target.suggestedLocationCode
+                  ? '必须放回原库位，系统仅接受此库位条码'
+                  : '原库位缺失，请扫本仓任意可用库位条码放回'}
+              </p>
+            </div>
+            <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
+              <span className="text-muted-foreground">归还数量</span>
+              {target.quantitySource === 'active_pick' ? (
+                <span className="font-semibold text-primary">
+                  本任务应归还 {target.taskReturnQty} · 条码账面 {target.remainingQty}
+                </span>
+              ) : (
+                <span className="font-bold text-primary">{target.qty}</span>
+              )}
+            </div>
+          </div>
         )}
 
-        <div>
-          <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">待归还库存条码（{detail.containers.length}）</p>
-          {detail.containers.length === 0 && detail.packages.length === 0 && (
-            <PdaEmptyCard icon={<CircleCheck className="h-12 w-12 text-success-ink" />} title="已全部归还" description="任务即将自动取消" />
-          )}
-          <div className="space-y-2">
-            {detail.containers.map(c => (
-              <div key={c.containerId} className="rounded-xl border border-border bg-card p-3 flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <PdaProductIdentity code={c.barcode} name={c.productName} view="detail" />
-                </div>
-                <div className="shrink-0 text-right tabular-nums">{c.quantitySource === 'active_pick' ? <><p className="text-sm font-bold text-primary">本任务应归还 {c.taskReturnQty}</p><p className="text-xs text-muted-foreground">条码账面 {c.remainingQty}</p></> : <p className="text-sm font-bold text-primary">{c.qty}</p>}</div>
+        {detail.containers.length === 0 && detail.packages.length === 0 ? (
+          <PdaEmptyCard icon={<CircleCheck className="h-12 w-12 text-success-ink" />} title="已全部归还" description="任务即将自动取消" />
+        ) : (
+          <>
+            <PdaCard padding="sm" className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-sm font-semibold text-foreground">待归还库存条码</span>
+                <span className="rounded-full bg-warning/15 px-2 py-0.5 text-xs font-semibold tabular-nums text-warning-ink">
+                  {detail.containers.length} 个
+                </span>
               </div>
-            ))}
-          </div>
-        </div>
-
-        {detail.packages.length > 0 && (
-          <div>
-            <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">待拆箱箱子（{detail.packages.length}）</p>
-            <p className="text-xs text-muted-foreground mb-2">这些箱子已经完成打包并打印过箱贴，需要人工拆箱后扫描箱子条码确认处理</p>
-            <div className="space-y-2">
-              {detail.packages.map(p => (
-                <div key={p.packageId} className="rounded-xl border border-border bg-card p-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <p className="font-mono text-xs font-semibold text-foreground min-w-0 [overflow-wrap:anywhere]">{p.barcode}</p>
-                    <span className="text-xs text-muted-foreground shrink-0 tabular-nums">{p.items.length} 种商品</span>
-                  </div>
-                  <p className="text-xs text-muted-foreground min-w-0 whitespace-normal [overflow-wrap:anywhere] mt-1">
-                    {p.items.map(i => `${i.productName ?? '—'} × ${i.qty}${i.unit ? ` ${i.unit}` : ''}`).join('、') || '（箱内无商品记录）'}
-                  </p>
+              <p className="text-xs text-muted-foreground">
+                {detail.packages.length > 0
+                  ? '先扫下方库存条码再扫库位放回；已封箱的箱子请先拆箱再扫箱码确认。'
+                  : '先扫下方待归还库存条码，再扫对应库位条码确认放回货架。'}
+              </p>
+              {detail.containers.length === 0 ? (
+                <p className="rounded-xl bg-muted/40 px-3 py-2.5 text-center text-xs text-muted-foreground">
+                  库存条码已全部归还，请完成下方拆箱确认
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {detail.containers.map(c => {
+                    const isSelected = target?.containerId === c.containerId && step === 'scan-location'
+                    return (
+                      <div
+                        key={c.containerId}
+                        className={`rounded-xl border px-3 py-2.5 transition-colors ${
+                          isSelected ? 'border-primary/50 bg-primary/5' : 'border-border bg-muted/20'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-mono text-sm font-bold text-foreground [overflow-wrap:anywhere]">
+                                {c.barcode}
+                              </span>
+                              {c.suggestedLocationCode && (
+                                <span className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
+                                  原库位 {c.suggestedLocationCode}
+                                </span>
+                              )}
+                            </div>
+                            {c.productName && (
+                              <PdaProductIdentity name={c.productName} view="detail" />
+                            )}
+                          </div>
+                          <div className="shrink-0 text-right tabular-nums">
+                            {c.quantitySource === 'active_pick' ? (
+                              <>
+                                <p className="text-xs font-bold text-primary">本任务应归还 {c.taskReturnQty}</p>
+                                <p className="text-xs text-muted-foreground">条码账面 {c.remainingQty}</p>
+                              </>
+                            ) : (
+                              <span className="text-xs font-bold text-primary">数量 {c.qty}</span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    )
+                  })}
                 </div>
-              ))}
-            </div>
-          </div>
+              )}
+            </PdaCard>
+
+            {detail.packages.length > 0 && (
+              <PdaCard padding="sm" className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-sm font-semibold text-foreground">待拆箱箱子</span>
+                  <span className="rounded-full bg-warning/15 px-2 py-0.5 text-xs font-semibold tabular-nums text-warning-ink">
+                    {detail.packages.length} 箱
+                  </span>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  已封箱并打印箱贴的箱子需人工拆开后直接扫描箱子条码确认处理。
+                </p>
+                <div className="space-y-2">
+                  {detail.packages.map(p => (
+                    <div key={p.packageId} className="rounded-xl border border-border bg-muted/20 px-3 py-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="font-mono text-sm font-bold text-foreground min-w-0 [overflow-wrap:anywhere]">{p.barcode}</p>
+                        <span className="text-xs text-muted-foreground shrink-0 tabular-nums">{p.items.length} 种商品</span>
+                      </div>
+                      <p className="text-xs text-muted-foreground min-w-0 whitespace-normal [overflow-wrap:anywhere] mt-1">
+                        {p.items.map(i => `${i.productName ?? '—'} × ${i.qty}${i.unit ? ` ${i.unit}` : ''}`).join('、') || '（箱内无商品记录）'}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </PdaCard>
+            )}
+          </>
         )}
       </div>
       <PdaBottomBar>

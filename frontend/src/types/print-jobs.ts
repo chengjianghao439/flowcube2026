@@ -5,7 +5,7 @@ export type BarcodePrintCategory = 'inbound' | 'outbound' | 'logistics'
 export interface BarcodePrintJobInfo {
   id: number
   status: number
-  statusKey: 'no_job' | 'unassigned' | 'queued' | 'printing' | 'success' | 'failed' | 'timeout' | 'cancelled' | 'voided' | 'voided_job' | 'unknown'
+  statusKey: 'no_job' | 'awaiting_print' | 'unassigned' | 'queued' | 'printing' | 'success' | 'failed' | 'timeout' | 'cancelled' | 'voided' | 'voided_job' | 'unknown'
   printStateLabel: string
   printerId: number | null
   printerCode: string | null

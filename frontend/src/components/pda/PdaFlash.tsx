@@ -67,7 +67,7 @@ export default function PdaFlash({ flash, className = '', inline = false }: Prop
       style={inline ? undefined : { top: topOffset }}
       className={inline
         ? `flex items-center gap-2 rounded-xl border px-3.5 py-2.5 text-sm font-semibold shadow-sm pda-flash-enter ${STYLE[flash.type]} ${className}`
-        : `sticky z-20 mx-auto mt-2 w-[calc(100%-2rem)] max-w-md flex items-center gap-2 rounded-xl border px-4 py-2.5 text-sm font-semibold shadow-sm pda-flash-enter ${STYLE[flash.type]} ${className}`
+        : `sticky z-30 mx-auto mt-2 w-[calc(100%-2rem)] max-w-md flex items-center gap-2 rounded-xl border px-4 py-2.5 text-sm font-semibold shadow-sm pda-flash-enter ${STYLE[flash.type]} ${className}`
       }
     >
       <FlashIcon type={flash.type} />

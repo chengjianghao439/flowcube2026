@@ -236,9 +236,12 @@ export default function SalePage() {
 
   // ── 列定义 ───────────────────────────────────────────────────────────────
   const columns: TableColumn<SaleOrder>[] = [
-    { key: 'orderNo', title: '销售单号', width: 142, minWidth: 142, noWrap: true, render: (_, r) => (
-      <button type="button" className="max-w-full whitespace-normal [overflow-wrap:anywhere] rounded text-left font-medium text-primary hover:underline focus-visible:outline focus-visible:outline-ring"
-        onClick={() => goToDetail(r)}>{r.orderNo}</button>
+    { key: 'orderNo', title: '销售单号', width: 160, minWidth: 152, noWrap: true, render: (_, r) => (
+      <div className="flex flex-wrap items-center gap-1.5">
+        <button type="button" className="max-w-full whitespace-normal [overflow-wrap:anywhere] rounded text-left font-medium text-primary hover:underline focus-visible:outline focus-visible:outline-ring"
+          onClick={() => goToDetail(r)}>{r.orderNo}</button>
+        {r.isUrgent && <SoftStatusLabel label="加急" tone="danger" />}
+      </div>
     ) },
     { key: 'customerName', title: '客户', width: 124, minWidth: 112 },
     { key: 'status', title: '状态', width: 104, minWidth: 104, render: (_, r) => { const ws = getSaleWorkflowStatus(r); return <SoftStatusLabel label={ws.label} tone={ws.tone} title={ws.detail} onClick={r.taskNo && r.taskId ? () => goToDetail(r) : undefined} /> } },

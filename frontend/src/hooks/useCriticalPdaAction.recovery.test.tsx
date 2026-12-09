@@ -12,7 +12,7 @@ vi.mock('@/hooks/useNetworkStatus',()=>({useNetworkStatus:()=> 'online'}))
 vi.mock('@/api/operation-requests',()=>({getOperationRequestStatusApi:api.receipt}))
 let action = 'inbound.receive.7'
 let root:Root, critical:ReturnType<typeof useCriticalPdaAction>
-const body={productId:3,packages:[{qty:2},{qty:1}],batchNo:'合成批次',confirmDuplicate:true}
+const body={productId:3,packages:[{qty:2},{qty:1}],confirmDuplicate:true}
 async function mount(){root=createRoot(document.createElement('div'));function Probe(){critical=useCriticalPdaAction({action,label:'作业',onConfirmed:api.confirmed,resolveServerState:api.weak,retryExecutor:api.retry});return null}await act(async()=>root.render(<Probe/>))}
 beforeEach(async()=>{
  Object.defineProperty(globalThis, 'crypto', { configurable: true, value: webcrypto })

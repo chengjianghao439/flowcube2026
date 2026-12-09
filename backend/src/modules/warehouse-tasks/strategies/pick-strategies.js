@@ -6,9 +6,9 @@ const { roundQty } = require('../../../utils/unitConversion')
 /**
  * PDA 拣货扫码策略标识：
  * - sale_return_reverse：销售退货返货出库（仅允许预锁的同退货单容器）
- * - extract_plastic_box：普通销售出库扫塑料盒（container_type=2，即时扣盒拆新 I 码）
- * - forbid_whole_case_partial：普通销售出库扫普通大箱但数量小于箱内余量（严禁直接散拣，引导先拆箱或补入塑料盒）
- * - lock_whole_container：普通销售整箱拿走（qty === remaining_qty）或采购退货整容器锁定
+ * - extract_plastic_box：扫散件盒（container_type=2，即时扣盒拆新 I 码）
+ * - forbid_whole_case_partial：扫普通库存箱但数量小于箱内余量（彻底禁止大箱散拣，只允许整箱拿走）
+ * - lock_whole_container：普通库存箱整箱拿走（qty === remaining_qty）
  */
 const PICK_STRATEGY = Object.freeze({
   SALE_RETURN_REVERSE: 'sale_return_reverse',
@@ -23,7 +23,7 @@ function isNormalSaleOutTask(taskRow) {
 
 function peekRequiresDimensionLock({ taskRow, peekRow }) {
   if (taskRow?.task_type === 'sale_return_out') return true
-  if (!isNormalSaleOutTask(taskRow) || !peekRow) return false
+  if (!peekRow) return false
   return Number(peekRow.container_type) === 2
 }
 
@@ -31,27 +31,26 @@ function resolvePickStrategy({ taskRow, containerRow, qty }) {
   if (taskRow?.task_type === 'sale_return_out') {
     return { kind: PICK_STRATEGY.SALE_RETURN_REVERSE, isExtract: false, isForbidden: false, sourceRefType: null }
   }
-  const normalSale = isNormalSaleOutTask(taskRow)
   const containerType = Number(containerRow.container_type)
-  if (normalSale && containerType === 2) {
+  if (containerType === 2) {
     return { kind: PICK_STRATEGY.EXTRACT_PLASTIC_BOX, isExtract: true, isForbidden: false, sourceRefType: 'plastic_box_pick' }
   }
   const remainingQty = roundQty(Number(containerRow.remaining_qty))
   const pickQty = roundQty(Number(qty))
-  if (normalSale && containerType === 1 && remainingQty > 0 && pickQty < remainingQty) {
+  if (containerType === 1 && remainingQty > 0 && pickQty < remainingQty) {
     return { kind: PICK_STRATEGY.FORBID_WHOLE_CASE_PARTIAL, isExtract: false, isForbidden: true, sourceRefType: null }
   }
   return { kind: PICK_STRATEGY.LOCK_WHOLE_CONTAINER, isExtract: false, isForbidden: false, sourceRefType: null }
 }
 
 /**
- * 仓库规则：普通大箱只允许整箱拿走，严禁直接开大箱散拣（避免大箱被单任务独占锁死，也保证货架整箱完好）。
+ * 仓库规则：彻底禁止大箱散拣。普通箱只允许整箱拿走；需要零散或中小箱时，必须先拆成小箱或放入散件盒。
  */
 function assertWholeCaseNotPartialPick(containerRow, qty) {
   const remainingQty = roundQty(Number(containerRow.remaining_qty))
   const pickQty = roundQty(Number(qty))
   throw new AppError(
-    `普通大箱不可直接散拣（箱内余量 ${remainingQty}，本次需拣 ${pickQty}），请先拆分大箱或补货入塑料盒后再扫码取散货`,
+    `普通大箱不可直接散拣（箱内余量 ${remainingQty}，本次需拣 ${pickQty}），请先拆成小箱或补货入散件盒后再扫码拣货`,
     400,
     'WHOLE_CASE_PARTIAL_PICK_FORBIDDEN',
   )

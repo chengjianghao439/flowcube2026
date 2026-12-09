@@ -6,21 +6,43 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import Page from './move'
 
 const api = vi.hoisted(() => ({
+  productByBarcode: vi.fn(),
   container: vi.fn(),
   location: vi.fn(),
-  assignLocation: vi.fn(),
+  batchMove: vi.fn(),
   networkStatus: 'online' as 'online' | 'offline',
 }))
 
 vi.mock('@/api/inventory', () => ({
+  getInventoryProductByBarcodeApi: api.productByBarcode,
   getContainerByBarcodeApi: api.container,
-  assignContainerLocationApi: api.assignLocation,
+  batchMoveContainersApi: api.batchMove,
 }))
 vi.mock('@/api/locations', () => ({
   getLocationByCodeApi: api.location,
 }))
 vi.mock('@/hooks/useNetworkStatus', () => ({
   useNetworkStatus: () => api.networkStatus,
+}))
+vi.mock('@/hooks/useCriticalPdaAction', () => ({
+  useCriticalPdaAction: () => ({
+    blockedReason: null,
+    pendingRecord: null,
+    confirming: false,
+    phase: 'idle',
+    phaseMessage: null,
+    lastErrorMessage: null,
+    submitBlocked: false,
+    canRetry: false,
+    confirmPending: vi.fn(),
+    retryPending: vi.fn(),
+    clearPending: vi.fn(),
+    clearError: vi.fn(),
+    run: async <T,>(execute: (key: string, config: Record<string, unknown>) => Promise<T>) => ({
+      kind: 'success' as const,
+      data: await execute('stable-move-key', { automaticReplay: false }),
+    }),
+  }),
 }))
 
 let host: HTMLDivElement
@@ -44,29 +66,75 @@ async function scan(code: string) {
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
 }
 
+async function clickButton(prefix: string) {
+  const btn = [...host.querySelectorAll('button')].find(b => b.textContent?.includes(prefix))
+  expect(btn, `未找到按钮: ${prefix}`).toBeTruthy()
+  await act(async () => { btn!.click() })
+}
+
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  sessionStorage.clear()
+  localStorage.clear()
   vi.resetAllMocks()
   api.networkStatus = 'online'
-  api.container.mockResolvedValue({
-    containerId: 301,
-    barcode: 'I000301',
+  api.productByBarcode.mockResolvedValue({
     productId: 11,
-    productCode: 'SKU-01',
+    productCode: 'P000011',
     productName: '测试胶带',
-    warehouseId: 1,
-    warehouseName: '北京主仓',
-    locationId: 10,
-    locationCode: 'A-01-01',
-    remainingQty: 12,
+    productBarcode: '6901234567890',
     unit: '卷',
-    containerKind: 'inventory',
-    containerStatus: 'stored',
-    lockedByTaskId: null,
-    lockedByTaskNo: null,
   })
-  api.location.mockResolvedValue({ id: 20, code: 'B-02-03' })
-  api.assignLocation.mockResolvedValue({ containerId: 301, barcode: 'I000301', locationCode: 'B-02-03' })
+  api.container.mockImplementation(async (barcode: string) => {
+    if (barcode === 'I000302') {
+      return {
+        containerId: 302,
+        barcode: 'I000302',
+        productId: 11,
+        productCode: 'P000011',
+        productName: '测试胶带',
+        productBarcode: '6901234567890',
+        warehouseId: 1,
+        warehouseName: '北京主仓',
+        locationId: 10,
+        locationCode: 'A-01-01',
+        remainingQty: 8,
+        unit: '卷',
+        containerKind: 'inventory',
+        containerStatus: 'stored',
+        lockedByTaskId: null,
+        lockedByTaskNo: null,
+      }
+    }
+    return {
+      containerId: 301,
+      barcode: 'I000301',
+      productId: 11,
+      productCode: 'P000011',
+      productName: '测试胶带',
+      productBarcode: '6901234567890',
+      warehouseId: 1,
+      warehouseName: '北京主仓',
+      locationId: 10,
+      locationCode: 'A-01-01',
+      remainingQty: 12,
+      unit: '卷',
+      containerKind: 'inventory',
+      containerStatus: 'stored',
+      lockedByTaskId: null,
+      lockedByTaskNo: null,
+    }
+  })
+  api.location.mockResolvedValue({ id: 20, code: 'B-02-03', warehouseId: 1 })
+  api.batchMove.mockResolvedValue({
+    locationId: 20,
+    locationCode: 'B-02-03',
+    movedCount: 2,
+    containers: [
+      { containerId: 301, barcode: 'I000301', fromLocationId: 10 },
+      { containerId: 302, barcode: 'I000302', fromLocationId: 10 },
+    ],
+  })
   root = null
 })
 
@@ -75,25 +143,62 @@ afterEach(async () => {
   host?.remove()
 })
 
-test('库内移库：扫在库条码后扫新库位提交移库并记录结果', async () => {
+test('库内移库三步双扫闭环：移前扫商品码与全部库存码 → 扫目标库位 → 移后复扫全齐后批量提交', async () => {
   await mountPage()
-  await scan('I000301')
+  // 第一步：先扫商品条码，再扫两箱库存条码
+  await scan('6901234567890')
   expect(host.textContent).toContain('测试胶带')
-  expect(host.textContent).toContain('A-01-01')
+  expect(host.textContent).toContain('商品已核验')
 
+  await scan('I000301')
+  await scan('I000302')
+  expect(host.textContent).toContain('本次待移库存条码（2）')
+  expect(host.textContent).toContain('20 卷')
+
+  // 进入第二步并扫描目标库位
+  await clickButton('下一步：扫目标库位')
   await scan('B-02-03')
-  expect(api.assignLocation).toHaveBeenCalledWith(301, 20)
-  expect(host.textContent).toContain('最近一次移库已完成')
+  expect(host.textContent).toContain('移后复核进度')
+  expect(host.textContent).toContain('0 / 3')
+  expect(api.batchMove).not.toHaveBeenCalled()
+
+  // 第三步：扫错条码拦截，不触发提交
+  await scan('I000999')
+  expect(host.textContent).toContain('不匹配商品条码或本次移库清单')
+  expect(api.batchMove).not.toHaveBeenCalled()
+
+  // 逐一复扫商品条码和两箱库存条码，扫齐后自动批量提交
+  await scan('P000011')
+  expect(host.textContent).toContain('1 / 3')
+  expect(api.batchMove).not.toHaveBeenCalled()
+
+  await scan('I000301')
+  expect(host.textContent).toContain('2 / 3')
+  expect(api.batchMove).not.toHaveBeenCalled()
+
+  await scan('I000302')
+  expect(api.batchMove).toHaveBeenCalledWith(
+    {
+      containerIds: [301, 302],
+      locationId: 20,
+      productId: 11,
+    },
+    expect.any(String),
+    expect.any(Object),
+  )
+  expect(host.textContent).toContain('最近一次移库已完成（双扫核验通过）')
   expect(host.textContent).toContain('B-02-03')
 })
 
-test('待上架容器或已被拣货锁定的容器不可执行库内移库', async () => {
+test('移前先扫库存条码未扫商品条码时不可进入下一步，且拒绝待上架、已锁定或异商品条码', async () => {
   await mountPage()
   api.container.mockResolvedValueOnce({
-    containerId: 302,
-    barcode: 'I000302',
-    productCode: 'SKU-02',
+    containerId: 305,
+    barcode: 'I000305',
+    productId: 12,
+    productCode: 'P000012',
     productName: '待上架货',
+    warehouseId: 1,
     warehouseName: '北京主仓',
     locationId: null,
     locationCode: null,
@@ -101,15 +206,16 @@ test('待上架容器或已被拣货锁定的容器不可执行库内移库', as
     unit: '件',
     containerStatus: 'waiting_putaway',
   })
-  await scan('I000302')
+  await scan('I000305')
   expect(host.textContent).toContain('尚未上架')
-  expect(api.assignLocation).not.toHaveBeenCalled()
 
   api.container.mockResolvedValueOnce({
-    containerId: 303,
-    barcode: 'I000303',
-    productCode: 'SKU-03',
+    containerId: 306,
+    barcode: 'I000306',
+    productId: 13,
+    productCode: 'P000013',
     productName: '已锁货',
+    warehouseId: 1,
     warehouseName: '北京主仓',
     locationId: 10,
     locationCode: 'A-01-01',
@@ -119,16 +225,39 @@ test('待上架容器或已被拣货锁定的容器不可执行库内移库', as
     lockedByTaskId: 88,
     lockedByTaskNo: 'WT20261204001',
   })
-  await scan('I000303')
+  await scan('I000306')
   expect(host.textContent).toContain('WT20261204001')
-  expect(api.assignLocation).not.toHaveBeenCalled()
-})
 
-test('扫到容器当前所在库位时提示无需重复移库且不调用接口', async () => {
-  await mountPage()
+  // 先扫合法箱码但未扫商品条码：下一步按钮保持禁用
   await scan('I000301')
-  api.location.mockResolvedValueOnce({ id: 10, code: 'A-01-01' })
+  expect(host.textContent).toContain('待扫商品码')
+  const nextBtn = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('请先扫描商品条码'))
+  expect(nextBtn?.disabled).toBe(true)
+
+  // 扫异商品箱码应被拦截
+  api.container.mockResolvedValueOnce({
+    containerId: 309,
+    barcode: 'I000309',
+    productId: 99,
+    productCode: 'P000099',
+    productName: '另一种商品',
+    warehouseId: 1,
+    warehouseName: '北京主仓',
+    locationId: 10,
+    locationCode: 'A-01-01',
+    remainingQty: 3,
+    unit: '箱',
+    containerStatus: 'stored',
+    lockedByTaskId: null,
+  })
+  await scan('I000309')
+  expect(host.textContent).toContain('与当前商品「测试胶带」不符')
+
+  // 补扫匹配商品条码后解锁下一步，且选同原库位时提示无需重复移库
+  await scan('6901234567890')
+  await clickButton('下一步：扫目标库位')
+  api.location.mockResolvedValueOnce({ id: 10, code: 'A-01-01', warehouseId: 1 })
   await scan('A-01-01')
   expect(host.textContent).toContain('已在库位 A-01-01')
-  expect(api.assignLocation).not.toHaveBeenCalled()
+  expect(api.batchMove).not.toHaveBeenCalled()
 })

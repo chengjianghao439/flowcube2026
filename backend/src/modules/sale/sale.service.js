@@ -31,7 +31,7 @@ const { assertCreditWithinLimit } = require('./sale.credit')
 const { assertStatusAction } = require('../../constants/documentStatusRules')
 const { SALE_STATUS, SALE_STATUS_NAME } = require('../../constants/saleOrderStatus')
 const { SETTLEMENT_TYPE } = require('../../constants/settlementType')
-const { WT_STATUS_NAME } = require('../../constants/warehouseTaskStatus')
+const { WT_STATUS_NAME, WT_STATUS_TERMINAL } = require('../../constants/warehouseTaskStatus')
 const { beginOperationRequest, beginCreationOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 const { beijingTodayYmd } = require('../../utils/backendTime')
 const {
@@ -54,6 +54,7 @@ const fmt = row => ({
   customerId:row.customer_id, customerName:row.customer_name,
   warehouseId:row.warehouse_id, warehouseName:row.warehouse_name,
   status:row.status, statusName:SALE_STATUS_NAME[row.status],
+  isUrgent: Boolean(row.is_urgent),
   saleDate:row.sale_date, totalAmount:Number(row.total_amount), remark:row.remark,
   discountAmount: Number(row.discount_amount || 0),
   taskId:row.warehouse_task_id||row.task_id||null,
@@ -422,7 +423,7 @@ async function findById(id, scopeWarehouseIds = null, closurePermissions = null)
   })
 }
 
-async function create({ customerId, warehouseId, remark,
+async function create({ customerId, warehouseId, remark, isUrgent = false,
   carrierId, carrier, freightType, shippingProduct, receiverName, receiverPhone, receiverAddress, items, operator, requestKey, discountAmount, scopeWarehouseIds = null, commercialModel, commercialGroups, repeatCreate = false, disposalSource, disposalSourceAuthorized = false }) {
   if (disposalSource !== undefined && (commercialModel !== undefined || commercialGroups !== undefined || repeatCreate)) throw new AppError('处理来源不支持套单或重复开单组合', 400, 'DISPOSAL_HANDLING_INPUT_INVALID')
   commercialStore.assertRequestKey(commercialModel,requestKey)
@@ -434,7 +435,7 @@ async function create({ customerId, warehouseId, remark,
     for (const g of commercialGroups || []) assertInScope(scopeWarehouseIds,g.warehouseId || warehouseId,'销售单')
     // 创建类动作没有既有单据 ID 可绑，用**载荷指纹**充当作用域（2026-09-18 审计 [6] 收尾）：
     // 同一次创建的重试仍幂等，而把同一个键误用到另一次内容不同的创建上时不会再回放上一单的结果。
-    const creationPayload = { customerId, warehouseId, remark, carrierId, carrier, freightType, shippingProduct, receiverName, receiverPhone, receiverAddress, items, discountAmount, commercialModel, commercialGroups,
+    const creationPayload = { customerId, warehouseId, remark, ...(isUrgent ? { isUrgent: true } : {}), carrierId, carrier, freightType, shippingProduct, receiverName, receiverPhone, receiverAddress, items, discountAmount, commercialModel, commercialGroups,
       ...(disposalSource !== undefined ? { disposalSource } : {}) }
     // Opt-in only: no source does not load/query the new domain or add fingerprint fields.
     const handling = disposalSource !== undefined ? require('../disposal/disposal.handling.targets') : null
@@ -480,8 +481,8 @@ async function create({ customerId, warehouseId, remark,
     const discount = Math.max(0, Number(discountAmount) || 0)
     assertDiscountWithinTotal(discount, total)
     const [r] = await conn.query(
-      `INSERT INTO sale_orders (order_no,customer_id,customer_name,warehouse_id,warehouse_name,sale_date,total_amount,discount_amount,remark,carrier_id,carrier,freight_type,receiver_name,receiver_phone,receiver_address,shipping_product,operator_id,operator_name,cash_policy) VALUES (?,?,?,?,?,CURDATE(),?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-      [orderNo,customerId,customerName,warehouseId,warehouseName,total,discount,remark||null,carrierId||null,carrier||null,freightType||null,receiverName||null,receiverPhone||null,receiverAddress||null,shippingProduct,operator.userId,operator.realName,'cash-cents-v1']
+      `INSERT INTO sale_orders (order_no,customer_id,customer_name,warehouse_id,warehouse_name,sale_date,total_amount,discount_amount,is_urgent,remark,carrier_id,carrier,freight_type,receiver_name,receiver_phone,receiver_address,shipping_product,operator_id,operator_name,cash_policy) VALUES (?,?,?,?,?,CURDATE(),?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      [orderNo,customerId,customerName,warehouseId,warehouseName,total,discount,isUrgent ? 1 : 0,remark||null,carrierId||null,carrier||null,freightType||null,receiverName||null,receiverPhone||null,receiverAddress||null,shippingProduct,operator.userId,operator.realName,'cash-cents-v1']
     )
     const orderId = r.insertId
     if (commercial) await commercialStore.save(conn,orderId,1,commercial)
@@ -511,13 +512,13 @@ async function create({ customerId, warehouseId, remark,
 }
 
 // 编辑草稿：仅在 status=1（草稿）时允许，整体替换明细行
-async function update(id, { customerId, warehouseId, remark,
+async function update(id, { customerId, warehouseId, remark, isUrgent,
   carrierId, carrier, freightType, shippingProduct, receiverName, receiverPhone, receiverAddress, items, operator, scopeWarehouseIds = null, discountAmount, requestKey = null, commercialModel, commercialGroups, expectedRevision, expectedEditFingerprint, changeReason }) {
   normalizeReason(changeReason)
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    const orderRow = await lockStatusRow(conn, { table: 'sale_orders', id, columns: 'id, status, warehouse_id, commercial_model, commercial_revision, disposal_handling_link_id', entityName: '销售单' })
+    const orderRow = await lockStatusRow(conn, { table: 'sale_orders', id, columns: 'id, status, is_urgent, warehouse_id, commercial_model, commercial_revision, disposal_handling_link_id', entityName: '销售单' })
     assertInScope(scopeWarehouseIds, orderRow.warehouse_id, '销售单')
     const handlingLink = await handlingGuards.readLink(conn, orderRow, 'sale_order', scopeWarehouseIds)
     commercialStore.assertModel(orderRow,{commercialModel,expectedRevision,expectedEditFingerprint},{allowEdit:true})
@@ -528,7 +529,7 @@ async function update(id, { customerId, warehouseId, remark,
     }
     for (const g of commercialGroups || []) assertInScope(scopeWarehouseIds,g.warehouseId || warehouseId,'销售单')
     const action = operationAction('update', id, { ...orderRow, commercial_model: commercialModel || orderRow.commercial_model })
-    const payload = { customerId, warehouseId, remark, carrierId, carrier, freightType, shippingProduct, receiverName, receiverPhone, receiverAddress, items, discountAmount, commercialModel, commercialGroups, ...(expectedEditFingerprint ? { expectedEditFingerprint } : {}), ...(changeReason !== undefined ? { changeReason } : {}) }
+    const payload = { customerId, warehouseId, remark, ...(isUrgent !== undefined ? { isUrgent } : {}), carrierId, carrier, freightType, shippingProduct, receiverName, receiverPhone, receiverAddress, items, discountAmount, commercialModel, commercialGroups, ...(expectedEditFingerprint ? { expectedEditFingerprint } : {}), ...(changeReason !== undefined ? { changeReason } : {}) }
     const requestFingerprint = await assertChangeRequest(conn, { requestKey, action, userId: operator?.userId, payload })
     const requestState = await beginCreationOperationRequest(conn, { requestKey, action, userId: operator?.userId ?? null, payload })
     await bindChangeRequest(conn, requestState, requestFingerprint)
@@ -554,9 +555,10 @@ async function update(id, { customerId, warehouseId, remark,
     const discount = Math.max(0, Number(discountAmount) || 0)
     assertDiscountWithinTotal(discount, total)
     const deliverySnapshot = await snapshotItemCommitments(conn, id)
+    const nextUrgent = isUrgent === undefined ? (Number(orderRow.is_urgent) === 1 ? 1 : 0) : (isUrgent ? 1 : 0)
     await conn.query(
-      `UPDATE sale_orders SET customer_id=?,customer_name=?,warehouse_id=?,warehouse_name=?,total_amount=?,discount_amount=?,remark=?,carrier_id=?,carrier=?,freight_type=?,receiver_name=?,receiver_phone=?,receiver_address=?,shipping_product=? WHERE id=?`,
-      [customerId, customerName, warehouseId, warehouseName, total, discount, remark||null, carrierId||null, carrier||null, freightType||null, receiverName||null, receiverPhone||null, receiverAddress||null, shippingProduct, id]
+      `UPDATE sale_orders SET customer_id=?,customer_name=?,warehouse_id=?,warehouse_name=?,total_amount=?,discount_amount=?,is_urgent=?,remark=?,carrier_id=?,carrier=?,freight_type=?,receiver_name=?,receiver_phone=?,receiver_address=?,shipping_product=? WHERE id=?`,
+      [customerId, customerName, warehouseId, warehouseName, total, discount, nextUrgent, remark||null, carrierId||null, carrier||null, freightType||null, receiverName||null, receiverPhone||null, receiverAddress||null, shippingProduct, id]
     )
     if (commercial) await commercialStore.save(conn,id,Number(orderRow.commercial_revision)+1,commercial)
     else {
@@ -1191,6 +1193,7 @@ async function ship(id, operator, { itemIds = null, items = null, scopeWarehouse
         warehouseId:   grp.warehouseId,
         warehouseName: grp.warehouseName,
         items:         grp.items,
+        priority:      Number(orderRow.is_urgent) === 1 ? 1 : 2,
         conn,
       })
       if (commercialBatch) await commercialDispatch.record(conn,taskId,grp.warehouseId,commercialBatch.selected,id)
@@ -1722,12 +1725,71 @@ async function rebindExpectedPurchase(id, {
   finally { conn.release() }
 }
 
+async function updateUrgent(id, { isUrgent, operator, scopeWarehouseIds = null }) {
+  const nextUrgent = Boolean(isUrgent)
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const orderRow = await lockStatusRow(conn, {
+      table: 'sale_orders',
+      id,
+      columns: 'id, order_no, status, is_urgent, warehouse_id',
+      entityName: '销售单',
+    })
+    assertInScope(scopeWarehouseIds, orderRow.warehouse_id, '销售单')
+    const [itemWhRows] = await conn.query(
+      'SELECT DISTINCT warehouse_id FROM sale_order_items WHERE order_id = ?',
+      [id],
+    )
+    for (const r of itemWhRows) {
+      assertInScope(scopeWarehouseIds, r.warehouse_id ?? orderRow.warehouse_id, '销售单')
+    }
+    const status = Number(orderRow.status)
+    if (status === SALE_STATUS.SHIPPED || status === SALE_STATUS.CANCELLED) {
+      throw new AppError('已出库或已取消的销售单不允许修改加急状态', 409, 'SALE_URGENT_TERMINAL_FORBIDDEN')
+    }
+
+    await conn.query(
+      'UPDATE sale_orders SET is_urgent = ? WHERE id = ?',
+      [nextUrgent ? 1 : 0, id],
+    )
+    const [taskUpd] = await conn.query(
+      `UPDATE warehouse_tasks
+          SET priority = ?
+        WHERE sale_order_id = ?
+          AND deleted_at IS NULL
+          AND status NOT IN (?)`,
+      [nextUrgent ? 1 : 2, id, WT_STATUS_TERMINAL],
+    )
+    const syncedTaskCount = Number(taskUpd.affectedRows || 0)
+    await appendSaleEvent(
+      conn,
+      id,
+      'urgent_updated',
+      nextUrgent ? '设为加急' : '取消加急',
+      syncedTaskCount > 0
+        ? `已同步更新 ${syncedTaskCount} 个进行中仓库任务为${nextUrgent ? '加急' : '普通'}`
+        : (nextUrgent ? '派发仓库任务时将自动标记为加急' : '已恢复为普通优先级'),
+      operator,
+      { isUrgent: nextUrgent, syncedTaskCount },
+    )
+    await conn.commit()
+    return { id: Number(id), isUrgent: nextUrgent, syncedTaskCount }
+  } catch (e) {
+    await conn.rollback()
+    throw e
+  } finally {
+    conn.release()
+  }
+}
+
 module.exports = {
   commercialPreview,
   findAll,
   findById,
   create,
   update,
+  updateUrgent,
   requestAdjustment,
   submitAdjustmentRequest,
   listAdjustmentRequests,

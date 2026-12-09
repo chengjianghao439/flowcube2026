@@ -32,7 +32,7 @@ function registerDialogBack(handler: () => void): () => void {
 export default function PdaDialog({ title, description, children, footer, onDismiss, titleClassName = '' }: {
   title: string
   description: string
-  children: ReactNode
+  children?: ReactNode
   footer: ReactNode
   onDismiss: () => void
   titleClassName?: string
@@ -47,10 +47,10 @@ export default function PdaDialog({ title, description, children, footer, onDism
 
   return <Dialog.Root open onOpenChange={open => { if (!open) onDismiss() }}>
     <Dialog.Portal>
-      <Dialog.Overlay className="fixed inset-0 z-50 bg-black/50 dark:bg-black/70" />
+      <Dialog.Overlay className="pda-dialog-overlay-enter fixed inset-0 z-50 bg-black/50 dark:bg-black/70" />
       <Dialog.Content
         data-pda-scan-paused="true"
-        className="pda-root fixed bottom-[max(1rem,env(safe-area-inset-bottom))] left-1/2 z-50 flex max-h-[calc(100dvh-2rem-env(safe-area-inset-top)-env(safe-area-inset-bottom))] w-[calc(100%-2rem)] max-w-md -translate-x-1/2 flex-col overflow-hidden rounded-2xl border border-border bg-card text-card-foreground shadow-xl outline-none"
+        className="pda-root pda-dialog-max-h pda-dialog-panel-enter fixed inset-x-4 bottom-[max(1rem,env(safe-area-inset-bottom))] z-50 mx-auto flex max-w-md flex-col overflow-hidden rounded-2xl border border-border bg-card text-card-foreground shadow-xl outline-none sm:inset-0 sm:m-auto sm:h-fit sm:max-h-[min(688px,calc(100vh-4rem))] sm:w-[calc(100%-2rem)] sm:max-w-[328px]"
         onPointerDownOutside={event => event.preventDefault()}
         onEscapeKeyDown={event => { event.preventDefault(); onDismiss() }}
       >
@@ -58,7 +58,7 @@ export default function PdaDialog({ title, description, children, footer, onDism
           <Dialog.Title className={`text-lg font-semibold ${titleClassName}`}>{title}</Dialog.Title>
           <Dialog.Description className="mt-1 text-sm leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">{description}</Dialog.Description>
         </div>
-        <div className="min-h-0 flex-1 overflow-y-auto p-4">{children}</div>
+        {children != null && <div className="min-h-0 flex-1 overflow-y-auto p-4">{children}</div>}
         <div className="shrink-0 border-t border-border p-4">{footer}</div>
       </Dialog.Content>
     </Dialog.Portal>

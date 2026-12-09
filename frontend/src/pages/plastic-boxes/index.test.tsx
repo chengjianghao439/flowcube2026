@@ -30,7 +30,7 @@ test('新建必须选择商品和仓库，重新新建清空上次选择', async
 test('流水请求失败显示错误与重试，不显示暂无流水', async () => {
   mocks.failed = true; await click('详情')
   const dialog = document.querySelector('[role="dialog"]')!
-  expect(dialog.textContent).toContain('塑料盒流水加载失败')
+  expect(dialog.textContent).toContain('散件盒流水加载失败')
   expect(dialog.textContent).not.toContain('暂无流水')
   await click('重试'); expect(mocks.retry).toHaveBeenCalledOnce()
 })

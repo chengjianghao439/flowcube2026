@@ -33,7 +33,9 @@ export interface SaleReturnSourceOrder extends CashMoneyProof { moneyModel?: 'or
 
 // ─── 退货 PDA 任务 ──────────────────────────────────────────────────
 export interface ReturnTaskItem {
-  id: number; productId: number; productCode: string; productName: string; unit: string
+  id: number; productId: number; productCode: string; productBarcode?: string | null; productName: string; unit: string
+  articleNumber?: string | null; spec?: string | null; color?: string | null
+  boxUnit?: string | null; boxRate?: number | null
   expectedQty: number; receivedQty: number; checkedQty: number; rejectedQty: number; putawayQty: number
 }
 interface RejectedContainer { id: number; barcode: string; qty: number; productId: number; productName: string }
@@ -41,9 +43,18 @@ export interface ReturnTask {
   id: number; taskNo: string; returnType: string; returnId: number; returnNo: string
   warehouseId: number; warehouseName: string; partyName: string
   status: number; statusName: string; submittedAt: string | null; createdAt: string
+  remark?: string | null
+  itemCount?: number
+  firstProductName?: string | null
+  totalExpected?: number
+  totalReceived?: number
+  totalChecked?: number
+  totalRejected?: number
+  totalPutaway?: number
   items?: ReturnTaskItem[]
   rejectedContainers?: RejectedContainer[]
   pendingPutawayContainers?: RejectedContainer[]
+  awaitingPrintJobIds?: number[]
 }
 
 export const getPurchaseReturnsApi  = (p:object) => client.get<PaginatedData<PurchaseReturn>>('/returns/purchase', {params:p, skipGlobalError:true})
@@ -75,16 +86,27 @@ export const getReturnTaskByIdApi = (id: number) =>
 export interface ReturnTaskActionResult {
   taskId: number
   status: number
+  receivedQty?: number
   containers: Array<{ containerId: number; barcode: string; qty: number; status: number }>
   printJobIds: number[]
   noPrinterCount: number
 }
 
-export const receiveReturnApi = (id: number, data: { productId: number; packages: { qty: number }[] }, requestKey?: string, config?: AxiosRequestConfig) =>
+export const receiveReturnApi = (
+  id: number,
+  data: { productId: number; qty?: number; packages?: { qty: number }[]; confirmDuplicate?: boolean },
+  requestKey?: string,
+  config?: AxiosRequestConfig,
+) =>
   client.post<ReturnTaskActionResult>(`/return-tasks/${id}/receive`, data,
     { ...config, headers: { ...config?.headers, 'X-Client': 'pda', ...(requestKey ? withRequestKeyHeaders(requestKey) : {}) }, skipGlobalError: true })
 
-export const checkReturnApi = (id: number, data: { productId: number; passedQty: number; rejectedQty?: number }, requestKey?: string, config?: AxiosRequestConfig) =>
+export const checkReturnApi = (
+  id: number,
+  data: { productId: number; passedQty?: number; passedPackages?: { qty: number }[]; rejectedQty?: number; confirmDuplicate?: boolean },
+  requestKey?: string,
+  config?: AxiosRequestConfig,
+) =>
   client.post<ReturnTaskActionResult>(`/return-tasks/${id}/check`, data,
     { ...config, headers: { ...config?.headers, 'X-Client': 'pda', ...(requestKey ? withRequestKeyHeaders(requestKey) : {}) }, skipGlobalError: true })
 
@@ -103,6 +125,21 @@ export const getReturnPutawayLocationApi = (id: number, barcode: string) =>
     params: { barcode }, headers: { 'X-Client': 'pda' }, skipGlobalError: true,
   })
 
-export const putawayReturnApi = (id: number, data: { containerId: number; locationId: number }, requestKey?: string, config?: AxiosRequestConfig) =>
+export interface ReturnPutawaySuggestion {
+  strategy: 'same_product' | 'empty_location'
+  suggestions: Array<{ locationId: number; locationCode: string; containerCount: number }>
+}
+
+export const getReturnPutawaySuggestionApi = (id: number, containerId: number) =>
+  client.get<ReturnPutawaySuggestion>(`/return-tasks/${id}/putaway-suggestion`, {
+    params: { containerId }, headers: { 'X-Client': 'pda' }, skipGlobalError: true,
+  })
+
+export const putawayReturnApi = (
+  id: number,
+  data: { containerId: number; locationId: number; deviatedFromSuggestion?: boolean; suggestedLocationCode?: string },
+  requestKey?: string,
+  config?: AxiosRequestConfig,
+) =>
   client.post(`/return-tasks/${id}/putaway`, data,
     { ...config, headers: { ...config?.headers, 'X-Client': 'pda', ...(requestKey ? withRequestKeyHeaders(requestKey) : {}) }, skipGlobalError: true })

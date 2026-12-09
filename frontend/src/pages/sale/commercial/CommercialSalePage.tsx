@@ -6,7 +6,7 @@ import { useRepeatSaleCreate } from '@/hooks/useRepeatSaleCreate'
 import { commercialWarehouseName } from './warehouseName'
 import { commercialUnit } from '@/lib/saleCommercialDisplay'
 import { useEffect, useRef, useState } from 'react'
-import { Pencil, Warehouse, X } from 'lucide-react'
+import { Flame, Pencil, Warehouse, X } from 'lucide-react'
 import KeepAliveSection from '@/components/shared/KeepAliveSection'
 import { OrderFulfillmentPanel } from '@/components/shared/OrderFulfillmentPanel'
 import { SaleOrderDetailTabs, type SaleDetailTab } from '../form/components/SaleOrderDetailTabs'
@@ -18,6 +18,7 @@ import type { SaleOrder } from '@/types/sale'
 import type { CommercialAction, CommercialOperation, CommercialWriteConfirmation } from '@/types/sale-commercial'
 import type { KitReadOwner } from '@/api/kits'
 import { useCommercialWrite, readCommercialSaleOwned } from '@/hooks/useCommercialSale'
+import { useUpdateSaleUrgent } from '@/hooks/useSale'
 import { assertKitReadOwner, captureKitReadOwner, useKitBackup } from '@/hooks/useKits'
 import { usePermission } from '@/hooks/usePermission'
 import { useDirtyGuard } from '@/hooks/useDirtyGuard'
@@ -214,7 +215,12 @@ export default function CommercialSalePage({
       <ActionBar
         title={order.orderNo}
         description="查看销售明细、回款与仓库作业进度。"
-        subtitle={<SoftStatusLabel label={workflow.label} tone={workflow.tone} />}
+        subtitle={
+          <div className="flex flex-wrap items-center gap-1.5">
+            <SoftStatusLabel label={workflow.label} tone={workflow.tone} />
+            {order.isUrgent && <SoftStatusLabel label="加急" tone="danger" />}
+          </div>
+        }
         rightActions={
           <>
             <ReturnSourceButton kind="sale" sourceId={order.id} sourceNo={order.orderNo} disabled={locked} />
@@ -238,6 +244,9 @@ export default function CommercialSalePage({
               <Button variant="outline" disabled={locked || returning} onClick={() => setConfirm('release')}>
                 <Warehouse className="mr-1 h-4 w-4" />取消占库
               </Button>
+            )}
+            {can(PERMISSIONS.SALE_ORDER_UPDATE) && [1, 2, 3, 6].includes(order.status) && (
+              <CommercialUrgentButton order={order} disabled={locked} onUpdated={() => void reload()} />
             )}
             <Button variant="outline" disabled={!ownerCurrent} onClick={() => setPrintOpen(true)}>
               打印订单
@@ -444,5 +453,19 @@ export default function CommercialSalePage({
         />
       )}
     </div>
+  )
+}
+
+function CommercialUrgentButton({ order, disabled, onUpdated }: { order: SaleOrder; disabled: boolean; onUpdated: () => void }) {
+  const urgentMutate = useUpdateSaleUrgent(order.id)
+  return (
+    <Button
+      variant="outline"
+      className={order.isUrgent ? 'text-destructive-ink border-destructive/30 hover:bg-destructive/5' : undefined}
+      disabled={disabled || urgentMutate.isPending}
+      onClick={() => urgentMutate.mutate(!order.isUrgent, { onSuccess: () => onUpdated() })}
+    >
+      <Flame className="mr-1 h-4 w-4" />{order.isUrgent ? '取消加急' : '设为加急'}
+    </Button>
   )
 }

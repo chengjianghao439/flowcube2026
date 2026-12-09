@@ -6,12 +6,11 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import PdaPickingPage from './picking'
 
-const api = vi.hoisted(() => ({ tasks: vi.fn(), skus: vi.fn(), start: vi.fn(), detail: vi.fn() }))
+const api = vi.hoisted(() => ({ tasks: vi.fn(), skus: vi.fn(), start: vi.fn() }))
 vi.mock('@/api/warehouse-tasks', () => ({
   getMyTasksApi: api.tasks,
   getMyTaskSkuSummaryApi: api.skus,
   startPickingApi: api.start,
-  getTaskByIdApi: api.detail,
 }))
 vi.mock('@/lib/toast', () => ({ toast: { error: vi.fn() } }))
 
@@ -40,7 +39,6 @@ beforeEach(() => {
   api.tasks.mockReset().mockResolvedValue([task(1, 1, 'SO001'), task(2, 2, 'SO002')])
   api.skus.mockReset().mockResolvedValue([sku()])
   api.start.mockReset().mockResolvedValue(null)
-  api.detail.mockReset()
   host = document.createElement('div')
   document.body.append(host)
   root = createRoot(host)
@@ -58,6 +56,7 @@ async function mount() {
       <MemoryRouter initialEntries={['/pda/picking']}>
         <Routes>
           <Route path="/pda/picking" element={<PdaPickingPage />} />
+          <Route path="/pda/picking/sku/:productId" element={<CurrentRoute />} />
           <Route path="/pda/task/:id" element={<CurrentRoute />} />
         </Routes>
       </MemoryRouter>
@@ -78,67 +77,54 @@ test('商品卡完整显示已有特征、剩余量、单位和关联订单数',
   expect(host.textContent).toContain('涉及 2 单')
 })
 
-test('跨任务商品先选择任务，再进入选中的拣货任务', async () => {
+test('商品列表点击商品直接进入按商品拣货明细页（不展开订单跳转）', async () => {
   await mount()
-  const choose = host.querySelector<HTMLButtonElement>('button[aria-label="选择 P1001 的拣货任务"]')
-  expect(choose).not.toBeNull()
-  await act(async () => { choose!.click() })
-  expect(host.textContent).toContain('SO001')
-  expect(host.textContent).toContain('SO002')
-  expect(host.textContent).not.toContain('当前路径：')
-  const secondTask = [...host.querySelectorAll('button')].find(button => button.textContent?.includes('SO002'))
-  await act(async () => { secondTask!.click() })
+  const enter = host.querySelector<HTMLButtonElement>('button[aria-label="进入 P1001 按商品拣货"]')
+  expect(enter).not.toBeNull()
+  expect(host.textContent).not.toContain('SO001')
+  await act(async () => { enter!.click() })
+  expect(host.textContent).toContain('当前路径：/pda/picking/sku/1001')
+  expect(api.start).not.toHaveBeenCalled()
+})
+
+test('单任务待拣商品点击同样进入按商品拣货明细页', async () => {
+  api.skus.mockResolvedValue([sku({ orderCount: 1, taskIds: [1] })])
+  await mount()
+  const enter = host.querySelector<HTMLButtonElement>('button[aria-label="进入 P1001 按商品拣货"]')
+  expect(enter).not.toBeNull()
+  await act(async () => { enter!.click(); await Promise.resolve() })
+  expect(host.textContent).toContain('当前路径：/pda/picking/sku/1001')
+  expect(api.start).not.toHaveBeenCalled()
+})
+
+test('商品列表自动过滤已全部拣齐的商品，不再在底部堆积', async () => {
+  api.skus.mockResolvedValue([
+    sku({ productId: 1001, productCode: 'P1001', totalRequired: 10, totalPicked: 4 }),
+    sku({ productId: 1002, productCode: 'P1002', productName: '已拣齐商品', totalRequired: 5, totalPicked: 5 }),
+  ])
+  await mount()
+  expect(host.textContent).toContain('P1001')
+  expect(host.textContent).not.toContain('P1002')
+  expect(host.textContent).not.toContain('已拣齐商品')
+})
+
+test('订单列表的数量保留两位以内有效小数，且可按订单启动/进入拣货', async () => {
+  await mount()
+  await act(async () => { [...host.querySelectorAll('button')].find(button => button.textContent === '订单列表')!.click() })
+  expect(host.textContent).toContain('1.25 / 3.5')
+  const startBtns = [...host.querySelectorAll('button')].filter(button => button.textContent?.includes('开始拣货'))
+  expect(startBtns).toHaveLength(2)
+  await act(async () => { startBtns[1].click(); await Promise.resolve() })
   expect(host.textContent).toContain('当前路径：/pda/task/2')
   expect(api.start).not.toHaveBeenCalled()
 })
 
-test('单任务待拣商品沿用启动任务流程', async () => {
-  api.skus.mockResolvedValue([sku({ orderCount: 1, taskIds: [1] })])
-  await mount()
-  const enter = host.querySelector<HTMLButtonElement>('button[aria-label="进入 P1001 的拣货任务"]')
-  expect(enter).not.toBeNull()
-  await act(async () => { enter!.click(); await Promise.resolve() })
-  expect(api.start).toHaveBeenCalledWith(1)
-  expect(host.textContent).toContain('当前路径：/pda/task/1')
-})
-
-test('同一销售单关联两个拣货任务时仍要先选择任务', async () => {
-  api.tasks.mockResolvedValue([task(1, 1, 'SO001'), task(2, 2, 'SO001')])
-  api.skus.mockResolvedValue([sku({ orderCount: 1, taskIds: [1, 2] })])
-  await mount()
-  expect(host.textContent).toContain('涉及 1 单')
-  const choose = host.querySelector<HTMLButtonElement>('button[aria-label="选择 P1001 的拣货任务"]')
-  expect(choose).not.toBeNull()
-  await act(async () => { choose!.click() })
-  expect([...host.querySelectorAll('button')].filter(button => button.textContent?.includes('SO001'))).toHaveLength(2)
-})
-
-test('超过任务池列表上限的关联任务仍可按任务 ID 进入', async () => {
-  api.skus.mockResolvedValue([sku({
-    orderCount: 2, taskIds: [1, 51],
-    taskOptions: [task(1, 1, 'SO001'), task(51, 2, 'SO051')],
-  })])
-  api.detail.mockResolvedValue({ id: 51, status: 2 })
-  await mount()
-  await act(async () => { host.querySelector<HTMLButtonElement>('button[aria-label="选择 P1001 的拣货任务"]')!.click() })
-  const missingTask = [...host.querySelectorAll('button')].find(button => button.textContent?.includes('SO051'))
-  expect(missingTask).toBeDefined()
-  await act(async () => { missingTask!.click(); await Promise.resolve() })
-  expect(api.detail).toHaveBeenCalledWith(51, { skipGlobalError: true })
-  expect(host.textContent).toContain('当前路径：/pda/task/51')
-})
-
-test('订单列表的数量保留两位以内有效小数', async () => {
-  await mount()
-  await act(async () => { [...host.querySelectorAll('button')].find(button => button.textContent === '订单列表')!.click() })
-  expect(host.textContent).toContain('1.25 / 3.5')
-})
-
-test('启动拣货失败只在页面显示具体原因', async () => {
-  api.skus.mockResolvedValue([sku({ orderCount: 1, taskIds: [1] })])
+test('订单列表启动待分配任务失败时在页面显示具体原因', async () => {
   api.start.mockRejectedValue(new Error('任务状态已变化，请刷新后重试'))
   await mount()
-  const enter = host.querySelector<HTMLButtonElement>('button[aria-label="进入 P1001 的拣货任务"]')!
-  await act(async () => { enter.click(); await new Promise(resolve => setTimeout(resolve, 10)) })
+  await act(async () => { [...host.querySelectorAll('button')].find(button => button.textContent === '订单列表')!.click() })
+  const firstStartBtn = [...host.querySelectorAll('button')].find(button => button.textContent?.includes('开始拣货'))!
+  await act(async () => { firstStartBtn.click(); await new Promise(resolve => setTimeout(resolve, 10)) })
+  expect(api.start).toHaveBeenCalledWith(1)
   expect(host.textContent).toContain('任务状态已变化，请刷新后重试')
 })

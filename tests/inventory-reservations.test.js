@@ -132,7 +132,7 @@ test('实际角色缺库存查看权时忽略前端自报权限，路由也要�
   assert.equal(f.calls.length, 3, '数量读取前拒绝')
   const registered = []
   const router = Object.fromEntries(['use', 'get', 'post', 'put'].map(method => [method, (...args) => registered.push({ method, args })]))
-  load('modules/inventory/inventory.routes.js', { express: { Router: () => router }, zod: require('../backend/node_modules/zod'), './inventory.controller': { reservations: 'reservation-handler' }, '../../middleware/pdaSession': { pdaSessionOptional: () => 'pda-optional' }, '../../middleware/auth': { authMiddleware: 'authenticated', requirePermission: permission => ({ permission }) } })
+  load('modules/inventory/inventory.routes.js', { express: { Router: () => router }, zod: require('../backend/node_modules/zod'), './inventory.controller': { reservations: 'reservation-handler' }, '../../middleware/pdaSession': { pdaSessionOptional: () => 'pda-optional' }, '../../middleware/auth': { authMiddleware: 'authenticated', requirePermission: permission => ({ permission }), requireAnyPermission: permissions => ({ permissions }) } })
   const route = registered.find(r => r.method === 'get' && r.args[0] === '/reservations')
   assert.equal(route.args[1].permission, 'inventory.view'); assert.equal(route.args[2], 'reservation-handler')
 })

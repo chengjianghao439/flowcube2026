@@ -74,7 +74,7 @@ function assertNonNegativeQty(qty, context = '') {
 /**
  * 生成容器条码
  * - I + 6位数字：库存条码
- * - B + 6位数字：塑料盒条码
+ * - B + 6位数字：散件盒条码
  */
 async function genBarcode(conn, prefix = 'I') {
   return generateContainerCode(conn, prefix)
@@ -89,9 +89,6 @@ async function genBarcode(conn, prefix = 'I') {
  * @param {number} params.warehouseId
  * @param {number} params.initialQty         - 入库数量（写入 initial_qty 与 remaining_qty）
  * @param {string} [params.unit]
- * @param {string} [params.batchNo]
- * @param {string} [params.mfgDate]          - YYYY-MM-DD
- * @param {string} [params.expDate]          - YYYY-MM-DD
  * @param {string} params.sourceType         - SOURCE_TYPE.*，必填
  * @param {number} params.sourceRefId          - 来源单据 ID，必填且 >0
  * @param {string} [params.sourceRefType]      - 细分类（写入 source_ref_type，如 sale_return）
@@ -99,7 +96,7 @@ async function genBarcode(conn, prefix = 'I') {
  * @param {string} [params.remark]
  * @param {string} [params.barcode]          - 自定义条码（不传则自动生成）
  * @param {'I'|'B'} [params.barcodePrefix]   - 自动生成条码前缀；默认 I
- * @param {number} [params.containerType]    - 1=库存条码 2=塑料盒条码
+ * @param {number} [params.containerType]    - 1=库存条码 2=散件盒条码
  * @param {number} [params.locationId]       - 库位ID
  * @param {number} [params.inboundTaskId]     - 入库任务ID（收货生成待上架容器）
  * @param {number} [params.containerStatus]   - 默认 ACTIVE（仅调拨/退货允许）；其它来源须显式传 PENDING_PUTAWAY 或由引擎内部两段式入账
@@ -111,9 +108,6 @@ async function createContainer(conn, {
   warehouseId,
   initialQty,
   unit          = null,
-  batchNo       = null,
-  mfgDate       = null,
-  expDate       = null,
   sourceType,
   sourceRefId,
   sourceRefType = null,
@@ -130,9 +124,6 @@ async function createContainer(conn, {
   inboundTaskItemId = null,
   containerStatus = CONTAINER_STATUS.ACTIVE,
   putawayDeadlineAt = null,
-  // 混合来源标识（批 A）：来源盒是混批时，还原/取货生成的新码也标为混合来源；
-  // 它再倒入别盒时别盒同样置 1（传递规则见 splitContainer）。
-  isMixedBatch = 0,
 }) {
   assertQtyScale(initialQty, '库存条码数量')
   await assertQtyPrecision(conn, [{ productId, qty: initialQty, label: '库存条码数量' }])
@@ -141,7 +132,7 @@ async function createContainer(conn, {
   if (!sourceType || typeof sourceType !== 'string' || !ALLOWED_SOURCE_TYPES.has(sourceType)) {
     throw new AppError(`库存条码 sourceType 无效或未传：${sourceType}`, 400)
   }
-  // 空壳容器（initialQty=0）：散件库位上的空塑料盒，建出来只是个绑定了商品的空盒子，等着后续
+  // 空壳容器（initialQty=0）：散件库位上的空散件盒，建出来只是个绑定了商品的空盒子，等着后续
   // 由拆分并货装东西进去。它**不产生任何库存**，所以下面两条为"防止凭空产生库存"而设的校验对它
   // 不适用，否则空盒根本建不出来——事实上 plastic-boxes.create 此前就一直卡在这里，从未成功过
   // （开发库里 initial_qty=0 的盒子为 0 个即是证据）。
@@ -176,19 +167,18 @@ async function createContainer(conn, {
   const [r] = await conn.query(
     `INSERT INTO inventory_containers
        (barcode, container_type, product_id, warehouse_id, location_id,
-        batch_no, mfg_date, exp_date, unit,
+        unit,
         initial_qty, remaining_qty, status,
         source_ref_type, source_ref_id, source_ref_no, inbound_task_id, inbound_task_item_id, remark,
         source_type, source_audit_missing, putaway_flagged_overdue,
-        is_legacy, putaway_deadline_at, is_overdue, is_mixed_batch)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,0,0,?,0,?)`,
+        is_legacy, putaway_deadline_at, is_overdue)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,0,0,?,0)`,
     [bc, containerType, productId, warehouseId, locationId,
-     batchNo, mfgDate || null, expDate || null, unit,
+     unit,
      initialQty, initialQty, containerStatus,
      detailRefType, Number.isFinite(sid) && sid > 0 ? sid : null, sourceRefNo, inboundTaskId, inboundTaskItemId ?? null, remark,
      sourceType,
-     deadline,
-     Number(isMixedBatch) === 1 ? 1 : 0]
+     deadline]
   )
   return { containerId: r.insertId, barcode: bc }
 }
@@ -284,8 +274,7 @@ async function deductFromContainers(conn, {
   if (!(Number(qty) > 0)) throw new AppError('扣减数量必须大于零', 400, 'INVALID_DEDUCTION_QTY')
   const absQty = roundQty(Number(qty))
 
-  // 加行锁读取可动用的 ACTIVE 容器，FEFO 优先（有效期的先到期先出，无效期回退 FIFO），
-  // 同时读取批次信息供调拨保留使用。
+  // 加行锁读取可动用的 ACTIVE 容器，按 FIFO（先进先出）顺序扣减。
   //
   // 必须排除已被拣货任务锁定的容器（locked_by_task_id IS NOT NULL）：这些货在物理上
   // 已经被拣出货架、放进料箱或分拣区，只能由持锁任务经 deductFromTaskLockedContainers 扣减。
@@ -294,11 +283,11 @@ async function deductFromContainers(conn, {
   // 仓库现场无法自解（审计 P1-1）。上层的 available = quantity - reserved 挡不住这种情况：
   // 采购退货任务同样会锁容器，却完全不产生 reserved。
   const [containers] = await conn.query(
-    `SELECT id, barcode, remaining_qty, unit, batch_no, mfg_date, exp_date
+    `SELECT id, barcode, remaining_qty, unit, container_type
      FROM inventory_containers
      WHERE product_id=? AND warehouse_id=? AND status=1 AND deleted_at IS NULL
        AND remaining_qty > 0 AND locked_by_task_id IS NULL
-     ORDER BY (exp_date IS NULL) ASC, exp_date ASC, created_at ASC, id ASC
+     ORDER BY created_at ASC, id ASC
      FOR UPDATE`,
     [productId, warehouseId]
   )
@@ -345,13 +334,10 @@ async function deductFromContainers(conn, {
     deducted.push({
       containerId:    container.id,
       barcode:        container.barcode,
+      containerType:  Number(container.container_type || 1),
       taken:          take,
       remainingAfter: newQty,
-      // 批次信息（供调拨调入仓库创建容器时保留）
-      unit:    container.unit,
-      batchNo: container.batch_no,
-      mfgDate: container.mfg_date,
-      expDate: container.exp_date,
+      unit:           container.unit,
     })
     remaining = roundQty(remaining - take)
   }
@@ -383,11 +369,11 @@ async function deductFromTaskLockedContainers(conn, {
   }
 
   const [containers] = await conn.query(
-    `SELECT id, barcode, remaining_qty, unit, batch_no, mfg_date, exp_date
+    `SELECT id, barcode, remaining_qty, unit, container_type
      FROM inventory_containers
      WHERE product_id=? AND warehouse_id=? AND status=1 AND deleted_at IS NULL
        AND remaining_qty > 0 AND locked_by_task_id = ?
-     ORDER BY (exp_date IS NULL) ASC, exp_date ASC, created_at ASC, id ASC
+     ORDER BY created_at ASC, id ASC
      FOR UPDATE`,
     [productId, warehouseId, tid],
   )
@@ -421,12 +407,10 @@ async function deductFromTaskLockedContainers(conn, {
     deducted.push({
       containerId:    container.id,
       barcode:        container.barcode,
+      containerType:  Number(container.container_type || 1),
       taken:          take,
       remainingAfter: newQty,
-      unit:    container.unit,
-      batchNo: container.batch_no,
-      mfgDate: container.mfg_date,
-      expDate: container.exp_date,
+      unit:           container.unit,
     })
     remaining = roundQty(remaining - take)
   }
@@ -620,12 +604,12 @@ async function transferContainers(conn, {
     )
   }
 
-  // 4. FIFO 扣减调出仓库容器（同时携带批次信息）
+  // 4. FIFO 扣减调出仓库容器
   const deducted = await deductFromContainers(conn, {
     productId, productName, warehouseId: fromWarehouseId, qty,
   })
 
-  // 5. 在调入仓库按批次创建对应容器
+  // 5. 在调入仓库创建对应容器
   let firstNewContainerId = null
   for (const d of deducted) {
     const { containerId } = await createContainer(conn, {
@@ -633,9 +617,6 @@ async function transferContainers(conn, {
       warehouseId:   toWarehouseId,
       initialQty:    d.taken,
       unit:          d.unit,
-      batchNo:       d.batchNo,
-      mfgDate:       fmtSqlDate(d.mfgDate),
-      expDate:       fmtSqlDate(d.expDate),
       sourceType:    SOURCE_TYPE.TRANSFER,
       sourceRefId,
       sourceRefType,
@@ -711,7 +692,10 @@ async function adjustContainersForStockcheck(conn, {
   const before = stockRow ? Number(stockRow.qty) : 0
 
   let createdContainerId = null
+  let createdBarcode = null
+  let createdQty = 0
   let primaryDeductContainerId = null
+  let deducted = []
 
   if (diffQty > 0) {
     const r = await createContainer(conn, {
@@ -728,6 +712,8 @@ async function adjustContainersForStockcheck(conn, {
     })
     await promotePendingContainerToActive(conn, r.containerId, productId, warehouseId)
     createdContainerId = r.containerId
+    createdBarcode = r.barcode
+    createdQty = Number(diffQty)
   } else if (diffQty < 0) {
     await assertStockcheckLossSupported(conn, { productId, warehouseId, lossQty: -diffQty, productName })
     const ded = await deductFromContainers(conn, {
@@ -736,6 +722,7 @@ async function adjustContainersForStockcheck(conn, {
       warehouseId,
       qty: Math.abs(diffQty),
     })
+    deducted = ded
     primaryDeductContainerId = ded[0]?.containerId ?? null
   }
   // diffQty === 0 时无需任何操作
@@ -743,7 +730,7 @@ async function adjustContainersForStockcheck(conn, {
   // 同步 inventory_stock 缓存（保证容器总和 = 缓存值）
   const after = await syncStockFromContainers(conn, productId, warehouseId)
 
-  return { before, after, createdContainerId, primaryDeductContainerId }
+  return { before, after, createdContainerId, createdBarcode, createdQty, primaryDeductContainerId, deducted }
 }
 
 /**
@@ -790,7 +777,10 @@ async function adjustContainerStock(conn, {
   const before = stockRow ? Number(stockRow.qty) : 0
 
   let createdContainerId = null
+  let createdBarcode = null
+  let createdQty = 0
   let primaryDeductContainerId = null
+  let deducted = []
 
   if (qty > 0) {
     const directActive = DIRECT_ACTIVE_SOURCE_TYPES.has(sourceType)
@@ -807,6 +797,8 @@ async function adjustContainerStock(conn, {
       await promotePendingContainerToActive(conn, r.containerId, productId, warehouseId)
     }
     createdContainerId = r.containerId
+    createdBarcode = r.barcode
+    createdQty = Number(qty)
   } else if (qty < 0) {
     // 出库方向：默认校验可用库存（已扣除销售预留），防止把被销售单预留的库存扣走导致超卖。
     // 采购退货、手动出库等走此路径；如确需绕过（极少数场景）可显式传 respectReserved=false。
@@ -820,11 +812,12 @@ async function adjustContainerStock(conn, {
       }
     }
     const ded = await deductFromContainers(conn, { productId, productName, warehouseId, qty: Math.abs(qty) })
+    deducted = ded
     primaryDeductContainerId = ded[0]?.containerId ?? null
   }
 
   const after = await syncStockFromContainers(conn, productId, warehouseId)
-  return { before, after, createdContainerId, primaryDeductContainerId }
+  return { before, after, createdContainerId, createdBarcode, createdQty, primaryDeductContainerId, deducted }
 }
 
 /**
@@ -909,23 +902,14 @@ async function unlockContainersByTask(conn, taskId) {
   return result.affectedRows
 }
 
-function fmtSqlDate(d) {
-  if (!d) return null
-  // Date 对象直接透传给驱动：连接池 timezone=+08:00 会把本地午夜序列化为当天的
-  // 'YYYY-MM-DD HH:mm:ss'，写进 DATE 列日期不错位（调拨建容器一直走这条路）。
-  // 此前 toISOString().slice(0,10) 先转 UTC，+08 下日期回退一天，拆分继承效期全错。
-  if (d instanceof Date) return d
-  return String(d).slice(0, 10)
-}
-
 /**
  * 个体容器判定（设计文档 13 §2.1）：只有「库存容器（container_type=1）且入库时数量就是 1」
  * 的容器才是一件一码的个体——它的条码就是这件货的唯一身份，出库后记录留档（EMPTY）就是
  * 这件货的完整履历。
  *
  * 两个条件缺一不可：
- *  - 限定 container_type=1：塑料盒（type=2）是常驻复用的，同一个 B 码今天装 3 件出空明天
- *    装 5 件，不能当个体身份；拆分生成的塑料盒 initial_qty 等于拆分数量，拆出 1 件时会是 1，
+ *  - 限定 container_type=1：散件盒（type=2）是常驻复用的，同一个 B 码今天装 3 件出空明天
+ *    装 5 件，不能当个体身份；拆分生成的散件盒 initial_qty 等于拆分数量，拆出 1 件时会是 1，
  *    只看数量会把它们误判成个体。
  *  - 用 initial_qty 而非 remaining_qty：出库后 remaining 归 0，但记录不删，判定必须看入库时
  *    的数量。
@@ -940,7 +924,7 @@ function isIndividualContainer(c) {
 /**
  * 容器拆分/并货留痕：源容器与目标容器各写一条流水，两边的容器流水页都能看到这次转移。
  *
- * 在此之前拆分与并货完全不写 inventory_logs，货从哪个容器进的塑料盒只能靠 parent_id 单向
+ * 在此之前拆分与并货完全不写 inventory_logs，货从哪个容器进的散件盒只能靠 parent_id 单向
  * 推断，而并货路径连 parent_id 都不更新——追溯到容器这一层就断了。
  *
  * 语义：库存总量不变（货只是换了容器），所以 type=3（调整）、before_qty === after_qty。
@@ -960,23 +944,19 @@ function isIndividualContainer(c) {
  * @param {string|null} [p.operatorName]
  */
 /**
- * 扫盒取货（批 B1）：把塑料盒 `B` 的 `qty` 转成**新生成的整件码 `I`**，并锁定给本任务。
+ * 扫盒取货（批 B1）：把散件盒 `B` 的 `qty` 转成**新生成的整件码 `I`**，并锁定给本任务。
  *
  * 锁序：调用方（scan-logs.service）已锁任务行；本函数**先取「商品+仓库」维度锁，再 FOR UPDATE 盒**
  * （与全库约定一致，顺序反了会在并发时成环死锁）。
  * **同一 conn**：本函数**不另开事务**，随调用方事务一起提交/回滚。
- *
- * 批次 / 日期继承（2026-09-29 修正）：盒为**混合** ⇒ 新码 `batch_no`/`mfg_date`/`exp_date` 全空
- * （混合不含单批信息）；盒为**单批** ⇒ **继承真实的** `batch_no`/`mfg_date`/`exp_date`
- * （空盒可以合法承接带真实到期日的单批来源，无需任何保质期管理）。
  */
 /**
- * 从塑料盒（container_type=2）拆零取货：
- * 即时扣减塑料盒余量且**不锁塑料盒**，同事务拆出锁定给本任务的新 I 取货码（source_ref_type='plastic_box_pick'），
+ * 从散件盒（container_type=2）拆零取货：
+ * 即时扣减散件盒余量且**不锁散件盒**，同事务拆出锁定给本任务的新 I 取货码（source_ref_type='plastic_box_pick'），
  * 并调用 syncStockFromContainers 保持总库存守恒。
- * 普通大箱（container_type=1）严禁直接散拣，必须先拆箱或补货入塑料盒后再取散货。
+ * 普通大箱（container_type=1）严禁直接散拣，必须先拆箱或补货入散件盒后再取散货。
  *
- * 锁序：lockStockDimension(productId, warehouseId) → 塑料盒 FOR UPDATE。
+ * 锁序：lockStockDimension(productId, warehouseId) → 散件盒 FOR UPDATE。
  */
 async function extractFromPlasticBoxToTask(conn, {
   taskId, boxContainerId, productId, warehouseId, qty,
@@ -986,7 +966,7 @@ async function extractFromPlasticBoxToTask(conn, {
   await assertQtyPrecision(conn, [{ productId, qty, label: '取货数量' }])
   await lockStockDimension(conn, productId, warehouseId)
   const [[box]] = await conn.query(
-    `SELECT id, barcode, container_type, remaining_qty, status, unit, is_mixed_batch, batch_no, mfg_date, exp_date,
+    `SELECT id, barcode, container_type, remaining_qty, status, unit,
             product_id, warehouse_id, locked_by_task_id
        FROM inventory_containers
       WHERE id = ? AND deleted_at IS NULL
@@ -994,37 +974,32 @@ async function extractFromPlasticBoxToTask(conn, {
     [boxContainerId],
   )
   if (!box || Number(box.container_type) !== 2) {
-    throw new AppError('塑料盒不存在', 404)
+    throw new AppError('散件盒不存在', 404)
   }
-  if (Number(box.product_id) !== Number(productId)) throw new AppError('塑料盒绑定商品与任务明细不一致', 400)
-  if (Number(box.warehouse_id) !== Number(warehouseId)) throw new AppError('塑料盒与任务不在同一仓库', 400)
-  if (Number(box.status) !== CONTAINER_STATUS.ACTIVE) throw new AppError('该塑料盒当前状态不可取货', 400)
+  if (Number(box.product_id) !== Number(productId)) throw new AppError('散件盒绑定商品与任务明细不一致', 400)
+  if (Number(box.warehouse_id) !== Number(warehouseId)) throw new AppError('散件盒与任务不在同一仓库', 400)
+  if (Number(box.status) !== CONTAINER_STATUS.ACTIVE) throw new AppError('该散件盒当前状态不可取货', 400)
   if (box.locked_by_task_id != null) {
-    throw new AppError('该塑料盒已被任务锁定，不能再从中拆取', 409)
+    throw new AppError('该散件盒已被任务锁定，不能再从中拆取', 409)
   }
   const take = roundQty(qty)
   if (!(take > 0)) throw new AppError('取货数量必须大于 0', 400)
-  await assertQtyPrecision(conn, [{ productId, qty: box.remaining_qty, label: '来源塑料盒实存数量' }])
+  await assertQtyPrecision(conn, [{ productId, qty: box.remaining_qty, label: '来源散件盒实存数量' }])
   const boxRemain = Number(box.remaining_qty)
   if (take > boxRemain) {
     throw new AppError(`取货数量超过盒内实存（剩余 ${boxRemain}）`, 400)
   }
 
-  const isMixed = Number(box.is_mixed_batch) === 1
   const created = await createContainer(conn, {
     productId,
     warehouseId,
     initialQty: take,
     unit: box.unit,
-    batchNo: isMixed ? null : box.batch_no,
-    mfgDate: isMixed ? null : box.mfg_date,
-    expDate: isMixed ? null : box.exp_date,
     sourceType: SOURCE_TYPE.CONTAINER_SPLIT,
     sourceRefType: 'plastic_box_pick',
     sourceRefId: box.id,
     barcodePrefix: 'I',
     containerStatus: CONTAINER_STATUS.ACTIVE,
-    isMixedBatch: isMixed ? 1 : 0,
   })
 
   const boxRemainingAfter = roundQty(boxRemain - take)
@@ -1051,7 +1026,6 @@ async function extractFromPlasticBoxToTask(conn, {
     boxId: box.id,
     boxBarcode: box.barcode,
     boxRemainingAfter,
-    mixedBatch: isMixed,
   }
 }
 
@@ -1088,27 +1062,41 @@ async function logContainerSplit(conn, {
 }
 
 /**
+ * 业务规则：散件盒（container_type=2 / B 码）以外的库存条码，一旦拆箱清空(EMPTY=2)、作废(VOID=3)
+ * 或拒收(REJECTED=6)，旧条码即刻转为「无识别」，任何扫码入口均不得再按有效条码识别。
+ */
+function isInvalidatedOldContainer(row) {
+  if (!row) return true
+  const isLooseBox = Number(row.container_type) === 2 || /^B/i.test(String(row.barcode || '').trim())
+  const st = Number(row.status)
+  if (st === CONTAINER_STATUS.VOID || st === CONTAINER_STATUS.REJECTED) return true
+  if (!isLooseBox && st === CONTAINER_STATUS.EMPTY) return true
+  return false
+}
+
+const UNRECOGNIZED_BARCODE_MESSAGE = '该条码无法识别（已拆箱、已出库或已作废），请核对并扫描最新有效条码'
+
+/**
  * 批量创建「同参数、仅数量不同」的容器（一次取号 + 一次 `INSERT ... VALUES ?`）。
  *
- * **只服务「同一来源一次生成多箱」这类场景**（例如塑料盒还原整件）：调用方必须满足
- * `sourceType=CONTAINER_SPLIT`、`containerStatus=ACTIVE`、无入库任务关联；其余任何组合
- * 一律**拒绝并让调用方走 `createContainer`**——保留 global `createContainer` 的完整语义与
- * 来源校验，不在这里复制一套会漂移的规则。
+ * 只服务「同一来源一次生成多箱」场景（拆箱/还原整件）：支持 ACTIVE 或 PENDING_PUTAWAY（待扫码确认）。
  */
 async function createContainersBatch(conn, { shared, qtys }) {
   const list = (qtys || []).map((q) => Number(q))
   if (!list.length) return []
   const {
-    productId, warehouseId, unit = null, batchNo = null, mfgDate = null, expDate = null,
+    productId, warehouseId, unit = null,
     sourceType, sourceRefId, sourceRefType = null, sourceRefNo = null, remark = null,
     barcodePrefix = 'I', containerType = 1, locationId = null,
-    containerStatus = CONTAINER_STATUS.ACTIVE, isMixedBatch = 0,
+    containerStatus = CONTAINER_STATUS.ACTIVE,
   } = shared || {}
 
+  const allowedStatus = Number(containerStatus) === CONTAINER_STATUS.ACTIVE
+    || Number(containerStatus) === CONTAINER_STATUS.PENDING_PUTAWAY
   if (sourceType !== SOURCE_TYPE.CONTAINER_SPLIT
-      || Number(containerStatus) !== CONTAINER_STATUS.ACTIVE
+      || !allowedStatus
       || shared?.inboundTaskId != null) {
-    throw new AppError('批量生成库存条码仅支持「同仓拆分 + 在库」场景', 500)
+    throw new AppError('批量生成库存条码仅支持「同仓拆分 + 在库/待确认」场景', 500)
   }
   const sid = Number(sourceRefId)
   if (!Number.isFinite(sid) || sid <= 0) throw new AppError('批量生成库存条码必须关联有效来源单据', 400)
@@ -1120,21 +1108,20 @@ async function createContainersBatch(conn, { shared, qtys }) {
 
   const codes = await generateContainerCodes(conn, barcodePrefix, list.length)
   const detailRefType = sourceRefType || sourceType
-  const mixed = Number(isMixedBatch) === 1 ? 1 : 0
   const rows = list.map((q, i) => [
     codes[i], containerType, productId, warehouseId, locationId,
-    batchNo, mfgDate || null, expDate || null, unit,
+    unit,
     q, q, containerStatus,
     detailRefType, sid, sourceRefNo, null, null, remark,
-    sourceType, mixed,
+    sourceType,
   ])
   await conn.query(
     `INSERT INTO inventory_containers
        (barcode, container_type, product_id, warehouse_id, location_id,
-        batch_no, mfg_date, exp_date, unit,
+        unit,
         initial_qty, remaining_qty, status,
         source_ref_type, source_ref_id, source_ref_no, inbound_task_id, inbound_task_item_id, remark,
-        source_type, is_mixed_batch)
+        source_type)
      VALUES ?`,
     [rows],
   )
@@ -1195,7 +1182,7 @@ async function logContainerSplitBatch(conn, {
 }
 
 /**
- * 同仓容器拆分：从单一 ACTIVE 容器扣减数量，生成新塑料盒（B 条码，继承库位与批次）
+ * 同仓容器拆分：从单一 ACTIVE 容器扣减数量，生成新散件盒（B 条码，继承库位与批次）
  *
  * @param {object} conn
  * @param {{ containerId: number, qty: number, remark?: string|null }} params
@@ -1208,9 +1195,9 @@ async function splitContainer(conn, { containerId, qty, remark = null, targetCon
   const q = roundQty(qty)
   const tid = targetContainerId != null ? Number(targetContainerId) : null
   if (!Number.isSafeInteger(cid) || cid <= 0) throw new AppError('库存条码无效', 400)
-  if (tid !== null && (!Number.isSafeInteger(tid) || tid <= 0)) throw new AppError('目标塑料盒无效', 400)
+  if (tid !== null && (!Number.isSafeInteger(tid) || tid <= 0)) throw new AppError('目标散件盒无效', 400)
   if (!Number.isFinite(q) || q <= 0) throw new AppError('拆分数量须为正数', 400)
-  if (tid === cid) throw new AppError('来源与目标不能是同一个塑料盒', 400, 'CONTAINER_SELF_MERGE_FORBIDDEN')
+  if (tid === cid) throw new AppError('来源与目标不能是同一个散件盒', 400, 'CONTAINER_SELF_MERGE_FORBIDDEN')
 
   // 加锁顺序（2026-09-18 审计 P1）：本引擎的全局约定是「先 lockStockDimension(商品,仓库) 再锁容器」
   // ——deductFromContainers 的注释与上架/出库/盘点路径都按此顺序。本函数原先直接 FOR UPDATE 容器，
@@ -1223,15 +1210,15 @@ async function splitContainer(conn, { containerId, qty, remark = null, targetCon
   if (!dim) throw new AppError('库存条码不存在', 404)
   await lockStockDimension(conn, dim.product_id, dim.warehouse_id)
 
-  // 当需要并入已有目标塑料盒时，按 id 升序一次锁定两行容器，彻底消除交叉并盒（A→B 与 B→A）的 AB-BA 死锁。
+  // 当需要并入已有目标散件盒时，按 id 升序一次锁定两行容器，彻底消除交叉并盒（A→B 与 B→A）的 AB-BA 死锁。
   let row = null
   let lockedTarget = null
   if (tid) {
     const sortedIds = [cid, tid].sort((a, b) => a - b)
     const [lockedRows] = await conn.query(
       `SELECT id, barcode, product_id, warehouse_id, location_id, remaining_qty, status,
-              locked_by_task_id, batch_no, mfg_date, exp_date, unit,
-              container_type, initial_qty, is_mixed_batch
+              locked_by_task_id, unit,
+              container_type, initial_qty
        FROM inventory_containers
        WHERE id IN (?, ?) AND deleted_at IS NULL
        ORDER BY id ASC
@@ -1244,8 +1231,8 @@ async function splitContainer(conn, { containerId, qty, remark = null, targetCon
   } else {
     const [[singleRow]] = await conn.query(
       `SELECT id, barcode, product_id, warehouse_id, location_id, remaining_qty, status,
-              locked_by_task_id, batch_no, mfg_date, exp_date, unit,
-              container_type, initial_qty, is_mixed_batch
+              locked_by_task_id, unit,
+              container_type, initial_qty
        FROM inventory_containers
        WHERE id = ? AND deleted_at IS NULL
        FOR UPDATE`,
@@ -1262,12 +1249,12 @@ async function splitContainer(conn, { containerId, qty, remark = null, targetCon
   if (Number(row.status) !== CONTAINER_STATUS.ACTIVE) {
     throw new AppError('来源库存条码须为「在库」状态', 400)
   }
-  // 个体容器（一件一码）不可拆分也不可并入塑料盒（设计文档 13 §2.2）：它的条码就是这件货的
+  // 个体容器（一件一码）不可拆分也不可并入散件盒（设计文档 13 §2.2）：它的条码就是这件货的
   // 唯一身份，一旦并入盒中（盒里混着若干件、盒码只标识盒子）或整件迁入新 B 盒，身份即丢失。
   // 个体数量为 1，正常本就走不到拆分；这里只是把边界钉死。
   if (isIndividualContainer(row)) {
     throw new AppError(
-      `条码 ${row.barcode} 是单件库存条码（一件一码），不可拆分或并入塑料盒——该条码就是这件货的唯一身份。`
+      `条码 ${row.barcode} 是单件库存条码（一件一码），不可拆分或并入散件盒——该条码就是这件货的唯一身份。`
       + `如需移动它，请整件扫本条码操作`,
       400,
       'INDIVIDUAL_CONTAINER_NO_SPLIT',
@@ -1285,106 +1272,79 @@ async function splitContainer(conn, { containerId, qty, remark = null, targetCon
     const taskLabel = lockTask?.task_no ? `拣货任务 ${lockTask.task_no} ` : `拣货任务 #${row.locked_by_task_id} `
     throw new AppError(
       `该库存条码已被${taskLabel}锁定，不可拆分。拆分必须在拣货之前完成：`
-      + `拆出的货若要放回货架单独存放，请先拆分建塑料盒、再拣货；`
-      + `若塑料盒只是拣货搬运用（货要送出仓库），无需拆分，直接扫本库存条码条码填数量即可`,
+      + `拆出的货若要放回货架单独存放，请先拆分建散件盒、再拣货；`
+      + `若散件盒只是拣货搬运用（货要送出仓库），无需拆分，直接扫本库存条码条码填数量即可`,
       409,
     )
   }
   const rem = Number(row.remaining_qty)
   if (q > rem) throw new AppError('拆分数量不能超过剩余数量', 400)
 
-  // 转入已有塑料盒（已在上方按 id 升序同批加锁）
+  // 转入已有散件盒（已在上方按 id 升序同批加锁）
   if (tid) {
     const target = lockedTarget
-    if (!target) throw new AppError('目标塑料盒不存在', 404)
+    if (!target) throw new AppError('目标散件盒不存在', 404)
     const targetStatus = Number(target.status)
     if (targetStatus !== CONTAINER_STATUS.ACTIVE
       && !(targetStatus === CONTAINER_STATUS.EMPTY && Number(target.remaining_qty) === 0)) {
-      throw new AppError('目标塑料盒状态异常', 400)
+      throw new AppError('目标散件盒状态异常', 400)
     }
     // 目标容器同样不能处于任务锁定中——源容器上面已挡（第 774 行），目标这里原本漏了。
     // 往被拣货任务锁定的盒子里并货，会让该任务的锁定量凭空增加，出库时按新数量多扣，
     // 且拣货闭合校验只比对容器 ID 集合、发现不了数量变化（审计 P1-2）。
     if (target.locked_by_task_id != null) {
-      throw new AppError('目标塑料盒已被拣货任务锁定，不可并入，请另选空盒', 409)
+      throw new AppError('目标散件盒已被拣货任务锁定，不可并入，请另选空盒', 409)
     }
     if (Number(target.product_id) !== Number(row.product_id)) {
-      throw new AppError('目标塑料盒绑定产品不匹配', 400)
+      throw new AppError('目标散件盒绑定产品不匹配', 400)
     }
     if (Number(target.warehouse_id) !== Number(row.warehouse_id)) {
-      throw new AppError('目标塑料盒与来源库存条码不在同一仓库，不可合并', 400)
+      throw new AppError('目标散件盒与来源库存条码不在同一仓库，不可合并', 400)
     }
 
-    await assertQtyPrecision(conn, [{ productId: row.product_id, qty: target.remaining_qty, label: '目标塑料盒实存数量' }])
-
-    // 混批放行（批 A · 塑料盒作业流）：**同商品不同批次允许混放**，本范围**不管理保质期**。
-    // 放行闸只认「真正的到期事实 exp_date」——`batch_no` / `mfg_date` 不是保质期依据
-    // （`batch_managed` 是商品策略开关，同样不等于「本盒有到期事实」，故不参与判定）。
-    //   仅在「来源或目标任一侧带 exp_date」时维持原拒绝：盒上那个 exp_date 一旦不再代表整盒，
-    //   4 处既有逻辑会读错——`deductFromContainers` / `deductFromTaskLockedContainers` /
-    //   `warehouse-tasks.pick` 的 FEFO 排序，以及 `inventory.aging` 的效期告警。
-    const targetEmpty = Number(target.remaining_qty) === 0
-    const sameBatch = String(target.batch_no ?? '') === String(row.batch_no ?? '')
-    const targetWasMixed = Number(target.is_mixed_batch) === 1
-    const sourceWasMixed = Number(row.is_mixed_batch) === 1
-    // 真混批必须包含「任一侧本就是混合来源」：两侧 batch_no 都是 NULL 时 sameBatch=true，
-    // 若只看 batch_no，会把「混合来源 vs 带 exp_date 的目标」误判成同批次、从而绕开效期保护。
-    const isRealMerge = !targetEmpty && (!sameBatch || sourceWasMixed || targetWasMixed)
-    const allowMixedBatch = row.exp_date == null && target.exp_date == null
-    if (isRealMerge && !allowMixedBatch) {
-      throw new AppError(
-        `目标塑料盒里已有批次「${target.batch_no || '无批次'}」的货，与本次拆出的批次「${row.batch_no || '无批次'}」不一致，不可并入，请另选空盒`,
-        409,
-        'CONTAINER_BATCH_MISMATCH',
-      )
-    }
+    await assertQtyPrecision(conn, [{ productId: row.product_id, qty: target.remaining_qty, label: '目标散件盒实存数量' }])
 
     const newRem = roundQty(rem - q)
-    const newStatus = newRem === 0 ? CONTAINER_STATUS.EMPTY : CONTAINER_STATUS.ACTIVE
-    await conn.query(
-      'UPDATE inventory_containers SET remaining_qty = ?, status = ? WHERE id = ?',
-      [newRem, newStatus, cid],
-    )
+    const isWholeCaseSource = Number(row.container_type) === 1
+    let remainderContainerId = null
+    let remainderBarcode = null
 
-    // 混合标识的完整传递（不丢、不误清）：
-    //   · 空盒 ← 混合来源 ⇒ 盒也是混合（继承 1）；空盒 ← 单批来源 ⇒ 盒单批（重置 0）
-    //   · 非空目标：本次真混批、或来源/目标任一侧本就混合 ⇒ 置 1，且**不得被清回 0**
-    //   · 盒为混合时清空盒上的 batch_no/mfg_date —— 那个批次已不代表整盒，
-    //     不得继续冒充单一批次；原批次来源由 inventory_logs 的 log_source_ref_id 追溯
-    const targetNewQty = roundQty(Number(target.remaining_qty) + q)
-    const becomesMixed = isRealMerge || sourceWasMixed || targetWasMixed
-    const nextMixed = targetEmpty ? (sourceWasMixed ? 1 : 0) : (becomesMixed ? 1 : 0)
-
-    if (targetEmpty) {
-      // 空盒承接来源身份：**完整重置**盒上的批次与日期——旧值必须被覆盖，
-      // 否则「曾装过带 exp_date 的货的空盒」会残留旧效期（来源为混合时日期应为 NULL）。
+    if (isWholeCaseSource && newRem > 0) {
+      // 规则：普通整件部分转入后，旧整件条码立即失效（EMPTY，扫码无识别），余量生成全新 I 码待扫码确认。
       await conn.query(
-        `UPDATE inventory_containers
-            SET remaining_qty = ?, status = 1,
-                batch_no = ?, mfg_date = ?, exp_date = ?, is_mixed_batch = ?
-          WHERE id = ?`,
-        [
-          targetNewQty,
-          sourceWasMixed ? null : row.batch_no,
-          sourceWasMixed ? null : fmtSqlDate(row.mfg_date),
-          sourceWasMixed ? null : fmtSqlDate(row.exp_date),
-          nextMixed,
-          tid,
-        ],
+        'UPDATE inventory_containers SET remaining_qty = 0, status = ? WHERE id = ?',
+        [CONTAINER_STATUS.EMPTY, cid],
       )
-    } else if (nextMixed === 1) {
-      // 混合来源：不得再挂单一批次，日期一并清空（避免残留不代表整盒的效期）
-      await conn.query(
-        'UPDATE inventory_containers SET remaining_qty = ?, status = 1, batch_no = NULL, mfg_date = NULL, exp_date = NULL, is_mixed_batch = 1 WHERE id = ?',
-        [targetNewQty, tid],
-      )
+      const remCreated = await createContainer(conn, {
+        productId:       row.product_id,
+        warehouseId:     row.warehouse_id,
+        initialQty:      newRem,
+        unit:            row.unit,
+        sourceType:      SOURCE_TYPE.CONTAINER_SPLIT,
+        sourceRefId:     cid,
+        sourceRefType:   'container_split_remainder',
+        remark:          remark || `自 ${row.barcode} 拆分余量`,
+        barcodePrefix:   'I',
+        containerType:   1,
+        locationId:      row.location_id,
+        containerStatus: CONTAINER_STATUS.PENDING_PUTAWAY,
+      })
+      await conn.query('UPDATE inventory_containers SET parent_id = ? WHERE id = ?', [cid, remCreated.containerId])
+      remainderContainerId = remCreated.containerId
+      remainderBarcode = remCreated.barcode
     } else {
-      // 非空目标 + 同批次（双方均非混合）：保持原批次与日期
+      const newStatus = newRem === 0 ? CONTAINER_STATUS.EMPTY : CONTAINER_STATUS.ACTIVE
       await conn.query(
-        'UPDATE inventory_containers SET remaining_qty = ?, status = 1, is_mixed_batch = 0 WHERE id = ?',
-        [targetNewQty, tid],
+        'UPDATE inventory_containers SET remaining_qty = ?, status = ? WHERE id = ?',
+        [newRem, newStatus, cid],
       )
     }
+
+    const targetNewQty = roundQty(Number(target.remaining_qty) + q)
+    await conn.query(
+      'UPDATE inventory_containers SET remaining_qty = ?, status = 1 WHERE id = ?',
+      [targetNewQty, tid],
+    )
 
     const stockAfterMerge = await syncStockFromContainers(conn, row.product_id, row.warehouse_id)
     await logContainerSplit(conn, {
@@ -1397,7 +1357,10 @@ async function splitContainer(conn, { containerId, qty, remark = null, targetCon
     return {
       sourceContainerId:   cid,
       sourceBarcode:         row.barcode,
-      sourceRemainingAfter:  newRem,
+      sourceRemainingAfter:  isWholeCaseSource ? 0 : newRem,
+      remainderContainerId,
+      remainderBarcode,
+      remainderQty:          isWholeCaseSource ? newRem : 0,
       targetContainerId:     tid,
       targetBarcode:         target.barcode,
       targetQtyAfter:        targetNewQty,
@@ -1406,25 +1369,37 @@ async function splitContainer(conn, { containerId, qty, remark = null, targetCon
       newContainerKind:      'plastic_box',
       productId:             row.product_id,
       warehouseId:           row.warehouse_id,
+      pendingConfirmContainers: remainderContainerId
+        ? [{ containerId: remainderContainerId, barcode: remainderBarcode, qty: newRem, containerKind: 'inventory', isRemainder: true }]
+        : [],
     }
   }
 
-  // 创建新塑料盒（原有逻辑）
+  // 创建新散件盒：若来源是普通整件 I 码，原旧条码立即失效（EMPTY），余量生成全新 I 码；
+  // 所有新生成条码先落 PENDING_PUTAWAY(4) 待扫码确认后生效在库。
   const newRem = roundQty(rem - q)
-  const newStatus = newRem === 0 ? CONTAINER_STATUS.EMPTY : CONTAINER_STATUS.ACTIVE
-  await conn.query(
-    'UPDATE inventory_containers SET remaining_qty = ?, status = ? WHERE id = ?',
-    [newRem, newStatus, cid],
-  )
+  const isWholeCaseSource = Number(row.container_type) === 1
+  let remainderContainerId = null
+  let remainderBarcode = null
+
+  if (isWholeCaseSource) {
+    await conn.query(
+      'UPDATE inventory_containers SET remaining_qty = 0, status = ? WHERE id = ?',
+      [CONTAINER_STATUS.EMPTY, cid],
+    )
+  } else {
+    const newStatus = newRem === 0 ? CONTAINER_STATUS.EMPTY : CONTAINER_STATUS.ACTIVE
+    await conn.query(
+      'UPDATE inventory_containers SET remaining_qty = ?, status = ? WHERE id = ?',
+      [newRem, newStatus, cid],
+    )
+  }
 
   const { containerId: newId, barcode: newBc } = await createContainer(conn, {
     productId:       row.product_id,
     warehouseId:     row.warehouse_id,
     initialQty:      q,
     unit:            row.unit,
-    batchNo:         row.batch_no,
-    mfgDate:         fmtSqlDate(row.mfg_date),
-    expDate:         fmtSqlDate(row.exp_date),
     sourceType:      SOURCE_TYPE.CONTAINER_SPLIT,
     sourceRefId:     cid,
     sourceRefType:   'container_split',
@@ -1432,33 +1407,355 @@ async function splitContainer(conn, { containerId, qty, remark = null, targetCon
     barcodePrefix:   'B',
     containerType:   2,
     locationId:      row.location_id,
-    containerStatus: CONTAINER_STATUS.ACTIVE,
-    // 混合来源传下去：从混合来源拆出的新容器同样标记为混合来源（它若再倒入别盒，别盒也置 1）
-    isMixedBatch:    Number(row.is_mixed_batch) === 1 ? 1 : 0,
+    containerStatus: CONTAINER_STATUS.PENDING_PUTAWAY,
   })
+  await conn.query('UPDATE inventory_containers SET parent_id = ? WHERE id = ?', [cid, newId])
 
-  await conn.query(
-    'UPDATE inventory_containers SET parent_id = ? WHERE id = ?',
-    [cid, newId],
-  )
+  if (isWholeCaseSource && newRem > 0) {
+    const remCreated = await createContainer(conn, {
+      productId:       row.product_id,
+      warehouseId:     row.warehouse_id,
+      initialQty:      newRem,
+      unit:            row.unit,
+      sourceType:      SOURCE_TYPE.CONTAINER_SPLIT,
+      sourceRefId:     cid,
+      sourceRefType:   'container_split_remainder',
+      remark:          remark || `自 ${row.barcode} 拆分余量`,
+      barcodePrefix:   'I',
+      containerType:   1,
+      locationId:      row.location_id,
+      containerStatus: CONTAINER_STATUS.PENDING_PUTAWAY,
+    })
+    await conn.query('UPDATE inventory_containers SET parent_id = ? WHERE id = ?', [cid, remCreated.containerId])
+    remainderContainerId = remCreated.containerId
+    remainderBarcode = remCreated.barcode
+  }
 
   const stockAfterSplit = await syncStockFromContainers(conn, row.product_id, row.warehouse_id)
-  await logContainerSplit(conn, {
-    productId: row.product_id, warehouseId: row.warehouse_id, qty: q, stockQty: stockAfterSplit,
+  const splitTargets = [{ containerId: newId, barcode: newBc, qty: q }]
+  if (remainderContainerId && remainderBarcode) {
+    splitTargets.push({ containerId: remainderContainerId, barcode: remainderBarcode, qty: newRem })
+  }
+  await logContainerSplitBatch(conn, {
+    productId: row.product_id, warehouseId: row.warehouse_id, stockQty: stockAfterSplit,
     sourceContainerId: cid, sourceBarcode: row.barcode,
-    targetContainerId: newId, targetBarcode: newBc,
+    targets: splitTargets,
     operatorId, operatorName,
   })
 
   return {
-    sourceContainerId:   cid,
+    sourceContainerId:     cid,
     sourceBarcode:         row.barcode,
-    sourceRemainingAfter:  newRem,
+    sourceRemainingAfter:  isWholeCaseSource ? 0 : newRem,
+    remainderContainerId,
+    remainderBarcode,
+    remainderQty:          isWholeCaseSource ? newRem : 0,
     newContainerId:        newId,
     newBarcode:            newBc,
     newContainerKind:      'plastic_box',
     productId:             row.product_id,
     warehouseId:           row.warehouse_id,
+    pendingConfirmContainers: [
+      { containerId: newId, barcode: newBc, qty: q, containerKind: 'plastic_box', isRemainder: false },
+      ...(remainderContainerId && remainderBarcode
+        ? [{ containerId: remainderContainerId, barcode: remainderBarcode, qty: newRem, containerKind: 'inventory', isRemainder: true }]
+        : []),
+    ],
+  }
+}
+
+const SPLIT_CASES_MAX_BOXES = 100
+
+/**
+ * 同仓一大箱拆成多个小/中箱（I → 多个新 I，container_type = 1）：
+ * 不依赖散件盒，支持等量拆（如 100 → 4×25）或自定义各箱数量（如 100 → 30/30/40），
+ * 也支持部分拆出留余量在原箱。总库存守恒，锁序严格遵循 lockStockDimension → 容器 FOR UPDATE。
+ */
+async function splitContainerToCases(conn, { containerId, qtys, remark = null, operatorId = null, operatorName = null }) {
+  const { roundQty } = require('../utils/unitConversion')
+  const cid = Number(containerId)
+  if (!Number.isSafeInteger(cid) || cid <= 0) throw new AppError('库存条码无效', 400)
+  if (!Array.isArray(qtys) || !qtys.length) throw new AppError('请填写拆分后的各箱数量', 400)
+  if (qtys.length > SPLIT_CASES_MAX_BOXES) throw new AppError(`单次拆箱最多生成 ${SPLIT_CASES_MAX_BOXES} 个小箱`, 400)
+  const list = qtys.map((raw) => {
+    assertQtyScale(raw, '拆箱数量')
+    const q = roundQty(raw)
+    if (!Number.isFinite(q) || q <= 0) throw new AppError('每箱数量须为正数', 400)
+    return q
+  })
+
+  const [[dim]] = await conn.query(
+    'SELECT product_id, warehouse_id FROM inventory_containers WHERE id = ? AND deleted_at IS NULL',
+    [cid],
+  )
+  if (!dim) throw new AppError('库存条码不存在', 404)
+  await lockStockDimension(conn, dim.product_id, dim.warehouse_id)
+
+  const [[row]] = await conn.query(
+    `SELECT id, barcode, product_id, warehouse_id, location_id, remaining_qty, status,
+            locked_by_task_id, unit, container_type, initial_qty
+     FROM inventory_containers
+     WHERE id = ? AND deleted_at IS NULL
+     FOR UPDATE`,
+    [cid],
+  )
+  if (!row) throw new AppError('库存条码不存在', 404)
+  if (Number(row.product_id) !== Number(dim.product_id) || Number(row.warehouse_id) !== Number(dim.warehouse_id)) {
+    throw new AppError('库存条码所属商品或仓库已变化，请刷新后重试', 409)
+  }
+  if (Number(row.container_type) !== 1) {
+    throw new AppError('拆成小箱仅支持扫描普通整件库存条码（散件盒请使用「盒还原整件」）', 400)
+  }
+  if (Number(row.status) !== CONTAINER_STATUS.ACTIVE) {
+    throw new AppError('来源库存条码须为「在库」状态', 400)
+  }
+  if (isIndividualContainer(row)) {
+    throw new AppError(
+      `条码 ${row.barcode} 是单件库存条码（一件一码），不可拆分`,
+      400,
+      'INDIVIDUAL_CONTAINER_NO_SPLIT',
+    )
+  }
+  if (row.locked_by_task_id != null) {
+    throw new AppError('该库存条码已被拣货任务锁定，不可拆箱', 409)
+  }
+  await assertQtyPrecision(conn, [
+    { productId: row.product_id, qty: row.remaining_qty, label: '来源条码实存数量' },
+    ...list.map((q) => ({ productId: row.product_id, qty: q, label: '拆箱数量' })),
+  ])
+
+  const rem = roundQty(Number(row.remaining_qty))
+  const total = roundQty(list.reduce((sum, q) => sum + q, 0))
+  if (total > rem) {
+    throw new AppError(`各箱合计 ${total} 超过原箱剩余数量 ${rem}`, 400)
+  }
+  if (total === rem && list.length === 1) {
+    throw new AppError('单箱全量拆出与原箱一致，请拆成至少 2 箱或填写小于原箱余量的数量', 400)
+  }
+
+  // 规则：拆箱后原旧条码一律立即清空失效（EMPTY，扫码无识别）；若有余量则同步生成全新整件 I 码，
+  // 全部新条码均落 PENDING_PUTAWAY(4) 待打印并逐码扫码确认后正式生效在库。
+  const newRem = roundQty(rem - total)
+  await conn.query(
+    'UPDATE inventory_containers SET remaining_qty = 0, status = ? WHERE id = ?',
+    [CONTAINER_STATUS.EMPTY, cid],
+  )
+
+  const allQtys = newRem > 0 ? [...list, newRem] : list
+  const createdRaw = await createContainersBatch(conn, {
+    shared: {
+      productId:       row.product_id,
+      warehouseId:     row.warehouse_id,
+      unit:            row.unit,
+      sourceType:      SOURCE_TYPE.CONTAINER_SPLIT,
+      sourceRefType:   'container_split_cases',
+      sourceRefId:     cid,
+      remark:          remark || `自 ${row.barcode} 拆箱`,
+      barcodePrefix:   'I',
+      containerType:   1,
+      locationId:      row.location_id,
+      containerStatus: CONTAINER_STATUS.PENDING_PUTAWAY,
+    },
+    qtys: allQtys,
+  })
+  const created = createdRaw.map((c, idx) => ({
+    ...c,
+    isRemainder: newRem > 0 && idx === createdRaw.length - 1,
+  }))
+  const remainderContainer = newRem > 0 ? created[created.length - 1] : null
+  const createdIds = created.map((c) => c.containerId)
+  if (createdIds.length) {
+    await conn.query('UPDATE inventory_containers SET parent_id = ? WHERE id IN (?)', [cid, createdIds])
+  }
+
+  const stockAfter = await syncStockFromContainers(conn, row.product_id, row.warehouse_id)
+  await logContainerSplitBatch(conn, {
+    productId: row.product_id,
+    warehouseId: row.warehouse_id,
+    stockQty: stockAfter,
+    sourceContainerId: cid,
+    sourceBarcode: row.barcode,
+    targets: created,
+    operatorId,
+    operatorName,
+  })
+
+  return {
+    sourceContainerId:    cid,
+    sourceBarcode:        row.barcode,
+    sourceRemainingAfter: 0,
+    remainderQty:         newRem,
+    remainderContainer,
+    created,
+    productId:            row.product_id,
+    warehouseId:          row.warehouse_id,
+  }
+}
+
+const MERGE_CASES_MAX_SOURCES = 50
+
+/**
+ * 同仓多箱合并整件（多个普通整件 I 码 → 1 个新整件 I 码，不依赖散件盒）：
+ * - 全部来源必须同商品、同仓、在库（ACTIVE）、未锁定、非散件盒、非单件码（一件一码）；
+ * - 锁序严格遵循 lockStockDimension(商品,仓库) → 来源容器按 id 升序 FOR UPDATE；
+ * - 合并后原来源全部置 EMPTY(remaining_qty=0)，新整件 I 码继承首扫条码库位（或指定库位）并刷新缓存与批量流水。
+ */
+async function mergeContainersToCase(conn, {
+  sourceContainerIds,
+  locationId = null,
+  remark = null,
+  operatorId = null,
+  operatorName = null,
+}) {
+  const { roundQty } = require('../utils/unitConversion')
+  const { MOVE_TYPE } = require('./inventoryEngine')
+  if (!Array.isArray(sourceContainerIds) || sourceContainerIds.length < 2) {
+    throw new AppError('请至少扫描 2 个待合并的整件库存条码', 400)
+  }
+  if (sourceContainerIds.length > MERGE_CASES_MAX_SOURCES) {
+    throw new AppError(`单次最多合并 ${MERGE_CASES_MAX_SOURCES} 箱`, 400)
+  }
+  const orderedIds = sourceContainerIds.map(Number)
+  if (orderedIds.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
+    throw new AppError('库存条码无效', 400)
+  }
+  const uniqueIds = [...new Set(orderedIds)]
+  if (uniqueIds.length !== orderedIds.length) {
+    throw new AppError('请勿重复扫描同一个库存条码', 400)
+  }
+  const sortedIds = [...uniqueIds].sort((a, b) => a - b)
+
+  const [dims] = await conn.query(
+    'SELECT id, product_id, warehouse_id FROM inventory_containers WHERE id IN (?) AND deleted_at IS NULL',
+    [sortedIds],
+  )
+  if (dims.length !== sortedIds.length) throw new AppError('存在找不到的库存条码，请重新扫码', 404)
+  const productId = Number(dims[0].product_id)
+  const warehouseId = Number(dims[0].warehouse_id)
+  if (dims.some((d) => Number(d.product_id) !== productId || Number(d.warehouse_id) !== warehouseId)) {
+    throw new AppError('合并的库存条码必须属于同一商品且在同一仓库', 400)
+  }
+
+  await lockStockDimension(conn, productId, warehouseId)
+
+  const [rows] = await conn.query(
+    `SELECT id, barcode, product_id, warehouse_id, location_id, remaining_qty, status,
+            locked_by_task_id, unit, container_type, initial_qty
+     FROM inventory_containers
+     WHERE id IN (?) AND deleted_at IS NULL
+     ORDER BY id ASC
+     FOR UPDATE`,
+    [sortedIds],
+  )
+  if (rows.length !== sortedIds.length) throw new AppError('库存条码状态已变化，请刷新后重试', 409)
+
+  const rowById = new Map(rows.map((r) => [Number(r.id), r]))
+  const orderedRows = orderedIds.map((id) => rowById.get(id))
+  for (const row of orderedRows) {
+    if (Number(row.product_id) !== productId || Number(row.warehouse_id) !== warehouseId) {
+      throw new AppError('库存条码所属商品或仓库已变化，请重新扫码', 409)
+    }
+    if (Number(row.container_type) !== 1) {
+      throw new AppError('多箱合并仅支持普通整件库存条码，散件盒请使用「盒还原整件」', 400)
+    }
+    if (Number(row.status) !== CONTAINER_STATUS.ACTIVE || Number(row.remaining_qty) <= 0) {
+      throw new AppError(`条码 ${row.barcode} 不是有余量的在库状态，无法合并`, 400)
+    }
+    if (isIndividualContainer(row)) {
+      throw new AppError(`条码 ${row.barcode} 是单件库存条码（一件一码），不可合并`, 400, 'INDIVIDUAL_CONTAINER_NO_SPLIT')
+    }
+    if (row.locked_by_task_id != null) {
+      throw new AppError(`条码 ${row.barcode} 已被拣货任务锁定，不可合并`, 409)
+    }
+  }
+
+  await assertQtyPrecision(
+    conn,
+    orderedRows.map((row) => ({ productId, qty: row.remaining_qty, label: `来源条码 ${row.barcode} 数量` })),
+  )
+
+  let resolvedLocationId = orderedRows[0].location_id != null ? Number(orderedRows[0].location_id) : null
+  if (locationId != null) {
+    const [[loc]] = await conn.query(
+      'SELECT id, warehouse_id FROM warehouse_locations WHERE id = ? AND status = 1 AND deleted_at IS NULL FOR SHARE',
+      [locationId],
+    )
+    if (!loc) throw new AppError('目标库位不存在或已停用', 404)
+    if (Number(loc.warehouse_id) !== warehouseId) throw new AppError('目标库位与合并商品不在同一仓库', 400)
+    resolvedLocationId = Number(loc.id)
+  }
+
+  const totalQty = roundQty(orderedRows.reduce((sum, r) => sum + Number(r.remaining_qty), 0))
+  const sourceBarcodes = orderedRows.map((r) => r.barcode)
+  const primarySourceId = Number(orderedRows[0].id)
+
+  await conn.query(
+    'UPDATE inventory_containers SET remaining_qty = 0, status = ? WHERE id IN (?)',
+    [CONTAINER_STATUS.EMPTY, sortedIds],
+  )
+
+  const created = await createContainer(conn, {
+    productId,
+    warehouseId,
+    initialQty:      totalQty,
+    unit:            orderedRows[0].unit,
+    sourceType:      SOURCE_TYPE.CONTAINER_SPLIT,
+    sourceRefType:   'container_merge_cases',
+    sourceRefId:     primarySourceId,
+    remark:          remark || `由 ${sourceBarcodes.join('、')} 合并`,
+    barcodePrefix:   'I',
+    containerType:   1,
+    locationId:      resolvedLocationId,
+    containerStatus: CONTAINER_STATUS.PENDING_PUTAWAY,
+  })
+  await conn.query('UPDATE inventory_containers SET parent_id = ? WHERE id = ?', [primarySourceId, created.containerId])
+
+  const stockAfter = await syncStockFromContainers(conn, productId, warehouseId)
+  const opId = operatorId ?? 0
+  const opName = operatorName ?? '系统'
+  const logRows = [
+    ...orderedRows.map((row) => [
+      MOVE_TYPE.CONTAINER_SPLIT, 3, productId, warehouseId,
+      roundQty(Number(row.remaining_qty)), stockAfter, stockAfter,
+      'container_merge', primarySourceId,
+      Number(row.id), SOURCE_TYPE.CONTAINER_SPLIT, primarySourceId,
+      `合并 ${roundQty(Number(row.remaining_qty))} 到 ${created.barcode}`,
+      opId, opName,
+    ]),
+    [
+      MOVE_TYPE.CONTAINER_SPLIT, 3, productId, warehouseId,
+      totalQty, stockAfter, stockAfter,
+      'container_merge', primarySourceId,
+      created.containerId, SOURCE_TYPE.CONTAINER_SPLIT, primarySourceId,
+      `由 ${sourceBarcodes.join('、')} 合并为 ${totalQty}`,
+      opId, opName,
+    ],
+  ]
+  if (logRows.length) {
+    await conn.query(
+      `INSERT INTO inventory_logs
+         (move_type, type, product_id, warehouse_id,
+          quantity, before_qty, after_qty,
+          ref_type, ref_id,
+          container_id, log_source_type, log_source_ref_id,
+          remark, operator_id, operator_name)
+       VALUES ?`,
+      [logRows],
+    )
+  }
+
+  return {
+    newContainerId: Number(created.containerId),
+    newBarcode:     created.barcode,
+    totalQty,
+    productId,
+    warehouseId,
+    locationId:     resolvedLocationId,
+    sources:        orderedRows.map((row) => ({
+      containerId: Number(row.id),
+      barcode:     row.barcode,
+      qty:         roundQty(Number(row.remaining_qty)),
+    })),
   }
 }
 
@@ -1486,7 +1783,7 @@ async function splitTaskLockedContainerForReturn(conn, { taskId, containerId, qt
   await lockStockDimension(conn, dim.product_id, dim.warehouse_id)
   const [[row]] = await conn.query(
     `SELECT id, barcode, product_id, warehouse_id, location_id, remaining_qty, status,
-            locked_by_task_id, batch_no, mfg_date, exp_date, unit, is_mixed_batch
+            locked_by_task_id, unit, container_type
      FROM inventory_containers
      WHERE id = ? AND deleted_at IS NULL
      FOR UPDATE`,
@@ -1521,9 +1818,6 @@ async function splitTaskLockedContainerForReturn(conn, { taskId, containerId, qt
     warehouseId:     row.warehouse_id,
     initialQty:      q,
     unit:            row.unit,
-    batchNo:         row.batch_no,
-    mfgDate:         fmtSqlDate(row.mfg_date),
-    expDate:         fmtSqlDate(row.exp_date),
     sourceType:      SOURCE_TYPE.CONTAINER_SPLIT,
     sourceRefId:     row.id,
     sourceRefType:   'sale_order_adjustment_return',
@@ -1532,7 +1826,6 @@ async function splitTaskLockedContainerForReturn(conn, { taskId, containerId, qt
     containerType:   2,
     locationId:      row.location_id,
     containerStatus: CONTAINER_STATUS.ACTIVE,
-    isMixedBatch:    Number(row.is_mixed_batch) === 1 ? 1 : 0,
   })
   // 新容器继续锁定在原任务下，直到 PDA 确认归还库位才解锁，避免拆分瞬间"看起来"可用
   await conn.query(
@@ -1554,7 +1847,15 @@ async function splitTaskLockedContainerForReturn(conn, { taskId, containerId, qt
     operatorId, operatorName,
   })
 
-  return { containerId: newId, barcode: newBc, qty: q, wholeContainer: false }
+  return {
+    containerId: newId,
+    barcode: newBc,
+    qty: q,
+    wholeContainer: false,
+    sourceBarcode: row.barcode,
+    sourceContainerType: Number(row.container_type || 1),
+    sourceRemainingAfter: newRem,
+  }
 }
 
 /**
@@ -1640,7 +1941,128 @@ async function unlockAndRelocateContainer(conn, { containerId, targetLocationId 
   if (result.affectedRows !== 1) throw new AppError('库存条码不存在', 404)
 }
 
+/**
+ * 拆合/还原新条码扫码确认生效（PENDING_PUTAWAY(4) → ACTIVE(1)）。
+ * 锁序严格遵循：lockStockDimension(商品,仓库) → 单容器 FOR UPDATE → 同步库存缓存。
+ * 扫到已拆箱清空或已作废的旧条码时统一返回 404 BARCODE_UNRECOGNIZED。
+ */
+async function confirmSplitContainer(conn, {
+  barcode,
+  locationId = null,
+  scopeWarehouseIds = null,
+  pdaWarehouseId = null,
+}) {
+  const { assertInScope } = require('../utils/warehouseScope')
+  const code = String(barcode || '').trim()
+  if (!code) throw new AppError('请扫描新条码', 400)
+
+  const [[dim]] = await conn.query(
+    `SELECT id, barcode, product_id, warehouse_id, status, container_type, source_type
+     FROM inventory_containers
+     WHERE UPPER(barcode) = UPPER(?) AND deleted_at IS NULL
+     LIMIT 1`,
+    [code],
+  )
+  if (!dim || isInvalidatedOldContainer(dim)) {
+    throw new AppError(UNRECOGNIZED_BARCODE_MESSAGE, 404, 'BARCODE_UNRECOGNIZED')
+  }
+  assertInScope(scopeWarehouseIds, dim.warehouse_id, '库存条码')
+  if (pdaWarehouseId != null && Number(pdaWarehouseId) !== Number(dim.warehouse_id)) {
+    throw new AppError('该库存条码不属于当前PDA绑定仓库', 403)
+  }
+
+  await lockStockDimension(conn, dim.product_id, dim.warehouse_id)
+
+  const [[row]] = await conn.query(
+    `SELECT id, barcode, product_id, warehouse_id, location_id, remaining_qty,
+            status, container_type, source_type, source_ref_type, transfer_order_id, unit
+     FROM inventory_containers
+     WHERE id = ? AND deleted_at IS NULL
+     FOR UPDATE`,
+    [dim.id],
+  )
+  if (!row || isInvalidatedOldContainer(row)) {
+    throw new AppError(UNRECOGNIZED_BARCODE_MESSAGE, 404, 'BARCODE_UNRECOGNIZED')
+  }
+  if (Number(row.product_id) !== Number(dim.product_id) || Number(row.warehouse_id) !== Number(dim.warehouse_id)) {
+    throw new AppError('库存条码所属仓库已变化，请重新扫码', 409)
+  }
+  assertInScope(scopeWarehouseIds, row.warehouse_id, '库存条码')
+  if (pdaWarehouseId != null && Number(pdaWarehouseId) !== Number(row.warehouse_id)) {
+    throw new AppError('该库存条码不属于当前PDA绑定仓库', 403)
+  }
+
+  let resolvedLocationId = row.location_id != null ? Number(row.location_id) : null
+  if (locationId != null) {
+    const [[loc]] = await conn.query(
+      'SELECT id, warehouse_id FROM warehouse_locations WHERE id = ? AND status = 1 AND deleted_at IS NULL FOR SHARE',
+      [locationId],
+    )
+    if (!loc) throw new AppError('目标库位不存在或已停用', 404)
+    if (Number(loc.warehouse_id) !== Number(row.warehouse_id)) {
+      throw new AppError('目标库位与该条码不在同一仓库', 400)
+    }
+    resolvedLocationId = Number(loc.id)
+  }
+
+  if (Number(row.status) === CONTAINER_STATUS.ACTIVE) {
+    if (row.source_type !== SOURCE_TYPE.CONTAINER_SPLIT) {
+      throw new AppError('该条码已在库，不属于待确认的拆合新条码', 400, 'NOT_SPLIT_PENDING_CONTAINER')
+    }
+    const existingLocationId = row.location_id != null ? Number(row.location_id) : null
+    const [[locRow]] = existingLocationId
+      ? await conn.query('SELECT code FROM warehouse_locations WHERE id = ?', [existingLocationId])
+      : [[null]]
+    return {
+      alreadyConfirmed: true,
+      containerId: Number(row.id),
+      barcode: row.barcode,
+      qty: Number(row.remaining_qty),
+      unit: row.unit,
+      productId: Number(row.product_id),
+      warehouseId: Number(row.warehouse_id),
+      locationId: existingLocationId,
+      locationCode: locRow?.code ?? null,
+    }
+  }
+
+  if (Number(row.status) !== CONTAINER_STATUS.PENDING_PUTAWAY) {
+    throw new AppError(UNRECOGNIZED_BARCODE_MESSAGE, 404, 'BARCODE_UNRECOGNIZED')
+  }
+  if (row.transfer_order_id != null) {
+    throw new AppError('该条码正在调拨在途，请前往「调拨入库」扫码上架确认', 400, 'TRANSFER_IN_TRANSIT_USE_SCAN_IN')
+  }
+  if (row.source_type !== SOURCE_TYPE.CONTAINER_SPLIT) {
+    throw new AppError('该条码属于收货或退货待上架条码，请前往对应上架页面扫码确认', 400, 'NOT_SPLIT_PENDING_CONTAINER')
+  }
+
+  await conn.query(
+    'UPDATE inventory_containers SET status = ?, location_id = ?, is_overdue = 0, putaway_flagged_overdue = 0, putaway_deadline_at = NULL WHERE id = ?',
+    [CONTAINER_STATUS.ACTIVE, resolvedLocationId, row.id],
+  )
+  const stockAfter = await syncStockFromContainers(conn, row.product_id, row.warehouse_id)
+  const [[locRow]] = resolvedLocationId
+    ? await conn.query('SELECT code FROM warehouse_locations WHERE id = ?', [resolvedLocationId])
+    : [[null]]
+
+  return {
+    alreadyConfirmed: false,
+    containerId: Number(row.id),
+    barcode: row.barcode,
+    qty: Number(row.remaining_qty),
+    unit: row.unit,
+    productId: Number(row.product_id),
+    warehouseId: Number(row.warehouse_id),
+    locationId: resolvedLocationId,
+    locationCode: locRow?.code ?? null,
+    stockAfter,
+  }
+}
+
 module.exports = {
+  isInvalidatedOldContainer,
+  UNRECOGNIZED_BARCODE_MESSAGE,
+  confirmSplitContainer,
   createContainer,
   createContainersBatch,
   lockStockDimension,
@@ -1662,6 +2084,8 @@ module.exports = {
   unlockAndRelocateContainer,
   unlockContainersByTask,
   splitContainer,
+  splitContainerToCases,
+  mergeContainersToCase,
   extractFromPlasticBoxToTask,
   logContainerSplitBatch,
   CONTAINER_STATUS,

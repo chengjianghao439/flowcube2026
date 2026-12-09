@@ -32,6 +32,7 @@
 const assert = require('node:assert/strict')
 const {
   createLogger, prepareSmokeContext, dbQuery, login, randomRef,
+  uploadSmokeShipPhoto, verifySmokeTaskPackages,
 } = require('./helpers/smokeTestKit')
 const {
   createContainer, syncStockFromContainers, SOURCE_TYPE, CONTAINER_STATUS,
@@ -63,6 +64,11 @@ async function shipAndProveReceiptAtomicity(ctx, { taskId, saleId, returnId, ret
     const [[returnTask]] = returnTaskId ? await reader.query('SELECT status FROM return_tasks WHERE id=?', [returnTaskId]) : [[]]
     return { task, sale, items, receivable, stock, containers, movements, receipt, returnOrder, returnTask }
   }
+
+  const verified = await verifySmokeTaskPackages(ctx.http, ctx.pool, taskId, { token, headers })
+  assert.ok(verified.every(r => r.ok), `verify-ship 失败: ${JSON.stringify(verified.map(r => r.data))}`)
+  const photo = await uploadSmokeShipPhoto(ctx.http, taskId, { token, headers })
+  assert.ok(photo.ok, `ship-photos 上传失败: ${JSON.stringify(photo.data)}`)
 
   const before = await capture(ctx.pool)
   let beforeFailedReceipt
@@ -364,7 +370,7 @@ async function receiveAndCheck(ctx, token, { product, srTaskId, qty }) {
 
   const checkResp = await http.post(`/api/return-tasks/${srTaskId}/check`, {
     token, headers: H,
-    json: { productId: Number(product.id), passedQty: qty },
+    json: { productId: Number(product.id), passedPackages: [{ qty: half }, { qty: qty - half }] },
   })
   if (!checkResp.ok) throw new Error(`退货质检失败: ${JSON.stringify(checkResp.data)}`)
 
@@ -499,10 +505,13 @@ async function main() {
     log.assert('★ 退货任务被冻结为反向处理中(7)（不能再上架，防重复入账）',
       rtpA === RT_STATUS.REVERSING, `实际=${rtpA}`)
 
+    const pendingBeforeCancelIds = midContainers
+      .filter(c => c.status === CONTAINER_STATUS.PENDING_PUTAWAY)
+      .map(c => c.id)
     const voidedA = afterContainersA.filter(c => c.status === CONTAINER_STATUS.VOID)
+    const voidedIdSet = new Set(voidedA.map(c => c.id))
     log.assert('★ 未上架的待上架容器被作废为 VOID(3)（不会再被上架）',
-      voidedA.length === midContainers.filter(c => c.status === CONTAINER_STATUS.PENDING_PUTAWAY).length &&
-      voidedA.length > 0,
+      pendingBeforeCancelIds.length > 0 && pendingBeforeCancelIds.every(id => voidedIdSet.has(id)),
       `作废=${JSON.stringify(voidedA)} 中间态=${JSON.stringify(midContainers)}`)
 
     // ══════════════════════════════════════════════════════════

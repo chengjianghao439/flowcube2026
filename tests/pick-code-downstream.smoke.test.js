@@ -18,6 +18,7 @@ assert.equal(Number(process.env.DB_PORT), 3307, '必须走本机 3307')
 const {
   prepareSmokeContext, login, dbQuery, randomRef,
   createPurchaseOrder, confirmPurchaseOrder, createInboundTaskFromPurchase,
+  releaseSmokeTaskPickLabels,
 } = require('./helpers/smokeTestKit')
 
 async function main() {
@@ -118,8 +119,10 @@ async function main() {
       json: { taskId, itemId, containerId, barcode, productId: Number(product.id), qty, scanMode: '整件' },
     })
 
-  const readyApi = (taskId) =>
-    http.put(`/api/warehouse-tasks/${taskId}/ready`, { token, headers: pdaHeaders() })
+  const readyApi = async (taskId) => {
+    await releaseSmokeTaskPickLabels(http, pool, taskId, { token, headers: pdaHeaders() })
+    return http.put(`/api/warehouse-tasks/${taskId}/ready`, { token, headers: pdaHeaders() })
+  }
 
   const sortDoneRaw = (taskId, items, k) =>
     http.put(`/api/warehouse-tasks/${taskId}/sort-done`, {

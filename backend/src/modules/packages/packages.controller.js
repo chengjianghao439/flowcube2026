@@ -116,4 +116,16 @@ async function getByBarcode(req, res, next) {
   } catch (e) { next(e) }
 }
 
-module.exports = { list, create, addItem, removeItem, voidPackage, finish, printLabel, getByBarcode }
+async function verifyShip(req, res, next) {
+  try {
+    const packageId = +req.params.id
+    const result = await svc.verifyShipPackage(packageId, {
+      userId: req.user?.userId ?? null,
+      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      pdaWarehouseId: req.pda?.warehouseId ?? null,
+    })
+    return successResponse(res, result, '已核对该箱')
+  } catch (e) { next(e) }
+}
+
+module.exports = { list, create, addItem, removeItem, voidPackage, finish, printLabel, getByBarcode, verifyShip }

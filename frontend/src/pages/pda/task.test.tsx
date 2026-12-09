@@ -208,7 +208,7 @@ test('没有输入框时扫码枪键盘事件照样能提交，扫完不重新�
   await gunScan('I000123')
 
   expect(api.submitScan).toHaveBeenCalledWith(expect.objectContaining({ barcode: 'I000123', containerId: 917 }), 'stable-key')
-  expect(api.ok).toHaveBeenCalledWith('✓ 已拣 CLIP top BLUMOTION 铰链 ×3')
+  expect(api.ok).toHaveBeenCalledWith('已拣 CLIP top BLUMOTION 铰链 ×3')
   expect(host.querySelector('input')).toBeNull()
   expect(document.activeElement?.tagName ?? '').not.toBe('INPUT')
 })
@@ -221,9 +221,13 @@ test('采购退货拣货完成后按服务端状态显示待出库', async () =>
   expect(host.textContent).not.toContain('待分拣')
 })
 
-test('推荐库位行点击仍可拣货（扫码之外的人工兜底没有被打断）', async () => {
-  await act(async () => { buttonByText('I000123').click() })
-  await settle()
+test('取货位置与整件数量常驻展示（无散件盒默认不显示），扫码仍可正常拣货', async () => {
+  expect(host.textContent).toContain('取货位置')
+  expect(host.textContent).toContain('A-01')
+  expect(host.textContent).toContain('整件数量')
+  expect(host.textContent).toContain('1箱×3个')
+  expect(host.textContent).not.toContain('散件盒数量')
+  await gunScan('I000123')
 
   expect(api.submitScan).toHaveBeenCalledWith(expect.objectContaining({ barcode: 'I000123' }), 'stable-key')
 })
@@ -241,7 +245,7 @@ test('其他任务独占容器时显示任务号和释放指引，不提示直�
 })
 
 test.each([false, true])('原任务小数规则%s在扫码前生效且合法余量精确提交', async allowDecimalQty => {
-  const suggestions = { items: [{...SUGGESTIONS.items[0], remaining: 0.3 - 0.2, suggestions: [{...SUGGESTIONS.items[0].suggestions[0], remainingQty: 0.3}]}] }
+  const suggestions = { items: [{...SUGGESTIONS.items[0], remaining: 0.3 - 0.2, suggestions: [{...SUGGESTIONS.items[0].suggestions[0], containerKind: 'plastic_box', remainingQty: 0.3}]}] }
   api.task.mockResolvedValue({...TASK,items:[{...TASK.items[0],allowDecimalQty}]});api.sug.mockResolvedValue(suggestions)
   await act(async () => { await qc.invalidateQueries({queryKey:['pda-task',42]});await qc.invalidateQueries({queryKey:['pda-suggestions',42]}) }); await settle(); await gunScan('I000123')
   if (allowDecimalQty) expect(api.submitScan).toHaveBeenCalledWith(expect.objectContaining({qty:0.1}),'stable-key')
@@ -261,7 +265,7 @@ test('扫码回执已确认后读取任务失败仍能接收回执', async () =>
   expect(api.warn).toHaveBeenCalledWith(expect.stringContaining('已确认'))
 })
 
-test('塑料盒散拣返回新取货码与盒余量时，提示展示取货码、原容器余量及取货标签状态', async () => {
+test('散件盒散拣返回新取货码与盒余量时，提示展示取货码、原容器余量及取货标签状态', async () => {
   api.submitScan.mockResolvedValueOnce({
     id: 801,
     picked: {
@@ -277,9 +281,9 @@ test('塑料盒散拣返回新取货码与盒余量时，提示展示取货码�
   expect(api.ok).toHaveBeenCalledWith(expect.stringContaining('取货标签已排队'))
 })
 
-test('扫普通大箱散拣被 WHOLE_CASE_PARTIAL_PICK_FORBIDDEN 拦截时，展示去拆箱与去补塑料盒快捷引导', async () => {
+test('扫普通大箱散拣被 WHOLE_CASE_PARTIAL_PICK_FORBIDDEN 拦截时，展示去拆箱与去补散件盒快捷引导', async () => {
   const forbiddenErr = Object.assign(
-    new Error('普通大箱不可直接散拣（箱内余量 100，本次需拣 10），请先拆分大箱或补货入塑料盒后再扫码取散货'),
+    new Error('普通大箱不可直接散拣（箱内余量 100，本次需拣 10），请先拆分大箱或补货入散件盒后再扫码取散货'),
     { code: 'WHOLE_CASE_PARTIAL_PICK_FORBIDDEN' },
   )
   api.submitScan.mockRejectedValueOnce(forbiddenErr)
@@ -287,7 +291,7 @@ test('扫普通大箱散拣被 WHOLE_CASE_PARTIAL_PICK_FORBIDDEN 拦截时，展
   expect(api.err).toHaveBeenCalledWith(expect.stringContaining('普通大箱不可直接散拣'))
   expect(host.textContent).toContain('普通大箱不可直接散拣（条码 I000123）')
   expect(host.textContent).toContain('去拆箱')
-  expect(host.textContent).toContain('去补塑料盒')
+  expect(host.textContent).toContain('去补散件盒')
 })
 
 test('未拣齐商品支持点击「报缺/破损」打开弹窗并提交现场报缺', async () => {
@@ -304,5 +308,21 @@ test('未拣齐商品支持点击「报缺/破损」打开弹窗并提交现场�
     expect.objectContaining({ itemId: 501, shortageQty: 10, reasonType: 'missing' }),
     expect.any(String),
   )
-  expect(api.ok).toHaveBeenCalledWith(expect.stringContaining('已上报现场缺货/破损'))
+  expect(api.ok).toHaveBeenCalledWith(expect.stringContaining('已登记现场异常'))
+})
+
+test('扫到余量大于待拣量的普通大箱时，前端直接拦截不提交散拣并展示拆箱引导', async () => {
+  api.container.mockResolvedValueOnce({
+    containerId: 998,
+    barcode: 'I000998',
+    containerKind: 'inventory',
+    productId: 2782,
+    remainingQty: 100,
+    locationCode: 'A02-01',
+  })
+  await gunScan('I000998')
+  expect(api.submitScan).not.toHaveBeenCalled()
+  expect(api.err).toHaveBeenCalledWith(expect.stringContaining('普通大箱不可直接散拣'))
+  expect(host.textContent).toContain('普通大箱不可直接散拣（条码 I000998）')
+  expect(host.textContent).toContain('去拆箱')
 })

@@ -215,7 +215,7 @@ const WT_ON_EXIT_ACTIONS = Object.freeze({
 // 见下方 WT_ACTION_RULES 里这两条各自的 allowed/toStatus 收窄范围。
 const WT_TRANSITIONS = Object.freeze({
   [WT_STATUS.PENDING]:  [WT_STATUS.PICKING, WT_STATUS.CANCELLED],
-  [WT_STATUS.PICKING]:  [WT_STATUS.SORTING,   WT_STATUS.CANCELLED],
+  [WT_STATUS.PICKING]:  [WT_STATUS.SORTING,   WT_STATUS.CHECKING, WT_STATUS.CANCELLED],
   [WT_STATUS.SORTING]:  [WT_STATUS.CHECKING,  WT_STATUS.CANCELLED, WT_STATUS.PICKING],
   [WT_STATUS.CHECKING]: [WT_STATUS.PACKING,   WT_STATUS.CANCELLED, WT_STATUS.PICKING],
   [WT_STATUS.PACKING]:  [WT_STATUS.SHIPPING,  WT_STATUS.CANCELLED, WT_STATUS.PICKING, WT_STATUS.CHECKING],
@@ -242,9 +242,9 @@ const WT_ACTION_RULES = Object.freeze({
     message: '只有"拣货中"状态可以标记拣货完成',
   },
   sortTask: {
-    allowed: [WT_STATUS.SORTING],
+    allowed: [WT_STATUS.PICKING, WT_STATUS.SORTING],
     toStatus: WT_STATUS.CHECKING,
-    message: '只有"待分拣"状态可以完成分拣',
+    message: '只有"拣货中"或"待分拣"状态可以执行分拣',
   },
   checkDone: {
     allowed: [WT_STATUS.CHECKING],

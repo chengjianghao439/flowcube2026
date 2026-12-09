@@ -2,8 +2,32 @@ const svc = require('./plastic-boxes.service')
 const { successResponse } = require('../../utils/response')
 const { extractRequestKey } = require('../../utils/requestKey')
 
+const effectiveScopeOf = (req) => {
+  const userScope = req.user?.warehouseIds ?? null
+  const pdaWh = req.pda?.warehouseId ?? null
+  if (pdaWh == null) return userScope
+  const id = Number(pdaWh)
+  if (!Number.isFinite(id) || id <= 0) return []
+  if (Array.isArray(userScope)) return userScope.map(Number).includes(id) ? [id] : []
+  return [id]
+}
+
 const list = async (req, res, next) => {
   try { return successResponse(res, await svc.findAll({ ...req.query, scopeWarehouseIds: req.user.warehouseIds }), '查询成功') } catch (e) { next(e) }
+}
+const replenishAlerts = async (req, res, next) => {
+  try {
+    const warehouseId = req.query?.warehouseId ? Number(req.query.warehouseId) : null
+    const lowThreshold = req.query?.lowThreshold !== undefined && req.query.lowThreshold !== ''
+      ? Number(req.query.lowThreshold)
+      : 5
+    const data = await svc.findReplenishAlerts({
+      warehouseId: Number.isFinite(warehouseId) && warehouseId > 0 ? warehouseId : null,
+      lowThreshold,
+      scopeWarehouseIds: effectiveScopeOf(req),
+    })
+    return successResponse(res, data, '查询成功')
+  } catch (e) { next(e) }
 }
 const detail = async (req, res, next) => {
   try { return successResponse(res, await svc.findById(+req.params.id, req.user.warehouseIds), '查询成功') } catch (e) { next(e) }
@@ -17,7 +41,7 @@ const create = async (req, res, next) => {
 const remove = async (req, res, next) => {
   try { await svc.remove(+req.params.id, req.user.warehouseIds); return successResponse(res, null, '删除成功') } catch (e) { next(e) }
 }
-/** 重复打印塑料盒条码（塑料盒是固定可复用码，不进补打中心） */
+/** 重复打印散件盒条码（散件盒是固定可复用码，不进补打中心） */
 const printLabel = async (req, res, next) => {
   try {
     const job = await svc.printLabel(+req.params.id, {
@@ -71,4 +95,4 @@ const sources = async (req, res, next) => {
   } catch (e) { next(e) }
 }
 
-module.exports = { list, detail, movements, create, remove, printLabel, fill, repack, sources }
+module.exports = { list, replenishAlerts, detail, movements, create, remove, printLabel, fill, repack, sources }

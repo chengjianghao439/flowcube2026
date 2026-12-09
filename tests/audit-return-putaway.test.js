@@ -119,7 +119,7 @@ test('direct putaway cannot bypass device binding, scope or task/container wareh
 
 test('soft-deleted batch labels cannot be looked up or put away, including deletion before the locked read', async () => {
   const deleted = { container: { deleted_at: '2026-09-04 12:00:00' } }
-  await assert.rejects(() => fixture(deleted).svc.findPutawayContainer(31, 'I000123', access), /库存条码.*不存在/)
+  await assert.rejects(() => fixture(deleted).svc.findPutawayContainer(31, 'I000123', access), /条码.*(?:不存在|无法识别)/)
   for (const patch of [deleted, { deleteBeforeLock: true }]) {
     const h = fixture(patch)
     await assert.rejects(() => h.svc.putaway(h.pool, 31, { containerId: 917, locationId: 804, ...access }), /库存条码不存在/)

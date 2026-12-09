@@ -15,9 +15,9 @@ function load(relative, replacements = {}) {
 }
 const clean = value => JSON.parse(JSON.stringify(value))
 const warehouseScope = load('utils/warehouseScope.js', { '../config/db': {} })
-const result = { sourceContainerId: 11, sourceBarcode: 'I11', sourceRemainingAfter: 7, newContainerId: 12, newBarcode: 'B12', newContainerKind: 'plastic_box', productId: 3, warehouseId: 8, printJobId: null, printJobIds: [], noPrinterCount: 0, renderFailedCount: 0 }
-function fixture({ replay = false, warehouse = 8, print = 'ok', sourceStatus = 1, remaining = 10, sourceBarcode = result.sourceBarcode, engineError = null, receiptError = null } = {}) {
-  const events = [], calls = []
+const result = { sourceContainerId: 11, sourceBarcode: 'I11', sourceRemainingAfter: 7, newContainerId: 12, newBarcode: 'B12', newContainerKind: 'plastic_box', productId: 3, warehouseId: 8, printJobId: null, sourcePrintJobId: null, printJobIds: [], noPrinterCount: 0, renderFailedCount: 0 }
+function fixture({ replay = false, warehouse = 8, print = 'ok', sourceStatus = 1, remaining = 10, sourceBarcode = result.sourceBarcode, engineError = null, receiptError = null, replayData = null } = {}) {
+  const events = [], calls = [], printCalls = []
   const response = { ...result, sourceBarcode }
   const conn = {
     async beginTransaction() { events.push('begin') }, async commit() { events.push('commit') }, async rollback() { events.push('rollback') }, release() { events.push('release') },
@@ -29,35 +29,110 @@ function fixture({ replay = false, warehouse = 8, print = 'ok', sourceStatus = 1
       throw new Error(`未 stub SQL ${sql}`)
     },
   }
+  let nextPrintId = 21
   const engine = {
     async lockStockDimension(actual) { assert.equal(actual, conn); events.push('dimension') },
     async splitContainer(actual, body) { assert.equal(actual, conn); events.push('engine'); if (engineError) throw engineError; return { ...response, sourceRemainingAfter: remaining - body.qty, printJobIds: [] } },
+    async splitContainerToCases(actual, body) {
+      assert.equal(actual, conn); events.push('engine-cases')
+      const sum = body.qtys.reduce((s, q) => s + q, 0)
+      return {
+        sourceContainerId: 11,
+        sourceBarcode,
+        sourceRemainingAfter: remaining - sum,
+        created: body.qtys.map((q, i) => ({ containerId: 30 + i, barcode: `I${30 + i}`, qty: q })),
+        productId: 3,
+        warehouseId: warehouse,
+      }
+    },
+    async mergeContainersToCase(actual) {
+      assert.equal(actual, conn); events.push('engine-merge')
+      return {
+        newContainerId: 40,
+        newBarcode: 'I40',
+        totalQty: 25,
+        productId: 3,
+        warehouseId: warehouse,
+        locationId: 5,
+        sources: [{ containerId: 11, barcode: 'I11', qty: 10 }, { containerId: 12, barcode: 'I12', qty: 15 }],
+      }
+    },
   }
   const operations = {
-    async beginResourceOperationRequest(actual, body) { assert.equal(actual, conn); assert.equal(body.resourceId, 11); assert.equal(body.resourceType, 'inventory_container'); assert.equal(body.action, 'inventory.container.split'); events.push('receipt'); if (receiptError) throw receiptError; return { enabled: !!body.requestKey, id: 31, replay, responseData: { ...response, printJobIds: [] } } },
-    async completeOperationRequest(actual, state, data) { assert.equal(actual, conn); events.push('complete'); assert.equal(data.resourceId, 11); assert.equal(data.data.newBarcode, 'B12') },
+    async beginResourceOperationRequest(actual, body) {
+      assert.equal(actual, conn)
+      assert.equal(body.resourceId, 11)
+      assert.equal(body.resourceType, 'inventory_container')
+      events.push('receipt')
+      if (receiptError) throw receiptError
+      return { enabled: !!body.requestKey, id: 31, replay, responseData: replayData || { ...response, printJobIds: [] } }
+    },
+    async completeOperationRequest(actual, state, data) { assert.equal(actual, conn); events.push('complete'); assert.equal(data.resourceId, 11) },
   }
   const deps = {
     '../../config/db': { pool: { getConnection: async () => conn } }, '../../engine/containerEngine': engine,
     '../../utils/operationRequest': operations,
     '../../utils/warehouseScope': warehouseScope,
     './inventory.split-receipt': load('modules/inventory/inventory.split-receipt.js', { '../../utils/warehouseScope': warehouseScope }),
-    '../print-jobs/print-jobs.service': { enqueueContainerLabelJob: async args => { assert.equal(args.conn, conn); events.push('print'); return { id: 21, unprintable: print !== 'ok', errorMessage: print === 'render' ? 'label render failed: OFFLINE' : 'no printer' } } },
+    '../print-jobs/print-jobs.service': {
+      enqueueContainerLabelJob: async args => {
+        assert.equal(args.conn, conn)
+        events.push('print')
+        printCalls.push(args)
+        const id = nextPrintId++
+        return { id, unprintable: print !== 'ok', errorMessage: print === 'render' ? 'label render failed: OFFLINE' : 'no printer' }
+      },
+    },
   }
   const serviceDeps = { ...deps, './manual-stock-request': {}, '../../engine/inventoryEngine': {}, './inventoryProjection': {}, '../../utils/expectedStock': {}, '../../utils/qtyPrecision': {} }
   Object.defineProperty(serviceDeps, './inventory.split', { get: () => load('modules/inventory/inventory.split.js', deps) })
   const service = load('modules/inventory/inventory.service.js', serviceDeps)
-  return { service, calls, events, conn }
+  return { service, calls, events, conn, printCalls }
 }
-test('普通拆分库存、原打印结果、完整回执同conn一次提交；渲染失败不回滚', async () => {
+test('普通拆分库存、原打印结果、完整回执同conn一次提交；渲染失败不回滚且非散件盒余量必重打', async () => {
   for (const print of ['ok', 'none', 'render']) {
     const f = fixture({ print })
     const data = await f.service.splitContainerOp(11, { qty: 3, printLabel: true, requestKey: 'original', userId: 9, isPda: true, pdaWarehouseId: 8 }, [8])
     assert.equal(data.sourceBarcode, 'I11'); assert.equal(data.newBarcode, 'B12')
-    assert.equal(data.noPrinterCount, print === 'none' ? 1 : 0); assert.equal(data.renderFailedCount, print === 'render' ? 1 : 0)
-    assert.deepEqual(clean(data.printJobIds), print === 'ok' ? [21] : [])
-    assert.deepEqual(f.events, ['begin', 'dimension', 'receipt', 'engine', 'print', 'complete', 'commit', 'release'])
+    // 1 张新散件盒标 + 1 张原整件 I11 余量重打标 = 2 张
+    assert.equal(data.noPrinterCount, print === 'none' ? 2 : 0); assert.equal(data.renderFailedCount, print === 'render' ? 2 : 0)
+    assert.deepEqual(clean(data.printJobIds), print === 'ok' ? [21, 22] : [])
+    assert.equal(data.printJobId, print === 'ok' ? 21 : null)
+    assert.equal(data.sourcePrintJobId, print === 'ok' ? 22 : null)
+    assert.deepEqual(f.events, ['begin', 'dimension', 'receipt', 'engine', 'print', 'print', 'complete', 'commit', 'release'])
+    assert.equal(f.printCalls[1].containerId, 11)
+    assert.equal(f.printCalls[1].requestPurpose, 'reprint')
+    assert.equal(f.printCalls[1].data.qty, 7)
   }
+  // printLabel=false（不打新散件盒）时，原非散件盒 I11 留有余量仍必须自动重打
+  const noNewBoxPrint = fixture()
+  const partialData = await noNewBoxPrint.service.splitContainerOp(11, { qty: 3, printLabel: false, requestKey: 'no-b-print', userId: 9, isPda: true, pdaWarehouseId: 8 }, [8])
+  assert.equal(partialData.printJobId, null)
+  assert.equal(partialData.sourcePrintJobId, 21)
+  assert.deepEqual(clean(partialData.printJobIds), [21])
+  assert.equal(noNewBoxPrint.printCalls.length, 1)
+  assert.equal(noNewBoxPrint.printCalls[0].containerId, 11)
+  // 散件盒来源（B11）不重打
+  const fromLooseBox = fixture({ sourceBarcode: 'B11' })
+  const looseData = await fromLooseBox.service.splitContainerOp(11, { qty: 3, printLabel: false, requestKey: 'from-b', userId: 9, isPda: true, pdaWarehouseId: 8 }, [8])
+  assert.deepEqual(clean(looseData.printJobIds), [])
+  assert.equal(fromLooseBox.printCalls.length, 0)
+  // 整件拆成多小箱：即使未传 printLabel，所有新小箱 + 留有余量的原箱均强制打印
+  const casesPartial = fixture({ remaining: 100 })
+  const casesPartialRes = await casesPartial.service.splitContainerToCasesOp(11, { perBoxQty: 30, boxCount: 2, printLabel: false, requestKey: 'cases-partial', userId: 9, isPda: true, pdaWarehouseId: 8 }, [8])
+  assert.equal(casesPartialRes.sourceRemainingAfter, 40)
+  assert.equal(casesPartial.printCalls.length, 3)
+  assert.deepEqual(casesPartial.printCalls.map(c => [c.containerId, c.data.qty, c.requestPurpose]), [
+    [30, 30, 'initial'],
+    [31, 30, 'initial'],
+    [11, 40, 'reprint'],
+  ])
+  // 整件全部拆空（余量 0）：只打新小箱，原箱清空不重打
+  const casesFull = fixture({ remaining: 60 })
+  const casesFullRes = await casesFull.service.splitContainerToCasesOp(11, { perBoxQty: 30, boxCount: 2, printLabel: false, requestKey: 'cases-full', userId: 9, isPda: true, pdaWarehouseId: 8 }, [8])
+  assert.equal(casesFullRes.sourceRemainingAfter, 0)
+  assert.equal(casesFullRes.sourcePrintJobId, null)
+  assert.equal(casesFull.printCalls.length, 2)
 })
 test('重放先于ACTIVE/余量/锁状态闸，当前范围与设备仓仍先于重放', async () => {
   const f = fixture({ replay: true, sourceStatus: 2, remaining: 0 })
@@ -73,7 +148,7 @@ test('普通PC既有非数字库存条码与任意稳定键，首次成功后回
   const sourceBarcode = 'F6SRC-6b6e51ec-114cba62', requestKey = '6b6e51ec-split-A'
   const fresh = fixture({ sourceBarcode })
   const first = await fresh.service.splitContainerOp(11, { qty: 3, requestKey, userId: 9 }, [8])
-  const replay = fixture({ sourceBarcode, replay: true, remaining: 7 })
+  const replay = fixture({ sourceBarcode, replay: true, remaining: 7, replayData: clean(first) })
   assert.deepEqual(clean(await replay.service.splitContainerOp(11, { qty: 3, requestKey, userId: 9 }, [8])), clean(first))
   assert.ok(!replay.events.includes('engine')); assert.ok(!replay.events.includes('print'))
   const log = replay.calls.find(call => call.sql.includes('inventory_logs'))
@@ -158,7 +233,9 @@ test('PDA缺请求键和全量均拒绝；旧PC无键合法全量保留', async 
   const full = fixture()
   await assert.rejects(full.service.splitContainerOp(11, { qty: 10, requestKey: 'original', isPda: true, pdaWarehouseId: 8 }, [8]), /小于/)
   const pc = fixture()
-  assert.equal((await pc.service.splitContainerOp(11, { qty: 10, userId: 9 }, [8])).sourceRemainingAfter, 0)
+  const pcFull = await pc.service.splitContainerOp(11, { qty: 10, userId: 9 }, [8])
+  assert.equal(pcFull.sourceRemainingAfter, 0)
+  assert.equal(pc.printCalls.length, 0)
 })
 test('只为新请求业务拒绝且成功rollback提供未执行证据；幂等待确认冲突不伪造失败', async () => {
   const AppError = require('../backend/src/utils/AppError')
@@ -267,7 +344,11 @@ test('真实split路由保留写权限并委派原键、完整body、设备仓�
     './inventory.aging': {}, './inventory.procurement': {}, './inventory.reservations': {}, '../../utils/operator': {},
   })
   const permissions = require('../backend/src/constants/permissions').PERMISSIONS
-  const auth = { authMiddleware: () => {}, requirePermission: code => (req, res, next) => req.permissions.includes(code) ? next() : next(new Error('写权限已撤回')) }
+  const auth = {
+    authMiddleware: () => {},
+    requirePermission: code => (req, res, next) => req.permissions.includes(code) ? next() : next(new Error('写权限已撤回')),
+    requireAnyPermission: codes => (req, res, next) => codes.some(code => req.permissions.includes(code)) ? next() : next(new Error('权限不足')),
+  }
   const router = load('modules/inventory/inventory.routes.js', {
     express: require('../backend/node_modules/express'), zod: require('../backend/node_modules/zod'),
     './inventory.controller': controller, '../../middleware/auth': auth, '../../middleware/pdaSession': f.middleware,

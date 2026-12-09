@@ -22,6 +22,7 @@ function service(relative, { allowDecimal = 1, status = 2, allowWrites = false, 
       if (sql.includes('product_items')) return [[{ id: 1, name: '测试商品', allow_decimal_qty: allowDecimal }]]
       if (sql.includes('return_task_items')) return [[{...returnItem}]]
       if (sql.includes('inventory_check_items')) return [[{ id: 1, product_id: 1, book_qty: 2 }]]
+      if (sql.includes('inventory_containers') && sql.includes('DATE_SUB')) return [[]]
       if (sql.includes('inventory_containers')) return [[1, 2].map(id => ({ id, barcode: `I${id}`, product_id: 1, warehouse_id: 1, status: 1, remaining_qty: 1, initial_qty: 2, container_type: 2 }))]
       if (sql.includes('sale_order_items')) return [[{ id: 1, product_id: 1, warehouse_id: 1, reserved_qty: 2 }]]
       throw new Error(`unexpected read: ${sql}`)

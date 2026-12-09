@@ -21,6 +21,7 @@ assert.equal(Number(process.env.DB_PORT), 3307, '必须走本机 3307')
 const {
   prepareSmokeContext, login, dbQuery, randomRef,
   createPurchaseOrder, confirmPurchaseOrder, createInboundTaskFromPurchase,
+  confirmSmokeSplitBarcodes,
 } = require('./helpers/smokeTestKit')
 
 // ── 渲染失败注入（**默认透传真实实现**，仅 §7d 用例临时打开开关）──────────────
@@ -91,8 +92,6 @@ async function main() {
     const taskId = it.data.data.taskId ?? it.data.data.id
     assert.equal((await http.post(`/api/inbound-tasks/${taskId}/submit`, { token })).status, 200, '入库提交失败')
     const body = { productId: product.id, qty }
-    if (opts.batchNo) body.batchNo = opts.batchNo
-    if (opts.expDate) body.expDate = opts.expDate
     const recv = await http.post(`/api/inbound-tasks/${taskId}/receive`, { token, headers: pdaHeaders(), json: body })
     assert.equal(recv.status, 200, `收货失败：${JSON.stringify(recv.data).slice(0, 200)}`)
     const containerId = recv.data.data.containerId
@@ -111,7 +110,7 @@ async function main() {
     return r.data.data.id
   }
 
-  const containerOf = async (id) => (await dbQuery(pool, 'SELECT remaining_qty, status, is_mixed_batch, batch_no, exp_date FROM inventory_containers WHERE id=?', [id]))[0]
+  const containerOf = async (id) => (await dbQuery(pool, 'SELECT remaining_qty, status FROM inventory_containers WHERE id=?', [id]))[0]
   const stockQty = async () => {
     const rows = await dbQuery(pool, 'SELECT quantity FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [product.id, warehouse.id])
     return rows.length ? Number(rows[0].quantity) : 0
@@ -177,57 +176,27 @@ async function main() {
       )
     })
 
-    // ── 3. 混批：不同批次（都无有效期）允许混，混合标识两跳继承 ───────────────
-    await check('同商品不同批次（均无有效期）可混，盒置混合标识且不挂单一批次', async () => {
-      const src1 = await makeWholeContainer(100, { batchNo: 'A1' })
-      const src2 = await makeWholeContainer(50, { batchNo: 'A2' })
-      const box = await createEmptyBox()
-      assert.equal((await fillReq(box, src1, key('mix1'))).status, 200)
-      const r2 = await fillReq(box, src2, key('mix2'))
-      assert.equal(r2.status, 200, `不同批次应允许混放：${JSON.stringify(r2.data).slice(0, 200)}`)
-      const row = await containerOf(box)
-      assert.equal(Number(row.remaining_qty), 150)
-      assert.equal(Number(row.is_mixed_batch), 1, '混批后应置混合标识')
-      assert.equal(row.batch_no, null, '混批后不得再挂单一批次')
-    })
-
-    await check('混合标识两跳继承：混合盒还原出的整件码再倒入别盒仍为混合', async () => {
-      const src1 = await makeWholeContainer(80, { batchNo: 'B1' })
-      const src2 = await makeWholeContainer(80, { batchNo: 'B2' })
+    // ── 3. 同商品多箱并盒与两跳还原（已退役批次/效期管理，无混批拦截） ──────────
+    await check('同商品多个整件来源可直接并入同一塑料盒并还原再转入别盒', async () => {
+      const src1 = await makeWholeContainer(100)
+      const src2 = await makeWholeContainer(50)
       const box1 = await createEmptyBox()
-      await fillReq(box1, src1, key('hop1'))
-      await fillReq(box1, src2, key('hop2'))          // box1 混合
-      const rp = await repackReq(box1, { perBoxQty: 80, boxCount: 2 }, key('hop-repack'))
+      assert.equal((await fillReq(box1, src1, key('mix1'))).status, 200)
+      const r2 = await fillReq(box1, src2, key('mix2'))
+      assert.equal(r2.status, 200, `同商品多次放货应成功：${JSON.stringify(r2.data).slice(0, 200)}`)
+      const row = await containerOf(box1)
+      assert.equal(Number(row.remaining_qty), 150)
+
+      const rp = await repackReq(box1, { perBoxQty: 75, boxCount: 2 }, key('hop-repack'))
       assert.equal(rp.status, 200, `还原失败：${JSON.stringify(rp.data).slice(0, 200)}`)
       assert.equal(rp.data.data.created.length, 2)
-      for (const c of rp.data.data.created) {
-        const row = await containerOf(c.containerId)
-        assert.equal(Number(row.is_mixed_batch), 1, '混合盒还原出的整件码应是混合来源')
-      }
-      // 第二跳：混合来源码倒入另一个盒，该盒也应变混合
-      const box2 = await createEmptyBox()
-      const r2 = await fillReq(box2, rp.data.data.created[0].containerId, key('hop3'))
-      assert.equal(r2.status, 200, `第二跳放货失败：${JSON.stringify(r2.data).slice(0, 200)}`)
-      const row2 = await containerOf(box2)
-      assert.equal(Number(row2.is_mixed_batch), 1, '混合来源倒入的盒也应为混合')
-    })
+      const confirmed = await confirmSmokeSplitBarcodes(http, rp.data.data.created.map(c => c.barcode), { token, headers: pdaHeaders() })
+      assert.ok(confirmed.every(r => r.ok), `还原新条码确认失败：${JSON.stringify(confirmed.map(r => r.data))}`)
 
-    await check('效期保护不可绕：目标有到期日时，混合来源（无批次）也不得并入', async () => {
-      // 目标：无批次但有到期日
-      const expSrc = await makeWholeContainer(70, { expDate: '2026-12-31' })
-      const box = await createEmptyBox()
-      assert.equal((await fillReq(box, expSrc, key('exp1'))).status, 200)
-      // 来源：无批次、无日期、混合来源
-      const m1 = await makeWholeContainer(30, { batchNo: 'M1' })
-      const m2 = await makeWholeContainer(30, { batchNo: 'M2' })
-      const mixBox = await createEmptyBox()
-      await fillReq(mixBox, m1, key('exp-m1'))
-      await fillReq(mixBox, m2, key('exp-m2'))
-      const rp = await repackReq(mixBox, { items: [30] }, key('exp-repack'))
-      assert.equal(rp.status, 200)
-      const mixedSrc = rp.data.data.created[0].containerId
-      const r = await fillReq(box, mixedSrc, key('exp-merge'))
-      assert.equal(r.status, 409, `有到期日时不得并入：${JSON.stringify(r.data).slice(0, 200)}`)
+      const box2 = await createEmptyBox()
+      const r3 = await fillReq(box2, rp.data.data.created[0].containerId, key('hop3'))
+      assert.equal(r3.status, 200, `第二跳放货失败：${JSON.stringify(r3.data).slice(0, 200)}`)
+      assert.equal(Number((await containerOf(box2)).remaining_qty), 75)
     })
 
     // ── 4. 还原整件：精度、上限、互斥、库存日志快照、打印条数 ────────────────
@@ -275,10 +244,12 @@ async function main() {
       )
       assert.ok(logs.length > 0, '应有容器转移流水')
       for (const l of logs) {
-        assert.equal(Number(l.before_qty), before, `库存日志快照应等于真实库存 ${before}，实际 ${l.before_qty}`)
-        assert.equal(Number(l.after_qty), before)
+        assert.equal(Number(l.before_qty), before - 100, `库存日志快照应等于未确认新码前的真实在库库存 ${before - 100}，实际 ${l.before_qty}`)
+        assert.equal(Number(l.after_qty), before - 100)
       }
-      assert.equal(await stockQty(), before, '还原整件不改变库存总量')
+      const confirmed = await confirmSmokeSplitBarcodes(http, (r.data?.data?.created || []).map(c => c.barcode), { token, headers: pdaHeaders() })
+      assert.ok(confirmed.every(x => x.ok), `还原新条码确认失败：${JSON.stringify(confirmed.map(x => x.data))}`)
+      assert.equal(await stockQty(), before, '还原整件确认新条码后不改变库存总量')
     })
 
     await check('还原整件每箱各产生一条打印任务；同键重放不重复建任务', async () => {
@@ -405,7 +376,7 @@ async function main() {
       assert.equal(jobs.length, 1, '应有一条容器标签打印任务')
       const actual = String(jobs[0].content || '')
       assert.ok(actual.startsWith('^XA'), '应已渲染出 ZPL 内容')
-      assert.ok(jobs[0].printer_id != null && Number(jobs[0].status) === 0, '应为待打印，而不是降级失败记录')
+      assert.ok(jobs[0].printer_id != null && [0, 4].includes(Number(jobs[0].status)), '应为待打印或待手动打印，而不是降级失败记录')
 
       // 期望值：用容器真实模板变量 + 真实商品名，**直接走模板编译器**（不经 enqueue 的 guard）
       const varsRes = await readLabelVariables(6, { id: newId })
@@ -516,35 +487,6 @@ async function main() {
       assert.ok(r.status >= 400, `超量应被拒，实际 status=${r.status}`)
       assert.equal(Number((await containerOf(box)).remaining_qty), beforeQty, '超量被拒后盒内余量不得变化')
       assert.equal(await countOf(), beforeCount, '超量被拒后不得新建容器')
-    })
-
-    // ── 7c. 混合来源倒入「曾装效期、已被清空」的空盒 ─────────────────────────
-    await check('混合来源倒入清空后的空盒：清掉残留旧效期并置混合标识', async () => {
-      // 造混合来源：同一盒倒入两个不同批次（均无有效期）后再还原成整件码
-      const b1 = await makeWholeContainer(10, { batchNo: 'MIXA' })
-      const b2 = await makeWholeContainer(10, { batchNo: 'MIXB' })
-      const mixBox = await createEmptyBox()
-      assert.equal((await fillReq(mixBox, b1, key('fill'))).status, 200, '放货 1 失败')
-      assert.equal((await fillReq(mixBox, b2, key('fill'))).status, 200, '混合放货失败')
-      assert.equal(Number((await containerOf(mixBox)).is_mixed_batch), 1, '前置：混盒应置混合标识')
-      const mixRepack = await repackReq(mixBox, { items: [20] }, key('repack-mix'))
-      assert.equal(mixRepack.status, 200, '混合盒还原失败')
-      const mixedCode = mixRepack.data.data.created[0].containerId
-
-      // 目标盒：曾装带效期货 → 全部还原。清空路径只改数量/状态，旧 exp_date 会残留在空盒上
-      const dated = await makeWholeContainer(10, { expDate: '2027-01-01' })
-      const box = await createEmptyBox()
-      assert.equal((await fillReq(box, dated, key('fill'))).status, 200, '放货失败')
-      assert.equal((await repackReq(box, { items: [10] }, key('repack-drain'))).status, 200, '清空失败')
-      const before = await containerOf(box)
-      assert.equal(Number(before.remaining_qty), 0, '盒应已清空')
-      assert.ok(before.exp_date != null, '前置：清空后旧效期仍残留（本用例以此为前提）')
-
-      // 倒入混合来源：旧效期必须被清、并置混合标识
-      assert.equal((await fillReq(box, mixedCode, key('fill-mixed'))).status, 200, '混合来源倒入失败')
-      const after = await containerOf(box)
-      assert.equal(after.exp_date, null, '倒入混合来源后不得残留旧效期')
-      assert.equal(Number(after.is_mixed_batch), 1, '应置混合标识')
     })
 
     // ── 7d. 标签渲染失败降级：业务已提交，只有标签降级 ───────────────────────
@@ -699,9 +641,13 @@ async function main() {
         token, json: { qty: 50, targetContainerId: box },
       })
       assert.equal(r.status, 200, `旧 split 应成功：${JSON.stringify(r.data).slice(0, 200)}`)
-      assert.equal(Number((await containerOf(src)).remaining_qty), 150, '来源应剩 150')
+      assert.equal(Number((await containerOf(src)).remaining_qty), 0, '整件部分拆入后原旧条码立即作废归零')
+      assert.ok(r.data?.data?.remainderContainerId && r.data?.data?.remainderBarcode, '应生成余量新条码')
+      assert.equal(Number((await containerOf(r.data.data.remainderContainerId)).remaining_qty), 150, '余量新条码应为 150')
       assert.equal(Number((await containerOf(box)).remaining_qty), 50, '目标盒应为 50')
-      assert.equal(await stockQty(), before, 'partial 拆分不改变库存总量')
+      const confirmed = await confirmSmokeSplitBarcodes(http, [r.data.data.remainderBarcode], { token, headers: pdaHeaders() })
+      assert.ok(confirmed.every(x => x.ok), `余量条码确认失败：${JSON.stringify(confirmed.map(x => x.data))}`)
+      assert.equal(await stockQty(), before, 'partial 拆分确认余量条码后不改变库存总量')
     })
 
     // ── 10. 来源被真实拣货锁定（合法链：sale → reserve → ship → scan-logs）──────
@@ -815,63 +761,6 @@ async function main() {
       assert.equal(Number((await containerOf(src)).remaining_qty), before.src, '快照不符不得改动来源')
       assert.equal(Number((await dbQuery(pool, 'SELECT COUNT(*) c FROM inventory_logs'))[0].c), before.logs,
         '快照不符不得写库存流水')
-    })
-
-    // ── 12. 混合标识传递补齐（A2）：非空混合盒 + 单批来源；曾混合的空盒 + 单批来源 ──
-    await check('混合标识传递：非空混合盒并入单批仍为混合；曾混合的空盒倒入单批来源重置为单批', async () => {
-      // 造混合盒：两个不同批次（均无有效期）倒入同一盒
-      const b1 = await makeWholeContainer(10, { batchNo: 'MIXP' })
-      const b2 = await makeWholeContainer(10, { batchNo: 'MIXQ' })
-      const mixBox = await createEmptyBox()
-      assert.equal((await fillReq(mixBox, b1, key('fill'))).status, 200, '放货 1 失败')
-      assert.equal((await fillReq(mixBox, b2, key('fill'))).status, 200, '混合放货失败')
-      assert.equal(Number((await containerOf(mixBox)).is_mixed_batch), 1, '前置：盒应已为混合')
-
-      // ① 非空 mixed + 单批来源 ⇒ 仍为 1，**不得被清回 0**
-      const single = await makeWholeContainer(10, { batchNo: 'SOLO' })
-      assert.equal((await fillReq(mixBox, single, key('fill'))).status, 200, '混合盒并入单批来源应成功')
-      assert.equal(Number((await containerOf(mixBox)).is_mixed_batch), 1, '非空混合盒并入单批后仍应为混合')
-
-      // ② 曾混合的空盒 + 单批来源 ⇒ 重置为 0（单批）
-      const mixQty = Number((await containerOf(mixBox)).remaining_qty)
-      assert.equal((await repackReq(mixBox, { items: [mixQty] }, key('repack-drain'))).status, 200, '清空混合盒失败')
-      const emptyRow = await containerOf(mixBox)
-      assert.equal(Number(emptyRow.remaining_qty), 0, '前置：盒应已清空')
-      assert.equal(Number(emptyRow.is_mixed_batch), 1, '前置：清空路径不重写标识，混合标识仍在')
-      const fresh = await makeWholeContainer(10, { batchNo: 'SOLO2' })
-      assert.equal((await fillReq(mixBox, fresh, key('fill'))).status, 200, '空混合盒倒入单批来源应成功')
-      assert.equal(Number((await containerOf(mixBox)).is_mixed_batch), 0, '曾混合的空盒倒入单批来源应重置为单批')
-
-      // ③ 非空 + **同批次** ⇒ 仍为单批(0)（不因"再倒入一次"被误置混合）
-      {
-        const g1 = await makeWholeContainer(10, { batchNo: 'SAME1' })
-        const g2 = await makeWholeContainer(10, { batchNo: 'SAME1' })
-        const box = await createEmptyBox()
-        assert.equal((await fillReq(box, g1, key('fill'))).status, 200, '放货 1 失败')
-        assert.equal(Number((await containerOf(box)).is_mixed_batch), 0, '前置：单批盒标识应为 0')
-        assert.equal((await fillReq(box, g2, key('fill'))).status, 200, '同批次再倒入应成功')
-        assert.equal(Number((await containerOf(box)).is_mixed_batch), 0, '同批次非空盒仍应为单批(0)')
-      }
-
-      // ④ **非空单批盒** + 混合来源 ⇒ 置 1（此前只验过"空盒 ← 混合来源"）
-      {
-        const s1 = await makeWholeContainer(10, { batchNo: 'MSRC1' })
-        const s2 = await makeWholeContainer(10, { batchNo: 'MSRC2' })
-        const mixSrcBox = await createEmptyBox()
-        assert.equal((await fillReq(mixSrcBox, s1, key('fill'))).status, 200, '放货 1 失败')
-        assert.equal((await fillReq(mixSrcBox, s2, key('fill'))).status, 200, '混合放货失败')
-        const mixSrcQty = Number((await containerOf(mixSrcBox)).remaining_qty)
-        const mixSrcRepack = await repackReq(mixSrcBox, { items: [mixSrcQty] }, key('repack-mixsrc'))
-        assert.equal(mixSrcRepack.status, 200, '混合盒还原失败')
-        const mixedSourceId = mixSrcRepack.data.data.created[0].containerId
-
-        const solo = await makeWholeContainer(10, { batchNo: 'SOLOX' })
-        const box = await createEmptyBox()
-        assert.equal((await fillReq(box, solo, key('fill'))).status, 200, '放货失败')
-        assert.equal(Number((await containerOf(box)).is_mixed_batch), 0, '前置：应为非空单批盒')
-        assert.equal((await fillReq(box, mixedSourceId, key('fill'))).status, 200, '混合来源倒入非空单批盒应成功')
-        assert.equal(Number((await containerOf(box)).is_mixed_batch), 1, '非空单批盒并入混合来源应置为混合(1)')
-      }
     })
   } finally {
     // 收尾不吞错：close 或全局 pool 关闭失败要显式记录，不能静默掩盖为「通过」

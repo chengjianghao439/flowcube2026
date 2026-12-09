@@ -101,7 +101,7 @@ async function main() {
       const rack = await insert('warehouse_racks', { warehouse_id: warehouse, code: suffix, barcode: `RCK${suffix}`, name: '真实货架', zone: 'A', max_levels: 7, max_positions: 12, remark: '货架备注', ...(deleted ? { deleted_at: new Date() } : {}) })
       const location = await insert('warehouse_locations', { warehouse_id: warehouse, code: suffix, barcode: `R${suffix}`, zone: 'A', name: '真实库位', aisle: '01', rack: '02', level: '03', position: '04', remark: '库位备注', ...(deleted ? { deleted_at: new Date() } : {}) })
       const containers = []
-      for (const prefix of ['I', 'B']) containers.push(await insert('inventory_containers', { warehouse_id: warehouse, product_id: product, location_id: location, barcode: `${prefix}${code}${suffix}`, initial_qty: 8, remaining_qty: 2.5, batch_no: 'BATCH-123', mfg_date: '2026-01-02', exp_date: '2027-01-02', ...(deleted ? { deleted_at: new Date() } : {}) }))
+      for (const prefix of ['I', 'B']) containers.push(await insert('inventory_containers', { warehouse_id: warehouse, product_id: product, location_id: location, barcode: `${prefix}${code}${suffix}`, initial_qty: 8, remaining_qty: 2.5, ...(deleted ? { deleted_at: new Date() } : {}) }))
       const box = await insert('packages', { barcode: `BOX${suffix}${product}`, warehouse_task_id: task, remark: '箱子备注' })
       await insert('package_items', { package_id: box, product_id: product, product_code: code, product_name: '历史名称', unit: '件', qty: 2.5 })
       return { sale, purchase, ret, task, rack, box, location, containers }
@@ -143,7 +143,7 @@ async function main() {
         const whVars = { warehouse_name: '预览可访问仓', warehouse_code: code }
         const extras = {
           5: { ...whVars, max_levels: 7, max_positions: 12, remark: '货架备注' },
-          6: { ...whVars, product_code: code, article_number: 'SUP-123', spec: '规格A', color: '蓝色', unit: '件', location_code: 'NEW', batch_no: 'BATCH-123', mfg_date: '2026-01-02', exp_date: '2027-01-02' },
+          6: { ...whVars, product_code: code, article_number: 'SUP-123', spec: '规格A', color: '蓝色', unit: '件', location_code: 'NEW' },
           7: { ...whVars, sale_order_no: `${code}-SNEW`, remark: '箱子备注' },
           8: { article_number: 'SUP-123', color: '蓝色' },
           10: { ...whVars, aisle: '01', rack: '02', level: '03', position: '04', remark: '库位备注' },
@@ -221,11 +221,11 @@ async function main() {
       let uncommittedJob
       try {
         await conn.beginTransaction()
-        const [result] = await conn.query('INSERT INTO inventory_containers SET ?', [{ warehouse_id: w, product_id: product, location_id: expected.location, barcode: `I${code}TX`, initial_qty: 4, remaining_qty: 4, unit: '箱', batch_no: 'TX-BATCH', mfg_date: '2026-03-04', exp_date: '2028-03-04' }])
+        const [result] = await conn.query('INSERT INTO inventory_containers SET ?', [{ warehouse_id: w, product_id: product, location_id: expected.location, barcode: `I${code}TX`, initial_qty: 4, remaining_qty: 4, unit: '箱' }])
         const job = await labels.enqueueContainerLabelJob({ conn, warehouseId: w, containerId: result.insertId, data: { container_code: 'I-PASSED-CORE', product_name: '传入名称', qty: 1.25 } })
         uncommittedJob = job.id
         const [[saved]] = await conn.query('SELECT content FROM print_jobs WHERE id=?', [job.id])
-        for (const part of ['container_code=I-PASSED-CORE', 'product_name=传入名称', 'qty=1.25', 'product_code=' + code, 'unit=箱', 'location_code=NEW', 'batch_no=TX-BATCH', 'mfg_date=2026-03-04', 'exp_date=2028-03-04']) assert.ok(saved.content.includes(`^FD${part}^FS`), part)
+        for (const part of ['container_code=I-PASSED-CORE', 'product_name=传入名称', 'qty=1.25', 'product_code=' + code, 'unit=箱', 'location_code=NEW']) assert.ok(saved.content.includes(`^FD${part}^FS`), part)
         assert.equal((await pool.query('SELECT id FROM print_jobs WHERE id=?', [job.id]))[0].length, 0)
       } finally { await conn.rollback(); conn.release() }
       assert.equal((await pool.query('SELECT id FROM print_jobs WHERE id=?', [uncommittedJob]))[0].length, 0)
@@ -251,7 +251,7 @@ async function main() {
         assert.ok(saved.content.includes('^FDcontainer_code=I-CORE-ONLY^FS'))
         assert.ok(saved.content.includes('^FDproduct_name=核心名称^FS'))
         assert.ok(saved.content.includes('^FDqty=3^FS'))
-        assert.ok(saved.content.includes('^FDmfg_date=^FS'))
+        assert.ok(saved.content.includes('^FDlocation_code=^FS'))
         assert.ok(!/undefined|null|\{\{/.test(saved.content))
       }
       console.log('[PASS] 缺ID或记录仍打印传入核心字段，新增缺失字段留空'); passed++

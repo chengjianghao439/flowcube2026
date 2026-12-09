@@ -120,7 +120,7 @@ export default function ContainerDrawer({ open, onClose, item }: ContainerDrawer
                           {expandedId === c.id ? <ChevronUp aria-hidden="true" className="h-3 w-3" /> : <ChevronDown aria-hidden="true" className="h-3 w-3" />}
                         </button>
                         {c.individual && <SoftStatusLabel label="单件" tone="info" />}
-                        {/^B/i.test(c.barcode) && <SoftStatusLabel label="塑料盒" tone="draft" />}
+                        {/^B/i.test(c.barcode) && <SoftStatusLabel label="散件盒" tone="draft" />}
                       </div>
                       {/* 剩余量 / 初始量 进度 */}
                       <div className="text-right">
@@ -147,19 +147,8 @@ export default function ContainerDrawer({ open, onClose, item }: ContainerDrawer
 
                     {/* 第二行：详情字段 */}
                     <dl className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs">
-                      {c.batchNo && (
-                        <Field label="批次号" value={c.batchNo} />
-                      )}
                       {c.sourceRefNo && (
                         <Field label="来源单号" value={c.sourceRefNo} mono />
-                      )}
-                      {c.mfgDate && (
-                        <Field label="生产日期" value={c.mfgDate} />
-                      )}
-                      {c.expDate && (
-                        <Field label="到期日期" value={c.expDate}
-                          valueClass={isExpiringSoon(c.expDate) ? 'text-warning-ink font-medium' : undefined}
-                        />
                       )}
                       <Field label="入库时间" value={formatDisplayDateTime(c.createdAt)} className="col-span-2" />
                       {c.remark && (
@@ -244,22 +233,16 @@ function StockMini({ label, value, unit, color }: { label: string; value: string
 }
 
 interface FieldProps {
-  label:       string
-  value:       string
-  mono?:       boolean
-  valueClass?: string
-  className?:  string
+  label:      string
+  value:      string
+  mono?:      boolean
+  className?: string
 }
-function Field({ label, value, mono, valueClass, className }: FieldProps) {
+function Field({ label, value, mono, className }: FieldProps) {
   return (
     <div className={className}>
       <dt className="text-muted-foreground">{label}</dt>
-      <dd className={`mt-0.5 font-medium ${mono ? 'font-mono' : ''} ${valueClass ?? ''}`}>{value}</dd>
+      <dd className={`mt-0.5 font-medium ${mono ? 'font-mono' : ''}`}>{value}</dd>
     </div>
   )
-}
-
-function isExpiringSoon(dateStr: string): boolean {
-  const diff = new Date(dateStr).getTime() - Date.now()
-  return diff > 0 && diff < 30 * 24 * 60 * 60 * 1000 // 30 天内到期
 }

@@ -116,7 +116,7 @@ async function main() {
       assert.equal(qty.get(5) || 0, Number((10 - passed - rejected).toFixed(4)))
       assert.equal(qty.get(4) || 0, passed)
       assert.equal(qty.get(6) || 0, rejected)
-      await rt.check(conn, taskId, { pdaWarehouseId: wh, productId: f.productId, passedQty: Number((10 - passed - rejected).toFixed(4)) })
+      await rt.check(conn, taskId, { pdaWarehouseId: wh, productId: f.productId, passedQty: Number((10 - passed - rejected).toFixed(4)), confirmDuplicate: true })
       const [[task]] = await conn.query('SELECT status FROM return_tasks WHERE id=?', [taskId])
       assert.equal(Number(task.status), 4)
     })
@@ -139,15 +139,24 @@ async function main() {
       await insert("INSERT INTO printer_bindings (printer_id,warehouse_id,print_type,printer_code) VALUES (?,?,'container_label','TEST')", [id, wh])
     }
   }
-  test('F01 退货收货及质检分箱在同事务入队ZPL，重放不重复标签', async f => {
+  test('F01 退货收货不提前打标，质检按合格分箱同事务入队ZPL且重放不重复标签', async f => {
     await labelPrinter()
     const taskId = await returnFixture(f)
-    const received = await rt.receive(conn, taskId, { pdaWarehouseId: wh, productId: f.productId, packages: [{ qty: 10 }], userId: 1, requestKey: unique('RECEIVE') })
-    assert.equal(received.printJobIds.length, 1)
-    const checkArgs = { pdaWarehouseId: wh, productId: f.productId, passedQty: 1, rejectedQty: 1, userId: 1, requestKey: unique('QA') }
+    const received = await rt.receive(conn, taskId, { pdaWarehouseId: wh, productId: f.productId, qty: 10, userId: 1, requestKey: unique('RECEIVE') })
+    assert.equal(received.printJobIds.length, 0)
+    assert.equal(received.noPrinterCount, 0)
+    const checkArgs = {
+      pdaWarehouseId: wh,
+      productId: f.productId,
+      passedPackages: [{ qty: 3 }, { qty: 2 }],
+      rejectedQty: 1,
+      userId: 1,
+      requestKey: unique('QA'),
+    }
     const checked = await rt.check(conn, taskId, checkArgs)
-    assert.equal(checked.printJobIds.length, 3)
-    assert.deepEqual(checked.containers.map(c => c.qty).sort((a,b) => a-b), [1,1,8])
+    assert.equal(checked.printJobIds.length, 2)
+    assert.deepEqual(checked.containers.filter(c => c.status === 4).map(c => c.qty).sort((a, b) => a - b), [2, 3])
+    assert.deepEqual(checked.containers.filter(c => c.status === 6).map(c => c.qty), [1])
     const [jobs] = await conn.query('SELECT content_type,content,ref_code FROM print_jobs WHERE id IN (?)', [checked.printJobIds])
     for (const job of jobs) {
       assert.equal(job.content_type, 'zpl')
@@ -155,28 +164,29 @@ async function main() {
     }
     assert.deepEqual(await rt.check(conn, taskId, checkArgs), checked)
     const [[count]] = await conn.query('SELECT COUNT(*) AS n FROM print_jobs WHERE warehouse_id=?', [wh])
-    assert.equal(Number(count.n), 4)
+    assert.equal(Number(count.n), 2)
   })
-  test('F01 暂无打印机仍完成质检，返回未入队数量及所有新条码', async f => {
+  test('F01 暂无打印机仍完成质检，返回未入队数量及合格分箱新条码', async f => {
     await conn.query('UPDATE printers SET status=2')
     const taskId = await returnFixture(f)
-    const received = await rt.receive(conn, taskId, { pdaWarehouseId: wh, productId: f.productId, packages: [{ qty: 10 }] })
-    assert.equal(received.noPrinterCount, 1)
-    const checked = await rt.check(conn, taskId, { pdaWarehouseId: wh, productId: f.productId, passedQty: 1, rejectedQty: 1 })
-    assert.equal(checked.noPrinterCount, 3)
+    const received = await rt.receive(conn, taskId, { pdaWarehouseId: wh, productId: f.productId, qty: 10 })
+    assert.equal(received.noPrinterCount, 0)
+    const checked = await rt.check(conn, taskId, { pdaWarehouseId: wh, productId: f.productId, passedPackages: [{ qty: 1 }, { qty: 2 }], rejectedQty: 1 })
+    assert.equal(checked.noPrinterCount, 2)
     assert.deepEqual(checked.printJobIds, [])
-    assert.equal(checked.containers.length, 3)
+    assert.equal(checked.containers.filter(c => c.status === 4).length, 2)
+    assert.equal(checked.containers.filter(c => c.status === 6).length, 1)
   })
   test('F01 标签入队异常回滚质检及分箱，同键可安全重试', async f => {
     await labelPrinter()
     const taskId = await returnFixture(f)
-    await rt.receive(conn, taskId, { pdaWarehouseId: wh, productId: f.productId, packages: [{ qty: 10 }], userId: 1 })
+    await rt.receive(conn, taskId, { pdaWarehouseId: wh, productId: f.productId, qty: 10, userId: 1 })
     await conn.query('SAVEPOINT label_failure')
     const failingConnection = { query: (sql, args) => {
       if (String(sql).includes('INSERT INTO print_jobs')) throw new Error('injected label queue failure')
       return conn.query(sql, args)
     } }
-    const args = { pdaWarehouseId: wh, productId: f.productId, passedQty: 1, rejectedQty: 1, userId: 1, requestKey: unique('RETRY') }
+    const args = { pdaWarehouseId: wh, productId: f.productId, passedPackages: [{ qty: 1 }, { qty: 2 }], rejectedQty: 1, userId: 1, requestKey: unique('RETRY') }
     await assert.rejects(rt.check(failingConnection, taskId, args), /injected label queue failure/)
     await conn.query('ROLLBACK TO SAVEPOINT label_failure')
     const [[item]] = await conn.query('SELECT checked_qty FROM return_task_items WHERE task_id=?', [taskId])
@@ -184,7 +194,7 @@ async function main() {
     const [[represented]] = await conn.query("SELECT COUNT(*) n,SUM(remaining_qty) qty FROM inventory_containers WHERE source_ref_type='sale_return' AND source_ref_id=?", [taskId])
     assert.equal(Number(represented.n), 1)
     assert.equal(Number(represented.qty), 10)
-    assert.equal((await rt.check(conn, taskId, args)).printJobIds.length, 3)
+    assert.equal((await rt.check(conn, taskId, args)).printJobIds.length, 2)
   })
   for (const action of ['lookup', 'putaway']) {
     test(`F11 软删待上架容器不能${action}且无数量副作用`, async f => {
@@ -201,7 +211,7 @@ async function main() {
       const call = action === 'lookup'
         ? () => rt.findPutawayContainer(taskId, container.barcode, access)
         : () => rt.putaway(conn, taskId, { containerId, locationId, userId: 1, ...access })
-      await assert.rejects(call(), error => error.statusCode === 404 && /库存条码/.test(error.message))
+      await assert.rejects(call(), error => error.statusCode === 404 && /条码/.test(error.message))
       const [[afterContainer]] = await conn.query('SELECT status,remaining_qty,location_id,deleted_at FROM inventory_containers WHERE id=?', [containerId])
       assert.equal(Number(afterContainer.status), ce.CONTAINER_STATUS.PENDING_PUTAWAY)
       assert.equal(Number(afterContainer.remaining_qty), 5)
@@ -285,7 +295,7 @@ async function main() {
       const target = await ce.createContainer(conn, { productId: f.productId, warehouseId: wh, initialQty: 0,
         sourceType: ce.SOURCE_TYPE.MANUAL, barcode: 'B' + unique('T'), containerType: 2, containerStatus: status })
       await assert.rejects(ce.splitContainer(conn, { containerId: source, targetContainerId: target.containerId, qty: 1 }),
-        error => error.statusCode === 400 && /目标塑料盒状态/.test(error.message))
+        error => error.statusCode === 400 && /目标散件盒状态/.test(error.message))
     })
     test(`任务归还拒绝状态 ${status} 的原容器`, async f => {
       const source = await f.container(3)
@@ -318,7 +328,10 @@ async function main() {
     await conn.query('UPDATE inventory_containers SET remaining_qty=0,status=2 WHERE id=?', [box.containerId])
     const moved = await ce.splitContainer(conn, { containerId: source, targetContainerId: box.containerId, qty: 1 })
     assert.equal(moved.targetQtyAfter, 1)
-    assert.equal(moved.sourceRemainingAfter, 2)
+    assert.equal(moved.sourceRemainingAfter, 0)
+    assert.equal(moved.remainderQty, 2)
+    assert.ok(moved.remainderBarcode)
+    await ce.confirmSplitContainer(conn, { barcode: moved.remainderBarcode, warehouseId: wh })
     assert.equal((await f.stock()).quantity, 3)
   })
   for (const action of ['withdrawConfirm', 'reject']) {

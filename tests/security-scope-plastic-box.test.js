@@ -15,13 +15,12 @@ const clean = value => JSON.parse(JSON.stringify(value))
 function fixture({ replay = false, drift = false } = {}) {
   const events = [], calls = []
   let currentWarehouse = 8
-  const row = warehouse => ({ id: 11, barcode: 'B11', product_id: 3, warehouse_id: warehouse, remaining_qty: 10, status: 1, locked_by_task_id: null, container_type: 2, initial_qty: 10, is_mixed_batch: 0, unit: '件' })
+  const row = warehouse => ({ id: 11, barcode: 'B11', product_id: 3, warehouse_id: warehouse, remaining_qty: 10, status: 1, locked_by_task_id: null, container_type: 2, initial_qty: 10, unit: '件' })
   const conn = {
     async beginTransaction() { events.push('begin') }, async rollback() { events.push('rollback') }, async commit() { events.push('commit') }, release() { events.push('release') },
     async query(sql, params = []) {
       calls.push({ sql, params: clean(params) })
       if (/^UPDATE/.test(sql.trim())) { events.push('write'); return [{ affectedRows: 1 }] }
-      if (sql.includes('SELECT is_mixed_batch')) return [[{ is_mixed_batch: 0 }]]
       if (sql.includes('inventory_containers')) {
         const warehouse = /FOR SHARE|FOR UPDATE/.test(sql) ? currentWarehouse : 8
         if (params[0] === 12) return [[{ ...row(8), id: 12, barcode: 'I12', container_type: 1 }]]

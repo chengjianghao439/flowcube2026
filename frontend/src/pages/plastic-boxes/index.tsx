@@ -28,6 +28,7 @@ import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { downloadExport } from '@/lib/exportDownload'
 import {
   getPlasticBoxesApi,
+  getLooseBoxReplenishAlertsApi,
   getPlasticBoxApi,
   createPlasticBoxApi,
   deletePlasticBoxApi,
@@ -39,7 +40,21 @@ import {
 export default function PlasticBoxesPage() {
   const [keyword, setKeyword] = useState('')
   const [queryOpen, setQueryOpen] = useState(false)
+  const [replenishOpen, setReplenishOpen] = useState(false)
+  const [lowThreshold, setLowThreshold] = useState(5)
   const page = 1
+  const replenishQuery = useQuery({
+    queryKey: ['plastic-boxes-replenish-alerts', lowThreshold],
+    queryFn: async () => {
+      if (typeof getLooseBoxReplenishAlertsApi !== 'function') {
+        return { lowThreshold, total: 0, emptyCount: 0, lowCount: 0, items: [] }
+      }
+      const res = await getLooseBoxReplenishAlertsApi({ lowThreshold })
+      return res ?? { lowThreshold, total: 0, emptyCount: 0, lowCount: 0, items: [] }
+    },
+    staleTime: 30_000,
+  })
+  const replenishTotal = replenishQuery.data?.total ?? 0
   const [detailTarget, setDetailTarget] = useState<PlasticBox | null>(null)
   const detailSelectionGeneration = useRef(0)
   const boxOperationGenerations = useRef(new Map<number, number>())
@@ -52,7 +67,7 @@ export default function PlasticBoxesPage() {
     detailSelectionGeneration.current += 1
     setDetailTarget(box)
   }
-  // 新建表单状态（塑料盒不支持编辑，弹窗固定是创建态）
+  // 新建表单状态（散件盒不支持编辑，弹窗固定是创建态）
   const [product, setProduct] = useState<FinderResult | null>(null)
   const [warehouse, setWarehouse] = useState<FinderResult | null>(null)
   const [productFinderOpen, setProductFinderOpen] = useState(false)
@@ -144,9 +159,9 @@ export default function PlasticBoxesPage() {
       {recovery.error && <div role="alert" className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-warning/30 bg-warning/10 p-3 text-sm text-warning-ink"><span>{recovery.error}</span><Button size="sm" variant="outline" onClick={recovery.reload}>重新读取恢复记录</Button></div>}
       {recovery.records.map(record => <RecoveryNoticeView key={record.requestKey} record={record} recovery={recovery} canRepack={canRepack} onOpen={() => { void openOriginal(record) }} />)}
       <BaseCrudPage<PlasticBox>
-        title="塑料盒管理"
-      description="核对塑料盒条码、商品与占用状态。"
-        notice="管理塑料盒（B 条码），每个塑料盒固定存放一个商品，用于零散出货。"
+        title="散件盒管理"
+      description="核对散件盒条码、商品与占用状态。"
+        notice="管理散件盒（B 条码），每个散件盒固定存放一个商品，用于零散出货。"
         canCreate={can(PERMISSIONS.INVENTORY_CONTAINER_SPLIT)}
       canEdit={can(PERMISSIONS.INVENTORY_CONTAINER_SPLIT)}
       canDelete={can(PERMISSIONS.INVENTORY_CONTAINER_SPLIT)}
@@ -155,23 +170,26 @@ export default function PlasticBoxesPage() {
         listQuery={() => getPlasticBoxesApi({ page, pageSize: 20, keyword })}
         recordUnit="个"
         deleteApi={(id) => deletePlasticBoxApi(id, { skipGlobalError: true })}
-        deleteMessage="确认删除该塑料盒？"
-        createLabel="新建塑料盒"
+        deleteMessage="确认删除该散件盒？"
+        createLabel="新建散件盒"
         headerActions={<>
+          <Button variant="outline" onClick={() => setReplenishOpen(true)}>
+            待补盒提醒{replenishTotal > 0 ? `（${replenishTotal}）` : ''}
+          </Button>
           <Button variant="outline" onClick={() => downloadExport('/export/plastic-boxes', {
             ...(keyword ? { keyword } : {}),
           }).catch(e => toast.error((e as Error).message))}>导出 Excel</Button>
           <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
         </>}
-        saveSuccessMessage={() => '塑料盒已创建'}
+        saveSuccessMessage={() => '散件盒已创建'}
         formWidthClass="max-w-md"
         onOpen={() => { setProduct(null); setWarehouse(null); setProductFinderOpen(false) }}
         canSubmit={() => !!product && !!warehouse}
         renderToolbar={
           <>
             <KeywordQueryChips keyword={keyword} onClear={() => setKeyword('')} />
-            <KeywordQueryDialog open={queryOpen} dialogId="plastic-boxes-query" title="查询塑料盒"
-              label="塑料盒条码或商品" placeholder="搜索条码 / 商品…" initial={keyword}
+            <KeywordQueryDialog open={queryOpen} dialogId="plastic-boxes-query" title="查询散件盒"
+              label="散件盒条码或商品" placeholder="搜索条码 / 商品…" initial={keyword}
               onClose={() => setQueryOpen(false)} onApply={setKeyword} />
           </>
         }
@@ -184,7 +202,7 @@ export default function PlasticBoxesPage() {
             items={[
               {
                 label: '打印条码',
-                // 塑料盒是固定可复用码，不进补打中心；丢失/破损时在本页重复打印即可
+                // 散件盒是固定可复用码，不进补打中心；丢失/破损时在本页重复打印即可
                 onClick: () => {
                   void printPlasticBoxLabelApi(row.id)
                     .then((r) => {
@@ -234,7 +252,7 @@ export default function PlasticBoxesPage() {
             unit: (product as unknown as Record<string, unknown>).unit || '',
           }, { skipGlobalError: true })
         }}
-        formTitle={() => '新建塑料盒'}
+        formTitle={() => '新建散件盒'}
       />
       <ProductFinder
         open={productFinderOpen}
@@ -247,6 +265,74 @@ export default function PlasticBoxesPage() {
         box={detailTarget}
         onClose={() => selectDetail(null)}
       />
+      <Dialog open={replenishOpen} onOpenChange={setReplenishOpen}>
+        <DialogContent className="max-w-4xl max-h-[82vh] flex flex-col">
+          <DialogHeader>
+            <DialogTitle>散件盒待补货提醒</DialogTitle>
+          </DialogHeader>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+            <span>同仓有可用整件库存，且散件盒已空或剩余量低于阈值的商品清单。</span>
+            <div className="flex items-center gap-2">
+              <Label htmlFor="replenish-threshold" className="text-xs whitespace-nowrap">低水位阈值 ≤</Label>
+              <Input
+                id="replenish-threshold"
+                type="number"
+                min={0}
+                max={1000}
+                value={lowThreshold}
+                onChange={(e) => {
+                  const n = Number(e.target.value)
+                  setLowThreshold(Number.isFinite(n) && n >= 0 ? Math.min(1000, n) : 0)
+                }}
+                className="h-8 w-20 text-xs tabular-nums"
+              />
+              <Button type="button" size="sm" variant="outline" onClick={() => { void replenishQuery.refetch() }}>
+                刷新
+              </Button>
+            </div>
+          </div>
+          <div className="flex-1 overflow-y-auto mt-2">
+            {(replenishQuery.data?.items ?? []).length === 0 ? (
+              <EmptyState variant="no-data" title="当前无待补散件盒" description="所有有整件库存的商品散件盒余量均高于阈值。" compact />
+            ) : (
+              <div className="space-y-2">
+                {(replenishQuery.data?.items ?? []).map((item) => (
+                  <div
+                    key={`${item.warehouseId}-${item.productId}`}
+                    className="rounded-lg border border-border bg-card px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-sm"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-xs font-semibold">{item.productCode}</span>
+                        <span className="font-medium">{item.productName}</span>
+                        <SoftStatusLabel
+                          label={item.alertType === 'empty_box' ? '空盒待补' : `低水位 余 ${item.looseBoxQty}${item.unit}`}
+                          tone={item.alertType === 'empty_box' ? 'danger' : 'warning'}
+                        />
+                        <span className="text-xs text-muted-foreground">{item.warehouseName}</span>
+                      </div>
+                      <p className="text-xs text-muted-foreground">
+                        散件盒：{[...item.emptyBoxes, ...item.activeLooseBoxes].map((b) => `${b.barcode}${b.locationCode ? `(${b.locationCode})` : ''}`).join('、')}
+                      </p>
+                    </div>
+                    <div className="text-right text-xs">
+                      <p className="font-medium tabular-nums">
+                        可用整件：{item.wholeCaseCount} 箱 / {item.wholeCaseTotalQty}{item.unit}
+                      </p>
+                      {item.wholeCaseLocations.length > 0 && (
+                        <p className="font-mono text-muted-foreground">库位：{item.wholeCaseLocations.join('、')}</p>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setReplenishOpen(false)}>关闭</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </>
   )
 }
@@ -284,7 +370,7 @@ function DetailDialog({
       <Dialog open={!!box} onOpenChange={(v) => { if (!v && !pending) onClose() }}>
         <DialogContent className="fc-form-dialog fc-order-activity max-w-5xl">
           <DialogHeader>
-            <DialogTitle>塑料盒详情 · {box?.barcode}</DialogTitle>
+            <DialogTitle>散件盒详情 · {box?.barcode}</DialogTitle>
           </DialogHeader>
           <div className="fc-form-dialog-body fc-order-activity-body min-h-0 min-w-0 space-y-4 overflow-y-auto pt-4">
             <div className="flex items-center justify-between gap-3">
@@ -301,10 +387,10 @@ function DetailDialog({
               )}
             </div>
 
-            {/* 来源贡献（批 A）：累计贡献，非当前批次余量 */}
+            {/* 来源贡献：累计贡献，非当前余量 */}
             <div className="fc-container-source-section border-y border-border py-3">
               <div className="mb-2 text-xs font-medium text-muted-foreground">
-                来源贡献（累计口径，非当前余量{sourcesQuery.data?.mixedBatch ? '；本盒为混合来源' : ''}）
+                来源贡献（累计口径，非当前余量）
               </div>
               {sourcesQuery.isError ? (
                 <QueryErrorState error={sourcesQuery.error} onRetry={() => { void sourcesQuery.refetch() }} title="来源贡献加载失败" compact />
@@ -318,7 +404,6 @@ function DetailDialog({
                     <thead>
                       <tr className="border-b text-left text-muted-foreground">
                         <th className="font-medium">来源条码</th>
-                        <th className="font-medium">来源批次</th>
                         <th className="font-medium text-right">累计贡献</th>
                       </tr>
                     </thead>
@@ -326,7 +411,6 @@ function DetailDialog({
                       {sourcesQuery.data.sources.map((s) => (
                         <tr key={s.sourceContainerId} className="border-b last:border-0">
                           <td className="font-mono">{s.sourceBarcode ?? `#${s.sourceContainerId}`}</td>
-                          <td className="text-muted-foreground">{s.sourceBatchNo ?? '—'}</td>
                           <td className="text-right tabular-nums">{s.contributedQty}</td>
                         </tr>
                       ))}
@@ -338,10 +422,10 @@ function DetailDialog({
 
             {recovery.records.map(original => <RecoveryNoticeView key={original.requestKey} record={original} recovery={recovery} canRepack={canRepack} />)}
 
-            <h3 className="text-sm font-semibold">塑料盒流水</h3>
+            <h3 className="text-sm font-semibold">散件盒流水</h3>
             <div className="min-w-0 overflow-x-auto">
               {isError ? (
-                <QueryErrorState error={error} onRetry={() => { void refetch() }} title="塑料盒流水加载失败" compact />
+                <QueryErrorState error={error} onRetry={() => { void refetch() }} title="散件盒流水加载失败" compact />
               ) : isLoading ? (
                 <div role="status" className="py-8 text-center text-sm text-muted-foreground">加载中…</div>
               ) : !data?.length ? (

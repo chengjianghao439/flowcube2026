@@ -9,20 +9,49 @@
  *   2. 监听 popstate；若目标路径不在 /pda，强制 replace 到 /pda
  *   3. PDA 内部页面之间的 navigate() 不受影响
  */
-import { useEffect } from 'react'
+import { Suspense, useEffect, useRef, useState } from 'react'
 import { Capacitor } from '@capacitor/core'
-import { Outlet, useLocation, useNavigate } from 'react-router-dom'
+import { Outlet, useLocation, useNavigate, useNavigationType } from 'react-router-dom'
 import { AppToast } from '@/components/shared/AppToast'
 import { usePdaUpdate } from '@/hooks/usePdaUpdate'
 import PdaUpdateDialog from '@/components/pda/PdaUpdateDialog'
 import PdaNetworkBar from '@/components/pda/PdaNetworkBar'
 import PdaErrorBoundary from '@/components/pda/PdaErrorBoundary'
+import PdaViewportFrame from '@/components/pda/PdaViewportFrame'
+import PdaPageTransition from '@/components/pda/PdaPageTransition'
+import {
+  resolvePdaTransitionDirection,
+  type PdaRouteLocationLike,
+  type PdaTransitionDirection,
+} from '@/lib/pdaTransition'
 import { getHashRouterWindowLocation } from '@/router/hashLocation'
 
 export default function PdaLayout() {
   const navigate  = useNavigate()
   const location  = useLocation()
+  const navigationType = useNavigationType()
+  const mainRef = useRef<HTMLElement>(null)
   const { newVersion, dismiss, checkUpdate } = usePdaUpdate()
+
+  const [routeTransition, setRouteTransition] = useState<{
+    prev: PdaRouteLocationLike
+    direction: PdaTransitionDirection
+  }>(() => ({
+    prev: { pathname: location.pathname, search: location.search, state: location.state },
+    direction: 'none',
+  }))
+
+  if (routeTransition.prev.pathname !== location.pathname) {
+    const nextLocation: PdaRouteLocationLike = {
+      pathname: location.pathname,
+      search: location.search,
+      state: location.state,
+    }
+    setRouteTransition({
+      prev: nextLocation,
+      direction: resolvePdaTransitionDirection(routeTransition.prev, nextLocation, navigationType),
+    })
+  }
 
   // ── viewport meta 动态修正，保留用户放大页面的能力 ────────────
   useEffect(() => {
@@ -65,24 +94,49 @@ export default function PdaLayout() {
     <>
       {/*
         pda-root：
-        - min-h-[100dvh]  保持至少一屏高，内容超出时允许整页下滑
+        - 工业 PDA 实测可显示区域 6cm×12cm（严格 1:2，对应 360×720 逻辑视口）：
+          真机/手机（<640px）占满全屏；桌面浏览器（>=640px）由 PdaViewportFrame
+          以 360×720 等比居中呈现，避免宽/高偏差导致挤压或比例失真
+        - pda-min-h-viewport 保持至少一屏高（先 100vh 后 100dvh 渐进回退），内容超出时允许整页下滑
         - overflow-x-clip 防止横向滚动条，同时不破坏内部 sticky Header/BottomBar
         - touch-action: manipulation 加快点击响应，消除 300ms 延迟
       */}
-      <main
-        className="pda-root flex min-h-[100dvh] flex-col overflow-x-clip bg-background text-foreground antialiased"
-        style={{
-          WebkitTapHighlightColor: 'transparent',
-          touchAction: 'manipulation',
-          paddingLeft: 'env(safe-area-inset-left)',
-          paddingRight: 'env(safe-area-inset-right)',
-        }}
-      >
-        <PdaNetworkBar />
-        <PdaErrorBoundary resetKey={location.pathname}>
-          <Outlet />
-        </PdaErrorBoundary>
-      </main>
+      <PdaViewportFrame>
+        <main
+          ref={mainRef}
+          className="pda-root pda-min-h-viewport flex w-full flex-col overflow-x-clip bg-background text-foreground antialiased sm:h-full sm:min-h-0 sm:overflow-y-auto"
+          style={{
+            WebkitTapHighlightColor: 'transparent',
+            touchAction: 'manipulation',
+            paddingLeft: 'env(safe-area-inset-left)',
+            paddingRight: 'env(safe-area-inset-right)',
+          }}
+        >
+          <PdaNetworkBar />
+          <PdaErrorBoundary resetKey={location.pathname}>
+            <PdaPageTransition
+              transitionKey={location.pathname}
+              direction={routeTransition.direction}
+              scrollContainerRef={mainRef}
+              resetScroll
+            >
+              <Suspense
+                fallback={
+                  <div
+                    role="status"
+                    aria-label="页面加载中"
+                    className="flex flex-1 items-center justify-center bg-background py-16 text-xs text-muted-foreground"
+                  >
+                    加载中…
+                  </div>
+                }
+              >
+                <Outlet />
+              </Suspense>
+            </PdaPageTransition>
+          </PdaErrorBoundary>
+        </main>
+      </PdaViewportFrame>
       <AppToast placement="pda" />
       {newVersion && <PdaUpdateDialog version={newVersion} onDismiss={dismiss} />}
     </>

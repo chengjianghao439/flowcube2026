@@ -16,6 +16,7 @@ const RECEIPT_STATUS_LABEL = {
 }
 const PRINT_STATUS_LABEL = {
   not_started: '未打印',
+  awaiting_print: '待手动打印',
   queued: '待派发',
   printing: '打印中',
   success: '已打印',
@@ -45,6 +46,7 @@ function buildPrintStatus(summary, cancelled = false) {
   if (summary.unassigned > 0) return { key: 'unassigned', label: PRINT_STATUS_LABEL.unassigned }
   if (summary.printing > 0) return { key: 'printing', label: PRINT_STATUS_LABEL.printing }
   if (summary.queued > 0) return { key: 'queued', label: PRINT_STATUS_LABEL.queued }
+  if (summary.awaitingPrint > 0) return { key: 'awaiting_print', label: PRINT_STATUS_LABEL.awaiting_print }
   if (summary.success > 0) return { key: 'success', label: PRINT_STATUS_LABEL.success }
   return { key: 'not_started', label: PRINT_STATUS_LABEL.not_started }
 }
@@ -125,7 +127,9 @@ function buildInboundBatchStatus(summary) {
   if (summary.unassigned > 0) return { key: 'unassigned', label: PRINT_STATUS_LABEL.unassigned }
   if (summary.printing > 0) return { key: 'printing', label: PRINT_STATUS_LABEL.printing }
   if (summary.queued > 0) return { key: 'queued', label: PRINT_STATUS_LABEL.queued }
-  return { key: 'success', label: PRINT_STATUS_LABEL.success }
+  if (summary.awaiting_print > 0) return { key: 'awaiting_print', label: PRINT_STATUS_LABEL.awaiting_print }
+  if (summary.success > 0) return { key: 'success', label: PRINT_STATUS_LABEL.success }
+  return { key: 'not_started', label: PRINT_STATUS_LABEL.not_started }
 }
 
 function buildInboundPrintBatches(recentPrintJobs = []) {
@@ -156,6 +160,7 @@ function buildInboundPrintBatches(recentPrintJobs = []) {
   return batches.map(batch => {
     const summary = {
       total: batch.jobs.length,
+      awaiting_print: 0,
       queued: 0,
       printing: 0,
       success: 0,

@@ -156,6 +156,24 @@ async function retry(req, res, next) {
   }
 }
 
+async function release(req, res, next) {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {}
+    const jobIds = Array.isArray(body.jobIds) ? body.jobIds : (body.jobId != null ? [body.jobId] : [])
+    const data = await svc.releaseManualPrintJobs(jobIds, {
+      scopeWarehouseIds: effectiveScopeOf(req),
+      pdaWarehouseId: req.pda?.warehouseId ?? null,
+    })
+    const totalReleased = data.releasedIds.length + data.alreadyQueuedIds.length
+    const msg = totalReleased > 0
+      ? (data.failedIds.length > 0 ? `已提交 ${totalReleased} 张标签打印，另有 ${data.failedIds.length} 张未打印` : `已提交 ${totalReleased} 张标签打印`)
+      : '未能提交打印，请检查打印机配置后在条码打印查询页补打'
+    return successResponse(res, data, msg)
+  } catch (e) {
+    next(e)
+  }
+}
+
 module.exports = {
   list,
   detail,
@@ -169,4 +187,5 @@ module.exports = {
   completeLocal,
   fail,
   retry,
+  release,
 }

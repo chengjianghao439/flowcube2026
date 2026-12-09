@@ -10,6 +10,7 @@ const {
   confirmPurchaseOrder,
   createInboundTaskFromPurchase,
   randomRef,
+  confirmSmokeSplitBarcodes,
 } = require('./helpers/smokeTestKit')
 
 const inventoryService = require('../backend/src/modules/inventory/inventory.service')
@@ -214,15 +215,20 @@ async function scenarioSplitConcurrent(log, ctx) {
   log.assert('并发 split 只允许一条成功', successCount === 1 && failCount === 1, `success=${successCount} fail=${failCount}`)
   const children = await dbQuery(
     ctx.pool,
-    'SELECT id, remaining_qty FROM inventory_containers WHERE parent_id = ? AND deleted_at IS NULL',
+    'SELECT id, barcode, remaining_qty FROM inventory_containers WHERE parent_id = ? AND deleted_at IS NULL ORDER BY id ASC',
     [seeded.containerId],
   )
-  log.assert('并发 split 只生成一个新容器', children.length === 1, `count=${children.length}`)
+  const totalChildQty = children.reduce((sum, c) => sum + Number(c.remaining_qty), 0)
+  log.assert('并发 split 只按一次成功拆分生成新散件盒与余量新码',
+    children.length === 2 && totalChildQty === 10 && children.some(c => Number(c.remaining_qty) === 6) && children.some(c => Number(c.remaining_qty) === 4),
+    `count=${children.length} qtys=${children.map(c => `${c.barcode}:${c.remaining_qty}`).join(',')}`)
   const [[source]] = await ctx.pool.query(
-    'SELECT remaining_qty FROM inventory_containers WHERE id = ?',
+    'SELECT remaining_qty, status FROM inventory_containers WHERE id = ?',
     [seeded.containerId],
   )
-  log.assert('源容器数量按一次成功拆分扣减', Number(source.remaining_qty) === 4, `remaining=${source.remaining_qty}`)
+  log.assert('原整件旧条码拆分后立即作废归零（由新余量条码承接余量）',
+    Number(source.remaining_qty) === 0 && Number(source.status) === 2,
+    `remaining=${source.remaining_qty} status=${source.status}`)
 }
 
 async function scenarioSplitRollback(log, ctx) {
@@ -599,6 +605,14 @@ async function scenarioLockedContainerPickVisibility(log, ctx, token) {
   log.assert('先拆分大箱出 3 件塑料盒成功', splitRes.ok && Number(splitRes.data?.data?.newContainerId) > 0, JSON.stringify(splitRes.data))
   const splitContainerId = Number(splitRes.data?.data?.newContainerId)
   const splitBarcode = String(splitRes.data?.data?.newBarcode || '')
+  const remainderContainerId = Number(splitRes.data?.data?.remainderContainerId || container.containerId)
+  const remainderBarcode = String(splitRes.data?.data?.remainderBarcode || container.barcode)
+  const confirmSplitResps = await confirmSmokeSplitBarcodes(
+    ctx.http,
+    (splitRes.data?.data?.pendingConfirmContainers || []).map(c => c.barcode),
+    { token, headers: ctx.pdaHeaders() },
+  )
+  log.assert('拆箱新盒与余量条码扫码确认生效', confirmSplitResps.every(r => r.ok), JSON.stringify(confirmSplitResps.map(r => r.data)))
 
   const scanA = await ctx.http.post('/api/scan-logs', {
     token, headers: ctx.pdaHeaders({ 'X-Request-Key': randomRef('pick-lock-a') }),
@@ -625,9 +639,9 @@ async function scenarioLockedContainerPickVisibility(log, ctx, token) {
   const [[b]] = await ctx.pool.query('SELECT task_id FROM sale_orders WHERE id=?', [saleB])
   const suggestions = await ctx.http.get(`/api/warehouse-tasks/${b.task_id}/pick-suggestions`, { token })
   const pickItem = suggestions.data?.data?.items?.[0]
-  log.assert('B 无需等 A 出库即可在推荐中看到原箱剩余 2 件',
+  log.assert('B 无需等 A 出库即可在推荐中看到余量新箱剩余 2 件',
     suggestions.ok
-      && pickItem?.suggestions?.some(s => Number(s.containerId) === Number(container.containerId) && Number(s.remainingQty) === 2)
+      && pickItem?.suggestions?.some(s => Number(s.containerId) === remainderContainerId && Number(s.remainingQty) === 2)
       && (pickItem?.blockedByTasks || []).length === 0,
     JSON.stringify(pickItem))
   const [[stock]] = await ctx.pool.query(
@@ -637,13 +651,13 @@ async function scenarioLockedContainerPickVisibility(log, ctx, token) {
   log.assert('拆箱与整箱拣货保持总库存与预占账守恒', Number(stock.quantity) === 5 && Number(stock.reserved) === 5,
     JSON.stringify(stock))
 
-  // B 直接整箱拿走原大箱剩余的 2 件（无需等 A）
+  // B 直接整箱拿走余量新箱的 2 件（无需等 A）
   const [[itemB]] = await ctx.pool.query('SELECT id FROM warehouse_task_items WHERE task_id=?', [b.task_id])
   const scanB = await ctx.http.post('/api/scan-logs', {
     token, headers: ctx.pdaHeaders({ 'X-Request-Key': randomRef('pick-lock-b') }),
     json: {
-      taskId: Number(b.task_id), itemId: Number(itemB.id), containerId: container.containerId,
-      barcode: container.barcode, productId: Number(product.id), qty: 2, scanMode: '整件',
+      taskId: Number(b.task_id), itemId: Number(itemB.id), containerId: remainderContainerId,
+      barcode: remainderBarcode, productId: Number(product.id), qty: 2, scanMode: '整件',
     },
   })
   log.assert('B 在 A 未出库前即可直接拣走原箱剩余 2 件', scanB.ok, `status=${scanB.status}`)
@@ -952,6 +966,7 @@ async function scenarioCancelReverseReturnShipping(log, ctx, adminToken) {
   // pack-done 要求箱贴打印任务已收口完成（assertTaskPackagePrintClosure），
   // 虚拟客户端走真实认证领取和ack，不绕过本机完成前提。
   const printJobId = Number(finishResp.data?.data?.printJobId)
+  await ctx.http.post('/api/print-jobs/release', { token: adminToken, headers: ctx.pdaHeaders(), json: { jobIds: [printJobId] } })
   const claim = await ctx.http.post('/api/print-jobs/claim-client', { token: adminToken, headers: ctx.printer.clientHeaders, json: { limit: 10 } })
   const claimedJob = claim.data?.data?.find(j => Number(j.id) === printJobId)
   log.assert('箱贴由认证虚拟客户端领取', !!claimedJob?.ackToken, `HTTP ${claim.status}`)

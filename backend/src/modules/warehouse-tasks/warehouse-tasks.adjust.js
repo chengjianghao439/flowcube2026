@@ -193,6 +193,47 @@ async function applyProductDeltaWithinTransaction(conn, {
   const containerReturns = await reserveTaskLockedContainersForReturn(conn, {
     taskId, itemId: existingItem.id, productId, warehouseId, pickedQty, qty: reduceQty,
   })
+  // 规则：改单减量部分拆分后，非散件盒原容器留有余量时入队重打标签；同时为新拆出的待归还条码生成待手动打印标签。
+  const splitSourceReprints = containerReturns
+    .filter((r) => !r.wholeContainer && Number(r.sourceRemainingAfter) > 0 && r.sourceBarcode)
+    .map((r) => ({
+      containerId: r.originalContainerId,
+      barcode: r.sourceBarcode,
+      containerType: r.sourceContainerType,
+      qty: r.sourceRemainingAfter,
+      productName,
+      requestPurpose: 'reprint',
+      jobUniqueKey: `adjust_split_src_${taskId}_${r.originalContainerId}_${r.containerId}`,
+    }))
+  const splitNewReturnLabels = containerReturns.filter((r) => !r.wholeContainer && r.containerId && r.barcode)
+  if (splitSourceReprints.length || splitNewReturnLabels.length) {
+    const { enqueueQtyChangedContainerLabels, enqueueContainerLabelJob } = require('../print-jobs/print-jobs.service')
+    if (splitSourceReprints.length) {
+      await enqueueQtyChangedContainerLabels({
+        conn,
+        warehouseId,
+        createdBy: null,
+        containers: splitSourceReprints,
+      })
+    }
+    for (const r of splitNewReturnLabels) {
+      await enqueueContainerLabelJob({
+        conn,
+        type: 'container_label',
+        containerId: r.containerId,
+        warehouseId,
+        data: {
+          container_code: r.barcode,
+          product_name: productName,
+          qty: r.qty,
+        },
+        createdBy: null,
+        requestPurpose: 'initial',
+        jobUniqueKey: `adjust_split_ret_${taskId}_${r.containerId}`,
+        manualHold: true,
+      })
+    }
+  }
 
   // required_qty 立即下调到新目标（防止继续朝旧目标复核/打包）；checked_qty 清零——
   // 无论物理是否已挪动，数量变了就必须重新复核。picked_qty/sorted_qty/预占的最终释放
@@ -272,12 +313,19 @@ async function listPendingAdjustments(warehouseId, scopeWarehouseIds = null) {
   // 与主列表 findAll 同口径接入用户仓库数据范围：受限用户只看授权仓库的待改单任务
   const scope = scopeFilter(scopeWarehouseIds, 'wt.warehouse_id')
   const [rows] = await pool.query(
-    `SELECT wt.id, wt.task_no, wt.customer_name, wt.warehouse_id, wt.warehouse_name,
+    `SELECT wt.id, wt.task_no, wt.sale_order_no, wt.customer_name, wt.warehouse_id, wt.warehouse_name,
             wt.status, wt.adjustment_requested_at,
-            soa.id AS adjustment_id, soa.adjustment_no,
+            soa.id AS adjustment_id, soa.adjustment_no, soa.remark AS adjustment_remark,
+            (SELECT COUNT(*) FROM sale_order_adjustment_items i WHERE i.adjustment_id = soa.id) AS itemCount,
+            (SELECT COUNT(*) FROM sale_order_adjustment_container_returns r
+               INNER JOIN sale_order_adjustment_items i ON i.id = r.adjustment_item_id
+              WHERE i.adjustment_id = soa.id) AS containerReturnsTotal,
             (SELECT COUNT(*) FROM sale_order_adjustment_container_returns r
                INNER JOIN sale_order_adjustment_items i ON i.id = r.adjustment_item_id
               WHERE i.adjustment_id = soa.id AND r.status = 1) AS containerReturnsRemaining,
+            (SELECT COUNT(*) FROM sale_order_adjustment_package_voids v
+               INNER JOIN sale_order_adjustment_items i ON i.id = v.adjustment_item_id
+              WHERE i.adjustment_id = soa.id) AS packageVoidsTotal,
             (SELECT COUNT(*) FROM sale_order_adjustment_package_voids v
                INNER JOIN sale_order_adjustment_items i ON i.id = v.adjustment_item_id
               WHERE i.adjustment_id = soa.id AND v.status = 1) AS packageVoidsRemaining
@@ -292,14 +340,19 @@ async function listPendingAdjustments(warehouseId, scopeWarehouseIds = null) {
   return rows.map(r => ({
     id: Number(r.id),
     taskNo: r.task_no,
+    saleOrderNo: r.sale_order_no || null,
     customerName: r.customer_name,
     warehouseId: Number(r.warehouse_id),
     warehouseName: r.warehouse_name,
     status: Number(r.status),
+    remark: r.adjustment_remark || null,
     adjustmentRequestedAt: r.adjustment_requested_at,
     adjustmentId: Number(r.adjustment_id),
     adjustmentNo: r.adjustment_no,
+    itemCount: Number(r.itemCount || 0),
+    containerReturnsTotal: Number(r.containerReturnsTotal || 0),
     containerReturnsRemaining: Number(r.containerReturnsRemaining),
+    packageVoidsTotal: Number(r.packageVoidsTotal || 0),
     packageVoidsRemaining: Number(r.packageVoidsRemaining),
   }))
 }
@@ -333,7 +386,7 @@ async function getAdjustmentDetail(adjustmentId, scopeWarehouseIds = null) {
     )
     ;[returns] = await pool.query(
       `SELECT r.*, c.barcode AS container_barcode, c.remaining_qty AS container_remaining_qty,
-              c.product_id AS container_product_id,
+              c.product_id AS container_product_id, c.parent_id AS container_parent_id,
               loc.code AS suggested_location_code
          FROM sale_order_adjustment_container_returns r
          LEFT JOIN inventory_containers c ON c.id = r.source_container_id
@@ -341,6 +394,24 @@ async function getAdjustmentDetail(adjustmentId, scopeWarehouseIds = null) {
         WHERE r.adjustment_item_id IN (?) ORDER BY r.id ASC`,
       [itemIds],
     )
+  }
+
+  const relatedContainerIds = [...new Set(
+    returns.flatMap((r) => [Number(r.source_container_id), r.container_parent_id != null ? Number(r.container_parent_id) : 0])
+      .filter((id) => Number.isInteger(id) && id > 0),
+  )]
+  let awaitingPrintJobIds = []
+  if (relatedContainerIds.length) {
+    const [pjRows] = await pool.query(
+      `SELECT id
+         FROM print_jobs
+        WHERE ref_type = 'inventory_container'
+          AND ref_id IN (?)
+          AND status = 4
+        ORDER BY id ASC`,
+      [relatedContainerIds],
+    )
+    awaitingPrintJobIds = pjRows.map((p) => Number(p.id))
   }
 
   return {
@@ -353,6 +424,7 @@ async function getAdjustmentDetail(adjustmentId, scopeWarehouseIds = null) {
     warehouseName: adj.warehouse_name,
     customerName: adj.customer_name,
     handoff,
+    awaitingPrintJobIds,
     items: items.map(i => ({
       id: Number(i.id),
       productId: Number(i.product_id),

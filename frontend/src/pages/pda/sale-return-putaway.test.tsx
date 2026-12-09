@@ -7,9 +7,9 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import Page from './sale-return-putaway'
 
 const originalConfig = { baseURL: 'https://fixture.test/api', automaticReplay: false }
-const api = vi.hoisted(() => ({ task: vi.fn(), container: vi.fn(), location: vi.fn(), putaway: vi.fn(), ok: vi.fn(), err: vi.fn() }))
-vi.mock('@/api/returns', () => ({ getReturnTaskByIdApi: api.task, getReturnPutawayContainerApi: api.container, getReturnPutawayLocationApi: api.location, putawayReturnApi: api.putaway }))
-vi.mock('@/hooks/usePdaFeedback', () => ({ usePdaFeedback: () => ({ flash: null, ok: api.ok, err: api.err }) }))
+const api = vi.hoisted(() => ({ task: vi.fn(), container: vi.fn(), location: vi.fn(), suggestion: vi.fn(), putaway: vi.fn(), ok: vi.fn(), err: vi.fn(), warn: vi.fn() }))
+vi.mock('@/api/returns', () => ({ getReturnTaskByIdApi: api.task, getReturnPutawayContainerApi: api.container, getReturnPutawayLocationApi: api.location, getReturnPutawaySuggestionApi: api.suggestion, putawayReturnApi: api.putaway }))
+vi.mock('@/hooks/usePdaFeedback', () => ({ usePdaFeedback: () => ({ flash: null, ok: api.ok, err: api.err, warn: api.warn }) }))
 vi.mock('@/hooks/useCriticalPdaAction', () => ({ useCriticalPdaAction: ({ onConfirmed }: { onConfirmed: () => void }) => ({
   run: async (execute: (key: string, config: typeof originalConfig) => Promise<unknown>) => { const data = await execute('stable-key', originalConfig); onConfirmed(); return { kind: 'success', data } },
   submitBlocked: false, phase: 'idle',
@@ -29,6 +29,7 @@ beforeEach(async () => {
   api.task.mockResolvedValue({ id: 31, taskNo: 'RT31', status: 4, warehouseId: 2, items: [] })
   api.container.mockImplementation(async (_id, barcode) => ({ containerId: 917, barcode, status: 4, taskId: 31, warehouseId: 2 }))
   api.location.mockResolvedValue({ id: 804, code: 'LOC-A01', status: 1, warehouseId: 2 })
+  api.suggestion.mockResolvedValue({ strategy: 'empty_location', suggestions: [] })
   api.putaway.mockResolvedValue({ taskId: 31 })
   qc = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
   host = document.createElement('div')
@@ -110,10 +111,10 @@ test('待上架只计算合格余量并同时展示应收和拒收', async () =>
     })
     await new Promise(resolve => setTimeout(resolve, 0))
   })
-  expect(host.textContent).toContain('已上架 1')
-  expect(host.textContent).toContain('待上架 1')
-  expect(host.textContent).toContain('应收 3')
-  expect(host.textContent).toContain('拒收 1')
+  expect(host.textContent).toMatch(/已上架\s*1/)
+  expect(host.textContent).toMatch(/待上架\s*1/)
+  expect(host.textContent).toMatch(/应收\s*3/)
+  expect(host.textContent).toMatch(/拒收\s*1/)
 })
 
 test('全拒收完成后显示无合格待上架数量并停用扫码', async () => {
@@ -145,4 +146,36 @@ test('a late write receipt from the previous task does not clear the newly scann
   expect(host.textContent).toContain('I000918')
   await scan('LOC-A01')
   expect(api.putaway).toHaveBeenLastCalledWith(32, { containerId: 918, locationId: 804 }, 'stable-key', originalConfig)
+})
+
+test('有推荐库位时展示同品推荐，扫非推荐库位须二次扫描确认偏离上架', async () => {
+  api.suggestion.mockResolvedValueOnce({
+    strategy: 'same_product',
+    suggestions: [{ locationId: 901, locationCode: 'A-01-01', containerCount: 3 }],
+  })
+  api.location.mockResolvedValue({ id: 804, code: 'LOC-B02', status: 1, warehouseId: 2 })
+  await scan('I000123')
+  expect(host.textContent).toContain('推荐目标库位')
+  expect(host.textContent).toContain('A-01-01')
+
+  const start = Date.now()
+  const now = vi.spyOn(Date, 'now').mockReturnValue(start)
+  try {
+    // 第一次扫非推荐库位：只告警不提交
+    await scan('LOC-B02')
+    expect(api.putaway).not.toHaveBeenCalled()
+    expect(api.warn).toHaveBeenCalledWith(expect.stringContaining('非推荐库位'))
+
+    // 超过防抖窗口（>=350ms）后再扫一次同一库位：携带偏离标记放行提交
+    now.mockReturnValue(start + 350)
+    await scan('LOC-B02')
+    expect(api.putaway).toHaveBeenCalledWith(
+      31,
+      { containerId: 917, locationId: 804, deviatedFromSuggestion: true, suggestedLocationCode: 'A-01-01' },
+      'stable-key',
+      originalConfig,
+    )
+  } finally {
+    now.mockRestore()
+  }
 })

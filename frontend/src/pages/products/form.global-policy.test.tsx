@@ -10,7 +10,7 @@ import ProductFormPage from './form'
 const state = vi.hoisted(() => ({ allowed: false, update: vi.fn(), create: vi.fn(), permission: true }))
 vi.mock('@/hooks/useGlobalPolicyWriteCapability', () => ({ useGlobalPolicyWriteCapability: () => ({ allowed: state.allowed, isAllowed: () => state.allowed, isError: false }) }))
 vi.mock('@/hooks/usePermission', () => ({ usePermission: () => ({ can: () => state.permission }) }))
-vi.mock('@/hooks/useProducts', () => ({ useProduct: () => ({ data: { id: 7, name: '合成商品', categoryId: 1, categoryName: '类', supplierId: 1, supplierName: '商', unit: '个', spec: '型', color: '黑', costPrice: 1, salePriceA: 1.1, salePriceB: 1.2, salePriceC: 1.3, salePriceD: 1.4, batchManaged: false, allowDecimalQty: false, safetyStock: 5, reorderPoint: 7, revision: 3, units: [], isActive: true }, isError: false, isFetchedAfterMount: true }), useCreateProduct: () => ({ mutateAsync: state.create }), useUpdateProduct: () => ({ mutateAsync: state.update }) }))
+vi.mock('@/hooks/useProducts', () => ({ useProduct: () => ({ data: { id: 7, name: '合成商品', categoryId: 1, categoryName: '类', supplierId: 1, supplierName: '商', unit: '个', spec: '型', color: '黑', costPrice: 1, salePriceA: 1.1, salePriceB: 1.2, salePriceC: 1.3, salePriceD: 1.4, allowDecimalQty: false, safetyStock: 5, reorderPoint: 7, revision: 3, units: [], isActive: true }, isError: false, isFetchedAfterMount: true }), useCreateProduct: () => ({ mutateAsync: state.create }), useUpdateProduct: () => ({ mutateAsync: state.update }) }))
 vi.mock('@/api/settings', () => ({ getSettingsApi: async () => ({ map: {} }) }))
 vi.mock('@/hooks/useDirtyGuard', () => ({ useDirtyGuard: vi.fn() }))
 vi.mock('./ProductPriceHistory', () => ({ ProductPriceHistory: () => null }))

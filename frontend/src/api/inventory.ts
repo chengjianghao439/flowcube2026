@@ -44,7 +44,7 @@ export interface ContainerLogItem {
   createdAt: string
 }
 
-/** 单容器流水（库存条码/塑料盒通用），个体条码的追溯时间线 */
+/** 单容器流水（库存条码/散件盒通用），个体条码的追溯时间线 */
 export const getContainerLogsApi = async (containerId: number) => {
   const logs = await apiClient.get<ContainerLogItem[]>(`/inventory/containers/${containerId}/logs`)
   // 出库日志可以存正数量，按变动方向展示；调整日志的原始符号有业务意义。
@@ -54,16 +54,44 @@ export const getContainerLogsApi = async (containerId: number) => {
 export const getContainerByBarcodeApi = async (barcode: string, config?: Parameters<typeof apiClient.get>[1]) =>
   apiClient.get<{
     containerId: number; barcode: string; productId: number; productCode: string
-    productName: string; warehouseId: number; warehouseName: string
+    productName: string; productBarcode?: string | null; warehouseId: number; warehouseName: string
     locationId: number | null; locationCode: string | null
     remainingQty: number; unit: string
     containerKind?: 'inventory' | 'plastic_box'
-    containerStatus?: 'waiting_putaway' | 'stored'
+    containerStatus?: 'waiting_putaway' | 'stored' | 'empty'
     lockedByTaskId?: number | null   // 非空=已被拣货任务锁定，不可拆分（拆分须在拣货前完成）
     lockedByTaskNo?: string | null
     individual?: boolean             // 单件库存条码（一件一码）：不可拆分/并货
     inboundTaskId?: number | null
+    transferOrderId?: number | null
+    sourceType?: string | null
+    sourceRefId?: number | null
   }>(`/inventory/containers/barcode/${encodeURIComponent(barcode)}`, config)
+
+export interface InventoryProductByBarcode {
+  productId: number
+  productCode: string
+  productName: string
+  productBarcode: string | null
+  unit: string
+  articleNumber?: string | null
+  spec?: string | null
+  color?: string | null
+}
+
+/** PDA 按商品条码/编码查询商品（供库内移库双扫核验使用） */
+export const getInventoryProductByBarcodeApi = async (
+  barcode: string,
+  config?: AxiosRequestConfig,
+) =>
+  apiClient.get<InventoryProductByBarcode>(
+    `/inventory/product-by-barcode/${encodeURIComponent(barcode)}`,
+    {
+      ...config,
+      skipGlobalError: true,
+      headers: { ...config?.headers, 'X-Client': 'pda' },
+    },
+  )
 
 // ─── PDA 只读库存查询（无副作用）──────────────────────────────────────────
 
@@ -77,13 +105,10 @@ export interface InventoryQueryContainer {
   warehouseName: string
   locationId: number | null
   locationCode: string | null
-  batchNo: string | null
-  mfgDate: string | null
-  expDate: string | null
   remainingQty: number
   unit: string | null
   containerKind: 'inventory' | 'plastic_box'
-  containerStatus: 'waiting_putaway' | 'stored'
+  containerStatus: 'waiting_putaway' | 'stored' | 'empty'
   individual: boolean
   lockedByTaskId: number | null
   lockedByTaskNo: string | null
@@ -97,15 +122,36 @@ export const queryInventoryByBarcodeApi = async (barcode: string) =>
     skipGlobalError: true,
   })
 
+export interface InventoryLocationQueryResult {
+  location: {
+    id: number
+    code: string
+    barcode: string | null
+    warehouseId: number
+    warehouseName: string
+    status: number
+  }
+  summary: {
+    containerCount: number
+    skuCount: number
+    totalQty: number
+  }
+  containers: InventoryQueryContainer[]
+}
+
+export const queryInventoryByLocationApi = async (code: string) =>
+  apiClient.get<InventoryLocationQueryResult>('/inventory/query-by-location', {
+    params: { code },
+    skipGlobalError: true,
+    headers: { 'X-Client': 'pda' },
+  })
+
 export interface ProductInventoryContainer {
   containerId: number
   barcode: string
   warehouseId: number
   warehouseName: string
   locationCode: string | null
-  batchNo: string | null
-  mfgDate: string | null
-  expDate: string | null
   remainingQty: number
   containerKind: 'inventory' | 'plastic_box'
   individual: boolean
@@ -153,6 +199,43 @@ export const assignContainerLocationApi = async (
     },
   )
 
+export interface BatchMoveContainersBody {
+  containerIds: number[]
+  locationId: number
+  productId?: number
+}
+
+export interface BatchMoveContainersResult {
+  locationId: number
+  locationCode: string
+  movedCount: number
+  containers: Array<{
+    containerId: number
+    barcode: string
+    fromLocationId: number | null
+  }>
+}
+
+/** PDA 批量同仓移库（移前核验 + 移后复核通过后单事务原子更新库位） */
+export const batchMoveContainersApi = async (
+  body: BatchMoveContainersBody,
+  requestKey?: string,
+  config?: AxiosRequestConfig,
+) =>
+  apiClient.post<BatchMoveContainersResult>(
+    '/inventory/containers/batch-move',
+    body,
+    {
+      ...config,
+      skipGlobalError: true,
+      headers: {
+        ...config?.headers,
+        'X-Client': 'pda',
+        ...(requestKey ? withRequestKeyHeaders(requestKey) : {}),
+      },
+    },
+  )
+
 export interface SplitContainerResult {
   sourceContainerId: number
   sourceBarcode: string
@@ -165,7 +248,19 @@ export interface SplitContainerResult {
   targetContainerId?: number
   targetBarcode?: string
   targetQtyAfter?: number
+  remainderContainerId?: number | null
+  remainderBarcode?: string | null
+  remainderQty?: number
+  pendingConfirmContainers?: Array<{
+    containerId: number
+    barcode: string
+    qty: number
+    containerKind: 'inventory' | 'plastic_box'
+    isRemainder?: boolean
+  }>
   printJobId?: number | null
+  sourcePrintJobId?: number | null
+  remainderPrintJobId?: number | null
   printJobIds?: number[]
   noPrinterCount?: number
   renderFailedCount?: number
@@ -183,7 +278,127 @@ export const splitContainerApi = async (
     headers: { ...config?.headers, ...(requestKey ? { 'X-Request-Key': requestKey } : {}), ...(client ? { 'X-Client': client } : {}) },
   })
 
-// ─── 塑料盒作业流（批 A）：放货 / 还原整件 / 来源贡献 ─────────────────────────
+export interface SplitContainerCasesBody {
+  perBoxQty?: number
+  boxCount?: number
+  items?: number[]
+  remark?: string
+  printLabel?: boolean
+}
+
+export interface SplitContainerCasesResult {
+  sourceContainerId: number
+  sourceBarcode: string
+  sourceRemainingAfter: number
+  remainderQty?: number
+  remainderContainer?: { containerId: number; barcode: string; qty: number; isRemainder?: boolean } | null
+  created: Array<{ containerId: number; barcode: string; qty: number; isRemainder?: boolean }>
+  productId: number
+  warehouseId: number
+  sourcePrintJobId?: number | null
+  printJobIds: number[]
+  noPrinterCount: number
+  renderFailedCount: number
+}
+
+/** 同仓一大箱拆成多个小/中箱（I → 多个新 I，不依赖散件盒） */
+export const splitContainerToCasesApi = async (
+  containerId: number,
+  body: SplitContainerCasesBody,
+  requestKey: string,
+  client?: 'pda',
+  config?: AxiosRequestConfig,
+) =>
+  apiClient.post<SplitContainerCasesResult>(`/inventory/containers/${containerId}/split-cases`, body, {
+    ...config,
+    skipGlobalError: true,
+    headers: { ...config?.headers, 'X-Request-Key': requestKey, ...(client === 'pda' ? { 'X-Client': 'pda' } : {}) },
+  })
+
+export interface MergeContainerCasesBody {
+  sourceContainerIds: number[]
+  locationId?: number | null
+  remark?: string
+  printLabel?: boolean
+}
+
+export interface MergeContainerCasesResult {
+  newContainerId: number
+  newBarcode: string
+  totalQty: number
+  productId: number
+  warehouseId: number
+  locationId: number | null
+  sources: Array<{ containerId: number; barcode: string; qty: number }>
+  printJobIds: number[]
+  noPrinterCount: number
+  renderFailedCount: number
+}
+
+/** 同仓多箱合并整件（多个普通整件 I → 1 个新整件 I，不依赖散件盒） */
+export const mergeContainersToCasesApi = async (
+  body: MergeContainerCasesBody,
+  requestKey: string,
+  client?: 'pda',
+  config?: AxiosRequestConfig,
+) =>
+  apiClient.post<MergeContainerCasesResult>('/inventory/containers/merge-cases', body, {
+    ...config,
+    skipGlobalError: true,
+    headers: { ...config?.headers, 'X-Request-Key': requestKey, ...(client === 'pda' ? { 'X-Client': 'pda' } : {}) },
+  })
+
+export interface PendingConfirmContainer {
+  containerId: number
+  barcode: string
+  containerKind: 'inventory' | 'plastic_box'
+  productId: number
+  productCode: string | null
+  productName: string | null
+  unit: string | null
+  qty: number
+  warehouseId: number
+  warehouseName: string | null
+  locationId: number | null
+  locationCode: string | null
+  sourceRefType: string | null
+  parentBarcode: string | null
+  latestPrintJobId: number | null
+  latestPrintStatus: number | null
+  createdAt: string
+}
+
+export interface ConfirmSplitBarcodeResult {
+  alreadyConfirmed: boolean
+  containerId: number
+  barcode: string
+  qty: number
+  unit: string | null
+  productId: number
+  warehouseId: number
+  locationId: number | null
+  locationCode: string | null
+  stockAfter?: number
+}
+
+/** 查询当前仓库范围内所有待扫码确认的拆合/还原新条码 */
+export const getPendingConfirmContainersApi = async (config?: AxiosRequestConfig) =>
+  apiClient.get<PendingConfirmContainer[]>('/inventory/containers/pending-confirm', {
+    ...config,
+    skipGlobalError: true,
+  })
+
+/** 扫码确认拆合/还原生成的新条码（待确认 → 正式生效在库） */
+export const confirmSplitBarcodeApi = async (
+  body: { barcode: string; locationId?: number | null },
+  config?: AxiosRequestConfig,
+) =>
+  apiClient.post<ConfirmSplitBarcodeResult>('/inventory/containers/confirm-barcode', body, {
+    ...config,
+    skipGlobalError: true,
+  })
+
+// ─── 散件盒作业流（批 A）：放货 / 还原整件 / 来源贡献 ─────────────────────────
 
 export interface PlasticBoxFillResult {
   sourceContainerId: number
@@ -192,11 +407,10 @@ export interface PlasticBoxFillResult {
   targetContainerId: number
   targetBarcode: string
   targetQtyAfter: number
-  mixedBatch: boolean
 }
 
 /**
- * 放货：把来源整件的**全部实存**倒入指定塑料盒（不设可选数量）。
+ * 放货：把来源整件的**全部实存**倒入指定散件盒（不设可选数量）。
  *
  * `client` 显式声明调用方：PDA 必须传 `'pda'`（后端按「带 X-Client: pda 或缺票即拒」
  * 校验设备与设备仓）；PC 走默认，保持普通路径（权限 + 数据范围）。
@@ -242,11 +456,9 @@ export const repackPlasticBoxApi = async (
 interface PlasticBoxSourcesResult {
   boxId: number
   barcode: string
-  mixedBatch: boolean
   sources: Array<{
     sourceContainerId: number
     sourceBarcode: string | null
-    sourceBatchNo: string | null
     contributedQty: number
   }>
 }
@@ -308,20 +520,9 @@ interface InventoryAgingReport {
   pagination: { page: number; pageSize: number; total: number }
   staleDays: number
 }
-export interface ExpiryAlert {
-  id: string
-  productId: number; productCode: string; productName: string; unit: string
-  articleNumber: string | null; spec: string | null; color: string | null
-  warehouseId: number; warehouseName: string
-  batchNo: string | null; expDate: string | null; remainingQty: number
-  daysToExpiry: number | null; expiryState: 'expired' | 'near_expiry' | 'ok'
-}
 
 export const getInventoryAgingApi = (p: { page?: number; pageSize?: number; keyword?: string; warehouseId?: number | null; staleDays?: number }) =>
   apiClient.get<InventoryAgingReport>('/inventory/aging', { params: p })
-
-export const getExpiryAlertsApi = (p: { warehouseId?: number | null; warnDays?: number }) =>
-  apiClient.get<{ warnDays: number; list: ExpiryAlert[] }>('/inventory/aging/expiry', { params: p })
 
 // ─── 库存初始化导入（POST /import/stock）────────────────────────────────────────────────
 

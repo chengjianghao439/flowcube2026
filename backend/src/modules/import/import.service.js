@@ -338,7 +338,7 @@ async function importSingleStockRow({
       return { ok: true }
     }
 
-    const { before, after, createdContainerId, primaryDeductContainerId } = await adjustContainerStock(connection, {
+    const { before, after, createdContainerId, createdBarcode, createdQty, primaryDeductContainerId, deducted } = await adjustContainerStock(connection, {
       productId: product.id,
       productName: product.name,
       warehouseId: +warehouseId,
@@ -350,6 +350,41 @@ async function importSingleStockRow({
       sourceRefNo: `IMP${batchId}`,
       remark: `库存Excel导入 第${rowIndex + 2}行`,
     })
+    const importLabelTargets = []
+    if (diff > 0 && createdContainerId && createdBarcode) {
+      importLabelTargets.push({
+        containerId: createdContainerId,
+        barcode: createdBarcode,
+        containerType: 1,
+        qty: createdQty || diff,
+        productName: product.name,
+        requestPurpose: 'initial',
+        jobUniqueKey: `import_in_${batchId}_${rowIndex}_${createdContainerId}`,
+      })
+    } else if (diff < 0 && Array.isArray(deducted)) {
+      for (const d of deducted) {
+        if (Number(d.remainingAfter) > 0) {
+          importLabelTargets.push({
+            containerId: d.containerId,
+            barcode: d.barcode,
+            containerType: d.containerType,
+            qty: d.remainingAfter,
+            productName: product.name,
+            requestPurpose: 'reprint',
+            jobUniqueKey: `import_out_${batchId}_${rowIndex}_${d.containerId}`,
+          })
+        }
+      }
+    }
+    if (importLabelTargets.length) {
+      const { enqueueQtyChangedContainerLabels } = require('../print-jobs/print-jobs.service')
+      await enqueueQtyChangedContainerLabels({
+        conn: connection,
+        warehouseId: +warehouseId,
+        createdBy: userId ?? null,
+        containers: importLabelTargets,
+      })
+    }
 
     const containerId = diff > 0 ? createdContainerId : primaryDeductContainerId
     const logType = diff > 0 ? 1 : 2

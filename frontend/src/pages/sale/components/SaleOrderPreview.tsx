@@ -51,7 +51,10 @@ export default function SaleOrderPreview({
           <SheetTitle className={`break-words text-base ${order?.orderNo ? 'text-doc-code' : ''}`}>{order?.orderNo ?? '销售订单'}</SheetTitle>
           <SheetDescription>订单快速预览 · 保留列表位置</SheetDescription>
           {workflow && (
-            <div><SoftStatusLabel label={workflow.label} tone={workflow.tone} /></div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <SoftStatusLabel label={workflow.label} tone={workflow.tone} />
+              {order?.isUrgent && <SoftStatusLabel label="加急" tone="danger" />}
+            </div>
           )}
         </SheetHeader>
         {navigation && <nav aria-label="连续浏览订单" className="flex items-center justify-between border-b px-6 py-2">

@@ -41,6 +41,8 @@ const {
   confirmPurchaseOrder,
   createInboundTaskFromPurchase,
   randomRef,
+  uploadSmokeShipPhoto,
+  confirmSmokeSplitBarcodes,
 } = require('./helpers/smokeTestKit')
 
 const INBOUND_QTY = 50
@@ -184,11 +186,17 @@ async function main() {
       [product.id, warehouse.id],
     )
     log.assert('调拨前存在可用源容器', !!srcContainerRow, JSON.stringify(srcContainerRow))
-    const splitResp = await http.post(`/api/inventory/containers/${srcContainerRow.id}/split`, {
-      token, json: { qty: TRANSFER_QTY },
+    const splitResp = await http.post(`/api/inventory/containers/${srcContainerRow.id}/split-cases`, {
+      token, json: { perBoxQty: TRANSFER_QTY, boxCount: 1 },
     })
-    await expectOk(log, splitResp, '拆分出调拨用容器成功')
-    const transferContainerBarcode = splitResp.data?.data?.newBarcode
+    await expectOk(log, splitResp, '拆分出调拨用整箱容器成功')
+    const transferContainerBarcode = splitResp.data?.data?.created?.[0]?.barcode
+    const splitConfirmResps = await confirmSmokeSplitBarcodes(
+      http,
+      (splitResp.data?.data?.created || []).map(c => c.barcode),
+      { token, headers: ctx.pdaHeaders() },
+    )
+    log.assert('拆箱新条码扫码确认生效', splitConfirmResps.length > 0 && splitConfirmResps.every(r => r.ok), JSON.stringify(splitConfirmResps.map(r => r.data)))
 
     // 目标仓需要一个可用库位供 PDA 扫码入库上架
     const [wh2LocResult] = await pool.query(
@@ -293,6 +301,12 @@ async function main() {
     await expectOk(log, prSplitResp, '拆分出采购退货用容器成功')
     const prContainerId = prSplitResp.data?.data?.newContainerId
     const prContainerBarcode = prSplitResp.data?.data?.newBarcode
+    const prConfirmResps = await confirmSmokeSplitBarcodes(
+      http,
+      (prSplitResp.data?.data?.pendingConfirmContainers || []).map(c => c.barcode),
+      { token, headers: ctx.pdaHeaders() },
+    )
+    log.assert('采购退货拆出条码扫码确认生效', prConfirmResps.length > 0 && prConfirmResps.every(r => r.ok), JSON.stringify(prConfirmResps.map(r => r.data)))
     // 关联采购单时退货明细须绑定原采购明细（sourceItemId），否则 createPR 400
     const [poItem] = await dbQuery(pool, 'SELECT id FROM purchase_order_items WHERE order_id=? AND product_id=? LIMIT 1', [mainPoId, product.id])
 
@@ -321,6 +335,7 @@ async function main() {
     })
     await expectOk(log, prScanResp, 'PDA 拣货扫码成功')
     await expectOk(log, await http.put(`/api/warehouse-tasks/${prTaskId}/ready`, { token, headers: ctx.pdaHeaders() }), '拣货收口成功（采购退货直接跳至待出库）')
+    await expectOk(log, await uploadSmokeShipPhoto(http, prTaskId, { token, headers: ctx.pdaHeaders() }), 'PDA 上传出库留证照片成功')
     await expectOk(log, await http.put(`/api/warehouse-tasks/${prTaskId}/ship`, { token, headers: ctx.pdaHeaders() }), 'PDA 出库成功')
     log.assert(`采购退货后 quantity = ${qtyBeforePR - PR_QTY}`, (await stockQty(pool, product.id, warehouse.id)).quantity === qtyBeforePR - PR_QTY)
     // ★ 决策2：采购退货冲减应付后，confirm_status 被打回 0（金额已变，须财务重新确认才能再付款）
@@ -354,12 +369,14 @@ async function main() {
       json: { productId: Number(product.id), packages: [{ qty: SR_QTY }] },
     })
     await expectOk(log, srReceiveResp, 'PDA 收货成功')
-    const srContainerId = srReceiveResp.data?.data?.containers?.[0]?.containerId
 
-    await expectOk(log, await http.post(`/api/return-tasks/${srTaskId}/check`, {
+    const srCheckResp = await http.post(`/api/return-tasks/${srTaskId}/check`, {
       token, headers: ctx.pdaHeaders(),
       json: { productId: Number(product.id), passedQty: SR_QTY },
-    }), 'PDA 质检成功')
+    })
+    await expectOk(log, srCheckResp, 'PDA 质检成功')
+    const srContainerId = (srCheckResp.data?.data?.containers || []).find(c => Number(c.status) === 4)?.containerId
+      || srReceiveResp.data?.data?.containers?.[0]?.containerId
 
     await expectOk(log, await http.post(`/api/return-tasks/${srTaskId}/putaway`, {
       token, headers: ctx.pdaHeaders(),

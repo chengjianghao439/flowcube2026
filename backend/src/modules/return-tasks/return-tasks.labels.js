@@ -13,6 +13,7 @@ async function queueReturnLabels(conn, { taskId, warehouseId, productName, conta
       createdBy: userId ?? null,
       requestPurpose: 'initial',
       jobUniqueKey: `return_${phase}:${taskId}:${container.containerId}:${container.status}:${container.qty}`,
+      manualHold: true,
     })
     // unprintable：没有可用打印机，只留下打印记录（打印记录页可见、可补打）
     if (job?.id && !job.unprintable) printJobIds.push(Number(job.id))

@@ -2,7 +2,7 @@ import { QueryErrorState } from '@/components/shared/QueryErrorState'
 /**
  * BaseCrudPage — 基础资料 CRUD 列表页共享骨架
  *
- * 封装基础资料页（承运商/客户/供应商/仓库/库位/费用类别/塑料盒/货架/分拣格等）
+ * 封装基础资料页（承运商/客户/供应商/仓库/库位/费用类别/散件盒/货架/分拣格等）
  * 高度重复的「列表 + 操作列(编辑/删除) + 新增/编辑弹窗 + 删除确认」结构。
  *
  * 各页差异：
@@ -64,7 +64,7 @@ interface Props<T extends RowLike> {
   renderRowExtra?: (row: T) => ReactNode
   /**
    * 完全自定义整列操作（替代默认的「编辑 + 删除」操作列）。
-   * 仅当操作列结构差异很大（如塑料盒的「详情」主操作 + 条件删除、分拣格的「释放」主操作）时使用；
+   * 仅当操作列结构差异很大（如散件盒的「详情」主操作 + 条件删除、分拣格的「释放」主操作）时使用；
    * 编辑/删除确认仍由组件统一处理，通过 helpers 触发。
    */
   renderActions?: (row: T, helpers: { openEdit: (row: T) => void; openDelete: (row: T) => void }) => ReactNode

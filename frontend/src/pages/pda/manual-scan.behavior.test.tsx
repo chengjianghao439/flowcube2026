@@ -35,7 +35,15 @@ type Reply = (config: InternalAxiosRequestConfig) => unknown | Promise<unknown>
 let lookup: Reply, write: Reply, receipt: Reply, task: Reply, todos: Reply
 const source = { containerId: 11, barcode: 'I000011', productId: 3, warehouseId: 8, warehouseName: '测试仓', productName: '测试商品', productCode: 'P003', remainingQty: 10, containerKind: 'inventory', containerStatus: 'stored' }
 const product = { taskId: 7, itemId: 9, taskNo: 'WT007', productCode: 'P003', productName: '测试商品', sortableQty: 2, unit: '个', sortingBinCode: 'A01' }
-const parcel = { warehouseTaskId: 7, taskNo: 'WT007', customerName: '合成客户', warehouseName: '测试仓', warehouseTaskStatus: 6, packages: [] }
+const parcel = {
+  warehouseTaskId: 7,
+  taskNo: 'WT007',
+  customerName: '合成客户',
+  warehouseName: '测试仓',
+  warehouseTaskStatus: 6,
+  packages: [],
+  shipPhotos: [{ id: 1, taskId: 7, saleOrderId: null, warehouseId: 8, mimeType: 'image/jpeg', byteSize: 1024, sha256: 'sha-1', remark: null, uploadedBy: 1, uploadedByName: '测试', createdAt: '2026-12-09T00:00:00.000Z' }],
+}
 const notFound = '未找到可用的库存条码，请核对条码后重试'
 function rejected(config: InternalAxiosRequestConfig, status = 404, message = '库存条码不存在或已失效', code = 'INVENTORY_BARCODE_NOT_FOUND'): never {
   throw new AxiosError('Request failed', 'ERR_BAD_REQUEST', config, undefined, { config, status, statusText: 'Rejected', headers: {}, data: { success: false, message, code } })
@@ -92,6 +100,10 @@ beforeEach(() => {
     else if (config.url?.startsWith('/system/request-status/')) data = await receipt(config)
     else if (config.url === '/warehouse-tasks/7') data = await task(config)
     else if (config.url === '/warehouse-tasks/7/pick-suggestions') data = { items: [] }
+    else if (config.url?.includes('/ship-photos/') && config.url.endsWith('/image')) {
+      return { config, data: new Blob(['img'], { type: 'image/jpeg' }), status: 200, statusText: 'OK', headers: {} }
+    }
+    else if (config.url === '/inventory/query-by-location') data = null
     else if (config.method === 'put' || config.method === 'post') data = await write(config)
     else if (config.url === '/sorting-bins/scan' || config.url === '/inventory/query-by-barcode' || config.url?.startsWith('/inventory/containers/barcode/') || config.url?.startsWith('/packages/barcode/')) data = await lookup(config)
     else throw Error(`禁止未声明的网络端点 ${config.method} ${config.url}`)
@@ -113,7 +125,7 @@ const pages = [
   { name: '放货来源', page: <Fill />, code: 'I000011', result: source },
 ]
 async function mountPick() {
-  task = () => ({ id: 7, taskNo: 'WT007', status: 2, statusName: '待拣货', items: [{ id: 9, productId: 3, requiredQty: 2, pickedQty: 0 }] })
+  task = () => ({ id: 7, taskNo: 'WT007', status: 2, statusName: '待拣货', items: [{ id: 9, productId: 3, requiredQty: 10, pickedQty: 0 }] })
   await mount(<Routes><Route path="/pda/task/:id" element={<Pick />} /></Routes>, '/pda/task/7')
 }
 test('拣货：手输UITEST123格式拒绝后顶部反馈，原码保留并聚焦全选', async () => {
@@ -244,7 +256,7 @@ test('分拣恢复入口挂载前手输已只读，不能以只读作为可点�
 test.each([
   { name: '拆分待上架', page: <Split />, result: { ...source, containerStatus: 'waiting_putaway' }, message: '待上架' },
   { name: '拆分任务锁定', page: <Split />, result: { ...source, lockedByTaskId: 5 }, message: '锁定' },
-  { name: '拆分固定方向', page: <Split fixedMode="repack" />, result: source, message: '须扫塑料盒' },
+  { name: '拆分固定方向', page: <Split fixedMode="repack" />, result: source, message: '须扫散件盒' },
   { name: '放货来源为盒', page: <Fill />, result: { ...source, containerKind: 'plastic_box' }, message: '不能作为放货来源' },
   { name: '放货来源无余量', page: <Fill />, result: { ...source, remainingQty: 0 }, message: '已无余量' },
 ])('$name：HTTP成功但业务拒绝仍保留手输', async ({ page, result, message }) => {
@@ -254,11 +266,11 @@ test.each([
   await retained(input, 'I000011')
 })
 
-test('放货目标不是塑料盒时保留目标手输，来源不丢失', async () => {
+test('放货目标不是散件盒时保留目标手输，来源不丢失', async () => {
   lookup = () => source; await mount(<Fill />)
   await enter(await inputBarcode('I000011'))
   const input = await inputBarcode('I000012'); await enter(input)
-  expect(host.querySelector('[role="alert"]')?.textContent).toContain('目标必须是塑料盒')
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('目标必须是散件盒')
   expect(host.textContent).toContain('来源：I000011'); await retained(input, 'I000012')
 })
 

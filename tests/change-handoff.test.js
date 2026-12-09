@@ -49,11 +49,11 @@ test('分拣交接的普通商品查询只在当前仓库范围及交接任务�
     if (sql.includes('AS labelTotal')) return [[{ labelTotal: 0 }]]
     if (sql.includes('AS wholeConfirmed')) return [[]]
     assert.match(sql, /wt\.warehouse_id IN \(\?\)/)
-    const fuzzy = sql.includes('wti.product_code LIKE')
-    const [code, warehouseIds, taskId] = fuzzy ? params.slice(1) : params
+    const byProduct = sql.includes('p.barcode = ?') || sql.includes('wti.product_code LIKE')
+    const [code, warehouseIds, taskId] = byProduct ? params.slice(1) : params
     assert.deepEqual(Array.from(warehouseIds), [2])
     if (taskId !== undefined) assert.match(sql, /wt\.id = \?/)
-    if (!fuzzy && code === 'prefix-P001') return [[]]
+    if (!byProduct && code === 'prefix-P001') return [[]]
     return [matched.filter(row => warehouseIds.includes(row.warehouse_id)
       && (taskId === undefined || row.task_id === taskId))]
   } }

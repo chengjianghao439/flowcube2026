@@ -240,7 +240,7 @@ export default function ProfitAnalysisPage() {
             emptyText="暂无符合条件的滞销库存"
             onRowDoubleClick={canOpen('/inventory/overview') ? row => openPath(row.path, `${row.name}·库存`) : undefined}
           />
-          {canOpen('/reports/inventory-aging') && <Button className="mt-3" variant="outline" onClick={() => openPath('/reports/inventory-aging', '存放时长与滞销')}>按仓库查看存放时长与效期</Button>}
+          {canOpen('/reports/inventory-aging') && <Button className="mt-3" variant="outline" onClick={() => openPath('/reports/inventory-aging', '存放时长与滞销')}>按仓库查看存放时长与滞销</Button>}
         </KeepAliveSection> },
       ]} />
 

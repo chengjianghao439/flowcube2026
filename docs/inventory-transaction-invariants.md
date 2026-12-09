@@ -1,5 +1,13 @@
 # 库存 / 事务 / 幂等不变量
 
+### 2026-12-09 PDA 强闭环加固：调拨在途拆分拦截、空盒可复用、打包重开清核验与移库幂等
+
+- **调拨在途严禁拆合确认**：`inventory.split.js` 的 `listPendingConfirmContainersOp` 增加 `AND c.transfer_order_id IS NULL` 排除调拨在途箱；`containerEngine.js` 的 `confirmSplitContainer` 明确拒绝 `c.transfer_order_id != null`（`409 CONTAINER_IN_TRANSFER`），确认转 `ACTIVE` 时同步清零 `overdue_notified_at` / `overdue_escalated_at`，并在已确认幂等分支校验 `source_type === 'container_split'`，杜绝跨源误认。
+- **可复用空散件盒与跨权限扫码查询**：`inventory.service.js` 的 `getContainerByBarcode` 放行 `status = 2` 的可复用空散件盒（返回 `containerStatus: 'empty'`）并补返 `transferOrderId` / `sourceType` / `sourceRefId`；`GET /inventory/containers/barcode/:bc` 与 `GET /locations/code/:code` 改为 `requireAnyPermission` 覆盖各 PDA 单岗位权限，同时 `locations` 支持 `?warehouseId=` 与用户范围求交。
+- **批量移库原子幂等与范围前置复核**：`inventory.service.js` `assignContainersLocationBatch` 在按 `id ASC` 锁齐全部容器后，**先执行仓库范围（`assertInScope`）与设备仓核验，再调用 `beginResourceOperationRequest(..., { action: 'inventory.batch-move', resourceId: locationId })`** 与 `completeOperationRequest`；`system.controller.js` 回执查询同步校验 `warehouseId` 范围，确保范围被撤销后重放仍返回 `403 WAREHOUSE_SCOPE_DENIED`。
+- **装箱重开清除出库核验与旧标作废**：迁移 `326_packages_ship_verified_at.sql` 为 `packages` 幂等新增 `ship_verified_at` / `ship_verified_by`；`packages.service.js` 的 `addItem` / `removeItem` 在 `status = 2`（已完成箱）变更明细时自动将箱态重开回 `status = 1`、清空 `ship_verified_at` / `ship_verified_by` 并作废该箱全部 `status IN (0, 1, 4)` 的旧箱贴打印任务；`assertTaskPackagingClosure(..., { requireShipVerified: true })` 在打包出库事务内强制校验全部已完成箱均已服务端扫码核验（否则 `409 PACKAGES_SHIP_UNVERIFIED`）。
+- **分拣格锁后强校验与盘点账面分母**：`warehouse-tasks.sort.js` 核验商品码分拣传入的 `binCode` 与已分配分拣格一致且拦截 `nextSortedQty < sorted_qty`（`409 SORT_QTY_REGRESSION`）；`stockcheck.service.js` 统计 `book_container_count` / `book_loose_box_count` 补齐 `AND c.remaining_qty > 0`（保持 `locked_by_task_id IS NULL`）。
+
 ### 2026-12-08 执行期改单申请与 PDA 审批锁序及原子性
 
 - `sale.adjustment-requests.js` `submitAdjustmentRequest` 严格按 `sale_orders X → warehouse_tasks X → sale_order_adjustment_requests X → sale_customers X（增额预检）` 锁序写入申请单并置 `warehouse_tasks.adjustment_requested_at = NOW()`；`approveAdjustmentRequest` 在同一事务内按 `sale_orders X → warehouse_tasks X → sale_order_adjustment_requests X` 加锁后临时清挂起并调用 `executeAdjustmentWithConn(..., { approvedByPdaRequest: true })` 复用既有改单引擎与锁序，任一步失败（含库存/授信/状态变化）整笔回滚，保持申请待审批与任务挂起；若需物理拆箱/归还则在同事务内重新置回 `adjustment_requested_at`。
@@ -85,9 +93,7 @@
 ## 2026-09-29 批 A：塑料盒作业流（放货 / 同商品混批 / 还原整件）
 
 - **守恒**：放货（整件 → 盒）与还原整件（盒 → 若干整件码）都只改变「货在哪只容器里」，`inventory_stock` 的 ACTIVE 合计恒不变；`smoke:plastic-box-batch-a` 逐笔断言汇总守恒。
-- **混合标识不得冒充单一批次**：`is_mixed_batch=1` 的盒/码必须清掉 `batch_no` / `mfg_date` / `exp_date`（那些值已不代表整盒）。传递规则：空盒承接来源身份（来源为混合 ⇒ 三项全空并置 1，否则承接来源三项并置 0）；非空目标只要本次真混批、或来源/目标任一侧本就是混合，就置 1 且**不得被清回 0**；混合盒还原出的码仍是混合来源（两跳继承）。
-- **混批放行只认到期事实**：放行闸看 `exp_date`，**不看** `batch_no` / `mfg_date`（那是批次信息，不是保质期依据）。本作业流不管理保质期，但任一侧携带真实 `exp_date` 时仍拒绝并入——盒上那个到期日一旦不再代表整盒，出库 FEFO 排序与效期告警都会读错。
-- **空盒必须完整重置批次/日期**：`repack` 把盒清空时只改 `remaining_qty` / `status`，**不重写** `batch_no` / `mfg_date` / `exp_date`（那是「货走了」而非「盒换了身份」）。因此**再往空盒装货时**必须由 `splitContainer` 的空盒分支**覆盖**这三项，否则「曾装过带效期货的空盒」会残留旧效期并被后续误读。
+- **批次/效期已退役（2026-12-08）**：系统已彻底移除库存批次管理、保质期/有效期采集、混批标识传递与效期并盒拦截；`deductFromContainers` / `deductFromTaskLockedContainers` 与拣货推荐改为纯 **FIFO**（`created_at ASC, id ASC`），同商品同仓整件可自由并入同一塑料盒。历史数据库列（`batch_no`、`mfg_date`、`exp_date`、`is_mixed_batch`、`batch_managed`、`shelf_life_days`）保留不删列，运行时不再读写。
 - **幂等按目标容器绑定**：`fill` / `repack` 的资源级幂等 action 形如 `plastic_box.<动作>.<盒 id>`，同键重放返回原回执（不重复建码、不重复建打印任务）。**范围（仓库）校验必须先于重放判断**——否则同键重放可绕过权限拿到结果。
 - **设备仓只在 PDA 分支生效**（`pdaSessionOptional`，判据以代码为准）：**带 `X-Client: pda` 或携带 `X-PDA-Session`，任一成立即走完整设备闸**（校验票据有效、未吊销、未过期、设备未停用、未换仓、与当前账号一致）；**带 PDA 标记却缺票必须拒绝**（不能当 PC 放行）；**两者都没有才是纯 PC 路径**（走权限 + 仓库数据范围，`req.pda = null`）。走设备闸时业务层还须把**设备绑定仓**与目标盒所属仓比对。
   > 注：该闸只保证「票有效」，**不自动核对目标任务仓**——跨仓比对必须在业务服务层显式做。
@@ -95,7 +101,7 @@
 
 ## 2026-10-04 R7：普通拆分原回执
 
-`inventory.container.split.<来源ID>` 使用原资源幂等工具，库存、标签任务及来源余量/新码/目标别名/打印结果快照同事务提交。范围和设备仓先于重放；锁顺序仍维度→容器，锁后核当前维度未变化。PDA 仅部分量、旧 PC 合法全量的差异保持；目标等于来源在引擎第一处写入之前拒绝，不能先扣再往同一行加。数量、个体、任务锁、效期、混批及缓存同步规则不变。历史查询核原流水仓，不以调拨后的当前仓否定历史；本轮只有离线边界证据，真实 MySQL 锁等待/回滚/重放并发和打印仍待验收。
+`inventory.container.split.<来源ID>` 使用原资源幂等工具，库存、标签任务及来源余量/新码/目标别名/打印结果快照同事务提交。范围和设备仓先于重放；锁顺序仍维度→容器，锁后核当前维度未变化。PDA 仅部分量、旧 PC 合法全量的差异保持；目标等于来源在引擎第一处写入之前拒绝，不能先扣再往同一行加。数量、个体、任务锁及缓存同步规则不变（批次/效期拦截已于 2026-12-08 退役）。历史查询核原流水仓，不以调拨后的当前仓否定历史；本轮只有离线边界证据，真实 MySQL 锁等待/回滚/重放并发和打印仍待验收。
 
 写事务重放在已持维度和来源容器锁之后，以 `currentRead: true` 调用领域核验，原流水与容器身份使用 `FOR SHARE` 当前读。初始非锁维度读可能已建立 RR 快照，不能再用该旧快照核等锁期间另一请求提交的新流水和新容器；不为解决可见性提前锁来源容器，也不修改隔离级别。本人独立结果查询不传该选项，仍核原操作仓/身份且不加库存锁。离线夹具只模拟快照/等锁边界，实际 MySQL 并发仍待验。
 
@@ -439,3 +445,8 @@ confirmContainerReturn仍按既有维度→容器锁序，锁后复核当前容�
   - `confirmPR`：`purchase_orders (FOR SHARE)` → `purchase_returns (FOR UPDATE)` → `assertQtyPrecision`（批量商品策略）→ `inventory_stock` → `stock_reservations`（`ref_type = 'purchase_return'`）。
 - **出库与盘点/报废成本快照**：迁移 `318` 新增 `warehouse_task_items.unit_cost_snapshot`、`inventory_check_items.unit_cost_snapshot` 与 `disposal_scrapped.unit_cost_snapshot`。分批发货时 `sale_order_items.cost_snapshot` 按所有已确认出库任务（`wt.status = 7`）的实发量加权平均重算；盘点提交与报废执行各自冻结不含税纯成本快照（不以售价充当成本）。
 - **处置关联流水保留期豁免**：`scheduler.js` 清理 180 天前 `inventory_logs` 时排除被 `ACTIVE` 状态 `disposal_handling_links` 引用的流水记录，防止未终结处置单的实扣证据被提前清理。回归见 `tests/procurement-sale-synergy-guards.test.js`。
+
+## 2026-12-09 出库留证照片与按库位盘点数据边界（迁移 327 / 328）
+
+- **迁移 `327_warehouse_task_ship_photos.sql`**：新增独立表 `warehouse_task_ship_photos`（`MEDIUMBLOB` 存压缩位图，唯一键 `(task_id, sha256)` 保证同图幂等上传），普通任务列表/详情查询不读 `photo_data`；上传仅接受经魔术字节校验的 JPEG/PNG/WebP（≤5MB，拒绝 SVG），二进制输出强制 `X-Content-Type-Options: nosniff` 与 `Content-Security-Policy: sandbox`；全部读写删均经 `assertTaskScope` 校验用户仓库范围与 PDA 设备绑定仓库，出库事务内在锁任务后执行 `assertTaskShipPhotoClosure` 强校验（回归 `tests/ship-photo-closure.test.js`）。
+- **迁移 `328_stockcheck_location_scope.sql`**：`inventory_checks` 新增 `scope_location_ids_json`，`inventory_check_item_containers` 新增 `scanned_location_id` / `expected_location_id` / `location_mismatch` 与索引 `idx_icic_mismatch`；按库位盘点提交沿用资源级幂等 `stockcheck.loc-scan.<盘点单ID>`，严格在 `inventory_checks FOR UPDATE` 校验用户范围与非空设备仓后才进入回放与写入，并保持 `locked_by_task_id IS NULL` 口径，不直接改写 `inventory_containers.location_id`（串位归正仍走正规移库流程）。

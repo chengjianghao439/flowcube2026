@@ -12,20 +12,20 @@ import { getContainerByBarcodeApi, getContainerLogsApi, type ContainerLogItem } 
 import { formatDisplayDateTime } from '@/lib/dateTime'
 
 /**
- * 批次追溯：按库存条码（I…）或塑料盒条码（B…）查容器的来源与去向时间线。
+ * 批次追溯：按库存条码（I…）或散件盒条码（B…）查容器的来源与去向时间线。
  * 复用容器条码解析 + 单容器流水两个既有接口，个体容器的追溯能力由此承接
  * （原序列号追溯页，设计文档 13）。不用 /inventory/trace/:productId——
  * 它只按数字商品 ID 查，且返回批量容器链，与本页"查一个条码的来龙去脉"不符。
  */
 
 function ContainerBlock({ data }: { data: Awaited<ReturnType<typeof getContainerByBarcodeApi>> }) {
-  const containerKind = data.containerKind === 'plastic_box' ? '塑料盒' : '库存条码'
+  const containerKind = data.containerKind === 'plastic_box' ? '散件盒' : '库存条码'
   return (
     <div className="rounded-lg border bg-card p-4">
       <div className="mb-3 flex items-center justify-between">
         <div className="flex items-center gap-3">
           <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-primary/10">
-            {/* 库存容器 vs 塑料盒用不同图标，但加载同一个条码信息 */}
+            {/* 库存容器 vs 散件盒用不同图标，但加载同一个条码信息 */}
             <ContainerKindIcon kind={data.containerKind} />
           </div>
           <div>
@@ -106,7 +106,7 @@ export default function TracePage() {
   async function handleTrace(code = barcode.trim()) {
     if (loading) return
     if (!code) {
-      toast.warning('请输入库存条码或塑料盒条码')
+      toast.warning('请输入库存条码或散件盒条码')
       return
     }
     setLoading(true)
@@ -131,17 +131,17 @@ export default function TracePage() {
     <div className="space-y-4">
       <PageHeader
         title="批次追溯"
-        description="按库存或塑料盒条码追踪流转记录。"
+        description="按库存或散件盒条码追踪流转记录。"
       />
 
       <FilterCard>
         <div className="w-full max-w-[420px]">
           <Input
-            placeholder="输入库存条码（如 I000001）或塑料盒条码"
+            placeholder="输入库存条码（如 I000001）或散件盒条码"
             value={barcode}
             onChange={(e) => setBarcode(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && handleTrace()}
-            className="w-full font-mono" aria-label="库存或塑料盒条码"
+            className="w-full font-mono" aria-label="库存或散件盒条码"
           />
         </div>
         <Button onClick={() => void handleTrace()} loading={loading} disabled={loading}>
@@ -185,7 +185,7 @@ export default function TracePage() {
       {!container && !error && !loading && (
         <EmptyState
           icon={<Package className="h-8 w-8" aria-hidden="true" />}
-          description="输入条码开始追溯。可按扫描枪扫码，或手动输入库存条码 / 塑料盒条码。"
+          description="输入条码开始追溯。可按扫描枪扫码，或手动输入库存条码 / 散件盒条码。"
           className="rounded-lg border border-dashed bg-card"
         />
       )}

@@ -128,7 +128,7 @@ test('仓库规则：普通大箱严禁直接散拣，必须拦截并引导先�
     (e) => e.statusCode === 400
       && e.code === 'WHOLE_CASE_PARTIAL_PICK_FORBIDDEN'
       && e.message.includes('普通大箱不可直接散拣')
-      && e.message.includes('塑料盒'),
+      && e.message.includes('散件盒'),
   )
 
   // 整箱拿走（qty === remaining_qty）：正常走整箱锁定
@@ -147,20 +147,20 @@ test('塑料盒（container_type=2）照常支持即时扣盒拆出取货码且�
   // 普通大箱试图调用塑料盒拆取函数必须被拒绝
   const wholeCaseConn = buildMockConn({
     id: 101, barcode: 'I001', container_type: 1, remaining_qty: 100,
-    status: 1, unit: '个', is_mixed_batch: 0, batch_no: 'B1', mfg_date: null, exp_date: null,
+    status: 1, unit: '个',
     product_id: 10, warehouse_id: 2, locked_by_task_id: null,
   })
   await assert.rejects(
     engine.extractFromPlasticBoxToTask(wholeCaseConn, {
       taskId: 77, boxContainerId: 101, productId: 10, warehouseId: 2, qty: 2,
     }),
-    (e) => e.statusCode === 404 && e.message.includes('塑料盒不存在'),
+    (e) => e.statusCode === 404 && e.message.includes('散件盒不存在'),
   )
 
   // 塑料盒部分/全量取货照常可用，且保持塑料盒不锁定、总库存守恒
   const boxRow = {
     id: 201, barcode: 'B202612070001', container_type: 2, remaining_qty: 5,
-    status: 1, unit: '个', is_mixed_batch: 1, batch_no: null, mfg_date: null, exp_date: null,
+    status: 1, unit: '个',
     product_id: 10, warehouse_id: 2, locked_by_task_id: null,
   }
   const conn = buildMockConn(boxRow)
@@ -168,7 +168,6 @@ test('塑料盒（container_type=2）照常支持即时扣盒拆出取货码且�
     taskId: 77, boxContainerId: 201, productId: 10, warehouseId: 2, qty: 5,
   })
   assert.equal(res.boxRemainingAfter, 0)
-  assert.equal(res.mixedBatch, true)
   const updateBox = conn.calls.find((c) => c.sql.startsWith('UPDATE inventory_containers SET remaining_qty = ?, status = ? WHERE id = ?'))
   assert.deepEqual(Array.from(updateBox.params), [0, 2, 201])
 })

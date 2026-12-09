@@ -10,6 +10,31 @@ export interface CheckItem {
   /** PDA 扫码盘点行：实盘数由扫码集派生，ERP 手填锁定 */
   scanDriven?: boolean
   scannedContainerCount?: number
+  mismatchCount?: number
+}
+
+export interface StockCheckScopeLocation {
+  id: number
+  code: string
+  name: string | null
+}
+
+export interface StockCheckMismatchRecord {
+  id: number
+  checkItemId: number
+  containerId: number
+  barcode: string
+  productId: number
+  productCode: string
+  productName: string
+  unit: string
+  countedQty: number
+  expectedLocationId: number | null
+  expectedLocationCode: string | null
+  scannedLocationId: number | null
+  scannedLocationCode: string | null
+  scannedByName: string | null
+  createdAt: string
 }
 
 export interface StockCheck {
@@ -18,19 +43,22 @@ export interface StockCheck {
   warehouseId: number
   warehouseName: string
   checkType: 1 | 2
-  scopeType: 'abc' | 'zone' | 'manual' | null
+  scopeType: 'abc' | 'zone' | 'manual' | 'location' | null
   scopeValue: string | null
-  status: 1 | 2 | 3
+  sourceType?: 'manual' | 'cycle' | 'shortage_review' | string
+  status: 0 | 1 | 2 | 3
   statusName: string
   remark?: string
   operatorId: number
   operatorName: string
   createdAt: string
+  scopeLocations?: StockCheckScopeLocation[]
+  mismatchRecords?: StockCheckMismatchRecord[]
   items?: CheckItem[]
 }
 export interface CreateCheckParams {
   warehouseId: number; warehouseName: string; remark?: string
-  checkType?: 1 | 2; scopeType?: 'abc' | 'zone' | 'manual' | null; scopeValue?: string | null; productIds?: number[]
+  checkType?: 1 | 2; scopeType?: 'abc' | 'zone' | 'manual' | 'location' | null; scopeValue?: string | null; productIds?: number[]; locationIds?: number[]
 }
 export interface AbcClassRow {
   warehouseId: number; warehouseName: string; productId: number; productCode: string; productName: string
@@ -64,9 +92,17 @@ export interface PendingScanCheck {
   checkNo: string
   warehouseId: number
   warehouseName: string
+  checkType?: 1 | 2
+  scopeType?: 'abc' | 'zone' | 'manual' | 'location' | null
+  scopeValue?: string | null
+  sourceType?: 'manual' | 'cycle' | 'shortage_review' | string
+  operatorName?: string | null
+  remark?: string | null
   createdAt: string
   itemCount: number
   pendingCount: number
+  totalBookQty?: number
+  firstProductName?: string | null
 }
 
 /** 某行已扫的一个容器 */
@@ -77,6 +113,58 @@ interface ScanEntry {
   countedQty: number
   /** 单件库存条码（一件一码）：扫到即计 1，无数量录入 */
   individual: boolean
+  /** 条码类型：plastic_box=散件盒（盘点必须现场清点手动输入），inventory=整件库存条码 */
+  containerKind?: 'inventory' | 'plastic_box'
+  locationCode?: string | null
+  scannedLocationId?: number | null
+  scannedLocationCode?: string | null
+  expectedLocationId?: number | null
+  expectedLocationCode?: string | null
+  locationMismatch?: boolean
+}
+
+export interface ScopeLocationExpectedContainer {
+  containerId: number
+  barcode: string
+  productId: number
+  productCode: string
+  productName: string
+  unit: string
+  remainingQty: number
+  individual: boolean
+  containerKind: 'inventory' | 'plastic_box'
+}
+
+export interface ScanCheckScopeLocation {
+  id: number
+  code: string
+  name: string | null
+  expectedContainers: ScopeLocationExpectedContainer[]
+}
+
+export interface SaveLocationScansResult {
+  locationId: number
+  locationCode: string
+  savedCount: number
+  affectedItems: number
+  mismatchCount: number
+  mismatches: Array<{
+    barcode: string
+    productCode: string
+    productName: string
+    expectedLocationCode: string | null
+    scannedLocationCode: string
+    countedQty: number
+  }>
+  outOfScopeContainers: Array<{
+    containerId: number
+    barcode: string
+    productId: number
+    productCode: string
+    productName: string
+    expectedLocationCode: string | null
+    locationMismatch: boolean
+  }>
 }
 
 /** PDA 扫码盘点作业页：某盘点单的明细行 */
@@ -85,11 +173,16 @@ export interface ScanCheckItem {
   productId: number
   productCode: string
   productName: string
+  articleNumber?: string | null
+  spec?: string | null
+  color?: string | null
   unit: string
   bookQty: number
   actualQty: number | null
   bookContainerCount: number
+  bookLooseBoxCount?: number
   scannedContainerCount: number
+  locations?: string[]
   scans: ScanEntry[]
 }
 export interface ScanCheckDetail {
@@ -98,5 +191,12 @@ export interface ScanCheckDetail {
   warehouseId: number
   warehouseName: string
   status: number
+  checkType?: 1 | 2
+  scopeType?: 'abc' | 'zone' | 'manual' | 'location' | null
+  scopeValue?: string | null
+  sourceType?: 'manual' | 'cycle' | 'shortage_review' | string
+  remark?: string | null
+  mismatchCount?: number
+  scopeLocations?: ScanCheckScopeLocation[]
   items: ScanCheckItem[]
 }

@@ -2,7 +2,7 @@ const { sanitizeZplValue } = require('./labelZpl')
 
 function buildContainerLabelKind(containerCode) {
   const code = String(containerCode ?? '').toUpperCase()
-  if (code.startsWith('B')) return '塑料盒'
+  if (code.startsWith('B')) return '散件盒'
   return '库存'
 }
 
@@ -62,7 +62,7 @@ function buildPlasticBoxLabelZpl({ container_code, product_name }) {
   const name = sanitizeZplValue(product_name)
     .slice(0, 32)
     .replace(/[^\x20-\x7E一-鿿]/g, '?')
-  return `^XA^CI28^LH0,0^FO32,24^BY2^BCN,70,Y,N,N^FD${code}^FS^FO32,108^A0N,24,24^FD${name}^FS^FO32,148^A0N,24,24^FD塑料盒^FS^XZ`
+  return `^XA^CI28^LH0,0^FO32,24^BY2^BCN,70,Y,N,N^FD${code}^FS^FO32,108^A0N,24,24^FD${name}^FS^FO32,148^A0N,24,24^FD散件盒^FS^XZ`
 }
 
 function buildProductLabelZpl({ product_code, product_name, spec, unit, price }) {

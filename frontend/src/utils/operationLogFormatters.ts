@@ -158,7 +158,7 @@ const BUSINESS_ENDPOINT_LABELS: Array<[RegExp, string]> = [
   [/^\/api\/stockcheck(?:\/|$)/, '盘点单'],
   [/^\/api\/inventory(?:\/|$)/, '库存'],
   [/^\/api\/containers?(?:\/|$)/, '库存条码'],
-  [/^\/api\/plastic-boxes(?:\/|$)/, '塑料盒'],
+  [/^\/api\/plastic-boxes(?:\/|$)/, '散件盒'],
   [/^\/api\/products?(?:\/|$)/, '商品'],
   [/^\/api\/customers?(?:\/|$)/, '客户'],
   [/^\/api\/suppliers?(?:\/|$)/, '供应商'],

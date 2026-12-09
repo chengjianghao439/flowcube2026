@@ -16,7 +16,7 @@ import { toast } from '@/lib/toast'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
-import { useCheckDetail, useUpdateCheckItems, useSubmitCheck, useRefreshCheckItem, useCancelCheck } from '@/hooks/useStockCheck'
+import { useCheckDetail, useUpdateCheckItems, useSubmitCheck, useRefreshCheckItem, useConfirmCheckDraft, useRemoveCheckDraftItem, useCancelCheck } from '@/hooks/useStockCheck'
 import { useProductQtyPolicies } from '@/hooks/useProductQtyPolicies'
 import { qtyStep } from '@/lib/qtyStep'
 import { confirmDirtyLeave } from '@/lib/unsavedChanges'
@@ -40,11 +40,12 @@ function showActionError(error: unknown) {
 export default function CheckDetailDialog({ open, onClose, checkId }: Props) {
   const visible = useSectionActive()
   const { can } = usePermission()
+  const canCreate = can(PERMISSIONS.STOCKCHECK_CREATE)
   const canUpdate = can(PERMISSIONS.STOCKCHECK_UPDATE)
   const canSubmit = can(PERMISSIONS.STOCKCHECK_SUBMIT)
   const canCancel = can(PERMISSIONS.STOCKCHECK_CANCEL)
-  const permissions = useRef({ update: canUpdate, submit: canSubmit, cancel: canCancel })
-  permissions.current = { update: canUpdate, submit: canSubmit, cancel: canCancel }
+  const permissions = useRef({ create: canCreate, update: canUpdate, submit: canSubmit, cancel: canCancel })
+  permissions.current = { create: canCreate, update: canUpdate, submit: canSubmit, cancel: canCancel }
   const submitting = useRef(false)
   const formRef = useRef<HTMLDivElement>(null)
   const errorPrefix = useId()
@@ -55,13 +56,21 @@ export default function CheckDetailDialog({ open, onClose, checkId }: Props) {
   visibleId.current = open && visible ? checkId : null
   const currentEditableId = useRef<number | null>(null)
   currentEditableId.current = visible && open && check?.status === 1 ? check.id : null
+  const currentDraftId = useRef<number | null>(null)
+  currentDraftId.current = visible && open && check?.status === 0 ? check.id : null
+  const currentCancelableId = useRef<number | null>(null)
+  currentCancelableId.current = visible && open && (check?.status === 0 || check?.status === 1) ? check.id : null
+  const isDraft = currentDraftId.current !== null
   const canOperate = currentEditableId.current !== null
+  const canCancelCurrent = currentCancelableId.current !== null
   const readStatus = (error as { status?: number; response?: { status?: number } } | null)?.status
     ?? (error as { response?: { status?: number } } | null)?.response?.status
   const readTitle = readStatus === 403 ? '无权查看盘点单' : readStatus === 404 ? '盘点单不存在或已删除' : '盘点单读取失败'
   const updateItems = useUpdateCheckItems()
   const submit = useSubmitCheck()
   const refreshItem = useRefreshCheckItem()
+  const confirmDraft = useConfirmCheckDraft()
+  const removeDraftItem = useRemoveCheckDraftItem()
   const cancel = useCancelCheck()
   const [draft, setDraft] = useState<ActualDraft | null>(null)
   const currentDraft = draft?.checkId === checkId ? draft : null
@@ -70,6 +79,7 @@ export default function CheckDetailDialog({ open, onClose, checkId }: Props) {
   // 「只能整数」的商品把实盘数量框的 step 切成 1（迁移 254）
   const allowDecimalOf = useProductQtyPolicies((check?.items ?? []).map(i => i.productId))
   const [submitConfirm, setSubmitConfirm] = useState(false)
+  const [confirmDraftOpen, setConfirmDraftOpen] = useState(false)
   const [cancelConfirm, setCancelConfirm] = useState(false)
   const [saveLocked, setSaveLocked] = useState(false)
   const [submitLocked, setSubmitLocked] = useState(false)
@@ -91,6 +101,7 @@ export default function CheckDetailDialog({ open, onClose, checkId }: Props) {
 
   useEffect(() => {
     setSubmitConfirm(false)
+    setConfirmDraftOpen(false)
     setCancelConfirm(false)
     setFormError('')
     setRowFilter('all')
@@ -180,7 +191,7 @@ export default function CheckDetailDialog({ open, onClose, checkId }: Props) {
   }
 
   function requestClose() {
-    if (saveLocked || submitLocked || cancelLocked || updateItems.isPending || submit.isPending || cancel.isPending) return
+    if (saveLocked || submitLocked || cancelLocked || updateItems.isPending || submit.isPending || cancel.isPending || confirmDraft.isPending || removeDraftItem.isPending) return
     confirmDirtyLeave({
       isDirty: hasUnsavedChanges,
       willNavigate: false,
@@ -262,8 +273,28 @@ export default function CheckDetailDialog({ open, onClose, checkId }: Props) {
     }
   }
 
+  const handleConfirmDraft = async () => {
+    if (!permissions.current.create || !check || currentDraftId.current !== check.id || confirmDraft.isPending) return
+    try {
+      await confirmDraft.mutateAsync(check.id)
+      toast.success('盘点任务已下发至 PDA 扫码盘点')
+    } catch (error) {
+      showActionError(error)
+    }
+  }
+
+  const handleRemoveDraftItem = async (itemId: number) => {
+    if (!permissions.current.update || !check || currentDraftId.current !== check.id || removeDraftItem.isPending) return
+    try {
+      await removeDraftItem.mutateAsync({ id: check.id, itemId })
+      toast.success('已从草稿中移除该商品')
+    } catch (error) {
+      showActionError(error)
+    }
+  }
+
   const handleCancel = async () => {
-    if(!permissions.current.cancel || submitting.current || !check || currentEditableId.current !== check.id || cancelLocked || cancel.isPending) return
+    if(!permissions.current.cancel || submitting.current || !check || currentCancelableId.current !== check.id || cancelLocked || cancel.isPending) return
     try {
       setCancelLocked(true)
       await cancel.mutateAsync(check.id)
@@ -329,7 +360,7 @@ export default function CheckDetailDialog({ open, onClose, checkId }: Props) {
         <DialogHeader>
           <DialogTitle className="flex items-center gap-3">
             盘点单详情
-            {check && <SoftStatusLabel label={check.statusName} tone={check.status===1?'active':check.status===2?'success':'danger'} />}
+            {check && <SoftStatusLabel label={check.statusName} tone={check.status===0?'draft':check.status===1?'active':check.status===2?'success':'danger'} />}
           </DialogTitle>
         </DialogHeader>
         <div ref={formRef} className="fc-form-dialog-body space-y-4">
@@ -342,10 +373,63 @@ export default function CheckDetailDialog({ open, onClose, checkId }: Props) {
                 <div><span className="text-muted-foreground">盘点单号：</span><span className="text-doc-code-strong">{check.checkNo}</span></div>
                 <div><span className="text-muted-foreground">仓库：</span>{check.warehouseName || '—'}</div>
                 <div><span className="text-muted-foreground">经办人：</span>{check.operatorName || '—'}</div>
+                {check.scopeLocations && check.scopeLocations.length > 0 && (
+                  <div className="col-span-full flex flex-wrap items-center gap-1.5">
+                    <span className="text-muted-foreground">盘点库位：</span>
+                    {check.scopeLocations.map((loc) => (
+                      <span key={loc.id} className="rounded bg-background px-2 py-0.5 font-mono text-xs border border-border">
+                        {loc.code}
+                      </span>
+                    ))}
+                  </div>
+                )}
                 {check.remark && <div className="col-span-full"><span className="text-muted-foreground">备注：</span>{check.remark}</div>}
               </div>
+              {check.mismatchRecords && check.mismatchRecords.length > 0 && (
+                <div role="status" className="rounded-lg border border-warning/40 bg-warning/10 p-3.5 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-sm font-semibold text-warning-ink">
+                      发现串位货异常（{check.mismatchRecords.length} 条）
+                    </span>
+                    <span className="text-xs text-warning-ink/85">
+                      实物所在库位与系统登记库位不一致，请在 PDA「库内移库」核对并归正库位。
+                    </span>
+                  </div>
+                  <div className="overflow-x-auto rounded-md border border-warning/30 bg-background">
+                    <table className="w-full text-xs">
+                      <thead className="bg-muted/40 text-muted-foreground">
+                        <tr>
+                          <th className="px-2.5 py-1.5 text-left">条码</th>
+                          <th className="px-2.5 py-1.5 text-left">商品</th>
+                          <th className="px-2.5 py-1.5 text-right">实盘数</th>
+                          <th className="px-2.5 py-1.5 text-left">系统记录库位</th>
+                          <th className="px-2.5 py-1.5 text-left">实际扫到库位</th>
+                          <th className="px-2.5 py-1.5 text-left">扫码人</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {check.mismatchRecords.map((m) => (
+                          <tr key={m.id} className="border-t border-border/60">
+                            <td className="px-2.5 py-1.5 font-mono font-semibold">{m.barcode}</td>
+                            <td className="px-2.5 py-1.5">{m.productCode} {m.productName}</td>
+                            <td className="px-2.5 py-1.5 text-right tabular-nums">{m.countedQty}{m.unit}</td>
+                            <td className="px-2.5 py-1.5 font-mono text-muted-foreground">{m.expectedLocationCode || '未上架'}</td>
+                            <td className="px-2.5 py-1.5 font-mono font-semibold text-warning-ink">{m.scannedLocationCode || '—'}</td>
+                            <td className="px-2.5 py-1.5 text-muted-foreground">{m.scannedByName || '—'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
               <div data-entry-field="actuals" tabIndex={-1}>
                 <OrderFieldError className="mb-2">{formError}</OrderFieldError>
+                {check.status === 0 && (
+                  <div role="status" className="mb-3 rounded-lg border border-warning/30 bg-warning/10 px-3.5 py-2.5 text-xs text-warning-ink">
+                    当前为<strong>盘点任务草稿</strong>，尚未下发至 PDA。请核对以下待盘商品（可移除不需要盘点的商品），确认无误后点击「确认下发」，系统将按最新在库数刷新账面并推送给 PDA 扫码盘点。
+                  </div>
+                )}
                 {check.status === 1 && (
                   <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="盘点明细筛选">
@@ -387,12 +471,12 @@ export default function CheckDetailDialog({ open, onClose, checkId }: Props) {
                   <th className="w-32 text-right">账面数量</th>
                   <th className="w-44 text-right">实盘数量</th>
                   <th className="w-32 text-right">差异</th>
-                  {check.status === 1 && <th className="w-28">操作</th>}
+                  {(check.status === 0 || check.status === 1) && <th className="w-28">操作</th>}
                 </tr></thead><tbody>
                 {visibleRows.length === 0 && (
                   <tr>
-                    <td colSpan={check.status === 1 ? 6 : 5} className="py-6 text-center text-sm text-muted-foreground">
-                      当前筛选条件下无匹配明细
+                    <td colSpan={(check.status === 0 || check.status === 1) ? 6 : 5} className="py-6 text-center text-sm text-muted-foreground">
+                      {check.status === 0 ? '草稿内暂无盘点商品，可取消本草稿' : '当前筛选条件下无匹配明细'}
                     </td>
                   </tr>
                 )}
@@ -432,7 +516,16 @@ export default function CheckDetailDialog({ open, onClose, checkId }: Props) {
                       <td className={`text-right text-sm font-medium tabular-nums ${diff!=null&&diff>0?'text-success-ink':diff!=null&&diff<0?'text-destructive-ink':''}`}>
                         {diff!=null ? (diff>0?'+':'')+diff.toFixed(2) : '—'}
                       </td>
-                      {check.status === 1 && <td>
+                      {(check.status === 0 || check.status === 1) && <td>
+                        {check.status === 0 && canUpdate && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            className="h-7 px-2 text-xs text-destructive-ink hover:bg-destructive/10 hover:text-destructive-ink"
+                            onClick={() => handleRemoveDraftItem(item.id)}
+                            disabled={removeDraftItem.isPending || confirmDraft.isPending}
+                          >移除</Button>
+                        )}
                         {check.status===1 && canUpdate && (
                           <Button
                             variant="ghost"
@@ -453,10 +546,19 @@ export default function CheckDetailDialog({ open, onClose, checkId }: Props) {
           )}
         </div>
         <DialogFooter className="gap-2">
-          {canOperate && canCancel && (
-            <Button variant="destructive" className="mr-auto" loading={cancel.isPending || cancelLocked} onClick={() => setCancelConfirm(true)} disabled={submitLocked || cancel.isPending || cancelLocked}>{cancel.isPending || cancelLocked ? '取消中…' : '取消盘点'}</Button>
+          {canCancelCurrent && canCancel && (
+            <Button variant="destructive" className="mr-auto" loading={cancel.isPending || cancelLocked} onClick={() => setCancelConfirm(true)} disabled={submitLocked || cancel.isPending || cancelLocked || confirmDraft.isPending}>{cancel.isPending || cancelLocked ? '取消中…' : isDraft ? '取消草稿' : '取消盘点'}</Button>
           )}
-          <Button variant="outline" onClick={requestClose} disabled={saveLocked || submitLocked || cancelLocked || updateItems.isPending || submit.isPending || cancel.isPending}>关闭</Button>
+          <Button variant="outline" onClick={requestClose} disabled={saveLocked || submitLocked || cancelLocked || updateItems.isPending || submit.isPending || cancel.isPending || confirmDraft.isPending}>关闭</Button>
+          {isDraft && canCreate && (
+            <Button
+              loading={confirmDraft.isPending}
+              disabled={confirmDraft.isPending || removeDraftItem.isPending || !(check?.items?.length)}
+              onClick={() => setConfirmDraftOpen(true)}
+            >
+              {confirmDraft.isPending ? '下发中…' : '确认下发'}
+            </Button>
+          )}
           {canOperate && canUpdate && (
             <Button variant="outline" loading={updateItems.isPending || saveLocked} onClick={handleSave} disabled={updateItems.isPending || saveLocked || submitLocked}>{updateItems.isPending || saveLocked ? '保存中…' : '保存实盘数'}</Button>
           )}
@@ -483,9 +585,18 @@ export default function CheckDetailDialog({ open, onClose, checkId }: Props) {
       onCancel={() => setSubmitConfirm(false)}
     />
     <ConfirmDialog
-      open={canOperate && canCancel && cancelConfirm}
-      title="取消盘点"
-      description="确认取消本次盘点？"
+      open={isDraft && canCreate && confirmDraftOpen}
+      title="确认下发盘点任务"
+      description="下发前将按本仓当前在库库存条码刷新账面数量，确认后该盘点单将进入「进行中」并出现在 PDA 扫码盘点列表。"
+      confirmText="确认下发"
+      loading={confirmDraft.isPending}
+      onConfirm={() => { setConfirmDraftOpen(false); void handleConfirmDraft() }}
+      onCancel={() => setConfirmDraftOpen(false)}
+    />
+    <ConfirmDialog
+      open={canCancelCurrent && canCancel && cancelConfirm}
+      title={isDraft ? '取消盘点草稿' : '取消盘点'}
+      description={isDraft ? '确认取消这份盘点草稿？取消后不会下发至 PDA。' : '确认取消本次盘点？'}
       variant="destructive"
       confirmText="确认取消"
       loading={cancel.isPending || cancelLocked}

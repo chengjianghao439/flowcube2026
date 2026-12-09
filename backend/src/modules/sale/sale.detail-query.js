@@ -79,7 +79,7 @@ async function findSaleById(id, scopeWarehouseIds = null, closurePermissions = n
   const order = { ...fmt(rows[0]), ...(await loadSalePresentation(pool, [Number(id)])).get(Number(id)) }
 
   const [taskRows] = await pool.query(
-    `SELECT id, task_no, warehouse_id, warehouse_name, status, sorting_bin_id, sorting_bin_code,
+    `SELECT id, task_no, warehouse_id, warehouse_name, status, priority, sorting_bin_id, sorting_bin_code,
             cancel_requested_at, adjustment_requested_at, shipped_at
      FROM warehouse_tasks WHERE sale_order_id = ? AND deleted_at IS NULL ORDER BY id`,
     [id],
@@ -91,6 +91,7 @@ async function findSaleById(id, scopeWarehouseIds = null, closurePermissions = n
     warehouseName: t.warehouse_name,
     status: Number(t.status),
     statusName: WT_STATUS_NAME[Number(t.status)] || null,
+    priority: t.priority != null ? Number(t.priority) : 2,
     sortingBinId: t.sorting_bin_id != null ? Number(t.sorting_bin_id) : null,
     sortingBinCode: t.sorting_bin_code || null,
     cancelRequestedAt: t.cancel_requested_at || null,

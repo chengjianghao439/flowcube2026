@@ -1,13 +1,18 @@
 const { Router } = require('express')
 const ctrl = require('./locations.controller')
-const { authMiddleware, requirePermission } = require('../../middleware/auth')
+const { authMiddleware, requirePermission, requireAnyPermission } = require('../../middleware/auth')
 const { pdaSessionOptional } = require('../../middleware/pdaSession')
 const { PERMISSIONS } = require('../../constants/permissions')
 
 const router = Router()
 router.use(authMiddleware)
 
-router.get('/code/:code', pdaSessionOptional(), requirePermission(PERMISSIONS.LOCATION_VIEW), ctrl.findByCode)  // 按编码查库位（PDA 扫码用）
+router.get('/code/:code', pdaSessionOptional(), requireAnyPermission([
+  PERMISSIONS.LOCATION_VIEW,
+  PERMISSIONS.INBOUND_PUTAWAY_EXECUTE,
+  PERMISSIONS.INVENTORY_CONTAINER_MOVE,
+  PERMISSIONS.TRANSFER_ORDER_EXECUTE,
+]), ctrl.findByCode)  // 按编码查库位（PDA 扫码用）
 router.get('/by-warehouse/:warehouseId', pdaSessionOptional(), requirePermission(PERMISSIONS.LOCATION_VIEW), ctrl.listByWarehouse)  // 入库任务上架等：按仓库拉库位列表
 router.get('/',      requirePermission(PERMISSIONS.LOCATION_VIEW), ctrl.list)
 router.get('/:id',   requirePermission(PERMISSIONS.LOCATION_VIEW), ctrl.detail)
