@@ -1,3 +1,4 @@
+const { autoAssignAfterCommit } = require('./warehouse-tasks.sorting-bin')
 const { assertQtyPrecision } = require('../../utils/qtyPrecision')
 const { commitFulfillment } = require('../fulfillment/fulfillment.refresh')
 const { pool } = require('../../config/db')
@@ -217,6 +218,7 @@ async function cancelForSaleWithinTransaction(conn, id, { saleOrderId, operator,
 }
 
 async function cancelTask(id, options, saleCancellation) {
+  let releasedWarehouse
   const manageConn = !options.conn
   const conn = options.conn || await pool.getConnection()
   try {
@@ -440,12 +442,16 @@ async function cancelTask(id, options, saleCancellation) {
       })
     }
     if (manageConn) await commitFulfillment(conn, 'warehouse', id)
+    // 借用销售事务时由外层在提交后统一补分。待归还的任务此时尚未释放格位。
+    if (taskRow.sorting_bin_id) releasedWarehouse = Number(taskRow.warehouse_id)
+    if (saleCancellation) return releasedWarehouse
   } catch (e) {
     if (manageConn) await conn.rollback()
     throw e
   } finally {
     if (manageConn) conn.release()
   }
+  if (manageConn && releasedWarehouse) await autoAssignAfterCommit([releasedWarehouse], 'auto_after_cancel_release')
 }
 
 async function createForSaleOrder(input) {

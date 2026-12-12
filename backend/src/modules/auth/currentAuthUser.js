@@ -7,7 +7,8 @@ async function getCurrentAuthUser(userId, options = {}) {
   const [[user]] = await pool.query(
     `SELECT id, username, real_name, role_id, role_name, avatar, avatar_updated_at,
             (avatar_data IS NOT NULL AND avatar_data <> '') AS has_avatar,
-            is_active, token_version
+            is_active, token_version,
+            (SELECT code FROM sys_roles WHERE id = sys_users.role_id) AS role_code
        FROM sys_users
       WHERE id = ? AND deleted_at IS NULL`,
     [userId],

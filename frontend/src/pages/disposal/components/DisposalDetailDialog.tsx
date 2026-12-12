@@ -19,7 +19,7 @@ import { PERMISSIONS } from '@/lib/permission-codes'
 import { formatDisplayDateTime } from '@/lib/dateTime'
 import { DISPOSE_TYPE_LABELS, DISPOSE_TYPE_TONES } from '@/types/disposal'
 import { useSectionActive } from '@/components/layout/SectionVisibilityContext'
-import { captureDisposalOwner, disposalEpoch, disposalOwnerCurrent, mayExecuteDisposal, type DisposalOwner } from '@/lib/disposalRecovery'
+import { captureDisposalOwner, disposalEpoch, disposalOwnerCurrent, type DisposalOwner } from '@/lib/disposalRecovery'
 import { useDisposalExecution } from '@/hooks/useDisposalExecution'
 import { DisposalExecutionPanel } from '../DisposalExecutionPanel'
 import { useAuthStore } from '@/store/authStore'
@@ -195,17 +195,9 @@ export default function DisposalDetailDialog({ open, onClose, id, initialDetail,
             })} disabled={mutation.cancel.isPending || isBusy}>{mutation.cancel.isPending ? '取消中…' : '取消'}</Button>
           )}
           {canDispose && (
-            <Button variant="destructive" className="mr-auto" loading={write.busy} onClick={() => confirmAction({
-              title: '执行报废',
-              description: '将整单报废，按原明细扣减库存条码余量并留报废台账，此操作不可撤销。未知结果须核对原请求，不能另发执行。',
-              confirmText: '执行报废',
-              variant: 'destructive',
-              onConfirm: async () => {
-                if (!mayAct(PERMISSIONS.INVENTORY_DISPOSAL_EXECUTE) || !mayExecuteDisposal() || write.blocked) return
-                const result = await write.execute()
-                if (result && write.canApply(result) && mayAct(PERMISSIONS.INVENTORY_DISPOSAL_EXECUTE)) { toast.success('报废完成'); onClose() }
-              },
-            })} disabled={write.blocked || isBusy}>{write.busy ? '执行中…' : '执行报废'}</Button>
+            <span className="mr-auto text-xs text-muted-foreground">
+              已批准，请仓库在 PDA「其他与报废出库」逐箱扫码执行报废
+            </span>
           )}
           <Button variant="outline" onClick={onClose} disabled={isBusy}>关闭</Button>
           {canReject && <Button variant="outline" onClick={() => { if (mayAct(PERMISSIONS.INVENTORY_DISPOSAL_APPROVE)) setRejectOpen(!rejectOpen) }} disabled={mutation.reject.isPending || isBusy}>驳回</Button>}

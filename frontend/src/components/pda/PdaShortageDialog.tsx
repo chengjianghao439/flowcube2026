@@ -15,6 +15,19 @@ const REASON_OPTIONS: ReadonlyArray<{ value: ShortageReasonType; label: string }
 
 const QUICK_REMARKS = ['货架空位', '外箱破损', '现场缺货'] as const
 
+export function PdaShortageButton({ disabled, onClick }: { disabled: boolean; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      onClick={onClick}
+      className="min-h-11 rounded-lg px-2 text-xs font-medium text-warning-ink hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+    >
+      报缺/破损
+    </button>
+  )
+}
+
 interface PdaShortageDialogProps {
   idPrefix: string
   orderNo?: string | null
@@ -121,9 +134,9 @@ export default function PdaShortageDialog({
                   type="button"
                   disabled={submitting}
                   onClick={() => onRemarkChange(selected ? '' : tag)}
-                  className={`min-h-8 rounded-lg border px-2.5 text-xs font-medium transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 ${
+                  className={`min-h-11 rounded-lg border px-2.5 text-xs font-medium transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 ${
                     selected
-                      ? 'border-primary/40 bg-primary/10 text-primary'
+                      ? 'border-primary/40 bg-primary/10 text-info-ink'
                       : 'border-border bg-muted/40 text-muted-foreground hover:text-foreground'
                   }`}
                 >

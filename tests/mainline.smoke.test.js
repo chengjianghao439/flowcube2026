@@ -366,7 +366,20 @@ async function main() {
         locationId: Number(location.id),
       },
     })
-    await expectJsonSuccess(log, adminPutaway, '管理员补录上架成功')
+    log.assert(
+      '管理员补录上架入口已下线（410），不得绕过 PDA 直接上架',
+      adminPutaway.status === 410 && adminPutaway.data?.code === 'ADMIN_PUTAWAY_DEPRECATED',
+      `status=${adminPutaway.status} body=${JSON.stringify(adminPutaway.data).slice(0, 200)}`,
+    )
+    const pdaPutaway2 = await http.post(`/api/inbound-tasks/${inboundTaskId2}/putaway`, {
+      token: adminToken,
+      headers: pdaHeaders(),
+      json: {
+        containerId: Number(adminContainer.id),
+        locationId: Number(location.id),
+      },
+    })
+    await expectJsonSuccess(log, pdaPutaway2, '经有效 PDA 扫码上架完成')
   } finally {
     await ctx.close()
   }

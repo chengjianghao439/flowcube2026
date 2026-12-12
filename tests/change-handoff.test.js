@@ -37,7 +37,7 @@ function load(relative, pool, transform = source => source) {
   return read(path.join(root,relative))
 }
 
-test('分拣交接的普通商品查询只在当前仓库范围及交接任务内匹配', async () => {
+test('分拣商品查询支持同仓接续，商品编码和备用条码精确匹配且不跨仓', async () => {
   const matched = [
     { task_id: 1, task_no: 'WT001', warehouse_id: 2, picked_qty: 2 },
     { task_id: 7, task_no: 'WT007', warehouse_id: 2, picked_qty: 1 },
@@ -49,19 +49,23 @@ test('分拣交接的普通商品查询只在当前仓库范围及交接任务�
     if (sql.includes('AS labelTotal')) return [[{ labelTotal: 0 }]]
     if (sql.includes('AS wholeConfirmed')) return [[]]
     assert.match(sql, /wt\.warehouse_id IN \(\?\)/)
-    const byProduct = sql.includes('p.barcode = ?') || sql.includes('wti.product_code LIKE')
-    const [code, warehouseIds, taskId] = byProduct ? params.slice(1) : params
-    assert.deepEqual(Array.from(warehouseIds), [2])
-    if (taskId !== undefined) assert.match(sql, /wt\.id = \?/)
-    if (!byProduct && code === 'prefix-P001') return [[]]
+    assert.doesNotMatch(sql, /\bLIKE\b|wt\.id = \?/)
+    const byProduct = sql.includes('JOIN product_items')
+    if (byProduct) assert.match(sql, /p\.barcode = \? OR p\.article_number = \?/)
+    else assert.match(sql, /wti\.product_code = \?/)
+    const [code, warehouseIds] = byProduct ? params.slice(1) : params
+    assert.equal(params.length, byProduct ? 3 : 2)
+    if (byProduct) assert.equal(params[0], code)
     return [matched.filter(row => warehouseIds.includes(row.warehouse_id)
-      && (taskId === undefined || row.task_id === taskId))]
+      && (byProduct ? code === 'ALT-007' && row.task_id === 7 : code === 'P001'))]
   } }
   const svc = load('backend/src/modules/sorting-bins/sorting-bins.service.js', pool)
   assert.equal((await svc.scanProduct('P001', [2])).taskId, 1)
-  assert.equal((await svc.scanProduct('P001', [2], 7)).taskId, 7)
-  assert.equal((await svc.scanProduct('prefix-P001', [2], 7)).taskId, 7)
-  assert.equal(await svc.scanProduct('P001', [2], 8), null)
+  assert.equal((await svc.scanProduct('ALT-007', [2])).taskId, 7)
+  assert.equal((await svc.scanProduct('P001', [3])).taskId, 8)
+  assert.equal(await svc.scanProduct('ALT-007', [3]), null)
+  assert.equal(await svc.scanProduct('P001', [4]), null)
+  assert.equal(await svc.scanProduct('prefix-P001', [2]), null)
 })
 
 test('递归VM夹具保留真实生命周期能力且各次加载独立', async () => {
@@ -92,7 +96,7 @@ function fixture({ legacy = false, completed = false, scanCount = 1 } = {}) {
     if (sql.includes('FROM sale_order_adjustments soa')) return [[{ ...adj, status:completed?2:1, completed_at:completed?'2026-10-10 11:00:00':null }]]
     if (sql.includes('FROM sale_order_adjustment_items')) return [[{ id:13, adjustment_id:9, product_id:3, old_required_qty:2, new_required_qty:1, status:completed?2:1 }]]
     if (sql.includes('FROM sale_order_adjustment_package_voids')) return [[{ id:14, adjustment_id:9, task_id:7, adjustment_item_id:13, package_id:17, barcode:'BOX-SYN', status:2, confirmed_by:12, confirmed_by_name:'合成拆箱人', confirmed_at:'2026-10-10 10:30:00' }]]
-    if (sql.includes('FROM sale_order_adjustment_container_returns')) return [[{ id:15, adjustment_id:9, task_id:7, adjustment_item_id:13, source_container_id:18, container_barcode:'INV-SYN', qty:1, status:completed?2:1, confirmed_by:completed?13:null, confirmed_by_name:completed?'合成归还人':null, confirmed_at:completed?'2026-10-10 11:00:00':null }]]
+    if (sql.includes('FROM sale_order_adjustment_container_returns')) return [[{ id:15, adjustment_id:9, task_id:7, adjustment_item_id:13, source_container_id:18, container_barcode:'INV-SYN', container_unit:'米', qty:1, status:completed?2:1, confirmed_by:completed?13:null, confirmed_by_name:completed?'合成归还人':null, confirmed_at:completed?'2026-10-10 11:00:00':null }]]
     if (sql.includes('FROM document_operation_events')) return [legacy?[]:[auditRow({ id:21, reason:'合成仓库交接', requested_by:11, requested_by_name:'合成申请人', requested_at:'2026-10-10 10:00:00', document_id:5, adjustment_id:9, task_id:7, unit_price:'DO-NOT-RETURN' })]]
     if (sql.includes('FROM warehouse_tasks wt')) return [[{ id:7, sale_order_id:5, warehouse_id:2, status:completed?8:5, cancel_requested_at:completed?null:'2026-10-10 10:00:00' }]]
     if (sql.includes('FROM scan_logs')) return [Array.from({length:scanCount},(_,i)=>({ id:30+i, task_id:7, barcode:`INV-${i}`, qty:'1.25', operator_id:13, operator_name:'合成归还人', scanned_at:'2026-10-10 10:40:00' }))]
@@ -101,6 +105,26 @@ function fixture({ legacy = false, completed = false, scanCount = 1 } = {}) {
   } }
   return { pool, queries }
 }
+test('PDA 两种归还详情都带回容器单位，拣货退回同时带品号', async () => {
+  const { pool } = fixture()
+  const query = pool.query
+  pool.query = async (sql, params) => {
+    if (sql.includes('FROM inventory_containers c')) {
+      assert.match(sql, /c\.unit\b/)
+      assert.match(sql, /pi\.code AS product_code/)
+      return [[{ id: 18, product_id: 3, product_code: 'QA-03', unit: '件', remaining_qty: '2' }]]
+    }
+    if (sql.includes('FROM sale_order_adjustment_container_returns r')) assert.match(sql, /c\.unit AS container_unit/)
+    return query(sql, params)
+  }
+  const adjust = load('backend/src/modules/warehouse-tasks/warehouse-tasks.adjust.js', pool)
+  const cancel = load('backend/src/modules/warehouse-tasks/warehouse-tasks.cancel-return.js', pool)
+  const detail = await adjust.getAdjustmentDetail(9, [2])
+  assert.equal(detail.items[0].containerReturns[0].unit, '米')
+  const { containers } = await cancel.getCancelReturnDetail(7, [2])
+  assert.equal(containers[0].unit, '件')
+  assert.equal(containers[0].productCode, 'QA-03')
+})
 test('改单读同一原因与实际申请、确认事实，只投影仓库白名单', async () => {
   const f=fixture(), svc=load('backend/src/modules/warehouse-tasks/warehouse-tasks.adjust.js',f.pool)
   const result=await svc.getAdjustmentDetail(9,[2])

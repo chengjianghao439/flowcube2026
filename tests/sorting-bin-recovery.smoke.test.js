@@ -46,7 +46,7 @@ async function main() {
       if (index === 2) scoped = userId
       const permissions = index === 1
         ? [PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.SORTING_BIN_VIEW]
-        : [PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_ASSIGN, PERMISSIONS.WAREHOUSE_TASK_SORT, PERMISSIONS.SORTING_BIN_VIEW, PERMISSIONS.SORTING_BIN_MANAGE]
+        : [PERMISSIONS.PDA_WAREHOUSE_EXECUTE, PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_ASSIGN, PERMISSIONS.WAREHOUSE_TASK_SORT, PERMISSIONS.SORTING_BIN_VIEW, PERMISSIONS.SORTING_BIN_MANAGE]
       for (const permission of permissions) await pool.query('INSERT INTO sys_role_permissions (role_id,permission) VALUES (?,?)', [id, permission])
     }
     const whA = await insert('inventory_warehouses', { code: `${mark}A`, name: `${mark}A` })
@@ -54,12 +54,14 @@ async function main() {
     const pdaToken = `${mark}-pda-session`
     const device = await insert('pda_devices', { device_code: `${mark}PDA`, device_name: mark, warehouse_id: whA, secret_hash: 'fixture-not-used' })
     await insert('pda_device_sessions', { device_id: device, user_id: actor, session_token_hash: hashToken(pdaToken), scopes: JSON.stringify(['pda:sort']), warehouse_id: whA, expires_at: new Date(Date.now() + 600000) })
+    await insert('pda_device_sessions', { device_id: device, user_id: reader, session_token_hash: hashToken(pdaToken + '-reader'), scopes: JSON.stringify(['pda:sort']), warehouse_id: whA, expires_at: new Date(Date.now() + 600000) })
     await pool.query('INSERT INTO user_warehouse_scope (user_id,warehouse_id) VALUES (?,?)', [scoped, whA])
     const makeTask = (suffix, warehouseId = whA, status = WT_STATUS.PICKING, extra = {}) => insert('warehouse_tasks', {
       task_no: `${mark}${suffix}`, warehouse_id: warehouseId, warehouse_name: `${mark}${warehouseId}`, customer_name: mark, status, ...extra,
     })
     const bin1 = await insert('sorting_bins', { code: `${mark}B1`, warehouse_id: whA })
     const bin2 = await insert('sorting_bins', { code: `${mark}B2`, warehouse_id: whA })
+    const foreignBin = await insert('sorting_bins', { code: `${mark}B3`, warehouse_id: whB })
     const task1 = await makeTask('T1')
     const task2 = await makeTask('T2', whA, WT_STATUS.SORTING)
     const checking = await makeTask('TC', whA, WT_STATUS.CHECKING)
@@ -107,7 +109,18 @@ async function main() {
     assert.equal((await row('warehouse_tasks', task2)).status, WT_STATUS.SORTING)
     const scopedOtherWarehouse = await request(`/warehouse-tasks/sorting-bin-pending?warehouseId=${whB}`, { userId: scoped })
     assert.deepEqual(scopedOtherWarehouse.payload.data.list, [], 'scoped supervisor cannot list other warehouse tasks')
-    assert.equal((await request(pendingPath, { userId: reader })).status, 403, 'read-only user cannot list assignable tasks')
+    assert.equal((await request(pendingPath, { userId: reader })).status, 200, 'read-only user can view waiting tasks')
+    const auto = (key, userId = actor, warehouseId = whA) => request('/sorting-bins/auto-assign', {
+      method: 'POST', key, userId, body: { warehouseId },
+      extraHeaders: { 'X-Client': 'pda', 'X-PDA-Session': userId === reader ? pdaToken + '-reader' : pdaToken },
+    })
+    assert.equal((await request('/sorting-bins/scan?code=UNKNOWN', { userId: reader })).status, 200)
+    assert.equal((await row('sorting_bins', bin1)).current_task_id, null, 'GET 扫码未命中不得占格')
+    assert.equal((await row('sorting_bins', foreignBin)).current_task_id, null, '查看时不能给其他仓分格')
+    assert.equal((await auto(mark + '-read', reader)).status, 403)
+    assert.equal((await request('/sorting-bins/auto-assign', { method: 'POST', key: mark + '-erp', body: {} })).status, 403)
+    assert.equal((await auto(mark + '-other', actor, whB)).status, 403)
+    assert.equal((await auto(null)).status, 400)
     assert.equal((await request(pendingPath, { userId: null })).status, 401, 'anonymous cannot list assignable tasks')
     assert.equal((await assign(task1, `${mark}-reader`, reader)).status, 403, 'read-only user cannot assign')
     assert.equal((await assign(otherWarehouseTask, `${mark}-scope`, scoped)).status, 403, 'warehouse scope protects target task')
@@ -143,6 +156,30 @@ async function main() {
     assert.equal(bound.length, 1)
     assert.equal(Number(bound[0].sorting_bin_id), bin1)
     assert.equal(Number((await row('sorting_bins', bin1)).current_task_id), Number(bound[0].id), 'bidirectional binding remains consistent after race')
+    await request(`/sorting-bins/${bin1}/release`, { method: 'POST', body: {} })
+    const autoFirst = await auto(mark + '-auto')
+    assert.equal(autoFirst.status, 200)
+    assert.deepEqual(autoFirst.payload.data, { assignedCount: 1 }, '回执仅含数量，不留任务号和格码')
+    assert.equal((await row('sorting_bins', bin1)).current_task_id, task2, '待分拣任务优先于拣货中')
+    assert.equal((await row('warehouse_tasks', task2)).sorting_bin_id, bin1)
+    const nextBin = await insert('sorting_bins', { code: `${mark}B4`, warehouse_id: whA })
+    assert.deepEqual((await auto(mark + '-auto')).payload.data, autoFirst.payload.data)
+    assert.equal((await row('sorting_bins', nextBin)).current_task_id, null, '同键只回放原结果')
+    const younger = await makeTask('T3')
+    const race = await Promise.all([auto(mark + '-a'), auto(mark + '-b')])
+    assert.deepEqual(race.map(r => r.status), [200, 200])
+    assert.equal(race.reduce((sum, r) => sum + r.payload.data.assignedCount, 0), 1)
+    assert.equal((await row('sorting_bins', nextBin)).current_task_id, task1, '同级先到先得')
+    assert.equal((await row('warehouse_tasks', younger)).sorting_bin_id, null)
+    assert.equal((await row('sorting_bins', foreignBin)).current_task_id, null, '仅补分设备绑定仓')
+    const urgent = await makeTask('TU', whA, WT_STATUS.PICKING, { priority: 1 })
+    const batch = await request('/sorting-bins/batch', {
+      method: 'POST', body: { warehouseId: whA, prefix: 'QA', from: 1, to: 2 },
+    })
+    assert.equal(batch.status, 200)
+    for (const bin of batch.payload.data) remember('sorting_bins', bin.id)
+    assert.equal((await row('sorting_bins', batch.payload.data[0].id)).current_task_id, urgent, '同阶段加急优先')
+    assert.equal((await row('sorting_bins', batch.payload.data[1].id)).current_task_id, younger)
     console.log('[sorting-bin-recovery] PASS permissions, scope, states, replay, release, and real HTTP contention')
   } finally {
     if (server) await new Promise(resolve => server.close(resolve))
@@ -151,6 +188,9 @@ async function main() {
       if (ids('warehouse_tasks').length) {
         await pool.query('DELETE FROM warehouse_task_events WHERE task_id IN (?)', [ids('warehouse_tasks')])
         await pool.query('DELETE FROM operation_requests WHERE resource_type=? AND resource_id IN (?)', ['warehouse_task', ids('warehouse_tasks')])
+      }
+      if (ids('inventory_warehouses').length) {
+        await pool.query("DELETE FROM operation_requests WHERE resource_type='warehouse' AND resource_id IN (?) AND user_id IN (?)", [ids('inventory_warehouses'), ids('sys_users')])
       }
       if (ids('sys_users').length) {
         await pool.query('DELETE FROM auth_audit_logs WHERE user_id IN (?)', [ids('sys_users')])

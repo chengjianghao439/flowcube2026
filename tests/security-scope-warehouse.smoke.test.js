@@ -26,16 +26,22 @@ test('security scope uses real HTTP authentication and real scoped SQL with owne
     owned.warehouses.push(a, b)
     const password = crypto.randomBytes(20).toString('hex')
     const passwordHash = await bcrypt.hash(password, 4)
-    async function user(suffix, permissions, warehouseIds) {
-      const roleId = await insert('INSERT INTO sys_roles (code,name) VALUES (?,?)', [ref+suffix, ref+suffix]); owned.roles.push(roleId)
-      await pool.query('INSERT INTO sys_role_permissions (role_id,permission) VALUES ?', [permissions.map(p => [roleId, p])])
+    async function user(suffix, permissions, warehouseIds, existingRoleId) {
+      const roleId = existingRoleId || await insert('INSERT INTO sys_roles (code,name) VALUES (?,?)', [ref+suffix, ref+suffix])
+      if (!existingRoleId) {
+        owned.roles.push(roleId)
+        await pool.query('INSERT INTO sys_role_permissions (role_id,permission) VALUES ?', [permissions.map(p => [roleId, p])])
+      }
       const id = await insert('INSERT INTO sys_users (username,password,real_name,role_id,role_name,is_active) VALUES (?,?,?,?,?,1)', [ref+suffix, passwordHash, ref+suffix, roleId, ref+suffix]); owned.users.push(id)
       await pool.query('INSERT INTO user_warehouse_scope (user_id,warehouse_id) VALUES ?', [warehouseIds.map(w => [id, w])])
       return { id, username: ref+suffix }
     }
     const perms = [P.DASHBOARD_VIEW, P.PRODUCT_VIEW, P.INVENTORY_CONTAINER_SPLIT, P.SALE_ORDER_VIEW, P.PURCHASE_ORDER_VIEW, P.RETURN_ORDER_VIEW, P.RETURN_ORDER_EXECUTE, P.WAREHOUSE_TASK_VIEW, P.WAREHOUSE_TASK_PACK, P.STOCKCHECK_VIEW, P.STOCKCHECK_UPDATE, P.FINANCE_EXPENSE_VIEW, P.APPROVAL_TASK_VIEW, P.INVOICE_VIEW, P.REPORT_VIEW]
-    const scoped = await user('S', perms, [a])
-    const multi = await user('M', perms, [a,b])
+    const scoped = await user('S', [...perms, P.PDA_WAREHOUSE_EXECUTE], [a])
+    const multi = await user('M', [...perms, P.PDA_WAREHOUSE_EXECUTE], [a,b])
+    const [[role]] = await pool.query("SELECT id FROM sys_roles WHERE code='preset_warehouse_reviewer' AND is_system=1")
+    assert.ok(role?.id)
+    const reviewer = await user('R', [], [a,b], role.id)
     const dashboard = await user('D', [P.DASHBOARD_VIEW], [a])
     server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)) })
     const base = `http://127.0.0.1:${server.address().port}`
@@ -43,7 +49,7 @@ test('security scope uses real HTTP authentication and real scoped SQL with owne
       const response = await fetch(base+url, { method, headers: { 'Content-Type': 'application/json', ...(u?.token ? { Authorization: `Bearer ${u.token}` } : {}), ...(pda ? { 'X-Client': 'pda', 'X-PDA-Session': pda } : {}), ...extra }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000) })
       return { status: response.status, body: await response.json() }
     }
-    for (const u of [scoped,multi,dashboard]) {
+    for (const u of [scoped,multi,dashboard,reviewer]) {
       const login = await req('POST', '/api/auth/login', null, { username: u.username, password })
       assert.equal(login.status, 200); assert.ok(login.body.data.token); u.token = login.body.data.token
     }
@@ -54,6 +60,7 @@ test('security scope uses real HTTP authentication and real scoped SQL with owne
       return token
     }
     const scopedA = await device(scoped,a,'SA'), scopedB = await device(scoped,b,'SB'), unbound = await device(scoped,null,'SU'), multiA = await device(multi,a,'MA')
+    const reviewerA = await device(reviewer, a, 'RA')
     const product = await insert("INSERT INTO product_items (code,name,unit) VALUES (?,?,'个')", [ref,ref+'商品'])
     const customer = await insert('INSERT INTO sale_customers (code,name) VALUES (?,?)', [ref,ref+'客户'])
     const supplier = await insert('INSERT INTO supply_suppliers (code,name) VALUES (?,?)', [ref,ref+'供应商'])
@@ -69,14 +76,22 @@ test('security scope uses real HTTP authentication and real scoped SQL with owne
     assert.equal((await req('GET', `/api/packages?taskId=${taskA}`, scoped)).status, 200)
     assert.equal((await req('GET', `/api/packages?taskId=${taskB}`, scoped)).status, 403)
     assert.equal((await req('GET', `/api/packages/barcode/${ref}LB`, scoped)).status, 403)
-    assert.equal((await req('POST', '/api/packages', multi, { warehouseTaskId: taskB }, multiA)).status, 403)
+    // 普通岗位即使误配了装箱权限也不能建箱。另用真正的复核员校验设备仓，避免前置拒绝掩盖越仓。
+    const deniedPack = await req('POST', '/api/packages', multi, { warehouseTaskId: taskB }, multiA)
+    assert.equal(deniedPack.status, 403)
+    assert.equal(deniedPack.body.code, 'PERMISSION_DENIED')
+    const wrongDevice = await req('POST', '/api/packages', reviewer, { warehouseTaskId: taskB }, reviewerA)
+    assert.equal(wrongDevice.status, 403)
+    assert.equal(wrongDevice.body.code, 'PDA_WAREHOUSE_MISMATCH')
     const returnB = await insert('INSERT INTO return_tasks (task_no,return_type,return_id,return_no,warehouse_id,status,submitted_at) VALUES (?,?,?,?,?,3,NOW())', [ref+'RT','sale',0,ref,b])
     assert.equal((await req('GET', '/api/return-tasks/pda', scoped, undefined, scopedB)).status, 403)
     assert.equal((await req('GET', '/api/return-tasks/pda', scoped, undefined, unbound)).status, 403)
     assert.equal((await req('POST', `/api/return-tasks/${returnB}/receive`, scoped, { productId: product, packages: [{ qty: 1 }] }, scopedB)).status, 403)
     assert.equal((await req('POST', `/api/return-tasks/${returnB}/check`, scoped, { productId: product, passedQty: 1 }, scopedB)).status, 403)
     const checkB = await insert('INSERT INTO inventory_checks (check_no,warehouse_id,warehouse_name,operator_id,operator_name) VALUES (?,?,?,?,?)', [ref+'IC',b,ref,scoped.id,ref])
-    assert.equal((await req('POST', `/api/stockcheck/${checkB}/items/1/scan`, multi, { scans: [] }, multiA, { 'X-Request-Key': ref+'scan' })).status, 403)
+    const wrongCount = await req('POST', `/api/stockcheck/${checkB}/items/1/scan`, multi, { scans: [] }, multiA, { 'X-Request-Key': ref+'scan' })
+    assert.equal(wrongCount.status, 403)
+    assert.equal(wrongCount.body.code, 'PDA_WAREHOUSE_MISMATCH')
     const ownExpense = await insert('INSERT INTO expense_claims (claim_no,applicant_id,applicant_name,title) VALUES (?,?,?,?)', [ref+'E1',scoped.id,ref,ref])
     const otherExpense = await insert('INSERT INTO expense_claims (claim_no,applicant_id,applicant_name,title) VALUES (?,?,?,?)', [ref+'E2',multi.id,ref,ref])
     assert.equal((await req('GET', `/api/approvals/biz/expense_claim/${ownExpense}`, scoped)).status, 200)
@@ -150,7 +165,7 @@ test('security scope uses real HTTP authentication and real scoped SQL with owne
       assert.deepEqual(await plasticFacts(),before,'本人回执GET不得改业务事实或补打')
     }
     const fillPath = `/api/plastic-boxes/${boxId}/fill`, fillBody = { sourceContainerId: sourceId, expectedSourceQty: 10 }, fillKey = ref+'fill'
-    await plasticDenied(fillPath, fillBody, unbound, fillKey, 'PDA_WAREHOUSE_REQUIRED')
+    await plasticDenied(fillPath, fillBody, unbound, fillKey, 'PDA_DEVICE_WAREHOUSE_REQUIRED')
     await plasticDenied(fillPath, fillBody, scopedB, fillKey, 'PDA_WAREHOUSE_MISMATCH')
     const fill = await req('POST', fillPath, scoped, fillBody, scopedA, { 'X-Request-Key': fillKey })
     assert.equal(fill.status, 200, JSON.stringify(fill.body))
@@ -161,10 +176,10 @@ test('security scope uses real HTTP authentication and real scoped SQL with owne
     const fillReplay = await req('POST', fillPath, scoped, fillBody, scopedA, { 'X-Request-Key': fillKey })
     assert.equal(fillReplay.status, 200); assert.deepEqual(fillReplay.body.data, fill.body.data)
     assert.deepEqual(await plasticFacts(), filledFacts)
-    await plasticDenied(fillPath, fillBody, unbound, fillKey, 'PDA_WAREHOUSE_REQUIRED')
+    await plasticDenied(fillPath, fillBody, unbound, fillKey, 'PDA_DEVICE_WAREHOUSE_REQUIRED')
     await plasticDenied(fillPath, fillBody, scopedB, fillKey, 'PDA_WAREHOUSE_MISMATCH')
     const repackPath = `/api/plastic-boxes/${boxId}/repack`, repackBody = { items: [2,3] }, repackKey = ref+'repack'
-    await plasticDenied(repackPath, repackBody, unbound, repackKey, 'PDA_WAREHOUSE_REQUIRED')
+    await plasticDenied(repackPath, repackBody, unbound, repackKey, 'PDA_DEVICE_WAREHOUSE_REQUIRED')
     await plasticDenied(repackPath, repackBody, scopedB, repackKey, 'PDA_WAREHOUSE_MISMATCH')
     const repack = await req('POST', repackPath, scoped, repackBody, scopedA, { 'X-Request-Key': repackKey })
     assert.equal(repack.status, 200, JSON.stringify(repack.body)); assert.equal(repack.body.data.created.length,2)
@@ -178,7 +193,7 @@ test('security scope uses real HTTP authentication and real scoped SQL with owne
     const repackReplay = await req('POST', repackPath, scoped, repackBody, scopedA, { 'X-Request-Key': repackKey })
     assert.equal(repackReplay.status,200); assert.deepEqual(repackReplay.body.data,repack.body.data)
     assert.deepEqual(await plasticFacts(),repackedFacts)
-    await plasticDenied(repackPath,repackBody,unbound,repackKey,'PDA_WAREHOUSE_REQUIRED')
+    await plasticDenied(repackPath,repackBody,unbound,repackKey,'PDA_DEVICE_WAREHOUSE_REQUIRED')
     await plasticDenied(repackPath,repackBody,scopedB,repackKey,'PDA_WAREHOUSE_MISMATCH')
     // 查询保留本人auth-only；撤执行权不妨碍核对，已知领域仍核票据与原流水仓。
     await pool.query('DELETE FROM sys_role_permissions WHERE role_id=(SELECT role_id FROM sys_users WHERE id=?) AND permission=?', [scoped.id,P.INVENTORY_CONTAINER_SPLIT])
@@ -192,7 +207,7 @@ test('security scope uses real HTTP authentication and real scoped SQL with owne
         }
         assert.deepEqual(await plasticFacts(),before)
         await plasticStatusDenied(key,action,undefined,'PDA_SESSION_REQUIRED',{'X-Client':'pda'})
-        await plasticStatusDenied(key,action,unbound,'PDA_WAREHOUSE_REQUIRED')
+        await plasticStatusDenied(key,action,unbound,'PDA_DEVICE_WAREHOUSE_REQUIRED')
         await plasticStatusDenied(key,action,scopedB,'PDA_WAREHOUSE_MISMATCH')
       }
     }

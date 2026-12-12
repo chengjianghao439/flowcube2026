@@ -50,10 +50,12 @@ async function authMiddleware(req, res, next) {
       ...payload,
       userId: user.id,
       roleId: user.role_id,
+      roleCode: user.role_code,
       username: user.username,
       realName: user.real_name,
       roleName: user.role_name,
       tokenVersion: currentTokenVersion,
+      clientType: String(payload.clientType || '').trim().toLowerCase() === 'pda' ? 'pda' : 'erp',
       warehouseIds,
     }
     updateRequestContext({ userId: user.id, username: user.username })
@@ -153,6 +155,82 @@ function requireAnyPermission(permissionCodes = [], options = {}) {
   }
 }
 
+/**
+ * PDA 物理库存执行资格校验（超级管理员 role_id=1 拥有最大权限，其余岗位严格分权）：
+ * 1) 超级管理员（role_id=1）在满足 pdaOnly + pdaSessionRequired() 绑仓设备闸门后放行全部 PDA 作业；
+ * 2) 其他岗位必须显式持有 `pda.warehouse.execute`（库房现场作业资格）及具体业务执行权限，
+ *    权限从 sys_role_permissions 实时读取，撤销库房岗位或对应权限后下一次请求立即生效。
+ */
+function requirePdaExecution(permissionCode) {
+  const { PERMISSIONS } = require('../constants/permissions')
+  return (req, res, next) => {
+    loadRolePermissions(req, res, (error) => {
+      if (error) return next(error)
+      if (isSuperAdmin(req)) return next()
+      const perms = req.user?.permissions ?? []
+      if (!perms.includes(PERMISSIONS.PDA_WAREHOUSE_EXECUTE)) {
+        void recordAuthAudit({
+          eventType: AUTH_AUDIT_EVENT.PERMISSION_DENIED,
+          title: '库房现场作业资格校验拒绝',
+          description: `账号未授予库房现场作业资格 ${PERMISSIONS.PDA_WAREHOUSE_EXECUTE}`,
+          userId: req.user?.userId ?? null,
+          username: req.user?.username ?? null,
+          payload: { permission: PERMISSIONS.PDA_WAREHOUSE_EXECUTE, action: permissionCode, roleId: req.user?.roleId ?? null },
+        })
+        return next(new AppError('当前账号未授予库房现场作业资格，不能在 PDA 执行实物库存操作', 403, 'WAREHOUSE_OPERATOR_REQUIRED', { permission: PERMISSIONS.PDA_WAREHOUSE_EXECUTE }))
+      }
+      if (permissionCode && !perms.includes(permissionCode)) {
+        void recordAuthAudit({
+          eventType: AUTH_AUDIT_EVENT.PERMISSION_DENIED,
+          title: 'PDA 作业权限校验拒绝',
+          description: `请求缺少执行权限 ${permissionCode}`,
+          userId: req.user?.userId ?? null,
+          username: req.user?.username ?? null,
+          payload: { permission: permissionCode, roleId: req.user?.roleId ?? null },
+        })
+        return next(new AppError('无该项仓库作业执行权限', 403, 'PERMISSION_DENIED', { permission: permissionCode }))
+      }
+      return next()
+    })
+  }
+}
+
+function requireAnyPdaExecution(permissionCodes = []) {
+  const { PERMISSIONS } = require('../constants/permissions')
+  const codes = permissionCodes.filter(Boolean)
+  return (req, res, next) => {
+    loadRolePermissions(req, res, (error) => {
+      if (error) return next(error)
+      if (isSuperAdmin(req)) return next()
+      const perms = req.user?.permissions ?? []
+      if (!perms.includes(PERMISSIONS.PDA_WAREHOUSE_EXECUTE)) {
+        void recordAuthAudit({
+          eventType: AUTH_AUDIT_EVENT.PERMISSION_DENIED,
+          title: '库房现场作业资格校验拒绝',
+          description: `账号未授予库房现场作业资格 ${PERMISSIONS.PDA_WAREHOUSE_EXECUTE}`,
+          userId: req.user?.userId ?? null,
+          username: req.user?.username ?? null,
+          payload: { permission: PERMISSIONS.PDA_WAREHOUSE_EXECUTE, actions: codes, roleId: req.user?.roleId ?? null },
+        })
+        return next(new AppError('当前账号未授予库房现场作业资格，不能在 PDA 执行实物库存操作', 403, 'WAREHOUSE_OPERATOR_REQUIRED', { permission: PERMISSIONS.PDA_WAREHOUSE_EXECUTE }))
+      }
+      if (codes.length && !codes.some((c) => perms.includes(c))) {
+        const listed = codes.join(' | ')
+        void recordAuthAudit({
+          eventType: AUTH_AUDIT_EVENT.PERMISSION_DENIED,
+          title: 'PDA 作业权限校验拒绝',
+          description: `请求缺少执行权限 ${listed}`,
+          userId: req.user?.userId ?? null,
+          username: req.user?.username ?? null,
+          payload: { permission: listed, roleId: req.user?.roleId ?? null },
+        })
+        return next(new AppError('无该项仓库作业执行权限', 403, 'PERMISSION_DENIED', { permission: listed }))
+      }
+      return next()
+    })
+  }
+}
+
 module.exports = {
-  authMiddleware, requirePermission, requireAnyPermission, hasPermission, loadRolePermissions,
+  authMiddleware, requirePermission, requireAnyPermission, requirePdaExecution, requireAnyPdaExecution, hasPermission, loadRolePermissions,
 }

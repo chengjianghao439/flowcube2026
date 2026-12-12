@@ -21,7 +21,9 @@ export function useLogin(redirectTo?: string) {
 
   return useMutation({
     mutationFn: ({ username, password }: LoginMutationVars) =>
-      loginApi({ username, password }),
+      isPdaLogin || IS_CAPACITOR_PDA
+        ? loginApi({ username, password }, { headers: { 'X-Client': 'pda' } })
+        : loginApi({ username, password }),
     onSuccess: async (data, variables) => {
       persistErpApiBaseAfterLogin()
       // 【PDA baseURL 覆盖 bug 2026-08-28】applyErpApiBaseFromStorage 只适用于

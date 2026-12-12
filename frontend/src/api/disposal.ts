@@ -30,8 +30,58 @@ export const approveDisposalApi = (id: number) =>
 export const rejectDisposalApi = (id: number, reason?: string) =>
   client.post<null>(`/disposals/${id}/reject`, { reason })
 
-export const disposeDisposalApi = (id: number, requestKey: string, config?: AxiosRequestConfig) =>
-  client.post<DisposalExecutionResult>(`/disposals/${id}/dispose`, {}, { ...config, automaticReplay: false, _erpApiFallbackTried: true, skipGlobalError: true, headers: { ...config?.headers, 'X-Request-Key': requestKey } })
+export interface PendingPdaDisposalItem {
+  id: number
+  disposalId: number
+  productId: number
+  productCode: string
+  productName: string
+  unit: string
+  quantity: number
+  disposeType: number
+  remark: string | null
+}
+
+export interface PendingPdaDisposal {
+  id: number
+  disposalNo: string
+  warehouseId: number
+  warehouseName: string
+  status: number
+  statusName: string
+  remark: string | null
+  approvedAt: string | null
+  createdAt: string
+  items: PendingPdaDisposalItem[]
+}
+
+export const getPendingPdaDisposalsApi = (params?: { page?: number; pageSize?: number }) =>
+  client.get<{ list: PendingPdaDisposal[]; total: number; page: number; pageSize: number }>(
+    '/disposals/pending-pda',
+    { params, listMode: 'paged' },
+  )
+
+export const disposeDisposalApi = (
+  id: number,
+  requestKey: string,
+  config?: AxiosRequestConfig,
+  scans?: Array<{ itemId: number; containerId: number; qty: number }>,
+) =>
+  client.post<DisposalExecutionResult & { printJobIds?: number[] }>(
+    `/disposals/${id}/dispose`,
+    scans ? { scans } : {},
+    {
+      ...config,
+      automaticReplay: false,
+      _erpApiFallbackTried: true,
+      skipGlobalError: true,
+      headers: {
+        ...config?.headers,
+        'X-Request-Key': requestKey,
+        'X-Client': 'pda',
+      },
+    },
+  )
 
 export const cancelDisposalApi = (id: number) =>
   client.post<null>(`/disposals/${id}/cancel`)

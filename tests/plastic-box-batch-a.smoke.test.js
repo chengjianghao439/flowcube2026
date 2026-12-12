@@ -82,7 +82,7 @@ async function main() {
   const key = (p) => `${p}-${randomRef('K')}`
 
   /** 走真实业务链（采购→收货→上架）造一个整件库存码 */
-  async function makeWholeContainer(qty, opts = {}) {
+  async function makeWholeContainer(qty) {
     const po = await createPurchaseOrder(http, token, { supplier, warehouse, product, quantity: qty })
     assert.equal(po.status, 201, `采购单创建失败：${JSON.stringify(po.data).slice(0, 200)}`)
     const poId = po.data.data.id
@@ -125,10 +125,10 @@ async function main() {
 
   const fillReq = (boxId, sourceContainerId, k, extra = {}) =>
     http.post(`/api/plastic-boxes/${boxId}/fill`, {
-      token, headers: { 'X-Request-Key': k }, json: { sourceContainerId, ...extra },
+      token: ctx.warehouseToken, headers: pdaHeaders({ 'X-Request-Key': k }), json: { sourceContainerId, ...extra },
     })
   const repackReq = (boxId, body, k) =>
-    http.post(`/api/plastic-boxes/${boxId}/repack`, { token, headers: { 'X-Request-Key': k }, json: body })
+    http.post(`/api/plastic-boxes/${boxId}/repack`, { token: ctx.warehouseToken, headers: pdaHeaders({ 'X-Request-Key': k }), json: body })
 
   try {
     // ── 1. 放货：按来源整件全部放入，库存守恒 ─────────────────────────────────
@@ -303,11 +303,21 @@ async function main() {
       const src = await makeWholeContainer(60)
       const box = await createEmptyBox() // 设备仓 = warehouse.id
 
-      // 同仓：smoke 设备（绑定 warehouse.id）→ 允许
-      const okRes = await http.post(`/api/plastic-boxes/${box}/fill`, {
-        token, headers: { ...pdaHeaders(), 'X-Request-Key': key('pda-ok') }, json: { sourceContainerId: src },
+      // 同一账号、来源和请求键。ERP 不能转移实物，也不能占用 PDA 的请求键。
+      const k = key('pda-ok')
+      const erp = await http.post(`/api/plastic-boxes/${box}/fill`, {
+        token: ctx.warehouseToken, headers: { 'X-Request-Key': k }, json: { sourceContainerId: src },
       })
+      assert.equal(erp.status, 403)
+      assert.equal(erp.data?.code, 'PDA_ONLY')
+      assert.equal(Number((await containerOf(src)).remaining_qty), 60)
+      assert.equal(Number((await containerOf(box)).remaining_qty), 0)
+
+      const okRes = await fillReq(box, src, k)
       assert.equal(okRes.status, 200, `同仓 PDA 应可放货：${JSON.stringify(okRes.data).slice(0, 200)}`)
+
+      assert.equal(Number((await containerOf(src)).remaining_qty), 0)
+      assert.equal(Number((await containerOf(box)).remaining_qty), 60)
 
       // 无效票据 → 拒绝（不能因为带了头就放行）
       const bad = await http.post(`/api/plastic-boxes/${box}/fill`, {
@@ -316,6 +326,7 @@ async function main() {
         json: { sourceContainerId: src },
       })
       assert.equal(bad.status, 403, `无效票据必须拒绝：${JSON.stringify(bad.data).slice(0, 200)}`)
+      assert.equal(bad.data?.code, 'PDA_SESSION_REQUIRED')
 
       // **缺票**但带 X-Client: pda → 也必须被拒（不能「没票就当 PC」放行）
       const noTicket = await http.post(`/api/plastic-boxes/${box}/fill`, {
@@ -324,6 +335,7 @@ async function main() {
         json: { sourceContainerId: src },
       })
       assert.equal(noTicket.status, 403, `带 PDA 标记但缺票必须拒绝：${JSON.stringify(noTicket.data).slice(0, 200)}`)
+      assert.equal(noTicket.data?.code, 'PDA_SESSION_REQUIRED')
 
       // 跨仓：目标盒在另一个仓库，设备仓仍是 warehouse.id → 拒绝
       const otherWh = await http.post('/api/warehouses', { token, json: { name: `PB-A-OTHER-${randomRef('W')}`, type: 1 } })
@@ -337,6 +349,7 @@ async function main() {
         token, headers: { ...pdaHeaders(), 'X-Request-Key': key('pda-cross') }, json: { sourceContainerId: src },
       })
       assert.equal(cross.status, 403, `跨仓 PDA 必须拒绝：${JSON.stringify(cross.data).slice(0, 200)}`)
+      assert.equal(cross.data?.code, 'PDA_WAREHOUSE_MISMATCH')
     })
 
     // ── 8. 真实合法第二次操作 ────────────────────────────────────────────────
@@ -638,7 +651,7 @@ async function main() {
       const box = await createEmptyBox()
       const before = await stockQty()
       const r = await http.post(`/api/inventory/containers/${src}/split`, {
-        token, json: { qty: 50, targetContainerId: box },
+        token: ctx.warehouseToken, headers: pdaHeaders({ 'X-Request-Key': key('split') }), json: { qty: 50, targetContainerId: box },
       })
       assert.equal(r.status, 200, `旧 split 应成功：${JSON.stringify(r.data).slice(0, 200)}`)
       assert.equal(Number((await containerOf(src)).remaining_qty), 0, '整件部分拆入后原旧条码立即作废归零')

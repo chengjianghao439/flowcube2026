@@ -319,12 +319,17 @@ async function scenarioAdjustKeepsWarehouse(ctx, log, token) {
   })
   const reqId = Number(reqResp.data?.data?.id)
   log.assert('执行期改单申请提交成功', reqResp.ok && !!reqId, JSON.stringify(reqResp.data).slice(0, 300))
-  const adjResp = await http.post(`/api/warehouse-tasks/adjustment-requests/${reqId}/approve`, {
+  const repResp = await http.post(`/api/warehouse-tasks/adjustment-requests/${reqId}/report-intercept`, {
     token,
     headers: ctx.pdaHeaders(),
+    json: { interceptable: true },
+  })
+  log.assert('PDA 回报可截停成功', repResp.ok, JSON.stringify(repResp.data).slice(0, 300))
+  const adjResp = await http.post(`/api/sale/${saleId}/adjustment-requests/${reqId}/confirm`, {
+    token,
     json: {},
   })
-  log.assert('改单成功', adjResp.ok, JSON.stringify(adjResp.data).slice(0, 300))
+  log.assert('ERP 确认改单生效成功', adjResp.ok, JSON.stringify(adjResp.data).slice(0, 300))
 
   const items = await dbQuery(
     pool,
@@ -443,7 +448,7 @@ async function scenarioOperationReceiptLookup(ctx, log, token) {
 
   const status = await http.get(
     `/api/system/request-status/${encodeURIComponent(requestKey)}?action=inbound.receive`,
-    { token },
+    { token: ctx.warehouseToken },
   )
   log.assert(
     '★P0-6 回执查询接口存在且可用（修复前后端从未注册 /api/system，前端必然 404）',

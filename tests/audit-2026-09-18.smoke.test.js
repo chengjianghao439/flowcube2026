@@ -153,7 +153,7 @@ async function main() {
 
     const containerRow = async (id) => {
       const [[r]] = await conn.query(
-        'SELECT id,status,remaining_qty,initial_qty,warehouse_id,locked_by_task_id,transfer_order_id FROM inventory_containers WHERE id=?', [id])
+        'SELECT id,barcode,status,remaining_qty,initial_qty,warehouse_id,locked_by_task_id,transfer_order_id FROM inventory_containers WHERE id=?', [id])
       return r
     }
     const stockQty = async (warehouseId = wh) => {
@@ -177,12 +177,20 @@ async function main() {
   const tests = []
   const test = (name, run, isolation = 'REPEATABLE READ') => tests.push({ name, run, isolation })
 
+  async function requestAndVerifyVoid(f, taskId, containerId) {
+    const { barcode } = await f.containerRow(containerId)
+    await voidSvc.requestVoidReceipt(taskId, { reason: '撤回收货回归' }, operator)
+    await voidSvc.verifyVoidContainer(taskId, { barcode }, operator, { pdaWarehouseId: f.wh })
+  }
+
   // ── P0-5 ────────────────────────────────────────────────────────────────
   test('★P0-5 在途调拨容器必须让撤回收货整单拒绝（修复前会被整只置 VOID）', async f => {
     const { taskId, taskItemId } = await f.inboundTask(3)
     const containerId = await f.activeContainer(10, { inboundTaskId: taskId, inboundTaskItemId: taskItemId })
     const before = await f.containerRow(containerId)
 
+    // 申请和逐箱核实后、最后执行前发生在途调拨，执行时仍须重新拦截。
+    await requestAndVerifyVoid(f, taskId, containerId)
     // 复刻 transfer.service.js scanOut 对容器的写入：整箱移仓 + 置待上架 + 标记在途，数量不动
     const transferId = await insert(`INSERT INTO transfer_orders
       (order_no,from_warehouse_id,from_warehouse_name,to_warehouse_id,to_warehouse_name,status,operator_id,operator_name)
@@ -192,7 +200,7 @@ async function main() {
       [f.wh2, ce.CONTAINER_STATUS.PENDING_PUTAWAY, transferId, containerId])
 
     await assert.rejects(
-      () => voidSvc.voidReceipt(taskId, operator),
+      () => voidSvc.voidReceipt(taskId, operator, null, { pdaWarehouseId: f.wh }),
       (err) => {
         assert.equal(err.statusCode, 409, '必须是 409 业务拒绝而不是 500')
         assert.match(err.message, /调拨在途/, '错误信息要点明在途调拨，现场才知道去哪处理')
@@ -212,7 +220,8 @@ async function main() {
     const { taskId, taskItemId } = await f.inboundTask(3)
     const containerId = await f.activeContainer(10, { inboundTaskId: taskId, inboundTaskItemId: taskItemId })
 
-    await voidSvc.voidReceipt(taskId, operator)
+    await requestAndVerifyVoid(f, taskId, containerId)
+    await voidSvc.voidReceipt(taskId, operator, null, { pdaWarehouseId: f.wh })
 
     const after = await f.containerRow(containerId)
     assert.equal(Number(after.status), ce.CONTAINER_STATUS.VOID, '正常撤回应把容器置 VOID')
@@ -243,8 +252,10 @@ async function main() {
 
     // 盘点员在货架上只能扫到 binId；料箱里的 lockedId 物理上扫不到
     const [[binRow]] = await conn.query('SELECT barcode FROM inventory_containers WHERE id=?', [binId])
-    await stockcheckSvc.saveItemContainerScans(checkId, item.id, [{ barcode: binRow.barcode, countedQty: 5 }], operator, null, null, f.wh)
-    await stockcheckSvc.submit(checkId, operator)
+    await stockcheckSvc.saveItemContainerScans(checkId, item.id, [{ barcode: binRow.barcode, countedQty: 5 }], operator, null, null, f.wh, 'empty')
+    await stockcheckSvc.requestApproval(checkId, operator, null, f.wh)
+    await stockcheckSvc.approveDiff(checkId, operator)
+    await stockcheckSvc.submit(checkId, operator, null, null, f.wh)
 
     const lockedAfter = await f.containerRow(lockedId)
     assert.equal(Number(lockedAfter.status), ce.CONTAINER_STATUS.ACTIVE, '被锁定容器必须保持 ACTIVE')
@@ -269,8 +280,10 @@ async function main() {
       'SELECT id FROM inventory_check_items WHERE check_id=? AND product_id=?', [checkId, f.productId])
 
     const [[keepRow]] = await conn.query('SELECT barcode FROM inventory_containers WHERE id=?', [keepId])
-    await stockcheckSvc.saveItemContainerScans(checkId, item.id, [{ barcode: keepRow.barcode, countedQty: 5 }], operator, null, null, f.wh)
-    await stockcheckSvc.submit(checkId, operator)
+    await stockcheckSvc.saveItemContainerScans(checkId, item.id, [{ barcode: keepRow.barcode, countedQty: 5 }], operator, null, null, f.wh, 'empty')
+    await stockcheckSvc.requestApproval(checkId, operator, null, f.wh)
+    await stockcheckSvc.approveDiff(checkId, operator)
+    await stockcheckSvc.submit(checkId, operator, null, null, f.wh)
 
     const lostAfter = await f.containerRow(lostId)
     assert.equal(Number(lostAfter.remaining_qty), 0, '真盘亏（未扫到且未锁定）必须照常清零')
@@ -874,7 +887,7 @@ async function main() {
       VALUES (?,?,?,'审计回归','个',5)`, [checkId, f.productId, f.code])
     const key = unique('KEY')
 
-    const first = await svc.saveItemContainerScans(checkId, itemId, [{ barcode: container.barcode, countedQty: 5 }], operator, null, key, f.wh)
+    const first = await svc.saveItemContainerScans(checkId, itemId, [{ barcode: container.barcode, countedQty: 5 }], operator, null, key, f.wh, 'empty')
     assert.equal(first.scannedContainers, 1)
     const [[row]] = await conn.query(
       'SELECT action, resource_type, resource_id, status FROM operation_requests WHERE request_key=?', [key])
@@ -888,7 +901,7 @@ async function main() {
     assert.equal(Number(receipt.data?.itemId), itemId)
 
     // 同键重放：返回同一份结果，不得重复写入
-    const replay = await svc.saveItemContainerScans(checkId, itemId, [{ barcode: container.barcode, countedQty: 5 }], operator, null, key, f.wh)
+    const replay = await svc.saveItemContainerScans(checkId, itemId, [{ barcode: container.barcode, countedQty: 5 }], operator, null, key, f.wh, 'empty')
     assert.deepEqual(replay, first, '同请求键重放必须回放原结果')
   })
 

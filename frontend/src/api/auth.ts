@@ -14,8 +14,10 @@ interface LoginResult {
   user: User
 }
 
-export async function loginApi(params: LoginParams): Promise<LoginResult> {
-  const res = await apiClient.post<LoginResult>('/auth/login', params)
+export async function loginApi(params: LoginParams, config?: AxiosRequestConfig): Promise<LoginResult> {
+  const res = config
+    ? await apiClient.post<LoginResult>('/auth/login', params, config)
+    : await apiClient.post<LoginResult>('/auth/login', params)
   return res
 }
 

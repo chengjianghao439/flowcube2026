@@ -1,3 +1,4 @@
+const { autoAssignAfterCommit } = require('./warehouse-tasks.sorting-bin')
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
@@ -16,7 +17,7 @@ const {
 /**
  * 打包完成，自动推进到「待出库」（5→6）
  */
-async function packDoneWithinTransaction(conn, id, { requestKey, userId, scopeWarehouseIds = null, pdaWarehouseId = null } = {}) {
+async function packDoneWithinTransaction(conn, id, { requestKey, userId, scopeWarehouseIds = null, pdaWarehouseId = null, onRelease } = {}) {
   const taskRow = await lockStatusRow(conn, {
     table: 'warehouse_tasks',
     id,
@@ -70,6 +71,7 @@ async function packDoneWithinTransaction(conn, id, { requestKey, userId, scopeWa
   // 离开格子（见 warehouse-tasks.sort.js 里对应的说明）。
   if (taskRow.sorting_bin_id) {
     await sortingBinSvc.releaseByTask(conn, id)
+    onRelease?.(taskRow.warehouse_id)
     await conn.query('UPDATE warehouse_tasks SET sorting_bin_id=NULL, sorting_bin_code=NULL WHERE id=?', [id])
   }
 
@@ -106,17 +108,23 @@ async function packDoneWithinTransaction(conn, id, { requestKey, userId, scopeWa
 
 async function packDone(id, { requestKey, userId, scopeWarehouseIds = null, pdaWarehouseId = null } = {}) {
   const conn = await pool.getConnection()
+  let releasedWarehouseId
+  let payload
   try {
     await conn.beginTransaction()
-    const payload = await packDoneWithinTransaction(conn, id, { requestKey, userId, scopeWarehouseIds, pdaWarehouseId })
+    payload = await packDoneWithinTransaction(conn, id, {
+      requestKey, userId, scopeWarehouseIds, pdaWarehouseId,
+      onRelease: warehouseId => { releasedWarehouseId = warehouseId },
+    })
     await conn.commit()
-    return payload
   } catch (e) {
     await conn.rollback()
     throw e
   } finally {
     conn.release()
   }
+  if (releasedWarehouseId) await autoAssignAfterCommit([releasedWarehouseId], 'auto_after_pack_release')
+  return payload
 }
 
 module.exports = {

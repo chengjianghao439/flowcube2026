@@ -332,6 +332,35 @@ async function assertTaskShipPhotoClosure(conn, taskId) {
   }
 }
 
+async function assertTaskReturnBoxVerificationClosure(conn, taskId) {
+  const [lockedRows] = await conn.query(
+    `SELECT id, barcode
+       FROM inventory_containers
+      WHERE locked_by_task_id = ? AND deleted_at IS NULL
+      ORDER BY id ASC
+      FOR SHARE`,
+    [taskId],
+  )
+  if (!lockedRows.length) return
+  const [verifiedRows] = await conn.query(
+    `SELECT container_id
+       FROM warehouse_task_return_verifications
+      WHERE task_id = ?
+      FOR SHARE`,
+    [taskId],
+  )
+  const verifiedIds = new Set(verifiedRows.map(r => Number(r.container_id)))
+  const missing = lockedRows.filter(r => !verifiedIds.has(Number(r.id)))
+  if (missing.length) {
+    const preview = missing.slice(0, 3).map(r => r.barcode).filter(Boolean).join('、')
+    throw new AppError(
+      `还有 ${missing.length} 箱退货实物条码未逐箱核对${preview ? `（如 ${preview}）` : ''}，请全部核对后再确认出库`,
+      409,
+      'RETURN_BOXES_UNVERIFIED',
+    )
+  }
+}
+
 const genTaskNo = conn => generateDailyCode(conn, 'WT', 'warehouse_tasks', 'task_no')
 
 module.exports = {
@@ -345,5 +374,6 @@ module.exports = {
   assertTaskPackagingClosure,
   assertTaskPackagePrintClosure,
   assertTaskShipPhotoClosure,
+  assertTaskReturnBoxVerificationClosure,
   assertTaskScope,
 }

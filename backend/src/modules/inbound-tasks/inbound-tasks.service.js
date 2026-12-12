@@ -25,4 +25,8 @@ module.exports = {
   closeReceiving: command.closeReceiving,
   putaway: putaway.putaway,
   voidReceipt: voidModule.voidReceipt,
+  requestVoidReceipt: voidModule.requestVoidReceipt,
+  cancelVoidReceiptRequest: voidModule.cancelVoidReceiptRequest,
+  listVoidPendingTasks: voidModule.listVoidPendingTasks,
+  verifyVoidContainer: voidModule.verifyVoidContainer,
 }

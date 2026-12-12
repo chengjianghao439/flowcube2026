@@ -37,7 +37,6 @@ vi.mock('@/store/authStore', () => ({ useAuthStore: (select: (value: { isAuthent
 vi.mock('@/components/pda/PdaConnectionGate', () => ({ default: ({ children }: { children: ReactNode }) => children }))
 vi.mock('@/components/pda/PdaRoutePermission', () => ({ default: ({ children }: { children: ReactNode }) => children }))
 vi.mock('@/components/pda/PdaNetworkBar', () => ({ default: () => null }))
-vi.mock('@/components/shared/AppToast', () => ({ AppToast: () => null }))
 vi.mock('@/hooks/usePdaUpdate', () => ({ usePdaUpdate: () => ({ newVersion: null, dismiss: vi.fn(), checkUpdate: vi.fn() }) }))
 vi.mock('@/pages/pda', () => ({ default: function Home() {
   const navigate = useNavigate()

@@ -1,10 +1,11 @@
+const crypto = require('crypto')
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { MOVE_TYPE, writeInventoryLog } = require('../../engine/inventoryEngine')
-const { assertStockcheckLossSupported, adjustContainersForStockcheck, SOURCE_TYPE, CONTAINER_STATUS, lockStockDimension, syncStockFromContainers, isInvalidatedOldContainer } = require('../../engine/containerEngine')
+const { assertStockcheckLossSupported, adjustContainersForStockcheck, createContainer, promotePendingContainerToActive, SOURCE_TYPE, CONTAINER_STATUS, lockStockDimension, syncStockFromContainers, isInvalidatedOldContainer } = require('../../engine/containerEngine')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
-const { beginCreationOperationRequest, beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
+const { beginCreationOperationRequest, beginResourceOperationRequest, completeOperationRequest, failOperationRequest } = require('../../utils/operationRequest')
 const { assertStatusAction } = require('../../constants/documentStatusRules')
 const { scopeFilter, assertInScope } = require('../../utils/warehouseScope')
 const { normalizePagination } = require('../../utils/pagination')
@@ -13,10 +14,93 @@ const { roundQty } = require('../../utils/unitConversion')
 const logger = require('../../utils/logger')
 const getEnqueueQtyChangedContainerLabels = () => require('../print-jobs/print-jobs.service').enqueueQtyChangedContainerLabels
 
-const STATUS = { 0:'草稿', 1:'进行中', 2:'已完成', 3:'已取消' }
-const fmt = r => ({ id:r.id, checkNo:r.check_no, warehouseId:r.warehouse_id, warehouseName:r.warehouse_name, checkType:r.check_type!=null?Number(r.check_type):1, scopeType:r.scope_type||null, scopeValue:r.scope_value||null, sourceType:r.source_type||'manual', status:Number(r.status), statusName:STATUS[Number(r.status)]||'进行中', remark:r.remark, operatorId:r.operator_id, operatorName:r.operator_name, createdAt:r.created_at })
+const STATUS = { 0:'草稿', 1:'进行中', 2:'已完成', 3:'已取消', 4:'待ERP确认', 5:'已确认待执行' }
+const fmt = r => ({ id:r.id, checkNo:r.check_no, warehouseId:r.warehouse_id, warehouseName:r.warehouse_name, checkType:r.check_type!=null?Number(r.check_type):1, scopeType:r.scope_type||null, scopeValue:r.scope_value||null, sourceType:r.source_type||'manual', status:Number(r.status), statusName:STATUS[Number(r.status)]||'进行中', remark:r.remark, operatorId:r.operator_id, operatorName:r.operator_name, approvalRequestedAt:r.approval_requested_at||null, approvedByName:r.approved_by_name||null, approvedAt:r.approved_at||null, rejectReason:r.reject_reason||null, createdAt:r.created_at })
 
 const genNo = conn => generateDailyCode(conn, 'SC', 'inventory_checks', 'check_no')
+
+function isCountedZero(item) {
+  return item.actual_qty != null && Number(item.actual_qty) === 0
+}
+
+function computeFormalScansVersion(rows, zeroProductIds = []) {
+  if (!rows.length && !zeroProductIds.length) return 'empty'
+  const canonical = rows
+    .map(r => [
+      Number(r.container_id ?? r.containerId),
+      roundQty(Number(r.counted_qty ?? r.countedQty)).toFixed(2),
+      r.scanned_location_id ?? r.scannedLocationId ?? '',
+      r.expected_location_id ?? r.expectedLocationId ?? '',
+      Number(r.location_mismatch ?? r.locationMismatch ?? 0),
+    ].join(':'))
+    .concat([...new Set(zeroProductIds)].map(id => `zero:${id}`))
+    .sort()
+    .join('|')
+  return crypto.createHash('sha256').update(canonical).digest('hex').slice(0, 16)
+}
+
+// 旧客户端可能重试已成功的请求，必须在范围校验与回放之后才要求版本。
+function assertFormalVersion(rows, expected, target, zeroProductIds) {
+  if (typeof expected !== 'string' || !expected.trim()) {
+    throw new AppError('缺少盘点记录版本，请更新 PDA 并重新打开盘点单', 409, 'FORMAL_VERSION_REQUIRED')
+  }
+  const currentFormalVersion = computeFormalScansVersion(rows, zeroProductIds)
+  if (currentFormalVersion !== expected.trim()) {
+    throw new AppError(`同事刚刚更新了本${target}的正式盘点结果，请先刷新核对后再提交`, 409, 'FORMAL_SCANS_CHANGED', { currentFormalVersion })
+  }
+}
+
+// 原键重试需要可查询的终态。只保留已明确拒绝的版本冲突回执，任何业务写入都退回保存点。
+async function rollbackScan(conn, state, error) {
+  if (state?.enabled && !state.replay && ['FORMAL_SCANS_CHANGED', 'FORMAL_VERSION_REQUIRED'].includes(error.code)) {
+    try {
+      await conn.query('ROLLBACK TO SAVEPOINT before_scan')
+      await failOperationRequest({ ...state, errorMessage: error.message, conn })
+      await conn.commit()
+      return
+    } catch (failure) {
+      await conn.rollback()
+      throw failure
+    }
+  }
+  await conn.rollback()
+}
+
+function resolveBoxScanAttribution(containerId, countedQty, existingFormalRows, operator) {
+  const cid = Number(containerId)
+  const formal = (existingFormalRows || []).find((r) => Number(r.container_id) === cid)
+  const formalMatchesQty = Boolean(
+    formal && Math.abs(roundQty(Number(formal.counted_qty)) - roundQty(Number(countedQty))) <= 1e-6,
+  )
+  // 现场库位证据独立于实盘数量：按商品只更正实盘数（未重新扫库位）时，继续继承上一次已确认的现场库位、当时账面库位与串位事实
+  const formalLocId = formal && formal.scanned_location_id != null ? Number(formal.scanned_location_id) : null
+  const inheritedFormalLocation = formalLocId != null
+  const inheritedExpectedLocationId = inheritedFormalLocation && formal.expected_location_id != null
+    ? Number(formal.expected_location_id)
+    : null
+  const inheritedLocationMismatch = inheritedFormalLocation
+    ? Number(formal.location_mismatch || 0)
+    : null
+
+  if (formalMatchesQty && (formal.scanned_by != null || formal.scanned_by_name)) {
+    return {
+      scannedBy: formal.scanned_by != null ? Number(formal.scanned_by) : null,
+      scannedByName: formal.scanned_by_name || null,
+      scannedLocationId: formalLocId,
+      inheritedFormalLocation,
+      expectedLocationId: inheritedExpectedLocationId,
+      locationMismatch: inheritedLocationMismatch,
+    }
+  }
+  return {
+    scannedBy: operator?.userId ?? null,
+    scannedByName: operator?.realName ?? null,
+    scannedLocationId: formalLocId,
+    inheritedFormalLocation,
+    expectedLocationId: inheritedExpectedLocationId,
+    locationMismatch: inheritedLocationMismatch,
+  }
+}
 
 function assertValidActualQty(actualQty) {
   const normalized = Number(actualQty)
@@ -169,31 +253,36 @@ async function listPendingScanChecks(scopeWarehouseIds = null) {
   // 注意：SQL 文本里不要写 `--` 行内注释——后面若跟全角标点 MySQL 不认为它是注释，
   // 直接 ER_PARSE_ERROR（本轮就踩过一次）。
   const [rows] = await pool.query(
-    `SELECT ic.id, ic.check_no, ic.warehouse_id, ic.warehouse_name,
+    `SELECT ic.id, ic.check_no, ic.warehouse_id, ic.warehouse_name, ic.status,
             ic.check_type, ic.scope_type, ic.scope_value, ic.source_type,
-            ic.operator_name, ic.remark, ic.created_at,
+            ic.operator_name, ic.remark, ic.approved_by_name, ic.approved_at, ic.reject_reason, ic.created_at,
             COUNT(ici.id) AS itemCount,
             COALESCE(SUM(CASE WHEN ici.id IS NOT NULL AND ici.actual_qty IS NULL THEN 1 ELSE 0 END), 0) AS pendingCount,
             COALESCE(SUM(ici.book_qty), 0) AS totalBookQty,
             MIN(ici.product_name) AS firstProductName
        FROM inventory_checks ic
        LEFT JOIN inventory_check_items ici ON ici.check_id = ic.id
-      WHERE ic.status = 1 AND ic.deleted_at IS NULL${scope.sql}
-      GROUP BY ic.id, ic.check_no, ic.warehouse_id, ic.warehouse_name,
+      WHERE ic.status IN (1, 5) AND ic.deleted_at IS NULL${scope.sql}
+      GROUP BY ic.id, ic.check_no, ic.warehouse_id, ic.warehouse_name, ic.status,
                ic.check_type, ic.scope_type, ic.scope_value, ic.source_type,
-               ic.operator_name, ic.remark, ic.created_at
-      ORDER BY ic.created_at ASC`,
+               ic.operator_name, ic.remark, ic.approved_by_name, ic.approved_at, ic.reject_reason, ic.created_at
+      ORDER BY CASE WHEN ic.status = 5 THEN 0 ELSE 1 END ASC, ic.created_at ASC`,
     scope.params,
   )
   return rows.map(r => ({
     id: Number(r.id), checkNo: r.check_no,
     warehouseId: Number(r.warehouse_id), warehouseName: r.warehouse_name,
+    status: Number(r.status),
+    statusName: STATUS[Number(r.status)] || '进行中',
     checkType: Number(r.check_type || 1),
     scopeType: r.scope_type || null,
     scopeValue: r.scope_value || null,
     sourceType: r.source_type || 'manual',
     operatorName: r.operator_name || null,
     remark: r.remark || null,
+    approvedByName: r.approved_by_name || null,
+    approvedAt: r.approved_at || null,
+    rejectReason: r.reject_reason || null,
     createdAt: r.created_at,
     itemCount: Number(r.itemCount),
     pendingCount: Number(r.pendingCount),
@@ -228,13 +317,35 @@ async function getScanItems(id, scopeWarehouseIds = null) {
   const itemIds = items.map(i => i.id)
   const productIds = [...new Set(items.map(i => Number(i.product_id)).filter(n => n > 0))]
   const scansByItem = new Map()
+  const surplusByItem = new Map()
   const locationsByProduct = new Map()
   let mismatchCount = 0
   if (itemIds.length) {
+    const [surplusRows] = await pool.query(
+      `SELECT id, check_item_id, product_id, location_id, location_code, qty, container_id, barcode, print_job_id, label_confirmed_at, remark
+         FROM inventory_check_surplus_entries
+        WHERE check_item_id IN (?) ORDER BY id ASC`,
+      [itemIds],
+    )
+    for (const s of surplusRows) {
+      const k = Number(s.check_item_id)
+      if (!surplusByItem.has(k)) surplusByItem.set(k, [])
+      surplusByItem.get(k).push({
+        id: Number(s.id),
+        locationId: Number(s.location_id),
+        locationCode: s.location_code || '',
+        qty: roundQty(Number(s.qty)),
+        containerId: Number(s.container_id),
+        barcode: s.barcode,
+        printJobId: s.print_job_id != null ? Number(s.print_job_id) : null,
+        labelConfirmedAt: s.label_confirmed_at || null,
+        remark: s.remark || null,
+      })
+    }
     const [scanRows] = await pool.query(
       `SELECT s.check_item_id, s.container_id, s.barcode, s.counted_qty,
               s.scanned_location_id, s.expected_location_id, s.location_mismatch,
-              c.container_type,
+              c.container_type, c.location_id AS container_location_id,
               loc.code AS location_code,
               sl.code AS scanned_location_code,
               el.code AS expected_location_code,
@@ -256,12 +367,14 @@ async function getScanItems(id, scopeWarehouseIds = null) {
       const isMismatch = Number(r.location_mismatch) === 1
       if (isMismatch) mismatchCount += 1
       scansByItem.get(k).push({
+        formalVersion: computeFormalScansVersion([r]),
         containerId: Number(r.container_id),
         barcode: r.barcode,
         containerBookQty: r.container_book_qty == null ? null : Number(r.container_book_qty),
         countedQty: Number(r.counted_qty),
         individual: Number(r.individual) === 1,
         containerKind: isLooseBox ? 'plastic_box' : 'inventory',
+        containerLocationId: r.container_location_id != null ? Number(r.container_location_id) : null,
         locationCode: r.location_code || null,
         scannedLocationId: r.scanned_location_id != null ? Number(r.scanned_location_id) : null,
         scannedLocationCode: r.scanned_location_code || null,
@@ -318,24 +431,31 @@ async function getScanItems(id, scopeWarehouseIds = null) {
     }
   }
 
-  let scopeLocations = []
-  if (explicitLocationIds.length) {
-    const [locRows] = await pool.query(
-      `SELECT id, code, name FROM warehouse_locations WHERE id IN (${explicitLocationIds.map(() => '?').join(',')}) AND deleted_at IS NULL ORDER BY code ASC`,
-      explicitLocationIds,
-    )
-    scopeLocations = locRows.map((l) => ({
-      id: Number(l.id),
-      code: l.code,
-      name: l.name || null,
-      expectedContainers: expectedContainersByLoc.get(Number(l.id)) || [],
-    }))
-  } else {
-    scopeLocations = [...derivedLocMap.values()].map((l) => ({
-      ...l,
-      expectedContainers: expectedContainersByLoc.get(l.id) || [],
-    }))
+  // 原来没有账面箱的库位也可能出现串位实扫，接班时必须能读到它的正式版本。
+  const byLocation = new Map()
+  const locations = explicitLocationIds.length ? new Map() : derivedLocMap
+  for (const scans of scansByItem.values()) {
+    for (const scan of scans) {
+      const id = scan.scannedLocationId ?? scan.containerLocationId
+      if (id == null) continue
+      if (!byLocation.has(id)) byLocation.set(id, [])
+      byLocation.get(id).push(scan)
+    }
   }
+  const missingIds = [...new Set([...explicitLocationIds, ...byLocation.keys()])].filter(id => !locations.has(id))
+  if (missingIds.length) {
+    const [locRows] = await pool.query(
+      'SELECT id, code, name FROM warehouse_locations WHERE warehouse_id=? AND id IN (?) AND deleted_at IS NULL ORDER BY code ASC',
+      [check.warehouse_id, missingIds],
+    )
+    for (const l of locRows) locations.set(Number(l.id), { id: Number(l.id), code: l.code, name: l.name || null })
+  }
+  const zeroProducts = new Set(items.filter(isCountedZero).map(it => Number(it.product_id)))
+  const scopeLocations = [...locations.values()].map(l => {
+    const expectedContainers = expectedContainersByLoc.get(l.id) || []
+    const zeroIds = expectedContainers.map(c => c.productId).filter(id => zeroProducts.has(id))
+    return { ...l, formalVersion: computeFormalScansVersion(byLocation.get(l.id) || [], zeroIds), expectedContainers }
+  })
 
   return {
     id: Number(check.id), checkNo: check.check_no,
@@ -347,24 +467,29 @@ async function getScanItems(id, scopeWarehouseIds = null) {
     remark: check.remark || null,
     mismatchCount,
     scopeLocations,
-    items: items.map(r => ({
-      id: Number(r.id), productId: Number(r.product_id), productCode: r.product_code, productName: r.product_name,
-      articleNumber: r.article_number || null,
-      spec: r.spec || null,
-      color: r.color || null,
-      unit: r.unit, bookQty: roundQty(Number(r.book_qty)),
-      actualQty: r.actual_qty != null ? roundQty(Number(r.actual_qty)) : null,
-      bookContainerCount: Number(r.book_container_count),
-      bookLooseBoxCount: Number(r.book_loose_box_count || 0),
-      scannedContainerCount: Number(r.scanned_container_count),
-      locations: locationsByProduct.get(Number(r.product_id)) || [],
-      scans: scansByItem.get(Number(r.id)) || [],
-    })),
+    items: items.map(r => {
+      const itemScans = scansByItem.get(Number(r.id)) || []
+      return {
+        id: Number(r.id), productId: Number(r.product_id), productCode: r.product_code, productName: r.product_name,
+        articleNumber: r.article_number || null,
+        spec: r.spec || null,
+        color: r.color || null,
+        unit: r.unit, bookQty: roundQty(Number(r.book_qty)),
+        actualQty: r.actual_qty != null ? roundQty(Number(r.actual_qty)) : null,
+        bookContainerCount: Number(r.book_container_count),
+        bookLooseBoxCount: Number(r.book_loose_box_count || 0),
+        scannedContainerCount: Number(r.scanned_container_count),
+        formalVersion: computeFormalScansVersion(itemScans, isCountedZero(r) ? [r.product_id] : []),
+        locations: locationsByProduct.get(Number(r.product_id)) || [],
+        scans: itemScans,
+        surplusEntries: surplusByItem.get(Number(r.id)) || [],
+      }
+    }),
   }
 }
 
 /**
- * 保存某明细行的现场扫码容器集（PDA 扫完一次性提交，**整行替换语义**——天然幂等，断网重扫直接覆盖）。
+ * 保存某明细行的现场扫码容器集（PDA 扫完一次性提交，**整行替换语义**，按原键回放，按打开时版本校验新提交）。
  * 实盘数 = 各容器实盘数之和（派生，非手填）。
  *
  * 校验（宁可当场拒，不让现场扫完整仓才发现）：
@@ -373,8 +498,9 @@ async function getScanItems(id, scopeWarehouseIds = null) {
  *  - 数量容器实盘须 ≥0 且不得多于账面剩余——盘盈不是仓库现场能决策的事，走 ERP 手工调整；
  *  - 同一条码本批重复 → 拒。
  */
-async function saveItemContainerScans(id, itemId, scans, operator, scopeWarehouseIds = null, requestKey = null, pdaWarehouseId = null) {
+async function saveItemContainerScans(id, itemId, scans, operator, scopeWarehouseIds = null, requestKey = null, pdaWarehouseId = null, expectedFormalVersion = null) {
   const conn = await pool.getConnection()
+  let requestState
   try {
     await conn.beginTransaction()
     const checkRow = await lockStatusRow(conn, { table:'inventory_checks', id, columns:'id, warehouse_id, status', entityName:'盘点单' })
@@ -385,7 +511,7 @@ async function saveItemContainerScans(id, itemId, scans, operator, scopeWarehous
     // 而 PDA 页面用 requestAction='stockcheck.scan' 查回执 → 断网重连必然 not_found，只能靠
     // resolveServerState 兜底。这里按 stockcheck.scan.<盘点单ID> 绑定单据（与 submit 同款写法），
     // 前端用基础 action 查时由 getScopedOperationRequestStatus 的 `<base>.%` 分支解析回执。
-    const requestState = await beginResourceOperationRequest(conn, {
+    requestState = await beginResourceOperationRequest(conn, {
       requestKey,
       action: 'stockcheck.scan',
       userId: operator?.userId ?? null,
@@ -397,10 +523,11 @@ async function saveItemContainerScans(id, itemId, scans, operator, scopeWarehous
       await conn.rollback()
       return requestState.responseData
     }
+    if (requestState.enabled) await conn.query('SAVEPOINT before_scan')
     assertStatusAction('stockcheck', 'edit', checkRow.status)
 
     const [[item]] = await conn.query(
-      'SELECT id, product_id, product_name, book_qty FROM inventory_check_items WHERE id=? AND check_id=? FOR UPDATE',
+      'SELECT id, product_id, product_name, book_qty, actual_qty FROM inventory_check_items WHERE id=? AND check_id=? FOR UPDATE',
       [itemId, id],
     )
     if (!item) throw new AppError('盘点明细不存在', 404)
@@ -463,8 +590,8 @@ async function saveItemContainerScans(id, itemId, scans, operator, scopeWarehous
             isLooseBox ? 'LOOSE_BOX_COUNT_REQUIRED' : 'SCAN_COUNT_REQUIRED',
           )
         }
-        if (counted > Number(c.remaining_qty) + 1e-9) {
-          throw new AppError(`条码 ${n.barcode} 实盘 ${counted} 多于账面 ${Number(c.remaining_qty)}，请核实是否扫错；盘盈请走 ERP 手工调整`, 409, 'SCAN_OVER_COUNT')
+        if (counted > Number(c.remaining_qty) + 1e-9 && !n.confirmOverCount) {
+          throw new AppError(`条码 ${n.barcode} 实盘 ${counted} 多于账面 ${Number(c.remaining_qty)}，请核实后勾选「确认盘盈」重新提交`, 409, 'SCAN_OVER_COUNT')
         }
       }
       const expectedLocationId = c.location_id != null ? Number(c.location_id) : null
@@ -480,22 +607,45 @@ async function saveItemContainerScans(id, itemId, scans, operator, scopeWarehous
     }
 
     await assertQtyPrecision(conn, rows.map(r => ({ productId: item.product_id, qty: r.countedQty, label: `条码 ${r.barcode} 实盘数量` })))
+    const [existingFormalRows] = await conn.query(
+      'SELECT container_id, barcode, counted_qty, scanned_location_id, expected_location_id, location_mismatch, scanned_by, scanned_by_name FROM inventory_check_item_containers WHERE check_item_id = ? ORDER BY container_id ASC FOR UPDATE',
+      [itemId],
+    )
+    assertFormalVersion(existingFormalRows, expectedFormalVersion, '商品', isCountedZero(item) ? [item.product_id] : [])
     await conn.query('DELETE FROM inventory_check_item_containers WHERE check_item_id=?', [itemId])
     if (rows.length) await conn.query(
       'INSERT INTO inventory_check_item_containers (check_item_id, container_id, barcode, counted_qty, scanned_location_id, expected_location_id, location_mismatch, scanned_by, scanned_by_name) VALUES ?',
-      [rows.map(r => [itemId, r.containerId, r.barcode, r.countedQty, r.scannedLocationId, r.expectedLocationId, r.locationMismatch, operator?.userId ?? null, operator?.realName ?? null])],
+      [rows.map(r => {
+        const attr = resolveBoxScanAttribution(r.containerId, r.countedQty, existingFormalRows, operator)
+        const finalScannedLocId = r.scannedLocationId ?? attr.scannedLocationId
+        const rawContainerLocId = containerByBarcode.get(r.barcode.toUpperCase())?.location_id
+        const normalizedContainerLocId = rawContainerLocId != null ? Number(rawContainerLocId) : null
+        const useInheritedFormalLoc = r.scannedLocationId == null && attr.inheritedFormalLocation
+        const finalExpectedLocId = useInheritedFormalLoc
+          ? attr.expectedLocationId
+          : (finalScannedLocId != null ? (r.expectedLocationId ?? normalizedContainerLocId) : null)
+        const finalMismatch = useInheritedFormalLoc
+          ? Number(attr.locationMismatch || 0)
+          : (finalScannedLocId != null && finalExpectedLocId !== finalScannedLocId ? 1 : r.locationMismatch)
+        return [itemId, r.containerId, r.barcode, r.countedQty, finalScannedLocId, finalExpectedLocId, finalMismatch, attr.scannedBy, attr.scannedByName]
+      })],
     )
-    // 实盘数 = 各容器实盘之和（派生）；一个都没扫 = 0（全行盘亏），与序列号盘点同语义
-    const actualQty = rows.reduce((sum, r) => sum + r.countedQty, 0)
+    // 实盘数 = 各容器实盘之和 + 无码盘盈建标之和
+    const [[surplusSumRow]] = await conn.query(
+      'SELECT COALESCE(SUM(qty), 0) AS total FROM inventory_check_surplus_entries WHERE check_item_id = ?',
+      [itemId],
+    )
+    const surplusTotal = roundQty(Number(surplusSumRow?.total || 0))
+    const actualQty = roundQty(rows.reduce((sum, r) => sum + r.countedQty, 0) + surplusTotal)
     await conn.query(
       'UPDATE inventory_check_items SET actual_qty=?, diff_qty=? WHERE id=?',
-      [actualQty, actualQty - Number(item.book_qty), itemId],
+      [actualQty, roundQty(actualQty - Number(item.book_qty)), itemId],
     )
     const result = { itemId: Number(itemId), scannedContainers: rows.length, actualQty, bookQty: Number(item.book_qty), diffQty: actualQty - Number(item.book_qty) }
     await completeOperationRequest(conn, requestState, { data: result, message: '扫码结果已记录', resourceType: 'stockcheck', resourceId: id })
     await conn.commit()
     return result
-  } catch (e) { await conn.rollback(); throw e }
+  } catch (e) { await rollbackScan(conn, requestState, e); throw e }
   finally { conn.release() }
 }
 
@@ -504,11 +654,12 @@ async function saveItemContainerScans(id, itemId, scans, operator, scopeWarehous
  * 并比对条码的系统库位与实际扫码库位，识别「串位货」落库供 ERP 展示处理。
  * 按库位替换语义：重扫同一库位会覆盖该库位此前记录，不影响其他库位已扫条码。
  */
-async function saveLocationContainerScans(id, locationId, scans, operator, scopeWarehouseIds = null, requestKey = null, pdaWarehouseId = null) {
+async function saveLocationContainerScans(id, locationId, scans, operator, scopeWarehouseIds = null, requestKey = null, pdaWarehouseId = null, expectedFormalVersion = null) {
   const locId = Number(locationId)
   if (!Number.isSafeInteger(locId) || locId <= 0) throw new AppError('库位编号无效', 400)
 
   const conn = await pool.getConnection()
+  let requestState
   try {
     await conn.beginTransaction()
     const checkRow = await lockStatusRow(conn, { table: 'inventory_checks', id, columns: 'id, warehouse_id, status', entityName: '盘点单' })
@@ -516,7 +667,7 @@ async function saveLocationContainerScans(id, locationId, scans, operator, scope
     if (pdaWarehouseId == null) throw new AppError('设备尚未绑定仓库，无法执行盘点扫码', 403, 'PDA_WAREHOUSE_REQUIRED')
     if (Number(pdaWarehouseId) !== Number(checkRow.warehouse_id)) throw new AppError('当前设备绑定仓库与盘点单仓库不一致', 403, 'PDA_WAREHOUSE_MISMATCH')
 
-    const requestState = await beginResourceOperationRequest(conn, {
+    requestState = await beginResourceOperationRequest(conn, {
       requestKey,
       action: 'stockcheck.loc-scan',
       userId: operator?.userId ?? null,
@@ -527,6 +678,7 @@ async function saveLocationContainerScans(id, locationId, scans, operator, scope
       await conn.rollback()
       return requestState.responseData
     }
+    if (requestState.enabled) await conn.query('SAVEPOINT before_scan')
     assertStatusAction('stockcheck', 'edit', checkRow.status)
 
     const [[loc]] = await conn.query(
@@ -538,7 +690,7 @@ async function saveLocationContainerScans(id, locationId, scans, operator, scope
     }
 
     const [checkItems] = await conn.query(
-      'SELECT id, product_id, product_code, product_name, unit, book_qty FROM inventory_check_items WHERE check_id=? ORDER BY id ASC FOR UPDATE',
+      'SELECT id, product_id, product_code, product_name, unit, book_qty, actual_qty FROM inventory_check_items WHERE check_id=? ORDER BY id ASC FOR UPDATE',
       [id],
     )
     if (!checkItems.length) throw new AppError('该盘点单暂无盘点明细', 400)
@@ -554,7 +706,7 @@ async function saveLocationContainerScans(id, locationId, scans, operator, scope
       if (!bc) throw new AppError('存在空条码，请重新扫描', 400)
       if (seen.has(bc.toUpperCase())) throw new AppError(`条码 ${bc} 本批重复扫描`, 400, 'SCAN_DUP_IN_BATCH')
       seen.add(bc.toUpperCase())
-      normalized.push({ barcode: bc, countedQty: raw?.countedQty })
+      normalized.push({ barcode: bc, countedQty: raw?.countedQty, expectedScanVersion: raw.expectedScanVersion })
     }
 
     const containerByBarcode = new Map()
@@ -574,13 +726,7 @@ async function saveLocationContainerScans(id, locationId, scans, operator, scope
       for (const c of cRows) containerByBarcode.set(String(c.barcode).toUpperCase(), c)
     }
 
-    // 查找本库位此前记录过哪些明细行，重扫后需一并重算这些行的实盘数
-    const [prevRows] = await conn.query(
-      'SELECT DISTINCT check_item_id FROM inventory_check_item_containers WHERE check_item_id IN (?) AND scanned_location_id = ?',
-      [allItemIds, locId],
-    )
-    const affectedItemIds = new Set(prevRows.map((r) => Number(r.check_item_id)))
-
+    const affectedItemIds = new Set()
     const inScopeRows = []
     const mismatches = []
     const outOfScopeContainers = []
@@ -633,13 +779,14 @@ async function saveLocationContainerScans(id, locationId, scans, operator, scope
             isLooseBox ? 'LOOSE_BOX_COUNT_REQUIRED' : 'SCAN_COUNT_REQUIRED',
           )
         }
-        if (counted > Number(c.remaining_qty) + 1e-9) {
-          throw new AppError(`条码 ${n.barcode} 实盘 ${counted} 多于账面 ${Number(c.remaining_qty)}，请核实是否扫错；盘盈请走 ERP 手工调整`, 409, 'SCAN_OVER_COUNT')
+        if (counted > Number(c.remaining_qty) + 1e-9 && !n.confirmOverCount) {
+          throw new AppError(`条码 ${n.barcode} 实盘 ${counted} 多于账面 ${Number(c.remaining_qty)}，请核实后勾选「确认盘盈」重新提交`, 409, 'SCAN_OVER_COUNT')
         }
       }
 
       affectedItemIds.add(Number(targetItem.id))
       inScopeRows.push({
+        expectedScanVersion: n.expectedScanVersion,
         checkItemId: Number(targetItem.id),
         productId: Number(targetItem.product_id),
         containerId: Number(c.id),
@@ -668,43 +815,6 @@ async function saveLocationContainerScans(id, locationId, scans, operator, scope
         label: `条码 ${r.barcode} 实盘数量`,
       })))
     }
-
-    // 1) 清空本库位此前记录的扫码行
-    await conn.query(
-      'DELETE FROM inventory_check_item_containers WHERE check_item_id IN (?) AND scanned_location_id = ?',
-      [allItemIds, locId],
-    )
-    // 2) 若本次扫到的条码此前在同盘点单其他库位被扫过，先移除旧记录避免同条码重复累计
-    if (inScopeRows.length) {
-      const containerIds = inScopeRows.map((r) => r.containerId)
-      const [movedPrev] = await conn.query(
-        'SELECT DISTINCT check_item_id FROM inventory_check_item_containers WHERE check_item_id IN (?) AND container_id IN (?)',
-        [allItemIds, containerIds],
-      )
-      for (const r of movedPrev) affectedItemIds.add(Number(r.check_item_id))
-      await conn.query(
-        'DELETE FROM inventory_check_item_containers WHERE check_item_id IN (?) AND container_id IN (?)',
-        [allItemIds, containerIds],
-      )
-      await conn.query(
-        `INSERT INTO inventory_check_item_containers
-           (check_item_id, container_id, barcode, counted_qty, scanned_location_id, expected_location_id, location_mismatch, scanned_by, scanned_by_name)
-         VALUES ?`,
-        [inScopeRows.map((r) => [
-          r.checkItemId,
-          r.containerId,
-          r.barcode,
-          r.countedQty,
-          r.scannedLocationId,
-          r.expectedLocationId,
-          r.locationMismatch,
-          operator?.userId ?? null,
-          operator?.realName ?? null,
-        ])],
-      )
-    }
-
-    // 3) 重算所有受影响商品行的实盘数与差异（如果本库位空扫且该库位有预期商品，也要把那些商品纳入已盘）
     const [expectedProdsAtLoc] = await conn.query(
       `SELECT DISTINCT product_id FROM inventory_containers
         WHERE warehouse_id = ? AND location_id = ? AND status = 1 AND remaining_qty > 0 AND deleted_at IS NULL AND locked_by_task_id IS NULL`,
@@ -715,6 +825,67 @@ async function saveLocationContainerScans(id, locationId, scans, operator, scope
       if (target) affectedItemIds.add(Number(target.id))
     }
 
+    const zeroIds = expectedProdsAtLoc.map(r => Number(r.product_id))
+      .filter(pid => isCountedZero(itemByProductId.get(pid) || {}))
+    // 除当前库位外，本次扫入的条码也可能覆盖其他库位的扫码记录，须在删除前一起核对。
+    const containerIds = inScopeRows.map(r => r.containerId)
+    const [previous] = await conn.query(
+      `SELECT s.check_item_id, s.container_id, s.counted_qty, c.location_id AS container_location_id,
+              s.scanned_location_id, s.expected_location_id, s.location_mismatch, s.scanned_by, s.scanned_by_name
+         FROM inventory_check_item_containers s
+         LEFT JOIN inventory_containers c ON c.id = s.container_id
+        WHERE s.check_item_id IN (?)
+          AND (s.scanned_location_id = ? OR (s.scanned_location_id IS NULL AND c.location_id = ?)
+               ${containerIds.length ? 'OR s.container_id IN (?)' : ''})
+        ORDER BY s.container_id ASC FOR UPDATE`,
+      [allItemIds, locId, locId, ...(containerIds.length ? [containerIds] : [])],
+    )
+    const atLocation = r => Number(r.scanned_location_id ?? r.container_location_id) === locId
+    const existingLocFormalRows = previous.filter(atLocation)
+    assertFormalVersion(existingLocFormalRows, expectedFormalVersion, '库位', zeroIds)
+    const byBox = new Map(previous.map(r => [Number(r.container_id), r]))
+    for (const row of inScopeRows) {
+      const old = byBox.get(row.containerId)
+      if (old && atLocation(old)) continue
+      // 异地新扫的箱子可能没有旧扫码行，但同事已明确把整项盘为零。
+      const wasZero = row.locationMismatch && isCountedZero(itemById.get(row.checkItemId))
+      const previousVersion = old ? computeFormalScansVersion([old]) : (wasZero ? 'zero' : undefined)
+      if (row.expectedScanVersion !== previousVersion) {
+        throw new AppError('该箱在其他库位的盘点记录已变化，请先刷新核对', 409, 'FORMAL_SCANS_CHANGED')
+      }
+    }
+
+    // 只替换上面已锁定并校验过的行。
+    if (previous.length) {
+      for (const r of previous) affectedItemIds.add(Number(r.check_item_id))
+      await conn.query(
+        'DELETE FROM inventory_check_item_containers WHERE check_item_id IN (?) AND container_id IN (?)',
+        [allItemIds, previous.map(r => r.container_id)],
+      )
+    }
+    if (inScopeRows.length) {
+      await conn.query(
+        `INSERT INTO inventory_check_item_containers
+           (check_item_id, container_id, barcode, counted_qty, scanned_location_id, expected_location_id, location_mismatch, scanned_by, scanned_by_name)
+         VALUES ?`,
+        [inScopeRows.map((r) => {
+          const attr = resolveBoxScanAttribution(r.containerId, r.countedQty, existingLocFormalRows, operator)
+          return [
+            r.checkItemId,
+            r.containerId,
+            r.barcode,
+            r.countedQty,
+            r.scannedLocationId,
+            r.expectedLocationId,
+            r.locationMismatch,
+            attr.scannedBy,
+            attr.scannedByName,
+          ]
+        })],
+      )
+    }
+
+    // 重算所有受影响的商品，包括本库位空扫的预期商品。
     const affectedList = [...affectedItemIds]
     if (affectedList.length) {
       const [sumRows] = await conn.query(
@@ -724,18 +895,25 @@ async function saveLocationContainerScans(id, locationId, scans, operator, scope
           GROUP BY check_item_id`,
         [affectedList],
       )
+      const [surplusRows] = await conn.query(
+        `SELECT check_item_id, COALESCE(SUM(qty), 0) AS total_qty
+           FROM inventory_check_surplus_entries
+          WHERE check_item_id IN (?)
+          GROUP BY check_item_id`,
+        [affectedList],
+      )
       const sumByItemId = new Map(sumRows.map((r) => [Number(r.check_item_id), roundQty(Number(r.total_qty))]))
+      const surplusByItemId = new Map(surplusRows.map((r) => [Number(r.check_item_id), roundQty(Number(r.total_qty))]))
       for (const itemId of affectedList) {
         const it = itemById.get(itemId)
         if (!it) continue
-        const actualQty = sumByItemId.get(itemId) ?? 0
+        const actualQty = roundQty((sumByItemId.get(itemId) ?? 0) + (surplusByItemId.get(itemId) ?? 0))
         await conn.query(
           'UPDATE inventory_check_items SET actual_qty=?, diff_qty=? WHERE id=?',
           [actualQty, roundQty(actualQty - Number(it.book_qty)), itemId],
         )
       }
     }
-
     const result = {
       locationId: locId,
       locationCode: loc.code,
@@ -748,7 +926,7 @@ async function saveLocationContainerScans(id, locationId, scans, operator, scope
     await completeOperationRequest(conn, requestState, { data: result, message: '库位盘点结果已记录', resourceType: 'stockcheck', resourceId: id })
     await conn.commit()
     return result
-  } catch (e) { await conn.rollback(); throw e }
+  } catch (e) { await rollbackScan(conn, requestState, e); throw e }
   finally { conn.release() }
 }
 
@@ -971,13 +1149,16 @@ async function getCurrentBookQties(conn, productWhPairs) {
   return map
 }
 
-// 提交盘点，批量调整库存
-async function submit(id, operator, scopeWarehouseIds = null, requestKey = null) {
+// 提交盘点，批量调整库存（仅限经 ERP 确认通过的盘点单，由有效绑定 PDA 执行落账）
+async function submit(id, operator, scopeWarehouseIds = null, requestKey = null, pdaWarehouseId = null) {
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
     const checkRow = await lockStatusRow(conn, { table: 'inventory_checks', id, entityName: '盘点单' })
     assertInScope(scopeWarehouseIds, checkRow.warehouse_id, '盘点单')
+    if (pdaWarehouseId != null && Number(pdaWarehouseId) !== Number(checkRow.warehouse_id)) {
+      throw new AppError('当前 PDA 设备绑定仓库与盘点单仓库不一致，禁止跨仓执行落账', 403, 'PDA_WAREHOUSE_MISMATCH')
+    }
     // 幂等（2026-08-22 补）：盘点提交是多表写事务，连点两次/断网重试会重复入账
     const requestState = await beginResourceOperationRequest(conn, {
       requestKey,
@@ -1046,28 +1227,41 @@ async function submit(id, operator, scopeWarehouseIds = null, requestKey = null)
         409,
       )
     }
+    const [surplusRows] = await conn.query(
+      'SELECT * FROM inventory_check_surplus_entries WHERE check_id = ? ORDER BY id ASC FOR UPDATE',
+      [id],
+    )
+    const unconfirmedSurplus = surplusRows.filter(s => !s.label_confirmed_at)
+    if (unconfirmedSurplus.length) {
+      throw new AppError(
+        `还有 ${unconfirmedSurplus.length} 条无码盘盈新条码（如 ${unconfirmedSurplus[0].barcode}）未复扫确认标签，请先复扫后再执行落账`,
+        409,
+        'STOCKCHECK_SURPLUS_UNCONFIRMED',
+      )
+    }
+    const surplusByItem = new Map()
+    for (const s of surplusRows) {
+      const iid = Number(s.check_item_id)
+      const arr = surplusByItem.get(iid) || []
+      arr.push(s)
+      surplusByItem.set(iid, arr)
+    }
+
     const scanLosses = new Map()
+    const scanGains = new Map()
     for (const item of check.items) {
-      // PDA 扫码盘点行（文档13 §4.3）：按容器精确对账——账面 ACTIVE 而现场没扫到的容器即盘亏
-      // （精确扣这些容器，不走 FIFO：FIFO 会扣最早的容器，与"丢的是哪几只"对不上）；扫到但实盘
-      // 少于账面剩余的按差额扣；实盘多于账面剩余在扫码时已拒，这里是漂移兜底（重扫后提交）。
       const [scanRows] = await conn.query(
         'SELECT container_id, barcode, counted_qty FROM inventory_check_item_containers WHERE check_item_id=? ORDER BY id ASC',
         [item.id],
       )
-      if (scanRows.length) {
+      const itemSurplus = surplusByItem.get(item.id) || []
+      const surplusTotal = roundQty(itemSurplus.reduce((sum, s) => sum + Number(s.qty), 0))
+      if (scanRows.length || itemSurplus.length) {
         const scannedMap = new Map(scanRows.map(r => [Number(r.container_id), Number(r.counted_qty)]))
-        const scannedTotal = scanRows.reduce((sum, r) => sum + Number(r.counted_qty), 0)
-        if (Math.abs(scannedTotal - item.actualQty) > 1e-9) {
-          throw new AppError(`商品「${item.productName}」的实盘数(${item.actualQty})与扫码集合计(${scannedTotal})不一致，请重新扫描后提交`, 409, 'SCAN_COUNT_MISMATCH')
+        const scannedTotal = roundQty(scanRows.reduce((sum, r) => sum + Number(r.counted_qty), 0) + surplusTotal)
+        if (Math.abs(scannedTotal - item.actualQty) > 1e-6) {
+          throw new AppError(`商品「${item.productName}」的实盘数(${item.actualQty})与扫码及盘盈建标合计(${scannedTotal})不一致，请重新扫描后提交`, 409, 'SCAN_COUNT_MISMATCH')
         }
-        // 必须与 deductFromContainers 同口径排除「已被拣货任务锁定」的容器（审计 P0-1）：
-        // 这些货物理上已在料箱/分拣区，盘点员在货架上永远扫不到，一旦纳入账面集合就会被
-        // 当作「本次未扫到」→ 整只清零并置 EMPTY。后果是双向的：缓存与容器合计被立即下调
-        // （syncStockFromContainers），而持锁任务出库时 deductFromTaskLockedContainers 又找不到
-        // 可用锁定容器 → 400 永久卡在待出库，货就在料箱里系统却拒绝出库，现场无自解路径。
-        // 非扫码（差异）路径走 adjustContainersForStockcheck → deductFromContainers，本身已带
-        // 该条件；这里补齐扫码路径，使两条盘亏口径一致。
         const [bookContainers] = await conn.query(
           `SELECT id, barcode, remaining_qty, container_type FROM inventory_containers
             WHERE product_id=? AND warehouse_id=? AND status=? AND deleted_at IS NULL
@@ -1075,8 +1269,6 @@ async function submit(id, operator, scopeWarehouseIds = null, requestKey = null)
             ORDER BY id ASC FOR UPDATE`,
           [item.productId, check.warehouseId, CONTAINER_STATUS.ACTIVE],
         )
-        // 被跳过的锁定容器留痕，便于事后解释「实盘低于账面」时差额去了哪里。
-        // 这里只记日志、不写 inventory_logs：本次并未对它们做任何库存变动。
         const [[lockedRow]] = await conn.query(
           `SELECT COUNT(*) AS n, COALESCE(SUM(remaining_qty),0) AS qty FROM inventory_containers
             WHERE product_id=? AND warehouse_id=? AND status=? AND deleted_at IS NULL
@@ -1098,26 +1290,37 @@ async function submit(id, operator, scopeWarehouseIds = null, requestKey = null)
           throw new AppError('已扫库存条码归属或拣货状态已变化，请重新盘点', 409, 'SCAN_CONTAINER_CHANGED')
         }
         const losses = []
+        const gains = []
         for (const bc of bookContainers) {
-          const counted = scannedMap.get(Number(bc.id)) ?? 0   // 没扫到 = 这只不在现场 = 全亏
+          const counted = scannedMap.get(Number(bc.id)) ?? 0
           const remaining = Number(bc.remaining_qty)
           if (counted > remaining + 1e-9) {
-            throw new AppError(`条码 ${bc.barcode} 实盘 ${counted} 多于账面 ${remaining}（盘点期间可能发生过移动），请刷新该行重扫`, 409, 'SCAN_OVER_COUNT')
-          }
-          if (remaining - counted > 1e-9) {
+            gains.push({
+              id: Number(bc.id),
+              barcode: bc.barcode,
+              containerType: Number(bc.container_type || 1),
+              gain: roundQty(counted - remaining),
+              nextQty: roundQty(counted),
+            })
+          } else if (remaining - counted > 1e-9) {
             losses.push({
               id: Number(bc.id),
               barcode: bc.barcode,
               containerType: Number(bc.container_type || 1),
-              lose: remaining - counted,
-              left: counted,
+              lose: roundQty(remaining - counted),
+              left: roundQty(counted),
             })
           }
         }
         scanLosses.set(item.id, losses)
-        const lossQty = losses.reduce((sum, loss) => sum + loss.lose, 0)
-        if (lossQty > 0) await assertStockcheckLossSupported(conn, {
-          productId: item.productId, warehouseId: check.warehouseId, lossQty, productName: item.productName,
+        scanGains.set(item.id, gains)
+        const netLoss = roundQty(
+          losses.reduce((sum, l) => sum + l.lose, 0)
+          - gains.reduce((sum, g) => sum + g.gain, 0)
+          - surplusTotal,
+        )
+        if (netLoss > 0) await assertStockcheckLossSupported(conn, {
+          productId: item.productId, warehouseId: check.warehouseId, lossQty: netLoss, productName: item.productName,
         })
       } else if (item.diffQty < 0) {
         await assertStockcheckLossSupported(conn, {
@@ -1125,15 +1328,16 @@ async function submit(id, operator, scopeWarehouseIds = null, requestKey = null)
         })
       }
     }
-    // 全部行预检通过后才写库存；扫码盘亏以未锁容器实际损失计量，不扣拣货中的货。
+    // 全部行预检通过后才写库存；激活无码盘盈新容器、更新已有容器盘盈/盘亏。
     for (const item of check.items) {
-      if (scanLosses.has(item.id)) {
-        const losses = scanLosses.get(item.id)
-        if (!losses.length) continue
+      const itemSurplus = surplusByItem.get(item.id) || []
+      const gains = scanGains.get(item.id) || []
+      if (scanLosses.has(item.id) || gains.length || itemSurplus.length) {
+        const losses = scanLosses.get(item.id) || []
         const before = item.bookQty
-        // 批量 UPDATE（2026-08-22 性能）：逐容器 UPDATE 改 CASE WHEN 一条语句，
-        // 语义等价（remaining_qty 更新 + 0 时置 EMPTY）
+        let mutated = false
         if (losses.length) {
+          mutated = true
           const states = losses.map(l => l.left === 0 ? CONTAINER_STATUS.EMPTY : CONTAINER_STATUS.ACTIVE)
           const params = []
           let updateSql = 'UPDATE inventory_containers SET remaining_qty = CASE id '
@@ -1145,8 +1349,22 @@ async function submit(id, operator, scopeWarehouseIds = null, requestKey = null)
           updateSql += losses.map(() => '?').join(',') + ')'
           await conn.query(updateSql, params)
         }
+        if (gains.length) {
+          mutated = true
+          const params = []
+          let updateSql = 'UPDATE inventory_containers SET remaining_qty = CASE id '
+          gains.forEach((g) => { updateSql += 'WHEN ? THEN ? '; params.push(g.id, g.nextQty) })
+          updateSql += 'END WHERE id IN ('
+          params.push(...gains.map(g => g.id))
+          updateSql += gains.map(() => '?').join(',') + ')'
+          await conn.query(updateSql, params)
+        }
+        for (const s of itemSurplus) {
+          mutated = true
+          await promotePendingContainerToActive(conn, Number(s.container_id), item.productId, check.warehouseId)
+        }
+        if (!mutated) continue
         const after = await syncStockFromContainers(conn, item.productId, check.warehouseId)
-        // 每只亏损容器一条流水：容器时间线能精确看到「这只少了多少」，而不是只有一行商品级总数
         for (const loss of losses) {
           await writeInventoryLog(conn, {
             moveType: MOVE_TYPE.STOCKCHECK,
@@ -1167,23 +1385,74 @@ async function submit(id, operator, scopeWarehouseIds = null, requestKey = null)
             operatorName: operator.realName,
           })
         }
-        // 规则：散件盒以外的库存条码盘亏后若仍有余量，自动重打最新数量标签。
-        await getEnqueueQtyChangedContainerLabels()({
-          conn,
-          warehouseId: check.warehouseId,
-          createdBy: operator?.userId ?? null,
-          containers: losses
-            .filter((loss) => loss.left > 0)
-            .map((loss) => ({
-              containerId: loss.id,
-              barcode: loss.barcode,
-              containerType: loss.containerType,
-              qty: loss.left,
-              productName: item.productName,
-              requestPurpose: 'reprint',
-              jobUniqueKey: `stockcheck_loss_${check.id}_${loss.id}`,
-            })),
-        })
+        for (const gain of gains) {
+          await writeInventoryLog(conn, {
+            moveType: MOVE_TYPE.STOCKCHECK,
+            type: 1,
+            productId: item.productId,
+            warehouseId: check.warehouseId,
+            quantity: gain.gain,
+            beforeQty: before,
+            afterQty: after,
+            refType: 'stockcheck',
+            refId: check.id,
+            refNo: check.checkNo,
+            containerId: gain.id,
+            sourceType: SOURCE_TYPE.STOCKCHECK,
+            sourceRefId: check.id,
+            remark: `盘点盘盈 ${check.checkNo}：条码 ${gain.barcode} 实盘多 ${gain.gain}`,
+            operatorId: operator.userId,
+            operatorName: operator.realName,
+          })
+        }
+        for (const s of itemSurplus) {
+          await writeInventoryLog(conn, {
+            moveType: MOVE_TYPE.STOCKCHECK,
+            type: 1,
+            productId: item.productId,
+            warehouseId: check.warehouseId,
+            quantity: Number(s.qty),
+            beforeQty: before,
+            afterQty: after,
+            refType: 'stockcheck',
+            refId: check.id,
+            refNo: check.checkNo,
+            containerId: Number(s.container_id),
+            sourceType: SOURCE_TYPE.STOCKCHECK,
+            sourceRefId: check.id,
+            remark: `盘点无码盘盈建标 ${check.checkNo}：条码 ${s.barcode} 库位 ${s.location_code}`,
+            operatorId: operator.userId,
+            operatorName: operator.realName,
+          })
+        }
+        const reprintContainers = [
+          ...losses.filter((loss) => loss.left > 0).map((loss) => ({
+            containerId: loss.id,
+            barcode: loss.barcode,
+            containerType: loss.containerType,
+            qty: loss.left,
+            productName: item.productName,
+            requestPurpose: 'reprint',
+            jobUniqueKey: `stockcheck_loss_${check.id}_${loss.id}`,
+          })),
+          ...gains.map((gain) => ({
+            containerId: gain.id,
+            barcode: gain.barcode,
+            containerType: gain.containerType,
+            qty: gain.nextQty,
+            productName: item.productName,
+            requestPurpose: 'reprint',
+            jobUniqueKey: `stockcheck_gain_exist_${check.id}_${gain.id}`,
+          })),
+        ]
+        if (reprintContainers.length) {
+          await getEnqueueQtyChangedContainerLabels()({
+            conn,
+            warehouseId: check.warehouseId,
+            createdBy: operator?.userId ?? null,
+            containers: reprintContainers,
+          })
+        }
         continue
       }
 
@@ -1414,6 +1683,16 @@ async function cancel(id, scopeWarehouseIds = null) {
     const checkRow = await lockStatusRow(conn, { table: 'inventory_checks', id, columns: 'id, status, warehouse_id', entityName: '盘点单' })
     assertInScope(scopeWarehouseIds, checkRow.warehouse_id, '盘点单')
     const rule = assertStatusAction('stockcheck', 'cancel', checkRow.status)
+    const [surplusRows] = await conn.query(
+      'SELECT container_id FROM inventory_check_surplus_entries WHERE check_id = ?',
+      [id],
+    )
+    if (surplusRows.length) {
+      await conn.query(
+        'UPDATE inventory_containers SET status = ? WHERE id IN (?) AND status = ?',
+        [CONTAINER_STATUS.VOID, surplusRows.map(r => Number(r.container_id)), CONTAINER_STATUS.PENDING_PUTAWAY],
+      )
+    }
     await compareAndSetStatus(conn, {
       table: 'inventory_checks',
       id,
@@ -1430,4 +1709,251 @@ async function cancel(id, scopeWarehouseIds = null) {
   }
 }
 
-module.exports = { findAll, findById, create, confirmDraft, removeDraftItem, updateItems, submit, refreshItem, cancel, listPendingScanChecks, getScanItems, saveItemContainerScans, saveLocationContainerScans }
+/**
+ * PDA 盘点完毕，提交给 ERP 确认（无论是否有差异均须经 ERP 确认，PDA 不做决策）。
+ */
+async function requestApproval(id, _operator, scopeWarehouseIds = null, pdaWarehouseId = null) {
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const checkRow = await lockStatusRow(conn, { table: 'inventory_checks', id, entityName: '盘点单' })
+    assertInScope(scopeWarehouseIds, checkRow.warehouse_id, '盘点单')
+    if (pdaWarehouseId != null && Number(pdaWarehouseId) !== Number(checkRow.warehouse_id)) {
+      throw new AppError('当前 PDA 设备绑定仓库与盘点单仓库不一致', 403, 'PDA_WAREHOUSE_MISMATCH')
+    }
+    const rule = assertStatusAction('stockcheck', 'requestApproval', checkRow.status)
+    const [[unfilled]] = await conn.query(
+      'SELECT COUNT(*) AS cnt FROM inventory_check_items WHERE check_id = ? AND actual_qty IS NULL',
+      [id],
+    )
+    if (Number(unfilled?.cnt || 0) > 0) {
+      throw new AppError(`还有 ${unfilled.cnt} 条商品未完成扫码盘点（空位零实盘请显式确认零实盘）`, 400, 'STOCKCHECK_ITEMS_UNFILLED')
+    }
+    const [[unconfirmedSurplus]] = await conn.query(
+      'SELECT COUNT(*) AS cnt FROM inventory_check_surplus_entries WHERE check_id = ? AND label_confirmed_at IS NULL',
+      [id],
+    )
+    if (Number(unconfirmedSurplus?.cnt || 0) > 0) {
+      throw new AppError(`还有 ${unconfirmedSurplus.cnt} 条盘盈新建条码未复扫确认标签，请先复扫`, 409, 'STOCKCHECK_SURPLUS_UNCONFIRMED')
+    }
+    await compareAndSetStatus(conn, {
+      table: 'inventory_checks',
+      id,
+      fromStatus: rule.from,
+      toStatus: rule.to,
+      entityName: '盘点单',
+      extraSet: { approval_requested_at: new Date(), reject_reason: null },
+    })
+    await conn.commit()
+    return findById(id, scopeWarehouseIds)
+  } catch (e) {
+    await conn.rollback()
+    throw e
+  } finally {
+    conn.release()
+  }
+}
+
+/**
+ * ERP 确认盘点结果（4 → 5，不改任何容器与库存；确认后由 PDA 最终执行落账）。
+ */
+async function approveDiff(id, operator, scopeWarehouseIds = null) {
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const checkRow = await lockStatusRow(conn, { table: 'inventory_checks', id, entityName: '盘点单' })
+    assertInScope(scopeWarehouseIds, checkRow.warehouse_id, '盘点单')
+    const rule = assertStatusAction('stockcheck', 'approveDiff', checkRow.status)
+    await compareAndSetStatus(conn, {
+      table: 'inventory_checks',
+      id,
+      fromStatus: rule.from,
+      toStatus: rule.to,
+      entityName: '盘点单',
+      extraSet: {
+        approved_by: operator?.userId ?? null,
+        approved_by_name: operator?.realName ?? null,
+        approved_at: new Date(),
+        reject_reason: null,
+      },
+    })
+    await conn.commit()
+    return findById(id, scopeWarehouseIds)
+  } catch (e) {
+    await conn.rollback()
+    throw e
+  } finally {
+    conn.release()
+  }
+}
+
+/**
+ * ERP 驳回盘点结果，退回 PDA 重新盘点（4 → 1）。
+ */
+async function rejectDiff(id, { reason = null } = {}, scopeWarehouseIds = null) {
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const checkRow = await lockStatusRow(conn, { table: 'inventory_checks', id, entityName: '盘点单' })
+    assertInScope(scopeWarehouseIds, checkRow.warehouse_id, '盘点单')
+    const rule = assertStatusAction('stockcheck', 'rejectDiff', checkRow.status)
+    await compareAndSetStatus(conn, {
+      table: 'inventory_checks',
+      id,
+      fromStatus: rule.from,
+      toStatus: rule.to,
+      entityName: '盘点单',
+      extraSet: { reject_reason: reason ? String(reason).trim().slice(0, 500) : null },
+    })
+    await conn.commit()
+    return findById(id, scopeWarehouseIds)
+  } catch (e) {
+    await conn.rollback()
+    throw e
+  } finally {
+    conn.release()
+  }
+}
+
+/**
+ * PDA 无现成条码的盘盈建标：按商品 + 扫描库位生成 PENDING_PUTAWAY 新容器与待手动打印标签，
+ * 须复扫新标签确认，且在 ERP 确认 + PDA 执行 submit 后才会正式转 ACTIVE 计入现货。
+ */
+async function registerSurplusEntry(id, itemId, { locationId, qty, remark = null }, operator, scopeWarehouseIds = null, pdaWarehouseId = null) {
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const checkRow = await lockStatusRow(conn, { table: 'inventory_checks', id, entityName: '盘点单' })
+    assertInScope(scopeWarehouseIds, checkRow.warehouse_id, '盘点单')
+    if (pdaWarehouseId != null && Number(pdaWarehouseId) !== Number(checkRow.warehouse_id)) {
+      throw new AppError('当前 PDA 设备绑定仓库与盘点单仓库不一致', 403, 'PDA_WAREHOUSE_MISMATCH')
+    }
+    assertStatusAction('stockcheck', 'edit', checkRow.status)
+    const [[item]] = await conn.query(
+      'SELECT * FROM inventory_check_items WHERE id = ? AND check_id = ? FOR UPDATE',
+      [itemId, id],
+    )
+    if (!item) throw new AppError('盘点明细不存在', 404)
+    const [[loc]] = await conn.query(
+      'SELECT id, warehouse_id, code FROM warehouse_locations WHERE id = ? AND deleted_at IS NULL AND status = 1 FOR SHARE',
+      [locationId],
+    )
+    if (!loc) throw new AppError('目标库位不存在或已停用', 404)
+    if (Number(loc.warehouse_id) !== Number(checkRow.warehouse_id)) {
+      throw new AppError(`库位 ${loc.code} 不属于本盘点仓库`, 400, 'LOCATION_WAREHOUSE_MISMATCH')
+    }
+    const { assertQtyScale } = require('../../utils/qtyPrecision')
+    const rawQty = Number(qty)
+    assertQtyScale(rawQty, '盘盈建标数量')
+    if (!(rawQty > 0)) throw new AppError('盘盈数量必须大于 0', 400)
+    await assertQtyPrecision(conn, [{ productId: item.product_id, qty: rawQty, label: '盘盈建标数量' }])
+    const surplusQty = roundQty(rawQty)
+
+    const created = await createContainer(conn, {
+      productId: Number(item.product_id),
+      warehouseId: Number(checkRow.warehouse_id),
+      locationId: Number(loc.id),
+      initialQty: surplusQty,
+      unit: item.unit,
+      sourceType: SOURCE_TYPE.STOCKCHECK,
+      sourceRefId: id,
+      sourceRefType: 'stockcheck_surplus',
+      sourceRefNo: checkRow.check_no,
+      remark: remark || `盘点无码盘盈建标 ${checkRow.check_no}`,
+      containerStatus: CONTAINER_STATUS.PENDING_PUTAWAY,
+    })
+
+    let printJobId = null
+    try {
+      const printRes = await getEnqueueQtyChangedContainerLabels()({
+        conn,
+        warehouseId: Number(checkRow.warehouse_id),
+        createdBy: operator?.userId ?? null,
+        containers: [{
+          containerId: created.containerId,
+          barcode: created.barcode,
+          containerType: 1,
+          qty: surplusQty,
+          productName: item.product_name,
+          requestPurpose: 'initial',
+          jobUniqueKey: `stockcheck_surplus_new_${id}_${created.containerId}`,
+        }],
+      })
+      const createdIds = Array.isArray(printRes?.printJobIds) ? printRes.printJobIds : (Array.isArray(printRes?.jobIds) ? printRes.jobIds : [])
+      printJobId = createdIds[0] ?? null
+    } catch { /* 标签渲染失败不回滚盘盈建标事务 */ }
+
+    const [ins] = await conn.query(
+      `INSERT INTO inventory_check_surplus_entries
+         (check_id, check_item_id, product_id, location_id, location_code, qty, container_id, barcode, print_job_id, remark, created_by, created_by_name)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id, itemId, Number(item.product_id), Number(loc.id), loc.code, surplusQty,
+        created.containerId, created.barcode, printJobId, remark || null,
+        operator?.userId ?? null, operator?.realName ?? null,
+      ],
+    )
+
+    const [[scanSum]] = await conn.query(
+      'SELECT COALESCE(SUM(counted_qty), 0) AS total FROM inventory_check_item_containers WHERE check_item_id = ?',
+      [itemId],
+    )
+    const [[surplusSum]] = await conn.query(
+      'SELECT COALESCE(SUM(qty), 0) AS total FROM inventory_check_surplus_entries WHERE check_item_id = ?',
+      [itemId],
+    )
+    const actualQty = roundQty(Number(scanSum?.total || 0) + Number(surplusSum?.total || 0))
+    await conn.query(
+      'UPDATE inventory_check_items SET actual_qty = ?, diff_qty = ? WHERE id = ?',
+      [actualQty, roundQty(actualQty - Number(item.book_qty)), itemId],
+    )
+    await conn.commit()
+    return {
+      surplusId: Number(ins.insertId),
+      containerId: created.containerId,
+      barcode: created.barcode,
+      locationCode: loc.code,
+      qty: surplusQty,
+      printJobId,
+      actualQty,
+    }
+  } catch (e) {
+    await conn.rollback()
+    throw e
+  } finally {
+    conn.release()
+  }
+}
+
+async function confirmSurplusBarcode(id, surplusId, { barcode }, scopeWarehouseIds = null, pdaWarehouseId = null) {
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const checkRow = await lockStatusRow(conn, { table: 'inventory_checks', id, entityName: '盘点单' })
+    assertInScope(scopeWarehouseIds, checkRow.warehouse_id, '盘点单')
+    if (pdaWarehouseId != null && Number(pdaWarehouseId) !== Number(checkRow.warehouse_id)) {
+      throw new AppError('当前 PDA 设备绑定仓库与盘点单仓库不一致', 403, 'PDA_WAREHOUSE_MISMATCH')
+    }
+    const [[entry]] = await conn.query(
+      'SELECT * FROM inventory_check_surplus_entries WHERE id = ? AND check_id = ? FOR UPDATE',
+      [surplusId, id],
+    )
+    if (!entry) throw new AppError('盘盈建标记录不存在', 404)
+    if (String(barcode || '').trim().toUpperCase() !== String(entry.barcode || '').trim().toUpperCase()) {
+      throw new AppError(`扫描条码与盘盈新建条码 ${entry.barcode} 不一致`, 400, 'SURPLUS_BARCODE_MISMATCH')
+    }
+    await conn.query(
+      'UPDATE inventory_check_surplus_entries SET label_confirmed_at = COALESCE(label_confirmed_at, NOW()) WHERE id = ?',
+      [surplusId],
+    )
+    await conn.commit()
+    return { surplusId: Number(surplusId), barcode: entry.barcode, confirmed: true }
+  } catch (e) {
+    await conn.rollback()
+    throw e
+  } finally {
+    conn.release()
+  }
+}
+
+module.exports = { findAll, findById, create, confirmDraft, removeDraftItem, updateItems, requestApproval, approveDiff, rejectDiff, registerSurplusEntry, confirmSurplusBarcode, submit, refreshItem, cancel, listPendingScanChecks, getScanItems, saveItemContainerScans, saveLocationContainerScans }

@@ -344,11 +344,8 @@ test('真实split路由保留写权限并委派原键、完整body、设备仓�
     './inventory.aging': {}, './inventory.procurement': {}, './inventory.reservations': {}, '../../utils/operator': {},
   })
   const permissions = require('../backend/src/constants/permissions').PERMISSIONS
-  const auth = {
-    authMiddleware: () => {},
-    requirePermission: code => (req, res, next) => req.permissions.includes(code) ? next() : next(new Error('写权限已撤回')),
-    requireAnyPermission: codes => (req, res, next) => codes.some(code => req.permissions.includes(code)) ? next() : next(new Error('权限不足')),
-  }
+  const grants = [permissions.PDA_WAREHOUSE_EXECUTE, permissions.INVENTORY_CONTAINER_SPLIT]
+  const { auth } = require('./helpers/offlineRouteAccess').offlineRouteAccess(grants, { pda: true })
   const router = load('modules/inventory/inventory.routes.js', {
     express: require('../backend/node_modules/express'), zod: require('../backend/node_modules/zod'),
     './inventory.controller': controller, '../../middleware/auth': auth, '../../middleware/pdaSession': f.middleware,
@@ -363,11 +360,17 @@ test('真实split路由保留写权限并委派原键、完整body、设备仓�
     }
     return output
   }
-  const req = { params: { id: '11' }, body: { qty: 3, remark: '原备注', printLabel: true, targetContainerId: 12 }, headers: { 'x-client': 'pda', 'x-pda-session': 'offline-ticket', 'x-request-key': ' original ' }, user: { userId: 9, realName: '离线员工', warehouseIds: [8] }, permissions: [permissions.INVENTORY_CONTAINER_SPLIT] }
+  const req = { params: { id: '11' }, body: { qty: 3, remark: '原备注', printLabel: true, targetContainerId: 12 }, headers: { 'x-client': 'pda', 'x-pda-session': 'offline-ticket', 'x-request-key': ' original ' }, user: { userId: 9, roleId: 5, roleCode: 'preset_warehouse_operator', realName: '离线员工', warehouseIds: [8] } }
   assert.equal((await invoke(req)).data.sourceBarcode, 'I11')
   assert.deepEqual(delegated[0], [11, { qty: 3, remark: '原备注', printLabel: true, targetContainerId: 12, userId: 9, userName: '离线员工', requestKey: 'original', isPda: true, pdaWarehouseId: 8 }, [8]])
-  await assert.rejects(invoke({ ...req, permissions: [] }), /写权限已撤回/); assert.equal(delegated.length, 1)
-  await assert.rejects(invoke({ ...req, headers: { 'x-client': 'pda' } }), e => e.statusCode === 403); assert.equal(delegated.length, 1)
+  grants.pop()
+  await assert.rejects(invoke({ ...req }), e => e.code === 'PERMISSION_DENIED')
+  grants.splice(0, 1, permissions.INVENTORY_CONTAINER_SPLIT)
+  await assert.rejects(invoke({ ...req }), e => e.code === 'WAREHOUSE_OPERATOR_REQUIRED')
+  grants.push(permissions.PDA_WAREHOUSE_EXECUTE)
+  await assert.rejects(invoke({ ...req, headers: { ...req.headers, 'x-client': 'erp' } }), e => e.code === 'PDA_ONLY')
+  assert.equal(delegated.length, 1)
+  await assert.rejects(invoke({ ...req, headers: { 'x-client': 'pda' } }), e => e.statusCode === 403 && e.code === 'PDA_SESSION_REQUIRED'); assert.equal(delegated.length, 1)
   const statusRouter = load('modules/system/system.routes.js', {
     express: require('../backend/node_modules/express'), zod: require('../backend/node_modules/zod'),
     './system.controller': { requestStatus() {}, reportError() {} }, '../../middleware/auth': { authMiddleware() {}, requirePermission() { throw new Error('本人查询不得要求执行权') } }, './system.split-device': f.gate,

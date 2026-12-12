@@ -8,13 +8,13 @@ import PdaOverviewText from '@/components/pda/PdaOverviewText'
  *  1. 扫商品码 → 自动显示目标分拣格
  *  2. 扫分拣格码 → 自动确认，无需点击按钮
  */
-import { useState, useRef } from 'react'
+import { useState, useRef, useEffect } from 'react'
 import { ClipboardList } from 'lucide-react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
-import { skipToken, useQuery } from '@tanstack/react-query'
-import { getSortingBinsApi, scanProductForSortApi } from '@/api/sorting-bins'
+import { useQuery } from '@tanstack/react-query'
+import { autoAssignSortingBinsApi, getSortingBinsApi, scanProductForSortApi } from '@/api/sorting-bins'
 import type { SortingBin } from '@/api/sorting-bins'
-import { getTaskByIdApi, sortDoneApi } from '@/api/warehouse-tasks'
+import { getPendingSortingBinTasksApi, getTaskByIdApi, sortDoneApi } from '@/api/warehouse-tasks'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
 import PdaFlowSteps from '@/components/pda/PdaFlowSteps'
@@ -31,10 +31,11 @@ import { formatPdaActionError, formatPdaErrorMessage } from '@/utils/displayForm
 import PdaNextStep from '@/components/pda/PdaNextStep'
 import PdaSegmentedControl from '@/components/pda/PdaSegmentedControl'
 import SortCheckPanel from './SortCheckPanel'
-import { Button } from '@/components/ui/button'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { PERMISSIONS } from '@/lib/permission-codes'
+import { createRequestKey } from '@/lib/requestKey'
 import { usePdaRole } from '@/hooks/usePdaRole'
+import { useAuthStore } from '@/store/authStore'
 
 type Step = 'scan-product' | 'confirm-bin'
 
@@ -59,23 +60,21 @@ interface BinHint {
 export default function PdaSortPage() {
   const nav = useNavigate()
   const [params, setParams] = useSearchParams()
+  const authUser = useAuthStore(s => s.user)
   const { canAll } = usePdaRole()
   const canSort = canAll([PERMISSIONS.SORTING_BIN_VIEW, PERMISSIONS.WAREHOUSE_TASK_SORT])
   const canCheck = canAll([PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_CHECK])
-  const requestedMode = params.get('mode') === 'check' ? 'check' : 'sort'
-  const workMode: 'sort' | 'check' = requestedMode === 'check'
-    ? (canCheck ? 'check' : 'sort')
-    : (!canSort && canCheck ? 'check' : 'sort')
+  const canViewCheck = canAll([PERMISSIONS.WAREHOUSE_TASK_VIEW])
+  const canViewSort = canAll([PERMISSIONS.SORTING_BIN_VIEW])
+  const canSortWrite = !authUser || canSort
+  const requestedMode = params.get('mode')
+  const defaultMode = canCheck && !canSort ? 'check' : 'sort'
+  const workMode = !canViewSort && canViewCheck ? 'check'
+    : !canViewCheck ? 'sort'
+    : requestedMode === 'check' || requestedMode === 'sort' ? requestedMode : defaultMode
   const requestedTaskId = Number(params.get('taskId'))
   const validTaskParam = Number.isSafeInteger(requestedTaskId) && requestedTaskId > 0 ? requestedTaskId : null
-  const handoffTaskId = workMode === 'sort' ? validTaskParam : null
   const checkTaskId = workMode === 'check' ? validTaskParam : null
-  const { data: handoffTask } = useQuery({
-    queryKey: ['pda-sort-handoff-task', handoffTaskId],
-    queryFn: handoffTaskId === null ? skipToken : () => getTaskByIdApi(handoffTaskId, { skipGlobalError: true }),
-    retry: false,
-  })
-  const handoffTaskNo = handoffTask?.id === handoffTaskId ? handoffTask?.taskNo : undefined
   const [step, setStep]     = useState<Step>('scan-product')
   const [hint, setHint]     = useState<BinHint | null>(null)
   const [scanning, setScanning] = useState(false)
@@ -149,8 +148,25 @@ export default function PdaSortPage() {
     staleTime: 0,
     refetchOnMount: 'always',
     refetchOnWindowFocus: 'always',
+    refetchOnReconnect: true,
     refetchInterval: sortAction.networkStatus === 'online' ? 15_000 : false,
   })
+
+  const awaitingBinQuery = useQuery({
+    queryKey: ['pda-sort-awaiting-bin'],
+    queryFn: () => (
+      typeof getPendingSortingBinTasksApi === 'function'
+        ? getPendingSortingBinTasksApi({ page: 1, pageSize: 100 }).then(r => r?.list ?? [])
+        : Promise.resolve([])
+    ),
+    staleTime: 0,
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
+    refetchInterval: sortAction.networkStatus === 'online' ? 15_000 : false,
+    retry: false,
+  })
+  const awaitingBinTasks = Array.isArray(awaitingBinQuery.data) ? awaitingBinQuery.data : []
 
   async function handleProductScan(raw: string): Promise<PdaScanOutcome> {
     // 待确认期间冻结：不能再扫新的商品/取货码，否则会把「原目标」换掉、与冻结记录不一致
@@ -164,20 +180,13 @@ export default function PdaSortPage() {
     setNextTask(null)
     setScanning(true)
     try {
-      const res = await scanProductForSortApi(code, handoffTaskId ?? undefined)
+      const res = await scanProductForSortApi(code)
       const result = res
       if (!result) {
-        err(handoffTaskId === null
-          ? '未找到可分拣的商品或取货码，请核对条码后重试'
-          : '此条码在本单内没有可分拣明细，请核对取货码或商品码。')
+        err('未找到可分拣的商品或取货码，请核对条码后重试')
         return 'rejected'
       }
-      // 交接只限制当前视图接受的扫码结果，提交仍使用服务端解析的任务与明细。
-      if (handoffTaskId !== null && result.taskId !== handoffTaskId) {
-        err(`此条码对应其他任务。请扫本单取货码或商品码${handoffTaskNo ? `（${handoffTaskNo}）` : ''}。`)
-        return 'rejected'
-      }
-      if (!result.sortingBinCode) { err(`任务 ${result.taskNo} 待分配分拣格，请联系主管补分配，刷新后重新扫商品`); return 'rejected' }
+      if (!result.sortingBinCode) { err(`任务 ${result.taskNo} 当前暂无空闲分拣格，打包释放空格后系统将自动分配，请稍后刷新重试`); return 'rejected' }
       const binCode = result.sortingBinCode
       const isPickCode = Boolean(result.isPickCode)
       const resolvedQty = isPickCode ? Number(result.qty ?? 0) : Number(result.sortableQty ?? result.pickedQty ?? 0)
@@ -208,12 +217,6 @@ export default function PdaSortPage() {
     if (sortAction.submitBlocked) { err(sortAction.blockedReason || '当前不可提交'); return 'rejected' }
     const code = raw.trim()
     if (!code || !hint) return 'ignored'
-    if (handoffTaskId !== null && hint.taskId !== handoffTaskId) {
-      setHint(null)
-      setStep('scan-product')
-      err('交接任务已切换，请扫当前任务的取货码。')
-      return 'rejected'
-    }
     if (code.toUpperCase() !== hint.binCode.toUpperCase()) {
       err(`放错格：请放 ${hint.binCode}`)
       return 'rejected'
@@ -281,6 +284,37 @@ export default function PdaSortPage() {
 
   const occupiedBins = (bins ?? []).filter(b => b.status === 2)
   const freeBins     = (bins ?? []).filter(b => b.status === 1)
+  const lastAttempt = useRef<{ queue: string; updatedAt: number; key: string; pending: boolean } | null>(null)
+  const [failedQueue, setFailedQueue] = useState('')
+  const queue = awaitingBinTasks.length && freeBins.length
+    ? `${awaitingBinTasks.map(t => t.id).join(',')}|${freeBins.map(b => b.id).join(',')}`
+    : ''
+  const { refetch: refreshQueue, dataUpdatedAt: queueUpdatedAt, isFetching: loadingQueue, isError: queueError } = awaitingBinQuery
+  useEffect(() => {
+    if (!canSort || workMode !== 'sort' || sortAction.networkStatus !== 'online') return
+    if (isFetching || loadingQueue || isError || queueError || lastAttempt.current?.pending) return
+    if (!queue) {
+      lastAttempt.current = null
+      return
+    }
+    // 同一轮查询只尝试一次。失败等下一次手动刷新或轮询，结果未知时保留原请求键。
+    const previous = lastAttempt.current
+    if (previous?.queue === queue && previous.updatedAt === queueUpdatedAt) return
+    const key = (previous?.queue === queue && previous.key) || createRequestKey('warehouse.autoAssignSortingBins')
+    const attempt = { queue, updatedAt: queueUpdatedAt, key, pending: true }
+    lastAttempt.current = attempt
+    void autoAssignSortingBinsApi(key).then(async result => {
+      attempt.key = ''
+      setFailedQueue('')
+      if (result.assignedCount > 0) {
+        const [, refreshed] = await Promise.all([refetch(), refreshQueue()])
+        // 补分后的自刷新若暂时读到旧队列，不应立即开启下一轮写入。
+        attempt.updatedAt = refreshed.dataUpdatedAt
+      }
+    }).catch(() => {
+      setFailedQueue(queue)
+    }).finally(() => { attempt.pending = false })
+  }, [canSort, workMode, sortAction.networkStatus, isFetching, loadingQueue, isError, queueError, queue, queueUpdatedAt, refetch, refreshQueue])
   const doneBinsCount = occupiedBins.filter(b => b.pickStage === 'done').length
   const partialBinsCount = occupiedBins.filter(b => !b.pickStage || b.pickStage === 'partial').length
   const notStartedBinsCount = occupiedBins.filter(b => b.pickStage === 'not_started').length
@@ -293,8 +327,7 @@ export default function PdaSortPage() {
       return
     }
     const next = new URLSearchParams(params)
-    if (nextMode === 'check') next.set('mode', 'check')
-    else next.delete('mode')
+    next.set('mode', nextMode)
     if (taskId != null && taskId > 0) next.set('taskId', String(taskId))
     else next.delete('taskId')
     clear()
@@ -312,9 +345,9 @@ export default function PdaSortPage() {
           }
           nav('/pda')
         }}
-        right={<PdaRefreshButton loading={isFetching} onRefresh={() => { void refetch() }} />}
+        right={<PdaRefreshButton loading={isFetching || awaitingBinQuery.isFetching} onRefresh={() => { void refetch(); void awaitingBinQuery.refetch() }} />}
       />
-      {(canSort && canCheck) && (
+      {(canViewSort && canViewCheck) && (
         <div className="max-w-md mx-auto w-full px-4 pt-3 pb-1">
           <PdaSegmentedControl
             value={workMode}
@@ -322,8 +355,8 @@ export default function PdaSortPage() {
             disabled={sortAction.submitBlocked}
             ariaLabel="分拣复核工作模式"
             options={[
-              { value: 'sort', label: '分拣入格' },
-              { value: 'check', label: checkingBinsCount > 0 ? `复核确认 (${checkingBinsCount})` : '复核确认' },
+              { value: 'sort', label: canSort ? '分拣入格' : '分拣进度' },
+              { value: 'check', label: !canCheck ? '复核进度' : checkingBinsCount > 0 ? `复核确认 (${checkingBinsCount}格)` : '复核确认' },
             ]}
           />
         </div>
@@ -339,7 +372,7 @@ export default function PdaSortPage() {
       <>
       <PdaFlowSteps
         steps={[
-          { id: 'scan-product', label: handoffTaskId === null ? '扫描商品条码' : '扫描本单条码' },
+          { id: 'scan-product', label: '扫描商品条码' },
           { id: 'confirm-bin', label: '扫描分拣格条码' },
         ]}
         currentId={step}
@@ -366,24 +399,6 @@ export default function PdaSortPage() {
           onDismissError={() => sortAction.clearError()}
         />
 
-        {handoffTaskId !== null && <PdaCard>
-          <div className="space-y-2">
-            <p className="text-sm font-semibold text-foreground">
-              {handoffTaskNo ? `交接任务 ${handoffTaskNo}` : '拣货交接任务'}
-            </p>
-            <p className="text-sm text-muted-foreground">整箱箱码、取货码（I 码）或商品条码均可直接扫描分拣。</p>
-            <Button type="button" variant="outline" size="lg" className="min-h-11 px-4"
-              disabled={scanning || step !== 'scan-product' || sortAction.submitBlocked}
-              onClick={() => {
-                const next = new URLSearchParams(params)
-                next.delete('taskId')
-                clear()
-                setParams(next, { replace: true })
-              }}
-            >退出本单分拣</Button>
-          </div>
-        </PdaCard>}
-
         {nextTask && <PdaCard>
           <p className="font-mono text-sm font-semibold text-foreground mb-3">
             {nextTask.status === WT_STATUS.PACKING
@@ -395,14 +410,14 @@ export default function PdaSortPage() {
               enabled={!scanning && !sortAction.submitBlocked && sortAction.networkStatus === 'online'}
               required={[PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_PACK]}
               to={`/pda/pack/${nextTask.id}`} label="去打包"
-              hint={handoffTaskId === null ? '也可留在本页继续扫描其他商品。' : '处理其他任务时，可先退出本单分拣。'}
+              hint="也可留在本页继续扫描其他商品。"
             />
           ) : (
             <PdaNextStep
               enabled={!scanning && !sortAction.submitBlocked && sortAction.networkStatus === 'online'}
               required={[PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_CHECK]}
               to={`/pda/sort?mode=check&taskId=${nextTask.id}`} label="去复核"
-              hint={handoffTaskId === null ? '也可留在本页继续扫描其他商品。' : '处理其他任务时，可先退出本单分拣。'}
+              hint="也可留在本页继续扫描其他商品。"
             />
           )}
         </PdaCard>}
@@ -449,6 +464,31 @@ export default function PdaSortPage() {
                   setStep('scan-product'); setHint(null)
                 }}
               >← 取消，重新扫商品</button>
+            </div>
+          </PdaCard>
+        )}
+
+        {awaitingBinTasks.length > 0 && (
+          <PdaCard padding="sm" className="border-warning/40 bg-warning/10 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-semibold text-warning-ink">
+                {freeBins.length ? '等待分配分拣格' : '等待空闲分拣格'}（{awaitingBinTasks.length} 单）
+              </p>
+              <SoftStatusLabel label="排队中" tone="warning" />
+            </div>
+            <p className="text-xs text-muted-foreground">
+              {!freeBins.length ? '当前没有空闲分拣格，释放空格后系统将自动分配。'
+                : !canSort ? '可查看排队进度，等待仓库作业员补分。'
+                  : failedQueue === queue ? '补分失败，点刷新重试，也可等待系统自动重试。'
+                    : '系统将按顺序分配空格，请稍候。'}
+            </p>
+            <div className="space-y-1.5">
+              {awaitingBinTasks.map(t => (
+                <div key={t.id} className="flex items-center justify-between gap-2 rounded-lg border border-warning/30 bg-background/80 px-2.5 py-1.5 text-xs">
+                  <span className="font-mono font-semibold text-foreground break-all">{t.taskNo}</span>
+                  <span className="text-muted-foreground [overflow-wrap:anywhere] text-right">{t.customerName || t.warehouseName}</span>
+                </div>
+              ))}
             </div>
           </PdaCard>
         )}
@@ -533,20 +573,28 @@ export default function PdaSortPage() {
           )
         )}
       </div>
-      <PdaBottomBar>
-        {flash && <div><PdaFlash flash={flash} inline /></div>}
-        <PdaScanner
-          onScan={step === 'scan-product' ? handleProductScan : handleBinScan}
-          resolution={pendingScanKey && sortAction.phase === 'failed'
-            ? { requestKey: pendingScanKey, outcome: 'rejected' } : scanResolution}
-          placeholder={step === 'scan-product'
-            ? (handoffTaskId === null ? '扫描整箱码、取货码或商品条码' : '扫描本单整箱码、取货码或商品条码')
-            : '扫描分拣格条码'}
-          disabled={scanning || sortAction.submitBlocked || isError}
-          busy={scanning}
-          onDuplicate={() => err('重复扫码，请稍候')}
-        />
-      </PdaBottomBar>
+      {canSortWrite ? (
+        <PdaBottomBar>
+          {flash && <div><PdaFlash flash={flash} inline /></div>}
+          <PdaScanner
+            onScan={step === 'scan-product' ? handleProductScan : handleBinScan}
+            resolution={pendingScanKey && sortAction.phase === 'failed'
+              ? { requestKey: pendingScanKey, outcome: 'rejected' } : scanResolution}
+            placeholder={step === 'scan-product'
+              ? '扫描整箱码、取货码或商品条码'
+              : '扫描分拣格条码'}
+            disabled={scanning || sortAction.submitBlocked || isError}
+            busy={scanning}
+            onDuplicate={() => err('重复扫码，请稍候')}
+          />
+        </PdaBottomBar>
+      ) : (
+        <div className="max-w-md mx-auto w-full px-4 pb-6">
+          <p className="rounded-xl border border-border bg-muted/40 px-3 py-2 text-center text-xs text-muted-foreground">
+            当前为同仓只读查看模式，具备分拣权限的仓员可扫码入格。
+          </p>
+        </div>
+      )}
       </>
       )}
     </div>

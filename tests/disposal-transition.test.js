@@ -26,9 +26,17 @@ const normalizePagination = pure('utils/pagination.js').normalizePagination
 const clean = value => JSON.parse(JSON.stringify(value))
 const item = (type = 3, productId = 3) => ({ id: productId, disposal_id: 11, product_id: productId, product_code: `P${productId}`, product_name: 'fixture', unit: '个', quantity: 2, unit_value: 5, dispose_type: type })
 const original = { id: 11, disposalNo: 'DP11', disposedValue: 10 }
+const units = require('../backend/src/utils/unitConversion')
+const engine = load('engine/containerEngine.js', {
+  '../utils/AppError': AppError, '../utils/logger': {}, '../utils/codeGenerator': {}, '../utils/expectedStock': {},
+  '../utils/qtyPrecision': precision, '../utils/unitConversion': units,
+})
+const scan = (id = 3, qty = 2) => ({ itemId: id, containerId: 50 + id, qty })
+const execution = { scans: [scan()], pdaWarehouseId: 8, deviceId: 32 }
 function fixture({ items = [item()], state = 3, replay = false, failStock = false, failRollback = false, beforeLockItems = null, receiptType = "inventory_disposal", receiptId = 11, receiptAction = "disposal.dispose.11", oldSnapshotReceipt = false, converted = false } = {}) {
   const events = [], sqls = [], row = { id: 11, warehouse_id: 8, warehouse_name: 'fixture', disposal_no: 'DP11', status: state, operator_id: 7, disposal_handling_link_id: null }
-  const expectedResult = { ...original, disposedValue: items.reduce((sum, row) => sum + Number(row.quantity) * Number(row.unit_value), 0) }
+  const containers = items.map(i => ({ id: i.id + 50, barcode: 'I' + (i.id + 50), product_id: i.product_id, warehouse_id: 8, status: 1, remaining_qty: 10 }))
+  const expectedResult = { ...original, printJobIds: items.map(i => i.id + 100), disposedValue: items.reduce((sum, row) => sum + Number(row.quantity) * Number(row.unit_value), 0) }
   let locked = false
   const conn = {
     async beginTransaction() { events.push('begin') }, async commit() { events.push('commit') },
@@ -39,11 +47,54 @@ function fixture({ items = [item()], state = 3, replay = false, failStock = fals
       if (sql === 'SELECT id FROM inventory_disposal_conversions WHERE original_disposal_id=? FOR SHARE') { assert.deepEqual(clean(params), [11]); events.push('conversion'); return [converted ? [{ id:81 }] : []] }
       if (sql.includes('FROM inventory_disposal_items')) { events.push('items'); return [beforeLockItems && !/FOR SHARE|FOR UPDATE/.test(sql) ? beforeLockItems : items] }
       if (sql.includes('FROM operation_requests')) return [[{ id: 31, action: receiptAction, resource_type: oldSnapshotReceipt && !/FOR SHARE|FOR UPDATE/.test(sql) ? 'wrong' : receiptType, resource_id: receiptId, status: 1, user_id: 9, response_json: JSON.stringify(original) }]]
-      if (sql.includes('FROM product_items')) return [[{ id: 3, code: 'P3', name: 'fixture', unit: '个', unit_value: 5, allow_decimal_qty: 0 }]]
+      if (sql.includes('FROM product_items')) return [items.map(i => ({ id: i.product_id, code: i.product_code, name: 'fixture', unit: '个', unit_value: 5, pure_unit_cost: 4, allow_decimal_qty: 0 }))]
+      if (sql.startsWith('INSERT INTO inventory_stock')) {
+        assert.equal(params[1], 8)
+        if (sql.includes('UPDATE quantity=?')) {
+          assert.deepEqual(clean(params.slice(2)), [8, 8])
+          events.push('sync')
+        } else assert.match(sql, /UPDATE product_id = product_id/)
+        return [{ affectedRows: 1 }]
+      }
+      if (sql.startsWith('SELECT quantity FROM inventory_stock')) {
+        assert.match(sql, /FOR UPDATE/)
+        assert.equal(params[1], 8)
+        events.push('dimension:' + params[0])
+        return [[{ quantity: 10 }]]
+      }
+      if (sql.includes('FROM inventory_stock') && sql.includes('AS reserved')) {
+        assert.match(sql, /FOR UPDATE/)
+        return [[{ quantity: 10, reserved: failStock ? 9 : 0 }]]
+      }
+      if (sql.includes('FROM inventory_containers')) {
+        assert.match(sql, /FOR UPDATE/)
+        if (sql.includes('WHERE id IN (?)')) {
+          assert.match(sql, /ORDER BY id ASC/)
+          return [containers.filter(c => params[0].includes(c.id))]
+        }
+        const rows = containers.filter(c => c.product_id === params[0] && c.warehouse_id === params[1] && c.status === 1)
+        if (sql.includes('SUM(remaining_qty)')) return [[{ total: rows.reduce((sum, c) => sum + c.remaining_qty, 0) }]]
+        assert.match(sql, /SELECT remaining_qty/)
+        return [rows]
+      }
+      if (sql === 'UPDATE inventory_containers SET remaining_qty = ?, status = ? WHERE id = ?') {
+        const box = containers.find(c => c.id === params[2])
+        assert.ok(box)
+        box.remaining_qty = params[0]
+        box.status = params[1]
+        events.push('stock')
+        return [{ affectedRows: 1 }]
+      }
       if (sql.includes('FROM inventory_warehouses')) return [[{ id: 8, name: 'fixture' }]]
       if (sql.includes('INSERT INTO inventory_disposal_orders')) return [{ insertId: 11 }]
       if (sql.includes('INSERT INTO disposal_scrapped')) events.push('ledger')
-      else if (/INSERT|UPDATE|DELETE/.test(sql)) events.push('write')
+      else if (sql.includes('INSERT INTO inventory_disposal_scans')) events.push('scans')
+      else if (sql.startsWith('UPDATE inventory_disposal_orders')) {
+        if (sql.includes('SET status = ?') && state === 3) {
+          assert.deepEqual(clean(params), [4, 11, 3])
+          events.push('cas')
+        } else events.push('write')
+      } else throw Error('Unexpected SQL: ' + sql)
       return [{ affectedRows: 1 }]
     },
   }
@@ -51,12 +102,26 @@ function fixture({ items = [item()], state = 3, replay = false, failStock = fals
   const deps = {
     './disposal.handling.target-guards': handlingGuards,
     '../../config/db': { pool: { getConnection: async () => conn } }, '../../utils/AppError': AppError,
-    '../../utils/qtyPrecision': precision, '../../utils/warehouseScope': scope, '../../utils/statusTransition': transition,
+    '../../utils/qtyPrecision': precision, '../../utils/unitConversion': units, '../../utils/warehouseScope': scope, '../../utils/statusTransition': transition,
     '../../constants/documentStatusRules': status, '../../utils/pagination': { normalizePagination },
     '../../utils/selfApprove': { assertNotSelfApproval: async (creator, actor) => { events.push('self'); if (creator === actor) throw new AppError('self', 403, 'SELF_APPROVAL_DENIED') } },
     '../../utils/codeGenerator': { generateDailyCode: async () => 'DP11' },
-    '../../engine/inventoryEngine': { MOVE_TYPE: { DISPOSAL: 'disposal' }, writeInventoryLog: async (actual) => { assert.equal(actual, conn); events.push('log') } },
-    '../../engine/containerEngine': { SOURCE_TYPE: { DISPOSAL: 'disposal' }, lockStockDimension: async (actual, productId) => { assert.equal(actual, conn); events.push(`dimension:${productId}`) }, adjustContainerStock: async actual => { assert.equal(actual, conn); events.push('stock'); if (failStock) throw new AppError('unavailable', 400); return { before: 10, after: 8, primaryDeductContainerId: 50 } } },
+    '../../engine/inventoryEngine': { MOVE_TYPE: { DISPOSAL: 'disposal' }, writeInventoryLog: async (actual, entry) => {
+      assert.equal(actual, conn)
+      assert.deepEqual([entry.beforeQty, entry.quantity, entry.afterQty, entry.unitPrice, entry.containerId], [10, 2, 8, 4, entry.productId + 50])
+      events.push('log')
+    } },
+    '../../engine/containerEngine': engine,
+    '../print-jobs/print-jobs.service': { enqueueQtyChangedContainerLabels({ conn: actual, warehouseId, createdBy, containers: labels }) {
+      assert.equal(actual, conn)
+      assert.deepEqual([warehouseId, createdBy, labels.length], [8, 9, 1])
+      const [label] = labels
+      assert.equal(label.qty, 8)
+      assert.equal(label.jobUniqueKey, `disposal_deduct_${row.id}_${label.containerId}`)
+      events.push('label')
+      return { printJobIds: [label.containerId + 50] }
+    } },
+    '../fulfillment/fulfillment.refresh': { notifyFulfillment: (type, key) => events.push(type + ':' + key) },
     '../../utils/operationRequest': { ...requests, beginResourceOperationRequest: async (actual, input) => { assert.equal(actual, conn); assert.equal(locked, true); assert.equal(input.action, 'disposal.dispose'); assert.equal(input.resourceId, 11); assert.equal(input.requestKey, 'original'); events.push('request'); return { enabled: true, id: 31, action: 'disposal.dispose.11', userId: 9, replay, responseData: original } }, completeOperationRequest: async (actual, _state, data) => { assert.equal(actual, conn); assert.equal(data.resourceType, 'inventory_disposal'); assert.equal(data.resourceId, 11); assert.deepEqual(clean(data.data), expectedResult); events.push('receipt') } },
   }
   if (fs.existsSync(path.join(base, 'modules/disposal/disposal.receipt.js'))) deps['./disposal.receipt'] = load('modules/disposal/disposal.receipt.js', { '../../utils/AppError': AppError, '../../utils/warehouseScope': scope })
@@ -82,23 +147,42 @@ test('old 1/2 pending reject/cancel remain legal, self and scope rules remain', 
   await assert.rejects(fixture({ state: 2 }).service.approve(11, operator, []), e => e.code === 'WAREHOUSE_SCOPE_DENIED')
 })
 test('execute rejects legacy/mixed/empty/unknown before any dimension/container/log/ledger write', async () => {
-  for (const items of [[item(1)], [item(2)], [item(), item(2, 4)], [], [item(99)]]) { const f = fixture({ items, beforeLockItems: [item()] }); await assert.rejects(f.service.dispose(11, operator, [8], 'original'), e => e.code === 'DISPOSAL_SCRAP_ONLY'); assert.ok(!f.events.some(e => e.startsWith('dimension') || ['stock', 'ledger', 'log'].includes(e))) }
+  for (const items of [[item(1)], [item(2)], [item(), item(2, 4)], [], [item(99)]]) { const f = fixture({ items, beforeLockItems: [item()] }); await assert.rejects(f.service.dispose(11, operator, [8], 'original', execution), e => e.code === 'DISPOSAL_SCRAP_ONLY'); assert.ok(!f.events.some(e => e.startsWith('dimension') || ['stock', 'ledger', 'log'].includes(e))) }
 })
 test('new execute requires key; scope denied before replay; original successful key before terminal guard', async () => {
   await assert.rejects(fixture().service.dispose(11, operator, [8]), e => e.code === 'REQUEST_KEY_REQUIRED')
-  const denied = fixture({ replay: true, state: 4 }); await assert.rejects(denied.service.dispose(11, operator, [], 'original'), e => e.code === 'WAREHOUSE_SCOPE_DENIED'); assert.ok(!denied.events.includes('request'))
-  const replay = fixture({ replay: true, state: 4 }); assert.deepEqual(clean(await replay.service.dispose(11, operator, [8], 'original')), original); assert.ok(!replay.events.includes('stock')); assert.equal(replay.events.filter(e => e === 'commit').length, 1)
-  await assert.rejects(fixture({ state: 4 }).service.dispose(11, operator, [8], 'original'), e => e.statusCode === 400 || e.statusCode === 409)
+  const denied = fixture({ replay: true, state: 4 }); await assert.rejects(denied.service.dispose(11, operator, [], 'original', execution), e => e.code === 'WAREHOUSE_SCOPE_DENIED'); assert.ok(!denied.events.includes('request'))
+  const replay = fixture({ replay: true, state: 4 }); assert.deepEqual(clean(await replay.service.dispose(11, operator, [8], 'original', execution)), original); assert.ok(!replay.events.includes('stock')); assert.equal(replay.events.filter(e => e === 'commit').length, 1)
+  await assert.rejects(fixture({ state: 4 }).service.dispose(11, operator, [8], 'original', execution), e => e.statusCode === 400 || e.statusCode === 409)
+})
+test('报废先核设备仓与逐箱数量，拒绝漏扫、错误箱码、超精度和跨仓回放', async () => {
+  for (const [options, code] of [
+    [{ scans: [] }, 'DISPOSAL_SCANS_REQUIRED'],
+    [{ scans: [scan(3, 1)] }, 'DISPOSAL_SCAN_QTY_MISMATCH'],
+    [{ scans: [scan(3, 1.999)] }, 'QTY_DECIMALS_EXCEEDED'],
+    [{ scans: [scan(3, 1.5), scan(3, 0.5)] }, 'QTY_INTEGER_REQUIRED'],
+    [{ scans: [{ ...scan(), containerId: 99 }] }, 'CONTAINER_NOT_FOUND'],
+    [{ pdaWarehouseId: 9 }, 'PDA_WAREHOUSE_MISMATCH'],
+  ]) {
+    const f = fixture({ replay: code === 'PDA_WAREHOUSE_MISMATCH' })
+    await assert.rejects(f.service.dispose(11, operator, [8], 'original', { ...execution, ...options }), e => e.code === code)
+    if (code === 'PDA_WAREHOUSE_MISMATCH') assert.ok(!f.events.includes('request'))
+    assert.ok(!f.events.some(e => ['stock', 'log', 'ledger', 'receipt', 'commit'].includes(e)))
+  }
 })
 test('scrap stock/ledger/log/CAS/receipt share one connection and commit, rollback proof only fresh rollback', async () => {
-  const f = fixture(); assert.deepEqual(clean(await f.service.dispose(11, operator, [8], 'original')), original)
+  const f = fixture(); assert.deepEqual(clean(await f.service.dispose(11, operator, [8], 'original', execution)), { ...original, printJobIds: [103] })
+  const scans = f.sqls.filter(q => q.sql.includes('INSERT INTO inventory_disposal_scans'))
+  assert.equal(scans.length, 1)
+  assert.deepEqual(scans[0].params[0], [[11, 3, 53, 'I53', 2, 8, 32, 9, 'fixture']])
+  assert.deepEqual(f.events.slice(f.events.indexOf('stock')), ['stock', 'sync', 'label', 'log', 'scans', 'ledger', 'cas', 'write', 'receipt', 'commit', 'stock:3:8', 'release'])
   assert.ok(f.events.indexOf('head') < f.events.indexOf('dimension:3')); assert.ok(f.events.indexOf('dimension:3') < f.events.indexOf('stock')); assert.ok(f.events.indexOf('receipt') < f.events.indexOf('commit')); assert.equal(f.events.filter(e => e === 'commit').length, 1)
-  const fail = fixture({ failStock: true }); await assert.rejects(fail.service.dispose(11, operator, [8], 'original'), e => e.data?.disposalNotExecuted === true); assert.ok(!fail.events.includes('commit')); assert.ok(fail.events.includes('rollback'))
-  await assert.rejects(fixture({ failStock: true, failRollback: true }).service.dispose(11, operator, [8], 'original'), e => !e.data?.disposalNotExecuted)
+  const fail = fixture({ failStock: true }); await assert.rejects(fail.service.dispose(11, operator, [8], 'original', execution), e => e.data?.disposalNotExecuted === true); assert.ok(!fail.events.includes('commit')); assert.ok(fail.events.includes('rollback'))
+  await assert.rejects(fixture({ failStock: true, failRollback: true }).service.dispose(11, operator, [8], 'original', execution), e => !e.data?.disposalNotExecuted)
 })
 test('suggestion basic-unit reference is independent of container qty, stock/reserved/reference quantities distinct', async () => {
   const queries = [], pool = { async query(sql) { queries.push(sql); if (sql.includes('COUNT(*)')) return [[{ total: 1 }]]; return [[{ product_id: 3, warehouse_id: 8, unit_value: /MAX\(c.remaining_qty \*/.test(sql) ? 150 : 5, total_qty: 18, on_hand_qty: 30, reserved_qty: 12, total_value: 150, valuation_basis: 'avg_cost' }]] } }
-  const service = load('modules/disposal/disposal.service.js', { './disposal.handling.target-guards': handlingGuards, '../../config/db': { pool }, '../../utils/AppError': AppError, '../../utils/qtyPrecision': precision, '../../utils/warehouseScope': scope, '../../utils/statusTransition': transition, '../../constants/documentStatusRules': status, '../../utils/pagination': { normalizePagination }, '../../utils/selfApprove': {}, '../../utils/codeGenerator': {}, '../../engine/inventoryEngine': {}, '../../engine/containerEngine': {}, '../../utils/operationRequest': {}, './disposal.receipt': {} })
+  const service = load('modules/disposal/disposal.service.js', { './disposal.handling.target-guards': handlingGuards, '../../config/db': { pool }, '../../utils/AppError': AppError, '../../utils/qtyPrecision': precision, '../../utils/unitConversion': units, '../../utils/warehouseScope': scope, '../../utils/statusTransition': transition, '../../constants/documentStatusRules': status, '../../utils/pagination': { normalizePagination }, '../../utils/selfApprove': {}, '../../utils/codeGenerator': {}, '../../engine/inventoryEngine': {}, '../../engine/containerEngine': {}, '../../utils/operationRequest': {}, './disposal.receipt': {} })
   const r = await service.getSuggestions({ warehouseId: 8, scopeWarehouseIds: [8] }); assert.equal(r.list[0].unitValue, 5); assert.equal(r.list[0].totalQty, 18); assert.equal(r.list[0].onHandQty, 30); assert.equal(r.list[0].reservedQty, 12); assert.equal(r.list[0].totalValue, 150); assert.equal(r.list[0].valuationBasis, 'avg_cost'); assert.equal(queries.length, 2)
   for (const sql of queries) {
     assert.match(sql, /HAVING \(SUM\(c\.remaining_qty\) - COALESCE\(MAX\(st\.reserved\), 0\)\) > 0\s+AND \(MAX\(lo\.last_outbound_at\) IS NULL OR DATEDIFF\(NOW\(\), MAX\(lo\.last_outbound_at\)\) > \?\)/)
@@ -107,18 +191,25 @@ test('suggestion basic-unit reference is independent of container qty, stock/res
 test('routes accept only scrap DTO; controller passes exact original request key/operator/scope', async () => {
   const registrations = [], router = { use() {}, get() {}, put: (p, ...h) => registrations.push({ method: 'put', p, h }), post: (p, ...h) => registrations.push({ method: 'post', p, h }) }
   const z = require('../backend/node_modules/zod').z
-  load('modules/disposal/disposal.routes.js', { express: { Router: () => router }, zod: { z }, './disposal.handling.contracts': load('modules/disposal/disposal.handling.contracts.js', { zod: { z }, '../../utils/AppError': AppError, './disposal.handling.rules': {} }), './disposal.controller': {}, '../../middleware/auth': { authMiddleware() {}, requirePermission: permission => ({ permission }), requireAnyPermission: any => ({ any }) }, '../../constants/permissions': { PERMISSIONS: require('../backend/src/constants/permissions').PERMISSIONS }, '../../utils/route': { validateBody: schema => ({ schema }) } })
+  load('modules/disposal/disposal.routes.js', { express: { Router: () => router }, zod: { z }, './disposal.handling.contracts': load('modules/disposal/disposal.handling.contracts.js', { zod: { z }, '../../utils/AppError': AppError, './disposal.handling.rules': {} }), './disposal.controller': {}, ...require('./helpers/offlineRouteAccess').routeGuards, '../../constants/permissions': { PERMISSIONS: require('../backend/src/constants/permissions').PERMISSIONS }, '../../utils/route': { validateBody: schema => ({ schema }) } })
   const schema = registrations.find(r => r.method === 'post' && r.p === '/').h[1].schema
   assert.equal(schema.safeParse({ ...input, warehouseName: 'fixture', items: [{ ...input.items[0], disposeType: 1 }] }).success, false)
   let args
   const controller = load('modules/disposal/disposal.controller.js', { './disposal.handling': {}, './disposal.service': { dispose: async (...value) => { args = value; return original } }, '../../utils/response': { successResponse() {} }, '../../utils/operator': { getOperatorFromRequest: () => operator }, '../../utils/requestKey': require('../backend/src/utils/requestKey') })
-  await controller.dispose({ params: { id: '11' }, headers: { 'x-request-key': 'original' }, user: { warehouseIds: [] } }, {}, e => { throw e }); assert.deepEqual(clean(args), [11, operator, [], 'original'])
+  const dispose = registrations.find(r => r.method === 'post' && r.p === '/:id/dispose').h
+  assert.equal(dispose[0].pdaExecution, require('../backend/src/constants/permissions').PERMISSIONS.INVENTORY_DISPOSAL_EXECUTE)
+  assert.equal(dispose[1], require('../backend/src/middleware/pdaOnly').pdaOnly)
+  assert.equal(dispose[2].session, 'required')
+  const body = dispose[3].schema.parse({ scans: execution.scans })
+  for (const scans of [[], [scan(3, 0)], Array(201).fill(scan())]) assert.throws(() => dispose[3].schema.parse({ scans }))
+  await controller.dispose({ params: { id: '11' }, headers: { 'x-request-key': 'original' }, body, pda: { warehouseId: 8, deviceId: 32 }, user: { warehouseIds: [] } }, {}, e => { throw e })
+  assert.deepEqual(clean(args), [11, operator, [], 'original', execution])
 })
 
 test('write replay verifies actual stored resource/action via current read after locks', async () => {
-  const current = fixture({ replay: true, state: 4, oldSnapshotReceipt: true }); assert.deepEqual(clean(await current.service.dispose(11, operator, [8], 'original')), original)
+  const current = fixture({ replay: true, state: 4, oldSnapshotReceipt: true }); assert.deepEqual(clean(await current.service.dispose(11, operator, [8], 'original', execution)), original)
   assert.ok(current.sqls.some(q => q.sql.includes('operation_requests') && /FOR SHARE|FOR UPDATE/.test(q.sql)))
-  for (const options of [{ receiptType: 'sale_order' }, { receiptId: 12 }, { receiptAction: 'disposal.dispose.12' }]) await assert.rejects(fixture({ ...options, replay: true, state: 4 }).service.dispose(11, operator, [8], 'original'), e => e.code === 'DISPOSAL_RECEIPT_INVALID')
+  for (const options of [{ receiptType: 'sale_order' }, { receiptId: 12 }, { receiptAction: 'disposal.dispose.12' }]) await assert.rejects(fixture({ ...options, replay: true, state: 4 }).service.dispose(11, operator, [8], 'original', execution), e => e.code === 'DISPOSAL_RECEIPT_INVALID')
 })
 function systemReceipt(receipt, context, warehouses = [8], head = { id: 11, warehouse_id: 8, disposal_no: 'DP11' }) {
   let sent, error, reads = 0
@@ -146,14 +237,14 @@ test('pending/not_found own query keeps original auth contract and does not read
 })
 test('multiple scrap items lock all dimensions ascending before containers and batch ledger once', async () => {
   const f = fixture({ items: [item(3, 9), item(3, 3)] })
-  const result = await f.service.dispose(11, operator, [8], 'original'); assert.equal(result.disposedValue, 20)
+  const result = await f.service.dispose(11, operator, [8], 'original', { ...execution, scans: [scan(9), scan(3)] }); assert.equal(result.disposedValue, 20)
   const firstStock = f.events.indexOf('stock'); assert.ok(f.events.indexOf('dimension:3') < f.events.indexOf('dimension:9')); assert.ok(f.events.indexOf('dimension:9') < firstStock)
   const ledger = f.sqls.filter(q => q.sql.includes('INSERT INTO disposal_scrapped')); assert.equal(ledger.length, 1); assert.match(ledger[0].sql, /VALUES \?/); assert.equal(ledger[0].params[0].length, 2); assert.equal(ledger[0].params[0][0].length, 14)
 })
 
 test('converted old head new dispose refuses before stock, while original successful ACK skips conversion gate', async () => {
-  const f=fixture({ converted:true }); await assert.rejects(f.service.dispose(11,operator,[8],'original'),e=>e.code==='DISPOSAL_ALREADY_CONVERTED'); assert.ok(!f.events.includes('stock')); assert.ok(!f.events.includes('commit'));
-  const replay=fixture({converted:true,replay:true,state:4}); assert.deepEqual(clean(await replay.service.dispose(11,operator,[8],'original')),original); assert.ok(!replay.events.includes('conversion')); assert.ok(!replay.events.includes('stock'));
+  const f=fixture({ converted:true }); await assert.rejects(f.service.dispose(11,operator,[8],'original',execution),e=>e.code==='DISPOSAL_ALREADY_CONVERTED'); assert.ok(!f.events.includes('stock')); assert.ok(!f.events.includes('commit'));
+  const replay=fixture({converted:true,replay:true,state:4}); assert.deepEqual(clean(await replay.service.dispose(11,operator,[8],'original',execution)),original); assert.ok(!replay.events.includes('conversion')); assert.ok(!replay.events.includes('stock'));
 })
 
 test('来源报废参考价读取已核范围内的一个商品，以保存同一公式估值', async () => {
@@ -162,7 +253,7 @@ test('来源报废参考价读取已核范围内的一个商品，以保存同�
   const pool = { async query(sql, args) { calls.push({ sql, args }); return [price ? [price] : []] } }
   const service = load('modules/disposal/disposal.service.js', {
     './disposal.handling.target-guards': handlingGuards, '../../config/db': { pool }, '../../utils/AppError': AppError,
-    '../../utils/qtyPrecision': precision, '../../utils/warehouseScope': scope, '../../utils/statusTransition': transition,
+    '../../utils/qtyPrecision': precision, '../../utils/unitConversion': units, '../../utils/warehouseScope': scope, '../../utils/statusTransition': transition,
     '../../constants/documentStatusRules': status, '../../utils/pagination': { normalizePagination }, '../../utils/selfApprove': {},
     '../../utils/codeGenerator': {}, '../../engine/inventoryEngine': {}, '../../engine/containerEngine': {}, '../../utils/operationRequest': {}, './disposal.receipt': {},
   })

@@ -41,7 +41,7 @@ export function tryParseScannedServerUrl(raw: string): string | null {
 export function isPdaViteLiveHost(): boolean {
   if (typeof window === 'undefined') return false
   const p = window.location.port
-  return (p === '5173' || p === '4173') && getHashRouterWindowLocation().pathname.startsWith('/pda')
+  return (p === '5173' || p === '5174' || p === '4173') && getHashRouterWindowLocation().pathname.startsWith('/pda')
 }
 
 /** APK 构建时注入的默认后端根（与桌面共用 VITE_ERP_PRODUCTION_ORIGIN） */

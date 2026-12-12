@@ -228,11 +228,12 @@ test('分拣格明细页支持切换未取货/待入格/已入格分类并一键
   expect(host.textContent).toContain('拣货人：王拣货')
   expect(host.textContent).not.toContain('分拣人：李分拣')
 
-  const goSort = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('去分拣复核本单'))
+  const goSort = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('去分拣入格'))
   expect(goSort).toBeDefined()
   await act(async () => { goSort!.click() })
   await settle()
-  expect(host.textContent).toContain('交接任务')
+  expect(host.textContent).toContain('分拣复核')
+  expect(host.textContent).not.toContain('退出本单分拣')
 })
 
 test('空闲分拣格展示空闲提示页', async () => {

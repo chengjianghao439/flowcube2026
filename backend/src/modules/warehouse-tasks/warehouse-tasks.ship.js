@@ -20,6 +20,7 @@ const {
   assertTaskPackagingClosure,
   assertTaskPackagePrintClosure,
   assertTaskShipPhotoClosure,
+  assertTaskReturnBoxVerificationClosure,
   assertTaskScope,
 } = require('./warehouse-tasks.helpers')
 const { findById } = require('./warehouse-tasks.query')
@@ -137,6 +138,9 @@ async function shipWithinTransaction(conn, id, operator, saleData, { requestKey,
     await assertTaskPackagingClosure(conn, id, { requireShipVerified: true })
     await assertTaskPackagePrintClosure(conn, id)
     await assertTaskDirectWaybillClosure(conn, id)
+  }
+  if (strategy.isReturnOut) {
+    await assertTaskReturnBoxVerificationClosure(conn, id)
   }
   if (typeof assertTaskShipPhotoClosure === 'function') {
     await assertTaskShipPhotoClosure(conn, id)
@@ -490,9 +494,90 @@ async function getShipContext(taskId) {
   }
 }
 
+/**
+ * 退货出库（采购退货 / 销售退货返货）逐箱实物条码核对（幂等持久化）：
+ * 每次扫码核对校验条码属于本任务锁定的容器，并落库到 warehouse_task_return_verifications。
+ */
+async function verifyReturnBarcode(taskId, { barcode }, operator, { scopeWarehouseIds = null, pdaWarehouseId = null, deviceId = null } = {}) {
+  const cleanCode = String(barcode || '').trim().toUpperCase()
+  if (!cleanCode) throw new AppError('请扫描实物条码', 400, 'RETURN_BARCODE_REQUIRED')
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const taskRow = await lockStatusRow(conn, {
+      table: 'warehouse_tasks',
+      id: taskId,
+      columns: 'id, task_no, task_type, status, warehouse_id, cancel_requested_at, adjustment_requested_at',
+      entityName: '仓库任务',
+    })
+    assertTaskScope(taskRow, { scopeWarehouseIds, pdaWarehouseId })
+    if (taskRow.task_type !== 'purchase_return' && taskRow.task_type !== 'sale_return_out') {
+      throw new AppError('仅退货出库任务支持逐箱实物核对', 400, 'NOT_RETURN_OUT_TASK')
+    }
+    if (taskRow.cancel_requested_at) {
+      throw new AppError('该退货任务正在取消退回中，不可核对出库', 409)
+    }
+    if (taskRow.adjustment_requested_at) {
+      throw new AppError('该退货任务改单挂起中，请先完成改单确认', 409)
+    }
+    if (Number(taskRow.status) !== 6) {
+      throw new AppError('仅待出库状态的退货任务可核对实物条码', 409, 'TASK_NOT_SHIPPING')
+    }
+
+    const [lockedRows] = await conn.query(
+      `SELECT id, barcode
+         FROM inventory_containers
+        WHERE locked_by_task_id = ? AND deleted_at IS NULL
+        ORDER BY id ASC
+        FOR SHARE`,
+      [taskId],
+    )
+    const hit = lockedRows.find(r => String(r.barcode || '').trim().toUpperCase() === cleanCode)
+    if (!hit) {
+      throw new AppError(`条码 ${String(barcode || '').trim()} 不属于本退货任务，请核对实物后重扫`, 400, 'RETURN_BARCODE_MISMATCH')
+    }
+
+    await conn.query(
+      `INSERT IGNORE INTO warehouse_task_return_verifications
+         (task_id, container_id, barcode, device_id, verified_by, verified_by_name)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [taskId, Number(hit.id), hit.barcode, deviceId ?? null, operator?.userId ?? null, operator?.realName ?? null],
+    )
+
+    const [verifiedRows] = await conn.query(
+      `SELECT barcode
+         FROM warehouse_task_return_verifications
+        WHERE task_id = ?
+        ORDER BY id ASC`,
+      [taskId],
+    )
+    const lockedBarcodes = lockedRows.map(r => String(r.barcode)).filter(Boolean)
+    const verifiedBarcodes = verifiedRows.map(r => String(r.barcode)).filter(Boolean)
+    const verifiedSet = new Set(verifiedBarcodes.map(b => b.toUpperCase()))
+    const allVerified = lockedBarcodes.every(b => verifiedSet.has(b.toUpperCase()))
+    await conn.commit()
+    return {
+      taskId: Number(taskId),
+      containerId: Number(hit.id),
+      barcode: hit.barcode,
+      lockedBarcodes,
+      verifiedBarcodes,
+      verifiedCount: verifiedBarcodes.length,
+      totalCount: lockedBarcodes.length,
+      allVerified,
+    }
+  } catch (e) {
+    await conn.rollback()
+    throw e
+  } finally {
+    conn.release()
+  }
+}
+
 module.exports = {
   ship,
   shipWithinTransaction,
   getShipContext,
   assertCreditWithinLimit,
+  verifyReturnBarcode,
 }

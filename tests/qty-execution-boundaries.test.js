@@ -61,7 +61,7 @@ for (const [label, value, code, allowDecimal] of [
       const { api, conn, writes } = service(files[kind], { allowDecimal })
       const result = kind === 'inbound' ? api.receive(1, { productId: 1, packages: [{ qty: value }, { qty: value }] })
         : kind === 'return' ? api.receive(conn, 1, { pdaWarehouseId: 1, productId: 1, packages: [{ qty: checkedValue }, { qty: checkedValue }] })
-          : api.saveItemContainerScans(1, 1, [{ barcode: 'I1', countedQty: value }, { barcode: 'I2', countedQty: value }], { userId: 1 }, null, null, 1)
+          : api.saveItemContainerScans(1, 1, [{ barcode: 'I1', countedQty: value }, { barcode: 'I2', countedQty: value }], { userId: 1 }, null, null, 1, 'empty')
       await assert.rejects(result, { code: checkedCode })
       assert.deepEqual(writes, [])
     })

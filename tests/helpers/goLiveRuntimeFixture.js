@@ -13,17 +13,11 @@ const DATABASE = 'flowcube_golive20261006_test'
 const permissions = [
   P.PRODUCT_VIEW, P.PURCHASE_ORDER_VIEW, P.PURCHASE_ORDER_CREATE, P.PURCHASE_ORDER_CONFIRM,
   P.INBOUND_ORDER_VIEW, P.INBOUND_ORDER_CREATE, P.INBOUND_ORDER_SUBMIT,
-  P.INBOUND_RECEIVE_EXECUTE, P.INBOUND_PUTAWAY_EXECUTE,
   P.SALE_ORDER_VIEW, P.SALE_ORDER_CREATE, P.SALE_ORDER_UPDATE, P.SALE_ORDER_RESERVE,
   P.SALE_ORDER_RELEASE, P.SALE_ORDER_SHIP, P.SALE_ORDER_CANCEL,
   P.RETURN_ORDER_VIEW, P.RETURN_ORDER_CREATE, P.RETURN_ORDER_CONFIRM, P.RETURN_ORDER_CANCEL,
-  P.INVENTORY_DISPOSAL_VIEW, P.INVENTORY_DISPOSAL_CREATE,
-  P.INVENTORY_DISPOSAL_APPROVE, P.INVENTORY_DISPOSAL_EXECUTE,
-  P.WAREHOUSE_TASK_VIEW, P.WAREHOUSE_TASK_ASSIGN, P.WAREHOUSE_TASK_PICK,
-  P.WAREHOUSE_TASK_CHECK, P.WAREHOUSE_TASK_SORT, P.WAREHOUSE_TASK_CHECK_DONE,
-  P.WAREHOUSE_TASK_PACK, P.WAREHOUSE_TASK_PACK_DONE, P.WAREHOUSE_TASK_SHIP,
-  P.WAREHOUSE_TASK_CANCEL_RETURN, P.WAREHOUSE_TASK_CANCEL_RETURN_VIEW,
-  P.SCAN_LOG_CREATE, P.SCAN_LOG_VIEW,
+  P.INVENTORY_DISPOSAL_VIEW, P.INVENTORY_DISPOSAL_CREATE, P.INVENTORY_DISPOSAL_APPROVE,
+  P.WAREHOUSE_TASK_VIEW, P.WAREHOUSE_TASK_ASSIGN,
   P.PAYMENT_VIEW, P.PAYMENT_EXECUTE, P.PAYMENT_CONFIRM,
   P.FINANCE_ACCOUNT_VIEW, P.FINANCE_ACCOUNT_CREATE,
   P.SUPPLIER_REFUND_VIEW, P.SUPPLIER_REFUND_CREATE, P.SUPPLIER_REFUND_CONFIRM, P.SUPPLIER_REFUND_RECEIVE,
@@ -80,7 +74,7 @@ function makeGoLiveRuntimeFixture() {
   const insert = async (sql, args) => Number((await ctx.pool.query(sql, args))[0].insertId)
   ctx.remember = (name, id) => { assert.ok(Number.isSafeInteger(Number(id)) && Number(id) > 0, `[FIXTURE] ${name}未返回准确ID`); owned[name].push(Number(id)); return Number(id) }
 
-  ctx.request = async (method, route, body, { user = 'creator', key = randomUUID(), pda = false, headers = {} } = {}) => {
+  ctx.request = async (method, route, body, { user = 'creator', key = randomUUID(), headers = {} } = {}) => {
     const base = `http://127.0.0.1:${ctx.server.address().port}`
     const token = user ? ctx.users[user]?.token : null
     if (user) assert.ok(token, `[SETUP] 未登录夹具身份 ${user}`)
@@ -89,7 +83,7 @@ function makeGoLiveRuntimeFixture() {
       headers: { 'Content-Type': 'application/json', 'X-Client-Id': ctx.clientId,
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
         ...(method !== 'GET' ? { 'X-Request-Key': key } : {}),
-        ...(pda ? ctx.pdaHeaders : {}), ...headers },
+        ...ctx.users[user]?.pdaHeaders, ...headers },
       body: body === undefined ? undefined : JSON.stringify(body),
     })
     const data = await response.json()
@@ -127,15 +121,26 @@ function makeGoLiveRuntimeFixture() {
     ctx.supplier = { id: await insert('INSERT INTO supply_suppliers(code,name,settlement_type,payment_terms_days) VALUES (?,?,2,30)', [mark, `验收合成供应商-${mark}`]), name: `验收合成供应商-${mark}` }
     ctx.cashSupplier = { id: await insert('INSERT INTO supply_suppliers(code,name,settlement_type,payment_terms_days) VALUES (?,?,1,0)', [`${mark}-CASH`, `验收现结供应商-${mark}`]), name: `验收现结供应商-${mark}` }
     ctx.customer = { id: await insert('INSERT INTO sale_customers(code,name,credit_limit,settlement_type) VALUES (?,?,NULL,2)', [mark, `验收合成客户-${mark}`]), name: `验收合成客户-${mark}` }
-    for (const name of ['creator', 'approver', 'denied', 'scoped']) {
-      const roleId = await insert('INSERT INTO sys_roles(code,name,is_system) VALUES (?,?,0)', [`${mark}-${name}`, `${mark}-${name}`])
-      const granted = name === 'denied' ? [P.INVENTORY_DISPOSAL_VIEW, P.SUPPLIER_REFUND_VIEW] : permissions
-      if (granted.length) await ctx.pool.query('INSERT INTO sys_role_permissions(role_id,permission) VALUES ?', [granted.map(permission => [roleId, permission])])
+    // 仓库作业、复核装箱分别使用迁移创建的系统岗位，保留各自的实际权限。
+    const pdaRoles = { operator: 'preset_warehouse_operator', reviewer: 'preset_warehouse_reviewer' }
+    for (const name of ['creator', 'approver', 'denied', 'scoped', ...Object.keys(pdaRoles)]) {
+      let roleId, roleName
+      if (pdaRoles[name]) {
+        const role = await ctx.one('SELECT id, name FROM sys_roles WHERE code=? AND is_system=1', [pdaRoles[name]])
+        assert.ok(Number(role?.id) > 1, `[SETUP] 缺少非管理员系统岗位 ${pdaRoles[name]}`)
+        roleId = Number(role.id)
+        roleName = role.name
+      } else {
+        roleName = `${mark}-${name}`
+        roleId = await insert('INSERT INTO sys_roles(code,name,is_system) VALUES (?,?,0)', [roleName, roleName])
+        const granted = name === 'denied' ? [P.INVENTORY_DISPOSAL_VIEW, P.SUPPLIER_REFUND_VIEW] : permissions
+        if (granted.length) await ctx.pool.query('INSERT INTO sys_role_permissions(role_id,permission) VALUES ?', [granted.map(permission => [roleId, permission])])
+      }
       // Optional runner-provided synthetic password supports a later GUI trial; never emitted.
       const password = process.env.FLOWCUBE_GOLIVE_TEST_PASSWORD || randomBytes(24).toString('base64url')
       const username = `${mark}-${name}`
       const id = await insert('INSERT INTO sys_users(username,password,real_name,role_id,role_name,is_active,allow_self_approve) VALUES (?,?,?,?,?,1,0)',
-        [username, await bcrypt.hash(password, 10), `${mark}-${name}`, roleId, `${mark}-${name}`])
+        [username, await bcrypt.hash(password, 10), username, roleId, roleName])
       await ctx.pool.query('INSERT INTO user_warehouse_scope(user_id,warehouse_id) VALUES (?,?)', [id, name === 'scoped' ? ctx.otherWarehouse.id : ctx.warehouse.id])
       ctx.users[name] = { id, username, roleId, password }
     }
@@ -147,16 +152,20 @@ function makeGoLiveRuntimeFixture() {
       const server = app.listen(0, '127.0.0.1', () => resolve(server))
       server.once('error', reject)
     })
-    for (const user of Object.values(ctx.users)) {
-      const response = await ctx.request('POST', '/auth/login', { username: user.username, password: user.password }, { user: null })
+    for (const [name, user] of Object.entries(ctx.users)) {
+      const headers = pdaRoles[name] ? { 'X-Client': 'pda' } : {}
+      const response = await ctx.request('POST', '/auth/login', { username: user.username, password: user.password }, { user: null, headers })
       assert.equal(response.status, 200, '[SETUP] 合成员工真实登录失败')
       assert.ok(response.data?.data?.token, '[SETUP] 真实登录没有访问票据')
       user.token = response.data.data.token
       delete user.password
+      if (pdaRoles[name]) {
+        const device = await ctx.ok('POST', '/pda/sessions', { device_code: deviceCode, device_secret: deviceSecret }, { user: name, headers }, 'SETUP')
+        assert.equal(Number(device.warehouse_id), ctx.warehouse.id)
+        assert.ok(device.session_token, '[SETUP] 缺少员工本人的设备会话')
+        user.pdaHeaders = { ...headers, 'X-PDA-Session': device.session_token }
+      }
     }
-    const device = await ctx.ok('POST', '/pda/sessions', { device_code: deviceCode, device_secret: deviceSecret }, {}, 'SETUP')
-    assert.equal(Number(device.warehouse_id), ctx.warehouse.id)
-    ctx.pdaHeaders = { 'X-Client': 'pda', 'X-PDA-Session': device.session_token }
     ctx.payer = await ctx.ok('POST', '/finance/accounts', { name: `${mark}付款账户`, type: 1, openingBalance: 10000 }, {}, 'FIXTURE')
     ctx.income = await ctx.ok('POST', '/finance/accounts', { name: `${mark}退款账户`, type: 1, openingBalance: 0 }, {}, 'FIXTURE')
     // Reuse the reviewed existing owned printing fixture. It only uses this local HTTP server.
@@ -185,9 +194,9 @@ function makeGoLiveRuntimeFixture() {
     const inbound = await ctx.ok('POST', '/inbound-tasks', { poId: po.id }, {}, 'FIXTURE')
     ctx.remember('inbounds', inbound.taskId)
     await ctx.ok('POST', `/inbound-tasks/${inbound.taskId}/submit`, {}, {}, 'FIXTURE')
-    const received = await ctx.ok('POST', `/inbound-tasks/${inbound.taskId}/receive`, { productId: product.id, packages: packages.map(qty => ({ qty })) }, { pda: true }, 'FIXTURE')
+    const received = await ctx.ok('POST', `/inbound-tasks/${inbound.taskId}/receive`, { productId: product.id, packages: packages.map(qty => ({ qty })) }, { user: 'operator' }, 'FIXTURE')
     assert.equal(received.containers.length, packages.length, '[FIXTURE] 真实收货箱身份不完整')
-    for (const container of received.containers) await ctx.ok('POST', `/inbound-tasks/${inbound.taskId}/putaway`, { containerId: container.containerId, locationId: ctx.location.id }, { pda: true }, 'FIXTURE')
+    for (const container of received.containers) await ctx.ok('POST', `/inbound-tasks/${inbound.taskId}/putaway`, { containerId: container.containerId, locationId: ctx.location.id }, { user: 'operator' }, 'FIXTURE')
     const ap = await ctx.one('SELECT * FROM payment_records WHERE type=1 AND order_id=?', [po.id])
     assert.ok(ap, '[FIXTURE] 上架完成没有原应付')
     await ctx.ok('POST', `/payments/${ap.id}/confirm`, {}, { user: 'approver' }, 'FIXTURE')
@@ -214,22 +223,28 @@ function makeGoLiveRuntimeFixture() {
     assert.equal(task.items.length, 1, '[FIXTURE] 本轮出库限定准确单行')
     const item = task.items[0]
     assert.equal(Number(container.containerId), Number((await ctx.one('SELECT id FROM inventory_containers WHERE id=? AND warehouse_id=?', [container.containerId, ctx.warehouse.id]))?.id))
-    await ctx.ok('POST', '/scan-logs', { taskId, itemId: Number(item.id), containerId: container.containerId, barcode: container.containerCode, productId: Number(item.productId), qty: Number(item.requiredQty), scanMode: '整件' }, { pda: true })
-    await ctx.ok('PUT', `/warehouse-tasks/${taskId}/ready`, {}, { pda: true })
+    const pick = { taskId, itemId: Number(item.id), containerId: container.containerId, barcode: container.containerCode, productId: Number(item.productId), qty: Number(item.requiredQty), scanMode: '整件' }
+    const deniedPick = await ctx.post('/scan-logs', pick, { user: 'reviewer' })
+    assert.deepEqual([deniedPick.status, deniedPick.data.code], [403, 'PERMISSION_DENIED'], '[BUSINESS] 复核员不得拣货')
+    await ctx.ok('POST', '/scan-logs', pick, { user: 'operator' })
+    await ctx.ok('PUT', `/warehouse-tasks/${taskId}/ready`, {}, { user: 'operator' })
     if (task.taskType === 'sale_out') {
       const bin = await ctx.one('SELECT sorting_bin_id,sorting_bin_code FROM warehouse_tasks WHERE id=?', [taskId])
       if (!bin.sorting_bin_id) await ctx.ok('POST', `/warehouse-tasks/${taskId}/assign-sorting-bin`, {})
       const current = await ctx.one('SELECT sorting_bin_code FROM warehouse_tasks WHERE id=?', [taskId])
-      await ctx.ok('PUT', `/warehouse-tasks/${taskId}/sort-done`, { items: [{ itemId: Number(item.id), sortedQty: Number(item.requiredQty), binCode: current.sorting_bin_code }] }, { pda: true })
-      await ctx.ok('POST', '/scan-logs/check', { taskId, barcode: container.containerCode }, { pda: true })
+      await ctx.ok('PUT', `/warehouse-tasks/${taskId}/sort-done`, { items: [{ itemId: Number(item.id), sortedQty: Number(item.requiredQty), binCode: current.sorting_bin_code }] }, { user: 'operator' })
+      const check = { taskId, barcode: container.containerCode }
+      const deniedCheck = await ctx.post('/scan-logs/check', check, { user: 'operator' })
+      assert.deepEqual([deniedCheck.status, deniedCheck.data.code], [403, 'PERMISSION_DENIED'], '[BUSINESS] 拣货员不得复核')
+      await ctx.ok('POST', '/scan-logs/check', check, { user: 'reviewer' })
       const checked = await ctx.one('SELECT status FROM warehouse_tasks WHERE id=?', [taskId])
-      if (Number(checked.status) === 4) await ctx.ok('PUT', `/warehouse-tasks/${taskId}/check-done`, {}, { pda: true })
-      const pkg = await ctx.ok('POST', '/packages', { warehouseTaskId: taskId }, { pda: true })
-      await ctx.ok('POST', `/packages/${pkg.id}/add-item`, { productCode: item.productCode, qty: Number(item.requiredQty) }, { pda: true })
-      await ctx.ok('PUT', `/packages/${pkg.id}/finish`, {}, { pda: true })
+      if (Number(checked.status) === 4) await ctx.ok('PUT', `/warehouse-tasks/${taskId}/check-done`, {}, { user: 'reviewer' })
+      const pkg = await ctx.ok('POST', '/packages', { warehouseTaskId: taskId }, { user: 'reviewer' })
+      await ctx.ok('POST', `/packages/${pkg.id}/add-item`, { productCode: item.productCode, qty: Number(item.requiredQty) }, { user: 'reviewer' })
+      await ctx.ok('PUT', `/packages/${pkg.id}/finish`, {}, { user: 'reviewer' })
       const awaitingPkgJobs = await ctx.rows("SELECT id FROM print_jobs WHERE ref_type='package' AND ref_id=? AND status=4", [pkg.id])
       if (awaitingPkgJobs.length) {
-        await ctx.ok('POST', '/print-jobs/release', { jobIds: awaitingPkgJobs.map(j => Number(j.id)) }, { pda: true })
+        await ctx.ok('POST', '/print-jobs/release', { jobIds: awaitingPkgJobs.map(j => Number(j.id)) }, { user: 'reviewer' })
       }
       // Automated workstation ACK proves the API gate only, never physical paper output.
       for (let attempt = 0; attempt < 5; attempt++) {
@@ -243,21 +258,27 @@ function makeGoLiveRuntimeFixture() {
           await ctx.ok('POST', `/print-jobs/${job.id}/complete-client`, { ackToken: job.ackToken }, { headers: ctx.print.headers })
         }
       }
-      await ctx.ok('PUT', `/warehouse-tasks/${taskId}/pack-done`, {}, { pda: true })
-      await ctx.ok('POST', `/packages/${pkg.id}/verify-ship`, {}, { pda: true })
+      await ctx.ok('PUT', `/warehouse-tasks/${taskId}/pack-done`, {}, { user: 'reviewer' })
+      await ctx.ok('POST', `/packages/${pkg.id}/verify-ship`, {}, { user: 'operator' })
+    } else {
+      assert.equal(task.taskType, 'purchase_return')
+      const verified = await ctx.ok('POST', `/warehouse-tasks/${taskId}/verify-return-barcode`, { barcode: container.containerCode }, { user: 'operator' })
+      assert.equal(verified.containerId, Number(container.containerId))
+      assert.deepEqual(verified.verifiedBarcodes, [container.containerCode])
+      assert.equal(verified.allVerified, true, '[BUSINESS] 采购退货须逐箱核实全部已拣容器')
     }
     const photoForm = new FormData()
     photoForm.append('file', new Blob([require('./smokeTestKit').SMOKE_JPEG_BUFFER], { type: 'image/jpeg' }), 'ship.jpg')
     const photoResp = await fetch(`http://127.0.0.1:${ctx.server.address().port}/api/warehouse-tasks/${taskId}/ship-photos`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${ctx.users.creator.token}`, 'X-Client-Id': ctx.clientId, ...ctx.pdaHeaders },
+      headers: { Authorization: `Bearer ${ctx.users.operator.token}`, 'X-Client-Id': ctx.clientId, ...ctx.users.operator.pdaHeaders },
       body: photoForm,
       signal: AbortSignal.timeout(45000),
     })
     assert.ok(photoResp.ok, `[BUSINESS] 出库前上传留证照片必须成功: HTTP ${photoResp.status}`)
     const key = randomUUID()
-    const ack = await ctx.ok('PUT', `/warehouse-tasks/${taskId}/ship`, {}, { pda: true, key })
-    assert.deepEqual(await ctx.ok('PUT', `/warehouse-tasks/${taskId}/ship`, {}, { pda: true, key }), ack, '[BUSINESS] 出库原键回执变化')
+    const ack = await ctx.ok('PUT', `/warehouse-tasks/${taskId}/ship`, {}, { user: 'operator', key })
+    assert.deepEqual(await ctx.ok('PUT', `/warehouse-tasks/${taskId}/ship`, {}, { user: 'operator', key }), ack, '[BUSINESS] 出库原键回执变化')
     assert.equal(Number((await ctx.one('SELECT status FROM warehouse_tasks WHERE id=?', [taskId])).status), 7)
     return ack
   }

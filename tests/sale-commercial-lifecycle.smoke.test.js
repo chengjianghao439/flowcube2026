@@ -10,7 +10,7 @@ const { pool } = require('../backend/src/config/db')
 const app = require('../backend/src/app')
 const ref = `KLC-${randomUUID().slice(0, 8)}`
 const fixture = { ref, products: [], kits: [], sales: [] }
-let server, token, pdaHeaders={}, ownPrint
+let server, token, pdaToken, pdaHeaders={}, reviewerHeaders, ownPrint
 const originalSvc=require('../backend/src/modules/sale/sale.service')
 const payload=input=>Object.fromEntries(Object.entries(input).filter(([k])=>!['operator','requestKey','scopeWarehouseIds'].includes(k)))
 const svc={
@@ -22,7 +22,8 @@ const svc={
    if (Number(detail.status) === 3 || detail.taskId || (detail.tasks && detail.tasks.length > 0)) {
      const reqKey = input.requestKey || randomUUID()
      const req = await http(`/sale/${id}/adjustment-requests`, reqBody, { method: 'POST', key: reqKey, expect: 201 })
-     return http(`/warehouse-tasks/adjustment-requests/${req.id}/approve`, {}, { method: 'POST', key: `${reqKey}:approve`, pda: true })
+     await http(`/warehouse-tasks/adjustment-requests/${req.id}/report-intercept`, { interceptable: true }, { method: 'POST', key: `${reqKey}:report`, pda: true })
+     return http(`/sale/${id}/adjustment-requests/${req.id}/confirm`, {}, { method: 'POST', key: `${reqKey}:confirm` })
    }
    return http(`/sale/${id}/adjust`, reqBody, { method: 'PUT', key: input.requestKey })
  },
@@ -37,7 +38,7 @@ const operator=()=>({userId:fixture.userId,realName:ref})
 const q = async (sql, params = []) => (await pool.query(sql, params))[0]
 const insert = async (sql, params) => Number((await q(sql, params)).insertId)
 async function http(path, body, { method = 'POST', key = randomUUID(), expect = 200, pda=false, headers={} } = {}) {
-  const response = await fetch(`http://127.0.0.1:${server.address().port}/api${path}`, { method, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', 'X-Request-Key': key,...(pda?pdaHeaders:{}),...headers }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(20000) })
+  const response = await fetch(`http://127.0.0.1:${server.address().port}/api${path}`, { method, headers: { Authorization: `Bearer ${pda ? pdaToken : token}`, 'Content-Type': 'application/json', 'X-Request-Key': key,...(pda?pdaHeaders:{}),...headers }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(20000) })
   const json = await response.json()
   if(path==='/finance/accounts'&&response.ok)fixture.account=json.data
   if(response.status!==expect){const error=new Error(`${path}: ${response.status} ${JSON.stringify(json)}`);error.code=json.code;error.status=response.status;throw error}
@@ -53,6 +54,13 @@ async function main() {
     const [target]=await q('SELECT DATABASE() name');assert.equal(target.name,process.env.DB_NAME);console.log('[db target]',target.name);
     fixture.userId = await insert("INSERT INTO sys_users (username,password,real_name,role_id,role_name,is_active) VALUES (?,'!',?,1,'测试',1)", [ref, ref])
     token = await issueFixtureAccessToken(pool, fixture.userId, { expiresIn: '30m' })
+    const [whRole] = await q("SELECT id FROM sys_roles WHERE code IN ('preset_warehouse_operator','warehouse_manager','warehouse') ORDER BY FIELD(code,'preset_warehouse_operator','warehouse_manager','warehouse') LIMIT 1")
+    fixture.pdaUserId = await insert("INSERT INTO sys_users (username,password,real_name,role_id,role_name,is_active) VALUES (?,'!',?,?,'仓库作业员',1)", [`${ref}-pda`, `${ref}-pda`, Number(whRole.id)])
+    pdaToken = await issueFixtureAccessToken(pool, fixture.pdaUserId, { expiresIn: '30m' })
+    const [reviewerRole] = await q("SELECT id, name FROM sys_roles WHERE code='preset_warehouse_reviewer'")
+    fixture.reviewerId = await insert("INSERT INTO sys_users (username,password,real_name,role_id,role_name,is_active) VALUES (?,'!',?,?,?,1)",
+      [`${ref}-reviewer`, `${ref}-reviewer`, reviewerRole.id, reviewerRole.name])
+    const reviewerToken = await issueFixtureAccessToken(pool, fixture.reviewerId, { expiresIn: '30m' })
     fixture.warehouseId = await insert('INSERT INTO inventory_warehouses (code,name) VALUES (?,?)', [ref, ref])
     fixture.customerId = await insert('INSERT INTO sale_customers (code,name,credit_limit) VALUES (?,?,NULL)', [ref, ref])
     for (const [name, price] of [['铰链', 80], ['螺钉', 5]]) fixture.products.push(await insert("INSERT INTO product_items (code,name,unit,sale_price_a,cost_price,allow_decimal_qty) VALUES (?,?,'个',?,1,0)", [`${ref}-${fixture.products.length}`, `${ref}-${name}`, price]))
@@ -71,8 +79,12 @@ async function main() {
     fixture.binId=await insert('INSERT INTO sorting_bins (warehouse_id,code) VALUES (?,?)',[fixture.warehouseId,ref])
     const secret=randomUUID()
     fixture.deviceId=await insert("INSERT INTO pda_devices (device_code,device_name,warehouse_id,status,secret_hash) VALUES (?,?,?,'active',?)",[ref,ref,fixture.warehouseId,require('../backend/node_modules/bcryptjs').hashSync(secret,4)])
-    const session=await require('../backend/src/modules/pda/pda.sessions.service').createSession({deviceCode:ref,deviceSecret:secret,userId:fixture.userId})
+    const session=await require('../backend/src/modules/pda/pda.sessions.service').createSession({deviceCode:ref,deviceSecret:secret,userId:fixture.pdaUserId})
     pdaHeaders={'X-Client':'pda','X-PDA-Session':session.sessionToken}
+    const reviewerSession = await require('../backend/src/modules/pda/pda.sessions.service').createSession({
+      deviceCode: ref, deviceSecret: secret, userId: fixture.reviewerId,
+    })
+    reviewerHeaders = { 'X-Client': 'pda', 'X-PDA-Session': reviewerSession.sessionToken, Authorization: `Bearer ${reviewerToken}` }
     const printHttp=Object.fromEntries(['get','post','put','delete'].map(method=>[method,async(path,options={})=>{try{const data=await http(path.replace(/^\/api/,''),options.json,{method:method.toUpperCase(),expect:method==='post'&&(path==='/api/printers'||path==='/api/printers/clients/register')?201:200,headers:options.headers});return {ok:true,status:200,data:{data}}}catch(e){throw e}}]))
     fixture.printHttp=undefined
     ownPrint=await require('./helpers/ownedPrintFixture').acquireOwnPackageLabelPrinter({http:printHttp,token,warehouseId:fixture.warehouseId,assert,randomRef:()=>ref+randomUUID().slice(0,5)})
@@ -102,11 +114,11 @@ async function main() {
       const locked=await q('SELECT id,barcode FROM inventory_containers WHERE locked_by_task_id=? ORDER BY id',[taskId])
       const [[tk]]=await pool.query('SELECT sorting_bin_code FROM warehouse_tasks WHERE id=?',[taskId])
       await http(`/warehouse-tasks/${taskId}/sort-done`,{items:task.items.map(i=>({itemId:i.id,sortedQty:i.requiredQty,binCode:tk.sorting_bin_code}))},{method:'PUT',pda:true})
-      for(const c of locked)await http('/scan-logs/check',{taskId,barcode:c.barcode},{pda:true,expect:201})
+      for(const c of locked)await http('/scan-logs/check',{taskId,barcode:c.barcode},{headers:reviewerHeaders,expect:201})
       const createdPkgIds=[]
-      for(const item of task.items){const pkg=await http('/packages',{warehouseTaskId:taskId},{pda:true});createdPkgIds.push(pkg.id);await http(`/packages/${pkg.id}/add-item`,{productCode:item.productCode,qty:item.requiredQty},{pda:true});await http(`/packages/${pkg.id}/finish`,{},{method:'PUT',pda:true})}
+      for(const item of task.items){const pkg=await http('/packages',{warehouseTaskId:taskId},{headers:reviewerHeaders});createdPkgIds.push(pkg.id);await http(`/packages/${pkg.id}/add-item`,{productCode:item.productCode,qty:item.requiredQty},{headers:reviewerHeaders});await http(`/packages/${pkg.id}/finish`,{},{method:'PUT',headers:reviewerHeaders})}
       const awaitingPkgJobs=await q("SELECT id FROM print_jobs WHERE ref_type='package' AND ref_id IN (?) AND status=4",[createdPkgIds])
-      if(awaitingPkgJobs.length) await http('/print-jobs/release',{jobIds:awaitingPkgJobs.map(j=>Number(j.id))},{pda:true})
+      if(awaitingPkgJobs.length) await http('/print-jobs/release',{jobIds:awaitingPkgJobs.map(j=>Number(j.id))},{headers:reviewerHeaders})
       for(let batch=0;batch<30;batch++){
         const claimed=await http('/print-jobs/claim-client',{limit:100},{headers:ownPrint.headers})
         const jobs=Array.isArray(claimed)?claimed:claimed.jobs
@@ -114,11 +126,11 @@ async function main() {
         if(!jobs.length)break
         for(const job of jobs)await http(`/print-jobs/${job.id}/complete-client`,{clientId:ownPrint.clientId,ackToken:job.ackToken},{headers:ownPrint.headers})
       }
-      await http(`/warehouse-tasks/${taskId}/pack-done`,{},{method:'PUT',pda:true})
+      await http(`/warehouse-tasks/${taskId}/pack-done`,{},{method:'PUT',headers:reviewerHeaders})
       for(const pkgId of createdPkgIds) await http(`/packages/${pkgId}/verify-ship`,{},{pda:true})
       const photoForm=new FormData()
       photoForm.append('file',new Blob([require('./helpers/smokeTestKit').SMOKE_JPEG_BUFFER],{type:'image/jpeg'}),'ship.jpg')
-      const photoRes=await fetch(`http://127.0.0.1:${server.address().port}/api/warehouse-tasks/${taskId}/ship-photos`,{method:'POST',headers:{Authorization:`Bearer ${token}`,...pdaHeaders},body:photoForm,signal:AbortSignal.timeout(20000)})
+      const photoRes=await fetch(`http://127.0.0.1:${server.address().port}/api/warehouse-tasks/${taskId}/ship-photos`,{method:'POST',headers:{Authorization:`Bearer ${pdaToken}`,...pdaHeaders},body:photoForm,signal:AbortSignal.timeout(20000)})
       assert.ok(photoRes.ok,`upload ship photo before ship: ${photoRes.status}`)
       const shipKey=randomUUID(),send=()=>http(`/warehouse-tasks/${taskId}/ship`,{},{method:'PUT',pda:true,key:shipKey})
       const shipped=beforeShip?await beforeShip(send):await send()
@@ -145,9 +157,12 @@ async function main() {
         if (stage === 'executing') {
           const req = await http(`/sale/${created.id}/adjustment-requests`, input, { method: 'POST', key, expect: 201 })
           assert.deepEqual(await http(`/sale/${created.id}/adjustment-requests`, input, { method: 'POST', key, expect: 201 }), req, 'first unified adjustment request replays with original identity')
-          const approveKey = `${key}:approve`
-          result = await http(`/warehouse-tasks/adjustment-requests/${req.id}/approve`, {}, { method: 'POST', key: approveKey, pda: true })
-          assert.deepEqual(await http(`/warehouse-tasks/adjustment-requests/${req.id}/approve`, {}, { method: 'POST', key: approveKey, pda: true }), result, 'first unified approval replays with original identity')
+          const reportKey = `${key}:report`
+          const rep = await http(`/warehouse-tasks/adjustment-requests/${req.id}/report-intercept`, { interceptable: true }, { method: 'POST', key: reportKey, pda: true })
+          assert.deepEqual(await http(`/warehouse-tasks/adjustment-requests/${req.id}/report-intercept`, { interceptable: true }, { method: 'POST', key: reportKey, pda: true }), rep, 'first intercept report replays with original identity')
+          const confirmKey = `${key}:confirm`
+          result = await http(`/sale/${created.id}/adjustment-requests/${req.id}/confirm`, {}, { method: 'POST', key: confirmKey })
+          assert.deepEqual(await http(`/sale/${created.id}/adjustment-requests/${req.id}/confirm`, {}, { method: 'POST', key: confirmKey }), result, 'first unified confirmation replays with original identity')
         } else {
           const path=`/sale/${created.id}${stage==='draft'?'':'/adjust'}`
           result=await http(path,input,{method:'PUT',key})
@@ -769,11 +784,16 @@ async function main() {
         await clean('device sessions', () => q('DELETE FROM pda_device_sessions WHERE device_id=?', [fixture.deviceId]))
         await clean('device', () => q('DELETE FROM pda_devices WHERE id=?', [fixture.deviceId]))
       }
-      for (const id of [fixture.userId,fixture.previewUserId].filter(Boolean)) await clean(`actor ${id}`, () => q('UPDATE sys_users SET is_active=0,token_version=token_version+1 WHERE id=?', [id]))
+      const actorIds = [fixture.userId, fixture.pdaUserId, fixture.reviewerId, fixture.previewUserId].filter(Boolean)
+      if (actorIds.length) await clean('actors', () => q('UPDATE sys_users SET is_active=0,token_version=token_version+1 WHERE id IN (?)', [actorIds]))
       for (const id of [fixture.guardRoleId,fixture.previewRoleId].filter(Boolean)) await clean(`role ${id} permissions`, () => q('DELETE FROM sys_role_permissions WHERE role_id=?', [id]))
       if (fixture.account) await clean('finance account', () => q('UPDATE finance_accounts SET is_active=0 WHERE id=?', [fixture.account.id]))
       const proof = {}
-      if (fixture.userId) await clean('actor proof', async () => { const [r]=await q('SELECT is_active FROM sys_users WHERE id=?',[fixture.userId]);proof.activeActor=Number(r.is_active);assert.equal(proof.activeActor,0) })
+      if (actorIds.length) await clean('actor proof', async () => {
+        const [r] = await q('SELECT COUNT(*) n FROM sys_users WHERE id IN (?) AND is_active=1', [actorIds])
+        proof.activeActor = Number(r.n)
+        assert.equal(proof.activeActor, 0)
+      })
       if (fixture.deviceId) await clean('device proof', async () => { const [r]=await q('SELECT COUNT(*) count FROM pda_devices WHERE id=?',[fixture.deviceId]);proof.devices=Number(r.count);assert.equal(proof.devices,0) })
       if (fixture.sales.length) {
         await clean('container lock proof', async () => { const [r]=await q('SELECT COUNT(*) count FROM inventory_containers WHERE locked_by_task_id IN (SELECT id FROM warehouse_tasks WHERE sale_order_id IN (?))',[fixture.sales]);proof.locks=Number(r.count);assert.equal(proof.locks,0) })

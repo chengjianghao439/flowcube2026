@@ -12,7 +12,7 @@ import {
   getInboundPurchaseCandidatesApi,
   submitInboundTaskApi,
   cancelInboundApi,
-  voidInboundReceiptApi,
+  requestInboundVoidApi,
 } from '@/api/inbound-tasks'
 import type { QueryParams } from '@/types'
 
@@ -79,7 +79,8 @@ export function useCancelInbound() {
 export function useVoidInboundReceipt() {
   const invalidate = useInvalidate()
   return useMutation({
-    mutationFn: (id: number) => voidInboundReceiptApi(id, { skipGlobalError: true }),
+    // ERP 端仅发起撤回申请（不动容器与账务），由 PDA「收货撤回」逐箱核实执行
+    mutationFn: (id: number) => requestInboundVoidApi(id, undefined, { skipGlobalError: true }),
     onSuccess: () => invalidate('inbound_void_receipt'),
   })
 }

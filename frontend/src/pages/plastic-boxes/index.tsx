@@ -1,6 +1,6 @@
 import { ReportTable } from '@/components/shared/ReportTable'
 import { productIdentityColumns } from '@/components/shared/productIdentityColumns'
-import { useId, useRef, useState, type ReactNode } from 'react'
+import { useRef, useState } from 'react'
 import { Input } from '@/components/ui/input'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Label } from '@/components/ui/label'
@@ -9,12 +9,12 @@ import { ProductFinder } from '@/components/finder'
 import { PickerField } from '@/components/shared/PickerField'
 import { EmptyState } from '@/components/shared/EmptyState'
 import { WarehouseSelect } from '@/components/shared/WarehouseSelect'
+import { usePermission } from '@/hooks/usePermission'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import { toast } from '@/lib/toast'
 import { formatDisplayDateTime } from '@/lib/dateTime'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { getPlasticBoxSourcesApi } from '@/api/inventory'
-import { usePermission } from '@/hooks/usePermission'
-import { PERMISSIONS } from '@/lib/permission-codes'
 import { useCriticalOperationRecovery, isRecoveryEndpointCurrent, recoveryRequestConfig } from '@/hooks/useCriticalOperationRecovery'
 import { ownsRecovery, ownsStoredRecovery, type RepackBody, type RepackRecoveryRecord } from '@/lib/criticalOperationRecovery'
 import { useAuthStore } from '@/store/authStore'
@@ -38,6 +38,7 @@ import {
 } from '@/hooks/usePlasticBoxes'
 
 export default function PlasticBoxesPage() {
+  const { can } = usePermission()
   const [keyword, setKeyword] = useState('')
   const [queryOpen, setQueryOpen] = useState(false)
   const [replenishOpen, setReplenishOpen] = useState(false)
@@ -73,8 +74,8 @@ export default function PlasticBoxesPage() {
   const [productFinderOpen, setProductFinderOpen] = useState(false)
   const markDirtyRef = useRef<(() => void) | null>(null)
   const qc = useQueryClient()
-  const { can } = usePermission()
-  const canRepack = can(PERMISSIONS.INVENTORY_CONTAINER_SPLIT)
+  // 还原整件实物执行已收口至 PDA，ERP 仅保留历史未结记录的只读核对
+  const canRepack = false
   const recoveryState = useCriticalOperationRecovery({
     canExecute: canRepack,
     onFailed: record => {
@@ -174,7 +175,7 @@ export default function PlasticBoxesPage() {
         createLabel="新建散件盒"
         headerActions={<>
           <Button variant="outline" onClick={() => setReplenishOpen(true)}>
-            待补盒提醒{replenishTotal > 0 ? `（${replenishTotal}）` : ''}
+            待补盒提醒{replenishQuery.isError ? '（加载失败）' : replenishTotal > 0 ? `（${replenishTotal}）` : ''}
           </Button>
           <Button variant="outline" onClick={() => downloadExport('/export/plastic-boxes', {
             ...(keyword ? { keyword } : {}),
@@ -292,7 +293,17 @@ export default function PlasticBoxesPage() {
             </div>
           </div>
           <div className="flex-1 overflow-y-auto mt-2">
-            {(replenishQuery.data?.items ?? []).length === 0 ? (
+            {replenishQuery.isLoading ? (
+              <div className="py-10 text-center text-sm text-muted-foreground">正在加载待补散件盒…</div>
+            ) : replenishQuery.isError ? (
+              <QueryErrorState
+                error={replenishQuery.error}
+                title="待补散件盒加载失败"
+                description="无法读取散件盒低水位提醒，请稍后重试。"
+                onRetry={() => { void replenishQuery.refetch() }}
+                compact
+              />
+            ) : (replenishQuery.data?.items ?? []).length === 0 ? (
               <EmptyState variant="no-data" title="当前无待补散件盒" description="所有有整件库存的商品散件盒余量均高于阈值。" compact />
             ) : (
               <div className="space-y-2">
@@ -344,12 +355,9 @@ function DetailDialog({
   onClose: () => void
   recovery: ReturnType<typeof useCriticalOperationRecovery>
 }) {
-  const { can } = usePermission()
-  const canRepack = can(PERMISSIONS.INVENTORY_CONTAINER_SPLIT)
   const { data, isLoading, isError, error, refetch } = usePlasticBoxMovements(box?.id ?? null)
   const TYPE_NAMES: Record<number, string> = { 1: '入库', 2: '出库', 3: '调整' }
   const TYPE_TONE: Record<number, 'success' | 'danger' | 'info'> = { 1: 'success', 2: 'danger', 3: 'info' }
-  const [repackOpen, setRepackOpen] = useState(false)
   // 来源贡献：**累计贡献口径**（每次放货/复装记一笔来源），不是各批次当前余量
   const sourcesQuery = useQuery({
     queryKey: ['plastic-box-sources', box?.id],
@@ -359,11 +367,6 @@ function DetailDialog({
   const record = recovery.records.find(r => r.boxId === box?.id) ?? null
   const notice = record ? recovery.notices[record.requestKey] : null
   const pending = !!notice?.busy
-  const locked = box ? recovery.blocked(box.id) : false
-  const submitRepack = (body: RepackBody) => {
-    if (!box) return
-    void recovery.run(box.id, body).then(result => { if (result?.status === 'success' && result.cleared) setRepackOpen(false) }).catch(error => toast.error((error as Error).message))
-  }
 
   return (
     <>
@@ -373,18 +376,15 @@ function DetailDialog({
             <DialogTitle>散件盒详情 · {box?.barcode}</DialogTitle>
           </DialogHeader>
           <div className="fc-form-dialog-body fc-order-activity-body min-h-0 min-w-0 space-y-4 overflow-y-auto pt-4">
-            <div className="flex items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="text-sm text-muted-foreground tabular-nums">
                 {box?.productName ? `绑定商品：${box.productName} (${box.productCode})` : '未绑定商品'}
                 {box?.warehouseName ? ` · ${box.warehouseName}` : ''}
                 {` · 当前数量 ${box?.remainingQty ?? 0}`}
               </div>
-              {/* 可执行入口按权限显示：只有「库存容器拆分」权限才给还原按钮（后端守卫仍然保留） */}
-              {canRepack && (
-                <Button variant="outline" size="sm" onClick={() => setRepackOpen(true)} disabled={!(box?.remainingQty ?? 0)}>
-                  还原整件
-                </Button>
-              )}
+              <span className="text-xs text-muted-foreground">
+                放货、拆合与还原整件请在 PDA「拆合与散件盒」扫码执行
+              </span>
             </div>
 
             {/* 来源贡献：累计贡献，非当前余量 */}
@@ -420,7 +420,7 @@ function DetailDialog({
               )}
             </div>
 
-            {recovery.records.map(original => <RecoveryNoticeView key={original.requestKey} record={original} recovery={recovery} canRepack={canRepack} />)}
+            {recovery.records.map(original => <RecoveryNoticeView key={original.requestKey} record={original} recovery={recovery} canRepack={false} />)}
 
             <h3 className="text-sm font-semibold">散件盒流水</h3>
             <div className="min-w-0 overflow-x-auto">
@@ -463,106 +463,7 @@ function DetailDialog({
           </DialogFooter>
         </DialogContent>
       </Dialog>
-      {box && (
-        <RepackDialog
-          open={repackOpen}
-          box={box}
-          pending={pending}
-          onClose={() => setRepackOpen(false)}
-          onSubmit={submitRepack}
-          locked={locked}
-          recoveryNotice={recovery.records.map(original => <RecoveryNoticeView key={original.requestKey} record={original} recovery={recovery} canRepack={canRepack} />)}
-        />
-      )}
     </>
-  )
-}
-
-/** 还原整件（批 A · PC 入口）：等量快捷 或 逐箱清单，两种输入 */
-function RepackDialog({
-  open, box, pending, onClose, onSubmit, locked,
-  recoveryNotice,
-}: {
-  open: boolean
-  box: PlasticBox
-  pending: boolean
-  onClose: () => void
-  onSubmit: (body: RepackBody) => void
-  locked: boolean
-  recoveryNotice: ReactNode
-}) {
-  const fieldId = useId()
-  const [mode, setMode] = useState<'quick' | 'list'>('quick')
-  const [perBoxQty, setPerBoxQty] = useState('1')
-  const [boxCount, setBoxCount] = useState('1')
-  const [itemsStr, setItemsStr] = useState('')
-  const remaining = Number(box.remainingQty ?? 0)
-
-  // 保留**全部 token** 做校验：非数字/0/负数不能被静默丢掉，否则用户填的箱数会被悄悄改写
-  const itemTokens = itemsStr.split(/[\s,，]+/).filter(Boolean)
-  const parsedQtys = itemTokens.map(Number)
-  const hasInvalidToken = parsedQtys.some((v) => !Number.isFinite(v) || v <= 0)
-  const listQtys = parsedQtys
-  const listSum = hasInvalidToken ? 0 : parsedQtys.reduce((a, b) => a + b, 0)
-  const perNum = Number(perBoxQty)
-  const cntNum = Number(boxCount)
-  const quickSum = Number.isFinite(perNum) && Number.isInteger(cntNum) && perNum > 0 && cntNum > 0 ? perNum * cntNum : 0
-  const sum = mode === 'list' ? listSum : quickSum
-  const boxTotal = mode === 'list' ? itemTokens.length : (Number.isInteger(cntNum) && cntNum > 0 ? cntNum : 0)
-
-  let error: string | null = null
-  if (mode === 'list' && hasInvalidToken) error = '逐箱数量里含非法数字（每箱须是大于 0 的数字），请修正后再提交'
-  else if (sum <= 0) error = '请填写数量'
-  else if (sum > remaining) error = `合计 ${sum} 超过盒内余量 ${remaining}`
-  else if (boxTotal > 100) error = '一次最多还原 100 箱'
-
-  return (
-    <Dialog open={open} onOpenChange={(v) => { if (!v && !pending) onClose() }}>
-      <DialogContent className="fc-form-dialog max-w-md">
-        <DialogHeader description={<>盒内余量 <span className="tabular-nums">{remaining}</span>，将按填写数量生成独立整件码，余量留在盒内。</>}><DialogTitle>还原整件 · {box.barcode}</DialogTitle></DialogHeader>
-        <div className="fc-form-dialog-body space-y-3">
-          {recoveryNotice}
-
-          <div className="flex gap-2">
-            <button type="button" disabled={locked} aria-pressed={mode === 'quick'}
-              className={`flex-1 rounded-md border px-3 py-1.5 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 ${mode === 'quick' ? 'border-primary bg-primary/10 font-semibold' : 'border-border'} disabled:opacity-50`}
-              onClick={() => setMode('quick')}>等量快捷</button>
-            <button type="button" disabled={locked} aria-pressed={mode === 'list'}
-              className={`flex-1 rounded-md border px-3 py-1.5 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 ${mode === 'list' ? 'border-primary bg-primary/10 font-semibold' : 'border-border'} disabled:opacity-50`}
-              onClick={() => setMode('list')}>逐箱清单</button>
-          </div>
-          {mode === 'quick' ? (
-            <div className="flex gap-2">
-              <div className="flex-1 space-y-1">
-                <Label htmlFor={`${fieldId}-per-box`} className="text-xs text-muted-foreground">每箱数量</Label>
-                <Input id={`${fieldId}-per-box`} type="number" inputMode="decimal" min={1} value={perBoxQty} disabled={locked} onChange={(e) => setPerBoxQty(e.target.value)} />
-              </div>
-              <div className="flex-1 space-y-1">
-                <Label htmlFor={`${fieldId}-box-count`} className="text-xs text-muted-foreground">箱数</Label>
-                <Input id={`${fieldId}-box-count`} type="number" inputMode="numeric" min={1} max={100} value={boxCount} disabled={locked} onChange={(e) => setBoxCount(e.target.value)} />
-              </div>
-            </div>
-          ) : (
-            <div className="space-y-1">
-              <Label htmlFor={`${fieldId}-items`} className="text-xs text-muted-foreground">逐箱数量（空格或逗号分隔，每箱可不同）</Label>
-              <Input id={`${fieldId}-items`} type="text" value={itemsStr} disabled={locked} onChange={(e) => setItemsStr(e.target.value)} placeholder="如 30 25 25" />
-            </div>
-          )}
-          <p className="text-xs text-muted-foreground tabular-nums">将生成 <span className="font-semibold text-foreground">{boxTotal}</span> 个整件码，合计 <span className="font-semibold text-foreground">{sum}</span>，盒内留 <span className="font-semibold text-foreground">{Math.max(0, remaining - sum)}</span></p>
-          {error && <p role="alert" className="text-xs text-destructive-ink">{error}</p>}
-        </div>
-        <DialogFooter>
-            <Button variant="outline" onClick={onClose}>取消</Button>
-            <Button
-              loading={pending}
-              disabled={pending || !!error || locked}
-              onClick={() => onSubmit(mode === 'list' ? { items: listQtys } : { perBoxQty: perNum, boxCount: cntNum })}
-            >
-              {pending ? '提交中…' : '确认还原'}
-            </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
   )
 }
 
@@ -577,7 +478,7 @@ function RecoveryNoticeView({ record, recovery, canRepack, onOpen }: {
   const invoke = (fn: () => Promise<unknown> | unknown) => { void Promise.resolve().then(fn).catch(error => toast.error((error as Error).message)) }
   return <div role="status" className="mb-3 space-y-2 rounded-md border border-warning/30 bg-warning/10 p-3 text-sm text-warning-ink">
     <p>盒 #{record.boxId} 的原还原操作{notice?.confirmed ? '结果已确认' : '待确认'}：{'items' in record.body ? `逐箱 ${record.body.items!.join(' / ')}` : `每箱 ${record.body.perBoxQty} × ${record.body.boxCount} 箱`}</p>
-    <p>{wrongEndpoint ? '当前服务器已改变，请回到原服务器确认；原操作记录已保留' : notice?.message ?? (canRepack ? '请查询上次结果，或明确按原内容重试。恢复不会自动提交，也不会自动补打。' : '请查询上次结果；当前无还原整件权限。恢复不会自动提交，也不会自动补打。')}</p>
+    <p>{wrongEndpoint ? '当前服务器已改变，请回到原服务器确认；原操作记录已保留' : notice?.message ?? (canRepack ? '请查询上次结果，或明确按原内容重试。恢复不会自动提交，也不会自动补打。' : '请查询上次结果；还原整件已收口至 PDA 扫码执行。恢复不会自动提交，也不会自动补打。')}</p>
     <div className="flex flex-wrap gap-2">
       {onOpen && <Button size="sm" variant="outline" disabled={wrongEndpoint || notice?.busy} onClick={onOpen}>查看原盒</Button>}
       <Button size="sm" variant="outline" disabled={wrongEndpoint || notice?.busy || !!recovery.error} onClick={() => invoke(() => recovery.query(record))}>{notice?.busy ? '处理中…' : '查询上次结果'}</Button>

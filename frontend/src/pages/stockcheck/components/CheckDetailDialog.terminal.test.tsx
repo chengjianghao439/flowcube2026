@@ -20,7 +20,6 @@ vi.mock('@/components/shared/ConfirmDialog', async original => {
     return <actual.ConfirmDialog {...props} />
   } }
 })
-// The activity tabs have their own GET contract and do not decide check eligibility.
 vi.mock('@/components/shared/OrderDetailSections', () => ({ OrderDetailSections: ({ children }: { children: React.ReactNode }) => <div>{children}</div> }))
 
 const initial: StockCheck = { id: 1, checkNo: 'SYN-CK1', warehouseId: 8, warehouseName: '合成仓', checkType: 1, scopeType: null, scopeValue: null, status: 1, statusName: '进行中', operatorId: 9, operatorName: '合成员工', createdAt: '2026-10-15 08:00:00', items: [{ id: 11, productId: 3, productCode: 'SYN-P3', productName: '合成商品', unit: '个', bookQty: 5, actualQty: 3, diffQty: -2, scanDriven: false }] }
@@ -42,14 +41,7 @@ async function click(label: string) { const target = button(label); expect(targe
 async function wait(assertion: () => void) { await vi.waitFor(async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 5)) }); assertion() }) }
 async function draw(id: number | null = 1, open = id !== null) { await act(async () => root.render(<QueryClientProvider client={query}><CheckDetailDialog open={open} checkId={id} onClose={closed} /></QueryClientProvider>)) }
 async function refresh() { await act(async () => { await query.invalidateQueries({ queryKey: ['stockcheck', 1] }) }); await wait(() => expect(query.getQueryState(['stockcheck', 1])?.status).toBe(readStatus === 200 ? 'success' : 'error')) }
-async function input(value: string) {
-  const field = document.querySelector<HTMLInputElement>('input[aria-label="合成商品实盘数量"]')!
-  expect(field).toBeTruthy()
-  await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, value)
-    field.dispatchEvent(new Event('input', { bubbles: true }))
-  })
-}
+
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   check = structuredClone(initial); readStatus = 200; requests.length = 0; unexpected.length = 0; closed.mockClear(); observed.confirms.clear()
@@ -67,95 +59,72 @@ afterEach(async () => {
   expect(unexpected).toEqual([])
 })
 
-// Backend documentStatusRules.stockcheck: submit/cancel only from1, to2/to3.
-for (const action of [{ open: '提交盘点', confirm: '确认提交', title: '确认提交盘点' }, { open: '取消盘点', confirm: '确认取消', title: '确认取消本次盘点？' }]) {
-  test.each([2, 3] as const)(`同ID成功GET成为终态%i撤回已开${action.open}资格`, async status => {
-    await draw(); await wait(() => expect(button(action.open)).toBeTruthy())
-    await click(action.open); expect(button(action.confirm)).toBeTruthy()
-    check = { ...check, status, statusName: status === 2 ? '已完成' : '已取消' }
-    await refresh()
-    await wait(() => expect(document.body.textContent).toContain(check.statusName))
-    expect(button(action.confirm)).toBeUndefined()
-    expect(document.body.textContent).not.toContain(action.title)
-    expect(button('保存实盘数')).toBeUndefined()
-    expect(document.querySelectorAll('[role="dialog"] table thead th')).toHaveLength(5)
-    expect(document.querySelectorAll('[role="dialog"] table tbody td')).toHaveLength(5)
-    expect(document.querySelectorAll('[role="dialog"] table thead button[aria-label^="调整"]')).toHaveLength(5)
-    expect(requests.filter(item => !item.startsWith('GET '))).toEqual([])
-    expect(closed).not.toHaveBeenCalled()
-  })
-  test.each([2, 3] as const)(`保留的旧${action.open}回调在同ID成功GET终态%i后也不发送写请求`, async status => {
-    await draw(); await wait(() => expect(button(action.open)).toBeTruthy())
-    await click(action.open)
-    const oldConfirm = observed.confirms.get(action.confirm)!
-    expect(oldConfirm).toBeTypeOf('function')
-    check = { ...check, status, statusName: status === 2 ? '已完成' : '已取消' }
-    await refresh(); await wait(() => expect(document.body.textContent).toContain(check.statusName))
-    await act(async () => oldConfirm())
-    expect(requests.filter(item => !item.startsWith('GET '))).toEqual([])
-    expect(closed).not.toHaveBeenCalled()
-  })
-  test(`保留的旧${action.open}回调在换ID或关闭同ID后不发送写请求`, async () => {
-    await draw(); await wait(() => expect(button(action.open)).toBeTruthy())
-    await click(action.open)
-    const firstConfirm = observed.confirms.get(action.confirm)!
-    check = { ...initial, id: 2, checkNo: 'SYN-CK2' }; await draw(2)
-    await wait(() => expect(document.body.textContent).toContain('SYN-CK2'))
-    await act(async () => firstConfirm())
-    expect(requests.filter(item => !item.startsWith('GET '))).toEqual([])
-    await click(action.open)
-    const secondConfirm = observed.confirms.get(action.confirm)!
-    await draw(2, false)
-    expect(button(action.confirm)).toBeUndefined()
-    await act(async () => secondConfirm())
-    expect(requests.filter(item => !item.startsWith('GET '))).toEqual([])
-  })
-}
+const action = { open: '取消盘点', confirm: '确认取消', title: '确认取消本次盘点？' }
 
-test('正常同ID成功刷新保持合法确认，用户关闭确认不发写请求', async () => {
-  await draw(); await wait(() => expect(button('提交盘点')).toBeTruthy())
-  const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
-  const body = dialog.querySelector(':scope > .fc-form-dialog-body')!
-  expect(body.querySelector('.overflow-x-auto table input[aria-label="合成商品实盘数量"]')).toBeTruthy()
-  expect(dialog.querySelector(':scope > .fc-dialog-footer')?.contains(button('提交盘点')!)).toBe(true)
-  await click('提交盘点')
-  check = { ...check, remark: '合成后台刷新' }; await refresh()
-  await wait(() => expect(document.body.textContent).toContain('合成后台刷新'))
-  expect(button('确认提交')).toBeTruthy()
-  await click('取消')
-  expect(button('确认提交')).toBeUndefined()
+test.each([2, 3] as const)('同ID成功GET成为终态%i撤回已开取消盘点资格', async status => {
+  await draw(); await wait(() => expect(button(action.open)).toBeTruthy())
+  expect(button('提交盘点')).toBeUndefined()
+  expect(button('保存实盘数')).toBeUndefined()
+  await click(action.open); expect(button(action.confirm)).toBeTruthy()
+  check = { ...check, status, statusName: status === 2 ? '已完成' : '已取消' }
+  await refresh()
+  await wait(() => expect(document.body.textContent).toContain(check.statusName))
+  expect(button(action.confirm)).toBeUndefined()
+  expect(document.body.textContent).not.toContain(action.title)
+  expect(requests.filter(item => !item.startsWith('GET '))).toEqual([])
+  expect(closed).not.toHaveBeenCalled()
+})
+
+test.each([2, 3] as const)('保留的旧取消盘点回调在同ID成功GET终态%i后也不发送写请求', async status => {
+  await draw(); await wait(() => expect(button(action.open)).toBeTruthy())
+  await click(action.open)
+  const oldConfirm = observed.confirms.get(action.confirm)!
+  expect(oldConfirm).toBeTypeOf('function')
+  check = { ...check, status, statusName: status === 2 ? '已完成' : '已取消' }
+  await refresh(); await wait(() => expect(document.body.textContent).toContain(check.statusName))
+  await act(async () => oldConfirm())
+  expect(requests.filter(item => !item.startsWith('GET '))).toEqual([])
+  expect(closed).not.toHaveBeenCalled()
+})
+
+test('保留的旧取消盘点回调在换ID或关闭同ID后不发送写请求', async () => {
+  await draw(); await wait(() => expect(button(action.open)).toBeTruthy())
+  await click(action.open)
+  const firstConfirm = observed.confirms.get(action.confirm)!
+  check = { ...initial, id: 2, checkNo: 'SYN-CK2' }; await draw(2)
+  await wait(() => expect(document.body.textContent).toContain('SYN-CK2'))
+  await act(async () => firstConfirm())
+  expect(requests.filter(item => !item.startsWith('GET '))).toEqual([])
+  await click(action.open)
+  const secondConfirm = observed.confirms.get(action.confirm)!
+  await draw(2, false)
+  expect(button(action.confirm)).toBeUndefined()
+  await act(async () => secondConfirm())
   expect(requests.filter(item => !item.startsWith('GET '))).toEqual([])
 })
 
-test('详情失败后原GET重试恢复草稿，旧确认不自动重开', async () => {
-  await draw(); await wait(() => expect(button('提交盘点')).toBeTruthy())
-  await input('4'); await click('提交盘点')
-  readStatus = 500; await refresh()
-  await wait(() => expect(button('重试')).toBeTruthy())
-  expect(button('确认提交')).toBeUndefined()
-  await click('关闭')
-  expect(closed).not.toHaveBeenCalled()
-  expect(useDirtyGuardStore.getState().pendingConfirm).not.toBeNull()
-  act(() => useDirtyGuardStore.getState().resolveConfirm(false))
-  readStatus = 200; check = { ...check, items: check.items!.map(item => ({ ...item, actualQty: 2 })) }
-  await click('重试')
-  await wait(() => expect(document.querySelector<HTMLInputElement>('input[aria-label="合成商品实盘数量"]')?.value).toBe('4'))
-  expect(button('确认提交')).toBeUndefined()
-  await click('提交盘点'); expect(button('确认提交')).toBeTruthy()
+test('正常同ID成功刷新保持合法取消确认，用户关闭确认不发写请求', async () => {
+  await draw(); await wait(() => expect(button('取消盘点')).toBeTruthy())
+  await click('取消盘点')
+  check = { ...check, remark: '合成后台刷新' }; await refresh()
+  await wait(() => expect(document.body.textContent).toContain('合成后台刷新'))
+  expect(button('确认取消')).toBeTruthy()
+  await click('取消')
+  expect(button('确认取消')).toBeUndefined()
+  expect(requests.filter(item => !item.startsWith('GET '))).toEqual([])
 })
 
 test('切换当前ID或关闭详情清除旧确认，回原单不自动重开', async () => {
-  await draw(); await wait(() => expect(button('提交盘点')).toBeTruthy())
-  await click('提交盘点')
+  await draw(); await wait(() => expect(button('取消盘点')).toBeTruthy())
+  await click('取消盘点')
   check = { ...initial, id: 2, checkNo: 'SYN-CK2' }; await draw(2)
   await wait(() => expect(document.body.textContent).toContain('SYN-CK2'))
-  expect(button('确认提交')).toBeUndefined()
-  await click('提交盘点'); await draw(null)
-  expect(button('确认提交')).toBeUndefined()
+  expect(button('确认取消')).toBeUndefined()
+  await click('取消盘点'); await draw(null)
+  expect(button('确认取消')).toBeUndefined()
   await draw(2)
-  expect(button('确认提交')).toBeUndefined()
+  expect(button('确认取消')).toBeUndefined()
 })
-
 
 test('正式提交断网后用原 action 和键核对，错单回执保留待核对；同单重试不换键', async () => {
   const sent: string[] = [], queries: string[] = []

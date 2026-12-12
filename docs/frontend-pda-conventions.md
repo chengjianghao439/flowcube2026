@@ -1,9 +1,60 @@
 # 前端与 PDA 约定
 
+## 2026-12-12 PDA 数量录入与键盘
+
+- 收货、销退收货、拆箱与还原、盘点、期初、其他及报废出库的单个数量框共用 `src/lib/pdaInput.ts`。箱数和只允许整数的商品使用 `inputMode="numeric"`、步长 1。允许小数的商品使用 `inputMode="decimal"`、步长 0.01。旧接口缺少数量设置时保留小数输入能力。输入法可能忽略键盘提示，粘贴和提交仍须校验。
+- 批量收货、逐箱收货和等量拆箱时，只有正在输入的字段收到回车才会移到同组下一项。末项回车收起键盘。拆箱的逐箱清单保留文本值，支持空格、中文或英文逗号粘贴，用“下一箱”或回车分隔，不触发业务提交。散件盒清点弹窗沿用回车确认本盒的交互。
+- 账号、商品码、库位码和手输条码可输入字母。登录时账号回车切到密码，检索框提示搜索。手输条码时，输入法选词和按住回车不会重复触发扫码。自动刷新、打开作业页或硬件扫码都不抢焦点。
+- 其他及报废出库允许清空扣减量并重新填写。空值、非正数、小数位不合规、超箱内余量或合计超单据行应出量时，保留原输入并提示原因，修正或移除该箱后再继续扫码和确认。
+
+## 2026-12-12 PDA 同仓查看与小屏作业提示
+
+- 工作台分组收起时允许入口摘要按屏宽换行。复核员的权限说明和服务端提示统一使用“拣货批次”。
+
+- 出库工作台按实际岗位显示操作入口或进度入口。复核员默认进入复核确认，拣货列表只提供查看进度。普通仓员可查看复核和装箱进度，不能扫码复核、自动建箱或修改箱子。系统管理员可操作全部步骤。ERP 权限页禁止勾选冲突权限，整组全选也会跳过。
+
+- 同仓人员可以切换商品，查看采购收货的应收、已收、待收和单据进度。只有具备收货执行权限时才显示逐箱录入、批量填充和提交区。空白、箱数不完整、非法数量和超收在操作前给出原因，有效时显示本次总量与单位。重复收货仍走原确认和请求键流程。
+- 按商品和按库位盘点都按当前权限显示入口。查看岗随查询刷新读取已保存的扫码记录，商品实盘和差异以正式实盘数为准。尚无实盘值时显示“待盘”和“待核”，明确提交的 0 仍显示 0。只读查看返回列表不提示丢弃草稿。执行岗保留本机录入与打开时的版本依据，轮询不会覆盖未提交的草稿。
+- 商品盘点未扫条码且没有盘盈建标记录时先显示“核对零实盘”，有账面条码时列出未扫数量、账面量及盘亏影响。提交前仍需二次确认。建标说明留在按钮外。
+- 拆整件及拆出散件盒提示整件库存码（I），还原整件提示散件盒码（B）。工作台和拆合入口只说明待确认条码的数量及查看入口，清单根据待打印任务与执行权限提供打印或扫码动作。查货底栏简写，正文保留完整码型帮助。
+- 手输确认与取消、报缺、收货快捷操作、期初登记缺失等目标点击区至少 44 × 44 CSS 像素。浅底和深底上的待拣、待上架、数量与单位使用高对比文字色。禁用按钮同时表达原因时使用可读的中性底色和文字。
+- 工作台与列表使用“改单截停”，详情按作业内容显示“改单归还”或“改单拆箱”。返回目标为“改单列表”或“上架列表”。仓库仍只反馈能否截停，ERP 负责最终决定。
+- 拣货退回和改单归还共用 `PdaReturnContainerInfo`。缺品号时直接列出商品名，缺单位时提示核对。套内配件的本任务应归还量与条码账面量分列显示。
+
+## 2026-12-12 PDA 商品扫码绑货架与库存查询「按商品找货」联动
+
+- **新增 PDA「商品绑货架」（`/pda/rack-binding`，`frontend/src/pages/pda/rack-binding.tsx`）**：收纳在工作台「更多功能」区，路由挂 `PdaRoutePermission`（`mode="any"` 放行货架/库位查看、更新或移库权限）。采用 `PdaFlowSteps` 两步扫码流：① 扫货架码（`H…`/`RCK…`/编码）或库位码（`R…`/编码）锁定本仓位置并展示该位置已绑商品清单；② 连续扫商品条码（`P…`/商品条码/货号）或同仓库存箱码（`I…`/`B…`）即刻绑定（支持开启「新扫商品直接设为主位」、单条切换主位与 `PdaDialog` 二次确认解绑）；无写权限时自动收拢为同仓只读视图。
+- **升级 PDA「库存查询」（`/pda/inventory-query`，`frontend/src/pages/pda/inventory-query.tsx`）**：顶部通过 `PdaSegmentedControl` 提供「扫码查货 / 按商品找货」切换（严格不设 `autoFocus`）。扫码模式支持库存码（`I…`/`B…`，结果卡附显商品绑定货架）、库位码（`R…`）、货架码（`H…`/`RCK…`，展示该货架已绑商品与在库容器）及商品条码（`P…`）一码自动分流；「按商品找货」支持输入品号/名称/货号或扫码检索，展示本仓绑定主/备选货架与库位（零库存亦可见）、总在库/可拣/锁定三联汇总及实际容器分布，持写权限者可一键跳转 `/pda/rack-binding` 管理绑定。
+- **双账号/双设备协同拣货进度同步（`task.tsx`、`picking-sku.tsx`、`picking.tsx`、`warehouse-tasks.query.js`）**：`warehouse-tasks.query.js` 的 `findById` 在既有 `checkBarcodes` 查询中顺带返回 `pickerName` 与 `pickedAt`（零额外 SQL）；`/pda/task/:id` 以 `task.items` 为实时已拣/剩余/进度条事实源合入推荐明细，在拣货中按 5s 轮询 `getTaskByIdApi`（`getPickSuggestionsApi` 15s 兜底轮询 + 任务已拣指纹变更立即触发 `refetchSug()`），商品卡直接展示已拣箱码及扫码人，遇到扫码冲突/余量不足立即重读任务与推荐；一旦任务已离开拣货状态（如同事扫完末箱进入「待分拣」），立即隐藏旧商品卡与扫码槽并展示下一阶段交接入口；`/pda/picking/sku/:productId` 提升至 5s 轮询且扫码报错即刻重读，`/pda/picking` 双列表提升至 10s 轮询并补齐 `refetchOnWindowFocus` / `refetchOnReconnect`。
+- **分拣排队与重试**。分拣页持续展示无格任务。仅在线且拥有分拣执行权限的作业员在分拣模式、同仓同时存在空格和等待任务时触发补分。只读或复核模式不发起补分。失败保留排队信息和提示，点刷新或下一轮 15 秒轮询可重试。队列未变且结果未知时沿用原键，成功后的自刷新不重复写同一队列。
+- **拆合与散件盒拆分为两个独立页面**：将原 `/pda/plastic-box` 拆分为「整件拆合」（新增 `/pda/case-ops`，含整件拆成多小箱、多箱合并整件及待确认新条码）与「散件盒」（沿用 `/pda/plastic-box`，含整件放入盒、盒还原整件、整件拆出散件盒、待补散件盒提醒及待确认新条码），共用 `PdaContainerOpsShell.tsx`，工作台「库内作业」分区拆为「整件拆合」与「散件盒」两个独立入口。
+- **全 PDA 统一顶栏下方区域、移除贴顶灰底补充条、冗余进度占位卡与多余双层 tab**：移除全站 8 个单据详情页（`pack.tsx`、`adjustment.tsx`、`cancel-return.tsx`、`sale-return-putaway.tsx`、`sale-return-receive.tsx`、`stockcheck.tsx`、`transfer-in.tsx`、`transfer-out.tsx`）紧贴 `PdaHeader` 的通栏 `bg-muted/40 border-b` 灰底条与 `SortCheckPanel.tsx` 通栏灰底进度条，统一将上下文信息收口为正文首张轻量圆角卡片（`stockcheck.tsx` 并入实盘/账面概览卡首行）；删除退货上架（`sale-return-putaway.tsx`）与扫码上架（`putaway.tsx`）中部冗余的大卡片式进度条占位，统一复用 `PdaHeader` 内置细进度条并保持 `PdaFlowSteps` 紧贴顶栏下方；消除全站一页双层 tab 与已完成历史 tab——`stockcheck.tsx` 删去二层「待盘 / 已盘 / 全部」tab（默认只展示待盘，已盘收进底部默认折叠条供重扫）、`SortCheckPanel.tsx` 删去二层「全部 / 未确认 / 已确认」筛选 tab（默认只展示未确认，已确认默认折叠）、`purchase-return.tsx` 删去「已出库」历史 tab 仅留「待拣货 / 待出库」、`split.tsx` 在 `?target=cases` 下隐藏方向切换 tab 避免与录入方式 tab 叠放；移除 `ship.tsx` 有待出库退货任务时正文顶部的两行灰字扫码引导；统一 `settings.tsx` 选项切换字号为 `text-sm font-semibold`（与 `PdaSegmentedControl` 一致）。
+- **精简 PDA 工作台、设备绑定、收货登记、扫码上架与出库确认页**：移除工作台（`frontend/src/pages/pda/index.tsx`）顶部冗余的「待办任务」横向汇总卡片（保留各作业图标右上角实时待办红点角标）；移除设备绑定页（`frontend/src/pages/pda/bind.tsx`）正文里重复的「输入设备码与密钥」卡片，统一收口到底栏「扫描绑定二维码 / 输入二维码内容」；移除采购收货页（`frontend/src/pages/pda/receive.tsx`）底栏可选商品扫码核对框，底栏专注收货提交操作；移除扫码上架页（`frontend/src/pages/pda/putaway.tsx`）第一步中与步骤条/底栏重复的「扫描库存条码」操作提示卡片；移除散件盒放货页（`frontend/src/pages/pda/fill.tsx`）中与顶部 `PdaFlowSteps` 重复的「当前步骤」文字提示；对齐拆分结果核对页（`frontend/src/pages/pda/split-recovery.tsx`）空态布局与 `pending-requests.tsx` 一致（操作按钮内置于 `PdaEmptyCard`、补齐副文案与 `px-4 py-4` 正文容器）；精简出库确认页（`frontend/src/pages/pda/ship.tsx`）为紧凑单据摘要（含「切换」按钮，去除底栏重复单号行）、合并「逐箱核对进度」与「逐箱核对清单」为单卡、移除 `PdaShipPhotoCapture.tsx` 冗长说明文案（保留强制至少 1 张留证照规则）。
+- **升级 PDA 扫码上架推荐提示（`putawayFlow.ts`、`putaway.tsx`）**：推荐卡片展示推荐来源徽标（`绑定主库位` / `绑定主货架 …` / `备选绑定` / `同商品在库库位` / `本仓空库位`），偏离二次确认文案附带来源说明；若商品已绑货架但该货架下尚无启用库位，显式给出提醒并回落至备选推荐。
+
+## 2026-12-10 岗位职责隔离前端收口（下架 ERP 仓库发货、改单 1A、期初审批与 2B 资格门）
+
+- **彻底下架 ERP `/warehouse-shipping`**：删除 `frontend/src/pages/warehouse-shipping/` 及路由与测试引用，受 `tests/inventory-pda-boundary-contract.test.js` 机械守卫防回流。
+- **2B 库房现场作业资格前端门控与工作台分类收纳**：`usePdaRole.ts` 放行系统管理员（`roleId === 1`）在 ERP 与 PDA 的最大权限；其他岗位对除只读 `inventory.view` 外的所有 PDA 作业权限强制校验 `permissions.includes(PERMISSIONS.PDA_WAREHOUSE_EXECUTE)`，未获资格的非库房岗位在 PDA 工作台与 `PdaRoutePermission` 路由壳直接展示「当前账号未授予库房现场作业资格」提示，不展示实物作业入口。PDA 工作台（`pages/pda/index.tsx`）采用「常用作业（默认 6 项主链，支持按当前账号在 `localStorage` `pda_home_pinned_ops_v1:<userId>` 自定义移入/移出与恢复默认）+ 4 大业务类折叠收纳（入库作业 / 出库作业 / 库内作业 / 特殊与系统，带汇总待办红点与子项预览）」结构，统一 4 字清晰命名与独立图标。已绑定且有待办时，作业入口显示各自的待办角标，折叠分类显示合计角标，顶部不再重复列出待办。工作台与路由同步切换至拆分后的执行权限（`stock.outbound.execute`、`inbound.order.void_execute`、`stock.init.execute`），ERP 盘点详情确认/驳回按钮改按 `stockcheck.approve` 控制；PDA 设备管理页（`pages/settings/pda-devices/index.tsx`）移除「不限仓」选项并强制选择所属仓库。
+- **改单 1A 与期初核实审批交互**：PDA `adjustment.tsx` 移除「同意修改 / 拒绝」，改为「可截停，回报 ERP」与「无法截停（必填原因）」；ERP `SaleAdjustmentRequestBanner.tsx` 承接状态 `1 / 5 / 6` 展示 PDA 现场回报并在状态 `5` 提供「确认改单生效」、在 `1/5/6` 提供「终止改单并恢复原任务」。PDA `stock-init.tsx` 展开 `bookContainers` 逐箱清单并提供「登记缺失」弹窗与「提交 ERP 差异确认（`1/2 → 5`）」「执行期初核实落账（`6 → 3`）」；ERP `inventory/index.tsx` 挂载 `StockInitApprovalDialog.tsx`（「期初待确认」入口）承接批次差异审批与驳回重核。
+
+## 2026-12-09 PDA 新增 4 大作业入口与 ERP 边界收口（`codex/inventory-pda-boundary`）
+
+- **PDA 工作台新增 4 个一级作业页与待办角标**：
+  - `/pda/purchase-return`（「采购退货」，角标 `purchaseReturn`）：专用采购退货出库待核队列，支持多箱持久化逐箱核对（`已核 X / 应核 Y`）与发货拍照。
+  - `/pda/misc-outbound`（「其他报废出库」，角标 `miscOutbound`）：双页签聚合其他出库申请与已批准报废单，扫描实际来源库存条码并填写实扣量后提交落账。
+  - `/pda/inbound-void`（「收货撤回」，角标 `inboundVoid`）：展示 ERP 已发起待撤回的收货单，分区列出未上架与已上架全部库存条码，全箱逐一扫码核实后解锁撤回按钮。
+  - `/pda/stock-init`（「期初核实」，角标 `stockInit`）：承接 ERP 上传的期初导入暂存批，按商品扫码确认已有箱码或选库位建新标并复扫确认，全项核实后点击落账。
+- **已有 PDA 与 ERP 页面边界收敛**：
+  - PDA `/pda/stockcheck/:id` 升级为三段式交互：盘点中提交「提交 ERP 确认（`1→4`）」，支持盘盈新建条码与复扫确认，ERP 确认后置顶展示「ERP 已确认 · 执行盘点落账（`5→2`）」；`/pda/transfer-in/:id` 增加在途未到货「登记差异」表单、待审批锁定提示及「确认执行运输损耗核销」入口。
+  - ERP 端彻底移除直改物理库存按钮：散件盒页移除「还原整件」按钮（保留历史恢复回执查询）；库存页「出库」改为「其他出库申请」；报废详情移除「执行报废」并提示转 PDA 执行；盘点详情移除「保存实盘数 / 提交盘点」，新增状态 4 的「确认盘点结果（转 PDA 执行）」与「驳回重盘」；调拨列表将「异常了结」收窄为纯无在途「短发结案」，并对 `discrepancyStatus = 1` 增加「批准到货差异 / 驳回到货差异」操作。
+  - 前端所有已收口至 `pdaOnly` 的 API（移库、拆分、拆小箱、合箱、确认新条码、散件盒装货/还原、报废执行、收货撤回核验/执行、盘点提交、期初核实、调拨差异登记/执行）均强制静态声明 `'X-Client': 'pda'`，受 `tests/pda-only-client-header.test.js` 机械守卫；PDA 端登录（`useAuth.ts` 在 `/pda/login` 或 `IS_CAPACITOR_PDA`）同步附带 `'X-Client': 'pda'`，使后端为 PDA 登录签发 `clientType: 'pda'` JWT。
+  - **PDA 同仓只读视图、嵌入式写按钮收拢与多 PDA 直接接续**：具备查看权限的同仓人员可只读打开收货/上架/拣货/分拣复核/打包/出库/盘点/期初/调拨/退货/改单/其他报废出库/收货撤回及 `/pda/plastic-box`（仅展示待确认新条码与待补散件盒只读提醒，隐藏拆合写入口与确认底栏；无 `pda.warehouse.execute` 的非库房岗位不可见，系统管理员（`roleId === 1`）拥有最大权限）；各只读页统一经 `usePdaWriteAccess` 收拢底栏及行内写按钮（拣货页 `报缺/破损` 与 `去拆箱/去补散件盒`、出库页退货「确认出库」与留证照片上传/删除、调拨入库页差异登记与损耗核销、改单列表「可截停/无法截停」），打包页自动建箱前先验 `canPack`。盘点（`stockcheck.tsx`，按商品与按库位均基于正式表 `scans` 直接提交并携带 `expectedFormalVersion` 并发保护，409 `FORMAL_SCANS_CHANGED` 时自动刷新最新正式清单）、其他/报废出库（`misc-outbound.tsx`）与期初核实（`stock-init.tsx`，漂移退回原箱不预填已扫核实、仅展示上次参考且须重扫/重登缺失带 `reverified: true`）均直接走正式表与定时轮询接续，不再引入额外云端暂存或离线队列层；分拣页（`sort.tsx`）不再按 `?taskId=` 锁定单任务（仅 `?mode=check&taskId=` 用于复核确认选单），采购退货队列（`purchase-return.tsx`）统一使用「待出库 / 逐箱出库」文案。
+
 ## 2026-12-09 PDA 按商品拣货、分拣格明细与多小箱拆箱（`codex/fix-pda-webview-color-mix-fallback`）
 
 - **按商品拣货、常驻取货位置信息与已拣齐行优雅退出**：`/pda/picking` 商品列表点击商品直接进入 `/pda/picking/sku/:productId`（`GET /api/warehouse-tasks/my-sku/:productId`），按商品跨订单连续扫码落账并在整单拣齐时自动推进；扫码后在对应订单行内醒目展示「本次取货」数量（含塑料盒取货码/原盒余量/打印状态），该行全部拣齐时先暂留原位防忘记拿货数量，待点击其他待拣订单行或继续扫码时以平滑折叠渐隐动画优雅退出（不常驻堆积已完结订单）；`/pda/task/:id` 与 `/pda/picking/sku/:productId` 通过 `PdaLocationSuggestions.tsx` 常驻展示「取货位置」「塑料盒数量（无塑料盒默认不显示）」「整件数量（按单张标签余量聚合为 `N箱×M单位`，如 `2箱×20盒`）」（`planPickSuggestions` 输出完整 `locationSummaries` 不受条数上限截断），并在扫码前拦截余量大于待拣量的普通大箱。
-- **分拣复核同页协同与分拣格明细（`/pda/sort`、`/pda/sort/bin/:binId`）**：PDA 工作台将「订单分拣」与「复核任务」整合为单一主入口「分拣复核」（角标汇总 `sorting + checking`，路由与工作台入口按 `SORTING_BIN_VIEW + WAREHOUSE_TASK_SORT` 或 `WAREHOUSE_TASK_VIEW + WAREHOUSE_TASK_CHECK` 任一组放行，保留独立「打包作业」与「出库确认」）；`/pda/sort` 顶部提供「分拣入格 / 复核确认」分段切换（`?mode=check`），分拣格按拣货进度三色区分（已拣完绿色、拣货中黄色、未开始淡红色、空闲白色），点击占用分拣格进入 `/pda/sort/bin/:binId`（`GET /api/sorting-bins/:id/detail`）查看未取货明细、已拿货未入格明细（含拣货人）及已放入分拣格明细；拣货员放格完毕后任务进入「待复核（4）」，复核员在「复核确认」模式（`SortCheckPanel.tsx`）扫码/点选分拣格并逐件再扫箱码/取货码确认商品无误，全部扫完后自动推进至「待打包（5）」并展示「去打包装箱」交接。
+- **分拣复核同页协同与分拣格明细（`/pda/sort`、`/pda/sort/bin/:binId`）**：PDA 工作台将「订单分拣」与「复核任务」整合为单一主入口「分拣复核」（角标汇总 `sorting + checking`，入口按分拣格或任务查看及相关作业权限开放，分拣入格与复核确认分别校验执行权，保留独立「打包作业」与「出库确认」）；`/pda/sort` 顶部提供「分拣入格 / 复核确认」分段切换（`?mode=check`），分拣格按拣货进度三色区分（已拣完绿色、拣货中黄色、未开始淡红色、空闲白色），点击占用分拣格进入 `/pda/sort/bin/:binId`（`GET /api/sorting-bins/:id/detail`）查看未取货明细、已拿货未入格明细（含拣货人）及已放入分拣格明细；拣货员放格完毕后任务进入「待复核（4）」，复核员在「复核确认」模式（`SortCheckPanel.tsx`）扫码/点选分拣格并逐件再扫箱码/取货码确认商品无误，全部扫完后自动推进至「待打包（5）」并展示「去打包装箱」交接。
 - **整件拆合与散件盒作业分组重构（`/pda/plastic-box`）**：工作台入口与页头统一为「拆合与散件盒」，页面拆为两大分组——「整件拆合（不依赖散件盒）」收录「整件拆成多小箱（`POST /api/inventory/containers/:id/split-cases`，大箱 I → 多小箱 I）」与新增的「多箱合并整件（`POST /api/inventory/containers/merge-cases`，`merge-cases.tsx`，多箱 I → 1 整件 I，自动继承首箱库位、清空原箱并生成待手动打印的新整件条码）」；「散件盒作业（B 码复用盒）」收录「整件放入盒」「盒还原整件」「整件拆出散件盒」，全部 5 张卡片重构为带图标徽章、条码流向胶囊与通俗中文说明的统一样式。
 - **全站手动点击打印、拆合新条码扫码确认闭环与旧条码即时无识别**：
   - **手动打印（`STATUS.AWAITING_PRINT = 4`）**：全部原自动触发的标签/面单打印改为以 `manualHold: true` 生成「待手动打印」任务，须在 PDA 点击 `PdaManualPrintButton` 调用 `POST /api/print-jobs/release` 才真正进入打印队列；漏点打印时可在 ERP「补打中心」筛选「待手动打印」一键补打（迁移 `325_print_jobs_awaiting_print.sql`）。
@@ -351,8 +402,8 @@ Web 部署支持上一代摘要资源，供旧浏览器标签继续懒加载。�
 - **PDA 扫码条统一交互**：拣货、收货上架、分拣、拣货退回、改单确认、盘点、库存查询及其它允许手输的 `PdaScanner` 页面统一使用底部扫码条。默认不渲染或聚焦条码输入框，直接按硬件扫码键；只有点扫码条内的「手动输入」按钮才打开并聚焦手输框，点扫码提示文字不弹键盘。手输条码与硬件扫码走相同的业务处理与服务端校验；盘点数量、收货批次等业务字段仍按原流程手填。原本强制扫码的页面仍不提供手输入口。拣货页输入区上方重复的箭头提示卡已移除。
 - **PDA 页面高度**：`PdaLayout` 外层已有 `100dvh` 最小高度及上下安全边距；内层页面的 `min-h-screen` 在 PDA 范围内扣除这两处边距，避免内容未满屏时仍能向下滑动一小段。内容超过一屏时继续正常滚动，不能靠隐藏溢出裁掉操作区。
 - **PDA 实体返回键与息屏**：Android `MainActivity` 不拦截返回键、不强制屏幕常亮；独立 PDA 路由的 `PdaHardwareBack` 接收 Capacitor 返回事件，作业页返回上一页（没有历史时回工作台），工作台和登录页退到后台。原先为浏览器共用路由插入的历史占位仅用于非原生环境，不能在 Android 上吞掉实体返回。屏幕超时遵从设备系统设置，不由应用无限延长。
-- **PDA 操作反馈只显示一条**：扫码与作业结果由页面的 `PdaFlash` 显示，已由页面接管的 API 请求设置 `skipGlobalError`，避免同一错误再从右侧全局 toast 弹出；条码刚被读取时不提前显示绿色成功，等业务校验完成后再反馈。上架页的流程反馈与回执确认反馈共用一处 `PdaFlash`；其它未由页面接管的 PDA 全局提示居中悬浮且最多显示一条。保留声音与震动，但必须有可见的结果提示。扫码回归保留真实键盘监听和流程引擎，见 `frontend/src/pages/pda/putaway.test.tsx` 与 `docs/pda-putaway-scan-investigation-2026-09-22.md`。
-- **可选扫码日志失败不占用作业状态**：`useOfflineScan` 的错误/撤销日志请求可由页面的onLogFailure接管；拣货页用原PdaFlash显示API中文错误并关闭全局重复提示，无页面接管时沿用全局提示，随后处理拒绝，不等待日志、不写业务待确认状态、不阻止下一次扫码。拣货页原 `finally` 释放scanning与一秒同码防抖保持。日志写失败不能冒充拣货失败或成功；撤销日志不是业务撤销动作。`auditLogRecovery.test.tsx` 用真实拣货页/扫码监听/hook/Axios错误处理/PdaFlash与PDA AppToast，覆盖400/500后下一次键盘扫码及日志未返回时作业按钮不忙；撤销日志当前没有拣货页控件，以测试控件调用页面实际hook的logUndo，不冒充真实撤销GUI。关键业务动作hook仍受控，证明页面scanning及可选日志不阻塞，不代替关键业务待确认状态机验收。
+- **PDA 操作反馈只显示一条（统一收拢为 `PdaFlash`）**：PDA 布局（`PdaLayout.tsx`）不再挂载桌面 `AppToast`，改由 `PdaGlobalFlash`（复用 `PdaFlash`）统一承接 `toast.*` 全局提示；页面扫码与作业结果由 `PdaFlash` 显示，已由页面接管的 API 请求设置 `skipGlobalError`，且页面级 `usePdaFeedback()` 触发时会立即清除活跃的 `PdaGlobalFlash`，彻底消除同屏双横幅；条码刚被读取时不提前显示绿色成功，等业务校验完成后再反馈。上架页的流程反馈与回执确认反馈共用一处 `PdaFlash`；未由页面接管的 PDA 全局提示经 `PdaGlobalFlash` 居中显示且最多 1 条。保留声音与震动，但必须有可见的结果提示。扫码回归保留真实键盘监听和流程引擎，见 `frontend/src/pages/pda/putaway.test.tsx`、`frontend/src/components/pda/PdaGlobalFlash.test.tsx` 与 `docs/pda-putaway-scan-investigation-2026-09-22.md`。
+- **可选扫码日志失败不占用作业状态**：`useOfflineScan` 的错误/撤销日志请求可由页面的onLogFailure接管；拣货页用原PdaFlash显示API中文错误并关闭全局重复提示，无页面接管时沿用 `PdaGlobalFlash` 全局提示，随后处理拒绝，不等待日志、不写业务待确认状态、不阻止下一次扫码。拣货页原 `finally` 释放scanning与一秒同码防抖保持。日志写失败不能冒充拣货失败或成功；撤销日志不是业务撤销动作。`auditLogRecovery.test.tsx` 用真实拣货页/扫码监听/hook/Axios错误处理/PdaFlash与 `PdaGlobalFlash`，覆盖400/500后下一次键盘扫码及日志未返回时作业按钮不忙；撤销日志当前没有拣货页控件，以测试控件调用页面实际hook的logUndo，不冒充真实撤销GUI。关键业务动作hook仍受控，证明页面scanning及可选日志不阻塞，不代替关键业务待确认状态机验收。
 - 错误提示保真：AppError 未显式带 code 时后端不再兜底 CONFLICT/BAD_REQUEST 通用码；前端 resolveApiErrorMessage() 对通用码一律以后端原文优先；新增 4xx 必须带 code 或给中文原因。见 docs/acceptance-issues-fix-2026-09-17.md。
 - **PDA 打包页必须显示箱贴打印状态**：`GET /api/packages?taskId=` 返回每箱 `printStatus`，打包页显示「箱贴：待派发/已打印/打印失败」并在完成打包按钮上方常驻告警（列出待处理箱与出路：重新入队打印、ERP「条码打印查询 → 出库条码」重打、启动绑定打印机的桌面端）。「箱贴未打印成功不得进入待出库」是**服务端强制规则，不放开**；放开的是「看不见原因」。调拨调出页同理显示「剩余可调量」，因为整容器调拨要求容器数量不超过剩余计划量。
 - **ERP/PDA 文本显示**：ERP 业务字段、备注、异常原因、分类路径和选择结果允许换行，禁止省略号和行数截断；PDA 区分总览与详情，规则见下一条。公共表格按内容增高，选择框按内容增高，工作区标签展示完整名称并横向滚动。图表采用多行坐标标签，增加图高并允许滚动。`frontend/src/lib/textWrapping.test.ts` 以语法树检查样式，仅精确允许 `PdaOverviewText` 的总览辅助文字截断，并包含反向验证。
@@ -369,7 +420,7 @@ Web 部署支持上一代摘要资源，供旧浏览器标签继续懒加载。�
 
 ### PDA 作业交互复核（2026-09-23，本地待发版）
 
-- PDA 工作台入口的权限集合必须与目标路由 `required` 一致；上架需要收货查看和上架执行，拣货、复核、打包均需要任务查看和对应执行权限。岗位徽标优先显示用户实际角色名称，不把未知角色 ID 猜成拣货员；开发账号身份沿用 `visibleAccountIdentity` 隐藏。
+- PDA 工作台入口的权限集合必须与目标路由 `required` 一致；拣货、复核、打包按任务查看权限显示进度，实际操作还需要对应岗位与执行权限。岗位徽标优先显示用户实际角色名称，不把未知角色 ID 猜成拣货员；开发账号身份沿用 `visibleAccountIdentity` 隐藏。
 - 任务列表请求失败要显示「加载失败」及当前页重试，不能用空数组显示「暂无任务」。收货、调拨、销售退货、盘点、拣货商品视图、复核、打包、改单和拣货退回均按此处理；上架、改单及拣货退回详情读取失败也提供重试。
 - PDA 登录密码可见性按钮须有动态可读名称并可用键盘聚焦；页面允许用户缩放。网络待确认黄条用深色文字。返回、刷新、扫码手输/确认/取消、盘点移除和工作台检查更新等小按钮保持至少 44px 高的触控区域。
 - 上架偏离推荐库位的第二次同码实扫，只有在等待该确认时才允许同源扫码在 300ms 后再次提交；双通道回放和更短的硬件抖动继续拦截。手动输入仍只由显式按钮触发。
@@ -1669,3 +1720,22 @@ Android 在打开安装界面前核对下载包哈希（清单提供时）、包
 - **散件盒低水位与空盒补盒清单（#5）**：`/pda/plastic-box` 与 ERP `/plastic-boxes` 接入 `GET /api/plastic-boxes/replenish-alerts`（默认低水位阈值 `<= 5`，空盒优先），展示同仓有可用整件但散件盒已空或余量偏低的商品清单，PDA 端可一键进入「整件放入盒」或「整件拆出散件盒」补货，ERP 端提供「待补盒提醒」弹窗与可调阈值。
 - **按库位盘点与抓串位货（#6）**：ERP 新建盘点单新增「按库位抽盘（`scopeType='location'`）」多选仓库库位；PDA `/pda/stockcheck/:id` 支持「按商品 / 按库位」双模式（按库位抽盘默认进入按库位模式），扫描库位条码后逐个扫描在架条码并提交至 `POST /api/stockcheck/:id/locations/:locationId/scan`，扫入系统登记在其他库位的实物立即标黄「串位」提示并落库，ERP `CheckDetailDialog` 集中展示「串位货异常清单」；散件盒在两种模式下均保持「不预填账面数 + 强制清点手填实盘」闭环。
 - **出库前强制拍照上传留证（#9）**：新增 `PdaShipPhotoCapture`（支持「现场拍照」`capture="environment"` 与「相册选图」，客户端 `compressPhotoFile` 压缩至长边 1600px JPEG 后上传，鉴权 Blob 缩略图与大图预览，单单 1–6 张），嵌入 `/pda/ship` 的普通销售出库与退货出库确认弹窗，未上传至少 1 张照片前禁用确认出库按钮；ERP 销售单装箱/发货详情嵌入 `ShipPhotosGallery` 供查看与下载出库留证原图。真机相机拉起与出纸体验仍待 Android PDA 现场验收。
+
+### 2026-12-09 PDA 全页面审查与复验修复
+
+- **分页列表、续页/刷新容错与全仓扫码确认**：`/pda/inbound`（携带 `submittedOnly=1`）、`/pda/picking` 订单列表、`/pda/plastic-box` 待确认新条码均改为 `useInfiniteQuery` + `listMode: 'paged'`（单页 `100`，满足轮询契约）；`tests/pda-list-refresh-contract.test.js` 同步覆盖 `useInfiniteQuery`。仅首页空数据失败时展示整页 `PdaQueryError`；已有数据时明确拆分「续页失败（底部『重试下一页』→ `fetchNextPage`）」与「刷新失败（顶部『重新刷新』→ `refetch`）」。`useNewBarcodeConfirm` 在单笔回执模式遇到丢包重扫返回 `alreadyConfirmed: true` 时仍将本批新码计入 `confirmedSet`（防卡在 `2/3`）而不增加本次新增数；全仓待确认入口启用 `restrictToLoadedItems: false`，分页补位刷新不清空 `本次 +N` 计数与绿色提示（仅重进页面时复位），对跨会话重复码提示「此前已确认，本次未新增」，存在未加载页时打印按钮明确标出「打印已加载的未打新条码」及全仓待打总数。
+- **出库深链隔离与退货出库双入口一致门禁**：`/pda/ship/:id` 读取失败保留目标任务 ID 与重试/返回出口，不再串台展示退货队列；指定退货任务与确认弹窗共用资格判断（`status === SHIPPING`、未取消退回、兼容真实后端 `adjustmentPending` 与 `adjustmentRequestedAt`）及 `lockedBarcodes` 实物核对，非待出库状态只显示实际状态，出库成功后自动重读当前单据。后端实库回归 `npm run smoke:pda-audit-20261209` 已接入 `.github/workflows/test.yml`。
+- **计量单位、等量分箱整数校验与独立错误态**：新增 `frontend/src/lib/unitSummary.ts` 与 `frontend/src/lib/batchSplitInput.ts`，打包/出库/退货出库/散件盒放货统一沿用商品真实单位（多单位分组汇总，不硬拼“件”）；收货与退货质检等量批量禁止 `Math.floor` 静默截断小数箱数。改单列表拆分审批与实物归还两路独立错误态，单路失败保留可用列表并提示来源；ERP 与 PDA 补盒提醒均区分加载中/失败重试/真为空三态。状态比较改用 `frontend/src/constants/pdaDocumentStatus.ts`，`pdaRuntime.ts` 补齐 `5174` 开发端口识别。
+
+### 2026-12-09 库存作业边界前端/PDA 收口与复验修复
+
+- **ERP 侧收口为申请/审批与只读追溯**：ERP 库存页移除直接移库/拆箱/手工出库写入口，改为「新建其他出库申请单」（携带稳定 `X-Request-Key` 防重）；报废详情移除 ERP 执行报废按钮、引导至 PDA 扫码执行；盘点详情移除手填实盘与直接提交，仅保留差异确认（`approve-diff` / `reject-diff`）；收货撤回改为发起待撤回申请；调拨在途异常改走差异审批面板。
+- **PDA 期初核实页（`/pda/stock-init`）**：支持修改每只已扫现有箱码的实盘数量（校验最多两位小数）、显式勾选「确认零实盘」（未扫码/未建标且未勾选时禁用保存）、保留已打印新建标（`keepScanIds` + 稳定 `X-Request-Key`）并在刷新后持续展示持久化 `printJobId` 的手动打印按钮。
+- **PDA 盘点无码盘盈建标（`/pda/stockcheck/:id`）**：按商品与按库位两种视图均提供「登记盘盈建标」入口（替换旧版“若盘盈请联系 ERP 调整”死路文案），建标后立即展示手动打印按钮，并由底部扫码框直接承接新条码复扫确认；存在未复扫盘盈新条码时禁用「提交 ERP 确认」。
+- **PDA 其他/报废出库分页与容错（`/pda/misc-outbound`）**：两个待办页签均接入 `useInfiniteQuery`（单页 `100`，满足轮询分页契约，支持「加载更多」与首页/刷新/续页独立错误重试）。
+
+### 2026-12-10 同仓只读可见、换班接续刷新与多箱云端暂存
+
+- **同仓只读查看与执行权限解耦**：`frontend/src/router/pdaRoutes.tsx` 与 `frontend/src/pages/pda/index.tsx` 允许具备 `pda.warehouse.execute` 且持有对应 `*.view` 权限的同仓仓员只读打开本仓所有任务列表与详情页（后端对应读接口 `my-sku/:productId`、`pick-suggestions`、`pick-route`、`return-out-pending`、`sorting-bin-pending`、`putaway-suggestion` 放行 `*.view`）；写操作区域由 `frontend/src/hooks/usePdaWriteAccess.ts` 按具体执行权限门控（系统管理员 `roleId=1` 拥有最大权限，其他岗位严格校验 `pda.warehouse.execute` + 写权限）。特别守卫 `/pda/pack/:id` 的自动建箱 `useEffect`：无 `warehouse.task.pack` 时严禁自动 `POST /api/packages`。
+- **换班接续刷新新鲜度与待补分拣格可见**：全部 PDA 详情页查询统一声明 `refetchOnMount: 'always'`、`refetchOnWindowFocus: true`、`refetchOnReconnect: true`（关键作业页配合 10–15s 在线轮询，满足 `test:frontend-polling-contract`）；`/pda/sort` 新增「待主管补分配分拣格」只读提示卡，消除 `status=3` 无格任务的 PDA 盲区；`/pda/stock-init` 展示待 ERP 审批（`status=5`）只读状态与漂移提示。
+- **多 PDA 同仓接续**。盘点、期初、其他出库、拣货与分拣依靠正式表与轮询接续。盘点与期初保存绑定打开明细时的版本，后台刷新不得把新版本套到旧输入。盘点跨库位扫码保留打开时的逐箱版本和零盘状态。期初出现冲突时保留本机输入，手动加载最新记录后重新核实。只有复扫前后版本都匹配才沿用编辑内容。若有新上架箱，不自动套用上一轮整品零实盘确认。

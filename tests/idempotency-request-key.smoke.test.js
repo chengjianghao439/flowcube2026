@@ -101,40 +101,62 @@ async function readPaid(pool, orderId) {
 
 // ══════════════════════════════════════════════════════════════════════════
 async function scenarioOutboundIdempotent(ctx, log, token, cleanup) {
-  const { pool, http, warehouse, location } = ctx
+  const { pool, http, warehouse, location, pdaHeaders } = ctx
   const productId = await seedProduct(pool)
   // 一创建就登记：此后任何一步抛错，finally 都能按 productId 精确清掉它的容器/流水/缓存
-  cleanup.outbound = { productId, keys: [] }
+  cleanup.outbound = { productId, orderIds: [], keys: [] }
   const containerId = await seedContainer(pool, {
     productId, warehouseId: Number(warehouse.id), locationId: Number(location.id), qty: 10,
   })
   cleanup.outbound.containerId = containerId
   await syncCache(pool, productId, Number(warehouse.id))
 
-  const key = randomRef('K-OUT')
-  cleanup.outbound.keys.push(key)
-  const body = { productId, warehouseId: Number(warehouse.id), quantity: 4 }
+  const createKey = randomRef('K-OUT-CREATE')
+  cleanup.outbound.keys.push(createKey)
+  const createBody = {
+    warehouseId: Number(warehouse.id),
+    reasonType: 'other',
+    remark: '幂等回归',
+    submit: true,
+    items: [{ productId, quantity: 4 }],
+  }
 
-  log.section('§A 手动出库：创建类幂等（载荷指纹，action=inventory.manual-out.v2.<hash>）')
-  const first = await http.post('/api/inventory/outbound', {
-    token, json: body, headers: { 'X-Request-Key': key },
+  log.section('§A 其他出库申请 + PDA 扫码执行：创建类幂等 + 资源级幂等')
+  const firstCreate = await http.post('/api/stock-outbound-orders', {
+    token, json: createBody, headers: { 'X-Request-Key': createKey },
   })
-  log.assert('★ 首次出库成功（200）', first.status === 200, `HTTP ${first.status} ${JSON.stringify(first.data)}`)
-  log.assert('★ 首次扣减 10→6',
-    Number(first.data?.data?.beforeQty) === 10 && Number(first.data?.data?.afterQty) === 6,
-    JSON.stringify(first.data?.data))
+  log.assert('★ 首次创建其他出库单成功（201）', firstCreate.status === 201, `HTTP ${firstCreate.status} ${JSON.stringify(firstCreate.data)}`)
+  const orderId1 = Number(firstCreate.data?.data?.id)
+  const itemId1 = Number(firstCreate.data?.data?.items?.[0]?.id)
+  if (Number.isInteger(orderId1) && orderId1 > 0) cleanup.outbound.orderIds.push(orderId1)
+
+  const replayCreate = await http.post('/api/stock-outbound-orders', {
+    token, json: createBody, headers: { 'X-Request-Key': createKey },
+  })
+  log.assert('★ 同键重放创建返回原申请单（不产生重复单据）',
+    (replayCreate.status === 200 || replayCreate.status === 201) && Number(replayCreate.data?.data?.id) === orderId1,
+    `HTTP ${replayCreate.status} ${JSON.stringify(replayCreate.data)}`)
+
+  const execKey = randomRef('K-OUT-EXEC')
+  cleanup.outbound.keys.push(execKey)
+  const execBody = { scans: [{ itemId: itemId1, containerId, qty: 4 }] }
+
+  const first = await http.post(`/api/stock-outbound-orders/${orderId1}/execute`, {
+    token, json: execBody, headers: { ...pdaHeaders(), 'X-Request-Key': execKey },
+  })
+  log.assert('★ 首次 PDA 扫码出库成功（200）', first.status === 200, `HTTP ${first.status} ${JSON.stringify(first.data)}`)
 
   const [cRow] = await dbQuery(pool, 'SELECT remaining_qty FROM inventory_containers WHERE id=?', [containerId])
   log.assert('★ 容器 remaining_qty 落到 6', money(cRow?.remaining_qty) === 6, `qty=${cRow?.remaining_qty}`)
 
   // ── 重放：同一个键 + 同一载荷（模拟断网重试 / 连点） ──
-  const replay = await http.post('/api/inventory/outbound', {
-    token, json: body, headers: { 'X-Request-Key': key },
+  const replay = await http.post(`/api/stock-outbound-orders/${orderId1}/execute`, {
+    token, json: execBody, headers: { ...pdaHeaders(), 'X-Request-Key': execKey },
   })
   log.assert('★ 重放同键返回 200（幂等回放，不是 409/400）', replay.status === 200,
     `HTTP ${replay.status} ${JSON.stringify(replay.data)}`)
-  log.assert('★ 重放返回的是原回执（before=10 after=6）',
-    Number(replay.data?.data?.beforeQty) === 10 && Number(replay.data?.data?.afterQty) === 6,
+  log.assert('★ 重放返回的是原回执（orderId/status=3 一致）',
+    Number(replay.data?.data?.id) === orderId1 && Number(replay.data?.data?.status) === 3,
     JSON.stringify(replay.data?.data))
 
   const [cAfter] = await dbQuery(pool, 'SELECT remaining_qty FROM inventory_containers WHERE id=?', [containerId])
@@ -142,15 +164,25 @@ async function scenarioOutboundIdempotent(ctx, log, token, cleanup) {
   const logs = await dbQuery(pool, 'SELECT id FROM inventory_logs WHERE product_id=? AND warehouse_id=?', [productId, Number(warehouse.id)])
   log.assert('★ 重放没有写第二条库存流水', logs.length === 1, `该商品流水条数=${logs.length}`)
 
-  // ── 换新键：必须真实再扣一次（证明幂等没有把功能锁死） ──
-  const freshKey = randomRef('K-OUT2')
-  cleanup.outbound.keys.push(freshKey)
-  const fresh = await http.post('/api/inventory/outbound', {
-    token, json: body, headers: { 'X-Request-Key': freshKey },
+  // ── 换新单 + 新键：必须真实再扣一次（证明幂等没有把功能锁死） ──
+  const freshCreateKey = randomRef('K-OUT-CREATE2')
+  const freshExecKey = randomRef('K-OUT-EXEC2')
+  cleanup.outbound.keys.push(freshCreateKey, freshExecKey)
+  const freshCreate = await http.post('/api/stock-outbound-orders', {
+    token, json: createBody, headers: { 'X-Request-Key': freshCreateKey },
   })
-  log.assert('★ 换新键照常出库（200，6→2）',
-    fresh.status === 200 && Number(fresh.data?.data?.beforeQty) === 6 && Number(fresh.data?.data?.afterQty) === 2,
-    `HTTP ${fresh.status} ${JSON.stringify(fresh.data?.data)}`)
+  const orderId2 = Number(freshCreate.data?.data?.id)
+  const itemId2 = Number(freshCreate.data?.data?.items?.[0]?.id)
+  if (Number.isInteger(orderId2) && orderId2 > 0) cleanup.outbound.orderIds.push(orderId2)
+  const fresh = await http.post(`/api/stock-outbound-orders/${orderId2}/execute`, {
+    token,
+    json: { scans: [{ itemId: itemId2, containerId, qty: 4 }] },
+    headers: { ...pdaHeaders(), 'X-Request-Key': freshExecKey },
+  })
+  const [cFinal] = await dbQuery(pool, 'SELECT remaining_qty FROM inventory_containers WHERE id=?', [containerId])
+  log.assert('★ 换新单与新键照常出库（200，6→2）',
+    fresh.status === 200 && money(cFinal?.remaining_qty) === 2,
+    `HTTP ${fresh.status} qty=${cFinal?.remaining_qty} ${JSON.stringify(fresh.data)}`)
 }
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -231,7 +263,13 @@ async function main() {
     }
     // §A：按专属商品精确清理（先子后父）
     if (cleanup.outbound) {
-      const { productId } = cleanup.outbound
+      const { productId, orderIds = [] } = cleanup.outbound
+      if (orderIds.length) {
+        await safe('stock_outbound_order_scans', 'DELETE FROM stock_outbound_order_scans WHERE order_id IN (?)', [orderIds])
+        await safe('stock_outbound_order_items', 'DELETE FROM stock_outbound_order_items WHERE order_id IN (?)', [orderIds])
+        await safe('stock_outbound_orders', 'DELETE FROM stock_outbound_orders WHERE id IN (?)', [orderIds])
+      }
+      await safe('print_jobs', "DELETE FROM print_jobs WHERE ref_type='inventory_container' AND ref_id IN (SELECT id FROM inventory_containers WHERE product_id=?)", [productId])
       await safe('inventory_logs', 'DELETE FROM inventory_logs WHERE product_id=?', [productId])
       await safe('inventory_containers', 'DELETE FROM inventory_containers WHERE product_id=?', [productId])
       await safe('inventory_stock', 'DELETE FROM inventory_stock WHERE product_id=?', [productId])

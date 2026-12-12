@@ -7,6 +7,7 @@ import { beforeEach, expect, test, vi } from 'vitest'
 import PdaCancelReturnPage from './cancel-return'
 import type { CancelReturnDetail } from '@/api/warehouse-tasks'
 import { useAuthStore } from '@/store/authStore'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import { setApiClientBaseURL } from '@/api/client'
 import { usePdaCancelReturnDetail } from '@/hooks/usePdaCancelReturn'
 import { captureKitReadOwner } from '@/hooks/useKits'
@@ -45,6 +46,8 @@ const detail: CancelReturnDetail = {
       productId: 1,
       barcode: 'I30',
       productName: '铰链',
+      productCode: 'QA-HINGE',
+      unit: '件',
       qty: 10,
       taskReturnQty: 1,
       remainingQty: 10,
@@ -82,7 +85,7 @@ beforeEach(() => {
   mocks.detailGet.mockResolvedValue(detail)
   useAuthStore
     .getState()
-    .login('fixture', null, { id: 5, roleId: 1, permissions: ['*'] } as never)
+    .login('fixture', null, { id: 5, roleId: 1, permissions: Object.values(PERMISSIONS) } as never)
 })
 test('拣货退回确认页聚焦待归还条码清单与双码步骤条，不额外渲染冗余交接卡', async () => {
   mocks.detailGet.mockResolvedValue({ ...detail, handoff:{reason:'合成退回原因',requestedBy:{id:5,name:'合成申请人'},requestedAt:'2026-10-10 10:00:00',phase:'pending',completedAt:null},
@@ -91,10 +94,23 @@ test('拣货退回确认页聚焦待归还条码清单与双码步骤条，不�
     expect(host.textContent).toContain('扫描库存条码')
     expect(host.textContent).toContain('扫描库位条码')
     expect(host.textContent).toContain('I30')
+    expect(host.textContent).toContain('QA-HINGE')
+    expect(host.textContent).toContain('本任务应归还 1 件')
+    expect(host.textContent).toContain('条码账面 10 件')
     expect(host.querySelector('[data-handoff-confirmations]')).toBeNull()
     expect(mocks.scan).not.toHaveBeenCalled(); expect(mocks.box).not.toHaveBeenCalled()
   })
 })
+test('旧归还数据没有编码或单位时保留商品名并提示核对单位', async () => {
+  const container = { ...detail.containers[0], productCode: null, unit: null }
+  mocks.detailGet.mockResolvedValue({ ...detail, containers: [container] })
+  await mount(async host => {
+    expect(host.textContent).toContain(container.productName)
+    expect(host.textContent).toContain('单位待核对')
+    expect(host.textContent).not.toContain('QA-HINGE')
+  })
+})
+
 async function mount(run: (host: HTMLElement) => Promise<void>) {
   const host = document.createElement('div'),
     root = createRoot(host),

@@ -6,11 +6,12 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import PdaWorkbench from './index'
 
 const state = vi.hoisted(() => ({
-  user: { id: 9, username: 'worker', realName: '小李', roleId: 37, roleName: '仓库作业员', permissions: ['warehouse.task.pick'] },
+  user: { id: 9, username: 'worker', realName: '小李', roleId: 37, roleName: '仓库作业员', permissions: ['pda.warehouse.execute', 'warehouse.task.pick'] },
+  todoCounts: {} as Record<string, number>,
 }))
 
 vi.mock('@/store/authStore', () => ({ useAuthStore: (select: (value: { user: typeof state.user }) => unknown) => select(state) }))
-vi.mock('@/hooks/usePdaTodoCounts', () => ({ usePdaTodoCounts: () => ({ data: {} }) }))
+vi.mock('@/hooks/usePdaTodoCounts', () => ({ usePdaTodoCounts: () => ({ data: state.todoCounts }) }))
 vi.mock('@/hooks/usePdaSplitRecovery', () => ({ usePdaSplitRecovery: () => ({ records: [] }) }))
 vi.mock('@/lib/pdaSplitRecovery', () => ({ splitEndpoint: () => '/api' }))
 vi.mock('@/lib/pdaDeviceBinding', () => ({
@@ -25,6 +26,8 @@ let host: HTMLDivElement
 let root: ReturnType<typeof createRoot>
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  window.localStorage.clear()
+  state.todoCounts = {}
   host = document.createElement('div')
   document.body.append(host)
   root = createRoot(host)
@@ -36,12 +39,34 @@ afterEach(async () => {
 
 test('工作台只显示路由真正允许进入的作业，并展示当前岗位名称', async () => {
   await act(async () => root.render(<MemoryRouter><PdaWorkbench /></MemoryRouter>))
-  expect(host.textContent).not.toContain('拣货任务')
+  expect(host.textContent).not.toContain('扫码拣货')
   expect(host.textContent).toContain('仓库作业员')
   expect(host.textContent).not.toContain('拣货员')
 })
 
-test('系统设置收纳在更多功能中，工作台外部不再重复展示明暗切换、检查更新、换班退出与已绑定设备条', async () => {
+test.each([
+  ['preset_warehouse_operator', '扫码拣货', '分拣入格', '装箱进度', '打包装箱'],
+  ['preset_warehouse_reviewer', '拣货进度', '复核确认', '打包装箱', '扫码拣货'],
+])('工作台根据 %s 实际岗位区分作业与只读进度', async (roleCode, picking, sorting, packing, forbidden) => {
+  const prev = state.user
+  const user = {
+    ...prev, roleCode,
+    permissions: ['pda.warehouse.execute', 'warehouse.task.view', 'sorting.bin.view', 'warehouse.task.pick',
+      'warehouse.task.check', 'warehouse.task.pack', ...(roleCode === 'preset_warehouse_operator' ? ['warehouse.task.sort'] : [])],
+  }
+  state.user = user
+  try {
+    await act(async () => root.render(<MemoryRouter><PdaWorkbench /></MemoryRouter>))
+    const outbound = Array.from(host.querySelectorAll('button')).find(b => b.textContent?.includes('出库作业'))
+    await act(async () => outbound!.click())
+    for (const label of [picking, sorting, packing]) expect(host.textContent).toContain(label)
+    expect(host.textContent).not.toContain(forbidden)
+  } finally {
+    state.user = prev
+  }
+})
+
+test('系统设置收纳在「特殊与系统」分类中，工作台外部不再重复展示明暗切换、检查更新、换班退出与已绑定设备条', async () => {
   await act(async () => root.render(<MemoryRouter><PdaWorkbench /></MemoryRouter>))
   const headerBar = host.querySelector('.border-b.border-border.bg-card')
   expect(headerBar?.textContent).not.toContain('设置')
@@ -51,8 +76,98 @@ test('系统设置收纳在更多功能中，工作台外部不再重复展示�
   expect(headerBar?.textContent).toContain('预览主仓')
   expect(host.querySelector('button[aria-label*="深色模式"], button[aria-label*="浅色模式"]')).toBeNull()
 
-  const moreBtn = Array.from(host.querySelectorAll('button')).find(b => b.textContent?.includes('更多功能'))
-  expect(moreBtn).toBeTruthy()
-  await act(async () => { moreBtn?.click() })
+  const specialBtn = Array.from(host.querySelectorAll('button')).find(b => b.textContent?.includes('特殊与系统'))
+  expect(specialBtn).toBeTruthy()
+  await act(async () => { specialBtn?.click() })
   expect(host.textContent).toContain('系统设置')
+})
+
+test('系统管理员（roleId=1）在 PDA 拥有最大权限，默认展示常用作业与 4 大业务类；非库房岗位仍被拦截', async () => {
+  const prev = state.user
+  state.user = { id: 1, username: 'admin', realName: '系统管理员', roleId: 1, roleName: '系统管理员', permissions: [] }
+  state.todoCounts = { inbound: 2, putaway: 3, stockcheck: 4, pendingConfirm: 1 }
+  try {
+    await act(async () => root.render(<MemoryRouter><PdaWorkbench /></MemoryRouter>))
+    expect(host.textContent).not.toContain('当前账号未授予库房现场作业资格')
+    const pinnedSection = host.querySelector('section[aria-label="常用作业"]')!
+    // 已绑定且有待办时，常用作业显示角标，顶部不再重复提供作业入口。
+    expect(host.textContent).not.toContain('待办任务')
+    expect(host.textContent).toContain('查看待确认条码')
+    expect(host.textContent).not.toContain('立即打印')
+    const receiveButtons = Array.from(host.querySelectorAll('button:not([aria-expanded])'))
+      .filter(button => button.textContent?.includes('采购收货'))
+    expect(receiveButtons).toHaveLength(1)
+    expect(pinnedSection.contains(receiveButtons[0])).toBe(true)
+    expect(receiveButtons[0].textContent).toContain('2')
+    expect(pinnedSection.textContent).toContain('扫码拣货')
+    expect(pinnedSection.textContent).toContain('出库确认')
+    expect(pinnedSection.textContent).not.toContain('期初核实')
+
+    const groupSection = host.querySelector('section[aria-label="按业务分类"]')!
+    expect(groupSection.textContent).toContain('入库作业')
+    expect(groupSection.textContent).toContain('出库作业')
+    expect(groupSection.textContent).toContain('库内作业')
+    expect(groupSection.textContent).toContain('特殊与系统')
+    // 入库作业汇总待办角标 = 2 + 3 = 5
+    const inboundFolder = Array.from(groupSection.querySelectorAll('button')).find(b => b.textContent?.includes('入库作业'))!
+    expect(inboundFolder.textContent).toContain('5')
+  } finally {
+    state.user = prev
+  }
+
+  state.user = { id: 12, username: 'sales', realName: '销售员', roleId: 6, roleName: '销售员', permissions: ['sale.order.view'] }
+  try {
+    await act(async () => root.render(<MemoryRouter><PdaWorkbench /></MemoryRouter>))
+    expect(host.textContent).toContain('当前账号未授予库房现场作业资格')
+    expect(host.textContent).not.toContain('采购收货')
+    expect(host.textContent).not.toContain('扫码拣货')
+    expect(host.textContent).not.toContain('出库确认')
+  } finally {
+    state.user = prev
+  }
+})
+
+test('支持自定义移入/移出常用作业，按当前账号持久化并支持恢复默认', async () => {
+  const prev = state.user
+  state.user = { id: 1, username: 'admin', realName: '系统管理员', roleId: 1, roleName: '系统管理员', permissions: [] }
+  try {
+    await act(async () => root.render(<MemoryRouter><PdaWorkbench /></MemoryRouter>))
+    const pinnedSection = () => host.querySelector('section[aria-label="常用作业"]')!
+    expect(pinnedSection().textContent).not.toContain('库内移库')
+
+    // 进入编辑常用 → 自动展开 4 大类，移入「库内移库」、移出「采购收货」
+    const editBtn = Array.from(host.querySelectorAll('button')).find(b => b.textContent === '编辑常用')!
+    await act(async () => { editBtn.click() })
+    await act(async () => { host.querySelector<HTMLButtonElement>('button[aria-label="移入常用 库内移库"]')!.click() })
+    await act(async () => { pinnedSection().querySelector<HTMLButtonElement>('button[aria-label="从常用移出 采购收货"]')!.click() })
+    const doneBtn = Array.from(host.querySelectorAll('button')).find(b => b.textContent === '完成')!
+    await act(async () => { doneBtn.click() })
+
+    expect(pinnedSection().textContent).toContain('库内移库')
+    expect(pinnedSection().textContent).not.toContain('采购收货')
+
+    // 重载工作台仍保留该账号自定义常用
+    await act(async () => root.unmount())
+    root = createRoot(host)
+    await act(async () => root.render(<MemoryRouter><PdaWorkbench /></MemoryRouter>))
+    expect(pinnedSection().textContent).toContain('库内移库')
+    expect(pinnedSection().textContent).not.toContain('采购收货')
+
+    // 换另一账号登录互不干扰，仍看默认常用
+    state.user = { id: 2, username: 'admin2', realName: '晚班主管', roleId: 1, roleName: '系统管理员', permissions: [] }
+    await act(async () => root.render(<MemoryRouter><PdaWorkbench /></MemoryRouter>))
+    expect(pinnedSection().textContent).toContain('采购收货')
+    expect(pinnedSection().textContent).not.toContain('库内移库')
+
+    // 切回原账号点「恢复默认」→ 还原为默认 6 项
+    state.user = { id: 1, username: 'admin', realName: '系统管理员', roleId: 1, roleName: '系统管理员', permissions: [] }
+    await act(async () => root.render(<MemoryRouter><PdaWorkbench /></MemoryRouter>))
+    await act(async () => { Array.from(host.querySelectorAll('button')).find(b => b.textContent === '编辑常用')!.click() })
+    await act(async () => { Array.from(host.querySelectorAll('button')).find(b => b.textContent?.includes('恢复默认'))!.click() })
+    await act(async () => { Array.from(host.querySelectorAll('button')).find(b => b.textContent === '完成')!.click() })
+    expect(pinnedSection().textContent).toContain('采购收货')
+    expect(pinnedSection().textContent).not.toContain('库内移库')
+  } finally {
+    state.user = prev
+  }
 })

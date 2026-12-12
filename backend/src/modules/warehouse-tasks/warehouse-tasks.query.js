@@ -39,27 +39,40 @@ async function findAll({ page=1, pageSize=20, keyword='', status=null, warehouse
     const taskIds = rows.map(r => Number(r.id))
     const [aggRows] = await pool.query(
       `SELECT task_id,
+              COALESCE(NULLIF(TRIM(unit), ''), '') AS unit,
               COUNT(id) AS item_count,
               COALESCE(SUM(required_qty), 0) AS total_required,
               COALESCE(SUM(picked_qty), 0) AS total_picked,
               COALESCE(SUM(COALESCE(checked_qty, 0)), 0) AS total_checked
          FROM warehouse_task_items
         WHERE task_id IN (?)
-        GROUP BY task_id`,
+        GROUP BY task_id, COALESCE(NULLIF(TRIM(unit), ''), '')
+        ORDER BY task_id ASC, MIN(id) ASC`,
       [taskIds],
     )
     for (const a of aggRows) {
-      aggByTaskId.set(Number(a.task_id), {
-        itemCount: Number(a.item_count || 0),
-        totalRequired: Number(a.total_required || 0),
-        totalPicked: Number(a.total_picked || 0),
-        totalChecked: Number(a.total_checked || 0),
-      })
+      const tid = Number(a.task_id)
+      const prev = aggByTaskId.get(tid) || {
+        itemCount: 0,
+        totalRequired: 0,
+        totalPicked: 0,
+        totalChecked: 0,
+        unitTotals: [],
+      }
+      const reqQty = Number(a.total_required || 0)
+      prev.itemCount += Number(a.item_count || 0)
+      prev.totalRequired = Math.round((prev.totalRequired + reqQty) * 100) / 100
+      prev.totalPicked = Math.round((prev.totalPicked + Number(a.total_picked || 0)) * 100) / 100
+      prev.totalChecked = Math.round((prev.totalChecked + Number(a.total_checked || 0)) * 100) / 100
+      if (reqQty > 0) {
+        prev.unitTotals.push({ unit: String(a.unit || ''), qty: Math.round(reqQty * 100) / 100 })
+      }
+      aggByTaskId.set(tid, prev)
     }
   }
   return {
     list: rows.map(r => {
-      const agg = aggByTaskId.get(Number(r.id)) || { itemCount: 0, totalRequired: 0, totalPicked: 0, totalChecked: 0 }
+      const agg = aggByTaskId.get(Number(r.id)) || { itemCount: 0, totalRequired: 0, totalPicked: 0, totalChecked: 0, unitTotals: [] }
       return {
         ...fmt(r),
         remark: r.effective_remark || r.remark || null,
@@ -157,6 +170,8 @@ async function findById(id, scopeWarehouseIds = null) {
         wti.color,
         MAX(CASE WHEN COALESCE(sl.scan_purpose, 1) = 1 AND sl.source_container_id IS NOT NULL THEN 1 ELSE 0 END) AS is_pick_label,
         COALESCE(SUM(CASE WHEN COALESCE(sl.scan_purpose, 1) = 1 THEN sl.qty ELSE 0 END), 0) AS qty,
+        MAX(CASE WHEN COALESCE(sl.scan_purpose, 1) = 1 THEN sl.operator_name ELSE NULL END) AS picker_name,
+        MAX(CASE WHEN COALESCE(sl.scan_purpose, 1) = 1 THEN sl.scanned_at ELSE NULL END) AS picked_at,
         COALESCE(SUM(CASE WHEN sl.scan_purpose = 2 THEN sl.qty ELSE 0 END), 0) AS checked_qty,
         MAX(CASE WHEN sl.scan_purpose = 2 THEN sl.operator_name ELSE NULL END) AS checker_name,
         MAX(CASE WHEN sl.scan_purpose = 2 THEN sl.scanned_at ELSE NULL END) AS checked_at
@@ -201,6 +216,8 @@ async function findById(id, scopeWarehouseIds = null) {
       isPickLabel: Number(r.is_pick_label) === 1,
       qty,
       confirmed: qty > 0 && checkedQty + 1e-6 >= qty,
+      pickerName: r.picker_name || null,
+      pickedAt: r.picked_at || null,
       checkerName: r.checker_name || null,
       checkedAt: r.checked_at || null,
     }
@@ -223,14 +240,44 @@ async function findById(id, scopeWarehouseIds = null) {
   task.directWaybillSummary = await queryTaskDirectWaybillSummary(pool, id)
   const { listShipPhotosByTask } = require('./warehouse-tasks.ship-photos')
   task.shipPhotos = await listShipPhotosByTask(pool, id)
+  const [lockedRows] = await pool.query(
+    `SELECT barcode
+       FROM inventory_containers
+      WHERE locked_by_task_id = ? AND deleted_at IS NULL
+      ORDER BY id ASC`,
+    [id],
+  )
+  task.lockedBarcodes = lockedRows.map(r => String(r.barcode)).filter(Boolean)
+  const [verifiedRows] = await pool.query(
+    `SELECT barcode
+       FROM warehouse_task_return_verifications
+      WHERE task_id = ?
+      ORDER BY id ASC`,
+    [id],
+  )
+  task.verifiedBarcodes = verifiedRows.map(r => String(r.barcode)).filter(Boolean)
+  if (task.taskType === 'purchase_return' && task.returnId) {
+    const [[prRow]] = await pool.query(
+      'SELECT return_no, supplier_name FROM purchase_returns WHERE id = ? AND deleted_at IS NULL LIMIT 1',
+      [task.returnId],
+    )
+    if (prRow) {
+      task.returnOrderNo = prRow.return_no || null
+      task.supplierName = prRow.supplier_name || null
+      if (!task.customerName && prRow.supplier_name) task.customerName = prRow.supplier_name
+    }
+  }
   return task
 }
 
+const MY_TASKS_PAGE_SIZE = 100
+const MY_TASKS_PAGE_SIZE_MAX = 200
+
 /**
  * PDA 任务池 — 返回所有待分配/备货中的任务（供 PDA 主页显示）
- * 使用 JOIN + GROUP BY 替代 N+1 子查询
+ * 使用 JOIN + GROUP BY 替代 N+1 子查询；传入分页选项时返回 { list, total, page, pageSize }。
  */
-async function findMyTasks(scopeWarehouseIds = null) {
+async function findMyTasks(scopeWarehouseIds = null, options = null) {
   // 仓库范围（2026-09-18 审计 P1）：2026-08-21 的「warehouse-tasks 唯一不过 scope」修复
   // 只覆盖了 list/detail/cancel/ship，任务池与会话统计这三个读接口漏了——限仓账号能看到
   // 别仓的待拣任务与商品明细。这里与 findAll 同口径。
@@ -240,6 +287,13 @@ async function findMyTasks(scopeWarehouseIds = null) {
     if (scopeWarehouseIds.length) { scopeSql = ' AND wt.warehouse_id IN (?)'; params.push(scopeWarehouseIds) }
     else scopeSql = ' AND 1=0'
   }
+  const paged = Boolean(options && (options.page != null || options.pageSize != null))
+  const current = Math.max(Number(options?.page) || 1, 1)
+  const size = paged
+    ? Math.min(Math.max(Number(options?.pageSize) || MY_TASKS_PAGE_SIZE, 1), MY_TASKS_PAGE_SIZE_MAX)
+    : 50
+  const offset = paged ? (current - 1) * size : 0
+
   const [rows] = await pool.query(`
     SELECT wt.*,
       COALESCE(NULLIF(wt.remark, ''), so.remark) AS effective_remark,
@@ -252,16 +306,25 @@ async function findMyTasks(scopeWarehouseIds = null) {
     WHERE wt.status IN (${WT_STATUS_PICK_POOL.join(',')}) AND wt.deleted_at IS NULL
       AND wt.cancel_requested_at IS NULL AND wt.adjustment_requested_at IS NULL${scopeSql}
     GROUP BY wt.id
-    ORDER BY wt.priority ASC, wt.created_at DESC
-    LIMIT 50
-  `, params)
-  return rows.map(r => ({
+    ORDER BY wt.priority ASC, wt.created_at DESC, wt.id DESC
+    LIMIT ? OFFSET ?
+  `, [...params, size, offset])
+  const list = rows.map(r => ({
     ...fmt(r),
     remark: r.effective_remark || r.remark || null,
     itemCount:     Number(r.item_count),
     totalRequired: Number(r.total_required),
     totalPicked:   Number(r.total_picked),
   }))
+  if (!paged) return list
+
+  const [[{ total }]] = await pool.query(`
+    SELECT COUNT(*) AS total
+    FROM warehouse_tasks wt
+    WHERE wt.status IN (${WT_STATUS_PICK_POOL.join(',')}) AND wt.deleted_at IS NULL
+      AND wt.cancel_requested_at IS NULL AND wt.adjustment_requested_at IS NULL${scopeSql}
+  `, params)
+  return { list, total: Number(total || 0), page: current, pageSize: size }
 }
 
 /**
@@ -325,7 +388,10 @@ async function listReturnOutPending({ scopeWarehouseIds = null, warehouseId = nu
 
   const taskIds = rows.map(r => Number(r.id)).filter(n => Number.isSafeInteger(n) && n > 0)
   const lockedBarcodesByTask = new Map()
+  const verifiedBarcodesByTask = new Map()
   const shipPhotoCountByTask = new Map()
+  const unitTotalsByTask = new Map()
+  const prMetaByReturnId = new Map()
   if (taskIds.length) {
     const [lockedRows] = await pool.query(
       `SELECT locked_by_task_id, barcode
@@ -340,6 +406,29 @@ async function listReturnOutPending({ scopeWarehouseIds = null, warehouseId = nu
       if (r.barcode) listForTask.push(String(r.barcode))
       lockedBarcodesByTask.set(tid, listForTask)
     }
+    const [verifiedRows] = await pool.query(
+      `SELECT task_id, barcode
+         FROM warehouse_task_return_verifications
+        WHERE task_id IN (?)
+        ORDER BY id ASC`,
+      [taskIds],
+    )
+    for (const r of verifiedRows) {
+      const tid = Number(r.task_id)
+      const listForTask = verifiedBarcodesByTask.get(tid) || []
+      if (r.barcode) listForTask.push(String(r.barcode))
+      verifiedBarcodesByTask.set(tid, listForTask)
+    }
+    const prIds = [...new Set(rows.filter(r => r.task_type === 'purchase_return' && r.return_id).map(r => Number(r.return_id)))]
+    if (prIds.length) {
+      const [prRows] = await pool.query(
+        'SELECT id, return_no, supplier_name FROM purchase_returns WHERE id IN (?) AND deleted_at IS NULL',
+        [prIds],
+      )
+      for (const pr of prRows) {
+        prMetaByReturnId.set(Number(pr.id), { returnNo: pr.return_no || null, supplierName: pr.supplier_name || null })
+      }
+    }
     const [photoRows] = await pool.query(
       `SELECT task_id, COUNT(*) AS cnt
          FROM warehouse_task_ship_photos
@@ -350,6 +439,166 @@ async function listReturnOutPending({ scopeWarehouseIds = null, warehouseId = nu
     for (const r of photoRows) {
       shipPhotoCountByTask.set(Number(r.task_id), Number(r.cnt || 0))
     }
+    const [unitRows] = await pool.query(
+      `SELECT task_id,
+              COALESCE(NULLIF(TRIM(unit), ''), '') AS unit,
+              COALESCE(SUM(required_qty), 0) AS total_required
+         FROM warehouse_task_items
+        WHERE task_id IN (?)
+        GROUP BY task_id, COALESCE(NULLIF(TRIM(unit), ''), '')
+        ORDER BY task_id ASC, MIN(id) ASC`,
+      [taskIds],
+    )
+    for (const r of unitRows) {
+      const tid = Number(r.task_id)
+      const reqQty = Math.round(Number(r.total_required || 0) * 100) / 100
+      if (reqQty <= 0) continue
+      const listForTask = unitTotalsByTask.get(tid) || []
+      listForTask.push({ unit: String(r.unit || ''), qty: reqQty })
+      unitTotalsByTask.set(tid, listForTask)
+    }
+  }
+
+  const list = rows.map(r => {
+    const prMeta = r.task_type === 'purchase_return' && r.return_id ? prMetaByReturnId.get(Number(r.return_id)) : null
+    return {
+      id: Number(r.id),
+      taskNo: r.task_no,
+      taskType: r.task_type,
+      returnId: r.return_id != null ? Number(r.return_id) : null,
+      returnOrderNo: prMeta?.returnNo || null,
+      supplierName: prMeta?.supplierName || null,
+      // 返货任务落的是退货单上的客户名；采购退货优先展示供应商名称
+      partyName: prMeta?.supplierName || r.customer_name || null,
+      warehouseId: Number(r.warehouse_id),
+      warehouseName: r.warehouse_name || '',
+      priority: Number(r.priority),
+      itemCount: Number(r.item_count),
+      totalRequired: Number(r.total_required),
+      unitTotals: unitTotalsByTask.get(Number(r.id)) || [],
+      lockedBarcodes: lockedBarcodesByTask.get(Number(r.id)) || [],
+      verifiedBarcodes: verifiedBarcodesByTask.get(Number(r.id)) || [],
+      shipPhotoCount: shipPhotoCountByTask.get(Number(r.id)) || 0,
+      createdAt: r.created_at,
+    }
+  })
+  return { list, total: Number(total), page: current, pageSize: size }
+}
+
+/**
+ * PDA 独立「采购退货」任务队列（待拣 1/2 → 待交接 6 → 已出库 7），
+ * 支持按供应商、退货单号、仓库与任务号检索。
+ */
+async function listPurchaseReturnQueue({
+  scopeWarehouseIds = null,
+  warehouseId = null,
+  stage = 'active',
+  keyword = '',
+  page = 1,
+  pageSize = RETURN_OUT_PAGE_SIZE,
+} = {}) {
+  const params = []
+  let whereSql = " AND wt.task_type = 'purchase_return' AND wt.deleted_at IS NULL AND wt.cancel_requested_at IS NULL AND wt.adjustment_requested_at IS NULL"
+  if (stage === 'picking') {
+    whereSql += ` AND wt.status IN (${WT_STATUS_PICK_POOL.join(',')})`
+  } else if (stage === 'shipping') {
+    whereSql += ' AND wt.status = ?'
+    params.push(WT_STATUS.SHIPPING)
+  } else if (stage === 'shipped') {
+    whereSql += ' AND wt.status = ?'
+    params.push(WT_STATUS.SHIPPED)
+  } else {
+    whereSql += ` AND wt.status IN (${[...WT_STATUS_PICK_POOL, WT_STATUS.SHIPPING].join(',')})`
+  }
+  if (Array.isArray(scopeWarehouseIds)) {
+    if (scopeWarehouseIds.length) { whereSql += ' AND wt.warehouse_id IN (?)'; params.push(scopeWarehouseIds) }
+    else whereSql += ' AND 1=0'
+  }
+  const deviceWarehouseId = warehouseId ? Number(warehouseId) : null
+  if (deviceWarehouseId) { whereSql += ' AND wt.warehouse_id = ?'; params.push(deviceWarehouseId) }
+  const kw = String(keyword || '').trim()
+  if (kw) {
+    const like = `%${kw}%`
+    whereSql += ' AND (wt.task_no LIKE ? OR wt.warehouse_name LIKE ? OR pr.return_no LIKE ? OR pr.supplier_name LIKE ?)'
+    params.push(like, like, like, like)
+  }
+  const size = Math.min(Math.max(Number(pageSize) || RETURN_OUT_PAGE_SIZE, 1), RETURN_OUT_PAGE_SIZE_MAX)
+  const current = Math.max(Number(page) || 1, 1)
+
+  const orderSql = stage === 'shipped'
+    ? 'ORDER BY wt.shipped_at DESC, wt.id DESC'
+    : 'ORDER BY wt.priority ASC, wt.created_at ASC, wt.id ASC'
+
+  const [rows] = await pool.query(`
+    SELECT wt.id, wt.task_no, wt.task_type, wt.return_id, wt.status,
+           wt.warehouse_id, wt.warehouse_name, wt.priority, wt.created_at, wt.shipped_at,
+           pr.return_no, pr.supplier_name, pr.remark AS return_remark,
+           COUNT(wti.id)                     AS item_count,
+           COALESCE(SUM(wti.required_qty),0) AS total_required,
+           COALESCE(SUM(wti.picked_qty),0)   AS total_picked
+      FROM warehouse_tasks wt
+      LEFT JOIN purchase_returns pr ON pr.id = wt.return_id AND pr.deleted_at IS NULL
+      LEFT JOIN warehouse_task_items wti ON wti.task_id = wt.id
+     WHERE 1=1${whereSql}
+     GROUP BY wt.id
+     ${orderSql}
+     LIMIT ? OFFSET ?
+  `, [...params, size, (current - 1) * size])
+
+  const [[{ total }]] = await pool.query(`
+    SELECT COUNT(*) AS total
+      FROM warehouse_tasks wt
+      LEFT JOIN purchase_returns pr ON pr.id = wt.return_id AND pr.deleted_at IS NULL
+     WHERE 1=1${whereSql}
+  `, params)
+
+  const taskIds = rows.map(r => Number(r.id)).filter(n => Number.isSafeInteger(n) && n > 0)
+  const lockedBarcodesByTask = new Map()
+  const verifiedBarcodesByTask = new Map()
+  const shipPhotoCountByTask = new Map()
+  const unitTotalsByTask = new Map()
+  if (taskIds.length) {
+    const [lockedRows] = await pool.query(
+      'SELECT locked_by_task_id, barcode FROM inventory_containers WHERE locked_by_task_id IN (?) AND deleted_at IS NULL ORDER BY id ASC',
+      [taskIds],
+    )
+    for (const r of lockedRows) {
+      const tid = Number(r.locked_by_task_id)
+      const arr = lockedBarcodesByTask.get(tid) || []
+      if (r.barcode) arr.push(String(r.barcode))
+      lockedBarcodesByTask.set(tid, arr)
+    }
+    const [verifiedRows] = await pool.query(
+      'SELECT task_id, barcode FROM warehouse_task_return_verifications WHERE task_id IN (?) ORDER BY id ASC',
+      [taskIds],
+    )
+    for (const r of verifiedRows) {
+      const tid = Number(r.task_id)
+      const arr = verifiedBarcodesByTask.get(tid) || []
+      if (r.barcode) arr.push(String(r.barcode))
+      verifiedBarcodesByTask.set(tid, arr)
+    }
+    const [photoRows] = await pool.query(
+      'SELECT task_id, COUNT(*) AS cnt FROM warehouse_task_ship_photos WHERE task_id IN (?) GROUP BY task_id',
+      [taskIds],
+    )
+    for (const r of photoRows) shipPhotoCountByTask.set(Number(r.task_id), Number(r.cnt || 0))
+    const [unitRows] = await pool.query(
+      `SELECT task_id, COALESCE(NULLIF(TRIM(unit), ''), '') AS unit, COALESCE(SUM(required_qty), 0) AS total_required
+         FROM warehouse_task_items
+        WHERE task_id IN (?)
+        GROUP BY task_id, COALESCE(NULLIF(TRIM(unit), ''), '')
+        ORDER BY task_id ASC, MIN(id) ASC`,
+      [taskIds],
+    )
+    for (const r of unitRows) {
+      const tid = Number(r.task_id)
+      const q = Math.round(Number(r.total_required || 0) * 100) / 100
+      if (q <= 0) continue
+      const arr = unitTotalsByTask.get(tid) || []
+      arr.push({ unit: String(r.unit || ''), qty: q })
+      unitTotalsByTask.set(tid, arr)
+    }
   }
 
   const list = rows.map(r => ({
@@ -357,16 +606,24 @@ async function listReturnOutPending({ scopeWarehouseIds = null, warehouseId = nu
     taskNo: r.task_no,
     taskType: r.task_type,
     returnId: r.return_id != null ? Number(r.return_id) : null,
-    // 返货任务落的是退货单上的客户名；采购退货无客户名，前端据此显示"供应商"占位
-    partyName: r.customer_name || null,
+    returnOrderNo: r.return_no || null,
+    supplierName: r.supplier_name || null,
+    partyName: r.supplier_name || null,
+    remark: r.return_remark || null,
+    status: Number(r.status),
+    statusName: WT_STATUS_NAME[r.status] || String(r.status),
     warehouseId: Number(r.warehouse_id),
     warehouseName: r.warehouse_name || '',
     priority: Number(r.priority),
     itemCount: Number(r.item_count),
     totalRequired: Number(r.total_required),
+    totalPicked: Number(r.total_picked),
+    unitTotals: unitTotalsByTask.get(Number(r.id)) || [],
     lockedBarcodes: lockedBarcodesByTask.get(Number(r.id)) || [],
+    verifiedBarcodes: verifiedBarcodesByTask.get(Number(r.id)) || [],
     shipPhotoCount: shipPhotoCountByTask.get(Number(r.id)) || 0,
     createdAt: r.created_at,
+    shippedAt: r.shipped_at || null,
   }))
   return { list, total: Number(total), page: current, pageSize: size }
 }
@@ -682,5 +939,6 @@ module.exports = {
   findMyTasks,
   findMyTaskSkuSummary,
   listReturnOutPending,
+  listPurchaseReturnQueue,
   getTaskStats,
 }

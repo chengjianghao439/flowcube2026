@@ -12,7 +12,7 @@
 import { Suspense, useEffect, useRef, useState } from 'react'
 import { Capacitor } from '@capacitor/core'
 import { Outlet, useLocation, useNavigate, useNavigationType } from 'react-router-dom'
-import { AppToast } from '@/components/shared/AppToast'
+import { PdaGlobalFlash } from '@/components/pda/PdaFlash'
 import { usePdaUpdate } from '@/hooks/usePdaUpdate'
 import PdaUpdateDialog from '@/components/pda/PdaUpdateDialog'
 import PdaNetworkBar from '@/components/pda/PdaNetworkBar'
@@ -113,6 +113,7 @@ export default function PdaLayout() {
           }}
         >
           <PdaNetworkBar />
+          <PdaGlobalFlash />
           <PdaErrorBoundary resetKey={location.pathname}>
             <PdaPageTransition
               transitionKey={location.pathname}
@@ -137,7 +138,6 @@ export default function PdaLayout() {
           </PdaErrorBoundary>
         </main>
       </PdaViewportFrame>
-      <AppToast placement="pda" />
       {newVersion && <PdaUpdateDialog version={newVersion} onDismiss={dismiss} />}
     </>
   )

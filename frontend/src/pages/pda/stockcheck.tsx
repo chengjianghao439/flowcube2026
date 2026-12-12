@@ -11,7 +11,7 @@
  * 提交为**整行替换语义**：一次提交该商品扫到的全部容器，天然幂等，断网重来直接重扫覆盖。
  */
 import { useState, useCallback, useEffect, useMemo, useRef } from 'react'
-import { AlertTriangle, ChevronDown, ChevronUp, CircleCheck, MapPin, ScanSearch, Trash2 } from 'lucide-react'
+import { AlertTriangle, ChevronDown, ChevronUp, CircleCheck, MapPin, Plus, ScanSearch, Trash2 } from 'lucide-react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
@@ -22,25 +22,39 @@ import PdaDialog from '@/components/pda/PdaDialog'
 import PdaSegmentedControl from '@/components/pda/PdaSegmentedControl'
 import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaFlash from '@/components/pda/PdaFlash'
+import PdaManualPrintButton from '@/components/pda/PdaManualPrintButton'
 import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
 import { PdaEmptyCard, PdaListSkeleton, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { PdaTaskState } from '@/components/pda/PdaTaskState'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
-import { getPendingScanChecksApi, getScanCheckItemsApi, saveCheckItemScansApi, saveCheckLocationScansApi } from '@/api/stockcheck'
+import { usePdaWriteAccess } from '@/hooks/usePdaWriteAccess'
+import { PERMISSIONS } from '@/lib/permission-codes'
+import {
+  getPendingScanChecksApi,
+  getScanCheckItemsApi,
+  saveCheckItemScansApi,
+  saveCheckLocationScansApi,
+  registerCheckSurplusApi,
+  confirmCheckSurplusBarcodeApi,
+  requestCheckApprovalApi,
+  submitCheckApi,
+} from '@/api/stockcheck'
 import { getContainerByBarcodeApi } from '@/api/inventory'
 import { getLocationByCodeApi } from '@/api/locations'
 import type { PendingScanCheck, SaveLocationScansResult, ScanCheckItem, ScanCheckScopeLocation } from '@/types/stockcheck'
+import { isComposingKey, pdaQuantityInput } from '@/lib/pdaInput'
 import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import { formatPdaActionError, formatPdaErrorMessage } from '@/utils/displayFormatters'
 import { useProductQtyPolicies } from '@/hooks/useProductQtyPolicies'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { qty as formatQty } from '@/lib/format'
-import { qtyStep, quantityInputError, roundQuantity } from '@/lib/qtyStep'
+import { quantityInputError, roundQuantity } from '@/lib/qtyStep'
 
 interface ScannedContainer {
+  containerId?: number
   barcode: string
   individual: boolean
   isLooseBox: boolean
@@ -76,7 +90,8 @@ function checkTypeMeta(c: PendingScanCheck): { label: string; tone: 'warning' | 
   return { label: '全盘', tone: 'draft' }
 }
 
-function CheckListCard({ c, onOpen }: { c: PendingScanCheck; onOpen: () => void }) {
+function CheckListCard({ c, canAct, onOpen }: { c: PendingScanCheck; canAct: boolean; onOpen: () => void }) {
+  const isApprovedForExec = Number(c.status) === 5
   const allScanned = c.itemCount > 0 && c.pendingCount === 0
   const doneCount = Math.max(0, c.itemCount - c.pendingCount)
   const pct = c.itemCount > 0 ? Math.min(100, Math.round((doneCount / c.itemCount) * 100)) : 0
@@ -85,23 +100,26 @@ function CheckListCard({ c, onOpen }: { c: PendingScanCheck; onOpen: () => void 
   return (
     <PdaTaskListCard
       code={c.checkNo}
-      badges={<SoftStatusLabel label={typeMeta.label} tone={typeMeta.tone} className="shrink-0" />}
-      actionLabel={c.itemCount > 0 ? (allScanned ? '复查 →' : '去盘点 →') : undefined}
+      badges={
+        <>
+          <SoftStatusLabel label={typeMeta.label} tone={typeMeta.tone} className="shrink-0" />
+          {isApprovedForExec && <SoftStatusLabel label="ERP已确认" tone="success" className="shrink-0" />}
+        </>
+      }
+      actionLabel={!canAct ? '查看进度 →' : isApprovedForExec ? '执行落账 →' : (c.itemCount > 0 ? (allScanned ? '提交确认 →' : '去盘点 →') : undefined)}
       meta={[c.warehouseName, c.operatorName ? `经办人 ${c.operatorName}` : null].filter(Boolean).join(' · ')}
       remark={c.remark}
       notice={c.itemCount === 0 ? (
-        // 空盘点单（历史数据）：在 PDA 上明说无法盘点，并指出收口入口，
-        // 不要显示「待盘 0/0」这种看不出怎么办的状态（2026-09-17 验收 ISSUE-009）。
         <div className="rounded-lg bg-warning/10 px-2.5 py-1.5 text-xs font-medium text-warning-ink">
           无盘点明细 · 请在 ERP 取消后重建
         </div>
       ) : undefined}
       progress={c.itemCount > 0 ? {
         summary: `已盘 ${doneCount} / ${c.itemCount} 种${c.totalBookQty != null ? ` · 账面 ${formatQty(c.totalBookQty)}` : ''}`,
-        trailing: allScanned ? '已扫完 · 待 ERP 提交' : `待盘 ${c.pendingCount} 种`,
-        trailingTone: allScanned ? 'success' : 'warning',
+        trailing: isApprovedForExec ? 'ERP 已确认 · 待执行落账' : (allScanned ? '已扫完 · 待提交 ERP 确认' : `待盘 ${c.pendingCount} 种`),
+        trailingTone: isApprovedForExec || allScanned ? 'success' : 'warning',
         pct,
-        barTone: allScanned ? 'success' : 'primary',
+        barTone: isApprovedForExec || allScanned ? 'success' : 'primary',
       } : null}
       time={c.createdAt}
       onClick={onOpen}
@@ -111,6 +129,8 @@ function CheckListCard({ c, onOpen }: { c: PendingScanCheck; onOpen: () => void 
 
 // ── 待盘点单列表 ──
 function CheckList() {
+  const canUpdateCheck = usePdaWriteAccess(PERMISSIONS.STOCKCHECK_UPDATE)
+  const canSubmitCheck = usePdaWriteAccess(PERMISSIONS.STOCKCHECK_SUBMIT)
   const navigate = useNavigate()
   const isOnline = useNetworkStatus() === 'online'
   const [scannedOpen, setScannedOpen] = useState(false)
@@ -122,8 +142,8 @@ function CheckList() {
     refetchInterval: isOnline ? 15_000 : false,
   })
   const list: PendingScanCheck[] = data ?? []
-  const activeChecks = list.filter(c => c.pendingCount > 0 || c.itemCount === 0)
-  const scannedChecks = list.filter(c => c.itemCount > 0 && c.pendingCount === 0)
+  const activeChecks = list.filter(c => Number(c.status) === 5 || c.pendingCount > 0 || c.itemCount === 0)
+  const scannedChecks = list.filter(c => Number(c.status) !== 5 && c.itemCount > 0 && c.pendingCount === 0)
   return (
     <div className="flex min-h-screen flex-col bg-background">
       <PdaHeader
@@ -138,21 +158,21 @@ function CheckList() {
           <PdaEmptyCard
             icon={<ScanSearch className="h-12 w-12 text-muted-foreground" />}
             title="暂无进行中的盘点单"
-            description="请在 ERP 下发盘点单后再回来扫码。"
+            description={canUpdateCheck ? '请在 ERP 下发盘点单后再回来扫码。' : 'ERP 下发盘点单后，可在这里查看进度。'}
           />
         )}
         {!isLoading && !isError && activeChecks.length === 0 && scannedChecks.length > 0 && (
           <PdaEmptyCard
             icon={<ScanSearch className="h-12 w-12 text-success-ink" />}
             title="当前盘点单均已扫完"
-            description="等待 ERP 端核对并提交盘点结果；如需复查重扫可展开下方记录。"
+            description="等待 ERP 核对盘点结果，可展开下方记录查看明细。"
           />
         )}
         {!isLoading && !isError && activeChecks.length > 0 && (
           <div className="space-y-2.5">
             <p className="text-xs text-muted-foreground tabular-nums">{activeChecks.length} 张待盘点单</p>
             {activeChecks.map(c => (
-              <CheckListCard key={c.id} c={c} onOpen={() => navigate(`/pda/stockcheck/${c.id}`)} />
+              <CheckListCard key={c.id} c={c} canAct={Number(c.status) === 5 ? canSubmitCheck : canUpdateCheck} onOpen={() => navigate(`/pda/stockcheck/${c.id}`)} />
             ))}
           </div>
         )}
@@ -172,7 +192,7 @@ function CheckList() {
             {scannedOpen && (
               <div className="space-y-2.5">
                 {scannedChecks.map(c => (
-                  <CheckListCard key={c.id} c={c} onOpen={() => navigate(`/pda/stockcheck/${c.id}`)} />
+                  <CheckListCard key={c.id} c={c} canAct={Number(c.status) === 5 ? canSubmitCheck : canUpdateCheck} onOpen={() => navigate(`/pda/stockcheck/${c.id}`)} />
                 ))}
               </div>
             )}
@@ -184,14 +204,28 @@ function CheckList() {
 }
 
 // ── 单盘点单作业：选商品 → 逐只扫容器码 → 提交该商品 ──
+// 跨库位扫码可能替换原库位的正式记录。保存打开时看到的逐箱版本，禁止轮询更新旧页面的写入依据。
+function scanVersions(items: ScanCheckItem[]) {
+  return {
+    byBarcode: new Map(items.flatMap(item => (item.scans ?? []).map(scan => [scan.barcode.toUpperCase(), scan.formalVersion] as const))),
+    countedZero: new Set(items.filter(item => item.actualQty === 0).map(item => item.productId)),
+  }
+}
+
 function CheckWork({ checkId }: { checkId: number }) {
   const navigate = useNavigate()
+  const isOnline = useNetworkStatus() === 'online'
+  const canUpdateCheck = usePdaWriteAccess(PERMISSIONS.STOCKCHECK_UPDATE)
+  const canSubmitCheck = usePdaWriteAccess(PERMISSIONS.STOCKCHECK_SUBMIT)
   const { flash, ok, err, warn } = usePdaFeedback()
   const [workMode, setWorkMode] = useState<'item' | 'location'>('item')
   const modeInitializedRef = useRef(false)
   const [activeItem, setActiveItem] = useState<ScanCheckItem | null>(null)
   const [activeLocation, setActiveLocation] = useState<ScanCheckScopeLocation | null>(null)
-  const [locScanned, setLocScanned] = useState<LocationScannedContainer[]>([])
+  const [locDraftScans, setLocScanned] = useState<LocationScannedContainer[]>([])
+  const activeItemFormalVersionRef = useRef<string | null>(null)
+  const originalScansRef = useRef<ReturnType<typeof scanVersions> | null>(null)
+  const activeLocFormalVersionRef = useRef<string | null>(null)
   const [locZeroConfirmOpen, setLocZeroConfirmOpen] = useState(false)
   const [leaveLocConfirmOpen, setLeaveLocConfirmOpen] = useState(false)
   const [locChecking, setLocChecking] = useState(false)
@@ -201,23 +235,96 @@ function CheckWork({ checkId }: { checkId: number }) {
   // 「只能整数」的商品把实盘数量框的 step 切成 1（迁移 254）
   const activeProductIds = useMemo(() => {
     const ids: Array<number | undefined> = [activeItem?.productId, pendingLocLooseBox?.productId]
-    for (const s of locScanned) ids.push(s.productId)
+    for (const s of locDraftScans) ids.push(s.productId)
     return ids
-  }, [activeItem?.productId, locScanned, pendingLocLooseBox?.productId])
+  }, [activeItem?.productId, locDraftScans, pendingLocLooseBox?.productId])
   const allowDecimalOf = useProductQtyPolicies(activeProductIds)
-  const [scanned, setScanned] = useState<ScannedContainer[]>([])
+  const [itemDraftScans, setScanned] = useState<ScannedContainer[]>([])
   const [checking, setChecking] = useState(false)
   const [zeroSubmitConfirmOpen, setZeroSubmitConfirmOpen] = useState(false)
   const [leaveItemConfirmOpen, setLeaveItemConfirmOpen] = useState(false)
   const [pendingLooseBox, setPendingLooseBox] = useState<PendingLooseBoxPrompt | null>(null)
   const [looseBoxQtyInput, setLooseBoxQtyInput] = useState('')
   const [looseBoxQtyError, setLooseBoxQtyError] = useState<string | null>(null)
-  const [itemTab, setItemTab] = useState<'pending' | 'done' | 'all'>('pending')
+  const [doneItemsOpen, setDoneItemsOpen] = useState(false)
+  const [lifecycleBusy, setLifecycleBusy] = useState(false)
+  const [surplusDialogOpen, setSurplusDialogOpen] = useState(false)
+  const [surplusTargetItemId, setSurplusTargetItemId] = useState<number | null>(null)
+  const [surplusLocation, setSurplusLocation] = useState<{ id: number; code: string } | null>(null)
+  const [surplusLocationLocked, setSurplusLocationLocked] = useState(false)
+  const [surplusLocInput, setSurplusLocInput] = useState('')
+  const [surplusQtyInput, setSurplusQtyInput] = useState('')
+  const [surplusRemark, setSurplusRemark] = useState('')
+  const [surplusBusy, setSurplusBusy] = useState(false)
+  const [surplusError, setSurplusError] = useState<string | null>(null)
+  const [recentSurplusPrintJobIds, setRecentSurplusPrintJobIds] = useState<Record<number, number[]>>({})
 
   const { data: detail, isLoading, isFetching, isError, refetch } = useQuery({
     queryKey: ['pda-stockcheck', checkId],
     queryFn: () => getScanCheckItemsApi(checkId),
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
+    refetchInterval: isOnline ? 15_000 : false,
   })
+
+  const liveActiveItem = useMemo(
+    () => (activeItem ? (detail?.items.find(i => i.id === activeItem.id) ?? activeItem) : null),
+    [activeItem, detail?.items],
+  )
+
+  const buildItemScannedList = useCallback((it: ScanCheckItem): ScannedContainer[] => (
+    it.scans.map(s => ({
+      containerId: s.containerId,
+      barcode: s.barcode,
+      individual: s.individual,
+      isLooseBox: s.containerKind === 'plastic_box' || /^B/i.test(s.barcode),
+      locationCode: s.locationCode ?? null,
+      bookQty: s.containerBookQty ?? null,
+      countedQty: s.countedQty,
+      countedQtyText: String(s.countedQty),
+    }))
+  ), [])
+
+  const buildLocScannedList = useCallback((loc: ScanCheckScopeLocation, items: ScanCheckItem[]): LocationScannedContainer[] => {
+    const restored: LocationScannedContainer[] = []
+    for (const it of items) {
+      for (const s of it.scans ?? []) {
+        if (s.scannedLocationId === loc.id || (s.scannedLocationId == null && s.containerLocationId === loc.id)) {
+          restored.push({
+            containerId: s.containerId,
+            barcode: s.barcode,
+            individual: s.individual,
+            isLooseBox: s.containerKind === 'plastic_box' || /^B/i.test(s.barcode),
+            locationCode: loc.code,
+            expectedLocationCode: s.expectedLocationCode ?? s.locationCode ?? null,
+            locationMismatch: Boolean(s.locationMismatch),
+            outOfScope: false,
+            productId: it.productId,
+            productCode: it.productCode,
+            productName: it.productName,
+            unit: it.unit,
+            bookQty: s.containerBookQty ?? null,
+            countedQty: s.countedQty,
+            countedQtyText: String(s.countedQty),
+          })
+        }
+      }
+    }
+    return restored
+  }, [])
+
+  // 执行岗保留打开时的草稿与版本。查看岗直接展示同仓最新的正式扫码记录。
+  const scanned = useMemo(
+    () => !canUpdateCheck && liveActiveItem ? buildItemScannedList(liveActiveItem) : itemDraftScans,
+    [canUpdateCheck, liveActiveItem, buildItemScannedList, itemDraftScans],
+  )
+  const locScanned = useMemo(
+    () => !canUpdateCheck && activeLocation && detail
+      ? buildLocScannedList(activeLocation, detail.items)
+      : locDraftScans,
+    [canUpdateCheck, activeLocation, detail, buildLocScannedList, locDraftScans],
+  )
 
   useEffect(() => {
     if (!detail || modeInitializedRef.current) return
@@ -244,10 +351,11 @@ function CheckWork({ checkId }: { checkId: number }) {
     retryExecutor: (record, requestKey, config) => {
       const locationId = Number(record.metadata?.locationId)
       const body = record.metadata?.requestBody as { scans: { barcode: string; countedQty?: number }[] } | undefined
+      const expectedFormalVersion = (record.metadata?.expectedFormalVersion as string | null | undefined) ?? null
       if (!locationId || record.metadata?.checkId !== checkId || !body || !Array.isArray(body.scans)) {
         throw Error('原库位盘点内容不完整，请只查询并核对原操作')
       }
-      return saveCheckLocationScansApi(checkId, locationId, body.scans, requestKey, config)
+      return saveCheckLocationScansApi(checkId, locationId, body.scans, requestKey, config, expectedFormalVersion)
     },
   })
 
@@ -264,15 +372,43 @@ function CheckWork({ checkId }: { checkId: number }) {
     retryExecutor: (record, requestKey, config) => {
       const itemId = Number(record.metadata?.itemId)
       const body = record.metadata?.requestBody as { scans: { barcode: string; countedQty?: number }[] } | undefined
+      const expectedFormalVersion = (record.metadata?.expectedFormalVersion as string | null | undefined) ?? null
       if (!itemId || record.metadata?.checkId !== checkId || !body || !Array.isArray(body.scans)) throw Error('原盘点内容不完整，请只查询并核对原操作')
-      return saveCheckItemScansApi(checkId, itemId, body.scans, requestKey, config)
+      return saveCheckItemScansApi(checkId, itemId, body.scans, requestKey, config, expectedFormalVersion)
     },
   })
 
-  // 扫到容器码：先查容器——个体直接计 1；整件预填账面剩余、现场可改；散件盒必须现场清点并手动输入实盘数（绝不预填账面数）
+  const removeItemScannedBox = useCallback((s: ScannedContainer) => {
+    if (!activeItem || saveAction.submitBlocked) return
+    setScanned(prev => prev.filter(x => x.barcode !== s.barcode))
+  }, [activeItem, saveAction.submitBlocked])
+
+  const removeLocScannedBox = useCallback((s: LocationScannedContainer) => {
+    if (!activeLocation || locSaveAction.submitBlocked) return
+    setLocScanned(prev => prev.filter(x => x.barcode !== s.barcode))
+  }, [activeLocation, locSaveAction.submitBlocked])
+
+  // 扫到容器码：先优先匹配待复扫的盘盈新条码；否则查在库容器——个体直接计 1；整件预填账面剩余、现场可改；散件盒必须现场清点并手动输入实盘数（绝不预填账面数）
   const addContainer = useCallback(async (raw: string): Promise<PdaScanOutcome> => {
     const bc = raw.trim()
-    if (!bc || !activeItem || checking || pendingLooseBox) return 'ignored'
+    if (!bc || !liveActiveItem || checking || pendingLooseBox) return 'ignored'
+    const pendingSurplus = (liveActiveItem.surplusEntries ?? []).find(
+      s => !s.labelConfirmedAt && s.barcode.toUpperCase() === bc.toUpperCase(),
+    )
+    if (pendingSurplus) {
+      setChecking(true)
+      try {
+        await confirmCheckSurplusBarcodeApi(checkId, pendingSurplus.id, bc)
+        ok(`盘盈新条码 ${pendingSurplus.barcode} 已复扫确认`)
+        await refetch()
+        return 'accepted'
+      } catch (e: unknown) {
+        err(formatPdaActionError(e, '复扫盘盈新条码失败'))
+        return 'rejected'
+      } finally {
+        setChecking(false)
+      }
+    }
     if (scanned.some(s => s.barcode.toUpperCase() === bc.toUpperCase())) {
       err(`条码 ${bc} 已扫过`)
       return 'rejected'
@@ -284,8 +420,8 @@ function CheckWork({ checkId }: { checkId: number }) {
         err(`条码 ${bc} 属于「${d.warehouseName || '其他仓库'}」，与当前盘点仓库「${detail.warehouseName}」不一致`)
         return 'rejected'
       }
-      if (d.productId !== activeItem.productId) {
-        err(`条码 ${bc} 不是商品「${activeItem.productName}」的库存条码`)
+      if (d.productId !== liveActiveItem.productId) {
+        err(`条码 ${bc} 不是商品「${liveActiveItem.productName}」的库存条码`)
         return 'rejected'
       }
       if (d.containerStatus !== 'stored') {
@@ -298,16 +434,18 @@ function CheckWork({ checkId }: { checkId: number }) {
       }
       const isLooseBox = d.containerKind === 'plastic_box' || /^B/i.test(d.barcode)
       if (d.individual) {
-        setScanned(prev => [...prev, { barcode: d.barcode, individual: true, isLooseBox: false, locationCode: d.locationCode ?? null, bookQty: 1, countedQty: 1, countedQtyText: '1' }])
+        const entry: ScannedContainer = { containerId: d.containerId, barcode: d.barcode, individual: true, isLooseBox: false, locationCode: d.locationCode ?? null, bookQty: 1, countedQty: 1, countedQtyText: '1' }
+        setScanned(prev => [...prev, entry])
         ok(`单件 ${d.barcode} 计 1（已扫 ${scanned.length + 1} 个）`)
       } else if (isLooseBox) {
-        setScanned(prev => [...prev, { barcode: d.barcode, individual: false, isLooseBox: true, locationCode: d.locationCode ?? null, bookQty: d.remainingQty, countedQty: 0, countedQtyText: '' }])
+        setScanned(prev => [...prev, { containerId: d.containerId, barcode: d.barcode, individual: false, isLooseBox: true, locationCode: d.locationCode ?? null, bookQty: d.remainingQty, countedQty: 0, countedQtyText: '' }])
         setPendingLooseBox({ barcode: d.barcode, locationCode: d.locationCode ?? null, bookQty: d.remainingQty })
         setLooseBoxQtyInput('')
         setLooseBoxQtyError(null)
         ok(`已扫散件盒 ${d.barcode}，请现场清点盒内数量并输入`)
       } else {
-        setScanned(prev => [...prev, { barcode: d.barcode, individual: false, isLooseBox: false, locationCode: d.locationCode ?? null, bookQty: d.remainingQty, countedQty: d.remainingQty, countedQtyText: String(d.remainingQty) }])
+        const entry: ScannedContainer = { containerId: d.containerId, barcode: d.barcode, individual: false, isLooseBox: false, locationCode: d.locationCode ?? null, bookQty: d.remainingQty, countedQty: d.remainingQty, countedQtyText: String(d.remainingQty) }
+        setScanned(prev => [...prev, entry])
         ok(`已扫 ${d.barcode}（账面 ${d.remainingQty}，请核对实物数量）`)
       }
       return 'accepted'
@@ -317,36 +455,42 @@ function CheckWork({ checkId }: { checkId: number }) {
     } finally {
       setChecking(false)
     }
-  }, [activeItem, checking, detail, pendingLooseBox, scanned, err, ok])
+  }, [checkId, checking, detail, err, liveActiveItem, ok, pendingLooseBox, refetch, scanned])
 
   const requestLeaveActiveItem = useCallback(() => {
     if (saveAction.phase === 'submitting' || saveAction.confirming || Boolean(saveAction.pendingRecord)) {
       err(saveAction.blockedReason || '盘点正在提交或待确认，暂不能退出当前商品')
       return
     }
-    if (scanned.length > 0) {
+    if (canUpdateCheck && scanned.length > 0) {
       setLeaveItemConfirmOpen(true)
       return
     }
     setActiveItem(null)
     setScanned([])
-  }, [err, saveAction.blockedReason, saveAction.confirming, saveAction.pendingRecord, saveAction.phase, scanned.length])
+  }, [canUpdateCheck, err, saveAction.blockedReason, saveAction.confirming, saveAction.pendingRecord, saveAction.phase, scanned.length])
 
   const requestLeaveActiveLocation = useCallback(() => {
     if (locSaveAction.phase === 'submitting' || locSaveAction.confirming || Boolean(locSaveAction.pendingRecord)) {
       err(locSaveAction.blockedReason || '库位盘点正在提交或待确认，暂不能退出')
       return
     }
-    if (locScanned.length > 0) {
+    if (canUpdateCheck && locScanned.length > 0) {
       setLeaveLocConfirmOpen(true)
       return
     }
     setActiveLocation(null)
     setLocScanned([])
-  }, [err, locSaveAction.blockedReason, locSaveAction.confirming, locSaveAction.pendingRecord, locSaveAction.phase, locScanned.length])
+  }, [canUpdateCheck, err, locSaveAction.blockedReason, locSaveAction.confirming, locSaveAction.pendingRecord, locSaveAction.phase, locScanned.length])
 
   useEffect(() => {
     const onHardwareBack = (event: Event) => {
+      if (surplusDialogOpen) {
+        event.preventDefault()
+        setSurplusDialogOpen(false)
+        setSurplusError(null)
+        return
+      }
       if (pendingLooseBox) {
         event.preventDefault()
         setPendingLooseBox(null)
@@ -401,6 +545,7 @@ function CheckWork({ checkId }: { checkId: number }) {
     pendingLooseBox,
     requestLeaveActiveItem,
     requestLeaveActiveLocation,
+    surplusDialogOpen,
     zeroSubmitConfirmOpen,
   ])
 
@@ -427,7 +572,7 @@ function CheckWork({ checkId }: { checkId: number }) {
       return
     }
     if (pendingLooseBox.bookQty != null && n > pendingLooseBox.bookQty + 1e-9) {
-      setLooseBoxQtyError(`实盘数量不能大于账面数 ${pendingLooseBox.bookQty}（若盘盈请联系 ERP 调整）`)
+      setLooseBoxQtyError(`实盘数量不能大于账面数 ${pendingLooseBox.bookQty}（若实物多于账面，请使用「登记盘盈建标」新建条码）`)
       return
     }
     const rounded = roundQuantity(n)
@@ -468,11 +613,35 @@ function CheckWork({ checkId }: { checkId: number }) {
       if (s.bookQty != null && n > s.bookQty + 1e-9) { err(`${s.barcode} 实盘数量不能大于账面数 ${s.bookQty}`); return }
     }
     const requestBody = { scans: scanned.map(s => s.individual ? { barcode: s.barcode } : { barcode: s.barcode, countedQty: roundQuantity(Number(s.countedQtyText.trim())) }) }
+    const expectedFormalVersion = activeItemFormalVersionRef.current ?? 'empty'
     saveAction.run(
-      (requestKey, config, metadata) => saveCheckItemScansApi(checkId, Number(metadata!.itemId), (metadata!.requestBody as typeof requestBody).scans, requestKey, config),
-      { checkId, itemId: activeItem.id, productName: activeItem.productName, requestBody },
-    ).catch((e: unknown) => err(formatPdaErrorMessage((e as { message?: string })?.message, '记录失败，请重试')))
-  }, [activeItem, allowDecimalOf, scanned, checkId, saveAction, err])
+      (requestKey, config, metadata) => saveCheckItemScansApi(
+        checkId,
+        Number(metadata!.itemId),
+        (metadata!.requestBody as typeof requestBody).scans,
+        requestKey,
+        config,
+        (metadata!.expectedFormalVersion as string | null | undefined) ?? null,
+      ),
+      { checkId, itemId: activeItem.id, productName: activeItem.productName, requestBody, expectedFormalVersion },
+    ).catch(async (e: unknown) => {
+      const code = (e as { code?: string })?.code
+      if (code === 'FORMAL_SCANS_CHANGED') {
+        const refreshed = await refetch()
+        const freshItem = refreshed.data?.items.find(i => i.id === activeItem.id)
+        if (!freshItem || refreshed.isError) {
+          err('未能刷新盘点记录，已保留输入，请重试')
+          return
+        }
+        activeItemFormalVersionRef.current = freshItem.formalVersion ?? 'empty'
+        setActiveItem(freshItem)
+        setScanned(buildItemScannedList(freshItem))
+        warn?.('同事刚刚更新了本商品盘点记录，已自动刷新最新清单，请核对后再提交')
+        return
+      }
+      err(formatPdaErrorMessage((e as { message?: string })?.message, '记录失败，请重试'))
+    })
+  }, [activeItem, allowDecimalOf, buildItemScannedList, scanned, checkId, saveAction, err, warn, refetch])
 
   const itemByProductId = useMemo(
     () => new Map((detail?.items ?? []).map((it) => [it.productId, it])),
@@ -481,36 +650,15 @@ function CheckWork({ checkId }: { checkId: number }) {
 
   const openLocationScan = useCallback((loc: ScanCheckScopeLocation) => {
     if (locSaveAction.submitBlocked || saveAction.submitBlocked) return
+    originalScansRef.current = scanVersions(detail?.items ?? [])
+    activeLocFormalVersionRef.current = loc.formalVersion ?? 'empty'
     setActiveLocation(loc)
     setPendingLocLooseBox(null)
     setLocLooseBoxQtyInput('')
     setLocLooseBoxQtyError(null)
-    // 断点续扫：回显本库位此前已提交的条码
-    const restored: LocationScannedContainer[] = []
-    for (const it of detail?.items ?? []) {
-      for (const s of it.scans ?? []) {
-        if (s.scannedLocationId === loc.id) {
-          restored.push({
-            barcode: s.barcode,
-            individual: s.individual,
-            isLooseBox: s.containerKind === 'plastic_box' || /^B/i.test(s.barcode),
-            locationCode: loc.code,
-            expectedLocationCode: s.expectedLocationCode ?? s.locationCode ?? null,
-            locationMismatch: Boolean(s.locationMismatch),
-            outOfScope: false,
-            productId: it.productId,
-            productCode: it.productCode,
-            productName: it.productName,
-            unit: it.unit,
-            bookQty: s.containerBookQty ?? null,
-            countedQty: s.countedQty,
-            countedQtyText: String(s.countedQty),
-          })
-        }
-      }
-    }
-    setLocScanned(restored)
-  }, [detail?.items, locSaveAction.submitBlocked, saveAction.submitBlocked])
+    // 断点续扫：回显本库位此前已提交的条码（含按商品提交但归属本库位的正式记录）
+    setLocScanned(buildLocScannedList(loc, detail?.items ?? []))
+  }, [buildLocScannedList, detail?.items, locSaveAction.submitBlocked, saveAction.submitBlocked])
 
   const handleLocationCodeScan = useCallback(async (raw: string): Promise<PdaScanOutcome> => {
     const lookupCode = raw.trim()
@@ -549,6 +697,23 @@ function CheckWork({ checkId }: { checkId: number }) {
   const addLocationContainer = useCallback(async (raw: string): Promise<PdaScanOutcome> => {
     const bc = raw.trim()
     if (!bc || !activeLocation || locChecking || pendingLocLooseBox) return 'ignored'
+    const pendingSurplus = (detail?.items ?? [])
+      .flatMap(it => it.surplusEntries ?? [])
+      .find(s => !s.labelConfirmedAt && s.barcode.toUpperCase() === bc.toUpperCase())
+    if (pendingSurplus) {
+      setLocChecking(true)
+      try {
+        await confirmCheckSurplusBarcodeApi(checkId, pendingSurplus.id, bc)
+        ok(`盘盈新条码 ${pendingSurplus.barcode} 已复扫确认`)
+        await refetch()
+        return 'accepted'
+      } catch (e: unknown) {
+        err(formatPdaActionError(e, '复扫盘盈新条码失败'))
+        return 'rejected'
+      } finally {
+        setLocChecking(false)
+      }
+    }
     if (locScanned.some((s) => s.barcode.toUpperCase() === bc.toUpperCase())) {
       err(`条码 ${bc} 已扫过`)
       return 'rejected'
@@ -599,6 +764,7 @@ function CheckWork({ checkId }: { checkId: number }) {
       }
 
       const entry: LocationScannedContainer = {
+        containerId: d.containerId,
         barcode: d.barcode,
         individual: Boolean(d.individual),
         isLooseBox,
@@ -643,7 +809,7 @@ function CheckWork({ checkId }: { checkId: number }) {
     } finally {
       setLocChecking(false)
     }
-  }, [activeLocation, detail, err, itemByProductId, locChecking, locScanned, ok, pendingLocLooseBox, warn])
+  }, [activeLocation, checkId, detail, err, itemByProductId, locChecking, locScanned, ok, pendingLocLooseBox, refetch, warn])
 
   const confirmLocLooseBoxQty = useCallback(() => {
     if (!pendingLocLooseBox) return
@@ -659,7 +825,7 @@ function CheckWork({ checkId }: { checkId: number }) {
     if (!Number.isFinite(n) || n < 0) { setLocLooseBoxQtyError('实盘数量不能为负数'); return }
     if (!allowDecimal && !Number.isInteger(n)) { setLocLooseBoxQtyError('该商品只允许填写整数数量'); return }
     if (pendingLocLooseBox.bookQty != null && n > pendingLocLooseBox.bookQty + 1e-9) {
-      setLocLooseBoxQtyError(`实盘数量不能大于账面数 ${pendingLocLooseBox.bookQty}（若盘盈请联系 ERP 调整）`)
+      setLocLooseBoxQtyError(`实盘数量不能大于账面数 ${pendingLocLooseBox.bookQty}（若实物多于账面，请使用「登记盘盈建标」新建条码）`)
       return
     }
     const rounded = roundQuantity(n)
@@ -706,10 +872,14 @@ function CheckWork({ checkId }: { checkId: number }) {
       if (s.bookQty != null && n > s.bookQty + 1e-9) { err(`${s.barcode} 实盘数量不能大于账面数 ${s.bookQty}`); return }
     }
     const requestBody = {
-      scans: inScopeList.map((s) => (
-        s.individual ? { barcode: s.barcode } : { barcode: s.barcode, countedQty: roundQuantity(Number(s.countedQtyText.trim())) }
-      )),
+      scans: inScopeList.map(s => ({
+        barcode: s.barcode,
+        expectedScanVersion: originalScansRef.current?.byBarcode.get(s.barcode.toUpperCase())
+          ?? (s.locationMismatch && originalScansRef.current?.countedZero.has(s.productId) ? 'zero' : undefined),
+        ...(!s.individual && { countedQty: roundQuantity(Number(s.countedQtyText.trim())) }),
+      })),
     }
+    const expectedFormalVersion = activeLocFormalVersionRef.current ?? 'empty'
     locSaveAction.run(
       (requestKey, config, metadata) => saveCheckLocationScansApi(
         checkId,
@@ -717,10 +887,134 @@ function CheckWork({ checkId }: { checkId: number }) {
         (metadata!.requestBody as typeof requestBody).scans,
         requestKey,
         config,
+        (metadata!.expectedFormalVersion as string | null | undefined) ?? null,
       ),
-      { checkId, locationId: activeLocation.id, locationCode: activeLocation.code, requestBody },
-    ).catch((e: unknown) => err(formatPdaErrorMessage((e as { message?: string })?.message, '库位盘点提交失败，请重试')))
-  }, [activeLocation, allowDecimalOf, checkId, err, locSaveAction, locScanned])
+      { checkId, locationId: activeLocation.id, locationCode: activeLocation.code, requestBody, expectedFormalVersion },
+    ).catch(async (e: unknown) => {
+      const code = (e as { code?: string })?.code
+      if (code === 'FORMAL_SCANS_CHANGED') {
+        const refreshed = await refetch()
+        const freshLoc = (refreshed.data?.scopeLocations ?? []).find(l => l.id === activeLocation.id)
+        if (refreshed.isError || !refreshed.data) {
+          err('未能刷新盘点记录，已保留输入，请重试')
+          return
+        }
+        const updatedLocation = freshLoc ?? { ...activeLocation, formalVersion: 'empty', expectedContainers: [] }
+        originalScansRef.current = scanVersions(refreshed.data.items)
+        activeLocFormalVersionRef.current = updatedLocation.formalVersion ?? 'empty'
+        setActiveLocation(updatedLocation)
+        setLocScanned(buildLocScannedList(updatedLocation, refreshed.data.items))
+        warn?.('同事刚刚更新了本库位盘点记录，已自动刷新最新清单，请核对后再提交')
+        return
+      }
+      err(formatPdaErrorMessage((e as { message?: string })?.message, '库位盘点提交失败，请重试'))
+    })
+  }, [activeLocation, allowDecimalOf, buildLocScannedList, checkId, err, locSaveAction, locScanned, warn, refetch])
+
+  const openSurplusDialogForItem = useCallback((item: ScanCheckItem) => {
+    setSurplusTargetItemId(item.id)
+    const firstLocCode = item.locations?.[0] ?? null
+    const matchedLoc = firstLocCode
+      ? (detail?.scopeLocations ?? []).find(l => l.code.toUpperCase() === firstLocCode.toUpperCase())
+      : (detail?.scopeLocations?.length === 1 ? detail.scopeLocations[0] : null)
+    setSurplusLocation(matchedLoc ? { id: matchedLoc.id, code: matchedLoc.code } : null)
+    setSurplusLocationLocked(false)
+    setSurplusLocInput(matchedLoc?.code ?? firstLocCode ?? '')
+    setSurplusQtyInput('')
+    setSurplusRemark('')
+    setSurplusError(null)
+    setSurplusDialogOpen(true)
+  }, [detail?.scopeLocations])
+
+  const openSurplusDialogForLocation = useCallback((loc: ScanCheckScopeLocation) => {
+    const defaultItemId = detail?.items?.[0]?.id ?? null
+    setSurplusTargetItemId(defaultItemId)
+    setSurplusLocation({ id: loc.id, code: loc.code })
+    setSurplusLocationLocked(true)
+    setSurplusLocInput(loc.code)
+    setSurplusQtyInput('')
+    setSurplusRemark('')
+    setSurplusError(null)
+    setSurplusDialogOpen(true)
+  }, [detail?.items])
+
+  const submitSurplus = useCallback(async () => {
+    if (!detail || surplusBusy) return
+    const targetItem = detail.items.find(i => i.id === surplusTargetItemId)
+    if (!targetItem) {
+      setSurplusError('请选择盘盈对应的商品')
+      return
+    }
+    const allowDecimal = allowDecimalOf(targetItem.productId)
+    const rawQty = surplusQtyInput.trim()
+    if (!rawQty) {
+      setSurplusError('请输入盘盈建标数量')
+      return
+    }
+    const precisionErr = quantityInputError(rawQty, !allowDecimal)
+    if (precisionErr) {
+      setSurplusError(precisionErr)
+      return
+    }
+    const n = Number(rawQty)
+    if (!Number.isFinite(n) || n <= 0) {
+      setSurplusError('盘盈建标数量必须大于 0')
+      return
+    }
+    if (!allowDecimal && !Number.isInteger(n)) {
+      setSurplusError('该商品只允许填写整数数量')
+      return
+    }
+
+    setSurplusBusy(true)
+    setSurplusError(null)
+    try {
+      let resolvedLoc = surplusLocation
+      const locCodeText = surplusLocInput.trim()
+      if (!resolvedLoc || (!surplusLocationLocked && resolvedLoc.code.toUpperCase() !== locCodeText.toUpperCase())) {
+        if (!locCodeText) {
+          setSurplusError('请输入或扫描盘盈所在库位码')
+          return
+        }
+        const localHit = (detail.scopeLocations ?? []).find(l => l.code.toUpperCase() === locCodeText.toUpperCase())
+        if (localHit) {
+          resolvedLoc = { id: localHit.id, code: localHit.code }
+        } else {
+          const remoteLoc = await getLocationByCodeApi(locCodeText, { skipGlobalError: true })
+          if (!remoteLoc) {
+            setSurplusError(`未找到库位 ${locCodeText}，请核对库位码`)
+            return
+          }
+          if (remoteLoc.warehouseId != null && Number(remoteLoc.warehouseId) !== Number(detail.warehouseId)) {
+            setSurplusError(`库位 ${remoteLoc.code} 不属于当前盘点仓库`)
+            return
+          }
+          resolvedLoc = { id: remoteLoc.id, code: remoteLoc.code }
+        }
+      }
+
+      const res = await registerCheckSurplusApi(checkId, targetItem.id, {
+        locationId: resolvedLoc.id,
+        qty: roundQuantity(n),
+        remark: surplusRemark.trim() || undefined,
+      })
+      if (res.printJobId != null) {
+        setRecentSurplusPrintJobIds(prev => ({
+          ...prev,
+          [targetItem.id]: [...new Set([...(prev[targetItem.id] ?? []), res.printJobId!])],
+        }))
+      }
+      setSurplusDialogOpen(false)
+      setSurplusQtyInput('')
+      setSurplusRemark('')
+      ok(`已登记盘盈新条码 ${res.barcode}（${formatQty(res.qty)}${targetItem.unit} · ${res.locationCode}），请打印贴标并复扫确认`)
+      await refetch()
+    } catch (e: unknown) {
+      setSurplusError(formatPdaActionError(e, '登记盘盈建标失败，请重试'))
+    } finally {
+      setSurplusBusy(false)
+    }
+  }, [allowDecimalOf, checkId, detail, ok, refetch, surplusBusy, surplusLocInput, surplusLocation, surplusLocationLocked, surplusQtyInput, surplusRemark, surplusTargetItemId])
 
   const uncountedLooseBoxes = useMemo(
     () => scanned.filter(s => s.isLooseBox && s.countedQtyText.trim() === ''),
@@ -730,11 +1024,18 @@ function CheckWork({ checkId }: { checkId: number }) {
     () => locScanned.filter(s => !s.outOfScope && s.isLooseBox && s.countedQtyText.trim() === ''),
     [locScanned],
   )
-  const totalCounted = useMemo(() => roundQuantity(scanned.reduce((sum, s) => sum + (s.countedQtyText.trim() === '' ? 0 : s.countedQty), 0)), [scanned])
-  const diffPreview = useMemo(() => {
-    if (!activeItem) return null
-    return roundQuantity(totalCounted - activeItem.bookQty)
-  }, [activeItem, totalCounted])
+  const activeSurplusEntries = useMemo(
+    () => liveActiveItem?.surplusEntries ?? [],
+    [liveActiveItem?.surplusEntries],
+  )
+  const activeSurplusTotal = useMemo(
+    () => roundQuantity(activeSurplusEntries.reduce((sum, s) => sum + Number(s.qty || 0), 0)),
+    [activeSurplusEntries],
+  )
+  const totalCounted = useMemo(
+    () => roundQuantity(scanned.reduce((sum, s) => sum + (s.countedQtyText.trim() === '' ? 0 : s.countedQty), 0) + activeSurplusTotal),
+    [activeSurplusTotal, scanned],
+  )
 
   const recoveryNotice = <PdaCriticalActionNotice blockedReason={saveAction.blockedReason} pendingRecord={saveAction.pendingRecord}
     confirming={saveAction.confirming} phase={saveAction.phase} phaseMessage={saveAction.phaseMessage} lastErrorMessage={saveAction.lastErrorMessage}
@@ -760,6 +1061,113 @@ function CheckWork({ checkId }: { checkId: number }) {
     />
   )
 
+  const surplusTargetItem = detail.items.find(i => i.id === surplusTargetItemId) ?? null
+  const surplusAllowDecimal = surplusTargetItem ? allowDecimalOf(surplusTargetItem.productId) : true
+  const surplusDialog = surplusDialogOpen ? (
+    <PdaDialog
+      title="登记盘盈建标"
+      description="现场发现无码多出实物或盘盈余量时，新建待确认条码并打印贴标，复扫确认后随盘点落账生效。"
+      onDismiss={() => { if (!surplusBusy) { setSurplusDialogOpen(false); setSurplusError(null) } }}
+      footer={
+        <div className="flex gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="pda"
+            className="flex-1"
+            disabled={surplusBusy}
+            onClick={() => { setSurplusDialogOpen(false); setSurplusError(null) }}
+          >
+            取消
+          </Button>
+          <Button
+            type="button"
+            size="pda"
+            className="flex-1 font-semibold"
+            disabled={surplusBusy}
+            onClick={() => { void submitSurplus() }}
+          >
+            {surplusBusy ? '建标中…' : '确认建标'}
+          </Button>
+        </div>
+      }
+    >
+      <div className="space-y-3 text-xs">
+        {surplusLocationLocked ? (
+          <div className="space-y-1.5">
+            <label htmlFor="pda-surplus-item" className="block font-semibold text-foreground">盘盈商品</label>
+            <select
+              id="pda-surplus-item"
+              className="h-11 w-full rounded-lg border border-input bg-background px-2.5 text-sm text-foreground"
+              value={surplusTargetItemId ?? ''}
+              onChange={(e) => { setSurplusTargetItemId(Number(e.target.value) || null); setSurplusError(null) }}
+            >
+              {detail.items.map(it => (
+                <option key={it.id} value={it.id}>
+                  {it.productCode} · {it.productName}（{it.unit}）
+                </option>
+              ))}
+            </select>
+          </div>
+        ) : surplusTargetItem && (
+          <div className="rounded-xl border border-border bg-muted/40 px-3 py-2 space-y-0.5">
+            <p className="font-mono font-semibold text-foreground">{surplusTargetItem.productCode}</p>
+            <p className="text-foreground">{surplusTargetItem.productName}</p>
+          </div>
+        )}
+
+        <div className="space-y-1.5">
+          <label htmlFor="pda-surplus-loc" className="block font-semibold text-foreground">所在库位码</label>
+          <Input
+            id="pda-surplus-loc"
+            value={surplusLocInput}
+            disabled={surplusLocationLocked || surplusBusy}
+            placeholder="请输入或扫描库位码（如 A01-01）"
+            data-scanner-manual="true"
+            className="h-11 bg-background font-mono text-sm"
+            onChange={(e) => {
+              setSurplusLocInput(e.target.value)
+              setSurplusLocation(null)
+              if (surplusError) setSurplusError(null)
+            }}
+          />
+        </div>
+
+        <div className="space-y-1.5">
+          <label htmlFor="pda-surplus-qty" className="block font-semibold text-foreground">
+            盘盈数量{surplusTargetItem?.unit ? `（${surplusTargetItem.unit}）` : ''}
+          </label>
+          <Input
+            id="pda-surplus-qty"
+            quantity
+            {...pdaQuantityInput(surplusAllowDecimal)}
+            min={surplusAllowDecimal ? 0.01 : 1}
+            placeholder="请输入盘盈数量"
+            className="min-h-11 bg-background text-right font-mono text-base font-bold tabular-nums"
+            value={surplusQtyInput}
+            onChange={(e) => { setSurplusQtyInput(e.target.value); if (surplusError) setSurplusError(null) }}
+          />
+        </div>
+
+        <div className="space-y-1.5">
+          <label htmlFor="pda-surplus-remark" className="block font-semibold text-foreground">备注（可选）</label>
+          <Input
+            id="pda-surplus-remark"
+            value={surplusRemark}
+            placeholder="例如：货架深处无标散件"
+            data-scanner-manual="true"
+            className="h-11 bg-background text-xs"
+            onChange={(e) => setSurplusRemark(e.target.value)}
+          />
+        </div>
+
+        {surplusError && (
+          <p role="alert" className="text-xs font-medium text-destructive-ink">{surplusError}</p>
+        )}
+      </div>
+    </PdaDialog>
+  ) : null
+
   // ── 作业中（按库位模式）：扫描本库位全部在架条码并自动抓串位货 ──
   if (activeLocation) {
     const expectedList = activeLocation.expectedContainers ?? []
@@ -767,11 +1175,22 @@ function CheckWork({ checkId }: { checkId: number }) {
     const matchedExpectedCount = expectedList.filter((e) => scannedCodeSet.has(e.barcode.toUpperCase())).length
     const locMismatchCount = locScanned.filter((s) => s.locationMismatch).length
     const inScopeCount = locScanned.filter((s) => !s.outOfScope).length
+    const locSurplusList = detail.items.flatMap(it =>
+      (it.surplusEntries ?? [])
+        .filter(s => s.locationId === activeLocation.id)
+        .map(s => ({ ...s, productName: it.productName, unit: it.unit, itemId: it.id })),
+    )
+    const locSurplusPrintIds = [...new Set(
+      locSurplusList.flatMap(s => [
+        ...(s.printJobId != null ? [s.printJobId] : []),
+        ...(recentSurplusPrintJobIds[s.itemId] ?? []),
+      ]),
+    )]
     return (
       <div className="flex min-h-screen flex-col bg-background">
         <PdaHeader
           title={`库位 ${activeLocation.code}`}
-          subtitle={detail.checkNo}
+          subtitle={canUpdateCheck ? detail.checkNo : `只读 · ${detail.checkNo}`}
           progress={expectedList.length > 0 ? {
             current: matchedExpectedCount,
             total: expectedList.length,
@@ -792,7 +1211,7 @@ function CheckWork({ checkId }: { checkId: number }) {
               )}
             </div>
             {expectedList.length === 0 ? (
-              <p className="text-xs text-muted-foreground">系统记录本库位当前无本盘点单商品；若货架上有实物，直接扫码即可抓出串位货。</p>
+              <p className="text-xs text-muted-foreground">本库位暂无本盘点单商品。{canUpdateCheck && '扫描实物条码可识别串位货。'}</p>
             ) : (
               <div className="space-y-1.5">
                 {expectedList.map((ec) => {
@@ -825,7 +1244,7 @@ function CheckWork({ checkId }: { checkId: number }) {
             </div>
             {locScanned.length === 0 ? (
               <p className="py-5 text-center text-xs text-muted-foreground">
-                请扫描本库位货架上的全部库存条码（I…）和散件盒条码（B…）
+                {canUpdateCheck ? '请扫描本库位货架上的全部库存条码（I…）和散件盒条码（B…）' : '本库位暂无扫码记录'}
               </p>
             ) : (
               <div className="space-y-2">
@@ -858,15 +1277,17 @@ function CheckWork({ checkId }: { checkId: number }) {
                           </div>
                           <p className="text-xs text-muted-foreground">{s.productCode} · {s.productName}</p>
                         </div>
-                        <button
-                          type="button"
-                          aria-label={`移除 ${s.barcode}`}
-                          className="inline-flex min-h-9 min-w-9 shrink-0 items-center justify-center rounded-lg px-2 text-xs text-destructive-ink hover:bg-destructive/10"
-                          disabled={locSaveAction.submitBlocked}
-                          onClick={() => setLocScanned((prev) => prev.filter((x) => x.barcode !== s.barcode))}
-                        >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
+                        {canUpdateCheck && (
+                          <button
+                            type="button"
+                            aria-label={`移除 ${s.barcode}`}
+                            className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-lg px-2 text-xs text-destructive-ink hover:bg-destructive/10 disabled:opacity-40"
+                            disabled={locSaveAction.submitBlocked}
+                            onClick={() => removeLocScannedBox(s)}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        )}
                       </div>
                       {!s.outOfScope && !s.individual && (
                         <div className="flex items-center justify-between gap-2 border-t border-border/50 pt-2 text-xs">
@@ -874,18 +1295,16 @@ function CheckWork({ checkId }: { checkId: number }) {
                           <div className="flex items-center gap-2">
                             <Input
                               quantity
-                              type="number"
-                              inputMode={allowDecimal ? 'decimal' : 'numeric'}
+                              {...pdaQuantityInput(allowDecimal)}
                               min={0}
                               max={s.bookQty ?? undefined}
-                              step={qtyStep(allowDecimal)}
                               placeholder={s.isLooseBox ? '请清点输入' : undefined}
-                              data-scanner-manual="true"
                               aria-label={`${s.barcode} 库位实盘数量`}
-                              className="min-h-10 w-24 bg-background text-right font-mono text-sm font-semibold tabular-nums"
-                              disabled={locSaveAction.submitBlocked}
+                              className="min-h-11 w-24 bg-background text-right font-mono text-sm font-semibold tabular-nums"
+                              disabled={locSaveAction.submitBlocked || !canUpdateCheck}
                               value={s.countedQtyText}
                               onChange={(e) => {
+                                if (locSaveAction.submitBlocked || !canUpdateCheck) return
                                 const text = e.target.value
                                 const v = text.trim() === '' ? 0 : Number(text)
                                 setLocScanned((prev) => prev.map((x) => x.barcode === s.barcode ? { ...x, countedQtyText: text, countedQty: Number.isFinite(v) ? v : 0 } : x))
@@ -901,31 +1320,69 @@ function CheckWork({ checkId }: { checkId: number }) {
               </div>
             )}
           </PdaCard>
+
+          {Number(detail.status) === 1 && canUpdateCheck && (
+            <PdaCard padding="sm" className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-sm font-semibold text-foreground tabular-nums">本库位盘盈建标（{locSurplusList.length}）</p>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="min-h-11"
+                  onClick={() => openSurplusDialogForLocation(activeLocation)}
+                >
+                  <Plus className="mr-1 h-3.5 w-3.5" aria-hidden="true" />
+                  登记盘盈建标
+                </Button>
+              </div>
+              {locSurplusPrintIds.length > 0 && (
+                <PdaManualPrintButton jobIds={locSurplusPrintIds} label="打印本库位盘盈条码标签" />
+              )}
+              {locSurplusList.length === 0 ? (
+                <p className="text-xs text-muted-foreground">若本库位发现无条码或超出账面的实物，可点击上方登记盘盈建标，打印贴标后再用下方扫码框复扫确认。</p>
+              ) : (
+                <div className="space-y-1.5">
+                  {locSurplusList.map(s => (
+                    <div key={s.id} className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/20 px-2.5 py-2 text-xs">
+                      <div className="min-w-0">
+                        <p className="font-mono font-semibold text-foreground">{s.barcode}</p>
+                        <p className="text-muted-foreground tabular-nums">{s.productName} · {formatQty(s.qty)} {s.unit}</p>
+                      </div>
+                      <SoftStatusLabel label={s.labelConfirmedAt ? '已复扫' : '待复扫确认'} tone={s.labelConfirmedAt ? 'success' : 'warning'} />
+                    </div>
+                  ))}
+                </div>
+              )}
+            </PdaCard>
+          )}
         </div>
 
-        <PdaBottomBar>
-          <Button
-            size="pda"
-            className="w-full font-semibold tabular-nums"
-            disabled={locSaveAction.submitBlocked || locSaveAction.phase === 'submitting' || locChecking}
-            onClick={() => {
-              if (inScopeCount === 0 && expectedList.length > 0) setLocZeroConfirmOpen(true)
-              else void submitLocationScans()
-            }}
-          >
-            {locSaveAction.phase === 'submitting'
-              ? '提交中…'
-              : uncountedLocLooseBoxes.length > 0
-                ? `还有 ${uncountedLocLooseBoxes.length} 个散件盒待输入实盘数`
-                : `提交库位 ${activeLocation.code}（${inScopeCount} 个条码${locMismatchCount > 0 ? ` · ${locMismatchCount} 串位` : ''}）`}
-          </Button>
-          <PdaScanner
-            onScan={addLocationContainer}
-            placeholder={`扫描 ${activeLocation.code} 在架条码或散件盒`}
-            busy={locChecking}
-            disabled={locChecking || locSaveAction.submitBlocked || Boolean(pendingLocLooseBox)}
-          />
-        </PdaBottomBar>
+        {canUpdateCheck && (
+          <PdaBottomBar>
+            <Button
+              size="pda"
+              className="w-full font-semibold tabular-nums"
+              disabled={locSaveAction.submitBlocked || locSaveAction.phase === 'submitting' || locChecking}
+              onClick={() => {
+                if (inScopeCount === 0 && expectedList.length > 0) setLocZeroConfirmOpen(true)
+                else void submitLocationScans()
+              }}
+            >
+              {locSaveAction.phase === 'submitting'
+                ? '提交中…'
+                : uncountedLocLooseBoxes.length > 0
+                  ? `还有 ${uncountedLocLooseBoxes.length} 个散件盒待输入实盘数`
+                  : `提交库位 ${activeLocation.code}（${inScopeCount} 个条码${locMismatchCount > 0 ? ` · ${locMismatchCount} 串位` : ''}）`}
+            </Button>
+            <PdaScanner
+              onScan={addLocationContainer}
+              placeholder={`扫描 ${activeLocation.code} 在架条码或散件盒`}
+              busy={locChecking}
+              disabled={locChecking || locSaveAction.submitBlocked || Boolean(pendingLocLooseBox)}
+            />
+          </PdaBottomBar>
+        )}
 
         {pendingLocLooseBox && (
           <PdaDialog
@@ -953,18 +1410,15 @@ function CheckWork({ checkId }: { checkId: number }) {
                 <Input
                   id="pda-loc-loose-box-qty"
                   quantity
-                  type="number"
-                  inputMode={allowDecimalOf(pendingLocLooseBox.productId) ? 'decimal' : 'numeric'}
+                  {...pdaQuantityInput(allowDecimalOf(pendingLocLooseBox.productId))}
                   min={0}
                   max={pendingLocLooseBox.bookQty ?? undefined}
-                  step={qtyStep(allowDecimalOf(pendingLocLooseBox.productId))}
                   placeholder="请点此输入实盘数量"
-                  data-scanner-manual="true"
                   aria-label={`清点库位散件盒 ${pendingLocLooseBox.barcode} 实盘数量`}
                   className="min-h-12 bg-background text-right font-mono text-lg font-bold tabular-nums"
                   value={locLooseBoxQtyInput}
                   onChange={(e) => { setLocLooseBoxQtyInput(e.target.value); if (locLooseBoxQtyError) setLocLooseBoxQtyError(null) }}
-                  onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); confirmLocLooseBoxQty() } }}
+                  onKeyDown={(e) => { if (e.key === 'Enter' && !isComposingKey(e) && !e.repeat) { e.preventDefault(); confirmLocLooseBoxQty() } }}
                 />
                 {locLooseBoxQtyError && <p role="alert" className="text-xs font-medium text-destructive-ink">{locLooseBoxQtyError}</p>}
               </div>
@@ -999,16 +1453,25 @@ function CheckWork({ checkId }: { checkId: number }) {
             }
           />
         )}
+        {surplusDialog}
       </div>
     )
   }
 
   // ── 作业中：某商品逐只扫容器 ──
-  if (activeItem) {
-    const allowDecimal = allowDecimalOf(activeItem.productId)
-    const specLine = [activeItem.articleNumber, activeItem.spec, activeItem.color].filter(Boolean).join(' · ')
-    const locations = activeItem.locations ?? []
-    const isMatched = diffPreview === 0 && (scanned.length > 0 || activeItem.bookQty === 0)
+  if (activeItem && liveActiveItem) {
+    const activeItemView = liveActiveItem
+    const allowDecimal = allowDecimalOf(activeItemView.productId)
+    const specLine = [activeItemView.articleNumber, activeItemView.spec, activeItemView.color].filter(Boolean).join(' · ')
+    const locations = activeItemView.locations ?? []
+    const itemSurplusPrintIds = [...new Set([
+      ...activeSurplusEntries.map(s => s.printJobId).filter((id): id is number => id != null && id > 0),
+      ...(recentSurplusPrintJobIds[activeItemView.id] ?? []),
+    ])]
+    const zeroCount = scanned.length === 0 && activeSurplusEntries.length === 0
+    const displayQty = canUpdateCheck ? totalCounted : activeItemView.actualQty
+    const diffPreview = displayQty == null ? null : roundQuantity(displayQty - activeItemView.bookQty)
+    const isMatched = diffPreview === 0 && (!zeroCount || activeItemView.bookQty === 0)
     const diffTone = diffPreview == null || diffPreview === 0
       ? (isMatched ? 'bg-success/10 text-success-ink' : 'bg-muted/50 text-muted-foreground')
       : diffPreview > 0
@@ -1018,7 +1481,7 @@ function CheckWork({ checkId }: { checkId: number }) {
       <div className="flex min-h-screen flex-col bg-background">
         <PdaHeader
           title={activeItem.productCode || '盘点作业'}
-          subtitle={detail.checkNo}
+          subtitle={canUpdateCheck ? detail.checkNo : `只读 · ${detail.checkNo}`}
           progress={activeItem.bookContainerCount > 0 ? {
             current: Math.min(scanned.length, activeItem.bookContainerCount),
             total: activeItem.bookContainerCount,
@@ -1029,46 +1492,42 @@ function CheckWork({ checkId }: { checkId: number }) {
         />
         <PdaFlash flash={flash} />
 
-        {/* 商品与仓库上下文条 */}
-        <div className="w-full border-b border-border bg-muted/40">
-          <div className="mx-auto flex max-w-md flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs">
-            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-              {detail.warehouseName && (
-                <span className="rounded-md bg-primary/10 px-2 py-0.5 font-semibold text-primary">
-                  {detail.warehouseName}
-                </span>
-              )}
-              <span className="font-medium text-foreground [overflow-wrap:anywhere]">
-                {activeItem.productName}
-              </span>
-              {specLine && (
-                <span className="text-muted-foreground [overflow-wrap:anywhere]">· {specLine}</span>
-              )}
-            </div>
-            <span className="shrink-0 font-medium tabular-nums text-muted-foreground">
-              条码 {scanned.length} / {activeItem.bookContainerCount}
-            </span>
-          </div>
-        </div>
-
         <div className="max-w-md mx-auto flex-1 space-y-3 overflow-y-auto px-4 py-3.5 w-full">
           {recoveryNotice}
 
-          {/* 盘点实盘 / 账面 / 差异概览卡 */}
+          {/* 盘点商品信息与实盘 / 账面 / 差异概览卡 */}
           <PdaCard padding="sm" className="space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-2 text-xs">
+              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                {detail.warehouseName && (
+                  <span className="rounded-md bg-primary/10 px-2 py-0.5 font-semibold text-info-ink">
+                    {detail.warehouseName}
+                  </span>
+                )}
+                <span className="font-medium text-foreground [overflow-wrap:anywhere]">
+                  {activeItem.productName}
+                </span>
+                {specLine && (
+                  <span className="text-muted-foreground [overflow-wrap:anywhere]">· {specLine}</span>
+                )}
+              </div>
+              <span className="shrink-0 font-medium tabular-nums text-muted-foreground">
+                条码 {scanned.length} / {activeItem.bookContainerCount}
+              </span>
+            </div>
             <div className="grid grid-cols-3 gap-2 text-center tabular-nums">
               <div className="rounded-xl bg-primary/10 px-2 py-2">
-                <p className="text-xs text-primary/80">实盘{activeItem.unit ? ` (${activeItem.unit})` : ''}</p>
-                <p className="mt-0.5 text-base font-bold text-primary">{formatQty(totalCounted)}</p>
+                <p className="text-xs text-info-ink">实盘{activeItem.unit ? ` (${activeItem.unit})` : ''}</p>
+                <p className="mt-0.5 text-base font-bold text-info-ink">{displayQty == null ? '待盘' : formatQty(displayQty)}</p>
               </div>
               <div className="rounded-xl bg-muted/50 px-2 py-2">
                 <p className="text-xs text-muted-foreground">账面{activeItem.unit ? ` (${activeItem.unit})` : ''}</p>
                 <p className="mt-0.5 text-base font-bold text-foreground">{formatQty(activeItem.bookQty)}</p>
               </div>
               <div className={`rounded-xl px-2 py-2 ${diffTone}`}>
-                <p className="text-xs opacity-80">差异</p>
+                <p className="text-xs">差异</p>
                 <p className="mt-0.5 text-base font-bold">
-                  {diffPreview == null || diffPreview === 0
+                  {diffPreview == null ? '待核' : diffPreview === 0
                     ? (isMatched ? '持平' : '0')
                     : `${diffPreview > 0 ? '+' : ''}${formatQty(diffPreview)}`}
                 </p>
@@ -1092,10 +1551,53 @@ function CheckWork({ checkId }: { checkId: number }) {
               </div>
             )}
 
-            <p className="text-xs leading-5 text-muted-foreground">
-              未扫条码将判为盘亏，请扫齐在架实物；整件默认账面数（少货可改），散件盒须现场清点并手动输入实盘数量。
-            </p>
+            {canUpdateCheck && (
+              <p className="text-xs leading-5 text-muted-foreground">
+                请扫齐在架实物，未扫条码将计入盘亏。整件默认账面数，散件盒须清点后输入。无码实物或超账面盘盈可登记建标。
+              </p>
+            )}
+            {Number(detail.status) === 1 && canUpdateCheck && (
+              <div className="border-t border-border/60 pt-2.5">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="min-h-11 h-auto w-full whitespace-normal"
+                  onClick={() => openSurplusDialogForItem(liveActiveItem)}
+                >
+                  <Plus className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
+                  登记盘盈建标
+                </Button>
+              </div>
+            )}
           </PdaCard>
+
+          {activeSurplusEntries.length > 0 && (
+            <PdaCard padding="sm" className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-sm font-semibold text-foreground tabular-nums">已登记盘盈建标（{activeSurplusEntries.length}）</p>
+                <span className="text-xs font-medium text-success-ink tabular-nums">
+                  +{formatQty(activeSurplusTotal)} {liveActiveItem.unit}
+                </span>
+              </div>
+              {itemSurplusPrintIds.length > 0 && (
+                <PdaManualPrintButton jobIds={itemSurplusPrintIds} label="打印盘盈新条码标签" />
+              )}
+              <div className="space-y-1.5">
+                {activeSurplusEntries.map(s => (
+                  <div key={s.id} className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/20 px-2.5 py-2 text-xs">
+                    <div className="min-w-0">
+                      <p className="font-mono font-semibold text-foreground">{s.barcode}</p>
+                      <p className="text-muted-foreground tabular-nums">
+                        {formatQty(s.qty)} {liveActiveItem.unit} · 库位 {s.locationCode}
+                      </p>
+                    </div>
+                    <SoftStatusLabel label={s.labelConfirmedAt ? '已复扫' : '待复扫确认'} tone={s.labelConfirmedAt ? 'success' : 'warning'} />
+                  </div>
+                ))}
+              </div>
+            </PdaCard>
+          )}
 
           {/* 已扫条码清单卡 */}
           <PdaCard padding="sm" className="space-y-2.5">
@@ -1119,8 +1621,8 @@ function CheckWork({ checkId }: { checkId: number }) {
                 <div className="mb-2 flex h-10 w-10 items-center justify-center rounded-full bg-muted text-muted-foreground">
                   <ScanSearch className="h-5 w-5" aria-hidden="true" />
                 </div>
-                <p className="text-sm font-medium text-foreground">等待扫描在架条码</p>
-                <p className="mt-1 text-xs text-muted-foreground">请用扫码枪逐个扫描库存条码或散件盒条码</p>
+                <p className="text-sm font-medium text-foreground">{canUpdateCheck ? '等待扫描在架条码' : '本商品暂无扫码记录'}</p>
+                {canUpdateCheck && <p className="mt-1 text-xs text-muted-foreground">请用扫码枪逐个扫描库存条码或散件盒条码</p>}
               </div>
             ) : (
               <div className="space-y-2">
@@ -1160,16 +1662,18 @@ function CheckWork({ checkId }: { checkId: number }) {
                             </span>
                           )}
                         </div>
-                        <button
-                          type="button"
-                          aria-label={`移除 ${s.barcode}`}
-                          className="inline-flex min-h-9 min-w-9 shrink-0 items-center justify-center gap-1 rounded-lg px-2 text-xs text-destructive-ink hover:bg-destructive/10 active:bg-destructive/15 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                          disabled={saveAction.submitBlocked}
-                          onClick={() => { if (!saveAction.submitBlocked) setScanned(prev => prev.filter(x => x.barcode !== s.barcode)) }}
-                        >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>移除</span>
-                        </button>
+                        {canUpdateCheck && (
+                          <button
+                            type="button"
+                            aria-label={`移除 ${s.barcode}`}
+                            className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center gap-1 rounded-lg px-2 text-xs text-destructive-ink hover:bg-destructive/10 active:bg-destructive/15 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                            disabled={saveAction.submitBlocked}
+                            onClick={() => removeItemScannedBox(s)}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>移除</span>
+                          </button>
+                        )}
                       </div>
 
                       <div className="flex items-center justify-between gap-2 border-t border-border/50 pt-2 text-xs text-muted-foreground">
@@ -1183,21 +1687,18 @@ function CheckWork({ checkId }: { checkId: number }) {
                             <div className="flex items-center gap-2">
                               <Input
                                 quantity
-                                type="number"
-                                inputMode={allowDecimal ? 'decimal' : 'numeric'}
+                                {...pdaQuantityInput(allowDecimal)}
                                 min={0}
                                 max={s.bookQty ?? undefined}
-                                step={qtyStep(allowDecimal)}
                                 placeholder={s.isLooseBox ? '请清点输入' : undefined}
-                                data-scanner-manual="true"
                                 aria-label={`${s.barcode} 实盘数量`}
-                                className={`min-h-10 w-28 bg-background text-right font-mono text-base font-semibold tabular-nums ${
+                                className={`min-h-11 w-28 bg-background text-right font-mono text-base font-semibold tabular-nums ${
                                   isUncountedLoose ? 'border-warning focus-visible:ring-warning' : ''
                                 }`}
-                                disabled={saveAction.submitBlocked}
+                                disabled={saveAction.submitBlocked || !canUpdateCheck}
                                 value={s.countedQtyText}
                                 onChange={e => {
-                                  if (saveAction.submitBlocked) return
+                                  if (saveAction.submitBlocked || !canUpdateCheck) return
                                   const text = e.target.value
                                   const v = text.trim() === '' ? 0 : Number(text)
                                   setScanned(prev => prev.map(x => x.barcode === s.barcode ? { ...x, countedQtyText: text, countedQty: Number.isFinite(v) ? v : 0 } : x))
@@ -1218,29 +1719,37 @@ function CheckWork({ checkId }: { checkId: number }) {
           </PdaCard>
         </div>
 
-        <PdaBottomBar>
-          <Button
-            size="pda"
-            className="w-full font-semibold tabular-nums"
-            disabled={saveAction.submitBlocked || saveAction.phase === 'submitting' || checking}
-            onClick={() => {
-              if (scanned.length === 0) setZeroSubmitConfirmOpen(true)
-              else void submit()
-            }}
-          >
-            {saveAction.phase === 'submitting'
-              ? '提交中…'
-              : uncountedLooseBoxes.length > 0
-                ? `还有 ${uncountedLooseBoxes.length} 个散件盒待输入实盘数`
-                : `提交本商品（${scanned.length} 个条码 / 实盘 ${formatQty(totalCounted)}）`}
-          </Button>
-          <PdaScanner
-            onScan={addContainer}
-            placeholder="扫描在架库存条码或散件盒条码"
-            busy={checking}
-            disabled={checking || saveAction.submitBlocked || Boolean(pendingLooseBox)}
-          />
-        </PdaBottomBar>
+        {canUpdateCheck && (
+          <PdaBottomBar>
+            {zeroCount && activeItemView.bookContainerCount > 0 && (
+              <p className="text-center text-xs font-medium tabular-nums text-warning-ink" role="status">
+                未扫 {activeItemView.bookContainerCount} 个条码，账面 {formatQty(activeItemView.bookQty)} {activeItemView.unit}，按 0 提交将计入盘亏
+              </p>
+            )}
+            <Button
+              size="pda"
+              variant={zeroCount ? 'outline' : 'default'}
+              className="w-full font-semibold tabular-nums"
+              disabled={saveAction.submitBlocked || saveAction.phase === 'submitting' || checking}
+              onClick={() => {
+                if (zeroCount) setZeroSubmitConfirmOpen(true)
+                else void submit()
+              }}
+            >
+              {saveAction.phase === 'submitting'
+                ? '提交中…'
+                : uncountedLooseBoxes.length > 0
+                  ? `还有 ${uncountedLooseBoxes.length} 个散件盒待输入实盘数`
+                  : zeroCount ? '核对零实盘' : `提交本商品（${scanned.length} 个条码 / 实盘 ${formatQty(totalCounted)}）`}
+            </Button>
+            <PdaScanner
+              onScan={addContainer}
+              placeholder="扫描在架条码 / 散件盒 / 复扫盘盈新条码"
+              busy={checking}
+              disabled={checking || saveAction.submitBlocked || Boolean(pendingLooseBox)}
+            />
+          </PdaBottomBar>
+        )}
         {pendingLooseBox && (
           <PdaDialog
             title={`清点散件盒 ${pendingLooseBox.barcode}`}
@@ -1289,13 +1798,10 @@ function CheckWork({ checkId }: { checkId: number }) {
                 <Input
                   id="pda-loose-box-qty"
                   quantity
-                  type="number"
-                  inputMode={allowDecimal ? 'decimal' : 'numeric'}
+                  {...pdaQuantityInput(allowDecimal)}
                   min={0}
                   max={pendingLooseBox.bookQty ?? undefined}
-                  step={qtyStep(allowDecimal)}
                   placeholder="请点此输入实盘数量"
-                  data-scanner-manual="true"
                   aria-label={`清点散件盒 ${pendingLooseBox.barcode} 实盘数量`}
                   className="min-h-12 bg-background text-right font-mono text-lg font-bold tabular-nums"
                   value={looseBoxQtyInput}
@@ -1304,7 +1810,7 @@ function CheckWork({ checkId }: { checkId: number }) {
                     if (looseBoxQtyError) setLooseBoxQtyError(null)
                   }}
                   onKeyDown={e => {
-                    if (e.key === 'Enter') {
+                    if (e.key === 'Enter' && !isComposingKey(e) && !e.repeat) {
                       e.preventDefault()
                       confirmLooseBoxQty()
                     }
@@ -1370,6 +1876,7 @@ function CheckWork({ checkId }: { checkId: number }) {
             }
           />
         )}
+        {surplusDialog}
       </div>
     )
   }
@@ -1378,37 +1885,28 @@ function CheckWork({ checkId }: { checkId: number }) {
   const allItems = detail.items
   const pendingItems = allItems.filter(it => it.actualQty == null)
   const doneItems = allItems.filter(it => it.actualQty != null)
+  const unconfirmedSurplusTotal = allItems.reduce(
+    (sum, it) => sum + (it.surplusEntries ?? []).filter(s => !s.labelConfirmedAt).length,
+    0,
+  )
   const allScanned = allItems.length > 0 && pendingItems.length === 0
-  const effectiveTab = itemTab === 'pending' && allScanned ? 'all' : itemTab
-  const visibleItems = effectiveTab === 'pending'
-    ? pendingItems
-    : effectiveTab === 'done'
-      ? doneItems
-      : allItems
 
   const openItemScan = (it: ScanCheckItem) => {
     if (saveAction.submitBlocked) return
+    activeItemFormalVersionRef.current = it.formalVersion ?? 'empty'
     setActiveItem(it)
     setPendingLooseBox(null)
     setLooseBoxQtyInput('')
     setLooseBoxQtyError(null)
     // 断点续扫：回显已扫集（整行替换语义要求带全量重提交）
-    setScanned(it.scans.map(s => ({
-      barcode: s.barcode,
-      individual: s.individual,
-      isLooseBox: s.containerKind === 'plastic_box' || /^B/i.test(s.barcode),
-      locationCode: s.locationCode ?? null,
-      bookQty: s.containerBookQty ?? null,
-      countedQty: s.countedQty,
-      countedQtyText: String(s.countedQty),
-    })))
+    setScanned(buildItemScannedList(it))
   }
 
   return (
     <div className="flex min-h-screen flex-col bg-background">
       <PdaHeader
         title={detail.checkNo}
-        subtitle={detail.warehouseName}
+        subtitle={canUpdateCheck || (Number(detail.status) === 5 && canSubmitCheck) ? detail.warehouseName : `只读 · ${detail.warehouseName}`}
         onBack={() => navigate('/pda/stockcheck')}
         progress={allItems.length > 0 ? {
           current: doneItems.length,
@@ -1453,10 +1951,10 @@ function CheckWork({ checkId }: { checkId: number }) {
               <CircleCheck className="mt-0.5 h-4 w-4 shrink-0 text-success-ink" aria-hidden="true" />
               <div className="min-w-0 text-xs">
                 <p className="font-semibold text-success-ink">本盘点单已全部扫完</p>
-                <p className="mt-0.5 text-muted-foreground">等待 ERP 核对提交；如需复查可点下方商品重扫。</p>
+                <p className="mt-0.5 text-muted-foreground">{canUpdateCheck ? '等待 ERP 核对提交，如需复查可点下方商品重扫。' : '可点下方商品查看盘点记录。'}</p>
               </div>
             </div>
-            <Button size="sm" variant="outline" className="shrink-0" onClick={() => navigate('/pda/stockcheck')}>
+            <Button size="sm" variant="outline" className="min-h-11 shrink-0" onClick={() => navigate('/pda/stockcheck')}>
               返回
             </Button>
           </div>
@@ -1465,17 +1963,19 @@ function CheckWork({ checkId }: { checkId: number }) {
         {workMode === 'location' && allItems.length > 0 ? (
           <div className="space-y-2.5">
             <p className="text-xs leading-5 text-muted-foreground">
-              点选下方库位，或直接扫描货架库位条码进入盘点；扫到非本库位登记的实物时会自动标出「串位」。
+              {canUpdateCheck ? '选择库位或扫描库位码开始盘点，串位货会自动标出。' : '选择库位查看已扫条码和串位记录。'}
             </p>
             {(detail.scopeLocations ?? []).length === 0 ? (
               <PdaCard>
                 <p className="py-6 text-center text-xs text-muted-foreground">
-                  当前盘点商品暂无登记库位，请直接用下方扫码框扫库位条码进入，或切换至「按商品」模式。
+                  {canUpdateCheck ? '暂无登记库位，可扫库位码进入或切换至「按商品」。' : '暂无登记库位，可切换至「按商品」查看。'}
                 </p>
               </PdaCard>
             ) : (
               (detail.scopeLocations ?? []).map((loc) => {
-                const scannedHere = detail.items.flatMap((it) => it.scans).filter((s) => s.scannedLocationId === loc.id)
+                const scannedHere = detail.items.flatMap((it) => it.scans).filter((s) => (
+                  s.scannedLocationId === loc.id || (s.scannedLocationId == null && s.containerLocationId === loc.id)
+                ))
                 const mismatchHere = scannedHere.filter((s) => s.locationMismatch).length
                 return (
                   <button
@@ -1494,7 +1994,7 @@ function CheckWork({ checkId }: { checkId: number }) {
                         {mismatchHere > 0 && <SoftStatusLabel label={`串位 ${mismatchHere}`} tone="warning" />}
                       </div>
                       <span className="shrink-0 text-xs font-semibold text-primary">
-                        {scannedHere.length > 0 ? '复扫 →' : '扫本位 →'}
+                        {!canUpdateCheck ? '查看进度 →' : scannedHere.length > 0 ? '复扫 →' : '扫本位 →'}
                       </span>
                     </div>
                     <p className="mt-1.5 text-xs text-muted-foreground tabular-nums">
@@ -1507,19 +2007,6 @@ function CheckWork({ checkId }: { checkId: number }) {
           </div>
         ) : (
         <>
-        {allItems.length > 0 && (
-          <PdaSegmentedControl
-            ariaLabel="商品盘点状态筛选"
-            value={effectiveTab}
-            onChange={setItemTab}
-            options={[
-              { value: 'pending', label: `待盘 (${pendingItems.length})` },
-              { value: 'done', label: `已盘 (${doneItems.length})` },
-              { value: 'all', label: `全部 (${allItems.length})` },
-            ]}
-          />
-        )}
-
         {allItems.length === 0 && (
           <PdaEmptyCard
             icon={<ScanSearch className="h-12 w-12 text-muted-foreground" />}
@@ -1528,104 +2015,158 @@ function CheckWork({ checkId }: { checkId: number }) {
           />
         )}
 
-        {allItems.length > 0 && visibleItems.length === 0 && (
-          <PdaCard>
-            <p className="py-6 text-center text-xs text-muted-foreground">
-              {effectiveTab === 'done' ? '暂无已盘商品，请先选择待盘商品扫码。' : '当前分类暂无商品。'}
-            </p>
-          </PdaCard>
-        )}
-
-        <div className="space-y-2.5">
-          {visibleItems.map(it => {
-            const done = it.actualQty != null
-            const diff = done && it.actualQty != null ? roundQuantity(it.actualQty - it.bookQty) : 0
-            const specLine = [it.articleNumber, it.spec, it.color].filter(Boolean).join(' / ')
-            const locations = it.locations ?? []
-            const shownLocations = locations.slice(0, 3)
-            const extraLocCount = Math.max(0, locations.length - shownLocations.length)
-            return (
-              <button
-                key={it.id}
-                type="button"
-                disabled={saveAction.submitBlocked}
-                onClick={() => openItemScan(it)}
-                className={`block w-full rounded-2xl border p-3.5 text-left transition-all motion-reduce:transition-none hover:border-primary/40 motion-safe:active:scale-[0.99] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-                  done ? 'border-success/30 bg-success/5' : 'border-border bg-card'
-                }`}
-              >
-                <div className="space-y-2 text-left">
-                  <div className="flex items-start justify-between gap-2.5">
-                    <div className="min-w-0 flex-1 space-y-0.5">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-mono text-sm font-bold text-foreground [overflow-wrap:anywhere]">
-                          {it.productCode}
-                        </span>
-                        {done ? (
-                          <SoftStatusLabel
-                            label={diff === 0 ? '账实一致' : (diff > 0 ? `盘盈 +${formatQty(diff)}` : `盘亏 ${formatQty(diff)}`)}
-                            tone={diff === 0 ? 'success' : 'warning'}
-                          />
-                        ) : (
+        {pendingItems.length > 0 && (
+          <div className="space-y-2.5">
+            {pendingItems.map(it => {
+              const specLine = [it.articleNumber, it.spec, it.color].filter(Boolean).join(' / ')
+              const locations = it.locations ?? []
+              const shownLocations = locations.slice(0, 3)
+              const extraLocCount = Math.max(0, locations.length - shownLocations.length)
+              return (
+                <button
+                  key={it.id}
+                  type="button"
+                  disabled={saveAction.submitBlocked}
+                  onClick={() => openItemScan(it)}
+                  className="block w-full rounded-2xl border border-border bg-card p-3.5 text-left transition-all motion-reduce:transition-none hover:border-primary/40 motion-safe:active:scale-[0.99] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <div className="space-y-2 text-left">
+                    <div className="flex items-start justify-between gap-2.5">
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono text-sm font-bold text-foreground [overflow-wrap:anywhere]">
+                            {it.productCode}
+                          </span>
                           <SoftStatusLabel label="待盘" tone="draft" />
+                        </div>
+                        <p className="text-sm font-medium text-foreground [overflow-wrap:anywhere]">{it.productName}</p>
+                        {specLine && (
+                          <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{specLine}</p>
                         )}
                       </div>
-                      <p className="text-sm font-medium text-foreground [overflow-wrap:anywhere]">{it.productName}</p>
-                      {specLine && (
-                        <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{specLine}</p>
-                      )}
+                      <span className="shrink-0 pt-0.5 text-xs font-semibold text-primary">
+                        {canUpdateCheck ? '去扫码 →' : '查看进度 →'}
+                      </span>
                     </div>
-                    <span className="shrink-0 pt-0.5 text-xs font-semibold text-primary">
-                      {done ? '重扫 →' : '去扫码 →'}
-                    </span>
-                  </div>
 
-                  {shownLocations.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                      <MapPin className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
-                      {shownLocations.map(code => (
-                        <span key={code} className="rounded-md bg-muted px-1.5 py-0.5 font-mono font-medium text-foreground">
-                          {code}
-                        </span>
-                      ))}
-                      {extraLocCount > 0 && (
-                        <span className="text-muted-foreground">等 {locations.length} 个库位</span>
-                      )}
-                    </div>
-                  )}
-
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-muted/45 px-2.5 py-1.5 text-xs tabular-nums">
-                    {done ? (
-                      <>
-                        <span className="text-foreground">
-                          实盘 <strong className={diff === 0 ? 'text-success-ink' : 'text-warning-ink'}>{formatQty(it.actualQty!)}</strong> {it.unit}
-                          <span className="text-muted-foreground"> / 账面 {formatQty(it.bookQty)}</span>
-                        </span>
-                        <span className="text-muted-foreground">
-                          已扫 {it.scannedContainerCount}/{it.bookContainerCount} 条码
-                        </span>
-                      </>
-                    ) : (
-                      <>
-                        <span className="text-foreground">
-                          账面 <strong>{formatQty(it.bookQty)}</strong> {it.unit}
-                        </span>
-                        <span className="text-muted-foreground">
-                          {it.bookContainerCount} 个在库条码
-                          {(it.bookLooseBoxCount ?? 0) > 0 && `（含 ${it.bookLooseBoxCount} 散件盒）`}
-                        </span>
-                      </>
+                    {shownLocations.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                        <MapPin className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
+                        {shownLocations.map(code => (
+                          <span key={code} className="rounded-md bg-muted px-1.5 py-0.5 font-mono font-medium text-foreground">
+                            {code}
+                          </span>
+                        ))}
+                        {extraLocCount > 0 && (
+                          <span className="text-muted-foreground">等 {locations.length} 个库位</span>
+                        )}
+                      </div>
                     )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-muted/45 px-2.5 py-1.5 text-xs tabular-nums">
+                      <span className="text-foreground">
+                        账面 <strong>{formatQty(it.bookQty)}</strong> {it.unit}
+                      </span>
+                      <span className="text-muted-foreground">
+                        {it.bookContainerCount} 个在库条码
+                        {(it.bookLooseBoxCount ?? 0) > 0 && `（含 ${it.bookLooseBoxCount} 散件盒）`}
+                      </span>
+                    </div>
                   </div>
-                </div>
+                </button>
+              )
+            })}
+          </div>
+        )}
+
+        {doneItems.length > 0 && (
+          <div className="space-y-2 pt-1">
+            {!allScanned && (
+              <button
+                type="button"
+                aria-expanded={doneItemsOpen}
+                onClick={() => setDoneItemsOpen(v => !v)}
+                className="flex min-h-11 w-full items-center justify-between rounded-xl border border-border/70 bg-muted/40 px-3.5 py-2 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <span className="tabular-nums">{canUpdateCheck ? '已盘商品，点此复查重扫' : '已盘商品，查看进度'}（{doneItems.length} 种）</span>
+                {doneItemsOpen
+                  ? <ChevronUp className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  : <ChevronDown className="h-4 w-4 shrink-0" aria-hidden="true" />}
               </button>
-            )
-          })}
-        </div>
+            )}
+            {(allScanned || doneItemsOpen) && (
+              <div className="space-y-2.5">
+                {doneItems.map(it => {
+                  const diff = it.actualQty != null ? roundQuantity(it.actualQty - it.bookQty) : 0
+                  const specLine = [it.articleNumber, it.spec, it.color].filter(Boolean).join(' / ')
+                  const locations = it.locations ?? []
+                  const shownLocations = locations.slice(0, 3)
+                  const extraLocCount = Math.max(0, locations.length - shownLocations.length)
+                  return (
+                    <button
+                      key={it.id}
+                      type="button"
+                      disabled={saveAction.submitBlocked}
+                      onClick={() => openItemScan(it)}
+                      className="block w-full rounded-2xl border border-success/30 bg-success/5 p-3.5 text-left transition-all motion-reduce:transition-none hover:border-primary/40 motion-safe:active:scale-[0.99] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <div className="space-y-2 text-left">
+                        <div className="flex items-start justify-between gap-2.5">
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-mono text-sm font-bold text-foreground [overflow-wrap:anywhere]">
+                                {it.productCode}
+                              </span>
+                              <SoftStatusLabel
+                                label={diff === 0 ? '账实一致' : (diff > 0 ? `盘盈 +${formatQty(diff)}` : `盘亏 ${formatQty(diff)}`)}
+                                tone={diff === 0 ? 'success' : 'warning'}
+                              />
+                            </div>
+                            <p className="text-sm font-medium text-foreground [overflow-wrap:anywhere]">{it.productName}</p>
+                            {specLine && (
+                              <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{specLine}</p>
+                            )}
+                          </div>
+                          <span className="shrink-0 pt-0.5 text-xs font-semibold text-primary">
+                            {canUpdateCheck ? '重扫 →' : '查看进度 →'}
+                          </span>
+                        </div>
+
+                        {shownLocations.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                            <MapPin className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
+                            {shownLocations.map(code => (
+                              <span key={code} className="rounded-md bg-muted px-1.5 py-0.5 font-mono font-medium text-foreground">
+                                {code}
+                              </span>
+                            ))}
+                            {extraLocCount > 0 && (
+                              <span className="text-muted-foreground">等 {locations.length} 个库位</span>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-muted/45 px-2.5 py-1.5 text-xs tabular-nums">
+                          <span className="text-foreground">
+                            实盘 <strong className={diff === 0 ? 'text-success-ink' : 'text-warning-ink'}>{formatQty(it.actualQty!)}</strong> {it.unit}
+                            <span className="text-muted-foreground"> / 账面 {formatQty(it.bookQty)}</span>
+                          </span>
+                          <span className="text-muted-foreground">
+                            已扫 {it.scannedContainerCount}/{it.bookContainerCount} 条码
+                          </span>
+                        </div>
+                      </div>
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        )}
         </>
         )}
       </div>
-      {workMode === 'location' && allItems.length > 0 && (
+      {workMode === 'location' && allItems.length > 0 && Number(detail?.status) === 1 && canUpdateCheck && (
         <PdaBottomBar>
           <PdaScanner
             onScan={handleLocationCodeScan}
@@ -1633,6 +2174,58 @@ function CheckWork({ checkId }: { checkId: number }) {
             busy={locChecking}
             disabled={locChecking || locSaveAction.submitBlocked}
           />
+        </PdaBottomBar>
+      )}
+      {Number(detail?.status) === 1 && allItems.length > 0 && pendingItems.length === 0 && canUpdateCheck && (
+        <PdaBottomBar>
+          <Button
+            type="button"
+            size="pda"
+            className="w-full"
+            disabled={lifecycleBusy || unconfirmedSurplusTotal > 0}
+            onClick={async () => {
+              setLifecycleBusy(true)
+              try {
+                await requestCheckApprovalApi(checkId)
+                ok('已提交给 ERP 确认（无论有无差异均须 ERP 确认后再落账）')
+                navigate('/pda/stockcheck')
+              } catch (e: unknown) {
+                err(formatPdaActionError(e, '提交 ERP 确认失败，请重试'))
+              } finally {
+                setLifecycleBusy(false)
+              }
+            }}
+          >
+            {lifecycleBusy
+              ? '提交中…'
+              : unconfirmedSurplusTotal > 0
+                ? `还有 ${unconfirmedSurplusTotal} 个盘盈新条码未复扫确认`
+                : '提交 ERP 确认'}
+          </Button>
+        </PdaBottomBar>
+      )}
+      {Number(detail?.status) === 5 && canSubmitCheck && (
+        <PdaBottomBar>
+          <Button
+            type="button"
+            size="pda"
+            className="w-full"
+            disabled={lifecycleBusy}
+            onClick={async () => {
+              setLifecycleBusy(true)
+              try {
+                await submitCheckApi(checkId)
+                ok('盘点已执行落账，库存已同步')
+                navigate('/pda/stockcheck')
+              } catch (e: unknown) {
+                err(formatPdaActionError(e, '执行盘点落账失败，请重试'))
+              } finally {
+                setLifecycleBusy(false)
+              }
+            }}
+          >
+            {lifecycleBusy ? '执行落账中…' : 'ERP 已确认 · 执行盘点落账'}
+          </Button>
         </PdaBottomBar>
       )}
     </div>

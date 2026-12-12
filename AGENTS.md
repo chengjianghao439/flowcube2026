@@ -60,6 +60,8 @@
 - **停止数据库容器前核实际数据目录及其挂载方式**。tmpfs 停止即丢数据，先有可验证备份，或就不可恢复删除取得逐次明确确认。核查项见 `docs/local-preview-acceptance.md`「数据库停启与数据保全」。
 - **服务器 SSH 访问必须复用连接**（`-o ControlMaster=auto -o ControlPath=… -o ControlPersist=…`），并把多条只读查询合并进一次会话；反复新建短连接会被 sshd 限流（2026-09-19 实测：本机 IP 被限流数十分钟，同期 HTTPS 仍正常）
 - **改共用函数或路由契约后，发版前统一跑全量套件**（调用点补 `X-Client-Id`）；调试故障所需的最小验证可提前跑
+- **出库岗位互斥**。系统管理员保留全权。其余仅系统岗位 `preset_warehouse_reviewer` 可复核和装箱，该岗禁止拣货及管理拣货波次。同仓进度仍按查看权限开放。回归见 `npm run smoke:role-segregation-pda`。
+- **库存作业边界与库房岗位隔离铁律（1A+2B）**：ERP 禁止直改物理库存、已下架 `/warehouse-shipping`；所有物理容器/库存/在途变动路由必须同时挂 `pdaOnly`、`pdaSessionRequired()`（强制设备绑仓，禁 `warehouse_id=NULL`）与 `requirePdaExecution` / `requireAnyPdaExecution`（**系统管理员 `role_id=1` 拥有 ERP 与 PDA 最大权限**，其他非库房岗位须显式持有 `pda.warehouse.execute` 与对应执行权限）；废止入口（`admin/putaway`、`inventory/outbound`、`stockcheck/:id/items`、`adjustment-requests/:id/{approve,reject}`）返回 410；销售改单由 PDA 仅回报可否截停、ERP 确认生效/终止；盘点与期初核实均须经 `erpOnly` 保护的 ERP 审批（期初独立 `stock.init.approve`，支持 `6→2` 撤回批准恢复，不做双人互斥）后由 PDA 落账；多 PDA 同仓接续直接基于正式表写入与轮询刷新（盘点提交以 `expectedFormalVersion` 并发保护防覆盖，已移除中间换班暂存层与分拣单任务交接锁）；同仓只读查看解耦执行权限且 `/pda/pack/:id` 禁无权自动建箱；收货撤回须全容器逐箱核实，调拨在途容器须经 PDA 差异登记→ERP 审批→PDA 核销 → `npm run test:inventory-pda-boundary`、`npm run smoke:inventory-pda-boundary`、`npm run smoke:role-segregation-pda`
 - **返货出库全程不动应收账款**：`sale_return_out` 跳过复核/打包、走独立待出库列表、重复取消**幂等不 409**；状态 1/2 的退货应收**从未冲减**，故**既不冲减也不加回**（加回＝多收客户、再冲减＝少收客户）（详见 `docs/business-semantics.md`）
 
 ## 0.2 有守卫的规则

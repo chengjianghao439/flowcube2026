@@ -119,6 +119,12 @@ export interface SaleAdjustmentRequest {
   reviewedByName: string | null
   reviewedAt: string | null
   reviewRemark: string | null
+  pdaInterceptStatus?: number
+  pdaReportedBy?: number | null
+  pdaReportedByName?: string | null
+  pdaReportedAt?: string | null
+  pdaReportRemark?: string | null
+  pdaDeviceId?: number | null
   adjustmentId: number | null
   adjustmentNo: string | null
 }
@@ -131,6 +137,25 @@ export const submitSaleAdjustmentRequestApi = (saleOrderId: number, data: Omit<U
     skipGlobalError: true,
     ...(requestKey ? { headers: withRequestKeyHeaders(requestKey) } : {}),
   })
+
+export const confirmSaleAdjustmentRequestApi = (saleOrderId: number, requestId: number, remark?: string | null, requestKey?: string) =>
+  client.post<{
+    id: number
+    requestNo: string
+    saleOrderId: number
+    warehouseTaskId: number
+    status: number
+    adjustmentId: number | null
+    adjustmentNo: string | null
+    pending: boolean
+  }>(
+    `/sale/${saleOrderId}/adjustment-requests/${requestId}/confirm`,
+    remark ? { remark } : {},
+    {
+      skipGlobalError: true,
+      ...(requestKey ? { headers: withRequestKeyHeaders(requestKey) } : {}),
+    },
+  )
 
 export const cancelSaleAdjustmentRequestApi = (saleOrderId: number, requestId: number, requestKey?: string) =>
   client.post<{ id: number; requestNo: string; status: number; warehouseTaskId: number }>(

@@ -306,10 +306,13 @@ async function loadInboundRecentPrintJobs(taskId, thresholds = DEFAULT_INBOUND_T
   }))
 }
 
-async function findAll({ page = 1, pageSize = 20, keyword = '', status = null, productId = null, warehouseId = null, operatorId = null, startDate = null, endDate = null, remark = null, supplierId = null, scopeWarehouseIds = null }) {
+async function findAll({ page = 1, pageSize = 20, keyword = '', status = null, productId = null, warehouseId = null, operatorId = null, startDate = null, endDate = null, remark = null, supplierId = null, submittedOnly = false, scopeWarehouseIds = null }) {
   const { pageSize: ps, offset } = normalizePagination({ page, pageSize })
   const conds = ['t.deleted_at IS NULL']
   const params = []
+  if (submittedOnly) {
+    conds.push('t.submitted_at IS NOT NULL')
+  }
   if (keyword) {
     const like = `%${keyword}%`
     conds.push('(t.task_no LIKE ? OR t.purchase_order_no LIKE ?)')

@@ -46,11 +46,27 @@ function createHttpClient(baseUrl, options = {}) {
   const fetch = globalThis.fetch
   if (!fetch) throw new Error('Node 18+ with global fetch is required')
   const timeoutMs = Number(options.timeoutMs) || 0
+  // 旧套件用管理员令牌 + 默认作业员设备头。仅对此组合按操作使用真实岗位账号与对应会话。
+  // 显式传入作业员、复核员或管理员自己的会话时，不替换身份。
+  const pdaBridge = options.pdaBridge || null
 
   async function request(method, p, opts = {}) {
     const url = `${baseUrl}${p}`
     const headers = { ...opts.headers }
-    if (opts.token) headers.Authorization = `Bearer ${opts.token}`
+    let token = opts.token
+    if (
+      pdaBridge
+      && token
+      && pdaBridge.adminTokens.has(token)
+      && headers['X-PDA-Session'] === pdaBridge.warehousePdaSessionToken
+      && pdaBridge.warehouseToken
+    ) {
+      const reviewWrite = (method === 'POST' && /^\/api\/(?:scan-logs\/check|packages(?:\/\d+\/(?:add-item|remove-item|void))?)$/.test(p))
+        || (method === 'PUT' && /^\/api\/(?:packages\/\d+\/finish|warehouse-tasks\/\d+\/(?:check-done|pack-done))$/.test(p))
+      token = reviewWrite ? pdaBridge.reviewerToken : pdaBridge.warehouseToken
+      if (reviewWrite) headers['X-PDA-Session'] = pdaBridge.reviewerSession
+    }
+    if (token) headers.Authorization = `Bearer ${token}`
 
     let body = undefined
     if (opts.json !== undefined) {
@@ -86,6 +102,7 @@ function createHttpClient(baseUrl, options = {}) {
     post: (p, opts) => request('POST', p, opts),
     put: (p, opts) => request('PUT', p, opts),
     delete: (p, opts) => request('DELETE', p, opts),
+    _pdaBridge: pdaBridge,
   }
 }
 
@@ -128,7 +145,11 @@ async function dbQuery(pool, sql, params) {
 
 async function login(http, username, password) {
   const response = await http.post('/api/auth/login', { json: { username, password } })
-  return { response, token: response.data?.data?.token || null, user: response.data?.data?.user || null }
+  const token = response.data?.data?.token || null
+  if (token && username === 'smoke_admin' && http?._pdaBridge?.adminTokens) {
+    http._pdaBridge.adminTokens.add(token)
+  }
+  return { response, token, user: response.data?.data?.user || null }
 }
 
 async function createPurchaseOrder(http, token, { supplier, warehouse, product, quantity }) {
@@ -291,8 +312,73 @@ async function prepareSmokeContext(options = {}) {
   const [[adminUser]] = await pool.query("SELECT id FROM sys_users WHERE username='smoke_admin' LIMIT 1")
   const adminUserId = adminUser?.id || 1
 
-  // 4b. PDA 设备 + 会话。收货/上架接口现在强制 PDA 设备会话（pdaSessionRequired + pdaOnly），
-  // 测试需携带 X-Client: pda 与 X-PDA-Session 头才能执行 receive/putaway。
+  // 4a. 预置真实库房作业员账号 smoke_warehouse（挂 preset_warehouse_operator 角色，满足 2B 库房现场作业资格）
+  const WAREHOUSE_PW = bcrypt.hashSync('SmokeWarehouse123!', 10)
+  const [[whRole]] = await pool.query(
+    "SELECT id, name FROM sys_roles WHERE code IN ('preset_warehouse_operator', 'warehouse_manager', 'warehouse') ORDER BY FIELD(code, 'preset_warehouse_operator', 'warehouse_manager', 'warehouse') LIMIT 1",
+  )
+  let warehouseRoleId = whRole?.id
+  let warehouseRoleName = whRole?.name || '仓库作业员'
+  if (!warehouseRoleId) {
+    const [r] = await pool.query("INSERT INTO sys_roles (name, code, remark, is_system) VALUES ('仓库作业员', 'preset_warehouse_operator', 'smoke warehouse operator', 1)")
+    warehouseRoleId = r.insertId
+  }
+  // 拣货、分拣账号不授予复核与打包权限。
+  const workerPermissions = [
+    PERMISSIONS.PDA_WAREHOUSE_EXECUTE,
+    PERMISSIONS.INBOUND_ORDER_VIEW,
+    PERMISSIONS.INBOUND_RECEIVE_EXECUTE,
+    PERMISSIONS.INBOUND_PUTAWAY_EXECUTE,
+    PERMISSIONS.INBOUND_ORDER_VOID_EXECUTE,
+    PERMISSIONS.INBOUND_PRINT_REPRINT,
+    PERMISSIONS.WAREHOUSE_TASK_VIEW,
+    PERMISSIONS.WAREHOUSE_TASK_PICK,
+    PERMISSIONS.WAREHOUSE_TASK_SORT,
+    PERMISSIONS.WAREHOUSE_TASK_SHIP,
+    PERMISSIONS.WAREHOUSE_TASK_ADJUST,
+    PERMISSIONS.WAREHOUSE_TASK_ADJUST_VIEW,
+    PERMISSIONS.WAREHOUSE_TASK_CANCEL_RETURN,
+    PERMISSIONS.WAREHOUSE_TASK_CANCEL_RETURN_VIEW,
+    PERMISSIONS.SORTING_BIN_VIEW,
+    PERMISSIONS.SCAN_LOG_CREATE,
+    PERMISSIONS.SCAN_LOG_VIEW,
+    PERMISSIONS.INVENTORY_VIEW,
+    PERMISSIONS.INVENTORY_CONTAINER_MOVE,
+    PERMISSIONS.INVENTORY_CONTAINER_SPLIT,
+    PERMISSIONS.INVENTORY_DISPOSAL_VIEW,
+    PERMISSIONS.INVENTORY_DISPOSAL_EXECUTE,
+    PERMISSIONS.STOCK_OUTBOUND_EXECUTE,
+    PERMISSIONS.STOCKCHECK_VIEW,
+    PERMISSIONS.STOCKCHECK_UPDATE,
+    PERMISSIONS.STOCKCHECK_SUBMIT,
+    PERMISSIONS.STOCK_INIT_EXECUTE,
+    PERMISSIONS.TRANSFER_ORDER_VIEW,
+    PERMISSIONS.TRANSFER_ORDER_EXECUTE,
+    PERMISSIONS.RETURN_ORDER_VIEW,
+    PERMISSIONS.RETURN_ORDER_EXECUTE,
+    PERMISSIONS.PRINT_JOB_VIEW,
+    PERMISSIONS.PRINT_JOB_CREATE,
+    PERMISSIONS.PRINT_JOB_REPRINT,
+    PERMISSIONS.PRODUCT_VIEW,
+    PERMISSIONS.WAREHOUSE_VIEW,
+    PERMISSIONS.LOCATION_VIEW,
+    PERMISSIONS.RACK_VIEW,
+  ]
+  await pool.query('INSERT IGNORE INTO sys_role_permissions (role_id, permission) VALUES ?',
+    [workerPermissions.map(code => [warehouseRoleId, code])])
+  await pool.query(
+    `INSERT INTO sys_users (username, password, real_name, role_id, role_name, is_active)
+       VALUES ('smoke_warehouse', ?, 'Smoke仓员', ?, ?, 1)
+       ON DUPLICATE KEY UPDATE password=VALUES(password), role_id=VALUES(role_id), role_name=VALUES(role_name), is_active=1, deleted_at=NULL`,
+    [WAREHOUSE_PW, warehouseRoleId, warehouseRoleName],
+  )
+  const [[warehouseUser]] = await pool.query("SELECT id, username, real_name, role_id FROM sys_users WHERE username='smoke_warehouse' LIMIT 1")
+  const warehouseUserId = Number(warehouseUser.id)
+  // 确保 smoke_warehouse 不受残留仓库范围限制（覆盖测试仓）
+  await pool.query('DELETE FROM user_warehouse_scope WHERE user_id = ?', [warehouseUserId])
+
+  // 4b. PDA 设备 + 会话。物理执行接口强制 PDA 设备会话 + 库房现场作业资格（2B，禁超管旁路）。
+  // 默认 pdaSessionToken 绑定到真实库房作业员 smoke_warehouse；同时保留 adminPdaSessionToken 供负向 403 验证。
   const PDA_DEVICE_CODE = 'SMOKE-PDA-01'
   const PDA_DEVICE_SECRET = 'smoke-pda-secret'
   await pool.query(
@@ -305,9 +391,30 @@ async function prepareSmokeContext(options = {}) {
   const pdaSession = await createSession({
     deviceCode: PDA_DEVICE_CODE,
     deviceSecret: PDA_DEVICE_SECRET,
-    userId: adminUserId,
+    userId: warehouseUserId,
   })
   const pdaSessionToken = pdaSession.sessionToken
+  const adminPdaSession = await createSession({
+    deviceCode: PDA_DEVICE_CODE,
+    deviceSecret: PDA_DEVICE_SECRET,
+    userId: adminUserId,
+  })
+  const adminPdaSessionToken = adminPdaSession.sessionToken
+
+  const [[reviewerRole]] = await pool.query("SELECT id, name FROM sys_roles WHERE code = 'preset_warehouse_reviewer'")
+  if (!reviewerRole) throw new Error('测试库缺少复核员岗位，请核对迁移 342')
+  const reviewerPassword = require('node:crypto').randomBytes(18).toString('hex')
+  await pool.query(
+    `INSERT INTO sys_users (username, password, real_name, role_id, role_name, is_active)
+     VALUES ('smoke_reviewer', ?, 'Smoke复核员', ?, ?, 1)
+     ON DUPLICATE KEY UPDATE password=VALUES(password), role_id=VALUES(role_id), role_name=VALUES(role_name), is_active=1, deleted_at=NULL`,
+    [bcrypt.hashSync(reviewerPassword, 8), reviewerRole.id, reviewerRole.name],
+  )
+  const [[reviewer]] = await pool.query("SELECT id FROM sys_users WHERE username='smoke_reviewer'")
+  await pool.query('DELETE FROM user_warehouse_scope WHERE user_id = ?', [reviewer.id])
+  const reviewerSession = await createSession({
+    deviceCode: PDA_DEVICE_CODE, deviceSecret: PDA_DEVICE_SECRET, userId: reviewer.id,
+  })
 
   // 5. 启动 Express 服务
   // 端口交给 OS 分配（listen(0)）并显式绑定回环 IPv4，不要自己挑端口范围：
@@ -325,7 +432,19 @@ async function prepareSmokeContext(options = {}) {
     s.once('error', reject)
   })
   const baseUrl = `http://127.0.0.1:${server.address().port}`
-  const http = createHttpClient(baseUrl, { timeoutMs: options.requestTimeoutMs })
+  const pdaBridge = {
+    adminTokens: new Set(),
+    warehousePdaSessionToken: pdaSessionToken,
+    warehouseToken: null,
+  }
+  const http = createHttpClient(baseUrl, { timeoutMs: options.requestTimeoutMs, pdaBridge })
+  const whLogin = await login(http, 'smoke_warehouse', 'SmokeWarehouse123!')
+  const warehouseToken = whLogin.token
+  pdaBridge.warehouseToken = warehouseToken
+  const reviewLogin = await login(http, 'smoke_reviewer', reviewerPassword)
+  pdaBridge.reviewerToken = reviewLogin.token
+  pdaBridge.reviewerSession = reviewerSession.sessionToken
+  const reviewerPdaHeaders = (extra = {}) => ({ 'X-Client': 'pda', 'X-PDA-Session': reviewerSession.sessionToken, ...extra })
 
   // 6. 返回上下文
   // closeAllConnections 必须在 close 之前：Node 18+ 的 fetch（undici）默认 keep-alive，
@@ -344,10 +463,19 @@ async function prepareSmokeContext(options = {}) {
     await pool.end()
   }
 
-  // PDA 收货/上架请求需要的请求头（X-Client + X-PDA-Session）
+  // PDA 物理作业请求头（绑定真实库房作业员 smoke_warehouse）
   const pdaHeaders = (extra = {}) => ({ 'X-Client': 'pda', 'X-PDA-Session': pdaSessionToken, ...extra })
+  // 管理员 PDA 会话头（专用于负向验证超管不可旁路 PDA 实物作业）
+  const adminPdaHeaders = (extra = {}) => ({ 'X-Client': 'pda', 'X-PDA-Session': adminPdaSessionToken, ...extra })
 
-  return { pool, http, baseUrl, warehouse, location, product, supplier, customer, printer, pdaSessionToken, pdaHeaders, close }
+  return {
+    pool, http, baseUrl, warehouse, location, product, supplier, customer, printer,
+    pdaSessionToken, pdaHeaders,
+    adminPdaSessionToken, adminPdaHeaders,
+    reviewerToken: reviewLogin.token, reviewerUser: reviewLogin.user, reviewerPdaHeaders,
+    warehouseToken, warehouseUser: { id: warehouseUserId, username: 'smoke_warehouse', roleId: warehouseRoleId },
+    close,
+  }
 }
 
 const SMOKE_JPEG_BUFFER = Buffer.from([

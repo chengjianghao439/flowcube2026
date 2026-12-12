@@ -12,7 +12,6 @@ export type RoutePatternEntry = definitions.RoutePatternEntry & { component: Rou
 // 仅 ERP 渲染入口加载页面；工作区元数据不再把所有页面带入 PDA。
 const componentLoaders: Record<definitions.RouteComponentKey, RouteComponentLoader> = {
   HrPayrollPage: () => import('@/pages/hr/payroll'),
-  WarehouseShippingPage: () => import('@/pages/warehouse-shipping'),
   SupplierRefundPage: () => import('@/pages/supplier-refunds'),
   SupplierRefundCreatePage: () => import('@/pages/supplier-refunds/CreateRefundPage'),
   RefundRecoveryPage: () => import('@/pages/supplier-refunds/RefundRecoveryPage'),

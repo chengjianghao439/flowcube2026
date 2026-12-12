@@ -1,7 +1,9 @@
 const { Router } = require('express')
 const { z } = require('zod')
 const ctrl = require('./disposal.controller')
-const { authMiddleware, requirePermission, requireAnyPermission } = require('../../middleware/auth')
+const { authMiddleware, requirePermission, requireAnyPermission, requirePdaExecution } = require('../../middleware/auth')
+const { pdaOnly } = require('../../middleware/pdaOnly')
+const { pdaSessionRequired, pdaSessionOptional } = require('../../middleware/pdaSession')
 const { PERMISSIONS } = require('../../constants/permissions')
 const { validateBody } = require('../../utils/route')
 
@@ -55,6 +57,13 @@ const conversionSchema = z.object({
   snapshotFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
   reason: z.string().min(1).refine(value => !!value.trim() && Array.from(value).length <= 500),
 }).strict()
+const disposeExecuteSchema = z.object({
+  scans: z.array(z.object({
+    itemId: z.number().int().positive('报废明细 ID 无效'),
+    containerId: z.number().int().positive('来源库存条码无效'),
+    qty: z.number().positive('扣减数量必须大于 0'),
+  })).min(1, '请逐箱扫描报废来源库存条码').max(200, '单次最多提交 200 条扫码记录'),
+})
 router.use(authMiddleware)
 // 本人永久原结果仅认证；精确身份与当前仓范围在领域服务核对，不授新建/原单查看权。
 router.get('/handling-operations/:operationUuid', ctrl.ownHandlingOperation)
@@ -63,6 +72,7 @@ router.get('/handling-sources/:id', requirePermission(PERMISSIONS.INVENTORY_DISP
 router.post('/handling-sources/:id/links/:linkId/release', requirePermission(PERMISSIONS.INVENTORY_DISPOSAL_VIEW), requireAnyPermission([PERMISSIONS.INVENTORY_DISPOSAL_CREATE, PERMISSIONS.INVENTORY_DISPOSAL_APPROVE]), validateBody(releaseSchema), ctrl.releaseHandlingLink)
 router.post('/handling-sources', requirePermission(PERMISSIONS.INVENTORY_DISPOSAL_CREATE), validateBody(handlingSourceSchema), ctrl.createHandlingSource)
 router.get('/suggestions',  requirePermission(PERMISSIONS.INVENTORY_DISPOSAL_VIEW), ctrl.suggestions)
+router.get('/pending-pda',  pdaSessionOptional(), requireAnyPermission([PERMISSIONS.INVENTORY_DISPOSAL_VIEW, PERMISSIONS.INVENTORY_DISPOSAL_EXECUTE]), ctrl.pendingPda)
 // 静态子路径须在 /:id 之前注册，否则 /suggestions 会被 /:id 误匹配
 router.get('/',             requirePermission(PERMISSIONS.INVENTORY_DISPOSAL_VIEW), ctrl.list)
 router.get('/:id/conversion-snapshot', requirePermission(PERMISSIONS.INVENTORY_DISPOSAL_VIEW), ctrl.conversionSnapshot)
@@ -73,7 +83,7 @@ router.put('/:id',          requirePermission(PERMISSIONS.INVENTORY_DISPOSAL_CRE
 router.post('/:id/submit',  requirePermission(PERMISSIONS.INVENTORY_DISPOSAL_CREATE), ctrl.submit)
 router.post('/:id/approve', requirePermission(PERMISSIONS.INVENTORY_DISPOSAL_APPROVE), ctrl.approve)
 router.post('/:id/reject',  requirePermission(PERMISSIONS.INVENTORY_DISPOSAL_APPROVE), validateBody(rejectSchema), ctrl.reject)
-router.post('/:id/dispose', requirePermission(PERMISSIONS.INVENTORY_DISPOSAL_EXECUTE), ctrl.dispose)
+router.post('/:id/dispose', requirePdaExecution(PERMISSIONS.INVENTORY_DISPOSAL_EXECUTE), pdaOnly, pdaSessionRequired(), validateBody(disposeExecuteSchema), ctrl.dispose)
 router.post('/:id/cancel',  requirePermission(PERMISSIONS.INVENTORY_DISPOSAL_CREATE), ctrl.cancel)
 
 module.exports = router

@@ -20,6 +20,7 @@ import type { AxiosAdapter } from 'axios'
 import apiClient from '@/api/client'
 import Page from './receive'
 import { useAuthStore } from '@/store/authStore'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import type { User } from '@/types'
 
 const api = vi.hoisted(() => ({ task: vi.fn(), receive: vi.fn(), warn: vi.fn() }))
@@ -118,7 +119,7 @@ beforeEach(() => {
  Object.defineProperty(globalThis, 'crypto', { configurable: true, value: webcrypto })
 
   Object.defineProperty(navigator, 'locks', { configurable: true, value: { request: async (_name: string, options: unknown, fn?: (lock: object) => unknown) => (typeof options === 'function' ? options : fn!)({}) } })
-  useAuthStore.getState().login('synthetic', null, { id: 1, roleId: 1 } as User)
+  useAuthStore.getState().login('synthetic', null, { id: 1, roleId: 1, permissions: Object.values(PERMISSIONS) } as User)
 
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   api.task.mockReset()
@@ -154,10 +155,35 @@ afterEach(async () => {
   expect(unexpectedRequests).toEqual([])
 })
 
-test('收货页底部提供可选商品扫码核对栏', async () => {
+test('收货页底栏聚焦提交收货登记，不再展示冗余商品扫码框', async () => {
   await mountPage()
-  expect(host.textContent).toContain('扫商品条码/货号快速切换并核对（可选）')
-  expect(host.textContent).toContain('确认收货登记')
+  expect(host.textContent).not.toContain('扫商品条码/货号快速切换并核对')
+  expect(buttonByText('请先填写本箱数量').disabled).toBe(true)
+})
+
+test('查看岗可以看商品进度，但不能填写箱数或试算收货', async () => {
+  useAuthStore.getState().login('synthetic', null, { id: 2, roleId: 5, permissions: ['pda.warehouse.execute', 'inbound.order.view'] } as User)
+  await mountPage()
+  expect(host.textContent).toContain('只读')
+  await act(async () => buttonByText('P111128').click())
+  expect(host.textContent).toContain('P111128')
+  expect(host.querySelector('input')).toBeNull()
+  expect(host.textContent).not.toMatch(/一箱收完|等量批量|提交后剩余|确认收货登记/)
+  expect(api.receive).not.toHaveBeenCalled()
+})
+
+test('有效数量预告提交总量，存在空箱或者非法数量不能登记', async () => {
+  await mountPage()
+  const input = host.querySelector<HTMLInputElement>('input[aria-label="箱 1 数量"]')!
+  await act(async () => setInputValue(input, '2'))
+  expect(buttonByText('确认收货登记 2 个').disabled).toBe(false)
+  await act(async () => buttonByText('增加一箱').click())
+  expect(buttonByText('请填写或删除空箱').disabled).toBe(true)
+  await act(async () => setInputValue(input, '1.234'))
+  expect(input.value).toBe('2')
+  await act(async () => setInputValue(input, '0'))
+  expect(buttonByText('请检查箱 1 数量').disabled).toBe(true)
+  expect(api.receive).not.toHaveBeenCalled()
 })
 
 test('点选商品后点一次「确认收货登记」即提交，并展示手动打印标签按钮（不自动出纸）', async () => {
@@ -205,7 +231,7 @@ test('应收 1 件填 2 件时直接拦截超收，禁用提交且不弹出超�
   const summary = [...host.querySelectorAll('span')].find(span => span.textContent === '超出剩余')
   expect(summary?.parentElement?.textContent ?? '').toMatch(/^超出剩余\s*1 件$/)
   expect(host.textContent).toContain('系统不允许超收')
-  const submitBtn = buttonByText('确认收货登记')
+  const submitBtn = buttonByText('已超出剩余应收')
   expect(submitBtn.disabled).toBe(true)
 
   await act(async () => { submitBtn.click() })
@@ -301,4 +327,32 @@ test('任务推进到待上架后才收起收货界面，给出去上架入口',
   expect(host.textContent).toContain('本单已全部收货')
   expect(buttonByText('扫码上架'), '应给出上架入口').toBeTruthy()
   expect(host.querySelector('input[type="number"]'), '已进入上架阶段不应再渲染收货录入').toBeNull()
+})
+
+test.each([false, true])('批量与逐箱数量按小数开关选择键盘，回车移焦且不提交（%s）', async decimal => {
+  allowDecimal = decimal
+  await mountPage()
+  await act(async () => buttonByText('等量批量').click())
+  const field = (name: string) => host.querySelector<HTMLInputElement>(`input[aria-label="${name}"]`)!
+  const enter = (el: HTMLInputElement) => el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+  const count = field('快捷批量箱数')
+  const perBox = field('快捷每箱件数')
+  expect(count.inputMode).toBe('numeric')
+  expect(count.getAttribute('enterkeyhint')).toBe('next')
+  expect(perBox.inputMode).toBe(decimal ? 'decimal' : 'numeric')
+  enter(count)
+  expect(document.activeElement).not.toBe(perBox)
+  count.focus()
+  count.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, isComposing: true }))
+  expect(document.activeElement).toBe(count)
+  enter(count)
+  expect(document.activeElement).toBe(perBox)
+  enter(perBox)
+  expect(document.activeElement).not.toBe(perBox)
+  await act(async () => buttonByText('增加一箱').click())
+  const first = field('箱 1 数量')
+  first.focus()
+  enter(first)
+  expect(document.activeElement).toBe(field('箱 2 数量'))
+  expect(api.receive).not.toHaveBeenCalled()
 })

@@ -18,6 +18,7 @@ module.exports = {
   getDebugSnapshot: query.getDebugSnapshot,
   findMyTasks: query.findMyTasks,
   listReturnOutPending: query.listReturnOutPending,
+  listPurchaseReturnQueue: query.listPurchaseReturnQueue,
   findMyTaskSkuSummary: query.findMyTaskSkuSummary,
   getTaskStats: query.getTaskStats,
   listAwaitingSortingBin: sortingBin.listAwaitingSortingBin,
@@ -53,6 +54,7 @@ module.exports = {
   ship: ship.ship,
   shipWithinTransaction: ship.shipWithinTransaction,
   getShipContext: ship.getShipContext,
+  verifyReturnBarcode: ship.verifyReturnBarcode,
 
   assertTaskPickScanClosure: closures.assertTaskPickScanClosure,
   assertTaskCheckScanClosure: closures.assertTaskCheckScanClosure,

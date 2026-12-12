@@ -21,6 +21,7 @@ import {
 } from '@/hooks/usePermissions'
 import { PERMISSIONS, PERMISSION_GROUPS } from '@/lib/permission-codes'
 import { resolveXiaomanCapabilities } from '@/lib/xiaomanPermissions'
+import { allowsWarehouseDuty, REVIEWER_ROLE } from '@/lib/warehouseDuties'
 import { visibleRoles } from '@/lib/visibleRoles'
 
 /** 复制角色弹窗：输入新角色编码/名称/备注，成功后角色列表自动刷新 */
@@ -171,8 +172,11 @@ export default function PermissionsPage() {
 
   const save = useSaveRolePermissions()
 
+  const roleList = visibleRoles(roles ?? [])
+  const currentRole = roleList.find(r => r.id === selectedRole)
+  const assignable = (code: string) => selectedRole === 1 || allowsWarehouseDuty(currentRole?.code, code)
   const toggle = (code: string) => {
-    if (!ready || !editing) return
+    if (!ready || !editing || !assignable(code)) return
     setPerms(p => { const n = new Set(p); if (n.has(code)) n.delete(code); else n.add(code); return n })
   }
 
@@ -181,6 +185,7 @@ export default function PermissionsPage() {
     setPerms(p => {
       const n = new Set(p)
       for (const code of codes) {
+        if (!assignable(code)) continue
         if (selectAll) n.add(code)
         else n.delete(code)
       }
@@ -239,14 +244,12 @@ export default function PermissionsPage() {
     })
   }
 
-  const roleList = visibleRoles(roles ?? [])
   useEffect(() => {
     if (roleList.length > 0 && !roleList.some(r => r.id === selectedRole)) {
       setEditing(false)
       setSelectedRole(roleList[0].id)
     }
   }, [roleList, selectedRole])
-  const currentRole = roleList.find(r => r.id === selectedRole)
   const xiaomanPreview = useMemo(
     () => resolveXiaomanCapabilities(perms, { isSuperAdmin: currentRole?.code === 'admin' }),
     [perms, currentRole?.code],
@@ -308,7 +311,7 @@ export default function PermissionsPage() {
                     >
                       <span className={active ? 'text-foreground' : 'text-muted-foreground'}>{r.name}</span>
                     </button>
-                    {isSuperAdmin && (
+                    {isSuperAdmin && r.code !== REVIEWER_ROLE && (
                       <button
                         type="button"
                         title={`复制「${r.name}」`}
@@ -349,6 +352,13 @@ export default function PermissionsPage() {
             </div>
           ) : (
             <div className="space-y-4">
+              {currentRole && currentRole.id !== 1 && (
+                <p className="text-xs text-muted-foreground">
+                  {currentRole.code === REVIEWER_ROLE
+                    ? '复核员负责复核与装箱，不可拣货或管理拣货批次。'
+                    : '复核与装箱仅限复核员和系统管理员。请在用户管理中分配复核员岗位。'}
+                </p>
+              )}
               {/* 权限快速搜索 */}
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="relative w-full sm:w-72">
@@ -419,22 +429,23 @@ export default function PermissionsPage() {
                   />
                 </div>
               ) : filteredGroups.map(group => {
-                const grantedCount = group.items.filter(p => perms.has(p.code)).length
-                const allSelected = grantedCount === group.items.length
+                const editableItems = group.items.filter(p => assignable(p.code))
+                const grantedCount = editableItems.filter(p => perms.has(p.code)).length
+                const allSelected = editableItems.length > 0 && grantedCount === editableItems.length
                 return (
                   <div key={group.group} className="rounded-lg border border-border bg-card p-4">
                     <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
                         <h3 className="text-sm font-medium text-foreground">{group.group}</h3>
                         <span className="rounded-md bg-muted px-1.5 py-0.5 text-xs text-muted-foreground tabular-nums">
-                          {grantedCount}/{group.items.length}
+                          {grantedCount}/{editableItems.length}
                         </span>
                       </div>
                       {editing && isSuperAdmin && (
                         <button
                           type="button"
-                          disabled={!ready}
-                          onClick={() => toggleGroup(group.items.map(p => p.code), !allSelected)}
+                          disabled={!ready || editableItems.length === 0}
+                          onClick={() => toggleGroup(editableItems.map(p => p.code), !allSelected)}
                           className="rounded px-2 py-0.5 text-xs font-medium text-primary transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
                         >
                           {allSelected ? '清空本组' : '全选本组'}
@@ -449,9 +460,10 @@ export default function PermissionsPage() {
                             key={p.code}
                             type="button"
                             onClick={() => toggle(p.code)}
-                            disabled={!ready}
+                            disabled={!ready || !assignable(p.code)}
+                            title={!assignable(p.code) ? '复核、装箱和拣货必须分岗' : undefined}
                             aria-pressed={active}
-                            className={`inline-flex min-h-9 items-center rounded-md border px-3 py-1.5 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${active ? 'border-primary bg-accent font-medium text-accent-foreground' : 'border-border text-muted-foreground hover:border-primary/40 hover:text-foreground'} ${!isSuperAdmin ? 'cursor-default' : 'cursor-pointer'}`}
+                            className={`inline-flex min-h-9 items-center rounded-md border px-3 py-1.5 disabled:cursor-not-allowed disabled:opacity-50 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${active ? 'border-primary bg-accent font-medium text-accent-foreground' : 'border-border text-muted-foreground hover:border-primary/40 hover:text-foreground'} ${!isSuperAdmin ? 'cursor-default' : 'cursor-pointer'}`}
                           >
                             {p.label}
                           </button>

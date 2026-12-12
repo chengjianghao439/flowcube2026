@@ -11,6 +11,7 @@ import Page from './sale-return-receive'
 import PutawayPage from './sale-return-putaway'
 import api, { setApiClientBaseURL } from '@/api/client'
 import { useAuthStore } from '@/store/authStore'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import { captureInboundEditOwner } from '@/hooks/useInboundTaskEditRecovery'
 import { readOwnedCriticalPending } from '@/lib/pendingRequestStorage'
 import type { User } from '@/types'
@@ -31,7 +32,7 @@ beforeEach(() => {
   vi.stubGlobal('crypto', webcrypto)
   Object.defineProperty(navigator, 'locks', { configurable: true, value: { request: async (_: string, options: unknown, run?: (lock: object) => unknown) => (typeof options === 'function' ? options : run!)({}) } })
   localStorage.clear(); sessionStorage.clear()
-  useAuthStore.getState().login('local-fixture', null, { id: 1, roleId: 1 } as User)
+  useAuthStore.getState().login('local-fixture', null, { id: 1, roleId: 1, permissions: Object.values(PERMISSIONS) } as User)
   setApiClientBaseURL('/api')
   requests = []; status = 2; detailFailed = false; receipt = { status: 'not_found', data: null, message: '' }
   api.defaults.adapter = async config => {

@@ -17,7 +17,7 @@ import type {
   UpdateInboundTaskResult,
 } from '@/types/inbound-tasks'
 
-export const getInboundTasksApi = (params: QueryParams & { status?: number | number[]; productId?: number; supplierId?: number }, config?: Parameters<typeof client.get>[1]) =>
+export const getInboundTasksApi = (params: QueryParams & { status?: number | number[]; productId?: number; supplierId?: number; submittedOnly?: boolean | 1 }, config?: Parameters<typeof client.get>[1]) =>
   client.get<PaginatedData<InboundTask>>('/inbound-tasks', { ...config, params })
 
 export const getInboundPurchaseCandidatesApi = (params: { supplierId: number; keyword?: string }, config?: Parameters<typeof client.get>[1]) =>
@@ -67,8 +67,63 @@ export const putawayInboundApi = (id: number, data: PutawayParams, requestKey?: 
 export const cancelInboundApi = (id: number, config?: Parameters<typeof client.post>[2]) =>
   client.post(`/inbound-tasks/${id}/cancel`, {}, config)
 
+export interface PendingInboundVoidContainer {
+  containerId: number
+  barcode: string
+  status: number
+  isPutaway: boolean
+  qty: number
+  unit: string
+  productName: string
+  productCode: string
+  locationCode: string | null
+  verified: boolean
+}
+
+export interface PendingInboundVoidTask {
+  id: number
+  taskNo: string
+  status: number
+  warehouseId: number
+  warehouseName: string
+  supplierName: string
+  voidRequestedAt: string
+  voidRequestedByName: string | null
+  voidReason: string | null
+  totalContainers: number
+  verifiedCount: number
+  containers: PendingInboundVoidContainer[]
+}
+
+/** ERP 发起撤回收货申请（仅打标记、不动容器与账务，由 PDA 逐箱扫码核实执行） */
+export const requestInboundVoidApi = (id: number, reason?: string, config?: Parameters<typeof client.post>[2]) =>
+  client.post<InboundTask>(`/inbound-tasks/${id}/request-void`, reason ? { reason } : {}, config)
+
+export const cancelInboundVoidApi = (id: number, config?: Parameters<typeof client.post>[2]) =>
+  client.post<InboundTask>(`/inbound-tasks/${id}/cancel-void`, {}, config)
+
+export const getPendingInboundVoidTasksApi = () =>
+  client.get<PendingInboundVoidTask[]>('/inbound-tasks/void-pending')
+
+export const verifyInboundVoidContainerApi = (taskId: number, barcode: string) =>
+  client.post<{
+    taskId: number
+    containerId: number
+    barcode: string
+    verifiedCount: number
+    totalContainers: number
+    allVerified: boolean
+  }>(`/inbound-tasks/${taskId}/void-verify-container`, { barcode }, {
+    headers: { 'X-Client': 'pda' },
+    skipGlobalError: true,
+  })
+
+/** 仅 PDA 可调：全部待撤回容器逐箱扫码核实后最终执行整单撤回 */
 export const voidInboundReceiptApi = (id: number, config?: Parameters<typeof client.post>[2]) =>
-  client.post<InboundTask>(`/inbound-tasks/${id}/void-receipt`, {}, config)
+  client.post<InboundTask>(`/inbound-tasks/${id}/void-receipt`, {}, {
+    ...config,
+    headers: { ...config?.headers, 'X-Client': 'pda' },
+  })
 
 export interface CloseReceivingResult { taskId: number; status: 3 | 4 }
 /** 短装结束：实收全上架时同事务完结，否则等待余下实收上架。 */

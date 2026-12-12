@@ -1,0 +1,315 @@
+'use strict'
+
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
+
+const ROOT = path.resolve(__dirname, '..')
+const dbModulePath = require.resolve('../backend/src/config/db')
+const rackBindingsPath = require.resolve('../backend/src/modules/racks/rack-bindings.service')
+const suggestionPath = require.resolve('../backend/src/modules/inbound-tasks/inbound-tasks.suggestion')
+const inventorySvcPath = require.resolve('../backend/src/modules/inventory/inventory.service')
+
+function withStubbedPool(stubPool, fn) {
+  const prevEntry = require.cache[dbModulePath]
+  require.cache[dbModulePath] = {
+    id: dbModulePath,
+    filename: dbModulePath,
+    loaded: true,
+    exports: { pool: stubPool },
+  }
+  delete require.cache[rackBindingsPath]
+  delete require.cache[suggestionPath]
+  delete require.cache[inventorySvcPath]
+  return Promise.resolve()
+    .then(fn)
+    .finally(() => {
+      if (prevEntry) require.cache[dbModulePath] = prevEntry
+      else delete require.cache[dbModulePath]
+      delete require.cache[rackBindingsPath]
+      delete require.cache[suggestionPath]
+      delete require.cache[inventorySvcPath]
+    })
+}
+
+function checkBindingContracts({ migrationSql, routesSrc, racksSvcSrc, locSvcSrc }) {
+  assert.match(migrationSql, /CREATE TABLE IF NOT EXISTS product_rack_bindings/, '341 迁移必须幂等建表')
+  assert.match(migrationSql, /active_unique_guard[\s\S]*UNIQUE KEY uk_prb_active_guard/, '软删表必须用生成列 active_unique_guard 守卫活跃唯一性')
+  assert.match(migrationSql, /primary_unique_guard[\s\S]*UNIQUE KEY uk_prb_primary_guard/, '主位必须用生成列 primary_unique_guard 守卫并发唯一性')
+  assert.match(routesSrc, /router\.post\('\/bindings'[\s\S]*requireAnyPdaExecution[\s\S]*pdaOnly[\s\S]*pdaSessionRequired\(\)/, 'POST /racks/bindings 必须挂三道 PDA 执行门')
+  assert.match(routesSrc, /router\.patch\('\/bindings\/:bindingId\/primary'[\s\S]*requireAnyPdaExecution[\s\S]*pdaOnly[\s\S]*pdaSessionRequired\(\)/, 'PATCH primary 必须挂三道 PDA 执行门')
+  assert.match(routesSrc, /router\.delete\('\/bindings\/:bindingId'[\s\S]*requireAnyPdaExecution[\s\S]*pdaOnly[\s\S]*pdaSessionRequired\(\)/, 'DELETE binding 必须挂三道 PDA 执行门')
+  assert.match(racksSvcSrc, /product_rack_bindings/, '货架删除前必须检查商品货架绑定引用')
+  assert.match(locSvcSrc, /product_rack_bindings/, '库位删除前必须检查商品货架绑定引用')
+}
+
+test('静态契约与反向验证：341 迁移生成列、PDA 三道写门与删除保护完整', () => {
+  const migrationSql = fs.readFileSync(path.join(ROOT, 'backend/src/database/341_product_rack_bindings.sql'), 'utf8')
+  const routesSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/racks/racks.routes.js'), 'utf8')
+  const racksSvcSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/racks/racks.service.js'), 'utf8')
+  const locSvcSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/locations/locations.service.js'), 'utf8')
+
+  checkBindingContracts({ migrationSql, routesSrc, racksSvcSrc, locSvcSrc })
+
+  // 反向验证：破坏生成列唯一守卫或去掉 pdaOnly 时，契约检查必须失败
+  assert.throws(() => checkBindingContracts({
+    migrationSql: migrationSql.replaceAll('primary_unique_guard', 'removed_guard'),
+    routesSrc,
+    racksSvcSrc,
+    locSvcSrc,
+  }))
+  assert.throws(() => checkBindingContracts({
+    migrationSql,
+    routesSrc: routesSrc.replaceAll('pdaOnly,', ''),
+    racksSvcSrc,
+    locSvcSrc,
+  }))
+})
+
+test('rack-bindings.service：首次绑定自动设主、重复扫幂等返回、解绑主位自动递补备选', async () => {
+  const bindingsTable = []
+  let nextId = 100
+
+  const conn = {
+    async beginTransaction() {},
+    async commit() {},
+    async rollback() {},
+    release() {},
+    async query(sql, params = []) {
+      const s = sql.replace(/\s+/g, ' ').trim()
+      if (s.includes('FROM warehouse_racks WHERE id = ?')) {
+        return [[{ id: 10, warehouse_id: 1, code: 'A01', name: '主货架', status: 1 }]]
+      }
+      if (s.includes('FROM warehouse_locations WHERE id = ?')) {
+        return [[{ id: 20, warehouse_id: 1, code: 'A01-01-0101', rack: 'A01', status: 1 }]]
+      }
+      if (s.includes('FROM product_items WHERE id = ? AND deleted_at IS NULL')) {
+        return [[{ id: 5, code: 'SKU-5', name: '铝合金导轨', barcode: '690005', article_number: 'ART-5', spec: '2m', color: '银', unit: '根', is_active: 1 }]]
+      }
+      if (s.startsWith('SELECT id FROM product_items WHERE id = ? FOR UPDATE')) {
+        return [[{ id: 5 }]]
+      }
+      if (s.includes('FROM product_rack_bindings WHERE id = ? AND deleted_at IS NULL') && !s.includes('JOIN')) {
+        const row = bindingsTable.find(b => b.id === Number(params[0]) && !b.deleted_at)
+        return [row ? [row] : []]
+      }
+      if (s.includes('FROM product_rack_bindings WHERE warehouse_id = ? AND product_id = ? AND deleted_at IS NULL')) {
+        const rows = bindingsTable.filter(b => b.warehouse_id === Number(params[0]) && b.product_id === Number(params[1]) && !b.deleted_at)
+        return [rows.map(r => ({ ...r }))]
+      }
+      if (s.startsWith('UPDATE product_rack_bindings SET is_primary = 0')) {
+        for (const b of bindingsTable) {
+          if (b.warehouse_id === Number(params[2]) && b.product_id === Number(params[3]) && !b.deleted_at) b.is_primary = 0
+        }
+        return [{ affectedRows: 1 }]
+      }
+      if (s.startsWith('UPDATE product_rack_bindings SET is_primary = 1')) {
+        const row = bindingsTable.find(b => b.id === Number(params[2]) && !b.deleted_at)
+        if (row) row.is_primary = 1
+        return [{ affectedRows: row ? 1 : 0 }]
+      }
+      if (s.startsWith('UPDATE product_rack_bindings SET deleted_at = NOW()')) {
+        const row = bindingsTable.find(b => b.id === Number(params[2]) && !b.deleted_at)
+        if (row) {
+          row.deleted_at = new Date()
+          row.is_primary = 0
+        }
+        return [{ affectedRows: row ? 1 : 0 }]
+      }
+      if (s.startsWith('INSERT INTO product_rack_bindings')) {
+        const id = ++nextId
+        bindingsTable.push({
+          id,
+          warehouse_id: Number(params[0]),
+          product_id: Number(params[1]),
+          rack_id: Number(params[2]),
+          location_id: params[3] == null ? null : Number(params[3]),
+          is_primary: Number(params[4]),
+          deleted_at: null,
+        })
+        return [{ insertId: id }]
+      }
+      if (s.includes('FROM product_rack_bindings b JOIN inventory_warehouses')) {
+        const id = Number(params[0])
+        const b = bindingsTable.find(item => item.id === id && !item.deleted_at)
+        if (!b) return [[]]
+        return [[{
+          ...b,
+          warehouse_name: '一仓',
+          product_code: 'SKU-5',
+          product_name: '铝合金导轨',
+          product_barcode: '690005',
+          article_number: 'ART-5',
+          spec: '2m',
+          color: '银',
+          unit: '根',
+          rack_code: 'A01',
+          rack_name: '主货架',
+          rack_barcode: 'H000010',
+          rack_zone: 'A',
+          location_code: b.location_id ? 'A01-01-0101' : null,
+          location_barcode: b.location_id ? 'R000020' : null,
+        }]]
+      }
+      throw new Error(`Unexpected conn SQL: ${s}`)
+    },
+  }
+
+  const stubPool = {
+    async getConnection() { return conn },
+    async query(sql) {
+      const s = sql.replace(/\s+/g, ' ').trim()
+      if (s.includes('FROM product_rack_bindings b JOIN inventory_warehouses')) {
+        const active = bindingsTable.filter(b => !b.deleted_at)
+        return [active.map(b => ({
+          ...b,
+          warehouse_name: '一仓',
+          product_code: 'SKU-5',
+          product_name: '铝合金导轨',
+          product_barcode: '690005',
+          article_number: 'ART-5',
+          spec: '2m',
+          color: '银',
+          unit: '根',
+          rack_code: 'A01',
+          rack_name: '主货架',
+          rack_barcode: 'H000010',
+          rack_zone: 'A',
+          location_code: b.location_id ? 'A01-01-0101' : null,
+          location_barcode: b.location_id ? 'R000020' : null,
+        }))]
+      }
+      throw new Error(`Unexpected pool SQL: ${s}`)
+    },
+  }
+
+  await withStubbedPool(stubPool, async () => {
+    const svc = require('../backend/src/modules/racks/rack-bindings.service')
+
+    // 1) 首次绑定（整架）自动设为主位
+    const first = await svc.bindProductToRack({ rackId: 10, productId: 5 }, { userId: 1, realName: '仓管' }, { scopeWarehouseIds: [1], pdaWarehouseId: 1 })
+    assert.equal(first.alreadyBound, false)
+    assert.equal(first.binding.isPrimary, true)
+
+    // 2) 同组合重复扫幂等返回，不新增行
+    const dup = await svc.bindProductToRack({ rackId: 10, productId: 5 }, { userId: 1, realName: '仓管' }, { scopeWarehouseIds: [1], pdaWarehouseId: 1 })
+    assert.equal(dup.alreadyBound, true)
+    assert.equal(dup.binding.id, first.binding.id)
+    assert.equal(bindingsTable.length, 1)
+
+    // 3) 再绑细化库位（备选）
+    const second = await svc.bindProductToRack({ rackId: 10, locationId: 20, productId: 5 }, { userId: 1, realName: '仓管' }, { scopeWarehouseIds: [1], pdaWarehouseId: 1 })
+    assert.equal(second.alreadyBound, false)
+    assert.equal(second.binding.isPrimary, false)
+    assert.equal(bindingsTable.length, 2)
+
+    // 4) 解绑原主位，备选自动递补为主位
+    const unbindRes = await svc.unbindProduct(first.binding.id, { userId: 1, realName: '仓管' }, { scopeWarehouseIds: [1], pdaWarehouseId: 1 })
+    assert.equal(unbindRes.promotedBindingId, second.binding.id)
+    assert.equal(bindingsTable.find(b => b.id === second.binding.id).is_primary, 1)
+
+    // 5) 跨仓设备被拦截
+    await assert.rejects(
+      () => svc.bindProductToRack({ rackId: 10, productId: 5 }, { userId: 1 }, { scopeWarehouseIds: [2], pdaWarehouseId: 2 }),
+      /不属于当前 PDA 绑定仓库/,
+    )
+  })
+})
+
+test('inbound-tasks.suggestion：商品绑定主货架/库位优先于同商品聚集与空库位（含零库存场景）', async () => {
+  const stubPool = {
+    async query(sql) {
+      const s = sql.replace(/\s+/g, ' ').trim()
+      if (s.includes('FROM inbound_tasks WHERE id = ?')) {
+        return [[{ id: 88, warehouse_id: 1, status: 3 }]]
+      }
+      if (s.includes('FROM inventory_containers WHERE id=? AND deleted_at IS NULL')) {
+        return [[{ id: 901, inbound_task_id: 88, product_id: 5, warehouse_id: 1, status: 4 }]]
+      }
+      if (s.includes('FROM product_rack_bindings b')) {
+        return [[
+          { id: 1, rack_id: 10, location_id: 201, is_primary: 1, rack_code: 'A01', rack_name: '主架', rack_status: 1, location_code: 'A01-01-0101', location_status: 1 },
+          { id: 2, rack_id: 11, location_id: null, is_primary: 0, rack_code: 'B02', rack_name: '备架', rack_status: 1, location_code: null, location_status: null },
+        ]]
+      }
+      if (s.includes('FROM warehouse_locations l LEFT JOIN inventory_containers c')) {
+        return [[
+          { locationId: 301, locationCode: 'B02-01-0101', rackCode: 'B02', sameProductCount: 0, totalActiveCount: 0 },
+        ]]
+      }
+      if (s.includes('SELECT location_id AS locationId, COUNT(id) AS cnt FROM inventory_containers')) {
+        // 零库存：当前库位无 ACTIVE 容器，但依然优先推荐绑定主库位
+        return [[]]
+      }
+      throw new Error(`Unexpected SQL: ${s}`)
+    },
+  }
+
+  await withStubbedPool(stubPool, async () => {
+    const { getPutawaySuggestion } = require('../backend/src/modules/inbound-tasks/inbound-tasks.suggestion')
+    const res = await getPutawaySuggestion(88, 901, [1])
+    assert.equal(res.strategy, 'bound_location')
+    assert.equal(res.suggestions.length, 2)
+    assert.equal(res.suggestions[0].locationCode, 'A01-01-0101')
+    assert.equal(res.suggestions[0].source, 'bound_primary_location')
+    assert.equal(res.suggestions[0].rackCode, 'A01')
+    assert.equal(res.suggestions[1].locationCode, 'B02-01-0101')
+    assert.equal(res.suggestions[1].source, 'bound_backup_rack')
+    assert.equal(res.boundRacks.length, 2)
+  })
+})
+
+test('inventory.service.queryByProductKeyword：零库存商品仍返回绑定货架，有库存精确拆分可拣与锁定', async () => {
+  const stubPool = {
+    async query(sql) {
+      const s = sql.replace(/\s+/g, ' ').trim()
+      if (s.includes('FROM product_items p WHERE p.deleted_at IS NULL')) {
+        return [[
+          { id: 5, code: 'SKU-ZERO', name: '断货测试品', barcode: '690001', unit: '件', article_number: 'A-01', spec: null, color: null },
+          { id: 6, code: 'SKU-STOCK', name: '在库测试品', barcode: '690002', unit: '箱', article_number: 'A-02', spec: null, color: null },
+        ]]
+      }
+      if (s.includes('FROM product_rack_bindings b')) {
+        return [[
+          {
+            id: 101, warehouse_id: 1, warehouse_name: '一仓',
+            product_id: 5, product_code: 'SKU-ZERO', product_name: '断货测试品', product_barcode: '690001',
+            article_number: 'A-01', spec: null, color: null, unit: '件',
+            rack_id: 10, rack_code: 'A01', rack_name: '一区一号架', rack_barcode: 'H000010', rack_zone: 'A',
+            location_id: 201, location_code: 'A01-01-0101', location_barcode: 'R000201',
+            is_primary: 1,
+          },
+        ]]
+      }
+      if (s.includes('FROM inventory_containers c JOIN inventory_warehouses w')) {
+        return [[
+          { id: 1, barcode: 'I000001', container_type: 1, product_id: 6, warehouse_id: 1, location_id: 202, remaining_qty: 10, initial_qty: 10, unit: '箱', locked_by_task_id: null, warehouse_name: '一仓', location_code: 'B01-01-0101', locked_task_no: null },
+          { id: 2, barcode: 'I000002', container_type: 1, product_id: 6, warehouse_id: 1, location_id: 203, remaining_qty: 4.5, initial_qty: 5, unit: '箱', locked_by_task_id: 99, warehouse_name: '一仓', location_code: 'B01-01-0102', locked_task_no: 'WT-0099' },
+        ]]
+      }
+      throw new Error(`Unexpected SQL: ${s}`)
+    },
+  }
+
+  await withStubbedPool(stubPool, async () => {
+    const invSvc = require('../backend/src/modules/inventory/inventory.service')
+    const groups = await invSvc.queryByProductKeyword({ keyword: 'SKU', scopeWarehouseIds: [1] })
+    assert.equal(groups.length, 2)
+
+    const zero = groups.find(g => g.productId === 5)
+    assert.equal(zero.totalQty, 0)
+    assert.equal(zero.availableQty, 0)
+    assert.equal(zero.lockedQty, 0)
+    assert.equal(zero.bindings.length, 1)
+    assert.equal(zero.bindings[0].rackCode, 'A01')
+    assert.equal(zero.bindings[0].locationCode, 'A01-01-0101')
+    assert.equal(zero.bindings[0].isPrimary, true)
+
+    const stocked = groups.find(g => g.productId === 6)
+    assert.equal(stocked.totalQty, 14.5)
+    assert.equal(stocked.availableQty, 10)
+    assert.equal(stocked.lockedQty, 4.5)
+    assert.equal(stocked.containers.length, 2)
+  })
+})

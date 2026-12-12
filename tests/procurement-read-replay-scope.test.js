@@ -24,11 +24,16 @@ const printStatus = load('modules/print-jobs/print-jobs.status.js', {
 })
 const status = load('modules/inbound-tasks/inbound-tasks.status.js', { '../../utils/AppError': AppError, '../print-jobs/print-jobs.status': printStatus, '../../utils/inboundThresholds': {}, '../../constants/documentStatusRules': {}, './inbound-tasks.cost': require('../backend/src/modules/inbound-tasks/inbound-tasks.cost'), '../../utils/warehouseScope': scope })
 function inbound({ taskWarehouse = 8, containerWarehouse = 8, taskExists = true, ownContainer = true } = {}) {
-  const calls = [], pool = { async query(sql) {
+  const calls = [], pool = { async query(sql, params) {
     calls.push(sql)
     if (sql.includes('FROM inbound_tasks')) return [taskExists ? [{ id: 21, warehouse_id: taskWarehouse }] : []]
     if (sql.includes('FROM inventory_containers WHERE id')) return [[{ id: 11, inbound_task_id: ownContainer ? 21 : 22, product_id: 3, warehouse_id: containerWarehouse, status: 4 }]]
     if (sql.includes('SELECT c.*')) return [[{ id: 11, barcode: 'SYNTHETIC-I11', warehouse_id: containerWarehouse, status: sql.includes('location_id IS NOT NULL') ? 1 : 4 }]]
+    if (sql.includes('FROM product_rack_bindings')) {
+      assert.match(sql, /b\.warehouse_id = \? AND b\.product_id = \?/)
+      assert.deepEqual(Array.from(params), [containerWarehouse, 3])
+      return [[]] // 无绑定货架时，继续按同商品库位推荐
+    }
     if (sql.includes('GROUP BY l.id')) return [[{ locationId: 91, locationCode: 'SYNTHETIC-L91', containerCount: 1 }]]
     throw Error(`Unstubbed SQL ${sql}`)
   } }
@@ -70,7 +75,7 @@ test('上架建议先任务仓、再准确容器归属与当前仓；拒绝不�
   for (const [options, ids] of [[{}, [9]], [{ containerWarehouse: 9 }, [8]], [{ taskWarehouse: 9 }, [8]], [{}, []]]) {
     const f = inbound(options)
     await assert.rejects(f.suggestion.getPutawaySuggestion(21, 11, ids), e => e.statusCode === 403)
-    assert.ok(!f.calls.some(sql => sql.includes('GROUP BY l.id') || sql.includes('FROM warehouse_locations')))
+    assert.ok(!f.calls.some(sql => sql.includes('GROUP BY l.id') || sql.includes('FROM warehouse_locations') || sql.includes('FROM product_rack_bindings')))
   }
 })
 test('上架建议合法同仓/null原shape保持，缺任务及错容器仍404/400', async () => {

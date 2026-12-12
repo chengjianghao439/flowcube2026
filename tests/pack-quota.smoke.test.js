@@ -83,7 +83,7 @@ async function main() {
   }
 
   const fillReq = (boxId, sourceContainerId, k) =>
-    http.post(`/api/plastic-boxes/${boxId}/fill`, { token, headers: { 'X-Request-Key': k }, json: { sourceContainerId } })
+    http.post(`/api/plastic-boxes/${boxId}/fill`, { token: ctx.warehouseToken, headers: pdaHeaders({ 'X-Request-Key': k }), json: { sourceContainerId } })
 
   const createdSales = []
   const createdBins = []
@@ -125,8 +125,8 @@ async function main() {
 
   const checkScan = (taskId, barcode, k) =>
     http.post('/api/scan-logs/check', {
-      token,
-      headers: { ...pdaHeaders(), ...(k ? { 'X-Request-Key': k } : {}) },
+      token: ctx.reviewerToken,
+      headers: { ...ctx.reviewerPdaHeaders(), ...(k ? { 'X-Request-Key': k } : {}) },
       json: { taskId, barcode },
     })
 
@@ -155,11 +155,11 @@ async function main() {
   }
 
   const createPackageApi = (taskId) =>
-    http.post('/api/packages', { token, headers: pdaHeaders(), json: { warehouseTaskId: taskId } })
+    http.post('/api/packages', { token: ctx.reviewerToken, headers: ctx.reviewerPdaHeaders(), json: { warehouseTaskId: taskId } })
 
   const addByCode = (pkgId, productCode, qty, k) =>
     http.post(`/api/packages/${pkgId}/add-item`, {
-      token, headers: { ...pdaHeaders(), ...(k ? { 'X-Request-Key': k } : {}) },
+      token: ctx.reviewerToken, headers: { ...ctx.reviewerPdaHeaders(), ...(k ? { 'X-Request-Key': k } : {}) },
       json: { productCode, qty },
     })
 
@@ -167,17 +167,17 @@ async function main() {
   // PDA 端也只能拿到扫到的字符串
   const addByLabel = (pkgId, labelBarcode, k, qty) =>
     http.post(`/api/packages/${pkgId}/add-item`, {
-      token, headers: { ...pdaHeaders(), ...(k ? { 'X-Request-Key': k } : {}) },
+      token: ctx.reviewerToken, headers: { ...ctx.reviewerPdaHeaders(), ...(k ? { 'X-Request-Key': k } : {}) },
       json: qty === undefined ? { labelBarcode } : { labelBarcode, qty },
     })
 
   const removeItemApi = (pkgId, itemId, qty, k) =>
     http.post(`/api/packages/${pkgId}/remove-item`, {
-      token, headers: { ...pdaHeaders(), ...(k ? { 'X-Request-Key': k } : {}) },
+      token: ctx.reviewerToken, headers: { ...ctx.reviewerPdaHeaders(), ...(k ? { 'X-Request-Key': k } : {}) },
       json: qty === undefined ? { itemId } : { itemId, qty },
     })
 
-  const voidPkgApi = (pkgId) => http.post(`/api/packages/${pkgId}/void`, { token, headers: pdaHeaders() })
+  const voidPkgApi = (pkgId) => http.post(`/api/packages/${pkgId}/void`, { token: ctx.reviewerToken, headers: ctx.reviewerPdaHeaders() })
 
   const pkgItems = async (pkgId) =>
     dbQuery(pool, 'SELECT id, product_id, qty, label_container_id FROM package_items WHERE package_id=? ORDER BY id', [pkgId])
@@ -300,7 +300,7 @@ async function main() {
       const statusOf = async (action) => {
         const r = await http.get(
           `/api/system/request-status/${encodeURIComponent(k)}?action=${encodeURIComponent(action)}`,
-          { token, skipGlobalError: true },
+          { token: ctx.reviewerToken, headers: ctx.reviewerPdaHeaders(), skipGlobalError: true },
         )
         assert.ok(r.ok, `查回执失败：${r.status} ${JSON.stringify(r.data).slice(0, 200)}`)
         return r.data?.data

@@ -68,7 +68,7 @@ export function usePdaUpdate() {
   const checkUpdate = useCallback(async (options?: { manual?: boolean }) => {
     const manual = options?.manual === true
     if (!nativeUpdateSupported) {
-      if (manual) toast.success('已是最新版本，无需安装')
+      if (manual) toast.success('当前为网页版，无需手动安装更新')
       setNewVersion(null)
       return
     }

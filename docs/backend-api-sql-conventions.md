@@ -1,5 +1,18 @@
 # 后端 / API / 数据库规范
 
+## PDA 数量输入所需的商品设置
+
+`GET /api/inventory/containers/barcode/:barcode` 的容器信息与 `GET /api/import/stock-batches` 系列返回的批次明细项提供 `allowDecimalQty`，来自 `product_items.allow_decimal_qty`。值为 `false` 时只允许整数，为 `true` 时允许两位小数。未关联到设置时返回 `null`。期初明细按已授权的批次 ID 查询并左连接商品，保留历史明细。该字段用于前端选择键盘和提示，仓库范围、执行权限、库存写入校验及正式版本计算沿用原逻辑。
+
+## 出库扫码和岗位校验
+
+`POST /api/scan-logs` 同时要求 `scan.log.create` 和 `warehouse.task.pick`，`POST /api/scan-logs/check` 同时要求 `scan.log.create` 和 `warehouse.task.check`。`PUT /api/warehouse-tasks/:id/ready` 只接受拣货执行权限。系统管理员沿用全权限规则。登录和 `/auth/me` 返回 `roleCode` 及过滤后的权限。岗位隔离规则见 [权限约定](finance-permission-time.md)。
+
+## 2026-12-12 PDA 归还明细的展示字段
+
+- `getCancelReturnDetail` 的 `containers[]` 补充 `productCode` 和 `unit`。品号来自已关联的 `product_items.code`，单位取当前归还容器的 `inventory_containers.unit`。普通容器沿用 `qty`，套内配件沿用 `quantitySource=active_pick`、`taskReturnQty` 与 `remainingQty`，三者含义不变。
+- `getAdjustmentDetail` 的 `items[].containerReturns[]` 补充来源容器的 `unit`，数量仍取归还明细的 `qty`。两个接口复用已有连接与任务仓库范围校验，字段缺失返回 `null`。不换算数量，不增加查库次数、写入或迁移。回归见 `tests/change-handoff.test.js`。
+
 ## 2026-12-04 公司信息配置白名单与个人资料/头像接口
 
 - **迁移 `313_enrich_company_settings_and_default_warehouse.sql`**：幂等 `INSERT IGNORE` 补齐 13 项企业资料（`company_name`、`company_short_name`、`company_tax_no`、`company_legal_person`、`company_contact`、`company_phone`、`company_email`、`company_website`、`company_address`、`company_bank_name`、`company_bank_account`、`company_intro`、`company_invoice_note`）、`default_warehouse`（`type='warehouse'`）及 `price_rate_a/b/c/d`；历史 `code_prefix_*` 行留在库内，保障 `codeGenerator.js` 连续取号不受影响。
@@ -169,7 +182,9 @@ routes/controller/service 分工及统一 `successResponse` / `AppError` 信封�
 - **请求体解析错误必须映射为 4xx**：body-parser 的 `entity.parse.failed` → 400、`entity.too.large` → 413，不能在 errorHandler 里落到「未知错误」500（2026-09-17 验收修复，此前畸形 JSON 会返回 500 并把堆栈记成 `[Unhandled]`）。
 - **客户、供应商编号由服务端决定**：`POST /api/customers`、`POST /api/suppliers` 的请求体验证排除 `code`，允许 GUI 不带编号提交；service 调用 `generateMasterCode` 后返回并持久化编号。客户端即使提交 `code` 也不能指定编号。两类编辑请求也允许省略编号；供应商编辑若传入 `code` 仍按原有长度与非空规则校验，但 service 不更新已有编号。`npm run smoke:masterdata` 使用真实 HTTP 和独立测试库覆盖该契约。
 - **客户、供应商导入的结算方式单独严格解析**：CSV/XLSX 列仅接收 `现结`/`1`→CASH、`月结`/`2`→MONTHLY、空→默认 MONTHLY；其他非空值返回带行号的错误且该行不入库。CSV 这两类导入须保留原始单元格文本，避免 ExcelJS 将 `01`、`1.0`、`1e0`、`0x1`、`2.0` 转为 1/2 后绕过校验；XLSX 错误单元格也不得转成空值。先校验再取自动编号。历史数据读取继续使用 `normalizeSettlementType` 的旧值兜底，不把它当导入校验器。真实 multipart HTTP 回归为 `npm run smoke:masterdata-import`。
-- **分拣格补分配为主管受控写入**：`GET /api/warehouse-tasks/sorting-bin-pending` 与 `POST /api/warehouse-tasks/:id/assign-sorting-bin` 均要求 `WAREHOUSE_TASK_ASSIGN`；POST 还要求稳定 `X-Request-Key`。GET 接受可选 `taskId` 精确过滤（与 `warehouseId` 均须唯一、安全正整数），在分页前叠加到数据/计数的同一条件，同时保留仓库范围、任务类型、阶段、已绑格与取消/改单挂起限制；空结果不区分他仓状态，不进行写操作。仅销售出库任务在 PICKING/SORTING、无已有分拣格及取消/改单挂起时可补分配。service 锁任务后按同仓空闲格行锁分配，双向绑定、任务事件和资源级幂等回执同事务提交；没有空格返回 409。重放同键返回原回执，不能重复占格或写事件。真实 HTTP/MySQL 并发专项为 `npm run smoke:sorting-bin-recovery`。
+- **提交后自动补分**。`autoAssignAfterCommit` 先去重仓库 ID，一次查询有空闲格的仓库。预查结果只供筛选，分配仍按原仓库顺序分别开启事务，先锁任务再锁空格并复核。单仓失败记日志后继续下一个仓，预查失败留待后续重试，不影响原业务回执。
+- **分拣格查看与补分**。`GET /api/warehouse-tasks/sorting-bin-pending` 接受 `WAREHOUSE_TASK_ASSIGN`、`SORTING_BIN_VIEW` 或 `WAREHOUSE_TASK_VIEW`，按账号范围和设备仓取交集。`taskId`、`warehouseId` 可选且须为唯一安全正整数，列表与总数均先过滤再分页。`GET /api/sorting-bins/scan` 查询商品码和取货码，命中或未命中均不分格。
+- 主管指定任务的 `POST /api/warehouse-tasks/:id/assign-sorting-bin` 要求 `WAREHOUSE_TASK_ASSIGN` 与稳定请求键。PDA 的 `POST /api/sorting-bins/auto-assign` 要求设备会话绑仓、格位查看和分拣执行权限，按当前设备仓处理，禁止指定其他仓。按 `warehouse.autoAssignSortingBins.<仓库ID>` 与 `X-Request-Key` 保存回执，仅返回 `assignedCount`。回放前复核范围，格码与任务号从当前授权列表读取。回归见 `npm run smoke:sorting-bin-recovery`。
 - **系统设置项只允许「真正生效的键」对外**：`settings.service` 维护 `DEPRECATED_SETTING_KEYS`，其中的键不出现在 `GET /api/settings` 列表、也被批量保存静默跳过。当前包含 `sale_prefix`/`purchase_prefix`/`stockcheck_prefix`（迁移 230/231 后由 `code_prefix_*` 接管）、`code_digits`（codeGenerator 未读取，固定 6 位主数据/3 位流水）与 `code_prefix_customer`/`code_prefix_supplier`/`code_prefix_product`（`generateMasterCode` 刻意不接入前缀覆盖）。恢复这些能力必须先把 codeGenerator 真正接上配置并处理新老编号格式分叉，不能只把键放回页面。
 - **SQL 标识符（表名/列名/列清单/别名）必须经 `assertSqlIdentifier` / `assertSqlColumnList` 白名单校验**（`backend/src/utils/sqlIdentifier.js`）；值走 `?` 占位，但**占位符保护不了标识符**，两者必须同时做。契约测试 `npm run test:sql-identifier` 扫描全部 SQL 模板插值，要求每个标识符型插值在**所属函数内**有校验，或命中三种可机械验证的安全形式（硬编码三元白名单、for-of 字面量数组、文件内箭头函数参数）；不接受一句话豁免。2026-09-18 全仓审视据此收口 `lockStatusRow.columns`、`generateMasterCode.table/codeField`、`price-change.applyApprovedPrice`、`search.columns`、`scan-logs` 别名、`carriers.binding` 表名、`price-lists.field` 等 7 处——其中 `columns`、`generateMasterCode` 两处是「同类守卫有、新增入口漏一个参数」的又一实例。背景、审视范围与反向验证证据见 `docs/sql-identifier-guard-2026-09-18.md`。
 - **批量写入用 `VALUES ?`（mysql2 展开二维数组），禁止在循环里逐行 INSERT/UPDATE**：一次生成可能有上百行的路径（采购计划、工资单等）逐行走一次往返会明显变慢。**`VALUES ?` 传空数组会 `ER_PARSE_ERROR`，必须先判 `length`**；表名与列名固定、值走批量参数。2026-09-18 已在 `procurement.service.generatePlan`（每行 3 次往返 → 2 次，快照并入 INSERT）与 `hr.service.createPayroll`（N → 1）落地，实测 MySQL 8.0.46 可用。
@@ -672,3 +687,8 @@ Excel 日期单元格将 mysql2 的北京时间业务时刻转换为 UTC 分量�
 - **知识库解析 worker 并发与退出收口**：`knowledge.parser.js` 新增进程级 worker 并发槽位（上限 2）与客户端断连 `AbortSignal` 强杀，`.md`/`.txt`/`.csv` 同步校验 `maxExtractedChars`；`knowledgeParseWorker.js` 回包后显式 `process.exit(0)` 防残留句柄误触发超时。
 - **锁序与认证边界**：`sale.adjust-command.js` 执行期改单在循环锁容器前一次性升序锁定全部涉及商品与在途绑定的 `stock_dimension`；`containerEngine.js` `splitContainer` 合并目标塑料盒时按 `[cid, tid]` 升序同批加锁；`pda.routes.js` / `pda.sessions.service.js` 为 `POST /api/pda/sessions` 挂登录限流、移出锁外做 `bcrypt`、补齐仓库范围与常量时间 sha256 校验；`app-update.service.js` 复用 Express `trust proxy`；`kdniao.js` 补 `redirect: 'error'` 与 1 MiB 响应体上限；`schema-reconcile.js` 补对账 `kit_definitions` 与 `fin_invoices` 活跃唯一键；`schema-decimal-policy.test.js` 扩展拦截 `INT`/`BIGINT`/`NUMERIC` 数量列并剥离 SQL 字符串字面量防误报。
 - **小满安全隔离与退役接口收口**：`agent/src/context.js` 移除 `<untrusted_data` 短路绕过、扩展自由文本隔离字段并隔离 `activeContext`/`sessionSummary`；`agent/src/tools/domain-read.js`、`core-read.js`、`action-permissions.js`、`playbooks/index.js` 下线 12 个已退役会计 404 接口、`fixed_assets`、`backfills` 与退役手册，移除 R1 `save_entity_note`（后端 `entity-notes.service.js` 写操作收紧为实体编辑权或 `knowledge.manage`）；`agent/src/runtime.js` 对 `GET /audit-logs` 增加权限自检；`agent/src/llm.js` 补 `max_tokens` 输出上限。
+
+### 2026-12-09 PDA 审查后端接口与查询口径修复
+
+- **服务端过滤与向后兼容分页**：`GET /api/inbound-tasks` 新增可选 `submittedOnly=1`（列表与 `COUNT(*)` 共同过滤 `t.submitted_at IS NOT NULL`，ERP 默认仍含草稿）；`GET /api/warehouse-tasks/my` 与 `GET /api/inventory/containers/pending-confirm` 在传入 `page`/`pageSize` 时返回 `{ list, total, page, pageSize }`（待确认新码另带 `awaitingPrintTotal`，拣货排序补 `wt.id DESC` 唯一键防翻页重漏），无参调用仍兼容原裸数组返回。
+- **补盒 SQL、单位汇总与退货出库锁定码**：`plastic-boxes.service.js` `findReplenishAlerts` 移除不存在列 `barcode_confirmed`，改为复用 `status`、`transfer_order_id IS NULL` 与非 legacy 条件；`warehouse-tasks.query.js` 的 `findAll` 与 `listReturnOutPending` 单次分组返回 `unitTotals`，`findById` 补返回 `lockedBarcodes` 供深链退货出库执行与队列同等的实物条码核对。实库专项回归入口为 `npm run smoke:pda-audit-20261209`（`tests/pda-audit-20261209.smoke.test.js`）。

@@ -32,7 +32,7 @@ test.each([undefined, 'pda'] as const)('既有 repack 第四参数 %s 和普通�
   expect(calls).toHaveLength(1)
   expect(calls[0]).toMatchObject({ baseURL: '/api', url: '/plastic-boxes/4/repack', skipGlobalError: true, data: JSON.stringify({ perBoxQty: 20, boxCount: 2 }) })
   expect(calls[0].headers['X-Request-Key']).toBe('original')
-  expect(calls[0].headers['X-Client']).toBe(client)
+  expect(calls[0].headers['X-Client']).toBe('pda')
   expect(calls[0]._erpApiFallbackTried).toBeUndefined()
 })
 test('既有普通回执查询保留原路由/动作，无固定端点或fallback标记', async () => {

@@ -245,9 +245,8 @@ function routeFixture() {
   for (const method of ['get', 'post', 'put']) router[method] = (route, ...handlers) => routes.push({ method, route, handlers })
   const permissions = require('../backend/src/constants/permissions').PERMISSIONS
   const ctrl = new Proxy({}, { get: (_, name) => ({ handler: name }) })
-  const auth = { authMiddleware: { auth: true }, requirePermission: permission => ({ permission }), requireAnyPermission: any => ({ any }) }
   load('modules/disposal/disposal.routes.js', { express: { Router: () => router }, zod: require('../backend/node_modules/zod'), './disposal.controller': ctrl, './disposal.handling.contracts': load('modules/disposal/disposal.handling.contracts.js', { zod: require('../backend/node_modules/zod'), '../../utils/AppError': AppError, './disposal.handling.rules': rules() }),
-    '../../middleware/auth': auth, '../../constants/permissions': { PERMISSIONS: permissions }, '../../utils/route': { validateBody: schema => ({ schema }) } })
+    ...require('./helpers/offlineRouteAccess').routeGuards, '../../constants/permissions': { PERMISSIONS: permissions }, '../../utils/route': { validateBody: schema => ({ schema }) } })
   return { routes, uses, permissions }
 }
 test('ordinary source API keeps original CREATE/VIEW gates; precise own result is authenticated without write/view gate', () => {
@@ -418,7 +417,7 @@ function actualCheckDecision(statement, clause, sqlMode = '') {
   // Execute its literal replacement arguments taken from production; unknown expressions throw.
   const old = condition.match(/^(.+) =?\s*('(?:[^']|'')*')$/) || condition.match(/^(.+)=('(?:[^']|'')*')$/)
   assert.ok(old && old[1].includes('LOWER(@dh277_check)'), 'unsupported CHECK decision expression')
-  const operations = Array.from(old[1].matchAll(/,('(?:[^']|'')*'|CHAR\(\d+\)),'\'\)/g))
+  const operations = Array.from(old[1].matchAll(/,('(?:[^']|'')*'|CHAR\(\d+\)),''\)/g))
   assert.equal(operations.length, (old[1].match(/REPLACE\(/g) || []).length, 'all actual replacements modelled')
   assert.equal(operations.length, 9, 'only the known prior decision is modelled')
   let normalized = clause.toLowerCase()

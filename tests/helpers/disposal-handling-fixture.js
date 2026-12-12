@@ -104,7 +104,9 @@ function fixture() {
   const service=load('modules/disposal/disposal.handling.js',{...common,'../../config/db':{pool:{getConnection:async()=>conn}},'../../utils/qtyPrecision':qty,'./disposal.handling.release':release})
   const transition=load('utils/statusTransition.js',{'./AppError':AppError,'./sqlIdentifier':ids})
   const wtRules=load('constants/warehouseTaskStatus.js',{'../utils/AppError':AppError})
-  const pick=load('modules/warehouse-tasks/warehouse-tasks.pick.js',{'../../config/db':{pool:{getConnection:async()=>conn}},'../../utils/AppError':AppError,'../../utils/statusTransition':transition,'../../constants/warehouseTaskStatus':wtRules,'./warehouse-task-events.service':{WT_EVENT:{},record:async()=>{}},'../../utils/operationRequest':{beginResourceOperationRequest:async()=>replay ? {replay:true,responseData:replay}: {enabled:false},completeOperationRequest:async()=>{}},'./warehouse-tasks.helpers':{logSideEffectFailure:()=>{},assertTaskPickScanClosure:async()=>calls.push('closure'),assertTaskScope:row=>scope.assertInScope([8],row.warehouse_id)},'./warehouse-tasks.query':{findById:async()=>null},'./pick-suggestions':{}})
+  const pick=load('modules/warehouse-tasks/warehouse-tasks.pick.js',{
+    './warehouse-tasks.sorting-bin': { autoAssignAfterCommit() { throw Error('退货就绪不得自动分格') } },
+    '../../config/db':{pool:{getConnection:async()=>conn}},'../../utils/AppError':AppError,'../../utils/statusTransition':transition,'../../constants/warehouseTaskStatus':wtRules,'./warehouse-task-events.service':{WT_EVENT:{},record:async()=>{}},'../../utils/operationRequest':{beginResourceOperationRequest:async()=>replay ? {replay:true,responseData:replay}: {enabled:false},completeOperationRequest:async()=>{}},'./warehouse-tasks.helpers':{logSideEffectFailure:()=>{},assertTaskPickScanClosure:async()=>calls.push('closure'),assertTaskScope:row=>scope.assertInScope([8],row.warehouse_id)},'./warehouse-tasks.query':{findById:async()=>null},'./pick-suggestions':{}})
   return { state, conn, sqls, calls, fail, service, facts, release, pick, rules, setReplay: value => { replay = value } }
 }
 function typeFixture(type){

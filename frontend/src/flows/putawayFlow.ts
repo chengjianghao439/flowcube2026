@@ -15,9 +15,37 @@ import { putawayInboundApi } from '@/api/inbound-tasks'
 
 const LOCATION_SCAN_HINT = '扫描库位条码或输入库位编码'
 
+type PutawaySuggestionSource =
+  | 'bound_primary_location'
+  | 'bound_backup_location'
+  | 'bound_primary_rack'
+  | 'bound_backup_rack'
+  | 'same_product'
+  | 'empty_location'
+
+export interface PutawaySuggestionItem {
+  locationId: number
+  locationCode: string
+  containerCount?: number
+  source?: PutawaySuggestionSource
+  rackCode?: string | null
+  isPrimary?: boolean
+}
+
+export interface PutawayBoundRackHint {
+  bindingId: number
+  rackId: number
+  rackCode: string
+  rackName?: string
+  locationId?: number | null
+  locationCode?: string | null
+  isPrimary: boolean
+}
+
 interface PutawaySuggestion {
-  strategy: 'same_product' | 'empty_location'
-  suggestions: Array<{ locationId: number; locationCode: string; containerCount: number }>
+  strategy: 'bound_location' | 'bound_rack' | 'same_product' | 'empty_location'
+  suggestions: PutawaySuggestionItem[]
+  boundRacks?: PutawayBoundRackHint[]
 }
 
 export interface PutawayFlowContext {
@@ -28,9 +56,31 @@ export interface PutawayFlowContext {
   productName?: string | null
   qty?: number | null
   unit?: string | null
-  suggestedLocations?: Array<{ locationId: number; locationCode: string }> | null
+  suggestedLocations?: PutawaySuggestionItem[] | null
+  suggestionStrategy?: PutawaySuggestion['strategy'] | null
+  boundRacks?: PutawayBoundRackHint[] | null
   deviationArmedCode?: string | null
   [key: string]: unknown
+}
+
+export function formatPutawaySuggestionSource(item?: PutawaySuggestionItem | null): string | null {
+  if (!item?.source) return null
+  switch (item.source) {
+    case 'bound_primary_location':
+      return item.rackCode ? `绑定主库位 · 货架 ${item.rackCode}` : '绑定主库位'
+    case 'bound_backup_location':
+      return item.rackCode ? `备选绑定库位 · 货架 ${item.rackCode}` : '备选绑定库位'
+    case 'bound_primary_rack':
+      return item.rackCode ? `绑定主货架 ${item.rackCode}` : '绑定主货架'
+    case 'bound_backup_rack':
+      return item.rackCode ? `备选绑定货架 ${item.rackCode}` : '备选绑定货架'
+    case 'same_product':
+      return '同商品在库库位'
+    case 'empty_location':
+      return '本仓空库位'
+    default:
+      return null
+  }
 }
 
 function isStrictContainerScan(raw: string): boolean {
@@ -76,17 +126,31 @@ export function makePutawayFlow(
             return { ok: false, message: '该库存条码不属于当前收货单' }
           }
           // 拉取推荐库位；失败不阻断上架（推荐是辅助，不是硬前提）
-          let suggested: Array<{ locationId: number; locationCode: string }> | null = null
+          let suggested: PutawaySuggestionItem[] | null = null
+          let suggestionStrategy: PutawaySuggestion['strategy'] | null = null
+          let boundRacks: PutawayBoundRackHint[] | null = null
           try {
             const sug = await apiClient.get<PutawaySuggestion>(
               `/inbound-tasks/${ctx.taskId}/putaway-suggestion`,
               { params: { containerId: d.containerId }, skipGlobalError: true },
             )
+            suggestionStrategy = sug.strategy ?? null
+            boundRacks = Array.isArray(sug.boundRacks) && sug.boundRacks.length ? sug.boundRacks : null
             if (sug.suggestions.length) {
-              suggested = sug.suggestions.map(s => ({ locationId: s.locationId, locationCode: s.locationCode }))
+              suggested = sug.suggestions.map(s => ({
+                locationId: s.locationId,
+                locationCode: s.locationCode,
+                containerCount: s.containerCount,
+                source: s.source,
+                rackCode: s.rackCode ?? null,
+                isPrimary: s.isPrimary,
+              }))
             }
           } catch { /* 推荐拉取失败时静默降级为无推荐 */ }
-          const hint = suggested?.length ? `建议库位 ${suggested[0].locationCode}，${LOCATION_SCAN_HINT}` : LOCATION_SCAN_HINT
+          const firstSourceLabel = formatPutawaySuggestionSource(suggested?.[0])
+          const hint = suggested?.length
+            ? `建议库位 ${suggested[0].locationCode}${firstSourceLabel ? `（${firstSourceLabel}）` : ''}，${LOCATION_SCAN_HINT}`
+            : LOCATION_SCAN_HINT
           return {
             ok:         true,
             message:    `✓ ${d.productName ?? '商品'}，${hint}`,
@@ -98,6 +162,8 @@ export function makePutawayFlow(
               qty: d.remainingQty ?? null,
               unit: d.unit ?? null,
               suggestedLocations: suggested,
+              suggestionStrategy,
+              boundRacks,
               deviationArmedCode: null,
             },
           }
@@ -133,9 +199,10 @@ export function makePutawayFlow(
           const isSuggested = !suggestions?.length || suggestions.some(s => s.locationId === loc.id)
           const deviated = !isSuggested
           if (deviated && ctx.deviationArmedCode !== loc.code) {
+            const primarySource = formatPutawaySuggestionSource(suggestions![0])
             return {
               ok: false,
-              message: `⚠ 与建议库位 ${suggestions![0].locationCode} 不符，确认放到库位 ${loc.code} 请再扫一次`,
+              message: `⚠ 与建议库位 ${suggestions![0].locationCode}${primarySource ? `（${primarySource}）` : ''} 不符，确认放到库位 ${loc.code} 请再扫一次`,
               context: { deviationArmedCode: loc.code },
             }
           }
@@ -167,6 +234,8 @@ export function makePutawayFlow(
               qty: null,
               unit: null,
               suggestedLocations: null,
+              suggestionStrategy: null,
+              boundRacks: null,
               deviationArmedCode: null,
             },
           }

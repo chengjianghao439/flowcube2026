@@ -10,6 +10,7 @@ interface PdaRoutePermissionProps {
   title: string
   required: PdaPerm[]
   mode?: 'all' | 'any'
+  allowNonOperator?: boolean
   backTo?: string
   children: ReactNode
 }
@@ -18,11 +19,12 @@ export default function PdaRoutePermission({
   title,
   required,
   mode = 'all',
+  allowNonOperator = false,
   backTo = '/pda',
   children,
 }: PdaRoutePermissionProps) {
   const navigate = useNavigate()
-  const { permissionsMissing, canAll, canAny } = usePdaRole()
+  const { permissionsMissing, hasWarehouseQualification, canAll, canAny } = usePdaRole()
   // 订阅设备绑定状态：若作业中途设备被 ERP 停用/清绑，路由壳立即切入受限引导页
   useSyncExternalStore(subscribeDeviceBinding, getDeviceBindingSnapshot, getDeviceBindingSnapshot)
 
@@ -60,7 +62,22 @@ export default function PdaRoutePermission({
     )
   }
 
-  const allowed = mode === 'all' ? canAll(required) : canAny(required)
+  if (!allowNonOperator && !hasWarehouseQualification) {
+    return (
+      <div className="min-h-screen bg-background">
+        <PdaHeader title={title} onBack={() => navigate(backTo)} />
+        <PdaEmptyState
+          icon={<Ban aria-hidden="true" className="h-12 w-12 text-destructive-ink" />}
+          title="未授予库房现场作业资格"
+          description="本页面涉及库房实物作业，仅限具备「库房现场作业资格」的库房作业员账号操作；非库房岗位不可代扫执行。"
+          actionText="返回工作台"
+          onAction={() => navigate('/pda')}
+        />
+      </div>
+    )
+  }
+
+  const allowed = required.length === 0 ? true : (mode === 'all' ? canAll(required) : canAny(required))
   if (!allowed) {
     return (
       <div className="min-h-screen bg-background">

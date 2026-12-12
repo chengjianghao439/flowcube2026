@@ -193,11 +193,12 @@ beforeEach(() => {
       id: 1,
       username: 'checker',
       realName: '复核员',
-      roleCode: 'warehouse',
+      roleId: 52,
+      roleCode: 'preset_warehouse_reviewer',
       permissions: [
+        PERMISSIONS.PDA_WAREHOUSE_EXECUTE,
         PERMISSIONS.SORTING_BIN_VIEW,
         PERMISSIONS.WAREHOUSE_TASK_VIEW,
-        PERMISSIONS.WAREHOUSE_TASK_SORT,
         PERMISSIONS.WAREHOUSE_TASK_CHECK,
         PERMISSIONS.WAREHOUSE_TASK_PACK,
       ],
@@ -220,6 +221,11 @@ afterEach(async () => {
 test('分拣复核页切换至复核确认，扫分拣格 S03 锁定订单并扫箱码完成复核解锁装箱', async () => {
   await mount('/pda/sort')
 
+  expect(host.textContent).toContain('待复核订单')
+  const sortTab = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('分拣进度'))
+  await act(async () => { sortTab!.click() })
+  await settle()
+  expect(host.querySelector('[data-testid="mock-scanner"]')).toBeNull()
   const checkTab = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('复核确认'))
   expect(checkTab).toBeDefined()
   await act(async () => { checkTab!.click() })
@@ -284,13 +290,12 @@ test('分拣格明细页对「待复核」订单点击去复核确认，直达�
   expect(host.textContent).toContain('分拣格 S03')
   expect(host.textContent).not.toContain('部分确认')
   expect(host.querySelector('section[aria-label="未确认"]')?.textContent).toContain('整箱 I000002')
-  expect(host.querySelector('section[aria-label="已确认"]')?.textContent).toContain('取货码 I000099')
-  expect(host.querySelector('section[aria-label="已确认"]')?.textContent).toContain('复核人：李复核')
+  // 已确认默认折叠，不占据首屏；点击展开后可查看复核人与时间
+  expect(host.querySelector('section[aria-label="已确认"]')).toBeNull()
 
-  // 点击「已确认」筛选，仅展示已确认条码
   const confirmedBtn = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('已确认'))
   expect(confirmedBtn).toBeDefined()
   await act(async () => { confirmedBtn!.click() })
   expect(host.querySelector('section[aria-label="已确认"]')?.textContent).toContain('取货码 I000099')
-  expect(host.querySelector('section[aria-label="未确认"]')).toBeNull()
+  expect(host.querySelector('section[aria-label="已确认"]')?.textContent).toContain('复核人：李复核')
 })

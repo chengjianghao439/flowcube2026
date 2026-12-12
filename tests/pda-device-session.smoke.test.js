@@ -109,15 +109,18 @@ async function scenarioRegisterAndBind(ctx, log, token) {
     String(row.secret_hash).slice(0, 20),
   )
 
-  const session = await openSession(http, token, created.data)
-  log.assert('用密钥可以换到设备票据', session.status === 200 && !!session.token, `status=${session.status}`)
+  const session = await openSession(http, ctx.warehouseToken, created.data)
+  log.assert('库房作业员用密钥可以换到设备票据', session.status === 200 && !!session.token, `status=${session.status}`)
   log.assert(
     '★ 票据带回设备绑定的仓库（跨仓拦截据此判定）',
     Number(session.warehouseId) === Number(warehouse.id),
     `票据仓库=${session.warehouseId} 期望=${warehouse.id}`,
   )
 
-  const wrongSecret = await openSession(http, token, { deviceCode: created.data.deviceCode, deviceSecret: 'x'.repeat(64) })
+  const unboundAttempt = await registerDevice(http, token, { deviceName: '禁止不限仓设备', warehouseId: null })
+  log.assert('★ 登记不限仓设备（warehouseId=null）必须被 400 拒绝', unboundAttempt.status === 400, `status=${unboundAttempt.status}`)
+
+  const wrongSecret = await openSession(http, ctx.warehouseToken, { deviceCode: created.data.deviceCode, deviceSecret: 'x'.repeat(64) })
   log.assert('错误密钥换不到票据', wrongSecret.status === 401, `status=${wrongSecret.status}`)
 
   return { device: created.data, sessionToken: session.token }
@@ -125,21 +128,21 @@ async function scenarioRegisterAndBind(ctx, log, token) {
 
 async function scenarioCrossWarehouseBlocked(ctx, log, token, bound) {
   log.section('跨仓拦截：绑了 A 仓的机器扫 B 仓的单据必须被拒')
-  const { http, pdaSessionHeaders } = ctx
+  const { http, pdaSessionHeaders, warehouseToken } = ctx
 
   const otherWarehouse = await createWarehouse(ctx.pool, '设备会话外仓')
   const mine = await seedInboundTask(ctx, token, ctx.warehouse)
   const others = await seedInboundTask(ctx, token, otherWarehouse)
 
   const okResp = await http.post(`/api/inbound-tasks/${mine.taskId}/receive`, {
-    token,
+    token: warehouseToken,
     headers: pdaSessionHeaders(bound.sessionToken),
     json: { productId: Number(mine.product.id), packages: [{ qty: 1 }] },
   })
   log.assert('本仓的收货正常放行', okResp.ok, `status=${okResp.status} ${JSON.stringify(okResp.data).slice(0, 140)}`)
 
   const blocked = await http.post(`/api/inbound-tasks/${others.taskId}/receive`, {
-    token,
+    token: warehouseToken,
     headers: pdaSessionHeaders(bound.sessionToken),
     json: { productId: Number(others.product.id), packages: [{ qty: 1 }] },
   })
@@ -155,11 +158,11 @@ async function scenarioCrossWarehouseBlocked(ctx, log, token, bound) {
 
 async function scenarioDisableRevokes(ctx, log, token, bound) {
   log.section('设备停用：票据立刻失效（设备丢失时的止血手段）')
-  const { http, pdaSessionHeaders } = ctx
+  const { http, pdaSessionHeaders, warehouseToken } = ctx
 
   const task = await seedInboundTask(ctx, token, ctx.warehouse)
   const before = await http.post(`/api/inbound-tasks/${task.taskId}/receive`, {
-    token, headers: pdaSessionHeaders(bound.sessionToken),
+    token: warehouseToken, headers: pdaSessionHeaders(bound.sessionToken),
     json: { productId: Number(task.product.id), packages: [{ qty: 1 }] },
   })
   log.assert('停用前可正常作业', before.ok, `status=${before.status}`)
@@ -183,7 +186,7 @@ async function scenarioDisableRevokes(ctx, log, token, bound) {
   // 数量刻意与上一次不同：同商品同箱型 30 秒内重复提交会命中重复扫码防重（P1-5），
   // 那是另一条正确生效的闸门，会掩盖这里真正要验的设备会话行为。
   const after = await http.post(`/api/inbound-tasks/${task.taskId}/receive`, {
-    token, headers: pdaSessionHeaders(bound.sessionToken),
+    token: warehouseToken, headers: pdaSessionHeaders(bound.sessionToken),
     json: { productId: Number(task.product.id), packages: [{ qty: 2 }] },
   })
   log.assert(
@@ -225,11 +228,11 @@ async function scenarioResetSecret(ctx, log, token) {
 
 async function scenarioNoSessionBehaviour(ctx, log, token) {
   log.section('未绑定设备的机器：一律不许作业')
-  const { http } = ctx
+  const { http, warehouseToken } = ctx
   const task = await seedInboundTask(ctx, token, ctx.warehouse)
 
   const resp = await http.post(`/api/inbound-tasks/${task.taskId}/receive`, {
-    token, headers: noSessionHeaders(),
+    token: warehouseToken, headers: noSessionHeaders(),
     json: { productId: Number(task.product.id), packages: [{ qty: 1 }] },
   })
   log.assert(
@@ -256,7 +259,7 @@ async function scenarioPackagesRequireSession(ctx, log, token) {
 
   for (const [method, path, json] of probes) {
     const resp = await http[method.toLowerCase()](path, {
-      token,
+      token: ctx.warehouseToken,
       headers: noSessionHeaders(),
       json: json ?? undefined,
     })

@@ -6,8 +6,6 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { AxiosAdapter } from 'axios'
 import client, { setApiClientBaseURL } from '@/api/client'
-import { _registerConfirmFn, type ConfirmOptions } from '@/lib/confirm'
-import { SectionVisibilityContext } from '@/components/layout/SectionVisibilityContext'
 import { useAuthStore } from '@/store/authStore'
 import { PERMISSIONS as P } from '@/lib/permission-codes'
 import type { DisposalOrder } from '@/types/disposal'
@@ -24,7 +22,6 @@ vi.mock('@/components/ui/select', async () => {
 const oldAdapter = client.defaults.adapter
 let root: Root, host: HTMLDivElement
 const requests: string[] = []
-const confirms: ConfirmOptions[] = []
 const detail = (type: 1 | 2 | 3, status: DisposalOrder['status'] = 2): DisposalOrder => ({ id: 11, disposalNo: 'DP11', warehouseId: 8, warehouseName: 'fixture', status, statusName: '待审批', totalValue: 10, operatorId: 7, operatorName: 'fixture', approvedBy: null, approvedByName: null, approvedAt: null, rejectReason: null, disposedAt: null, createdAt: '2026-10-04T00:00:00Z', items: [{ id: 1, productId: 3, productCode: 'P3', productName: 'fixture', unit: '个', articleNumber: null, spec: null, color: null, quantity: 2, unitValue: 5, value: 10, disposeType: type, disposeTypeName: 'fixture' }] })
 async function draw(children: React.ReactNode) { await act(async () => { root.render(<MemoryRouter initialEntries={['/disposals']}><QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })}>{children}</QueryClientProvider></MemoryRouter>); await new Promise(resolve => setTimeout(resolve, 15)) }) }
 beforeEach(() => { Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true }); host = document.createElement('div'); document.body.append(host); root = createRoot(host); requests.length = 0; useAuthStore.setState({ token: 'offline', user: { id: 9, username: 'fixture', realName: 'fixture', roleId: 2, roleName: 'fixture', permissions: [P.INVENTORY_DISPOSAL_VIEW, P.INVENTORY_DISPOSAL_APPROVE, P.INVENTORY_DISPOSAL_CREATE, P.INVENTORY_DISPOSAL_EXECUTE] } }); client.defaults.adapter = (async config => { const path = config.url || ''; requests.push(path); if (!['/warehouses/active', '/disposals'].includes(path)) throw Error(`Unexpected offline API: ${path}`); return { status: 200, statusText: 'OK', headers: {}, config, data: { success: true, data: path === '/warehouses/active' ? [] : { list: [], pagination: { total: 0, page: 1, pageSize: 20 } } } } }) satisfies AxiosAdapter })
@@ -33,30 +30,12 @@ it('历史1/2待审保留驳回取消，但不再批准直接扣库', async () =
 it.each([1, 2] as const)('历史已批准类型%s明确待签认且无执行/取消假出口，历史价保持', async type => { await draw(<Detail open id={11} initialDetail={detail(type, 3)} onClose={() => {}} />); expect(document.querySelector('[role="dialog"] h2')?.textContent).toContain('待签认'); expect([...document.querySelectorAll('button')].some(b => /执行|审批通过|取消/.test(b.textContent || ''))).toBe(false); expect(document.body.textContent).toContain('历史参考价'); const caption = document.querySelector('.fc-dialog-caption')!; expect(caption.textContent).toContain('本单含促销、退供应商或异常明细，不能直接扣库'); expect(caption.querySelector('[role="alert"]')).not.toBeNull(); expect(document.body.textContent?.match(/本单含促销、退供应商或异常明细/g)).toHaveLength(1); expect(document.body.textContent).not.toContain('核对来源明细、审批与处理进度。') })
 it.each([[1, '草稿'], [2, '待审批'], [3, '已批准']] as const)('报废类型status%s使用标准状态而不因错误API文案展示待签认', async (status, label) => { await draw(<Detail open id={11} initialDetail={detail(3, status)} onClose={() => {}} />); const title = document.querySelector('[role="dialog"] h2')?.textContent; expect(title).toContain(label); expect(title).not.toContain('待签认') })
 it('VIEW-only可达建议入口，无报废创建按钮/自动建议读取', async () => { useAuthStore.setState(s => ({ user: { ...s.user!, permissions: [P.INVENTORY_DISPOSAL_VIEW] } })); await draw(<Page />); expect(document.body.textContent).toContain('滞销建议'); expect(document.body.textContent).not.toContain('新建报废单'); expect(requests).not.toContain('/disposals/suggestions') })
-it.each(['hidden', 'close', 'id', 'serverABA', 'permission'])('真正详情的旧确认回调在%s后不POST，也不关闭新详情', async change => {
-  confirms.length = 0; _registerConfirmFn(options => confirms.push(options))
-  let closes = 0, active = true, open = true, value = detail(3, 3)
-  const render = () => draw(<SectionVisibilityContext.Provider value={active}><Detail open={open} id={value.id} initialDetail={value} onClose={() => { closes++ }} /></SectionVisibilityContext.Provider>)
-  await render(); await act(async () => [...document.querySelectorAll('button')].find(button => button.textContent === '执行报废')!.click())
-  const oldConfirm = confirms.at(-1)!.onConfirm
-  if (change === 'hidden') { active = false; await render(); active = true }
-  if (change === 'close') { open = false; await render(); open = true }
-  if (change === 'id') value = { ...detail(3, 3), id: 12, disposalNo: 'DP12' }
-  if (change === 'serverABA') await act(async () => { setApiClientBaseURL('/b'); setApiClientBaseURL('/a') })
-  if (change === 'permission') await act(async () => useAuthStore.setState(s => ({ user: { ...s.user!, permissions: [P.INVENTORY_DISPOSAL_VIEW] } })))
-  await render(); await act(async () => { await oldConfirm() })
-  expect(requests.filter(path => path.endsWith('/dispose'))).toHaveLength(0); expect(closes).toBe(0)
-})
-it('执行ACK晚到另一单详情时保留原请求，不能关闭或显示另一单成功', async () => {
-  confirms.length = 0; _registerConfirmFn(options => confirms.push(options))
-  let release: (() => void) | undefined, closes = 0, value = detail(3, 3)
-  client.defaults.adapter = (async config => { requests.push(config.url!); if (config.method !== 'post' || config.url !== '/disposals/11/dispose') throw Error('Only original frozen POST allowed'); await new Promise<void>(resolve => { release = resolve }); return { status: 200, statusText: 'OK', headers: {}, config, data: { success: true, data: { id: 11, disposalNo: 'DP11', disposedValue: 10 } } } }) satisfies AxiosAdapter
-  const render = () => draw(<Detail open id={value.id} initialDetail={value} onClose={() => { closes++ }} />)
-  await render(); await act(async () => [...document.querySelectorAll('button')].find(button => button.textContent === '执行报废')!.click())
-  let pending: unknown; await act(async () => { pending = confirms.at(-1)!.onConfirm(); await new Promise(resolve => setTimeout(resolve, 5)) })
-  value = { ...detail(3, 3), id: 12, disposalNo: 'DP12' }; await render()
-  await act(async () => { release!(); await pending }); expect(closes).toBe(0); expect(document.body.textContent).toContain('DP12'); expect(document.body.textContent).not.toContain('报废已确认完成')
-  expect(localStorage.getItem('flowcube-disposal-execution-v1')).toContain('disposal.dispose.11')
+it('已批准报废单在 ERP 不渲染直接执行报废按钮，并引导由 PDA 扫码执行', async () => {
+  await draw(<Detail open id={11} initialDetail={detail(3, 3)} onClose={() => {}} />)
+  const labels = [...document.querySelectorAll('button')].map(b => b.textContent)
+  expect(labels).not.toContain('执行报废')
+  expect(document.body.textContent).toContain('PDA')
+  expect(requests.filter(path => path.endsWith('/dispose'))).toHaveLength(0)
 })
 it('VIEW建议经真实API展示单位参考价、零参考量不圈选；正常入口沿用已有草稿query并保留圈选', async () => {
   useAuthStore.setState(s => ({ user: { ...s.user!, permissions: [P.INVENTORY_DISPOSAL_VIEW, P.SALE_ORDER_CREATE] } }))

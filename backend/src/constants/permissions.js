@@ -75,14 +75,18 @@ const PERMISSIONS = {
   INBOUND_ORDER_UPDATE: 'inbound.order.update',
   INBOUND_ORDER_SUBMIT: 'inbound.order.submit',
   INBOUND_ORDER_CANCEL: 'inbound.order.cancel',
-  // 撤回已收货/已完成收货（会作废容器、反冲库存并冲销应付），独立于普通取消草稿/结束收货
+  // 撤回已收货/已完成收货（会作废容器、反冲库存并冲销应付），拆分为 ERP 发起（void_receipt）与 PDA 核箱执行（void_execute）
   INBOUND_ORDER_VOID_RECEIPT: 'inbound.order.void_receipt',
+  INBOUND_ORDER_VOID_EXECUTE: 'inbound.order.void_execute',
   INBOUND_RECEIVE_EXECUTE: 'inbound.receive.execute',
   INBOUND_PUTAWAY_EXECUTE: 'inbound.putaway.execute',
   INBOUND_PRINT_REPRINT: 'inbound.print.reprint',
 
   INVENTORY_VIEW: 'inventory.view',
   INVENTORY_ADJUST: 'inventory.adjust',
+  STOCK_OUTBOUND_EXECUTE: 'stock.outbound.execute',
+  STOCK_INIT_EXECUTE: 'stock.init.execute',
+  STOCK_INIT_APPROVE: 'stock.init.approve',
   INVENTORY_CONTAINER_MOVE: 'inventory.container.move',
   INVENTORY_CONTAINER_SPLIT: 'inventory.container.split',
   INVENTORY_TRACE_VIEW: 'inventory.trace.view',
@@ -96,6 +100,7 @@ const PERMISSIONS = {
   STOCKCHECK_VIEW: 'stockcheck.view',
   STOCKCHECK_CREATE: 'stockcheck.create',
   STOCKCHECK_UPDATE: 'stockcheck.update',
+  STOCKCHECK_APPROVE: 'stockcheck.approve',
   STOCKCHECK_SUBMIT: 'stockcheck.submit',
   STOCKCHECK_CANCEL: 'stockcheck.cancel',
 
@@ -263,6 +268,8 @@ const PERMISSIONS = {
   PRINT_PRINTER_MANAGE: 'print.printer.manage',
   PDA_DEVICE_VIEW: 'pda.device.view',
   PDA_DEVICE_MANAGE: 'pda.device.manage',
+  // 库房现场作业资格：所有 PDA 物理库存写入的必备前提，且不接受系统管理员角色默认豁免
+  PDA_WAREHOUSE_EXECUTE: 'pda.warehouse.execute',
 
   AUDIT_LOG_VIEW: 'audit.log.view',
   AUDIT_LOG_CLEAR: 'audit.log.clear',

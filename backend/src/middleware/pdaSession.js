@@ -119,6 +119,10 @@ function pdaSessionRequired() {
     }
 
     req.pda = buildPdaContext(row)
+    if (!Number.isSafeInteger(Number(req.pda.warehouseId)) || Number(req.pda.warehouseId) <= 0) {
+      logger.warn('PDA device unbound warehouse denied', { ...getRouteMeta(req), deviceCode: req.pda.deviceCode }, 'PDASession')
+      return next(new AppError('该 PDA 设备未绑定具体仓库，禁止执行现场库存作业，请先在设备管理绑定所属仓库', 403, 'PDA_DEVICE_WAREHOUSE_REQUIRED'))
+    }
     const nowMs = Date.now()
     const throttleKey = `${req.pda.sessionId}:${req.pda.deviceId}`
     const prevSeenMs = lastSeenWriteAt.get(throttleKey) || 0

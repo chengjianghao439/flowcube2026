@@ -1,18 +1,8 @@
-/**
- * PDA 角色显示与权限判定
- *
- * 显示角色映射（仅用于 UI 展示）：
- *  roleId=1  → 主管 supervisor  ：全部 PDA 功能 + 管理操作
- *  roleId=2  → 主管 supervisor  ：仓库管理员，等同主管
- *  roleId=3  → 收货员 receiver  ：仅收货入库
- *  roleId=4  → 拣货员 picker    ：拣货 + 复核 + 出库
- *  roleId=5  → 打包员 packer    ：复核 + 打包 + 出库
- *  其他岗位使用后端返回的真实名称，不按 ID 猜测。
- *
- */
+/** 角色名称只用于展示。仓库执行资格、岗位编码与动作权限由服务端返回。 */
+import { allowsWarehouseDuty, REVIEWER_ROLE } from '@/lib/warehouseDuties'
 import { useAuthStore } from '@/store/authStore'
 import { hasPermission } from '@/lib/permissions'
-import type { PermissionCode } from '@/lib/permission-codes'
+import { PERMISSIONS, type PermissionCode } from '@/lib/permission-codes'
 import { visibleAccountIdentity } from '@/lib/visibleAccountIdentity'
 
 type PdaRole = 'supervisor' | 'picker' | 'packer' | 'receiver' | 'other'
@@ -24,7 +14,6 @@ function toPdaRole(roleId: number): PdaRole {
   if (roleId === 1 || roleId === 2) return 'supervisor'
   if (roleId === 3)                 return 'receiver'
   if (roleId === 4)                 return 'picker'
-  if (roleId === 5)                 return 'packer'
   return 'other'
 }
 
@@ -32,7 +21,7 @@ function toPdaRole(roleId: number): PdaRole {
 const PDA_ROLE_LABEL: Record<PdaRole, string> = {
   supervisor: '主管',
   picker:     '拣货员',
-  packer:     '打包员',
+  packer:     '复核员',
   receiver:   '收货员',
   other:      '操作员',
 }
@@ -49,11 +38,22 @@ const PDA_ROLE_COLOR: Record<PdaRole, string> = {
 export function usePdaRole() {
   const user   = useAuthStore(s => s.user)
   const roleId = user?.roleId ?? 4
-  const role   = toPdaRole(roleId)
+  const role = user?.roleCode === REVIEWER_ROLE ? 'packer' : toPdaRole(roleId)
   const permissions = Array.isArray(user?.permissions) ? user.permissions : []
   const permissionsLoaded = Array.isArray(user?.permissions)
   const permissionsMissing = !!user && !permissionsLoaded
   const visibleIdentity = user ? visibleAccountIdentity(user) : null
+  // 系统管理员（roleId=1）在 ERP 与 PDA 均拥有最大权限；其他岗位须显式授予 pda.warehouse.execute
+  const isSuperAdmin = roleId === 1
+  const hasWarehouseQualification = isSuperAdmin || permissions.includes(PERMISSIONS.PDA_WAREHOUSE_EXECUTE)
+  const checkPdaPerm = (p: PdaPerm): boolean => {
+    if (isSuperAdmin) return true
+    if (!allowsWarehouseDuty(user?.roleCode, p)) return false
+    if (p === PERMISSIONS.INVENTORY_VIEW) {
+      return hasPermission(permissions, p, roleId)
+    }
+    return hasWarehouseQualification && permissions.includes(p)
+  }
 
   return {
     role,
@@ -66,9 +66,10 @@ export function usePdaRole() {
     permissions,
     permissionsLoaded,
     permissionsMissing,
-    can: (p: PdaPerm) => hasPermission(permissions, p, roleId),
-    canAll: (perms: PdaPerm[]) => perms.every((perm) => hasPermission(permissions, perm, roleId)),
-    canAny: (perms: PdaPerm[]) => perms.some((perm) => hasPermission(permissions, perm, roleId)),
+    hasWarehouseQualification,
+    can: (p: PdaPerm) => checkPdaPerm(p),
+    canAll: (perms: PdaPerm[]) => perms.every((perm) => checkPdaPerm(perm)),
+    canAny: (perms: PdaPerm[]) => perms.some((perm) => checkPdaPerm(perm)),
     isSupervisor: role === 'supervisor',
   }
 }

@@ -10,7 +10,14 @@ import { roundQuantity } from '@/lib/qtyStep'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { parseBarcode } from '@/utils/barcode'
-import { scanInTransferApi, type TransferScanResult } from '@/api/transfer'
+import {
+  executeTransferDiscrepancyApi,
+  reportTransferDiscrepancyApi,
+  scanInTransferApi,
+  type TransferScanResult,
+} from '@/api/transfer'
+import { createRequestKey } from '@/lib/requestKey'
+import { TRANSFER_ORDER_STATUS } from '@/constants/pdaDocumentStatus'
 import { getContainerByBarcodeApi } from '@/api/inventory'
 import { getLocationByCodeApi } from '@/api/locations'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
@@ -21,6 +28,8 @@ import PdaFlash from '@/components/pda/PdaFlash'
 import PdaFlowSteps from '@/components/pda/PdaFlowSteps'
 import PdaEmptyState, { PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
+import { usePdaWriteAccess } from '@/hooks/usePdaWriteAccess'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
 import { usePdaTransferInDetail } from '@/hooks/usePdaTransferIn'
 import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
@@ -39,9 +48,13 @@ export default function PdaTransferInPage() {
   const { id } = useParams<{ id?: string }>()
   const transferId = id ? Number(id) : 0
   const { flash, ok, err, warn } = usePdaFeedback()
+  const canExecuteTransfer = usePdaWriteAccess(PERMISSIONS.TRANSFER_ORDER_EXECUTE)
 
   // 两步扫码：先扫容器，再扫库位
   const [pendingContainer, setPendingContainer] = useState<string | null>(null)
+  const [discFormOpen, setDiscFormOpen] = useState(false)
+  const [discReason, setDiscReason] = useState('')
+  const [discResponsibleWhId, setDiscResponsibleWhId] = useState<number | null>(null)
   const [scanOwner] = useState(captureInboundEditOwner)
   const mounted = useRef(true), currentTransferId = useRef(transferId), currentOrderId = useRef<number | null>(null), lookupId = useRef(0)
   const pendingScan = useRef<{ transferId: number; barcode: string } | null>(null)
@@ -100,13 +113,43 @@ export default function PdaTransferInPage() {
     onError: (e: unknown, intent) => { if (currentIntent(intent)) err((e as { message?: string })?.message ?? '入库失败') },
   })
 
+  const reportDiscMut = useMutation({
+    mutationFn: () => reportTransferDiscrepancyApi(
+      transferId,
+      { reason: discReason.trim(), responsibleWarehouseId: discResponsibleWhId },
+      createRequestKey(`transfer.discrepancy.report.${transferId}`),
+    ),
+    onSuccess: async () => {
+      setDiscFormOpen(false)
+      setDiscReason('')
+      setDiscResponsibleWhId(null)
+      ok('已提交到货差异，等待 ERP 审批')
+      await qc.invalidateQueries({ queryKey: ['pda-transfer', transferId] })
+      await qc.invalidateQueries({ queryKey: ['pda-transfers'] })
+    },
+    onError: (e: unknown) => err((e as { message?: string })?.message ?? '提交到货差异失败'),
+  })
+
+  const executeDiscMut = useMutation({
+    mutationFn: () => executeTransferDiscrepancyApi(
+      transferId,
+      createRequestKey(`transfer.discrepancy.execute.${transferId}`),
+    ),
+    onSuccess: async () => {
+      ok('已完成到货差异损耗核销')
+      await qc.invalidateQueries({ queryKey: ['pda-transfer', transferId] })
+      await qc.invalidateQueries({ queryKey: ['pda-transfers'] })
+    },
+    onError: (e: unknown) => err((e as { message?: string })?.message ?? '执行损耗核销失败'),
+  })
+
   const handleScan = useCallback(async (raw: string): Promise<PdaScanOutcome> => {
     const b = raw.trim()
     if (!b) return 'ignored'
     if (!mounted.current || !inboundEditOwnerCurrent(scanOwner)) { err('原扫码来源已变化，请返回调拨执行重新打开'); return 'rejected' }
     if (!order) { err('调拨单加载中，请稍后扫码'); return 'rejected' }
     if (order.id !== transferId) { err('调拨单读取结果不一致，请返回重新打开'); return 'rejected' }
-    if (order.status !== 3) { err(`当前状态「${order.statusName}」不能扫码入库`); return 'rejected' }
+    if (order.status !== TRANSFER_ORDER_STATUS.IN_TRANSIT) { err(`当前状态「${order.statusName}」不能扫码入库`); return 'rejected' }
     const parsed = parseBarcode(b)
     if (!currentContainer) {
       // 第一步：扫在途库存条码并即时向服务端核验归属本调拨单且处于在途状态，非本单/已失效当场拒绝
@@ -211,12 +254,15 @@ export default function PdaTransferInPage() {
       </div>
     )
   }
-  if (!isError && order.status !== 3) {
-    const forceClosed = order.closedReason === 'force_close'
-    const completed = order.status === 4 && !forceClosed
-    const description = forceClosed ? '调拨已异常了结，未入库货物已按运输损耗核销。'
-      : completed ? '调拨完成，货物已入库。'
-        : order.status === 5 ? '该调拨单已取消。' : '尚未出库，请先由调出仓扫码出库。'
+  if (!isError && order.status !== TRANSFER_ORDER_STATUS.IN_TRANSIT) {
+    const forceClosed = order.closedReason === 'force_close' || order.closedReason === 'discrepancy_closed'
+    const completed = order.status === TRANSFER_ORDER_STATUS.COMPLETED && !forceClosed
+    const description = order.closedReason === 'discrepancy_closed'
+      ? '调拨到货差异已经 ERP 审批并由调入仓 PDA 完成损耗核销。'
+      : order.closedReason === 'force_close'
+        ? '调拨已短发结案，已发出货物全部入库。'
+        : completed ? '调拨完成，货物已入库。'
+          : order.status === TRANSFER_ORDER_STATUS.CANCELLED ? '该调拨单已取消。' : '尚未出库，请先由调出仓扫码出库。'
     return (
       <div className="min-h-screen bg-background">
         <PdaHeader title="调拨入库" onBack={() => navigate('/pda/transfer')} />
@@ -242,25 +288,22 @@ export default function PdaTransferInPage() {
       />
       <PdaFlash flash={flash} />
 
-      <div className="w-full border-b border-border bg-muted/40">
-        <div className="mx-auto flex max-w-md flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs">
-          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-            <span className="font-medium text-muted-foreground">{order.fromWarehouseName}</span>
-            <ArrowRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-            <span className="rounded-md bg-primary/10 px-2 py-0.5 font-semibold text-primary">
-              调入 {order.toWarehouseName}
-            </span>
-          </div>
-          <span className="shrink-0 font-medium tabular-nums text-muted-foreground">
-            已入 {formatQty(totalReceived)} / {formatQty(totalDeducted)}
-          </span>
-        </div>
-      </div>
-
       <PdaFlowSteps steps={TRANSFER_IN_STEPS} currentId={currentContainer ? 'location' : 'container'} />
 
       <div className="flex-1 overflow-y-auto">
         <div className="max-w-md mx-auto px-4 py-3.5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-border bg-card px-3.5 py-2.5 text-xs">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+              <span className="font-medium text-muted-foreground">{order.fromWarehouseName}</span>
+              <ArrowRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+              <span className="rounded-md bg-primary/10 px-2 py-0.5 font-semibold text-primary">
+                调入 {order.toWarehouseName}
+              </span>
+            </div>
+            <span className="shrink-0 font-medium tabular-nums text-muted-foreground">
+              已入 {formatQty(totalReceived)} / {formatQty(totalDeducted)}
+            </span>
+          </div>
           {isError && <PdaQueryError onRetry={() => { void refetch() }} />}
           {recoveryNotice}
 
@@ -323,18 +366,113 @@ export default function PdaTransferInPage() {
               </PdaCard>
             )
           })}
+
+          {order.discrepancyStatus === 1 && (
+            <div className="rounded-2xl border border-warning/40 bg-warning/10 px-4 py-3 text-xs space-y-1.5">
+              <p className="font-semibold text-warning-ink">已登记到货差异，等待 ERP 审批</p>
+              <p className="text-muted-foreground">
+                原因：{order.discrepancy?.reason || '—'} · 涉及在途条码 {order.discrepancy?.missingContainers?.length ?? order.inTransitContainers?.length ?? 0} 个
+              </p>
+              <p className="text-muted-foreground">审批期间暂停扫码入库；若货物已找回可由 ERP 驳回后继续扫码。</p>
+            </div>
+          )}
+
+          {order.discrepancyStatus === 2 && (
+            <div className="rounded-2xl border border-destructive/40 bg-destructive/5 px-4 py-3 text-xs space-y-2">
+              <p className="font-semibold text-destructive">ERP 已批准到货差异 · 待调入仓 PDA 核销</p>
+              <p className="text-muted-foreground">
+                原因：{order.discrepancy?.reason || '—'}（审批人：{order.discrepancy?.approvedByName || 'ERP'}）
+              </p>
+              {!!order.discrepancy?.missingContainers?.length && (
+                <p className="font-mono text-[11px] text-foreground break-all">
+                  核销条码：{order.discrepancy.missingContainers.map(c => `${c.barcode}×${c.qty}`).join('、')}
+                </p>
+              )}
+              {canExecuteTransfer && (
+                <button
+                  type="button"
+                  disabled={executeDiscMut.isPending}
+                  onClick={() => executeDiscMut.mutate()}
+                  className="w-full min-h-11 rounded-xl bg-destructive px-4 text-sm font-semibold text-destructive-foreground disabled:opacity-50"
+                >
+                  {executeDiscMut.isPending ? '正在核销…' : '确认执行运输损耗核销'}
+                </button>
+              )}
+            </div>
+          )}
+
+          {canExecuteTransfer && Number(order.discrepancyStatus || 0) === 0 && (order.inTransitContainers?.length ?? 0) > 0 && (
+            <div className="rounded-2xl border border-border bg-card px-4 py-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs font-semibold text-foreground">在途货物丢失 / 无法送达？</p>
+                  <p className="text-[11px] text-muted-foreground">
+                    剩余未入库在途条码 {order.inTransitContainers?.length} 个，可登记到货差异提交 ERP 审批
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDiscFormOpen(v => !v)}
+                  className="shrink-0 rounded-xl border border-border px-3 py-1.5 text-xs font-medium text-foreground"
+                >
+                  {discFormOpen ? '收起' : '登记差异'}
+                </button>
+              </div>
+              {discFormOpen && (
+                <div className="space-y-2 pt-1 border-t border-border">
+                  <div className="text-[11px] text-muted-foreground break-all">
+                    未入库在途条码：{order.inTransitContainers?.map(c => `${c.barcode}×${c.qty}`).join('、')}
+                  </div>
+                  <select
+                    aria-label="责任仓库"
+                    value={discResponsibleWhId ?? ''}
+                    onChange={e => setDiscResponsibleWhId(e.target.value ? Number(e.target.value) : null)}
+                    className="w-full min-h-10 rounded-xl border border-input bg-background px-3 text-xs"
+                  >
+                    <option value="">责任仓库（可选）</option>
+                    <option value={order.fromWarehouseId}>调出仓：{order.fromWarehouseName}</option>
+                    <option value={order.toWarehouseId}>调入仓：{order.toWarehouseName}</option>
+                  </select>
+                  <textarea
+                    rows={2}
+                    maxLength={300}
+                    placeholder="填写差异/损耗原因（必填，提交 ERP 审批）"
+                    value={discReason}
+                    onChange={e => setDiscReason(e.target.value)}
+                    className="w-full rounded-xl border border-input bg-background px-3 py-2 text-xs"
+                  />
+                  <button
+                    type="button"
+                    disabled={reportDiscMut.isPending || !discReason.trim()}
+                    onClick={() => reportDiscMut.mutate()}
+                    className="w-full min-h-10 rounded-xl bg-primary px-4 text-xs font-semibold text-primary-foreground disabled:opacity-50"
+                  >
+                    {reportDiscMut.isPending ? '提交中…' : '提交到货差异待 ERP 审批'}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
-      <PdaBottomBar>
-        <PdaScanner
-          onScan={handleScan}
-          placeholder={currentContainer ? '扫描目标库位条码' : '扫描在途库存条码'}
-          disabled={submitMut.isPending || scanAction.submitBlocked || isError || order.id !== transferId || !inboundEditOwnerCurrent(scanOwner)}
-          busy={submitMut.isPending}
-          allowManualEntry={false}
-        />
-      </PdaBottomBar>
+      {canExecuteTransfer ? (
+        <PdaBottomBar>
+          <PdaScanner
+            onScan={handleScan}
+            placeholder={order.discrepancyStatus ? '差异审批中，暂停扫码入库' : currentContainer ? '扫描目标库位条码' : '扫描在途库存条码'}
+            disabled={Boolean(order.discrepancyStatus) || submitMut.isPending || scanAction.submitBlocked || isError || order.id !== transferId || !inboundEditOwnerCurrent(scanOwner)}
+            busy={submitMut.isPending}
+            allowManualEntry={false}
+          />
+        </PdaBottomBar>
+      ) : (
+        <div className="mx-auto w-full max-w-md px-4 pb-6">
+          <p className="rounded-xl border border-border bg-muted/40 px-3 py-2 text-center text-xs text-muted-foreground">
+            当前为同仓只读查看模式，具备调拨执行权限的仓员可扫码入库。
+          </p>
+        </div>
+      )}
     </div>
   )
 }

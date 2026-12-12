@@ -37,7 +37,7 @@ async function input(value: string) { const i = host.querySelector<HTMLInputElem
 beforeEach(() => {
   owner++; localStorage.clear(); requests.length = 0; status = 'not_found'; failQuery = false; root = null; load = null; receiptData = success; readReceipt = null
   setApiClientBaseURL('https://split-a.invalid/api')
-  useAuthStore.getState().login('offline', null, { id: owner, username: 'fixture', realName: 'fixture', roleName: 'fixture', roleId: 5, permissions: [PERMISSIONS.INVENTORY_VIEW, PERMISSIONS.INVENTORY_CONTAINER_SPLIT] })
+  useAuthStore.getState().login('offline', null, { id: owner, username: 'fixture', realName: 'fixture', roleName: 'fixture', roleId: 5, permissions: [PERMISSIONS.PDA_WAREHOUSE_EXECUTE, PERMISSIONS.INVENTORY_VIEW, PERMISSIONS.INVENTORY_CONTAINER_SPLIT] })
   post = async config => { throw new AxiosError('server uncertain', 'ERR_BAD_RESPONSE', config, {}, { status: 503, statusText: 'Unavailable', data: { success: false, message: 'unknown' }, headers: {}, config }) }
   api.defaults.adapter = async config => {
     requests.push(config)
@@ -114,7 +114,7 @@ test('撤权→恢复后的迟到成功仍不得清原记录；撤写权可查�
   let resolve!: (data: unknown) => void; post = () => new Promise(r => { resolve = r })
   await mount(); await click('扫描I11'); await act(flush); await input('3')
   act(() => [...host.querySelectorAll('button')].find(b => b.textContent === '确认拆分')!.click()); await act(flush)
-  act(() => { useAuthStore.getState().updateUser({ permissions: [] }); useAuthStore.getState().updateUser({ permissions: [PERMISSIONS.INVENTORY_VIEW, PERMISSIONS.INVENTORY_CONTAINER_SPLIT] }) })
+  act(() => { useAuthStore.getState().updateUser({ permissions: [] }); useAuthStore.getState().updateUser({ permissions: [PERMISSIONS.PDA_WAREHOUSE_EXECUTE, PERMISSIONS.INVENTORY_VIEW, PERMISSIONS.INVENTORY_CONTAINER_SPLIT] }) })
   await act(async () => { resolve(success); await flush() }); expect(storedNew()).toHaveLength(1)
   act(() => useAuthStore.getState().updateUser({ permissions: [] })); await click('查询原拆分结果'); await act(flush)
   expect(requests.filter(r => r.method === 'get' && r.url?.startsWith('/system/request-status'))).toHaveLength(1)
@@ -126,7 +126,7 @@ test.each(['account-roundtrip', 'server-roundtrip'])('原回执query晚到也不
   act(() => {
     if (change === 'account-roundtrip') {
       useAuthStore.getState().login('other', null, { id: owner + 900, username: 'other', realName: 'other', roleName: 'fixture', roleId: 5, permissions: [] })
-      useAuthStore.getState().login('offline', null, { id: owner, username: 'fixture', realName: 'fixture', roleName: 'fixture', roleId: 5, permissions: [PERMISSIONS.INVENTORY_VIEW, PERMISSIONS.INVENTORY_CONTAINER_SPLIT] })
+      useAuthStore.getState().login('offline', null, { id: owner, username: 'fixture', realName: 'fixture', roleName: 'fixture', roleId: 5, permissions: [PERMISSIONS.PDA_WAREHOUSE_EXECUTE, PERMISSIONS.INVENTORY_VIEW, PERMISSIONS.INVENTORY_CONTAINER_SPLIT] })
     } else { setApiClientBaseURL('https://split-b.invalid/api'); setApiClientBaseURL('https://split-a.invalid/api') }
   })
   await act(async () => { resolve({ status: 'success', data: success, resourceType: 'inventory_container', resourceId: 11 }); await flush() })
@@ -135,7 +135,7 @@ test.each(['account-roundtrip', 'server-roundtrip'])('原回执query晚到也不
 test('登出不删除原拆分；原账号重登录重挂仍可见且不自动重发', async () => {
   seed(); await mount(); act(() => { root!.unmount(); root = null; useAuthStore.getState().logout() })
   expect(localStorage.getItem(key())).toBeTruthy()
-  useAuthStore.getState().login('offline', null, { id: owner, username: 'fixture', realName: 'fixture', roleName: 'fixture', roleId: 5, permissions: [PERMISSIONS.INVENTORY_VIEW, PERMISSIONS.INVENTORY_CONTAINER_SPLIT] })
+  useAuthStore.getState().login('offline', null, { id: owner, username: 'fixture', realName: 'fixture', roleName: 'fixture', roleId: 5, permissions: [PERMISSIONS.PDA_WAREHOUSE_EXECUTE, PERMISSIONS.INVENTORY_VIEW, PERMISSIONS.INVENTORY_CONTAINER_SPLIT] })
   await mount(); expect(host.textContent).toContain('original-key'); expect(requests).toHaveLength(0)
 })
 test('残缺原body或成功身份不一致仍保留人工核对，不把普通返回当本次成功', async () => {
@@ -157,7 +157,7 @@ test.each(['wrong-source', 'wrong-new', 'missing-target-qty'])('完整body的异
 test.each(['account', 'server-roundtrip'])('保留的来源草稿不能跨读取上下文显示或执行：%s', async change => {
   await mount(); await click('扫描I11'); await act(flush); await input('3')
   act(() => {
-    if (change === 'account') useAuthStore.getState().login('other', null, { id: owner + 900, username: 'other', realName: 'other', roleName: 'fixture', roleId: 5, permissions: [PERMISSIONS.INVENTORY_VIEW, PERMISSIONS.INVENTORY_CONTAINER_SPLIT] })
+    if (change === 'account') useAuthStore.getState().login('other', null, { id: owner + 900, username: 'other', realName: 'other', roleName: 'fixture', roleId: 5, permissions: [PERMISSIONS.PDA_WAREHOUSE_EXECUTE, PERMISSIONS.INVENTORY_VIEW, PERMISSIONS.INVENTORY_CONTAINER_SPLIT] })
     else { setApiClientBaseURL('https://split-b.invalid/api'); setApiClientBaseURL('https://split-a.invalid/api') }
   })
   expect(host.textContent).not.toContain('离线商品'); expect(host.querySelector('input[type="number"]')).toBeNull()

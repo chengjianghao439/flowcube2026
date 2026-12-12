@@ -168,7 +168,7 @@ export default function PdaShipPhotoCapture({
       className={`rounded-2xl border ${compact ? 'p-3' : 'p-4'} space-y-3 ${
         hasEnough
           ? 'border-success/40 bg-success/5'
-          : 'border-warning/40 bg-warning/10'
+          : 'border-warning/40 bg-warning/5'
       }`}
     >
       <div className="flex items-center justify-between gap-2">
@@ -181,12 +181,6 @@ export default function PdaShipPhotoCapture({
           tone={hasEnough ? 'success' : 'warning'}
         />
       </div>
-
-      <p className="text-xs leading-5 text-muted-foreground">
-        {hasEnough
-          ? '已满足出库拍照留证要求，可继续补拍（最多 6 张），出库后照片将永久锁定留档。'
-          : '每笔订单出库前必须至少拍摄 1 张货物/封箱现场照片上传留证，未上传前不能确认出库。'}
-      </p>
 
       {/* 隐藏文件选择控件：拍照 + 相册 */}
       <input

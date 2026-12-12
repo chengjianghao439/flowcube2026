@@ -10,7 +10,22 @@ const read = relative => fs.readFileSync(path.join(base, relative), 'utf8').repl
 const permissions = require(path.join(base, 'constants/permissions')).PERMISSIONS
 function routes() {
   const filename = path.join(base, 'modules/inbound-tasks/inbound-tasks.routes.js'), real = createRequire(filename), module_ = { exports: {} }
-  const noop = () => {}, stubs = { './inbound-tasks.controller': new Proxy({}, { get: () => noop }), '../../middleware/auth': { authMiddleware: noop, requirePermission: code => Object.assign(noop.bind(null), { permission: code }) }, '../../middleware/pdaSession': { pdaSessionRequired: () => noop, pdaSessionOptional: () => noop }, '../../middleware/pdaOnly': { pdaOnly: noop }, './inbound-tasks.suggestion': { putawaySuggestionHandler: noop } }
+  const marker = metadata => Object.assign(() => { throw Error('仅检查路由注册') }, metadata)
+  const stubs = {
+    './inbound-tasks.controller': new Proxy({}, { get: (_, handler) => marker({ handler }) }),
+    '../../middleware/auth': {
+      authMiddleware: marker({ auth: true }),
+      requirePermission: permission => marker({ permission }),
+      requireAnyPermission: any => marker({ any }),
+      requirePdaExecution: pdaExecution => marker({ pdaExecution }),
+    },
+    '../../middleware/pdaSession': {
+      pdaSessionRequired: () => marker({ session: 'required' }),
+      pdaSessionOptional: () => marker({ session: 'optional' }),
+    },
+    '../../middleware/pdaOnly': require('../backend/src/middleware/pdaOnly'),
+    './inbound-tasks.suggestion': { putawaySuggestionHandler: marker({ handler: 'suggest' }) },
+  }
   vm.runInNewContext(fs.readFileSync(filename, 'utf8'), { module: module_, require: id => Object.hasOwn(stubs, id) ? stubs[id] : real(id) }, { filename })
   return module_.exports.stack.filter(l => l.route).map(l => l.route)
 }
@@ -19,6 +34,18 @@ test('独立编辑权限，GET上下文/候选和PUT均受该权约束', () => {
   for (const [method, url] of [['get', '/:id/edit-context'], ['get', '/:id/edit-purchase-items'], ['put', '/:id']]) {
     const route = routes().find(r => r.path === url && r.methods[method])
     assert.ok(route, url); assert.equal(route.stack[0].handle.permission, permissions.INBOUND_ORDER_UPDATE)
+  }
+})
+test('收货撤回列表可按查看权限读取，逐箱核实与执行必须有 PDA 执行权和设备会话', () => {
+  const registered = routes()
+  const pending = registered.find(r => r.path === '/void-pending' && r.methods.get)
+  assert.equal(pending.stack[0].handle.session, 'optional')
+  assert.deepEqual(Array.from(pending.stack[1].handle.any), [permissions.INBOUND_ORDER_VIEW, permissions.INBOUND_ORDER_VOID_EXECUTE])
+  for (const path of ['/:id/void-verify-container', '/:id/void-receipt']) {
+    const route = registered.find(r => r.path === path && r.methods.post)
+    assert.equal(route.stack[0].handle.pdaExecution, permissions.INBOUND_ORDER_VOID_EXECUTE)
+    assert.equal(route.stack[1].handle, require('../backend/src/middleware/pdaOnly').pdaOnly)
+    assert.equal(route.stack[2].handle.session, 'required')
   }
 })
 test('PUT严格拒绝客户端supplier/warehouse/unknown并保留运输记录', () => {

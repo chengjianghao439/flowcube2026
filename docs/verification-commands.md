@@ -2,12 +2,32 @@
 
 从[常用命令与本地环境](#常用命令与本地环境)开始，按改动范围选检查。涉及数据库时，先按[独立测试库](#独立测试库)核对归属和连接。实际可执行命令看[根脚本清单](../package.json)和各端清单，远端接线看 [Tests 工作流](../.github/workflows/test.yml)。带日期或候选版本的实测结论按当时提交和环境解读。
 
+### 仓库作业回归要点
+
+- `npm run test:query-loop` 与 `npm run test:sorting-bin-handoff` 一起检查分拣格补分。多个仓只预查一次空格，空队列不查库，单仓失败后继续处理其他仓。销售或仓库取消任务后，只能在持有事务的一方完成提交和释放连接后补分。
+- `npm run test:security-scan-remediation` 包含期初库存同键续传。原批次处于待核实状态时可补齐失败行。核实中、已完成、已取消、待 ERP 确认、已确认待落账均须保留原批次，失败行不能计为成功。
+- `npm run smoke:security-scan-remediation` 与 `npm run smoke:audit-remediation` 分开验证非复核员建箱、复核员设备仓不匹配、盘点跨仓、设备缺仓和越权改仓。测试要检查具体错误码或持久化结果，避免只凭 HTTP 403 判断拒绝原因。
+- `npm run smoke:sale-commercial-partial-cancel` 用具备现场作业资格的限仓账号验证取消退回、同键重放和收窄范围后拒绝。`npm run smoke:role-segregation-pda` 验证拣货和复核装箱互斥。系统管理员保留全权限。
+- 盘点、期初和收货撤回的实库测试依次核对现场复扫、审批或申请、实际执行和库存结果。离线接口测试使用独立身份与设备会话，真实数据库检查仍须使用独立测试实例。
+
+### 与 PR 一致的仓库专项
+
+发版前在本地复验以下组合。专属实例命令由运行器创建和回收自己的 MySQL，不要直接调用内部 runtime，也不要与已有业务库共用。
+
+- `npm run smoke:go-live-owned` 用独立的制单、审批、作业员和复核员身份。核对采购退货逐箱出库、报废按明细扫箱、原键回放和越岗拒绝，同时验证供应商退款与账款。
+- `npm run smoke:retention-reprint-owned` 按申请、逐箱核实、撤回三个步骤测试。要验证执行时的冲突，先满足前置条件，再制造目标冲突。调拨在途异常按调入仓登记、ERP 批准、PDA 核销复验。
+- `FLOWCUBE_CHANGE_REGRESSIONS=1 npm run smoke:change-records-owned` 在同一专属库串行保留前序作业。销售改单和拣货取消须按同仓待分格队列准备足量格位，不抢占前序任务的格位。分拣、复核、建箱失败要在对应步骤报告，建箱成功后才使用箱号。
+- `npm run smoke:qa-followup-browser` 和 `npm run smoke:login-supplier-browser` 使用真实浏览器与合成数据。拣货和分拣场景分别赋予合成账号对应的查看、执行和现场作业权限，库存查询及模板场景按各自权限验收。运行后确认命名会话已退出。
+
 ### 出库实扣、预占与容器锁序
 
 `npm run smoke:audit-inventory` 在独立 MySQL 8 核对出库与本单预占不等时的账实守恒、正数输入、空壳流水、目标盒状态和任务归还状态，并在双连接下检查遗漏绑定维度的旧快照。`npm run test:inventory-lock-order` 同时覆盖两条任务归还入口和命令行逐维度校准的事务连接、提交与失败回滚；`npm run test:stock-cache-write` 核对库存缓存写入口。
 
 
 ## 仓库守卫索引
+
+- 盘点状态完整性随 CI 的 `node tests/status-rules-integrity.test.js` 检查，已知状态含 4（待 ERP 确认）和 5（待 PDA 落账）。
+- 发版回归集合由 `npm run test:change-records` 校验命令及顺序。CI 中 `smoke:pda-audit-20261209` 紧随 `smoke:audit-2026-12-02`，覆盖收货与拣货分页、散件盒补盒、新标签确认、打包与退货的真实计量单位。移除该命令时集合校验必须失败。
 
 先从改动涉及的规则选命令，再核 `package.json` 和 GitHub Tests 工作流的实际接线。新增守卫须在临时副本中验证相应规则被破坏时会失败。规则入口守卫同时运行回归，覆盖项目覆盖文件、规则链的累计预算、兄弟目录独立计量、现行守卫命令及共享交接指南的仓库内链接。
 
@@ -48,6 +68,8 @@
 - 曾调拨永久事实与补打同意图回执不得依赖可清理日志/时间桶 → `npm run test:print`、`npm run smoke:retention-reprint-owned`（详见 `docs/inventory-transaction-invariants.md`）
 
 - 销售/价格有效差异同事务留痕、仓库交接只读、打印目的与派机分开；未知结果复用原正文/键 → `npm run test:change-records`、`npm run smoke:change-records-owned`（详见 `docs/backend-api-sql-conventions.md`、`docs/verification-commands.md`）
+- 出库分岗用 `npm run smoke:role-segregation-pda` 核对管理员例外、岗位互斥、冲突授权和同仓读取。`npm run smoke:qa-role-upgrade` 校验迁移后岗位及完整权限集合。`npm run smoke:credit-override` 中的授信一致性用例覆盖真实仓员拣货、复核员复核装箱和仓员出库，打印回执采用模拟数据。
+- 库存作业边界与库房岗位隔离铁律（ERP 禁止直改物理库存、下架 `/warehouse-shipping`、全部物理容器写路由须同时挂载 `pdaOnly`、`pdaSessionRequired()` 强制绑仓与 `requirePdaExecution()` 校验岗位执行权，系统管理员保留全权且仍需有效设备会话、废止入口返回 410、改单 1A PDA 仅回报截停由 ERP 拍板、期初防漏扫与 ERP 审批、盘点/收货撤回/调拨差异两段式闭环）→ `npm run test:inventory-pda-boundary`、`npm run smoke:inventory-pda-boundary`、`npm run smoke:role-segregation-pda`（详见 `docs/inventory-transaction-invariants.md`、`docs/business-semantics.md`、`docs/finance-permission-time.md`）
 
 ## PR 必过检查与显式发布
 
@@ -152,7 +174,7 @@
 - `npm run test:pda-audit-log-api`：真实Express路由、Zod校验、controller/service与统一错误处理，SQL受控桩；仅监听随机127.0.0.1端口。覆盖两接口ASCII/中文/emoji的64字符保真、65/80字符校验前拒绝、INSERT错误不报成功及共享默认best effort/显式strict。
 - `npm run smoke:pda-audit-log-api-owned`：原归属runner的独立 `--pda-audit-log-api` 模式，固定 `flowcube_pdaauditapi_test`、随机非3306/3307回环端口、本批0600证明、活runner、容器/卷label/端口/创建时间及server_uuid逐次写前核验。只使用已有MySQL镜像，显式合成配置完整执行当前迁移；随后真实HTTP只追加日志并比较行数与CHAR_LENGTH/原字符串。新接口专项不DELETE/TRUNCATE/DROP/ALTER，不读取真实backend/.env、不启动业务app或GUI；结束仅精确回收本批临时实例资源。
 - `npm run smoke:pda-audit-log-api-runtime`：仅由上条runner调用，缺归属即拒绝。正常64字符、65/80字符400且零新增、注入写库错误500且零新增、后续合法请求可成功分别核对；包含ASCII/中文/emoji。
-- `npm --prefix frontend run test:unit -- src/pages/pda/auditLogRecovery.test.tsx`：真实PDA拣货页/键盘监听/useOfflineScan/Axios错误处理/PdaFlash及PDA AppToast，受控HTTP transport；两日志API的400/500由页面原反馈接管，只有一个PdaFlash且不叠全局toast，随后可继续扫码。挂起的日志不保持拣货busy。撤销日志通过测试触发控件调用真实hook，不代表当前产品存在该GUI。关键业务动作hook仍受控，仅证明页面scanning及可选日志非阻塞，不扩大为关键业务待确认状态机验收。属于jsdom组件证据，不代替真机扫码/实际网络。
+- `npm --prefix frontend run test:unit -- src/pages/pda/auditLogRecovery.test.tsx`：真实PDA拣货页/键盘监听/useOfflineScan/Axios错误处理/PdaFlash及PdaGlobalFlash，受控HTTP transport；两日志API的400/500由页面原反馈接管，只有一个PdaFlash且不叠全局横幅，随后可继续扫码。挂起的日志不保持拣货busy。撤销日志通过测试触发控件调用真实hook，不代表当前产品存在该GUI。关键业务动作hook仍受控，仅证明页面scanning及可选日志非阻塞，不扩大为关键业务待确认状态机验收。属于jsdom组件证据，不代替真机扫码/实际网络。
 
 新增API契约与独占实库job均接Tests CI；原293迁移与其他门禁不回退。失败红例与本轮通过结果分别保存，不用上一轮PR绿灯代替此轮最终SHA CI。
 
@@ -257,7 +279,9 @@ npm run test:permissions
 
 `npm run smoke:warehouse-masterdata` 验证仓库、库位、货架和分拣格的真实 HTTP 管理接口、权限、仓库范围和引用保护；沿用本节独立测试库并按自有 ID 清理，已接入 Tests CI 专项矩阵。仓库详情/更新/删除及库位、货架、分拣格的创建/下拉/扫码读取均传入当前用户仓库范围；库位更新校验原仓及目标仓，分拣格商品扫码先限任务仓再取结果。货架更新查重按本仓执行，允许跨仓同码。详见 `docs/warehouse-masterdata-regression-2026-09-13.md`。
 
-`npm run smoke:sorting-bin-recovery` 在独立测试库用真实 HTTP 与 MySQL 验证主管补分配：权限/仓库范围、任务状态与挂起守卫、同键重放、无空格、强制释放及两个任务争同一空格的双向绑定；fixture 只按本次 ID 清理。见 `docs/warehouse-masterdata-regression-2026-09-13.md` 的 2026-09-24 补充记录。
+`npm run smoke:sorting-bin-recovery` 以真实 HTTP 与独立 MySQL 验证扫码查询零写入、只读查看、设备仓与执行资格、主管指定补分、请求键回放、挂起任务、强制释放、加急排序和并发单格双向绑定。夹具仅按本轮 ID 清理。
+
+`npm run smoke:role-segregation-pda` 覆盖真实销售取消后补分、新单不能插队、双仓员期初改数与复扫冲突、盘点缺版本、零盘、串位与失败回执。`npm run smoke:inventory-pda-boundary` 覆盖期初旧键回放及批次归属。`npm run smoke:audit-2026-09-18` 先走撤回申请与逐箱核实、盘点提审与批准，再检查在途与已锁定容器。前端可用 `npm --prefix frontend run test:unit -- src/pages/pda/sort.recovery-handoff.test.tsx src/pages/pda/stock-init-reverify-and-staging.test.tsx src/pages/pda/stockcheck.scan-ui.test.tsx` 复测。
 
 `npm run smoke:masterdata` 验证客户、供应商、部门和分类的真实 HTTP 管理接口、权限、引用保护与层级边界，使用本节独立测试环境，已接入 Tests CI 专项矩阵。夹具按本次ID清理，不全表删除，不重置共享编码序列。部门更新沿父链验证有效父级，省略 `managerId` 保留负责人，显式 `null` 清空；不能把局部字段更新当作负责人清空。细节见 `docs/masterdata-regression-2026-09-12.md`。
 
@@ -362,7 +386,7 @@ AST 文案和数量覆盖守卫依赖 frontend 的 TypeScript，必须在安装�
 
 ### 2026-09-29 批 A 塑料盒作业流（放货 / 混批 / 还原整件）
 
-`npm run smoke:plastic-box-batch-a`（`tests/plastic-box-batch-a.smoke.test.js`，**27 项断言**，自然退出码即结论）：走真实业务链（采购→收货→上架）造夹具，断言 HTTP 状态码 + **数据库库存事实**（容器余量、`inventory_stock` 汇总、`inventory_logs` 快照、`print_jobs` 条数与失败态、混合标识两跳继承）。覆盖放货全量转移与同键重放、范围校验覆盖重放、同商品混批与混合标识完整传递、效期保护不可绕、数量精度与箱数上限、参数互斥、并发守恒、PDA 设备闸、**取满**与**超量零副作用**、**空盒残留旧效期清除**、以及**标签渲染失败降级**（业务已提交、只把标签降为 `status=3` 可补打记录）。
+`npm run smoke:plastic-box-batch-a`（`tests/plastic-box-batch-a.smoke.test.js`，**23 项检查**，自然退出码即结论）：走真实业务链（采购→收货→上架）造夹具，断言 HTTP 状态码 + **数据库库存事实**（容器余量、`inventory_stock` 汇总、`inventory_logs` 快照、`print_jobs` 条数与失败态、混合标识两跳继承）。覆盖放货全量转移与同键重放、范围校验覆盖重放、同商品混批与混合标识完整传递、效期保护不可绕、数量精度与箱数上限、参数互斥、并发守恒、PDA 设备闸、**取满**与**超量零副作用**、**空盒残留旧效期清除**、以及**标签渲染失败降级**（业务已提交、只把标签降为 `status=3` 可补打记录）。
 
 隔离要求（比本文件通用约定更严，测试内**硬断言**后不符即直接失败）：`DB_NAME` 必须恰为 `flowcube_plastic_box_20260929_test`、`DB_HOST=127.0.0.1`、`DB_PORT=3307`——用于防止误连共享/生产库。
 Tests CI 的 `regression-plastic-box` job 使用独立 MySQL 8 service（**映射 3307**）与 Node 22，建库 → 迁移 → 执行该命令；其它 job 仍用 3306，互不影响。
@@ -378,14 +402,14 @@ Tests CI 的 `regression-plastic-box` job 使用独立 MySQL 8 service（**映�
 
 ### 2026-09-29 批 B3a：取货码分拣 / 复核下游链
 
-`npm run smoke:pick-code-downstream`（`tests/pick-code-downstream.smoke.test.js`，**19 项断言**）：与前两批同一专库/回环约定，在同一 CI job `regression-plastic-box`（**3307 service**）内**顺序执行**，不另造 job。
+`npm run smoke:pick-code-downstream`（`tests/pick-code-downstream.smoke.test.js`，**20 项检查**）：与前两批同一专库/回环约定，在同一 CI job `regression-plastic-box`（**3307 service**）内**顺序执行**，不另造 job。
 覆盖：扫取货码**精确定位**自身任务/明细/格位与 PICK 有效量、**不回落他 SKU**；旧商品码路径原键重放与新取货码路径原键重放（**完成 3→4 后**与**进度中任务仍 3**两种）均返回原回执且不重复推进、不新增作业记录；取货码经真实 `sort-done` 推进 3→4 并落一条 `sorting_bin_items`；连续两张取货码 `sorted_qty` 为**两者之和**；**混合来源两种顺序**（旧50→标60→标90 / 标60→标90→旧50）逐步累加不覆盖且**未扫完标签不得完成**；**反向**（未扫标签时旧码上限为 `picked − A`）与**整任务完成（`items=null`）按份额写**；他任务取货码、放错格、**多张取货码**、**三位小数**均拒绝且零副作用；复核真实扫码闭合到 `checking→packing`、同键重放与新键重复的行为；**范围 / 设备仓校验覆盖重放**（分拣与复核各一组，**service 直调**，沿用批 A 口径）。
 **证据边界**：`scope`/设备仓的两组断言走 **service 直调**，不得统称「HTTP 全链」；**未被覆盖**：`uk_task_container` 的真实并发冲突、分拣格抢锁期间被改配、多张取货码的批量写入路径（本期显式拒绝）、GUI、物理打印。
 **未验**：GUI（分拣页取货码提示、待确认定位展示、恢复文案）、物理打印、取货码容器的「取消归还 → 再拣」生命周期（属 B4）。
 
 ### 2026-09-29 批 B3b：装箱配额按来源取货标签分行 + 回收
 
-`npm run smoke:pack-quota`（`tests/pack-quota.smoke.test.js`，**8 项断言**）：与前几批同一专库/回环约定，在同一 CI job `regression-plastic-box`（**3307 service**）内**顺序执行**，不另造 job。
+`npm run smoke:pack-quota`（`tests/pack-quota.smoke.test.js`，**9 项检查**）：与前几批同一专库/回环约定，在同一 CI job `regression-plastic-box`（**3307 service**）内**顺序执行**，不另造 job。
 覆盖：扫取货标签**不传数量即整份装入**（60 / 90 / 真 150 各一例）且**同商品各成一行**；**幂等 + 回执定位**（同键重放不二次加量；`request-status` 的 **base 与 scoped 两种定位都能查到**原回执、**问别的箱子必须 not_found**；换新键重复装被拒）；**同 SKU 混合两种顺序**（标签先装 / 旧 SKU 先装）且旧 SKU 上限确为 `checked − Σ标签真实复核量`（尚未装的标签货不被吞）；**部分装箱 + 移出后配额释放不串份额**；**作废后同一标签可在新箱重装**；他任务标签被拒（底层归属闸）与「任务未到待打包时**建箱即拒**」（阶段闸，**两者分开断言**）；**取消后不得装箱**。
 **前端组件**：`frontend/src/pages/pda/pack.test.tsx`（**4 例**）与 `sort.test.tsx`（**4 例**）验证待确认冻结、冻结定位展示、恢复文案区分「本次增量 / 累计量」、成功反馈收敛到单一回调。
 **证据边界**：组件用例**只 mock `useCriticalPdaAction`**，**不代表** localStorage 持久化重挂恢复或真实网络中断→恢复链路；红测证据只有**源码层面对比**（HEAD 的 `add-item` 只收 `productCode`+`qty`、`packages.service.js` 无 `label_container_id`），**未取得**干净的「实现前先跑套件」红灯。
@@ -406,7 +430,7 @@ Tests CI 的 `regression-plastic-box` job 使用独立 MySQL 8 service（**映�
 覆盖：**`pack-done` 原 key 重放回原回执**（并断言 `PACK_DONE` 事件与直接运单数**不增**）、**新 key 对已推进状态仍 400 且无残留回执行**、**箱贴同 requestKey 跨箱不串 job**（同 key 重放回原 job 且数不增；新 key 恰增 1）、**缺箱在 begin 之前 404**（回执 0 行、原 key 可重试）、**设备仓不匹配 / PDA 缺票 / ERP 无标记合法路径**、**限仓用户范围外 403**（先证明范围内可成功，再改范围，原 key 与新 key 均 `WAREHOUSE_SCOPE_DENIED`）、**历史错误回执经写重放与 `GET request-status` 两个入口都被 409 拦下**、**故障注入**（`UPDATE operation_requests` 抛错 ⇒ 整体回滚、队列无残留、原 key 重试成功）。
 **红证据（先红后修）**：`pack-done` 原 key 重放与新 key 对旧状态**同为 400**；箱贴 B 箱拿到 **A 箱的 job**（`refId` 不符）；缺箱后回执行停在 `PENDING(0)`；`GET request-status` 对历史行返回 `success` 而 `resourceId` 与 `data.job.refId` 不符。
 **防回归已验（无前置红）**：设备仓 / 缺票 / ERP 路径、限仓范围、历史回执的**写重放** 409、故障注入——这四项与实现同批落地，未在旧实现上单独取红。
-**历史行查找**：`JOIN packages → warehouse_tasks → inventory_warehouses` 且 `w.name LIKE 'PB-C4-%'` + 当前 `user_id`（只读本批、本人）；找不到历史行时计 **SKIP**（独立计数，**不计入 PASS**），汇总打印 `N 通过 / N 失败 / N 跳过`。
+**错箱回执验证**。只读查找当前用户在本批 `PB-C4-%` 测试仓的历史回执。没有历史负例时，使用 PL1 的两张真实成功回执和独立请求键，在隔离库生成一条错箱回执。写重放和回执查询须拒绝，原始回执与打印任务保持不变。
 **真实 GUI（**Claude 实测**，分两轮，详见 `docs/plastic-box-batch-c4-handover-2026-09-29.md` §8.1 / §8.2）**：
 · **第一轮（共享仓，窄修之前）** ① 补打箱贴扣 2xx：同页冻结原 `WT202609291206 / L000468` → **切到任务 1207 仍显示原定位** → 放开确认后该箱 `print_jobs` **2 → 2 不增**；② 完成打包扣 2xx：任务 1207 后台已成 6 → **离页重挂仍见恢复入口**（未被「当前任务不能打包」顶掉）→ 切到仍为 5 的任务 1206 确认时，页面给出 **`原任务 #1207 的「完成打包」已确认；当前任务以本页状态为准`** 且**未把 1206 标成完成**。同轮那次**真 `reload`** 的读数（`navigate→reload`、`timeOrigin` 变化、localStorage 原 key 不变）**来自 Claude 当时的命令输出，root 未独立复核** —— **只作线索**。
 · **第二轮（自建仓，窄修之后）**：箱件按**只读事实**呈现（`1/1 箱 / 45 件`，Claude 实测）。

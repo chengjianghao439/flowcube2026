@@ -10,6 +10,7 @@ import TransferIn from './transfer-in'
 import TransferOut from './transfer-out'
 import apiClient, { setApiClientBaseURL } from '@/api/client'
 import { useAuthStore } from '@/store/authStore'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import { captureInboundEditOwner } from '@/hooks/useInboundTaskEditRecovery'
 import { saveOwnedCriticalPending, readOwnedCriticalPending } from '@/lib/pendingRequestStorage'
 import { reserveTerminalSlot } from '@/lib/criticalTerminalStorage'
@@ -42,7 +43,7 @@ beforeEach(() => {
   Object.defineProperty(globalThis, 'crypto', { configurable: true, value: webcrypto })
   Object.defineProperty(navigator, 'locks', { configurable: true, value: { request: async (_name: string, options: unknown, run?: (lock: object) => unknown) => (typeof options === 'function' ? options : run!)({}) } })
   localStorage.clear(); sessionStorage.clear(); scanner.scan = null; scanner.disabled = false
-  useAuthStore.getState().login('synthetic-memory', null, { id: 1, roleId: 1 } as User)
+  useAuthStore.getState().login('synthetic-memory', null, { id: 1, roleId: 1, permissions: Object.values(PERMISSIONS) } as User)
   setApiClientBaseURL('/api'); direction = 'In'; requests = []
   detail = async () => order(); receipt = async () => ({ status: 'not_found', data: null, message: '' }); location = async () => ({ id: 88, code: 'R88' })
   apiClient.defaults.adapter = async config => {
@@ -84,7 +85,8 @@ const success = (d: Direction) => ({ status: 'success', resourceType: 'transfer_
 
 test.each([
   [null, '调拨完成，货物已入库。'],
-  ['force_close', '调拨已异常了结，未入库货物已按运输损耗核销。'],
+  ['force_close', '调拨已短发结案，已发出货物全部入库。'],
+  ['discrepancy_closed', '调拨到货差异已经 ERP 审批并由调入仓 PDA 完成损耗核销。'],
 ])('入库结束页按实际了结方式呈现结果（%s）', async (closedReason, expected) => {
   detail = async () => ({ ...order(), closedReason })
   await render('In')
@@ -164,12 +166,12 @@ test.each(['In', 'Out'] as const)('server/actor changes %s never send original q
   await act(async () => setApiClientBaseURL('/other-api'))
   expect(button('确认上次结果')).toBeUndefined()
   expect(statusCalls()).toHaveLength(count); expect(localStorage.getItem(pendingKey(d))).toBe(original)
-  await act(async () => useAuthStore.getState().login('other-memory', null, { id: 2, roleId: 1 } as User)); await pause()
+  await act(async () => useAuthStore.getState().login('other-memory', null, { id: 2, roleId: 1, permissions: Object.values(PERMISSIONS) } as User)); await pause()
   expect(button('确认上次结果')).toBeUndefined(); expect(statusCalls()).toHaveLength(count)
   expect(localStorage.getItem(pendingKey(d))).toBe(original); expect(posts()).toHaveLength(0)
   await act(async () => {
     setApiClientBaseURL('/api')
-    useAuthStore.getState().login('original-memory', null, { id: 1, roleId: 1 } as User)
+    useAuthStore.getState().login('original-memory', null, { id: 1, roleId: 1, permissions: Object.values(PERMISSIONS) } as User)
   })
   await pause()
   expect(button('确认上次结果')).toBeDefined()
@@ -196,7 +198,7 @@ test.each([['In', 'server'], ['Out', 'server'], ['In', 'actor'], ['Out', 'actor'
   await seed(d); const original = localStorage.getItem(pendingKey(d))
   let resolve!: (value: unknown) => void; receipt = () => new Promise(r => { resolve = r })
   await render(d); expect(statusCalls()).toHaveLength(1)
-  await act(async () => { if (change === 'server') setApiClientBaseURL('/other-api'); else useAuthStore.getState().login('other-memory', null, { id: 2, roleId: 1 } as User) })
+  await act(async () => { if (change === 'server') setApiClientBaseURL('/other-api'); else useAuthStore.getState().login('other-memory', null, { id: 2, roleId: 1, permissions: Object.values(PERMISSIONS) } as User) })
   await act(async () => resolve(success(d))); await pause()
   expect(localStorage.getItem(pendingKey(d))).toBe(original); expect(posts()).toHaveLength(0); expect(statusCalls()).toHaveLength(1)
 })

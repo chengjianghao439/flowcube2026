@@ -20,7 +20,7 @@ before(async () => {
  const product=await insert('INSERT INTO product_items(code,name,unit,sale_price_a,allow_decimal_qty) VALUES(?,?,?,10,1)',[suffix+'P','调拨审计商品','个'])
  const role=await insert('INSERT INTO sys_roles(name,code,remark,is_system) VALUES(?,?,?,0)',[suffix,suffix,'审计独占'])
  const P=req('backend/src/constants/permissions').PERMISSIONS
- for(const permission of [P.TRANSFER_ORDER_VIEW,P.TRANSFER_ORDER_CREATE,P.TRANSFER_ORDER_CONFIRM,P.TRANSFER_ORDER_EXECUTE,P.STOCKCHECK_CREATE,P.WAREHOUSE_VIEW]) if(permission) await q('INSERT INTO sys_role_permissions(role_id,permission) VALUES(?,?)',[role,permission])
+ for(const permission of [P.PDA_WAREHOUSE_EXECUTE,P.TRANSFER_ORDER_VIEW,P.TRANSFER_ORDER_CREATE,P.TRANSFER_ORDER_CONFIRM,P.TRANSFER_ORDER_EXECUTE,P.STOCKCHECK_CREATE,P.WAREHOUSE_VIEW]) if(permission) await q('INSERT INTO sys_role_permissions(role_id,permission) VALUES(?,?)',[role,permission])
  const uid=await insert('INSERT INTO sys_users(username,password,real_name,role_id,role_name,is_active) VALUES(?,?,?,?,?,1)',[suffix,bcrypt.hashSync(crypto.randomBytes(24).toString('hex'),4),'调拨审计员',role,suffix])
  await q('INSERT INTO user_warehouse_scope(user_id,warehouse_id) VALUES(?,?),(?,?)',[uid,wh[0],uid,wh[1]])
  const token=await issueFixtureAccessToken(pool, uid, {expiresIn:'10m'})

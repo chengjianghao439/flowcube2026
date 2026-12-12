@@ -19,7 +19,7 @@ import { LimitedTextarea } from '@/components/shared/LimitedTextarea'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import TableActionsMenu from '@/components/shared/TableActionsMenu'
-import { getTransferListApi, confirmTransferApi, cancelTransferApi, forceCloseTransferApi } from '@/api/transfer'
+import { getTransferListApi, confirmTransferApi, cancelTransferApi, forceCloseTransferApi, approveTransferDiscrepancyApi, rejectTransferDiscrepancyApi } from '@/api/transfer'
 import { downloadExport } from '@/lib/exportDownload'
 import { formatDisplayDateTime, defaultRangeYmds } from '@/lib/dateTime'
 import { readStringParam, upsertSearchParams } from '@/lib/urlSearchParams'
@@ -57,6 +57,9 @@ export default function TransferPage() {
   const [forceCloseState, setForceCloseState] = useState<{ open: boolean; id: number | null }>({ open: false, id: null })
   const [forceCloseReason, setForceCloseReason] = useState('')
   const forceCloseReasonId = useId()
+  const [rejectDiscState, setRejectDiscState] = useState<{ open: boolean; id: number | null }>({ open: false, id: null })
+  const [rejectDiscReason, setRejectDiscReason] = useState('')
+  const rejectDiscReasonId = useId()
 
   // ── 当前生效的筛选（全部存于 URL 参数，刷新/分享可保留） ──
   const keyword       = readStringParam(searchParams, 'keyword')
@@ -200,10 +203,17 @@ export default function TransferPage() {
     { key: 'orderNo', title: '调拨单号', width: 170, render: (v) => <span className="text-doc-code">{String(v)}</span> },
     { key: 'fromWarehouseName', title: '调出仓库', width: 130 },
     { key: 'toWarehouseName', title: '调入仓库', width: 130 },
-    { key: 'status', title: '状态', width: 90, render: (v, row) => {
+    { key: 'status', title: '状态', width: 120, render: (v, row) => {
+      const r = row as TransferOrder
       const status = v as number
       const tone = status === 4 ? 'success' : status === 5 ? 'danger' : status === 1 ? 'draft' : 'active'
-      return <SoftStatusLabel label={(row as TransferOrder).statusName} tone={tone} />
+      return (
+        <div className="flex flex-wrap items-center gap-1">
+          <SoftStatusLabel label={r.statusName} tone={tone} />
+          {status === 3 && r.discrepancyStatus === 1 && <SoftStatusLabel label="待差异审批" tone="warning" />}
+          {status === 3 && r.discrepancyStatus === 2 && <SoftStatusLabel label="待PDA核销" tone="danger" />}
+        </div>
+      )
     } },
     { key: 'operatorName', title: '经办人', width: 112, minWidth: 112 },
     { key: 'createdAt', title: '创建时间', width: 160, render: (v) => <span className="tabular-nums">{formatDisplayDateTime(v)}</span> },
@@ -234,8 +244,26 @@ export default function TransferPage() {
               separatorBefore: true,
               afterMenuClose: true,
             }] : []),
-            ...(can(PERMISSIONS.TRANSFER_ORDER_FORCE_CLOSE) && r.status === 3 ? [{
-              label: '异常了结（运输丢失）',
+            ...(can(PERMISSIONS.TRANSFER_ORDER_FORCE_CLOSE) && r.status === 3 && r.discrepancyStatus === 1 ? [{
+              label: pendingId === r.id ? '处理中…' : '批准到货差异',
+              onClick: () => openConfirm(
+                r.id,
+                '批准到货差异损耗',
+                '确认批准调入仓 PDA 提交的到货差异？批准后本操作不直接改动库存，需由调入仓 PDA 确认执行损耗核销。',
+                () => mut(() => approveTransferDiscrepancyApi(r.id), r.id, [3], PERMISSIONS.TRANSFER_ORDER_FORCE_CLOSE),
+              ),
+              disabled: pendingId === r.id,
+              separatorBefore: true,
+              afterMenuClose: true,
+            }, {
+              label: '驳回到货差异',
+              onClick: () => { setRejectDiscReason(''); setRejectDiscState({ open: true, id: r.id }) },
+              disabled: pendingId === r.id,
+              destructive: true,
+              afterMenuClose: true,
+            }] : []),
+            ...(can(PERMISSIONS.TRANSFER_ORDER_FORCE_CLOSE) && r.status === 3 && !r.discrepancyStatus ? [{
+              label: '短发结案',
               onClick: () => { setForceCloseReason(''); setForceCloseState({ open: true, id: r.id }) },
               disabled: pendingId === r.id,
               destructive: true,
@@ -285,16 +313,27 @@ export default function TransferPage() {
       {!isError && !isLoading && data && !data.truncated && <ListSummary total={total} unit="单" />}
 
       <ConfirmDialog
-        open={can(PERMISSIONS.TRANSFER_ORDER_CANCEL) && confirmState.open && canActOnTransfer(confirmState.id, [1, 2])}
+        open={confirmState.open && (
+          confirmState.title.includes('取消')
+            ? (can(PERMISSIONS.TRANSFER_ORDER_CANCEL) && canActOnTransfer(confirmState.id, [1, 2]))
+            : (can(PERMISSIONS.TRANSFER_ORDER_FORCE_CLOSE) && canActOnTransfer(confirmState.id, [3]))
+        )}
         title={confirmState.title}
         description={confirmState.description}
         variant={confirmState.title.includes('取消') ? 'destructive' : 'default'}
         confirmText={confirmState.title.includes('取消') ? '确认取消' : '确认'}
-        onConfirm={() => { if (!canActOnTransfer(confirmState.id, [1, 2])) return; closeConfirm(); confirmState.onConfirm() }}
+        onConfirm={() => {
+          const valid = confirmState.title.includes('取消')
+            ? canActOnTransfer(confirmState.id, [1, 2])
+            : canActOnTransfer(confirmState.id, [3])
+          if (!valid) return
+          closeConfirm()
+          confirmState.onConfirm()
+        }}
         onCancel={closeConfirm}
       />
 
-      <AppDialog formDialog descriptionInHeader description="仅用于运输途中货物丢失、长期无法送达等无法正常扫码入库的情况。确认后，在途库存条码按运输损耗核销：不退回调出仓，也不计入调入仓；调拨单直接标记为已完成，不能撤回。"
+      <AppDialog formDialog descriptionInHeader description="仅用于已发出货物全部入库、仅剩余未发出计划的短发结案（不改动任何在途库存条码）。若仍有在途库存条码未入库，请由调入仓 PDA 登记到货差异，经 ERP 审批后再由 PDA 执行损耗核销。"
         open={can(PERMISSIONS.TRANSFER_ORDER_FORCE_CLOSE) && forceCloseState.open && canActOnTransfer(forceCloseState.id, [3])}
         onOpenChange={(v) => { if (!v && pendingId !== forceCloseState.id) setForceCloseState({ open: false, id: null }) }}
         dialogId="transfer-force-close-dialog"
@@ -303,7 +342,7 @@ export default function TransferPage() {
         defaultHeight={400}
         minWidth={380}
         minHeight={280}
-        title="在途异常了结"
+        title="在途短发结案"
         footer={
           <div className="flex justify-end gap-2">
             <Button variant="outline" onClick={() => setForceCloseState({ open: false, id: null })} disabled={pendingId === forceCloseState.id}>
@@ -318,19 +357,60 @@ export default function TransferPage() {
                 setForceCloseState({ open: false, id: null })
               }}
             >
-              {pendingId === forceCloseState.id ? '处理中…' : '确认异常了结'}
+              {pendingId === forceCloseState.id ? '处理中…' : '确认短发结案'}
             </Button>
           </div>
         }
       >
         <div className="space-y-1.5 text-sm leading-6">
-          <Label htmlFor={forceCloseReasonId}>异常了结原因 *</Label>
+          <Label htmlFor={forceCloseReasonId}>结案原因 *</Label>
           <LimitedTextarea
             id={forceCloseReasonId}
             maxLength={200}
-            placeholder="请填写异常了结原因（必填，会记入操作记录）"
+            placeholder="请填写短发结案原因（必填，会记入操作记录）"
             value={forceCloseReason}
             onChange={(e) => setForceCloseReason(e.target.value)}
+          />
+        </div>
+      </AppDialog>
+
+      <AppDialog formDialog descriptionInHeader description="驳回后调拨单恢复正常在途状态，调入仓 PDA 可继续找货扫码入库或重新登记差异。"
+        open={can(PERMISSIONS.TRANSFER_ORDER_FORCE_CLOSE) && rejectDiscState.open && canActOnTransfer(rejectDiscState.id, [3])}
+        onOpenChange={(v) => { if (!v && pendingId !== rejectDiscState.id) setRejectDiscState({ open: false, id: null }) }}
+        dialogId="transfer-reject-discrepancy-dialog"
+        resizable={false}
+        defaultWidth={560}
+        defaultHeight={360}
+        minWidth={380}
+        minHeight={260}
+        title="驳回到货差异"
+        footer={
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" onClick={() => setRejectDiscState({ open: false, id: null })} disabled={pendingId === rejectDiscState.id}>
+              取消
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={pendingId === rejectDiscState.id || !rejectDiscReason.trim()}
+              onClick={() => {
+                if (!rejectDiscState.id || !canActOnTransfer(rejectDiscState.id, [3])) return
+                mut(() => rejectTransferDiscrepancyApi(rejectDiscState.id!, rejectDiscReason.trim()), rejectDiscState.id, [3], PERMISSIONS.TRANSFER_ORDER_FORCE_CLOSE)
+                setRejectDiscState({ open: false, id: null })
+              }}
+            >
+              {pendingId === rejectDiscState.id ? '处理中…' : '确认驳回'}
+            </Button>
+          </div>
+        }
+      >
+        <div className="space-y-1.5 text-sm leading-6">
+          <Label htmlFor={rejectDiscReasonId}>驳回原因 *</Label>
+          <LimitedTextarea
+            id={rejectDiscReasonId}
+            maxLength={300}
+            placeholder="请填写驳回原因（例如：货车晚点，请继续核实找货）"
+            value={rejectDiscReason}
+            onChange={(e) => setRejectDiscReason(e.target.value)}
           />
         </div>
       </AppDialog>

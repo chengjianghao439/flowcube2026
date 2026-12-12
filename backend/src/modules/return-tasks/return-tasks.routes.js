@@ -1,6 +1,6 @@
 const { Router } = require('express')
 const ctrl = require('./return-tasks.controller')
-const { authMiddleware, requirePermission } = require('../../middleware/auth')
+const { authMiddleware, requirePermission, requireAnyPermission, requirePdaExecution } = require('../../middleware/auth')
 const { PERMISSIONS } = require('../../constants/permissions')
 const { pdaSessionRequired, pdaSessionOptional } = require('../../middleware/pdaSession')
 const { pdaOnly } = require('../../middleware/pdaOnly')
@@ -59,7 +59,7 @@ router.post('/:id/submit',
 // PDA 收货
 router.post('/:id/receive',
   pdaSessionRequired(),
-  requirePermission(PERMISSIONS.RETURN_ORDER_EXECUTE),
+  requirePdaExecution(PERMISSIONS.RETURN_ORDER_EXECUTE),
   pdaOnly,
   validateBody(zReceive),
   ctrl.receive,
@@ -68,7 +68,7 @@ router.post('/:id/receive',
 // PDA 质检
 router.post('/:id/check',
   pdaSessionRequired(),
-  requirePermission(PERMISSIONS.RETURN_ORDER_EXECUTE),
+  requirePdaExecution(PERMISSIONS.RETURN_ORDER_EXECUTE),
   pdaOnly,
   validateBody(zCheck),
   ctrl.check,
@@ -95,7 +95,7 @@ router.get('/:id/putaway-location',
 )
 router.get('/:id/putaway-suggestion',
   pdaSessionOptional(),
-  requirePermission(PERMISSIONS.RETURN_ORDER_EXECUTE),
+  requireAnyPermission([PERMISSIONS.RETURN_ORDER_VIEW, PERMISSIONS.RETURN_ORDER_EXECUTE]),
   validateParams(zLookupParams),
   validateQuery(z.object({ containerId: z.coerce.number().int().positive() })),
   ctrl.putawaySuggestion,
@@ -104,7 +104,7 @@ router.get('/:id/putaway-suggestion',
 // PDA 上架
 router.post('/:id/putaway',
   pdaSessionRequired(),
-  requirePermission(PERMISSIONS.RETURN_ORDER_EXECUTE),
+  requirePdaExecution(PERMISSIONS.RETURN_ORDER_EXECUTE),
   pdaOnly,
   validateBody(zPutaway),
   ctrl.putaway,

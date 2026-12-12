@@ -9,12 +9,12 @@ import { useAuthStore } from '@/store/authStore'
 import type { User } from '@/types'
 
 // 保留真实 useCriticalPdaAction / usePendingRequests，仅隔离网络与硬件边界。
-const api = vi.hoisted(() => ({ task: vi.fn(), sort: vi.fn(), receipt: vi.fn(), scan: null as null | ((code: string) => void) }))
+const api = vi.hoisted(() => ({ bins: vi.fn(), queue: vi.fn(), assign: vi.fn(), task: vi.fn(), sort: vi.fn(), receipt: vi.fn(), scan: null as null | ((code: string) => void) }))
 vi.mock('@/hooks/useNetworkStatus', () => ({ useNetworkStatus: () => 'online' }))
 vi.mock('@/hooks/usePdaFeedback', () => ({ usePdaFeedback: () => ({ flash: null, clear: vi.fn(), ok: vi.fn(), warn: vi.fn(), err: vi.fn() }) }))
-vi.mock('@/api/warehouse-tasks', () => ({ getTaskByIdApi: api.task, sortDoneApi: api.sort }))
+vi.mock('@/api/warehouse-tasks', () => ({ getPendingSortingBinTasksApi: api.queue, getTaskByIdApi: api.task, sortDoneApi: api.sort }))
 vi.mock('@/api/operation-requests', () => ({ getOperationRequestStatusApi: api.receipt }))
-vi.mock('@/api/sorting-bins', () => ({ getSortingBinsApi: async () => [], scanProductForSortApi: async (code: string) => ({
+vi.mock('@/api/sorting-bins', () => ({ getSortingBinsApi: api.bins, autoAssignSortingBinsApi: api.assign, scanProductForSortApi: async (code: string) => ({
   taskId: code === 'P2' ? 73 : 42, taskNo: code === 'P2' ? 'WT073' : 'WT042', itemId: code === 'P2' ? 11 : 9,
   sortingBinCode: code === 'P2' ? 'B01' : 'A01', productCode: code, productName: '测试商品', sortableQty: 1, unit: '个',
 }) }))
@@ -43,7 +43,18 @@ beforeEach(() => {
 
   vi.clearAllMocks()
   localStorage.clear()
-  useAuthStore.setState({ user: { id: 901, roleId: 1, permissions: [] } as unknown as User, token: 'test-token', sessionGeneration: useAuthStore.getState().sessionGeneration + 1 })
+  useAuthStore.setState({
+    user: {
+      id: 901,
+      roleId: 1,
+      permissions: ['pda.warehouse.execute', 'sorting.bin.view', 'warehouse.task.sort', 'warehouse.task.view', 'warehouse.task.check'],
+    } as unknown as User,
+    token: 'test-token',
+    sessionGeneration: useAuthStore.getState().sessionGeneration + 1,
+  })
+  api.bins.mockResolvedValue([])
+  api.queue.mockResolvedValue({ list: [] })
+  api.assign.mockReset().mockResolvedValue({ assignedCount: 0 })
   api.task.mockResolvedValue(task42)
   // 明确非传输错误：真实 hook 会用刚 claim 的原冻结 record 查询服务器状态。
   api.sort.mockRejectedValue(Object.assign(new Error('当前任务已进入待复核'), { code: 'TASK_STAGE_CHANGED' }))
@@ -89,4 +100,53 @@ test('原成功回执确认后的交接读取迟到，不能回写旧入口或�
   expect(host.textContent).toContain('WT073'); expect(host.textContent).toContain('B01')
   expect(api.sort).toHaveBeenCalledTimes(1)
   expect(host.querySelector('output')?.textContent).toBe('/pda/sort')
+})
+
+function setWaitingTask() {
+  api.bins.mockResolvedValue([{ id: 5, warehouseId: 7, code: 'C05', status: 1 }])
+  api.queue.mockResolvedValue({ list: [{ id: 91, warehouseId: 7, taskNo: 'WT091' }] })
+}
+
+test('只读查看空格与排队任务，刷新不触发补分', async () => {
+  setWaitingTask()
+  useAuthStore.setState({ user: { id: 902, roleId: 9, permissions: ['sorting.bin.view', 'warehouse.task.view'] } as User })
+  await mount()
+  await act(async () => button('刷新')!.click())
+  await settle()
+  expect(api.assign).not.toHaveBeenCalled()
+  expect(host.textContent).toContain('WT091')
+})
+
+test('补分断网后保留排队单，手动刷新和轮询重试沿用原键，成功后停止', async () => {
+  setWaitingTask()
+  api.assign.mockRejectedValueOnce(new Error('超时')).mockRejectedValueOnce(new Error('超时')).mockImplementationOnce(async () => {
+    api.queue.mockResolvedValue({ list: [] })
+    return { assignedCount: 1 }
+  })
+  await mount()
+  expect(api.assign).toHaveBeenCalledOnce()
+  expect(host.textContent).toContain('WT091')
+  expect(host.textContent).toContain('补分失败')
+  const key = api.assign.mock.calls[0][0]
+  expect(key).toEqual(expect.any(String))
+  await act(async () => button('刷新')!.click())
+  await settle()
+  expect(api.assign).toHaveBeenCalledTimes(2)
+  expect(api.assign.mock.calls[1][0]).toBe(key)
+  // 模拟下一轮定时查询完成，任务与格位完全没有变化。
+  await act(async () => client.refetchQueries())
+  await settle()
+  expect(api.assign).toHaveBeenCalledTimes(3)
+  expect(api.assign.mock.calls[2][0]).toBe(key)
+  expect(host.textContent).not.toContain('WT091')
+  expect(host.textContent).not.toContain('补分失败')
+})
+
+test('补分成功后刷新仍读到同一批数据时，不循环提交', async () => {
+  setWaitingTask()
+  api.assign.mockResolvedValueOnce({ assignedCount: 1 })
+  await mount()
+  await settle()
+  expect(api.queue).toHaveBeenCalledTimes(2)
+  expect(api.assign).toHaveBeenCalledOnce()
 })

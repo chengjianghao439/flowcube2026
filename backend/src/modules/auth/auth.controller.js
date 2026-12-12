@@ -5,7 +5,9 @@ const { successResponse } = require('../../utils/response')
 async function login(req, res, next) {
   try {
     const { username, password } = req.body
-    const result = await authService.login(username, password)
+    const clientHeader = String(req.headers['x-client'] || '').trim().toLowerCase()
+    const clientType = clientHeader === 'pda' ? 'pda' : 'erp'
+    const result = await authService.login(username, password, { clientType })
     // 公开登录路由没有 req.user；只把 service 已验证的用户传给操作日志。
     req.operationActor = {
       userId: result.user.id,

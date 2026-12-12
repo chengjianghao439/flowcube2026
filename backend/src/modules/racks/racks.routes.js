@@ -1,14 +1,59 @@
 const { Router } = require('express')
 const { z } = require('zod')
 const ctrl = require('./racks.controller')
-const { authMiddleware, requirePermission } = require('../../middleware/auth')
+const { authMiddleware, requirePermission, requireAnyPermission, requireAnyPdaExecution } = require('../../middleware/auth')
+const { pdaOnly } = require('../../middleware/pdaOnly')
+const { pdaSessionRequired, pdaSessionOptional } = require('../../middleware/pdaSession')
 const { PERMISSIONS } = require('../../constants/permissions')
-const { validateBody } = require('../../utils/route')
+const { validateBody, validatePositiveIntParam } = require('../../utils/route')
 
 const router = Router()
 router.use(authMiddleware)
 
+const BINDING_VIEW_PERMS = [PERMISSIONS.RACK_VIEW, PERMISSIONS.LOCATION_VIEW, PERMISSIONS.INVENTORY_VIEW]
+const BINDING_WRITE_PERMS = [PERMISSIONS.RACK_UPDATE, PERMISSIONS.LOCATION_UPDATE, PERMISSIONS.INVENTORY_CONTAINER_MOVE]
+
 router.get('/active', requirePermission(PERMISSIONS.RACK_VIEW), ctrl.listActive)
+router.get('/bindings/resolve-target',
+  pdaSessionOptional(),
+  requireAnyPermission(BINDING_VIEW_PERMS),
+  ctrl.resolveBindingTarget,
+)
+router.get('/bindings',
+  pdaSessionOptional(),
+  requireAnyPermission(BINDING_VIEW_PERMS),
+  ctrl.listBindings,
+)
+router.post('/bindings',
+  requireAnyPdaExecution(BINDING_WRITE_PERMS),
+  pdaOnly,
+  pdaSessionRequired(),
+  validateBody(z.object({
+    rackId: z.number().int().positive('请选择有效货架'),
+    locationId: z.number().int().positive('库位 ID 无效').nullable().optional(),
+    productId: z.number().int().positive('商品 ID 无效').optional(),
+    scanCode: z.string().trim().min(1, '请扫描商品条码或库存箱码').max(120).optional(),
+    setAsPrimary: z.boolean().optional(),
+  }).refine(
+    (d) => d.productId != null || (typeof d.scanCode === 'string' && d.scanCode.length > 0),
+    { message: '请提供商品 ID 或扫描商品条码/库存箱码' },
+  )),
+  ctrl.createBinding,
+)
+router.patch('/bindings/:bindingId/primary',
+  requireAnyPdaExecution(BINDING_WRITE_PERMS),
+  pdaOnly,
+  pdaSessionRequired(),
+  validatePositiveIntParam('bindingId', '绑定记录编号'),
+  ctrl.setPrimaryBinding,
+)
+router.delete('/bindings/:bindingId',
+  requireAnyPdaExecution(BINDING_WRITE_PERMS),
+  pdaOnly,
+  pdaSessionRequired(),
+  validatePositiveIntParam('bindingId', '绑定记录编号'),
+  ctrl.deleteBinding,
+)
 router.get('/',       requirePermission(PERMISSIONS.RACK_VIEW), ctrl.list)
 router.post('/scan-hint',
   requirePermission(PERMISSIONS.RACK_VIEW),

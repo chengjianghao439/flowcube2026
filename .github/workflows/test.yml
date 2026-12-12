@@ -364,6 +364,12 @@ jobs:
       - name: "PDA 契约回归 — pdaOnly 路由必须带 X-Client 头"
         run: node --test tests/pda-only-client-header.test.js
 
+      - name: 全局库存作业边界契约 — ERP 不得直改库存 / PDA 专属物理执行
+        run: npm run test:inventory-pda-boundary
+
+      - name: 商品绑货架/库位契约、上架推荐与按商品找货单测（无需 DB）
+        run: npm run test:product-rack-bindings
+
       - name: 普通容器拆分与原回执恢复（离线 service、路由及设备边界，无需 DB）
         run: npm run test:container-split-recovery
 
@@ -902,6 +908,9 @@ jobs:
       - name: 2026-12-02 系统审查独立 MySQL 实库回归（并发锁 / 软删清理 / 退货多仓 / 打印范围）
         run: npm run smoke:audit-2026-12-02
 
+      - name: 2026-12-09 PDA 全页面审查 P1 与单位汇总实库回归
+        run: npm run smoke:pda-audit-20261209
+
       - name: 冒烟测试 — 财务（收款核销 / 对账单 / 资金账户 / 费用报销）
         run: npm run smoke:finance
 
@@ -1003,7 +1012,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [prelaunch-finance, prelaunch-scope-export, prelaunch-hr, round2-transfer, round2-payroll, round2-runtime, fulfillment, procurement-planning, masterdata, masterdata-import, sorting-bin-recovery, warehouse-masterdata, warehouse-assets-waves]
+        suite: [prelaunch-finance, prelaunch-scope-export, prelaunch-hr, round2-transfer, round2-payroll, round2-runtime, fulfillment, procurement-planning, masterdata, masterdata-import, sorting-bin-recovery, warehouse-masterdata, warehouse-assets-waves, inventory-pda-boundary, role-segregation-pda]
     services:
       mysql:
         image: mysql:8.0

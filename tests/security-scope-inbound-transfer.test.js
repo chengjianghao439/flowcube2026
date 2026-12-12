@@ -11,15 +11,32 @@ function load(relative, deps) {
   return module.exports
 }
 const scope = load('utils/warehouseScope.js', { '../config/db': {} })
-const statuses = { ACTIVE: 1, EMPTY: 3, PENDING_PUTAWAY: 4, VOID: 5 }
-function inboundFixture({ warehouse = 8, transferred = false, outsideCandidates = false, inTransit = false } = {}) {
+const statuses = { ACTIVE: 1, EMPTY: 2, PENDING_PUTAWAY: 4, VOID: 3 }
+function inboundFixture({ warehouse = 8, transferred = false, outsideCandidates = false, inTransit = false, requested = true } = {}) {
   const events = [], calls = []
-  const container = { id: 11, product_id: 3, warehouse_id: warehouse, status: statuses.ACTIVE, initial_qty: 10, remaining_qty: 10, locked_by_task_id: null, transfer_order_id: inTransit ? 51 : null }
+  const task = { id: 21, task_no: 'IT-OWNED', warehouse_id: 8, status: 3, void_requested_at: requested ? new Date() : null }
+  const verified = new Set()
+  const container = { id: 11, barcode: 'I11', product_id: 3, warehouse_id: warehouse, status: statuses.ACTIVE, initial_qty: 10, remaining_qty: 10, locked_by_task_id: null, transfer_order_id: inTransit ? 51 : null }
   const conn = {
-    async beginTransaction() { events.push('begin') }, async rollback() { events.push('rollback') }, release() { events.push('release') },
+    async beginTransaction() { events.push('begin') }, async commit() { events.push('commit') }, async rollback() { events.push('rollback') }, release() { events.push('release') },
     async query(sql, params = []) {
       calls.push({ sql, params })
       if (sql === 'SET TRANSACTION ISOLATION LEVEL READ COMMITTED') return [[]]
+      if (sql.includes('SET void_requested_at = COALESCE')) task.void_requested_at = new Date()
+      if (sql.includes('INSERT IGNORE INTO inbound_task_void_verifications')) {
+        assert.deepEqual(Array.from(params).slice(0, 3), [21, 11, 'I11'])
+        verified.add(params[1])
+        return [{ affectedRows: 1 }]
+      }
+      if (sql.includes('DELETE FROM inbound_task_void_verifications')) {
+        verified.clear()
+        return [{ affectedRows: 1 }]
+      }
+      if (sql.includes('FROM inbound_task_void_verifications')) {
+        assert.equal(params[0], 21)
+        return [Array.from(verified, container_id => ({ container_id, barcode: container.barcode }))]
+      }
+      if (sql.includes('transfer_order_id, has_transfer_history') && sql.includes('FROM inventory_containers')) return [[container]]
       if (/^UPDATE/.test(sql.trim())) { events.push('write'); return [{ affectedRows: 1 }] }
       if (sql.includes('paid_amount')) return [[]]
       if (sql.includes('SELECT DISTINCT product_id')) return [outsideCandidates ? [] : [{ product_id: 3, warehouse_id: warehouse }]]
@@ -49,7 +66,7 @@ function inboundFixture({ warehouse = 8, transferred = false, outsideCandidates 
     './inbound-tasks.helpers': { async assertPurchaseOrdersOpen() {}, async appendInboundEvent() { events.push('event') } },
     // Allocation/reopen policy has its own actual-module guard; this fixture isolates permanent transfer facts.
     './inbound-tasks.short-receipt': { async assertShortReceiptCanReopen() {} },
-    '../../utils/statusTransition': { async lockStatusRow() { return { id: 21, task_no: 'IT-OWNED', warehouse_id: 8, status: 3 } }, async compareAndSetStatus() { events.push('status') } },
+    '../../utils/statusTransition': { async lockStatusRow() { return task }, async compareAndSetStatus() { events.push('status') } },
     '../../constants/documentStatusRules': { assertStatusAction: () => ({ from: [3], to: 1 }) },
     './inbound-tasks.settle': { async recomputePurchasePayable() { events.push('payable') } },
     './inbound-tasks.query': { async findById() { return { id: 21 } } },
@@ -76,11 +93,20 @@ test('A→B→A及已force-close VOID容器仍按全部任务容器的当前调�
   }
 })
 test('未调拨正常收货允许撤回，在途仍拒绝，任务越范围先于库存读拒绝', async () => {
-  const normal = inboundFixture()
-  assert.equal((await normal.service.voidReceipt(21, { userId: 7 }, [8])).id, 21)
+  const normal = inboundFixture({ requested: false })
+  const operator = { userId: 7 }
+  const execute = () => normal.service.voidReceipt(21, operator, [8], { pdaWarehouseId: 8 })
+  await assert.rejects(execute(), { statusCode: 409, code: 'INBOUND_VOID_REQUEST_REQUIRED' })
+  await normal.service.requestVoidReceipt(21, { reason: '测试撤回' }, operator, [8])
+  await assert.rejects(execute(), { statusCode: 409, code: 'INBOUND_VOID_BOXES_UNVERIFIED' })
+  assert.ok(!normal.events.some(e => ['payable', 'log', 'sync', 'status', 'print'].includes(e)))
+  const scan = await normal.service.verifyVoidContainer(21, { barcode: 'I11' }, operator, { scopeWarehouseIds: [8], pdaWarehouseId: 8 })
+  assert.equal(scan.allVerified, true)
+  normal.events.length = 0
+  assert.equal((await execute()).id, 21)
   assert.ok(normal.events.includes('payable')); assert.ok(normal.events.includes('commit'))
   const transit = inboundFixture({ inTransit: true })
-  await assert.rejects(transit.service.voidReceipt(21, { userId: 7 }, [8]), error => error.statusCode === 409)
+  await assert.rejects(transit.service.voidReceipt(21, { userId: 7 }, [8]), error => error.statusCode === 409 && /调拨在途/.test(error.message))
   assertNoInboundWrite(transit)
   const denied = inboundFixture()
   await assert.rejects(denied.service.voidReceipt(21, { userId: 7 }, []), error => error.statusCode === 403)
@@ -88,14 +114,35 @@ test('未调拨正常收货允许撤回，在途仍拒绝，任务越范围先�
 })
 function transferFixture(direction = 'out') {
   const events = [], calls = [], recorded = []
+  const order = { id: 51, order_no: 'TR-OWNED', from_warehouse_id: 8, to_warehouse_id: 9, status: direction === 'out' ? 2 : 3, discrepancy_status: 0 }
+  let discrepancy
   const container = { id: 11, barcode: 'I11', product_id: 3, remaining_qty: 10, warehouse_id: direction === 'out' ? 8 : 9, status: direction === 'out' ? 1 : 4, locked_by_task_id: null, transfer_order_id: direction === 'out' ? null : 51 }
   const conn = {
-    async beginTransaction() {}, async rollback() { events.push('rollback') }, release() {},
+    async beginTransaction() {}, async commit() { events.push('approvalCommit') }, async rollback() { events.push('rollback') }, release() {},
     async query(sql, params = []) {
       calls.push({ sql, params })
+      if (sql.includes('INSERT INTO transfer_discrepancies')) {
+        discrepancy = { id: 81, transfer_order_id: params[0], reason: params[1], missing_containers_json: params[3], status: 1 }
+        return [{ insertId: discrepancy.id }]
+      }
+      if (sql.includes('FROM transfer_discrepancies')) {
+        assert.match(sql, /FOR UPDATE/)
+        assert.equal(params[0], discrepancy.transfer_order_id)
+        assert.ok(sql.includes('AND status = ' + discrepancy.status))
+        return [[discrepancy]]
+      }
+      if (sql.includes('UPDATE transfer_orders SET discrepancy_status = ')) {
+        order.discrepancy_status = Number(sql.match(/discrepancy_status = ([12])/)[1])
+      }
+      if (sql.includes('UPDATE transfer_discrepancies SET status = ')) discrepancy.status = Number(sql.match(/SET status = ([23])/)[1])
       if (/^UPDATE/.test(sql.trim())) { events.push('write'); return [{ affectedRows: 1 }] }
       if (sql.includes('inventory_containers')) {
-        if (/SELECT\s+[^\n]*\bproduct_name\b/.test(sql)) throw new Error('ER_BAD_FIELD_ERROR: inventory_containers.product_name 不存在')
+        if (/\bproduct_name\b/.test(sql)) {
+          assert.match(sql, /p\.name AS product_name/)
+          assert.match(sql, /JOIN product_items p ON p\.id = c\.product_id/)
+          assert.doesNotMatch(sql, /c\.product_name/)
+          return [[{ ...container, product_name: '实际主档名' }]]
+        }
         if (sql.includes('COUNT(*)')) return [[{ pending: 0 }]]
         return [[container]]
       }
@@ -111,7 +158,7 @@ function transferFixture(direction = 'out') {
     '../fulfillment/fulfillment.refresh': { async commitFulfillment() { events.push('commit') }, captureDimensions: () => {} },
     '../../engine/inventoryEngine': { MOVE_TYPE: {}, async writeInventoryLog() { events.push('log') } },
     '../../engine/containerEngine': { SOURCE_TYPE: {}, CONTAINER_STATUS: statuses, async getAvailableStockForDecision() { return { available: 10 } }, async syncStockFromContainers() { return 0 }, async lockStockDimension() { events.push('dimension') } },
-    '../../utils/codeGenerator': {}, '../../utils/statusTransition': { async lockStatusRow() { return { id: 51, order_no: 'TR-OWNED', from_warehouse_id: 8, to_warehouse_id: 9, status: direction === 'out' ? 2 : 3 } }, async compareAndSetStatus() { events.push('status') } },
+    '../../utils/codeGenerator': {}, '../../utils/statusTransition': { async lockStatusRow() { return order }, async compareAndSetStatus() { events.push('status') } },
     '../../constants/documentStatusRules': { assertStatusAction: () => ({}) },
     './transfer-events.service': { TRANSFER_EVENT: {}, async record(actual, event) { assert.equal(actual, conn); recorded.push(event) } },
     '../../utils/requestContext': { getRequestId: () => null }, '../../utils/operationRequest': { async completeOperationRequest() {} },
@@ -129,11 +176,30 @@ test('调出/调入显示商品真实主档名，不读容器无列或信任建�
     assert.ok(f.events.indexOf('dimension') < f.events.indexOf('write')); assert.ok(f.events.includes('commit'))
   }
 })
-test('force-close只查询真实容器列，在途核销成功且不加回任一仓库存', async () => {
+test('在途拒绝 ERP 强制结案，调入仓登记、审批和核销只查询真实容器列且不加回任一仓库存', async () => {
   const f = transferFixture('in')
-  await f.service.forceCloseInTransit(51, { userId: 7 }, { reason: '测试运输损失' }, [8])
+  const operator = { userId: 7 }
+  const reason = '测试运输损失'
+  const pda = { scopeWarehouseIds: [9], pdaWarehouseId: 9 }
+  await assert.rejects(f.service.forceCloseInTransit(51, operator, { reason }, [8]),
+    { statusCode: 409, code: 'TRANSFER_IN_TRANSIT_DISCREPANCY_REQUIRED' })
+  assert.deepEqual(f.events, ['rollback'])
+  const report = await f.service.reportDiscrepancy(51, { reason }, operator, { ...pda, requestKey: 'report' })
+  assert.equal(report.discrepancyStatus, 1)
+  assert.equal(report.missingContainers[0].productName, '实际主档名')
+  assert.equal(report.missingContainers[0].qty, 10)
+  await assert.rejects(f.service.executeDiscrepancy(51, operator, { ...pda, requestKey: 'early' }),
+    { statusCode: 409, code: 'TRANSFER_DISCREPANCY_NOT_APPROVED' })
+  assert.equal((await f.service.approveDiscrepancy(51, operator, [8])).discrepancyStatus, 2)
+  assert.ok(!f.calls.some(call => /UPDATE inventory_containers/.test(call.sql)))
+  const result = await f.service.executeDiscrepancy(51, operator, { ...pda, requestKey: 'execute' })
+  assert.equal(result.voidedCount, 1)
+  const [write] = f.calls.filter(call => /UPDATE inventory_containers/.test(call.sql))
+  assert.match(write.sql, /transfer_order_id = NULL, has_transfer_history = 1/)
+  assert.equal(write.params[0], statuses.VOID)
+  assert.deepEqual(Array.from(write.params[1]), [11])
   assert.ok(f.events.includes('commit')); assert.ok(!f.events.includes('dimension')); assert.ok(!f.events.includes('log'))
-  assert.equal(f.recorded[0].payload.voidedContainers[0].qty, 10)
+  assert.equal(f.recorded.at(-1).payload.voidedContainers[0].qty, 10)
   assert.ok(f.calls.every(call => !/inventory_stock/.test(call.sql)))
 })
 

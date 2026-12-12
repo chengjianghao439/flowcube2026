@@ -18,7 +18,6 @@ import { getInboundTaskByIdApi, receiveInboundApi } from '@/api/inbound-tasks'
 import type { InboundTask, ReceivePackageResult, ReceiveParams } from '@/types/inbound-tasks'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
-import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaCard from '@/components/pda/PdaCard'
 import PdaFlash from '@/components/pda/PdaFlash'
 import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
@@ -28,13 +27,16 @@ import { PdaTaskState } from '@/components/pda/PdaTaskState'
 import { PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { Button } from '@/components/ui/button'
+import { pdaQuantityInput } from '@/lib/pdaInput'
 import { Input } from '@/components/ui/input'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
+import { usePdaWriteAccess } from '@/hooks/usePdaWriteAccess'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
 import { useProductQtyPolicies } from '@/hooks/useProductQtyPolicies'
-import { parseBarcode } from '@/utils/barcode'
 import { qty } from '@/lib/format'
-import { qtyStep, quantityInputError, roundQuantity } from '@/lib/qtyStep'
+import { quantityInputError, roundQuantity } from '@/lib/qtyStep'
+import { validateBatchSplitInput } from '@/lib/batchSplitInput'
 import type { StatusTone } from '@/lib/statusTone'
 import PdaInboundReceiptNotice from '@/components/pda/PdaInboundReceiptNotice'
 import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
@@ -152,7 +154,7 @@ function ProductRow({
               ? 'bg-success/10 text-success-ink'
               : active
                 ? 'bg-primary text-primary-foreground'
-                : 'bg-primary/10 text-primary'
+                : 'bg-primary/10 text-info-ink'
           }`}
         >
           {done ? '已收满' : `余 ${qty(product.remainingQty)}`}
@@ -190,15 +192,13 @@ function ReceiveEditor({
   const [batchOpen, setBatchOpen] = useState(() => Boolean(product.boxRate && product.boxRate > 1))
   const [batchCount, setBatchCount] = useState('')
   const [batchPerBox, setBatchPerBox] = useState(() => boxFill(product))
-  const parsedBatchCount = Math.floor(Number(batchCount))
-  const parsedBatchPerBox = parseQty(batchPerBox)
-  const batchValid =
-    Number.isInteger(parsedBatchCount) &&
-    parsedBatchCount >= 1 &&
-    parsedBatchCount <= 100 &&
-    Number.isFinite(parsedBatchPerBox) &&
-    parsedBatchPerBox > 0
-  const batchPreviewTotal = batchValid ? roundQuantity(parsedBatchCount * parsedBatchPerBox) : 0
+  const batchCheck = validateBatchSplitInput(batchCount, batchPerBox, {
+    maxBoxes: 100,
+    allowDecimalPerBox: allowDecimal,
+  })
+  const parsedBatchCount = batchCheck.boxCount ?? 0
+  const batchValid = batchCheck.valid
+  const batchPreviewTotal = batchCheck.previewTotal
   const batchOverRemaining = batchValid && batchPreviewTotal > product.remainingQty
   const parsedBoxes = boxes.map(parseQty).filter(q => Number.isFinite(q) && q > 0)
   const totalQty = roundQuantity(parsedBoxes.reduce((sum, q) => sum + q, 0))
@@ -230,7 +230,7 @@ function ReceiveEditor({
         </div>
 
         {product.boxRate && product.boxRate > 1 && (
-          <div className="mt-2.5 flex items-start gap-2 rounded-xl bg-primary/5 px-3 py-2 text-xs text-primary">
+          <div className="mt-2.5 flex items-start gap-2 rounded-xl bg-primary/5 px-3 py-2 text-xs text-info-ink">
             <Package className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span className="leading-relaxed">
               1 {product.boxUnit} = {product.boxRate} {product.unit}，每箱已预填 {product.boxRate}，实收不足可直接修改本箱件数
@@ -249,7 +249,7 @@ function ReceiveEditor({
                 type="button"
                 disabled={submitting}
                 onClick={onFillRemaining}
-                className="inline-flex min-h-8 items-center rounded-lg border border-primary/30 bg-primary/5 px-2.5 text-xs font-medium text-primary transition-colors motion-reduce:transition-none hover:bg-primary/10 active:bg-primary/15 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="inline-flex min-h-11 items-center rounded-lg border border-primary/30 bg-primary/5 px-2.5 text-xs font-medium text-info-ink transition-colors motion-reduce:transition-none hover:bg-primary/10 active:bg-primary/15 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 一箱收完 ({qty(product.remainingQty)})
               </button>
@@ -259,9 +259,9 @@ function ReceiveEditor({
               aria-expanded={batchOpen}
               disabled={submitting}
               onClick={() => setBatchOpen(o => !o)}
-              className={`inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition-colors motion-reduce:transition-none disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+              className={`inline-flex min-h-11 items-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition-colors motion-reduce:transition-none disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                 batchOpen
-                  ? 'border-primary/30 bg-primary/5 text-primary'
+                  ? 'border-primary/30 bg-primary/5 text-info-ink'
                   : 'border-border bg-muted/40 text-muted-foreground hover:text-foreground'
               }`}
             >
@@ -275,16 +275,14 @@ function ReceiveEditor({
         {/* 可折叠的一体式等量批量公式框 */}
         {batchOpen && (
           <div className="overflow-hidden rounded-xl border border-border bg-background/70">
-            <div className="grid grid-cols-[1fr_auto_1fr] items-stretch">
+            <div data-pda-quantity-group className="grid grid-cols-[1fr_auto_1fr] items-stretch">
               <label className="flex cursor-text flex-col justify-between px-3 py-2 transition-colors motion-reduce:transition-none focus-within:bg-primary/5">
                 <span className="text-[11px] font-medium text-muted-foreground">箱数</span>
                 <div className="mt-1 flex items-baseline gap-1">
                   <input
-                    type="number"
-                    inputMode="numeric"
+                    {...pdaQuantityInput(false, true)}
                     min="1"
                     max="100"
-                    data-scanner-manual="true"
                     aria-label="快捷批量箱数"
                     placeholder="0"
                     value={batchCount}
@@ -304,11 +302,8 @@ function ReceiveEditor({
                 <span className="text-[11px] font-medium text-muted-foreground">每箱数量</span>
                 <div className="mt-1 flex items-baseline gap-1">
                   <input
-                    type="number"
-                    inputMode={allowDecimal ? 'decimal' : 'numeric'}
+                    {...pdaQuantityInput(allowDecimal)}
                     min="0"
-                    step={qtyStep(allowDecimal)}
-                    data-scanner-manual="true"
                     aria-label="快捷每箱件数"
                     placeholder="0"
                     value={batchPerBox}
@@ -316,14 +311,21 @@ function ReceiveEditor({
                     onChange={e => setBatchPerBox(e.target.value)}
                     className="w-full min-w-0 bg-transparent font-mono text-lg font-semibold tabular-nums text-foreground placeholder:text-muted-foreground/45 focus:outline-none disabled:opacity-50"
                   />
-                  <span className="shrink-0 text-xs text-muted-foreground">{product.unit || '件'}</span>
+                  {product.unit ? <span className="shrink-0 text-xs text-muted-foreground">{product.unit}</span> : null}
                 </div>
               </label>
             </div>
 
             <div className="flex items-center justify-between gap-2 border-t border-border/60 bg-muted/30 px-3 py-2">
-              <p className={`min-w-0 text-xs tabular-nums [overflow-wrap:anywhere] ${batchOverRemaining ? 'font-medium text-destructive-ink' : 'text-muted-foreground'}`}>
-                {batchValid ? (
+              <p
+                role={batchCheck.error ? 'alert' : undefined}
+                className={`min-w-0 text-xs tabular-nums [overflow-wrap:anywhere] ${
+                  batchCheck.error || batchOverRemaining ? 'font-medium text-destructive-ink' : 'text-muted-foreground'
+                }`}
+              >
+                {batchCheck.error ? (
+                  batchCheck.error
+                ) : batchValid ? (
                   batchOverRemaining
                     ? `共 ${qty(batchPreviewTotal)}${product.unit ? ` ${product.unit}` : ''}，超出待收 +${qty(roundQuantity(batchPreviewTotal - product.remainingQty))}`
                     : `将生成 ${parsedBatchCount} 箱 · 共 ${qty(batchPreviewTotal)}${product.unit ? ` ${product.unit}` : ''}`
@@ -334,7 +336,7 @@ function ReceiveEditor({
               <Button
                 type="button"
                 size="sm"
-                className="min-h-8 shrink-0 px-3.5 text-xs font-semibold"
+                className="min-h-11 shrink-0 px-3.5 text-xs font-semibold"
                 disabled={submitting || !batchValid}
                 onClick={() => {
                   if (!batchValid) return
@@ -350,7 +352,7 @@ function ReceiveEditor({
         )}
 
         {/* 逐箱输入列表 */}
-        <div className="space-y-2">
+        <div data-pda-quantity-group className="space-y-2">
           {boxes.map((value, index) => (
             <div key={index} className="flex items-center gap-2">
               <span className="flex min-h-11 w-12 shrink-0 items-center justify-center rounded-xl bg-muted/50 text-xs font-medium tabular-nums text-muted-foreground">
@@ -360,11 +362,8 @@ function ReceiveEditor({
                 <Input
                   quantity
                   aria-label={`箱 ${index + 1} 数量`}
-                  data-scanner-manual="true"
-                  type="number"
-                  inputMode={allowDecimal ? 'decimal' : 'numeric'}
+                  {...pdaQuantityInput(allowDecimal, index + 1 < boxes.length)}
                   min="0"
-                  step={qtyStep(allowDecimal)}
                   value={value}
                   disabled={submitting}
                   onChange={e => onChangeBox(index, e.target.value)}
@@ -396,7 +395,7 @@ function ReceiveEditor({
           type="button"
           onClick={onAddBox}
           disabled={submitting}
-          className="flex min-h-10 w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-border bg-transparent text-xs font-medium text-muted-foreground transition-colors motion-reduce:transition-none hover:border-primary/40 hover:bg-primary/5 hover:text-primary active:bg-primary/10 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="flex min-h-11 w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-border bg-transparent text-xs font-medium text-muted-foreground transition-colors motion-reduce:transition-none hover:border-primary/40 hover:bg-primary/5 hover:text-primary active:bg-primary/10 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <Plus className="h-3.5 w-3.5" aria-hidden="true" />
           <span>增加一箱</span>
@@ -459,6 +458,7 @@ function ReceiveRunner({
   const navigate = useNavigate()
   const qc = useQueryClient()
   const { flash, ok, err, warn } = usePdaFeedback()
+  const canReceive = usePdaWriteAccess(PERMISSIONS.INBOUND_RECEIVE_EXECUTE)
   const products = useMemo(() => groupProducts(task), [task])
   const selectableProducts = useMemo(() => products.filter(product => product.remainingQty > 0), [products])
   const totalOrdered = useMemo(
@@ -475,7 +475,6 @@ function ReceiveRunner({
   // 重复扫码防护：后端在 30 秒时间窗里发现同商品、同箱数、同总量的重复提交会返回 409
   // DUPLICATE_SCAN_CONFIRM_REQUIRED，这里进入待确认状态，再点一次带 confirmDuplicate 放行。
   const [duplicateArmed, setDuplicateArmed] = useState<{ productId: number; qty: number } | null>(null)
-  const [scannedBarcodes, setScannedBarcodes] = useState<Record<number, string>>({})
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false)
   const [summaryOpen, setSummaryOpen] = useState(() => products.length === 0)
   const [putawayWarnOpen, setPutawayWarnOpen] = useState(false)
@@ -536,13 +535,22 @@ function ReceiveRunner({
   })
 
   const activeProduct = selectableProducts.find(product => product.productId === selectedProductId) ?? null
-  const allowDecimalOf = useProductQtyPolicies(activeProduct ? [activeProduct.productId] : [])
+  const allowDecimalOf = useProductQtyPolicies(canReceive && activeProduct ? [activeProduct.productId] : [])
   const activeAllowDecimal = activeProduct ? allowDecimalOf(activeProduct.productId) : true
-  const liveParsedBoxes = useMemo(() => boxes.map(parseQty).filter(q => Number.isFinite(q) && q > 0), [boxes])
-  const liveTotalQty = useMemo(() => roundQuantity(liveParsedBoxes.reduce((sum, q) => sum + q, 0)), [liveParsedBoxes])
+  const parsedBoxes = boxes.map((value, index) => ({ index, raw: value.trim(), qty: parseQty(value) }))
+  const liveParsedBoxes = parsedBoxes.filter(box => Number.isFinite(box.qty) && box.qty > 0)
+  const liveTotalQty = roundQuantity(liveParsedBoxes.reduce((sum, box) => sum + box.qty, 0))
   const liveRemainingAfter = activeProduct ? roundQuantity(activeProduct.remainingQty - liveTotalQty) : 0
   const liveOverReceived = Boolean(activeProduct && liveRemainingAfter < 0)
-  const submitDisabled = submitting || receiveAction.submitBlocked || readError || liveOverReceived
+  const invalidBox = parsedBoxes.find(box => box.raw && (
+    quantityInputError(box.raw.replace(/,/g, ''), !activeAllowDecimal) || !Number.isFinite(box.qty) || box.qty <= 0
+  ))
+  const quantityHint = invalidBox ? `请检查箱 ${invalidBox.index + 1} 数量`
+    : !liveParsedBoxes.length ? '请先填写本箱数量'
+    : liveParsedBoxes.length !== boxes.length ? '请填写或删除空箱'
+    : liveParsedBoxes.length > 100 ? '单次最多录入 100 箱'
+    : liveOverReceived ? '已超出剩余应收' : ''
+  const submitDisabled = submitting || receiveAction.submitBlocked || readError || Boolean(quantityHint)
 
   function resetBoxes(defaultCount = 1, fill = '') {
     setDuplicateArmed(null)
@@ -556,33 +564,6 @@ function ReceiveRunner({
     resetBoxes(1, opts?.blankBoxes ? '' : boxFill(nextProduct))
   }
 
-  function handleScanProduct(raw: string): PdaScanOutcome {
-    const trimmed = raw.trim()
-    if (!trimmed || submitting || receiveAction.submitBlocked || readError) return 'ignored'
-    const upper = trimmed.toUpperCase()
-    const parsed = parseBarcode(trimmed)
-    const matched = products.find(p =>
-      (p.productBarcode && p.productBarcode.trim().toUpperCase() === upper)
-      || (p.productCode && p.productCode.trim().toUpperCase() === upper)
-      || (p.articleNumber && p.articleNumber.trim().toUpperCase() === upper)
-      || (parsed.type === 'product' && p.productId === Number(parsed.id)),
-    )
-    if (!matched) {
-      err('该商品不在本收货单中，请核对实物与单据')
-      return 'rejected'
-    }
-    if (matched.remainingQty <= 0) {
-      warn(`${matched.productName} 已完成收货，无需重复登记`)
-      return 'rejected'
-    }
-    setScannedBarcodes(prev => ({ ...prev, [matched.productId]: trimmed }))
-    if (matched.productId !== selectedProductId) {
-      selectProduct(matched.productId)
-    }
-    ok(`已核对商品：${matched.productName}`)
-    return 'accepted'
-  }
-
   function submitReceive() {
     if (readError) { err('任务暂时无法读取，请先重试查询'); return }
     if (!activeProduct) {
@@ -590,35 +571,8 @@ function ReceiveRunner({
       return
     }
 
-    const parsedBoxes = boxes.map((value, index) => ({ index, raw: value.trim(), qty: parseQty(value) }))
-    for (const box of parsedBoxes) {
-      if (box.raw === '') continue
-      const precisionErr = quantityInputError(box.raw.replace(/,/g, ''), !activeAllowDecimal)
-      if (precisionErr) {
-        err(`箱 ${box.index + 1} ${precisionErr}`)
-        return
-      }
-      if (!Number.isFinite(box.qty) || box.qty <= 0) {
-        err(`箱 ${box.index + 1} 数量无效：${box.raw}`)
-        return
-      }
-    }
-
-    const normalizedBoxes = parsedBoxes.filter(box => Number.isFinite(box.qty) && box.qty > 0)
-    if (normalizedBoxes.length === 0) {
-      err('请至少填写一箱数量')
-      return
-    }
-    if (parsedBoxes.some(box => box.raw === '')) {
-      err('存在未填写数量的空白箱，请填完或删除空箱后再登记')
-      return
-    }
-    if (normalizedBoxes.length > 100) {
-      err('单次最多录入 100 箱，请分批登记')
-      return
-    }
-
-    const totalQty = roundQuantity(normalizedBoxes.reduce((sum, box) => sum + box.qty, 0))
+    if (!canReceive || submitDisabled) return
+    const totalQty = liveTotalQty
     const duplicateConfirmed = duplicateArmed?.productId === activeProduct.productId && duplicateArmed.qty === totalQty
     const leftAfter = roundQuantity(activeProduct.remainingQty - totalQty)
 
@@ -633,7 +587,7 @@ function ReceiveRunner({
 
     submitToServer({
       product: activeProduct,
-      boxes: normalizedBoxes.map(box => ({ qty: box.qty })),
+      boxes: liveParsedBoxes.map(box => ({ qty: box.qty })),
       totalQty,
       confirmDuplicate: duplicateConfirmed,
     })
@@ -650,7 +604,6 @@ function ReceiveRunner({
     const requestBody: ReceiveParams = {
       productId: product.productId, packages: pkgs.map(box => ({ qty: box.qty })),
       confirmDuplicate: confirmDuplicate || undefined,
-      scannedBarcode: scannedBarcodes[product.productId] || undefined,
     }
     void receiveAction.run(
       (requestKey, config, metadata) => receiveInboundApi(task.id, metadata!.requestBody as ReceiveParams, requestKey, config),
@@ -694,7 +647,7 @@ function ReceiveRunner({
     <div className="flex min-h-screen flex-col bg-background">
       <PdaHeader
         title={task.taskNo}
-        subtitle={task.supplierName ?? undefined}
+        subtitle={canReceive ? task.supplierName ?? undefined : ['只读', task.supplierName].filter(Boolean).join(' · ')}
         backLabel="← 收货订单"
         onBack={() => navigate('/pda/inbound')}
         progress={totalOrdered > 0 ? { current: totalReceived, total: totalOrdered, label: '整单收货进度' } : undefined}
@@ -705,7 +658,7 @@ function ReceiveRunner({
                 type="button"
                 size="sm"
                 variant="outline"
-                className="whitespace-nowrap px-2.5"
+                className="min-h-11 whitespace-nowrap px-2.5"
                 onClick={() => {
                   if (unprintedJobIds.length > 0) {
                     setPutawayWarnOpen(true)
@@ -863,7 +816,15 @@ function ReceiveRunner({
         </div>
 
         {/* 当前商品收货录入区 */}
-        {activeProduct ? (
+        {!canReceive && activeProduct ? (
+          <PdaCard padding="sm" className="space-y-2">
+            <p className="text-sm font-semibold text-foreground [overflow-wrap:anywhere]">{activeProduct.productName}</p>
+            <p className="text-sm tabular-nums text-foreground">
+              已收 {qty(activeProduct.receivedQty)} / 应收 {qty(activeProduct.orderedQty)} {activeProduct.unit}
+            </p>
+            <p className="text-sm font-semibold text-foreground">待收 {qty(activeProduct.remainingQty)} {activeProduct.unit}</p>
+          </PdaCard>
+        ) : activeProduct ? (
           <ReceiveEditor
             key={activeProduct.productId}
             product={activeProduct}
@@ -893,65 +854,62 @@ function ReceiveRunner({
         )}
       </div>
 
-      {(activeProduct || selectableProducts.length > 0) && (
+      {canReceive ? activeProduct && (
         <PdaBottomBar>
-          {activeProduct && (
-            <>
-              <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
-                <span className="text-muted-foreground">
-                  将生成 <strong className="font-semibold text-foreground">{liveParsedBoxes.length}</strong> 张标签 · 共{' '}
-                  <strong className="font-semibold text-foreground">{liveTotalQty}{activeProduct.unit ? ` ${activeProduct.unit}` : ''}</strong>
-                </span>
-                {liveOverReceived ? (
-                  <span className="font-semibold text-destructive-ink">
-                    超收 +{qty(Math.abs(liveRemainingAfter))}{activeProduct.unit ? ` ${activeProduct.unit}` : ''}
-                  </span>
-                ) : liveTotalQty > 0 && liveRemainingAfter === 0 ? (
-                  <span className="font-semibold text-success-ink">正好收满</span>
-                ) : (
-                  <span className="text-muted-foreground">
-                    余 {qty(Math.abs(liveRemainingAfter))}
-                  </span>
-                )}
-              </div>
-              <div className="flex gap-2">
-                <Button
-                  size="lg"
-                  type="button"
-                  variant="outline"
-                  className="min-h-11 px-3.5 shrink-0"
-                  onClick={() => {
-                    if (boxes.some(b => b.trim() !== '')) {
-                      setClearConfirmOpen(true)
-                    } else {
-                      resetBoxes(1, boxFill(activeProduct))
-                    }
-                  }}
-                  disabled={submitting || receiveAction.submitBlocked}
-                >
-                  清空
-                </Button>
-                <Button
-                  size="lg"
-                  type="button"
-                  className="min-h-11 px-3 flex-1 font-semibold"
-                  onClick={submitReceive}
-                  disabled={submitDisabled}
-                >
-                  <CheckCircle2 className="mr-1.5 h-4 w-4" aria-hidden="true" />
-                  {submitting ? '提交中…' : '确认收货登记'}
-                </Button>
-              </div>
-            </>
-          )}
-          <PdaScanner
-            onScan={handleScanProduct}
-            placeholder="扫商品条码/货号快速切换并核对（可选）"
-            disabled={submitting || receiveAction.submitBlocked || readError}
-          />
+          <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
+            <span className="text-muted-foreground">
+              将生成 <strong className="font-semibold text-foreground">{liveParsedBoxes.length}</strong> 张标签 · 共{' '}
+              <strong className="font-semibold text-foreground">{liveTotalQty}{activeProduct.unit ? ` ${activeProduct.unit}` : ''}</strong>
+            </span>
+            {liveOverReceived ? (
+              <span className="font-semibold text-destructive-ink">
+                超收 +{qty(Math.abs(liveRemainingAfter))}{activeProduct.unit ? ` ${activeProduct.unit}` : ''}
+              </span>
+            ) : liveTotalQty > 0 && liveRemainingAfter === 0 ? (
+              <span className="font-semibold text-success-ink">正好收满</span>
+            ) : (
+              <span className="text-muted-foreground">
+                余 {qty(Math.abs(liveRemainingAfter))}
+              </span>
+            )}
+          </div>
+          <div className="flex gap-2">
+            <Button
+              size="lg"
+              type="button"
+              variant="outline"
+              className="min-h-11 px-3.5 shrink-0"
+              onClick={() => {
+                if (boxes.some(b => b.trim() !== '')) {
+                  setClearConfirmOpen(true)
+                } else {
+                  resetBoxes(1, boxFill(activeProduct))
+                }
+              }}
+              disabled={submitting || receiveAction.submitBlocked}
+            >
+              清空
+            </Button>
+            <Button
+              size="lg"
+              type="button"
+              className="min-h-11 h-auto min-w-0 whitespace-normal px-3 flex-1 font-semibold disabled:bg-muted disabled:text-foreground disabled:border-border disabled:opacity-100"
+              onClick={submitReceive}
+              disabled={submitDisabled}
+            >
+              {!submitDisabled && <CheckCircle2 className="mr-1.5 h-4 w-4" aria-hidden="true" />}
+              {submitting ? '提交中…' : quantityHint || `确认收货登记 ${qty(liveTotalQty)} ${activeProduct.unit ?? ''}`.trim()}
+            </Button>
+          </div>
         </PdaBottomBar>
+      ) : (
+        <div className="mx-auto w-full max-w-md px-4 pb-6">
+          <p className="rounded-xl border border-border bg-muted/40 px-3 py-2 text-center text-xs text-muted-foreground">
+            当前为同仓只读查看模式，具备收货权限的仓员可登记收货。
+          </p>
+        </div>
       )}
-      {clearConfirmOpen && activeProduct && (
+      {canReceive && clearConfirmOpen && activeProduct && (
         <PdaDialog
           title="确认清空当前录入？"
           description={`将清空「${activeProduct.productName}」已填写的 ${boxes.filter(b => b.trim() !== '').length} 箱数量，清空后需重新录入。`}
@@ -1027,6 +985,9 @@ export default function PdaReceivePage() {
     queryKey: ['pda-inbound-task', taskId],
     queryFn: () => getInboundTaskByIdApi(taskId),
     enabled: taskId > 0,
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
   })
 
   if (!taskId) {

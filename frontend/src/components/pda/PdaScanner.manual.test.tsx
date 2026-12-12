@@ -149,3 +149,15 @@ test('旧void调用仍能收起；未挂载组件的迟到失败不聚焦', asyn
   await act(async () => fail(new Error('读取失败')))
   expect(document.activeElement).toBe(host.querySelector('#next'))
 })
+
+test('手输混合条码保留字母键，输入法组词回车不触发扫码', async () => {
+  const onScan = vi.fn(() => 'accepted' as const)
+  await act(async () => root.render(<PdaScanner onScan={onScan} />))
+  const input = await manual('A01-01')
+  await act(async () => { input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, isComposing: true })) })
+  expect(onScan).not.toHaveBeenCalled()
+  expect(input.inputMode).toBe('text')
+  expect(input.getAttribute('enterkeyhint')).toBe('done')
+  await enter(input)
+  expect(onScan).toHaveBeenCalledWith('A01-01')
+})

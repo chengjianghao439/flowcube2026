@@ -221,7 +221,7 @@ async function scopeScenario(){
  await http('/scan-logs',{taskId,itemId:task.items[0].id,containerId:Number(container.id),barcode:container.barcode,productId,qty:1,scanMode:'散件'},{expect:201,device:true});await http('/sale/'+sale.id+'/cancel',marker)
  const evidence={name:'scope',saleId:sale.id,otherSaleId:other.id,taskId,containers:[container],headWarehouseId:f.headWarehouseId,taskWarehouseId:f.warehouseId};f.cases.push(evidence)
  f.scopeRoleId=await ins('INSERT INTO sys_roles(code,name,is_system) VALUES (?,?,0)',[ref+'-scope',ref+'-scope'])
- await q('INSERT INTO sys_role_permissions(role_id,permission) VALUES ?',[['warehouse.task.view','warehouse.task.cancel_return','warehouse.task.cancel_return.view','scan.log.view','sale.order.view'].map(p=>[f.scopeRoleId,p])])
+ await q('INSERT INTO sys_role_permissions(role_id,permission) VALUES ?',[['pda.warehouse.execute','warehouse.task.view','warehouse.task.cancel_return','warehouse.task.cancel_return.view','scan.log.view','sale.order.view'].map(p=>[f.scopeRoleId,p])])
  f.scopeUserId=await ins("INSERT INTO sys_users(username,password,real_name,role_id,role_name,is_active) VALUES (?,'!',?,?,?,1)",[ref+'-scope',ref+'-scope',f.scopeRoleId,ref+'-scope'])
  const auth=await issueFixtureAccessToken(pool, f.scopeUserId, {expiresIn:'30m'}),key=randomUUID(),body={taskId,containerId:Number(container.id),barcode:container.barcode,locationId:f.locationId};evidence.returnKey=key
  const scope=async ids=>{await q('DELETE FROM user_warehouse_scope WHERE user_id=?',[f.scopeUserId]);await q('INSERT INTO user_warehouse_scope(user_id,warehouse_id) VALUES ?',[ids.map(id=>[f.scopeUserId,id])])}
@@ -324,10 +324,11 @@ async function main(){
    finally{await clean('pool.end',()=>pool.end())}
   }
  }
+}
  const failures=[...cleanupErrors]
  if (businessError) failures.unshift(businessError)
  if(cleanupErrors.length)throw new AggregateError(failures,'Business/cleanup failures; owned audit facts retained')
  if(businessError)throw businessError
  console.log('[cleanup] exact own actor/device closed; transaction evidence retained; pending failed business facts never force-cleared; server/pool closed')
-}}
+}
 main().catch(e=>{console.error(e);process.exitCode=1})

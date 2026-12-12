@@ -94,7 +94,7 @@ async function main() {
   }
 
   const fillReq = (boxId, sourceContainerId, k) =>
-    http.post(`/api/plastic-boxes/${boxId}/fill`, { token, headers: { 'X-Request-Key': k }, json: { sourceContainerId } })
+    http.post(`/api/plastic-boxes/${boxId}/fill`, { token: ctx.warehouseToken, headers: pdaHeaders({ 'X-Request-Key': k }), json: { sourceContainerId } })
 
   const createdSales = []
 
@@ -169,18 +169,18 @@ async function main() {
     const locked = await dbQuery(pool, 'SELECT barcode FROM inventory_containers WHERE locked_by_task_id=?', [sale.taskId])
     for (const c of locked) {
       const cr = await http.post('/api/scan-logs/check', {
-        token, headers: { ...pdaHeaders(), 'X-Request-Key': key('chk') }, json: { taskId: sale.taskId, barcode: c.barcode },
+        token: ctx.reviewerToken, headers: { ...ctx.reviewerPdaHeaders(), 'X-Request-Key': key('chk') }, json: { taskId: sale.taskId, barcode: c.barcode },
       })
       assert.ok(cr.ok, `前置：复核 ${c.barcode} 失败：${cr.status} ${JSON.stringify(cr.data).slice(0, 200)}`)
     }
     const [tk5] = await dbQuery(pool, 'SELECT status FROM warehouse_tasks WHERE id=?', [sale.taskId])
     assert.equal(Number(tk5.status), 5, '前置：应进入待打包(5)')
 
-    const pkg = await http.post('/api/packages', { token, headers: pdaHeaders(), json: { warehouseTaskId: sale.taskId } })
+    const pkg = await http.post('/api/packages', { token: ctx.reviewerToken, headers: ctx.reviewerPdaHeaders(), json: { warehouseTaskId: sale.taskId } })
     assert.ok(pkg.ok, `前置：建箱失败：${JSON.stringify(pkg.data).slice(0, 220)}`)
     const pkgId = Number(pkg.data.data.id)
     const add = await http.post(`/api/packages/${pkgId}/add-item`, {
-      token, headers: { ...pdaHeaders(), 'X-Request-Key': key('add') }, json: { labelBarcode: newI.barcode },
+      token: ctx.reviewerToken, headers: { ...ctx.reviewerPdaHeaders(), 'X-Request-Key': key('add') }, json: { labelBarcode: newI.barcode },
     })
     assert.ok(add.ok, `前置：标签入箱失败：${JSON.stringify(add.data).slice(0, 220)}`)
     return { ...sale, box, newI, pkgId, itemLineId: Number(add.data.data.itemId), lineQty: Number(add.data.data.qty) }
@@ -195,11 +195,11 @@ async function main() {
 
   const removeReq = (pkgId, body, k, headers) =>
     http.post(`/api/packages/${pkgId}/remove-item`, {
-      token, headers: { ...(headers || pdaHeaders()), ...(k ? { 'X-Request-Key': k } : {}) }, json: body,
+      token: ctx.reviewerToken, headers: { ...(headers || ctx.reviewerPdaHeaders()), ...(k ? { 'X-Request-Key': k } : {}) }, json: body,
     })
   const voidReq = (pkgId, k, headers) =>
     http.post(`/api/packages/${pkgId}/void`, {
-      token, headers: { ...(headers || pdaHeaders()), ...(k ? { 'X-Request-Key': k } : {}) }, json: {},
+      token: ctx.reviewerToken, headers: { ...(headers || ctx.reviewerPdaHeaders()), ...(k ? { 'X-Request-Key': k } : {}) }, json: {},
     })
 
   // ── 越权夹具：独立仓库 + 独立 PDA 设备（**走合法 ERP 接口登记**，不直接造状态）───────
@@ -220,10 +220,10 @@ async function main() {
       token, json: { deviceName: `PB-C1-SCOPE-${randomRef('D')}`, warehouseId: wh2Id },
     })
     assert.ok(dev.ok, `前置：登记独立设备失败：${dev.status} ${JSON.stringify(dev.data).slice(0, 200)}`)
-    createdDevices.push({ id: Number(dev.data.data.id) })
+    createdDevices.push({ id: Number(dev.data.data.id), warehouseId: wh2Id })
 
     const ses = await http.post('/api/pda/sessions', {
-      token,
+      token: ctx.reviewerToken,
       json: { device_code: dev.data.data.deviceCode, device_secret: dev.data.data.deviceSecret },
     })
     assert.ok(ses.ok, `前置：换设备票据失败：${ses.status} ${JSON.stringify(ses.data).slice(0, 200)}`)
@@ -350,6 +350,7 @@ async function main() {
       const r2 = await removeReq(t.pkgId, { itemId: t.itemLineId, qty: 10 }, k, pda2Headers())
       console.log(`[INFO] remove 越权同键重放=${r2.status} ${JSON.stringify(r2.data).slice(0, 200)}`)
       assert.equal(r2.status, 403, `remove 越权重放应 403（不得拿到原回执），实际 ${r2.status}`)
+      assert.equal(r2.data?.code, 'PDA_WAREHOUSE_MISMATCH')
       assert.match(String(r2.data?.message || ''), /仓库/, '拒绝理由应指向设备绑定仓库不一致')
       assert.equal(await lineQtyOf(t.itemLineId), 140, '越权请求不得改动明细数量')
 
@@ -363,6 +364,7 @@ async function main() {
       const v2 = await voidReq(t2.pkgId, kv, pda2Headers())
       console.log(`[INFO] void 越权同键重放=${v2.status} ${JSON.stringify(v2.data).slice(0, 200)}`)
       assert.equal(v2.status, 403, `void 越权重放应 403（不得拿到原回执），实际 ${v2.status}`)
+      assert.equal(v2.data?.code, 'PDA_WAREHOUSE_MISMATCH')
       assert.equal(await pkgStatusOf(t2.pkgId), 3, '越权请求不得改动箱状态')
     })
   } finally {
@@ -438,15 +440,15 @@ async function main() {
           stStatus = r.status
         } catch (e) { stStatus = `ERR:${e.message}` }
 
-        // 只读核对：解绑为 null、已停用、**无有效票据**（停用会连带吊销；有效 = 未吊销且未过期）
+        // 只读核对：拒绝解绑、保留原仓、已停用、**无有效票据**（停用会连带吊销；有效 = 未吊销且未过期）
         const [dev] = await dbQuery(pool, 'SELECT warehouse_id, status FROM pda_devices WHERE id=?', [d.id])
         const [sess] = await dbQuery(pool,
           'SELECT COUNT(*) AS c FROM pda_device_sessions WHERE device_id=? AND revoked_at IS NULL AND expires_at > NOW()',
           [d.id])
-        const okUnbind = dev != null && dev.warehouse_id == null
+        const keptBinding = Number(dev?.warehouse_id) === d.warehouseId
         const okDisabled = dev != null && String(dev.status) === 'disabled'
         const okNoSession = Number(sess?.c ?? -1) === 0
-        if (unStatus === 200 && stStatus === 200 && okUnbind && okDisabled && okNoSession) {
+        if (unStatus === 400 && stStatus === 200 && keptBinding && okDisabled && okNoSession) {
           devicesOk++
         } else {
           failed++
@@ -480,7 +482,7 @@ async function main() {
         console.error(`[FAIL] 收尾核对：越权仓库 ${w.id} 核对过程异常：${e.message}`)
       }
     }
-    console.log(`[INFO] 自建越权夹具收尾核对：设备 ${devicesOk}/${createdDevices.length} 台（已解绑 + 已停用 + 无有效票据）、`
+    console.log(`[INFO] 自建越权夹具收尾核对：设备 ${devicesOk}/${createdDevices.length} 台（拒绝解绑并保留原仓 + 已停用 + 无有效票据）、`
       + `仓库 ${warehousesOk}/${createdWarehouses.length} 个（已软删）`)
 
     try { await close() } catch (e) { failed++; console.error(`[FAIL] 关闭测试服务/连接池失败：${e.message}`) }

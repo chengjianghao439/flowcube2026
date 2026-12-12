@@ -503,7 +503,7 @@ test('Wave3: CI 超时与 npm 缓存、桌面去重构建、低 IO 备份恢复�
   const cachedBlocks = setupNodeBlocks.filter(block => /cache:\s*npm/.test(block.slice(0, 320)))
   assert.ok(cachedBlocks.length >= 14, `期望 test.yml 至少 14 处 setup-node 开启 npm 缓存，实际 ${cachedBlocks.length}`)
   for (const block of setupNodeBlocks) {
-    const untilNextJob = block.split(/\n  [a-z0-9_-]+:\n/i)[0]
+    const untilNextJob = block.split(/\n {2}[a-z0-9_-]+:\n/i)[0]
     if (/\bnpm\s+(--prefix\s+\S+\s+)?ci\b/.test(untilNextJob)) {
       assert.match(block.slice(0, 320), /cache:\s*npm/, 'test.yml 中运行 npm ci 的作业必须开启 cache: npm')
     }
@@ -648,9 +648,9 @@ test('FuncAudit-P0: 收货严格禁止超收、拣货收口放行拣货权、发
   assert.match(shipPage, /allBoxesVerified/)
   assert.doesNotMatch(shipPage, /扫描有效条码将立即确认本任务出库/)
 
-  // 3) 拣货收口 PUT /ready 兼容 WAREHOUSE_TASK_PICK 与 WAREHOUSE_TASK_CHECK
+  // 3) 拣货收口由拣货岗位在已绑仓的 PDA 提交，复核权限不能代替拣货权限。
   const wtRoutes = fs.readFileSync(path.join(ROOT, 'backend/src/modules/warehouse-tasks/warehouse-tasks.routes.js'), 'utf8')
-  assert.match(wtRoutes, /router\.put\('\/:id\/ready',\s*requireAnyPermission\(\[PERMISSIONS\.WAREHOUSE_TASK_PICK,\s*PERMISSIONS\.WAREHOUSE_TASK_CHECK\]\)/)
+  assert.match(wtRoutes.replace(/^[ \t]*\/\/.*$/gm, ''), /router\.put\('\/:id\/ready',\s*requirePdaExecution\(PERMISSIONS\.WAREHOUSE_TASK_PICK\),\s*pdaOnly,\s*pdaSessionRequired\(\),\s*ctrl\.readyToShip\)/)
 
   // 4) 发票税率使用 round4 保留 DECIMAL(6,4) 精度
   const invoiceSvc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/accounting/accounting.invoice.service.js'), 'utf8')
@@ -899,7 +899,10 @@ test('Round2-PR3: 迁移312/对账解锁/0应发社保/PDA与桌面原生守卫'
   assert.match(todoSrc, /cancel_requested_at IS NULL AND adjustment_requested_at IS NULL/)
   assert.match(todoSrc, /\(\(status = 2 \$\{fromScope\.sql\}\) OR \(status = 3 \$\{toScope\.sql\}\)/)
   const plasticSrc = fs.readFileSync(path.join(ROOT, 'frontend/src/pages/pda/plastic-box.tsx'), 'utf8')
-  assert.match(plasticSrc, /pda:hardware-back/)
+  assert.match(plasticSrc.replace(/^[ \t]*\/\/.*$/gm, ''), /<PdaContainerOpsShell\s+scope="loose-box"/)
+  const shell = fs.readFileSync(path.join(ROOT, 'frontend/src/components/pda/PdaContainerOpsShell.tsx'), 'utf8').replace(/^[ \t]*\/\/.*$/gm, '')
+  assert.match(shell, /window\.addEventListener\('pda:hardware-back', onHardwareBack\)/)
+  assert.match(shell, /window\.removeEventListener\('pda:hardware-back', onHardwareBack\)/)
   const ps1Src = fs.readFileSync(path.join(ROOT, 'desktop/lib/print-zpl-raw.ps1'), 'utf8')
   assert.match(ps1Src, /\[Console\]::OutputEncoding\s*=\s*\[System\.Text\.Encoding\]::UTF8/)
   const localPrintSrc = fs.readFileSync(path.join(ROOT, 'desktop/lib/localPrint.js'), 'utf8')

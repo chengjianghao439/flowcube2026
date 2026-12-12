@@ -13,7 +13,9 @@ export interface PdaNewBarcodeConfirmCardProps {
   oldBarcodes?: string[]
   printJobIds: number[]
   printLabel?: string
+  printScopeNote?: string
   confirm: NewBarcodeConfirmState
+  readOnly?: boolean
 }
 
 /**
@@ -26,10 +28,18 @@ export default function PdaNewBarcodeConfirmCard({
   oldBarcodes = [],
   printJobIds,
   printLabel = '打印新条码标签',
+  printScopeNote,
   confirm,
+  readOnly = false,
 }: PdaNewBarcodeConfirmCardProps) {
-  const { items, confirmedSet, confirmedCount, allConfirmed, pct, notice } = confirm
-  if (!items.length) return null
+  const { items, totalCount, restrictToLoadedItems, confirmedSet, confirmedCount, sessionConfirmedCount, allConfirmed, pct, notice } = confirm
+  if (!items.length && totalCount <= 0) return null
+  const displayTotal = totalCount > 0 ? totalCount : items.length
+  const progressBadge = restrictToLoadedItems
+    ? `${confirmedCount} / ${displayTotal}`
+    : sessionConfirmedCount > 0
+      ? `本次 +${sessionConfirmedCount} · 剩余 ${displayTotal}`
+      : `剩余 ${displayTotal} 个`
 
   return (
     <section
@@ -46,9 +56,9 @@ export default function PdaNewBarcodeConfirmCard({
           {subtitle && <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{subtitle}</p>}
         </div>
         <span className={`shrink-0 rounded-full px-2.5 py-0.5 text-xs font-semibold tabular-nums ${
-          allConfirmed ? 'bg-success/15 text-success-ink' : 'bg-primary/10 text-primary'
+          allConfirmed ? 'bg-success/15 text-success-ink' : 'bg-primary/10 text-info-ink'
         }`}>
-          {confirmedCount} / {items.length}
+          {progressBadge}
         </span>
       </div>
 
@@ -71,16 +81,28 @@ export default function PdaNewBarcodeConfirmCard({
       )}
 
       {/* 第一步：手动打印新条码 */}
-      {printJobIds.length > 0 && (
-        <PdaManualPrintButton jobIds={printJobIds} label={printLabel} />
+      {!readOnly && printJobIds.length > 0 && (
+        <div className="space-y-1.5">
+          <PdaManualPrintButton jobIds={printJobIds} label={printLabel} />
+          {printScopeNote && (
+            <p className="text-xs text-muted-foreground tabular-nums">{printScopeNote}</p>
+          )}
+        </div>
       )}
 
       {/* 第二步引导（扫码槽固定在页面最底部的 PdaBottomBar） */}
-      {!allConfirmed && (
-        <p className="flex items-center gap-1.5 border-t border-border/60 pt-2.5 text-xs font-semibold text-foreground">
-          <ScanBarcode className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
-          <span>贴好标签后在下方逐一扫描新条码确认生效</span>
-        </p>
+      {!readOnly && !allConfirmed && (
+        <div className="space-y-1 border-t border-border/60 pt-2.5">
+          <p className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+            <ScanBarcode className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
+            <span>贴好标签后在下方逐一扫描新条码确认生效</span>
+          </p>
+          {displayTotal > items.length && (
+            <p className="text-xs text-muted-foreground tabular-nums">
+              已加载 {items.length} / 共 {displayTotal} 个，也可直接扫描本仓其他待确认新条码
+            </p>
+          )}
+        </div>
       )}
 
       {/* 扫码即时反馈 */}
@@ -157,7 +179,7 @@ export function PdaNewBarcodeConfirmBottomBar({
   onDismiss?: () => void
   dismissLabel?: string
 }) {
-  if (!confirm.items.length) return null
+  if (!confirm.items.length && confirm.totalCount <= 0) return null
   if (confirm.allConfirmed) {
     if (!onDismiss) return null
     return (

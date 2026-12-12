@@ -29,5 +29,8 @@ export function usePdaAdjustmentDetail(adjustmentId: number) {
     queryKey: ['pda-adjustment-detail', adjustmentId],
     queryFn: () => getAdjustmentDetailApi(adjustmentId),
     enabled: adjustmentId > 0,
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
   })
 }

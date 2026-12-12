@@ -5,15 +5,16 @@
 const { Router } = require('express')
 const { z } = require('zod')
 const ctrl = require('./sorting-bins.controller')
-const { authMiddleware, requirePermission } = require('../../middleware/auth')
-const { pdaSessionOptional } = require('../../middleware/pdaSession')
+const { authMiddleware, requirePermission, requirePdaExecution } = require('../../middleware/auth')
+const { pdaOnly } = require('../../middleware/pdaOnly')
+const { pdaSessionRequired, pdaSessionOptional } = require('../../middleware/pdaSession')
 const { PERMISSIONS } = require('../../constants/permissions')
 const { validateBody, validatePositiveIntParam } = require('../../utils/route')
 
 const router = Router()
 router.use(authMiddleware)
 
-// GET /api/sorting-bins/scan?code=xxx&taskId=（可选，限定普通商品匹配）
+// GET /api/sorting-bins/scan?code=xxx（纯查询）
 router.get('/scan', pdaSessionOptional(), requirePermission(PERMISSIONS.SORTING_BIN_VIEW), ctrl.scan)
 
 // GET /api/sorting-bins?warehouseId=&keyword=&status=
@@ -34,6 +35,15 @@ router.post('/',
     remark:      z.string().max(200).optional(),
   })),
   ctrl.create,
+)
+
+// POST /api/sorting-bins/auto-assign — 按优先级自动将本仓空闲分拣格分配给排队中的无格任务
+router.post('/auto-assign',
+  pdaOnly, pdaSessionRequired(),
+  requirePermission(PERMISSIONS.SORTING_BIN_VIEW),
+  requirePdaExecution(PERMISSIONS.WAREHOUSE_TASK_SORT),
+  validateBody(z.object({ warehouseId: z.number().int().positive().optional() })),
+  ctrl.autoAssign,
 )
 
 // POST /api/sorting-bins/batch

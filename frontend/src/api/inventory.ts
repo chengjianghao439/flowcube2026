@@ -55,6 +55,7 @@ export const getContainerByBarcodeApi = async (barcode: string, config?: Paramet
   apiClient.get<{
     containerId: number; barcode: string; productId: number; productCode: string
     productName: string; productBarcode?: string | null; warehouseId: number; warehouseName: string
+    allowDecimalQty?: boolean | null
     locationId: number | null; locationCode: string | null
     remainingQty: number; unit: string
     containerKind?: 'inventory' | 'plastic_box'
@@ -114,6 +115,7 @@ export interface InventoryQueryContainer {
   lockedByTaskNo: string | null
   isLegacy?: boolean
   remark?: string | null
+  productBindings?: InventoryProductBindingSummary[]
 }
 
 export const queryInventoryByBarcodeApi = async (barcode: string) =>
@@ -146,6 +148,19 @@ export const queryInventoryByLocationApi = async (code: string) =>
     headers: { 'X-Client': 'pda' },
   })
 
+export interface InventoryProductBindingSummary {
+  id: number
+  warehouseId?: number
+  warehouseName?: string | null
+  rackId: number
+  rackCode: string | null
+  rackName: string | null
+  rackBarcode?: string | null
+  locationId: number | null
+  locationCode: string | null
+  isPrimary: boolean
+}
+
 export interface ProductInventoryContainer {
   containerId: number
   barcode: string
@@ -163,18 +178,63 @@ export interface ProductInventoryQueryGroup {
   productId: number
   productCode: string
   productName: string
+  productBarcode?: string | null
   unit: string | null
   articleNumber: string | null
   spec: string | null
   color: string | null
   totalQty: number
+  availableQty: number
+  lockedQty: number
+  bindings: InventoryProductBindingSummary[]
   containers: ProductInventoryContainer[]
+}
+
+export interface InventoryRackQueryResult {
+  rack: {
+    id: number
+    code: string
+    name: string
+    barcode: string | null
+    zone: string
+    warehouseId: number
+    warehouseName: string
+    activeLocationCount: number
+  }
+  summary: {
+    containerCount: number
+    skuCount: number
+    totalQty: number
+    bindingCount: number
+  }
+  bindings: Array<{
+    id: number
+    productId: number
+    productCode: string | null
+    productName: string | null
+    articleNumber: string | null
+    spec: string | null
+    color: string | null
+    unit: string | null
+    locationId: number | null
+    locationCode: string | null
+    isPrimary: boolean
+  }>
+  containers: InventoryQueryContainer[]
 }
 
 export const queryInventoryByProductKeywordApi = async (keyword: string) =>
   apiClient.get<ProductInventoryQueryGroup[]>('/inventory/query-by-product', {
     params: { keyword },
     skipGlobalError: true,
+    headers: { 'X-Client': 'pda' },
+  })
+
+export const queryInventoryByRackApi = async (code: string) =>
+  apiClient.get<InventoryRackQueryResult>('/inventory/query-by-rack', {
+    params: { code },
+    skipGlobalError: true,
+    headers: { 'X-Client': 'pda' },
   })
 
 export interface AssignContainerLocationResult {
@@ -271,11 +331,11 @@ export const splitContainerApi = async (
   containerId: number,
   body: SplitContainerBody,
   requestKey?: string,
-  client?: 'pda',
+  _client?: 'pda',
   config?: import('axios').AxiosRequestConfig,
 ) =>
   apiClient.post<SplitContainerResult>(`/inventory/containers/${containerId}/split`, body, { ...config, skipGlobalError: true,
-    headers: { ...config?.headers, ...(requestKey ? { 'X-Request-Key': requestKey } : {}), ...(client ? { 'X-Client': client } : {}) },
+    headers: { ...config?.headers, ...(requestKey ? { 'X-Request-Key': requestKey } : {}), 'X-Client': 'pda' },
   })
 
 export interface SplitContainerCasesBody {
@@ -306,13 +366,13 @@ export const splitContainerToCasesApi = async (
   containerId: number,
   body: SplitContainerCasesBody,
   requestKey: string,
-  client?: 'pda',
+  _client?: 'pda',
   config?: AxiosRequestConfig,
 ) =>
   apiClient.post<SplitContainerCasesResult>(`/inventory/containers/${containerId}/split-cases`, body, {
     ...config,
     skipGlobalError: true,
-    headers: { ...config?.headers, 'X-Request-Key': requestKey, ...(client === 'pda' ? { 'X-Client': 'pda' } : {}) },
+    headers: { ...config?.headers, 'X-Request-Key': requestKey, 'X-Client': 'pda' },
   })
 
 export interface MergeContainerCasesBody {
@@ -339,13 +399,13 @@ export interface MergeContainerCasesResult {
 export const mergeContainersToCasesApi = async (
   body: MergeContainerCasesBody,
   requestKey: string,
-  client?: 'pda',
+  _client?: 'pda',
   config?: AxiosRequestConfig,
 ) =>
   apiClient.post<MergeContainerCasesResult>('/inventory/containers/merge-cases', body, {
     ...config,
     skipGlobalError: true,
-    headers: { ...config?.headers, 'X-Request-Key': requestKey, ...(client === 'pda' ? { 'X-Client': 'pda' } : {}) },
+    headers: { ...config?.headers, 'X-Request-Key': requestKey, 'X-Client': 'pda' },
   })
 
 export interface PendingConfirmContainer {
@@ -381,6 +441,14 @@ export interface ConfirmSplitBarcodeResult {
   stockAfter?: number
 }
 
+export interface PendingConfirmContainerPage {
+  list: PendingConfirmContainer[]
+  total: number
+  awaitingPrintTotal?: number
+  page: number
+  pageSize: number
+}
+
 /** 查询当前仓库范围内所有待扫码确认的拆合/还原新条码 */
 export const getPendingConfirmContainersApi = async (config?: AxiosRequestConfig) =>
   apiClient.get<PendingConfirmContainer[]>('/inventory/containers/pending-confirm', {
@@ -388,7 +456,29 @@ export const getPendingConfirmContainersApi = async (config?: AxiosRequestConfig
     skipGlobalError: true,
   })
 
-/** 扫码确认拆合/还原生成的新条码（待确认 → 正式生效在库） */
+/** 分页查询当前仓库范围内待扫码确认的拆合/还原新条码（兼容旧端裸数组返回） */
+export const getPendingConfirmContainersPagedApi = async (
+  params?: { page?: number; pageSize?: number },
+  config?: AxiosRequestConfig,
+): Promise<PendingConfirmContainerPage> => {
+  const page = params?.page ?? 1
+  const pageSize = params?.pageSize ?? 100
+  const res = await apiClient.get<PendingConfirmContainerPage | PendingConfirmContainer[]>(
+    '/inventory/containers/pending-confirm',
+    {
+      ...config,
+      params: { page, pageSize },
+      listMode: 'paged',
+      skipGlobalError: true,
+    },
+  )
+  if (Array.isArray(res)) {
+    return { list: res, total: res.length, page: 1, pageSize: res.length || pageSize }
+  }
+  return res ?? { list: [], total: 0, page, pageSize }
+}
+
+/** 扫码确认拆合/还原生成的新条码（待确认 → 正式生效在库，仅限 PDA） */
 export const confirmSplitBarcodeApi = async (
   body: { barcode: string; locationId?: number | null },
   config?: AxiosRequestConfig,
@@ -396,6 +486,7 @@ export const confirmSplitBarcodeApi = async (
   apiClient.post<ConfirmSplitBarcodeResult>('/inventory/containers/confirm-barcode', body, {
     ...config,
     skipGlobalError: true,
+    headers: { ...config?.headers, 'X-Client': 'pda' },
   })
 
 // ─── 散件盒作业流（批 A）：放货 / 还原整件 / 来源贡献 ─────────────────────────
@@ -419,13 +510,13 @@ export const fillPlasticBoxApi = async (
   boxId: number,
   body: { sourceContainerId: number; expectedSourceQty?: number },
   requestKey: string,
-  client?: 'pda',
+  _client?: 'pda',
   config?: AxiosRequestConfig,
 ) =>
   apiClient.post<PlasticBoxFillResult>(`/plastic-boxes/${boxId}/fill`, body, {
     ...config,
     skipGlobalError: true,
-    headers: { ...config?.headers, 'X-Request-Key': requestKey, ...(client === 'pda' ? { 'X-Client': 'pda' } : {}) },
+    headers: { ...config?.headers, 'X-Request-Key': requestKey, 'X-Client': 'pda' },
   })
 
 export interface PlasticBoxRepackResult {
@@ -444,13 +535,13 @@ export const repackPlasticBoxApi = async (
   boxId: number,
   body: { perBoxQty?: number; boxCount?: number; items?: number[] },
   requestKey: string,
-  client?: 'pda',
+  _client?: 'pda',
   config?: AxiosRequestConfig,
 ) =>
   apiClient.post<PlasticBoxRepackResult>(`/plastic-boxes/${boxId}/repack`, body, {
     ...config,
     skipGlobalError: true,
-    headers: { ...config?.headers, 'X-Request-Key': requestKey, ...(client === 'pda' ? { 'X-Client': 'pda' } : {}) },
+    headers: { ...config?.headers, 'X-Request-Key': requestKey, 'X-Client': 'pda' },
   })
 
 interface PlasticBoxSourcesResult {

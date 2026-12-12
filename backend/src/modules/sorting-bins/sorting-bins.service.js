@@ -84,7 +84,7 @@ async function fetchTaskProgressMap(rows) {
  *
  * @returns {Promise<object|null>} 命中容器则返回解析结果；未命中容器返回 null（交回商品码路径）
  */
-async function resolvePickCode(code, scopeWarehouseIds = null, handoffTaskId = null) {
+async function resolvePickCode(code, scopeWarehouseIds = null) {
   const { isInvalidatedOldContainer, UNRECOGNIZED_BARCODE_MESSAGE } = require('../../engine/containerEngine')
   const [[c]] = await pool.query(
     `SELECT id, barcode, status, container_type, product_id, locked_by_task_id, warehouse_id
@@ -140,9 +140,6 @@ async function resolvePickCode(code, scopeWarehouseIds = null, handoffTaskId = n
     throw new AppError('取货码上的商品与该任务明细不一致，无法分拣', 409, 'PICK_CODE_PRODUCT_MISMATCH')
   }
   assertInScope(scopeWarehouseIds, row.warehouse_id, '仓库任务')
-  if (handoffTaskId !== null && Number(row.task_id) !== Number(handoffTaskId)) {
-    throw new AppError(`该取货码属于任务 ${row.task_no}，不是当前交接任务，请核对后再扫`, 409, 'PICK_CODE_TASK_MISMATCH')
-  }
   if (row.cancel_requested_at) {
     throw new AppError('该取货码所属任务正在拣货退回中，不可继续分拣', 409, 'PICK_CODE_TASK_CANCELLING')
   }
@@ -223,13 +220,11 @@ async function resolvePickCode(code, scopeWarehouseIds = null, handoffTaskId = n
  * PDA 扫商品条码 → 查找对应任务的分拣格
  * 逻辑：在备货中（status=2）的任务明细里查找匹配 product_code 的条目
  */
-async function scanProduct(code, scopeWarehouseIds = null, handoffTaskId = null) {
+async function scanProduct(code, scopeWarehouseIds = null) {
   // 取货码优先且**互斥**：命中容器就不会再走下面的商品码匹配
-  const pickHit = await resolvePickCode(code, scopeWarehouseIds, handoffTaskId)
+  const pickHit = await resolvePickCode(code, scopeWarehouseIds)
   if (pickHit) return pickHit
   const scope = scopeFilter(scopeWarehouseIds, 'wt.warehouse_id')
-  const taskSql = handoffTaskId === null ? '' : ' AND wt.id = ?'
-  const taskParams = handoffTaskId === null ? [] : [handoffTaskId]
   // 1. 允许在「拣货中(2)（边拣边入格，仅限已有已拣数量的明细）」与「待分拣(3)」的
   //    未取消/未改单挂起、已配格且尚未分拣完的任务里查找，优先匹配已进入待分拣的任务。
   const [items] = await pool.query(
@@ -245,10 +240,10 @@ async function scanProduct(code, scopeWarehouseIds = null, handoffTaskId = null)
        AND wt.sorting_bin_id IS NOT NULL
        AND (wt.status = ${WT_STATUS.SORTING} OR COALESCE(wti.picked_qty, 0) > 0)
        AND COALESCE(wti.sorted_qty, 0) < IF(COALESCE(wti.picked_qty, 0) > 0, wti.picked_qty, wti.required_qty)
-       AND wti.product_code = ?${scope.sql}${taskSql}
+       AND wti.product_code = ?${scope.sql}
      ORDER BY CASE WHEN wt.status = ${WT_STATUS.SORTING} THEN 0 ELSE 1 END ASC, wt.priority ASC, wt.created_at ASC
      LIMIT 10`,
-    [code, ...scope.params, ...taskParams],
+    [code, ...scope.params],
   )
 
   if (!items.length) {
@@ -267,10 +262,10 @@ async function scanProduct(code, scopeWarehouseIds = null, handoffTaskId = null)
          AND wt.sorting_bin_id IS NOT NULL
          AND (wt.status = ${WT_STATUS.SORTING} OR COALESCE(wti.picked_qty, 0) > 0)
          AND COALESCE(wti.sorted_qty, 0) < IF(COALESCE(wti.picked_qty, 0) > 0, wti.picked_qty, wti.required_qty)
-         AND (p.barcode = ? OR p.article_number = ?)${scope.sql}${taskSql}
+         AND (p.barcode = ? OR p.article_number = ?)${scope.sql}
        ORDER BY CASE WHEN wt.status = ${WT_STATUS.SORTING} THEN 0 ELSE 1 END ASC, wt.priority ASC, wt.created_at ASC
        LIMIT 10`,
-      [code, code, ...scope.params, ...taskParams],
+      [code, code, ...scope.params],
     )
     if (!byProduct.length) return null
     items.push(...byProduct)
@@ -447,6 +442,8 @@ async function create({ code, warehouseId, remark }, scopeWarehouseIds = null) {
     'INSERT INTO sorting_bins (code, warehouse_id, remark) VALUES (?,?,?)',
     [code, warehouseId, remark || null],
   )
+  const { autoAssignAfterCommit } = require('../warehouse-tasks/warehouse-tasks.sorting-bin')
+  await autoAssignAfterCommit([warehouseId], 'auto_after_bin_created')
   return { id: r.insertId, code, warehouseId }
 }
 
@@ -477,6 +474,10 @@ async function batchCreate({ warehouseId, prefix, from, to }, scopeWarehouseIds 
     await conn.commit()
   } catch (e) { await conn.rollback(); throw e }
   finally { conn.release() }
+  if (created.length > 0) {
+    const { autoAssignAfterCommit } = require('../warehouse-tasks/warehouse-tasks.sorting-bin')
+    await autoAssignAfterCommit([warehouseId], 'auto_after_bin_created')
+  }
   return created
 }
 

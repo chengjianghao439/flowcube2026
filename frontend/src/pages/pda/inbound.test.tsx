@@ -119,3 +119,74 @@ test('收货中可独立进上架页，原收货入口保留', async () => {
   await act(async () => { buttonByText('扫码上架').click() })
   expect(host.textContent).toContain('上架扫码页')
 })
+
+test('收货列表使用 submittedOnly 服务端分页，可翻页加载全部 201 张已下发单', async () => {
+  const page1 = Array.from({ length: 100 }, (_, i) => ({
+    ...TASK,
+    id: 1000 + i,
+    taskNo: `IN-PAGE1-${i + 1}`,
+  }))
+  const page2 = [{ ...TASK, id: 2001, taskNo: 'IN-PAGE2-201' }]
+  api.list
+    .mockResolvedValueOnce({ list: page1, pagination: { page: 1, pageSize: 100, total: 101 } })
+    .mockResolvedValueOnce({ list: page2, pagination: { page: 2, pageSize: 100, total: 101 } })
+  await mountPage(null)
+
+  expect(api.list).toHaveBeenCalledWith(
+    { page: 1, pageSize: 100, status: [1, 2], submittedOnly: 1 },
+    { listMode: 'paged' },
+  )
+  expect(host.textContent).toContain('已显示 100 / 共 101 个待收货任务')
+  const moreBtn = buttonByText('加载更多')
+  await act(async () => { moreBtn.click(); await new Promise(r => setTimeout(r, 10)) })
+  expect(api.list).toHaveBeenCalledWith(
+    { page: 2, pageSize: 100, status: [1, 2], submittedOnly: 1 },
+    { listMode: 'paged' },
+  )
+  expect(host.textContent).toContain('IN-PAGE2-201')
+  expect(host.textContent).toContain('101 个待收货任务')
+})
+
+test('仅第 2 页加载失败时保留已加载的第 1 页任务，底部提供重试下一页', async () => {
+  const page1 = [{ ...TASK, id: 3001, taskNo: 'IN-KEEP-P1' }]
+  const page2 = [{ ...TASK, id: 3002, taskNo: 'IN-KEEP-P2' }]
+  api.list
+    .mockResolvedValueOnce({ list: page1, pagination: { page: 1, pageSize: 100, total: 2 } })
+    .mockRejectedValueOnce(new Error('503 服务暂时不可用'))
+    .mockResolvedValueOnce({ list: page2, pagination: { page: 2, pageSize: 100, total: 2 } })
+  await mountPage(null)
+
+  expect(host.textContent).toContain('IN-KEEP-P1')
+  await act(async () => { buttonByText('加载更多').click(); await new Promise(r => setTimeout(r, 15)) })
+  expect(host.textContent).toContain('IN-KEEP-P1')
+  expect(host.textContent).toContain('下一页加载失败')
+  expect(buttonByText('重试下一页')).toBeTruthy()
+
+  await act(async () => { buttonByText('重试下一页').click(); await new Promise(r => setTimeout(r, 15)) })
+  expect(host.textContent).toContain('IN-KEEP-P1')
+  expect(host.textContent).toContain('IN-KEEP-P2')
+})
+
+test('全量加载完后刷新首页失败，展示「刷新失败」而非「下一页加载失败」，点击重新刷新可实际重拉', async () => {
+  const page1 = [{ ...TASK, id: 4001, taskNo: 'IN-REFETCH-P1' }]
+  const page1Fresh = [{ ...TASK, id: 4001, taskNo: 'IN-REFETCH-P1' }, { ...TASK, id: 4002, taskNo: 'IN-REFETCH-NEW' }]
+  api.list
+    .mockResolvedValueOnce({ list: page1, pagination: { page: 1, pageSize: 100, total: 1 } })
+    .mockRejectedValueOnce(new Error('503 服务暂时不可用'))
+    .mockResolvedValueOnce({ list: page1Fresh, pagination: { page: 1, pageSize: 100, total: 2 } })
+  await mountPage(null)
+
+  expect(host.textContent).toContain('IN-REFETCH-P1')
+  const refreshBtn = buttonByText('刷新')
+  await act(async () => { refreshBtn.click(); await new Promise(r => setTimeout(r, 15)) })
+
+  expect(host.textContent).toContain('刷新失败，已保留当前 1 个任务')
+  expect(host.textContent).not.toContain('下一页加载失败')
+  expect(host.textContent).not.toContain('重试下一页')
+  expect(api.list).toHaveBeenCalledTimes(2)
+
+  await act(async () => { buttonByText('重新刷新').click(); await new Promise(r => setTimeout(r, 15)) })
+  expect(api.list).toHaveBeenCalledTimes(3)
+  expect(host.textContent).toContain('IN-REFETCH-NEW')
+  expect(host.textContent).not.toContain('刷新失败')
+})

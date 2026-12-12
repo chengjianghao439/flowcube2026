@@ -5,7 +5,7 @@ import { PERMISSIONS } from '@/lib/permission-codes'
 import { ReportTable } from '@/components/shared/ReportTable'
 import { OrderDetailSections } from '@/components/shared/OrderDetailSections'
 import { ProductIdentitySummary } from '@/components/shared/ProductIdentitySummary'
-import { useState, useEffect, useId, useMemo, useRef } from 'react'
+import { useState, useEffect, useId, useMemo, useRef, useContext } from 'react'
 import { OrderFieldError } from '@/components/shared/OrderFieldError'
 import { focusOrderEntryField } from '@/lib/orderEntryNavigation'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
@@ -16,6 +16,8 @@ import { toast } from '@/lib/toast'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
+import { QueryClientContext } from '@tanstack/react-query'
+import { approveCheckDiffApi, rejectCheckDiffApi } from '@/api/stockcheck'
 import { useCheckDetail, useUpdateCheckItems, useSubmitCheck, useRefreshCheckItem, useConfirmCheckDraft, useRemoveCheckDraftItem, useCancelCheck } from '@/hooks/useStockCheck'
 import { useProductQtyPolicies } from '@/hooks/useProductQtyPolicies'
 import { qtyStep } from '@/lib/qtyStep'
@@ -43,6 +45,7 @@ export default function CheckDetailDialog({ open, onClose, checkId }: Props) {
   const canCreate = can(PERMISSIONS.STOCKCHECK_CREATE)
   const canUpdate = can(PERMISSIONS.STOCKCHECK_UPDATE)
   const canSubmit = can(PERMISSIONS.STOCKCHECK_SUBMIT)
+  const canApprove = can(PERMISSIONS.STOCKCHECK_APPROVE)
   const canCancel = can(PERMISSIONS.STOCKCHECK_CANCEL)
   const permissions = useRef({ create: canCreate, update: canUpdate, submit: canSubmit, cancel: canCancel })
   permissions.current = { create: canCreate, update: canUpdate, submit: canSubmit, cancel: canCancel }
@@ -59,10 +62,15 @@ export default function CheckDetailDialog({ open, onClose, checkId }: Props) {
   const currentDraftId = useRef<number | null>(null)
   currentDraftId.current = visible && open && check?.status === 0 ? check.id : null
   const currentCancelableId = useRef<number | null>(null)
-  currentCancelableId.current = visible && open && (check?.status === 0 || check?.status === 1) ? check.id : null
+  currentCancelableId.current = visible && open && [0, 1, 4, 5].includes(Number(check?.status)) ? check!.id : null
   const isDraft = currentDraftId.current !== null
+  const isAwaitingErpApproval = visible && open && check?.status === 4
+  const isApprovedForPda = visible && open && check?.status === 5
   const canOperate = currentEditableId.current !== null
   const canCancelCurrent = currentCancelableId.current !== null
+  const [approvingDiff, setApprovingDiff] = useState(false)
+  const [rejectingDiff, setRejectingDiff] = useState(false)
+  const qc = useContext(QueryClientContext)
   const readStatus = (error as { status?: number; response?: { status?: number } } | null)?.status
     ?? (error as { response?: { status?: number } } | null)?.response?.status
   const readTitle = readStatus === 403 ? '无权查看盘点单' : readStatus === 404 ? '盘点单不存在或已删除' : '盘点单读取失败'
@@ -81,14 +89,13 @@ export default function CheckDetailDialog({ open, onClose, checkId }: Props) {
   const [submitConfirm, setSubmitConfirm] = useState(false)
   const [confirmDraftOpen, setConfirmDraftOpen] = useState(false)
   const [cancelConfirm, setCancelConfirm] = useState(false)
-  const [saveLocked, setSaveLocked] = useState(false)
   const [submitLocked, setSubmitLocked] = useState(false)
   const [cancelLocked, setCancelLocked] = useState(false)
   const [rowFilter, setRowFilter] = useState<'all' | 'diff' | 'uncounted'>('all')
   useEffect(() => {
     if(check?.items) {
       setDraft(previous => {
-        if (previous?.checkId === check.id && (saveLocked || Object.entries(previous.baseline).some(([id, value]) => (previous.actuals[Number(id)] ?? '') !== value))) return previous
+        if (previous?.checkId === check.id && Object.entries(previous.baseline).some(([id, value]) => (previous.actuals[Number(id)] ?? '') !== value)) return previous
         const values: Record<number, string> = {}, baseline: Record<number, string> = {}
         check.items!.forEach(item => {
           values[item.id] = item.actualQty != null ? String(item.actualQty) : ''
@@ -97,7 +104,7 @@ export default function CheckDetailDialog({ open, onClose, checkId }: Props) {
         return { checkId: check.id, actuals: values, baseline, fieldErrors: {} }
       })
     }
-  }, [check, saveLocked])
+  }, [check])
 
   useEffect(() => {
     setSubmitConfirm(false)
@@ -191,7 +198,7 @@ export default function CheckDetailDialog({ open, onClose, checkId }: Props) {
   }
 
   function requestClose() {
-    if (saveLocked || submitLocked || cancelLocked || updateItems.isPending || submit.isPending || cancel.isPending || confirmDraft.isPending || removeDraftItem.isPending) return
+    if (submitLocked || cancelLocked || updateItems.isPending || submit.isPending || cancel.isPending || confirmDraft.isPending || removeDraftItem.isPending) return
     confirmDirtyLeave({
       isDirty: hasUnsavedChanges,
       willNavigate: false,
@@ -199,35 +206,8 @@ export default function CheckDetailDialog({ open, onClose, checkId }: Props) {
     })
   }
 
-  const handleSave = async () => {
-    if(!permissions.current.update || submitting.current || !check || currentEditableId.current !== check.id || saveLocked || updateItems.isPending) return
-    const validation = validateActuals()
-    if (!validation.ok) {
-      showValidationError(validation.message, validation.itemId)
-      return
-    }
-    if (!validation.items.length) {
-      showValidationError('没有可保存的行', null)
-      return
-    }
-    try {
-      setSaveLocked(true)
-      const savedValues = { ...actuals }
-      await updateItems.mutateAsync({ id:check.id, items: validation.items })
-      setDraft(previous => previous?.checkId === check.id ? {
-        ...previous,
-        baseline: { ...previous.baseline, ...Object.fromEntries(validation.items.map(item => [item.id, savedValues[item.id] ?? ''])) },
-      } : previous)
-      toast.success('保存成功')
-    } catch (error) {
-      showActionError(error)
-    } finally {
-      setSaveLocked(false)
-    }
-  }
-
   const handleSubmit = async () => {
-    if(!permissions.current.submit || submitting.current || saveLocked || updateItems.isPending || !check || currentEditableId.current !== check.id || submitLocked || submit.isPending) return
+    if(!permissions.current.submit || submitting.current || updateItems.isPending || !check || currentEditableId.current !== check.id || submitLocked || submit.isPending) return
     const validation = validateActuals()
     if (!validation.ok) {
       showValidationError(validation.message, validation.itemId)
@@ -290,6 +270,36 @@ export default function CheckDetailDialog({ open, onClose, checkId }: Props) {
       toast.success('已从草稿中移除该商品')
     } catch (error) {
       showActionError(error)
+    }
+  }
+
+  const handleApproveDiff = async () => {
+    if (!canApprove || !check || !isAwaitingErpApproval || approvingDiff) return
+    setApprovingDiff(true)
+    try {
+      await approveCheckDiffApi(check.id)
+      toast.success('已确认盘点结果，请仓库在 PDA「扫码盘点」执行落账')
+      void qc?.invalidateQueries({ queryKey: ['stockcheck'] })
+      void refetch()
+    } catch (error) {
+      showActionError(error)
+    } finally {
+      setApprovingDiff(false)
+    }
+  }
+
+  const handleRejectDiff = async () => {
+    if (!canApprove || !check || !isAwaitingErpApproval || rejectingDiff) return
+    setRejectingDiff(true)
+    try {
+      await rejectCheckDiffApi(check.id, 'ERP 复核驳回，请重新扫码盘点')
+      toast.success('已驳回盘点结果，退回 PDA 重新盘点')
+      void qc?.invalidateQueries({ queryKey: ['stockcheck'] })
+      void refetch()
+    } catch (error) {
+      showActionError(error)
+    } finally {
+      setRejectingDiff(false)
     }
   }
 
@@ -457,7 +467,7 @@ export default function CheckDetailDialog({ open, onClose, checkId }: Props) {
                         size="sm"
                         variant="outline"
                         className="h-8 text-xs"
-                        disabled={!uncountedManualItems.length || submitLocked || submit.isPending || saveLocked}
+                        disabled={!uncountedManualItems.length || submitLocked || submit.isPending}
                         onClick={handleFillUncountedByBook}
                       >
                         一键按账面填充
@@ -549,7 +559,7 @@ export default function CheckDetailDialog({ open, onClose, checkId }: Props) {
           {canCancelCurrent && canCancel && (
             <Button variant="destructive" className="mr-auto" loading={cancel.isPending || cancelLocked} onClick={() => setCancelConfirm(true)} disabled={submitLocked || cancel.isPending || cancelLocked || confirmDraft.isPending}>{cancel.isPending || cancelLocked ? '取消中…' : isDraft ? '取消草稿' : '取消盘点'}</Button>
           )}
-          <Button variant="outline" onClick={requestClose} disabled={saveLocked || submitLocked || cancelLocked || updateItems.isPending || submit.isPending || cancel.isPending || confirmDraft.isPending}>关闭</Button>
+          <Button variant="outline" onClick={requestClose} disabled={submitLocked || cancelLocked || updateItems.isPending || submit.isPending || cancel.isPending || confirmDraft.isPending}>关闭</Button>
           {isDraft && canCreate && (
             <Button
               loading={confirmDraft.isPending}
@@ -559,18 +569,25 @@ export default function CheckDetailDialog({ open, onClose, checkId }: Props) {
               {confirmDraft.isPending ? '下发中…' : '确认下发'}
             </Button>
           )}
-          {canOperate && canUpdate && (
-            <Button variant="outline" loading={updateItems.isPending || saveLocked} onClick={handleSave} disabled={updateItems.isPending || saveLocked || submitLocked}>{updateItems.isPending || saveLocked ? '保存中…' : '保存实盘数'}</Button>
+          {canOperate && (
+            <span className="text-xs text-muted-foreground">
+              实盘由 PDA 扫码登记并提交 ERP 确认，ERP 不直接手填或改库
+            </span>
           )}
-          {canOperate && canSubmit && (
-            <Button loading={submit.isPending || submitLocked} onClick={() => {
-              const validation = validateActuals()
-              if (!validation.ok) {
-                showValidationError(validation.message, validation.itemId)
-                return
-              }
-              setSubmitConfirm(true)
-            }} disabled={saveLocked || updateItems.isPending || submit.isPending || submitLocked}>{submit.isPending || submitLocked?'提交中…':'提交盘点'}</Button>
+          {isApprovedForPda && (
+            <span className="text-xs font-medium text-success-ink">
+              ERP 已确认，待仓库在 PDA「扫码盘点」执行落账
+            </span>
+          )}
+          {isAwaitingErpApproval && canApprove && (
+            <>
+              <Button variant="outline" loading={rejectingDiff} disabled={approvingDiff || rejectingDiff} onClick={() => { void handleRejectDiff() }}>
+                {rejectingDiff ? '驳回中…' : '驳回重盘'}
+              </Button>
+              <Button loading={approvingDiff} disabled={approvingDiff || rejectingDiff} onClick={() => { void handleApproveDiff() }}>
+                {approvingDiff ? '确认中…' : '确认盘点结果（转 PDA 执行）'}
+              </Button>
+            </>
           )}
         </DialogFooter>
       </DialogContent>

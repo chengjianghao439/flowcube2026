@@ -55,7 +55,7 @@ test('P0-1: 撤回收货检测到依赖本批实收的采购退货单时返回 4
     require(id) {
       if (id.endsWith('/db')) return { pool: { getConnection: async () => conn } }
       if (id.endsWith('/AppError')) return AppError
-      if (id.endsWith('/statusTransition')) return { lockStatusRow: async () => ({ id: 9, task_no: 'IT9', status: 4, audit_status: 1, warehouse_id: 1, closed_reason: null }), compareAndSetStatus: async () => {} }
+      if (id.endsWith('/statusTransition')) return { lockStatusRow: async () => ({ id: 9, task_no: 'IT9', status: 4, audit_status: 1, warehouse_id: 1, closed_reason: null, void_requested_at: '2026-12-10 10:00:00' }), compareAndSetStatus: async () => {} }
       if (id.endsWith('/warehouseScope')) return { assertInScope: () => {} }
       if (id.endsWith('/documentStatusRules')) return { assertStatusAction: () => ({ from: [2, 3, 4], to: 1 }) }
       if (id.endsWith('/inbound-tasks.helpers')) return { appendInboundEvent: async () => {}, assertPurchaseOrdersOpen: async () => {} }
@@ -65,7 +65,7 @@ test('P0-1: 撤回收货检测到依赖本批实收的采购退货单时返回 4
   }, { filename: file })
 
   await assert.rejects(
-    () => mod.exports.voidReceipt(9, { userId: 1, realName: 'admin' }, null),
+    () => mod.exports.voidReceipt(9, { userId: 1, realName: 'admin' }, [1], { pdaWarehouseId: 1 }),
     err => err && err.statusCode === 409 && err.code === 'INBOUND_TASK_HAS_PURCHASE_RETURNS',
   )
 })

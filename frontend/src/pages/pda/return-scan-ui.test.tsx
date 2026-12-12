@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import PdaCancelReturnPage from './cancel-return'
 import PdaAdjustmentPage from './adjustment'
 import { useAuthStore } from '@/store/authStore'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import { setApiClientBaseURL } from '@/api/client'
 import type { AdjustmentDetail, CancelReturnDetail } from '@/api/warehouse-tasks'
 
@@ -56,7 +57,7 @@ beforeEach(() => {
   sessionStorage.clear()
   localStorage.clear()
   vi.resetAllMocks()
-  useAuthStore.getState().login('fixture', null, { id: 5, roleId: 1, permissions: ['*'] } as never)
+  useAuthStore.getState().login('fixture', null, { id: 5, roleId: 1, permissions: Object.values(PERMISSIONS) } as never)
   mocks.get.mockImplementation(async (url: string) => {
     if (url === '/warehouse-tasks/1/cancel-return-detail') return cancelDetail
     if (url === '/locations/code/A01') return { id: 6, code: 'A01' }

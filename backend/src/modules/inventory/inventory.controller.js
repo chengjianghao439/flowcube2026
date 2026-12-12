@@ -1,4 +1,5 @@
 const svc = require('./inventory.service')
+const AppError = require('../../utils/AppError')
 const aging = require('./inventory.aging')
 const procurement = require('./inventory.procurement')
 const reservationRead = require('./inventory.reservations')
@@ -102,16 +103,12 @@ async function inbound(req, res, next) {
   } catch(e){next(e)}
 }
 
-async function outbound(req, res, next) {
-  try {
-    const result = await svc.changeStock({
-      type: 2, ...req.body,
-      operator: getOperatorFromRequest(req),
-      requestKey: extractRequestKey(req),
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
-    })
-    return successResponse(res, result, '出库成功')
-  } catch(e){next(e)}
+async function outbound(_req, _res, next) {
+  return next(new AppError(
+    'ERP 直接出库已关闭：请在 ERP 创建「其他出库」申请并由 PDA 扫描来源箱码完成出库',
+    410,
+    'MANUAL_OUTBOUND_MOVED',
+  ))
 }
 
 async function adjust(req, res, next) {
@@ -189,6 +186,18 @@ async function queryByLocation(req, res, next) {
     if (!code) return res.status(400).json({ success: false, message: '缺少库位条码或编码参数', data: null })
     const result = await svc.queryByLocation(code, {
       scopeWarehouseIds: effectiveScopeOf(req),
+    })
+    return successResponse(res, result, '查询成功')
+  } catch (e) { next(e) }
+}
+
+async function queryByRack(req, res, next) {
+  try {
+    const code = String(req.query.code || '').trim()
+    if (!code) return res.status(400).json({ success: false, message: '缺少货架条码或编码参数', data: null })
+    const result = await svc.queryByRack(code, {
+      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      pdaWarehouseId: req.pda?.warehouseId ?? null,
     })
     return successResponse(res, result, '查询成功')
   } catch (e) { next(e) }
@@ -307,8 +316,13 @@ async function mergeContainersToCases(req, res, next) {
 
 async function pendingConfirmContainers(req, res, next) {
   try {
+    const hasPaging = req.query.page !== undefined || req.query.pageSize !== undefined
     const list = await svc.listPendingConfirmContainersOp(req.user?.warehouseIds ?? null, {
       pdaWarehouseId: req.pda?.warehouseId ?? null,
+      ...(hasPaging ? {
+        page: req.query.page != null ? +req.query.page : 1,
+        pageSize: req.query.pageSize != null ? +req.query.pageSize : 100,
+      } : {}),
     })
     return successResponse(res, list)
   } catch (e) { next(e) }
@@ -411,6 +425,7 @@ module.exports = {
   productByBarcode,
   queryByBarcode,
   queryByLocation,
+  queryByRack,
   queryByProduct,
   assignContainerLocation,
   batchMoveContainers,

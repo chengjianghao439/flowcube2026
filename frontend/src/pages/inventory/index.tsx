@@ -33,6 +33,8 @@ import type { StatusTone } from '@/lib/statusTone'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { Label } from '@/components/ui/label'
 import { useLogs, useOutbound, useInventoryOverview } from '@/hooks/useInventory'
+import { createStockOutboundOrderApi, type StockOutboundReasonType } from '@/api/stock-outbound'
+import { createRequestKey } from '@/lib/requestKey'
 import { useWarehousesActive } from '@/hooks/useWarehouses'
 import { ProductFinder } from '@/components/finder'
 import { PickerField } from '@/components/shared/PickerField'
@@ -49,6 +51,7 @@ import type { TableColumn } from '@/types'
 import type { Category } from '@/types/categories'
 import { readNullableIntParam, readStringParam, upsertSearchParams } from '@/lib/urlSearchParams'
 import { getStockImportStatusApi, importStockApi, stockImportRequestKey, type ImportStockResult } from '@/api/inventory'
+import { StockInitApprovalDialog } from './components/StockInitApprovalDialog'
 
 const inventoryColumns: (TableColumn<object> & { headerTitle?: string })[] = [
   { key: 'productName', title: '商品', width: 330 },
@@ -133,8 +136,9 @@ export default function InventoryPage() {
   const [overviewQueryOpen, setOverviewQueryOpen] = useState(false)
   const [logsQueryOpen, setLogsQueryOpen] = useState(false)
 
-  // 库存导入弹窗
+  // 库存导入弹窗与期初待确认弹窗
   const [importOpen, setImportOpen] = useState(false)
+  const [stockInitApprovalOpen, setStockInitApprovalOpen] = useState(false)
   const [importing, setImporting] = useState(false)
   const [importResult, setImportResult] = useState<ImportStockResult | null>(null)
   const importFileRef = useRef<HTMLInputElement>(null)
@@ -180,14 +184,23 @@ export default function InventoryPage() {
   const { data: warehouses } = useWarehousesActive()
   const canViewCategory = can(PERMISSIONS.CATEGORY_VIEW)
   const { data: categoryTree = [] } = useCategoryTree(undefined, active && tab === 'overview' && canViewCategory && categoryId != null)
-  const { mutate: outbound, isPending, recovery } = useOutbound({ productName: form.productName, warehouseName: form.warehouseName || (warehouses ?? []).find(w => w.id === Number(form.warehouseId))?.name || '' })
+  const { isPending: legacyPending, recovery } = useOutbound({ productName: form.productName, warehouseName: form.warehouseName || (warehouses ?? []).find(w => w.id === Number(form.warehouseId))?.name || '' })
+  const [submittingOtherOut, setSubmittingOtherOut] = useState(false)
+  const [reasonType, setReasonType] = useState<StockOutboundReasonType>('other')
+  const isPending = submittingOtherOut || legacyPending
   const opFrozen = isPending || !!recovery?.blocked
   const outboundDisabled = opFrozen || !form.productId || !form.warehouseId || !form.quantity || !!outboundQuantityError
   const outboundOutcomeKey = recovery?.lastOutcome?.requestKey
   useEffect(() => {
     if (recovery?.lastOutcome?.phase === 'success') { setForm(emptyOp); setOpOpen(false) }
   }, [outboundOutcomeKey, recovery?.lastOutcome?.phase])
-  const setF = (k: string, v: string) => { if (!opFrozen) setForm(f => ({ ...f, [k]: v })) }
+  const setF = (k: string, v: string) => {
+    if (!opFrozen) {
+      outboundCreateKeyRef.current = null
+      setForm(f => ({ ...f, [k]: v }))
+    }
+  }
+  const outboundCreateKeyRef = useRef<string | null>(null)
 
   function updateParams(updates: Record<string, string | number | null | undefined>) {
     setSearchParams(upsertSearchParams(searchParams, updates))
@@ -195,16 +208,40 @@ export default function InventoryPage() {
 
   function openOp() {
     if (!can(PERMISSIONS.INVENTORY_ADJUST)) return
-    const original = recovery?.record?.body
-    setForm(original ? { ...emptyOp, productId: String(original.productId), productName: recovery.record?.display?.productName || `商品 #${original.productId}`, warehouseId: String(original.warehouseId), warehouseName: recovery.record?.display?.warehouseName || '', quantity: String(original.quantity), unitPrice: original.unitPrice == null ? '' : String(original.unitPrice), remark: original.remark || '' } : emptyOp)
+    outboundCreateKeyRef.current = null
+    setForm(emptyOp)
+    setReasonType('other')
     setOutboundQuantityBadInput(false)
     setOpOpen(true)
   }
-  function handleOp(e: React.FormEvent<HTMLFormElement>) {
+  async function handleOp(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault()
     if (outboundDisabled || !can(PERMISSIONS.INVENTORY_ADJUST)) return
-    const base = { productId: outboundProductId, warehouseId: +form.warehouseId, quantity: outboundQuantity, remark: form.remark || undefined }
-    outbound({ ...base, supplierId: null, unitPrice: form.unitPrice ? +form.unitPrice : null }, { onSuccess: () => setOpOpen(false) })
+    setSubmittingOtherOut(true)
+    if (!outboundCreateKeyRef.current) {
+      outboundCreateKeyRef.current = createRequestKey('stock_outbound.create')
+    }
+    try {
+      const created = await createStockOutboundOrderApi({
+        warehouseId: +form.warehouseId,
+        reasonType,
+        remark: form.remark || undefined,
+        submit: true,
+        items: [{
+          productId: outboundProductId,
+          quantity: outboundQuantity,
+          unitPrice: form.unitPrice ? +form.unitPrice : null,
+        }],
+      }, outboundCreateKeyRef.current)
+      toast.success(`已提交其他出库申请 ${created.orderNo}，请仓库在 PDA「其他报废出库」扫码来源箱完成出库`)
+      outboundCreateKeyRef.current = null
+      setForm(emptyOp)
+      setOpOpen(false)
+    } catch (err) {
+      toast.error((err as Error).message || '提交其他出库申请失败')
+    } finally {
+      setSubmittingOtherOut(false)
+    }
   }
 
   const stats = overview?.stats
@@ -385,10 +422,15 @@ export default function InventoryPage() {
           <Button variant="outline" onClick={() => tab === 'logs' ? setLogsQueryOpen(true) : setOverviewQueryOpen(true)}>查询</Button>
           {can(PERMISSIONS.STOCKCHECK_VIEW) && <Button variant="outline" asChild><Link to="/stockcheck">查看盘点</Link></Button>}
         </div>
-        {(can(PERMISSIONS.IMPORT_STOCK_EXECUTE) || can(PERMISSIONS.INVENTORY_ADJUST)) &&
+        {(can(PERMISSIONS.IMPORT_STOCK_EXECUTE) || can(PERMISSIONS.STOCK_INIT_APPROVE) || can(PERMISSIONS.INVENTORY_ADJUST)) &&
           <div role="group" aria-label="库存录入操作" className="flex flex-wrap items-center gap-2 sm:border-l sm:border-border sm:pl-2">
-            {can(PERMISSIONS.IMPORT_STOCK_EXECUTE) && <Button variant="outline" onClick={() => setImportOpen(true)} disabled={tab !== 'overview'}>导入库存</Button>}
-            {can(PERMISSIONS.INVENTORY_ADJUST) && <Button onClick={() => openOp()}>出库</Button>}
+            {can(PERMISSIONS.IMPORT_STOCK_EXECUTE) && (
+              <Button variant="outline" onClick={() => setImportOpen(true)} disabled={tab !== 'overview'}>导入库存</Button>
+            )}
+            {(can(PERMISSIONS.IMPORT_STOCK_EXECUTE) || can(PERMISSIONS.STOCK_INIT_APPROVE)) && (
+              <Button variant="outline" onClick={() => setStockInitApprovalOpen(true)} disabled={tab !== 'overview'}>期初待确认</Button>
+            )}
+            {can(PERMISSIONS.INVENTORY_ADJUST) && <Button onClick={() => openOp()}>其他出库申请</Button>}
           </div>}
       </>} />
 
@@ -478,10 +520,10 @@ export default function InventoryPage() {
         </div>
       </div>}
 
-      {/* 出库弹窗 */}
+      {/* 其他出库申请弹窗（ERP 仅提交申请，不直接扣减容器；实物由 PDA 扫码来源箱扣减） */}
       <Dialog open={opOpen} onOpenChange={v => { if (!v && !isPending) setOpOpen(false) }}>
         <DialogContent className="fc-form-dialog sm:max-w-2xl">
-          <DialogHeader><DialogTitle>出库</DialogTitle></DialogHeader>
+          <DialogHeader description="提交后不直接改动现货库存，需由仓库在 PDA「其他报废出库」扫描实际来源箱码后落账。"><DialogTitle>新建其他出库申请</DialogTitle></DialogHeader>
           <form onSubmit={handleOp} className="flex min-h-0 flex-1 flex-col">
             <div className="fc-form-dialog-body space-y-4">
               <div className="space-y-2"><Label htmlFor={`${outboundQuantityId}-product`}>商品 *</Label><PickerField id={`${outboundQuantityId}-product`} value={form.productName} placeholder="点击选择商品…" onOpen={() => setProductFinderOpen(true)} disabled={opFrozen} /></div>
@@ -494,6 +536,21 @@ export default function InventoryPage() {
                   placeholder="选择仓库"
                   disabled={opFrozen}
                 />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor={`${outboundQuantityId}-reason`}>出库原因</Label>
+                <select
+                  id={`${outboundQuantityId}-reason`}
+                  value={reasonType}
+                  disabled={opFrozen}
+                  onChange={(e) => setReasonType(e.target.value as StockOutboundReasonType)}
+                  className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+                >
+                  <option value="other">其他出库</option>
+                  <option value="sample">样品领用</option>
+                  <option value="internal_use">内部领用</option>
+                  <option value="damage">损耗核销</option>
+                </select>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="space-y-2">
@@ -518,7 +575,7 @@ export default function InventoryPage() {
             </div>
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => setOpOpen(false)} disabled={isPending}>取消</Button>
-              {can(PERMISSIONS.INVENTORY_ADJUST) && <Button type="submit" loading={isPending} disabled={outboundDisabled}>{isPending ? '提交中…' : '出库'}</Button>}
+              {can(PERMISSIONS.INVENTORY_ADJUST) && <Button type="submit" loading={isPending} disabled={outboundDisabled}>{isPending ? '提交中…' : '提交至 PDA 执行'}</Button>}
             </DialogFooter>
           </form>
         </DialogContent>
@@ -587,6 +644,7 @@ export default function InventoryPage() {
         onClose={() => setLogsQueryOpen(false)}
         onApply={applyLogsQuery}
       />
+      <StockInitApprovalDialog open={stockInitApprovalOpen} onClose={() => setStockInitApprovalOpen(false)} />
     </div>
   )
 }

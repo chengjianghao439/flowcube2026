@@ -271,11 +271,11 @@ test('an already opened row cancellation cannot invoke its old write callback af
 test('a failed list read hides in-transit write controls and retains the unsaved reason for retry', async () => {
   respond = url => batch(url, 1, 3); await mount('/transfer?range=all&status=3')
   await wait(() => expect(host.textContent).toContain('TR-SYN-1'))
-  await click('更多操作'); await wait(() => expect(button('异常了结（运输丢失）')).toBeTruthy()); await click('异常了结（运输丢失）')
+  await click('更多操作'); await wait(() => expect(button('短发结案')).toBeTruthy()); await click('短发结案')
   await wait(() => expect(document.querySelector('textarea')).not.toBeNull())
   await change(document.querySelector('textarea')!, '尚未提交的合成原因')
   await refreshFailure()
-  expect(button('确认异常了结')).toBeUndefined()
+  expect(button('确认短发结案')).toBeUndefined()
   respond = url => batch(url, 1, 3); await click('重试')
   await wait(() => expect(document.querySelector<HTMLTextAreaElement>('textarea')?.value).toBe('尚未提交的合成原因'))
   expect(unexpectedRequests).toEqual([])
@@ -296,7 +296,7 @@ test.each(['missing', 'different-row', 'ineligible'] as const)('a cancel confirm
 test.each(['missing', 'different-row', 'ineligible'] as const)('an in-transit reason remains local while recovery is %s and the old callback cannot send', async recovery => {
   respond = url => batch(url, 1, 3); await mount('/transfer?range=all&status=3')
   await wait(() => expect(host.textContent).toContain('TR-SYN-1'))
-  await click('更多操作'); await wait(() => expect(button('异常了结（运输丢失）')).toBeTruthy()); await click('异常了结（运输丢失）')
+  await click('更多操作'); await wait(() => expect(button('短发结案')).toBeTruthy()); await click('短发结案')
   await wait(() => expect(document.querySelector('textarea')).not.toBeNull())
   await change(document.querySelector('textarea')!, '未保存原因在恢复期间保留')
   const oldForceClose = dialogCallbacks.forceClose.at(-1)!
@@ -305,7 +305,7 @@ test.each(['missing', 'different-row', 'ineligible'] as const)('an in-transit re
   await click('重试'); await wait(() => expect(transferQuery()?.state.status).toBe('success'))
   await act(async () => oldForceClose())
   expect(unexpectedRequests).toEqual([]); expect(writes).toEqual([])
-  expect(button('确认异常了结')).toBeUndefined(); expect(document.querySelector('textarea')).toBeNull()
+  expect(button('确认短发结案')).toBeUndefined(); expect(document.querySelector('textarea')).toBeNull()
   // A later verified read of this same in-transit row restores the local draft,
   // without automatically executing it or switching to a different record.
   respond = url => batch(url, 1, 3)
@@ -325,7 +325,7 @@ test.each([
   { status: 1, action: '确认派发', endpoint: 'confirm' },
   { status: 1, action: '取消', endpoint: 'cancel' },
   { status: 2, action: '取消', endpoint: 'cancel' },
-  { status: 3, action: '异常了结（运输丢失）', endpoint: 'force-close' },
+  { status: 3, action: '短发结案', endpoint: 'force-close' },
 ])('a currently verified status $status row keeps its normal $endpoint action', async ({ status, action, endpoint }) => {
   respond = url => batch(url, 1, status); await mount(`/transfer?range=all&status=${status}`)
   await wait(() => expect(host.textContent).toContain('TR-SYN-1'))
@@ -335,7 +335,7 @@ test.each([
   if (endpoint === 'force-close') {
     await wait(() => expect(document.querySelector('textarea')).not.toBeNull())
     await change(document.querySelector('textarea')!, '合法本地原因')
-    await click('确认异常了结')
+    await click('确认短发结案')
   }
   await wait(() => expect(writes).toHaveLength(1))
   expect(writes[0].path).toBe(allowedWrite)

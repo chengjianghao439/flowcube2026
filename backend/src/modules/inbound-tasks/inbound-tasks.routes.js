@@ -1,7 +1,7 @@
 const { Router } = require('express')
 const { z } = require('zod')
 const ctrl = require('./inbound-tasks.controller')
-const { authMiddleware, requirePermission } = require('../../middleware/auth')
+const { authMiddleware, requirePermission, requireAnyPermission, requirePdaExecution } = require('../../middleware/auth')
 const { PERMISSIONS } = require('../../constants/permissions')
 const { pdaSessionRequired, pdaSessionOptional } = require('../../middleware/pdaSession')
 const { pdaOnly } = require('../../middleware/pdaOnly')
@@ -112,6 +112,7 @@ const reprintSchema = z.object({
 router.use(authMiddleware)
 
 router.get('/pending-containers', pdaSessionOptional(), requirePermission(PERMISSIONS.INBOUND_ORDER_VIEW), ctrl.pendingContainers)
+router.get('/void-pending', pdaSessionOptional(), requireAnyPermission([PERMISSIONS.INBOUND_ORDER_VIEW, PERMISSIONS.INBOUND_ORDER_VOID_EXECUTE]), ctrl.voidPending)
 router.get('/purchase-items', requirePermission(PERMISSIONS.INBOUND_ORDER_VIEW), ctrl.purchaseItems)
 router.get('/',              pdaSessionOptional(), requirePermission(PERMISSIONS.INBOUND_ORDER_VIEW), ctrl.list)
 router.post('/',             requirePermission(PERMISSIONS.INBOUND_ORDER_CREATE), validateBody(createSchema), ctrl.create)
@@ -122,12 +123,17 @@ router.put('/:id', requirePermission(PERMISSIONS.INBOUND_ORDER_UPDATE), validate
 router.get('/:id',           pdaSessionOptional(), requirePermission(PERMISSIONS.INBOUND_ORDER_VIEW), ctrl.detail)
 router.post('/:id/submit',   requirePermission(PERMISSIONS.INBOUND_ORDER_SUBMIT), ctrl.submit)
 router.post('/:id/reprint',  requirePermission(PERMISSIONS.INBOUND_PRINT_REPRINT), validateBody(reprintSchema), ctrl.reprint)
-router.post('/:id/receive',  requirePermission(PERMISSIONS.INBOUND_RECEIVE_EXECUTE), pdaSessionRequired(), pdaOnly, validateBody(receiveSchema), ctrl.receive)
-router.get('/:id/putaway-suggestion', pdaSessionOptional(), requirePermission(PERMISSIONS.INBOUND_PUTAWAY_EXECUTE), putawaySuggestionHandler)
-router.post('/:id/putaway', requirePermission(PERMISSIONS.INBOUND_PUTAWAY_EXECUTE), pdaSessionRequired(), pdaOnly, validateBody(putawaySchema), ctrl.putaway)
+router.post('/:id/receive',  requirePdaExecution(PERMISSIONS.INBOUND_RECEIVE_EXECUTE), pdaSessionRequired(), pdaOnly, validateBody(receiveSchema), ctrl.receive)
+router.get('/:id/putaway-suggestion', pdaSessionOptional(), requireAnyPermission([PERMISSIONS.INBOUND_ORDER_VIEW, PERMISSIONS.INBOUND_PUTAWAY_EXECUTE]), putawaySuggestionHandler)
+router.post('/:id/putaway', requirePdaExecution(PERMISSIONS.INBOUND_PUTAWAY_EXECUTE), pdaSessionRequired(), pdaOnly, validateBody(putawaySchema), ctrl.putaway)
 // 非 PDA 现场作业，故 ERP 侧（不挂 pdaOnly），与 voidReceipt 一样属"管理动作而非扫码作业"。
 router.post('/:id/cancel',  requirePermission(PERMISSIONS.INBOUND_ORDER_CANCEL), ctrl.cancel)
-router.post('/:id/void-receipt', requirePermission(PERMISSIONS.INBOUND_ORDER_VOID_RECEIPT), ctrl.voidReceipt)
+// ERP 发起与取消撤回收货申请（仅打标记、不动容器与账务）
+router.post('/:id/request-void', requirePermission(PERMISSIONS.INBOUND_ORDER_VOID_RECEIPT), validateBody(z.object({ reason: z.string().max(500).optional().nullable() }).optional().default({})), ctrl.requestVoidReceipt)
+router.post('/:id/cancel-void', requirePermission(PERMISSIONS.INBOUND_ORDER_VOID_RECEIPT), ctrl.cancelVoidReceiptRequest)
+// PDA 逐箱核实待撤回容器 + 最终执行撤回收货（强制 pdaOnly + pdaSessionRequired + 库房现场作业资格）
+router.post('/:id/void-verify-container', requirePdaExecution(PERMISSIONS.INBOUND_ORDER_VOID_EXECUTE), pdaOnly, pdaSessionRequired(), validateBody(z.object({ barcode: z.string().trim().min(1, '请扫描待撤回条码').max(100) })), ctrl.verifyVoidContainer)
+router.post('/:id/void-receipt', requirePdaExecution(PERMISSIONS.INBOUND_ORDER_VOID_EXECUTE), pdaOnly, pdaSessionRequired(), ctrl.voidReceipt)
 router.post('/:id/close-receiving', requirePermission(PERMISSIONS.INBOUND_ORDER_CANCEL), ctrl.closeReceiving)
 
 module.exports = router

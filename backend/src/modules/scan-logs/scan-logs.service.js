@@ -1,3 +1,4 @@
+const { autoAssignAfterCommit } = require('../warehouse-tasks/warehouse-tasks.sorting-bin')
 const { assertQtyPrecision, assertQtyScale } = require('../../utils/qtyPrecision')
 const { roundQty } = require('../../utils/unitConversion')
 const { commitFulfillment } = require('../fulfillment/fulfillment.refresh')
@@ -505,6 +506,7 @@ async function createCancelReturnScanLog({
   operatorId, operatorName, requestKey, scopeWarehouseIds = null, pdaWarehouseId = null,
 }) {
   const conn = await pool.getConnection()
+  let queueWarehouse
   try {
     // 套单归还须先锁销售单，随后锁任务；等待任一行锁后按最新事实检查。
     await conn.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
@@ -629,12 +631,14 @@ async function createCancelReturnScanLog({
       resourceId: taskId,
     })
     await commitFulfillment(conn, 'warehouse', taskId)
+    if (finalized) queueWarehouse = taskRow.warehouse_id
     return payload
   } catch (e) {
     await conn.rollback()
     throw e
   } finally {
     conn.release()
+    if (queueWarehouse) await autoAssignAfterCommit([queueWarehouse], 'auto_after_cancel_return')
   }
 }
 
@@ -648,6 +652,7 @@ async function createCancelReturnBoxScanLog({
   taskId, packageId, barcode, operatorId, operatorName, requestKey, scopeWarehouseIds = null, pdaWarehouseId = null,
 }) {
   const conn = await pool.getConnection()
+  let queueWarehouse
   try {
     await conn.beginTransaction()
     const [[taskRow]] = await conn.query(
@@ -717,12 +722,14 @@ async function createCancelReturnBoxScanLog({
       resourceId: taskId,
     })
     await commitFulfillment(conn, 'warehouse', taskId)
+    if (finalized) queueWarehouse = taskRow.warehouse_id
     return payload
   } catch (e) {
     await conn.rollback()
     throw e
   } finally {
     conn.release()
+    if (queueWarehouse) await autoAssignAfterCommit([queueWarehouse], 'auto_after_cancel_return')
   }
 }
 

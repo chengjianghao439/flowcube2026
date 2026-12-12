@@ -2,7 +2,7 @@ const { Router } = require('express')
 const { z } = require('zod')
 const ctrl = require('./warehouse-tasks.controller')
 const shipPhotos = require('./warehouse-tasks.ship-photos')
-const { authMiddleware, requirePermission, requireAnyPermission } = require('../../middleware/auth')
+const { authMiddleware, requirePermission, requireAnyPermission, requirePdaExecution } = require('../../middleware/auth')
 const { PERMISSIONS } = require('../../constants/permissions')
 const { validateBody, validateQuery, validatePositiveIntParam } = require('../../utils/route')
 const { pdaSessionRequired, pdaSessionOptional } = require('../../middleware/pdaSession')
@@ -20,14 +20,14 @@ router.get('/my', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_
 
 router.get('/my-sku-summary', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ctrl.myTaskSkuSummary)
 
-router.get('/my-sku/:productId', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_PICK), validatePositiveIntParam('productId', '商品编号'), ctrl.mySkuPickDetail)
+router.get('/my-sku/:productId', pdaSessionOptional(), requireAnyPermission([PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_PICK]), validatePositiveIntParam('productId', '商品编号'), ctrl.mySkuPickDetail)
 
 router.get('/stats', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ctrl.stats)
 
-// GET /api/warehouse-tasks/sorting-bin-pending — 主管查看可补分配的本仓任务
+// GET /api/warehouse-tasks/sorting-bin-pending — 同仓人员查看等待分格的任务
 const handoffId = z.string().regex(/^[1-9]\d*$/, '任务与仓库编号必须为正整数').transform(Number).pipe(z.number().int().positive().safe())
 const sortingBinPendingQuery = z.object({ taskId: handoffId.optional(), warehouseId: handoffId.optional() }).passthrough()
-router.get('/sorting-bin-pending', requirePermission(PERMISSIONS.WAREHOUSE_TASK_ASSIGN), validateQuery(sortingBinPendingQuery), ctrl.listAwaitingSortingBin)
+router.get('/sorting-bin-pending', pdaSessionOptional(), requireAnyPermission([PERMISSIONS.WAREHOUSE_TASK_ASSIGN, PERMISSIONS.SORTING_BIN_VIEW, PERMISSIONS.WAREHOUSE_TASK_VIEW]), validateQuery(sortingBinPendingQuery), ctrl.listAwaitingSortingBin)
 
 // GET /api/warehouse-tasks/cancel-returns/pending — PDA「拣货退回」任务池（必须在 /:id 之前注册）
 router.get('/cancel-returns/pending', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_CANCEL_RETURN_VIEW), ctrl.pendingCancelReturns)
@@ -35,7 +35,10 @@ router.get('/cancel-returns/pending', pdaSessionOptional(), requirePermission(PE
 // GET /api/warehouse-tasks/return-out-pending — PDA 出库页「待出库的退货任务」列表
 // （采购退货 / 销售退货返货没有包裹与物流箱码，扫箱码找不到它们，必须另给列表入口。
 //   必须在 /:id 之前注册，否则被 /:id 吃掉。）
-router.get('/return-out-pending', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_SHIP), ctrl.returnOutPending)
+router.get('/return-out-pending', pdaSessionOptional(), requireAnyPermission([PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_SHIP]), ctrl.returnOutPending)
+
+// GET /api/warehouse-tasks/purchase-return-queue — PDA 独立「采购退货」任务队列（待拣/待交接/已出库）
+router.get('/purchase-return-queue', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ctrl.purchaseReturnQueue)
 
 // GET /api/warehouse-tasks/adjustments/pending — PDA「改单确认」任务池（必须在 /:id 之前注册）
 router.get('/adjustments/pending', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_ADJUST_VIEW), ctrl.pendingAdjustments)
@@ -44,23 +47,23 @@ router.get('/adjustments/pending', pdaSessionOptional(), requirePermission(PERMI
 router.get('/adjustments/:id', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_ADJUST_VIEW), ctrl.adjustmentDetail)
 
 // POST /api/warehouse-tasks/adjustments/package-voids/:voidId/confirm — PDA 扫码确认拆箱
-router.post('/adjustments/package-voids/:voidId/confirm', requirePermission(PERMISSIONS.WAREHOUSE_TASK_ADJUST), pdaOnly, pdaSessionRequired(), ctrl.confirmAdjustmentPackageVoid)
+router.post('/adjustments/package-voids/:voidId/confirm', requirePdaExecution(PERMISSIONS.WAREHOUSE_TASK_ADJUST), pdaOnly, pdaSessionRequired(), ctrl.confirmAdjustmentPackageVoid)
 
 // POST /api/warehouse-tasks/adjustments/container-returns/:returnId/confirm — PDA 扫码确认归还库位
-router.post('/adjustments/container-returns/:returnId/confirm', requirePermission(PERMISSIONS.WAREHOUSE_TASK_ADJUST), pdaOnly, pdaSessionRequired(), validateBody(z.object({ targetLocationId: z.number().int().positive().optional().nullable() })), ctrl.confirmAdjustmentContainerReturn)
+router.post('/adjustments/container-returns/:returnId/confirm', requirePdaExecution(PERMISSIONS.WAREHOUSE_TASK_ADJUST), pdaOnly, pdaSessionRequired(), validateBody(z.object({ targetLocationId: z.number().int().positive().optional().nullable() })), ctrl.confirmAdjustmentContainerReturn)
 
-// GET /api/warehouse-tasks/adjustment-requests/pending — PDA 待审批的销售改单申请列表（必须在 /:id 之前注册）
+// GET /api/warehouse-tasks/adjustment-requests/pending — PDA 待现场核查截停的销售改单申请列表（必须在 /:id 之前注册）
 router.get('/adjustment-requests/pending', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_ADJUST_VIEW), ctrl.pendingAdjustmentRequests)
 
-// POST /api/warehouse-tasks/adjustment-requests/:requestId/approve — PDA 同意改单申请并直接生效
-router.post('/adjustment-requests/:requestId/approve', requirePermission(PERMISSIONS.WAREHOUSE_TASK_ADJUST), pdaOnly, pdaSessionRequired(), validateBody(z.object({
-  remark: z.string().max(255).optional().nullable(),
-})), ctrl.approveAdjustmentRequest)
+// POST /api/warehouse-tasks/adjustment-requests/:requestId/report-intercept — PDA 仅回报现场可否截停（不动销售订单）
+router.post('/adjustment-requests/:requestId/report-intercept', requirePdaExecution(PERMISSIONS.WAREHOUSE_TASK_ADJUST), pdaOnly, pdaSessionRequired(), validateBody(z.object({
+  interceptable: z.boolean(),
+  remark: z.string().trim().max(255).optional().nullable(),
+})), ctrl.reportAdjustmentIntercept)
 
-// POST /api/warehouse-tasks/adjustment-requests/:requestId/reject — PDA 拒绝改单申请并恢复原任务作业
-router.post('/adjustment-requests/:requestId/reject', requirePermission(PERMISSIONS.WAREHOUSE_TASK_ADJUST), pdaOnly, pdaSessionRequired(), validateBody(z.object({
-  remark: z.string().trim().min(1, '请填写拒绝原因').max(255),
-})), ctrl.rejectAdjustmentRequest)
+// 废止：PDA 禁止直接批准或拒绝销售改单（统一 410，由 ERP 拍板确认生效或终止）
+router.post('/adjustment-requests/:requestId/approve', requirePdaExecution(PERMISSIONS.WAREHOUSE_TASK_ADJUST), pdaOnly, pdaSessionRequired(), ctrl.approveAdjustmentRequest)
+router.post('/adjustment-requests/:requestId/reject', requirePdaExecution(PERMISSIONS.WAREHOUSE_TASK_ADJUST), pdaOnly, pdaSessionRequired(), ctrl.rejectAdjustmentRequest)
 
 // GET /api/warehouse-tasks/shortages — 拣货异常审查专用页列表（必须在 /:id 之前注册）
 router.get('/shortages', requireAnyPermission([PERMISSIONS.STOCKCHECK_VIEW, PERMISSIONS.WAREHOUSE_TASK_VIEW]), ctrl.listShortages)
@@ -83,10 +86,10 @@ router.post('/shortages/:shortageId/dismiss', requireAnyPermission([PERMISSIONS.
 })), ctrl.dismissShortage)
 
 // GET /api/warehouse-tasks/:id/pick-suggestions
-router.get('/:id/pick-suggestions', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_PICK), ctrl.pickSuggestions)
+router.get('/:id/pick-suggestions', pdaSessionOptional(), requireAnyPermission([PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_PICK]), ctrl.pickSuggestions)
 
 // GET /api/warehouse-tasks/:id/pick-route
-router.get('/:id/pick-route', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_PICK), ctrl.pickRoute)
+router.get('/:id/pick-route', pdaSessionOptional(), requireAnyPermission([PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_PICK]), ctrl.pickRoute)
 
 // GET /api/warehouse-tasks/:id/cancel-return-detail — 取消逆向归还详情
 router.get('/:id/cancel-return-detail', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_CANCEL_RETURN_VIEW), ctrl.cancelReturnDetail)
@@ -95,7 +98,7 @@ router.get('/:id/cancel-return-detail', pdaSessionOptional(), requirePermission(
 router.get('/:id/shortages', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ctrl.taskShortages)
 
 // POST /api/warehouse-tasks/:id/shortage-report — PDA 拣货现场登记实物短缺/破损异常（纯记录，不挂起订单）
-router.post('/:id/shortage-report', requirePermission(PERMISSIONS.WAREHOUSE_TASK_PICK), pdaOnly, pdaSessionRequired(), validateBody(z.object({
+router.post('/:id/shortage-report', requirePdaExecution(PERMISSIONS.WAREHOUSE_TASK_PICK), pdaOnly, pdaSessionRequired(), validateBody(z.object({
   itemId: z.number().int().positive('请选择受影响商品明细'),
   shortageQty: z.number().positive('异常数量必须大于 0').optional(),
   reasonType: z.enum(['missing', 'damaged', 'not_found']).default('missing'),
@@ -112,15 +115,15 @@ router.put('/:id/assign', requirePermission(PERMISSIONS.WAREHOUSE_TASK_ASSIGN), 
 router.post('/:id/assign-sorting-bin', requirePermission(PERMISSIONS.WAREHOUSE_TASK_ASSIGN), ctrl.assignSortingBin)
 
 // PUT /api/warehouse-tasks/:id/start-picking — 开始备货（1→2）
-router.put('/:id/start-picking', requirePermission(PERMISSIONS.WAREHOUSE_TASK_PICK), pdaOnly, pdaSessionRequired(), ctrl.startPicking)
+router.put('/:id/start-picking', requirePdaExecution(PERMISSIONS.WAREHOUSE_TASK_PICK), pdaOnly, pdaSessionRequired(), ctrl.startPicking)
 
 // PUT /api/warehouse-tasks/:id/items/:itemId/picked-qty — 已禁用（handler 直接返回 410）
 // 仍补 requirePermission：保持「写接口一律带权限门」的全仓约定，避免日后有人复用该 handler
 // 名或改回真实写逻辑时留下一个无鉴权的破窗。
 router.put('/:id/items/:itemId/picked-qty', requirePermission(PERMISSIONS.WAREHOUSE_TASK_PICK), ctrl.pickedQtyDeprecated)
 
-// PUT /api/warehouse-tasks/:id/ready — 拣货完成，待分拣（2→3）：拣货员本人扫完最后一箱自动触发，同时兼容复核权限
-router.put('/:id/ready', requireAnyPermission([PERMISSIONS.WAREHOUSE_TASK_PICK, PERMISSIONS.WAREHOUSE_TASK_CHECK]), pdaOnly, pdaSessionRequired(), ctrl.readyToShip)
+// PUT /api/warehouse-tasks/:id/ready — 拣货完成，待分拣（2→3）：仅允许拣货岗位和系统管理员提交
+router.put('/:id/ready', requirePdaExecution(PERMISSIONS.WAREHOUSE_TASK_PICK), pdaOnly, pdaSessionRequired(), ctrl.readyToShip)
 
 // GET /api/warehouse-tasks/:id/events — 任务事件历史
 router.get('/:id/events', requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ctrl.findEvents)
@@ -129,22 +132,25 @@ router.get('/:id/events', requirePermission(PERMISSIONS.WAREHOUSE_TASK_VIEW), ct
 router.get('/:id/debug', requirePermission(PERMISSIONS.WAREHOUSE_TASK_DEBUG), ctrl.debugSnapshot)
 
 // PUT /api/warehouse-tasks/:id/sort-done — 分拣完成上报
-router.put('/:id/sort-done', requirePermission(PERMISSIONS.WAREHOUSE_TASK_SORT), pdaOnly, pdaSessionRequired(), ctrl.sortDone)
+router.put('/:id/sort-done', requirePdaExecution(PERMISSIONS.WAREHOUSE_TASK_SORT), pdaOnly, pdaSessionRequired(), ctrl.sortDone)
 
 // PUT /api/warehouse-tasks/:id/check-done — 复核完成，待打包（4→5）
-router.put('/:id/check-done', requirePermission(PERMISSIONS.WAREHOUSE_TASK_CHECK_DONE), pdaOnly, pdaSessionRequired(), ctrl.checkDone)
+router.put('/:id/check-done', requirePdaExecution(PERMISSIONS.WAREHOUSE_TASK_CHECK_DONE), pdaOnly, pdaSessionRequired(), ctrl.checkDone)
 
 // PUT /api/warehouse-tasks/:id/pack-done — 打包完成，待出库（5→6）
-router.put('/:id/pack-done', requirePermission(PERMISSIONS.WAREHOUSE_TASK_PACK_DONE), pdaOnly, pdaSessionRequired(), ctrl.packDone)
+router.put('/:id/pack-done', requirePdaExecution(PERMISSIONS.WAREHOUSE_TASK_PACK_DONE), pdaOnly, pdaSessionRequired(), ctrl.packDone)
+
+// POST /api/warehouse-tasks/:id/verify-return-barcode — 退货出库逐箱实物条码核对（持久化落库）
+router.post('/:id/verify-return-barcode', requirePdaExecution(PERMISSIONS.WAREHOUSE_TASK_SHIP), pdaOnly, pdaSessionRequired(), validatePositiveIntParam('id', '任务编号'), validateBody(z.object({ barcode: z.string().trim().min(1, '请扫描实物条码').max(100) })), ctrl.verifyReturnBarcode)
 
 // PUT /api/warehouse-tasks/:id/ship — 执行出库（6→7）
-router.put('/:id/ship', requirePermission(PERMISSIONS.WAREHOUSE_TASK_SHIP), pdaOnly, pdaSessionRequired(), ctrl.ship)
+router.put('/:id/ship', requirePdaExecution(PERMISSIONS.WAREHOUSE_TASK_SHIP), pdaOnly, pdaSessionRequired(), ctrl.ship)
 
-// 出库前拍照留证（所有出库订单出库前必传至少 1 张，出库后永久锁定不可删）
+// 出库前拍照留证（所有出库订单出库前必传至少 1 张，出库后永久锁定不可删；上传与删除仅限 PDA 现场出库）
 router.get('/:id/ship-photos', pdaSessionOptional(), requireAnyPermission([PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_SHIP, PERMISSIONS.SALE_ORDER_VIEW, PERMISSIONS.RETURN_ORDER_VIEW]), validatePositiveIntParam('id', '任务编号'), shipPhotos.listShipPhotosHandler)
-router.post('/:id/ship-photos', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_SHIP), validatePositiveIntParam('id', '任务编号'), shipPhotos.handleShipPhotoUpload, shipPhotos.uploadShipPhotoHandler)
+router.post('/:id/ship-photos', requirePdaExecution(PERMISSIONS.WAREHOUSE_TASK_SHIP), pdaOnly, pdaSessionRequired(), validatePositiveIntParam('id', '任务编号'), shipPhotos.handleShipPhotoUpload, shipPhotos.uploadShipPhotoHandler)
 router.get('/:id/ship-photos/:photoId/image', pdaSessionOptional(), requireAnyPermission([PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_SHIP, PERMISSIONS.SALE_ORDER_VIEW, PERMISSIONS.RETURN_ORDER_VIEW]), validatePositiveIntParam('id', '任务编号'), validatePositiveIntParam('photoId', '照片编号'), shipPhotos.getShipPhotoImageHandler)
-router.delete('/:id/ship-photos/:photoId', pdaSessionOptional(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_SHIP), validatePositiveIntParam('id', '任务编号'), validatePositiveIntParam('photoId', '照片编号'), shipPhotos.deleteShipPhotoHandler)
+router.delete('/:id/ship-photos/:photoId', requirePdaExecution(PERMISSIONS.WAREHOUSE_TASK_SHIP), pdaOnly, pdaSessionRequired(), validatePositiveIntParam('id', '任务编号'), validatePositiveIntParam('photoId', '照片编号'), shipPhotos.deleteShipPhotoHandler)
 
 // PUT /api/warehouse-tasks/:id/check — 已关闭手动复核（handler 直接返回 410）
 // 同 picked-qty：补 requirePermission 保持约定统一，防破窗。

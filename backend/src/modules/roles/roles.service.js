@@ -1,5 +1,6 @@
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
+const { REVIEWER_ROLE, REVIEW_ONLY, allowsWarehouseDuty, effectiveRolePermissions } = require('../../constants/warehouseDuties')
 const { clearRolePermissionsCache } = require('../../middleware/loadRolePermissions')
 
 async function findAll() {
@@ -11,10 +12,12 @@ async function findAll() {
 
 async function listPermissions(roleId) {
   const [rows] = await pool.query(
-    'SELECT permission FROM sys_role_permissions WHERE role_id=? ORDER BY permission ASC',
+    `SELECT rp.permission, r.code FROM sys_role_permissions rp
+       JOIN sys_roles r ON r.id = rp.role_id
+      WHERE rp.role_id = ? ORDER BY rp.permission ASC`,
     [roleId],
   )
-  return rows.map((row) => row.permission)
+  return effectiveRolePermissions(roleId, rows[0]?.code, rows.map(row => row.permission))
 }
 
 /**
@@ -32,8 +35,11 @@ async function replacePermissions(roleId, permissions) {
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    const [[role]] = await conn.query('SELECT id FROM sys_roles WHERE id=? FOR UPDATE', [roleId])
+    const [[role]] = await conn.query('SELECT id, code FROM sys_roles WHERE id=? FOR UPDATE', [roleId])
     if (!role) throw new AppError('角色不存在', 404)
+    if (Number(role.id) !== 1 && list.some(code => !allowsWarehouseDuty(role.code, code))) {
+      throw new AppError('复核和装箱仅限复核员，复核员不可拣货或管理拣货批次', 400, 'WAREHOUSE_DUTY_CONFLICT')
+    }
     await conn.query('DELETE FROM sys_role_permissions WHERE role_id=?', [roleId])
     if (list.length) {
       // 传空数组是合法操作（把角色权限清空），此时只执行上面的 DELETE
@@ -55,8 +61,19 @@ async function replacePermissions(roleId, permissions) {
   }
 }
 
+function validateNewRole(code, name) {
+  const roleCode = String(code || '').trim()
+  const roleName = String(name || '').trim()
+  if (!roleCode) throw new AppError('角色编码不能为空', 400)
+  if (!roleName) throw new AppError('角色名称不能为空', 400)
+  if (roleCode.toLowerCase() === REVIEWER_ROLE || roleName === '复核员') {
+    throw new AppError('复核员是系统预置岗位，请使用已有岗位', 400, 'WAREHOUSE_REVIEWER_RESERVED')
+  }
+  return { roleCode, roleName }
+}
+
 /**
- * 复制角色：新建角色 + 复制源角色的全部权限（INSERT SELECT 单条 SQL）。
+ * 复制角色：新建角色 + 复制源角色可转授给普通岗位的权限（INSERT SELECT 单条 SQL）。
  *
  * 必须在事务里：插入角色与复制权限是两步，中途失败会留下一个「有壳没权限」的角色
  * ——新角色一旦被赋给用户，就会表现为整批页面打不开且无任何报错。事务保证要么
@@ -69,10 +86,7 @@ async function replacePermissions(roleId, permissions) {
 async function duplicate(sourceRoleId, { code, name, remark = null } = {}) {
   const sid = Number(sourceRoleId)
   if (!Number.isFinite(sid) || sid <= 0) throw new AppError('roleId 无效', 400)
-  const roleCode = String(code || '').trim()
-  const roleName = String(name || '').trim()
-  if (!roleCode) throw new AppError('角色编码不能为空', 400)
-  if (!roleName) throw new AppError('角色名称不能为空', 400)
+  const { roleCode, roleName } = validateNewRole(code, name)
 
   const conn = await pool.getConnection()
   try {
@@ -82,6 +96,9 @@ async function duplicate(sourceRoleId, { code, name, remark = null } = {}) {
       [sid],
     )
     if (!source) throw new AppError('源角色不存在', 404)
+    if (source.code === REVIEWER_ROLE) {
+      throw new AppError('复核员是专用岗位，请直接为员工分配该岗位', 400, 'WAREHOUSE_REVIEWER_NOT_COPYABLE')
+    }
 
     const [dup] = await conn.query(
       'SELECT id FROM sys_roles WHERE code = ?',
@@ -101,8 +118,8 @@ async function duplicate(sourceRoleId, { code, name, remark = null } = {}) {
 
     await conn.query(
       `INSERT IGNORE INTO sys_role_permissions (role_id, permission)
-       SELECT ?, permission FROM sys_role_permissions WHERE role_id = ?`,
-      [newRoleId, sid],
+       SELECT ?, permission FROM sys_role_permissions WHERE role_id = ? AND permission NOT IN (?)`,
+      [newRoleId, sid, REVIEW_ONLY],
     )
 
     await conn.commit()
@@ -116,10 +133,7 @@ async function duplicate(sourceRoleId, { code, name, remark = null } = {}) {
 }
 
 async function create({ code, name, remark = null } = {}) {
-  const roleCode = String(code || '').trim()
-  const roleName = String(name || '').trim()
-  if (!roleCode) throw new AppError('角色编码不能为空', 400)
-  if (!roleName) throw new AppError('角色名称不能为空', 400)
+  const { roleCode, roleName } = validateNewRole(code, name)
 
   const [[dup]] = await pool.query('SELECT id FROM sys_roles WHERE code = ?', [roleCode])
   if (dup) throw new AppError(`角色编码 ${roleCode} 已存在`, 409)

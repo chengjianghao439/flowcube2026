@@ -111,6 +111,9 @@ async function create({ deviceName, warehouseId = null, scopeWarehouseIds = null
   const name = String(deviceName || '').trim()
   if (!name) throw new AppError('设备名称不能为空', 400)
   const whId = warehouseId != null ? Number(warehouseId) : null
+  if (!Number.isSafeInteger(whId) || whId <= 0) {
+    throw new AppError('PDA 设备必须绑定具体仓库', 400, 'PDA_DEVICE_WAREHOUSE_REQUIRED')
+  }
   assertBoundWarehouseInScope(scopeWarehouseIds, whId, 'PDA 设备')
   await assertWarehouseExists(whId)
 
@@ -146,6 +149,9 @@ async function update(id, { deviceName, warehouseId, scopeWarehouseIds = null })
     const whId = warehouseId !== undefined
       ? (warehouseId != null ? Number(warehouseId) : null)
       : (row.warehouse_id != null ? Number(row.warehouse_id) : null)
+    if (!Number.isSafeInteger(whId) || whId <= 0) {
+      throw new AppError('PDA 设备必须绑定具体仓库，不可改为不限仓', 400, 'PDA_DEVICE_WAREHOUSE_REQUIRED')
+    }
     // 改绑仓库同样受限：不能把设备挪到自己管不着的仓
     assertBoundWarehouseInScope(scopeWarehouseIds, whId, 'PDA 设备')
     await assertWarehouseExists(whId, conn)

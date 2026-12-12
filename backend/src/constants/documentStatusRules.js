@@ -172,9 +172,12 @@ const DOCUMENT_STATUS_RULES = Object.freeze({
       confirm: { from: [0], to: 1, message: '只有草稿状态的盘点单才能确认下发' },
       removeDraftItem: { from: [0], message: '只有草稿状态的盘点单才能移除商品明细' },
       edit: { from: [1], message: '只有进行中的盘点单才能修改明细' },
-      submit: { from: [1], to: 2, message: '只有进行中的盘点单才能提交' },
+      requestApproval: { from: [1], to: 4, message: '只有进行中的盘点单才能提交 ERP 确认' },
+      approveDiff: { from: [4], to: 5, message: '只有待 ERP 确认的盘点单才能确认通过' },
+      rejectDiff: { from: [4], to: 1, message: '只有待 ERP 确认的盘点单才能驳回重新盘点' },
+      submit: { from: [5], to: 2, message: '只有经 ERP 确认通过的盘点单才能由 PDA 执行落账' },
       cancel: {
-        from: [0, 1],
+        from: [0, 1, 4, 5],
         to: 3,
         message: '当前状态的盘点单不能取消',
         blocked: {

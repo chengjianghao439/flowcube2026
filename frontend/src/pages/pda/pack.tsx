@@ -21,6 +21,9 @@ import { getOperationRequestStatusApi } from '@/api/operation-requests'
 import type { Package, PackagePrintJob } from '@/api/packages'
 import type { WarehouseTask } from '@/api/warehouse-tasks'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
+import { usePdaRole } from '@/hooks/usePdaRole'
+import { useAuthStore } from '@/store/authStore'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { triggerPrintPoll } from '@/lib/printQueue'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
@@ -37,6 +40,10 @@ export default function PdaPackPage() {
   const routeParams = useParams()
   const [params] = useSearchParams()
   const qc       = useQueryClient()
+  const authUser = useAuthStore(s => s.user)
+  const { can } = usePdaRole()
+  const canPack = !authUser || can(PERMISSIONS.WAREHOUSE_TASK_PACK)
+  const isOnline = useNetworkStatus() === 'online'
   const { flash, ok, err, warn } = usePdaFeedback()
   const routeTaskId = readPositiveId(routeParams.id) || readPositiveId(params.get('taskId'))
 
@@ -88,6 +95,10 @@ export default function PdaPackPage() {
     queryKey: ['pda-pack-task', taskId],
     queryFn: () => getTaskByIdApi(taskId),
     enabled: taskId > 0,
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
+    refetchInterval: isOnline && taskId > 0 ? 15_000 : false,
   })
 
   // ── 兼容**旧版本已经落盘**的 finish pending ────────────────────────────────────
@@ -254,15 +265,17 @@ export default function PdaPackPage() {
     },
   })
 
-  const isOnline = useNetworkStatus() === 'online'
   const { data: packages = [], isLoading: pkgLoading, isFetching: pkgFetching, isError: pkgError, refetch: refetchPackages } = useQuery({
     queryKey: ['pda-packages', taskId],
     queryFn:  () => getPackagesApi(taskId),
     enabled:  taskId > 0 && !taskLoading,
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
     refetchInterval: (query) => {
       if (!isOnline) return false
       const list = (query.state.data ?? []) as Package[]
-      return list.some(p => p.status === 2 && p.printStatus?.key !== 'success') ? 5_000 : false
+      return list.some(p => p.status === 2 && p.printStatus?.key !== 'success') ? 5_000 : 15_000
     },
   })
 
@@ -576,9 +589,10 @@ export default function PdaPackPage() {
     onError: (e: unknown) => err((e as { message?: string })?.message ?? '完成打包失败'),
   })
 
-  // 装箱页默认自动新建一个箱（仅当尚有未装商品且当前无进行中箱时触发一次，失败不死循环）
+  // 装箱页默认自动新建一个箱（仅当具备打包执行权限、尚有未装商品且当前无进行中箱时触发一次，失败不死循环）
   const autoCreateKey = `${taskId}:${doneBoxesList.length}:${voidedCount}`
   useEffect(() => {
+    if (!canPack) return
     if (activeTab !== 'pack') return
     if (taskId <= 0 || allDone || taskLoading || taskDetail?.status !== WT_STATUS.PACKING) return
     if (pkgLoading || pkgError || openBox) return
@@ -589,6 +603,7 @@ export default function PdaPackPage() {
     autoCreateKeyRef.current = autoCreateKey
     createMut.mutate()
   }, [
+    canPack,
     activeTab,
     taskId,
     allDone,
@@ -730,7 +745,7 @@ export default function PdaPackPage() {
   const hasNonEmptyOpenBox = activeBoxes.some(p => p.status === 1 && p.items.length > 0)
   const hasEmptyDoneBox = doneBoxesList.some(p => p.items.length === 0)
   const allBoxesDone = !pkgError && !pkgLoading && doneBoxes > 0 && !hasNonEmptyOpenBox && !hasEmptyDoneBox && progress.remainingTotalQty === 0
-  const canEditBoxes = taskDetail.status === WT_STATUS.PACKING && !anySubmitBlocked && !onlineBlocked
+  const canEditBoxes = canPack && taskDetail.status === WT_STATUS.PACKING && !anySubmitBlocked && !onlineBlocked
   const removingItemId = removeAction.phase === 'submitting' ? Number(removeAction.pendingRecord?.metadata?.itemId ?? 0) || null : null
   if (allDone) {
     return (
@@ -781,24 +796,6 @@ export default function PdaPackPage() {
       {/* Flash */}
       <PdaFlash flash={flash} />
 
-      {(taskDetail.sortingBinCode || taskDetail.priority === 1 || taskDetail.saleOrderNo) && (
-        <div className="w-full border-b border-border bg-muted/40">
-          <div className="mx-auto flex max-w-md flex-wrap items-center gap-1.5 px-4 py-2 text-xs">
-            {taskDetail.sortingBinCode && (
-              <span className="rounded-md bg-success/15 px-2 py-0.5 font-mono font-bold text-success-ink">
-                分拣格 {taskDetail.sortingBinCode}
-              </span>
-            )}
-            {taskDetail.saleOrderNo && (
-              <span className="font-mono font-medium text-foreground [overflow-wrap:anywhere]">
-                {taskDetail.saleOrderNo}
-              </span>
-            )}
-            {taskDetail.priority === 1 && <SoftStatusLabel label="加急" tone="danger" />}
-          </div>
-        </div>
-      )}
-
       {/* 两页分段切换：装箱 / 已装箱 */}
       <div className="mx-auto w-full max-w-md px-4 pt-3">
         <PdaSegmentedControl
@@ -817,8 +814,28 @@ export default function PdaPackPage() {
 
       <div className="flex-1 overflow-y-auto">
         <div className="max-w-md mx-auto px-4 py-3 space-y-3">
+          {(taskDetail.sortingBinCode || taskDetail.priority === 1 || taskDetail.saleOrderNo || !canPack) && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-border bg-card px-3.5 py-2.5 text-xs">
+              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                {taskDetail.sortingBinCode && (
+                  <span className="rounded-md bg-success/15 px-2 py-0.5 font-mono font-bold text-success-ink">
+                    分拣格 {taskDetail.sortingBinCode}
+                  </span>
+                )}
+                {taskDetail.saleOrderNo && (
+                  <span className="font-mono font-medium text-foreground [overflow-wrap:anywhere]">
+                    销售单 {taskDetail.saleOrderNo}
+                  </span>
+                )}
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                {taskDetail.priority === 1 && <SoftStatusLabel label="加急" tone="danger" />}
+                {!canPack && <SoftStatusLabel label="只读查看" tone="draft" />}
+              </div>
+            </div>
+          )}
           {recoveryNotice}
-          {lastFinishedPrint && (
+          {canPack && lastFinishedPrint && (
             <LastFinishedPrintCard
               packageId={lastFinishedPrint.packageId}
               printJobId={lastFinishedPrint.printJobId}
@@ -855,14 +872,14 @@ export default function PdaPackPage() {
                   <PdaEmptyCard
                     icon={<CircleCheck className="h-12 w-12 text-success-ink" />}
                     title="订单商品已全部装完"
-                    description={`共完成 ${doneBoxes} 箱，可切换到「已装箱」查看或调整明细，或直接提交进入待出库。`}
+                    description={canPack ? `共完成 ${doneBoxes} 箱，可切换到「已装箱」查看或调整明细，或直接提交进入待出库。` : `共完成 ${doneBoxes} 箱，可切换到「已装箱」查看明细。`}
                     actionText={`查看已装箱 (${doneBoxes})`}
                     onAction={() => setActiveTab('done')}
                   />
                   <UnprintedBoxesNotice
                     boxes={unprintedBoxes}
                     awaitingJobIds={awaitingBoxPrintJobIds}
-                    onPrinted={() => { void refetch() }}
+                    onPrinted={canPack ? () => { void refetch() } : undefined}
                   />
                 </>
               ) : createMut.isPending ? (
@@ -875,7 +892,7 @@ export default function PdaPackPage() {
                   <PdaEmptyCard
                     icon={<PackageIcon className="h-12 w-12 text-muted-foreground" />}
                     title="暂无进行中的打包箱"
-                    description="点击下方「新建箱子」开始打包"
+                    description={canPack ? '点击下方「新建箱子」开始打包' : '当前为同仓只读查看模式，请由复核员建箱装箱'}
                   />
                   <PackSkuProgressCard
                     unpackedRows={progress.unpackedRows}
@@ -895,10 +912,10 @@ export default function PdaPackPage() {
                 removingItemId={removingItemId}
                 onBack={() => setSelectedDoneBoxId(null)}
                 onRemoveItem={(item) => handleRemoveFromBox(selectedDoneBox, item)}
-                onPrintLabel={() => {
+                onPrintLabel={canPack ? () => {
                   if (anySubmitBlocked) { err(anyBlockedReason || '上次操作结果待确认，请先确认'); return }
                   printLabelMut.mutate(selectedDoneBox.id)
-                }}
+                } : undefined}
                 printingLabel={(printLabelMut.isPending && printLabelMut.variables === selectedDoneBox.id) || printAction.submitBlocked || anySubmitBlocked || onlineBlocked}
                 onVoid={() => handleRequestVoid(selectedDoneBox)}
                 voiding={voidAction.phase === 'submitting' || anySubmitBlocked}
@@ -913,7 +930,7 @@ export default function PdaPackPage() {
                   <UnprintedBoxesNotice
                     boxes={unprintedBoxes}
                     awaitingJobIds={awaitingBoxPrintJobIds}
-                    onPrinted={() => { void refetch() }}
+                    onPrinted={canPack ? () => { void refetch() } : undefined}
                   />
                 )}
               </>
@@ -922,44 +939,52 @@ export default function PdaPackPage() {
         </div>
       </div>
 
-      <PackBottomActions
-        activeTab={activeTab}
-        openBox={openBox}
-        selectedDoneBox={selectedDoneBox}
-        taskDetail={taskDetail}
-        allBoxesDone={allBoxesDone}
-        unprintedCount={unprintedBoxes.length}
-        remainingTotalQty={progress.remainingTotalQty}
-        unpackedRowCount={progress.unpackedRows.length}
-        anySubmitBlocked={anySubmitBlocked}
-        onlineBlocked={onlineBlocked}
-        pkgLoading={pkgLoading}
-        pkgError={pkgError}
-        addSubmitting={addAction.phase === 'submitting'}
-        finishPending={finishMut.isPending}
-        finishSubmitBlocked={finishAction.submitBlocked}
-        finalizePending={finalizeMut.isPending}
-        finalizeSubmitBlocked={finalizeAction.submitBlocked}
-        createPending={createMut.isPending}
-        onScan={handleScan}
-        onDuplicateScan={() => err('重复扫码，请稍候')}
-        onFinishBox={(pkgId) => {
-          if (anySubmitBlocked) { err(anyBlockedReason || '上次操作结果待确认，请先确认'); return }
-          finishMut.mutate(pkgId)
-        }}
-        onFinalize={() => {
-          if (anySubmitBlocked || finalizeAction.submitBlocked) {
-            err(anyBlockedReason || finalizeAction.blockedReason || '上次操作结果待确认，请先确认')
-            return
-          }
-          finalizeMut.mutate()
-        }}
-        onCreateBox={() => {
-          if (anySubmitBlocked) { err(anyBlockedReason || '上次操作结果待确认，请先确认'); return }
-          createMut.mutate()
-        }}
-        onSwitchToPack={() => setActiveTab('pack')}
-      />
+      {canPack ? (
+        <PackBottomActions
+          activeTab={activeTab}
+          openBox={openBox}
+          selectedDoneBox={selectedDoneBox}
+          taskDetail={taskDetail}
+          allBoxesDone={allBoxesDone}
+          unprintedCount={unprintedBoxes.length}
+          remainingTotalQty={progress.remainingTotalQty}
+          unpackedRowCount={progress.unpackedRows.length}
+          anySubmitBlocked={anySubmitBlocked}
+          onlineBlocked={onlineBlocked}
+          pkgLoading={pkgLoading}
+          pkgError={pkgError}
+          addSubmitting={addAction.phase === 'submitting'}
+          finishPending={finishMut.isPending}
+          finishSubmitBlocked={finishAction.submitBlocked}
+          finalizePending={finalizeMut.isPending}
+          finalizeSubmitBlocked={finalizeAction.submitBlocked}
+          createPending={createMut.isPending}
+          onScan={handleScan}
+          onDuplicateScan={() => err('重复扫码，请稍候')}
+          onFinishBox={(pkgId) => {
+            if (anySubmitBlocked) { err(anyBlockedReason || '上次操作结果待确认，请先确认'); return }
+            finishMut.mutate(pkgId)
+          }}
+          onFinalize={() => {
+            if (anySubmitBlocked || finalizeAction.submitBlocked) {
+              err(anyBlockedReason || finalizeAction.blockedReason || '上次操作结果待确认，请先确认')
+              return
+            }
+            finalizeMut.mutate()
+          }}
+          onCreateBox={() => {
+            if (anySubmitBlocked) { err(anyBlockedReason || '上次操作结果待确认，请先确认'); return }
+            createMut.mutate()
+          }}
+          onSwitchToPack={() => setActiveTab('pack')}
+        />
+      ) : (
+        <div className="mx-auto w-full max-w-md px-4 pb-6">
+          <p className="rounded-xl border border-border bg-muted/40 px-3 py-2 text-center text-xs text-muted-foreground">
+            当前为同仓只读查看模式，请由复核员建箱和扫码装箱。
+          </p>
+        </div>
+      )}
 
       {voidConfirmPkg && (
         <VoidPackageDialog pkg={voidConfirmPkg} disabled={anySubmitBlocked} onCancel={() => setVoidConfirmPkg(null)} onConfirm={(target) => { setVoidConfirmPkg(null); void runVoid(target) }} />

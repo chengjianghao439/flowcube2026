@@ -114,12 +114,13 @@ async function scenarioFullFlow(ctx, log, token) {
   const detail2 = await http.get(`/api/disposals/${disposalId}`, { token })
   log.assert('审批后状态=3', detail2.data?.data?.status === 3, `status=${detail2.data?.data?.status}`)
 
-  // 5. 执行处置 → 已处置，库存扣减 5
-  const dis = await http.post(`/api/disposals/${disposalId}/dispose`, { token, headers: { 'X-Request-Key': `disposal-smoke-${disposalId}` } })
+  // 5. 执行处置 → 已处置，库存扣减 5（PDA 扫码指定来源箱）
+  const disposeJson = await buildDisposePayload(pool, disposalId, product.id, warehouse.id, 5)
+  const dis = await http.post(`/api/disposals/${disposalId}/dispose`, { token, headers: ctx.pdaHeaders({ 'X-Request-Key': `disposal-smoke-${disposalId}` }), json: disposeJson })
   log.assert('执行处置 200', dis.status === 200, `status=${dis.status} msg=${dis.message}`)
   const after = await currentOnHand(pool, product.id, warehouse.id)
   log.assert('库存扣减 20→15', after === 15, `after=${after}`)
-  const replay = await http.post(`/api/disposals/${disposalId}/dispose`, { token, headers: { 'X-Request-Key': `disposal-smoke-${disposalId}` } })
+  const replay = await http.post(`/api/disposals/${disposalId}/dispose`, { token, headers: ctx.pdaHeaders({ 'X-Request-Key': `disposal-smoke-${disposalId}` }), json: disposeJson })
   log.assert('原键终态回放原回执', replay.status === 200 && replay.data?.data?.id === disposalId, `status=${replay.status}`)
   log.assert('原键回放未二次扣量', await currentOnHand(pool, product.id, warehouse.id) === 15)
 
@@ -135,6 +136,17 @@ async function scenarioFullFlow(ctx, log, token) {
   const detail3 = await http.get(`/api/disposals/${disposalId}`, { token })
   log.assert('处置后状态=4 且已处置时间已写', detail3.data?.data?.status === 4 && Boolean(detail3.data?.data?.disposedAt),
     `status=${detail3.data?.data?.status}`)
+}
+
+async function buildDisposePayload(pool, disposalId, productId, warehouseId, qty) {
+  const [items] = await pool.query('SELECT id FROM inventory_disposal_items WHERE disposal_id=? AND product_id=? LIMIT 1', [disposalId, productId])
+  const [containers] = await pool.query(
+    'SELECT id FROM inventory_containers WHERE product_id=? AND warehouse_id=? AND status=1 AND deleted_at IS NULL ORDER BY id ASC LIMIT 1',
+    [productId, warehouseId],
+  )
+  return {
+    scans: [{ itemId: Number(items[0]?.id || 1), containerId: Number(containers[0]?.id || 1), qty }],
+  }
 }
 
 /** 报废方式：除扣库存外必须落 disposal_scrapped 台账 */
@@ -154,7 +166,8 @@ async function scenarioScrapLeavesLedger(ctx, log, token) {
   const disposalId = create.data?.data?.id
   await http.post(`/api/disposals/${disposalId}/submit`, { token })
   await http.post(`/api/disposals/${disposalId}/approve`, { token })
-  const dis = await http.post(`/api/disposals/${disposalId}/dispose`, { token, headers: { 'X-Request-Key': `disposal-smoke-${disposalId}` } })
+  const scrapJson = await buildDisposePayload(pool, disposalId, product.id, warehouse.id, 3)
+  const dis = await http.post(`/api/disposals/${disposalId}/dispose`, { token, headers: ctx.pdaHeaders({ 'X-Request-Key': `disposal-smoke-${disposalId}` }), json: scrapJson })
   log.assert('报废处置 200', dis.status === 200, `status=${dis.status}`)
 
   const scrapRows = await dbQuery(pool,
@@ -182,7 +195,8 @@ async function scenarioStatusGuards(ctx, log, token) {
     },
   })
   const d1 = c1.data?.data?.id
-  const early = await http.post(`/api/disposals/${d1}/dispose`, { token, headers: { 'X-Request-Key': `disposal-smoke-${d1}` } })
+  const earlyJson = await buildDisposePayload(pool, d1, product.id, warehouse.id, 2)
+  const early = await http.post(`/api/disposals/${d1}/dispose`, { token, headers: ctx.pdaHeaders({ 'X-Request-Key': `disposal-smoke-${d1}` }), json: earlyJson })
   log.assert('草稿不可执行处置', early.status === 409 || early.status === 400,
     `status=${early.status} msg=${early.message}`)
 
@@ -201,7 +215,8 @@ async function scenarioStatusGuards(ctx, log, token) {
   const afterReject = await http.get(`/api/disposals/${d2}`, { token })
   log.assert('驳回后状态=5 且理由已写', afterReject.data?.data?.status === 5 && afterReject.data?.data?.rejectReason === '不需要',
     `status=${afterReject.data?.data?.status}`)
-  const rejectExec = await http.post(`/api/disposals/${d2}/dispose`, { token, headers: { 'X-Request-Key': `disposal-smoke-${d2}` } })
+  const rejectJson = await buildDisposePayload(pool, d2, product.id, warehouse.id, 2)
+  const rejectExec = await http.post(`/api/disposals/${d2}/dispose`, { token, headers: ctx.pdaHeaders({ 'X-Request-Key': `disposal-smoke-${d2}` }), json: rejectJson })
   log.assert('已驳回不可执行', rejectExec.status === 409 || rejectExec.status === 400,
     `status=${rejectExec.status}`)
 
@@ -243,7 +258,8 @@ async function scenarioOverQuantityRejected(ctx, log, token) {
   const d = create.data?.data?.id
   await http.post(`/api/disposals/${d}/submit`, { token })
   await http.post(`/api/disposals/${d}/approve`, { token })
-  const dis = await http.post(`/api/disposals/${d}/dispose`, { token, headers: { 'X-Request-Key': `disposal-smoke-${d}` } })
+  const overJson = await buildDisposePayload(pool, d, product.id, warehouse.id, 10)
+  const dis = await http.post(`/api/disposals/${d}/dispose`, { token, headers: ctx.pdaHeaders({ 'X-Request-Key': `disposal-smoke-${d}` }), json: overJson })
   log.assert('处置数量超可用被拒', dis.status === 400 || dis.status === 409,
     `status=${dis.status} msg=${dis.message}`)
   const after = await currentOnHand(pool, product.id, warehouse.id)

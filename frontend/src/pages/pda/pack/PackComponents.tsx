@@ -1,8 +1,11 @@
 import { useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
+import { usePdaWriteAccess } from '@/hooks/usePdaWriteAccess'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import { ArrowLeft, CircleCheck, Package as PackageIcon, Printer, Trash2 } from 'lucide-react'
 import { qty as formatQty } from '@/lib/format'
 import { roundQuantity } from '@/lib/qtyStep'
+import { formatUnitTotalsSummary } from '@/lib/unitSummary'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
@@ -20,6 +23,7 @@ import type { SkuPackProgressRow } from './packHelpers'
 
 export function TaskSelectStep({ onSelect }: { onSelect: (t: WarehouseTask) => void }) {
   const navigate = useNavigate()
+  const canPack = usePdaWriteAccess(PERMISSIONS.WAREHOUSE_TASK_PACK)
   const isOnline = useNetworkStatus() === 'online'
   const { data, isLoading, isFetching, isError, refetch } = useQuery({
     queryKey: ['pda-pack-tasks'],
@@ -32,7 +36,7 @@ export function TaskSelectStep({ onSelect }: { onSelect: (t: WarehouseTask) => v
   return (
     <div className="flex min-h-screen flex-col bg-background">
       <PdaHeader
-        title="打包作业"
+        title={canPack ? '打包作业' : '装箱进度'}
         onBack={() => navigate('/pda')}
         right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />}
       />
@@ -58,6 +62,12 @@ export function TaskSelectStep({ onSelect }: { onSelect: (t: WarehouseTask) => v
               {tasks.map(task => {
                 const totalReq = roundQuantity(task.totalRequired ?? 0)
                 const itemCount = task.itemCount ?? 0
+                const qtySummary = formatUnitTotalsSummary(task.unitTotals, totalReq)
+                const footerText = itemCount > 0 && qtySummary
+                  ? `${itemCount} 种商品 · ${qtySummary}`
+                  : itemCount > 0
+                    ? `${itemCount} 种商品`
+                    : qtySummary || undefined
                 return (
                   <PdaTaskListCard
                     key={task.id}
@@ -75,15 +85,11 @@ export function TaskSelectStep({ onSelect }: { onSelect: (t: WarehouseTask) => v
                         )}
                       </>
                     }
-                    actionLabel="去打包 →"
+                    actionLabel={canPack ? '去打包 →' : '查看进度 →'}
                     title={task.customerName || '未知客户'}
                     meta={[task.warehouseName, task.saleOrderNo ? `销售单 ${task.saleOrderNo}` : null].filter(Boolean).join(' · ')}
                     remark={task.remark}
-                    footerLeft={
-                      itemCount > 0 || totalReq > 0
-                        ? `${itemCount} 种商品 · 共 ${formatQty(totalReq)} 件`
-                        : undefined
-                    }
+                    footerLeft={footerText}
                     time={task.createdAt}
                     onClick={() => onSelect(task)}
                   />
@@ -352,7 +358,7 @@ export function DoneBoxDetail({
   removingItemId: number | null
   onBack: () => void
   onRemoveItem: (item: PackageItem) => void
-  onPrintLabel: () => void
+  onPrintLabel?: () => void
   printingLabel: boolean
   onVoid: () => void
   voiding: boolean
@@ -407,16 +413,18 @@ export function DoneBoxDetail({
                 箱贴异常：{pkg.printStatus.errorMessage}
               </p>
             )}
-            <Button
-              size="pda"
-              variant="outline"
-              className="w-full"
-              onClick={onPrintLabel}
-              disabled={printingLabel}
-            >
-              <Printer className="h-4 w-4" aria-hidden="true" />
-              {printingLabel ? '打印中…' : '打印箱贴'}
-            </Button>
+            {onPrintLabel && (
+              <Button
+                size="pda"
+                variant="outline"
+                className="w-full"
+                onClick={onPrintLabel}
+                disabled={printingLabel}
+              >
+                <Printer className="h-4 w-4" aria-hidden="true" />
+                {printingLabel ? '打印中…' : '打印箱贴'}
+              </Button>
+            )}
             {canEdit && (
               <div className="flex justify-center">
                 <Button
@@ -521,7 +529,7 @@ export function UnprintedBoxesNotice({
           待处理箱：{boxes.map(pkg => `${pkg.barcode}（${pkg.printStatus?.label ?? '未生成箱贴'}）`).join('、')}
         </p>
       </div>
-      {awaitingJobIds.length > 0 && (
+      {onPrinted && awaitingJobIds.length > 0 && (
         <PdaManualPrintButton
           compact
           jobIds={awaitingJobIds}
@@ -529,10 +537,11 @@ export function UnprintedBoxesNotice({
           onPrinted={onPrinted}
         />
       )}
-      <p className="text-warning-ink">
-        处理办法：点上方打印按钮或点进该箱点击「打印箱贴」入队，或在 ERP「系统 → 条码打印查询 → 出库条码」补打；
-        若无出纸，请先启动绑定该打印机的极序 Flow 桌面端，客户端上线后会自动领取待派发任务。
-      </p>
+      {onPrinted && (
+        <p className="text-warning-ink">
+          可打印全部待打箱贴，或进入单箱明细点击「打印箱贴」。若未出纸，请确认绑定打印机的桌面端已启动。
+        </p>
+      )}
     </div>
   )
 }

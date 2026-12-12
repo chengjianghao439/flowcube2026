@@ -100,7 +100,7 @@ async function main() {
   }
 
   const fillReq = (boxId, sourceContainerId, k) =>
-    http.post(`/api/plastic-boxes/${boxId}/fill`, { token, headers: { 'X-Request-Key': k }, json: { sourceContainerId } })
+    http.post(`/api/plastic-boxes/${boxId}/fill`, { token, headers: pdaHeaders({ 'X-Request-Key': k }), json: { sourceContainerId } })
 
   const createdSales = []
 
@@ -150,18 +150,32 @@ async function main() {
     })
 
   const createdBins = []
+  async function freeBinIds() {
+    const bins = await http.get(`/api/sorting-bins/warehouse/${warehouse.id}`, { token })
+    assert.ok(bins.ok, `分拣格列表查询失败：${bins.status}`)
+    return new Set(bins.data.data
+      .filter(b => Number(b.status) === 1 && b.currentTaskId == null)
+      .map(b => Number(b.id)))
+  }
+
   async function ensureFreeBin() {
-    const list = await http.get(`/api/sorting-bins/warehouse/${warehouse.id}`, { token })
-    const free = (list.data?.data ?? []).find(b => Number(b.status) === 1)
-    if (free) return free
-    const code = `PC${String(randomRef('B')).replace(/[^A-Za-z0-9]/g, '').slice(-6)}`
-    const created = await http.post('/api/sorting-bins', {
-      token, json: { code, warehouseId: Number(warehouse.id), remark: 'pb-cancel' },
-    })
-    assert.ok(created.ok, `自建分拣格失败：${JSON.stringify(created.data).slice(0, 200)}`)
-    const id = Number(created.data.data.id)
-    createdBins.push(id)
-    return { id, code, status: 1 }
+    const warehouseId = Number(warehouse.id)
+    const pending = await http.get(`/api/warehouse-tasks/sorting-bin-pending?warehouseId=${warehouseId}&pageSize=1`, { token })
+    assert.ok(pending.ok, `查询待分格队列失败：${pending.status}`)
+    const queued = Number(pending.data.data.pagination.total)
+    assert.ok(Number.isSafeInteger(queued) && queued >= 0)
+    // 创建格位会立即给队首的旧任务补分。先满足同仓队列，再给本次销售留一格。
+    const needed = queued + 1 - (await freeBinIds()).size
+    if (needed <= 0) return
+    const prefix = 'C' + String(randomRef('B')).replace(/[^A-Za-z0-9]/g, '').slice(-4)
+    for (let from = 1; from <= needed; from += 100) {
+      const created = await http.post('/api/sorting-bins/batch', {
+        token, json: { warehouseId, prefix, from, to: Math.min(from + 99, needed) },
+      })
+      assert.ok(created.ok, `批量创建分拣格失败：${created.status}`)
+      createdBins.push(...created.data.data.map(bin => Number(bin.id)))
+    }
+    assert.ok((await freeBinIds()).size > 0, '原队列补分后应有可用的分拣格')
   }
 
   const readyApi = async (taskId) => {
@@ -196,7 +210,7 @@ async function main() {
 
   /** 真实链造「盒取 150 ⇒ 本任务锁定的新 I(150)」，任务停在拣货中(2) */
   async function taskWithPickLabel(qty) {
-    // 分拣格在**进入拣货(2)时**由 on-enter 动作分配：必须先备好空闲格，否则任务永远无格可用
+    // 后续操作需要扫码分拣，先确认队列补分后仍有空格。
     await ensureFreeBin()
     const src = await makeWholeContainer(qty)
     const box = await createEmptyBox()
@@ -265,8 +279,10 @@ async function main() {
       const adjustBody = { ...lastSaleBody, items: [{ ...lastSaleBody.items[0], quantity: 100 }] }
       const adjReq = await http.post(`/api/sale/${t.saleId}/adjustment-requests`, { token, json: adjustBody })
       assert.ok(adjReq.ok, `改单申请失败：${adjReq.status} ${JSON.stringify(adjReq.data).slice(0, 250)}`)
-      const adj = await http.post(`/api/warehouse-tasks/adjustment-requests/${adjReq.data.data.id}/approve`, { token, headers: pdaHeaders(), json: {} })
-      assert.ok(adj.ok, `改单失败：${adj.status} ${JSON.stringify(adj.data).slice(0, 250)}`)
+      const adjRep = await http.post(`/api/warehouse-tasks/adjustment-requests/${adjReq.data.data.id}/report-intercept`, { token, headers: pdaHeaders(), json: { interceptable: true } })
+      assert.ok(adjRep.ok, `PDA 回报可截停失败：${adjRep.status} ${JSON.stringify(adjRep.data).slice(0, 250)}`)
+      const adj = await http.post(`/api/sale/${t.saleId}/adjustment-requests/${adjReq.data.data.id}/confirm`, { token, json: {} })
+      assert.ok(adj.ok, `ERP 确认改单失败：${adj.status} ${JSON.stringify(adj.data).slice(0, 250)}`)
 
       const [tkAdj] = await dbQuery(pool, 'SELECT status, adjustment_requested_at FROM warehouse_tasks WHERE id=?', [t.taskId])
       console.log(`[INFO] 改单后 task.status=${tkAdj.status} adjustment_requested_at=${tkAdj.adjustment_requested_at}`)
@@ -311,7 +327,9 @@ async function main() {
       const incBody = { ...lastSaleBody, items: [{ ...lastSaleBody.items[0], quantity: 150 }] }
       const incReq = await http.post(`/api/sale/${t.saleId}/adjustment-requests`, { token, json: incBody })
       assert.ok(incReq.ok, `增量改单申请失败：${incReq.status} ${JSON.stringify(incReq.data).slice(0, 250)}`)
-      const inc = await http.post(`/api/warehouse-tasks/adjustment-requests/${incReq.data.data.id}/approve`, { token, headers: pdaHeaders(), json: {} })
+      const incRep = await http.post(`/api/warehouse-tasks/adjustment-requests/${incReq.data.data.id}/report-intercept`, { token, headers: pdaHeaders(), json: { interceptable: true } })
+      assert.ok(incRep.ok, `增量改单 PDA 回报失败：${incRep.status} ${JSON.stringify(incRep.data).slice(0, 250)}`)
+      const inc = await http.post(`/api/sale/${t.saleId}/adjustment-requests/${incReq.data.data.id}/confirm`, { token, json: {} })
       assert.ok(inc.ok, `增量改单失败：${inc.status} ${JSON.stringify(inc.data).slice(0, 250)}`)
 
       // 增量可能也产生待归还/待处理项：若有就逐条走确认
@@ -550,7 +568,9 @@ async function main() {
       const adjBody = { ...lastSaleBody, items: [{ ...lastSaleBody.items[0], quantity: 100 }] }
       const adjReq2 = await http.post(`/api/sale/${t.saleId}/adjustment-requests`, { token, json: adjBody })
       assert.ok(adjReq2.ok, `减量改单申请失败：${adjReq2.status} ${JSON.stringify(adjReq2.data).slice(0, 250)}`)
-      const adj = await http.post(`/api/warehouse-tasks/adjustment-requests/${adjReq2.data.data.id}/approve`, { token, headers: pdaHeaders(), json: {} })
+      const adjRep2 = await http.post(`/api/warehouse-tasks/adjustment-requests/${adjReq2.data.data.id}/report-intercept`, { token, headers: pdaHeaders(), json: { interceptable: true } })
+      assert.ok(adjRep2.ok, `减量改单 PDA 回报失败：${adjRep2.status} ${JSON.stringify(adjRep2.data).slice(0, 250)}`)
+      const adj = await http.post(`/api/sale/${t.saleId}/adjustment-requests/${adjReq2.data.data.id}/confirm`, { token, json: {} })
       assert.ok(adj.ok, `减量改单失败：${adj.status} ${JSON.stringify(adj.data).slice(0, 250)}`)
 
       const pending = await http.get('/api/warehouse-tasks/adjustments/pending', { token })
@@ -711,7 +731,14 @@ async function main() {
     }
     console.log(`[INFO] 自建销售夹具 ${createdSales.length} 笔，收尾核对通过 ${cleaned} 笔，失败 ${createdSales.length - cleaned} 笔`)
 
+    // 自动补给原队列的分拣格随对应任务释放，不干预其他任务。
+    let free = new Set()
+    if (createdBins.length) {
+      try { free = await freeBinIds() }
+      catch (e) { failed++; console.error(`[FAIL] 收尾核对空闲分拣格失败：${e.message}`) }
+    }
     for (const binId of createdBins) {
+      if (!free.has(binId)) continue
       try {
         const r = await http.delete(`/api/sorting-bins/${binId}`, { token })
         if (!r.ok) console.warn(`[WARN] 收尾：自建分拣格 ${binId} 未删除、保留原状：${r.status}`)

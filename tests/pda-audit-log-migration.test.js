@@ -33,6 +33,7 @@ function auditFixture(fail = false) {
     '../../utils/warehouseScope': { scopeFilter: () => ({ sql: '', params: [] }), assertInScope: noop },
     '../../utils/sqlIdentifier': require('../backend/src/utils/sqlIdentifier'),
     '../../engine/containerEngine': {}, '../../constants/warehouseTaskStatus': {},
+    '../warehouse-tasks/warehouse-tasks.sorting-bin': { autoAssignAfterCommit() { throw Error('审计日志不得分配分拣格') } },
     '../warehouse-tasks/warehouse-tasks.service': {}, '../warehouse-tasks/warehouse-task-events.service': {},
     '../warehouse-tasks/warehouse-tasks.helpers': {}, '../../utils/operationRequest': {},
     '../warehouse-tasks/strategies/pick-strategies': require('../backend/src/modules/warehouse-tasks/strategies/pick-strategies'),

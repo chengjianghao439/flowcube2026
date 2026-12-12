@@ -127,7 +127,7 @@ test('拣货完成展示任务号并进入分拣复核，提示仍需扫码货�
   await confirmed('warehouse.ready.42', { taskId: 42 })
   expect(host.textContent).toContain('WT042'); expect(host.textContent).toContain('分拣格')
   expect(button('返回任务列表')).toBeTruthy(); await click('去分拣复核')
-  expect(host.querySelector('output')?.textContent).toBe('/pda/sort?taskId=42')
+  expect(host.querySelector('output')?.textContent).toBe('/pda/sort')
 })
 test('分拣确认真实任务后可进入该任务复核，继续扫码保持原模式', async () => {
   state.taskStatus = 4; await mount('sort')

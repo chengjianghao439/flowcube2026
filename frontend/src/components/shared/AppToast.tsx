@@ -19,7 +19,7 @@ import { useState, useCallback, useEffect, memo, useRef } from 'react'
 import * as Toast from '@radix-ui/react-toast'
 import { CheckCircle2, XCircle, AlertTriangle, X } from 'lucide-react'
 import { cn } from '@/lib/utils'
-import { _registerToastFn, type ToastType } from '@/lib/toast'
+import { _registerToastFn, _unregisterToastFn, type ToastType } from '@/lib/toast'
 
 // ─── 类型 ─────────────────────────────────────────────────────────────────────
 
@@ -73,11 +73,9 @@ const MAX_TOASTS = 5
 
 const ToastInstance = memo(function ToastInstance({
   t,
-  placement,
   onRequestClose,
 }: {
   t: ToastItem
-  placement: 'desktop' | 'pda'
   onRequestClose: (id: string) => void
 }) {
   const s = STYLES[t.type]
@@ -125,8 +123,7 @@ const ToastInstance = memo(function ToastInstance({
             type="button"
             aria-label="关闭提示"
             className={cn(
-              'ml-auto flex shrink-0 items-center justify-center rounded-[6px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-              placement === 'pda' ? '-mr-2 -my-2 min-h-11 min-w-11' : '-mr-1 -mt-0.5 h-6 w-6',
+              'ml-auto -mr-1 -mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
               s.close,
             )}
           >
@@ -152,7 +149,7 @@ const ToastInstance = memo(function ToastInstance({
 
 // ─── 组件 ──────────────────────────────────────────────────────────────────────
 
-export function AppToast({ placement = 'desktop' }: { placement?: 'desktop' | 'pda' }) {
+export function AppToast() {
   const [toasts, setToasts] = useState<ToastItem[]>([])
 
   const addToast = useCallback((type: ToastType, message: string, duration = 3000) => {
@@ -174,13 +171,13 @@ export function AppToast({ placement = 'desktop' }: { placement?: 'desktop' | 'p
         return [...rest, { ...dup, duration: Math.max(dup.duration, duration) }]
       }
       const next = [...prev, { id, type, message, duration, open: true }]
-      if (placement === 'pda') return next.slice(-1)
       return next.length > MAX_TOASTS ? next.slice(next.length - MAX_TOASTS) : next
     })
-  }, [placement])
+  }, [])
 
   useEffect(() => {
     _registerToastFn(addToast)
+    return () => _unregisterToastFn(addToast)
   }, [addToast])
 
   const handleRemove = useCallback((id: string) => {
@@ -191,15 +188,10 @@ export function AppToast({ placement = 'desktop' }: { placement?: 'desktop' | 'p
   return (
     <Toast.Provider swipeDirection="right" duration={Infinity}>
       {toasts.map(t => (
-        <ToastInstance key={t.id} t={t} placement={placement} onRequestClose={handleRemove} />
+        <ToastInstance key={t.id} t={t} onRequestClose={handleRemove} />
       ))}
 
-      <Toast.Viewport className={cn(
-        'flex flex-col gap-2 outline-none',
-        placement === 'pda'
-          ? 'fixed top-[calc(1rem+env(safe-area-inset-top,0px))] left-1/2 z-50 w-[calc(100vw-2rem)] max-w-[320px] -translate-x-1/2 [&_.fc-toast]:w-full'
-          : 'desktop-toast-viewport absolute top-2 right-4 z-[var(--desktop-layer-toast,35)] max-w-[calc(100vw-2rem)] [&_.fc-toast]:max-w-full',
-      )} />
+      <Toast.Viewport className="desktop-toast-viewport absolute top-2 right-4 z-[var(--desktop-layer-toast,35)] flex max-w-[calc(100vw-2rem)] flex-col gap-2 outline-none [&_.fc-toast]:max-w-full" />
     </Toast.Provider>
   )
 }

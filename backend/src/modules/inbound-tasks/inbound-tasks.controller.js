@@ -60,7 +60,7 @@ function normalizeStatusParam(raw) {
 
 const list = async (req, res, next) => {
   try {
-    const { page = 1, pageSize = 20, keyword = '', status, productId, warehouseId, operatorId, startDate, endDate, remark, supplierId } = req.query
+    const { page = 1, pageSize = 20, keyword = '', status, productId, warehouseId, operatorId, startDate, endDate, remark, supplierId, submittedOnly } = req.query
     const data = await svc.findAll({
       page: +page, pageSize: +pageSize, keyword,
       status: normalizeStatusParam(status),
@@ -71,6 +71,7 @@ const list = async (req, res, next) => {
       endDate: endDate || null,
       remark: remark || null,
       supplierId: supplierId ? +supplierId : null,
+      submittedOnly: submittedOnly === '1' || submittedOnly === 'true',
       scopeWarehouseIds: effectiveScopeOf(req),
     })
     if (data && Array.isArray(data.list)) {
@@ -187,10 +188,44 @@ const cancel = async (req, res, next) => {
   } catch (e) { next(e) }
 }
 
+const voidPending = async (req, res, next) => {
+  try {
+    return successResponse(res, await svc.listVoidPendingTasks(effectiveScopeOf(req)))
+  } catch (e) { next(e) }
+}
+
+const requestVoidReceipt = async (req, res, next) => {
+  try {
+    const operator = getOperatorFromRequest(req)
+    const data = sanitizeInboundTask(await svc.requestVoidReceipt(+req.params.id, { reason: req.body?.reason ?? null }, operator, req.user?.warehouseIds ?? null), req)
+    return successResponse(res, data, '已发起撤回收货申请，待 PDA 逐箱扫码核实后生效')
+  } catch (e) { next(e) }
+}
+
+const cancelVoidReceiptRequest = async (req, res, next) => {
+  try {
+    const operator = getOperatorFromRequest(req)
+    const data = sanitizeInboundTask(await svc.cancelVoidReceiptRequest(+req.params.id, operator, req.user?.warehouseIds ?? null), req)
+    return successResponse(res, data, '已取消撤回收货申请')
+  } catch (e) { next(e) }
+}
+
+const verifyVoidContainer = async (req, res, next) => {
+  try {
+    const operator = getOperatorFromRequest(req)
+    const data = await svc.verifyVoidContainer(+req.params.id, { barcode: req.body?.barcode }, operator, {
+      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      pdaWarehouseId: req.pda?.warehouseId ?? null,
+      deviceId: req.pda?.deviceId ?? null,
+    })
+    return successResponse(res, data, data.allVerified ? '全部待撤回容器已核实，可确认撤回' : '容器已核实')
+  } catch (e) { next(e) }
+}
+
 const voidReceipt = async (req, res, next) => {
   try {
     const operator = getOperatorFromRequest(req)
-    const data = sanitizeInboundTask(await svc.voidReceipt(+req.params.id, operator, req.user?.warehouseIds ?? null), req)
+    const data = sanitizeInboundTask(await svc.voidReceipt(+req.params.id, operator, req.user?.warehouseIds ?? null, { pdaWarehouseId: req.pda?.warehouseId ?? null }), req)
     return successResponse(res, data, '已撤回收货，恢复为待收货')
   } catch (e) { next(e) }
 }
@@ -203,4 +238,4 @@ const closeReceiving = async (req, res, next) => {
   } catch (e) { next(e) }
 }
 
-module.exports = { pendingContainers, list, purchaseItems, create, detail, editContext, editPurchaseItems, update, submit, reprint, containers, receive, putaway, cancel, voidReceipt, closeReceiving }
+module.exports = { pendingContainers, voidPending, list, purchaseItems, create, detail, editContext, editPurchaseItems, update, submit, reprint, containers, receive, putaway, cancel, requestVoidReceipt, cancelVoidReceiptRequest, verifyVoidContainer, voidReceipt, closeReceiving }
