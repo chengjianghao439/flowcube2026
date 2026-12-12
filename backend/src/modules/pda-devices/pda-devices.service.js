@@ -5,6 +5,8 @@ const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { beijingTodayYmd } = require('../../utils/backendTime')
 const { scopeFilter, assertBoundWarehouseInScope } = require('../../utils/warehouseScope')
+const { withTransaction } = require('../../utils/tx')
+const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 
 const STATUS = Object.freeze(['active', 'disabled', 'retired'])
 
@@ -50,15 +52,14 @@ async function findAll({ page = 1, pageSize = 20, keyword = '', status = null, w
   pageSize = normalized.pageSize
   const { offset } = normalized
   const params = []
-  let where = '1=1'
+  let where = 'd.deleted_at IS NULL'
   if (keyword) {
     where += ' AND (d.device_code LIKE ? OR d.device_name LIKE ?)'
     params.push(`%${keyword}%`, `%${keyword}%`)
   }
   if (status) { where += ' AND d.status = ?'; params.push(status) }
   if (warehouseId) { where += ' AND d.warehouse_id = ?'; params.push(warehouseId) }
-  // 未绑仓库的设备（warehouse_id IS NULL）对受限用户不可见：它能在任何仓作业，
-  // 只应由不限仓的管理员处置
+  // 共用设备由不限仓管理者维护。操作员在 PDA 选仓，不因此获得设备管理权。
   const scope = scopeFilter(scopeWarehouseIds, 'd.warehouse_id')
   if (scope.sql) { where += scope.sql; params.push(...scope.params) }
 
@@ -86,7 +87,7 @@ async function findById(id, scopeWarehouseIds = null, db = pool) {
               WHERE s.device_id = d.id AND s.revoked_at IS NULL AND s.expires_at > NOW()) AS active_sessions
        FROM pda_devices d
        LEFT JOIN inventory_warehouses w ON w.id = d.warehouse_id
-      WHERE d.id = ?`,
+      WHERE d.id = ? AND d.deleted_at IS NULL`,
     [id],
   )
   if (!row) throw new AppError('PDA 设备不存在', 404)
@@ -107,12 +108,12 @@ async function assertWarehouseExists(warehouseId, conn = pool) {
  * 登记一台新设备。返回值里带 secret 明文——这是它唯一一次出现的地方，
  * 前端负责展示成二维码让现场扫，关掉就再也拿不到了。
  */
-async function create({ deviceName, warehouseId = null, scopeWarehouseIds = null }) {
+async function create({ deviceName, warehouseId, scopeWarehouseIds = null }) {
   const name = String(deviceName || '').trim()
   if (!name) throw new AppError('设备名称不能为空', 400)
-  const whId = warehouseId != null ? Number(warehouseId) : null
-  if (!Number.isSafeInteger(whId) || whId <= 0) {
-    throw new AppError('PDA 设备必须绑定具体仓库', 400, 'PDA_DEVICE_WAREHOUSE_REQUIRED')
+  const whId = warehouseId === null ? null : Number(warehouseId)
+  if (whId !== null && (!Number.isSafeInteger(whId) || whId <= 0)) {
+    throw new AppError('请选择所属仓库或不限仓作业', 400, 'PDA_DEVICE_WAREHOUSE_REQUIRED')
   }
   assertBoundWarehouseInScope(scopeWarehouseIds, whId, 'PDA 设备')
   await assertWarehouseExists(whId)
@@ -136,9 +137,8 @@ async function update(id, { deviceName, warehouseId, scopeWarehouseIds = null })
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    // 注意：pda_devices **没有 deleted_at 列**（与其它主数据表不同），这里不要照抄 deleted_at 过滤
     const [[row]] = await conn.query(
-      'SELECT id, device_name, warehouse_id FROM pda_devices WHERE id = ? FOR UPDATE',
+      'SELECT id, device_name, warehouse_id FROM pda_devices WHERE id = ? AND deleted_at IS NULL FOR UPDATE',
       [id],
     )
     if (!row) throw new AppError('PDA 设备不存在', 404)
@@ -149,8 +149,8 @@ async function update(id, { deviceName, warehouseId, scopeWarehouseIds = null })
     const whId = warehouseId !== undefined
       ? (warehouseId != null ? Number(warehouseId) : null)
       : (row.warehouse_id != null ? Number(row.warehouse_id) : null)
-    if (!Number.isSafeInteger(whId) || whId <= 0) {
-      throw new AppError('PDA 设备必须绑定具体仓库，不可改为不限仓', 400, 'PDA_DEVICE_WAREHOUSE_REQUIRED')
+    if (whId !== null && (!Number.isSafeInteger(whId) || whId <= 0)) {
+      throw new AppError('请选择所属仓库或不限仓作业', 400, 'PDA_DEVICE_WAREHOUSE_REQUIRED')
     }
     // 改绑仓库同样受限：不能把设备挪到自己管不着的仓
     assertBoundWarehouseInScope(scopeWarehouseIds, whId, 'PDA 设备')
@@ -200,10 +200,8 @@ async function setStatus(id, status, scopeWarehouseIds = null) {
   // 状态与「吊销会话」必须同事务（2026-09-18 审计 [34]）：原先是两条 autocommit 语句，
   // 状态已改成 disabled 而吊销失败时旧票据仍然可用，设备照样能作业——安全闸门形同虚设。
   // 与 [10] 的「改绑仓 + 吊销」是同一种错法，修法也一致：单事务 + 行锁 + 复用同一 conn。
-  const conn = await pool.getConnection()
-  try {
-    await conn.beginTransaction()
-    const [locked] = await conn.query('SELECT id, warehouse_id FROM pda_devices WHERE id = ? FOR UPDATE', [id])
+  return withTransaction(async conn => {
+    const [locked] = await conn.query('SELECT id, warehouse_id FROM pda_devices WHERE id = ? AND deleted_at IS NULL FOR UPDATE', [id])
     // 行锁即存在性校验（findById 之后被删掉时这里就是空集）。
     // 这里**不能**改成校验 UPDATE 的 affectedRows：mysql2 没开 CLIENT_FOUND_ROWS，
     // 把状态设成与当前相同的值（重复点「停用」）affectedRows 就是 0，会被误判成 404。
@@ -213,14 +211,9 @@ async function setStatus(id, status, scopeWarehouseIds = null) {
     let revoked = 0
     // 非 active 一律吊销（不管状态值有没有变化）：接口说「已停用」，就不允许还存在可用票据
     if (status !== 'active') revoked = await revokeSessions(id, `设备状态改为 ${status}`, conn)
-    await conn.commit()
-    return { ...await findById(id, scopeWarehouseIds), revokedSessions: revoked }
-  } catch (e) {
-    await conn.rollback()
-    throw e
-  } finally {
-    conn.release()
-  }
+    const device = await findById(id, scopeWarehouseIds, conn)
+    return { ...device, revokedSessions: revoked }
+  }, { pool })
 }
 
 /** 重置密钥：旧密钥立即作废，同时吊销全部票据，现场必须拿新二维码重新绑定 */
@@ -230,7 +223,7 @@ async function resetSecret(id, scopeWarehouseIds = null) {
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    const [[row]] = await conn.query('SELECT id, warehouse_id FROM pda_devices WHERE id=? FOR UPDATE', [id])
+    const [[row]] = await conn.query('SELECT id, warehouse_id FROM pda_devices WHERE id=? AND deleted_at IS NULL FOR UPDATE', [id])
     if (!row) throw new AppError('PDA 设备不存在', 404)
     assertBoundWarehouseInScope(scopeWarehouseIds, row.warehouse_id, 'PDA 设备')
     await conn.query('UPDATE pda_devices SET secret_hash=? WHERE id=?', [hash, id])
@@ -241,6 +234,37 @@ async function resetSecret(id, scopeWarehouseIds = null) {
   } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
 }
 
+async function remove(id, { userId, scopeWarehouseIds, requestKey }) {
+  const key = String(requestKey || '').trim()
+  if (!key || key.length > 80) throw new AppError('删除设备需要有效的请求键', 400, 'REQUEST_KEY_REQUIRED')
+  return withTransaction(async conn => {
+    // 保留已删行供同键重试，在回放前按原设备仓重新核对当前权限。
+    const [[row]] = await conn.query(
+      'SELECT warehouse_id, status, deleted_at FROM pda_devices WHERE id = ? FOR UPDATE', [id],
+    )
+    if (!row) throw new AppError('PDA 设备不存在', 404)
+    assertBoundWarehouseInScope(scopeWarehouseIds, row.warehouse_id, 'PDA 设备')
+    const resource = { resourceType: 'pda_device', resourceId: id }
+    const operation = await beginResourceOperationRequest(conn, {
+      action: 'pdaDevice.delete', requestKey: key, userId, ...resource,
+    })
+    if (operation.replay) return operation.responseData
+    if (row.deleted_at) throw new AppError('PDA 设备不存在', 404)
+    if (row.status !== 'disabled') throw new AppError('只能删除已停用的 PDA 设备', 409, 'PDA_DEVICE_NOT_DISABLED')
+    await conn.query('UPDATE pda_devices SET deleted_at = NOW() WHERE id = ?', [id])
+    await revokeSessions(id, '删除设备', conn)
+    const data = { id }
+    await completeOperationRequest(conn, operation, { data, message: '设备已删除', ...resource })
+    return data
+  })
+}
+
+async function assertDeleteReceiptScope(id, scopeWarehouseIds) {
+  const [[row]] = await pool.query('SELECT warehouse_id FROM pda_devices WHERE id = ? AND deleted_at IS NOT NULL', [id])
+  if (!row) throw new AppError('PDA 设备删除记录不存在', 404)
+  assertBoundWarehouseInScope(scopeWarehouseIds, row.warehouse_id, 'PDA 设备')
+}
+
 module.exports = {
   findAll,
   findById,
@@ -248,5 +272,7 @@ module.exports = {
   update,
   setStatus,
   resetSecret,
+  remove,
+  assertDeleteReceiptScope,
   revokeSessions,
 }

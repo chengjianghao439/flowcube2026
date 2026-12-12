@@ -9,7 +9,7 @@ const PRINTER_BINDINGS_QUERY_KEY = 'printer-bindings'
 export type BindingMap = Record<string, { print_type: string; printer_code: string; printer_name: string }>
 type PrinterBindingsPayload = {
   defaultBindings: BindingMap
-  routes: Array<Record<string, unknown>>
+  routes: Array<{ printer_id: number; warehouse_id: number; print_type: string; area_ids: number[] | null }>
 }
 
 export function getPrinterBindingsApi() {
@@ -25,6 +25,22 @@ function unbindPrinterApi(type: string, config?: Parameters<typeof apiClient.del
 function canReadPrinterBindings() {
   const { token, user } = useAuthStore.getState()
   return Boolean(token && user && hasPermission(user.permissions, PERMISSIONS.PRINT_PRINTER_VIEW, user.roleId))
+}
+
+export function usePrinterRoutes(ownerKey: string) {
+  const user = useAuthStore(s => s.user)
+  return useQuery({
+    queryKey: [PRINTER_BINDINGS_QUERY_KEY, 'routes', user?.id, ownerKey],
+    enabled: canReadPrinterBindings(),
+    queryFn: async () => {
+      const routes = canReadPrinterBindings() ? (await getPrinterBindingsApi())?.routes : undefined
+      // 旧版返回的用途仍可读。缺少完整路由列表时绝不能把它当作没有绑定。
+      if (!Array.isArray(routes) || routes.some(row => !row || !Number.isSafeInteger(row.printer_id)
+        || row.printer_id < 1 || !Number.isSafeInteger(row.warehouse_id) || row.warehouse_id < 0
+        || typeof row.print_type !== 'string' || !row.print_type)) throw Error('打印用途数据不完整')
+      return routes
+    },
+  })
 }
 
 export function usePrinterBindings() {

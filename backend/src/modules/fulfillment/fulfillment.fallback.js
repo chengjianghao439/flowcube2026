@@ -4,7 +4,7 @@ const BATCH_SIZE = 25
 
 function createFallbackScanner(now = Date.now) {
   const byType = new Map()
-  const scan = { running: false, lastStartedAt: null, lastCompletedAt: null, lastSuccessfulAt: null, lastFailureAt: null, failures: 0 }
+  const scan = { running: false, lastStartedAt: null, lastCompletedAt: null, lastDurationMs: null, lastSuccessfulAt: null, lastFailureAt: null, failures: 0 }
 
   function stats() {
     return { ...scan, types: Object.fromEntries(Array.from(byType, ([type, progress]) => [type, { ...progress }])) }
@@ -47,6 +47,7 @@ function createFallbackScanner(now = Date.now) {
         }
       }
       scan.lastCompletedAt = now()
+      scan.lastDurationMs = Math.max(0, scan.lastCompletedAt - scan.lastStartedAt)
       if (scan.failures === failuresBefore) scan.lastSuccessfulAt = scan.lastCompletedAt
     } finally {
       scan.running = false

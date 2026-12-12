@@ -297,6 +297,7 @@ async function enqueuePrintLabel(id, { userId = null, scopeWarehouseIds = null }
   const job = await enqueueLocationLabelJob({
     locationId: id,
     createdBy: userId,
+    scopeWarehouseIds,
   })
   if (!job) return null
   return {

@@ -44,13 +44,19 @@ export interface AccountTransaction {
 }
 
 export const getAccountsApi = (p: object = {}) =>
-  client.get<{ list: FinanceAccount[]; summary: { totalBalance:number; accountCount:number }; pagination: unknown }>(
+  client.get<{ list: FinanceAccount[]; summary: { totalBalance:number; accountCount:number }; pagination: unknown; fundRequestVersion?: number }>(
     '/finance/accounts', { params: p })
 
 /** 收付款弹窗的账户下拉：只返回启用的 */
 export const getActiveAccountsApi = (config: import('axios').AxiosRequestConfig = {}) => client.get<FinanceAccount[]>('/finance/accounts/active', config)
 
-export const createAccountApi = (d: object) => client.post<{ id:number; code:string }>('/finance/accounts', d)
+const fundConfig = (requestKey: string) => ({
+  headers: withRequestKeyHeaders(requestKey), automaticReplay: false as const, skipGlobalError: true,
+})
+// 外层不含任何旧表单必填字段，旧版服务会在写入前拒绝。
+const fundBody = (payload: object) => ({ fundRequestVersion: 1, payload })
+export const createAccountApi = (d: object, requestKey: string) =>
+  client.post<{ id:number; code:string }>('/finance/accounts', fundBody(d), fundConfig(requestKey))
 export const updateAccountApi = (id: number, d: object) => client.put<unknown>(`/finance/accounts/${id}`, d)
 export const deleteAccountApi = (id: number) => client.delete<unknown>(`/finance/accounts/${id}`)
 
@@ -65,10 +71,10 @@ export const checkAccountsConsistencyApi = () =>
   client.get<{ healthy: boolean; accounts: Array<{ id: number; name: string; storedBalance: number; computedBalance: number; diff: number }> }>('/finance/accounts/consistency')
 
 export const createFundTransferApi = (d: { fromAccountId: number; toAccountId: number; amount: number; happenedAt?: string; remark?: string }, requestKey: string) =>
-  client.post<{ transferNo: string; amount: number }>('/finance/transfers', d, { headers: withRequestKeyHeaders(requestKey) })
+  client.post<{ transferNo: string; amount: number; outTransactionId: number; inTransactionId: number }>('/finance/transfers', fundBody(d), fundConfig(requestKey))
 
 export const createOtherFundTransactionApi = (d: { accountId: number; direction: 1 | 2; amount: number; counterpartAccountCode?: string; happenedAt?: string; partyName?: string; remark?: string }, requestKey: string) =>
-  client.post<{ bizNo: string; amount: number }>('/finance/other-transactions', d, { headers: withRequestKeyHeaders(requestKey) })
+  client.post<{ id: number; bizNo: string; balanceAfter: number }>('/finance/other-transactions', fundBody(d), fundConfig(requestKey))
 
 /** 账户流水。不传 accountId = 查全部账户（资金流水页的默认形态） */
 export const getAccountTransactionsApi = (p: { accountId?: number; bizType?: string; direction?: string; startDate?: string; endDate?: string; keyword?: string; page?: number; pageSize?: number }, config: import('axios').AxiosRequestConfig = {}) =>

@@ -1,9 +1,11 @@
 const { pdaSessionOptional } = require('../../middleware/pdaSession')
 const { isSplitAction } = require('../inventory/inventory.split-receipt')
 const { isPlasticBoxAction } = require('../plastic-boxes/plastic-boxes.receipt')
+const { isStockcheckWorkAction } = require('../stockcheck/stockcheck.work-receipt')
 const optional = pdaSessionOptional()
-const needsDevice = action => isSplitAction(action) || isPlasticBoxAction(action) || String(action ?? '').startsWith('warehouse.adjustment-')
-// 只对明确的库存拆分/散件盒领域查询核设备；宽前缀由controller匹配后补核。
+const needsDevice = action => isSplitAction(action) || isPlasticBoxAction(action)
+  || isStockcheckWorkAction(action) || String(action ?? '').startsWith('warehouse.adjustment-')
+// 明确的现场动作先核设备，宽前缀由 controller 按实际命中动作补核。
 function splitReceiptDevice(req, res, next) {
   if (!needsDevice(req.query.action)) return next()
   optional(req, res, error => { if (!error) req.splitDeviceChecked = true; next(error) })

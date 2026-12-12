@@ -226,7 +226,9 @@ async function main() {
     return { ...sale, box, boxBarcode, newI }
   }
 
+  let unbindPrint
   try {
+    unbindPrint = await require('./helpers/printClientIdentity').bindSmokePrintUse(ctx, 'pick_label')
     // ── B4-S1 取消整份 150：货在新 I 上、不回盒、库存守恒、留痕 ────────────────
     await check('取消整份 150：新 I 解锁、货不回盒、库存不变、留痕、任务取消', async () => {
       const t = await taskWithPickLabel(150)
@@ -423,6 +425,7 @@ async function main() {
       })
       assert.ok(rep.ok, `旧码补打应成功（仍锁定于本任务）：${rep.status} ${JSON.stringify(rep.data).slice(0, 220)}`)
       const repJobId = Number(rep.data?.data?.id)
+      assert.ok(rep.data?.data?.queued && repJobId > 0, '原取货标签应进入本仓取货标签队列')
       const [repJob] = await dbQuery(pool, 'SELECT id, status, job_type FROM print_jobs WHERE id=?', [repJobId])
       console.log(`[INFO] 补打记录 job=${repJobId} jobType=${repJob?.job_type} status=${repJob?.status}（成功入队≠实际出纸）`)
       assert.ok(repJob, '补打应留下打印记录')
@@ -751,6 +754,7 @@ async function main() {
       try { await releaseOwnPackageLabelPrinter(ownPrint, { http, token, assert }) }
       catch (e) { failed++; console.error(`[FAIL] 收尾释放自建打印前提失败：${e.message}`) }
     }
+    try { await unbindPrint?.() } catch (e) { failed++; console.error('[FAIL] 本次打印用途清理失败', e.message) }
     try { await close() } catch (e) { failed++; console.error(`[FAIL] 关闭测试服务/连接池失败：${e.message}`) }
     try { await require('../backend/src/config/db').pool.end() } catch (e) { failed++; console.error(`[FAIL] 关闭全局连接池失败：${e.message}`) }
   }

@@ -373,7 +373,7 @@ test('真实split路由保留写权限并委派原键、完整body、设备仓�
   await assert.rejects(invoke({ ...req, headers: { 'x-client': 'pda' } }), e => e.statusCode === 403 && e.code === 'PDA_SESSION_REQUIRED'); assert.equal(delegated.length, 1)
   const statusRouter = load('modules/system/system.routes.js', {
     express: require('../backend/node_modules/express'), zod: require('../backend/node_modules/zod'),
-    './system.controller': { requestStatus() {}, reportError() {} }, '../../middleware/auth': { authMiddleware() {}, requirePermission() { throw new Error('本人查询不得要求执行权') } }, './system.split-device': f.gate,
+    './system.controller': { requestStatus() {}, reportError() {}, clientCapabilities() {}, runtimeStats() {} }, '../../middleware/auth': { authMiddleware() {}, requirePermission() { throw new Error('本人查询不得要求执行权') } }, './system.split-device': f.gate,
   })
   assert.ok(statusRouter.stack.some(layer => layer.route?.path === '/request-status/:key'))
 })

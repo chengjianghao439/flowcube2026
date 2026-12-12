@@ -451,9 +451,9 @@ body:has(.desktop-shell-sample) .fc-icon-tooltip[data-state="delayed-open"] { an
   .desktop-shell-sample .desktop-tabs { padding-top:1px; }
   .desktop-shell-sample .desktop-toast-viewport { right:auto; left:50%; translate:-50% 0; }
 }
-@media (min-width:1024px) and (max-width:1180px) {
+@media (min-width:960px) and (max-width:1180px) {
   .desktop-shell-sample .desktop-topbar { column-gap:8px; padding-inline:12px; }
-  .desktop-shell-sample .desktop-nav { order:0; width:auto; flex:1 1 560px; }
+  .desktop-shell-sample .desktop-nav { order:0; width:auto; flex:1 1 510px; }
   .desktop-shell-sample .desktop-nav nav { gap:1px; padding-bottom:0; }
   .desktop-shell-sample .desktop-nav nav > a,
   .desktop-shell-sample .desktop-nav nav > div > button { padding-inline:4px; font-size:12px; white-space:nowrap; }
@@ -462,6 +462,12 @@ body:has(.desktop-shell-sample) .fc-icon-tooltip[data-state="delayed-open"] { an
   .desktop-shell-sample .desktop-search .fc-global-search-input { width:128px; padding-inline:8px; }
   .desktop-shell-sample .desktop-tools .desktop-user-name { max-width:84px; overflow-wrap:anywhere; }
   .desktop-shell-sample .desktop-tools .desktop-user-role { display:none; }
+}
+@media (min-width:960px) and (max-width:1099px) {
+  .desktop-shell-sample .desktop-tools .desktop-user-name { display:none; }
+  .desktop-shell-sample .desktop-tools { gap:4px; padding-left:6px; }
+  .desktop-shell-sample .desktop-nav nav > a,
+  .desktop-shell-sample .desktop-nav nav > div > button { padding-inline:3px; }
 }
 @media (max-width:1100px) {
   .desktop-workspace :is(.desktop-form-fields,.desktop-document-facts) { grid-template-columns:repeat(2,minmax(0,1fr)); }
@@ -833,4 +839,35 @@ body:has(.desktop-shell-sample) :is(.desktop-shell-sample,.fc-dialog,.fc-app-dia
   overflow-wrap:normal;
 }
 
+}
+
+/* 仅订单列表按实测可用空间启用；选择列、极窄窗口和重新排过的边列仍可完整滚动。 */
+.desktop-workspace [data-pinned-edges] > table {
+  border-collapse:separate;
+  border-spacing:0;
+}
+.desktop-workspace [data-pinned-edges] > table > thead > tr > th {
+  isolation:isolate;
+  border-bottom:1px solid hsl(var(--border));
+}
+.desktop-workspace [data-pinned-edges] > table > tbody > tr.border-b:not(:last-child) > td {
+  border-bottom:1px solid hsl(var(--border)/.7);
+}
+.desktop-workspace [data-pinned-edges] > table > :is(thead,tbody) > tr > :is(th,td)[data-column-key]:is(:first-child,:last-child) {
+  position:sticky;
+  z-index:2;
+}
+.desktop-workspace [data-pinned-edges] > table > thead > tr > th[data-column-key]:is(:first-child,:last-child) {
+  z-index:6;
+}
+.desktop-workspace [data-pinned-edges] > table > tbody > tr > td[data-column-key]:is(:first-child,:last-child) {
+  background-color:var(--desktop-row-surface,hsl(var(--card)));
+}
+.desktop-workspace [data-pinned-edges] [data-column-key]:first-child {
+  left:0;
+  box-shadow:1px 0 hsl(var(--border));
+}
+.desktop-workspace [data-pinned-edges] [data-column-key]:last-child {
+  right:0;
+  box-shadow:-1px 0 hsl(var(--border));
 }

@@ -120,13 +120,22 @@ function hasSameOriginPackagedDefault(): boolean {
 
 const HEALTH_PROBE_TIMEOUT_MS = 5000
 
-function fetchWithTimeout(url: string, init: RequestInit, timeoutMs = HEALTH_PROBE_TIMEOUT_MS): Promise<Response> {
-  if (typeof AbortController === 'undefined') return fetch(url, init)
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
-  return fetch(url, { ...init, signal: controller.signal }).finally(() => clearTimeout(timer))
+async function readHealth(origin: string): Promise<boolean> {
+  const controller = typeof AbortController === 'undefined' ? null : new AbortController()
+  const timer = controller ? setTimeout(() => controller.abort(), HEALTH_PROBE_TIMEOUT_MS) : null
+  try {
+    const res = await fetch(`${origin}/api/health`, {
+      method: 'GET', cache: 'no-store', signal: controller?.signal,
+    })
+    return res.ok && isHealthyApiPayload(await res.json() as HealthPayload)
+  } catch {
+    return false
+  } finally {
+    if (timer != null) clearTimeout(timer)
+  }
 }
 
+const pendingProbes = new Map<string, Promise<boolean>>()
 let lastOriginProbe: { origin: string; ok: boolean; at: number } | null = null
 
 export function getRecentOriginProbe(origin: string, maxAgeMs = 10_000): boolean | null {
@@ -139,39 +148,20 @@ export function getRecentOriginProbe(origin: string, maxAgeMs = 10_000): boolean
 export function probeErpApiOrigin(origin: string): Promise<boolean> {
   const o = normalizeApiBase(origin)
   if (!o) return Promise.resolve(false)
-  return (async () => {
-    let ok = false
-    try {
-      const res = await fetchWithTimeout(`${o}/api/health`, { method: 'GET', cache: 'no-store' })
-      if (res.ok) {
-        const j = (await res.json()) as HealthPayload
-        ok = isHealthyApiPayload(j)
-      }
-    } catch {
-      ok = false
-    }
+  const pending = pendingProbes.get(o)
+  if (pending) return pending
+  const probe = readHealth(o).then(ok => {
     lastOriginProbe = { origin: o, ok, at: Date.now() }
     return ok
-  })()
+  }).finally(() => pendingProbes.delete(o))
+  pendingProbes.set(o, probe)
+  return probe
 }
 
 /** 当前站点同源 /api/health（浏览器 + Vite 代理等） */
 export function probeRelativeErpApi(): Promise<boolean> {
-  if (typeof window === 'undefined' || window.location.origin === 'null') return Promise.resolve(false)
-  if (isFileProtocol()) return Promise.resolve(false)
-  return (async () => {
-    try {
-      const res = await fetchWithTimeout(`${window.location.origin}/api/health`, {
-        method: 'GET',
-        cache: 'no-store',
-      })
-      if (!res.ok) return false
-      const j = (await res.json()) as HealthPayload
-      return isHealthyApiPayload(j)
-    } catch {
-      return false
-    }
-  })()
+  if (typeof window === 'undefined' || window.location.origin === 'null' || isFileProtocol()) return Promise.resolve(false)
+  return readHealth(window.location.origin)
 }
 
 /**

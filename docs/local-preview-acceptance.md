@@ -4,6 +4,8 @@
 
 先确认任务的工作树、回环数据库和主机进程归属。使用本任务的合成账号、专属测试库和显式连接配置，按需准备可写的下载目录。启动前核对实际数据库名称及端口，关闭物流 worker 和预警外呼。共享开发库的历史记录保留为场景证据。
 
+日常自动化数据库回归使用 `npm run dev:test-db -- smoke:mainline`，按需替换套件。临时 MySQL 用随机回环端口，任务结束即回收。本地失败时保存 7 天压缩快照。启动 `npm run dev:mysql8` 和运行专属实例脚本时自动检查到期快照与 Docker 数据分区。长期开发库、固定测试库、手工联调环境和旧数据卷不纳入自动删除。详见[独立测试库](verification-commands.md#独立测试库)。
+
 确认后端进程属于本任务后，将 `DEV_API_TARGET` 指向已核实的回环地址，再从仓库根使用 `npm run dev:erp` 或 `npm run dev:pda`。浏览器打开后复核实际代理和合成账号权限。
 
 旧验收材料见[覆盖记录](acceptance/2026-09-17-gui/GUI-TEST-COVERAGE.md)和[问题记录](acceptance/2026-09-17-gui/GUI-TEST-ISSUES.md)，使用其中的结果时按当时版本和环境解读。

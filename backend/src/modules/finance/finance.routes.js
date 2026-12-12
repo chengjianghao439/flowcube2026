@@ -4,6 +4,8 @@ const ctrl = require('./finance.controller')
 const { authMiddleware, requirePermission } = require('../../middleware/auth')
 const { PERMISSIONS } = require('../../constants/permissions')
 const { validateBody } = require('../../utils/route')
+const { extractRequestKey } = require('../../utils/requestKey')
+const AppError = require('../../utils/AppError')
 
 const router = Router()
 router.use(authMiddleware)
@@ -14,9 +16,22 @@ const vParams = s => (req,res,next) => {
   req.params = r.data; next()
 }
 const idParam = z.object({ id: z.coerce.number().int().positive('id 必须为正整数') })
+const fundDate = z.iso.date('请填写有效的发生日期（YYYY-MM-DD）').refine(v => v >= '1000-01-01', '发生日期超出范围').optional()
+
+// 新版表单只放在 payload 内，避免列表和提交落到不同版本时旧服务按无回执操作写入。
+const fundEnvelope = z.strictObject({ fundRequestVersion: z.literal(1), payload: z.unknown() })
+function unwrapFundRequest(req, _res, next) {
+  const body = req.body ?? {}
+  if (!Object.hasOwn(body, 'fundRequestVersion') && !Object.hasOwn(body, 'payload')) return next()
+  const parsed = fundEnvelope.safeParse(body)
+  if (!parsed.success) return next(new AppError('资金请求格式或版本无效', 400, 'VALIDATION_ERROR'))
+  if (!extractRequestKey(req)) return next(new AppError('资金请求缺少请求标识', 400, 'VALIDATION_ERROR'))
+  req.body = parsed.data.payload
+  next()
+}
 
 const accountBody = z.object({
-  name: z.string().min(1, '账户名称不能为空').max(80),
+  name: z.string().trim().min(1, '账户名称不能为空').max(80),
   type: z.number().int().min(1).max(5),
   companyId: z.number().int().positive().optional(),
   accountNo: z.string().max(60).optional().or(z.literal('')),
@@ -24,7 +39,7 @@ const accountBody = z.object({
   holder: z.string().max(80).optional().or(z.literal('')),
   openingBalance: z.number().optional(),
   requireInvoice: z.boolean().optional(),
-  sortOrder: z.number().int().optional(),
+  sortOrder: z.number().int().min(-2147483648).max(2147483647).optional(),
   remark: z.string().max(300).optional().or(z.literal('')),
 })
 
@@ -37,7 +52,7 @@ router.get('/accounts',              requirePermission(PERMISSIONS.FINANCE_ACCOU
 router.get('/accounts/:id',          requirePermission(PERMISSIONS.FINANCE_ACCOUNT_VIEW), vParams(idParam), ctrl.detail)
 router.get('/accounts/:id/transactions', requirePermission(PERMISSIONS.FINANCE_ACCOUNT_VIEW), vParams(idParam), ctrl.transactions)
 
-router.post('/accounts',      requirePermission(PERMISSIONS.FINANCE_ACCOUNT_CREATE), validateBody(accountBody), ctrl.create)
+router.post('/accounts',      requirePermission(PERMISSIONS.FINANCE_ACCOUNT_CREATE), unwrapFundRequest, validateBody(accountBody), ctrl.create)
 router.put('/accounts/:id',   requirePermission(PERMISSIONS.FINANCE_ACCOUNT_UPDATE), vParams(idParam),
   validateBody(accountBody.extend({ isActive: z.boolean(), openingBalance: z.number().optional() })), ctrl.update)
 router.delete('/accounts/:id', requirePermission(PERMISSIONS.FINANCE_ACCOUNT_DELETE), vParams(idParam), ctrl.remove)
@@ -51,20 +66,21 @@ router.post('/accounts/:id/adjust', requirePermission(PERMISSIONS.FINANCE_ACCOUN
 })), ctrl.adjust)
 
 // 内部资金互转 & 其他资金收支（银行手续费/利息/缴税/社保等）
-router.post('/transfers', requirePermission(PERMISSIONS.FINANCE_ACCOUNT_ADJUST), validateBody(z.object({
+router.post('/transfers', requirePermission(PERMISSIONS.FINANCE_ACCOUNT_ADJUST), unwrapFundRequest, validateBody(z.object({
   fromAccountId: z.number().int().positive('请选择转出账户'),
   toAccountId: z.number().int().positive('请选择转入账户'),
   amount: z.number().positive('互转金额必须大于 0'),
-  happenedAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, '日期格式须为 YYYY-MM-DD').optional(),
+  happenedAt: fundDate,
   remark: z.string().max(300).optional().or(z.literal('')),
 })), ctrl.transferCreate)
 
-router.post('/other-transactions', requirePermission(PERMISSIONS.FINANCE_ACCOUNT_ADJUST), validateBody(z.object({
+router.post('/other-transactions', requirePermission(PERMISSIONS.FINANCE_ACCOUNT_ADJUST), unwrapFundRequest, validateBody(z.object({
   accountId: z.number().int().positive('请选择资金账户'),
   direction: z.number().int().min(1).max(2),
   amount: z.number().positive('金额必须大于 0'),
   counterpartAccountCode: z.string().max(60).optional().or(z.literal('')),
-  happenedAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, '日期格式须为 YYYY-MM-DD').optional(),
+  partyName: z.string().nullish(),
+  happenedAt: fundDate,
   remark: z.string().max(300).optional().or(z.literal('')),
 })), ctrl.otherTxnCreate)
 

@@ -73,11 +73,8 @@ async function main() {
     const code = uniq('P')
     const productId = await insert("INSERT INTO product_items (code,name,unit,sale_price_a,cost_price) VALUES (?,'降级测试','个',20,10)", [code])
     const printerCode = uniq('PRN')
-    const printerId = await insert("INSERT INTO printers (code,name,type,status) VALUES (?, '降级测试打印机', 1, 1)", [printerCode])
-    // printer_bindings 上有一个**只按 print_type 的唯一键**（见测试输出与迁移排查），
-    // 同一种用途全局只能存在一条绑定，所以插入前必须先清掉既有同类绑定；
-    // 这些改动都在事务内，finally 的 rollback 会完整还原。
-    await conn.query("DELETE FROM printer_bindings WHERE print_type = 'container_label'")
+    await require('./helpers/printClientIdentity').provisionTestPrintClient(conn, { clientId: printerCode, warehouseId: wh })
+    const printerId = await insert("INSERT INTO printers (code,name,type,status,warehouse_id,client_id) VALUES (?, '降级测试打印机', 1, 1, ?, ?)", [printerCode, wh, printerCode])
     await conn.query(
       "INSERT INTO printer_bindings (warehouse_id, print_type, printer_id, printer_code) VALUES (?, 'container_label', ?, ?)",
       [wh, printerId, printerCode])
@@ -135,8 +132,8 @@ async function main() {
       [uniq('WT'), wh])
     const packageId = await insert('INSERT INTO packages (barcode,warehouse_task_id,status) VALUES (?,?,2)', [uniq('PKG'), taskId])
     const printerCode = uniq('PRN')
-    const printerId = await insert("INSERT INTO printers (code,name,type,status) VALUES (?, '降级测试打印机', 1, 1)", [printerCode])
-    await conn.query("DELETE FROM printer_bindings WHERE print_type = 'package_label'")
+    await require('./helpers/printClientIdentity').provisionTestPrintClient(conn, { clientId: printerCode, warehouseId: wh })
+    const printerId = await insert("INSERT INTO printers (code,name,type,status,warehouse_id,client_id) VALUES (?, '降级测试打印机', 1, 1, ?, ?)", [printerCode, wh, printerCode])
     await conn.query(
       "INSERT INTO printer_bindings (warehouse_id, print_type, printer_id, printer_code) VALUES (?, 'package_label', ?, ?)",
       [wh, printerId, printerCode])

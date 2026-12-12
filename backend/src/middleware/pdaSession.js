@@ -54,9 +54,11 @@ async function loadPdaSession(token) {
         s.revoked_at,
         d.device_code,
         d.warehouse_id AS device_warehouse_id,
-        d.status AS device_status
+        d.status AS device_status,
+        w.id AS active_warehouse_id
      FROM pda_device_sessions s
-     INNER JOIN pda_devices d ON d.id = s.device_id
+     INNER JOIN pda_devices d ON d.id = s.device_id AND d.deleted_at IS NULL
+     LEFT JOIN inventory_warehouses w ON w.id = s.warehouse_id AND w.deleted_at IS NULL AND w.is_active = 1
      WHERE s.session_token_hash = ?
      LIMIT 1`,
     [tokenHash],
@@ -69,7 +71,7 @@ function buildPdaContext(row) {
     userId: Number(row.user_id),
     deviceId: Number(row.device_id),
     deviceCode: row.device_code,
-    warehouseId: row.session_warehouse_id ?? row.device_warehouse_id ?? null,
+    warehouseId: Number(row.session_warehouse_id),
     scopes: normalizeScopes(row.scopes),
     sessionId: Number(row.session_id),
   }
@@ -114,14 +116,18 @@ function pdaSessionRequired() {
       return denySession(req, next, 'device_not_active', '该 PDA 设备已被停用，请联系管理员')
     }
 
-    if (Number(row.session_warehouse_id || 0) !== Number(row.device_warehouse_id || 0)) {
+    if (row.device_warehouse_id != null && Number(row.session_warehouse_id) !== Number(row.device_warehouse_id)) {
       return denySession(req, next, 'warehouse_changed', '该设备仓库已变更，请重新绑定')
     }
 
     req.pda = buildPdaContext(row)
     if (!Number.isSafeInteger(Number(req.pda.warehouseId)) || Number(req.pda.warehouseId) <= 0) {
       logger.warn('PDA device unbound warehouse denied', { ...getRouteMeta(req), deviceCode: req.pda.deviceCode }, 'PDASession')
-      return next(new AppError('该 PDA 设备未绑定具体仓库，禁止执行现场库存作业，请先在设备管理绑定所属仓库', 403, 'PDA_DEVICE_WAREHOUSE_REQUIRED'))
+      return next(new AppError('请先在 PDA 上选择作业仓库', 403, 'PDA_DEVICE_WAREHOUSE_REQUIRED'))
+    }
+    if (row.device_warehouse_id == null && (row.active_warehouse_id == null
+      || (Array.isArray(req.user.warehouseIds) && !req.user.warehouseIds.map(Number).includes(req.pda.warehouseId)))) {
+      return denySession(req, next, 'warehouse_unavailable', '当前作业仓库已停用或不在账号范围内，请重新选仓')
     }
     const nowMs = Date.now()
     const throttleKey = `${req.pda.sessionId}:${req.pda.deviceId}`
@@ -152,25 +158,14 @@ function pdaSessionRequired() {
   }
 }
 
-/**
- * 可选 PDA 设备会话（2026-09-29 · 散件盒作业流新入口）。
- *
- * 新入口（放货 / 还原整件）**同时服务 PC 与 PDA**，不能像收货/上架那样强制 `pdaOnly`；
- * 但只要请求**带了** `X-PDA-Session`，就必须按 PDA 口径完整校验设备（有效、未吊销、
- * 未过期、设备未停用、未换仓、与当前账号一致），并把**设备仓**交给业务层与目标仓比对。
- * 无票据时按 PC 路径（权限 + 仓库数据范围）。
- *
- * **不能**因为「历史 inventory 接口没挂设备校验」就认为新入口无需校验：设备仓不匹配
- * 会让现场拿着 A 仓的 PDA 操作 B 仓的盒。
- */
+/** 双端共享接口。PDA 登录身份随令牌刷新保留，请求头只能增加校验，不能取消它。 */
 function pdaSessionOptional() {
   // 复用既有闸，避免在这里复制出第二套会话校验
   const required = pdaSessionRequired()
   return (req, res, next) => {
-    const hasPdaMarker = String(req.headers['x-client'] || '').toLowerCase() === 'pda'
+    const hasPdaMarker = req.user?.clientType === 'pda'
+      || String(req.headers['x-client'] || '').trim().toLowerCase() === 'pda'
     const hasSessionToken = String(req.headers['x-pda-session'] || '').trim().length > 0
-    // **任一** PDA 标记成立就按 PDA 口径走完整校验：带 X-Client: pda 却缺票必须被拒，
-    // 不能因为「没票就当 PC」把设备身份放行。只有两者都没有才是纯 PC 路径。
     if (hasPdaMarker || hasSessionToken) return required(req, res, next)
     req.pda = null
     return next()

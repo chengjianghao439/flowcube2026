@@ -4,6 +4,24 @@ const { getScopedOperationRequestStatus } = require('../../utils/operationReques
 const { assertPrintLabelReceiptConsistent, assertCreatePackageReceipt } = require('../packages/packages.receipt-guard')
 const logger = require('../../utils/logger')
 
+const runtimeStats = async (req, res, next) => {
+  if (req.user?.roleId !== 1) return next(new AppError('仅系统管理员可查看运行统计', 403, 'PERMISSION_DENIED'))
+  try {
+    const data = await require('../../utils/runtimeStats').snapshot()
+    res.setHeader('Cache-Control', 'private, no-store')
+    return successResponse(res, data, '查询成功')
+  } catch {
+    return next(new AppError('暂时无法读取运行统计', 503, 'RUNTIME_STATS_UNAVAILABLE'))
+  }
+}
+
+const clientCapabilities = async (_req, res, next) => {
+  try {
+    const data = await require('./client-capabilities').getClientCapabilities()
+    return successResponse(res, data, '查询成功')
+  } catch (e) { next(e) }
+}
+
 /**
  * 查询一次关键操作的提交回执。
  *
@@ -33,6 +51,25 @@ const requestStatus = async (req, res, next) => {
       userId: req.user?.userId ?? null,
       receiptContext,
     })
+    const fund = /^finance\.(account|transfer|other)\.create(?:\.[a-f0-9]{16})?$/.exec(receiptContext.matchedAction ?? receiptContext.requestedAction)
+    if (fund) {
+      const { requirePermission } = require('../../middleware/auth')
+      const { PERMISSIONS } = require('../../constants/permissions')
+      const permission = fund[1] === 'account' ? PERMISSIONS.FINANCE_ACCOUNT_CREATE : PERMISSIONS.FINANCE_ACCOUNT_ADJUST
+      await new Promise((resolve, reject) => requirePermission(permission)(req, res, e => e ? reject(e) : resolve()))
+      if (data.status === 'success' && receiptContext.requestedFingerprint && data.data?.requestFingerprint !== receiptContext.requestedFingerprint) {
+        throw new AppError('资金操作结果与提交内容不符，请核对原记录', 409, 'FINANCE_REQUEST_MISMATCH')
+      }
+      // 旧服务的 not_found 可能来自不支持开户回执的版本，不能据此重新开户。
+      data.fundRequestVersion = 1
+    }
+    const deletedDevice = /^pdaDevice\.delete\.([1-9]\d*)$/.exec(receiptContext.matchedAction ?? '')
+    if (deletedDevice) {
+      const { requirePermission } = require('../../middleware/auth')
+      const { PERMISSIONS } = require('../../constants/permissions')
+      await new Promise((resolve, reject) => requirePermission(PERMISSIONS.PDA_DEVICE_MANAGE)(req, res, e => e ? reject(e) : resolve()))
+      await require('../pda-devices/pda-devices.service').assertDeleteReceiptScope(Number(deletedDevice[1]), req.user.warehouseIds)
+    }
     if ([receiptContext.requestedAction, receiptContext.matchedAction].some(action => /^purchase\.closeRemaining(?:\.[1-9]\d*)?$/.test(String(action ?? '')))) {
       await require('../purchase/purchase.close-receipt').assertPurchaseCloseReceipt(require('../../config/db').pool, data, req.user?.warehouseIds, receiptContext)
     }
@@ -57,6 +94,16 @@ const requestStatus = async (req, res, next) => {
       await require('../refunds/refund-orders.scope').assertRefundReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
     }
     await require('./system.split-device').ensureSplitReceiptDevice(req, res, receiptContext.matchedAction)
+    if (String(receiptContext.matchedAction ?? '').startsWith('stockcheck.')
+      && require('../stockcheck/stockcheck.work-receipt').isStockcheckWorkAction(receiptContext.matchedAction)) {
+      const { requirePermission } = require('../../middleware/auth')
+      const { PERMISSIONS } = require('../../constants/permissions')
+      await new Promise((resolve, reject) => requirePermission(PERMISSIONS.STOCKCHECK_VIEW)(req, res, e => e ? reject(e) : resolve()))
+      await require('../stockcheck/stockcheck.work-receipt').assertStockcheckWorkReceipt(
+        require('../../config/db').pool, data, req.user?.warehouseIds ?? null,
+        { matchedAction: receiptContext.matchedAction, pdaWarehouseId: req.pda?.warehouseId ?? null },
+      )
+    }
     if (String(receiptContext.matchedAction ?? '').startsWith('warehouse.adjustment-')) {
       await require('../warehouse-tasks/warehouse-tasks.adjust-receipt').assertAdjustmentReceipt(require('../../config/db').pool,
         data, receiptContext.matchedAction, { scopeWarehouseIds: req.user?.warehouseIds ?? null, pdaWarehouseId: req.pda?.warehouseId ?? null })
@@ -117,4 +164,4 @@ const reportError = async (req, res, next) => {
   } catch (e) { next(e) }
 }
 
-module.exports = { requestStatus, reportError }
+module.exports = { requestStatus, reportError, clientCapabilities, runtimeStats }

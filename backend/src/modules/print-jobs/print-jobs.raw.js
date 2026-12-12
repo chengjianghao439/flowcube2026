@@ -72,7 +72,9 @@ async function createRawRecord({ rawRequest, createdBy, scopeWarehouseIds = null
       // Server-only dispatch/reference fields are not raw API parameters.
       const { printerId, templateId, title, contentType, content, copies, priority, jobType } = input
       job = prior || await require('./print-jobs.command').createWithinTransaction(conn, {
-        printerId, templateId, title, contentType, content, copies, priority, jobType,
+        // 有用途的任务一律由服务器选机，兼容旧桌面只指定打印机的原始测试打印。
+        printerId: jobType || pdaWarehouseId ? undefined : printerId,
+        templateId, title, contentType, content, copies, priority, jobType: jobType || (pdaWarehouseId ? 'container_label' : undefined),
         warehouseId, createdBy: actor, scopeWarehouseIds, pdaWarehouseId, jobUniqueKey: uniqueKey,
       })
       assertRawJob(job, actor, uniqueKey, scopeWarehouseIds, pdaWarehouseId)

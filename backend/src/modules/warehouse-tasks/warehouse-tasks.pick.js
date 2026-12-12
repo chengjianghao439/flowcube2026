@@ -178,8 +178,8 @@ async function readyToShipWithinTransaction(conn, id, { requestKey, userId, scop
     entityName: '仓库任务',
   })
   if (lockedSaleId != null) {
-    const saleSvc = require('../sale/sale.service')
-    await saleSvc.syncPickingByWarehouseTaskWithinTransaction(conn, lockedSaleId, {
+    const { syncPickingByWarehouseTaskWithinTransaction } = require('../sale/sale.picking-sync')
+    await syncPickingByWarehouseTaskWithinTransaction(conn, lockedSaleId, {
       taskId: Number(taskRow.id),
       taskNo: taskRow.task_no,
     })

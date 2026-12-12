@@ -68,7 +68,7 @@ async function main() {
   const { pool, http, warehouse, printer } = ctx
 
   let step = 'init'
-  const cleanup = { otherWarehouseId: null, userId: null, roleId: null, snapshots: [] }
+  const cleanup = { otherPrinterId: null, otherWarehouseId: null, userId: null, roleId: null, snapshots: [] }
 
   /** 快照某个 (warehouse_id, print_type) 的既有绑定，收尾据此还原或删除 */
   const snapshot = async (warehouseId) => {
@@ -145,6 +145,27 @@ async function main() {
       `printer_id=${cRow?.printer_id} 期望=${printer.id}`)
 
     // ══════════════════════════════════════════════════════════════════
+    // 旧版只有 { printerId }。迁移后的仓内用途会优先于公司级默认，不能让旧端显示改派成功。
+    const [alternate] = await pool.query(
+      'INSERT INTO printers (name,code,type,warehouse_id,client_id,status) VALUES (?,?,1,?,?,1)',
+      ['同仓备用标签机', randomRef('PRN').slice(0, 30), warehouse.id, printer.clientId],
+    )
+    cleanup.otherPrinterId = alternate.insertId
+    const oldRequest = await http.put(`/api/printer-bindings/${PT}`, {
+      token: adminToken, json: { printerId: alternate.insertId },
+    })
+    log.assert('旧版不能写入与仓内实际分配冲突的默认打印机',
+      oldRequest.status === 409 && oldRequest.data?.code === 'PRINT_BINDING_MANAGED_BY_WAREHOUSE',
+      `HTTP ${oldRequest.status} code=${oldRequest.data?.code}`)
+    const [legacyRow] = await dbQuery(pool,
+      'SELECT printer_id FROM printer_bindings WHERE warehouse_id=0 AND print_type=?', [PT])
+    log.assert('拒绝旧版冲突请求后不改变原公司级默认',
+      (legacyRow?.printer_id ?? null) === (cleanup.snapshots[0].row?.printer_id ?? null))
+    const target = await require('../backend/src/modules/print-jobs/print-dispatch').resolvePrinterForJob({
+      warehouseId: warehouse.id, jobType: PT, areaIds: [], conn: pool,
+    })
+    log.assert('仓内任务仍交给已配置的打印机', target.printerId === Number(printer.id))
+
     log.section('§D 超管设公司级：必须落成 warehouse_id=0，不能是 NULL')
     step = 'D'
     const dResp = await http.put(`/api/printer-bindings/${PT}`, {
@@ -204,6 +225,9 @@ async function main() {
         await safe('printer_bindings(删除)',
           'DELETE FROM printer_bindings WHERE warehouse_id=? AND print_type=?', [s.warehouseId, PT])
       }
+    }
+    if (cleanup.otherPrinterId != null) {
+      await safe('printers', 'DELETE FROM printers WHERE id=? AND warehouse_id=?', [cleanup.otherPrinterId, warehouse.id])
     }
     if (cleanup.roleId != null) {
       await safe('sys_role_permissions', 'DELETE FROM sys_role_permissions WHERE role_id=?', [cleanup.roleId])

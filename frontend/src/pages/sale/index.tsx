@@ -304,6 +304,7 @@ export default function SalePage() {
         onRowDoubleClick={goToDetail}
         fluid
         scrollLabel="销售订单表格"
+        pinOrderEdges
         columnStorageKey="sale:classic-v5"
       />}
 

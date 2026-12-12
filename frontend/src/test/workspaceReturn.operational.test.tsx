@@ -48,6 +48,8 @@ beforeEach(()=>{
  readData.set('departments.listDepartmentsApi',[{...row,parentId:null,sortOrder:0},{...row,id:43,name:'OTHER',code:'OTHER'}]);readData.set('warehouses.getWarehousesActiveApi',[{id:10,name:'仓10',isActive:true}]);readData.set('settings.getSettingsApi',{map:{}})
  readData.set('kits.getKitsApi',paged(savedKit));readData.set('kits.getKitApi',savedKit);readData.set('categories.getCategoryTreeApi',[]);readData.set('suppliers.getSuppliersApi',paged({...row,id:3}));readData.set('products.getProductQtyPoliciesApi',[])
  readData.set('inventory.getInventoryContainersApi',[{...row,id:51,type:1,status:'ACTIVE',remainingQty:100,individual:false}]);readData.set('devices.listPdaDevicesApi',paged({...row,deviceId:'SYN42',deviceCode:'SYN42',deviceName:'SYN42',status:'active'}))
+ h.httpData.set('/system/client-capabilities',{schemaVersion:1,sharedPdaWarehouse:true,disabledPdaDelete:true,printerAreas:true})
+ h.httpData.set('/auth/me',{hasUnrestrictedWarehouseScope:true})
  h.httpData.set('/disposals/handling-sources',{list:[],pagination:{total:0},total:0});h.httpData.set('/price-change',paged(row));h.httpData.set('/price-change/42',row);h.httpData.set('/plastic-boxes/42/movements',[])
 })
 afterEach(()=>expect(writeCalls).toEqual([]))

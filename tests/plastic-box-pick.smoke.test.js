@@ -147,7 +147,9 @@ async function main() {
       json: { taskId, itemId, containerId, barcode, productId: Number(product.id), qty, scanMode: '整件' },
     })
 
+  let unbindPrint
   try {
+    unbindPrint = await require('./helpers/printClientIdentity').bindSmokePrintUse(ctx, 'pick_label')
     // ── B1-S1 核心：扫盒取货生成**本任务锁定的新 I** ────────────────────────
     await check('扫盒取 150：盒 200→50、生成锁定本任务的新 I(150)、PICK 只落新 I 且 source_container_id=盒', async () => {
       const src = await makeWholeContainer(200)
@@ -434,17 +436,39 @@ async function main() {
       })
       const before = await snapshot()
 
-      const rp = await http.post('/api/print-jobs/barcodes/reprint', {
+      const reprint = () => http.post('/api/print-jobs/barcodes/reprint', {
         token, headers: { 'X-Request-Key': `reprint-v2-${Date.now()}-${key('reprint-pick')}` },
         json: { category: 'inbound', recordId: newI },
       })
-      assert.ok(rp.ok, `补打应成功：${JSON.stringify(rp.data).slice(0, 220)}`)
+      const [initial] = await dbQuery(pool,
+        "SELECT id, status FROM print_jobs WHERE ref_id=? AND ref_type='inventory_container' AND job_type='pick_label'", [newI])
+      assert.equal(before.jobs, 1)
+      assert.equal(initial.status, 4)
+      const first = await reprint()
+      assert.ok(first.ok && first.data.data.queued, '待手动打印的取货标签应原地释放')
+      assert.equal(Number(first.data.data.id), Number(initial.id))
+      const repeated = await reprint()
+      assert.ok(repeated.ok)
+      assert.equal(Number(repeated.data.data.id), Number(initial.id), '另一请求键不得新建第二张在途标签')
+      assert.deepEqual(await snapshot(), before)
+      const headers = ctx.printer.clientHeaders
+      const claim = await http.post('/api/print-jobs/claim-client', { token, headers, json: { limit: 1 } })
+      assert.ok(claim.ok)
+      const [mine] = claim.data.data
+      assert.equal(Number(mine.id), Number(initial.id))
+      const done = await http.post(`/api/print-jobs/${mine.id}/complete-client`, {
+        token, headers, json: { ackToken: mine.ackToken },
+      })
+      assert.ok(done.ok)
+      const rp = await reprint()
+      assert.ok(rp.ok && rp.data.data.queued, '完成后显式补打应成功')
+      assert.notEqual(Number(rp.data.data.id), Number(initial.id))
 
       const after = await snapshot()
       assert.equal(after.containers, before.containers, '补打不得新建容器')
       assert.equal(after.scans, before.scans, '补打不得新增 scan_logs')
       assert.equal(after.qty, before.qty, '补打不得改容器数量')
-      assert.ok(after.jobs > before.jobs, '补打应新增一条打印任务')
+      assert.equal(after.jobs, before.jobs + 1, '补打应新增一条打印任务')
 
       const [newest] = await dbQuery(pool, 'SELECT job_type FROM print_jobs WHERE ref_id=? ORDER BY id DESC LIMIT 1', [newI])
       assert.equal(newest.job_type, 'pick_label', '补打后用途仍须是 pick_label（不得落回库存标签）')
@@ -647,6 +671,7 @@ async function main() {
       }
     }
     console.log(`[INFO] 自建销售夹具 ${createdSales.length} 笔，收尾核对通过 ${cleaned} 笔，失败 ${createdSales.length - cleaned} 笔`)
+    try { await unbindPrint?.() } catch (e) { failed++; console.error('[FAIL] 本次打印用途清理失败', e.message) }
     try { await close() } catch (e) { failed++; console.error(`[FAIL] 关闭测试服务/连接池失败：${e.message}`) }
     try { await require('../backend/src/config/db').pool.end() } catch (e) { failed++; console.error(`[FAIL] 关闭全局连接池失败：${e.message}`) }
   }

@@ -134,3 +134,37 @@ test('比例模式拖动取消恢复可读下限，提交后以测量像素保�
   expect(table().style.minWidth).toBe('0')
   expect(JSON.parse(localStorage.getItem(storageKey)!)).toEqual({ order: ['identity', 'field1', 'field2'], widths: { identity: 80, field1: 140, field2: 160 }, widthUnit: 'px' })
 })
+
+test('供应商未配宽度的邮箱不会放大整表，操作列仍清晰', () => {
+  const cols = weightedColumns([260,100,130,0,110,80,140])
+  delete cols[3].width
+  render(cols)
+  const min = Number.parseFloat(table().style.minWidth)
+  expect(min).toBeLessThanOrEqual(1100)
+  const px = colWidths().map(w => min * parseFloat(w) / 100)
+  expect(px[3]).toBeGreaterThanOrEqual(96)
+  expect(px[6]).toBeGreaterThanOrEqual(128)
+})
+
+test('发票表混合未指定列宽和窄选择列时满足下限，无额外的整表膨胀', () => {
+  const cols = weightedColumns([44,170,0,150,110,118,110,110,96,160,140])
+  cols[0].minWidth = 52
+  delete cols[2].width
+  cols[2].minWidth = 140
+  render(cols)
+  const min = Number.parseFloat(table().style.minWidth)
+  expect(min).toBeLessThan(1600)
+  expect(min * parseFloat(colWidths()[2]) / 100).toBeGreaterThanOrEqual(139.99)
+  expect(min * parseFloat(colWidths()[0]) / 100).toBeLessThan(65)
+})
+
+test('旧百分比记忆遇到新增像素列，仍按原有比例计算，不改存储', () => {
+  const saved = JSON.stringify({ widths: { identity: 25, field1: 35, field2: 40 }, widthUnit: 'percent' })
+  localStorage.setItem(storageKey, saved)
+  render(weightedColumns([160, 180, 200, 160]))
+  const widths = colWidths().map(Number.parseFloat)
+  expect(widths[0] / widths[1]).toBeCloseTo(25 / 35)
+  expect(widths[3]).toBeCloseTo(25)
+  expect(Number.parseFloat(table().style.minWidth)).toBeLessThan(520)
+  expect(localStorage.getItem(storageKey)).toEqual(saved)
+})

@@ -141,7 +141,11 @@ Electron 使用 `file://` 打开页面时没有浏览器域名，旧逻辑会默
 npm run release:verify -- --origin https://<生产域名>
 ```
 
-逐项核对 `/latest.json`、`/api/app-update/latest`、`/api/pda/version`（版本 + versionCode + 可下载）与 `/api/health`，随后实际下载 EXE/APK 并核对 SHA256；**PDA 落后或包摘要不符即视为发版未完成**（v0.9.19 曾出现浏览器/桌面已发布、PDA 停在上一版而无人发现）。PDA 补跑见 `.agents/skills/release-flowcube/SKILL.md` 的「PDA 没跟上时」。
+先核对 `/latest.json`、`/api/app-update/latest`、`/api/pda/version` 与 `/api/health`。四项响应和清单内容全部通过后，才依次下载 EXE、APK 并按各自清单核对 SHA256。清单和文件请求均拒绝跳转。下载地址可以相对或绝对，解析后必须与验收站点同源且使用 HTTPS。
+
+两份桌面清单须指向 `/versions/v<版本>/FlowCube-Setup-<版本>.exe`，声明的文件名和摘要须一致。配置 Ed25519 公钥时逐份验签。PDA 版本接口须报告成功且可下载，地址须为 `/api/pda/download`，只含一个与目标 versionCode 完全一致的 `code`。允许时间戳 `t`。可选的 `v` 和 `sha256` 各自最多出现一次，值须与清单一致。
+
+**PDA 落后或包摘要不符即视为发版未完成**。仅在确认 PDA 版本落后时按 `.agents/skills/release-flowcube/SKILL.md` 的「PDA 没跟上时」补跑。缺少摘要的旧版清单也须提供本站下载地址，路径和参数须与线上旧版自身的版本及序号相符，才会提示补跑。缺少摘要仍不能通过验收。线上版本超前、接口报错、地址或摘要异常时，先核对原发布记录。
 
 发布收尾检查（必做）：成功发布且健康、版本验收通过后，按 [DEPLOY.md「发布成功后的镜像与磁盘收尾」](DEPLOY.md#发布成功后的镜像与磁盘收尾)完成镜像引用与空间盘点，将保留集合、精确拟清理清单及已处理/待确认/无安全清理对象的结论写入本版发布结果。
 

@@ -1,4 +1,3 @@
-import { useState } from 'react'
 import { Sun, Moon, Monitor, Sparkles, RotateCcw, RefreshCw, Laptop } from 'lucide-react'
 import PageHeader from '@/components/shared/PageHeader'
 import { Button } from '@/components/ui/button'
@@ -8,7 +7,7 @@ import { useXiaomanPetStore } from '@/store/xiaomanPetStore'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { CURRENT_ERP_WEB_VERSION } from '@/constants/appVersion'
-import { getElectronBridge, isElectronRuntime } from '@/lib/platform'
+import { getElectronBridge, isElectronRuntime, openDesktopUpdateCenter } from '@/lib/platform'
 import { toast } from '@/lib/toast'
 
 const THEME_PREF_OPTIONS: { value: ThemePreference; label: string; hint: string; icon: typeof Sun }[] = [
@@ -29,22 +28,6 @@ export default function SettingsPage() {
   const petEnabled = useXiaomanPetStore(s => s.petEnabled)
   const setPetEnabled = useXiaomanPetStore(s => s.setPetEnabled)
   const resetPetPosition = useXiaomanPetStore(s => s.resetPetPosition)
-
-  const [checkingUpdate, setCheckingUpdate] = useState(false)
-
-  const handleCheckDesktopUpdate = async () => {
-    const fn = getElectronBridge()?.triggerUpdateCheck
-    if (typeof fn !== 'function') return
-    setCheckingUpdate(true)
-    try {
-      await fn()
-      toast.success('已发起客户端更新检查')
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : '检查更新失败')
-    } finally {
-      setCheckingUpdate(false)
-    }
-  }
 
   return (
     <div className="desktop-page-sample settings-page-sample space-y-5">
@@ -176,11 +159,10 @@ export default function SettingsPage() {
                     type="button"
                     variant="outline"
                     size="sm"
-                    loading={checkingUpdate}
-                    onClick={() => void handleCheckDesktopUpdate()}
+                    onClick={openDesktopUpdateCenter}
                   >
-                    {!checkingUpdate && <RefreshCw className="size-3.5" aria-hidden="true" />}
-                    {checkingUpdate ? '检查中…' : '检查更新'}
+                    <RefreshCw className="size-3.5" aria-hidden="true" />
+                    检查更新
                   </Button>
                 )}
               </div>

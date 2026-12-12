@@ -50,5 +50,5 @@ export interface ReleasePrintJobsResult {
  * 手动点击「打印」按钮：将待手动打印（status=4）的任务释放为待派发（status=0）立即出纸。
  * 幂等，不会对已在队列或已完成的任务重复出纸。
  */
-export const releasePrintJobsApi = (jobIds: number[]) =>
-  client.post<ReleasePrintJobsResult>('/print-jobs/release', { jobIds })
+export const releasePrintJobsApi = (jobIds: number[], batchAnchorId?: number) =>
+  client.post<ReleasePrintJobsResult>('/print-jobs/release', { jobIds, batchAnchorId })

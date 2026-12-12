@@ -12,15 +12,7 @@ const { PERMISSIONS } = require('../../constants/permissions')
 const { validateBody, validateParams, validateQuery } = require('../../utils/route')
 const router = Router()
 
-const VALID_TYPES = [
-  'waybill',
-  'product_label',
-  'inventory_label',
-  'pick_label',
-  'rack_label',
-  'container_label',
-  'package_label',
-]
+const VALID_TYPES = Object.keys(require('./coverage').PURPOSES)
 
 const typeParamSchema = z.object({
   type: z.enum(VALID_TYPES, { error: '无效的打印类型' }),

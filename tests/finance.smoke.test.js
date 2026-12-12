@@ -85,6 +85,147 @@ async function getAccount(pool, id) {
   return r
 }
 
+async function scenarioFundCreation({ http, pool, warehouseToken, warehouseUser }, log, token, userId, secondToken) {
+  log.section('资金开户、内部互转和其他收支的原请求与账实')
+  const { creationFingerprint } = require('../backend/src/utils/operationRequest')
+  const { isDeepStrictEqual } = require('node:util')
+  const key = randomRef('fund')
+  const [before] = await dbQuery(pool, 'SELECT COALESCE(MAX(id),0) AS lastId FROM operation_logs WHERE user_id=?', [userId])
+  const listed = await http.get('/api/finance/accounts', { token })
+  log.assert('账户列表声明首次写入前可验证的回执版本', listed.data.data?.fundRequestVersion === 1)
+  const post = (path, json, requestKey = key, actor = token) => http.post('/api/finance/' + path, {
+    token: actor, headers: requestKey ? { 'X-Request-Key': requestKey } : {}, json,
+  })
+  const status = (action, requestKey = key, actor = token) =>
+    http.get(`/api/system/request-status/${requestKey}?action=${action}`, { token: actor })
+  const missing = await status('finance.account.create')
+  log.assert('只有支持原键重试的服务声明资金回执版本', missing.data.data?.status === 'not_found' && missing.data.data.fundRequestVersion === 1)
+  async function once(path, action, body, changes) {
+    const wrapped = { fundRequestVersion: 1, payload: body }
+    const attempts = await Promise.all([post(path, body), post(path, wrapped), post(path, wrapped)])
+    const first = attempts.find(r => r.status === 201)
+    if (!first) throw Error(action + ' 提交失败 ' + attempts.map(r => r.status).join(','))
+    const same = r => r.status === 201 && isDeepStrictEqual(r.data.data, first.data.data)
+    log.assert(action + ' 并发只产生一份成功回执', attempts.every(same))
+    log.assert(action + ' 新版重放与平铺请求共用回执', same(await post(path, wrapped)))
+    for (const [reason, input, requestKey] of [
+      ['缺少请求标识', wrapped, null],
+      ['空白请求标识', wrapped, '  '],
+      ['未知协议版本', { ...wrapped, fundRequestVersion: 2 }, key],
+      ['外层夹带普通表单', { ...wrapped, ...body }, key],
+      ['只有版本号和平铺表单', { ...body, fundRequestVersion: 1 }, key],
+      ['未声明版本且混用表单', { ...body, payload: body }, key],
+      ['缺少内层必填项', { ...wrapped, payload: {} }, key],
+    ]) {
+      log.assert(action + ' 拒绝' + reason, (await post(path, input, requestKey)).status === 400)
+    }
+    for (const change of changes) {
+      const conflict = await post(path, { ...body, ...change })
+      log.assert(action + ' 同键修改 ' + Object.keys(change)[0] + ' 拒绝', conflict.status === 409 && conflict.data.code === 'FINANCE_REQUEST_MISMATCH')
+    }
+    const lookup = await status(action)
+    const wrong = await status(action + '&requestFingerprint=' + '0'.repeat(64))
+    log.assert(action + ' 拒绝非原正文的核对', wrong.status === 409)
+    log.assert(action + ' 冲突后可核对并原样重放', lookup.data.data?.status === 'success'
+      && isDeepStrictEqual(lookup.data.data.data, first.data.data) && same(await post(path, body)))
+    return first.data.data
+  }
+  const opening = { name: randomRef('资金开户'), type: 1, openingBalance: 500, accountNo: 'synthetic-number' }
+  const from = await once('accounts', 'finance.account.create', opening, [
+    { openingBalance: 501 }, { accountNo: 'different' }, { requireInvoice: true }, { holder: '合成户名' },
+  ])
+  const [count] = await dbQuery(pool, 'SELECT COUNT(*) AS n, SUM(opening_balance) AS total FROM finance_accounts WHERE name=?', [opening.name])
+  log.assert('开户 500 仅一个账户且回执不含账号', Number(count.n) === 1 && Number(count.total) === 500 && !JSON.stringify(from).includes(opening.accountNo))
+  const hidden = await status('finance.account.create', key, secondToken)
+  const another = await post('accounts', { ...opening, name: randomRef('另一个用户') }, key, secondToken)
+  log.assert('另一个用户原键独立、查不到前一用户的结果', hidden.data.data?.status === 'not_found' && another.status === 201 && another.data.data.id !== from.id)
+  const to = (await post('accounts', { name: randomRef('收款账户'), type: 2 }, null)).data.data
+  const transfer = { fromAccountId: from.id, toAccountId: to.id, amount: 100, happenedAt: '2024-02-29', remark: '互转' }
+  const pair = await once('transfers', 'finance.transfer.create', transfer, [
+    { amount: 101 }, { happenedAt: '2024-03-01' }, { remark: '另一个用途' }, { toAccountId: another.data.data.id },
+  ])
+  const [out, incoming] = await dbQuery(pool, 'SELECT * FROM finance_account_transactions WHERE account_id IN (?) AND biz_type=7 ORDER BY id', [[from.id, to.id]])
+  log.assert('互转两侧流水和关联 ID 正确', out?.id === pair.outTransactionId && incoming?.id === pair.inTransactionId
+    && out.transfer_pair_id === incoming.id && incoming.transfer_pair_id === out.id)
+  const other = { accountId: to.id, direction: 2, amount: 10.01, counterpartAccountCode: '手续费', happenedAt: '2024-03-01', partyName: '合'.repeat(100), remark: '登记' }
+  const txn = await once('other-transactions', 'finance.other.create', other, [
+    { amount: 11 }, { direction: 1 }, { partyName: '其他单位' }, { remark: '另一个用途' }, { counterpartAccountCode: '罚息' },
+  ])
+  const details = await http.get(`/api/finance/accounts/${to.id}/transactions`, { token })
+  const row = details.data.data.list.find(item => item.id === txn.id)
+  log.assert('其他收支的对方单位完整返回，日期、备注和分类保留', row?.partyName === other.partyName && row.happenedAt === other.happenedAt
+    && row.remark === other.remark && row.counterpartAccountCode === other.counterpartAccountCode)
+  log.assert('三次并发和修改重试后只有一对互转和一笔支出', details.data.data.pagination.total === 2
+    && Number((await getAccount(pool, from.id)).current_balance) === 400 && Number((await getAccount(pool, to.id)).current_balance) === 89.99)
+
+  for (const [path, action, body, oldPayload, receipt] of [
+    ['transfers', 'finance.transfer.create', transfer, { fromAccountId: from.id, toAccountId: to.id, amount: '100.0000', happenedAt: transfer.happenedAt }, pair],
+    ['other-transactions', 'finance.other.create', other, { accountId: to.id, direction: 2, amount: '10.0100', counterpartAccountCode: '手续费', happenedAt: other.happenedAt }, txn],
+  ]) {
+    const { requestFingerprint, ...legacy } = receipt
+    for (const suffix of ['', '.' + creationFingerprint(oldPayload)]) {
+      const oldKey = randomRef('legacy-fund')
+      await pool.query('INSERT INTO operation_requests (request_key,action,user_id,status,response_json) VALUES (?,?,?,1,?)',
+        [oldKey, action + suffix, userId, JSON.stringify(legacy)])
+      const replay = await post(path, body, oldKey)
+      log.assert(action + (suffix ? ' 旧指纹' : ' 旧裸动作') + ' 成功回执沿用', replay.status === 201 && isDeepStrictEqual(replay.data.data, legacy))
+      if (path === 'other-transactions') {
+        const long = { ...body, partyName: '合'.repeat(101) }
+        const old = await post(path, long, oldKey)
+        log.assert('旧版丢弃的超长对方单位不妨碍原键回放' + (suffix ? '指纹' : '裸动作'), old.status === 201 && isDeepStrictEqual(old.data.data, legacy))
+        if (suffix) log.assert('旧版超长对方单位原键改金额仍冲突', (await post(path, { ...long, amount: 8 }, oldKey)).status === 409)
+      }
+      if (suffix) log.assert(action + ' 已有旧指纹时修改金额不能另入账', (await post(path, { ...body, amount: 8 }, oldKey)).status === 409)
+    }
+    const next = await post(path, body, randomRef('new-fund'))
+    log.assert(action + ' 新键可再次入账', next.status === 201 && !isDeepStrictEqual(next.data.data, receipt))
+  }
+  const blank = await post('other-transactions', { ...other, partyName: '', amount: 1 }, null)
+  const [blankRow] = await dbQuery(pool, 'SELECT party_name FROM finance_account_transactions WHERE id=?', [blank.data.data.id])
+  log.assert('无键客户端与空对方单位仍可登记', blank.status === 201 && blankRow.party_name === null)
+  const long = { ...other, partyName: '合'.repeat(101) }
+  for (const [label, body, requestKey] of [
+    ['平铺', long, randomRef('long')], ['无键', long, null], ['新版', { fundRequestVersion: 1, payload: long }, randomRef('long')],
+  ]) {
+    const invalid = await post('other-transactions', body, requestKey)
+    log.assert(label + '新入账拒绝超长对方单位', invalid.status === 400 && invalid.data.code === 'VALIDATION_ERROR'
+      && invalid.data.message === '对方单位最多 100 字')
+  }
+  for (const [path, data] of [
+    ['accounts', { ...opening, openingBalance: 1e12 }],
+    ['transfers', { ...transfer, amount: 1e12 }],
+    ['other-transactions', { ...other, amount: 1e12 }],
+    ['transfers', { ...transfer, happenedAt: '2025-02-29' }],
+    ['other-transactions', { ...other, happenedAt: '2026-11-31' }],
+    ['other-transactions', { ...other, partyName: 101 }],
+  ]) {
+    log.assert(path + ' 非法金额、业务日或对方单位类型返回明确拒绝', (await post(path, data, randomRef('invalid'))).status === 400)
+  }
+  log.assert('旧版回执与无效输入未额外入账，新键与无键各执行一次',
+    Number((await getAccount(pool, from.id)).current_balance) === 300 && Number((await getAccount(pool, to.id)).current_balance) === 178.98)
+  const max = await post('accounts', { ...opening, name: randomRef('上限'), openingBalance: 999999999999.99 }, randomRef('max'))
+  const overflowKey = randomRef('overflow')
+  const over = await post('transfers', { ...transfer, toAccountId: max.data.data.id, amount: 0.01 }, overflowKey)
+  log.assert('最大合法金额允许，转入余额超限时两侧均未写入且可确认失败', max.status === 201 && over.status === 400
+    && (await status('finance.transfer.create', overflowKey)).data.data?.status === 'failed'
+    && Number((await getAccount(pool, from.id)).current_balance) === 300)
+  const noAccessKey = randomRef('revoked')
+  await pool.query('INSERT INTO operation_requests (request_key,action,user_id,status,response_json) VALUES (?,?,?,1,?)',
+    [noAccessKey, 'finance.other.create', warehouseUser.id, JSON.stringify(txn)])
+  log.assert('权限撤销后宽前缀不能取回本人资金结果', (await status('finance', noAccessKey, warehouseToken)).status === 403)
+  const logs = await dbQuery(pool, `SELECT path, COUNT(*) AS n, COUNT(request_body) AS bodies
+    FROM operation_logs WHERE user_id=? AND id>? AND method='POST' AND path IN (?) GROUP BY path`,
+  [userId, before.lastId, ['/api/finance/accounts', '/api/finance/transfers', '/api/finance/other-transactions']])
+  log.assert('三种资金写入成功和拒绝均有操作记录且不存表单', logs.length === 3 && logs.every(r => Number(r.n) >= 10 && Number(r.bodies) === 0))
+  const editPath = '/api/Finance/Accounts/' + from.id + '/'
+  const valid = await http.put(editPath, { token, json: { ...opening, isActive: true } })
+  const invalid = await http.put(editPath, { token, json: { ...opening, type: 99 } })
+  const edits = await dbQuery(pool, 'SELECT request_body,status_code FROM operation_logs WHERE user_id=? AND id>? AND method=? AND path=? ORDER BY id',
+    [userId, before.lastId, 'PUT', editPath])
+  log.assert('编辑账户含大小写及尾斜线的路径也只保存操作结果', valid.status === 200 && invalid.status === 400
+    && edits.length === 2 && Number(edits[0].status_code) === 200 && Number(edits[1].status_code) === 400 && edits.every(row => row.request_body == null))
+}
+
 // ── 1. 资金账户与流水投影 ─────────────────────────────────────────────────────
 
 async function scenarioAccountProjection(ctx, log, token) {
@@ -978,6 +1119,7 @@ async function main() {
     await scenarioExpenseClaim(ctx, log, token, approverToken, accountId, Number(user?.id))
     await scenarioRecordPayment(ctx, log, token, accountId)
     await scenarioAging(ctx, log, token)
+    await scenarioFundCreation(ctx, log, token, Number(user.id), approverToken)
     await scenarioFinalConsistency(ctx, log, token)
   } finally {
     await ctx.close()

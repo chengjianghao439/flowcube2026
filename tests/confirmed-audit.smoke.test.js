@@ -123,7 +123,8 @@ async function recordCount(checkId, itemId, scans) {
 async function approveCount(checkId) {
   const warehouseId = ctx.warehouse.id
   assert.equal((await checks.requestApproval(checkId, operator, [warehouseId], warehouseId)).status, 4)
-  assert.equal((await checks.approveDiff(checkId, operator, [warehouseId])).status, 5)
+  const { reviewVersion } = await checks.getScanItems(checkId, [warehouseId])
+  assert.equal((await checks.approveDiff(checkId, operator, [warehouseId], warehouseId, { expectedReviewVersion: reviewVersion })).status, 5)
 }
 
 function submitCount(checkId, requestKey) {
@@ -160,7 +161,7 @@ test('unsupported import file returns a business 400 rather than a server error'
   assert.equal(result.data.code, 'IMPORT_FILE_TYPE_INVALID')
 })
 
-test('scanned stockcheck keeps picked containers and checks actual shelf loss only', async () => {
+test('scanned stockcheck rejects incomplete shelf counts without posting a loss against picked stock', async t => {
   const c = await pool.getConnection()
   let picked
   try {
@@ -173,12 +174,16 @@ test('scanned stockcheck keeps picked containers and checks actual shelf loss on
     await c.query('UPDATE inventory_stock SET reserved=6 WHERE product_id=? AND warehouse_id=?', [productId, ctx.warehouse.id])
     await c.commit()
   } catch (e) { await c.rollback(); throw e } finally { c.release() }
+  t.after(() => q('UPDATE inventory_containers SET locked_by_task_id=NULL WHERE id=? AND locked_by_task_id=?', [picked.containerId, taskId]))
   const check = await checks.create({ warehouseId: ctx.warehouse.id, warehouseName: ctx.warehouse.name, checkType: 2, productIds: [productId], operator })
   const [[item]] = await q('SELECT id FROM inventory_check_items WHERE check_id=?', [check.id])
-  const scan = await recordCount(check.id, item.id, [{ barcode: containers[0].barcode, countedQty: 9 }])
-  assert.equal(scan.diffQty, -6)
-  await approveCount(check.id)
-  await submitCount(check.id, prefix + 'picked')
+  await assert.rejects(recordCount(check.id, item.id, [{ barcode: containers[0].barcode, countedQty: 9 }]),
+    { statusCode: 409, code: 'STOCKCHECK_SCOPE_LOCKED' })
+  await assert.rejects(checks.requestApproval(check.id, operator, [ctx.warehouse.id], ctx.warehouse.id), { code: 'STOCKCHECK_ITEMS_UNFILLED' })
+  const result = await checks.findById(check.id)
+  assert.deepEqual([result.status, result.items[0].actualQty, result.items[0].diffQty], [1, null, null])
+  const [[logs]] = await q("SELECT COUNT(*) n FROM inventory_logs WHERE ref_type='stockcheck' AND ref_id=?", [check.id])
+  assert.equal(+logs.n, 0)
   const [[row]] = await q('SELECT quantity,reserved FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [productId, ctx.warehouse.id])
   assert.equal(Number(row.quantity), 15); assert.equal(Number(row.reserved), 6)
   const [[saved]] = await q('SELECT remaining_qty,locked_by_task_id FROM inventory_containers WHERE id=?', [picked.containerId])

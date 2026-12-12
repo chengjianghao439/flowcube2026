@@ -9,7 +9,13 @@ const root = path.resolve(__dirname, '..')
 function load(file, mocks) {
   const filename = path.join(root, file), module = { exports: {} }, real = createRequire(filename)
   const source = process.env.SECURITY_SCOPE_BASELINE ? require('node:child_process').execFileSync('git', ['show', `${process.env.SECURITY_SCOPE_BASELINE}:${file}`], { cwd: root, encoding: 'utf8' }) : fs.readFileSync(filename, 'utf8')
-  vm.runInNewContext(source, { module, exports: module.exports, require: name => Object.hasOwn(mocks, name) ? mocks[name] : real(name) }, { filename })
+  function loadDependency(name) {
+    if (Object.hasOwn(mocks, name)) return mocks[name]
+    // 盘点子模块与门面使用同一份源码基线、数据库替身和授权上下文。
+    if (name.startsWith('./stockcheck.')) return load(path.relative(root, real.resolve(name)), mocks)
+    return real(name)
+  }
+  vm.runInNewContext(source, { module, exports: module.exports, require: loadDependency }, { filename })
   return module.exports
 }
 function scope(pool) { return load('backend/src/utils/warehouseScope.js', { '../config/db': { pool } }) }
@@ -102,20 +108,20 @@ function stockcheck() {
   const calls = [], conn = tx(async () => { throw new Error('No scan SQL expected') }), pool = { getConnection: async () => conn }
   const svc = load('backend/src/modules/stockcheck/stockcheck.service.js', {
     '../../config/db': { pool }, '../../utils/warehouseScope': scope(pool),
-    '../../engine/containerEngine': {}, '../../utils/codeGenerator': {},
+    '../../engine/containerEngine': {}, '../../engine/inventoryEngine': {}, '../../utils/codeGenerator': {},
     '../../utils/statusTransition': { lockStatusRow: async () => { calls.push('lock'); return { warehouse_id: 2, status: 5 } } },
     '../../utils/operationRequest': { beginResourceOperationRequest: async () => { calls.push('receipt'); return { replay: true, responseData: { scannedContainers: 1 } } } },
   })
   return { svc, calls }
 }
-test('stockcheck device and current scope are checked before an old successful receipt', async () => {
+for (const method of ['saveItemContainerScans', 'saveLocationContainerScans']) test(method + ' device and current scope are checked before an old successful receipt', async () => {
   for (const [scopeWarehouseIds, pdaWarehouseId] of [[[1, 2], 1], [[1, 2], null], [[1], 2]]) {
     const h = stockcheck()
-    await assert.rejects(() => h.svc.saveItemContainerScans(1, 1, [], { userId: 1 }, scopeWarehouseIds, 'r', pdaWarehouseId), e => e.statusCode === 403)
+    await assert.rejects(() => h.svc[method](1, 1, [], { userId: 1 }, scopeWarehouseIds, 'r', pdaWarehouseId), e => e.statusCode === 403)
     assert.deepEqual(h.calls, ['lock'])
   }
   const h = stockcheck()
-  assert.equal((await h.svc.saveItemContainerScans(1, 1, [], { userId: 1 }, [2], 'r', 2)).scannedContainers, 1)
+  assert.equal((await h.svc[method](1, 1, [], { userId: 1 }, [2], 'r', 2)).scannedContainers, 1)
   assert.deepEqual(h.calls, ['lock', 'receipt'])
 })
 
@@ -139,10 +145,15 @@ test('PDA controllers propagate authenticated scope/device context and ignore bo
   assert.equal(calls[0].args[1][0],2); assert.equal(calls[1].args[2][0],2); assert.equal(calls[1].args[3],2); assert.equal(calls[2].args[1][0],2)
   calls.length = 0
   const checks = load('backend/src/modules/stockcheck/stockcheck.controller.js', { '../../utils/response': response,
-    './stockcheck.service': { saveItemContainerScans: record('scan') }, './stockcheck.cycle': {},
+    './stockcheck.service': { saveItemContainerScans: record('scan'), saveLocationContainerScans: record('location') }, './stockcheck.cycle': {},
   })
   await checks.saveItemScans(req, {}, e => { throw e })
-  assert.equal(calls[0].args[4][0],2); assert.equal(calls[0].args[6],2)
+  await checks.saveLocationScans({ ...req, params: { id: 1, locationId: 6 } }, {}, e => { throw e })
+  assert.deepEqual(calls.map(c => c.name), ['scan', 'location'])
+  for (const c of calls) {
+    assert.equal(c.args[4][0], 2)
+    assert.equal(c.args[6], 2)
+  }
 })
 
 test('print-jobs read endpoints enforce intersected PDA device warehouse while keeping desktop scope', async () => {

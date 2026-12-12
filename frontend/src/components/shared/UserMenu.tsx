@@ -26,6 +26,7 @@ import {
   Download,
 } from 'lucide-react'
 import { useAuthStore } from '@/store/authStore'
+import { useDirtyGuardStore } from '@/store/dirtyGuardStore'
 import { useThemeStore, type ThemePreference } from '@/store/themeStore'
 import { useWorkspaceStore } from '@/store/workspaceStore'
 import { buildWorkspaceTabRegistrationFromPath } from '@/router/workspaceRouteMeta'
@@ -55,6 +56,7 @@ import { CURRENT_ERP_WEB_VERSION } from '@/constants/appVersion'
 import { isRemoteNewer, normalizeVersion } from '@/lib/appVersionCompare'
 import { toast } from '@/lib/toast'
 import { performSessionLogout } from '@/lib/authSession'
+import { confirmDirtyLeave } from '@/lib/unsavedChanges'
 import { getElectronBridge, openDesktopUpdateCenter } from '@/lib/platform'
 import { visibleAccountIdentity } from '@/lib/visibleAccountIdentity'
 import { formatDisplayDate } from '@/lib/dateTime'
@@ -116,11 +118,18 @@ export default function UserMenu() {
   useEffect(() => setMenuOpen(false), [location])
 
   const changePwd = useMutation({
-    mutationFn: () => client.put('/auth/change-password', { oldPassword: oldPwd, newPassword: newPwd }),
-    onSuccess: () => {
+    mutationFn: async () => {
+      const { sessionGeneration } = useAuthStore.getState()
+      await client.put('/auth/change-password', { oldPassword: oldPwd, newPassword: newPwd })
+      return sessionGeneration
+    },
+    onSuccess: sessionGeneration => {
+      if (useAuthStore.getState().sessionGeneration !== sessionGeneration) return
       setPwdOpen(false); setOldPwd(''); setNewPwd(''); setConfirmPwd('')
       toast.success('密码修改成功，即将退出登录')
-      setTimeout(() => performSessionLogout(), 1000)
+      setTimeout(() => {
+        if (useAuthStore.getState().sessionGeneration === sessionGeneration) performSessionLogout()
+      }, 1000)
     },
   })
 
@@ -371,7 +380,19 @@ export default function UserMenu() {
   const handlePwdSubmit = (e: React.FormEvent) => {
     e.preventDefault()
     if (newPwd !== confirmPwd) { toast.warning('两次输入的新密码不一致'); return }
-    changePwd.mutate()
+    const { dirtyTabs } = useDirtyGuardStore.getState()
+    const { sessionGeneration } = useAuthStore.getState()
+    confirmDirtyLeave({
+      isDirty: Object.keys(dirtyTabs).length > 0,
+      message: '工作区有未保存的修改。修改密码成功后将退出登录，确定放弃这些修改并继续吗？',
+      willNavigate: false,
+      proceed: () => {
+        // 原生确认可能延后返回，不能替新会话或新增的草稿确认。
+        if (useAuthStore.getState().sessionGeneration !== sessionGeneration
+          || useDirtyGuardStore.getState().dirtyTabs !== dirtyTabs) return
+        changePwd.mutate()
+      },
+    })
   }
 
   const handleOpenSettings = () => {

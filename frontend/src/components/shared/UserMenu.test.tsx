@@ -7,7 +7,11 @@ import userEvent from '@testing-library/user-event'
 import { MemoryRouter, useNavigate, type NavigateFunction } from 'react-router-dom'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import UserMenu from './UserMenu'
+import { DirtyGuardDialog } from './DirtyGuardDialog'
+import { useDirtyGuardStore } from '@/store/dirtyGuardStore'
 import { useAuthStore } from '@/store/authStore'
+import { payloadClient } from '@/api/client'
+import * as authSession from '@/lib/authSession'
 import * as usersApi from '@/api/users'
 
 vi.mock('@/api/appUpdate', () => ({
@@ -27,7 +31,7 @@ async function press(user: ReturnType<typeof userEvent.setup>, key: string) {
 
 function Harness() {
   navigate = useNavigate()
-  return <UserMenu />
+  return <><UserMenu /><DirtyGuardDialog /></>
 }
 
 beforeEach(async () => {
@@ -42,6 +46,10 @@ afterEach(async () => {
   await act(async () => root.unmount())
   queryClient.clear()
   host.remove()
+  vi.useRealTimers()
+  vi.restoreAllMocks()
+  useAuthStore.setState(useAuthStore.getInitialState())
+  useDirtyGuardStore.setState(useDirtyGuardStore.getInitialState())
 })
 
 test('键盘打开用户菜单、在操作间移动并用 Escape 回到触发器', async () => {
@@ -72,6 +80,95 @@ test('从用户菜单打开密码弹窗后，关闭弹窗可以继续使用原�
   await press(user, '{Escape}')
   expect(screen.queryByRole('dialog')).toBeNull()
   expect(document.activeElement).toBe(trigger)
+})
+
+async function preparePasswordChange(entry: string) {
+  const put = vi.spyOn(payloadClient, 'put').mockResolvedValue(null)
+  const logout = vi.spyOn(authSession, 'performSessionLogout').mockImplementation(() => {})
+  vi.spyOn(usersApi, 'getMyInfoApi').mockResolvedValue(null)
+  vi.spyOn(usersApi, 'getMyWarehouseScopeApi').mockResolvedValue([])
+  await act(async () => {
+    useAuthStore.getState().login('synthetic-session', null, {
+      id: 99, username: 'fixture', realName: '测试员', roleId: 2, roleName: '测试岗位',
+    })
+  })
+  const user = userEvent.setup()
+  await act(async () => user.click(screen.getByRole('button', { name: /用户菜单/ })))
+  await act(async () => user.click(screen.getByRole('menuitem', { name: entry })))
+  if (entry === '我的信息') {
+    await act(async () => user.click(screen.getByRole('button', { name: '修改密码' })))
+  }
+  const dialog = within(screen.getByRole('dialog', { name: '修改密码' }))
+  await act(async () => {
+    await user.type(dialog.getByLabelText(/当前密码/), 'a'.repeat(8))
+    await user.type(dialog.getByLabelText(/^新密码/), 'b'.repeat(8))
+    await user.type(dialog.getByLabelText(/确认新密码/), 'b'.repeat(8))
+  })
+  vi.useFakeTimers()
+  const submit = () => act(async () => dialog.getByRole('button', { name: '确认修改' }).click())
+  return { put, logout, submit }
+}
+
+test.each(['修改密码', '我的信息'])('从「%s」改密前保护其他标签的未保存修改，取消不发请求，确认后才改密退出', async entry => {
+  const guard = useDirtyGuardStore.getState()
+  guard.setDirty('/sale/new', true)
+  const { put, logout, submit } = await preparePasswordChange(entry)
+  await submit()
+  expect(put).not.toHaveBeenCalled()
+  expect(screen.getByRole('dialog', { name: '离开确认' }).textContent).toContain('退出登录')
+  await act(async () => screen.getByRole('button', { name: '继续编辑' }).click())
+  await act(async () => vi.advanceTimersByTimeAsync(1200))
+  expect(put).not.toHaveBeenCalled()
+  expect(logout).not.toHaveBeenCalled()
+  expect(guard.isTabDirty('/sale/new')).toBe(true)
+  expect(useAuthStore.getState().isAuthenticated).toBe(true)
+  await submit()
+  await act(async () => screen.getByRole('button', { name: '放弃本次修改' }).click())
+  expect(put).toHaveBeenCalledTimes(1)
+  expect(put).toHaveBeenCalledWith('/auth/change-password', { oldPassword: 'a'.repeat(8), newPassword: 'b'.repeat(8) })
+  await act(async () => vi.advanceTimersByTimeAsync(1200))
+  expect(logout).toHaveBeenCalledTimes(1)
+  expect(useDirtyGuardStore.getState().bypassNextBlock).toBe(false)
+})
+
+test('提交改密时单据已经保存，无需再确认离开', async () => {
+  const guard = useDirtyGuardStore.getState()
+  guard.setDirty('/sale/new', true)
+  const { put, logout, submit } = await preparePasswordChange('修改密码')
+  guard.setDirty('/sale/new', false)
+  await submit()
+  expect(useDirtyGuardStore.getState().pendingConfirm).toBeNull()
+  expect(put).toHaveBeenCalledTimes(1)
+  await act(async () => vi.advanceTimersByTimeAsync(1200))
+  expect(logout).toHaveBeenCalledTimes(1)
+})
+
+test('改密成功后的延迟退出不能踢掉已重新登录的会话', async () => {
+  const { logout, submit } = await preparePasswordChange('修改密码')
+  await submit()
+  await act(async () => {
+    const account = useAuthStore.getState().user!
+    useAuthStore.getState().login('next-synthetic-session', null, account)
+    await vi.advanceTimersByTimeAsync(1200)
+  })
+  expect(logout).not.toHaveBeenCalled()
+})
+
+test('确认后改密失败仍保护原草稿，重试须重新确认，旧确认不能覆盖新增的草稿', async () => {
+  const guard = useDirtyGuardStore.getState()
+  guard.setDirty('/sale/new', true)
+  const { put, logout, submit } = await preparePasswordChange('修改密码')
+  put.mockRejectedValueOnce(new Error('修改失败'))
+  await submit()
+  await act(async () => screen.getByRole('button', { name: '放弃本次修改' }).click())
+  await act(async () => vi.advanceTimersByTimeAsync(1200))
+  expect(logout).not.toHaveBeenCalled()
+  expect(guard.isTabDirty('/sale/new')).toBe(true)
+  expect(useDirtyGuardStore.getState().bypassNextBlock).toBe(false)
+  await submit()
+  guard.setDirty('/purchase/new', true)
+  await act(async () => screen.getByRole('button', { name: '放弃本次修改' }).click())
+  expect(put).toHaveBeenCalledTimes(1)
 })
 
 test('鼠标重复点用户按钮可以收起，外部路由切换也会关闭菜单', async () => {

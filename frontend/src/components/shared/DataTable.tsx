@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useTableColumns, isAction } from './useTableColumns'
-import { VirtualTableBody, VIRTUAL_TABLE_THRESHOLD } from './VirtualTableBody'
+import { VirtualTableBody, VIRTUAL_LIST_THRESHOLD } from './VirtualTableBody'
 import { Inbox } from 'lucide-react'
 import { TableTextPreview } from './TableTextPreview'
 import { TableColumnHeader } from './TableColumnHeader'
@@ -13,7 +13,7 @@ interface DataTableProps<T extends object> {
   loading?: boolean
   /** 后台静默刷新中（已有数据时顶部显示细进度条，不替换行内容） */
   isFetching?: boolean
-  /** 达到 200 行时仅渲染可见行，选择和导出仍使用完整数据。 */
+  /** 达到列表阈值时仅渲染可见行，选择和导出仍使用完整数据。 */
   virtualized?: boolean
   /** 虚拟行内有键盘操作时保留聚焦行，失焦后恢复普通可视范围。 */
   preserveFocus?: boolean
@@ -46,6 +46,8 @@ interface DataTableProps<T extends object> {
   fluid?: boolean
   /** 可聚焦的横向滚动区名称。 */
   scrollLabel?: string
+  /** 仅在首列为单号、末列为操作且中间仍有空间时固定两端。 */
+  pinOrderEdges?: boolean
 }
 
 const scrollCellClass = 'overflow-x-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring'
@@ -57,27 +59,39 @@ export default function DataTable<T extends object>({
   onRowDoubleClick,
   columnStorageKey,
   sortKey, sortDirection, onSortChange,
-  fluid = false, scrollLabel,
+  fluid = false, scrollLabel, pinOrderEdges = false,
 }: DataTableProps<T>) {
   const isSelectEnabled = !!(selectable || selectionMode)
   const { orderedColumns, usesPercent, getColumnWidth, getPercentColumnWidth, percentMinWidth, colgroupRef, tableRef, tableWidth, hasCustomWidths, setDraggingKey, draggingKey, moveColumn, startResize, fitColumn, resizeCleanupRef, measureWidths, savePixelWidths } = useTableColumns({ columns, fluid, columnStorageKey, isSelectEnabled, fitData: virtualized ? data : undefined })
   const scrollRef = useRef<HTMLDivElement>(null)
+  const sectionActive = useSectionActive()
   const scrollHintId = useId()
+  const last = orderedColumns.at(-1)
+  const pinEdges = pinOrderEdges && !isSelectEnabled && orderedColumns[0]?.key === 'orderNo'
+    && !!last && isAction(String(last.key), last.title)
   const [hasHorizontalOverflow, setHasHorizontalOverflow] = useState(false)
   useEffect(() => {
     const scroll = scrollRef.current
     const table = tableRef.current
-    if (!scrollLabel || !scroll || !table) return
-    const measure = () => setHasHorizontalOverflow(scroll.scrollWidth > scroll.clientWidth + 1)
+    if (!sectionActive || !scrollLabel || !scroll || !table) return
+    const measure = () => {
+      const overflow = scroll.scrollWidth > scroll.clientWidth + 1
+      setHasHorizontalOverflow(overflow)
+      const cells = table.tHead?.rows[0]?.cells
+      const start = cells?.[0]?.offsetWidth ?? 0
+      const end = cells?.[cells.length - 1]?.offsetWidth ?? 0
+      const pin = pinEdges && overflow && start + end <= scroll.clientWidth / 2 && scroll.clientWidth >= 640
+      scroll.toggleAttribute('data-pinned-edges', pin)
+      scroll.style.scrollPaddingInline = pin ? `${start}px ${end}px` : ''
+    }
     measure()
     if (typeof ResizeObserver === 'undefined') return
     const observer = new ResizeObserver(measure)
     observer.observe(scroll)
     observer.observe(table)
     return () => observer.disconnect()
-  }, [scrollLabel, tableRef, percentMinWidth, tableWidth])
+  }, [sectionActive, pinEdges, scrollLabel, tableRef, percentMinWidth, tableWidth])
 
-  const sectionActive = useSectionActive()
   const hasScrollableCells = orderedColumns.some(col => col.noWrap || isAction(String(col.key), col.title))
   useEffect(() => {
     const table = tableRef.current
@@ -127,8 +141,8 @@ export default function DataTable<T extends object>({
     }
   }, [hasScrollableCells, sectionActive, tableRef])
 
-  const enabledIds = useMemo(() => data.filter(row => !selectableCheck || selectableCheck(row))
-    .map(row => Number((row as Record<string, unknown>)[String(rowKey)])), [data, rowKey, selectableCheck])
+  const enabledIds = useMemo(() => !isSelectEnabled ? [] : data.filter(row => !selectableCheck || selectableCheck(row))
+    .map(row => Number((row as Record<string, unknown>)[String(rowKey)])), [data, isSelectEnabled, rowKey, selectableCheck])
   const allSelected = enabledIds.length > 0 && enabledIds.every(id => selectedIds?.has(id))
   const someSelected = !allSelected && enabledIds.some(id => selectedIds?.has(id))
 
@@ -216,7 +230,7 @@ export default function DataTable<T extends object>({
     )
   }
 
-  const renderVirtual = virtualized && !loading && data.length >= VIRTUAL_TABLE_THRESHOLD
+  const renderVirtual = virtualized && !loading && data.length >= VIRTUAL_LIST_THRESHOLD
   const getRowKey = useCallback((row: T) => String(row[rowKey]), [rowKey])
   return (
     <div className="desktop-table relative min-w-0 max-w-full rounded-lg border border-border bg-card overflow-hidden">

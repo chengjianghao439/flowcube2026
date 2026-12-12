@@ -552,14 +552,13 @@ async function softDelete(id) {
   await pool.query('UPDATE product_items SET deleted_at=NOW() WHERE id=? AND deleted_at IS NULL',[id])
 }
 
-async function enqueueLabel(id, { createdBy = null, preferClientId = null, scopeWarehouseIds = null } = {}) {
+async function enqueueLabel(id, { createdBy = null, scopeWarehouseIds = null } = {}) {
   await findById(id)
   const printJobs = require('../print-jobs/print-jobs.service')
   // 不传 jobUniqueKey：由打印域按「对象 + 时间窗」默认分桶去重（见 print-jobs.label-command）
   return printJobs.enqueueProductLabelJob({
     productId: id,
     createdBy,
-    preferClientId,
     scopeWarehouseIds,
   })
 }

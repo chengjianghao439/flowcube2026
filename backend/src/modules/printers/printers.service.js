@@ -4,6 +4,9 @@ const { assertBoundWarehouseInScope, scopeFilter } = require('../../utils/wareho
 const crypto = require('crypto')
 const { requireClientIdentity, hashCredential, SAFE_CLIENT_ID } = require('./print-client-auth')
 
+const { lockWarehouse, checkCoverage } = require('../printer-bindings/coverage')
+const { bindLocal, setUses, assertIdle, assertUniqueName } = require('./local-bindings')
+
 const TYPE_NAME = { 1: '标签打印机', 2: '面单打印机', 3: 'A4打印机' }
 
 function fmt(row) {
@@ -12,6 +15,8 @@ function fmt(row) {
     name:        row.name,
     code:        row.code,
     type:        row.type,
+    warehouseName: row.warehouse_name,
+    online: Boolean(row.online),
     warehouseId: row.warehouse_id != null ? Number(row.warehouse_id) : null,
     typeName:    TYPE_NAME[row.type] || '其他',
     description: row.description,
@@ -37,8 +42,11 @@ async function findAll({ type, scopeWarehouseIds = null } = {}) {
   params.push(...scope.params)
   const where = 'WHERE ' + conds.join(' AND ') + scope.sql
   const [rows] = await pool.query(
-    `SELECT p.*, pc.alias_name AS client_alias_name, pc.hostname AS client_hostname
+    `SELECT p.*, w.name AS warehouse_name,
+            pc.last_seen >= DATE_SUB(NOW(),INTERVAL 30 SECOND) AND pc.revoked_at IS NULL AND pc.credential_hash IS NOT NULL AS online,
+            pc.alias_name AS client_alias_name, pc.hostname AS client_hostname
      FROM printers p
+     LEFT JOIN inventory_warehouses w ON w.id=p.warehouse_id
      LEFT JOIN print_clients pc ON pc.client_id = p.client_id
      ${where} ORDER BY p.type, p.id`,
     params,
@@ -48,8 +56,11 @@ async function findAll({ type, scopeWarehouseIds = null } = {}) {
 
 async function findById(id, scopeWarehouseIds = null) {
   const [[row]] = await pool.query(
-    `SELECT p.*, pc.alias_name AS client_alias_name, pc.hostname AS client_hostname
+    `SELECT p.*, w.name AS warehouse_name,
+            pc.last_seen >= DATE_SUB(NOW(),INTERVAL 30 SECOND) AND pc.revoked_at IS NULL AND pc.credential_hash IS NOT NULL AS online,
+            pc.alias_name AS client_alias_name, pc.hostname AS client_hostname
      FROM printers p
+     LEFT JOIN inventory_warehouses w ON w.id=p.warehouse_id
      LEFT JOIN print_clients pc ON pc.client_id = p.client_id
      WHERE p.id=?`,
     [id],
@@ -106,24 +117,35 @@ async function create({
   const src =
     source === 'local_desktop' || source === 'client' || source === 'manual' ? source : 'manual'
   const clientIdVal = clientId != null ? String(clientId).trim().slice(0, 200) || null : null
-  if (clientIdVal) await assertClientForPrinter(clientIdVal, wh, scopeWarehouseIds)
   const finalCode = await allocateUniqueCodeGlobally(code)
-  const [r] = await pool.query(
-    'INSERT INTO printers (name, code, type, warehouse_id, description, source, client_id) VALUES (?,?,?,?,?,?,?)',
-    [nameNorm, finalCode, type, wh, description || null, src, clientIdVal],
-  )
-  return findById(r.insertId, scopeWarehouseIds)
+  const conn = await pool.getConnection()
+  let id
+  try {
+    await conn.beginTransaction()
+    if (clientIdVal) {
+      await assertClientForPrinter(clientIdVal, wh, scopeWarehouseIds, conn)
+      await assertUniqueName(conn, clientIdVal, nameNorm)
+    }
+    const [r] = await conn.query(
+      'INSERT INTO printers (name, code, type, warehouse_id, description, source, client_id) VALUES (?,?,?,?,?,?,?)',
+      [nameNorm, finalCode, type, wh, description || null, src, clientIdVal],
+    )
+    id = r.insertId
+    await conn.commit()
+  } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
+  return findById(id, scopeWarehouseIds)
 }
 
 async function assertClientForPrinter(clientId, warehouseId, scopeWarehouseIds, exec = pool) {
-  const [[client]] = await exec.query('SELECT client_id, warehouse_id, credential_hash, revoked_at FROM print_clients WHERE client_id=?', [clientId])
-  if (!client?.credential_hash || client.revoked_at) throw new AppError('工作站尚未注册或已撤销，请先由管理员注册本机', 400, 'PRINT_CLIENT_NOT_REGISTERED')
+  const [[client]] = await exec.query('SELECT client_id, warehouse_id, credential_hash, revoked_at FROM print_clients WHERE client_id=? FOR UPDATE', [clientId])
+  if (!client?.credential_hash || client.revoked_at) throw new AppError('请由管理员在连接打印机的电脑上重新绑定打印机', 400, 'PRINT_CLIENT_NOT_REGISTERED')
   assertBoundWarehouseInScope(scopeWarehouseIds, client.warehouse_id, '打印工作站')
-  if (client.warehouse_id != null && Number(client.warehouse_id) !== Number(warehouseId)) throw new AppError('打印机与注册工作站的仓库不一致', 403, 'PRINT_CLIENT_WAREHOUSE_MISMATCH')
+  if (client.warehouse_id != null && Number(client.warehouse_id) !== Number(warehouseId)) throw new AppError('打印机与所属电脑的仓库不一致', 403, 'PRINT_CLIENT_WAREHOUSE_MISMATCH')
 }
 
 async function update(id, input, scopeWarehouseIds = null) {
   if (input.status !== undefined && ![0, 1].includes(Number(input.status))) throw new AppError('打印机状态只能是 0(停用) 或 1(启用)', 400)
+  let warning = null
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
@@ -139,21 +161,29 @@ async function update(id, input, scopeWarehouseIds = null) {
     // Status/description edits must still work for retired or legacy stations. Only a
     // new association (including moving its warehouse) needs a live credential.
     if (clientId && (clientId !== row.client_id || Number(wh) !== Number(row.warehouse_id))) await assertClientForPrinter(clientId, wh, scopeWarehouseIds, conn)
+    const changed = clientId !== row.client_id || wh !== row.warehouse_id || name !== row.name || (input.type ?? row.type) !== row.type
+    const disabling = input.status === 0 && row.status === 1
+    if (changed || disabling) {
+      await lockWarehouse(conn, row.warehouse_id, scopeWarehouseIds)
+      await assertIdle(conn, id)
+      if (changed) {
+        if (clientId) await assertUniqueName(conn, clientId, name, id)
+        const [[binding]] = await conn.query('SELECT id FROM printer_bindings WHERE printer_id=? LIMIT 1', [id])
+        if (binding) throw new AppError('请在打印机管理中重新绑定该打印机', 409)
+      }
+    }
     await conn.query('UPDATE printers SET name=?, code=?, type=?, description=?, status=?, client_id=?, warehouse_id=? WHERE id=?', [
       name, input.code ?? row.code, input.type ?? row.type,
       input.description === undefined ? row.description : input.description || null,
       input.status === undefined ? row.status : Number(input.status), clientId, wh, id,
     ])
+    warning = disabling ? await checkCoverage(conn, wh) : null
     await conn.commit()
   } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
-  return findById(id, scopeWarehouseIds)
+  return { ...(await findById(id, scopeWarehouseIds)), warning }
 }
 
-/**
- * 删除打印机时必须一并清理其用途绑定。
- * printer_bindings 无外键约束，残留的悬空绑定会让打印路由整体失效
- * （候选集非空但全部不可用 → 跳过 fallback 链 → 兜底到全库第一台打印机）。
- */
+// 用途绑定和设备在同一事务内删除，覆盖不足时一起回滚。
 async function remove(id, scopeWarehouseIds = null) {
   const conn = await pool.getConnection()
   try {
@@ -161,9 +191,14 @@ async function remove(id, scopeWarehouseIds = null) {
     const [[printer]] = await conn.query('SELECT id, warehouse_id FROM printers WHERE id=? FOR UPDATE', [id])
     if (!printer) throw new AppError('打印机不存在', 404)
     assertBoundWarehouseInScope(scopeWarehouseIds, printer.warehouse_id, '打印机')
+    await lockWarehouse(conn, printer.warehouse_id, scopeWarehouseIds)
+    await assertIdle(conn, id)
+    const [before] = await conn.query('SELECT print_type FROM printer_bindings WHERE warehouse_id=? AND printer_id=?', [printer.warehouse_id, id])
     await conn.query('DELETE FROM printer_bindings WHERE printer_id=?', [id])
     await conn.query('DELETE FROM printers WHERE id=?', [id])
+    const warning = await checkCoverage(conn, printer.warehouse_id, before.map(r => r.print_type))
     await conn.commit()
+    return { warning }
   } catch (e) { await conn.rollback(); throw e } finally { conn.release() }
 }
 
@@ -187,7 +222,7 @@ async function registerClient({ clientId, hostname, warehouseId }, scopeWarehous
   try {
     await pool.query('INSERT INTO print_clients (client_id, hostname, warehouse_id, credential_hash, revoked_at, status) VALUES (?, ?, ?, ?, NULL, 0)', [clientId, String(hostname).trim().slice(0, 200), wh, hashCredential(credential)])
   } catch (e) {
-    if (e.code === 'ER_DUP_ENTRY') throw new AppError('工作站已注册，不能覆盖。丢失凭据时请撤销旧工作站后注册新的本机身份', 409, 'PRINT_CLIENT_ALREADY_REGISTERED')
+    if (e.code === 'ER_DUP_ENTRY') throw new AppError('本机已有打印绑定，无法直接覆盖', 409, 'PRINT_CLIENT_ALREADY_REGISTERED')
     throw e
   }
   return { clientId, credential, warehouseId: wh }
@@ -248,4 +283,4 @@ async function updateClientAlias(clientId, aliasName, scopeWarehouseIds = null) 
   return { clientId, aliasName: aliasName || null }
 }
 
-module.exports = { findAll, findById, create, update, remove, heartbeatClient, markOfflineClients, listOnlineClients, listAllClients, updateClientAlias, registerClient, revokeClient, registrationWarehouses }
+module.exports = { bindLocal, setUses, findAll, findById, create, update, remove, heartbeatClient, markOfflineClients, listOnlineClients, listAllClients, updateClientAlias, registerClient, revokeClient, registrationWarehouses }

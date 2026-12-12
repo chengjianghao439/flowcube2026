@@ -63,7 +63,7 @@ function button(label: string, scope: ParentNode = host) {
 }
 async function click(label: string, scope: ParentNode = host) { await act(async () => button(label, scope).click()) }
 const keyword = () => dialog().querySelector<HTMLInputElement>('input[placeholder="请输入关键字…"]')!
-const zone = () => dialog().querySelector<HTMLInputElement>('input[placeholder="按库区（如 A/B/C）查询…"]')!
+const zone = () => dialog().querySelector<HTMLInputElement>('input[placeholder="按区域（如 A/B/C）查询…"]')!
 const selections = () => [...dialog().querySelectorAll<HTMLButtonElement>('[role="combobox"]')]
 function fields() {
   return { keyword: keyword().value, zone: zone().value, warehouse: selections()[0].textContent }
@@ -94,11 +94,11 @@ const listRequests = () => requests.filter(url => url.pathname === `/api${listPa
 async function ready() {
   await draw()
   await wait(() => expect(query.getQueryCache().find({ queryKey: [listKey], exact: false })?.state.status).toBe('success'))
-  await wait(() => expect(query.getQueryData(['warehouses-simple'])).toEqual([warehouse]))
+  await wait(() => expect(query.getQueriesData({ queryKey: ['warehouses-simple'] })[0]?.[1]).toEqual([warehouse]))
 }
 async function openQuery() {
   await click('查询')
-  await wait(() => expect(query.getQueryData(['warehouses', 'active'])).toEqual([warehouse]))
+  await wait(() => expect(query.getQueriesData({ queryKey: ['warehouses', 'active'] })[0]?.[1]).toEqual([warehouse]))
 }
 async function apply() {
   await openQuery(); await edit(applied); await click('查询', dialog())
@@ -126,22 +126,39 @@ afterEach(async () => {
   expect(unexpected).toEqual([])
 })
 
-test('RACK-Q01 仓库首次正常读取完成不覆盖打开的关键字与库区草稿', async () => {
+test('原址往返后，同 ID 的仓库下拉重新读取，不使用原服务的名称', async () => {
+  query.setQueryDefaults(['warehouses', 'active'], { gcTime: 600_000 })
+  await ready()
+  await openQuery()
+  const newWarehouse = { ...warehouse, name: '新地址同号库' }
+  respondWarehouses = () => response({ success: true, data: [newWarehouse] })
+  await act(async () => {
+    setApiClientBaseURL('http://query-draft.fixture.invalid/alternate')
+    setApiClientBaseURL('http://query-draft.fixture.invalid/api')
+  })
+  await wait(() => expect(document.querySelector('[role="dialog"]')).toBeNull())
+  await click('查询')
+  await wait(() => expect(query.getQueriesData({ queryKey: ['warehouses', 'active'] }).map(([, data]) => data)).toContainEqual([newWarehouse]))
+  await select(0, newWarehouse.name)
+  expect(fields().warehouse).toBe(newWarehouse.name)
+})
+
+test('RACK-Q01 仓库首次正常读取完成不覆盖打开的关键字与区域草稿', async () => {
   const releases: Array<(value: Response) => void> = []
   respondWarehouses = () => new Promise(resolve => { releases.push(resolve) })
   await draw(); await wait(() => expect(releases.length).toBeGreaterThan(0))
   await click('查询'); await type(keyword(), draft.keyword); await type(zone(), draft.zone)
   const input = keyword(); await act(async () => input.focus())
   await act(async () => { for (const release of releases) release(response({ success: true, data: [warehouse] })) })
-  await wait(() => expect(query.getQueryData(['warehouses-simple'])).toEqual([warehouse]))
+  await wait(() => expect(query.getQueriesData({ queryKey: ['warehouses-simple'] })[0]?.[1]).toEqual([warehouse]))
   expect({ keyword: keyword().value, zone: zone().value }).toEqual({ keyword: draft.keyword, zone: draft.zone })
   expect(document.activeElement).toBe(input); expect(listRequests()).toHaveLength(1)
 })
 test('RACK-Q02 仓库选项正常更新保留已选与未应用的全部草稿及焦点', async () => {
   await ready(); await openQuery(); await edit(draft)
   const input = keyword(); await act(async () => input.focus()); expect(fields()).toEqual(draft)
-  await act(async () => { query.setQueryData(['warehouses-simple'], [warehouse, { id: 9, name: '新合成仓' }]) })
-  await wait(() => expect(query.getQueryData(['warehouses-simple'])).toHaveLength(2))
+  await act(async () => { query.setQueriesData({ queryKey: ['warehouses-simple'] }, [warehouse, { id: 9, name: '新合成仓' }]) })
+  await wait(() => expect(query.getQueriesData({ queryKey: ['warehouses-simple'] })[0]?.[1]).toHaveLength(2))
   await wait(() => expect(host.textContent).toContain('货架管理'))
   expect(fields()).toEqual(draft); expect(document.activeElement).toBe(input)
   expect(listRequests()).toHaveLength(1)
@@ -170,7 +187,7 @@ test('RACK-Q05 真实工作区隐藏并恢复保留未应用草稿与原已应�
   await click('切到旁页'); await wait(() => expect(document.querySelector('[role="dialog"]')).toBeNull())
   expect(host.querySelector('[data-location]')?.textContent).toBe('/warehouses')
   await click('返回原列表'); await wait(() => expect(document.querySelector('[role="dialog"]')).not.toBeNull())
-  await wait(() => expect(query.getQueryData(['warehouses', 'active'])).toEqual([warehouse]))
+  await wait(() => expect(query.getQueriesData({ queryKey: ['warehouses', 'active'] })[0]?.[1]).toEqual([warehouse]))
   expect(fields()).toEqual(draft); expect(host.querySelector('[data-location]')?.textContent).toBe(listPath)
   expect(host.textContent).toContain(`关键字：${applied.keyword}`); expect(listRequests()).toHaveLength(before)
 })

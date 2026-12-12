@@ -30,7 +30,7 @@ import {
   playPdaSuccessSound,
 } from '@/lib/pdaSounds'
 import { performSessionLogout } from '@/lib/authSession'
-import { getDeviceCredential, getDeviceSession } from '@/lib/pdaDeviceBinding'
+import { getDeviceCredential, getDeviceSession, getPendingWarehouseChoice } from '@/lib/pdaDeviceBinding'
 import { visibleAccountIdentity } from '@/lib/visibleAccountIdentity'
 import { CURRENT_ERP_WEB_VERSION } from '@/constants/appVersion'
 
@@ -97,7 +97,7 @@ export default function PdaSettingsPage() {
   const credential = getDeviceCredential()
   const session = getDeviceSession()
   const deviceBound = !!credential
-  const sessionReady = !!session
+  const sessionReady = !!session?.warehouseId
   const identity = visibleAccountIdentity(user ?? {})
 
   const selectedThemeOption = THEME_OPTIONS.find(o => o.value === themePreference) ?? THEME_OPTIONS[0]
@@ -105,7 +105,7 @@ export default function PdaSettingsPage() {
   const selectedErrorOption = PDA_ERROR_SOUND_OPTIONS.find(o => o.id === errorSound) ?? PDA_ERROR_SOUND_OPTIONS[0]
 
   const deviceTone = !deviceBound ? 'danger' : sessionReady ? 'success' : 'warning'
-  const deviceStatusLabel = !deviceBound ? '未绑定' : sessionReady ? '已绑定' : '待续期'
+  const deviceStatusLabel = !deviceBound ? '未绑定' : sessionReady ? '已绑定' : getPendingWarehouseChoice() ? '待选仓' : '待续期'
   const deviceSubtitle = !deviceBound
     ? '点击扫码绑定设备'
     : session?.warehouseName

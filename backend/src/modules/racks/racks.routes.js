@@ -13,7 +13,13 @@ router.use(authMiddleware)
 const BINDING_VIEW_PERMS = [PERMISSIONS.RACK_VIEW, PERMISSIONS.LOCATION_VIEW, PERMISSIONS.INVENTORY_VIEW]
 const BINDING_WRITE_PERMS = [PERMISSIONS.RACK_UPDATE, PERMISSIONS.LOCATION_UPDATE, PERMISSIONS.INVENTORY_CONTAINER_MOVE]
 
-router.get('/active', requirePermission(PERMISSIONS.RACK_VIEW), ctrl.listActive)
+router.get('/areas', requireAnyPermission([PERMISSIONS.RACK_VIEW, PERMISSIONS.PRINT_PRINTER_VIEW]), ctrl.areas)
+router.post('/areas', requirePermission(PERMISSIONS.RACK_UPDATE), validateBody(z.object({
+  warehouseId: z.number().int().positive(), name: z.string().trim().min(1).max(20),
+  status: z.union([z.literal(0), z.literal(1)]), id: z.number().int().positive().optional(),
+}).strict()), ctrl.saveArea)
+
+router.get('/active', pdaSessionOptional(), requirePermission(PERMISSIONS.RACK_VIEW), ctrl.listActive)
 router.get('/bindings/resolve-target',
   pdaSessionOptional(),
   requireAnyPermission(BINDING_VIEW_PERMS),
@@ -54,7 +60,7 @@ router.delete('/bindings/:bindingId',
   validatePositiveIntParam('bindingId', '绑定记录编号'),
   ctrl.deleteBinding,
 )
-router.get('/',       requirePermission(PERMISSIONS.RACK_VIEW), ctrl.list)
+router.get('/',       pdaSessionOptional(), requirePermission(PERMISSIONS.RACK_VIEW), ctrl.list)
 router.post('/scan-hint',
   requirePermission(PERMISSIONS.RACK_VIEW),
   validateBody(z.object({
@@ -65,7 +71,7 @@ router.post('/scan-hint',
   })),
   ctrl.scanHint,
 )
-router.get('/:id',    requirePermission(PERMISSIONS.RACK_VIEW), ctrl.detail)
+router.get('/:id',    pdaSessionOptional(), requirePermission(PERMISSIONS.RACK_VIEW), ctrl.detail)
 router.post('/',      requirePermission(PERMISSIONS.RACK_CREATE), ctrl.create)
 router.put('/:id',    requirePermission(PERMISSIONS.RACK_UPDATE), ctrl.update)
 router.delete('/:id', requirePermission(PERMISSIONS.RACK_DELETE), ctrl.remove)

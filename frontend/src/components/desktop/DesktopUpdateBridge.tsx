@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { AlertCircle, Download, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { DESKTOP_UPDATE_OPEN_EVENT, getElectronBridge } from '@/lib/platform'
+import { getDirtyTabTitles } from '@/lib/electronUnloadGate'
 import { toast } from '@/lib/toast'
 import { useDirtyGuardStore } from '@/store/dirtyGuardStore'
 
@@ -24,8 +25,8 @@ function progressLabel({ percent, received }: DesktopUpdateState) {
   return received ? `${(received / 1024 / 1024).toFixed(1)} MB` : '正在连接…'
 }
 
-function checkForUpdate() {
-  void getElectronBridge()?.triggerUpdateCheck?.().catch(() => toast.error('无法检查更新，请稍后重试'))
+function canCheckUpdate(stage: DesktopUpdateState['stage']): boolean {
+  return stage === 'idle' || stage === 'current' || stage === 'cancelled' || stage === 'error'
 }
 
 /** 根部订阅让登录页和业务工作区共用主进程的更新状态。 */
@@ -33,57 +34,105 @@ export function DesktopUpdateBridge() {
   const [update, setUpdate] = useState<DesktopUpdateState>({ stage: 'idle' })
   const [open, setOpen] = useState(false)
   const [restartPending, setRestartPending] = useState(false)
-  const [minimizedStage, setMinimizedStage] = useState<DesktopUpdateState['stage'] | null>(null)
+  const [minimizedNotice, setMinimizedNotice] = useState<string | null>(null)
+  const latestUpdate = useRef(update)
+  const checking = useRef(false)
+  const restarting = useRef(false)
+  const cancelling = useRef(false)
+
+  const checkForUpdate = useCallback(async () => {
+    if (checking.current || !canCheckUpdate(latestUpdate.current.stage)) return
+    checking.current = true
+    try {
+      await getElectronBridge()?.triggerUpdateCheck?.()
+    } catch {
+      if (latestUpdate.current.stage === 'checking' || canCheckUpdate(latestUpdate.current.stage)) {
+        latestUpdate.current = { stage: 'error', message: '无法检查更新，请稍后重试' }
+        setUpdate(latestUpdate.current)
+      }
+    } finally {
+      checking.current = false
+    }
+  }, [])
+
+  async function cancelDownload() {
+    if (cancelling.current || latestUpdate.current.stage !== 'downloading') return
+    cancelling.current = true
+    try {
+      await getElectronBridge()?.cancelUpdateDownload?.()
+    } catch {
+      toast.error('无法取消下载，请稍后重试')
+    } finally {
+      cancelling.current = false
+    }
+  }
 
   useEffect(() => {
     const bridge = getElectronBridge()
     if (!bridge?.subscribeUpdateState) return
-    const unsubscribe = bridge.subscribeUpdateState(setUpdate)
+    const unsubscribe = bridge.subscribeUpdateState(state => {
+      latestUpdate.current = state
+      setUpdate(state)
+    })
     const handleOpen = () => {
       setOpen(true)
-      checkForUpdate()
+      void checkForUpdate()
     }
     window.addEventListener(DESKTOP_UPDATE_OPEN_EVENT, handleOpen)
     return () => {
+      latestUpdate.current = { stage: 'idle' }
       unsubscribe()
       window.removeEventListener(DESKTOP_UPDATE_OPEN_EVENT, handleOpen)
     }
-  }, [])
+  }, [checkForUpdate])
 
   const { stage, version, current, notes, message, percent } = update
   const downloading = stage === 'downloading' || stage === 'cancelling'
-  const noticeStage = downloading ? 'downloading' : stage
+  const noticeKey = `${downloading ? 'downloading' : stage}:${version ?? ''}`
   const showNotice = downloading || stage === 'ready' || (stage === 'error' && update.showNotice)
   const locked = restartPending || stage === 'installing'
-  const canCheck = stage === 'idle' || stage === 'current' || stage === 'cancelled' || stage === 'error'
+  const canCheck = canCheckUpdate(stage)
 
   function handleRestart() {
     const restart = getElectronBridge()?.restartToUpdate
-    if (!restart || locked) return
+    if (!restart || locked || restarting.current || latestUpdate.current.stage !== 'ready') return
+    restarting.current = true
     setOpen(true)
     setRestartPending(true)
-    const doRestart = () => {
-      void restart()
-        .catch(() => toast.error('无法启动更新，请重新检查'))
-        .finally(() => setRestartPending(false))
+    const release = () => {
+      restarting.current = false
+      setRestartPending(false)
     }
     const dirty = useDirtyGuardStore.getState()
-    if (Object.keys(dirty.dirtyTabs).length === 0) {
+    const doRestart = () => {
+      // 原生确认异步返回时，旧版本或旧表单的同意不能覆盖当前工作区。
+      if (latestUpdate.current.stage !== 'ready' || latestUpdate.current.version !== version
+        || dirty.dirtyTabs !== useDirtyGuardStore.getState().dirtyTabs) return release()
+      void restart()
+        .catch(() => toast.error('无法启动更新，请重新检查'))
+        .finally(release)
+    }
+    const titles = getDirtyTabTitles()
+    if (titles.length === 0) {
       doRestart()
       return
     }
-    dirty.showConfirm('有未保存的单据或表单。确定放弃这些修改并重启升级吗？', doRestart, () => setRestartPending(false))
+    dirty.showConfirm(
+      `有 ${titles.length} 个页面包含未保存的单据或表单。确定放弃修改并重启升级吗？\n${titles.join('、')}`,
+      doRestart,
+      release,
+    )
   }
 
   return (
     <>
-      {showNotice && !open && (minimizedStage === noticeStage ? (
-        <Button type="button" variant="outline" size="sm" className="fixed bottom-4 right-5 z-40 bg-popover shadow-md" onClick={() => {
-          setMinimizedStage(null)
+      {showNotice && !open && (minimizedNotice === noticeKey ? (
+        <Button type="button" variant="outline" size="sm" className="pointer-events-auto bg-popover shadow-md" onClick={() => {
+          setMinimizedNotice(null)
           setOpen(true)
         }}><Download aria-hidden="true" />桌面更新</Button>
       ) : (
-        <aside aria-label="桌面更新提醒" className="fixed inset-x-4 bottom-4 z-40 flex flex-wrap items-center gap-2 rounded-[var(--desktop-radius-popover,14px)] border bg-popover p-3 text-popover-foreground shadow-[var(--desktop-shadow-lg,var(--shadow-popover))] sm:left-auto sm:right-5 sm:w-[29rem] sm:gap-x-3 sm:px-4">
+        <aside aria-label="桌面更新提醒" className="pointer-events-auto flex w-full flex-wrap items-center gap-2 rounded-[var(--desktop-radius-popover,14px)] border bg-popover p-3 text-popover-foreground shadow-[var(--desktop-shadow-lg,var(--shadow-popover))] sm:w-[29rem] sm:gap-x-3 sm:px-4">
           {stage === 'error'
             ? <AlertCircle aria-hidden="true" className="size-4 shrink-0 text-destructive-ink" />
             : <Download aria-hidden="true" className="size-4 shrink-0 text-primary" />}
@@ -95,7 +144,7 @@ export function DesktopUpdateBridge() {
           </div>
           <Button type="button" variant="outline" size="sm" onClick={() => setOpen(true)}>查看更新</Button>
           {stage === 'ready' && <Button type="button" size="sm" onClick={handleRestart}>重启升级</Button>}
-          <Button type="button" variant="ghost" size="icon" className="size-8 rounded-[6px]" aria-label="收起更新提醒" onClick={() => setMinimizedStage(noticeStage)}>
+          <Button type="button" variant="ghost" size="icon" className="size-8 rounded-[6px]" aria-label="收起更新提醒" onClick={() => setMinimizedNotice(noticeKey)}>
             <X aria-hidden="true" />
           </Button>
         </aside>
@@ -125,9 +174,7 @@ export function DesktopUpdateBridge() {
           <DialogFooter>
             <Button type="button" variant="outline" disabled={locked} onClick={() => setOpen(false)}>{showNotice ? '稍后' : '关闭'}</Button>
             {downloading && (
-              <Button type="button" variant="outline" disabled={stage !== 'downloading'} onClick={() => {
-                void getElectronBridge()?.cancelUpdateDownload?.().catch(() => toast.error('无法取消下载，请稍后重试'))
-              }}>取消下载</Button>
+              <Button type="button" variant="outline" disabled={stage !== 'downloading'} onClick={cancelDownload}>取消下载</Button>
             )}
             {canCheck && <Button type="button" onClick={checkForUpdate}>{stage === 'error' || stage === 'cancelled' ? '重新检查' : '检查更新'}</Button>}
             {stage === 'ready' && <Button type="button" disabled={locked} onClick={handleRestart}>重启升级</Button>}

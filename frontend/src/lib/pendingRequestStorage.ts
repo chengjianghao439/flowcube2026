@@ -86,7 +86,9 @@ export function clearPendingSessionStorage(): boolean {
   } catch { return false }
 }
 /** 仅当前账号的终态回执，或用户显式确认未生效后调用；不发任何业务重放。 */
-export function discardUnclaimedRequest(action: string, requestKey: string): void {
+export function discardUnclaimedRequest(action: string, requestKey: string): boolean {
+  const previous = unclaimed
+  const wasDirty = dirty
   unclaimed = unclaimed.filter(item => item.action !== action || item.requestKey !== requestKey)
   dirty = true
   if (persistUnclaimed()) {
@@ -99,5 +101,10 @@ export function discardUnclaimedRequest(action: string, requestKey: string): voi
         localStorage.setItem(STORAGE_KEY, JSON.stringify(remaining))
       }
     } catch { /* 清理失败只会在刷新后再次要求确认，不会自动重放。 */ }
+    return true
   }
+  // 清除失败时不能让下次读取用空的脏快照覆盖唯一一份隔离记录。
+  unclaimed = previous
+  dirty = wasDirty
+  return false
 }

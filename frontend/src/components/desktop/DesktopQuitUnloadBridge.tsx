@@ -1,17 +1,31 @@
-/**
- * Electron：主进程在用户确认退出后 dispatch CustomEvent，此处放行一次 beforeunload，
- * 避免与 useDirtyGuard 的二次系统离开提示叠加。
- */
-import { useEffect } from 'react'
-import { isElectronRuntime } from '@/lib/platform'
-import { setAllowUnloadOnce } from '@/lib/electronUnloadGate'
+import { useLayoutEffect } from 'react'
+import { getElectronBridge } from '@/lib/platform'
+import { getDirtyTabTitles } from '@/lib/electronUnloadGate'
+import { useDirtyGuardStore } from '@/store/dirtyGuardStore'
+import { useWorkspaceStore } from '@/store/workspaceStore'
 
+/** 在主进程弹原生对话框前同步标签，关闭时不等待页面执行脚本。 */
 export function DesktopQuitUnloadBridge() {
-  useEffect(() => {
-    if (!isElectronRuntime()) return
-    const h = () => setAllowUnloadOnce()
-    window.addEventListener('flowcube-quit-confirmed', h)
-    return () => window.removeEventListener('flowcube-quit-confirmed', h)
+  useLayoutEffect(() => {
+    const publish = getElectronBridge()?.setDirtyTabTitles
+    if (!publish) return
+    let previous: string[] | undefined
+    const sync = () => {
+      const titles = getDirtyTabTitles()
+      if (previous?.length === titles.length && titles.every((title, i) => previous?.[i] === title)) return
+      previous = titles
+      publish(titles)
+    }
+    sync()
+    const unsubscribeDirty = useDirtyGuardStore.subscribe(sync)
+    const unsubscribeWorkspace = useWorkspaceStore.subscribe((state, prev) => {
+      if (state.tabs !== prev.tabs && previous?.length) sync()
+    })
+    return () => {
+      unsubscribeDirty()
+      unsubscribeWorkspace()
+      publish([])
+    }
   }, [])
   return null
 }

@@ -49,6 +49,10 @@ export function usePdaRole() {
   const checkPdaPerm = (p: PdaPerm): boolean => {
     if (isSuperAdmin) return true
     if (!allowsWarehouseDuty(user?.roleCode, p)) return false
+    // 盘点审核不接触实物。未获现场资格的审批人只能看单、确认或驳回。
+    if (p === PERMISSIONS.STOCKCHECK_APPROVE || (p === PERMISSIONS.STOCKCHECK_VIEW && !hasWarehouseQualification)) {
+      return permissions.includes(PERMISSIONS.STOCKCHECK_VIEW) && permissions.includes(PERMISSIONS.STOCKCHECK_APPROVE)
+    }
     if (p === PERMISSIONS.INVENTORY_VIEW) {
       return hasPermission(permissions, p, roleId)
     }

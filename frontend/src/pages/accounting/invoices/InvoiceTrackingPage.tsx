@@ -479,7 +479,7 @@ export default function InvoiceTrackingPage() {
     ...(canManage ? [{
       key: 'select',
       title: '',
-      width: 44,
+      width: 52, minWidth: 52,
       render: (_v: unknown, r: OrderInvoiceTrackingRow) => (
         <input
           type="checkbox"

@@ -64,6 +64,7 @@ test('承运商修改后绑定资料同步刷新，已有草稿保留并沿用�
     await act(async () => { [...host.querySelectorAll('button')].find(b => b.textContent === '编辑')!.click(); await settle() })
     expect(host.querySelector<HTMLInputElement>('#binding-monthly')!.value).toBe('M002')
     await act(async () => { const el = host.querySelector<HTMLInputElement>('#binding-monthly')!; Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, 'MY-DRAFT'); el.dispatchEvent(new Event('input', { bubbles: true })) })
+    expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(false)
     detail = { ...detail, monthlyAccount: 'M003', revision: 'c'.repeat(64) }; row.monthlyAccount = 'M003'
     await act(async () => { await client.invalidateQueries({ queryKey: ['carriers'] }); await settle() })
     expect(host.querySelector<HTMLInputElement>('#binding-monthly')!.value).toBe('MY-DRAFT')

@@ -12,6 +12,7 @@ export interface BarcodePrintJobInfo {
   printerName: string | null
   errorMessage: string | null
   dispatchReason: string | null
+  reprintReason?: string | null
   requestPurpose?: 'initial' | 'reprint' | null
   createdById?: number | null
   createdByName?: string | null

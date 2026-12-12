@@ -3,7 +3,9 @@ import { EmptyState } from '@/components/shared/EmptyState'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { FilterCard } from '@/components/shared/FilterCard'
 import { Link2 } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useContext, useCallback, useEffect, useRef, useState } from 'react'
+import { TabPathContext } from '@/components/layout/TabPathContext'
+import { useDirtyGuard } from '@/hooks/useDirtyGuard'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import PageHeader from '@/components/shared/PageHeader'
@@ -32,6 +34,7 @@ export default function CarrierAccountsPage() {
   const [creating, setCreating] = useState(false)
   const [saving, setSaving] = useState(false)
   const [dirty, setDirty] = useState(false)
+  useDirtyGuard(useContext(TabPathContext), dirty || saving)
   const [editingData, setEditingData] = useState<CarrierAccountBinding | null>(null)
   const lastRequested = useRef(location.key)
   const [nextSelection, setNextSelection] = useState<string | null>(null)

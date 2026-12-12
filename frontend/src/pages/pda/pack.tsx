@@ -32,7 +32,8 @@ import { resolvePackPendingSpec } from '@/lib/pdaPackRecovery'
 import { DoneBoxDetail, DoneBoxList, LastFinishedPrintCard, PackedInBoxCard, PackSkuProgressCard, UnprintedBoxesNotice, VoidPackageDialog } from './pack/PackComponents'
 import { PackRecoveryNotice, RemovePackageItemDialog } from './pack/PackRecoveryCard'
 import { PackBottomActions } from './pack/PackBottomActions'
-import { PackDoneScreen, renderPackPreconditionView } from './pack/PackStateViews'
+import { PackDoneScreen } from './pack/PackDoneScreen'
+import { renderPackPreconditionView } from './pack/PackStateViews'
 import { computeSkuPackProgress, isPackFrozenRecordTrusted, packageLabelTraceMessage, readPositiveId, resolveScanPackQty } from './pack/packHelpers'
 
 export default function PdaPackPage() {

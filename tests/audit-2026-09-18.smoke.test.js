@@ -252,10 +252,15 @@ async function main() {
 
     // 盘点员在货架上只能扫到 binId；料箱里的 lockedId 物理上扫不到
     const [[binRow]] = await conn.query('SELECT barcode FROM inventory_containers WHERE id=?', [binId])
-    await stockcheckSvc.saveItemContainerScans(checkId, item.id, [{ barcode: binRow.barcode, countedQty: 5 }], operator, null, null, f.wh, 'empty')
-    await stockcheckSvc.requestApproval(checkId, operator, null, f.wh)
-    await stockcheckSvc.approveDiff(checkId, operator)
-    await stockcheckSvc.submit(checkId, operator, null, null, f.wh)
+    await assert.rejects(
+      stockcheckSvc.saveItemContainerScans(checkId, item.id, [{ barcode: binRow.barcode, countedQty: 5 }], operator, null, null, f.wh, 'empty'),
+      { statusCode: 409, code: 'STOCKCHECK_SCOPE_LOCKED' })
+    await assert.rejects(stockcheckSvc.requestApproval(checkId, operator, null, f.wh), { code: 'STOCKCHECK_ITEMS_UNFILLED' })
+    const [[unchanged]] = await conn.query(
+      `SELECT h.status, i.actual_qty, i.diff_qty,
+              (SELECT COUNT(*) FROM inventory_logs WHERE ref_type='stockcheck' AND ref_id=h.id) AS logs
+         FROM inventory_checks h JOIN inventory_check_items i ON i.check_id=h.id WHERE h.id=? AND i.id=?`, [checkId, item.id])
+    assert.deepEqual([+unchanged.status, unchanged.actual_qty, unchanged.diff_qty, +unchanged.logs], [1, null, null, 0])
 
     const lockedAfter = await f.containerRow(lockedId)
     assert.equal(Number(lockedAfter.status), ce.CONTAINER_STATUS.ACTIVE, '被锁定容器必须保持 ACTIVE')
@@ -282,7 +287,14 @@ async function main() {
     const [[keepRow]] = await conn.query('SELECT barcode FROM inventory_containers WHERE id=?', [keepId])
     await stockcheckSvc.saveItemContainerScans(checkId, item.id, [{ barcode: keepRow.barcode, countedQty: 5 }], operator, null, null, f.wh, 'empty')
     await stockcheckSvc.requestApproval(checkId, operator, null, f.wh)
-    await stockcheckSvc.approveDiff(checkId, operator)
+    // 本用例已经处于可回滚的外层事务。在同一连接读正式记录，不再开启独立只读快照。
+    const [[head]] = await conn.query('SELECT id, approval_requested_at FROM inventory_checks WHERE id=?', [checkId])
+    const [submitted] = await conn.query('SELECT * FROM inventory_check_items WHERE check_id=? ORDER BY id', [checkId])
+    assert.equal(submitted.length, 1)
+    const [scans] = await conn.query('SELECT * FROM inventory_check_item_containers WHERE check_item_id=?', [item.id])
+    const { reviewVersion } = require('../backend/src/modules/stockcheck/stockcheck.versions')
+    const expectedReviewVersion = reviewVersion(head, submitted, new Map([[Number(item.id), scans]]))
+    await stockcheckSvc.approveDiff(checkId, operator, null, f.wh, { expectedReviewVersion })
     await stockcheckSvc.submit(checkId, operator, null, null, f.wh)
 
     const lostAfter = await f.containerRow(lostId)

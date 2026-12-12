@@ -18,29 +18,19 @@ const {
   randomRef,
 } = require('./helpers/smokeTestKit')
 
-const SCOPED_ROLE_ID = 7 // sys_users.role_id 是 TINYINT（上限 255），复用 smoke 测试角色位
 const SCOPED_USER = 'smoke_search_scoped'
 const SCOPED_PW = 'SmokeSearchScoped123!'
 
 /** 建一个「只授权某一仓」的用户：权限给足，唯一限制来自 user_warehouse_scope */
 async function ensureScopedUser(pool, allowedWarehouseId) {
   const bcrypt = require(path.resolve(__dirname, '../backend/node_modules/bcryptjs'))
-  const { PERMISSIONS } = require(path.resolve(__dirname, '../backend/src/constants/permissions'))
-  await pool.query(
-    `INSERT INTO sys_roles (id, code, name, remark) VALUES (?, 'smoke_search_scoped', 'Smoke搜索单仓角色', '全局搜索仓库过滤测试')
-     ON DUPLICATE KEY UPDATE name=VALUES(name), remark=VALUES(remark)`,
-    [SCOPED_ROLE_ID],
-  )
-  const codes = [...new Set(Object.values(PERMISSIONS).filter(v => typeof v === 'string'))]
-  for (const code of codes) {
-    await pool.query('INSERT IGNORE INTO sys_role_permissions (role_id, permission) VALUES (?, ?)', [SCOPED_ROLE_ID, code])
-  }
+  const roleId = await require('./helpers/scopedTestRole').scopedTestRole(pool, SCOPED_USER, 'Smoke搜索单仓角色')
   await pool.query(
     `INSERT INTO sys_users (username, password, real_name, role_id, role_name, is_active)
        VALUES (?, ?, 'Smoke搜索单仓用户', ?, 'Smoke搜索单仓', 1)
      ON DUPLICATE KEY UPDATE password=VALUES(password), role_id=VALUES(role_id),
        role_name='Smoke搜索单仓', is_active=1, deleted_at=NULL`,
-    [SCOPED_USER, bcrypt.hashSync(SCOPED_PW, 10), SCOPED_ROLE_ID],
+    [SCOPED_USER, bcrypt.hashSync(SCOPED_PW, 10), roleId],
   )
   const [user] = await dbQuery(pool, 'SELECT id FROM sys_users WHERE username=? LIMIT 1', [SCOPED_USER])
   const userId = Number(user.id)

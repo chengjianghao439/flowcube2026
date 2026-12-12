@@ -45,6 +45,7 @@ function fmt(row, { includeAckToken = false, includeContent = true, statusKey, p
     createdBy: num(row.created_by),
     createdById: num(row.created_by),
     createdByName: row.created_by_name ?? null,
+    reprintReason: row.reprint_reason ?? null,
     requestPurpose: ['initial', 'reprint'].includes(row.request_purpose) ? row.request_purpose : null,
     sourcePrintJobId: num(row.source_print_job_id),
     requestedCopies: num(row.copies),

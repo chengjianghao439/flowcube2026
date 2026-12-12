@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { payloadClient as apiClient } from '@/api/client'
+import { useSectionActive } from '@/components/layout/SectionVisibilityContext'
 
 const PRINTERS_QUERY_KEY = 'printers'
 
@@ -12,6 +13,8 @@ export interface Printer {
   description: string
   status: number
   warehouseId?: number | null
+  warehouseName?: string | null
+  online?: boolean
   source?: string
   clientId?: string
   clientAliasName?: string | null
@@ -33,16 +36,21 @@ export function updatePrinterApi(id: number, data: Record<string, unknown>, conf
   return apiClient.put(`/printers/${id}`, data, config)
 }
 function deletePrinterApi(id: number, config?: Parameters<typeof apiClient.delete>[1]) {
-  return apiClient.delete(`/printers/${id}`, config)
+  return apiClient.delete<{ warning?: string }>(`/printers/${id}`, config)
 }
 function updatePrinterClientAliasApi(clientId: string, aliasName: string, config?: Parameters<typeof apiClient.put>[2]) {
   return apiClient.put(`/printers/clients/${clientId}/alias`, { aliasName }, config)
 }
 
-export function usePrinters() {
+export function usePrinters(ownerKey?: string) {
+  const active = useSectionActive()
   return useQuery<Printer[]>({
-    queryKey: [PRINTERS_QUERY_KEY],
+    queryKey: ownerKey ? [PRINTERS_QUERY_KEY, ownerKey] : [PRINTERS_QUERY_KEY],
     queryFn: getPrintersApi,
+    enabled: active,
+    staleTime: 0,
+    refetchInterval: active ? 15_000 : false,
+    refetchOnWindowFocus: true,
   })
 }
 
@@ -66,7 +74,7 @@ export function useDeletePrinter() {
 export function useTogglePrinterStatus() {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: (p: Printer) => updatePrinterApi(p.id, { ...p, status: p.status === 1 ? 0 : 1 }),
+    mutationFn: (p: Printer) => apiClient.put<{ warning?: string }>(`/printers/${p.id}`, { status: p.status === 1 ? 0 : 1 }),
     onSuccess: () => qc.invalidateQueries({ queryKey: [PRINTERS_QUERY_KEY] }),
   })
 }

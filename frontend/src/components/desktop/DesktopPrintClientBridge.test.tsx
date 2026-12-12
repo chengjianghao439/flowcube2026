@@ -5,6 +5,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import apiClient, { setApiClientBaseURL } from '@/api/client'
 import { useAuthStore } from '@/store/authStore'
+import { triggerPrintPoll } from '@/lib/printQueue'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import type { User } from '@/types'
 import DesktopPrintClientBridge, { PRINT_CLIENT_REGISTERED_EVENT } from './DesktopPrintClientBridge'
@@ -90,6 +91,7 @@ function reports(kind: string) { return requests().filter(({ url }) => url.endsW
 test('共享 ERP 构建中的网页即使存在同名方法也不领取桌面打印任务', async () => {
   window.flowcubeDesktop!.isDesktop = false
   await run()
+  expect(host.textContent).toBe('')
   expect(transport).not.toHaveBeenCalled()
   expect(print).not.toHaveBeenCalled()
 })
@@ -160,16 +162,17 @@ test('最大份数只传单份内容，Electron主进程逐份处理', async () 
 test('未注册工作站不发心跳或领取，不触发RAW', async () => {
   window.flowcubeDesktop!.getPrintClientCredential = async () => null
   await run()
+  expect(host.textContent).toBe('')
   expect(transport).not.toHaveBeenCalled()
   expect(print).not.toHaveBeenCalled()
 })
 
-test('撤销凭据错误按实际ApiClientError形状显示注册指引', async () => {
+test('撤销凭据错误按实际ApiClientError形状显示重新绑定指引', async () => {
   setApiClientBaseURL(`${origin}/api`)
   transport.mockImplementation(async (config) => { throw rejectResponse(config, 401, 'PRINT_CLIENT_CREDENTIAL_INVALID') })
   await act(async () => { root.render(<DesktopPrintClientBridge />) })
   expect(print).not.toHaveBeenCalled()
-  expect(host.textContent).toContain('由管理员')
+  expect(host.textContent).toContain('重新绑定')
   expect(useAuthStore.getState().token).toBe('fixture-desktop-token')
 })
 
@@ -181,16 +184,16 @@ test('缺少 PRINT_CLIENT_CONSUME 权限的账号不轮询打印接口也不显�
   })
   window.flowcubeDesktop!.getPrintClientCredential = async () => null
   await run()
+  expect(host.textContent).toBe('')
   expect(transport).not.toHaveBeenCalled()
   expect(print).not.toHaveBeenCalled()
-  expect(host.textContent).toBe('')
 })
 
 test('重注册工作站事件立即刷新本地凭据缓存并恢复心跳与领取', async () => {
   let credential: string | null = null
   window.flowcubeDesktop!.getPrintClientCredential = async () => credential
   await run()
-  expect(host.textContent).toContain('由管理员')
+  expect(host.textContent).toBe('')
   expect(transport).not.toHaveBeenCalled()
 
   credential = 'b'.repeat(64)
@@ -201,4 +204,135 @@ test('重注册工作站事件立即刷新本地凭据缓存并恢复心跳与�
   expect(host.textContent).toBe('')
   expect(requests().some(r => r.url === `${origin}/api/printers/client-heartbeat`)).toBe(true)
   expect(print).toHaveBeenCalledTimes(1)
+})
+
+test('明确未绑定后没有空转，业务入队不反复检查本机，恢复网络可以重新检测', async () => {
+  const credential = vi.fn(async (): Promise<string | null> => null)
+  window.flowcubeDesktop!.getPrintClientCredential = credential
+  await run()
+  await act(async () => {
+    triggerPrintPoll()
+    await vi.advanceTimersByTimeAsync(60_000)
+  })
+  expect(transport).not.toHaveBeenCalled()
+  expect(credential).toHaveBeenCalledTimes(1)
+  credential.mockResolvedValue('a'.repeat(64))
+  await act(async () => { window.dispatchEvent(new Event('online')) })
+  expect(print).toHaveBeenCalledTimes(1)
+  await act(async () => { await vi.advanceTimersByTimeAsync(21_000) })
+  expect(requests().filter(r => r.url.endsWith('/client-heartbeat')).length).toBeGreaterThan(1)
+})
+
+test('短时读取失败恢复后会先发心跳再领取', async () => {
+  window.flowcubeDesktop!.getPrintClientCredential = vi.fn().mockRejectedValueOnce(Error('读取暂不可用')).mockResolvedValue('a'.repeat(64))
+  await run()
+  expect(print).not.toHaveBeenCalled()
+  await act(async () => { await vi.advanceTimersByTimeAsync(16_000) })
+  expect(requests()[0].url).toMatch(/client-heartbeat$/)
+  expect(print).toHaveBeenCalledTimes(1)
+})
+
+test('旧凭据查询未完成时刚绑定，本轮结束后重新读取并启动', async () => {
+  let finish!: (value: null) => void
+  window.flowcubeDesktop!.getPrintClientCredential = vi.fn().mockImplementationOnce(() => new Promise(r => { finish = r })).mockResolvedValue('a'.repeat(64))
+  await run()
+  await act(async () => {
+    window.dispatchEvent(new CustomEvent(PRINT_CLIENT_REGISTERED_EVENT))
+    finish(null)
+  })
+  expect(requests()[0].url).toMatch(/client-heartbeat$/)
+  expect(print).toHaveBeenCalledTimes(1)
+})
+
+test('长批次出纸期间网络恢复，心跳持续且不重领同一批次', async () => {
+  let finish!: () => void
+  print.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve }))
+  await run()
+  expect(print).toHaveBeenCalledTimes(1)
+  await act(async () => {
+    window.dispatchEvent(new Event('online'))
+    await vi.advanceTimersByTimeAsync(42_000)
+  })
+  expect(requests().filter(r => r.url.endsWith('/client-heartbeat')).length).toBeGreaterThanOrEqual(3)
+  expect(reports('claim')).toHaveLength(1)
+  await act(async () => { finish() })
+  expect(print).toHaveBeenCalledTimes(1)
+  expect(reports('complete')).toHaveLength(1)
+})
+
+test('本机信息持续不可读时退避，恢复后单次领取，无误报未绑定', async () => {
+  const read = vi.fn().mockRejectedValue(Error('暂时无法读取本机打印信息'))
+  window.flowcubeDesktop!.getPrintClientCredential = read
+  await run()
+  await act(async () => { await vi.advanceTimersByTimeAsync(74_000) })
+  expect(read).toHaveBeenCalledTimes(3)
+  expect(host.textContent).toBe('')
+  expect(transport).not.toHaveBeenCalled()
+  read.mockResolvedValue('a'.repeat(64))
+  await act(async () => { await vi.advanceTimersByTimeAsync(12_000) })
+  expect(print).toHaveBeenCalledTimes(1)
+})
+
+test.each(['heartbeat', 'complete', 'claim'] as const)('批次中 %s 发现绑定已失效，不再提交后续标签', async stage => {
+  let finish!: () => void
+  setApiClientBaseURL(`${origin}/api`)
+  let beats = 0
+  const pending = new Promise<void>(resolve => { finish = resolve })
+  if (stage === 'heartbeat') print.mockReturnValueOnce(pending)
+  transport.mockImplementation(async config => {
+    let data: unknown = null
+    if (config.url === '/print-jobs/claim-client') {
+      if (stage === 'claim') await pending
+      data = [job, { ...job, id: 124 }]
+    }
+    if ((config.url === '/printers/client-heartbeat' && ++beats > 1)
+      || (stage === 'complete' && config.url?.endsWith('/complete-client'))) {
+      throw rejectResponse(config, 401, 'PRINT_CLIENT_CREDENTIAL_INVALID')
+    }
+    return { config, status: 200, statusText: 'OK', headers: {}, data: { success: true, data } }
+  })
+  await act(async () => root.render(<DesktopPrintClientBridge />))
+  await act(async () => { await vi.advanceTimersByTimeAsync(stage === 'complete' ? 1600 : 20500) })
+  await act(async () => { finish() })
+  expect(host.textContent).toContain('重新绑定')
+  expect(print).toHaveBeenCalledTimes(stage === 'claim' ? 0 : 1)
+  expect(reports('fail')).toHaveLength(0)
+  expect(reports('complete')).toHaveLength(stage === 'claim' ? 0 : 1)
+})
+
+test('已有绑定反复解密失败才引导处理，恢复后自动隐藏', async () => {
+  const read = vi.fn().mockResolvedValue({ unreadable: true })
+  window.flowcubeDesktop!.getPrintClientCredential = read
+  await run()
+  expect(host.textContent).toBe('')
+  await act(async () => { await vi.advanceTimersByTimeAsync(24_000) })
+  expect(host.textContent).toContain('无法读取')
+  expect(transport).not.toHaveBeenCalled()
+  read.mockResolvedValue('b'.repeat(64))
+  await act(async () => { window.dispatchEvent(new Event('online')) })
+  expect(host.textContent).toBe('')
+  expect(print).toHaveBeenCalledTimes(1)
+})
+
+test('同一电脑沿用有效绑定新增打印机时，已领取批次仍按原序出纸', async () => {
+  let finish!: () => void
+  let claimed = false
+  print.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve }))
+  transport.mockImplementation(async config => {
+    let data: unknown = []
+    if (config.url === '/print-jobs/claim-client' && !claimed) {
+      data = [job, { ...job, id: 124 }, { ...job, id: 125 }]
+      claimed = true
+    }
+    return { config, status: 200, statusText: 'OK', headers: {}, data: { success: true, data } }
+  })
+  await act(async () => root.render(<DesktopPrintClientBridge />))
+  expect(print).toHaveBeenCalledTimes(1)
+  await act(async () => {
+    window.dispatchEvent(new CustomEvent(PRINT_CLIENT_REGISTERED_EVENT, { detail: { reusedClientId: 'test-client' } }))
+    finish()
+  })
+  expect(print).toHaveBeenCalledTimes(3)
+  expect(reports('complete').map(r => r.config.url)).toEqual([123, 124, 125].map(id => '/print-jobs/' + id + '/complete-client'))
+  expect(requests().filter(r => r.url.endsWith('/client-heartbeat'))).toHaveLength(1)
 })

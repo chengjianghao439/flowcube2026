@@ -1,4 +1,6 @@
 import { payloadClient as client } from './client'
+import { withRequestKeyHeaders } from '@/lib/requestKey'
+import type { CreatePdaDevice, UpdatePdaDevice } from '@/generated/device-contracts'
 
 export type PdaDeviceStatus = 'active' | 'disabled' | 'retired'
 
@@ -35,14 +37,17 @@ export const listPdaDevicesApi = (params: {
   warehouseId?: number | null
 }) => client.get<PdaDeviceListResult>('/pda-devices', { params })
 
-export const createPdaDeviceApi = (data: { deviceName: string; warehouseId: number | null }) =>
+export const createPdaDeviceApi = (data: CreatePdaDevice) =>
   client.post<PdaDeviceWithSecret>('/pda-devices', data)
 
-export const updatePdaDeviceApi = (id: number, data: { deviceName?: string; warehouseId?: number | null }) =>
+export const updatePdaDeviceApi = (id: number, data: UpdatePdaDevice) =>
   client.put<PdaDevice>(`/pda-devices/${id}`, data)
 
 export const setPdaDeviceStatusApi = (id: number, status: PdaDeviceStatus) =>
   client.put<PdaDevice & { revokedSessions: number }>(`/pda-devices/${id}/status`, { status })
+
+export const deletePdaDeviceApi = (id: number, requestKey: string) =>
+  client.delete<{ id: number }>(`/pda-devices/${id}`, { headers: withRequestKeyHeaders(requestKey) })
 
 export const resetPdaDeviceSecretApi = (id: number) =>
   client.post<PdaDeviceWithSecret>(`/pda-devices/${id}/reset-secret`)

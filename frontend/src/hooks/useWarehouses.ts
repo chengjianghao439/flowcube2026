@@ -6,10 +6,11 @@ import { getWarehousesActiveApi } from '@/api/warehouses'
 
 const QUERY_KEY = 'warehouses'
 
-export function useWarehousesActive(readOwner?: KitReadOwner, readCurrent?: () => boolean) {
+export function useWarehousesActive(readOwner?: KitReadOwner, readCurrent?: () => boolean, cacheScope?: string) {
   return useQuery({
     enabled: !readCurrent || readCurrent(),
-    queryKey: readOwner ? [QUERY_KEY, 'active', readOwner.baseURL, readOwner.userId, readOwner.sessionGeneration] : [QUERY_KEY, 'active'],
+    queryKey: readOwner ? [QUERY_KEY, 'active', readOwner.baseURL, readOwner.userId, readOwner.sessionGeneration]
+      : cacheScope ? [QUERY_KEY, 'active', cacheScope] : [QUERY_KEY, 'active'],
     queryFn: async () => {
       if (readCurrent && !readCurrent()) throw Error("当前读取已暂停")
       if (!readOwner) return getWarehousesActiveApi()

@@ -10,7 +10,7 @@ import { PERMISSIONS as P } from '@/lib/permission-codes'
 import PdaDevicesPage from './index'
 
 const api = vi.hoisted(() => ({
-  list: vi.fn(), warehouses: vi.fn(), create: vi.fn(), update: vi.fn(), status: vi.fn(), reset: vi.fn(),
+  list: vi.fn(), warehouses: vi.fn(), create: vi.fn(), update: vi.fn(), status: vi.fn(), reset: vi.fn(), remove: vi.fn(),
 }))
 vi.mock('@/api/pda-devices', () => ({
   listPdaDevicesApi: api.list,
@@ -18,6 +18,7 @@ vi.mock('@/api/pda-devices', () => ({
   updatePdaDeviceApi: api.update,
   setPdaDeviceStatusApi: api.status,
   resetPdaDeviceSecretApi: api.reset,
+  deletePdaDeviceApi: api.remove,
 }))
 vi.mock('@/api/warehouses', () => ({ getWarehousesActiveApi: api.warehouses }))
 
@@ -53,6 +54,7 @@ test.each([false, true])('设备列表保留查看能力，写入口仅设备管
     if (canManage) {
       await act(async () => user.click(page.getByRole('button', { name: '更多操作' })))
       expect(within(document.body).getByRole('menuitem', { name: '停用' })).toBeTruthy()
+      expect(within(document.body).queryByRole('menuitem', { name: '删除' })).toBeNull()
       expect(within(document.body).getByRole('menuitem', { name: '重置密钥' })).toBeTruthy()
       await act(async () => user.keyboard('{Escape}'))
       await act(async () => user.click(page.getByRole('button', { name: '编辑' })))
@@ -66,6 +68,7 @@ test.each([false, true])('设备列表保留查看能力，写入口仅设备管
     expect(api.update).not.toHaveBeenCalled()
     expect(api.status).not.toHaveBeenCalled()
     expect(api.reset).not.toHaveBeenCalled()
+    expect(api.remove).not.toHaveBeenCalled()
   } finally {
     await act(async () => root.unmount())
     cache.clear()

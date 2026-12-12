@@ -8,7 +8,7 @@ import { useNetworkStatus } from './useNetworkStatus'
  * 2026-08-22 优化 + 2026-11-30 修复：实时订阅 visibilitychange 与网络在线态，页面切后台或离线时暂停轮询，
  * 恢复前台/在线后自动恢复，避免后台空转消耗电量/流量。
  */
-export function usePdaTodoCounts(deviceBound = true) {
+export function usePdaTodoCounts(deviceBound = true, warehouseId?: number | null) {
   const isOnline = useNetworkStatus() === 'online'
   const [visible, setVisible] = useState(() => typeof document === 'undefined' || !document.hidden)
   useEffect(() => {
@@ -18,7 +18,7 @@ export function usePdaTodoCounts(deviceBound = true) {
     return () => document.removeEventListener('visibilitychange', sync)
   }, [])
   return useQuery({
-    queryKey: ['pda-todo-counts'],
+    queryKey: ['pda-todo-counts', warehouseId],
     queryFn: getPdaTodoCountsApi,
     enabled: deviceBound,
     refetchInterval: deviceBound && visible && isOnline ? 30_000 : false,

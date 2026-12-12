@@ -87,10 +87,11 @@ test('加载时不显示旧成功计数，小列表仍完整呈现', () => {
   fixture.query.isLoading = false; fixture.query.data = { list: rows(3), pagination: { total: 3 } }; render()
   expect(host.querySelectorAll('tbody tr')).toHaveLength(3); expect(host.textContent).toContain('共 3 单')
 })
-test('盘点操作列默认给查看/填写按钮留出足够宽度', () => {
+test('盘点操作列默认给查看详情按钮留出足够宽度', () => {
   fixture.query.data = { list: rows(1), pagination: { total: 1 } }
   render()
-  const action = within(host).getByRole('button', { name: '查看/填写 SC-1' })
+  expect(host.textContent).not.toMatch(/填写实盘数量|查看\/填写|自动调整库存/)
+  const action = within(host).getByRole('button', { name: '查看详情 SC-1' })
   const cell = action.closest('td')!
   const column = [...host.querySelectorAll('col')][cell.cellIndex]
   const width = Number.parseFloat(column.style.width)
@@ -101,7 +102,7 @@ test('搜索条件、未应用草稿和末行详情关闭均不清空或重挂�
   render(); openQuery(); const search = input('仓A')
   act(() => search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
   scrollEnd()
-  const action = Array.from(host.querySelectorAll('button')).filter(button => button.textContent === '查看/填写').at(-1)!
+  const action = Array.from(host.querySelectorAll('button')).filter(button => button.textContent === '查看详情').at(-1)!
   await act(async () => { action.focus(); action.click() })
   expect(document.body.textContent).toContain('关闭详情1000')
   await act(async () => Array.from(document.querySelectorAll('button')).find(button => button.textContent === '关闭详情1000')!.click())
@@ -115,7 +116,7 @@ test('搜索条件、未应用草稿和末行详情关闭均不清空或重挂�
   expect(host.scrollTop).toBeGreaterThan(45000); expect(host.textContent).toContain('SC-1000')
 })
 test('焦点行滚远后开启真实模态仍保留来源按钮，关闭回到原按钮', async () => {
-  render(); const action = Array.from(host.querySelectorAll('button')).find(button => button.textContent === '查看/填写')!
+  render(); const action = Array.from(host.querySelectorAll('button')).find(button => button.textContent === '查看详情')!
   act(() => action.focus()); scrollEnd()
   await act(async () => action.click())
   expect(document.querySelector('[role="dialog"]')).not.toBeNull()
@@ -125,7 +126,7 @@ test('焦点行滚远后开启真实模态仍保留来源按钮，关闭回到�
   expect(host.scrollTop).toBeGreaterThan(45000)
 })
 test('聚焦的操作按钮滚出视口仍保留焦点，失焦后不继续挂载该行', () => {
-  render(); const action = Array.from(host.querySelectorAll('button')).find(button => button.textContent === '查看/填写')!
+  render(); const action = Array.from(host.querySelectorAll('button')).find(button => button.textContent === '查看详情')!
   act(() => action.focus()); scrollEnd()
   expect(document.activeElement).toBe(action); expect(action.isConnected).toBe(true)
   expect(host.textContent).toContain('SC-1000')
@@ -142,7 +143,7 @@ test('新建盘点的可读标签和必填仓库入口与原生提交一致', ()
   expect(scope.getByRole('combobox', { name: /选择仓库/ }).getAttribute('aria-required')).toBe('true')
   expect(scope.getByRole('combobox', { name: '盘点方式' })).toBeTruthy()
   expect(scope.getByRole('textbox', { name: '备注' })).toBeTruthy()
-  const submit = scope.getByRole<HTMLButtonElement>('button', { name: '创建盘点' })
+  const submit = scope.getByRole<HTMLButtonElement>('button', { name: '下发任务' })
   expect(submit.disabled).toBe(false)
   expect(submit.form?.classList.contains('fc-form-dialog-body')).toBe(true)
   expect(submit.closest('.fc-dialog-footer')?.parentElement).toBe(dialog)
@@ -165,13 +166,13 @@ test('新建盘点的页脚关联正文表单，取消不提交，选仓后只�
   const footer = dialog().querySelector<HTMLElement>(':scope > .fc-dialog-footer')!
   const form = dialog().querySelector<HTMLFormElement>(':scope > form.fc-form-dialog-body')
   expect(form).toBeTruthy()
-  expect(within(footer).getByRole<HTMLButtonElement>('button', { name: '创建盘点' }).form).toBe(form)
+  expect(within(footer).getByRole<HTMLButtonElement>('button', { name: '下发任务' }).form).toBe(form)
   act(() => within(footer).getByRole('button', { name: '取消' }).click())
   expect(fixture.create).not.toHaveBeenCalled()
   await vi.waitFor(() => expect(document.activeElement).toBe(trigger))
   open()
   await chooseSelectOption(within(dialog()).getByRole('combobox', { name: '选择仓库' }), '合成仓')
-  await act(async () => within(dialog()).getByRole('button', { name: '创建盘点' }).click())
+  await act(async () => within(dialog()).getByRole('button', { name: '下发任务' }).click())
   expect(fixture.create).toHaveBeenCalledExactlyOnceWith({ warehouseId: 8, warehouseName: '合成仓', remark: undefined })
   expect(within(document.body).queryByRole('dialog')).toBeNull()
 })

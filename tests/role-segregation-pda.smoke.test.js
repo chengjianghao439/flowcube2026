@@ -6,8 +6,8 @@
  *    - 超级管理员（role_id=1）拥有 ERP 与 PDA 最大权限（携带有效绑仓 PDA 会话可通过执行资格校验，但未带 PDA 端头仍受 pdaOnly 约束）
  *    - 销售员/销售主管/采购主管/库存专员均无法执行 PDA 实物写接口；销售员已回收 return.order.execute
  *    - 撤销库房作业员的 pda.warehouse.execute 后，下一次请求立即生效被 403 拒绝（实时读库，无缓存旁路）
- * 2. PDA 设备强制绑仓：
- *    - 新建/编辑 PDA 设备禁止 warehouseId=null（400）
+ * 2. PDA 会话强制选仓：
+ *    - 未指定设备作业模式的登记必须拒绝（400）
  *    - 历史未绑仓设备会话在 pdaSessionRequired 处强制 403 PDA_DEVICE_WAREHOUSE_REQUIRED
  * 3. 1A 销售改单职责边界：
  *    - 旧 PDA /approve、/reject 废止返回 410 ADJUSTMENT_PDA_DECISION_MOVED
@@ -19,8 +19,8 @@
  *    - 显式登记缺失箱与原因后提交 ERP 审批（2→5）；PDA 跳过 ERP 审批直接 complete 拒 409 STOCK_INIT_APPROVAL_REQUIRED
  *    - PDA 无法自审 ERP approve（403）；ERP 确认（5→6）不动库存；PDA 落账（6→3）后缺失箱清零、实存箱保留
  * 5. 盘点审批与执行拆分：
- *    - 库存专员（stockcheck.approve）负责 ERP 确认差异，无法执行 PDA 落账（403）
- *    - 仓库作业员（stockcheck.submit + pda.warehouse.execute）负责 PDA 扫码与落账，无法自审 ERP 差异确认（403）
+ *    - 库存专员（stockcheck.approve）负责 PDA 确认盘点，无法执行 PDA 落账（403）
+ *    - 仓库作业员（stockcheck.submit + pda.warehouse.execute）负责 PDA 扫码与落账，无盘点确认权限（403）
  *
  * 运行：
  *   NODE_ENV=test DB_NAME=flowcube_<tmp>_test APP_UPDATE_DOWNLOADS_DIR=/tmp/flowcube-test-dl \
@@ -237,8 +237,8 @@ async function run() {
       log.pass('复核与装箱只允许复核员和管理员，复核员不能进行拣货')
     }
 
-    // ── §1 2B：系统管理员最大权限、非库房岗位 PDA 实物拦截 + 强制设备绑仓 ──
-    log.step('§1 验证 2B 系统管理员最大权限、非库房岗位 PDA 实物拦截及设备强制绑仓')
+    // ── §1 2B：系统管理员最大权限、非库房岗位 PDA 实物拦截 + 强制会话选仓 ──
+    log.step('§1 验证 2B 系统管理员最大权限、非库房岗位 PDA 实物拦截及会话强制选仓')
     {
       // 1.1 销售员已回收 return.order.execute
       const [salesRetExec] = await pool.query(
@@ -247,12 +247,12 @@ async function run() {
       )
       assert.equal(salesRetExec.length, 0, '迁移 338 后销售员不得持有 return.order.execute')
 
-      // 1.2 登记不限仓设备必须 400
-      const nullWhDevice = await http.post('/api/pda-devices', {
+      // 1.2 漏传仓库字段不能默认创建共用设备
+      const missingWhDevice = await http.post('/api/pda-devices', {
         token: adminToken,
-        json: { deviceName: '非法不限仓机', warehouseId: null },
+        json: { deviceName: '未指定仓库模式' },
       })
-      assert.equal(nullWhDevice.status, 400, `不限仓 PDA 登记应 400，实得 ${nullWhDevice.status}`)
+      assert.equal(missingWhDevice.status, 400, `漏传 warehouseId 应 400，实得 ${missingWhDevice.status}`)
 
       // 1.3 历史未绑仓设备会话在 pdaSessionRequired 被 403 PDA_DEVICE_WAREHOUSE_REQUIRED 拦截
       const unboundCode = `SEG-UNBND-${Date.now().toString().slice(-5)}`
@@ -310,7 +310,7 @@ async function run() {
         assert.equal(res.data?.code, 'WAREHOUSE_OPERATOR_REQUIRED', `${label} 必须返回 WAREHOUSE_OPERATOR_REQUIRED，实得 ${JSON.stringify(res.data)}`)
       }
     }
-    log.pass('§1 系统管理员最大权限、非库房岗位 PDA 实物拦截与设备强制绑仓全部通过')
+    log.pass('§1 系统管理员最大权限、非库房岗位 PDA 实物拦截与会话强制选仓全部通过')
 
     // ── §2 1A 销售改单闭环：PDA 仅回报可否截停、ERP 拍板生效/终止 ──
     log.step('§2 验证 1A 销售改单：旧 PDA approve/reject 返回 410；PDA 仅回报截停状态（不动订单），ERP 确认生效或终止')
@@ -671,8 +671,8 @@ async function run() {
     }
     log.pass('§3 期初核实箱级防漏扫 + ERP 差异审批 + PDA 落账验证通过')
 
-    // ── §4 盘点权责拆分（ERP stockcheck.approve vs PDA stockcheck.submit）+ 实时撤权生效 ──
-    log.step('§4 验证盘点 ERP 审批权与 PDA 落账权拆分，并验证撤销 pda.warehouse.execute 立即拦截下一次请求')
+    // ── §4 盘点权责拆分（PDA stockcheck.approve vs stockcheck.submit）+ 实时撤权生效 ──
+    log.step('§4 验证盘点 PDA 审批权与 PDA 落账权拆分，并验证撤销 pda.warehouse.execute 立即拦截下一次请求')
     {
       const prod = await createTestProduct(pool, 'SC4')
       const { containers: [box] } = await seedStockViaSegregatedInbound(ctx, {
@@ -706,7 +706,7 @@ async function run() {
       const scItem = (scDet.data?.data?.items || [])[0]
       assert.ok(scItem?.id)
 
-      // 仓库作业员 PDA 扫码盘点（8件，无差异亦须 ERP 确认）并提交 ERP 审批（1→4）
+      // 仓库作业员 PDA 扫码盘点（8件，无差异亦须审批）并提交审批（1→4）
       const scanRes = await http.post(`/api/stockcheck/${checkId}/items/${scItem.id}/scan`, {
         token: warehouseOp.token,
         headers: warehousePda.headers({ 'X-Request-Key': randomRef('sc-scan') }),
@@ -721,26 +721,23 @@ async function run() {
       })
       assert.ok(reqApp.ok, `仓员提交盘点确认失败: ${JSON.stringify(reqApp.data)}`)
 
-      // 仓库作业员不能自审 ERP approve-diff（403）
-      const whApprove = await http.post(`/api/stockcheck/${checkId}/approve-diff`, {
-        token: warehouseOp.token,
-        json: {},
+      // 现场作业权不含审批，审批权也不授予现场操作。
+      for (const action of ['approve-diff', 'reject-diff']) {
+        const path = `/api/stockcheck/${checkId}/${action}`
+        const whApprove = await http.post(path, { token: warehouseOp.token, headers: warehousePda.headers(), json: {} })
+        assert.equal(whApprove.status, 403, '普通盘点员不能审批')
+        const erpApprove = await http.post(path, { token: stockCtrl.token, json: {} })
+        assert.equal(erpApprove.status, 403)
+        assert.equal(erpApprove.data.code, 'PDA_ONLY')
+      }
+      const ctrlView = await http.get(`/api/stockcheck/${checkId}/scan-items`, {
+        token: stockCtrl.token, headers: stockCtrlPda.headers(),
       })
-      assert.equal(whApprove.status, 403, `仓库作业员不得自审盘点结果，实得 ${whApprove.status}`)
-
-      // erpOnly 验证：哪怕库存专员自己带 PDA 会话或 X-Client: pda 调 ERP approve-diff，也必须 403 ERP_ONLY_ACTION
-      const pdaApproveSc = await http.post(`/api/stockcheck/${checkId}/approve-diff`, {
-        token: stockCtrl.token,
-        headers: stockCtrlPda.headers(),
-        json: {},
-      })
-      assert.equal(pdaApproveSc.status, 403, `PDA 会话调用盘点 approve-diff 必须 403，实得 ${pdaApproveSc.status}`)
-      assert.equal(pdaApproveSc.data?.code, 'ERP_ONLY_ACTION', `PDA 会话调用盘点 approve-diff 必须返回 ERP_ONLY_ACTION，实得 ${JSON.stringify(pdaApproveSc.data)}`)
-
-      // 库存专员 ERP 审批通过（4→5）
+      assert.ok(ctrlView.ok, '库存专员可读取盘点结果')
+      assert.equal(ctrlView.data.data.items[0].actualQty, 8)
       const ctrlApprove = await http.post(`/api/stockcheck/${checkId}/approve-diff`, {
-        token: stockCtrl.token,
-        json: {},
+        token: stockCtrl.token, headers: stockCtrlPda.headers({ 'X-Request-Key': randomRef('sc-approve') }),
+        json: { expectedReviewVersion: ctrlView.data.data.reviewVersion },
       })
       assert.ok(ctrlApprove.ok, `库存专员确认盘点结果失败: ${JSON.stringify(ctrlApprove.data)}`)
 
@@ -761,7 +758,7 @@ async function run() {
       })
       assert.ok(whSubmit.ok, `仓员 PDA 落账失败: ${JSON.stringify(whSubmit.data)}`)
     }
-    log.pass('§4 盘点审批/落账拆分与 erpOnly 验证通过')
+    log.pass('§4 盘点审批/落账拆分与电脑只读验证通过')
 
     // ── §5 期初 6→2 撤回批准恢复 + changedBoxes/driftedBoxes + erpOnly ──
     log.step('§5 验证期初审批 erpOnly、逐箱差异 changedBoxes（净抵消仍暴露）、漂移后 6→2 撤回批准并重核落账')

@@ -5,7 +5,7 @@ const AppError = require('../../utils/AppError')
 const { beijingTodayYmd } = require('../../utils/backendTime')
 
 const OPERATING_FUND_COMPANY_ID = 1
-const { generateMasterCode } = require('../../utils/codeGenerator')
+const { generateMasterCode, generateDailyCode } = require('../../utils/codeGenerator')
 const { normalizePagination } = require('../../utils/pagination')
 const { beginResourceOperationRequest, completeOperationRequest } = require('../../utils/operationRequest')
 
@@ -47,6 +47,13 @@ const BIZ_TYPE_NAME = {
   8: '工资发放',
   9: '固资收支',
   10: '其他收支',
+}
+
+// 金额、当前余额和逐笔余额均使用 DECIMAL(16,4)，整数部分最多 12 位。
+function checkFundRange(cents) {
+  if (cents <= -100000000000000n || cents >= 100000000000000n) {
+    throw new AppError('金额或入账后余额超出范围，绝对值最多 999999999999.99 元', 400, 'CASH_AMOUNT_OUT_OF_RANGE')
+  }
 }
 
 function fmtAccount(row) {
@@ -98,22 +105,25 @@ function fmtTransaction(row) {
  * 这是 current_balance 的**唯一**合法写入口。流水聚合必须当前读：调用方可能已由
  * 单号前缀等普通 SELECT 建立 RR 快照，仅锁账户行无法刷新那份旧快照。
  */
-async function refreshBalance(conn, accountId, { asText = false } = {}) {
+async function refreshBalance(conn, accountId, { asText = false, includeMaxDate = false } = {}) {
   const [[acc]] = await conn.query('SELECT opening_balance FROM finance_accounts WHERE id=? FOR UPDATE', [accountId])
   if (!acc) throw new AppError('账户不存在', 404)
   const [[agg]] = await conn.query(
     `SELECT COALESCE(SUM(CASE WHEN direction = 1 THEN amount ELSE -amount END), 0) AS delta,
-            COALESCE(SUM(MOD(amount,0.01)<>0),0) AS fractional_count
+            COALESCE(SUM(MOD(amount,0.01)<>0),0) AS fractional_count,
+            MAX(happened_at) AS max_date
        FROM finance_account_transactions WHERE account_id = ? FOR UPDATE`,
     [accountId],
   )
   const openingCents = storedCashCents(acc.opening_balance, '账户原期初余额')
   if (Number(agg.fractional_count) > 0) throw new AppError('账户存在历史非分资金流水，请核对原账', 409, 'CASH_LEGACY_PRECISION_REVIEW_REQUIRED')
   const balanceCents = openingCents + storedCashCents(agg.delta, '账户资金流水合计')
+  checkFundRange(balanceCents)
   const balanceNumber = cashNumber(balanceCents)
   const balance = moneyText(moneyUnits(balanceNumber))
   await conn.query('UPDATE finance_accounts SET current_balance=? WHERE id=?', [balance, accountId])
-  return asText ? balance : balanceNumber
+  const value = asText ? balance : balanceNumber
+  return includeMaxDate ? { balance: value, maxDate: agg.max_date } : value
 }
 
 /**
@@ -137,11 +147,7 @@ async function recordTransaction(conn, {
   storedCashCents(acc.opening_balance, '账户原期初余额')
   storedCashCents(acc.current_balance, '账户原余额')
 
-  // 先落流水，再由 refreshBalance 从全量流水重算；若倒插早于已有最新流水，则按时间顺序重算 balance_after
-  const [[latestBefore]] = await conn.query(
-    'SELECT MAX(happened_at) AS max_date FROM finance_account_transactions WHERE account_id = ?',
-    [id],
-  )
+  // 先写流水再随余额聚合当前读最大日期，避免独立账户首次入账前锁住同一索引空隙。
   const [r] = await conn.query(
     `INSERT INTO finance_account_transactions
        (account_id,direction,amount,biz_type,biz_id,biz_no,party_name,balance_after,happened_at,remark,operator_id,operator_name,counterpart_account_code,transfer_pair_id)
@@ -150,8 +156,8 @@ async function recordTransaction(conn, {
      happenedAt, remark, operator.operatorId ?? null, operator.operatorName ?? null,
      counterpartAccountCode || null, transferPairId ?? null],
   )
-  const balance = await refreshBalance(conn, id, { asText: true })
-  const maxDateStr = latestBefore?.max_date instanceof Date ? beijingTodayYmd(latestBefore.max_date) : (latestBefore?.max_date ? String(latestBefore.max_date).slice(0, 10) : null)
+  const { balance, maxDate } = await refreshBalance(conn, id, { asText: true, includeMaxDate: true })
+  const maxDateStr = maxDate instanceof Date ? beijingTodayYmd(maxDate) : String(maxDate || '').slice(0, 10)
   const curDateStr = happenedAt instanceof Date ? beijingTodayYmd(happenedAt) : String(happenedAt || '').slice(0, 10)
   if (maxDateStr && curDateStr && curDateStr < maxDateStr) {
     // 倒插历史日期：从期初按 (happened_at ASC, id ASC) 重算全链 balance_after，确保银行对账单逐笔余额单调一致
@@ -164,6 +170,7 @@ async function recordTransaction(conn, {
     for (const tx of ordered) {
       const txCents = storedCashCents(tx.amount, '资金流水金额')
       runningCents += Number(tx.direction) === DIRECTION.IN ? txCents : -txCents
+      checkFundRange(runningCents)
       const balText = moneyText(runningCents * 100n)
       await conn.query('UPDATE finance_account_transactions SET balance_after=? WHERE id=?', [balText, tx.id])
       if (Number(tx.id) === Number(r.insertId)) insertedBal = cashNumber(runningCents)
@@ -193,6 +200,7 @@ async function findAll({ keyword = '', type = '', isActive = '', companyId = '' 
     params,
   )
   return {
+    fundRequestVersion: 1,
     list: rows.map(fmtAccount),
     summary: { totalBalance: Number(summary.totalBalance), accountCount: Number(summary.accountCount) },
     pagination: { page: 1, pageSize: rows.length, total: rows.length },
@@ -217,12 +225,13 @@ async function findById(id) {
   return fmtAccount(row)
 }
 
-async function create({ name, type, companyId = OPERATING_FUND_COMPANY_ID, accountNo, bankName, holder, openingBalance = 0, requireInvoice = false, sortOrder = 0, remark }, operator) {
-  cashCents(openingBalance, { label: '账户期初余额' })
+async function create(body, operator, requestKey = null) {
+  const { name, type, companyId = OPERATING_FUND_COMPANY_ID, accountNo, bankName, holder, openingBalance = 0, requireInvoice = false, sortOrder = 0, remark } = body
+  checkFundRange(cashCents(openingBalance, { label: '账户期初余额' }))
   const cid = Number(companyId) || OPERATING_FUND_COMPANY_ID
-  const conn = await pool.getConnection()
-  try {
-    await conn.beginTransaction()
+  return require('./finance-fund-request').withFundRequest({
+    requestKey, userId: operator.operatorId, action: 'finance.account.create', body, resourceType: 'finance_account',
+  }, async conn => {
     const code = await generateMasterCode(conn, 'ACC', 'finance_accounts')
     const opening = moneyText(moneyUnits(openingBalance))
     const [r] = await conn.query(
@@ -233,14 +242,8 @@ async function create({ name, type, companyId = OPERATING_FUND_COMPANY_ID, accou
        holder || null, opening, opening, requireInvoice ? 1 : 0, Number(sortOrder) || 0, remark || null,
        operator.operatorId, operator.operatorName],
     )
-    await conn.commit()
     return { id: r.insertId, code, companyId: cid }
-  } catch (error) {
-    await conn.rollback()
-    throw error
-  } finally {
-    conn.release()
-  }
+  })
 }
 
 /**
@@ -256,7 +259,7 @@ async function update(id, { name, type, accountNo, bankName, holder, openingBala
     const nextOpening = moneyText(moneyUnits(openingBalance != null ? openingBalance : acc.opening_balance))
     const openingChanged = moneyUnits(nextOpening) !== moneyUnits(acc.opening_balance)
     if (openingChanged) {
-      cashCents(openingBalance, { label: '账户期初余额' })
+      checkFundRange(cashCents(openingBalance, { label: '账户期初余额' }))
       storedCashCents(acc.opening_balance, '账户原期初余额')
       // 与首次流水写入共用账户行锁，等待后用当前读检查已提交的流水。
       const [[transaction]] = await conn.query(
@@ -344,29 +347,22 @@ async function adjust(id, { targetBalance, expectedBalance, happenedAt, remark }
 }
 
 /** 内部资金互转（提现/存现/银行户互转）：双腿成对落账 */
-async function createTransfer({ fromAccountId, toAccountId, amount, happenedAt, remark }, operator, requestKey = null) {
+async function createTransfer(body, operator, requestKey = null) {
+  const { fromAccountId, toAccountId, amount, happenedAt, remark } = body
   const fromId = Number(fromAccountId), toId = Number(toAccountId)
   if (!Number.isSafeInteger(fromId) || !Number.isSafeInteger(toId) || fromId <= 0 || toId <= 0) {
     throw new AppError('请选择有效的转出和转入账户', 400)
   }
   if (fromId === toId) throw new AppError('转出账户和转入账户不能相同', 400)
-  cashCents(amount, { label: '互转金额' })
+  checkFundRange(cashCents(amount, { label: '互转金额' }))
   const amtText = moneyText(moneyUnits(amount))
   if (moneyUnits(amount) <= 0n) throw new AppError('互转金额必须大于 0', 400)
   const bizDate = happenedAt || beijingTodayYmd()
-  const { beginCreationOperationRequest } = require('../../utils/operationRequest')
-  const { generateDailyCode } = require('../../utils/codeGenerator')
-  const conn = await pool.getConnection()
-  try {
-    await conn.beginTransaction()
-    const [metaRows] = await conn.query('SELECT id FROM finance_accounts WHERE id IN (?,?) AND deleted_at IS NULL', [fromId, toId])
-    if (metaRows.length !== 2) throw new AppError('转出或转入资金账户不存在', 404)
-    const reqState = await beginCreationOperationRequest(conn, {
-      requestKey, action: 'finance.transfer.create', userId: operator?.operatorId ?? null,
-      payload: { fromAccountId: fromId, toAccountId: toId, amount: amtText, happenedAt: bizDate },
-    })
-    if (reqState.replay) { await conn.commit(); return reqState.responseData }
-    // 按账户 id 升序加锁，彻底杜绝互转死锁
+  return require('./finance-fund-request').withFundRequest({
+    requestKey, userId: operator.operatorId, action: 'finance.transfer.create', body, resourceType: 'finance_transfer',
+    legacyPayload: { fromAccountId: fromId, toAccountId: toId, amount: amtText, happenedAt: bizDate },
+  }, async conn => {
+    // 互转和其他收支共用当天流水号，先按账户 id 升序加锁，再取号。
     const [firstId, secondId] = fromId < toId ? [fromId, toId] : [toId, fromId]
     await conn.query('SELECT id FROM finance_accounts WHERE id=? FOR UPDATE', [firstId])
     await conn.query('SELECT id FROM finance_accounts WHERE id=? FOR UPDATE', [secondId])
@@ -381,56 +377,36 @@ async function createTransfer({ fromAccountId, toAccountId, amount, happenedAt, 
       transferPairId: outTx.id,
     }, operator)
     await conn.query('UPDATE finance_account_transactions SET transfer_pair_id=? WHERE id=?', [inTx.id, outTx.id])
-    const data = { transferNo, outTransactionId: outTx.id, inTransactionId: inTx.id, amount: Number(amtText), happenedAt: bizDate }
-    await completeOperationRequest(conn, reqState, { data, resourceType: 'finance_transfer', resourceId: outTx.id })
-    await conn.commit()
-    return data
-  } catch (error) {
-    await conn.rollback()
-    throw error
-  } finally {
-    conn.release()
-  }
+    return { transferNo, outTransactionId: outTx.id, inTransactionId: inTx.id, amount: Number(amtText), happenedAt: bizDate }
+  })
 }
 
 /** 其他资金收支（银行手续费/利息收入/缴纳税费/社保缴纳等 biz_type=10） */
-async function createOtherTransaction({ accountId, direction, amount, counterpartAccountCode, happenedAt, remark }, operator, requestKey = null) {
+async function createOtherTransaction(body, operator, requestKey = null) {
+  const { accountId, direction, amount, counterpartAccountCode, happenedAt, partyName, remark } = body
   const aid = Number(accountId)
   const dir = Number(direction)
   if (![DIRECTION.IN, DIRECTION.OUT].includes(dir)) throw new AppError('收支方向无效（1收入 2支出）', 400)
-  cashCents(amount, { label: '收支金额' })
+  checkFundRange(cashCents(amount, { label: '收支金额' }))
   const amtText = moneyText(moneyUnits(amount))
   if (moneyUnits(amount) <= 0n) throw new AppError('金额必须大于 0', 400)
   const cpCode = String(counterpartAccountCode || '').trim() || null
   const bizDate = happenedAt || beijingTodayYmd()
-  const { beginCreationOperationRequest } = require('../../utils/operationRequest')
-  const { generateDailyCode } = require('../../utils/codeGenerator')
-  const conn = await pool.getConnection()
-  try {
-    await conn.beginTransaction()
-    const [[acctMeta]] = await conn.query('SELECT id FROM finance_accounts WHERE id=? AND deleted_at IS NULL', [aid])
-    if (!acctMeta) throw new AppError('资金账户不存在', 404)
-    const reqState = await beginCreationOperationRequest(conn, {
-      requestKey, action: 'finance.other.create', userId: operator?.operatorId ?? null,
-      payload: { accountId: aid, direction: dir, amount: amtText, counterpartAccountCode: cpCode, happenedAt: bizDate },
-    })
-    if (reqState.replay) { await conn.commit(); return reqState.responseData }
+  return require('./finance-fund-request').withFundRequest({
+    requestKey, userId: operator.operatorId, action: 'finance.other.create', body, resourceType: 'finance_transaction',
+    legacyPayload: { accountId: aid, direction: dir, amount: amtText, counterpartAccountCode: cpCode, happenedAt: bizDate },
+  }, async conn => {
+    // 旧版会丢弃对方单位，已有成功回执须先回放。新写入在锁账户和取号前校验。
+    if (partyName?.length > 100) throw new AppError('对方单位最多 100 字', 400, 'VALIDATION_ERROR')
+    await conn.query('SELECT id FROM finance_accounts WHERE id=? FOR UPDATE', [aid])
     const bizNo = await generateDailyCode(conn, 'FO', 'finance_account_transactions', 'biz_no')
     const tx = await recordTransaction(conn, {
       accountId: aid, direction: dir, amount: amtText, bizType: BIZ_TYPE.OTHER,
       bizNo, happenedAt: bizDate, remark: remark || cpCode || (dir === DIRECTION.IN ? '其他收入' : '其他支出'),
-      counterpartAccountCode: cpCode,
+      counterpartAccountCode: cpCode, partyName: partyName?.trim() || null,
     }, operator)
-    const data = { id: tx.id, bizNo, balanceAfter: tx.balanceAfter, counterpartAccountCode: cpCode }
-    await completeOperationRequest(conn, reqState, { data, resourceType: 'finance_transaction', resourceId: tx.id })
-    await conn.commit()
-    return data
-  } catch (error) {
-    await conn.rollback()
-    throw error
-  } finally {
-    conn.release()
-  }
+    return { id: tx.id, bizNo, balanceAfter: tx.balanceAfter, counterpartAccountCode: cpCode }
+  })
 }
 
 /** 有流水的账户不允许删除，只能停用——删了流水就成了孤儿，账对不上 */

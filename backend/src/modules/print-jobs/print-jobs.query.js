@@ -21,6 +21,7 @@ const {
 
 function requestMetadata(row) {
   return {
+    reprintReason: row.reprint_reason ?? null,
     requestPurpose: ['initial', 'reprint'].includes(row.request_purpose) ? row.request_purpose : null,
     createdById: row.created_by == null ? null : Number(row.created_by),
     createdByName: row.created_by_name ?? null,
@@ -80,7 +81,7 @@ async function findAll({ printerId, status, page = 1, pageSize = 50, scopeWareho
             j.priority, j.job_type, j.warehouse_id, j.status, j.retry_count, j.error_message,
             j.expires_at, j.acknowledged_at, j.job_unique_key, j.dispatch_reason,
             j.ref_type, j.ref_id, j.ref_code, j.dispatched_at, j.created_by, j.created_at,
-            j.request_purpose, j.created_by_name, j.source_print_job_id,
+            j.request_purpose, j.reprint_reason, j.created_by_name, j.source_print_job_id,
             p.code AS printer_code, p.name AS printer_name
      FROM print_jobs j
      LEFT JOIN printers p ON p.id = j.printer_id
@@ -342,7 +343,7 @@ async function findInboundBarcodeRecords({ keyword = '', status, page = 1, pageS
         pj.created_at AS print_created_at,
         pj.updated_at AS print_updated_at,
         pj.dispatch_reason,
-        pj.request_purpose, pj.created_by, pj.created_by_name, pj.copies,
+        pj.request_purpose, pj.reprint_reason, pj.created_by, pj.created_by_name, pj.copies,
         pj.acknowledged_at, pj.source_print_job_id, pj.ref_type, pj.ref_id, pj.ref_code,
         pj.printer_code,
         pj.printer_name
@@ -354,7 +355,7 @@ async function findInboundBarcodeRecords({ keyword = '', status, page = 1, pageS
      LEFT JOIN (
        SELECT j.id, j.ref_id, j.status, j.error_message, j.printer_id,
               j.created_at, j.updated_at, j.dispatch_reason,
-              j.request_purpose, j.created_by, j.created_by_name, j.copies,
+              j.request_purpose, j.reprint_reason, j.created_by, j.created_by_name, j.copies,
               j.acknowledged_at, j.source_print_job_id, j.ref_type, j.ref_code,
               pr.code AS printer_code, pr.name AS printer_name
        FROM print_jobs j
@@ -497,7 +498,7 @@ async function findOutboundBarcodeRecords({ keyword = '', status, page = 1, page
         pj.created_at AS print_created_at,
         pj.updated_at AS print_updated_at,
         pj.dispatch_reason,
-        pj.request_purpose, pj.created_by, pj.created_by_name, pj.copies,
+        pj.request_purpose, pj.reprint_reason, pj.created_by, pj.created_by_name, pj.copies,
         pj.acknowledged_at, pj.source_print_job_id, pj.ref_type, pj.ref_id, pj.ref_code,
         pj.printer_code,
         pj.printer_name
@@ -513,7 +514,7 @@ async function findOutboundBarcodeRecords({ keyword = '', status, page = 1, page
      LEFT JOIN (
        SELECT j.id, j.ref_id, j.status, j.error_message, j.printer_id,
               j.created_at, j.updated_at, j.dispatch_reason,
-              j.request_purpose, j.created_by, j.created_by_name, j.copies,
+              j.request_purpose, j.reprint_reason, j.created_by, j.created_by_name, j.copies,
               j.acknowledged_at, j.source_print_job_id, j.ref_type, j.ref_code,
               pr.code AS printer_code, pr.name AS printer_name
        FROM print_jobs j
@@ -613,7 +614,7 @@ async function findLogisticsBarcodeRecords({ keyword = '', status, page = 1, pag
   const [rows] = await pool.query(
     `SELECT j.id, j.printer_id, j.status, j.error_message, j.dispatch_reason,
             j.created_at, j.updated_at, j.ref_type, j.ref_id, j.ref_code, j.title, j.copies,
-            j.request_purpose, j.created_by, j.created_by_name, j.acknowledged_at, j.source_print_job_id,
+            j.request_purpose, j.reprint_reason, j.created_by, j.created_by_name, j.acknowledged_at, j.source_print_job_id,
             p.code AS printer_code, p.name AS printer_name
      FROM print_jobs j
      LEFT JOIN printers p ON p.id = j.printer_id

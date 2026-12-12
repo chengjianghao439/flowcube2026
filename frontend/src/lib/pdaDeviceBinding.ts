@@ -5,7 +5,7 @@
  * 这对凭据是长期的，跟着机器走，换人登录不影响。
  *
  * 票据：每次登录后用凭据换一张设备会话票据（默认 7 天 + 心跳续期），之后所有请求都带上它。
- * 服务端据此知道「这台机器是谁、属于哪个仓」，绑了仓库的设备扫别仓单据会被直接拒。
+ * 票据始终限定一个作业仓。共用设备按当前操作员的可用仓库选仓，切仓时换票。
  *
  * 存储（2026-08-21 权衡修复）：原生 APK 用 SecureStorage 插件（Android Keystore
  * AES-GCM 加密存 SharedPreferences），明文不再落盘；非原生（浏览器 dev）回退
@@ -69,11 +69,16 @@ interface PdaDeviceCredential {
   serverOrigin?: string
 }
 
+export interface PdaWarehouseOption { id: number; code: string; name: string }
+interface WarehouseChoice { options: PdaWarehouseOption[]; message: string }
+
 export interface PdaDeviceSession {
   token: string
   warehouseId: number | null
   /** 绑定仓名称（2026-09-17 起随会话返回）；旧缓存会话可能为 undefined，展示时回退 #id */
   warehouseName?: string | null
+  /** 仅共用设备有可选仓库。当前作业仓仍由服务端票据确定。 */
+  warehouseOptions?: PdaWarehouseOption[]
   expiresAt: string | null
   scopes: string[]
   serverOrigin?: string
@@ -86,14 +91,30 @@ let bindingVersion = 0
 let persistence = Promise.resolve()
 let cachedCredential: PdaDeviceCredential | null = null
 let cachedSession: PdaDeviceSession | null = null
-let lastKnownWarehouseId: number | null | undefined = undefined
+let pendingWarehouseChoice: WarehouseChoice | null = null
+let lastKnownWarehouse: { id: number | null; shared: boolean } | undefined
 let hydrated = false
 let hydrationFailed = false
 let hydrationPromise: Promise<boolean> | null = null
 const bindingListeners = new Set<() => void>()
 
 export function getLastKnownDeviceWarehouseId(): number | null | undefined {
-  return lastKnownWarehouseId
+  return lastKnownWarehouse?.id
+}
+
+/** 过期或丢票后只保留原仓和换票协议，退出、解绑和需要重新选仓时一并清除。 */
+function rememberWarehouse(session: PdaDeviceSession | null) {
+  lastKnownWarehouse = session
+    ? { id: session.warehouseId ?? null, shared: Array.isArray(session.warehouseOptions) }
+    : undefined
+}
+
+export function wasSharedDeviceSession() {
+  return lastKnownWarehouse?.shared === true
+}
+
+export function getPendingWarehouseChoice() {
+  return getDeviceCredential() ? pendingWarehouseChoice : null
 }
 
 function emitDeviceBindingChange() {
@@ -165,7 +186,7 @@ export function initDeviceBinding(): Promise<boolean> {
       if (generation === bindingGeneration) {
         cachedCredential = credential
         cachedSession = credential ? session : null
-        lastKnownWarehouseId = cachedSession ? (cachedSession.warehouseId ?? null) : undefined
+        rememberWarehouse(cachedSession)
       }
       hydrationFailed = false
       return true
@@ -173,7 +194,7 @@ export function initDeviceBinding(): Promise<boolean> {
       if (generation !== bindingGeneration) return true
       cachedCredential = null
       cachedSession = null
-      lastKnownWarehouseId = undefined
+      rememberWarehouse(null)
       hydrationFailed = true
       return false
     } finally {
@@ -215,7 +236,8 @@ export function saveDeviceCredential(deviceCode: string, deviceSecret: string) {
   hydrationFailed = false
   cachedCredential = payload
   cachedSession = null
-  lastKnownWarehouseId = undefined
+  pendingWarehouseChoice = null
+  rememberWarehouse(null)
   clearStoredPdaPrinterCache()
   emitDeviceBindingChange()
   return persistChange(async () => {
@@ -232,7 +254,8 @@ export function clearDeviceBinding() {
   hydrationFailed = false
   cachedCredential = null
   cachedSession = null
-  lastKnownWarehouseId = undefined
+  pendingWarehouseChoice = null
+  rememberWarehouse(null)
   clearStoredPdaPrinterCache()
   emitDeviceBindingChange()
   return persistChange(async () => {
@@ -249,27 +272,34 @@ export function getDeviceSession(): PdaDeviceSession | null {
   return cachedSession
 }
 
-export function saveDeviceSession(session: PdaDeviceSession) {
+export function saveDeviceSession(session: PdaDeviceSession, switching = false) {
+  if (switching) bindingGeneration++
+  pendingWarehouseChoice = null
   const serverOrigin = session.serverOrigin || currentBindingServerOrigin()
   if (serverOrigin && !session.serverOrigin) {
     session.serverOrigin = serverOrigin
   }
   const stored: PdaDeviceSession = session
   const nextWarehouseId = stored.warehouseId ?? null
-  if (lastKnownWarehouseId !== undefined && lastKnownWarehouseId !== nextWarehouseId) {
+  if (lastKnownWarehouse && lastKnownWarehouse.id !== nextWarehouseId) {
     clearStoredPdaPrinterCache()
   }
   sessionRevision++
   cachedSession = stored
-  lastKnownWarehouseId = nextWarehouseId
+  rememberWarehouse(stored)
   emitDeviceBindingChange()
   return persistChange(() => secureStorage.setItem(SESSION_KEY, JSON.stringify(stored)))
 }
 
-export function clearDeviceSession(options?: { resetKnownWarehouse?: boolean }) {
+export function clearDeviceSession(options?: { resetKnownWarehouse?: boolean; choice?: WarehouseChoice }) {
+  pendingWarehouseChoice = options?.choice ?? null
+  if (pendingWarehouseChoice) bindingGeneration++
   sessionRevision++
   cachedSession = null
-  if (options?.resetKnownWarehouse) lastKnownWarehouseId = undefined
+  if (options?.resetKnownWarehouse || pendingWarehouseChoice) {
+    rememberWarehouse(null)
+    clearStoredPdaPrinterCache()
+  }
   emitDeviceBindingChange()
   return persistChange(() => secureStorage.removeItem(SESSION_KEY))
 }

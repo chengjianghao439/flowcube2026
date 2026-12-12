@@ -1,5 +1,6 @@
 'use strict'
 const { test } = require('node:test')
+const { randomBytes } = require('node:crypto')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
@@ -96,12 +97,18 @@ test('往来明细：启用前结转与启用后逐笔变化', async t => {
 })
 
 test('独立临时库：真实历史结转、迁移重放、两连接迟提交与期间余额', async t => {
-  const database = `flowcube_ledger${Date.now()}_test`
+  const database = `flowcube_ledger${randomBytes(12).toString('hex')}_test`
   validateTestEnvironment({ ...process.env, DB_NAME: database })
   const admin = await mysql.createConnection({ ...config, multipleStatements: true, dateStrings: true })
-  let c, other
+  let c, other, created = false
+  t.after(async () => {
+    try {
+      if (created) await admin.query('DROP DATABASE ??', [database])
+    } finally { await admin.end() }
+  })
   try {
-    await admin.query(`CREATE DATABASE \`${database}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`)
+    await admin.query('CREATE DATABASE ?? CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci', [database])
+    created = true
     c = await mysql.createConnection({ ...config, database, multipleStatements: true, dateStrings: true })
     const tables = ['sale_customers','supply_suppliers','sale_orders','purchase_orders','payment_records','payment_receipts','payment_entries']
     for (const table of tables) await c.query(`CREATE TABLE \`${table}\` LIKE \`${config.database}\`.\`${table}\``)
@@ -163,10 +170,10 @@ test('独立临时库：真实历史结转、迁移重放、两连接迟提交�
       assert.deepEqual(data.list.map(r=>r.balanceAfter),[300,200,150])
     })
   } finally {
-    if (other) { await other.rollback(); await other.end() }
-    if (c) await c.end()
-    // 只清理本测试显式创建的随机独立库；不连接生产库，不碰宿主业务库。
-    await admin.query(`DROP DATABASE IF EXISTS \`${database}\``)
-    await admin.end()
+    try {
+      if (other) await other.rollback()
+    } finally {
+      await Promise.all([other?.end(), c?.end()])
+    }
   }
 })

@@ -33,6 +33,7 @@ export default function GlobalSearch() {
   const [focused, setFocused] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
   const rootRef = useRef<HTMLDivElement>(null)
+  const returnFocus = useRef<HTMLElement | null>(null)
   const timer = useRef<ReturnType<typeof setTimeout>>()
   const navigate = useNavigate()
   const openTabs = useWorkspaceStore(s => s.tabs)
@@ -58,14 +59,30 @@ export default function GlobalSearch() {
     setQuery(''); setResults([]); setSelected(''); setLoading(false); setError(''); setFocused(false)
   }, [])
 
+  const dismissSearch = useCallback(() => {
+    resetSearch()
+    const target = returnFocus.current
+    returnFocus.current = null
+    if (target?.isConnected) target.focus({ preventScroll: true })
+    else inputRef.current?.blur()
+  }, [resetSearch])
+
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault(); inputRef.current?.focus(); setFocused(true)
+        const active = document.activeElement
+        if (e.altKey || e.repeat || active?.closest('[role="dialog"],[role="alertdialog"],[aria-modal="true"]')) return
+        if (active instanceof HTMLElement && active !== document.body && !rootRef.current?.contains(active)) {
+          returnFocus.current = active
+        }
+        e.preventDefault()
+        inputRef.current?.focus()
+        setFocused(true)
       }
       // 其他弹窗/表单的 Escape 不清空搜索，也不抢走其焦点。
       if (e.key === 'Escape' && rootRef.current?.contains(document.activeElement)) {
-        resetSearch(); inputRef.current?.blur()
+        dismissSearch()
       }
     }
     window.addEventListener('keydown', handler)
@@ -75,7 +92,7 @@ export default function GlobalSearch() {
       requestId.current += 1
       abort.current?.abort()
     }
-  }, [resetSearch])
+  }, [dismissSearch])
 
   const search = (q: string) => {
     setQuery(q); setSelected('')
@@ -110,7 +127,7 @@ export default function GlobalSearch() {
 
   return <Command ref={rootRef} shouldFilter={false} vimBindings={false} loop value={selected} onValueChange={setSelected}
     label="全局搜索单据与资料" className="fc-global-search relative"
-    onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false) }}>
+    onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) { returnFocus.current = null; setFocused(false) } }}>
     <Popover open={showDropdown} onOpenChange={setFocused}>
       <PopoverAnchor asChild>
         <div className="fc-global-search-input flex w-56 items-center gap-2 rounded-lg border bg-background px-3 py-1.5 transition-colors focus-within:ring-2 focus-within:ring-primary/30">
@@ -130,7 +147,7 @@ export default function GlobalSearch() {
         onOpenAutoFocus={event => event.preventDefault()}
         onCloseAutoFocus={event => event.preventDefault()}
         onInteractOutside={event => { if (rootRef.current?.contains(event.target as Node)) event.preventDefault() }}
-        onEscapeKeyDown={event => { event.preventDefault(); event.stopPropagation(); resetSearch(); inputRef.current?.blur() }}>
+        onEscapeKeyDown={event => { event.preventDefault(); event.stopPropagation(); dismissSearch() }}>
         <Command.List className="fc-global-search-list max-h-[min(420px,calc(var(--radix-popover-content-available-height)-40px))] overflow-y-auto overscroll-contain" label="搜索结果" aria-busy={loading}>
           {!hasQuery ? (
             <>

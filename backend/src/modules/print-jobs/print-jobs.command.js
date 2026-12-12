@@ -7,6 +7,7 @@ const { resolvePrinterForJob, normalizeJobType } = require('./print-dispatch')
 const { recordPrintSuccess, recordPrintFailure } = require('./printer-health')
 const { appendInboundPrintEventByJob } = require('./print-jobs.helpers')
 const { findById, findByIdWithExecutor } = require('./print-jobs.query')
+const { SUPERSEDED, isLive, lockCurrentJobs, lockPrintJobs, retireReplacedJobs } = require('./print-jobs.recovery')
 const { assertPrintBudget } = require('./print-budget')
 const { requireClientIdentity } = require('../printers/print-client-auth')
 const {
@@ -55,6 +56,7 @@ async function createRecord(exec, {
   priority: priorityIn,
   jobUniqueKey: jobUniqueKeyRaw,
   dispatchReason: dispatchReasonIn,
+  dispatchBatch = null,
   requestPurpose = null,
   sourcePrintJobId = null,
   refType: refTypeIn,
@@ -148,6 +150,7 @@ async function createRecord(exec, {
     const r = await resolvePrinterForJob({
       warehouseId: warehouseId ?? undefined,
       jobType: jobTypeNorm,
+      conn: exec, scopeWarehouseIds,
       contentType,
     })
     resolvedId = r.printerId
@@ -166,16 +169,41 @@ async function createRecord(exec, {
     if (pdaWarehouseId != null && printer.warehouse_id != null && Number(printer.warehouse_id) !== Number(pdaWarehouseId)) {
       throw new AppError('设备绑定仓库与打印机所在仓库不一致', 403, 'PDA_WAREHOUSE_MISMATCH')
     }
+    if (warehouseId && printer.warehouse_id && Number(printer.warehouse_id) !== warehouseId) {
+      throw new AppError('所选打印机不属于任务仓库', 403, 'PRINT_WAREHOUSE_MISMATCH')
+    }
   }
   const jobStatus = manualHold ? STATUS.AWAITING_PRINT : (unprintableReason ? STATUS.FAILED : STATUS.PENDING)
   const jobError = manualHold ? null : (unprintableReason ? String(unprintableReason).slice(0, 500) : null)
 
   const ttl = ttlMinutes()
+  let reason = null, prior
+  // 手动打印入口共用业务对象锁。不同账号给同一标签提交不同请求键时，不能再建第二条在途任务。
+  if (exec !== pool && refId && refType && requestPurpose === 'reprint' && !manualHold
+      && (jobUniqueKey?.startsWith('manual_reprint:') || jobUniqueKey?.startsWith('package_label:'))) {
+    const ref = { ref_type: refType, ref_id: refId, job_type: jobTypeNorm, warehouse_id: warehouseId }
+    const current = await lockCurrentJobs(exec, [ref])
+    prior = current(ref)
+    reason = !prior ? '恢复标签' : prior.status === STATUS.FAILED ? '打印失败后补打' : '人工追加标签'
+    if (isLive(prior)) {
+      await retireReplacedJobs(exec, [prior])
+      return findByIdWithExecutor(exec, prior.id)
+    }
+    if (prior?.status === STATUS.AWAITING_PRINT && !unprintableReason) {
+      await exec.query(
+        `UPDATE print_jobs SET printer_id=?,dispatch_reason=?,dispatch_batch=?,content_type=?,content=?,status=?,
+          error_message=NULL,expires_at=DATE_ADD(NOW(),INTERVAL ? MINUTE)
+         WHERE id=? AND status=?`,
+        [resolvedId, dispatchReason, dispatchBatch, contentType, content, STATUS.PENDING, ttl, prior.id, STATUS.AWAITING_PRINT])
+      await retireReplacedJobs(exec, [prior])
+      return findByIdWithExecutor(exec, prior.id)
+    }
+  }
   let r
   try {
     ;[r] = await exec.query(
-      `INSERT INTO print_jobs (printer_id, template_id, title, content_type, content, copies, priority, job_type, warehouse_id, job_unique_key, dispatch_reason, ref_type, ref_id, ref_code, created_by, request_purpose, created_by_name, source_print_job_id, status, error_message, expires_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT u.real_name FROM sys_users u WHERE u.id=?),?,?,?,${manualHold ? 'NULL' : 'DATE_ADD(NOW(), INTERVAL ? MINUTE)'})`,
+      `INSERT INTO print_jobs (printer_id, template_id, title, content_type, content, copies, priority, job_type, warehouse_id, job_unique_key, dispatch_reason, ref_type, ref_id, ref_code, created_by, request_purpose, created_by_name, source_print_job_id, status, error_message, reprint_reason, dispatch_batch, expires_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT u.real_name FROM sys_users u WHERE u.id=?),?,?,?,?,?,${manualHold ? 'NULL' : 'DATE_ADD(NOW(), INTERVAL ? MINUTE)'})`,
       [
         resolvedId,
         templateId || null,
@@ -197,6 +225,8 @@ async function createRecord(exec, {
         sourcePrintJobId,
         jobStatus,
         jobError,
+        reason,
+        dispatchBatch,
         ...(manualHold ? [] : [ttl]),
       ],
     )
@@ -216,6 +246,7 @@ async function createRecord(exec, {
   if (!Number.isFinite(insertId) || insertId <= 0) {
     throw new AppError('创建打印任务失败（无法解析任务 ID）', 500, 'PRINT_JOB_CREATE_FAILED')
   }
+  if (prior && jobStatus === STATUS.PENDING) await retireReplacedJobs(exec, [{ ...prior, id: insertId }])
   const job = await findByIdWithExecutor(exec, insertId)
 
   return reloadAfterCreate ? findById(insertId) : job
@@ -242,13 +273,10 @@ async function assertQueueReady({
   contentType = 'zpl',
   requireClientOnline = true,
 }) {
-  const requiresExactBinding = String(jobType || '').trim().toLowerCase() === 'package_label'
   const resolved = await resolvePrinterForJob({
     warehouseId,
     jobType,
     contentType,
-    requireBinding: requiresExactBinding,
-    allowBindingFallback: !requiresExactBinding,
   })
   if (!resolved?.printerId) {
     throw new AppError('未找到可用打印机，请先在打印机管理中绑定对应用途', 409, 'PRINT_BINDING_MISSING')
@@ -273,7 +301,7 @@ async function assertQueueReady({
     throw new AppError('打印机未启用，请先检查打印机状态', 409, 'PRINT_PRINTER_DISABLED')
   }
   if (requireClientOnline && !printer.client_id) {
-    throw new AppError('打印机未绑定桌面客户端，请先在打印机管理中从本机添加并绑定用途', 409, 'PRINT_CLIENT_NOT_BOUND')
+    throw new AppError('请在连接打印机的电脑上打开「打印机管理」绑定打印机和用途', 409, 'PRINT_CLIENT_NOT_BOUND')
   }
 
   const secondsSinceSeen = Number(printer.seconds_since_seen)
@@ -384,46 +412,46 @@ async function fail(id, { ackToken, errorMessage } = {}, scopeWarehouseIds = nul
 async function retry(id, scopeWarehouseIds = null) {
   const conn = await pool.getConnection()
   try {
-    // 撤回顺序为容器→打印任务。事务外只定位来源，持锁后复核归属和可打印状态。
-    const [[ref]] = await conn.query('SELECT ref_type,ref_id,warehouse_id FROM print_jobs WHERE id=?', [id])
-    if (!ref) throw new AppError('打印任务不存在', 404, 'PRINT_JOB_NOT_FOUND')
-    assertBoundWarehouseInScope(scopeWarehouseIds, ref.warehouse_id, '打印任务')
+    await conn.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
     await conn.beginTransaction()
-    let source
-    if (ref.ref_type === 'inventory_container') {
-      ;[[source]] = await conn.query(
-        'SELECT id,status,warehouse_id FROM inventory_containers WHERE id=? AND deleted_at IS NULL FOR SHARE', [ref.ref_id],
-      )
-    }
-    const [[job]] = await conn.query(
-      'SELECT ref_type,ref_id,warehouse_id,status,error_message,printer_id,content FROM print_jobs WHERE id=? FOR UPDATE', [id],
-    )
+    const [job] = await lockPrintJobs(conn, [id], scopeWarehouseIds)
     if (!job) throw new AppError('打印任务不存在', 404, 'PRINT_JOB_NOT_FOUND')
-    assertBoundWarehouseInScope(scopeWarehouseIds, job.warehouse_id, '打印任务')
-    if (job.status !== STATUS.FAILED || job.ref_type !== ref.ref_type || job.ref_id !== ref.ref_id) {
+    if (job.status !== STATUS.FAILED || job.dispatch_reason === SUPERSEDED || (job.current && job.current.id !== job.id)) {
       throw new AppError('打印任务状态或来源已变化，无法重试', 409, 'PRINT_JOB_STATE_CONFLICT')
     }
-    if (source) assertBoundWarehouseInScope(scopeWarehouseIds, source.warehouse_id, '库存条码')
-    if (job.error_message === CONTAINER_VOID_MESSAGE || (ref.ref_type === 'inventory_container' &&
+    const { source } = job
+    if (job.error_message === CONTAINER_VOID_MESSAGE || (job.ref_type === 'inventory_container' &&
         (!source || Number(source.status) === CONTAINER_STATUS.VOID))) {
       throw new AppError('原库存条码已作废或删除，无法重试', 409, 'PRINT_BARCODE_CONTAINER_VOID')
     }
+    if (job.ref_type === 'package' && (!source || Number(source.status) === 3)) {
+      throw new AppError('箱子已作废或删除，无法重试', 409, 'PRINT_JOB_STATE_CONFLICT')
+    }
     if (!job.printer_id || !String(job.content || '').trim()) {
       throw new AppError('缺少打印机或打印内容，请从原单据重新补打', 409, 'PRINT_JOB_UNPRINTABLE')
+    }
+    // 已持有来源和任务锁。复核本次重试的实际目标，不反向等待正在改绑的打印机。
+    const [[printer]] = await conn.query('SELECT warehouse_id FROM printers WHERE id=? FOR SHARE NOWAIT', [job.printer_id])
+    if (!printer) throw new AppError('原打印机已不存在，请从原单据重新补打', 409, 'PRINT_JOB_UNPRINTABLE')
+    assertBoundWarehouseInScope(scopeWarehouseIds, printer.warehouse_id, '打印机')
+    if (printer.warehouse_id != null && job.warehouse_id != null && Number(printer.warehouse_id) !== Number(job.warehouse_id)) {
+      throw new AppError('原打印机不属于任务仓库，请从原单据重新补打', 403, 'PRINT_WAREHOUSE_MISMATCH')
     }
     await conn.query(
       `UPDATE print_jobs SET status=?, retry_count=0, error_message=NULL, ack_token=NULL, dispatched_at=NULL,
        expires_at=DATE_ADD(NOW(), INTERVAL ? MINUTE) WHERE id=? AND status=?`,
       [STATUS.PENDING, ttlMinutes(), id, STATUS.FAILED],
     )
+    await retireReplacedJobs(conn, [job.current])
     const result = await findById(id, scopeWarehouseIds, conn)
     await conn.commit()
-    if (ref.ref_type === 'inventory_container' && source?.inbound_task_id) {
+    if (job.ref_type === 'inventory_container' && source?.inbound_task_id) {
       try { require('../fulfillment/fulfillment.refresh').notifyFulfillment('inbound', Number(source.inbound_task_id)) } catch {}
     }
     return result
   } catch (error) {
     await conn.rollback()
+    if (error.code === 'ER_LOCK_NOWAIT') throw new AppError('打印机配置正在变更，请稍后重试', 409, 'PRINT_JOB_STATE_CONFLICT')
     if (error.code === 'ER_DUP_ENTRY') throw new AppError('已有相同来源的有效打印任务，请核对打印记录', 409, 'PRINT_JOB_STATE_CONFLICT')
     throw error
   } finally { conn.release() }

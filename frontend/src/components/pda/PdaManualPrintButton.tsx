@@ -56,7 +56,7 @@ export default function PdaManualPrintButton({
       }
       for (let i = 0; i < validIds.length; i += CHUNK_SIZE) {
         const chunk = validIds.slice(i, i + CHUNK_SIZE)
-        const part = await releasePrintJobsApi(chunk)
+        const part = await releasePrintJobsApi(chunk, merged.releasedIds[0] ?? merged.alreadyQueuedIds[0])
         merged.releasedIds.push(...(part.releasedIds ?? []))
         merged.alreadyQueuedIds.push(...(part.alreadyQueuedIds ?? []))
         merged.failedIds.push(...(part.failedIds ?? []))

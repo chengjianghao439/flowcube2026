@@ -42,15 +42,16 @@ function accountFixture({hasTransactions=false,type=1,companyId=1,balance='0.000
    if(q.startsWith('SELECT * FROM finance_accounts'))return [[copy(row)]]
    if(q.startsWith('SELECT company_id FROM finance_accounts'))return [[{company_id:row.company_id}]]
    if(q.startsWith('SELECT opening_balance FROM finance_accounts'))return [[{opening_balance:row.opening_balance}]]
-   if(q.startsWith('SELECT MAX(happened_at)'))return [[{max_date:null}]]
    if(q.startsWith('SELECT id FROM finance_account_transactions'))return [hasTransactions?[{id:31}]:[]]
    if(q.startsWith('INSERT INTO finance_account_transactions')) {
     transactions.push({direction:args[1],amount:args[2]})
     return [{insertId:transactions.length}]
    }
    if(q.includes('AS fractional_count')) {
+    assert.match(q,/MAX\(happened_at\) AS max_date/)
     const delta=transactions.reduce((sum,t)=>sum+(t.direction===1?1n:-1n)*money.moneyUnits(t.amount),0n)
-    return [[{delta:money.moneyText(delta),fractional_count:0}]]
+    const dates=sql.filter(row=>row.q.startsWith('INSERT INTO finance_account_transactions')).map(row=>row.args[7])
+    return [[{delta:money.moneyText(delta),fractional_count:0,max_date:dates.sort().at(-1) ?? null}]]
    }
    if(q.startsWith('UPDATE finance_accounts SET current_balance'))row.current_balance=args[0]
    if(q.startsWith('UPDATE finance_accounts')||q.startsWith('UPDATE finance_account_transactions'))return [{affectedRows:1}]

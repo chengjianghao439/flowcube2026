@@ -161,6 +161,7 @@ async function release(req, res, next) {
     const body = req.body && typeof req.body === 'object' ? req.body : {}
     const jobIds = Array.isArray(body.jobIds) ? body.jobIds : (body.jobId != null ? [body.jobId] : [])
     const data = await svc.releaseManualPrintJobs(jobIds, {
+      batchAnchorId: body.batchAnchorId,
       scopeWarehouseIds: effectiveScopeOf(req),
       pdaWarehouseId: req.pda?.warehouseId ?? null,
     })

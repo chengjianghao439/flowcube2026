@@ -82,6 +82,25 @@ afterEach(async () => {
   document.body.innerHTML = ''
 })
 
+test('ERP 登录不借用也不清理 PDA 票据，保留原打印机同步流程', async () => {
+  const { saveDeviceSession, getDeviceSession, clearDeviceSession } = await import('@/lib/pdaDeviceBinding')
+  const { syncPdaLabelPrinterBinding } = await import('@/lib/pdaRuntime')
+  const { ensureDeviceSession } = await import('@/api/pda-session')
+  await saveDeviceSession({ token: 'fixture', warehouseId: 1, expiresAt: null, scopes: [] })
+  try {
+    await mount(<LoginProbe />)
+    await loginAsB()
+    expect(calls.map(c => c.url)).toEqual(['/auth/login'])
+    expect(calls[0].headers.has('X-PDA-Session')).toBe(false)
+    expect(calls[0].headers.has('X-Client')).toBe(false)
+    expect(getDeviceSession()?.warehouseId).toBe(1)
+    expect(ensureDeviceSession).not.toHaveBeenCalled()
+    expect(syncPdaLabelPrinterBinding).toHaveBeenCalledOnce()
+  } finally {
+    await clearDeviceSession({ resetKnownWarehouse: true })
+  }
+})
+
 test.each([401, 200, 403, 500])('真实退出和登录 hook 后，旧请求迟到 %s 不重放也不污染新会话', async status => {
   await mount(<LoginProbe />)
   const gate = deferred()

@@ -129,15 +129,14 @@ async function main() {
     return taskId
   }
   async function labelPrinter() {
-    const id = await insert("INSERT INTO printers (code,name,type,status) VALUES (?,'测试标签机',1,1)", [unique('PR')])
-    // 迁移历史可能仍保留 print_type 单列唯一键；基线冒烟也会留下有效绑定。
-    // 只在本用例事务内临时覆盖，外层 rollback 恢复既有绑定，不删除其它测试数据。
-    const [[binding]] = await conn.query("SELECT id FROM printer_bindings WHERE print_type='container_label' ORDER BY id LIMIT 1 FOR UPDATE")
-    if (binding) {
-      await conn.query('UPDATE printer_bindings SET printer_id=?,warehouse_id=?,printer_code=? WHERE id=?', [id, wh, 'TEST', binding.id])
-    } else {
-      await insert("INSERT INTO printer_bindings (printer_id,warehouse_id,print_type,printer_code) VALUES (?,?,'container_label','TEST')", [id, wh])
-    }
+    const code = unique('PR')
+    await require('./helpers/printClientIdentity').provisionTestPrintClient(conn, { clientId: code, warehouseId: wh })
+    const id = await insert(
+      "INSERT INTO printers (code,name,type,status,warehouse_id,client_id) VALUES (?,'测试标签机',1,1,?,?)",
+      [code, wh, code],
+    )
+    await insert("INSERT INTO printer_bindings (printer_id,warehouse_id,print_type,printer_code) VALUES (?,?,'container_label',?)",
+      [id, wh, code])
   }
   test('F01 退货收货不提前打标，质检按合格分箱同事务入队ZPL且重放不重复标签', async f => {
     await labelPrinter()
@@ -167,7 +166,7 @@ async function main() {
     assert.equal(Number(count.n), 2)
   })
   test('F01 暂无打印机仍完成质检，返回未入队数量及合格分箱新条码', async f => {
-    await conn.query('UPDATE printers SET status=2')
+    await conn.query('UPDATE printers SET status=0')
     const taskId = await returnFixture(f)
     const received = await rt.receive(conn, taskId, { pdaWarehouseId: wh, productId: f.productId, qty: 10 })
     assert.equal(received.noPrinterCount, 0)
@@ -345,9 +344,10 @@ async function main() {
   test('F04 旧草稿绑定不能被采购改量/重建明细抹除', async f => {
     await f.reserve(await f.sale(5), 5)
     // 模拟旧版本撤回绕过保护留下的草稿+绑定，不允许改量或换仓掩盖该依赖。
-    await conn.query('UPDATE purchase_orders SET status=1 WHERE id=?', [f.poId])
+    const supplierId = await insert("INSERT INTO supply_suppliers (code,name,settlement_type) VALUES (?,'测试供应商',2)", [unique('SUP')])
+    await conn.query('UPDATE purchase_orders SET status=1, supplier_id=? WHERE id=?', [supplierId, f.poId])
     await assert.rejects(purchase.update(f.poId, {
-      supplierId: 1, supplierName: '测试供应商', warehouseId: wh, warehouseName: '测试仓库', items: [],
+      supplierId, supplierName: '测试供应商', warehouseId: wh, warehouseName: '测试仓库', items: [],
     }), error => error.code === 'BINDING_SALE_DEPENDENCY')
     const [[item]] = await conn.query('SELECT quantity FROM purchase_order_items WHERE id=?', [f.poiId])
     assert.equal(Number(item.quantity), 10)

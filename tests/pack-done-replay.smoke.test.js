@@ -438,7 +438,13 @@ async function main() {
       assert.equal(await jobsOf(a.pkgId), before, `同 key 重放不得新增打印任务（${before}→${await jobsOf(a.pkgId)}）`)
       console.log(`        [证据] 同 key 重放 → job ${replay.data?.data?.job?.id}（原 ${ja.id}）；该箱 job 数 ${before}→${await jobsOf(a.pkgId)}`)
 
-      // 核心契约二：**新 key** 再次补打是**合法的新一次打印**，必须产生**新 job**
+      // 两台终端使用不同请求键，排队中的同一张箱贴仍只能有一个任务。
+      const pending = await printLabelReq(a.pkgId, key('plabel'))
+      assert.ok(pending.ok)
+      assert.equal(Number(pending.data.data.job.id), Number(ja.id))
+      assert.equal(await jobsOf(a.pkgId), before)
+      // 原任务收到打印完成回执后，显式追加才应产生一个新任务。
+      await consumePackageLabelJob(ja.id)
       const again = await printLabelReq(a.pkgId, key('plabel'))
       assert.ok(again.ok, `新 key 补打应成功：${again.status} ${JSON.stringify(again.data).slice(0, 200)}`)
       const newJobId = Number(again.data?.data?.job?.id)
@@ -761,17 +767,17 @@ async function main() {
         else cleanupFail(`任务 ${taskId}`, `应为 status=8 且锁 0，实际 status=${tk2.status} 锁=${left2.c}`)
       } catch (e) { cleanupFail(`销售 ${saleId}`, e.message) }
     }
-    for (const { id, warehouseId } of token ? created.devices : []) {
+    for (const { id } of token ? created.devices : []) {
       try {
         const disable = await http.put(`/api/pda-devices/${id}/status`, { token, json: { status: 'disabled' } })
         const unbind = await http.put(`/api/pda-devices/${id}`, { token, json: { warehouseId: null } })
         const d = (await q('SELECT warehouse_id, status FROM pda_devices WHERE id=?', [id]))[0]
         const t = (await q('SELECT COUNT(*) c FROM pda_device_sessions WHERE device_id=? AND revoked_at IS NULL', [id]))[0]
         console.log(`[cleanup] 设备 ${id} → 仓=${d?.warehouse_id} 状态=${d?.status} 有效票据=${t?.c}`)
-        assert.equal(unbind.status, 400, '设备必须保留原仓，不能解绑为不限仓')
+        assert.equal(unbind.status, 200, '不限仓管理者可将设备改为共用')
         assert.equal(disable.status, 200, '应成功停用设备')
-        assert.ok(Number(d?.warehouse_id) === warehouseId && d?.status === 'disabled' && Number(t?.c) === 0,
-          `设备 ${id} 应为 原仓 ${warehouseId} + disabled + 有效票据 0，实际 ${JSON.stringify(d)} 票据=${t?.c}`)
+        assert.ok(d?.warehouse_id === null && d?.status === 'disabled' && Number(t?.c) === 0,
+          `设备 ${id} 应为 共用 + disabled + 有效票据 0，实际 ${JSON.stringify(d)} 票据=${t?.c}`)
       } catch (e) { cleanupFail(`设备 ${id}`, e.message) }
     }
     // 打印机**不 DELETE**（当前 DELETE 会物理删打印机，并牵连其 jobs/receipt 历史）：

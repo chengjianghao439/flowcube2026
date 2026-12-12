@@ -67,9 +67,9 @@ contextBridge.exposeInMainWorld('flowcubeDesktop', {
       ipcRenderer.send('flowcube:set-theme', preference)
     }
   },
-  /** 渲染层在已自行确认后请求关闭（如将来菜单「退出」） */
-  acceptClose: () => {
-    ipcRenderer.send('flowcube:close-accept')
+  /** 仅上报标题。是否关闭由主进程的原生确认决定。 */
+  setDirtyTabTitles: (titles) => {
+    if (Array.isArray(titles)) ipcRenderer.send('flowcube:dirty-tab-titles', titles)
   },
   /** 系统原生 messageBox；返回 { response: 按钮索引 } */
   showMessageBox: (payload) =>

@@ -148,6 +148,7 @@ function loadWithRuntime(rel, runtime, modules = {}, env = {}) {
   const context = { module: m, exports: m.exports, console, Buffer, process: { env },
     require: name => {
       if (name.endsWith('/runtimeLifecycle')) return { lifecycle: runtime }
+      if (name === './reroute-pager') return require('../backend/src/modules/print-jobs/reroute-pager')
       if (Object.hasOwn(modules, name)) return modules[name]
       if (name === 'crypto' || name === 'node:crypto') return require(name)
       if (name.endsWith('AppError')) return Error
@@ -180,18 +181,25 @@ test('导入打印服务门面不会启动清扫；显式禁用与零间隔亦�
     assert.deepEqual(sqls, [])
   }
 })
-test('打印三支清理并行工作全部结束才能排空，一支失败不提前关池，重复 start 不叠加', async () => {
-  const clock = timers(), runtime = createRuntimeLifecycle(clock), works = [deferred(), deferred(), deferred()], sqls = []
+test('打印清理和改派全部结束才能排空，一支失败不提前关池，重复 start 不叠加', async () => {
+  const clock = timers(), runtime = createRuntimeLifecycle(clock), works = Array.from({ length: 5 }, () => deferred()), sqls = []
   const service = loadWithRuntime('backend/src/modules/print-jobs/print-jobs.dispatch.js', runtime, {
     '../../config/db': { pool: { query: sql => { sqls.push(sql); return works[sqls.length - 1].promise } } },
     './print-jobs.status': { STATUS: {}, ttlMinutes: () => 10, clientOfflineReclaimSeconds: () => 60 },
   }, { PRINT_JOB_SWEEP_MS: '50' })
   service.startPrintJobSweeper(); service.startPrintJobSweeper(); await flush()
-  assert.equal(sqls.length, 3); assert.equal(clock.ticks.length, 1)
+  assert.equal(sqls.length, 4); assert.equal(clock.ticks.length, 1)
   runtime.beginDrain(); runtime.stopTasks(); let done = false
   const drain = runtime.waitForTasks().then(() => { done = true })
   works[0].reject(new Error('synthetic print failure')); works[1].resolve([{ affectedRows: 0 }]); await flush(); assert.equal(done, false)
-  works[2].resolve([{ affectedRows: 0 }]); await drain; assert.equal(done, true)
+  works[2].resolve([{ affectedRows: 0 }])
+  assert.match(sqls[3], /MAX\(id\)/)
+  works[3].resolve([[{ ceiling: '50' }]])
+  await flush()
+  assert.equal(done, false)
+  assert.match(sqls[4], /GROUP BY j\.dispatch_batch/)
+  works[4].resolve([[]])
+  await drain; assert.equal(done, true)
 })
 test('采购快照定时器统一停止；仅清内存，不改查询/业务状态', async () => {
   const clock = timers(), runtime = createRuntimeLifecycle(clock); let pruned = 0

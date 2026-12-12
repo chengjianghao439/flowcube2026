@@ -17,7 +17,7 @@ vi.mock('@/lib/pdaSplitRecovery', () => ({ splitEndpoint: () => '/api' }))
 vi.mock('@/lib/pdaDeviceBinding', () => ({
   getDeviceCredential: () => ({ deviceCode: 'PDA-TEST' }),
   getDeviceBindingGeneration: () => 0,
-  getDeviceSession: () => ({ token: 'test', warehouseName: '预览主仓' }),
+  getDeviceSession: () => ({ token: 'test', warehouseId: 1, warehouseName: '预览主仓' }),
 }))
 vi.mock('@/lib/authSession', () => ({ performSessionLogout: vi.fn() }))
 vi.mock('@/components/shared/SystemBrand', () => ({ default: () => <span>极序 Flow</span> }))
@@ -170,4 +170,17 @@ test('支持自定义移入/移出常用作业，按当前账号持久化并支�
   } finally {
     state.user = prev
   }
+})
+
+test('库存专员的工作台只开放盘点审批入口，不能用现场作业按钮', async () => {
+  const prev = state.user
+  state.user = { ...prev, roleName: '库存专员', permissions: ['stockcheck.view', 'stockcheck.approve', 'stockcheck.update', 'warehouse.task.view'] }
+  try {
+    await act(async () => root.render(<MemoryRouter><PdaWorkbench /></MemoryRouter>))
+    expect(host.textContent).toContain('盘点审批')
+    expect(host.textContent).not.toMatch(/扫码盘点|扫码拣货|采购收货|未授予库房现场作业资格/)
+    state.user.permissions = ['stockcheck.view']
+    await act(async () => root.render(<MemoryRouter><PdaWorkbench /></MemoryRouter>))
+    expect(host.textContent).not.toContain('盘点审批')
+  } finally { state.user = prev }
 })

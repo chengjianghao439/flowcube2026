@@ -1,11 +1,11 @@
 /**
  * Electron 打包：已配置 API 根地址时启动先探测 /api/health；
- * 失败则阻断进入业务页，引导至登录页修改地址（登录页始终可访问）。
+ * 失败则阻断进入业务页，登录页始终可访问。
  */
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { getRecentOriginProbe } from '@/config/api'
-import { checkErpApiHealth, getStoredApiOrigin } from '@/lib/apiOrigin'
+import { getRecentOriginProbe, probeErpApiOrigin } from '@/config/api'
+import { getStoredApiOrigin } from '@/lib/apiOrigin'
 import { isElectronRuntime } from '@/lib/platform'
 import { Button } from '@/components/ui/button'
 
@@ -16,7 +16,7 @@ function initialPhase(): Phase {
   const origin = getStoredApiOrigin()
   if (!origin) return 'fail'
   const recent = getRecentOriginProbe(origin)
-  if (recent === true) return 'ok'
+  if (recent !== null) return recent ? 'ok' : 'fail'
   return 'checking'
 }
 
@@ -24,37 +24,61 @@ export default function ErpDesktopConnectionGate({ children }: { children: React
   const navigate = useNavigate()
   const location = useLocation()
   const [phase, setPhase] = useState<Phase>(initialPhase)
-  const [tick, setTick] = useState(0)
+  const onLogin = location.pathname === '/login'
+  const wasOnLogin = useRef(onLogin)
+  const retry = useRef<(() => void) | null>(null)
   const origin = getStoredApiOrigin()
 
   useEffect(() => {
     if (!isElectronRuntime() || import.meta.env.DEV) return
+    if (!origin) { setPhase('fail'); return }
     let cancelled = false
-    void (async () => {
-      if (!origin) {
-        if (!cancelled) setPhase('fail')
-        return
-      }
-      if (tick === 0 && getRecentOriginProbe(origin) === true) {
-        if (!cancelled) setPhase('ok')
-        return
-      }
-      if (!cancelled) setPhase('checking')
-      const ok = await checkErpApiHealth()
-      if (cancelled) return
-      setPhase(ok ? 'ok' : 'fail')
-    })()
+    let checking = false
+    let onlineDuringCheck = false
+    const check = async () => {
+      checking = true
+      setPhase('checking')
+      do {
+        onlineDuringCheck = false
+        const ok = await probeErpApiOrigin(origin)
+        if (cancelled) return
+        if (ok) {
+          retry.current = null
+          window.removeEventListener('online', reconnect)
+          setPhase('ok')
+          return
+        }
+        // 网络可能在旧请求超时前已恢复。合并同一次检查期间的重复通知。
+      } while (onlineDuringCheck)
+      checking = false
+      setPhase('fail')
+    }
+    function reconnect() {
+      if (checking) onlineDuringCheck = true
+      else void check()
+    }
+    const recent = getRecentOriginProbe(origin)
+    if (recent !== true) {
+      retry.current = reconnect
+      window.addEventListener('online', reconnect)
+    }
+    if (recent !== null) setPhase(recent ? 'ok' : 'fail')
+    else void check()
     return () => {
       cancelled = true
+      retry.current = null
+      window.removeEventListener('online', reconnect)
     }
-    // 只在服务器地址变化或用户点重试时重新探测；不要用 location.pathname，
-    // 否则每次内部路由切换（如切换页签）都会把 children 换成 loading 遮罩，
-    // 导致 KeepAliveOutlet 及其下所有页签被真实卸载重建，编辑中的表单丢失。
-  }, [origin, tick])
+    // 内部路由切换不重建工作区，避免未保存的输入丢失。
+  }, [origin])
+
+  useEffect(() => {
+    // 服务器可能在本机始终在线时恢复。登录成功返回工作区时，补查仍未通过的连接。
+    if (wasOnLogin.current && !onLogin) retry.current?.()
+    wasOnLogin.current = onLogin
+  }, [onLogin])
 
   if (!isElectronRuntime() || import.meta.env.DEV) return <>{children}</>
-
-  const onLogin = location.pathname === '/login'
 
   if (origin && phase === 'checking' && !onLogin) {
     return (
@@ -89,7 +113,7 @@ export default function ErpDesktopConnectionGate({ children }: { children: React
             前往登录页
           </Button>
           {origin ? (
-            <Button type="button" variant="outline" onClick={() => setTick((t) => t + 1)}>
+            <Button type="button" variant="outline" onClick={() => retry.current?.()}>
               重试
             </Button>
           ) : null}

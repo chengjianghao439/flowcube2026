@@ -19,6 +19,8 @@ vi.mock('@/api/sorting-bins',async original=>(await import('./readOnlyApi')).moc
 const h=retentionHarness()
 const row={id:42,code:'SYN42',name:'合成命中记录',warehouseId:42,warehouseName:'合成仓',zone:'A',aisle:'01',row:'01',column:'01',level:'01',locationType:1,rackNo:'A01',capacity:5,status:1,isActive:true,settlementType:2,settlementTypeName:'月结',paymentTermsDays:30,leadTimeDays:1,platformCode:null,barcode:'SYN42',remainingQty:1,remark:''}
 beforeEach(()=>{
+ h.httpData.set('/system/client-capabilities', { schemaVersion: 1, printerAreas: true })
+ h.httpData.set('/racks/areas', [{ id: 4, warehouseId: 42, name: 'A', status: 1 }])
  clearReadFixtures();routes.values={'/suppliers':SuppliersPage,'/carriers':CarriersPage,...Object.fromEntries(['/warehouses','/locations','/racks','/sorting-bins'].map(p=>[p,WarehouseStructurePage]))}
  for(const api of ['suppliers','carriers','warehouses','locations','racks'])readData.set(api+'.get'+api[0].toUpperCase()+api.slice(1)+'Api',paged(row))
  readData.set('warehouses.getWarehousesActiveApi',[{id:42,name:'合成仓',isActive:true}]);readData.set('sorting-bins.getSortingBinsApi',[row])

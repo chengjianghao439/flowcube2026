@@ -12,6 +12,7 @@
 import { create } from 'zustand'
 import { isElectronRuntime } from '@/lib/platform'
 import { buildWorkspaceTabRegistrationFromPath } from '@/router/workspaceRouteMeta'
+import { useAuthStore } from './authStore'
 
 interface PendingConfirm {
   message: string
@@ -94,6 +95,13 @@ export const useDirtyGuardStore = create<DirtyGuardState>((set, get) => ({
       typeof window !== 'undefined' &&
       typeof window.flowcubeDesktop?.showMessageBox === 'function'
     ) {
+      // 原生确认不会进入 pendingConfirm，窗口返回时可能已切换登录会话。
+      const { sessionGeneration } = useAuthStore.getState()
+      const settle = (accepted: boolean) => {
+        if (useAuthStore.getState().sessionGeneration !== sessionGeneration) return
+        if (accepted) onConfirm()
+        else onCancel()
+      }
       void window.flowcubeDesktop
         .showMessageBox!({
           type: 'question',
@@ -104,11 +112,8 @@ export const useDirtyGuardStore = create<DirtyGuardState>((set, get) => ({
           cancelId: 1,
           noLink: true,
         })
-        .then(({ response }) => {
-          if (response === 0) onConfirm()
-          else onCancel()
-        })
-        .catch(() => onCancel())
+        .then(({ response }) => settle(response === 0))
+        .catch(() => settle(false))
       return
     }
     set({ pendingConfirm: { message, onConfirm, onCancel } })

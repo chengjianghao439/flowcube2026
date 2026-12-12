@@ -18,7 +18,7 @@ export function registerPrintPoller(fn: Poller | null): void {
 
 /**
  * 记录本机桌面客户端标识（由 Bridge 每轮拿到 clientInfo 后写入）。
- * 供入队请求带给后端做「谁点的就从谁连的打印机出纸」路由。
+ * 仅用于标记提交来源，选机由服务端按任务仓库、用途、区域完成。
  */
 export function setDesktopClientId(clientId: string | null): void {
   desktopClientId = clientId && clientId.trim() ? clientId.trim() : null

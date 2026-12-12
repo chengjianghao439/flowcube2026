@@ -597,8 +597,29 @@ async function reprint(taskId, { mode = 'task', itemId = null, barcode = null } 
     const [products] = await conn.query('SELECT id,name FROM product_items WHERE id IN (?)', [[...new Set(containers.map(c => Number(c.product_id)))]] )
     const names = new Map(products.map(p => [Number(p.id), p.name]))
     const jobs = [], failedJobIds = []
+    // 同仓在途标签仅复用任务号，不让它的区域限制本次新批次。
+    const { isLive, lockCurrentJobs, retireReplacedJobs } = require('../print-jobs/print-jobs.recovery')
+    const refs = containers.map(c => ({ ref_type: 'inventory_container', ref_id: c.id, warehouse_id: c.warehouse_id, job_type: 'container_label' }))
+    const current = await lockCurrentJobs(conn, refs)
+    const live = refs.map(current).filter(isLive)
+    await retireReplacedJobs(conn, live)
+    const existing = new Map(live.map(job => [job.ref_id, job]))
+    const pending = refs.filter(ref => !existing.has(ref.ref_id))
+    const batches = new Map()
     for (const container of containers) {
-      const job = await enqueueContainerLabelJob({ conn, containerId: Number(container.id), warehouseId: Number(container.warehouse_id),
+      if (existing.has(container.id)) {
+        jobs.push(existing.get(container.id))
+        continue
+      }
+      const wh = Number(container.warehouse_id)
+      if (!batches.has(wh)) {
+        const route = await require('../print-jobs/print-dispatch').resolvePrinterForJob({
+          warehouseId: wh, jobType: 'container_label', conn, scopeWarehouseIds,
+          sources: pending.filter(ref => Number(ref.warehouse_id) === wh),
+        })
+        batches.set(wh, { ...route, dispatchBatch: require('node:crypto').randomUUID() })
+      }
+      const job = await enqueueContainerLabelJob({ conn, containerId: Number(container.id), warehouseId: wh, batchRoute: batches.get(wh),
         data: { container_code: container.barcode, product_name: names.get(Number(container.product_id)) ?? null, qty: container.remaining_qty },
         createdBy: operator?.userId ?? null, requestPurpose: 'reprint', jobUniqueKey: `manual_reprint:${intent.id}:${container.id}` })
       if (!job) throw new AppError('补打任务未建立，请核对条码来源', 409, 'PRINT_REPRINT_SOURCE_INVALID')

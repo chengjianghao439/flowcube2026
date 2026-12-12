@@ -12,7 +12,7 @@ async function main() {
   const ctx = await prepareSmokeContext()
   const { pool, http } = ctx
   const inserted = []
-  const originalBindings = []
+  let clientId
   let passed = 0
   const insert = async (table, data) => {
     const [r] = await pool.query(`INSERT INTO ${table} SET ?`, [data])
@@ -167,16 +167,11 @@ async function main() {
     assert.equal(await snapshot(), before, '预览请求不得修改业务数据或入队打印')
     console.log('[PASS] 10类预览前后业务/库存/打印数据完全一致'); passed++
     // Virtual printer only: queued jobs are inspected and deleted without dispatch.
-    const printer = await insert('printers', { name: '字段测试虚拟机', code: `${code}-LABEL`, type: 1, warehouse_id: w, status: 1 })
+    clientId = code + '-LABEL'
+    await require('./helpers/printClientIdentity').provisionTestPrintClient(pool, { clientId, warehouseId: w })
+    const printer = await insert('printers', { name: '字段测试虚拟机', code: clientId, type: 1, warehouse_id: w, client_id: clientId, status: 1 })
     for (const printType of ['rack_label', 'location_label', 'container_label', 'package_label', 'product_label']) {
-      const [[existing]] = await pool.query('SELECT * FROM printer_bindings WHERE print_type=?', [printType])
-      const binding = { warehouse_id: w, print_type: printType, printer_id: printer, printer_code: `${code}-LABEL` }
-      if (existing) {
-        originalBindings.push(existing)
-        await pool.query('UPDATE printer_bindings SET ? WHERE id=?', [binding, existing.id])
-      } else {
-        await insert('printer_bindings', binding)
-      }
+      await insert('printer_bindings', { warehouse_id: w, print_type: printType, printer_id: printer, printer_code: clientId })
     }
     const [oldDefaults] = await pool.query('SELECT id,is_default FROM print_templates WHERE type BETWEEN 5 AND 10')
     const jobIds = []
@@ -272,16 +267,12 @@ async function main() {
     console.log('[PASS] 类型3支持最新采购退货及销售退货契约'); passed++
     console.log(`${passed} passed, 0 failed`)
   } finally {
-    for (const binding of originalBindings) {
-      await pool.query('UPDATE printer_bindings SET ? WHERE id=?', [binding, binding.id])
-      const [[restored]] = await pool.query('SELECT * FROM printer_bindings WHERE id=?', [binding.id])
-      assert.deepEqual(restored, binding, '共享打印绑定须完整恢复')
-    }
     for (const [table, id] of inserted.reverse()) {
       if (table === 'sys_users') await pool.query('DELETE FROM user_warehouse_scope WHERE user_id=?', [id])
       if (table === 'sys_roles') await pool.query('DELETE FROM sys_role_permissions WHERE role_id=?', [id])
       await pool.query(`DELETE FROM ${table} WHERE id=?`, [id])
     }
+    if (clientId) await pool.query('DELETE FROM print_clients WHERE client_id=?', [clientId])
     clearRolePermissionsCache(); clearScopeCache()
     await ctx.close()
     await appPool.end()

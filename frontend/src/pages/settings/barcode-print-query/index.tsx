@@ -290,7 +290,7 @@ export default function BarcodePrintQueryPage() {
           <div className="space-y-1">
             {jobStatusBadge(row.latestJob)}
             {row.latestJob?.requestPurpose === 'reprint' && (
-              <div data-print-purpose="reprint"><SoftStatusLabel label="补打" tone="info" /></div>
+              <div data-print-purpose="reprint"><SoftStatusLabel label={row.latestJob.reprintReason || "补打"} tone="info" /></div>
             )}
           </div>
         ),
@@ -337,9 +337,9 @@ export default function BarcodePrintQueryPage() {
               onUnavailableFocus={focusQuery}
               primaryLabel={isReprinting ? '处理中…' : intent ? '核对原补打' : row.canRecover ? '恢复标签' : row.latestJob?.statusKey === 'awaiting_print' ? '立即打印' : '重新打印'}
               primaryVariant="outline"
-              primaryDisabled={!canOperate || !canReprint || !safeId(row.recordId) || !row.canReprint || isReprinting}
+              primaryDisabled={!canOperate || !canReprint || !safeId(row.recordId) || !row.canReprint || isReprinting || (!intent && ['queued', 'printing'].includes(row.latestJob?.statusKey ?? ''))}
               onPrimaryClick={() => {
-                if (row.canRecover && !intent) openConfirm({ row, key: null, owner: reprintOwnerIdentity(), another: false })
+                if (!intent && (row.canRecover || ['timeout', 'failed'].includes(row.latestJob?.statusKey ?? ''))) openConfirm({ row, key: null, owner: reprintOwnerIdentity(), another: false })
                 else reprint({ row })
               }}
               items={[
@@ -608,9 +608,9 @@ export default function BarcodePrintQueryPage() {
           if (target?.isConnected && !target.matches(':disabled') && target.getClientRects().length) target.focus({ preventScroll: true })
           else queryTrigger.current?.focus({ preventScroll: true })
         }}
-        title={confirm?.another ? '明确另补一份' : '恢复收货标签'}
-        description={`${confirm?.row.barcode ?? ''}：${confirm?.another ? '原补打可能已经入队或出纸。此操作明确创建另一份标签，请先核对原任务和现场纸张。' : '历史打印记录已缺失，将根据有效收货来源恢复此库存条码的标签。请确认现场确需标签。'}`}
-        confirmText={confirm?.another ? '确认另补一份' : '确认恢复标签'}
+        title={confirm?.another ? '明确另补一份' : confirm?.row.canRecover ? '恢复收货标签' : '确认补打'}
+        description={`${confirm?.row.barcode ?? ''} ${confirm?.another || !confirm?.row.canRecover ? '原补打可能已经入队或出纸。此操作明确创建另一份标签，请先核对原任务和现场纸张。' : '历史打印记录已缺失，将根据有效收货来源恢复此库存条码的标签。请确认现场确需标签。'}`}
+        confirmText={confirm?.another ? '确认另补一份' : confirm?.row.canRecover ? '确认恢复标签' : '确认补打'}
         loading={reprinting}
         onCancel={() => setConfirm(null)}
         onConfirm={() => { if (confirm) reprint({ row: confirm.row, another: confirm.another, expectedKey: confirm.key, expectedOwner: confirm.owner }, { onSuccess: () => setConfirm(null) }) }}

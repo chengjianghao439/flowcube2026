@@ -14,6 +14,7 @@
 const logger = require('../utils/logger')
 const { randomUUID } = require('crypto')
 const { runWithRequestContext } = require('../utils/requestContext')
+const { recordRequest } = require('../utils/runtimeStats')
 
 function requestLogger(req, res, next) {
   const requestId = String(req.headers['x-request-id'] || randomUUID())
@@ -33,6 +34,9 @@ function requestLogger(req, res, next) {
       const ms = Date.now() - start
       const userId = req.user?.userId ?? '-'
       const status = res.statusCode
+
+      // 复用本次请求的计时，采样故障不得打断既有日志。
+      try { recordRequest(method, path, status, ms)?.catch?.(() => {}) } catch {}
 
       const meta = { ms, status, userId, path, method }
 

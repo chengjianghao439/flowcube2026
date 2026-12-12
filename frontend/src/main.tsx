@@ -8,7 +8,6 @@ initTheme()
 import { Capacitor } from '@capacitor/core'
 import { applyPdaApiBaseFromStorage, installPdaGlobals } from '@/lib/pdaRuntime'
 import { initDeviceBinding } from '@/lib/pdaDeviceBinding'
-import { applyErpApiBaseFromStorage } from '@/lib/apiOrigin'
 import { bootstrapErpApiConnection } from '@/lib/erpApiBootstrap'
 import { IS_CAPACITOR_PDA } from '@/lib/platform'
 
@@ -34,7 +33,6 @@ async function boot(): Promise<void> {
     }
     return
   }
-  applyErpApiBaseFromStorage()
   await bootstrapErpApiConnection()
 }
 
@@ -66,7 +64,7 @@ async function initOptionalSentry(dsn: string): Promise<void> {
   }
 }
 
-// ── 渲染入口（PDA 先加载 polyfill；ERP 先静默探测 API，再挂载）──────────────
+// ── 渲染入口（PDA 先加载 polyfill；ERP 配置 API 后挂载）──────────────
 const rootEl = document.getElementById('root')!
 void (async () => {
   const [

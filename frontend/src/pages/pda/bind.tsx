@@ -8,10 +8,11 @@
  * 绑定后这台机器的每次作业都会带上设备身份：绑了仓库的设备扫别仓的单据会被直接拒绝，
  * 机器丢了也能在 ERP 里一键停用、立即吊销它手上的票据。
  */
-import { useState, useRef, useEffect } from 'react'
+import { useState, useRef, useEffect, useSyncExternalStore } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { Camera } from 'lucide-react'
 import PdaHeader from '@/components/pda/PdaHeader'
+import PdaWarehousePicker from '@/components/pda/PdaWarehousePicker'
 import PdaCard from '@/components/pda/PdaCard'
 import PdaFlash from '@/components/pda/PdaFlash'
 import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
@@ -24,6 +25,9 @@ import { useCameraScanner } from '@/hooks/useCameraScanner'
 import { Capacitor } from '@capacitor/core'
 import {
   getDeviceBindingGeneration,
+  getDeviceBindingSnapshot,
+  subscribeDeviceBinding,
+  getPendingWarehouseChoice,
   getDeviceCredential,
   getDeviceSession,
   saveDeviceCredential,
@@ -107,8 +111,10 @@ export default function PdaBindPage() {
     (location.state as { from?: string } | null)?.from === '/pda/settings'
   const { flash, ok, err, warn } = usePdaFeedback()
   const { scan, close, scanning, open } = useCameraScanner()
-  const [credential, setCredential] = useState(() => getDeviceCredential())
-  const [session, setSession] = useState(() => getDeviceSession())
+  useSyncExternalStore(subscribeDeviceBinding, getDeviceBindingSnapshot, getDeviceBindingSnapshot)
+  const credential = getDeviceCredential()
+  const session = getDeviceSession()
+  const choice = getPendingWarehouseChoice()
   const [binding, setBinding] = useState(false)
   const [unbindConfirmOpen, setUnbindConfirmOpen] = useState(false)
 
@@ -131,15 +137,15 @@ export default function PdaBindPage() {
     setBinding(true)
     const saving = saveDeviceCredential(deviceCode, deviceSecret)
     const generation = getDeviceBindingGeneration()
-    setCredential(getDeviceCredential())
-    setSession(null)
     try {
       const persisted = await saving
       if (generation !== getDeviceBindingGeneration()) return false
       const created = await ensureDeviceSession()
       const currentCredential = getDeviceCredential()
-      setCredential(currentCredential)
-      setSession(getDeviceSession())
+      if (!created && getPendingWarehouseChoice()) {
+        if (!persisted) warn('设备信息仅临时保存，重启后可能需要重新扫码')
+        return true
+      }
       if (!created) {
         if (currentCredential) {
           err('连不上服务器，无需重新扫码；请检查网络后重试')
@@ -166,10 +172,10 @@ export default function PdaBindPage() {
     setBinding(true)
     try {
       const created = await ensureDeviceSession()
-      setCredential(getDeviceCredential())
-      setSession(getDeviceSession())
       if (created) {
         ok('设备票据已刷新')
+      } else if (getPendingWarehouseChoice()) {
+        return
       } else if (getDeviceCredential()) {
         err('连不上服务器，请检查网络后重试')
       } else {
@@ -204,8 +210,6 @@ export default function PdaBindPage() {
 
   async function handleUnbind() {
     await clearDeviceBinding()
-    setCredential(null)
-    setSession(null)
     warn('已解除绑定，这台机器需要重新扫码才能继续作业')
   }
 
@@ -232,34 +236,28 @@ export default function PdaBindPage() {
       <div className="flex-1 overflow-y-auto px-4 py-4 max-w-md mx-auto w-full space-y-3">
         {credential ? (
           <PdaCard active className="space-y-2">
-            <div className="text-base font-semibold">{session ? '本机已绑定' : '本机已保存设备信息'}</div>
+            <div className="text-base font-semibold">{session?.warehouseId ? '本机已绑定' : '本机已保存设备信息'}</div>
             <div className="space-y-1 text-sm">
               <div className="flex items-start justify-between gap-2">
                 <span className="shrink-0 text-muted-foreground">设备码</span>
                 <span className="min-w-0 text-right font-mono [overflow-wrap:anywhere]">{credential.deviceCode}</span>
               </div>
               <div className="flex items-start justify-between gap-2">
-                <span className="shrink-0 text-muted-foreground">所属仓库</span>
+                <span className="shrink-0 text-muted-foreground">作业仓库</span>
                 {/* 2026-09-17 验收修复：此前只显示原始仓库 ID（#1），仓库主管无法核对绑到哪个仓 */}
                 <span className="min-w-0 text-right [overflow-wrap:anywhere]">
-                  {session?.warehouseName
-                    ? session.warehouseName
-                    : session?.warehouseId
-                      ? `#${session.warehouseId}`
-                      : session
-                        ? '设备不限仓，按账号权限作业'
-                        : '重新登录后查看'}
+                  {session?.warehouseId ? session.warehouseName || `#${session.warehouseId}` : '待确认'}
                 </span>
               </div>
               <div className="flex items-start justify-between gap-2">
                 <span className="shrink-0 text-muted-foreground">票据状态</span>
                 <span className="min-w-0 text-right [overflow-wrap:anywhere]">
-                  <SoftStatusLabel label={session ? '有效' : '需重新登录以获取'} tone={session ? 'success' : 'danger'} />
+                  <SoftStatusLabel label={session?.warehouseId ? '有效' : choice ? '待选仓' : '待获取'} tone={session?.warehouseId ? 'success' : 'danger'} />
                 </span>
               </div>
             </div>
             <div className="space-y-2">
-              {!session && (
+              {choice ? <PdaWarehousePicker /> : !session?.warehouseId && (
                 <Button type="button" size="lg" className="px-3 w-full" onClick={() => void handleRefreshSession()} disabled={binding}>
                   {binding ? '获取中…' : '重新获取设备票据'}
                 </Button>

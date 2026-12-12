@@ -16,9 +16,12 @@ function fixture() {
     async query(sql, params = []) {
       state.queries.push({ sql, params })
       if (sql === 'SET TRANSACTION ISOLATION LEVEL READ COMMITTED') return [[]]
-      if (sql === 'SELECT ref_type,ref_id,warehouse_id FROM print_jobs WHERE id=?'
-        || sql === 'SELECT ref_type,ref_id,warehouse_id,status,error_message,printer_id,content FROM print_jobs WHERE id=? FOR UPDATE') {
-        return [[state.jobs.get(Number(params[0]))].filter(Boolean)]
+      if (sql === 'SELECT id,ref_type,ref_id,job_type,warehouse_id FROM print_jobs WHERE id IN (?)'
+        || sql.includes('FROM print_jobs WHERE id IN (?) ORDER BY id FOR UPDATE')) {
+        return [params[0].map(id => state.jobs.get(Number(id))).filter(Boolean)]
+      }
+      if (sql.includes('WHERE (ref_type,ref_id) IN (?) ORDER BY ref_type,ref_id,id FOR UPDATE')) {
+        return [[...state.jobs.values()].filter(j => params[0].some(([type, id]) => j.ref_type === type && j.ref_id === id))]
       }
       if (/INSERT INTO print_jobs/.test(sql)) {
         const columns = sql.match(/INSERT INTO print_jobs\s*\(([^)]+)\)/)[1].split(',').map(v => v.trim())
@@ -147,7 +150,7 @@ for (const type of ['container', 'pick', 'outbound', 'logistics']) {
   test(`centre ${type} creates reprint metadata with source job only for an actual logistics clone`, async () => {
     const f = fixture(); f.state.pick = type === 'pick'
     let id = 11
-    if (type === 'logistics') { const job = await f.command.createWithinTransaction(f.conn, { ...args, jobType: 'waybill', refType: 'waybill', refId: 31, requestPurpose: 'initial' }); id = job.id }
+    if (type === 'logistics') { const job = await f.command.createWithinTransaction(f.conn, { ...args, jobType: 'waybill', refType: 'waybill', refId: 31, requestPurpose: 'initial' }); id = job.id; f.state.jobs.get(id).status = 2 }
     const result = await f.labels.reprintBarcodeRecord({ category: ['container', 'pick'].includes(type) ? 'inbound' : type, recordId: id, createdBy: 7, requestKey: 'synthetic-request', scopeWarehouseIds: [4] })
     assert.equal(result.requestPurpose, 'reprint'); assert.equal(result.createdById, 7)
     assert.equal(result.sourcePrintJobId, type === 'logistics' ? id : null)

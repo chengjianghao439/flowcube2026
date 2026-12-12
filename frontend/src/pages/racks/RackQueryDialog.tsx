@@ -17,13 +17,14 @@ const EMPTY: RackQueryValues = {
 }
 
 interface Props {
+  cacheScope: string
   open: boolean
   initial: RackQueryValues
   onClose: () => void
   onApply: (values: RackQueryValues) => void
 }
 
-export default function RackQueryDialog({ open, initial, onClose, onApply }: Props) {
+export default function RackQueryDialog({ open, initial, onClose, onApply, cacheScope }: Props) {
   const [draft, setDraft] = useState<RackQueryValues>(EMPTY)
 
   useEffect(() => { if (open) setDraft(initial) }, [open, initial])
@@ -44,7 +45,7 @@ export default function RackQueryDialog({ open, initial, onClose, onApply }: Pro
     >
       <QueryFormLayout>
         <label className="flex flex-col gap-1 col-span-2">
-          <span className="text-xs font-medium text-muted-foreground">编码 / 名称 / 库区</span>
+          <span className="text-xs font-medium text-muted-foreground">编码 / 名称 / 区域</span>
           <Input
             placeholder="请输入关键字…"
             value={draft.keyword}
@@ -56,7 +57,7 @@ export default function RackQueryDialog({ open, initial, onClose, onApply }: Pro
 
         <div className="col-span-2 flex flex-col gap-1">
           <label htmlFor="rack-query-warehouse" className="text-xs font-medium text-muted-foreground">所属仓库</label>
-          <WarehouseSelect
+          <WarehouseSelect cacheScope={cacheScope}
             id="rack-query-warehouse"
             aria-label="所属仓库"
             showReadStatus
@@ -72,7 +73,7 @@ export default function RackQueryDialog({ open, initial, onClose, onApply }: Pro
         <label className="flex flex-col gap-1 col-span-2">
           <span className="text-xs font-medium text-muted-foreground">区域</span>
           <Input
-            placeholder="按库区（如 A/B/C）查询…"
+            placeholder="按区域（如 A/B/C）查询…"
             value={draft.zone}
             onChange={(e: React.ChangeEvent<HTMLInputElement>) => set('zone', e.target.value)}
             onKeyDown={(e: React.KeyboardEvent) => { if (e.key === 'Enter') onApply(draft) }}

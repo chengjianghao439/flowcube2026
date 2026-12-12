@@ -16,7 +16,7 @@ import {
   ClipboardCheck, Package, PackageOpen, PackagePlus, PackageMinus, PackageX,
   Scissors, ScanSearch, Truck, ArrowLeftRight, Undo2, RotateCcw,
   PencilLine, Smartphone, ShieldAlert, Ban, ChevronDown, Search,
-  Settings, MapPin, Warehouse, Link2, ListChecks, Boxes,
+  Settings, MapPin, Link2, ListChecks, Boxes,
   SlidersHorizontal, Plus, Minus, Check, RotateCw,
   type LucideIcon,
 } from 'lucide-react'
@@ -25,6 +25,7 @@ import { usePdaRole } from '@/hooks/usePdaRole'
 import { usePdaTodoCounts } from '@/hooks/usePdaTodoCounts'
 import type { PdaPerm } from '@/hooks/usePdaRole'
 import type { PdaTodoCounts } from '@/api/pda'
+import PdaWarehousePicker from '@/components/pda/PdaWarehousePicker'
 import { PdaEmptyCard } from '@/components/pda/PdaEmptyState'
 import SystemBrand from '@/components/shared/SystemBrand'
 import { PERMISSIONS } from '@/lib/permission-codes'
@@ -51,7 +52,7 @@ const TONE_STYLES: Record<OpTone, { iconBg: string; iconColor: string }> = {
 // perms：可空数组。有值 = 需同时具备（canAll，与路由树 required 的 AND 语义一致）；
 // anyPerms：多组权限满足任一组即可（用于合并入口，如分拣复核）；
 // 无值 = 单个 perm 判断。
-// allowWithoutQualification：仅用于只读查询（库存查询），其余实物作业一律要求库房现场资格。
+// allowWithoutQualification：用于只读库存查询和盘点审批，其余实物作业一律要求库房现场资格。
 interface OpEntry {
   icon: LucideIcon
   label: string
@@ -108,7 +109,7 @@ const ALL_OPS: readonly OpEntry[] = [
   { icon: MapPin,          label: '库内移库', path: '/pda/move',            group: 'warehouse', perm: PERMISSIONS.INVENTORY_CONTAINER_MOVE, tone: 'neutral' },
   { icon: Scissors,        label: '整件拆合', path: '/pda/case-ops',        group: 'warehouse', perm: PERMISSIONS.INVENTORY_CONTAINER_SPLIT, anyPerms: [[PERMISSIONS.INVENTORY_CONTAINER_SPLIT], [PERMISSIONS.INVENTORY_VIEW]], tone: 'neutral' },
   { icon: PackageOpen,     label: '散件盒',   path: '/pda/plastic-box',     group: 'warehouse', perm: PERMISSIONS.INVENTORY_CONTAINER_SPLIT, anyPerms: [[PERMISSIONS.INVENTORY_CONTAINER_SPLIT], [PERMISSIONS.INVENTORY_VIEW]], tone: 'neutral' },
-  { icon: ScanSearch,      label: '扫码盘点', path: '/pda/stockcheck',      group: 'warehouse', perm: PERMISSIONS.STOCKCHECK_VIEW, tone: 'neutral' },
+  { icon: ScanSearch,      label: '扫码盘点', path: '/pda/stockcheck',      group: 'warehouse', perm: PERMISSIONS.STOCKCHECK_VIEW, tone: 'neutral', allowWithoutQualification: true },
   { icon: Link2,           label: '货架绑定', path: '/pda/rack-binding',    group: 'warehouse', perm: PERMISSIONS.RACK_UPDATE, anyPerms: [[PERMISSIONS.RACK_VIEW], [PERMISSIONS.RACK_UPDATE], [PERMISSIONS.LOCATION_VIEW], [PERMISSIONS.LOCATION_UPDATE], [PERMISSIONS.INVENTORY_CONTAINER_MOVE]], tone: 'neutral' },
   { icon: ArrowLeftRight,  label: '调拨出入', path: '/pda/transfer',        group: 'warehouse', perm: PERMISSIONS.TRANSFER_ORDER_VIEW, tone: 'neutral' },
 
@@ -225,7 +226,7 @@ export default function PdaWorkbench() {
     ? customPinnedState.paths
     : readCustomPinnedPaths(userId)
 
-  // 订阅设备绑定与票据变化事件：登录后异步换票完成时立即刷新提示条，避免停在「设备授权将过期」
+  // 登录换票及切仓后立即更新当前仓库和作业入口。
   const [, setBindingTick] = useState(0)
   useEffect(() => {
     const onChange = () => setBindingTick(t => t + 1)
@@ -239,9 +240,10 @@ export default function PdaWorkbench() {
   const deviceCredential = getDeviceCredential()
   const deviceBound = !!deviceCredential
   const deviceSession = getDeviceSession()
-  const sessionReady = !!deviceSession
+  const sessionReady = deviceBound && !!deviceSession?.warehouseId
   // 未绑定不查计数；禁用query仍可能保留缓存，展示也须使用同一绑定门。
-  const { data: todoCounts } = usePdaTodoCounts(deviceBound)
+  const { data: counts } = usePdaTodoCounts(sessionReady, deviceSession?.warehouseId)
+  const todoCounts = sessionReady ? counts : undefined
 
   const allowedOps = useMemo(() => ALL_OPS.filter(op => {
     if (!op.allowWithoutQualification && !hasWarehouseQualification) return false
@@ -249,6 +251,7 @@ export default function PdaWorkbench() {
       ? op.anyPerms.some(group => canAll(group))
       : op.perms ? canAll(op.perms) : can(op.perm)
   }).map(op => {
+    if (op.path === '/pda/stockcheck' && !hasWarehouseQualification) return { ...op, label: '盘点审批' }
     if (op.path === '/pda/picking' && !can(PERMISSIONS.WAREHOUSE_TASK_PICK)) return { ...op, label: '拣货进度' }
     if (op.path === '/pda/pack' && !can(PERMISSIONS.WAREHOUSE_TASK_PACK)) return { ...op, label: '装箱进度' }
     if (op.path === '/pda/sort') {
@@ -299,7 +302,7 @@ export default function PdaWorkbench() {
 
   // 4 大业务类分组：未绑定/权限异常时仅保留「特殊与系统 → 系统设置」，确保可绑定、排查或换班退出
   const visibleGroups = useMemo(() => {
-    const activeOps = deviceBound && !permissionsMissing ? allowedOps : []
+    const activeOps = sessionReady && !permissionsMissing ? allowedOps : []
     return OP_GROUPS.map(meta => {
       const entries: WorkbenchTile[] = activeOps
         .filter(op => op.group === meta.id)
@@ -307,14 +310,15 @@ export default function PdaWorkbench() {
       if (meta.id === 'special') {
         entries.push(SETTINGS_ENTRY)
       }
-      const todoTotal = deviceBound
+      const todoTotal = sessionReady
         ? entries.reduce((sum, entry) => sum + getTodoCount(entry.path, todoCounts), 0)
         : 0
       return { meta, entries, todoTotal }
     }).filter(g => g.entries.length > 0)
-  }, [allowedOps, deviceBound, permissionsMissing, todoCounts])
+  }, [allowedOps, sessionReady, permissionsMissing, todoCounts])
 
-  const canShowWorkbench = deviceBound && !permissionsMissing && hasWarehouseQualification && allowedOps.length > 0
+  const canUseWorkbench = hasWarehouseQualification || can(PERMISSIONS.STOCKCHECK_APPROVE)
+  const canShowWorkbench = sessionReady && !permissionsMissing && canUseWorkbench && allowedOps.length > 0
 
   return (
     <div className="flex-1 bg-background">
@@ -332,18 +336,13 @@ export default function PdaWorkbench() {
             <p className="text-sm text-muted-foreground tabular-nums">
               {formatDisplayDateTime(now)}
             </p>
-            {deviceBound && deviceSession?.warehouseName && (
-              <span className="inline-flex max-w-full items-center gap-1 rounded-md bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground">
-                <Warehouse className="h-3 w-3 shrink-0" aria-hidden="true" />
-                <span className="[overflow-wrap:anywhere]">{deviceSession.warehouseName}</span>
-              </span>
-            )}
+            {sessionReady && <PdaWarehousePicker />}
           </div>
         </div>
       </div>
 
       <div className="max-w-md mx-auto px-4 pt-4 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
-        {hasSplitRecovery && <button type="button" className="mb-4 w-full rounded-xl border border-warning/30 bg-warning/10 p-3 text-left text-sm text-warning-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => navigate('/pda/split-recovery')}>拆分结果待确认 · 核对本人原请求</button>}
+        {sessionReady && hasSplitRecovery && <button type="button" className="mb-4 w-full rounded-xl border border-warning/30 bg-warning/10 p-3 text-left text-sm text-warning-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => navigate('/pda/split-recovery')}>拆分结果待确认 · 核对本人原请求</button>}
         {deviceBound && !permissionsMissing && hasWarehouseQualification && (can(PERMISSIONS.INVENTORY_CONTAINER_SPLIT) || can(PERMISSIONS.INVENTORY_VIEW)) && (todoCounts?.pendingConfirm ?? 0) > 0 && (
           <button
             type="button"
@@ -358,20 +357,6 @@ export default function PdaWorkbench() {
             </p>
           </button>
         )}
-        {/* 设备绑定状态。设备会话是硬性要求，未绑定的机器点任何作业都会被拒，
-            所以这块必须显眼且常驻——否则员工只会看到一堆点不动的按钮，
-            却找不到「哪里能绑定」。 */}
-        {deviceBound && !sessionReady ? (
-          <button
-            type="button"
-            onClick={() => navigate('/pda/bind')}
-            className="mb-4 w-full rounded-2xl border border-warning/30 bg-warning/5 p-3 text-left motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          >
-            <p className="text-sm font-medium text-warning-ink">设备授权将过期，请重新登录</p>
-            <p className="mt-0.5 text-xs text-muted-foreground">重新登录即可自动恢复；若仍未恢复，点击此处检查绑定状态。</p>
-          </button>
-        ) : null}
-
         <div>
           {!deviceBound ? (
             <PdaEmptyCard
@@ -381,6 +366,8 @@ export default function PdaWorkbench() {
               actionText="去绑定设备"
               onAction={() => navigate('/pda/bind')}
             />
+          ) : !sessionReady ? (
+            <PdaWarehousePicker />
           ) : permissionsMissing ? (
             <PdaEmptyCard
               icon={<ShieldAlert className="h-12 w-12 text-warning-ink" />}
@@ -395,7 +382,7 @@ export default function PdaWorkbench() {
                 performSessionLogout()
               }}
             />
-          ) : !hasWarehouseQualification ? (
+          ) : !canUseWorkbench ? (
             <PdaEmptyCard
               icon={<Ban className="h-12 w-12 text-destructive-ink" />}
               title="当前账号未授予库房现场作业资格"
@@ -543,7 +530,7 @@ export default function PdaWorkbench() {
                       {entries.map(op => {
                         const Icon = op.icon
                         const tone = TONE_STYLES[op.tone]
-                        const count = deviceBound ? getTodoCount(op.path, todoCounts) : 0
+                        const count = sessionReady ? getTodoCount(op.path, todoCounts) : 0
                         const isPinned = pinnedPathSet.has(op.path)
                         const canPinHere = editingPinned && canShowWorkbench && op.pinnable !== false
                         return (

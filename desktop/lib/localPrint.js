@@ -91,7 +91,7 @@ async function printZpl(opts) {
   if (!content) throw new Error('ZPL 内容为空')
   const printerName = String(opts?.printerName ?? '').trim()
   if (!printerName) {
-    throw new Error('缺少打印机名称：请在 ERP「打印机管理」用「从本机添加」添加标签机并绑定用途。')
+    throw new Error('缺少打印机名称。请在「设置 → 打印机管理」点击「绑定打印机」，选择本机打印机和用途。')
   }
   const isZpl = content.includes('^XA') && content.includes('^XZ')
   if (!isZpl) {

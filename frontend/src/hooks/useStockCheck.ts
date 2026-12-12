@@ -1,5 +1,5 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { getCheckListApi, getCheckDetailApi, createCheckApi, confirmCheckDraftApi, removeCheckDraftItemApi, updateCheckItemsApi, submitCheckApi, refreshCheckItemApi, cancelCheckApi } from '@/api/stockcheck'
+import { getCheckListApi, getCheckDetailApi, createCheckApi, confirmCheckDraftApi, removeCheckDraftItemApi, cancelCheckDraftApi } from '@/api/stockcheck'
 import { useInvalidate } from '@/hooks/useInvalidate'
 import { useWarehouseHandoffQuery } from './useWarehouseHandoffQuery'
 import type { CreateCheckParams } from '@/types/stockcheck'
@@ -12,27 +12,6 @@ export const useCreateCheck = (requestKeyRef?: { current: string }) => {
   return useMutation({
     mutationFn: (data: CreateCheckParams) => createCheckApi(data, requestKeyRef?.current),
     onSuccess: () => invalidate('stockcheck_action'),
-  })
-}
-
-export const useUpdateCheckItems = () => {
-  const qc = useQueryClient()
-  return useMutation({
-    mutationFn: ({ id, items }: { id: number; items: { id: number; actualQty: number }[] }) => updateCheckItemsApi(id, items),
-    onSuccess: (_, v) => qc.invalidateQueries({ queryKey: ['stockcheck', v.id] }),
-  })
-}
-
-export const useSubmitCheck = () => {
-  const invalidate = useInvalidate()
-  return useMutation({ mutationFn: (id: number) => submitCheckApi(id), onSuccess: () => invalidate('stockcheck_submit') })
-}
-
-export const useRefreshCheckItem = () => {
-  const qc = useQueryClient()
-  return useMutation({
-    mutationFn: ({ id, itemId }: { id: number; itemId: number }) => refreshCheckItemApi(id, itemId),
-    onSuccess: (_, v) => qc.invalidateQueries({ queryKey: ['stockcheck', v.id] }),
   })
 }
 
@@ -56,7 +35,7 @@ export const useRemoveCheckDraftItem = () => {
   })
 }
 
-export const useCancelCheck = () => {
+export const useCancelCheckDraft = () => {
   const invalidate = useInvalidate()
-  return useMutation({ mutationFn: (id: number) => cancelCheckApi(id), onSuccess: () => invalidate('stockcheck_action') })
+  return useMutation({ mutationFn: (id: number) => cancelCheckDraftApi(id), onSuccess: () => invalidate('stockcheck_action') })
 }

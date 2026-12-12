@@ -4,7 +4,7 @@ import { ShieldAlert, Ban, Smartphone } from 'lucide-react'
 import PdaHeader from '@/components/pda/PdaHeader'
 import PdaEmptyState from '@/components/pda/PdaEmptyState'
 import { usePdaRole, type PdaPerm } from '@/hooks/usePdaRole'
-import { getDeviceBindingSnapshot, getDeviceCredential, subscribeDeviceBinding } from '@/lib/pdaDeviceBinding'
+import { getDeviceBindingSnapshot, getDeviceCredential, getDeviceSession, subscribeDeviceBinding } from '@/lib/pdaDeviceBinding'
 
 interface PdaRoutePermissionProps {
   title: string
@@ -86,6 +86,21 @@ export default function PdaRoutePermission({
           icon={<Ban aria-hidden="true" className="h-12 w-12 text-destructive-ink" />}
           title="当前账号无权访问"
           description="当前账号缺少本页面所需权限，请联系管理员分配。"
+          actionText="返回工作台"
+          onAction={() => navigate('/pda')}
+        />
+      </div>
+    )
+  }
+
+  if (!getDeviceSession()?.warehouseId) {
+    return (
+      <div className="min-h-screen bg-background">
+        <PdaHeader title={title} onBack={() => navigate('/pda')} />
+        <PdaEmptyState
+          icon={<Smartphone aria-hidden="true" className="h-12 w-12 text-warning-ink" />}
+          title="请先确认作业仓库"
+          description="请返回工作台选择作业仓库或重新获取设备票据。"
           actionText="返回工作台"
           onAction={() => navigate('/pda')}
         />

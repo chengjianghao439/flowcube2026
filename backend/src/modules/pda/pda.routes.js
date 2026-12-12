@@ -15,6 +15,7 @@ const router = Router()
 const createSessionSchema = z.object({
   device_code:   z.string().min(1).max(64),
   device_secret: z.string().min(1).max(255),
+  warehouse_id: z.number({ error: '请选择有效的作业仓库' }).int().positive().optional(),
 })
 
 /**
@@ -27,6 +28,7 @@ router.post('/sessions', authMiddleware, loginLimiter, validateBody(createSessio
     deviceSecret: req.body.device_secret,
     userId: req.user.userId,
     warehouseIds: req.user.warehouseIds ?? null,
+    warehouseId: req.body.warehouse_id,
   })
   return successResponse(res, {
     session_token: data.sessionToken,
@@ -34,6 +36,7 @@ router.post('/sessions', authMiddleware, loginLimiter, validateBody(createSessio
     expires_at: data.expiresAt,
     warehouse_id: data.warehouseId,
     warehouse_name: data.warehouseName ?? null,
+    warehouse_options: data.warehouseOptions,
   }, 'PDA 设备会话已创建')
 }))
 
@@ -43,7 +46,10 @@ router.post('/sessions', authMiddleware, loginLimiter, validateBody(createSessio
  * 需携带现有会话票据（X-PDA-Session 头），由 pdaSessionRequired 校验有效性。
  */
 router.post('/sessions/renew', authMiddleware, pdaSessionRequired(), asyncRoute(async (req, res) => {
-  const data = await pdaSessions.renewSession({ sessionToken: req.headers['x-pda-session'] })
+  const data = await pdaSessions.renewSession({
+    sessionToken: req.headers['x-pda-session'],
+    warehouseIds: req.user.warehouseIds,
+  })
   return successResponse(res, {
     session_token: data.sessionToken,
     scopes: data.scopes,

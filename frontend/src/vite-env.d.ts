@@ -58,8 +58,8 @@ interface Window {
     notifyApiOriginReady?: (origin: string) => void
     /** 同步主题偏好到 Electron 主进程（nativeTheme + 窗口背景色） */
     setThemePreference?: (preference: 'light' | 'dark' | 'system') => void
-    /** 渲染层已确认后通知主进程关闭窗口 */
-    acceptClose?: () => void
+    /** 退出时展示尚未保存的工作区标签 */
+    setDirtyTabTitles?: (titles: string[]) => void
     /** 系统原生 messageBox（与 Electron dialog.showMessageBox 一致） */
     showMessageBox?: (payload: {
       type?: 'none' | 'info' | 'error' | 'question' | 'warning'
@@ -84,7 +84,7 @@ interface Window {
     /** 当前桌面工作站标识 */
     getClientInfo?: () => Promise<{ clientId: string; hostname: string }>
     /** 主进程：按 printerName 本机 RAW 出 ZPL */
-    getPrintClientCredential?: (origin: string) => Promise<string | null>
+    getPrintClientCredential?: (origin: string) => Promise<string | null | { unreadable: true }>
     setPrintClientCredential?: (origin: string, credential: string) => Promise<{ persisted: boolean }>
     resetPrintClientIdentity?: () => Promise<{ clientId: string; hostname: string }>
     printZpl?: (opts: { content: string; printerName: string; copies?: number }) => Promise<null>

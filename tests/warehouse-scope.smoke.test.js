@@ -29,7 +29,6 @@ const containerEngine = require(path.resolve(__dirname, '../backend/src/engine/c
 
 const SCOPED_USER = 'smoke_scoped'
 const SCOPED_PW = 'SmokeScoped123!'
-const SCOPED_ROLE_ID = 7
 
 /** 通过容器引擎注入在库库存（正规两段式：先待上架再转在库） */
 async function seedStock(pool, productId, warehouseId, qty) {
@@ -58,25 +57,13 @@ async function seedStock(pool, productId, warehouseId, qty) {
 /** 建一个「只授权某一个仓」的用户：角色权限给足，唯一的限制来自 user_warehouse_scope */
 async function ensureScopedUser(pool, allowedWarehouseId) {
   const bcrypt = require(path.resolve(__dirname, '../backend/node_modules/bcryptjs'))
-  const { PERMISSIONS } = require(path.resolve(__dirname, '../backend/src/constants/permissions'))
-  await pool.query(
-    `INSERT INTO sys_roles (id, code, name, remark) VALUES (?, 'smoke_scoped', 'Smoke单仓角色', '仓库数据权限测试')
-     ON DUPLICATE KEY UPDATE name=VALUES(name), remark=VALUES(remark)`,
-    [SCOPED_ROLE_ID],
-  )  // 权限给全：本测试要证明的是「仓库范围」在起作用，而不是「权限点不足」造成的假阴性
-  const codes = [...new Set(Object.values(PERMISSIONS).filter(v => typeof v === 'string'))]
-  for (const code of codes) {
-    await pool.query(
-      'INSERT IGNORE INTO sys_role_permissions (role_id, permission) VALUES (?, ?)',
-      [SCOPED_ROLE_ID, code],
-    )
-  }
+  const roleId = await require('./helpers/scopedTestRole').scopedTestRole(pool, SCOPED_USER, 'Smoke单仓角色')
   await pool.query(
     `INSERT INTO sys_users (username, password, real_name, role_id, role_name, is_active)
        VALUES (?, ?, 'Smoke单仓用户', ?, 'Smoke单仓', 1)
      ON DUPLICATE KEY UPDATE password=VALUES(password), role_id=VALUES(role_id),
        role_name='Smoke单仓', is_active=1, deleted_at=NULL`,
-    [SCOPED_USER, bcrypt.hashSync(SCOPED_PW, 10), SCOPED_ROLE_ID],
+    [SCOPED_USER, bcrypt.hashSync(SCOPED_PW, 10), roleId],
   )
   const [user] = await dbQuery(pool, 'SELECT id FROM sys_users WHERE username=? LIMIT 1', [SCOPED_USER])
   const userId = Number(user.id)
@@ -580,6 +567,11 @@ async function main() {
     const { token: scopedToken } = await login(ctx.http, SCOPED_USER, SCOPED_PW)
     if (!scopedToken) throw new Error('单仓用户登录失败')
 
+    const shared = await ctx.http.post('/api/pda-devices', {
+      token: scopedToken, json: { deviceName: '限仓不能登记共用机', warehouseId: null },
+    })
+    log.assert('有设备管理权的限仓账号也不能登记共用机',
+      shared.status === 403 && shared.data?.code === 'WAREHOUSE_SCOPE_DENIED')
     const seeded = await scenarioPurchaseScope(ctx, log, adminToken, scopedToken, mine, others)
     await scenarioInboundScope(ctx, log, adminToken, scopedToken, mine, others, seeded)
     await scenarioTransferScope(ctx, log, adminToken, scopedToken, mine, others)

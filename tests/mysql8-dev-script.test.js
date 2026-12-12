@@ -45,6 +45,8 @@ function runScript(action, opts = {}) {
   assert.match(body, new RegExp(`^CONFIG="${credPath}"$`, 'm'), '未能把 CONFIG 指向伪凭据（脚本结构是否变化？）')
   const scriptPath = path.join(scriptDir, 'mysql8-dev.sh')
   fs.writeFileSync(scriptPath, body, { mode: 0o755 })
+  fs.writeFileSync(path.join(scriptDir, 'local-test-db.cjs'),
+    "require('node:fs').appendFileSync(process.env.FC_CALL_LOG, 'local-test-db ' + process.argv.slice(2).join(' ') + '\\n')")
   if (withCred) {
     fs.writeFileSync(credPath, `${CRED_MARK}\nFLOWCUBE_DEV_MYSQL_PASSWORD=fake-user\nFLOWCUBE_DEV_JWT_SECRET=fake-jwt\n`, { mode: credMode })
     fs.chmodSync(credPath, credMode) // Exercise the requested fake mode even with process umask 077.
@@ -127,6 +129,17 @@ test('★ 全新环境 start：先 colima start 再检查 context，最后 compo
   )
   assert.ok(calledComposeUp(calls), '应执行 compose up')
 }))
+
+test('只在 start 验证本机 context 后检查测试库留存，拒绝远程地址和隐式迁移', () => {
+  withScript('start', {}, ({ calls }) => {
+    assert.ok(calls.indexOf('local-test-db --maintain') > calls.indexOf('context inspect'))
+    assert.ok(calls.indexOf('local-test-db --maintain') < calls.indexOf('compose'))
+  })
+  withScript('start', { contextEndpoint: 'tcp' }, ({ calls }) => assert.doesNotMatch(calls, /local-test-db/))
+  for (const action of ['stop', 'migrate']) {
+    withScript(action, { profileUp: true }, ({ calls }) => assert.doesNotMatch(calls, /local-test-db/))
+  }
+})
 
 test('★ start 只启动实例：绝不调用 npm/migrate', () => withScript('start', {}, ({ res, calls }) => {
   assert.equal(res.status, 0, `stderr=${res.stderr}`)

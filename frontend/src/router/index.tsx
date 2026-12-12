@@ -59,7 +59,9 @@ function CrossClientNavigationGuard() {
 function ErpProtectedRoute() {
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated)
   const location = useLocation()
-  if (!isAuthenticated) return <Navigate to="/login" replace state={{ from: location }} />
+  // 只有未登录直达的页面才是登录来源。会话结束不能把刚退出的表单交给下一次登录。
+  const [signedInAtEntry] = useState(isAuthenticated)
+  if (!isAuthenticated) return <Navigate to="/login" replace state={signedInAtEntry ? null : { from: location }} />
   return <Outlet />
 }
 
@@ -113,8 +115,10 @@ export default function AppRouter() {
           桌面：beforeunload 闸门必须挂在 ErpDesktopConnectionGate 之外。
         */}
         <DesktopQuitUnloadBridge />
-        <DesktopUpdateBridge />
-        <DesktopPrintClientBridge />
+        <div className="pointer-events-none fixed inset-x-4 bottom-4 z-40 flex flex-col items-end gap-2 empty:hidden sm:right-5">
+          <DesktopUpdateBridge />
+          <DesktopPrintClientBridge />
+        </div>
         <ErpDesktopConnectionGate>
         <Suspense fallback={<PageLoader />}>
           <Routes>

@@ -1,4 +1,5 @@
 import { useDirtyGuardStore } from '@/store/dirtyGuardStore'
+import { useAuthStore } from '@/store/authStore'
 import { getWorkspaceFullPath as getFullPath } from './workspaceRouteMeta'
 import { getHashRouterWindowLocation } from './hashLocation'
 import { canOpenWorkspacePath, WORKSPACE_CAPACITY_MESSAGE } from '@/store/workspaceStore'
@@ -89,11 +90,18 @@ function createWorkspaceHistoryGuard() {
     }
     restore(target)
   }
+  const deactivate = () => { currentEntry = null; blocked = null; approved = null }
+  // 同文档跳转登录页可能早于工作区卸载。会话切换时同步结束旧拦截，普通续期不影响草稿。
+  const unsubscribe = useAuthStore.subscribe((next, previous) => {
+    if (next.sessionGeneration === previous.sessionGeneration) return
+    deactivate()
+    useDirtyGuardStore.setState(useDirtyGuardStore.getInitialState())
+  })
   window.addEventListener('popstate', handlePopState, true)
   return {
     update(entry: Entry) { currentEntry = entry },
-    deactivate() { currentEntry = null; blocked = null; approved = null },
-    dispose() { this.deactivate(); window.removeEventListener('popstate', handlePopState, true) },
+    deactivate,
+    dispose() { unsubscribe(); deactivate(); window.removeEventListener('popstate', handlePopState, true) },
   }
 }
 let instance: ReturnType<typeof createWorkspaceHistoryGuard> | undefined

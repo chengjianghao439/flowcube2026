@@ -16,8 +16,12 @@ export async function bootstrapErpApiConnection(): Promise<void> {
 
   const desktop = getElectronBridge()
   const origin = getEffectiveApiOrigin()
-  if (origin) await probeErpApiOrigin(origin)
-  else if (!desktop) await probeRelativeErpApi()
+  if (!desktop) {
+    await (origin ? probeErpApiOrigin(origin) : probeRelativeErpApi())
+    return
+  }
+  // 桌面先挂载连接界面。连接组件复用正在进行的检查或其首个结果。
+  if (origin) void probeErpApiOrigin(origin)
 
   // 供主进程按已解析地址触发自动更新。
   try {

@@ -360,7 +360,7 @@ export const PERMISSION_GROUPS: Array<{ group: string; items: Array<{ code: Perm
       { code: PERMISSIONS.STOCKCHECK_VIEW, label: '查看盘点' },
       { code: PERMISSIONS.STOCKCHECK_CREATE, label: '新建盘点' },
       { code: PERMISSIONS.STOCKCHECK_UPDATE, label: '盘点扫码录入（PDA）' },
-      { code: PERMISSIONS.STOCKCHECK_APPROVE, label: '盘点差异确认审批（ERP）' },
+      { code: PERMISSIONS.STOCKCHECK_APPROVE, label: '盘点结果审批（PDA）' },
       { code: PERMISSIONS.STOCKCHECK_SUBMIT, label: '盘点最终落账执行（PDA）' },
       { code: PERMISSIONS.STOCKCHECK_CANCEL, label: '取消盘点' },
       { code: PERMISSIONS.STOCKCHECK_ABC_VIEW, label: '查看商品分档与分批盘点规则' },

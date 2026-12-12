@@ -38,6 +38,24 @@ if (typeof window !== 'undefined') window.addEventListener('storage', event => {
   if (event.key == null || event.key.startsWith('pda_owned_request_v3:') || event.key.startsWith('pda_owned_terminal_v3:')) { loaded = false; emit() }
 })
 
+// 盘盈建标和两种扫码都更新同一单的实盘数。本地互斥，持久化和服务端仍用各自原 action。
+export function pendingClaimAction(action: string) {
+  return action.replace(/^stockcheck\.(?:loc-scan|surplus)\.([1-9]\d*)$/, 'stockcheck.scan.$1')
+}
+
+export function isLegacyStockcheck(record: PendingRequestRecord) {
+  // v3 记录必须有 endpoint。换仓、换设备、失票都不能把它降级成可人工清除的旧记录。
+  return !record.endpoint && /^stockcheck\.(scan|loc-scan)\.[1-9]\d*$/.test(record.action)
+}
+
+// 同一条历史记录跨页面共用短码，避免按列表顺序认错。仅供人眼比对，清除仍严格核对原记录。
+export function legacyStockcheckCode(record: PendingRequestRecord) {
+  const identity = JSON.stringify([record.unverifiedOwner, record.action, record.requestKey])
+  let hash = 0x811c9dc5
+  for (let i = 0; i < identity.length; i++) hash = Math.imul(hash ^ identity.charCodeAt(i), 0x01000193)
+  return (hash >>> 0).toString(16).toUpperCase().padStart(8, '0')
+}
+
 function isRecord(value: unknown): value is PendingRequestRecord {
   if (!value || typeof value !== 'object') return false
   const item = value as Partial<PendingRequestRecord>
@@ -48,8 +66,17 @@ function validOwnedBinding(item: PendingRequestRecord) {
   if (!item.endpoint || typeof item.requestAction !== 'string') return false
   const receive = /^inbound\.receive\.([1-9]\d*)$/.exec(item.action)
   if (receive) return item.metadata?.taskId === Number(receive[1]) && [item.action, 'inbound.receive'].includes(item.requestAction)
-  const count = /^stockcheck\.scan\.([1-9]\d*)$/.exec(item.action)
-  if (count) return item.metadata?.checkId === Number(count[1]) && Number.isSafeInteger(item.metadata?.itemId) && Number(item.metadata?.itemId) > 0 && [item.action, 'stockcheck.scan'].includes(item.requestAction)
+  const count = /^stockcheck\.(scan|loc-scan|surplus)\.([1-9]\d*)$/.exec(item.action)
+  if (count) {
+    const targetId = count[1] === 'loc-scan' ? item.metadata?.locationId : item.metadata?.itemId
+    if (count[1] === 'surplus') {
+      const body = item.metadata?.requestBody as { locationId?: unknown; qty?: unknown } | undefined
+      if (item.requestAction !== item.action || !item.requestFingerprint || !Number.isSafeInteger(body?.locationId)
+        || Number(body?.locationId) <= 0 || !Number.isFinite(body?.qty) || Number(body?.qty) <= 0) return false
+    }
+    return item.metadata?.checkId === Number(count[2]) && Number.isSafeInteger(targetId) && Number(targetId) > 0
+      && [item.action, `stockcheck.${count[1]}`].includes(item.requestAction)
+  }
   return true
 }
 
@@ -124,7 +151,8 @@ export function usePendingRequests() {
   // 检查与插入在共享快照上同步完成，防止同 tick 的两个 hook 都执行关键写入。
   const claimPending = useCallback((record: PendingRequestRecord): boolean => {
     if (!belongsToEndpoint(record, endpoint) || getApiClientBaseRevision() !== endpointRevision) return false
-    const sameAction = (item: PendingRequestRecord) => item.action === record.action && belongsToEndpoint(item, endpoint)
+    const claimAction = pendingClaimAction(record.action)
+    const sameAction = (item: PendingRequestRecord) => pendingClaimAction(item.action) === claimAction && belongsToEndpoint(item, endpoint)
     if (record.endpoint) {
       const auth = useAuthStore.getState()
       if (!auth.user || auth.sessionGeneration !== generation || auth.user.id !== userId) return false
@@ -181,5 +209,31 @@ export function usePendingRequests() {
       return current.filter(item => !item.unverifiedOwner || item.action !== action || item.requestKey !== requestKey)
     })
   }, [update])
-  return { records: currentRecords, addPending, claimPending, removePending, discardUnclaimed, clearAll, pendingCount: currentRecords.length, storageError: activeStorageError, isPendingCurrent }
+  const discardLegacyStockcheck = useCallback((record: PendingRequestRecord) => {
+    const auth = useAuthStore.getState()
+    if (!auth.token || !auth.user || auth.sessionGeneration !== generation || auth.user.id !== userId
+      || getApiClientBaseRevision() !== endpointRevision || !isLegacyStockcheck(record) || !getSnapshot().includes(record)) return false
+    // 只改原存储中选中的一条。不用共享快照整体回写，避免覆盖另一窗口或另一账号的 v2 记录。
+    try {
+      const { stored, unclaimed, migrated } = readPendingStorage()
+      if (!migrated) return false
+      if (record.unverifiedOwner) {
+        const matches = (item: { action: string; requestKey: string }) => item.action === record.action && item.requestKey === record.requestKey
+        if (!unclaimed.some(matches)) return false
+        if (!discardUnclaimedRequest(record.action, record.requestKey)) return false
+        const next = readPendingStorage()
+        if (!next.migrated || next.unclaimed.some(matches)) return false
+      } else {
+        const doc = stored as { version?: number; userId?: number; records?: unknown } | null
+        if (doc?.version !== 2 || doc.userId !== userId || !Array.isArray(doc.records)) return false
+        const index = doc.records.findIndex(item => JSON.stringify(item) === JSON.stringify(record))
+        if (index < 0) return false
+        saveOwnedPending(userId, doc.records.filter((_, i) => i !== index))
+      }
+      loaded = false
+      emit()
+      return true
+    } catch { return false }
+  }, [endpointRevision, generation, userId])
+  return { records: currentRecords, addPending, claimPending, removePending, discardUnclaimed, discardLegacyStockcheck, clearAll, pendingCount: currentRecords.length, storageError: activeStorageError, isPendingCurrent }
 }

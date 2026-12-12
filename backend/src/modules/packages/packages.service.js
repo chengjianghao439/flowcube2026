@@ -1238,50 +1238,11 @@ async function printPackageLabel(packageId, { requestKey, userId, scopeWarehouse
       )
     }
 
-    // 若同箱已存在待手动打印（status=4）的箱贴任务，直接原地释放为 status=0，避免生成重复孤儿单。
-    const [[heldJob]] = await conn.query(
-      `SELECT j.id, j.job_type, j.ref_type, j.ref_id, j.ref_code, j.printer_id, j.content_type, j.content,
-              pr.code AS printer_code, pr.name AS printer_name
-         FROM print_jobs j
-         LEFT JOIN printers pr ON pr.id = j.printer_id
-        WHERE j.ref_type = 'package' AND j.ref_id = ? AND j.status = 4
-        ORDER BY j.id DESC LIMIT 1 FOR UPDATE`,
-      [packageId],
-    )
-    let job
-    if (heldJob && heldJob.printer_id != null && heldJob.content) {
-      await conn.query(
-        'UPDATE print_jobs SET status = 0, error_message = NULL, updated_at = NOW() WHERE id = ? AND status = 4',
-        [heldJob.id],
-      )
-      job = {
-        id: Number(heldJob.id),
-        jobType: heldJob.job_type,
-        refType: heldJob.ref_type,
-        refId: Number(heldJob.ref_id),
-        refCode: heldJob.ref_code,
-        status: 0,
-        statusKey: 'pending',
-        printerId: Number(heldJob.printer_id),
-        printerCode: heldJob.printer_code ?? null,
-        printerName: heldJob.printer_name ?? null,
-        contentType: heldJob.content_type,
-        content: heldJob.content,
-        unprintable: false,
-      }
-    } else {
-      job = await printJobs.enqueuePackageLabelJob({
-        conn,
-        packageId,
-        createdBy: userId ?? null,
-        // 幂等键绑「资源 ID + **完整** requestKey」：只带 key 时，同一 key 用到另一只箱上会命中
-        // 前一只箱的活跃 job（createRecord 见同 key + 同仓 + 同 jobType 即原样返回），
-        // 后一只箱根本没进队、调用方却拿到「已加入打印队列」和**别人的** job。
-        // 不做截断——截断会引入隐式碰撞；确实超长时由 createRecord 明确 400 拒绝，事务整体回滚。
-        requestPurpose: 'reprint',
-        jobUniqueKey: requestKey ? `package_label:${packageId}:${requestKey}` : null,
-      })
-    }
+    // 服务端按本次点击时的绑定选机，复用已登记的箱贴，跨账号并发点击也只会排队一次。
+    const job = await printJobs.enqueuePackageLabelJob({
+      conn, packageId, scopeWarehouseIds, createdBy: userId ?? null, requestPurpose: 'reprint',
+      jobUniqueKey: requestKey ? `package_label:${packageId}:${requestKey}` : null,
+    })
     if (!job) throw new AppError('箱贴未进入打印链，请检查打印配置后重试', 409, 'PACKAGE_LABEL_NOT_ENQUEUED')
 
     if (job.unprintable) {

@@ -111,34 +111,50 @@ export function useTableColumns<T extends object>({columns, fluid, columnStorage
     setDraggingKey(null)
   }
 
-  const getColumnWidth = useCallback((col: TableColumn<T>) => {
-    const key = String(col.key)
-    const fallback = usesPercent ? 100 / (columns.length || 1) : (isAction(key, col.title) ? 180 : 160)
-    // 比例表在手动模式新增列时，百分比默认值不能被当作几个像素。
-    const width = columnWidths[key] ?? (fluid && !usesPercent ? fallback : col.width) ?? fallback
-    const parsed = Number.parseFloat(String(width))
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
-  }, [columnWidths, fluid, usesPercent, columns])
+  // 旧表可能使用比例（14、8…），新表常用目标像素（160、104…）。
+  // 空列沿用本表的量级，绝不能把 100 / 列数 当作几个像素与其他列混算。
+  const defaultWeight = useMemo(() => {
+    const saved = Object.values(columnWidths)
+    if (saved.length) return saved.reduce((sum, w) => sum + w, 0) / saved.length
+    const hints = columns.map(col => Number.parseFloat(String(col.width)))
+      .filter(width => Number.isFinite(width) && width > 0)
+    return hints.length ? hints.reduce((sum, w) => sum + w, 0) / hints.length : 100 / (columns.length || 1)
+  }, [columns, columnWidths])
 
   const hasCustomWidths = Object.keys(columnWidths).length > 0
+  const getColumnWidth = useCallback((col: TableColumn<T>) => {
+    const key = String(col.key)
+    const fallback = usesPercent ? defaultWeight : (isAction(key, col.title) ? 180 : 160)
+    // 比例表在手动模式新增列时，百分比默认值不能被当作几个像素。
+    const width = columnWidths[key] ?? (fluid && (!usesPercent || hasCustomWidths) ? fallback : col.width) ?? fallback
+    const parsed = Number.parseFloat(String(width))
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
+  }, [columnWidths, fluid, usesPercent, defaultWeight, hasCustomWidths])
+
   const tableWidth = orderedColumns.reduce((sum, col) => sum + getColumnWidth(col), isSelectEnabled ? 56 : 0)
 
   const percentLayout = useMemo(() => {
-    const weights = orderedColumns.map(getColumnWidth)
+    const floors = orderedColumns.map(col => {
+      const fallback = isAction(String(col.key), col.title) ? 128 : 96
+      return typeof col.minWidth === 'number' && Number.isFinite(col.minWidth) && col.minWidth > 0 ? col.minWidth : fallback
+    })
+    const hints = orderedColumns.map(getColumnWidth)
+    // 像素参考值先按各自下限抬高，再分配剩余宽度，避免一列过窄放大整张表。
+    // 小数值权重与已保存的比例布局继续按原比例分配。
+    const pixelHints = !hasCustomWidths && hints.some(width => width > 100)
+    const weights = pixelHints ? hints.map((w, i) => Math.max(w, floors[i])) : hints
     const totalWeight = weights.reduce((sum, weight) => sum + weight, 0)
     const selectionWidth = isSelectEnabled ? 56 : 0
     const widths: Record<string, string> = {}
     let minimum = 0
     orderedColumns.forEach((col, index) => {
       const share = Number.isFinite(totalWeight) && totalWeight > 0 ? weights[index] / totalWeight : 1 / orderedColumns.length
-      const fallback = isAction(String(col.key), col.title) ? 128 : 96
-      const floor = typeof col.minWidth === 'number' && Number.isFinite(col.minWidth) && col.minWidth > 0 ? col.minWidth : fallback
-      minimum = Math.max(minimum, floor / share)
+      minimum = Math.max(minimum, floors[index] / share)
       // fixed table 自动扣除固定勾选列后分配比例；col 不支持混合百分比/像素的 calc。
       widths[String(col.key)] = `${share * 100}%`
     })
     return { widths, minWidth: selectionWidth + Math.ceil(minimum) }
-  }, [orderedColumns, getColumnWidth, isSelectEnabled])
+  }, [orderedColumns, getColumnWidth, isSelectEnabled, hasCustomWidths])
 
   const getPercentColumnWidth = (col: TableColumn<T>) => percentLayout.widths[String(col.key)]
 
