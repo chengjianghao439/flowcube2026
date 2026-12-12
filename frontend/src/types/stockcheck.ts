@@ -46,11 +46,15 @@ export interface StockCheck {
   scopeType: 'abc' | 'zone' | 'manual' | 'location' | null
   scopeValue: string | null
   sourceType?: 'manual' | 'cycle' | 'shortage_review' | string
-  status: 0 | 1 | 2 | 3
+  status: 0 | 1 | 2 | 3 | 4 | 5
   statusName: string
   remark?: string
   operatorId: number
   operatorName: string
+  approvalRequestedAt?: string | null
+  approvedByName?: string | null
+  approvedAt?: string | null
+  rejectReason?: string | null
   createdAt: string
   scopeLocations?: StockCheckScopeLocation[]
   mismatchRecords?: StockCheckMismatchRecord[]
@@ -92,12 +96,17 @@ export interface PendingScanCheck {
   checkNo: string
   warehouseId: number
   warehouseName: string
+  status?: number
+  statusName?: string
   checkType?: 1 | 2
   scopeType?: 'abc' | 'zone' | 'manual' | 'location' | null
   scopeValue?: string | null
   sourceType?: 'manual' | 'cycle' | 'shortage_review' | string
   operatorName?: string | null
   remark?: string | null
+  approvedByName?: string | null
+  approvedAt?: string | null
+  rejectReason?: string | null
   createdAt: string
   itemCount: number
   pendingCount: number
@@ -107,6 +116,7 @@ export interface PendingScanCheck {
 
 /** 某行已扫的一个容器 */
 interface ScanEntry {
+  formalVersion?: string
   containerId: number
   barcode: string
   containerBookQty?: number | null
@@ -115,6 +125,7 @@ interface ScanEntry {
   individual: boolean
   /** 条码类型：plastic_box=散件盒（盘点必须现场清点手动输入），inventory=整件库存条码 */
   containerKind?: 'inventory' | 'plastic_box'
+  containerLocationId?: number | null
   locationCode?: string | null
   scannedLocationId?: number | null
   scannedLocationCode?: string | null
@@ -139,6 +150,7 @@ export interface ScanCheckScopeLocation {
   id: number
   code: string
   name: string | null
+  formalVersion?: string
   expectedContainers: ScopeLocationExpectedContainer[]
 }
 
@@ -167,6 +179,18 @@ export interface SaveLocationScansResult {
   }>
 }
 
+export interface SurplusEntry {
+  id: number
+  locationId: number
+  locationCode: string
+  qty: number
+  containerId: number
+  barcode: string
+  printJobId: number | null
+  labelConfirmedAt: string | null
+  remark?: string | null
+}
+
 /** PDA 扫码盘点作业页：某盘点单的明细行 */
 export interface ScanCheckItem {
   id: number
@@ -182,8 +206,10 @@ export interface ScanCheckItem {
   bookContainerCount: number
   bookLooseBoxCount?: number
   scannedContainerCount: number
+  formalVersion?: string
   locations?: string[]
   scans: ScanEntry[]
+  surplusEntries?: SurplusEntry[]
 }
 export interface ScanCheckDetail {
   id: number

@@ -102,6 +102,30 @@ async function receiveAndPutaway(ctx, token, { taskId, product, locationId, qty 
   if (!put.ok) throw new Error(`上架失败: ${JSON.stringify(put.data)}`)
 }
 
+/** 两段式撤回辅助：先 ERP request-void（若前置调拨/付款/锁定守卫拒则直接返回该响应），通过后 PDA 逐箱核实再调 void-receipt */
+async function twoPhaseVoidReceipt(ctx, token, taskId) {
+  const { http, pool, pdaHeaders } = ctx
+  const req = await http.post(`/api/inbound-tasks/${taskId}/request-void`, {
+    token,
+    json: { reason: 'IVTC 回归测试撤回收货' },
+  })
+  if (!req.ok) return req
+  const boxes = await dbQuery(
+    pool,
+    'SELECT barcode FROM inventory_containers WHERE inbound_task_id=? AND deleted_at IS NULL AND status IN (1, 4) ORDER BY id ASC',
+    [taskId],
+  )
+  for (const b of boxes) {
+    if (!b.barcode) continue
+    await http.post(`/api/inbound-tasks/${taskId}/void-verify-container`, {
+      token,
+      headers: pdaHeaders(),
+      json: { barcode: b.barcode },
+    })
+  }
+  return http.post(`/api/inbound-tasks/${taskId}/void-receipt`, { token, headers: pdaHeaders() })
+}
+
 /** 建采购单 → 建收货单 → 提交 → 收货上架 → 返回 { product, poId, taskId } */
 async function seedReceivedTask(ctx, token, { supplier, warehouse, location, label, qty }) {
   const { pool } = ctx
@@ -243,7 +267,7 @@ async function main() {
 
     const suffix = randomRef('IVTC').slice(-8)
     step = 'fixture:second-warehouse'
-    second = await createSecondWarehouse(ctx, suffix, adminUserId)
+    second = await createSecondWarehouse(ctx, suffix, ctx.warehouseUser.id)
     cleanup.secondWarehouses.push(second)
     cleanup.deviceCodes.push(second.deviceCode)
     const secondWarehouse = { id: second.warehouseId, name: `IVTC调入仓-${suffix}` }
@@ -289,7 +313,7 @@ async function main() {
     })
     log.assert('前置：调拨出库扫码成功', outResp.ok, JSON.stringify(outResp.data).slice(0, 160))
     const inResp = await http.post(`/api/transfer/${transferId}/scan-in`, {
-      token, headers: second.headers(), json: { containerBarcode: barcode, locationId: second.locationId },
+      token: ctx.warehouseToken, headers: second.headers(), json: { containerBarcode: barcode, locationId: second.locationId },
     })
     log.assert('前置：调拨入库扫码成功', inResp.ok, JSON.stringify(inResp.data).slice(0, 160))
 
@@ -316,7 +340,7 @@ async function main() {
     )
     const taskBefore = await taskStatusOf(pool, A.taskId)
     const voidLogsBefore = await voidLogsOf(pool, A.taskId)
-    const voidResp = await http.post(`/api/inbound-tasks/${A.taskId}/void-receipt`, { token })
+    const voidResp = await twoPhaseVoidReceipt(ctx, token, A.taskId)
     console.log(`\n[撤回收货] HTTP ${voidResp.status} ${JSON.stringify(voidResp.data).slice(0, 300)}`)
     log.assert(
       '★ 撤回收货被拒绝（409）',
@@ -397,7 +421,7 @@ async function main() {
     cleanup.poIds.push(B.poId)
 
     step = 'B:void'
-    const voidB = await http.post(`/api/inbound-tasks/${B.taskId}/void-receipt`, { token })
+    const voidB = await twoPhaseVoidReceipt(ctx, token, B.taskId)
     console.log(`\n[撤回收货] HTTP ${voidB.status} ${JSON.stringify(voidB.data).slice(0, 200)}`)
     log.assert('★ 未跨仓的收货单仍可正常撤回', voidB.ok, JSON.stringify(voidB.data).slice(0, 200))
 
@@ -457,7 +481,7 @@ async function main() {
     )
 
     step = 'C:void'
-    const voidC = await http.post(`/api/inbound-tasks/${C.taskId}/void-receipt`, { token })
+    const voidC = await twoPhaseVoidReceipt(ctx, token, C.taskId)
     console.log(`\n[撤回收货] HTTP ${voidC.status} ${JSON.stringify(voidC.data).slice(0, 240)}`)
     log.assert('★ 在途容器仍被拒绝（409）', voidC.status === 409, `实际 HTTP ${voidC.status}`)
     log.assert(
@@ -506,7 +530,7 @@ async function main() {
     })
     log.assert('前置：第一程调出（A→B）扫码成功', dOut1.ok, JSON.stringify(dOut1.data).slice(0, 160))
     const dIn1 = await http.post(`/api/transfer/${dTransfer1}/scan-in`, {
-      token, headers: second.headers(), json: { containerBarcode: dBarcode, locationId: second.locationId },
+      token: ctx.warehouseToken, headers: second.headers(), json: { containerBarcode: dBarcode, locationId: second.locationId },
     })
     log.assert('前置：第一程调入（A→B）扫码成功', dIn1.ok, JSON.stringify(dIn1.data).slice(0, 160))
 
@@ -517,7 +541,7 @@ async function main() {
     })
     cleanup.transferIds.push(dTransfer2)
     const dOut2 = await http.post(`/api/transfer/${dTransfer2}/scan-out`, {
-      token, headers: second.headers(), json: { containerBarcode: dBarcode },
+      token: ctx.warehouseToken, headers: second.headers(), json: { containerBarcode: dBarcode },
     })
     log.assert('前置：第二程调出（B→A）扫码成功', dOut2.ok, JSON.stringify(dOut2.data).slice(0, 160))
     const dIn2 = await http.post(`/api/transfer/${dTransfer2}/scan-in`, {
@@ -556,7 +580,7 @@ async function main() {
     const dPayableBefore = await payableOf(pool, D.poId)
     const dTaskBefore = await taskStatusOf(pool, D.taskId)
     const dVoidLogsBefore = await voidLogsOf(pool, D.taskId)
-    const voidD = await http.post(`/api/inbound-tasks/${D.taskId}/void-receipt`, { token })
+    const voidD = await twoPhaseVoidReceipt(ctx, token, D.taskId)
     console.log(`\n[撤回收货] HTTP ${voidD.status} ${JSON.stringify(voidD.data).slice(0, 300)}`)
     log.assert(
       '★ 往返调拨后的撤回被拒绝（409）——只看当前仓库会误放行',
@@ -669,15 +693,23 @@ async function main() {
       `源仓库存=${eStockAfterScanOut}`,
     )
 
-    step = 'E:force-close'
+    step = 'E:discrepancy-close'
     const [eTransferRow] = await dbQuery(pool, 'SELECT order_no FROM transfer_orders WHERE id=?', [eTransferId])
     const eTransferNo = eTransferRow?.order_no
-    const eForceClose = await http.post(`/api/transfer/${eTransferId}/force-close`, {
-      token, json: { reason: 'IVTC 回归：在途异常了结（运输损耗核销）' },
+    const eReport = await http.post(`/api/transfer/${eTransferId}/discrepancy/report`, {
+      token: ctx.warehouseToken,
+      headers: second.headers(),
+      json: { reason: 'IVTC 回归：在途差异登记（运输损耗）' },
     })
-    console.log(`\n[异常了结] HTTP ${eForceClose.status} ${JSON.stringify(eForceClose.data).slice(0, 200)}`)
+    const eApprove = eReport.ok
+      ? await http.post(`/api/transfer/${eTransferId}/discrepancy/approve`, { token, json: {} })
+      : eReport
+    const eForceClose = eApprove.ok
+      ? await http.post(`/api/transfer/${eTransferId}/discrepancy/execute`, { token: ctx.warehouseToken, headers: second.headers(), json: {} })
+      : eApprove
+    console.log(`\n[差异核销结案] HTTP ${eForceClose.status} ${JSON.stringify(eForceClose.data).slice(0, 200)}`)
     log.assert(
-      '前置：异常了结成功（transfer.order.force-close；超管角色 role_id=1 在权限中间件里豁免）',
+      '前置：在途差异核销结案成功（B仓PDA登记 → ERP审批 → B仓PDA核销）',
       eForceClose.ok,
       `HTTP ${eForceClose.status}：${JSON.stringify(eForceClose.data).slice(0, 200)}`,
     )
@@ -711,7 +743,7 @@ async function main() {
     const ePayableBefore = await payableOf(pool, E.poId)
     const eTaskBefore = await taskStatusOf(pool, E.taskId)
     const eVoidLogsBefore = await voidLogsOf(pool, E.taskId)
-    const voidE = await http.post(`/api/inbound-tasks/${E.taskId}/void-receipt`, { token })
+    const voidE = await twoPhaseVoidReceipt(ctx, token, E.taskId)
     console.log(`[撤回收货] HTTP ${voidE.status} ${JSON.stringify(voidE.data).slice(0, 300)}`)
     log.assert(
       '★ 在途异常了结后的撤回被拒绝（409）——只认当前仓库/在途标记会误放行',
@@ -808,7 +840,7 @@ async function main() {
 
     step = 'F:void'
     const fPayableBefore = await payableOf(pool, F.poId)
-    const voidF = await http.post(`/api/inbound-tasks/${F.taskId}/void-receipt`, { token })
+    const voidF = await twoPhaseVoidReceipt(ctx, token, F.taskId)
     console.log(`\n[撤回收货·对照] HTTP ${voidF.status} ${JSON.stringify(voidF.data).slice(0, 200)}`)
     log.assert(
       '★ 未参与过调拨的作废容器不触发新守卫：撤回照常放行（不误伤普通作废）',
@@ -896,7 +928,7 @@ async function main() {
 
     step = 'G:scan-in'
     const gIn = await http.post(`/api/transfer/${gTransferId}/scan-in`, {
-      token, headers: second.headers(), json: { containerBarcode: gBarcode, locationId: second.locationId },
+      token: ctx.warehouseToken, headers: second.headers(), json: { containerBarcode: gBarcode, locationId: second.locationId },
     })
     log.assert('前置：调入扫码成功', gIn.ok, JSON.stringify(gIn.data).slice(0, 160))
     log.assert(

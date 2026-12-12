@@ -23,15 +23,18 @@ import PdaDialog from '@/components/pda/PdaDialog'
 import { PdaTaskState } from '@/components/pda/PdaTaskState'
 import { PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
+import { usePdaWriteAccess } from '@/hooks/usePdaWriteAccess'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
 import { getReturnTaskByIdApi, receiveReturnApi, checkReturnApi, type ReturnTaskActionResult, type ReturnTaskItem } from '@/api/returns'
+import { pdaQuantityInput } from '@/lib/pdaInput'
 import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import { parseBarcode } from '@/utils/barcode'
 import { useProductQtyPolicies } from '@/hooks/useProductQtyPolicies'
 import { qty as formatQty } from '@/lib/format'
-import { qtyStep, quantityInputError, roundQuantity } from '@/lib/qtyStep'
+import { quantityInputError, roundQuantity } from '@/lib/qtyStep'
 import { validateBatchSplitInput } from '@/lib/batchSplitInput'
 
 export default function PdaSaleReturnReceivePage() {
@@ -53,6 +56,7 @@ function defaultBoxFill(boxRate?: number | null): string {
 function SaleReturnReceive({ taskId }: { taskId: number }) {
   const nav = useNavigate()
   const { flash, ok, err, warn } = usePdaFeedback()
+  const canExecuteReturn = usePdaWriteAccess(PERMISSIONS.RETURN_ORDER_EXECUTE)
   const [productId, setProductId] = useState<number | null>(null)
   // 「只能整数」的商品把收货/质检数量框的 step 切成 1（迁移 254）
   const allowDecimalOf = useProductQtyPolicies([productId])
@@ -76,6 +80,9 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
     queryKey: ['pda-return-task', taskId],
     queryFn: () => getReturnTaskByIdApi(taskId),
     enabled: !!taskId,
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
     refetchInterval: isOnline ? 10_000 : false,
   })
 
@@ -493,11 +500,11 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
       />
       <PdaFlash flash={flash} />
 
-      <div className="w-full border-b border-border bg-muted/40">
-        <div className="mx-auto flex max-w-md flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs">
+      <div className="flex-1 overflow-y-auto px-4 py-3.5 max-w-md mx-auto w-full space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-border bg-card px-3.5 py-2.5 text-xs">
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
             {task.warehouseName && (
-              <span className="rounded-md bg-primary/10 px-2 py-0.5 font-semibold text-primary">
+              <span className="rounded-md bg-primary/10 px-2 py-0.5 font-semibold text-info-ink">
                 {task.warehouseName}
               </span>
             )}
@@ -511,9 +518,6 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
               : `已收 ${formatQty(taskTotals.received)} / ${formatQty(taskTotals.expected)}`}
           </span>
         </div>
-      </div>
-
-      <div className="flex-1 overflow-y-auto px-4 py-3.5 max-w-md mx-auto w-full space-y-3">
         <ReturnLabelReceiptView receipt={labelReceipt} awaitingPrintJobIds={awaitingPrintJobIds} onPrinted={handleLabelsPrinted} />
         {notices}
 
@@ -556,7 +560,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
                     <div className="shrink-0 text-right tabular-nums">
                       <span
                         className={`inline-block rounded-md px-2 py-0.5 text-xs font-semibold ${
-                          done ? 'bg-success/10 text-success-ink' : 'bg-primary/10 text-primary'
+                          done ? 'bg-success/10 text-success-ink' : 'bg-primary/10 text-info-ink'
                         }`}
                       >
                         {done ? (isCheckPhase ? '已质检' : '已收齐') : (isCheckPhase ? `待检 ${formatQty(rem)}` : `待收 ${formatQty(rem)}`)}
@@ -612,7 +616,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
                     type="button"
                     disabled={locked}
                     onClick={() => { setDuplicateArmed(null); setReceiveQtyStr(String(remainingReceive)) }}
-                    className="inline-flex min-h-8 items-center rounded-lg border border-primary/30 bg-primary/5 px-2.5 text-xs font-medium text-primary transition-colors motion-reduce:transition-none hover:bg-primary/10 active:bg-primary/15 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    className="inline-flex min-h-11 items-center rounded-lg border border-primary/30 bg-primary/5 px-2.5 text-xs font-medium text-info-ink transition-colors motion-reduce:transition-none hover:bg-primary/10 active:bg-primary/15 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     全部实收（{formatQty(remainingReceive)}）
                   </button>
@@ -621,13 +625,10 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
               <div className="relative">
                 <Input
                   aria-label="本次收货数量"
-                  data-scanner-manual="true"
                   disabled={locked}
                   quantity
-                  type="number"
-                  inputMode={allowDecimal ? 'decimal' : 'numeric'}
+                  {...pdaQuantityInput(allowDecimal)}
                   min={0}
-                  step={qtyStep(allowDecimal)}
                   value={receiveQtyStr}
                   placeholder="输入实收数量"
                   className={`min-h-12 w-full font-mono text-lg font-semibold tabular-nums ${selectedProduct.unit ? 'pr-12' : ''}`}
@@ -670,7 +671,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
               </div>
 
               {selectedProduct.boxRate && selectedProduct.boxRate > 1 && (
-                <div className="mt-2.5 flex items-start gap-2 rounded-xl bg-primary/5 px-3 py-2 text-xs text-primary">
+                <div className="mt-2.5 flex items-start gap-2 rounded-xl bg-primary/5 px-3 py-2 text-xs text-info-ink">
                   <Package className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                   <span className="leading-relaxed">
                     1 {selectedProduct.boxUnit} = {selectedProduct.boxRate} {selectedProduct.unit}，可使用下方「等量批量」快速按箱生成上架标签
@@ -688,7 +689,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
                     type="button"
                     disabled={locked}
                     onClick={() => setAllRejectConfirmOpen(true)}
-                    className="inline-flex min-h-8 items-center rounded-lg border border-destructive/30 bg-destructive/5 px-2.5 text-xs font-medium text-destructive-ink transition-colors motion-reduce:transition-none hover:bg-destructive/10 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    className="inline-flex min-h-11 items-center rounded-lg border border-destructive/30 bg-destructive/5 px-2.5 text-xs font-medium text-destructive-ink transition-colors motion-reduce:transition-none hover:bg-destructive/10 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     全部不合格（{formatQty(remainingCheck)}）
                   </button>
@@ -697,13 +698,10 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
               <div className="relative">
                 <Input
                   aria-label="不合格数量"
-                  data-scanner-manual="true"
                   disabled={locked}
                   quantity
-                  type="number"
-                  inputMode={allowDecimal ? 'decimal' : 'numeric'}
+                  {...pdaQuantityInput(allowDecimal)}
                   min={0}
-                  step={qtyStep(allowDecimal)}
                   value={rejectedQty}
                   placeholder="0（全部合格可留空）"
                   className={`min-h-11 w-full font-mono text-base font-semibold tabular-nums ${selectedProduct.unit ? 'pr-12' : ''}`}
@@ -727,7 +725,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
                       type="button"
                       disabled={locked}
                       onClick={() => { setDuplicateArmed(null); setBoxes([String(availableForPass)]) }}
-                      className="inline-flex min-h-8 items-center rounded-lg border border-primary/30 bg-primary/5 px-2.5 text-xs font-medium text-primary transition-colors motion-reduce:transition-none hover:bg-primary/10 active:bg-primary/15 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      className="inline-flex min-h-11 items-center rounded-lg border border-primary/30 bg-primary/5 px-2.5 text-xs font-medium text-info-ink transition-colors motion-reduce:transition-none hover:bg-primary/10 active:bg-primary/15 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
                       一箱装完（{formatQty(availableForPass)}）
                     </button>
@@ -738,9 +736,9 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
                       aria-expanded={batchOpen}
                       disabled={locked}
                       onClick={() => setBatchOpen(o => !o)}
-                      className={`inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition-colors motion-reduce:transition-none disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                      className={`inline-flex min-h-11 items-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition-colors motion-reduce:transition-none disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                         batchOpen
-                          ? 'border-primary/30 bg-primary/5 text-primary'
+                          ? 'border-primary/30 bg-primary/5 text-info-ink'
                           : 'border-border bg-muted/40 text-muted-foreground hover:text-foreground'
                       }`}
                     >
@@ -760,16 +758,14 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
                 <>
                   {batchOpen && (
                     <div className="overflow-hidden rounded-xl border border-border bg-background/70">
-                      <div className="grid grid-cols-[1fr_auto_1fr] items-stretch">
+                      <div data-pda-quantity-group className="grid grid-cols-[1fr_auto_1fr] items-stretch">
                         <label className="flex cursor-text flex-col justify-between px-3 py-2 transition-colors motion-reduce:transition-none focus-within:bg-primary/5">
                           <span className="text-xs font-medium text-muted-foreground">箱数</span>
                           <div className="mt-1 flex items-baseline gap-1">
                             <input
-                              type="number"
-                              inputMode="numeric"
+                              {...pdaQuantityInput(false, true)}
                               min="1"
                               max="100"
-                              data-scanner-manual="true"
                               aria-label="快捷批量箱数"
                               placeholder="0"
                               value={batchCount}
@@ -789,11 +785,8 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
                           <span className="text-xs font-medium text-muted-foreground">每箱数量</span>
                           <div className="mt-1 flex items-baseline gap-1">
                             <input
-                              type="number"
-                              inputMode={allowDecimal ? 'decimal' : 'numeric'}
+                              {...pdaQuantityInput(allowDecimal)}
                               min="0"
-                              step={qtyStep(allowDecimal)}
-                              data-scanner-manual="true"
                               aria-label="快捷每箱件数"
                               placeholder="0"
                               value={batchPerBox}
@@ -826,7 +819,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
                         <Button
                           type="button"
                           size="sm"
-                          className="min-h-8 shrink-0 px-3.5 text-xs font-semibold"
+                          className="min-h-11 shrink-0 px-3.5 text-xs font-semibold"
                           disabled={locked || !batchValid}
                           onClick={() => {
                             if (!batchValid) return
@@ -842,7 +835,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
                     </div>
                   )}
 
-                  <div className="space-y-2">
+                  <div data-pda-quantity-group className="space-y-2">
                     {boxes.map((value, index) => (
                       <div key={index} className="flex items-center gap-2">
                         <span className="flex min-h-11 w-12 shrink-0 items-center justify-center rounded-xl bg-muted/50 text-xs font-medium tabular-nums text-muted-foreground">
@@ -852,11 +845,8 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
                           <Input
                             quantity
                             aria-label={`箱 ${index + 1} 数量`}
-                            data-scanner-manual="true"
-                            type="number"
-                            inputMode={allowDecimal ? 'decimal' : 'numeric'}
+                            {...pdaQuantityInput(allowDecimal, index + 1 < boxes.length)}
                             min="0"
-                            step={qtyStep(allowDecimal)}
                             value={value}
                             disabled={locked}
                             onChange={e => {
@@ -894,7 +884,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
                     aria-label="增加一箱"
                     onClick={() => { setDuplicateArmed(null); setBoxes([...boxes, '']) }}
                     disabled={locked}
-                    className="flex min-h-10 w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-border bg-transparent text-xs font-medium text-muted-foreground transition-colors motion-reduce:transition-none hover:border-primary/40 hover:bg-primary/5 hover:text-primary active:bg-primary/10 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    className="flex min-h-11 w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-border bg-transparent text-xs font-medium text-muted-foreground transition-colors motion-reduce:transition-none hover:border-primary/40 hover:bg-primary/5 hover:text-primary active:bg-primary/10 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>增加一箱</span>
@@ -922,7 +912,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
         )}
       </div>
 
-      {(step === 'select' || (step === 'qty' && selectedProduct) || (step === 'check' && selectedProduct)) && (
+      {canExecuteReturn ? (step === 'select' || (step === 'qty' && selectedProduct) || (step === 'check' && selectedProduct)) && (
         <PdaBottomBar>
           {step === 'select' && (
             <PdaScanner onScan={handleScan} disabled={locked} placeholder="扫描商品条码…" />
@@ -940,7 +930,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
               </div>
               <Button
                 size="pda"
-                className="min-h-11 px-4 w-full text-base font-semibold tabular-nums"
+                className="min-h-12 h-auto whitespace-normal px-4 py-2 w-full text-base font-semibold tabular-nums disabled:bg-muted disabled:text-foreground disabled:border-border disabled:opacity-100"
                 disabled={locked || !canReceive}
                 onClick={() => void doReceive()}
               >
@@ -964,7 +954,7 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
               </div>
               <Button
                 size="pda"
-                className="min-h-11 px-4 w-full text-base font-semibold tabular-nums gap-1.5"
+                className="min-h-12 h-auto whitespace-normal px-4 py-2 w-full text-base font-semibold tabular-nums disabled:bg-muted disabled:text-foreground disabled:border-border disabled:opacity-100 gap-1.5"
                 disabled={locked || !canCheck}
                 onClick={() => void doCheck()}
               >
@@ -980,6 +970,12 @@ function SaleReturnReceive({ taskId }: { taskId: number }) {
             </>
           )}
         </PdaBottomBar>
+      ) : (
+        <div className="mx-auto w-full max-w-md px-4 pb-6">
+          <p className="rounded-xl border border-border bg-muted/40 px-3 py-2 text-center text-xs text-muted-foreground">
+            当前为同仓只读查看模式，具备销售退货执行权限的仓员可收货与质检。
+          </p>
+        </div>
       )}
       {allRejectConfirmOpen && selectedProduct && (
         <PdaDialog
@@ -1057,7 +1053,7 @@ function ReturnLabelReceiptView({
           {putawayContainers.length > 0 ? '本次质检上架标签' : '本单待打印上架标签'}
         </p>
         {(putawayContainers.length > 0 || mergedJobIds.length > 0) && (
-          <span className="rounded-full bg-primary/10 px-2 py-0.5 text-xs font-semibold tabular-nums text-primary">
+          <span className="rounded-full bg-primary/10 px-2 py-0.5 text-xs font-semibold tabular-nums text-info-ink">
             {putawayContainers.length || mergedJobIds.length} 张
           </span>
         )}

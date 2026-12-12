@@ -1,5 +1,17 @@
 # 财务 / 权限 / 时间口径
 
+## 出库复核员与拣货分岗（迁移 `342`）
+
+- 系统管理员（`role_id=1`）保留全部操作权限。其他岗位中，仅预置复核员（`preset_warehouse_reviewer`）可执行复核、完成复核、装箱和完成装箱。该岗不得拣货、完成拣货或管理拣货波次。设备、绑仓、仓库范围和各动作权限照常校验。
+- 迁移创建复核员，收回其他非管理员岗位的四项复核和装箱权限，保留员工原有岗位及仓库范围。首次启用时请由系统管理员在「用户管理」中给指定员工分配「复核员」，重新登录 PDA 后核对岗位。迁移前核对保留编码是否被占用。
+- 复核员不能复制。角色管理禁止保存冲突授权，复制其他角色时排除复核和装箱权限。登录、当前用户和每次接口鉴权都按数据库中的岗位编码收窄有效权限，不凭岗位名称或客户端传值授权。
+
+## 2026-12-10 岗位职责隔离 2B：库房现场作业资格与 ERP/PDA 权限拆分（迁移 `338`）
+
+- **库房现场作业资格（`pda.warehouse.execute`）对非超管岗位严格门控**：`requirePdaExecution` / `requireAnyPdaExecution` 每次请求实时读取 `sys_role_permissions`，**系统管理员（`role_id = 1`）在满足 `pdaOnly` 与有效绑仓 PDA 会话后拥有最大权限**；其他非库房岗位（销售、采购、财务、库存专员）即使登录并绑定有效 PDA 设备，未显式持有 `pda.warehouse.execute` 与对应作业权限码时调用任何 PDA 实物写接口均返回 `403 WAREHOUSE_OPERATOR_REQUIRED`，撤权立即生效。
+- **ERP 决策权与 PDA 执行权分离**：`inventory.adjust` / `inbound.order.void_receipt` / `import.stock.execute` / `stockcheck.approve` 保留在 ERP 决策审批侧；`stock.outbound.execute` / `inbound.order.void_execute` / `stock.init.execute` / `stockcheck.submit` 与 `pda.warehouse.execute` 仅授给库房作业岗位（`preset_warehouse_operator`、`warehouse_manager` / `warehouse`），并从 `sales` 角色回收 `return.order.execute`。
+- **PDA 设备强制绑定唯一仓库**：设备新建/编辑禁止 `warehouseId = null`，`pdaSessionRequired()` 对未绑仓设备会话一律拒绝 `403 PDA_DEVICE_WAREHOUSE_REQUIRED`。回归见 `npm run smoke:role-segregation-pda`。
+
 ## 2026-12-05 财务与会计全链路闭环整改（`codex/finance-full-loop`）
 
 - **多账套定位 A 隔离（单主体进销存 + 轻量辅助账套）**：主账套（`company_id = 1`）专属承接全部采销、库存、盘点与往来业务；子账套（`company_id > 1`）执行凭证生成（`voucher-engine.js`）与结账完整性检查（`accounting.period-completeness.js`）时仅投影明确归属本账套的资金流水、发票、工资、固资与手工凭证，严禁克隆主账套经营凭证。资金账户支持配置 `company_id`，现金流量表按 `finance_accounts.company_id` 过滤；合并报表接入真实 `acct_consolidation_eliminations` 抵消分录表（迁移 `319_finance_full_loop_closure.sql`）并在前端展示跨账套资金告警。
@@ -745,3 +757,8 @@ FIN01补正：结账完整性采购builder在来源断言前，仅取本期业�
 ### 2026-12-07 发票模块并发/锁序/仓库范围与幂等收口
 
 - **发票读写全链路范围与并发加固**：`accounting.controller.js` 将 `req.user.warehouseIds` 与 `X-Request-Key` 透传至 `accounting.invoice.service.js` 全部读写入口；`createInvoice`、`updateInvoice`、`changeStatus` 均按全局锁序先锁并校验 `acct_companies`（阻断伪造 `X-Company-Id` 写入孤儿发票并串行化无代码进项查重）；`resolveAndCheckAllocations` 按 `(sourceType, sourceId, sourceNo)` 确定性排序加锁消除多单分摊 AB-BA 死锁；`createInvoice` / `changeStatus` 接入 `operationRequest` 幂等；移除服务层残留的 `'fixed_asset'` 来源白名单；`getOrderInvoiceTracking` 与 `setOrderInvoiceExempt` 销售单范围校验对齐多仓明细行，日期筛选改为索引友好区间条件。
+
+### 2026-12-10 库房现场作业资格（2B）与期初审批权独立拆分
+
+- **库房现场作业资格（`pda.warehouse.execute`）**：所有涉及物理容器、库存或调拨在途状态变动的 PDA 写路由均改由 `requirePdaExecution` / `requireAnyPdaExecution` 校验，**系统管理员（`role_id=1`）在有效绑仓 PDA 会话上拥有最大权限**，其他非库房岗位必须同时显式拥有 `pda.warehouse.execute` 与对应作业执行权限。
+- **期初审批权独立拆分（`stock.init.approve`，迁移 `339`）与 `erpOnly` 双重端别校验**：期初核实差异的 ERP 审批、驳回与撤回批准拆出独立权限 `stock.init.approve`；所有 ERP 审批入口（盘点确认/驳回、期初审批/驳回/撤回批准/取消、调拨差异审批/驳回、销售改单生效确认）均挂载 `erpOnly`，同时拦截 `X-Client: pda` / `X-PDA-Session` 请求头及 PDA 端登录签发（含 refresh 延续）的 JWT `clientType: 'pda'` 声明；保留同人具权可自审策略（不做双人同账号互斥）。

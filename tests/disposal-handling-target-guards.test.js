@@ -156,6 +156,14 @@ function fixture(options = {}) {
   const fulfillment = { captureDimensions: async () => { calls.push('dimensions'); return [] }, commitFulfillment: async c => { assert.equal(c, conn); calls.push('fulfillment'); await c.commit() } }
   const taskSvc = { createForSaleOrder: async data => { assert.equal(data.conn, conn); tasksCreated.push(data); return { taskId: 21, taskNo: 'WT21' } }, cancel: async (_id, data) => { assert.equal(data.conn, conn) } }
   const saleDeps = { ...common, '../../engine/inventoryEngine': { assertOutboundPhysicalAvailable: async () => {} }, './sale.commercial-dispatch': {}, './sale.edit-baseline': saleEditBaseline, './sale.release-batches': saleReleaseBatches, './sale.commercial-store': { assertModel() {}, assertRequestKey() {}, assertRevision() {} }, './sale.commercial-resolver': {}, './sale.commercial-money': {}, './sale.commercial-financial': require('../backend/src/modules/sale/sale.commercial-financial'), '../fulfillment/fulfillment.refresh': fulfillment, '../logistics/shipping-products': {}, '../fulfillment/fulfillment.sale-items': { snapshotItemCommitments: async () => [], restoreItemCommitments: async () => {} }, './sale.presentation': {}, './sale.items': load('modules/sale/sale.items.js', {}), '../../engine/reservationEngine': { reserve: async (c, data) => { assert.equal(c, conn); calls.push('reserve'); assert.equal(data.warehouseId, state.item.warehouse_id) }, releaseByRef: async c => { assert.equal(c, conn); calls.push('release-stock') }, partialReleaseByProduct: async c => { assert.equal(c, conn); calls.push('release-stock') } }, '../../engine/containerEngine': { getStockProjection: async () => ({ available: 99 }) }, '../../utils/expectedStock': { lockExpectedPurchaseOrders: async () => {} }, '../inventory/inventory.service': {}, '../../utils/creditExposure': {}, '../credit-overrides/credit-overrides.service': {}, '../../constants/saleOrderStatus': { SALE_STATUS: { DRAFT: 1, RESERVED: 2, PICKING: 3, PARTIAL_RESERVED: 6 } }, '../../constants/settlementType': { SETTLEMENT_TYPE: {}, normalizeSettlementType: value => value, buildDueDateSql: () => ({ expr: 'NULL', params: [] }) }, '../../utils/backendTime': {}, '../warehouse-tasks/warehouse-tasks.adjust': {}, '../warehouse-tasks/warehouse-task-events.service': {}, './sale.contracts': saleContracts, '../warehouse-tasks/warehouse-tasks.service': taskSvc }
+  saleDeps['../warehouse-tasks/warehouse-tasks.sorting-bin'] = {
+    autoAssignAfterCommit(warehouses, reason) {
+      assert.deepEqual(calls.slice(-2), ['commit', 'release'])
+      assert.deepEqual(Array.from(warehouses), [8])
+      assert.ok(['auto_after_sale_dispatch', 'auto_after_sale_cancel'].includes(reason))
+      calls.push(reason)
+    },
+  }
   saleDeps['./sale.events'] = load('modules/sale/sale.events.js', {})
   const saleShipment = load('modules/sale/sale.shipment-command.js', saleDeps)
   saleDeps['./sale.shipment-command'] = saleShipment
@@ -199,6 +207,7 @@ test('same warehouse reserve/release/partial dispatch still commit once without 
   assert.ok(r.calls.includes('release-stock'))
   const d = fixture({ status: 2, reserved: 10 }); await d.sale.ship(81, actor, { items: [{ id: 501, qty: 2 }], scopeWarehouseIds: [8], requestKey: 'key' })
   assert.equal(d.tasksCreated[0].items[0].quantity, 2)
+  assert.equal(d.calls.at(-1), 'auto_after_sale_dispatch')
   for (const x of [f, r, d]) assert.equal(x.calls.filter(c => c === 'commit').length, 1)
 })
 test('linked partially shipped cancel keeps historical A/line while trimming current quantity', async () => {

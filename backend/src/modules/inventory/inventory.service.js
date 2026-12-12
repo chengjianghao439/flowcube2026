@@ -937,7 +937,7 @@ async function getContainerByBarcode(barcode, scopeWarehouseIds = null) {
     `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
             c.remaining_qty, c.initial_qty, c.unit, c.status, c.inbound_task_id, c.transfer_order_id,
             c.source_type, c.source_ref_id, c.is_legacy,
-            c.locked_by_task_id,
+            c.locked_by_task_id, p.allow_decimal_qty,
             p.code AS product_code, p.name AS product_name, p.barcode AS product_barcode, p.article_number, p.spec, p.color,
             w.name AS warehouse_name,
             loc.code AS location_code,
@@ -959,6 +959,7 @@ async function getContainerByBarcode(barcode, scopeWarehouseIds = null) {
     productId:     row.product_id,
     productCode:   row.product_code,
     productName:   row.product_name,
+    allowDecimalQty: row.allow_decimal_qty == null ? null : Number(row.allow_decimal_qty) === 1,
     productBarcode: row.product_barcode || null,
     articleNumber: row.article_number || null,
     spec:          row.spec || null,
@@ -1016,26 +1017,42 @@ async function queryByBarcode(barcode, { scopeWarehouseIds = null } = {}) {
     [bc, ...scope.params],
   )
   if (!rows.length) throw new AppError('该条码无法识别（已拆箱、已出库或已作废），请核对并扫描最新有效条码', 404, 'INVENTORY_BARCODE_NOT_FOUND')
-  return rows.map(r => ({
-    containerId:   r.id,
-    barcode:       r.barcode,
-    productId:     r.product_id,
-    productCode:   r.product_code,
-    productName:   r.product_name,
-    warehouseId:   r.warehouse_id,
-    warehouseName: r.warehouse_name,
-    locationId:    r.location_id  || null,
-    locationCode:  r.location_code || null,
-    remainingQty:  Number(r.remaining_qty),
-    unit:          r.unit,
-    containerKind: Number(r.container_type) === 2 || /^B/i.test(String(r.barcode || '')) ? 'plastic_box' : 'inventory',
-    containerStatus: Number(r.status) === 4 ? 'waiting_putaway' : Number(r.status) === 2 ? 'empty' : 'stored',
-    individual:    Number(r.container_type) === 1 && Number(r.initial_qty) === 1,
-    lockedByTaskId: r.locked_by_task_id != null ? Number(r.locked_by_task_id) : null,
-    lockedByTaskNo: r.locked_task_no || null,
-    isLegacy:      !!Number(r.is_legacy),
-    remark:        r.remark || null,
-  }))
+  const { loadProductBindingsMap } = require('../racks/rack-bindings.service')
+  const bindingsMap = await loadProductBindingsMap(pool, rows.map(r => r.product_id), scopeWarehouseIds)
+  return rows.map(r => {
+    const productBindings = (bindingsMap.get(Number(r.product_id)) || [])
+      .filter(b => Number(b.warehouseId) === Number(r.warehouse_id))
+      .map(b => ({
+        id: b.id,
+        rackId: b.rackId,
+        rackCode: b.rackCode,
+        rackName: b.rackName,
+        locationId: b.locationId,
+        locationCode: b.locationCode,
+        isPrimary: b.isPrimary,
+      }))
+    return {
+      containerId:   r.id,
+      barcode:       r.barcode,
+      productId:     r.product_id,
+      productCode:   r.product_code,
+      productName:   r.product_name,
+      warehouseId:   r.warehouse_id,
+      warehouseName: r.warehouse_name,
+      locationId:    r.location_id  || null,
+      locationCode:  r.location_code || null,
+      remainingQty:  Number(r.remaining_qty),
+      unit:          r.unit,
+      containerKind: Number(r.container_type) === 2 || /^B/i.test(String(r.barcode || '')) ? 'plastic_box' : 'inventory',
+      containerStatus: Number(r.status) === 4 ? 'waiting_putaway' : Number(r.status) === 2 ? 'empty' : 'stored',
+      individual:    Number(r.container_type) === 1 && Number(r.initial_qty) === 1,
+      lockedByTaskId: r.locked_by_task_id != null ? Number(r.locked_by_task_id) : null,
+      lockedByTaskNo: r.locked_task_no || null,
+      isLegacy:      !!Number(r.is_legacy),
+      remark:        r.remark || null,
+      productBindings,
+    }
+  })
 }
 
 /**
@@ -1164,75 +1181,205 @@ async function queryByProduct({ productId, warehouseId, scopeWarehouseIds = null
 }
 
 /**
- * PDA 只读库存查询（按商品关键词查库位）：支持编码/名称/货号模糊匹配，
- * 返回按商品分组的在库 ACTIVE 容器及库位分布（上限 100 个容器）。
+ * PDA 只读货架查货：扫描货架条码（H…/RCK…）或货架编码，
+ * 返回该货架已绑定商品清单 + 该货架全部库位上的在库 ACTIVE 库存条码与散件盒。
+ */
+async function queryByRack(code, { scopeWarehouseIds = null, pdaWarehouseId = null } = {}) {
+  const cleanCode = String(code || '').trim()
+  if (!cleanCode) throw new AppError('货架条码或编码不能为空', 400)
+  const { resolveTarget } = require('../racks/rack-bindings.service')
+  const resolved = await resolveTarget(cleanCode, { scopeWarehouseIds, pdaWarehouseId })
+  const rack = resolved.rack
+  const [rows] = await pool.query(
+    `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
+            c.remaining_qty, c.initial_qty, c.unit, c.status, c.remark, c.is_legacy,
+            c.locked_by_task_id,
+            p.code AS product_code, p.name AS product_name, p.article_number, p.spec, p.color,
+            w.name AS warehouse_name,
+            loc.code AS location_code,
+            lt.task_no AS locked_task_no
+       FROM inventory_containers c
+       JOIN warehouse_locations loc ON loc.id = c.location_id AND loc.deleted_at IS NULL
+       LEFT JOIN product_items p ON p.id = c.product_id
+       LEFT JOIN inventory_warehouses w ON w.id = c.warehouse_id
+       LEFT JOIN warehouse_tasks lt ON lt.id = c.locked_by_task_id
+      WHERE c.warehouse_id = ? AND TRIM(loc.rack) = ?
+        AND c.status = 1 AND c.remaining_qty > 0 AND c.deleted_at IS NULL
+        AND (c.is_legacy = 0 OR c.is_legacy IS NULL)
+      ORDER BY loc.code ASC, c.container_type DESC, p.code ASC, c.id ASC
+      LIMIT 200`,
+    [resolved.warehouseId, String(rack.code || '').trim()],
+  )
+  const containers = rows.map(r => ({
+    containerId: r.id,
+    barcode: r.barcode,
+    productId: r.product_id,
+    productCode: r.product_code,
+    productName: r.product_name,
+    articleNumber: r.article_number || null,
+    spec: r.spec || null,
+    color: r.color || null,
+    warehouseId: r.warehouse_id,
+    warehouseName: r.warehouse_name || resolved.warehouseName || '',
+    locationId: r.location_id,
+    locationCode: r.location_code || null,
+    remainingQty: Number(r.remaining_qty),
+    unit: r.unit,
+    containerKind: Number(r.container_type) === 2 || /^B/i.test(String(r.barcode || '')) ? 'plastic_box' : 'inventory',
+    containerStatus: 'stored',
+    individual: Number(r.container_type) === 1 && Number(r.initial_qty) === 1,
+    lockedByTaskId: r.locked_by_task_id != null ? Number(r.locked_by_task_id) : null,
+    lockedByTaskNo: r.locked_task_no || null,
+    isLegacy: !!Number(r.is_legacy),
+    remark: r.remark || null,
+  }))
+  const skuSet = new Set(containers.map(c => c.productId))
+  const totalQty = Math.round(containers.reduce((s, c) => s + Number(c.remainingQty || 0), 0) * 100) / 100
+  return {
+    rack: {
+      id: rack.id,
+      code: rack.code,
+      name: rack.name || '',
+      barcode: rack.barcode || null,
+      zone: rack.zone || '',
+      warehouseId: resolved.warehouseId,
+      warehouseName: resolved.warehouseName || '',
+      activeLocationCount: rack.activeLocationCount,
+    },
+    summary: {
+      containerCount: containers.length,
+      skuCount: skuSet.size,
+      totalQty,
+      bindingCount: resolved.bindings.length,
+    },
+    bindings: resolved.bindings,
+    containers,
+  }
+}
+
+/**
+ * PDA 只读库存查询（按商品关键词/条码找货）：
+ * 以商品表为主体（支持 Pxxxxxx/商品条码/编码/货号/名称），即使库存为 0 仍返回商品及其本仓绑定货架/库位，
+ * 并同时汇总本仓在库总量、可拣量、已锁定占用量及容器分布。
  * 复用 scopeFilter 过滤仓库数据权限；不提供任何写操作。
  */
 async function queryByProductKeyword({ keyword, warehouseId = null, scopeWarehouseIds = null }) {
   const kw = String(keyword || '').trim()
-  if (!kw) throw new AppError('请输入商品编码、名称或货号', 400)
+  if (!kw) throw new AppError('请输入商品编码、名称、货号或扫描商品条码', 400)
   if (kw.length > 80) throw new AppError('搜索关键词过长', 400)
-  const scope = scopeFilter(scopeWarehouseIds, 'c.warehouse_id')
-  const wh = warehouseId ? Number(warehouseId) : null
-  const whCond = wh ? 'AND c.warehouse_id = ?' : ''
+
+  const prdMatch = /^(?:P|PRD)(\d+)$/i.exec(kw)
+  const prdId = prdMatch ? Number(prdMatch[1]) : null
   const like = `%${kw}%`
-  const params = wh ? [like, like, like, like, wh, ...scope.params] : [like, like, like, like, ...scope.params]
-  const [rows] = await pool.query(
-    `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
-            c.remaining_qty, c.initial_qty, c.unit,
-            c.locked_by_task_id,
-            p.code AS product_code, p.name AS product_name, p.barcode AS product_barcode, p.article_number, p.spec, p.color,
-            w.name AS warehouse_name,
-            loc.code AS location_code,
-            lt.task_no AS locked_task_no
-     FROM inventory_containers c
-     JOIN product_items p ON p.id = c.product_id
-     JOIN inventory_warehouses w ON w.id = c.warehouse_id
-     LEFT JOIN warehouse_locations loc ON loc.id = c.location_id
-     LEFT JOIN warehouse_tasks lt ON lt.id = c.locked_by_task_id
-     WHERE c.status = 1 AND c.deleted_at IS NULL
-       AND (c.is_legacy = 0 OR c.is_legacy IS NULL)
-       AND (p.code LIKE ? OR p.name LIKE ? OR p.article_number LIKE ? OR p.barcode LIKE ?)
-       ${whCond}
-       ${scope.sql}
-     ORDER BY p.code ASC, c.warehouse_id ASC, loc.code ASC, c.id ASC
-     LIMIT 100`,
-    params,
+  const productCond = prdId
+    ? '(p.id = ? OR p.code LIKE ? OR p.name LIKE ? OR p.article_number LIKE ? OR p.barcode LIKE ?)'
+    : '(p.code LIKE ? OR p.name LIKE ? OR p.article_number LIKE ? OR p.barcode LIKE ?)'
+  const productParams = prdId
+    ? [prdId, like, like, like, like, prdId, kw, kw, kw]
+    : [like, like, like, like, kw, kw, kw]
+  const orderExact = prdId
+    ? '(p.id = ?) DESC, (p.barcode = ?) DESC, (p.code = ?) DESC, (p.article_number = ?) DESC, p.code ASC'
+    : '(p.barcode = ?) DESC, (p.code = ?) DESC, (p.article_number = ?) DESC, p.code ASC'
+
+  const [products] = await pool.query(
+    `SELECT p.id, p.code, p.name, p.barcode, p.unit, p.article_number, p.spec, p.color
+       FROM product_items p
+      WHERE p.deleted_at IS NULL
+        AND ${productCond}
+      ORDER BY ${orderExact}
+      LIMIT 20`,
+    productParams,
   )
-  if (!rows.length) return []
-  const groups = new Map()
+  if (!products.length) return []
+
+  const productIds = products.map(p => Number(p.id))
+  const wh = warehouseId ? Number(warehouseId) : null
+  const scope = scopeFilter(scopeWarehouseIds, 'c.warehouse_id')
+  const whCond = wh ? 'AND c.warehouse_id = ?' : ''
+  const containerParams = wh ? [productIds, wh, ...scope.params] : [productIds, ...scope.params]
+
+  const { loadProductBindingsMap } = require('../racks/rack-bindings.service')
+  const [bindingsMap, [rows]] = await Promise.all([
+    loadProductBindingsMap(pool, productIds, scopeWarehouseIds, wh),
+    pool.query(
+      `SELECT c.id, c.barcode, c.container_type, c.product_id, c.warehouse_id, c.location_id,
+              c.remaining_qty, c.initial_qty, c.unit,
+              c.locked_by_task_id,
+              w.name AS warehouse_name,
+              loc.code AS location_code,
+              lt.task_no AS locked_task_no
+       FROM inventory_containers c
+       JOIN inventory_warehouses w ON w.id = c.warehouse_id
+       LEFT JOIN warehouse_locations loc ON loc.id = c.location_id
+       LEFT JOIN warehouse_tasks lt ON lt.id = c.locked_by_task_id
+       WHERE c.product_id IN (?) AND c.status = 1 AND c.deleted_at IS NULL
+         AND (c.is_legacy = 0 OR c.is_legacy IS NULL)
+         ${whCond}
+         ${scope.sql}
+       ORDER BY c.warehouse_id ASC, (loc.code IS NULL) ASC, loc.code ASC, c.id ASC
+       LIMIT 200`,
+      containerParams,
+    ),
+  ])
+
+  const containersByProduct = new Map()
   for (const r of rows) {
-    let g = groups.get(r.product_id)
-    if (!g) {
-      g = {
-        productId:     r.product_id,
-        productCode:   r.product_code,
-        productName:   r.product_name,
-        unit:          r.unit,
-        articleNumber: r.article_number || null,
-        spec:          r.spec || null,
-        color:         r.color || null,
-        totalQty:      0,
-        containers:    [],
-      }
-      groups.set(r.product_id, g)
-    }
-    const qty = Number(r.remaining_qty)
-    g.totalQty = Math.round((g.totalQty + qty) * 100) / 100
-    g.containers.push({
+    const pid = Number(r.product_id)
+    const list = containersByProduct.get(pid) || []
+    list.push({
       containerId:    r.id,
       barcode:        r.barcode,
       warehouseId:    r.warehouse_id,
       warehouseName:  r.warehouse_name,
       locationCode:   r.location_code || null,
-      remainingQty:   qty,
+      remainingQty:   Number(r.remaining_qty),
       containerKind:  Number(r.container_type) === 2 || /^B/i.test(String(r.barcode || '')) ? 'plastic_box' : 'inventory',
       individual:     Number(r.container_type) === 1 && Number(r.initial_qty) === 1,
       lockedByTaskId: r.locked_by_task_id != null ? Number(r.locked_by_task_id) : null,
       lockedByTaskNo: r.locked_task_no || null,
     })
+    containersByProduct.set(pid, list)
   }
-  return [...groups.values()]
+
+  return products.map(p => {
+    const pid = Number(p.id)
+    const containers = containersByProduct.get(pid) || []
+    let totalQty = 0
+    let availableQty = 0
+    let lockedQty = 0
+    for (const c of containers) {
+      totalQty += c.remainingQty
+      if (c.lockedByTaskId != null) lockedQty += c.remainingQty
+      else availableQty += c.remainingQty
+    }
+    const bindings = (bindingsMap.get(pid) || []).map(b => ({
+      id: b.id,
+      warehouseId: b.warehouseId,
+      warehouseName: b.warehouseName,
+      rackId: b.rackId,
+      rackCode: b.rackCode,
+      rackName: b.rackName,
+      rackBarcode: b.rackBarcode,
+      locationId: b.locationId,
+      locationCode: b.locationCode,
+      isPrimary: b.isPrimary,
+    }))
+    return {
+      productId:     pid,
+      productCode:   p.code,
+      productName:   p.name,
+      productBarcode: p.barcode || null,
+      unit:          p.unit || null,
+      articleNumber: p.article_number || null,
+      spec:          p.spec || null,
+      color:         p.color || null,
+      totalQty:      Math.round(totalQty * 100) / 100,
+      availableQty:  Math.round(availableQty * 100) / 100,
+      lockedQty:     Math.round(lockedQty * 100) / 100,
+      bindings,
+      containers,
+    }
+  })
 }
 
 /**
@@ -1599,6 +1746,7 @@ module.exports = {
   getProductByBarcode,
   queryByBarcode,
   queryByLocation,
+  queryByRack,
   queryByProduct,
   queryByProductKeyword,
   assignContainerLocation,

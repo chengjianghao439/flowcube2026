@@ -821,6 +821,108 @@ async function adjustContainerStock(conn, {
 }
 
 /**
+ * 精准按 PDA 实扫来源容器扣减库存（其他出库 / 报废出库专用）：
+ * 杜绝「仓员拿 A 箱、系统 FIFO 扣 B 箱」。
+ * 锁序：始终先锁 inventory_stock 维度，再按 container.id 升序锁目标容器。
+ */
+async function deductFromSpecificContainers(conn, {
+  productId,
+  productName = '该商品',
+  warehouseId,
+  allocations,
+  respectReserved = true,
+}) {
+  const { roundQty } = require('../utils/unitConversion')
+  if (!Array.isArray(allocations) || !allocations.length) {
+    throw new AppError('请至少扫描 1 个来源库存条码', 400, 'SCANS_REQUIRED')
+  }
+  const byContainer = new Map()
+  for (const alloc of allocations) {
+    const cid = Number(alloc.containerId)
+    const q = Number(alloc.qty)
+    if (!Number.isSafeInteger(cid) || cid <= 0) throw new AppError('来源库存条码 ID 无效', 400)
+    assertQtyScale(q, '扣减数量')
+    if (!(q > 0)) throw new AppError('每箱扣减数量必须大于 0', 400, 'INVALID_DEDUCTION_QTY')
+    byContainer.set(cid, roundQty((byContainer.get(cid) || 0) + q))
+  }
+  const containerIds = [...byContainer.keys()].sort((a, b) => a - b)
+  const totalQty = roundQty([...byContainer.values()].reduce((sum, q) => sum + q, 0))
+  await assertQtyPrecision(conn, [
+    { productId, qty: totalQty, label: '出库扣减数量' },
+    ...[...byContainer.values()].map(q => ({ productId, qty: q, label: '单箱扣减数量' })),
+  ])
+
+  await lockStockDimension(conn, productId, warehouseId)
+  const { quantity: before, available } = await getStockProjection(conn, { productId, warehouseId, lock: true })
+  if (respectReserved && available + 1e-9 < totalQty) {
+    throw new AppError(
+      `商品「${productName}」可用库存不足（已扣除销售预留占用），无法出库：可用 ${available}，需要 ${totalQty}`,
+      400,
+    )
+  }
+
+  const [containers] = await conn.query(
+    `SELECT id, barcode, product_id, warehouse_id, status, remaining_qty, unit, container_type,
+            locked_by_task_id, transfer_order_id
+       FROM inventory_containers
+      WHERE id IN (?) AND deleted_at IS NULL
+      ORDER BY id ASC
+      FOR UPDATE`,
+    [containerIds],
+  )
+  const containerMap = new Map(containers.map(c => [Number(c.id), c]))
+  const deducted = []
+
+  for (const cid of containerIds) {
+    const c = containerMap.get(cid)
+    if (!c) throw new AppError(`来源库存条码 #${cid} 不存在或已作废`, 404, 'CONTAINER_NOT_FOUND')
+    if (Number(c.warehouse_id) !== Number(warehouseId)) {
+      throw new AppError(`条码 ${c.barcode} 不属于当前任务仓库，不能扣减`, 409, 'CONTAINER_WAREHOUSE_MISMATCH')
+    }
+    if (Number(c.product_id) !== Number(productId)) {
+      throw new AppError(`条码 ${c.barcode} 不是商品「${productName}」，请核对实物`, 400, 'CONTAINER_PRODUCT_MISMATCH')
+    }
+    if (Number(c.status) !== CONTAINER_STATUS.ACTIVE) {
+      throw new AppError(`条码 ${c.barcode} 当前不在可用在库状态，不能扣减`, 409, 'CONTAINER_NOT_ACTIVE')
+    }
+    if (c.locked_by_task_id != null) {
+      throw new AppError(`条码 ${c.barcode} 正被拣货任务锁定，不能扣减`, 409, 'CONTAINER_LOCKED')
+    }
+    if (c.transfer_order_id != null) {
+      throw new AppError(`条码 ${c.barcode} 正在调拨在途，不能扣减`, 409, 'CONTAINER_IN_TRANSIT')
+    }
+    const take = byContainer.get(cid)
+    const curQty = roundQty(Number(c.remaining_qty))
+    if (curQty + 1e-9 < take) {
+      throw new AppError(`条码 ${c.barcode} 当前余量 ${curQty} 不足扣减 ${take}`, 409, 'CONTAINER_QTY_INSUFFICIENT')
+    }
+    const newQty = roundQty(curQty - take)
+    const newStatus = newQty === 0 ? CONTAINER_STATUS.EMPTY : CONTAINER_STATUS.ACTIVE
+    assertNonNegativeQty(newQty, `containerId=${c.id} barcode=${c.barcode}`)
+    await conn.query(
+      'UPDATE inventory_containers SET remaining_qty = ?, status = ? WHERE id = ?',
+      [newQty, newStatus, c.id],
+    )
+    deducted.push({
+      containerId: Number(c.id),
+      barcode: c.barcode,
+      containerType: Number(c.container_type || 1),
+      taken: take,
+      remainingAfter: newQty,
+      unit: c.unit,
+    })
+  }
+
+  const after = await syncStockFromContainers(conn, productId, warehouseId)
+  return {
+    before,
+    after,
+    primaryDeductContainerId: deducted[0]?.containerId ?? null,
+    deducted,
+  }
+}
+
+/**
  * 锁定容器 — 将容器绑定到指定仓库任务
  *
  * 仅当容器未被锁定、或已被同一任务锁定时成功。
@@ -2069,6 +2171,7 @@ module.exports = {
   lockStockDimensions,
   promotePendingContainerToActive,
   deductFromContainers,
+  deductFromSpecificContainers,
   deductFromTaskLockedContainers,
   syncStockFromContainers,
   getStockProjection,

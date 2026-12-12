@@ -1,5 +1,6 @@
 const { pool } = require('../config/db')
 const AppError = require('../utils/AppError')
+const { effectiveRolePermissions } = require('../constants/warehouseDuties')
 
 /**
  * 登录 JWT 仅含 userId/roleId，权限在 sys_role_permissions。
@@ -24,7 +25,7 @@ async function loadRolePermissions(req, res, next) {
       'SELECT permission FROM sys_role_permissions WHERE role_id=?',
       [key],
     )
-    const permissions = rows.map((r) => r.permission)
+    const permissions = effectiveRolePermissions(key, req.user.roleCode, rows.map(r => r.permission))
     requestPermissions.set(req, { roleId: key, permissions })
     req.user.permissions = permissions
     next()

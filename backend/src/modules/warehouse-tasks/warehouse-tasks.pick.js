@@ -1,3 +1,4 @@
+const { autoAssignAfterCommit } = require('./warehouse-tasks.sorting-bin')
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
@@ -79,7 +80,7 @@ async function lockPickingSales(conn, saleIds) {
 }
 
 /** 拣货完成后推进任务，调用方须已锁定需同步的关联销售单。 */
-async function readyToShipWithinTransaction(conn, id, { requestKey, userId, scopeWarehouseIds = null, pdaWarehouseId = null, lockedSaleId = null } = {}) {
+async function readyToShipWithinTransaction(conn, id, { requestKey, userId, scopeWarehouseIds = null, pdaWarehouseId = null, lockedSaleId = null, onSorting } = {}) {
   const taskRow = await lockStatusRow(conn, {
     table: 'warehouse_tasks',
     id,
@@ -213,11 +214,14 @@ async function readyToShipWithinTransaction(conn, id, { requestKey, userId, scop
       resourceId: id,
     })
   }
+  if (payload.status === WT_STATUS.SORTING) onSorting?.(taskRow.warehouse_id)
   return payload
 }
 
 async function readyToShip(id, { requestKey, userId, scopeWarehouseIds = null, pdaWarehouseId = null } = {}) {
   const conn = await pool.getConnection()
+  let queueWarehouse
+  let payload
   try {
     // 在事务前定位销售单，避免加锁等待前建立一致性读快照。
     const [[identity]] = await conn.query(
@@ -229,15 +233,19 @@ async function readyToShip(id, { requestKey, userId, scopeWarehouseIds = null, p
     await conn.beginTransaction()
     // 与销售改单、取消、出库使用相同的销售单 → 仓库任务锁序。
     await lockPickingSales(conn, [saleId])
-    const payload = await readyToShipWithinTransaction(conn, id, { requestKey, userId, scopeWarehouseIds, pdaWarehouseId, lockedSaleId: saleId })
+    payload = await readyToShipWithinTransaction(conn, id, {
+      requestKey, userId, scopeWarehouseIds, pdaWarehouseId, lockedSaleId: saleId,
+      onSorting: warehouseId => { queueWarehouse = warehouseId },
+    })
     await conn.commit()
-    return payload
   } catch (e) {
     await conn.rollback()
     throw e
   } finally {
     conn.release()
   }
+  if (queueWarehouse) await autoAssignAfterCommit([queueWarehouse], 'auto_after_pick_done')
+  return payload
 }
 
 /**

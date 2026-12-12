@@ -122,7 +122,7 @@ export default function PdaLocationSuggestions({
                 {loc.locationCode || '无库位'}
               </span>
               {loc.recommended && (
-                <span className="shrink-0 rounded-md bg-primary/10 px-1.5 py-0.5 text-xs font-medium text-primary">
+                <span className="shrink-0 rounded-md bg-primary/10 px-1.5 py-0.5 text-xs font-medium text-info-ink">
                   推荐
                 </span>
               )}

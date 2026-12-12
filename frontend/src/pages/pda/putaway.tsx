@@ -4,7 +4,7 @@
  * - /pda/putaway/:id：扫库存条码 → 扫库位条码或输入库位编码 → 调用 POST /inbound-tasks/:id/putaway，
  *   并展示当前收货单的待上架容器清单与进度。
  */
-import { ArrowUpFromLine, CircleCheck, Hourglass, MapPin, ScanLine } from 'lucide-react'
+import { ArrowUpFromLine, CircleCheck, Hourglass, MapPin } from 'lucide-react'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -22,13 +22,15 @@ import { usePdaFlow } from '@/hooks/usePdaFlow'
 import PdaFlowSteps from '@/components/pda/PdaFlowSteps'
 import PdaFlash from '@/components/pda/PdaFlash'
 import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
-import { makePutawayFlow, type PutawayFlowContext } from '@/flows/putawayFlow'
+import { formatPutawaySuggestionSource, makePutawayFlow, type PutawayFlowContext } from '@/flows/putawayFlow'
 import { parseBarcode } from '@/utils/barcode'
 import { formatPdaInventoryError } from '@/utils/displayFormatters'
 import { qty as formatQty } from '@/lib/format'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
+import { usePdaWriteAccess } from '@/hooks/usePdaWriteAccess'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
 import PdaInboundReceiptNotice from '@/components/pda/PdaInboundReceiptNotice'
 import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
@@ -36,6 +38,7 @@ import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
 function PutawaySelectStep() {
   const navigate = useNavigate()
   const isOnline = useNetworkStatus() === 'online'
+  const canPutaway = usePdaWriteAccess(PERMISSIONS.INBOUND_PUTAWAY_EXECUTE)
   const { flash, ok, err } = usePdaFeedback()
   const [scanning, setScanning] = useState(false)
 
@@ -141,14 +144,22 @@ function PutawaySelectStep() {
         </div>
       </div>
 
-      <PdaBottomBar>
-        <PdaScanner
-          onScan={handleBlindScan}
-          placeholder="直接扫描待上架库存条码（I…）"
-          disabled={scanning}
-          busy={scanning}
-        />
-      </PdaBottomBar>
+      {canPutaway ? (
+        <PdaBottomBar>
+          <PdaScanner
+            onScan={handleBlindScan}
+            placeholder="直接扫描待上架库存条码（I…）"
+            disabled={scanning}
+            busy={scanning}
+          />
+        </PdaBottomBar>
+      ) : (
+        <div className="mx-auto w-full max-w-md px-4 pb-6">
+          <p className="rounded-xl border border-border bg-muted/40 px-3 py-2 text-center text-xs text-muted-foreground">
+            当前为同仓只读查看模式，具备上架权限的仓员可扫码上架。
+          </p>
+        </div>
+      )}
     </div>
   )
 }
@@ -156,12 +167,16 @@ function PutawaySelectStep() {
 function PutawayRunner({ taskId, task }: { taskId: number; task: InboundTask }) {
   const navigate = useNavigate()
   const qc = useQueryClient()
+  const canPutaway = usePdaWriteAccess(PERMISSIONS.INBOUND_PUTAWAY_EXECUTE)
   const { warn, err, flash } = usePdaFeedback()
   const resetScanner = useRef<(() => void) | null>(null)
   const { data: containersData } = useQuery({
     queryKey: ['pda-inbound-task-containers', taskId],
     queryFn: () => getInboundTaskContainersApi(taskId, { skipGlobalError: true }),
     enabled: taskId > 0,
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
   })
   const putawayAction = useCriticalPdaAction<void>({
     action: `inbound.putaway.${taskId}`,
@@ -277,9 +292,13 @@ function PutawayRunner({ taskId, task }: { taskId: number; task: InboundTask }) 
   const waitingContainers = containersData ? waitingList.length : (task.putawaySummary?.waitingContainers ?? 0)
   const storedContainers = containersData ? storedList.length : (task.putawaySummary?.storedContainers ?? 0)
   const totalContainers = waitingContainers + storedContainers
-  const progressPct = totalContainers > 0 ? Math.min(100, Math.round((storedContainers / totalContainers) * 100)) : 0
   const suggestedLocations = engine.context.suggestedLocations ?? []
   const primarySuggestion = suggestedLocations[0] ?? null
+  const primarySuggestionSource = formatPutawaySuggestionSource(primarySuggestion)
+  const boundRacks = engine.context.boundRacks ?? []
+  const boundRackWithoutLocations = boundRacks.length > 0
+    && engine.context.suggestionStrategy !== 'bound_location'
+    && engine.context.suggestionStrategy !== 'bound_rack'
   const receivedItems = useMemo(
     () => (task.items ?? []).filter(item => (item.receivedQty ?? 0) > 0),
     [task.items],
@@ -290,10 +309,12 @@ function PutawayRunner({ taskId, task }: { taskId: number; task: InboundTask }) 
       <PdaHeader
         title="扫码上架"
         subtitle={task.taskNo ? `${task.taskNo}${task.warehouseName ? ` · ${task.warehouseName}` : ''}` : `任务 #${taskId}`}
-        backLabel="← 扫码上架"
+        progress={totalContainers > 0 ? { current: storedContainers, total: totalContainers, label: '本单上架进度' } : undefined}
+        backLabel="← 上架列表"
         onBack={() => navigate('/pda/putaway')}
         right={<span className="text-xs tabular-nums text-muted-foreground">待上架 {waitingContainers} 箱</span>}
       />
+      <PdaFlowSteps steps={flowDef.steps} currentId={engine.stepId} />
 
       <div className="flex-1 overflow-y-auto">
         <div className="max-w-md mx-auto px-4 py-3 w-full space-y-3">
@@ -317,32 +338,6 @@ function PutawayRunner({ taskId, task }: { taskId: number; task: InboundTask }) 
             onClear={() => putawayAction.clearPending()}
             onDismissError={() => putawayAction.clearError()}
           />
-          <PdaFlowSteps steps={flowDef.steps} currentId={engine.stepId} />
-
-          {/* 上架进度概览：消除初始空白区，随时明确待上架箱数 */}
-          <PdaCard className="space-y-2.5">
-            <div className="grid grid-cols-2 gap-3 tabular-nums">
-              <div className="rounded-xl bg-primary/[0.06] px-3 py-2">
-                <p className="text-xs text-muted-foreground">待上架箱数</p>
-                <p className="mt-0.5 text-2xl font-black text-primary">{waitingContainers}<span className="ml-1 text-xs font-medium text-muted-foreground">箱</span></p>
-              </div>
-              <div className="rounded-xl bg-muted/40 px-3 py-2">
-                <p className="text-xs text-muted-foreground">已上架箱数</p>
-                <p className="mt-0.5 text-2xl font-black text-foreground">{storedContainers}<span className="ml-1 text-xs font-medium text-muted-foreground">箱</span></p>
-              </div>
-            </div>
-            {totalContainers > 0 && (
-              <div className="space-y-1">
-                <div className="flex items-center justify-between text-xs tabular-nums text-muted-foreground">
-                  <span>本单上架进度</span>
-                  <span>已上架 {storedContainers} / 共 {totalContainers} 箱 ({progressPct}%)</span>
-                </div>
-                <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
-                  <div className={`h-full rounded-full transition-all motion-reduce:transition-none ${progressPct >= 100 ? 'bg-success' : 'bg-primary'}`} style={{ width: `${progressPct}%` }} />
-                </div>
-              </div>
-            )}
-          </PdaCard>
 
           {engine.stepId === 'scan-location' ? (
             <div className="space-y-3">
@@ -381,9 +376,20 @@ function PutawayRunner({ taskId, task }: { taskId: number; task: InboundTask }) 
                 )
               })()}
               <PdaCard active className="space-y-2.5">
-                <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
-                  <MapPin className="h-4 w-4 shrink-0 text-primary" />
-                  <span>{primarySuggestion ? '推荐目标库位' : '目标库位'}</span>
+                <div className="flex items-center justify-between gap-2 text-xs font-medium text-muted-foreground">
+                  <div className="flex items-center gap-2">
+                    <MapPin className="h-4 w-4 shrink-0 text-primary" />
+                    <span>{primarySuggestion ? '推荐目标库位' : '目标库位'}</span>
+                  </div>
+                  {primarySuggestionSource && (
+                    <span className={`rounded-md px-2 py-0.5 text-xs font-semibold ${
+                      primarySuggestion?.source?.startsWith('bound_')
+                        ? 'bg-primary/10 text-primary'
+                        : 'bg-muted text-muted-foreground'
+                    }`}>
+                      {primarySuggestionSource}
+                    </span>
+                  )}
                 </div>
                 {primarySuggestion ? (
                   <div className="space-y-2">
@@ -404,47 +410,37 @@ function PutawayRunner({ taskId, task }: { taskId: number; task: InboundTask }) 
                 ) : (
                   <p className="text-sm font-medium text-foreground">暂无指定推荐库位，请扫本仓可用库位</p>
                 )}
+                {boundRackWithoutLocations && (
+                  <p className="rounded-xl border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning-ink">
+                    该商品已绑定货架 {boundRacks.map(r => r.rackCode).join(' / ')}，但对应货架暂无启用库位，当前已回落至备选推荐。
+                  </p>
+                )}
                 <p className="text-xs text-muted-foreground">
                   使用本仓的库位标签（如 R000123），也可手动输入库位编码。
                 </p>
               </PdaCard>
             </div>
-          ) : (
-            <PdaCard className="space-y-2.5">
-              <div className="flex items-start gap-2.5">
-                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary">
-                  <ScanLine className="h-4 w-4" />
-                </span>
-                <div className="min-w-0">
-                  <p className="text-sm font-semibold text-foreground">{engine.currentStep.label}</p>
-                  <p className="mt-0.5 text-xs text-muted-foreground">
-                    先扫待上架箱上的库存条码，再按提示扫描目标库位条码或输入库位编码完成上架。
-                  </p>
-                </div>
-              </div>
-              {!containersData && receivedItems.length > 0 && (
-                <div className="border-t border-border pt-2.5 space-y-2">
-                  <p className="text-xs font-medium text-muted-foreground">本单已收待上架商品</p>
-                  <div className="space-y-1.5">
-                    {receivedItems.map((item) => (
-                      <div key={item.id} className="flex items-center justify-between gap-2 rounded-xl bg-muted/30 px-3 py-2 text-xs">
-                        <div className="min-w-0 flex-1">
-                          {item.productName || item.productCode ? (
-                            <PdaProductIdentity code={item.productCode} name={item.productName} view="overview" />
-                          ) : (
-                            <p className="font-medium text-foreground">商品 #{item.productId}</p>
-                          )}
-                        </div>
-                        <span className="shrink-0 font-semibold tabular-nums text-foreground">
-                          已收 {item.receivedQty}{item.unit ? ` ${item.unit}` : ''}
-                        </span>
-                      </div>
-                    ))}
+          ) : (!containersData && receivedItems.length > 0 ? (
+            <PdaCard className="space-y-2">
+              <p className="text-xs font-medium text-muted-foreground">本单已收待上架商品</p>
+              <div className="space-y-1.5">
+                {receivedItems.map((item) => (
+                  <div key={item.id} className="flex items-center justify-between gap-2 rounded-xl bg-muted/30 px-3 py-2 text-xs">
+                    <div className="min-w-0 flex-1">
+                      {item.productName || item.productCode ? (
+                        <PdaProductIdentity code={item.productCode} name={item.productName} view="overview" />
+                      ) : (
+                        <p className="font-medium text-foreground">商品 #{item.productId}</p>
+                      )}
+                    </div>
+                    <span className="shrink-0 font-semibold tabular-nums text-foreground">
+                      已收 {item.receivedQty}{item.unit ? ` ${item.unit}` : ''}
+                    </span>
                   </div>
-                </div>
-              )}
+                ))}
+              </div>
             </PdaCard>
-          )}
+          ) : null)}
 
           {/*
             偏离推荐库位需要「同一库位连扫两次」确认，此前只弹一条一闪而过的提示，
@@ -485,19 +481,27 @@ function PutawayRunner({ taskId, task }: { taskId: number; task: InboundTask }) 
         </div>
       </div>
 
-      <PdaBottomBar>
-        {(flash ?? engine.flash) && (
-          <PdaFlash flash={flash ?? engine.flash} inline />
-        )}
-        <PdaScanner
-          key={engine.stepId}
-          allowIntentionalRepeat={engine.stepId === 'scan-location' && !!engine.context.deviationArmedCode}
-          onScan={engine.scan}
-          placeholder={engine.currentStep.placeholder}
-          disabled={engine.scanning || putawayAction.submitBlocked}
-          busy={engine.scanning}
-        />
-      </PdaBottomBar>
+      {canPutaway ? (
+        <PdaBottomBar>
+          {(flash ?? engine.flash) && (
+            <PdaFlash flash={flash ?? engine.flash} inline />
+          )}
+          <PdaScanner
+            key={engine.stepId}
+            allowIntentionalRepeat={engine.stepId === 'scan-location' && !!engine.context.deviationArmedCode}
+            onScan={engine.scan}
+            placeholder={engine.currentStep.placeholder}
+            disabled={engine.scanning || putawayAction.submitBlocked}
+            busy={engine.scanning}
+          />
+        </PdaBottomBar>
+      ) : (
+        <div className="mx-auto w-full max-w-md px-4 pb-6">
+          <p className="rounded-xl border border-border bg-muted/40 px-3 py-2 text-center text-xs text-muted-foreground">
+            当前为同仓只读查看模式，具备上架权限的仓员可扫码上架。
+          </p>
+        </div>
+      )}
     </div>
   )
 }
@@ -511,6 +515,9 @@ export default function PdaPutawayPage() {
     queryKey: ['pda-inbound-task', taskId],
     queryFn: () => getInboundTaskByIdApi(taskId),
     enabled: taskId > 0,
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
   })
 
   if (!taskId) {

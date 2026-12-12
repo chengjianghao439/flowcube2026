@@ -1,4 +1,4 @@
-import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
+import PdaReturnContainerInfo, { PdaReturnQuantity } from '@/components/pda/PdaReturnContainerInfo'
 /**
  * PDA 拣货退回 — 销售单在拣货中/待分拣被取消后，已拣容器的逆向归还
  * 路由：/pda/cancel-return（任务池列表）、/pda/cancel-return/:id（逐容器扫码归还）
@@ -26,6 +26,8 @@ import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaFlash from '@/components/pda/PdaFlash'
 import { PdaEmptyCard, PdaListSkeleton, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
+import { usePdaWriteAccess } from '@/hooks/usePdaWriteAccess'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import { useKitOperation } from '@/hooks/useKitOperation'
 import { captureKitReadOwner, assertKitReadOwner } from '@/hooks/useKits'
 import { usePendingRequests } from '@/hooks/usePendingRequests'
@@ -103,6 +105,7 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
   const [target, setTarget] = useState<CancelReturnContainer | null>(null)
   const [scanning, setScanning] = useState(false)
   const { flash, ok, err } = usePdaFeedback()
+  const canCancelReturn = usePdaWriteAccess(PERMISSIONS.WAREHOUSE_TASK_CANCEL_RETURN)
 
   const [owner] = useState(captureKitReadOwner)
   const { data: detail, isLoading, isFetching, isError, refetch } = usePdaCancelReturnDetail(taskId, owner)
@@ -321,11 +324,13 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
       />
       <PdaFlash flash={flash} />
 
-      <div className="w-full border-b border-border bg-muted/40">
-        <div className="mx-auto flex max-w-md flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs">
+      <PdaFlowSteps steps={CANCEL_RETURN_STEPS} currentId={step} />
+
+      <div className="max-w-md mx-auto flex-1 px-4 py-3.5 pb-6 space-y-3 w-full overflow-y-auto">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-border bg-card px-3.5 py-2.5 text-xs">
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
             {detail.warehouseName && (
-              <span className="rounded-md bg-primary/10 px-2 py-0.5 font-semibold text-primary">
+              <span className="rounded-md bg-primary/10 px-2 py-0.5 font-semibold text-info-ink">
                 {detail.warehouseName}
               </span>
             )}
@@ -337,11 +342,6 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
             待归还 {detail.containers.length}{detail.packages.length > 0 ? ` · 待拆箱 ${detail.packages.length}` : ''}
           </span>
         </div>
-      </div>
-
-      <PdaFlowSteps steps={CANCEL_RETURN_STEPS} currentId={step} />
-
-      <div className="max-w-md mx-auto flex-1 px-4 py-3.5 pb-6 space-y-3 w-full overflow-y-auto">
         {recoveryUI}
 
         {target && step === 'scan-location' && (
@@ -378,16 +378,7 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
                   : '原库位缺失，请扫本仓任意可用库位条码放回'}
               </p>
             </div>
-            <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
-              <span className="text-muted-foreground">归还数量</span>
-              {target.quantitySource === 'active_pick' ? (
-                <span className="font-semibold text-primary">
-                  本任务应归还 {target.taskReturnQty} · 条码账面 {target.remainingQty}
-                </span>
-              ) : (
-                <span className="font-bold text-primary">{target.qty}</span>
-              )}
-            </div>
+            <PdaReturnQuantity container={target} />
           </div>
         )}
 
@@ -422,33 +413,7 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
                           isSelected ? 'border-primary/50 bg-primary/5' : 'border-border bg-muted/20'
                         }`}
                       >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0 flex-1 space-y-1">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="font-mono text-sm font-bold text-foreground [overflow-wrap:anywhere]">
-                                {c.barcode}
-                              </span>
-                              {c.suggestedLocationCode && (
-                                <span className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
-                                  原库位 {c.suggestedLocationCode}
-                                </span>
-                              )}
-                            </div>
-                            {c.productName && (
-                              <PdaProductIdentity name={c.productName} view="detail" />
-                            )}
-                          </div>
-                          <div className="shrink-0 text-right tabular-nums">
-                            {c.quantitySource === 'active_pick' ? (
-                              <>
-                                <p className="text-xs font-bold text-primary">本任务应归还 {c.taskReturnQty}</p>
-                                <p className="text-xs text-muted-foreground">条码账面 {c.remainingQty}</p>
-                              </>
-                            ) : (
-                              <span className="text-xs font-bold text-primary">数量 {c.qty}</span>
-                            )}
-                          </div>
-                        </div>
+                        <PdaReturnContainerInfo container={c} />
                       </div>
                     )
                   })}
@@ -485,15 +450,23 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
           </>
         )}
       </div>
-      <PdaBottomBar>
-        <PdaScanner
-          onScan={handleScan}
-          placeholder={step === 'scan-location' ? `扫描原库位条码确认放回：${target?.suggestedLocationCode ?? ''}` : '扫描待归还库存条码或待拆箱箱子条码'}
-          busy={scanning}
-          disabled={scanning || blocked}
-          onDuplicate={() => err('重复扫码，请稍候')}
-        />
-      </PdaBottomBar>
+      {canCancelReturn ? (
+        <PdaBottomBar>
+          <PdaScanner
+            onScan={handleScan}
+            placeholder={step === 'scan-location' ? `扫描原库位条码确认放回：${target?.suggestedLocationCode ?? ''}` : '扫描待归还库存条码或待拆箱箱子条码'}
+            busy={scanning}
+            disabled={scanning || blocked}
+            onDuplicate={() => err('重复扫码，请稍候')}
+          />
+        </PdaBottomBar>
+      ) : (
+        <div className="mx-auto w-full max-w-md px-4 pb-6">
+          <p className="rounded-xl border border-border bg-muted/40 px-3 py-2 text-center text-xs text-muted-foreground">
+            当前为同仓只读查看模式，具备拣货退回权限的仓员可扫码归还。
+          </p>
+        </div>
+      )}
     </div>
   )
 }

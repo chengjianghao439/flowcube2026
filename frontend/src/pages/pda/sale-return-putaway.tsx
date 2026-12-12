@@ -13,6 +13,8 @@ import PdaFlowSteps from '@/components/pda/PdaFlowSteps'
 import { PdaTaskState } from '@/components/pda/PdaTaskState'
 import { PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
+import { usePdaWriteAccess } from '@/hooks/usePdaWriteAccess'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
 import {
@@ -40,6 +42,7 @@ export default function PdaSaleReturnPutawayPage() {
   const taskId = Number(id)
   const nav = useNavigate()
   const { flash, ok, err, warn } = usePdaFeedback()
+  const canExecuteReturn = usePdaWriteAccess(PERMISSIONS.RETURN_ORDER_EXECUTE)
   const [step, setStep] = useState<'container' | 'location'>('container')
   const [containerId, setContainerId] = useState<number | null>(null)
   const [containerBarcode, setContainerBarcode] = useState('')
@@ -67,6 +70,9 @@ export default function PdaSaleReturnPutawayPage() {
     queryKey: ['pda-return-task', taskId],
     queryFn: () => getReturnTaskByIdApi(taskId),
     enabled: !!taskId,
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
     refetchInterval: isOnline ? 10_000 : false,
   })
 
@@ -201,7 +207,6 @@ export default function PdaSaleReturnPutawayPage() {
       remaining: roundQuantity(sum.remaining + Math.max(0, roundQuantity(qualified - Number(item.putawayQty)))),
     }
   }, { expected: 0, qualified: 0, putaway: 0, rejected: 0, remaining: 0 })
-  const putawayPct = totals.qualified > 0 ? Math.min(100, Math.round((totals.putaway / totals.qualified) * 100)) : 0
   const itemByProductId = new Map((task.items ?? []).map(item => [item.productId, item]))
   const pendingContainers = task.pendingPutawayContainers ?? []
   const scannedContainer = containerId != null
@@ -233,32 +238,38 @@ export default function PdaSaleReturnPutawayPage() {
       <PdaHeader
         title="退货上架"
         subtitle={task.taskNo}
+        progress={totals.qualified > 0 ? { current: totals.putaway, total: totals.qualified, label: '上架进度' } : undefined}
         onBack={() => nav('/pda/sale-return')}
         right={<PdaRefreshButton loading={isFetching} onRefresh={() => { void refetch() }} />}
       />
       <PdaFlash flash={flash} />
 
-      <div className="w-full border-b border-border bg-muted/40">
-        <div className="mx-auto flex max-w-md flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs">
-          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-            {task.warehouseName && (
-              <span className="rounded-md bg-primary/10 px-2 py-0.5 font-semibold text-primary">
-                {task.warehouseName}
-              </span>
-            )}
-            <span className="font-medium text-foreground [overflow-wrap:anywhere]">
-              {task.partyName || task.returnNo}
-            </span>
-          </div>
-          <span className="shrink-0 font-medium tabular-nums text-muted-foreground">
-            已上 {formatQty(totals.putaway)} / {formatQty(totals.qualified)}
-          </span>
-        </div>
-      </div>
-
       <PdaFlowSteps steps={PUTAWAY_STEPS} currentId={step} />
 
       <div className="flex-1 overflow-y-auto px-4 py-3.5 max-w-md mx-auto w-full space-y-3">
+        <div className="space-y-1 rounded-2xl border border-border bg-card px-3.5 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+              {task.warehouseName && (
+                <span className="rounded-md bg-primary/10 px-2 py-0.5 font-semibold text-info-ink">
+                  {task.warehouseName}
+                </span>
+              )}
+              <span className="font-medium text-foreground [overflow-wrap:anywhere]">
+                {task.partyName || task.returnNo}
+              </span>
+            </div>
+            <span className="shrink-0 font-medium tabular-nums text-muted-foreground">
+              已上架 {formatQty(totals.putaway)} · 待上架 {formatQty(totals.remaining)}
+            </span>
+          </div>
+          <p className="tabular-nums text-muted-foreground">
+            应收 {formatQty(totals.expected)}
+            {totals.rejected > 0 && (
+              <span className="ml-2 font-medium text-warning-ink">· 拒收 {formatQty(totals.rejected)}</span>
+            )}
+          </p>
+        </div>
         {recoveryNotice}
 
         {containerBarcode && (
@@ -305,7 +316,7 @@ export default function PdaSaleReturnPutawayPage() {
                 <MapPin className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
                 <span>推荐目标库位</span>
               </span>
-              <span className="rounded-md bg-primary/10 px-2 py-0.5 font-medium text-primary">
+              <span className="rounded-md bg-primary/10 px-2 py-0.5 font-medium text-info-ink">
                 {suggestion.strategy === 'same_product' ? '同品聚集' : '推荐空库位'}
               </span>
             </div>
@@ -330,38 +341,6 @@ export default function PdaSaleReturnPutawayPage() {
           </PdaCard>
         )}
 
-        {/* 上架进度摘要卡 */}
-        <PdaCard padding="sm" className="space-y-2.5">
-          <div className="flex items-center justify-between gap-2 text-xs">
-            <span className="font-semibold text-foreground">上架进度</span>
-            <span className="font-semibold tabular-nums text-primary">{putawayPct}%</span>
-          </div>
-          <div className="h-1.5 rounded-full bg-muted">
-            <div
-              className={`h-1.5 rounded-full transition-all motion-reduce:transition-none ${putawayPct >= 100 ? 'bg-success' : 'bg-primary'}`}
-              style={{ width: `${putawayPct}%` }}
-            />
-          </div>
-          <div className="grid grid-cols-4 gap-2 pt-0.5 text-center tabular-nums">
-            <div className="rounded-xl bg-primary/10 py-1.5 px-1">
-              <p className="text-xs text-primary/80">待上架</p>
-              <p className="mt-0.5 text-sm font-bold text-primary">{formatQty(totals.remaining)}</p>
-            </div>
-            <div className="rounded-xl bg-success/10 py-1.5 px-1">
-              <p className="text-xs text-success-ink/80">已上架</p>
-              <p className="mt-0.5 text-sm font-bold text-success-ink">{formatQty(totals.putaway)}</p>
-            </div>
-            <div className="rounded-xl bg-muted/60 py-1.5 px-1">
-              <p className="text-xs text-muted-foreground">应收</p>
-              <p className="mt-0.5 text-sm font-bold text-foreground">{formatQty(totals.expected)}</p>
-            </div>
-            <div className={`rounded-xl py-1.5 px-1 ${totals.rejected > 0 ? 'bg-warning/10' : 'bg-muted/60'}`}>
-              <p className={`text-xs ${totals.rejected > 0 ? 'text-warning-ink/80' : 'text-muted-foreground'}`}>拒收</p>
-              <p className={`mt-0.5 text-sm font-bold ${totals.rejected > 0 ? 'text-warning-ink' : 'text-muted-foreground'}`}>{formatQty(totals.rejected)}</p>
-            </div>
-          </div>
-        </PdaCard>
-
         {pendingContainers.length > 0 && (
           <section aria-label="待上架库存条码" className="space-y-2">
             <div className="flex items-center justify-between px-1 text-xs">
@@ -382,7 +361,7 @@ export default function PdaSaleReturnPutawayPage() {
                             {container.barcode}
                           </span>
                           {isSelected && (
-                            <span className="rounded-md bg-primary/10 px-1.5 py-0.5 text-xs font-medium text-primary">
+                            <span className="rounded-md bg-primary/10 px-1.5 py-0.5 text-xs font-medium text-info-ink">
                               当前已扫
                             </span>
                           )}
@@ -397,8 +376,8 @@ export default function PdaSaleReturnPutawayPage() {
                         )}
                       </div>
                       <div className="shrink-0 rounded-xl bg-primary/10 px-2.5 py-1.5 text-center tabular-nums">
-                        <p className="text-xs text-primary/80">待上架</p>
-                        <p className="text-base font-black leading-tight text-primary">
+                        <p className="text-xs text-info-ink">待上架</p>
+                        <p className="text-base font-black leading-tight text-info-ink">
                           {formatQty(container.qty)}
                           {itemMeta?.unit && <span className="ml-0.5 text-xs font-semibold">{itemMeta.unit}</span>}
                         </p>
@@ -412,14 +391,22 @@ export default function PdaSaleReturnPutawayPage() {
         )}
       </div>
 
-      <PdaBottomBar>
-        <PdaScanner
-          onScan={handleScan}
-          allowIntentionalRepeat={step === 'location' && Boolean(deviationArmedCode)}
-          disabled={scanning || putawayAction.submitBlocked || task.status !== RETURN_TASK_STATUS.WAITING_PUTAWAY}
-          placeholder={step === 'container' ? '扫描库存条码…' : '扫描库位条码或输入库位编码…'}
-        />
-      </PdaBottomBar>
+      {canExecuteReturn ? (
+        <PdaBottomBar>
+          <PdaScanner
+            onScan={handleScan}
+            allowIntentionalRepeat={step === 'location' && Boolean(deviationArmedCode)}
+            disabled={scanning || putawayAction.submitBlocked || task.status !== RETURN_TASK_STATUS.WAITING_PUTAWAY}
+            placeholder={step === 'container' ? '扫描库存条码…' : '扫描库位条码或输入库位编码…'}
+          />
+        </PdaBottomBar>
+      ) : (
+        <div className="mx-auto w-full max-w-md px-4 pb-6">
+          <p className="rounded-xl border border-border bg-muted/40 px-3 py-2 text-center text-xs text-muted-foreground">
+            当前为同仓只读查看模式，具备销售退货执行权限的仓员可扫码上架。
+          </p>
+        </div>
+      )}
     </div>
   )
 }

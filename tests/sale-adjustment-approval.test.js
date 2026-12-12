@@ -92,7 +92,7 @@ test('改单申请差异快照：准确识别增量、减量、新增、删除�
   )
 })
 
-test('契约守卫：执行期改单严禁绕过 PDA 同意，且申请与审批路由具备完整权限与 PDA 会话门禁', () => {
+test('契约守卫：执行期改单严禁绕过 PDA 现场回报与 ERP 确认，且路由具备完整权限与 PDA 会话门禁', () => {
   const adjustCmdSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/sale/sale.adjust-command.js'), 'utf8')
   assert.ok(adjustCmdSrc.includes('SALE_ADJUSTMENT_APPROVAL_REQUIRED'), '执行期直调改单必须抛出 SALE_ADJUSTMENT_APPROVAL_REQUIRED')
   assert.ok(adjustCmdSrc.includes('approvedByPdaRequest !== true'), '必须严格校验内部 approvedByPdaRequest === true')
@@ -102,10 +102,19 @@ test('契约守卫：执行期改单严禁绕过 PDA 同意，且申请与审批
 
   const saleRoutesSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/sale/sale.routes.js'), 'utf8')
   assert.ok(saleRoutesSrc.includes("'/:id/adjustment-requests'"), 'sale.routes.js 应注册改单申请查询与提交路由')
-  assert.ok(saleRoutesSrc.includes("'/:id/adjustment-requests/:requestId/cancel'"), 'sale.routes.js 应注册撤回改单申请路由')
+  assert.ok(saleRoutesSrc.includes("'/:id/adjustment-requests/:requestId/confirm'"), 'sale.routes.js 应注册 ERP 确认改单生效路由')
+  assert.ok(saleRoutesSrc.includes("'/:id/adjustment-requests/:requestId/cancel'"), 'sale.routes.js 应注册撤回/终止改单申请路由')
 
   const wtRoutesSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/warehouse-tasks/warehouse-tasks.routes.js'), 'utf8')
-  assert.ok(wtRoutesSrc.includes("'/adjustment-requests/pending'"), 'warehouse-tasks.routes.js 应注册待审批改单申请列表路由')
-  assert.ok(wtRoutesSrc.includes("'/adjustment-requests/:requestId/approve'") && wtRoutesSrc.includes('pdaOnly') && wtRoutesSrc.includes('pdaSessionRequired()'), 'PDA 同意改单申请路由必须挂 pdaOnly 与 pdaSessionRequired')
-  assert.ok(wtRoutesSrc.includes("'/adjustment-requests/:requestId/reject'"), 'warehouse-tasks.routes.js 应注册拒绝改单申请路由')
+  assert.ok(wtRoutesSrc.includes("'/adjustment-requests/pending'"), 'warehouse-tasks.routes.js 应注册待核查改单申请列表路由')
+  assert.ok(
+    wtRoutesSrc.includes("'/adjustment-requests/:requestId/report-intercept'")
+    && wtRoutesSrc.includes('requirePdaExecution')
+    && wtRoutesSrc.includes('pdaOnly')
+    && wtRoutesSrc.includes('pdaSessionRequired()'),
+    'PDA 回报截停路由必须挂 requirePdaExecution、pdaOnly 与 pdaSessionRequired',
+  )
+
+  const adjReqSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/sale/sale.adjustment-requests.js'), 'utf8')
+  assert.ok(adjReqSrc.includes('ADJUSTMENT_PDA_DECISION_MOVED'), '旧 PDA 批准/拒绝接口必须返回 410 ADJUSTMENT_PDA_DECISION_MOVED')
 })

@@ -29,12 +29,15 @@ import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
 import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
 import PdaDoneView from '@/components/pda/PdaDoneView'
 import PdaLocationSuggestions from '@/components/pda/PdaLocationSuggestions'
-import PdaShortageDialog from '@/components/pda/PdaShortageDialog'
+import PdaShortageDialog, { PdaShortageButton } from '@/components/pda/PdaShortageDialog'
 import { PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { Button } from '@/components/ui/button'
 import { useOfflineScan } from '@/hooks/useOfflineScan'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
+import { useNetworkStatus } from '@/hooks/useNetworkStatus'
+import { usePdaWriteAccess } from '@/hooks/usePdaWriteAccess'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
 import { createRequestKey } from '@/lib/requestKey'
 import { qty as formatQty } from '@/lib/format'
@@ -151,7 +154,7 @@ function OrderPickRow({
                 ? 'bg-success/15 text-success-ink'
                 : active
                   ? 'bg-primary text-primary-foreground'
-                  : 'bg-primary/10 text-primary'
+                  : 'bg-primary/10 text-info-ink'
             }`}
           >
             {done ? '已拣齐' : `余 ${formatQty(line.remaining)} ${unit}`}
@@ -196,6 +199,8 @@ export default function PdaPickingSkuPage() {
   const { productId: rawProductId } = useParams<{ productId: string }>()
   const productId = Number(rawProductId) || 0
   const qc = useQueryClient()
+  const isOnline = useNetworkStatus() === 'online'
+  const canPick = usePdaWriteAccess(PERMISSIONS.WAREHOUSE_TASK_PICK)
   const { flash, ok, err, warn } = usePdaFeedback()
   const onLogFailure = useCallback((error: unknown) => {
     err(formatPdaActionError(error, '扫码日志保存失败，请稍后重试'))
@@ -314,7 +319,10 @@ export default function PdaPickingSkuPage() {
     queryKey: ['pda-sku-pick-detail', productId],
     queryFn: () => getMySkuPickDetailApi(productId),
     enabled: productId > 0,
-    refetchOnWindowFocus: false,
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
+    refetchInterval: isOnline && productId > 0 ? 5_000 : false,
   })
 
   const lines = useMemo(() => detail?.lines ?? [], [detail])
@@ -689,6 +697,8 @@ export default function PdaPickingSkuPage() {
         setWholeCaseSplitHint({ barcode: b, message: rawMsg })
         pickAction.clearError()
       }
+      // 扫码冲突或同事已拣完时立即重读最新待拣明细与库存
+      void refetch()
       err(rawMsg)
       logError({ taskId: targetLine.taskId, barcode: b, reason: rawMsg })
       return 'rejected'
@@ -915,8 +925,8 @@ export default function PdaPickingSkuPage() {
                     )}
                   </div>
                   <div className="shrink-0 rounded-xl bg-primary/10 px-2.5 py-1.5 text-right tabular-nums">
-                    <p className="text-[11px] font-medium text-primary/80">还需拣</p>
-                    <p className="text-xl font-black leading-tight text-primary">
+                    <p className="text-xs font-medium text-info-ink">还需拣</p>
+                    <p className="text-xl font-black leading-tight text-info-ink">
                       {formatQty(detail.totalRemaining)}
                       <span className="ml-0.5 text-xs font-semibold">{detail.unit}</span>
                     </p>
@@ -937,10 +947,12 @@ export default function PdaPickingSkuPage() {
                     <p className="font-medium">
                       本单还差 {formatQty(activeLine.pickPlanSummary.unmatchedQty)} {detail.unit} 暂无可直拣小箱或散件盒（同仓有 {activeLine.pickPlanSummary.oversizedCaseCount} 个更大整箱{activeLine.pickPlanSummary.minOversizedCaseQty != null ? `，最小余量 ${formatQty(activeLine.pickPlanSummary.minOversizedCaseQty)}` : ''}）。
                     </p>
-                    <div className="flex flex-wrap gap-2">
-                      <Button size="sm" variant="outline" onClick={() => navigate('/pda/split?target=cases')}>去拆箱</Button>
-                      <Button size="sm" variant="outline" onClick={() => navigate('/pda/fill')}>去补散件盒</Button>
-                    </div>
+                    {canPick && (
+                      <div className="flex flex-wrap gap-2">
+                        <Button size="sm" variant="outline" onClick={() => navigate('/pda/split?target=cases')}>去拆箱</Button>
+                        <Button size="sm" variant="outline" onClick={() => navigate('/pda/fill')}>去补散件盒</Button>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -948,19 +960,17 @@ export default function PdaPickingSkuPage() {
                   <div className="space-y-2 border-t border-border/60 pt-2">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-xs font-medium text-muted-foreground">取货信息</span>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => {
-                          shortageKeyRef.current = createRequestKey('shortage')
-                          setShortageLine(activeLine)
-                          setShortageReason('missing')
-                          setShortageRemark('')
-                        }}
-                        className="min-h-10 rounded-lg px-2 text-xs font-medium text-warning-ink hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
-                      >
-                        报缺/破损
-                      </button>
+                      {canPick && (
+                        <PdaShortageButton
+                          disabled={busy}
+                          onClick={() => {
+                            shortageKeyRef.current = createRequestKey('shortage')
+                            setShortageLine(activeLine)
+                            setShortageReason('missing')
+                            setShortageRemark('')
+                          }}
+                        />
+                      )}
                     </div>
                     <PdaLocationSuggestions
                       locationSummaries={activeLine.locationSummaries}
@@ -1023,32 +1033,40 @@ export default function PdaPickingSkuPage() {
         </div>
       </div>
 
-      <PdaBottomBar>
-        {activeLine && detail && (
-          <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
-            <span className="min-w-0 text-muted-foreground [overflow-wrap:anywhere]">
-              {activeLine.priority === 1 && (
-                <span className="mr-1 inline-block rounded bg-destructive/15 px-1.5 py-0.5 font-semibold text-destructive-ink">加急</span>
-              )}
-              {hasActiveHeldCompleted ? '下一待拣：' : '当前扫入：'}<strong className="font-semibold text-foreground">{activeLine.saleOrderNo || activeLine.taskNo}</strong>
-              {activeLine.customerName ? ` · ${activeLine.customerName}` : ''}
-            </span>
-            <span className="shrink-0 font-semibold text-primary">
-              余 {formatQty(activeLine.remaining)} {detail.unit}
-            </span>
-          </div>
-        )}
-        <PdaScanner
-          onScan={handleScan}
-          resolution={pendingScan && (pendingScan.action === 'pick' ? pickAction : readyAction).phase === 'failed'
-            ? { requestKey: pendingScan.requestKey, outcome: 'rejected' }
-            : scanResolution}
-          placeholder="扫描库存条码"
-          busy={scanning}
-          disabled={isLoading || isError || !activeLine || busy}
-          onDuplicate={() => err('重复扫码，请稍候')}
-        />
-      </PdaBottomBar>
+      {canPick ? (
+        <PdaBottomBar>
+          {activeLine && detail && (
+            <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
+              <span className="min-w-0 text-muted-foreground [overflow-wrap:anywhere]">
+                {activeLine.priority === 1 && (
+                  <span className="mr-1 inline-block rounded bg-destructive/15 px-1.5 py-0.5 font-semibold text-destructive-ink">加急</span>
+                )}
+                {hasActiveHeldCompleted ? '下一待拣：' : '当前扫入：'}<strong className="font-semibold text-foreground">{activeLine.saleOrderNo || activeLine.taskNo}</strong>
+                {activeLine.customerName ? ` · ${activeLine.customerName}` : ''}
+              </span>
+              <span className="shrink-0 font-semibold text-primary">
+                余 {formatQty(activeLine.remaining)} {detail.unit}
+              </span>
+            </div>
+          )}
+          <PdaScanner
+            onScan={handleScan}
+            resolution={pendingScan && (pendingScan.action === 'pick' ? pickAction : readyAction).phase === 'failed'
+              ? { requestKey: pendingScan.requestKey, outcome: 'rejected' }
+              : scanResolution}
+            placeholder="扫描库存条码"
+            busy={scanning}
+            disabled={isLoading || isError || !activeLine || busy}
+            onDuplicate={() => err('重复扫码，请稍候')}
+          />
+        </PdaBottomBar>
+      ) : (
+        <div className="mx-auto w-full max-w-md px-4 pb-6">
+          <p className="rounded-xl border border-border bg-muted/40 px-3 py-2 text-center text-xs text-muted-foreground">
+            当前为同仓只读查看模式，具备拣货权限的仓员可扫码拣货。
+          </p>
+        </div>
+      )}
 
       {shortageLine && detail && (
         <PdaShortageDialog

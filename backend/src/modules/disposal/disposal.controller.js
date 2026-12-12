@@ -19,6 +19,28 @@ async function suggestions(req, res, next) {
   } catch (e) { next(e) }
 }
 
+const effectiveScopeOf = (req) => {
+  const userScope = req.user?.warehouseIds ?? null
+  const pdaWh = req.pda?.warehouseId ?? null
+  if (pdaWh == null) return userScope
+  const id = Number(pdaWh)
+  if (!Number.isFinite(id) || id <= 0) return []
+  if (Array.isArray(userScope)) return userScope.map(Number).includes(id) ? [id] : []
+  return [id]
+}
+
+async function pendingPda(req, res, next) {
+  try {
+    const q = req.query || {}
+    const result = await svc.listPendingForPda({
+      page: +q.page || 1,
+      pageSize: +q.pageSize || 100,
+      scopeWarehouseIds: effectiveScopeOf(req),
+    })
+    return successResponse(res, result, '查询成功')
+  } catch (e) { next(e) }
+}
+
 async function list(req, res, next) {
   try {
     const q = req.query || {}
@@ -97,7 +119,17 @@ async function reject(req, res, next) {
 
 async function dispose(req, res, next) {
   try {
-    const result = await svc.dispose(+req.params.id, getOperatorFromRequest(req), req.user?.warehouseIds ?? null, extractRequestKey(req))
+    const result = await svc.dispose(
+      +req.params.id,
+      getOperatorFromRequest(req),
+      req.user?.warehouseIds ?? null,
+      extractRequestKey(req),
+      {
+        scans: req.body?.scans,
+        pdaWarehouseId: req.pda?.warehouseId ?? null,
+        deviceId: req.pda?.deviceId ?? null,
+      },
+    )
     return successResponse(res, result, '报废完成')
   } catch (e) { next(e) }
 }
@@ -168,4 +200,4 @@ async function signConversion(req, res, next) {
     return successResponse(res, result, '旧整单签认已保存')
   } catch (error) { next(error) }
 }
-module.exports = { conversionSnapshot, signConversion, suggestions, list, detail, create, update, submit, approve, reject, dispose, cancel, handlingSources, handlingSource, createHandlingSource, ownHandlingOperation, releaseHandlingLink }
+module.exports = { conversionSnapshot, signConversion, suggestions, pendingPda, list, detail, create, update, submit, approve, reject, dispose, cancel, handlingSources, handlingSource, createHandlingSource, ownHandlingOperation, releaseHandlingLink }

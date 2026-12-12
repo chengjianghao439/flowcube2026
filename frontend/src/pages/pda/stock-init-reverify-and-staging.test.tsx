@@ -1,0 +1,284 @@
+// @vitest-environment jsdom
+import { act } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { MemoryRouter } from 'react-router-dom'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { afterEach, beforeEach, expect, test, vi } from 'vitest'
+import PdaStockInitPage from './stock-init'
+
+const mocks = vi.hoisted(() => ({
+  batches: [] as Array<Record<string, unknown>>,
+  containerApi: vi.fn(),
+  verifyApi: vi.fn(),
+  confirmApi: vi.fn(),
+  okFn: vi.fn(),
+  errFn: vi.fn(),
+  warnFn: vi.fn(),
+}))
+
+vi.mock('@/hooks/usePdaRole', () => ({
+  usePdaRole: () => ({ can: () => true, hasWarehouseQualification: true }),
+}))
+vi.mock('@/hooks/useNetworkStatus', () => ({ useNetworkStatus: () => 'online' }))
+vi.mock('@/hooks/usePdaFeedback', () => ({
+  usePdaFeedback: () => ({ flash: null, ok: mocks.okFn, err: mocks.errFn, warn: mocks.warnFn }),
+}))
+vi.mock('@/api/inventory', () => ({ getContainerByBarcodeApi: mocks.containerApi }))
+vi.mock('@/api/locations', () => ({ getLocationByCodeApi: vi.fn() }))
+vi.mock('@/api/stock-init', () => ({
+  getPendingStockInitBatchesApi: vi.fn(async () => mocks.batches),
+  verifyStockInitItemApi: mocks.verifyApi,
+  confirmStockInitScanBarcodeApi: mocks.confirmApi,
+  requestStockInitApprovalApi: vi.fn(),
+  completeStockInitBatchApi: vi.fn(),
+}))
+
+let host: HTMLDivElement
+let root: Root
+let qc: QueryClient
+
+beforeEach(() => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  window.localStorage.clear()
+  qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  mocks.batches = [{
+    id: 20, batchNo: 'INIT-RECOUNT-1', warehouseId: 1, warehouseName: '验收一仓',
+    mode: 'reconcile', status: 2, statusName: '核实中', remark: null,
+    createdByName: '早班', createdAt: '2026-12-10T10:00:00Z',
+    itemCount: 1, verifiedItemCount: 0,
+    items: [{
+      formalVersion: 'v1', id: 201, batchId: 20, rowIndex: 1, productId: 9, productCode: 'QA-RECOUNT',
+      productName: '重核验收商品', unit: '米', bookQtySnapshot: 8, targetQty: 4,
+      verifiedQty: 4, zeroConfirmed: false, itemMode: 'reconcile', status: 1,
+      verifiedAt: '2026-12-10T10:05:00Z',
+      bookContainers: [{ containerId: 9919, barcode: 'I009919', locationCode: 'A-01', remainingQty: 7 }],
+      driftedBoxes: [{ containerId: 9919, barcode: 'I009919', expectedQty: 8, currentQty: 7, reason: '当前在库量已变为 7' }],
+      scans: [{
+        id: 1, entryType: 'existing', containerId: 9919, barcode: 'I009919',
+        locationId: 1, locationCode: 'A-01', qty: 4, printJobId: null,
+        labelConfirmedAt: '2026-12-10T10:05:00Z', scannedByName: '早班', scannedAt: '2026-12-10T10:05:00Z',
+      }],
+    }],
+  }]
+  mocks.containerApi.mockReset().mockResolvedValue({
+    containerId: 9919, barcode: 'I009919', warehouseId: 1, productId: 9, remainingQty: 7,
+  })
+  mocks.confirmApi.mockReset()
+  mocks.verifyApi.mockReset().mockResolvedValue({
+    batchId: 20, itemId: 201, verifiedQty: 7, createdBarcodes: [], printJobIds: [],
+  })
+  mocks.okFn.mockReset()
+  mocks.errFn.mockReset()
+  mocks.warnFn.mockReset()
+  host = document.createElement('div')
+  document.body.append(host)
+  root = createRoot(host)
+})
+
+afterEach(async () => {
+  await act(async () => { root.unmount() })
+  host.remove()
+})
+
+async function openFirstItem(expectedBarcode = 'I009919') {
+  await act(async () => {
+    root.render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter><PdaStockInitPage /></MemoryRouter>
+      </QueryClientProvider>,
+    )
+  })
+  await vi.waitFor(() => expect(host.textContent).toContain('INIT-RECOUNT-1'))
+  await act(async () => {
+    [...host.querySelectorAll('button')].find(b => b.textContent?.includes('INIT-RECOUNT-1'))!.click()
+  })
+  await vi.waitFor(() => expect(host.textContent).toContain('QA-RECOUNT'))
+  await act(async () => {
+    [...host.querySelectorAll('button')].find(b => b.textContent?.includes('重核验收商品'))!.click()
+  })
+  await vi.waitFor(() => expect(host.textContent).toContain(expectedBarcode))
+}
+
+async function manualScan(barcode: string) {
+  const manualBtn = [...host.querySelectorAll('button')].find(b => b.textContent === '手动输入')!
+  await act(async () => { manualBtn.click() })
+  const scanInput = host.querySelector<HTMLInputElement>('[data-scanner-manual="true"]')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(scanInput, barcode)
+    scanInput.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await act(async () => { scanInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })) })
+}
+
+test('期初漂移退回重核时，漂移原箱不预填已扫核实且禁止未重扫直接保存，重扫后带 reverified=true 保存', async () => {
+  await openFirstItem()
+  expect(host.textContent).toContain('待重核')
+  expect(host.textContent).toContain('上次实盘 4')
+  expect(host.textContent).not.toContain('已扫核实')
+
+  const disabledSaveBtn = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('还有 1 箱未核实')) as HTMLButtonElement
+  expect(disabledSaveBtn?.disabled).toBe(true)
+
+  await manualScan('I009919')
+  await vi.waitFor(() => expect(host.textContent).toContain('已扫核实'))
+  const saveBtn = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('保存本商品逐箱核实')) as HTMLButtonElement
+  expect(saveBtn.disabled).toBe(false)
+  await act(async () => { saveBtn.click() })
+  expect(mocks.verifyApi).toHaveBeenCalledWith(
+    20,
+    201,
+    expect.objectContaining({
+      expectedFormalVersion: 'v1',
+      existingScans: [{ containerId: 9919, qty: 7, reverified: true }],
+    }),
+    expect.any(String),
+  )
+})
+
+test('期初现场登记缺失原因后可直接提交保存并带 reverified=true', async () => {
+  await openFirstItem()
+
+  const markMissingBtn = [...host.querySelectorAll('button')].find(b => b.textContent === '登记缺失')!
+  await act(async () => { markMissingBtn.click() })
+  const reasonInput = document.body.querySelector<HTMLInputElement>('input[placeholder*="缺失/盘亏原因"]')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(reasonInput, '货架核实找不到此箱')
+    reasonInput.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const confirmMissingBtn = [...document.body.querySelectorAll('button')].find(b => b.textContent === '确认登记缺失')!
+  await act(async () => { confirmMissingBtn.click() })
+
+  expect(host.textContent).toContain('缺失原因：货架核实找不到此箱')
+  const saveBtn = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('保存本商品逐箱核实')) as HTMLButtonElement
+  expect(saveBtn.disabled).toBe(false)
+  await act(async () => { saveBtn.click() })
+  expect(mocks.verifyApi).toHaveBeenCalledWith(
+    20,
+    201,
+    expect.objectContaining({
+      expectedFormalVersion: 'v1',
+      missingScans: [{ containerId: 9919, reason: '货架核实找不到此箱', reverified: true }],
+    }),
+    expect.any(String),
+  )
+})
+
+function publishVerifiedItem(formalVersion: string, qty: number, labelConfirmed = false) {
+  const batch = mocks.batches[0]
+  const item = (batch.items as Record<string, unknown>[])[0]
+  const existing = (item.scans as Record<string, unknown>[])[0]
+  const scans = [
+    { ...existing, qty },
+    {
+      id: 2, entryType: 'new_container', containerId: 9920, barcode: 'I009920',
+      locationCode: 'A-01', qty: 2, labelConfirmedAt: labelConfirmed ? '2026-12-10T10:07:00Z' : null,
+    },
+  ]
+  mocks.batches = [{ ...batch, items: [{ ...item, formalVersion, status: 2, verifiedQty: qty + 2, driftedBoxes: [], scans }] }]
+}
+
+function boxQty() {
+  return host.querySelector<HTMLInputElement>('[aria-label="箱码 I009919 实盘数量"]')!
+}
+
+async function editQty(value: string) {
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(boxQty(), value)
+    boxQty().dispatchEvent(new Event('input', { bubbles: true }))
+  })
+}
+
+function button(text: string) {
+  return [...host.querySelectorAll('button')].find(b => b.textContent === text)!
+}
+
+test('期初保存冲突保留本机输入，明确加载后沿用同事的复扫结果和新版本', async () => {
+  publishVerifiedItem('v1', 4)
+  await openFirstItem()
+  await editQty('3')
+  publishVerifiedItem('v2', 7, true)
+  mocks.verifyApi.mockRejectedValueOnce({ code: 'FORMAL_SCANS_CHANGED' })
+  await act(async () => { button('保存本商品逐箱核实').click() })
+  expect(mocks.verifyApi.mock.calls[0][2]).toMatchObject({
+    expectedFormalVersion: 'v1', existingScans: [{ containerId: 9919, qty: 3 }], keepScanIds: [2],
+  })
+  expect(boxQty().value).toBe('3')
+  expect(button('请先加载最新记录').disabled).toBe(true)
+  await act(async () => { button('加载最新记录并重新核实').click() })
+  expect(boxQty().value).toBe('7')
+  expect(host.textContent).toContain('已复扫')
+  await act(async () => { button('保存本商品逐箱核实').click() })
+  expect(mocks.verifyApi.mock.calls[1][2]).toMatchObject({
+    expectedFormalVersion: 'v2', existingScans: [{ containerId: 9919, qty: 7 }], keepScanIds: [2],
+  })
+  expect(mocks.verifyApi.mock.calls[1][3]).not.toBe(mocks.verifyApi.mock.calls[0][3])
+})
+
+test('期初后台轮询不把新版本套到未保存的旧输入', async () => {
+  publishVerifiedItem('v1', 4)
+  await openFirstItem()
+  await editQty('3')
+  publishVerifiedItem('v2', 7)
+  await act(async () => { await qc.refetchQueries({ queryKey: ['pda-stock-init-pending'] }) })
+  await vi.waitFor(() => expect(button('请先加载最新记录').disabled).toBe(true))
+  expect(boxQty().value).toBe('3')
+  expect(mocks.verifyApi).not.toHaveBeenCalled()
+})
+
+test('期初保存断网后即使轮询发现新版本，仍可用原键和原版本取回回执', async () => {
+  publishVerifiedItem('v1', 4)
+  await openFirstItem()
+  mocks.verifyApi.mockRejectedValueOnce(new Error('请求超时'))
+  await act(async () => { button('保存本商品逐箱核实').click() })
+  publishVerifiedItem('v2', 4)
+  await act(async () => { await qc.refetchQueries({ queryKey: ['pda-stock-init-pending'] }) })
+  await vi.waitFor(() => expect(button('按原请求重试保存')).toBeTruthy())
+  await act(async () => { button('按原请求重试保存').click() })
+  expect(mocks.verifyApi.mock.calls[1]).toEqual(mocks.verifyApi.mock.calls[0])
+  expect(mocks.verifyApi.mock.calls[1][2].expectedFormalVersion).toBe('v1')
+})
+
+test('期初本机仅复扫标签时保留输入，绑定复扫完成后的正式版本', async () => {
+  publishVerifiedItem('v1', 4)
+  await openFirstItem()
+  await editQty('3')
+  publishVerifiedItem('v2', 4, true)
+  mocks.confirmApi.mockResolvedValueOnce({ previousFormalVersion: 'v1', formalVersion: 'v2' })
+  await manualScan('I009920')
+  await vi.waitFor(() => expect(host.textContent).toContain('已复扫'))
+  expect(boxQty().value).toBe('3')
+  await act(async () => { button('保存本商品逐箱核实').click() })
+  expect(mocks.verifyApi.mock.calls[0][2]).toMatchObject({
+    expectedFormalVersion: 'v2', existingScans: [{ containerId: 9919, qty: 3 }], keepScanIds: [2],
+  })
+})
+
+test.each([
+  ['复扫之前', 'v2', 'v3'],
+  ['复扫之后', 'v1', 'v2'],
+])('期初在%s有同事修改时，复扫回执不能授权旧输入覆盖同事记录', async (_, previousFormalVersion, formalVersion) => {
+  publishVerifiedItem('v1', 4)
+  await openFirstItem()
+  await editQty('3')
+  publishVerifiedItem('v3', 7, true)
+  mocks.confirmApi.mockResolvedValueOnce({ previousFormalVersion, formalVersion })
+  await manualScan('I009920')
+  await vi.waitFor(() => expect(button('请先加载最新记录').disabled).toBe(true))
+  expect(boxQty().value).toBe('3')
+  expect(mocks.verifyApi).not.toHaveBeenCalled()
+})
+
+test('零实盘后新上架的原箱仍需核实，不沿用上轮全缺失确认', async () => {
+  const item = (mocks.batches[0].items as Record<string, unknown>[])[0]
+  Object.assign(item, {
+    zeroConfirmed: true, driftedBoxes: [], verifiedQty: 0, status: 2,
+    scans: [{ entryType: 'missing', containerId: 9919, barcode: 'I009919', missingReason: '原箱缺失' }],
+    bookContainers: [
+      { containerId: 9919, barcode: 'I009919', remainingQty: 7 },
+      { containerId: 9921, barcode: 'I009921', remainingQty: 5 },
+    ],
+  })
+  await openFirstItem('I009921')
+  expect(host.textContent).toContain('还有 1 箱未核实')
+  expect(mocks.verifyApi).not.toHaveBeenCalled()
+})

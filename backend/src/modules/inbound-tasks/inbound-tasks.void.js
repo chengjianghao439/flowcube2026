@@ -5,7 +5,7 @@ const { CONTAINER_STATUS, syncStockFromContainers, lockStockDimension, getStockP
 const { MOVE_TYPE, writeInventoryLog } = require('../../engine/inventoryEngine')
 const { appendInboundEvent, assertPurchaseOrdersOpen } = require('./inbound-tasks.helpers')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
-const { assertInScope } = require('../../utils/warehouseScope')
+const { assertInScope, scopeFilter } = require('../../utils/warehouseScope')
 const { assertStatusAction } = require('../../constants/documentStatusRules')
 const { recomputePurchasePayable } = require('./inbound-tasks.settle')
 const { findById } = require('./inbound-tasks.query')
@@ -20,7 +20,7 @@ const { assertShortReceiptCanReopen } = require('./inbound-tasks.short-receipt')
  * （说明已经被后续拣货/拆分/调拨等动作动过），整单拒绝撤回——这些容器已经不是
  * "收货这件事本身"能单方面撤销的了，须走盘点处理实际差异。
  */
-async function voidReceipt(taskId, operator, scopeWarehouseIds = null) {
+async function voidReceipt(taskId, operator, scopeWarehouseIds = null, { pdaWarehouseId = null } = {}) {
   const conn = await pool.getConnection()
   try {
     await conn.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
@@ -28,10 +28,16 @@ async function voidReceipt(taskId, operator, scopeWarehouseIds = null) {
     const taskRow = await lockStatusRow(conn, {
       table: 'inbound_tasks',
       id: taskId,
-      columns: 'id, task_no, status, audit_status, warehouse_id, closed_reason',
+      columns: 'id, task_no, status, audit_status, warehouse_id, closed_reason, void_requested_at',
       entityName: '收货订单',
     })
     assertInScope(scopeWarehouseIds, taskRow.warehouse_id, '收货订单')
+    if (pdaWarehouseId != null && Number(pdaWarehouseId) !== Number(taskRow.warehouse_id)) {
+      throw new AppError('当前 PDA 设备绑定仓库与收货任务仓库不一致，禁止跨仓执行撤回', 403, 'PDA_WAREHOUSE_MISMATCH')
+    }
+    if (!taskRow.void_requested_at) {
+      throw new AppError('请先由 ERP 发起撤回收货申请，再由 PDA 逐箱核实执行', 409, 'INBOUND_VOID_REQUEST_REQUIRED')
+    }
     const rule = assertStatusAction('inboundTask', 'voidReceipt', Number(taskRow.status))
     await assertPurchaseOrdersOpen(conn, taskId, '撤回收货')
     await assertShortReceiptCanReopen(conn, taskRow)
@@ -302,6 +308,24 @@ async function voidReceipt(taskId, operator, scopeWarehouseIds = null) {
       }
     }
 
+    // 核对全部待撤回容器（无论未上架 4 还是已上架 1）均已由 PDA 逐箱扫码核实
+    if (containers.length) {
+      const [verifiedRows] = await conn.query(
+        'SELECT container_id FROM inbound_task_void_verifications WHERE task_id = ? FOR SHARE',
+        [taskId],
+      )
+      const verifiedSet = new Set(verifiedRows.map(r => Number(r.container_id)))
+      const unverified = containers.filter(c => !verifiedSet.has(Number(c.id)))
+      if (unverified.length) {
+        const sample = unverified.slice(0, 3).map(c => c.barcode || `#${c.id}`).join('、')
+        throw new AppError(
+          `还有 ${unverified.length} 个收货库存条码未在 PDA 逐箱核实（如 ${sample}），请全部扫码核实后再执行撤回`,
+          409,
+          'INBOUND_VOID_BOXES_UNVERIFIED',
+        )
+      }
+    }
+
     for (const c of containers) {
       const wasActive = Number(c.status) === CONTAINER_STATUS.ACTIVE
       let beforeQty = null
@@ -344,6 +368,24 @@ async function voidReceipt(taskId, operator, scopeWarehouseIds = null) {
 
     // 撤回收货作废已上架 ACTIVE 容器后，按本单不含税采购单价反算重校 product_items.avg_cost
     const voidedActiveByProduct = new Map()
+    // 核对全部待撤回容器（无论未上架 4 还是已上架 1）均已由 PDA 逐箱扫码核实
+    if (containers.length) {
+      const [verifiedRows] = await conn.query(
+        'SELECT container_id FROM inbound_task_void_verifications WHERE task_id = ? FOR SHARE',
+        [taskId],
+      )
+      const verifiedSet = new Set(verifiedRows.map(r => Number(r.container_id)))
+      const unverified = containers.filter(c => !verifiedSet.has(Number(c.id)))
+      if (unverified.length) {
+        const sample = unverified.slice(0, 3).map(c => c.barcode || `#${c.id}`).join('、')
+        throw new AppError(
+          `还有 ${unverified.length} 个收货库存条码未在 PDA 逐箱核实（如 ${sample}），请全部扫码核实后再执行撤回`,
+          409,
+          'INBOUND_VOID_BOXES_UNVERIFIED',
+        )
+      }
+    }
+
     for (const c of containers) {
       if (Number(c.status) !== CONTAINER_STATUS.ACTIVE) continue
       const pid = Number(c.product_id)
@@ -408,8 +450,13 @@ async function voidReceipt(taskId, operator, scopeWarehouseIds = null) {
         audited_by: null,
         audited_by_name: null,
         closed_reason: null,
+        void_requested_at: null,
+        void_requested_by: null,
+        void_requested_by_name: null,
+        void_reason: null,
       },
     })
+    await conn.query('DELETE FROM inbound_task_void_verifications WHERE task_id = ?', [taskId])
     // submitted_at 有意保留不重置：PDA 端只看 submitted_at 是否已设置就允许收货
     // （assertTaskCanReceive），不要求状态一定是 2；保留它可以让现场撤回后直接
     // 重新扫码收货，不用再回 ERP 点一次「提交到 PDA」。
@@ -459,4 +506,309 @@ async function voidReceipt(taskId, operator, scopeWarehouseIds = null) {
   }
 }
 
-module.exports = { voidReceipt }
+/**
+ * ERP 发起撤回收货申请（不动任何容器、库存与应付）：
+ * 预跑收货撤回前置合规检查，并标记 void_requested_at 交由 PDA 逐箱核实执行。
+ */
+async function requestVoidReceipt(taskId, { reason = null } = {}, operator, scopeWarehouseIds = null) {
+  const conn = await pool.getConnection()
+  try {
+    await conn.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
+    await conn.beginTransaction()
+    const taskRow = await lockStatusRow(conn, {
+      table: 'inbound_tasks',
+      id: taskId,
+      columns: 'id, task_no, status, warehouse_id, closed_reason, void_requested_at',
+      entityName: '收货订单',
+    })
+    assertInScope(scopeWarehouseIds, taskRow.warehouse_id, '收货订单')
+    assertStatusAction('inboundTask', 'voidReceipt', Number(taskRow.status))
+    await assertPurchaseOrdersOpen(conn, taskId, '撤回收货')
+    await assertShortReceiptCanReopen(conn, taskRow)
+
+    const [paidRows] = await conn.query(
+      `SELECT DISTINCT pr.order_no, pr.paid_amount
+         FROM inbound_task_items iti
+         JOIN payment_records pr ON pr.type = 1 AND pr.order_id = iti.purchase_order_id
+        WHERE iti.task_id = ? AND pr.paid_amount > 0`,
+      [taskId],
+    )
+    if (paidRows.length) {
+      const paidTotal = paidRows.reduce((sum, r) => sum + Number(r.paid_amount), 0)
+      const detail = paidRows
+        .map(r => `${r.order_no} 已付 ¥${Number(r.paid_amount).toFixed(2)}`)
+        .join('、')
+      throw new AppError(
+        `该收货单对应的应付已登记付款（${detail}），不能撤回收货：`
+        + '撤回会把应付金额反冲，已付出的钱在账面上将失去对应的应付，而付款登记无法撤销。'
+        + '如确需把货退回供应商，请改用采购退货单（冲减应付，多付部分与供应商对账）。',
+        409,
+        'INBOUND_TASK_PAYABLE_PAID',
+        {
+          paidTotal,
+          orders: paidRows.map(r => ({ orderNo: r.order_no, paidAmount: Number(r.paid_amount) })),
+        },
+      )
+    }
+
+    const [containers] = await conn.query(
+      `SELECT id, barcode, warehouse_id, status, initial_qty, remaining_qty, locked_by_task_id, transfer_order_id, has_transfer_history
+         FROM inventory_containers
+        WHERE inbound_task_id = ? AND deleted_at IS NULL
+        ORDER BY id ASC
+        FOR SHARE`,
+      [taskId],
+    )
+    const activeOrPending = containers.filter(c => Number(c.status) !== CONTAINER_STATUS.VOID)
+    if (activeOrPending.some(c => c.locked_by_task_id != null)) {
+      throw new AppError('存在已被出库拣货任务锁定的库存条码，不能撤回收货', 409)
+    }
+    if (activeOrPending.some(c => c.transfer_order_id != null)) {
+      throw new AppError('存在正在调拨在途的库存条码，不能撤回收货', 409)
+    }
+    const movedAway = activeOrPending.filter(c => Number(c.warehouse_id) !== Number(taskRow.warehouse_id))
+    if (movedAway.length) {
+      const destWarehouses = [...new Set(movedAway.map(c => Number(c.warehouse_id)))]
+      throw new AppError(
+        `存在 ${movedAway.length} 个库存条码已调拨离开本仓库（现在仓库 #${destWarehouses.join('、#')}），不能撤回收货：`
+        + '这些货已经通过调拨单进了别的仓库，撤回会把调入仓的库存一并作废并把采购应付按「从未收货」反冲，'
+        + '而调拨单仍是已完成状态，账实会对不上。'
+        + '如确需把货退回供应商，请改用采购退货单（冲减应付）；如需更正库存数量，请通过库存盘点处理实际差异。'
+        + '本收货单不能再撤回——即使日后把这批货调回本仓也一样：这单已按调拨单在仓库之间进出过，撤回仍会被拒绝。',
+        409,
+        'INBOUND_TASK_CONTAINER_MOVED_AWAY',
+        {
+          containerCount: movedAway.length,
+          destWarehouses,
+          taskWarehouseId: Number(taskRow.warehouse_id),
+        },
+      )
+    }
+    if (containers.length) {
+      const [transferLogs] = await conn.query(
+        `SELECT container_id, ref_no FROM inventory_logs WHERE container_id IN (?) AND ref_type = 'transfer' FOR SHARE`,
+        [containers.map(c => Number(c.id))],
+      )
+      if (transferLogs.length || containers.some(c => Number(c.has_transfer_history) === 1)) {
+        const hitContainers = [...new Set([
+          ...transferLogs.map(r => Number(r.container_id)),
+          ...containers.filter(r => Number(r.has_transfer_history) === 1).map(r => Number(r.id)),
+        ])]
+        const orderNos = [...new Set(transferLogs.map(r => r.ref_no).filter(Boolean))]
+        throw new AppError(
+          `存在 ${hitContainers.length} 个库存条码已经参与过调拨${orderNos.length ? `（调拨单 ${orderNos.join('、')}）` : '（永久调拨事实）'}，不能撤回收货：`
+          + '这些货已按调拨单在仓库之间进出过——无论是又被调回本仓，还是已在运输途中按异常了结核销——'
+          + '撤回都会把它们当成「从未收货」作废、并把采购应付一并反冲，而调拨单不会回退，账实会对不上。'
+          + '如确需把货退回供应商，请改用采购退货单（冲减应付）；如需更正库存数量，请通过库存盘点处理实际差异。'
+          + '本收货单不能再撤回。',
+          409,
+          'INBOUND_TASK_CONTAINER_TRANSFERRED',
+          {
+            containerCount: hitContainers.length,
+            transferOrderNos: orderNos,
+          },
+        )
+      }
+    }
+    if (activeOrPending.some(c => Number(c.remaining_qty) !== Number(c.initial_qty))) {
+      throw new AppError('存在已被后续拣货/拆分/移动的库存条码，无法整单撤回收货', 409)
+    }
+
+    await conn.query(
+      `UPDATE inbound_tasks
+          SET void_requested_at = COALESCE(void_requested_at, NOW()),
+              void_requested_by = ?,
+              void_requested_by_name = ?,
+              void_reason = ?
+        WHERE id = ?`,
+      [operator?.userId ?? null, operator?.realName ?? null, reason ? String(reason).trim().slice(0, 500) : null, taskId],
+    )
+    await appendInboundEvent(
+      conn,
+      taskId,
+      'receipt_void_requested',
+      '发起撤回收货申请',
+      `已发起撤回收货申请，待仓库在 PDA 逐箱核实全部 ${activeOrPending.length} 个容器后执行${reason ? `（原因：${reason}）` : ''}`,
+      operator,
+      { containerCount: activeOrPending.length },
+    )
+    await conn.commit()
+    return findById(taskId)
+  } catch (e) {
+    await conn.rollback()
+    throw e
+  } finally {
+    conn.release()
+  }
+}
+
+async function cancelVoidReceiptRequest(taskId, operator, scopeWarehouseIds = null) {
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const taskRow = await lockStatusRow(conn, {
+      table: 'inbound_tasks',
+      id: taskId,
+      columns: 'id, task_no, warehouse_id, void_requested_at',
+      entityName: '收货订单',
+    })
+    assertInScope(scopeWarehouseIds, taskRow.warehouse_id, '收货订单')
+    if (!taskRow.void_requested_at) throw new AppError('该收货单当前没有待执行的撤回申请', 409)
+    await conn.query(
+      'UPDATE inbound_tasks SET void_requested_at = NULL, void_requested_by = NULL, void_requested_by_name = NULL, void_reason = NULL WHERE id = ?',
+      [taskId],
+    )
+    await conn.query('DELETE FROM inbound_task_void_verifications WHERE task_id = ?', [taskId])
+    await appendInboundEvent(conn, taskId, 'receipt_void_cancelled', '取消撤回收货申请', 'ERP 已取消该收货单的撤回申请', operator)
+    await conn.commit()
+    return findById(taskId)
+  } catch (e) {
+    await conn.rollback()
+    throw e
+  } finally {
+    conn.release()
+  }
+}
+
+async function listVoidPendingTasks(scopeWarehouseIds = null) {
+  const scope = scopeFilter(scopeWarehouseIds, 'it.warehouse_id')
+  const [tasks] = await pool.query(
+    `SELECT it.id, it.task_no, it.status, it.warehouse_id, it.warehouse_name, it.supplier_name,
+            it.void_requested_at, it.void_requested_by_name, it.void_reason, it.created_at
+       FROM inbound_tasks it
+      WHERE it.void_requested_at IS NOT NULL
+        AND it.deleted_at IS NULL
+        AND it.status IN (2, 3, 4)${scope.sql}
+      ORDER BY it.void_requested_at ASC, it.id ASC`,
+    scope.params,
+  )
+  const taskIds = tasks.map(t => Number(t.id))
+  const containersByTask = new Map()
+  const verifiedByTask = new Map()
+  if (taskIds.length) {
+    const [cRows] = await pool.query(
+      `SELECT c.id, c.inbound_task_id, c.barcode, c.status, c.remaining_qty, c.unit,
+              p.name AS product_name, p.code AS product_code, loc.code AS location_code
+         FROM inventory_containers c
+         LEFT JOIN product_items p ON p.id = c.product_id
+         LEFT JOIN warehouse_locations loc ON loc.id = c.location_id
+        WHERE c.inbound_task_id IN (?) AND c.status IN (1, 4) AND c.deleted_at IS NULL
+        ORDER BY c.status DESC, c.id ASC`,
+      [taskIds],
+    )
+    for (const c of cRows) {
+      const tid = Number(c.inbound_task_id)
+      const arr = containersByTask.get(tid) || []
+      arr.push({
+        containerId: Number(c.id),
+        barcode: c.barcode,
+        status: Number(c.status),
+        isPutaway: Number(c.status) === 1,
+        qty: Number(c.remaining_qty),
+        unit: c.unit || '',
+        productName: c.product_name || '',
+        productCode: c.product_code || '',
+        locationCode: c.location_code || null,
+      })
+      containersByTask.set(tid, arr)
+    }
+    const [vRows] = await pool.query(
+      'SELECT task_id, container_id, barcode FROM inbound_task_void_verifications WHERE task_id IN (?) ORDER BY id ASC',
+      [taskIds],
+    )
+    for (const v of vRows) {
+      const tid = Number(v.task_id)
+      const arr = verifiedByTask.get(tid) || []
+      arr.push(Number(v.container_id))
+      verifiedByTask.set(tid, arr)
+    }
+  }
+  return tasks.map(t => {
+    const tid = Number(t.id)
+    const cList = containersByTask.get(tid) || []
+    const verifiedIds = new Set(verifiedByTask.get(tid) || [])
+    return {
+      id: tid,
+      taskNo: t.task_no,
+      status: Number(t.status),
+      warehouseId: Number(t.warehouse_id),
+      warehouseName: t.warehouse_name || '',
+      supplierName: t.supplier_name || '',
+      voidRequestedAt: t.void_requested_at,
+      voidRequestedByName: t.void_requested_by_name || null,
+      voidReason: t.void_reason || null,
+      totalContainers: cList.length,
+      verifiedCount: cList.filter(c => verifiedIds.has(c.containerId)).length,
+      containers: cList.map(c => ({ ...c, verified: verifiedIds.has(c.containerId) })),
+    }
+  })
+}
+
+async function verifyVoidContainer(taskId, { barcode }, operator, { scopeWarehouseIds = null, pdaWarehouseId = null, deviceId = null } = {}) {
+  const clean = String(barcode || '').trim().toUpperCase()
+  if (!clean) throw new AppError('请扫描待撤回的库存条码', 400)
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const taskRow = await lockStatusRow(conn, {
+      table: 'inbound_tasks',
+      id: taskId,
+      columns: 'id, task_no, status, warehouse_id, void_requested_at',
+      entityName: '收货订单',
+    })
+    assertInScope(scopeWarehouseIds, taskRow.warehouse_id, '收货订单')
+    if (pdaWarehouseId != null && Number(pdaWarehouseId) !== Number(taskRow.warehouse_id)) {
+      throw new AppError('当前 PDA 设备绑定仓库与收货任务仓库不一致', 403, 'PDA_WAREHOUSE_MISMATCH')
+    }
+    if (!taskRow.void_requested_at) {
+      throw new AppError('该收货单尚未由 ERP 发起撤回申请', 409, 'INBOUND_VOID_REQUEST_REQUIRED')
+    }
+    const [containers] = await conn.query(
+      `SELECT c.id, c.barcode, c.status, loc.code AS location_code
+         FROM inventory_containers c
+         LEFT JOIN warehouse_locations loc ON loc.id = c.location_id
+        WHERE c.inbound_task_id = ? AND c.status IN (1, 4) AND c.deleted_at IS NULL
+        ORDER BY c.id ASC
+        FOR SHARE`,
+      [taskId],
+    )
+    const hit = containers.find(c => String(c.barcode || '').trim().toUpperCase() === clean)
+    if (!hit) {
+      throw new AppError(`条码 ${String(barcode || '').trim()} 不属于本收货单待撤回库存条码清单`, 400, 'INBOUND_VOID_BARCODE_MISMATCH')
+    }
+    await conn.query(
+      `INSERT IGNORE INTO inbound_task_void_verifications
+         (task_id, container_id, barcode, container_status, location_code, device_id, verified_by, verified_by_name)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [taskId, Number(hit.id), hit.barcode, Number(hit.status), hit.location_code || null, deviceId ?? null, operator?.userId ?? null, operator?.realName ?? null],
+    )
+    const [verifiedRows] = await conn.query(
+      'SELECT container_id, barcode FROM inbound_task_void_verifications WHERE task_id = ? ORDER BY id ASC',
+      [taskId],
+    )
+    const verifiedSet = new Set(verifiedRows.map(r => Number(r.container_id)))
+    const verifiedCount = containers.filter(c => verifiedSet.has(Number(c.id))).length
+    await conn.commit()
+    return {
+      taskId: Number(taskId),
+      containerId: Number(hit.id),
+      barcode: hit.barcode,
+      verifiedCount,
+      totalContainers: containers.length,
+      allVerified: verifiedCount >= containers.length,
+    }
+  } catch (e) {
+    await conn.rollback()
+    throw e
+  } finally {
+    conn.release()
+  }
+}
+
+module.exports = {
+  voidReceipt,
+  requestVoidReceipt,
+  cancelVoidReceiptRequest,
+  listVoidPendingTasks,
+  verifyVoidContainer,
+}

@@ -1,3 +1,4 @@
+const { autoAssignAfterCommit } = require('../warehouse-tasks/warehouse-tasks.sorting-bin')
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { assertInScope } = require('../../utils/warehouseScope')
@@ -469,6 +470,7 @@ async function finishPicking(id, scopeWarehouseIds = null) {
 
 async function finish(id, scopeWarehouseIds = null) {
   const conn = await pool.getConnection()
+  let queueWarehouse
   try {
     // 事务前读取成员归属。锁住波次、销售单和任务以后，再按当前行复核。
     const [members] = await conn.query(
@@ -520,7 +522,10 @@ async function finish(id, scopeWarehouseIds = null) {
       // 波次只把仍在拣货的任务交接到待分拣，不能令已推进成员倒退或卡住整批。
       if ([WT_STATUS.SORTING, WT_STATUS.CHECKING, WT_STATUS.PACKING, WT_STATUS.SHIPPING].includes(taskStatus)) continue
       const taskId = Number(t.task_id)
-      await readyToShipWithinTransaction(conn, taskId, { lockedSaleId: salesByTask.get(taskId), scopeWarehouseIds })
+      await readyToShipWithinTransaction(conn, taskId, {
+        lockedSaleId: salesByTask.get(taskId), scopeWarehouseIds,
+        onSorting: warehouseId => { queueWarehouse = warehouseId },
+      })
     }
 
     await casWaveStatus(conn, {
@@ -535,6 +540,7 @@ async function finish(id, scopeWarehouseIds = null) {
   } finally {
     conn.release()
   }
+  if (queueWarehouse) await autoAssignAfterCommit([queueWarehouse], 'auto_after_wave_done')
 }
 
 // ── 取消波次 ──────────────────────────────────────────────────────────────────

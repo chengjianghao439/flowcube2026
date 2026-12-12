@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
+import { useAuthStore } from '@/store/authStore'
 import PdaPickingPage from './picking'
 
 const api = vi.hoisted(() => ({ tasks: vi.fn(), skus: vi.fn(), start: vi.fn() }))
@@ -47,6 +48,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => { root.unmount() })
   host.remove()
+  useAuthStore.setState({ user: null })
 })
 
 async function mount() {
@@ -118,6 +120,20 @@ test('订单列表的数量保留两位以内有效小数，待拣货与拣货�
   expect(continueBtns).toHaveLength(1)
   await act(async () => { continueBtns[0].click(); await Promise.resolve() })
   expect(host.textContent).toContain('当前路径：/pda/task/2')
+  expect(api.start).not.toHaveBeenCalled()
+})
+
+test('复核员查看待拣订单不会启动拣货，即便缓存仍带有拣货权限', async () => {
+  useAuthStore.setState({ user: {
+    id: 7, username: 'reviewer', realName: '复核员', roleId: 42, roleCode: 'preset_warehouse_reviewer', roleName: '复核员',
+    permissions: ['pda.warehouse.execute', 'warehouse.task.view', 'warehouse.task.pick'],
+  } })
+  await mount()
+  await act(async () => { [...host.querySelectorAll('button')].find(button => button.textContent === '订单列表')!.click() })
+  expect(host.textContent).not.toContain('开始拣货')
+  const view = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('SO001') && b.textContent.includes('查看进度'))
+  await act(async () => { view!.click() })
+  expect(host.textContent).toContain('当前路径：/pda/task/1')
   expect(api.start).not.toHaveBeenCalled()
 })
 

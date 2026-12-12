@@ -19,7 +19,8 @@ const { pool } = require('../../config/db')
 const { assertQtyPrecisionWith, assertQtyPrecision } = require('../../utils/qtyPrecision')  // 商品级数量精度开关（迁移 254）
 const AppError = require('../../utils/AppError')
 const { MOVE_TYPE, writeInventoryLog } = require('../../engine/inventoryEngine')
-const { adjustContainerStock, SOURCE_TYPE, lockStockDimension } = require('../../engine/containerEngine')
+const { deductFromSpecificContainers, SOURCE_TYPE, lockStockDimension } = require('../../engine/containerEngine')
+const { roundQty } = require('../../utils/unitConversion')
 const { generateDailyCode } = require('../../utils/codeGenerator')
 const { lockStatusRow, compareAndSetStatus } = require('../../utils/statusTransition')
 const { assertStatusAction, DOCUMENT_STATUS_RULES } = require('../../constants/documentStatusRules')
@@ -453,17 +454,79 @@ async function reject(id, { reason, operator }, scopeWarehouseIds = null) {
 }
 
 /**
- * 执行处置：已批准 → 已处置。逐行 FIFO 扣减容器 + 刷新缓存 + 写流水；
- * 报废行额外落 disposal_scrapped 台账。整单一个事务，任一行失败整单回滚。
+ * PDA 报废出库待办：仅返回已批准（status=3）、未转换旧单且全部明细均为报废(3)的本仓处置单（含明细）。
  */
-async function dispose(id, operator, scopeWarehouseIds = null, requestKey = null) {
+async function listPendingForPda({ page = 1, pageSize = 100, scopeWarehouseIds = null } = {}) {
+  const { page: p, pageSize: ps, offset } = normalizePagination({ page, pageSize: Math.min(Math.max(Number(pageSize) || 100, 1), 200) })
+  const scope = scopeFilter(scopeWarehouseIds, 'o.warehouse_id')
+  const where = `o.deleted_at IS NULL AND o.status = 3${scope.sql}
+    AND NOT EXISTS (SELECT 1 FROM inventory_disposal_conversions c WHERE c.original_disposal_id = o.id)
+    AND EXISTS (SELECT 1 FROM inventory_disposal_items i WHERE i.disposal_id = o.id)
+    AND NOT EXISTS (SELECT 1 FROM inventory_disposal_items i WHERE i.disposal_id = o.id AND i.dispose_type <> 3)`
+  const [[{ total }]] = await pool.query(`SELECT COUNT(*) AS total FROM inventory_disposal_orders o WHERE ${where}`, scope.params)
+  const [rows] = await pool.query(
+    `SELECT o.* FROM inventory_disposal_orders o WHERE ${where} ORDER BY o.approved_at ASC, o.id ASC LIMIT ? OFFSET ?`,
+    [...scope.params, ps, offset],
+  )
+  const ids = rows.map(r => Number(r.id))
+  const itemsByDisposal = new Map()
+  if (ids.length) {
+    const [itemRows] = await pool.query(
+      'SELECT id, disposal_id, product_id, product_code, product_name, unit, quantity, dispose_type, remark FROM inventory_disposal_items WHERE disposal_id IN (?) ORDER BY id ASC',
+      [ids],
+    )
+    for (const r of itemRows) {
+      const did = Number(r.disposal_id)
+      const arr = itemsByDisposal.get(did) || []
+      arr.push({
+        id: Number(r.id),
+        disposalId: did,
+        productId: Number(r.product_id),
+        productCode: r.product_code || '',
+        productName: r.product_name || '',
+        unit: r.unit || '',
+        quantity: Number(r.quantity),
+        disposeType: Number(r.dispose_type),
+        remark: r.remark || null,
+      })
+      itemsByDisposal.set(did, arr)
+    }
+  }
+  return {
+    list: rows.map(r => ({
+      id: Number(r.id),
+      disposalNo: r.disposal_no,
+      warehouseId: Number(r.warehouse_id),
+      warehouseName: r.warehouse_name || '',
+      status: Number(r.status),
+      statusName: STATUS[r.status] || String(r.status),
+      remark: r.remark || null,
+      approvedAt: r.approved_at || null,
+      createdAt: r.created_at,
+      items: itemsByDisposal.get(Number(r.id)) || [],
+    })),
+    total: Number(total),
+    page: p,
+    pageSize: ps,
+  }
+}
+
+/**
+ * 执行处置（仅限 PDA）：已批准 → 已处置。按 PDA 实扫来源箱码精准扣减容器 + 刷新缓存 + 写流水；
+ * 报废行额外落 disposal_scrapped 台账与 inventory_disposal_scans 扫码留痕。整单一个事务，任一行失败整单回滚。
+ */
+async function dispose(id, operator, scopeWarehouseIds = null, requestKey = null, { scans = null, pdaWarehouseId = null, deviceId = null } = {}) {
   if (typeof requestKey !== 'string' || !requestKey.trim()) throw new AppError('报废执行必须携带原请求键', 400, 'REQUEST_KEY_REQUIRED')
+  if (!Array.isArray(scans) || !scans.length) throw new AppError('报废出库必须由 PDA 逐箱扫描来源库存条码', 400, 'DISPOSAL_SCANS_REQUIRED')
   const conn = await pool.getConnection()
   let request, commitStarted = false
   try {
     await conn.beginTransaction()
     const row = await lockStatusRow(conn, { table: 'inventory_disposal_orders', id, columns: 'id, warehouse_id, warehouse_name, disposal_no, status', entityName: '处置单' })
     assertInScope(scopeWarehouseIds, row.warehouse_id, '处置单')
+    if (pdaWarehouseId != null && Number(pdaWarehouseId) !== Number(row.warehouse_id)) {
+      throw new AppError('当前 PDA 设备绑定仓库与处置单仓库不一致，禁止跨仓报废', 403, 'PDA_WAREHOUSE_MISMATCH')
+    }
     request = await beginResourceOperationRequest(conn, { requestKey, action: 'disposal.dispose', userId: operator.userId, resourceType: 'inventory_disposal', resourceId: id })
     if (request.replay) {
       const result = await replayDisposal(conn, request, id, scopeWarehouseIds)
@@ -476,6 +539,32 @@ async function dispose(id, operator, scopeWarehouseIds = null, requestKey = null
     const rule = assertStatusAction('inventoryDisposal', 'dispose', row.status)
     const items = await lockScrapItems(conn, id)
     await assertQtyPrecision(conn, items.map(item => ({ productId: item.product_id, qty: item.quantity, label: '报废数量' })))
+
+    const { assertQtyScale } = require('../../utils/qtyPrecision')
+    const itemMap = new Map(items.map(it => [Number(it.id), it]))
+    const scansByItem = new Map()
+    const scanPrecisionChecks = []
+    for (const s of scans) {
+      const itemId = Number(s.itemId)
+      const item = itemMap.get(itemId)
+      if (!item) throw new AppError(`报废明细 #${itemId} 不属于本处置单`, 400)
+      const rawQty = Number(s.qty)
+      assertQtyScale(rawQty, '扫码报废数量')
+      if (!(rawQty > 0)) throw new AppError('扫码报废数量必须大于 0', 400)
+      scanPrecisionChecks.push({ productId: Number(item.product_id), qty: rawQty, label: '扫码报废数量' })
+      const list = scansByItem.get(itemId) || []
+      list.push({ containerId: Number(s.containerId), qty: roundQty(rawQty) })
+      scansByItem.set(itemId, list)
+    }
+    await assertQtyPrecision(conn, scanPrecisionChecks)
+    for (const item of items) {
+      const itemScans = scansByItem.get(Number(item.id)) || []
+      const scannedSum = roundQty(itemScans.reduce((acc, s) => acc + s.qty, 0))
+      const expected = roundQty(Number(item.quantity))
+      if (Math.abs(scannedSum - expected) > 1e-6) {
+        throw new AppError(`商品「${item.product_name}」扫码报废数量 ${scannedSum} 与审批数量 ${expected} 不一致`, 400, 'DISPOSAL_SCAN_QTY_MISMATCH')
+      }
+    }
 
     // 统一加锁顺序：先按 product_id 升序取 inventory_stock 维度锁，再做容器扣减（与盘点提交同序，
     // 防止与出库/上架的「先 stock 后容器」顺序相反造成 ABBA 死锁，见 containerEngine.lockStockDimension 注释）。
@@ -496,24 +585,28 @@ async function dispose(id, operator, scopeWarehouseIds = null, requestKey = null
 
     let disposedValue = 0
     const ledgerRows = []
+    const scanInsertRows = []
+    const printJobIds = []
     for (const item of items) {
       const { product_id, product_name, quantity, unit, unit_value, dispose_type } = item
       const unitCostSnapshot = pureCostMap.get(Number(product_id)) ?? 0
-      const beforeAfter = await adjustContainerStock(conn, {
+      const itemScans = scansByItem.get(Number(item.id)) || []
+      const beforeAfter = await deductFromSpecificContainers(conn, {
         productId: product_id,
         productName: product_name,
         warehouseId: Number(row.warehouse_id),
-        qty: -Number(quantity),
-        unit,
-        sourceType: SOURCE_TYPE.DISPOSAL,
-        sourceRefId: id,
-        sourceRefType: 'disposal',
-        sourceRefNo: row.disposal_no,
-        remark: `${DISPOSE_TYPE_LABEL[dispose_type]} ${row.disposal_no}`,
+        allocations: itemScans,
+        respectReserved: true,
       })
+      for (const d of beforeAfter.deducted) {
+        scanInsertRows.push([
+          id, Number(item.id), d.containerId, d.barcode, d.taken, d.remainingAfter,
+          deviceId ?? null, operator?.userId ?? null, operator?.realName ?? null,
+        ])
+      }
       if (Array.isArray(beforeAfter.deducted) && beforeAfter.deducted.some((d) => Number(d.remainingAfter) > 0)) {
         const { enqueueQtyChangedContainerLabels } = require('../print-jobs/print-jobs.service')
-        await enqueueQtyChangedContainerLabels({
+        const printRes = await enqueueQtyChangedContainerLabels({
           conn,
           warehouseId: Number(row.warehouse_id),
           createdBy: operator?.userId ?? null,
@@ -529,6 +622,8 @@ async function dispose(id, operator, scopeWarehouseIds = null, requestKey = null
               jobUniqueKey: `disposal_deduct_${id}_${d.containerId}`,
             })),
         })
+        const createdPrintIds = Array.isArray(printRes?.printJobIds) ? printRes.printJobIds : (Array.isArray(printRes?.jobIds) ? printRes.jobIds : [])
+        if (createdPrintIds.length) printJobIds.push(...createdPrintIds)
       }
 
       ledgerRows.push([id, row.disposal_no, product_id, item.product_code, product_name, unit,
@@ -559,6 +654,11 @@ async function dispose(id, operator, scopeWarehouseIds = null, requestKey = null
       })
     }
 
+    if (scanInsertRows.length) await conn.query(
+      `INSERT INTO inventory_disposal_scans
+       (disposal_id, disposal_item_id, container_id, barcode, qty, remaining_after, device_id, scanned_by, scanned_by_name) VALUES ?`,
+      [scanInsertRows],
+    )
     if (ledgerRows.length) await conn.query(
       `INSERT INTO disposal_scrapped
        (disposal_id, disposal_no, product_id, product_code, product_name, unit, quantity, unit_value, unit_cost_snapshot,
@@ -569,7 +669,7 @@ async function dispose(id, operator, scopeWarehouseIds = null, requestKey = null
     await conn.query(
       'UPDATE inventory_disposal_orders SET disposed_at=NOW() WHERE id=?', [id],
     )
-    const result = { id, disposalNo: row.disposal_no, disposedValue }
+    const result = { id, disposalNo: row.disposal_no, disposedValue, printJobIds }
     await completeOperationRequest(conn, request, { data: result, message: '报废完成', resourceType: 'inventory_disposal', resourceId: id })
     commitStarted = true
     await conn.commit()
@@ -610,4 +710,4 @@ async function cancel(id, scopeWarehouseIds = null) {
   }
 }
 
-module.exports = { getSuggestions, getScrapValuation, findAll, findById, create, update, submit, approve, reject, dispose, cancel }
+module.exports = { getSuggestions, getScrapValuation, findAll, listPendingForPda, findById, create, update, submit, approve, reject, dispose, cancel }

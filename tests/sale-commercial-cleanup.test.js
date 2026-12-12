@@ -14,9 +14,21 @@ function mainSource(source) {
   const main = tree.statements.find(n => ts.isFunctionDeclaration(n) && n.name?.text === 'main')
   const statement = main.body.statements.find(ts.isTryStatement)
   assert.ok(statement.finallyBlock, 'actual smoke must retain its finally')
+  // If the script reports failures after finally, a top-level return would skip that proof.
+  const reportsAfterCleanup = main.body.statements.at(-1) !== statement
+  if (reportsAfterCleanup) {
+    function forbidEarlyReturn(node) {
+      if (ts.isFunctionLike(node)) return
+      assert.ok(!ts.isReturnStatement(node), 'business flow must reach the post-cleanup proof')
+      ts.forEachChild(node, forbidEarlyReturn)
+    }
+    forbidEarlyReturn(statement)
+  }
+  const success = 'return "business success"'
   return source.slice(main.getStart(tree), statement.tryBlock.getStart(tree))
-    + '{ if (original) throw original; return "business success" }'
-    + source.slice(statement.tryBlock.end, main.end)
+    + '{ if (original) throw original; ' + (reportsAfterCleanup ? '' : success) + ' }'
+    + source.slice(statement.tryBlock.end, main.end - 1)
+    + '\n' + (reportsAfterCleanup ? success : '') + '\n}'
 }
 function includes(error, expected) {
   return error === expected || error?.cause === expected || Array.isArray(error?.errors) && error.errors.some(e => includes(e, expected))
@@ -31,7 +43,7 @@ async function probe(file, mode, source = fs.readFileSync(path.join(__dirname, f
     events.push(sql)
     if ((fault === 'query-error' || fault === 'all-errors') && sql.includes('locked_by_task_id')) fail('OWN_PROOF_QUERY_FAILURE')
     if ((fault === 'device-error' || fault === 'all-errors') && sql.startsWith('DELETE FROM pda_device_sessions')) fail('OWN_DEVICE_CLEANUP_FAILURE')
-    return [{ is_active: 0, count: fault === 'assertion-error' && sql.includes('locked_by_task_id') ? 1 : 0, qty: 0 }]
+    return [{ is_active: 0, n: 0, count: fault === 'assertion-error' && sql.includes('locked_by_task_id') ? 1 : 0, qty: 0 }]
   }
   const server = { close(callback) {
     events.push('server.close')

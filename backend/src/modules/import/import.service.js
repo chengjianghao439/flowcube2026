@@ -4,8 +4,8 @@ const { parseBudgetedRows } = require('./importBudget')
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const { generateMasterCode } = require('../../utils/codeGenerator')
-const { MOVE_TYPE, writeInventoryLog } = require('../../engine/inventoryEngine')
-const { adjustContainerStock, SOURCE_TYPE, getStockProjection } = require('../../engine/containerEngine')
+const { getStockProjection } = require('../../engine/containerEngine')
+const { stageStockImportRow } = require('./import.stock-init')
 const { SETTLEMENT_TYPE, normalizeTermsDays } = require('../../constants/settlementType')
 const { normalizePartyProfile } = require('../../utils/partyProfile')
 const { scopeFilter } = require('../../utils/warehouseScope')
@@ -300,7 +300,7 @@ async function importSingleStockRow({
       return { ok: true }
     }
     const [[product]] = await connection.query(
-      'SELECT id, name, unit FROM product_items WHERE code=? AND deleted_at IS NULL',
+      'SELECT id, code, name, unit FROM product_items WHERE code=? AND deleted_at IS NULL',
       [String(code).trim()],
     )
     if (!product) {
@@ -309,7 +309,7 @@ async function importSingleStockRow({
     }
 
     const [[warehouse]] = await connection.query(
-      'SELECT id FROM inventory_warehouses WHERE id=? AND deleted_at IS NULL AND is_active=1',
+      'SELECT id, name FROM inventory_warehouses WHERE id=? AND deleted_at IS NULL AND is_active=1',
       [+warehouseId],
     )
     if (!warehouse) {
@@ -327,89 +327,30 @@ async function importSingleStockRow({
     const { quantity: current } = await getStockProjection(connection, {
       productId: product.id,
       warehouseId: +warehouseId,
-      lock: true,
+      lock: false,
     })
-    const diff = Math.round((target - current) * 100) / 100
-    // The stock dimension is locked. A later committed row in this batch
-    // supersedes this earlier target without discarding any intervening stock movement.
-    if (diff === 0 || await hasLaterAppliedRow(connection, batchId, rowIndex, product.id, Number(warehouseId))) {
+    if (await hasLaterAppliedRow(connection, batchId, rowIndex, product.id, Number(warehouseId))) {
       await completeRow(connection, batchId, rowIndex, product.id, Number(warehouseId))
       await connection.commit()
       return { ok: true }
     }
 
-    const { before, after, createdContainerId, createdBarcode, createdQty, primaryDeductContainerId, deducted } = await adjustContainerStock(connection, {
-      productId: product.id,
-      productName: product.name,
-      warehouseId: +warehouseId,
-      qty: diff,
-      unit: product.unit,
-      sourceType: SOURCE_TYPE.IMPORT,
-      sourceRefId: batchId,
-      sourceRefType: 'import',
-      sourceRefNo: `IMP${batchId}`,
-      remark: `库存Excel导入 第${rowIndex + 2}行`,
-    })
-    const importLabelTargets = []
-    if (diff > 0 && createdContainerId && createdBarcode) {
-      importLabelTargets.push({
-        containerId: createdContainerId,
-        barcode: createdBarcode,
-        containerType: 1,
-        qty: createdQty || diff,
-        productName: product.name,
-        requestPurpose: 'initial',
-        jobUniqueKey: `import_in_${batchId}_${rowIndex}_${createdContainerId}`,
-      })
-    } else if (diff < 0 && Array.isArray(deducted)) {
-      for (const d of deducted) {
-        if (Number(d.remainingAfter) > 0) {
-          importLabelTargets.push({
-            containerId: d.containerId,
-            barcode: d.barcode,
-            containerType: d.containerType,
-            qty: d.remainingAfter,
-            productName: product.name,
-            requestPurpose: 'reprint',
-            jobUniqueKey: `import_out_${batchId}_${rowIndex}_${d.containerId}`,
-          })
-        }
-      }
-    }
-    if (importLabelTargets.length) {
-      const { enqueueQtyChangedContainerLabels } = require('../print-jobs/print-jobs.service')
-      await enqueueQtyChangedContainerLabels({
-        conn: connection,
-        warehouseId: +warehouseId,
-        createdBy: userId ?? null,
-        containers: importLabelTargets,
-      })
-    }
-
-    const containerId = diff > 0 ? createdContainerId : primaryDeductContainerId
-    const logType = diff > 0 ? 1 : 2
-    await writeInventoryLog(connection, {
-      moveType: MOVE_TYPE.STOCKCHECK,
-      type: logType,
-      productId: product.id,
-      warehouseId: +warehouseId,
-      quantity: Math.abs(diff),
-      beforeQty: before,
-      afterQty: after,
-      refType: 'import',
-      refId: batchId,
-      refNo: `IMP${batchId}`,
-      containerId,
-      sourceType: SOURCE_TYPE.IMPORT,
-      sourceRefId: batchId,
-      remark: `库存Excel导入 第${rowIndex + 2}行`,
-      operatorId: userId,
+    // ERP 上传库存导入文件仅生成待核清单（stock_init_batches / stock_init_items），
+    // 不直接增减容器与现货库存；由仓库在 PDA「期初核实」逐项核对与建标复扫后落账。
+    const staged = await stageStockImportRow(connection, {
+      importBatchId: batchId,
+      rowIndex,
+      product,
+      warehouse,
+      targetQty: target,
+      currentBookQty: current,
+      userId,
       operatorName,
     })
 
     await completeRow(connection, batchId, rowIndex, product.id, Number(warehouseId))
     await connection.commit()
-    return { ok: true }
+    return { ok: true, batchNo: staged.batchNo }
   } catch (error) {
     await connection.rollback()
     // 错误脱敏（2026-08-22 加固）：不回显 MySQL 原始 message（schema 细节）
@@ -426,6 +367,7 @@ async function importStock({ fileBuffer, originalName, operator, scopeWarehouseI
   const userId = operator.userId
   const operatorName = operator?.realName || operator?.operatorName || '未知'
 
+  const stagedBatches = new Set()
   for (const [rowIndex, row] of dataRows.entries()) {
     const outcome = await importSingleStockRow({
       batchId: run.batchId,
@@ -436,12 +378,13 @@ async function importStock({ fileBuffer, originalName, operator, scopeWarehouseI
       scopeWarehouseIds: run.warehouseIds,
     })
     if (!outcome.ok) await recordRowFailure(run.batchId, rowIndex, outcome.error)
+    else if (outcome.batchNo) stagedBatches.add(outcome.batchNo)
   }
 
   const data = await readProgress(run)
   return {
-    data,
-    message: `导入完成：成功${data.success}条${data.errors.length ? `，失败${data.errors.length}条` : ''}`,
+    data: { ...data, pendingInitBatches: [...stagedBatches] },
+    message: `导入预检完成：已生成待核清单 ${data.success} 条${data.errors.length ? `，失败${data.errors.length}条` : ''}，请仓库在 PDA「期初核实」逐项核实后生效`,
   }
 }
 

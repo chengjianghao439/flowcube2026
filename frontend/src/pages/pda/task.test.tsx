@@ -326,3 +326,65 @@ test('扫到余量大于待拣量的普通大箱时，前端直接拦截不提�
   expect(host.textContent).toContain('普通大箱不可直接散拣（条码 I000998）')
   expect(host.textContent).toContain('去拆箱')
 })
+
+test('同事在另一设备扫码后，本页重读任务立即更新进度条、已拣/剩余、已拣箱码与扫码人并联动刷新推荐', async () => {
+  const sugCallsBefore = api.sug.mock.calls.length
+  api.task.mockResolvedValue({
+    ...TASK,
+    items: [{ id: 501, productId: 2782, requiredQty: 10, pickedQty: 3 }],
+    checkBarcodes: [{
+      containerId: 917,
+      barcode: 'I000123',
+      itemId: 501,
+      productId: 2782,
+      productCode: 'P111135',
+      productName: 'CLIP top BLUMOTION 铰链',
+      unit: '个',
+      isPickLabel: false,
+      qty: 3,
+      confirmed: false,
+      pickerName: '晚班拣货员',
+      pickedAt: '2026-12-12T05:00:00Z',
+    }],
+  })
+  // 即使推荐接口暂未返回新数，页面也必须以 task.items 为实时进度事实源，同时触发推荐重读
+  api.sug.mockResolvedValue({
+    items: [{
+      ...SUGGESTIONS.items[0],
+      pickedQty: 3,
+      remaining: 7,
+      suggestions: [],
+    }],
+  })
+
+  await act(async () => {
+    await qc.invalidateQueries({ queryKey: ['pda-task', 42] })
+  })
+  await settle(20, 4)
+
+  expect(host.textContent).toContain('3/10 (30%)')
+  expect(host.textContent).toContain('已拣 3')
+  expect(host.textContent).toContain('剩余待拣7个')
+  expect(host.textContent).toContain('I000123')
+  expect(host.textContent).toContain('晚班拣货员')
+  expect(api.sug.mock.calls.length).toBeGreaterThan(sugCallsBefore)
+})
+
+test('末箱被同事扫完导致冲突报错时，立即重读任务并切离旧扫码入口展示下一阶段', async () => {
+  api.submitScan.mockRejectedValueOnce(new Error('扫码数量超过待拣数量（剩余 0）'))
+  api.task.mockResolvedValue({
+    ...TASK,
+    status: 3,
+    statusName: '待分拣',
+    items: [{ id: 501, productId: 2782, requiredQty: 10, pickedQty: 10 }],
+  })
+
+  await gunScan('I000123')
+  await settle(20, 4)
+
+  expect(api.err).toHaveBeenCalledWith(expect.stringContaining('扫码数量超过待拣数量'))
+  expect(host.textContent).toContain('本任务已完成拣货，已进入「待分拣」')
+  expect(host.textContent).not.toContain('剩余待拣')
+  expect(host.textContent).not.toContain('扫描库存条码')
+  expect(host.textContent).toContain('返回任务列表')
+})

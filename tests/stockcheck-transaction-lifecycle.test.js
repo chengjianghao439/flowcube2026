@@ -51,6 +51,7 @@ function harness({ replay = false, status = 1, fault = null, empty = false, inpu
       if (sql.includes('JOIN product_items')) return [empty ? [] : [stock]]
       if (sql.includes('FROM product_items')) return [[{ id: 7, name: item.product_name, allow_decimal_qty: 0 }]]
       if (sql.includes('FROM inventory_check_item_containers')) return [[]]
+      if (sql.includes('FROM inventory_check_surplus_entries')) return [sql.includes('SUM(') ? [{ total: 0 }] : []]
       if (sql.includes('FROM inventory_check_items')) return [[item]]
       if (sql.includes('FROM inventory_containers')) {
         if (sql.includes('SUM(')) return [[{ qty: 2, product_id: 7, warehouse_id: 3 }]]
@@ -99,13 +100,14 @@ function invoke(h, method, opts = {}) {
   if (method === 'updateItems') return h.api.updateItems(5, [{ id: 8, actualQty: opts.actualQty ?? 2 }], scope)
   if (method === 'refreshItem') return h.api.refreshItem(5, 8, scope)
   if (method === 'cancel') return h.api.cancel(5, scope)
-  if (method === 'submit') return h.api.submit(5, operator, scope, 'same-key')
-  return h.api.saveItemContainerScans(5, 8, opts.scans ?? [{ barcode: 'TX-I', countedQty: 2 }], operator, scope, 'same-key', opts.pdaWarehouseId ?? 3)
+  if (method === 'submit') return h.api.submit(5, operator, scope, 'same-key', opts.pdaWarehouseId ?? 3)
+  return h.api.saveItemContainerScans(5, 8, opts.scans ?? [{ barcode: 'TX-I', countedQty: 2 }], operator, scope, 'same-key', opts.pdaWarehouseId ?? 3, 'empty')
 }
 
 for (const method of ['create', 'updateItems', 'refreshItem', 'cancel', 'submit', 'saveItemContainerScans']) {
+  const defaultStatus = method === 'submit' ? 5 : 1
   test(`${method}: success commits once before release`, async () => {
-    const h = harness()
+    const h = harness({ status: defaultStatus })
     await invoke(h, method)
     assert.equal(h.calls.filter(x => x === 'commit').length, 1)
     assert.equal(h.calls.includes('rollback'), false)
@@ -113,13 +115,13 @@ for (const method of ['create', 'updateItems', 'refreshItem', 'cancel', 'submit'
     assert.equal(h.active(), false)
   })
   test(`${method}: a commit error rolls back before release`, async () => {
-    const h = harness({ fault: 'commit' })
+    const h = harness({ fault: 'commit', status: defaultStatus })
     await assert.rejects(invoke(h, method), /injected commit failure/)
     assert.deepEqual(h.calls.slice(-3), ['commit', 'rollback', 'release'])
     assert.deepEqual(h.committed, [])
   })
   test(`${method}: current warehouse denial has no commit or leaked transaction`, async () => {
-    const h = harness()
+    const h = harness({ status: defaultStatus })
     await assert.rejects(invoke(h, method, { scope: [99] }), e => e instanceof AppError && e.statusCode === 403)
     assert.equal(h.calls.includes('commit'), false)
     assert.equal(h.calls.includes('receipt'), false)
@@ -130,6 +132,7 @@ for (const method of ['create', 'updateItems', 'refreshItem', 'cancel', 'submit'
 }
 
 for (const method of ['submit', 'saveItemContainerScans']) {
+  const defaultStatus = method === 'submit' ? 5 : 1
   test(`${method}: a successful original receipt ends its transaction before release`, async () => {
     const h = harness({ replay: true, status: 2 })
     assert.deepEqual(await invoke(h, method), h.receipt)
@@ -144,7 +147,7 @@ for (const method of ['submit', 'saveItemContainerScans']) {
     assert.deepEqual(h.calls.slice(-2), ['rollback', 'release'])
   })
   test(`${method}: receipt write error rolls back all staged writes`, async () => {
-    const h = harness({ fault: 'receipt' })
+    const h = harness({ fault: 'receipt', status: defaultStatus })
     await assert.rejects(invoke(h, method), /injected receipt failure/)
     assert.equal(h.calls.includes('commit'), false)
     assert.deepEqual(h.calls.slice(-2), ['rollback', 'release'])

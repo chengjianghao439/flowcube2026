@@ -11,6 +11,9 @@ export function usePdaPendingCancelReturns() {
   return useQuery({
     queryKey: ['pda-cancel-returns-pending'],
     queryFn: () => getPendingCancelReturnsApi().then(r => r ?? []),
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
     refetchInterval: isOnline ? 15_000 : false,
   })
 }
@@ -30,5 +33,8 @@ export function usePdaCancelReturnDetail(taskId: number, owner?: KitReadOwner) {
       return data
     },
     enabled: taskId > 0,
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
   })
 }

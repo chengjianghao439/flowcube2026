@@ -6,31 +6,33 @@ import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
  * 路由：/pda/task/:id  (独立全屏，不走 AppLayout)
  */
 import { CircleCheck } from 'lucide-react'
-import { useState, useRef, useCallback } from 'react'
+import { useState, useRef, useCallback, useEffect, useMemo } from 'react'
 import { parseBarcode } from '@/utils/barcode'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   getTaskByIdApi, getPickSuggestionsApi,
   readyToShipApi, reportTaskShortageApi,
-  type TaskStatus, type WarehouseTask,
+  type TaskStatus, type WarehouseTask, type WarehouseTaskCheckBarcode,
 } from '@/api/warehouse-tasks'
 import { createRequestKey } from '@/lib/requestKey'
 import PdaLocationSuggestions from '@/components/pda/PdaLocationSuggestions'
-import PdaShortageDialog from '@/components/pda/PdaShortageDialog'
+import PdaShortageDialog, { PdaShortageButton } from '@/components/pda/PdaShortageDialog'
 import { getContainerByBarcodeApi } from '@/api/inventory'
 import type { PickSuggestionItem } from '@/api/warehouse-tasks'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { Button } from '@/components/ui/button'
-import PdaHeader from '@/components/pda/PdaHeader'
+import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
 import PdaScanner, { type PdaScanOutcome, type PdaScanResolution } from '@/components/pda/PdaScanner'
 import PdaFlash from '@/components/pda/PdaFlash'
 import PdaManualPrintButton from '@/components/pda/PdaManualPrintButton'
-import { PdaEmptyCard, PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
+import { PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { useOfflineScan } from '@/hooks/useOfflineScan'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
+import { useNetworkStatus } from '@/hooks/useNetworkStatus'
+import { usePdaWriteAccess } from '@/hooks/usePdaWriteAccess'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
 import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
 import PdaDoneView from '@/components/pda/PdaDoneView'
@@ -71,11 +73,13 @@ function reachedPostPickStatus(task: WarehouseTask) {
 }
 
 // ─── 子组件：商品拣货卡片 ──────────────────────────────────────────────────────
-function ProductCard({ item, onReportShortage, onNavigate, scanning }: {
+function ProductCard({ item, pickedLogs, onReportShortage, onNavigate, scanning, canPick = true }: {
   item: PickSuggestionItem
-  onReportShortage: (item: PickSuggestionItem) => void
+  pickedLogs?: WarehouseTaskCheckBarcode[]
+  onReportShortage?: (item: PickSuggestionItem) => void
   onNavigate: (to: string) => void
   scanning: boolean
+  canPick?: boolean
 }) {
   const done = item.remaining <= 0
   const pct  = item.requiredQty > 0 ? Math.min(100, Math.round(item.pickedQty / item.requiredQty * 100)) : 0
@@ -96,8 +100,8 @@ function ProductCard({ item, onReportShortage, onNavigate, scanning }: {
             <SoftStatusLabel label="完成" tone="success" className="shrink-0" />
           ) : (
             <div className="shrink-0 rounded-xl bg-primary/10 px-2.5 py-1 text-right tabular-nums">
-              <p className="text-xs font-medium text-primary/80">剩余待拣</p>
-              <p className="text-xl font-black leading-tight text-primary">
+              <p className="text-xs font-medium text-info-ink">剩余待拣</p>
+              <p className="text-xl font-black leading-tight text-info-ink">
                 {formatQty(item.remaining)}
                 <span className="ml-0.5 text-xs font-semibold">{item.unit}</span>
               </p>
@@ -113,17 +117,26 @@ function ProductCard({ item, onReportShortage, onNavigate, scanning }: {
               style={{ width: `${pct}%` }} />
           </div>
         </div>
+        {pickedLogs && pickedLogs.length > 0 && (
+          <div className="rounded-xl bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground space-y-1">
+            {pickedLogs.map((log) => (
+              <div key={`${log.containerId}-${log.itemId}`} className="flex items-center justify-between gap-2">
+                <span className="min-w-0 font-mono font-medium text-foreground [overflow-wrap:anywhere]">
+                  {log.barcode}
+                </span>
+                <span className="shrink-0 tabular-nums">
+                  {log.pickerName ? `${log.pickerName} · ` : ''}×{formatQty(log.qty)}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
         {!done && (
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-medium text-muted-foreground">取货信息</span>
-            <button
-              type="button"
-              disabled={scanning}
-              onClick={() => onReportShortage(item)}
-              className="min-h-11 rounded-md px-2 text-xs font-medium text-warning-ink hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
-            >
-              报缺/破损
-            </button>
+            {onReportShortage && (
+              <PdaShortageButton disabled={scanning} onClick={() => onReportShortage(item)} />
+            )}
           </div>
         )}
         {!done && item.suggestions.length === 0 && Boolean(item.blockedByTasks?.length) && (
@@ -137,10 +150,12 @@ function ProductCard({ item, onReportShortage, onNavigate, scanning }: {
             <p className="font-medium">
               还差 {formatQty(item.pickPlanSummary.unmatchedQty)} {item.unit} 暂无可直拣小箱或散件盒（同仓有 {item.pickPlanSummary.oversizedCaseCount} 个更大整箱{item.pickPlanSummary.minOversizedCaseQty != null ? `，最小余量 ${formatQty(item.pickPlanSummary.minOversizedCaseQty)}` : ''}）。
             </p>
-            <div className="flex flex-wrap gap-2">
-              <Button size="sm" variant="outline" onClick={() => onNavigate('/pda/split?target=cases')}>去拆箱</Button>
-              <Button size="sm" variant="outline" onClick={() => onNavigate('/pda/fill')}>去补散件盒</Button>
-            </div>
+            {canPick && (
+              <div className="flex flex-wrap gap-2">
+                <Button size="sm" variant="outline" onClick={() => onNavigate('/pda/split?target=cases')}>去拆箱</Button>
+                <Button size="sm" variant="outline" onClick={() => onNavigate('/pda/fill')}>去补散件盒</Button>
+              </div>
+            )}
           </div>
         )}
         {!done && (
@@ -163,6 +178,8 @@ export default function PdaTaskPage() {
   const { id }    = useParams<{ id: string }>()
   const taskId    = Number(id) || 0
   const qc        = useQueryClient()
+  const isOnline  = useNetworkStatus() === 'online'
+  const canPick   = usePdaWriteAccess(PERMISSIONS.WAREHOUSE_TASK_PICK)
   const { flash, ok, err, warn }  = usePdaFeedback()
   const onLogFailure = useCallback((error: unknown) => {
     err(formatPdaActionError(error, '扫码日志保存失败，请稍后重试'))
@@ -325,18 +342,87 @@ export default function PdaTaskPage() {
             : null
 
   // ── Queries ───────────────────────────────────────────────────────────
-  const { data: task, isLoading, isError: taskError, refetch: refetchTask } = useQuery({
+  const { data: task, isLoading, isFetching: taskFetching, isError: taskError, refetch: refetchTask } = useQuery({
     queryKey: ['pda-task', taskId],
     queryFn:  () => getTaskByIdApi(taskId),
-    enabled:  taskId > 0, refetchOnWindowFocus: false,
+    enabled:  taskId > 0,
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
+    // 双人/双设备协同拣货：进行中按 5 秒保活同步进度与状态，结束后停止轮询
+    refetchInterval: (query) => {
+      const current = query.state.data
+      return isOnline && taskId > 0 && (!current || current.status === WT_STATUS.PICKING) ? 5_000 : false
+    },
   })
 
-  const { data: sugData, isError: suggestionError, refetch: refetchSug } = useQuery({
+  const isPickingStatus = !task || task.status === WT_STATUS.PICKING
+
+  const { data: sugData, isFetching: sugFetching, isError: suggestionError, refetch: refetchSug } = useQuery({
     queryKey: ['pda-suggestions', taskId],
     queryFn:  () => getPickSuggestionsApi(taskId),
-    enabled:  taskId > 0 && task?.status === 2,
-    refetchOnWindowFocus: false,
+    enabled:  taskId > 0 && task?.status === WT_STATUS.PICKING,
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
+    // 兜底刷新同仓其他订单消耗的库存推荐；本单已拣变化由下方指纹联动立即刷新
+    refetchInterval: isOnline && taskId > 0 && task?.status === WT_STATUS.PICKING ? 15_000 : false,
   })
+
+  // 任务已拣量/状态/已扫条码指纹：任一同事扫码入账后立即驱动推荐箱码与库位数量刷新
+  const taskSyncFingerprint = useMemo(() => {
+    if (!task) return ''
+    const itemsPart = (task.items ?? []).map(i => `${i.id}:${i.pickedQty}:${i.requiredQty}`).join(',')
+    const barcodesPart = (task.checkBarcodes ?? []).map(b => `${b.containerId}:${b.itemId}:${b.qty}`).join(',')
+    return `${task.status}|${itemsPart}|${barcodesPart}`
+  }, [task])
+
+  const prevFingerprintRef = useRef<{ taskId: number; fp: string }>({ taskId: 0, fp: '' })
+  useEffect(() => {
+    if (!taskSyncFingerprint) return
+    const prev = prevFingerprintRef.current
+    prevFingerprintRef.current = { taskId, fp: taskSyncFingerprint }
+    if (prev.taskId === taskId && prev.fp && prev.fp !== taskSyncFingerprint && task?.status === WT_STATUS.PICKING) {
+      void refetchSug()
+    }
+  }, [refetchSug, task?.status, taskId, taskSyncFingerprint])
+
+  // 以 task.items 为实时已拣量事实源合入推荐明细，消除推荐查询滞后导致的旧进度/旧剩余
+  const items: PickSuggestionItem[] = useMemo(() => {
+    if (!isPickingStatus) return []
+    const taskItemById = new Map((task?.items ?? []).map(i => [i.id, i]))
+    const sugItems = sugData?.items ?? []
+    if (sugItems.length === 0) return []
+    return sugItems.map(sug => {
+      const live = taskItemById.get(sug.id)
+      if (!live) return sug
+      const requiredQty = Number(live.requiredQty ?? sug.requiredQty)
+      const taskPicked = Number(live.pickedQty ?? sug.pickedQty)
+      const sugPicked = Number(sug.pickedQty ?? 0)
+      const taskRemaining = Math.max(0, roundQuantity(requiredQty - taskPicked))
+      const sugRemaining = Math.max(0, roundQuantity(Number(sug.remaining ?? taskRemaining)))
+      const pickedQty = Math.max(taskPicked, sugPicked)
+      const remaining = requiredQty !== Number(sug.requiredQty)
+        ? taskRemaining
+        : Math.min(taskRemaining, sugRemaining)
+      return {
+        ...sug,
+        requiredQty,
+        pickedQty,
+        remaining,
+      }
+    })
+  }, [isPickingStatus, sugData?.items, task?.items])
+
+  const pickedLogsByItemId = useMemo(() => {
+    const map = new Map<number, WarehouseTaskCheckBarcode[]>()
+    for (const log of task?.checkBarcodes ?? []) {
+      const list = map.get(log.itemId) ?? []
+      list.push(log)
+      map.set(log.itemId, list)
+    }
+    return map
+  }, [task?.checkBarcodes])
 
   // ── Flash helpers ─────────────────────────────────────────────────────
   // (由 usePdaFeedback 提供，下方旧定义已移除)
@@ -375,8 +461,7 @@ export default function PdaTaskPage() {
     // 整箱拿走路径没有该字段（picked 为 undefined），保持原提示不变。
     let pickedBox: { barcode: string; qty: number; source_remaining_after?: number; print: { queued: boolean; awaitingPrint?: boolean; unprintable: boolean; jobId?: number | null; reason: string | null } | null } | null = null
     try {
-      // 从推荐数据里找 item
-      const items = sugData?.items ?? []
+      // 从合并实时已拣量的推荐数据里找 item
       const match = items.find(i => i.suggestions.some(s => s.barcode === b))
       const container = match?.suggestions.find(s => s.barcode === b)
       if (!match || !container) {
@@ -487,15 +572,21 @@ export default function PdaTaskPage() {
         // 专属引导卡已完整呈现原因与操作按钮，清除通用失败条避免同一提示重复堆叠
         pickAction.clearError()
       }
+      // 扫码冲突或同事已拣完时立即重读任务与推荐，第一时间纠偏页面数字与任务状态
+      void refetchTask()
+      if (task?.status === WT_STATUS.PICKING) void refetchSug()
       err(rawMsg)
       logError({ taskId, barcode: b, reason: rawMsg })
       return 'rejected'
     } finally { scanInFlight.current = false; setScanning(false) }
   }
 
-  const items: PickSuggestionItem[] = sugData?.items ?? []
-  const totalReq  = items.reduce((s,i) => s + i.requiredQty, 0)
-  const totalPick = items.reduce((s,i) => s + i.pickedQty,   0)
+  const totalReq = (task?.items?.length
+    ? task.items.reduce((s, i) => roundQuantity(s + Number(i.requiredQty || 0)), 0)
+    : items.reduce((s, i) => roundQuantity(s + i.requiredQty), 0))
+  const totalPick = (task?.items?.length
+    ? task.items.reduce((s, i) => roundQuantity(s + Number(i.pickedQty || 0)), 0)
+    : items.reduce((s, i) => roundQuantity(s + i.pickedQty), 0))
   const allItemsPicked = items.length > 0 && items.every(i => i.remaining <= 0)
   const canManualReady = allItemsPicked && task?.status === WT_STATUS.PICKING
 
@@ -615,7 +706,7 @@ export default function PdaTaskPage() {
       <PdaNextStep
         enabled={canHandoff && nextStatus === WT_STATUS.SORTING}
         required={[PERMISSIONS.SORTING_BIN_VIEW, PERMISSIONS.WAREHOUSE_TASK_SORT]}
-        to={`/pda/sort?taskId=${taskId}`} label="去分拣复核" hint="先扫本单整箱码或取货码放入分拣格，放齐后再在复核确认中逐件扫码核对。"
+        to="/pda/sort" label="去分拣复核" hint="先扫整箱码或取货码放入分拣格，放齐后再在复核确认中逐件扫码核对。"
       />
       <PdaNextStep
         enabled={canHandoff && nextStatus === WT_STATUS.CHECKING}
@@ -642,7 +733,18 @@ export default function PdaTaskPage() {
         subtitle={task?.customerName}
         backLabel="← 拣货列表"
         onBack={() => navigate('/pda/picking')}
-        right={task?.priority === 1 ? <SoftStatusLabel label="加急" tone="danger" /> : undefined}
+        right={(
+          <div className="flex items-center gap-1.5">
+            {task?.priority === 1 && <SoftStatusLabel label="加急" tone="danger" />}
+            <PdaRefreshButton
+              loading={taskFetching || sugFetching}
+              onRefresh={() => {
+                void refetchTask()
+                if (task?.status === WT_STATUS.PICKING) void refetchSug()
+              }}
+            />
+          </div>
+        )}
         progress={{ current: totalPick, total: totalReq, label: '拣货进度' }}
       />
 
@@ -685,22 +787,70 @@ export default function PdaTaskPage() {
           )}
           {isLoading && <PdaLoading className="h-32" />}
           {(taskError || suggestionError) && <PdaQueryError onRetry={() => { void refetchTask(); void refetchSug() }} />}
-          {!taskError && !suggestionError && items.map(item => (
+          {!taskError && !suggestionError && isPickingStatus && items.map(item => (
             <ProductCard
               key={item.id}
               item={item}
+              pickedLogs={pickedLogsByItemId.get(item.id)}
               scanning={scanning || pickAction.submitBlocked || readyAction.submitBlocked}
+              canPick={canPick}
               onNavigate={(to) => navigate(to)}
-              onReportShortage={(target) => {
+              onReportShortage={canPick ? (target) => {
                 shortageKeyRef.current = createRequestKey('shortage')
                 setShortageItem(target)
                 setShortageReason('missing')
                 setShortageRemark('')
-              }}
+              } : undefined}
             />
           ))}
-          {!isLoading && !taskError && !suggestionError && items.length===0 && task?.status!==2 && (
-            <PdaEmptyCard title={`任务状态：${task?.statusName ?? '…'}`} />
+          {!isLoading && !taskError && task && !isPickingStatus && (
+            <div className="space-y-3">
+              <PdaCard className="space-y-2.5 text-center">
+                <p className="text-sm font-semibold text-foreground">
+                  {reachedPostPickStatus(task)
+                    ? `本任务已完成拣货，已进入「${task.statusName || WT_STATUS_NAME[task.status] || `状态 ${task.status}`}」`
+                    : `任务状态：${task.statusName ?? '…'}`}
+                </p>
+                {reachedPostPickStatus(task) && (
+                  <p className="text-xs text-muted-foreground">
+                    已停止当前旧拣货扫码入口，请前往下一作业阶段或返回拣货列表。
+                  </p>
+                )}
+                <div className="pt-1 space-y-2">
+                  <PdaNextStep
+                    enabled={task.status === WT_STATUS.SORTING}
+                    required={[PERMISSIONS.SORTING_BIN_VIEW, PERMISSIONS.WAREHOUSE_TASK_SORT]}
+                    to="/pda/sort"
+                    label="去分拣复核"
+                    hint="先扫整箱码或取货码放入分拣格，放齐后再在复核确认中逐件扫码核对。"
+                  />
+                  <PdaNextStep
+                    enabled={task.status === WT_STATUS.CHECKING}
+                    required={[PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_CHECK]}
+                    to={`/pda/sort?mode=check&taskId=${taskId}`}
+                    label="去复核"
+                    hint="请在分拣复核页逐件扫描库存条码核对数量。"
+                  />
+                  <PdaNextStep
+                    enabled={task.status === WT_STATUS.PACKING}
+                    required={[PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.WAREHOUSE_TASK_PACK]}
+                    to={`/pda/pack/${taskId}`}
+                    label="去打包"
+                    hint="本单已分拣复核完成，可直接装箱打包。"
+                  />
+                  <PdaNextStep
+                    enabled={task.status === WT_STATUS.SHIPPING && (task.taskType === 'purchase_return' || task.taskType === 'sale_return_out')}
+                    required={[PERMISSIONS.WAREHOUSE_TASK_SHIP]}
+                    to="/pda/ship"
+                    label="去出库"
+                    hint="请在待出库的退货任务中核对单号后确认出库。"
+                  />
+                  <Button type="button" size="pda" variant="outline" className="w-full" onClick={() => navigate('/pda/picking')}>
+                    返回任务列表
+                  </Button>
+                </div>
+              </PdaCard>
+            </div>
           )}
         </div>
       </div>
@@ -709,27 +859,35 @@ export default function PdaTaskPage() {
         默认「扫码模式」：不渲染输入框、不聚焦，进页面不会弹软键盘，扫码枪直接扫；
         需要手输时点「手动输入」按钮才渲染输入框并唤起软键盘（2026-09-17 用户要求）。
       */}
-      <PdaBottomBar>
-        {canManualReady && (
-          <Button
-            size="pda"
-            className="w-full"
+      {!isPickingStatus ? null : canPick ? (
+        <PdaBottomBar>
+          {canManualReady && (
+            <Button
+              size="pda"
+              className="w-full"
+              disabled={isLoading || taskError || suggestionError || scanning || pickAction.submitBlocked || readyAction.submitBlocked}
+              onClick={() => { void handleManualReady() }}
+            >
+              {scanning ? '提交中…' : '完成拣货'}
+            </Button>
+          )}
+          <PdaScanner
+            onScan={handleScan}
+            resolution={pendingScan && (pendingScan.action === 'pick' ? pickAction : readyAction).phase === 'failed'
+              ? { requestKey: pendingScan.requestKey, outcome: 'rejected' } : scanResolution}
+            placeholder="扫描库存条码"
+            busy={scanning}
             disabled={isLoading || taskError || suggestionError || scanning || pickAction.submitBlocked || readyAction.submitBlocked}
-            onClick={() => { void handleManualReady() }}
-          >
-            {scanning ? '提交中…' : '完成拣货'}
-          </Button>
-        )}
-        <PdaScanner
-          onScan={handleScan}
-          resolution={pendingScan && (pendingScan.action === 'pick' ? pickAction : readyAction).phase === 'failed'
-            ? { requestKey: pendingScan.requestKey, outcome: 'rejected' } : scanResolution}
-          placeholder="扫描库存条码"
-          busy={scanning}
-          disabled={isLoading || taskError || suggestionError || scanning || pickAction.submitBlocked || readyAction.submitBlocked}
-          onDuplicate={() => err('重复扫码，请稍候')}
-        />
-      </PdaBottomBar>
+            onDuplicate={() => err('重复扫码，请稍候')}
+          />
+        </PdaBottomBar>
+      ) : (
+        <div className="mx-auto w-full max-w-md px-4 pb-6">
+          <p className="rounded-xl border border-border bg-muted/40 px-3 py-2 text-center text-xs text-muted-foreground">
+            当前为同仓只读查看模式，具备拣货权限的仓员可扫码拣货。
+          </p>
+        </div>
+      )}
 
 
       {shortageItem && (

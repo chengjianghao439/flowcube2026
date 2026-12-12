@@ -1,7 +1,7 @@
 const { Router } = require('express')
 const { z }      = require('zod')
 const ctrl       = require('./packages.controller')
-const { authMiddleware, requirePermission } = require('../../middleware/auth')
+const { authMiddleware, requirePermission, requirePdaExecution } = require('../../middleware/auth')
 const { PERMISSIONS } = require('../../constants/permissions')
 const { pdaOnly } = require('../../middleware/pdaOnly')
 const { pdaSessionRequired, pdaSessionOptional } = require('../../middleware/pdaSession')
@@ -26,7 +26,7 @@ router.get('/barcode/:barcode', pdaSessionOptional(), requirePermission(PERMISSI
 router.post('/',
   pdaOnly,
   pdaSessionRequired(),
-  requirePermission(PERMISSIONS.WAREHOUSE_TASK_PACK),
+  requirePdaExecution(PERMISSIONS.WAREHOUSE_TASK_PACK),
   validateBody(z.object({
     warehouseTaskId: z.number().int().positive('warehouseTaskId 必填'),
     remark:          z.string().max(200).optional(),
@@ -42,7 +42,7 @@ router.post('/',
 router.post('/:id/add-item',
   pdaOnly,
   pdaSessionRequired(),
-  requirePermission(PERMISSIONS.WAREHOUSE_TASK_PACK),
+  requirePdaExecution(PERMISSIONS.WAREHOUSE_TASK_PACK),
   validateBody(z.object({
     productCode:      z.string().min(1).optional(),
     labelBarcode:     z.string().min(1).optional(),
@@ -57,7 +57,7 @@ router.post('/:id/add-item',
 router.post('/:id/remove-item',
   pdaOnly,
   pdaSessionRequired(),
-  requirePermission(PERMISSIONS.WAREHOUSE_TASK_PACK),
+  requirePdaExecution(PERMISSIONS.WAREHOUSE_TASK_PACK),
   validateBody(z.object({
     itemId: z.number().int().positive('itemId 必填'),
     qty:    z.number().positive('数量必须大于 0').optional(),
@@ -66,13 +66,13 @@ router.post('/:id/remove-item',
 )
 
 // POST /api/packages/:id/void        — 作废单箱
-router.post('/:id/void', pdaOnly, pdaSessionRequired(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_PACK), ctrl.voidPackage)
+router.post('/:id/void', pdaOnly, pdaSessionRequired(), requirePdaExecution(PERMISSIONS.WAREHOUSE_TASK_PACK), ctrl.voidPackage)
 
 // PUT  /api/packages/:id/finish      — 完成打包
-router.put('/:id/finish', pdaOnly, pdaSessionRequired(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_PACK), ctrl.finish)
+router.put('/:id/finish', pdaOnly, pdaSessionRequired(), requirePdaExecution(PERMISSIONS.WAREHOUSE_TASK_PACK), ctrl.finish)
 
 // POST /api/packages/:id/verify-ship — PDA 出库逐箱扫码核对落库
-router.post('/:id/verify-ship', pdaOnly, pdaSessionRequired(), requirePermission(PERMISSIONS.WAREHOUSE_TASK_SHIP), ctrl.verifyShip)
+router.post('/:id/verify-ship', pdaOnly, pdaSessionRequired(), requirePdaExecution(PERMISSIONS.WAREHOUSE_TASK_SHIP), ctrl.verifyShip)
 
 // POST /api/packages/:id/print-label — 补打箱贴
 // 补打是打印动作，ERP 端也该能发起 → 用 pdaSessionOptional：纯 PC 请求（无 PDA 标记）走

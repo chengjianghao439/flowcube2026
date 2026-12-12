@@ -44,6 +44,13 @@ async function assertLocationDeletable(id) {
   if (containers[0]) {
     throw new AppError('库位仍被库存条码引用，禁止删除；请改为停用', 409)
   }
+  const [[bindRow]] = await pool.query(
+    'SELECT COUNT(*) AS c FROM product_rack_bindings WHERE location_id=? AND deleted_at IS NULL',
+    [id],
+  )
+  if (Number(bindRow?.c || 0) > 0) {
+    throw new AppError(`库位仍被 ${Number(bindRow.c)} 条商品货架绑定引用，请先在 PDA 解除绑定或改为停用`, 409)
+  }
 }
 
 async function findAll({ page = 1, pageSize = 20, keyword = '', warehouseId = null, status = '', zone = '', scopeWarehouseIds = null }) {

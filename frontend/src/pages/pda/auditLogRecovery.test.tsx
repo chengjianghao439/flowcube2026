@@ -7,7 +7,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import apiClient from '@/api/client'
-import { AppToast } from '@/components/shared/AppToast'
+import { PdaGlobalFlash } from '@/components/pda/PdaFlash'
 import { useOfflineScan } from '@/hooks/useOfflineScan'
 import Page from './task'
 
@@ -66,7 +66,7 @@ beforeEach(async () => {
   }
   cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
   host = document.createElement('div'); document.body.append(host); root = createRoot(host)
-  await act(async () => { root.render(<QueryClientProvider client={cache}><MemoryRouter initialEntries={['/pda/task/42']}><Routes><Route path="/pda/task/:id" element={<><Page /><UndoTrigger /><AppToast placement="pda" /></>} /></Routes></MemoryRouter></QueryClientProvider>) })
+  await act(async () => { root.render(<QueryClientProvider client={cache}><MemoryRouter initialEntries={['/pda/task/42']}><Routes><Route path="/pda/task/:id" element={<><Page /><UndoTrigger /><PdaGlobalFlash /></>} /></Routes></MemoryRouter></QueryClientProvider>) })
   await settle()
 })
 afterEach(async () => {
@@ -80,6 +80,7 @@ for (const kind of ['error', 'undo']) for (const status of [400, 500]) {
     else { await act(async () => [...host.querySelectorAll('button')].find(button => button.textContent === '测试撤销日志')!.click()); await settle() }
     const message = status === 400 ? '条码不能超过64个字符' : '日志保存失败，请稍后重试'
     expect(document.querySelectorAll('.fc-toast')).toHaveLength(0)
+    expect(document.querySelectorAll('[data-pda-global-flash]')).toHaveLength(0)
     expect(host.querySelectorAll('[role="alert"]')).toHaveLength(1)
     expect(host.querySelector('[role="alert"]')?.textContent).toContain(message)
     expect(calls.filter(config => config.url === `/scan-logs/${kind}`)).toHaveLength(1)

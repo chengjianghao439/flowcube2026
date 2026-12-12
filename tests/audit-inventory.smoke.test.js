@@ -406,7 +406,13 @@ async function main() {
     const arrival = await f.receive(5)
     await arrival.putaway(arrival.containers[0])
     assert.equal(await f.bindingQty(), 0)
-    await assert.rejects(receipt.voidReceipt(arrival.taskId, operator), /预占/)
+    await receipt.requestVoidReceipt(arrival.taskId, { reason: '核对预占保护' }, operator, [wh])
+    const [[box]] = await conn.query('SELECT barcode FROM inventory_containers WHERE id=?', [arrival.containers[0]])
+    const verified = await receipt.verifyVoidContainer(arrival.taskId, box, operator, { pdaWarehouseId: wh, scopeWarehouseIds: [wh] })
+    assert.equal(verified.allVerified, true)
+    await assert.rejects(receipt.voidReceipt(arrival.taskId, operator, [wh], { pdaWarehouseId: wh }),
+      e => e.statusCode === 409 && /预占/.test(e.message))
+    assert.equal((await f.stock()).reserved, 5)
     assert.equal((await f.stock()).quantity, 5)
   }, 'READ COMMITTED')
   test('F05 两采购明细快照不能把第二销售重复绑定到已满采购行', async f => {

@@ -8,7 +8,7 @@
 import { useCallback, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { CheckCircle2, CircleCheck, ClipboardCheck } from 'lucide-react'
+import { CheckCircle2, ChevronDown, ChevronUp, CircleCheck, ClipboardCheck } from 'lucide-react'
 import {
   getTaskByIdApi,
   getTasksApi,
@@ -29,6 +29,7 @@ import { PdaEmptyCard, PdaListSkeleton, PdaLoading, PdaQueryError } from '@/comp
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { Button } from '@/components/ui/button'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
+import { usePdaWriteAccess } from '@/hooks/usePdaWriteAccess'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { parseBarcode } from '@/utils/barcode'
@@ -45,8 +46,6 @@ interface CheckScanResult {
   itemId: number
   qty: number
 }
-
-type CheckFilterTab = 'all' | 'unconfirmed' | 'confirmed'
 
 interface CheckRow {
   key: string
@@ -88,8 +87,9 @@ export default function SortCheckPanel({
   const qc = useQueryClient()
   const isOnline = useNetworkStatus() === 'online'
   const { flash, ok, err, warn, clear } = usePdaFeedback()
+  const canCheck = usePdaWriteAccess(PERMISSIONS.WAREHOUSE_TASK_CHECK)
   const [scanning, setScanning] = useState(false)
-  const [filterTab, setFilterTab] = useState<CheckFilterTab>('all')
+  const [confirmedOpen, setConfirmedOpen] = useState(false)
   const [doneTask, setDoneTask] = useState<{ id: number; taskNo: string; sortingBinCode?: string | null } | null>(null)
   const [pendingScanKey, setPendingScanKey] = useState<string | null>(null)
   const [scanResolution, setScanResolution] = useState<PdaScanResolution | null>(null)
@@ -122,7 +122,10 @@ export default function SortCheckPanel({
     queryKey: ['pda-check-task', selectedTaskId],
     queryFn: () => getTaskByIdApi(selectedTaskId!),
     enabled: Boolean(selectedTaskId && selectedTaskId > 0),
-    refetchOnWindowFocus: false,
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
+    refetchInterval: isOnline && Boolean(selectedTaskId && selectedTaskId > 0) ? 15_000 : false,
   })
 
   const invalidateAfterCheck = useCallback(async (tid: number) => {
@@ -368,7 +371,7 @@ export default function SortCheckPanel({
           {!listLoading && !listError && checkingTasks.length > 0 && (
             <>
               <div className="flex items-center justify-between px-0.5">
-                <p className="text-xs font-semibold text-muted-foreground">待复核订单 · 点选或扫格号进入</p>
+                <p className="text-xs font-semibold text-muted-foreground">{canCheck ? '待复核订单 · 点选或扫格号进入' : '待复核订单 · 点选查看进度'}</p>
                 <span className="text-xs tabular-nums text-muted-foreground">{checkingTasks.length} 单</span>
               </div>
               <div className="space-y-2.5">
@@ -417,14 +420,22 @@ export default function SortCheckPanel({
             </>
           )}
         </div>
-        <PdaBottomBar>
-          {flash && <div><PdaFlash flash={flash} inline /></div>}
-          <PdaScanner
-            onScan={handleSelectScan}
-            placeholder="扫描分拣格码（如 S03）开始复核"
-            disabled={listLoading || listError}
-          />
-        </PdaBottomBar>
+        {canCheck ? (
+          <PdaBottomBar>
+            {flash && <div><PdaFlash flash={flash} inline /></div>}
+            <PdaScanner
+              onScan={handleSelectScan}
+              placeholder="扫描分拣格码（如 S03）开始复核"
+              disabled={listLoading || listError}
+            />
+          </PdaBottomBar>
+        ) : (
+          <div className="mx-auto w-full max-w-md px-4 pb-6">
+            <p className="rounded-xl border border-border bg-muted/40 px-3 py-2 text-center text-xs text-muted-foreground">
+              当前为同仓只读查看模式，请由复核员扫码复核。
+            </p>
+          </div>
+        )}
       </>
     )
   }
@@ -433,9 +444,9 @@ export default function SortCheckPanel({
   return (
     <>
       <div className="flex-1 flex flex-col w-full pb-8">
-        {!taskLoading && !taskError && task && (
-          <div className="mt-2 w-full border-y border-border bg-muted/50">
-            <div className="max-w-md mx-auto px-4 py-3 space-y-2.5">
+        <div className="max-w-md mx-auto flex-1 px-4 pt-3 space-y-3 w-full">
+          {!taskLoading && !taskError && task && (
+            <div className="rounded-2xl border border-border bg-card px-3.5 py-3 space-y-2">
               <div className="flex min-w-0 items-start gap-2.5">
                 {task.sortingBinCode && (
                   <div className="flex shrink-0 flex-col items-center justify-center rounded-xl border border-success/30 bg-success/10 px-2.5 py-1.5 text-center">
@@ -462,27 +473,17 @@ export default function SortCheckPanel({
                   )}
                 </div>
               </div>
-              <div className="space-y-1">
-                <div className="flex justify-between text-xs tabular-nums text-muted-foreground">
-                  <span>复核确认进度</span>
-                  <span className="font-medium text-foreground">
-                    {hasBarcodeList
-                      ? `${confirmedCount} / ${totalCount} 码 (${checkPct}%)`
-                      : `${formatQty(totalChecked)} / ${formatQty(totalReq)} (${checkPct}%)`}
-                  </span>
-                </div>
-                <div className="h-1.5 rounded-full bg-background">
-                  <div
-                    className={`h-1.5 rounded-full transition-all motion-reduce:transition-none ${checkPct >= 100 ? 'bg-success' : 'bg-primary'}`}
-                    style={{ width: `${checkPct}%` }}
-                  />
-                </div>
+              <div className="flex items-center justify-between border-t border-border/60 pt-2 text-xs tabular-nums text-muted-foreground">
+                <span>复核确认进度</span>
+                <span className="font-semibold text-foreground">
+                  {hasBarcodeList
+                    ? `${confirmedCount} / ${totalCount} 码 (${checkPct}%)`
+                    : `${formatQty(totalChecked)} / ${formatQty(totalReq)} (${checkPct}%)`}
+                </span>
               </div>
             </div>
-          </div>
-        )}
+          )}
 
-        <div className="max-w-md mx-auto flex-1 px-4 pt-3 space-y-3 w-full">
           <PdaCriticalActionNotice
             blockedReason={checkAction.blockedReason}
             pendingRecord={checkAction.pendingRecord}
@@ -526,105 +527,96 @@ export default function SortCheckPanel({
                 </PdaCard>
               ) : (
                 <div className="space-y-3">
-                  {/* 状态统计与筛选：全部 / 未确认 / 已确认（按条码原子核对，仅两态） */}
-                  <div className="grid grid-cols-3 gap-2" role="group" aria-label="按复核状态筛选">
-                    {([
-                      { key: 'all', label: '全部', count: totalCount, activeCls: 'border-primary bg-primary/10 text-primary', countCls: 'text-foreground' },
-                      { key: 'unconfirmed', label: '未确认', count: unconfirmedRows.length, activeCls: 'border-destructive/50 bg-destructive/10 text-destructive-ink', countCls: unconfirmedRows.length > 0 ? 'text-destructive-ink' : 'text-muted-foreground' },
-                      { key: 'confirmed', label: '已确认', count: confirmedRows.length, activeCls: 'border-success/50 bg-success/10 text-success-ink', countCls: confirmedRows.length > 0 ? 'text-success-ink' : 'text-muted-foreground' },
-                    ] as const).map((tabOpt) => {
-                      const active = filterTab === tabOpt.key
-                      return (
-                        <button
-                          key={tabOpt.key}
-                          type="button"
-                          aria-pressed={active}
-                          onClick={() => setFilterTab(tabOpt.key)}
-                          className={`flex min-h-11 flex-col items-center justify-center rounded-xl border px-2 py-1.5 text-center transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-                            active
-                              ? tabOpt.activeCls
-                              : 'border-border bg-card text-muted-foreground hover:text-foreground'
-                          }`}
-                        >
-                          <span className="text-xs font-medium leading-tight whitespace-nowrap">{tabOpt.label}</span>
-                          <span className={`mt-0.5 text-sm font-bold leading-tight tabular-nums ${active ? '' : tabOpt.countCls}`}>
-                            {tabOpt.count}
-                          </span>
-                        </button>
-                      )
-                    })}
-                  </div>
-
-                  {([
-                    {
-                      key: 'unconfirmed' as const,
-                      title: '未确认',
-                      emptyText: '全部条码已确认',
-                      list: unconfirmedRows,
-                      titleCls: 'text-destructive-ink',
-                      cardBorderCls: 'border-destructive/30',
-                    },
-                    {
-                      key: 'confirmed' as const,
-                      title: '已确认',
-                      emptyText: '暂无已确认条码',
-                      list: confirmedRows,
-                      titleCls: 'text-success-ink',
-                      cardBorderCls: 'border-success/30',
-                    },
-                  ]).filter((sec) => filterTab === 'all' || filterTab === sec.key).map((sec) => (
-                    <section key={sec.key} className="space-y-1.5" aria-label={sec.title}>
-                      <div className="flex items-center justify-between px-1">
-                        <p className={`text-xs font-semibold ${sec.titleCls}`}>{sec.title}</p>
-                        <span className="text-xs tabular-nums text-muted-foreground">
-                          {sec.list.length} {hasBarcodeList ? '码' : '项'}
-                        </span>
+                  {/* 默认仅展示未确认条码，消除二层筛选 tab 占位 */}
+                  <section className="space-y-1.5" aria-label="未确认">
+                    <div className="flex items-center justify-between px-1">
+                      <p className="text-xs font-semibold text-destructive-ink">未确认</p>
+                      <span className="text-xs tabular-nums text-muted-foreground">
+                        {unconfirmedRows.length} {hasBarcodeList ? '码' : '项'}
+                      </span>
+                    </div>
+                    {unconfirmedRows.length === 0 ? (
+                      <div className="rounded-2xl border border-border bg-card px-3.5 py-3 text-xs text-muted-foreground">
+                        全部条码已确认
                       </div>
-                      {sec.list.length === 0 ? (
-                        <div className="rounded-2xl border border-border bg-card px-3.5 py-3 text-xs text-muted-foreground">
-                          {sec.emptyText}
-                        </div>
-                      ) : (
-                        <div className={`overflow-hidden rounded-2xl border ${sec.cardBorderCls} bg-card divide-y divide-border/60`}>
-                          {sec.list.map((row) => (
-                            <div key={row.key} className="p-3.5 space-y-2">
-                              <div className="flex items-start justify-between gap-2">
-                                <div className="min-w-0 flex-1 space-y-0.5">
-                                  {row.barcode && (
-                                    <p className="font-mono text-xs font-semibold text-muted-foreground [overflow-wrap:anywhere]">
-                                      {row.isPickLabel ? '取货码' : '整箱'} {row.barcode}
-                                    </p>
-                                  )}
-                                  <PdaProductIdentity code={row.productCode} name={row.productName} view="detail" />
-                                  {(row.articleNumber || row.spec || row.color) && (
-                                    <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
-                                      {[row.articleNumber, row.spec, row.color].filter(Boolean).join(' / ')}
-                                    </p>
-                                  )}
-                                </div>
-                                {row.confirmed ? (
+                    ) : (
+                      <div className="overflow-hidden rounded-2xl border border-destructive/30 bg-card divide-y divide-border/60">
+                        {unconfirmedRows.map((row) => (
+                          <div key={row.key} className="p-3.5 space-y-2">
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0 flex-1 space-y-0.5">
+                                {row.barcode && (
+                                  <p className="font-mono text-xs font-semibold text-muted-foreground [overflow-wrap:anywhere]">
+                                    {row.isPickLabel ? '取货码' : '整箱'} {row.barcode}
+                                  </p>
+                                )}
+                                <PdaProductIdentity code={row.productCode} name={row.productName} view="detail" />
+                                {(row.articleNumber || row.spec || row.color) && (
+                                  <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                                    {[row.articleNumber, row.spec, row.color].filter(Boolean).join(' / ')}
+                                  </p>
+                                )}
+                              </div>
+                              <span className="shrink-0 rounded-md bg-destructive/10 px-2 py-0.5 text-xs font-semibold tabular-nums text-destructive-ink">
+                                未确认 · {formatQty(row.qty)} {row.unit}
+                              </span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+
+                  {confirmedRows.length > 0 && (
+                    <div className="space-y-2">
+                      <button
+                        type="button"
+                        aria-expanded={confirmedOpen}
+                        onClick={() => setConfirmedOpen(v => !v)}
+                        className="flex min-h-11 w-full items-center justify-between rounded-xl border border-border/70 bg-muted/40 px-3.5 py-2 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      >
+                        <span className="tabular-nums">已确认（{confirmedRows.length} {hasBarcodeList ? '码' : '项'}）· 展开查看</span>
+                        {confirmedOpen
+                          ? <ChevronUp className="h-4 w-4 shrink-0" aria-hidden="true" />
+                          : <ChevronDown className="h-4 w-4 shrink-0" aria-hidden="true" />}
+                      </button>
+                      {confirmedOpen && (
+                        <section className="space-y-1.5" aria-label="已确认">
+                          <div className="overflow-hidden rounded-2xl border border-success/30 bg-card divide-y divide-border/60">
+                            {confirmedRows.map((row) => (
+                              <div key={row.key} className="p-3.5 space-y-2">
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="min-w-0 flex-1 space-y-0.5">
+                                    {row.barcode && (
+                                      <p className="font-mono text-xs font-semibold text-muted-foreground [overflow-wrap:anywhere]">
+                                        {row.isPickLabel ? '取货码' : '整箱'} {row.barcode}
+                                      </p>
+                                    )}
+                                    <PdaProductIdentity code={row.productCode} name={row.productName} view="detail" />
+                                    {(row.articleNumber || row.spec || row.color) && (
+                                      <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                                        {[row.articleNumber, row.spec, row.color].filter(Boolean).join(' / ')}
+                                      </p>
+                                    )}
+                                  </div>
                                   <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-success/10 px-2 py-0.5 text-xs font-semibold tabular-nums text-success-ink">
                                     <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
                                     已确认 · {formatQty(row.qty)} {row.unit}
                                   </span>
-                                ) : (
-                                  <span className="shrink-0 rounded-md bg-destructive/10 px-2 py-0.5 text-xs font-semibold tabular-nums text-destructive-ink">
-                                    未确认 · {formatQty(row.qty)} {row.unit}
-                                  </span>
+                                </div>
+                                {(row.checkerName || row.checkedAt) && (
+                                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                                    {row.checkerName && <span>复核人：{row.checkerName}</span>}
+                                    {row.checkedAt && <span className="tabular-nums">{formatShortTime(row.checkedAt)}</span>}
+                                  </div>
                                 )}
                               </div>
-                              {row.confirmed && (row.checkerName || row.checkedAt) && (
-                                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-                                  {row.checkerName && <span>复核人：{row.checkerName}</span>}
-                                  {row.checkedAt && <span className="tabular-nums">{formatShortTime(row.checkedAt)}</span>}
-                                </div>
-                              )}
-                            </div>
-                          ))}
-                        </div>
+                            ))}
+                          </div>
+                        </section>
                       )}
-                    </section>
-                  ))}
+                    </div>
+                  )}
                 </div>
               )}
             </>
@@ -632,18 +624,26 @@ export default function SortCheckPanel({
         </div>
       </div>
 
-      <PdaBottomBar>
-        {flash && <div><PdaFlash flash={flash} inline /></div>}
-        <PdaScanner
-          onScan={handleCheckScan}
-          resolution={pendingScanKey && checkAction.phase === 'failed'
-            ? { requestKey: pendingScanKey, outcome: 'rejected' } : scanResolution}
-          placeholder="扫整箱码或取货码确认商品无误"
-          busy={scanning}
-          disabled={taskLoading || taskError || !task || task.status !== WT_STATUS.CHECKING || scanning || checkAction.submitBlocked}
-          onDuplicate={() => err('重复扫码，请稍候')}
-        />
-      </PdaBottomBar>
+      {canCheck ? (
+        <PdaBottomBar>
+          {flash && <div><PdaFlash flash={flash} inline /></div>}
+          <PdaScanner
+            onScan={handleCheckScan}
+            resolution={pendingScanKey && checkAction.phase === 'failed'
+              ? { requestKey: pendingScanKey, outcome: 'rejected' } : scanResolution}
+            placeholder="扫整箱码或取货码确认商品无误"
+            busy={scanning}
+            disabled={taskLoading || taskError || !task || task.status !== WT_STATUS.CHECKING || scanning || checkAction.submitBlocked}
+            onDuplicate={() => err('重复扫码，请稍候')}
+          />
+        </PdaBottomBar>
+      ) : (
+        <div className="mx-auto w-full max-w-md px-4 pb-6">
+          <p className="rounded-xl border border-border bg-muted/40 px-3 py-2 text-center text-xs text-muted-foreground">
+            当前为同仓只读查看模式，请由复核员扫码确认。
+          </p>
+        </div>
+      )}
     </>
   )
 }

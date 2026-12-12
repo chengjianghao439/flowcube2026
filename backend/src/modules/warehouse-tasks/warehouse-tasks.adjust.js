@@ -385,7 +385,7 @@ async function getAdjustmentDetail(adjustmentId, scopeWarehouseIds = null) {
       [itemIds],
     )
     ;[returns] = await pool.query(
-      `SELECT r.*, c.barcode AS container_barcode, c.remaining_qty AS container_remaining_qty,
+      `SELECT r.*, c.barcode AS container_barcode, c.unit AS container_unit, c.remaining_qty AS container_remaining_qty,
               c.product_id AS container_product_id, c.parent_id AS container_parent_id,
               loc.code AS suggested_location_code
          FROM sale_order_adjustment_container_returns r
@@ -450,6 +450,7 @@ async function getAdjustmentDetail(adjustmentId, scopeWarehouseIds = null) {
         id: Number(r.id),
         containerId: Number(r.source_container_id),
         barcode: r.container_barcode,
+        unit: r.container_unit || null,
         qty: Number(r.qty),
         suggestedLocationCode: r.suggested_location_code || null,
         status: Number(r.status),

@@ -87,19 +87,23 @@ test('location lookup rejects disabled or other-warehouse locations', async () =
 })
 test('lookup routes require authentication, return execute permission, PDA client and device session', () => {
   const routes = []; const uses = []
-  const auth = () => {}; const pda = () => {}; const device = () => {}; const permission = () => {}
-  const router = { use: fn => uses.push(fn), get: (url, ...handlers) => routes.push({ url, handlers }), post() {} }
+  const { routeGuards } = require('./helpers/offlineRouteAccess')
+  const { PERMISSIONS } = require('../backend/src/constants/permissions')
+  const { authMiddleware } = routeGuards['../../middleware/auth']
+  const { pdaOnly } = routeGuards['../../middleware/pdaOnly']
+  const router = { use: fn => uses.push(fn), get: (url, ...handlers) => routes.push({ url, handlers, method: 'get' }), post: (url, ...handlers) => routes.push({ url, handlers, method: 'post' }) }
   load('backend/src/modules/return-tasks/return-tasks.routes.js', {
     express: { Router: () => router }, './return-tasks.controller': {},
-    '../../middleware/auth': { authMiddleware: auth, requirePermission: code => code === 'return:execute' ? permission : () => {} },
-    '../../constants/permissions': { PERMISSIONS: { RETURN_ORDER_EXECUTE: 'return:execute' } },
-    '../../middleware/pdaSession': { pdaSessionRequired: () => device, pdaSessionOptional: () => {} }, '../../middleware/pdaOnly': { pdaOnly: pda },
+    ...routeGuards, '../../constants/permissions': { PERMISSIONS },
   })
-  assert.ok(uses.includes(auth))
-  for (const url of ['/:id/putaway-container', '/:id/putaway-location']) {
-    const route = routes.find(r => r.url === url)
-    assert.ok(route, `missing ${url}`)
-    for (const middleware of [permission, pda, device]) assert.ok(route.handlers.includes(middleware))
+  assert.ok(uses.includes(authMiddleware))
+  for (const url of ['/:id/receive', '/:id/check', '/:id/putaway', '/:id/putaway-container', '/:id/putaway-location']) {
+    const readOnly = url.includes('putaway-')
+    const route = routes.find(r => r.url === url && r.method === (readOnly ? 'get' : 'post'))
+    assert.ok(route, 'missing ' + url)
+    assert.ok(route.handlers.includes(pdaOnly))
+    assert.ok(route.handlers.some(h => h?.session === 'required'))
+    assert.ok(route.handlers.some(h => h?.[readOnly ? 'permission' : 'pdaExecution'] === PERMISSIONS.RETURN_ORDER_EXECUTE))
   }
 })
 

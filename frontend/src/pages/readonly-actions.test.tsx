@@ -179,15 +179,15 @@ test.each(['purchase', 'sale'])('%s 退货取消弹窗打开后撤权不能写�
 test('只读库存隐藏导入和出库；盘点导航独立要求查看权限', async () => {
   await draw(<InventoryPage />, '/inventory')
   expect(queryByRole(host, 'button', { name: '导入库存' })).toBeNull()
-  expect(queryByRole(host, 'button', { name: '出库' })).toBeNull()
+  expect(queryByRole(host, 'button', { name: '其他出库申请' })).toBeNull()
   expect(queryByRole(host, 'link', { name: /盘点/ })).toBeNull()
   await act(async () => authorize([P.INVENTORY_ADJUST, P.STOCKCHECK_VIEW]))
   expect(queryByRole(host, 'button', { name: '导入库存' })).toBeNull()
-  expect(getByRole(host, 'button', { name: '出库' })).toBeTruthy()
+  expect(getByRole(host, 'button', { name: '其他出库申请' })).toBeTruthy()
   expect(getByRole(host, 'link', { name: '查看盘点' })).toBeTruthy()
   await act(async () => authorize([P.IMPORT_STOCK_EXECUTE]))
   expect(getByRole(host, 'button', { name: '导入库存' })).toBeTruthy()
-  expect(queryByRole(host, 'button', { name: '出库' })).toBeNull()
+  expect(queryByRole(host, 'button', { name: '其他出库申请' })).toBeNull()
 })
 
 test('商品编辑与申请改价只由商品更新权限授予', async () => {

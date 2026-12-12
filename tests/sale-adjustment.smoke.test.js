@@ -106,10 +106,17 @@ async function requestAdjustment(ctx, token, saleId, newItems, extraHeaders = {}
   })
   if (!reqRes.ok) return reqRes
   const reqId = Number(reqRes.data?.data?.id)
-  const approveKey = extraHeaders['X-Request-Key'] ? `approve-${extraHeaders['X-Request-Key']}` : randomRef('smoke-adr-approve')
-  return ctx.http.post(`/api/warehouse-tasks/adjustment-requests/${reqId}/approve`, {
+  const reportKey = extraHeaders['X-Request-Key'] ? `report-${extraHeaders['X-Request-Key']}` : randomRef('smoke-adr-report')
+  const repRes = await ctx.http.post(`/api/warehouse-tasks/adjustment-requests/${reqId}/report-intercept`, {
     token,
-    headers: ctx.pdaHeaders({ 'X-Request-Key': approveKey }),
+    headers: ctx.pdaHeaders({ 'X-Request-Key': reportKey }),
+    json: { interceptable: true },
+  })
+  if (!repRes.ok) return repRes
+  const confirmKey = extraHeaders['X-Request-Key'] ? `confirm-${extraHeaders['X-Request-Key']}` : randomRef('smoke-adr-confirm')
+  return ctx.http.post(`/api/sale/${saleId}/adjustment-requests/${reqId}/confirm`, {
+    token,
+    headers: { 'X-Request-Key': confirmKey },
     json: {},
   })
 }
@@ -983,15 +990,31 @@ async function scenarioAdjustmentPdaApprovalWorkflow(log, ctx, token) {
     pendingList.ok && pendingList.data?.data?.some(r => Number(r.id) === reqId1),
     JSON.stringify(pendingList.data))
 
-  // 3. PDA 拒绝后立即清除挂起恢复原任务作业
-  const rejectRes = await ctx.http.post(`/api/warehouse-tasks/adjustment-requests/${reqId1}/reject`, {
+  // 3. 1A：旧 PDA reject 接口返回 410；PDA 只能回报无法截停（status=6），由 ERP 终止改单（cancel）恢复原任务
+  const legacyReject = await ctx.http.post(`/api/warehouse-tasks/adjustment-requests/${reqId1}/reject`, {
     token,
-    headers: ctx.pdaHeaders({ 'X-Request-Key': randomRef('adr-reject') }),
+    headers: ctx.pdaHeaders({ 'X-Request-Key': randomRef('adr-reject-legacy') }),
     json: { remark: '已打包不便拆箱' },
   })
-  log.assert('PDA 拒绝改单申请成功', rejectRes.ok && Number(rejectRes.data?.data?.status) === 3, JSON.stringify(rejectRes.data))
+  log.assert('旧 PDA 直接拒绝接口已废止返回 410 ADJUSTMENT_PDA_DECISION_MOVED',
+    legacyReject.status === 410 && legacyReject.data?.code === 'ADJUSTMENT_PDA_DECISION_MOVED',
+    `status=${legacyReject.status} body=${JSON.stringify(legacyReject.data)}`)
+
+  const blockedRes = await ctx.http.post(`/api/warehouse-tasks/adjustment-requests/${reqId1}/report-intercept`, {
+    token,
+    headers: ctx.pdaHeaders({ 'X-Request-Key': randomRef('adr-blocked') }),
+    json: { interceptable: false, remark: '已打包不便拆箱' },
+  })
+  log.assert('PDA 回报无法截停成功（status=6，不动订单）', blockedRes.ok && Number(blockedRes.data?.data?.status) === 6, JSON.stringify(blockedRes.data))
+
+  const cancelBlocked = await ctx.http.post(`/api/sale/${saleId}/adjustment-requests/${reqId1}/cancel`, {
+    token,
+    headers: { 'X-Request-Key': randomRef('adr-cancel-blocked') },
+    json: {},
+  })
+  log.assert('ERP 收到无法截停后终止改单并恢复原任务', cancelBlocked.ok && Number(cancelBlocked.data?.data?.status) === 4, JSON.stringify(cancelBlocked.data))
   const [wtAfterReject] = await dbQuery(ctx.pool, 'SELECT adjustment_requested_at FROM warehouse_tasks WHERE id=?', [taskId])
-  log.assert('PDA 拒绝后立刻解除任务挂起，订单原数量保持 3 件不变', wtAfterReject?.adjustment_requested_at == null)
+  log.assert('ERP 终止改单后立刻解除任务挂起，订单原数量保持 3 件不变', wtAfterReject?.adjustment_requested_at == null)
 
   // 4. 再次提交申请后，销售主动撤回同样立刻解除挂起
   const submitRes2 = await ctx.http.post(`/api/sale/${saleId}/adjustment-requests`, {

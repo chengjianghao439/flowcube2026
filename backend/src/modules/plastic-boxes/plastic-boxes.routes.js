@@ -2,8 +2,9 @@ const { Router } = require('express')
 const { z } = require('zod')
 const { validateBody } = require('../../utils/route')
 const ctrl = require('./plastic-boxes.controller')
-const { authMiddleware, requirePermission, requireAnyPermission } = require('../../middleware/auth')
-const { pdaSessionOptional } = require('../../middleware/pdaSession')
+const { authMiddleware, requirePermission, requireAnyPermission, requirePdaExecution } = require('../../middleware/auth')
+const { pdaOnly } = require('../../middleware/pdaOnly')
+const { pdaSessionRequired, pdaSessionOptional } = require('../../middleware/pdaSession')
 const { PERMISSIONS } = require('../../constants/permissions')
 
 const router = Router()
@@ -21,16 +22,14 @@ router.get('/:id',         requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.d
 router.get('/:id/movements', requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.movements)
 // 来源贡献：本盒各来源容器及贡献量（只读，与库位/货架标签同口径用查看权限）
 router.get('/:id/sources', requirePermission(PERMISSIONS.INVENTORY_VIEW), ctrl.sources)
-// 放货：来源整件全部倒入本盒（只收 sourceContainerId，不设可选数量）
-// pdaSessionOptional：PC 与 PDA 都可用；带 X-PDA-Session 时必须校验设备与设备仓
-router.post('/:id/fill', pdaSessionOptional(), requirePermission(PERMISSIONS.INVENTORY_CONTAINER_SPLIT), validateBody(z.object({
+// 放货：来源整件全部倒入本盒（仅允许有效绑定的 PDA 扫码执行，不许 ERP 直接变更实物容器）
+router.post('/:id/fill', requirePdaExecution(PERMISSIONS.INVENTORY_CONTAINER_SPLIT), pdaOnly, pdaSessionRequired(), validateBody(z.object({
   sourceContainerId: z.number().int().positive('来源库存条码无效'),
   // 并发快照守卫：与提交时读到的来源实存不一致则要求重扫
   expectedSourceQty: z.number().positive().optional(),
 })), ctrl.fill)
-// 还原整件：人工逐箱 qty（等量时用 perBoxQty + boxCount 快捷）
-// 上限在路由层先挡一道（服务端还有 REPACK_MAX_BOXES 兜底），避免超大数组进入业务层
-router.post('/:id/repack', pdaSessionOptional(), requirePermission(PERMISSIONS.INVENTORY_CONTAINER_SPLIT), validateBody(z.object({
+// 还原整件：仅允许有效绑定的 PDA 扫码执行，由现场确认后生成待确认整件新码
+router.post('/:id/repack', requirePdaExecution(PERMISSIONS.INVENTORY_CONTAINER_SPLIT), pdaOnly, pdaSessionRequired(), validateBody(z.object({
   perBoxQty: z.number().positive('每箱数量须大于 0').optional(),
   boxCount:  z.number().int().positive('箱数须为正整数').max(100, '一次最多还原 100 箱').optional(),
   items:     z.array(z.number().positive('每箱数量须大于 0')).max(100, '一次最多还原 100 箱').optional(),

@@ -151,7 +151,7 @@ export default function PdaSettingsPage() {
                       >
                         <Icon className="h-4 w-4" />
                       </span>
-                      <span className="text-xs font-medium leading-tight">{label}</span>
+                      <span className="text-sm font-semibold leading-tight">{label}</span>
                     </button>
                   )
                 })}
@@ -197,7 +197,7 @@ export default function PdaSettingsPage() {
                           playPdaErrorSound(errorSound, opt.value, { interruptPrevious: true })
                         }
                       }}
-                      className={`min-h-11 rounded-xl border px-3 text-xs font-medium transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-safe:active:scale-95 ${
+                      className={`min-h-11 rounded-xl border px-3 text-sm font-semibold transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-safe:active:scale-95 ${
                         active
                           ? 'border-primary bg-primary/10 text-primary'
                           : 'border-border bg-card text-foreground active:bg-muted'
@@ -227,7 +227,7 @@ export default function PdaSettingsPage() {
                           setSuccessSound(opt.id)
                           playPdaSuccessSound(opt.id, soundVolume, { interruptPrevious: true })
                         }}
-                        className={`flex min-h-11 items-center justify-center rounded-xl border px-3 py-2 text-xs font-medium transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-safe:active:scale-95 ${
+                        className={`flex min-h-11 items-center justify-center rounded-xl border px-3 py-2 text-sm font-semibold transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-safe:active:scale-95 ${
                           active
                             ? 'border-primary bg-primary/10 text-primary'
                             : 'border-border bg-card text-foreground active:bg-muted'
@@ -259,7 +259,7 @@ export default function PdaSettingsPage() {
                           setErrorSound(opt.id)
                           playPdaErrorSound(opt.id, soundVolume, { interruptPrevious: true })
                         }}
-                        className={`flex min-h-11 items-center justify-center rounded-xl border px-3 py-2 text-xs font-medium transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-safe:active:scale-95 ${
+                        className={`flex min-h-11 items-center justify-center rounded-xl border px-3 py-2 text-sm font-semibold transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-safe:active:scale-95 ${
                           active
                             ? 'border-destructive bg-destructive/10 text-destructive-ink'
                             : 'border-border bg-card text-foreground active:bg-muted'

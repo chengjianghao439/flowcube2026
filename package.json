@@ -232,6 +232,10 @@
     "test:purchase-requisition-removal": "node --test tests/purchase-requisition-removal-constants.test.js tests/purchase-requisition-removal-backend.test.js",
     "smoke:purchase-requisition-removal": "node --test tests/purchase-requisition-removal.smoke.test.js",
     "test:loop-closure-guards": "node --test tests/procurement-full-loop-guards.test.js tests/sale-full-loop-guards.test.js tests/procurement-sale-synergy-guards.test.js tests/finance-full-loop-guards.test.js",
-    "smoke:pda-audit-20261209": "node --test tests/pda-audit-20261209.smoke.test.js"
+    "test:inventory-pda-boundary": "node --test tests/inventory-pda-boundary-contract.test.js",
+    "test:product-rack-bindings": "node --test tests/product-rack-bindings.test.js",
+    "smoke:pda-audit-20261209": "node --test tests/pda-audit-20261209.smoke.test.js",
+    "smoke:inventory-pda-boundary": "node tests/inventory-pda-boundary.smoke.test.js",
+    "smoke:role-segregation-pda": "node tests/role-segregation-pda.smoke.test.js"
   }
 }

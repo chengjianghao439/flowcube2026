@@ -13,7 +13,38 @@ export const createCheckApi    = (data: CreateCheckParams, requestKey?: string, 
   })
 // ERP 盘点详情自行展示失败原因并保留草稿，避免全局与页面重复提示。
 export const updateCheckItemsApi = (id: number, items: { id: number; actualQty: number }[]) => client.put<null>(`/stockcheck/${id}/items`, { items }, { skipGlobalError: true })
-// 每份盘点仅能正式提交一次，键由账号和盘点单唯一确定，可跨重开恢复。
+export const requestCheckApprovalApi = (id: number) =>
+  client.post<StockCheck>(`/stockcheck/${id}/request-approval`, {}, { headers: { 'X-Client': 'pda' }, skipGlobalError: true })
+
+export const approveCheckDiffApi = (id: number) =>
+  client.post<StockCheck>(`/stockcheck/${id}/approve-diff`, {}, { skipGlobalError: true })
+
+export const rejectCheckDiffApi = (id: number, reason?: string) =>
+  client.post<StockCheck>(`/stockcheck/${id}/reject-diff`, { reason }, { skipGlobalError: true })
+
+export const registerCheckSurplusApi = (
+  id: number,
+  itemId: number,
+  body: { locationId: number; qty: number; remark?: string },
+) =>
+  client.post<{
+    surplusId: number
+    containerId: number
+    barcode: string
+    locationCode: string
+    qty: number
+    printJobId: number | null
+    actualQty: number
+  }>(`/stockcheck/${id}/items/${itemId}/surplus`, body, { headers: { 'X-Client': 'pda' }, skipGlobalError: true })
+
+export const confirmCheckSurplusBarcodeApi = (id: number, surplusId: number, barcode: string) =>
+  client.post<{ surplusId: number; barcode: string; confirmed: boolean }>(
+    `/stockcheck/${id}/surplus/${surplusId}/confirm-barcode`,
+    { barcode },
+    { headers: { 'X-Client': 'pda' }, skipGlobalError: true },
+  )
+
+// 每份盘点仅能正式执行一次，仅限经 ERP 确认通过(5)后由 PDA 触发落账。
 export async function submitCheckApi(id: number) {
   const { user, sessionGeneration } = useAuthStore.getState()
   if (!user?.id) throw new Error('登录状态已变化，请重新打开盘点单')
@@ -23,7 +54,7 @@ export async function submitCheckApi(id: number) {
   const config = { baseURL, automaticReplay: false as const, _erpApiFallbackTried: true, skipGlobalError: true }
   try {
     return await client.post<null>(`/stockcheck/${id}/submit`, undefined, {
-      ...config, headers: withRequestKeyHeaders(requestKey),
+      ...config, headers: withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' }),
     })
   } catch (error) {
     const status = (error as { status?: number })?.status
@@ -32,7 +63,7 @@ export async function submitCheckApi(id: number) {
     const receipt = await getOperationRequestStatusApi(requestKey, `stockcheck.submit.${id}`, config).catch(() => null)
     if (revision !== getApiClientBaseRevision() || sessionGeneration !== useAuthStore.getState().sessionGeneration) throw error
     if (receipt?.status === 'success' && receipt.resourceType === 'stockcheck' && Number(receipt.resourceId) === id) return null
-    throw new Error('盘点提交结果待核对，请刷新详情；仍为盘点中时可用原请求重试')
+    throw new Error('盘点执行结果待核对，请刷新详情；仍为待执行时可用原请求重试')
   }
 }
 export const refreshCheckItemApi = (id: number, itemId: number) => client.post<{ itemId: number; productName: string; bookQty: number }>(`/stockcheck/${id}/items/${itemId}/refresh`, undefined, { skipGlobalError: true })
@@ -46,18 +77,24 @@ export const getPendingScanChecksApi = () => client.get<PendingScanCheck[]>('/st
 /** PDA 作业页：该盘点单的明细行（含账面/已扫容器数与已扫明细） */
 export const getScanCheckItemsApi = (id: number) => client.get<ScanCheckDetail>(`/stockcheck/${id}/scan-items`)
 /** 提交某行现场扫到的全部条码（整行替换语义，天然幂等；实盘数由各行实盘之和派生） */
-export const saveCheckItemScansApi = (id: number, itemId: number, scans: { barcode: string; countedQty?: number; scannedLocationId?: number | null }[], requestKey?: string, config?: Parameters<typeof client.post>[2]) =>
+export const saveCheckItemScansApi = (id: number, itemId: number, scans: { barcode: string; countedQty?: number; scannedLocationId?: number | null; confirmOverCount?: boolean }[], requestKey: string, config: Parameters<typeof client.post>[2], expectedFormalVersion: string | null) =>
   client.post<{ itemId: number; scannedContainers: number; actualQty: number; bookQty: number; diffQty: number }>(
     `/stockcheck/${id}/items/${itemId}/scan`,
-    { scans },
+    {
+      scans,
+      ...(expectedFormalVersion ? { expectedFormalVersion } : {}),
+    },
     { ...config, skipGlobalError: true, headers: { ...config?.headers, 'X-Client': 'pda', ...(requestKey ? withRequestKeyHeaders(requestKey) : {}) } },
   )
 
 /** 按库位提交本货架扫到的全部条码（按库位替换语义，自动识别串位货并回写对应盘点行） */
-export const saveCheckLocationScansApi = (id: number, locationId: number, scans: { barcode: string; countedQty?: number }[], requestKey?: string, config?: Parameters<typeof client.post>[2]) =>
+export const saveCheckLocationScansApi = (id: number, locationId: number, scans: { barcode: string; countedQty?: number; expectedScanVersion?: string }[], requestKey: string, config: Parameters<typeof client.post>[2], expectedFormalVersion: string | null) =>
   client.post<SaveLocationScansResult>(
     `/stockcheck/${id}/locations/${locationId}/scan`,
-    { scans },
+    {
+      scans,
+      ...(expectedFormalVersion ? { expectedFormalVersion } : {}),
+    },
     { ...config, skipGlobalError: true, headers: { ...config?.headers, 'X-Client': 'pda', ...(requestKey ? withRequestKeyHeaders(requestKey) : {}) } },
   )
 

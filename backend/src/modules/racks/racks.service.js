@@ -177,6 +177,20 @@ async function assertRackSafeToDelete(rack) {
       400,
     )
   }
+
+  const [[bindRow]] = await pool.query(
+    `SELECT COUNT(*) AS c
+     FROM product_rack_bindings
+     WHERE rack_id = ? AND deleted_at IS NULL`,
+    [Number(rack.id)],
+  )
+  const bindCnt = Number(bindRow?.c || 0)
+  if (bindCnt > 0) {
+    throw new AppError(
+      `无法删除：仍有 ${bindCnt} 条商品货架绑定指向该货架，请先在 PDA 解除绑定后再删`,
+      400,
+    )
+  }
 }
 
 async function softDelete(id, scopeWarehouseIds = null) {

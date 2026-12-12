@@ -73,7 +73,7 @@ function registrations(source) {
       route: node.arguments[0].text,
       guarded: node.arguments.slice(1, -1).some(arg =>
         ts.isCallExpression(arg) && ts.isIdentifier(arg.expression)
-        && ['requirePermission', 'requireAnyPermission'].includes(arg.expression.text)),
+        && ['requirePermission', 'requireAnyPermission', 'requirePdaExecution', 'requireAnyPdaExecution'].includes(arg.expression.text)),
       snippet: node.getText().replace(/\s+/g, ' ').slice(0, 110),
     })
   })

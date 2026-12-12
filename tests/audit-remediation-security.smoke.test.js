@@ -95,13 +95,19 @@ test('assignable roles reflect permission subset; unknown roles never silently f
   const missing = await ctx.http.put('/api/users/' + peer.id, { token: admin.token, json: { realName: 'Audit peer', roleId: 99999999, isActive: true } })
   assert.equal(missing.status, 400)
 })
-test('limited users cannot create global devices or remove a device warehouse', async () => {
-  const r = await ctx.http.post('/api/pda-devices', { token: limited.token, json: { deviceName: 'Audit global', warehouseId: null } })
-  assert.equal(r.status, 403)
-  const own = await ctx.http.post('/api/pda-devices', { token: limited.token, json: { deviceName: 'Audit own', warehouseId: ctx.warehouse.id } })
+test('devices require a warehouse for all roles and limited users cannot bind another warehouse', async () => {
+  const url = '/api/pda-devices'
+  const create = (token, warehouseId) => ctx.http.post(url, { token, json: { deviceName: prefix + ' device', warehouseId } })
+  for (const actor of [admin, limited]) assert.equal((await create(actor.token, null)).status, 400)
+  assert.equal((await create(limited.token, whB)).status, 403)
+  const own = await create(limited.token, ctx.warehouse.id)
   assert.equal(own.status, 201)
-  const moved = await ctx.http.put('/api/pda-devices/' + own.data.data.id, { token: limited.token, json: { warehouseId: null } })
-  assert.equal(moved.status, 403)
+  const id = own.data.data.id
+  const move = (token, warehouseId) => ctx.http.put(url + '/' + id, { token, json: { warehouseId } })
+  for (const actor of [admin, limited]) assert.equal((await move(actor.token, null)).status, 400)
+  assert.equal((await move(limited.token, whB)).status, 403)
+  const [[device]] = await ctx.pool.query('SELECT warehouse_id FROM pda_devices WHERE id=?', [id])
+  assert.equal(Number(device.warehouse_id), Number(ctx.warehouse.id))
 })
 test('non-admin cannot change own role but can edit own profile without role change', async () => {
   const forbidden = await ctx.http.put('/api/users/' + editor.id, { token: editor.token, json: { realName: 'Audit editor', roleId: 2, isActive: true } })

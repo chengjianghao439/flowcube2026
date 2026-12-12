@@ -1,9 +1,10 @@
 const { Router } = require('express')
 const { z } = require('zod')
 const ctrl = require('./stockcheck.controller')
-const { authMiddleware, requirePermission } = require('../../middleware/auth')
+const { authMiddleware, requirePermission, requirePdaExecution } = require('../../middleware/auth')
 const { PERMISSIONS } = require('../../constants/permissions')
 const { pdaOnly } = require('../../middleware/pdaOnly')
+const { erpOnly } = require('../../middleware/erpOnly')
 const { pdaSessionRequired, pdaSessionOptional } = require('../../middleware/pdaSession')
 const { validateBody } = require('../../utils/route')
 const router = Router()
@@ -22,14 +23,31 @@ const scanSchema = z.object({
     barcode:z.string().trim().min(1),
     countedQty:z.number().nonnegative().optional(),
     scannedLocationId:z.number().int().positive().nullable().optional(),
+    confirmOverCount:z.boolean().optional(),
   })).max(20000),
+  // 旧回执允许无版本重放，首次写入由事务内检查强制提供。
+  expectedFormalVersion: z.string().trim().max(64).optional().nullable(),
+})
+const surplusSchema = z.object({
+  locationId: z.number().int().positive('请选择或扫描库位'),
+  qty: z.number().positive('盘盈数量必须大于 0'),
+  remark: z.string().max(300).optional().nullable(),
+})
+const confirmSurplusSchema = z.object({
+  barcode: z.string().trim().min(1, '请扫描新建盘盈条码').max(100),
+})
+const rejectDiffSchema = z.object({
+  reason: z.string().max(500).optional().nullable(),
 })
 // PDA 按库位扫码盘点：某库位现场扫到的全部条码（按库位替换语义，自动识别串位货）
 const locationScanSchema = z.object({
   scans:z.array(z.object({
     barcode:z.string().trim().min(1),
+    expectedScanVersion:z.string().trim().max(64).optional(),
     countedQty:z.number().nonnegative().optional(),
   })).max(5000),
+  // 旧回执允许无版本重放，首次写入由事务内检查强制提供。
+  expectedFormalVersion: z.string().trim().max(64).optional().nullable(),
 })
 const cycleRulesSchema = z.object({
   warehouseId:z.number().int().nonnegative().optional(),                    // 0/省略=全局默认；>0=本仓 override
@@ -55,10 +73,15 @@ router.post('/',             requirePermission(PERMISSIONS.STOCKCHECK_CREATE), v
 router.post('/:id/confirm',  requirePermission(PERMISSIONS.STOCKCHECK_CREATE), ctrl.confirm)
 router.delete('/:id/items/:itemId', requirePermission(PERMISSIONS.STOCKCHECK_UPDATE), ctrl.removeDraftItem)
 router.put('/:id/items',     requirePermission(PERMISSIONS.STOCKCHECK_UPDATE), validateBody(updateSchema),  ctrl.update)
-router.post('/:id/submit',   requirePermission(PERMISSIONS.STOCKCHECK_SUBMIT), ctrl.submit)
+router.post('/:id/request-approval', requirePdaExecution(PERMISSIONS.STOCKCHECK_UPDATE), pdaOnly, pdaSessionRequired(), ctrl.requestApproval)
+router.post('/:id/approve-diff',     requirePermission(PERMISSIONS.STOCKCHECK_APPROVE), erpOnly, ctrl.approveDiff)
+router.post('/:id/reject-diff',      requirePermission(PERMISSIONS.STOCKCHECK_APPROVE), erpOnly, validateBody(rejectDiffSchema), ctrl.rejectDiff)
+router.post('/:id/submit',   requirePdaExecution(PERMISSIONS.STOCKCHECK_SUBMIT), pdaOnly, pdaSessionRequired(), ctrl.submit)
 router.get('/:id/scan-items', pdaSessionOptional(), requirePermission(PERMISSIONS.STOCKCHECK_VIEW), ctrl.scanItems)
-router.post('/:id/items/:itemId/scan', requirePermission(PERMISSIONS.STOCKCHECK_UPDATE), pdaOnly, pdaSessionRequired(), validateBody(scanSchema), ctrl.saveItemScans)
-router.post('/:id/locations/:locationId/scan', requirePermission(PERMISSIONS.STOCKCHECK_UPDATE), pdaOnly, pdaSessionRequired(), validateBody(locationScanSchema), ctrl.saveLocationScans)
+router.post('/:id/items/:itemId/scan', requirePdaExecution(PERMISSIONS.STOCKCHECK_UPDATE), pdaOnly, pdaSessionRequired(), validateBody(scanSchema), ctrl.saveItemScans)
+router.post('/:id/items/:itemId/surplus', requirePdaExecution(PERMISSIONS.STOCKCHECK_UPDATE), pdaOnly, pdaSessionRequired(), validateBody(surplusSchema), ctrl.registerSurplus)
+router.post('/:id/surplus/:surplusId/confirm-barcode', requirePdaExecution(PERMISSIONS.STOCKCHECK_UPDATE), pdaOnly, pdaSessionRequired(), validateBody(confirmSurplusSchema), ctrl.confirmSurplusBarcode)
+router.post('/:id/locations/:locationId/scan', requirePdaExecution(PERMISSIONS.STOCKCHECK_UPDATE), pdaOnly, pdaSessionRequired(), validateBody(locationScanSchema), ctrl.saveLocationScans)
 router.post('/:id/items/:itemId/refresh', requirePermission(PERMISSIONS.STOCKCHECK_UPDATE), ctrl.refreshItem)
 router.post('/:id/cancel',   requirePermission(PERMISSIONS.STOCKCHECK_CANCEL), ctrl.cancel)
 module.exports = router

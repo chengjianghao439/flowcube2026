@@ -14,6 +14,8 @@ import { useInfiniteQuery, useQuery, useMutation, useQueryClient } from '@tansta
 import { getMyTasksApi, getMyTaskSkuSummaryApi, startPickingApi } from '@/api/warehouse-tasks'
 import type { MyTask, MyTaskPagedList, PdaTaskSkuSummary } from '@/api/warehouse-tasks'
 import PdaFlash from '@/components/pda/PdaFlash'
+import { usePdaWriteAccess } from '@/hooks/usePdaWriteAccess'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { formatPdaActionError } from '@/utils/displayFormatters'
@@ -32,7 +34,7 @@ const MY_TASKS_PAGE_SIZE = 100
 
 // ─── 订单卡片 ─────────────────────────────────────────────────────────────────
 
-function TaskCard({ task, onStart, starting }: { task: MyTask; onStart: () => void; starting: boolean }) {
+function TaskCard({ task, onStart, starting, canPick }: { task: MyTask; onStart: () => void; starting: boolean; canPick: boolean }) {
   const pct = task.totalRequired > 0 ? Math.min(100, Math.round(task.totalPicked / task.totalRequired * 100)) : 0
   const remaining = Math.max(0, roundQuantity(task.totalRequired - task.totalPicked))
   return (
@@ -50,7 +52,7 @@ function TaskCard({ task, onStart, starting }: { task: MyTask; onStart: () => vo
           )}
         </>
       }
-      actionLabel={starting ? '处理中…' : task.status === 2 ? '继续拣货 →' : '开始拣货 →'}
+      actionLabel={!canPick ? '查看进度 →' : starting ? '处理中…' : task.status === 2 ? '继续拣货 →' : '开始拣货 →'}
       title={task.customerName || '未知客户'}
       meta={[task.warehouseName, task.saleOrderNo ? `销售单 ${task.saleOrderNo}` : null].filter(Boolean).join(' · ')}
       remark={task.remark}
@@ -125,6 +127,7 @@ function SkuCard({ sku, onSelect }: {
 // ─── 主组件 ───────────────────────────────────────────────────────────────────
 
 export default function PdaPickingPage() {
+  const canPick = usePdaWriteAccess(PERMISSIONS.WAREHOUSE_TASK_PICK)
   const navigate = useNavigate()
   const qc = useQueryClient()
   const [startingId, setStartingId] = useState<number | null>(null)
@@ -161,7 +164,9 @@ export default function PdaPickingPage() {
       return allPages.length + 1
     },
     // 按当前视图与在线态按需轮询，避免离线空转与 sku 视图并发双轮询
-    refetchInterval: isOnline && viewMode === 'order' ? 30_000 : false,
+    refetchInterval: isOnline && viewMode === 'order' ? 10_000 : false,
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
     // 重进列表（keep-alive 下组件仍在挂载）必须立刻取一次最新状态，
     // 否则会出现「商品列表还显示已完成任务、订单列表已经没有」的自相矛盾
     //（2026-09-17 验收 ISSUE-001 / ISSUE-017）。
@@ -195,8 +200,10 @@ export default function PdaPickingPage() {
     queryKey: ['pda-my-task-sku-summary'],
     queryFn: () => getMyTaskSkuSummaryApi().then(r => r ?? []),
     enabled: viewMode === 'sku',
-    refetchInterval: isOnline && viewMode === 'sku' ? 30_000 : false,
+    refetchInterval: isOnline && viewMode === 'sku' ? 10_000 : false,
     refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
     retry: 1,
   })
   const skuList = (skuData ?? []).filter(s => Math.max(0, Math.round((s.totalRequired - s.totalPicked) * 100) / 100) > 0)
@@ -231,14 +238,14 @@ export default function PdaPickingPage() {
     setStartingId(t.id)
     // status=1（待分配）自动调用 startPicking 切换到备货中
     // status=2（备货中）直接跳转
-    if (t.status === 2) navigate(`/pda/task/${t.id}`)
+    if (!canPick || t.status === 2) navigate(`/pda/task/${t.id}`)
     else startMut.mutate(t.id)
   }
 
   // ── 渲染 ──────────────────────────────────────────────────────────────────
   return (
     <div className="min-h-screen bg-background">
-      <PdaHeader title="拣货任务"
+      <PdaHeader title={canPick ? '拣货任务' : '拣货进度'}
         onBack={() => navigate('/pda')}
         right={<PdaRefreshButton loading={(isFetching && !isFetchingNextPage) || skuFetching} onRefresh={() => refreshAll()} />}
       />
@@ -315,6 +322,7 @@ export default function PdaPickingPage() {
                 )}
                 {tasks.map(t => (
                   <TaskCard
+                    canPick={canPick}
                     key={t.id}
                     task={t}
                     onStart={() => handleTaskStart(t)}

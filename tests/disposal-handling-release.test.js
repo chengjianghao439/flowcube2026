@@ -73,7 +73,7 @@ const permissions=require('../backend/src/constants/permissions').PERMISSIONS
 function routes(){
  const rows=[],router={use:()=>{}}
  for(const method of ['get','post','put'])router[method]=(path,...handlers)=>rows.push({method,path,handlers})
- load('modules/disposal/disposal.routes.js',{express:{Router:()=>router},zod:{z},'./disposal.controller':{},'./disposal.handling.contracts':load('modules/disposal/disposal.handling.contracts.js',{zod:{z},'../../utils/AppError':require('../backend/src/utils/AppError'),'./disposal.handling.rules':rules}),'../../middleware/auth':{authMiddleware:()=>{},requirePermission:p=>({permission:p}),requireAnyPermission:p=>({any:p})},'../../constants/permissions':{PERMISSIONS:permissions},'../../utils/route':{validateBody:schema=>({schema})}})
+ load('modules/disposal/disposal.routes.js',{express:{Router:()=>router},zod:{z},'./disposal.controller':{},'./disposal.handling.contracts':load('modules/disposal/disposal.handling.contracts.js',{zod:{z},'../../utils/AppError':require('../backend/src/utils/AppError'),'./disposal.handling.rules':rules}),...require('./helpers/offlineRouteAccess').routeGuards,'../../constants/permissions':{PERMISSIONS:permissions},'../../utils/route':{validateBody:schema=>({schema})}})
  return rows
 }
 test('registered release requires source VIEW plus server CREATE/APPROVE and strict release DTO',()=>{

@@ -7,5 +7,8 @@ export function usePdaTransferInDetail(transferId: number) {
     queryKey: ['pda-transfer', transferId],
     queryFn: () => getTransferDetailApi(transferId),
     enabled: transferId > 0,
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
   })
 }

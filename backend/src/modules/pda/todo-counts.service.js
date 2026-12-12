@@ -66,6 +66,7 @@ async function getTodoCounts(warehouseId, scopeWarehouseIds = null, user = null)
        COALESCE(SUM(CASE WHEN status = 4 AND cancel_requested_at IS NULL AND adjustment_requested_at IS NULL THEN 1 ELSE 0 END),0) AS checking,
        COALESCE(SUM(CASE WHEN status = 5 AND cancel_requested_at IS NULL AND adjustment_requested_at IS NULL THEN 1 ELSE 0 END),0) AS packing,
        COALESCE(SUM(CASE WHEN status = 6 AND cancel_requested_at IS NULL AND adjustment_requested_at IS NULL THEN 1 ELSE 0 END),0) AS shipping,
+       COALESCE(SUM(CASE WHEN task_type = 'purchase_return' AND status IN (${[...WT_STATUS_PICK_POOL, 6].join(',')}) AND cancel_requested_at IS NULL AND adjustment_requested_at IS NULL THEN 1 ELSE 0 END),0) AS purchase_return,
        COALESCE(SUM(CASE WHEN cancel_requested_at IS NOT NULL THEN 1 ELSE 0 END),0) AS cancel_return,
        COALESCE(SUM(CASE WHEN adjustment_requested_at IS NOT NULL THEN 1 ELSE 0 END),0) AS adjustments
      FROM warehouse_tasks
@@ -101,17 +102,51 @@ async function getTodoCounts(warehouseId, scopeWarehouseIds = null, user = null)
     whParams,
   )
 
+  const [stockOutboundRows] = await pool.query(
+    `SELECT COUNT(*) AS n FROM stock_outbound_orders
+     WHERE status = 2 AND deleted_at IS NULL ${whCond}`,
+    whParams,
+  )
+
+  const [disposalPdaRows] = await pool.query(
+    `SELECT COUNT(*) AS n FROM inventory_disposal_orders o
+     WHERE o.status = 3 AND o.deleted_at IS NULL
+       AND NOT EXISTS (SELECT 1 FROM inventory_disposal_conversions c WHERE c.original_disposal_id = o.id)
+       AND EXISTS (SELECT 1 FROM inventory_disposal_items i WHERE i.disposal_id = o.id)
+       AND NOT EXISTS (SELECT 1 FROM inventory_disposal_items i WHERE i.disposal_id = o.id AND i.dispose_type <> 3)
+       ${scopeFilter(effectiveScope, 'o.warehouse_id').sql}`,
+    scopeFilter(effectiveScope, 'o.warehouse_id').params,
+  )
+
+  const [inboundVoidRows] = await pool.query(
+    `SELECT COUNT(*) AS n FROM inbound_tasks
+     WHERE void_requested_at IS NOT NULL AND status IN (2, 3, 4) AND deleted_at IS NULL ${whCond}`,
+    whParams,
+  )
+
+  const [stockInitRows] = await pool.query(
+    `SELECT COUNT(*) AS n FROM stock_init_batches
+     WHERE status IN (1, 2, 6) AND deleted_at IS NULL ${whCond}`,
+    whParams,
+  )
+
   const [checkRows] = await pool.query(
     `SELECT COUNT(*) AS n FROM inventory_checks ic
-     WHERE ic.status = 1 AND ic.deleted_at IS NULL
+     WHERE ic.deleted_at IS NULL
        AND (
-         EXISTS (
-           SELECT 1 FROM inventory_check_items ici
-           WHERE ici.check_id = ic.id AND ici.actual_qty IS NULL
-         )
-         OR NOT EXISTS (
-           SELECT 1 FROM inventory_check_items ici
-           WHERE ici.check_id = ic.id
+         ic.status = 5
+         OR (
+           ic.status = 1
+           AND (
+             EXISTS (
+               SELECT 1 FROM inventory_check_items ici
+               WHERE ici.check_id = ic.id AND ici.actual_qty IS NULL
+             )
+             OR NOT EXISTS (
+               SELECT 1 FROM inventory_check_items ici
+               WHERE ici.check_id = ic.id
+             )
+           )
          )
        ) ${icScope.sql}`,
     icScope.params,
@@ -125,12 +160,16 @@ async function getTodoCounts(warehouseId, scopeWarehouseIds = null, user = null)
     checking: Number(taskRows[0].checking),
     packing: Number(taskRows[0].packing),
     shipping: Number(taskRows[0].shipping),
+    purchaseReturn: Number(taskRows[0].purchase_return),
     saleReturn: Number(returnRows[0].n),
     transfer: Number(transferRows[0].n),
     stockcheck: Number(checkRows[0].n),
     cancelReturn: Number(taskRows[0].cancel_return),
     adjustments: Number(taskRows[0].adjustments),
     pendingConfirm: Number(pendingConfirmRows[0].n),
+    miscOutbound: Number(stockOutboundRows[0].n) + Number(disposalPdaRows[0].n),
+    inboundVoid: Number(inboundVoidRows[0].n),
+    stockInit: Number(stockInitRows[0].n),
   }
   if (user && Number(user.roleId) !== 1) {
     const permissions = new Set(user.permissions || [])
@@ -139,12 +178,19 @@ async function getTodoCounts(warehouseId, scopeWarehouseIds = null, user = null)
       picking: PERMISSIONS.WAREHOUSE_TASK_PICK,
       sorting: PERMISSIONS.WAREHOUSE_TASK_SORT,
       checking: PERMISSIONS.WAREHOUSE_TASK_CHECK, packing: PERMISSIONS.WAREHOUSE_TASK_PACK,
-      shipping: PERMISSIONS.WAREHOUSE_TASK_SHIP, saleReturn: PERMISSIONS.RETURN_ORDER_VIEW,
+      shipping: PERMISSIONS.WAREHOUSE_TASK_SHIP, purchaseReturn: PERMISSIONS.WAREHOUSE_TASK_VIEW, saleReturn: PERMISSIONS.RETURN_ORDER_VIEW,
       transfer: PERMISSIONS.TRANSFER_ORDER_VIEW, stockcheck: PERMISSIONS.STOCKCHECK_VIEW,
       cancelReturn: PERMISSIONS.WAREHOUSE_TASK_CANCEL_RETURN_VIEW, adjustments: PERMISSIONS.WAREHOUSE_TASK_ADJUST_VIEW,
       pendingConfirm: PERMISSIONS.INVENTORY_CONTAINER_SPLIT,
+      inboundVoid: PERMISSIONS.INBOUND_ORDER_VOID_EXECUTE,
     }
     for (const [key, permission] of Object.entries(required)) if (!permissions.has(permission)) counts[key] = 0
+    if (!permissions.has(PERMISSIONS.STOCK_OUTBOUND_EXECUTE) && !permissions.has(PERMISSIONS.INVENTORY_DISPOSAL_EXECUTE)) {
+      counts.miscOutbound = 0
+    }
+    if (!permissions.has(PERMISSIONS.STOCK_INIT_EXECUTE)) {
+      counts.stockInit = 0
+    }
   }
   return counts
 }

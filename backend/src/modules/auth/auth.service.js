@@ -4,6 +4,7 @@ const crypto = require('crypto')
 const { pool } = require('../../config/db')
 const AppError = require('../../utils/AppError')
 const logger = require('../../utils/logger')
+const { effectiveRolePermissions } = require('../../constants/warehouseDuties')
 const { env } = require('../../config/env')
 const { getCurrentAuthUser, buildAccessTokenPayload } = require('./currentAuthUser')
 const { recordAuthAudit, AUTH_AUDIT_EVENT } = require('./auth-audit.service')
@@ -11,16 +12,21 @@ const { validFamilyId, assertActiveFamily, revokeFamily, revokeAllFamilies } = r
 // A fixed cost-10 dummy hash makes unknown accounts do the same password work.
 const DUMMY_PASSWORD_HASH = '$2b$10$7EqJtq98hPqEX7fNZaFWoO5Kx5LrmM1lkJg.IaTZSmBDnpdEyfzvi'
 
+function normalizeClientType(raw) {
+  return String(raw || '').trim().toLowerCase() === 'pda' ? 'pda' : 'erp'
+}
+
 /**
  * 签发一个 refresh token 并落库一条会话记录（jti 一次性轮换，迁移 221）。
  * 返回 { jti, refreshToken, expiresAt }，expiresAt 取 JWT 解码后的 exp（秒），
  * 落库时用 FROM_UNIXTIME 由 MySQL 按会话时区（+08:00）转 DATETIME，与 NOW() 同基准。
  */
-function issueRefreshToken(user, familyId) {
+function issueRefreshToken(user, familyId, clientType = 'erp') {
   const jti = crypto.randomUUID()
   const payload = buildAccessTokenPayload(user)
+  const normalizedClientType = normalizeClientType(clientType)
   const refreshToken = jwt.sign(
-    { ...payload, tokenType: 'refresh', jti, familyId },
+    { ...payload, tokenType: 'refresh', jti, familyId, clientType: normalizedClientType },
     env.JWT_SECRET,
     { expiresIn: env.JWT_REFRESH_EXPIRES_IN },
   )
@@ -49,20 +55,21 @@ async function revokeJti(conn, jti) {
   return r.affectedRows === 1
 }
 
-async function listRolePermissions(roleId) {
+async function listRolePermissions(roleId, roleCode) {
   try {
     const [rows] = await pool.query(
       'SELECT permission FROM sys_role_permissions WHERE role_id=? ORDER BY permission ASC',
       [roleId],
     )
-    return rows.map((row) => row.permission)
+    return effectiveRolePermissions(roleId, roleCode, rows.map(row => row.permission))
   } catch (error) {
     if (error && error.code === 'ER_NO_SUCH_TABLE') return []
     throw error
   }
 }
 
-async function login(username, password) {
+async function login(username, password, options = {}) {
+  const clientType = normalizeClientType(options?.clientType)
   const [rows] = await pool.query(
     'SELECT * FROM sys_users WHERE username = ? AND deleted_at IS NULL',
     [username],
@@ -86,14 +93,17 @@ async function login(username, password) {
   let user, token, refreshToken
   try {
     await conn.beginTransaction()
-    const [[locked]] = await conn.query('SELECT * FROM sys_users WHERE id = ? AND deleted_at IS NULL FOR UPDATE', [candidate.id])
+    const [[locked]] = await conn.query(
+      `SELECT u.*, (SELECT code FROM sys_roles WHERE id = u.role_id) AS role_code
+         FROM sys_users u WHERE u.id = ? AND u.deleted_at IS NULL FOR UPDATE`, [candidate.id],
+    )
     if (!locked?.is_active || locked.password !== candidate.password) {
       throw new AppError('账号或密码错误', 401, 'AUTH_INVALID_CREDENTIALS')
     }
     user = locked
     const familyId = crypto.randomUUID()
-    token = jwt.sign({ ...buildAccessTokenPayload(user), familyId }, env.JWT_SECRET, { expiresIn: env.JWT_ACCESS_EXPIRES_IN })
-    const issued = issueRefreshToken(user, familyId)
+    token = jwt.sign({ ...buildAccessTokenPayload(user), familyId, clientType }, env.JWT_SECRET, { expiresIn: env.JWT_ACCESS_EXPIRES_IN })
+    const issued = issueRefreshToken(user, familyId, clientType)
     refreshToken = issued.refreshToken
     await conn.query('INSERT INTO auth_session_families (family_id, user_id) VALUES (?, ?)', [familyId, user.id])
     await conn.query(
@@ -106,7 +116,7 @@ async function login(username, password) {
     throw error
   } finally { conn.release() }
 
-  const permissions = await listRolePermissions(user.role_id)
+  const permissions = await listRolePermissions(user.role_id, user.role_code)
 
   await recordAuthAudit({
     eventType: AUTH_AUDIT_EVENT.LOGIN_SUCCESS,
@@ -117,6 +127,7 @@ async function login(username, password) {
     payload: {
       roleId: user.role_id,
       permissionCount: permissions.length,
+      clientType,
     },
   })
 
@@ -129,6 +140,7 @@ async function login(username, password) {
       realName: user.real_name,
       roleId: user.role_id,
       roleName: user.role_name,
+      roleCode: user.role_code,
       avatar: user.avatar,
       hasAvatar: Boolean(user.avatar_data || user.has_avatar),
       avatarUpdatedAt: user.avatar_updated_at || null,
@@ -140,13 +152,14 @@ async function login(username, password) {
 async function getMe(userId) {
   const user = await getCurrentAuthUser(userId)
 
-  const permissions = await listRolePermissions(user.role_id)
+  const permissions = await listRolePermissions(user.role_id, user.role_code)
   return {
     id: user.id,
     username: user.username,
     realName: user.real_name,
     roleId: user.role_id,
     roleName: user.role_name,
+    roleCode: user.role_code,
     avatar: user.avatar,
     hasAvatar: Boolean(user.has_avatar || user.avatar_data),
     avatarUpdatedAt: user.avatar_updated_at || null,
@@ -221,8 +234,9 @@ async function refreshAccessToken(rawRefreshToken) {
       }
       throw new AppError('该 refresh token 已被使用，请重新登录', 401, 'AUTH_REFRESH_REPLAY')
     }
-    const token = jwt.sign({ ...buildAccessTokenPayload(user), familyId: decoded.familyId }, env.JWT_SECRET, { expiresIn: env.JWT_ACCESS_EXPIRES_IN })
-    const { jti, refreshToken, expiresAt } = issueRefreshToken(user, decoded.familyId)
+    const clientType = normalizeClientType(decoded.clientType)
+    const token = jwt.sign({ ...buildAccessTokenPayload(user), familyId: decoded.familyId, clientType }, env.JWT_SECRET, { expiresIn: env.JWT_ACCESS_EXPIRES_IN })
+    const { jti, refreshToken, expiresAt } = issueRefreshToken(user, decoded.familyId, clientType)
     await conn.query(
       'INSERT INTO refresh_token_sessions (jti, user_id, family_id, expires_at) VALUES (?, ?, ?, FROM_UNIXTIME(?))',
       [jti, user.id, decoded.familyId, expiresAt],

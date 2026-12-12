@@ -14,7 +14,7 @@ function load(file, stubs, expose) {
 }
 
 for (const reverse of [false, true]) test('锁后按最新数量和单价出库 ' + (reverse ? '返货' : '普通销售'), async () => {
-  let moved, saleColumns
+  let moved, saleColumns, verified = false, photographed = false
   const task = {id:2,task_type:reverse?'sale_return_out':'sale_out',status:6,warehouse_id:4,return_id:reverse?11:null,sale_order_id:reverse?null:1}
   const context = {saleOrderId:task.sale_order_id,warehouseId:4,totalAmount:3,items:[{productId:5,quantity:1,unitPrice:3}]}
   const ship = load('warehouse-tasks/warehouse-tasks.ship.js', {
@@ -27,18 +27,46 @@ for (const reverse of [false, true]) test('锁后按最新数量和单价出库 
     '../../engine/inventoryEngine': {MOVE_TYPE:{TASK_OUT:1},moveStock:async(_conn, row)=>{moved=row;throw Error('stock boundary')}},
     '../../constants/warehouseTaskStatus':{assertWarehouseTaskAction:()=>({toStatus:7}),isValidTransition:()=>true},
     '../../utils/operationRequest':{beginResourceOperationRequest:async()=>({})},
-    './warehouse-tasks.helpers':Object.fromEntries(['assertTaskScope','assertTaskPickScanClosure','assertSaleReturnReverseClosure','assertTaskCheckScanClosure','assertTaskPackagingClosure','assertTaskPackagePrintClosure'].map(k=>[k,()=>{}])),
+    './warehouse-tasks.helpers': {
+      ...require('./helpers/offlineWarehouseChecks'),
+      ...Object.fromEntries(['assertTaskPickScanClosure','assertSaleReturnReverseClosure','assertTaskCheckScanClosure','assertTaskPackagingClosure','assertTaskPackagePrintClosure'].map(k=>[k,()=>{}])),
+    },
     '../logistics/logistics.direct-closure': { assertTaskDirectWaybillClosure: async () => ({ ready: true }) },
     '../sale/sale.ordinary-return-money': {prepareShipment:async()=>({})},
     '../disposal/disposal.handling.target-guards': {readLink:async()=>null},
   })
-  const conn={query:async sql=>{
+  const conn={query:async (sql, args)=>{
+    if (sql.includes('FROM inventory_containers') && sql.includes('locked_by_task_id = ?')) {
+      assert.ok(reverse)
+      assert.match(sql, /FOR SHARE/)
+      assert.deepEqual(args, [2])
+      return [[{ id: 22, barcode: 'I22' }, { id: 23, barcode: 'I23' }]]
+    }
+    if (sql.includes('FROM warehouse_task_return_verifications')) {
+      assert.match(sql, /FOR SHARE/)
+      assert.deepEqual(args, [2])
+      return [(verified ? [22, 23] : [22]).map(container_id => ({ container_id }))]
+    }
+    if (sql.includes('FROM warehouse_task_ship_photos')) {
+      assert.match(sql, /FOR SHARE/)
+      assert.deepEqual(args, [2])
+      return [[{ cnt: photographed ? 1 : 0 }]]
+    }
     if (sql.includes('FROM warehouse_task_items')) return [[{id:12,product_id:5,product_name:'件',picked_qty:5,unit_price:9,sale_return_item_id:10}]]
     if (sql.includes('FROM sale_return_items')) return [[{id:10,product_id:5,unit_price:9}]]
     if (sql.includes('FROM sale_order_items')) return [[{product_id:5,unit_price:9}]]
     throw Error(sql)
   }}
-  await assert.rejects(ship.shipWithinTransaction(conn,2,{},context), /stock boundary/)
+  const send = () => ship.shipWithinTransaction(conn, 2, {}, context, { scopeWarehouseIds: [4], pdaWarehouseId: 4 })
+  if (reverse) {
+    await assert.rejects(send(), error => error.code === 'RETURN_BOXES_UNVERIFIED' && error.message.includes('I23'))
+    assert.equal(moved, undefined)
+    verified = true
+  }
+  await assert.rejects(send(), error => error.code === 'SHIP_PHOTO_REQUIRED')
+  assert.equal(moved, undefined)
+  photographed = true
+  await assert.rejects(send(), /stock boundary/)
   assert.deepEqual([moved.quantity ?? moved.qty,moved.unitPrice],[5,9])
   if (!reverse) assert.match(saleColumns,/\bcash_policy\b/)
 })

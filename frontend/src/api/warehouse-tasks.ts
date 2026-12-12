@@ -37,6 +37,8 @@ export interface WarehouseTaskCheckBarcode {
   isPickLabel: boolean
   qty: number
   confirmed: boolean
+  pickerName?: string | null
+  pickedAt?: string | null
   checkerName?: string | null
   checkedAt?: string | null
 }
@@ -95,6 +97,9 @@ export interface WarehouseTask {
   awaitingPickPrintJobIds?: number[]
   shipPhotos?: WarehouseTaskShipPhoto[]
   lockedBarcodes?: string[]
+  verifiedBarcodes?: string[]
+  returnOrderNo?: string | null
+  supplierName?: string | null
 }
 
 export interface WarehouseTaskShipPhoto {
@@ -214,6 +219,8 @@ export interface ReturnOutPendingTask {
   taskNo: string
   taskType: 'purchase_return' | 'sale_return_out'
   returnId: number | null
+  returnOrderNo?: string | null
+  supplierName?: string | null
   partyName: string | null
   warehouseId: number
   warehouseName: string
@@ -222,8 +229,35 @@ export interface ReturnOutPendingTask {
   totalRequired: number
   unitTotals?: Array<{ unit: string; qty: number }>
   lockedBarcodes?: string[]
+  verifiedBarcodes?: string[]
   shipPhotoCount?: number
   createdAt: string
+}
+
+export interface PurchaseReturnQueueTask extends ReturnOutPendingTask {
+  status: number
+  statusName: string
+  totalPicked: number
+  remark?: string | null
+  shippedAt?: string | null
+}
+
+export interface PurchaseReturnQueueList {
+  list: PurchaseReturnQueueTask[]
+  total: number
+  page: number
+  pageSize: number
+}
+
+export interface VerifyReturnBarcodeResult {
+  taskId: number
+  containerId: number
+  barcode: string
+  lockedBarcodes: string[]
+  verifiedBarcodes: string[]
+  verifiedCount: number
+  totalCount: number
+  allVerified: boolean
 }
 
 /** 真分页：原来写死 50 条、前端 15 秒全量替换，排队超过 50 张时后面的单在界面上不存在。
@@ -243,6 +277,24 @@ export const getReturnOutPendingApi = (params?: { page?: number; pageSize?: numb
     ...(params ? { params } : {}),
     listMode: 'paged',
   })
+
+export const getPurchaseReturnQueueApi = (params?: {
+  stage?: 'active' | 'picking' | 'shipping' | 'shipped'
+  keyword?: string
+  page?: number
+  pageSize?: number
+}) =>
+  client.get<PurchaseReturnQueueList>('/warehouse-tasks/purchase-return-queue', {
+    ...(params ? { params } : {}),
+    listMode: 'paged',
+  })
+
+export const verifyReturnBarcodeApi = (taskId: number, barcode: string) =>
+  client.post<VerifyReturnBarcodeResult>(
+    `/warehouse-tasks/${taskId}/verify-return-barcode`,
+    { barcode },
+    { headers: { 'X-Client': 'pda' }, skipGlobalError: true },
+  )
 
 export type TaskListParams = {
   page?: number; pageSize?: number; keyword?: string; status?: number; warehouseId?: number
@@ -587,7 +639,9 @@ export interface CancelReturnContainer {
   containerId: number
   barcode: string
   productId: number
+  productCode?: string | null
   productName: string | null
+  unit?: string | null
   qty: number
   taskReturnQty?: number
   remainingQty?: number
@@ -716,6 +770,7 @@ export interface AdjustmentPackageVoid {
 }
 
 export interface AdjustmentContainerReturn {
+  unit?: string | null
   id: number
   containerId: number
   barcode: string
@@ -813,8 +868,36 @@ export interface RejectAdjustmentRequestResult {
   reviewRemark: string
 }
 
+export interface ReportAdjustmentInterceptResult {
+  id: number
+  requestNo: string
+  saleOrderId: number
+  warehouseTaskId: number
+  status: number
+  pdaInterceptStatus: number
+  interceptable: boolean
+  pdaReportRemark: string | null
+}
+
 export const getPendingAdjustmentRequestsApi = () =>
   client.get<import('./sale').SaleAdjustmentRequest[]>('/warehouse-tasks/adjustment-requests/pending')
+
+export const reportAdjustmentInterceptApi = (
+  requestId: number,
+  body: { interceptable: boolean; remark?: string | null },
+  requestKey?: string,
+) =>
+  client.post<ReportAdjustmentInterceptResult>(
+    `/warehouse-tasks/adjustment-requests/${requestId}/report-intercept`,
+    body,
+    {
+      skipGlobalError: true,
+      headers: {
+        'X-Client': 'pda',
+        ...(requestKey ? withRequestKeyHeaders(requestKey) : {}),
+      },
+    },
+  )
 
 export const approveAdjustmentRequestApi = (requestId: number, remark?: string | null, requestKey?: string) =>
   client.post<ApproveAdjustmentRequestResult>(

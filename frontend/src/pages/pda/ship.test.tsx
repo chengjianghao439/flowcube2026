@@ -18,6 +18,7 @@ import Page from './ship'
 
 const api = vi.hoisted(() => ({
   confirm: vi.fn(), pending: vi.fn(), ship: vi.fn(), task: vi.fn(), pkg: vi.fn(), pkgs: vi.fn(),
+  verifyReturnBarcode: vi.fn(),
   getPhotos: vi.fn(), uploadPhoto: vi.fn(), deletePhoto: vi.fn(), fetchPhotoBlob: vi.fn(),
   ok: vi.fn(), err: vi.fn(), warn: vi.fn(),
 }))
@@ -40,6 +41,7 @@ vi.mock('@/api/warehouse-tasks', () => ({
   getReturnOutPendingApi: api.pending,
   shipTaskApi: api.ship,
   getTaskByIdApi: api.task,
+  verifyReturnBarcodeApi: api.verifyReturnBarcode,
   getTaskShipPhotosApi: api.getPhotos,
   uploadTaskShipPhotoApi: api.uploadPhoto,
   deleteTaskShipPhotoApi: api.deletePhoto,
@@ -129,8 +131,21 @@ test('列表点「确认出库」后，待出库列表被重新拉取且 total �
   expect(host.textContent).toContain('WT-RET-B')                   // 未出库的仍在
 })
 
-test('出库入口提示物流码、箱码及逐箱核对要求', () => {
+test('出库入口提示物流码或箱码，无退货任务时在空态展示逐箱核对说明', async () => {
   expect(host.textContent).toContain('扫描物流码或箱码')
+  expect(host.textContent).not.toContain('请逐箱扫描本任务全部物流码或箱码')
+
+  await act(async () => { root.unmount(); qc.clear() })
+  api.pending.mockResolvedValue({ list: [], total: 0, page: 1, pageSize: 100 })
+  root = createRoot(host)
+  await act(async () => {
+    root.render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={['/pda/ship']}><Page /></MemoryRouter>
+      </QueryClientProvider>,
+    )
+  })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
   expect(host.textContent).toContain('请逐箱扫描本任务全部物流码或箱码')
 })
 
@@ -422,10 +437,20 @@ test('指定退货任务深链 /pda/ship/:id 强制核对锁定实物条码，�
 
   const dialog = document.querySelector('[role="dialog"]')!
   expect(dialog.textContent).toContain('I000208')
-  const submitBtn = [...dialog.querySelectorAll('button')].find(b => b.textContent?.includes('请先核对实物条码')) as HTMLButtonElement
+  const submitBtn = [...dialog.querySelectorAll('button')].find(b => b.textContent?.includes('请逐箱核对实物')) as HTMLButtonElement
   expect(submitBtn).toBeTruthy()
   expect(submitBtn.disabled).toBe(true)
 
+  api.verifyReturnBarcode.mockResolvedValueOnce({
+    taskId: 301,
+    containerId: 208,
+    barcode: 'I000208',
+    lockedBarcodes: ['I000208'],
+    verifiedBarcodes: ['I000208'],
+    verifiedCount: 1,
+    totalCount: 1,
+    allVerified: true,
+  })
   const input = dialog.querySelector('input[data-scanner-manual="true"]') as HTMLInputElement
   const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
   await act(async () => {
@@ -433,10 +458,82 @@ test('指定退货任务深链 /pda/ship/:id 强制核对锁定实物条码，�
     input.dispatchEvent(new Event('input', { bubbles: true }))
   })
   const verifyBtn = [...dialog.querySelectorAll('button')].find(b => b.textContent === '核对')!
-  await act(async () => { verifyBtn.click(); await new Promise(r => setTimeout(r, 10)) })
-  expect(dialog.textContent).toContain('已核对实物条码 I000208')
+  await act(async () => { verifyBtn.click(); await new Promise(r => setTimeout(r, 15)) })
+  expect(api.verifyReturnBarcode).toHaveBeenCalledWith(301, 'I000208')
+  expect(dialog.textContent).toContain('全部 1 箱实物已逐箱核对')
   const readySubmit = [...dialog.querySelectorAll('button')].find(b => b.textContent === '确认出库') as HTMLButtonElement
   expect(readySubmit.disabled).toBe(false)
+})
+
+test('多箱退货出库必须逐箱核对全部锁定条码，仅核对 1 箱仍禁止确认出库', async () => {
+  await act(async () => { root.unmount() })
+  api.pkgs.mockResolvedValueOnce([])
+  api.task.mockResolvedValue({
+    id: 304,
+    taskNo: 'WT-QA-pr-2box',
+    taskType: 'purchase_return',
+    status: 6,
+    statusName: '待出库',
+    customerName: '某供应商',
+    warehouseName: '验收一仓',
+    priority: 2,
+    itemCount: 1,
+    totalRequired: 20,
+    lockedBarcodes: ['I000301', 'I000302'],
+    verifiedBarcodes: [],
+    shipPhotos: [samplePhoto(304, 704)],
+    items: [{ id: 1, productId: 10, productCode: 'QA-AL-08', productName: '铝合金导轨', unit: '米', requiredQty: 20, pickedQty: 20 }],
+  })
+  api.verifyReturnBarcode
+    .mockResolvedValueOnce({
+      taskId: 304, containerId: 301, barcode: 'I000301',
+      lockedBarcodes: ['I000301', 'I000302'], verifiedBarcodes: ['I000301'],
+      verifiedCount: 1, totalCount: 2, allVerified: false,
+    })
+    .mockResolvedValueOnce({
+      taskId: 304, containerId: 302, barcode: 'I000302',
+      lockedBarcodes: ['I000301', 'I000302'], verifiedBarcodes: ['I000301', 'I000302'],
+      verifiedCount: 2, totalCount: 2, allVerified: true,
+    })
+  root = createRoot(host)
+  await act(async () => {
+    root.render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={['/pda/ship/304']}>
+          <Routes>
+            <Route path="/pda/ship/:id" element={<Page />} />
+            <Route path="/pda/ship" element={<Page />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+  })
+  await act(async () => { await new Promise(r => setTimeout(r, 20)) })
+  const openBtn = [...host.querySelectorAll('button')].find(b => b.textContent === '确认出库')!
+  await act(async () => { openBtn.click(); await new Promise(r => setTimeout(r, 20)) })
+
+  const dialog = document.querySelector('[role="dialog"]')!
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
+  const input1 = dialog.querySelector('input[data-scanner-manual="true"]') as HTMLInputElement
+  await act(async () => { setter.call(input1, 'I000301'); input1.dispatchEvent(new Event('input', { bubbles: true })) })
+  await act(async () => {
+    ;[...dialog.querySelectorAll('button')].find(b => b.textContent === '核对')!.click()
+    await new Promise(r => setTimeout(r, 15))
+  })
+  expect(dialog.textContent).toContain('已核 1 / 应核 2')
+  const partialBtn = [...dialog.querySelectorAll('button')].find(b => b.textContent?.includes('请逐箱核对实物（1/2）')) as HTMLButtonElement
+  expect(partialBtn).toBeTruthy()
+  expect(partialBtn.disabled).toBe(true)
+
+  const input2 = dialog.querySelector('input[data-scanner-manual="true"]') as HTMLInputElement
+  await act(async () => { setter.call(input2, 'I000302'); input2.dispatchEvent(new Event('input', { bubbles: true })) })
+  await act(async () => {
+    ;[...dialog.querySelectorAll('button')].find(b => b.textContent === '核对')!.click()
+    await new Promise(r => setTimeout(r, 15))
+  })
+  const finalSubmit = [...dialog.querySelectorAll('button')].find(b => b.textContent === '确认出库') as HTMLButtonElement
+  expect(finalSubmit).toBeTruthy()
+  expect(finalSubmit.disabled).toBe(false)
 })
 
 test('已出库状态的指定退货深链不显示确认出库按钮，而是展示实际状态', async () => {

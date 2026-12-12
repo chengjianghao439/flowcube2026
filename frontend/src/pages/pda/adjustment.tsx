@@ -1,5 +1,5 @@
 import PdaOverviewText from '@/components/pda/PdaOverviewText'
-import PdaProductIdentity from '@/components/pda/PdaProductIdentity'
+import PdaReturnContainerInfo, { PdaReturnQuantity } from '@/components/pda/PdaReturnContainerInfo'
 /**
  * PDA 改单确认 — 销售单执行期改单，减量命中已拣/已打包实物时需要仓库物理确认
  * 路由：/pda/adjustments（任务池列表）、/pda/adjustments/:id（逐项扫码确认，:id 为改单记录ID）
@@ -14,7 +14,7 @@ import { useNavigate, useParams } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import {
   confirmAdjustmentPackageVoidApi, confirmAdjustmentContainerReturnApi,
-  approveAdjustmentRequestApi, rejectAdjustmentRequestApi,
+  reportAdjustmentInterceptApi,
   type AdjustmentPackageVoid, type AdjustmentContainerReturn,
 } from '@/api/warehouse-tasks'
 import type { SaleAdjustmentRequest } from '@/api/sale'
@@ -33,9 +33,9 @@ import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
+import { usePdaWriteAccess } from '@/hooks/usePdaWriteAccess'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
 import { usePdaPendingAdjustments, usePdaPendingAdjustmentRequests, usePdaAdjustmentDetail } from '@/hooks/usePdaAdjustment'
-import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { createRequestKey } from '@/lib/requestKey'
 import { WT_STATUS_NAME } from '@/generated/status'
@@ -49,9 +49,8 @@ const REJECT_QUICK_REASONS = ['已打包封箱不便拆箱', '已装车即将发
 function AdjustmentListPage() {
   const navigate = useNavigate()
   const qc = useQueryClient()
-  const { can } = usePermission()
   const { flash, ok, err } = usePdaFeedback()
-  const canAdjust = can(PERMISSIONS.WAREHOUSE_TASK_ADJUST)
+  const canAdjust = usePdaWriteAccess(PERMISSIONS.WAREHOUSE_TASK_ADJUST)
 
   const reqQuery = usePdaPendingAdjustmentRequests()
   const { data, isLoading, isFetching, isError, refetch } = usePdaPendingAdjustments()
@@ -60,11 +59,11 @@ function AdjustmentListPage() {
   const loadingAll = (isLoading || reqQuery.isLoading) || ((isFetching || reqQuery.isFetching) && !tasks.length && !requests.length)
   const allError = isError && reqQuery.isError
   const partialError = (isError || reqQuery.isError) && !allError
-  const failedSourceLabel = reqQuery.isError ? '待审批改单申请' : '待拆箱/归还任务'
+  const failedSourceLabel = reqQuery.isError ? '待核查截停申请' : '待拆箱/归还任务'
 
-  const [approveTarget, setApproveTarget] = useState<SaleAdjustmentRequest | null>(null)
-  const [rejectTarget, setRejectTarget] = useState<SaleAdjustmentRequest | null>(null)
-  const [rejectRemark, setRejectRemark] = useState('')
+  const [interceptOkTarget, setInterceptOkTarget] = useState<SaleAdjustmentRequest | null>(null)
+  const [interceptBlockedTarget, setInterceptBlockedTarget] = useState<SaleAdjustmentRequest | null>(null)
+  const [blockedRemark, setBlockedRemark] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const actionKeyRef = useRef(createRequestKey('pda-adr'))
 
@@ -79,46 +78,49 @@ function AdjustmentListPage() {
     ])
   }
 
-  async function handleConfirmApprove() {
-    if (!approveTarget || submitting) return
+  async function handleConfirmInterceptable() {
+    if (!interceptOkTarget || submitting) return
     setSubmitting(true)
     try {
-      const res = await approveAdjustmentRequestApi(approveTarget.id, null, actionKeyRef.current)
+      const res = await reportAdjustmentInterceptApi(
+        interceptOkTarget.id,
+        { interceptable: true },
+        actionKeyRef.current,
+      )
       actionKeyRef.current = createRequestKey('pda-adr')
-      setApproveTarget(null)
+      setInterceptOkTarget(null)
       await refreshAll()
-      if (res.pending && res.adjustmentId) {
-        ok('已同意改单，请继续完成拆箱/归还库位确认')
-        navigate(`/pda/adjustments/${res.adjustmentId}`)
-      } else {
-        ok(`已同意改单申请 ${res.requestNo}，变更已生效并恢复作业`)
-      }
+      ok(`已回报 ${res.requestNo} 现场可截停，等待 ERP 确认生效改单`)
     } catch (e: unknown) {
-      setApproveTarget(null)
-      err(formatPdaActionError(e, '同意改单失败，请核对任务状态后重试'))
+      setInterceptOkTarget(null)
+      err(formatPdaActionError(e, '回报可截停失败，请核对任务状态后重试'))
     } finally {
       setSubmitting(false)
     }
   }
 
-  async function handleConfirmReject() {
-    if (!rejectTarget || submitting) return
-    const remark = rejectRemark.trim()
+  async function handleConfirmNotInterceptable() {
+    if (!interceptBlockedTarget || submitting) return
+    const remark = blockedRemark.trim()
     if (!remark) {
-      err('请填写拒绝原因')
+      err('请填写现场无法截停的原因')
       return
     }
     setSubmitting(true)
     try {
-      const res = await rejectAdjustmentRequestApi(rejectTarget.id, remark, actionKeyRef.current)
+      const res = await reportAdjustmentInterceptApi(
+        interceptBlockedTarget.id,
+        { interceptable: false, remark },
+        actionKeyRef.current,
+      )
       actionKeyRef.current = createRequestKey('pda-adr')
-      setRejectTarget(null)
-      setRejectRemark('')
+      setInterceptBlockedTarget(null)
+      setBlockedRemark('')
       await refreshAll()
-      ok(`已拒绝改单申请 ${res.requestNo}，原任务已恢复正常作业`)
+      ok(`已回报 ${res.requestNo} 无法截停，等待 ERP 终止改单`)
     } catch (e: unknown) {
-      setRejectTarget(null)
-      err(formatPdaActionError(e, '拒绝改单失败，请稍后重试'))
+      setInterceptBlockedTarget(null)
+      err(formatPdaActionError(e, '回报无法截停失败，请稍后重试'))
     } finally {
       setSubmitting(false)
     }
@@ -126,13 +128,13 @@ function AdjustmentListPage() {
 
   return (
     <div className="min-h-screen bg-background">
-      <PdaHeader title="改单确认" onBack={() => navigate('/pda')}
+      <PdaHeader title="改单截停" onBack={() => navigate('/pda')}
         right={<PdaRefreshButton loading={isFetching || reqQuery.isFetching} onRefresh={() => refreshAll()} />} />
       <PdaFlash flash={flash} />
       <div className="max-w-md mx-auto px-4 py-4 pb-[max(1.5rem,var(--pda-padding-bottom,0px))] space-y-3">
         {!loadingAll && !allError && (requests.length > 0 || tasks.length > 0) && (
           <p className="text-xs text-muted-foreground tabular-nums">
-            待审批申请 {reqQuery.isError ? '加载失败' : `${requests.length} 笔`} · 待拆箱/归还 {isError ? '加载失败' : `${tasks.length} 笔`}
+            待核查截停 {reqQuery.isError ? '加载失败' : `${requests.length} 笔`} · 待拆箱/归还 {isError ? '加载失败' : `${tasks.length} 笔`}
           </p>
         )}
         {loadingAll && <PdaListSkeleton />}
@@ -156,12 +158,12 @@ function AdjustmentListPage() {
           </div>
         )}
         {!loadingAll && !allError && !partialError && requests.length === 0 && tasks.length === 0 && (
-          <PdaEmptyCard icon={<PencilLine className="h-12 w-12 text-muted-foreground" />} title="暂无待处理改单" description="没有待审批的改单申请，也没有需要拆箱或归还库位的任务" />
+          <PdaEmptyCard icon={<PencilLine className="h-12 w-12 text-muted-foreground" />} title="暂无待处理改单" description="没有待核查截停的改单申请，也没有需要拆箱或归还库位的任务" />
         )}
 
         {!allError && !reqQuery.isError && requests.length > 0 && (
           <div className="space-y-3">
-            <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">待审批改单申请（同意后生效）</p>
+            <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">待核查现场可否截停（回报 ERP 后由 ERP 决定）</p>
             {requests.map(req => {
               const statusText = req.taskStatus != null ? WT_STATUS_NAME[String(req.taskStatus) as keyof typeof WT_STATUS_NAME] ?? null : null
               const diffItems = req.diffSnapshot?.items ?? []
@@ -180,7 +182,7 @@ function AdjustmentListPage() {
                     <SoftStatusLabel
                       tone="info"
                       className="shrink-0"
-                      label={statusText ? `待同意 · ${statusText}` : '待同意'}
+                      label={statusText ? `待核查 · ${statusText}` : '待核查'}
                     />
                   </div>
 
@@ -209,23 +211,23 @@ function AdjustmentListPage() {
                         className="flex-1 border-destructive/40 text-destructive-ink"
                         disabled={submitting}
                         onClick={() => {
-                          actionKeyRef.current = createRequestKey('pda-adr-reject')
-                          setRejectRemark('')
-                          setRejectTarget(req)
+                          actionKeyRef.current = createRequestKey('pda-adr-blocked')
+                          setBlockedRemark('')
+                          setInterceptBlockedTarget(req)
                         }}
                       >
-                        <X className="h-4 w-4 mr-1" />拒绝
+                        <X className="h-4 w-4 mr-1" />无法截停
                       </Button>
                       <Button
                         size="pda"
                         className="flex-1"
                         disabled={submitting}
                         onClick={() => {
-                          actionKeyRef.current = createRequestKey('pda-adr-approve')
-                          setApproveTarget(req)
+                          actionKeyRef.current = createRequestKey('pda-adr-ok')
+                          setInterceptOkTarget(req)
                         }}
                       >
-                        <Check className="h-4 w-4 mr-1" />同意修改
+                        <Check className="h-4 w-4 mr-1" />可截停，回报 ERP
                       </Button>
                     </div>
                   )}
@@ -277,22 +279,22 @@ function AdjustmentListPage() {
         )}
       </div>
 
-      {approveTarget && (
+      {interceptOkTarget && (
         <PdaDialog
-          title="确认同意改单申请？"
-          description={`申请单 ${approveTarget.requestNo}（任务 ${approveTarget.taskNo || `#${approveTarget.warehouseTaskId}`}）。同意后新商品明细立即生效；若减少到已拣/已打包商品，将继续引导扫码拆箱与归还库位。`}
-          onDismiss={() => { if (!submitting) setApproveTarget(null) }}
+          title="回报现场可截停？"
+          description={`申请单 ${interceptOkTarget.requestNo}（任务 ${interceptOkTarget.taskNo || `#${interceptOkTarget.warehouseTaskId}`}）。回报后仅通知 ERP 现场已截停，订单明细不会在此改动；由 ERP 确认改单生效后，再按指令完成拆箱与归还库位。`}
+          onDismiss={() => { if (!submitting) setInterceptOkTarget(null) }}
           footer={
             <div className="flex gap-2">
-              <Button variant="outline" size="pda" className="flex-1" disabled={submitting} onClick={() => setApproveTarget(null)}>取消</Button>
-              <Button size="pda" className="flex-1" disabled={submitting} onClick={() => void handleConfirmApprove()}>
-                {submitting ? '处理中…' : '确认同意'}
+              <Button variant="outline" size="pda" className="flex-1" disabled={submitting} onClick={() => setInterceptOkTarget(null)}>取消</Button>
+              <Button size="pda" className="flex-1" disabled={submitting} onClick={() => void handleConfirmInterceptable()}>
+                {submitting ? '回报中…' : '确认回报可截停'}
               </Button>
             </div>
           }
         >
           <div className="space-y-1.5 text-xs">
-            {(approveTarget.diffSnapshot?.items ?? []).map(item => (
+            {(interceptOkTarget.diffSnapshot?.items ?? []).map(item => (
               <div key={item.productId} className="flex items-center justify-between gap-2 rounded bg-muted/60 px-2.5 py-1.5">
                 <span className="font-medium text-foreground">{item.productName}</span>
                 <span className="tabular-nums">
@@ -304,16 +306,16 @@ function AdjustmentListPage() {
         </PdaDialog>
       )}
 
-      {rejectTarget && (
+      {interceptBlockedTarget && (
         <PdaDialog
-          title="拒绝改单申请"
-          description={`拒绝 ${rejectTarget.requestNo} 后，任务 ${rejectTarget.taskNo || `#${rejectTarget.warehouseTaskId}`} 将立即解除暂停并恢复原单作业。`}
-          onDismiss={() => { if (!submitting) setRejectTarget(null) }}
+          title="回报现场无法截停"
+          description={`回报 ${interceptBlockedTarget.requestNo} 无法截停的原因，交由 ERP 决定终止改单并恢复原任务。`}
+          onDismiss={() => { if (!submitting) setInterceptBlockedTarget(null) }}
           footer={
             <div className="flex gap-2">
-              <Button variant="outline" size="pda" className="flex-1" disabled={submitting} onClick={() => setRejectTarget(null)}>取消</Button>
-              <Button size="pda" variant="destructive" className="flex-1" disabled={submitting} onClick={() => void handleConfirmReject()}>
-                {submitting ? '提交中…' : '确认拒绝'}
+              <Button variant="outline" size="pda" className="flex-1" disabled={submitting} onClick={() => setInterceptBlockedTarget(null)}>取消</Button>
+              <Button size="pda" variant="destructive" className="flex-1" disabled={submitting} onClick={() => void handleConfirmNotInterceptable()}>
+                {submitting ? '提交中…' : '确认回报无法截停'}
               </Button>
             </div>
           }
@@ -324,7 +326,7 @@ function AdjustmentListPage() {
                 <button
                   key={text}
                   type="button"
-                  onClick={() => setRejectRemark(text)}
+                  onClick={() => setBlockedRemark(text)}
                   className="min-h-9 rounded-full border border-border bg-muted/50 px-3 py-1.5 text-xs text-foreground active:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   {text}
@@ -332,12 +334,12 @@ function AdjustmentListPage() {
               ))}
             </div>
             <Textarea
-              aria-label="拒绝原因"
+              aria-label="无法截停原因"
               rows={3}
               maxLength={255}
-              value={rejectRemark}
-              onChange={(e) => setRejectRemark(e.target.value)}
-              placeholder="请输入拒绝原因（必填）"
+              value={blockedRemark}
+              onChange={(e) => setBlockedRemark(e.target.value)}
+              placeholder="请输入现场无法截停的原因（必填）"
               className="rounded-xl"
             />
           </div>
@@ -367,6 +369,7 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
   const [target, setTarget] = useState<PendingAdjustmentReturn | null>(null)
   const [scanning, setScanning] = useState(false)
   const { flash, ok, err, warn } = usePdaFeedback()
+  const canAdjustDetail = usePdaWriteAccess(PERMISSIONS.WAREHOUSE_TASK_ADJUST)
 
   const { data: detail, isLoading, isFetching, isError, refetch } = usePdaAdjustmentDetail(adjustmentId)
 
@@ -540,7 +543,7 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
 
   if (isError || (!isLoading && !detail)) {
     return <div className="min-h-screen bg-background">
-      <PdaHeader title="改单确认" onBack={() => navigate('/pda/adjustments')} />
+      <PdaHeader title="改单归还" onBack={() => navigate('/pda/adjustments')} />
       <div className="max-w-md mx-auto px-4 pt-6">{recoveryNotice}<PdaQueryError onRetry={() => { void refetch() }} /></div>
     </div>
   }
@@ -548,7 +551,7 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
   if (isLoading || !detail) {
     return (
       <div className="min-h-screen bg-background">
-        <PdaHeader title="改单确认" onBack={() => navigate('/pda/adjustments')} />
+        <PdaHeader title="改单归还" onBack={() => navigate('/pda/adjustments')} />
         {recoveryNotice}
         <PdaLoading className="h-40 mt-8" />
       </div>
@@ -558,19 +561,21 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
   return (
     <div className="flex min-h-screen flex-col bg-background">
       <PdaHeader
-        title="改单确认"
+        title={pendingVoids.length > 0 && pendingReturns.length === 0 ? '改单拆箱' : '改单归还'}
         subtitle={detail.taskNo}
-        backLabel="← 改单确认"
+        backLabel="← 改单列表"
         onBack={() => navigate('/pda/adjustments')}
         right={<PdaRefreshButton loading={isFetching} onRefresh={() => { void refetch() }} />}
       />
       <PdaFlash flash={flash} />
 
-      <div className="w-full border-b border-border bg-muted/40">
-        <div className="mx-auto flex max-w-md flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs">
+      <PdaFlowSteps steps={ADJUSTMENT_STEPS} currentId={step} />
+
+      <div className="max-w-md mx-auto flex-1 px-4 py-3.5 pb-6 space-y-3 w-full overflow-y-auto">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-border bg-card px-3.5 py-2.5 text-xs">
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
             {detail.warehouseName && (
-              <span className="rounded-md bg-primary/10 px-2 py-0.5 font-semibold text-primary">
+              <span className="rounded-md bg-primary/10 px-2 py-0.5 font-semibold text-info-ink">
                 {detail.warehouseName}
               </span>
             )}
@@ -582,11 +587,6 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
             待归还 {pendingReturns.length}{pendingVoids.length > 0 ? ` · 待拆箱 ${pendingVoids.length}` : ''}
           </span>
         </div>
-      </div>
-
-      <PdaFlowSteps steps={ADJUSTMENT_STEPS} currentId={step} />
-
-      <div className="max-w-md mx-auto flex-1 px-4 py-3.5 pb-6 space-y-3 w-full overflow-y-auto">
         {recoveryNotice}
 
         {(detail.awaitingPrintJobIds?.length ?? 0) > 0 && (
@@ -636,10 +636,7 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
                   : '原库位缺失，请扫本仓任意可用库位条码放回'}
               </p>
             </div>
-            <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
-              <span className="text-muted-foreground">归还数量</span>
-              <span className="font-bold text-primary">{target.qty}</span>
-            </div>
+            <PdaReturnQuantity container={target} />
           </div>
         )}
 
@@ -674,22 +671,7 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
                           isSelected ? 'border-primary/50 bg-primary/5' : 'border-border bg-muted/20'
                         }`}
                       >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0 flex-1 space-y-1">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="font-mono text-sm font-bold text-foreground [overflow-wrap:anywhere]">
-                                {r.barcode}
-                              </span>
-                              <span className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
-                                {r.suggestedLocationCode ? `原库位 ${r.suggestedLocationCode}` : '原库位缺失'}
-                              </span>
-                            </div>
-                            {(r.productCode || r.productName) && (
-                              <PdaProductIdentity code={r.productCode} name={r.productName} view="detail" />
-                            )}
-                          </div>
-                          <span className="shrink-0 text-xs font-bold tabular-nums text-primary">数量 {r.qty}</span>
-                        </div>
+                        <PdaReturnContainerInfo container={r} />
                       </div>
                     )
                   })}
@@ -730,15 +712,23 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
           </>
         )}
       </div>
-      <PdaBottomBar>
-        <PdaScanner
-          onScan={handleScannerInput}
-          placeholder={step === 'scan-location' ? `扫描原库位条码确认放回：${target?.suggestedLocationCode ?? ''}` : '扫描待拆箱箱子条码或待归还库存条码'}
-          busy={scanning}
-          disabled={scanning || returnAction.submitBlocked || voidAction.submitBlocked}
-          onDuplicate={() => err('重复扫码，请稍候')}
-        />
-      </PdaBottomBar>
+      {canAdjustDetail ? (
+        <PdaBottomBar>
+          <PdaScanner
+            onScan={handleScannerInput}
+            placeholder={step === 'scan-location' ? `扫描原库位条码确认放回：${target?.suggestedLocationCode ?? ''}` : '扫描待拆箱箱子条码或待归还库存条码'}
+            busy={scanning}
+            disabled={scanning || returnAction.submitBlocked || voidAction.submitBlocked}
+            onDuplicate={() => err('重复扫码，请稍候')}
+          />
+        </PdaBottomBar>
+      ) : (
+        <div className="mx-auto w-full max-w-md px-4 pb-6">
+          <p className="rounded-xl border border-border bg-muted/40 px-3 py-2 text-center text-xs text-muted-foreground">
+            当前为同仓只读查看模式，具备改单确认权限的仓员可扫码确认。
+          </p>
+        </div>
+      )}
     </div>
   )
 }

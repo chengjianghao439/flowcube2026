@@ -9,6 +9,7 @@ const { pool } = require('../backend/src/config/db')
 const sale = require('../backend/src/modules/sale/sale.service')
 const stock = require('../backend/src/modules/inventory/inventory.service')
 const checks = require('../backend/src/modules/stockcheck/stockcheck.service')
+const outbound = require('../backend/src/modules/stock-outbound/stock-outbound.service')
 const engine = require('../backend/src/engine/containerEngine')
 let ctx, operator, token, limited, productId, wh2, containers, taskId
 const saleIds = []
@@ -89,25 +90,65 @@ test('PDA ticket rejects other JWT for work and renewal while owner works', asyn
   assert.equal((await ctx.http.post('/api/pda/sessions/renew', { token: limited.token, headers, json: {} })).status, 403)
 })
 test('outbound retries once, same key on another warehouse performs its own deduction', async () => {
-  const input = { type: 2, productId, warehouseId: ctx.warehouse.id, quantity: 1, operator, requestKey: prefix + 'out' }
-  await stock.changeStock(input); await stock.changeStock(input)
-  await stock.changeStock({ ...input, warehouseId: wh2 })
+  for (const [index, warehouseId] of [ctx.warehouse.id, wh2].entries()) {
+    const order = await outbound.create({
+      warehouseId, items: [{ productId, quantity: 1 }], operator, requestKey: prefix + 'createOut' + index,
+    })
+    assert.equal(order.status, 2)
+    const [[before]] = await q('SELECT quantity FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [productId, warehouseId])
+    assert.equal(Number(before.quantity), 10)
+    const input = {
+      operator, pdaWarehouseId: warehouseId, scopeWarehouseIds: [warehouseId], requestKey: prefix + 'out',
+      scans: [{ itemId: order.items[0].id, containerId: containers[index].containerId, qty: 1 }],
+    }
+    const executed = await outbound.executeByPda(order.id, input)
+    assert.equal(executed.id, order.id)
+    assert.equal(executed.status, 3)
+    assert.deepEqual(await outbound.executeByPda(order.id, input), executed)
+  }
   const [rows] = await q('SELECT quantity FROM inventory_stock WHERE product_id=? ORDER BY warehouse_id', [productId])
   assert.deepEqual(rows.map(r => Number(r.quantity)), [9, 9])
   await assert.rejects(stock.getContainerByBarcode(containers[1].barcode, [ctx.warehouse.id]), e => e.statusCode === 403)
 })
+async function recordCount(checkId, itemId, scans) {
+  const warehouseId = ctx.warehouse.id
+  const detail = await checks.getScanItems(checkId, [warehouseId])
+  const item = detail.items.find(i => i.id === itemId)
+  const result = await checks.saveItemContainerScans(checkId, itemId, scans, operator, [warehouseId],
+    prefix + 'scan' + itemId, warehouseId, item.formalVersion)
+  assert.equal(result.scannedContainers, scans.length)
+  return result
+}
+
+async function approveCount(checkId) {
+  const warehouseId = ctx.warehouse.id
+  assert.equal((await checks.requestApproval(checkId, operator, [warehouseId], warehouseId)).status, 4)
+  assert.equal((await checks.approveDiff(checkId, operator, [warehouseId])).status, 5)
+}
+
+function submitCount(checkId, requestKey) {
+  return checks.submit(checkId, operator, [ctx.warehouse.id], requestKey, ctx.warehouse.id)
+}
+
 test('stockcheck rejects standard and scanned loss without changing counts or reservations', async () => {
   await q('UPDATE inventory_stock SET reserved=8 WHERE product_id=? AND warehouse_id=?', [productId, ctx.warehouse.id])
-  for (const scanned of [false, true]) {
+  for (const mode of ['legacy', 'scanned', 'zero']) {
     const check = await checks.create({ warehouseId: ctx.warehouse.id, warehouseName: ctx.warehouse.name, checkType: 2, productIds: [productId], operator })
     const [[item]] = await q('SELECT id FROM inventory_check_items WHERE check_id=? AND product_id=?', [check.id, productId])
-    await q('UPDATE inventory_check_items SET actual_qty=5,diff_qty=-4 WHERE id=?', [item.id])
-    if (scanned) await q('INSERT INTO inventory_check_item_containers(check_item_id,container_id,barcode,counted_qty) VALUES(?,?,?,5)', [item.id, containers[0].containerId, containers[0].barcode])
-    await assert.rejects(checks.submit(check.id, operator, null, prefix + 'check' + scanned), e => e.code === 'STOCKCHECK_RESERVED_SHORTAGE')
+    const actualQty = mode === 'zero' ? 0 : 5
+    if (mode === 'legacy') {
+      // 兼容旧单据已有盘亏实盘数、没有逐箱记录的分支，仍要经过申请、审批和预占检查。
+      await q('UPDATE inventory_check_items SET actual_qty=5,diff_qty=-4 WHERE id=?', [item.id])
+    } else {
+      const saved = await recordCount(check.id, item.id, mode === 'zero' ? [] : [{ barcode: containers[0].barcode, countedQty: actualQty }])
+      assert.equal(saved.actualQty, actualQty)
+    }
+    await approveCount(check.id)
+    await assert.rejects(submitCount(check.id, prefix + 'check' + mode), { statusCode: 409, code: 'STOCKCHECK_RESERVED_SHORTAGE' })
     const [[row]] = await q('SELECT quantity,reserved FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [productId, ctx.warehouse.id])
     assert.equal(Number(row.quantity), 9); assert.equal(Number(row.reserved), 8)
     const [[saved]] = await q('SELECT actual_qty FROM inventory_check_items WHERE id=?', [item.id])
-    assert.equal(Number(saved.actual_qty), 5)
+    assert.equal(Number(saved.actual_qty), actualQty)
   }
 })
 
@@ -134,9 +175,10 @@ test('scanned stockcheck keeps picked containers and checks actual shelf loss on
   } catch (e) { await c.rollback(); throw e } finally { c.release() }
   const check = await checks.create({ warehouseId: ctx.warehouse.id, warehouseName: ctx.warehouse.name, checkType: 2, productIds: [productId], operator })
   const [[item]] = await q('SELECT id FROM inventory_check_items WHERE check_id=?', [check.id])
-  await q('UPDATE inventory_check_items SET actual_qty=9,diff_qty=-6 WHERE id=?', [item.id])
-  await q('INSERT INTO inventory_check_item_containers(check_item_id,container_id,barcode,counted_qty) VALUES(?,?,?,9)', [item.id, containers[0].containerId, containers[0].barcode])
-  await checks.submit(check.id, operator, null, prefix + 'picked')
+  const scan = await recordCount(check.id, item.id, [{ barcode: containers[0].barcode, countedQty: 9 }])
+  assert.equal(scan.diffQty, -6)
+  await approveCount(check.id)
+  await submitCount(check.id, prefix + 'picked')
   const [[row]] = await q('SELECT quantity,reserved FROM inventory_stock WHERE product_id=? AND warehouse_id=?', [productId, ctx.warehouse.id])
   assert.equal(Number(row.quantity), 15); assert.equal(Number(row.reserved), 6)
   const [[saved]] = await q('SELECT remaining_qty,locked_by_task_id FROM inventory_containers WHERE id=?', [picked.containerId])
@@ -158,9 +200,16 @@ test('a later stockcheck shortage is rejected before the first container write',
   const [items] = await q('SELECT id,product_id,book_qty FROM inventory_check_items WHERE check_id=? ORDER BY id', [check.id])
   assert.equal(items.length, 2)
   for (const [index, item] of items.entries()) {
-    await q('UPDATE inventory_check_items SET actual_qty=book_qty-1,diff_qty=-1 WHERE id=?', [item.id])
+    const [[box]] = await q(
+      'SELECT barcode, remaining_qty FROM inventory_containers WHERE product_id=? AND warehouse_id=? AND deleted_at IS NULL AND status=1 AND locked_by_task_id IS NULL',
+      [item.product_id, ctx.warehouse.id],
+    )
+    const countedQty = Number(box.remaining_qty) - 1
+    const scan = await recordCount(check.id, item.id, [{ barcode: box.barcode, countedQty }])
+    assert.equal(scan.actualQty, countedQty)
     await q('UPDATE inventory_stock SET reserved=? WHERE product_id=? AND warehouse_id=?', [index === 1 ? item.book_qty : 0, item.product_id, ctx.warehouse.id])
   }
+  await approveCount(check.id)
   const originalGet = pool.getConnection.bind(pool)
   let writes = 0
   pool.getConnection = async () => {
@@ -170,7 +219,7 @@ test('a later stockcheck shortage is rejected before the first container write',
       return typeof target[key] === 'function' ? target[key].bind(target) : target[key]
     } })
   }
-  try { await assert.rejects(checks.submit(check.id, operator, null, prefix + 'all-lines'), e => e.code === 'STOCKCHECK_RESERVED_SHORTAGE') }
+  try { await assert.rejects(submitCount(check.id, prefix + 'all-lines'), e => e.code === 'STOCKCHECK_RESERVED_SHORTAGE') }
   finally { pool.getConnection = originalGet }
   assert.equal(writes, 0)
 })

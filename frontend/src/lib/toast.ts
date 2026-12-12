@@ -18,9 +18,14 @@ type AddToastFn = (type: ToastType, message: string, duration?: number) => void
 
 let _addFn: AddToastFn | null = null
 
-/** AppToast 组件内部调用，注册实际的添加函数 */
+/** 提示条宿主组件挂载时注册实际的处理函数（ERP 用 AppToast，PDA 用 PdaGlobalFlash） */
 export function _registerToastFn(fn: AddToastFn): void {
   _addFn = fn
+}
+
+/** 提示条宿主卸载时按引用解绑，避免覆盖新挂载宿主的注册 */
+export function _unregisterToastFn(fn: AddToastFn): void {
+  if (_addFn === fn) _addFn = null
 }
 
 /** 与 AppToast 内逻辑一致：合法时长 1.5s～120s，非法则用各类型默认 */

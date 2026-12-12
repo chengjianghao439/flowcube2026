@@ -1,3 +1,4 @@
+import { withRequestKeyHeaders } from '@/lib/requestKey'
 import { payloadClient as client } from './client'
 
 export type SortingBinPickStage = 'done' | 'partial' | 'not_started'
@@ -48,8 +49,8 @@ interface SortScanResult {
   qty?: number
 }
 
-export const scanProductForSortApi = (code: string, taskId?: number) =>
-  client.get<SortScanResult | null>('/sorting-bins/scan', { params: { code, taskId }, skipGlobalError: true })
+export const scanProductForSortApi = (code: string) =>
+  client.get<SortScanResult | null>('/sorting-bins/scan', { params: { code }, skipGlobalError: true })
 
 export interface SortingBinOrderItem {
   itemId: number
@@ -157,3 +158,10 @@ export const releaseSortingBinApi = (id: number) =>
 
 export const deleteSortingBinApi = (id: number) =>
   client.delete(`/sorting-bins/${id}`)
+
+export const autoAssignSortingBinsApi = (requestKey: string) =>
+  client.post<{ assignedCount: number }>(
+    '/sorting-bins/auto-assign',
+    {},
+    { skipGlobalError: true, headers: withRequestKeyHeaders(requestKey, { 'X-Client': 'pda' }) },
+  )

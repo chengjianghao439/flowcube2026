@@ -1,23 +1,13 @@
-const { successResponse } = require('../../utils/response')
-const adminService = require('./admin.service')
-const { getOperatorFromRequest } = require('../../utils/operator')
+const AppError = require('../../utils/AppError')
 
-async function putaway(req, res, next) {
-  try {
-    const { taskId, containerId, locationId } = req.body
-    await adminService.executePutaway({
-      operator: getOperatorFromRequest(req),
-      taskId,
-      containerId,
-      locationId,
-      // 管理员补录上架同样是真实库存写操作，必须带上调用方的仓库范围
-      // （2026-09-18 审计 P1：此前只有权限码，限仓账号可对任意仓收货任务上架）
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
-    })
-    return successResponse(res, null, '补录上架成功')
-  } catch (error) {
-    next(error)
-  }
+// 管理员补录上架已下线：所有实物上架必须由有效绑定的 PDA 经「扫码上架」执行，
+// 不再允许 ERP 或管理员工具绕过 PDA 设备会话直接把容器转为在库。
+async function putaway(_req, _res, next) {
+  return next(new AppError(
+    '管理员补录上架已关闭：实物上架必须使用已绑定的 PDA 经「扫码上架」完成',
+    410,
+    'ADMIN_PUTAWAY_DEPRECATED',
+  ))
 }
 
 module.exports = {

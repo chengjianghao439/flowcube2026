@@ -100,7 +100,7 @@ async function main() {
   }
 
   const fillReq = (boxId, sourceContainerId, k) =>
-    http.post(`/api/plastic-boxes/${boxId}/fill`, { token, headers: { 'X-Request-Key': k }, json: { sourceContainerId } })
+    http.post(`/api/plastic-boxes/${boxId}/fill`, { token, headers: pdaHeaders({ 'X-Request-Key': k }), json: { sourceContainerId } })
 
   const createdSales = []
 
@@ -265,8 +265,10 @@ async function main() {
       const adjustBody = { ...lastSaleBody, items: [{ ...lastSaleBody.items[0], quantity: 100 }] }
       const adjReq = await http.post(`/api/sale/${t.saleId}/adjustment-requests`, { token, json: adjustBody })
       assert.ok(adjReq.ok, `改单申请失败：${adjReq.status} ${JSON.stringify(adjReq.data).slice(0, 250)}`)
-      const adj = await http.post(`/api/warehouse-tasks/adjustment-requests/${adjReq.data.data.id}/approve`, { token, headers: pdaHeaders(), json: {} })
-      assert.ok(adj.ok, `改单失败：${adj.status} ${JSON.stringify(adj.data).slice(0, 250)}`)
+      const adjRep = await http.post(`/api/warehouse-tasks/adjustment-requests/${adjReq.data.data.id}/report-intercept`, { token, headers: pdaHeaders(), json: { interceptable: true } })
+      assert.ok(adjRep.ok, `PDA 回报可截停失败：${adjRep.status} ${JSON.stringify(adjRep.data).slice(0, 250)}`)
+      const adj = await http.post(`/api/sale/${t.saleId}/adjustment-requests/${adjReq.data.data.id}/confirm`, { token, json: {} })
+      assert.ok(adj.ok, `ERP 确认改单失败：${adj.status} ${JSON.stringify(adj.data).slice(0, 250)}`)
 
       const [tkAdj] = await dbQuery(pool, 'SELECT status, adjustment_requested_at FROM warehouse_tasks WHERE id=?', [t.taskId])
       console.log(`[INFO] 改单后 task.status=${tkAdj.status} adjustment_requested_at=${tkAdj.adjustment_requested_at}`)
@@ -311,7 +313,9 @@ async function main() {
       const incBody = { ...lastSaleBody, items: [{ ...lastSaleBody.items[0], quantity: 150 }] }
       const incReq = await http.post(`/api/sale/${t.saleId}/adjustment-requests`, { token, json: incBody })
       assert.ok(incReq.ok, `增量改单申请失败：${incReq.status} ${JSON.stringify(incReq.data).slice(0, 250)}`)
-      const inc = await http.post(`/api/warehouse-tasks/adjustment-requests/${incReq.data.data.id}/approve`, { token, headers: pdaHeaders(), json: {} })
+      const incRep = await http.post(`/api/warehouse-tasks/adjustment-requests/${incReq.data.data.id}/report-intercept`, { token, headers: pdaHeaders(), json: { interceptable: true } })
+      assert.ok(incRep.ok, `增量改单 PDA 回报失败：${incRep.status} ${JSON.stringify(incRep.data).slice(0, 250)}`)
+      const inc = await http.post(`/api/sale/${t.saleId}/adjustment-requests/${incReq.data.data.id}/confirm`, { token, json: {} })
       assert.ok(inc.ok, `增量改单失败：${inc.status} ${JSON.stringify(inc.data).slice(0, 250)}`)
 
       // 增量可能也产生待归还/待处理项：若有就逐条走确认
@@ -550,7 +554,9 @@ async function main() {
       const adjBody = { ...lastSaleBody, items: [{ ...lastSaleBody.items[0], quantity: 100 }] }
       const adjReq2 = await http.post(`/api/sale/${t.saleId}/adjustment-requests`, { token, json: adjBody })
       assert.ok(adjReq2.ok, `减量改单申请失败：${adjReq2.status} ${JSON.stringify(adjReq2.data).slice(0, 250)}`)
-      const adj = await http.post(`/api/warehouse-tasks/adjustment-requests/${adjReq2.data.data.id}/approve`, { token, headers: pdaHeaders(), json: {} })
+      const adjRep2 = await http.post(`/api/warehouse-tasks/adjustment-requests/${adjReq2.data.data.id}/report-intercept`, { token, headers: pdaHeaders(), json: { interceptable: true } })
+      assert.ok(adjRep2.ok, `减量改单 PDA 回报失败：${adjRep2.status} ${JSON.stringify(adjRep2.data).slice(0, 250)}`)
+      const adj = await http.post(`/api/sale/${t.saleId}/adjustment-requests/${adjReq2.data.data.id}/confirm`, { token, json: {} })
       assert.ok(adj.ok, `减量改单失败：${adj.status} ${JSON.stringify(adj.data).slice(0, 250)}`)
 
       const pending = await http.get('/api/warehouse-tasks/adjustments/pending', { token })

@@ -112,8 +112,8 @@ async function createScopedSplitUser(pool, ctx, suffix, warehouseId) {
   )
   const roleId = Number(role.insertId)
   await pool.query(
-    'INSERT INTO sys_role_permissions (role_id, permission) VALUES (?, ?)',
-    [roleId, PERMISSIONS.INVENTORY_CONTAINER_SPLIT],
+    'INSERT INTO sys_role_permissions (role_id, permission) VALUES (?, ?), (?, ?)',
+    [roleId, PERMISSIONS.PDA_WAREHOUSE_EXECUTE, roleId, PERMISSIONS.INVENTORY_CONTAINER_SPLIT],
   )
   const username = `f6_scope_${suffix}`
   await pool.query(
@@ -129,12 +129,23 @@ async function createScopedSplitUser(pool, ctx, suffix, warehouseId) {
   )
   const auth = await login(ctx.http, username, SCOPE_PW)
   if (!auth.token) throw new Error(`限仓用户登录失败：${username}`)
-  return { userId, roleId, username, token: auth.token }
+  const { createSession } = require('../backend/src/modules/pda/pda.sessions.service')
+  const deviceCode = `F6-PDA-${suffix}`.slice(0, 32)
+  const deviceSecret = 'f6-pda-secret'
+  await pool.query(
+    `INSERT INTO pda_devices (device_code, device_name, warehouse_id, status, secret_hash)
+     VALUES (?, ?, ?, 'active', ?)
+     ON DUPLICATE KEY UPDATE status='active', warehouse_id=VALUES(warehouse_id), secret_hash=VALUES(secret_hash)`,
+    [deviceCode, 'F6限仓PDA', Number(warehouseId), bcrypt.hashSync(deviceSecret, 4)],
+  )
+  const sess = await createSession({ deviceCode, deviceSecret, userId })
+  const pdaHeaders = (extra = {}) => ({ 'X-Client': 'pda', 'X-PDA-Session': sess.sessionToken, ...extra })
+  return { userId, roleId, username, token: auth.token, pdaHeaders }
 }
 
-async function split(ctx, token, containerId, body, requestKey) {
-  const opts = { token, json: body }
-  if (requestKey) opts.headers = { 'X-Request-Key': requestKey }
+async function split(ctx, token, containerId, body, requestKey, headersFn = null) {
+  const baseHeaders = typeof headersFn === 'function' ? headersFn() : ctx.pdaHeaders()
+  const opts = { token, json: body, headers: { ...baseHeaders, ...(requestKey ? { 'X-Request-Key': requestKey } : {}) } }
   return ctx.http.post(`/api/inventory/containers/${containerId}/split`, opts)
 }
 
@@ -272,8 +283,8 @@ async function main() {
     )
     log.assert('★ 扫码确认后库存总量仍为 10', stockC === SRC_QTY, `库存总量 ${stockC}`)
 
-    // ── §D 不带请求键：老客户端兼容 ──
-    log.section('§D 不带请求键 → 老客户端照常放行')
+    // ── §D PDA 路径不带请求键：必须显式拒绝（400） ──
+    log.section('§D PDA 路径不带请求键 → 必须拒绝（400）且不动库存')
     step = 'D:split'
     const noKey = await split(ctx, admin.token, srcId, { qty: 1, printLabel: false })
     step = 'D:read'
@@ -281,8 +292,8 @@ async function main() {
     const kidsD = await childrenOf(pool, srcId)
     console.log(`[无键拆分] HTTP ${noKey.status} 源容器 ${srcD.remaining_qty} 子盒 ${kidsD.length} 个`)
     log.assert(
-      '★ 无请求键时正常执行（不因缺键而拒绝老客户端）',
-      noKey.ok && Number(srcD.remaining_qty) === SRC_QTY - 7 && kidsD.length === 3,
+      '★ PDA 路径缺少请求键时明确拒绝（400）且不动库存',
+      noKey.status === 400 && Number(srcD.remaining_qty) === SRC_QTY - 6 && kidsD.length === 2,
       `HTTP ${noKey.status} remaining=${srcD.remaining_qty} 子盒=${kidsD.length}`,
     )
     cleanup.containerIds.push(...kidsD.map(k => k.id))
@@ -334,7 +345,7 @@ async function main() {
     step = 'F:scoped-split'
     const keyF = `${suffix}-split-F`
     cleanup.requestKeys.push(keyF)
-    const scopedFirst = await split(ctx, scoped.token, srcF, { qty: 2, printLabel: false }, keyF)
+    const scopedFirst = await split(ctx, scoped.token, srcF, { qty: 2, printLabel: false }, keyF, scoped.pdaHeaders)
     console.log(`\n[限仓用户首次拆分] HTTP ${scopedFirst.status} ${JSON.stringify(scopedFirst.data).slice(0, 240)}`)
     log.assert(
       '前置：范围内用户拆分成功（证明此前确实有权，不是「一开始就没权限」）',
@@ -370,7 +381,7 @@ async function main() {
     )
 
     step = 'F:replay-after-revoke'
-    const replayF = await split(ctx, scoped.token, srcF, { qty: 2, printLabel: false }, keyF)
+    const replayF = await split(ctx, scoped.token, srcF, { qty: 2, printLabel: false }, keyF, scoped.pdaHeaders)
     console.log(`[权限撤销后重放] HTTP ${replayF.status} ${JSON.stringify(replayF.data).slice(0, 240)}`)
     log.assert(
       '★ 范围撤销后重放被拒绝（403）——修复前这里会 200 并原样返回同一份回执',
@@ -406,7 +417,7 @@ async function main() {
     step = 'F:fresh-key-after-revoke'
     const keyF2 = `${suffix}-split-F2`
     cleanup.requestKeys.push(keyF2)
-    const freshF = await split(ctx, scoped.token, srcF, { qty: 1, printLabel: false }, keyF2)
+    const freshF = await split(ctx, scoped.token, srcF, { qty: 1, printLabel: false }, keyF2, scoped.pdaHeaders)
     log.assert(
       '★ 对照：换新请求键同样 403（拒绝来自当前范围校验，与是否重放无关）',
       freshF.status === 403,

@@ -51,10 +51,9 @@ const STATUS_LABEL: Record<PdaDeviceStatus, string> = {
   retired: '已报废',
 }
 
-const NO_WAREHOUSE = '__none__'
-const EMPTY_FORM = { deviceName: '', warehouseId: NO_WAREHOUSE }
-const UNRESTRICTED_DEVICE_LABEL = '不限仓（按账号权限作业）'
-const DEVICE_SCOPE_HELP = '选择仓库后，设备仅限本仓作业。设备不限仓时，作业仍受登录账号的权限和仓库范围约束。'
+const EMPTY_FORM = { deviceName: '', warehouseId: '' }
+const UNBOUND_DEVICE_LABEL = '未绑定仓库（需先绑定仓库后方可作业）'
+const DEVICE_SCOPE_HELP = '每台 PDA 设备必须绑定唯一所属仓库，绑定后仅限该仓扫码作业；改绑仓库会让该设备立即退出登录。'
 
 export default function PdaDevicesPage() {
   const qc = useQueryClient(), inputId = useId()
@@ -98,7 +97,7 @@ export default function PdaDevicesPage() {
   const createMut = useMutation({
     mutationFn: () => createPdaDeviceApi({
       deviceName: form.deviceName.trim(),
-      warehouseId: form.warehouseId === NO_WAREHOUSE ? null : Number(form.warehouseId),
+      warehouseId: Number(form.warehouseId),
     }),
     onSuccess: (device) => {
       setCreateOpen(false)
@@ -135,7 +134,7 @@ export default function PdaDevicesPage() {
   const columns: TableColumn<PdaDevice>[] = [
     { key: 'deviceName', title: '设备名称', width: 16, render: v => (v as string) || '—' },
     { key: 'deviceCode', title: '设备码', width: 16, render: v => <span className="font-mono text-xs">{v as string}</span> },
-    { key: 'warehouseName', title: '所属仓库', width: 14, render: (v, row) => (v as string) || <span className="text-muted-foreground">{row.warehouseId == null ? UNRESTRICTED_DEVICE_LABEL : `仓库 #${row.warehouseId}`}</span> },
+    { key: 'warehouseName', title: '所属仓库', width: 14, render: (v, row) => (v as string) || <span className="text-destructive-ink">{row.warehouseId == null ? UNBOUND_DEVICE_LABEL : `仓库 #${row.warehouseId}`}</span> },
     {
       key: 'status', title: '状态', width: 10,
       render: (v) => {
@@ -213,16 +212,15 @@ export default function PdaDevicesPage() {
             <div>
               <Label htmlFor={`${inputId}-create-warehouseId`} className="mb-1 block">所属仓库</Label>
               <Select value={form.warehouseId} onValueChange={v => setForm(f => ({ ...f, warehouseId: v }))}>
-                <SelectTrigger id={`${inputId}-create-warehouseId`} aria-describedby={`${inputId}-create-warehouse-help`}><SelectValue placeholder="选择仓库" /></SelectTrigger>
+                <SelectTrigger id={`${inputId}-create-warehouseId`} aria-describedby={`${inputId}-create-warehouse-help`}><SelectValue placeholder="请选择所属仓库（必填）" /></SelectTrigger>
                 <SelectContent>
-                  <SelectItem value={NO_WAREHOUSE}>{UNRESTRICTED_DEVICE_LABEL}</SelectItem>
                   {warehouses.data?.map(w => (
                     <SelectItem key={w.id} value={String(w.id)}>{w.name}</SelectItem>
                   ))}
                 </SelectContent>
               </Select>
               <p id={`${inputId}-create-warehouse-help`} className="mt-1 text-xs text-muted-foreground">
-                {DEVICE_SCOPE_HELP} 不限仓的设备仅由不限仓账号登记。
+                {DEVICE_SCOPE_HELP}
               </p>
               {warehouseError}
             </div>
@@ -230,7 +228,7 @@ export default function PdaDevicesPage() {
           <DialogFooter>
             <Button variant="outline" disabled={createMut.isPending} onClick={() => setCreateOpen(false)}>取消</Button>
             <Button
-              disabled={!form.deviceName.trim() || createMut.isPending}
+              disabled={!form.deviceName.trim() || !(Number(form.warehouseId) > 0) || createMut.isPending}
               onClick={() => createMut.mutate()}
             >
               {createMut.isPending ? '登记中…' : '登记并生成密钥'}
@@ -303,12 +301,11 @@ export default function PdaDevicesPage() {
               <div>
                 <Label htmlFor={`${inputId}-edit-warehouseId`} className="mb-1 block">所属仓库</Label>
                 <Select
-                  value={editing.warehouseId == null ? NO_WAREHOUSE : String(editing.warehouseId)}
-                  onValueChange={v => setEditing(d => d && ({ ...d, warehouseId: v === NO_WAREHOUSE ? null : Number(v) }))}
+                  value={editing.warehouseId == null ? '' : String(editing.warehouseId)}
+                  onValueChange={v => setEditing(d => d && ({ ...d, warehouseId: Number(v) }))}
                 >
-                  <SelectTrigger id={`${inputId}-edit-warehouseId`} aria-describedby={`${inputId}-edit-warehouse-help`}><SelectValue /></SelectTrigger>
+                  <SelectTrigger id={`${inputId}-edit-warehouseId`} aria-describedby={`${inputId}-edit-warehouse-help`}><SelectValue placeholder="请选择所属仓库（必填）" /></SelectTrigger>
                   <SelectContent>
-                    <SelectItem value={NO_WAREHOUSE}>{UNRESTRICTED_DEVICE_LABEL}</SelectItem>
                     {warehouses.data?.map(w => (
                       <SelectItem key={w.id} value={String(w.id)}>{w.name}</SelectItem>
                     ))}
@@ -322,7 +319,7 @@ export default function PdaDevicesPage() {
           <DialogFooter>
             <Button variant="outline" disabled={updateMut.isPending} onClick={() => setEditing(null)}>取消</Button>
             <Button
-              disabled={!editing?.deviceName?.trim() || updateMut.isPending}
+              disabled={!editing?.deviceName?.trim() || !(Number(editing?.warehouseId) > 0) || updateMut.isPending}
               onClick={() => editing && updateMut.mutate({
                 id: editing.id,
                 deviceName: editing.deviceName ?? '',

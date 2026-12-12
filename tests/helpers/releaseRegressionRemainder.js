@@ -27,6 +27,7 @@ const commands = Object.freeze([
   "npm run smoke:auth-session-remediation",
   "npm run smoke:confirmed-audit",
   "npm run smoke:audit-2026-12-02",
+  "npm run smoke:pda-audit-20261209",
   "npm run smoke:finance",
   "npm run smoke:disposal",
   "npm run smoke:invoice-quota",

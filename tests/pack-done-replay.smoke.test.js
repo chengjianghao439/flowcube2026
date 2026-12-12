@@ -177,7 +177,7 @@ async function main() {
     const device = must(await http.post('/api/pda-devices', {
       token, json: { deviceName: `PB-C4-设备-${suffix}`, warehouseId: Number(warehouse.id) },
     }), '登记设备')
-    created.devices.push(Number(device.id))
+    created.devices.push({ id: Number(device.id), warehouseId: Number(warehouse.id) })
     const session = must(await http.post('/api/pda/sessions', {
       token, json: { device_code: device.deviceCode, device_secret: device.deviceSecret },
     }), '换设备票据')
@@ -316,7 +316,7 @@ async function main() {
       })
     const taskStatusOf = async (taskId) => Number((await q('SELECT status FROM warehouse_tasks WHERE id=?', [taskId]))[0].status)
 
-    await check('PC 建箱原响应丢失后，同键并发重发只生成一只箱，并能找回原回执', async () => {
+    await check('PDA 建箱原响应丢失后，同键并发重发只生成一只箱，并能找回原回执', async () => {
       const createKey = key('create-box')
       const t = await packedTask(10, async taskId => {
         // 首次响应模拟客户端丢弃。后续以数据库和原键独立核对。
@@ -402,9 +402,10 @@ async function main() {
     })
 
     // ══ PL1【红】箱贴 print-label 同 requestKey 跨箱不得串号 ═════════════════════
-    // 静态事实：controller 用 `jobUniqueKey = package_label:<requestKey>`，**不含 packageId**；
+    // 修复前 controller 用 `jobUniqueKey = package_label:<requestKey>`，**不含 packageId**；
     // `print-jobs.command.js` 的 createRecord 对同 key + 同仓 + 同 jobType 的活跃 job
     // **直接返回既有 job**（第 103-110 行）。于是把同一个 key 用在 B 箱上，会拿到 A 箱的 job。
+    let labelPair
     await check('PL1 箱贴同 requestKey 跨箱应指向本箱，不得回 A 的 job', async () => {
       const a = await packedTask(60)
       const b = await packedTask(60)   // 必须同仓：findExistingActiveJob 带 warehouseId 条件
@@ -414,6 +415,7 @@ async function main() {
       assert.ok(ra.ok, `A 箱补打应成功：${ra.status} ${JSON.stringify(ra.data).slice(0, 240)}`)
       const ja = ra.data?.data?.job
       assert.ok(ja, `A 箱应返回打印任务：${JSON.stringify(ra.data).slice(0, 240)}`)
+      assert.equal(Number(ja.refId), Number(a.pkgId), 'A 箱的打印任务必须指向 A 箱')
       console.log(`        [证据] A 箱 → job ${ja.id} refId=${ja.refId} refCode=${ja.refCode}`)
 
       const rb = await printLabelReq(b.pkgId, k)
@@ -422,6 +424,9 @@ async function main() {
       const jb = rb.data?.data?.job
       assert.ok(jb, 'B 箱应返回打印任务')
       assert.equal(Number(jb.refId), Number(b.pkgId), `B 箱的打印任务必须指向 B 箱(${b.pkgId})，实际 refId=${jb.refId}`)
+
+      assert.notEqual(Number(ja.id), Number(jb.id), '不同箱必须使用各自的打印任务')
+      labelPair = { k, aId: a.pkgId, bId: b.pkgId }
 
       // 核心契约一：**同 key 重放**必须回**原 job**，且不新增打印任务
       const jobsOf = async (pkgId) => Number((await q(
@@ -468,7 +473,7 @@ async function main() {
     // ══ PL5【红】历史错误回执（B 的 action + A 的 job）重放：必须 409 要求核对 ══════
     // 本批修复前跑 PL1 红测时，真实落库过一批「B 箱的 scoped 成功回执里塞着 A 箱的 job」的行。
     // 这些历史行**不改写、不删除**；但入口不能再照旧把它们回放出去（B 箱会以为已入队）。
-    // 本用例**只读**找出这种行，用它的原 key + 原箱走真实 API 重放，验收拒绝。
+    // 优先只读查找历史行。干净库用 PL1 真实回执生成独立的错箱负例，原回执和打印任务保持不变。
     await check('PL5 历史回执指向别箱时，原键重放应 409 要求核对', async () => {
       // 只查**本批**历史：JOIN 到该箱所属任务的仓库，限定 `PB-C4-%`（本批自建仓）+ 当前用户。
       // 不读别的批次、不猜 key（request_key 是随机的，只有本人 + 本批仓这两条限定才能锁住范围）。
@@ -482,15 +487,38 @@ async function main() {
         + "  AND o.user_id=? AND w.name LIKE 'PB-C4-%' "
         + "ORDER BY o.id DESC LIMIT 200",
         [adminUserId])
-      const bad = rows.find((r) => {
+      let bad = rows.find((r) => {
         let d = null
         try { d = r.response_json ? JSON.parse(r.response_json) : null } catch { d = null }
         const j = d?.job
         return j && (j.refType !== 'package' || Number(j.refId) !== Number(r.resource_id))
       })
-      // 找不到历史行时是 **SKIP**（本项未验证），绝不能当成 PASS
-      if (!bad) return 'skip'
+      if (!bad) {
+        assert.ok(labelPair, '缺少本轮 PL1 的真实双箱补打回执')
+        const { k, aId, bId } = labelPair
+        // 独立测试库负例专用键。只将本次同键的 A 箱响应与 B 箱资源关联，不改写任何既有记录。
+        const fixtureKey = key('pb-c4-wrong-box')
+        const inserted = await q(
+          `INSERT INTO operation_requests
+             (request_key, action, user_id, status, response_json, response_message, resource_type, resource_id)
+           SELECT ?, b.action, b.user_id, b.status, a.response_json, a.response_message, b.resource_type, b.resource_id
+             FROM operation_requests a
+             JOIN operation_requests b ON b.request_key=a.request_key AND b.user_id=a.user_id
+            WHERE a.request_key=? AND a.user_id=? AND a.status=1 AND b.status=1
+              AND a.action=? AND a.resource_id=? AND b.action=? AND b.resource_id=?`,
+          [fixtureKey, k, adminUserId, `package.print-label.${aId}`, aId, `package.print-label.${bId}`, bId])
+        assert.equal(inserted.affectedRows, 1, '应生成唯一的错箱负例')
+        const [fixture] = await q(
+          'SELECT request_key, action, resource_id, response_json FROM operation_requests WHERE id=?',
+          [inserted.insertId])
+        assert.equal(Number(JSON.parse(fixture.response_json).job.refId), Number(aId))
+        assert.equal(Number(fixture.resource_id), Number(bId))
+        assert.notEqual(Number(aId), Number(bId))
+        bad = fixture
+      }
       const pid = Number(bad.resource_id)
+      const jobsOfBox = () => q("SELECT id, status FROM print_jobs WHERE ref_type='package' AND ref_id=? ORDER BY id", [pid])
+      const before = await jobsOfBox()
       console.log(`        [证据] 历史不一致回执 key=${bad.request_key} action=${bad.action} resourceId=${pid}`)
       // 走**纯 PC 路径**（不带 PDA 头）：历史箱属于早期那次运行的仓，带本批设备头会先撞设备仓校验，
       // 那样验的就不是「回放窄校验」这一条
@@ -518,6 +546,11 @@ async function main() {
       assert.notEqual(
         baseQuery.data?.data?.status, 'success',
         'base 查询同样不得把历史错误回执判为 success（前端一看到 success 就会清 pending 当成功）')
+      if (bad.request_key.startsWith('pb-c4-wrong-box-')) {
+        assert.equal(baseQuery.status, 409, '只有一条错箱回执时 base 查询也必须明确拒绝')
+        assert.equal(baseQuery.data?.code, 'PACKAGE_LABEL_RECEIPT_MISMATCH')
+      }
+      assert.deepEqual(await jobsOfBox(), before, '拒绝错箱回执不得改变打印任务或额外入队')
     })
 
     // ══ PF1【红】入队已成功但回执未落：必须整体回滚，不能留「队列有 job、回执没有」════
@@ -591,7 +624,7 @@ async function main() {
       const d2 = must(await http.post('/api/pda-devices', {
         token, json: { deviceName: `PB-C4-异仓设备-${rnd()}`, warehouseId: Number(w2.id) },
       }), '登记异仓设备')
-      created.devices.push(Number(d2.id))
+      created.devices.push({ id: Number(d2.id), warehouseId: Number(w2.id) })
       const s2 = must(await http.post('/api/pda/sessions', {
         token, json: { device_code: d2.deviceCode, device_secret: d2.deviceSecret },
       }), '换异仓票据')
@@ -728,15 +761,17 @@ async function main() {
         else cleanupFail(`任务 ${taskId}`, `应为 status=8 且锁 0，实际 status=${tk2.status} 锁=${left2.c}`)
       } catch (e) { cleanupFail(`销售 ${saleId}`, e.message) }
     }
-    for (const id of token ? created.devices : []) {
+    for (const { id, warehouseId } of token ? created.devices : []) {
       try {
-        await http.put(`/api/pda-devices/${id}`, { token, json: { warehouseId: null } })
-        await http.put(`/api/pda-devices/${id}/status`, { token, json: { status: 'disabled' } })
+        const disable = await http.put(`/api/pda-devices/${id}/status`, { token, json: { status: 'disabled' } })
+        const unbind = await http.put(`/api/pda-devices/${id}`, { token, json: { warehouseId: null } })
         const d = (await q('SELECT warehouse_id, status FROM pda_devices WHERE id=?', [id]))[0]
         const t = (await q('SELECT COUNT(*) c FROM pda_device_sessions WHERE device_id=? AND revoked_at IS NULL', [id]))[0]
         console.log(`[cleanup] 设备 ${id} → 仓=${d?.warehouse_id} 状态=${d?.status} 有效票据=${t?.c}`)
-        assert.ok(d?.warehouse_id == null && d?.status === 'disabled' && Number(t?.c) === 0,
-          `设备 ${id} 应为 未绑仓 + disabled + 有效票据 0，实际 ${JSON.stringify(d)} 票据=${t?.c}`)
+        assert.equal(unbind.status, 400, '设备必须保留原仓，不能解绑为不限仓')
+        assert.equal(disable.status, 200, '应成功停用设备')
+        assert.ok(Number(d?.warehouse_id) === warehouseId && d?.status === 'disabled' && Number(t?.c) === 0,
+          `设备 ${id} 应为 原仓 ${warehouseId} + disabled + 有效票据 0，实际 ${JSON.stringify(d)} 票据=${t?.c}`)
       } catch (e) { cleanupFail(`设备 ${id}`, e.message) }
     }
     // 打印机**不 DELETE**（当前 DELETE 会物理删打印机，并牵连其 jobs/receipt 历史）：

@@ -3,12 +3,12 @@
  * 路由：/pda/bind
  *
  * 管理员在 ERP「系统 → PDA 设备」里登记这台机器，屏幕上会出现一个绑定二维码。
- * 在这个页面扫那个码（或手动输入设备码+密钥）即可完成绑定，一台机器只需做一次。
+ * 在这个页面扫那个码（或通过底栏手动输入二维码内容）即可完成绑定，一台机器只需做一次。
  *
  * 绑定后这台机器的每次作业都会带上设备身份：绑了仓库的设备扫别仓的单据会被直接拒绝，
  * 机器丢了也能在 ERP 里一键停用、立即吊销它手上的票据。
  */
-import { useState, useId, useRef, useEffect } from 'react'
+import { useState, useRef, useEffect } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { Camera } from 'lucide-react'
 import PdaHeader from '@/components/pda/PdaHeader'
@@ -18,7 +18,6 @@ import PdaScanner, { type PdaScanOutcome } from '@/components/pda/PdaScanner'
 import PdaBottomBar from '@/components/pda/PdaBottomBar'
 import PdaDialog from '@/components/pda/PdaDialog'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
 import { useCameraScanner } from '@/hooks/useCameraScanner'
@@ -101,7 +100,6 @@ function CameraOverlay({ onCancel, scanning }: { onCancel: () => void; scanning:
 }
 
 export default function PdaBindPage() {
-  const fieldId = useId()
   const nav = useNavigate()
   const location = useLocation()
   const fromSettings =
@@ -111,8 +109,6 @@ export default function PdaBindPage() {
   const { scan, close, scanning, open } = useCameraScanner()
   const [credential, setCredential] = useState(() => getDeviceCredential())
   const [session, setSession] = useState(() => getDeviceSession())
-  const [manual, setManual] = useState({ code: '', secret: '' })
-  const [manualOpen, setManualOpen] = useState(false)
   const [binding, setBinding] = useState(false)
   const [unbindConfirmOpen, setUnbindConfirmOpen] = useState(false)
 
@@ -152,9 +148,6 @@ export default function PdaBindPage() {
         }
         return false
       }
-      // 已使用的设备密钥无需继续显示。
-      setManual({ code: '', secret: '' })
-      setManualOpen(false)
       if (!persisted) {
         warn('设备已临时生效，但本机加密存储写入失败，重启后可能需要重新扫码')
       } else {
@@ -282,44 +275,6 @@ export default function PdaBindPage() {
             </p>
           </PdaCard>
         )}
-
-        <PdaCard className="space-y-2">
-          <button
-            type="button"
-            className="min-h-11 w-full rounded-md text-left text-sm text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            aria-expanded={manualOpen}
-            aria-controls={`${fieldId}-manual`}
-            onClick={() => setManualOpen(v => !v)}
-          >
-            {manualOpen ? '收起设备码与密钥' : '输入设备码与密钥'}
-          </button>
-          {manualOpen && (
-            <div id={`${fieldId}-manual`} className="space-y-2">
-              <label htmlFor={`${fieldId}-code`} className="block text-sm font-medium">设备码</label>
-              <Input
-                id={`${fieldId}-code`} className="min-h-11" data-scanner-manual="true"
-                placeholder="设备码，例如 PDA-260726-4DE8"
-                value={manual.code}
-                onChange={e => setManual(m => ({ ...m, code: e.target.value }))}
-              />
-              <label htmlFor={`${fieldId}-secret`} className="block text-sm font-medium">设备密钥</label>
-              <Input
-                id={`${fieldId}-secret`} className="min-h-11" type="password" autoComplete="off" data-scanner-manual="true"
-                placeholder="密钥（64 位）"
-                value={manual.secret}
-                onChange={e => setManual(m => ({ ...m, secret: e.target.value }))}
-              />
-              <Button
-                type="button"
-                size="lg" className="px-3 w-full"
-                disabled={!manual.code.trim() || !manual.secret.trim() || binding}
-                onClick={() => void bind(manual.code, manual.secret)}
-              >
-                {binding ? '绑定中…' : '确认绑定'}
-              </Button>
-            </div>
-          )}
-        </PdaCard>
       </div>
 
       <PdaBottomBar>

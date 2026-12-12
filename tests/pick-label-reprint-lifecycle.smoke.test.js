@@ -95,7 +95,7 @@ async function main() {
   }
 
   const fillReq = (boxId, sourceContainerId, k) =>
-    http.post(`/api/plastic-boxes/${boxId}/fill`, { token, headers: { 'X-Request-Key': k }, json: { sourceContainerId } })
+    http.post(`/api/plastic-boxes/${boxId}/fill`, { token: ctx.warehouseToken, headers: pdaHeaders({ 'X-Request-Key': k }), json: { sourceContainerId } })
 
   const createdSales = []
 
@@ -157,7 +157,7 @@ async function main() {
     })
   const checkScan = (taskId, barcode, k) =>
     http.post('/api/scan-logs/check', {
-      token, headers: { ...pdaHeaders(), ...(k ? { 'X-Request-Key': k } : {}) }, json: { taskId, barcode },
+      token: ctx.reviewerToken, headers: { ...ctx.reviewerPdaHeaders(), ...(k ? { 'X-Request-Key': k } : {}) }, json: { taskId, barcode },
     })
   const reprint = (containerId) =>
     http.post('/api/print-jobs/barcodes/reprint', { token, headers: { 'X-Request-Key': `reprint-v2-${Date.now()}-${key('reprint')}` }, json: { category: 'inbound', recordId: Number(containerId) } })
@@ -207,17 +207,17 @@ async function main() {
       }
       assert.equal(Number((await taskOf(t.taskId)).status), 5, '前置：复核闭合后应进入待打包(5)')
 
-      const pkg = await http.post('/api/packages', { token, headers: pdaHeaders(), json: { warehouseTaskId: t.taskId } })
+      const pkg = await http.post('/api/packages', { token: ctx.reviewerToken, headers: ctx.reviewerPdaHeaders(), json: { warehouseTaskId: t.taskId } })
       assert.ok(pkg.ok, `前置：建箱失败：${pkg.status} ${JSON.stringify(pkg.data).slice(0, 220)}`)
       const pkgId = Number(pkg.data.data.id)
       const add = await http.post(`/api/packages/${pkgId}/add-item`, {
-        token, headers: { ...pdaHeaders(), 'X-Request-Key': key('add') }, json: { labelBarcode: t.newI.barcode },
+        token: ctx.reviewerToken, headers: { ...ctx.reviewerPdaHeaders(), 'X-Request-Key': key('add') }, json: { labelBarcode: t.newI.barcode },
       })
       assert.ok(add.ok, `前置：标签入箱失败：${add.status} ${JSON.stringify(add.data).slice(0, 220)}`)
       assert.equal(Number(add.data.data.qty), 150, '前置：标签应整份入箱 150')
 
       const fin = await http.put(`/api/packages/${pkgId}/finish`, {
-        token, headers: { ...pdaHeaders(), 'X-Request-Key': key('fin') },
+        token: ctx.reviewerToken, headers: { ...ctx.reviewerPdaHeaders(), 'X-Request-Key': key('fin') },
       })
       assert.ok(fin.ok, `前置：finish 失败：${fin.status} ${JSON.stringify(fin.data).slice(0, 250)}`)
       const printJobId = Number(fin.data?.data?.printJobId)
@@ -240,7 +240,7 @@ async function main() {
       assert.ok(done.ok, `前置：complete-client 收口失败：${done.status} ${JSON.stringify(done.data).slice(0, 220)}`)
 
       // ③ pack-done(5→6) → 任务出库(6→7)
-      const pd = await http.put(`/api/warehouse-tasks/${t.taskId}/pack-done`, { token, headers: pdaHeaders() })
+      const pd = await http.put(`/api/warehouse-tasks/${t.taskId}/pack-done`, { token: ctx.reviewerToken, headers: ctx.reviewerPdaHeaders() })
       assert.ok(pd.ok, `前置：pack-done 失败：${pd.status} ${JSON.stringify(pd.data).slice(0, 220)}`)
       assert.equal(Number((await taskOf(t.taskId)).status), 6, '前置：应进入待出库(6)')
 

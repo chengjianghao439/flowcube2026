@@ -7,8 +7,9 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import api, { setApiClientBaseURL } from '@/api/client'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import { useAuthStore } from '@/store/authStore'
-import { AppToast } from '@/components/shared/AppToast'
+import { PdaGlobalFlash } from '@/components/pda/PdaFlash'
 import type { User } from '@/types'
 import Sort from './sort'
 import Ship from './ship'
@@ -56,7 +57,7 @@ function deferred() {
 const visible = (element: Element) => !element.closest('[hidden]')
 const manualInput = () => [...host.querySelectorAll<HTMLInputElement>('[data-scanner-manual][aria-label^="手动输入："]')].find(visible)
 async function mount(page: ReactElement, initialEntry = '/') {
-  await act(async () => root.render(<QueryClientProvider client={qc}><MemoryRouter initialEntries={[initialEntry]}>{page}<AppToast placement="pda" /></MemoryRouter></QueryClientProvider>))
+  await act(async () => root.render(<QueryClientProvider client={qc}><MemoryRouter initialEntries={[initialEntry]}>{page}<PdaGlobalFlash /></MemoryRouter></QueryClientProvider>))
   await settle()
 }
 async function settle() { await act(async () => { await new Promise(resolve => setTimeout(resolve, 15)) }) }
@@ -79,6 +80,7 @@ async function retained(input: HTMLInputElement, code: string) {
   await vi.waitFor(() => expect(document.activeElement).toBe(input))
   expect(input.selectionStart).toBe(0); expect(input.selectionEnd).toBe(code.length)
   expect(document.querySelectorAll('.fc-toast')).toHaveLength(0)
+  expect(document.querySelectorAll('[data-pda-global-flash]')).toHaveLength(0)
 }
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
@@ -86,7 +88,7 @@ beforeEach(() => {
   Object.defineProperty(navigator, 'locks', { configurable: true, value: { request: async (_name: string, options: unknown, fn?: (lock: object) => unknown) => (typeof options === 'function' ? options : fn!)({}) } })
   device.bound = true; localStorage.clear(); requests.length = 0; account++
   setApiClientBaseURL('https://pda-manual.invalid/api')
-  useAuthStore.getState().login('synthetic-token', null, { id: account, roleId: 1, username: 'manual-worker', permissions: [] } as unknown as User)
+  useAuthStore.getState().login('synthetic-token', null, { id: account, roleId: 5, username: 'manual-worker', permissions: Object.values(PERMISSIONS) } as unknown as User)
   lookup = config => rejected(config)
   write = () => ({ taskId: 7, allSorted: false, progress: '2/4' })
   receipt = () => ({ status: 'pending', data: null, message: '原请求仍在处理' })
@@ -95,7 +97,7 @@ beforeEach(() => {
   api.defaults.adapter = async config => {
     requests.push(config)
     let data: unknown
-    if (config.url === '/sorting-bins' || config.url === '/warehouse-tasks/return-out-pending') data = config.url === '/sorting-bins' ? [] : { list: [], total: 0, page: 1, pageSize: 100 }
+    if (config.url === '/sorting-bins' || config.url === '/warehouse-tasks/return-out-pending' || config.url === '/warehouse-tasks/sorting-bin-pending') data = config.url === '/sorting-bins' ? [] : { list: [], total: 0, page: 1, pageSize: 100 }
     else if (config.url === '/pda/todo-counts') data = await todos(config)
     else if (config.url?.startsWith('/system/request-status/')) data = await receipt(config)
     else if (config.url === '/warehouse-tasks/7') data = await task(config)
@@ -227,7 +229,7 @@ test.each(pages)('$name：异步未结束保留输入，连续Enter不重复，�
   const pending = deferred(); lookup = () => pending.promise
   await mount(page); const input = await inputBarcode(code); await enter(input); await enter(input)
   expect(manualInput()).toBe(input)
-  expect(requests.filter(r => r.url !== '/sorting-bins' && r.url !== '/warehouse-tasks/return-out-pending')).toHaveLength(1)
+  expect(requests.filter(r => r.url !== '/sorting-bins' && r.url !== '/warehouse-tasks/return-out-pending' && r.url !== '/warehouse-tasks/sorting-bin-pending')).toHaveLength(1)
   await act(async () => pending.resolve(result)); await settle()
   await vi.waitFor(() => expect(manualInput()).toBeUndefined())
 })
@@ -413,17 +415,20 @@ test('未绑定首页只给一处绑定入口，不请求待办、不显示缓�
   expect(host.textContent).not.toContain('可用作业'); expect(host.textContent).not.toContain('待办任务')
   expect(requests.filter(r => r.url === '/pda/todo-counts')).toHaveLength(0)
   expect(document.querySelectorAll('.fc-toast')).toHaveLength(0)
+  expect(document.querySelectorAll('[data-pda-global-flash]')).toHaveLength(0)
   vi.useFakeTimers()
   try {
     await act(async () => { await vi.advanceTimersByTimeAsync(91_000) })
     expect(requests.filter(r => r.url === '/pda/todo-counts')).toHaveLength(0)
     expect(document.querySelectorAll('.fc-toast')).toHaveLength(0)
+  expect(document.querySelectorAll('[data-pda-global-flash]')).toHaveLength(0)
   } finally { vi.useRealTimers() }
 })
 
 test.each([{ status: 503, code: 'SERVICE_UNAVAILABLE' }, { status: 403, code: 'PERMISSION_DENIED' }])('已绑定首页的真实$status错误继续通过原全局提示显示', async ({ status, code }) => {
   todos = config => rejected(config, status, '待办读取失败，请联系主管核对', code)
   await mount(<Workbench />)
-  await vi.waitFor(() => expect(document.querySelector('.fc-toast')?.textContent).toContain('待办读取失败'))
+  await vi.waitFor(() => expect(document.querySelector('[data-pda-global-flash]')?.textContent).toContain('待办读取失败'))
+  expect(document.querySelectorAll('.fc-toast')).toHaveLength(0)
   expect(requests.some(r => r.url === '/pda/todo-counts')).toBe(true)
 })

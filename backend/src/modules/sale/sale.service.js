@@ -1,3 +1,4 @@
+const { autoAssignAfterCommit } = require('../warehouse-tasks/warehouse-tasks.sorting-bin')
 const { financialTarget, assertLegacyCut } = require('./sale.commercial-financial')
 const {cashNumber,sumCashCents,storedCashCents}=require('../../utils/cashMoney')
 const handlingGuards = require('../disposal/disposal.handling.target-guards')
@@ -631,6 +632,14 @@ async function cancelAdjustmentRequest(id, requestId, options) {
   return require('./sale.adjustment-requests').cancelAdjustmentRequest(id, requestId, options)
 }
 
+async function reportAdjustmentIntercept(requestId, options) {
+  return require('./sale.adjustment-requests').reportAdjustmentIntercept(requestId, options)
+}
+
+async function confirmAdjustmentRequestByErp(id, requestId, options) {
+  return require('./sale.adjustment-requests').confirmAdjustmentRequestByErp(id, requestId, options, adjustmentHelpers())
+}
+
 async function approveAdjustmentRequest(requestId, options) {
   return require('./sale.adjustment-requests').approveAdjustmentRequest(requestId, options, adjustmentHelpers())
 }
@@ -1035,6 +1044,7 @@ async function reserveStock(id, operator, items = [], { scopeWarehouseIds = null
 // 建完任务按实际请求量累加 dispatched_qty。首次发货 2/6→3；继续发剩余保持 3。
 async function ship(id, operator, { itemIds = null, items = null, scopeWarehouseIds = null, requestKey = null, commercialModel, expectedRevision, groups:commercialGroups = null } = {}) {
   const conn = await pool.getConnection()
+  let dispatchedWarehouses
   try {
     await conn.beginTransaction()
     const orderRow = await lockStatusRow(conn, { table: 'sale_orders', id, entityName: '销售单' })
@@ -1243,9 +1253,13 @@ async function ship(id, operator, { itemIds = null, items = null, scopeWarehouse
       resourceId: id,
     })
     await commitFulfillment(conn, 'sale', id)
+    dispatchedWarehouses = [...groups.keys()]
     if (commercialBatch) return { tasks: created, partial, remaining: Number(remaining) }
   } catch (e) { await conn.rollback(); throw e }
-  finally { conn.release() }
+  finally {
+    conn.release()
+    if (dispatchedWarehouses) await autoAssignAfterCommit(dispatchedWarehouses, 'auto_after_sale_dispatch')
+  }
 }
 
 // 取消占库：按产品/数量释放（items 传 [{id, qty}]）或整单释放（items 为 null）。
@@ -1426,6 +1440,8 @@ async function closeCommercialRemainder(conn, order) {
 async function cancel(id, operator, scopeWarehouseIds = null, requestKey = null, commercialInput = {}) {
   normalizeReason(commercialInput.changeReason)
   const conn = await pool.getConnection()
+  const releasedWarehouses = []
+  let committed = false
   try {
     // PDA 首拣锁仓库任务，不锁销售单。取消取得任务锁后必须看见此前已提交的容器锁。
     // 只设置本次事务，避免沿用事务前段的快照，也无需在库存维度前加容器行锁。
@@ -1480,11 +1496,12 @@ async function cancel(id, operator, scopeWarehouseIds = null, requestKey = null,
       const isKit = orderRow.commercial_model === 'kit-v1'
       const releaseOrderReservation = isKit ? null : transaction => releaseByRef(transaction, 'sale_order', id)
       for (const t of activeTasks) {
-        await taskSvc.cancelForSaleWithinTransaction(conn, t.id, {
+        const releasedWarehouse = await taskSvc.cancelForSaleWithinTransaction(conn, t.id, {
           saleOrderId: Number(id),
           operator,
           releaseOrderReservation,
         })
+        if (releasedWarehouse) releasedWarehouses.push(releasedWarehouse)
       }
       // 普通单补齐没有活跃任务时的释放。套单保留已拣待归还的预占。
       if (isKit) await require('./sale.commercial-cancellation').releaseUnpicked(conn, id)
@@ -1502,6 +1519,7 @@ async function cancel(id, operator, scopeWarehouseIds = null, requestKey = null,
         await recordCancellation(saleEventId)
         await completeOperationRequest(conn,requestState,{data:null,message:'已关闭剩余未发',resourceType:'sale_order',resourceId:id})
         await commitFulfillment(conn,'sale',id,previousDimensions)
+        committed = true
         return
       }
       if (shippedTasks.length > 0) {
@@ -1563,6 +1581,7 @@ async function cancel(id, operator, scopeWarehouseIds = null, requestKey = null,
           data: null, message: '已关闭剩余未发', resourceType: 'sale_order', resourceId: id,
         })
         await commitFulfillment(conn, 'sale', id, previousDimensions)
+        committed = true
         return
       }
       // 无实发（没有任何已出库任务）的执行期取消：整单作废，明细的已占/已派发投影必须归零。
@@ -1590,11 +1609,13 @@ async function cancel(id, operator, scopeWarehouseIds = null, requestKey = null,
       data: null, message: '已取消', resourceType: 'sale_order', resourceId: id,
     })
     await commitFulfillment(conn, 'sale', id, previousDimensions)
+    committed = true
   } catch (e) {
     await conn.rollback()
     throw e
   } finally {
     conn.release()
+    if (committed && releasedWarehouses.length) await autoAssignAfterCommit(releasedWarehouses, 'auto_after_sale_cancel')
   }
 }
 
@@ -1794,6 +1815,8 @@ module.exports = {
   submitAdjustmentRequest,
   listAdjustmentRequests,
   cancelAdjustmentRequest,
+  reportAdjustmentIntercept,
+  confirmAdjustmentRequestByErp,
   approveAdjustmentRequest,
   rejectAdjustmentRequest,
   getReservePreview,

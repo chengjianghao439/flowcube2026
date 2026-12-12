@@ -274,12 +274,7 @@ export default function PdaFillPage({ active = true, onBack, onWorkStateChange }
 
       <div className="flex-1 overflow-y-auto px-4 py-4 max-w-md mx-auto w-full space-y-4">
         {!contextCurrent && <div className="space-y-2 rounded-xl border border-warning/30 bg-warning/10 p-3 text-sm text-warning-ink"><p>账号、服务器或权限已变，原来源输入已保留；请先核对原结果或重新扫码。</p><Button className="px-3" size="lg" variant="outline" onClick={reset}>重新扫码</Button></div>}
-        <div hidden={!contextCurrent} className="rounded-2xl border border-border bg-card p-4 space-y-2">
-          <p className="text-xs text-muted-foreground">
-            当前步骤：<span className="font-semibold text-foreground">
-              {step === 'source' ? '① 扫整件来源' : step === 'target' ? '② 扫目标散件盒' : '③ 确认放货'}
-            </span>
-          </p>
+        <div hidden={!contextCurrent || (!source && !box)} className="rounded-2xl border border-border bg-card p-4 space-y-2">
           {source && (
             <div className="space-y-1.5 rounded-xl bg-muted/30 p-3">
               {(source.productCode || source.productName) && (

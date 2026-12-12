@@ -236,7 +236,8 @@ async function main() {
       c.guiHandoffSaleId = sample.orderId
       const detailBefore = await c.ok('GET', `/sale/${sample.orderId}`)
       const adr = await c.ok('POST', `/sale/${sample.orderId}/adjustment-requests`, { ...body([item(sample.product, 1)]), expectedEditFingerprint: detailBefore.editFingerprint, changeReason: '合成仓库交接' })
-      const result = await c.ok('POST', `/warehouse-tasks/adjustment-requests/${adr.id}/approve`, {}, { headers: c.a.headers })
+      await c.ok('POST', `/warehouse-tasks/adjustment-requests/${adr.id}/report-intercept`, { interceptable: true }, { headers: c.a.headers })
+      const result = await c.ok('POST', `/sale/${sample.orderId}/adjustment-requests/${adr.id}/confirm`, {})
       assert.equal(result.pending, true)
       c.guiAdjustmentId = result.adjustmentId
       const before = await c.ok('GET', `/warehouse-tasks/adjustments/${result.adjustmentId}`)

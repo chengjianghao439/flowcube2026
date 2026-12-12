@@ -929,6 +929,7 @@ async function enqueueQtyChangedContainerLabels({
   manualHold = true,
 }) {
   const printJobIds = []
+  const printJobByContainerId = {}
   let noPrinterCount = 0
   let renderFailedCount = 0
   for (const item of containers) {
@@ -951,12 +952,13 @@ async function enqueueQtyChangedContainerLabels({
     })
     if (job?.id && !job.unprintable) {
       printJobIds.push(Number(job.id))
+      printJobByContainerId[cid] = Number(job.id)
     } else if (job?.unprintable) {
       if (/label render failed/.test(String(job.errorMessage || ''))) renderFailedCount += 1
       else noPrinterCount += 1
     }
   }
-  return { printJobIds, noPrinterCount, renderFailedCount }
+  return { printJobIds, printJobByContainerId, noPrinterCount, renderFailedCount }
 }
 
 /**

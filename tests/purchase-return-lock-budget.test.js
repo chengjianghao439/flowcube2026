@@ -28,7 +28,7 @@ const closeReceipt = load('modules/purchase/purchase.close-receipt.js', { '../..
 const qtyPrecision = require('../backend/src/utils/qtyPrecision')
 const operator = { userId: 9, realName: 'fixture' }
 const input = { supplierId: 4, supplierName: 'fixture', warehouseId: 8, warehouseName: 'fixture', purchaseOrderId: 10, purchaseOrderNo: 'PO10', operator, scopeWarehouseIds: [8], items: [{ sourceItemId: 101, productId: 3, productName: 'fixture', quantity: 3, unitPrice: 99, unit: '个' }] }
-function fixture({ waitBudget = false, legacy = false, orphan = false, driftPR = false, driftWT = false, pendingCancel = false, tasks, wrongPOWarehouse = false } = {}) {
+function fixture({ verified = true, photographed = true, waitBudget = false, legacy = false, orphan = false, driftPR = false, driftWT = false, pendingCancel = false, tasks, wrongPOWarehouse = false } = {}) {
   const events = [], sqls = [], moves = [], inserts = [], cancelOptions = [], poLockIds = [], headroomInputs = []
   let isolation = 'RR', pendingRC = false, returned = 0
   const po = { id: 10, order_no: 'PO10', supplier_id: 4, supplier_name: 'fixture', warehouse_id: wrongPOWarehouse ? 9 : 8, status: 2, total_amount:120 }
@@ -69,6 +69,23 @@ function fixture({ waitBudget = false, legacy = false, orphan = false, driftPR =
         if (sql.includes('SUM(')) return [[{ totalAmount: 8 }]]
         const rows=sql.includes('JOIN purchase_returns')?[...pri,...createdItems].filter(i=>[pr,...createdRows].find(r=>r.id===i.return_id)?.status!==4):[...pri,...createdItems].filter(i=>i.return_id===Number(args[0]))
         return [rows.map(item => ({ ...item, source_item_id: item.purchase_item_id, source_order_id: 10, source_product_id: 3 }))]
+      }
+      if (sql.includes('FROM inventory_containers') && sql.includes('locked_by_task_id = ?')) {
+        assert.match(sql, /FOR SHARE/)
+        assert.deepEqual(Array.from(args), [31])
+        return [[{ id: 61, barcode: 'I61' }, { id: 62, barcode: 'I62' }]]
+      }
+      if (sql.includes('FROM warehouse_task_return_verifications')) {
+        assert.match(sql, /FOR SHARE/)
+        assert.deepEqual(Array.from(args), [31])
+        events.push('verify-boxes')
+        return [(verified ? [61, 62] : [61]).map(container_id => ({ container_id }))]
+      }
+      if (sql.includes('FROM warehouse_task_ship_photos')) {
+        assert.match(sql, /FOR SHARE/)
+        assert.deepEqual(Array.from(args), [31])
+        events.push('verify-photo')
+        return [[{ cnt: photographed ? 1 : 0 }]]
       }
       if (sql.includes('FROM inventory_containers')) return [[{ globalQty: 0 }]]
       if (sql.includes('FROM warehouse_tasks')) {
@@ -135,7 +152,7 @@ function fixture({ waitBudget = false, legacy = false, orphan = false, driftPR =
     '../../engine/inventoryEngine': { MOVE_TYPE: {}, moveStock: async (actual, item) => { assert.equal(actual, conn); events.push('inventory'); moves.push(item) } },
     '../../engine/containerEngine': { unlockContainersByTask: async () => {} }, '../../utils/statusTransition': transition, '../../utils/creditExposure': {}, '../credit-overrides/credit-overrides.service': { hasApprovedOverride: async () => { throw Error('purchase return must not request sale credit approval') } }, '../../constants/warehouseTaskStatus': warehouseStatus,
     './warehouse-task-events.service': { WT_EVENT: {}, record: async () => {} }, '../../utils/operationRequest': request, '../sale/sale.contracts': {},
-    './warehouse-tasks.helpers': { assertTaskScope: row => scope.assertInScope([8], row.warehouse_id), assertTaskPickScanClosure: async () => {}, logSideEffectFailure: () => {} }, './warehouse-tasks.query': {},
+    './warehouse-tasks.helpers': { ...require('./helpers/offlineWarehouseChecks'), assertTaskPickScanClosure: async () => {}, logSideEffectFailure: () => {} }, './warehouse-tasks.query': {},
     '../returns/returns.purchase-lock': locks, '../returns/returns.shipment-command': shipment,
   })
   const sources = load('modules/inbound-tasks/inbound-purchase-source.js', { '../../utils/AppError': AppError, '../../utils/warehouseScope': scope })
@@ -229,10 +246,21 @@ test('pending physical return keeps confirmed PR budget; same connection/scope/o
 test('ship uses original PO S -> PR -> WT and authoritative current WTI/PRI instead of controller amount', async () => {
   const f = fixture()
   await f.ship.ship(31, operator, { saleOrderId: null, warehouseId: 9, totalAmount: 999, items: [{ productId: 3, quantity: 9, unitPrice: 999 }] }, { scopeWarehouseIds: [8] })
-  assert.deepEqual(f.events.filter(e => ['PO:S', 'PR', 'WT', 'inventory'].includes(e)).slice(0, 4), ['PO:S', 'PR', 'WT', 'inventory'])
+  assert.deepEqual(f.events.filter(e => ['PO:S', 'PR', 'WT', 'verify-boxes', 'verify-photo', 'inventory'].includes(e)), ['PO:S', 'PR', 'WT', 'verify-boxes', 'verify-photo', 'inventory'])
   assert.equal(f.moves[0].warehouseId, 8); assert.equal(f.moves[0].quantity ?? f.moves[0].qty, 2); assert.equal(f.moves[0].unitPrice, 4)
   const begin = f.sqls.findIndex(sql => sql.includes('FOR UPDATE') && sql.includes('warehouse_tasks'))
   assert.ok(f.sqls.slice(0, begin).filter(sql => !sql.includes('warehouse_tasks')).every(sql => /FOR SHARE|FOR UPDATE/.test(sql) || sql.includes('purchase_returns') && !sql.includes('FOR UPDATE')))
+})
+test('采购退货出库漏核任一箱或缺少拍照时回滚，禁止扣库存和冲应付', async () => {
+  for (const [options, code] of [[{ verified: false }, 'RETURN_BOXES_UNVERIFIED'], [{ photographed: false }, 'SHIP_PHOTO_REQUIRED']]) {
+    const f = fixture(options)
+    await assert.rejects(f.ship.ship(31, operator, { saleOrderId: null }, { scopeWarehouseIds: [8], pdaWarehouseId: 8 }),
+      e => e.statusCode === 409 && e.code === code)
+    assert.deepEqual(f.moves, [])
+    assert.equal(f.events.includes('AP'), false)
+    assert.equal(f.events.includes('commit'), false)
+    assert.deepEqual(f.events.slice(-2), ['rollback', 'release'])
+  }
 })
 test('ship WT/PR drift is rejected before stock movement', async () => {
   const f = fixture({ driftWT: true })

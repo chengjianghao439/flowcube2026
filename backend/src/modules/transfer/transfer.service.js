@@ -15,7 +15,39 @@ const { normalizePagination } = require('../../utils/pagination')
 const { assertQtyPrecision } = require('../../utils/qtyPrecision')  // 商品级数量精度开关（迁移 254）
 const STATUS = { 1:'草稿', 2:'待出库', 3:'在途', 4:'已完成', 5:'已取消' }
 
-const fmt = r => ({ id:r.id, orderNo:r.order_no, fromWarehouseId:r.from_warehouse_id, fromWarehouseName:r.from_warehouse_name, toWarehouseId:r.to_warehouse_id, toWarehouseName:r.to_warehouse_name, status:r.status, statusName:r.closed_reason === 'force_close' ? '异常了结' : STATUS[r.status], closedReason:r.closed_reason ?? null, remark:r.remark, submittedAt:r.submitted_at, submittedByName:r.submitted_by_name, operatorId:r.operator_id, operatorName:r.operator_name, createdAt:r.created_at })
+const fmtStatusName = r => {
+  if (r.closed_reason === 'force_close') return '异常了结'
+  if (r.closed_reason === 'discrepancy_closed') return '差异核销结案'
+  return STATUS[r.status]
+}
+
+const parseJsonSafe = (raw, fallback) => {
+  if (raw == null) return fallback
+  if (typeof raw === 'object') return raw
+  try { return JSON.parse(String(raw)) } catch { return fallback }
+}
+
+const fmtDiscrepancy = r => (!r ? null : {
+  id: Number(r.id),
+  transferOrderId: Number(r.transfer_order_id),
+  reason: r.reason,
+  responsibleWarehouseId: r.responsible_warehouse_id != null ? Number(r.responsible_warehouse_id) : null,
+  missingContainers: parseJsonSafe(r.missing_containers_json, []),
+  status: Number(r.status),
+  reportedBy: r.reported_by != null ? Number(r.reported_by) : null,
+  reportedByName: r.reported_by_name ?? null,
+  reportedAt: r.reported_at ?? null,
+  approvedBy: r.approved_by != null ? Number(r.approved_by) : null,
+  approvedByName: r.approved_by_name ?? null,
+  approvedAt: r.approved_at ?? null,
+  rejectReason: r.reject_reason ?? null,
+  executedBy: r.executed_by != null ? Number(r.executed_by) : null,
+  executedByName: r.executed_by_name ?? null,
+  executedAt: r.executed_at ?? null,
+  deviceId: r.device_id ?? null,
+})
+
+const fmt = r => ({ id:r.id, orderNo:r.order_no, fromWarehouseId:r.from_warehouse_id, fromWarehouseName:r.from_warehouse_name, toWarehouseId:r.to_warehouse_id, toWarehouseName:r.to_warehouse_name, status:r.status, statusName:fmtStatusName(r), closedReason:r.closed_reason ?? null, discrepancyStatus:Number(r.discrepancy_status || 0), remark:r.remark, submittedAt:r.submitted_at, submittedByName:r.submitted_by_name, operatorId:r.operator_id, operatorName:r.operator_name, createdAt:r.created_at })
 
 const fmtItem = r => ({ id:r.id, productId:r.product_id, productCode:r.product_code, productName:r.product_name, unit:r.unit, articleNumber:r.article_number, spec:r.spec, color:r.color, quantity:Number(r.quantity), deductedQty:Number(r.deducted_qty||0), receivedQty:Number(r.received_qty||0), remark:r.remark })
 
@@ -118,6 +150,30 @@ async function findById(id, scopeWarehouseIds = null) {
   const order=fmt(rows[0])
   const [items]=await pool.query('SELECT * FROM transfer_order_items WHERE order_id=? ORDER BY id',[id])
   order.items=items.map(fmtItem)
+  const [discRows] = await pool.query(
+    'SELECT * FROM transfer_discrepancies WHERE transfer_order_id=? ORDER BY id DESC LIMIT 1',
+    [id],
+  )
+  order.discrepancy = fmtDiscrepancy(discRows[0] || null)
+  if (Number(rows[0].status) === 3) {
+    const [inTransit] = await pool.query(
+      `SELECT c.id, c.barcode, c.product_id, p.name AS product_name, c.remaining_qty
+       FROM inventory_containers c
+       LEFT JOIN product_items p ON p.id = c.product_id
+       WHERE c.transfer_order_id = ? AND c.status = ? AND c.deleted_at IS NULL
+       ORDER BY c.id`,
+      [id, CONTAINER_STATUS.PENDING_PUTAWAY],
+    )
+    order.inTransitContainers = inTransit.map(c => ({
+      id: Number(c.id),
+      barcode: c.barcode,
+      productId: Number(c.product_id),
+      productName: c.product_name ?? null,
+      qty: Number(c.remaining_qty),
+    }))
+  } else {
+    order.inTransitContainers = []
+  }
   return order
 }
 
@@ -433,6 +489,9 @@ async function scanIn(id, { containerBarcode, locationId }, operator, requestKey
     if (requestState.replay) { await conn.rollback(); return requestState.responseData }
 
     assertStatusAction('transfer', 'scanIn', orderRow.status)
+    if (Number(orderRow.discrepancy_status || 0) !== 0) {
+      throw new AppError('本调拨单已提交到货差异审批，请先完成审批核销或由 ERP 驳回后再继续扫码入库', 409, 'TRANSFER_DISCREPANCY_LOCKED')
+    }
     const toWh = Number(orderRow.to_warehouse_id)
 
     // 先按 (商品, 目标仓) 取维度锁，再锁容器——顺序与 scanOut/上架/收货一致（先 lockStockDimension
@@ -574,16 +633,11 @@ async function cancel(id, operator = null, scopeWarehouseIds = null) {
 }
 
 /**
- * 在途异常了结（运输丢失/无法找到等）：状态机层面「在途(3)」明确禁止 cancel，注释称
- * "请通过盘点处理差异"，但盘点只统计 ACTIVE 容器，在途容器是 PENDING_PUTAWAY 且绑定
- * transfer_order_id，源仓/目的仓的盘点都覆盖不到——货物一旦运输途中出问题，调拨单和容器
- * 会永久卡在"在途"，没有任何配套的收尾路径。
+ * 在途短发结案（仅限无在途容器、已发出数量全部入库、仅剩余未发出计划的短发单）。
  *
- * 这里补一个范围很小、需要管理员权限的应急收尾动作：把该调拨单下仍在途的容器作废(VOID)，
- * 调拨单本身复用状态4「已完成」（未新增状态码，避免牵动状态机定义/前端展示/报表等大范围
- * 改动），但在事件记录里明确标注"异常了结"及必填原因，与正常 scanIn 完成的语义区分开、留痕
- * 可查。作废的数量不做任何库存增补——scanOut 时已从源仓扣减，货物按实际运输损耗处理，不会
- * 凭空回到源仓也不会凭空出现在目的仓。
+ * 库存作业边界铁律（ERP 不得直接改动/作废实体容器）：
+ * 若仍有 PENDING_PUTAWAY 在途容器未入库，禁止 ERP 直接作废容器，必须走：
+ * 调入仓 PDA 登记到货差异（reportDiscrepancy）→ ERP 审批（approveDiscrepancy）→ 调入仓 PDA 执行损耗核销（executeDiscrepancy）。
  */
 async function forceCloseInTransit(id, operator, { reason } = {}, scopeWarehouseIds = null) {
   if (!reason || !String(reason).trim()) {
@@ -592,26 +646,32 @@ async function forceCloseInTransit(id, operator, { reason } = {}, scopeWarehouse
   const conn = await pool.getConnection()
   try {
     await conn.beginTransaction()
-    const orderRow = await lockStatusRow(conn, { table: 'transfer_orders', id, columns: 'id, order_no, status, from_warehouse_id, to_warehouse_id', entityName: '调拨单' })
+    const orderRow = await lockStatusRow(conn, { table: 'transfer_orders', id, columns: 'id, order_no, status, from_warehouse_id, to_warehouse_id, discrepancy_status', entityName: '调拨单' })
     assertTransferInScope(scopeWarehouseIds, orderRow.from_warehouse_id, orderRow.to_warehouse_id)
     if (Number(orderRow.status) !== 3) {
       throw new AppError('只有"在途"状态的调拨单才能异常了结', 409)
+    }
+    if (Number(orderRow.discrepancy_status || 0) !== 0) {
+      throw new AppError('本调拨单存在进行中的到货差异审批，请通过差异审批流程处理', 409, 'TRANSFER_DISCREPANCY_IN_PROGRESS')
     }
     const [containers] = await conn.query(
       'SELECT id, barcode, product_id, remaining_qty FROM inventory_containers WHERE transfer_order_id=? AND status=? AND deleted_at IS NULL FOR UPDATE',
       [id, CONTAINER_STATUS.PENDING_PUTAWAY],
     )
+    if (containers.length > 0) {
+      throw new AppError(
+        `本调拨单仍有 ${containers.length} 个在途库存条码未入库，ERP 不允许直接核销在途库存条码；请由调入仓 PDA 登记到货差异，经 ERP 审批后再由调入仓 PDA 执行损耗核销`,
+        409,
+        'TRANSFER_IN_TRANSIT_DISCREPANCY_REQUIRED',
+      )
+    }
     const [lines] = await conn.query(
       'SELECT id, quantity, deducted_qty, received_qty FROM transfer_order_items WHERE order_id=? ORDER BY id FOR UPDATE', [id],
     )
     const shortLines = lines.filter(line => Number(line.deducted_qty) < Number(line.quantity))
-    if (!containers.length && (!shortLines.length || !lines.every(line => Number(line.deducted_qty) === Number(line.received_qty)))) {
-      throw new AppError('无可核销的在途库存或已收齐的短发行，请核对调拨明细', 409)
+    if (!shortLines.length || !lines.every(line => Number(line.deducted_qty) === Number(line.received_qty))) {
+      throw new AppError('无可结案的已收齐短发行，请核对调拨明细', 409)
     }
-    if (containers.length) await conn.query(
-      'UPDATE inventory_containers SET status = ?, transfer_order_id = NULL, has_transfer_history = 1 WHERE id IN (?)',
-      [CONTAINER_STATUS.VOID, containers.map(c => c.id)],
-    )
     await compareAndSetStatus(conn, {
       table: 'transfer_orders', id, fromStatus: 3, toStatus: 4, entityName: '调拨单',
       extraSet: { closed_reason: 'force_close' },
@@ -620,17 +680,15 @@ async function forceCloseInTransit(id, operator, { reason } = {}, scopeWarehouse
       transferOrderId: Number(id),
       orderNo: orderRow.order_no,
       eventType: TRANSFER_EVENT.COMPLETED,
-      title: containers.length ? '调拨单异常了结（运输损耗核销）' : '调拨单短发结案',
-      description: containers.length
-        ? `原因：${reason}；核销在途容器 ${containers.length} 个：${containers.map(c => `${c.barcode}×${c.remaining_qty}`).join('、')}`
-        : `原因：${reason}；${shortLines.length} 条明细仍有未发数量，已发数量均已入库`,
+      title: '调拨单短发结案',
+      description: `原因：${reason}；${shortLines.length} 条明细仍有未发数量，已发数量均已入库`,
       operatorId: operator?.userId ?? null,
       operatorName: operator?.realName ?? null,
       requestId: getRequestId(),
       payload: {
         reason,
         shortLines: shortLines.map(line => ({ itemId: line.id, planned: Number(line.quantity), shipped: Number(line.deducted_qty) })),
-        voidedContainers: containers.map(c => ({ id: c.id, barcode: c.barcode, productId: c.product_id, qty: Number(c.remaining_qty) })),
+        voidedContainers: [],
       },
     })
     await commitFulfillment(conn, 'transfer', id)
@@ -642,4 +700,286 @@ async function forceCloseInTransit(id, operator, { reason } = {}, scopeWarehouse
   }
 }
 
-module.exports = { findAll, findById, create, update, confirm, scanOut, scanIn, cancel, forceCloseInTransit }
+/**
+ * 调入仓 PDA 登记到货差异（存在未入库在途容器时发起，仅提交审批单，不改容器/库存）。
+ */
+async function reportDiscrepancy(id, { reason, responsibleWarehouseId = null } = {}, operator, { scopeWarehouseIds = null, pdaWarehouseId = null, deviceId = null, requestKey = null } = {}) {
+  const cleanReason = String(reason || '').trim()
+  if (!cleanReason) throw new AppError('请填写到货差异原因', 400)
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const orderRow = await lockStatusRow(conn, { table: 'transfer_orders', id, columns: 'id, order_no, status, from_warehouse_id, to_warehouse_id, discrepancy_status', entityName: '调拨单' })
+    assertInScope(scopeWarehouseIds, orderRow.to_warehouse_id, '调拨目标仓')
+    if (pdaWarehouseId != null && Number(pdaWarehouseId) !== Number(orderRow.to_warehouse_id)) {
+      throw new AppError('设备绑定仓库与调拨目标仓不一致，无法登记到货差异', 403, 'PDA_WAREHOUSE_MISMATCH')
+    }
+    const requestState = await beginTransferRequest(conn, {
+      requestKey,
+      action: 'transfer.discrepancy.report',
+      transferId: id,
+      userId: operator?.userId ?? null,
+    })
+    if (requestState.replay) {
+      await conn.rollback()
+      return requestState.responseData
+    }
+    if (Number(orderRow.status) !== 3) {
+      throw new AppError('只有「在途」状态的调拨单可登记到货差异', 409)
+    }
+    if (Number(orderRow.discrepancy_status || 0) !== 0) {
+      throw new AppError('本调拨单已有进行中的到货差异审批，请勿重复提交', 409, 'TRANSFER_DISCREPANCY_EXISTS')
+    }
+    const respWhId = responsibleWarehouseId != null ? Number(responsibleWarehouseId) : null
+    if (respWhId != null && respWhId !== Number(orderRow.from_warehouse_id) && respWhId !== Number(orderRow.to_warehouse_id)) {
+      throw new AppError('责任仓库只能选择本调拨单的调出仓或调入仓', 400)
+    }
+    const [containers] = await conn.query(
+      `SELECT c.id, c.barcode, c.product_id, p.name AS product_name, c.remaining_qty
+       FROM inventory_containers c
+       LEFT JOIN product_items p ON p.id = c.product_id
+       WHERE c.transfer_order_id = ? AND c.status = ? AND c.deleted_at IS NULL
+       ORDER BY c.id FOR UPDATE`,
+      [id, CONTAINER_STATUS.PENDING_PUTAWAY],
+    )
+    if (!containers.length) {
+      throw new AppError('当前没有未入库的在途库存条码，无需登记到货差异', 409)
+    }
+    const missingContainers = containers.map(c => ({
+      id: Number(c.id),
+      barcode: c.barcode,
+      productId: Number(c.product_id),
+      productName: c.product_name ?? null,
+      qty: Number(c.remaining_qty),
+    }))
+    const [ins] = await conn.query(
+      `INSERT INTO transfer_discrepancies
+         (transfer_order_id, reason, responsible_warehouse_id, missing_containers_json, status, reported_by, reported_by_name, reported_at, device_id)
+       VALUES (?, ?, ?, ?, 1, ?, ?, NOW(), ?)`,
+      [
+        Number(id),
+        cleanReason,
+        respWhId,
+        JSON.stringify(missingContainers),
+        operator?.userId ?? null,
+        operator?.realName ?? null,
+        deviceId || null,
+      ],
+    )
+    await conn.query('UPDATE transfer_orders SET discrepancy_status = 1 WHERE id = ?', [id])
+    await recordTransferEvent(conn, {
+      transferOrderId: Number(id),
+      orderNo: orderRow.order_no,
+      eventType: TRANSFER_EVENT.DISCREPANCY_REPORTED,
+      title: '调入仓登记到货差异',
+      description: `原因：${cleanReason}；涉及在途容器 ${missingContainers.length} 个（等待 ERP 审批）`,
+      operatorId: operator?.userId ?? null,
+      operatorName: operator?.realName ?? null,
+      requestId: getRequestId(),
+      payload: { discrepancyId: ins.insertId, reason: cleanReason, responsibleWarehouseId: respWhId, missingContainers },
+    })
+    const result = { discrepancyId: Number(ins.insertId), transferId: Number(id), discrepancyStatus: 1, missingContainers }
+    await completeOperationRequest(conn, requestState, {
+      data: result,
+      message: '已提交到货差异，等待 ERP 审批',
+      resourceType: 'transfer_order',
+      resourceId: Number(id),
+    })
+    await conn.commit()
+    return result
+  } catch (e) {
+    await conn.rollback()
+    throw e
+  } finally {
+    conn.release()
+  }
+}
+
+/**
+ * ERP 审批通过到货差异（仅推进审批状态 1 → 2，不改容器/库存）。
+ */
+async function approveDiscrepancy(id, operator, scopeWarehouseIds = null) {
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const orderRow = await lockStatusRow(conn, { table: 'transfer_orders', id, columns: 'id, order_no, status, from_warehouse_id, to_warehouse_id, discrepancy_status', entityName: '调拨单' })
+    assertTransferInScope(scopeWarehouseIds, orderRow.from_warehouse_id, orderRow.to_warehouse_id)
+    if (Number(orderRow.status) !== 3 || Number(orderRow.discrepancy_status || 0) !== 1) {
+      throw new AppError('当前调拨单没有待审批的到货差异', 409)
+    }
+    const [discRows] = await conn.query(
+      'SELECT * FROM transfer_discrepancies WHERE transfer_order_id = ? AND status = 1 ORDER BY id DESC LIMIT 1 FOR UPDATE',
+      [id],
+    )
+    const disc = discRows[0]
+    if (!disc) throw new AppError('未找到待审批的到货差异记录', 404)
+    await conn.query(
+      'UPDATE transfer_discrepancies SET status = 2, approved_by = ?, approved_by_name = ?, approved_at = NOW() WHERE id = ?',
+      [operator?.userId ?? null, operator?.realName ?? null, disc.id],
+    )
+    await conn.query('UPDATE transfer_orders SET discrepancy_status = 2 WHERE id = ?', [id])
+    await recordTransferEvent(conn, {
+      transferOrderId: Number(id),
+      orderNo: orderRow.order_no,
+      eventType: TRANSFER_EVENT.DISCREPANCY_APPROVED,
+      title: 'ERP 批准到货差异损耗',
+      description: `已批准差异单 #${disc.id}，请由调入仓 PDA 执行损耗核销`,
+      operatorId: operator?.userId ?? null,
+      operatorName: operator?.realName ?? null,
+      requestId: getRequestId(),
+      payload: { discrepancyId: Number(disc.id) },
+    })
+    await conn.commit()
+    return { discrepancyId: Number(disc.id), transferId: Number(id), discrepancyStatus: 2 }
+  } catch (e) {
+    await conn.rollback()
+    throw e
+  } finally {
+    conn.release()
+  }
+}
+
+/**
+ * ERP 驳回到货差异（1/2 → 4，重置 discrepancy_status = 0，允许调入仓继续找货扫码入库或重新登记）。
+ */
+async function rejectDiscrepancy(id, { reason } = {}, operator, scopeWarehouseIds = null) {
+  const cleanReason = String(reason || '').trim()
+  if (!cleanReason) throw new AppError('请填写驳回原因', 400)
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const orderRow = await lockStatusRow(conn, { table: 'transfer_orders', id, columns: 'id, order_no, status, from_warehouse_id, to_warehouse_id, discrepancy_status', entityName: '调拨单' })
+    assertTransferInScope(scopeWarehouseIds, orderRow.from_warehouse_id, orderRow.to_warehouse_id)
+    if (Number(orderRow.status) !== 3 || ![1, 2].includes(Number(orderRow.discrepancy_status || 0))) {
+      throw new AppError('当前调拨单没有可驳回的到货差异', 409)
+    }
+    const [discRows] = await conn.query(
+      'SELECT * FROM transfer_discrepancies WHERE transfer_order_id = ? AND status IN (1, 2) ORDER BY id DESC LIMIT 1 FOR UPDATE',
+      [id],
+    )
+    const disc = discRows[0]
+    if (!disc) throw new AppError('未找到可驳回的到货差异记录', 404)
+    await conn.query(
+      'UPDATE transfer_discrepancies SET status = 4, reject_reason = ?, approved_by = ?, approved_by_name = ?, approved_at = NOW() WHERE id = ?',
+      [cleanReason, operator?.userId ?? null, operator?.realName ?? null, disc.id],
+    )
+    await conn.query('UPDATE transfer_orders SET discrepancy_status = 0 WHERE id = ?', [id])
+    await recordTransferEvent(conn, {
+      transferOrderId: Number(id),
+      orderNo: orderRow.order_no,
+      eventType: TRANSFER_EVENT.DISCREPANCY_REJECTED,
+      title: 'ERP 驳回到货差异',
+      description: `驳回原因：${cleanReason}`,
+      operatorId: operator?.userId ?? null,
+      operatorName: operator?.realName ?? null,
+      requestId: getRequestId(),
+      payload: { discrepancyId: Number(disc.id), rejectReason: cleanReason },
+    })
+    await conn.commit()
+    return { discrepancyId: Number(disc.id), transferId: Number(id), discrepancyStatus: 0 }
+  } catch (e) {
+    await conn.rollback()
+    throw e
+  } finally {
+    conn.release()
+  }
+}
+
+/**
+ * 调入仓 PDA 执行已批准的到货差异核销：把审批快照中的在途容器置 VOID + has_transfer_history = 1，关闭调拨单。
+ */
+async function executeDiscrepancy(id, operator, { scopeWarehouseIds = null, pdaWarehouseId = null, deviceId = null, requestKey = null } = {}) {
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    const orderRow = await lockStatusRow(conn, { table: 'transfer_orders', id, columns: 'id, order_no, status, from_warehouse_id, to_warehouse_id, discrepancy_status', entityName: '调拨单' })
+    assertInScope(scopeWarehouseIds, orderRow.to_warehouse_id, '调拨目标仓')
+    if (pdaWarehouseId != null && Number(pdaWarehouseId) !== Number(orderRow.to_warehouse_id)) {
+      throw new AppError('设备绑定仓库与调拨目标仓不一致，无法执行到货差异核销', 403, 'PDA_WAREHOUSE_MISMATCH')
+    }
+    const requestState = await beginTransferRequest(conn, {
+      requestKey,
+      action: 'transfer.discrepancy.execute',
+      transferId: id,
+      userId: operator?.userId ?? null,
+    })
+    if (requestState.replay) {
+      await conn.rollback()
+      return requestState.responseData
+    }
+    if (Number(orderRow.status) !== 3 || Number(orderRow.discrepancy_status || 0) !== 2) {
+      throw new AppError('到货差异尚未经 ERP 审批通过，无法执行核销', 409, 'TRANSFER_DISCREPANCY_NOT_APPROVED')
+    }
+    const [discRows] = await conn.query(
+      'SELECT * FROM transfer_discrepancies WHERE transfer_order_id = ? AND status = 2 ORDER BY id DESC LIMIT 1 FOR UPDATE',
+      [id],
+    )
+    const disc = discRows[0]
+    if (!disc) throw new AppError('未找到已批准的到货差异记录', 404)
+    const snapshot = parseJsonSafe(disc.missing_containers_json, [])
+    const expectedIds = snapshot.map(c => Number(c.id)).filter(Number.isFinite).sort((a, b) => a - b)
+
+    const [containers] = await conn.query(
+      'SELECT id, barcode, product_id, remaining_qty FROM inventory_containers WHERE transfer_order_id = ? AND status = ? AND deleted_at IS NULL ORDER BY id FOR UPDATE',
+      [id, CONTAINER_STATUS.PENDING_PUTAWAY],
+    )
+    const actualIds = containers.map(c => Number(c.id)).sort((a, b) => a - b)
+    if (!actualIds.length || actualIds.length !== expectedIds.length || actualIds.some((cid, idx) => cid !== expectedIds[idx])) {
+      throw new AppError('当前在途库存条码与审批登记时的依据不一致，请由 ERP 驳回后重新登记核对', 409, 'TRANSFER_DISCREPANCY_SNAPSHOT_MISMATCH')
+    }
+
+    await conn.query(
+      'UPDATE inventory_containers SET status = ?, transfer_order_id = NULL, has_transfer_history = 1 WHERE id IN (?)',
+      [CONTAINER_STATUS.VOID, actualIds],
+    )
+    await conn.query(
+      'UPDATE transfer_discrepancies SET status = 3, executed_by = ?, executed_by_name = ?, executed_at = NOW(), device_id = ? WHERE id = ?',
+      [operator?.userId ?? null, operator?.realName ?? null, deviceId || null, disc.id],
+    )
+    await compareAndSetStatus(conn, {
+      table: 'transfer_orders',
+      id,
+      fromStatus: 3,
+      toStatus: 4,
+      entityName: '调拨单',
+      extraSet: { closed_reason: 'discrepancy_closed', discrepancy_status: 0 },
+    })
+    await recordTransferEvent(conn, {
+      transferOrderId: Number(id),
+      orderNo: orderRow.order_no,
+      eventType: TRANSFER_EVENT.DISCREPANCY_EXECUTED,
+      title: '调入仓 PDA 完成到货差异核销',
+      description: `原因：${disc.reason}；核销在途容器 ${containers.length} 个：${containers.map(c => `${c.barcode}×${c.remaining_qty}`).join('、')}`,
+      operatorId: operator?.userId ?? null,
+      operatorName: operator?.realName ?? null,
+      requestId: getRequestId(),
+      payload: {
+        discrepancyId: Number(disc.id),
+        reason: disc.reason,
+        responsibleWarehouseId: disc.responsible_warehouse_id != null ? Number(disc.responsible_warehouse_id) : null,
+        voidedContainers: containers.map(c => ({ id: Number(c.id), barcode: c.barcode, productId: Number(c.product_id), qty: Number(c.remaining_qty) })),
+      },
+    })
+    const result = {
+      transferId: Number(id),
+      discrepancyId: Number(disc.id),
+      voidedCount: containers.length,
+      completed: true,
+    }
+    await completeOperationRequest(conn, requestState, {
+      data: result,
+      message: '已完成到货差异损耗核销',
+      resourceType: 'transfer_order',
+      resourceId: Number(id),
+    })
+    await commitFulfillment(conn, 'transfer', id)
+    return result
+  } catch (e) {
+    await conn.rollback()
+    throw e
+  } finally {
+    conn.release()
+  }
+}
+
+module.exports = { findAll, findById, create, update, confirm, scanOut, scanIn, cancel, forceCloseInTransit, reportDiscrepancy, approveDiscrepancy, rejectDiscrepancy, executeDiscrepancy }

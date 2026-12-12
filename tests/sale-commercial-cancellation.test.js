@@ -35,7 +35,7 @@ function warehouseCancelFixture(saleOrderId = 7) {
     async query(sql) {
       if (sql.includes('FROM warehouse_tasks') && sql.endsWith('FOR UPDATE')) {
         calls.push('lock task')
-        return [[{ id: 21, task_no: 'WT-21', sale_order_id: saleOrderId, status: 2, warehouse_id: 2 }]]
+        return [[{ id: 21, task_no: 'WT-21', sale_order_id: saleOrderId, status: 2, warehouse_id: 2, sorting_bin_id: 4 }]]
       }
       if (sql.includes('FROM inventory_containers')) return [[]]
       if (sql.startsWith('UPDATE warehouse_tasks')) {
@@ -62,6 +62,11 @@ function warehouseCancelFixture(saleOrderId = 7) {
     '../packages/packages.service': { cancelByTaskId: onConnection('cancel packages') },
     '../fulfillment/fulfillment.refresh': { commitFulfillment: actual => actual.commit() },
     './warehouse-task-events.service': { WT_EVENT: { TASK_CANCELLED: 'TASK_CANCELLED' }, record: onConnection('record event') },
+    './warehouse-tasks.sorting-bin': { autoAssignAfterCommit: async (ids, source) => {
+      assert.deepEqual(Array.from(ids), [2])
+      assert.equal(source, 'auto_after_cancel_release')
+      calls.push('assign after release')
+    } },
     './warehouse-tasks.helpers': {},
     './warehouse-tasks.query': {},
   }
@@ -93,5 +98,5 @@ test('warehouse owns commit and resource release for a task without a sales orde
   const { command, calls } = warehouseCancelFixture(null)
   await command.cancel(21)
   assert.deepEqual(calls, ['begin', 'lock task', 'cancel task', 'unlock containers', 'release sorting bin',
-    'cancel packages', 'record event', 'commit', 'release'])
+    'cancel packages', 'record event', 'commit', 'release', 'assign after release'])
 })

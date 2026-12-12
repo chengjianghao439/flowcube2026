@@ -1,4 +1,5 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
+import { pdaNextField } from '@/lib/pdaInput'
 import { User, Lock, Eye, EyeOff, LogIn, CircleAlert } from 'lucide-react'
 import { useLogin } from '@/hooks/useAuth'
 import { Button } from '@/components/ui/button'
@@ -10,6 +11,7 @@ export default function PdaLoginPage() {
   const { mutate: login, isPending, error } = useLogin('/pda')
 
   const [username, setUsername] = useState(() => loadSavedLoginForm().username)
+  const passwordInput = useRef<HTMLInputElement>(null)
   const [password, setPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
 
@@ -68,6 +70,11 @@ export default function PdaLoginPage() {
                 type="text"
                 placeholder="请输入账号"
                 autoComplete="username"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                enterKeyHint="next"
+                onKeyDown={e => pdaNextField(e, passwordInput.current)}
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 disabled={isPending}
@@ -87,7 +94,9 @@ export default function PdaLoginPage() {
                 id="pda-password"
                 type={showPassword ? 'text' : 'password'}
                 placeholder="请输入密码"
+                ref={passwordInput}
                 autoComplete="current-password"
+                enterKeyHint="go"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 disabled={isPending}

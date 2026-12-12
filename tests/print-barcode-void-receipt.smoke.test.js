@@ -172,8 +172,22 @@ async function main() {
       `实际 ${preTask.status}`,
     )
 
-    const voidA = await http.post(`/api/inbound-tasks/${A.taskId}/void-receipt`, { token })
-    log.assert('★ 撤回收货成功', voidA.ok, `HTTP ${voidA.status} ${JSON.stringify(voidA.data).slice(0, 160)}`)
+    const reqVoidA = await http.post(`/api/inbound-tasks/${A.taskId}/request-void`, {
+      token, json: { reason: '打印任务撤回终结回归' },
+    })
+    log.assert('★ ERP 发起撤回收货申请成功', reqVoidA.ok, `HTTP ${reqVoidA.status} ${JSON.stringify(reqVoidA.data).slice(0, 160)}`)
+    for (const c of aContainers) {
+      const vr = await http.post(`/api/inbound-tasks/${A.taskId}/void-verify-container`, {
+        token, headers: ctx.pdaHeaders(), json: { barcode: c.barcode },
+      })
+      log.assert(`★ PDA 核验待撤回容器 ${c.barcode}`, vr.ok, `HTTP ${vr.status} ${JSON.stringify(vr.data).slice(0, 160)}`)
+    }
+    const voidA = await http.post(`/api/inbound-tasks/${A.taskId}/void-receipt`, {
+      token,
+      headers: ctx.pdaHeaders(),
+      json: {},
+    })
+    log.assert('★ PDA 逐箱核实执行撤回收货成功', voidA.ok, `HTTP ${voidA.status} ${JSON.stringify(voidA.data).slice(0, 160)}`)
 
     const [afterTask] = await dbQuery(pool, 'SELECT status FROM inbound_tasks WHERE id=?', [A.taskId])
     log.assert(
@@ -227,9 +241,21 @@ async function main() {
     await pool.query('UPDATE inventory_containers SET remaining_qty = remaining_qty - 1 WHERE id=?', [bContainer.id])
     const bJob = await seedPendingJob(bContainer.id, bContainer.barcode)
 
-    const voidB = await http.post(`/api/inbound-tasks/${B.taskId}/void-receipt`, { token })
+    const voidBReq = await http.post(`/api/inbound-tasks/${B.taskId}/request-void`, {
+      token, json: { reason: '被改动容器撤回拒绝回归' },
+    })
     log.assert(
-      '★ 撤回收货被拒绝（409）',
+      '★ ERP 撤回收货申请被拒绝（409）',
+      voidBReq.status === 409,
+      `HTTP ${voidBReq.status} ${JSON.stringify(voidBReq.data).slice(0, 200)}`,
+    )
+    const voidB = await http.post(`/api/inbound-tasks/${B.taskId}/void-receipt`, {
+      token,
+      headers: ctx.pdaHeaders(),
+      json: {},
+    })
+    log.assert(
+      '★ PDA 执行撤回收货同样被拒绝（409）',
       voidB.status === 409,
       `HTTP ${voidB.status} ${JSON.stringify(voidB.data).slice(0, 200)}`,
     )
@@ -268,6 +294,7 @@ async function main() {
     for (const poId of cleanup.poIds) {
       const tasks = await dbQuery(pool, 'SELECT id FROM inbound_tasks WHERE purchase_order_id=?', [poId])
       for (const t of tasks) {
+        await safe('inbound_task_void_verifications', 'DELETE FROM inbound_task_void_verifications WHERE task_id=?', [t.id])
         await safe('inbound_task_events', 'DELETE FROM inbound_task_events WHERE task_id=?', [t.id])
         await safe('inventory_logs', "DELETE FROM inventory_logs WHERE ref_type='inbound_task' AND ref_id=?", [t.id])
         const containers = await dbQuery(pool, 'SELECT id FROM inventory_containers WHERE inbound_task_id=?', [t.id])

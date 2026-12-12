@@ -6,6 +6,8 @@
  * 展示该分拣格的未取货明细、已拿货未放入分拣格的明细（含拣货人）以及已放入分拣格的明细。
  */
 import { useState } from 'react'
+import { usePdaWriteAccess } from '@/hooks/usePdaWriteAccess'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { CheckCircle2, ClipboardList, Clock, User } from 'lucide-react'
@@ -36,6 +38,9 @@ function formatShortTime(value: string | null | undefined): string {
 
 export default function PdaSortBinDetailPage() {
   const navigate = useNavigate()
+  const canSort = usePdaWriteAccess(PERMISSIONS.WAREHOUSE_TASK_SORT)
+  const canCheck = usePdaWriteAccess(PERMISSIONS.WAREHOUSE_TASK_CHECK)
+  const canPack = usePdaWriteAccess(PERMISSIONS.WAREHOUSE_TASK_PACK)
   const { binId: rawBinId } = useParams<{ binId: string }>()
   const binId = Number(rawBinId) || 0
   const [tab, setTab] = useState<SectionTab>('all')
@@ -45,7 +50,8 @@ export default function PdaSortBinDetailPage() {
     queryFn: () => getSortingBinDetailApi(binId),
     enabled: binId > 0,
     refetchOnMount: 'always',
-    refetchOnWindowFocus: false,
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
   })
 
   const bin = data?.bin
@@ -301,16 +307,16 @@ export default function PdaSortBinDetailPage() {
       {task && (task.status === WT_STATUS.PICKING || task.status === WT_STATUS.SORTING || task.status === WT_STATUS.CHECKING || task.status === WT_STATUS.PACKING) && (
         <PdaBottomBar>
           {(task.status === WT_STATUS.PICKING || task.status === WT_STATUS.SORTING) ? (
-            <Button size="pda" className="w-full" onClick={() => navigate(`/pda/sort?taskId=${task.id}`)}>
-              去分拣复核本单 →
+            <Button size="pda" className="w-full" onClick={() => navigate('/pda/sort?mode=sort')}>
+              {canSort ? '去分拣入格' : '查看分拣进度'} →
             </Button>
           ) : task.status === WT_STATUS.CHECKING ? (
             <Button size="pda" className="w-full" onClick={() => navigate(`/pda/sort?mode=check&taskId=${task.id}`)}>
-              去复核确认 →
+              {canCheck ? '去复核确认' : '查看复核进度'} →
             </Button>
           ) : (
             <Button size="pda" className="w-full" onClick={() => navigate(`/pda/pack/${task.id}`)}>
-              去打包本单 →
+              {canPack ? '去打包本单' : '查看装箱进度'} →
             </Button>
           )}
         </PdaBottomBar>

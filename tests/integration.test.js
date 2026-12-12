@@ -10,7 +10,7 @@
  *      （收货/上架走 PDA 会话；上架时 syncStockFromContainers 同步库存缓存）
  *   2. 库存预占：销售单 → 占用库存(reserve) → 释放(release)，校验 reserved 与 stock_reservations
  *   3. 调拨：创建 → 确认 → 执行，校验源/目标仓库库存与目标容器
- *   4. 盘点（盘盈）：创建 → 填实盘 → 提交，校验库存与盘盈容器
+ *   4. 盘点（盘盈）：创建 → PDA 扫码建标并复扫 → ERP 确认 → PDA 落账，校验库存与盘盈容器
  *   5. 采购退货 / 销售退货：创建 → 确认 → 执行，校验库存出/入
  *   6. 混合采购单收货订单：一张收货单合并 2 个采购单的明细 → PDA 收货/上架 → 审核，
  *      校验每个采购单各自的应付结算金额与自动完成状态（回归测试，防止混单场景下
@@ -187,7 +187,7 @@ async function main() {
     )
     log.assert('调拨前存在可用源容器', !!srcContainerRow, JSON.stringify(srcContainerRow))
     const splitResp = await http.post(`/api/inventory/containers/${srcContainerRow.id}/split-cases`, {
-      token, json: { perBoxQty: TRANSFER_QTY, boxCount: 1 },
+      token: ctx.warehouseToken, headers: ctx.pdaHeaders({ 'X-Request-Key': randomRef('integ-split-cases') }), json: { perBoxQty: TRANSFER_QTY, boxCount: 1 },
     })
     await expectOk(log, splitResp, '拆分出调拨用整箱容器成功')
     const transferContainerBarcode = splitResp.data?.data?.created?.[0]?.barcode
@@ -253,9 +253,7 @@ async function main() {
     const qtyBeforeCheck = (await stockQty(pool, product.id, warehouse.id)).quantity
     const checkCreate = await http.post('/api/stockcheck', {
       token,
-      // 循环抽盘只圈定本用例商品：全盘会把共享仓库里其它商品（含别的用例遗留的序列号管控商品）
-      // 一并拉进单里，而序列号商品的实盘数只能由 PDA 逐台扫码派生、不接受手填（C-full），
-      // 全盘写法会因此被守卫拦下。抽盘让本用例自足、不受同库其它数据影响。
+      // 只抽盘本轮独立商品，避免把共享仓库内其他商品当成漏扫。
       json: {
         warehouseId: Number(warehouse.id), warehouseName: warehouse.name, remark: randomRef('integ-check'),
         checkType: 2, scopeType: 'manual', scopeValue: 'integration', productIds: [Number(product.id)],
@@ -263,23 +261,45 @@ async function main() {
     })
     log.assert('创建盘点单成功(201)', checkCreate.status === 201 && !!checkCreate.data?.data?.id, `status=${checkCreate.status}`)
     const checkId = Number(checkCreate.data?.data?.id)
-    const checkDetail = await http.get(`/api/stockcheck/${checkId}`, { token })
+    const checkPath = `/api/stockcheck/${checkId}`
+    const pda = { token: ctx.warehouseToken, headers: ctx.pdaHeaders() }
+    const checkDetail = await http.get(`${checkPath}/scan-items`, pda)
+    await expectOk(log, checkDetail, 'PDA 读取盘点单与实盘版本')
     const checkItems = checkDetail.data?.data?.items || []
     const targetItem = checkItems.find(i => Number(i.productId) === Number(product.id))
-    log.assert('盘点单含目标商品', !!targetItem, JSON.stringify(checkItems).slice(0, 300))
-    if (targetItem) {
-      // submit 要求所有明细都已填写实盘数；共享仓库内的其它商品按账面填写（差异为 0，不调整）
-      const payload = checkItems.map(i => ({
-        id: Number(i.id),
-        actualQty: Number(i.productId) === Number(product.id)
-          ? Number(i.bookQty) + CHECK_SURPLUS_QTY
-          : Number(i.bookQty),
-      }))
-      await expectOk(log, await http.put(`/api/stockcheck/${checkId}/items`, { token, json: { items: payload } }), '填写实盘数量成功')
-      await expectOk(log, await http.post(`/api/stockcheck/${checkId}/submit`, { token }), '盘点提交成功')
-    }
+    log.assert('盘点单仅含目标商品', checkItems.length === 1 && !!targetItem, JSON.stringify(checkItems).slice(0, 300))
+    const boxes = await dbQuery(pool,
+      'SELECT barcode, remaining_qty FROM inventory_containers WHERE product_id=? AND warehouse_id=? AND status=1 AND deleted_at IS NULL AND locked_by_task_id IS NULL ORDER BY id',
+      [product.id, warehouse.id])
+    const scan = await http.post(`${checkPath}/items/${targetItem.id}/scan`, {
+      token: ctx.warehouseToken, headers: ctx.pdaHeaders({ 'X-Request-Key': randomRef('integ-scan') }),
+      json: {
+        expectedFormalVersion: targetItem.formalVersion,
+        scans: boxes.map(box => ({ barcode: box.barcode, countedQty: Number(box.remaining_qty) })),
+      },
+    })
+    await expectOk(log, scan, 'PDA 扫描在库条码')
+    log.assert('原箱实盘与盘前数量一致', scan.data.data.actualQty === qtyBeforeCheck)
+    const register = await http.post(`${checkPath}/items/${targetItem.id}/surplus`, {
+      ...pda, json: { locationId: location.id, qty: CHECK_SURPLUS_QTY },
+    })
+    await expectOk(log, register, 'PDA 登记盘盈并建标')
+    const surplus = register.data.data
+    log.assert('实盘数包含盘盈数量', surplus.actualQty === qtyBeforeCheck + CHECK_SURPLUS_QTY)
+    const unconfirmed = await http.post(`${checkPath}/request-approval`, { ...pda, json: {} })
+    log.assert('未复扫盘盈条码禁止提审', unconfirmed.status === 409 && unconfirmed.data.code === 'STOCKCHECK_SURPLUS_UNCONFIRMED')
+    await expectOk(log, await http.post(`${checkPath}/surplus/${surplus.surplusId}/confirm-barcode`, {
+      ...pda, json: { barcode: surplus.barcode },
+    }), 'PDA 复扫盘盈条码')
+    await expectOk(log, await http.post(`${checkPath}/request-approval`, { ...pda, json: {} }), 'PDA 提交盘点结果')
+    await expectOk(log, await http.post(`${checkPath}/approve-diff`, { token, json: {} }), 'ERP 确认盘点结果')
+    log.assert('审批通过尚未落账，库存不变', (await stockQty(pool, product.id, warehouse.id)).quantity === qtyBeforeCheck
+      && (await containerSum(pool, product.id, warehouse.id)) === qtyBeforeCheck)
+    const submit = { token: ctx.warehouseToken, headers: ctx.pdaHeaders({ 'X-Request-Key': randomRef('integ-submit') }), json: {} }
+    await expectOk(log, await http.post(`${checkPath}/submit`, submit), 'PDA 执行盘点落账')
+    await expectOk(log, await http.post(`${checkPath}/submit`, submit), '同键重放盘点回执')
     log.assert(`盘点后 quantity = ${qtyBeforeCheck + CHECK_SURPLUS_QTY}`, (await stockQty(pool, product.id, warehouse.id)).quantity === qtyBeforeCheck + CHECK_SURPLUS_QTY)
-    const checkContainer = await dbQuery(pool, "SELECT remaining_qty FROM inventory_containers WHERE product_id=? AND warehouse_id=? AND source_ref_type='stockcheck' ORDER BY id DESC LIMIT 1", [product.id, warehouse.id])
+    const checkContainer = await dbQuery(pool, "SELECT remaining_qty FROM inventory_containers WHERE product_id=? AND warehouse_id=? AND source_ref_type='stockcheck_surplus' AND source_ref_id=? AND id=? AND status=1 AND deleted_at IS NULL", [product.id, warehouse.id, checkId, surplus.containerId])
     log.assert(`盘盈生成新容器 remaining=${CHECK_SURPLUS_QTY}`, checkContainer.length > 0 && Number(checkContainer[0].remaining_qty) === CHECK_SURPLUS_QTY, JSON.stringify(checkContainer))
 
     // ── 5. 采购退货（确认后派发 PDA 仓库任务 → 拣货扫码 → 出库）──
@@ -297,7 +317,9 @@ async function main() {
       [product.id, warehouse.id],
     )
     log.assert('采购退货前存在可用源容器', !!prSrcContainer, JSON.stringify(prSrcContainer))
-    const prSplitResp = await http.post(`/api/inventory/containers/${prSrcContainer.id}/split`, { token, json: { qty: PR_QTY } })
+    const prSplitResp = await http.post(`/api/inventory/containers/${prSrcContainer.id}/split`, {
+      token: ctx.warehouseToken, headers: ctx.pdaHeaders({ 'X-Request-Key': randomRef('integ-split') }), json: { qty: PR_QTY },
+    })
     await expectOk(log, prSplitResp, '拆分出采购退货用容器成功')
     const prContainerId = prSplitResp.data?.data?.newContainerId
     const prContainerBarcode = prSplitResp.data?.data?.newBarcode
@@ -336,6 +358,16 @@ async function main() {
     await expectOk(log, prScanResp, 'PDA 拣货扫码成功')
     await expectOk(log, await http.put(`/api/warehouse-tasks/${prTaskId}/ready`, { token, headers: ctx.pdaHeaders() }), '拣货收口成功（采购退货直接跳至待出库）')
     await expectOk(log, await uploadSmokeShipPhoto(http, prTaskId, { token, headers: ctx.pdaHeaders() }), 'PDA 上传出库留证照片成功')
+    // 从散件盒拣出的货有独立取货标，出库须按任务锁定的实物逐箱核对。
+    const prDetail = await http.get(`/api/warehouse-tasks/${prTaskId}`, pda)
+    await expectOk(log, prDetail, 'PDA 获取采购退货出库明细')
+    const lockedBarcodes = prDetail.data.data.lockedBarcodes
+    log.assert('采购退货任务锁定本次拣出的货物', lockedBarcodes.length === 1)
+    for (const barcode of lockedBarcodes) {
+      await expectOk(log, await http.post(`/api/warehouse-tasks/${prTaskId}/verify-return-barcode`, {
+        ...pda, json: { barcode },
+      }), 'PDA 核实采购退货条码')
+    }
     await expectOk(log, await http.put(`/api/warehouse-tasks/${prTaskId}/ship`, { token, headers: ctx.pdaHeaders() }), 'PDA 出库成功')
     log.assert(`采购退货后 quantity = ${qtyBeforePR - PR_QTY}`, (await stockQty(pool, product.id, warehouse.id)).quantity === qtyBeforePR - PR_QTY)
     // ★ 决策2：采购退货冲减应付后，confirm_status 被打回 0（金额已变，须财务重新确认才能再付款）

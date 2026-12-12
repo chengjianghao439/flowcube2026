@@ -8,7 +8,7 @@
  * 还原整件沿原盒资源回执；I→B 普通拆分按来源ID绑定稳定键，并冻结原账号、
  * 服务器和完整载荷。未决结果只能主动核对或经新鲜未找到结果按原键原内容重试。
  */
-import { useId, useCallback, useEffect, useMemo, useState } from 'react'
+import { useId, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Scissors } from 'lucide-react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useMutation } from '@tanstack/react-query'
@@ -45,6 +45,7 @@ import { PERMISSIONS } from '@/lib/permission-codes'
 import { plasticReadContext, usePdaPlasticReadGuard } from '@/hooks/usePdaPlasticReadGuard'
 import { usePdaSplitRecovery } from '@/hooks/usePdaSplitRecovery'
 import { formatPdaActionError, formatPdaInventoryError } from '@/utils/displayFormatters'
+import { isComposingKey, pdaQuantityInput } from '@/lib/pdaInput'
 import { quantityInputError, roundQuantity } from '@/lib/qtyStep'
 
 type Mode = 'repack' | 'split' | 'cases'
@@ -56,6 +57,8 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
   const fieldId = useId()
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
+  const scanPrompt = fixedMode === 'repack' ? '扫散件盒码（B）'
+    : fixedMode ? '扫整件库存码（I）' : '扫描散件盒或库存条码'
   const preferCases = fixedMode === 'cases' || (!fixedMode && searchParams.get('target') === 'cases')
   const { flash, ok, err } = usePdaFeedback()
   const { can } = usePdaRole()
@@ -77,6 +80,8 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
   // 逐箱清单：人工按每箱不同数量填（空格/逗号分隔），与「等量快捷」二选一
   const [repackMode, setRepackMode] = useState<'quick' | 'list'>('quick')
   const [itemsStr, setItemsStr] = useState('')
+  const listInput = useRef<HTMLInputElement>(null)
+  const [allowDecimal, setAllowDecimal] = useState(true)
   const [printLabel, setPrintLabel] = useState(true)
   const [dimension, setDimension] = useState<{ productId: number; warehouseId: number } | null>(null)
   const [lastConfirmBatch, setLastConfirmBatch] = useState<{
@@ -228,6 +233,7 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
       setProductName(d.productName)
       setProductHint(`${d.productName}（${d.productCode}）`)
       setRemaining(d.remainingQty)
+      setAllowDecimal(d.allowDecimalQty !== false)
       setQtyStr('1')
       setPerBoxQty('1')
       setBoxCount(nextMode === 'cases' ? '2' : '1')
@@ -320,7 +326,7 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
       const tokens = itemsStr.split(/[\s,，]+/).filter(Boolean)
       if (!tokens.length) { err('请填写逐箱数量'); return }
       for (const token of tokens) {
-        const tokenErr = quantityInputError(token)
+        const tokenErr = quantityInputError(token, !allowDecimal)
         if (tokenErr) { err(`逐箱数量「${token}」${tokenErr}`); return }
       }
       const list = tokens.map(Number)
@@ -329,7 +335,7 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
       if (sum > remaining) { err(`合计 ${sum} 超过盒内余量 ${remaining}`); return }
       body = { items: list }
     } else {
-      const perErr = quantityInputError(perBoxQty)
+      const perErr = quantityInputError(perBoxQty, !allowDecimal)
       if (perErr) { err(`每箱数量${perErr}`); return }
       const per = Number(perBoxQty)
       const cnt = Number(boxCount)
@@ -354,7 +360,7 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
     } catch (e) {
       err(formatPdaActionError(e, '还原整件未提交成功'))
     }
-  }, [active, contextCurrent, canExecute, boxId, barcode, repackMode, itemsStr, perBoxQty, boxCount, remaining, repackAction, err])
+  }, [active, contextCurrent, canExecute, boxId, barcode, allowDecimal, repackMode, itemsStr, perBoxQty, boxCount, remaining, repackAction, err])
 
   const submitSplitCases = useCallback(async () => {
     if (!active || !contextCurrent || !canExecute || !boxId) return
@@ -363,7 +369,7 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
       const tokens = itemsStr.split(/[\s,，]+/).filter(Boolean)
       if (!tokens.length) { err('请填写逐箱数量'); return }
       for (const token of tokens) {
-        const tokenErr = quantityInputError(token)
+        const tokenErr = quantityInputError(token, !allowDecimal)
         if (tokenErr) { err(`逐箱数量「${token}」${tokenErr}`); return }
       }
       const list = tokens.map(Number)
@@ -373,7 +379,7 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
       if (sum === remaining && list.length === 1) { err('单箱全量拆出与原箱一致，请拆成至少 2 箱'); return }
       body = { items: list, printLabel: true }
     } else {
-      const perErr = quantityInputError(perBoxQty)
+      const perErr = quantityInputError(perBoxQty, !allowDecimal)
       if (perErr) { err(`每箱数量${perErr}`); return }
       const per = Number(perBoxQty)
       const cnt = Number(boxCount)
@@ -397,7 +403,7 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
     } catch (e) {
       err(formatPdaActionError(e, '拆箱未提交成功'))
     }
-  }, [active, contextCurrent, canExecute, boxId, barcode, repackMode, itemsStr, perBoxQty, boxCount, remaining, splitCasesAction, err])
+  }, [active, contextCurrent, canExecute, boxId, barcode, allowDecimal, repackMode, itemsStr, perBoxQty, boxCount, remaining, splitCasesAction, err])
 
   // 原拆分快照恢复不取当前库存、不自动POST。残缺快照只提供查询入口。
   useEffect(() => {
@@ -411,7 +417,7 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
   }, [splitAction.records, boxId, fixedMode])
   const submitSplit = async () => {
     if (!active || !contextCurrent || !canExecute || !boxId || !barcode || !dimension) return
-    const qtyErr = quantityInputError(qtyStr)
+    const qtyErr = quantityInputError(qtyStr, !allowDecimal)
     if (qtyErr) { err(`拆分数量${qtyErr}`); return }
     const qty = Number(qtyStr)
     if (!Number.isFinite(qty) || qty <= 0 || qty >= remaining) { err('拆分数量须大于0且小于剩余数量'); return }
@@ -490,7 +496,21 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
   const perNum = Number(perBoxQty)
   const cntNum = Number(boxCount)
   const estTotal = Number.isFinite(perNum) && Number.isInteger(cntNum) && perNum > 0 && cntNum > 0 ? Math.round(perNum * cntNum * 100) / 100 : 0
-  const listQtys = itemsStr.split(/[\s,，]+/).filter(Boolean).map(Number).filter((v) => Number.isFinite(v) && v > 0)
+  const listTokens = itemsStr.split(/[\s,，]+/).filter(Boolean)
+  const listQtys = listTokens.map(Number).filter(v => Number.isFinite(v) && v > 0)
+  const listLocked = mode === 'repack' ? repackLocked : casesLocked
+  const nextBox = () => {
+    const input = listInput.current
+    if (!input || listLocked) return
+    // 数字键盘不一定有逗号或空格。保留整串粘贴，下一箱只追加一个分隔符。
+    const invalid = listTokens.find(token => quantityInputError(token, !allowDecimal) || Number(token) <= 0)
+    if (invalid) {
+      err(`逐箱数量「${invalid}」${quantityInputError(invalid, !allowDecimal) ?? '须大于 0'}`)
+      return
+    }
+    input.setSelectionRange(input.value.length, input.value.length)
+    if (listTokens.length && !/[\s,，]$/.test(itemsStr)) setItemsStr(itemsStr + ' ')
+  }
   const listCount = listQtys.length
   const listSum = Math.round(listQtys.reduce((a, b) => a + b, 0) * 100) / 100
 
@@ -566,7 +586,7 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
             <p className="text-xs text-muted-foreground">
               作业方向：<span className="font-semibold text-foreground">{mode === 'repack' ? '还原整件（盒 → 整件码）' : mode === 'cases' ? '拆成多个小箱（大箱 → 多小箱 I 码）' : '拆出散件盒（整件 → 盒）'}</span>
             </p>
-            {!fixedMode && mode !== 'repack' && (
+            {!fixedMode && !preferCases && mode !== 'repack' && (
               <PdaSegmentedControl
                 value={mode}
                 onChange={(v) => setMode(v)}
@@ -597,15 +617,15 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
 
                 {repackMode === 'quick' ? (
                   <>
-                    <div className="flex gap-2">
-                      <div className="flex-1 space-y-1">
+                    <div data-pda-quantity-group className="flex gap-2">
+                      <div className="min-w-0 flex-1 space-y-1">
                         <label htmlFor={`${fieldId}-per-box`} className="text-xs text-muted-foreground">每箱数量</label>
-                        <Input id={`${fieldId}-per-box`} data-scanner-manual="true" quantity type="number" inputMode="decimal" min={0.01} value={perBoxQty} disabled={mode === 'repack' ? repackLocked : casesLocked}
+                        <Input id={`${fieldId}-per-box`} quantity {...pdaQuantityInput(allowDecimal, true)} min={allowDecimal ? 0.01 : 1} value={perBoxQty} disabled={mode === 'repack' ? repackLocked : casesLocked}
                           onChange={e => setPerBoxQty(e.target.value)} className="min-h-11 font-mono text-lg tabular-nums" />
                       </div>
                       <div className="flex-1 space-y-1">
                         <label htmlFor={`${fieldId}-box-count`} className="text-xs text-muted-foreground">箱数</label>
-                        <Input id={`${fieldId}-box-count`} data-scanner-manual="true" quantity type="number" inputMode="numeric" min={1} max={100} step={1} value={boxCount} disabled={mode === 'repack' ? repackLocked : casesLocked}
+                        <Input id={`${fieldId}-box-count`} quantity {...pdaQuantityInput(false)} min={1} max={100} value={boxCount} disabled={mode === 'repack' ? repackLocked : casesLocked}
                           onChange={e => setBoxCount(e.target.value)} className="min-h-11 font-mono text-lg tabular-nums" />
                       </div>
                     </div>
@@ -618,9 +638,32 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
                 ) : (
                   <>
                     <div className="space-y-1">
-                      <label htmlFor={`${fieldId}-box-list`} className="text-xs text-muted-foreground">逐箱数量（空格或逗号分隔，每箱可不同）</label>
-                      <Input id={`${fieldId}-box-list`} data-scanner-manual="true" type="text" inputMode="text" value={itemsStr} disabled={mode === 'repack' ? repackLocked : casesLocked}
-                        onChange={e => setItemsStr(e.target.value)} placeholder="如 25 25 25 25" className="min-h-11 font-mono text-lg tabular-nums" />
+                      <label htmlFor={`${fieldId}-box-list`} className="text-xs text-muted-foreground">逐箱数量（也可粘贴空格或逗号分隔的清单）</label>
+                      <div className="flex gap-2">
+                        <Input
+                          ref={listInput}
+                          id={`${fieldId}-box-list`}
+                          type="text"
+                          inputMode={allowDecimal ? 'decimal' : 'numeric'}
+                          autoComplete="off"
+                          enterKeyHint="next"
+                          value={itemsStr}
+                          disabled={listLocked}
+                          onChange={e => setItemsStr(e.target.value)}
+                          onKeyDown={e => {
+                            if (e.key !== 'Enter' || isComposingKey(e)) return
+                            e.preventDefault()
+                            if (!e.repeat) nextBox()
+                          }}
+                          placeholder="如 25 20 15"
+                          className="min-h-11 min-w-0 flex-1 font-mono text-lg tabular-nums"
+                        />
+                        <Button type="button" variant="outline" className="min-h-11 shrink-0 px-3"
+                          disabled={listLocked || listTokens.length === 0}
+                          onMouseDown={e => e.preventDefault()} onClick={nextBox}>
+                          下一箱
+                        </Button>
+                      </div>
                     </div>
                     <p className="text-xs text-muted-foreground tabular-nums">
                       共 <span className="font-semibold text-foreground">{listCount}</span> 箱，合计
@@ -639,7 +682,7 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
               <>
                 <div className="space-y-1">
                   <label htmlFor={`${fieldId}-split-qty`} className="text-xs text-muted-foreground">拆分数量</label>
-                  <Input id={`${fieldId}-split-qty`} data-scanner-manual="true" quantity type="number" inputMode="decimal" min={0.01} max={Math.max(0, roundQuantity(remaining - 0.01))}
+                  <Input id={`${fieldId}-split-qty`} quantity {...pdaQuantityInput(allowDecimal)} min={allowDecimal ? 0.01 : 1} max={Math.max(0, roundQuantity(remaining - (allowDecimal ? 0.01 : 1)))}
                     value={qtyStr} disabled={splitAction.blocked} onChange={e => setQtyStr(e.target.value)} className="min-h-11 font-mono text-lg tabular-nums" />
                 </div>
                 <label className="flex min-h-11 items-center gap-2 text-sm">
@@ -665,7 +708,7 @@ export default function PdaSplitPage({ fixedMode, active = true, onBack, onWorkS
 
       {step === 'scan' && !lastConfirmBatch && (
         <PdaBottomBar>
-          <PdaScanner onScan={handleScan} placeholder="扫描散件盒或库存条码" busy={loadMut.isPending} disabled={!active || !canExecute || loadMut.isPending || splitAction.blocked || repackAction.submitBlocked || splitCasesAction.submitBlocked} />
+          <PdaScanner onScan={handleScan} placeholder={scanPrompt} busy={loadMut.isPending} disabled={!active || !canExecute || loadMut.isPending || splitAction.blocked || repackAction.submitBlocked || splitCasesAction.submitBlocked} />
         </PdaBottomBar>
       )}
 

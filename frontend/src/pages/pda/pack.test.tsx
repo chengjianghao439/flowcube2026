@@ -221,6 +221,7 @@ vi.mock('@/components/pda/PdaScanner', () => ({
   },
 }))
 
+import { useAuthStore } from '@/store/authStore'
 import PdaPackPage from './pack'
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
@@ -289,6 +290,7 @@ afterEach(() => {
   act(() => root?.unmount())
   root = undefined
   container?.remove()
+  useAuthStore.setState({ user: null })
   vi.clearAllMocks()
 })
 
@@ -788,6 +790,23 @@ test('未选择任务时仍能核对旧箱回执', async () => {
   expect(back?.textContent).toContain('← 工作台')
   await act(async () => back.click())
   expect(container.textContent).toBe('我的工作台')
+})
+
+test('普通仓员直达待装箱任务时只读，即便缓存有装箱权限也不建箱或显示扫码入口', async () => {
+  useAuthStore.setState({ user: {
+    id: 8, username: 'picker', realName: '仓员', roleId: 7, roleCode: 'preset_warehouse_operator', roleName: '仓库作业员',
+    permissions: ['pda.warehouse.execute', 'warehouse.task.view', 'warehouse.task.pack'],
+  } })
+  st.customPackages = []
+  st.customTaskItems = [
+    { id: 1, productId: 101, productCode: 'P000005', productName: '测试商品', unit: '箱', requiredQty: 4, pickedQty: 4, checkedQty: 4 },
+  ]
+  mount()
+  await flush()
+  expect(container.textContent).toContain('只读查看')
+  expect(container.textContent).toContain('待装 4 箱')
+  expect(st.createCalls).toBe(0)
+  expect(st.scannerOnScan).toBeNull()
 })
 
 test('双页签装箱页：无进行中箱且有未装明细时自动新建一箱，并同时展示已装/未装明细', async () => {

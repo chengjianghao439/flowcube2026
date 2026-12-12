@@ -76,7 +76,7 @@ async function main() {
   }
 
   const fillReq = (boxId, sourceContainerId, k) =>
-    http.post(`/api/plastic-boxes/${boxId}/fill`, { token, headers: { 'X-Request-Key': k }, json: { sourceContainerId } })
+    http.post(`/api/plastic-boxes/${boxId}/fill`, { token: ctx.warehouseToken, headers: pdaHeaders({ 'X-Request-Key': k }), json: { sourceContainerId } })
 
   /** 本套件自建的销售夹具：**逐笔登记**，结束时按 ID 合法取消/归还（不靠前缀事后全扫） */
   const createdSales = []
@@ -133,8 +133,8 @@ async function main() {
 
   const checkScan = (taskId, barcode, k) =>
     http.post('/api/scan-logs/check', {
-      token,
-      headers: { ...pdaHeaders(), ...(k ? { 'X-Request-Key': k } : {}) },
+      token: ctx.reviewerToken,
+      headers: { ...ctx.reviewerPdaHeaders(), ...(k ? { 'X-Request-Key': k } : {}) },
       json: { taskId, barcode },
     })
 

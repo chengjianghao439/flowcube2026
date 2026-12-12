@@ -26,6 +26,22 @@ export interface FlashState {
   msg:  string
 }
 
+// ── 页面级 PdaFlash 触发通知（用于立即收起 PdaGlobalFlash，确保同屏只出现一条横幅）──
+const localFlashListeners = new Set<() => void>()
+
+export function subscribePdaLocalFlash(listener: () => void): () => void {
+  localFlashListeners.add(listener)
+  return () => {
+    localFlashListeners.delete(listener)
+  }
+}
+
+function notifyPdaLocalFlash() {
+  for (const listener of localFlashListeners) {
+    listener()
+  }
+}
+
 // ── 广播视觉反馈（供底部 PdaScanner 同步瞬时绿/红边框脉冲）──────────────────
 function emitScanFeedback(type: 'ok' | 'err') {
   if (typeof window === 'undefined') return
@@ -58,6 +74,7 @@ export function usePdaFeedback(options: {
   }, [])
 
   function show(type: FlashState['type'], msg: string, ms: number) {
+    notifyPdaLocalFlash()
     if (timerRef.current) clearTimeout(timerRef.current)
     setFlash({ type, msg })
     timerRef.current = ms > 0 ? setTimeout(() => setFlash(null), ms) : null

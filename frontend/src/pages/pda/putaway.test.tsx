@@ -102,6 +102,7 @@ afterEach(async () => {
 
 test('收货中已收容器可以原扫码上架，仍能继续收货', async () => {
   await mountPage(TASK)
+  expect(host.textContent).toContain('上架列表')
   expect(host.textContent).toContain('扫描库存条码')
   await scan('I000917')
   await scan('R000804')
@@ -305,7 +306,8 @@ test('上架请求结果未知时保留原箱和库位步骤', async () => {
 test('上架页展示本单进度与待上架条码清单', async () => {
   await mountPage({ ...TASK, status: 3 })
   await vi.waitFor(() => {
-    expect(host.textContent).toContain('已上架 1 / 共 2 箱')
+    expect(host.textContent).toContain('本单上架进度')
+    expect(host.textContent).toContain('1/2 (50%)')
     expect(host.textContent).toContain('待上架条码清单（1）')
     expect(host.textContent).toContain('I000917')
   })

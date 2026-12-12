@@ -1,7 +1,13 @@
 const racksService = require('./racks.service')
+const rackBindingsService = require('./rack-bindings.service')
 const { successResponse } = require('../../utils/response')
 
 const scopeOf = (req) => req.user?.warehouseIds ?? null
+const operatorOf = (req) => ({
+  userId: req.user?.userId ?? null,
+  username: req.user?.username ?? null,
+  realName: req.user?.realName ?? null,
+})
 
 async function list(req, res, next) {
   try {
@@ -103,4 +109,64 @@ async function scanHint(req, res, next) {
   } catch (err) { next(err) }
 }
 
-module.exports = { list, listActive, detail, create, update, remove, printLabel, scanHint }
+async function resolveBindingTarget(req, res, next) {
+  try {
+    const data = await rackBindingsService.resolveTarget(req.query.code, {
+      scopeWarehouseIds: scopeOf(req),
+      pdaWarehouseId: req.pda?.warehouseId ?? null,
+    })
+    return successResponse(res, data, '查询成功')
+  } catch (err) { next(err) }
+}
+
+async function listBindings(req, res, next) {
+  try {
+    const data = await rackBindingsService.listBindings({
+      productId: req.query.productId ? parseInt(req.query.productId, 10) : null,
+      rackId: req.query.rackId ? parseInt(req.query.rackId, 10) : null,
+      locationId: req.query.locationId ? parseInt(req.query.locationId, 10) : null,
+      warehouseId: req.query.warehouseId ? parseInt(req.query.warehouseId, 10) : null,
+      scopeWarehouseIds: scopeOf(req),
+      pdaWarehouseId: req.pda?.warehouseId ?? null,
+    })
+    return successResponse(res, data, '查询成功')
+  } catch (err) { next(err) }
+}
+
+async function createBinding(req, res, next) {
+  try {
+    const data = await rackBindingsService.bindProductToRack(req.body, operatorOf(req), {
+      scopeWarehouseIds: scopeOf(req),
+      pdaWarehouseId: req.pda?.warehouseId ?? null,
+    })
+    const msg = data.alreadyBound
+      ? (data.promotedToPrimary ? '已设为主货架绑定' : '该商品已绑定至此位置')
+      : '商品货架绑定成功'
+    return successResponse(res, data, msg, data.alreadyBound ? 200 : 201)
+  } catch (err) { next(err) }
+}
+
+async function setPrimaryBinding(req, res, next) {
+  try {
+    const data = await rackBindingsService.setPrimaryBinding(parseInt(req.params.bindingId, 10), operatorOf(req), {
+      scopeWarehouseIds: scopeOf(req),
+      pdaWarehouseId: req.pda?.warehouseId ?? null,
+    })
+    return successResponse(res, data, '已设为主货架')
+  } catch (err) { next(err) }
+}
+
+async function deleteBinding(req, res, next) {
+  try {
+    const data = await rackBindingsService.unbindProduct(parseInt(req.params.bindingId, 10), operatorOf(req), {
+      scopeWarehouseIds: scopeOf(req),
+      pdaWarehouseId: req.pda?.warehouseId ?? null,
+    })
+    return successResponse(res, data, '已解除绑定')
+  } catch (err) { next(err) }
+}
+
+module.exports = {
+  list, listActive, detail, create, update, remove, printLabel, scanHint,
+  resolveBindingTarget, listBindings, createBinding, setPrimaryBinding, deleteBinding,
+}

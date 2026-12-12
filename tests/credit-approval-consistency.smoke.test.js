@@ -202,7 +202,7 @@ async function main() {
         await pool.query('UPDATE sale_order_items SET unit_price=unit_price-1 WHERE id=?',[itemId]);assert.equal(await svc.hasApprovedOverride(orderId,await current()),id)
       } finally {c.release()}
     })
-    await check('普通仓管通过真实作业接口部分出库，余量和应收守恒',async()=>{
+    await check('仓管拣货、复核员复核装箱、仓管部分出库，余量和应收守恒',async()=>{
       const [[warehouseRole]]=await pool.query("SELECT id FROM sys_roles WHERE id=2 AND BINARY code=BINARY 'warehouse'")
       assert.ok(warehouseRole, '认可岗位基线必须包含ID2 warehouse')
       const worker=await user('Warehouse',0,warehouseRole.id)
@@ -219,15 +219,25 @@ async function main() {
       const container=seededContainers[0]
       expectStatus(await http.post('/api/scan-logs',{token:worker.token,headers,json:{taskId,itemId:line.id,containerId:container.containerId,barcode:container.barcode,productId:product.insertId,qty:1,scanMode:'整件'}}),201)
       expectStatus(await http.put(`/api/warehouse-tasks/${taskId}/ready`,{token:worker.token,headers}),200)
+      const [[sortTask]]=await pool.query('SELECT sorting_bin_id FROM warehouse_tasks WHERE id=?',[taskId])
+      if(!sortTask.sorting_bin_id) {
+        // 早先排队的任务可能已占用派单前准备的分拣格。
+        await pool.query('INSERT INTO sorting_bins (warehouse_id,code) VALUES (?,?)',[ctx.warehouse.id,ref+'B'])
+        expectStatus(await http.post(`/api/warehouse-tasks/${taskId}/assign-sorting-bin`,{
+          token:adminToken,headers:{'X-Request-Key':ref+'bin'},json:{},
+        }),200)
+      }
       expectStatus(await http.put(`/api/warehouse-tasks/${taskId}/sort-done`,{token:worker.token,headers,json:{}}),200)
-      expectStatus(await http.post('/api/scan-logs/check',{token:worker.token,headers,json:{taskId,barcode:container.barcode}}),201)
-      const pkg=await http.post('/api/packages',{token:worker.token,headers,json:{warehouseTaskId:taskId}});expectStatus(pkg,200)
+      const packer={token:ctx.reviewerToken,headers:ctx.reviewerPdaHeaders({'X-Request-Key':ref+'review'})}
+      expectStatus(await http.post('/api/scan-logs/check',{token:worker.token,headers,json:{taskId,barcode:container.barcode}}),403)
+      expectStatus(await http.post('/api/scan-logs/check',{...packer,json:{taskId,barcode:container.barcode}}),201)
+      const pkg=await http.post('/api/packages',{...packer,json:{warehouseTaskId:taskId}});expectStatus(pkg,200)
       const packageId=pkg.data.data.id
-      expectStatus(await http.post(`/api/packages/${packageId}/add-item`,{token:worker.token,headers,json:{productCode:ref,qty:1}}),200)
-      expectStatus(await http.put(`/api/packages/${packageId}/finish`,{token:worker.token,headers}),200)
+      expectStatus(await http.post(`/api/packages/${packageId}/add-item`,{...packer,json:{productCode:ref,qty:1}}),200)
+      expectStatus(await http.put(`/api/packages/${packageId}/finish`,packer),200)
       // Synthetic print acknowledgement, no physical printer evidence.
       await pool.query("UPDATE print_jobs SET status=2 WHERE ref_type='package' AND ref_id=?",[packageId])
-      expectStatus(await http.put(`/api/warehouse-tasks/${taskId}/pack-done`,{token:worker.token,headers}),200)
+      expectStatus(await http.put(`/api/warehouse-tasks/${taskId}/pack-done`,packer),200)
       for(const vr of await verifySmokeTaskPackages(http,pool,taskId,{token:worker.token,headers})) expectStatus(vr,200)
       expectStatus(await uploadSmokeShipPhoto(http,taskId,{token:worker.token,headers}),200)
       const ship=()=>http.put(`/api/warehouse-tasks/${taskId}/ship`,{token:worker.token,headers})

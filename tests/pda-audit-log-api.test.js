@@ -8,6 +8,25 @@ const { workflowScriptReachability } = require('./helpers/workflowScriptReachabi
 const { createFixture, listen, payload } = require('./helpers/pdaAuditLogApiFixture')
 
 for (const kind of ['error', 'undo']) {
+  test(kind + ' 拒绝无效设备、跨仓任务和权限撤回，不写日志', async () => {
+    const f = createFixture(() => assert.fail('拒绝时不得落库'), { taskWarehouse: 9 })
+    const http = await listen(f)
+    try {
+      const send = async (code, headers) => {
+        const response = await http.post(kind, payload(kind, 'VALID'), headers)
+        assert.equal(response.status, 403)
+        assert.equal(response.body.code, code)
+      }
+      await send('PDA_ONLY', { 'x-client': 'erp' })
+      await send('PDA_SESSION_REQUIRED', { 'x-pda-session': 'invalid' })
+      await send('WAREHOUSE_SCOPE_DENIED')
+      const execute = f.grants.pop()
+      await send('PERMISSION_DENIED')
+      f.grants.splice(0, 1, execute)
+      await send('WAREHOUSE_OPERATOR_REQUIRED')
+      assert.equal(f.inserts.length, 0)
+    } finally { await http.close() }
+  })
   for (const character of ['A', '码', '🙂']) {
     test(`${kind}: accepts exactly 64 ${character} characters unchanged`, async () => {
       const f = createFixture(async () => [{ affectedRows: 1 }]), http = await listen(f)

@@ -1,7 +1,14 @@
 import { payloadClient as apiClient } from './client'
 import { desktopLocalPrintRequestHeaders } from '@/lib/desktopLocalPrint'
 import type { PaginatedData, QueryParams } from '@/types'
-import type { Rack, CreateRackParams, UpdateRackParams } from '@/types/racks'
+import type {
+  Rack,
+  CreateRackParams,
+  UpdateRackParams,
+  ProductRackBinding,
+  RackBindingTarget,
+  CreateRackBindingResult,
+} from '@/types/racks'
 
 export async function getRacksApi(
   params: QueryParams & { warehouseId?: number; zone?: string },
@@ -71,4 +78,52 @@ export async function scanRackHintApi(body: {
 }, config?: Parameters<typeof apiClient.post>[2]): Promise<RackScanHintResult> {
   const res = await apiClient.post<RackScanHintResult>('/racks/scan-hint', body, config)
   return res
+}
+
+export async function resolveRackBindingTargetApi(code: string): Promise<RackBindingTarget> {
+  return apiClient.get<RackBindingTarget>('/racks/bindings/resolve-target', {
+    params: { code },
+    skipGlobalError: true,
+    headers: { 'X-Client': 'pda' },
+  })
+}
+
+export async function getRackBindingsApi(params: {
+  productId?: number
+  rackId?: number
+  locationId?: number
+  warehouseId?: number
+}): Promise<ProductRackBinding[]> {
+  return apiClient.get<ProductRackBinding[]>('/racks/bindings', {
+    params,
+    skipGlobalError: true,
+    headers: { 'X-Client': 'pda' },
+  })
+}
+
+export async function createRackBindingApi(body: {
+  rackId: number
+  locationId?: number | null
+  productId?: number
+  scanCode?: string
+  setAsPrimary?: boolean
+}): Promise<CreateRackBindingResult> {
+  return apiClient.post<CreateRackBindingResult>('/racks/bindings', body, {
+    skipGlobalError: true,
+    headers: { 'X-Client': 'pda' },
+  })
+}
+
+export async function setPrimaryRackBindingApi(bindingId: number): Promise<ProductRackBinding> {
+  return apiClient.patch<ProductRackBinding>(`/racks/bindings/${bindingId}/primary`, {}, {
+    skipGlobalError: true,
+    headers: { 'X-Client': 'pda' },
+  })
+}
+
+export async function deleteRackBindingApi(bindingId: number): Promise<{ unboundId: number; promotedBindingId: number | null }> {
+  return apiClient.delete<{ unboundId: number; promotedBindingId: number | null }>(`/racks/bindings/${bindingId}`, {
+    skipGlobalError: true,
+    headers: { 'X-Client': 'pda' },
+  })
 }

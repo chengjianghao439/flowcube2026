@@ -65,7 +65,7 @@ async function getCancelReturnDetail(taskId, scopeWarehouseIds = null) {
   const [containers] = await pool.query(
     `SELECT c.id, c.barcode, c.product_id, c.remaining_qty, c.container_type,
             c.warehouse_id, c.locked_by_task_id, c.status, c.deleted_at,
-            pi.name AS product_name,
+            pi.code AS product_code, pi.name AS product_name, c.unit,
             loc.code AS location_code, loc.zone, loc.aisle, loc.rack, loc.level, loc.position
        FROM inventory_containers c
        LEFT JOIN warehouse_locations loc ON loc.id = c.location_id
@@ -108,7 +108,9 @@ async function getCancelReturnDetail(taskId, scopeWarehouseIds = null) {
       containerId: Number(c.id),
       barcode: c.barcode,
       productId: Number(c.product_id),
+      productCode: c.product_code || null,
       productName: c.product_name || null,
+      unit: c.unit || null,
       qty: Number(c.remaining_qty),
       ...(taskReturnQuantities ? { taskReturnQty:taskReturnQuantities.get(Number(c.id)), remainingQty:Number(c.remaining_qty), quantitySource:'active_pick' } : {}),
       containerKind: Number(c.container_type) === 2 || /^B/i.test(String(c.barcode || ''))

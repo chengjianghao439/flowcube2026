@@ -457,8 +457,8 @@ async function scenarioScanLogCheckReplaySameTask(log, ctx, adminToken) {
   await advanceTaskToStage(ctx, adminToken, { taskId: a.taskId, container: a.container }, 'checking')
   const requestKey = randomRef('check-replay')
   const call = (taskId, container, key) => ctx.http.post('/api/scan-logs/check', {
-    token: adminToken,
-    headers: ctx.pdaHeaders({ 'X-Request-Key': key }),
+    token: ctx.reviewerToken,
+    headers: ctx.reviewerPdaHeaders({ 'X-Request-Key': key }),
     json: { taskId, barcode: container.barcode },
   })
   const first = await call(a.taskId, a.container, requestKey)
@@ -515,7 +515,7 @@ async function scenarioScanLogCheckReplaySameTask(log, ctx, adminToken) {
   // 单键单单据：老客户端上报固定 action、传 scoped action 两种写法都要能还原回执
   const receiptByBase = await ctx.http.get(
     `/api/system/request-status/${encodeURIComponent(requestKey)}?action=scan-log.check`,
-    { token: adminToken },
+    { token: ctx.reviewerToken, headers: ctx.reviewerPdaHeaders() },
   )
   log.assert('★固定 action 仍能查到已变成 <base>.<单据ID> 的回执（断网重连确认路径不断）',
     receiptByBase.status === 200

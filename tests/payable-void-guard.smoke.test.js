@@ -204,8 +204,10 @@ async function main() {
     )
 
     step = 'A:void'
-    const voidResp = await http.post(`/api/inbound-tasks/${A.taskId}/void-receipt`, { token })
-    console.log(`\n[撤回收货] HTTP ${voidResp.status} ${JSON.stringify(voidResp.data).slice(0, 240)}`)
+    const voidResp = await http.post(`/api/inbound-tasks/${A.taskId}/request-void`, {
+      token, json: { reason: '已付款撤回守卫回归' },
+    })
+    console.log(`\n[撤回收货申请] HTTP ${voidResp.status} ${JSON.stringify(voidResp.data).slice(0, 240)}`)
     log.assert(
       '★ 撤回收货被拒绝（409）',
       voidResp.status === 409,
@@ -285,7 +287,26 @@ async function main() {
     )
 
     step = 'B:void'
-    const voidB = await http.post(`/api/inbound-tasks/${B.taskId}/void-receipt`, { token })
+    const reqVoidB = await http.post(`/api/inbound-tasks/${B.taskId}/request-void`, {
+      token, json: { reason: '仅确认未付款撤回回归' },
+    })
+    log.assert('前置成立：ERP 发起撤回收货申请成功', reqVoidB.ok, JSON.stringify(reqVoidB.data).slice(0, 160))
+    const bBoxes = await dbQuery(
+      pool,
+      'SELECT barcode FROM inventory_containers WHERE inbound_task_id=? AND deleted_at IS NULL AND status IN (1,4)',
+      [B.taskId],
+    )
+    for (const b of bBoxes) {
+      const vr = await http.post(`/api/inbound-tasks/${B.taskId}/void-verify-container`, {
+        token, headers: ctx.pdaHeaders(), json: { barcode: b.barcode },
+      })
+      log.assert(`前置成立：PDA 核验待撤回容器 ${b.barcode}`, vr.ok, JSON.stringify(vr.data).slice(0, 160))
+    }
+    const voidB = await http.post(`/api/inbound-tasks/${B.taskId}/void-receipt`, {
+      token,
+      headers: ctx.pdaHeaders(),
+      json: {},
+    })
     console.log(`\n[撤回收货] HTTP ${voidB.status} ${JSON.stringify(voidB.data).slice(0, 200)}`)
     log.assert(
       '★ 未付款的收货单仍可撤回（守卫不误伤）',
@@ -325,7 +346,26 @@ async function main() {
     if (!C.payable) throw new Error('C: 未生成应付记录')
 
     step = 'C:void'
-    const voidC = await http.post(`/api/inbound-tasks/${C.taskId}/void-receipt`, { token })
+    const reqVoidC = await http.post(`/api/inbound-tasks/${C.taskId}/request-void`, {
+      token, json: { reason: '未付款未确认撤回回归' },
+    })
+    log.assert('前置成立：ERP 发起撤回收货申请成功', reqVoidC.ok, JSON.stringify(reqVoidC.data).slice(0, 160))
+    const cBoxes = await dbQuery(
+      pool,
+      'SELECT barcode FROM inventory_containers WHERE inbound_task_id=? AND deleted_at IS NULL AND status IN (1,4)',
+      [C.taskId],
+    )
+    for (const c of cBoxes) {
+      const vr = await http.post(`/api/inbound-tasks/${C.taskId}/void-verify-container`, {
+        token, headers: ctx.pdaHeaders(), json: { barcode: c.barcode },
+      })
+      log.assert(`前置成立：PDA 核验待撤回容器 ${c.barcode}`, vr.ok, JSON.stringify(vr.data).slice(0, 160))
+    }
+    const voidC = await http.post(`/api/inbound-tasks/${C.taskId}/void-receipt`, {
+      token,
+      headers: ctx.pdaHeaders(),
+      json: {},
+    })
     console.log(`\n[撤回收货] HTTP ${voidC.status} ${JSON.stringify(voidC.data).slice(0, 200)}`)
     log.assert('★ 一分钱未付的收货单可正常撤回', voidC.ok, JSON.stringify(voidC.data).slice(0, 160))
 
@@ -356,6 +396,7 @@ async function main() {
     for (const poId of cleanup.poIds) {
       const tasks = await dbQuery(pool, 'SELECT id FROM inbound_tasks WHERE purchase_order_id=?', [poId])
       for (const t of tasks) {
+        await safe('inbound_task_void_verifications', 'DELETE FROM inbound_task_void_verifications WHERE task_id=?', [t.id])
         await safe('inbound_task_events', 'DELETE FROM inbound_task_events WHERE task_id=?', [t.id])
         await safe('inventory_logs',
           "DELETE FROM inventory_logs WHERE ref_type='inbound_task' AND ref_id=?", [t.id])

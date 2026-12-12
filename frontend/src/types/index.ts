@@ -37,6 +37,7 @@ export interface User {
   realName: string
   roleId: number
   roleName: string
+  roleCode?: string
   avatar?: string | null
   hasAvatar?: boolean
   avatarUpdatedAt?: string | null

@@ -17,6 +17,8 @@ import PdaCard from '@/components/pda/PdaCard'
 import PdaFlash from '@/components/pda/PdaFlash'
 import PdaEmptyState, { PdaLoading, PdaQueryError } from '@/components/pda/PdaEmptyState'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
+import { usePdaWriteAccess } from '@/hooks/usePdaWriteAccess'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import { useCriticalPdaAction } from '@/hooks/useCriticalPdaAction'
 import PdaCriticalActionNotice from '@/components/pda/PdaCriticalActionNotice'
 import { captureInboundEditOwner, inboundEditOwnerCurrent } from '@/hooks/useInboundTaskEditRecovery'
@@ -27,6 +29,7 @@ export default function PdaTransferOutPage() {
   const { id } = useParams<{ id?: string }>()
   const transferId = id ? Number(id) : 0
   const { flash, ok, err, warn } = usePdaFeedback()
+  const canExecuteTransfer = usePdaWriteAccess(PERMISSIONS.TRANSFER_ORDER_EXECUTE)
   const [scanOwner] = useState(captureInboundEditOwner)
   const mounted = useRef(true), currentTransferId = useRef(transferId), currentOrderId = useRef<number | null>(null)
   currentTransferId.current = transferId
@@ -38,6 +41,9 @@ export default function PdaTransferOutPage() {
     queryKey: ['pda-transfer', transferId],
     queryFn: () => getTransferDetailApi(transferId),
     enabled: transferId > 0,
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
   })
   currentOrderId.current = order?.id ?? null
 
@@ -166,23 +172,20 @@ export default function PdaTransferOutPage() {
       />
       <PdaFlash flash={flash} />
 
-      <div className="w-full border-b border-border bg-muted/40">
-        <div className="mx-auto flex max-w-md flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs">
-          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-            <span className="rounded-md bg-primary/10 px-2 py-0.5 font-semibold text-primary">
-              调出 {order.fromWarehouseName}
-            </span>
-            <ArrowRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-            <span className="font-medium text-muted-foreground">{order.toWarehouseName}</span>
-          </div>
-          <span className="shrink-0 font-medium tabular-nums text-muted-foreground">
-            已出 {formatQty(totalDeducted)} / {formatQty(totalPlanned)}
-          </span>
-        </div>
-      </div>
-
       <div className="flex-1 overflow-y-auto">
         <div className="max-w-md mx-auto px-4 py-3.5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-border bg-card px-3.5 py-2.5 text-xs">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+              <span className="rounded-md bg-primary/10 px-2 py-0.5 font-semibold text-primary">
+                调出 {order.fromWarehouseName}
+              </span>
+              <ArrowRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+              <span className="font-medium text-muted-foreground">{order.toWarehouseName}</span>
+            </div>
+            <span className="shrink-0 font-medium tabular-nums text-muted-foreground">
+              已出 {formatQty(totalDeducted)} / {formatQty(totalPlanned)}
+            </span>
+          </div>
           {isError && <PdaQueryError onRetry={() => { void refetch() }} />}
           {recoveryNotice}
 
@@ -227,9 +230,17 @@ export default function PdaTransferOutPage() {
         </div>
       </div>
 
-      <PdaBottomBar>
-        <PdaScanner onScan={handleScan} placeholder="扫描调出仓库存条码" disabled={scanMut.isPending || scanAction.submitBlocked || isError || !currentOrder(transferId)} busy={scanMut.isPending} allowManualEntry={false} />
-      </PdaBottomBar>
+      {canExecuteTransfer ? (
+        <PdaBottomBar>
+          <PdaScanner onScan={handleScan} placeholder="扫描调出仓库存条码" disabled={scanMut.isPending || scanAction.submitBlocked || isError || !currentOrder(transferId)} busy={scanMut.isPending} allowManualEntry={false} />
+        </PdaBottomBar>
+      ) : (
+        <div className="mx-auto w-full max-w-md px-4 pb-6">
+          <p className="rounded-xl border border-border bg-muted/40 px-3 py-2 text-center text-xs text-muted-foreground">
+            当前为同仓只读查看模式，具备调拨执行权限的仓员可扫码调出。
+          </p>
+        </div>
+      )}
     </div>
   )
 }

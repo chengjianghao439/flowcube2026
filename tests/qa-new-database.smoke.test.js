@@ -59,7 +59,7 @@ async function projection(conn) {
   return { roles, permissions }
 }
 
-test('真实新库CLI走001—295及新SQL后正常执行严格296，最终13角色精确after；重跑不改库', async () => schema(async ({ conn, name }) => {
+test('真实新库CLI走001—295及新SQL后正常执行严格296，核对既有角色及新增复核员；重跑不改库', async () => schema(async ({ conn, name }) => {
   const result = await cli(name)
   assert.match(result.stdout, /新库初始化完成/)
   const templates = printModule('modules/print-templates/print-templates.service.js', conn)
@@ -75,10 +75,18 @@ test('真实新库CLI走001—295及新SQL后正常执行严格296，最终13角
   const zpl = await labels.getLabelZplFromDefaultTemplate(8, { product_code: 'QA-SEED-8', product_name: '新库模板测试', spec: '测试型号' })
   assert.match(zpl, /^\^XA[\s\S]*\^GFA[\s\S]*\^XZ$/)
   const state = await projection(conn)
-  assert.deepEqual(state.roles.map(r => ({ ...r, id: Number(r.id), is_system: Number(r.is_system) })), approved.map(({ id, code, name, remark, is_system }) => ({ id, code, name, remark, is_system })))
+  const reviewer = state.roles.find(r => r.code === 'preset_warehouse_reviewer')
+  assert.ok(reviewer)
+  const roles = approved.map(({ id, code, name, remark, is_system }) => ({
+    id, code, name, is_system, remark: code === 'preset_warehouse_operator' ? '系统预置岗位：收货、上架、拣货与分拣' : remark,
+  }))
+  roles.push({ id: Number(reviewer.id), code: 'preset_warehouse_reviewer', name: '复核员', is_system: 1,
+    remark: '负责出库复核与装箱，可查看同仓任务，不可拣货' })
+  assert.deepEqual(state.roles.map(r => ({ ...r, id: Number(r.id), is_system: Number(r.is_system) })), roles)
   // 296 之后的 307_seed_assistant_use_permission.sql 按既有业务权限向非 smoke_limited 角色幂等追加 assistant.use / knowledge.view；
   // 316_seed_inbound_void_receipt_permission.sql 向持有 inbound.order.cancel 的角色平滑补授 inbound.order.void_receipt；
   // 320_seed_hr_payroll_permissions.sql 向非 smoke_limited 的既有财务/会计角色平滑补授 hr.payroll.view / hr.payroll.manage。
+  const reviewOnly = ['warehouse.task.check', 'warehouse.task.check_done', 'warehouse.task.pack', 'warehouse.task.pack_done']
   const expectedPerms = approved.flatMap(r => {
     const perms = new Set(r.after)
     if (r.code !== 'smoke_limited') {
@@ -88,9 +96,34 @@ test('真实新库CLI走001—295及新SQL后正常执行严格296，最终13角
       if (perms.has('accounting.voucher.manage')) perms.add('hr.payroll.manage')
     }
     if (perms.has('inbound.order.cancel')) perms.add('inbound.order.void_receipt')
+    // 338、339 拆分现场执行与审批，342 再拆分出库复核和装箱。
+    if (r.code === 'sales') perms.delete('return.order.execute')
+    if (r.code !== 'preset_warehouse_operator') {
+      if (perms.has('stockcheck.submit')) perms.add('stockcheck.approve')
+      if (perms.has('import.stock.execute')) perms.add('stock.init.approve')
+    }
+    if (['warehouse', 'warehouse_manager', 'preset_warehouse_operator'].includes(r.code)) {
+      for (const code of [
+        'pda.warehouse.execute', 'sorting.bin.view', 'inbound.print.reprint', 'return.order.view',
+        'return.order.execute', 'stock.outbound.execute', 'inventory.disposal.view', 'inventory.disposal.execute',
+        'stockcheck.view', 'stockcheck.update', 'stockcheck.submit', 'inbound.order.void_execute', 'stock.init.execute',
+        'inventory.container.move', 'inventory.container.split', 'transfer.order.view', 'transfer.order.execute',
+        'warehouse.task.ship', 'warehouse.task.adjust', 'warehouse.task.adjust.view',
+        'warehouse.task.cancel_return', 'warehouse.task.cancel_return.view',
+      ]) perms.add(code)
+    }
+    if (r.id !== 1) for (const code of reviewOnly) perms.delete(code)
     return [...perms].map(p => `${r.id}:${p}`)
-  }).sort()
+  })
+  for (const code of [...reviewOnly, 'pda.warehouse.execute', 'warehouse.task.view', 'sorting.bin.view',
+    'scan.log.view', 'scan.log.create', 'print.job.reprint']) {
+    expectedPerms.push(`${reviewer.id}:${code}`)
+  }
+  expectedPerms.sort()
   assert.deepEqual(state.permissions.map(r => `${Number(r.role_id)}:${r.permission}`).sort(), expectedPerms)
+  const split = '342_warehouse_reviewer.sql'
+  await executeMigrationStatements(conn, fs.readFileSync(path.join(root, 'backend/src/database', split), 'utf8'), split)
+  assert.deepEqual(await projection(conn), state, '重跑岗位隔离迁移不得重复建岗或改变权限')
   const [done] = await conn.query('SELECT filename FROM db_migrations ORDER BY filename')
   const expectedFiles = fs.readdirSync(path.join(root, 'backend/src/database')).filter(f => f.endsWith('.sql')).sort()
   assert.deepEqual(done.map(r => r.filename), expectedFiles)

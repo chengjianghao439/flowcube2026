@@ -60,7 +60,7 @@ function resolveTargetRoute(record: PendingRequestRecord): string | null {
   if (mCheck) return `/pda/sort?mode=check&taskId=${mCheck[1]}`
 
   if (action === 'warehouse.sort' || action === 'warehouse.sort-done') {
-    return taskId > 0 ? `/pda/sort?taskId=${taskId}` : '/pda/sort'
+    return '/pda/sort'
   }
   if (action.startsWith('package.') || action.startsWith('warehouse.pack-done')) {
     return taskId > 0 ? `/pda/pack/${taskId}` : '/pda/pack'
@@ -88,6 +88,7 @@ function resolveTargetRoute(record: PendingRequestRecord): string | null {
   if (mCancel) return `/pda/cancel-return/${mCancel[1]}`
 
   if (action === 'inventory.batch-move' || action.startsWith('inventory.batch-move.')) return '/pda/move'
+  if (action.startsWith('inventory.container.split-cases') || action.startsWith('inventory.container.merge-cases')) return '/pda/case-ops'
   if (action.startsWith('plastic_box.') || action.startsWith('inventory.container.')) return '/pda/plastic-box'
   return null
 }

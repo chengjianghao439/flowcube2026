@@ -17,11 +17,19 @@ function load(file, dependencies) {
   }, { filename: file })
   return module.exports
 }
-function createFixture(query) {
+const { PERMISSIONS } = require('../../backend/src/constants/permissions')
+const { offlineRouteAccess } = require('./offlineRouteAccess')
+function createFixture(query, { taskWarehouse = 8 } = {}) {
+  const grants = [PERMISSIONS.PDA_WAREHOUSE_EXECUTE, PERMISSIONS.SCAN_LOG_CREATE]
+  const { headers, auth, session } = offlineRouteAccess(grants, { pda: true })
   const warnings = [], inserts = []
   let injectedError = null
   const noop = () => {}
   const pool = { async query(sql, params) {
+    if (sql === 'SELECT id, warehouse_id FROM warehouse_tasks WHERE id = ? AND deleted_at IS NULL') {
+      assert.deepEqual(Array.from(params), [11])
+      return [[{ id: 11, warehouse_id: taskWarehouse }]]
+    }
     assert.match(sql, /^\s*INSERT INTO pda_(?:error|undo)_logs\b/, 'only append-only PDA audit SQL is allowed')
     inserts.push({ sql, params })
     if (injectedError) throw injectedError
@@ -35,20 +43,20 @@ function createFixture(query) {
     '../fulfillment/fulfillment.refresh': {}, '../../config/db': { pool }, '../../utils/AppError': AppError,
     '../../utils/warehouseScope': {}, '../../utils/sqlIdentifier': require('../../backend/src/utils/sqlIdentifier'),
     '../../engine/containerEngine': {}, '../../constants/warehouseTaskStatus': {},
+    '../warehouse-tasks/warehouse-tasks.sorting-bin': { autoAssignAfterCommit() { throw Error('审计日志不得分配分拣格') } },
     '../warehouse-tasks/warehouse-tasks.service': {}, '../warehouse-tasks/warehouse-task-events.service': {},
-    '../warehouse-tasks/warehouse-tasks.helpers': {}, '../../utils/operationRequest': {}, '../../utils/logger': logger,
+    '../warehouse-tasks/warehouse-tasks.helpers': require('./offlineWarehouseChecks'), '../../utils/operationRequest': {}, '../../utils/logger': logger,
     '../warehouse-tasks/strategies/pick-strategies': require('../../backend/src/modules/warehouse-tasks/strategies/pick-strategies'),
   })
   const controller = load('backend/src/modules/scan-logs/scan-logs.controller.js', {
     './scan-logs.service': service, '../../utils/response': require('../../backend/src/utils/response'),
     '../../utils/requestKey': {}, '../../utils/operator': require('../../backend/src/utils/operator'),
   })
-  const pass = (_req, _res, next) => next()
   const router = load('backend/src/modules/scan-logs/scan-logs.routes.js', {
     express, zod: require('../../backend/node_modules/zod'), './scan-logs.controller': controller,
-    '../../middleware/auth': { authMiddleware(req, _res, next) { req.user = { userId: 7, realName: '合成操作员' }; next() }, requirePermission: () => pass },
+    '../../middleware/auth': auth,
     '../../constants/permissions': require('../../backend/src/constants/permissions'),
-    '../../middleware/pdaSession': { pdaSessionRequired: () => pass, pdaSessionOptional: () => pass }, '../../middleware/pdaOnly': { pdaOnly: pass },
+    '../../middleware/pdaSession': session, '../../middleware/pdaOnly': require('../../backend/src/middleware/pdaOnly'),
     '../../utils/route': require('../../backend/src/utils/route'),
   })
   const errorHandler = load('backend/src/middleware/errorHandler.js', {
@@ -60,7 +68,7 @@ function createFixture(query) {
   app.use(express.json())
   app.use('/api/scan-logs', router)
   app.use(errorHandler)
-  return { app, service, inserts, warnings, failWith(error) { injectedError = error } }
+  return { app, service, inserts, warnings, headers, grants, failWith(error) { injectedError = error } }
 }
 async function listen(fixture) {
   const server = await new Promise((resolve, reject) => {
@@ -68,9 +76,9 @@ async function listen(fixture) {
     listening.once('error', reject)
   })
   return {
-    async post(kind, body) {
+    async post(kind, body, override = {}) {
       const response = await fetch(`http://127.0.0.1:${server.address().port}/api/scan-logs/${kind}`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        method: 'POST', headers: { 'Content-Type': 'application/json', ...fixture.headers, ...override }, body: JSON.stringify(body),
       })
       return { status: response.status, body: await response.json() }
     },

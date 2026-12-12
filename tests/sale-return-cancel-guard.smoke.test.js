@@ -580,6 +580,14 @@ async function main() {
       readyRev.ok && Number(readyRev.data?.data?.status) === 6,
       `HTTP ${readyRev.status} ${JSON.stringify(readyRev.data).slice(0, 200)}`)
 
+    step = 'B:verify-return-boxes'
+    for (const c of revContainers) {
+      const vr = await http.post(`/api/warehouse-tasks/${revTask.id}/verify-return-barcode`, {
+        token, headers: ctx.pdaHeaders(), json: { barcode: c.barcode },
+      })
+      if (!vr.ok) throw new Error(`返货逐箱核对失败(${c.barcode}): ${JSON.stringify(vr.data)}`)
+    }
+
     const stockBeforeShip = Number((await stockQty(pool, product.id, warehouse.id)).quantity)
     const recvBeforeShip = Number((await receivableOf(pool, saleA.saleId)).total_amount)
     const vouchersBefore = await voucherCount(pool)

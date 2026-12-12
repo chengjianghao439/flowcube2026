@@ -13,7 +13,10 @@ test('永久调拨事实覆盖全部未删容器，反向删除会红', () => {
   const s = source('backend/src/modules/inbound-tasks/inbound-tasks.void.js'); checkTransfer(s)
   assert.throws(() => checkTransfer(s.replace('has_transfer_history', 'lost_marker')))
   const transfer = source('backend/src/modules/transfer/transfer.service.js')
-  assert.equal((transfer.match(/has_transfer_history = 1/g) || []).length, 3)
+  // 只计入容器 UPDATE 语句，说明文字中的赋值示例不能充当写入证据。
+  const countWrites = code => (code.match(/UPDATE inventory_containers SET [^'"`\n]*has_transfer_history = 1/g) || []).length
+  assert.equal(countWrites(transfer), 3)
+  assert.equal(countWrites(transfer.replace(/(UPDATE inventory_containers SET [^'"`\n]*)has_transfer_history = 1/, '$1lost_marker = 1')), 2)
   const migration = source('backend/src/database/285_container_transfer_history.sql')
   assert.match(migration, /information_schema.COLUMNS/); assert.match(migration, /transfer_order_events/); assert.match(migration, /TRANSFER_SCAN_OUT/)
 })

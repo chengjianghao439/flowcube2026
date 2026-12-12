@@ -11,6 +11,7 @@ import { useAuthStore } from '@/store/authStore'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import type { User } from '@/types'
 import PdaPlasticBoxPage from './plastic-box'
+import PdaCaseOpsPage from './case-ops'
 import PdaSplitRecoveryPage from './split-recovery'
 import PdaWorkbench from './index'
 import PdaFillPage from './fill'
@@ -19,9 +20,9 @@ vi.mock('@/hooks/usePdaTodoCounts', () => ({ usePdaTodoCounts: () => ({ data: {}
 vi.mock('@/lib/toast', () => ({ toast: { error: vi.fn(), warning: vi.fn(), success: vi.fn() } }))
 vi.mock('@/lib/pdaDeviceBinding', () => ({ getDeviceCredential: () => ({ deviceCode: 'offline-device' }), getDeviceBindingGeneration: () => 0, getDeviceSession: () => ({ token: 'offline-ticket' }) }))
 const scans = new Set<(barcode: string) => void>()
-vi.mock('@/components/pda/PdaScanner', () => ({ default: function OfflineScanner({ onScan, disabled }: { onScan: (code: string) => void; disabled?: boolean }) {
+vi.mock('@/components/pda/PdaScanner', () => ({ default: function OfflineScanner({ onScan, disabled, placeholder }: { placeholder: string; onScan: (code: string) => void; disabled?: boolean }) {
   useEffect(() => { scans.add(onScan); return () => { scans.delete(onScan) } }, [onScan])
-  return <button disabled={disabled} onClick={() => onScan('I11')}>测试扫码</button>
+  return <button title={placeholder} disabled={disabled} onClick={() => onScan('I11')}>测试扫码</button>
 } }))
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 let root: Root, host: HTMLDivElement, qc: QueryClient, owner = 78900
@@ -36,7 +37,7 @@ beforeEach(() => {
 
   owner++; localStorage.clear(); requests.length = 0; scans.clear(); postResult = null
   setApiClientBaseURL('https://plastic.invalid/api')
-  useAuthStore.getState().login('offline', null, { id: owner, roleId: 5, username: 'offline', permissions: [PERMISSIONS.INVENTORY_VIEW, PERMISSIONS.INVENTORY_CONTAINER_SPLIT] } as User)
+  useAuthStore.getState().login('offline', null, { id: owner, roleId: 5, username: 'offline', permissions: [PERMISSIONS.PDA_WAREHOUSE_EXECUTE, PERMISSIONS.INVENTORY_VIEW, PERMISSIONS.INVENTORY_CONTAINER_SPLIT] } as User)
   api.defaults.adapter = async config => {
     requests.push(config); let data: unknown
     if (config.url?.startsWith('/inventory/containers/barcode/')) {
@@ -47,6 +48,7 @@ beforeEach(() => {
         containerId: box ? 12 : individual ? 13 : secondCase ? 14 : 11,
         barcode: box ? 'B12' : individual ? 'I13' : secondCase ? 'I14' : 'I11',
         individual,
+        allowDecimalQty: box,
         containerKind: box ? 'plastic_box' : 'inventory',
         containerStatus: 'stored',
         productId: 3,
@@ -81,7 +83,11 @@ async function scan(code: string) { await act(async () => { for (const callback 
 async function setQty(value: string) { const input = [...host.querySelectorAll<HTMLInputElement>('input[type="number"]')].find(visible)!; await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value); input.dispatchEvent(new Event('input', { bubbles: true })) }) }
 test('三动作固定方向，返回选择/切换保留实际实例输入；隐藏广播只发当前一次GET', async () => {
   await draw(); expect(scans.size).toBe(0); expect(requests.filter(r => r.url !== '/inventory/containers/pending-confirm' && r.url !== '/plastic-boxes/replenish-alerts')).toHaveLength(0)
-  await click('盒还原整件'); await click('← 返回'); await click('整件拆出散件盒')
+  const scannerLabel = () => [...host.querySelectorAll('button')].find(b => visible(b) && b.textContent === '测试扫码')?.title
+  await click('盒还原整件')
+  expect(scannerLabel()).toBe('扫散件盒码（B）')
+  await click('← 返回'); await click('整件拆出散件盒')
+  expect(scannerLabel()).toBe('扫整件库存码（I）')
   await scan('B12'); expect(host.querySelector('input[type="number"]')).toBeNull(); expect(host.textContent).toContain('须扫整件库存I码')
   const before = requests.length; await scan('I11'); expect(requests).toHaveLength(before + 1)
   const input = [...host.querySelectorAll<HTMLInputElement>('input[type="number"]')].find(visible)!; await setQty('3')
@@ -103,10 +109,11 @@ test('扫描一件一码在来源步骤被拒，仍可继续扫描合法整件',
   await draw(<PdaFillPage />)
   await scan('I13')
   expect(host.textContent).toContain('一件一码不可放入散件盒')
-  expect(host.textContent).toContain('① 扫整件来源')
+  expect(host.querySelector('[aria-current="step"]')?.textContent).toContain('扫整件来源')
+  expect(host.textContent).not.toContain('当前步骤')
   expect(requests.some(r => r.method === 'post')).toBe(false)
   await scan('I11')
-  expect(host.textContent).toContain('② 扫目标散件盒')
+  expect(host.querySelector('[aria-current="step"]')?.textContent).toContain('扫目标盒')
 })
 test('旧fill深链无需外部render即隔离A→B→A后的原来源，不能沿旧输入提交', async () => {
   await draw(<PdaFillPage />); await scan('I11')
@@ -132,14 +139,18 @@ test('本人原拆分恢复入口撤写权仍可查；无扫码/普通表单，r
   expect(scans.size).toBe(0); expect(host.querySelector('input')).toBeNull(); expect(requests).toHaveLength(0)
   await click('查询原拆分结果'); expect(requests.at(-1)?.headers.get('X-Client')).toBe('pda')
   expect(host.textContent).not.toContain('按原内容重试')
-  act(() => useAuthStore.getState().updateUser({ permissions: [PERMISSIONS.INVENTORY_CONTAINER_SPLIT] })); await click('查询原拆分结果'); await click('按原内容重试')
+  act(() => useAuthStore.getState().updateUser({ permissions: [PERMISSIONS.PDA_WAREHOUSE_EXECUTE, PERMISSIONS.INVENTORY_CONTAINER_SPLIT] })); await click('查询原拆分结果'); await click('按原内容重试')
   const submitted = requests.find(r => r.method === 'post')!
   expect(submitted.headers.get('X-Request-Key')).toBe('original-key'); expect(JSON.parse(submitted.data)).toEqual(body)
 })
-test('首页一个拆合与散件盒入口；无SPLIT仅当前账号/原服务器有记录时显示独立核对入口', async () => {
-  await draw(<PdaWorkbench />); await click('更多功能'); expect([...host.querySelectorAll('button')].filter(b => b.textContent?.includes('拆合与散件盒'))).toHaveLength(1); expect(host.textContent).not.toContain('散件盒放货')
+test('首页拆分为整件拆合与散件盒两个入口；无SPLIT仅当前账号/原服务器有记录时显示独立核对入口', async () => {
+  await draw(<PdaWorkbench />); await click('库内作业')
+  const groups = host.querySelector('section[aria-label="按业务分类"]')!
+  expect([...groups.querySelectorAll('button')].filter(b => b.textContent?.includes('整件拆合'))).toHaveLength(1)
+  expect([...groups.querySelectorAll('button')].filter(b => b.textContent?.includes('散件盒'))).toHaveLength(1)
+  expect(host.textContent).not.toContain('散件盒放货')
   seed(); act(() => useAuthStore.getState().updateUser({ permissions: [] })); await draw(<PdaSplitRecoveryPage />); await draw(<PdaWorkbench />)
-  expect(host.textContent).toContain('拆分结果待确认'); expect(host.textContent).not.toContain('拆合与散件盒')
+  expect(host.textContent).toContain('拆分结果待确认'); expect(host.textContent).not.toContain('整件拆合'); expect(host.textContent).not.toContain('散件盒')
   act(() => setApiClientBaseURL('https://other.invalid/api')); expect(host.textContent).not.toContain('拆分结果待确认')
 })
 test('已持久化的未决拆分可返回工作台，核对入口仍可见且不封锁库存查询', async () => {
@@ -147,7 +158,7 @@ test('已持久化的未决拆分可返回工作台，核对入口仍可见且�
   await act(async () => root.render(<QueryClientProvider client={qc}><MemoryRouter initialEntries={['/pda/plastic-box']}><Routes><Route path="/pda/plastic-box" element={<PdaPlasticBoxPage />} /><Route path="/pda" element={<PdaWorkbench />} /></Routes></MemoryRouter></QueryClientProvider>))
   await click('← 返回')
   expect([...host.querySelectorAll('button')].some(b => b.textContent?.startsWith('拆分结果待确认'))).toBe(true)
-  expect(localStorage.getItem(key())).toBeTruthy(); await click('更多功能')
+  expect(localStorage.getItem(key())).toBeTruthy(); await click('库内作业')
   expect(host.textContent).toContain('库存查询'); expect(requests.filter(r => r.method === 'post')).toHaveLength(0)
 })
 
@@ -185,7 +196,7 @@ test('异服的旧拆分回执不会锁住当前服务器的散件盒入口', as
   expect(localStorage.getItem(key())).toBe(original)
 })
 
-test('整件拆成多小箱支持将一大箱等量拆成多个小/中箱 I 码', async () => {
+test('整件拆成多小箱支持将一大箱等量拆成多个小/中箱 I 码，且整件拆合页不混入散件盒作业', async () => {
   postResult = async () => ({
     sourceContainerId: 11,
     sourceBarcode: 'I11',
@@ -200,7 +211,12 @@ test('整件拆成多小箱支持将一大箱等量拆成多个小/中箱 I 码'
     noPrinterCount: 0,
     renderFailedCount: 0,
   })
-  await draw()
+  await draw(<PdaCaseOpsPage />)
+  expect(host.textContent).toContain('整件拆合')
+  expect(host.textContent).toContain('整件拆成多小箱')
+  expect(host.textContent).toContain('多箱合并整件')
+  expect(host.textContent).not.toContain('整件放入盒')
+  expect(host.textContent).not.toContain('盒还原整件')
   await click('整件拆成多小箱')
   await scan('I11')
   const numInputs = [...host.querySelectorAll<HTMLInputElement>('input[type="number"]')].filter(visible)
@@ -233,10 +249,9 @@ test('多箱合并整件支持扫入两个同商品整件 I 码合并并展示�
     noPrinterCount: 0,
     renderFailedCount: 0,
   })
-  await draw()
+  await draw(<PdaCaseOpsPage />)
   expect(host.textContent).toContain('整件拆合')
-  expect(host.textContent).toContain('不依赖散件盒')
-  expect(host.textContent).toContain('散件盒作业')
+  expect(host.textContent).not.toContain('整件放入盒')
   await click('多箱合并整件')
   await scan('I11')
   await scan('I14')
@@ -564,7 +579,7 @@ test('单笔拆箱回执页遇到丢包重扫返回 alreadyConfirmed=true 时计
     }
     return prevAdapter(config)
   }
-  await draw()
+  await draw(<PdaCaseOpsPage />)
   await click('整件拆成多小箱')
   await scan('I11')
   const numInputs = [...host.querySelectorAll<HTMLInputElement>('input[type="number"]')].filter(visible)
@@ -596,4 +611,33 @@ test('散件盒放货保留来源商品计量单位，不写死“件”', async
   await scan('B12')
   expect(host.textContent).toContain('共 10 盒')
   expect(host.textContent).not.toContain('共 10 件')
+})
+
+test('整件拆分和还原按商品选键盘，逐箱清单用下一箱或回车分隔并保留粘贴格式', async () => {
+  await draw()
+  await click('整件拆出散件盒')
+  await scan('I11')
+  const find = (suffix: string) => [...host.querySelectorAll<HTMLInputElement>(`input[id$="-${suffix}"]`)].find(visible)!
+  expect(find('split-qty').inputMode).toBe('numeric')
+  await click('← 返回')
+  await click('盒还原整件')
+  await scan('B12')
+  expect(find('per-box').inputMode).toBe('decimal')
+  expect(find('box-count').inputMode).toBe('numeric')
+  await click('逐箱清单')
+  const list = find('box-list')
+  expect(list.inputMode).toBe('decimal')
+  const fill = async (value: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(list, value)
+    list.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  list.focus()
+  await fill('2.5')
+  await click('下一箱')
+  expect(list.value).toBe('2.5 ')
+  expect(document.activeElement).toBe(list)
+  await fill('2.5 3，4')
+  await act(async () => { list.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })) })
+  expect(list.value).toBe('2.5 3，4 ')
+  expect(requests.filter(r => r.method === 'post')).toHaveLength(0)
 })
