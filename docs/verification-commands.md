@@ -10,6 +10,15 @@
 - `npm run smoke:sale-commercial-partial-cancel` 用具备现场作业资格的限仓账号验证取消退回、同键重放和收窄范围后拒绝。`npm run smoke:role-segregation-pda` 验证拣货和复核装箱互斥。系统管理员保留全权限。
 - 盘点、期初和收货撤回的实库测试依次核对现场复扫、审批或申请、实际执行和库存结果。离线接口测试使用独立身份与设备会话，真实数据库检查仍须使用独立测试实例。
 
+### 与 PR 一致的仓库专项
+
+发版前在本地复验以下组合。专属实例命令由运行器创建和回收自己的 MySQL，不要直接调用内部 runtime，也不要与已有业务库共用。
+
+- `npm run smoke:go-live-owned` 用独立的制单、审批、作业员和复核员身份。核对采购退货逐箱出库、报废按明细扫箱、原键回放和越岗拒绝，同时验证供应商退款与账款。
+- `npm run smoke:retention-reprint-owned` 按申请、逐箱核实、撤回三个步骤测试。要验证执行时的冲突，先满足前置条件，再制造目标冲突。调拨在途异常按调入仓登记、ERP 批准、PDA 核销复验。
+- `FLOWCUBE_CHANGE_REGRESSIONS=1 npm run smoke:change-records-owned` 在同一专属库串行保留前序作业。销售改单和拣货取消须按同仓待分格队列准备足量格位，不抢占前序任务的格位。分拣、复核、建箱失败要在对应步骤报告，建箱成功后才使用箱号。
+- `npm run smoke:qa-followup-browser` 和 `npm run smoke:login-supplier-browser` 使用真实浏览器与合成数据。拣货和分拣场景分别赋予合成账号对应的查看、执行和现场作业权限，库存查询及模板场景按各自权限验收。运行后确认命名会话已退出。
+
 ### 出库实扣、预占与容器锁序
 
 `npm run smoke:audit-inventory` 在独立 MySQL 8 核对出库与本单预占不等时的账实守恒、正数输入、空壳流水、目标盒状态和任务归还状态，并在双连接下检查遗漏绑定维度的旧快照。`npm run test:inventory-lock-order` 同时覆盖两条任务归还入口和命令行逐维度校准的事务连接、提交与失败回滚；`npm run test:stock-cache-write` 核对库存缓存写入口。

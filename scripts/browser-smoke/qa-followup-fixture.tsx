@@ -13,16 +13,24 @@ import Sort from '../../frontend/src/pages/pda/sort'
 import Inventory from '../../frontend/src/pages/pda/inventory-query'
 import Forbidden from '../../frontend/src/pages/403'
 import { PERMISSIONS as P } from '../../frontend/src/lib/permission-codes'
+import { WT_STATUS, WT_STATUS_NAME } from '../../frontend/src/constants/warehouseTaskStatus'
 import { initDeviceBinding, saveDeviceCredential, saveDeviceSession } from '../../frontend/src/lib/pdaDeviceBinding'
 
 // 真实页面、Scanner、Axios拦截器、Query、HashRouter、注册表和KeepAlive权限闸门。
 // 只隔离网络传输与设备凭据；不会访问后端、数据库或真实账号。
 const mode = new URLSearchParams(location.search).get('mode') ?? 'pick'
+const permissionsByMode: Record<string, string[]> = {
+  pick: [P.PDA_WAREHOUSE_EXECUTE, P.WAREHOUSE_TASK_VIEW, P.WAREHOUSE_TASK_PICK, P.SCAN_LOG_CREATE],
+  sort: [P.PDA_WAREHOUSE_EXECUTE, P.SORTING_BIN_VIEW, P.WAREHOUSE_TASK_SORT],
+  inventory: [P.INVENTORY_VIEW],
+  'template-denied': [P.PRINT_TEMPLATE_VIEW],
+  'template-allowed': [P.PRINT_TEMPLATE_VIEW, P.PRINT_TEMPLATE_MANAGE],
+}
 localStorage.clear(); sessionStorage.clear()
 setApiClientBaseURL('https://qa-followup.invalid/api')
 useAuthStore.getState().login('synthetic-qa-token', null, {
   id: 990001, username: 'qa-followup', realName: '本地合成验收', roleId: 81, roleName: '合成验收角色',
-  permissions: [P.PRINT_TEMPLATE_VIEW, ...(mode === 'template-allowed' ? [P.PRINT_TEMPLATE_MANAGE] : [])],
+  permissions: permissionsByMode[mode] ?? [],
 })
 useWorkspaceStore.setState({ tabs: [HOME_TAB], activeKey: HOME_TAB.key })
 const calls: Array<{ method?: string; url?: string; at: number }> = []
@@ -49,12 +57,14 @@ api.defaults.adapter = async config => {
   calls.push({ method: config.method, url: config.url, at: Date.now() })
   let data: unknown
   if (config.url === '/warehouse-tasks/7') data = {
-    id: 7, taskNo: 'WT-QA-007', status: 2, statusName: '待拣货', customerName: '合成验收',
+    id: 7, taskNo: 'WT-QA-007', status: WT_STATUS.PICKING, statusName: WT_STATUS_NAME[WT_STATUS.PICKING], customerName: '合成验收',
     items: [{ id: 9, productId: 3, requiredQty: 2, pickedQty: 0 }],
   }
   else if (config.url === '/warehouse-tasks/7/pick-suggestions') data = { items: [{ id: 9, productId: 3, productCode: 'P003', productName: '合成测试商品', unit: '个', requiredQty: 2, pickedQty: 0, remaining: 2, suggestions: [] }] }
   else if (config.url === '/sorting-bins') data = []
-  else if (config.url === '/inventory/query-by-location') return reject(config)
+  else if (config.url === '/warehouse-tasks/sorting-bin-pending') data = { list: [], pagination: { page: 1, pageSize: 100, total: 0 } }
+  else if (config.url === '/inventory/query-by-location' || config.url === '/inventory/query-by-rack') return reject(config)
+  else if (config.url === '/inventory/query-by-product') data = []
   else if (config.url === '/inventory/query-by-barcode') data = config.params?.barcode === 'I000011'
     ? [{ containerId: 11, barcode: 'I000011', productId: 3, productName: '合成测试商品', warehouseName: '合成仓', remainingQty: 2, containerStatus: 'stored', containerKind: 'inventory', unit: '个' }]
     : []

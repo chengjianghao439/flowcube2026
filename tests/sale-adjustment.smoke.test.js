@@ -132,19 +132,26 @@ function itemsFrom(product, quantity) {
   }]
 }
 
-// 销售出库会自动占用分拣格。此套件连续创建多张任务，须提供足量真实分拣格，
-// 否则新版分拣守卫会正确拒绝 sort-done，使后续改单断言失去前置状态。
+// 专属回归库中早先的待分格任务有先分资格。保留原队列，再为本组准备 12 个格位。
 async function seedSortingBins(pool, warehouseId) {
-  const ids = []
+  const { listAwaitingSortingBin } = require('../backend/src/modules/warehouse-tasks/warehouse-tasks.sorting-bin')
+  const { pagination } = await listAwaitingSortingBin({ warehouseId, pageSize: 1 })
   const marker = randomRef('ADJ-BIN')
-  for (let i = 0; i < 12; i++) {
-    const [result] = await pool.query(
-      'INSERT INTO sorting_bins (warehouse_id, code) VALUES (?, ?)',
-      [Number(warehouseId), `${marker}-${i + 1}`],
-    )
-    ids.push(Number(result.insertId))
+  const codes = Array.from({ length: pagination.total + 12 }, (_, index) => `${marker}-${index + 1}`)
+  const conn = await pool.getConnection()
+  try {
+    await conn.beginTransaction()
+    await conn.query('INSERT INTO sorting_bins (warehouse_id, code) VALUES ?', [codes.map(code => [warehouseId, code])])
+    const [rows] = await conn.query('SELECT id FROM sorting_bins WHERE warehouse_id=? AND code IN (?)', [warehouseId, codes])
+    if (rows.length !== codes.length) throw new Error('未能确认本轮创建的分拣格')
+    await conn.commit()
+    return rows.map(row => Number(row.id))
+  } catch (error) {
+    await conn.rollback()
+    throw error
+  } finally {
+    conn.release()
   }
-  return ids
 }
 
 async function cleanupSortingBins(pool, ids) {
@@ -797,17 +804,23 @@ async function scenarioSaleReturnQualifiedQty(log, ctx, token) {
 
   // 完整出库链到已出库(7)
   await pickContainer(ctx, token, { taskId, itemId: itemRow.id, container, product: ctx.product, qty: 10 })
-  await http.put(`/api/warehouse-tasks/${taskId}/ready`, { token, headers: ctx.pdaHeaders() })
-  await http.put(`/api/warehouse-tasks/${taskId}/sort-done`, { token, headers: ctx.pdaHeaders(), json: {} })
+  const review = () => ({ token: ctx.reviewerToken, headers: ctx.reviewerPdaHeaders() })
+  function requireStep(name, result) {
+    if (!result.ok) throw new Error(`${name}失败，HTTP ${result.status}，${result.data?.code || result.data?.message || '未知错误'}`)
+    return result.data.data
+  }
+  requireStep('完成拣货', await http.put(`/api/warehouse-tasks/${taskId}/ready`, { token, headers: ctx.pdaHeaders() }))
+  requireStep('完成分拣', await http.put(`/api/warehouse-tasks/${taskId}/sort-done`, { token, headers: ctx.pdaHeaders(), json: {} }))
   const [cRow] = await dbQuery(pool, 'SELECT barcode FROM inventory_containers WHERE id=?', [container.containerId])
-  await http.post('/api/scan-logs/check', { token, headers: ctx.pdaHeaders(), json: { taskId, barcode: cRow.barcode } })
-  const pkg = await http.post('/api/packages', { token, headers: ctx.pdaHeaders(), json: { warehouseTaskId: taskId } })
-  const pkgId = Number(pkg.data?.data?.id)
-  await http.post(`/api/packages/${pkgId}/add-item`, { token, headers: ctx.pdaHeaders(), json: { productCode: ctx.product.code, qty: 10 } })
-  await http.put(`/api/packages/${pkgId}/finish`, { token, headers: ctx.pdaHeaders() })
+  requireStep('复核扫码', await http.post('/api/scan-logs/check', { ...review(), json: { taskId, barcode: cRow.barcode } }))
+  const pkg = requireStep('建箱', await http.post('/api/packages', { ...review(), json: { warehouseTaskId: taskId } }))
+  const pkgId = Number(pkg?.id)
+  if (!Number.isSafeInteger(pkgId) || pkgId < 1) throw new Error('建箱回执缺少有效箱号')
+  requireStep('装箱', await http.post(`/api/packages/${pkgId}/add-item`, { ...review(), json: { productCode: ctx.product.code, qty: 10 } }))
+  requireStep('封箱', await http.put(`/api/packages/${pkgId}/finish`, review()))
   // 造数据跨过箱贴打印闭合（测试环境无真实打印客户端回执）：把该箱的箱贴打印任务标记完成(status=2)
   await pool.query("UPDATE print_jobs SET status=2 WHERE ref_type='package' AND ref_id=?", [pkgId])
-  const packDone = await http.put(`/api/warehouse-tasks/${taskId}/pack-done`, { token, headers: ctx.pdaHeaders() })
+  const packDone = await http.put(`/api/warehouse-tasks/${taskId}/pack-done`, review())
   log.assert('装满并跨过箱贴打印后进入待出库(6)', packDone.ok, `status=${packDone.status} ${JSON.stringify(packDone.data?.message || '')}`)
   const verified = await verifySmokeTaskPackages(http, pool, taskId, { token, headers: ctx.pdaHeaders() })
   log.assert('出库逐箱扫码核对成功', verified.every(r => r.ok), JSON.stringify(verified.map(r => r.data)))

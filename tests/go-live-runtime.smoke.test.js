@@ -22,6 +22,14 @@ function rejected(response, status, code, message) {
   if (code) assert.equal(response.data.code, code)
   if (message) assert.equal(response.data.message, message)
 }
+async function disposalScan(disposalId, purchase, qty) {
+  const detail = await ctx.ok('GET', `/disposals/${disposalId}`, undefined, { user: 'operator' })
+  const matching = detail.items.filter(row => Number(row.productId) === purchase.product.id && Number(row.disposeType) === 3)
+  assert.equal(matching.length, 1, '[FIXTURE] 必须准确匹配本次采购商品的报废明细')
+  assert.equal(matching[0].quantity, qty)
+  assert.equal(purchase.containers.length, 1, '[FIXTURE] 报废用例限定本批收货唯一容器')
+  return { scans: [{ itemId: Number(matching[0].id), containerId: Number(purchase.containers[0].containerId), qty }] }
+}
 async function source(product, handlingType, quantity) {
   const body = { intentUuid: randomUUID(), operationUuid: randomUUID(), productId: product.id, warehouseId: ctx.warehouse.id, unit: product.unit, handlingType, quantity }
   const key = randomUUID(), ack = must(await ctx.post('/disposals/handling-sources', body, { key }))
@@ -235,8 +243,14 @@ test('本轮真实事务与API验收', { concurrency: false }, async t => {
     await ctx.ok('POST', `/disposals/${active.id}/approve`, {}, { user: 'approver' })
     budget(await sourceView(s.id), { actualExecutedQuantity: 0, availableQuantity: 2 })
     assert.equal(await ctx.stock(purchase.product.id), 8)
-    const key = randomUUID(), disposed = await ctx.ok('POST', `/disposals/${active.id}/dispose`, {}, { key })
-    assert.deepEqual(await ctx.ok('POST', `/disposals/${active.id}/dispose`, {}, { key }), disposed)
+    const scan = await disposalScan(active.id, purchase, 3)
+    const route = `/disposals/${active.id}/dispose`, key = randomUUID()
+    rejected(await ctx.post(route, scan), 403, 'WAREHOUSE_OPERATOR_REQUIRED')
+    const disposed = await ctx.ok('POST', route, scan, { user: 'operator', key })
+    assert.deepEqual(await ctx.ok('POST', route, scan, { user: 'operator', key }), disposed)
+    const scanned = await ctx.rows('SELECT disposal_item_id, container_id, qty, scanned_by, device_id FROM inventory_disposal_scans WHERE disposal_id=?', [active.id])
+    assert.deepEqual(scanned.map(row => [Number(row.disposal_item_id), Number(row.container_id), Number(row.qty), Number(row.scanned_by), Number(row.device_id)]),
+      [[scan.scans[0].itemId, scan.scans[0].containerId, 3, ctx.users.operator.id, ctx.deviceId]], '[BUSINESS] 原键重放仅留一次实际容器和作业员的扫码记录')
     assert.equal(await ctx.stock(purchase.product.id), 5)
     const scrap = await ctx.rows('SELECT quantity FROM disposal_scrapped WHERE disposal_id=?', [active.id])
     assert.equal(scrap.length, 1); assert.equal(Number(scrap[0].quantity), 3)
@@ -270,7 +284,7 @@ test('本轮真实事务与API验收', { concurrency: false }, async t => {
     assert.equal((await ctx.rows("SELECT id FROM inventory_logs WHERE ref_type='disposal' AND ref_id=?", [id])).length, 0)
     assert.deepEqual(await ctx.ok('POST', `/disposals/${id}/sign-conversion`, body, { key, user: 'approver' }), ack)
     rejected(await ctx.post(`/disposals/${id}/sign-conversion`, { ...body, operationUuid: randomUUID() }, { user: 'approver' }), 409, 'DISPOSAL_ALREADY_CONVERTED')
-    rejected(await ctx.post(`/disposals/${id}/dispose`, {}), 409, 'DISPOSAL_ALREADY_CONVERTED')
+    rejected(await ctx.post(`/disposals/${id}/dispose`, await disposalScan(id, purchase, 1), { user: 'operator' }), 409, 'DISPOSAL_ALREADY_CONVERTED')
     const scrapSource = ack.sources.find(row => row.handlingType === 3), s = { ...scrapSource, id: scrapSource.sourceId }
     const fresh = await ctx.ok('POST', '/disposals', { warehouseId: ctx.warehouse.id, warehouseName: ctx.warehouse.name,
       disposalSource: await reference(s), items: [{ productId: product.id, quantity: 1, disposeType: 3 }] })
@@ -284,11 +298,12 @@ test('本轮真实事务与API验收', { concurrency: false }, async t => {
       scrap: await ctx.rows('SELECT * FROM disposal_scrapped WHERE disposal_id=? ORDER BY id', [fresh.id]),
       operations: await ctx.rows("SELECT * FROM operation_requests WHERE resource_type='inventory_disposal' AND resource_id=? ORDER BY id", [fresh.id]) })
     const beforeDraft = await draftFacts()
-    rejected(await ctx.post(`/disposals/${fresh.id}/dispose`, {}), 400, null, '处置单尚未提交')
+    const freshScan = await disposalScan(fresh.id, purchase, 1)
+    rejected(await ctx.post(`/disposals/${fresh.id}/dispose`, freshScan, { user: 'operator' }), 400, null, '处置单尚未提交')
     assert.deepEqual(await draftFacts(), beforeDraft, '未提交mixed3新草稿拒绝执行不得产生扣库、报废日志、操作回执或资金')
     await ctx.ok('POST', `/disposals/${fresh.id}/submit`, {})
     await ctx.ok('POST', `/disposals/${fresh.id}/approve`, {}, { user: 'approver' })
-    await ctx.ok('POST', `/disposals/${fresh.id}/dispose`, {})
+    await ctx.ok('POST', `/disposals/${fresh.id}/dispose`, freshScan, { user: 'operator' })
     const final = await release(s, { user: 'approver' })
     assert.deepEqual([final.executedQuantity, final.releasedQuantity], [1, 0])
     const original = await handlingOwn(body.operationUuid, `disposal.handling.legacy.convert.${id}`, key, null, 'approver')
