@@ -27,7 +27,7 @@
     "jsonwebtoken": "^9.0.2",
     "mammoth": "^1.13.0",
     "multer": "^2.5.0",
-    "mysql2": "^3.24.6",
+    "mysql2": "^3.26.1",
     "pdf-parse": "^2.4.5",
     "proxy-addr": "^2.0.8",
     "zod": "^4.6.7"
