@@ -39,6 +39,9 @@ const engine = load(path.join(root, 'backend/src/engine/containerEngine.js'), {
   '../utils/unitConversion': unitConversion,
 })
 const helpers = load(path.join(root, 'backend/src/modules/warehouse-tasks/warehouse-tasks.helpers.js'), {
+  '../packages/package-label': load(path.join(root, 'backend/src/modules/packages/package-label.js'), {
+    '../../utils/AppError': AppError,
+  }),
   '../../utils/AppError': AppError,
   '../../utils/warehouseScope': warehouseScope,
   '../../utils/codeGenerator': {},

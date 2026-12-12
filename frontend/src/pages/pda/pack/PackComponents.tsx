@@ -4,6 +4,7 @@ import { usePdaWriteAccess } from '@/hooks/usePdaWriteAccess'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { ArrowLeft, CircleCheck, Package as PackageIcon, Printer, Trash2 } from 'lucide-react'
 import { qty as formatQty } from '@/lib/format'
+import { formatPrintIssue } from '@/utils/displayFormatters'
 import { roundQuantity } from '@/lib/qtyStep'
 import { formatUnitTotalsSummary } from '@/lib/unitSummary'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
@@ -214,7 +215,7 @@ export function PackedInBoxCard({
       <div className="px-3.5 py-3">
         <BoxItemRows
           items={pkg.items}
-          emptyText="扫描下方条码装入本箱"
+          emptyText={canEdit ? '扫描下方条码装入本箱' : '本箱暂无商品'}
           canEdit={canEdit}
           removingItemId={removingItemId}
           onRemoveItem={onRemoveItem}
@@ -403,7 +404,7 @@ export function DoneBoxDetail({
         <div className="space-y-3 px-3.5 py-3">
           <BoxItemRows
             items={pkg.items}
-            emptyText="箱内已无商品，可扫描下方条码补装，或作废本箱"
+            emptyText={canEdit ? '箱内已无商品，可扫描下方条码补装，或作废本箱' : '本箱暂无商品'}
             canEdit={canEdit}
             removingItemId={removingItemId}
             onRemoveItem={onRemoveItem}
@@ -412,7 +413,7 @@ export function DoneBoxDetail({
           <div className="space-y-2 border-t border-border/60 pt-3">
             {pkg.printStatus?.errorMessage && (
               <p className="rounded-xl bg-destructive/10 px-3 py-2 text-xs text-destructive-ink [overflow-wrap:anywhere]">
-                箱贴异常：{pkg.printStatus.errorMessage}
+                箱贴异常：{formatPrintIssue(pkg.printStatus.errorMessage)}
               </p>
             )}
             {pkg.printStatus?.key === 'awaiting_print' ? (

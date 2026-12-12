@@ -149,7 +149,7 @@ function reconcile<T extends ScannedContainer>(original: T[], local: T[], latest
   return { merged, differences }
 }
 
-type RecentSurplusReceipt = Pick<RegisterSurplusResult, 'itemId' | 'locationId' | 'printJobId'>
+type RecentSurplusReceipt = Pick<RegisterSurplusResult, 'itemId' | 'locationId' | 'printJobId' | 'barcode'> & { id: number }
 
 export function isSurplusPrintJobId(id: number | null): id is number {
   return id != null && Number.isSafeInteger(id) && id > 0
@@ -259,16 +259,22 @@ export function useStockcheckDraft({ checkId, scope, detail, canUpdateCheck, ref
     },
   })
 
-  // 回执确认登记成功，打印任务号可能为空。详情刷新前按原明细和库位归集，避免误报尚未登记。
-  const [recentSurplusReceipts, setRecentSurplusReceipts] = useState<RecentSurplusReceipt[]>([])
+  // 回执先到时只借用原任务号和条码，不猜实盘量。正式行出现后以它的复扫状态和任务号为准。
+  const [verifiedSurplus, setVerifiedSurplus] = useState<RecentSurplusReceipt[]>([])
+  const recentSurplusReceipts = useMemo(() => {
+    if (!verifiedSurplus.length) return verifiedSurplus
+    const loaded = new Set(detail?.items.flatMap(item => (item.surplusEntries ?? []).map(entry => entry.id)))
+    return verifiedSurplus.filter(entry => !loaded.has(entry.id))
+  }, [detail?.items, verifiedSurplus])
   const surplusAction = useCriticalPdaAction<RegisterSurplusResult>({
     action: `stockcheck.surplus.${checkId}`,
     requireBoundWarehouse: true,
     label: `登记盘盈 ${detail?.checkNo || ''}`,
     onConfirmed: data => {
       if (!isCurrent()) return
-      const { itemId, locationId, printJobId } = data
-      setRecentSurplusReceipts(prev => [...prev, { itemId, locationId, printJobId }])
+      const { itemId, locationId, printJobId, surplusId: id, barcode } = data
+      setVerifiedSurplus(prev => prev.some(entry => entry.id === id)
+        ? prev : [...prev, { id, itemId, locationId, printJobId, barcode }])
       const unit = detail?.items.find(item => item.id === itemId)?.unit ?? ''
       const next = isSurplusPrintJobId(printJobId) ? '打印贴标后请复扫确认' : '未返回有效打印任务号'
       ok(`已登记盘盈新条码 ${data.barcode}（${formatQty(data.qty)}${unit} · ${data.locationCode}），${next}`)

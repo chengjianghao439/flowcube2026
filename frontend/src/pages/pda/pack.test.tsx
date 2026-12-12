@@ -906,6 +906,53 @@ test('普通仓员直达待装箱任务时只读，即便缓存有装箱权限�
   expect(st.scannerOnScan).toBeNull()
 })
 
+test('普通仓员看正在使用的空箱或已装箱时不收到扫码和作废指引', async () => {
+  useAuthStore.setState({ user: {
+    id: 8, username: 'picker', realName: '仓员', roleId: 7, roleCode: 'preset_warehouse_operator', roleName: '仓库作业员',
+    permissions: ['pda.warehouse.execute', 'warehouse.task.view'],
+  } })
+  st.customPackages = [
+    { id: 8, barcode: 'L000008', status: 1, items: [] },
+    { id: 9, barcode: 'L000009', status: 2, items: [] },
+  ]
+  mount()
+  await flush()
+  expect(container.textContent).toContain('只读查看')
+  expect(container.textContent).toContain('L000008')
+  expect(container.textContent).not.toContain('扫描下方条码')
+  await showDoneBox('L000009')
+  expect(container.textContent).toContain('本箱暂无商品')
+  expect(container.textContent).not.toMatch(/扫描下方条码|作废本箱|补打箱贴/)
+  expect(st.scannerOnScan).toBeNull()
+})
+
+async function showDoneBox(barcode: string) {
+  for (const title of ['已装箱', barcode]) {
+    const button = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes(title))
+    expect(button, title).toBeTruthy()
+    await act(async () => { button!.click() })
+    await flush()
+  }
+  expect(container.textContent).toContain('返回箱列表')
+}
+
+test.each([
+  ['no printer available', '没有可用的打印机'],
+  ['label render failed: LABEL_RENDER_INVALID', '标签生成失败'],
+  ['print client went offline', '打印电脑已离线'],
+  ['打印机缺纸', '打印机缺纸'],
+])('已装箱的打印问题显示具体中文原因 %s', async (errorMessage, reason) => {
+  st.customPackages = [{
+    id: 8, barcode: 'L000008', status: 2, items: [],
+    printStatus: { key: 'failed', label: '打印失败', errorMessage },
+  }]
+  mount()
+  await flush()
+  await showDoneBox('L000008')
+  expect(container.textContent).toContain(`箱贴异常：${reason}`)
+  expect(container.textContent).not.toMatch(/no printer available|label render failed|print client went offline/)
+})
+
 test('双页签装箱页：无进行中箱且有未装明细时自动新建一箱，并同时展示已装/未装明细', async () => {
   st.customPackages = []
   st.customTaskItems = [

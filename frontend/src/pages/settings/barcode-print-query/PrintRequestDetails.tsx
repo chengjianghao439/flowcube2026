@@ -1,5 +1,5 @@
 import { formatDisplayDateTime } from '@/lib/dateTime'
-import { formatPrintStatus } from '@/utils/displayFormatters'
+import { formatPrintIssue, formatPrintStatus } from '@/utils/displayFormatters'
 import type { BarcodePrintJobInfo } from '@/types/print-jobs'
 
 const REF_LABELS: Record<string, string> = {
@@ -51,7 +51,7 @@ export default function PrintRequestDetails({ job, hasNewerJob, allowReprint }: 
         </div>)}
         {job.errorMessage && <div className="min-w-0 space-y-0.5 sm:col-span-2">
           <dt className="text-xs text-muted-foreground">错误</dt>
-          <dd className="whitespace-pre-wrap text-destructive-ink [overflow-wrap:anywhere]">{job.errorMessage}</dd>
+          <dd className="whitespace-pre-wrap text-destructive-ink [overflow-wrap:anywhere]">{formatPrintIssue(job.errorMessage)}</dd>
         </div>}
       </dl>
       <p className="border-t pt-3 text-xs leading-5 text-muted-foreground">

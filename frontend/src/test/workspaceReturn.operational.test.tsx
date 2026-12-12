@@ -58,7 +58,7 @@ const cases=[
  {page:'/kits',api:'kits',op:'getKitsApi',url:'?keyword=KEEP',open:'维护',close:'关闭',result:'铰链套'},
  {page:'/credit-overrides',api:'credit',op:'listCreditOverridesApi',url:'?keyword=KEEP&status=1',open:'详情 / 记录',close:'关闭',result:'SYN42'},
  {page:'/price-change',api:'http',op:'/price-change',input:'搜索单号/商品…',open:'详情 / 记录',close:'关闭',result:'SYN42'},
- {page:'/stockcheck',api:'stockcheck',op:'getCheckListApi',input:'搜索单号/仓库…',open:'查看/填写',close:'关闭',result:'SYN42'},
+ {page:'/stockcheck',api:'stockcheck',op:'getCheckListApi',input:'搜索单号/仓库…',open:'查看详情',close:'关闭',result:'SYN42'},
  {page:'/disposals',api:'disposal',op:'getDisposalListApi',input:'请输入关键字…',open:'查看/处理',close:'关闭',result:'SYN42'},
  {page:'/plastic-boxes',api:'boxes',op:'getPlasticBoxesApi',input:'搜索条码 / 商品…',open:'详情',close:'关闭',result:'SYN42'},
  {page:'/customers',api:'customers',op:'getCustomersApi',input:'搜索客户编码或名称',open:'编辑',close:'取消',result:'SYN42'},
@@ -79,6 +79,11 @@ for(const c of cases)test('实际'+c.page+'筛选→真实详情/抽屉/编辑�
  if(!c.localFilter)expect(request()).toMatchObject({keyword:'KEEP'});const applied=request();expect(h.activeText()).toContain(c.result)
  if(!h.buttons().some(b=>b.textContent?.trim()===c.open))await h.click('更多操作')
  await h.click(c.open);expect(document.querySelector('[role="dialog"]')).not.toBeNull();expect(document.querySelector('[role="dialog"]')!.textContent).not.toMatch(/加载失败|读取失败|不存在或已删除/)
+ if (c.page === '/stockcheck') {
+   const detail = document.querySelector('[role="dialog"]')!
+   expect(detail.textContent).not.toMatch(/查看\/填写|一键按账面填充/)
+   expect(detail.querySelector('input[type="number"],input[inputmode="decimal"],input[inputmode="numeric"]')).toBeNull()
+ }
  await h.click(c.close);expect(document.querySelector('[role="dialog"]')).toBeNull();await h.go('/dashboard');await h.go(c.page+(c.url||''));expect(request()).toEqual(applied);expect(h.activeText()).toContain(c.result)
  if (c.input) {
    await h.click('查询')

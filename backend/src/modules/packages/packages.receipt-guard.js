@@ -4,6 +4,7 @@ const { assertTaskScope } = require('../warehouse-tasks/warehouse-tasks.helpers'
 
 const PRINT_LABEL_BASE_ACTION = 'package.print-label'
 const CREATE_PACKAGE_ACTION = 'package.create'
+const WORK_RECEIPT_ACTION = /^(package\.(?:add|remove-item|void|finish|print-label))(?:[.:]([1-9]\d*))?$/
 const requireDevice = pdaSessionRequired()
 const optionalDevice = pdaSessionOptional()
 
@@ -59,31 +60,33 @@ function assertFinishReceiptConsistent(data, packageId, taskId) {
   if (Number(data?.id) !== Number(packageId) || Number(data?.warehouseTaskId) !== Number(taskId)
       || (data.printJob?.jobType != null && data.printJob.jobType !== 'package_label')
       || (data.printJob?.id != null && Number(data.printJob.id) !== Number(data.printJobId))) {
-    throw new AppError('封箱回执与箱子或原任务不一致，请保留记录并核对', 409, 'PACKAGE_FINISH_RECEIPT_INVALID')
+    throw new AppError('封箱结果与箱子或原任务不一致，请保留记录并核对', 409, 'PACKAGE_FINISH_RECEIPT_INVALID')
   }
 }
 
 // 按实际命中的动作检查，兼容仅传基础动作的旧终端。回执只证明当时的结果，不要求箱子现在仍封好。
 async function assertPackageWorkReceipt(conn, receipt, context, req, res) {
-  const matched = /^(package\.(?:print-label|finish))(?:[.:]([1-9]\d*))?$/.exec(context.matchedAction)
+  const matched = WORK_RECEIPT_ACTION.exec(context.matchedAction)
   if (!matched || receipt.status !== 'success') return
   const { requirePermission, requirePdaExecution } = require('../../middleware/auth')
   const { PERMISSIONS } = require('../../constants/permissions')
   const run = middleware => new Promise((resolve, reject) => middleware(req, res, error => error ? reject(error) : resolve()))
   const isPrint = matched[1] === PRINT_LABEL_BASE_ACTION
-  if (isPrint) {
-    await run(optionalDevice)
-    await run(requirePermission(PERMISSIONS.PRINT_JOB_REPRINT))
-  } else {
+  const isFinish = matched[1] === 'package.finish'
+  if (isFinish) {
     await run(require('../../middleware/pdaOnly').pdaOnly)
     await run(requireDevice)
     await run(requirePdaExecution(PERMISSIONS.WAREHOUSE_TASK_PACK))
+  } else {
+    // 装入、移出、作废仍允许本人核对旧操作。只要经 PDA 查询，就要收窄至当前作业仓。
+    await run(optionalDevice)
+    if (isPrint) await run(requirePermission(PERMISSIONS.PRINT_JOB_REPRINT))
   }
   const { resourceId } = receipt
-  const requested = /^(?:package\.(?:print-label|finish))[.:]([1-9]\d*)$/.exec(context.requestedAction)
+  const requested = WORK_RECEIPT_ACTION.exec(context.requestedAction)
   const invalid = () => new AppError('无法核对原箱或所属任务，请保留记录并核对', 409, 'PACKAGE_RECEIPT_INVALID')
   if (receipt.resourceType !== 'package' || !Number.isSafeInteger(resourceId) || resourceId <= 0
-      || (matched[2] && Number(matched[2]) !== resourceId) || (requested && Number(requested[1]) !== resourceId)) throw invalid()
+      || (matched[2] && Number(matched[2]) !== resourceId) || (requested?.[2] && Number(requested[2]) !== resourceId)) throw invalid()
   const [[task]] = await conn.query(
     `SELECT t.id, t.warehouse_id FROM packages p
      JOIN warehouse_tasks t ON t.id=p.warehouse_task_id AND t.deleted_at IS NULL
@@ -91,7 +94,9 @@ async function assertPackageWorkReceipt(conn, receipt, context, req, res) {
   if (!task || task.warehouse_id == null) throw invalid()
   assertTaskScope(task, { scopeWarehouseIds: req.user?.warehouseIds, pdaWarehouseId: req.pda?.warehouseId })
   if (isPrint) assertPrintLabelReceiptConsistent(PRINT_LABEL_BASE_ACTION, receipt, task.warehouse_id)
-  else assertFinishReceiptConsistent(receipt.data, resourceId, task.id)
+  if (isFinish) assertFinishReceiptConsistent(receipt.data, resourceId, task.id)
+  if (matched[1] === 'package.void' && (Number(receipt.data?.id) !== resourceId
+      || Number(receipt.data?.warehouseTaskId) !== Number(task.id))) throw invalid()
 }
 
 async function assertCreatePackageReceipt(conn, receipt, context, req, res) {

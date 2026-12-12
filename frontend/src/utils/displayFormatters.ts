@@ -70,6 +70,16 @@ export function formatBackendCode(code: unknown, fallback = '操作失败，请�
   return fallback
 }
 
+// 翻译服务端的固定原因，保留设备回报的具体故障。失败原因不代表可以重新出纸。
+export function formatPrintIssue(message: string): string {
+  const raw = message.trim()
+  if (raw === 'no printer available') return '没有可用的打印机'
+  if (raw === 'print client went offline') return '打印电脑已离线，请核对现场是否已出纸'
+  if (raw === 'container voided') return '库存条码已作废'
+  if (raw.startsWith('label render failed:')) return '标签生成失败，请检查打印模板和标签内容'
+  return raw
+}
+
 export function formatPrintStatus(statusKey?: PrintStatusKey | null, stateLabel?: string | null, errorMessage?: string | null): string {
   const key = asTrimmedString(statusKey)
   if (key && PRINT_STATUS_LABELS[key]) return PRINT_STATUS_LABELS[key]

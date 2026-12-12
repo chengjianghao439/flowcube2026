@@ -571,6 +571,44 @@ test.each([0, 2, 3])('盘盈状态 %i 在商品与库位均禁止放行历史任
   expect(host.textContent).not.toMatch(/登记盘盈建标|提交库位|手动输入/)
 })
 
+test.each(['商品', '库位'])('首笔盘盈按%s登记，尚无扫码且明细晚到时不提交零实盘，新条码能先复扫', async mode => {
+  const base = detail()
+  const emptyItem = { ...base.items[0], actualQty: null, scans: [], scannedContainerCount: 0 }
+  api.detail.mockResolvedValue({ ...base, items: [emptyItem] })
+  api.surplus.mockResolvedValueOnce({ ...surplusResult, actualQty: null })
+  await mount()
+  await until(() => expect(host.textContent).toContain('测试商品'))
+  if (mode === '库位') await click('按库位')
+  await click(mode === '商品' ? '测试商品' : 'A01')
+  if (mode === '商品') expect(host.textContent).toContain('核对零实盘')
+  const confirm = await enterSurplus()
+  await act(async () => { confirm.click() })
+  await until(() => expect(confirm.isConnected).toBe(false))
+  expect(api.surplus).toHaveBeenCalledOnce()
+  expect(host.textContent).not.toMatch(/核对零实盘|按 0 提交|实盘 \(个\)0|提交库位 A01/)
+  expect(host.querySelector<HTMLElement>('[data-print-ids]')?.dataset.printIds).toBe('901')
+  expect(host.textContent).toContain('刷新盘盈明细')
+  await act(async () => {
+    for (const key of [...registeredSurplus.barcode, 'Enter']) {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }))
+    }
+  })
+  await until(() => expect(api.rescan).toHaveBeenCalledWith(11, 1, 'I0301'))
+  expect(api.rescan).toHaveBeenCalledOnce()
+  expect(api.item).not.toHaveBeenCalled()
+  expect(api.location).not.toHaveBeenCalled()
+
+  api.detail.mockResolvedValue({ ...base, items: [{ ...emptyItem, surplusEntries: [
+    { ...registeredSurplus, labelConfirmedAt: '2026-12-13 07:00:00' },
+  ] }] })
+  await click('刷新盘盈明细')
+  await until(() => expect(host.textContent).toContain('已复扫'))
+  expect(host.textContent).not.toContain('刷新盘盈明细')
+  expect(host.querySelector<HTMLElement>('[data-print-ids]')?.dataset.printIds).toBe('901')
+  if (mode === '商品') expect(host.textContent).toContain('提交本商品（0 个条码 / 实盘 1）')
+  else expect(host.textContent).toContain('提交库位 A01')
+})
+
 test('盘盈首笔回执核实后，商品明细未更新也可打印，刷新后同号只出现一次', async () => {
   api.surplus.mockRejectedValueOnce(Error('响应中断'))
   api.receipt.mockResolvedValue({ ...approved, data: { ...surplusResult, itemId: 9 } })
@@ -584,6 +622,8 @@ test('盘盈首笔回执核实后，商品明细未更新也可打印，刷新�
   expect(api.surplus).toHaveBeenCalledOnce()
   expect(button('打印盘盈新条码标签').dataset.printIds).toBe('901')
   expect(host.textContent).not.toContain('已登记盘盈建标（0）')
+  expect(host.textContent).toContain('刷新盘盈明细')
+  expect(host.textContent).not.toContain('提交本商品（1 个条码 / 实盘 4）')
   const base = detail()
   api.detail.mockResolvedValue({ ...base, items: [{ ...base.items[0], surplusEntries: [registeredSurplus] }] })
   await act(async () => { await client.invalidateQueries() })
@@ -1009,7 +1049,7 @@ test('盘盈回执的明细、库位或数量不符时保留原记录，核对�
   const confirm = await enterSurplus()
   await act(async () => { confirm.click() })
   await until(() => expect(host.textContent).toContain('不一致'))
-  for (const change of [{ locationId: 9 }, { qty: 2 }, { checkId: 12 }]) {
+  for (const change of [{ locationId: 9 }, { qty: 2 }, { checkId: 12 }, { surplusId: 0 }, { surplusId: 1.5 }]) {
     api.receipt.mockResolvedValue({ ...approved, data: { ...surplusResult, ...change } })
     await click('确认上次结果')
     await until(() => expect(button('确认上次结果').disabled).toBe(false))

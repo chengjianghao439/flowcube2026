@@ -130,7 +130,7 @@ const requestStatus = async (req, res, next) => {
     if ([receiptContext.requestedAction, receiptContext.matchedAction].some(action => String(action ?? '').startsWith('disposal.dispose'))) {
       await require('../disposal/disposal.receipt').assertDisposalReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
     }
-    if (/^package\.(?:finish|print-label)(?:[.:]|$)/.test(receiptContext.matchedAction ?? '')) {
+    if (receiptContext.matchedAction?.startsWith('package.')) {
       await assertPackageWorkReceipt(require('../../config/db').pool, data, receiptContext, req, res)
     }
     if (/^package\.create\.[1-9]\d*$/.test(String(receiptContext.matchedAction ?? ''))) {

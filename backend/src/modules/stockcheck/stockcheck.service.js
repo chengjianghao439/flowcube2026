@@ -1014,10 +1014,14 @@ async function confirmSurplusBarcode(id, surplusId, { barcode }, scopeWarehouseI
     if (String(barcode || '').trim().toUpperCase() !== String(entry.barcode || '').trim().toUpperCase()) {
       throw new AppError(`扫描条码与盘盈新建条码 ${entry.barcode} 不一致`, 400, 'SURPLUS_BARCODE_MISMATCH')
     }
-    await conn.query(
-      'UPDATE inventory_check_surplus_entries SET label_confirmed_at = COALESCE(label_confirmed_at, NOW()) WHERE id = ?',
-      [surplusId],
-    )
+    // 取消会作废未入库的条码。仍持有盘点单行锁时核对状态，已确认的同码重试只读原结果。
+    if (entry.label_confirmed_at == null) {
+      assertStatusAction('stockcheck', 'edit', checkRow.status)
+      await conn.query(
+        'UPDATE inventory_check_surplus_entries SET label_confirmed_at = NOW() WHERE id = ?',
+        [surplusId],
+      )
+    }
     await conn.commit()
     return { surplusId: Number(surplusId), barcode: entry.barcode, confirmed: true }
   } catch (e) {

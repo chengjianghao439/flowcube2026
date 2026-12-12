@@ -221,7 +221,11 @@ test('点选商品后点一次「确认收货登记」即提交，并展示手�
   await act(async () => { buttonByText('打印收货标签（1 张）').click() })
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
   expect(releasedBodies).toEqual([{ jobIds: [198] }])
-  expect(host.textContent).toContain('已提交打印（1 张）')
+  expect(host.textContent).toContain('已提交 1 张标签打印，请确认出纸')
+  const processed = buttonByText('已处理（1 张）')
+  expect(processed.disabled).toBe(true)
+  await act(async () => { processed.click() })
+  expect(releasedBodies).toEqual([{ jobIds: [198] }])
 })
 
 test('应收 1 件填 2 件时直接拦截超收，禁用提交且不弹出超收确认框', async () => {

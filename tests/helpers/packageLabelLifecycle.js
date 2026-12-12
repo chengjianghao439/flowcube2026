@@ -93,6 +93,21 @@ module.exports = async function checkPackageLabels({ check, ctx, code, printerId
         assert.equal(await claim(id), undefined)
       }
     })
+    await check('同批含已清理的任务时只放行仍存在的标签，缺少的编号单独返回', async () => {
+      const box = await prepare()
+      const { printJobId: id } = await box.finish()
+      const missing = Number.MAX_SAFE_INTEGER
+      const opts = { scopeWarehouseIds: scope, pdaWarehouseId: warehouseId }
+      const first = await labels.releaseManualPrintJobs([missing, id, missing], opts)
+      assert.deepEqual(first.releasedIds, [id])
+      await complete(await claim(id))
+      assert.deepEqual(first.failedIds, [missing])
+      const repeated = await labels.releaseManualPrintJobs([id, missing], opts)
+      assert.deepEqual(repeated.alreadyQueuedIds, [id])
+      assert.deepEqual(repeated.failedIds, [missing])
+      assert.equal(await claim(id), undefined)
+      await assert.rejects(release(missing), { code: 'PRINT_JOB_NOT_FOUND' })
+    })
     for (const action of ['add', 'remove', 'void']) {
       await check(`箱贴 ${action} 后两个入口拒绝新补打，成功回执与历史不变`, async () => {
         const b = await prepare()
@@ -243,6 +258,36 @@ module.exports = async function checkPackageLabels({ check, ctx, code, printerId
       } finally {
         await pool.query('DELETE FROM user_warehouse_scope WHERE user_id=? AND warehouse_id=?', worker)
       }
+    })
+    await check('装入、移出、作废仅原账号在当前仓库范围内可核对，每次查询都复查设备仓', async () => {
+      const b = await prepare()
+      const actor = ctx.warehouseUser.id
+      const make = () => ({ ...work(), userId: actor })
+      const add = make(), remove = make(), cancel = make()
+      const entry = await boxes.addItem(b.id, { productCode: product.code, qty: 1 }, add)
+      await boxes.removeItem(b.id, { itemId: entry.itemId, qty: 1 }, remove)
+      await boxes.voidPackage(b.id, cancel)
+      const actions = [
+        [add.requestKey, 'package.add'],
+        [remove.requestKey, `package.remove-item.${b.id}`],
+        [cancel.requestKey, 'package'],
+      ]
+      const read = headers => Promise.all(actions.map(([k, a]) => receipt(k, a, headers, ctx.warehouseToken)))
+      const original = await read({})
+      assert.deepEqual(original.map(r => r.data.data?.resourceId), [b.id, b.id, b.id])
+      const wrongDevice = await read(ctx.pdaHeaders())
+      const worker = [actor, ctx.warehouse.id]
+      await pool.query('INSERT INTO user_warehouse_scope (user_id,warehouse_id) VALUES (?,?)', worker)
+      try {
+        const revoked = await read({})
+        for (const responses of [revoked, wrongDevice]) {
+          assert.deepEqual(responses.map(r => r.status), [403, 403, 403])
+          for (const response of responses) assert.equal(response.data.data?.data, undefined)
+        }
+      } finally {
+        await pool.query('DELETE FROM user_warehouse_scope WHERE user_id=? AND warehouse_id=?', worker)
+      }
+      assert.deepEqual((await read({})).map(r => r.status), [200, 200, 200])
     })
     await check('早期箱贴缺少用途时仍按箱贴释放，两个入口共用在途记录', async () => {
       const b = await prepare()

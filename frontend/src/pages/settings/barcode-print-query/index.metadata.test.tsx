@@ -72,6 +72,14 @@ test.each([{}, { requestPurpose: null, createdByName: null, requestedCopies: nul
   expect(dialog.textContent).not.toContain('来源打印记录')
 })
 
+test('未分配打印机的原始记录保留，详情说明当时没有可用的打印机', async () => {
+  render({ statusKey: 'unassigned', printStateLabel: '未配置打印机', errorMessage: 'no printer available', printerId: null, printerName: null })
+  const { dialog } = await openHistory()
+  expect(dialog.textContent).toContain('没有可用的打印机')
+  expect(dialog.textContent).not.toContain('no printer available')
+  expect(state.rows[0].latestJob?.errorMessage).toBe('no printer available')
+})
+
 test('失败记录在弹窗显示原错误和关联业务', async () => {
   render({ requestPurpose: 'initial', requestedCopies: 1, refType: 'inventory_container', refId: 11, refCode: 'I-TEST', errorMessage: '标签渲染失败', statusKey: 'failed', acknowledgedAt: null })
   expect(host.textContent).toContain('打印失败')

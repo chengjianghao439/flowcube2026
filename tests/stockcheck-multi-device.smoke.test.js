@@ -1023,7 +1023,30 @@ test('盘点同仓双人双机会话、冲突回执、串位、零盘、落账�
     }
     await c.finish()
     assert.deepEqual(ok(await surplus(), '状态推进后重放'), entry)
+    const confirmedAt = async () => (await pool.query(
+      'SELECT label_confirmed_at FROM inventory_check_surplus_entries WHERE check_id=? AND id=?',
+      [c.id, entry.surplusId],
+    ))[0][0].label_confirmed_at
+    const before = await confirmedAt()
+    assert.ok(before)
+    const repeated = await c.post('/surplus/' + entry.surplusId + '/confirm-barcode', { barcode: entry.barcode })
+    assert.equal(ok(repeated, '已确认条码在落账后只返回原结果').confirmed, true)
+    assert.deepEqual(await confirmedAt(), before)
     assert.equal((await c.detail()).items[0].actualQty, 10)
+  })
+
+  await t.test('甲机取消盘点后，乙机迟到的首笔复扫不得给作废的盘盈条码留下确认时间', async () => {
+    const c = await scoped()
+    const register = await c.post('/items/' + c.line.id + '/surplus', { locationId: c.a.id, qty: 1 }, second)
+    const entry = ok(register, '乙机登记盘盈')
+    ok(await c.cancel(), '甲机取消盘点')
+    const late = await c.post('/surplus/' + entry.surplusId + '/confirm-barcode', { barcode: entry.barcode }, second)
+    assert.equal(late.status, 400)
+    const [[evidence]] = await pool.query(
+      'SELECT label_confirmed_at FROM inventory_check_surplus_entries WHERE check_id=? AND id=?',
+      [c.id, entry.surplusId],
+    )
+    assert.equal(evidence.label_confirmed_at, null)
   })
 
   await t.test('盘盈打印记录写入中断时容器、打印、回执和实盘一起回滚，重试仍须清点原箱', async () => {

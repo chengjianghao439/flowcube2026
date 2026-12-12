@@ -69,9 +69,10 @@ export function assertReceiptIdentity(record: PendingRequestRecord, receipt: Ope
     if (data?.locationId !== record.metadata?.locationId) throw Error('返回结果与原盘点库位不一致，请保留原记录并核对')
   }
   if (receipt.status === 'success' && expected.kind === 'stockcheckSurplus') {
-    const data = receipt.data as { checkId?: unknown; itemId?: unknown; locationId?: unknown; qty?: unknown; barcode?: unknown } | null
+    const data = receipt.data as { checkId?: unknown; itemId?: unknown; locationId?: unknown; qty?: unknown; barcode?: unknown; surplusId?: unknown } | null
     const body = record.metadata?.requestBody as { locationId?: unknown; qty?: unknown } | undefined
     if (data?.checkId !== expected.id || data.itemId !== record.metadata?.itemId || data.locationId !== body?.locationId
+      || !Number.isSafeInteger(data.surplusId) || Number(data.surplusId) <= 0
       || data.qty !== body?.qty || typeof data.barcode !== 'string' || !data.barcode.trim()) {
       throw Error('返回结果与原盘盈登记不一致，请保留原记录并核对')
     }

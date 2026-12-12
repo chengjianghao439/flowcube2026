@@ -294,7 +294,7 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
     if (!canWrite() || !bc || !liveActiveItem || checking || pendingLooseBox) return 'ignored'
     const pendingSurplus = (liveActiveItem.surplusEntries ?? []).find(
       s => !s.labelConfirmedAt && s.barcode.toUpperCase() === bc.toUpperCase(),
-    )
+    ) ?? recentSurplusReceipts.find(s => s.itemId === liveActiveItem.id && s.barcode.toUpperCase() === bc.toUpperCase())
     if (pendingSurplus) {
       setChecking(true)
       try {
@@ -363,7 +363,7 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
     } finally {
       if (isCurrent()) setChecking(false)
     }
-  }, [canWrite, checkId, checking, detail, err, isCurrent, liveActiveItem, ok, pendingLooseBox, refetch, scanned, setScanned])
+  }, [canWrite, checkId, checking, detail, err, isCurrent, liveActiveItem, ok, pendingLooseBox, recentSurplusReceipts, refetch, scanned, setScanned])
 
   const requestLeaveActiveItem = useCallback(() => {
     if (!canUpdateCheck) { closeDraft(); return }
@@ -583,6 +583,7 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
     const pendingSurplus = (detail?.items ?? [])
       .flatMap(it => it.surplusEntries ?? [])
       .find(s => !s.labelConfirmedAt && s.barcode.toUpperCase() === bc.toUpperCase())
+      ?? recentSurplusReceipts.find(s => s.barcode.toUpperCase() === bc.toUpperCase())
     if (pendingSurplus) {
       if (pendingSurplus.locationId !== activeLocation.id) {
         err('请到登记盘盈的库位复扫新条码')
@@ -706,7 +707,7 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
     } finally {
       if (isCurrent()) setLocChecking(false)
     }
-  }, [activeLocation, canWrite, checkId, detail, err, isCurrent, itemByProductId, locChecking, locScanned, ok, pendingLocLooseBox, refetch, setLocScanned, warn])
+  }, [activeLocation, canWrite, checkId, detail, err, isCurrent, itemByProductId, locChecking, locScanned, ok, pendingLocLooseBox, recentSurplusReceipts, refetch, setLocScanned, warn])
 
   const confirmLocLooseBoxQty = useCallback(() => {
     if (!pendingLocLooseBox) return
@@ -981,6 +982,13 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
     />
   )
 
+  const refreshSurplusButton = (
+    <Button size="pda" variant="outline" className="w-full" disabled={isFetching}
+      onClick={() => { void refetch() }}>
+      {isFetching ? '正在更新盘盈明细…' : '刷新盘盈明细'}
+    </Button>
+  )
+
   function surplusPrintButton(entries: SurplusEntry[], recent: typeof recentSurplusReceipts, label: string) {
     if (!canReleasePrint) return null
     const ids = [...entries, ...recent].map(entry => entry.printJobId).filter(isSurplusPrintJobId)
@@ -1152,21 +1160,23 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
 
         {canUpdateCheck && (
           <PdaBottomBar>
-            <Button
-              size="pda"
-              className="w-full font-semibold tabular-nums"
-              disabled={writeBlocked || locked || locSaveAction.phase === 'submitting' || locChecking}
-              onClick={() => {
-                if (inScopeCount === 0 && expectedList.length > 0) setLocZeroConfirmOpen(true)
-                else void submitLocationScans()
-              }}
-            >
-              {locSaveAction.phase === 'submitting'
-                ? '提交中…'
-                : uncountedLocLooseBoxes.length > 0
-                  ? `还有 ${uncountedLocLooseBoxes.length} 个散件盒待输入实盘数`
-                  : `提交库位 ${activeLocation.code}（${inScopeCount} 个条码${locMismatchCount > 0 ? ` · ${locMismatchCount} 串位` : ''}）`}
-            </Button>
+            {recentLocationReceipts.length > 0 ? refreshSurplusButton : (
+              <Button
+                size="pda"
+                className="w-full font-semibold tabular-nums"
+                disabled={writeBlocked || locked || locSaveAction.phase === 'submitting' || locChecking}
+                onClick={() => {
+                  if (inScopeCount === 0 && expectedList.length > 0) setLocZeroConfirmOpen(true)
+                  else void submitLocationScans()
+                }}
+              >
+                {locSaveAction.phase === 'submitting'
+                  ? '提交中…'
+                  : uncountedLocLooseBoxes.length > 0
+                    ? `还有 ${uncountedLocLooseBoxes.length} 个散件盒待输入实盘数`
+                    : `提交库位 ${activeLocation.code}（${inScopeCount} 个条码${locMismatchCount > 0 ? ` · ${locMismatchCount} 串位` : ''}）`}
+              </Button>
+            )}
             <PdaScanner
               onScan={addLocationContainer}
               placeholder={`扫描 ${activeLocation.code} 在架条码或散件盒`}
@@ -1218,7 +1228,7 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
           </PdaDialog>
         )}
 
-        {locZeroConfirmOpen && (
+        {locZeroConfirmOpen && !recentLocationReceipts.length && (
           <PdaDialog
             title={`确认空位提交（${activeLocation.code}）`}
             description="本库位账面仍有在库条码，按 0 提交后对应商品未扫到的条码将计入盘亏。"
@@ -1256,13 +1266,11 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
     const allowDecimal = allowDecimalOf(activeItemView.productId)
     const specLine = [activeItemView.articleNumber, activeItemView.spec, activeItemView.color].filter(Boolean).join(' · ')
     const locations = activeItemView.locations ?? []
-    const itemPrintButton = surplusPrintButton(
-      activeSurplusEntries,
-      recentSurplusReceipts.filter(p => p.itemId === activeItemView.id),
-      '打印盘盈新条码标签',
-    )
-    const zeroCount = scanned.length === 0 && activeSurplusEntries.length === 0
-    const displayQty = canUpdateCheck ? totalCounted : activeItemView.actualQty
+    const recentItemReceipts = recentSurplusReceipts.filter(p => p.itemId === activeItemView.id)
+    const itemPrintButton = surplusPrintButton(activeSurplusEntries, recentItemReceipts, '打印盘盈新条码标签')
+    const waitingForSurplus = recentItemReceipts.length > 0
+    const zeroCount = !waitingForSurplus && scanned.length === 0 && activeSurplusEntries.length === 0
+    const displayQty = waitingForSurplus ? null : canUpdateCheck ? totalCounted : activeItemView.actualQty
     const locked = activeItem.hasLockedContainers || activeItemView.hasLockedContainers
     const diffPreview = displayQty == null || locked ? null : roundQuantity(displayQty - activeItemView.bookQty)
     const isMatched = diffPreview === 0 && (!zeroCount || activeItemView.bookQty === 0)
@@ -1313,7 +1321,7 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
             <div className="grid grid-cols-3 gap-2 text-center tabular-nums">
               <div className="rounded-xl bg-primary/10 px-2 py-2">
                 <p className="text-xs text-info-ink">实盘{activeItem.unit ? ` (${activeItem.unit})` : ''}</p>
-                <p className="mt-0.5 text-base font-bold text-info-ink">{displayQty == null ? '待盘' : formatQty(displayQty)}</p>
+                <p className="mt-0.5 text-base font-bold text-info-ink">{waitingForSurplus ? '更新中' : displayQty == null ? '待盘' : formatQty(displayQty)}</p>
               </div>
               <div className="rounded-xl bg-muted/50 px-2 py-2">
                 <p className="text-xs text-muted-foreground">账面{activeItem.unit ? ` (${activeItem.unit})` : ''}</p>
@@ -1501,22 +1509,24 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
                 未扫 {activeItemView.bookContainerCount} 个条码，账面 {formatQty(activeItemView.bookQty)} {activeItemView.unit}，按 0 提交将计入盘亏
               </p>
             )}
-            <Button
-              size="pda"
-              variant={zeroCount ? 'outline' : 'default'}
-              className="w-full font-semibold tabular-nums"
-              disabled={writeBlocked || locked || saveAction.phase === 'submitting' || checking}
-              onClick={() => {
-                if (zeroCount) setZeroSubmitConfirmOpen(true)
-                else void submit()
-              }}
-            >
-              {saveAction.phase === 'submitting'
-                ? '提交中…'
-                : uncountedLooseBoxes.length > 0
-                  ? `还有 ${uncountedLooseBoxes.length} 个散件盒待输入实盘数`
-                  : zeroCount ? '核对零实盘' : `提交本商品（${scanned.length} 个条码 / 实盘 ${formatQty(totalCounted)}）`}
-            </Button>
+            {waitingForSurplus ? refreshSurplusButton : (
+              <Button
+                size="pda"
+                variant={zeroCount ? 'outline' : 'default'}
+                className="w-full font-semibold tabular-nums"
+                disabled={writeBlocked || locked || saveAction.phase === 'submitting' || checking}
+                onClick={() => {
+                  if (zeroCount) setZeroSubmitConfirmOpen(true)
+                  else void submit()
+                }}
+              >
+                {saveAction.phase === 'submitting'
+                  ? '提交中…'
+                  : uncountedLooseBoxes.length > 0
+                    ? `还有 ${uncountedLooseBoxes.length} 个散件盒待输入实盘数`
+                    : zeroCount ? '核对零实盘' : `提交本商品（${scanned.length} 个条码 / 实盘 ${formatQty(totalCounted)}）`}
+              </Button>
+            )}
             <PdaScanner
               onScan={addContainer}
               placeholder="扫描在架条码 / 散件盒 / 复扫盘盈新条码"
@@ -1600,7 +1610,7 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
             </div>
           </PdaDialog>
         )}
-        {zeroSubmitConfirmOpen && (
+        {zeroSubmitConfirmOpen && !waitingForSurplus && (
           <PdaDialog
             title="确认按 0 实盘提交"
             description="继续提交将把未扫条码全部判为盘亏。"
@@ -1661,7 +1671,7 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
   const doneItems = allItems.filter(it => it.actualQty != null)
   const unconfirmedSurplusTotal = allItems.reduce(
     (sum, it) => sum + (it.surplusEntries ?? []).filter(s => !s.labelConfirmedAt).length,
-    0,
+    recentSurplusReceipts.length,
   )
   const hasLocked = allItems.some(it => it.hasLockedContainers)
   const allScanned = allItems.length > 0 && pendingItems.length === 0 && !hasLocked

@@ -908,7 +908,9 @@ async function releaseManualPrintJobs(jobIds, { scopeWarehouseIds = null, pdaWar
     const routes = new Map()
     const releasedIds = []
     const alreadyQueuedIds = new Set()
-    const failedIds = []
+    // 历史标签可能已过保留期。先按原请求核对缺失记录，再统计由后续任务接替的盘盈标签。
+    const presentIds = new Set(requested.map(row => Number(row.id)))
+    const failedIds = uniqIds.filter(id => !presentIds.has(id))
     const voidedIds = []
     let noPrinterCount = 0
     let renderFailedCount = 0
