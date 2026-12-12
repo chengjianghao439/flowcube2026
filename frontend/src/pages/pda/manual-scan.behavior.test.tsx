@@ -56,6 +56,10 @@ function deferred() {
 }
 const visible = (element: Element) => !element.closest('[hidden]')
 const manualInput = () => [...host.querySelectorAll<HTMLInputElement>('[data-scanner-manual][aria-label^="手动输入："]')].find(visible)
+// 反馈文案可能先于原请求恢复入口出现。等到用户真的能查询时再点同一个按钮。
+const waitForReceiptButton = () => vi.waitUntil(() =>
+  [...host.querySelectorAll('button')].find(button => visible(button) && button.textContent === '确认上次结果' && !button.disabled)
+)
 async function mount(page: ReactElement, initialEntry = '/') {
   await act(async () => root.render(<QueryClientProvider client={qc}><MemoryRouter initialEntries={[initialEntry]}>{page}<PdaGlobalFlash /></MemoryRouter></QueryClientProvider>))
   await settle()
@@ -192,8 +196,8 @@ test.each(['success', 'failed'])('拣货：未知扫码不清原码，原键%s�
   expect(manualInput()).toBe(input); expect(input.readOnly).toBe(true)
   await enter(input)
   receipt = () => ({ status: result, data: { id: 7 }, message: '已确认原结果' })
-  await vi.waitFor(() => expect([...host.querySelectorAll('button')].some(button => button.textContent === '确认上次结果' && !button.disabled)).toBe(true))
-  await act(async () => { [...host.querySelectorAll('button')].find(button => button.textContent === '确认上次结果')!.click() }); await settle()
+  const verifyBtn = await waitForReceiptButton()
+  await act(async () => { verifyBtn.click() }); await settle()
   if (result === 'success') await vi.waitFor(() => expect(manualInput()).toBeUndefined())
   else { await retained(input, 'I000011'); expect(input.readOnly).toBe(false) }
   const writes = requests.filter(r => r.url === '/scan-logs')
@@ -248,7 +252,7 @@ test('分拣恢复入口挂载前手输已只读，不能以只读作为可点�
     expect(input.readOnly).toBe(true)
     expect([...host.querySelectorAll('button')].find(button => button.textContent === '确认上次结果')).toBeUndefined()
     await act(async () => lockGate.resolve(null))
-    await vi.waitFor(() => expect([...host.querySelectorAll('button')].some(button => visible(button) && button.textContent === '确认上次结果' && !button.disabled)).toBe(true))
+    await waitForReceiptButton()
   } finally {
     await act(async () => lockGate.resolve(null)); await settle()
     Object.defineProperty(navigator, 'locks', { configurable: true, value: originalLocks })
@@ -337,8 +341,10 @@ test.each([{ name: '分拣', page: <Sort />, barcode: 'A01' }, { name: '出库',
   } else {
     const confirmBtn = [...host.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('确认本任务出库'))
     expect(confirmBtn?.disabled).toBe(true)
-    const verifyBtn = [...host.querySelectorAll<HTMLButtonElement>('button')].find(b => visible(b) && b.textContent === '确认上次结果')!
-    await act(async () => { verifyBtn.click() }); await settle()
+    const verifyBtn = await waitForReceiptButton()
+    const previousQueries = requests.filter(r => r.url?.startsWith('/system/request-status/')).length
+    await act(async () => { verifyBtn.click() })
+    await vi.waitFor(() => expect(requests.filter(r => r.url?.startsWith('/system/request-status/')).length).toBeGreaterThan(previousQueries))
   }
   const writes = requests.filter(r => r.method === 'put')
   expect(writes).toHaveLength(1)
@@ -361,11 +367,10 @@ test.each([
     const confirmBtn = [...host.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('确认本任务出库'))!
     await act(async () => { confirmBtn.click() })
   }
-  // 只读也覆盖原键持久化前的提交阶段；真实恢复入口挂载且可点击才可核原结果。
-  await vi.waitFor(() => expect([...host.querySelectorAll('button')].some(button => visible(button) && button.textContent === '确认上次结果' && !button.disabled)).toBe(true))
+  const verifyBtn = await waitForReceiptButton()
   if (name === '分拣') expect(input.readOnly).toBe(true)
   receipt = () => ({ status: result, data: name === '出库' ? {taskId: parcel.warehouseTaskId} : { allSorted: false, progress: '2/4' }, message: '已确认原结果' })
-  await act(async () => { [...host.querySelectorAll('button')].find(b => b.textContent === '确认上次结果')!.click() }); await settle()
+  await act(async () => { verifyBtn.click() }); await settle()
   if (result === 'success') {
     await vi.waitFor(() => expect(manualInput()).toBeUndefined())
     expect(host.textContent).not.toContain('请将以下商品放入指定分拣格')

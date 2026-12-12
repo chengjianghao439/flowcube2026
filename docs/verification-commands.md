@@ -23,7 +23,7 @@
 
 ## 架构试点回归
 
-- `npm run test:frontend-unit` 覆盖单据草稿和真实待确认流程。定位盘点问题可用 `npm --prefix frontend run test:unit -- src/pages/pda/stockcheck-versions.test.ts src/pages/pda/stockcheck.scan-ui.test.tsx src/pages/pda/stockcheck.recovery.test.tsx src/hooks/useCriticalPdaAction.recovery.test.tsx src/hooks/usePendingRequests.test.tsx`。同仓同时提交要有一次版本冲突，保留局部修改和对方新增条码。另查撤权后旧稿卸载、错仓错单回执拒绝、过期未发送、未决恢复及两模式互斥。
+- `npm run test:frontend-unit` 覆盖单据草稿和真实待确认流程。排查手输条码和原结果核对用 `npm --prefix frontend run test:unit -- src/pages/pda/manual-scan.behavior.test.tsx`。遇到出库网络中断，先等「确认上次结果」可点击再核对，确认发起新的原键查询且出库写入仍只有一次。仅看到「结果待确认」文字或自动查询不代表手动核对有效。定位盘点问题可用 `npm --prefix frontend run test:unit -- src/pages/pda/stockcheck-versions.test.ts src/pages/pda/stockcheck.scan-ui.test.tsx src/pages/pda/stockcheck.recovery.test.tsx src/hooks/useCriticalPdaAction.recovery.test.tsx src/hooks/usePendingRequests.test.tsx`。同仓同时提交要有一次版本冲突，保留局部修改和对方新增条码。另查撤权后旧稿卸载、错仓错单回执拒绝、过期未发送、未决恢复及两模式互斥。
 - `npm --prefix frontend run lint -- --max-warnings 0` 可检查热更新边界。`test:frontend-unit` 中的 `pdaRoutes.check.test.tsx` 核对旧复核链接带任务号、无任务号和无效任务号的去向与历史替换。打包完成后的操作继续由 `workflow-continuity.test.tsx` 覆盖。
 - `npm run smoke:retention-reprint-owned` 在专属合成实例验证两个账号持不同请求键从收货详情和打印记录同时点同一标签，核对两份回执、同一任务及唯一一次领取完成。对七天有效期、渲染失败、事务回滚与真正追加补打的用例，必须先结束上一张。`FLOWCUBE_CHANGE_REGRESSIONS=1 npm run smoke:change-records-owned` 按初打、领取、确认、再补打的顺序核对请求人、份数、来源与目的。使用测试工作站和模拟渲染，禁止连现场打印机。
 - `smoke:audit-20260926` 检查旧版本仅传 `printerId` 时与仓内用途冲突，核对 409、原默认配置与实际派发，并保留同台全仓兼容。用 `smoke:print-queue` 覆盖同一台设备限定区域的情形。`test:frontend-unit` 的 `stockcheck.recovery.test.tsx` 登记同商品的两处盘盈，核对本库位及商品汇总的打印任务集合。
