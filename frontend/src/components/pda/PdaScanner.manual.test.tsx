@@ -13,6 +13,7 @@ afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi
 async function manual(value: string) {
   await act(async () => { [...host.querySelectorAll('button')].find(b => b.textContent === '手动输入')!.click() })
   const input = host.querySelector<HTMLInputElement>('[data-scanner-manual]')!
+  expect(input.type).toBe('text')
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value)
     input.dispatchEvent(new Event('input', { bubbles: true }))

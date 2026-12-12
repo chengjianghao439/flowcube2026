@@ -203,10 +203,10 @@ function DeviceList({ capabilities }: { capabilities: ReturnType<typeof useClien
       },
     },
     {
-      key: 'activeSessions', title: '在线登录', width: 10,
+      key: 'activeSessions', title: '有效会话', width: 10,
       render: v => Number(v) > 0 ? <span className="tabular-nums text-success-ink">{v as number}</span> : <span className="tabular-nums text-muted-foreground">0</span>,
     },
-    { key: 'lastSeenAt', title: '最后在线', width: 14, render: v => <span className="tabular-nums">{v ? formatDisplayDateTime(v as string) : '从未连接'}</span> },
+    { key: 'lastSeenAt', title: '最近连接', width: 14, render: v => <span className="tabular-nums">{v ? formatDisplayDateTime(v as string) : '从未连接'}</span> },
   ]
   if (canManage) {
     columns.push({
@@ -232,7 +232,7 @@ function DeviceList({ capabilities }: { capabilities: ReturnType<typeof useClien
     <div className="desktop-record-page space-y-4">
       <PageHeader
         title="PDA 设备"
-        description={canManage ? '登记设备并指定作业范围。停用设备或重置密钥会让设备立即退出登录。' : '查看设备、所属仓库及在线登录情况。'}
+        description={canManage ? '登记设备并指定作业范围。停用后，这台设备无法继续作业。' : '查看设备、所属仓库及有效会话。'}
         actions={<>
           <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
           {canManage && <Button onClick={() => setCreateOpen(true)}>登记新设备</Button>}
@@ -345,7 +345,7 @@ function DeviceList({ capabilities }: { capabilities: ReturnType<typeof useClien
         <DialogContent className="fc-form-dialog sm:max-w-2xl">
           <DialogHeader description={<>{editing && (<>
                 正在编辑：<span className="font-medium text-foreground">{editing.deviceName || editing.deviceCode}</span>{' '}
-              </>)}改绑仓库会让这台设备退出登录，需要重新登录。</>}>
+              </>)}改绑后，PDA 会重新核对作业仓库。</>}>
             <DialogTitle className="flex flex-wrap items-center gap-2">
               编辑设备
               <EditModeBadge />
@@ -403,7 +403,7 @@ function DeviceList({ capabilities }: { capabilities: ReturnType<typeof useClien
       <ConfirmDialog
         open={canManage && !!resetTarget}
         title="重置设备密钥"
-        description={`「${resetTarget?.deviceName ?? ''}」的旧密钥将立即作废，这台设备会退出登录、必须重新扫码绑定才能继续作业。确定要重置吗？`}
+        description={`「${resetTarget?.deviceName ?? ''}」的旧密钥将立即失效，需用新二维码重新绑定才能作业。确定要重置吗？`}
         confirmText="重置密钥"
         variant="destructive"
         loading={resetMut.isPending}

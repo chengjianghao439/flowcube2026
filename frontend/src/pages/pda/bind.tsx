@@ -290,7 +290,7 @@ export default function PdaBindPage() {
             <span>{scanning ? '正在打开相机识别…' : '使用相机扫描绑定二维码'}</span>
           </Button>
         )}
-        <PdaScanner onScan={handleScan} placeholder="扫描绑定二维码" manualEntryLabel="输入二维码内容" busy={binding} disabled={binding} />
+        <PdaScanner onScan={handleScan} placeholder="扫描绑定二维码" manualEntryLabel="输入二维码内容" sensitiveManualEntry busy={binding} disabled={binding} />
       </PdaBottomBar>
 
       {unbindConfirmOpen && (

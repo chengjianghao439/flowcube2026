@@ -2,7 +2,7 @@
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
-import { fireEvent, getByRole, queryByRole } from '@testing-library/dom'
+import { fireEvent, getByLabelText, getByRole, queryByRole } from '@testing-library/dom'
 import userEvent from '@testing-library/user-event'
 import { expect, test, vi } from 'vitest'
 import PdaBindPage from './bind'
@@ -20,9 +20,11 @@ test('统一由底栏扫码或输入二维码内容绑定，误填二维码不�
     await act(async () => root.render(<MemoryRouter><PdaBindPage /></MemoryRouter>))
     expect(queryByRole(host, 'button', { name: '输入设备码与密钥' })).toBeNull()
     await act(async () => { await user.click(getByRole(host, 'button', { name: '输入二维码内容' })) })
-    const qr = getByRole(host, 'textbox', { name: '输入二维码内容' })
+    const qr = getByLabelText<HTMLInputElement>(host, '输入二维码内容')
+    expect(qr.type).toBe('password')
     await act(async () => { await user.type(qr, 'SYNTHETIC-INVALID-QR{Enter}') })
     expect(host.textContent).toContain('这不是设备绑定二维码')
+    expect(qr.value).toBe('')
     expect(ensureDeviceSession).not.toHaveBeenCalled()
   } finally {
     await act(async () => root.unmount())
@@ -43,12 +45,14 @@ test('换绑取票未完成时显示已保存的新设备信息，不继续显�
   try {
     await act(async () => root.render(<MemoryRouter><PdaBindPage /></MemoryRouter>))
     await act(async () => { await user.click(getByRole(host, 'button', { name: '输入二维码内容' })) })
-    const qr = getByRole(host, 'textbox', { name: '输入二维码内容' })
+    const qr = getByLabelText<HTMLInputElement>(host, '输入二维码内容')
+    expect(qr.type).toBe('password')
     const payload = JSON.stringify({ t: 'flowcube-pda-bind', code: '新设备夹具', secret: 'new-key-fixture' })
     await act(async () => {
       fireEvent.change(qr, { target: { value: payload } })
       fireEvent.keyDown(qr, { key: 'Enter' })
     })
+    expect(qr.value).toBe('')
     expect(host.textContent).toContain('本机已保存设备信息')
     expect(host.textContent).toContain('新设备夹具')
     expect(host.textContent).not.toContain('原设备夹具')
