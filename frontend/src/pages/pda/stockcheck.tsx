@@ -3,7 +3,7 @@
  * 整件预填账面量，散件盒必须手输，单件扫码计 1。盘点提交、审批、落账均在 PDA 按权限分别执行。
  */
 import { useState, useCallback, useEffect, useMemo, useRef } from 'react'
-import { AlertTriangle, ChevronDown, ChevronUp, CircleCheck, MapPin, Plus, ScanSearch, Trash2 } from 'lucide-react'
+import { AlertTriangle, ChevronDown, ChevronUp, CircleCheck, MapPin, ScanSearch, Trash2 } from 'lucide-react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { useQuery, type UseQueryResult } from '@tanstack/react-query'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
@@ -21,7 +21,9 @@ import { PdaTaskState } from '@/components/pda/PdaTaskState'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { usePdaWriteAccess } from '@/hooks/usePdaWriteAccess'
+import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
+import { PRINT_RELEASE_PERMISSIONS } from '@/lib/printReleasePermissions'
 import { getDeviceSession } from '@/lib/pdaDeviceBinding'
 import {
   getPendingScanChecksApi,
@@ -37,7 +39,7 @@ import {
 } from '@/api/stockcheck'
 import { getContainerByBarcodeApi } from '@/api/inventory'
 import { getLocationByCodeApi } from '@/api/locations'
-import type { PendingScanCheck, ScanCheckDetail, ScanCheckItem, ScanCheckScopeLocation } from '@/types/stockcheck'
+import type { PendingScanCheck, ScanCheckDetail, ScanCheckItem, ScanCheckScopeLocation, SurplusEntry } from '@/types/stockcheck'
 import { SURPLUS_REQUEST_VERSION } from '@/types/stockcheck'
 import { isComposingKey, pdaQuantityInput } from '@/lib/pdaInput'
 import { Input } from '@/components/ui/input'
@@ -49,7 +51,8 @@ import { qty as formatQty } from '@/lib/format'
 import { quantityInputError, roundQuantity } from '@/lib/qtyStep'
 import StockcheckConflict from './StockcheckConflict'
 import StockcheckDecision from './StockcheckDecision'
-import { useStockcheckDraft, useStockcheckScope, type ScannedContainer, type LocationScannedContainer } from './useStockcheckDraft'
+import { StockcheckSurplusButton, StockcheckSurplusCard, StockcheckSurplusDialog, type StockcheckSurplusInput } from './StockcheckSurplus'
+import { isSurplusPrintJobId, useStockcheckDraft, useStockcheckScope, type ScannedContainer, type LocationScannedContainer } from './useStockcheckDraft'
 
 interface PendingLooseBoxPrompt {
   barcode: string
@@ -66,6 +69,10 @@ function inScope(detail: ScanCheckDetail | undefined, locationId?: number | null
 
 const lockNotice = '有条码被拣货占用，请待解除后刷新并重新核对。'
 const maxSurplusQty = 9999999999.99
+
+interface SurplusForm extends StockcheckSurplusInput {
+  location: Pick<ScanCheckScopeLocation, 'id' | 'code'> | null
+}
 
 function checkTypeMeta(c: PendingScanCheck): { label: string; tone: 'warning' | 'info' | 'draft' } {
   if (c.sourceType === 'shortage_review') return { label: '异常抽盘', tone: 'warning' }
@@ -217,13 +224,14 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
   const canSubmitCheck = usePdaWriteAccess(PERMISSIONS.STOCKCHECK_SUBMIT)
   const canApproveCheck = usePdaWriteAccess(PERMISSIONS.STOCKCHECK_APPROVE) && detail?.status === 4
   const canCancelCheck = usePdaWriteAccess(PERMISSIONS.STOCKCHECK_CANCEL)
+  const canReleasePrint = usePermission().can(PRINT_RELEASE_PERMISSIONS) && !!detail && [1, 4, 5].includes(detail.status)
   const { flash, ok, err, warn } = feedback
   const [workMode, setWorkMode] = useState<'item' | 'location'>('item')
   const modeInitializedRef = useRef(false)
   const {
     activeItem, liveActiveItem, activeLocation, openItem, openLocation, closeDraft,
     scanned, setScanned, locScanned, setLocScanned, isCurrent, assertDraftCurrent, saveDraft,
-    saveAction, locSaveAction, surplusAction, recentSurplusPrints, conflict, readConflict, writeBlocked, canWrite, isSaving,
+    saveAction, locSaveAction, surplusAction, recentSurplusReceipts, conflict, readConflict, writeBlocked, canWrite, isSaving,
   } = draft
   const entryBlocked = canUpdateCheck && writeBlocked
   const [locZeroConfirmOpen, setLocZeroConfirmOpen] = useState(false)
@@ -232,7 +240,8 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
   const [pendingLocLooseBox, setPendingLocLooseBox] = useState<PendingLooseBoxPrompt | null>(null)
   const [locLooseBoxQtyInput, setLocLooseBoxQtyInput] = useState('')
   const [locLooseBoxQtyError, setLocLooseBoxQtyError] = useState<string | null>(null)
-  const [surplusDialogOpen, setSurplusDialogOpen] = useState(false)
+  const [surplusForm, setSurplusForm] = useState<SurplusForm | null>(null)
+  const surplusDialogOpen = surplusForm !== null
   // 「只能整数」的商品把实盘数量框的 step 切成 1（迁移 254）
   const activeProductIds = useMemo(() => {
     const ids: Array<number | undefined> = [activeItem?.productId, pendingLocLooseBox?.productId]
@@ -252,15 +261,14 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
   const [looseBoxQtyError, setLooseBoxQtyError] = useState<string | null>(null)
   const [doneItemsOpen, setDoneItemsOpen] = useState(false)
   const [lifecycleBusy, setLifecycleBusy] = useState(false)
-  const [surplusTargetItemId, setSurplusTargetItemId] = useState<number | null>(null)
-  const [surplusLocation, setSurplusLocation] = useState<{ id: number; code: string } | null>(null)
-  const [surplusLocationLocked, setSurplusLocationLocked] = useState(false)
-  const [surplusLocInput, setSurplusLocInput] = useState('')
-  const [surplusQtyInput, setSurplusQtyInput] = useState('')
-  const [surplusRemark, setSurplusRemark] = useState('')
   const [surplusBusy, setSurplusBusy] = useState(false)
   const [surplusError, setSurplusError] = useState<string | null>(null)
   const submittingSurplus = useRef(false)
+  const dismissSurplus = useCallback(() => {
+    if (submittingSurplus.current) return
+    setSurplusForm(null)
+    setSurplusError(null)
+  }, [])
 
   useEffect(() => {
     if (!detail || modeInitializedRef.current) return
@@ -387,10 +395,8 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
   useEffect(() => {
     const onHardwareBack = (event: Event) => {
       if (surplusDialogOpen) {
+        // 可见时由 PdaDialog 关闭弹窗。详情暂时读取失败时只拦截返回，保留隐藏的输入以便重试。
         event.preventDefault()
-        if (submittingSurplus.current) return
-        setSurplusDialogOpen(false)
-        setSurplusError(null)
         return
       }
       if (pendingLooseBox) {
@@ -765,42 +771,32 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
     void saveDraft()
   }, [activeLocation, allowDecimalOf, writeBlocked, locSaveAction.blockedReason, err, locScanned, saveDraft])
 
-  const openSurplusDialogForItem = useCallback((item: ScanCheckItem) => {
-    setSurplusTargetItemId(item.id)
-    const firstLocCode = item.locations?.[0] ?? null
-    const matchedLoc = firstLocCode
-      ? (detail?.scopeLocations ?? []).find(l => l.code.toUpperCase() === firstLocCode.toUpperCase())
-      : (detail?.scopeLocations?.length === 1 ? detail.scopeLocations[0] : null)
-    setSurplusLocation(matchedLoc ? { id: matchedLoc.id, code: matchedLoc.code } : null)
-    setSurplusLocationLocked(false)
-    setSurplusLocInput(matchedLoc?.code ?? firstLocCode ?? '')
-    setSurplusQtyInput('')
-    setSurplusRemark('')
+  const openSurplusDialog = () => {
+    if (!canWrite() || detail?.supportsSurplusReceipts !== true) return
+    const firstCode = liveActiveItem?.locations?.[0]
+    const locations = detail.scopeLocations ?? []
+    const location = activeLocation ?? (firstCode
+      ? locations.find(loc => loc.code.toUpperCase() === firstCode.toUpperCase())
+      : locations.length === 1 ? locations[0] : null)
+    setSurplusForm({
+      itemId: liveActiveItem?.id ?? detail.items[0]?.id ?? null,
+      location: location ? { id: location.id, code: location.code } : null,
+      locationCode: location?.code ?? firstCode ?? '',
+      qty: '',
+      remark: '',
+    })
     setSurplusError(null)
-    setSurplusDialogOpen(true)
-  }, [detail?.scopeLocations])
+  }
 
-  const openSurplusDialogForLocation = useCallback((loc: ScanCheckScopeLocation) => {
-    const defaultItemId = detail?.items?.[0]?.id ?? null
-    setSurplusTargetItemId(defaultItemId)
-    setSurplusLocation({ id: loc.id, code: loc.code })
-    setSurplusLocationLocked(true)
-    setSurplusLocInput(loc.code)
-    setSurplusQtyInput('')
-    setSurplusRemark('')
-    setSurplusError(null)
-    setSurplusDialogOpen(true)
-  }, [detail?.items])
-
+  const targetItem = surplusForm && detail?.items.find(item => item.id === surplusForm.itemId)
   const submitSurplus = useCallback(async () => {
-    if (!canWrite() || detail?.supportsSurplusReceipts !== true || submittingSurplus.current) return
-    const targetItem = detail.items.find(i => i.id === surplusTargetItemId)
+    if (!surplusForm || !canWrite() || detail?.supportsSurplusReceipts !== true || submittingSurplus.current) return
     if (!targetItem) {
       setSurplusError('请选择盘盈对应的商品')
       return
     }
     const allowDecimal = allowDecimalOf(targetItem.productId)
-    const rawQty = surplusQtyInput.trim()
+    const rawQty = surplusForm.qty.trim()
     if (!rawQty) {
       setSurplusError('请输入盘盈建标数量')
       return
@@ -823,7 +819,7 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
       setSurplusError('该商品只允许填写整数数量')
       return
     }
-    if (surplusRemark.trim().length > 300) {
+    if (surplusForm.remark.trim().length > 300) {
       setSurplusError('盘盈备注最多填写 300 个字符')
       return
     }
@@ -832,9 +828,9 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
     setSurplusBusy(true)
     setSurplusError(null)
     try {
-      let resolvedLoc = surplusLocation
-      const locCodeText = surplusLocInput.trim()
-      if (!resolvedLoc || (!surplusLocationLocked && resolvedLoc.code.toUpperCase() !== locCodeText.toUpperCase())) {
+      let resolvedLoc = surplusForm.location
+      if (!resolvedLoc) {
+        const locCodeText = surplusForm.locationCode.trim()
         if (!locCodeText) {
           setSurplusError('请输入或扫描盘盈所在库位码')
           return
@@ -864,7 +860,7 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
       const requestBody = {
         locationId: resolvedLoc.id,
         qty: roundQuantity(n),
-        remark: surplusRemark.trim() || undefined,
+        remark: surplusForm.remark.trim() || undefined,
       }
       await surplusAction.run(
         (key, config, metadata) => {
@@ -876,9 +872,7 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
       )
       if (!isCurrent()) return
       // 未决时关闭表单，原内容与操作按钮由待确认提示接管。
-      setSurplusDialogOpen(false)
-      setSurplusQtyInput('')
-      setSurplusRemark('')
+      setSurplusForm(null)
     } catch (e: unknown) {
       if (!isCurrent()) return
       setSurplusError(formatPdaActionError(e, '登记盘盈建标失败，请重试'))
@@ -886,7 +880,7 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
       submittingSurplus.current = false
       setSurplusBusy(false)
     }
-  }, [allowDecimalOf, canWrite, checkId, detail, isCurrent, assertDraftCurrent, surplusAction, surplusLocInput, surplusLocation, surplusLocationLocked, surplusQtyInput, surplusRemark, surplusTargetItemId])
+  }, [allowDecimalOf, canWrite, checkId, detail, isCurrent, assertDraftCurrent, surplusAction, surplusForm, targetItem])
 
   const uncountedLooseBoxes = useMemo(
     () => scanned.filter(s => s.isLooseBox && s.countedQtyText.trim() === ''),
@@ -958,119 +952,40 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
     />
   )
 
-  const surplusTargetItem = detail.items.find(i => i.id === surplusTargetItemId) ?? null
   const supportsSurplus = detail.supportsSurplusReceipts === true
   const surplusUpgrade = !supportsSurplus && <p className="text-xs text-warning-ink">请先升级系统，才能安全登记盘盈。</p>
-  const surplusAllowDecimal = surplusTargetItem ? allowDecimalOf(surplusTargetItem.productId) : true
-  const surplusDialog = surplusDialogOpen ? (
-    <PdaDialog
-      title="登记盘盈建标"
-      description="现场发现无码多出实物或盘盈余量时，新建待确认条码并打印贴标，复扫确认后随盘点落账生效。"
-      onDismiss={() => { if (!surplusBusy) { setSurplusDialogOpen(false); setSurplusError(null) } }}
-      footer={
-        <div className="flex gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            size="pda"
-            className="flex-1"
-            disabled={surplusBusy}
-            onClick={() => { setSurplusDialogOpen(false); setSurplusError(null) }}
-          >
-            取消
-          </Button>
-          <Button
-            type="button"
-            size="pda"
-            className="flex-1 font-semibold"
-            disabled={surplusBusy || writeBlocked || !supportsSurplus}
-            onClick={() => { void submitSurplus() }}
-          >
-            {surplusBusy ? '建标中…' : '确认建标'}
-          </Button>
-        </div>
-      }
-    >
-      <div className="space-y-3 text-xs">
-        {surplusLocationLocked ? (
-          <div className="space-y-1.5">
-            <label htmlFor="pda-surplus-item" className="block font-semibold text-foreground">盘盈商品</label>
-            <select
-              id="pda-surplus-item"
-              disabled={surplusBusy || writeBlocked}
-              className="h-11 w-full rounded-lg border border-input bg-background px-2.5 text-sm text-foreground"
-              value={surplusTargetItemId ?? ''}
-              onChange={(e) => { setSurplusTargetItemId(Number(e.target.value) || null); setSurplusError(null) }}
-            >
-              {detail.items.map(it => (
-                <option key={it.id} value={it.id}>
-                  {it.productCode} · {it.productName}（{it.unit}）
-                </option>
-              ))}
-            </select>
-          </div>
-        ) : surplusTargetItem && (
-          <div className="rounded-xl border border-border bg-muted/40 px-3 py-2 space-y-0.5">
-            <p className="font-mono font-semibold text-foreground">{surplusTargetItem.productCode}</p>
-            <p className="text-foreground">{surplusTargetItem.productName}</p>
-          </div>
-        )}
+  const surplusButton = (
+    <StockcheckSurplusButton byLocation={Boolean(activeLocation)} disabled={writeBlocked || !supportsSurplus} onClick={openSurplusDialog} />
+  )
+  const surplusDialog = canUpdateCheck && surplusForm && (
+    <StockcheckSurplusDialog
+      items={detail.items}
+      value={surplusForm}
+      byLocation={Boolean(activeLocation)}
+      allowDecimal={targetItem ? allowDecimalOf(targetItem.productId) : true}
+      maxQty={maxSurplusQty}
+      busy={surplusBusy}
+      writeBlocked={writeBlocked}
+      supported={supportsSurplus}
+      error={surplusError}
+      onChange={patch => {
+        setSurplusForm(prev => prev && {
+          ...prev, ...patch,
+          // 手工改码后必须按新输入重新查库位。
+          location: patch.locationCode === undefined ? prev.location : null,
+        })
+        if (patch.remark === undefined) setSurplusError(null)
+      }}
+      onDismiss={dismissSurplus}
+      onSubmit={() => { void submitSurplus() }}
+    />
+  )
 
-        <div className="space-y-1.5">
-          <label htmlFor="pda-surplus-loc" className="block font-semibold text-foreground">所在库位码</label>
-          <Input
-            id="pda-surplus-loc"
-            value={surplusLocInput}
-            disabled={surplusLocationLocked || surplusBusy || writeBlocked}
-            placeholder="请输入或扫描库位码（如 A01-01）"
-            data-scanner-manual="true"
-            className="h-11 bg-background font-mono text-sm"
-            onChange={(e) => {
-              setSurplusLocInput(e.target.value)
-              setSurplusLocation(null)
-              if (surplusError) setSurplusError(null)
-            }}
-          />
-        </div>
-
-        <div className="space-y-1.5">
-          <label htmlFor="pda-surplus-qty" className="block font-semibold text-foreground">
-            盘盈数量{surplusTargetItem?.unit ? `（${surplusTargetItem.unit}）` : ''}
-          </label>
-          <Input
-            id="pda-surplus-qty"
-            disabled={surplusBusy || writeBlocked}
-            quantity
-            {...pdaQuantityInput(surplusAllowDecimal)}
-            min={surplusAllowDecimal ? 0.01 : 1}
-            max={maxSurplusQty}
-            placeholder="请输入盘盈数量"
-            className="min-h-11 bg-background text-right font-mono text-base font-bold tabular-nums"
-            value={surplusQtyInput}
-            onChange={(e) => { setSurplusQtyInput(e.target.value); if (surplusError) setSurplusError(null) }}
-          />
-        </div>
-
-        <div className="space-y-1.5">
-          <label htmlFor="pda-surplus-remark" className="block font-semibold text-foreground">备注（可选）</label>
-          <Input
-            id="pda-surplus-remark"
-            maxLength={300}
-            disabled={surplusBusy || writeBlocked}
-            value={surplusRemark}
-            placeholder="例如：货架深处无标散件"
-            data-scanner-manual="true"
-            className="h-11 bg-background text-xs"
-            onChange={(e) => setSurplusRemark(e.target.value)}
-          />
-        </div>
-
-        {surplusError && (
-          <p role="alert" className="text-xs font-medium text-destructive-ink">{surplusError}</p>
-        )}
-      </div>
-    </PdaDialog>
-  ) : null
+  function surplusPrintButton(entries: SurplusEntry[], recent: typeof recentSurplusReceipts, label: string) {
+    if (!canReleasePrint) return null
+    const ids = [...entries, ...recent].map(entry => entry.printJobId).filter(isSurplusPrintJobId)
+    return ids.length ? <PdaManualPrintButton jobIds={[...new Set(ids)]} label={label} /> : null
+  }
 
   // ── 作业中（按库位模式）：扫描本库位全部在架条码并自动抓串位货 ──
   if (activeLocation) {
@@ -1085,10 +1000,8 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
         .filter(s => s.locationId === activeLocation.id)
         .map(s => ({ ...s, productName: it.productName, unit: it.unit })),
     )
-    const locSurplusPrintIds = [...new Set([
-      ...locSurplusList.map(s => s.printJobId).filter((id): id is number => id != null && id > 0),
-      ...recentSurplusPrints.filter(p => p.locationId === activeLocation.id).map(p => p.jobId),
-    ])]
+    const recentLocationReceipts = recentSurplusReceipts.filter(p => p.locationId === activeLocation.id)
+    const locPrintButton = surplusPrintButton(locSurplusList, recentLocationReceipts, '打印本库位盘盈条码标签')
     return (
       <div className="flex min-h-screen flex-col bg-background">
         <PdaHeader
@@ -1225,42 +1138,15 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
             )}
           </PdaCard>
 
-          {canUpdateCheck && (
-            <PdaCard padding="sm" className="space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-sm font-semibold text-foreground tabular-nums">本库位盘盈建标（{locSurplusList.length}）</p>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  className="min-h-11"
-                  disabled={writeBlocked || !supportsSurplus}
-                  onClick={() => openSurplusDialogForLocation(activeLocation)}
-                >
-                  <Plus className="mr-1 h-3.5 w-3.5" aria-hidden="true" />
-                  登记盘盈建标
-                </Button>
-              </div>
-              {surplusUpgrade}
-              {locSurplusPrintIds.length > 0 && (
-                <PdaManualPrintButton jobIds={locSurplusPrintIds} label="打印本库位盘盈条码标签" />
-              )}
-              {locSurplusList.length === 0 ? (
-                <p className="text-xs text-muted-foreground">若本库位发现无条码或超出账面的实物，可点击上方登记盘盈建标，打印贴标后再用下方扫码框复扫确认。</p>
-              ) : (
-                <div className="space-y-1.5">
-                  {locSurplusList.map(s => (
-                    <div key={s.id} className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/20 px-2.5 py-2 text-xs">
-                      <div className="min-w-0">
-                        <p className="font-mono font-semibold text-foreground">{s.barcode}</p>
-                        <p className="text-muted-foreground tabular-nums">{s.productName} · {formatQty(s.qty)} {s.unit}</p>
-                      </div>
-                      <SoftStatusLabel label={s.labelConfirmedAt ? '已复扫' : '待复扫确认'} tone={s.labelConfirmedAt ? 'success' : 'warning'} />
-                    </div>
-                  ))}
-                </div>
-              )}
-            </PdaCard>
+          {(canUpdateCheck || locPrintButton) && (
+            <StockcheckSurplusCard
+              mode="location"
+              entries={locSurplusList}
+              hasRecentReceipt={recentLocationReceipts.length > 0}
+              printButton={locPrintButton}
+              registerButton={canUpdateCheck ? surplusButton : null}
+              upgradeNotice={canUpdateCheck && surplusUpgrade}
+            />
           )}
         </div>
 
@@ -1370,10 +1256,11 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
     const allowDecimal = allowDecimalOf(activeItemView.productId)
     const specLine = [activeItemView.articleNumber, activeItemView.spec, activeItemView.color].filter(Boolean).join(' · ')
     const locations = activeItemView.locations ?? []
-    const itemSurplusPrintIds = [...new Set([
-      ...activeSurplusEntries.map(s => s.printJobId).filter((id): id is number => id != null && id > 0),
-      ...recentSurplusPrints.filter(p => p.itemId === activeItemView.id).map(p => p.jobId),
-    ])]
+    const itemPrintButton = surplusPrintButton(
+      activeSurplusEntries,
+      recentSurplusReceipts.filter(p => p.itemId === activeItemView.id),
+      '打印盘盈新条码标签',
+    )
     const zeroCount = scanned.length === 0 && activeSurplusEntries.length === 0
     const displayQty = canUpdateCheck ? totalCounted : activeItemView.actualQty
     const locked = activeItem.hasLockedContainers || activeItemView.hasLockedContainers
@@ -1466,17 +1353,7 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
             )}
             {canUpdateCheck && (
               <div className="border-t border-border/60 pt-2.5">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  className="min-h-11 h-auto w-full whitespace-normal"
-                  disabled={writeBlocked || !supportsSurplus}
-                  onClick={() => openSurplusDialogForItem(liveActiveItem)}
-                >
-                  <Plus className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
-                  登记盘盈建标
-                </Button>
+                {surplusButton}
                 {surplusUpgrade}
                 {activeItem.formalVersion && (
                   <StockcheckDecision label="刷新账面并重盘" variant="ghost" confirm="确认重盘" destructive
@@ -1494,32 +1371,8 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
             )}
           </PdaCard>
 
-          {activeSurplusEntries.length > 0 && (
-            <PdaCard padding="sm" className="space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-sm font-semibold text-foreground tabular-nums">已登记盘盈建标（{activeSurplusEntries.length}）</p>
-                <span className="text-xs font-medium text-success-ink tabular-nums">
-                  +{formatQty(activeSurplusTotal)} {liveActiveItem.unit}
-                </span>
-              </div>
-              {itemSurplusPrintIds.length > 0 && (
-                <PdaManualPrintButton jobIds={itemSurplusPrintIds} label="打印盘盈新条码标签" />
-              )}
-              <div className="space-y-1.5">
-                {activeSurplusEntries.map(s => (
-                  <div key={s.id} className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/20 px-2.5 py-2 text-xs">
-                    <div className="min-w-0">
-                      <p className="font-mono font-semibold text-foreground">{s.barcode}</p>
-                      <p className="text-muted-foreground tabular-nums">
-                        {formatQty(s.qty)} {liveActiveItem.unit} · 库位 {s.locationCode}
-                      </p>
-                    </div>
-                    <SoftStatusLabel label={s.labelConfirmedAt ? '已复扫' : '待复扫确认'} tone={s.labelConfirmedAt ? 'success' : 'warning'} />
-                  </div>
-                ))}
-              </div>
-            </PdaCard>
-          )}
+          <StockcheckSurplusCard mode="item" entries={activeSurplusEntries} printButton={itemPrintButton}
+            total={activeSurplusTotal} unit={liveActiveItem.unit} />
 
           {/* 已扫条码清单卡 */}
           <PdaCard padding="sm" className="space-y-2.5">

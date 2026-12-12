@@ -16,7 +16,7 @@ vi.mock('@/lib/pdaRuntime', () => ({ applyPdaApiBaseFromStorage: vi.fn(), instal
 vi.mock('@/lib/pdaDeviceBinding', () => ({ initDeviceBinding: vi.fn() }))
 vi.mock('@/lib/apiOrigin', () => ({ applyErpApiBaseFromStorage: vi.fn() }))
 vi.mock('@/lib/erpApiBootstrap', () => ({ bootstrapErpApiConnection: vi.fn(async () => {}) }))
-vi.mock('@/lib/platform', () => ({ IS_CAPACITOR_PDA: false }))
+vi.mock(import('@/lib/platform'), async original => ({ ...await original(), IS_CAPACITOR_PDA: false }))
 vi.mock('react-dom/client', () => ({ createRoot: createRootSpy }))
 vi.mock('@tanstack/react-query', () => ({ QueryClientProvider: ({ children }: { children: unknown }) => children }))
 vi.mock('./router', () => ({ default: () => null }))

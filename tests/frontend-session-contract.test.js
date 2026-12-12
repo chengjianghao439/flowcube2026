@@ -2,7 +2,7 @@
 'use strict'
 
 /**
- * 前端登出路径契约测试（纯静态，无需 DB）。
+ * 前端会话依赖和登出路径契约测试（纯静态，无需 DB）。
  *
  * 背景（2026-09-18 多维度审计 P2）：PDA 工作台的「重新登录」直接调了 store 的 `logout()`，
  * 绕过了 `lib/authSession.performSessionLogout()`，于是**不清 React Query 缓存、不作废服务端
@@ -18,6 +18,7 @@
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
+const { ts, parse, visit } = require('./helpers/contractSource')
 
 const ROOT = path.resolve(__dirname, '..')
 const SRC = path.join(ROOT, 'frontend/src')
@@ -43,7 +44,63 @@ function walk(dir, out = []) {
   return out
 }
 
+// 传输层不得直接或经过其他模块回引会话业务。仅跟踪运行时引用，包含函数内的动态导入。
+function checkClientDependencies(entry, forbidden = new Set(), extra = '') {
+  const seen = new Set()
+  const options = { baseUrl: SRC, paths: { '@/*': ['*'] }, moduleResolution: ts.ModuleResolutionKind.Bundler }
+  function scan(file, chain) {
+    const rel = path.relative(SRC, file).split(path.sep).join('/')
+    assert.ok(!chain.length || (entry !== rel && !forbidden.has(rel)), '会话反向依赖 ' + [...chain, rel].join(' → '))
+    if (seen.has(file)) return
+    seen.add(file)
+    const tree = parse(fs.readFileSync(file, 'utf8') + (rel === entry ? extra : ''), file)
+    assert.equal(tree.parseDiagnostics.length, 0, rel + ' 解析失败')
+    visit(tree, node => {
+      let specifier
+      if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
+        const clause = node.importClause || node
+        const names = clause.namedBindings || node.exportClause
+        if (clause.isTypeOnly || (!clause.name && names?.elements?.length && names.elements.every(e => e.isTypeOnly))) return
+        specifier = node.moduleSpecifier
+      } else if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+        (ts.isIdentifier(node.expression) && node.expression.text === 'require'))) {
+        specifier = node.arguments[0]
+      }
+      if (!specifier || !ts.isStringLiteralLike(specifier) || !/^(?:@|\.{1,2})\//.test(specifier.text)) return
+      const target = ts.resolveModuleName(specifier.text, file, options, ts.sys).resolvedModule?.resolvedFileName
+      if (target?.startsWith(SRC + path.sep) && !target.endsWith('.d.ts')) scan(target, [...chain, rel])
+    })
+  }
+  scan(path.join(SRC, entry), [])
+}
+
+function checkSessionWiring() {
+  const client = 'api/client.ts'
+  const forbidden = new Set(['api/pda-session.ts', 'api/client-capabilities.ts', 'api/auth.ts', 'api/users.ts',
+    'lib/authSession.ts', 'lib/userAvatarCache.ts'])
+  checkClientDependencies(client, forbidden)
+  checkClientDependencies('api/clientBase.ts', new Set([...forbidden, client]))
+  // 即使绕过 client.ts，业务模块之间也不允许直接或间接回引自身。
+  for (const module of forbidden) checkClientDependencies(module)
+  for (const example of ["import './pda-session'", "export * from '@/lib/authSession'", "void import('./client-capabilities')"]) {
+    assert.throws(() => checkClientDependencies(client, forbidden, '\n' + example), /会话反向依赖/)
+  }
+  assert.throws(() => checkClientDependencies('api/auth.ts', undefined, "\nimport '@/api/./auth'"), /会话反向依赖/)
+  const hasStartupImport = source => parse(source, 'main.tsx').statements.some(node =>
+    ts.isImportDeclaration(node) && !node.importClause && node.moduleSpecifier.text === '@/api/installClientSession')
+  assert.ok(hasStartupImport(fs.readFileSync(path.join(SRC, 'main.tsx'), 'utf8')), '入口必须同步接入退出、设备换票和心跳')
+  assert.equal(hasStartupImport("void import('@/api/installClientSession')"), false)
+  const hasStartupBinding = source => parse(source, 'installClientSession.ts').statements.some(node =>
+    ts.isExpressionStatement(node) && ts.isCallExpression(node.expression)
+    && ts.isIdentifier(node.expression.expression) && node.expression.expression.text === 'bindClientSession')
+  assert.ok(hasStartupBinding(fs.readFileSync(path.join(SRC, 'api/installClientSession.ts'), 'utf8')),
+    '会话装配模块须在启动时调用 bindClientSession')
+  assert.equal(hasStartupBinding('function later() { bindClientSession({}) }'), false)
+  console.log('✓ 请求层与服务器地址模块无反向依赖，启动时接入会话动作')
+}
+
 function main() {
+  checkSessionWiring()
   const files = walk(SRC).filter(f => !/\.test\.(ts|tsx)$/.test(f))
   assert.ok(files.length > 100, `前端源码文件数异常（${files.length}），目录结构可能变了`)
 

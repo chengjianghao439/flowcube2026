@@ -1,3 +1,4 @@
+import '@/api/installClientSession'
 import '@/lib/kitRecoveryIdentity'
 import { initTheme } from '@/store/themeStore'
 import { StrictMode } from 'react'

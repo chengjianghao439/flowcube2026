@@ -8,6 +8,7 @@ const { recordPrintSuccess, recordPrintFailure } = require('./printer-health')
 const { appendInboundPrintEventByJob } = require('./print-jobs.helpers')
 const { findById, findByIdWithExecutor } = require('./print-jobs.query')
 const { SUPERSEDED, isLive, lockCurrentJobs, lockPrintJobs, retireReplacedJobs } = require('./print-jobs.recovery')
+const { isPackageLabel, packageLabelBlockReason } = require('../packages/package-label')
 const { assertPrintBudget } = require('./print-budget')
 const { requireClientIdentity } = require('../printers/print-client-auth')
 const {
@@ -28,7 +29,11 @@ async function findExistingActiveJob(exec, { jobUniqueKey, warehouseId, jobType 
     [jobUniqueKey, STATUS.PENDING, STATUS.PRINTING, STATUS.DONE, STATUS.AWAITING_PRINT, warehouseId, jobType],
   )
   if (!dup?.id) return null
-  return findByIdWithExecutor(exec, Number(dup.id))
+  const job = await findByIdWithExecutor(exec, Number(dup.id))
+  if (job.packageLabelInvalidatedAt) {
+    throw new AppError('原箱贴已失效，请核对最新打印记录', 409, 'PRINT_JOB_STATE_CONFLICT')
+  }
+  return job
 }
 
 async function printOptionalSideEffect(sideEffectName, promise, meta = {}) {
@@ -192,9 +197,9 @@ async function createRecord(exec, {
     if (prior?.status === STATUS.AWAITING_PRINT && !unprintableReason) {
       await exec.query(
         `UPDATE print_jobs SET printer_id=?,dispatch_reason=?,dispatch_batch=?,content_type=?,content=?,status=?,
-          error_message=NULL,expires_at=DATE_ADD(NOW(),INTERVAL ? MINUTE)
+          job_type=COALESCE(job_type, ?),error_message=NULL,expires_at=DATE_ADD(NOW(),INTERVAL ? MINUTE)
          WHERE id=? AND status=?`,
-        [resolvedId, dispatchReason, dispatchBatch, contentType, content, STATUS.PENDING, ttl, prior.id, STATUS.AWAITING_PRINT])
+        [resolvedId, dispatchReason, dispatchBatch, contentType, content, STATUS.PENDING, jobTypeNorm, ttl, prior.id, STATUS.AWAITING_PRINT])
       await retireReplacedJobs(exec, [prior])
       return findByIdWithExecutor(exec, prior.id)
     }
@@ -424,8 +429,11 @@ async function retry(id, scopeWarehouseIds = null) {
         (!source || Number(source.status) === CONTAINER_STATUS.VOID))) {
       throw new AppError('原库存条码已作废或删除，无法重试', 409, 'PRINT_BARCODE_CONTAINER_VOID')
     }
-    if (job.ref_type === 'package' && (!source || Number(source.status) === 3)) {
-      throw new AppError('箱子已作废或删除，无法重试', 409, 'PRINT_JOB_STATE_CONFLICT')
+    if (job.ref_type === 'package') {
+      const reason = isPackageLabel(job)
+        ? packageLabelBlockReason(source?.status, job.package_label_invalidated_at)
+        : !source || Number(source.status) === 3 ? '箱子已作废或删除，无法重试' : null
+      if (reason) throw new AppError(reason, 409, 'PRINT_JOB_STATE_CONFLICT')
     }
     if (!job.printer_id || !String(job.content || '').trim()) {
       throw new AppError('缺少打印机或打印内容，请从原单据重新补打', 409, 'PRINT_JOB_UNPRINTABLE')
@@ -437,10 +445,17 @@ async function retry(id, scopeWarehouseIds = null) {
     if (printer.warehouse_id != null && job.warehouse_id != null && Number(printer.warehouse_id) !== Number(job.warehouse_id)) {
       throw new AppError('原打印机不属于任务仓库，请从原单据重新补打', 403, 'PRINT_WAREHOUSE_MISMATCH')
     }
+    if (isPackageLabel(job)) {
+      const target = await resolvePrinterForJob({
+        conn, warehouseId: job.warehouse_id, jobType: job.job_type, scopeWarehouseIds, pinnedId: job.printer_id, sources: [job],
+      })
+      if (!target.printerId) throw new AppError('原打印机已无法打印该箱贴，请从原单据重新补打', 409, 'PRINT_JOB_UNPRINTABLE')
+    }
     await conn.query(
       `UPDATE print_jobs SET status=?, retry_count=0, error_message=NULL, ack_token=NULL, dispatched_at=NULL,
+       job_type=COALESCE(job_type, ?),
        expires_at=DATE_ADD(NOW(), INTERVAL ? MINUTE) WHERE id=? AND status=?`,
-      [STATUS.PENDING, ttlMinutes(), id, STATUS.FAILED],
+      [STATUS.PENDING, job.job_type, ttlMinutes(), id, STATUS.FAILED],
     )
     await retireReplacedJobs(conn, [job.current])
     const result = await findById(id, scopeWarehouseIds, conn)

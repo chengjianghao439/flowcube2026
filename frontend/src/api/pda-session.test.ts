@@ -26,6 +26,7 @@ function deferred() { let release!: () => void; const promise = new Promise<void
 
 beforeAll(async () => {
   axios.defaults.adapter = async config => { calls.push(config); return transport(config) }
+  await import('./installClientSession')
   ;({ ensureDeviceSession, renewDeviceSession } = await import('./pda-session'))
   await initDeviceBinding()
 })

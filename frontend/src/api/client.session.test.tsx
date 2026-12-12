@@ -54,6 +54,7 @@ beforeAll(async () => {
     request: async (_: string, run: () => Promise<unknown>) => run(),
   } })
   axios.defaults.adapter = async config => { calls.push(config); return transport(config) }
+  await import('./installClientSession')
   api = (await import('./client')).default
   useLogin = (await import('@/hooks/useAuth')).useLogin
   performSessionLogout = (await import('@/lib/authSession')).performSessionLogout
@@ -99,6 +100,19 @@ test('ERP 登录不借用也不清理 PDA 票据，保留原打印机同步流�
   } finally {
     await clearDeviceSession({ resetKnownWarehouse: true })
   }
+})
+
+test('服务端明确撤销登录后，统一退出清除缓存并且仅作废一次原会话', async () => {
+  queryClient.setQueryData(['private'], 'A')
+  transport = async config => {
+    if (config.url === '/auth/logout') return ok(config)
+    throw failure(config, 401, 'AUTH_SESSION_INVALID')
+  }
+  await expect(api.get('/private')).rejects.toMatchObject({ status: 401, code: 'AUTH_SESSION_INVALID' })
+  expect(useAuthStore.getState().isAuthenticated).toBe(false)
+  expect(queryClient.getQueryData(['private'])).toBeUndefined()
+  expect(calls.map(c => c.url)).toEqual(['/private', '/auth/logout'])
+  expect(JSON.parse(calls[1].data)).toEqual({ refreshToken: 'A-refresh' })
 })
 
 test.each([401, 200, 403, 500])('真实退出和登录 hook 后，旧请求迟到 %s 不重放也不污染新会话', async status => {

@@ -82,3 +82,38 @@ test('清理后的过期键和无时间旧键不能创建：删除时间门必�
   const src = source('backend/src/modules/print-jobs/print-jobs.reprint-intent.js'); check(src)
   assert.throws(() => check(src.replace('age >= 7 * 86400000 - 120000', 'false')))
 })
+
+test('PDA 盘盈放行沿用打印队列的任一权限，增删一项都必须同步', () => {
+  const permissions = text => [...text.matchAll(/PERMISSIONS\.(\w+)/g)].map(m => m[1]).sort()
+  const route = source('backend/src/modules/print-jobs/print-jobs.routes.js')
+    .match(/['"]\/release['"],\s*pdaSessionOptional\(\),\s*requireAnyPermission\(\[([\s\S]+?)\]\)/)?.[1]
+  const list = source('frontend/src/lib/printReleasePermissions.ts')
+    .match(/export const PRINT_RELEASE_PERMISSIONS\s*=\s*\[([\s\S]+?)\]/)?.[1]
+  assert.ok(route && list)
+  const allowed = permissions(route)
+  assert.ok(allowed.includes('STOCKCHECK_SUBMIT'))
+  const verify = code => assert.deepEqual(permissions(code), allowed)
+  verify(list)
+  assert.throws(() => verify(list.replace('PERMISSIONS.STOCKCHECK_SUBMIT', 'PERMISSIONS.STOCKCHECK_VIEW')))
+  assert.throws(() => verify(list + ', PERMISSIONS.STOCKCHECK_UPDATE'))
+})
+
+test('补打中心不接受错箱或混入面单的原结果，重放和回执查询都保留原记录', async () => {
+  const helper = loadIntent()
+  const conn = { query: async () => [[{ warehouse_id: 3 }]] }
+  const args = { requestKey: `reprint-v2-${Date.now()}-outbound`, userId: 9, action: 'print.barcodeReprint',
+    resourceId: 66, payload: { category: 'outbound', recordId: 66 }, scopeWarehouseIds: [3] }
+  const intent = await helper.beginReprintIntent(conn, args)
+  const result = { ...args.payload, requestId: intent.id, queued: true, refType: 'package', refId: 66,
+    jobType: 'package_label', warehouseId: 3, id: 17 }
+  await helper.completeReprintIntent(conn, intent, { resourceId: 66, warehouseIds: [3], result })
+  const read = () => helper.assertReprintReceiptScope(conn, { status: 'success', resourceType: 'print_reprint',
+    resourceId: 66, data: conn.stored }, [3], { matchedAction: intent.action })
+  await read()
+  assert.deepEqual((await helper.beginReprintIntent(conn, args)).result, result)
+  for (const bad of [{ refId: 77 }, { recordId: 77 }, { jobType: 'waybill' }, { warehouseId: 5 }]) {
+    conn.stored.result = { ...result, ...bad }
+    await assert.rejects(read(), { code: 'PRINT_REPRINT_RECEIPT_INVALID' })
+    await assert.rejects(helper.beginReprintIntent(conn, args), { code: 'PRINT_REPRINT_RECEIPT_INVALID' })
+  }
+})

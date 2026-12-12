@@ -348,6 +348,7 @@ export function DoneBoxDetail({
   onBack,
   onRemoveItem,
   onPrintLabel,
+  onRelease,
   printingLabel,
   onVoid,
   voiding,
@@ -359,6 +360,7 @@ export function DoneBoxDetail({
   onBack: () => void
   onRemoveItem: (item: PackageItem) => void
   onPrintLabel?: () => void
+  onRelease?: () => void
   printingLabel: boolean
   onVoid: () => void
   voiding: boolean
@@ -413,7 +415,11 @@ export function DoneBoxDetail({
                 箱贴异常：{pkg.printStatus.errorMessage}
               </p>
             )}
-            {onPrintLabel && (
+            {pkg.printStatus?.key === 'awaiting_print' ? (
+              canEdit && onRelease && pkg.printStatus.jobId && !printingLabel ? (
+                <PdaManualPrintButton label="打印箱贴" jobIds={[pkg.printStatus.jobId]} onPrinted={onRelease} />
+              ) : null
+            ) : onPrintLabel && !['pending', 'queued', 'printing'].includes(pkg.printStatus?.key ?? '') && (
               <Button
                 size="pda"
                 variant="outline"
@@ -422,7 +428,7 @@ export function DoneBoxDetail({
                 disabled={printingLabel}
               >
                 <Printer className="h-4 w-4" aria-hidden="true" />
-                {printingLabel ? '打印中…' : '打印箱贴'}
+                {printingLabel ? '打印中…' : '补打箱贴'}
               </Button>
             )}
             {canEdit && (
@@ -539,7 +545,7 @@ export function UnprintedBoxesNotice({
       )}
       {onPrinted && (
         <p className="text-warning-ink">
-          可打印全部待打箱贴，或进入单箱明细点击「打印箱贴」。若未出纸，请确认绑定打印机的桌面端已启动。
+          若未出纸，请确认绑定打印机的桌面端已启动。
         </p>
       )}
     </div>

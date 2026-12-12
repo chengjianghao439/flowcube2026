@@ -26,6 +26,7 @@ export const reprintBarcodeRecordApi = (data: {
 }, config?: Parameters<typeof client.post>[2], requestKey = '') =>
   client.post<{
     queued: boolean
+    renderFailed?: boolean
     category: BarcodePrintCategory
     recordId: number
     requestId: number

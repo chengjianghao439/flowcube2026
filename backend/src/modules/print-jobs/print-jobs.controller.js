@@ -3,15 +3,8 @@ const AppError = require('../../utils/AppError')
 const { extractRequestKey } = require('../../utils/requestKey')
 const { successResponse } = require('../../utils/response')
 
-const effectiveScopeOf = (req) => {
-  const userScope = req.user?.warehouseIds ?? null
-  const pdaWh = req.pda?.warehouseId ?? null
-  if (pdaWh == null) return userScope
-  const id = Number(pdaWh)
-  if (!Number.isFinite(id) || id <= 0) return []
-  if (Array.isArray(userScope)) return userScope.map(Number).includes(id) ? [id] : []
-  return [id]
-}
+const { effectiveWarehouseScope } = require('../../utils/warehouseScope')
+const effectiveScopeOf = req => effectiveWarehouseScope(req.user?.warehouseIds, req.pda?.warehouseId)
 
 async function list(req, res, next) {
   try {
@@ -105,7 +98,7 @@ async function reprintBarcode(req, res, next) {
     }
     const data = await svc.reprintBarcodeRecord({
       category: body.category, recordId: body.recordId, recovery: body.recovery === true,
-      scopeWarehouseIds: req.user?.warehouseIds ?? null,
+      scopeWarehouseIds: effectiveScopeOf(req),
       createdBy: req.user?.userId ?? req.user?.id ?? null,
       requestKey: extractRequestKey(req),
     })
@@ -150,7 +143,7 @@ async function fail(req, res, next) {
 
 async function retry(req, res, next) {
   try {
-    return successResponse(res, await svc.retry(+req.params.id, req.user?.warehouseIds ?? null))
+    return successResponse(res, await svc.retry(+req.params.id, effectiveScopeOf(req)))
   } catch (e) {
     next(e)
   }

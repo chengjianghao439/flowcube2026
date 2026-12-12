@@ -19,9 +19,8 @@ export function TableColumnResizeHandle<T extends object>({ column: col, layout 
       if (event.key === 'Enter') { event.preventDefault(); fitColumn(col) }
       if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
         event.preventDefault(); event.stopPropagation()
-        const widths = measureWidths()
-        const key = String(col.key)
-        savePixelWidths({ ...widths, [key]: Math.max(80, widths[key] + (event.key === 'ArrowRight' ? 1 : -1) * (event.shiftKey ? 40 : 10)) })
+        const step = event.shiftKey ? 40 : 10
+        savePixelWidths(measureWidths(), { key: String(col.key), delta: event.key === 'ArrowRight' ? step : -step })
       }
     }}
     className="group/resize absolute inset-y-0 right-0 z-30 flex w-3 cursor-col-resize items-center justify-end touch-none hover:bg-primary/10 focus-visible:outline-none focus-visible:bg-primary/10 data-[resizing=true]:bg-primary/15"

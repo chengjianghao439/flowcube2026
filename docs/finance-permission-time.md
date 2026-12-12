@@ -1,5 +1,11 @@
 # 财务 / 权限 / 时间口径
 
+## 现场打印与回执权限
+
+封箱结果限本仓有打包资格的 PDA 查询。补打箱贴及查询原补打结果需要 `print.job.reprint`，失败重试需要 `print.job.retry`。多仓账号用 PDA 操作时取账号范围和当前作业仓的交集。电脑按账号范围操作。账号撤权、切仓或设备票据失效后，原请求键不赋予查看及写入权限。
+
+盘盈登记和放行已有打印任务分开授权。`print-jobs.routes.js` 的 `/release` 采用任一放行权限，`frontend/src/lib/printReleasePermissions.ts` 与其保持一致。只读盘点用户若另有放行权，可在 PDA 盘点中、待审批、待落账时打印本单已有标签，不能据此修改实盘。检查见 `npm run test:print`。
+
 ## 资金开户、内部互转和其他收支
 
 开户使用 `finance.account.create` 权限，内部互转和其他收支使用 `finance.account.adjust`。原操作核对只读取本人回执，按实际匹配的动作复核相同权限。三种操作各自绑定稳定的请求键和完整提交内容。在回执保留期内，重试只取原结果，修改内容必须等原结果确认后换新键。核对及重试方式见[资金表单](frontend-pda-conventions.md#资金表单的原结果核对)。

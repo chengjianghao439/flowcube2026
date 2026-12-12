@@ -9,6 +9,7 @@ import { getDeviceBindingGeneration, getDeviceCredential, getDeviceSession } fro
 import { isUncertainError } from '@/components/shared/payments/useIdempotentSubmit'
 import { reserveTerminalSlot, matchingCompactTerminal, cancelUnsentTerminalSlot, assertTerminalReadyForPost } from '@/lib/criticalTerminalStorage'
 import { criticalTerminalKey, readCriticalTerminal } from '@/lib/pendingRequestStorage'
+import { assertPackageReceipt, isPackageReceiptRecord, isPackManagedAction, readPackageReceipt } from '@/lib/pdaPackRecovery'
 import { SURPLUS_REQUEST_VERSION } from '@/types/stockcheck'
 
 function isUncertain(e: unknown) {
@@ -50,7 +51,8 @@ const resource = (record: PendingRequestRecord) => {
   if (count) return { type: 'stockcheck', id: Number(count[2]), kind: count[1] === 'loc-scan' ? 'stockcheckLocation' : 'stockcheck' }
   return receive ? { type: 'inbound_task', id: Number(receive[1]), kind: 'receive' } : null
 }
-export function assertReceiptIdentity(record: PendingRequestRecord, receipt: OperationRequestStatus) {
+export function assertReceiptIdentity(record: PendingRequestRecord, receipt: OperationRequestStatus, origin: 'response' | 'lookup' = 'response') {
+  if (isPackageReceiptRecord(record)) return assertPackageReceipt(record, receipt, origin === 'lookup')
   const expected = resource(record)
   if (!expected) return
   if (receipt.resourceType != null && receipt.resourceType !== expected.type || receipt.resourceId != null && receipt.resourceId !== expected.id) throw Error('返回结果与原单据不一致，请保留原记录并核对')
@@ -83,6 +85,8 @@ export function assertReceiptIdentity(record: PendingRequestRecord, receipt: Ope
   }
 }
 export const sameDeviceCode = (record: PendingRequestRecord) => !record.endpoint || record.deviceCode === deviceIdentity().deviceCode
+export const sameReceiptDevice = (record: PendingRequestRecord) => sameDeviceCode(record)
+  && (!isPackManagedAction(record) || record.deviceWarehouseId == null || record.deviceWarehouseId === deviceIdentity().deviceWarehouseId)
 const sameDevice = (record: PendingRequestRecord) => sameDeviceCode(record) && (!record.endpoint || record.deviceWarehouseId === deviceIdentity().deviceWarehouseId)
 
 export const sameBoundWarehouse = (record: PendingRequestRecord) =>
@@ -120,7 +124,9 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
   const renderOwner = captureInboundEditOwner()
   const ownerKey = JSON.stringify([renderOwner.userId, renderOwner.baseURL, action])
   const candidate = matches[0] ?? observed.current.get(ownerKey)
-  const outsideWarehouse = Boolean(requireBoundWarehouse && candidate && !sameBoundWarehouse(candidate))
+  const outsideWarehouse = Boolean(candidate && (requireBoundWarehouse
+    ? !sameBoundWarehouse(candidate)
+    : isPackManagedAction(candidate) && !sameReceiptDevice(candidate)))
   if (!outsideWarehouse && matches[0]?.endpoint) observed.current.set(ownerKey, matches[0])
   const pendingRecord = outsideWarehouse ? null : candidate ?? null
   const lostRecord = matches[0] ? null : pendingRecord
@@ -149,7 +155,7 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
       if (expected?.kind === 'stockcheck' && (record.metadata?.checkId !== expected.id || !Number.isSafeInteger(record.metadata?.itemId) || Number(record.metadata?.itemId) <= 0)) throw Error('原盘点单或商品定位不一致，请保留记录并核对')
       if (expected?.kind === 'stockcheckLocation' && (record.metadata?.checkId !== expected.id || !Number.isSafeInteger(record.metadata?.locationId) || Number(record.metadata?.locationId) <= 0)) throw Error('原盘点单或库位定位不一致，请保留记录并核对')
     }
-    const deviceAllowed = requireBoundWarehouse ? sameBoundWarehouse : mode === 'query' ? sameDeviceCode : sameDevice
+    const deviceAllowed = requireBoundWarehouse ? sameBoundWarehouse : mode === 'query' ? sameReceiptDevice : sameDevice
     if (record?.endpoint && (record.endpoint !== owner.baseURL || !deviceAllowed(record))) throw Error('服务器或设备已变化，请回原服务器和设备确认上次结果')
     if (record && isPendingCurrent && !isPendingCurrent(record)) throw Error('原请求记录已变化，请保留全部原内容并核对')
     const current = () => mounted.current && visibility.current.active && visibility.current.epoch === visible && inboundEditOwnerCurrent(owner)
@@ -175,7 +181,7 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
   }, [action, discardUnclaimed, onConfirmed, ownerKey, removePending])
   const renderUserId = renderOwner.userId
   useEffect(() => {
-    if (!lostRecord || !active || renderUserId == null || !sameDeviceCode(lostRecord)) return
+    if (!lostRecord || !active || renderUserId == null || !sameReceiptDevice(lostRecord)) return
     if (view.busy || phase === 'confirming') return
     try {
       const terminal = readCriticalTerminal(renderUserId, lostRecord)
@@ -192,9 +198,12 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
     if (record.endpoint && captured.owner.userId) await matchingCompactTerminal(criticalTerminalKey(captured.owner.userId, record.requestKey), record)
     if (record.requestFingerprint && await bodyFingerprint(requestIdentity(record)) !== record.requestFingerprint) throw Error('原请求正文或单据定位已变化，请保留记录并人工核对')
     if (!captured.current()) return null
-    const status = await getOperationRequestStatusApi(record.requestKey, receiptAction(record), captured.config)
+    const isPackage = isPackageReceiptRecord(record)
+    const status = isPackage
+      ? await readPackageReceipt(record, captured.config)
+      : await getOperationRequestStatusApi(record.requestKey, receiptAction(record), captured.config)
     if (!captured.current()) return null
-    assertReceiptIdentity(record, status)
+    if (!isPackage) assertReceiptIdentity(record, status, 'lookup')
     if (status.status === 'success' || status.status === 'failed') await finish(record, status.status, status.data, status.message)
     else {
       setPhase('pending'); setLastErrorMessage(null)
@@ -229,7 +238,7 @@ export function useCriticalPdaAction<T>({ action, requestAction, label, onConfir
   }, [active, networkStatus, pendingRecord, phase, confirmPending, view])
   const blockedReason = useMemo(() => {
     if (storageError) return '原作业记录读取失败，请保留记录并核对，暂勿提交。'
-    if (outsideWarehouse && candidate && !candidate.endpoint) return `旧版盘点核对码 ${legacyStockcheckCode(candidate)}，请前往「待确认操作」人工核对。`
+    if (outsideWarehouse && candidate?.action.startsWith('stockcheck.') && !candidate.endpoint) return `旧版盘点核对码 ${legacyStockcheckCode(candidate)}，请前往「待确认操作」人工核对。`
     if (outsideWarehouse) return '上次作业尚待核对，请在原设备和原仓库确认结果。'
     if (matches.length > 1) return '存在多笔待核对原操作，请保留全部记录并人工核对。'
     if (networkStatus !== 'online') return '网络已断开，关键操作已强制阻断。请恢复网络后再提交。'

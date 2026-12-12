@@ -1,21 +1,22 @@
 const AppError = require('../../utils/AppError')
 const { assertBoundWarehouseInScope } = require('../../utils/warehouseScope')
 const { CONTAINER_STATUS } = require('../../engine/containerEngine')
+const { printJobType } = require('../packages/package-label')
 const { STATUS, EXPIRE_MESSAGE } = require('./print-jobs.status')
 
 const isLive = row => row?.status === STATUS.PENDING || row?.status === STATUS.PRINTING
 const SUPERSEDED = 'superseded'
-const keyOf = row => JSON.stringify([row.ref_type, row.ref_id, row.job_type, row.warehouse_id])
+const keyOf = row => JSON.stringify([row.ref_type, row.ref_id, printJobType(row), row.warehouse_id])
 
 // 业务对象已经加锁。按同一顺序锁定各来源的打印历史，面单直接以其打印记录串行。
 // 仍在排队或已领取的任务优先，其余只认最新记录。无来源任务始终独立处理。
 async function lockCurrentJobs(conn, refs) {
-  const pairs = refs.filter(r => r.ref_type && r.ref_id && r.job_type).map(r => [r.ref_type, r.ref_id])
+  const pairs = refs.filter(r => r.ref_type && r.ref_id && printJobType(r)).map(r => [r.ref_type, r.ref_id])
   const groups = new Map()
   if (pairs.length) {
     const [rows] = await conn.query(
       `SELECT id,status,ref_type,ref_id,job_type,warehouse_id,dispatch_reason FROM print_jobs
-       WHERE (ref_type,ref_id) IN (?) ORDER BY ref_type,ref_id,id FOR UPDATE`, [pairs])
+       WHERE (ref_type,ref_id) IN (?) AND package_label_invalidated_at IS NULL ORDER BY ref_type,ref_id,id FOR UPDATE`, [pairs])
     for (const row of rows) {
       const key = keyOf(row)
       const group = groups.get(key) || { recoverableIds: [] }
@@ -59,20 +60,38 @@ async function lockPrintJobs(conn, ids, scopeWarehouseIds, pdaWarehouseId = null
   const sourceIds = type => peek.filter(r => r.ref_type === type && r.ref_id).map(r => r.ref_id)
   const containers = sourceIds('inventory_container')
   const packages = sourceIds('package')
+  // 混合批次也按任务 → 来源 → 打印历史取锁。先定位，拿到箱锁后复查所属任务。
+  const [packageRefs] = packages.length ? await conn.query(
+    'SELECT id,warehouse_task_id FROM packages WHERE id IN (?)', [packages]) : [[]]
+  const [tasks] = packageRefs.length ? await conn.query(
+    'SELECT id,warehouse_id FROM warehouse_tasks WHERE id IN (?) AND deleted_at IS NULL ORDER BY id FOR UPDATE',
+    [packageRefs.map(row => row.warehouse_task_id)]) : [[]]
   const [containerRows] = containers.length ? await conn.query(
     'SELECT id,status,warehouse_id,inbound_task_id,source_ref_type FROM inventory_containers WHERE id IN (?) AND deleted_at IS NULL ORDER BY id FOR UPDATE',
     [containers]) : [[]]
   const [packageRows] = packages.length ? await conn.query(
-    'SELECT id,status FROM packages WHERE id IN (?) ORDER BY id FOR UPDATE', [packages]) : [[]]
+    'SELECT id,status,warehouse_task_id FROM packages WHERE id IN (?) ORDER BY id FOR UPDATE', [packages]) : [[]]
+  const taskById = new Map(tasks.map(task => [task.id, task]))
+  const taskBeforeLock = new Map(packageRefs.map(ref => [ref.id, ref.warehouse_task_id]))
+  const packageById = new Map(packageRows.map(pkg => [pkg.id, pkg]))
+  for (const pkg of packageRows) {
+    const task = taskById.get(pkg.warehouse_task_id)
+    if (!task || taskBeforeLock.get(pkg.id) !== pkg.warehouse_task_id) {
+      throw new AppError('箱子所属任务已变化，请刷新后重试', 409, 'PRINT_JOB_STATE_CONFLICT')
+    }
+    assertBoundWarehouseInScope(scopeWarehouseIds, task.warehouse_id, '箱贴来源')
+  }
   const current = await lockCurrentJobs(conn, peek)
   const [rows] = await conn.query(
     `SELECT id,printer_id,job_type,warehouse_id,status,content_type,content,error_message,
-            ref_type,ref_id,ref_code,dispatch_reason,dispatch_batch,claimed_client_id,dispatched_at
+            ref_type,ref_id,ref_code,dispatch_reason,dispatch_batch,claimed_client_id,dispatched_at,package_label_invalidated_at
      FROM print_jobs WHERE id IN (?) ORDER BY id FOR UPDATE`, [[...expected.keys()]])
   for (const row of rows) {
     if (expected.get(row.id) !== keyOf(row)) {
       throw new AppError('打印任务来源已变化，请刷新后重试', 409, 'PRINT_JOB_STATE_CONFLICT')
     }
+    // 仅在确认来源之后归一早期箱贴的用途，避免按通用商品标签放行。
+    row.job_type = printJobType(row)
     row.current = current(row)
     if (row.ref_type === 'inventory_container') {
       row.source = containerRows.find(c => c.id === row.ref_id)
@@ -87,7 +106,12 @@ async function lockPrintJobs(conn, ids, scopeWarehouseIds, pdaWarehouseId = null
         }
       }
     }
-    if (row.ref_type === 'package') row.source = packageRows.find(p => p.id === row.ref_id)
+    if (row.ref_type === 'package') {
+      row.source = packageById.get(row.ref_id)
+      if (row.source && Number(taskById.get(row.source.warehouse_task_id).warehouse_id) !== Number(row.warehouse_id)) {
+        throw new AppError('箱子所属仓库与打印任务不一致', 403, 'PRINT_WAREHOUSE_MISMATCH')
+      }
+    }
   }
   return rows
 }

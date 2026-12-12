@@ -4,6 +4,7 @@ import { webcrypto } from 'node:crypto'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { useCriticalPdaAction } from './useCriticalPdaAction'
+import { clearDeviceBinding, saveDeviceCredential, saveDeviceSession } from '@/lib/pdaDeviceBinding'
 import { useAuthStore } from '@/store/authStore'
 import { setApiClientBaseURL } from '@/api/client'
 import type { User } from '@/types'
@@ -13,7 +14,7 @@ vi.mock('@/api/operation-requests',()=>({getOperationRequestStatusApi:api.receip
 let action = 'inbound.receive.7'
 let root:Root, critical:ReturnType<typeof useCriticalPdaAction>
 const body={productId:3,packages:[{qty:2},{qty:1}],confirmDuplicate:true}
-async function mount(){root=createRoot(document.createElement('div'));function Probe(){critical=useCriticalPdaAction({action,label:'作业',onConfirmed:api.confirmed,resolveServerState:api.weak,retryExecutor:api.retry});return null}await act(async()=>root.render(<Probe/>))}
+async function mount(requestAction?: string){root=createRoot(document.createElement('div'));function Probe(){critical=useCriticalPdaAction({action,requestAction,label:'作业',onConfirmed:api.confirmed,resolveServerState:api.weak,retryExecutor:api.retry});return null}await act(async()=>root.render(<Probe/>))}
 beforeEach(async()=>{
  Object.defineProperty(globalThis, 'crypto', { configurable: true, value: webcrypto })
 
@@ -255,4 +256,95 @@ test('原服务器保存的错单定位只阻断原服务器', async () => {
   expect(localStorage.getItem(key)).toBeTruthy()
   await act(async () => setApiClientBaseURL('/api'))
   expect(critical.blockedReason).toContain('原作业记录读取失败')
+})
+
+async function waitForPackLookup() {
+  // 首次掉线后钩子自行查一次，等异步校验结束后再模拟用户点确认。
+  await vi.waitFor(async () => {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+    expect(api.receipt).toHaveBeenCalled()
+    expect(critical.confirming).toBe(false)
+  })
+}
+
+test.each([
+  ['package.finish', 'package.finish'],
+  ['package.finish.7', 'package.finish'],
+  ['package.print-label', 'package.print-label'],
+  ['package.print.7', 'package.print-label'],
+])('%s 断网后按原箱查回执，错箱、错单、错用途均保留原键', async (localAction, base) => {
+  await act(async () => root.unmount())
+  action = localAction
+  await mount(base)
+  await act(async () => {
+    await critical.run(async () => { throw Object.assign(Error('offline'), { status: 503 }) }, { taskId: 7, packageId: 81 })
+  })
+  await waitForPackLookup()
+  const key = critical.pendingRecord!.requestKey
+  expect(api.receipt).toHaveBeenCalledWith(key, `${base}.81`, expect.anything())
+  const envelope = { status: 'success', resourceType: 'package', resourceId: 81 }
+  const job = { id: 47, refId: 81, refType: 'package', jobType: 'package_label' }
+  const data = base === 'package.finish' ? { id: 81, warehouseTaskId: 7 } : { queued: true, job }
+  const invalid = base === 'package.finish'
+    ? [{ ...data, id: 76 }, { ...data, warehouseTaskId: 9 }]
+    : [{ queued: true, job: { ...job, refId: 76 } }, { queued: true, job: { ...job, jobType: 'waybill' } }, { queued: true }]
+  for (const wrong of [
+    { ...envelope, data, resourceId: 76 }, { ...envelope, data, resourceId: null }, ...invalid.map(data => ({ ...envelope, data })),
+  ]) {
+    api.receipt.mockResolvedValue(wrong)
+    await act(async () => { await critical.confirmPending() })
+    expect(critical.pendingRecord?.requestKey).toBe(key)
+    expect(api.confirmed).not.toHaveBeenCalled()
+  }
+  api.receipt.mockResolvedValue({ ...envelope, data })
+  await act(async () => { await critical.confirmPending() })
+  expect(critical.pendingRecord).toBeNull()
+  expect(api.confirmed).toHaveBeenCalledExactlyOnceWith(data, { recovered: true, requestKey: key })
+  expect(api.retry).not.toHaveBeenCalled()
+})
+
+test('箱贴直接响应指向另一箱时保留原键，确认缺机的原回执可以结束待核', async () => {
+  await act(async () => root.unmount())
+  action = 'package.print-label'
+  await mount()
+  await act(async () => {
+    await critical.run(async () => ({ queued: true, job: { id: 9, refType: 'package', refId: 76 } }), { taskId: 7, packageId: 81 })
+  })
+  await waitForPackLookup()
+  expect(critical.pendingRecord?.requestKey).toBeTruthy()
+  expect(api.confirmed).not.toHaveBeenCalled()
+  api.receipt.mockResolvedValue({ status: 'success', resourceType: 'package', resourceId: 81, data: { queued: false, job: null } })
+  await act(async () => { await critical.confirmPending() })
+  expect(critical.pendingRecord).toBeNull()
+  expect(api.confirmed).toHaveBeenCalledOnce()
+})
+
+test.each(['package.finish', 'package.print-label'])('共用设备换仓时隐藏%s详情，切回原仓可核对原键', async base => {
+  await act(async () => root.unmount())
+  action = base
+  const selectWarehouse = (warehouseId: number) =>
+    saveDeviceSession({ token: crypto.randomUUID(), warehouseId, scopes: [], expiresAt: null }, true)
+  await saveDeviceCredential('PACK-TEST', crypto.randomUUID())
+  await selectWarehouse(1)
+  await mount(base)
+  try {
+    await act(async () => {
+      await critical.run(async () => { throw Object.assign(Error('offline'), { status: 503 }) }, { taskId: 7, packageId: 81 })
+    })
+    await waitForPackLookup()
+    const key = critical.pendingRecord!.requestKey
+    await act(async () => root.unmount())
+    api.receipt.mockClear()
+    await selectWarehouse(2)
+    await mount(base)
+    expect(critical.pendingRecord).toBeNull()
+    expect(critical.submitBlocked).toBe(true)
+    expect(critical.blockedReason).toContain('原仓库')
+    expect(api.receipt).not.toHaveBeenCalled()
+    await act(async () => root.unmount())
+    await selectWarehouse(1)
+    await mount(base)
+    await waitForPackLookup()
+    expect(critical.pendingRecord?.requestKey).toBe(key)
+  } finally { await clearDeviceBinding() }
 })

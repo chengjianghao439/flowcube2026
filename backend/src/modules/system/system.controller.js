@@ -1,7 +1,7 @@
 const AppError = require('../../utils/AppError')
 const { successResponse } = require('../../utils/response')
 const { getScopedOperationRequestStatus } = require('../../utils/operationRequest')
-const { assertPrintLabelReceiptConsistent, assertCreatePackageReceipt } = require('../packages/packages.receipt-guard')
+const { assertPackageWorkReceipt, assertCreatePackageReceipt } = require('../packages/packages.receipt-guard')
 const logger = require('../../utils/logger')
 
 const runtimeStats = async (req, res, next) => {
@@ -130,16 +130,17 @@ const requestStatus = async (req, res, next) => {
     if ([receiptContext.requestedAction, receiptContext.matchedAction].some(action => String(action ?? '').startsWith('disposal.dispose'))) {
       await require('../disposal/disposal.receipt').assertDisposalReceipt(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
     }
-    // 箱贴回执的**领域自洽校验**（纯函数，只读）：修复「同 requestKey 跨箱」之前落库的成功回执
-    // 可能是「B 箱的资源 id + A 箱的 job」。前端恢复正是靠这个查询入口，一看到 success 就会清掉
-    // 待确认记录并当作本次成功，之后再无校验点 —— 所以这里必须与写重放用同一把闸。
-    // 不改 operationRequest 的查询匹配语义，也不改写历史行；不一致时 409 要求人工核对。
-    assertPrintLabelReceiptConsistent(req.query.action, data)
+    if (/^package\.(?:finish|print-label)(?:[.:]|$)/.test(receiptContext.matchedAction ?? '')) {
+      await assertPackageWorkReceipt(require('../../config/db').pool, data, receiptContext, req, res)
+    }
     if (/^package\.create\.[1-9]\d*$/.test(String(receiptContext.matchedAction ?? ''))) {
       await assertCreatePackageReceipt(require('../../config/db').pool, data, receiptContext, req, res)
     }
     await require('../print-jobs/print-jobs.reprint-intent').ensureReprintReceiptPermission(req, res, receiptContext)
-    await require('../print-jobs/print-jobs.reprint-intent').assertReprintReceiptScope(require('../../config/db').pool, data, req.user?.warehouseIds ?? null, receiptContext)
+    const printScope = req.pda
+      ? require('../../utils/warehouseScope').effectiveWarehouseScope(req.user?.warehouseIds, req.pda.warehouseId)
+      : req.user?.warehouseIds ?? null
+    await require('../print-jobs/print-jobs.reprint-intent').assertReprintReceiptScope(require('../../config/db').pool, data, printScope, receiptContext)
     return successResponse(res, data, '查询成功')
   } catch (e) { next(e) }
 }

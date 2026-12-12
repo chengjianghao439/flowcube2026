@@ -1,3 +1,4 @@
+const { CURRENT_PACKAGE_LABEL_SQL } = require('../packages/package-label')
 const AppError = require('../../utils/AppError')
 const { assertInScope } = require('../../utils/warehouseScope')
 const { generateDailyCode } = require('../../utils/codeGenerator')
@@ -261,7 +262,7 @@ async function assertTaskPackagePrintClosure(conn, taskId) {
        INNER JOIN (
          SELECT ref_id, MAX(id) AS max_id
          FROM print_jobs
-         WHERE ref_type = 'package'
+         WHERE ${CURRENT_PACKAGE_LABEL_SQL}
          GROUP BY ref_id
        ) latest ON latest.max_id = j1.id
      ) j ON j.ref_id = p.id AND j.ref_type = 'package'

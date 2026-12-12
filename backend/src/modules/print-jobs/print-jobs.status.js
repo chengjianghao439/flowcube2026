@@ -4,7 +4,7 @@ const { DEFAULT_INBOUND_THRESHOLDS } = require('../../utils/inboundThresholds')
 // 副本一旦分叉就会出现「显示为作废、筛选却当有效」这类无声错位。
 const { CONTAINER_STATUS } = require('../../engine/containerEngine')
 
-const STATUS = { PENDING: 0, PRINTING: 1, DONE: 2, FAILED: 3, AWAITING_PRINT: 4 }
+const STATUS = { PENDING: 0, PRINTING: 1, DONE: 2, FAILED: 3, AWAITING_PRINT: 4, CANCELLED: 5 }
 const MAX_RETRY = 3
 const EXPIRE_MESSAGE = 'no printer available'
 /** 领取任务的桌面客户端失联，任务被回收（区别于 TTL 到期，便于排障时分辨两种停滞原因） */
@@ -14,7 +14,7 @@ const CLIENT_OFFLINE_MESSAGE = 'print client went offline'
  * 与上面两条同族的「停滞原因」，排障时可据此分辨「为什么这张标签没打出来」。
  */
 const CONTAINER_VOID_MESSAGE = 'container voided'
-const STATUS_KEY = ['pending', 'printing', 'success', 'failed', 'awaiting_print']
+const STATUS_KEY = ['pending', 'printing', 'success', 'failed', 'awaiting_print', 'cancelled']
 
 function ttlMinutes() {
   const n = Number(process.env.PRINT_JOB_TTL_MINUTES)
@@ -44,6 +44,7 @@ function printStateLabel(n) {
     case STATUS.PRINTING: return '打印中'
     case STATUS.DONE: return '已打印'
     case STATUS.FAILED: return '打印失败'
+    case STATUS.CANCELLED: return '已取消'
     case STATUS.AWAITING_PRINT: return '待手动打印'
     default: return '未知'
   }
@@ -65,6 +66,7 @@ function parseListStatus(raw) {
     done: STATUS.DONE,
     failed: STATUS.FAILED,
     awaiting_print: STATUS.AWAITING_PRINT,
+    cancelled: STATUS.CANCELLED,
   }
   const key = String(raw).toLowerCase()
   if (map[key] !== undefined) return map[key]
@@ -151,6 +153,7 @@ function deriveGenericBarcodeStatus(row) {
   // 两者都为空必须落到 no_job —— 不能让 Number(null)===0 把「没有打印任务」误显示为「待派发」。
   const source = row.print_status != null ? row.print_status : row.status
   const rawStatus = source != null ? Number(source) : NaN
+  if (rawStatus === STATUS.CANCELLED) return { statusKey: 'cancelled', printStateLabel: '已取消' }
   if (rawStatus === STATUS.AWAITING_PRINT) return { statusKey: 'awaiting_print', printStateLabel: '待手动打印' }
   if (isUnassignedBarcodeJob(row, rawStatus)) return { statusKey: 'unassigned', printStateLabel: '未配置打印机' }
   if (rawStatus === STATUS.FAILED && isStalledErrorMessage(row.error_message)) {

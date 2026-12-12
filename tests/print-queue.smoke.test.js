@@ -164,6 +164,9 @@ async function main() {
       )
       return r.insertId
     }
+    await require('./helpers/packageLabelLifecycle')({
+      check, ctx, code, printerId: p.insertId, warehouseId, printClient, adminId: user.id, token,
+    })
     await checkLabelRecovery({
       check, ctx, code, addContainer, fixtureIds, warehouseId, printerId: p.insertId, printClient, adminId: user.id,
     })
@@ -284,7 +287,7 @@ async function main() {
         for (const [category, refType, refId] of [['inbound', 'inventory_container', containerId], ['outbound', 'package', packageId], ['logistics', 'waybill', task.insertId]]) {
           const [job] = await pool.query(
             "INSERT INTO print_jobs (printer_id,warehouse_id,title,content_type,content,job_type,ref_type,ref_id,ref_code,status,error_message) VALUES (NULL,?,?,'zpl','^XA^XZ',?,?,?, ?,3,'no printer available')",
-            [ctx.warehouse.id, barcode, category === 'logistics' ? 'waybill' : 'container_label', refType, refId, barcode],
+            [ctx.warehouse.id, barcode, { inbound: 'container_label', outbound: 'package_label', logistics: 'waybill' }[category], refType, refId, barcode],
           )
           jobIds.push(job.insertId)
           const samples = [

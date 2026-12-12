@@ -17,21 +17,24 @@ import PdaStockcheckPage from './stockcheck'
 import PdaPendingRequestsPage from './pending-requests'
 
 const api = vi.hoisted(() => ({
-  error: vi.fn(), detail: vi.fn(), receipt: vi.fn(), item: vi.fn(), location: vi.fn(), approve: vi.fn(), submit: vi.fn(), surplus: vi.fn(),
+  ok: vi.fn(), warn: vi.fn(), error: vi.fn(), detail: vi.fn(), receipt: vi.fn(), item: vi.fn(), location: vi.fn(), approve: vi.fn(), submit: vi.fn(), surplus: vi.fn(),
   policies: vi.fn(), network: vi.fn(), refresh: vi.fn(), cancel: vi.fn(), confirm: vi.fn(), reject: vi.fn(), pending: vi.fn(),
+  rescan: vi.fn(), lookupLocation: vi.fn(),
 }))
 vi.mock('@/api/stockcheck', () => ({
   getScanCheckItemsApi: api.detail, saveCheckItemScansApi: api.item, saveCheckLocationScansApi: api.location,
   approveCheckDiffApi: api.confirm, rejectCheckDiffApi: api.reject, cancelCheckApi: api.cancel, refreshCheckItemApi: api.refresh,
   getPendingScanChecksApi: api.pending, requestCheckApprovalApi: api.approve, submitCheckApi: api.submit, registerCheckSurplusApi: api.surplus,
+  confirmCheckSurplusBarcodeApi: api.rescan,
 }))
 vi.mock('@/components/pda/PdaManualPrintButton', () => ({
   default: ({ jobIds, label }: { jobIds: number[]; label: string }) => <button data-print-ids={jobIds.join(',')}>{label}</button>,
 }))
+vi.mock('@/api/locations', () => ({ getLocationByCodeApi: api.lookupLocation }))
 vi.mock('@/api/operation-requests', () => ({ getOperationRequestStatusApi: api.receipt }))
 vi.mock('@/hooks/useNetworkStatus', () => ({ useNetworkStatus: api.network }))
 vi.mock('@/api/products', () => ({ getProductQtyPoliciesApi: api.policies }))
-vi.mock('@/hooks/usePdaFeedback', () => ({ usePdaFeedback: () => ({ flash: null, ok: vi.fn(), err: api.error, warn: vi.fn() }) }))
+vi.mock('@/hooks/usePdaFeedback', () => ({ usePdaFeedback: () => ({ flash: null, ok: api.ok, err: api.error, warn: api.warn }) }))
 
 const detail = (status = 1) => ({
   id: 11, checkNo: 'PD011', warehouseId: 1, warehouseName: '主仓', status, reviewVersion: status === 4 ? 'review-v1' : undefined,
@@ -64,6 +67,8 @@ beforeEach(async () => {
   useAuthStore.getState().login(crypto.randomUUID(), null, { id: 1, roleId: 1 } as User)
   await saveDeviceCredential('PDA-A', crypto.randomUUID())
   await deviceSession(1)
+  api.ok.mockReset()
+  api.warn.mockReset()
   api.error.mockReset()
   api.network.mockReset().mockReturnValue('online')
   api.detail.mockReset().mockResolvedValue(detail())
@@ -75,6 +80,8 @@ beforeEach(async () => {
   for (const fn of [api.confirm, api.reject, api.cancel, api.refresh]) fn.mockReset().mockResolvedValue(null)
   api.pending.mockReset().mockResolvedValue([])
   api.surplus.mockReset()
+  api.rescan.mockReset().mockResolvedValue({ confirmed: true })
+  api.lookupLocation.mockReset()
   api.policies.mockReset().mockImplementation(async (ids: number[]) => ids.map(id => ({ id, allowDecimal: id === 4 })))
   client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
   host = document.createElement('div')
@@ -462,17 +469,341 @@ test('盘盈 API 发送 PDA 标记和原键，保留会话绑定和禁用自动�
   }
 })
 
+async function fillSurplusField(name: 'loc' | 'qty' | 'remark', value: string) {
+  const field = document.querySelector<HTMLInputElement>('#pda-surplus-' + name)!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, value)
+    field.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+}
+
 async function enterSurplus(qty = '1', remark = ' 散件 ') {
   await click('登记盘盈建标')
-  for (const [name, value] of [['qty', qty], ['remark', remark]]) {
-    const field = document.querySelector<HTMLInputElement>('#pda-surplus-' + name)!
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, value)
-      field.dispatchEvent(new Event('input', { bubbles: true }))
-    })
-  }
+  await fillSurplusField('qty', qty)
+  await fillSurplusField('remark', remark)
   return [...document.querySelectorAll('button')].find(btn => btn.textContent === '确认建标')!
 }
+
+const registeredSurplus = {
+  id: 1, barcode: 'I0301', locationId: 10, locationCode: 'A01', qty: 1, printJobId: 901, labelConfirmedAt: null,
+}
+
+test.each(['商品', '库位'])('盘盈按%s只显示允许放行打印任务的入口，录入权限不等于打印权限', async mode => {
+  const base = detail()
+  api.detail.mockResolvedValue({ ...base, items: [{ ...base.items[0], surplusEntries: [registeredSurplus] }] })
+  const permissions = ['stockcheck.view', 'stockcheck.update', 'pda.warehouse.execute']
+  useAuthStore.getState().updateUser({ roleId: 4, permissions })
+  await mount()
+  await until(() => expect(host.textContent).toContain('测试商品'))
+  if (mode === '库位') await click('按库位')
+  await click(mode === '商品' ? '测试商品' : 'A01')
+  expect(host.textContent).toContain('I0301')
+  expect(button('登记盘盈建标').disabled).toBe(false)
+  expect(host.querySelector('[data-print-ids]')).toBeNull()
+  await act(async () => { useAuthStore.getState().updateUser({ permissions: [...permissions, 'print.job.reprint'] }) })
+  expect(host.querySelector<HTMLElement>('[data-print-ids]')?.dataset.printIds).toBe('901')
+})
+
+test.each([1, 4, 5])('盘盈只读商品在状态 %i 展示正式记录，打印权限独立判断', async status => {
+  const base = detail(status)
+  api.detail.mockResolvedValue({ ...base, items: [{ ...base.items[0], surplusEntries: [registeredSurplus] }] })
+  const permissions = ['stockcheck.view', 'pda.warehouse.execute']
+  useAuthStore.getState().updateUser({ roleId: 4, permissions })
+  await mount()
+  await until(() => expect(host.textContent).toContain('测试商品'))
+  await click('测试商品')
+  expect(host.textContent).toContain('I0301')
+  expect([...host.querySelectorAll('button')].some(b => /登记盘盈建标|手动输入/.test(b.textContent ?? ''))).toBe(false)
+  expect(host.querySelector('[data-print-ids]')).toBeNull()
+  await act(async () => { useAuthStore.getState().updateUser({ permissions: [...permissions, 'print.job.create'] }) })
+  expect(button('打印盘盈新条码标签').dataset.printIds).toBe('901')
+  expect([...host.querySelectorAll('button')].some(b => /登记盘盈建标|手动输入/.test(b.textContent ?? ''))).toBe(false)
+})
+
+test.each([1, 4, 5])('盘盈只读库位在状态 %i 仅允许放行本位已有任务，撤权后隐藏', async status => {
+  const base = detail(status)
+  const here = { ...registeredSurplus, labelConfirmedAt: status === 1 ? null : '2026-12-13' }
+  const elsewhere = { ...here, id: 2, barcode: 'I0302', locationId: 11, locationCode: 'B02', printJobId: 902 }
+  api.detail.mockResolvedValue({
+    ...base, supportsSurplusReceipts: false,
+    items: [{ ...base.items[0], surplusEntries: [here, elsewhere] }],
+  })
+  const permissions = ['stockcheck.view', 'pda.warehouse.execute']
+  useAuthStore.getState().updateUser({ roleId: 4, permissions: [...permissions, 'print.job.reprint'] })
+  await mount()
+  await until(() => expect(host.textContent).toContain('测试商品'))
+  await click('按库位')
+  await click('A01')
+  expect(button('打印本库位盘盈条码标签').dataset.printIds).toBe('901')
+  expect(host.textContent).toContain('I0301')
+  expect(host.textContent).not.toMatch(/I0302|登记盘盈建标|请先升级系统|若本库位发现|手动输入|提交库位/)
+  await act(async () => { useAuthStore.getState().updateUser({ permissions }) })
+  expect(host.querySelector('[data-print-ids]')).toBeNull()
+  expect(api.surplus).not.toHaveBeenCalled()
+})
+
+test('盘盈只读库位没有有效任务号时，不显示其他库位标签或登记引导', async () => {
+  const base = detail()
+  const invalid = [null, 0, -1, 2.5].map((printJobId, index) => ({ ...registeredSurplus, id: index + 2, printJobId }))
+  const elsewhere = { ...registeredSurplus, locationId: 11, locationCode: 'B02' }
+  api.detail.mockResolvedValue({ ...base, items: [{ ...base.items[0], surplusEntries: [elsewhere, ...invalid] }] })
+  useAuthStore.getState().updateUser({ roleId: 4, permissions: ['stockcheck.view', 'pda.warehouse.execute', 'print.job.create'] })
+  await mount()
+  await until(() => expect(host.textContent).toContain('测试商品'))
+  await click('按库位')
+  await click('A01')
+  expect(host.querySelector('[data-print-ids]')).toBeNull()
+  expect(host.textContent).not.toMatch(/本库位盘盈建标|登记盘盈建标|若本库位发现/)
+})
+
+test.each([0, 2, 3])('盘盈状态 %i 在商品与库位均禁止放行历史任务', async status => {
+  const base = detail(status)
+  api.detail.mockResolvedValue({ ...base, items: [{ ...base.items[0], surplusEntries: [registeredSurplus] }] })
+  await mount()
+  await until(() => expect(host.textContent).toContain('测试商品'))
+  await click('测试商品')
+  expect(host.textContent).toContain('I0301')
+  expect(host.querySelector('[data-print-ids]')).toBeNull()
+  await click('商品列表')
+  await click('按库位')
+  await click('A01')
+  expect(host.querySelector('[data-print-ids]')).toBeNull()
+  expect(host.textContent).not.toMatch(/登记盘盈建标|提交库位|手动输入/)
+})
+
+test('盘盈首笔回执核实后，商品明细未更新也可打印，刷新后同号只出现一次', async () => {
+  api.surplus.mockRejectedValueOnce(Error('响应中断'))
+  api.receipt.mockResolvedValue({ ...approved, data: { ...surplusResult, itemId: 9 } })
+  await submitCurrent('盘盈')
+  await until(() => expect(host.textContent).toContain('不一致'))
+  expect(host.querySelector('[data-print-ids]')).toBeNull()
+  api.receipt.mockResolvedValue({ ...approved, data: surplusResult })
+  await click('确认上次结果')
+  await until(() => expect(api.detail).toHaveBeenCalledTimes(2))
+  expect(saved()).toHaveLength(0)
+  expect(api.surplus).toHaveBeenCalledOnce()
+  expect(button('打印盘盈新条码标签').dataset.printIds).toBe('901')
+  expect(host.textContent).not.toContain('已登记盘盈建标（0）')
+  const base = detail()
+  api.detail.mockResolvedValue({ ...base, items: [{ ...base.items[0], surplusEntries: [registeredSurplus] }] })
+  await act(async () => { await client.invalidateQueries() })
+  await until(() => expect(host.textContent).toContain('I0301'))
+  expect(host.querySelectorAll('[data-print-ids]')).toHaveLength(1)
+  expect(button('打印盘盈新条码标签').dataset.printIds).toBe('901')
+})
+
+test.each([
+  { canPrint: true, printJobId: 901, expectedJob: '901' },
+  { canPrint: false, printJobId: 901, expectedJob: undefined },
+  { canPrint: true, printJobId: null, expectedJob: undefined },
+  { canPrint: true, printJobId: 2.5, expectedJob: undefined },
+])('盘盈库位首笔回执已核实，明细刷新前不显示空记录或推测数量，打印权 $canPrint、任务 $printJobId', async ({ canPrint, printJobId, expectedJob }) => {
+  if (!canPrint) useAuthStore.getState().updateUser({ roleId: 4, permissions: ['stockcheck.view', 'stockcheck.update', 'pda.warehouse.execute'] })
+  api.surplus.mockResolvedValueOnce({ ...surplusResult, printJobId })
+  await mount()
+  await until(() => expect(host.textContent).toContain('测试商品'))
+  await click('按库位')
+  await click('A01')
+  expect(host.textContent).toContain('本库位盘盈建标（0）')
+  expect(host.textContent).toContain('若本库位发现')
+  const confirm = await enterSurplus()
+  await act(async () => { confirm.click() })
+  await until(() => expect(confirm.isConnected).toBe(false))
+  expect(host.querySelector<HTMLElement>('[data-print-ids]')?.dataset.printIds).toBe(expectedJob)
+  expect(button('登记盘盈建标').disabled).toBe(false)
+  expect(host.textContent).not.toMatch(/本库位盘盈建标（|若本库位发现/)
+  if (printJobId === 901) {
+    expect(api.ok).toHaveBeenCalledWith(expect.stringContaining('复扫确认'))
+  } else {
+    expect(api.ok).toHaveBeenCalledWith(expect.stringMatching(/已登记盘盈新条码 I0301.*未返回有效打印任务号/))
+    expect(api.ok).not.toHaveBeenCalledWith(expect.stringContaining('请打印'))
+  }
+  const base = detail()
+  api.detail.mockResolvedValue({ ...base, items: [{ ...base.items[0], surplusEntries: [{ ...registeredSurplus, printJobId }] }] })
+  await act(async () => { await client.invalidateQueries() })
+  await until(() => expect(host.textContent).toContain('本库位盘盈建标（1）'))
+  expect(host.querySelector<HTMLElement>('[data-print-ids]')?.dataset.printIds).toBe(expectedJob)
+  expect(api.surplus).toHaveBeenCalledOnce()
+})
+
+test('盘盈库位无打印号的回执恢复后只影响原库位，换单清除且不重复登记', async () => {
+  const base = detail()
+  api.detail.mockResolvedValue({
+    ...base, scopeLocations: [...base.scopeLocations, { ...base.scopeLocations[0], id: 11, code: 'B02' }],
+    items: [{ ...base.items[0], scans: [], scannedContainerCount: 0, actualQty: null }],
+  })
+  api.surplus.mockRejectedValueOnce(Error('响应中断'))
+  await mount(true)
+  await until(() => expect(host.textContent).toContain('测试商品'))
+  await click('按库位')
+  await click('A01')
+  const confirm = await enterSurplus()
+  await act(async () => { confirm.click() })
+  await until(() => expect(button('确认上次结果').disabled).toBe(false))
+  api.receipt.mockResolvedValue({ ...approved, data: { ...surplusResult, printJobId: null } })
+  await click('确认上次结果')
+  await until(() => expect(saved()).toHaveLength(0))
+  expect(host.textContent).not.toMatch(/本库位盘盈建标（|若本库位发现/)
+  expect(host.querySelector('[data-print-ids]')).toBeNull()
+  await click('库位列表')
+  await click('B02')
+  expect(host.textContent).toContain('若本库位发现')
+  await click('库位列表')
+  await click('按商品')
+  await click('测试商品')
+  expect(host.querySelector('[data-print-ids]')).toBeNull()
+  api.detail.mockResolvedValue({ ...detail(), id: 12, checkNo: 'PD012' })
+  await act(async () => { host.querySelector('a')!.click() })
+  await until(() => expect(host.textContent).toContain('PD012'))
+  await click('按库位')
+  await click('A01')
+  expect(host.textContent).toContain('本库位盘盈建标（0）')
+  expect(host.textContent).toContain('若本库位发现')
+  expect(api.surplus).toHaveBeenCalledOnce()
+})
+
+test.each(['商品', '库位'])('盘盈按%s登记时暂停复扫，返回关闭弹窗后一次扫码只确认一次', async mode => {
+  const base = detail()
+  api.detail.mockResolvedValue({ ...base, items: [{ ...base.items[0], surplusEntries: [registeredSurplus] }] })
+  await mount()
+  await until(() => expect(host.textContent).toContain('测试商品'))
+  expect(button('未复扫确认').disabled).toBe(true)
+  if (mode === '库位') await click('按库位')
+  await click(mode === '商品' ? '测试商品' : 'A01')
+  const confirm = await enterSurplus()
+  const location = document.querySelector<HTMLInputElement>('#pda-surplus-loc')!
+  expect(location.value).toBe('A01')
+  expect(location.disabled).toBe(mode === '库位')
+  const scan = () => act(async () => {
+    for (const key of [...registeredSurplus.barcode, 'Enter']) {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }))
+    }
+  })
+  await scan()
+  expect(api.rescan).not.toHaveBeenCalled()
+  await act(async () => { window.dispatchEvent(new Event('pda:hardware-back', { cancelable: true })) })
+  expect(confirm.isConnected).toBe(false)
+  expect(host.querySelectorAll('button[aria-label="移除 I0012"]')).toHaveLength(1)
+  await scan()
+  expect(api.rescan).toHaveBeenCalledOnce()
+  expect(api.rescan).toHaveBeenCalledWith(11, registeredSurplus.id, registeredSurplus.barcode)
+  expect(api.surplus).not.toHaveBeenCalled()
+})
+
+test('盘盈输入在同仓换票和临时读取失败后恢复，换单清空且不自动提交', async () => {
+  await mount(true)
+  await until(() => expect(host.textContent).toContain('测试商品'))
+  await click('测试商品')
+  await enterSurplus('3', '货架底层')
+  const value = (field: string) => document.querySelector<HTMLInputElement>('#pda-surplus-' + field)?.value
+  expect(value('loc')).toBe('A01')
+  await act(async () => { await saveDeviceSession({ token: crypto.randomUUID(), warehouseId: 1, scopes: [], expiresAt: null }) })
+  expect(value('qty')).toBe('3')
+  api.detail.mockRejectedValueOnce(Object.assign(Error('读取中断'), { status: 503 }))
+  await act(async () => { await client.invalidateQueries({ queryKey: ['pda-stockcheck'] }) })
+  await until(() => expect(host.textContent).toContain('加载失败'))
+  expect(value('qty')).toBeUndefined()
+  const back = new CustomEvent('pda:hardware-back', { cancelable: true })
+  await act(async () => { window.dispatchEvent(back) })
+  expect(back.defaultPrevented).toBe(true)
+  expect(host.textContent).toContain('加载失败')
+  await click('重试')
+  await until(() => expect(host.textContent).toContain('提交本商品'))
+  expect(value('qty')).toBe('3')
+  expect(value('remark')).toBe('货架底层')
+  api.detail.mockResolvedValue({ ...detail(), id: 12, checkNo: 'PD012' })
+  await act(async () => { host.querySelector('a')!.click() })
+  await until(() => expect(host.textContent).toContain('PD012'))
+  expect(value('qty')).toBeUndefined()
+  await click('测试商品')
+  await click('登记盘盈建标')
+  expect(value('qty')).toBe('')
+  expect(value('remark')).toBe('')
+  expect(api.surplus).not.toHaveBeenCalled()
+  expect(saved()).toHaveLength(0)
+})
+
+test.each(['切仓', '撤权', '顶栏返回'])('盘盈输入在读取错误页遇到%s，不得显示旧输入或自动提交', async change => {
+  await mount()
+  await until(() => expect(host.textContent).toContain('测试商品'))
+  await click('按库位')
+  await click('A01')
+  await enterSurplus('3', '货架底层')
+  api.detail.mockRejectedValueOnce(Object.assign(Error('读取中断'), { status: 503 }))
+  await act(async () => { await client.invalidateQueries({ queryKey: ['pda-stockcheck'] }) })
+  await until(() => expect(host.textContent).toContain('加载失败'))
+  expect(button('返回').disabled).toBe(false)
+  if (change === '顶栏返回') {
+    await click('返回')
+    await until(() => expect(host.textContent).toContain('暂无进行中的盘点单'))
+    expect(document.querySelector('#pda-surplus-qty')).toBeNull()
+    expect(api.surplus).not.toHaveBeenCalled()
+    return
+  }
+  if (change === '切仓') {
+    await act(async () => { await deviceSession(2) })
+  } else {
+    api.detail.mockRejectedValueOnce(Object.assign(Error('权限已撤回'), { status: 403 }))
+    await click('重试')
+  }
+  await until(() => {
+    expect(api.detail).toHaveBeenCalledTimes(3)
+    expect(host.textContent).toContain('加载失败')
+  })
+  expect(document.body.textContent).not.toMatch(/测试商品|PD011|I0012|货架底层|确认建标/)
+  expect(document.querySelector('#pda-surplus-qty')).toBeNull()
+  if (change === '切仓') await act(async () => { await deviceSession(1) })
+  else await click('重试')
+  await until(() => expect(host.textContent).toContain('测试商品'))
+  expect(document.querySelector('#pda-surplus-qty')).toBeNull()
+  await click('测试商品')
+  await click('登记盘盈建标')
+  expect(document.querySelector<HTMLInputElement>('#pda-surplus-qty')?.value).toBe('')
+  expect(document.querySelector<HTMLInputElement>('#pda-surplus-remark')?.value).toBe('')
+  expect(api.surplus).not.toHaveBeenCalled()
+})
+
+test('盘盈修改预填库位后重新核对仓库，错误保留原稿，更正后只提交新库位', async () => {
+  api.lookupLocation.mockResolvedValueOnce({ id: 20, code: 'X01', warehouseId: 2 })
+    .mockResolvedValueOnce({ id: 11, code: 'B02', warehouseId: 1 })
+  api.surplus.mockResolvedValueOnce({ ...surplusResult, locationId: 11, locationCode: 'B02' })
+  await mount()
+  await until(() => expect(host.textContent).toContain('测试商品'))
+  await click('测试商品')
+  const confirm = await enterSurplus()
+  expect(document.querySelector<HTMLInputElement>('#pda-surplus-loc')?.value).toBe('A01')
+  await fillSurplusField('loc', 'X01')
+  await act(async () => { confirm.click() })
+  expect(document.body.textContent).toContain('库位 X01 不属于当前盘点仓库')
+  expect(api.surplus).not.toHaveBeenCalled()
+  expect(saved()).toHaveLength(0)
+  await fillSurplusField('loc', ' B02 ')
+  expect(document.body.textContent).not.toContain('库位 X01 不属于当前盘点仓库')
+  await act(async () => { confirm.click() })
+  await until(() => expect(confirm.isConnected).toBe(false))
+  expect(api.surplus).toHaveBeenCalledOnce()
+  expect(api.surplus.mock.calls[0][2]).toEqual({ locationId: 11, qty: 1, remark: '散件' })
+})
+
+test('盘盈查询库位期间撤回录入权，迟到的库位结果不能发起建标', async () => {
+  let finish!: () => void
+  api.lookupLocation.mockImplementationOnce(() => new Promise(resolve => {
+    finish = () => resolve({ id: 11, code: 'B02', warehouseId: 1 })
+  }))
+  await mount()
+  await until(() => expect(host.textContent).toContain('测试商品'))
+  await click('测试商品')
+  const confirm = await enterSurplus()
+  await fillSurplusField('loc', 'B02')
+  await act(async () => { confirm.click() })
+  expect(confirm.disabled).toBe(true)
+  await act(async () => { useAuthStore.getState().updateUser({ roleId: 4, permissions: ['stockcheck.view', 'pda.warehouse.execute'] }) })
+  await until(() => expect(host.textContent).toContain('查看进度'))
+  expect(confirm.isConnected).toBe(false)
+  await act(async () => { finish() })
+  expect(api.surplus).not.toHaveBeenCalled()
+  expect(saved()).toHaveLength(0)
+})
 
 test('按库位未扫码先登记盘盈，切换商品遵循各自数量规则，超长备注不发送', async () => {
   const base = detail()
@@ -694,7 +1025,7 @@ test('盘盈回执的明细、库位或数量不符时保留原记录，核对�
 
 test('按库位打印只带本库位的盘盈任务，按商品仍汇总同一商品的所有库位', async () => {
   const base = detail()
-  const a = { id: 1, barcode: 'I0301', locationId: 10, locationCode: 'A01', qty: 1, printJobId: 901, labelConfirmedAt: null }
+  const a = registeredSurplus
   const b = { ...a, id: 2, barcode: 'I0302', locationId: 11, locationCode: 'B02', printJobId: 902 }
   const batch = (surplusEntries: typeof a[]) => ({
     ...base, scopeLocations: [...base.scopeLocations, { ...base.scopeLocations[0], id: b.locationId, code: b.locationCode }],
@@ -739,6 +1070,10 @@ async function savePending(mode: '商品' | '库位', overrides: Partial<Pending
     },
     ...overrides,
   }
+  return saveDevicePending(record)
+}
+
+async function saveDevicePending(record: PendingRequestRecord) {
   saveOwnedCriticalPending(1, record)
   await act(async () => { window.dispatchEvent(new StorageEvent('storage', { key: null })) })
   return record
@@ -990,6 +1325,45 @@ test.each(['商品', '库位'] as const)('统一待确认页对非本机或非�
   expect(host.textContent).toContain(record.label)
   await click('查询原结果')
   expect(api.receipt).toHaveBeenCalledWith(record.requestKey, record.requestAction, expect.anything())
+})
+
+test.each([
+  ['package.print-label', { queued: false, job: null }, 'warn', '未进入打印队列'],
+  ['package.print-label', { queued: false, renderFailed: true, job: null }, 'warn', '箱贴生成失败'],
+  ['package.print-label', { queued: true, job: { id: 10, refType: 'package', refId: 8 } }, 'ok', '原箱贴打印记录'],
+  ['package.finish', { id: 8, warehouseTaskId: 11, printJobStatus: 3, printJobId: 10 }, 'warn', '未进入打印队列'],
+  ['package.finish', { id: 8, warehouseTaskId: 11, printJobStatus: 4, printJobId: 10 }, 'ok', '原封箱记录'],
+] as const)('统一待确认页按真实箱贴结果反馈，不能把收到回执当出纸 %s %j', async (action, data, level, text) => {
+  await saveDevicePending({
+    action, requestAction: action, requestKey: crypto.randomUUID(), label: '打包',
+    endpoint: currentApiEndpoint(), deviceCode: 'PDA-A', deviceWarehouseId: 1,
+    createdAt: new Date().toISOString(), metadata: { taskId: 11, packageId: 8 },
+  })
+  api.receipt.mockResolvedValueOnce({ status: 'success', resourceType: 'package', resourceId: 8, data })
+  await openPendingPage()
+  await click('查询原结果')
+  await vi.waitFor(() => expect(api.ok.mock.calls.length + api.warn.mock.calls.length + api.error.mock.calls.length).toBe(1))
+  expect(api.error).not.toHaveBeenCalled()
+  expect(api[level].mock.calls.at(-1)?.[0]).toContain(text)
+  expect(api[level === 'ok' ? 'warn' : 'ok']).not.toHaveBeenCalled()
+  expect(saved()).toHaveLength(0)
+})
+
+test('统一待确认页切仓后不暴露原仓箱贴，保留记录供原仓核对', async () => {
+  const record = await saveDevicePending({
+    action: 'package.print-label', requestAction: 'package.print-label', requestKey: crypto.randomUUID(),
+    label: '原仓箱贴', endpoint: currentApiEndpoint(), deviceCode: 'PDA-A', deviceWarehouseId: 1,
+    createdAt: new Date().toISOString(), metadata: { taskId: 11, packageId: 8, packageBarcode: 'L000008' },
+  })
+  await openPendingPage()
+  expect(host.textContent).toContain(record.label)
+  await act(async () => { await deviceSession(2) })
+  expect(host.textContent).not.toMatch(/原仓箱贴|L000008|查询原结果|前往原页面|清除历史记录/)
+  expect(host.textContent).toContain('原仓库')
+  expect(saved()).toEqual([record])
+  await act(async () => { await deviceSession(1) })
+  expect(host.textContent).toContain(record.label)
+  expect(button('查询原结果').disabled).toBe(false)
 })
 
 test('统一待确认页查询库位回执途中换仓，迟到成功不可清除原操作', async () => {

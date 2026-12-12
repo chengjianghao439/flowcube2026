@@ -4,12 +4,13 @@
  * 语义：表中无该用户任何行 = 不限仓（返回 null）；有行 = 只能访问 scope 内仓库。
  * 超管（roleId 1）恒不限仓。每次读取已提交范围，不使用无法跨进程失效的缓存。
  */
-const { pool } = require('../config/db')
 const AppError = require('./AppError')
 
 /** @returns {Promise<number[]|null>} null=不限仓 */
 async function loadUserWarehouseScope(userId, roleId) {
   if (roleId === 1) return null
+  // 其他函数只计算范围或校验参数，不应因为加载模块就初始化连接池。
+  const { pool } = require('../config/db')
   const key = Number(userId)
   const [rows] = await pool.query(
     'SELECT warehouse_id FROM user_warehouse_scope WHERE user_id = ?',

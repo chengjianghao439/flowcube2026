@@ -298,12 +298,20 @@ async function main() {
       const claimed = must(await http.post('/api/print-jobs/claim-client', { token, headers: printClient.headers, json: { limit: 10 } }), '领取打印任务')
       const mine = claimed.find((j) => Number(j.id) === Number(jobId))
       assert.ok(mine, `本批客户端应领到本批箱贴任务 ${jobId}，实得 ${JSON.stringify(claimed.map((j) => j.id))}`)
-      assert.ok(mine.ackToken, '领取应返回 ackToken')
-      must(await http.post(`/api/print-jobs/${jobId}/complete-client`, {
-        token, headers: printClient.headers, json: { ackToken: mine.ackToken },
-      }), '核销打印任务')
-      const [row] = await q('SELECT status FROM print_jobs WHERE id=?', [jobId])
-      assert.equal(Number(row.status), 2, '核销后打印任务应为已完成(2)')
+      // 一次领取可能包含前一用例的其他箱贴。核对都属于本批虚拟打印机后，逐个回传各自的领取凭据。
+      const ids = claimed.map(job => Number(job.id))
+      const jobs = await q(
+        "SELECT id FROM print_jobs WHERE id IN (?) AND printer_id=? AND warehouse_id=? AND job_type='package_label' AND status=1",
+        [ids, printer.id, warehouse.id])
+      assert.equal(jobs.length, ids.length, '仅允许核销本批工作站领取的本仓箱贴')
+      for (const job of claimed) {
+        assert.ok(job.ackToken, '每张箱贴都应有领取凭据')
+        must(await http.post(`/api/print-jobs/${job.id}/complete-client`, {
+          token, headers: printClient.headers, json: { ackToken: job.ackToken },
+        }), '核销打印任务')
+      }
+      const done = await q('SELECT id FROM print_jobs WHERE id IN (?) AND status=2', [ids])
+      assert.equal(done.length, ids.length, '本批核销的打印任务应全部为已完成(2)')
     }
 
     const packDoneReq = (taskId, k) =>

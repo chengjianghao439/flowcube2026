@@ -140,6 +140,7 @@ async function main() {
     const job = await labelCmd.enqueuePackageLabelJob({ conn, packageId })
     assert.ok(job, '必须返回降级记录（修复前这里会抛 LABEL_RENDER_BUSY，把完成装箱整笔回滚）')
     assert.equal(job.unprintable, true)
+    assert.equal(job.renderFailed, true, '必须区分箱贴生成失败和未绑定打印机')
     assert.match(String(job.errorMessage || ''), /label render failed: LABEL_RENDER_BUSY/)
     const [[row]] = await conn.query('SELECT status, printer_id FROM print_jobs WHERE id=?', [job.id])
     assert.equal(Number(row.status), 3, '降级记录应为失败态(3)，在打印记录页可见')

@@ -11,11 +11,13 @@ async function buildOperationAlerts(exec, { printTimeoutMinutes = 10 } = {}) {
      JOIN inventory_warehouses wh ON wh.id=wt.warehouse_id
      WHERE wt.deleted_at IS NULL AND wt.task_type='sale_out' AND wt.status IN (5,6)
        AND wt.cancel_requested_at IS NULL AND wt.adjustment_requested_at IS NULL
-       AND p.status IN (1,2)
+       AND p.status=2 AND j.package_label_invalidated_at IS NULL
+       AND (j.job_type='package_label' OR j.job_type IS NULL)
        AND (j.status=3 OR (j.status IN (0,1) AND TIMESTAMPDIFF(MINUTE,j.updated_at,NOW())>=?))
        AND NOT EXISTS (
          SELECT 1 FROM print_jobs newer
          WHERE newer.ref_type='package' AND newer.ref_id=j.ref_id AND newer.id > j.id
+           AND (newer.job_type='package_label' OR newer.job_type IS NULL) AND newer.package_label_invalidated_at IS NULL
        )
      ORDER BY j.updated_at DESC,j.id DESC LIMIT 50`,
     [printTimeoutMinutes],

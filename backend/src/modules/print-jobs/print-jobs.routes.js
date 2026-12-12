@@ -15,7 +15,7 @@ router.get('/', pdaSessionOptional(), requirePermission(PERMISSIONS.PRINT_JOB_VI
 router.get('/stats', pdaSessionOptional(), requirePermission(PERMISSIONS.PRINT_JOB_VIEW), ctrl.stats)
 router.get('/printer-health', pdaSessionOptional(), requirePermission(PERMISSIONS.PRINT_JOB_VIEW), ctrl.printerHealth)
 router.get('/barcodes', pdaSessionOptional(), requirePermission(PERMISSIONS.PRINT_JOB_VIEW), ctrl.barcodeRecords)
-router.post('/barcodes/reprint', requirePermission(PERMISSIONS.PRINT_JOB_REPRINT), ctrl.reprintBarcode)
+router.post('/barcodes/reprint', pdaSessionOptional(), requirePermission(PERMISSIONS.PRINT_JOB_REPRINT), ctrl.reprintBarcode)
 router.post(
   '/release',
   pdaSessionOptional(),
@@ -56,6 +56,6 @@ router.post(
   validateJobPrinterHeader,
   ctrl.fail,
 )
-router.post('/:id/retry', requirePermission(PERMISSIONS.PRINT_JOB_RETRY), checkJobId, ctrl.retry)
+router.post('/:id/retry', pdaSessionOptional(), requirePermission(PERMISSIONS.PRINT_JOB_RETRY), checkJobId, ctrl.retry)
 
 module.exports = router

@@ -301,7 +301,10 @@ test('Wave2: oplogs.findAll 空 keyword 不拼 LIKE 也不拼 %undefined%，pack
   assert.ok(oplogSqls.every(q => !q.sql.includes('LIKE') && !JSON.stringify(q.params).includes('undefined')))
 
   const pkgSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/packages/packages.service.js'), 'utf8')
-  assert.match(pkgSrc, /WHERE ref_type = 'package' AND ref_id IN \(\$\{allPkgIds/)
+    .replace(/^\s*\/\/[^\n]*$/gm, '')
+  const { CURRENT_PACKAGE_LABEL_SQL } = require('../backend/src/modules/packages/package-label')
+  assert.match(CURRENT_PACKAGE_LABEL_SQL, /ref_type = 'package'.*job_type = 'package_label'.*package_label_invalidated_at IS NULL/)
+  assert.match(pkgSrc, /WHERE \$\{CURRENT_PACKAGE_LABEL_SQL\} AND ref_id IN \(\$\{allPkgIds/)
 
   const reportsSrc = fs.readFileSync(path.join(ROOT, 'backend/src/modules/reports/reports.query.js'), 'utf8')
   assert.doesNotMatch(reportsSrc, /TIMESTAMPDIFF\(MINUTE,\s*j\.updated_at,\s*NOW\(\)\)/)

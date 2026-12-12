@@ -1,0 +1,498 @@
+import { validateQty, amountCents, formatYuan, computePreflightHash } from '../guards.js';
+import { qs } from './core-read.js';
+import { collectWarehouseIds, assertCleanResult } from './domain-write-shared.js';
+
+export function createSaleWriteTools() {
+  return [
+    {
+      name: 'sale.create_draft',
+      label: '新建销售订单草稿',
+      domain: 'sale',
+      tier: 'extended',
+      preloadByPerm: true,
+      riskTier: 'R2',
+      requires: 'sale.order.create',
+      idempotencyAction: 'sale.create',
+      keywords: ['销售单', '销售草稿', '开单', '下单', '新建销售'],
+      description: '准备新建销售订单草稿（仅保存草稿，不自动占库/发货）。调用前请先确认客户 ID、商品 ID、发货仓库 ID 与明确数量。执行前系统自动查实时报价、校验精度与习惯巡检，并弹出确认卡给员工核对。',
+      parameters: {
+        type: 'object',
+        properties: {
+          customerId: { type: 'integer', description: '客户 ID' },
+          warehouseId: { type: 'integer', description: '默认发货仓库 ID' },
+          carrierName: { type: 'string', description: '可选承运商名称' },
+          remark: { type: 'string', description: '可选备注' },
+          items: {
+            type: 'array',
+            description: '商品明细行（至少 1 行，最多 30 行）',
+            items: {
+              type: 'object',
+              properties: {
+                productId: { type: 'integer' },
+                qty: { type: 'number', description: '正数，允许小数商品最多两位小数' },
+                unitPrice: { type: 'number', description: '可选单价；不传时自动取客户实时报价/默认售价' },
+                warehouseId: { type: 'integer', description: '可选行级发货仓库 ID' },
+                remark: { type: 'string' },
+              },
+              required: ['productId', 'qty'],
+            },
+          },
+        },
+        required: ['customerId', 'items'],
+      },
+      async preflight(client, args, actor) {
+        if (!Array.isArray(args?.items) || !args.items.length || args.items.length > 30) {
+          throw Object.assign(new Error('销售草稿必须包含 1 至 30 行商品明细'), { status: 400, code: 'INVALID_ITEMS' });
+        }
+        const customer = await client.get(`/api/customers/${Number(args.customerId)}`);
+        const warehousesRes = await client.get('/api/warehouses/?page=1&pageSize=100').catch(() => []);
+        const warehouses = Array.isArray(warehousesRes) ? warehousesRes : (warehousesRes?.list ?? []);
+        const whMap = new Map(warehouses.map(w => [Number(w.id), w.name]));
+
+        const resolvedLines = [];
+        let totalCents = 0;
+        const warehouseIds = [];
+        for (const item of args.items) {
+          const prod = await client.get(`/api/products/${Number(item.productId)}`);
+          assertCleanResult(validateQty(item.qty, { allowDecimal: Boolean(prod?.allowDecimalQty ?? prod?.allow_decimal_qty ?? false), label: `${prod?.name || item.productId} 数量` }));
+          let unitPrice = item.unitPrice;
+          let priceSource = '指定单价';
+          if (unitPrice == null) {
+            const standardPrice = (prod?.salePrice ?? prod?.sale_price ?? prod?.salePriceA ?? prod?.sale_price_a);
+            let quoted;
+            try {
+              quoted = await client.get(`/api/price-lists/customer-price?${qs({ customerId: args.customerId, productId: item.productId })}`);
+            } catch (priceErr) {
+              const prodLabel = prod?.name || `商品#${item.productId}`;
+              const isAuthErr = priceErr?.status === 403 || priceErr?.status === 401 || priceErr?.kind === 'auth';
+              throw Object.assign(
+                new Error(
+                  isAuthErr
+                    ? `无法核实客户对「${prodLabel}」的定价（缺少价格表查看权限）：价格待核，请由有权员工重新取价或明确指定单价后再创建销售草稿。`
+                    : `无法取得客户对「${prodLabel}」的实时报价（${priceErr?.message || '报价服务异常'}）：价格待核，请稍后重试取价或由员工明确指定单价后再提交。`,
+                ),
+                {
+                  status: isAuthErr ? 403 : 503,
+                  code: isAuthErr ? 'CUSTOMER_PRICE_QUERY_FORBIDDEN' : 'CUSTOMER_PRICE_UNAVAILABLE',
+                  data: {
+                    productId: Number(item.productId),
+                    productName: prodLabel,
+                    priceStatus: 'unverified',
+                    standardPrice: standardPrice != null ? Number(standardPrice) : null,
+                  },
+                },
+              );
+            }
+            const quotedPrice = quoted?.salePrice ?? quoted?.price;
+            if (quotedPrice != null && Number.isFinite(Number(quotedPrice))) {
+              unitPrice = Number(quotedPrice);
+              priceSource = quoted.sourceLabel || quoted.priceLevelName || quoted.level || '客户价目表';
+            } else if (standardPrice != null && Number.isFinite(Number(standardPrice))) {
+              unitPrice = Number(standardPrice);
+              priceSource = '商品标准售价（无客户专属价）';
+            } else {
+              unitPrice = 0;
+              priceSource = '待补价';
+            }
+          }
+          const lineCents = amountCents(unitPrice, item.qty);
+          totalCents += lineCents;
+          const lineWh = item.warehouseId ?? args.warehouseId ?? null;
+          if (lineWh) warehouseIds.push(Number(lineWh));
+          resolvedLines.push({
+            productId: Number(item.productId),
+            productCode: prod?.code || '',
+            productName: prod?.name || `商品#${item.productId}`,
+            spec: prod?.spec || '',
+            unit: prod?.unit || '',
+            qty: Number(item.qty),
+            unitPrice: Number(unitPrice),
+            lineAmountCents: lineCents,
+            lineAmountYuan: formatYuan(lineCents),
+            priceSource,
+            warehouseId: lineWh ? Number(lineWh) : null,
+            warehouseName: lineWh ? (whMap.get(Number(lineWh)) || `仓库#${lineWh}`) : '',
+            remark: item.remark || '',
+          });
+        }
+
+        const habitRes = await client.post('/api/assistant/order-check', {
+          orderType: 'sale',
+          partyId: Number(args.customerId),
+          warehouseId: args.warehouseId ? Number(args.warehouseId) : undefined,
+          carrier: args.carrierName || undefined,
+          items: resolvedLines.map(l => ({ productId: l.productId, qty: l.qty, unitPrice: l.unitPrice })),
+        }).catch(() => ({ alerts: [] }));
+
+        const defaultWhId = args.warehouseId ? Number(args.warehouseId) : (resolvedLines[0]?.warehouseId ?? Number(warehouses[0]?.id || 0));
+        if (!defaultWhId) {
+          throw Object.assign(new Error('销售草稿必须指定发货仓库 warehouseId'), { status: 400, code: 'WAREHOUSE_REQUIRED' });
+        }
+        const defaultWhName = whMap.get(defaultWhId) || `仓库#${defaultWhId}`;
+
+        const payload = {
+          customerId: Number(args.customerId),
+          customerName: customer?.name || `客户#${args.customerId}`,
+          warehouseId: defaultWhId,
+          warehouseName: defaultWhName,
+          ...(args.carrierName ? { carrier: args.carrierName } : {}),
+          ...(args.remark ? { remark: args.remark } : {}),
+          items: resolvedLines.map(l => ({
+            productId: l.productId,
+            productCode: l.productCode || `P${l.productId}`,
+            productName: l.productName,
+            unit: l.unit || '个',
+            ...(l.spec ? { spec: l.spec } : {}),
+            quantity: l.qty,
+            unitPrice: l.unitPrice,
+            warehouseId: l.warehouseId || defaultWhId,
+            warehouseName: l.warehouseName || defaultWhName,
+            ...(l.remark ? { remark: l.remark } : {}),
+          })),
+        };
+
+        const preview = {
+          title: `新建销售订单草稿 · ${customer?.name || `客户#${args.customerId}`}`,
+          actionLabel: '确认创建销售草稿',
+          summaryFields: [
+            { label: '客户', value: customer?.name || `#${args.customerId}` },
+            { label: '发货仓库', value: args.warehouseId ? (whMap.get(Number(args.warehouseId)) || `#${args.warehouseId}`) : '按行指定/默认' },
+            { label: '商品行数', value: `${resolvedLines.length} 行` },
+            { label: '预计总额', value: `¥${formatYuan(totalCents)}`, emphasis: true },
+          ],
+          table: {
+            columns: [
+              { key: 'productName', label: '商品' },
+              { key: 'spec', label: '规格' },
+              { key: 'qty', label: '数量', align: 'right' },
+              { key: 'unitPrice', label: '单价(元)', align: 'right' },
+              { key: 'lineAmountYuan', label: '小计(元)', align: 'right' },
+              { key: 'priceSource', label: '价格来源' },
+            ],
+            rows: resolvedLines,
+          },
+          alerts: (habitRes?.alerts || []).map(a => ({
+            severity: a.severity === 'warning' ? 'warning' : 'info',
+            title: a.title || a.code || '习惯提醒',
+            detail: a.message || a.detail || '',
+          })),
+          totalCents,
+          exportable: true,
+        };
+
+        const exportModel = {
+          orderType: 'sale',
+          templateType: 1,
+          operatorName: actor?.realName || actor?.username || '',
+          grandTotalCents: totalCents,
+          sections: [{
+            title: '销售草稿',
+            counterpartyLabel: '客户',
+            counterpartyName: customer?.name || '',
+            warehouseName: args.warehouseId ? (whMap.get(Number(args.warehouseId)) || '') : '',
+            lines: resolvedLines.map(l => ({
+              productCode: l.productCode,
+              productName: l.productName,
+              articleNumber: '',
+              spec: l.spec,
+              color: '',
+              unit: l.unit,
+              qty: l.qty,
+              unitPrice: l.unitPrice,
+              lineAmountCents: l.lineAmountCents,
+              priceSourceLabel: l.priceSource,
+              remark: l.remark,
+            })),
+            totalCents,
+          }],
+        };
+
+        return {
+          payload,
+          preview,
+          exportModel,
+          warehouseIdsSnapshot: collectWarehouseIds(defaultWhId, args.warehouseId, warehouseIds),
+          preflightHash: computePreflightHash({
+            customerId: payload.customerId,
+            warehouseId: payload.warehouseId ?? null,
+            totalCents,
+            lines: resolvedLines.map(l => ({ productId: l.productId, qty: l.qty, unitPrice: l.unitPrice, warehouseId: l.warehouseId })),
+          }),
+        };
+      },
+      async execute(client, _args, requestKey, preflightData) {
+        return client.post('/api/sale/', preflightData.payload, { requestKey });
+      },
+      async verify(client, execResult) {
+        const id = execResult?.id ?? execResult?.order?.id;
+        if (!id) return { verified: false, reason: '返回结果缺少订单 ID' };
+        const doc = await client.get(`/api/sale/${id}`);
+        return {
+          verified: true,
+          id: doc?.id ?? id,
+          orderNo: doc?.orderNo ?? execResult?.orderNo ?? null,
+          status: doc?.status ?? null,
+          totalAmount: doc?.totalAmount ?? null,
+          route: `/sale/${id}`,
+        };
+      },
+    },
+
+    {
+      name: 'sale.reserve',
+      label: '销售订单占库（预占可承诺库存）',
+      domain: 'sale',
+      tier: 'extended',
+      preloadByPerm: true,
+      riskTier: 'R2',
+      requires: 'sale.order.reserve',
+      idempotencyAction: args => `sale.reserve.${Number(args.saleOrderId)}`,
+      keywords: ['占库', '预占', '销售占库', '锁库存'],
+      description: '对已有草稿或部分占库的销售单执行占库操作。系统先运行零写入试占库并展示预占结果供确认。',
+      parameters: {
+        type: 'object',
+        properties: {
+          saleOrderId: { type: 'integer', description: '销售单 ID' },
+          items: {
+            type: 'array',
+            description: '可选按行指定占库明细（省略时按单据默认仓库全量尝试占库）',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: 'integer', description: '销售单明细行 ID' },
+                warehouseId: { type: 'integer' },
+                qty: { type: 'number' },
+              },
+              required: ['id', 'warehouseId', 'qty'],
+            },
+          },
+        },
+        required: ['saleOrderId'],
+      },
+      async preflight(client, args) {
+        const order = await client.get(`/api/sale/${Number(args.saleOrderId)}`);
+        const sim = await client.get(`/api/sale/${Number(args.saleOrderId)}/reserve-preview`);
+        const simItems = Array.isArray(sim?.items) ? sim.items : (Array.isArray(sim?.lines) ? sim.lines : []);
+        const simById = new Map(simItems.map(it => [Number(it.itemId ?? it.id), it]));
+
+        const payload = {};
+        const commercialModel = sim?.commercialModel ?? order?.commercialModel ?? null;
+        const isKit = commercialModel === 'kit-v1';
+        const rawRevision = sim?.commercialRevision ?? order?.commercialRevision ?? null;
+        const expectedRevision = rawRevision != null ? Number(rawRevision) : null;
+        if (isKit) {
+          if (!Number.isSafeInteger(expectedRevision) || expectedRevision <= 0) {
+            throw Object.assign(
+              new Error('成套销售单缺少有效商业版本号，请刷新销售单后再占库'),
+              { status: 400, code: 'SALE_COMMERCIAL_VERSION_REQUIRED' },
+            );
+          }
+          payload.commercialModel = 'kit-v1';
+          payload.expectedRevision = expectedRevision;
+        }
+        if (sim?.reserveFingerprint) {
+          payload.expectedReserveFingerprint = sim.reserveFingerprint;
+        }
+        if (sim?.reservationEventId != null) {
+          payload.expectedReservationEventId = Number(sim.reservationEventId);
+        }
+
+        const warehousesRes = await client.get('/api/warehouses/?page=1&pageSize=100').catch(() => []);
+        const warehouses = Array.isArray(warehousesRes) ? warehousesRes : (warehousesRes?.list ?? []);
+        const whMap = new Map(warehouses.map(w => [Number(w.id), w.name]));
+        const alerts = (sim?.warnings || []).map(w => ({ severity: 'warning', title: '占库提醒', detail: String(w) }));
+        const previewRows = [];
+
+        const availableInWarehouse = (simItem, whId) => {
+          const whList = Array.isArray(simItem?.warehouses) ? simItem.warehouses : [];
+          const hit = whList.find(w => Number(w.warehouseId ?? w.id) === Number(whId));
+          if (hit && hit.available != null) return Number(hit.available);
+          return null;
+        };
+
+        if (Array.isArray(args.items) && args.items.length) {
+          const explicitShortages = [];
+          payload.items = args.items.map(i => {
+            const itemId = Number(i.id);
+            const whId = Number(i.warehouseId);
+            const simItem = simById.get(itemId) || null;
+            if (simItems.length > 0 && !simItem) {
+              throw Object.assign(new Error(`销售单明细行 #${itemId} 不存在或无需占库`), { status: 400, code: 'INVALID_RESERVE_ITEM' });
+            }
+            const existingWhId = Number(simItem?.currentWarehouseId ?? order?.warehouseId ?? 0);
+            if (isKit && existingWhId > 0 && whId !== existingWhId) {
+              throw Object.assign(
+                new Error(`成套销售单明细行 #${itemId} 不允许更换发货仓库（原发货仓 #${existingWhId}，请求仓 #${whId}）`),
+                { status: 400, code: 'RESERVE_WAREHOUSE_CHANGE_NOT_ALLOWED' },
+              );
+            }
+            const allowDecimal = simItem ? (simItem.allowDecimalQty !== false) : true;
+            assertCleanResult(validateQty(i.qty, { allowDecimal, label: `行#${itemId} 占库量` }));
+            const plannedQty = Number(i.qty);
+            const whName = whMap.get(whId)
+              || simItem?.warehouses?.find(w => Number(w.warehouseId ?? w.id) === whId)?.warehouseName
+              || `仓库#${whId}`;
+            const remainQty = simItem
+              ? Number(simItem.remainToReserve ?? Math.max(0, Number(simItem.quantity ?? 0) - Number(simItem.reservedQty ?? 0)))
+              : plannedQty;
+            const avail = availableInWarehouse(simItem, whId);
+            const availableQty = avail != null ? avail : Number(simItem?.reserveQty ?? simItem?.canReserveQty ?? 0);
+            const shortageQty = Number(Math.max(0, plannedQty - availableQty).toFixed(2));
+            if (simItem && plannedQty > remainQty + 1e-9) {
+              throw Object.assign(
+                new Error(`${simItem.productName || `行#${itemId}`} 本次申请占库 ${plannedQty} 超过待占余量 ${remainQty}`),
+                { status: 400, code: 'RESERVE_QTY_EXCEEDED' },
+              );
+            }
+            if (simItem && shortageQty > 0) {
+              explicitShortages.push(`${simItem.productName || `行#${itemId}`}（${whName}：可用 ${availableQty}，申请 ${plannedQty}，缺口 ${shortageQty}）`);
+            }
+            previewRows.push({
+              itemId,
+              productId: Number(simItem?.productId ?? 0),
+              productName: simItem?.productName || `明细行#${itemId}`,
+              warehouseId: whId,
+              warehouseName: whName,
+              requestQty: remainQty,
+              availableQty,
+              reserveQty: plannedQty,
+              shortageQty,
+            });
+            return {
+              id: itemId,
+              warehouseId: whId,
+              warehouseName: whName,
+              qty: plannedQty,
+            };
+          });
+          if (explicitShortages.length) {
+            throw Object.assign(
+              new Error(`所选仓库可用库存不足，无法按申请量占库：${explicitShortages.join('；')}。请改选其他仓库或调小本次占库数量。`),
+              { status: 409, code: 'STOCK_SHORTAGE', data: { previewRows } },
+            );
+          }
+        } else {
+          const autoItems = [];
+          for (const simItem of simItems) {
+            const remainQty = Number(simItem.remainToReserve ?? simItem.requestQty ?? Math.max(0, Number(simItem.quantity ?? 0) - Number(simItem.reservedQty ?? 0)));
+            if (remainQty <= 0) continue;
+            const itemId = Number(simItem.itemId ?? simItem.id ?? 0);
+            const whId = Number(simItem.currentWarehouseId ?? sim?.warehouseId ?? order?.warehouseId ?? 0);
+            const whName = simItem.currentWarehouseName || whMap.get(whId) || (whId ? `仓库#${whId}` : '');
+            const avail = availableInWarehouse(simItem, whId);
+            const availableQty = avail != null ? avail : Number(simItem.reserveQty ?? simItem.canReserveQty ?? 0);
+            const rawPlanned = Math.min(remainQty, Math.max(0, availableQty));
+            const plannedQty = simItem.allowDecimalQty === false
+              ? Math.floor(rawPlanned + 1e-9)
+              : Number(rawPlanned.toFixed(2));
+            const shortageQty = Number(Math.max(0, remainQty - plannedQty).toFixed(2));
+            previewRows.push({
+              itemId,
+              productId: Number(simItem.productId ?? 0),
+              productName: simItem.productName || `商品#${simItem.productId}`,
+              warehouseId: whId,
+              warehouseName: whName,
+              requestQty: remainQty,
+              availableQty,
+              reserveQty: plannedQty,
+              shortageQty,
+            });
+            if (plannedQty > 0 && itemId > 0 && whId > 0) {
+              autoItems.push({
+                id: itemId,
+                warehouseId: whId,
+                warehouseName: whName,
+                qty: plannedQty,
+              });
+            }
+          }
+          if (!previewRows.length) {
+            throw Object.assign(new Error('该销售单当前没有待占库存明细'), { status: 400, code: 'NO_REMAINING_RESERVE_ITEMS' });
+          }
+          const allowPartial = sim?.allowPartialReserve !== false;
+          const anyShortage = previewRows.some(r => r.shortageQty > 0);
+          if (!autoItems.length) {
+            const details = previewRows.map(r => `${r.productName}（${r.warehouseName}：待占 ${r.requestQty}，可用 ${r.availableQty}）`).join('；');
+            throw Object.assign(
+              new Error(`当前所有待占明细均无可用库存，无法占库：${details}`),
+              { status: 409, code: 'STOCK_SHORTAGE', data: { previewRows } },
+            );
+          }
+          if (!allowPartial && anyShortage) {
+            const details = previewRows
+              .filter(r => r.shortageQty > 0)
+              .map(r => `${r.productName}（${r.warehouseName}：待占 ${r.requestQty}，可用 ${r.availableQty}，缺口 ${r.shortageQty}）`)
+              .join('；');
+            throw Object.assign(
+              new Error(`该销售单不允许部分占库，存在库存缺口无法提交：${details}`),
+              { status: 409, code: 'PARTIAL_RESERVE_NOT_ALLOWED', data: { previewRows } },
+            );
+          }
+          // 显式写入本次批准的精确行、仓、量，避免后端将缺省 items 解释为占满全部未占余量导致缺货报错或超批占库
+          payload.items = autoItems;
+          if (anyShortage) {
+            alerts.push({
+              severity: 'warning',
+              title: '部分占库提醒',
+              detail: '部分明细当前可用库存不足，确认后将仅按确认卡「本次拟占」数量提交部分占库，缺口行暂不强占。',
+            });
+          }
+        }
+
+        const totalPlanned = previewRows.reduce((s, r) => s + r.reserveQty, 0);
+        const totalShortage = previewRows.reduce((s, r) => s + r.shortageQty, 0);
+        const reserveSummaryLabel = !previewRows.length
+          ? '无待占明细'
+          : totalShortage <= 0
+            ? '所选仓库库存充足，可按计划占库'
+            : totalPlanned > 0
+              ? '部分缺口，请核对各仓可用量'
+              : '所选仓库可用库存不足，存在缺口';
+
+        const preview = {
+          title: `销售单占库 · ${order?.orderNo || `#${args.saleOrderId}`}`,
+          actionLabel: '确认执行占库',
+          summaryFields: [
+            { label: '销售单号', value: order?.orderNo || `#${args.saleOrderId}` },
+            { label: '客户', value: order?.customerName || '' },
+            { label: '当前状态', value: String(order?.status ?? '') },
+            { label: '试占结果', value: reserveSummaryLabel },
+          ],
+          table: previewRows.length ? {
+            columns: [
+              { key: 'productName', label: '商品' },
+              { key: 'warehouseName', label: '占库仓库' },
+              { key: 'requestQty', label: '待占余量', align: 'right' },
+              { key: 'availableQty', label: '该仓可用', align: 'right' },
+              { key: 'reserveQty', label: '本次拟占', align: 'right' },
+              { key: 'shortageQty', label: '缺口', align: 'right' },
+            ],
+            rows: previewRows,
+          } : null,
+          alerts,
+        };
+        return {
+          payload,
+          preview,
+          warehouseIdsSnapshot: collectWarehouseIds(order?.warehouseId, previewRows.map(r => r.warehouseId)),
+          preflightHash: computePreflightHash({
+            saleOrderId: Number(args.saleOrderId),
+            status: order?.status,
+            commercialModel,
+            expectedRevision: isKit ? expectedRevision : null,
+            reserveFingerprint: sim?.reserveFingerprint ?? null,
+            reservationEventId: sim?.reservationEventId ?? null,
+            rows: previewRows.map(r => [r.itemId, r.warehouseId, r.requestQty, r.availableQty, r.reserveQty, r.shortageQty]),
+          }),
+        };
+      },
+      async execute(client, args, requestKey, preflightData) {
+        return client.post(`/api/sale/${Number(args.saleOrderId)}/reserve`, preflightData.payload, { requestKey });
+      },
+      async verify(client, _execResult, args) {
+        const doc = await client.get(`/api/sale/${Number(args.saleOrderId)}`);
+        return { verified: true, id: doc?.id, orderNo: doc?.orderNo, status: doc?.status, route: `/sale/${doc?.id}` };
+      },
+    },
+  ];
+}

@@ -19,7 +19,7 @@ const SOURCES = {
       ${WAREHOUSE_JOIN} LEFT JOIN warehouse_locations l ON l.id=d.location_id AND l.warehouse_id=d.warehouse_id`,
   },
   7: {
-    select: `d.id, d.barcode, d.remark, wt.task_no, wt.customer_name, wt.warehouse_id, wt.sale_order_no,
+    select: `d.id, d.barcode, d.status AS package_status, d.remark, wt.task_no, wt.customer_name, wt.warehouse_id, wt.sale_order_no,
       so.freight_type, c.name AS carrier_name, ${WAREHOUSE_SELECT},
       (SELECT COUNT(*) FROM package_items pi WHERE pi.package_id=d.id) AS line_count,
       (SELECT COALESCE(SUM(pi.qty),0) FROM package_items pi WHERE pi.package_id=d.id) AS total_qty`,

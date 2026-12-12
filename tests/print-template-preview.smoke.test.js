@@ -174,6 +174,8 @@ async function main() {
       await insert('printer_bindings', { warehouse_id: w, print_type: printType, printer_id: printer, printer_code: clientId })
     }
     const [oldDefaults] = await pool.query('SELECT id,is_default FROM print_templates WHERE type BETWEEN 5 AND 10')
+    await assert.rejects(labels.enqueuePackageLabelJob({ packageId: expected.box }), { code: 'PACKAGE_NOT_FINISHED' })
+    await pool.query('UPDATE packages SET status=2 WHERE id=?', [expected.box])
     const jobIds = []
     const enqueue = {
       5: () => labels.enqueueRackLabelJob({ rackId: expected.rack }),
@@ -229,7 +231,7 @@ async function main() {
       let packJobId
       try {
         await packConn.beginTransaction()
-        const [pack] = await packConn.query('INSERT INTO packages SET ?', [{ barcode: `BOXTX${product}`, warehouse_task_id: expected.task, remark: '未提交箱备注' }])
+        const [pack] = await packConn.query('INSERT INTO packages SET ?', [{ barcode: `BOXTX${product}`, warehouse_task_id: expected.task, status: 2, remark: '未提交箱备注' }])
         await packConn.query('INSERT INTO package_items SET ?', [{ package_id: pack.insertId, product_id: product, product_code: code, product_name: '历史名称', unit: '件', qty: 1.75 }])
         const job = await labels.enqueuePackageLabelJob({ conn: packConn, packageId: pack.insertId })
         packJobId = job.id

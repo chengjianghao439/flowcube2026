@@ -7,7 +7,7 @@
  *
  * print_jobs 是无界增长表之一。purgeFinishedJobs 只在 print-jobs sweeper 里每 60s 跑，
  * 之前零测试——如果保留窗口写反（比如删了新任务、留了旧的），队列历史会静默出错。
- * 本测试锁死三条边界：
+ * 保留期与活动状态的边界：
  *   1. 超过保留窗口（默认 30 天）的「已完成」任务被删。
  *   2. 保留窗口内的「已完成」任务保留（新打印记录还要展示）。
  *   3. 超过窗口的「待打印/打印中」任务保留（幂等窗口 & 活动任务不受清理影响）。
@@ -49,11 +49,19 @@ async function main() {
       [`${base}-PENDING`, testPrinterId],
     )
 
+    const [cancelled] = await pool.query(
+      `INSERT INTO print_jobs (job_unique_key,printer_id,warehouse_id,job_type,content_type,title,content,status,created_at,updated_at,package_label_invalidated_at)
+       VALUES (?, ?, 1, 'package_label', 'zpl', 't', 'c', 5, NOW() - INTERVAL 40 DAY, NOW() - INTERVAL 40 DAY, NOW() - INTERVAL 40 DAY)`,
+      [`${base}-CANCELLED`, testPrinterId],
+    )
     const purged = await purgeFinishedJobs()
     log.assert('清理动作执行（返回受影响行数）', typeof purged === 'number', `purged=${purged}`)
 
     const [[oldRow]] = await pool.query('SELECT id FROM print_jobs WHERE id=?', [old.insertId])
     log.assert('★ 超过保留窗口的已完成任务被删', !oldRow, `id=${old.insertId}`)
+
+    const [[cancelledRow]] = await pool.query('SELECT id FROM print_jobs WHERE id=?', [cancelled.insertId])
+    log.assert('超过保留窗口的已取消箱贴按终态清理', !cancelledRow, `id=${cancelled.insertId}`)
 
     const [[freshRow]] = await pool.query('SELECT id FROM print_jobs WHERE id=?', [fresh.insertId])
     log.assert('★ 保留窗口内的已完成任务保留', !!freshRow, `id=${fresh.insertId}`)

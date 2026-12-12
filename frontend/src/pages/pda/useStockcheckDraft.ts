@@ -149,6 +149,12 @@ function reconcile<T extends ScannedContainer>(original: T[], local: T[], latest
   return { merged, differences }
 }
 
+type RecentSurplusReceipt = Pick<RegisterSurplusResult, 'itemId' | 'locationId' | 'printJobId'>
+
+export function isSurplusPrintJobId(id: number | null): id is number {
+  return id != null && Number.isSafeInteger(id) && id > 0
+}
+
 interface DraftOptions {
   checkId: number
   scope: string
@@ -253,8 +259,8 @@ export function useStockcheckDraft({ checkId, scope, detail, canUpdateCheck, ref
     },
   })
 
-  // 详情刷新前也能打印刚登记的任务，恢复回执时仍按原明细和库位归集。
-  const [recentSurplusPrints, setRecentSurplusPrints] = useState<Array<{ itemId: number; locationId: number; jobId: number }>>([])
+  // 回执确认登记成功，打印任务号可能为空。详情刷新前按原明细和库位归集，避免误报尚未登记。
+  const [recentSurplusReceipts, setRecentSurplusReceipts] = useState<RecentSurplusReceipt[]>([])
   const surplusAction = useCriticalPdaAction<RegisterSurplusResult>({
     action: `stockcheck.surplus.${checkId}`,
     requireBoundWarehouse: true,
@@ -262,11 +268,10 @@ export function useStockcheckDraft({ checkId, scope, detail, canUpdateCheck, ref
     onConfirmed: data => {
       if (!isCurrent()) return
       const { itemId, locationId, printJobId } = data
-      if (printJobId != null && printJobId > 0) {
-        setRecentSurplusPrints(prev => [...prev, { itemId, locationId, jobId: printJobId }])
-      }
+      setRecentSurplusReceipts(prev => [...prev, { itemId, locationId, printJobId }])
       const unit = detail?.items.find(item => item.id === itemId)?.unit ?? ''
-      ok(`已登记盘盈新条码 ${data.barcode}（${formatQty(data.qty)}${unit} · ${data.locationCode}），请打印贴标并复扫确认`)
+      const next = isSurplusPrintJobId(printJobId) ? '打印贴标后请复扫确认' : '未返回有效打印任务号'
+      ok(`已登记盘盈新条码 ${data.barcode}（${formatQty(data.qty)}${unit} · ${data.locationCode}），${next}`)
       void refetch()
     },
     retryExecutor: !canUpdateCheck || detail?.supportsSurplusReceipts !== true ? undefined : async (record, requestKey, config) => {
@@ -412,6 +417,6 @@ export function useStockcheckDraft({ checkId, scope, detail, canUpdateCheck, ref
   return {
     phase, assertDraftCurrent, activeItem, liveActiveItem, activeLocation, openItem, openLocation, closeDraft,
     scanned, setScanned, locScanned, setLocScanned, isCurrent, saveDraft,
-    saveAction, locSaveAction, surplusAction, recentSurplusPrints, conflict, readConflict, writeBlocked, canWrite, isSaving,
+    saveAction, locSaveAction, surplusAction, recentSurplusReceipts, conflict, readConflict, writeBlocked, canWrite, isSaving,
   }
 }

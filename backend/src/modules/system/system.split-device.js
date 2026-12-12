@@ -4,6 +4,7 @@ const { isPlasticBoxAction } = require('../plastic-boxes/plastic-boxes.receipt')
 const { isStockcheckWorkAction } = require('../stockcheck/stockcheck.work-receipt')
 const optional = pdaSessionOptional()
 const needsDevice = action => isSplitAction(action) || isPlasticBoxAction(action)
+  || /^print\.barcodeReprint(?:[.:]|$)/.test(String(action ?? ''))
   || isStockcheckWorkAction(action) || String(action ?? '').startsWith('warehouse.adjustment-')
 // 明确的现场动作先核设备，宽前缀由 controller 按实际命中动作补核。
 function splitReceiptDevice(req, res, next) {

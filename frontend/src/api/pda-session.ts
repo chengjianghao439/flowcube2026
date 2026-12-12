@@ -1,6 +1,7 @@
 import { isCancel } from 'axios'
 import { supportsWarehouseSelection } from './client-capabilities'
-import { getApiClientBaseURL, getApiClientBaseRevision, markPdaSessionIssued, payloadClient as client } from './client'
+import { getApiClientBaseURL, getApiClientBaseRevision } from './clientBase'
+import { markPdaSessionIssued, payloadClient as client } from './client'
 import { useAuthStore } from '@/store/authStore'
 import { queryClient } from '@/lib/queryClient'
 import {

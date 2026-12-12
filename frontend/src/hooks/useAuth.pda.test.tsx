@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import '@/api/installClientSession'
 import { QueryClientProvider } from '@tanstack/react-query'
 import { AxiosError, type InternalAxiosRequestConfig } from 'axios'
 import { act } from 'react'

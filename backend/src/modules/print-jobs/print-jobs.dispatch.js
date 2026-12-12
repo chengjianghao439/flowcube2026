@@ -48,6 +48,7 @@ async function claimClientJobs({ identity, limit = 3, scopeWarehouseIds = null }
      INNER JOIN printers p ON p.id = j.printer_id
      INNER JOIN print_clients pc ON pc.client_id = p.client_id
      WHERE j.status = ?
+       AND j.package_label_invalidated_at IS NULL
        AND (j.expires_at IS NULL OR j.expires_at > NOW())
        AND p.status = 1
        AND p.client_id = ? AND ${SAME_WAREHOUSE}
@@ -109,7 +110,7 @@ async function claimClientJobs({ identity, limit = 3, scopeWarehouseIds = null }
 
     const jobs = await listJobsByIds(claimed.map((job) => job.id), { includeAckToken: true })
     const tokenMap = new Map(claimed.map((job) => [job.id, job.ackToken]))
-    return jobs.map((job) => ({
+    return jobs.filter(job => !job.packageLabelInvalidatedAt).map((job) => ({
       ...job,
       ackToken: tokenMap.get(Number(job.id)) || job.ackToken || null,
     }))
@@ -422,7 +423,7 @@ function startPrintJobSweeper() {
   lifecycle.startTask('print-job-sweeper', tick, ms, { immediate: true })
 }
 
-// 已完成/失败的历史打印任务，超过保留窗口（默认 30 天）后分批限流物理删除，防 print_jobs 无界增长与单次大删除打满云盘 IO。
+// 已完成、失败或已取消的历史打印任务，超过保留窗口（默认 30 天）后分批限流物理删除，防 print_jobs 无界增长与单次大删除打满云盘 IO。
 // 幂等窗口（job_unique_key 活跃期唯一索引）只对未完成/近期任务有意义，过期任务删除不破坏幂等。
 async function purgeFinishedJobs() {
   const raw = Number(process.env.PRINT_JOB_RETENTION_DAYS)
@@ -435,10 +436,10 @@ async function purgeFinishedJobs() {
   for (let batch = 0; batch < MAX_BATCHES && Date.now() - started < BUDGET_MS; batch++) {
     const [r] = await pool.query(
       `DELETE FROM print_jobs
-       WHERE status IN (?, ?)
+       WHERE status IN (?, ?, ?)
          AND updated_at < DATE_SUB(NOW(), INTERVAL ? DAY)
        LIMIT ?`,
-      [STATUS.DONE, STATUS.FAILED, days, BATCH_SIZE],
+      [STATUS.DONE, STATUS.FAILED, STATUS.CANCELLED, days, BATCH_SIZE],
     )
     const affected = r.affectedRows ?? 0
     deleted += affected

@@ -3,7 +3,8 @@ import { queryOptions, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { ClientCapabilities } from '@/generated/device-contracts'
 import { useAuthStore } from '@/store/authStore'
 import { queryClient } from '@/lib/queryClient'
-import { getApiClientBaseRevision, getApiClientBaseURL, payloadClient, subscribeApiClientBaseURL } from './client'
+import { getApiClientBaseRevision, getApiClientBaseURL, subscribeApiClientBaseURL } from './clientBase'
+import { payloadClient } from './client'
 
 type Feature = Exclude<keyof ClientCapabilities, 'schemaVersion'>
 

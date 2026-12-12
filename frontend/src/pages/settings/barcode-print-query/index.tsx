@@ -15,7 +15,7 @@ import ListSummary from '@/components/shared/ListSummary'
 import TableActionsMenu from '@/components/shared/TableActionsMenu'
 import { Button } from '@/components/ui/button'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
-import { getBarcodePrintRecordsApi, reprintBarcodeRecordApi } from '@/api/print-jobs'
+import { getBarcodePrintRecordsApi, releasePrintJobsApi, reprintBarcodeRecordApi } from '@/api/print-jobs'
 import { printQueueFeedback, triggerPrintPoll } from '@/lib/printQueue'
 import { toast } from '@/lib/toast'
 import { formatDisplayDateTime } from '@/lib/dateTime'
@@ -74,11 +74,21 @@ function jobStatusBadge(job: BarcodePrintRecord['latestJob']) {
  * 业务状态列只展示可以独立确认的业务状态。
  */
 function barcodeStatusBadge(record: BarcodePrintRecord) {
+  if (record.category === 'outbound') {
+    if (record.packageStatus == null) return <SoftStatusLabel label="箱状态待核实" tone="warning" />
+    if (record.packageStatus === 3) return <SoftStatusLabel label="箱子已作废" tone="danger" />
+    if (!canRequestReprint(record)) return <SoftStatusLabel label="箱贴已失效" tone="warning" />
+    return <SoftStatusLabel label="已封箱" tone="success" />
+  }
   const key = record.barcodeStatusKey
   // 容器作废：打印历史保留并照常显示，但不能再补打（后端补打接口另有独立拒绝，按钮禁用只是提前告知）
   if (key === 'voided') return <SoftStatusLabel label="条码已作废" tone="danger" />
   if (key === 'cancelled') return <SoftStatusLabel label="已取消" tone="danger" />
   return <span className="text-muted-foreground" aria-label="无独立业务状态">—</span>
+}
+
+function canRequestReprint(record?: BarcodePrintRecord) {
+  return !!record?.canReprint && (record.category !== 'outbound' || record.packageStatus === 2)
 }
 
 export default function BarcodePrintQueryPage() {
@@ -181,21 +191,56 @@ export default function BarcodePrintQueryPage() {
   ].filter(Boolean) as { key: string; label: string; onRemove: () => void }[]
 
   const reprintMut = useMutation({
-    mutationFn: ({ row, another = false, expectedKey, expectedOwner, queryOnly = false }: { row: BarcodePrintRecord; another?: boolean; expectedKey?: string | null; expectedOwner?: string; queryOnly?: boolean }) => {
+    mutationFn: async ({ row, another = false, expectedKey, expectedOwner, queryOnly = false }: { row: BarcodePrintRecord; another?: boolean; expectedKey?: string | null; expectedOwner?: string; queryOnly?: boolean }) => {
       const current = query.data?.list.find(item => item.category === row.category && item.recordId === row.recordId)
-      if (!canOperate || !canReprint || !safeId(row.recordId) || !queryOnly && !current?.canReprint) throw new Error('请先重新读取并核对打印记录')
+      if (!canOperate || !canReprint || !safeId(row.recordId) || !queryOnly && !canRequestReprint(current)) throw new Error('请先重新读取并核对打印记录')
       const original = getReprintIntent(`barcode:${row.category}:${row.recordId}`)
       const saved = original && 'payload' in original ? original.payload as { category?: string; recordId?: number; recovery?: boolean } : null
       const recover = !another && saved ? saved.recovery === true : row.canRecover === true
       const payload = { category: row.category, recordId: row.recordId, ...(recover ? { recovery: true } : {}) }
-      return submitReprintIntent(`barcode:${row.category}:${row.recordId}`, payload, (key, config) => reprintBarcodeRecordApi(payload, config, key), result => result.category === row.category && result.recordId === row.recordId && Number.isSafeInteger(result.requestId), { newIntent: another, expectedKey, expectedOwner, queryOnly })
+      // 原意图可能刚从另一标签页同步过来。核对始终只读取回执，不能用旧键重新下发。
+      const checkingOriginal = queryOnly || (!!original && !another)
+      if (!checkingOriginal && !another && row.category === 'outbound' && row.latestJob?.statusKey === 'awaiting_print') {
+        // 「立即打印」只能放行操作者看见的那张。另一端可能已经打印完，或改过箱子又重新封箱。
+        const jobId = row.latestJob.id
+        if (!safeId(jobId) || current?.latestJob?.id !== jobId) throw new Error('箱贴记录已变化，请刷新后核对')
+        const owner = reprintOwnerIdentity()
+        const released = await releasePrintJobsApi([jobId])
+        return { jobId, released, owner }
+      }
+      const result = await submitReprintIntent(`barcode:${row.category}:${row.recordId}`, payload, (key, config) => reprintBarcodeRecordApi(payload, config, key), result => result.category === row.category && result.recordId === row.recordId && Number.isSafeInteger(result.requestId), { newIntent: another, expectedKey, expectedOwner, queryOnly: checkingOriginal })
+      return { result, checkingOriginal }
     },
-    onSuccess: (d) => {
+    onSuccess: response => {
+      if (response.released) {
+        const { released, jobId, owner } = response
+        if (owner !== reprintOwnerIdentity()) return
+        if (released.releasedIds.includes(jobId)) {
+          triggerPrintPoll()
+          toast.success('箱贴已加入打印队列，请核对出纸')
+        } else if (released.alreadyQueuedIds.includes(jobId)) toast.warning('原箱贴已处理，未重复提交，请核对打印结果')
+        else if (released.voidedIds.includes(jobId)) toast.warning('原箱贴已失效，请核对最新封箱记录')
+        else toast.warning('箱贴未进入打印队列，请核对打印记录')
+        qc.invalidateQueries({ queryKey: ['barcode-print-records'] })
+        qc.invalidateQueries({ queryKey: ['print-jobs'] })
+        return
+      }
+      const { result: d, checkingOriginal } = response
       if (!d) return
+      if (checkingOriginal) {
+        if (d.queued === false) toast.warning(d.renderFailed
+          ? '原补打标签生成失败，请核对打印记录'
+          : '原补打未进入打印队列，请核对打印记录')
+        else toast.success('已查到原补打记录，请核对打印结果')
+        qc.invalidateQueries({ queryKey: ['barcode-print-records'] })
+        return
+      }
       if (!d.queued) {
         // 2026-09-14：没有打印机时后端也会留一条失败记录（保证对象始终有打印记录），
         // 所以这里不再说「未创建任务」，而是提示先去绑定打印机。
-        toast.warning('未绑定可用打印机，本次未出纸；记录已保留，绑定打印机后可再补打')
+        toast.warning(d.renderFailed
+          ? '标签生成失败，记录已保留，请检查标签模板后补打'
+          : '未绑定可用打印机，记录已保留，绑定打印机后可再补打')
         qc.invalidateQueries({ queryKey: ['barcode-print-records'] })
         qc.invalidateQueries({ queryKey: ['print-jobs'] })
         return
@@ -337,13 +382,14 @@ export default function BarcodePrintQueryPage() {
               onUnavailableFocus={focusQuery}
               primaryLabel={isReprinting ? '处理中…' : intent ? '核对原补打' : row.canRecover ? '恢复标签' : row.latestJob?.statusKey === 'awaiting_print' ? '立即打印' : '重新打印'}
               primaryVariant="outline"
-              primaryDisabled={!canOperate || !canReprint || !safeId(row.recordId) || !row.canReprint || isReprinting || (!intent && ['queued', 'printing'].includes(row.latestJob?.statusKey ?? ''))}
+              primaryDisabled={!canOperate || !canReprint || !safeId(row.recordId) || isReprinting
+                || (!intent && (!canRequestReprint(row) || ['queued', 'printing'].includes(row.latestJob?.statusKey ?? '')))}
               onPrimaryClick={() => {
                 if (!intent && (row.canRecover || ['timeout', 'failed'].includes(row.latestJob?.statusKey ?? ''))) openConfirm({ row, key: null, owner: reprintOwnerIdentity(), another: false })
-                else reprint({ row })
+                else reprint({ row, queryOnly: !!intent })
               }}
               items={[
-                ...(intent && canOperate && canReprint && row.canReprint && !isReprinting ? [{ label: '明确另补一份', afterMenuClose: true, onClick: () => openConfirm({ row, key: intent.key, owner: reprintOwnerIdentity(), another: true }) }] : []),
+                ...(intent && canOperate && canReprint && canRequestReprint(row) && !isReprinting ? [{ label: '明确另补一份', afterMenuClose: true, onClick: () => openConfirm({ row, key: intent.key, owner: reprintOwnerIdentity(), another: true }) }] : []),
                 ...(canOperate && canViewInbound && row.category === 'inbound' && safeId(row.inboundTaskId)
                   ? [{ label: '打开收货详情', onClick: () => openPath(`/inbound-tasks/${row.inboundTaskId}?focus=print-batches`, row.bizNo || `收货订单 #${row.inboundTaskId}`) }]
                   : []),
@@ -380,13 +426,14 @@ export default function BarcodePrintQueryPage() {
   }, [category, initialInboundTaskId, rows, canOperate])
   const outboundContext = useMemo(() => {
     if (category !== 'outbound' || !canOperate) return null
-    const waveId = rows.find(row => safeId(row.waveId))?.waveId
+    const current = rows.filter(row => row.barcodeStatusKey !== 'voided')
+    const waveId = current.find(row => safeId(row.waveId))?.waveId
     if (!safeId(waveId)) return null
     const waveNo = rows.find(row => row.waveId === waveId)?.waveNo ?? `#${waveId}`
-    const unassignedCount = rows.filter(row => row.waveId === waveId && row.latestJob?.statusKey === 'unassigned').length
-    const failedCount = rows.filter(row => row.waveId === waveId && row.latestJob?.statusKey === 'failed').length
-    const timeoutCount = rows.filter(row => row.waveId === waveId && row.latestJob?.statusKey === 'timeout').length
-    const printingCount = rows.filter(row => row.waveId === waveId && (row.latestJob?.statusKey === 'printing' || row.latestJob?.statusKey === 'queued')).length
+    const unassignedCount = current.filter(row => row.waveId === waveId && row.latestJob?.statusKey === 'unassigned').length
+    const failedCount = current.filter(row => row.waveId === waveId && row.latestJob?.statusKey === 'failed').length
+    const timeoutCount = current.filter(row => row.waveId === waveId && row.latestJob?.statusKey === 'timeout').length
+    const printingCount = current.filter(row => row.waveId === waveId && (row.latestJob?.statusKey === 'printing' || row.latestJob?.statusKey === 'queued')).length
     return { waveId, waveNo, unassignedCount, failedCount, timeoutCount, printingCount }
   }, [category, rows, canOperate])
   const logisticsContext = useMemo(() => {
@@ -588,7 +635,7 @@ export default function BarcodePrintQueryPage() {
       )}
 
       {storedIntents.length > 0 && <div className="fc-list-read-state text-sm" role="status">
-        <p>存在已保留的补打意图。“核对原补打”查询或恢复原结果，不静默另建任务。未知或过期结果须核对原任务及现场纸张；确需增加一份时，请在该行操作菜单明确选择“另补一份”。</p>
+        <p>存在已保留的补打意图。“核对原补打”只查询原请求的结果。未知或过期结果须核对原任务及现场纸张；确需增加一份时，请在该行操作菜单明确选择“另补一份”。</p>
         {storedIntents.filter(info => info.phase === 'pending').map(info => <div key={info.resource} className="mt-2 flex flex-wrap items-center gap-2">
           <span>原条码记录 #{info.resource.split(':').at(-1)}：{info.expired ? '原意图已过期，结果仍未知，禁止按旧意图重建。' : '原结果尚未确认。'}</span>
           {'payload' in info && <Button size="sm" variant="outline" disabled={!canOperate || !canReprint || reprinting} onClick={() => {
@@ -659,7 +706,11 @@ export default function BarcodePrintQueryPage() {
         }}
       >
         {historyJob ? (
-          <PrintRequestDetails job={historyJob} hasNewerJob={!!latestHistoryJob && latestHistoryJob.id !== historyJob.id} />
+          <PrintRequestDetails
+            job={historyJob}
+            hasNewerJob={!!latestHistoryJob && latestHistoryJob.id !== historyJob.id}
+            allowReprint={canReprint && canRequestReprint(historyRow)}
+          />
         ) : (
           <p className="px-5 py-4 text-sm text-muted-foreground" role="status">
             {query.isError ? '打印记录读取失败。关闭后可在列表重新读取。'

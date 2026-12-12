@@ -35,6 +35,45 @@ test('普通明细固定业务字段顺序，旧列宽记忆不能令表头与�
   expect(host.querySelector('tbody td')?.textContent).toBe('SKU-01')
 })
 
+test.each([
+  ['单位', -1, null],
+  ['单位', 0, null],
+  ['单位', 'ArrowLeft', null],
+  ['数量', -1, null],
+  ['数量', 'ArrowLeft', null],
+  ['单位', 1, [80, 80, 96]],
+  ['单位', 'ArrowRight', [80, 80, 96]],
+  ['单价', -30, [64, 80, 80]],
+  ['单价', 'ArrowLeft', [64, 80, 86]],
+] as const)('采购退货明细的%s列调整 %s，窄列不反向放大，实际变更才保存', (title, adjustment, saved) => {
+  const fields = [
+    { key: 'unit', title: '单位', width: 64 },
+    { key: 'quantity', title: '数量', width: 80 },
+    { key: 'unitPrice', title: '单价', width: 96 },
+  ]
+  act(() => root.render(<ResizableTable columns={fields} columnStorageKey="plain-review">
+    <tbody><tr><td>套</td><td>2</td><td>10</td></tr></tbody>
+  </ResizableTable>))
+  const handle = host.querySelector(`[aria-label="调整${title}列宽"]`)!
+  if (typeof adjustment === 'number') {
+    act(() => handle.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: 300 })))
+    act(() => window.dispatchEvent(new MouseEvent('mouseup', { clientX: 300 + adjustment })))
+  } else {
+    act(() => handle.dispatchEvent(new KeyboardEvent('keydown', { key: adjustment, bubbles: true })))
+  }
+  const storage = localStorage.getItem('flowcube:table-columns:plain-review')
+  if (saved) {
+    expect(JSON.parse(storage!)).toEqual({
+      order: ['unit', 'quantity', 'unitPrice'], widthUnit: 'px',
+      widths: { unit: saved[0], quantity: saved[1], unitPrice: saved[2] },
+    })
+  } else {
+    expect(storage).toBeNull()
+    expect(host.querySelector('table')!.style.width).toBe('100%')
+  }
+  expect([...host.querySelectorAll('col')].map(col => col.style.width)).toEqual((saved ?? [64, 80, 96]).map(w => `${w}px`))
+})
+
 test('按 Enter 适配没有子元素的纯文本，保持其他列与原单元格', () => {
   render()
   const cell = host.querySelector<HTMLTableCellElement>('tbody td')!

@@ -1,3 +1,4 @@
+const { printJobType } = require('../packages/package-label')
 const { pool } = require('../../config/db')
 
 function num(v) {
@@ -27,7 +28,7 @@ function fmt(row, { includeAckToken = false, includeContent = true, statusKey, p
     copies: row.copies != null ? Number(row.copies) : 0,
     priority: pr,
     priorityKey: pr === 1 ? 'high' : 'normal',
-    jobType: row.job_type ?? null,
+    jobType: printJobType(row) ?? null,
     warehouseId: row.warehouse_id != null ? Number(row.warehouse_id) : null,
     status: st,
     statusKey,
@@ -36,6 +37,7 @@ function fmt(row, { includeAckToken = false, includeContent = true, statusKey, p
     errorMessage: row.error_message,
     expiresAt: row.expires_at ?? null,
     acknowledgedAt: row.acknowledged_at ?? null,
+    ...(row.ref_type === 'package' ? { packageLabelInvalidatedAt: row.package_label_invalidated_at ?? null } : {}),
     jobUniqueKey: row.job_unique_key ?? null,
     dispatchReason: row.dispatch_reason ?? null,
     refType: row.ref_type ?? null,

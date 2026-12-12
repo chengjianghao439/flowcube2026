@@ -65,29 +65,29 @@ export default function PdaManualPrintButton({
         merged.renderFailedCount += Number(part.renderFailedCount ?? 0)
       }
       const res = merged
-      const released = res.releasedIds.length + res.alreadyQueuedIds.length
-      if (released > 0) {
-        triggerPrintPoll()
-      }
-      if (res.failedIds.length > 0 || res.voidedIds.length > 0) {
+      const released = res.releasedIds.length
+      const existing = res.alreadyQueuedIds.length
+      if (released > 0) triggerPrintPoll()
+      const summary = [
+        released > 0 && `已提交 ${released} 张标签打印`,
+        existing > 0 && `${existing} 张已处理，未重复提交`,
+      ].filter(Boolean).join('，')
+      if (res.failedIds.length > 0 || res.voidedIds.length > 0 || !summary) {
         const reasons: string[] = []
         if (res.noPrinterCount > 0) reasons.push(`${res.noPrinterCount} 张未配置打印机`)
         if (res.renderFailedCount > 0) reasons.push(`${res.renderFailedCount} 张渲染失败`)
-        if (res.voidedIds.length > 0) reasons.push(`${res.voidedIds.length} 张条码已作废`)
+        if (res.voidedIds.length > 0) reasons.push(`${res.voidedIds.length} 张标签已失效`)
+        if (!reasons.length) reasons.push('未能全部提交打印')
         setPhase('warn')
-        setMessage(
-          released > 0
-            ? `已提交 ${released} 张打印；另有 ${reasons.join('，')}，请在「条码打印查询」补打`
-            : `${reasons.join('，') || '未能提交打印'}，请在「条码打印查询」补打`,
-        )
+        setMessage([summary, ...reasons, '请核对打印记录'].filter(Boolean).join('，'))
       } else {
         setPhase('done')
-        setMessage(`已提交 ${released} 张标签打印，请确认出纸`)
+        setMessage(`${summary}，请确认出纸`)
       }
       onPrinted?.(res)
     } catch (e: unknown) {
       setPhase('error')
-      setMessage(formatPdaActionError(e, '提交打印失败，请重试或在「条码打印查询」补打'))
+      setMessage(formatPdaActionError(e, '打印结果未确认，请先核对打印记录和现场纸张'))
     }
   }
 
@@ -104,7 +104,7 @@ export default function PdaManualPrintButton({
         {phase === 'done' ? (
           <>
             <CircleCheck className="mr-1.5 h-4 w-4 text-success-ink" aria-hidden="true" />
-            <span>已提交打印（{validIds.length} 张）</span>
+            <span>已处理（{validIds.length} 张）</span>
           </>
         ) : (
           <>
@@ -116,7 +116,7 @@ export default function PdaManualPrintButton({
 
       {phase === 'idle' && (
         <p className="text-xs text-muted-foreground">
-          点击上方按钮立即出纸；未点打印也可随时在「条码打印查询」补打。
+          点击后由绑定打印机的电脑处理，可在「条码打印查询」核对结果。
         </p>
       )}
       {phase === 'done' && message && (

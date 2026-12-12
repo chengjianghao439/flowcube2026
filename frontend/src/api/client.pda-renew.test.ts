@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import '@/api/installClientSession'
 import { setImmediate } from 'node:timers/promises'
 import axios, { AxiosError, type InternalAxiosRequestConfig } from 'axios'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'

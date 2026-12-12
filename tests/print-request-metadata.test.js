@@ -20,8 +20,8 @@ function fixture() {
         || sql.includes('FROM print_jobs WHERE id IN (?) ORDER BY id FOR UPDATE')) {
         return [params[0].map(id => state.jobs.get(Number(id))).filter(Boolean)]
       }
-      if (sql.includes('WHERE (ref_type,ref_id) IN (?) ORDER BY ref_type,ref_id,id FOR UPDATE')) {
-        return [[...state.jobs.values()].filter(j => params[0].some(([type, id]) => j.ref_type === type && j.ref_id === id))]
+      if (sql.includes('WHERE (ref_type,ref_id) IN (?) AND package_label_invalidated_at IS NULL ORDER BY ref_type,ref_id,id FOR UPDATE')) {
+        return [[...state.jobs.values()].filter(j => j.package_label_invalidated_at == null && params[0].some(([type, id]) => j.ref_type === type && j.ref_id === id))]
       }
       if (/INSERT INTO print_jobs/.test(sql)) {
         const columns = sql.match(/INSERT INTO print_jobs\s*\(([^)]+)\)/)[1].split(',').map(v => v.trim())
@@ -51,7 +51,7 @@ function fixture() {
       if (/FROM scan_logs sl/.test(sql)) return [[{ id: 91, task_id: 9, task_status: 3 }]]
       if (/SELECT warehouse_task_id FROM packages/.test(sql)) return [[{ warehouse_task_id: 9 }]]
       if (/FROM warehouse_tasks WHERE id/.test(sql)) return [[{ id: 9, warehouse_id: 4 }]]
-      if (/FROM packages WHERE id/.test(sql)) return [[{ id: params[0], warehouse_task_id: 9 }]]
+      if (/FROM packages WHERE id/.test(sql)) return [[{ id: params[0], warehouse_task_id: 9, status: 2 }]]
       if (/SELECT id FROM print_jobs WHERE ref_type = 'package'/.test(sql)) return [[{ id: 81 }]]
       throw new Error(`Unisolated SQL: ${sql}`)
     },
@@ -65,7 +65,7 @@ function fixture() {
     [path.join(printDir, 'print-dispatch.js'), { normalizeJobType: v => v ?? 'raw', resolvePrinterForJob: async () => ({ printerId: state.printer ? 3 : null, dispatchReason: 'binding' }) }],
     [path.join(printDir, 'printer-health.js'), { recordPrintSuccess: async () => {}, recordPrintFailure: async () => {} }],
     [path.join(root, 'backend/src/modules/printers/print-client-auth.js'), { requireClientIdentity: v => v }],
-    [path.join(printDir, 'labelVariables.js'), { containerLabelVariables: () => ({}), readLabelVariables: async () => ({ row: { warehouse_id: 4, barcode: 'TEST-LABEL', code: 'TEST-PRODUCT' }, vars: { container_code: 'TEST-LABEL' } }) }],
+    [path.join(printDir, 'labelVariables.js'), { containerLabelVariables: () => ({}), readLabelVariables: async () => ({ row: { package_status: 2, warehouse_id: 4, barcode: 'TEST-LABEL', code: 'TEST-PRODUCT' }, vars: { container_code: 'TEST-LABEL' } }) }],
     [path.join(printDir, 'labelZplTemplate.js'), { getLabelZplFromDefaultTemplate: async () => { if (state.renderFails) throw Object.assign(new Error('synthetic renderer failure'), { code: 'LABEL_RENDER_FAILED' }); return '^XA^FO1,1^FDTEST^FS^XZ' } }],
     [path.join(printDir, 'labelRasterService.js'), { renderLabelAsync: async () => { throw new Error('unexpected renderer') } }],
     [path.join(printDir, 'labelRasterDefaults.js'), { defaultLabelLayout: () => ({}) }],

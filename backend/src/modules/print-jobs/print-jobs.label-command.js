@@ -16,6 +16,7 @@ const { SUPERSEDED, isLive, lockPrintJobs, retireReplacedJobs, resolveSurplusRel
 const { findByIdWithExecutor } = require('./print-jobs.query')
 const { beginReprintIntent, completeReprintIntent } = require('./print-jobs.reprint-intent')
 const { getDispatchHintForJob } = require('./print-jobs.dispatch')
+const { PACKAGE_LABEL_SQL, isPackageLabel, assertPackageSealed, packageLabelBlockReason } = require('../packages/package-label')
 const { STATUS, EXPIRE_MESSAGE, CONTAINER_VOID_MESSAGE, ttlMinutes } = require('./print-jobs.status')
 
 function resolveLabelPrinter(options) {
@@ -88,7 +89,7 @@ async function recordUnprintableJob(createJob, fields) {
   // 否则会把一次真实打印误报成「没打印机、只留了记录」。
   const isDegradedRecord =
     job.printerId == null && Number(job.status) === 3 && String(job.errorMessage || '') === reason
-  return isDegradedRecord ? { ...job, unprintable: true } : job
+  return isDegradedRecord ? { ...job, unprintable: true, renderFailed: reason.startsWith('label render failed:') } : job
 }
 
 async function recordAwaitingPrintJob(createJob, fields) {
@@ -419,6 +420,7 @@ async function enqueuePackageLabelJob(payload) {
   const source = await readLabelVariables(7, { id: packageId, conn: conn || pool })
   const row = source?.row
   if (!row) return null
+  assertPackageSealed(row.package_status)
 
   const wh = row.warehouse_id != null ? Number(row.warehouse_id) : null
   const createJob = conn ? createWithinTransaction.bind(null, conn) : create
@@ -714,9 +716,10 @@ async function reprintInboundBarcode(recordId, { createdBy = null, scopeWarehous
     return job
 }
 
-async function reprintOutboundBarcode(recordId, { createdBy, scopeWarehouseIds, conn, requestId }) {
-  const [[existing]] = await conn.query("SELECT id FROM print_jobs WHERE ref_type = 'package' AND ref_id = ? LIMIT 1", [recordId])
+async function reprintOutboundBarcode(recordId, { createdBy, scopeWarehouseIds, conn, requestId, packageStatus }) {
+  const [[existing]] = await conn.query(`SELECT id FROM print_jobs WHERE ${PACKAGE_LABEL_SQL} AND ref_id = ? LIMIT 1`, [recordId])
   if (!existing) throw new AppError('该箱贴没有打印记录，无法补打', 400, 'PRINT_BARCODE_NO_PRINT_RECORD')
+  assertPackageSealed(packageStatus)
   return enqueuePackageLabelJob({ conn, packageId: recordId, createdBy, scopeWarehouseIds, requestPurpose: 'reprint', jobUniqueKey: `manual_reprint:${requestId}:${recordId}` })
 }
 async function reprintLogisticsBarcode(recordId, { createdBy, scopeWarehouseIds = null, conn, requestId, currentJob }) {
@@ -794,9 +797,9 @@ async function reprintBarcodeRecord({ category, recordId, createdBy = null, scop
     } else if (type === 'outbound') {
       const [[peek]] = await conn.query('SELECT warehouse_task_id FROM packages WHERE id=?', [id])
       if (peek) {
-        const [[head]] = await conn.query('SELECT id, warehouse_id FROM warehouse_tasks WHERE id=? FOR UPDATE', [peek.warehouse_task_id])
-        const [[pack]] = await conn.query('SELECT id,warehouse_task_id FROM packages WHERE id=? FOR UPDATE', [id])
-        if (head && pack && Number(pack.warehouse_task_id) === Number(head.id)) source = head
+        const [[head]] = await conn.query('SELECT id, warehouse_id FROM warehouse_tasks WHERE id=? AND deleted_at IS NULL FOR UPDATE', [peek.warehouse_task_id])
+        const [[pack]] = await conn.query('SELECT id,warehouse_task_id,status FROM packages WHERE id=? FOR UPDATE', [id])
+        if (head && pack && Number(pack.warehouse_task_id) === Number(head.id)) source = { ...head, packageStatus: pack.status }
       }
     } else {
       ;[source] = await lockPrintJobs(conn, [id], scopeWarehouseIds)
@@ -806,10 +809,10 @@ async function reprintBarcodeRecord({ category, recordId, createdBy = null, scop
     const intent = await beginReprintIntent(conn, { requestKey, userId: createdBy, action: 'print.barcodeReprint', resourceId: id, payload: { category: type, recordId: id, ...(recovery ? { recovery: true } : {}) }, scopeWarehouseIds, sourceIdentities: type === 'inbound' ? [identity(source)] : [] })
     if (intent.replay) { await conn.commit(); return intent.result }
     const execute = { inbound: reprintInboundBarcode, outbound: reprintOutboundBarcode, logistics: reprintLogisticsBarcode }[type]
-    const job = await execute(id, { createdBy, scopeWarehouseIds, conn, requestId: intent.id, recovery, currentJob: source.current })
+    const job = await execute(id, { createdBy, scopeWarehouseIds, conn, requestId: intent.id, recovery, currentJob: source.current, packageStatus: source.packageStatus })
     const dispatchHint = job && !job.unprintable ? await getDispatchHintForJob(job.printerCode, job.id, conn) : null
     const result = job && !job.unprintable ? { queued: true, ...job, dispatchHint, category: type, recordId: id, requestId: intent.id }
-      : { queued: false, jobId: job ? Number(job.id) : null, printerCode: null, printerName: null, dispatchHint: null, category: type, recordId: id, requestId: intent.id }
+      : { queued: false, ...(job?.renderFailed ? { renderFailed: true } : {}), jobId: job ? Number(job.id) : null, printerCode: null, printerName: null, dispatchHint: null, category: type, recordId: id, requestId: intent.id }
     await completeReprintIntent(conn, intent, { resourceId: id, warehouseIds: [source.warehouse_id, ...(source.source_warehouse_id == null ? [] : [source.source_warehouse_id])], result })
     await conn.commit()
     return result
@@ -914,6 +917,11 @@ async function releaseManualPrintJobs(jobIds, { scopeWarehouseIds = null, pdaWar
     for (const row of rows) {
       const id = Number(row.id)
       const st = Number(row.status)
+      // 旧箱贴不能作为本轮「已排队」回给客户端，包括已确认和仍在等待电脑回执的旧版。
+      if (isPackageLabel(row) && packageLabelBlockReason(row.source?.status, row.package_label_invalidated_at)) {
+        voidedIds.push(id)
+        continue
+      }
       if (st === STATUS.PENDING || st === STATUS.PRINTING || st === STATUS.DONE) {
         alreadyQueuedIds.add(id)
         continue
@@ -932,18 +940,12 @@ async function releaseManualPrintJobs(jobIds, { scopeWarehouseIds = null, pdaWar
           voidedIds.push(id)
           continue
         }
-      } else if (row.ref_type === 'package' && row.ref_id) {
-        const pkg = row.source
-        if (!pkg || Number(pkg.status) === 3) {
-          await conn.query(
-            'UPDATE print_jobs SET status = ?, error_message = ?, ack_token = NULL WHERE id = ?',
-            [STATUS.FAILED, '箱子已作废', id],
-          )
-          voidedIds.push(id)
-          continue
-        }
       }
 
+      if (row.ref_type === 'package' && (!row.source || Number(row.source.status) === 3)) {
+        voidedIds.push(id)
+        continue
+      }
       if (row.current && row.current.id !== id) {
         if (isLive(row.current) || row.current.status === STATUS.DONE) alreadyQueuedIds.add(row.current.id)
         else if (!uniqIds.includes(row.current.id)) failedIds.push(id)
@@ -1033,10 +1035,11 @@ async function releaseManualPrintJobs(jobIds, { scopeWarehouseIds = null, pdaWar
       await conn.query(
         `UPDATE print_jobs
          SET status = ?, printer_id = ?, content_type = ?, content = ?, dispatch_reason = ?, dispatch_batch = ?,
+             job_type = COALESCE(job_type, ?),
              error_message = NULL, ack_token = NULL, dispatched_at = NULL,
              expires_at = DATE_ADD(NOW(), INTERVAL ? MINUTE)
          WHERE id = ?`,
-        [STATUS.PENDING, printerId, contentType, content, dispatchReason, batch, ttl, id],
+        [STATUS.PENDING, printerId, contentType, content, dispatchReason, batch, row.job_type, ttl, id],
       )
       releasedIds.push(id)
     }

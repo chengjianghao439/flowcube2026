@@ -135,6 +135,43 @@ test('真实新库CLI走001—295及新SQL后正常执行严格296，核对既�
   assert.deepEqual(await projection(conn), state, 'ordinary upgrade replay cannot reset customized/new role state')
 }))
 
+test('从342升级时仅撤销未封和作废箱的旧标签，保留已领取、已打印、真实失败和面单，重跑不变', async () => schema(async ({ conn }) => {
+  await runMigrations({ through: '295_role_duties_approval.sql', connection: conn })
+  await executeMigrationStatements(conn, bootstrapSql, 'bootstrap/new-install-role-defaults.sql')
+  await runMigrations({ through: '342_warehouse_reviewer.sql', connection: conn })
+  const [boxes] = await conn.query('INSERT INTO packages (barcode,warehouse_task_id,status) VALUES ?', [
+    [['L000071', 71, 1], ['L000072', 71, 2], ['L000073', 71, 3]],
+  ])
+  const [ids] = await conn.query('SELECT id, status FROM packages WHERE id>=? ORDER BY status', [boxes.insertId])
+  assert.equal(ids.length, 3)
+  const old = '2026-11-07 10:00:00'
+  const jobs = ids.flatMap(box => [0, 1, 2, 3, 4].map(status => [
+    'package', box.id, status === 4 ? null : 'package_label', '历史箱贴', 'fixture', status,
+    status === 1 ? randomBytes(16).toString('hex') : null, status === 2 ? old : null, old,
+  ]))
+  jobs.push(['package', ids[0].id, 'waybill', '物流面单', 'fixture', 0, null, null, old])
+  jobs.push(['container', ids[2].id, 'inventory_label', '库存标签', 'fixture', 4, null, null, old])
+  await conn.query(`INSERT INTO print_jobs
+    (ref_type,ref_id,job_type,title,content,status,ack_token,acknowledged_at,updated_at) VALUES ?`, [jobs])
+  const select = 'SELECT id,ref_id,ref_type,job_type,status,SHA2(ack_token,256) AS ackHash,acknowledged_at,updated_at'
+  const [before] = await conn.query(`${select} FROM print_jobs ORDER BY id`)
+  assert.equal(before.length, jobs.length)
+  await runMigrations({ connection: conn })
+  const read = async () => (await conn.query(`${select},package_label_invalidated_at FROM print_jobs ORDER BY id`))[0]
+  const after = await read()
+  assert.equal(after.length, before.length)
+  before.forEach((job, i) => {
+    const stale = job.ref_type === 'package' && job.job_type !== 'waybill' && job.ref_id !== ids[1].id
+    const { package_label_invalidated_at: invalidatedAt, ...actual } = after[i]
+    assert.equal(invalidatedAt != null, stale)
+    const expected = { ...job, status: stale && [0, 4].includes(job.status) ? 5 : job.status }
+    assert.deepEqual(actual, expected)
+  })
+  const file = '349_package_label_validity.sql'
+  await executeMigrationStatements(conn, fs.readFileSync(path.join(root, 'backend/src/database', file), 'utf8'), file)
+  assert.deepEqual(await read(), after)
+}))
+
 test('297只修复219造成的完整已知内置种子，保留自定义/未知/截断布局与默认选择，重放无变化', async () => schema(async ({ conn }) => {
   for (const file of ['020_print_templates.sql', '079_seed_default_print_templates.sql', '214_seed_location_label_template.sql']) {
     await executeMigrationStatements(conn, fs.readFileSync(path.join(root, 'backend/src/database', file), 'utf8'), file)

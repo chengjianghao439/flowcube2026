@@ -4,6 +4,18 @@ const { assertBoundWarehouseInScope } = require('../../utils/warehouseScope')
 const { beginResourceOperationRequest, completeOperationRequest, stableStringify } = require('../../utils/operationRequest')
 const { assertContainerReprintSource, readContainerReprintSources, identity } = require('./print-jobs.reprint-source')
 const invalid = () => new AppError('原补打结果身份不一致，请保留原请求并核对', 409, 'PRINT_REPRINT_RECEIPT_INVALID')
+// 补打中心的一个数字可能同时是箱号、库存容器号或面单任务号。回执必须与实际来源一致。
+function assertBarcodeResult(receipt, expectedCategory) {
+  const { resourceId, result, warehouseIds } = receipt
+  if (!result || result.recordId !== resourceId || (expectedCategory && result.category !== expectedCategory)
+      || !['inbound', 'outbound', 'logistics'].includes(result.category)) throw invalid()
+  if (result.category !== 'outbound') return
+  if (result.queued === false) return
+  if (result.queued !== true || result.refType !== 'package' || result.refId !== resourceId
+      || (result.jobType != null && result.jobType !== 'package_label') || !Number.isSafeInteger(result.id) || result.id <= 0
+      || (result.warehouseId != null && !warehouseIds.includes(result.warehouseId))) throw invalid()
+}
+
 async function beginReprintIntent(conn, { requestKey, userId, action, resourceId, payload, scopeWarehouseIds, sourceIdentities = [] }) {
   if (typeof requestKey !== 'string' || !requestKey.trim() || requestKey.trim().length > 80) throw new AppError('补打必须提供有效请求键', 400, 'REQUEST_KEY_REQUIRED')
   if (!Number.isSafeInteger(Number(userId)) || Number(userId) <= 0) throw new AppError('补打操作人无效', 403)
@@ -13,6 +25,7 @@ async function beginReprintIntent(conn, { requestKey, userId, action, resourceId
     const receipt = request.responseData
     if (!receipt || receipt.version !== 1 || receipt.resourceId !== Number(resourceId) || receipt.action !== request.action || !Array.isArray(receipt.warehouseIds) || !receipt.result) throw invalid()
     if (receipt.fingerprint !== fingerprint) throw new AppError('同一补打请求键的正文已变化，请核对原提交结果', 409, 'PRINT_REPRINT_REQUEST_CONFLICT')
+    if (action === 'print.barcodeReprint') assertBarcodeResult(receipt, payload.category)
     if (receipt.sourceIdentities && receipt.sourceIdentities.some(original => !sourceIdentities.some(current => stableStringify(current) === stableStringify(original)))) throw invalid()
     for (const id of receipt.warehouseIds) assertBoundWarehouseInScope(scopeWarehouseIds, id, '原补打结果')
     return { ...request, result: receipt.result, receipt }
@@ -43,6 +56,7 @@ async function assertReprintReceiptScope(conn, receipt, scopeWarehouseIds, conte
   if (!match || receipt?.status !== 'success') return
   const data = receipt.data
   if (!data || data.version !== 1 || data.action !== context.matchedAction || receipt.resourceType !== 'print_reprint' || Number(receipt.resourceId) !== data.resourceId || (match[2] && Number(match[2]) !== data.resourceId) || !Array.isArray(data.warehouseIds)) throw invalid()
+  if (match[1] === 'print.barcodeReprint') assertBarcodeResult(data)
   for (const id of data.warehouseIds) assertBoundWarehouseInScope(scopeWarehouseIds, id, '原补打结果')
   let rows
   if (match[1] === 'inbound.reprint') {
@@ -61,7 +75,7 @@ async function assertReprintReceiptScope(conn, receipt, scopeWarehouseIds, conte
     for (const row of rows) assertContainerReprintSource(row, scopeWarehouseIds)
     if (data.sourceIdentities && stableStringify(rows.map(identity)) !== stableStringify(data.sourceIdentities)) throw invalid()
   } else if (data.result.category === 'outbound') {
-    ;[rows] = await conn.query('SELECT wt.warehouse_id FROM packages p JOIN warehouse_tasks wt ON wt.id=p.warehouse_task_id WHERE p.id=?', [data.resourceId])
+    ;[rows] = await conn.query('SELECT wt.warehouse_id FROM packages p JOIN warehouse_tasks wt ON wt.id=p.warehouse_task_id AND wt.deleted_at IS NULL WHERE p.id=?', [data.resourceId])
   } else if (data.result.category === 'logistics') {
     ;[rows] = await conn.query('SELECT warehouse_id FROM print_jobs WHERE id = ?', [data.resourceId])
   } else throw invalid()
