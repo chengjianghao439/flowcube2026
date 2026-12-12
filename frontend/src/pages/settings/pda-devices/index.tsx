@@ -203,7 +203,7 @@ function DeviceList({ capabilities }: { capabilities: ReturnType<typeof useClien
       },
     },
     {
-      key: 'activeSessions', title: '有效会话', width: 10,
+      key: 'activeSessions', title: '有效登录凭证', width: 10,
       render: v => Number(v) > 0 ? <span className="tabular-nums text-success-ink">{v as number}</span> : <span className="tabular-nums text-muted-foreground">0</span>,
     },
     { key: 'lastSeenAt', title: '最近连接', width: 14, render: v => <span className="tabular-nums">{v ? formatDisplayDateTime(v as string) : '从未连接'}</span> },
@@ -232,7 +232,7 @@ function DeviceList({ capabilities }: { capabilities: ReturnType<typeof useClien
     <div className="desktop-record-page space-y-4">
       <PageHeader
         title="PDA 设备"
-        description={canManage ? '登记设备并指定作业范围。停用后，这台设备无法继续作业。' : '查看设备、所属仓库及有效会话。'}
+        description={canManage ? '登记设备并指定作业范围。停用后，这台设备无法继续作业。' : '查看设备、所属仓库和最近连接时间。'}
         actions={<>
           <Button variant="outline" onClick={() => setQueryOpen(true)}>查询</Button>
           {canManage && <Button onClick={() => setCreateOpen(true)}>登记新设备</Button>}

@@ -52,7 +52,7 @@ test.each([false, true])('设备列表保留查看能力，写入口仅设备管
     expect(Boolean(page.queryByRole('columnheader', { name: '操作' }))).toBe(canManage)
     expect(Boolean(api.warehouses.mock.calls.length)).toBe(canManage)
     expect(host.textContent).not.toContain('立即退出登录')
-    expect(page.getByRole('columnheader', { name: /有效会话/ })).toBeTruthy()
+    expect(page.getByRole('columnheader', { name: /有效登录凭证/ })).toBeTruthy()
     if (canManage) {
       await act(async () => user.click(page.getByRole('button', { name: '更多操作' })))
       expect(within(document.body).getByRole('menuitem', { name: '停用' })).toBeTruthy()
