@@ -5,7 +5,8 @@ const sale = require('../sale/sale.service')
 const purchase = require('../purchase/purchase.service')
 const saleReturns = require('../returns/returns-sale.service')
 const purchaseReturns = require('../returns/returns-purchase.service')
-const warehouseTasks = require('../warehouse-tasks/warehouse-tasks.query')
+const { templateTypes } = require('./builtin-layouts')
+const AppError = require('../../utils/AppError')
 
 // Table/column names are private constants; request input never becomes SQL.
 async function latestDocument(type, scopeWarehouseIds) {
@@ -29,7 +30,6 @@ async function latestDocument(type, scopeWarehouseIds) {
   const sources = {
     1: { table: 'sale_orders', kind: 'sale', detail: sale.findById },
     2: { table: 'purchase_orders', kind: 'purchase', detail: purchase.findById },
-    4: { table: 'warehouse_tasks', kind: 'warehouse-task', detail: warehouseTasks.findById },
   }
   const source = sources[type]
   const scope = scopeFilter(scopeWarehouseIds, 'd.warehouse_id')
@@ -47,7 +47,7 @@ async function latestDocument(type, scopeWarehouseIds) {
   if (!row) return null
   // Existing detail services assert warehouse access again and format approved fields.
   const record = await source.detail(row.id, scopeWarehouseIds)
-  return { type, sourceLabel: record.orderNo || record.taskNo, kind: source.kind, record }
+  return { type, sourceLabel: record.orderNo, kind: source.kind, record }
 }
 
 async function latestLabel(type, scopeWarehouseIds) {
@@ -57,7 +57,8 @@ async function latestLabel(type, scopeWarehouseIds) {
 }
 
 async function findPreviewData(type, scopeWarehouseIds = null) {
-  return type <= 4 ? latestDocument(type, scopeWarehouseIds) : latestLabel(type, scopeWarehouseIds)
+  if (!templateTypes.includes(type)) throw new AppError('不支持的打印模板类型', 400, 'PRINT_TEMPLATE_TYPE_INVALID')
+  return type <= 3 ? latestDocument(type, scopeWarehouseIds) : latestLabel(type, scopeWarehouseIds)
 }
 
 module.exports = { findPreviewData }

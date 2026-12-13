@@ -4,7 +4,7 @@ const { createCanvas, GlobalFonts } = require('@napi-rs/canvas')
 const JsBarcode = require('jsbarcode')
 const { resolveLayout } = require('./labelGeometry')
 const { productNameLayout } = require('./productNameLayout')
-const { prepareLabelInput, invalid } = require('./labelRasterValidation')
+const { prepareLabelInput, barcodeMetrics, invalid } = require('./labelRasterValidation')
 const FONT = 'Flowcube Label CJK'
 let fontLoaded = false
 function loadFont() {
@@ -141,10 +141,7 @@ function drawBarcode(ctx, p, x, y, w, h, dot) {
   const quiet = p.symbology === 'ean13' ? 11 : 10
   const moduleWidth = Math.floor(w / (bits.length + quiet * 2))
   if (moduleWidth < 1) invalid('条码宽度不足，请加宽条码元素或缩短内容')
-  const size = Math.max(8, Math.round(2.5 * dot))
-  const textHeight = p.hri ? Math.ceil(size * 1.25) + Math.round(0.5 * dot) : 0
-  const barHeight = h - textHeight
-  if (barHeight < Math.round(2 * dot)) invalid('条码高度不足，请加高条码元素或关闭可读文字')
+  const { size, textHeight, barHeight } = barcodeMetrics(h, dot, p.hri)
   const left = x + Math.floor((w - bits.length * moduleWidth) / 2)
   ctx.fillStyle = '#fff'; ctx.fillRect(x, y, w, h); ctx.fillStyle = '#000'
   for (let i = 0; i < bits.length; i++) if (bits[i] === '1') ctx.fillRect(left + i * moduleWidth, y, moduleWidth, barHeight)
@@ -167,7 +164,9 @@ function renderLabel(input) {
   ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, widthDots, heightDots); ctx.fillStyle = '#000'
   for (const p of primitives) {
     const x = Math.round(p.xMm * dot), y = Math.round(p.yMm * dot)
-    const w = Math.round(p.widthMm * dot), h = Math.round(p.heightMm * dot)
+    // 毫米边界在 prepareLabelInput 已检查。分别四舍五入的原点与宽高相加可能多出一个打印点。
+    const w = Math.min(Math.round(p.widthMm * dot), widthDots - x)
+    const h = Math.min(Math.round(p.heightMm * dot), heightDots - y)
     if (p.kind === 'barcode') {
       if (x < 0 || y < 0 || x + w > widthDots || y + h > heightDots) invalid('条码超出纸张边界，请调整位置或尺寸')
       drawBarcode(ctx, p, x, y, w, h, dot)

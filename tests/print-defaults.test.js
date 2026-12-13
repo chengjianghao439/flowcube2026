@@ -97,9 +97,10 @@ test('库存与取货默认标签仅精简数量末尾的零，不重写品号',
   }
 })
 
-test('四种单据和七种标签的默认字段均在纸内、不互相遮挡，保留原值字段', () => {
+test('三种单据和七种标签的默认字段均在纸内、不互相遮挡，保留原值字段', () => {
   const { builtinLayout } = require('../backend/src/modules/print-templates/builtin-layouts')
-  for (let type = 1; type <= 11; type++) {
+  assert.throws(() => builtinLayout(4), /未知打印模板类型/)
+  for (const type of [1, 2, 3, 5, 6, 7, 8, 9, 10, 11]) {
     const layout = builtinLayout(type)
     const { elements } = layout
     assert.equal(new Set(elements.map(e => e.id)).size, elements.length)
@@ -131,7 +132,7 @@ test('四种单据和七种标签的默认字段均在纸内、不互相遮挡�
     const table = elements.find(el => el.type === 'table')
     assert.equal(elements.filter(el => el.printStyle === 'signature').length, 0)
     const field = key => elements.find(el => el.fieldKey === key)
-    assert.equal(field('operator').label, type === 4 ? '作业人' : type === 1 ? '制单人' : '经办人')
+    assert.equal(field('operator').label, type === 1 ? '制单人' : '经办人')
     assert.equal(field('title').fontSize, 22)
     assert.equal(field('divider').y, 38)
     assert.ok(field('operator').y + field('operator').height <= field('divider').y)
@@ -139,7 +140,7 @@ test('四种单据和七种标签的默认字段均在纸内、不互相遮挡�
     assert.equal(field('remark').y + field('remark').height, table.y)
     assert.equal(field('remark').width, table.width)
     assert.equal(field('remark').labelStyle, 'inline')
-    assert.equal(Boolean(field('warehouseName')), type === 2 || type === 4)
+    assert.equal(Boolean(field('warehouseName')), type === 2)
     if (field('customerName')) assert.equal(field('customerName').width, table.width)
     if (field('returnParty')) assert.equal(field('returnParty').width, table.width)
     if (type === 1) {
@@ -148,21 +149,22 @@ test('四种单据和七种标签的默认字段均在纸内、不互相遮挡�
     }
     assert.ok(table.tableColumnWidths.name >= 64)
     assert.equal(Object.values(table.tableColumnWidths).reduce((s, x) => s + x, 0), table.width)
-    assert.equal(table.tableColumns.includes('price'), type !== 4)
-    assert.equal(elements.some(e => e.fieldKey === 'totalAmount'), type !== 4)
+    assert.ok(table.tableColumns.includes('price'))
+    assert.ok(elements.some(e => e.fieldKey === 'totalAmount'))
     assert.equal(elements.some(e => e.fieldKey === 'discountAmount'), type === 1)
     assert.equal(elements.some(e => e.fieldKey === 'netAmount'), type === 1)
   }
 })
 
-test('小满销售与采购草稿沿用同一套默认字段，Excel 价格仍是数值，长 PDF 可续页', async () => {
+test('小满未保存和已保存都使用销售或采购订单格式，Excel 价格仍是数值，长 PDF 可续页', async () => {
   const { builtinLayout } = require('../backend/src/modules/print-templates/builtin-layouts')
-  const { resolveTemplate, buildDraftXlsxBuffer, buildDraftPdfBuffer } = require('../backend/src/modules/assistant/draft-export')
+  const { resolveTemplate, buildDraftXlsxBuffer, buildDraftPdfBuffer, buildExportFilename } = require('../backend/src/modules/assistant/draft-export')
   const { Workbook } = require('../backend/node_modules/exceljs')
   for (const orderType of ['sale', 'purchase']) {
     const type = orderType === 'sale' ? 1 : 2
     const line = { productCode: 'H003', productName: '快装铰链', spec: '35 mm', color: '镍色', unit: '只', qty: 10, unitPrice: 9.1234, lineAmountCents: 9123 }
-    const section = { counterpartyName: '模拟往来单位', warehouseName: '样品仓', totalCents: 9123, lines: [line] }
+    const section = { title: orderType === 'sale' ? '销售草稿' : '采购草稿', counterpartyName: '模拟往来单位',
+      remark: '分装两箱', expectedDate: '2026-08-21', warehouseName: '样品仓', totalCents: 9123, lines: [line] }
     const model = { orderType, operatorName: '样张员', revision: 3, builtAt: '2026-08-18T03:00:00.000Z', sections: [section] }
     const tpl = resolveTemplate(model, null)
     assert.deepEqual(tpl.layout, builtinLayout(type))
@@ -172,9 +174,14 @@ test('小满销售与采购草稿沿用同一套默认字段，Excel 价格仍�
     const sheet = wb.worksheets[0]
     const values = []
     sheet.eachRow(row => { values.push(row.values) })
-    assert.match(String(values[0][1]), /订单（草稿）/)
-    assert.ok(values[1].includes('草稿版本：第 3 版'))
-    assert.doesNotMatch(values.flat().join(' '), /草稿-v|单据编号/)
+    const orderTitle = orderType === 'sale' ? '销售订单' : '采购订单'
+    assert.equal(values[0][1], orderTitle)
+    assert.equal(sheet.name, orderTitle)
+    assert.equal(buildExportFilename(model, tpl), `${orderTitle}_模拟往来单位_20260818`)
+    assert.equal(buildExportFilename({ ...model, orderNo: 'REAL-37' }, tpl), `${orderTitle}_REAL-37_模拟往来单位_20260818`)
+    assert.ok(values[1].includes('单据编号：'))
+    assert.ok(values[2].includes('单据日期：2026-08-18'))
+    assert.doesNotMatch(values.flat().join(' '), /草稿|待确认|已保存|第 3 版|undefined/)
     for (const value of Object.values(company)) assert.ok(values.slice(1, 4).flat().includes(value))
     assert.match(sheet.headerFooter.oddFooter, /第 &P 页.*共 &N 页/)
     const heading = sheet.getRows(1, sheet.rowCount).find(row => row.values.includes('商品名称'))?.number
@@ -192,15 +199,19 @@ test('小满销售与采购草稿沿用同一套默认字段，Excel 价格仍�
     assert.ok(product.includes(9.1234) && product.includes(91.23))
     const header = values.slice(0, values.findIndex(row => row.includes('商品名称'))).flat()
     assert.ok(header.includes(orderType === 'sale' ? '制单人：样张员' : '经办人：样张员'))
-    assert.ok(header.includes('草稿状态：待确认保存'))
-    assert.doesNotMatch(values.flat().join(' '), /收货人：|联系电话：|收货地址：|折扣金额：|预计到货：|备注：小满/)
-    assert.equal(values.filter(row => row.some(v => String(v).includes('金额：'))).length, 1)
+    assert.ok(header.includes('备注：分装两箱'))
+    assert.equal(values.filter(row => row.some(v => String(v).includes('金额：'))).length, orderType === 'sale' ? 3 : 1)
     assert.ok(!values.flat().some(v => ['制单', '复核', '客户确认', '供应商确认'].includes(v)))
     if (orderType === 'sale') {
       assert.ok(header.includes('客户名称：模拟往来单位'))
+      assert.ok(header.includes('收货人：') && header.includes('收货地址：') && header.includes('联系电话：'))
+      assert.ok(values.flat().includes('商品金额：¥91.23') && values.flat().includes('折扣金额：¥0.00'))
+      assert.ok(values.flat().includes('订单金额：¥91.23'))
       assert.doesNotMatch(values.flat().join(' '), /仓库|样品仓/)
     } else {
       assert.ok(header.includes('供应商：模拟往来单位'))
+      assert.ok(header.includes('预计到货：2026-08-21'))
+      assert.ok(values.flat().includes('合计金额：¥91.23'))
       assert.ok(header.includes('入库仓库：样品仓'))
     }
     assert.equal(sheet.pageSetup.fitToWidth, 1)
@@ -208,8 +219,8 @@ test('小满销售与采购草稿沿用同一套默认字段，Excel 价格仍�
     await saved.xlsx.load(await buildDraftXlsxBuffer({ ...model, orderNo: 'REAL-37', state: 'succeeded' }, tpl))
     const top = saved.worksheets[0].getRows(1, 6).flatMap(row => row.values)
     assert.ok(top.includes('单据编号：REAL-37'))
-    assert.ok(top.includes('草稿状态：已保存'))
-    assert.doesNotMatch(top.join(' '), /草稿版本|草稿-v|待确认/)
+    assert.equal(saved.worksheets[0].getCell('A1').value, orderTitle)
+    assert.doesNotMatch(top.join(' '), /草稿|已保存|待确认/)
     const edited = structuredClone(tpl)
     edited.layout.elements.find(el => el.fieldKey === 'remark').label = '保留原稿'
     const kept = new Workbook()
@@ -237,7 +248,7 @@ test('小满销售与采购草稿沿用同一套默认字段，Excel 价格仍�
   }
 })
 
-test('草稿只嵌入公司设置的图片，横版、方形等比，未配置、图片失效、删除标识字段仍能正常导出', async () => {
+test('小满导出的订单只嵌入公司设置的图片，横版、方形等比，未配置、图片失效、删除标识字段仍能正常导出', async () => {
   const { buildDraftXlsxBuffer, buildDraftPdfBuffer, resolveTemplate } = require('../backend/src/modules/assistant/draft-export')
   const { Workbook } = require('../backend/node_modules/exceljs')
   const { createCanvas } = require('../backend/node_modules/@napi-rs/canvas')

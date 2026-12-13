@@ -22,7 +22,6 @@ interface PropertiesPanelProps {
   panelMode: 'both' | 'single' | 'above'
   multiCount: number
   isLabel: boolean
-  warehouseTask?: boolean
   canvasW: number
   canvasH: number
   onChange: (id: string, patch: Partial<TemplateElement>, inputKey?: string) => void
@@ -34,7 +33,7 @@ interface PropertiesPanelProps {
   onDistribute: (dir: 'horizontal' | 'vertical') => void
 }
 
-export function PropertiesPanel({ el, panelMode, multiCount, isLabel, warehouseTask, canvasW, canvasH, onChange, onToggle, onEndInputEdit, onDelete, onDeleteMulti, onAlign, onDistribute }: PropertiesPanelProps) {
+export function PropertiesPanel({ el, panelMode, multiCount, isLabel, canvasW, canvasH, onChange, onToggle, onEndInputEdit, onDelete, onDeleteMulti, onAlign, onDistribute }: PropertiesPanelProps) {
   const [customColKey, setCustomColKey] = useState('')
   const controlId = useId()
   const above = panelMode === 'above'
@@ -106,9 +105,6 @@ export function PropertiesPanel({ el, panelMode, multiCount, isLabel, warehouseT
   }
 
   const customCols = (el.tableColumns ?? []).filter(k => !TABLE_COLUMN_OPTIONS.some(c => c.key === k))
-  const availableColumns = warehouseTask
-    ? TABLE_COLUMN_OPTIONS.filter(c => !['price', 'amount', 'remark'].includes(c.key))
-    : TABLE_COLUMN_OPTIONS
 
   return (
     <div className={panelClass}>
@@ -386,7 +382,7 @@ export function PropertiesPanel({ el, panelMode, multiCount, isLabel, warehouseT
             <div className="space-y-1.5">
               <label className="text-xs font-medium text-muted-foreground">添加列</label>
               <div className="flex flex-wrap gap-1.5">
-                {availableColumns.filter(col => !(el.tableColumns ?? []).includes(col.key)).map(col => (
+                {TABLE_COLUMN_OPTIONS.filter(col => !(el.tableColumns ?? []).includes(col.key)).map(col => (
                   <button
                     key={col.key}
                     type="button"

@@ -17,6 +17,7 @@ import { getLogoApi } from '@/api/settings'
 import TemplateRenderer from './TemplateRenderer'
 import type { PrintItem } from './TemplateRenderer'
 import type { PrintTemplate } from '@/types/print-template'
+import { hasDocumentContent } from '@/lib/printTemplatePreview'
 import { isZplTemplateLayout } from '@/types/print-template'
 import { PARTY_PRINT_FIT_EVENT, refreshPartyPrintFields } from './partyPrintFit'
 import { continuationCss, layoutMargins, letterheadCss } from './printPaper'
@@ -64,9 +65,19 @@ export function OrderPrintOverlay({ templateType, title, data, items, onClose }:
   const printRootId = `fc-print-root-${instanceId}`
   const printGeneration = useRef(0)
   const canPrint = useRef(false)
-  const [templates, setTemplates] = useState<PrintTemplate[]>([])
-  const [selected,  setSelected]  = useState<PrintTemplate | null>(null)
-  const [loading,   setLoading]   = useState(true)
+  const [pickedId, setPickedId] = useState<number | null>(null)
+  const templateQuery = useQuery({
+    queryKey: ['print-templates', 'order', templateType],
+    queryFn: ({ signal }) => getPrintTemplateListApi({ type: templateType }, signal),
+    enabled: active, retry: false, refetchOnWindowFocus: false, staleTime: 0,
+  })
+  const loading = !templateQuery.isPaused && templateQuery.isPending
+  const failed = templateQuery.isError || templateQuery.isPaused
+  const list = failed ? [] : templateQuery.data ?? []
+  const templates = list.filter((t): t is PrintTemplate =>
+    !t.invalidReason && t.layout != null && !isZplTemplateLayout(t.layout) && hasDocumentContent(t.layout.elements, t.paperSize))
+  const selected = templates.find(t => t.id === pickedId) ?? templates.find(t => t.isDefault) ?? templates[0] ?? null
+  const invalid = !selected && list.length > 0
   const [showPicker, setShowPicker] = useState(false)
   const [docZoom, setDocZoom] = useState(1)
   const [partyTextNotice, setPartyTextNotice] = useState('')
@@ -92,17 +103,17 @@ export function OrderPrintOverlay({ templateType, title, data, items, onClose }:
     queryFn: ({ signal }) => getPrintCompanyInfoApi(signal),
     retry: 1,
   })
-  const waitingForHeader = (loadingLogo && elements.some(el => el.type === 'image' && el.fieldKey === 'companyLogo'))
+  const waitingForHeader = templateQuery.isFetching || (loadingLogo && elements.some(el => el.type === 'image' && el.fieldKey === 'companyLogo'))
     || (withCompany && loadingCompany)
 
   // 隐藏/卸载立即使此前等待图片解码的打印请求失效；再次显示也不能恢复旧请求。
   useLayoutEffect(() => {
-    canPrint.current = active
+    canPrint.current = active && !!selected && !loading
     return () => {
       canPrint.current = false
       printGeneration.current += 1
     }
-  }, [active, selected, company, brandLogo?.url])
+  }, [active, selected, loading, company, brandLogo?.url])
 
   // 每个预览只管理自己创建的样式；隐藏预览不能影响其他页面的打印。
   useLayoutEffect(() => {
@@ -138,18 +149,6 @@ export function OrderPrintOverlay({ templateType, title, data, items, onClose }:
       }
     }
   }, [active])
-
-  useEffect(() => {
-    setLoading(true)
-    getPrintTemplateListApi({ type: templateType })
-      .then(res => {
-        const list = res ?? []
-        setTemplates(list)
-        setSelected(list.find(t => t.isDefault) ?? list[0] ?? null)
-      })
-      .catch(() => setSelected(null))
-      .finally(() => setLoading(false))
-  }, [templateType])
 
   useLayoutEffect(() => {
     const root = printRootRef.current
@@ -282,7 +281,7 @@ export function OrderPrintOverlay({ templateType, title, data, items, onClose }:
               {templates.length > 1 && <ChevronDown className="h-3 w-3 text-muted-foreground" aria-hidden="true" />}
             </button>
           ) : (
-            <span role="status" className="text-xs font-medium text-destructive-ink">暂无打印模板</span>
+            <span role="status" className="text-xs font-medium text-destructive-ink">{failed ? '加载失败' : invalid ? '模板不可用' : '暂无打印模板'}</span>
           )}
 
           {showPicker && templates.length > 1 && (
@@ -296,7 +295,7 @@ export function OrderPrintOverlay({ templateType, title, data, items, onClose }:
                   key={t.id}
                   type="button"
                   role="menuitem"
-                  onClick={() => { setSelected(t); setShowPicker(false) }}
+                  onClick={() => { setPickedId(t.id); setShowPicker(false) }}
                   className={`block w-full rounded-md px-3 py-1.5 text-left text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                     t.id === selected?.id
                       ? 'bg-accent font-medium text-accent-foreground'
@@ -318,7 +317,7 @@ export function OrderPrintOverlay({ templateType, title, data, items, onClose }:
         {partyTextNotice && <p role="status" className="m-0 text-xs font-medium text-destructive-ink">{partyTextNotice}</p>}
 
         <div className="flex items-center gap-2">
-          <Button type="button" size="sm" onClick={handlePrint} disabled={!selected || waitingForHeader}>
+          <Button type="button" size="sm" onClick={handlePrint} disabled={loading || !selected || waitingForHeader}>
             <Printer className="mr-1.5 h-4 w-4" aria-hidden="true" />
             打印
           </Button>
@@ -335,6 +334,11 @@ export function OrderPrintOverlay({ templateType, title, data, items, onClose }:
           <div role="status" className="mt-14 flex items-center gap-2 text-sm text-muted-foreground">
             <Loader2 className="h-5 w-5 motion-safe:animate-spin" aria-hidden="true" />
             <span>加载模板中…</span>
+          </div>
+        ) : failed || invalid ? (
+          <div role="alert" className="mt-14 space-y-3 text-center text-sm text-muted-foreground">
+            <p>{failed ? '打印模板加载失败，请重试。' : '此类模板暂不可用，请在「系统设置 → 打印模板」中修复。'}</p>
+            <Button type="button" variant="outline" size="sm" onClick={() => void templateQuery.refetch()}>重试</Button>
           </div>
         ) : selected ? (
           <div

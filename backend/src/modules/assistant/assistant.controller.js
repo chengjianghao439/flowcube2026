@@ -51,7 +51,7 @@ async function loadDocumentPrintTemplate(orderType, templateIdRaw) {
     return tpl
   }
   try {
-    const templates = await printTemplatesService.findAll({ type })
+    const templates = (await printTemplatesService.findAll({ type })).filter(t => !t.invalidReason)
     return templates.find(t => t.isDefault) || templates[0] || null
   } catch {
     return null

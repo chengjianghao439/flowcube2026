@@ -109,6 +109,60 @@ export function navigationCases() {
     expect(window.history.state).toEqual({ external: true })
   })
 
+  test('模板未保存时桌面后退只确认离开，关闭页签仍须确认放弃修改', async () => {
+    const path = '/settings/print-templates/new'
+    await act(async () => navigate(path, { replace: true }))
+    const guard = useDirtyGuardStore.getState()
+    guard.setDirty(path, true)
+    const showMessageBox = vi.fn().mockResolvedValue({ response: 1 })
+    const original = window.flowcubeDesktop
+    window.flowcubeDesktop = { isDesktop: true, showMessageBox }
+    try {
+      await act(async () => { window.history.back(); await waitFor(() => showMessageBox.mock.calls.length > 0) })
+      expect(showMessageBox).toHaveBeenCalledWith(expect.objectContaining({
+        buttons: ['离开此页', '继续编辑'], defaultId: 1, cancelId: 1,
+      }))
+      expect(route()).toBe(path)
+      expect(guard.isTabDirty(path)).toBe(true)
+      guard.showConfirm('关闭此页？', vi.fn())
+      expect(showMessageBox).toHaveBeenLastCalledWith(expect.objectContaining({ buttons: ['放弃本次修改', '继续编辑'] }))
+    } finally {
+      if (original) window.flowcubeDesktop = original
+      else delete window.flowcubeDesktop
+    }
+  })
+
+  test('新建模板保存期间触发后退，成功替换为详情时关闭旧确认，下一次后退不回到新建页', async () => {
+    const path = '/settings/print-templates/new'
+    await act(async () => navigate(path, { replace: true }))
+    useDirtyGuardStore.getState().setDirty(path, true)
+    await act(async () => { window.history.back(); await waitFor(pending) })
+    const old = useDirtyGuardStore.getState().pendingConfirm!
+    useDirtyGuardStore.getState().setDirty(path, false)
+    await act(async () => navigate('/settings/print-templates/123', { replace: true }))
+    expect(pending()).toBe(false)
+    await act(async () => old.onConfirm())
+    expect(route()).toBe('/settings/print-templates/123')
+    await act(async () => { window.history.back(); await waitFor(() => window.location.hash === '#/dashboard?from=list') })
+    expect(route()).toBe('/dashboard?from=list')
+    expect(pending()).toBe(false)
+  })
+
+  test('原地址被替换时不能清除其他操作的确认，也不接受原生弹窗迟到的确认', async () => {
+    await act(async () => { window.history.back(); await waitFor(pending) })
+    const previous = useDirtyGuardStore.getState().pendingConfirm!
+    const other = vi.fn()
+    useDirtyGuardStore.getState().showConfirm('另一次确认', other)
+    await act(async () => navigate('/sale/123', { replace: true }))
+    expect(useDirtyGuardStore.getState().pendingConfirm?.onConfirm).toBe(other)
+    await act(async () => previous.onConfirm())
+    expect(route()).toBe('/sale/123')
+    expect(other).not.toHaveBeenCalled()
+    useDirtyGuardStore.getState().resolveConfirm(false)
+    await act(async () => { window.history.back(); await waitFor(() => window.location.hash === '#/dashboard?from=list') })
+    expect(route()).toBe('/dashboard?from=list')
+  })
+
   test('干净页面的后退直接交给真实 HashRouter', async () => {
     useDirtyGuardStore.getState().setDirty('/sale/new', false)
     await act(async () => { window.history.back(); await waitFor(() => window.location.hash === '#/dashboard?from=list') })

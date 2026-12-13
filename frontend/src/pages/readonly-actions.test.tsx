@@ -40,7 +40,7 @@ const receipt = { id: 7, type: 2, receiptNo: 'SYN-R7', partyName: '合成客户'
 const statement = { id: 8, type: 2, statementNo: 'SYN-ST8', partyName: '合成客户', totalAmount: 10, settledAmount: 0, balance: 10, status: 1, statusName: '草稿' }
 const printer = { id: 9, warehouseId: 31, code: 'SYN-PR9', name: '合成打印机', type: 1, status: 1, clientId: 'synthetic-client', clientAliasName: '合成设备' }
 const carrier = { id: 10, code: 'SYN-CA10', name: '合成承运商', type: 'express', platformCode: 'sf', isActive: true }
-const template = { id: 11, name: '合成打印模板', type: 1, isDefault: false }
+const template = { id: 11, name: '合成打印模板', type: 1, isDefault: true, revision: 'v1' }
 const expense = { id: 12, claimNo: 'SYN-E12', title: '合成报销', totalAmount: 10, status: 1, statusName: '草稿', applicantName: '合成人员', items: [] }
 const returnOrder = { id: 15, returnNo: 'SYN-RT15', status: 1, statusName: '草稿', totalAmount: 10, supplierName: '合成供应商', customerName: '合成客户', warehouseName: '合成仓库', createdAt: '2026-10-21 10:00:00' }
 const list = (rows: unknown[] = []) => ({ list: rows, pagination: { page: 1, pageSize: 200, total: rows.length } })
@@ -328,12 +328,17 @@ test('打印模板只读隐藏新建编辑删除，管理权限可编辑', async
   await draw(<PrintTemplatesPage />, '/settings/print-templates')
   expect(host.textContent).toContain(template.name)
   expect(queryByRole(host, 'button', { name: /新建模板/ })).toBeNull()
-  expect(queryByRole(host, 'button', { name: '编辑' })).toBeNull()
-  expect(queryByRole(host, 'button', { name: '更多操作' })).toBeNull()
+  expect(queryByRole(host, 'button', { name: /^(编辑|修复|删除)/ })).toBeNull()
+  expect(queryByRole(host, 'button', { name: /^更多操作/ })).toBeNull()
   expect(getByRole(host, 'button', { name: '查看' })).toBeTruthy()
   await act(async () => authorize([P.PRINT_TEMPLATE_MANAGE]))
   expect(getByRole(host, 'button', { name: /新建模板/ })).toBeTruthy()
-  expect(getByRole(host, 'button', { name: '编辑' })).toBeTruthy()
+  expect(getByRole(host, 'button', { name: `编辑 ${template.name}` })).toBeTruthy()
+  await click(`更多操作 ${template.name}`, host)
+  const blocked = getByRole(document.body, 'menuitem', { name: `删除（需保留可用模板） ${template.name}` })
+  expect(blocked.getAttribute('aria-disabled')).toBe('true')
+  expect(queryByRole(document.body, 'menuitem', { name: /^设为默认/ })).toBeNull()
+  expect(writes).toEqual([])
 })
 
 test('承运商只读查看账号链接明确标成查看', async () => {

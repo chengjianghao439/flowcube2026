@@ -14,7 +14,7 @@ import { documentPrintBudgetError } from '@/lib/documentPrintBudget'
 import { PartyPrintText } from './PartyPrintText'
 import { printItemCells, type PreviewTableRow } from '@/lib/printTemplatePreview'
 import { DOCUMENT_PX_PER_MM, documentTypeface, StandardField, StandardTable } from './StandardDocument'
-import { layoutMargins, letterheadHeight } from './printPaper'
+import { documentTitle, layoutMargins, letterheadHeight } from './printPaper'
 
 // ─── 常量 ────────────────────────────────────────────────────────────────────
 
@@ -164,7 +164,7 @@ function ElementNode({
   if (el.type === 'title') {
     return (
       <div style={{ ...base, fontWeight: 'bold', display: 'flex', alignItems: 'center', justifyContent: el.textAlign === 'center' ? 'center' : el.textAlign === 'right' ? 'flex-end' : 'flex-start' }}>
-        {data[el.fieldKey] ?? el.label}
+        {documentTitle(el, data)}
       </div>
     )
   }

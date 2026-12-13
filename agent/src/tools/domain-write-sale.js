@@ -186,7 +186,8 @@ export function createSaleWriteTools() {
           operatorName: actor?.realName || actor?.username || '',
           grandTotalCents: totalCents,
           sections: [{
-            title: '销售草稿',
+            title: '销售订单',
+            remark: payload.remark || '',
             counterpartyLabel: '客户',
             counterpartyName: customer?.name || '',
             warehouseName: args.warehouseId ? (whMap.get(Number(args.warehouseId)) || '') : '',

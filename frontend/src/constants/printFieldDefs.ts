@@ -24,7 +24,7 @@ export interface PrintFieldDef {
   defaultColumns?: string[]
 }
 
-/** 单据类字段（type 1–4）——标题 / 分隔线 / 文本字段 / 明细表格 */
+/** 单据类字段（type 1–3）——标题 / 分隔线 / 文本字段 / 明细表格 */
 const DOC_FIELD_DEFS: PrintFieldDef[] = [
   // 标题 / 分隔
   { key: 'title', label: '大标题', type: 'title', defaultW: 160, defaultH: 10 },
@@ -205,7 +205,7 @@ export const DOC_PREVIEW_PARTIES = {
   remark: '按品类分箱，五金件单独包装。',
 }
 
-/** 没有可用单据时的排版样例（type 1–4）。 */
+/** 没有可用单据时的排版样例（type 1–3）。 */
 export const DOC_PREVIEW_SAMPLE: Record<string, string> = {
   title: '销售订单',
   orderNo: 'SL-DEMO-001',

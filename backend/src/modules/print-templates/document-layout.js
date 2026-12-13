@@ -23,7 +23,7 @@ const schema = z.object({
   margins: z.object({ top: dimension, bottom: dimension, left: dimension, right: dimension }).strict().optional(),
 }).strict()
 
-function validateDocumentLayout(layout) {
+function validateDocumentLayout(layout, paperSize = 'A4') {
   const invalid = () => new AppError('单据模板格式或大小超限：最多 128 个元素、每表 10 列、64 KiB，请精简模板', 400, 'PRINT_DOCUMENT_LAYOUT_INVALID')
   if (!layout || !Array.isArray(layout.elements) || layout.elements.length > MAX_DOCUMENT_ELEMENTS) throw invalid()
   for (const el of layout.elements) {
@@ -32,6 +32,12 @@ function validateDocumentLayout(layout) {
   const parsed = schema.safeParse(layout)
   if (!parsed.success) throw invalid()
   if (new Set(layout.elements.map(e => e.id)).size !== layout.elements.length || layout.elements.filter(e => e.type === 'table').length > 1) throw invalid()
+  const [width, height] = { A4: [210, 297], A5: [148, 210], A6: [105, 148] }[paperSize] || []
+  if (!width || !layout.elements.some(el =>
+    el.width > 0 && el.height > 0 && el.x < width && el.y < height &&
+    (el.type === 'table' || (el.type === 'title' && el.label.trim()) ||
+      (['text', 'title'].includes(el.type) && el.fieldKey.trim()))
+  )) throw new AppError('请在纸面上保留标题、文字字段或商品明细，不能保存空白单据', 400, 'PRINT_DOCUMENT_LAYOUT_INVALID')
   if (Buffer.byteLength(JSON.stringify(parsed.data), 'utf8') > MAX_DOCUMENT_LAYOUT_BYTES) throw invalid()
   return parsed.data
 }

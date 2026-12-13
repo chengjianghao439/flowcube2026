@@ -581,9 +581,7 @@ async function main() {
       }
     })
 
-    // ── B2-S4 模板保存即生效（真实 POST）：is_default=1 且实际渲染使用新布局 ──────
-    await check('新建 type=11 模板后自动成为该类型默认，且实际标签渲染使用新布局', async () => {
-      // 先记录**既有** type 11 默认，收尾时恢复（不得把他人默认清零留空）
+    await check('新建取货模板不覆盖已有默认，明确切换后实际标签使用新布局', async () => {
       const priorDefaults = await dbQuery(pool, 'SELECT id FROM print_templates WHERE type=11 AND is_default=1')
       const priorDefaultId = priorDefaults.length ? Number(priorDefaults[0].id) : null
 
@@ -601,20 +599,21 @@ async function main() {
       try {
         const rows = await dbQuery(pool, 'SELECT is_default, type FROM print_templates WHERE id=?', [tplId])
         assert.equal(Number(rows[0].type), 11, '模板类型应为 11')
-        assert.equal(Number(rows[0].is_default), 1, '保存后应自动成为该类型默认（type 11 也要自动设默认）')
-
-        // 「保存成功但实际打印没变」是本次要防的缺陷：直接验证**实际渲染**用的是新布局
+        assert.equal(Number(rows[0].is_default), priorDefaultId ? 0 : 1)
+        const selected = await http.post(`/api/print-templates/${tplId}/default`, { token })
+        assert.ok(selected.ok, '应能手动切换默认取货模板')
         const tpl = require('../backend/src/modules/print-jobs/labelZplTemplate')
         const zpl = await tpl.getLabelZplFromDefaultTemplate(11, { container_code: 'I000001', qty: '5' })
         assert.ok(zpl && String(zpl).includes('REG-CHECK'), '实际渲染应使用刚保存的布局')
       } finally {
-        // 清理本用例模板走**合法 DELETE API**（不物理删、不越权）
-        const del = await http.delete(`/api/print-templates/${tplId}`, { token })
-        if (!del.ok) { failed++; console.error(`[FAIL] 清理模板 ${tplId} 失败：${del.status} ${JSON.stringify(del.data).slice(0, 120)}`) }
-        // 恢复**既有** type 11 默认（若有）：保存新模板会把它清零，必须还原，不能留空
         if (priorDefaultId) {
           const back = await http.post(`/api/print-templates/${priorDefaultId}/default`, { token })
-          if (!back.ok) { failed++; console.error(`[FAIL] 恢复既有默认 ${priorDefaultId} 失败：${back.status}`) }
+          assert.ok(back.ok, '恢复原默认模板失败')
+          const del = await http.delete(`/api/print-templates/${tplId}`, { token })
+          assert.ok(del.ok, '移除本轮测试模板失败')
+        } else {
+          // 仅回收本用例创建的孤立测试行，业务接口严禁删除最后一个默认。
+          await pool.query('DELETE FROM print_templates WHERE id=? AND type=11', [tplId])
         }
       }
     })

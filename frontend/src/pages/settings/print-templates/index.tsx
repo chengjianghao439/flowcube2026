@@ -18,8 +18,8 @@ import { EmptyState } from '@/components/shared/EmptyState'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { formatDisplayDateTime } from '@/lib/dateTime'
 import type { TableColumn } from '@/types'
-import { getPrintTemplateListApi, setDefaultPrintTemplateApi, deletePrintTemplateApi } from '@/api/print-templates'
-import type { PrintTemplate } from '@/types/print-template'
+import { getPrintTemplateListApi, setDefaultPrintTemplateApi, deletePrintTemplateApi, updatePrintTemplateApi } from '@/api/print-templates'
+import type { TemplateListItem, InvalidPrintTemplate } from '@/types/print-template'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
 
@@ -29,32 +29,58 @@ export default function PrintTemplatesPage() {
   const qc = useQueryClient()
   const navigate = useNavigate()
   const { addTab } = useWorkspaceStore()
-  const [deleteTarget, setDeleteTarget] = useState<PrintTemplate | null>(null)
+  const [deleteTarget, setDeleteTarget] = useState<TemplateListItem | null>(null)
+  const [repairTarget, setRepairTarget] = useState<InvalidPrintTemplate | null>(null)
 
   const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: ['print-templates'],
-    queryFn: () => getPrintTemplateListApi().then(r => r ?? []),
+    queryFn: ({ signal }) => getPrintTemplateListApi(undefined, signal),
   })
 
   function invalidate() { qc.invalidateQueries({ queryKey: ['print-templates'] }) }
 
+  function checkManage() {
+    if (!can(PERMISSIONS.PRINT_TEMPLATE_MANAGE)) throw new Error('没有管理打印模板权限')
+  }
+  function onError(error: Error) {
+    toast.error(error.message || '模板操作失败，请重试')
+    setDeleteTarget(null)
+    setRepairTarget(null)
+    invalidate()
+  }
+
   const setDefaultMut = useMutation({
-    mutationFn: (id: number) => {
-      if (!can(PERMISSIONS.PRINT_TEMPLATE_MANAGE)) throw new Error('没有管理打印模板权限')
-      return setDefaultPrintTemplateApi(id)
+    mutationFn: (row: TemplateListItem) => {
+      checkManage()
+      return setDefaultPrintTemplateApi(row)
     },
     onSuccess: () => { toast.success('已设为默认模板'); invalidate() },
-    onError: (e: Error) => toast.error(e.message || '设为默认失败'),
+    onError,
   })
 
   const deleteMut = useMutation({
-    mutationFn: (id: number) => {
-      if (!can(PERMISSIONS.PRINT_TEMPLATE_MANAGE)) throw new Error('没有管理打印模板权限')
-      return deletePrintTemplateApi(id, { skipGlobalError: true })
+    mutationFn: (row: TemplateListItem) => {
+      checkManage()
+      return deletePrintTemplateApi(row)
     },
     onSuccess: () => { toast.success('已删除'); setDeleteTarget(null); invalidate() },
-    onError: () => toast.error('删除失败'),
+    onError,
   })
+
+  const repairMut = useMutation({
+    mutationFn: ({ id, name, type, revision }: InvalidPrintTemplate) => {
+      checkManage()
+      return updatePrintTemplateApi({ id, name, type, revision, repair: true })
+    },
+    onSuccess: (_, row) => {
+      setRepairTarget(null)
+      toast.success('已恢复出厂布局')
+      qc.invalidateQueries({ queryKey: ['print-template', String(row.id)] })
+      invalidate()
+    },
+    onError,
+  })
+  const busy = setDefaultMut.isPending || deleteMut.isPending || repairMut.isPending
 
   function goToNew() {
     if (!can(PERMISSIONS.PRINT_TEMPLATE_MANAGE)) return
@@ -62,14 +88,19 @@ export default function PrintTemplatesPage() {
     navigate('/settings/print-templates/new')
   }
 
-  function goToEdit(tpl: PrintTemplate) {
+  function goToEdit(tpl: TemplateListItem) {
     const path = `/settings/print-templates/${tpl.id}`
     addTab({ key: path, title: `${canManage ? '编辑' : '查看'}模板 #${tpl.id}`, path })
     navigate(path)
   }
 
-  const columns: TableColumn<PrintTemplate>[] = [
-    { key: 'name', title: '模板名称', width: 300, render: (_, row) => <span className="break-words font-medium">{row.name}</span> },
+  const columns: TableColumn<TemplateListItem>[] = [
+    { key: 'name', title: '模板名称', width: 300, render: (_, row) => (
+      <div className="break-words">
+        <span className="font-medium">{row.name}</span>
+        {row.invalidReason && <p className="text-xs text-destructive-ink">需修复 · {row.invalidReason}</p>}
+      </div>
+    ) },
     { key: 'typeName',  title: '类型', width: 160,
       render: (_, row) => row.typeName || String(row.type) },
     { key: 'isDefault', title: '默认', width: 80,
@@ -78,17 +109,23 @@ export default function PrintTemplatesPage() {
       render: v => <span className="tabular-nums">{formatDisplayDateTime(v)}</span> },
     {
       key: 'id', title: '操作', width: 120,
-      render: (_, row) => canManage ? (
-        <TableActionsMenu
-          primaryLabel="编辑"
+      render: (_, row) => {
+        if (!canManage) return <Button size="sm" variant="outline" disabled={!!row.invalidReason} onClick={() => goToEdit(row)}>查看</Button>
+        const alternative = data?.some(t => t.id !== row.id && t.type === row.type && !t.invalidReason)
+        const blocked = !alternative ? '需保留可用模板' : row.isDefault ? '请先切换默认' : ''
+        return <TableActionsMenu
+          rowLabel={row.name}
+          primaryLabel={row.invalidReason ? '修复' : '编辑'}
           primaryVariant="outline"
-          onPrimaryClick={() => goToEdit(row)}
+          primaryDisabled={busy}
+          onPrimaryClick={() => row.invalidReason !== undefined ? setRepairTarget(row) : goToEdit(row)}
           items={[
-            ...(!row.isDefault ? [{ label: '设为默认', onClick: () => setDefaultMut.mutate(row.id) }] : []),
-            { label: '删除', destructive: true, afterMenuClose: true, onClick: () => setDeleteTarget(row) },
+            ...(!row.isDefault && !row.invalidReason ? [{ label: '设为默认', onClick: () => setDefaultMut.mutate(row) }] : []),
+            { label: blocked ? `删除（${blocked}）` : '删除', disabled: !!blocked, destructive: !blocked,
+              afterMenuClose: true, onClick: () => setDeleteTarget(row) },
           ]}
         />
-      ) : <Button size="sm" variant="outline" onClick={() => goToEdit(row)}>查看</Button>,
+      },
     },
   ]
 
@@ -113,13 +150,24 @@ export default function PrintTemplatesPage() {
       {!isError && !isLoading && data && <ListSummary total={data.length} unit="个模板" />}
 
       <ConfirmDialog
+        open={!!repairTarget && canManage}
+        title="恢复出厂布局"
+        description={`将「${repairTarget?.name}」的纸张和版式恢复为出厂设置。原布局会被覆盖，其他模板不受影响。`}
+        variant="destructive"
+        confirmText="确认恢复"
+        loading={repairMut.isPending}
+        onConfirm={() => { if (repairTarget) repairMut.mutate(repairTarget) }}
+        onCancel={() => setRepairTarget(null)}
+      />
+
+      <ConfirmDialog
         open={!!deleteTarget && canManage}
         title="删除模板"
         description={`确认删除模板「${deleteTarget?.name}」？`}
         variant="destructive"
         confirmText="确认删除"
         loading={deleteMut.isPending}
-        onConfirm={() => { if (deleteTarget) deleteMut.mutate(deleteTarget.id) }}
+        onConfirm={() => { if (deleteTarget) deleteMut.mutate(deleteTarget) }}
         onCancel={() => setDeleteTarget(null)}
       />
     </div>

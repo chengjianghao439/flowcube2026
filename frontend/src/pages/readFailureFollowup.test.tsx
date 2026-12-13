@@ -22,8 +22,18 @@ test.each(scenarios)('$name 首载失败显示原错误，重试恢复空态；�
  s.query.mockRejectedValue(new Error('原读取错误'))
  await page(s.Component, async host => {
   await vi.waitFor(() => expect(host.textContent).toContain('原读取错误')); expect(host.textContent).not.toContain('暂无'); expect(host.textContent).not.toMatch(/共\s*0/)
-  const retry = [...host.querySelectorAll('button')].find(b => b.textContent === '重试')!; expect(retry).toBeTruthy(); const params = s.query.mock.calls.at(-1)
-  s.query.mockResolvedValue(s.empty); await act(async () => retry.click()); await vi.waitFor(() => expect(host.textContent).toContain('暂无')); expect(s.query.mock.calls.at(-1)).toEqual(params)
+  const retry = [...host.querySelectorAll('button')].find(b => b.textContent === '重试')!
+  expect(retry).toBeTruthy()
+  const [params, firstSignal] = s.query.mock.calls.at(-1)!
+  s.query.mockResolvedValue(s.empty)
+  await act(async () => retry.click())
+  await vi.waitFor(() => expect(host.textContent).toContain('暂无'))
+  const [retryParams, retrySignal] = s.query.mock.calls.at(-1)!
+  expect(retryParams).toEqual(params)
+  expect(firstSignal).toBeInstanceOf(AbortSignal)
+  expect(retrySignal).toBeInstanceOf(AbortSignal)
+  expect(retrySignal).not.toBe(firstSignal)
+  expect(retrySignal.aborted).toBe(false)
  })
 })
 test.each(scenarios)('$name 缓存重取失败隐去旧表和旧汇总', async s => {

@@ -16,6 +16,8 @@ import { useAuthStore } from './authStore'
 
 interface PendingConfirm {
   message: string
+  confirmText: string
+  destructive: boolean
   onConfirm: () => void
   onCancel: () => void
 }
@@ -56,7 +58,7 @@ interface DirtyGuardState {
    * 触发确认弹窗。
    * onConfirm / onCancel 在用户点击后由 resolveConfirm 回调。
    */
-  showConfirm: (message: string, onConfirm: () => void, onCancel?: () => void) => void
+  showConfirm: (message: string, onConfirm: () => void, onCancel?: () => void, action?: 'discard' | 'leave') => void
 
   /** 由 DirtyGuardDialog 调用：ok=true 执行 onConfirm，否则执行 onCancel */
   resolveConfirm: (ok: boolean) => void
@@ -89,7 +91,9 @@ export const useDirtyGuardStore = create<DirtyGuardState>((set, get) => ({
 
   hasAnyDirtyIn: (paths) => paths.some(get().isTabDirty),
 
-  showConfirm: (message, onConfirm, onCancel = () => {}) => {
+  showConfirm: (message, onConfirm, onCancel = () => {}, action = 'discard') => {
+    // 后退只切换工作区页面，仍然打开的页签会保留输入。
+    const confirmText = action === 'leave' ? '离开此页' : '放弃本次修改'
     if (
       isElectronRuntime() &&
       typeof window !== 'undefined' &&
@@ -107,7 +111,7 @@ export const useDirtyGuardStore = create<DirtyGuardState>((set, get) => ({
           type: 'question',
           title: '离开确认',
           message,
-          buttons: ['放弃本次修改', '继续编辑'],
+          buttons: [confirmText, '继续编辑'],
           defaultId: 1,
           cancelId: 1,
           noLink: true,
@@ -116,7 +120,7 @@ export const useDirtyGuardStore = create<DirtyGuardState>((set, get) => ({
         .catch(() => settle(false))
       return
     }
-    set({ pendingConfirm: { message, onConfirm, onCancel } })
+    set({ pendingConfirm: { message, confirmText, destructive: action === 'discard', onConfirm, onCancel } })
   },
 
   resolveConfirm: (ok) => {

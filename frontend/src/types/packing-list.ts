@@ -35,26 +35,6 @@ export interface PackingListBox {
   items: PackingListBoxItem[]
 }
 
-export interface PackingListSkuBoxDistribution {
-  boxNo: number
-  batchNo: number
-  batchLabel: string
-  barcode: string
-  qty: number
-}
-
-export interface PackingListSkuSummary {
-  productId: number
-  productCode: string
-  productName: string
-  articleNumber: string | null
-  spec: string | null
-  color: string | null
-  unit: string
-  totalQty: number
-  boxes: PackingListSkuBoxDistribution[]
-}
-
 export interface PackingListShippedTask {
   taskId: number
   taskNo: string
@@ -121,7 +101,6 @@ export interface SalePackingList {
   batches: PackingListBatch[]
   selectedTaskId: number | null
   packages: PackingListBox[]
-  skuSummary: PackingListSkuSummary[]
   unshippedItems: PackingListUnshippedItem[]
   summary: {
     totalBoxes: number

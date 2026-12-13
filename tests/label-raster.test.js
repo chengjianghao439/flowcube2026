@@ -8,6 +8,12 @@ const barcode = { id: 'b', type: 'barcode', fieldKey: 'code', x: 3, y: 15, width
 const layout = { canvasWidthMm: 75, canvasHeightMm: 50, elements: [text, barcode] }
 
 test('raster renderer is available', () => assert.equal(typeof renderLabel, 'function'))
+test('标签字段缺失或类型错误时，即使没有样本内容也拒绝无效元素', () => {
+  for (const field of [{ ...barcode, fieldKey: '' }, { ...text, label: {} }, { ...text, fieldKey: {} }]) {
+    assert.throws(() => renderLabel({ layout: { ...layout, elements: [field] }, data: {} }),
+      e => e.code === 'LABEL_RENDER_INVALID')
+  }
+})
 for (const dpi of [203, 300]) test(`${dpi} DPI: preview PNG matches every ZPL graphic pixel including Chinese and barcode`, async () => {
   const r = renderLabel({ layout: { ...layout, dpi }, data: { name: '极序 中文标签 ¥12.50', code: 'SP000001' } })
   assert.equal(r.widthDots, Math.round(75 * dpi / 25.4))

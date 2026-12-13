@@ -1,5 +1,5 @@
 export type PaperSize = 'A4' | 'A5' | 'A6' | 'thermal80' | 'thermal75' | 'thermal58'
-export type TemplateType = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11
+export type TemplateType = 1 | 2 | 3 | 5 | 6 | 7 | 8 | 9 | 10 | 11
 
 export interface TemplateElement {
   id: string
@@ -73,6 +73,8 @@ export function isZplTemplateLayout(layout: TemplateLayout | unknown): layout is
 
 export interface PrintTemplate {
   id: number
+  revision: string
+  invalidReason?: never
   name: string
   type: TemplateType
   typeName: string
@@ -91,6 +93,13 @@ export interface CreateTemplateParams {
   layout: TemplateLayout
 }
 
-export interface UpdateTemplateParams extends CreateTemplateParams {
-  id: number
+export type InvalidPrintTemplate = Omit<PrintTemplate, 'layout' | 'invalidReason'> & {
+  invalidReason: string
+  layout?: never
 }
+
+export type TemplateListItem = PrintTemplate | InvalidPrintTemplate
+export type UpdateTemplateParams = Pick<PrintTemplate, 'id' | 'type' | 'name' | 'revision'> & (
+  | Pick<CreateTemplateParams, 'layout' | 'paperSize'>
+  | { layout?: never; paperSize?: never; repair?: true }
+)

@@ -18,6 +18,10 @@ const bootstrapSql = fs.readFileSync(path.join(root, 'backend/src/database/boots
 const exec = promisify(execFile)
 const json = value => typeof value === 'string' ? JSON.parse(value) : value
 const { builtinLayout } = require('../backend/src/modules/print-templates/builtin-layouts')
+// 旧编号 4 不再提供在线版式。用 354 的出厂快照核对升级链，避免把旧模板带回新建入口。
+const taskSnapshot = JSON.parse(fs.readFileSync(path.join(root, 'backend/src/database/354_print_unified_a4_documents.sql'), 'utf8')
+  .match(/SET layout_json = CAST\('([^']+)' AS JSON\), updated_at = updated_at\s+WHERE type = 4 /)[1])
+const retireTaskTemplate = '355_retire_warehouse_task_print_template.sql'
 
 // Only the database boundary is supplied. Parse/validation/formatting are the
 // actual service implementation, on this test's freshly bootstrapped schema.
@@ -65,7 +69,9 @@ test('真实新库CLI走001—295及新SQL后正常执行严格296，核对既�
   assert.match(result.stdout, /新库初始化完成/)
   const templates = printModule('modules/print-templates/print-templates.service.js', conn)
   const list = await templates.findAll()
-  for (let type = 1; type <= 11; type++) {
+  assert.equal(list.some(item => item.type === 4), false)
+  assert.equal((await conn.query('SELECT id FROM print_templates WHERE type=4'))[0].length, 0)
+  for (const type of [1, 2, 3, 5, 6, 7, 8, 9, 10, 11]) {
     const defaults = list.filter(item => item.type === type && item.isDefault)
     assert.equal(defaults.length, 1, `模板 ${type} 默认值唯一`)
     assert.deepEqual(json(defaults[0].layout), builtinLayout(type), `模板 ${type} 与画布和打印端一致`)
@@ -178,6 +184,27 @@ test('从342升级时仅撤销未封和作废箱的旧标签，保留已领取�
   assert.deepEqual(await read(), after)
 }))
 
+test('无模板的空库并发保存首批模板，只有一个默认且不能删除最后一张', async () => schema(async ({ conn, name }) => {
+  const file = '020_print_templates.sql'
+  await executeMigrationStatements(conn, fs.readFileSync(path.join(root, 'backend/src/database', file), 'utf8'), file)
+  const db = mysql.createPool({ ...validateTestEnvironment(), database: name, connectionLimit: 4 })
+  try {
+    const templates = printModule('modules/print-templates/print-templates.service.js', db)
+    const clients = await Promise.all(Array.from({ length: 4 }, () => db.getConnection()))
+    clients.forEach(c => c.release())
+    const results = await Promise.allSettled(clients.map((_, i) =>
+      templates.create({ type: 8, name: `商品标签${i}`, layout: builtinLayout(8) })))
+    for (const result of results) if (result.status === 'rejected') throw result.reason
+    const [rows] = await db.query('SELECT id,is_default FROM print_templates WHERE type=8')
+    assert.equal(rows.length, clients.length)
+    assert.equal(rows.filter(r => r.is_default).length, 1)
+    const selected = rows.find(r => r.is_default)
+    for (const row of rows) if (!row.is_default) await templates.remove(row.id)
+    await assert.rejects(templates.remove(selected.id), err => err.code === 'PRINT_TEMPLATE_LAST_REQUIRED')
+    assert.equal((await templates.findById(selected.id)).isDefault, true)
+  } finally { await db.end() }
+}))
+
 test('350 至 354 逐项核对旧出厂模板，保留自定义布局、非默认选择和原始 ZPL，重放不改动', async () => schema(async ({ conn }) => {
   async function run(file) {
     await executeMigrationStatements(conn, fs.readFileSync(path.join(root, 'backend/src/database', file), 'utf8'), file)
@@ -269,7 +296,7 @@ test('352 仅把原样的公司标识单据更新为可维护的公司抬头，�
   await run(migration)
   assert.deepEqual(await read(), after)
   await run('354_print_unified_a4_documents.sql')
-  assert.deepEqual(json((await read()).find(row => row.id === task.id).layout_json), builtinLayout(4))
+  assert.deepEqual(json((await read()).find(row => row.id === task.id).layout_json), taskSnapshot)
 }))
 
 test('353 只调整未编辑的默认 A4 销售单，保留其它单据、修改时间和用户版式，重放无变化', async () => schema(async ({ conn }) => {
@@ -303,7 +330,7 @@ test('353 只调整未编辑的默认 A4 销售单，保留其它单据、修改
   assert.deepEqual(json((await read()).find(row => row.id === sale.id).layout_json), builtinLayout(1))
 }))
 
-test('354 只更新完整匹配的四种默认 A4 模板，不影响标签或手改模板，重复执行无变化', async () => schema(async ({ conn }) => {
+test('354 仅更新出厂 A4，355 仅移除原装仓库任务单，保留手工布局和其它模板并支持重放', async () => schema(async ({ conn }) => {
   const run = file => executeMigrationStatements(conn, fs.readFileSync(path.join(root, 'backend/src/database', file), 'utf8'), file)
   for (const file of ['020_print_templates.sql', '079_seed_default_print_templates.sql', '214_seed_location_label_template.sql',
     '219_print_spec_label_rename.sql', '297_fix_builtin_product_label_layout.sql', '350_refresh_builtin_print_templates.sql',
@@ -327,9 +354,26 @@ test('354 只更新完整匹配的四种默认 A4 模板，不影响标签或手
   const after = await read()
   const originalIds = new Set(defaults.map(row => row.id))
   assert.deepEqual(after.map(row => ({ ...row, layout_json: json(row.layout_json) })),
-    before.map(row => ({ ...row, layout_json: originalIds.has(row.id) ? builtinLayout(row.type) : json(row.layout_json) })))
+    before.map(row => ({ ...row, layout_json: originalIds.has(row.id) ? (row.type === 4 ? taskSnapshot : builtinLayout(row.type)) : json(row.layout_json) })))
   await run(migration)
   assert.deepEqual(await read(), after)
+
+  const task = defaults.find(row => row.type === 4)
+  // 对 354 当前版式另做单维度变体，验证每个条件都不可缺少。
+  const users = [{ name: task.name + ' ' }, { paper: 'A5' }, { author: 'qa' }, { active: 0 },
+    { layout: { ...taskSnapshot, margins: { ...taskSnapshot.margins, top: 15 } } }]
+  await conn.query('INSERT INTO print_templates (name,type,paper_size,layout_json,is_default,created_by) VALUES ?', [
+    users.map(change => [change.name ?? task.name, 4, change.paper ?? task.paper_size,
+      JSON.stringify(change.layout ?? taskSnapshot), change.active ?? 1, change.author ?? null]),
+  ])
+  const keep = (await read()).filter(row => row.id !== task.id)
+  for (let pass = 0; pass < 2; pass++) {
+    await run(retireTaskTemplate)
+    assert.deepEqual(await read(), keep)
+  }
+  const templates = printModule('modules/print-templates/print-templates.service.js', conn)
+  assert.ok((await templates.findAll()).every(t => t.type !== 4))
+  await assert.rejects(templates.findById(keep.find(row => row.type === 4).id), err => err.statusCode === 404)
 }))
 
 test('297只修复219造成的完整已知内置种子，保留自定义/未知/截断布局与默认选择，重放无变化', async () => schema(async ({ conn }) => {
@@ -371,12 +415,23 @@ test('297只修复219造成的完整已知内置种子，保留自定义/未知/
   }
   await executeMigrationStatements(conn, repairSql, '297_fix_builtin_product_label_layout.sql')
   assert.deepEqual((await conn.query('SELECT * FROM print_templates ORDER BY id'))[0], after)
-  // Unknown invalid layouts remain explicit failures; listing validation is not relaxed.
+  // 异常行只暴露可管理的元数据，读取原布局仍逐张拒绝。列表读取不能改动历史行。
   const templates = printModule('modules/print-templates/print-templates.service.js', conn)
   const fixed = await templates.findById(target.id)
   assert.equal(fixed.isDefault, false)
   assert.equal(fixed.layout.elements.find(e => e.fieldKey === 'spec').label, '型号')
-  await assert.rejects(templates.findAll(), /标签模板须使用画布布局/)
+  const list = await templates.findAll()
+  const invalidRows = after.filter(row => typeof json(row.layout_json)?.elements === 'string' && row.type !== 4)
+  assert.ok(invalidRows.length >= 7)
+  assert.ok(list.some(t => t.id === target.id && t.layout && !t.isDefault))
+  assert.ok(list.some(t => t.name === '员工默认标签' && t.isDefault && t.layout))
+  for (const bad of invalidRows) {
+    const item = list.find(t => t.id === bad.id)
+    assert.ok(item?.invalidReason && item.revision)
+    assert.equal(item.layout, undefined)
+    await assert.rejects(templates.findById(bad.id), /标签模板须使用画布布局/)
+  }
+  assert.deepEqual((await conn.query('SELECT * FROM print_templates ORDER BY id'))[0], after)
 }))
 
 for (const [kind, sql] of [

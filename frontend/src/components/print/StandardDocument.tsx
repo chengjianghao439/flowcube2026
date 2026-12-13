@@ -1,3 +1,4 @@
+import { documentTitle } from './printPaper'
 import { TABLE_COLUMN_OPTIONS } from '@/constants/printFieldDefs'
 import type { PreviewTableRow } from '@/lib/printTemplatePreview'
 import type { TemplateElement } from '@/types/print-template'
@@ -49,10 +50,9 @@ export function StandardField({ el, data, pxPerMm }: FieldProps) {
   if (receipt && el.fieldKey === 'totalAmount') return null
   if (el.fieldKey === 'operator' && el.labelStyle === 'inline' && !data.operator) return null
   const label = el.fieldKey === 'returnParty' && el.label === '往来单位' ? data.returnPartyLabel
-    : el.fieldKey === 'customerName' && el.label === '客户名称' ? data.taskPartyLabel
     : el.fieldKey === 'totalAmount' && el.label === '退货金额' ? data.returnAmountLabel : undefined
   const field = label ? { ...el, label } : el
-  const value = data[el.fieldKey] || (el.type === 'title' ? el.label : '')
+  const value = el.type === 'title' ? documentTitle(el, data) : data[el.fieldKey] || ''
   return <PartyPrintText el={field} value={value} scale={scale} style={base} />
 }
 
@@ -87,10 +87,13 @@ export function StandardTable({ el, rows, pxPerMm, data, footer, onColumnResizeS
   const share = flexible && known < el.width ? (el.width - known) / flexible : el.width / Math.max(1, cols.length)
   const total = known + flexible * share || el.width
   const wrap = el.tableRowWrap !== false
+  // 换小纸时字号有下限。两字窄列优先让出左右留白，防止表头和三位序号折行。
+  const narrow = (key: string) => (key === '#' || key === 'unit') &&
+    (widths[key] || share) / total * el.width < el.fontSize * 25.4 / 72 * 2.65
   const cellStyle = (key: string, index: number): React.CSSProperties => ({
     textAlign: ['qty', 'price', 'amount'].includes(key) ? 'right' : ['#', 'unit', 'color'].includes(key) ? 'center' : 'left',
-    verticalAlign: 'middle', paddingBlock: '0.36em', paddingLeft: index ? '0.34em' : 0,
-    paddingRight: index + 1 === cols.length ? '0.64em' : '0.34em',
+    verticalAlign: 'middle', paddingBlock: '0.36em', paddingLeft: index && !narrow(key) ? '0.34em' : 0,
+    paddingRight: narrow(key) ? 0 : index + 1 === cols.length ? '0.64em' : '0.34em',
     whiteSpace: wrap ? 'normal' : 'nowrap', overflowWrap: 'anywhere',
   })
   const bottomLine = `${Math.max(1, 0.34 * pxPerMm)}px solid #333`
@@ -125,7 +128,7 @@ export function StandardTable({ el, rows, pxPerMm, data, footer, onColumnResizeS
         <tr style={{ backgroundColor: '#dedede', color: '#111', borderTop: '1px solid #333',
           borderBottom: '1px solid #777', breakInside: 'avoid' }}>
           {cols.map((k, i) => (
-            <th key={k} style={{ ...cellStyle(k, i), position: 'relative', fontSize: '0.93em', fontWeight: 600, height: '2.85em' }}>
+            <th key={k} style={{ ...cellStyle(k, i), position: 'relative', fontSize: narrow(k) ? '0.86em' : '0.93em', fontWeight: 600, height: '2.85em' }}>
               {receipt && k === 'qty' ? '应到数量' : k === 'price' && data.returnPriceLabel ? data.returnPriceLabel : columnLabels.get(k) ?? k}
               {onColumnResizeStart && i < cols.length - 1 && (
                 <span className="absolute top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-primary/30"

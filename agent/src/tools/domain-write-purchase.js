@@ -169,7 +169,9 @@ export function createPurchaseWriteTools() {
             operatorName: actor?.realName || actor?.username || '',
             grandTotalCents: totalCents,
             sections: [{
-              title: '采购草稿',
+              title: '采购订单',
+              expectedDate: payload.expectedDate || '',
+              remark: payload.remark || '',
               counterpartyLabel: '供应商',
               counterpartyName: supplier?.name || '',
               warehouseName: whName,

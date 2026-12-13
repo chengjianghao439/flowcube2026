@@ -158,18 +158,28 @@ test('Wave1: sale.create_draft / purchase.create_draft / order.habit_check 均�
     },
   };
 
-  await registry.get('sale.create_draft').preflight(client, {
+  const sale = await registry.get('sale.create_draft').preflight(client, {
     customerId: 12,
     warehouseId: 1,
     carrierName: '顺丰',
+    remark: '按箱分装',
     items: [{ productId: 56, qty: 2 }],
   }, actor);
 
-  await registry.get('purchase.create_draft').preflight(client, {
+  assert.equal(sale.exportModel.sections[0].title, '销售订单');
+  assert.equal(sale.exportModel.sections[0].remark, '按箱分装');
+
+  const purchase = await registry.get('purchase.create_draft').preflight(client, {
     supplierId: 34,
     warehouseId: 1,
+    expectedDate: '2026-12-20',
+    remark: '核对型号',
     items: [{ productId: 56, qty: 3 }],
   }, actor);
+
+  assert.equal(purchase.exportModel.sections[0].title, '采购订单');
+  assert.equal(purchase.exportModel.sections[0].remark, '核对型号');
+  assert.equal(purchase.exportModel.sections[0].expectedDate, '2026-12-20');
 
   await registry.get('order.habit_check').run(client, {
     orderType: 'sale',

@@ -11,25 +11,28 @@ import { SectionVisibilityContext } from '@/components/layout/SectionVisibilityC
 import { TabPathContext } from '@/components/layout/TabPathContext'
 import { DEFAULT_LABEL_ELEMENTS, DOC_PREVIEW_PARTIES, documentFieldDefs } from '@/constants/printFieldDefs'
 import { defaultPreviewElements } from '@/lib/printTemplatePreview'
+import { useWorkspaceStore } from '@/store/workspaceStore'
+import { _registerConfirmFn, type ConfirmOptions } from '@/lib/confirm'
 import { useDirtyGuardStore } from '@/store/dirtyGuardStore'
-import { canvasHitAreas, mkElement } from './components/editorUtils'
+import { canvasHitAreas, mkElement, TEMPLATE_TYPES } from './components/editorUtils'
 import PrintTemplateEditor from './editor'
 
-const mocks = vi.hoisted(() => ({ detail: vi.fn(), sample: vi.fn(), save: vi.fn(), logo: vi.fn(), company: vi.fn(), generation: 1, permissions: ['print.template.manage'] }))
-vi.mock('@/api/print-templates', () => ({ getPrintCompanyInfoApi: mocks.company, getPrintTemplateDetailApi: mocks.detail, getPrintTemplatePreviewApi: mocks.sample, updatePrintTemplateApi: mocks.save, createPrintTemplateApi: mocks.save, renderLabelPreviewApi: async () => ({ imageDataUrl: 'data:image/png;base64,AA' }) }))
+const mocks = vi.hoisted(() => ({ detail: vi.fn(), sample: vi.fn(), save: vi.fn(), raster: vi.fn(), logo: vi.fn(), company: vi.fn(), generation: 1, permissions: ['print.template.manage'] }))
+vi.mock('@/api/print-templates', () => ({ getPrintCompanyInfoApi: mocks.company, getPrintTemplateDetailApi: mocks.detail, getPrintTemplatePreviewApi: mocks.sample, updatePrintTemplateApi: mocks.save, createPrintTemplateApi: mocks.save, renderLabelPreviewApi: mocks.raster }))
 vi.mock('@/api/settings', () => ({ getLogoApi: mocks.logo }))
 vi.mock('@/store/authStore', () => ({ useAuthStore: (select: (s: { sessionGeneration: number; isAuthenticated: boolean; user: { roleId: number; permissions: string[] } }) => unknown) => select({ sessionGeneration: mocks.generation, isAuthenticated: true, user: { roleId: 5, permissions: mocks.permissions } }) }))
 vi.mock('@/lib/toast', () => ({ toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn() } }))
 let root: Root
 let host: HTMLDivElement
 let qc: QueryClient
-const tpl = { id: 10, type: 8, name: '商品标签', paperSize: 'thermal75', layout: { elements: DEFAULT_LABEL_ELEMENTS[8], canvasWidthMm: 75, canvasHeightMm: 50 } }
+const tpl = { id: 10, revision: 'start', type: 8, name: '商品标签', paperSize: 'thermal75', layout: { elements: DEFAULT_LABEL_ELEMENTS[8], canvasWidthMm: 75, canvasHeightMm: 50 } }
 const real = { type: 8, kind: 'label', sourceLabel: 'REAL-001', data: { product_code: 'REAL-001', product_name: '真实测试商品', spec: '真实型号' } }
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true, ResizeObserver: class { observe() {} disconnect() {} unobserve() {} } })
   mocks.logo.mockReset().mockResolvedValue({ url: '/private-logo.png' })
   mocks.company.mockReset().mockResolvedValue({ companyName: '私有企业抬头' })
-  mocks.generation = 1; mocks.permissions = ['print.template.manage']; mocks.detail.mockReset().mockResolvedValue(tpl); mocks.sample.mockReset().mockResolvedValue(real); mocks.save.mockReset().mockResolvedValue(null)
+  mocks.generation = 1; mocks.permissions = ['print.template.manage']; mocks.detail.mockReset().mockResolvedValue(tpl); mocks.sample.mockReset().mockResolvedValue(real); mocks.save.mockReset().mockResolvedValue({ revision: 'saved' })
+  mocks.raster.mockReset().mockResolvedValue({ imageDataUrl: 'data:image/png;base64,AA' })
   host = document.createElement('div'); document.body.append(host); root = createRoot(host)
   qc = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
 })
@@ -39,7 +42,12 @@ async function render(path = '/settings/print-templates/10', active = true) {
   for (let i = 0; i < 3; i++) await act(async () => { await new Promise(r => setTimeout(r, 20)) })
 }
 function btn(text: string) { return [...host.querySelectorAll('button')].find(b => b.textContent?.trim() === text || b.getAttribute('aria-label') === text)! }
-async function click(text: string) { await act(async () => { btn(text).click() }); await act(async () => { await new Promise(r => setTimeout(r, 20)) }) }
+async function click(text: string) {
+  if (text === '保存' && host.querySelector('.cursor-crosshair [role="status"]')?.textContent?.includes('生成标签')) {
+    await act(async () => { await new Promise(r => setTimeout(r, 250)) })
+  }
+  await act(async () => { btn(text).click() }); await act(async () => { await new Promise(r => setTimeout(r, 20)) })
+}
 
 test.each([tpl, {
   ...tpl, type: 1, paperSize: 'A4', name: '旧销售单', layout: { elements: defaultPreviewElements(1) },
@@ -89,29 +97,24 @@ test('已有 A4 模板加载后按实际画布列宽缩放，手动重置不随�
   expect(mocks.save.mock.calls[0][0]).toMatchObject({ id: 10, type: 1, paperSize: 'A4', layout: { elements: [field] } })
 })
 
-test.each([2, 3, 4] as const)('单据 %i 只提供业务中有来源的字段', async type => {
+test('可选模板只含三类单据及七类标签', () => {
+  expect(TEMPLATE_TYPES.map(option => option.value)).toEqual([1, 2, 3, 5, 6, 7, 8, 9, 10, 11])
+})
+
+test.each([2, 3] as const)('单据 %i 只提供业务中有来源的字段', async type => {
   mocks.detail.mockResolvedValue({ ...tpl, type, paperSize: 'A4', layout: { elements: defaultPreviewElements(type) } })
-  mocks.sample.mockResolvedValue(type === 4 ? { type, kind: 'warehouse-task', sourceLabel: 'WT-1',
-    record: { taskNo: 'WT-1', taskType: 'purchase_return', supplierName: '私有供应商', assignedName: null, items: [] } } : null)
+  mocks.sample.mockResolvedValue(null)
   await render()
   if (host.querySelector('[aria-label="字段列表"]')?.getAttribute('aria-expanded') === 'false') await click('字段列表')
   const palette = Array.from(host.querySelectorAll('button[draggable="true"]'), el => el.textContent)
-  expect(palette).toContain(type === 4 ? '作业人' : '经办人')
+  expect(palette).toContain('经办人')
   expect(palette.join(' ')).not.toMatch(/收货人|联系电话|收货地址|折扣金额|业务员|制单人/)
   if (type === 2) expect(palette).toEqual(expect.arrayContaining(['供应商', '入库仓库', '预计到货']))
   if (type === 3) expect(palette).toContain('往来单位')
-  if (type === 4) {
-    expect(palette.join(' ')).not.toMatch(/金额/)
-    const table = documentFieldDefs(type).find(field => field.type === 'table')!
-    expect(mkElement(table, 10, 10).tableColumns).toEqual(['code', 'name', 'unit', 'qty'])
-    await act(async () => { await userEvent.setup().click(getByRole(host, 'button', { name: /^元素：商品明细（/ })) })
-    expect(host.textContent).not.toMatch(/\+ (?:单价|金额|备注)/)
-    expect(host.querySelector('input[placeholder="如 location_code"]')).toBeNull()
-    await click('预览')
-    const doc = host.querySelector('[data-print-sheet]')!
-    expect(doc.textContent).toContain(`供应商${DOC_PREVIEW_PARTIES.supplierName}`)
-    expect(doc.textContent).not.toMatch(/私有|作业人|客户名称/)
-  }
+  const table = documentFieldDefs(type).find(field => field.type === 'table')!
+  expect(mkElement(table, 10, 10).tableColumns).toEqual(['code', 'name', 'unit', 'qty', 'price', 'amount'])
+  await act(async () => { await userEvent.setup().click(getByRole(host, 'button', { name: /^元素：商品明细（/ })) })
+  expect(host.querySelector('input[placeholder="如 location_code"]')).toBeNull()
 })
 
 test('自定义单据可恢复出厂布局和撤销，预览展示全部明细，没有保存就不改旧模板', async () => {
@@ -355,9 +358,14 @@ test('无真实记录保持原空白布局', async () => {
   expect(host.textContent?.match(/Delete 删除/g)).toHaveLength(1)
   expect(caption.textContent).toContain('毫米')
 })
-test('初始空白但有真实记录时提供可编辑默认字段布局', async () => {
+test('已保存的空画布不能由业务数据悄悄填回，必须主动恢复再保存', async () => {
   mocks.detail.mockResolvedValue({ ...tpl, layout: { elements: [] } })
-  await render(); expect(host.textContent).toContain('真实测试商品'); expect(host.textContent).not.toContain('从左侧拖拽字段到这里')
+  await render()
+  expect(host.textContent).toContain('从左侧拖拽字段到这里')
+  await click('保存')
+  expect(mocks.save).not.toHaveBeenCalled()
+  await click('恢复默认布局')
+  expect(host.textContent).toContain('真实测试商品')
 })
 test('真实记录缺字段不混入假样例', async () => {
   mocks.sample.mockResolvedValue({ ...real, data: { product_code: 'REAL-001', product_name: '真实测试商品' } })
@@ -421,9 +429,9 @@ test('旧类型迟到响应不覆盖新类型', async () => {
   await act(async () => { resolveOld(real) })
   expect(host.textContent).toContain('真实货架'); expect(host.textContent).not.toContain('真实测试商品')
 })
-test('自动提供的布局可以撤销，数据刷新不会重新塞入', async () => {
+test('主动恢复布局可以撤销，数据刷新不会重新塞入', async () => {
   mocks.detail.mockResolvedValue({ ...tpl, layout: { elements: [] } })
-  await render(); expect(host.textContent).toContain('真实测试商品')
+  await render(); await click('恢复默认布局'); expect(host.textContent).toContain('真实测试商品')
   await click('撤销'); expect(host.textContent).toContain('从左侧拖拽字段到这里')
   await act(async () => { await qc.invalidateQueries({ queryKey: ['print-template-preview'] }) })
   expect(host.textContent).toContain('从左侧拖拽字段到这里')
@@ -613,7 +621,7 @@ test('纸宽及独立的画布操作分别撤销，并保留原边界校验', as
 
 test.each([58, 75, 80])('保存 %i mm 预设保持纸型与画布宽度一致', async width => {
   const paperSize = `thermal${width}`
-  mocks.detail.mockResolvedValue({ ...tpl, paperSize, layout: { ...tpl.layout, canvasWidthMm: width } })
+  mocks.detail.mockResolvedValue({ ...tpl, paperSize, layout: { ...tpl.layout, elements: defaultPreviewElements(8, width, 50), canvasWidthMm: width } })
   await render()
   await click('保存')
   expect(mocks.save.mock.calls[0][0]).toMatchObject({ paperSize, layout: { canvasWidthMm: width } })
@@ -721,4 +729,215 @@ test('拖到画布外释放后，下一次空白点选不沿用旧框选范围',
   pointer('pointerdown', 900, 900)
   pointer('pointerup', 900, 900)
   expect(btn('复制选中元素').disabled).toBe(true)
+})
+
+
+test('空库新建就带订单版式，创建后关闭新建页，避免重复保存', async () => {
+  const path = '/settings/print-templates/new'
+  const store = useWorkspaceStore.getState()
+  store.addTab({ key: path, path, title: '新建打印模板' })
+  try {
+    mocks.sample.mockResolvedValue(null)
+    mocks.save.mockResolvedValueOnce({ id: 501 })
+    await render(path)
+    expect(host.querySelectorAll('[aria-label^="元素："]')).toHaveLength(defaultPreviewElements(1).length)
+    expect(btn('撤销').disabled).toBe(true)
+    expect(useDirtyGuardStore.getState().isTabDirty(path)).toBe(false)
+    const user = userEvent.setup()
+    const input = getByRole(host, 'textbox', { name: '模板名称' })
+    await act(async () => { await user.clear(input); await user.type(input, '门店订单') })
+    expect(useWorkspaceStore.getState().tabs.some(t => t.key === path)).toBe(true)
+    await click('保存')
+    expect(mocks.save).toHaveBeenCalledTimes(1)
+    expect(mocks.save.mock.calls[0][0].layout.elements).toEqual(defaultPreviewElements(1))
+    expect(useWorkspaceStore.getState().tabs.some(t => t.key === path)).toBe(false)
+    expect(useDirtyGuardStore.getState().isTabDirty(path)).toBe(false)
+  } finally {
+    store.removeTab(path)
+    store.removeTab('/settings/print-templates/501')
+  }
+})
+
+test('清空单据后阻止保存，撤销后恢复，已有模板不可改类型', async () => {
+  mocks.detail.mockResolvedValue({ ...tpl, type: 1, paperSize: 'A4', layout: { elements: [defaultPreviewElements(1)[0]] } })
+  mocks.sample.mockResolvedValue(null)
+  await render()
+  expect(getByRole(host, 'combobox', { name: '模板类型' }).matches(':disabled')).toBe(true)
+  const field = host.querySelector<HTMLElement>('[aria-label^="元素："]')!
+  act(() => field.focus())
+  await click('删除该元素')
+  await click('保存')
+  expect(mocks.save).not.toHaveBeenCalled()
+  await click('撤销')
+  await click('保存')
+  expect(mocks.save).toHaveBeenCalledTimes(1)
+})
+
+test('旧指令标签保留原纸型和正文，只传名称、类型及版本', async () => {
+  const body = '^XA^FO11,22^FDKEEP-RAW^FS^XZ'
+  mocks.detail.mockResolvedValue({ ...tpl, paperSize: 'thermal58', layout: { format: 'zpl', body } })
+  await render()
+  expect(host.textContent).toContain(body)
+  expect(host.textContent).toContain('58')
+  expect(host.querySelector('.cursor-crosshair')).toBeNull()
+  const user = userEvent.setup()
+  const input = getByRole(host, 'textbox', { name: '模板名称' })
+  await act(async () => { await user.clear(input); await user.type(input, '原样保留') })
+  await click('保存')
+  expect(mocks.save).toHaveBeenCalledWith({ id: 10, type: 8, name: '原样保留', revision: 'start' })
+  expect(mocks.raster).not.toHaveBeenCalled()
+})
+
+test.each([5, 6, 7, 8, 9, 10, 11] as const)('标签 %i 切换窄纸缩放，整步撤销与重做保留自定义内容', async type => {
+  const elements = defaultPreviewElements(type)
+  elements[0].label = '手调字段'
+  mocks.detail.mockResolvedValue({ ...tpl, type, layout: { ...tpl.layout, elements } })
+  mocks.sample.mockResolvedValue(null)
+  await render()
+  const width = () => host.querySelector<HTMLInputElement>('input[title="宽度 mm"]')!.value
+  await click('58×150')
+  expect(width()).toBe('58')
+  expect(btn('撤销').disabled).toBe(false)
+  await click('撤销')
+  expect(width()).toBe('75')
+  await click('重做')
+  await click('保存')
+  const layout = mocks.save.mock.calls[0][0].layout
+  expect(layout.elements[0].label).toBe('手调字段')
+  expect(layout.elements[0].width).toBeCloseTo(elements[0].width * 58 / 75)
+  for (const el of layout.elements) {
+    expect(el.x + el.width).toBeLessThanOrEqual(58)
+    expect(el.y + el.height).toBeLessThanOrEqual(150)
+  }
+  expect(mocks.raster.mock.calls.at(-1)![0].layout).toEqual(layout)
+})
+
+test('点阵绘制中和绘制失败时不能保存，重新绘制成功才放行', async () => {
+  mocks.raster.mockRejectedValueOnce(new Error('条码宽度不足'))
+  await render()
+  expect(btn('保存').disabled).toBe(true)
+  await act(async () => { await new Promise(r => setTimeout(r, 260)) })
+  expect(host.textContent).toContain('条码宽度不足')
+  await click('保存')
+  expect(mocks.save).not.toHaveBeenCalled()
+  await click('重新绘制')
+  await act(async () => { await new Promise(r => setTimeout(r, 260)) })
+  await click('保存')
+  expect(mocks.save).toHaveBeenCalledTimes(1)
+  await click('58×150')
+  expect(btn('保存').disabled).toBe(true)
+})
+
+test('自定义抬头换到 A6，预览使用改过的标题，字段和明细列一起换纸', async () => {
+  const elements = defaultPreviewElements(1)
+  elements[0] = { ...elements[0], x: 16, label: '门店确认联' }
+  mocks.detail.mockResolvedValue({ ...tpl, type: 1, paperSize: 'A4', layout: { elements } })
+  mocks.sample.mockResolvedValue(null)
+  await render()
+  await chooseSelectOption(getByRole(host, 'combobox', { name: '纸张规格' }), /^A6 /)
+  await click('预览')
+  expect(host.querySelector('[data-print-sheet="A6"]')?.textContent).toContain('门店确认联')
+  await click('退出预览')
+  await click('保存')
+  const scaled = mocks.save.mock.calls[0][0].layout.elements
+  expect(scaled[0]).toMatchObject({ label: '门店确认联', x: 8 })
+  const i = elements.findIndex(e => e.type === 'table')
+  expect(scaled[i].tableColumnWidths.name).toBeCloseTo(elements[i].tableColumnWidths!.name / 2)
+  expect(scaled.every((e: {x: number; width: number}) => e.x + e.width <= 105)).toBe(true)
+})
+
+test('保存期间锁定编辑，后台刷新不能偷偷替换正在编辑的版本，成功后接续新版本', async () => {
+  const path = '/settings/print-templates/10'
+  mocks.detail.mockResolvedValue({ ...tpl, type: 1, paperSize: 'A4', layout: { elements: defaultPreviewElements(1) } })
+  mocks.sample.mockResolvedValue(null)
+  let finish!: (r: unknown) => void
+  mocks.save.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  await render()
+  const user = userEvent.setup()
+  const input = getByRole(host, 'textbox', { name: '模板名称' }) as HTMLInputElement
+  await act(async () => { await user.clear(input); await user.type(input, '记录一') })
+  await act(async () => { qc.setQueryData(['print-template', '10'], { ...tpl, revision: 'background' }) })
+  await click('保存')
+  expect(mocks.save.mock.calls[0][0].revision).toBe('start')
+  expect(input.matches(':disabled')).toBe(true)
+  await act(async () => { await user.type(input, '不允许'); finish({ revision: 'saved' }) })
+  expect(input.value).toBe('记录一')
+  await act(async () => { await new Promise(r => setTimeout(r, 25)) })
+  expect(useDirtyGuardStore.getState().isTabDirty(path)).toBe(false)
+  await act(async () => { await user.type(input, '二') })
+  await click('保存')
+  expect(mocks.save.mock.calls[1][0].revision).toBe('saved')
+})
+
+test('窄纸点击和拖入原本更宽的标签字段，位置和尺寸都在纸内', async () => {
+  await render()
+  await click('58×150')
+  const field = host.querySelectorAll<HTMLElement>('button[draggable="true"]')
+  const text = Array.from(field).find(el => el.textContent === '供应商型号')!
+  const canvas = host.querySelector('.cursor-crosshair')!
+  await act(async () => { text.click() })
+  await act(async () => { text.dispatchEvent(new MouseEvent('dragstart', { bubbles: true })) })
+  await act(async () => { canvas.dispatchEvent(new MouseEvent('drop', { bubbles: true, clientX: 800, clientY: 900 })) })
+  await click('保存')
+  const saved = mocks.save.mock.calls[0][0].layout.elements
+  expect(saved).toHaveLength(DEFAULT_LABEL_ELEMENTS[8].length + 2)
+  for (const el of saved.slice(-2)) {
+    expect(el.fieldKey).toBe('article_number')
+    expect(el.width).toBeGreaterThan(0)
+    expect(el.x + el.width).toBeLessThanOrEqual(58)
+    expect(el.y + el.height).toBeLessThanOrEqual(150)
+  }
+})
+
+test('同一单据只有一张商品明细表，复制和快捷键都受约束，删后可重新添加', async () => {
+  mocks.sample.mockResolvedValue(null)
+  await render('/settings/print-templates/new')
+  const option = () => Array.from(host.querySelectorAll<HTMLElement>('button[draggable="true"]')).find(el => el.textContent === '商品明细')
+  const tables = () => host.querySelectorAll<HTMLElement>('[aria-label^="元素：商品明细"]')
+  expect(tables()).toHaveLength(1)
+  expect(option()).toBeUndefined()
+  await act(async () => { await userEvent.setup().click(tables()[0]) })
+  expect(btn('复制选中元素').disabled).toBe(true)
+  await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'd', ctrlKey: true })) })
+  expect(tables()).toHaveLength(1)
+  await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete' })) })
+  expect(tables()).toHaveLength(0)
+  await act(async () => { option()!.click() })
+  expect(tables()).toHaveLength(1)
+  expect(option()).toBeUndefined()
+  await click('撤销')
+  expect(tables()).toHaveLength(0)
+})
+
+test('版本冲突保留本地修改，取消重载或重载失败均不会丢失，重载成功后改用新版本', async () => {
+  const path = '/settings/print-templates/10'
+  const doc = { ...tpl, name: '初始订单', type: 1, paperSize: 'A4', layout: { elements: defaultPreviewElements(1) } }
+  mocks.detail.mockResolvedValue(doc)
+  mocks.sample.mockResolvedValue(null)
+  mocks.save.mockRejectedValueOnce(Object.assign(new Error('模板版本冲突'), { code: 'PRINT_TEMPLATE_REVISION_CONFLICT' }))
+  let dialog!: ConfirmOptions
+  _registerConfirmFn(options => { dialog = options })
+  try {
+    await render()
+    const input = () => getByRole(host, 'textbox', { name: '模板名称' }) as HTMLInputElement
+    await act(async () => { await userEvent.setup().type(input(), '手调') })
+    await click('保存')
+    expect(btn('保存').disabled).toBe(true)
+    await click('重新加载')
+    dialog.onCancel?.()
+    expect(input().value).toBe('初始订单手调')
+    expect(mocks.detail).toHaveBeenCalledTimes(1)
+    mocks.detail.mockRejectedValueOnce(new Error('读取失败'))
+    await click('重新加载')
+    await act(async () => { dialog.onConfirm(); await new Promise(r => setTimeout(r, 35)) })
+    expect(input().value).toBe('初始订单手调')
+    expect(useDirtyGuardStore.getState().isTabDirty(path)).toBe(true)
+    mocks.detail.mockResolvedValue({ ...doc, name: '最新订单', revision: 'other' })
+    await click('重新加载')
+    await act(async () => { dialog.onConfirm(); await new Promise(r => setTimeout(r, 35)) })
+    expect(input().value).toBe('最新订单')
+    expect(useDirtyGuardStore.getState().isTabDirty(path)).toBe(false)
+    await click('保存')
+    expect(mocks.save.mock.calls.at(-1)![0].revision).toBe('other')
+  } finally { _registerConfirmFn(() => {}) }
 })

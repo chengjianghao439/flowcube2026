@@ -1,12 +1,15 @@
 // @vitest-environment jsdom
 import { act } from 'react'
+import { parse } from 'postcss'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { dirname, resolve } from 'node:path'
 import { createRoot } from 'react-dom/client'
 import { expect, test, vi } from 'vitest'
 import { mapReturnOrderToPrint, mapInboundTaskToPrint, mapPurchaseOrderToPrint } from '@/lib/orderPrintData'
 import { resolveLayout } from '@/lib/labelGeometry'
 import type { PurchaseOrder } from '@/types/purchase'
-import { adaptTemplatePreview, defaultPreviewElements } from '@/lib/printTemplatePreview'
-import type { WarehouseTask } from '@/api/warehouse-tasks'
+import { defaultPreviewElements } from '@/lib/printTemplatePreview'
 import type { InboundTask } from '@/types/inbound-tasks'
 import { PRINT_DEFAULTS } from '@/generated/printDefaults'
 import type { TemplateElement } from '@/types/print-template'
@@ -15,7 +18,23 @@ import { continuationCss } from './printPaper'
 
 const row = { productCode: 'HG-01', productName: '缓冲铰链', spec: '35mm', color: '镍色', unit: '只', quantity: 2, unitPrice: 9.8, amount: 19.60 }
 
-function page(type: 1 | 2 | 3 | 4, data: Record<string, string>, elements: TemplateElement[] = PRINT_DEFAULTS[type]) {
+test('桌面仅在屏幕上锁定视口高度，多页订单和发货清单可完整打印', () => {
+  const locked = new Set<string>()
+  const appCss = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../../index.css'), 'utf8')
+  parse(appCss).walkRules(rule => {
+    const targets = rule.selectors.filter(selector => /^(?:html|body):has\(\.desktop-shell-sample\)$/.test(selector))
+    if (!targets.length) return
+    rule.walkDecls(/^(?:height|overflow|overflow-y)$/, decl => {
+      if (!['100%', '100vh', '100dvh', 'hidden', 'clip'].includes(decl.value)) return
+      const media = rule.parent
+      expect(media?.type === 'atrule' && media.name === 'media' && media.params).toBe('screen')
+      for (const target of targets) locked.add(target)
+    })
+  })
+  expect(locked.size).toBe(2)
+})
+
+function page(type: 1 | 2 | 3, data: Record<string, string>, elements: TemplateElement[] = PRINT_DEFAULTS[type]) {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   const host = document.createElement('div')
   const root = createRoot(host)
@@ -25,7 +44,32 @@ function page(type: 1 | 2 | 3 | 4, data: Record<string, string>, elements: Templ
   } finally { act(() => root.unmount()) }
 }
 
-test.each([1,2,3,4] as const)('单据 %i 的新建模板与出厂版式同步，编辑不会污染默认数据', type => {
+test.each([1, 2, 3] as const)('单据 %i 换到 A6，给序号、单位留出完整两字的空间，A4 保持原来的间距', type => {
+  const compact = page(type, {}, defaultPreviewElements(type, 105, 148))
+  for (const header of ['序号', '单位']) {
+    const find = (p: HTMLElement) => Array.from(p.querySelectorAll('th')).find(c => c.textContent === header)!
+    const cell = find(compact)
+    expect(cell.style.paddingLeft).toBe('0px')
+    expect(cell.style.paddingRight).toBe('0px')
+    expect(find(page(type, {})).style.paddingRight).toBe('0.34em')
+  }
+})
+
+test('普通与出厂单据都保留自定义标题，取消标识和收货、退货类型随实际单据变化', () => {
+  for (const style of ['document', undefined] as const) {
+    const elements = defaultPreviewElements(3)
+    const title = elements.find(el => el.type === 'title')!
+    title.printStyle = style
+    expect(page(3, { title: '销售退货单' }, elements).textContent).toContain('销售退货单')
+    title.label = '门店确认联'
+    const html = page(3, { title: '采购退货单（已取消）' }, elements).textContent
+    expect(html).toContain('门店确认联（已取消）')
+    expect(html).not.toContain('采购退货单')
+  }
+  expect(page(2, { title: '收货订单', documentKind: 'receipt' }).textContent).toContain('收货订单')
+})
+
+test.each([1,2,3] as const)('单据 %i 的新建模板与出厂版式同步，编辑不会污染默认数据', type => {
   const a = defaultPreviewElements(type)
   expect(a).toEqual(PRINT_DEFAULTS[type])
   a[0].x = 89
@@ -34,7 +78,7 @@ test.each([1,2,3,4] as const)('单据 %i 的新建模板与出厂版式同步，
   expect(a).not.toEqual(PRINT_DEFAULTS[type])
 })
 
-test.each([1,2,3,4] as const)('默认 A4 单据 %i 的独立抬头跟随公司标识，缺图或移除时不擅自填图', type => {
+test.each([1,2,3] as const)('默认 A4 单据 %i 的独立抬头跟随公司标识，缺图或移除时不擅自填图', type => {
   const data = { title: '单据样例', orderNo: 'DOC-01', companyLogo: '/api/settings/logo/image?v=3',
     companyName: '测试有限公司', companyContactLine: '客服部　0000 1234', companyAddress: '样例路 16 号' }
   const branded = page(type, data)
@@ -65,12 +109,11 @@ test.each(['purchase','sale'] as const)('退货单 %s 直接使用详情里的�
   expect(view.textContent).toContain('缓冲铰链')
 })
 
-test('收货与仓库任务不印金额或空合计，同时保留正常采购和用户自定字段', () => {
+test('收货不印金额或空合计，同时保留正常采购和用户自定字段', () => {
   const r=mapInboundTaskToPrint({ taskNo:'IN-14',supplierName:'江南五金',items:[] } as unknown as InboundTask)
-  for (const p of [page(2,r.data),page(4,{title:'仓库任务单'})]) {
-    expect(p.textContent).not.toMatch(/单价|金额|合计|¥/)
-    expect(p.textContent).toContain('HG-01')
-  }
+  const receipt = page(2, r.data)
+  expect(receipt.textContent).not.toMatch(/单价|金额|合计|¥/)
+  expect(receipt.textContent).toContain('HG-01')
   expect(page(2,{title:'采购订单',totalAmount:'¥19.60'}).textContent).toContain('合计金额')
   const old=PRINT_DEFAULTS[2].map(e=>({...e,printStyle:undefined}))
   expect(page(2,r.data,old).textContent).toContain('单价')
@@ -103,10 +146,10 @@ test('销售单把制单人放入抬头，白底客户信息不显示仓库，�
   expect(p.querySelector('[data-print-last-group]')?.textContent).not.toMatch(/备注|制单人/)
 })
 
-test.each([2, 3, 4] as const)('单据 %i 与销售单共用抬头、明细前备注和白底资料，保留业务岗位及仓库', type => {
+test.each([2, 3] as const)('单据 %i 与销售单共用抬头、明细前备注和白底资料，保留业务岗位及仓库', type => {
   const p = page(type, { operator: '张先生', supplierName: '供应方', customerName: '甲方', returnParty: '甲方',
     warehouseName: '内部仓', remark: '分箱装运' })
-  expect(p.querySelector('[data-print-letterhead]')?.textContent).toContain(type === 4 ? '作业人张先生' : '经办人张先生')
+  expect(p.querySelector('[data-print-letterhead]')?.textContent).toContain('经办人张先生')
   expect(p.querySelector('[data-print-flow-remark]')?.textContent).toContain('分箱装运')
   expect(p.querySelector('[data-print-signature]')).toBeNull()
   expect(p.textContent?.includes('内部仓')).toBe(type !== 3)
@@ -142,12 +185,9 @@ test('收货订单的采购单号、备注和应到数量来自不同字段，�
   expect(page(2, mixed.data).textContent).not.toMatch(/备注|预计到货/)
 })
 
-test('采购退货任务使用供应商名称，未分配任务不凭空补作业人', () => {
-  const task = { taskNo: 'WT-1', taskType: 'purchase_return', supplierName: '示例供货单位',
-    warehouseName: '退货区', assignedName: null, items: [] } as unknown as WarehouseTask
-  const p = page(4, adaptTemplatePreview({ type: 4, kind: 'warehouse-task', sourceLabel: 'WT-1', record: task }).data)
-  expect(p.textContent).toContain('供应商示例供货单位')
-  expect(p.textContent).not.toMatch(/客户名称|作业人/)
+test('仓库任务单退出模板，原有标签编号不顺延', () => {
+  expect(Object.keys(PRINT_DEFAULTS).map(Number)).toEqual([1, 2, 3, 5, 6, 7, 8, 9, 10, 11])
+  expect(defaultPreviewElements(7).some(el => el.fieldKey === 'box_code')).toBe(true)
 })
 
 test('自定义单据仍可使用仓库、旧底色和签名字段', () => {

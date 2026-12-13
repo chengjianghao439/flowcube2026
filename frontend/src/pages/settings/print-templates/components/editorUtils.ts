@@ -102,7 +102,6 @@ export const TEMPLATE_TYPES: { value: TemplateType; label: string }[] = [
   { value: 1, label: '销售订单' },
   { value: 2, label: '采购订单' },
   { value: 3, label: '退货单' },
-  { value: 4, label: '仓库任务单' },
   { value: 5, label: '货架条码标签 (画布)' },
   { value: 6, label: '库存条码标签 (画布)' },
   { value: 7, label: '物流条码标签 (画布)' },

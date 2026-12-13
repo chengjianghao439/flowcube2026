@@ -1,4 +1,4 @@
-import type { PrintPageMargins, TemplateLayout } from '@/types/print-template'
+import type { PrintPageMargins, TemplateElement, TemplateLayout } from '@/types/print-template'
 import { isZplTemplateLayout } from '@/types/print-template'
 
 /** 编辑器与实际打印使用同一套历史模板缺省值。新建单据单独留足页脚空间。 */
@@ -60,4 +60,12 @@ export function continuationCss(documentNo?: string, rightInsetMm = 0) {
       }
     }
   `
+}
+
+// 默认标题随单据变化（收货、两类退货）。自定义标题在画布与实际打印中都沿用，取消状态仍保留。
+export function documentTitle(el: TemplateElement, data: Record<string, string>) {
+  const value = data[el.fieldKey] ?? ''
+  const label = el.label?.trim() ?? ''
+  if (!label || ['大标题', '标题', '销售订单', '采购订单', '退货单'].includes(label)) return value || label
+  return value.endsWith('（已取消）') && !label.endsWith('（已取消）') ? `${label}（已取消）` : label
 }

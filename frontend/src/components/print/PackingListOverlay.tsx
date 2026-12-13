@@ -2,9 +2,9 @@
  * PackingListOverlay — 已出库订单「发货清单（装箱单）」预览、打印与 Excel 导出浮层
  *
  * 按实际装箱数据生成面向收货人的核验清单：
- * - 醒目标明「共 N 箱」及按单位分组总件数；
+ * - 数量跟随具体商品，抬头和各节标题不汇总不同商品的件数；
  * - 逐箱列明第 X / N 箱、箱码、可选条码、快递单号与箱内商品明细、数量及空白验货勾选栏；
- * - 可选附带「商品汇总与所在箱号对照表」，方便收货人按商品反查箱号；
+ * - 同一商品分装到不同箱时，按所在箱逐行展示实际装箱数量；
  * - 不显示任何单价、成本或订单金额；纸张画布保持白底黑字以匹配实际纸质打印。
  */
 
@@ -26,7 +26,7 @@ import { getLogoApi } from '@/api/settings'
 import { downloadExport } from '@/lib/exportDownload'
 import { formatDisplayDate, formatDisplayDateTime } from '@/lib/dateTime'
 import { toast } from '@/lib/toast'
-import type { PackingListUnitTotal, SalePackingList } from '@/types/packing-list'
+import type { SalePackingList } from '@/types/packing-list'
 
 const PRINT_STYLE_ID = 'fc-packing-list-print-style'
 const PREFS_STORAGE_KEY = 'flowcube:packing-list-prefs-v1'
@@ -36,7 +36,6 @@ type PackingPaperSize = 'A4' | 'A5'
 interface PackingListPrefs {
   paperSize: PackingPaperSize
   showBarcode: boolean
-  showSkuSummary: boolean
   showCheckColumn: boolean
   showUnshipped: boolean
 }
@@ -44,7 +43,6 @@ interface PackingListPrefs {
 const DEFAULT_PREFS: PackingListPrefs = {
   paperSize: 'A4',
   showBarcode: true,
-  showSkuSummary: true,
   showCheckColumn: true,
   showUnshipped: true,
 }
@@ -58,7 +56,6 @@ function readPrefs(): PackingListPrefs {
     return {
       paperSize: parsed.paperSize === 'A5' ? 'A5' : 'A4',
       showBarcode: typeof parsed.showBarcode === 'boolean' ? parsed.showBarcode : true,
-      showSkuSummary: typeof parsed.showSkuSummary === 'boolean' ? parsed.showSkuSummary : true,
       showCheckColumn: typeof parsed.showCheckColumn === 'boolean' ? parsed.showCheckColumn : true,
       showUnshipped: typeof parsed.showUnshipped === 'boolean' ? parsed.showUnshipped : true,
     }
@@ -73,11 +70,6 @@ function savePrefs(next: PackingListPrefs) {
   } catch {
     // 忽略本地存储写入失败
   }
-}
-
-function formatUnitTotals(list: PackingListUnitTotal[]): string {
-  if (!list.length) return '0'
-  return list.map(item => `${item.qty} ${item.unit}`).join(' / ')
 }
 
 function buildPrintCss(paperSize: PackingPaperSize, rootId: string, orderNo?: string): string {
@@ -96,7 +88,6 @@ function buildPrintCss(paperSize: PackingPaperSize, rootId: string, orderNo?: st
 #${rootId} .fc-pl-table :is(th, td) { vertical-align: middle; line-height: 1.32; padding: 0.36em 0.38em; white-space: normal; }
 #${rootId} .fc-pl-table :is(th, td):first-child { padding-inline: 0; }
 #${rootId} .fc-pl-table :is(th, td):last-child { padding-right: 0; }
-#${rootId} .fc-pl-summary :is(th, td):last-child:not([colspan]) { padding-left: 1.3em; }
 #${rootId} .fc-pl-table th[colspan] { padding: 0; text-align: left; font-weight: normal; }
 #${rootId} .fc-pl-table td { border-top: 1px solid #c4c4c4; }
 #${rootId} .fc-pl-table td[colspan] { padding: 0; }
@@ -166,11 +157,11 @@ function PackingField({ label, full, children }: { label: string; full?: boolean
   )
 }
 
-/** 抬头随 A4 续页重复。箱数和出库资料来自这次选中的批次，签收、收货等信息只出现一次。 */
+/** 抬头随 A4 续页重复。出库资料来自这次选中的批次，签收、收货等信息只出现一次。 */
 function PackingHeader({ list, small, logo, showBatch }: {
   list: SalePackingList; small: boolean; logo?: string; showBatch: boolean
 }) {
-  const { order, sender, summary } = list
+  const { order, sender } = list
   const contact = [sender.contact, sender.phone].filter(Boolean).join('　')
   const logistics = [order.carrierName, order.trackingNos.join('、')].filter(Boolean).join(' · ')
   const batch = [showBatch && order.currentBatchLabel, order.isPartialShipment && '部分发货'].filter(Boolean).join(' · ')
@@ -185,9 +176,6 @@ function PackingHeader({ list, small, logo, showBatch }: {
             </PackingField>
             {order.shippedAt ? <PackingField label="出库时间">{formatDisplayDateTime(order.shippedAt)}</PackingField>
               : order.saleDate && <PackingField label="订单日期">{formatDisplayDate(order.saleDate)}</PackingField>}
-            <PackingField label="发货合计">
-              <strong>共 {summary.totalBoxes} 箱</strong>{summary.qtyByUnit.length > 0 && ` · ${formatUnitTotals(summary.qtyByUnit)}`}
-            </PackingField>
           </div>
           <div className="flex min-w-0 flex-col items-end text-right leading-snug">
             {logo && <div className={small ? 'mb-[1mm] h-[7mm] w-[32mm]' : 'mb-[1mm] h-[9mm] w-[42mm]'}>
@@ -359,7 +347,6 @@ export function PackingListOverlay({
   const shippedTasks = packingList?.shippedTasks ?? []
   const batches = packingList?.batches ?? []
   const packages = packingList?.packages ?? []
-  const skuSummary = packingList?.skuSummary ?? []
   const unshippedItems = packingList?.unshippedItems ?? []
   const showBatchSection = Boolean(packingList?.order.isMultiBatch || batches.length > 1 || packingList?.order.isPartialShipment)
   const canOutput = Boolean(packingList && packages.length > 0)
@@ -369,7 +356,6 @@ export function PackingListOverlay({
     : [{ batch: null, boxes: packages }]
   const lastBox = groups.at(-1)?.boxes.at(-1)
   const boxWidths = prefs.showCheckColumn ? [9, 37, 20, 17, 17] : [9, 54, 20, 17]
-  const showSummary = prefs.showSkuSummary && skuSummary.length > 0
   const showUnshipped = prefs.showUnshipped && unshippedItems.length > 0
   const signoff = packingList && (
     <footer className="fc-pl-signoff mt-5 text-xs text-neutral-700">
@@ -474,15 +460,6 @@ export function PackingListOverlay({
           <label className="inline-flex cursor-pointer items-center gap-1.5 select-none">
             <input
               type="checkbox"
-              checked={prefs.showSkuSummary}
-              onChange={(e) => updatePrefs({ showSkuSummary: e.target.checked })}
-              className="size-3.5 rounded border-input accent-primary"
-            />
-            <span>商品反查表</span>
-          </label>
-          <label className="inline-flex cursor-pointer items-center gap-1.5 select-none">
-            <input
-              type="checkbox"
               checked={prefs.showCheckColumn}
               onChange={(e) => updatePrefs({ showCheckColumn: e.target.checked })}
               className="size-3.5 rounded border-input accent-primary"
@@ -581,19 +558,14 @@ export function PackingListOverlay({
                 {groups.map(({ batch, boxes }) => (
                   <div key={batch?.taskId ?? 0} className="space-y-3">
                     {batch && (
-                      <div className="fc-pl-heading flex flex-wrap items-center justify-between gap-2 border-t-2 border-neutral-900 pt-2 text-xs">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-bold text-neutral-950">{batch.batchLabel}发货</span>
-                          {batch.taskNo && <span className="text-neutral-700">任务号：{batch.taskNo}</span>}
-                          {batch.shippedAt && (
-                            <span className="text-neutral-700 tabular-nums">
-                              出库：{formatDisplayDateTime(batch.shippedAt)}
-                            </span>
-                          )}
-                        </div>
-                        <span className="font-semibold text-neutral-950 tabular-nums">
-                          本批共 {batch.boxCount} 箱 · {formatUnitTotals(batch.qtyByUnit)}
-                        </span>
+                      <div className="fc-pl-heading flex flex-wrap items-center gap-2 border-t-2 border-neutral-900 pt-2 text-xs">
+                        <span className="font-bold text-neutral-950">{batch.batchLabel}发货</span>
+                        {batch.taskNo && <span className="text-neutral-700">任务号：{batch.taskNo}</span>}
+                        {batch.shippedAt && (
+                          <span className="text-neutral-700 tabular-nums">
+                            出库：{formatDisplayDateTime(batch.shippedAt)}
+                          </span>
+                        )}
                       </div>
                     )}
 
@@ -603,12 +575,9 @@ export function PackingListOverlay({
                           <PackingTableHead widths={boxWidths} heading={
                             <div className="flex items-center justify-between gap-3 border-t border-neutral-600 py-1.5">
                               <div className="min-w-0 text-xs">
-                                <div className="flex flex-wrap items-center gap-x-3">
-                                  <span className="border-r border-neutral-500 pr-3 text-sm font-bold">
-                                    {showBatchSection && `${pkg.batchLabel} · `}
-                                    第 {pkg.boxNo} / {pkg.totalBoxes} 箱
-                                  </span>
-                                  <strong>本箱 {pkg.skuCount} 种 · {formatUnitTotals(pkg.qtyByUnit)}</strong>
+                                <div className="text-sm font-bold">
+                                  {showBatchSection && `${pkg.batchLabel} · `}
+                                  第 {pkg.boxNo} / {pkg.totalBoxes} 箱
                                 </div>
                                 <div className="mt-0.5 flex flex-wrap gap-x-3 text-neutral-700">
                                   <span>箱码 {pkg.barcode}</span>
@@ -631,7 +600,7 @@ export function PackingListOverlay({
                             )}
                           </PackingTableHead>
                           <PackingRows columns={boxWidths.length} remark={pkg.remark}
-                            signoff={pkg === lastBox && !showSummary && !showUnshipped && signoff}>
+                            signoff={pkg === lastBox && !showUnshipped && signoff}>
                             {pkg.items.map((item, idx) => {
                               const attrs = [
                                 item.spec,
@@ -670,62 +639,13 @@ export function PackingListOverlay({
                 ))}
               </section>
 
-              {/* ── 商品汇总反查表 ── */}
-              {showSummary && (
-                <section aria-label="商品汇总与箱号分布" className="mt-5">
-                  <table className="fc-pl-table fc-pl-summary w-full border-collapse text-xs">
-                    <PackingTableHead widths={[9, 44, 17, 30]} heading={
-                      <div className="flex flex-wrap items-center justify-between gap-2 border-t-2 border-neutral-900 py-2 text-xs font-semibold text-neutral-900">
-                        <span>商品汇总与所在箱号对照</span>
-                        <span className="tabular-nums">
-                          共 {packingList.summary.totalSkuCount} 种商品 · {formatUnitTotals(packingList.summary.qtyByUnit)}
-                        </span>
-                      </div>
-                    }>
-                      <th className="px-2 py-1 text-center font-semibold">序号</th>
-                      <th className="px-2 py-1 text-left font-semibold">商品名称 / 型号</th>
-                      <th className="px-2 py-1 text-right font-semibold">实发合计</th>
-                      <th className="px-2 py-1 text-left font-semibold">所在箱号及数量</th>
-                    </PackingTableHead>
-                    <PackingRows columns={4} signoff={!showUnshipped && signoff}>
-                      {skuSummary.map((sku, idx) => (
-                        <tr key={sku.productId}>
-                          <td className="px-2 py-1 text-center text-neutral-600 tabular-nums">{idx + 1}</td>
-                          <td className="px-2 py-1 break-words">
-                            <span className="text-balance font-medium text-neutral-950">{sku.productName}</span>
-                            {(sku.spec || sku.color) && (
-                              <span className="mt-0.5 block text-neutral-600">
-                                {[sku.spec, sku.color].filter(Boolean).join(' · ')}
-                              </span>
-                            )}
-                          </td>
-                          <td className="px-2 py-1 text-right font-semibold text-neutral-950 tabular-nums">
-                            {sku.totalQty} {sku.unit}
-                          </td>
-                          <td className="px-2 py-1 text-neutral-700 tabular-nums break-words">
-                            {sku.boxes.map(b => (
-                              showBatchSection
-                                ? `${b.batchLabel}-第 ${b.boxNo} 箱(${b.qty})`
-                                : `第 ${b.boxNo} 箱(${b.qty})`
-                            )).join('、')}
-                          </td>
-                        </tr>
-                      ))}
-                    </PackingRows>
-                  </table>
-                </section>
-              )}
-
               {/* ── 未发货明细（部分发货时明确告知待补发商品与数量） ── */}
               {showUnshipped && (
                 <section aria-label="未发货明细" className="mt-5">
                   <table className="fc-pl-table w-full border-collapse text-xs">
                     <PackingTableHead widths={[9, 26, 20, 14, 14, 17]} heading={
-                      <div className="flex flex-wrap items-center justify-between gap-2 border-t-2 border-neutral-900 py-2 text-xs font-semibold text-neutral-950">
-                        <span>未发货明细（待后续批次补发）</span>
-                        <span className="tabular-nums">
-                          共 {packingList.summary.unshippedSkuCount} 种 · 剩余未发 {formatUnitTotals(packingList.summary.unshippedQtyByUnit)}
-                        </span>
+                      <div className="border-t-2 border-neutral-900 py-2 text-xs font-semibold text-neutral-950">
+                        未发货明细（待后续批次补发）
                       </div>
                     }>
                       <th className="px-2 py-1 text-center font-semibold">序号</th>

@@ -104,7 +104,7 @@
 - **迁移 `313_enrich_company_settings_and_default_warehouse.sql`**：幂等 `INSERT IGNORE` 补齐 13 项企业资料（`company_name`、`company_short_name`、`company_tax_no`、`company_legal_person`、`company_contact`、`company_phone`、`company_email`、`company_website`、`company_address`、`company_bank_name`、`company_bank_account`、`company_intro`、`company_invoice_note`）、`default_warehouse`（`type='warehouse'`）及 `price_rate_a/b/c/d`；历史 `code_prefix_*` 行留在库内，保障 `codeGenerator.js` 连续取号不受影响。
 - **`settings.service.js` 显式托管白名单**：`getAll()` 只返回受托管的公司资料、Logo 元数据与 `default_warehouse` / `price_rate_*`（对外屏蔽 `code_prefix_*`、`low_stock_threshold`、`inbound_*_timeout_*`、`purchase_approval_threshold`）；`updateMany()` 静默忽略已停用旧键、拒绝未知键与 `image`/`timestamp` 独立键，并校验 `company_email` 格式、`price_rate_*`（`0..1000`）与活跃 `default_warehouse`。
 - **迁移 `314_enrich_user_profile_and_avatar.sql` 与个人资料/头像接口**：幂等为 `sys_users` 增加 `phone`、`email`、`job_title`、`bio`、`avatar_data MEDIUMTEXT`、`avatar_updated_at VARCHAR(20)`；在 `users.routes.js` 新增 `PUT /users/me`（strict Zod 仅允许 `realName`/`phone`/`email`/`jobTitle`/`bio`，拒绝 `roleId`/`isActive`/`allowSelfApprove`/`username`/`departmentId` 提权字段）、`GET /users/me/avatar`（私有缓存图片流）、`POST /users/me/avatar`（2MB 内仅 PNG/JPEG/WebP 且经 `utils/imageUpload.js` 魔数校验，禁止 SVG）与 `DELETE /users/me/avatar`；登录与 `/auth/me` 同步返回 `hasAvatar` 与 `avatarUpdatedAt`。回归测试见 `tests/settings-and-profile.test.js`。
-- **已出库订单「发货清单（装箱单）」接口与 Excel 导出**：新增只读模块 `backend/src/modules/sale/sale.packing-list.js`，注册 `GET /api/sale/:id/packing-list` 与 `GET /api/export/sale/:id/packing-list`（均走 `sale.order.view` + 整单仓库范围 `assertInScope`，不含任何单价/成本/金额）；仅纳入已出库任务（`warehouse_tasks.status = 7`）下已完成箱（`packages.status = 2`），按出库顺序自动编排「第一批、第二批、第三批…」批次标签，按 `(package_id, product_id)` 合并因 `label_container_id` 产生的多行装箱记录（`roundQty` 两位小数），按单位分组汇总件数、附商品所在箱号反查表及订单剩余「未发货明细（`orderedQty - shippedQty > 0`）」，支持可选 `taskId` 单批筛选。回归测试见 `tests/sale-packing-list.test.js`。
+- **发货清单（装箱单）与 Excel 导出**共用 `backend/src/modules/sale/sale.packing-list.js`。`GET /api/sale/:id/packing-list` 和 `GET /api/export/sale/:id/packing-list` 均要求 `sale.order.view`。整单校验全部仓库，指定 `taskId` 校验该批仓库，只返回可见范围内的数据，不含单价、成本和金额。待出库及已出库任务（`warehouse_tasks.status IN (6, 7)`）仅列已封箱的箱子（`packages.status = 2`），按出库顺序编排批次号。同箱按 `(package_id, product_id)` 合并分次装入的数量，跨箱分开列出，不生成跨箱对照表。未发货明细扣除已出库数量和选中批次内已封箱待出库的数量。回归见 `tests/sale-packing-list.test.js`。
 
 ## 2026-11-30 小满习惯契约、SSE 心跳与 PDA 心跳节流
 
@@ -294,6 +294,14 @@ routes/controller/service 分工及统一 `successResponse` / `AppError` 信封�
 ### 内置模板增量升级
 
 迁移 351 至 354 以上一版完整 JSON 作更新条件，并按类型、系统创建、默认状态、二进制名称与纸张逐条匹配。353 只更新原样的默认 A4 销售单，单据校验允许可选的 `labelStyle: 'inline'` 字段。354 同时核对 353 的销售单与 352 的采购、退货和仓库任务单，仅替换对应的默认 A4 布局。保留 ID、时间和已选默认项，禁止按名称或单独的元素数覆盖自定义内容。当前种子、迁移比对和热敏点阵验证见 `docs/print-deploy-ops.md` 的“默认单据和标签版式”。公司抬头与图片在打印时读取，不能写入迁移或模板快照。
+
+迁移 355 只移除类型 4、系统创建、仍为默认、名称和纸张逐字匹配且布局完整等于 354 的出厂任务单。其余旧记录不改，接口不读取或重新启用已停用的模板。热敏标签仍为 5 至 11，物流箱贴和取货标签保留各自的仓库权限。小满按订单模板导出，单头备注及采购预计到货来自对应开单信息，导出不发起业务写入。
+
+### 打印模板写入与版本
+
+`/api/print-templates` 的列表和详情按存储内容给出 `revision`。列表中校验失败的单项只有元数据及 `invalidReason`，详情仍严格校验。已有模板更新必须带原 `revision` 和原 `type`。旧手写指令模板仅更新名称，异常布局须明确提交 `repair: true` 才按原类型恢复出厂值。更新返回新的 `revision`。前端切换默认和删除也分别在请求体和查询参数携带版本。若原版本已变，返回 409 `PRINT_TEMPLATE_REVISION_CONFLICT`，即便两次操作发生在同一秒也能判断内容变化。
+
+同类型的保存、设默认和删除在事务内按编号顺序锁定模板并检查名称及默认项。空表首建仅在 MySQL 明确因死锁回滚后最多重试两次，重试时再次读取同类记录。断连或结果未知不自动重发。没有新增表或改写历史迁移。上线时同步更新使用此接口的编辑端，旧版缺少版本的覆盖请求会被拒绝。
 
 ### 空库内置打印模板订正（297，2026-10-21）
 

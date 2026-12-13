@@ -120,6 +120,25 @@ test('未出库订单拒绝生成发货清单（409），越仓账号拒绝访�
   )
 })
 
+test('同一批次分两箱，数量只在同箱同商品内合并，导出没有第三份合计', async () => {
+  const product = { product_id: 1, product_code: 'P01', product_name: '铰链', unit: '个' }
+  const mod = loadPackingListModule(makeQueryMock({
+    orderRow: { ...BASE_ORDER, status: 4 },
+    orderItemRows: [{ ...product, quantity: 100, shipped_qty: 100, warehouse_id: 1 }],
+    taskRows: [{ id: 10, task_no: 'WT01', warehouse_id: 1, status: 7, shipped_at: '2026-12-04 09:00:00' }],
+    pkgRows: [1, 2].map(id => ({ id, warehouse_task_id: 10, barcode: `BOX${id}`, status: 2 })),
+    pkgItemRows: [[1, 20], [1, 40], [2, 40]].map(([package_id, qty]) => ({ ...product, package_id, qty })),
+  }))
+  const result = JSON.parse(JSON.stringify(await mod.getPackingList(101)))
+  assert.deepEqual(result.packages.map(pkg => [pkg.barcode, pkg.items.map(item => item.qty)]),
+    [['BOX1', [60]], ['BOX2', [40]]])
+  const lines = []
+  buildPackingListWorkbook(result).worksheets[0].eachRow(row => {
+    if (row.getCell(2).value === 'P01') lines.push(row.getCell(7).value)
+  })
+  assert.deepEqual(lines, [60, 40])
+})
+
 test('多批次部分发货按第一批/第二批/第三批分节、合并同箱同品数量、汇总未发货明细且不泄露价格，并可生成 Excel 工作簿', async () => {
   const mod = loadPackingListModule(makeQueryMock({
     orderRow: BASE_ORDER,
@@ -180,10 +199,10 @@ test('多批次部分发货按第一批/第二批/第三批分节、合并同箱
   assert.deepEqual(result.packages[0].trackingNos, ['SF1001'])
   assert.deepEqual(result.packages[2].trackingNos, []) // 作废运单不透出
 
-  // 商品反查汇总
-  const hingeSummary = result.skuSummary.find(s => s.productId === 1)
-  assert.equal(hingeSummary.totalQty, 12)
-  assert.deepEqual(hingeSummary.boxes.map(b => [b.batchLabel, b.boxNo, b.qty]), [
+  assert.equal(Object.hasOwn(result, 'skuSummary'), false)
+  assert.equal(result.summary.totalSkuCount, 2)
+  assert.deepEqual(result.packages.flatMap(pkg => pkg.items.filter(item => item.productId === 1)
+    .map(item => [pkg.batchLabel, pkg.boxNo, item.qty])), [
     ['第一批', 1, 5],
     ['第二批', 2, 7],
   ])
@@ -219,25 +238,39 @@ test('多批次部分发货按第一批/第二批/第三批分节、合并同箱
     })
   })
   const joined = allText.join('\n')
-  assert.match(joined, /共 3 箱/)
+  assert.doesNotMatch(joined, /发货合计|本批共|本箱小计|共 \d+ (箱|种)|剩余未发|\d+ 个 \/ \d+ (套|条)/)
+  for (const pkg of result.packages) {
+    assert.ok(joined.includes(`第 ${pkg.boxNo} / ${pkg.totalBoxes} 箱`))
+  }
+  assert.doesNotMatch(joined, /商品汇总|商品反查表|所在箱号对照/)
+  const hingeRows = []
+  let box
+  ws.eachRow(row => {
+    const code = String(row.getCell(1).value).match(/箱码：(BOX\d+)/)
+    if (code) box = code[1]
+    if (row.getCell(2).value === 'P-HINGE' && row.getCell(9).value === '☐ 实收：') {
+      hingeRows.push([box, row.getCell(7).value])
+    }
+  })
+  assert.deepEqual(hingeRows, [['BOX000100', 5], ['BOX000102', 7]])
+  assert.ok(allText.includes('未发货明细 / 后续待补发'))
   assert.match(joined, /第一批发货/)
   assert.match(joined, /第二批发货/)
   assert.match(joined, /第三批发货/)
   assert.match(joined, /BOX000100/)
-  assert.match(joined, /未发货明细/)
   assert.match(joined, /门底密封条/)
   assert.match(joined, /收货人签字/)
   assert.match(joined, /签收日期/)
   assert.doesNotMatch(joined, /深圳主仓|发出仓|发货仓库|单价|金额/)
 })
 
-test('打印发货清单保留标识与单号，长品名在箱内、汇总和未发货明细都留足高度', () => {
+test('打印发货清单保留标识与单号，长品名在箱内和未发货明细都留足高度，忽略旧接口的反查数据', () => {
   const { createCanvas } = require('../backend/node_modules/@napi-rs/canvas')
   const product = { productName: '加厚隐藏式全拉出阻尼滑轨'.repeat(8), articleNumber: 'REF-45', spec: 'A-45', unit: '副', qty: 1 }
   const list = {
     order: { orderNo: 'SO-X001', remark: '测试订单备注', warehouseName: '客户不可见仓' },
     sender: { companyName: '示例发货方', contact: '客服部', phone: '0000', address: '示例地址' },
-    packages: [{ items: [product], barcode: 'BOX000001', warehouseName: '本箱所在仓' }],
+    packages: [{ items: [product], boxNo: 1, totalBoxes: 1, barcode: 'BOX000001', warehouseName: '本箱所在仓' }],
     skuSummary: [{ ...product, totalQty: 1, boxes: [{ boxNo: 1, qty: 1 }] }],
     unshippedItems: [{ ...product, orderedQty: 4, shippedQty: 1, unshippedQty: 3 }],
   }
@@ -276,9 +309,9 @@ test('打印发货清单保留标识与单号，长品名在箱内、汇总和�
   for (const text of ['示例发货方', '测试订单备注', '客服部 0000', '示例地址', '打印日期']) {
     assert.ok(texts.some(row => row.includes(text)), text)
   }
-  assert.equal(heights.length, 3)
-  assert.doesNotMatch(texts.join(' '), /客户不可见仓|本箱所在仓|发出仓|发货仓库/)
-  assert.deepEqual(sections, [[1, '☐ 实收：'], [1, '第1箱(1)'], [3, '未发货\n订购 4 / 已发 1']])
+  assert.equal(heights.length, 2)
+  assert.doesNotMatch(texts.join(' '), /客户不可见仓|本箱所在仓|发出仓|发货仓库|发货合计|共 1 箱|本箱小计/)
+  assert.deepEqual(sections, [[1, '☐ 实收：'], [3, '未发货\n订购 4 / 已发 1']])
   assert.equal(texts.filter(text => text.includes('商品名称')).length, 1)
   assert.ok(heights.every(h => h > 120))
   const simple = buildPackingListWorkbook({ ...list, sender: {}, order: {} }).worksheets[0]

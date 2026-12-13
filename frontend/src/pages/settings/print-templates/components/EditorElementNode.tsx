@@ -1,3 +1,4 @@
+import { documentTitle } from '@/components/print/printPaper'
 import type React from 'react'
 import { Image as ImageIcon } from 'lucide-react'
 import BarcodePreview from '@/components/print/BarcodePreview'
@@ -198,7 +199,7 @@ export function ElementNode({ el, selected, preview, previewData, previewItems, 
           className={!isLabel && el.type === 'title' ? 'font-semibold text-neutral-900' : 'text-neutral-900'}
           style={isLabel ? { fontFamily: "'Courier New', monospace" } : undefined}
         >
-          {isLabel ? labelText(el, previewData) : isDocTitle ? (docText || el.label) : (
+          {isLabel ? labelText(el, previewData) : isDocTitle ? documentTitle(el, previewData) : (
             <>
               {el.label && <span className="text-neutral-500" style={{ fontSize: '0.9em' }}>{el.label}：</span>}
               <span className="text-neutral-900">{docText}</span>
