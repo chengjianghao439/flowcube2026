@@ -19,6 +19,7 @@ import { PrintPreviewZoomControls } from '@/components/shared/PrintPreviewZoomCo
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { EmptyState } from '@/components/shared/EmptyState'
 import BarcodePreview from './BarcodePreview'
+import { continuationCss } from './printPaper'
 import { getSalePackingListApi } from '@/api/sale'
 import { getLogoApi } from '@/api/settings'
 import { downloadExport } from '@/lib/exportDownload'
@@ -78,21 +79,50 @@ function formatUnitTotals(list: PackingListUnitTotal[]): string {
   return list.map(item => `${item.qty} ${item.unit}`).join(' / ')
 }
 
-function buildPrintCss(paperSize: PackingPaperSize, rootId: string): string {
+function buildPrintCss(paperSize: PackingPaperSize, rootId: string, orderNo?: string): string {
+  const small = paperSize === 'A5'
   return `
+#${rootId}-page {
+  font-family: 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  color: #141414;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  print-color-adjust: exact;
+}
+#${rootId} .fc-pl-table { table-layout: fixed; border-bottom: 1px solid #777; font-size: ${small ? '8.5pt' : '9.5pt'}; }
+#${rootId} .fc-pl-table thead { background: #f0f1f2; border-block: 1px solid #aaa; }
+#${rootId} .fc-pl-table :is(th, td) { vertical-align: middle; line-height: 1.38; padding: 0.5em 0.38em; white-space: normal; }
+#${rootId} .fc-pl-table :is(th, td):first-child { width: 9%; padding-inline: 0; }
+#${rootId} .fc-pl-table :is(th, td):last-child { padding-right: 0; }
+#${rootId} .fc-pl-summary :is(th, td):last-child { width: 30%; padding-left: 1.3em; }
+#${rootId} .fc-pl-table td { border-top: 1px solid #cecece; }
+#${rootId} .fc-pl-heading { break-after: avoid; }
 @media print {
+  html, body { background: white !important; color-scheme: light; }
   body > *:not(#${rootId}) { display: none !important; }
   #${rootId} { position: static !important; overflow: visible !important; background: #fff !important; }
   #${rootId}-tb { display: none !important; }
   #${rootId}-canvas-wrap { padding: 0 !important; display: block !important; }
-  #${rootId}-page { box-shadow: none !important; margin: 0 !important; width: 100% !important; min-height: auto !important; transform: none !important; border: 0 !important; }
+  #${rootId}-canvas-wrap > div { width: 100% !important; }
+  #${rootId}-page { padding: 0 !important; box-shadow: none !important; margin: 0 !important; width: 100% !important; min-height: auto !important; transform: none !important; border: 0 !important; }
   #${rootId} .fc-pl-box { break-inside: avoid; page-break-inside: avoid; }
   #${rootId} .fc-pl-table thead { display: table-header-group; }
   #${rootId} .fc-pl-table tr { break-inside: avoid; page-break-inside: avoid; }
   #${rootId} .fc-pl-signoff { break-inside: avoid; page-break-inside: avoid; }
-  @page { size: ${paperSize}; margin: 10mm; }
+  #${rootId}-page > section:last-of-type { break-after: avoid; }
+  @page { size: ${paperSize}; margin: ${small ? '8mm 9mm' : '11mm 12mm'}; }
+  ${continuationCss(orderNo)}
 }
 `
+}
+
+function PackingField({ label, full, children }: { label: string; full?: boolean; children: React.ReactNode }) {
+  return (
+    <div className={`flex gap-2 leading-relaxed ${full ? 'col-span-2' : ''}`}>
+      <span className="w-[4.3em] shrink-0 text-neutral-600">{label}</span>
+      <span className="min-w-0">{children || '—'}</span>
+    </div>
+  )
 }
 
 export interface PackingListOverlayProps {
@@ -154,10 +184,10 @@ export function PackingListOverlay({
     if (!active) return
     const style = document.createElement('style')
     style.id = `${PRINT_STYLE_ID}-${instanceId}`
-    style.textContent = buildPrintCss(prefs.paperSize, printRootId)
+    style.textContent = buildPrintCss(prefs.paperSize, printRootId, packingList?.order.orderNo)
     document.head.appendChild(style)
     return () => { style.remove() }
-  }, [active, prefs.paperSize, instanceId, printRootId])
+  }, [active, prefs.paperSize, instanceId, printRootId, packingList?.order.orderNo])
 
   useLayoutEffect(() => {
     if (!active) return
@@ -403,12 +433,12 @@ export function PackingListOverlay({
           <div
             style={{
               width: `${paperWidthMm * docZoom}mm`,
-              maxWidth: '100%',
+              flexShrink: 0,
             }}
           >
             <article
               id={`${printRootId}-page`}
-              className="origin-top border border-neutral-300 bg-white text-neutral-900 shadow-lg"
+              className="origin-top bg-white text-neutral-900 shadow-lg"
               style={{
                 width: `${paperWidthMm}mm`,
                 minHeight: prefs.paperSize === 'A5' ? '210mm' : '297mm',
@@ -418,96 +448,42 @@ export function PackingListOverlay({
                 colorScheme: 'light',
               }}
             >
-              {/* ── 抬头区 ── */}
-              <header className="flex items-start justify-between gap-4 border-b-2 border-neutral-900 pb-3">
+              <header className="flex items-center justify-between gap-4 border-b-[0.65mm] border-neutral-900 pb-3">
                 <div className="flex min-w-0 items-center gap-3">
                   {brandLogo?.url && (
-                    <img
-                      src={brandLogo.url}
-                      alt="公司标识"
-                      className="h-11 max-w-[110px] shrink-0 object-contain"
-                    />
+                    <img src={brandLogo.url} alt="公司标识" className="h-11 max-w-[24mm] shrink-0 object-contain" />
                   )}
-                  <div className="min-w-0">
-                    {packingList.sender.companyName && (
-                      <p className="text-xs font-medium text-neutral-600 break-words">
-                        {packingList.sender.companyName}
-                      </p>
-                    )}
-                    <div className="flex flex-wrap items-baseline gap-2">
-                      <h1 className="text-xl font-bold tracking-wide text-neutral-950">发货清单</h1>
-                      <span className="text-xs font-medium text-neutral-500">装箱明细 / 收货核验联</span>
-                      {showBatchSection && packingList.order.currentBatchLabel && (
-                        <span className="rounded bg-neutral-900 px-1.5 py-0.5 text-xs font-semibold text-white">
-                          {packingList.order.currentBatchLabel}
-                        </span>
-                      )}
-                      {packingList.order.isPartialShipment && (
-                        <span className="rounded border border-neutral-800 px-1.5 py-0.5 text-xs font-semibold text-neutral-900">
-                          部分发货
-                        </span>
-                      )}
+                  <div>
+                    <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                      <h1 className="text-[20pt] font-bold leading-tight tracking-[0.06em]">发货清单</h1>
+                      <span className="text-xs text-neutral-600">收货核验联</span>
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-neutral-700">
+                      {packingList.sender.companyName && <span>{packingList.sender.companyName}</span>}
+                      {showBatchSection && packingList.order.currentBatchLabel && <strong>{packingList.order.currentBatchLabel}</strong>}
+                      {packingList.order.isPartialShipment && <strong className="border-l border-neutral-600 pl-2">部分发货</strong>}
                     </div>
                   </div>
                 </div>
-
-                {/* 醒目的总箱数角标 */}
-                <div className="shrink-0 rounded-md border-2 border-neutral-900 px-3 py-1.5 text-right">
-                  <div className="text-xs font-medium text-neutral-600">本单总箱数</div>
-                  <div className="text-lg font-bold leading-tight text-neutral-950 tabular-nums">
-                    共 {packingList.summary.totalBoxes} 箱
-                  </div>
-                  <div className="text-xs text-neutral-700 tabular-nums">
-                    {formatUnitTotals(packingList.summary.qtyByUnit)}
-                  </div>
+                <div className="max-w-[43%] shrink-0 text-right">
+                  <div className="text-[17pt] font-bold leading-tight">共 {packingList.summary.totalBoxes} 箱</div>
+                  <div className="mt-1 text-xs text-neutral-700">{formatUnitTotals(packingList.summary.qtyByUnit)}</div>
                 </div>
               </header>
 
-              {/* ── 收发货基本信息 ── */}
-              <section aria-label="订单与收货信息" className="mt-3 grid grid-cols-2 gap-x-5 gap-y-1.5 rounded border border-neutral-300 bg-neutral-50 px-3 py-2.5 text-xs">
-                <div className="break-words">
-                  <span className="text-neutral-500">销售单号：</span>
-                  <span className="font-mono font-semibold text-neutral-900">{packingList.order.orderNo}</span>
-                </div>
-                <div className="break-words">
-                  <span className="text-neutral-500">出库时间：</span>
-                  <span className="font-medium text-neutral-900 tabular-nums">
-                    {packingList.order.shippedAt ? formatDisplayDateTime(packingList.order.shippedAt) : formatDisplayDate(packingList.order.saleDate)}
-                  </span>
-                </div>
-                <div className="break-words">
-                  <span className="text-neutral-500">客户名称：</span>
-                  <span className="font-semibold text-neutral-900">{packingList.order.customerName || '—'}</span>
-                </div>
-                <div className="break-words">
-                  <span className="text-neutral-500">发出仓库：</span>
-                  <span className="font-medium text-neutral-900">{packingList.order.warehouseName || '—'}</span>
-                </div>
-                <div className="break-words">
-                  <span className="text-neutral-500">收货人：</span>
-                  <span className="font-medium text-neutral-900">
-                    {[packingList.order.receiverName, packingList.order.receiverPhone].filter(Boolean).join(' / ') || '—'}
-                  </span>
-                </div>
-                <div className="break-words">
-                  <span className="text-neutral-500">承运商 / 运单：</span>
-                  <span className="font-medium text-neutral-900 tabular-nums">
-                    {[
-                      packingList.order.carrierName,
-                      packingList.order.trackingNos.length ? packingList.order.trackingNos.join('、') : '',
-                    ].filter(Boolean).join(' · ') || '—'}
-                  </span>
-                </div>
-                <div className="col-span-2 break-words">
-                  <span className="text-neutral-500">收货地址：</span>
-                  <span className="text-neutral-900">{packingList.order.receiverAddress || '—'}</span>
-                </div>
-                {packingList.order.remark && (
-                  <div className="col-span-2 break-words">
-                    <span className="text-neutral-500">订单备注：</span>
-                    <span className="text-neutral-900">{packingList.order.remark}</span>
-                  </div>
-                )}
+              <section aria-label="订单与收货信息" className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs">
+                <PackingField label="销售单号"><strong>{packingList.order.orderNo}</strong></PackingField>
+                <PackingField label="出库时间">
+                  {packingList.order.shippedAt ? formatDisplayDateTime(packingList.order.shippedAt) : formatDisplayDate(packingList.order.saleDate)}
+                </PackingField>
+                <PackingField label="客户名称"><strong>{packingList.order.customerName || '—'}</strong></PackingField>
+                <PackingField label="发出仓库">{packingList.order.warehouseName}</PackingField>
+                <PackingField label="收货人">{[packingList.order.receiverName, packingList.order.receiverPhone].filter(Boolean).join(' / ')}</PackingField>
+                <PackingField label="物流信息">
+                  {[packingList.order.carrierName, packingList.order.trackingNos.join('、')].filter(Boolean).join(' · ')}
+                </PackingField>
+                <PackingField label="收货地址" full>{packingList.order.receiverAddress}</PackingField>
+                {packingList.order.remark && <PackingField label="订单备注" full>{packingList.order.remark}</PackingField>}
               </section>
 
               {/* ── 逐箱明细区（多批/部分发货时按第一批、第二批分节展示） ── */}
@@ -530,10 +506,10 @@ export function PackingListOverlay({
                   return (
                     <div key={batch.taskId} className="space-y-3">
                       {showBatchSection && (
-                        <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-neutral-400 bg-neutral-200/70 px-3 py-1.5 text-xs">
+                        <div className="fc-pl-heading flex flex-wrap items-center justify-between gap-2 border-t-2 border-neutral-900 pt-2 text-xs">
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="font-bold text-neutral-950">{batch.batchLabel}发货</span>
-                            {batch.taskNo && <span className="font-mono text-neutral-700">任务号：{batch.taskNo}</span>}
+                            {batch.taskNo && <span className="text-neutral-700">任务号：{batch.taskNo}</span>}
                             {batch.warehouseName && <span className="text-neutral-700">发出仓：{batch.warehouseName}</span>}
                             {batch.shippedAt && (
                               <span className="text-neutral-700 tabular-nums">
@@ -548,54 +524,49 @@ export function PackingListOverlay({
                       )}
 
                       {batchBoxes.map(pkg => (
-                        <div key={pkg.id} className="fc-pl-box overflow-hidden rounded border border-neutral-400">
+                        <div key={pkg.id} className="fc-pl-box">
                           {/* 箱头 */}
-                          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-neutral-400 bg-neutral-100 px-3 py-2">
-                            <div className="flex flex-wrap items-center gap-2 text-xs">
-                              <span className="rounded bg-neutral-900 px-2 py-0.5 text-xs font-bold text-white tabular-nums">
-                                {showBatchSection
-                                  ? `${pkg.batchLabel} · 第 ${pkg.boxNo} / ${pkg.totalBoxes} 箱`
-                                  : `第 ${pkg.boxNo} / ${pkg.totalBoxes} 箱`}
-                              </span>
-                              <span className="font-mono font-semibold text-neutral-900">箱码：{pkg.barcode}</span>
-                              {!showBatchSection && shippedTasks.length > 1 && pkg.warehouseName && (
-                                <span className="text-neutral-600">发出仓：{pkg.warehouseName}</span>
-                              )}
-                              {pkg.trackingNos.length > 0 && (
-                                <span className="font-mono text-neutral-700">运单：{pkg.trackingNos.join('、')}</span>
-                              )}
+                          <div className="fc-pl-heading flex items-center justify-between gap-3 border-t border-neutral-600 py-1.5">
+                            <div className="min-w-0 text-xs">
+                              <div className="flex flex-wrap items-center gap-x-3">
+                                <span className="border-r border-neutral-500 pr-3 text-sm font-bold">
+                                  {showBatchSection && `${pkg.batchLabel} · `}
+                                  第 {pkg.boxNo} / {pkg.totalBoxes} 箱
+                                </span>
+                                <strong>本箱 {pkg.skuCount} 种 · {formatUnitTotals(pkg.qtyByUnit)}</strong>
+                              </div>
+                              <div className="mt-0.5 flex flex-wrap gap-x-3 text-neutral-700">
+                                <span>箱码 {pkg.barcode}</span>
+                                {!showBatchSection && shippedTasks.length > 1 && pkg.warehouseName && <span>发出仓 {pkg.warehouseName}</span>}
+                                {pkg.trackingNos.length > 0 && <span>运单 {pkg.trackingNos.join('、')}</span>}
+                              </div>
                             </div>
-                            <div className="flex items-center gap-3">
-                              <span className="text-xs font-semibold text-neutral-900 tabular-nums">
-                                本箱 {pkg.skuCount} 种 · {formatUnitTotals(pkg.qtyByUnit)}
-                              </span>
-                              {prefs.showBarcode && pkg.barcode && (
-                                <div className="h-[30px] w-[124px] shrink-0 overflow-hidden bg-white px-1 py-0.5">
-                                  <BarcodePreview value={pkg.barcode} hri={false} />
-                                </div>
-                              )}
-                            </div>
+                            {prefs.showBarcode && pkg.barcode && (
+                              <div className="h-[9mm] w-[45mm] shrink-0 bg-white px-2">
+                                <BarcodePreview value={pkg.barcode} hri={false} />
+                              </div>
+                            )}
                           </div>
 
                           {/* 箱内明细表 */}
                           <table className="fc-pl-table w-full border-collapse text-xs">
                             <thead>
-                              <tr className="border-b border-neutral-300 bg-neutral-50 text-neutral-700">
-                                <th className="w-10 px-2 py-1.5 text-center font-semibold">序号</th>
-                                <th className="px-2 py-1.5 text-left font-semibold">商品名称 / 规格型号</th>
-                                <th className="w-28 px-2 py-1.5 text-left font-semibold">商品编码</th>
-                                <th className="w-24 px-2 py-1.5 text-right font-semibold">装箱数量</th>
+                              <tr className="text-neutral-800">
+                                <th className="px-2 py-1.5 text-center font-semibold">序号</th>
+                                <th className="px-2 py-1.5 text-left font-semibold">商品名称 / 型号</th>
+                                <th className="w-[20%] px-2 py-1.5 text-left font-semibold">商品编码</th>
+                                <th className="w-[17%] px-2 py-1.5 text-right font-semibold">装箱数量</th>
                                 {prefs.showCheckColumn && (
-                                  <th className="w-24 px-2 py-1.5 text-center font-semibold">实收核验</th>
+                                  <th className="w-[17%] px-2 py-1.5 text-center font-semibold">实收核验</th>
                                 )}
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-neutral-200">
                               {pkg.items.map((item, idx) => {
                                 const attrs = [
-                                  item.spec ? `型号：${item.spec}` : '',
+                                  item.spec,
                                   item.articleNumber ? `货号：${item.articleNumber}` : '',
-                                  item.color ? `颜色：${item.color}` : '',
+                                  item.color,
                                 ].filter(Boolean)
                                 return (
                                   <tr key={item.productId} className="align-top">
@@ -606,15 +577,16 @@ export function PackingListOverlay({
                                         <div className="mt-0.5 text-xs text-neutral-600">{attrs.join(' · ')}</div>
                                       )}
                                     </td>
-                                    <td className="px-2 py-1.5 font-mono text-neutral-700 break-words">
+                                    <td className="px-2 py-1.5 text-neutral-700 break-words">
                                       {item.productCode || '—'}
                                     </td>
-                                    <td className="px-2 py-1.5 text-right font-semibold text-neutral-950 tabular-nums whitespace-nowrap">
+                                    <td className="px-2 py-1.5 text-right font-semibold text-neutral-950 tabular-nums">
                                       {item.qty} {item.unit}
                                     </td>
                                     {prefs.showCheckColumn && (
-                                      <td className="px-2 py-1.5 text-center text-neutral-600 whitespace-nowrap">
-                                        ☐ 实收 ____
+                                      <td className="px-2 py-1.5 text-center text-neutral-600">
+                                        <span className="inline-block h-[3mm] w-[3mm] border border-neutral-600 align-middle" />
+                                        <span className="ml-1 inline-block w-1/2 border-b border-neutral-600 align-bottom" />
                                       </td>
                                     )}
                                   </tr>
@@ -623,7 +595,7 @@ export function PackingListOverlay({
                             </tbody>
                           </table>
                           {pkg.remark && (
-                            <div className="border-t border-neutral-200 bg-neutral-50 px-3 py-1 text-xs text-neutral-600">
+                            <div className="pt-1.5 text-xs text-neutral-600">
                               箱备注：{pkg.remark}
                             </div>
                           )}
@@ -636,19 +608,19 @@ export function PackingListOverlay({
 
               {/* ── 商品汇总反查表 ── */}
               {prefs.showSkuSummary && skuSummary.length > 0 && (
-                <section aria-label="商品汇总与箱号分布" className="fc-pl-box mt-4 overflow-hidden rounded border border-neutral-300">
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-neutral-300 bg-neutral-100 px-3 py-1.5 text-xs font-semibold text-neutral-900">
+                <section aria-label="商品汇总与箱号分布" className="fc-pl-box mt-5">
+                  <div className="fc-pl-heading flex flex-wrap items-center justify-between gap-2 border-t-2 border-neutral-900 py-2 text-xs font-semibold text-neutral-900">
                     <span>商品汇总与所在箱号对照</span>
                     <span className="tabular-nums">
                       共 {packingList.summary.totalSkuCount} 种商品 · {formatUnitTotals(packingList.summary.qtyByUnit)}
                     </span>
                   </div>
-                  <table className="fc-pl-table w-full border-collapse text-xs">
+                  <table className="fc-pl-table fc-pl-summary w-full border-collapse text-xs">
                     <thead>
-                      <tr className="border-b border-neutral-200 bg-neutral-50 text-neutral-700">
-                        <th className="w-10 px-2 py-1 text-center font-semibold">序号</th>
-                        <th className="px-2 py-1 text-left font-semibold">商品名称 / 规格</th>
-                        <th className="w-24 px-2 py-1 text-right font-semibold">实发合计</th>
+                      <tr className="text-neutral-800">
+                        <th className="px-2 py-1 text-center font-semibold">序号</th>
+                        <th className="px-2 py-1 text-left font-semibold">商品名称 / 型号</th>
+                        <th className="w-[17%] px-2 py-1 text-right font-semibold">实发合计</th>
                         <th className="px-2 py-1 text-left font-semibold">所在箱号及数量</th>
                       </tr>
                     </thead>
@@ -659,12 +631,12 @@ export function PackingListOverlay({
                           <td className="px-2 py-1 break-words">
                             <span className="font-medium text-neutral-950">{sku.productName}</span>
                             {(sku.spec || sku.color) && (
-                              <span className="ml-1.5 text-neutral-600">
-                                {[sku.spec, sku.color].filter(Boolean).join(' / ')}
+                              <span className="mt-0.5 block text-neutral-600">
+                                {[sku.spec, sku.color].filter(Boolean).join(' · ')}
                               </span>
                             )}
                           </td>
-                          <td className="px-2 py-1 text-right font-semibold text-neutral-950 tabular-nums whitespace-nowrap">
+                          <td className="px-2 py-1 text-right font-semibold text-neutral-950 tabular-nums">
                             {sku.totalQty} {sku.unit}
                           </td>
                           <td className="px-2 py-1 text-neutral-700 tabular-nums break-words">
@@ -683,8 +655,8 @@ export function PackingListOverlay({
 
               {/* ── 未发货明细（部分发货时明确告知待补发商品与数量） ── */}
               {prefs.showUnshipped && unshippedItems.length > 0 && (
-                <section aria-label="未发货明细" className="fc-pl-box mt-4 overflow-hidden rounded border border-neutral-500">
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-neutral-400 bg-neutral-100 px-3 py-1.5 text-xs font-semibold text-neutral-950">
+                <section aria-label="未发货明细" className="fc-pl-box mt-5">
+                  <div className="fc-pl-heading flex flex-wrap items-center justify-between gap-2 border-t-2 border-neutral-900 py-2 text-xs font-semibold text-neutral-950">
                     <span>未发货明细（待后续批次补发）</span>
                     <span className="tabular-nums">
                       共 {packingList.summary.unshippedSkuCount} 种 · 剩余未发 {formatUnitTotals(packingList.summary.unshippedQtyByUnit)}
@@ -692,21 +664,21 @@ export function PackingListOverlay({
                   </div>
                   <table className="fc-pl-table w-full border-collapse text-xs">
                     <thead>
-                      <tr className="border-b border-neutral-300 bg-neutral-50 text-neutral-700">
-                        <th className="w-10 px-2 py-1 text-center font-semibold">序号</th>
-                        <th className="px-2 py-1 text-left font-semibold">商品名称 / 规格型号</th>
-                        <th className="w-28 px-2 py-1 text-left font-semibold">商品编码</th>
-                        <th className="w-20 px-2 py-1 text-right font-semibold">订购数</th>
-                        <th className="w-20 px-2 py-1 text-right font-semibold">累计已发</th>
-                        <th className="w-24 px-2 py-1 text-right font-semibold">未发数量</th>
+                      <tr className="text-neutral-800">
+                        <th className="px-2 py-1 text-center font-semibold">序号</th>
+                        <th className="px-2 py-1 text-left font-semibold">商品名称 / 型号</th>
+                        <th className="w-[20%] px-2 py-1 text-left font-semibold">商品编码</th>
+                        <th className="w-[14%] px-2 py-1 text-right font-semibold">订购数</th>
+                        <th className="w-[14%] px-2 py-1 text-right font-semibold">累计已发</th>
+                        <th className="w-[17%] px-2 py-1 text-right font-semibold">未发数量</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-neutral-200">
                       {unshippedItems.map((item, idx) => {
                         const attrs = [
-                          item.spec ? `型号：${item.spec}` : '',
+                          item.spec,
                           item.articleNumber ? `货号：${item.articleNumber}` : '',
-                          item.color ? `颜色：${item.color}` : '',
+                          item.color,
                         ].filter(Boolean)
                         return (
                           <tr key={item.productId} className="align-top">
@@ -717,16 +689,16 @@ export function PackingListOverlay({
                                 <div className="mt-0.5 text-xs text-neutral-600">{attrs.join(' · ')}</div>
                               )}
                             </td>
-                            <td className="px-2 py-1.5 font-mono text-neutral-700 break-words">
+                            <td className="px-2 py-1.5 text-neutral-700 break-words">
                               {item.productCode || '—'}
                             </td>
-                            <td className="px-2 py-1.5 text-right text-neutral-700 tabular-nums whitespace-nowrap">
+                            <td className="px-2 py-1.5 text-right text-neutral-700 tabular-nums">
                               {item.orderedQty} {item.unit}
                             </td>
-                            <td className="px-2 py-1.5 text-right text-neutral-700 tabular-nums whitespace-nowrap">
+                            <td className="px-2 py-1.5 text-right text-neutral-700 tabular-nums">
                               {item.shippedQty} {item.unit}
                             </td>
-                            <td className="px-2 py-1.5 text-right font-bold text-neutral-950 tabular-nums whitespace-nowrap">
+                            <td className="px-2 py-1.5 text-right font-bold text-neutral-950 tabular-nums">
                               {item.unshippedQty} {item.unit}
                             </td>
                           </tr>
@@ -738,14 +710,16 @@ export function PackingListOverlay({
               )}
 
               {/* ── 收货签收栏 ── */}
-              <footer className="fc-pl-signoff mt-5 border-t border-neutral-400 pt-3 text-xs text-neutral-700">
+              <footer className="fc-pl-signoff mt-5 text-xs text-neutral-700">
                 <p className="leading-relaxed">
-                  验货提示：请收货人先清点外箱总数（共 <strong className="text-neutral-950">{packingList.summary.totalBoxes}</strong> 箱），再对照本清单逐箱核对箱内商品与数量；如发现破损、短少或错发，请拍照留存并及时联系发货方。
+                  请逐箱核对品名和数量。发现破损、短少或错发，请拍照并联系发货方。
                 </p>
-                <div className="mt-4 grid grid-cols-3 gap-4 text-neutral-900">
-                  <div>收货人签字：__________________</div>
-                  <div>签收日期：____年___月___日</div>
-                  <div>异常 / 短少说明：______________</div>
+                <div className="mb-4 mt-6 grid grid-cols-3 gap-4 text-neutral-900">
+                  {['收货人签字', '签收日期', '异常说明'].map(title => (
+                    <div key={title} className="flex gap-2">
+                      {title}<span className="flex-1 border-b border-neutral-600" />
+                    </div>
+                  ))}
                 </div>
                 <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-neutral-200 pt-2 text-xs text-neutral-500">
                   <span>

@@ -11,6 +11,7 @@
  * 标签取值来源：backend/src/modules/print-jobs/labelVariables.js。
  */
 
+import { PRINT_DEFAULTS } from '@/generated/printDefaults'
 import type { TemplateElement } from '@/types/print-template'
 
 /** 可拖拽字段定义：编辑器字段面板 + 拖入画布时的默认尺寸（图标由编辑器按 type 映射） */
@@ -53,7 +54,7 @@ export const SALE_TOTAL_FIELD_DEFS: PrintFieldDef[] = [
   { key: 'netAmount', label: '订单金额', type: 'text', defaultW: 83, defaultH: 8 },
 ]
 
-/** 各标签类型可拖拽字段（type 5–10），与后端 enqueue*LabelJob 提供变量一致 */
+/** 各标签类型可拖拽字段（type 5–11），与后端 enqueue*LabelJob 提供变量一致 */
 export const LABEL_FIELD_DEFS_BY_TYPE: Record<number, PrintFieldDef[]> = {
   5: [
     { key: 'rack_barcode', label: '货架条码', type: 'barcode', defaultW: 72, defaultH: 14 },
@@ -160,55 +161,10 @@ export const TABLE_COLUMN_OPTIONS: TableColumnOption[] = [
   { key: 'remark', label: '备注' },
 ]
 
-/**
- * 标签模板默认画布元素（type 5–10）。
- * 与后端 backend/src/database/079_seed_default_print_templates.sql 种子模板同构；
- * 默认纸张 75×50mm。
- */
-export const DEFAULT_LABEL_ELEMENTS: Record<number, TemplateElement[]> = {
-  5: [
-    { id: 'lb5_bc', type: 'barcode', fieldKey: 'rack_barcode', label: '货架条码', x: 2, y: 2, width: 71, height: 12, fontSize: 10, fontWeight: 'normal', textAlign: 'left', border: false },
-    { id: 'lb5_rc', type: 'text', fieldKey: 'rack_code', label: '货架编码', x: 2, y: 16, width: 71, height: 6, fontSize: 9, fontWeight: 'normal', textAlign: 'left', border: false },
-    { id: 'lb5_z', type: 'text', fieldKey: 'zone', label: '库区', x: 2, y: 24, width: 71, height: 6, fontSize: 8, fontWeight: 'normal', textAlign: 'left', border: false },
-    { id: 'lb5_n', type: 'text', fieldKey: 'name', label: '名称', x: 2, y: 32, width: 71, height: 14, fontSize: 8, fontWeight: 'normal', textAlign: 'left', border: false },
-  ],
-  6: [
-    { id: 'lb6_bc', type: 'barcode', fieldKey: 'container_code', label: '库存条码', x: 2, y: 2, width: 71, height: 12, fontSize: 10, fontWeight: 'normal', textAlign: 'left', border: false },
-    { id: 'lb6_pn', type: 'text', fieldKey: 'product_name', label: '品名', x: 2, y: 16, width: 71, height: 8, fontSize: 9, fontWeight: 'normal', textAlign: 'left', border: false },
-    { id: 'lb6_q', type: 'text', fieldKey: 'qty', label: '数量', x: 2, y: 26, width: 71, height: 6, fontSize: 9, fontWeight: 'normal', textAlign: 'left', border: false },
-  ],
-  7: [
-    { id: 'lb7_bc', type: 'barcode', fieldKey: 'box_code', label: '物流条码', x: 2, y: 2, width: 71, height: 10, fontSize: 10, fontWeight: 'normal', textAlign: 'left', border: false },
-    { id: 'lb7_tn', type: 'text', fieldKey: 'task_no', label: '任务号', x: 2, y: 14, width: 71, height: 5, fontSize: 8, fontWeight: 'normal', textAlign: 'left', border: false },
-    { id: 'lb7_cn', type: 'text', fieldKey: 'customer_name', label: '客户', x: 2, y: 20, width: 40, height: 5, fontSize: 8, fontWeight: 'normal', textAlign: 'left', border: false },
-    { id: 'lb7_ca', type: 'text', fieldKey: 'carrier_name', label: '快递', x: 42, y: 20, width: 31, height: 5, fontSize: 8, fontWeight: 'normal', textAlign: 'left', border: false },
-    { id: 'lb7_ft', type: 'text', fieldKey: 'freight_type_name', label: '运费', x: 2, y: 26, width: 40, height: 5, fontSize: 8, fontWeight: 'normal', textAlign: 'left', border: false },
-    { id: 'lb7_pc', type: 'text', fieldKey: 'piece_count', label: '件数', x: 42, y: 26, width: 31, height: 5, fontSize: 8, fontWeight: 'normal', textAlign: 'left', border: false },
-    { id: 'lb7_il', type: 'text', fieldKey: 'item_list', label: '装箱内容', x: 2, y: 33, width: 71, height: 14, fontSize: 7, fontWeight: 'normal', textAlign: 'left', border: false },
-  ],
-  8: [
-    { id: 'lb8_bc', type: 'barcode', fieldKey: 'product_code', label: '产品条码', x: 2, y: 2, width: 71, height: 12, fontSize: 10, fontWeight: 'normal', textAlign: 'left', border: false },
-    { id: 'lb8_pn', type: 'text', fieldKey: 'product_name', label: '产品名称', x: 2, y: 16, width: 71, height: 8, fontSize: 9, fontWeight: 'normal', textAlign: 'left', border: false },
-    { id: 'lb8_sp', type: 'text', fieldKey: 'spec', label: '型号', x: 2, y: 26, width: 71, height: 6, fontSize: 9, fontWeight: 'normal', textAlign: 'left', border: false },
-  ],
-  9: [
-    { id: 'lb9_bc', type: 'barcode', fieldKey: 'container_code', label: '散件盒条码', x: 2, y: 2, width: 71, height: 12, fontSize: 10, fontWeight: 'normal', textAlign: 'left', border: false },
-    { id: 'lb9_pn', type: 'text', fieldKey: 'product_name', label: '品名', x: 2, y: 16, width: 71, height: 10, fontSize: 10, fontWeight: 'normal', textAlign: 'left', border: false },
-  ],
-  10: [
-    { id: 'lb10_bc', type: 'barcode', fieldKey: 'location_barcode', label: '库位条码', x: 2, y: 2, width: 71, height: 12, fontSize: 10, fontWeight: 'normal', textAlign: 'left', border: false },
-    { id: 'lb10_lc', type: 'text', fieldKey: 'location_code', label: '库位编码', x: 2, y: 16, width: 71, height: 6, fontSize: 9, fontWeight: 'normal', textAlign: 'left', border: false },
-    { id: 'lb10_z', type: 'text', fieldKey: 'zone', label: '库区', x: 2, y: 24, width: 71, height: 6, fontSize: 8, fontWeight: 'normal', textAlign: 'left', border: false },
-    { id: 'lb10_n', type: 'text', fieldKey: 'name', label: '名称', x: 2, y: 32, width: 71, height: 14, fontSize: 8, fontWeight: 'normal', textAlign: 'left', border: false },
-  ],
-  // 取货标签（批 B2 type 11）默认画布
-  11: [
-    { id: 'lb11_bc', type: 'barcode', fieldKey: 'container_code', label: '取货码', x: 2, y: 2, width: 71, height: 12, fontSize: 10, fontWeight: 'normal', textAlign: 'left', border: false },
-    { id: 'lb11_pn', type: 'text', fieldKey: 'product_name', label: '品名', x: 2, y: 16, width: 71, height: 8, fontSize: 9, fontWeight: 'normal', textAlign: 'left', border: false },
-    { id: 'lb11_q', type: 'text', fieldKey: 'qty', label: '取货数量', x: 2, y: 26, width: 71, height: 6, fontSize: 9, fontWeight: 'normal', textAlign: 'left', border: false },
-    { id: 'lb11_so', type: 'text', fieldKey: 'sale_order_no', label: '销售单号', x: 2, y: 34, width: 71, height: 6, fontSize: 8, fontWeight: 'normal', textAlign: 'left', border: false },
-  ],
-}
+/** 新建和还原使用与后端相同的出厂版本，调用方在编辑前复制。 */
+export const DEFAULT_LABEL_ELEMENTS: Record<number, TemplateElement[]> = Object.fromEntries(
+  Object.entries(PRINT_DEFAULTS).filter(([type]) => Number(type) >= 5),
+)
 
 /** 标签画布预览示例数据（与打印变量一致，字段面板收敛后自动跟随） */
 export const LABEL_PREVIEW_SAMPLE: Record<number, Record<string, string>> = {

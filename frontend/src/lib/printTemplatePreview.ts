@@ -3,7 +3,8 @@ import type { SaleOrder } from '@/types/sale'
 import type { PurchaseOrder } from '@/types/purchase'
 import type { WarehouseTask } from '@/api/warehouse-tasks'
 import type { TemplateElement, TemplateType } from '@/types/print-template'
-import { DEFAULT_LABEL_ELEMENTS } from '@/constants/printFieldDefs'
+import { PRINT_DEFAULTS } from '@/generated/printDefaults'
+import type { PrintItem } from '@/components/print/TemplateRenderer'
 import { mapSaleOrderToPrint, mapPurchaseOrderToPrint, mapReturnOrderToPrint } from './orderPrintData'
 import { formatDisplayDate, formatDisplayDateTime } from './dateTime'
 
@@ -11,10 +12,18 @@ type PreviewSource =
   | { kind: 'label'; data: Record<string, string | number | null> }
   | { kind: 'sale'; record: SaleOrder }
   | { kind: 'purchase'; record: PurchaseOrder }
-  | { kind: 'return'; record: Parameters<typeof mapReturnOrderToPrint>[0] & { returnNo?: string } }
+  | { kind: 'return'; record: Parameters<typeof mapReturnOrderToPrint>[0] }
   | { kind: 'warehouse-task'; record: WarehouseTask }
 export type PrintTemplatePreview = PreviewSource & { type: TemplateType; sourceLabel: string }
 export type PreviewTableRow = Record<string, string>
+
+export function printItemCells(it: PrintItem): PreviewTableRow {
+  return {
+    articleNo: it.articleNumber ?? '', code: it.productCode, name: it.productName,
+    spec: it.spec ?? '', color: it.color ?? '', unit: it.unit, qty: String(it.quantity),
+    price: it.priceText ?? money(it.unitPrice), amount: it.amountText ?? money(it.amount), remark: it.remark ?? '',
+  }
+}
 
 export function adaptTemplatePreview(source: PrintTemplatePreview): { data: Record<string, string>; items: PreviewTableRow[] } {
   if (source.kind === 'label') return { data: Object.fromEntries(Object.entries(source.data).map(([key, value]) => [key, String(value ?? '')])), items: [] }
@@ -27,26 +36,29 @@ export function adaptTemplatePreview(source: PrintTemplatePreview): { data: Reco
   }
   const mapped = source.kind === 'sale' ? mapSaleOrderToPrint(source.record)
     : source.kind === 'purchase' ? mapPurchaseOrderToPrint(source.record)
-      : mapReturnOrderToPrint({ ...source.record, orderNo: source.record.returnNo ?? source.record.orderNo })
+      : mapReturnOrderToPrint(source.record)
   return {
     data: mapped.data,
-    items: mapped.items.map(it => ({ articleNo: it.articleNumber ?? '', code: it.productCode, name: it.productName, spec: it.spec ?? '', color: it.color ?? '', unit: it.unit, qty: String(it.quantity), price: it.priceText ?? money(it.unitPrice), amount: money(it.amount), remark: it.remark ?? '' })),
+    items: mapped.items.map(printItemCells),
   }
 }
 
-/** 只在初始空画布已取到真实记录时提供排版起点，元素始终保存字段引用。 */
-export function defaultPreviewElements(type: TemplateType, widthMm = 210, heightMm = 297): TemplateElement[] {
-  if (type >= 5) return DEFAULT_LABEL_ELEMENTS[type].map(el => ({ ...el, x: el.x * widthMm / 75, y: el.y * heightMm / 50, width: el.width * widthMm / 75, height: el.height * heightMm / 50 }))
-  const fullWidth = widthMm - 20
-  const halfWidth = (fullWidth - 10) / 2
-  const rightX = 20 + halfWidth
-  const tableHeight = Math.min(110, heightMm - 88)
-  const field = (fieldKey: string, label: string, y: number, x = 10, width = halfWidth): TemplateElement => ({ id: `real-${type}-${fieldKey}`, type: 'text', fieldKey, label, x, y, width, height: 8, fontSize: 10, fontWeight: 'normal', textAlign: 'left', border: false })
-  return [
-    { ...field('title', '单据', 10, 10, fullWidth), type: 'title', height: 12, fontSize: 18, textAlign: 'center' },
-    field('orderNo', '单据编号', 28), field('orderDate', '单据日期', 28, rightX),
-    field(type === 2 ? 'supplierName' : 'customerName', type === 2 ? '供应商' : '客户', 38), field('warehouseName', '仓库', 38, rightX),
-    { ...field('itemsTable', '商品明细', 52, 10, fullWidth), type: 'table', height: tableHeight, tableColumns: ['code', 'name', 'spec', 'unit', 'qty', ...(type === 4 ? [] : ['price', 'amount'])] },
-    field('remark', '备注', 60 + tableHeight, 10, fullWidth),
-  ]
+/** 单据按纸张同比调整，表格列宽与元素一起缩放。复制嵌套字段以隔离编辑和撤销。 */
+export function defaultPreviewElements(type: TemplateType, widthMm = type < 5 ? 210 : 75, heightMm = type < 5 ? 297 : 50): TemplateElement[] {
+  const sx = widthMm / (type < 5 ? 210 : 75)
+  const sy = heightMm / (type < 5 ? 297 : 50)
+  const elements = structuredClone(PRINT_DEFAULTS[type])
+  for (const el of elements) {
+    el.x *= sx
+    el.y *= sy
+    el.width *= sx
+    el.height *= sy
+    if (type >= 5) continue
+    el.fontSize = Math.max(7, el.fontSize * Math.min(sx, sy))
+    if (el.tableMinRowHeightMm) el.tableMinRowHeightMm *= sy
+    if (el.tableColumnWidths) {
+      for (const key of Object.keys(el.tableColumnWidths)) el.tableColumnWidths[key] *= sx
+    }
+  }
+  return elements
 }

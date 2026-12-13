@@ -11,6 +11,7 @@ const schema = z.object({
     fieldKey: key, label: z.string().max(1000), x: dimension, y: dimension,
     width: dimension, height: dimension, fontSize: z.number().finite().min(1).max(100),
     fontWeight: z.enum(['normal', 'bold']), textAlign: z.enum(['left', 'center', 'right']), border: z.boolean(),
+    printStyle: z.enum(['document', 'signature']).optional(),
     tableColumns: z.array(key).max(MAX_DOCUMENT_COLUMNS).optional(), showIndex: z.boolean().optional(),
     nameAttrs: z.array(key).max(10).optional(), tableColumnWidths: z.record(key, dimension).refine(v => Object.keys(v).length <= 10).optional(),
     tableRowWrap: z.boolean().optional(), tableMinRowHeightMm: dimension.optional(),

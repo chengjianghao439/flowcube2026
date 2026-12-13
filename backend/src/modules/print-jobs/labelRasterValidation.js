@@ -12,6 +12,7 @@ function validateLabelInput({ layout, data = {} } = {}) {
   if (!data || typeof data !== 'object' || Array.isArray(data) || Object.keys(data).length > 100) invalid('标签内容格式不正确')
   for (const el of layout.elements) {
     if (!el || !['text', 'title', 'barcode'].includes(el.type)) invalid('标签仅支持文字、标题和条码元素')
+    if (el.printStyle != null && !['badge', 'headline', 'detail'].includes(el.printStyle)) invalid('标签文字样式不正确')
     for (const key of ['x', 'y', 'width', 'height']) {
       if (!Number.isFinite(el[key]) || Math.abs(el[key]) > 500 || (['width', 'height'].includes(key) && el[key] <= 0)) invalid('标签元素位置或尺寸不正确')
     }
@@ -33,7 +34,7 @@ function prepareLabelInput(input) {
     if (el.type === 'barcode' && text.length > 256) invalid('条码内容过长，请缩短条码')
     data[el.fieldKey] = el.type === 'barcode' ? text : text.length > 4096 ? text.slice(0, 4095) + '…' : text
   }
-  const keys = ['type', 'fieldKey', 'label', 'showLabel', 'x', 'y', 'width', 'height', 'fontHeightMm', 'fontSize', 'textAlign', 'barcodeSymbology', 'barcodeHRI']
+  const keys = ['type', 'fieldKey', 'label', 'showLabel', 'x', 'y', 'width', 'height', 'fontHeightMm', 'fontSize', 'textAlign', 'barcodeSymbology', 'barcodeHRI', 'printStyle']
   const layout = {
     canvasWidthMm: input.layout.canvasWidthMm, canvasHeightMm: input.layout.canvasHeightMm, dpi: input.layout.dpi,
     elements: input.layout.elements.map(el => Object.fromEntries(keys.map(key => [key, el[key]]))),

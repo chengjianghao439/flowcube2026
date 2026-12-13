@@ -36,6 +36,79 @@ function drawText(ctx, value, x, y, w, h, size, align = 'left') {
   ctx.restore()
 }
 
+// 出厂标签文字在自己的框内居中排布。先保留完整文字，再逐级缩小；
+// 超长说明在可读字号内仍放不下时显式省略。条码及码下原文不经过这里。
+function drawFittedText(ctx, p, x, y, w, h, dot) {
+  const badge = p.printStyle === 'badge'
+  const pad = Math.round(dot * (badge ? 0.9 : 0.2))
+  const available = w - 2 * pad
+  if (available <= 0 || h <= 0) return
+  const chars = Array.from(p.text.replace(/[\r\n\t]+/g, ' '))
+  const maxSize = Math.max(1, Math.min(h, Math.round(dot * p.fontHeightMm)))
+  const minSize = Math.min(maxSize, Math.round(2.6 * dot))
+  const lines = []
+  ctx.save()
+  ctx.beginPath(); ctx.rect(x, y, w, h); ctx.clip()
+  if (badge) {
+    ctx.fillStyle = '#000'
+    ctx.fillRect(x, y, w, h)
+    ctx.fillStyle = '#fff'
+  }
+  const anchor = p.align === 'center' ? x + w / 2 : p.align === 'right' ? x + w - pad : x + pad
+  ctx.textAlign = p.align
+  ctx.textBaseline = 'alphabetic'
+  function fit(size) {
+    ctx.font = `${size}px "${FONT}"`
+    const metrics = ctx.measureText('国Ag')
+    const ascent = Math.ceil(metrics.actualBoundingBoxAscent)
+    const lineHeight = Math.max(size, ascent + Math.ceil(metrics.actualBoundingBoxDescent))
+    const count = badge ? 1 : Math.max(1, Math.floor(h / lineHeight))
+    let offset = 0
+    lines.length = 0
+    while (offset < chars.length && lines.length < count) {
+      // 二分行尾，避免对长品名逐字符反复测量整段文本。
+      let start = offset, end = chars.length
+      while (start < end) {
+        const mid = Math.ceil((start + end) / 2)
+        if (ctx.measureText(chars.slice(offset, mid).join('')).width <= available) start = mid
+        else end = mid - 1
+      }
+      lines.push(chars.slice(offset, start).join(''))
+      if (start === offset) break
+      offset = start
+    }
+    return { full: offset === chars.length, ascent, lineHeight }
+  }
+  let low = minSize, high = maxSize
+  let block = fit(maxSize)
+  if (!block.full) {
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2)
+      if (fit(mid).full) low = mid
+      else high = mid - 1
+    }
+    block = fit(low)
+    if (!block.full && lines.length) {
+      const last = Array.from(lines.pop())
+      while (last.length && ctx.measureText(last.join('') + '…').width > available) last.pop()
+      lines.push(last.join('') + '…')
+    }
+  }
+  const lineMetrics = lines.length === 1 ? ctx.measureText(lines[0]) : null
+  const top = y + Math.floor((h - lines.length * block.lineHeight) / 2)
+  for (const [index, line] of lines.entries()) {
+    const baseline = lineMetrics
+      ? y + Math.round((h + lineMetrics.actualBoundingBoxAscent - lineMetrics.actualBoundingBoxDescent) / 2)
+      : top + block.ascent + index * block.lineHeight
+    ctx.fillText(line, anchor, baseline)
+    if (p.printStyle === 'headline' || badge) {
+      // 使用同一随包字体加一个打印点，避免依赖工作站是否安装粗体字。
+      ctx.fillText(line, anchor + 1, baseline)
+    }
+  }
+  ctx.restore()
+}
+
 function drawBarcode(ctx, p, x, y, w, h, dot) {
   const encoded = {}
   try { JsBarcode(encoded, p.value, { format: p.symbology === 'ean13' ? 'EAN13' : 'CODE128', displayValue: true, margin: 0 }) } catch {
@@ -76,6 +149,8 @@ function renderLabel(input) {
     if (p.kind === 'barcode') {
       if (x < 0 || y < 0 || x + w > widthDots || y + h > heightDots) invalid('条码超出纸张边界，请调整位置或尺寸')
       drawBarcode(ctx, p, x, y, w, h, dot)
+    } else if (p.printStyle) {
+      drawFittedText(ctx, p, x, y, w, h, dot)
     } else {
       drawText(ctx, p.text, x, y, w, h, Math.max(1, Math.round(p.fontHeightMm * dot)), p.align)
     }

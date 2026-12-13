@@ -8,7 +8,7 @@ const { assertPrintBudget } = require('../print-jobs/print-budget')
 const TYPE_NAME = {
   1: '销售订单',
   2: '采购订单',
-  3: '出库单',
+  3: '退货单',
   4: '仓库任务单',
   5: '货架条码标签(ZPL)',
   6: '库存条码标签(ZPL)',

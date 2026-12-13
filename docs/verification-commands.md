@@ -50,6 +50,12 @@
 - `npm run test:frontend-unit` 包含启动与登录重连、工作区草稿、流式列宽、虚拟滚动、键盘焦点、更新面板、打印机可见性、未绑定停轮询、长批次和绑定失效。应用类型检查使用 `cd frontend && node node_modules/typescript/bin/tsc --noEmit -p tsconfig.app.json`。
 - 本地桌面构建可用合成接口模拟慢响应头、慢正文、网络恢复与状态变化。复核 1366 × 768、1024 × 600 下的表格可视区、固定列命中、弹窗按钮和切页位置。另在 Windows 实机核对多屏 DPI、升级与取消 UAC、长时运行、最小化领取、两台电脑分区出纸和回执中断。
 
+## 默认打印模板专项
+
+- 调整 `backend/src/modules/print-templates/builtin-layouts.js` 后运行 `node scripts/generate-print-defaults.cjs`。`npm run test:label` 校验前端副本与后端一致、版式边界、标签预览和 ZPL、203/300 DPI 条码解码、小满 PDF 和 Excel 草稿。已执行的模板迁移保持原文，后续升级须另加迁移。
+- `npm run test:frontend-unit` 包含默认布局、撤销、换纸、单据金额精度、退货详情归属与权限、打印预览。`npm run dev:test-db -- smoke:qa-role-upgrade` 验证空库模板和迁移 350 对旧模板的保护。`npm run dev:test-db -- smoke:print-template-preview` 核对按业务权限取数及打印队列无变化。
+- 在本地隔离库逐项打开、预览、保存、再打开。检查长单据首尾页、续页表头、签字区、发货清单 A4/A5 和带小数的单价。检查两种分辨率的上机出纸、扫码和补打状态时，使用现场打印机、标签纸及测试单独立验收。
+
 ## 分区打印专项
 
 - 从 342 升级时，用 `npm run smoke:qa-role-upgrade` 在独立实例核对箱贴的历史结果和领取凭据，确认作废、重新打开的箱子不能再使用旧标签，当前箱和面单不受影响。`npm run smoke:print-queue` 另测不限仓账号在 PDA 选仓后的封箱与补打范围。

@@ -10,6 +10,7 @@ import { getByRole } from '@testing-library/dom'
 import { SectionVisibilityContext } from '@/components/layout/SectionVisibilityContext'
 import { TabPathContext } from '@/components/layout/TabPathContext'
 import { DEFAULT_LABEL_ELEMENTS } from '@/constants/printFieldDefs'
+import { defaultPreviewElements } from '@/lib/printTemplatePreview'
 import { useDirtyGuardStore } from '@/store/dirtyGuardStore'
 import { canvasHitAreas } from './components/editorUtils'
 import PrintTemplateEditor from './editor'
@@ -71,6 +72,48 @@ test('已有 A4 模板加载后按实际画布列宽缩放，手动重置不随�
   await click('保存')
   expect(mocks.save).toHaveBeenCalledTimes(1)
   expect(mocks.save.mock.calls[0][0]).toMatchObject({ id: 10, type: 1, paperSize: 'A4', layout: { elements: [field] } })
+})
+
+test('自定义单据可恢复出厂布局和撤销，预览展示全部明细，没有保存就不改旧模板', async () => {
+  const field = { ...defaultPreviewElements(1)[0], label: '自定义抬头', x: 15 }
+  const saved = { ...tpl, type: 1, name: '自定义销售单', paperSize: 'A4', layout: { elements: [field] } }
+  mocks.detail.mockResolvedValue(saved)
+  mocks.sample.mockResolvedValue({ type: 1, kind: 'sale', sourceLabel: 'SO-12', record: {
+    orderNo: 'SO-12', items: Array.from({ length: 12 }, (_, i) => ({
+      productCode: `SKU-${i + 1}`, productName: '测试商品', unit: '件', quantity: 1, unitPrice: 2, amount: 2,
+    })),
+  } })
+  await render()
+  const count = () => host.querySelectorAll('[role="button"][aria-label^="元素："]').length
+  expect(count()).toBe(1)
+  await click('恢复默认布局')
+  expect(count()).toBe(defaultPreviewElements(1).length)
+  await click('预览')
+  const preview = host.querySelector('[data-print-sheet="A4"]')!
+  expect(preview.querySelectorAll('tbody tr')).toHaveLength(12)
+  expect(preview.textContent).toContain('SKU-12')
+  expect(preview.querySelectorAll('[data-print-signature]')).toHaveLength(3)
+  await click('退出预览')
+  await click('撤销')
+  expect(count()).toBe(1)
+  expect(mocks.save).not.toHaveBeenCalled()
+  await click('保存')
+  expect(mocks.save.mock.calls[0][0]).toMatchObject({ layout: { elements: [field] } })
+})
+
+test.each([['A5', 148, 210], ['A6', 105, 148]] as const)('原版单据换纸到 %s 同步列宽并支持整张撤销', async (size, width, height) => {
+  const elements = defaultPreviewElements(2).map(el => Object.fromEntries(Object.entries(el).reverse()))
+  mocks.detail.mockResolvedValue({ ...tpl, type: 2, name: '采购单', paperSize: 'A4', layout: { elements } })
+  mocks.sample.mockResolvedValue(null)
+  await render()
+  const paper = () => getByRole(host, 'combobox', { name: '纸张规格' })
+  await chooseSelectOption(paper(), new RegExp(`^${size} `))
+  expect(paper().textContent).toBe(size)
+  await click('撤销')
+  expect(paper().textContent).toBe('A4')
+  await click('重做')
+  await click('保存')
+  expect(mocks.save.mock.calls[0][0]).toMatchObject({ paperSize: size, layout: { elements: defaultPreviewElements(2, width, height) } })
 })
 
 test('小窗口优先显示 A4 纸面，用户明确开关的面板不被预览或窗口变化覆盖', async () => {
@@ -428,7 +471,7 @@ test('新建模板的自动排版保持干净，键入坐标后保护未保存�
   mocks.sample.mockResolvedValue({ type: 1, kind: 'sale', sourceLabel: 'SL-1', record: { orderNo: 'SL-1', items: [] } })
   await render(path)
   expect(useDirtyGuardStore.getState().isTabDirty(path)).toBe(false)
-  const layer = getByRole(host, 'button', { name: /^元素：单据编号/ })
+  const layer = getByRole(host, 'button', { name: /^元素：单号（/ })
   act(() => layer.focus())
   const x = getByRole(host, 'spinbutton', { name: 'X' }) as HTMLInputElement
   const user = userEvent.setup()

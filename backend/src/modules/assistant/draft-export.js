@@ -8,6 +8,7 @@
 
 const path = require('node:path')
 const ExcelJS = require('exceljs')
+const { builtinLayout } = require('../print-templates/builtin-layouts')
 const { createCanvas, GlobalFonts } = require('@napi-rs/canvas')
 
 const FONT_FAMILY = 'Flowcube Draft CJK'
@@ -44,29 +45,10 @@ const COL_DEF = {
   remark: { label: '备注', align: 'left', width: 18 },
 }
 
-// 与数据库 079 种子一致的兜底布局（仅在数据库中该类型无任何模板时启用）
+// 没有已选模板时，和新建单据取用同一套出厂字段。
 function fallbackTemplateFor(orderType) {
-  const isPurchase = orderType === 'purchase'
-  return {
-    id: 0,
-    name: isPurchase ? '默认采购订单模板' : '默认销售订单模板',
-    type: isPurchase ? 2 : 1,
-    paperSize: 'A4',
-    layout: {
-      elements: [
-        { id: 'd_title', type: 'title', fieldKey: 'title', label: isPurchase ? '采购订单' : '销售订单', x: 25, y: 8, width: 160, height: 10, fontSize: 18, fontWeight: 'bold', textAlign: 'center', border: false },
-        { id: 'd_party', type: 'text', fieldKey: isPurchase ? 'supplierName' : 'customerName', label: isPurchase ? '供应商' : '客户名称', x: 5, y: 22, width: 100, height: 6, fontSize: 9, fontWeight: 'normal', textAlign: 'left', border: false },
-        { id: 'd_wh', type: 'text', fieldKey: 'warehouseName', label: '仓库', x: 5, y: 30, width: 100, height: 6, fontSize: 9, fontWeight: 'normal', textAlign: 'left', border: false },
-        { id: 'd_no', type: 'text', fieldKey: 'orderNo', label: '单据编号', x: 110, y: 22, width: 90, height: 6, fontSize: 9, fontWeight: 'normal', textAlign: 'right', border: false },
-        { id: 'd_date', type: 'text', fieldKey: 'orderDate', label: '单据日期', x: 110, y: 30, width: 90, height: 6, fontSize: 9, fontWeight: 'normal', textAlign: 'right', border: false },
-        { id: 'd_op', type: 'text', fieldKey: 'operator', label: '经办人', x: 110, y: 38, width: 90, height: 6, fontSize: 9, fontWeight: 'normal', textAlign: 'right', border: false },
-        { id: 'd_div', type: 'divider', fieldKey: 'divider', label: '分隔线', x: 5, y: 47, width: 198, height: 3, fontSize: 10, fontWeight: 'normal', textAlign: 'left', border: false },
-        { id: 'd_table', type: 'table', fieldKey: 'itemsTable', label: '商品明细', x: 5, y: 54, width: 198, height: 110, fontSize: 9, fontWeight: 'normal', textAlign: 'left', border: true, tableColumns: ['code', 'name', 'unit', 'qty', 'price', 'amount'], showIndex: true },
-        { id: 'd_total', type: 'text', fieldKey: 'totalAmount', label: '金额合计', x: 120, y: 170, width: 83, height: 8, fontSize: 12, fontWeight: 'bold', textAlign: 'right', border: false },
-        { id: 'd_remark', type: 'text', fieldKey: 'remark', label: '备注', x: 5, y: 184, width: 198, height: 14, fontSize: 9, fontWeight: 'normal', textAlign: 'left', border: true },
-      ],
-    },
-  }
+  const type = orderType === 'purchase' ? 2 : 1
+  return { id: 0, name: type === 2 ? '默认采购订单模板' : '默认销售订单模板', type, paperSize: 'A4', layout: builtinLayout(type) }
 }
 
 /** 与前端 salePrintTemplate.ts withSalePrintTotals 保持一致：未修改的默认销售模板补齐折扣/订单金额字段 */
@@ -114,7 +96,11 @@ function formatBeijingDateTime(iso) {
   return `${get('year')}-${get('month')}-${get('day')} ${get('hour')}:${get('minute')}`
 }
 
-function formatMoneyFromCents(cents) {
+const priceFormat = new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 8 })
+const amountFormat = new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+
+function formatMoneyFromCents(cents, standard = false) {
+  if (standard) return `¥${amountFormat.format(Number(cents || 0) / 100)}`
   return `¥${(Number(cents || 0) / 100).toFixed(2)}`
 }
 
@@ -138,7 +124,7 @@ function sanitizeSheetName(name, index) {
  */
 function buildTemplateFieldData(model, section, template) {
   const isPurchase = model.orderType === 'purchase'
-  const totalText = formatMoneyFromCents(section.totalCents)
+  const totalText = formatMoneyFromCents(section.totalCents, template.layout.elements.some(el => el.printStyle === 'document'))
   const builtDateTime = formatBeijingDateTime(model.builtAt || new Date().toISOString())
   const builtDate = builtDateTime.slice(0, 10)
   const isSaved = model.state === 'succeeded' || model.state === 'DONE'
@@ -189,6 +175,7 @@ function resolveLineCellText(colKey, line, tableEl) {
       const attrs = Array.isArray(tableEl?.nameAttrs) ? tableEl.nameAttrs : []
       if (!attrs.length) return line.productName || ''
       const parts = attrs.map(k => nameAttrValue(k, line)).filter(v => String(v).trim() !== '')
+      if (tableEl.printStyle === 'document') return [line.productName, parts.join(' · ')].filter(Boolean).join('\n')
       return parts.length ? `${line.productName || ''} [${parts.join('] [')}]` : (line.productName || '')
     }
     case 'spec': return line.spec || ''
@@ -216,6 +203,24 @@ function sortVisualOrder(elements) {
   return [...elements].sort((a, b) => (Math.round(a.y) - Math.round(b.y)) || (a.x - b.x))
 }
 
+// Excel 列宽以数字字符为单位。固定两行会裁掉长品名的首尾和第二行规格。
+function draftRowHeight(columns, record) {
+  let lines = 1
+  for (const { key, width } of columns) {
+    const text = record[key]
+    if (typeof text !== 'string') continue
+    const usable = Math.max(4, Math.floor(width * 0.94) - 2)
+    let count = 0
+    for (const line of text.split(/\r\n?|\n/)) {
+      let units = 0
+      for (const char of line) units += char.codePointAt(0) > 255 ? 2 : 1
+      count += Math.max(1, Math.ceil(units / usable))
+    }
+    lines = Math.max(lines, count)
+  }
+  return Math.min(409, Math.max(25, lines * 16 + 5))
+}
+
 /**
  * 严格按打印模板的字段、列配置（tableColumns / showIndex / nameAttrs）生成 .xlsx Buffer。
  */
@@ -229,9 +234,12 @@ async function buildDraftXlsxBuffer(model, template) {
     showIndex: true,
   }
   const titleEl = elements.find(e => e.type === 'title')
+  const standard = tableEl.printStyle === 'document'
   const textEls = sortVisualOrder(elements.filter(e => e.type === 'text'))
-  const headerTexts = textEls.filter(e => e.y < tableEl.y)
-  const footerTexts = textEls.filter(e => e.y >= tableEl.y)
+  const orderField = textEls.find(e => e.fieldKey === 'orderNo' && e.printStyle === 'document' && e.y === titleEl?.y)
+  const headerTexts = textEls.filter(e => e.y < tableEl.y && e !== orderField)
+  const footerTexts = textEls.filter(e => e.y >= tableEl.y && e.printStyle !== 'signature')
+  const signatures = textEls.filter(e => e.y >= tableEl.y && e.printStyle === 'signature')
 
   const colKeys = Array.isArray(tableEl.tableColumns) && tableEl.tableColumns.length
     ? tableEl.tableColumns
@@ -260,15 +268,28 @@ async function buildDraftXlsxBuffer(model, template) {
     const ws = wb.addWorksheet(sanitizeSheetName(section.title || section.counterpartyName, sIdx))
     ws.columns = excelColumns.map(c => ({ key: c.key, width: c.width }))
     const totalColCount = Math.max(excelColumns.length, 4)
+    if (standard) {
+      ws.views = [{ showGridLines: false }]
+      Object.assign(ws.pageSetup, { fitToPage: true, fitToWidth: 1, fitToHeight: 0, paperSize: tpl.paperSize === 'A5' ? 11 : tpl.paperSize === 'A6' ? 70 : 9 })
+    }
 
     // 1. 模板大标题
     let rowCursor = 1
-    ws.mergeCells(rowCursor, 1, rowCursor, totalColCount)
+    const titleEnd = orderField ? Math.ceil(totalColCount / 2) : totalColCount
+    ws.mergeCells(rowCursor, 1, rowCursor, titleEnd)
     const titleCell = ws.getCell(rowCursor, 1)
     titleCell.value = titleEl ? (data[titleEl.fieldKey] || titleEl.label) : data.title
-    titleCell.font = { size: 14, bold: true, color: { argb: 'FF1E293B' } }
+    titleCell.font = { size: standard ? 18 : 14, bold: true, color: { argb: 'FF1E293B' } }
     titleCell.alignment = { horizontal: titleEl?.textAlign || 'center', vertical: 'middle' }
-    ws.getRow(rowCursor).height = 28
+    if (orderField) {
+      ws.mergeCells(rowCursor, titleEnd + 1, rowCursor, totalColCount)
+      const number = ws.getCell(rowCursor, titleEnd + 1)
+      number.value = `${orderField.label}  ${data.orderNo}`
+      number.font = { size: 12, bold: true }
+      number.alignment = { horizontal: orderField.textAlign, vertical: 'middle' }
+      titleCell.border = number.border = { bottom: { style: 'medium', color: { argb: 'FF222222' } } }
+    }
+    ws.getRow(rowCursor).height = standard ? 38 : 28
     rowCursor++
 
     // 2. 模板表头字段（按模板 y/x 排布，两列配对渲染）
@@ -276,11 +297,12 @@ async function buildDraftXlsxBuffer(model, template) {
       const left = headerTexts[i]
       const right = headerTexts[i + 1]
       const row = ws.getRow(rowCursor)
-      row.height = 20
+      row.height = standard ? 25 : 20
       const mid = Math.ceil(totalColCount / 2)
-      ws.mergeCells(rowCursor, 1, rowCursor, mid)
+      ws.mergeCells(rowCursor, 1, rowCursor, !standard || right ? mid : totalColCount)
       row.getCell(1).value = `${left.label}：${data[left.fieldKey] ?? ''}`
       row.getCell(1).font = { bold: left.fontWeight === 'bold', color: { argb: 'FF334155' } }
+      if (standard) row.getCell(1).alignment = { vertical: 'middle', shrinkToFit: true }
       if (right) {
         ws.mergeCells(rowCursor, mid + 1, rowCursor, totalColCount)
         row.getCell(mid + 1).value = `${right.label}：${data[right.fieldKey] ?? ''}`
@@ -295,10 +317,11 @@ async function buildDraftXlsxBuffer(model, template) {
     const headerRow = ws.getRow(rowCursor)
     headerRow.values = excelColumns.map(c => c.header)
     headerRow.height = 24
-    headerRow.eachCell(cell => {
-      cell.font = { bold: true, color: { argb: 'FFFFFFFF' } }
-      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E40AF' } }
-      cell.alignment = { horizontal: 'center', vertical: 'middle' }
+    if (standard) ws.pageSetup.printTitlesRow = `${rowCursor}:${rowCursor}`
+    headerRow.eachCell((cell, colIdx) => {
+      cell.font = { bold: true, color: { argb: standard ? 'FF151515' : 'FFFFFFFF' } }
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: standard ? 'FFF0F1F2' : 'FF1E40AF' } }
+      cell.alignment = { horizontal: standard ? excelColumns[colIdx - 1].align : 'center', vertical: 'middle' }
       cell.border = { bottom: { style: 'thin', color: { argb: 'FF94A3B8' } } }
     })
     rowCursor++
@@ -316,13 +339,18 @@ async function buildDraftXlsxBuffer(model, template) {
         else record[colKey] = text
       }
       const row = ws.addRow(record)
-      row.height = 21
+      row.height = standard ? draftRowHeight(excelColumns, record) : 21
       row.eachCell((cell, colIdx) => {
         const col = excelColumns[colIdx - 1]
         cell.border = { bottom: { style: 'hair', color: { argb: 'FFE2E8F0' } } }
-        if (idx % 2 === 1) cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF8FAFC' } }
-        cell.alignment = { horizontal: col?.align || 'left', vertical: 'middle' }
+        if (!standard && idx % 2 === 1) cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF8FAFC' } }
+        cell.alignment = {
+          horizontal: col?.align || 'left', vertical: 'middle',
+          wrapText: standard && typeof cell.value === 'string',
+          shrinkToFit: standard && typeof cell.value === 'number',
+        }
         if (col?.key === 'amount') cell.numFmt = '0.00'
+        if (standard && col?.key === 'price') cell.numFmt = '#,##0.00######'
       })
       rowCursor++
     })
@@ -346,6 +374,22 @@ async function buildDraftXlsxBuffer(model, template) {
         }
       }
       rowCursor++
+    }
+    if (signatures.length) {
+      const span = Math.min(totalColCount, signatures.length)
+      signatures.forEach((el, i) => {
+        const pos = i % span
+        const r = rowCursor + 1 + Math.floor(i / span)
+        const first = Math.floor(pos * totalColCount / span) + 1
+        const last = Math.floor((pos + 1) * totalColCount / span)
+        if (first < last) ws.mergeCells(r, first, r, last)
+        const cell = ws.getCell(r, first)
+        cell.value = el.label
+        cell.font = { size: el.fontSize, color: { argb: 'FF484848' } }
+        cell.border = { bottom: { style: 'thin', color: { argb: 'FF808080' } } }
+        cell.alignment = { vertical: 'middle' }
+        ws.getRow(r).height = 34
+      })
     }
   })
 
@@ -403,7 +447,8 @@ function computeTableColWidthsPx(tableEl, tableWpx) {
   const showIndex = tableEl.showIndex !== false
   const explicit = tableEl.tableColumnWidths || {}
   const mmToPx = tableEl.width > 0 ? tableWpx / tableEl.width : 1
-  const indexW = showIndex ? Math.min(46, Math.max(30, 9 * mmToPx)) : 0
+  const indexW = showIndex && tableEl.printStyle === 'document' && explicit['#'] > 0
+    ? Number(explicit['#']) * mmToPx : showIndex ? Math.min(46, Math.max(30, 9 * mmToPx)) : 0
   const remainingW = Math.max(100, tableWpx - indexW)
 
   const fixed = colKeys.map(k => (explicit[k] != null && Number(explicit[k]) > 0 ? Number(explicit[k]) * mmToPx : null))
@@ -427,6 +472,42 @@ function computeTableColWidthsPx(tableEl, tableWpx) {
     ...(showIndex ? [{ key: '__index', label: '序号', align: 'center', width: indexW }] : []),
     ...colKeys.map((k, i) => ({ key: k, label: COL_DEF[k]?.label || k, align: COL_DEF[k]?.align || 'left', width: widths[i] })),
   ]
+}
+
+function horizontalLine(ctx, x, y, width, color, thickness = 1) {
+  ctx.fillStyle = color
+  ctx.fillRect(x, y, width, thickness)
+}
+
+// 新版草稿按实际列宽测量换行，同一商品的名称、型号和颜色随整行换页。
+function documentRow(ctx, cols, table, line, i, fontSize, minHeight) {
+  const cells = cols.map(col => {
+    let value = col.key === '__index' ? String(i + 1) : resolveLineCellText(col.key, line, table)
+    if (col.key === 'price') value = `¥${priceFormat.format(line.unitPrice)}`
+    if (col.key === 'amount') value = formatMoneyFromCents(line.lineAmountCents, true)
+    const text = []
+    for (const [j, part] of String(value).split('\n').entries()) {
+      const secondary = col.key === 'name' && j > 0
+      const size = secondary ? Math.round(fontSize * 0.91) : fontSize
+      const bold = !secondary && ['name', 'qty'].includes(col.key)
+      const opts = { fontSizePx: size, bold, align: col.align, color: secondary ? '#4D4D4D' : '#171717' }
+      ctx.font = `${bold ? 'bold ' : ''}${size}px "${FONT_FAMILY}"`
+      let current = ''
+      // 句尾标点跟随前一个字，避免括号单独折到下一行。
+      for (const ch of part.match(/.[，。；：、）】》)]*/gu) || []) {
+        if (current && table.tableRowWrap !== false && ctx.measureText(current + ch).width > col.width - 10) {
+          text.push({ value: current, opts })
+          current = ''
+        }
+        current += ch
+      }
+      text.push({ value: current, opts })
+    }
+    return text
+  })
+  const lineHeight = Math.ceil(fontSize * 1.38)
+  const height = Math.max(minHeight, ...cells.map(c => c.length * lineHeight + fontSize))
+  return { cells, height, lineHeight }
 }
 
 function packJpegPagesToPdf(pages) {
@@ -523,6 +604,10 @@ async function buildDraftPdfBuffer(model, template) {
     const fontSizePx = Math.max(11, Math.round((Number(el.fontSize) || 9) * PT_PX))
 
     if (el.type === 'divider') {
+      if (el.printStyle === 'document') {
+        horizontalLine(ctx, x, y + h / 2, w, '#151515', 0.65 * MM_PX)
+        return
+      }
       ctx.strokeStyle = '#64748B'
       ctx.lineWidth = 1.5
       ctx.beginPath()
@@ -544,6 +629,35 @@ async function buildDraftPdfBuffer(model, template) {
         ctx.strokeRect(x, y, w, h)
       }
       const val = data[el.fieldKey] ?? ''
+      if (el.printStyle === 'signature') {
+        ctx.font = `${fontSizePx}px "${FONT_FAMILY}"`
+        const start = Math.min(w, ctx.measureText(el.label).width + fontSizePx)
+        drawTextInBox(ctx, el.label, x, y, w, h, { fontSizePx, color: '#444444' })
+        horizontalLine(ctx, x + start, y + (h + fontSizePx) / 2, w - start, '#606060')
+        return
+      }
+      if (el.printStyle === 'document') {
+        const size = Math.min(fontSizePx, Math.round(9 * PT_PX))
+        const right = el.textAlign === 'right'
+        const amount = ['totalAmount', 'netAmount', 'discountAmount'].includes(el.fieldKey)
+        const note = el.fieldKey === 'remark'
+        const labelW = el.label ? Math.min(w / 2, (Math.max(4, el.label.length) + 1.25) * size) : 0
+        ctx.font = `${el.fontWeight === 'bold' ? 'bold ' : ''}${fontSizePx}px "${FONT_FAMILY}"`
+        const valueW = right && !amount && val ? Math.min(w - labelW, ctx.measureText(String(val)).width + 12) : w - labelW
+        if (el.fieldKey === 'netAmount') horizontalLine(ctx, x, y, w, '#252525', 2)
+        if (el.label) drawTextInBox(ctx, el.label, x + w - valueW - labelW, y, labelW, note ? fontSizePx * 1.75 : h, {
+          fontSizePx: size, align: right && !amount ? 'right' : 'left', color: '#525252',
+        })
+        if (!val && ['receiverName', 'receiverPhone', 'receiverAddress'].includes(el.fieldKey)) {
+          horizontalLine(ctx, x + labelW, y + h * 0.82, w - labelW, '#BDBDBD')
+          return
+        }
+        drawTextInBox(ctx, val, x + (right ? w - valueW : labelW), y, valueW, h, {
+          fontSizePx, bold: el.fontWeight === 'bold', align: el.textAlign, color: '#151515',
+          wrap: note || (ctx.measureText(String(val)).width > valueW - 8 && h > fontSizePx * 2.35),
+        })
+        return
+      }
       const content = el.label ? `${el.label}：${val}` : val
       drawTextInBox(ctx, content, x, y, w, h, {
         fontSizePx,
@@ -576,7 +690,8 @@ async function buildDraftPdfBuffer(model, template) {
     const tableY = marginTopPx + tableEl.y * MM_PX
     const tableW = tableEl.width * MM_PX
     const tableFontPx = Math.max(11, Math.round((Number(tableEl.fontSize) || 9) * PT_PX))
-    const headerH = Math.max(28, Math.round(tableFontPx * 1.85))
+    const standard = tableEl.printStyle === 'document'
+    const headerH = Math.max(28, Math.round(tableFontPx * (standard ? 2.65 : 1.85)))
     const rowH = Math.max(
       Math.round(tableFontPx * 1.95),
       tableEl.tableMinRowHeightMm ? Math.round(tableEl.tableMinRowHeightMm * MM_PX) : 0,
@@ -588,27 +703,28 @@ async function buildDraftPdfBuffer(model, template) {
       ? Math.max(...belowTableEls.map(e => (e.y + e.height) - (tableEl.y + tableEl.height)))
       : 0
     const footerSpacePx = Math.max(0, footerMaxBottom * MM_PX) + 40
-    const availableFirstPageH = Math.max(headerH + rowH, H - marginBottomPx - tableY - footerSpacePx)
-    const availableMiddlePageH = Math.max(headerH + rowH, H - marginBottomPx - (marginTopPx + 24) - 48)
-    const rowsPerFirst = Math.max(1, Math.floor((availableFirstPageH - headerH) / rowH))
-    const rowsPerNext = Math.max(1, Math.floor((availableMiddlePageH - headerH) / rowH))
-
+    const measure = standard ? createCanvas(1, 1).getContext('2d') : null
+    const rows = lines.map((line, i) => standard
+      ? documentRow(measure, cols, tableEl, line, i, tableFontPx, rowH)
+      : { line, height: rowH })
     const pageChunks = []
-    if (lines.length === 0) {
-      pageChunks.push({ startIdx: 0, rows: [], isFirst: true, isLast: true })
-    } else {
-      let cursor = 0
-      let pageNo = 0
-      while (cursor < lines.length) {
-        const cap = pageNo === 0 ? rowsPerFirst : rowsPerNext
-        const slice = lines.slice(cursor, cursor + cap)
-        pageChunks.push({ startIdx: cursor, rows: slice, isFirst: pageNo === 0, isLast: cursor + cap >= lines.length })
-        cursor += cap
-        pageNo++
+    let cursor = 0
+    do {
+      const startIdx = cursor
+      const isFirst = startIdx === 0
+      const top = isFirst ? tableY : marginTopPx + 20
+      let room = H - marginBottomPx - top - headerH
+      if (!standard) room -= isFirst ? footerSpacePx : 52
+      while (cursor < rows.length) {
+        const required = rows[cursor].height + (standard && cursor === rows.length - 1 ? footerSpacePx : 0)
+        if (required > room && cursor > startIdx) break
+        room -= rows[cursor].height
+        cursor++
       }
-    }
+      pageChunks.push({ startIdx, rows: rows.slice(startIdx, cursor), isFirst, isLast: cursor === rows.length })
+    } while (cursor < rows.length)
 
-    for (const chunk of pageChunks) {
+    for (const [pageIndex, chunk] of pageChunks.entries()) {
       const canvas = createCanvas(W, H)
       const ctx = canvas.getContext('2d')
       ctx.fillStyle = '#FFFFFF'
@@ -616,21 +732,28 @@ async function buildDraftPdfBuffer(model, template) {
 
       if (chunk.isFirst) {
         for (const el of aboveTableEls) drawElement(ctx, el, data)
+      } else if (standard && marginBottomPx >= 8 * MM_PX && aboveTableEls.some(e => e.fieldKey === 'orderNo')) {
+        drawTextInBox(ctx, `${data.orderNo}   ·   ${pageIndex + 1} / ${pageChunks.length}`, tableX, H - marginBottomPx, tableW, marginBottomPx, {
+          fontSizePx: Math.round(8 * PT_PX), align: 'right', color: '#505050',
+        })
       }
 
       let curY = chunk.isFirst ? tableY : marginTopPx + 20
       // 表头
-      ctx.fillStyle = '#F1F5F9'
+      ctx.fillStyle = standard ? '#F0F1F2' : '#F1F5F9'
       ctx.fillRect(tableX, curY, tableW, headerH)
       ctx.strokeStyle = '#475569'
       ctx.lineWidth = 1
-      ctx.strokeRect(tableX, curY, tableW, headerH)
+      if (standard) {
+        horizontalLine(ctx, tableX, curY, tableW, '#323232', 2)
+        horizontalLine(ctx, tableX, curY + headerH, tableW, '#939393')
+      } else ctx.strokeRect(tableX, curY, tableW, headerH)
       let cx = tableX
       for (const col of cols) {
         drawTextInBox(ctx, col.label, cx, curY, col.width, headerH, {
           fontSizePx: tableFontPx, bold: true, align: col.align, color: '#0F172A',
         })
-        if (cx > tableX) {
+        if (!standard && cx > tableX) {
           ctx.beginPath()
           ctx.moveTo(cx, curY)
           ctx.lineTo(cx, curY + headerH)
@@ -641,7 +764,21 @@ async function buildDraftPdfBuffer(model, template) {
       curY += headerH
 
       // 明细行
-      chunk.rows.forEach((line, idx) => {
+      chunk.rows.forEach((row, idx) => {
+        if (standard) {
+          let rx = tableX
+          row.cells.forEach((text, colIndex) => {
+            const top = curY + (row.height - text.length * row.lineHeight) / 2
+            text.forEach(({ value, opts }, j) => {
+              drawTextInBox(ctx, value, rx, top + j * row.lineHeight, cols[colIndex].width, row.lineHeight, opts)
+            })
+            rx += cols[colIndex].width
+          })
+          curY += row.height
+          const last = idx === chunk.rows.length - 1
+          horizontalLine(ctx, tableX, curY, tableW, last ? '#252525' : '#BDBDBD', last ? 2 : 1)
+          return
+        }
         ctx.strokeStyle = '#94A3B8'
         ctx.lineWidth = 1
         ctx.strokeRect(tableX, curY, tableW, rowH)
@@ -649,7 +786,7 @@ async function buildDraftPdfBuffer(model, template) {
         for (const col of cols) {
           const cellText = col.key === '__index'
             ? String(chunk.startIdx + idx + 1)
-            : resolveLineCellText(col.key, line, tableEl)
+            : resolveLineCellText(col.key, row.line, tableEl)
           drawTextInBox(ctx, cellText, rx, curY, col.width, rowH, {
             fontSizePx: tableFontPx,
             bold: false,

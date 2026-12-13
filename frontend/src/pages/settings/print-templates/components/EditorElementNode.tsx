@@ -2,6 +2,7 @@ import type React from 'react'
 import { Image as ImageIcon } from 'lucide-react'
 import BarcodePreview from '@/components/print/BarcodePreview'
 import { TABLE_COLUMN_OPTIONS } from '@/constants/printFieldDefs'
+import { StandardField, StandardTable } from '@/components/print/StandardDocument'
 import type { PreviewTableRow } from '@/lib/printTemplatePreview'
 import type { TemplateElement } from '@/types/print-template'
 import { labelFontMm, labelText, type CanvasBox, type ResizeDir } from './editorUtils'
@@ -60,6 +61,7 @@ interface ElementNodeProps {
 export function ElementNode({ el, selected, preview, previewData, previewItems, useRealData, scale, hitArea, isLabel, onMouseDown, onClick, onResizeStart, onFocusSelect, onColumnResizeStart }: ElementNodeProps) {
   const px = (mm: number) => mm * scale
   const showData = preview || useRealData
+  const standard = !isLabel && (el.printStyle === 'document' || el.printStyle === 'signature')
 
   const style: React.CSSProperties = {
     position: 'absolute',
@@ -70,12 +72,12 @@ export function ElementNode({ el, selected, preview, previewData, previewItems, 
     fontSize: isLabel ? `${labelFontMm(el) * scale}px` : `${el.fontSize * scale * 0.35}px`,
     fontWeight: isLabel ? 'normal' : el.fontWeight,
     textAlign: el.textAlign,
-    border:   (!isLabel && el.border && el.type !== 'table') ? '1px solid #a3a3a3' : undefined,
+    border:   (!standard && !isLabel && el.border && el.type !== 'table') ? '1px solid #a3a3a3' : undefined,
     outline:  (!preview && selected) ? '2px solid hsl(var(--primary))' : undefined,
     cursor:   preview ? 'default' : 'move',
     overflow: (!preview && selected) ? 'visible' : 'hidden',
     boxSizing: 'border-box',
-    padding:  el.type === 'divider' ? '0' : '1px 2px',
+    padding:  standard || el.type === 'divider' ? '0' : '1px 2px',
     userSelect: 'none',
     background: !preview && selected ? 'hsl(var(--primary)/0.05)' : undefined,
   }
@@ -83,6 +85,15 @@ export function ElementNode({ el, selected, preview, previewData, previewItems, 
   let content: React.ReactNode
   if (isLabel) {
     content = <span className="sr-only">{labelText(el, previewData)}</span>
+  } else if (standard && el.type === 'table') {
+    content = (
+      <div style={{ width: '100%', height: '100%', overflow: 'hidden' }}>
+        <StandardTable el={el} rows={preview ? previewItems : previewItems.slice(0, 3)} data={previewData}
+          pxPerMm={scale} onColumnResizeStart={!preview && selected ? onColumnResizeStart : undefined} />
+      </div>
+    )
+  } else if (standard) {
+    content = <StandardField el={el} data={showData ? previewData : {}} pxPerMm={scale} />
   } else if (el.type === 'image') {
     const src = previewData[el.fieldKey] ?? ''
     content = showData && src ? (

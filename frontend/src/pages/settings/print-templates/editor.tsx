@@ -11,7 +11,7 @@ import { getWorkspaceListPath } from '@/lib/workspaceListNavigation'
 
 import { useState, useRef, useEffect, useCallback, useContext, useId, useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { hashKey, useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { QueryErrorState } from '@/components/shared/QueryErrorState'
 import { useSectionActive } from '@/components/layout/SectionVisibilityContext'
 import { TabPathContext } from '@/components/layout/TabPathContext'
@@ -48,6 +48,8 @@ import {
 } from '@/constants/printFieldDefs'
 import { resolveLabelWidthMm, resolveLabelHeightMm } from '@/lib/labelGeometry'
 import LabelRasterPreview from '@/components/print/LabelRasterPreview'
+import TemplateRenderer from '@/components/print/TemplateRenderer'
+import { DOCUMENT_PX_PER_MM } from '@/components/print/StandardDocument'
 import {
   MM_PX, EDITOR_ZOOM_MIN, EDITOR_ZOOM_MAX, EDITOR_ZOOM_STEP,
   PAPER_SIZES, TEMPLATE_TYPES,
@@ -277,18 +279,19 @@ export default function PrintTemplateEditor() {
         setElements(cloneDefaultLabelElements(next))
         setSelectedIds([])
       } else {
+        const target = isZplLabelType(prev) ? PAPER_SIZES.A4 : PAPER_SIZES[paperSize]
+        setElements(elements.length ? defaultPreviewElements(next, target.w, target.h) : [])
+        setSelectedIds([])
         if (isZplLabelType(prev)) {
-          setElements([])
-          setSelectedIds([])
           setPaperSize('A4')
-          setCanvasWidthMm(80)
-          setCanvasHeightMm(200)
+          setCanvasWidthMm(75)
+          setCanvasHeightMm(50)
         }
       }
     }
     // 有内容且类型在「单据↔标签」之间切换（重建语义）时确认；纯表单内部无元素不打扰
     const rebuilding = isZplLabelType(prev) !== isZplLabelType(next) || elements.length > 0
-    if (rebuilding && !isNew) {
+    if (rebuilding && (!isNew || (elements.length && !isDefaultLayout()))) {
       confirmAction({
         title: `切换到「${TEMPLATE_TYPES.find(t => t.value === next)?.label ?? next}」`,
         description: isZplLabelType(next) !== isZplLabelType(prev)
@@ -401,13 +404,21 @@ export default function PrintTemplateEditor() {
     ? null
     : elements.find(e => e.id === selectedIds[0]) ?? null
 
-  const paletteFields = isZplLabelType(type) ? (LABEL_FIELD_DEFS_BY_TYPE[type] ?? []) : type === 1 ? [...DOC_FIELD_DEFS, ...SALE_TOTAL_FIELD_DEFS] : DOC_FIELD_DEFS
+  const paletteFields: PrintFieldDef[] = isZplLabelType(type) ? (LABEL_FIELD_DEFS_BY_TYPE[type] ?? [])
+    : type === 1 ? [...DOC_FIELD_DEFS, ...SALE_TOTAL_FIELD_DEFS]
+      : type === 3 ? [...DOC_FIELD_DEFS, { key: 'returnParty', label: '往来单位', type: 'text', defaultW: 90, defaultH: 8 }] : DOC_FIELD_DEFS
   const realPreview = usePrintTemplatePreview(type, isNew || hydrated === Number(id))
   const previewData: Record<string, string> = realPreview.mapped
     ? { ...realPreview.mapped.data, companyLogo: brandLogo?.url ?? '' }
     : isZplLabelType(type) ? { ...(LABEL_PREVIEW_SAMPLE[type] ?? {}) }
-      : { ...DOC_PREVIEW_SAMPLE, companyLogo: brandLogo?.url ?? '', printDate: formatDisplayDateTime(new Date()) }
+      : {
+          ...DOC_PREVIEW_SAMPLE, companyLogo: brandLogo?.url ?? '', printDate: formatDisplayDateTime(new Date()),
+          ...(type === 2 && { title: '采购订单', orderNo: 'PO2024031500001' }),
+          ...(type === 3 && { title: '销售退货单', orderNo: 'SR2024031500001', returnParty: DOC_PREVIEW_SAMPLE.customerName, returnPartyLabel: '客户' }),
+          ...(type === 4 && { title: '仓库任务单', orderNo: 'WT2024031500001', totalAmount: '' }),
+        }
   const previewItems = realPreview.mapped?.items ?? DOC_PREVIEW_ITEMS
+  const flowPreview = preview && !isZplLabelType(type) && elements.some(el => el.type === 'table' && el.printStyle === 'document')
   const seededPreview = useRef(new Set<string>())
   const editedPreviewLayouts = useRef(new Set<string>())
 
@@ -656,10 +667,21 @@ export default function PrintTemplateEditor() {
     }
   }
 
-  function restoreLabelLayout() {
-    if (!isZplLabelType(type)) return
+  // MySQL 会重排 JSON 对象键，按内容识别原版；手调过的布局在换纸时保持原坐标。
+  function isDefaultLayout() {
+    return hashKey(elements) === hashKey(defaultPreviewElements(type, paper.w, paper.h))
+  }
+
+  function changePaperSize(next: PaperSize) {
+    if (next === paperSize) return
     snapshot()
-    setElements(cloneDefaultLabelElements(type))
+    if (isDefaultLayout()) setElements(defaultPreviewElements(type, PAPER_SIZES[next].w, PAPER_SIZES[next].h))
+    setPaperSize(next)
+  }
+
+  function restoreDefaultLayout() {
+    snapshot()
+    setElements(defaultPreviewElements(type, paper.w, paper.h))
     setSelectedIds([])
     toast.success('已恢复默认布局')
   }
@@ -1011,12 +1033,12 @@ export default function PrintTemplateEditor() {
             value={name}
             onChange={e => setName(e.target.value)}
             placeholder="模板名称"
-            className="h-9 w-36 text-sm" aria-label="模板名称"
+            className="h-9 w-44 text-sm" aria-label="模板名称"
           />
 
           <Select value={String(type)} onValueChange={handleTypeChange}>
-            <SelectTrigger className="h-9 min-h-9 w-32 px-2 py-1.5 text-sm" aria-label="模板类型">
-              <SelectValue />
+            <SelectTrigger className="h-9 min-h-9 w-32 whitespace-nowrap px-2 py-1.5 text-sm" aria-label="模板类型">
+              <SelectValue>{TEMPLATE_TYPES.find(t => t.value === type)?.label.replace(' (画布)', '')}</SelectValue>
             </SelectTrigger>
             <SelectContent>
               {TEMPLATE_TYPES.map(t => (
@@ -1090,7 +1112,7 @@ export default function PrintTemplateEditor() {
               </Button>
             </div>
           ) : (
-            <Select value={paperSize} onValueChange={v => setPaperSize(v as PaperSize)}>
+            <Select value={paperSize} onValueChange={v => changePaperSize(v as PaperSize)}>
               <SelectTrigger className="h-9 min-h-9 w-24 shrink-0 px-2 py-1.5 text-sm" aria-label="纸张规格">
                 <SelectValue>{paperSize.startsWith('thermal') ? paper.label : paperSize}</SelectValue>
               </SelectTrigger>
@@ -1102,8 +1124,8 @@ export default function PrintTemplateEditor() {
             </Select>
           )}
 
-          {isZplLabelType(type) && (
-            <Button type="button" variant="outline" size="sm" className="h-9 gap-1.5" onClick={restoreLabelLayout}>
+          {canManage && (
+            <Button type="button" variant="outline" size="sm" className="h-9 gap-1.5" onClick={restoreDefaultLayout}>
               <RotateCcw className="size-3.5" />
               恢复默认布局
             </Button>
@@ -1244,7 +1266,7 @@ export default function PrintTemplateEditor() {
 
             <div
               ref={canvasRef}
-              style={{ width: canvasW, height: canvasH, position: 'relative' }}
+              style={{ width: canvasW, height: flowPreview ? 'auto' : canvasH, minHeight: canvasH, position: 'relative' }}
               className={`mx-auto shrink-0 bg-white text-neutral-900 shadow-xl ring-1 ring-border/30 ${!preview ? 'cursor-crosshair' : ''}`}
               onDragOver={handleCanvasDragOver}
               onDrop={handleCanvasDrop}
@@ -1333,7 +1355,11 @@ export default function PrintTemplateEditor() {
                   scale={canvasScale}
                 />
               )}
-              {(!isZplLabelType(type) || !previewRequested) && (
+              {flowPreview && (
+                <TemplateRenderer layout={{ elements, margins }} paperSize={paperSize} data={previewData}
+                  items={[]} previewRows={previewItems} displayScale={canvasScale / DOCUMENT_PX_PER_MM} />
+              )}
+              {!flowPreview && (!isZplLabelType(type) || !previewRequested) && (
                 elements.map((el, index) => (
                   <ElementNode
                     key={el.id}
@@ -1392,7 +1418,7 @@ export default function PrintTemplateEditor() {
             </div>
 
             <p className="mx-auto text-xs tabular-nums text-muted-foreground">
-              {paper.label} · {paper.w} × {paper.h} mm · {elements.length} 个元素
+              {!isZplLabelType(type) && `${paperSize} · `}{paper.w} × {paper.h} mm · {elements.length} 个元素
             </p>
           </div>
 

@@ -34,6 +34,39 @@ export function PartyPrintText({ el, value, scale, style }: {
     return () => box.removeEventListener(MEASURE_EVENT, measure)
   }, [el.fontSize, el.height, el.label, el.width, scale, value])
 
+  if (el.printStyle === 'document') {
+    const amount = ['totalAmount', 'discountAmount', 'netAmount'].includes(el.fieldKey)
+    const prominent = amount && el.fontWeight === 'bold'
+    const title = el.type === 'title'
+    const note = el.fieldKey === 'remark'
+    const right = el.textAlign === 'right'
+    const writeIn = !value && ['receiverName', 'receiverPhone', 'receiverAddress'].includes(el.fieldKey)
+    return (
+      <div ref={boxRef} data-party-print-field={el.fieldKey} data-party-print-label={el.label} data-print-fit="pending"
+        style={{
+          ...style, display: 'flex', gap: '0.65em', alignItems: note ? 'flex-start' : 'center',
+          justifyContent: amount ? 'space-between' : right ? 'flex-end' : el.textAlign === 'center' ? 'center' : 'flex-start',
+          paddingTop: note ? '0.45em' : 0,
+          fontVariantNumeric: 'tabular-nums', lineHeight: 1.33,
+          border: el.border ? '1px solid #999' : undefined,
+          borderTop: el.fieldKey === 'netAmount' ? `${Math.max(1, 1.3 * scale)}px solid #202020` : undefined,
+        }}>
+        {!title && el.label && (
+          <span style={{
+            flexShrink: 0, minWidth: right || amount ? undefined : '4.4em',
+            fontSize: `${Math.min(9, el.fontSize) * scale}pt`, color: prominent ? '#202020' : '#525252',
+            fontWeight: prominent ? 600 : 400, textAlign: 'left', whiteSpace: 'nowrap',
+          }}>{el.label}</span>
+        )}
+        <span ref={textRef} data-party-print-content data-print-write-in={writeIn || undefined} style={{
+          minWidth: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere',
+          letterSpacing: title ? '0.06em' : 0,
+          fontSize: `${el.fontSize * scale}pt`,
+          ...(writeIn && { flex: 1, marginTop: '1.1em', borderBottom: '1px solid #b1b1b1' }),
+        }}>{value}</span>
+      </div>
+    )
+  }
   return <div ref={boxRef} data-party-print-field={el.fieldKey} data-party-print-label={labels[el.fieldKey]} data-print-fit="pending"
     style={{ ...style, padding: '1px 3px', border: el.border ? '1px solid #ccc' : undefined }}>
     <span ref={textRef} data-party-print-content style={{ display: 'block', width: '100%', fontSize: `${el.fontSize * scale}pt`, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', wordBreak: 'break-all' }}>

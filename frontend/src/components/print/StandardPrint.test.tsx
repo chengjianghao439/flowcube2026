@@ -1,0 +1,104 @@
+// @vitest-environment jsdom
+import { act } from 'react'
+import { createRoot } from 'react-dom/client'
+import { expect, test, vi } from 'vitest'
+import { mapReturnOrderToPrint, mapInboundTaskToPrint, mapPurchaseOrderToPrint } from '@/lib/orderPrintData'
+import { resolveLayout } from '@/lib/labelGeometry'
+import type { PurchaseOrder } from '@/types/purchase'
+import { defaultPreviewElements } from '@/lib/printTemplatePreview'
+import type { InboundTask } from '@/types/inbound-tasks'
+import { PRINT_DEFAULTS } from '@/generated/printDefaults'
+import type { TemplateElement } from '@/types/print-template'
+import TemplateRenderer from './TemplateRenderer'
+import { continuationCss } from './printPaper'
+
+const row = { productCode: 'HG-01', productName: '缓冲铰链', spec: '35mm', color: '镍色', unit: '只', quantity: 2, unitPrice: 9.8, amount: 19.60 }
+
+function page(type: 1 | 2 | 3 | 4, data: Record<string, string>, elements: TemplateElement[] = PRINT_DEFAULTS[type]) {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  const host = document.createElement('div')
+  const root = createRoot(host)
+  try {
+    act(() => root.render(<TemplateRenderer layout={{ elements }} paperSize="A4" data={data} items={[row]} />))
+    return host.cloneNode(true) as HTMLDivElement
+  } finally { act(() => root.unmount()) }
+}
+
+test.each([1,2,3,4] as const)('单据 %i 的新建模板与出厂版式同步，编辑不会污染默认数据', type => {
+  const a = defaultPreviewElements(type)
+  expect(a).toEqual(PRINT_DEFAULTS[type])
+  a[0].x = 89
+  a.find(e => e.type === 'table')!.tableColumns!.push('remark')
+  expect(defaultPreviewElements(type)).toEqual(PRINT_DEFAULTS[type])
+  expect(a).not.toEqual(PRINT_DEFAULTS[type])
+})
+
+test.each(['purchase','sale'] as const)('退货单 %s 直接使用详情里的退货号和对应往来方', type => {
+  const r = mapReturnOrderToPrint({ returnNo: 'RT-42', type, supplierName: '供应甲', customerName:'客户乙', totalAmount:19.6, items:[row] })
+  const view = page(3,r.data)
+  expect(r.data.orderNo).toBe('RT-42')
+  expect(view.textContent).toContain(type === 'sale' ? '客户乙' : '供应甲')
+  expect(view.textContent).not.toContain(type === 'sale' ? '供应甲' : '客户乙')
+  expect(view.textContent).toContain('¥19.60')
+  expect(view.textContent).toContain('缓冲铰链')
+})
+
+test('收货与仓库任务不印金额或空合计，同时保留正常采购和用户自定字段', () => {
+  const r=mapInboundTaskToPrint({ taskNo:'IN-14',supplierName:'江南五金',items:[] } as unknown as InboundTask)
+  for (const p of [page(2,r.data),page(4,{title:'仓库任务单'})]) {
+    expect(p.textContent).not.toMatch(/单价|金额|合计|¥/)
+    expect(p.textContent).toContain('HG-01')
+  }
+  expect(page(2,{title:'采购订单',totalAmount:'¥19.60'}).textContent).toContain('合计金额')
+  const old=PRINT_DEFAULTS[2].map(e=>({...e,printStyle:undefined}))
+  expect(page(2,r.data,old).textContent).toContain('单价')
+})
+
+test('销售单只有一处金额汇总，保留折扣和折后金额，明细型号和颜色单独成行', () => {
+  const p=page(1,{title:'销售订单',totalAmount:'¥19.60',discountAmount:'¥0.60',netAmount:'¥19.00'})
+  expect(p.querySelector('tbody')!.rows.length).toBe(1)
+  expect(p.textContent).toContain('35mm · 镍色')
+  expect(p.textContent).toContain('订单金额')
+  expect(p.textContent).toContain('¥19.00')
+  expect(p.querySelectorAll('[data-print-signature]').length).toBe(3)
+})
+
+test('续页只接收系统单号，单号不可混入样式', () => {
+  expect(continuationCss('SL20261213-01')).toBe('')
+  vi.stubGlobal('CSSMarginRule', class {})
+  try {
+    expect(continuationCss('SL20261213-01')).toContain('counter(pages)')
+    expect(continuationCss('SL20261213-01')).toContain('SL20261213-01')
+    expect(continuationCss('foo"; } body {color:red}')).toBe('')
+    expect(continuationCss('')).toBe('')
+  } finally { vi.unstubAllGlobals() }
+})
+
+test('采购单价保留换算后的小数，收货信息缺失时留出手写位置', () => {
+  const result = mapPurchaseOrderToPrint({ items: [{ ...row, unitPrice: 0.01234567 }] } as unknown as PurchaseOrder)
+  expect(result.items[0].priceText).toBe('¥0.01234567')
+  const p = page(1, { title: '销售订单', receiverName: '张师傅' })
+  expect(p.querySelectorAll('[data-print-write-in]')).toHaveLength(2)
+  expect(p.querySelector('[data-party-print-field="receiverName"] [data-print-write-in]')).toBeNull()
+})
+
+test('标签数量去掉多余的小数零，原始编码和自定义模板不作格式转换', () => {
+  const testLayout = (qty: string) => resolveLayout({ elements: PRINT_DEFAULTS[6] }, { qty, product_code: '120.00' }, 'thermal75')
+    .primitives.flatMap(p => p.kind === 'text' ? [p.text] : [])
+  expect(testLayout('120.00')).toEqual(['库存', '120', '120.00'])
+  expect(testLayout('0.50')).toContain('0.5')
+  const el = { ...PRINT_DEFAULTS[6].find(e => e.fieldKey === 'qty')!, printStyle: undefined }
+  expect(resolveLayout({ elements: [el] }, { qty: '120.00' }, 'thermal75').primitives[0]).toMatchObject({ text: '120.00' })
+})
+
+test('销售退货打印沿用详情的预计和实际净冲减口径，历史金额不自行舍入', () => {
+  const order = { type: 'sale', returnNo: 'RT-42', moneyModel: 'ordinary-net-v1' as const,
+    status: 2, amountBasis: 'estimated_net' as const, totalAmount: 0.005, items: [{ ...row, amount: 0.005 }] }
+  const old = mapReturnOrderToPrint(order)
+  expect(old.data.totalAmount).toBe('¥0.0050（待核）')
+  expect(old.items[0].amountText).toBe('¥0.0050（待核）')
+  expect(page(3, old.data).textContent).toContain('预计净冲减')
+  const done = mapReturnOrderToPrint({ ...order, totalAmount: 0.01, amountBasis: 'executed_net', status: 3, cashPolicy: 'cash-cents-v1', moneyPrecision: 2 })
+  expect(done.data.totalAmount).toBe('¥0.01')
+  expect(page(3, done.data).textContent).toContain('实际净冲减')
+})

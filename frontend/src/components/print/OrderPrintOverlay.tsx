@@ -19,12 +19,14 @@ import type { PrintItem } from './TemplateRenderer'
 import type { PrintTemplate } from '@/types/print-template'
 import { isZplTemplateLayout } from '@/types/print-template'
 import { PARTY_PRINT_FIT_EVENT, refreshPartyPrintFields } from './partyPrintFit'
+import { continuationCss } from './printPaper'
 
 const PRINT_STYLE_ID = 'fc-order-print-style'
 
-/** CSS @page size 关键字：单据纸张只可能是 A4/A5/A6（编辑器纸张下拉已过滤热敏纸） */
+/** Chromium 不接受 @page 的 A6 关键字，须明确指定物理尺寸。 */
 function paperCssSize(paperSize: PrintTemplate['paperSize']): string {
-  return paperSize === 'A5' || paperSize === 'A6' ? paperSize : 'A4'
+  if (paperSize === 'A6') return '105mm 148mm'
+  return paperSize === 'A5' ? 'A5' : 'A4'
 }
 
 /** 从模板布局读取页面边距（mm）；缺省与历史默认一致：上下 8 / 左右 0 */
@@ -41,16 +43,22 @@ function marginsOf(t: PrintTemplate | null): { top: number; bottom: number; left
   }
 }
 
-function buildPrintCss(t: PrintTemplate | null, rootId: string): string {
+function buildPrintCss(t: PrintTemplate | null, rootId: string, orderNo?: string): string {
   const m = marginsOf(t)
+  const withNumber = t && !isZplTemplateLayout(t.layout) && m.bottom >= 8
+    && t.layout.elements?.some(el => el.printStyle === 'document' && el.fieldKey === 'orderNo')
   return `
 @media print {
+  html, body { background: white !important; color-scheme: light; }
   body > *:not(#${rootId}) { display: none !important; }
   #${rootId}   { position: static !important; overflow: visible !important; background: #fff !important; }
   #${rootId}-tb     { display: none !important; }
+  #${rootId}-canvas { display: block !important; padding: 0 !important; overflow: visible !important; }
+  #${rootId}-page [data-print-sheet] { min-height: 0 !important; }
   #${rootId}-page   { box-shadow: none !important; margin: 0 !important; width: 100% !important; height: auto !important; overflow: visible !important; transform: none !important; }
   /* 页边距读模板 layout.margins（编辑器「页边距」可调）：避免边缘裁切、续页不贴顶；左右边距参与避免 210mm 内容溢出 */
   @page            { size: ${paperCssSize(t?.paperSize ?? 'A4')}; margin: ${m.top}mm ${m.right}mm ${m.bottom}mm ${m.left}mm; }
+  ${withNumber ? continuationCss(orderNo, t.paperSize === 'A6' ? 6 : t.paperSize === 'A5' ? 8 : 12) : ''}
 }
 `
 }
@@ -104,10 +112,10 @@ export function OrderPrintOverlay({ templateType, title, data, items, onClose }:
     if (!active) return
     const style = document.createElement('style')
     style.id = `${PRINT_STYLE_ID}-${instanceId}`
-    style.textContent = buildPrintCss(selected, printRootId)
+    style.textContent = buildPrintCss(selected, printRootId, data.orderNo)
     document.head.appendChild(style)
     return () => { style.remove() }
-  }, [active, selected, instanceId, printRootId])
+  }, [active, selected, instanceId, printRootId, data.orderNo])
 
   useLayoutEffect(() => {
     if (!active) return
@@ -325,7 +333,7 @@ export function OrderPrintOverlay({ templateType, title, data, items, onClose }:
       </div>
 
       {/* 纸张预览 */}
-      <div className="flex justify-center px-4 pb-14 pt-7">
+      <div id={`${printRootId}-canvas`} className="flex justify-center px-4 pb-14 pt-7">
         {loading ? (
           <div role="status" className="mt-14 flex items-center gap-2 text-sm text-muted-foreground">
             <Loader2 className="h-5 w-5 motion-safe:animate-spin" aria-hidden="true" />

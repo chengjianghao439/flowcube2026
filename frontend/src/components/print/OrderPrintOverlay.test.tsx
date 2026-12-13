@@ -36,6 +36,13 @@ function portal() { return document.querySelector<HTMLDivElement>('div[id^="fc-p
 function preview() { return document.querySelector<HTMLElement>('[data-testid="renderer"]')! }
 function styles() { return document.querySelectorAll('style[id^="fc-order-print-style"]') }
 
+test('A6 使用明确毫米尺寸，移除打印时预览区留白', async () => {
+  mocks.templates.mockResolvedValue([{ id: 3, name: '小单', isDefault: true, paperSize: 'A6', layout: { elements: [] } }])
+  await render()
+  expect(styles()[0].textContent).toContain('size: 105mm 148mm')
+  expect(styles()[0].textContent).toContain(`#${portal().id}-canvas { display: block !important; padding: 0`)
+})
+
 test('隐藏时保留预览DOM、模板和缩放，但撤销打印样式及监听', async () => {
   await render(); await click('放大测试')
   await act(async () => { document.querySelector<HTMLButtonElement>('[aria-label="选择打印模板"]')!.click() }); await click('备用模板')

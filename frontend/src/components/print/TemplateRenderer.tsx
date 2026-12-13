@@ -12,11 +12,13 @@ import BarcodePreview from '@/components/print/BarcodePreview'
 import { money } from '@/lib/format'
 import { documentPrintBudgetError } from '@/lib/documentPrintBudget'
 import { PartyPrintText } from './PartyPrintText'
+import { printItemCells, type PreviewTableRow } from '@/lib/printTemplatePreview'
+import { DOCUMENT_PX_PER_MM, documentTypeface, StandardField, StandardTable } from './StandardDocument'
 
 // ─── 常量 ────────────────────────────────────────────────────────────────────
 
 /** 1mm → px（96dpi 标准，与 @page 打印一致） */
-const MM_PX = 3.7795
+const MM_PX = DOCUMENT_PX_PER_MM
 
 const PAPER_MM: Record<string, { w: number; h: number }> = {
   A4:        { w: 210, h: 297 },
@@ -64,6 +66,8 @@ export interface PrintItem {
   /** Commercial rows opt in; old templates retain two-decimal money. */
   priceText?: string
   amount: number
+  /** 退货行使用服务端确认的金额和历史精度。 */
+  amountText?: string
   /** 货号 / 型号 / 颜色 / 行备注（订单明细行均有，透传后可由模板列显示） */
   articleNumber?: string
   spec?: string
@@ -81,7 +85,7 @@ function colValue(col: string, item: PrintItem): string {
     case 'unit':      return item.unit
     case 'qty':       return String(item.quantity)
     case 'price':     return item.priceText ?? money(item.unitPrice)
-    case 'amount':    return money(item.amount)
+    case 'amount':    return item.amountText ?? money(item.amount)
     case 'remark':    return item.remark ?? ''
     default:          return ''
   }
@@ -135,6 +139,10 @@ function ElementNode({
     overflow:   'hidden',
     boxSizing:  'border-box',
     lineHeight: 1.3,
+  }
+
+  if (el.printStyle === 'document' || el.printStyle === 'signature') {
+    return <div style={base}><StandardField el={el} data={data} pxPerMm={MM_PX * scale} /></div>
   }
 
   if (el.type === 'image') {
@@ -241,12 +249,14 @@ interface Props {
   paperSize: string
   data:      Record<string, string>
   items:     PrintItem[]
+  /** 编辑器已经按单据取值规则转换过的行。 */
+  previewRows?: PreviewTableRow[]
   /** 屏幕预览放大（1=物理 mm 换算；打印前应恢复为 1） */
   displayScale?: number
 }
 
-export default function TemplateRenderer({ layout, paperSize, data, items, displayScale = 1 }: Props) {
-  const budgetError = documentPrintBudgetError(layout, items.length)
+export default function TemplateRenderer({ layout, paperSize, data, items, previewRows, displayScale = 1 }: Props) {
+  const budgetError = documentPrintBudgetError(layout, previewRows?.length ?? items.length)
   if (budgetError) return <div role="alert" className="p-6 text-[#b91c1c]">{budgetError}</div>
   const paper = PAPER_MM[paperSize] ?? PAPER_MM.A4
   const scale = displayScale
@@ -271,7 +281,7 @@ export default function TemplateRenderer({ layout, paperSize, data, items, displ
   const pw = (mm: number) => mm * MM_PX * scale
   const baseStyle: React.CSSProperties = {
     background: '#fff',
-    fontFamily: "'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif",
+    fontFamily: documentTypeface,
     fontSize:   `${9 * scale}pt`,
     color:      '#000',
   }
@@ -304,18 +314,27 @@ export default function TemplateRenderer({ layout, paperSize, data, items, displ
     y: e.y >= tableBottom ? e.y - tableBottom : 0,
   }))
   const belowHeight = normalizedBelow.reduce((m, e) => Math.max(m, e.y + e.height), 0)
+  const standard = tableEl.printStyle === 'document'
+  const margins = layoutMargins(layout)
 
   return (
-    <div style={{ ...baseStyle, width: pw(paper.w) }}>
+    <div data-print-sheet={standard ? paperSize : undefined} style={{ ...baseStyle, width: pw(paper.w),
+      minHeight: standard ? pw(paper.h - margins.top - margins.bottom) : undefined }}>
       {/* 表格上方：固定版式区（页眉/单据信息） */}
       <div style={{ position: 'relative', height: pw(tableEl.y) }}>
         {aboveEls.map(el => <ElementNode key={el.id} el={el} data={data} scale={scale} />)}
       </div>
       {/* 明细表格：流式，自动撑高 + 跨页分页 + 每页重复表头 */}
-      <FlowTable el={tableEl} items={items} scale={scale} />
+      {standard ? (
+        <div style={{ marginLeft: pw(tableEl.x), width: pw(tableEl.width), breakAfter: 'avoid' }}>
+          <StandardTable el={tableEl} rows={previewRows ?? items.map(printItemCells)}
+            data={data} pxPerMm={MM_PX * scale} />
+        </div>
+      ) : <FlowTable el={tableEl} items={items} scale={scale} />}
       {/* 表格下方：跟随区（合计/签字/备注），相对表格底部定位 */}
       {belowHeight > 0 && (
-        <div style={{ position: 'relative', height: pw(belowHeight), marginTop: pw(2) }}>
+        <div style={{ position: 'relative', height: pw(belowHeight), marginTop: standard ? 0 : pw(2),
+          breakInside: standard ? 'avoid' : undefined }}>
           {normalizedBelow.map(el => (
             <ElementNode key={el.id} el={el} data={data} scale={scale} />
           ))}

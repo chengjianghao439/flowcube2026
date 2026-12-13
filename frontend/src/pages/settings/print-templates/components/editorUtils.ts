@@ -16,6 +16,7 @@ export function labelFontMm(el: TemplateElement): number {
 export function labelText(el: TemplateElement, data: Record<string, string>): string {
   const value = data[el.fieldKey] ?? ''
   if (el.type === 'title') return value || el.label
+  if (el.printStyle && !value) return ''
   if (el.showLabel && el.label) return `${el.label}：${value}`
   return value
 }
@@ -100,7 +101,7 @@ export const PAPER_SIZES: Record<PaperSize, { w: number; h: number; label: strin
 export const TEMPLATE_TYPES: { value: TemplateType; label: string }[] = [
   { value: 1, label: '销售订单' },
   { value: 2, label: '采购订单' },
-  { value: 3, label: '出库单' },
+  { value: 3, label: '退货单' },
   { value: 4, label: '仓库任务单' },
   { value: 5, label: '货架条码标签 (画布)' },
   { value: 6, label: '库存条码标签 (画布)' },

@@ -12,6 +12,7 @@
 type LabelElementType = 'text' | 'title' | 'barcode'
 type TextAlign = 'left' | 'center' | 'right'
 type BarcodeSymbology = 'code128' | 'ean13'
+type LabelStyle = 'badge' | 'headline' | 'detail'
 
 /** v2 标签元素 */
 interface LabelElement {
@@ -20,6 +21,7 @@ interface LabelElement {
   fieldKey: string
   label: string
   showLabel: boolean
+  printStyle?: LabelStyle
   x: number
   y: number
   width: number
@@ -41,7 +43,7 @@ interface LabelLayoutV2 {
 /** 中性绘制图元（mm 单位） */
 type DrawPrimitive =
   | { kind: 'barcode'; xMm: number; yMm: number; widthMm: number; heightMm: number; value: string; symbology: BarcodeSymbology; hri: boolean }
-  | { kind: 'text'; xMm: number; yMm: number; widthMm: number; heightMm: number; text: string; fontHeightMm: number; align: TextAlign }
+  | { kind: 'text'; xMm: number; yMm: number; widthMm: number; heightMm: number; text: string; fontHeightMm: number; align: TextAlign; printStyle?: LabelStyle }
 
 interface ResolvedLayout {
   widthMm: number
@@ -97,6 +99,7 @@ export function normalizeElement(raw: any): LabelElement | null {
     fieldKey: String(raw.fieldKey ?? ''),
     label: String(raw.label ?? ''),
     showLabel: raw.showLabel === true,
+    ...((raw.printStyle === 'badge' || raw.printStyle === 'headline' || raw.printStyle === 'detail') && { printStyle: raw.printStyle }),
     x: num(raw.x),
     y: num(raw.y),
     width: num(raw.width),
@@ -132,8 +135,12 @@ export function normalizeLabelLayout(layout: any, paperSize: string): LabelLayou
 /** 解析单个元素的最终文本（含 showLabel 前缀规则） */
 function resolveText(el: LabelElement, data: Record<string, unknown> | undefined): string {
   const raw = data?.[el.fieldKey]
-  const value = raw == null ? '' : String(raw)
+  let value = raw == null ? '' : String(raw)
+  if (el.printStyle && el.fieldKey === 'qty' && /^\d+\.\d+$/.test(value)) {
+    value = value.replace(/0+$/, '').replace(/\.$/, '')
+  }
   if (el.type === 'title') return value || el.label
+  if (el.printStyle && !value) return ''
   if (el.showLabel && el.label) return `${el.label}：${value}`
   return value
 }
@@ -157,7 +164,8 @@ export function resolveLayout(rawLayout: any, data: Record<string, unknown> | un
     } else {
       const text = resolveText(el, data)
       if (!text) continue
-      primitives.push({ kind: 'text', xMm: el.x, yMm: el.y, widthMm: el.width, heightMm: el.height, text, fontHeightMm: el.fontHeightMm, align: el.textAlign })
+      primitives.push({ kind: 'text', xMm: el.x, yMm: el.y, widthMm: el.width, heightMm: el.height, text, fontHeightMm: el.fontHeightMm, align: el.textAlign,
+        ...(el.printStyle && { printStyle: el.printStyle }) })
     }
   }
   return { widthMm: layout.canvasWidthMm, heightMm: layout.canvasHeightMm, primitives }

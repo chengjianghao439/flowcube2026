@@ -84,6 +84,7 @@ function normalizeElement(raw) {
     fieldKey: String(raw.fieldKey ?? ''),
     label: String(raw.label ?? ''),
     showLabel: raw.showLabel === true,
+    ...(['badge', 'headline', 'detail'].includes(raw.printStyle) && { printStyle: raw.printStyle }),
     x: num(raw.x),
     y: num(raw.y),
     width: num(raw.width),
@@ -121,11 +122,16 @@ function normalizeLabelLayout(layout, paperSize) {
 /** 解析单个元素的最终文本（含 showLabel 前缀规则） */
 function resolveText(el, data) {
   const raw = data?.[el.fieldKey]
-  const value = raw == null ? '' : String(raw)
+  let value = raw == null ? '' : String(raw)
+  // 仅整理出厂样式的数量。商品编码、条码和自定义字段都按原文输出。
+  if (el.printStyle && el.fieldKey === 'qty' && /^\d+\.\d+$/.test(value)) {
+    value = value.replace(/0+$/, '').replace(/\.$/, '')
+  }
   if (el.type === 'title') {
     // 标题：有值用值，否则用 label 作为固定标题文案
     return value || el.label
   }
+  if (el.printStyle && !value) return ''
   // text：showLabel 时拼 "label：value"
   if (el.showLabel && el.label) return `${el.label}：${value}`
   return value
@@ -165,6 +171,7 @@ function resolveLayout(rawLayout, data, paperSize) {
         text,
         fontHeightMm: el.fontHeightMm,
         align: el.textAlign,
+        ...(el.printStyle && { printStyle: el.printStyle }),
       })
     }
   }
