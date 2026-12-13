@@ -231,7 +231,7 @@ test('多批次部分发货按第一批/第二批/第三批分节、合并同箱
 
 test('打印发货清单保留标识与单号，长品名在箱内、汇总和未发货明细都留足高度', () => {
   const { createCanvas } = require('../backend/node_modules/@napi-rs/canvas')
-  const product = { productName: '加厚隐藏式全拉出阻尼滑轨'.repeat(8), spec: 'A-45', unit: '副', qty: 1 }
+  const product = { productName: '加厚隐藏式全拉出阻尼滑轨'.repeat(8), articleNumber: 'REF-45', spec: 'A-45', unit: '副', qty: 1 }
   const list = {
     order: { orderNo: 'SO-X001', remark: '测试订单备注' },
     sender: { companyName: '示例发货方', contact: '客服部', phone: '0000', address: '示例地址' },
@@ -243,12 +243,17 @@ test('打印发货清单保留标识与单号，长品名在箱内、汇总和�
   assert.equal(sheet.getImages().length, 1)
   assert.equal(sheet.pageSetup.paperSize, 9)
   assert.equal(sheet.pageSetup.fitToWidth, 1)
-  assert.equal(sheet.pageSetup.printTitlesRow, '1:2')
+  const end = Number(sheet.pageSetup.printTitlesRow.split(':')[1])
+  assert.equal(sheet.getCell(`C${end}`).value, '商品名称')
+  assert.equal(sheet.getCell(`G${end}`).value, '数量')
+  assert.equal(sheet.getCell(`H${end}`).value, '单位')
+  assert.equal(sheet.getCell(`I${end}`).value, '核验与说明')
   assert.equal(sheet.pageSetup.fitToHeight, 0)
   assert.match(sheet.headerFooter.oddFooter, /第 &P 页.*共 &N 页/)
   assert.match(sheet.getCell('A2').value, /SO-X001/)
   const heights = []
   const texts = []
+  const sections = []
   sheet.eachRow(row => {
     texts.push(row.values.join(' '))
     row.eachCell(cell => {
@@ -256,14 +261,24 @@ test('打印发货清单保留标识与单号，长品名在箱内、汇总和�
         assert.match(color, /^FF([0-9A-F]{2})\1\1$/i, '发货清单文字和底纹仅用灰阶')
       }
     })
-    if (row.getCell(3).value === product.productName) heights.push(row.height)
+    if (row.getCell(3).value === product.productName) {
+      assert.ok(row.number > end)
+      assert.equal(row.getCell(5).value, 'REF-45')
+      assert.equal(row.getCell(8).value, '副')
+      sections.push([row.getCell(7).value, row.getCell(9).value])
+      heights.push(row.height)
+    }
   })
   for (const text of ['示例发货方', '测试订单备注', '客服部 0000', '示例地址', '打印日期']) {
     assert.ok(texts.some(row => row.includes(text)), text)
   }
   assert.equal(heights.length, 3)
+  assert.deepEqual(sections, [[1, '☐ 实收：'], [1, '第1箱(1)'], [3, '订购 4 / 已发 1']])
+  assert.equal(texts.filter(text => text.includes('商品名称')).length, 1)
   assert.ok(heights.every(h => h > 120))
-  assert.equal(buildPackingListWorkbook(list).worksheets[0].getImages().length, 0)
+  const simple = buildPackingListWorkbook({ ...list, sender: {}, order: {} }).worksheets[0]
+  assert.equal(simple.getImages().length, 0)
+  assert.equal(simple.getCell(`C${simple.pageSetup.printTitlesRow.split(':')[1]}`).value, '商品名称')
 })
 
 test('已出库但无装箱记录的历史订单返回空箱提示，无效 taskId 返回 404', async () => {

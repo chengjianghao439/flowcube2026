@@ -25,14 +25,14 @@ import {
   ZoomIn, ZoomOut, Undo2, Redo2, Copy,
   PanelLeft, PanelRight, Table2,
 } from 'lucide-react'
-import { getLogoApi } from '@/api/settings'
-import { getPrintCompanyInfoApi, getPrintTemplateDetailApi, createPrintTemplateApi, updatePrintTemplateApi } from '@/api/print-templates'
+import flowLockup from '@/assets/brand/flow-lockup.svg'
+import { getPrintTemplateDetailApi, createPrintTemplateApi, updatePrintTemplateApi } from '@/api/print-templates'
 import { confirmAction } from '@/lib/confirm'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { toast } from '@/lib/toast'
-import { formatDisplayDateTime } from '@/lib/dateTime'
+import { formatDisplayDate, formatDisplayDateTime } from '@/lib/dateTime'
 import PageHeader from '@/components/shared/PageHeader'
 import { UnsavedBadge } from '@/components/shared/EditModeBadge'
 import type { PaperSize, PrintPageMargins, TemplateElement, TemplateLayout, TemplateType } from '@/types/print-template'
@@ -41,6 +41,7 @@ import {
   DOC_FIELD_DEFS,
   SALE_TOTAL_FIELD_DEFS,
   DOC_PREVIEW_ITEMS,
+  DOC_PREVIEW_PARTIES,
   DOC_PREVIEW_SAMPLE,
   LABEL_FIELD_DEFS_BY_TYPE,
   LABEL_PREVIEW_SAMPLE,
@@ -89,14 +90,6 @@ export default function PrintTemplateEditor() {
     queryKey: ['print-template', id],
     queryFn: () => getPrintTemplateDetailApi(+id!),
     enabled: active && validId,
-  })
-
-  // 公司 Logo（image 元素预览用）：与 BrandLogo/设置页共享查询键，上传后 invalidate 即刷新
-  const { data: brandLogo } = useQuery({
-    queryKey: ['brand-logo'],
-    queryFn: () => getLogoApi({ skipGlobalError: true }),
-    staleTime: 5 * 60_000,
-    retry: 1,
   })
 
   // ── Template state ───────────────────────────────────────────
@@ -377,22 +370,21 @@ export default function PrintTemplateEditor() {
     : type === 1 ? [...DOC_FIELD_DEFS, ...SALE_TOTAL_FIELD_DEFS]
       : type === 3 ? [...DOC_FIELD_DEFS, { key: 'returnParty', label: '往来单位', type: 'text', defaultW: 90, defaultH: 8 }] : DOC_FIELD_DEFS
   const realPreview = usePrintTemplatePreview(type, isNew || hydrated === Number(id))
-  const { data: company } = useQuery({
-    queryKey: ['print-company-info'],
-    enabled: active && !isZplLabelType(type),
-    queryFn: ({ signal }) => getPrintCompanyInfoApi(signal),
-    retry: 1,
-  })
-  const previewData: Record<string, string> = realPreview.mapped
-    ? { ...realPreview.mapped.data, ...company, companyLogo: brandLogo?.url ?? '' }
-    : isZplLabelType(type) ? { ...(LABEL_PREVIEW_SAMPLE[type] ?? {}) }
-      : {
-          ...DOC_PREVIEW_SAMPLE, ...company, companyLogo: brandLogo?.url ?? '', printDate: formatDisplayDateTime(new Date()),
-          ...(type === 2 && { title: '采购订单', orderNo: 'PO2024031500001' }),
-          ...(type === 3 && { title: '销售退货单', orderNo: 'SR2024031500001', returnParty: DOC_PREVIEW_SAMPLE.customerName, returnPartyLabel: '客户' }),
-          ...(type === 4 && { title: '仓库任务单', orderNo: 'WT2024031500001', totalAmount: '' }),
-        }
-  const previewItems = realPreview.mapped?.items ?? DOC_PREVIEW_ITEMS
+  // 模板只借用有权查看的明细与金额。实际打印由 OrderPrintOverlay 独立取公司资料。
+  const previewData: Record<string, string> = useMemo(() => {
+    if (isZplLabelType(type)) return realPreview.mapped?.data ?? LABEL_PREVIEW_SAMPLE[type] ?? {}
+    const now = new Date()
+    const data = realPreview.mapped?.data ?? {
+      ...DOC_PREVIEW_SAMPLE, orderDate: formatDisplayDate(now), printDate: formatDisplayDateTime(now),
+      ...(type === 2 && { title: '采购订单', orderNo: 'PO-DEMO-001' }),
+      ...(type === 3 && { title: '销售退货单', orderNo: 'SR-DEMO-001', returnPartyLabel: '客户' }),
+      ...(type === 4 && { title: '仓库任务单', orderNo: 'WT-DEMO-001', totalAmount: '' }),
+    }
+    const party = data.returnPartyLabel === '供应商' ? DOC_PREVIEW_PARTIES.supplierName : DOC_PREVIEW_PARTIES.customerName
+    return { ...data, ...DOC_PREVIEW_PARTIES, companyLogo: flowLockup, ...(type === 3 && { returnParty: party }) }
+  }, [realPreview.mapped, type])
+  const previewItems = useMemo(() => realPreview.mapped?.items.map(item => ({ ...item, remark: '' })) ?? DOC_PREVIEW_ITEMS,
+    [realPreview.mapped])
   const flowPreview = preview && !isZplLabelType(type) && elements.some(el => el.type === 'table' && el.printStyle === 'document')
   const seededPreview = useRef(new Set<string>())
   const editedPreviewLayouts = useRef(new Set<string>())
@@ -1221,7 +1213,9 @@ export default function PrintTemplateEditor() {
             ref={setCanvasCol}
           >
             <div className="mx-auto flex max-w-full flex-wrap items-center justify-center gap-2 text-xs text-muted-foreground" role="status">
-              {realPreview.source && <span className="max-w-full break-words">真实数据：{realPreview.source.sourceLabel}</span>}
+              {realPreview.source && <span className="max-w-full break-words">{isZplLabelType(type)
+                ? `真实数据：${realPreview.source.sourceLabel}`
+                : `明细取自 ${realPreview.source.sourceLabel} · 公司与收货资料为示例`}</span>}
               {realPreview.isError ? (
                 <span className="inline-flex flex-wrap items-center gap-1.5 rounded-md border border-destructive/30 bg-destructive/5 px-2.5 py-1 text-destructive-ink">
                   <span>{(realPreview.error as { status?: number }).status === 403 ? '暂无可用业务数据（无查看权限）' : '真实数据加载失败，保留当前模板'}</span>

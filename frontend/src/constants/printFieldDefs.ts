@@ -180,29 +180,36 @@ export const LABEL_PREVIEW_SAMPLE: Record<number, Record<string, string>> = {
   11: { container_code: 'I000789', product_name: '零散商品', qty: '150', sale_order_no: 'SO202609010001', customer_name: '某某客户', product_code: 'SP0001', unit: '件' },
 }
 
-/** 单据画布预览示例数据（type 1–4） */
+/** 仅供模板画布排版。公司、往来单位与收货资料不能带入业务单打印。 */
+export const DOC_PREVIEW_PARTIES = {
+  companyName: '极序五金供应链有限公司',
+  companyContactLine: '林一舟　0571-0000 6128',
+  companyAddress: '云州市澄江区云川路 18 号 3 幢',
+  customerName: '青禾木作设计有限公司',
+  supplierName: '栖川精密五金有限公司',
+  warehouseName: '云州中心仓',
+  salesperson: '林一舟',
+  operator: '林一舟',
+  receiverName: '陈思远',
+  receiverPhone: '021-0000 3056',
+  receiverAddress: '云州市青禾区木棉路 66 号 2 号楼一层收货区',
+  remark: '按品类分箱，五金件单独包装。',
+}
+
+/** 没有可用单据时的排版样例（type 1–4）。 */
 export const DOC_PREVIEW_SAMPLE: Record<string, string> = {
   title: '销售订单',
-  orderNo: 'SO2024031500001',
-  customerName: '北京科技有限公司',
-  supplierName: '上海供应链有限公司',
-  orderDate: '2024-03-15',
-  warehouseName: '主仓库',
-  salesperson: '张三',
-  receiverName: '李四',
-  receiverPhone: '13812345678',
-  receiverAddress: '北京市朝阳区 XX 街道 XX 号',
-  totalAmount: '¥ 3,200.00',
-  discountAmount: '¥ 200.00',
-  netAmount: '¥ 3,000.00',
-  remark: '请注意包装，易碎品。',
-  operator: '王五',
-  printDate: '2024-03-15 14:30:00',
+  orderNo: 'SL-DEMO-001',
+  totalAmount: '¥1,488.40',
+  discountAmount: '¥88.40',
+  netAmount: '¥1,400.00',
 }
 
 /** 单据画布预览示例明细（与 TemplateRenderer.PrintItem 一致） */
 export const DOC_PREVIEW_ITEMS = [
-  { articleNo: 'JH-1001', code: 'P001', name: '商品A', spec: '500g/件', color: '黑色', unit: '件', qty: '10', price: '¥100.00', amount: '¥1,000.00', remark: '易碎品' },
-  { articleNo: 'JH-1002', code: 'P002', name: '商品B', spec: '1kg/箱', color: '白色', unit: '箱', qty: '5', price: '¥200.00', amount: '¥1,000.00', remark: '' },
-  { articleNo: 'JH-1003', code: 'P003', name: '商品C', spec: '250ml/瓶', color: '', unit: '瓶', qty: '20', price: '¥60.00', amount: '¥1,200.00', remark: '按批次发货' },
+  { articleNo: 'JH-1001', code: 'P001', name: '隐藏式全盖缓冲铰链，快装型，左右通用（110° 开启）', spec: '杯径 35 mm', color: '镍色', unit: '只', qty: '24', price: '¥38.60', amount: '¥926.40', remark: '' },
+  { articleNo: 'JH-1002', code: 'P002', name: '拉手', spec: '孔距 192 mm', color: '哑光黑', unit: '只', qty: '12', price: '¥19.90', amount: '¥238.80', remark: '' },
+  { articleNo: 'JH-1003', code: 'P003', name: '层板托', spec: 'Φ5 mm', color: '镍色', unit: '件', qty: '48', price: '¥1.50', amount: '¥72.00', remark: '' },
+  { articleNo: 'JH-1004', code: 'P004', name: '反弹器', spec: '短款 15 mm', color: '石墨灰', unit: '支', qty: '20', price: '¥8.40', amount: '¥168.00', remark: '' },
+  { articleNo: 'JH-1005', code: 'P005', name: '铰链底座', spec: '32 mm · 快装', color: '镍色', unit: '个', qty: '32', price: '¥2.60', amount: '¥83.20', remark: '' },
 ]

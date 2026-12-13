@@ -313,7 +313,7 @@ function buildPackingListWorkbook(packingList, image) {
   const logo = workbookLogo(wb, image)
   ws.views = [{ showGridLines: false }]
   ws.headerFooter.oddFooter = '&R第 &P 页 / 共 &N 页'
-  Object.assign(ws.pageSetup, { paperSize: 9, fitToPage: true, fitToWidth: 1, fitToHeight: 0, printTitlesRow: '1:2',
+  Object.assign(ws.pageSetup, { paperSize: 9, fitToPage: true, fitToWidth: 1, fitToHeight: 0,
     margins: { top: 0.38, bottom: 0.38, left: 0.55, right: 0.55, header: 0.2, footer: 0.2 } })
   const COLS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I']
   ws.columns = [
@@ -325,7 +325,7 @@ function buildPackingListWorkbook(packingList, image) {
     { key: 'color', width: 11 },
     { key: 'qty', width: 11 },
     { key: 'unit', width: 8 },
-    { key: 'check', width: 14 },
+    { key: 'check', width: 22 },
   ]
 
   const { order, sender, batches = [], packages = [], skuSummary = [], unshippedItems = [], summary } = packingList
@@ -383,13 +383,45 @@ function buildPackingListWorkbook(packingList, image) {
 
   ws.getRow(rowIdx++).height = 6
 
-  const tableHeaders = ['序号', '商品编码', '商品名称', '型号', '供应商型号', '颜色', '装箱数量', '单位', '实收核验']
-  // 箱内、汇总和未发货三处独立排版，每一行都取实际换行最多的字段。
-  const detailHeight = (values, mergedLast = false) => Math.max(22, ...values.map((value, i) => {
-    if (typeof value !== 'string') return 0
-    const width = ws.getColumn(i + 1).width + (mergedLast && i === values.length - 1 ? ws.getColumn(i + 2).width : 0)
-    return Math.min(409, wrappedTextHeight(value, width * 0.90) + 4)
-  }))
+  // Excel 每张工作表只能设置一段重复标题。三种明细统一列序，箱号、批次仍在正文。
+  const tableHeaders = ['序号', '商品编码', '商品名称', '型号', '供应商型号', '颜色', '数量', '单位', '核验与说明']
+  if (packages.length || skuSummary.length || unshippedItems.length) {
+    const header = ws.getRow(rowIdx)
+    header.values = tableHeaders
+    header.height = 22
+    header.eachCell(cell => {
+      cell.font = { bold: true, color: { argb: 'FF111111' } }
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDEDEDE' } }
+      cell.alignment = { horizontal: 'center', vertical: 'middle' }
+      cell.border = { bottom: { style: 'thin', color: { argb: 'FFAAAAAA' } } }
+    })
+    ws.pageSetup.printTitlesRow = `1:${rowIdx}`
+    rowIdx += 1
+  } else {
+    ws.pageSetup.printTitlesRow = '1:2'
+  }
+  function addDetail(index, item, quantity, note) {
+    const row = ws.getRow(rowIdx++)
+    const values = [
+      index + 1, item.productCode || '', item.productName || '', item.spec || '—',
+      item.articleNumber || '—', item.color || '—', Number(quantity ?? 0), item.unit || '', note,
+    ].map(sanitizeExcelCellValue)
+    row.values = values
+    row.height = Math.max(22, ...values.map((value, i) => {
+      if (typeof value !== 'string') return 0
+      return Math.min(409, wrappedTextHeight(value, ws.getColumn(i + 1).width * 0.90) + 4)
+    }))
+    row.eachCell((cell, col) => {
+      cell.border = { bottom: { style: 'hair', color: { argb: 'FFDDDDDD' } } }
+      if (col === 1 || col === 8) cell.alignment = { horizontal: 'center', vertical: 'middle' }
+      else if (col === 7) {
+        cell.alignment = { horizontal: 'right', vertical: 'middle' }
+        cell.font = { bold: true }
+      } else {
+        cell.alignment = { vertical: 'middle', wrapText: true }
+      }
+    })
+  }
 
   if (!packages.length) {
     ws.mergeCells(`A${rowIdx}:I${rowIdx}`)
@@ -446,52 +478,7 @@ function buildPackingListWorkbook(packingList, image) {
       ws.getRow(rowIdx).height = Math.max(24, wrappedTextHeight(boxMeta, 109) + 4)
       rowIdx += 1
 
-      // 表头
-      tableHeaders.forEach((h, i) => {
-        const cell = ws.getCell(`${COLS[i]}${rowIdx}`)
-        cell.value = h
-        cell.font = { bold: true, color: { argb: 'FF111111' } }
-        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDEDEDE' } }
-        cell.alignment = { horizontal: 'center', vertical: 'middle' }
-        cell.border = { bottom: { style: 'thin', color: { argb: 'FFAAAAAA' } } }
-      })
-      ws.getRow(rowIdx).height = 22
-      rowIdx += 1
-
-      // 箱内商品
-      ;(pkg.items || []).forEach((item, idx) => {
-        const vals = [
-          idx + 1,
-          item.productCode || '',
-          item.productName || '',
-          item.spec || '—',
-          item.articleNumber || '—',
-          item.color || '—',
-          Number(item.qty || 0),
-          item.unit || '',
-          '☐ 实收：',
-        ]
-        vals.forEach((v, ci) => {
-          const cell = ws.getCell(`${COLS[ci]}${rowIdx}`)
-          cell.value = sanitizeExcelCellValue(v)
-          cell.border = {
-            top: { style: 'hair', color: { argb: 'FFDDDDDD' } },
-            bottom: { style: 'hair', color: { argb: 'FFDDDDDD' } },
-            left: { style: 'hair', color: { argb: 'FFEEEEEE' } },
-            right: { style: 'hair', color: { argb: 'FFEEEEEE' } },
-          }
-          if (ci === 0 || ci === 7) cell.alignment = { horizontal: 'center', vertical: 'middle' }
-          else if (ci === 6) {
-            cell.alignment = { horizontal: 'right', vertical: 'middle' }
-            cell.font = { bold: true }
-          } else {
-            cell.alignment = { vertical: 'middle', wrapText: true }
-          }
-        })
-        ws.getRow(rowIdx).height = detailHeight(vals)
-        rowIdx += 1
-      })
-
+      pkg.items?.forEach((item, idx) => addDetail(idx, item, item.qty, '☐ 实收：'))
       ws.getRow(rowIdx++).height = 6 // 箱间留白
     }
   }
@@ -503,52 +490,15 @@ function buildPackingListWorkbook(packingList, image) {
     sumTitle.value = sanitizeExcelCellValue(`商品汇总与所在箱号对照（共 ${summary?.totalSkuCount ?? skuSummary.length} 种 · ${formatQtyByUnit(summary?.qtyByUnit)}）`)
     sumTitle.font = { bold: true, size: 11 }
     sumTitle.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF2F2F2' } }
-    sumTitle.alignment = { vertical: 'middle' }
-    ws.getRow(rowIdx).height = 22
-    rowIdx += 1
-
-    const sumHeaders = ['序号', '商品编码', '商品名称', '型号', '颜色', '实发合计', '单位', '所在箱号及数量分布']
-    ws.mergeCells(`H${rowIdx}:I${rowIdx}`)
-    sumHeaders.forEach((h, i) => {
-      const col = COLS[i]
-      const cell = ws.getCell(`${col}${rowIdx}`)
-      cell.value = h
-      cell.font = { bold: true }
-      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDEDEDE' } }
-      cell.alignment = { horizontal: i === 7 ? 'left' : 'center', vertical: 'middle' }
-    })
-    ws.getRow(rowIdx).height = 20
+    sumTitle.alignment = { vertical: 'middle', wrapText: true }
+    ws.getRow(rowIdx).height = Math.max(22, wrappedTextHeight(sumTitle.value, 109) + 4)
     rowIdx += 1
 
     skuSummary.forEach((sku, idx) => {
-      ws.mergeCells(`H${rowIdx}:I${rowIdx}`)
       const dist = (sku.boxes || []).map(b => (
         showBatchSection && b.batchLabel ? `${b.batchLabel}-第${b.boxNo}箱(${b.qty})` : `第${b.boxNo}箱(${b.qty})`
       )).join('、')
-      const vals = [
-        idx + 1,
-        sku.productCode || '',
-        sku.productName || '',
-        sku.spec || '—',
-        sku.color || '—',
-        Number(sku.totalQty || 0),
-        sku.unit || '',
-        dist,
-      ]
-      vals.forEach((v, ci) => {
-        const cell = ws.getCell(`${COLS[ci]}${rowIdx}`)
-        cell.value = sanitizeExcelCellValue(v)
-        cell.border = { bottom: { style: 'hair', color: { argb: 'FFDDDDDD' } } }
-        if (ci === 0 || ci === 6) cell.alignment = { horizontal: 'center', vertical: 'middle' }
-        else if (ci === 5) {
-          cell.alignment = { horizontal: 'right', vertical: 'middle' }
-          cell.font = { bold: true }
-        } else {
-          cell.alignment = { vertical: 'middle', wrapText: true }
-        }
-      })
-      ws.getRow(rowIdx).height = detailHeight(vals, true)
-      rowIdx += 1
+      addDetail(idx, sku, sku.totalQty, dist)
     })
     ws.getRow(rowIdx++).height = 6
   }
@@ -561,53 +511,18 @@ function buildPackingListWorkbook(packingList, image) {
     unshippedTitle.font = { bold: true, size: 11, color: { argb: 'FF161616' } }
     unshippedTitle.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF0F0F0' } }
     unshippedTitle.alignment = { vertical: 'middle', wrapText: true }
-    ws.getRow(rowIdx).height = 24
-    rowIdx += 1
-
-    const unshippedHeaders = ['序号', '商品编码', '商品名称', '型号', '供应商型号', '颜色', '订购数量', '累计已发', '未发数量']
-    unshippedHeaders.forEach((h, i) => {
-      const cell = ws.getCell(`${COLS[i]}${rowIdx}`)
-      cell.value = h
-      cell.font = { bold: true }
-      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDEDEDE' } }
-      cell.alignment = { horizontal: 'center', vertical: 'middle' }
-    })
-    ws.getRow(rowIdx).height = 20
+    ws.getRow(rowIdx).height = Math.max(24, wrappedTextHeight(unshippedTitle.value, 109) + 4)
     rowIdx += 1
 
     unshippedItems.forEach((item, idx) => {
-      const vals = [
-        idx + 1,
-        item.productCode || '',
-        item.productName || '',
-        item.spec || '—',
-        item.articleNumber || '—',
-        item.color || '—',
-        `${item.orderedQty} ${item.unit}`,
-        `${item.shippedQty} ${item.unit}`,
-        `${item.unshippedQty} ${item.unit}`,
-      ]
-      vals.forEach((v, ci) => {
-        const cell = ws.getCell(`${COLS[ci]}${rowIdx}`)
-        cell.value = sanitizeExcelCellValue(v)
-        cell.border = { bottom: { style: 'hair', color: { argb: 'FFDDDDDD' } } }
-        if (ci === 0) cell.alignment = { horizontal: 'center', vertical: 'middle' }
-        else if (ci >= 6) {
-          cell.alignment = { horizontal: 'right', vertical: 'middle' }
-          if (ci === 8) cell.font = { bold: true, color: { argb: 'FF161616' } }
-        } else {
-          cell.alignment = { vertical: 'middle', wrapText: true }
-        }
-      })
-      ws.getRow(rowIdx).height = detailHeight(vals)
-      rowIdx += 1
+      addDetail(idx, item, item.unshippedQty, '订购 ' + item.orderedQty + ' / 已发 ' + item.shippedQty)
     })
     ws.getRow(rowIdx++).height = 6
   }
 
   // ── 收货核验签收栏 ──
   ws.mergeCells(`A${rowIdx}:I${rowIdx}`)
-  ws.getCell(`A${rowIdx}`).value = '温馨提示：请收货人对照本清单逐箱核验外箱数量与箱内商品明细；如有短少、错发或破损，请在签收后及时联系发货方处理。'
+  ws.getCell(`A${rowIdx}`).value = '请逐箱核对数量和明细。如有短少、错发或破损，请注明差异并及时联系发货方。'
   ws.getCell(`A${rowIdx}`).alignment = { vertical: 'middle', wrapText: true }
   ws.getRow(rowIdx).height = 22
   rowIdx += 1

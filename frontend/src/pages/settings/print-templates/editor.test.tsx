@@ -15,9 +15,9 @@ import { useDirtyGuardStore } from '@/store/dirtyGuardStore'
 import { canvasHitAreas } from './components/editorUtils'
 import PrintTemplateEditor from './editor'
 
-const mocks = vi.hoisted(() => ({ detail: vi.fn(), sample: vi.fn(), save: vi.fn(), generation: 1, permissions: ['print.template.manage'] }))
-vi.mock('@/api/print-templates', () => ({ getPrintCompanyInfoApi: async () => ({ companyName: '演示公司' }), getPrintTemplateDetailApi: mocks.detail, getPrintTemplatePreviewApi: mocks.sample, updatePrintTemplateApi: mocks.save, createPrintTemplateApi: mocks.save, renderLabelPreviewApi: async () => ({ imageDataUrl: 'data:image/png;base64,AA' }) }))
-vi.mock('@/api/settings', () => ({ getLogoApi: async () => ({ url: '' }) }))
+const mocks = vi.hoisted(() => ({ detail: vi.fn(), sample: vi.fn(), save: vi.fn(), logo: vi.fn(), company: vi.fn(), generation: 1, permissions: ['print.template.manage'] }))
+vi.mock('@/api/print-templates', () => ({ getPrintCompanyInfoApi: mocks.company, getPrintTemplateDetailApi: mocks.detail, getPrintTemplatePreviewApi: mocks.sample, updatePrintTemplateApi: mocks.save, createPrintTemplateApi: mocks.save, renderLabelPreviewApi: async () => ({ imageDataUrl: 'data:image/png;base64,AA' }) }))
+vi.mock('@/api/settings', () => ({ getLogoApi: mocks.logo }))
 vi.mock('@/store/authStore', () => ({ useAuthStore: (select: (s: { sessionGeneration: number; isAuthenticated: boolean; user: { roleId: number; permissions: string[] } }) => unknown) => select({ sessionGeneration: mocks.generation, isAuthenticated: true, user: { roleId: 5, permissions: mocks.permissions } }) }))
 vi.mock('@/lib/toast', () => ({ toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn() } }))
 let root: Root
@@ -27,6 +27,8 @@ const tpl = { id: 10, type: 8, name: '商品标签', paperSize: 'thermal75', lay
 const real = { type: 8, kind: 'label', sourceLabel: 'REAL-001', data: { product_code: 'REAL-001', product_name: '真实测试商品', spec: '真实型号' } }
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true, ResizeObserver: class { observe() {} disconnect() {} unobserve() {} } })
+  mocks.logo.mockReset().mockResolvedValue({ url: '/private-logo.png' })
+  mocks.company.mockReset().mockResolvedValue({ companyName: '私有企业抬头' })
   mocks.generation = 1; mocks.permissions = ['print.template.manage']; mocks.detail.mockReset().mockResolvedValue(tpl); mocks.sample.mockReset().mockResolvedValue(real); mocks.save.mockReset().mockResolvedValue(null)
   host = document.createElement('div'); document.body.append(host); root = createRoot(host)
   qc = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
@@ -338,12 +340,43 @@ test('切换账号后不继续展示旧账号真实数据', async () => {
   expect(host.textContent).not.toContain('真实测试商品')
 })
 
+test.each([true, false])('单据模板使用极序标识和虚拟往来资料，保存不带入样张，已有明细 %s', async hasSource => {
+  const elements = defaultPreviewElements(1)
+  mocks.detail.mockResolvedValue({ ...tpl, type: 1, name: '销售订单', paperSize: 'A4', layout: { elements } })
+  qc.setQueryData(['brand-logo'], { url: '/private-logo.png' })
+  qc.setQueryData(['print-company-info'], { companyName: '私有企业抬头' })
+  mocks.sample.mockResolvedValue(hasSource ? {
+    type: 1, kind: 'sale', sourceLabel: 'SO-EXAMPLE', record: {
+      orderNo: 'SO-EXAMPLE', customerName: '私有客户', receiverName: '私有收货人', receiverAddress: '私有地址',
+      receiverPhone: '私有号码', remark: '私有备注', operatorName: '私有经办人', warehouseName: '私有仓',
+      items: [{ productCode: 'ONE', productName: '已授权的商品', unit: '套', quantity: 2, unitPrice: 8, amount: 16 }],
+    },
+  } : null)
+  await render()
+  await click('预览')
+  const doc = host.querySelector('[data-print-sheet]')!
+  expect(doc.querySelector('img')?.getAttribute('src')).toContain('flow-lockup.svg')
+  for (const part of ['极序五金供应链有限公司', '云川路', '陈思远', '021-0000 3056', '木棉路', '青禾木作设计有限公司']) {
+    expect(doc.textContent).toContain(part)
+  }
+  expect(doc.textContent).not.toContain('私有')
+  expect(mocks.logo).not.toHaveBeenCalled()
+  expect(mocks.company).not.toHaveBeenCalled()
+  expect(doc.textContent).toContain(hasSource ? '已授权的商品' : '层板托')
+  if (hasSource) expect(doc.textContent).not.toContain('层板托')
+  await click('退出预览')
+  await click('保存')
+  const layout = mocks.save.mock.calls[0][0].layout
+  expect(layout.elements).toEqual(elements)
+  expect(JSON.stringify(layout)).not.toMatch(/极序五金|flow-lockup|私有|陈思远|已授权的商品|层板托/)
+})
+
 test('单据表格使用真实明细，真实空明细不填假商品', async () => {
   mocks.detail.mockResolvedValue({ ...tpl, type: 1, paperSize: 'A4', layout: { elements: [{ ...DEFAULT_LABEL_ELEMENTS[8][1], type: 'table', fieldKey: 'itemsTable', label: '明细', width: 180, height: 90, tableColumns: ['name', 'qty'] }] } })
   mocks.sample.mockResolvedValue({ type: 1, kind: 'sale', sourceLabel: 'SO-REAL', record: { orderNo: 'SO-REAL', items: [{ productCode: 'ONE', productName: '真实明细商品', unit: '件', quantity: 3, unitPrice: 2, amount: 6 }] } })
-  await render(); expect(host.textContent).toContain('真实明细商品'); expect(host.textContent).not.toContain('商品A')
+  await render(); expect(host.textContent).toContain('真实明细商品'); expect(host.textContent).not.toContain('层板托')
   mocks.generation = 2; mocks.sample.mockResolvedValue({ type: 1, kind: 'sale', sourceLabel: 'SO-EMPTY', record: { orderNo: 'SO-EMPTY', items: [] } })
-  await render(); expect(host.textContent).not.toContain('真实明细商品'); expect(host.textContent).not.toContain('商品A')
+  await render(); expect(host.textContent).not.toContain('真实明细商品'); expect(host.textContent).not.toContain('层板托')
 })
 test('旧类型迟到响应不覆盖新类型', async () => {
   let resolveOld!: (v: unknown) => void
