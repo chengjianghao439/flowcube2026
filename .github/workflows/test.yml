@@ -205,7 +205,7 @@ jobs:
           set -euo pipefail
           # The runner's regional HTTP mirrors failed on both indices and package downloads.
           printf '%s\n' 'https://archive.ubuntu.com/ubuntu/' | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
-      - run: node scripts/browser-smoke/node_modules/playwright-core/cli.js install --with-deps chromium
+      - run: npm --prefix scripts/browser-smoke run install:chromium -- --with-deps
       - run: npm run test:browser-smoke
       - run: npm ci --prefix frontend
       - run: npm install --global agent-browser@0.36.0

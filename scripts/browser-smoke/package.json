@@ -5,6 +5,9 @@
   "engines": {
     "node": "^22.13.0"
   },
+  "scripts": {
+    "install:chromium": "playwright-core install chromium"
+  },
   "dependencies": {
     "playwright-core": "1.55.0"
   }
