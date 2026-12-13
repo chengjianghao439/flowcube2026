@@ -1,7 +1,7 @@
 {
-  "version": "0.18.0",
-  "versionCode": 179,
+  "version": "0.19.0",
+  "versionCode": 180,
   "filename": "app-release.apk",
-  "releaseNote": "本版新增复核员岗位，将拣货与复核装箱分开。升级后请先在电脑端「用户管理」为指定员工分配「复核员」，再让员工更新并重新登录 PDA。",
-  "publishedAt": "2026-12-12T00:08:37.205Z"
+  "releaseNote": "共用 PDA 可以切换作业仓，标签按仓库、用途和货架区域分配。盘点任务下发后，重盘、审批和落账都在 PDA 上完成。请同步更新桌面端和 PDA，再开始作业。",
+  "publishedAt": "2026-12-13T19:03:49.065Z"
 }
