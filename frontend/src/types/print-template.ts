@@ -15,7 +15,7 @@ export interface TemplateElement {
   textAlign: 'left' | 'center' | 'right'
   border: boolean
   /** 只作用于带此标记的新元素。历史画布保持原排版。 */
-  printStyle?: 'document' | 'signature' | 'badge' | 'headline' | 'detail'
+  printStyle?: 'document' | 'signature' | 'badge' | 'headline' | 'product' | 'detail'
   // table-specific
   tableColumns?: string[]
   /** 是否显示序号列（第 1 列，打印表格序号；默认 true 不写即显示，兼容旧模板） */

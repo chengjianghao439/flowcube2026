@@ -45,6 +45,7 @@ async function main() {
     }
     console.log('[PASS] 点阵接口鉴权、中文图片、DPI及非法条码校验'); passed++
     assert.equal((await http.get('/api/print-templates/preview-data?type=1')).status, 401)
+    assert.equal((await http.get('/api/print-templates/company-info')).status, 401)
     console.log('[PASS] 未登录访问返回401'); passed++
     // CI shares a test database across suites; empty-data assertions below use
     // this suite's new warehouse scope, independent of existing sale orders.
@@ -67,7 +68,14 @@ async function main() {
     }
     await setPermissions(sourcePermissions)
     assert.equal((await get(1, limited)).status, 403)
+    assert.equal((await http.get('/api/print-templates/company-info', { token: limited })).status, 403)
     await setPermissions([P.PRINT_TEMPLATE_VIEW])
+    const company = await http.get('/api/print-templates/company-info', { token: limited })
+    assert.equal(company.status, 200)
+    assert.deepEqual(Object.keys(company.data.data).sort(), ['companyAddress', 'companyContactLine', 'companyName'])
+    const publicLogo = await http.get('/api/settings/logo')
+    assert.deepEqual(Object.keys(publicLogo.data.data).sort(), ['updatedAt', 'url'])
+    console.log('[PASS] 单据抬头限模板查看权且只含打印信息，公开标识不返回公司资料'); passed++
     for (let type = 1; type <= 10; type++) assert.equal((await get(type, limited)).status, 403)
     console.log('[PASS] 模板和10类来源权限分别强制校验'); passed++
     for (let type = 1; type <= 10; type++) {

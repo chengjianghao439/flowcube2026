@@ -6,10 +6,11 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { SectionVisibilityContext } from '@/components/layout/SectionVisibilityContext'
 import { OrderPrintOverlay } from './OrderPrintOverlay'
 
-const mocks = vi.hoisted(() => ({ logo: vi.fn(), templates: vi.fn() }))
+const mocks = vi.hoisted(() => ({ logo: vi.fn(), templates: vi.fn(), company: vi.fn() }))
 vi.mock('@/api/settings', () => ({ getLogoApi: mocks.logo }))
-vi.mock('@/api/print-templates', () => ({ getPrintTemplateListApi: mocks.templates }))
-vi.mock('./TemplateRenderer', () => ({ default: ({ displayScale }: { displayScale: number }) => <div data-testid="renderer" data-zoom={displayScale}><img alt="公司标志" /></div> }))
+vi.mock('@/api/print-templates', () => ({ getPrintTemplateListApi: mocks.templates, getPrintCompanyInfoApi: mocks.company }))
+vi.mock('./TemplateRenderer', () => ({ default: ({ displayScale, data }: { displayScale: number; data: Record<string, string> }) =>
+  <div data-testid="renderer" data-zoom={displayScale}><img alt="公司标志" />{data.companyName}{data.companyContactLine}{data.companyAddress}</div> }))
 vi.mock('@/components/shared/PrintPreviewZoomControls', () => ({ PrintPreviewZoomControls: ({ onChange }: { onChange: (n: number) => void }) => <button onClick={() => onChange(1.5)}>放大测试</button> }))
 
 let root: Root
@@ -20,6 +21,7 @@ let isOpen: boolean
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   mocks.logo.mockReset().mockResolvedValue({ url: '' })
+  mocks.company.mockReset()
   mocks.templates.mockReset().mockResolvedValue([{ id: 1, name: '默认模板', isDefault: true, paperSize: 'A4', layout: { elements: [] } }, { id: 2, name: '备用模板', paperSize: 'A5', layout: { elements: [] } }])
   vi.spyOn(window, 'print').mockImplementation(() => {})
   host = document.createElement('div'); document.body.append(host); root = createRoot(host)
@@ -62,6 +64,37 @@ test('隐藏预览不启动品牌查询，显示后再读取', async () => {
   await render(false)
   await act(async () => { await qc.invalidateQueries({ queryKey: ['brand-logo'] }) })
   expect(mocks.logo).toHaveBeenCalledTimes(1)
+})
+test('有公司抬头的订单等资料和图片就绪才允许打印，隐藏时不读取资料', async () => {
+  let resolveInfo!: (value: Record<string, string>) => void
+  let resolveLogo!: (value: { url: string }) => void
+  mocks.templates.mockResolvedValue([{ id: 1, name: '销售订单', paperSize: 'A4', layout: { elements: [
+    { type: 'text', fieldKey: 'companyName' }, { type: 'image', fieldKey: 'companyLogo' },
+  ] } }])
+  mocks.company.mockReturnValue(new Promise(resolve => { resolveInfo = resolve }))
+  mocks.logo.mockReturnValue(new Promise(resolve => { resolveLogo = resolve }))
+  await render(false)
+  expect(mocks.company).not.toHaveBeenCalled()
+  await render(true)
+  expect(button('打印').disabled).toBe(true)
+  await click('打印')
+  expect(window.print).not.toHaveBeenCalled()
+  await act(async () => {
+    resolveInfo({ companyName: '示例企业', companyContactLine: '客服部', companyAddress: '示例路' })
+    await new Promise(resolve => setTimeout(resolve, 15))
+  })
+  expect(preview().textContent).toBe('示例企业客服部示例路')
+  expect(button('打印').disabled).toBe(true)
+  await act(async () => { resolveLogo({ url: '/logo.png' }); await new Promise(resolve => setTimeout(resolve, 15)) })
+  expect(button('打印').disabled).toBe(false)
+  document.querySelector('img')!.decode = () => Promise.resolve()
+  await click('打印')
+  expect(window.print).toHaveBeenCalledTimes(1)
+})
+test('不含公司字段的自定义模板无需查询公司信息', async () => {
+  await render()
+  expect(mocks.company).not.toHaveBeenCalled()
+  expect(button('打印').disabled).toBe(false)
 })
 test('样式生命周期不得改写或删除其他实例持有的style', async () => {
   const other = document.createElement('style'); other.id = 'fc-order-print-style'; other.textContent = '/* other preview */'; document.head.append(other)

@@ -93,7 +93,9 @@ export function ElementNode({ el, selected, preview, previewData, previewItems, 
       </div>
     )
   } else if (standard) {
-    content = <StandardField el={el} data={showData ? previewData : {}} pxPerMm={scale} />
+    content = el.type === 'image' && !previewData[el.fieldKey] && !preview ? (
+      <span className="inline-flex items-center gap-1 text-neutral-500"><ImageIcon className="size-3" />{el.label}（未上传）</span>
+    ) : <StandardField el={el} data={showData || el.type === 'image' ? previewData : {}} pxPerMm={scale} />
   } else if (el.type === 'image') {
     const src = previewData[el.fieldKey] ?? ''
     content = showData && src ? (

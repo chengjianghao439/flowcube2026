@@ -2,6 +2,8 @@
 
 ## 现场打印与回执权限
 
+打印抬头 `GET /api/print-templates/company-info` 需要登录和 `print.template.view`。只返回公司全称、联系人与电话合并行、地址，沿用独立的 Logo 接口。公司设置、银行账户和业务参数不随抬头返回。打印模板预览使用销售、采购等单据数据时还需对应的业务查看权限。
+
 封箱结果限本仓有打包资格的 PDA 查询。补打箱贴及查询原补打结果需要 `print.job.reprint`，失败重试需要 `print.job.retry`。多仓账号用 PDA 操作时取账号范围和当前作业仓的交集。电脑按账号范围操作。账号撤权、切仓或设备票据失效后，原请求键不赋予查看及写入权限。
 
 盘盈登记和放行已有打印任务分开授权。`print-jobs.routes.js` 的 `/release` 采用任一放行权限，`frontend/src/lib/printReleasePermissions.ts` 与其保持一致。只读盘点用户若另有放行权，可在 PDA 盘点中、待审批、待落账时打印本单已有标签，不能据此修改实盘。检查见 `npm run test:print`。

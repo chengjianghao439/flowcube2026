@@ -12,14 +12,14 @@ import { useQuery } from '@tanstack/react-query'
 import { Printer, X, ChevronDown, Loader2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { PrintPreviewZoomControls } from '@/components/shared/PrintPreviewZoomControls'
-import { getPrintTemplateListApi } from '@/api/print-templates'
+import { getPrintCompanyInfoApi, getPrintTemplateListApi } from '@/api/print-templates'
 import { getLogoApi } from '@/api/settings'
 import TemplateRenderer from './TemplateRenderer'
 import type { PrintItem } from './TemplateRenderer'
 import type { PrintTemplate } from '@/types/print-template'
 import { isZplTemplateLayout } from '@/types/print-template'
 import { PARTY_PRINT_FIT_EVENT, refreshPartyPrintFields } from './partyPrintFit'
-import { continuationCss } from './printPaper'
+import { continuationCss, layoutMargins, letterheadCss } from './printPaper'
 
 const PRINT_STYLE_ID = 'fc-order-print-style'
 
@@ -29,22 +29,8 @@ function paperCssSize(paperSize: PrintTemplate['paperSize']): string {
   return paperSize === 'A5' ? 'A5' : 'A4'
 }
 
-/** 从模板布局读取页面边距（mm）；缺省与历史默认一致：上下 8 / 左右 0 */
-function marginsOf(t: PrintTemplate | null): { top: number; bottom: number; left: number; right: number } {
-  const layout = t?.layout
-  if (!layout || isZplTemplateLayout(layout)) return { top: 8, bottom: 8, left: 0, right: 0 }
-  const m = layout.margins
-  const n = (v: number | undefined, d: number) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : d)
-  return {
-    top: n(m?.top, 8),
-    bottom: n(m?.bottom, 8),
-    left: n(m?.left, 0),
-    right: n(m?.right, 0),
-  }
-}
-
 function buildPrintCss(t: PrintTemplate | null, rootId: string, orderNo?: string): string {
-  const m = marginsOf(t)
+  const m = layoutMargins(t?.layout)
   const withNumber = t && !isZplTemplateLayout(t.layout) && m.bottom >= 8
     && t.layout.elements?.some(el => el.printStyle === 'document' && el.fieldKey === 'orderNo')
   return `
@@ -58,7 +44,8 @@ function buildPrintCss(t: PrintTemplate | null, rootId: string, orderNo?: string
   #${rootId}-page   { box-shadow: none !important; margin: 0 !important; width: 100% !important; height: auto !important; overflow: visible !important; transform: none !important; }
   /* 页边距读模板 layout.margins（编辑器「页边距」可调）：避免边缘裁切、续页不贴顶；左右边距参与避免 210mm 内容溢出 */
   @page            { size: ${paperCssSize(t?.paperSize ?? 'A4')}; margin: ${m.top}mm ${m.right}mm ${m.bottom}mm ${m.left}mm; }
-  ${withNumber ? continuationCss(orderNo, t.paperSize === 'A6' ? 6 : t.paperSize === 'A5' ? 8 : 12) : ''}
+  ${letterheadCss(rootId)}
+  ${withNumber ? continuationCss(orderNo, t.paperSize === 'A6' ? 6 : t.paperSize === 'A5' ? 8 : 14) : ''}
 }
 `
 }
@@ -90,13 +77,23 @@ export function OrderPrintOverlay({ templateType, title, data, items, onClose }:
   docZoomRef.current = docZoom
 
   // 公司 Logo（image 元素数据源）：与 BrandLogo/设置页共享查询键；未上传 url='' → 模板 image 元素不渲染
-  const { data: brandLogo } = useQuery({
+  const { data: brandLogo, isFetching: loadingLogo } = useQuery({
     queryKey: ['brand-logo'],
     enabled: active,
     queryFn: () => getLogoApi({ skipGlobalError: true }),
     staleTime: 5 * 60_000,
     retry: 1,
   })
+  const elements = selected && !isZplTemplateLayout(selected.layout) ? selected.layout.elements ?? [] : []
+  const withCompany = elements.some(el => ['companyName', 'companyContactLine', 'companyAddress'].includes(el.fieldKey))
+  const { data: company, isFetching: loadingCompany } = useQuery({
+    queryKey: ['print-company-info'],
+    enabled: active && withCompany,
+    queryFn: ({ signal }) => getPrintCompanyInfoApi(signal),
+    retry: 1,
+  })
+  const waitingForHeader = (loadingLogo && elements.some(el => el.type === 'image' && el.fieldKey === 'companyLogo'))
+    || (withCompany && loadingCompany)
 
   // 隐藏/卸载立即使此前等待图片解码的打印请求失效；再次显示也不能恢复旧请求。
   useLayoutEffect(() => {
@@ -105,7 +102,7 @@ export function OrderPrintOverlay({ templateType, title, data, items, onClose }:
       canPrint.current = false
       printGeneration.current += 1
     }
-  }, [active])
+  }, [active, selected, company, brandLogo?.url])
 
   // 每个预览只管理自己创建的样式；隐藏预览不能影响其他页面的打印。
   useLayoutEffect(() => {
@@ -174,7 +171,7 @@ export function OrderPrintOverlay({ templateType, title, data, items, onClose }:
    * decode() 失败（如 CORS/非法图片）时静默放行，不阻塞打印。
    */
   async function handlePrint() {
-    if (!canPrint.current || preparedPrintRef.current) return
+    if (!canPrint.current || preparedPrintRef.current || waitingForHeader) return
     const generation = ++printGeneration.current
     const root = printRootRef.current
     if (root) {
@@ -237,7 +234,7 @@ export function OrderPrintOverlay({ templateType, title, data, items, onClose }:
   }
 
   /** 传给 TemplateRenderer 的 data：把公司 Logo URL 注入 companyLogo 键（模板 image 元素取用） */
-  const printData = { ...data, companyLogo: brandLogo?.url ?? '' }
+  const printData = { ...data, ...company, companyLogo: brandLogo?.url ?? '' }
 
   return createPortal(
     <div
@@ -321,7 +318,7 @@ export function OrderPrintOverlay({ templateType, title, data, items, onClose }:
         {partyTextNotice && <p role="status" className="m-0 text-xs font-medium text-destructive-ink">{partyTextNotice}</p>}
 
         <div className="flex items-center gap-2">
-          <Button type="button" size="sm" onClick={handlePrint} disabled={!selected}>
+          <Button type="button" size="sm" onClick={handlePrint} disabled={!selected || waitingForHeader}>
             <Printer className="mr-1.5 h-4 w-4" aria-hidden="true" />
             打印
           </Button>

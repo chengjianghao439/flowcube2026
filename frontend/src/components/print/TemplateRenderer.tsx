@@ -14,6 +14,7 @@ import { documentPrintBudgetError } from '@/lib/documentPrintBudget'
 import { PartyPrintText } from './PartyPrintText'
 import { printItemCells, type PreviewTableRow } from '@/lib/printTemplatePreview'
 import { DOCUMENT_PX_PER_MM, documentTypeface, StandardField, StandardTable } from './StandardDocument'
+import { layoutMargins, letterheadHeight } from './printPaper'
 
 // ─── 常量 ────────────────────────────────────────────────────────────────────
 
@@ -40,19 +41,6 @@ const COL_DEF: Record<string, { label: string; align: 'left' | 'center' | 'right
   price:     { label: '单价',     align: 'right'  },
   amount:    { label: '金额',     align: 'right'  },
   remark:    { label: '备注',     align: 'left'   },
-}
-
-/** 模板页面边距（mm）；缺省与历史默认一致：上下 8 / 左右 0。打印 @page 与无表格单页高度共用 */
-function layoutMargins(layout: TemplateLayout): { top: number; bottom: number; left: number; right: number } {
-  if (isZplTemplateLayout(layout)) return { top: 8, bottom: 8, left: 0, right: 0 }
-  const m = layout.margins
-  const n = (v: number | undefined, d: number) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : d)
-  return {
-    top:    n(m?.top, 8),
-    bottom: n(m?.bottom, 8),
-    left:   n(m?.left, 0),
-    right:  n(m?.right, 0),
-  }
 }
 
 // ─── 通用商品行 ───────────────────────────────────────────────────────────────
@@ -316,30 +304,47 @@ export default function TemplateRenderer({ layout, paperSize, data, items, previ
   const belowHeight = normalizedBelow.reduce((m, e) => Math.max(m, e.y + e.height), 0)
   const standard = tableEl.printStyle === 'document'
   const margins = layoutMargins(layout)
+  const letterhead = letterheadHeight(layout, paperSize)
+  // 手调版式的表尾可能宽于表格，保留其画布坐标。出厂版式的表尾随末行整组分页。
+  const together = standard && normalizedBelow.every(e =>
+    e.x >= tableEl.x && e.x + e.width <= tableEl.x + tableEl.width + 0.001)
+  const footer = belowHeight > 0 ? (
+    <div style={{ position: 'relative', height: pw(belowHeight), marginTop: standard ? 0 : pw(2),
+      breakInside: standard ? 'avoid' : undefined }}>
+      {normalizedBelow.map(el => (
+        <ElementNode key={el.id} el={together ? { ...el, x: el.x - tableEl.x } : el} data={data} scale={scale} />
+      ))}
+    </div>
+  ) : null
 
   return (
-    <div data-print-sheet={standard ? paperSize : undefined} style={{ ...baseStyle, width: pw(paper.w),
-      minHeight: standard ? pw(paper.h - margins.top - margins.bottom) : undefined }}>
+    <div data-print-sheet={standard ? paperSize : undefined} data-letter-paper={letterhead > 0 || undefined}
+      style={{ ...baseStyle, width: pw(paper.w),
+        minHeight: standard ? pw(paper.h - margins.top - margins.bottom) : undefined }}>
       {/* 表格上方：固定版式区（页眉/单据信息） */}
-      <div style={{ position: 'relative', height: pw(tableEl.y) }}>
-        {aboveEls.map(el => <ElementNode key={el.id} el={el} data={data} scale={scale} />)}
-      </div>
-      {/* 明细表格：流式，自动撑高 + 跨页分页 + 每页重复表头 */}
-      {standard ? (
-        <div style={{ marginLeft: pw(tableEl.x), width: pw(tableEl.width), breakAfter: 'avoid' }}>
-          <StandardTable el={tableEl} rows={previewRows ?? items.map(printItemCells)}
-            data={data} pxPerMm={MM_PX * scale} />
-        </div>
-      ) : <FlowTable el={tableEl} items={items} scale={scale} />}
-      {/* 表格下方：跟随区（合计/签字/备注），相对表格底部定位 */}
-      {belowHeight > 0 && (
-        <div style={{ position: 'relative', height: pw(belowHeight), marginTop: standard ? 0 : pw(2),
-          breakInside: standard ? 'avoid' : undefined }}>
-          {normalizedBelow.map(el => (
-            <ElementNode key={el.id} el={el} data={data} scale={scale} />
-          ))}
+      {letterhead > 0 && (
+        <div data-print-letterhead="">
+          <div style={{ position: 'relative', height: pw(letterhead), width: pw(paper.w) }}>
+            {aboveEls.filter(el => el.y < letterhead).map(el => (
+              <ElementNode key={el.id} el={el} data={data} scale={scale} />
+            ))}
+          </div>
         </div>
       )}
+      <div data-print-body={letterhead > 0 || undefined}>
+        <div style={{ position: 'relative', height: pw(tableEl.y - letterhead) }}>
+          {aboveEls.filter(el => !letterhead || el.y >= letterhead).map(el => (
+            <ElementNode key={el.id} el={letterhead ? { ...el, y: el.y - letterhead } : el} data={data} scale={scale} />
+          ))}
+        </div>
+        {standard ? (
+          <div style={{ marginLeft: pw(tableEl.x), width: pw(tableEl.width), breakAfter: 'avoid' }}>
+            <StandardTable el={tableEl} rows={previewRows ?? items.map(printItemCells)}
+              data={data} pxPerMm={MM_PX * scale} footer={together ? footer : null} />
+          </div>
+        ) : <FlowTable el={tableEl} items={items} scale={scale} />}
+        {!together && footer}
+      </div>
     </div>
   )
 }

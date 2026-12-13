@@ -84,7 +84,7 @@ function normalizeElement(raw) {
     fieldKey: String(raw.fieldKey ?? ''),
     label: String(raw.label ?? ''),
     showLabel: raw.showLabel === true,
-    ...(['badge', 'headline', 'detail'].includes(raw.printStyle) && { printStyle: raw.printStyle }),
+    ...(['badge', 'headline', 'product', 'detail'].includes(raw.printStyle) && { printStyle: raw.printStyle }),
     x: num(raw.x),
     y: num(raw.y),
     width: num(raw.width),

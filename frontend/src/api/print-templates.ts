@@ -3,6 +3,11 @@ import { payloadClient as client } from './client'
 
 import type { PrintTemplate, CreateTemplateParams, UpdateTemplateParams } from '@/types/print-template'
 
+export const getPrintCompanyInfoApi = (signal?: AbortSignal) =>
+  client.get<{ companyName: string; companyContactLine: string; companyAddress: string }>(
+    '/print-templates/company-info', { signal, skipGlobalError: true },
+  )
+
 export const getPrintTemplateListApi   = (params?: { type?: number }) => client.get<PrintTemplate[]>('/print-templates', { params }).then(list => list.map(withSalePrintTotals))
 export const getPrintTemplateDetailApi = (id: number)                  => client.get<PrintTemplate>(`/print-templates/${id}`).then(withSalePrintTotals)
 export const createPrintTemplateApi    = (data: CreateTemplateParams)  => client.post<{ id: number }>('/print-templates', data)

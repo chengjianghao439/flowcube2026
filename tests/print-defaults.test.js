@@ -17,7 +17,7 @@ test('七种热敏标签共用同一默认版式，条码在 203 和 300 DPI 都
     assert.equal(barcode.length, 1)
     assert.equal(barcode[0].fieldKey, key)
     assert.ok(layout.elements.some(e => e.printStyle === 'badge'), id)
-    assert.ok(layout.elements.some(e => e.printStyle === 'headline'), id)
+    assert.ok(layout.elements.some(e => e.printStyle === 'headline' || e.printStyle === 'product'), id)
     const code = `L${id}260814001283`
     const data = { [key]: code, product_name: '不锈钢缓冲铰链 110°', qty: '10.25', unit: '件',
       warehouse_name: '一号仓', task_no: 'WT26081409', rack_code: 'A-03', location_code: 'A-03-01-02',
@@ -32,6 +32,59 @@ test('七种热敏标签共用同一默认版式，条码在 203 和 300 DPI 都
     layout.elements.length = 0
     assert.ok(defaultLabelLayout(type).elements.length)
   }
+})
+
+test('四种小标签按品名实际宽度换行，保留角度、型号与末尾区别，长短品名不改变条码', () => {
+  const { createCanvas } = require('../backend/node_modules/@napi-rs/canvas')
+  const mixed = 'NOVA max SOFTCLOSE -30°HGE隐藏式全盖阻尼铰链，快装型，左右通用，110°开启角度'
+  const names = ['缓冲铰链', mixed, '轨道'.repeat(73) + '右侧加厚', 'A'.repeat(146) + '-R35',
+    'AAAA aaa AAAAAAAAA -00°AAA品品品品品品品品品，品品品，品品品品，000°品品品品']
+  const proto = Object.getPrototypeOf(createCanvas(1, 1).getContext('2d'))
+  const original = proto.fillText
+  try {
+    for (const type of [6, 8, 9, 11]) for (const dpi of [203, 300]) {
+      const layout = { ...defaultLabelLayout(type), dpi }
+      const field = layout.elements.find(e => e.fieldKey === 'product_name')
+      assert.equal(field.printStyle, 'product')
+      const dots = dpi / 25.4
+      const code = 'K' + type + '260913001246'
+      let shortSize
+      for (const name of names) {
+        const lines = new Map()
+        proto.fillText = function (text, x, y, ...rest) {
+          const transform = this.getTransform()
+          const baseline = transform.f + y * transform.d
+          if (baseline > field.y * dots && baseline < (field.y + field.height) * dots) {
+            const m = this.measureText(text)
+            const origin = x * transform.a + transform.e
+            assert.ok(origin - m.actualBoundingBoxLeft * transform.a >= field.x * dots - 1)
+            assert.ok(origin + m.actualBoundingBoxRight * transform.a <= (field.x + field.width) * dots + 1)
+            assert.ok(baseline - m.actualBoundingBoxAscent >= field.y * dots - 1)
+            assert.ok(baseline + m.actualBoundingBoxDescent <= (field.y + field.height) * dots + 1)
+            lines.set(baseline, { text, size: parseFloat(this.font) })
+          }
+          return original.call(this, text, x, y, ...rest)
+        }
+        const data = { [keys[type]]: code, product_name: name, qty: '103.50', unit: '套',
+          spec: 'HD-0350-X2 / 110° 35 mm', color: '镍色', sale_order_no: 'SL20261213001' }
+        const result = renderLabel({ layout, data })
+        assert.equal(decodeLabelZpl(result.zpl), code)
+        const blocks = [...lines.values()]
+        const output = blocks.map(b => b.text).join(' ')
+        assert.equal(output.replace(/\s/g, ''), name.replace(/\s/g, ''), `${type} / ${dpi} / ${output}`)
+        if (name === names[0]) {
+          assert.equal(blocks.length, 1)
+          shortSize = blocks[0].size
+        }
+        if (name === mixed) {
+          assert.match(output, /SOFTCLOSE -30°HGE/)
+          assert.match(output, /110°/)
+          assert.ok(blocks[0].size < shortSize && blocks[0].size >= 3 * dots)
+          assert.ok(blocks.every(b => !/^[，、。°）]/.test(b.text)))
+        }
+      }
+    }
+  } finally { proto.fillText = original }
 })
 
 test('库存与取货默认标签仅精简数量末尾的零，不重写品号', () => {
@@ -64,7 +117,19 @@ test('四种单据和七种标签的默认字段均在纸内、不互相遮挡�
       continue
     }
     validateDocumentLayout(layout)
+    const logos = elements.filter(e => e.type === 'image')
+    assert.equal(logos.length, 1)
+    assert.equal(logos[0].fieldKey, 'companyLogo')
+    assert.ok(logos[0].width >= 48 && logos[0].height >= 16)
+    assert.ok(logos[0].x > elements.find(e => e.type === 'title').x)
+    assert.ok(!Object.hasOwn(logos[0], 'src'))
+    for (const key of ['companyName', 'companyContactLine', 'companyAddress']) {
+      const field = elements.find(el => el.fieldKey === key)
+      assert.ok(field && field.y >= logos[0].y + logos[0].height)
+      assert.equal(field.showLabel, false)
+    }
     const table = elements.find(el => el.type === 'table')
+    assert.ok(table.tableColumnWidths.name >= 64)
     assert.equal(Object.values(table.tableColumnWidths).reduce((s, x) => s + x, 0), table.width)
     assert.equal(table.tableColumns.includes('price'), type !== 4)
     assert.equal(elements.some(e => e.fieldKey === 'totalAmount'), type !== 4)
@@ -85,12 +150,25 @@ test('小满销售与采购草稿沿用同一套默认字段，Excel 价格仍�
     const tpl = resolveTemplate(model, null)
     assert.deepEqual(tpl.layout, builtinLayout(type))
     const wb = new Workbook()
-    await wb.xlsx.load(await buildDraftXlsxBuffer(model, tpl))
+    const company = { companyName: '样张公司', companyContactLine: '客服　0000', companyAddress: '示例路 1 号' }
+    await wb.xlsx.load(await buildDraftXlsxBuffer(model, tpl, undefined, async () => company))
     const sheet = wb.worksheets[0]
     const values = []
     sheet.eachRow(row => { values.push(row.values) })
     assert.match(String(values[0][1]), /订单（草稿）/)
     assert.ok(values[0].some(v => String(v).includes('草稿-v3')))
+    assert.ok(values[1].includes(Object.values(company).join('\n')))
+    assert.match(sheet.headerFooter.oddFooter, /第 &P 页.*共 &N 页/)
+    const heading = sheet.getRows(1, sheet.rowCount).find(row => row.values.includes('商品名称'))?.number
+    assert.ok(heading > 2)
+    assert.equal(sheet.pageSetup.printTitlesRow, `1:${heading}`)
+    assert.equal(sheet.pageSetup.paperSize, 9)
+    assert.equal(sheet.pageSetup.fitToHeight, 0)
+    sheet.eachRow(row => row.eachCell(cell => {
+      for (const color of [cell.font?.color?.argb, cell.fill?.fgColor?.argb].filter(Boolean)) {
+        assert.match(color, /^FF([0-9A-F]{2})\1\1$/i, '订单文字和底纹仅用灰阶')
+      }
+    }))
     const product = values.find(row => row.includes('H003'))
     assert.ok(product.includes('快装铰链\n35 mm · 镍色'))
     assert.ok(product.includes(9.1234) && product.includes(91.23))
@@ -116,4 +194,42 @@ test('小满销售与采购草稿沿用同一套默认字段，Excel 价格仍�
     const custom = { ...tpl, name: '自定义版', layout: { elements: [{ ...tpl.layout.elements[0], label: '专用抬头' }] } }
     assert.equal(resolveTemplate(model, custom), custom)
   }
+})
+
+test('草稿只嵌入公司设置的图片，横版、方形等比，未配置、图片失效、删除标识字段仍能正常导出', async () => {
+  const { buildDraftXlsxBuffer, buildDraftPdfBuffer, resolveTemplate } = require('../backend/src/modules/assistant/draft-export')
+  const { Workbook } = require('../backend/node_modules/exceljs')
+  const { createCanvas } = require('../backend/node_modules/@napi-rs/canvas')
+  const model = { orderType: 'sale', sections: [{ counterpartyName: '甲方' }, { counterpartyName: '乙方' }] }
+  const template = resolveTemplate(model)
+  const without = { ...template, layout: { elements: template.layout.elements.filter(el => el.fieldKey !== 'companyLogo') } }
+  async function read(tpl, loader) {
+    const workbook = new Workbook()
+    await workbook.xlsx.load(await buildDraftXlsxBuffer(model, tpl, loader))
+    return workbook.worksheets.map(sheet => sheet.getImages())
+  }
+  let reads = 0
+  for (const aspect of [4, 1]) {
+    const image = createCanvas(60 * aspect, 60)
+    const ctx = image.getContext('2d')
+    ctx.fillStyle = '#DA5544'
+    ctx.fillRect(0, 0, image.width, image.height)
+    const source = image.toDataURL(aspect === 4 ? 'image/png' : 'image/webp')
+    const loader = async () => { reads++; return source }
+    const sheets = await read(template, loader)
+    for (const images of sheets) {
+      assert.equal(images.length, 1)
+      const { width, height } = images[0].range.ext
+      assert.ok(width > 0 && height > 0 && Math.abs(width / height - aspect) < 0.01)
+    }
+    assert.equal(sheets[0][0].imageId, sheets[1][0].imageId)
+    assert.deepEqual(await read(without, loader), [[], []])
+    const blank = await buildDraftPdfBuffer(model, template)
+    assert.notDeepEqual(await buildDraftPdfBuffer(model, template, loader), blank)
+  }
+  assert.equal(reads, 4, '每个文件最多读取一次，删除图片字段不查 Logo')
+  for (const invalid of ['', 'file:///somewhere', 'https://example.invalid/a.png', 'data:image/png;base64,PGh0bWw+', 'data:image/svg+xml;base64,PHN2Zy8+']) {
+    assert.deepEqual(await read(template, async () => invalid), [[], []])
+  }
+  assert.deepEqual(await read(template, async () => { throw new Error('图像暂时不可用') }), [[], []])
 })

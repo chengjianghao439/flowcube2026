@@ -30,6 +30,9 @@ export const DOC_FIELD_DEFS: PrintFieldDef[] = [
   { key: 'divider', label: '分隔线', type: 'divider', defaultW: 160, defaultH: 4 },
   // 公司 Logo（image）：src 固定取自系统设置 → 品牌标识（字段键 companyLogo）
   { key: 'companyLogo', label: '公司 Logo', type: 'image', defaultW: 40, defaultH: 12 },
+  { key: 'companyName', label: '本公司名称', type: 'text', defaultW: 98, defaultH: 10 },
+  { key: 'companyContactLine', label: '本公司联系人及电话', type: 'text', defaultW: 98, defaultH: 7 },
+  { key: 'companyAddress', label: '本公司地址', type: 'text', defaultW: 98, defaultH: 10 },
   // 文本字段
   { key: 'orderNo', label: '单据编号', type: 'text', defaultW: 80, defaultH: 7 },
   { key: 'customerName', label: '客户名称', type: 'text', defaultW: 80, defaultH: 7 },

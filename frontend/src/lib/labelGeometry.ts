@@ -12,7 +12,7 @@
 type LabelElementType = 'text' | 'title' | 'barcode'
 type TextAlign = 'left' | 'center' | 'right'
 type BarcodeSymbology = 'code128' | 'ean13'
-type LabelStyle = 'badge' | 'headline' | 'detail'
+type LabelStyle = 'badge' | 'headline' | 'product' | 'detail'
 
 /** v2 标签元素 */
 interface LabelElement {
@@ -99,7 +99,7 @@ export function normalizeElement(raw: any): LabelElement | null {
     fieldKey: String(raw.fieldKey ?? ''),
     label: String(raw.label ?? ''),
     showLabel: raw.showLabel === true,
-    ...((raw.printStyle === 'badge' || raw.printStyle === 'headline' || raw.printStyle === 'detail') && { printStyle: raw.printStyle }),
+    ...((raw.printStyle === 'badge' || raw.printStyle === 'headline' || raw.printStyle === 'product' || raw.printStyle === 'detail') && { printStyle: raw.printStyle }),
     x: num(raw.x),
     y: num(raw.y),
     width: num(raw.width),

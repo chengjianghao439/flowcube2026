@@ -1,5 +1,6 @@
 const svc = require('./print-templates.service')
 const preview = require('./print-templates.preview')
+const { getPrintCompanyInfo } = require('../settings/settings.service')
 const { renderLabelAsync } = require('../print-jobs/labelRasterService')
 const { successResponse } = require('../../utils/response')
 
@@ -9,6 +10,13 @@ const create    = async (req, res, next) => { try { return successResponse(res, 
 const update    = async (req, res, next) => { try { await svc.update(+req.params.id, req.body); return successResponse(res, null, '保存成功') } catch (e) { next(e) } }
 const setDefault= async (req, res, next) => { try { await svc.setDefault(+req.params.id); return successResponse(res, null, '已设为默认') } catch (e) { next(e) } }
 const remove    = async (req, res, next) => { try { await svc.remove(+req.params.id); return successResponse(res, null, '删除成功') } catch (e) { next(e) } }
+
+const companyInfo = async (_req, res, next) => {
+  try {
+    res.set('Cache-Control', 'no-store')
+    return successResponse(res, await getPrintCompanyInfo(), '查询成功')
+  } catch (error) { next(error) }
+}
 
 const previewData = async (req, res, next) => {
   try {
@@ -25,4 +33,4 @@ const renderLabel = async (req, res, next) => {
   } catch (error) { next(error) }
 }
 
-module.exports = { renderLabel, previewData, list, detail, create, update, setDefault, remove }
+module.exports = { companyInfo, renderLabel, previewData, list, detail, create, update, setDefault, remove }

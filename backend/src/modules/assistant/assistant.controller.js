@@ -111,7 +111,11 @@ function createSseBridge(res) {
   }
 }
 
-function createAssistantController(activeService = service, { loadTemplate = loadDocumentPrintTemplate } = {}) {
+function createAssistantController(activeService = service, {
+  loadTemplate = loadDocumentPrintTemplate,
+  loadLogo = () => require('../settings/settings.service').getLogoImage(),
+  loadCompany = () => require('../settings/settings.service').getPrintCompanyInfo(),
+} = {}) {
   const handle = (method, pathname) => async (req, res, next) => {
     try {
       const data = await activeService.dispatch(req, {
@@ -170,8 +174,8 @@ function createAssistantController(activeService = service, { loadTemplate = loa
       const filename = buildExportFilename(model, template)
       const encodedName = encodeURIComponent(filename)
       const buffer = format === 'pdf'
-        ? await buildDraftPdfBuffer(model, template)
-        : await buildDraftXlsxBuffer(model, template)
+        ? await buildDraftPdfBuffer(model, template, loadLogo, loadCompany)
+        : await buildDraftXlsxBuffer(model, template, loadLogo, loadCompany)
       res.setHeader('Cache-Control', 'no-store')
       res.setHeader('Content-Type', format === 'pdf'
         ? 'application/pdf'

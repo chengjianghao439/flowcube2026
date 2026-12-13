@@ -33,6 +33,27 @@ test.each([1,2,3,4] as const)('单据 %i 的新建模板与出厂版式同步，
   expect(a).not.toEqual(PRINT_DEFAULTS[type])
 })
 
+test.each([1,2,3,4] as const)('默认 A4 单据 %i 的独立抬头跟随公司标识，缺图或移除时不擅自填图', type => {
+  const data = { title: '单据样例', orderNo: 'DOC-01', companyLogo: '/api/settings/logo/image?v=3',
+    companyName: '测试有限公司', companyContactLine: '客服部　0000 1234', companyAddress: '样例路 16 号' }
+  const branded = page(type, data)
+  const heading = branded.querySelector('[data-print-letterhead]')!
+  expect(heading.textContent).toContain('DOC-01')
+  expect(heading.querySelector('img')?.getAttribute('src')).toBe(data.companyLogo)
+  for (const value of [data.companyName, data.companyContactLine, data.companyAddress]) expect(heading.textContent).toContain(value)
+  for (const styled of branded.querySelectorAll<HTMLElement>('[style]')) {
+    for (const match of styled.style.cssText.matchAll(/rgba?\((\d+), (\d+), (\d+)/g)) {
+      expect(new Set(match.slice(1)).size).toBe(1)
+    }
+  }
+  expect(heading.querySelector('img')?.style.objectFit).toBe('contain')
+  expect(branded.querySelectorAll('img')).toHaveLength(1)
+  expect(page(type, { ...data, companyLogo: '' }).querySelector('img')).toBeNull()
+  const custom = page(type, data, PRINT_DEFAULTS[type].filter(el => el.type !== 'image'))
+  expect(custom.querySelector('img')).toBeNull()
+  expect(custom.querySelector('[data-print-letterhead]')).toBeNull()
+})
+
 test.each(['purchase','sale'] as const)('退货单 %s 直接使用详情里的退货号和对应往来方', type => {
   const r = mapReturnOrderToPrint({ returnNo: 'RT-42', type, supplierName: '供应甲', customerName:'客户乙', totalAmount:19.6, items:[row] })
   const view = page(3,r.data)
@@ -56,7 +77,11 @@ test('收货与仓库任务不印金额或空合计，同时保留正常采购�
 
 test('销售单只有一处金额汇总，保留折扣和折后金额，明细型号和颜色单独成行', () => {
   const p=page(1,{title:'销售订单',totalAmount:'¥19.60',discountAmount:'¥0.60',netAmount:'¥19.00'})
-  expect(p.querySelector('tbody')!.rows.length).toBe(1)
+  expect(p.querySelectorAll('[data-print-item]')).toHaveLength(1)
+  const last = p.querySelector('[data-print-last-group]')!
+  expect(last.querySelector('[data-print-item]')?.textContent).toContain('HG-01')
+  expect(last.textContent).toContain('¥19.00')
+  expect(last.querySelectorAll('[data-print-signature]')).toHaveLength(3)
   expect(p.textContent).toContain('35mm · 镍色')
   expect(p.textContent).toContain('订单金额')
   expect(p.textContent).toContain('¥19.00')
@@ -68,6 +93,9 @@ test('续页只接收系统单号，单号不可混入样式', () => {
   vi.stubGlobal('CSSMarginRule', class {})
   try {
     expect(continuationCss('SL20261213-01')).toContain('counter(pages)')
+    expect(continuationCss('SL20261213-01')).toContain('第')
+    expect(continuationCss('SL20261213-01')).toContain('共')
+    expect(continuationCss('SL20261213-01')).not.toContain(':first')
     expect(continuationCss('SL20261213-01')).toContain('SL20261213-01')
     expect(continuationCss('foo"; } body {color:red}')).toBe('')
     expect(continuationCss('')).toBe('')

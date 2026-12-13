@@ -53,8 +53,8 @@
 ## 默认打印模板专项
 
 - 调整 `backend/src/modules/print-templates/builtin-layouts.js` 后运行 `node scripts/generate-print-defaults.cjs`。`npm run test:label` 校验前端副本与后端一致、版式边界、标签预览和 ZPL、203/300 DPI 条码解码、小满 PDF 和 Excel 草稿。已执行的模板迁移保持原文，后续升级须另加迁移。
-- `npm run test:frontend-unit` 包含默认布局、撤销、换纸、单据金额精度、退货详情归属与权限、打印预览。`npm run dev:test-db -- smoke:qa-role-upgrade` 验证空库模板和迁移 350 对旧模板的保护。`npm run dev:test-db -- smoke:print-template-preview` 核对按业务权限取数及打印队列无变化。
-- 在本地隔离库逐项打开、预览、保存、再打开。检查长单据首尾页、续页表头、签字区、发货清单 A4/A5 和带小数的单价。检查两种分辨率的上机出纸、扫码和补打状态时，使用现场打印机、标签纸及测试单独立验收。
+- `npm run test:frontend-unit` 包含默认布局、撤销、换纸、旧模板未保存保护、单据金额精度、退货详情归属与权限、公司资料加载和取消打印。`npm run test:wave-and-route-guards` 覆盖发货清单的长品名、公司标识和页脚。`npm run dev:test-db -- smoke:qa-role-upgrade` 验证空库模板和迁移 350 至 352 对旧模板的保护。`npm run dev:test-db -- smoke:print-template-preview` 核对抬头字段白名单、按业务权限取数及打印队列无变化。
+- 在本地隔离库逐项打开、预览、保存、再打开。检查长单据首尾页、续页表头、签字区、发货清单 A4/A5 和带小数的单价。增加一箱多页的样例，逐页核对箱号、箱码、页码和明细顺序。切换反查表与未发货明细后，签收区应与最后一行一起出现。检查两种分辨率的上机出纸、扫码和补打状态时，使用现场打印机、标签纸及测试单独立验收。
 
 ## 分区打印专项
 

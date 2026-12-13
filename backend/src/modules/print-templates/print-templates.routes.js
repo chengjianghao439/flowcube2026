@@ -9,6 +9,7 @@ const router = Router()
 router.use(authMiddleware)
 
 router.get('/',           requirePermission(PERMISSIONS.PRINT_TEMPLATE_VIEW), ctrl.list)
+router.get('/company-info', requirePermission(PERMISSIONS.PRINT_TEMPLATE_VIEW), ctrl.companyInfo)
 // Template permission is checked first; preview must also obey its source business permission.
 const previewPermissions = {
   1: PERMISSIONS.SALE_ORDER_VIEW, 2: PERMISSIONS.PURCHASE_ORDER_VIEW,

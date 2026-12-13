@@ -26,7 +26,7 @@ import {
   PanelLeft, PanelRight, Table2,
 } from 'lucide-react'
 import { getLogoApi } from '@/api/settings'
-import { getPrintTemplateDetailApi, createPrintTemplateApi, updatePrintTemplateApi } from '@/api/print-templates'
+import { getPrintCompanyInfoApi, getPrintTemplateDetailApi, createPrintTemplateApi, updatePrintTemplateApi } from '@/api/print-templates'
 import { confirmAction } from '@/lib/confirm'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -49,6 +49,7 @@ import {
 import { resolveLabelWidthMm, resolveLabelHeightMm } from '@/lib/labelGeometry'
 import LabelRasterPreview from '@/components/print/LabelRasterPreview'
 import TemplateRenderer from '@/components/print/TemplateRenderer'
+import { DEFAULT_DOCUMENT_MARGINS, layoutMargins } from '@/components/print/printPaper'
 import { DOCUMENT_PX_PER_MM } from '@/components/print/StandardDocument'
 import {
   MM_PX, EDITOR_ZOOM_MIN, EDITOR_ZOOM_MAX, EDITOR_ZOOM_STEP,
@@ -108,7 +109,7 @@ export default function PrintTemplateEditor() {
   const [canvasHeightMm, setCanvasHeightMm] = useState(50)
   const [dpi, setDpi] = useState<203 | 300>(203)
   /** 单据类型页面边距（mm），写入 layout.margins；打印 @page 与安全区共用 */
-  const [margins, setMargins] = useState<PrintPageMargins>({ top: 8, bottom: 8, left: 0, right: 0 })
+  const [margins, setMargins] = useState<PrintPageMargins>(DEFAULT_DOCUMENT_MARGINS)
   /** 多选：Shift+点击 toggle；空数组 = 未选中 */
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [previewRequested, setPreview] = useState(false)
@@ -203,65 +204,32 @@ export default function PrintTemplateEditor() {
   }, [id])
   useEffect(() => {
     if (remote && hydrated === null) {
-      setName(remote.name)
-      setType(remote.type)
-      setPaperSize(remote.paperSize)
-      setDpi(!isZplTemplateLayout(remote.layout) && remote.layout.dpi === 300 ? 300 : 203)
-      if (isZplTemplateLayout(remote.layout)) {
-        setElements(cloneDefaultLabelElements(remote.type))
-        toast.warning('原 ZPL 文本模板已切换为可视化布局，保存后即按新格式存储')
-        if (isZplLabelType(remote.type)) {
-          setCanvasWidthMm(75)
-          setCanvasHeightMm(50)
-        }
-      } else {
-        setElements(Array.isArray(remote.layout.elements) ? remote.layout.elements : [])
-        const lo = remote.layout as { canvasWidthMm?: number; canvasHeightMm?: number; margins?: PrintPageMargins }
-        if (lo.margins) {
-          setMargins({
-            top:    Number.isFinite(lo.margins.top) ? lo.margins.top : 8,
-            bottom: Number.isFinite(lo.margins.bottom) ? lo.margins.bottom : 8,
-            left:   Number.isFinite(lo.margins.left) ? lo.margins.left : 0,
-            right:  Number.isFinite(lo.margins.right) ? lo.margins.right : 0,
-          })
-        }
-        if (isZplLabelType(remote.type)) {
-          const cw = resolveLabelWidthMm(lo, remote.paperSize)
-          const ch = resolveLabelHeightMm(lo)
-          setCanvasWidthMm(Math.min(120, Math.max(30, cw)))
-          setCanvasHeightMm(Math.min(500, Math.max(40, ch)))
-        }
+      // 用同一份规范化后的值填充编辑器和未保存保护，兼容无边距的旧单据及热敏标签。
+      const { layout, type, name, paperSize } = remote
+      const canvas = isZplTemplateLayout(layout) ? null : layout
+      const label = canvas && isZplLabelType(type)
+      const loaded: CleanSnapshot = {
+        name, type, paperSize,
+        dpi: canvas?.dpi === 300 ? 300 : 203,
+        elements: canvas ? (Array.isArray(canvas.elements) ? canvas.elements : []) : cloneDefaultLabelElements(type),
+        canvasWidthMm: label ? clampVal(resolveLabelWidthMm(canvas, paperSize), 30, 120) : 75,
+        canvasHeightMm: label ? clampVal(resolveLabelHeightMm(canvas), 40, 500) : 50,
+        margins: isZplLabelType(type) ? DEFAULT_DOCUMENT_MARGINS : layoutMargins(layout),
       }
+      cleanSnapshotRef.current = loaded
+      setName(name)
+      setType(type)
+      setPaperSize(paperSize)
+      setDpi(loaded.dpi)
+      setElements(loaded.elements)
+      setMargins(loaded.margins)
+      setCanvasWidthMm(loaded.canvasWidthMm)
+      setCanvasHeightMm(loaded.canvasHeightMm)
+      if (!canvas) toast.warning('原 ZPL 文本模板已切换为可视化布局，保存后即按新格式存储')
       setHydrated(Number(id) || 0)
-      // 评审 P1 修复：水合完成即记录「干净基准」——任何偏离都算未保存（表单离开保护）。
-      // 基准直接从 remote 构造（不依赖状态 ref 的时序）：这里的 setState 是同一批次的，
-      // 后续渲染里 refs 才同步；直接读 remote 才是最可靠的「保存态」事实。
-      cleanSnapshotRef.current = {
-        name: remote.name,
-        type: remote.type,
-        paperSize: remote.paperSize,
-        dpi: !isZplTemplateLayout(remote.layout) && remote.layout.dpi === 300 ? 300 : 203,
-        canvasWidthMm: isZplTemplateLayout(remote.layout)
-          ? (isZplLabelType(remote.type) ? 75 : 80)
-          : isZplLabelType(remote.type) ? resolveLabelWidthMm(remote.layout, remote.paperSize) : 75,
-        canvasHeightMm: isZplTemplateLayout(remote.layout)
-          ? (isZplLabelType(remote.type) ? 50 : 200)
-          : isZplLabelType(remote.type) ? Math.max(40, resolveLabelHeightMm(remote.layout)) : 50,
-        margins: (() => {
-          if (isZplTemplateLayout(remote.layout)) return { top: 8, bottom: 8, left: 0, right: 0 }
-          const m = (remote.layout as { margins?: PrintPageMargins }).margins
-          return {
-            top: Number.isFinite(m?.top) ? (m?.top as number) : 8,
-            bottom: Number.isFinite(m?.bottom) ? (m?.bottom as number) : 8,
-            left: Number.isFinite(m?.left) ? (m?.left as number) : 0,
-            right: Number.isFinite(m?.right) ? (m?.right as number) : 0,
-          }
-        })(),
-        elements: isZplTemplateLayout(remote.layout) ? cloneDefaultLabelElements(remote.type) : (remote.layout.elements ?? []),
-      }
       bumpHist(v => v + 1) // 触发重渲染刷新 isDirty
     }
-  }, [remote, hydrated, id, markClean])
+  }, [remote, hydrated, id])
 
   function handleTypeChange(v: string) {
     const next = +v as TemplateType
@@ -349,8 +317,9 @@ export default function PrintTemplateEditor() {
   // ── Helpers ──────────────────────────────────────────────────
   const safeCw = Number.isFinite(canvasWidthMm) ? canvasWidthMm : 75
   const safeCh = Number.isFinite(canvasHeightMm) ? canvasHeightMm : 50
-  const labelPaperSize: PaperSize = isZplLabelType(type)
-    ? (safeCw >= 75 ? 'thermal80' : safeCw >= 58 ? 'thermal75' : 'thermal58')
+  const paperWidth = clampVal(Math.round(safeCw), 30, 120)
+  const outputPaperSize: PaperSize = isZplLabelType(type)
+    ? (paperWidth > 75 ? 'thermal80' : paperWidth > 58 ? 'thermal75' : 'thermal58')
     : paperSize
   const paper = isZplLabelType(type)
     ? {
@@ -408,11 +377,17 @@ export default function PrintTemplateEditor() {
     : type === 1 ? [...DOC_FIELD_DEFS, ...SALE_TOTAL_FIELD_DEFS]
       : type === 3 ? [...DOC_FIELD_DEFS, { key: 'returnParty', label: '往来单位', type: 'text', defaultW: 90, defaultH: 8 }] : DOC_FIELD_DEFS
   const realPreview = usePrintTemplatePreview(type, isNew || hydrated === Number(id))
+  const { data: company } = useQuery({
+    queryKey: ['print-company-info'],
+    enabled: active && !isZplLabelType(type),
+    queryFn: ({ signal }) => getPrintCompanyInfoApi(signal),
+    retry: 1,
+  })
   const previewData: Record<string, string> = realPreview.mapped
-    ? { ...realPreview.mapped.data, companyLogo: brandLogo?.url ?? '' }
+    ? { ...realPreview.mapped.data, ...company, companyLogo: brandLogo?.url ?? '' }
     : isZplLabelType(type) ? { ...(LABEL_PREVIEW_SAMPLE[type] ?? {}) }
       : {
-          ...DOC_PREVIEW_SAMPLE, companyLogo: brandLogo?.url ?? '', printDate: formatDisplayDateTime(new Date()),
+          ...DOC_PREVIEW_SAMPLE, ...company, companyLogo: brandLogo?.url ?? '', printDate: formatDisplayDateTime(new Date()),
           ...(type === 2 && { title: '采购订单', orderNo: 'PO2024031500001' }),
           ...(type === 3 && { title: '销售退货单', orderNo: 'SR2024031500001', returnParty: DOC_PREVIEW_SAMPLE.customerName, returnPartyLabel: '客户' }),
           ...(type === 4 && { title: '仓库任务单', orderNo: 'WT2024031500001', totalAmount: '' }),
@@ -652,18 +627,13 @@ export default function PrintTemplateEditor() {
       toast.error('标签模板至少需要一个画布元素')
       return
     }
-    const cw = Math.min(120, Math.max(30, Math.round(canvasWidthMm)))
-    const ch = Math.min(500, Math.max(40, Math.round(canvasHeightMm)))
-    const derivedPaper: PaperSize = isZplLabelType(type)
-      ? (cw >= 75 ? 'thermal80' : cw >= 58 ? 'thermal75' : 'thermal58')
-      : paperSize
     const layout: TemplateLayout = isZplLabelType(type)
-      ? { elements, canvasWidthMm: cw, canvasHeightMm: ch, dpi }
+      ? { elements, canvasWidthMm: paperWidth, canvasHeightMm: clampVal(Math.round(safeCh), 40, 500), dpi }
       : { elements, margins }
     if (isNew) {
-      createMut.mutate({ name, type, paperSize: derivedPaper, layout })
+      createMut.mutate({ name, type, paperSize: outputPaperSize, layout })
     } else {
-      updateMut.mutate({ id: +id!, name, type, paperSize: derivedPaper, layout })
+      updateMut.mutate({ id: +id!, name, type, paperSize: outputPaperSize, layout })
     }
   }
 
@@ -1351,7 +1321,7 @@ export default function PrintTemplateEditor() {
                   canvasHeightMm={safeCh}
                   dpi={dpi}
                   data={previewData}
-                  paperSize={labelPaperSize}
+                  paperSize={outputPaperSize}
                   scale={canvasScale}
                 />
               )}

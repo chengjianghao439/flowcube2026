@@ -8,50 +8,54 @@ const labelTitles = { 5: '货架', 6: '库存', 7: '箱贴', 8: '商品', 9: '�
 function documentLayout(type) {
   const sale = type === 1
   const task = type === 4
-  const tableY = sale ? 74 : 52
+  const tableY = sale ? 94 : 75
   const bottom = tableY + 60
   const field = (fieldKey, label, x, y, width, height, fontSize = 10, align = 'left', bold = false) => ({
     id: `doc${type}_${fieldKey}`, type: 'text', fieldKey, label, x, y, width, height, fontSize,
     fontWeight: bold ? 'bold' : 'normal', textAlign: align, border: false, printStyle: 'document',
   })
-  const party = type === 2 ? ['supplierName', '供应商'] : type === 3 ? ['returnParty', '往来单位'] : ['customerName', '客户']
+  const party = type === 2 ? ['supplierName', '供应商'] : type === 3 ? ['returnParty', '往来单位'] : ['customerName', '客户名称']
   const columns = task
-    ? { '#': 12, code: 43, name: 89, unit: 16, qty: 26 }
-    : { '#': 12, code: 32, name: 55, unit: 13, qty: 17, price: 26, amount: 31 }
+    ? { '#': 10, code: 37, name: 97, unit: 14, qty: 24 }
+    : { '#': 10, code: 26, name: 67, unit: 11, qty: 16, price: 25, amount: 27 }
   const elements = [
-    { ...field('title', documentTitles[type], 12, 8, 78, 12, 20, 'left', true), type: 'title' },
-    field('orderNo', task ? '任务号' : '单号', 92, 8, 106, 12, 13, 'right', true),
-    { ...field('divider', '分隔线', 12, 21, 186, 3), type: 'divider' },
-    field(...party, 12, 26, 116, 12, 11, 'left', true),
-    field('orderDate', '日期', 130, 26, 68, 12, 10, 'right'),
-    field('warehouseName', '仓库', 12, 39, 116, 10),
-    field('operator', task ? '作业人' : '经办人', 130, 39, 68, 10, 10, 'right'),
+    { ...field('title', documentTitles[type], 14, 3, 82, 14, 24, 'left', true), type: 'title' },
+    field('orderNo', task ? '任务编号' : '单据编号', 14, 20, 82, 8, 11, 'left', true),
+    field('orderDate', '单据日期', 14, 28, 82, 8, 10),
+    { ...field('companyLogo', '公司 Logo', 118, 0, 78, 17, 10, 'right'), type: 'image' },
+    { ...field('companyName', '本公司名称', 98, 17, 98, 10, 11, 'right', true), showLabel: false },
+    { ...field('companyContactLine', '本公司联系人及电话', 98, 27, 98, 7, 9, 'right'), showLabel: false },
+    { ...field('companyAddress', '本公司地址', 98, 34, 98, 10, 9, 'right'), showLabel: false },
+    { ...field('divider', '分隔线', 14, 45, 182, 1), type: 'divider' },
+    field(...party, 14, 50, 110, 13, 12, 'left', true),
+    field('warehouseName', '仓库', 129, 50, 67, 13, 10, 'right'),
+    field('operator', task ? '作业人' : '经办人', 129, 64, 67, 9, 10, 'right'),
   ]
   if (sale) {
     elements.push(
-      field('receiverName', '收货人', 12, 50, 98, 9),
-      field('receiverPhone', '电话', 112, 50, 86, 9, 10, 'right'),
-      field('receiverAddress', '收货地址', 12, 60, 186, 12),
+      field('receiverName', '收货人', 14, 64, 110, 9),
+      field('receiverPhone', '联系电话', 14, 73, 110, 8),
+      field('receiverAddress', '收货地址', 14, 81, 182, 11),
     )
   }
   elements.push({
-    ...field('itemsTable', '商品明细', 12, tableY, 186, 60, 9.5),
+    ...field('itemsTable', '商品明细', 14, tableY, 182, 60, 9.5),
     type: 'table', tableColumns: Object.keys(columns).slice(1), tableColumnWidths: columns,
-    nameAttrs: ['spec', 'color'], tableRowWrap: true, tableMinRowHeightMm: 9,
+    nameAttrs: ['spec', 'color'], tableRowWrap: true, tableMinRowHeightMm: 8.5,
   })
-  elements.push(field('remark', '备注', 12, bottom + 4, task ? 186 : 100, sale ? 31 : 19, 9.5))
+  elements.push(field('remark', '备注', 14, bottom + 4, task ? 182 : 100, sale ? 32 : 20, 9.5))
   if (!task) elements.push(field('totalAmount', sale ? '商品金额' : type === 3 ? '退货金额' : '合计金额',
-    116, bottom + 4, 82, sale ? 8 : 14, sale ? 10 : 14, 'right', !sale))
+    121, bottom + 4, 75, sale ? 8 : 15, sale ? 10 : 15, 'right', !sale))
   if (sale) elements.push(
-    field('discountAmount', '折扣金额', 116, bottom + 13, 82, 8, 10, 'right'),
-    field('netAmount', '订单金额', 116, bottom + 22, 82, 13, 14, 'right', true),
+    field('discountAmount', '折扣金额', 121, bottom + 12, 75, 8, 10, 'right'),
+    field('netAmount', '订单金额', 121, bottom + 22, 75, 14, 15, 'right', true),
   )
   const captions = { 1: ['制单', '复核', '客户确认'], 2: ['采购', '复核', '供应商确认'], 3: ['经办', '复核', '对方确认'], 4: ['作业', '复核', '交接'] }
   captions[type].forEach((text, i) => elements.push({
-    ...field(`signature${i + 1}`, text, 12 + i * 65, bottom + (sale ? 42 : 30), 56, 11, 9),
+    ...field(`signature${i + 1}`, text, 14 + i * 65, bottom + (sale ? 44 : 30), 52, 13, 9),
     printStyle: 'signature',
   }))
-  return { elements, margins: { top: 8, bottom: 8, left: 0, right: 0 } }
+  return { elements, margins: { top: 10, bottom: 14, left: 0, right: 0 } }
 }
 
 function labelLayout(type) {
@@ -84,25 +88,27 @@ function labelLayout(type) {
       text('freight_type_name', '运费', 53, 26.5, 19, 4.5, 3.2, 'right'),
     )
   } else {
-    elements.push(lead('product_name', '品名'))
-    if (type === 6 || type === 11) {
+    // 品名独占通栏，型号与条码各有自己的空间。库存和取货还要留一行给商品编码。
+    const withCode = type === 6 || type === 11
+    elements.push(text('product_name', '品名', 3, 9, 69, withCode ? 14.8 : 16, 5.3, 'left', 'product'))
+    if (withCode) {
       elements.push(
         text('qty', type === 11 ? '取货数量' : '数量', 20, 2, 43, 6.5, 5.2, 'right', 'headline'),
         text('unit', '单位', 64, 2, 8, 6.5, 3.4),
-        text('product_code', '商品编码', 3, 21, 69, 5, 3.5),
+        text('product_code', '商品编码', 3, 24, 69, 3.8, 3.25),
       )
     }
     if (type === 11) {
-      elements.push(text('sale_order_no', '销售单号', 3, 26.5, 69, 4.5, 3.2, 'left', 'detail', true))
+      elements.push(text('sale_order_no', '销售单号', 3, 28, 69, 4, 3.1, 'left', 'detail', true))
     } else {
       // 散件盒反复周转，不固化余量。商品标签不自动暴露售价。
       if (type === 8) elements.push({ ...header('unit', '单位'), showLabel: true })
       if (type === 9) elements.push(header('product_code', '商品编码'))
-      const top = type === 6 ? 26.5 : 22
-      const height = type === 6 ? 4.5 : 8.5
+      const top = type === 6 ? 28 : 25.5
+      const height = 32 - top
       elements.push(
-        text('spec', '型号', 3, top, 49, height, 3.4),
-        text('color', '颜色', 53, top, 19, height, 3.4, 'right'),
+        text('spec', '型号', 3, top, 54, height, 3.25),
+        text('color', '颜色', 58, top, 14, height, 3.25, 'right'),
       )
     }
   }

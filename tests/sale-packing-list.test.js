@@ -229,6 +229,43 @@ test('多批次部分发货按第一批/第二批/第三批分节、合并同箱
   assert.match(joined, /收货人签字/)
 })
 
+test('打印发货清单保留标识与单号，长品名在箱内、汇总和未发货明细都留足高度', () => {
+  const { createCanvas } = require('../backend/node_modules/@napi-rs/canvas')
+  const product = { productName: '加厚隐藏式全拉出阻尼滑轨'.repeat(8), spec: 'A-45', unit: '副', qty: 1 }
+  const list = {
+    order: { orderNo: 'SO-X001', remark: '测试订单备注' },
+    sender: { companyName: '示例发货方', contact: '客服部', phone: '0000', address: '示例地址' },
+    packages: [{ items: [product], barcode: 'BOX000001' }],
+    skuSummary: [{ ...product, totalQty: 1, boxes: [{ boxNo: 1, qty: 1 }] }],
+    unshippedItems: [{ ...product, orderedQty: 4, shippedQty: 1, unshippedQty: 3 }],
+  }
+  const sheet = buildPackingListWorkbook(list, createCanvas(180, 60)).worksheets[0]
+  assert.equal(sheet.getImages().length, 1)
+  assert.equal(sheet.pageSetup.paperSize, 9)
+  assert.equal(sheet.pageSetup.fitToWidth, 1)
+  assert.equal(sheet.pageSetup.printTitlesRow, '1:2')
+  assert.equal(sheet.pageSetup.fitToHeight, 0)
+  assert.match(sheet.headerFooter.oddFooter, /第 &P 页.*共 &N 页/)
+  assert.match(sheet.getCell('A2').value, /SO-X001/)
+  const heights = []
+  const texts = []
+  sheet.eachRow(row => {
+    texts.push(row.values.join(' '))
+    row.eachCell(cell => {
+      for (const color of [cell.font?.color?.argb, cell.fill?.fgColor?.argb].filter(Boolean)) {
+        assert.match(color, /^FF([0-9A-F]{2})\1\1$/i, '发货清单文字和底纹仅用灰阶')
+      }
+    })
+    if (row.getCell(3).value === product.productName) heights.push(row.height)
+  })
+  for (const text of ['示例发货方', '测试订单备注', '客服部 0000', '示例地址', '打印日期']) {
+    assert.ok(texts.some(row => row.includes(text)), text)
+  }
+  assert.equal(heights.length, 3)
+  assert.ok(heights.every(h => h > 120))
+  assert.equal(buildPackingListWorkbook(list).worksheets[0].getImages().length, 0)
+})
+
 test('已出库但无装箱记录的历史订单返回空箱提示，无效 taskId 返回 404', async () => {
   const mod = loadPackingListModule(makeQueryMock({
     orderRow: { ...BASE_ORDER, status: 4 },

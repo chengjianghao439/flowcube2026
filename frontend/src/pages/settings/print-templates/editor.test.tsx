@@ -16,7 +16,7 @@ import { canvasHitAreas } from './components/editorUtils'
 import PrintTemplateEditor from './editor'
 
 const mocks = vi.hoisted(() => ({ detail: vi.fn(), sample: vi.fn(), save: vi.fn(), generation: 1, permissions: ['print.template.manage'] }))
-vi.mock('@/api/print-templates', () => ({ getPrintTemplateDetailApi: mocks.detail, getPrintTemplatePreviewApi: mocks.sample, updatePrintTemplateApi: mocks.save, createPrintTemplateApi: mocks.save, renderLabelPreviewApi: async () => ({ imageDataUrl: 'data:image/png;base64,AA' }) }))
+vi.mock('@/api/print-templates', () => ({ getPrintCompanyInfoApi: async () => ({ companyName: '演示公司' }), getPrintTemplateDetailApi: mocks.detail, getPrintTemplatePreviewApi: mocks.sample, updatePrintTemplateApi: mocks.save, createPrintTemplateApi: mocks.save, renderLabelPreviewApi: async () => ({ imageDataUrl: 'data:image/png;base64,AA' }) }))
 vi.mock('@/api/settings', () => ({ getLogoApi: async () => ({ url: '' }) }))
 vi.mock('@/store/authStore', () => ({ useAuthStore: (select: (s: { sessionGeneration: number; isAuthenticated: boolean; user: { roleId: number; permissions: string[] } }) => unknown) => select({ sessionGeneration: mocks.generation, isAuthenticated: true, user: { roleId: 5, permissions: mocks.permissions } }) }))
 vi.mock('@/lib/toast', () => ({ toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn() } }))
@@ -38,6 +38,19 @@ async function render(path = '/settings/print-templates/10', active = true) {
 }
 function btn(text: string) { return [...host.querySelectorAll('button')].find(b => b.textContent?.trim() === text || b.getAttribute('aria-label') === text)! }
 async function click(text: string) { await act(async () => { btn(text).click() }); await act(async () => { await new Promise(r => setTimeout(r, 20)) }) }
+
+test.each([tpl, {
+  ...tpl, type: 1, paperSize: 'A4', name: '旧销售单', layout: { elements: defaultPreviewElements(1) },
+}])('打开并预览没有页边距的 $name 不应触发未保存保护', async saved => {
+  const path = '/settings/print-templates/10'
+  mocks.detail.mockResolvedValue(saved)
+  if (saved.type === 1) mocks.sample.mockResolvedValue(null)
+  await render(path)
+  expect(useDirtyGuardStore.getState().isTabDirty(path)).toBe(false)
+  await click('预览')
+  expect(host.textContent).not.toContain('未保存')
+  expect(useDirtyGuardStore.getState().isTabDirty(path)).toBe(false)
+})
 
 test('已有 A4 模板加载后按实际画布列宽缩放，手动重置不随窗口改变，保存仍使用原毫米坐标', async () => {
   let width = 573
@@ -90,7 +103,10 @@ test('自定义单据可恢复出厂布局和撤销，预览展示全部明细�
   expect(count()).toBe(defaultPreviewElements(1).length)
   await click('预览')
   const preview = host.querySelector('[data-print-sheet="A4"]')!
-  expect(preview.querySelectorAll('tbody tr')).toHaveLength(12)
+  expect(preview.querySelectorAll('[data-print-item]')).toHaveLength(12)
+  const last = preview.querySelector('[data-print-last-group]')!
+  expect(last.querySelector('[data-print-item]')?.textContent).toContain('SKU-12')
+  expect(last.querySelectorAll('[data-print-signature]')).toHaveLength(3)
   expect(preview.textContent).toContain('SKU-12')
   expect(preview.querySelectorAll('[data-print-signature]')).toHaveLength(3)
   await click('退出预览')
@@ -471,7 +487,7 @@ test('新建模板的自动排版保持干净，键入坐标后保护未保存�
   mocks.sample.mockResolvedValue({ type: 1, kind: 'sale', sourceLabel: 'SL-1', record: { orderNo: 'SL-1', items: [] } })
   await render(path)
   expect(useDirtyGuardStore.getState().isTabDirty(path)).toBe(false)
-  const layer = getByRole(host, 'button', { name: /^元素：单号（/ })
+  const layer = getByRole(host, 'button', { name: /^元素：单据编号（/ })
   act(() => layer.focus())
   const x = getByRole(host, 'spinbutton', { name: 'X' }) as HTMLInputElement
   const user = userEvent.setup()
@@ -527,6 +543,14 @@ test('纸宽及独立的画布操作分别撤销，并保留原边界校验', as
   expect(width().value).toBe('99')
 })
 
+
+test.each([58, 75, 80])('保存 %i mm 预设保持纸型与画布宽度一致', async width => {
+  const paperSize = `thermal${width}`
+  mocks.detail.mockResolvedValue({ ...tpl, paperSize, layout: { ...tpl.layout, canvasWidthMm: width } })
+  await render()
+  await click('保存')
+  expect(mocks.save.mock.calls[0][0]).toMatchObject({ paperSize, layout: { canvasWidthMm: width } })
+})
 
 test('legacy thermal58 without explicit width hydrates the same dimensions as the printer', async () => {
   mocks.detail.mockResolvedValue({ ...tpl, paperSize: 'thermal58', layout: { elements: [] } })

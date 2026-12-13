@@ -3,6 +3,7 @@ const path = require('node:path')
 const { createCanvas, GlobalFonts } = require('@napi-rs/canvas')
 const JsBarcode = require('jsbarcode')
 const { resolveLayout } = require('./labelGeometry')
+const { productNameLayout } = require('./productNameLayout')
 const { prepareLabelInput, invalid } = require('./labelRasterValidation')
 const FONT = 'Flowcube Label CJK'
 let fontLoaded = false
@@ -45,6 +46,27 @@ function drawFittedText(ctx, p, x, y, w, h, dot) {
   if (available <= 0 || h <= 0) return
   const chars = Array.from(p.text.replace(/[\r\n\t]+/g, ' '))
   const maxSize = Math.max(1, Math.min(h, Math.round(dot * p.fontHeightMm)))
+  if (p.printStyle === 'product') {
+    ctx.save()
+    ctx.textAlign = 'left'
+    ctx.textBaseline = 'alphabetic'
+    const block = productNameLayout(ctx, p.text, FONT, available - 2, h, maxSize, dot)
+    if (block) {
+      ctx.beginPath(); ctx.rect(x, y, w, h); ctx.clip()
+      ctx.font = `${block.size}px "${FONT}"`
+      ctx.translate(x + pad, y + Math.floor((h - block.height) / 2))
+      ctx.scale(block.sx, 1)
+      for (const line of block.lines) {
+        const spare = (available - 1) / block.sx - line.width
+        const start = line.left + (p.align === 'right' ? spare : p.align === 'center' ? spare / 2 : 0)
+        ctx.fillText(line.value, start, line.baseline)
+        // 多行品名保留原字重，避免热敏点阵重复描边把相邻竖画连成条纹。
+        if (block.lines.length === 1 && block.size >= dot * 3.1) ctx.fillText(line.value, start + 1, line.baseline)
+      }
+    }
+    ctx.restore()
+    return
+  }
   const minSize = Math.min(maxSize, Math.round(2.6 * dot))
   const lines = []
   ctx.save()

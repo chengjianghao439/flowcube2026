@@ -10,6 +10,7 @@ import { PackingListOverlay } from './PackingListOverlay'
 import type { SalePackingList } from '@/types/packing-list'
 
 const mocks = vi.hoisted(() => ({
+  logo: vi.fn(),
   getPackingList: vi.fn(),
   downloadExport: vi.fn(),
 }))
@@ -18,7 +19,7 @@ vi.mock('@/api/sale', () => ({
   getSalePackingListApi: (...args: unknown[]) => mocks.getPackingList(...args),
 }))
 vi.mock('@/api/settings', () => ({
-  getLogoApi: async () => ({ url: '', updatedAt: null }),
+  getLogoApi: mocks.logo,
 }))
 vi.mock('@/lib/exportDownload', () => ({
   downloadExport: (...args: unknown[]) => mocks.downloadExport(...args),
@@ -117,6 +118,7 @@ const MULTI_BATCH_DATA: SalePackingList = {
 
 beforeEach(() => {
   window.localStorage.clear()
+  mocks.logo.mockReset().mockResolvedValue({ url: '', updatedAt: null })
   mocks.getPackingList.mockReset().mockResolvedValue(MULTI_BATCH_DATA)
   mocks.downloadExport.mockReset().mockResolvedValue(undefined)
 })
@@ -164,6 +166,26 @@ test('发货清单正确展示总箱数、第一批/第二批/第三批逐箱明
     expect(dialog.textContent).toContain('商品汇总与所在箱号对照')
     expect(dialog.textContent).toContain('未发货明细（待后续批次补发）')
     expect(dialog.textContent).toContain('门底密封条')
+    const boxes = dialog.querySelectorAll<HTMLTableElement>('section[aria-label="分箱商品明细"] table')
+    expect(boxes).toHaveLength(MULTI_BATCH_DATA.packages.length)
+    boxes.forEach((table, i) => {
+      const pkg = MULTI_BATCH_DATA.packages[i]
+      expect(table.tHead?.textContent).toContain(pkg.barcode)
+      expect(table.tHead?.textContent).toContain(pkg.batchLabel)
+      expect(table.tHead?.textContent).toContain('商品名称 / 型号')
+      expect(table.tHead?.rows[0].cells[0].colSpan).toBe(table.tBodies[0].rows[0].cells.length)
+    })
+    expect(dialog.querySelector('section[aria-label="商品汇总与箱号分布"] thead')?.textContent).toContain('商品汇总')
+    expect(dialog.querySelector('section[aria-label="未发货明细"] thead')?.textContent).toContain('未发货明细')
+    const checkLastGroup = (label: string, columns: number) => {
+      expect(dialog.querySelectorAll('footer')).toHaveLength(1)
+      const group = dialog.querySelector('footer')?.closest('tbody')
+      expect(group?.closest('section')?.getAttribute('aria-label')).toBe(label)
+      expect(group?.rows).toHaveLength(2)
+      expect(group?.rows[0].cells).toHaveLength(columns)
+      expect(group?.rows[1].cells[0].colSpan).toBe(columns)
+    }
+    checkLastGroup('未发货明细', 6)
 
     // 点击导出 Excel
     await act(async () => {
@@ -176,6 +198,16 @@ test('发货清单正确展示总箱数、第一批/第二批/第三批逐箱明
       await view.user.click(screen.getByRole('checkbox', { name: '未发货明细' }))
     })
     expect(dialog.textContent).not.toContain('未发货明细（待后续批次补发）')
+    checkLastGroup('商品汇总与箱号分布', 4)
+    await act(async () => {
+      await view.user.click(screen.getByRole('checkbox', { name: '商品反查表' }))
+    })
+    checkLastGroup('分箱商品明细', 5)
+    await act(async () => {
+      await view.user.click(screen.getByRole('checkbox', { name: '验货勾选栏' }))
+    })
+    checkLastGroup('分箱商品明细', 4)
+    expect(dialog.querySelector('footer')?.closest('table')?.tHead?.textContent).toContain('BOX000103')
 
     // Escape 关闭
     await act(async () => {
@@ -184,6 +216,33 @@ test('发货清单正确展示总箱数、第一批/第二批/第三批逐箱明
     expect(view.onClose).toHaveBeenCalledTimes(1)
   } finally {
     view.close()
+  }
+})
+
+test.each(['关闭', '重复点击', '解码失败'])('发货清单等待标识时%s，不触发过期或重复的打印请求', async action => {
+  mocks.logo.mockResolvedValue({ url: '/brand.png' })
+  const print = vi.spyOn(window, 'print').mockImplementation(() => {})
+  let view: Awaited<ReturnType<typeof mount>> | undefined
+  try {
+    view = await mount()
+    const img = screen.getByRole('img', { name: '公司标识' }) as HTMLImageElement
+    expect(img.getAttribute('src')).toBe('/brand.png')
+    let finish!: () => void
+    const pending = new Promise<void>(resolve => { finish = resolve })
+    img.decode = () => action === '解码失败' ? Promise.reject(new Error('解码失败')) : pending
+    const button = screen.getByRole('button', { name: '打印清单' })
+    await act(async () => { button.click() })
+    if (action !== '解码失败') expect(print).not.toHaveBeenCalled()
+    if (action === '关闭') {
+      view.close()
+      view = undefined
+    }
+    if (action === '重复点击') await act(async () => { button.click() })
+    await act(async () => { finish() })
+    expect(print).toHaveBeenCalledTimes(action === '关闭' ? 0 : 1)
+  } finally {
+    view?.close()
+    print.mockRestore()
   }
 })
 
