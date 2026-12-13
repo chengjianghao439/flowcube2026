@@ -259,7 +259,7 @@ function AdjustmentListPage() {
                   key={t.adjustmentId}
                   code={t.taskNo}
                   badges={<SoftStatusLabel tone="warning" className="shrink-0" label="待确认" />}
-                  actionLabel="去处理 →"
+                  actionLabel={canAdjust ? '去处理 →' : '查看进度 →'}
                   title={t.customerName ?? '未知客户'}
                   meta={[t.warehouseName, t.saleOrderNo ? `销售单 ${t.saleOrderNo}` : null].filter(Boolean).join(' · ')}
                   remark={t.remark}
@@ -365,8 +365,7 @@ type PendingAdjustmentReturn = AdjustmentContainerReturn & {
 function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
   const navigate = useNavigate()
   const qc = useQueryClient()
-  const [step, setStep] = useState<Step>('scan')
-  const [target, setTarget] = useState<PendingAdjustmentReturn | null>(null)
+  const [targetId, setTargetId] = useState<number | null>(null)
   const [scanning, setScanning] = useState(false)
   const { flash, ok, err, warn } = usePdaFeedback()
   const canAdjustDetail = usePdaWriteAccess(PERMISSIONS.WAREHOUSE_TASK_ADJUST)
@@ -379,6 +378,11 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
       .map(r => ({ ...r, productCode: i.productCode, productName: i.productName })),
   )
   const pendingVoids = (detail?.items ?? []).flatMap(i => i.packageVoids.filter(v => v.status === 1))
+
+  const hasPending = detail?.status === 1 && (pendingReturns.length > 0 || pendingVoids.length > 0)
+  const canScan = canAdjustDetail && hasPending
+  const target = canScan ? pendingReturns.find(item => item.id === targetId) : undefined
+  const step: Step = target ? 'scan-location' : 'scan'
 
   const returnAction = useCriticalPdaAction<{ finalized: boolean }>({
     action: `warehouse.adjustment-return.${adjustmentId}`,
@@ -447,8 +451,7 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
     }
     const found = pendingReturns.find(r => r.barcode.toUpperCase() === code.toUpperCase())
     if (!found) { err('该条码不属于本次改单的待归还清单'); return 'rejected' }
-    setTarget(found)
-    setStep('scan-location')
+    setTargetId(found.id)
     return 'accepted'
   }
 
@@ -466,21 +469,18 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
       )
       if (submitted.kind === 'pending') {
         warn('网络中断，归还结果待确认。请先确认结果，再决定是否重扫。')
-        setStep('scan')
-        setTarget(null)
+        setTargetId(null)
         return 'accepted'
       }
       if (submitted.data.finalized) {
         ok(`已归还到 ${loc.code}，该笔改单已全部处理完成`)
-        setStep('scan')
-        setTarget(null)
+        setTargetId(null)
         await qc.invalidateQueries({ queryKey: ['pda-adjustments-pending'] })
         navigate('/pda/adjustments')
         return 'accepted'
       }
       ok(`已归还到 ${loc.code}`)
-      setStep('scan')
-      setTarget(null)
+      setTargetId(null)
       await refetch()
       return 'accepted'
     } catch (error: unknown) {
@@ -492,7 +492,8 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
   }
 
   function handleScannerInput(code: string): Promise<PdaScanOutcome> {
-    if (step === 'scan-location') return handleLocationScan(code)
+    if (!canScan) return Promise.resolve('ignored')
+    if (target) return handleLocationScan(code)
     return handleScan(code)
   }
 
@@ -514,7 +515,7 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
             if (status.status === 'failed') err(formatPdaErrorMessage(status.message, '归还失败，请刷新后重试'))
           })
         }}
-        onRetry={returnAction.canRetry ? () => { void returnAction.retryPending().catch(e => err(e.message)) } : undefined}
+        onRetry={canAdjustDetail && returnAction.canRetry ? () => { void returnAction.retryPending().catch(e => err(e.message)) } : undefined}
           onClear={() => returnAction.clearPending()}
         onDismissError={() => returnAction.clearError()}
       />
@@ -534,7 +535,7 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
             if (status.status === 'failed') err(formatPdaErrorMessage(status.message, '拆箱确认失败，请刷新后重试'))
           })
         }}
-        onRetry={voidAction.canRetry ? () => { void voidAction.retryPending().catch(e => err(e.message)) } : undefined}
+        onRetry={canAdjustDetail && voidAction.canRetry ? () => { void voidAction.retryPending().catch(e => err(e.message)) } : undefined}
           onClear={() => voidAction.clearPending()}
         onDismissError={() => voidAction.clearError()}
       />
@@ -569,7 +570,7 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
       />
       <PdaFlash flash={flash} />
 
-      <PdaFlowSteps steps={ADJUSTMENT_STEPS} currentId={step} />
+      {canScan && <PdaFlowSteps steps={ADJUSTMENT_STEPS} currentId={step} />}
 
       <div className="max-w-md mx-auto flex-1 px-4 py-3.5 pb-6 space-y-3 w-full overflow-y-auto">
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-border bg-card px-3.5 py-2.5 text-xs">
@@ -584,7 +585,7 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
             </span>
           </div>
           <span className="shrink-0 font-medium tabular-nums text-muted-foreground">
-            待归还 {pendingReturns.length}{pendingVoids.length > 0 ? ` · 待拆箱 ${pendingVoids.length}` : ''}
+            {detail.status === 2 ? '已处理' : <>待归还 {pendingReturns.length}{pendingVoids.length > 0 ? ` · 待拆箱 ${pendingVoids.length}` : ''}</>}
           </span>
         </div>
         {recoveryNotice}
@@ -592,7 +593,7 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
         {(detail.awaitingPrintJobIds?.length ?? 0) > 0 && (
           <PdaCard padding="sm" className="border-primary/35 bg-primary/5 space-y-2">
             <p className="text-xs font-semibold text-foreground">
-              本次改单生成了 {detail.awaitingPrintJobIds!.length} 张待打印标签（归还新条码 / 原箱余量标签），请先打印贴标再扫码归还。
+              本次改单生成了 {detail.awaitingPrintJobIds!.length} 张待打印标签（归还新条码 / 原箱余量标签）{canScan ? '，贴标后再扫码归还。' : '。'}
             </p>
             <PdaManualPrintButton
               jobIds={detail.awaitingPrintJobIds!}
@@ -602,7 +603,7 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
           </PdaCard>
         )}
 
-        {target && step === 'scan-location' && (
+        {target && (
           <div className="rounded-2xl border border-primary/40 bg-primary/5 px-4 py-3 space-y-3">
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0 flex-1 space-y-1">
@@ -621,7 +622,7 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
                 type="button"
                 className="inline-flex min-h-11 shrink-0 items-center rounded-xl border border-primary/30 bg-background px-3 text-xs font-medium text-primary disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 disabled={scanning || returnAction.submitBlocked || voidAction.submitBlocked}
-                onClick={() => { setStep('scan'); setTarget(null) }}
+                onClick={() => { setTargetId(null) }}
               >
                 取消重扫
               </button>
@@ -640,8 +641,10 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
           </div>
         )}
 
-        {pendingReturns.length === 0 && pendingVoids.length === 0 ? (
-          <PdaEmptyCard icon={<CircleCheck className="h-12 w-12 text-success-ink" />} title="已全部处理完成" description="系统将自动应用本次改单" />
+        {detail.status === 2 ? (
+          <PdaEmptyCard icon={<CircleCheck className="h-12 w-12 text-success-ink" />} title="已全部处理完成" />
+        ) : !hasPending ? (
+          <PdaEmptyCard icon={<PencilLine className="h-12 w-12 text-muted-foreground" />} title="暂无待处理项目" />
         ) : (
           <>
             <PdaCard padding="sm" className="space-y-2.5">
@@ -651,19 +654,19 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
                   {pendingReturns.length} 个
                 </span>
               </div>
-              <p className="text-xs text-muted-foreground">
-                {pendingVoids.length > 0
-                  ? '先扫下方库存条码再扫库位放回；作废箱子请拆箱后扫箱码确认。'
-                  : '先扫下方待归还库存条码，再扫对应库位条码确认放回货架。'}
-              </p>
+              {canScan && pendingReturns.length > 0 && (
+                <p className="text-xs text-muted-foreground">
+                  先扫下方待归还库存条码，再扫对应库位条码确认放回货架。
+                </p>
+              )}
               {pendingReturns.length === 0 ? (
                 <p className="rounded-xl bg-muted/40 px-3 py-2.5 text-center text-xs text-muted-foreground">
-                  库存条码已全部归还，请完成下方拆箱确认
+                  暂无待归还库存条码
                 </p>
               ) : (
                 <div className="space-y-2">
                   {pendingReturns.map(r => {
-                    const isSelected = target?.id === r.id && step === 'scan-location'
+                    const isSelected = target?.id === r.id
                     return (
                       <div
                         key={r.id}
@@ -688,7 +691,7 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
                   </span>
                 </div>
                 <p className="text-xs text-muted-foreground">
-                  这些箱子因改单被作废，请人工拆箱后直接扫描箱子条码确认处理。
+                  {canScan ? '这些箱子因改单被作废，请人工拆箱后扫描箱子条码确认。' : '以下为改单作废箱，等待拆箱确认。'}
                 </p>
                 <div className="space-y-2">
                   {pendingVoids.map(v => (
@@ -712,17 +715,17 @@ function AdjustmentDetailPage({ adjustmentId }: { adjustmentId: number }) {
           </>
         )}
       </div>
-      {canAdjustDetail ? (
+      {canScan ? (
         <PdaBottomBar>
           <PdaScanner
             onScan={handleScannerInput}
-            placeholder={step === 'scan-location' ? `扫描原库位条码确认放回：${target?.suggestedLocationCode ?? ''}` : '扫描待拆箱箱子条码或待归还库存条码'}
+            placeholder={step === 'scan-location' ? `扫描原库位条码确认放回：${target?.suggestedLocationCode ?? ''}` : pendingReturns.length === 0 ? '扫描待拆箱箱子条码' : pendingVoids.length === 0 ? '扫描待归还库存条码' : '扫描待拆箱箱子条码或待归还库存条码'}
             busy={scanning}
             disabled={scanning || returnAction.submitBlocked || voidAction.submitBlocked}
             onDuplicate={() => err('重复扫码，请稍候')}
           />
         </PdaBottomBar>
-      ) : (
+      ) : !canAdjustDetail && (
         <div className="mx-auto w-full max-w-md px-4 pb-6">
           <p className="rounded-xl border border-border bg-muted/40 px-3 py-2 text-center text-xs text-muted-foreground">
             当前为同仓只读查看模式，具备改单确认权限的仓员可扫码确认。

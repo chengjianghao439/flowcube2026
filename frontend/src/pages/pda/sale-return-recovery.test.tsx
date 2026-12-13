@@ -68,6 +68,21 @@ async function refetch() {
   await act(async () => { await cache.refetchQueries({ queryKey: ['pda-return-task', 31] }) }); await pause()
 }
 
+test.each([2, 3])('同仓查验员查看退货商品时保留进度，不出现实收、质检和分箱表单（状态 %s）', async phase => {
+  useAuthStore.getState().login('local-fixture', null, {
+    id: 2, roleId: 9, permissions: [PERMISSIONS.PDA_WAREHOUSE_EXECUTE, PERMISSIONS.RETURN_ORDER_VIEW],
+  } as User)
+  status = phase
+  await mount()
+  await click(/SKU7/)
+  expect(host.textContent).toContain('SKU7')
+  expect(host.textContent).toContain('只读')
+  expect(host.textContent).toContain(phase === 2 ? '应退 9' : '已收货：3 件')
+  expect(host.querySelector('input')).toBeNull()
+  expect(host.textContent).not.toMatch(/全部实收|等量批量|全部不合格|增加一箱/)
+  expect(posts()).toHaveLength(0)
+})
+
 test('同一商品两条退货明细按总实收数量提交，保留原键和正文；终态和读取失败仍可核对且不会重复写入', async () => {
   await mount(); await click(/SKU7/)
   qty('本次收货数量', '5')

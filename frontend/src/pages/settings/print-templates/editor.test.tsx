@@ -37,6 +37,41 @@ async function render(path = '/settings/print-templates/10', active = true) {
 function btn(text: string) { return [...host.querySelectorAll('button')].find(b => b.textContent?.trim() === text || b.getAttribute('aria-label') === text)! }
 async function click(text: string) { await act(async () => { btn(text).click() }); await act(async () => { await new Promise(r => setTimeout(r, 20)) }) }
 
+test('已有 A4 模板加载后按实际画布列宽缩放，手动重置不随窗口改变，保存仍使用原毫米坐标', async () => {
+  let width = 573
+  const measure = Object.getOwnPropertyDescriptor(Element.prototype, 'clientWidth')!.get!
+  vi.spyOn(Element.prototype, 'clientWidth', 'get').mockImplementation(function (this: Element) {
+    return this.querySelector(':scope > .cursor-crosshair') ? width : measure.call(this)
+  })
+  const field = { ...DEFAULT_LABEL_ELEMENTS[8][1], x: 10, y: 12, width: 72, height: 14 }
+  const saved = { ...tpl, type: 1, name: '销售单', paperSize: 'A4', layout: { elements: [field] } }
+  mocks.detail.mockResolvedValue(saved)
+  mocks.sample.mockResolvedValue(null)
+  const canvasWidth = () => parseFloat(host.querySelector<HTMLElement>('.cursor-crosshair')!.style.width)
+  const resize = (next: number) => act(() => {
+    width = next
+    window.dispatchEvent(new Event('resize'))
+  })
+
+  await render()
+  const initial = canvasWidth()
+  expect(initial).toBeGreaterThan(0)
+  expect(initial).toBeLessThan(width)
+  resize(888)
+  expect(canvasWidth()).toBeGreaterThan(initial)
+  expect(canvasWidth()).toBeLessThan(width)
+  await click('重置缩放')
+  const natural = canvasWidth()
+  expect(natural).toBeGreaterThan(width)
+  resize(573)
+  expect(canvasWidth()).toBe(natural)
+  await click('适应画布')
+  expect(canvasWidth()).toBe(initial)
+  await click('保存')
+  expect(mocks.save).toHaveBeenCalledTimes(1)
+  expect(mocks.save.mock.calls[0][0]).toMatchObject({ id: 10, type: 1, paperSize: 'A4', layout: { elements: [field] } })
+})
+
 test('模板编辑器查看权不授予保存，撤销管理权即时隐藏保存', async () => {
   mocks.permissions = ['print.template.view']
   await render(); expect(host.textContent).toContain('真实测试商品'); expect(btn('保存')).toBeUndefined()
@@ -178,6 +213,50 @@ test('坐标完整输入只占一条撤销记录，另一次输入可独立撤�
   expect(x().value).toBe('11')
   await click('重做')
   expect(x().value).toBe('19')
+})
+
+test('Tab 逐项选中模板字段，微调和删除只影响当前字段，反向移动也不累选', async () => {
+  const elements = ['甲', '乙', '丙'].map((label, i) => ({
+    ...DEFAULT_LABEL_ELEMENTS[8][1], label, id: label, x: 10, y: 5 + i * 10, width: 20, height: 5,
+  }))
+  mocks.detail.mockResolvedValue({ ...tpl, layout: { ...tpl.layout, elements } })
+  await render()
+  const user = userEvent.setup()
+  const fields = () => [...host.querySelectorAll<HTMLElement>('[role="button"][aria-label^="元素："]')]
+  const positions = () => fields().map(node => node.style.left)
+  const initial = positions()
+  const [first, second, third] = fields()
+  act(() => first.focus())
+  await act(async () => { await user.tab(); await user.tab() })
+  expect(document.activeElement).toBe(third)
+  await act(async () => { await user.keyboard('{ArrowRight}') })
+  expect(positions().slice(0, 2)).toEqual(initial.slice(0, 2))
+  expect(positions()[2]).not.toBe(initial[2])
+  await act(async () => { await user.tab({ shift: true }) })
+  expect(document.activeElement).toBe(second)
+  await act(async () => { await user.keyboard('{Delete}') })
+  expect(fields()).toEqual([first, third])
+  await click('撤销')
+  expect(fields()).toHaveLength(3)
+  expect(mocks.save).not.toHaveBeenCalled()
+})
+
+test('打印模板中主动 Shift 点击仍能成组选中和取消选择', async () => {
+  await render()
+  const fields = [...host.querySelectorAll<HTMLElement>('[role="button"][aria-label^="元素："]')]
+  const user = userEvent.setup()
+  await act(async () => { await user.click(fields[0]) })
+  await act(async () => {
+    await user.keyboard('{Shift>}')
+    await user.click(fields[1])
+  })
+  expect(host.textContent).toContain('已选 2 项')
+  await act(async () => {
+    await user.click(fields[1])
+    await user.keyboard('{/Shift}')
+  })
+  expect(host.textContent).not.toContain('已选 2 项')
+  expect(btn('复制选中元素').disabled).toBe(false)
 })
 
 test('新建模板的自动排版保持干净，键入坐标后保护未保存的模板', async () => {

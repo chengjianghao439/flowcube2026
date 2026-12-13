@@ -280,6 +280,7 @@ export default function PdaSettingsPage() {
                   <p className="mt-0.5 text-xs text-muted-foreground">扫码成功短震、失败双震</p>
                 </div>
                 <Switch
+                  className="relative after:absolute after:-inset-x-1 after:-inset-y-3"
                   checked={vibrateEnabled}
                   onCheckedChange={setVibrateEnabled}
                   aria-label="震动反馈"

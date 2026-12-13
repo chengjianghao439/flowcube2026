@@ -103,6 +103,19 @@ body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog) .fc-button.bg-pri
 
 /* Column widths and virtualization remain owned by DataTable; all columns scroll together. */
 .desktop-workspace .desktop-table { border-radius:var(--desktop-radius); box-shadow:var(--desktop-shadow); }
+/* 系统滚动条隐藏时仍能看出剩余列。固定端的阴影贴在列内缘，不能覆盖点击区域。 */
+.desktop-workspace :is(.desktop-table,.fc-table-edges):has(> [data-scroll-left]:not([data-pinned-edges]))::before,
+.desktop-workspace :is(.desktop-table,.fc-table-edges):has(> [data-scroll-right]:not([data-pinned-edges]))::after {
+  content:"";
+  position:absolute;
+  pointer-events:none;
+  inset-block:0;
+  z-index:7;
+  width:14px;
+  background:linear-gradient(to right,hsl(var(--foreground)/.18),transparent);
+}
+.desktop-workspace :is(.desktop-table,.fc-table-edges):has(> [data-scroll-left]:not([data-pinned-edges]))::before { left:0; }
+.desktop-workspace :is(.desktop-table,.fc-table-edges):has(> [data-scroll-right]:not([data-pinned-edges]))::after { right:0; transform:scaleX(-1); }
 .desktop-workspace .desktop-table table { font-size:13px; }
 .desktop-workspace :is(.data-table-header,.data-table-header-surface) { background:hsl(var(--card)); }
 :is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) :is(.fc-table-header-cell,.data-table-header > tr > th,.data-table-header-surface > th,.fc-report-table > thead > tr > th) {
@@ -157,7 +170,7 @@ body:has(.desktop-shell-sample) .fc-global-search-input .fc-icon-button svg { wi
 }
 :is(.desktop-workspace,body:has(.desktop-shell-sample) .fc-dialog) .desktop-detail-tabs > button.rounded-md { border-radius:var(--radius-button); }
 :is(.desktop-workspace,body:has(.desktop-shell-sample) .fc-dialog) .desktop-detail-tabs > button:is([aria-selected="true"],[aria-pressed="true"]) {
-  color:hsl(var(--primary)); font-weight:600;
+  color:hsl(var(--primary-ink)); font-weight:600;
 }
 :is(.desktop-workspace,body:has(.desktop-shell-sample) .fc-dialog) .desktop-detail-tabs > button > svg { width:15px; height:15px; }
 .desktop-workspace .desktop-purchase-form { gap:18px; }
@@ -336,6 +349,12 @@ body:has(.desktop-shell-sample) [data-radix-popper-content-wrapper] > :is([role=
   accent-color:hsl(var(--primary));
 }
 :is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) .fc-select-trigger { gap:10px; }
+/* 不可用的选择框仍要读清前置条件和当前选项。 */
+:is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) .fc-select-trigger:disabled {
+  opacity:1;
+  background-color:hsl(var(--foreground) / .06);
+  color:hsl(var(--foreground) / .7);
+}
 :is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) .fc-select-trigger > svg { transition:rotate 140ms ease-out; }
 :is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) .fc-select-trigger[data-state="open"] > svg { rotate:180deg; }
 :is(.desktop-workspace,body:has(.desktop-shell-sample) :is(.fc-dialog,.fc-app-dialog)) .fc-date-picker > button { left:8px; width:28px; height:28px; border-radius:6px; color:hsl(var(--muted-foreground)); }
@@ -495,7 +514,7 @@ body:has(.desktop-shell-sample) .fc-icon-tooltip[data-state="delayed-open"] { an
 .desktop-workspace .fc-segmented-control { display:flex; flex-wrap:wrap; align-items:center; gap:3px; padding:3px; border-radius:10px; background:hsl(var(--muted)); }
 .desktop-workspace .fc-segmented-control .fc-segmented-option { display:inline-flex; align-items:center; justify-content:center; gap:7px; min-height:32px; padding:6px 12px; border:1px solid transparent; border-radius:7px; background:transparent; color:hsl(var(--muted-foreground)); font-size:12.5px; line-height:18px; font-weight:500; box-shadow:none; transition:background-color 160ms ease-out,color 160ms ease-out,border-color 160ms ease-out; }
 .desktop-workspace .fc-segmented-control .fc-segmented-option:hover { background:hsl(var(--card) / .6); color:hsl(var(--foreground)); }
-.desktop-workspace .fc-segmented-control .fc-segmented-option:is([aria-pressed="true"],[aria-current="true"],[data-state="on"],[data-state="active"]) { border-color:hsl(var(--border)); background:hsl(var(--card)); color:hsl(var(--primary)); font-weight:600; box-shadow:0 1px 2px rgb(var(--shadow-ink) / .04); }
+.desktop-workspace .fc-segmented-control .fc-segmented-option:is([aria-pressed="true"],[aria-current="true"],[data-state="on"],[data-state="active"]) { border-color:hsl(var(--border)); background:hsl(var(--card)); color:hsl(var(--primary-ink)); font-weight:600; box-shadow:0 1px 2px rgb(var(--shadow-ink) / .04); }
 .desktop-workspace .fc-list-query-context { display:flex; flex-wrap:wrap; align-items:baseline; justify-content:space-between; gap:5px 20px; color:hsl(var(--muted-foreground)); font-size:12px; line-height:20px; }
 .desktop-workspace .fc-list-query-context p { min-width:0; overflow-wrap:anywhere; }
 .desktop-workspace .fc-list-read-state { padding:12px 16px; border-top:1px solid hsl(var(--border)); }
@@ -870,4 +889,10 @@ body:has(.desktop-shell-sample) :is(.desktop-shell-sample,.fc-dialog,.fc-app-dia
 .desktop-workspace [data-pinned-edges] [data-column-key]:last-child {
   right:0;
   box-shadow:-1px 0 hsl(var(--border));
+}
+.desktop-workspace [data-pinned-edges][data-scroll-left] [data-column-key]:first-child {
+  box-shadow:1px 0 hsl(var(--border)), 7px 0 10px -7px hsl(var(--foreground)/.38);
+}
+.desktop-workspace [data-pinned-edges][data-scroll-right] [data-column-key]:last-child {
+  box-shadow:-1px 0 hsl(var(--border)), -7px 0 10px -7px hsl(var(--foreground)/.38);
 }

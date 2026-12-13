@@ -11,6 +11,7 @@ type CalendarProps = React.ComponentProps<typeof DayPicker>
 function Calendar({
   className,
   classNames,
+  labels,
   showOutsideDays = true,
   fixedWeeks = true,
   ...props
@@ -20,6 +21,14 @@ function Calendar({
       showOutsideDays={showOutsideDays}
       fixedWeeks={fixedWeeks}
       locale={zhCN}
+      labels={{
+        labelPrevious: () => "上个月",
+        labelNext: () => "下个月",
+        labelMonthDropdown: () => "月份",
+        labelYearDropdown: () => "年份",
+        labelWeekNumber: (week) => `第 ${week} 周`,
+        ...labels,
+      }}
       className={cn("p-3", className)}
       classNames={{
         months: "flex flex-col sm:flex-row space-y-4 sm:space-x-4 sm:space-y-0",
@@ -48,7 +57,7 @@ function Calendar({
           "bg-primary text-primary-foreground hover:bg-primary hover:text-primary-foreground focus:bg-primary focus:text-primary-foreground",
         day_today: "bg-accent text-accent-foreground",
         day_outside:
-          "day-outside text-muted-foreground/70 aria-selected:bg-accent/50 aria-selected:text-muted-foreground aria-selected:opacity-50",
+          "day-outside text-muted-foreground aria-selected:bg-primary aria-selected:text-primary-foreground",
         day_disabled: "text-muted-foreground/60",
         day_range_middle:
           "aria-selected:bg-accent aria-selected:text-accent-foreground",

@@ -14,7 +14,7 @@ import { SupplierRefundSourceButton } from '@/pages/supplier-refunds/SupplierRef
 import { SUPPLIER_REFUND_STATUS_NAME } from '@/generated/status'
 import { money } from '@/lib/format'
 import { OrderDetailSections } from '@/components/shared/OrderDetailSections'
-import { QueryErrorState } from '@/components/shared/QueryErrorState'
+import { QueryErrorState, QueryRefreshError } from '@/components/shared/QueryErrorState'
 import { ProductIdentityCells } from '@/components/shared/ProductIdentityCells'
 import { productIdentityColumns } from '@/components/shared/productIdentityColumns'
 /**
@@ -758,11 +758,17 @@ function DetailView({ returnId }: { returnId: number; closeTab: () => void; tabP
   if (isLoading) {
     return <div role="status" className="flex h-40 items-center justify-center text-muted-body"><Loader2 className="mr-2 h-4 w-4 motion-safe:animate-spin" />加载中…</div>
   }
-  if (detailQuery.isError && !ret) {
-    return <QueryErrorState error={detailQuery.error} onRetry={() => void detailQuery.refetch()} title="采购退货单加载失败" />
-  }
   if (!ret) {
-    return <div className="flex h-40 flex-col items-center justify-center gap-3 text-muted-foreground"><p className="text-sm">采购退货单不存在或已删除</p></div>
+    return (
+      <div className="desktop-document-detail flex flex-col gap-3">
+        <ActionBar title="采购退货单" description="查看采购退货明细与执行进度。" />
+        {detailQuery.isError ? (
+          <QueryErrorState error={detailQuery.error} onRetry={() => void detailQuery.refetch()} title="采购退货单加载失败" />
+        ) : (
+          <p className="flex h-40 items-center justify-center text-sm text-muted-foreground">采购退货单不存在或已删除</p>
+        )}
+      </div>
+    )
   }
 
   return (
@@ -787,6 +793,7 @@ function DetailView({ returnId }: { returnId: number; closeTab: () => void; tabP
         }
       />
 
+      {detailQuery.isError && <QueryRefreshError label="采购退货单" fetching={detailQuery.isFetching} onRetry={() => void detailQuery.refetch()} />}
       {confirmError?.current() && <section data-pr-refund-error role="alert" className="space-y-2 rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive-ink">
         <p>{confirmError.message}</p>
         {confirmError.purchaseReturnId && (ret.status === 1 || ret.status === 2) && <SupplierRefundSourceButton purchaseReturnId={confirmError.purchaseReturnId} disabled={detailQuery.isFetching || detailQuery.isError || detailQuery.isPaused}/>}

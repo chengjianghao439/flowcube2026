@@ -188,7 +188,7 @@ export default function FinanceTransactionsPage() {
   if (query.keyword) queryChips.push({ key: 'kw', text: `搜索：${query.keyword}`, onClear: dropQ('keyword') })
 
   const columns: TableColumn<AccountTransaction>[] = [
-    { key: 'happenedAt', title: '日期', width: 110, render: v => <span className="tabular-nums">{formatDisplayDate(String(v))}</span> },
+    { key: 'happenedAt', title: '日期', width: 132, noWrap: true, render: v => <span className="tabular-nums">{formatDisplayDate(String(v))}</span> },
     { key: 'accountName', title: '账户', width: 132, render: v => (v as string) || <span className="text-muted-foreground">—</span> },
     { key: 'bizType', title: '类型', width: 100, render: (_, row) => {
       const t = row as AccountTransaction

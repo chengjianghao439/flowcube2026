@@ -218,6 +218,21 @@ afterEach(async () => {
   useAuthStore.setState({ user: null } as never)
 })
 
+test('查验员在分拣、复核两个标签只看到进度入口', async () => {
+  useAuthStore.setState({ user: {
+    ...useAuthStore.getState().user!,
+    permissions: [PERMISSIONS.PDA_WAREHOUSE_EXECUTE, PERMISSIONS.WAREHOUSE_TASK_VIEW, PERMISSIONS.SORTING_BIN_VIEW],
+  } })
+  await mount('/pda/sort')
+  expect(host.textContent).not.toContain('扫描分拣格条码')
+  const progress = [...host.querySelectorAll('button')].find(button => button.textContent?.includes('复核进度'))
+  await act(async () => { progress!.click() })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+  expect(host.textContent).toContain('查看进度 →')
+  expect(host.textContent).not.toContain('核对确认 →')
+  expect(api.submitCheckScan).not.toHaveBeenCalled()
+})
+
 test('分拣复核页切换至复核确认，扫分拣格 S03 锁定订单并扫箱码完成复核解锁装箱', async () => {
   await mount('/pda/sort')
 

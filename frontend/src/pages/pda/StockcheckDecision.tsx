@@ -40,7 +40,7 @@ export default function StockcheckDecision({ label, description, confirm, disabl
     }
   }
   return <>
-    <Button type="button" variant={variant} className="min-h-11 w-full" disabled={disabled || busy}
+    <Button type="button" variant={variant} className="min-h-11 w-full disabled:bg-muted disabled:text-foreground/80 disabled:opacity-100" disabled={disabled || busy}
       onClick={() => setKey(createRequestKey('stockcheck'))}>{label}</Button>
     {key && (
       <PdaDialog title={label} description={description} onDismiss={dismiss}

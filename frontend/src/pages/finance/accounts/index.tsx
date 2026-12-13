@@ -364,7 +364,7 @@ function AccountsContent({ owner }: { owner: string }) {
   }
 
   const columns: TableColumn<FinanceAccount>[] = [
-    { key: 'code', title: '账户 / 编码', width: 280, render: (_, r) => <RecordIdentity title={r.name || '—'} code={r.code} /> },
+    { key: 'code', title: '账户 / 编码', width: 200, render: (_, r) => <RecordIdentity title={r.name || '—'} code={r.code} /> },
     { key: 'type', title: '类型', width: 100, render: (_, row) => <SoftStatusLabel label={(row as FinanceAccount).typeName} tone="info" /> },
     { key: 'requireInvoice', title: '开票标记', width: 100, render: (_, row) => {
       const r = row as FinanceAccount
@@ -374,8 +374,8 @@ function AccountsContent({ owner }: { owner: string }) {
       const r = row as FinanceAccount
       return v ? <span className="text-doc-code-muted">{String(v)}{r.bankName ? ` · ${r.bankName}` : ''}</span> : <span className="text-muted-foreground">—</span>
     }},
-    { key: 'openingBalance', title: '期初余额', width: 120, align: 'right', render: v => <span className="tabular-nums text-muted-foreground">{money(v as number)}</span> },
-    { key: 'currentBalance', title: '当前余额', width: 130, align: 'right', render: v => (
+    { key: 'openingBalance', title: '期初余额', width: 184, noWrap: true, align: 'right', render: v => <span className="tabular-nums text-muted-foreground">{money(v as number)}</span> },
+    { key: 'currentBalance', title: '当前余额', width: 184, noWrap: true, align: 'right', render: v => (
       <span className={`tabular-nums font-semibold ${Number(v) < 0 ? 'text-destructive-ink' : 'text-foreground'}`}>{money(v as number)}</span>
     )},
     { key: 'isActive', title: '状态', width: 80, render: (_, row) => {
@@ -640,24 +640,24 @@ function AccountsContent({ owner }: { owner: string }) {
             <fieldset className="min-w-0 space-y-3" disabled={transfer.busy}>
               <FundNotice request={transfer} />
               <div className="space-y-1">
-                <Label>转出账户 *</Label>
+                <Label htmlFor={`${fieldId}-transfer-from`}>转出账户 *</Label>
                 <Select value={transferForm.fromAccountId} onValueChange={v => setTransferForm(f => ({ ...f, fromAccountId: v }))}>
-                  <SelectTrigger className="h-9"><SelectValue placeholder="选择转出账户" /></SelectTrigger>
+                  <SelectTrigger id={`${fieldId}-transfer-from`} className="h-9"><SelectValue placeholder="选择转出账户" /></SelectTrigger>
                   <SelectContent>{(data?.list ?? []).filter(a => a.isActive).map(a => <SelectItem key={a.id} value={String(a.id)}>{a.name}（余额 {money(a.currentBalance)}）</SelectItem>)}</SelectContent>
                 </Select>
               </div>
               <div className="space-y-1">
-                <Label>转入账户 *</Label>
+                <Label htmlFor={`${fieldId}-transfer-to`}>转入账户 *</Label>
                 <Select value={transferForm.toAccountId} onValueChange={v => setTransferForm(f => ({ ...f, toAccountId: v }))}>
-                  <SelectTrigger className="h-9"><SelectValue placeholder="选择转入账户" /></SelectTrigger>
+                  <SelectTrigger id={`${fieldId}-transfer-to`} className="h-9"><SelectValue placeholder="选择转入账户" /></SelectTrigger>
                   <SelectContent>{(data?.list ?? []).filter(a => a.isActive && String(a.id) !== transferForm.fromAccountId).map(a => <SelectItem key={a.id} value={String(a.id)}>{a.name}</SelectItem>)}</SelectContent>
                 </Select>
               </div>
               <div className="grid grid-cols-2 gap-3">
-                <div className="space-y-1"><Label>互转金额 *</Label><Input type="number" step="0.01" className="text-right tabular-nums" value={transferForm.amount} onChange={e => setTransferForm(f => ({ ...f, amount: e.target.value }))} /></div>
-                <div className="space-y-1"><Label>发生日期</Label><DatePicker value={transferForm.happenedAt} onChange={v => setTransferForm(f => ({ ...f, happenedAt: v }))} /></div>
+                <div className="space-y-1"><Label htmlFor={`${fieldId}-transfer-amount`}>互转金额 *</Label><Input id={`${fieldId}-transfer-amount`} type="number" step="0.01" className="text-right tabular-nums" value={transferForm.amount} onChange={e => setTransferForm(f => ({ ...f, amount: e.target.value }))} /></div>
+                <div className="space-y-1"><Label htmlFor={`${fieldId}-transfer-date`}>发生日期</Label><DatePicker id={`${fieldId}-transfer-date`} value={transferForm.happenedAt} onChange={v => setTransferForm(f => ({ ...f, happenedAt: v }))} /></div>
               </div>
-              <div className="space-y-1"><Label>备注</Label><Input maxLength={300} value={transferForm.remark} onChange={e => setTransferForm(f => ({ ...f, remark: e.target.value }))} placeholder="如：微信零钱提现至基本户" /></div>
+              <div className="space-y-1"><Label htmlFor={`${fieldId}-transfer-remark`}>备注</Label><Input id={`${fieldId}-transfer-remark`} maxLength={300} value={transferForm.remark} onChange={e => setTransferForm(f => ({ ...f, remark: e.target.value }))} placeholder="如：微信零钱提现至基本户" /></div>
             </fieldset>
           </form>
           <DialogFooter>
@@ -681,33 +681,33 @@ function AccountsContent({ owner }: { owner: string }) {
               <FundNotice request={other} />
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1">
-                  <Label>资金账户 *</Label>
+                  <Label htmlFor={`${fieldId}-other-account`}>资金账户 *</Label>
                   <Select value={otherForm.accountId} onValueChange={v => setOtherForm(f => ({ ...f, accountId: v }))}>
-                    <SelectTrigger className="h-9"><SelectValue placeholder="选择账户" /></SelectTrigger>
+                    <SelectTrigger id={`${fieldId}-other-account`} className="h-9"><SelectValue placeholder="选择账户" /></SelectTrigger>
                     <SelectContent>{(data?.list ?? []).filter(a => a.isActive).map(a => <SelectItem key={a.id} value={String(a.id)}>{a.name}</SelectItem>)}</SelectContent>
                   </Select>
                 </div>
                 <div className="space-y-1">
-                  <Label>收支方向 *</Label>
+                  <Label htmlFor={`${fieldId}-other-direction`}>收支方向 *</Label>
                   <Select value={otherForm.direction} onValueChange={v => setOtherForm(f => ({ ...f, direction: v as '1' | '2' }))}>
-                    <SelectTrigger className="h-9"><SelectValue /></SelectTrigger>
+                    <SelectTrigger id={`${fieldId}-other-direction`} className="h-9"><SelectValue /></SelectTrigger>
                     <SelectContent><SelectItem value="2">支出（扣减账户余额）</SelectItem><SelectItem value="1">收入（增加账户余额）</SelectItem></SelectContent>
                   </Select>
                 </div>
               </div>
               <div className="space-y-1">
-                <Label>收支分类</Label>
+                <Label htmlFor={`${fieldId}-other-category`}>收支分类</Label>
                 <Select value={otherForm.counterpartAccountCode} onValueChange={v => setOtherForm(f => ({ ...f, counterpartAccountCode: v }))}>
-                  <SelectTrigger className="h-9"><SelectValue /></SelectTrigger>
+                  <SelectTrigger id={`${fieldId}-other-category`} className="h-9"><SelectValue /></SelectTrigger>
                   <SelectContent>{OTHER_CATEGORY_PRESETS.map(p => <SelectItem key={p.code} value={p.code}>{p.label}</SelectItem>)}</SelectContent>
                 </Select>
               </div>
               <div className="grid grid-cols-2 gap-3">
-                <div className="space-y-1"><Label>金额 *</Label><Input type="number" step="0.01" className="text-right tabular-nums" value={otherForm.amount} onChange={e => setOtherForm(f => ({ ...f, amount: e.target.value }))} /></div>
-                <div className="space-y-1"><Label>发生日期</Label><DatePicker value={otherForm.happenedAt} onChange={v => setOtherForm(f => ({ ...f, happenedAt: v }))} /></div>
+                <div className="space-y-1"><Label htmlFor={`${fieldId}-other-amount`}>金额 *</Label><Input id={`${fieldId}-other-amount`} type="number" step="0.01" className="text-right tabular-nums" value={otherForm.amount} onChange={e => setOtherForm(f => ({ ...f, amount: e.target.value }))} /></div>
+                <div className="space-y-1"><Label htmlFor={`${fieldId}-other-date`}>发生日期</Label><DatePicker id={`${fieldId}-other-date`} value={otherForm.happenedAt} onChange={v => setOtherForm(f => ({ ...f, happenedAt: v }))} /></div>
               </div>
-              <div className="space-y-1"><Label>对方单位/说明</Label><Input maxLength={100} value={otherForm.partyName} onChange={e => setOtherForm(f => ({ ...f, partyName: e.target.value }))} placeholder="如：税务局 / 工商银行" /></div>
-              <div className="space-y-1"><Label>备注</Label><Input maxLength={300} value={otherForm.remark} onChange={e => setOtherForm(f => ({ ...f, remark: e.target.value }))} /></div>
+              <div className="space-y-1"><Label htmlFor={`${fieldId}-other-counterpart`}>对方单位/说明</Label><Input id={`${fieldId}-other-counterpart`} maxLength={100} value={otherForm.partyName} onChange={e => setOtherForm(f => ({ ...f, partyName: e.target.value }))} placeholder="如：税务局 / 工商银行" /></div>
+              <div className="space-y-1"><Label htmlFor={`${fieldId}-other-remark`}>备注</Label><Input id={`${fieldId}-other-remark`} maxLength={300} value={otherForm.remark} onChange={e => setOtherForm(f => ({ ...f, remark: e.target.value }))} /></div>
             </fieldset>
           </form>
           <DialogFooter>

@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import PdaStockInitPage from './stock-init'
 
 const mocks = vi.hoisted(() => ({
+  canExecute: true,
   batches: [] as Array<Record<string, unknown>>,
   containerApi: vi.fn(),
   verifyApi: vi.fn(),
@@ -17,7 +18,7 @@ const mocks = vi.hoisted(() => ({
 }))
 
 vi.mock('@/hooks/usePdaRole', () => ({
-  usePdaRole: () => ({ can: () => true, hasWarehouseQualification: true }),
+  usePdaRole: () => ({ can: () => mocks.canExecute, hasWarehouseQualification: true }),
 }))
 vi.mock('@/hooks/useNetworkStatus', () => ({ useNetworkStatus: () => 'online' }))
 vi.mock('@/hooks/usePdaFeedback', () => ({
@@ -38,6 +39,7 @@ let root: Root
 let qc: QueryClient
 
 beforeEach(() => {
+  mocks.canExecute = true
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   window.localStorage.clear()
   qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
@@ -80,7 +82,7 @@ afterEach(async () => {
   host.remove()
 })
 
-async function openFirstItem(expectedBarcode = 'I009919') {
+async function openBatches() {
   await act(async () => {
     root.render(
       <QueryClientProvider client={qc}>
@@ -89,6 +91,17 @@ async function openFirstItem(expectedBarcode = 'I009919') {
     )
   })
   await vi.waitFor(() => expect(host.textContent).toContain('INIT-RECOUNT-1'))
+}
+
+test('只查验期初进度时标题和按钮均不引导核实', async () => {
+  mocks.canExecute = false
+  await openBatches()
+  expect(host.querySelector('h1')?.textContent).toBe('期初进度')
+  expect(host.textContent).toContain('查看进度')
+})
+
+async function openFirstItem(expectedBarcode = 'I009919') {
+  await openBatches()
   await act(async () => {
     [...host.querySelectorAll('button')].find(b => b.textContent?.includes('INIT-RECOUNT-1'))!.click()
   })

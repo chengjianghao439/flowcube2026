@@ -22,8 +22,8 @@ beforeEach(() => {
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
 })
 afterEach(() => { act(() => root.unmount()); client.clear(); host.remove() })
-async function render(active = true, owned = true) {
-  await act(async () => root.render(<QueryClientProvider client={client}><SectionVisibilityContext.Provider value={active}><DocumentActivityPanel type="sale" id={80} view="log" readOwner={owned ? owner : undefined} /></SectionVisibilityContext.Provider></QueryClientProvider>))
+async function render(active = true, owned = true, view: 'progress' | 'log' = 'log') {
+  await act(async () => root.render(<QueryClientProvider client={client}><SectionVisibilityContext.Provider value={active}><DocumentActivityPanel type="sale" id={80} view={view} readOwner={owned ? owner : undefined} /></SectionVisibilityContext.Provider></QueryClientProvider>))
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 5)) })
 }
 test('默认记录入口保留原query身份、完整记录及重新加载', async () => {
@@ -66,4 +66,30 @@ test('原操作记录下的仓库交接与确认资料默认收起且可展开�
   await act(async()=>details.querySelector('summary')!.click())
   expect(details.open).toBe(true);expect(details.textContent).toContain('合成交接原因')
   expect(mocks.get).toHaveBeenCalledTimes(1)
+})
+
+test.each(['progress', 'log'] as const)('单据 %s 超宽表格有键盘入口，滚到末列时提示可向左看', async view => {
+  const width = vi.spyOn(HTMLElement.prototype, 'scrollWidth', 'get').mockImplementation(function (this: HTMLElement) {
+    return this.hasAttribute('data-detail-table-scroll') ? 1230 : 0
+  })
+  try {
+    const title = view === 'progress' ? '两端作业' : '仓库交接'
+    mocks.get.mockResolvedValue({
+      ...records,
+      sections: [{ group: view, title, columns: [{ key: 'phase', label: '阶段' }], rows: [{ phase: '完成' }] }],
+    })
+    await render(true, false, view)
+    if (view === 'log') await act(async () => host.querySelector('summary')!.click())
+    const areas = Array.from(host.querySelectorAll<HTMLElement>('[role="region"][tabindex="0"]'))
+    expect(areas.map(area => area.getAttribute('aria-label'))).toEqual(view === 'log' ? ['操作记录', title] : [title])
+    for (const area of areas) {
+      expect(area.hasAttribute('data-scroll-right')).toBe(true)
+      area.scrollLeft = 1230
+      area.dispatchEvent(new Event('scroll'))
+      expect(area.hasAttribute('data-scroll-right')).toBe(false)
+      expect(area.hasAttribute('data-scroll-left')).toBe(true)
+    }
+  } finally {
+    width.mockRestore()
+  }
 })

@@ -226,7 +226,7 @@ export default function PdaInboundVoidPage() {
           <PdaEmptyCard
             icon={<Undo2 className="h-12 w-12 text-muted-foreground" />}
             title="暂无待核实的收货撤回"
-            description="在 ERP 发起采购收货撤回申请后，会显示在这里逐箱核实并冲回"
+            description={canExecuteVoid ? '在 ERP 发起采购收货撤回申请后，会显示在这里逐箱核实并冲回' : '收货撤回申请会显示在这里'}
           />
         )}
         {!query.isLoading && !query.isError && tasks.map(t => (
@@ -237,7 +237,7 @@ export default function PdaInboundVoidPage() {
             meta={[t.warehouseName, t.voidRequestedByName ? `申请人：${t.voidRequestedByName}` : null].filter(Boolean).join(' · ')}
             remark={t.voidReason}
             badges={<SoftStatusLabel label={`已核 ${t.verifiedCount}/${t.totalContainers} 箱`} tone={t.verifiedCount >= t.totalContainers ? 'success' : 'warning'} />}
-            actionLabel="逐箱核实 →"
+            actionLabel={canExecuteVoid ? '逐箱核实 →' : '查看进度 →'}
             progress={{
               summary: `共 ${t.totalContainers} 箱待核实（含已上架 ${t.containers.filter(c => c.isPutaway).length} 箱）`,
               pct: t.totalContainers > 0 ? Math.round((t.verifiedCount / t.totalContainers) * 100) : 100,

@@ -41,7 +41,7 @@ export function WarehouseAreas({ initialWarehouseId, close, capabilities }: {
     <DialogContent className="fc-form-dialog sm:max-w-lg">
       <DialogHeader><DialogTitle>区域管理</DialogTitle></DialogHeader>
       <div className="fc-form-dialog-body space-y-4">
-        <WarehouseSelect cacheScope={capabilities.ownerKey} value={warehouseId} disabled={save.isPending} placeholder="请选择仓库" showReadStatus
+        <WarehouseSelect aria-label="仓库" cacheScope={capabilities.ownerKey} value={warehouseId} disabled={save.isPending} placeholder="请选择仓库" showReadStatus
           onChange={id => { setWarehouseId(id); setEditing(null); setName('') }} />
         {capabilities.error && <QueryErrorState error={capabilities.error} onRetry={capabilities.refetch} title="区域加载失败" />}
         {areas.isError && <QueryErrorState error={areas.error} onRetry={areas.refetch} title="区域加载失败" />}

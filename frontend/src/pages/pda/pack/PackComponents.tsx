@@ -203,7 +203,7 @@ export function PackedInBoxCard({
           <Button
             size="sm"
             variant="ghost"
-            className="h-8 shrink-0 gap-1 px-2 text-xs text-destructive-ink hover:bg-destructive/10 hover:text-destructive-ink"
+            className="min-h-11 shrink-0 gap-1 px-2 text-xs text-destructive-ink hover:bg-destructive/10 hover:text-destructive-ink"
             onClick={onVoid}
             disabled={voiding}
           >

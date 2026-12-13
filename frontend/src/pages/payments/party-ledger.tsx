@@ -66,7 +66,7 @@ function SourceDetails({ row, type, onClose }: { row: PartyLedgerRow; type: 1 | 
           ]} data={query.data.receipt.settlements} isFetching={query.isFetching} rowKey="entryId" emptyText="尚未核销，款项保留为预收或预付。" />
         </>}
         {query.data?.entries && <DataTable columns={[
-          { key: 'paymentDate', title: '收付款日期', width: 120, render: value => <span className="tabular-nums">{formatDisplayDate(value)}</span> },
+          { key: 'paymentDate', title: '收付款日期', width: 128, noWrap: true, render: value => <span className="tabular-nums">{formatDisplayDate(value)}</span> },
           { key: 'amount', title: '登记金额', width: 120, align: 'right', render: v => <span className="tabular-nums">{money(Number(v))}</span> },
           { key: 'remark', title: '备注', expandableText: true, width: 240 },
         ]} data={query.data.entries} isFetching={query.isFetching} emptyText="该账款尚无收付款记录。" />}
@@ -98,9 +98,9 @@ export default function PartyLedgerPage() {
   const data = query.data
   const columns: TableColumn<PartyLedgerRow>[] = [
     { key: 'occurredAt', title: '记账时间', width: 175, render: value => <span className="tabular-nums">{formatDisplayDateTime(value)}</span> },
-    { key: 'businessDate', title: '业务日期', width: 120, render: value => <span className="tabular-nums">{formatDisplayDate(value)}</span> },
-    { key: 'eventName', title: '业务类型', width: 165 },
-    { key: 'documentNo', title: '关联单号', width: 180 },
+    { key: 'businessDate', title: '业务日期', width: 148, noWrap: true, render: value => <span className="tabular-nums">{formatDisplayDate(value)}</span> },
+    { key: 'eventName', title: '业务类型', width: 145 },
+    { key: 'documentNo', title: '关联单号', width: 164 },
     { key: 'increase', title: type === 2 ? '增加应收' : '增加应付', width: 120, align: 'right', render: v => Number(v) ? <span className="tabular-nums">{money(Number(v))}</span> : <span className="text-muted-foreground">—</span> },
     { key: 'decrease', title: type === 2 ? '减少应收' : '减少应付', width: 120, align: 'right', render: v => Number(v) ? <span className="tabular-nums">{money(Number(v))}</span> : <span className="text-muted-foreground">—</span> },
     { key: 'balanceAfter', title: '余额', width: 130, align: 'right', render: v => <span className="font-medium tabular-nums">{money(Number(v))}</span> },

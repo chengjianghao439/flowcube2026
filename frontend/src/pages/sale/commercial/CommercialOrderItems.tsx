@@ -1,3 +1,4 @@
+import { TableScrollArea } from '@/components/shared/TableScrollArea'
 import DataTable from '@/components/shared/DataTable'
 import { SectionCard } from '@/components/shared/SectionCard'
 import { money, qty, unitPrice } from '@/lib/format'
@@ -40,9 +41,9 @@ export function CommercialOrderItems({ order }: { order: SaleOrder }) {
   ]
   return <SectionCard title="商品明细" compact noPadding>
     <div data-sale-detail-items>
-      <div role="region" data-workspace-scroll tabIndex={0} aria-label="销售商品明细" className={`max-h-[min(60vh,36rem)] overflow-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [&>div]:rounded-none [&>div]:border-0 [&>div]:overflow-visible [&_[data-table-scroll]]:overflow-visible [&_thead]:sticky [&_thead]:top-0 [&_thead]:z-10 ${SALE_KIT_TABLE_CLASSES}`}>
+      <TableScrollArea data-workspace-scroll tabIndex={0} aria-label="销售商品明细" className={`max-h-[min(60vh,36rem)] overflow-auto [&>div]:rounded-none [&>div]:border-0 [&>div]:overflow-visible [&_[data-table-scroll]]:overflow-visible [&_thead]:sticky [&_thead]:top-0 [&_thead]:z-10 ${SALE_KIT_TABLE_CLASSES}`}>
         <DataTable columns={columns} data={rows} rowKey="rowKey" virtualized emptyText="暂无商品明细" />
-      </div>
+      </TableScrollArea>
       <div className="flex flex-wrap items-center justify-end gap-x-6 gap-y-2 border-t px-4 py-3 text-sm">
         <span className="mr-auto tabular-nums"><span className="text-muted-foreground">明细</span> {order.commercialGroups?.length ?? 0} 行</span>
         <span className="tabular-nums"><span className="mr-2 text-muted-foreground">折扣金额</span>{Number(order.discountAmount ?? 0) > 0 ? money(-Number(order.discountAmount)) : money(0)}</span>

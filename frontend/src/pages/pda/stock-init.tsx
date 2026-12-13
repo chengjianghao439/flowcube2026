@@ -786,7 +786,7 @@ export default function PdaStockInitPage() {
     return (
       <div className="flex min-h-screen flex-1 flex-col bg-background">
         <PdaHeader
-          title="期初核实"
+          title={canExecute ? '期初核实' : '期初进度'}
           subtitle={batch.batchNo}
           onBack={() => { completeKeyRef.current = null; setSelectedBatchId(null) }}
           right={<PdaRefreshButton loading={query.isFetching} onRefresh={() => { void query.refetch() }} />}
@@ -896,7 +896,7 @@ export default function PdaStockInitPage() {
   return (
     <div className="min-h-screen bg-background">
       <PdaHeader
-        title="期初核实"
+        title={canExecute ? '期初核实' : '期初进度'}
         onBack={() => navigate('/pda')}
         right={<PdaRefreshButton loading={query.isFetching} onRefresh={() => { void query.refetch() }} />}
       />

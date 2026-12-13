@@ -192,6 +192,7 @@ export default function PrintTemplateEditor() {
   // 必须随 id 变化重置，否则模板 A 的未保存编辑会残留并可能保存到模板 B。
   const [hydrated, setHydrated] = useState<number | null>(null)
   useEffect(() => {
+    manualZoomRef.current = false
     setHydrated(null)
   }, [id])
   useEffect(() => {
@@ -300,8 +301,8 @@ export default function PrintTemplateEditor() {
 
   // ── Drag state refs ──────────────────────────────────────────
   const canvasRef      = useRef<HTMLDivElement>(null)
-  /** 画布滚动列（ResizeObserver 自动 fit 用；修复「属性面板挡住画布」——窄视口下自动缩小整图可见） */
-  const canvasColRef   = useRef<HTMLDivElement>(null)
+  // 已有单据模板要等加载完成才挂载画布，纸宽与默认 A4 相同时也要绑定实际列。
+  const [canvasCol, setCanvasCol] = useState<HTMLDivElement | null>(null)
   const draggingField  = useRef<PrintFieldDef | null>(null)   // palette → canvas drag
   const draggingElId   = useRef<string | null>(null)      // element move drag
   const dragStartMouse = useRef({ x: 0, y: 0 })
@@ -355,35 +356,22 @@ export default function PrintTemplateEditor() {
   const canvasW = paper.w * canvasScale
   const canvasH = paper.h * canvasScale
 
-  /** 自动适应（修复「属性面板挡住画布」）：画布列变窄（窗口/面板变化）时，未手动缩放则把图纸缩到整图可见 */
+  const fitCanvas = useCallback(() => {
+    if (!canvasCol || manualZoomRef.current) return
+    const available = canvasCol.clientWidth - 48 // 左右内边距及缩放取整余量
+    if (available <= 0) return
+    setEditorZoom(Math.min(1, clampEditorZoom(available / (paper.w * MM_PX))))
+  }, [canvasCol, paper.w])
+
   useEffect(() => {
-    const col = canvasColRef.current
-    if (!col) return
-    const fit = () => {
-      if (manualZoomRef.current) return
-      const availW = col.clientWidth - 48 // 两侧 p-6 各 24px
-      if (availW <= 0) return
-      const fullW = paper.w * MM_PX
-      if (fullW <= availW) {
-        // 装得下：若当前小于 100%（之前被压小过），恢复 100% 避免长期模糊
-        setEditorZoom(z => (z < 1 ? 1 : z))
-        return
-      }
-      const fitZoom = Math.max(EDITOR_ZOOM_MIN, Math.min(1, availW / fullW))
-      // 双向 fit：超出 → 缩到 fitZoom；小于（窗口变大）→ 升到 fitZoom，跟随列宽
-      setEditorZoom(z => {
-        const r = Math.round(fitZoom * 100) / 100
-        if (z > r || z < r - 0.02) return r
-        return z
-      })
-    }
-    fit()
-    const ro = new ResizeObserver(fit)
-    ro.observe(col)
-    // 窗口 resize 兜底（ResizeObserver 对 flex 布局列宽变化可能滞后/不触发）
-    window.addEventListener('resize', fit)
-    return () => { ro.disconnect(); window.removeEventListener('resize', fit) }
-  }, [paper.w])
+    if (!canvasCol || !active) return
+    fitCanvas()
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(fitCanvas)
+    observer?.observe(canvasCol)
+    window.addEventListener('resize', fitCanvas)
+    return () => { observer?.disconnect(); window.removeEventListener('resize', fitCanvas) }
+  }, [active, canvasCol, fitCanvas])
+
   // 单据类型（1-4）只用 A 系纸；热敏纸归标签类型（用 mm 输入），不在此下拉出现
   const paperSelectEntries = Object.entries(PAPER_SIZES).filter(([k]) => !k.startsWith('thermal'))
 
@@ -1159,18 +1147,8 @@ export default function PrintTemplateEditor() {
                 variant="ghost"
                 className="h-7 px-1.5 text-xs"
                 onClick={() => {
-                  // 「适应画布」：重新触发自动 fit（面板变窄后可一键恢复整图可见）
                   manualZoomRef.current = false
-                  const col = canvasColRef.current
-                  if (col) {
-                    const availW = col.clientWidth - 48
-                    const fullW = paper.w * MM_PX
-                    if (fullW > availW && availW > 0) {
-                      setEditorZoom(Math.max(EDITOR_ZOOM_MIN, Math.min(1, Math.round((availW / fullW) * 100) / 100)))
-                    } else {
-                      setEditorZoom(1)
-                    }
-                  }
+                  fitCanvas()
                 }}
                 title="适应画布" aria-label="适应画布"
               >
@@ -1217,7 +1195,7 @@ export default function PrintTemplateEditor() {
 
           <div
             className="flex min-h-0 min-w-0 flex-1 flex-col overflow-auto bg-muted/30 p-4 gap-3"
-            ref={canvasColRef}
+            ref={setCanvasCol}
           >
             <div className="mx-auto flex max-w-full flex-wrap items-center justify-center gap-2 text-xs text-muted-foreground" role="status">
               {realPreview.source && <span className="max-w-full break-words">真实数据：{realPreview.source.sourceLabel}</span>}
@@ -1339,7 +1317,7 @@ export default function PrintTemplateEditor() {
                     onMouseDown={e => handleElementMouseDown(e, el)}
                     onClick={e => { e.stopPropagation() }}
                     onResizeStart={(e, dir) => handleResizeMouseDown(e, el, dir)}
-                    onFocusSelect={id => setSelectedIds(prev => prev.includes(id) ? prev : [...prev, id])}
+                    onFocusSelect={id => setSelectedIds([id])}
                     onColumnResizeStart={(ev, colKey) => handleColumnResizeStart(ev, el.id, colKey)}
                   />
                 ))

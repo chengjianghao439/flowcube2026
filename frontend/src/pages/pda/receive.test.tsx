@@ -161,6 +161,32 @@ test('收货页底栏聚焦提交收货登记，不再展示冗余商品扫码�
   expect(buttonByText('请先填写本箱数量').disabled).toBe(true)
 })
 
+test('只有一个待收商品时直接显示完整录入卡，不重复要求选商品', async () => {
+  await mountPage({ ...TASK, items: [TASK.items[0]] })
+  expect(host.textContent?.match(/P111135/g)).toHaveLength(1)
+  expect(host.textContent).toContain('采购单 PC20260914001')
+  expect(host.textContent).toContain('待收数量')
+  expect(host.querySelector('input[aria-label="箱 1 数量"]')).not.toBeNull()
+  expect(buttonByText('请先填写本箱数量').disabled).toBe(true)
+})
+
+test('键盘挤压收货视口时跟随当前输入框，失焦后不抢回滚动位置', async () => {
+  await mountPage()
+  const input = host.querySelector<HTMLInputElement>('input[aria-label="箱 1 数量"]')!
+  const reveal = vi.fn()
+  input.scrollIntoView = reveal
+  input.focus()
+  await act(async () => setInputValue(input, '2'))
+  reveal.mockClear()
+  window.dispatchEvent(new Event('resize'))
+  expect(reveal).toHaveBeenCalledWith(expect.objectContaining({ block: 'nearest' }))
+  input.blur()
+  window.dispatchEvent(new Event('resize'))
+  expect(reveal).toHaveBeenCalledTimes(1)
+  expect(input.value).toBe('2')
+  expect(api.receive).not.toHaveBeenCalled()
+})
+
 test('查看岗可以看商品进度，但不能填写箱数或试算收货', async () => {
   useAuthStore.getState().login('synthetic', null, { id: 2, roleId: 5, permissions: ['pda.warehouse.execute', 'inbound.order.view'] } as User)
   await mountPage()
@@ -312,6 +338,14 @@ test('部分收货（已有待上架容器）仍能继续收剩下的商品', as
 
   expect(api.receive).toHaveBeenCalledTimes(1)
   expect(api.receive.mock.calls[0][1].productId).toBe(162)
+})
+
+test('只读收货岗可查看待上架进度和待打印数量，不引导扫码或启动打印', async () => {
+  useAuthStore.getState().login('synthetic', null, { id: 2, roleId: 5, permissions: ['pda.warehouse.execute', 'inbound.order.view'] } as User)
+  await mountPage({ ...TASK, status: 3, awaitingPrintJobIds: [123] })
+  expect(host.textContent).toContain('1 张收货标签待打印')
+  expect(host.textContent).toContain('查看上架进度')
+  expect(host.textContent).not.toMatch(/请先点击|打印收货标签|扫码上架/)
 })
 
 test('任务推进到待上架后才收起收货界面，给出去上架入口', async () => {

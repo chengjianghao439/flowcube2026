@@ -7,15 +7,16 @@ import PdaReturnContainerInfo, { PdaReturnQuantity } from '@/components/pda/PdaR
  * 而不是后台批量解锁——避免货物已经拿出货架、但系统"看起来"还在原位的账实不符。
  */
 import { useState } from 'react'
-import { PackageX, CircleCheck, MapPin } from 'lucide-react'
+import { PackageX, MapPin } from 'lucide-react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import {
   submitCancelReturnScanApi,
   submitCancelReturnBoxScanApi,
-  type CancelReturnContainer,
+  type CancelReturnDetail,
 } from '@/api/warehouse-tasks'
+import { WT_STATUS, WT_STATUS_ACTIVE } from '@/constants/warehouseTaskStatus'
 import { getLocationByCodeApi } from '@/api/locations'
 import PdaHeader, { PdaRefreshButton } from '@/components/pda/PdaHeader'
 import PdaCard from '@/components/pda/PdaCard'
@@ -39,9 +40,19 @@ import { usePdaPendingCancelReturns, usePdaCancelReturnDetail } from '@/hooks/us
 import { formatPdaErrorMessage } from '@/utils/displayFormatters'
 import { parseBarcode } from '@/utils/barcode'
 
+// 详情接口也能返回非退回任务上的库存和封箱记录。空明细不能证明取消完成。
+function inactiveReason(task: Pick<CancelReturnDetail, 'status' | 'cancelRequestedAt'>, remaining: number) {
+  if (task.status === WT_STATUS.CANCELLED) return '任务已取消'
+  if (task.status === WT_STATUS.SHIPPED) return '任务已出库'
+  if (!task.cancelRequestedAt) return '未申请退回'
+  if (!WT_STATUS_ACTIVE.some(status => task.status === status)) return '当前任务不可退回'
+  return remaining > 0 ? null : '暂无待归还货物'
+}
+
 // ── 列表：待处理的拣货退回任务池 ──────────────────────────────────────────────
 function CancelReturnListPage() {
   const navigate = useNavigate()
+  const canCancelReturn = usePdaWriteAccess(PERMISSIONS.WAREHOUSE_TASK_CANCEL_RETURN)
   const { data, isLoading, isFetching, isError, refetch } = usePdaPendingCancelReturns()
   const tasks = data ?? []
 
@@ -51,7 +62,7 @@ function CancelReturnListPage() {
         right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />} />
       <div className="max-w-md mx-auto px-4 py-4 pb-[max(1.5rem,var(--pda-padding-bottom,0px))] space-y-3">
         {!isLoading && !isError && tasks.length > 0 && (
-          <p className="text-xs text-muted-foreground tabular-nums">{tasks.length} 个任务待归还</p>
+          <p className="text-xs text-muted-foreground tabular-nums">{tasks.length} 笔退回申请</p>
         )}
         {isLoading && <PdaListSkeleton />}
         {isError && <PdaQueryError onRetry={() => { void refetch() }} />}
@@ -64,18 +75,19 @@ function CancelReturnListPage() {
           const totalSteps = totalContainers + t.packagesRemaining
           const pct = totalSteps > 0 ? Math.min(100, Math.round((returned / totalSteps) * 100)) : 0
           const itemCount = t.itemCount ?? 0
+          const reason = inactiveReason(t, t.containersRemaining + t.packagesRemaining)
           return (
             <PdaTaskListCard
               key={t.id}
               code={t.taskNo}
-              badges={<SoftStatusLabel label="待归还" tone="warning" className="shrink-0" />}
-              actionLabel="去归还 →"
+              badges={<SoftStatusLabel label={reason ?? (t.containersRemaining ? '待归还' : '待拆箱')} tone={reason ? 'draft' : 'warning'} className="shrink-0" />}
+              actionLabel={reason || !canCancelReturn ? '查看详情 →' : t.containersRemaining ? '去归还 →' : '去拆箱 →'}
               title={t.customerName ?? '未知客户'}
               meta={[t.warehouseName, t.saleOrderNo ? `销售单 ${t.saleOrderNo}` : null].filter(Boolean).join(' · ')}
               remark={t.remark}
-              progress={totalSteps > 0 ? {
+              progress={!reason && totalSteps > 0 ? {
                 summary: `已归还 ${returned} / 共 ${totalContainers} 个条码${t.packagesRemaining > 0 ? ` · 待拆箱 ${t.packagesRemaining}` : ''}`,
-                trailing: `待归还 ${t.containersRemaining}`,
+                trailing: t.containersRemaining ? `待归还 ${t.containersRemaining}` : `待拆箱 ${t.packagesRemaining}`,
                 trailingTone: 'warning',
                 pct,
               } : null}
@@ -101,14 +113,18 @@ const CANCEL_RETURN_STEPS = [
 function CancelReturnDetailPage({ taskId }: { taskId: number }) {
   const navigate = useNavigate()
   const qc = useQueryClient()
-  const [step, setStep] = useState<Step>('scan-container')
-  const [target, setTarget] = useState<CancelReturnContainer | null>(null)
+  const [targetId, setTargetId] = useState<number | null>(null)
   const [scanning, setScanning] = useState(false)
   const { flash, ok, err } = usePdaFeedback()
   const canCancelReturn = usePdaWriteAccess(PERMISSIONS.WAREHOUSE_TASK_CANCEL_RETURN)
 
   const [owner] = useState(captureKitReadOwner)
   const { data: detail, isLoading, isFetching, isError, refetch } = usePdaCancelReturnDetail(taskId, owner)
+  const reason = detail && inactiveReason(detail, detail.containers.length + detail.packages.length)
+  const canScan = canCancelReturn && reason === null
+  const pageTitle = canCancelReturn ? '拣货退回确认' : '退回进度'
+  const target = canScan ? detail?.containers.find(c => c.containerId === targetId) : undefined
+  const step: Step = target ? 'scan-location' : 'scan-container'
   const network = useNetworkStatus()
   const legacy = usePendingRequests().records.find(r => r.action === `warehouse.cancel-return.${taskId}` || r.action === `warehouse.cancel-return-box.${taskId}`)
   type RowBody = { taskId: number; containerId: number; barcode: string; locationId: number }
@@ -125,7 +141,7 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
   })
   let ownerCurrent = true
   try { assertKitReadOwner(owner) } catch { ownerCurrent = false }
-  const blocked = returnAction.blocked || boxAction.blocked || !!legacy || !ownerCurrent || network !== 'online' || isLoading || isError || !detail
+  const blocked = !canScan || returnAction.blocked || boxAction.blocked || !!legacy || !ownerCurrent || network !== 'online' || isLoading || isError || !detail
   async function reloadOriginal() {
     assertKitReadOwner(owner)
     await qc.invalidateQueries({ queryKey: ['pda-cancel-return-detail', taskId] })
@@ -187,8 +203,7 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
     if (!code || !detail || blocked) return 'ignored'
     const found = detail.containers.find(c => c.barcode.toUpperCase() === code.toUpperCase())
     if (!found) { err('该条码不属于本任务的待归还清单'); return 'rejected' }
-    setTarget(found)
-    setStep('scan-location')
+    setTargetId(found.containerId)
     return 'accepted'
   }
 
@@ -207,28 +222,16 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
         { taskId, containerId: originalTarget.containerId, barcode: originalTarget.barcode, locationId: loc.id },
         { action: `scan-log.cancel-return.${taskId}`, kind: 'cancel-return-row', resourceType: 'warehouse_task', resourceId: taskId, context: { taskId, containerId: originalTarget.containerId, locationId: loc.id } },
       )
-      if (!submitted) {
-        setStep('scan-container')
-        setTarget(null)
-        return 'ignored'
-      }
-      if (!returnAction.canApply(submitted)) {
-        setStep('scan-container')
-        setTarget(null)
-        return 'ignored'
-      }
+      setTargetId(null)
+      if (!submitted || !returnAction.canApply(submitted)) return 'ignored'
       const result = submitted.data
       if (result.finalized) {
         ok(`已归还到 ${loc.code}，任务全部归还完成，已取消`)
-        setStep('scan-container')
-        setTarget(null)
         await qc.invalidateQueries({ queryKey: ['pda-cancel-returns-pending'] })
         navigate('/pda/cancel-return')
         return 'accepted'
       }
       ok(`已归还到 ${loc.code}，剩余 ${result.remaining} 个库存条码待归还`)
-      setStep('scan-container')
-      setTarget(null)
       await refetch()
       return 'accepted'
     } catch (error: unknown) {
@@ -297,7 +300,7 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
 
   if (isError || (!isLoading && !detail)) {
     return <div className="min-h-screen bg-background">
-      <PdaHeader title="拣货退回确认" onBack={() => navigate('/pda/cancel-return')} />
+      <PdaHeader title={pageTitle} onBack={() => navigate('/pda/cancel-return')} />
       <PdaFlash flash={flash} />
       <div className="max-w-md mx-auto px-4 pt-6 space-y-4">{recoveryUI}<PdaQueryError onRetry={() => { void refetch() }} /></div>
     </div>
@@ -306,7 +309,7 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
   if (isLoading || !detail) {
     return (
       <div className="min-h-screen bg-background">
-        <PdaHeader title="拣货退回确认" onBack={() => navigate('/pda/cancel-return')} />
+        <PdaHeader title={pageTitle} onBack={() => navigate('/pda/cancel-return')} />
         <PdaFlash flash={flash} />
         <div className="max-w-md mx-auto px-4 pt-6 space-y-4">{recoveryUI}<PdaLoading className="h-40 mt-8" /></div>
       </div>
@@ -316,7 +319,7 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
   return (
     <div className="flex min-h-screen flex-col bg-background">
       <PdaHeader
-        title="拣货退回确认"
+        title={pageTitle}
         subtitle={detail.taskNo}
         backLabel="← 拣货退回"
         onBack={() => navigate('/pda/cancel-return')}
@@ -324,7 +327,7 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
       />
       <PdaFlash flash={flash} />
 
-      <PdaFlowSteps steps={CANCEL_RETURN_STEPS} currentId={step} />
+      {canScan && detail.containers.length > 0 && <PdaFlowSteps steps={CANCEL_RETURN_STEPS} currentId={step} />}
 
       <div className="max-w-md mx-auto flex-1 px-4 py-3.5 pb-6 space-y-3 w-full overflow-y-auto">
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-border bg-card px-3.5 py-2.5 text-xs">
@@ -338,9 +341,11 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
               {detail.customerName || detail.taskNo}
             </span>
           </div>
-          <span className="shrink-0 font-medium tabular-nums text-muted-foreground">
-            待归还 {detail.containers.length}{detail.packages.length > 0 ? ` · 待拆箱 ${detail.packages.length}` : ''}
-          </span>
+          {!reason && (
+            <span className="shrink-0 font-medium tabular-nums text-muted-foreground">
+              待归还 {detail.containers.length}{detail.packages.length > 0 ? ` · 待拆箱 ${detail.packages.length}` : ''}
+            </span>
+          )}
         </div>
         {recoveryUI}
 
@@ -363,7 +368,7 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
                 type="button"
                 className="inline-flex min-h-11 shrink-0 items-center rounded-xl border border-primary/30 bg-background px-3 text-xs font-medium text-primary disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 disabled={scanning || blocked}
-                onClick={() => { setStep('scan-container'); setTarget(null) }}
+                onClick={() => setTargetId(null)}
               >
                 取消重扫
               </button>
@@ -382,8 +387,8 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
           </div>
         )}
 
-        {detail.containers.length === 0 && detail.packages.length === 0 ? (
-          <PdaEmptyCard icon={<CircleCheck className="h-12 w-12 text-success-ink" />} title="已全部归还" description="任务即将自动取消" />
+        {reason ? (
+          <PdaEmptyCard icon={<PackageX className="h-12 w-12 text-muted-foreground" />} title={reason} />
         ) : (
           <>
             <PdaCard padding="sm" className="space-y-2.5">
@@ -393,14 +398,14 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
                   {detail.containers.length} 个
                 </span>
               </div>
-              <p className="text-xs text-muted-foreground">
-                {detail.packages.length > 0
-                  ? '先扫下方库存条码再扫库位放回；已封箱的箱子请先拆箱再扫箱码确认。'
-                  : '先扫下方待归还库存条码，再扫对应库位条码确认放回货架。'}
-              </p>
+              {canScan && detail.containers.length > 0 && (
+                <p className="text-xs text-muted-foreground">
+                  先扫下方待归还库存条码，再扫对应库位条码确认放回货架。
+                </p>
+              )}
               {detail.containers.length === 0 ? (
                 <p className="rounded-xl bg-muted/40 px-3 py-2.5 text-center text-xs text-muted-foreground">
-                  库存条码已全部归还，请完成下方拆箱确认
+                  暂无待归还库存条码
                 </p>
               ) : (
                 <div className="space-y-2">
@@ -429,9 +434,11 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
                     {detail.packages.length} 箱
                   </span>
                 </div>
-                <p className="text-xs text-muted-foreground">
-                  已封箱并打印箱贴的箱子需人工拆开后直接扫描箱子条码确认处理。
-                </p>
+                {canScan && (
+                  <p className="text-xs text-muted-foreground">
+                    已封箱并打印箱贴的箱子需人工拆开后直接扫描箱子条码确认处理。
+                  </p>
+                )}
                 <div className="space-y-2">
                   {detail.packages.map(p => (
                     <div key={p.packageId} className="rounded-xl border border-border bg-muted/20 px-3 py-2.5">
@@ -450,17 +457,19 @@ function CancelReturnDetailPage({ taskId }: { taskId: number }) {
           </>
         )}
       </div>
-      {canCancelReturn ? (
+      {canScan ? (
         <PdaBottomBar>
           <PdaScanner
             onScan={handleScan}
-            placeholder={step === 'scan-location' ? `扫描原库位条码确认放回：${target?.suggestedLocationCode ?? ''}` : '扫描待归还库存条码或待拆箱箱子条码'}
+            placeholder={target ? (target.suggestedLocationCode ? `扫描原库位条码确认放回：${target.suggestedLocationCode}` : '扫描本仓可用库位条码')
+              : !detail.containers.length ? '扫描待拆箱的箱码'
+              : detail.packages.length ? '扫描待归还库存条码或待拆箱箱码' : '扫描待归还库存条码'}
             busy={scanning}
             disabled={scanning || blocked}
             onDuplicate={() => err('重复扫码，请稍候')}
           />
         </PdaBottomBar>
-      ) : (
+      ) : !reason && (
         <div className="mx-auto w-full max-w-md px-4 pb-6">
           <p className="rounded-xl border border-border bg-muted/40 px-3 py-2 text-center text-xs text-muted-foreground">
             当前为同仓只读查看模式，具备拣货退回权限的仓员可扫码归还。

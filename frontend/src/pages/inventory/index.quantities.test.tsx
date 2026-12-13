@@ -38,6 +38,22 @@ function FilterSwitch() { const navigate = useNavigate(); return <button onClick
 async function draw() { await act(async () => root.render(<QueryClientProvider client={qc}><MemoryRouter initialEntries={['/inventory?keyword=筛选商品&warehouseId=8']}><FilterSwitch /><Page /></MemoryRouter></QueryClientProvider>)) }
 const card = (label: string) => [...host.querySelectorAll('dt')].find(term => term.textContent === label)!.parentElement!
 
+test('供应商型号作为整组换行，保留原行的型号与颜色，超长值不撑宽表格', async () => {
+  fixture.data = result([
+    { ...row(1, '个', 1), spec: '直臂 35 mm', color: '镍色', articleNumber: 'HG-110-A' },
+    { ...row(2, '个', 1), articleNumber: 'P'.repeat(90) },
+  ])
+  await draw()
+  const cells = [...host.querySelectorAll('tbody tr td:first-child')]
+  expect(cells[0].textContent).toContain('型号 直臂 35 mm · 颜色 镍色 · 供应商型号 HG-110-A')
+  expect(cells[1].textContent).not.toContain('· 供应商型号')
+  for (const [index, value] of ['HG-110-A', 'P'.repeat(90)].entries()) {
+    const model = [...cells[index].querySelectorAll('span')].find(node => node.textContent === `供应商型号 ${value}`)
+    expect(model?.classList.contains('inline-block')).toBe(true)
+    expect(model?.classList.contains('max-w-full')).toBe(true)
+  }
+})
+
 test('完整筛选明细的个米数量分开显示，三卡不混加且不发业务写入', async () => {
   fixture.data = result([row(1, '个', 100, 30), row(2, '米', 5, 1)])
   await draw()
@@ -108,6 +124,21 @@ test('旧服务没有完整单位统计字段时，不从已取齐明细猜全�
   fixture.data = result([row(1, '个', 100)]); delete fixture.data.stats.quantitiesByUnit
   await draw(); expect(card('在库数量').textContent).toContain('统计待核')
 })
+test('库存总览在窄窗口可聚焦，滚到末列时边缘只提示左边还有列', async () => {
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(800)
+  vi.spyOn(HTMLElement.prototype, 'scrollWidth', 'get').mockImplementation(function (this: HTMLElement) {
+    return this.hasAttribute('data-table-scroll') ? 1200 : 800
+  })
+  fixture.data = result([row(1, '个', 6)])
+  await draw()
+  const scroll = host.querySelector<HTMLElement>('[aria-label^="库存总览表格"]')!
+  expect(scroll.tabIndex).toBe(0)
+  expect(scroll.hasAttribute('data-scroll-right')).toBe(true)
+  act(() => { scroll.scrollLeft = 400; scroll.dispatchEvent(new Event('scroll')) })
+  expect(scroll.hasAttribute('data-scroll-right')).toBe(false)
+  expect(scroll.hasAttribute('data-scroll-left')).toBe(true)
+})
+
 test('5000条数量取全集，表格只挂载可视行且可滚到最后一条', async () => {
   host.dataset.workspaceScroll = ''
   Object.defineProperty(host, 'clientHeight', { value: 480 }); Object.defineProperty(host, 'offsetHeight', { value: 480 }); Object.defineProperty(host, 'offsetWidth', { value: 800 })

@@ -80,7 +80,7 @@ function warehouseStatus(data: PackageShipInfo) {
 }
 
 function canShip(data: PackageShipInfo) {
-  return warehouseStatus(data) === WT_STATUS.SHIPPING
+  return warehouseStatus(data) === WT_STATUS.SHIPPING && !data.cancelRequestedAt && !data.adjustmentPending
 }
 
 function isReturnTaskAdjustmentPending(task: {
@@ -105,6 +105,8 @@ function isReturnTaskShipEligible(task: {
 
 function shipBlockedMessage(data: PackageShipInfo) {
   const statusName = warehouseStatusName(data)
+  if (data.cancelRequestedAt) return '任务正在拣货退回中，不能出库'
+  if (data.adjustmentPending) return '任务有待确认的改单，不能出库'
   if (warehouseStatus(data) === WT_STATUS.PACKING) {
     const openPackages = data.packages.filter(pkg => pkg.status !== 2 && pkg.status !== 3).length
     // 工人只需要知道「还差什么、去哪补」，状态名放括注，不做主句
@@ -141,9 +143,14 @@ function directWaybillBlockedMessage(data: PackageShipInfo) {
 }
 
 export default function PdaShipPage() {
-  const navigate = useNavigate()
   const { id: routeIdParam } = useParams<{ id?: string }>()
   const routeTaskId = routeIdParam && Number.isInteger(Number(routeIdParam)) && Number(routeIdParam) > 0 ? Number(routeIdParam) : 0
+  // 路由切换要同时丢弃旧单的在途读取、扫码状态和照片，不能让旧响应填回新页面。
+  return <ShipTaskView key={routeTaskId} routeTaskId={routeTaskId} />
+}
+
+function ShipTaskView({ routeTaskId }: { routeTaskId: number }) {
+  const navigate = useNavigate()
   const qc = useQueryClient()
   const { flash, ok, err, warn } = usePdaFeedback()
   const canShipWrite = usePdaWriteAccess(PERMISSIONS.WAREHOUSE_TASK_SHIP)
@@ -205,7 +212,8 @@ export default function PdaShipPage() {
     setShipPhotos([])
     setVerifiedBarcodes([])
     setLastScannedBarcode(null)
-  }, [info?.warehouseTaskId])
+    if (routeTaskId) navigate('/pda/ship', { replace: true })
+  }, [info?.warehouseTaskId, navigate, routeTaskId])
 
   const refreshActiveTask = useCallback(async () => {
     if (!info?.barcode) return
@@ -213,6 +221,10 @@ export default function PdaShipPage() {
     try {
       const latest = await getPackageByBarcodeApi(info.barcode)
       if (!latest) return
+      if (latest.warehouseTaskId !== info.warehouseTaskId) {
+        err('箱码与当前任务不一致，请核对任务后重试')
+        return
+      }
       setInfo(latest)
       setShipPhotos(latest.shipPhotos ?? [])
       setVerifiedBarcodes(prev => {
@@ -228,7 +240,7 @@ export default function PdaShipPage() {
     } finally {
       setLoading(false)
     }
-  }, [err, info?.barcode, mergeServerVerified, ok])
+  }, [err, info?.barcode, info?.warehouseTaskId, mergeServerVerified, ok])
 
   const pendingReturnDetailQuery = useQuery({
     queryKey: ['pda-return-out-detail', pendingShipTask?.id],
@@ -278,10 +290,14 @@ export default function PdaShipPage() {
       try {
         const pkgs = await getPackagesApi(routeTaskId, { skipGlobalError: true })
         if (cancelled) return
-        const activePkg = pkgs.find(p => p.status !== 3) ?? pkgs[0]
+        const activePkg = pkgs.find(p => p.status !== 3)
         if (activePkg?.barcode) {
           const shipInfo = await getPackageByBarcodeApi(activePkg.barcode)
           if (cancelled) return
+          if (shipInfo && shipInfo.warehouseTaskId !== routeTaskId) {
+            setRouteLoadError('箱码与指定任务不一致，请核对任务后重试')
+            return
+          }
           if (shipInfo) {
             setInfo(shipInfo)
             setShipPhotos(shipInfo.shipPhotos ?? [])
@@ -428,8 +444,8 @@ export default function PdaShipPage() {
         return 'rejected'
       }
 
-      // 若当前已有正在逐箱核对的任务且已扫过箱子，禁止扫入其他任务的箱码造成混单漏核
-      if (info && info.warehouseTaskId !== data.warehouseTaskId && verifiedBarcodes.length > 0) {
+      // 指定任务从第一箱开始就要核对归属，通用入口沿用首箱选单。
+      if (info && info.warehouseTaskId !== data.warehouseTaskId && (routeTaskId > 0 || verifiedBarcodes.length > 0)) {
         err(`该箱属于任务 ${data.taskNo}，与当前正在核对的任务 ${info.taskNo} 不一致，请继续扫描当前任务箱码或点击「切换」`)
         return 'rejected'
       }
@@ -488,7 +504,7 @@ export default function PdaShipPage() {
       err(formatPdaActionError(e, '查询箱码失败，请确认条码或联系管理员'))
       return 'rejected'
     } finally { setLoading(false) }
-  }, [err, info, mergeServerVerified, ok, verifiedBarcodes, warn])
+  }, [err, info, mergeServerVerified, ok, routeTaskId, verifiedBarcodes, warn])
 
   const recoveryNotice = (
     <PdaCriticalActionNotice
@@ -548,7 +564,7 @@ export default function PdaShipPage() {
   return (
     <div className="flex min-h-screen flex-col bg-background">
       <PdaHeader
-        title="出库确认"
+        title={canShipWrite ? '出库确认' : '出库进度'}
         onBack={() => navigate('/pda')}
         right={!info
           ? (routeTaskId > 0
@@ -571,7 +587,7 @@ export default function PdaShipPage() {
                 <p className="text-sm font-semibold text-destructive-ink">
                   出库任务 #{routeTaskId} 加载失败
                 </p>
-                <p className="text-xs leading-5 text-destructive-ink/85">{routeLoadError}</p>
+                <p className="text-xs leading-5 text-destructive-ink">{routeLoadError}</p>
               </div>
               <div className="flex gap-2">
                 <Button type="button" size="pda" className="flex-1" onClick={reloadRouteTask}>
@@ -690,8 +706,8 @@ export default function PdaShipPage() {
           {!info && routeTaskId === 0 && !loading && !returnOutQuery.isLoading && !returnOutQuery.isError && returnOutTasks.length === 0 && (
             <PdaEmptyCard
               icon={<Truck className="h-12 w-12 text-muted-foreground" />}
-              title="扫描物流码或箱码出库"
-              description="请逐箱扫描本任务全部物流码或箱码，核对每箱所装商品后再确认出库；退货出库任务会自动显示在这里"
+              title={canShipWrite ? '扫描物流码或箱码出库' : '暂无待出库的退货任务'}
+              description={canShipWrite ? '请逐箱扫描本任务全部物流码或箱码，核对每箱所装商品后再确认出库。退货出库任务会自动显示在这里' : undefined}
             />
           )}
 
@@ -699,9 +715,11 @@ export default function PdaShipPage() {
           {!info && routeTaskId === 0 && returnOutTasks.length > 0 && (
             <PdaSection title={`待出库的退货任务（${returnOutTotal}）`}>
               <div className="p-3.5 space-y-3">
-                <p className="text-xs leading-5 text-muted-foreground">
-                  退货出库没有物流箱码，请核对单据后点击确认出库。
-                </p>
+                {canShipWrite && (
+                  <p className="text-xs leading-5 text-muted-foreground">
+                    退货出库没有物流箱码，请核对单据后点击确认出库。
+                  </p>
+                )}
                 <div className="space-y-2.5">
                   {returnOutTasks.map(t => {
                     const unitText = formatUnitTotalsSummary(t.unitTotals, t.totalRequired)
@@ -780,7 +798,7 @@ export default function PdaShipPage() {
                     <button
                       type="button"
                       className="min-h-11 min-w-11 shrink-0 rounded-lg px-2 text-xs font-medium text-info-ink hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                      disabled={shipMut.isPending || shipAction.submitBlocked}
+                      disabled={loading || shipMut.isPending || shipAction.submitBlocked}
                       onClick={resetActiveTask}
                     >
                       切换
@@ -945,7 +963,7 @@ export default function PdaShipPage() {
         </div>
       </div>
 
-      {canShipWrite ? (
+      {canShipWrite ? (routeTaskId === 0 || currentCanShip) && (
         <PdaBottomBar>
           {info && currentCanShip ? (
             <Button

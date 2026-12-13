@@ -1,5 +1,6 @@
 import TableActionsMenu from '@/components/shared/TableActionsMenu'
 import { ResizableTable } from '@/components/shared/ResizableTable'
+import { TableScrollArea } from '@/components/shared/TableScrollArea'
 import { qty as formatQty } from '@/lib/format'
 import { VirtualTableBody, VIRTUAL_TABLE_THRESHOLD } from '@/components/shared/VirtualTableBody'
 import { ContentTabs } from '@/components/shared/ContentTabs'
@@ -468,8 +469,7 @@ export default function InventoryPage() {
 
                 {/* 库存表格 */}
                 <div className="desktop-table desktop-inventory-table card-base overflow-hidden">
-                  <div className="overflow-x-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                    role="region" aria-label="库存总览表格，可横向滚动" tabIndex={0} data-table-scroll>
+                  <TableScrollArea className="overflow-x-auto" aria-label="库存总览表格，可横向滚动" tabIndex={0} data-table-scroll>
                     <ResizableTable columns={inventoryColumns} columnStorageKey="inventory-overview-v2" aria-rowcount={list.length + 1}>
                       {!overviewLoading && list.length >= VIRTUAL_TABLE_THRESHOLD ? <VirtualTableBody data={list} columns={inventoryColumns.length} getRowKey={inventoryRowKey} renderRow={renderInventoryRow} /> : <tbody>
                         {overviewLoading ? (
@@ -481,7 +481,7 @@ export default function InventoryPage() {
                         )}
                       </tbody>}
                     </ResizableTable>
-                  </div>
+                  </TableScrollArea>
                 </div>
 
                 {quantityReadState === 'ready' && overview && (overview.truncated || list.length !== overviewTotal)

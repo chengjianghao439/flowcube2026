@@ -299,13 +299,13 @@ export default function BarcodePrintQueryPage() {
       {
         key: 'bizNo',
         title: bizTitle,
-        width: 122,
+        width: 152,
         render: (_, row) => row.bizNo ? <span className="text-doc-code block whitespace-normal [overflow-wrap:anywhere]" title={row.bizNo}>{row.bizNo}</span> : <span className="text-muted-foreground">—</span>,
       },
       {
         key: 'warehouseName',
         title: '仓库 / 位置',
-        width: 124,
+        width: 148,
         render: (_, row) => (
           <div className="space-y-1 text-sm">
             <div className="whitespace-normal [overflow-wrap:anywhere]" title={row.warehouseName ?? undefined}>{row.warehouseName ?? '—'}</div>

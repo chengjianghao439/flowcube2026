@@ -38,6 +38,13 @@ function Draft({ id, path }: { id: number; path: string }) {
 }
 export default function HandlingScrapPage() {
   const tab = useContext(TabPathContext), location = useLocation(), path = tab || location.pathname + location.search, id = readHandlingSourceId(path)
-  if (typeof id !== 'number') return <div className="space-y-4"><p role="alert" className="rounded-lg border border-destructive/30 bg-destructive/5 p-4 text-sm text-destructive-ink">处理来源参数无效，请从来源列表打开；原参数保留</p></div>
+  if (typeof id !== 'number') return (
+    <div className="desktop-document-form flex flex-col gap-3">
+      <ActionBar title="报废单来源" description="核对需要报废的单据来源。" />
+      <p role="alert" className="rounded-lg border border-destructive/30 bg-destructive/5 p-4 text-sm text-destructive-ink">
+        处理来源参数无效，请从来源列表打开。已保留原参数。
+      </p>
+    </div>
+  )
   return <Draft key={buildWorkspaceTabRegistrationFromPath(path).key} id={id} path={path} />
 }

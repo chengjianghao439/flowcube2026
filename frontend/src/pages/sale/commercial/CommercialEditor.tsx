@@ -1,4 +1,5 @@
 import { Textarea } from '@/components/ui/textarea'
+import { TableScrollArea } from '@/components/shared/TableScrollArea'
 import { SaleEntryTable } from '../form/components/SaleEntryTable'
 import { Plus, Save, Trash2 } from 'lucide-react'
 import { commercialWarehouseName } from './warehouseName'
@@ -715,14 +716,14 @@ export default function CommercialEditor({
         }>
           {!rows.length ? <div className="flex min-h-32 flex-col items-center justify-center gap-2 px-4 py-6 text-sm">
             <p className="text-muted-foreground">尚未添加商品</p>
-          </div> : <div ref={entryTableRef} role="region" data-sale-entry-items data-workspace-scroll tabIndex={0} aria-label="销售录入明细" className={`max-h-[min(60vh,36rem)] overflow-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${SALE_KIT_TABLE_CLASSES}`}>
+          </div> : <TableScrollArea viewportRef={entryTableRef} data-sale-entry-items data-workspace-scroll tabIndex={0} aria-label="销售录入明细" className={`max-h-[min(60vh,36rem)] overflow-auto ${SALE_KIT_TABLE_CLASSES}`}>
 
             <SaleEntryTable stickyHeader rowCount={displayRows.length + 1}>
               {displayRows.length >= VIRTUAL_TABLE_THRESHOLD
                 ? <VirtualTableBody data={displayRows} columns={8} getRowKey={item => item.key} renderRow={renderEntryRow} onScrollToIndexReady={registerEntryScroll} />
                 : <tbody>{displayRows.map(renderEntryRow)}</tbody>}
             </SaleEntryTable>
-          </div>}
+          </TableScrollArea>}
         </SectionCard>
         {order && <label className="flex flex-wrap items-center gap-2 text-sm"><span className="text-muted-foreground">变更原因（选填）</span><Input value={changeReason} onChange={e => setChangeReason(e.target.value)} maxLength={500} className="h-9 min-w-48 flex-1" placeholder="本次改单或改价的说明" /></label>}
         <SectionCard compact contentClassName="px-4 py-3"><div role="group" aria-label="金额汇总" className="flex flex-wrap items-start gap-x-6 gap-y-3 text-sm">

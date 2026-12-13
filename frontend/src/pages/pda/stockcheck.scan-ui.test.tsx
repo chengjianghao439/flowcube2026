@@ -44,6 +44,7 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
   ...await importOriginal<typeof import('@tanstack/react-query')>(),
   useQuery: ({ queryKey }: { queryKey: unknown[] }) => {
     inventory.queryKey = queryKey
+    if (queryKey[0] === 'pda-stockcheck-pending') return { data: [], refetch: inventory.refetch }
     return { data: currentDetail(), isLoading: false, isError: inventory.readError, error: { status: inventory.readStatus }, refetch: inventory.refetch }
   },
 }))
@@ -89,6 +90,22 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => { root.unmount() })
   host.remove()
+})
+
+test.each([
+  [[], '盘点进度'],
+  [['stockcheck.update'], '扫码盘点'],
+  [['stockcheck.approve'], '盘点审批'],
+  [['stockcheck.submit'], '盘点任务'],
+] as const)('盘点列表用实际岗位标题 %j', async (permissions, title) => {
+  const prev = useAuthStore.getState().user
+  try {
+    useAuthStore.setState({ user: { id: 5, roleId: 4, permissions: ['stockcheck.view', 'pda.warehouse.execute', ...permissions] } as User })
+    await act(async () => { root.render(<MemoryRouter initialEntries={['/pda/stockcheck']}><PdaStockcheckPage /></MemoryRouter>) })
+    expect(host.querySelector('h1')?.textContent).toBe(title)
+  } finally {
+    await act(async () => useAuthStore.setState({ user: prev }))
+  }
 })
 
 async function openCheckDetail() {

@@ -21,6 +21,7 @@ import { PdaTaskState } from '@/components/pda/PdaTaskState'
 import { usePdaFeedback } from '@/hooks/usePdaFeedback'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { usePdaWriteAccess } from '@/hooks/usePdaWriteAccess'
+import { stockcheckLabel } from './stockcheck-label'
 import { usePermission } from '@/hooks/usePermission'
 import { PERMISSIONS } from '@/lib/permission-codes'
 import { PRINT_RELEASE_PERMISSIONS } from '@/lib/printReleasePermissions'
@@ -67,7 +68,6 @@ function inScope(detail: ScanCheckDetail | undefined, locationId?: number | null
   return detail?.scopeType !== 'location' || detail.scopeLocations?.some(loc => loc.id === locationId)
 }
 
-const lockNotice = '有条码被拣货占用，请待解除后刷新并重新核对。'
 const maxSurplusQty = 9999999999.99
 
 interface SurplusForm extends StockcheckSurplusInput {
@@ -143,7 +143,7 @@ function CheckList({ scope }: { scope: string }) {
   return (
     <div className="flex min-h-screen flex-col bg-background">
       <PdaHeader
-        title="扫码盘点"
+        title={stockcheckLabel({ update: canUpdateCheck, submit: canSubmitCheck, approve: canApproveCheck })}
         onBack={() => navigate('/pda')}
         right={<PdaRefreshButton loading={isFetching} onRefresh={() => refetch()} />}
       />
@@ -190,7 +190,7 @@ function CheckWork({ checkId, scope }: { checkId: number; scope: string }) {
     || (query.data && (query.data.id !== checkId || (warehouseId != null && query.data.warehouseId !== warehouseId)))) {
     return (
       <div className="min-h-screen bg-background">
-        <PdaHeader title="扫码盘点" onBack={() => navigate('/pda/stockcheck')} />
+        <PdaHeader title="盘点详情" onBack={() => navigate('/pda/stockcheck')} />
         <div className="mx-auto max-w-md p-4"><PdaQueryError onRetry={() => { void query.refetch() }} /></div>
       </div>
     )
@@ -224,6 +224,7 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
   const canSubmitCheck = usePdaWriteAccess(PERMISSIONS.STOCKCHECK_SUBMIT)
   const canApproveCheck = usePdaWriteAccess(PERMISSIONS.STOCKCHECK_APPROVE) && detail?.status === 4
   const canCancelCheck = usePdaWriteAccess(PERMISSIONS.STOCKCHECK_CANCEL)
+  const lockNotice = canUpdateCheck ? '有条码被拣货占用，请待解除后刷新并重新核对。' : '有条码被拣货占用。'
   const canReleasePrint = usePermission().can(PRINT_RELEASE_PERMISSIONS) && !!detail && [1, 4, 5].includes(detail.status)
   const { flash, ok, err, warn } = feedback
   const [workMode, setWorkMode] = useState<'item' | 'location'>('item')
@@ -917,7 +918,7 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
     onClear={() => recovery.clearPending()}
     onDismissError={() => recovery.clearError()} />
 
-  if (isLoading) return <div className="flex min-h-screen flex-col bg-background"><PdaHeader title="扫码盘点" onBack={() => navigate('/pda/stockcheck')} /><div className="mx-auto w-full max-w-md p-4">{recoveryNotice}<PdaLoading /></div></div>
+  if (isLoading) return <div className="flex min-h-screen flex-col bg-background"><PdaHeader title="盘点详情" onBack={() => navigate('/pda/stockcheck')} /><div className="mx-auto w-full max-w-md p-4">{recoveryNotice}<PdaLoading /></div></div>
   const decisionBlocked = Boolean(writeBlocked || lifecycleBusy || isFetching)
   const cancelTask = canCancelCheck && (
     <StockcheckDecision label="取消盘点" variant="ghost" confirm="确认取消" destructive disabled={decisionBlocked}
@@ -934,7 +935,7 @@ function CheckWorkForm({ checkId, query, canUpdateCheck, feedback, draft }: {
     const invalidScope = (error as { code?: string } | null)?.code === 'STOCKCHECK_SCOPE_INVALID'
     return (
       <div className="min-h-screen bg-background">
-        <PdaHeader title="扫码盘点" onBack={() => navigate('/pda/stockcheck')} />
+        <PdaHeader title="盘点详情" onBack={() => navigate('/pda/stockcheck')} />
         <div className="mx-auto max-w-md p-4">
           {recoveryNotice}
           <PdaQueryError onRetry={() => { void refetch() }} />

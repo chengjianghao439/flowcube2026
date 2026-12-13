@@ -1,3 +1,4 @@
+import { TableScrollArea } from '@/components/shared/TableScrollArea'
 import { useContext, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { Loader2, Save, ShoppingCart, Trash2 } from 'lucide-react'
@@ -199,7 +200,7 @@ export default function InboundTaskEditPage() {
           disabled={blocked} onClick={() => setPickerOpen(true)} className="gap-1.5"><ShoppingCart className="h-4 w-4" />选择商品</Button>
       </div>}>
         {!rows.length ? <div className="py-6 text-center text-sm text-muted-foreground">尚未选择商品，点击右上角「选择商品」挑选本次到货明细</div> : <>
-          <div className="max-h-[60vh] overflow-auto" data-workspace-scroll>
+          <TableScrollArea aria-label="收货商品录入" className="max-h-[60vh] overflow-auto" data-workspace-scroll>
             <InboundEntryTable showPrice={can(PERMISSIONS.PURCHASE_ORDER_VIEW)} data={rows} getRowKey={entry => entry.item.purchaseItemId} focusRowRef={focusRowRef} renderRow={({ item, qty, qtyInput, inboundItemId }, index) => {
               const field = `item-${item.purchaseItemId}-quantity`
               const quantityError = !blocked ? rejectedQuantities[item.purchaseItemId] ?? (showErrors ? rowIssues[index] : null) : null
@@ -225,7 +226,7 @@ export default function InboundTaskEditPage() {
                   }}><Trash2 className="h-4 w-4" aria-hidden /></Button></td>
               </tr>
             }} />
-          </div>
+          </TableScrollArea>
           <div className="desktop-order-total border-t border-border px-3 py-2 text-sm tabular-nums text-muted-body">商品明细：{rows.length} 行</div>
         </>}
       </SectionCard>

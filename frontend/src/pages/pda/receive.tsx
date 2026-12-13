@@ -1,7 +1,7 @@
 /**
  * PDA 收货 — 按商品逐箱录入并批量打印库存条码
  */
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -459,6 +459,25 @@ function ReceiveRunner({
   const qc = useQueryClient()
   const { flash, ok, err, warn } = usePdaFeedback()
   const canReceive = usePdaWriteAccess(PERMISSIONS.INBOUND_RECEIVE_EXECUTE)
+  const canPutaway = usePdaWriteAccess(PERMISSIONS.INBOUND_PUTAWAY_EXECUTE)
+  const panelRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const panel = panelRef.current
+    if (!panel) return
+    // Android 的软键盘可能在输入框获得焦点后才压缩可用高度。
+    const revealQuantity = () => {
+      const field = document.activeElement
+      if (field instanceof HTMLInputElement && panel.contains(field)) {
+        (field.closest('label') ?? field).scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
+      }
+    }
+    panel.addEventListener('focusin', revealQuantity)
+    window.addEventListener('resize', revealQuantity)
+    return () => {
+      panel.removeEventListener('focusin', revealQuantity)
+      window.removeEventListener('resize', revealQuantity)
+    }
+  }, [])
   const products = useMemo(() => groupProducts(task), [task])
   const selectableProducts = useMemo(() => products.filter(product => product.remainingQty > 0), [products])
   const totalOrdered = useMemo(
@@ -644,7 +663,7 @@ function ReceiveRunner({
   const waitingCount = task.putawaySummary?.waitingContainers ?? 0
 
   return (
-    <div className="flex min-h-screen flex-col bg-background">
+    <div className="pda-h-viewport flex flex-col bg-background">
       <PdaHeader
         title={task.taskNo}
         subtitle={canReceive ? task.supplierName ?? undefined : ['只读', task.supplierName].filter(Boolean).join(' · ')}
@@ -660,14 +679,14 @@ function ReceiveRunner({
                 variant="outline"
                 className="min-h-11 whitespace-nowrap px-2.5"
                 onClick={() => {
-                  if (unprintedJobIds.length > 0) {
+                  if (canPutaway && unprintedJobIds.length > 0) {
                     setPutawayWarnOpen(true)
                   } else {
                     navigate(`/pda/putaway/${task.id}`)
                   }
                 }}
               >
-                去上架 ({waitingCount})
+                {canPutaway ? '去上架' : '上架进度'} ({waitingCount})
               </Button>
             )}
             <PdaRefreshButton loading={refreshing} onRefresh={onRetry} />
@@ -676,7 +695,7 @@ function ReceiveRunner({
       />
       <PdaFlash flash={flash} />
 
-      <div className="mx-auto w-full max-w-md flex-1 overflow-y-auto px-4 py-3.5 space-y-3.5">
+      <div ref={panelRef} className="mx-auto min-h-0 w-full max-w-md flex-1 overflow-y-auto scroll-py-3 px-4 py-3.5 space-y-3.5">
         {readError && <PdaQueryError onRetry={onRetry} />}
         {pendingPrintJobIds.length > 0 && (
           <PdaCard className="border-success/35 bg-success/10 space-y-2.5">
@@ -789,31 +808,33 @@ function ReceiveRunner({
           )}
         </PdaCard>
 
-        {/* 待收商品：单列表卡片，选中轻底高亮，不与下方录入卡形成双蓝框 */}
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between px-1">
-            <p className="text-xs font-semibold text-muted-foreground">待收商品</p>
-            <span className="text-xs tabular-nums text-muted-foreground">
-              {selectableProducts.length} / {products.length} 种待收
-            </span>
+        {/* 只有一个商品时，录入卡已包含商品、应收、已收和采购单。 */}
+        {(!canReceive || !activeProduct || products.length > 1) && (
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between px-1">
+              <p className="text-xs font-semibold text-muted-foreground">待收商品</p>
+              <span className="text-xs tabular-nums text-muted-foreground">
+                {selectableProducts.length} / {products.length} 种待收
+              </span>
+            </div>
+            <div className="overflow-hidden rounded-2xl border border-border bg-card divide-y divide-border/60">
+              {products.map(product => (
+                <ProductRow
+                  key={product.productId}
+                  product={product}
+                  active={product.productId === selectedProductId}
+                  onClick={() => {
+                    if (product.remainingQty <= 0) {
+                      warn(`${product.productName} 已完成收货`)
+                      return
+                    }
+                    selectProduct(product.productId)
+                  }}
+                />
+              ))}
+            </div>
           </div>
-          <div className="overflow-hidden rounded-2xl border border-border bg-card divide-y divide-border/60">
-            {products.map(product => (
-              <ProductRow
-                key={product.productId}
-                product={product}
-                active={product.productId === selectedProductId}
-                onClick={() => {
-                  if (product.remainingQty <= 0) {
-                    warn(`${product.productName} 已完成收货`)
-                    return
-                  }
-                  selectProduct(product.productId)
-                }}
-              />
-            ))}
-          </div>
-        </div>
+        )}
 
         {/* 当前商品收货录入区 */}
         {!canReceive && activeProduct ? (
@@ -934,7 +955,7 @@ function ReceiveRunner({
           )}
         />
       )}
-      {putawayWarnOpen && (
+      {canPutaway && putawayWarnOpen && (
         <PdaDialog
           title="还有收货标签未打印"
           description={`本单尚有 ${unprintedJobIds.length} 张收货标签未点击打印，建议先出纸贴标再上架。`}
@@ -979,6 +1000,7 @@ export default function PdaReceivePage() {
   const { id } = useParams<{ id: string }>()
   const taskId = Number(id) || 0
   const [lastReceipt, setLastReceipt] = useState<ReceiveReceiptBanner | null>(null)
+  const canPutaway = usePdaWriteAccess(PERMISSIONS.INBOUND_PUTAWAY_EXECUTE)
   const [terminalPutawayWarn, setTerminalPutawayWarn] = useState(false)
 
   const { data: task, isLoading, isFetching, isError, refetch } = useQuery({
@@ -1034,7 +1056,7 @@ export default function PdaReceivePage() {
         <PdaTaskState
           title={task.status === 3 ? '本单已全部收货' : task.status === 4 ? '该收货订单已完成' : '该收货订单已取消'}
           description={task.status === 3
-            ? '本单已全部收货。请先点击下方打印本次收货标签，贴标后进入扫码上架。'
+            ? (canPutaway ? '标签贴好后即可扫码上架。' : '等待上架。')
             : task.status === 4
               ? '该收货订单已完成。'
               : '该收货订单已取消。'}
@@ -1060,9 +1082,9 @@ export default function PdaReceivePage() {
               )}
             </>
           )}
-          actionText={task.status === 3 ? '扫码上架' : '返回列表'}
+          actionText={task.status === 3 ? (canPutaway ? '扫码上架' : '查看上架进度') : '返回列表'}
           onAction={() => {
-            if (task.status === 3 && terminalPrintIds.length > 0) {
+            if (canPutaway && task.status === 3 && terminalPrintIds.length > 0) {
               setTerminalPutawayWarn(true)
             } else {
               navigate(task.status === 3 ? `/pda/putaway/${task.id}` : '/pda/inbound')
@@ -1071,7 +1093,7 @@ export default function PdaReceivePage() {
           secondaryText={task.status === 3 ? '返回列表' : undefined}
           onSecondary={task.status === 3 ? () => navigate('/pda/inbound') : undefined}
         />
-        {terminalPutawayWarn && (
+        {canPutaway && terminalPutawayWarn && (
           <PdaDialog
             title="还有收货标签未打印"
             description={`本单尚有 ${terminalPrintIds.length} 张收货标签未点击打印，建议先出纸贴标再上架。`}

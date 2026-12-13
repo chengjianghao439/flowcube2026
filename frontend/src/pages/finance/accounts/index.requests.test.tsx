@@ -155,6 +155,19 @@ test('开户超时后快速双击、关窗、刷新、换账号及换地址均�
 })
 
 test.each([
+  ['内部互转', ['转出账户', '转入账户', '互转金额', '发生日期', '备注']],
+  ['其他收支', ['资金账户', '收支方向', '收支分类', '金额', '发生日期', '对方单位/说明', '备注']],
+] as const)('%s 现有字段标签都指向当前弹窗内的表单控件', async (open, fields) => {
+  await click(open)
+  const labels = [...dialog().querySelectorAll('label')]
+  for (const name of fields) {
+    const label = labels.find(item => item.textContent?.replace(/\s*\*$/, '') === name)
+    expect(label?.control, name).toBeTruthy()
+    expect(dialog().contains(label!.control), name).toBe(true)
+  }
+})
+
+test.each([
   ['内部互转', '确认互转', 'finance.transfer.create', '/finance/transfers'],
   ['其他收支', '确认登记', 'finance.other.create', '/finance/other-transactions'],
 ])('%s 响应丢失后修改金额、旧端查无记录及撤权不另发，原值可同键重试', async (open, submit, action, path) => {

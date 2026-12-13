@@ -58,7 +58,7 @@ export interface ReturnTask {
 }
 
 export const getPurchaseReturnsApi  = (p:object) => client.get<PaginatedData<PurchaseReturn>>('/returns/purchase', {params:p, skipGlobalError:true})
-export const getPurchaseReturnDetailApi = (id:number) => client.get<PurchaseReturn>(`/returns/purchase/${id}`)
+export const getPurchaseReturnDetailApi = (id:number) => client.get<PurchaseReturn>(`/returns/purchase/${id}`, { skipGlobalError: true })
 export const getPurchaseReturnSourceOrderApi = (orderNo:string, config?: AxiosRequestConfig) => client.get<PurchaseReturnSourceOrder>('/returns/purchase/source-order', { ...config, params:{ ...config?.params, orderNo } })
 export const createPurchaseReturnApi= (d:object, requestKey?: string, config?: AxiosRequestConfig) =>
   client.post<{id:number; returnNo:string}>('/returns/purchase', d, { ...config, ...(requestKey ? { headers: { ...config?.headers, ...withRequestKeyHeaders(requestKey) } } : {}) })

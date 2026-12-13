@@ -89,7 +89,7 @@ export function PackBottomActions({
             )}
             <PdaScanner
               onScan={onScan}
-              placeholder={`扫描条码装入 ${openBox.barcode}`}
+              placeholder={`扫码装入 ${openBox.barcode}`}
               busy={addSubmitting}
               disabled={anySubmitBlocked || onlineBlocked || pkgLoading || pkgError}
               onDuplicate={onDuplicateScan}
@@ -111,7 +111,7 @@ export function PackBottomActions({
         taskDetail.status === WT_STATUS.PACKING && remainingTotalQty > 0 ? (
           <PdaScanner
             onScan={onScan}
-            placeholder={`扫描条码补装入 ${selectedDoneBox.barcode}`}
+            placeholder={`扫码补装 ${selectedDoneBox.barcode}`}
             busy={addSubmitting}
             disabled={anySubmitBlocked || onlineBlocked || pkgLoading || pkgError}
             onDuplicate={onDuplicateScan}

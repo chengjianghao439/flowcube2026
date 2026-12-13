@@ -566,7 +566,7 @@ export default function PdaMiscOutboundPage() {
             <PdaEmptyCard
               icon={<PackageMinus className="h-12 w-12 text-muted-foreground" />}
               title="暂无待执行的其他出库"
-              description="在 ERP「库存管理」提交其他出库申请后，会显示在这里供扫码扣箱"
+              description="在 ERP「库存管理」提交其他出库申请后，任务会显示在这里"
             />
           ) : (
             otherList.map(order => (
@@ -593,7 +593,7 @@ export default function PdaMiscOutboundPage() {
             <PdaEmptyCard
               icon={<Trash2 className="h-12 w-12 text-muted-foreground" />}
               title="暂无待执行的报废出库"
-              description="在 ERP 审批通过呆滞库存报废单后，会显示在这里供扫码来源箱报废"
+              description="在 ERP 审批通过呆滞库存报废单后，任务会显示在这里"
             />
           ) : (
             disposalList.map(doc => (

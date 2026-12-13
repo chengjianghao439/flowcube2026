@@ -217,7 +217,7 @@ export default function PdaTransferOutPage() {
                     </div>
                   </div>
                   <div className={`shrink-0 rounded-xl px-2.5 py-1.5 text-right tabular-nums ${itemDone ? 'bg-success/10 text-success-ink' : 'bg-primary/10 text-primary'}`}>
-                    <p className="text-xs font-medium opacity-80">{itemDone ? '已出完' : '待出库'}</p>
+                    <p className="text-xs font-medium">{itemDone ? '已出完' : '待出库'}</p>
                     <p className="text-lg font-bold leading-tight">
                       {formatQty(remaining)}
                       {item.unit ? <span className="ml-0.5 text-xs font-semibold">{item.unit}</span> : null}

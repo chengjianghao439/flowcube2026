@@ -1,3 +1,4 @@
+import { TableScrollArea } from '@/components/shared/TableScrollArea'
 import { ReportTable } from '@/components/shared/ReportTable'
 import { useActiveWorkspaceTab } from '@/hooks/useActiveWorkspaceTab'
 import { useProcurementIntentRecovery, type PlanConverted } from '@/hooks/useProcurementIntentRecovery'
@@ -187,13 +188,13 @@ export default function ProcurementPlanDetailPage() {
           </span>
         </div>
       )}
-      <div className="overflow-x-auto rounded-lg border border-border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-        role="region" aria-label="采购计划明细，可横向滚动" tabIndex={0} data-table-scroll>
+      <TableScrollArea className="overflow-x-auto rounded-lg border border-border"
+        aria-label="采购计划明细，可横向滚动" tabIndex={0} data-table-scroll>
         <ReportTable>
           <thead className="text-muted-foreground [&_th]:whitespace-nowrap">
             <tr>
-              {showSelection && <th className="w-12 px-3 py-2 text-center font-medium">
-                <input type="checkbox" aria-label="选择全部待处理计划明细" disabled={conversion.blocked} checked={allSelected} onChange={toggleAll} className="h-4 w-4 accent-primary" />
+              {showSelection && <th className="w-16 px-3 py-2 text-center font-medium">
+                <input type="checkbox" aria-label="选择全部待处理计划明细" disabled={conversion.blocked} checked={allSelected} onChange={toggleAll} className="h-5 w-5 align-middle accent-primary" />
               </th>}
               <th className="w-56 px-3 py-2 text-left font-medium">商品</th>
               <th className="px-3 py-2 text-left font-medium">仓库</th>
@@ -227,7 +228,7 @@ export default function ProcurementPlanDetailPage() {
               return (
                 <tr key={it.id} className={`border-t border-border ${ignored ? 'bg-muted/20' : ''}`}>
                   {showSelection && <td className="px-3 py-2 text-center">
-                    {pending && <input type="checkbox" aria-label={`选择 ${it.productName} ${it.warehouseName}`} disabled={conversion.blocked} checked={selected.has(it.id)} onChange={() => toggle(it.id)} className="h-4 w-4 accent-primary" />}
+                    {pending && <input type="checkbox" aria-label={`选择 ${it.productName} ${it.warehouseName}`} disabled={conversion.blocked} checked={selected.has(it.id)} onChange={() => toggle(it.id)} className="h-5 w-5 align-middle accent-primary" />}
                   </td>}
                   <ProductIdentityCells product={it} compact />
                   <td className={`px-3 py-2 ${dimText}`}>{it.warehouseName}</td>
@@ -324,7 +325,7 @@ export default function ProcurementPlanDetailPage() {
             })}
           </tbody>
         </ReportTable>
-      </div>
+      </TableScrollArea>
 
       {canConvertPlan && (
         <div className="text-xs text-muted-foreground">

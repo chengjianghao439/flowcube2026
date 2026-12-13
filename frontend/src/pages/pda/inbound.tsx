@@ -8,6 +8,8 @@ import { useNavigate } from 'react-router-dom'
 import { useInfiniteQuery } from '@tanstack/react-query'
 import { useNetworkStatus } from '@/hooks/useNetworkStatus'
 import { getInboundTasksApi } from '@/api/inbound-tasks'
+import { usePdaWriteAccess } from '@/hooks/usePdaWriteAccess'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import type { InboundTask } from '@/types/inbound-tasks'
 import { SoftStatusLabel } from '@/components/shared/StatusBadge'
 import type { StatusTone } from '@/lib/statusTone'
@@ -25,7 +27,13 @@ const STATUS_TONE: Record<number, StatusTone> = {
   1: 'draft', 2: 'active', 3: 'active', 4: 'success', 5: 'danger',
 }
 
-function InboundCard({ task, onTap, onPutaway }: { task: InboundTask; onTap: () => void; onPutaway: () => void }) {
+function InboundCard({ task, canReceive, canPutaway, onTap, onPutaway }: {
+  task: InboundTask
+  canReceive: boolean
+  canPutaway: boolean
+  onTap: () => void
+  onPutaway: () => void
+}) {
   const totalOrdered = roundQuantity(task.orderedQty ?? task.items?.reduce((s, i) => s + i.orderedQty, 0) ?? 0)
   const totalReceived = roundQuantity(task.receivedQty ?? task.items?.reduce((s, i) => s + i.receivedQty, 0) ?? 0)
   const remaining = Math.max(0, roundQuantity(totalOrdered - totalReceived))
@@ -34,7 +42,8 @@ function InboundCard({ task, onTap, onPutaway }: { task: InboundTask; onTap: () 
   const waitingContainers = task.putawaySummary?.waitingContainers ?? 0
 
   const isWaitingPutaway = task.status === 3
-  const actionLabel = isWaitingPutaway ? '扫码上架 →' : task.status === 2 ? '继续收货 →' : '开始收货 →'
+  const putawayLabel = canPutaway ? '扫码上架' : '查看上架进度'
+  const receiveLabel = !canReceive ? '查看收货进度' : task.status === 2 ? '继续收货' : '开始收货'
 
   return (
     <PdaTaskListCard
@@ -46,7 +55,7 @@ function InboundCard({ task, onTap, onPutaway }: { task: InboundTask; onTap: () 
           className="shrink-0"
         />
       }
-      actionLabel={actionLabel}
+      actionLabel={`${isWaitingPutaway ? putawayLabel : receiveLabel} →`}
       title={task.supplierName ?? '未知供应商'}
       meta={[task.warehouseName, task.purchaseOrderNo ? `采购单 ${task.purchaseOrderNo}` : null].filter(Boolean).join(' · ')}
       extraMeta={
@@ -71,7 +80,7 @@ function InboundCard({ task, onTap, onPutaway }: { task: InboundTask; onTap: () 
       onClick={isWaitingPutaway ? onPutaway : onTap}
       secondaryAction={
         task.status === 2 && waitingContainers > 0
-          ? { label: `扫码上架（${waitingContainers} 箱待上） →`, onClick: onPutaway }
+          ? { label: `${putawayLabel}（${waitingContainers} 箱待上） →`, onClick: onPutaway }
           : undefined
       }
     />
@@ -80,6 +89,8 @@ function InboundCard({ task, onTap, onPutaway }: { task: InboundTask; onTap: () 
 
 export default function PdaInboundPage() {
   const navigate = useNavigate()
+  const canReceive = usePdaWriteAccess(PERMISSIONS.INBOUND_RECEIVE_EXECUTE)
+  const canPutaway = usePdaWriteAccess(PERMISSIONS.INBOUND_PUTAWAY_EXECUTE)
   const isOnline = useNetworkStatus() === 'online'
   const {
     data,
@@ -100,7 +111,7 @@ export default function PdaInboundPage() {
     queryFn: ({ pageParam }) =>
       getInboundTasksApi(
         { page: pageParam, pageSize: INBOUND_PAGE_SIZE, status: [1, 2], submittedOnly: 1 },
-        { listMode: 'paged' },
+        { listMode: 'paged', skipGlobalError: true },
       ),
     getNextPageParam: (lastPage, allPages) => {
       const total = Number(lastPage?.pagination?.total ?? 0)
@@ -170,6 +181,8 @@ export default function PdaInboundPage() {
           <InboundCard
             key={t.id}
             task={t}
+            canReceive={canReceive}
+            canPutaway={canPutaway}
             onPutaway={() => navigate(`/pda/putaway/${t.id}`)}
             onTap={() => navigate(`/pda/receive/${t.id}`)}
           />

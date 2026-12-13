@@ -275,7 +275,7 @@ export default function PdaScanner({
               {busy || processing ? '正在处理扫码结果…' : disabledReason}
             </p>
           ) : (
-            <p className="break-words text-sm font-medium leading-5 text-foreground">
+            <p className="break-words text-balance text-sm font-medium leading-5 text-foreground">
               {placeholder}
             </p>
           )}

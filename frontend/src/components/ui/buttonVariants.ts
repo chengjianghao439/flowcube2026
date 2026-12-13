@@ -35,6 +35,14 @@ export const buttonVariants = cva(
         pda: "h-12 min-w-12 rounded-md px-8 [touch-action:manipulation]",
       },
     },
+    // PDA 禁用主操作时仍需读清未满足的扫码条件，保留原生 disabled 行为。
+    compoundVariants: [
+      {
+        size: "pda",
+        variant: ["default", "outline"],
+        class: "disabled:h-auto disabled:min-h-12 disabled:whitespace-normal disabled:break-words disabled:border-border disabled:bg-muted disabled:px-3 disabled:py-2 disabled:text-foreground/80 disabled:opacity-100",
+      },
+    ],
     defaultVariants: {
       variant: "default",
       size: "default",

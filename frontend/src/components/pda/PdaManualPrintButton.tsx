@@ -2,6 +2,9 @@ import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { AlertTriangle, CircleCheck, Printer } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { releasePrintJobsApi, type ReleasePrintJobsResult } from '@/api/print-jobs'
+import { usePermission } from '@/hooks/usePermission'
+import { PRINT_RELEASE_PERMISSIONS } from '@/lib/printReleasePermissions'
+import { useAuthStore } from '@/store/authStore'
 import { triggerPrintPoll } from '@/lib/printQueue'
 import { formatPdaActionError } from '@/utils/displayFormatters'
 
@@ -26,6 +29,8 @@ export default function PdaManualPrintButton({
   className = '',
   onPrinted,
 }: PdaManualPrintButtonProps) {
+  const canRelease = usePermission().can(PRINT_RELEASE_PERMISSIONS)
+  const session = useAuthStore(state => state.sessionGeneration)
   const validIds = useMemo(
     () => [...new Set((jobIds || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))],
     [jobIds],
@@ -40,9 +45,9 @@ export default function PdaManualPrintButton({
     setPhase('idle')
     setMessage(null)
     return () => { pending.current = null }
-  }, [key])
+  }, [key, canRelease, session])
 
-  if (!validIds.length) return null
+  if (!canRelease || !validIds.length) return null
 
   const handlePrint = async () => {
     if (pending.current || phase === 'printing' || phase === 'done') return

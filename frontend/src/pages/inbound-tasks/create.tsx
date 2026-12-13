@@ -1,3 +1,4 @@
+import { TableScrollArea } from '@/components/shared/TableScrollArea'
 import { InboundFreightFields } from './InboundFreightFields'
 import { validateInboundFreightAmount, type InboundFreightType } from './inboundFreight'
 import { InboundProductIdentity } from './InboundProductIdentity'
@@ -300,7 +301,7 @@ export default function InboundTaskCreatePage() {
 
           {selectedRows.length > 0 && (
             <>
-              <div className="max-h-[60vh] overflow-auto" data-workspace-scroll>
+              <TableScrollArea aria-label="收货商品录入" className="max-h-[60vh] overflow-auto" data-workspace-scroll>
                 <InboundEntryTable showPrice={showPrice} data={selectedRows} getRowKey={entry => entry.item.purchaseItemId} focusRowRef={focusRowRef} renderRow={({ item, qty, qtyInput }, index) => {
                   const quantityField = `item-${item.purchaseItemId}-quantity`
                   const warehouseField = `item-${item.purchaseItemId}-warehouse`
@@ -327,7 +328,7 @@ export default function InboundTaskCreatePage() {
                       disabled={blocked} aria-label={`删除 ${item.purchaseOrderNo} ${item.productName}`} onClick={() => removeLine(item.purchaseItemId)}><Trash2 className="h-4 w-4" aria-hidden /></Button></td>
                   </tr>
                 }} />
-              </div>
+              </TableScrollArea>
               <div className="desktop-order-total border-t border-border px-3 py-2 text-sm tabular-nums text-muted-body">商品明细：{selectedRows.length} 行</div>
             </>
           )}

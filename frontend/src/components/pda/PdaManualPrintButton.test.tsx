@@ -4,6 +4,8 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { releasePrintJobsApi, type ReleasePrintJobsResult } from '@/api/print-jobs'
 import { triggerPrintPoll } from '@/lib/printQueue'
+import { useAuthStore } from '@/store/authStore'
+import { PERMISSIONS } from '@/lib/permission-codes'
 import PdaManualPrintButton from './PdaManualPrintButton'
 
 vi.mock('@/api/print-jobs', () => ({ releasePrintJobsApi: vi.fn() }))
@@ -29,12 +31,26 @@ function delayed() {
 }
 beforeEach(() => {
   vi.resetAllMocks()
+  useAuthStore.getState().login('fixture', null, { id: 6, roleId: 5, permissions: [PERMISSIONS.PRINT_JOB_REPRINT] } as never)
   document.body.append(host)
   root = createRoot(host)
 })
 afterEach(() => {
   act(() => root.unmount())
   host.remove()
+  useAuthStore.getState().logout()
+})
+
+test('只读账号不显示放行按钮，原账号退出后不能接着放行下一批', async () => {
+  const pending = delayed()
+  render(Array.from({ length: 101 }, (_, i) => i + 1))
+  act(() => host.querySelector('button')!.click())
+  expect(release).toHaveBeenCalledTimes(1)
+  act(() => { useAuthStore.getState().login('fixture', null, { id: 7, roleId: 5, permissions: [PERMISSIONS.WAREHOUSE_TASK_VIEW] } as never) })
+  expect(host.querySelector('button')).toBeNull()
+  await act(async () => { pending.resolve(result(Array.from({ length: 100 }, (_, i) => i + 1))) })
+  expect(release).toHaveBeenCalledTimes(1)
+  expect(onPrinted).not.toHaveBeenCalled()
 })
 
 test.each(['成功', '失败'])('旧任务晚到的%s不覆盖新增标签，也不刷新新页面', async outcome => {

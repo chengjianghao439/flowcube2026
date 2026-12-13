@@ -100,6 +100,8 @@ function NavItemMenu(props: {
   const { label, sections, activePath, location, openNavPath } = props
   const [open, setOpen] = useState(false)
   const [alignEnd, setAlignEnd] = useState(false)
+  const [focusedPath, setFocusedPath] = useState<string | null>(null)
+  const tabPath = focusedPath ?? sections.find(s => s.items.length)?.items[0]?.path
   const id = useId()
   const trigger = useRef<HTMLButtonElement>(null)
   const menu = useRef<HTMLDivElement>(null)
@@ -118,6 +120,7 @@ function NavItemMenu(props: {
     clearCloseTimer()
     activatedByPointer.current = false
     focusOnOpen.current = null
+    setFocusedPath(null)
     setOpen(false)
     if (returnFocus) trigger.current?.focus()
   }, [clearCloseTimer])
@@ -300,11 +303,14 @@ function NavItemMenu(props: {
                     <li key={item.path} role="none">
                       <Link
                         role="menuitem"
-                        tabIndex={-1}
+                        tabIndex={open && tabPath === item.path ? 0 : -1}
                         to={item.path}
                         aria-current={active ? 'page' : undefined}
                         onMouseEnter={() => { void preloadRouteComponent(item.path) }}
-                        onFocus={() => { void preloadRouteComponent(item.path) }}
+                        onFocus={() => {
+                          setFocusedPath(item.path)
+                          void preloadRouteComponent(item.path)
+                        }}
                         onClick={(e) => {
                           e.preventDefault()
                           closeMenu(menu.current?.contains(document.activeElement))

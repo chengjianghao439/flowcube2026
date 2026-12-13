@@ -22,6 +22,7 @@ import {
 } from 'lucide-react'
 import { useAuthStore } from '@/store/authStore'
 import { usePdaRole } from '@/hooks/usePdaRole'
+import { stockcheckLabel } from './stockcheck-label'
 import { usePdaTodoCounts } from '@/hooks/usePdaTodoCounts'
 import type { PdaPerm } from '@/hooks/usePdaRole'
 import type { PdaTodoCounts } from '@/api/pda'
@@ -63,6 +64,8 @@ interface OpEntry {
   anyPerms?: PdaPerm[][]
   tone: OpTone
   allowWithoutQualification?: boolean
+  // 仅替换已获准入口的显示名称，常用作业仍按路径保存。
+  progress?: { label: string; executeAny: PdaPerm[] }
 }
 
 interface WorkbenchTile {
@@ -90,19 +93,29 @@ const OP_GROUPS: readonly OpGroupMeta[] = [
 
 const ALL_OPS: readonly OpEntry[] = [
   // ── 入库作业 ──
-  { icon: Inbox,           label: '采购收货', path: '/pda/inbound',         group: 'inbound',   perm: PERMISSIONS.INBOUND_ORDER_VIEW, tone: 'info' },
-  { icon: ArrowUpFromLine, label: '扫码上架', path: '/pda/putaway',         group: 'inbound',   perm: PERMISSIONS.INBOUND_ORDER_VIEW, tone: 'info' },
-  { icon: PackagePlus,     label: '销退收货', path: '/pda/sale-return',     group: 'inbound',   perm: PERMISSIONS.RETURN_ORDER_VIEW, tone: 'warning' },
-  { icon: RotateCcw,       label: '收货撤回', path: '/pda/inbound-void',    group: 'inbound',   perm: PERMISSIONS.INBOUND_ORDER_VOID_EXECUTE, anyPerms: [[PERMISSIONS.INBOUND_ORDER_VIEW], [PERMISSIONS.INBOUND_ORDER_VOID_EXECUTE]], tone: 'danger' },
+  { icon: Inbox,           label: '采购收货', path: '/pda/inbound',         group: 'inbound',   perm: PERMISSIONS.INBOUND_ORDER_VIEW, tone: 'info',
+    progress: { label: '收货进度', executeAny: [PERMISSIONS.INBOUND_RECEIVE_EXECUTE] } },
+  { icon: ArrowUpFromLine, label: '扫码上架', path: '/pda/putaway',         group: 'inbound',   perm: PERMISSIONS.INBOUND_ORDER_VIEW, tone: 'info',
+    progress: { label: '上架进度', executeAny: [PERMISSIONS.INBOUND_PUTAWAY_EXECUTE] } },
+  { icon: PackagePlus,     label: '销退收货', path: '/pda/sale-return',     group: 'inbound',   perm: PERMISSIONS.RETURN_ORDER_VIEW, tone: 'warning',
+    progress: { label: '销退进度', executeAny: [PERMISSIONS.RETURN_ORDER_EXECUTE] } },
+  { icon: RotateCcw,       label: '收货撤回', path: '/pda/inbound-void',    group: 'inbound',   perm: PERMISSIONS.INBOUND_ORDER_VOID_EXECUTE, anyPerms: [[PERMISSIONS.INBOUND_ORDER_VIEW], [PERMISSIONS.INBOUND_ORDER_VOID_EXECUTE]], tone: 'danger',
+    progress: { label: '撤回进度', executeAny: [PERMISSIONS.INBOUND_ORDER_VOID_EXECUTE] } },
 
   // ── 出库作业 ──
-  { icon: ClipboardList,   label: '扫码拣货', path: '/pda/picking',         group: 'outbound',  perm: PERMISSIONS.WAREHOUSE_TASK_VIEW, tone: 'primary' },
+  { icon: ClipboardList,   label: '扫码拣货', path: '/pda/picking',         group: 'outbound',  perm: PERMISSIONS.WAREHOUSE_TASK_VIEW, tone: 'primary',
+    progress: { label: '拣货进度', executeAny: [PERMISSIONS.WAREHOUSE_TASK_PICK] } },
   { icon: ClipboardCheck,  label: '分拣复核', path: '/pda/sort',            group: 'outbound',  perm: PERMISSIONS.SORTING_BIN_VIEW, anyPerms: [[PERMISSIONS.SORTING_BIN_VIEW], [PERMISSIONS.WAREHOUSE_TASK_VIEW], [PERMISSIONS.WAREHOUSE_TASK_SORT], [PERMISSIONS.WAREHOUSE_TASK_CHECK]], tone: 'primary' },
-  { icon: Package,         label: '打包装箱', path: '/pda/pack',            group: 'outbound',  perm: PERMISSIONS.WAREHOUSE_TASK_VIEW, tone: 'primary' },
-  { icon: Truck,           label: '出库确认', path: '/pda/ship',            group: 'outbound',  perm: PERMISSIONS.WAREHOUSE_TASK_SHIP, anyPerms: [[PERMISSIONS.WAREHOUSE_TASK_VIEW], [PERMISSIONS.WAREHOUSE_TASK_SHIP]], tone: 'primary' },
-  { icon: PackageMinus,    label: '采退出库', path: '/pda/purchase-return', group: 'outbound',  perm: PERMISSIONS.WAREHOUSE_TASK_VIEW, tone: 'warning' },
-  { icon: Undo2,           label: '拣货退回', path: '/pda/cancel-return',   group: 'outbound',  perm: PERMISSIONS.WAREHOUSE_TASK_CANCEL_RETURN_VIEW, tone: 'danger' },
-  { icon: PencilLine,      label: '改单截停', path: '/pda/adjustments',     group: 'outbound',  perm: PERMISSIONS.WAREHOUSE_TASK_ADJUST_VIEW, tone: 'warning' },
+  { icon: Package,         label: '打包装箱', path: '/pda/pack',            group: 'outbound',  perm: PERMISSIONS.WAREHOUSE_TASK_VIEW, tone: 'primary',
+    progress: { label: '装箱进度', executeAny: [PERMISSIONS.WAREHOUSE_TASK_PACK] } },
+  { icon: Truck,           label: '出库确认', path: '/pda/ship',            group: 'outbound',  perm: PERMISSIONS.WAREHOUSE_TASK_SHIP, anyPerms: [[PERMISSIONS.WAREHOUSE_TASK_VIEW], [PERMISSIONS.WAREHOUSE_TASK_SHIP]], tone: 'primary',
+    progress: { label: '出库进度', executeAny: [PERMISSIONS.WAREHOUSE_TASK_SHIP] } },
+  { icon: PackageMinus,    label: '采退出库', path: '/pda/purchase-return', group: 'outbound',  perm: PERMISSIONS.WAREHOUSE_TASK_VIEW, tone: 'warning',
+    progress: { label: '采退进度', executeAny: [PERMISSIONS.WAREHOUSE_TASK_PICK, PERMISSIONS.WAREHOUSE_TASK_SHIP] } },
+  { icon: Undo2,           label: '拣货退回', path: '/pda/cancel-return',   group: 'outbound',  perm: PERMISSIONS.WAREHOUSE_TASK_CANCEL_RETURN_VIEW, tone: 'danger',
+    progress: { label: '退回进度', executeAny: [PERMISSIONS.WAREHOUSE_TASK_CANCEL_RETURN] } },
+  { icon: PencilLine,      label: '改单截停', path: '/pda/adjustments',     group: 'outbound',  perm: PERMISSIONS.WAREHOUSE_TASK_ADJUST_VIEW, tone: 'warning',
+    progress: { label: '改单进度', executeAny: [PERMISSIONS.WAREHOUSE_TASK_ADJUST] } },
 
   // ── 库内作业 ──
   { icon: Search,          label: '库存查询', path: '/pda/inventory-query', group: 'warehouse', perm: PERMISSIONS.INVENTORY_VIEW, tone: 'neutral', allowWithoutQualification: true },
@@ -111,11 +124,13 @@ const ALL_OPS: readonly OpEntry[] = [
   { icon: PackageOpen,     label: '散件盒',   path: '/pda/plastic-box',     group: 'warehouse', perm: PERMISSIONS.INVENTORY_CONTAINER_SPLIT, anyPerms: [[PERMISSIONS.INVENTORY_CONTAINER_SPLIT], [PERMISSIONS.INVENTORY_VIEW]], tone: 'neutral' },
   { icon: ScanSearch,      label: '扫码盘点', path: '/pda/stockcheck',      group: 'warehouse', perm: PERMISSIONS.STOCKCHECK_VIEW, tone: 'neutral', allowWithoutQualification: true },
   { icon: Link2,           label: '货架绑定', path: '/pda/rack-binding',    group: 'warehouse', perm: PERMISSIONS.RACK_UPDATE, anyPerms: [[PERMISSIONS.RACK_VIEW], [PERMISSIONS.RACK_UPDATE], [PERMISSIONS.LOCATION_VIEW], [PERMISSIONS.LOCATION_UPDATE], [PERMISSIONS.INVENTORY_CONTAINER_MOVE]], tone: 'neutral' },
-  { icon: ArrowLeftRight,  label: '调拨出入', path: '/pda/transfer',        group: 'warehouse', perm: PERMISSIONS.TRANSFER_ORDER_VIEW, tone: 'neutral' },
+  { icon: ArrowLeftRight,  label: '调拨出入', path: '/pda/transfer',        group: 'warehouse', perm: PERMISSIONS.TRANSFER_ORDER_VIEW, tone: 'neutral',
+    progress: { label: '调拨进度', executeAny: [PERMISSIONS.TRANSFER_ORDER_EXECUTE] } },
 
   // ── 特殊与系统 ──
   { icon: PackageX,        label: '其他出库', path: '/pda/misc-outbound',   group: 'special',   perm: PERMISSIONS.STOCK_OUTBOUND_EXECUTE, anyPerms: [[PERMISSIONS.STOCK_OUTBOUND_EXECUTE], [PERMISSIONS.INVENTORY_DISPOSAL_EXECUTE], [PERMISSIONS.INVENTORY_VIEW], [PERMISSIONS.INVENTORY_DISPOSAL_VIEW]], tone: 'danger' },
-  { icon: ListChecks,      label: '期初核实', path: '/pda/stock-init',      group: 'special',   perm: PERMISSIONS.STOCK_INIT_EXECUTE, anyPerms: [[PERMISSIONS.STOCK_INIT_EXECUTE], [PERMISSIONS.STOCKCHECK_VIEW], [PERMISSIONS.INVENTORY_VIEW], [PERMISSIONS.IMPORT_STOCK_EXECUTE], [PERMISSIONS.STOCK_INIT_APPROVE]], tone: 'info' },
+  { icon: ListChecks,      label: '期初核实', path: '/pda/stock-init',      group: 'special',   perm: PERMISSIONS.STOCK_INIT_EXECUTE, anyPerms: [[PERMISSIONS.STOCK_INIT_EXECUTE], [PERMISSIONS.STOCKCHECK_VIEW], [PERMISSIONS.INVENTORY_VIEW], [PERMISSIONS.IMPORT_STOCK_EXECUTE], [PERMISSIONS.STOCK_INIT_APPROVE]], tone: 'info',
+    progress: { label: '期初进度', executeAny: [PERMISSIONS.STOCK_INIT_EXECUTE] } },
 ]
 
 /** 系统设置不设业务权限门槛，统一收纳进「特殊与系统」，不在工作台外部重复展示设置内各项 */
@@ -251,9 +266,15 @@ export default function PdaWorkbench() {
       ? op.anyPerms.some(group => canAll(group))
       : op.perms ? canAll(op.perms) : can(op.perm)
   }).map(op => {
-    if (op.path === '/pda/stockcheck' && !hasWarehouseQualification) return { ...op, label: '盘点审批' }
-    if (op.path === '/pda/picking' && !can(PERMISSIONS.WAREHOUSE_TASK_PICK)) return { ...op, label: '拣货进度' }
-    if (op.path === '/pda/pack' && !can(PERMISSIONS.WAREHOUSE_TASK_PACK)) return { ...op, label: '装箱进度' }
+    if (op.progress && !op.progress.executeAny.some(can)) return { ...op, label: op.progress.label }
+    if (op.path === '/pda/stockcheck') {
+      const label = stockcheckLabel({
+        update: can(PERMISSIONS.STOCKCHECK_UPDATE),
+        submit: can(PERMISSIONS.STOCKCHECK_SUBMIT),
+        approve: can(PERMISSIONS.STOCKCHECK_APPROVE),
+      })
+      return { ...op, label }
+    }
     if (op.path === '/pda/sort') {
       const sort = can(PERMISSIONS.WAREHOUSE_TASK_SORT)
       const check = can(PERMISSIONS.WAREHOUSE_TASK_CHECK)
@@ -385,8 +406,8 @@ export default function PdaWorkbench() {
           ) : !canUseWorkbench ? (
             <PdaEmptyCard
               icon={<Ban className="h-12 w-12 text-destructive-ink" />}
-              title="当前账号未授予库房现场作业资格"
-              description="非库房岗位不可在 PDA 执行实物收货、拣货、出库或库存变动；如需现场作业，请切换库房作业员账号或联系管理员授权。"
+              title="未授予库房现场作业资格"
+              description="当前账号无法在 PDA 收货、拣货、出库或变更库存。如需现场作业，请切换到库房作业员账号或联系管理员授权。"
             />
           ) : allowedOps.length === 0 ? (
             <PdaEmptyCard
@@ -406,7 +427,7 @@ export default function PdaWorkbench() {
                     <button
                       type="button"
                       onClick={() => updatePinned(null)}
-                      className="relative inline-flex h-7 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-muted-foreground after:absolute after:-inset-y-2 after:inset-x-0 motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      className="relative inline-flex h-7 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-muted-foreground after:absolute after:-inset-y-[9px] after:inset-x-0 motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
                       <RotateCw className="h-3 w-3" aria-hidden="true" />
                       <span>恢复默认</span>
@@ -415,7 +436,7 @@ export default function PdaWorkbench() {
                   <button
                     type="button"
                     onClick={() => setEditingPinned(v => !v)}
-                    className={`relative inline-flex h-7 items-center rounded-lg border px-2.5 text-xs font-semibold after:absolute after:-inset-y-2 after:inset-x-0 motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                    className={`relative inline-flex h-7 items-center rounded-lg border px-2.5 text-xs font-semibold after:absolute after:-inset-y-[9px] after:inset-x-0 motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                       editingPinned
                         ? 'border-primary bg-primary text-primary-foreground'
                         : 'border-border bg-card text-foreground'
@@ -448,7 +469,7 @@ export default function PdaWorkbench() {
                         type="button"
                         aria-label={editingPinned ? `从常用移出 ${op.label}` : undefined}
                         onClick={() => (editingPinned ? togglePin(op.path) : navigate(op.path))}
-                        className={`relative flex flex-col items-center justify-center gap-2 rounded-2xl border bg-card p-3.5 motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                        className={`relative flex flex-col items-center justify-center gap-2 rounded-2xl border bg-card px-1.5 py-3.5 motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                           editingPinned ? 'border-primary/40 border-dashed' : 'border-border'
                         }`}
                       >
@@ -486,7 +507,6 @@ export default function PdaWorkbench() {
               const GroupIcon = meta.icon
               const groupTone = TONE_STYLES[meta.tone]
               const expanded = editingPinned || Boolean(openGroups[meta.id])
-              const previewText = entries.map(e => e.label).join(' · ')
               return (
                 <div key={meta.id} className="overflow-hidden rounded-2xl border border-border bg-card">
                   <button
@@ -509,7 +529,9 @@ export default function PdaWorkbench() {
                         </span>
                       </div>
                       {!expanded && (
-                        <p className="mt-0.5 whitespace-normal text-xs text-muted-foreground [overflow-wrap:anywhere]">{previewText}</p>
+                        <p className="mt-0.5 flex flex-wrap gap-x-3 text-xs text-muted-foreground">
+                          {entries.map(op => <span key={op.path} className="max-w-full">{op.label}</span>)}
+                        </p>
                       )}
                     </div>
                     {todoTotal > 0 && (
@@ -539,7 +561,7 @@ export default function PdaWorkbench() {
                             type="button"
                             aria-label={canPinHere ? (isPinned ? `从常用移出 ${op.label}` : `移入常用 ${op.label}`) : undefined}
                             onClick={() => (canPinHere ? togglePin(op.path) : navigate(op.path))}
-                            className={`relative flex flex-col items-center justify-center gap-1.5 rounded-xl border bg-card p-3 motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                            className={`relative flex flex-col items-center justify-center gap-1.5 rounded-xl border bg-card px-1.5 py-3 motion-safe:active:scale-95 transition-all motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                               canPinHere && isPinned ? 'border-primary/50 bg-primary/5' : 'border-border'
                             }`}
                           >

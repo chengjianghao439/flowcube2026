@@ -1,3 +1,4 @@
+import { TableScrollArea } from '@/components/shared/TableScrollArea'
 import { isInboundDraftEditable } from './inboundDraftEditable'
 import { INBOUND_FREIGHT_LABEL } from './inboundFreight'
 import { CreateManualPayableDialog } from '@/components/shared/payments/CreateManualPayableDialog'
@@ -304,7 +305,7 @@ export default function InboundTaskDetailPage() {
         </OrderFacts>
       </SectionCard>
       <SectionCard title="商品明细" compact noPadding>
-        <div role="region" data-workspace-scroll tabIndex={0} aria-label="收货商品明细" className="max-h-[min(60vh,36rem)] overflow-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [&>div]:rounded-none [&>div]:border-0 [&>div]:overflow-visible [&_[data-table-scroll]]:overflow-visible [&_thead]:sticky [&_thead]:top-0 [&_thead]:z-10">
+        <TableScrollArea data-workspace-scroll tabIndex={0} aria-label="收货商品明细" className="max-h-[min(60vh,36rem)] overflow-auto [&>div]:rounded-none [&>div]:border-0 [&>div]:overflow-visible [&_[data-table-scroll]]:overflow-visible [&_thead]:sticky [&_thead]:top-0 [&_thead]:z-10">
         <DataTable
           columns={[
             { key: 'productName', title: '商品', width: 25, minWidth: 220, render: (_, item) => <InboundProductIdentity item={{ ...item, productCode: item.productCode ?? '' }} /> },
@@ -344,7 +345,7 @@ export default function InboundTaskDetailPage() {
           emptyText="暂无商品明细"
         />
 
-        </div>
+        </TableScrollArea>
         <div className="desktop-order-total flex flex-wrap items-center justify-end gap-x-6 gap-y-2 border-t border-border px-4 py-3 text-sm">
           <span className="mr-auto tabular-nums"><span className="text-muted-foreground">明细</span> {items.length} 行</span>
           <div className="flex min-w-0 flex-wrap items-center gap-x-6 gap-y-2 text-muted-foreground">
